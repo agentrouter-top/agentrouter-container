@@ -15,6 +15,13 @@ import {
 } from '@agentrouter-top/container-protocol'
 import type { AuthService, CustomerIdentity } from './auth.ts'
 import type { RuntimeConfig } from './config.ts'
+import {
+  buildExportDocxFilename,
+  extractMarkdownTitle,
+  isDocxFile,
+  isMarkdownOrTextFile,
+  markdownToDocxBuffer,
+} from './docx-export.ts'
 import { HttpError } from './errors.ts'
 import {
   CreateTopUpOrderBodySchema,
@@ -36,11 +43,19 @@ const GrantCreditsBodySchema = z.object({
   idempotencyKey: z.string().trim().min(1).max(128).optional(),
 })
 
+const MessageQuoteSchema = z.object({
+  fileId: z.string().trim().min(1).max(128),
+  filename: z.string().trim().min(1).max(260),
+  sectionTitle: z.string().trim().max(300).optional(),
+  selectedText: z.string().trim().min(1).max(2000),
+})
+
 const PostCustomerMessageBodySchema = z
   .object({
     body: z.string().max(20_000).default(''),
     format: z.enum(['plain', 'markdown']).default('plain'),
     lane: EventLaneSchema.optional(),
+    quote: MessageQuoteSchema.optional(),
     attachments: z
       .array(
         z.object({
@@ -152,7 +167,8 @@ export function createContainerRuntimeServer(options: {
       }
 
       if (method === 'GET' || method === 'HEAD') {
-        await serveStaticWeb(pathname, method === 'HEAD', res)
+        const rawReqPath = (req.url ?? '/').split('?')[0] ?? '/'
+        await serveStaticWeb(pathname, rawReqPath, method === 'HEAD', res)
         return
       }
 
@@ -903,6 +919,54 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    const fileExportMatch = rest.match(/^\/files\/([^/]+)\/export$/)
+    if ((method === 'GET' || method === 'HEAD') && fileExportMatch) {
+      const fileId = decodePathParam(fileExportMatch[1]!)
+      const format = (url.searchParams.get('format') ?? 'docx').trim().toLowerCase()
+      if (format !== 'docx') {
+        throw new HttpError(400, 'invalid_export_format', `Unsupported export format: ${format}`)
+      }
+      // Uses getFileForDownload directly — allowed even when project quota is blocked
+      const { meta, bytes } = await store.getFileForDownload(projectId, fileId, subject)
+      const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+
+      if (isDocxFile(meta.filename, meta.mimeType)) {
+        res.writeHead(200, {
+          'Content-Type': docxMime,
+          'Content-Length': String(bytes.byteLength),
+          'X-Content-Sha256': meta.sha256,
+          'Content-Disposition': contentDisposition(meta.filename),
+        })
+        res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
+        return
+      }
+
+      if (isMarkdownOrTextFile(meta.filename, meta.mimeType)) {
+        const markdown = Buffer.from(bytes).toString('utf8')
+        const title = extractMarkdownTitle(markdown, meta.filename)
+        const docxBuf = await markdownToDocxBuffer({
+          markdown,
+          title,
+          version: meta.version ?? undefined,
+        })
+        const exportName = buildExportDocxFilename(meta.filename)
+        res.writeHead(200, {
+          'Content-Type': docxMime,
+          'Content-Length': String(docxBuf.byteLength),
+          'Content-Disposition': contentDisposition(exportName),
+          'Cache-Control': 'no-store',
+        })
+        res.end(method === 'HEAD' ? undefined : docxBuf)
+        return
+      }
+
+      throw new HttpError(
+        400,
+        'unsupported_export_source',
+        `File "${meta.filename}" cannot be exported to Word (.docx)`,
+      )
+    }
+
     const fileDownloadMatch = rest.match(/^\/files\/([^/]+)\/download$/)
     if ((method === 'GET' || method === 'HEAD') && fileDownloadMatch) {
       const fileId = decodePathParam(fileDownloadMatch[1]!)
@@ -1002,8 +1066,28 @@ export function createContainerRuntimeServer(options: {
     }
 
     if (method === 'POST' && rest === '/events') {
-      const body = PostCustomerMessageBodySchema.parse(await readJsonBody(req))
-      const result = await store.postCustomerMessage(projectId, subject, identity.name, body)
+      const parsed = PostCustomerMessageBodySchema.parse(await readJsonBody(req))
+      let finalBody = parsed.body
+      let finalFormat = parsed.format
+      if (parsed.quote && !finalBody.includes('【引用修订】')) {
+        const cleanSnippet = parsed.quote.selectedText.replace(/\s+/g, ' ').trim()
+        const headerParts = [`文件：${parsed.quote.filename}`]
+        if (parsed.quote.sectionTitle) {
+          headerParts.push(`章节：${parsed.quote.sectionTitle}`)
+        }
+        const quotePrefix = `> 【引用修订】${headerParts.join('｜')}\n> 原文片段：“${cleanSnippet}”`
+        finalBody = finalBody.trim()
+          ? `${quotePrefix}\n\n用户修改意见：${finalBody.trim()}`
+          : quotePrefix
+        finalFormat = 'markdown'
+      }
+      const result = await store.postCustomerMessage(projectId, subject, identity.name, {
+        body: finalBody,
+        format: finalFormat,
+        lane: parsed.lane,
+        attachments: parsed.attachments,
+        idempotencyKey: parsed.idempotencyKey,
+      })
       sendJson(res, result.deduplicated ? 200 : 201, result)
       return
     }
@@ -1154,14 +1238,28 @@ export function createContainerRuntimeServer(options: {
 
   // ---- Static Web UI Serving -----------------------------------------------------------------------------
 
-  async function serveStaticWeb(pathname: string, headOnly: boolean, res: ServerResponse): Promise<void> {
+  async function serveStaticWeb(
+    pathname: string,
+    rawReqPath: string,
+    headOnly: boolean,
+    res: ServerResponse,
+  ): Promise<void> {
+    let decodedRaw: string
     let decodedPath: string
     try {
+      decodedRaw = decodeURIComponent(rawReqPath)
       decodedPath = decodeURIComponent(pathname)
     } catch {
       throw new HttpError(400, 'invalid_path', 'Malformed static asset path')
     }
-    if (decodedPath.includes('\0') || decodedPath.includes('\\')) {
+    if (
+      decodedPath.includes('\0') ||
+      decodedPath.includes('\\') ||
+      decodedRaw.includes('\0') ||
+      decodedRaw.includes('\\') ||
+      decodedRaw.split('/').some((seg) => seg === '..') ||
+      decodedPath.split('/').some((seg) => seg === '..')
+    ) {
       throw new HttpError(403, 'forbidden', 'Invalid static asset path')
     }
     const cleanRel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '')
@@ -1189,7 +1287,7 @@ export function createContainerRuntimeServer(options: {
     }
 
     const contentType = staticMimeType(targetPath)
-    const isVendorAsset = cleanRel.startsWith('vendor/') && /\.(js|mjs)$/i.test(targetPath)
+    const isVendorAsset = cleanRel.startsWith('vendor/') && /\.(js|mjs|wasm)$/i.test(targetPath)
     const isMediaAsset = /\.(webp|png|jpe?g|gif|avif|svg|ico|woff2?)$/i.test(targetPath)
     const cacheControl = isVendorAsset
       ? 'public, max-age=86400'
@@ -1339,6 +1437,8 @@ function staticMimeType(filePath: string): string {
     case '.js':
     case '.mjs':
       return 'application/javascript; charset=utf-8'
+    case '.wasm':
+      return 'application/wasm'
     case '.json':
       return 'application/json; charset=utf-8'
     case '.svg':

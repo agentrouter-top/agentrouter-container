@@ -15,6 +15,9 @@ export const state = {
   lastSeq: 0,
   closeSse: null,
   composerPendingFiles: [],
+  activeQuote: null, // { fileId, filename, sectionTitle, selectedText }
+  canvasOpen: false,
+  activeCanvasFileId: null,
   composerMode: 'text', // 'text' | 'voice'
   awaitingFrontdesk: false,
   studioStatus: null,

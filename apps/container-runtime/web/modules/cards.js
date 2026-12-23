@@ -2,7 +2,7 @@
 // Covers all 5 protocol card types (analysis_report, clarification_form, approval_gate,
 // deliverable_bundle, vault_proposal) + graceful fallbacks.
 
-import { buildFileDownloadUrl } from './api.js'
+import { buildFileDownloadUrl, buildFileExportUrl } from './api.js'
 import {
   computeNextRevisionInfo,
   formatBytes,
@@ -12,6 +12,7 @@ import {
   isProjectClosed,
   isProjectQuotaBlocked,
 } from './state.js'
+import { getFileExtension, isCanvasPreviewableFile } from './workspace-canvas.js'
 
 const CARD_LABEL_ZH = {
   'Accept Deliverables': '确认验收成稿',
@@ -45,6 +46,7 @@ export function renderInteractiveCard({
   onEpayPayForCard,
   onOpenCredits,
   onUploadFile,
+  onOpenFileInCanvas,
 }) {
   const box = document.createElement('div')
   const sevClass = card.type === 'analysis_report' && card.severity ? ` severity-${card.severity}` : ''
@@ -105,6 +107,7 @@ export function renderInteractiveCard({
       onRespondCard,
       onOpenCredits,
       onUploadFile,
+      onOpenFileInCanvas,
     })
   } else if (card.type === 'vault_proposal') {
     renderVaultProposal(box, cardId, card, locked, { onRespondCard })
@@ -593,7 +596,16 @@ function renderDeliverableBundle(
   cardId,
   card,
   locked,
-  { project, definition, events, quotaBlocked = false, onRespondCard, onOpenCredits, onUploadFile },
+  {
+    project,
+    definition,
+    events,
+    quotaBlocked = false,
+    onRespondCard,
+    onOpenCredits,
+    onUploadFile,
+    onOpenFileInCanvas,
+  },
 ) {
   const revInfo = computeNextRevisionInfo(card, definition, events, project)
 
@@ -617,16 +629,46 @@ function renderDeliverableBundle(
   summaryBar.appendChild(revHint)
   box.appendChild(summaryBar)
 
-  // Tactile mobile-first file cards (NO cold OA SHA-256 table wall)
+  // Tactile mobile-first file cards with 1-click Workspace Canvas review + Word export + Download
   if (card.files?.length) {
     const fileCards = document.createElement('div')
     fileCards.className = 'deliverable-file-cards'
     for (const f of card.files) {
       const cardEl = document.createElement('div')
-      cardEl.className = 'deliverable-file-card'
+      const ext = getFileExtension(f.filename)
+      const canPreview =
+        typeof onOpenFileInCanvas === 'function' &&
+        isCanvasPreviewableFile({ filename: f.filename, mimeType: f.mimeType || '' })
+      const canExportDocx = ext === '.md' || ext === '.markdown' || ext === '.txt'
+
+      cardEl.className = `deliverable-file-card${canPreview ? ' is-previewable' : ''}`
 
       const info = document.createElement('div')
       info.className = 'deliverable-file-info'
+      if (canPreview) {
+        info.setAttribute('role', 'button')
+        info.setAttribute('tabindex', '0')
+        info.title = `在线审阅 ${f.filename}`
+        const openHandler = () => {
+          onOpenFileInCanvas({
+            fileId: f.fileId,
+            filename: f.filename,
+            mimeType: f.mimeType,
+            bytes: f.bytes,
+            area: 'deliverables',
+            version: card.version,
+            sha256: f.sha256,
+          })
+        }
+        info.addEventListener('click', openHandler)
+        info.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            openHandler()
+          }
+        })
+      }
+
       const name = document.createElement('div')
       name.className = 'deliverable-file-name'
       name.textContent = f.filename
@@ -635,14 +677,50 @@ function renderDeliverableBundle(
       sub.textContent = [f.role || f.description, formatBytes(f.bytes)].filter(Boolean).join(' · ')
       info.append(name, sub)
 
+      const btns = document.createElement('div')
+      btns.className = 'deliverable-file-actions'
+
+      if (canPreview) {
+        const previewBtn = document.createElement('button')
+        previewBtn.type = 'button'
+        previewBtn.className = 'btn btn-primary btn-touch deliverable-review-btn'
+        previewBtn.textContent = '在线审阅'
+        previewBtn.addEventListener('click', () => {
+          onOpenFileInCanvas({
+            fileId: f.fileId,
+            filename: f.filename,
+            mimeType: f.mimeType,
+            bytes: f.bytes,
+            area: 'deliverables',
+            version: card.version,
+            sha256: f.sha256,
+          })
+        })
+        btns.appendChild(previewBtn)
+      }
+
+      if (canExportDocx) {
+        const exportBtn = document.createElement('a')
+        exportBtn.className = 'btn btn-secondary btn-touch deliverable-dl-btn'
+        exportBtn.href = buildFileExportUrl(project.id, f.fileId, 'docx')
+        exportBtn.target = '_blank'
+        exportBtn.rel = 'noopener'
+        exportBtn.setAttribute('download', '')
+        exportBtn.textContent = '导出 Word'
+        btns.appendChild(exportBtn)
+      }
+
       const dl = document.createElement('a')
-      dl.className = 'btn btn-secondary btn-touch deliverable-dl-btn'
+      dl.className = canPreview
+        ? 'btn btn-ghost btn-touch deliverable-dl-btn'
+        : 'btn btn-secondary btn-touch deliverable-dl-btn'
       dl.href = buildFileDownloadUrl(project.id, f.fileId)
       dl.target = '_blank'
       dl.rel = 'noopener'
-      dl.textContent = '下载查看'
+      dl.textContent = canPreview ? '下载' : '下载查看'
+      btns.appendChild(dl)
 
-      cardEl.append(info, dl)
+      cardEl.append(info, btns)
       fileCards.appendChild(cardEl)
     }
     box.appendChild(fileCards)

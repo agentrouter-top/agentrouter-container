@@ -10,6 +10,7 @@ import {
   isUploadLocked,
   isZeroCostContainer,
 } from './state.js'
+import { isCanvasPreviewableFile } from './workspace-canvas.js'
 
 const TASK_LABELS = {
   analyze: '资料分析与需求拆解',
@@ -137,7 +138,10 @@ export function renderStudioStrip(stripEl, { project, definition, studioStatus, 
   stripEl.appendChild(inner)
 }
 
-export function renderStudioProgressDrawer(containerEl, { project, definition, files = [], studioStatus, onPurge }) {
+export function renderStudioProgressDrawer(
+  containerEl,
+  { project, definition, files = [], studioStatus, onPurge, onOpenFileInCanvas },
+) {
   if (!containerEl) return
   containerEl.textContent = ''
 
@@ -245,22 +249,55 @@ export function renderStudioProgressDrawer(containerEl, { project, definition, f
     stack.className = 'drawer-file-list'
     for (const f of areaFiles) {
       const isAudio = typeof f.mimeType === 'string' && f.mimeType.startsWith('audio/')
-      const link = document.createElement('a')
-      link.className = 'drawer-file-card'
-      link.href = buildFileDownloadUrl(project.id, f.id, { inline: isAudio })
-      link.target = '_blank'
-      link.rel = 'noopener'
+      const canPreview = !isAudio && typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
 
-      const nameEl = document.createElement('div')
-      nameEl.className = 'drawer-file-name'
-      nameEl.textContent = isAudio ? `语音文件 · ${f.filename}` : f.filename
+      if (canPreview) {
+        const row = document.createElement('div')
+        row.className = 'drawer-file-card is-previewable'
 
-      const metaEl = document.createElement('div')
-      metaEl.className = 'drawer-file-meta'
-      metaEl.textContent = `${formatBytes(f.bytes)} · 点击下载/查看`
+        const openBtn = document.createElement('button')
+        openBtn.type = 'button'
+        openBtn.className = 'drawer-file-open-btn'
+        openBtn.addEventListener('click', () => onOpenFileInCanvas(f))
 
-      link.append(nameEl, metaEl)
-      stack.appendChild(link)
+        const nameEl = document.createElement('div')
+        nameEl.className = 'drawer-file-name'
+        nameEl.textContent = f.filename
+
+        const metaEl = document.createElement('div')
+        metaEl.className = 'drawer-file-meta'
+        metaEl.textContent = `${formatBytes(f.bytes)} · 在画布中审阅`
+
+        openBtn.append(nameEl, metaEl)
+
+        const dlLink = document.createElement('a')
+        dlLink.className = 'drawer-file-dl-mini'
+        dlLink.href = buildFileDownloadUrl(project.id, f.id)
+        dlLink.target = '_blank'
+        dlLink.rel = 'noopener'
+        dlLink.title = '下载原件'
+        dlLink.textContent = '下载'
+
+        row.append(openBtn, dlLink)
+        stack.appendChild(row)
+      } else {
+        const link = document.createElement('a')
+        link.className = 'drawer-file-card'
+        link.href = buildFileDownloadUrl(project.id, f.id, { inline: isAudio })
+        link.target = '_blank'
+        link.rel = 'noopener'
+
+        const nameEl = document.createElement('div')
+        nameEl.className = 'drawer-file-name'
+        nameEl.textContent = isAudio ? `语音文件 · ${f.filename}` : f.filename
+
+        const metaEl = document.createElement('div')
+        metaEl.className = 'drawer-file-meta'
+        metaEl.textContent = `${formatBytes(f.bytes)} · 点击下载/查看`
+
+        link.append(nameEl, metaEl)
+        stack.appendChild(link)
+      }
     }
     filesSection.appendChild(stack)
   }
