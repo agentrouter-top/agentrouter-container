@@ -8,6 +8,7 @@ import {
   formatFullTime,
   formatYuan,
   getOutcomeFees,
+  isZeroCostContainer,
 } from './state.js'
 
 export function renderProjectSwitcher(containerEl, {
@@ -428,14 +429,20 @@ export function renderCreditsModalContent({
   if (!credits) return
   const acc = credits.account
   const cpy = acc.creditsPerYuan || 100
+  const zeroCost = isZeroCostContainer(definition)
 
   if (balanceCardsEl) {
     balanceCardsEl.textContent = ''
-    const metrics = [
-      { label: '可用余额', value: formatYuan(acc.balanceCredits, cpy), sub: `${acc.balanceCredits.toLocaleString('zh-CN')} 积分` },
-      { label: '托管担保中', value: formatYuan(acc.heldCredits, cpy), sub: `${acc.heldCredits.toLocaleString('zh-CN')} 积分` },
-      { label: '换算标准', value: '¥1.00 = 100 积分', sub: '交付验收后结算' },
-    ]
+    const metrics = zeroCost
+      ? [
+          { label: '当前计费', value: '¥0', sub: '内测体验期免费' },
+          { label: '可用余额', value: formatYuan(acc.balanceCredits, cpy), sub: '无需充值' },
+        ]
+      : [
+          { label: '可用余额', value: formatYuan(acc.balanceCredits, cpy), sub: `${acc.balanceCredits.toLocaleString('zh-CN')} 积分` },
+          { label: '托管担保中', value: formatYuan(acc.heldCredits, cpy), sub: `${acc.heldCredits.toLocaleString('zh-CN')} 积分` },
+          { label: '换算标准', value: '¥1.00 = 100 积分', sub: '交付验收后结算' },
+        ]
     for (const m of metrics) {
       const cell = document.createElement('div')
       cell.className = 'card-metric-tile'
@@ -456,7 +463,15 @@ export function renderCreditsModalContent({
   if (feeScheduleEl) {
     const fees = getOutcomeFees(definition)
     feeScheduleEl.textContent = ''
-    if (fees) {
+    if (zeroCost) {
+      feeScheduleEl.classList.remove('hidden')
+      const h = document.createElement('h4')
+      h.textContent = '当前计费说明'
+      const p = document.createElement('p')
+      p.className = 'small muted'
+      p.textContent = '当前处于内测体验期，初稿编制、修改完善与验收均为 ¥0，无需充值。'
+      feeScheduleEl.append(h, p)
+    } else if (fees) {
       feeScheduleEl.classList.remove('hidden')
       const h = document.createElement('h4')
       h.textContent = '透明收费说明'

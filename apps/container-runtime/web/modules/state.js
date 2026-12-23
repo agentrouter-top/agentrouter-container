@@ -169,6 +169,28 @@ export function getOutcomeFees(definition = state.definition) {
   return definition?.pricingPolicy?.outcomeFees || null
 }
 
+export function isZeroCostContainer(definition = state.definition) {
+  const pp = definition?.pricingPolicy
+  if (!pp) return false
+  if (pp.holdOnApprovalGate) return false
+  const fees = pp.outcomeFees
+  if (fees) {
+    if (
+      Number(fees.initialDraftCredits || 0) > 0 ||
+      Number(fees.revisionRequestCredits || 0) > 0 ||
+      Number(fees.analysisCredits || 0) > 0 ||
+      Number(fees.finalAcceptanceCredits || 0) > 0
+    ) {
+      return false
+    }
+  }
+  const tiers = Array.isArray(pp.tiers) ? pp.tiers : []
+  if (tiers.some((t) => Number(t?.credits || 0) > 0)) {
+    return false
+  }
+  return Boolean(fees || tiers.length > 0)
+}
+
 export function computeNextRevisionInfo(card, definition = state.definition, events = state.events) {
   const fees = getOutcomeFees(definition)
   const cpy = fees?.creditsPerYuan || definition?.pricingPolicy?.creditsPerYuan || 100

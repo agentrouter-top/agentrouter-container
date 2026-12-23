@@ -369,7 +369,10 @@ function renderApprovalGate(
 
     const subCredits = document.createElement('div')
     subCredits.className = 'studio-quote-sub'
-    subCredits.textContent = '托管担保 · 确认验收后结算，取消自动退回'
+    subCredits.textContent =
+      quoteCredits === 0
+        ? '当前内测体验期免费（¥0），确认后即可上传材料并启动制作'
+        : '托管担保 · 确认验收后结算，取消自动退回'
     qBox.appendChild(subCredits)
 
     if (card.quote.breakdown?.length) {
@@ -413,9 +416,13 @@ function renderApprovalGate(
   const primaryBtn = document.createElement('button')
   primaryBtn.type = 'button'
   primaryBtn.className = 'btn btn-primary btn-touch'
+  const localizedApprove =
+    quoteCredits === 0 && card.approveLabel === 'Approve & Continue'
+      ? '确认并开始'
+      : localizeLabel(card.approveLabel)
   primaryBtn.textContent = needsPayment
     ? `确认下单并付款 ${formatYuanShort(quoteCredits, cpy)}`
-    : localizeLabel(card.approveLabel) || '确认方案并开始'
+    : localizedApprove || (quoteCredits === 0 ? '确认并开始' : '确认方案并开始')
 
   // Inline payment drawer for Path (b) Dev Simulated or Path (c) Epay
   const paySheet = document.createElement('div')
@@ -592,7 +599,9 @@ function renderDeliverableBundle(
   revHint.textContent =
     revInfo.remainingFree > 0
       ? `含免费修改剩余 ${revInfo.remainingFree} 次`
-      : `下轮修改费 ${formatYuanShort(revInfo.nextFeeCredits, revInfo.creditsPerYuan)}`
+      : revInfo.nextFeeCredits === 0
+        ? '修改免费（¥0）'
+        : `下轮修改费 ${formatYuanShort(revInfo.nextFeeCredits, revInfo.creditsPerYuan)}`
   summaryBar.appendChild(revHint)
   box.appendChild(summaryBar)
 
@@ -691,7 +700,9 @@ function renderDeliverableBundle(
   feePreview.className = 'revision-fee-preview'
   feePreview.textContent =
     revInfo.nextFeeCredits === 0
-      ? `本次在免费修改额度内（当前剩余 ${revInfo.remainingFree} 次）`
+      ? revInfo.remainingFree > 0
+        ? `本次在免费修改额度内（当前剩余 ${revInfo.remainingFree} 次）`
+        : '本次修改免费（¥0）'
       : `本次修改费用：${formatCredits(revInfo.nextFeeCredits, revInfo.creditsPerYuan)}`
   revPanel.appendChild(feePreview)
 

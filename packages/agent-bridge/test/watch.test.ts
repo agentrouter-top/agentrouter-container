@@ -2084,11 +2084,14 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
     })
 
     expect(zeroCostConsultPrompt).toContain('"credits": 0')
-    expect(zeroCostConsultPrompt).toContain('¥0 免费体验')
+    expect(zeroCostConsultPrompt).toContain('¥0')
     expect(zeroCostConsultPrompt).toContain('requireCreditHold: false')
-    expect(zeroCostConsultPrompt).toContain('免费确认并开始')
+    expect(zeroCostConsultPrompt).toContain('确认并开始')
+    expect(zeroCostConsultPrompt).toContain('Consult-First Pre-Confirmation Rules (Zero-Cost / ¥0')
     expect(zeroCostConsultPrompt).not.toContain('29900')
     expect(zeroCostConsultPrompt).not.toContain('¥299')
+    expect(zeroCostConsultPrompt).not.toContain('Warmly')
+    expect(zeroCostConsultPrompt).not.toContain('Pre-Payment')
 
     const voiceOnlySkipped = [
       {
@@ -2262,6 +2265,141 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
         hasNonVoiceInputs: false,
       }),
     )?.toMatchObject({ taskType: 'draft', source: 'safety_net' })
+
+    // Post-unlock non-voice file upload triggers safety-net analyze dispatch when Frontdesk forgets
+    const docUploadEvent = [
+      {
+        seq: 8,
+        id: 'evt_8',
+        projectId: 'prj_c1',
+        actor: { role: 'customer' as const, id: 'gst_1' },
+        createdAt: new Date().toISOString(),
+        payload: {
+          kind: 'text' as const,
+          body: '这是招标需求文档',
+          format: 'plain' as const,
+          attachments: [
+            {
+              fileId: 'fil_doc_9',
+              filename: 'smart-park-rfp.md',
+              mimeType: 'text/markdown',
+              bytes: 1024,
+              kind: 'file' as const,
+            },
+          ],
+        },
+      },
+    ]
+    expect(
+      detectSafetyNetDispatch(docUploadEvent, {
+        project: { workflowMode: 'consult', uploadUnlocked: true },
+        hasNonVoiceInputs: true,
+        workerRunningNow: false,
+      }),
+    )?.toMatchObject({ taskType: 'analyze', source: 'safety_net' })
+
+    // Locked consult project or already-running worker does NOT auto-dispatch
+    expect(
+      detectSafetyNetDispatch(docUploadEvent, {
+        project: { workflowMode: 'consult', uploadUnlocked: false },
+        hasNonVoiceInputs: true,
+        workerRunningNow: false,
+      }),
+    ).toBeNull()
+    expect(
+      detectSafetyNetDispatch(docUploadEvent, {
+        project: { workflowMode: 'consult', uploadUnlocked: true },
+        hasNonVoiceInputs: true,
+        workerRunningNow: true,
+      }),
+    ).toBeNull()
+
+    // Voice-only attachment does NOT trigger document upload safety-net dispatch
+    const voiceOnlyEvent = [
+      {
+        seq: 9,
+        id: 'evt_9',
+        projectId: 'prj_c1',
+        actor: { role: 'customer' as const, id: 'gst_1' },
+        createdAt: new Date().toISOString(),
+        payload: {
+          kind: 'text' as const,
+          body: '[语音消息 4"]',
+          format: 'plain' as const,
+          attachments: [
+            {
+              fileId: 'fil_v_9',
+              filename: 'voice.m4a',
+              mimeType: 'audio/mp4',
+              bytes: 4096,
+              kind: 'voice' as const,
+              durationMs: 4000,
+            },
+          ],
+        },
+      },
+    ]
+    expect(
+      detectSafetyNetDispatch(voiceOnlyEvent, {
+        project: { workflowMode: 'consult', uploadUnlocked: true },
+        hasNonVoiceInputs: false,
+        workerRunningNow: false,
+      }),
+    ).toBeNull()
+  })
+
+  it('defers blank greeting on a brand-new 0-event consult project during initial grace window and triggers once first customer voice/text arrives', async () => {
+    const secretToken = 'ar_brg_consult_race_guard_secret'
+    const server = new InMemoryContainerServer({ bridgeToken: secretToken })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-consult-race-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const workDir = path.join(tmpRoot, 'ar-work')
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'gst_race_1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '语音咨询需求', workflowMode: 'consult' }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    const turns: RunnerTurnRequest[] = []
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'race-agent-1',
+        workDir,
+        mode: 'dual',
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        turns.push(req)
+        return { exitCode: 0, conversationId: 'conv_race_1', durationMs: 5 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    // Poll immediately after POST /projects before first message/voice lands -> must wait, 0 blank turns!
+    const sweepEmpty = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweepEmpty.triggered).toEqual([])
+    expect(turns).toHaveLength(0)
+
+    // Customer now posts their first message -> immediately triggers Turn 1 with that actual message!
+    const msgRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'gst_race_1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: '你好，我有一份智慧园区标书需要周五前完成' }),
+    })
+    expect(msgRes.status).toBe(201)
+
+    const sweepAfterMsg = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweepAfterMsg.triggered).toEqual([project.id])
+    expect(turns).toHaveLength(1)
+    expect(turns[0]!.newCustomerEvents).toHaveLength(1)
+    expect(turns[0]!.promptText).toContain('智慧园区标书需要周五前完成')
   })
 
   it('syncs worker studioStatus running -> idle to server, reconciles stale studioStatus in pollOnce, and propagates AR_WATCH_LANE in tools.ts', async () => {

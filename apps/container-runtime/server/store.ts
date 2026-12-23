@@ -1115,10 +1115,15 @@ export class ContainerStore {
         )
       }
       if (!input.allowLockedConsultUpload && project.workflowMode === 'consult' && !project.uploadUnlocked) {
+        const isZeroCost =
+          this.container.pricingPolicy?.outcomeFees?.initialDraftCredits === 0 &&
+          !this.container.pricingPolicy?.holdOnApprovalGate
         throw new HttpError(
           403,
           'upload_locked',
-          '当前处于咨询阶段，请先确认方案并完成付款后再上传材料。',
+          isZeroCost
+            ? '当前处于需求沟通阶段，请先确认方案后再上传材料。'
+            : '当前处于咨询阶段，请先确认方案并完成付款后再上传材料。',
         )
       }
     }

@@ -274,7 +274,9 @@ export function connectProjectSse(projectId, afterSeq, { onEvent, onStudioStatus
     onError?.(err)
   }
 
-  return () => {
+  const close = () => {
     es.close()
   }
+  close.isClosed = () => es.readyState === 2
+  return close
 }
