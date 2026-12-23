@@ -12,23 +12,31 @@ import {
   PublishDeliverablesRequestSchema,
   ReleaseProjectRequestSchema,
   RespondCardRequestSchema,
+  StudioStatusSummarySchema,
   TopUpCreditsRequestSchema,
+  UnlockUploadRequestSchema,
+  UpdateStudioStatusRequestSchema,
   UpsertVaultItemInputSchema,
   type ContainerDefinition,
   type CreditAccount,
   type CreditHold,
   type CreditLedgerEntry,
   type DeliverableFileRef,
+  type EventAttachment,
+  type EventLane,
   type EventPayload,
   type InteractiveCard,
+  type PaymentStatus,
   type Project,
   type ProjectEvent,
   type ProjectStatus,
   type SandboxArea,
   type SandboxFile,
   type SandboxFileDescriptor,
+  type StudioStatusSummary,
   type VaultItem,
   type VaultProfile,
+  type WorkflowMode,
 } from '@agentrouter-top/container-protocol'
 import { hashPassword, verifyPassword } from './auth.ts'
 import { withTransaction } from './db.ts'
@@ -42,6 +50,7 @@ const RegisterLocalAccountSchema = z.object({
     .regex(/^[a-zA-Z0-9._-]{2,64}$/, 'username must be 2-64 characters of [a-zA-Z0-9._-]'),
   password: z.string().min(6).max(128),
   name: z.string().trim().min(1).max(128).optional(),
+  bindGuest: z.boolean().optional(),
 })
 
 const LoginLocalAccountSchema = z.object({
@@ -94,15 +103,41 @@ export class ContainerStore {
     this.eventsBus.emit(`project:${projectId}`, event)
   }
 
+  private notifyStudioStatus(projectId: string, studioStatus: StudioStatusSummary): void {
+    this.eventsBus.emit(`studio_status:${projectId}`, studioStatus)
+  }
+
   // ---- Local Account Auth --------------------------------------------------------------------------------
 
-  async registerLocalAccount(rawBody: unknown): Promise<{
+  async hasCustomerAccount(subject: string): Promise<boolean> {
+    const { rows } = await this.pool.query(
+      `SELECT 1 FROM customer_accounts WHERE subject = $1 LIMIT 1`,
+      [subject],
+    )
+    return rows.length > 0
+  }
+
+  async registerLocalAccount(
+    rawBody: unknown,
+    guestSubject?: string | null,
+  ): Promise<{
     subject: string
     username: string
     name: string
   }> {
     const body = RegisterLocalAccountSchema.parse(rawBody)
-    const subject = `loc_${body.username}`
+    const shouldBindGuest = Boolean(
+      guestSubject && guestSubject.startsWith('gst_') && body.bindGuest !== false,
+    )
+    if (shouldBindGuest && (await this.hasCustomerAccount(guestSubject!))) {
+      throw new HttpError(
+        409,
+        'guest_already_bound',
+        'Guest session is already bound to an account',
+      )
+    }
+
+    const subject = shouldBindGuest ? guestSubject! : `loc_${body.username}`
     const displayName = body.name ?? body.username
     const passwordHash = await hashPassword(body.password)
 
@@ -114,6 +149,13 @@ export class ContainerStore {
       )
     } catch (err) {
       if ((err as { code?: string })?.code === '23505') {
+        if (shouldBindGuest && (await this.hasCustomerAccount(guestSubject!))) {
+          throw new HttpError(
+            409,
+            'guest_already_bound',
+            'Guest session is already bound to an account',
+          )
+        }
         throw new HttpError(409, 'username_taken', `Username "${body.username}" is already taken`)
       }
       throw err
@@ -469,8 +511,16 @@ export class ContainerStore {
         [existingLedger.rows[0].hold_id],
       )
       if (holdRes.rows[0]) {
+        const existingHold = mapCreditHold(holdRes.rows[0])
+        if (existingHold.projectId !== input.projectId) {
+          throw new HttpError(
+            409,
+            'idempotency_key_conflict',
+            'Idempotency key already belongs to another project',
+          )
+        }
         return {
-          hold: mapCreditHold(holdRes.rows[0]),
+          hold: existingHold,
           entry: mapCreditLedgerEntry(existingLedger.rows[0]),
         }
       }
@@ -860,18 +910,26 @@ export class ContainerStore {
     }
 
     const id = `prj_${randomUUID().slice(0, 12)}`
-    const initialStage = this.container.stages[0]?.id ?? null
+    const workflowMode: WorkflowMode = body.workflowMode
+    const uploadUnlocked = workflowMode === 'direct'
+    const paymentStatus: PaymentStatus = 'unpaid'
+    const initialStage =
+      workflowMode === 'consult' ? 'consult' : (this.container.stages[0]?.id ?? null)
     const { rows } = await this.pool.query(
       `INSERT INTO projects (
-         id, container_id, subject, title, status, current_stage_id, intake_data,
+         id, container_id, subject, title, status, workflow_mode, payment_status,
+         upload_unlocked, studio_status, current_stage_id, intake_data,
          mounted_vault_profile_id, last_event_seq, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, 'open', $5, $6::jsonb, $7, 0, NOW(), NOW())
+       ) VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, NULL, $8, $9::jsonb, $10, 0, NOW(), NOW())
        RETURNING *`,
       [
         id,
         this.container.id,
         subject,
         body.title,
+        workflowMode,
+        paymentStatus,
+        uploadUnlocked,
         initialStage,
         JSON.stringify(body.intakeData),
         body.mountedVaultProfileId ?? null,
@@ -1031,6 +1089,7 @@ export class ContainerStore {
     uploadedBy: 'customer' | 'agent'
     data: Uint8Array
     expectedSha256?: string
+    allowLockedConsultUpload?: boolean
   }): Promise<SandboxFile> {
     const projRes = await this.pool.query(`SELECT * FROM projects WHERE id = $1`, [input.projectId])
     if (!projRes.rows[0]) {
@@ -1053,6 +1112,13 @@ export class ContainerStore {
           409,
           'project_closed',
           `Project ${project.id} is ${project.status} and can no longer accept file uploads`,
+        )
+      }
+      if (!input.allowLockedConsultUpload && project.workflowMode === 'consult' && !project.uploadUnlocked) {
+        throw new HttpError(
+          403,
+          'upload_locked',
+          '当前处于咨询阶段，请先确认方案并完成付款后再上传材料。',
         )
       }
     }
@@ -1233,12 +1299,15 @@ export class ContainerStore {
     input: {
       body: string
       format?: 'plain' | 'markdown'
-      attachments?: Array<{ fileId: string; filename: string; mimeType: string; bytes: number }>
+      lane?: EventLane
+      attachments?: EventAttachment[]
       idempotencyKey?: string
     },
   ): Promise<{ event: ProjectEvent; deduplicated: boolean }> {
+    const attachments = input.attachments ?? []
     const trimmed = input.body.trim()
-    if (!trimmed) {
+    const normalizedBody = trimmed || (attachments.length > 0 ? '[语音消息]' : '')
+    if (!normalizedBody) {
       throw new HttpError(400, 'empty_message', 'Message body cannot be empty')
     }
 
@@ -1268,15 +1337,30 @@ export class ContainerStore {
         )
       }
 
+      if (attachments.length > 0) {
+        const fileIds = attachments.map((att) => att.fileId)
+        const fileCheck = await client.query(
+          `SELECT id FROM sandbox_files
+           WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
+          [project.id, fileIds],
+        )
+        const foundIds = new Set(fileCheck.rows.map((r) => String(r.id)))
+        const missingId = fileIds.find((id) => !foundIds.has(id))
+        if (missingId) {
+          throw new HttpError(404, 'file_not_found', `Attachment file not found: ${missingId}`)
+        }
+      }
+
       return this.appendEventTx(
         client,
         project.id,
         { role: 'customer', id: subject, name: actorName ?? undefined },
         {
           kind: 'text',
-          body: trimmed,
+          body: normalizedBody,
           format: input.format ?? 'plain',
-          attachments: input.attachments ?? [],
+          attachments,
+          ...(input.lane ? { lane: input.lane } : {}),
         },
         input.idempotencyKey,
       )
@@ -1677,14 +1761,16 @@ export class ContainerStore {
       let nextStatus: ProjectStatus = project.status
       let nextActiveHoldId = project.activeHoldId
       let nextMountedVaultProfileId = project.mountedVaultProfileId
+      let nextUploadUnlocked = project.uploadUnlocked
+      let nextPaymentStatus = project.paymentStatus
 
       if (card.type === 'approval_gate') {
-        if (
-          body.action === 'approve' &&
-          card.requireCreditHold &&
+        const mustHold = Boolean(
           card.quote &&
-          card.quote.credits > 0
-        ) {
+            card.quote.credits > 0 &&
+            (card.requireCreditHold || project.workflowMode === 'consult'),
+        )
+        if (body.action === 'approve' && mustHold && card.quote) {
           if (project.activeHoldId) {
             const activeHoldRes = await client.query(
               `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
@@ -1704,11 +1790,15 @@ export class ContainerStore {
             cardId,
             amountCredits: card.quote.credits,
             reason: `Hold for approval_gate ${cardId}`,
-            idempotencyKey: body.idempotencyKey ? `hold:${body.idempotencyKey}` : `hold:${cardId}`,
+            idempotencyKey: body.idempotencyKey
+              ? `hold:${project.id}:${body.idempotencyKey}`
+              : `hold:${cardId}`,
           })
           creditHold = held.hold
           creditLedgerEntry = held.entry
           nextActiveHoldId = held.hold.id
+          nextUploadUnlocked = true
+          nextPaymentStatus = 'held'
           nextStatus = 'in_progress'
         } else if (body.action === 'reject') {
           if (nextActiveHoldId) {
@@ -1721,6 +1811,10 @@ export class ContainerStore {
             nextActiveHoldId = null
           }
           nextStatus = 'cancelled'
+        } else if (body.action === 'approve') {
+          nextUploadUnlocked = true
+          nextPaymentStatus = creditHold ? 'held' : 'paid'
+          nextStatus = 'in_progress'
         } else {
           nextStatus = 'in_progress'
         }
@@ -1738,7 +1832,9 @@ export class ContainerStore {
               nextActiveHoldId,
               project.id,
               `Settle hold on deliverable acceptance (${cardId})`,
-              body.idempotencyKey ? `settle:${body.idempotencyKey}` : `settle:accept:${cardId}`,
+              body.idempotencyKey
+                ? `settle:${project.id}:${body.idempotencyKey}`
+                : `settle:accept:${cardId}`,
             )
             creditHold = settled.hold
             creditLedgerEntry = settled.entry
@@ -1805,7 +1901,7 @@ export class ContainerStore {
             amountCredits: revisionFee,
             reason: `Escrow hold for revision request on ${card.version}`,
             idempotencyKey: body.idempotencyKey
-              ? `hold:${body.idempotencyKey}`
+              ? `hold:${project.id}:${body.idempotencyKey}`
               : `hold:rev:${cardId}:${project.lastEventSeq}`,
           })
           creditHold = held.hold
@@ -1889,9 +1985,17 @@ export class ContainerStore {
 
       await client.query(
         `UPDATE projects
-         SET status = $2, active_hold_id = $3, mounted_vault_profile_id = $4, updated_at = NOW()
+         SET status = $2, active_hold_id = $3, mounted_vault_profile_id = $4,
+             upload_unlocked = $5, payment_status = $6, updated_at = NOW()
          WHERE id = $1`,
-        [project.id, nextStatus, nextActiveHoldId, nextMountedVaultProfileId],
+        [
+          project.id,
+          nextStatus,
+          nextActiveHoldId,
+          nextMountedVaultProfileId,
+          nextUploadUnlocked,
+          nextPaymentStatus,
+        ],
       )
 
       const { event, deduplicated } = await this.appendEventTx(
@@ -1930,6 +2034,290 @@ export class ContainerStore {
       creditLedgerEntry: result.creditLedgerEntry,
       committedVaultItems: result.committedVaultItems,
     }
+  }
+
+  async devSimulatedCheckout(
+    subject: string,
+    input: {
+      projectId: string
+      cardId: string
+      paymentMethod: 'alipay' | 'wxpay'
+      idempotencyKey?: string
+    },
+  ): Promise<{
+    event: ProjectEvent
+    creditHold: CreditHold | null
+    creditLedgerEntry: CreditLedgerEntry | null
+    project: Project
+    simulatedTopupCredits: number
+  }> {
+    const effectiveKey = input.idempotencyKey?.trim() || `devsim_${randomUUID()}`
+
+    const result = await withTransaction(this.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        input.projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
+      }
+      const project = mapProject(projRes.rows[0])
+      if (project.subject !== subject) {
+        throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+      }
+
+      // Idempotent replay check FIRST before state guards or side effects
+      const dupRes = await client.query(
+        `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+        [project.id, effectiveKey],
+      )
+      if (dupRes.rows[0]) {
+        const existingEvt = mapProjectEvent(dupRes.rows[0])
+        let existingHold: CreditHold | null = null
+        if (existingEvt.payload.kind === 'card_response' && existingEvt.payload.creditHoldId) {
+          const hRes = await client.query(`SELECT * FROM credit_holds WHERE id = $1`, [
+            existingEvt.payload.creditHoldId,
+          ])
+          if (hRes.rows[0]) existingHold = mapCreditHold(hRes.rows[0])
+        }
+        return {
+          event: existingEvt,
+          creditHold: existingHold,
+          creditLedgerEntry: null,
+          project,
+          simulatedTopupCredits: 0,
+          deduplicated: true,
+        }
+      }
+
+      if (projRes.rows[0].purged_at) {
+        throw new HttpError(
+          409,
+          'project_purged',
+          `Project ${project.id} has been purged and can no longer accept card responses`,
+        )
+      }
+      if (project.status === 'cancelled' || project.status === 'completed') {
+        throw new HttpError(
+          409,
+          'project_closed',
+          `Project ${project.id} is ${project.status} and can no longer accept card responses`,
+        )
+      }
+
+      const cardEventRes = await client.query(
+        `SELECT * FROM project_events
+         WHERE project_id = $1 AND card_id = $2
+         ORDER BY seq DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [project.id, input.cardId],
+      )
+      const cardRow = cardEventRes.rows[0]
+      if (!cardRow) {
+        throw new HttpError(404, 'card_not_found', `Card not found: ${input.cardId}`)
+      }
+      const cardPayload = cardRow.payload as Extract<EventPayload, { kind: 'card' }>
+      if (cardRow.card_status !== 'open' || cardPayload.status !== 'open') {
+        throw new HttpError(
+          409,
+          'card_already_responded',
+          `Card ${input.cardId} is no longer open (status=${String(cardRow.card_status ?? cardPayload.status)})`,
+        )
+      }
+      const card: InteractiveCard = cardPayload.card
+      if (card.type !== 'approval_gate') {
+        throw new HttpError(
+          400,
+          'invalid_card_type',
+          `Dev simulated checkout only supports approval_gate cards (got ${card.type})`,
+        )
+      }
+
+      const acc = await this.ensureCreditAccountTx(client, subject)
+      const quoteCredits = card.quote?.credits ?? 0
+      const neededCredits = Math.max(0, quoteCredits - acc.balanceCredits)
+      let simulatedTopupCredits = 0
+      let creditLedgerEntry: CreditLedgerEntry | null = null
+
+      if (neededCredits > 0) {
+        const topped = await this.applyCreditDepositTx(
+          client,
+          subject,
+          'topup',
+          neededCredits,
+          `Dev simulated checkout (${input.paymentMethod})`,
+          `devsim:${project.id}:${effectiveKey}`,
+          {
+            paymentMethod: input.paymentMethod,
+            projectId: project.id,
+            cardId: input.cardId,
+          },
+        )
+        simulatedTopupCredits = neededCredits
+        creditLedgerEntry = topped.entry
+      }
+
+      let creditHold: CreditHold | null = null
+      let nextActiveHoldId = project.activeHoldId
+      const mustHold = Boolean(
+        quoteCredits > 0 && (card.requireCreditHold || project.workflowMode === 'consult'),
+      )
+
+      if (mustHold) {
+        if (project.activeHoldId) {
+          const activeHoldRes = await client.query(
+            `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
+            [project.activeHoldId],
+          )
+          if (activeHoldRes.rows[0]?.status === 'held') {
+            throw new HttpError(
+              409,
+              'active_hold_exists',
+              `Project ${project.id} already has an active credit hold (${project.activeHoldId})`,
+            )
+          }
+        }
+        const held = await this.holdCreditsTx(client, {
+          subject,
+          projectId: project.id,
+          cardId: input.cardId,
+          amountCredits: quoteCredits,
+          reason: `Hold for approval_gate ${input.cardId}`,
+          idempotencyKey: `hold:${project.id}:${effectiveKey}`,
+        })
+        creditHold = held.hold
+        creditLedgerEntry = held.entry
+        nextActiveHoldId = held.hold.id
+      }
+
+      const nextPaymentStatus: PaymentStatus = creditHold ? 'held' : 'paid'
+      const updatedCardPayload: EventPayload = {
+        ...cardPayload,
+        status: 'responded',
+      }
+      await client.query(
+        `UPDATE project_events SET card_status = 'responded', payload = $2::jsonb WHERE seq = $1`,
+        [cardRow.seq, JSON.stringify(updatedCardPayload)],
+      )
+
+      const updatedProjRes = await client.query(
+        `UPDATE projects
+         SET status = 'in_progress', active_hold_id = $2, upload_unlocked = TRUE,
+             payment_status = $3, updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [project.id, nextActiveHoldId, nextPaymentStatus],
+      )
+
+      const { event, deduplicated } = await this.appendEventTx(
+        client,
+        project.id,
+        { role: 'customer', id: subject },
+        {
+          kind: 'card_response',
+          cardId: input.cardId,
+          cardType: 'approval_gate',
+          action: 'approve',
+          creditHoldId: creditHold?.id,
+        },
+        effectiveKey,
+      )
+
+      const refreshedProjRes = await client.query(`SELECT * FROM projects WHERE id = $1`, [
+        project.id,
+      ])
+      return {
+        event,
+        creditHold,
+        creditLedgerEntry,
+        project: mapProject(refreshedProjRes.rows[0] ?? updatedProjRes.rows[0]!),
+        simulatedTopupCredits,
+        deduplicated,
+      }
+    })
+
+    if (!result.deduplicated) {
+      this.notifyProject(input.projectId, result.event)
+    }
+    return {
+      event: result.event,
+      creditHold: result.creditHold,
+      creditLedgerEntry: result.creditLedgerEntry,
+      project: result.project,
+      simulatedTopupCredits: result.simulatedTopupCredits,
+    }
+  }
+
+  async unlockUpload(
+    projectId: string,
+    agentIdHeader: string | undefined,
+    rawBody: unknown,
+  ): Promise<{ project: Project }> {
+    const body = UnlockUploadRequestSchema.parse(rawBody)
+
+    const result = await withTransaction(this.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const project = mapProject(projRes.rows[0])
+      const agentId = agentIdHeader ?? project.claimedBy ?? 'container-runtime'
+
+      await client.query(
+        `UPDATE projects SET upload_unlocked = TRUE, updated_at = NOW() WHERE id = $1`,
+        [project.id],
+      )
+
+      const { event } = await this.appendEventTx(
+        client,
+        project.id,
+        { role: 'system', id: agentId },
+        {
+          kind: 'milestone',
+          stageId: project.currentStageId ?? 'consult',
+          label: '材料上传已解锁',
+          status: 'completed',
+          summary: body.reason?.trim() || '顾问已为您开放材料上传通道，可以直接上传需求文件。',
+          lane: 'system',
+        },
+      )
+
+      const updated = await client.query(`SELECT * FROM projects WHERE id = $1`, [project.id])
+      return { project: mapProject(updated.rows[0]!), event }
+    })
+
+    this.notifyProject(projectId, result.event)
+    return { project: result.project }
+  }
+
+  async updateStudioStatus(
+    projectId: string,
+    rawBody: unknown,
+  ): Promise<{ project: Project; studioStatus: StudioStatusSummary }> {
+    const body = UpdateStudioStatusRequestSchema.parse(rawBody)
+    const studioStatus = StudioStatusSummarySchema.parse({
+      state: body.state,
+      taskType: body.taskType ?? null,
+      summary: body.summary ?? null,
+      startedAt: body.startedAt ?? null,
+      updatedAt: new Date().toISOString(),
+    })
+
+    const { rows } = await this.pool.query(
+      `UPDATE projects
+       SET studio_status = $2::jsonb, updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [projectId, JSON.stringify(studioStatus)],
+    )
+    if (!rows[0]) {
+      throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+    }
+    const project = mapProject(rows[0])
+    this.notifyStudioStatus(project.id, studioStatus)
+    return { project, studioStatus }
   }
 
   async purgeProject(
@@ -2165,6 +2553,10 @@ function mapProject(row: Record<string, unknown>): Project {
     subject: String(row.subject),
     title: String(row.title),
     status: row.status as ProjectStatus,
+    workflowMode: (row.workflow_mode === 'consult' ? 'consult' : 'direct') as WorkflowMode,
+    paymentStatus: (row.payment_status ?? 'unpaid') as PaymentStatus,
+    uploadUnlocked: row.upload_unlocked !== undefined ? Boolean(row.upload_unlocked) : true,
+    studioStatus: row.studio_status ? StudioStatusSummarySchema.parse(row.studio_status) : null,
     currentStageId: row.current_stage_id ? String(row.current_stage_id) : null,
     intakeData: (row.intake_data ?? {}) as Record<string, unknown>,
     mountedVaultProfileId: row.mounted_vault_profile_id ? String(row.mounted_vault_profile_id) : null,

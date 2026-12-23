@@ -36,6 +36,10 @@ const SCHEMA_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_projects_subject_created ON projects (subject, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_projects_status_created ON projects (status, created_at DESC)`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS workflow_mode TEXT NOT NULL DEFAULT 'direct'`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'unpaid'`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS upload_unlocked BOOLEAN NOT NULL DEFAULT TRUE`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS studio_status JSONB`,
 
   `CREATE TABLE IF NOT EXISTS project_events (
     seq BIGSERIAL PRIMARY KEY,
@@ -156,6 +160,7 @@ const SCHEMA_STATEMENTS: string[] = [
     password_hash TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `CREATE INDEX IF NOT EXISTS idx_customer_accounts_subject ON customer_accounts (subject)`,
 
   `CREATE TABLE IF NOT EXISTS topup_orders (
     id TEXT PRIMARY KEY,

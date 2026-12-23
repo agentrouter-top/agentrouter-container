@@ -23,7 +23,10 @@ import {
   RespondCardRequestSchema,
   SafeRelativePathSchema,
   SandboxAreaSchema,
+  StudioStatusSummarySchema,
   TopUpCreditsRequestSchema,
+  UnlockUploadRequestSchema,
+  UpdateStudioStatusRequestSchema,
   UpsertVaultItemInputSchema,
   type CapabilityCatalog,
   type ContainerDefinition,
@@ -32,12 +35,14 @@ import {
   type CreditLedgerEntry,
   type DeliverableFileRef,
   type InteractiveCard,
+  type PaymentStatus,
   type Project,
   type ProjectEvent,
   type ProjectStatus,
   type SandboxFile,
   type VaultItem,
   type VaultProfile,
+  type WorkflowMode,
 } from '@agentrouter-top/container-protocol'
 
 export const DEFAULT_GENERIC_CONTAINER: ContainerDefinition = ContainerDefinitionSchema.parse({
@@ -934,6 +939,42 @@ export class InMemoryContainerServer {
       return
     }
 
+    if (method === 'POST' && rest === '/studio-status') {
+      const body = UpdateStudioStatusRequestSchema.parse(await readJsonBody(req))
+      const studioStatus = StudioStatusSummarySchema.parse({
+        state: body.state,
+        taskType: body.taskType ?? null,
+        summary: body.summary ?? null,
+        startedAt: body.startedAt ?? null,
+        updatedAt: nowIso(),
+      })
+      project.studioStatus = studioStatus
+      project.updatedAt = nowIso()
+      sendJson(res, 200, { project, studioStatus })
+      return
+    }
+
+    if (method === 'POST' && rest === '/unlock-upload') {
+      const body = UnlockUploadRequestSchema.parse(await readJsonBody(req))
+      const agentId = headerStr(req, 'x-agent-id') ?? project.claimedBy ?? 'container-runtime'
+      project.uploadUnlocked = true
+      project.updatedAt = nowIso()
+      this.appendEvent(
+        project,
+        { role: 'system', id: agentId },
+        {
+          kind: 'milestone',
+          stageId: project.currentStageId ?? 'consult',
+          label: '材料上传已解锁',
+          status: 'completed',
+          summary: body.reason?.trim() || '顾问已为您开放材料上传通道，可以直接上传需求文件。',
+          lane: 'system',
+        },
+      )
+      sendJson(res, 200, { project })
+      return
+    }
+
     throw new HttpFailure(404, 'not_found', `Bridge route not found: ${method} ${pathname}`)
   }
 
@@ -1042,13 +1083,20 @@ export class InMemoryContainerServer {
         }
       }
       const ts = nowIso()
+      const workflowMode: WorkflowMode = body.workflowMode ?? 'direct'
+      const paymentStatus: PaymentStatus = 'unpaid'
+      const uploadUnlocked = workflowMode === 'direct'
       const project: Project = {
         id: `prj_${randomUUID().slice(0, 12)}`,
         containerId: this.container.id,
         subject,
         title: body.title,
         status: 'open',
-        currentStageId: this.container.stages[0]?.id ?? null,
+        workflowMode,
+        paymentStatus,
+        uploadUnlocked,
+        studioStatus: null,
+        currentStageId: workflowMode === 'consult' ? 'consult' : (this.container.stages[0]?.id ?? null),
         intakeData: body.intakeData,
         mountedVaultProfileId: body.mountedVaultProfileId ?? null,
         claimedBy: null,
@@ -1106,11 +1154,12 @@ export class InMemoryContainerServer {
         attachments?: unknown
         idempotencyKey?: unknown
       }
-      if (typeof raw.body !== 'string' || !raw.body.trim()) {
+      const attachments = Array.isArray(raw.attachments) ? raw.attachments : []
+      const trimmedBody = typeof raw.body === 'string' ? raw.body.trim() : ''
+      if (!trimmedBody && attachments.length === 0) {
         throw new HttpFailure(400, 'invalid_message', 'Message body must be a non-empty string')
       }
       const format = raw.format === 'markdown' ? 'markdown' : 'plain'
-      const attachments = Array.isArray(raw.attachments) ? raw.attachments : []
       const idempotencyKey =
         typeof raw.idempotencyKey === 'string' && raw.idempotencyKey.trim()
           ? raw.idempotencyKey.trim()
@@ -1123,7 +1172,7 @@ export class InMemoryContainerServer {
         { role: 'customer', id: subject },
         {
           kind: 'text',
-          body: raw.body.trim(),
+          body: trimmedBody || '[语音消息]',
           format,
           attachments,
         },
@@ -1153,7 +1202,12 @@ export class InMemoryContainerServer {
       const committedVaultItems: VaultItem[] = []
 
       if (cardRec.card.type === 'approval_gate') {
-        if (body.action === 'approve' && cardRec.card.requireCreditHold && cardRec.card.quote && cardRec.card.quote.credits > 0) {
+        const mustHold = Boolean(
+          cardRec.card.quote &&
+            cardRec.card.quote.credits > 0 &&
+            (cardRec.card.requireCreditHold || project.workflowMode === 'consult'),
+        )
+        if (body.action === 'approve' && mustHold && cardRec.card.quote) {
           const held = this.holdCredits(
             subject,
             project.id,
@@ -1166,6 +1220,8 @@ export class InMemoryContainerServer {
           creditLedgerEntry = held.entry
           chargedCredits = cardRec.card.quote.credits
           project.activeHoldId = held.hold.id
+          project.uploadUnlocked = true
+          project.paymentStatus = 'held'
           project.status = 'in_progress'
         } else if (body.action === 'reject') {
           if (project.activeHoldId) {
@@ -1173,6 +1229,10 @@ export class InMemoryContainerServer {
             project.activeHoldId = null
           }
           project.status = 'cancelled'
+        } else if (body.action === 'approve') {
+          project.uploadUnlocked = true
+          project.paymentStatus = 'paid'
+          project.status = 'in_progress'
         } else {
           project.status = 'in_progress'
         }

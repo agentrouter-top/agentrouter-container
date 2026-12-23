@@ -33,6 +33,23 @@ export const PROJECT_STATUSES = [
 export const ProjectStatusSchema = z.enum(PROJECT_STATUSES)
 export type ProjectStatus = z.infer<typeof ProjectStatusSchema>
 
+export const WORKFLOW_MODES = ['consult', 'direct'] as const
+export const WorkflowModeSchema = z.enum(WORKFLOW_MODES)
+export type WorkflowMode = z.infer<typeof WorkflowModeSchema>
+
+export const PAYMENT_STATUSES = ['unpaid', 'held', 'paid', 'waived'] as const
+export const PaymentStatusSchema = z.enum(PAYMENT_STATUSES)
+export type PaymentStatus = z.infer<typeof PaymentStatusSchema>
+
+export const StudioStatusSummarySchema = z.object({
+  state: z.enum(['idle', 'running']).default('idle'),
+  taskType: z.string().min(1).nullable().default(null),
+  summary: z.string().nullable().default(null),
+  startedAt: z.string().datetime().nullable().default(null),
+  updatedAt: z.string().datetime().nullable().default(null),
+})
+export type StudioStatusSummary = z.infer<typeof StudioStatusSummarySchema>
+
 export const ProjectSchema = z.object({
   id: z.string().min(1),
   containerId: z.string().min(1),
@@ -40,6 +57,10 @@ export const ProjectSchema = z.object({
   subject: z.string().min(1),
   title: z.string().min(1),
   status: ProjectStatusSchema,
+  workflowMode: WorkflowModeSchema.default('direct'),
+  paymentStatus: PaymentStatusSchema.default('unpaid'),
+  uploadUnlocked: z.boolean().default(true),
+  studioStatus: StudioStatusSummarySchema.nullable().default(null),
   currentStageId: z.string().min(1).nullable().default(null),
   intakeData: z.record(z.string(), z.unknown()).default({}),
   mountedVaultProfileId: z.string().min(1).nullable().default(null),
@@ -54,6 +75,7 @@ export type Project = z.infer<typeof ProjectSchema>
 
 export const CreateProjectInputSchema = z.object({
   title: z.string().trim().min(1).max(200),
+  workflowMode: WorkflowModeSchema.default('direct'),
   intakeData: z.record(z.string(), z.unknown()).default({}),
   mountedVaultProfileId: z.string().min(1).nullable().optional(),
 })

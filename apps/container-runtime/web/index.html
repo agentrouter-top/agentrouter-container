@@ -2,517 +2,385 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Business Container</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>服务交付工作室</title>
   <link
     rel="icon"
     type="image/svg+xml"
-    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23162420'/%3E%3Crect x='7' y='7' width='5' height='18' rx='1.5' fill='%239E472A'/%3E%3Crect x='15' y='7' width='10' height='4' rx='1' fill='%23F2EFE9'/%3E%3Crect x='15' y='14' width='10' height='4' rx='1' fill='%23A67C2E'/%3E%3Crect x='15' y='21' width='7' height='4' rx='1' fill='%23F2EFE9'/%3E%3C/svg%3E"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23C25E3C'/%3E%3Cpath d='M9 10h14v3H9zm0 5h10v3H9zm0 5h14v3H9z' fill='%23FFFDF9'/%3E%3C/svg%3E"
   />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div id="app" class="app-shell">
-    <!-- Top Engagement & Atelier Bar -->
-    <header class="topbar">
+  <div id="app" class="studio-shell">
+    <!-- Top Warm Studio Header -->
+    <header class="studio-topbar">
       <div class="topbar-left">
         <button
-          id="btn-mobile-menu"
+          id="btn-projects-drawer"
           type="button"
-          class="btn btn-ghost icon-btn mobile-only"
-          aria-label="打开项目导航"
-          aria-expanded="false"
+          class="icon-touch-btn"
+          aria-label="打开委托记录与菜单"
+          title="委托记录"
         >
-          <span class="hamburger-lines" aria-hidden="true"></span>
+          <span class="menu-bars" aria-hidden="true"></span>
         </button>
-        <div id="brand-mark" class="brand-mark" aria-hidden="true"></div>
-        <div class="topbar-brand">
-          <h1 id="brand-title" class="brand-title">Business Container</h1>
-          <p id="brand-subtitle" class="brand-subtitle"></p>
+        <div class="brand-badge" aria-hidden="true"></div>
+        <div class="brand-copy">
+          <h1 id="brand-title" class="brand-title">服务交付工作室</h1>
+          <div id="frontdesk-status-pill" class="frontdesk-status-pill">
+            <span class="frontdesk-dot is-online" aria-hidden="true"></span>
+            <span class="frontdesk-label">顾问在线 · 即时响应</span>
+          </div>
         </div>
       </div>
 
-      <div class="topbar-actions">
-        <button
-          id="credit-summary"
-          type="button"
-          class="credit-summary hidden"
-          title="查看积分余额、托管预冻结与按结果计费账本（¥1 = 100 积分）"
-        ></button>
-        <button id="btn-inspector-toggle" type="button" class="btn btn-secondary hidden">
-          工作区账本与文件
+      <div class="topbar-right">
+        <button id="btn-quick-upload" type="button" class="top-pill-btn">
+          快捷上传
         </button>
-        <button id="btn-vault-toggle" type="button" class="btn btn-secondary hidden">
-          资料库
+        <button id="btn-account-drawer" type="button" class="top-pill-btn top-pill-account">
+          <span id="account-pill-label">账户</span>
         </button>
-        <div id="identity-controls" class="identity-controls"></div>
       </div>
     </header>
 
-    <!-- Authentication Gate (local_account / dev_header / oidc) -->
-    <main id="auth-gate" class="auth-gate hidden">
-      <section class="auth-sheet">
-        <div class="auth-atelier-rule">
-          <span class="atelier-kicker" id="auth-kicker">ATELIER WORKSPACE</span>
-          <h2 id="auth-title" class="display-heading">登录工作台</h2>
-          <p id="auth-welcome" class="auth-welcome"></p>
+    <!-- Non-blocking Background Studio Status Strip -->
+    <div id="studio-status-strip" class="studio-status-strip hidden" aria-live="polite"></div>
+
+    <!-- Contextual Banner (e.g. Payment unlocked / Sandbox purged) -->
+    <div id="workroom-banner" class="studio-banner hidden" role="status"></div>
+
+    <!-- Main Centered Studio Viewport -->
+    <main class="studio-main">
+      <!-- 1. Zero-Login Warm Consultation Welcome View -->
+      <section id="view-welcome" class="welcome-scroll">
+        <div class="welcome-container">
+          <div class="welcome-greeting-card">
+            <div class="consultant-intro">
+              <div class="consultant-avatar" aria-hidden="true">顾</div>
+              <div>
+                <div class="consultant-name">您的专属服务顾问</div>
+                <div class="consultant-role">先聊需求 · 确认方案后付款 · 再传文件交付</div>
+              </div>
+            </div>
+
+            <h2 class="welcome-heading">您好，今天想为您准备哪份交付成果？</h2>
+            <p id="welcome-copy" class="welcome-copy">
+              不用先填复杂表格，也不用先付款。直接打字或按住说话告诉我您的需求、大致时间和重点要求，我先帮您梳理方案与透明报价。
+            </p>
+
+            <div id="starter-chips" class="starter-chips">
+              <button
+                type="button"
+                class="starter-chip"
+                data-starter-prompt="我想做一份项目投标技术方案，预计下周截标，想先咨询下方案和报价"
+              >
+                我想做一份投标技术方案，先聊聊方案和报价
+              </button>
+              <button
+                type="button"
+                class="starter-chip"
+                data-starter-prompt="材料还在整理中，想先语音沟通一下核心要求和交付周期"
+              >
+                材料还没整理好，想先口头沟通要求
+              </button>
+            </div>
+
+            <div class="welcome-shortcut-row">
+              <button id="btn-welcome-quick-upload" type="button" class="shortcut-link-btn">
+                我是老客户，直接上传材料交付 ›
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Live Consultation & Delivery Timeline -->
+      <section id="view-workroom" class="workroom hidden">
+        <div class="workroom-subheader">
+          <div class="workroom-subheader-info">
+            <h2 id="workroom-title" class="workroom-project-title"></h2>
+            <span id="workroom-phase-text" class="workroom-phase-text"></span>
+          </div>
+          <div class="workroom-subheader-actions">
+            <button id="btn-studio-drawer" type="button" class="compact-pill-btn">
+              进度与文件
+            </button>
+          </div>
         </div>
 
-        <!-- local_account mode -->
-        <div id="auth-local-panel" class="hidden">
-          <div class="tab-strip" role="tablist">
-            <button
-              id="tab-local-login"
-              type="button"
-              class="tab-btn active"
-              role="tab"
-              aria-selected="true"
-            >
-              账号登录
-            </button>
-            <button
-              id="tab-local-register"
-              type="button"
-              class="tab-btn"
-              role="tab"
-              aria-selected="false"
-            >
-              注册新账号
+        <div id="timeline-scroll" class="timeline-scroll">
+          <div id="timeline" class="timeline"></div>
+        </div>
+      </section>
+
+      <!-- 3. Returning-Customer Quick Upload View (workflowMode: 'direct') -->
+      <section id="view-quick-upload" class="quick-upload-scroll hidden">
+        <div class="quick-upload-card">
+          <div class="quick-upload-head">
+            <div>
+              <h2 class="quick-upload-title">老客户快捷上传交付</h2>
+              <p class="muted small">上传招标或参考资料后，工作室将直接启动拆解与编制制作。</p>
+            </div>
+            <button id="btn-quick-back" type="button" class="btn btn-ghost btn-touch">
+              返回咨询
             </button>
           </div>
 
-          <form id="local-login-form" class="stack">
+          <form id="quick-upload-form" class="stack">
             <label class="field">
-              <span>用户名 <strong class="req">*</strong></span>
-              <input
-                id="local-login-username"
-                name="username"
-                type="text"
-                required
-                autocomplete="username"
-                placeholder="输入您的用户名"
-              />
+              <span>选择交付材料 *</span>
+              <div class="file-drop-box">
+                <input id="quick-files-input" type="file" multiple required />
+                <div id="quick-files-preview" class="muted small">支持 PDF、Word、Excel、ZIP 等常见格式</div>
+              </div>
             </label>
-            <label class="field">
-              <span>密码 <strong class="req">*</strong></span>
-              <input
-                id="local-login-password"
-                name="password"
-                type="password"
-                required
-                autocomplete="current-password"
-                placeholder="输入密码"
-              />
-            </label>
-            <button id="btn-local-login" type="submit" class="btn btn-primary full-width">
-              登录并进入工作台
-            </button>
-          </form>
 
-          <form id="local-register-form" class="stack hidden">
             <label class="field">
-              <span>用户名 <strong class="req">*</strong></span>
+              <span>项目名称（可选，留空自动按文件名生成）</span>
               <input
-                id="local-reg-username"
-                name="username"
+                id="quick-title-input"
                 type="text"
-                required
-                minlength="2"
-                maxlength="64"
-                autocomplete="username"
-                placeholder="例如：acme_corp"
+                maxlength="200"
+                placeholder="例如：智慧园区信息化投标项目"
               />
             </label>
+
+            <div id="quick-vault-container" class="field hidden"></div>
+
             <label class="field">
-              <span>显示名称（可选）</span>
-              <input
-                id="local-reg-name"
-                name="name"
-                type="text"
-                maxlength="128"
-                autocomplete="name"
-                placeholder="例如：星辰科技商务部"
-              />
+              <span>补充要求（可选）</span>
+              <textarea
+                id="quick-notes-input"
+                rows="2"
+                placeholder="例如：重点关注评分表第 3 部分，下周二前需初稿"
+              ></textarea>
             </label>
-            <label class="field">
-              <span>设置密码 <strong class="req">*</strong></span>
-              <input
-                id="local-reg-password"
-                name="password"
-                type="password"
-                required
-                minlength="6"
-                autocomplete="new-password"
-                placeholder="至少 6 位字符"
-              />
-            </label>
-            <button id="btn-local-register" type="submit" class="btn btn-primary full-width">
-              创建账号并进入
-            </button>
+
+            <div id="quick-optional-fields" class="stack-sm"></div>
+
+            <p id="quick-upload-error" class="error-text hidden"></p>
+
+            <div class="quick-upload-actions">
+              <button id="btn-quick-submit" type="submit" class="btn btn-primary btn-touch full-width">
+                立即上传并启动交付
+              </button>
+              <span id="quick-upload-status" class="muted small"></span>
+            </div>
           </form>
         </div>
+      </section>
 
-        <!-- dev_header mode -->
-        <div id="auth-dev-panel" class="hidden">
-          <form id="dev-signin-form" class="stack">
-            <label class="field">
-              <span>Subject ID <strong class="req">*</strong></span>
-              <input
-                id="dev-subject-input"
-                name="subject"
-                type="text"
-                required
-                placeholder="例如：pilot_customer_01"
-                autocomplete="username"
-              />
-            </label>
-            <label class="field">
-              <span>显示名称（可选）</span>
-              <input
-                id="dev-name-input"
-                name="name"
-                type="text"
-                placeholder="例如：华盛商业顾问"
-              />
-            </label>
-            <button type="submit" class="btn btn-primary full-width">进入工作台（Dev）</button>
-          </form>
+      <!-- 4. OIDC Sign-in View (only when authMode === 'oidc' && !authenticated) -->
+      <section id="view-oidc-gate" class="welcome-scroll hidden">
+        <div class="welcome-container">
+          <div class="welcome-greeting-card">
+            <h2 class="welcome-heading">请先完成身份认证</h2>
+            <p class="welcome-copy">当前工作室启用了统一身份认证，登录后即可开始咨询与材料交付。</p>
+            <a id="oidc-login-link" class="btn btn-primary btn-touch" href="/api/container/v1/auth/oidc/login">
+              前往统一身份认证登录
+            </a>
+          </div>
         </div>
-
-        <!-- oidc mode -->
-        <div id="auth-oidc-panel" class="hidden">
-          <p class="muted small">使用统一身份认证单点登录以访问您的项目沙箱与资料库。</p>
-          <a id="oidc-login-link" class="btn btn-primary full-width" href="/api/container/v1/auth/oidc/login">
-            前往统一身份认证登录
-          </a>
-        </div>
-
-        <p id="auth-error" class="error-text hidden"></p>
       </section>
     </main>
 
-    <!-- 3-Zone Editorial Workspace -->
-    <div id="workspace" class="workspace hidden">
-      <div id="mobile-backdrop" class="backdrop hidden"></div>
+    <!-- Sticky Bottom WeChat-Style Voice + Text Composer -->
+    <footer id="composer-dock" class="composer-dock">
+      <div class="composer-inner">
+        <div id="composer-attachments-strip" class="composer-attachments hidden"></div>
 
-      <!-- Zone 1: Left Deep Cypress Rail -->
-      <aside id="sidebar" class="sidebar" aria-label="项目目录">
-        <div class="sidebar-top">
-          <div class="sidebar-section-label">项目委托目录</div>
-          <button id="btn-new-project" type="button" class="btn btn-copper full-width">
-            + 提交新需求
+        <div class="composer-toolbar-row">
+          <button
+            id="btn-composer-lock"
+            type="button"
+            class="attach-pill-btn is-locked hidden"
+            title="付款后即可上传文件"
+          >
+            🔒 付款后可传文件
           </button>
+
+          <label id="lbl-composer-attach" class="attach-pill-btn hidden" title="上传参考文件">
+            📎 上传材料
+            <input id="composer-file-input" type="file" multiple hidden />
+          </label>
         </div>
 
-        <div id="project-list" class="project-list"></div>
-
-        <div id="rail-wallet" class="rail-wallet">
-          <div class="rail-wallet-header">
-            <span class="rail-wallet-title">积分账户</span>
-            <span class="rail-wallet-rate mono">¥1 = 100 积分</span>
-          </div>
-          <div id="rail-wallet-balance" class="rail-wallet-balance mono">0 积分</div>
-          <div id="rail-wallet-held" class="rail-wallet-held mono">预冻结: 0 积分</div>
-          <button id="btn-rail-credits" type="button" class="btn btn-rail full-width">
-            账本明细与充值
+        <form id="chat-form" class="composer-main-row">
+          <button
+            id="btn-composer-mode"
+            type="button"
+            class="mode-toggle-btn"
+            aria-label="切换语音或键盘输入"
+            title="切换语音/文字"
+          >
+            <span id="composer-mode-icon" aria-hidden="true">🎙️</span>
           </button>
-        </div>
-      </aside>
 
-      <!-- Zone 2: Center Editorial Timeline & Intake -->
-      <main class="main-pane">
-        <!-- New Requirement Sheet -->
-        <section id="view-new-project" class="panel-scroll hidden">
-          <div class="editorial-sheet">
-            <div class="sheet-header">
-              <span class="atelier-kicker">NEW COMMISSION</span>
-              <h2 class="display-heading">提交业务需求</h2>
-              <p id="intake-welcome" class="muted"></p>
-            </div>
-
-            <div id="intake-fee-preview" class="fee-banner hidden"></div>
-
-            <form id="new-project-form" class="stack">
-              <label class="field">
-                <span>项目名称 <strong class="req">*</strong></span>
-                <input
-                  id="project-title-input"
-                  name="title"
-                  type="text"
-                  required
-                  maxlength="200"
-                  placeholder="请输入清晰的项目标题"
-                />
-              </label>
-              <div id="intake-fields-container" class="stack"></div>
-              <div id="vault-mount-container" class="field hidden"></div>
-              <div id="intake-extra-files" class="field">
-                <span>附带参考资料</span>
-                <input id="intake-generic-files" type="file" multiple />
-                <div id="intake-file-preview" class="muted small"></div>
-              </div>
-              <div class="form-actions">
-                <button id="btn-submit-project" type="submit" class="btn btn-primary">
-                  创建委托项目
-                </button>
-                <span id="intake-status" class="muted small"></span>
-              </div>
-              <p id="intake-error" class="error-text hidden"></p>
-            </form>
-          </div>
-        </section>
-
-        <!-- Live Project Workroom -->
-        <section id="view-workroom" class="workroom hidden">
-          <div class="workroom-header">
-            <div class="workroom-title-block">
-              <h2 id="workroom-title" class="display-heading"></h2>
-              <div id="workroom-meta" class="workroom-meta mono"></div>
-            </div>
-            <div class="workroom-actions">
-              <label class="btn btn-secondary file-btn">
-                上传材料
-                <input id="workroom-file-input" type="file" multiple hidden />
-              </label>
-              <button id="btn-purge-project" type="button" class="btn btn-danger">
-                销毁沙箱
-              </button>
-            </div>
-          </div>
-
-          <div id="workroom-stages" class="stages-track hidden" aria-label="交付阶段"></div>
-          <div id="workroom-banner" class="banner hidden"></div>
-
-          <div id="timeline-scroll" class="timeline-scroll">
-            <div id="timeline" class="timeline"></div>
-          </div>
-
-          <form id="chat-form" class="composer">
-            <div class="composer-inner">
-              <div id="composer-attachments-strip" class="composer-attachments hidden"></div>
-              <div class="composer-row">
-                <label class="btn btn-secondary file-btn composer-attach-btn" title="附带文件发送">
-                  + 附件
-                  <input id="chat-file-input" type="file" multiple hidden />
-                </label>
-                <input
-                  id="chat-input"
-                  type="text"
-                  placeholder="补充说明、确认要点或向交付专员留言…"
-                  autocomplete="off"
-                />
-                <button id="btn-chat-send" type="submit" class="btn btn-primary">发送</button>
-              </div>
-            </div>
-          </form>
-        </section>
-
-        <!-- Empty Atelier State -->
-        <section id="view-empty" class="empty-state">
-          <div class="empty-sheet">
-            <span class="atelier-kicker">READY TO COMMISSION</span>
-            <h2 class="display-heading" id="empty-title">开始新的业务交付委托</h2>
-            <p id="empty-copy" class="muted">
-              选择左侧已有项目，或提交一份新的业务需求与参考文档。按节点确认与结果里程碑结算。
-            </p>
-            <div id="empty-fee-summary" class="fee-banner hidden"></div>
-            <div class="form-actions">
-              <button id="btn-empty-new" type="button" class="btn btn-primary">+ 提交新需求</button>
-              <button id="btn-empty-credits" type="button" class="btn btn-secondary">
-                查看计费规则与积分账户
-              </button>
-            </div>
-          </div>
-        </section>
-      </main>
-
-      <!-- Zone 3: Right Sandbox & Outcome Ledger Inspector -->
-      <aside id="inspector-pane" class="inspector-pane hidden" aria-label="沙箱与账本检查器">
-        <div class="inspector-header">
-          <div>
-            <div class="atelier-kicker">SANDBOX &amp; LEDGER</div>
-            <h3 class="inspector-title">项目账本与沙箱文件</h3>
-          </div>
-          <button id="btn-inspector-close" type="button" class="btn btn-ghost compact-btn">
-            收起
-          </button>
-        </div>
-
-        <div class="inspector-body stack">
-          <section class="inspector-section">
-            <div class="inspector-section-head">
-              <h4>按结果计费摘要</h4>
-              <button id="btn-inspector-ledger" type="button" class="link-btn">完整账本</button>
-            </div>
-            <div id="inspector-outcome-summary" class="ledger-summary-box"></div>
-          </section>
-
-          <section class="inspector-section">
-            <div class="inspector-section-head">
-              <h4>沙箱文件分区</h4>
-              <span id="inspector-file-count" class="mono muted small">0 个文件</span>
-            </div>
-            <div id="inspector-files-grouped" class="stack-sm"></div>
-          </section>
-
-          <section class="inspector-section">
-            <div class="inspector-section-head">
-              <h4>项目数据治理</h4>
-            </div>
-            <p class="muted small">
-              销毁项目将永久删除沙箱物理文件、脱敏时间线记录，并自动退回未结算的预冻结积分；企业资料库已沉淀内容不受影响。
-            </p>
-            <button id="btn-inspector-purge" type="button" class="btn btn-danger full-width">
-              确认销毁当前项目
+          <!-- Text Input Mode -->
+          <div id="composer-text-wrap" class="composer-text-wrap">
+            <textarea
+              id="chat-input"
+              rows="1"
+              placeholder="输入消息或补充要求…"
+              autocomplete="off"
+            ></textarea>
+            <button id="btn-chat-send" type="submit" class="btn btn-primary composer-send-btn">
+              发送
             </button>
-          </section>
-        </div>
-      </aside>
+          </div>
+
+          <!-- WeChat Hold-to-Talk Mode -->
+          <div id="composer-voice-wrap" class="composer-voice-wrap hidden">
+            <button
+              id="btn-hold-talk"
+              type="button"
+              class="hold-talk-btn"
+              aria-label="按住说话"
+            >
+              <span class="hold-talk-label">按住 说话</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </footer>
+
+    <!-- Floating WeChat-style Recording HUD -->
+    <div id="voice-hud" class="voice-hud hidden" role="status" aria-live="assertive">
+      <div id="voice-hud-bars" class="voice-hud-bars" aria-hidden="true">
+        <span class="voice-hud-bar"></span>
+        <span class="voice-hud-bar"></span>
+        <span class="voice-hud-bar"></span>
+        <span class="voice-hud-bar"></span>
+        <span class="voice-hud-bar"></span>
+        <span class="voice-hud-bar"></span>
+        <span class="voice-hud-bar"></span>
+      </div>
+      <div id="voice-hud-timer" class="voice-hud-timer">0:00 / 1:00</div>
+      <div id="voice-hud-status" class="voice-hud-status">正在录音…</div>
+      <div id="voice-hud-hint" class="voice-hud-hint">松开发送 · 上滑取消</div>
     </div>
 
-    <!-- Reusable Customer Vault Drawer -->
-    <aside id="vault-drawer" class="drawer hidden" aria-label="资料库">
-      <div class="drawer-header">
-        <div>
-          <span class="atelier-kicker">REUSABLE VAULT</span>
-          <h2 id="vault-drawer-title" class="display-heading">企业资料库</h2>
-        </div>
-        <button id="btn-vault-close" type="button" class="btn btn-secondary">关闭</button>
+    <!-- Toast Notification -->
+    <div id="studio-toast" class="studio-toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Drawer Backdrop -->
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+
+    <!-- Slide-over Drawer: Projects & Consultation Switcher (Left) -->
+    <aside id="drawer-projects" class="studio-drawer drawer-left hidden" aria-label="委托记录">
+      <div class="studio-drawer-head">
+        <h3>委托记录与入口</h3>
+        <button id="btn-close-projects" type="button" class="btn btn-ghost btn-touch">关闭</button>
       </div>
-      <div class="drawer-body stack">
-        <div class="section-block">
-          <h3>资料档案库</h3>
-          <select id="vault-profile-select" class="input"></select>
+      <div id="projects-drawer-body" class="studio-drawer-body"></div>
+    </aside>
+
+    <!-- Slide-over Drawer: Background Studio Progress & Files (Right) -->
+    <aside id="drawer-studio" class="studio-drawer drawer-right hidden" aria-label="工作室进度与文件">
+      <div class="studio-drawer-head">
+        <h3>交付进度与文件</h3>
+        <button id="btn-close-studio" type="button" class="btn btn-ghost btn-touch">关闭</button>
+      </div>
+      <div id="studio-drawer-body" class="studio-drawer-body"></div>
+    </aside>
+
+    <!-- Slide-over Drawer: Account, Guest Binding & Enterprise Vault (Right) -->
+    <aside id="drawer-account" class="studio-drawer drawer-right hidden" aria-label="账户与资料库">
+      <div class="studio-drawer-head">
+        <h3>账户与企业资料库</h3>
+        <button id="btn-close-account" type="button" class="btn btn-ghost btn-touch">关闭</button>
+      </div>
+      <div class="studio-drawer-body stack">
+        <div id="account-drawer-section" class="stack"></div>
+
+        <section id="vault-drawer-section" class="drawer-section hidden">
+          <h4 id="vault-drawer-title">企业资料库</h4>
+          <select id="vault-profile-select"></select>
           <form id="vault-create-profile-form" class="inline-form">
-            <input id="vault-new-profile-name" type="text" placeholder="新建档案名称" required />
-            <button type="submit" class="btn btn-secondary">创建</button>
+            <input id="vault-new-profile-name" type="text" placeholder="新建资料档案名称" required />
+            <button type="submit" class="btn btn-secondary btn-touch">新建</button>
           </form>
-        </div>
 
-        <div class="section-block">
-          <h3>已沉淀条目</h3>
-          <div id="vault-items-list" class="stack-sm"></div>
-        </div>
+          <div id="vault-items-list" class="stack-sm" style="margin-top: 12px;"></div>
 
-        <div class="section-block">
-          <h3>手动录入条目</h3>
-          <form id="vault-create-item-form" class="stack-sm">
-            <label class="field">
-              <span>分类</span>
-              <select id="vault-item-category"></select>
-              <input id="vault-item-category-text" type="text" placeholder="分类标识" class="hidden" />
-            </label>
-            <label class="field">
-              <span>条目标题 <strong class="req">*</strong></span>
-              <input id="vault-item-title" type="text" required placeholder="例如：ISO 9001 质量认证" />
-            </label>
-            <label class="field">
-              <span>摘要说明（可选）</span>
-              <input id="vault-item-summary" type="text" placeholder="简要说明" />
-            </label>
-            <label class="field">
-              <span>结构化内容 (JSON)</span>
-              <textarea id="vault-item-content" rows="4">{}</textarea>
-            </label>
-            <button type="submit" class="btn btn-primary">保存到资料库</button>
-            <p id="vault-error" class="error-text hidden"></p>
-          </form>
-        </div>
+          <details class="quick-optional-details" style="margin-top: 12px;">
+            <summary>+ 添加结构化资料条目</summary>
+            <form id="vault-create-item-form" class="stack-sm" style="margin-top: 10px;">
+              <label class="field">
+                <span>分类</span>
+                <select id="vault-item-category"></select>
+                <input id="vault-item-category-text" type="text" placeholder="分类标识" class="hidden" />
+              </label>
+              <label class="field">
+                <span>条目标题 *</span>
+                <input id="vault-item-title" type="text" required placeholder="例如：ISO 9001 质量体系认证" />
+              </label>
+              <label class="field">
+                <span>摘要说明（可选）</span>
+                <input id="vault-item-summary" type="text" placeholder="简要说明" />
+              </label>
+              <label class="field">
+                <span>结构化内容 (JSON)</span>
+                <textarea id="vault-item-content" rows="3">{}</textarea>
+              </label>
+              <button type="submit" class="btn btn-primary btn-touch">保存条目</button>
+              <p id="vault-error" class="error-text hidden"></p>
+            </form>
+          </details>
+        </section>
       </div>
     </aside>
 
-    <!-- Credits & Outcome Ledger Modal -->
-    <div id="credits-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="credits-modal-title">
-      <div class="modal-card modal-wide">
-        <div class="modal-header">
-          <div>
-            <span class="atelier-kicker">OUTCOME LEDGER &amp; WALLET</span>
-            <h3 id="credits-modal-title" class="display-heading">积分账户与结果计费账本</h3>
-          </div>
-          <button id="btn-credits-close" type="button" class="btn btn-secondary">关闭</button>
+    <!-- Credits & Top-Up Modal -->
+    <div id="credits-modal" class="studio-modal hidden" role="dialog" aria-modal="true" aria-labelledby="credits-modal-title">
+      <div class="studio-modal-card">
+        <div class="studio-modal-head">
+          <h3 id="credits-modal-title">账户余额与交易记录</h3>
+          <button id="btn-credits-close" type="button" class="btn btn-ghost btn-touch">关闭</button>
         </div>
 
-        <div class="modal-body stack">
-          <div id="credits-balance-cards" class="metrics-grid"></div>
+        <div class="studio-modal-body stack">
+          <div id="credits-balance-cards" class="card-metrics-grid"></div>
+          <div id="credits-fee-schedule" class="drawer-studio-card hidden"></div>
+          <div id="topup-order-banner" class="studio-banner hidden"></div>
 
-          <div id="credits-fee-schedule" class="ledger-panel hidden"></div>
-
-          <!-- Top-Up Status Banner (e.g., returning from ?topupOrder=...) -->
-          <div id="topup-order-banner" class="banner hidden"></div>
-
-          <!-- Epay Top-Up Section -->
-          <section id="credits-epay-section" class="ledger-panel hidden">
-            <h4>在线积分充值（Dev 支付网关）</h4>
-            <form id="epay-topup-form" class="epay-form">
+          <section id="credits-epay-section" class="drawer-studio-card hidden">
+            <h4>在线充值</h4>
+            <form id="epay-topup-form" class="stack-sm">
               <label class="field">
-                <span>充值金额（元，¥1 = 100 积分）</span>
-                <input id="epay-amount-yuan" type="number" min="1" max="50000" step="1" value="100" required />
+                <span>充值金额（元）</span>
+                <input id="epay-amount-yuan" type="number" min="1" max="50000" step="1" value="300" required />
               </label>
               <label class="field">
                 <span>支付方式</span>
                 <select id="epay-payment-type">
-                  <option value="alipay">支付宝 (Alipay)</option>
-                  <option value="wxpay">微信支付 (WeChat Pay)</option>
+                  <option value="wxpay">微信支付</option>
+                  <option value="alipay">支付宝</option>
                 </select>
               </label>
-              <button id="btn-epay-submit" type="submit" class="btn btn-primary">前往支付充值</button>
+              <button id="btn-epay-submit" type="submit" class="btn btn-primary btn-touch full-width">
+                前往支付充值
+              </button>
             </form>
             <p id="epay-error" class="error-text hidden"></p>
           </section>
 
-          <!-- Dev Self Top-Up Section -->
-          <section id="credits-dev-topup-section" class="ledger-panel hidden">
-            <h4>开发调试快捷充值（Dev Self Top-Up）</h4>
+          <section id="credits-dev-topup-section" class="drawer-studio-card hidden">
+            <h4>开发调试快捷充值</h4>
             <form id="dev-topup-form" class="inline-form">
               <input id="dev-topup-amount" type="number" min="100" step="100" value="30000" required />
-              <button id="btn-dev-topup" type="submit" class="btn btn-secondary">立即充入积分</button>
+              <button id="btn-dev-topup" type="submit" class="btn btn-secondary btn-touch">充入积分</button>
             </form>
             <p id="dev-topup-error" class="error-text hidden"></p>
           </section>
 
-          <!-- Ledger Table -->
-          <section class="ledger-panel">
-            <h4>资金与积分流水明细</h4>
-            <div class="table-scroll">
-              <table class="data-table ledger-table">
-                <thead>
-                  <tr>
-                    <th>时间</th>
-                    <th>类型</th>
-                    <th>变更积分</th>
-                    <th>可用余额</th>
-                    <th>预冻结</th>
-                    <th>说明</th>
-                  </tr>
-                </thead>
-                <tbody id="credits-ledger-body"></tbody>
-              </table>
-            </div>
+          <section class="drawer-section">
+            <h4>资金明细</h4>
+            <div id="credits-ledger-list" class="stack-sm"></div>
           </section>
         </div>
-      </div>
-    </div>
-
-    <!-- Dev Switch Subject Modal -->
-    <div id="dev-switch-modal" class="modal hidden" role="dialog" aria-modal="true">
-      <div class="modal-card">
-        <div class="modal-header">
-          <h3 class="display-heading">切换测试账号 (Dev Mode)</h3>
-          <button id="btn-switch-cancel" type="button" class="btn btn-secondary">取消</button>
-        </div>
-        <form id="dev-switch-form" class="stack">
-          <label class="field">
-            <span>Subject ID</span>
-            <input id="dev-switch-subject" type="text" required />
-          </label>
-          <label class="field">
-            <span>显示名称</span>
-            <input id="dev-switch-name" type="text" />
-          </label>
-          <div class="form-actions">
-            <button type="submit" class="btn btn-primary">确认切换</button>
-          </div>
-        </form>
       </div>
     </div>
   </div>

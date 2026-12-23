@@ -1,0 +1,192 @@
+// Pure state & workflow phase derivation for Warm Service Studio (Website 2).
+
+export const state = {
+  definition: null,
+  me: null,
+  credits: null,
+  projects: [],
+  vaultProfiles: [],
+  vaultItems: [],
+  selectedVaultProfileId: '',
+  activeProjectId: null,
+  activeProject: null,
+  activeFiles: [],
+  events: [],
+  lastSeq: 0,
+  closeSse: null,
+  composerPendingFiles: [],
+  composerMode: 'text', // 'text' | 'voice'
+  awaitingFrontdesk: false,
+  studioStatus: null,
+  viewMode: 'welcome', // 'welcome' | 'workroom' | 'quick-upload' | 'oidc-gate'
+  toastTimer: null,
+}
+
+export function formatYuan(credits, creditsPerYuan = 100) {
+  const yuan = Number(credits || 0) / Number(creditsPerYuan || 100)
+  return `¥${yuan.toFixed(2)}`
+}
+
+export function formatYuanShort(credits, creditsPerYuan = 100) {
+  const yuan = Number(credits || 0) / Number(creditsPerYuan || 100)
+  return Number.isInteger(yuan) ? `¥${yuan}` : `¥${yuan.toFixed(2)}`
+}
+
+export function formatCredits(credits, creditsPerYuan = 100) {
+  const n = Number(credits || 0)
+  return `${formatYuan(n, creditsPerYuan)}（${n.toLocaleString('zh-CN')} 积分）`
+}
+
+export function formatBytes(bytes) {
+  const n = Number(bytes || 0)
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`
+}
+
+export function formatTime(iso) {
+  if (!iso) return ''
+  try {
+    const d = new Date(iso)
+    return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
+export function formatFullTime(iso) {
+  if (!iso) return ''
+  try {
+    return new Date(iso).toLocaleString('zh-CN')
+  } catch {
+    return iso
+  }
+}
+
+export function isUploadLocked(project) {
+  if (!project) return false
+  return project.workflowMode === 'consult' && !project.uploadUnlocked
+}
+
+export function isProjectClosed(project) {
+  if (!project) return false
+  return Boolean(project.purgedAt) || project.status === 'cancelled' || project.status === 'completed'
+}
+
+export function getStudioStatus(project) {
+  return state.studioStatus || project?.studioStatus || { state: 'idle', taskType: null, summary: null }
+}
+
+export function deriveWorkflowPhase(project) {
+  if (!project) return 'consult_unpaid'
+  if (project.purgedAt) return 'purged'
+  if (project.status === 'completed') return 'completed'
+  const studio = getStudioStatus(project)
+  if (studio?.state === 'running') return 'studio_running'
+  if (project.workflowMode === 'consult' && !project.uploadUnlocked) {
+    return 'consult_unpaid'
+  }
+  if (project.workflowMode === 'consult' && project.uploadUnlocked) {
+    return 'consult_unlocked'
+  }
+  return 'direct_delivery'
+}
+
+export function deriveStageList(definition, project) {
+  const baseStages = Array.isArray(definition?.stages) ? definition.stages : []
+  const needsConsultStage =
+    project?.workflowMode === 'consult' || project?.currentStageId === 'consult'
+  if (!needsConsultStage) {
+    return baseStages
+  }
+  const hasConsult = baseStages.some((s) => s.id === 'consult')
+  if (hasConsult) return baseStages
+  return [
+    {
+      id: 'consult',
+      label: '需求沟通',
+      description: '与专属顾问沟通需求、确认服务方案与报价',
+    },
+    ...baseStages,
+  ]
+}
+
+export function deriveStageDisplayLabel(definition, project) {
+  if (!project) return '需求沟通'
+  const stages = deriveStageList(definition, project)
+  const matched = stages.find((s) => s.id === project.currentStageId)
+  if (matched) return matched.label
+  if (project.currentStageId === 'consult') return '需求沟通'
+  if (project.status === 'completed') return '已完成交付'
+  if (project.status === 'cancelled') return '已取消'
+  return stages[0]?.label || '进行中'
+}
+
+export function deriveProjectStatusLabel(project) {
+  if (!project) return ''
+  if (project.purgedAt) return '已清理'
+  if (project.status === 'completed') return '已完成'
+  if (project.status === 'cancelled') return '已取消'
+  const studio = getStudioStatus(project)
+  if (studio?.state === 'running') return '制作中'
+  if (project.workflowMode === 'consult' && !project.uploadUnlocked) return '咨询中'
+  if (project.workflowMode === 'consult' && project.uploadUnlocked) return '待传材料'
+  if (project.status === 'delivered') return '待验收'
+  if (project.status === 'awaiting_customer') return '待确认'
+  return '进行中'
+}
+
+export function computeFrontdeskWaiting(events, pendingSending) {
+  if (pendingSending) return true
+  if (!events || events.length === 0) return false
+  const last = events[events.length - 1]
+  if (!last) return false
+  if (last.actor?.role === 'customer') return true
+  return false
+}
+
+export function deriveConsultTitleFromText(text) {
+  const cleaned = String(text || '').replace(/\[语音消息[^\]]*\]/g, '').trim()
+  if (!cleaned) return '语音咨询委托'
+  return cleaned.length > 26 ? `${cleaned.slice(0, 26)}…` : cleaned
+}
+
+export function countPriorRevisionRequests(events = state.events) {
+  let count = 0
+  for (const evt of events) {
+    if (
+      evt.payload?.kind === 'card_response' &&
+      evt.payload.cardType === 'deliverable_bundle' &&
+      evt.payload.action === 'request_changes'
+    ) {
+      count += 1
+    }
+  }
+  return count
+}
+
+export function getOutcomeFees(definition = state.definition) {
+  return definition?.pricingPolicy?.outcomeFees || null
+}
+
+export function computeNextRevisionInfo(card, definition = state.definition, events = state.events) {
+  const fees = getOutcomeFees(definition)
+  const cpy = fees?.creditsPerYuan || definition?.pricingPolicy?.creditsPerYuan || 100
+
+  let remainingFree = 0
+  if (typeof card?.includedRevisionsRemaining === 'number') {
+    remainingFree = Math.max(0, card.includedRevisionsRemaining)
+  } else if (fees) {
+    const prior = countPriorRevisionRequests(events)
+    remainingFree = Math.max(0, (fees.includedFreeRevisions || 0) - prior)
+  }
+
+  let nextFeeCredits = 0
+  if (typeof card?.nextRevisionFeeCredits === 'number') {
+    nextFeeCredits = Math.max(0, card.nextRevisionFeeCredits)
+  } else if (fees) {
+    nextFeeCredits = remainingFree > 0 ? 0 : Math.max(0, fees.revisionRequestCredits || 0)
+  }
+
+  return { remainingFree, nextFeeCredits, creditsPerYuan: cpy }
+}

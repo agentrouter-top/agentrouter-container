@@ -6,6 +6,7 @@ import {
   CREDITS_PER_YUAN,
   CardResponseInputSchema,
   ContainerDefinitionSchema,
+  CreateProjectInputSchema,
   DeliverableBundleCardSchema,
   InteractiveCardSchema,
   ModelTokenRequestSchema,
@@ -14,10 +15,16 @@ import {
   PLATFORM_CAPABILITY_CATALOG,
   PRIMITIVE_IDS,
   ProjectEventSchema,
+  ProjectSchema,
   PublishDeliverablesRequestSchema,
   ReleaseProjectRequestSchema,
   ReleaseProjectResponseSchema,
   SafeRelativePathSchema,
+  StudioStatusSummarySchema,
+  UnlockUploadRequestSchema,
+  UnlockUploadResponseSchema,
+  UpdateStudioStatusRequestSchema,
+  UpdateStudioStatusResponseSchema,
   creditsToYuan,
   estimateContainerPricing,
   validateContainerManifest,
@@ -364,5 +371,87 @@ describe('container-protocol 5 interactive cards, events, paths & credits', () =
         allowedModels: ['gpt-4o'],
       }).allowedModels,
     ).toEqual(['gpt-4o'])
+  })
+
+  it('provides backward-compatible defaults for workflowMode, uploadUnlocked, paymentStatus, studioStatus, voice attachments & lane', () => {
+    const legacyProject = ProjectSchema.parse({
+      id: 'prj_legacy',
+      containerId: 'bid-delivery-v1',
+      subject: 'sub_1',
+      title: 'Legacy Project',
+      status: 'open',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+    expect(legacyProject.workflowMode).toBe('direct')
+    expect(legacyProject.paymentStatus).toBe('unpaid')
+    expect(legacyProject.uploadUnlocked).toBe(true)
+    expect(legacyProject.studioStatus).toBeNull()
+
+    const defaultCreate = CreateProjectInputSchema.parse({ title: 'Quick Upload' })
+    expect(defaultCreate.workflowMode).toBe('direct')
+    const consultCreate = CreateProjectInputSchema.parse({
+      title: 'Consult First',
+      workflowMode: 'consult',
+    })
+    expect(consultCreate.workflowMode).toBe('consult')
+
+    const voiceEvt = ProjectEventSchema.parse({
+      seq: 2,
+      id: 'evt_voice',
+      projectId: 'prj_legacy',
+      actor: { role: 'customer', id: 'gst_123' },
+      createdAt: new Date().toISOString(),
+      payload: {
+        kind: 'text',
+        body: '[语音消息 4"]',
+        format: 'plain',
+        lane: 'frontdesk',
+        attachments: [
+          {
+            fileId: 'fil_voice_1',
+            filename: 'voice-msg.webm',
+            mimeType: 'audio/webm',
+            bytes: 12345,
+            kind: 'voice',
+            durationMs: 4200,
+          },
+        ],
+      },
+    })
+    expect(voiceEvt.payload.kind).toBe('text')
+    if (voiceEvt.payload.kind === 'text') {
+      expect(voiceEvt.payload.lane).toBe('frontdesk')
+      expect(voiceEvt.payload.attachments[0]?.kind).toBe('voice')
+      expect(voiceEvt.payload.attachments[0]?.durationMs).toBe(4200)
+    }
+
+    const studioReq = UpdateStudioStatusRequestSchema.parse({
+      state: 'running',
+      taskType: 'draft',
+      summary: 'Drafting section 2',
+      startedAt: new Date().toISOString(),
+    })
+    expect(studioReq.state).toBe('running')
+
+    const studioStatus = StudioStatusSummarySchema.parse({
+      state: 'running',
+      taskType: 'draft',
+      summary: 'Drafting section 2',
+      startedAt: studioReq.startedAt ?? null,
+      updatedAt: new Date().toISOString(),
+    })
+    const studioRes = UpdateStudioStatusResponseSchema.parse({
+      project: { ...legacyProject, workflowMode: 'consult', studioStatus },
+      studioStatus,
+    })
+    expect(studioRes.studioStatus.state).toBe('running')
+
+    const unlockReq = UnlockUploadRequestSchema.parse({ reason: 'Approved exception' })
+    expect(unlockReq.reason).toBe('Approved exception')
+    const unlockRes = UnlockUploadResponseSchema.parse({
+      project: { ...legacyProject, uploadUnlocked: true },
+    })
+    expect(unlockRes.project.uploadUnlocked).toBe(true)
   })
 })

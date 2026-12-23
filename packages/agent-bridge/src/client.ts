@@ -15,6 +15,8 @@ import {
   PublishDeliverablesResponseSchema,
   ReleaseProjectResponseSchema,
   SandboxManifestResponseSchema,
+  UnlockUploadResponseSchema,
+  UpdateStudioStatusResponseSchema,
   UploadSandboxFileResponseSchema,
   type BridgeCatalogResponse,
   type ClaimProjectResponse,
@@ -32,6 +34,9 @@ import {
   type ReleaseProjectResponse,
   type SandboxArea,
   type SandboxManifestResponse,
+  type UnlockUploadResponse,
+  type UpdateStudioStatusRequest,
+  type UpdateStudioStatusResponse,
   type UploadSandboxFileResponse,
 } from '@agentrouter-top/container-protocol'
 
@@ -315,6 +320,27 @@ export class AgentBridgeClient {
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/vault-proposals`,
       ProposeVaultResponseSchema,
       input,
+    )
+  }
+
+  async updateStudioStatus(
+    projectId: string,
+    input: UpdateStudioStatusRequest,
+  ): Promise<UpdateStudioStatusResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/studio-status`,
+      UpdateStudioStatusResponseSchema,
+      input,
+    )
+  }
+
+  async unlockUpload(projectId: string, reason?: string): Promise<UnlockUploadResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/unlock-upload`,
+      UnlockUploadResponseSchema,
+      reason !== undefined ? { reason } : {},
     )
   }
 

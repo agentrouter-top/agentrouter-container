@@ -238,6 +238,9 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         idempotencyKey: z.string().min(1).max(128).optional(),
       }),
       async (args) => {
+        const rawLane = process.env.AR_WATCH_LANE?.trim()
+        const lane = rawLane === 'frontdesk' || rawLane === 'worker' ? rawLane : undefined
+
         if (args.kind === 'milestone') {
           if (!args.stageId || !args.label || !args.status) {
             throw new Error(
@@ -253,6 +256,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
               status: args.status,
               progress: args.progress,
               summary: args.summary,
+              ...(lane ? { lane } : {}),
             },
           })
         }
@@ -267,6 +271,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             body: args.body,
             format: args.format,
             attachments: [],
+            ...(lane ? { lane } : {}),
           },
         })
       },
