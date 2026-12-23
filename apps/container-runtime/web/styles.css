@@ -7964,13 +7964,20 @@ textarea {
   box-shadow: inset 1px 0 0 rgba(43, 37, 66, 0.09);
   color: var(--color-ink-muted);
   font-size: 12.5px;
-  line-height: 1.5;
+  line-height: 1.45;
   text-align: left;
   cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   transition: background-color 0.18s ease, color 0.18s ease, box-shadow 0.22s var(--ease-out);
+}
+
+.doc-toc-label {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  line-height: 1.45;
+  padding: 0;
 }
 
 .doc-toc-item.level-1 {
@@ -9073,6 +9080,48 @@ textarea {
 
   .doc-tiptap-host .ProseMirror blockquote::before {
     left: 10px;
+  }
+
+  .doc-tiptap-host .ProseMirror .tableWrapper {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .doc-tiptap-host .ProseMirror table {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .doc-tiptap-host .ProseMirror .tableWrapper > table {
+    display: table;
+    width: max-content;
+    min-width: 100%;
+    max-width: none;
+    overflow-x: visible;
+  }
+
+  .doc-tiptap-host .ProseMirror th,
+  .doc-tiptap-host .ProseMirror td {
+    min-width: 120px;
+    white-space: normal;
+  }
+
+  .doc-tiptap-host .ProseMirror th:first-child,
+  .doc-tiptap-host .ProseMirror td:first-child {
+    min-width: 68px;
+  }
+
+  .doc-tiptap-host .ProseMirror td .doc-placeholder-pill,
+  .doc-tiptap-host .ProseMirror th .doc-placeholder-pill,
+  .doc-tiptap-host .ProseMirror td .ar-placeholder-mark,
+  .doc-tiptap-host .ProseMirror th .ar-placeholder-mark {
+    display: inline-block;
+    white-space: nowrap;
   }
 
   /* Narrow sheet: tables become their own horizontal scroller, never the page */
@@ -10862,15 +10911,21 @@ textarea {
 .doc-toc-item {
   flex: 0 0 auto;
   flex-shrink: 0;
+  display: block;
   min-height: 30px;
   white-space: normal;
+  overflow: visible;
+  padding: 6px 10px 6px 12px;
+}
+
+.doc-toc-label {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   line-clamp: 2;
+  overflow: hidden;
   line-height: 1.45;
-  padding-top: 6px;
-  padding-bottom: 6px;
+  padding: 0;
 }
 
 /* Streamlined document paper header & unified heading color hierarchy */
