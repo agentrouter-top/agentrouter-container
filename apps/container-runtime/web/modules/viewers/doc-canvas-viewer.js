@@ -1804,8 +1804,12 @@ const tiptapMarkdownViewer = {
         const btn = document.createElement('button')
         btn.type = 'button'
         btn.className = `doc-toc-item level-${level}${idx === 0 ? ' is-active' : ''}`
-        btn.textContent = (h.textContent || '').trim() || `第 ${idx + 1} 节`
-        btn.title = btn.textContent
+        const labelText = (h.textContent || '').trim() || `第 ${idx + 1} 节`
+        const label = document.createElement('span')
+        label.className = 'doc-toc-label'
+        label.textContent = labelText
+        btn.title = labelText
+        btn.appendChild(label)
         btn.addEventListener('click', () => {
           h.scrollIntoView({ behavior: 'smooth', block: 'start' })
           setActiveTocIdx(idx)
