@@ -195,6 +195,7 @@ describe('agent-bridge full E2E Business Container loop', () => {
       'container_claim_project',
       'container_release_project',
       'container_sync_sandbox',
+      'container_get_spaces',
       'container_get_events',
       'container_wait_reply',
       'container_post_message',

@@ -1,10 +1,18 @@
 // Universal Domain-Agnostic Dual-Pane Workspace & Artifact Canvas Base.
 // Left pane: Conversation Workroom + Composer.
 // Right pane: Pluggable Artifact Canvas slot (`registerCanvasViewer`).
-// Supports desktop split-screen with draggable hairline resize handle, mobile full-height sheet,
-// file switcher pills, version switcher, and Quote-to-Chat bridge.
+// Supports BOTH Project Space files (`project`) AND Shared Space files (`shared_customer` / `shared_studio`),
+// desktop split-screen with draggable hairline resize handle, mobile full-height sheet,
+// file switcher pills with space badges, version switcher, and Quote-to-Chat bridge.
 
-import { buildFileDownloadUrl, buildFileExportUrl, fetchFileArrayBuffer, fetchFileText } from './api.js'
+import {
+  buildFileDownloadUrl,
+  buildFileExportUrl,
+  fetchFileArrayBuffer,
+  fetchSharedFileArrayBuffer,
+  sharedFileContentUrl,
+  sharedFileExportUrl,
+} from './api.js'
 import { formatBytes } from './state.js'
 
 const registeredViewers = []
@@ -31,6 +39,16 @@ export function getFileExtension(filename) {
   return dot > 0 ? name.slice(dot) : ''
 }
 
+export function resolveFileSpaceScope(file) {
+  const raw = file?.spaceScope || file?.scope || 'project'
+  if (raw === 'shared_studio' || raw === 'shared_customer') return raw
+  return 'project'
+}
+
+export function isSharedSpaceScope(scope) {
+  return scope === 'shared_studio' || scope === 'shared_customer'
+}
+
 export function isCanvasPreviewableFile(file) {
   if (!file) return false
   const mime = String(file.mimeType || '').toLowerCase()
@@ -51,6 +69,20 @@ export function isCanvasPreviewableFile(file) {
       return false
     }
   })
+}
+
+function normalizeCanvasFile(raw, defaultScope = 'project') {
+  if (!raw) return null
+  const scope = resolveFileSpaceScope({ ...raw, spaceScope: raw.spaceScope || raw.scope || defaultScope })
+  return {
+    ...raw,
+    id: raw.id || raw.fileId,
+    bytes: Number(raw.bytes ?? raw.sizeBytes ?? 0),
+    sizeBytes: Number(raw.sizeBytes ?? raw.bytes ?? 0),
+    spaceScope: scope,
+    scope,
+    area: isSharedSpaceScope(scope) ? scope : (raw.area || 'deliverables'),
+  }
 }
 
 function extractVersionFromFilename(filename) {
@@ -105,32 +137,53 @@ function buildBundleMetadataMap(events) {
   return map
 }
 
-function buildFileCatalog(files, events) {
+function buildFileCatalog(files, events, sharedSpaces) {
   const bundleMap = buildBundleMetadataMap(events)
-  const areaRank = { deliverables: 0, inputs: 1, working: 2 }
+  const areaRank = {
+    deliverables: 0,
+    inputs: 1,
+    working: 2,
+    shared_customer: 3,
+    shared_studio: 4,
+  }
 
   // Exclude voice recordings from canvas document switcher unless explicitly opened
-  const visibleFiles = (files || []).filter((f) => {
-    const mime = String(f?.mimeType || '').toLowerCase()
-    return !mime.startsWith('audio/')
-  })
+  const projectVisible = (files || [])
+    .filter((f) => !String(f?.mimeType || '').toLowerCase().startsWith('audio/'))
+    .map((f) => normalizeCanvasFile(f, 'project'))
+
+  const sharedCustomerVisible = (sharedSpaces?.customerFiles || [])
+    .filter((f) => !String(f?.mimeType || '').toLowerCase().startsWith('audio/'))
+    .map((f) => normalizeCanvasFile(f, 'shared_customer'))
+
+  const sharedStudioVisible = (sharedSpaces?.studioFiles || [])
+    .filter((f) => !String(f?.mimeType || '').toLowerCase().startsWith('audio/'))
+    .map((f) => normalizeCanvasFile(f, 'shared_studio'))
+
+  const visibleFiles = [...projectVisible, ...sharedCustomerVisible, ...sharedStudioVisible]
 
   const enriched = visibleFiles.map((file) => {
-    const bundleInfo = bundleMap.get(file.id) || null
+    const scope = resolveFileSpaceScope(file)
+    const isShared = isSharedSpaceScope(scope)
+    const bundleInfo = !isShared ? bundleMap.get(file.id) || null : null
     const ext = getFileExtension(file.filename)
     const stem = stripVersionFromBasename(file.filename)
-    const rawVersion =
-      file.version || bundleInfo?.cardVersion || extractVersionFromFilename(file.filename) || null
-    const groupKey = `${file.area || 'files'}:${stem.toLowerCase()}:${ext}`
+    const rawVersion = isShared
+      ? null
+      : file.version || bundleInfo?.cardVersion || extractVersionFromFilename(file.filename) || null
+    const groupKey = isShared
+      ? `${scope}:${file.id}`
+      : `project:${file.area || 'files'}:${stem.toLowerCase()}:${ext}`
     return {
       file,
+      spaceScope: scope,
       ext,
       stem,
       groupKey,
       versionLabel: rawVersion,
       role: bundleInfo?.role || null,
       bundleSeq: bundleInfo?.bundleSeq || 0,
-      areaRank: areaRank[file.area] ?? 3,
+      areaRank: areaRank[isShared ? scope : file.area] ?? 5,
     }
   })
 
@@ -157,6 +210,7 @@ function buildFileCatalog(files, events) {
       label: latest.stem + latest.ext,
       shortLabel: latest.stem,
       area: latest.file.area,
+      spaceScope: latest.spaceScope,
       areaRank: latest.areaRank,
       versions: entries,
       latest,
@@ -169,10 +223,12 @@ function buildFileCatalog(files, events) {
 
   groups.sort((a, b) => {
     if (a.areaRank !== b.areaRank) return a.areaRank - b.areaRank
-    return String(b.latest.file.createdAt || '').localeCompare(String(a.latest.file.createdAt || ''))
+    return String(b.latest.file.updatedAt || b.latest.file.createdAt || '').localeCompare(
+      String(a.latest.file.updatedAt || a.latest.file.createdAt || ''),
+    )
   })
 
-  return { groups, fileIdToGroup, bundleMap, visibleFiles }
+  return { groups, fileIdToGroup, bundleMap, visibleFiles, projectVisible }
 }
 
 function loadSavedChatPct() {
@@ -251,7 +307,14 @@ export function createWorkspaceCanvasController({
   let project = null
   let files = []
   let events = []
-  let catalog = { groups: [], fileIdToGroup: new Map(), bundleMap: new Map(), visibleFiles: [] }
+  let sharedSpaces = { studioFiles: [], customerFiles: [] }
+  let catalog = {
+    groups: [],
+    fileIdToGroup: new Map(),
+    bundleMap: new Map(),
+    visibleFiles: [],
+    projectVisible: [],
+  }
 
   let isOpen = false
   let activeFile = null
@@ -259,7 +322,7 @@ export function createWorkspaceCanvasController({
   let openToken = 0
   let chatWidthPct = loadSavedChatPct()
 
-  // Cache fetched buffers per fileId+sha256 to make switching tabs/versions instant
+  // Cache fetched buffers per space+fileId+sha256 to make switching tabs/versions instant
   const bufferCache = new Map()
 
   function applyChatWidth(pct) {
@@ -267,7 +330,6 @@ export function createWorkspaceCanvasController({
     if (splitEl) {
       splitEl.style.setProperty('--workspace-chat-width', `${chatWidthPct}%`)
     }
-    // Mirror onto #app so fixed overlays (e.g. .studio-toast) can stay anchored inside the chat pane
     if (appEl) {
       appEl.style.setProperty('--workspace-chat-width', `${chatWidthPct}%`)
     }
@@ -364,38 +426,68 @@ export function createWorkspaceCanvasController({
     unmountActiveViewer()
     isOpen = false
     activeFile = null
+    fileTabsResizeObserver?.disconnect()
+    fileTabsResizeObserver = null
     if (paneEl) paneEl.replaceChildren()
     syncOpenClasses()
+  }
+
+  function findKnownFileById(fileId) {
+    const inProj = files.find((f) => f.id === fileId)
+    if (inProj) return normalizeCanvasFile(inProj, 'project')
+    const inCust = (sharedSpaces?.customerFiles || []).find((f) => f.id === fileId)
+    if (inCust) return normalizeCanvasFile(inCust, 'shared_customer')
+    const inStudio = (sharedSpaces?.studioFiles || []).find((f) => f.id === fileId)
+    if (inStudio) return normalizeCanvasFile(inStudio, 'shared_studio')
+    return null
   }
 
   function resolveFileByIdOrObj(fileOrId) {
     if (!fileOrId) return null
     if (typeof fileOrId === 'string') {
-      return files.find((f) => f.id === fileOrId) || null
+      return findKnownFileById(fileOrId)
     }
-    if (fileOrId.id) {
-      return files.find((f) => f.id === fileOrId.id) || fileOrId
+    const id = fileOrId.id || fileOrId.fileId
+    if (id) {
+      const known = findKnownFileById(id)
+      if (known) return known
     }
-    if (fileOrId.fileId) {
-      return (
-        files.find((f) => f.id === fileOrId.fileId) || {
-          id: fileOrId.fileId,
-          filename: fileOrId.filename || 'document',
-          mimeType: fileOrId.mimeType || '',
-          bytes: fileOrId.bytes || 0,
-          area: fileOrId.area || 'deliverables',
-          version: fileOrId.version || null,
-          sha256: fileOrId.sha256 || '',
-        }
-      )
-    }
-    return null
+    const scope = resolveFileSpaceScope(fileOrId)
+    return normalizeCanvasFile(
+      {
+        ...fileOrId,
+        id: id || '',
+        filename: fileOrId.filename || 'document',
+        mimeType: fileOrId.mimeType || '',
+        bytes: fileOrId.bytes ?? fileOrId.sizeBytes ?? 0,
+        area: isSharedSpaceScope(scope) ? scope : fileOrId.area || 'deliverables',
+        version: fileOrId.version || null,
+        sha256: fileOrId.sha256 || '',
+      },
+      scope,
+    )
   }
 
-  async function cachedFetchBuffer(fileId) {
+  async function cachedFetchBufferForFile(fileObjOrId, fallbackScope = 'project') {
+    const resolved =
+      typeof fileObjOrId === 'string'
+        ? findKnownFileById(fileObjOrId) || { id: fileObjOrId, spaceScope: fallbackScope, sha256: '' }
+        : normalizeCanvasFile(fileObjOrId, fallbackScope)
+
+    const scope = resolveFileSpaceScope(resolved)
+    const fileId = resolved.id
+    if (isSharedSpaceScope(scope)) {
+      const cacheKey = `space:${scope}:${fileId}:${resolved.sha256 || ''}`
+      if (bufferCache.has(cacheKey)) {
+        return bufferCache.get(cacheKey).slice(0)
+      }
+      const buf = await fetchSharedFileArrayBuffer(fileId)
+      bufferCache.set(cacheKey, buf)
+      return buf.slice(0)
+    }
+
     if (!project) throw new Error('No active project')
-    const meta = files.find((f) => f.id === fileId)
-    const cacheKey = `${project.id}:${fileId}:${meta?.sha256 || ''}`
+    const cacheKey = `project:${project.id}:${fileId}:${resolved.sha256 || ''}`
     if (bufferCache.has(cacheKey)) {
       return bufferCache.get(cacheKey).slice(0)
     }
@@ -404,9 +496,8 @@ export function createWorkspaceCanvasController({
     return buf.slice(0)
   }
 
-  async function cachedFetchText(fileId) {
-    if (!project) throw new Error('No active project')
-    const buf = await cachedFetchBuffer(fileId)
+  async function cachedFetchTextForFile(fileObjOrId, fallbackScope = 'project') {
+    const buf = await cachedFetchBufferForFile(fileObjOrId, fallbackScope)
     return new TextDecoder('utf-8').decode(buf)
   }
 
@@ -414,19 +505,22 @@ export function createWorkspaceCanvasController({
     if (!paneEl) return null
     paneEl.replaceChildren()
 
+    const targetScope = resolveFileSpaceScope(targetFile)
+    const isSharedTarget = isSharedSpaceScope(targetScope)
+
     const group = catalog.fileIdToGroup.get(targetFile.id) || null
     const versions = group ? group.versions : []
     const currentVersionIdx = versions.findIndex((v) => v.file.id === targetFile.id)
-    const currentVersionLabel =
-      versions[currentVersionIdx]?.versionLabel ||
-      targetFile.version ||
-      extractVersionFromFilename(targetFile.filename) ||
-      null
+    const currentVersionLabel = isSharedTarget
+      ? null
+      : versions[currentVersionIdx]?.versionLabel ||
+        targetFile.version ||
+        extractVersionFromFilename(targetFile.filename) ||
+        null
 
-    // Previous version (for diff toggle)
     let previousVersionEntry = null
     let nextVersionEntry = null
-    if (versions.length > 1 && currentVersionIdx >= 0) {
+    if (!isSharedTarget && versions.length > 1 && currentVersionIdx >= 0) {
       if (currentVersionIdx > 0) {
         previousVersionEntry = versions[currentVersionIdx - 1]
       }
@@ -456,8 +550,10 @@ export function createWorkspaceCanvasController({
     const tabsStrip = document.createElement('div')
     tabsStrip.className = 'canvas-file-tabs'
     tabsStrip.setAttribute('role', 'tablist')
-    tabsStrip.setAttribute('aria-label', '项目空间文件切换')
+    tabsStrip.setAttribute('aria-label', '项目空间与共享空间文件切换')
+    tabsStrip.addEventListener('scroll', () => syncFileTabsOverflow(tabsStrip), { passive: true })
 
+    // Include project file groups plus the active shared file (and any previewable shared files)
     const tabGroups = catalog.groups.length > 0
       ? catalog.groups
       : [
@@ -466,20 +562,48 @@ export function createWorkspaceCanvasController({
             label: targetFile.filename,
             shortLabel: stripVersionFromBasename(targetFile.filename),
             area: targetFile.area || 'deliverables',
+            spaceScope: targetScope,
             latest: { file: targetFile },
             versions: [{ file: targetFile, versionLabel: currentVersionLabel }],
           },
         ]
 
-    for (const g of tabGroups) {
+    // Ensure currently open file always appears in tab strip even if not yet in catalog
+    const hasTargetGroup = tabGroups.some((g) => g.versions.some((v) => v.file.id === targetFile.id))
+    const renderedGroups = hasTargetGroup
+      ? tabGroups
+      : [
+          ...tabGroups,
+          {
+            groupKey: targetFile.id,
+            label: targetFile.filename,
+            shortLabel: stripVersionFromBasename(targetFile.filename),
+            area: targetFile.area || targetScope,
+            spaceScope: targetScope,
+            latest: { file: targetFile },
+            versions: [{ file: targetFile, versionLabel: currentVersionLabel }],
+          },
+        ]
+
+    for (const g of renderedGroups) {
       const isSelected = g.versions.some((v) => v.file.id === targetFile.id)
+      const gScope = g.spaceScope || resolveFileSpaceScope(g.latest.file)
       const tab = document.createElement('button')
       tab.type = 'button'
-      tab.className = `canvas-file-tab${isSelected ? ' is-active' : ''}${g.area === 'deliverables' ? ' is-deliverable' : ''}`
+      tab.className = `canvas-file-tab${isSelected ? ' is-active' : ''}${
+        gScope === 'shared_customer'
+          ? ' is-shared-customer'
+          : gScope === 'shared_studio'
+            ? ' is-shared-studio'
+            : g.area === 'deliverables'
+              ? ' is-deliverable'
+              : ''
+      }`
       tab.setAttribute('role', 'tab')
       tab.setAttribute('aria-selected', String(isSelected))
       tab.title = g.latest.file.filename
       tab.dataset.fileId = isSelected ? targetFile.id : g.latest.file.id
+      tab.dataset.spaceScope = gScope
 
       const dot = document.createElement('span')
       dot.className = 'canvas-tab-dot'
@@ -491,7 +615,17 @@ export function createWorkspaceCanvasController({
 
       tab.append(dot, lbl)
 
-      if (g.versions.length > 1) {
+      if (gScope === 'shared_customer') {
+        const sBadge = document.createElement('span')
+        sBadge.className = 'canvas-tab-space-pill is-shared-customer'
+        sBadge.textContent = '共享'
+        tab.appendChild(sBadge)
+      } else if (gScope === 'shared_studio') {
+        const sBadge = document.createElement('span')
+        sBadge.className = 'canvas-tab-space-pill is-shared-studio'
+        sBadge.textContent = '参考'
+        tab.appendChild(sBadge)
+      } else if (g.versions.length > 1) {
         const badge = document.createElement('span')
         badge.className = 'canvas-tab-ver-count'
         badge.textContent = isSelected && currentVersionLabel ? currentVersionLabel : `${g.versions.length}版`
@@ -500,7 +634,7 @@ export function createWorkspaceCanvasController({
 
       tab.addEventListener('click', () => {
         if (!isSelected) {
-          void openFile(g.latest.file.id)
+          void openFile(g.latest.file)
         }
       })
       tabsStrip.appendChild(tab)
@@ -518,24 +652,36 @@ export function createWorkspaceCanvasController({
     tabsRow.append(tabsStrip, closeBtn)
     header.appendChild(tabsRow)
 
-    // Row 2: Active document meta + version switcher + contextual viewer actions
+    // Row 2: Active space badge + document meta + version switcher + contextual viewer actions
     const toolsRow = document.createElement('div')
     toolsRow.className = 'canvas-tools-row'
 
     const metaSide = document.createElement('div')
     metaSide.className = 'canvas-doc-meta'
 
-    const areaTag = document.createElement('span')
-    areaTag.className = `canvas-area-tag area-${targetFile.area || 'deliverables'}`
-    areaTag.textContent =
-      targetFile.area === 'deliverables'
-        ? '交付成稿'
-        : targetFile.area === 'working'
-          ? '过程稿'
-          : '上传资料'
-    metaSide.appendChild(areaTag)
+    const spaceBadge = document.createElement('span')
+    spaceBadge.className = `canvas-space-badge scope-${targetScope}`
+    spaceBadge.textContent =
+      targetScope === 'shared_customer'
+        ? '共享空间'
+        : targetScope === 'shared_studio'
+          ? '工作室参考'
+          : '项目空间'
+    metaSide.appendChild(spaceBadge)
 
-    if (versions.length > 1) {
+    if (!isSharedTarget) {
+      const areaTag = document.createElement('span')
+      areaTag.className = `canvas-area-tag area-${targetFile.area || 'deliverables'}`
+      areaTag.textContent =
+        targetFile.area === 'deliverables'
+          ? '交付成稿'
+          : targetFile.area === 'working'
+            ? '过程稿'
+            : '上传资料'
+      metaSide.appendChild(areaTag)
+    }
+
+    if (!isSharedTarget && versions.length > 1) {
       const verSwitcher = document.createElement('div')
       verSwitcher.className = 'canvas-version-switcher'
       verSwitcher.setAttribute('role', 'group')
@@ -549,7 +695,7 @@ export function createWorkspaceCanvasController({
         vBtn.textContent = vEntry.versionLabel || 'v1.0'
         vBtn.dataset.versionFileId = vEntry.file.id
         vBtn.addEventListener('click', () => {
-          if (!activeVer) void openFile(vEntry.file.id)
+          if (!activeVer) void openFile(vEntry.file)
         })
         verSwitcher.appendChild(vBtn)
       }
@@ -590,23 +736,45 @@ export function createWorkspaceCanvasController({
     }
   }
 
-  // Keep the active file tab visible (critical on 390px mobile where tabs overflow).
-  // Equivalent to scrollIntoView({ inline: 'nearest', block: 'nearest' }) but scoped to the
-  // tab strip only, so it never nudges overflow-hidden ancestors during the pane slide-in.
+  // Edge-fade state for the file tab strip: .has-overflow-start / .has-overflow-end
+  let fileTabsResizeObserver = null
+
+  function syncFileTabsOverflow(tabsStrip) {
+    if (!tabsStrip || !tabsStrip.isConnected) return
+    const maxScroll = tabsStrip.scrollWidth - tabsStrip.clientWidth
+    const overflowing = maxScroll > 1
+    tabsStrip.classList.toggle('has-overflow-start', overflowing && tabsStrip.scrollLeft > 1)
+    tabsStrip.classList.toggle('has-overflow-end', overflowing && tabsStrip.scrollLeft < maxScroll - 1)
+  }
+
+  function watchFileTabsOverflow(tabsStrip) {
+    fileTabsResizeObserver?.disconnect()
+    fileTabsResizeObserver = null
+    if (!tabsStrip || typeof ResizeObserver !== 'function') return
+    fileTabsResizeObserver = new ResizeObserver(() => syncFileTabsOverflow(tabsStrip))
+    fileTabsResizeObserver.observe(tabsStrip)
+  }
+
   function revealActiveFileTab(tabsStrip) {
     if (!tabsStrip) return
+    watchFileTabsOverflow(tabsStrip)
     const run = () => {
       const activeTab = tabsStrip.querySelector('.canvas-file-tab.is-active')
       if (!activeTab || !activeTab.isConnected) return
-      if (tabsStrip.scrollWidth <= tabsStrip.clientWidth + 1) return
+      if (tabsStrip.scrollWidth <= tabsStrip.clientWidth + 1) {
+        syncFileTabsOverflow(tabsStrip)
+        return
+      }
       const stripRect = tabsStrip.getBoundingClientRect()
       const tabRect = activeTab.getBoundingClientRect()
-      const inset = 12
+      // Clear the 36px trailing fade so the active tab is never ghosted
+      const inset = 40
       if (tabRect.left < stripRect.left + inset) {
         tabsStrip.scrollLeft += tabRect.left - stripRect.left - inset
       } else if (tabRect.right > stripRect.right - inset) {
         tabsStrip.scrollLeft += tabRect.right - stripRect.right + inset
       }
+      syncFileTabsOverflow(tabsStrip)
     }
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(run)
@@ -616,10 +784,14 @@ export function createWorkspaceCanvasController({
   }
 
   async function openFile(fileOrId, options = {}) {
-    if (!project) return false
     const target = resolveFileByIdOrObj(fileOrId)
     if (!target) {
       onShowToast?.('未找到可预览的文件', 'warn')
+      return false
+    }
+    const targetScope = resolveFileSpaceScope(target)
+    if (!isSharedSpaceScope(targetScope) && !project) {
+      onShowToast?.('请先进入一个项目再预览项目文件', 'warn')
       return false
     }
 
@@ -648,6 +820,7 @@ export function createWorkspaceCanvasController({
     const ctx = {
       project,
       file: target,
+      spaceScope: targetScope,
       files,
       events,
       versions: shell.versions,
@@ -658,10 +831,20 @@ export function createWorkspaceCanvasController({
       nextVersionLabel: shell.nextVersionEntry?.versionLabel || null,
       toolbarActionsEl: shell.actionsSlot,
       initialDiffMode: Boolean(options.diff),
-      fetchFileBuffer: cachedFetchBuffer,
-      fetchFileText: cachedFetchText,
-      getDownloadUrl: (fileId = target.id) => buildFileDownloadUrl(project.id, fileId),
-      getDocxExportUrl: (fileId = target.id) => buildFileExportUrl(project.id, fileId, 'docx'),
+      fetchFileBuffer: (fileId = target.id) => cachedFetchBufferForFile(fileId, targetScope),
+      fetchFileText: (fileId = target.id) => cachedFetchTextForFile(fileId, targetScope),
+      getDownloadUrl: (fileId = target.id) => {
+        if (isSharedSpaceScope(targetScope)) {
+          return sharedFileContentUrl(fileId, false)
+        }
+        return project ? buildFileDownloadUrl(project.id, fileId) : '#'
+      },
+      getDocxExportUrl: (fileId = target.id) => {
+        if (isSharedSpaceScope(targetScope)) {
+          return sharedFileExportUrl(fileId, 'docx')
+        }
+        return project ? buildFileExportUrl(project.id, fileId, 'docx') : '#'
+      },
       openFile: (nextId, nextOpts) => openFile(nextId, nextOpts),
       showToast: (msg, tone) => onShowToast?.(msg, tone),
       quoteToChat: ({ fileId, filename, sectionTitle, selectedText }) => {
@@ -670,6 +853,7 @@ export function createWorkspaceCanvasController({
           filename: filename || target.filename,
           sectionTitle: sectionTitle || '',
           selectedText: String(selectedText || '').trim(),
+          spaceScope: targetScope,
         })
         if (window.innerWidth < 1024) {
           close()
@@ -717,24 +901,52 @@ export function createWorkspaceCanvasController({
     }
   }
 
-  function setProjectContext({ project: nextProject, files: nextFiles = [], events: nextEvents = [] }) {
+  function setProjectContext({
+    project: nextProject,
+    files: nextFiles = [],
+    events: nextEvents = [],
+    sharedSpaces: nextSharedSpaces,
+  }) {
     const prevProjectId = project?.id || null
     const nextProjectId = nextProject?.id || null
     project = nextProject || null
     files = Array.isArray(nextFiles) ? nextFiles : []
     events = Array.isArray(nextEvents) ? nextEvents : []
-    catalog = buildFileCatalog(files, events)
+    if (nextSharedSpaces) {
+      sharedSpaces = {
+        studioFiles: Array.isArray(nextSharedSpaces.studioFiles) ? nextSharedSpaces.studioFiles : [],
+        customerFiles: Array.isArray(nextSharedSpaces.customerFiles) ? nextSharedSpaces.customerFiles : [],
+      }
+    }
+    catalog = buildFileCatalog(files, events, sharedSpaces)
 
     if (prevProjectId !== nextProjectId) {
-      bufferCache.clear()
-      if (isOpen) {
+      // Preserve shared space cache entries across project switches; clear project-scoped entries
+      for (const key of [...bufferCache.keys()]) {
+        if (key.startsWith('project:')) bufferCache.delete(key)
+      }
+      if (isOpen && activeFile && !isSharedSpaceScope(resolveFileSpaceScope(activeFile))) {
         close()
       }
       return
     }
 
     if (isOpen && activeFile) {
-      const stillExists = files.find((f) => f.id === activeFile.id)
+      const stillExists = findKnownFileById(activeFile.id)
+      if (!stillExists) {
+        close()
+      }
+    }
+  }
+
+  function setSharedSpaces(nextSharedSpaces) {
+    sharedSpaces = {
+      studioFiles: Array.isArray(nextSharedSpaces?.studioFiles) ? nextSharedSpaces.studioFiles : [],
+      customerFiles: Array.isArray(nextSharedSpaces?.customerFiles) ? nextSharedSpaces.customerFiles : [],
+    }
+    catalog = buildFileCatalog(files, events, sharedSpaces)
+    if (isOpen && activeFile && isSharedSpaceScope(resolveFileSpaceScope(activeFile))) {
+      const stillExists = findKnownFileById(activeFile.id)
       if (!stillExists) {
         close()
       }
@@ -749,14 +961,15 @@ export function createWorkspaceCanvasController({
     const previewable = getPreviewableFiles()
     if (previewable.length === 0) return null
     const deliverable = catalog.groups.find(
-      (g) => g.area === 'deliverables' && isCanvasPreviewableFile(g.latest.file),
+      (g) => g.spaceScope === 'project' && g.area === 'deliverables' && isCanvasPreviewableFile(g.latest.file),
     )
     if (deliverable) return deliverable.latest.file
-    return catalog.groups[0]?.latest?.file || previewable[0]
+    return catalog.groups.find((g) => isCanvasPreviewableFile(g.latest.file))?.latest?.file || previewable[0]
   }
 
   return {
     setProjectContext,
+    setSharedSpaces,
     openFile,
     close,
     isOpen: () => isOpen,

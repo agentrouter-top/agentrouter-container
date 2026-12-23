@@ -152,12 +152,23 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
     defineTool(
       'container_sync_sandbox',
-      'Download project input/working files and mounted Customer Vault profile & items into an isolated local folder (<workDir>/prj_<id>/) with safe filename sanitization and SHA-256 verification.',
+      'Download project space files (inputs/, working/, deliverables/), mounted Customer Vault profile & items, and Dual-Layer Shared Space files (shared/studio/ + shared/customer/) into an isolated local folder (<workDir>/prj_<id>/) with safe filename sanitization, SHA-256 skip, and deleted shared-file pruning.',
       z.object({
         projectId: z.string().min(1),
       }),
       async (args) => {
         return syncProjectSandbox(ctx.client, args.projectId, ctx.workDir)
+      },
+    ),
+
+    defineTool(
+      'container_get_spaces',
+      'Inspect unified Dual-Layer Spaces for a project: studio shared reference files (shared_studio), customer cross-project shared files (shared_customer), and current project files (project).',
+      z.object({
+        projectId: z.string().min(1),
+      }),
+      async (args) => {
+        return ctx.client.getProjectSpaces(args.projectId)
       },
     ),
 

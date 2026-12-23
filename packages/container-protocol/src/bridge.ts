@@ -19,6 +19,8 @@ import {
   SafeRelativePathSchema,
   SandboxAreaSchema,
   SandboxFileSchema,
+  SharedSpaceScopeSchema,
+  SpaceFileSchema,
   StudioStatusSummarySchema,
   VaultItemSchema,
   VaultProfileSchema,
@@ -155,6 +157,26 @@ export const UploadSandboxFileResponseSchema = z.object({
   file: SandboxFileDescriptorSchema,
 })
 export type UploadSandboxFileResponse = z.infer<typeof UploadSandboxFileResponseSchema>
+
+// ---- 3b. Dual-Layer Spaces Bridge Schemas ----------------------------------------------------------------
+
+export const BridgeProjectSpacesResponseSchema = z.object({
+  projectId: z.string().min(1),
+  ownerSubject: z.string().min(1),
+  sharedStudio: z.array(SpaceFileSchema),
+  sharedCustomer: z.array(SpaceFileSchema),
+  projectFiles: z.array(SandboxFileSchema),
+})
+export type BridgeProjectSpacesResponse = z.infer<typeof BridgeProjectSpacesResponseSchema>
+
+export const BridgePromoteSpaceFileRequestSchema = z.object({
+  fileId: z.string().min(1),
+  scope: SharedSpaceScopeSchema.default('shared_customer'),
+  targetPath: SafeRelativePathSchema.optional(),
+  description: z.string().max(1000).optional(),
+  tags: z.array(z.string().min(1)).max(32).optional(),
+})
+export type BridgePromoteSpaceFileRequest = z.input<typeof BridgePromoteSpaceFileRequestSchema>
 
 // ---- 4. Events (Cursor Catch-up + SSE) -------------------------------------------------------------------
 

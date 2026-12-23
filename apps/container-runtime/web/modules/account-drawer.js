@@ -14,9 +14,11 @@ import {
 export function renderProjectSwitcher(containerEl, {
   projects,
   activeProjectId,
+  sharedCount = 0,
   onSelectProject,
   onNewConsult,
   onOpenQuickUpload,
+  onOpenSharedSpace,
 }) {
   if (!containerEl) return
   containerEl.textContent = ''
@@ -37,6 +39,16 @@ export function renderProjectSwitcher(containerEl, {
   quickUploadBtn.addEventListener('click', () => onOpenQuickUpload?.())
 
   actions.append(newConsultBtn, quickUploadBtn)
+
+  if (typeof onOpenSharedSpace === 'function') {
+    const sharedSpaceBtn = document.createElement('button')
+    sharedSpaceBtn.type = 'button'
+    sharedSpaceBtn.className = 'btn btn-ghost btn-touch full-width drawer-shared-entry-btn'
+    sharedSpaceBtn.textContent = sharedCount > 0 ? `共享空间资料 (${sharedCount})` : '共享空间资料'
+    sharedSpaceBtn.addEventListener('click', () => onOpenSharedSpace?.())
+    actions.appendChild(sharedSpaceBtn)
+  }
+
   containerEl.appendChild(actions)
 
   const listWrap = document.createElement('div')

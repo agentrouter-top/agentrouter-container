@@ -263,13 +263,23 @@ function renderComposerQuoteBar() {
   metaLine.className = 'composer-quote-meta'
 
   const badge = document.createElement('span')
-  badge.className = 'composer-quote-badge'
-  badge.textContent = '引用修订'
+  const isSharedQuote = q.spaceScope === 'shared_customer' || q.spaceScope === 'shared_studio'
+  badge.className = `composer-quote-badge${isSharedQuote ? ' is-shared' : ''}`
+  badge.textContent = isSharedQuote ? '引用共享空间' : '引用修订'
 
   const source = document.createElement('span')
   source.className = 'composer-quote-source'
   const cleanName = String(q.filename || '').replace(/\.[^.]+$/, '')
-  source.textContent = q.sectionTitle ? `${cleanName} · ${q.sectionTitle}` : q.filename
+  // Collapse "名称 · 名称" when the section title merely repeats the filename stem
+  const normalizeQuoteLabel = (value) =>
+    String(value || '')
+      .replace(/[\s_\-]*v\d+(?:\.\d+)*$/i, '')
+      .replace(/[\s_\-·・.]+/g, '')
+      .toLowerCase()
+  const sectionTitle = String(q.sectionTitle || '').trim()
+  const showSection = sectionTitle && normalizeQuoteLabel(sectionTitle) !== normalizeQuoteLabel(cleanName)
+  source.textContent = showSection ? `${cleanName} · ${sectionTitle}` : q.filename
+  source.title = source.textContent
   metaLine.append(badge, source)
 
   const excerpt = document.createElement('div')
@@ -294,11 +304,16 @@ function setComposerQuote(quote) {
     clearComposerQuote()
     return
   }
+  const spaceScope =
+    quote.spaceScope === 'shared_customer' || quote.spaceScope === 'shared_studio'
+      ? quote.spaceScope
+      : 'project'
   state.activeQuote = {
     fileId: quote.fileId || '',
     filename: quote.filename || '交付文档',
     sectionTitle: quote.sectionTitle || '',
     selectedText: String(quote.selectedText).replace(/\s+/g, ' ').trim(),
+    spaceScope,
   }
   renderComposerQuoteBar()
   if (state.composerMode === 'text') {
@@ -307,7 +322,13 @@ function setComposerQuote(quote) {
       input.focus()
     }
   }
-  showToast('已加入修改引用，直接输入或按住语音说明调整要求', 'info', 2600)
+  showToast(
+    spaceScope === 'project'
+      ? '已加入修改引用，直接输入或按住语音说明调整要求'
+      : '已加入共享空间引用，可直接说明如何使用或修订这段内容',
+    'info',
+    2600,
+  )
 }
 
 function clearComposerQuote() {
@@ -322,7 +343,9 @@ function buildQuotedMessageBody(userText, quote, { isVoice = false } = {}) {
   if (quote.sectionTitle) {
     headerParts.push(`章节：${quote.sectionTitle}`)
   }
-  const quotePrefix = `> 【引用修订】${headerParts.join('｜')}\n> 原文片段：“${cleanSnippet}”`
+  const isSharedQuote = quote.spaceScope === 'shared_customer' || quote.spaceScope === 'shared_studio'
+  const quoteTag = isSharedQuote ? '【引用共享空间】' : '【引用修订】'
+  const quotePrefix = `> ${quoteTag}${headerParts.join('｜')}\n> 原文片段：“${cleanSnippet}”`
   if (isVoice) {
     return `${quotePrefix}\n\n${userText}`
   }
@@ -448,9 +471,13 @@ function renderComposerAttachments() {
 }
 
 function refreshAccountAndProjectDrawers() {
+  const sharedCount =
+    (state.sharedSpaces?.studioFiles?.length || 0) +
+    (state.sharedSpaces?.customerFiles?.length || 0)
   renderProjectSwitcher(el('projects-drawer-body'), {
     projects: state.projects,
     activeProjectId: state.activeProjectId,
+    sharedCount,
     onSelectProject: (projectId) => {
       closeAllDrawers()
       void openProject(projectId)
@@ -462,6 +489,10 @@ function refreshAccountAndProjectDrawers() {
     onOpenQuickUpload: () => {
       closeAllDrawers()
       openQuickUploadView()
+    },
+    onOpenSharedSpace: () => {
+      closeAllDrawers()
+      openStudioProgressDrawer('shared')
     },
   })
 
@@ -511,6 +542,8 @@ function refreshAccountAndProjectDrawers() {
       state.credits = null
       state.vaultProfiles = []
       state.vaultItems = []
+      state.sharedSpaces = { studioFiles: [], customerFiles: [] }
+      workspaceCanvas?.setSharedSpaces(state.sharedSpaces)
       closeAllDrawers()
       await refreshSessionData()
       if (state.me?.authMode === 'oidc' && !state.me?.authenticated) {
@@ -594,6 +627,29 @@ function openQuickUploadView() {
 
 // ---- Session & Data Refresh ------------------------------------------------------------------------------
 
+async function refreshSharedSpaces() {
+  if (!state.me?.authenticated) {
+    state.sharedSpaces = { studioFiles: [], customerFiles: [] }
+    workspaceCanvas?.setSharedSpaces(state.sharedSpaces)
+    updateOpenCanvasButton()
+    return state.sharedSpaces
+  }
+  try {
+    const res = await api.getSharedSpaces()
+    state.sharedSpaces = {
+      studioFiles: Array.isArray(res?.studioFiles) ? res.studioFiles : [],
+      customerFiles: Array.isArray(res?.customerFiles) ? res.customerFiles : [],
+    }
+  } catch {
+    state.sharedSpaces = { studioFiles: [], customerFiles: [] }
+  }
+  workspaceCanvas?.setSharedSpaces(state.sharedSpaces)
+  updateOpenCanvasButton()
+  renderCurrentStudioDrawer()
+  refreshAccountAndProjectDrawers()
+  return state.sharedSpaces
+}
+
 async function refreshSessionData() {
   state.me = await api.getMe()
   if (!state.me.authenticated) {
@@ -601,20 +657,28 @@ async function refreshSessionData() {
     state.projects = []
     state.vaultProfiles = []
     state.vaultItems = []
+    state.sharedSpaces = { studioFiles: [], customerFiles: [] }
+    workspaceCanvas?.setSharedSpaces(state.sharedSpaces)
     renderTopbarAccountPill()
     renderStorefrontNavCta()
     refreshAccountAndProjectDrawers()
     return
   }
 
-  const [creditsRes, projectsRes, vaultRes] = await Promise.all([
+  const [creditsRes, projectsRes, vaultRes, spacesRes] = await Promise.all([
     api.getCredits(),
     api.listProjects(),
     api.listVaultProfiles(),
+    api.getSharedSpaces().catch(() => ({ studioFiles: [], customerFiles: [] })),
   ])
   state.credits = creditsRes
   state.projects = projectsRes.projects || []
   state.vaultProfiles = vaultRes.profiles || []
+  state.sharedSpaces = {
+    studioFiles: Array.isArray(spacesRes?.studioFiles) ? spacesRes.studioFiles : [],
+    customerFiles: Array.isArray(spacesRes?.customerFiles) ? spacesRes.customerFiles : [],
+  }
+  workspaceCanvas?.setSharedSpaces(state.sharedSpaces)
   if (!state.selectedVaultProfileId && state.vaultProfiles.length > 0) {
     state.selectedVaultProfileId = state.vaultProfiles[0].id
   }
@@ -630,6 +694,7 @@ async function refreshSessionData() {
   renderTopbarAccountPill()
   renderStorefrontNavCta()
   refreshAccountAndProjectDrawers()
+  updateOpenCanvasButton()
 }
 
 async function ensureGuestAuthenticated() {
@@ -693,6 +758,7 @@ async function openProject(projectId) {
     project: state.activeProject,
     files: state.activeFiles,
     events: state.events,
+    sharedSpaces: state.sharedSpaces,
   })
 
   enterWorkroomLayer()
@@ -723,16 +789,9 @@ async function openProject(projectId) {
           project: state.activeProject,
           definition: state.definition,
           studioStatus: state.studioStatus,
-          onOpenProgress: openStudioProgressDrawer,
+          onOpenProgress: () => openStudioProgressDrawer('project'),
         })
-        renderStudioProgressDrawer(el('studio-drawer-body'), {
-          project: state.activeProject,
-          definition: state.definition,
-          files: state.activeFiles,
-          studioStatus: state.studioStatus,
-          onPurge: handlePurgeActiveProject,
-          onOpenFileInCanvas: openFileInWorkspaceCanvas,
-        })
+        renderCurrentStudioDrawer()
       }
     },
     onUsageStatus: (data) => {
@@ -835,6 +894,7 @@ function renderWorkroomChrome() {
     project: proj,
     files: state.activeFiles,
     events: state.events,
+    sharedSpaces: state.sharedSpaces,
   })
   updateOpenCanvasButton()
 
@@ -842,30 +902,96 @@ function renderWorkroomChrome() {
     project: proj,
     definition: state.definition,
     studioStatus: state.studioStatus,
-    onOpenProgress: openStudioProgressDrawer,
+    onOpenProgress: () => openStudioProgressDrawer('project'),
   })
 
-  renderStudioProgressDrawer(el('studio-drawer-body'), {
-    project: proj,
-    definition: state.definition,
-    files: state.activeFiles,
-    studioStatus: state.studioStatus,
-    onPurge: handlePurgeActiveProject,
-    onOpenFileInCanvas: openFileInWorkspaceCanvas,
-  })
+  renderCurrentStudioDrawer()
 }
 
-function openStudioProgressDrawer() {
-  renderQuotaSurfaces()
+function renderCurrentStudioDrawer() {
   renderStudioProgressDrawer(el('studio-drawer-body'), {
+    tabsEl: el('studio-drawer-tabs'),
+    quotaSectionEl: el('studio-quota-section'),
+    activeTab: state.studioDrawerTab,
     project: state.activeProject,
     definition: state.definition,
     files: state.activeFiles,
+    sharedSpaces: state.sharedSpaces,
     studioStatus: state.studioStatus,
+    onSelectTab: (nextTab) => {
+      state.studioDrawerTab = nextTab === 'shared' ? 'shared' : 'project'
+      renderCurrentStudioDrawer()
+      if (state.studioDrawerTab === 'shared' && state.me?.authenticated) {
+        void refreshSharedSpaces()
+      }
+    },
     onPurge: handlePurgeActiveProject,
     onOpenFileInCanvas: openFileInWorkspaceCanvas,
+    onPromoteProjectFile: handlePromoteProjectFile,
+    onUploadSharedFiles: handleUploadSharedFiles,
+    onDeleteSharedFile: handleDeleteSharedFile,
   })
+}
+
+function openStudioProgressDrawer(tab = null) {
+  if (tab === 'project' || tab === 'shared') {
+    state.studioDrawerTab = tab
+  } else if (!state.activeProject) {
+    state.studioDrawerTab = 'shared'
+  }
+  renderQuotaSurfaces()
+  renderCurrentStudioDrawer()
   openDrawer('drawer-studio')
+  if (state.me?.authenticated) {
+    void refreshSharedSpaces()
+  }
+}
+
+async function handlePromoteProjectFile(file) {
+  if (!state.activeProjectId || !file?.id) return
+  try {
+    const res = await api.promoteProjectFileToShared(state.activeProjectId, file.id)
+    await refreshSharedSpaces()
+    showToast(
+      res.deduplicated
+        ? '共享空间中已有相同文件，无需重复存入'
+        : '已存入共享空间，后续新项目均可直接复用',
+    )
+  } catch (err) {
+    showToast(err.message || '存入共享空间失败', 'warn')
+  }
+}
+
+async function handleUploadSharedFiles(pickedFiles) {
+  if (!Array.isArray(pickedFiles) || pickedFiles.length === 0) return
+  try {
+    await ensureGuestAuthenticated()
+    for (let i = 0; i < pickedFiles.length; i += 1) {
+      const f = pickedFiles[i]
+      if (pickedFiles.length > 1 || f.size >= 1024 * 1024) {
+        showToast(`正在上传到共享空间 (${i + 1}/${pickedFiles.length})：${f.name}…`, 'info', 20_000)
+      }
+      await api.uploadSharedFile(f)
+    }
+    await refreshSharedSpaces()
+    showToast(`已上传 ${pickedFiles.length} 个文件到共享空间，所有新项目均可复用`)
+  } catch (err) {
+    showToast(err.message || '上传共享空间失败', 'warn')
+  }
+}
+
+async function handleDeleteSharedFile(file) {
+  if (!file?.id) return
+  if (!window.confirm(`确认从我的共享空间移除「${file.filename}」？`)) {
+    return
+  }
+  try {
+    await api.deleteSharedFile(file.id)
+    await refreshSharedSpaces()
+    showToast('已从共享空间移除')
+  } catch (err) {
+    showToast(err.message || '移除共享空间文件失败', 'warn')
+  }
 }
 
 function appendInlineFormattedTokens(targetEl, line) {
@@ -911,7 +1037,10 @@ function renderFormattedText(containerEl, text) {
       while (i < lines.length && /^>\s?/.test(lines[i])) {
         const qLine = lines[i].replace(/^>\s?/, '')
         const p = document.createElement('div')
-        p.className = qIdx === 0 && qLine.includes('【引用修订】') ? 'msg-quote-head' : 'msg-quote-line'
+        p.className =
+          qIdx === 0 && (qLine.includes('【引用修订】') || qLine.includes('【引用共享空间】'))
+            ? 'msg-quote-head'
+            : 'msg-quote-line'
         appendInlineFormattedTokens(p, qLine)
         quoteBlock.appendChild(p)
         qIdx += 1
@@ -1499,7 +1628,7 @@ function bindListeners() {
   })
   el('btn-close-projects')?.addEventListener('click', closeAllDrawers)
 
-  el('btn-studio-drawer')?.addEventListener('click', openStudioProgressDrawer)
+  el('btn-studio-drawer')?.addEventListener('click', () => openStudioProgressDrawer('project'))
   el('btn-close-studio')?.addEventListener('click', closeAllDrawers)
 
   el('btn-open-canvas')?.addEventListener('click', () => {
@@ -1821,6 +1950,8 @@ async function init() {
   window.__showStorefront = () => returnToStorefrontLayer()
   window.__openFileInCanvas = (fileOrId, opts) => workspaceCanvas?.openFile(fileOrId, opts)
   window.__closeCanvas = () => workspaceCanvas?.close()
+  window.__openStudioDrawer = (tab) => openStudioProgressDrawer(tab)
+  window.__refreshSharedSpaces = () => refreshSharedSpaces()
 
   window.addEventListener('hashchange', () => {
     if (window.location.hash === '#workroom' && state.layer !== 'workroom') {

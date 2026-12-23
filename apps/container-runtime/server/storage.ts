@@ -2,7 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { access, chmod, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { SafeRelativePathSchema, SandboxAreaSchema, type SandboxArea } from '@agentrouter-top/container-protocol'
+import {
+  SafeRelativePathSchema,
+  SandboxAreaSchema,
+  SharedSpaceScopeSchema,
+  type SandboxArea,
+  type SharedSpaceScope,
+} from '@agentrouter-top/container-protocol'
 import { HttpError } from './errors.ts'
 import {
   resolveContainedPath,
@@ -121,6 +127,55 @@ export class SandboxStorage {
       }
     }
     return bytes
+  }
+
+  async writeSpaceFile(input: {
+    scope: SharedSpaceScope
+    ownerSubject: string | null
+    fileId: string
+    filename: string
+    data: Uint8Array
+    expectedSha256?: string
+  }): Promise<StoredFileResult> {
+    const scope = SharedSpaceScopeSchema.parse(input.scope)
+    const sha256 = createHash('sha256').update(input.data).digest('hex')
+
+    if (input.expectedSha256 && input.expectedSha256.toLowerCase() !== sha256) {
+      throw new HttpError(400, 'sha256_mismatch', 'Uploaded payload SHA-256 does not match expected SHA-256 header')
+    }
+
+    const safeFileId = sanitizeSegment(input.fileId)
+    const safeFilename = sanitizeSegment(input.filename)
+    const storedFilename = sanitizeSegment(`${safeFileId}_${safeFilename}`)
+
+    let absPath: string
+    if (scope === 'shared_studio') {
+      absPath = resolveContainedPath(this.baseDir, 'spaces', 'studio', storedFilename)
+    } else {
+      const owner = input.ownerSubject?.trim()
+      if (!owner) {
+        throw new HttpError(400, 'invalid_subject', 'ownerSubject is required for shared_customer files')
+      }
+      const safeSubject = safeEntitySegment(owner, 'tenant')
+      absPath = resolveContainedPath(this.baseDir, 'spaces', 'customers', safeSubject, storedFilename)
+    }
+
+    await mkdir(path.dirname(absPath), { recursive: true })
+    await writeFile(absPath, input.data)
+
+    const storageRelPath = path.relative(this.baseDir, absPath).split(path.sep).join('/')
+    return {
+      storageRelPath,
+      bytes: input.data.byteLength,
+      sha256,
+    }
+  }
+
+  async deleteStoredFile(storageRelPath: string): Promise<void> {
+    if (!storageRelPath) return
+    const segments = sanitizeRelativeSegments(storageRelPath)
+    const absPath = resolveContainedPath(this.baseDir, ...segments)
+    await rm(absPath, { force: true })
   }
 
   async deleteProjectFiles(subject: string, projectId: string): Promise<void> {

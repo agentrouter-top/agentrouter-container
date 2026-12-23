@@ -11,11 +11,13 @@ export const state = {
   activeProjectId: null,
   activeProject: null,
   activeFiles: [],
+  sharedSpaces: { studioFiles: [], customerFiles: [] },
+  studioDrawerTab: 'project', // 'project' | 'shared'
   events: [],
   lastSeq: 0,
   closeSse: null,
   composerPendingFiles: [],
-  activeQuote: null, // { fileId, filename, sectionTitle, selectedText }
+  activeQuote: null, // { fileId, filename, sectionTitle, selectedText, spaceScope }
   canvasOpen: false,
   activeCanvasFileId: null,
   composerMode: 'text', // 'text' | 'voice'
