@@ -1,9 +1,9 @@
 // Autonomous Local Fulfillment Daemon (`agent-bridge watch`) for AgentRouter Business Containers (ABP v1).
-// Strictly domain-agnostic: polls container projects & events at zero idle AI token cost,
-// claims open projects, syncs sandboxes, persists per-project session/cursor state across restarts,
-// and dispatches turns to any pluggable local AI CLI runner (`agy`, `claude`, `codex`, `custom`).
+// Strictly domain-agnostic: supports Dual-Lane "Fast Frontdesk Coordinator + Asynchronous Background Studio Worker"
+// architecture with real-time outbound SSE subscriptions (< 1s customer detection), persistent warm `agy`
+// stream-json frontdesk sessions, atomic studio dispatch/notes/status coordination, and zero idle AI token cost.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { ContainerDefinition, Project, ProjectEvent } from '@agentrouter-top/container-protocol'
 import { AgentBridgeClient, BridgeHttpError } from './client.ts'
@@ -11,6 +11,37 @@ import { HeartbeatManager } from './heartbeat.ts'
 import { getProjectSandboxDir, syncProjectSandbox, type SyncSandboxResult } from './sandbox.ts'
 
 export type WatchRunnerKind = 'agy' | 'claude' | 'codex' | 'custom'
+export type WatchMode = 'dual' | 'single'
+export type WatchLane = 'frontdesk' | 'worker' | 'single'
+
+export type StudioDispatchTaskType =
+  | 'analyze'
+  | 'draft'
+  | 'revise'
+  | 'propose_vault'
+  | 'custom'
+
+export interface StudioDispatchRequest {
+  taskType: StudioDispatchTaskType
+  summary: string
+  requestedAt: string
+  triggerEventSeqs?: number[]
+  source?: 'frontdesk' | 'safety_net'
+}
+
+export interface StudioStatusFile {
+  state: 'idle' | 'running'
+  currentTaskType: StudioDispatchTaskType | null
+  currentTaskSummary: string | null
+  startedAt: string | null
+  lastCompletedSummary: string | null
+  lastCompletedAt: string | null
+  lastStatus: 'ok' | 'error' | null
+  lastError: string | null
+  workerTurnCount: number
+  queuedDispatch: boolean
+  updatedAt: string
+}
 
 export interface WatchConfig {
   url: string
@@ -18,8 +49,12 @@ export interface WatchConfig {
   agentId: string
   workDir: string
   runner: WatchRunnerKind
+  mode?: WatchMode
   model?: string
+  frontdeskModel?: string
+  workerModel?: string
   effort?: string
+  frontdeskEffort?: string
   pollIntervalMs: number
   leaseTtlSeconds: number
   instructionsFile?: string
@@ -27,12 +62,18 @@ export interface WatchConfig {
   once: boolean
   logFile?: string
   maxConcurrentRuns: number
+  maxConcurrentFrontdesk?: number
+  maxConcurrentWorkers?: number
   runTimeoutMs: number
+  frontdeskTimeoutMs?: number
+  frontdeskWarmTtlMs?: number
   agyBin?: string
   claudeBin?: string
   codexBin?: string
   agySkipPermissions: boolean
   agyNoServer: boolean
+  useServer?: boolean
+  useSse?: boolean
   smartStartupSeed: boolean
 }
 
@@ -41,12 +82,18 @@ export interface ProjectWatchState {
   projectId: string
   runner: WatchRunnerKind
   conversationId: string | null
+  frontdeskConversationId: string | null
+  workerConversationId: string | null
   lastHandledSeq: number
   initialized: boolean
   lastRunAt: string | null
   lastRunStatus: 'ok' | 'error' | null
   lastError: string | null
   turnCount: number
+  workerTurnCount: number
+  lastWorkerRunAt: string | null
+  lastWorkerStatus: 'idle' | 'running' | 'ok' | 'error' | null
+  lastWorkerError: string | null
 }
 
 export interface RunnerTurnRequest {
@@ -55,7 +102,10 @@ export interface RunnerTurnRequest {
   promptFile: string
   promptText: string
   conversationId: string | null
-  reason: 'new_project' | 'customer_events'
+  reason: 'new_project' | 'customer_events' | 'studio_dispatch'
+  lane?: WatchLane
+  model?: string
+  dispatch?: StudioDispatchRequest | null
   newCustomerEvents: ProjectEvent[]
   lastEventSeq: number
   signal: AbortSignal
@@ -67,6 +117,7 @@ export interface RunnerTurnResult {
   durationMs: number
   stdoutSummary?: string
   stderrSummary?: string
+  responseText?: string
   timedOut?: boolean
   errorMessage?: string
 }
@@ -76,6 +127,7 @@ export type WatchRunnerExecutor = (req: RunnerTurnRequest) => Promise<RunnerTurn
 export interface WatchPollSummary {
   projectsScanned: number
   triggered: string[]
+  workerTriggered: string[]
   seededIdle: string[]
   skippedTerminal: string[]
   skippedOtherAgent: string[]
@@ -90,6 +142,7 @@ export interface AgentWatchDaemonOptions {
   runnerExecutor?: WatchRunnerExecutor
   logToStdout?: boolean
   baseRetryMs?: number
+  sseBaseReconnectMs?: number
   onLog?: (line: string) => void
 }
 
@@ -106,17 +159,44 @@ export interface ParsedRunnerJsonOutput {
   status?: string
   numTurns?: number
   durationSeconds?: number
+  responseText?: string
 }
 
+export const DEFAULT_FRONTDESK_AGY_MODEL = 'Gemini Helium (Low)'
+export const DEFAULT_WORKER_AGY_MODEL = 'Gemini Neon (High)'
+
+export const STUDIO_DISPATCH_FILENAME = '.ar-studio-dispatch.json'
+export const STUDIO_NOTES_FILENAME = '.ar-studio-notes.md'
+export const STUDIO_STATUS_FILENAME = '.ar-studio-status.json'
+
+const STUDIO_DISPATCH_INFLIGHT_FILENAME = '.ar-studio-dispatch.inflight.json'
 const WATCH_STATE_FILENAME = '.ar-watch-state.json'
 const WATCH_PROMPT_FILENAME = '.ar-watch-prompt.md'
+const FRONTDESK_PROMPT_FILENAME = '.ar-frontdesk-prompt.md'
+const WORKER_PROMPT_FILENAME = '.ar-worker-prompt.md'
+
 const TERMINAL_PROJECT_STATUSES = new Set<string>(['completed', 'cancelled', 'purged'])
+const VALID_DISPATCH_TASK_TYPES = new Set<StudioDispatchTaskType>([
+  'analyze',
+  'draft',
+  'revise',
+  'propose_vault',
+  'custom',
+])
 const MAX_INLINE_PROMPT_CHARS = 3500
+const MAX_STREAM_INLINE_PROMPT_CHARS = 24_000
 const MAX_EVENT_PAGES = 50
 const MAX_RETRY_BACKOFF_MS = 300_000
+const MAX_SSE_RECONNECT_MS = 30_000
+const DEFAULT_FRONTDESK_TIMEOUT_MS = 180_000
+const DEFAULT_FRONTDESK_WARM_TTL_MS = 900_000
 
 export function isWatchRunnerKind(value: string): value is WatchRunnerKind {
   return value === 'agy' || value === 'claude' || value === 'codex' || value === 'custom'
+}
+
+export function isWatchMode(value: string): value is WatchMode {
+  return value === 'dual' || value === 'single'
 }
 
 /**
@@ -161,19 +241,29 @@ export function parseRunnerJsonOutput(stdout: string): ParsedRunnerJsonOutput {
     try {
       const parsed = JSON.parse(candidate) as Record<string, unknown>
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      const target =
+        parsed.event === 'result' &&
+        parsed.result &&
+        typeof parsed.result === 'object' &&
+        !Array.isArray(parsed.result)
+          ? (parsed.result as Record<string, unknown>)
+          : parsed
+
       const rawId =
-        parsed.conversation_id ??
-        parsed.conversationId ??
-        parsed.session_id ??
-        parsed.sessionId
+        target.conversation_id ??
+        target.conversationId ??
+        target.session_id ??
+        target.sessionId ??
+        parsed.conversation_id
       const conversationId =
         typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null
-      const status = typeof parsed.status === 'string' ? parsed.status : undefined
-      const numTurns = typeof parsed.num_turns === 'number' ? parsed.num_turns : undefined
+      const status = typeof target.status === 'string' ? target.status : undefined
+      const numTurns = typeof target.num_turns === 'number' ? target.num_turns : undefined
       const durationSeconds =
-        typeof parsed.duration_seconds === 'number' ? parsed.duration_seconds : undefined
+        typeof target.duration_seconds === 'number' ? target.duration_seconds : undefined
+      const responseText = typeof target.response === 'string' ? target.response : undefined
       if (conversationId || status !== undefined || numTurns !== undefined) {
-        return { conversationId, status, numTurns, durationSeconds }
+        return { conversationId, status, numTurns, durationSeconds, responseText }
       }
     } catch {
       // Try next candidate line
@@ -183,15 +273,21 @@ export function parseRunnerJsonOutput(stdout: string): ParsedRunnerJsonOutput {
   return { conversationId: null }
 }
 
-function buildInlinePromptArg(req: RunnerTurnRequest): string {
-  if (req.promptText.length <= MAX_INLINE_PROMPT_CHARS) {
+function buildInlinePromptArg(req: RunnerTurnRequest, maxChars = MAX_INLINE_PROMPT_CHARS): string {
+  if (req.promptText.length <= maxChars) {
     return req.promptText
   }
+  const laneLabel =
+    req.lane === 'frontdesk'
+      ? 'fast Frontdesk Coordinator'
+      : req.lane === 'worker'
+        ? 'Background Studio Worker'
+        : 'autonomous Business Container'
   return [
-    `Process autonomous Business Container turn (${req.reason}) for project ${req.project.id} ("${req.project.title}").`,
-    `Read the complete turn instructions and new customer event details from: ${req.promptFile}`,
+    `Process ${laneLabel} turn (${req.reason}) for project ${req.project.id} ("${req.project.title}").`,
+    `Read the complete turn instructions and context from: ${req.promptFile}`,
     `Project sandbox directory: ${req.sandboxDir}`,
-    'Use the connected Business Container MCP tools to respond and advance this project, then exit immediately without calling container_wait_reply.',
+    'Use the connected Business Container MCP tools to execute this turn, then exit immediately without calling container_wait_reply.',
   ].join('\n')
 }
 
@@ -200,14 +296,37 @@ function shouldUseShellForBinary(command: string): boolean {
   return /\.(cmd|bat)$/i.test(command)
 }
 
-/**
- * Construct the exact OS command, arguments, cwd, and environment for the configured local AI CLI runner.
- */
-export function buildRunnerCommand(
+function resolveLaneModel(config: WatchConfig, req: RunnerTurnRequest): string | undefined {
+  if (req.model) return req.model
+  if (req.lane === 'frontdesk') {
+    return (
+      config.frontdeskModel ??
+      (config.runner === 'agy' ? DEFAULT_FRONTDESK_AGY_MODEL : config.model)
+    )
+  }
+  if (req.lane === 'worker') {
+    return (
+      config.workerModel ??
+      config.model ??
+      (config.runner === 'agy' ? DEFAULT_WORKER_AGY_MODEL : undefined)
+    )
+  }
+  return config.model
+}
+
+function resolveLaneEffort(config: WatchConfig, req: RunnerTurnRequest): string | undefined {
+  if (req.lane === 'frontdesk') {
+    return config.frontdeskEffort
+  }
+  return config.effort
+}
+
+function buildRunnerEnv(
   config: WatchConfig,
   req: RunnerTurnRequest,
-): BuiltRunnerCommand {
-  const env: NodeJS.ProcessEnv = {
+  effectiveModel: string | undefined,
+): NodeJS.ProcessEnv {
+  return {
     ...process.env,
     AR_BRIDGE_URL: config.url,
     AR_BRIDGE_TOKEN: config.token,
@@ -218,9 +337,26 @@ export function buildRunnerCommand(
     AR_PROMPT_FILE: req.promptFile,
     AR_SESSION_ID: req.conversationId ?? '',
     AR_TURN_REASON: req.reason,
+    AR_WATCH_LANE: req.lane ?? 'single',
+    AR_WATCH_EFFECTIVE_MODEL: effectiveModel ?? '',
+    AR_STUDIO_DISPATCH_TYPE: req.dispatch?.taskType ?? '',
+    AR_STUDIO_DISPATCH_FILE: path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
+    AR_STUDIO_NOTES_FILE: path.join(req.sandboxDir, STUDIO_NOTES_FILENAME),
+    AR_STUDIO_STATUS_FILE: path.join(req.sandboxDir, STUDIO_STATUS_FILENAME),
     AR_LAST_EVENT_SEQ: String(req.lastEventSeq),
   }
+}
 
+/**
+ * Construct the exact OS command, arguments, cwd, and environment for the configured local AI CLI runner.
+ */
+export function buildRunnerCommand(
+  config: WatchConfig,
+  req: RunnerTurnRequest,
+): BuiltRunnerCommand {
+  const effectiveModel = resolveLaneModel(config, req)
+  const effectiveEffort = resolveLaneEffort(config, req)
+  const env = buildRunnerEnv(config, req, effectiveModel)
   const inlinePrompt = buildInlinePromptArg(req)
 
   if (config.runner === 'agy') {
@@ -234,11 +370,11 @@ export function buildRunnerCommand(
       args.push('--dangerously-skip-permissions')
     }
     args.push('--output-format', 'json')
-    if (config.model) {
-      args.push('--model', config.model)
+    if (effectiveModel) {
+      args.push('--model', effectiveModel)
     }
-    if (config.effort) {
-      args.push('--effort', config.effort)
+    if (effectiveEffort) {
+      args.push('--effort', effectiveEffort)
     }
     args.push('--add-dir', req.sandboxDir)
     if (config.agyNoServer) {
@@ -259,8 +395,8 @@ export function buildRunnerCommand(
     if (req.conversationId) {
       args.push('--resume', req.conversationId)
     }
-    if (config.model) {
-      args.push('--model', config.model)
+    if (effectiveModel) {
+      args.push('--model', effectiveModel)
     }
     return {
       command,
@@ -276,8 +412,8 @@ export function buildRunnerCommand(
     const args: string[] = req.conversationId
       ? ['exec', 'resume', req.conversationId, inlinePrompt]
       : ['exec', inlinePrompt]
-    if (config.model) {
-      args.push('--model', config.model)
+    if (effectiveModel) {
+      args.push('--model', effectiveModel)
     }
     return {
       command,
@@ -288,8 +424,6 @@ export function buildRunnerCommand(
     }
   }
 
-  // `custom` runner: executes user-provided shell command with safe env vars
-  // (`AR_PROJECT_ID`, `AR_SANDBOX_DIR`, `AR_PROMPT_FILE`, `AR_SESSION_ID`).
   if (!config.customCmd || !config.customCmd.trim()) {
     throw new Error('Custom watch runner requires AR_WATCH_CUSTOM_CMD (or --custom-cmd).')
   }
@@ -302,6 +436,468 @@ export function buildRunnerCommand(
   }
 }
 
+/**
+ * Construct the persistent warm `agy` stream-json Frontdesk command.
+ * Keeps the `agy` language server & MCP tools warm across consecutive customer messages so
+ * subsequent Frontdesk turns skip cold CLI server boot entirely (~38ms dispatch overhead).
+ */
+export function buildAgyWarmFrontdeskCommand(
+  config: WatchConfig,
+  req: RunnerTurnRequest,
+): BuiltRunnerCommand {
+  const effectiveModel = resolveLaneModel(config, req)
+  const effectiveEffort = resolveLaneEffort(config, req)
+  const command = config.agyBin || 'agy'
+  const args: string[] = [
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+  ]
+  if (req.conversationId) {
+    args.push('--conversation', req.conversationId)
+  }
+  if (config.agySkipPermissions) {
+    args.push('--dangerously-skip-permissions')
+  }
+  args.push('--disable-slash-commands')
+  if (effectiveModel) {
+    args.push('--model', effectiveModel)
+  }
+  if (effectiveEffort) {
+    args.push('--effort', effectiveEffort)
+  }
+  args.push('--add-dir', req.sandboxDir)
+  if (config.agyNoServer) {
+    args.push('--no-server')
+  }
+
+  return {
+    command,
+    args,
+    shell: shouldUseShellForBinary(command),
+    cwd: req.sandboxDir,
+    env: buildRunnerEnv(config, req, effectiveModel),
+  }
+}
+
+interface WarmFrontdeskSession {
+  projectId: string
+  sandboxDir: string
+  model: string | undefined
+  child: ChildProcess
+  conversationId: string | null
+  buffer: string
+  stderrBuffer: string
+  idleTimer: ReturnType<typeof setTimeout> | null
+  closed: boolean
+  activeTurn: {
+    startedAt: number
+    resolve: (result: RunnerTurnResult) => void
+    cleanup: () => void
+  } | null
+}
+
+/**
+ * Manages per-project persistent warm `agy --input-format stream-json --output-format stream-json`
+ * Frontdesk processes with automatic idle TTL eviction and transparent crash/restart recovery.
+ */
+export class AgyWarmFrontdeskPool {
+  private readonly config: WatchConfig
+  private readonly secretsToRedact: readonly string[]
+  private readonly idleTtlMs: number
+  private readonly onLog?: (
+    level: 'INFO' | 'WARN' | 'ERROR',
+    event: string,
+    fields: Record<string, string | number | boolean | null | undefined>,
+  ) => void
+  private readonly sessions = new Map<string, WarmFrontdeskSession>()
+
+  constructor(options: {
+    config: WatchConfig
+    secretsToRedact?: readonly string[]
+    idleTtlMs?: number
+    onLog?: (
+      level: 'INFO' | 'WARN' | 'ERROR',
+      event: string,
+      fields: Record<string, string | number | boolean | null | undefined>,
+    ) => void
+  }) {
+    this.config = options.config
+    this.secretsToRedact = options.secretsToRedact ?? []
+    this.idleTtlMs = options.idleTtlMs ?? options.config.frontdeskWarmTtlMs ?? DEFAULT_FRONTDESK_WARM_TTL_MS
+    this.onLog = options.onLog
+  }
+
+  getWarmProjectIds(): string[] {
+    return [...this.sessions.keys()]
+  }
+
+  async runTurn(req: RunnerTurnRequest): Promise<RunnerTurnResult> {
+    const effectiveModel = resolveLaneModel(this.config, req)
+    const existing = this.sessions.get(req.project.id)
+    const canReuse =
+      existing &&
+      !existing.closed &&
+      !existing.activeTurn &&
+      existing.sandboxDir === req.sandboxDir &&
+      existing.model === effectiveModel &&
+      existing.child.exitCode === null &&
+      !existing.child.killed &&
+      Boolean(existing.child.stdin?.writable)
+
+    if (canReuse && existing) {
+      const res = await this.dispatchToSession(existing, req, true)
+      if (!res.needsRetry) {
+        return res.result
+      }
+      // Existing warm process died right before we dispatched; transparently respawn with persisted conversationId
+      this.closeProject(req.project.id)
+    } else if (existing) {
+      this.closeProject(req.project.id)
+    }
+
+    const fresh = this.spawnSession(req, effectiveModel)
+    const res = await this.dispatchToSession(fresh, req, false)
+    return res.result
+  }
+
+  private spawnSession(req: RunnerTurnRequest, effectiveModel: string | undefined): WarmFrontdeskSession {
+    const built = buildAgyWarmFrontdeskCommand(this.config, req)
+    const child = spawn(built.command, built.args, {
+      cwd: built.cwd,
+      env: built.env,
+      shell: built.shell,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+
+    const session: WarmFrontdeskSession = {
+      projectId: req.project.id,
+      sandboxDir: req.sandboxDir,
+      model: effectiveModel,
+      child,
+      conversationId: req.conversationId,
+      buffer: '',
+      stderrBuffer: '',
+      idleTimer: null,
+      closed: false,
+      activeTurn: null,
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      session.buffer += chunk.toString('utf8')
+      const lines = session.buffer.split(/\r?\n/)
+      session.buffer = lines.pop() ?? ''
+      for (const line of lines) {
+        this.handleStdoutLine(session, line)
+      }
+    })
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (session.stderrBuffer.length < 100_000) {
+        session.stderrBuffer += chunk.toString('utf8')
+      }
+    })
+
+    child.once('error', (err) => {
+      session.closed = true
+      if (this.sessions.get(session.projectId) === session) {
+        this.sessions.delete(session.projectId)
+      }
+      if (session.idleTimer) {
+        clearTimeout(session.idleTimer)
+        session.idleTimer = null
+      }
+      if (session.activeTurn) {
+        const turn = session.activeTurn
+        session.activeTurn = null
+        turn.cleanup()
+        turn.resolve({
+          exitCode: 1,
+          conversationId: session.conversationId,
+          durationMs: Date.now() - turn.startedAt,
+          errorMessage: `Failed to spawn warm agy frontdesk "${built.command}": ${err.message}`,
+        })
+      }
+    })
+
+    child.once('close', (code, signal) => {
+      session.closed = true
+      if (this.sessions.get(session.projectId) === session) {
+        this.sessions.delete(session.projectId)
+      }
+      if (session.idleTimer) {
+        clearTimeout(session.idleTimer)
+        session.idleTimer = null
+      }
+      if (session.activeTurn) {
+        const turn = session.activeTurn
+        session.activeTurn = null
+        turn.cleanup()
+        const stderrSummary = redactSecrets(session.stderrBuffer.trim(), this.secretsToRedact).slice(0, 400)
+        turn.resolve({
+          exitCode: code ?? 1,
+          conversationId: session.conversationId,
+          durationMs: Date.now() - turn.startedAt,
+          stderrSummary: stderrSummary || undefined,
+          errorMessage:
+            stderrSummary ||
+            `Warm frontdesk exited unexpectedly with code ${code ?? 'null'}${signal ? ` (signal ${signal})` : ''}`,
+        })
+      }
+    })
+
+    this.sessions.set(req.project.id, session)
+    this.onLog?.('INFO', 'frontdesk_warm_spawn', {
+      projectId: req.project.id,
+      model: effectiveModel ?? 'default',
+      resume: Boolean(req.conversationId),
+    })
+    return session
+  }
+
+  private handleStdoutLine(session: WarmFrontdeskSession, rawLine: string): void {
+    const line = rawLine.trim()
+    if (!line) return
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(line) as Record<string, unknown>
+    } catch {
+      return
+    }
+    if (typeof parsed.conversation_id === 'string' && parsed.conversation_id.trim()) {
+      session.conversationId = parsed.conversation_id.trim()
+    }
+    if (parsed.event !== 'result') return
+
+    const resObj =
+      parsed.result && typeof parsed.result === 'object' && !Array.isArray(parsed.result)
+        ? (parsed.result as Record<string, unknown>)
+        : parsed
+
+    const rawConvId = resObj.conversation_id ?? resObj.conversationId ?? parsed.conversation_id
+    if (typeof rawConvId === 'string' && rawConvId.trim()) {
+      session.conversationId = rawConvId.trim()
+    }
+
+    const turn = session.activeTurn
+    if (!turn) return
+    session.activeTurn = null
+    turn.cleanup()
+
+    const durationMs = Date.now() - turn.startedAt
+    const status = typeof resObj.status === 'string' ? resObj.status : 'SUCCESS'
+    const responseText = typeof resObj.response === 'string' ? resObj.response : undefined
+    const errText = typeof resObj.error === 'string' && resObj.error.trim() ? resObj.error.trim() : undefined
+    const stderrSummary = redactSecrets(session.stderrBuffer.trim(), this.secretsToRedact).slice(0, 400)
+    session.stderrBuffer = ''
+
+    const failed = ['ERROR', 'FAILED', 'FAILURE'].includes(status.toUpperCase()) || Boolean(errText)
+    this.armIdleTimer(session)
+
+    turn.resolve({
+      exitCode: failed ? 1 : 0,
+      conversationId: session.conversationId,
+      durationMs,
+      responseText,
+      stdoutSummary: responseText
+        ? redactSecrets(responseText.trim(), this.secretsToRedact).slice(0, 400)
+        : undefined,
+      stderrSummary: stderrSummary || undefined,
+      errorMessage: failed ? errText || stderrSummary || `Warm frontdesk reported status=${status}` : undefined,
+    })
+  }
+
+  private dispatchToSession(
+    session: WarmFrontdeskSession,
+    req: RunnerTurnRequest,
+    wasReused: boolean,
+  ): Promise<{ result: RunnerTurnResult; needsRetry: boolean }> {
+    const startedAt = Date.now()
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = null
+    }
+    session.stderrBuffer = ''
+
+    return new Promise((resolve) => {
+      let settled = false
+      let killTimer: ReturnType<typeof setTimeout> | null = null
+
+      const finish = (result: RunnerTurnResult, needsRetry = false) => {
+        if (settled) return
+        settled = true
+        if (killTimer) clearTimeout(killTimer)
+        req.signal.removeEventListener('abort', onAbort)
+        resolve({ result, needsRetry })
+      }
+
+      const onAbort = () => {
+        if (session.activeTurn) {
+          session.activeTurn = null
+        }
+        this.terminateSession(session)
+        finish({
+          exitCode: 124,
+          conversationId: session.conversationId ?? req.conversationId,
+          durationMs: Date.now() - startedAt,
+          timedOut: true,
+          errorMessage: 'Warm frontdesk turn aborted or timed out',
+        })
+      }
+
+      if (req.signal.aborted) {
+        onAbort()
+        return
+      }
+      req.signal.addEventListener('abort', onAbort, { once: true })
+
+      session.activeTurn = {
+        startedAt,
+        cleanup: () => {
+          if (killTimer) clearTimeout(killTimer)
+          req.signal.removeEventListener('abort', onAbort)
+        },
+        resolve: (result) => {
+          // If a reused session died almost instantly with exitCode != 0 before executing, retry cleanly once
+          const shouldRetry =
+            wasReused && result.exitCode !== 0 && session.closed && result.durationMs < 2_000
+          finish(result, shouldRetry)
+        },
+      }
+
+      const promptContent = buildInlinePromptArg(req, MAX_STREAM_INLINE_PROMPT_CHARS)
+      const payload = `${JSON.stringify({ event: 'user', message: { content: promptContent } })}\n`
+
+      try {
+        if (!session.child.stdin || !session.child.stdin.writable) {
+          throw new Error('Warm frontdesk stdin is not writable')
+        }
+        session.child.stdin.write(payload, 'utf8', (err) => {
+          if (err && !settled) {
+            session.activeTurn = null
+            this.terminateSession(session)
+            finish(
+              {
+                exitCode: 1,
+                conversationId: session.conversationId ?? req.conversationId,
+                durationMs: Date.now() - startedAt,
+                errorMessage: `Warm frontdesk stdin write failed: ${err.message}`,
+              },
+              wasReused,
+            )
+          }
+        })
+      } catch (err) {
+        session.activeTurn = null
+        this.terminateSession(session)
+        finish(
+          {
+            exitCode: 1,
+            conversationId: session.conversationId ?? req.conversationId,
+            durationMs: Date.now() - startedAt,
+            errorMessage: err instanceof Error ? err.message : String(err),
+          },
+          wasReused,
+        )
+      }
+    })
+  }
+
+  private armIdleTimer(session: WarmFrontdeskSession): void {
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = null
+    }
+    if (this.idleTtlMs <= 0 || session.closed) return
+    session.idleTimer = setTimeout(() => {
+      if (session.activeTurn) return
+      this.onLog?.('INFO', 'frontdesk_warm_idle_evict', {
+        projectId: session.projectId,
+        idleTtlMs: this.idleTtlMs,
+      })
+      this.closeProject(session.projectId)
+    }, this.idleTtlMs)
+    session.idleTimer.unref()
+  }
+
+  private terminateSession(session: WarmFrontdeskSession): void {
+    if (this.sessions.get(session.projectId) === session) {
+      this.sessions.delete(session.projectId)
+    }
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = null
+    }
+    if (session.activeTurn) {
+      const turn = session.activeTurn
+      session.activeTurn = null
+      turn.cleanup()
+      turn.resolve({
+        exitCode: 124,
+        conversationId: session.conversationId,
+        durationMs: Date.now() - turn.startedAt,
+        timedOut: true,
+        errorMessage: 'Warm frontdesk session terminated',
+      })
+    }
+    if (session.closed) return
+    session.closed = true
+    try {
+      session.child.stdin?.end()
+    } catch {
+      // ignore
+    }
+    try {
+      session.child.kill('SIGTERM')
+    } catch {
+      // ignore
+    }
+    const forceTimer = setTimeout(() => {
+      if (session.child.exitCode === null) {
+        try {
+          session.child.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+      }
+    }, 3_000)
+    forceTimer.unref()
+  }
+
+  closeProject(projectId: string): void {
+    const session = this.sessions.get(projectId)
+    if (!session) return
+    this.terminateSession(session)
+  }
+
+  closeAll(): void {
+    for (const session of [...this.sessions.values()]) {
+      this.terminateSession(session)
+    }
+    this.sessions.clear()
+  }
+
+  async closeAllAndWait(timeoutMs = 2_000): Promise<void> {
+    const sessions = [...this.sessions.values()]
+    if (sessions.length === 0) return
+    const exits = sessions.map((session) => {
+      if (session.child.exitCode !== null) return Promise.resolve()
+      return new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs)
+        timer.unref()
+        session.child.once('close', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+    })
+    this.closeAll()
+    await Promise.all(exits)
+  }
+}
+
 export async function readWatchState(
   workDir: string,
   projectId: string,
@@ -310,20 +906,48 @@ export async function readWatchState(
   const statePath = path.join(projectDir, WATCH_STATE_FILENAME)
   try {
     const raw = await readFile(statePath, 'utf8')
-    const parsed = JSON.parse(raw) as Partial<ProjectWatchState>
+    const parsed = JSON.parse(raw) as Record<string, unknown>
     if (typeof parsed.lastHandledSeq !== 'number') return null
     const runner: WatchRunnerKind =
       typeof parsed.runner === 'string' && isWatchRunnerKind(parsed.runner)
         ? parsed.runner
         : 'agy'
+    const legacyConversationId =
+      typeof parsed.conversationId === 'string' && parsed.conversationId.length > 0
+        ? parsed.conversationId
+        : null
+    const hasDualFields =
+      'frontdeskConversationId' in parsed || 'workerConversationId' in parsed
+
+    const frontdeskConversationId = hasDualFields
+      ? typeof parsed.frontdeskConversationId === 'string' && parsed.frontdeskConversationId.length > 0
+        ? parsed.frontdeskConversationId
+        : null
+      : null
+
+    // Upgrading an older single-lane state file to dual-lane preserves the heavy conversation in workerConversationId
+    // while giving Frontdesk a fresh, fast lightweight conversation.
+    const workerConversationId = hasDualFields
+      ? typeof parsed.workerConversationId === 'string' && parsed.workerConversationId.length > 0
+        ? parsed.workerConversationId
+        : null
+      : legacyConversationId
+
+    const lastWorkerStatus =
+      parsed.lastWorkerStatus === 'idle' ||
+      parsed.lastWorkerStatus === 'running' ||
+      parsed.lastWorkerStatus === 'ok' ||
+      parsed.lastWorkerStatus === 'error'
+        ? parsed.lastWorkerStatus
+        : null
+
     return {
       version: 1,
       projectId,
       runner,
-      conversationId:
-        typeof parsed.conversationId === 'string' && parsed.conversationId.length > 0
-          ? parsed.conversationId
-          : null,
+      conversationId: legacyConversationId,
+      frontdeskConversationId,
+      workerConversationId,
       lastHandledSeq: parsed.lastHandledSeq,
       initialized: typeof parsed.initialized === 'boolean' ? parsed.initialized : true,
       lastRunAt: typeof parsed.lastRunAt === 'string' ? parsed.lastRunAt : null,
@@ -333,6 +957,10 @@ export async function readWatchState(
           : null,
       lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
       turnCount: typeof parsed.turnCount === 'number' ? parsed.turnCount : 0,
+      workerTurnCount: typeof parsed.workerTurnCount === 'number' ? parsed.workerTurnCount : 0,
+      lastWorkerRunAt: typeof parsed.lastWorkerRunAt === 'string' ? parsed.lastWorkerRunAt : null,
+      lastWorkerStatus,
+      lastWorkerError: typeof parsed.lastWorkerError === 'string' ? parsed.lastWorkerError : null,
     }
   } catch {
     return null
@@ -349,6 +977,210 @@ export async function writeWatchStateAtomic(
   const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
   await writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
   await rename(tmpPath, statePath)
+}
+
+function makeDefaultStudioStatus(): StudioStatusFile {
+  return {
+    state: 'idle',
+    currentTaskType: null,
+    currentTaskSummary: null,
+    startedAt: null,
+    lastCompletedSummary: null,
+    lastCompletedAt: null,
+    lastStatus: null,
+    lastError: null,
+    workerTurnCount: 0,
+    queuedDispatch: false,
+    updatedAt: new Date(0).toISOString(),
+  }
+}
+
+export async function readStudioStatus(sandboxDir: string): Promise<StudioStatusFile> {
+  const statusPath = path.join(sandboxDir, STUDIO_STATUS_FILENAME)
+  try {
+    const raw = await readFile(statusPath, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<StudioStatusFile>
+    const base = makeDefaultStudioStatus()
+    return {
+      state: parsed.state === 'running' ? 'running' : 'idle',
+      currentTaskType:
+        typeof parsed.currentTaskType === 'string' &&
+        VALID_DISPATCH_TASK_TYPES.has(parsed.currentTaskType as StudioDispatchTaskType)
+          ? (parsed.currentTaskType as StudioDispatchTaskType)
+          : null,
+      currentTaskSummary: typeof parsed.currentTaskSummary === 'string' ? parsed.currentTaskSummary : null,
+      startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : null,
+      lastCompletedSummary:
+        typeof parsed.lastCompletedSummary === 'string' ? parsed.lastCompletedSummary : null,
+      lastCompletedAt: typeof parsed.lastCompletedAt === 'string' ? parsed.lastCompletedAt : null,
+      lastStatus: parsed.lastStatus === 'ok' || parsed.lastStatus === 'error' ? parsed.lastStatus : null,
+      lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
+      workerTurnCount: typeof parsed.workerTurnCount === 'number' ? parsed.workerTurnCount : base.workerTurnCount,
+      queuedDispatch: Boolean(parsed.queuedDispatch),
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : base.updatedAt,
+    }
+  } catch {
+    return makeDefaultStudioStatus()
+  }
+}
+
+export async function writeStudioStatusAtomic(
+  sandboxDir: string,
+  status: StudioStatusFile,
+): Promise<void> {
+  await mkdir(sandboxDir, { recursive: true })
+  const statusPath = path.join(sandboxDir, STUDIO_STATUS_FILENAME)
+  const tmpPath = `${statusPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+  await writeFile(tmpPath, `${JSON.stringify(status, null, 2)}\n`, 'utf8')
+  await rename(tmpPath, statusPath)
+}
+
+export async function readStudioNotes(sandboxDir: string): Promise<string> {
+  const notesPath = path.join(sandboxDir, STUDIO_NOTES_FILENAME)
+  try {
+    return await readFile(notesPath, 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+export function parseStudioDispatchContent(raw: string): StudioDispatchRequest | null {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const rawType = typeof parsed.taskType === 'string' ? parsed.taskType.trim() : 'custom'
+    const taskType: StudioDispatchTaskType = VALID_DISPATCH_TASK_TYPES.has(
+      rawType as StudioDispatchTaskType,
+    )
+      ? (rawType as StudioDispatchTaskType)
+      : 'custom'
+    const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : ''
+    if (!summary) return null
+    const requestedAt =
+      typeof parsed.requestedAt === 'string' && parsed.requestedAt.trim()
+        ? parsed.requestedAt.trim()
+        : new Date().toISOString()
+    const triggerEventSeqs = Array.isArray(parsed.triggerEventSeqs)
+      ? parsed.triggerEventSeqs.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+      : undefined
+    const source =
+      parsed.source === 'safety_net' || parsed.source === 'frontdesk' ? parsed.source : 'frontdesk'
+    return {
+      taskType,
+      summary,
+      requestedAt,
+      triggerEventSeqs,
+      source,
+    }
+  } catch {
+    return null
+  }
+}
+
+async function hasPendingDispatchFile(sandboxDir: string): Promise<boolean> {
+  const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
+  try {
+    const raw = await readFile(dispatchPath, 'utf8')
+    return raw.trim().length > 0
+  } catch {
+    return false
+  }
+}
+
+async function writeStudioDispatchAtomic(
+  sandboxDir: string,
+  dispatch: StudioDispatchRequest,
+): Promise<void> {
+  await mkdir(sandboxDir, { recursive: true })
+  const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
+  const tmpPath = `${dispatchPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+  await writeFile(tmpPath, `${JSON.stringify(dispatch, null, 2)}\n`, 'utf8')
+  await rename(tmpPath, dispatchPath)
+}
+
+/**
+ * Atomically claim `<sandboxDir>/.ar-studio-dispatch.json` by renaming it to an inflight file,
+ * ensuring any new dispatch written while the worker runs never collides with the active job.
+ */
+export async function claimStudioDispatchAtomic(
+  sandboxDir: string,
+): Promise<{ dispatch: StudioDispatchRequest; inflightPath: string } | null> {
+  const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
+  const inflightPath = path.join(sandboxDir, STUDIO_DISPATCH_INFLIGHT_FILENAME)
+  try {
+    await rename(dispatchPath, inflightPath)
+  } catch {
+    return null
+  }
+
+  try {
+    const raw = await readFile(inflightPath, 'utf8')
+    const dispatch = parseStudioDispatchContent(raw)
+    if (!dispatch) {
+      await rm(inflightPath, { force: true }).catch(() => {})
+      return null
+    }
+    return { dispatch, inflightPath }
+  } catch {
+    await rm(inflightPath, { force: true }).catch(() => {})
+    return null
+  }
+}
+
+/**
+ * Lightweight safety-net detector: if the Frontdesk forgot to write `.ar-studio-dispatch.json`
+ * on an unambiguous heavy customer milestone (`approval_gate` approved/revise or `deliverable_bundle`
+ * `request_changes`), synthesize a clean dispatch so heavy deliverables are never dropped.
+ */
+export function detectSafetyNetDispatch(
+  newCustomerEvents: readonly ProjectEvent[],
+): StudioDispatchRequest | null {
+  for (let i = newCustomerEvents.length - 1; i >= 0; i -= 1) {
+    const evt = newCustomerEvents[i]
+    if (!evt || evt.actor.role !== 'customer') continue
+    const p = evt.payload
+    if (p.kind !== 'card_response') continue
+
+    if (p.cardType === 'approval_gate' && p.action === 'approve') {
+      const holdNote = p.creditHoldId ? ` (creditHoldId=${p.creditHoldId})` : ''
+      const commentNote = p.comment ? ` — customer note: ${p.comment}` : ''
+      return {
+        taskType: 'draft',
+        summary: `Safety-net dispatch: customer approved approval_gate card ${p.cardId}${holdNote}${commentNote}. Proceed with full deliverable production and publish via container_publish_deliverables.`,
+        requestedAt: new Date().toISOString(),
+        triggerEventSeqs: [evt.seq],
+        source: 'safety_net',
+      }
+    }
+
+    if (p.cardType === 'deliverable_bundle' && p.action === 'request_changes') {
+      const holdNote = p.creditHoldId ? ` (revision creditHoldId=${p.creditHoldId})` : ''
+      const attachNote =
+        p.attachmentFileIds && p.attachmentFileIds.length > 0
+          ? ` (attachments: ${p.attachmentFileIds.join(', ')})`
+          : ''
+      const commentNote = p.comment ? ` — requested changes: ${p.comment}` : ''
+      return {
+        taskType: 'revise',
+        summary: `Safety-net dispatch: customer requested revisions on deliverable_bundle card ${p.cardId}${holdNote}${attachNote}${commentNote}. Execute revisions and publish updated deliverables.`,
+        requestedAt: new Date().toISOString(),
+        triggerEventSeqs: [evt.seq],
+        source: 'safety_net',
+      }
+    }
+
+    if (p.cardType === 'approval_gate' && p.action === 'request_revision') {
+      const commentNote = p.comment ? ` — requested outline adjustments: ${p.comment}` : ''
+      return {
+        taskType: 'revise',
+        summary: `Safety-net dispatch: customer requested revisions on approval_gate card ${p.cardId}${commentNote}. Update plan/scope and post revised approval_gate.`,
+        requestedAt: new Date().toISOString(),
+        triggerEventSeqs: [evt.seq],
+        source: 'safety_net',
+      }
+    }
+  }
+  return null
 }
 
 function formatEventForPrompt(event: ProjectEvent): string {
@@ -392,6 +1224,33 @@ function formatEventForPrompt(event: ProjectEvent): string {
   return `${header} [card] cardId=${p.cardId} type=${p.card.type} status=${p.status}`
 }
 
+function appendContainerContextLines(lines: string[], container: ContainerDefinition): void {
+  lines.push('')
+  lines.push('## Container Definition Context')
+  lines.push(`- Container: ${container.name} (\`${container.id}\` v${container.version})`)
+  lines.push(`- Description: ${container.description}`)
+  if (container.branding.locale) {
+    lines.push(`- Locale: ${container.branding.locale}`)
+  }
+  if (container.stages.length > 0) {
+    lines.push(
+      `- Workflow Stages: ${container.stages.map(s => `${s.id} (${s.label})`).join(' -> ')}`,
+    )
+  }
+  if (container.pricingPolicy) {
+    const pp = container.pricingPolicy
+    lines.push(
+      `- Pricing Policy: ${pp.creditsPerYuan} credits = 1 ${pp.currency}, holdOnApprovalGate=${pp.holdOnApprovalGate}, settleOnDeliverablePublish=${pp.settleOnDeliverablePublish}`,
+    )
+    if (pp.outcomeFees) {
+      const of = pp.outcomeFees
+      lines.push(
+        `- Outcome Fees: analysis=${of.analysisCredits}, initialDraft=${of.initialDraftCredits}, includedFreeRevisions=${of.includedFreeRevisions}, revisionRequest=${of.revisionRequestCredits}, finalAcceptance=${of.finalAcceptanceCredits}`,
+      )
+    }
+  }
+}
+
 export function buildWatchPrompt(input: {
   container: ContainerDefinition | null
   project: Project
@@ -428,30 +1287,7 @@ export function buildWatchPrompt(input: {
   }
 
   if (!isResuming && input.container) {
-    lines.push('')
-    lines.push('## Container Definition Context')
-    lines.push(`- Container: ${input.container.name} (\`${input.container.id}\` v${input.container.version})`)
-    lines.push(`- Description: ${input.container.description}`)
-    if (input.container.branding.locale) {
-      lines.push(`- Locale: ${input.container.branding.locale}`)
-    }
-    if (input.container.stages.length > 0) {
-      lines.push(
-        `- Workflow Stages: ${input.container.stages.map(s => `${s.id} (${s.label})`).join(' -> ')}`,
-      )
-    }
-    if (input.container.pricingPolicy) {
-      const pp = input.container.pricingPolicy
-      lines.push(
-        `- Pricing Policy: ${pp.creditsPerYuan} credits = 1 ${pp.currency}, holdOnApprovalGate=${pp.holdOnApprovalGate}, settleOnDeliverablePublish=${pp.settleOnDeliverablePublish}`,
-      )
-      if (pp.outcomeFees) {
-        const of = pp.outcomeFees
-        lines.push(
-          `- Outcome Fees: analysis=${of.analysisCredits}, initialDraft=${of.initialDraftCredits}, includedFreeRevisions=${of.includedFreeRevisions}, revisionRequest=${of.revisionRequestCredits}, finalAcceptance=${of.finalAcceptanceCredits}`,
-        )
-      }
-    }
+    appendContainerContextLines(lines, input.container)
   }
 
   if (!isResuming && Object.keys(input.project.intakeData).length > 0) {
@@ -505,6 +1341,245 @@ export function buildWatchPrompt(input: {
   return `${lines.join('\n')}\n`
 }
 
+/**
+ * Lane 1 Prompt: Fast, attentive Frontdesk Coordinator.
+ * Replies in seconds, relays live background studio status, dispatches heavy tasks to
+ * `.ar-studio-dispatch.json` (or relays mid-flight tweaks to `.ar-studio-notes.md`), and exits immediately.
+ */
+export function buildFrontdeskPrompt(input: {
+  container: ContainerDefinition | null
+  project: Project
+  sandboxDir: string
+  syncResult: SyncSandboxResult
+  reason: 'new_project' | 'customer_events'
+  newCustomerEvents: ProjectEvent[]
+  conversationId: string | null
+  priorHandledSeq: number
+  studioStatus: StudioStatusFile
+  workerRunningNow: boolean
+  customInstructions: string | null
+}): string {
+  const lines: string[] = []
+  const isResuming = Boolean(input.conversationId)
+  const dispatchPath = path.join(input.sandboxDir, STUDIO_DISPATCH_FILENAME)
+  const notesPath = path.join(input.sandboxDir, STUDIO_NOTES_FILENAME)
+  const effectiveStudioRunning = input.workerRunningNow || input.studioStatus.state === 'running'
+
+  lines.push('# Fast Frontdesk Coordinator Turn (Lane 1 — Non-Blocking Customer Communications)')
+  lines.push('')
+  lines.push(`- Project ID: \`${input.project.id}\``)
+  lines.push(`- Project Title: ${input.project.title}`)
+  lines.push(`- Current Status: \`${input.project.status}\``)
+  if (input.project.currentStageId) {
+    lines.push(`- Current Stage: \`${input.project.currentStageId}\``)
+  }
+  if (input.project.activeHoldId) {
+    lines.push(`- Active Credit Hold ID: \`${input.project.activeHoldId}\``)
+  }
+  lines.push(`- Turn Trigger: \`${input.reason}\` (${isResuming ? 'resuming warm frontdesk session' : 'new frontdesk session'})`)
+  lines.push(`- Local Sandbox Directory: \`${input.sandboxDir}\``)
+  lines.push(`- Synced Files: ${input.syncResult.downloaded.length} newly downloaded, ${input.syncResult.skipped.length} up-to-date, ${input.syncResult.vaultItemsCount} mounted Vault items`)
+  if (input.syncResult.downloaded.length > 0) {
+    lines.push('- Newly Uploaded/Synced Files:')
+    for (const f of input.syncResult.downloaded) {
+      lines.push(`  - \`${f.remotePath}\` (area=${f.area}, ${f.bytes} bytes)`)
+    }
+  }
+
+  lines.push('')
+  lines.push('## Live Background Studio Team Status')
+  if (effectiveStudioRunning) {
+    lines.push(`- Studio State: **RUNNING**`)
+    lines.push(`- Active Task Type: \`${input.studioStatus.currentTaskType ?? 'custom'}\``)
+    lines.push(`- Active Task Summary: ${input.studioStatus.currentTaskSummary ?? 'Executing background fulfillment work'}`)
+    if (input.studioStatus.startedAt) {
+      lines.push(`- Started At: ${input.studioStatus.startedAt}`)
+    }
+    if (input.studioStatus.queuedDispatch) {
+      lines.push('- Queued Follow-Up Dispatch: yes (waiting behind current task)')
+    }
+  } else {
+    lines.push('- Studio State: **IDLE**')
+    if (input.studioStatus.lastCompletedSummary) {
+      lines.push(`- Last Completed Work: ${input.studioStatus.lastCompletedSummary}`)
+    }
+    if (input.studioStatus.lastCompletedAt) {
+      lines.push(`- Last Completed At: ${input.studioStatus.lastCompletedAt}`)
+    }
+    if (input.studioStatus.lastStatus === 'error' && input.studioStatus.lastError) {
+      lines.push(`- Last Worker Error: ${input.studioStatus.lastError}`)
+    }
+  }
+
+  if (!isResuming && input.container) {
+    appendContainerContextLines(lines, input.container)
+  }
+
+  if (!isResuming && Object.keys(input.project.intakeData).length > 0) {
+    lines.push('')
+    lines.push('## Project Intake Data')
+    lines.push('```json')
+    lines.push(JSON.stringify(input.project.intakeData, null, 2))
+    lines.push('```')
+  }
+
+  if (!isResuming && input.priorHandledSeq > 0) {
+    lines.push('')
+    lines.push('## Session Handoff Notice')
+    lines.push(
+      `Prior timeline events up to seq #${input.priorHandledSeq} were already handled before this frontdesk session started. Answer concisely based on the current event & live Studio Team Status above; only call \`container_get_events\` if the customer explicitly refers to earlier timeline history you lack.`,
+    )
+  }
+
+  if (input.newCustomerEvents.length > 0) {
+    lines.push('')
+    lines.push('## New Customer Events')
+    for (const evt of input.newCustomerEvents) {
+      lines.push(formatEventForPrompt(evt))
+    }
+  } else if (input.reason === 'new_project') {
+    lines.push('')
+    lines.push('## New Project Intake')
+    lines.push(
+      'This project was just submitted by the customer. Greet them warmly right away, confirm receipt of their project & files, and dispatch deep analysis to the Background Studio Team via `.ar-studio-dispatch.json`.',
+    )
+  }
+
+  if (input.customInstructions && input.customInstructions.trim().length > 0) {
+    lines.push('')
+    lines.push('## Operator Instructions')
+    lines.push(input.customInstructions.trim())
+  }
+
+  lines.push('')
+  lines.push('## Fast Frontdesk Coordinator Rules (CRITICAL)')
+  lines.push(
+    '1. **NEVER DO HEAVY WORK YOURSELF**: You are the fast, attentive Frontdesk Coordinator. NEVER perform heavy file analysis, long document drafting, multi-file generation, or heavy deliverable creation yourself — the dedicated Background Studio Team handles all heavy work asynchronously.',
+  )
+  lines.push(
+    `2. **REPLY IMMEDIATELY VIA MCP**: Send a concise, warm, helpful reply right away via \`container_post_message\` (MCP server \`agentrouter-container\`, tool \`container_post_message\`, arguments: \`{"projectId": "${input.project.id}", "kind": "text", "body": "<your reply>", "format": "markdown"}\`). Call it directly without reading extra schemas or heavy project files. Match the customer's language and mention live Studio Team progress when relevant.`,
+  )
+  lines.push(
+    `3. **DISPATCH HEAVY WORK TO STUDIO TEAM**: Whenever the customer's input requires heavy studio work (new project deep file analysis, drafting deliverables after approval, executing revision requests, generating deliverables or Vault proposals), write valid JSON to \`${dispatchPath}\`:`,
+  )
+  lines.push('   ```json')
+  lines.push(
+    '   {"taskType": "analyze" | "draft" | "revise" | "propose_vault" | "custom", "summary": "<concise actionable brief for the studio team>", "requestedAt": "<ISO-8601 timestamp>"}',
+  )
+  lines.push('   ```')
+  lines.push(
+    `4. **MID-FLIGHT TWEAKS WHILE STUDIO IS RUNNING**: If the Background Studio Team is ALREADY RUNNING and the customer sends a mid-flight clarification, adjustment, or extra requirement, **APPEND** a concise timestamped bullet to \`${notesPath}\` (preserving any existing notes) and tell the customer right away that you have relayed their instruction to the working studio team! (Only write \`${dispatchPath}\` if a separate follow-up job should be queued after the active one.)`,
+  )
+  lines.push(
+    '5. **PURE CHAT / STATUS CHECKS**: If the customer is just asking for status, thanking you, or chatting with no heavy work required, only reply via `container_post_message` and do NOT write `.ar-studio-dispatch.json`.',
+  )
+  lines.push(
+    '6. **EXIT IMMEDIATELY**: Do NOT call `container_wait_reply` and do NOT wait for the Background Studio Team. Finish this turn immediately so the frontdesk stays instant and responsive for the next customer message.',
+  )
+
+  return `${lines.join('\n')}\n`
+}
+
+/**
+ * Lane 2 Prompt: Asynchronous Background Studio Worker.
+ * Runs heavy analysis, drafting, revisions, deliverable publishing, and Vault proposals without
+ * ever blocking Lane 1 customer communication.
+ */
+export function buildWorkerPrompt(input: {
+  container: ContainerDefinition | null
+  project: Project
+  sandboxDir: string
+  syncResult: SyncSandboxResult
+  dispatch: StudioDispatchRequest
+  studioNotes: string
+  conversationId: string | null
+  customInstructions: string | null
+}): string {
+  const lines: string[] = []
+  const isResuming = Boolean(input.conversationId)
+  const notesPath = path.join(input.sandboxDir, STUDIO_NOTES_FILENAME)
+
+  lines.push('# Background Studio Worker Turn (Lane 2 — Asynchronous Heavy Fulfillment)')
+  lines.push('')
+  lines.push(`- Project ID: \`${input.project.id}\``)
+  lines.push(`- Project Title: ${input.project.title}`)
+  lines.push(`- Current Status: \`${input.project.status}\``)
+  if (input.project.currentStageId) {
+    lines.push(`- Current Stage: \`${input.project.currentStageId}\``)
+  }
+  if (input.project.activeHoldId) {
+    lines.push(`- Active Credit Hold ID: \`${input.project.activeHoldId}\``)
+  }
+  lines.push(`- Worker Session: ${isResuming ? 'resuming existing studio worker conversation' : 'new studio worker conversation'}`)
+  lines.push(`- Local Sandbox Directory: \`${input.sandboxDir}\``)
+  lines.push(`- Synced Files: ${input.syncResult.downloaded.length} newly downloaded, ${input.syncResult.skipped.length} up-to-date, ${input.syncResult.vaultItemsCount} mounted Vault items`)
+  if (input.syncResult.downloaded.length > 0) {
+    lines.push('- Newly Downloaded Sandbox Files:')
+    for (const f of input.syncResult.downloaded) {
+      lines.push(`  - \`${f.localPath}\` (area=${f.area}, remote=${f.remotePath}, ${f.bytes} bytes)`)
+    }
+  }
+
+  lines.push('')
+  lines.push('## Dispatched Studio Assignment')
+  lines.push(`- Task Type: \`${input.dispatch.taskType}\``)
+  lines.push(`- Requested At: ${input.dispatch.requestedAt}`)
+  if (input.dispatch.source) {
+    lines.push(`- Dispatch Source: \`${input.dispatch.source}\``)
+  }
+  if (input.dispatch.triggerEventSeqs && input.dispatch.triggerEventSeqs.length > 0) {
+    lines.push(`- Trigger Event Seqs: ${input.dispatch.triggerEventSeqs.join(', ')}`)
+  }
+  lines.push(`- Brief: ${input.dispatch.summary}`)
+
+  if (input.studioNotes.trim().length > 0) {
+    lines.push('')
+    lines.push('## Mid-Flight Customer Notes Relayed by Frontdesk')
+    lines.push(input.studioNotes.trim())
+  }
+
+  if (!isResuming && input.container) {
+    appendContainerContextLines(lines, input.container)
+  }
+
+  if (!isResuming && Object.keys(input.project.intakeData).length > 0) {
+    lines.push('')
+    lines.push('## Project Intake Data')
+    lines.push('```json')
+    lines.push(JSON.stringify(input.project.intakeData, null, 2))
+    lines.push('```')
+  }
+
+  if (input.customInstructions && input.customInstructions.trim().length > 0) {
+    lines.push('')
+    lines.push('## Operator Instructions')
+    lines.push(input.customInstructions.trim())
+  }
+
+  lines.push('')
+  lines.push('## Background Studio Execution Rules')
+  lines.push(
+    '- You are the dedicated **Background Studio Worker**. The Frontdesk Coordinator has already acknowledged the customer and remains free to chat while you execute heavy work.',
+  )
+  lines.push(
+    '- Inspect `project.json`, `inputs/`, `vault/`, and recent timeline events (`container_get_events`) as needed to complete this assignment thoroughly and accurately.',
+  )
+  lines.push(
+    '- Write intermediate work under `working/` and final deliverables under `deliverables/` inside the sandbox directory before publishing.',
+  )
+  lines.push(
+    `- **CHECK MID-FLIGHT NOTES BEFORE PUBLISHING**: Before finalizing outputs or calling \`container_publish_deliverables\` / \`container_post_card\`, check \`${notesPath}\` (if it exists) for any late-arriving customer instructions relayed by the Frontdesk while you were working, and incorporate them cleanly.`,
+  )
+  lines.push(
+    '- Publish real results, structured interactive cards (`analysis_report`, `clarification_form`, `approval_gate`, `deliverable_bundle`, `vault_proposal`), deliverables (`container_publish_deliverables`), and concise completion updates via the connected `agentrouter-container` MCP tools.',
+  )
+  lines.push(
+    '- IMPORTANT: Complete this background task and exit cleanly without calling `container_wait_reply`.',
+  )
+
+  return `${lines.join('\n')}\n`
+}
+
 function isLeaseExpired(leaseExpiresAt: string | null, nowMs: number): boolean {
   if (!leaseExpiresAt) return true
   const parsed = Date.parse(leaseExpiresAt)
@@ -549,29 +1624,48 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 export class AgentWatchDaemon {
   private readonly config: WatchConfig
+  private readonly mode: WatchMode
   private readonly client: AgentBridgeClient
   private readonly heartbeats: HeartbeatManager
   private readonly ownsHeartbeats: boolean
-  private readonly runnerExecutor: WatchRunnerExecutor
+  private readonly customRunnerExecutor?: WatchRunnerExecutor
+  private readonly warmFrontdeskPool: AgyWarmFrontdeskPool
   private readonly logToStdout: boolean
   private readonly baseRetryMs: number
+  private readonly sseBaseReconnectMs: number
   private readonly onLog?: (line: string) => void
 
-  private readonly activeRuns = new Set<string>()
-  private readonly activeRunPromises = new Map<string, Promise<void>>()
+  // Strictly separated per-project concurrency locks so Lane 1 (Frontdesk) is NEVER blocked by Lane 2 (Worker)
+  private readonly frontdeskActiveRuns = new Set<string>()
+  private readonly frontdeskRunPromises = new Map<string, Promise<void>>()
+  private readonly frontdeskEvaluating = new Set<string>()
+  private readonly frontdeskPendingRecheck = new Set<string>()
+
+  private readonly workerActiveRuns = new Set<string>()
+  private readonly workerRunPromises = new Map<string, Promise<void>>()
+
   private readonly activeChildren = new Map<string, ChildProcess>()
-  private readonly retryState = new Map<string, { failures: number; nextRetryAt: number }>()
+  private readonly frontdeskRetryState = new Map<string, { failures: number; nextRetryAt: number }>()
+  private readonly workerRetryState = new Map<string, { failures: number; nextRetryAt: number }>()
+  private readonly stateMutexes = new Map<string, Promise<void>>()
+  private readonly knownProjects = new Map<string, Project>()
+  private readonly sseSubscriptions = new Map<
+    string,
+    { controller: AbortController; promise: Promise<void> }
+  >()
   private readonly secretsToRedact: string[]
 
   private containerCache: ContainerDefinition | null = null
   private catalogAttempted = false
   private stopController: AbortController | null = null
   private stopping = false
+  private sseEnabled = false
   private logQueue: Promise<void> = Promise.resolve()
   private logDirReady = false
 
   constructor(options: AgentWatchDaemonOptions) {
     this.config = options.config
+    this.mode = options.config.mode ?? 'dual'
     this.secretsToRedact = [options.config.token].filter(Boolean)
     this.client =
       options.client ??
@@ -592,14 +1686,58 @@ export class AgentWatchDaemon {
           }
         },
       })
-    this.runnerExecutor = options.runnerExecutor ?? ((req) => this.spawnCliRunner(req))
+    this.customRunnerExecutor = options.runnerExecutor
+    this.warmFrontdeskPool = new AgyWarmFrontdeskPool({
+      config: options.config,
+      secretsToRedact: this.secretsToRedact,
+      onLog: (level, event, fields) => this.log(level, event, fields),
+    })
     this.logToStdout = options.logToStdout ?? true
     this.baseRetryMs = options.baseRetryMs ?? 30_000
+    this.sseBaseReconnectMs = options.sseBaseReconnectMs ?? 1_000
     this.onLog = options.onLog
   }
 
+  private get maxConcurrentFrontdesk(): number {
+    return Math.max(
+      1,
+      this.config.maxConcurrentFrontdesk ??
+        (this.mode === 'dual'
+          ? Math.max(6, this.config.maxConcurrentRuns * 2)
+          : this.config.maxConcurrentRuns),
+    )
+  }
+
+  private get maxConcurrentWorkers(): number {
+    return Math.max(1, this.config.maxConcurrentWorkers ?? this.config.maxConcurrentRuns)
+  }
+
   getActiveRuns(): string[] {
-    return [...this.activeRuns]
+    const combined = new Set<string>([...this.frontdeskActiveRuns, ...this.workerActiveRuns])
+    return [...combined]
+  }
+
+  getFrontdeskActiveRuns(): string[] {
+    return [...this.frontdeskActiveRuns]
+  }
+
+  getWorkerActiveRuns(): string[] {
+    return [...this.workerActiveRuns]
+  }
+
+  getActiveSseProjects(): string[] {
+    return [...this.sseSubscriptions.keys()]
+  }
+
+  getWarmFrontdeskProjects(): string[] {
+    return this.warmFrontdeskPool.getWarmProjectIds()
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.frontdeskRunPromises.size > 0 || this.workerRunPromises.size > 0) {
+      const batch = [...this.frontdeskRunPromises.values(), ...this.workerRunPromises.values()]
+      await Promise.allSettled(batch)
+    }
   }
 
   private getLogFilePath(): string | null {
@@ -645,6 +1783,56 @@ export class AgentWatchDaemon {
     await this.logQueue
   }
 
+  /**
+   * Serialize state mutations per project so concurrent Lane 1 (Frontdesk) and Lane 2 (Worker)
+   * updates never clobber each other's conversation IDs or cursors.
+   */
+  private async updateWatchStateAtomic(
+    projectId: string,
+    updater: (current: ProjectWatchState) => ProjectWatchState,
+    fallbackBase?: ProjectWatchState,
+  ): Promise<ProjectWatchState> {
+    const prev = this.stateMutexes.get(projectId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const chained = prev.then(() => gate)
+    this.stateMutexes.set(projectId, chained)
+
+    await prev
+    try {
+      const existing =
+        (await readWatchState(this.config.workDir, projectId)) ??
+        fallbackBase ?? {
+          version: 1,
+          projectId,
+          runner: this.config.runner,
+          conversationId: null,
+          frontdeskConversationId: null,
+          workerConversationId: null,
+          lastHandledSeq: 0,
+          initialized: false,
+          lastRunAt: null,
+          lastRunStatus: null,
+          lastError: null,
+          turnCount: 0,
+          workerTurnCount: 0,
+          lastWorkerRunAt: null,
+          lastWorkerStatus: null,
+          lastWorkerError: null,
+        }
+      const next = updater(existing)
+      await writeWatchStateAtomic(this.config.workDir, next)
+      return next
+    } finally {
+      release()
+      if (this.stateMutexes.get(projectId) === chained) {
+        this.stateMutexes.delete(projectId)
+      }
+    }
+  }
+
   private async ensureCatalogLoaded(): Promise<ContainerDefinition | null> {
     if (this.containerCache || this.catalogAttempted) {
       return this.containerCache
@@ -657,9 +1845,21 @@ export class AgentWatchDaemon {
         url: this.config.url,
         agentId: this.config.agentId,
         containerId: res.container.id,
+        mode: this.mode,
         runner: this.config.runner,
-        model: this.config.model ?? 'default',
+        frontdeskModel:
+          this.mode === 'dual'
+            ? (this.config.frontdeskModel ??
+              (this.config.runner === 'agy' ? DEFAULT_FRONTDESK_AGY_MODEL : this.config.model ?? 'default'))
+            : 'n/a',
+        workerModel:
+          this.mode === 'dual'
+            ? (this.config.workerModel ??
+              this.config.model ??
+              (this.config.runner === 'agy' ? DEFAULT_WORKER_AGY_MODEL : 'default'))
+            : (this.config.model ?? 'default'),
         pollMs: this.config.pollIntervalMs,
+        sse: this.config.useSse ?? true,
       })
     } catch (err) {
       this.catalogAttempted = false
@@ -703,14 +1903,127 @@ export class AgentWatchDaemon {
     }
   }
 
+  // ---- Real-Time Outbound SSE Subscriptions (< 1s detection) ---------------------------------------------
+
+  private ensureSseSubscription(project: Project, initialCursor: number): void {
+    if (!this.sseEnabled || this.stopping) return
+    if (this.sseSubscriptions.has(project.id)) return
+
+    const controller = new AbortController()
+    const promise = this.runSseSubscriptionLoop(project.id, initialCursor, controller).finally(() => {
+      const entry = this.sseSubscriptions.get(project.id)
+      if (entry?.controller === controller) {
+        this.sseSubscriptions.delete(project.id)
+      }
+    })
+    this.sseSubscriptions.set(project.id, { controller, promise })
+  }
+
+  private stopSseSubscription(projectId: string): void {
+    const entry = this.sseSubscriptions.get(projectId)
+    if (!entry) return
+    this.sseSubscriptions.delete(projectId)
+    entry.controller.abort()
+  }
+
+  private stopAllSseSubscriptions(): void {
+    for (const [projectId, entry] of [...this.sseSubscriptions.entries()]) {
+      this.sseSubscriptions.delete(projectId)
+      entry.controller.abort()
+    }
+  }
+
+  private async runSseSubscriptionLoop(
+    projectId: string,
+    initialCursor: number,
+    controller: AbortController,
+  ): Promise<void> {
+    let cursor = Math.max(0, initialCursor)
+    let backoffMs = this.sseBaseReconnectMs
+    const signal = this.stopController
+      ? AbortSignal.any([this.stopController.signal, controller.signal])
+      : controller.signal
+
+    this.log('INFO', 'sse_subscribe', { projectId, cursor })
+
+    while (!signal.aborted && !this.stopping) {
+      const connectedAt = Date.now()
+      try {
+        await this.client.streamEvents(projectId, {
+          afterSeq: cursor,
+          signal,
+          onEvent: (evt) => {
+            if (evt.seq > cursor) {
+              cursor = evt.seq
+            }
+            backoffMs = this.sseBaseReconnectMs
+            const cached = this.knownProjects.get(projectId)
+            if (cached && evt.seq > cached.lastEventSeq) {
+              cached.lastEventSeq = evt.seq
+            }
+            if (evt.actor.role === 'customer' && !this.stopping) {
+              this.log('INFO', 'sse_customer_event', {
+                projectId,
+                seq: evt.seq,
+                kind: evt.payload.kind,
+              })
+              void this.handleSseWakeup(projectId)
+            }
+          },
+        })
+      } catch (err) {
+        if (signal.aborted || this.stopping) break
+        const msg = redactSecrets(
+          err instanceof Error ? err.message : String(err),
+          this.secretsToRedact,
+        )
+        if (err instanceof BridgeHttpError && (err.status === 404 || err.status === 403)) {
+          this.log('WARN', 'sse_stop_fatal', { projectId, status: err.status, error: msg.slice(0, 200) })
+          break
+        }
+        this.log('WARN', 'sse_reconnect', {
+          projectId,
+          backoffMs,
+          error: msg.slice(0, 200),
+        })
+      }
+
+      if (signal.aborted || this.stopping) break
+
+      if (Date.now() - connectedAt > 5_000) {
+        backoffMs = this.sseBaseReconnectMs
+      }
+      await sleep(backoffMs, signal)
+      backoffMs = Math.min(MAX_SSE_RECONNECT_MS, backoffMs * 2)
+
+      // Refresh cursor from durable disk state before reconnecting so we never miss or replay events
+      const state = await readWatchState(this.config.workDir, projectId)
+      if (state && state.lastHandledSeq > cursor) {
+        cursor = state.lastHandledSeq
+      }
+    }
+
+    this.log('INFO', 'sse_unsubscribe', { projectId })
+  }
+
+  private async handleSseWakeup(projectId: string): Promise<void> {
+    if (this.stopping) return
+    const project = this.knownProjects.get(projectId)
+    if (!project) return
+    if (TERMINAL_PROJECT_STATUSES.has(project.status)) return
+    await this.evaluateProjectFrontdesk(project, Date.now(), { fromSse: true })
+  }
+
   /**
    * Perform a single poll sweep across projects.
-   * When `waitForRuns` is true (default for `once` mode and deterministic tests), waits for all runs spawned in this sweep.
+   * When `waitForRuns` is true, waits for all Frontdesk and Worker runs launched in this sweep.
+   * When `waitForRuns` is `'frontdesk'`, waits only for Frontdesk runs launched in this sweep.
    */
-  async pollOnce(options: { waitForRuns?: boolean } = {}): Promise<WatchPollSummary> {
+  async pollOnce(options: { waitForRuns?: boolean | 'frontdesk' } = {}): Promise<WatchPollSummary> {
     const summary: WatchPollSummary = {
       projectsScanned: 0,
       triggered: [],
+      workerTriggered: [],
       seededIdle: [],
       skippedTerminal: [],
       skippedOtherAgent: [],
@@ -723,14 +2036,20 @@ export class AgentWatchDaemon {
     summary.projectsScanned = projects.length
 
     const nowMs = Date.now()
-    const launchedPromises: Promise<void>[] = []
+    const activeWatchableIds = new Set<string>()
+    const launchedFrontdesk: Promise<void>[] = []
+    const launchedWorkers: Promise<void>[] = []
 
     for (const project of projects) {
       if (this.stopping) break
+      this.knownProjects.set(project.id, project)
 
       if (TERMINAL_PROJECT_STATUSES.has(project.status)) {
         this.heartbeats.stop(project.id)
-        this.retryState.delete(project.id)
+        this.frontdeskRetryState.delete(project.id)
+        this.workerRetryState.delete(project.id)
+        this.stopSseSubscription(project.id)
+        this.warmFrontdeskPool.closeProject(project.id)
         summary.skippedTerminal.push(project.id)
         continue
       }
@@ -740,28 +2059,106 @@ export class AgentWatchDaemon {
         project.claimedBy !== this.client.agentId &&
         !isLeaseExpired(project.leaseExpiresAt, nowMs)
       if (ownedByOther) {
+        this.stopSseSubscription(project.id)
         summary.skippedOtherAgent.push(project.id)
         continue
       }
 
-      if (this.activeRuns.has(project.id)) {
+      if (project.status !== 'draft') {
+        activeWatchableIds.add(project.id)
+      }
+
+      // In dual mode, also pick up any pending/queued `.ar-studio-dispatch.json` independently of Lane 1!
+      if (this.mode === 'dual' && project.status !== 'draft') {
+        const workerLaunched = await this.maybeLaunchPendingWorker(project, nowMs)
+        if (workerLaunched) {
+          launchedWorkers.push(workerLaunched.promise)
+          summary.workerTriggered.push(project.id)
+        }
+      }
+
+      const outcome = await this.evaluateProjectFrontdesk(project, nowMs, { fromSse: false })
+      if (outcome.status === 'triggered') {
+        launchedFrontdesk.push(outcome.promise)
+        summary.triggered.push(project.id)
+      } else if (outcome.status === 'seeded_idle') {
+        summary.seededIdle.push(project.id)
+      } else if (outcome.status === 'in_flight') {
         summary.skippedInFlight.push(project.id)
-        continue
-      }
-
-      const retry = this.retryState.get(project.id)
-      if (retry && nowMs < retry.nextRetryAt) {
+      } else {
         summary.idle.push(project.id)
-        continue
       }
 
+      if (this.sseEnabled && activeWatchableIds.has(project.id)) {
+        const cursor = outcome.sseCursor ?? project.lastEventSeq
+        this.ensureSseSubscription(project, cursor)
+      }
+    }
+
+    // Tear down SSE subscriptions for projects no longer active
+    if (this.sseEnabled) {
+      for (const subscribedId of [...this.sseSubscriptions.keys()]) {
+        if (!activeWatchableIds.has(subscribedId)) {
+          this.stopSseSubscription(subscribedId)
+        }
+      }
+    }
+
+    if (options.waitForRuns === 'frontdesk') {
+      if (launchedFrontdesk.length > 0) {
+        await Promise.allSettled(launchedFrontdesk)
+      }
+    } else if (options.waitForRuns === true) {
+      if (launchedFrontdesk.length > 0) {
+        await Promise.allSettled(launchedFrontdesk)
+      }
+      // Also wait for any workers launched directly or triggered by completed frontdesk turns
+      const allWorkers = new Set<Promise<void>>([
+        ...launchedWorkers,
+        ...this.workerRunPromises.values(),
+      ])
+      if (allWorkers.size > 0) {
+        await Promise.allSettled([...allWorkers])
+      }
+      // Drain any chained queued worker turns (e.g. if a second dispatch waited behind the first)
+      while (this.workerRunPromises.size > 0) {
+        await Promise.allSettled([...this.workerRunPromises.values()])
+      }
+    }
+
+    return summary
+  }
+
+  private async evaluateProjectFrontdesk(
+    project: Project,
+    nowMs: number,
+    options: { fromSse: boolean },
+  ): Promise<
+    | { status: 'triggered'; promise: Promise<void>; sseCursor?: number }
+    | { status: 'seeded_idle'; sseCursor?: number }
+    | { status: 'in_flight'; sseCursor?: number }
+    | { status: 'idle'; sseCursor?: number }
+  > {
+    // Synchronous guard prevents concurrent SSE + poll sweeps from ever launching duplicate Lane 1 turns
+    if (this.frontdeskActiveRuns.has(project.id) || this.frontdeskEvaluating.has(project.id)) {
+      if (options.fromSse) {
+        this.frontdeskPendingRecheck.add(project.id)
+      }
+      return { status: 'in_flight' }
+    }
+
+    const retry = this.frontdeskRetryState.get(project.id)
+    if (retry && nowMs < retry.nextRetryAt) {
+      return { status: 'idle' }
+    }
+
+    this.frontdeskEvaluating.add(project.id)
+    try {
       const state = await readWatchState(this.config.workDir, project.id)
 
       if (state === null) {
-        // First time watch sees this project
         if (project.status === 'draft') {
-          summary.idle.push(project.id)
-          continue
+          return { status: 'idle' }
         }
 
         const allEvents = await fetchAllEventsAfter(this.client, project.id, 0)
@@ -779,12 +2176,18 @@ export class AgentWatchDaemon {
             projectId: project.id,
             runner: this.config.runner,
             conversationId: null,
+            frontdeskConversationId: null,
+            workerConversationId: null,
             lastHandledSeq: latestAgentSeq,
             initialized: true,
             lastRunAt: null,
             lastRunStatus: null,
             lastError: null,
             turnCount: 0,
+            workerTurnCount: 0,
+            lastWorkerRunAt: null,
+            lastWorkerStatus: null,
+            lastWorkerError: null,
           }
           await writeWatchStateAtomic(this.config.workDir, seededState)
 
@@ -797,13 +2200,11 @@ export class AgentWatchDaemon {
             if (project.claimedBy === this.client.agentId) {
               await this.ensureOwnedLeaseFresh(project)
             }
-            summary.seededIdle.push(project.id)
-            continue
+            return { status: 'seeded_idle', sseCursor: latestAgentSeq }
           }
 
-          if (this.activeRuns.size >= this.config.maxConcurrentRuns) {
-            summary.idle.push(project.id)
-            continue
+          if (this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk) {
+            return { status: 'idle', sseCursor: latestAgentSeq }
           }
 
           const targetSeq = unansweredCustomerEvents[unansweredCustomerEvents.length - 1]!.seq
@@ -814,22 +2215,19 @@ export class AgentWatchDaemon {
             unansweredCount: unansweredCustomerEvents.length,
             targetSeq,
           })
-          const p = this.launchTurn({
+          const promise = this.launchFrontdeskTurn({
             project,
             state: seededState,
             reason: 'customer_events',
             newCustomerEvents: unansweredCustomerEvents,
             targetSeq,
           })
-          launchedPromises.push(p)
-          summary.triggered.push(project.id)
-          continue
+          return { status: 'triggered', promise, sseCursor: targetSeq }
         }
 
         // Brand-new project with no prior agent activity
-        if (this.activeRuns.size >= this.config.maxConcurrentRuns) {
-          summary.idle.push(project.id)
-          continue
+        if (this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk) {
+          return { status: 'idle', sseCursor: 0 }
         }
 
         const initialCustomerEvents = allEvents.filter(e => e.actor.role === 'customer')
@@ -842,23 +2240,27 @@ export class AgentWatchDaemon {
           projectId: project.id,
           runner: this.config.runner,
           conversationId: null,
+          frontdeskConversationId: null,
+          workerConversationId: null,
           lastHandledSeq: 0,
           initialized: false,
           lastRunAt: null,
           lastRunStatus: null,
           lastError: null,
           turnCount: 0,
+          workerTurnCount: 0,
+          lastWorkerRunAt: null,
+          lastWorkerStatus: null,
+          lastWorkerError: null,
         }
-        const p = this.launchTurn({
+        const promise = this.launchFrontdeskTurn({
           project,
           state: freshState,
           reason: 'new_project',
           newCustomerEvents: initialCustomerEvents,
           targetSeq,
         })
-        launchedPromises.push(p)
-        summary.triggered.push(project.id)
-        continue
+        return { status: 'triggered', promise, sseCursor: targetSeq }
       }
 
       // Project already has local durable watch state
@@ -867,10 +2269,8 @@ export class AgentWatchDaemon {
       }
 
       if (!state.initialized) {
-        // Prior initial turn did not complete; retry Turn 1
-        if (this.activeRuns.size >= this.config.maxConcurrentRuns) {
-          summary.idle.push(project.id)
-          continue
+        if (this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk) {
+          return { status: 'idle', sseCursor: state.lastHandledSeq }
         }
         const allEvents = await fetchAllEventsAfter(this.client, project.id, state.lastHandledSeq)
         const customerEvents = allEvents.filter(e => e.actor.role === 'customer')
@@ -878,22 +2278,19 @@ export class AgentWatchDaemon {
           customerEvents.length > 0
             ? customerEvents[customerEvents.length - 1]!.seq
             : state.lastHandledSeq
-        const p = this.launchTurn({
+        const promise = this.launchFrontdeskTurn({
           project,
           state,
           reason: 'new_project',
           newCustomerEvents: customerEvents,
           targetSeq,
         })
-        launchedPromises.push(p)
-        summary.triggered.push(project.id)
-        continue
+        return { status: 'triggered', promise, sseCursor: targetSeq }
       }
 
       // Fast idle short-circuit: zero extra HTTP requests when no new events arrived
-      if (project.lastEventSeq <= state.lastHandledSeq) {
-        summary.idle.push(project.id)
-        continue
+      if (!options.fromSse && project.lastEventSeq <= state.lastHandledSeq) {
+        return { status: 'idle', sseCursor: state.lastHandledSeq }
       }
 
       const deltaEvents = await fetchAllEventsAfter(this.client, project.id, state.lastHandledSeq)
@@ -907,40 +2304,33 @@ export class AgentWatchDaemon {
           state.lastHandledSeq,
         )
         if (maxDeltaSeq > state.lastHandledSeq) {
-          await writeWatchStateAtomic(this.config.workDir, {
-            ...state,
-            lastHandledSeq: maxDeltaSeq,
-          })
+          await this.updateWatchStateAtomic(project.id, (cur) => ({
+            ...cur,
+            lastHandledSeq: Math.max(cur.lastHandledSeq, maxDeltaSeq),
+          }))
         }
-        summary.idle.push(project.id)
-        continue
+        return { status: 'idle', sseCursor: maxDeltaSeq }
       }
 
-      if (this.activeRuns.size >= this.config.maxConcurrentRuns) {
-        summary.idle.push(project.id)
-        continue
+      if (this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk) {
+        return { status: 'idle', sseCursor: state.lastHandledSeq }
       }
 
       const targetSeq = newCustomerEvents[newCustomerEvents.length - 1]!.seq
-      const p = this.launchTurn({
+      const promise = this.launchFrontdeskTurn({
         project,
         state,
         reason: 'customer_events',
         newCustomerEvents,
         targetSeq,
       })
-      launchedPromises.push(p)
-      summary.triggered.push(project.id)
+      return { status: 'triggered', promise, sseCursor: targetSeq }
+    } finally {
+      this.frontdeskEvaluating.delete(project.id)
     }
-
-    if (options.waitForRuns && launchedPromises.length > 0) {
-      await Promise.allSettled(launchedPromises)
-    }
-
-    return summary
   }
 
-  private launchTurn(params: {
+  private launchFrontdeskTurn(params: {
     project: Project
     state: ProjectWatchState
     reason: 'new_project' | 'customer_events'
@@ -948,16 +2338,20 @@ export class AgentWatchDaemon {
     targetSeq: number
   }): Promise<void> {
     const { project } = params
-    this.activeRuns.add(project.id)
-    const runPromise = this.executeProjectTurn(params).finally(() => {
-      this.activeRuns.delete(project.id)
-      this.activeRunPromises.delete(project.id)
+    this.frontdeskActiveRuns.add(project.id)
+    const runPromise = this.executeFrontdeskOrSingleTurn(params).finally(() => {
+      this.frontdeskActiveRuns.delete(project.id)
+      this.frontdeskRunPromises.delete(project.id)
+      // If an SSE customer event arrived while this Frontdesk turn was in-flight, re-evaluate immediately!
+      if (this.frontdeskPendingRecheck.delete(project.id) && !this.stopping) {
+        void this.handleSseWakeup(project.id)
+      }
     })
-    this.activeRunPromises.set(project.id, runPromise)
+    this.frontdeskRunPromises.set(project.id, runPromise)
     return runPromise
   }
 
-  private async executeProjectTurn(params: {
+  private async executeFrontdeskOrSingleTurn(params: {
     project: Project
     state: ProjectWatchState
     reason: 'new_project' | 'customer_events'
@@ -966,29 +2360,66 @@ export class AgentWatchDaemon {
   }): Promise<void> {
     const { project, state, reason, newCustomerEvents, targetSeq } = params
     const startedAt = Date.now()
+    const lane: WatchLane = this.mode === 'dual' ? 'frontdesk' : 'single'
+    const currentConversationId =
+      lane === 'frontdesk' ? state.frontdeskConversationId : state.conversationId
+    const effectiveModel = resolveLaneModel(this.config, {
+      project,
+      sandboxDir: '',
+      promptFile: '',
+      promptText: '',
+      conversationId: currentConversationId,
+      reason,
+      lane,
+      newCustomerEvents,
+      lastEventSeq: targetSeq,
+      signal: new AbortController().signal,
+    })
 
     try {
       // 1. Claim project (or renew lease if already owned by this agent)
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
+      this.knownProjects.set(project.id, claimed.project)
       this.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
 
       // 2. Sync sandbox inputs & Vault metadata locally
       const syncResult = await syncProjectSandbox(this.client, project.id, this.config.workDir)
 
-      // 3. Load optional external domain instructions & build prompt
+      // 3. Build lane-specific prompt
       const customInstructions = await this.loadCustomInstructions()
-      const promptText = buildWatchPrompt({
-        container: this.containerCache,
-        project: claimed.project,
-        sandboxDir: syncResult.sandboxDir,
-        syncResult,
-        reason,
-        newCustomerEvents,
-        conversationId: state.conversationId,
-        priorHandledSeq: state.lastHandledSeq,
-        customInstructions,
-      })
-      const promptFile = path.join(syncResult.sandboxDir, WATCH_PROMPT_FILENAME)
+      let promptText: string
+      let promptFile: string
+
+      if (lane === 'frontdesk') {
+        const studioStatus = await readStudioStatus(syncResult.sandboxDir)
+        promptText = buildFrontdeskPrompt({
+          container: this.containerCache,
+          project: claimed.project,
+          sandboxDir: syncResult.sandboxDir,
+          syncResult,
+          reason,
+          newCustomerEvents,
+          conversationId: currentConversationId,
+          priorHandledSeq: state.lastHandledSeq,
+          studioStatus,
+          workerRunningNow: this.workerActiveRuns.has(project.id),
+          customInstructions,
+        })
+        promptFile = path.join(syncResult.sandboxDir, FRONTDESK_PROMPT_FILENAME)
+      } else {
+        promptText = buildWatchPrompt({
+          container: this.containerCache,
+          project: claimed.project,
+          sandboxDir: syncResult.sandboxDir,
+          syncResult,
+          reason,
+          newCustomerEvents,
+          conversationId: currentConversationId,
+          priorHandledSeq: state.lastHandledSeq,
+          customInstructions,
+        })
+        promptFile = path.join(syncResult.sandboxDir, WATCH_PROMPT_FILENAME)
+      }
       await writeFile(promptFile, promptText, 'utf8')
 
       const seqsSummary =
@@ -998,59 +2429,41 @@ export class AgentWatchDaemon {
 
       this.log('INFO', 'run_start', {
         projectId: project.id,
+        lane,
         reason,
         runner: this.config.runner,
-        resume: Boolean(state.conversationId),
-        conversationId: state.conversationId ?? 'new',
+        model: effectiveModel ?? 'default',
+        resume: Boolean(currentConversationId),
+        conversationId: currentConversationId ?? 'new',
         eventSeqs: seqsSummary,
         targetSeq,
         downloadedFiles: syncResult.downloaded.length,
+        workerActive: this.workerActiveRuns.has(project.id),
       })
 
-      // 4. Invoke local AI CLI runner
-      const turnController = new AbortController()
-      const parentSignal = this.stopController?.signal
-      const combinedSignal = parentSignal
-        ? AbortSignal.any([parentSignal, turnController.signal])
-        : turnController.signal
+      // 4. Invoke AI CLI runner (using warm stream-json pool for `agy` Frontdesk when enabled)
+      const timeoutMs =
+        lane === 'frontdesk'
+          ? (this.config.frontdeskTimeoutMs ?? Math.min(this.config.runTimeoutMs || DEFAULT_FRONTDESK_TIMEOUT_MS, DEFAULT_FRONTDESK_TIMEOUT_MS))
+          : this.config.runTimeoutMs
 
-      let timeoutHandle: ReturnType<typeof setTimeout> | null = null
-      let didTimeout = false
-      if (this.config.runTimeoutMs > 0) {
-        timeoutHandle = setTimeout(() => {
-          didTimeout = true
-          turnController.abort()
-        }, this.config.runTimeoutMs)
-        timeoutHandle.unref()
-      }
-
-      let result: RunnerTurnResult
-      try {
-        result = await this.runnerExecutor({
+      const result = await this.invokeRunnerWithTimeout(
+        {
           project: claimed.project,
           sandboxDir: syncResult.sandboxDir,
           promptFile,
           promptText,
-          conversationId: state.conversationId,
+          conversationId: currentConversationId,
           reason,
+          lane,
+          model: effectiveModel,
           newCustomerEvents,
           lastEventSeq: targetSeq,
-          signal: combinedSignal,
-        })
-      } finally {
-        if (timeoutHandle) clearTimeout(timeoutHandle)
-      }
+        },
+        timeoutMs,
+      )
 
-      if (didTimeout && !result.timedOut) {
-        result = {
-          ...result,
-          timedOut: true,
-          exitCode: result.exitCode === 0 ? 124 : result.exitCode,
-          errorMessage: result.errorMessage ?? `Runner timed out after ${this.config.runTimeoutMs}ms`,
-        }
-      }
-
-      const nextConversationId = result.conversationId ?? state.conversationId
+      const nextConversationId = result.conversationId ?? currentConversationId
       const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
 
       if (ok) {
@@ -1059,7 +2472,7 @@ export class AgentWatchDaemon {
           const postEvents = await fetchAllEventsAfter(this.client, project.id, safeHandledSeq)
           for (const evt of postEvents) {
             if (evt.actor.role === 'customer') {
-              // Stop before any newly arrived customer event so the next poll processes it
+              // Stop before any newly arrived customer event so the next pass processes it
               break
             }
             if (evt.seq > safeHandledSeq) {
@@ -1067,33 +2480,55 @@ export class AgentWatchDaemon {
             }
           }
         } catch {
-          // Non-fatal: next poll will still advance past non-customer events safely
+          // Non-fatal: next sweep will advance past non-customer events safely
         }
 
-        const nextState: ProjectWatchState = {
-          version: 1,
-          projectId: project.id,
-          runner: this.config.runner,
-          conversationId: nextConversationId,
-          lastHandledSeq: safeHandledSeq,
-          initialized: true,
-          lastRunAt: new Date().toISOString(),
-          lastRunStatus: 'ok',
-          lastError: null,
-          turnCount: state.turnCount + 1,
-        }
-        await writeWatchStateAtomic(this.config.workDir, nextState)
-        this.retryState.delete(project.id)
+        const updatedState = await this.updateWatchStateAtomic(
+          project.id,
+          (cur) => ({
+            ...cur,
+            runner: this.config.runner,
+            conversationId: nextConversationId,
+            frontdeskConversationId:
+              lane === 'frontdesk' ? nextConversationId : cur.frontdeskConversationId,
+            lastHandledSeq: Math.max(cur.lastHandledSeq, safeHandledSeq),
+            initialized: true,
+            lastRunAt: new Date().toISOString(),
+            lastRunStatus: 'ok',
+            lastError: null,
+            turnCount: cur.turnCount + 1,
+          }),
+          state,
+        )
+        this.frontdeskRetryState.delete(project.id)
 
         this.log('INFO', 'run_finish', {
           projectId: project.id,
+          lane,
           status: 'ok',
           exitCode: result.exitCode,
           durationMs: result.durationMs,
           conversationId: nextConversationId ?? 'none',
-          lastHandledSeq: nextState.lastHandledSeq,
-          turnCount: nextState.turnCount,
+          lastHandledSeq: updatedState.lastHandledSeq,
+          turnCount: updatedState.turnCount,
         })
+
+        // 5. In dual mode, check for studio dispatch written by Frontdesk (or safety-net milestone!)
+        if (lane === 'frontdesk' && !this.stopping) {
+          const hasDispatch = await hasPendingDispatchFile(syncResult.sandboxDir)
+          if (!hasDispatch) {
+            const safetyDispatch = detectSafetyNetDispatch(newCustomerEvents)
+            if (safetyDispatch) {
+              await writeStudioDispatchAtomic(syncResult.sandboxDir, safetyDispatch)
+              this.log('INFO', 'safety_net_dispatch', {
+                projectId: project.id,
+                taskType: safetyDispatch.taskType,
+                eventSeqs: safetyDispatch.triggerEventSeqs?.join(',') ?? '',
+              })
+            }
+          }
+          await this.maybeLaunchPendingWorker(claimed.project, Date.now())
+        }
       } else {
         const errorText = redactSecrets(
           result.errorMessage ||
@@ -1101,19 +2536,25 @@ export class AgentWatchDaemon {
             `Runner exited with code ${result.exitCode}`,
           this.secretsToRedact,
         )
-        const nextState: ProjectWatchState = {
-          ...state,
-          runner: this.config.runner,
-          conversationId: nextConversationId,
-          lastRunAt: new Date().toISOString(),
-          lastRunStatus: 'error',
-          lastError: errorText.slice(0, 500),
-        }
-        await writeWatchStateAtomic(this.config.workDir, nextState)
-        this.recordRetryBackoff(project.id)
+        await this.updateWatchStateAtomic(
+          project.id,
+          (cur) => ({
+            ...cur,
+            runner: this.config.runner,
+            conversationId: nextConversationId,
+            frontdeskConversationId:
+              lane === 'frontdesk' ? nextConversationId : cur.frontdeskConversationId,
+            lastRunAt: new Date().toISOString(),
+            lastRunStatus: 'error',
+            lastError: errorText.slice(0, 500),
+          }),
+          state,
+        )
+        this.recordRetryBackoff(this.frontdeskRetryState, project.id)
 
         this.log('ERROR', 'run_finish', {
           projectId: project.id,
+          lane,
           status: result.timedOut ? 'timeout' : 'error',
           exitCode: result.exitCode,
           durationMs: result.durationMs,
@@ -1126,6 +2567,7 @@ export class AgentWatchDaemon {
       if (err instanceof BridgeHttpError && err.status === 409) {
         this.log('WARN', 'claim_conflict', {
           projectId: project.id,
+          lane,
           code: err.code,
           durationMs,
         })
@@ -1135,20 +2577,407 @@ export class AgentWatchDaemon {
         err instanceof Error ? err.message : String(err),
         this.secretsToRedact,
       )
-      this.recordRetryBackoff(project.id)
+      this.recordRetryBackoff(this.frontdeskRetryState, project.id)
       this.log('ERROR', 'run_exception', {
         projectId: project.id,
+        lane,
         durationMs,
         error: msg.slice(0, 300),
       })
     }
   }
 
-  private recordRetryBackoff(projectId: string): void {
-    const prev = this.retryState.get(projectId)
+  // ---- Lane 2: Asynchronous Background Studio Worker -----------------------------------------------------
+
+  private async maybeLaunchPendingWorker(
+    project: Project,
+    nowMs: number,
+  ): Promise<{ promise: Promise<void> } | null> {
+    if (this.stopping || this.mode !== 'dual') return null
+    const sandboxDir = getProjectSandboxDir(this.config.workDir, project.id)
+
+    if (!(await hasPendingDispatchFile(sandboxDir))) {
+      return null
+    }
+
+    if (this.workerActiveRuns.has(project.id)) {
+      const curStatus = await readStudioStatus(sandboxDir)
+      if (!curStatus.queuedDispatch) {
+        await writeStudioStatusAtomic(sandboxDir, {
+          ...curStatus,
+          queuedDispatch: true,
+          updatedAt: new Date().toISOString(),
+        })
+        this.log('INFO', 'worker_dispatch_queued', { projectId: project.id })
+      }
+      return null
+    }
+
+    const retry = this.workerRetryState.get(project.id)
+    if (retry && nowMs < retry.nextRetryAt) {
+      return null
+    }
+
+    if (this.workerActiveRuns.size >= this.maxConcurrentWorkers) {
+      return null
+    }
+
+    const claimedDispatch = await claimStudioDispatchAtomic(sandboxDir)
+    if (!claimedDispatch) {
+      return null
+    }
+
+    return {
+      promise: this.launchWorkerTurn({
+        project,
+        sandboxDir,
+        dispatch: claimedDispatch.dispatch,
+        inflightPath: claimedDispatch.inflightPath,
+      }),
+    }
+  }
+
+  private launchWorkerTurn(params: {
+    project: Project
+    sandboxDir: string
+    dispatch: StudioDispatchRequest
+    inflightPath: string
+  }): Promise<void> {
+    const { project } = params
+    this.workerActiveRuns.add(project.id)
+    const runPromise = this.executeWorkerTurn(params).finally(async () => {
+      this.workerActiveRuns.delete(project.id)
+      this.workerRunPromises.delete(project.id)
+      // Immediately claim & launch any follow-up dispatch queued while this worker ran
+      // BEFORE this runPromise settles so waitForIdle() / --once never observe a race gap.
+      if (!this.stopping) {
+        const latestProject = this.knownProjects.get(project.id) ?? project
+        await this.maybeLaunchPendingWorker(latestProject, Date.now())
+      }
+    })
+    this.workerRunPromises.set(project.id, runPromise)
+    return runPromise
+  }
+
+  private async executeWorkerTurn(params: {
+    project: Project
+    sandboxDir: string
+    dispatch: StudioDispatchRequest
+    inflightPath: string
+  }): Promise<void> {
+    const { project, sandboxDir, dispatch, inflightPath } = params
+    const startedAt = Date.now()
+    const startedAtIso = new Date(startedAt).toISOString()
+
+    try {
+      // 1. Ensure active project lease & heartbeat while background studio works
+      const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
+      this.knownProjects.set(project.id, claimed.project)
+      this.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
+
+      // 2. Sync latest sandbox inputs & Vault files
+      const syncResult = await syncProjectSandbox(this.client, project.id, this.config.workDir)
+
+      // 3. Read worker conversation state + snapshot any mid-flight customer notes
+      const watchState = await readWatchState(this.config.workDir, project.id)
+      const workerConversationId = watchState?.workerConversationId ?? null
+      const notesBefore = await readStudioNotes(syncResult.sandboxDir)
+      const prevStatus = await readStudioStatus(syncResult.sandboxDir)
+
+      await writeStudioStatusAtomic(syncResult.sandboxDir, {
+        ...prevStatus,
+        state: 'running',
+        currentTaskType: dispatch.taskType,
+        currentTaskSummary: dispatch.summary,
+        startedAt: startedAtIso,
+        queuedDispatch: await hasPendingDispatchFile(syncResult.sandboxDir),
+        updatedAt: startedAtIso,
+      })
+
+      await this.updateWatchStateAtomic(project.id, (cur) => ({
+        ...cur,
+        lastWorkerStatus: 'running',
+      }))
+
+      // 4. Build worker prompt & write to dedicated `.ar-worker-prompt.md`
+      const customInstructions = await this.loadCustomInstructions()
+      const promptText = buildWorkerPrompt({
+        container: this.containerCache,
+        project: claimed.project,
+        sandboxDir: syncResult.sandboxDir,
+        syncResult,
+        dispatch,
+        studioNotes: notesBefore,
+        conversationId: workerConversationId,
+        customInstructions,
+      })
+      const promptFile = path.join(syncResult.sandboxDir, WORKER_PROMPT_FILENAME)
+      await writeFile(promptFile, promptText, 'utf8')
+
+      const effectiveModel = resolveLaneModel(this.config, {
+        project: claimed.project,
+        sandboxDir: syncResult.sandboxDir,
+        promptFile,
+        promptText,
+        conversationId: workerConversationId,
+        reason: 'studio_dispatch',
+        lane: 'worker',
+        dispatch,
+        newCustomerEvents: [],
+        lastEventSeq: claimed.project.lastEventSeq,
+        signal: new AbortController().signal,
+      })
+
+      this.log('INFO', 'worker_start', {
+        projectId: project.id,
+        lane: 'worker',
+        taskType: dispatch.taskType,
+        source: dispatch.source ?? 'frontdesk',
+        runner: this.config.runner,
+        model: effectiveModel ?? 'default',
+        resume: Boolean(workerConversationId),
+        conversationId: workerConversationId ?? 'new',
+        hasNotes: notesBefore.trim().length > 0,
+      })
+
+      // 5. Execute flagship Background Studio Worker turn
+      const result = await this.invokeRunnerWithTimeout(
+        {
+          project: claimed.project,
+          sandboxDir: syncResult.sandboxDir,
+          promptFile,
+          promptText,
+          conversationId: workerConversationId,
+          reason: 'studio_dispatch',
+          lane: 'worker',
+          model: effectiveModel,
+          dispatch,
+          newCustomerEvents: [],
+          lastEventSeq: claimed.project.lastEventSeq,
+        },
+        this.config.runTimeoutMs,
+      )
+
+      const nextWorkerConversationId = result.conversationId ?? workerConversationId
+      const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
+      const finishedAtIso = new Date().toISOString()
+
+      if (ok) {
+        await rm(inflightPath, { force: true }).catch(() => {})
+        this.workerRetryState.delete(project.id)
+
+        // Preserve any brand-new mid-flight notes appended while the worker was running,
+        // while clearing the notes prefix that was already handed to this completed run.
+        await this.reconcileConsumedStudioNotes(syncResult.sandboxDir, notesBefore)
+
+        const updatedState = await this.updateWatchStateAtomic(project.id, (cur) => ({
+          ...cur,
+          workerConversationId: nextWorkerConversationId,
+          workerTurnCount: cur.workerTurnCount + 1,
+          lastWorkerRunAt: finishedAtIso,
+          lastWorkerStatus: 'ok',
+          lastWorkerError: null,
+        }))
+
+        const queued = await hasPendingDispatchFile(syncResult.sandboxDir)
+        await writeStudioStatusAtomic(syncResult.sandboxDir, {
+          state: 'idle',
+          currentTaskType: null,
+          currentTaskSummary: null,
+          startedAt: null,
+          lastCompletedSummary: `${dispatch.taskType}: ${dispatch.summary}`.slice(0, 400),
+          lastCompletedAt: finishedAtIso,
+          lastStatus: 'ok',
+          lastError: null,
+          workerTurnCount: updatedState.workerTurnCount,
+          queuedDispatch: queued,
+          updatedAt: finishedAtIso,
+        })
+
+        this.log('INFO', 'worker_finish', {
+          projectId: project.id,
+          lane: 'worker',
+          taskType: dispatch.taskType,
+          status: 'ok',
+          exitCode: result.exitCode,
+          durationMs: result.durationMs,
+          conversationId: nextWorkerConversationId ?? 'none',
+          workerTurnCount: updatedState.workerTurnCount,
+          queuedNext: queued,
+        })
+      } else {
+        const errorText = redactSecrets(
+          result.errorMessage ||
+            result.stderrSummary ||
+            `Worker exited with code ${result.exitCode}`,
+          this.secretsToRedact,
+        )
+        // Re-queue inflight dispatch if no newer dispatch superseded it so transient errors auto-retry
+        const hasNewerDispatch = await hasPendingDispatchFile(syncResult.sandboxDir)
+        if (!hasNewerDispatch) {
+          await rename(inflightPath, path.join(syncResult.sandboxDir, STUDIO_DISPATCH_FILENAME)).catch(
+            () => {},
+          )
+        } else {
+          await rm(inflightPath, { force: true }).catch(() => {})
+        }
+
+        const updatedState = await this.updateWatchStateAtomic(project.id, (cur) => ({
+          ...cur,
+          workerConversationId: nextWorkerConversationId,
+          lastWorkerRunAt: finishedAtIso,
+          lastWorkerStatus: 'error',
+          lastWorkerError: errorText.slice(0, 500),
+        }))
+        this.recordRetryBackoff(this.workerRetryState, project.id)
+
+        await writeStudioStatusAtomic(syncResult.sandboxDir, {
+          ...(await readStudioStatus(syncResult.sandboxDir)),
+          state: 'idle',
+          currentTaskType: null,
+          currentTaskSummary: null,
+          startedAt: null,
+          lastStatus: 'error',
+          lastError: errorText.slice(0, 300),
+          workerTurnCount: updatedState.workerTurnCount,
+          queuedDispatch: await hasPendingDispatchFile(syncResult.sandboxDir),
+          updatedAt: finishedAtIso,
+        })
+
+        this.log('ERROR', 'worker_finish', {
+          projectId: project.id,
+          lane: 'worker',
+          taskType: dispatch.taskType,
+          status: result.timedOut ? 'timeout' : 'error',
+          exitCode: result.exitCode,
+          durationMs: result.durationMs,
+          conversationId: nextWorkerConversationId ?? 'none',
+          error: errorText.slice(0, 300),
+        })
+      }
+    } catch (err) {
+      const durationMs = Date.now() - startedAt
+      const msg = redactSecrets(
+        err instanceof Error ? err.message : String(err),
+        this.secretsToRedact,
+      )
+      const hasNewerDispatch = await hasPendingDispatchFile(sandboxDir)
+      if (!hasNewerDispatch) {
+        await rename(inflightPath, path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)).catch(() => {})
+      } else {
+        await rm(inflightPath, { force: true }).catch(() => {})
+      }
+      this.recordRetryBackoff(this.workerRetryState, project.id)
+      await writeStudioStatusAtomic(sandboxDir, {
+        ...(await readStudioStatus(sandboxDir)),
+        state: 'idle',
+        currentTaskType: null,
+        currentTaskSummary: null,
+        startedAt: null,
+        lastStatus: 'error',
+        lastError: msg.slice(0, 300),
+        queuedDispatch: await hasPendingDispatchFile(sandboxDir),
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {})
+
+      this.log('ERROR', 'worker_exception', {
+        projectId: project.id,
+        lane: 'worker',
+        durationMs,
+        error: msg.slice(0, 300),
+      })
+    }
+  }
+
+  private async reconcileConsumedStudioNotes(
+    sandboxDir: string,
+    notesBefore: string,
+  ): Promise<void> {
+    if (!notesBefore) return
+    const notesPath = path.join(sandboxDir, STUDIO_NOTES_FILENAME)
+    const notesAfter = await readStudioNotes(sandboxDir)
+    if (!notesAfter) return
+    if (notesAfter === notesBefore) {
+      await rm(notesPath, { force: true }).catch(() => {})
+      return
+    }
+    if (notesAfter.startsWith(notesBefore)) {
+      const remaining = notesAfter.slice(notesBefore.length).trimStart()
+      if (!remaining) {
+        await rm(notesPath, { force: true }).catch(() => {})
+      } else {
+        await writeFile(notesPath, remaining, 'utf8').catch(() => {})
+      }
+    }
+  }
+
+  private async invokeRunnerWithTimeout(
+    reqWithoutSignal: Omit<RunnerTurnRequest, 'signal'>,
+    timeoutMs: number,
+  ): Promise<RunnerTurnResult> {
+    const turnController = new AbortController()
+    const parentSignal = this.stopController?.signal
+    const combinedSignal = parentSignal
+      ? AbortSignal.any([parentSignal, turnController.signal])
+      : turnController.signal
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null
+    let didTimeout = false
+    if (timeoutMs > 0) {
+      timeoutHandle = setTimeout(() => {
+        didTimeout = true
+        turnController.abort()
+      }, timeoutMs)
+      timeoutHandle.unref()
+    }
+
+    const req: RunnerTurnRequest = {
+      ...reqWithoutSignal,
+      signal: combinedSignal,
+    }
+
+    let result: RunnerTurnResult
+    try {
+      result = await this.executeRunner(req)
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle)
+    }
+
+    if (didTimeout && !result.timedOut) {
+      result = {
+        ...result,
+        timedOut: true,
+        exitCode: result.exitCode === 0 ? 124 : result.exitCode,
+        errorMessage: result.errorMessage ?? `Runner timed out after ${timeoutMs}ms`,
+      }
+    }
+
+    return result
+  }
+
+  private async executeRunner(req: RunnerTurnRequest): Promise<RunnerTurnResult> {
+    if (this.customRunnerExecutor) {
+      return this.customRunnerExecutor(req)
+    }
+    const useWarmFrontdesk =
+      this.config.runner === 'agy' &&
+      req.lane === 'frontdesk' &&
+      this.config.useServer !== false &&
+      !this.config.once
+    if (useWarmFrontdesk) {
+      return this.warmFrontdeskPool.runTurn(req)
+    }
+    return this.spawnCliRunner(req)
+  }
+
+  private recordRetryBackoff(
+    map: Map<string, { failures: number; nextRetryAt: number }>,
+    projectId: string,
+  ): void {
+    const prev = map.get(projectId)
     const failures = (prev?.failures ?? 0) + 1
     const delayMs = Math.min(MAX_RETRY_BACKOFF_MS, this.baseRetryMs * Math.pow(2, failures - 1))
-    this.retryState.set(projectId, {
+    map.set(projectId, {
       failures,
       nextRetryAt: Date.now() + delayMs,
     })
@@ -1157,6 +2986,7 @@ export class AgentWatchDaemon {
   private spawnCliRunner(req: RunnerTurnRequest): Promise<RunnerTurnResult> {
     const startedAt = Date.now()
     const built = buildRunnerCommand(this.config, req)
+    const childKey = `${req.lane ?? 'single'}:${req.project.id}`
 
     return new Promise<RunnerTurnResult>((resolve) => {
       let stdout = ''
@@ -1170,7 +3000,7 @@ export class AgentWatchDaemon {
         settled = true
         if (killTimer) clearTimeout(killTimer)
         req.signal.removeEventListener('abort', onAbort)
-        this.activeChildren.delete(req.project.id)
+        this.activeChildren.delete(childKey)
         resolve(result)
       }
 
@@ -1182,7 +3012,7 @@ export class AgentWatchDaemon {
         windowsHide: true,
       })
 
-      this.activeChildren.set(req.project.id, child)
+      this.activeChildren.set(childKey, child)
 
       const onAbort = () => {
         timedOutOrAborted = true
@@ -1208,7 +3038,6 @@ export class AgentWatchDaemon {
       }
 
       child.stdout?.on('data', (chunk: Buffer) => {
-        // Cap captured stdout at 2 MB to avoid memory bloat
         if (stdout.length < 2_000_000) {
           stdout += chunk.toString('utf8')
         }
@@ -1255,6 +3084,7 @@ export class AgentWatchDaemon {
           durationMs,
           stdoutSummary: stdoutSummary || undefined,
           stderrSummary: stderrSummary || undefined,
+          responseText: parsed.responseText,
           timedOut: timedOutOrAborted,
           errorMessage,
         })
@@ -1265,24 +3095,41 @@ export class AgentWatchDaemon {
   async start(): Promise<void> {
     this.stopping = false
     this.stopController = new AbortController()
+    this.sseEnabled = !this.config.once && (this.config.useSse ?? true)
 
     await mkdir(this.config.workDir, { recursive: true })
     this.log('INFO', 'watch_started', {
       url: this.config.url,
       agentId: this.config.agentId,
       workDir: this.config.workDir,
+      mode: this.mode,
       runner: this.config.runner,
       model: this.config.model ?? 'default',
+      frontdeskModel:
+        this.mode === 'dual'
+          ? (this.config.frontdeskModel ??
+            (this.config.runner === 'agy' ? DEFAULT_FRONTDESK_AGY_MODEL : this.config.model ?? 'default'))
+          : 'n/a',
+      workerModel:
+        this.mode === 'dual'
+          ? (this.config.workerModel ??
+            this.config.model ??
+            (this.config.runner === 'agy' ? DEFAULT_WORKER_AGY_MODEL : 'default'))
+          : 'n/a',
+      useServer: this.config.useServer ?? true,
+      sse: this.sseEnabled,
       pollMs: this.config.pollIntervalMs,
       once: this.config.once,
       smartStartupSeed: this.config.smartStartupSeed,
-      maxConcurrent: this.config.maxConcurrentRuns,
+      maxConcurrentFrontdesk: this.maxConcurrentFrontdesk,
+      maxConcurrentWorkers: this.maxConcurrentWorkers,
     })
 
     if (this.config.once) {
       try {
         await this.pollOnce({ waitForRuns: true })
       } finally {
+        this.warmFrontdeskPool.closeAll()
         if (this.ownsHeartbeats) {
           this.heartbeats.stopAll()
         }
@@ -1308,7 +3155,12 @@ export class AgentWatchDaemon {
   }
 
   private async waitForShutdownCleanup(): Promise<void> {
-    const running = [...this.activeRunPromises.values()]
+    this.stopAllSseSubscriptions()
+    await this.warmFrontdeskPool.closeAllAndWait()
+    const running = [
+      ...this.frontdeskRunPromises.values(),
+      ...this.workerRunPromises.values(),
+    ]
     if (running.length > 0) {
       await Promise.allSettled(running)
     }
@@ -1322,8 +3174,15 @@ export class AgentWatchDaemon {
   async stop(): Promise<void> {
     if (this.stopping) return
     this.stopping = true
-    this.log('INFO', 'watch_stopping', { activeRuns: this.activeRuns.size })
+    this.sseEnabled = false
+    this.log('INFO', 'watch_stopping', {
+      frontdeskActive: this.frontdeskActiveRuns.size,
+      workerActive: this.workerActiveRuns.size,
+      sseActive: this.sseSubscriptions.size,
+    })
     this.stopController?.abort()
+    this.stopAllSseSubscriptions()
+    this.warmFrontdeskPool.closeAll()
 
     for (const child of this.activeChildren.values()) {
       try {

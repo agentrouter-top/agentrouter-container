@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // AgentRouter Business Container Bridge CLI:
 //   - Default / `mcp`: MCP stdio server for interactive or tool-calling local AI Agents
-//   - `watch`: 100% autonomous zero-idle-cost fulfillment daemon (`agy`, `claude`, `codex`, `custom`)
+//   - `watch`: 100% autonomous zero-idle-cost Dual-Lane fulfillment daemon (`agy`, `claude`, `codex`, `custom`)
 //
 // Usage:
 //   AR_BRIDGE_URL=https://your-container.example.com AR_BRIDGE_TOKEN=ar_brg_xxx node packages/agent-bridge/src/cli.ts
@@ -15,9 +15,13 @@ import { McpStdioServer } from './mcp-server.ts'
 import { createBridgeTools } from './tools.ts'
 import {
   AgentWatchDaemon,
+  DEFAULT_FRONTDESK_AGY_MODEL,
+  DEFAULT_WORKER_AGY_MODEL,
+  isWatchMode,
   isWatchRunnerKind,
   redactSecrets,
   type WatchConfig,
+  type WatchMode,
   type WatchRunnerKind,
 } from './watch.ts'
 
@@ -34,7 +38,7 @@ export type ParsedCliArgs =
   | { mode: 'help' }
   | { mode: 'version' }
 
-const HELP_TEXT = `agentrouter-bridge (ABP v1 MCP stdio server + autonomous watch daemon)
+const HELP_TEXT = `agentrouter-bridge (ABP v1 MCP stdio server + autonomous Dual-Lane watch daemon)
 
 Subcommands:
   mcp (default)                        Run the MCP stdio server over stdin/stdout
@@ -47,10 +51,18 @@ Core environment variables (or CLI flags):
   AR_WORK_DIR     / --work-dir <dir>   Local sandbox directory (default: ./ar-work)
 
 Watch mode environment variables (or CLI flags):
+  AR_WATCH_MODE   / --mode <dual|single>
+                                       Lane mode: dual (default: fast Frontdesk + async Worker) or single
   AR_WATCH_RUNNER / --runner <name>    AI CLI runner: agy (default), claude, codex, custom
-  AR_WATCH_MODEL  / --model <name>     Optional model passed to the AI runner
-  AR_WATCH_EFFORT / --effort <level>   Optional reasoning effort (agy)
-  AR_WATCH_POLL_MS / --poll-ms <ms>    Poll interval in ms (default: 5000)
+  AR_WATCH_FRONTDESK_MODEL / --frontdesk-model <name>
+                                       Fast Lane 1 Frontdesk model (default for agy: "${DEFAULT_FRONTDESK_AGY_MODEL}")
+  AR_WATCH_WORKER_MODEL / --worker-model <name>
+                                       Flagship Lane 2 Studio Worker model (default for agy: "${DEFAULT_WORKER_AGY_MODEL}")
+  AR_WATCH_MODEL  / --model <name>     Fallback / single-lane model passed to the AI runner
+  AR_WATCH_EFFORT / --effort <level>   Optional reasoning effort for worker / single lane (agy)
+  AR_WATCH_POLL_MS / --poll-ms <ms>    Discovery poll interval in ms (default: 3000)
+  AR_WATCH_USE_SSE=true|false          Real-time SSE event stream subscriptions (default: true)
+  AR_WATCH_USE_SERVER=true|false       Keep warm agy stream-json Frontdesk sessions (default: true)
   AR_WATCH_LEASE_TTL / --lease-ttl <s> Project lease TTL in seconds (default: 300)
   AR_WATCH_INSTRUCTIONS_FILE / --instructions-file <path>
                                        Optional external domain prompt/persona file
@@ -58,11 +70,14 @@ Watch mode environment variables (or CLI flags):
                                        Shell command when runner=custom (uses AR_* env vars)
   AR_WATCH_LOG_FILE / --log-file <p>   Operational log file (default: <workDir>/watch.log)
   AR_WATCH_MAX_CONCURRENT / --max-concurrent <n>
-                                       Max concurrent project turns (default: 3)
+                                       Max concurrent worker/project turns (default: 3)
   AR_WATCH_RUN_TIMEOUT_MS / --run-timeout-ms <ms>
-                                       Per-turn timeout in ms (default: 1800000; 0 disables)
+                                       Per-turn worker timeout in ms (default: 1800000; 0 disables)
+  AR_WATCH_FRONTDESK_TIMEOUT_MS <ms>   Per-turn frontdesk timeout in ms (default: 180000)
+  AR_WATCH_FRONTDESK_WARM_TTL_MS <ms>  Idle eviction TTL for warm frontdesk sessions (default: 900000)
   AR_WATCH_ONCE=1 / --once             Run a single poll pass and exit cleanly
   AR_WATCH_NO_SEED=1 / --no-seed       Disable smart startup seeding of pre-existing projects
+  --no-sse                             Disable outbound SSE subscriptions (poll-only fallback)
   --help                               Show this help
   --version                            Print version
 `
@@ -106,10 +121,14 @@ export function parseCliArgs(
     ? path.resolve(env.AR_WORK_DIR)
     : path.resolve(process.cwd(), 'ar-work')
 
+  let watchModeRaw = env.AR_WATCH_MODE ?? 'dual'
   let runnerRaw = env.AR_WATCH_RUNNER ?? 'agy'
   let model = env.AR_WATCH_MODEL || undefined
+  let frontdeskModel = env.AR_WATCH_FRONTDESK_MODEL || undefined
+  let workerModel = env.AR_WATCH_WORKER_MODEL || undefined
   let effort = env.AR_WATCH_EFFORT || undefined
-  let pollIntervalMs = parseIntArg(env.AR_WATCH_POLL_MS, 5_000, 'AR_WATCH_POLL_MS')
+  const frontdeskEffort = env.AR_WATCH_FRONTDESK_EFFORT || undefined
+  let pollIntervalMs = parseIntArg(env.AR_WATCH_POLL_MS, 3_000, 'AR_WATCH_POLL_MS')
   let leaseTtlSeconds = parseIntArg(env.AR_WATCH_LEASE_TTL, 300, 'AR_WATCH_LEASE_TTL')
   let instructionsFile = env.AR_WATCH_INSTRUCTIONS_FILE
     ? path.resolve(env.AR_WATCH_INSTRUCTIONS_FILE)
@@ -122,16 +141,34 @@ export function parseCliArgs(
     3,
     'AR_WATCH_MAX_CONCURRENT',
   )
+  const maxConcurrentFrontdesk = env.AR_WATCH_MAX_CONCURRENT_FRONTDESK
+    ? parseIntArg(env.AR_WATCH_MAX_CONCURRENT_FRONTDESK, 6, 'AR_WATCH_MAX_CONCURRENT_FRONTDESK')
+    : undefined
+  const maxConcurrentWorkers = env.AR_WATCH_MAX_CONCURRENT_WORKERS
+    ? parseIntArg(env.AR_WATCH_MAX_CONCURRENT_WORKERS, 3, 'AR_WATCH_MAX_CONCURRENT_WORKERS')
+    : undefined
   let runTimeoutMs = parseIntArg(
     env.AR_WATCH_RUN_TIMEOUT_MS,
     1_800_000,
     'AR_WATCH_RUN_TIMEOUT_MS',
+  )
+  const frontdeskTimeoutMs = parseIntArg(
+    env.AR_WATCH_FRONTDESK_TIMEOUT_MS,
+    180_000,
+    'AR_WATCH_FRONTDESK_TIMEOUT_MS',
+  )
+  const frontdeskWarmTtlMs = parseIntArg(
+    env.AR_WATCH_FRONTDESK_WARM_TTL_MS,
+    900_000,
+    'AR_WATCH_FRONTDESK_WARM_TTL_MS',
   )
   const agyBin = env.AR_WATCH_AGY_BIN || undefined
   const claudeBin = env.AR_WATCH_CLAUDE_BIN || undefined
   const codexBin = env.AR_WATCH_CODEX_BIN || undefined
   const agySkipPermissions = parseBoolEnv(env.AR_WATCH_AGY_SKIP_PERMISSIONS, true)
   const agyNoServer = parseBoolEnv(env.AR_WATCH_AGY_NO_SERVER, false)
+  let useServer = parseBoolEnv(env.AR_WATCH_USE_SERVER, true)
+  let useSse = parseBoolEnv(env.AR_WATCH_USE_SSE, true)
   let smartStartupSeed = !parseBoolEnv(env.AR_WATCH_NO_SEED, false)
 
   for (let i = startIdx; i < argv.length; i += 1) {
@@ -146,14 +183,20 @@ export function parseCliArgs(
       agentId = argv[++i]!
     } else if (arg === '--work-dir' && argv[i + 1]) {
       workDir = path.resolve(argv[++i]!)
+    } else if (arg === '--mode' && argv[i + 1]) {
+      watchModeRaw = argv[++i]!
     } else if (arg === '--runner' && argv[i + 1]) {
       runnerRaw = argv[++i]!
     } else if (arg === '--model' && argv[i + 1]) {
       model = argv[++i]!
+    } else if (arg === '--frontdesk-model' && argv[i + 1]) {
+      frontdeskModel = argv[++i]!
+    } else if (arg === '--worker-model' && argv[i + 1]) {
+      workerModel = argv[++i]!
     } else if (arg === '--effort' && argv[i + 1]) {
       effort = argv[++i]!
     } else if (arg === '--poll-ms' && argv[i + 1]) {
-      pollIntervalMs = parseIntArg(argv[++i], 5_000, '--poll-ms')
+      pollIntervalMs = parseIntArg(argv[++i], 3_000, '--poll-ms')
     } else if (arg === '--lease-ttl' && argv[i + 1]) {
       leaseTtlSeconds = parseIntArg(argv[++i], 300, '--lease-ttl')
     } else if (arg === '--instructions-file' && argv[i + 1]) {
@@ -170,6 +213,10 @@ export function parseCliArgs(
       once = true
     } else if (arg === '--no-seed') {
       smartStartupSeed = false
+    } else if (arg === '--no-sse') {
+      useSse = false
+    } else if (arg === '--no-use-server') {
+      useServer = false
     }
   }
 
@@ -186,10 +233,21 @@ export function parseCliArgs(
         `Unsupported AR_WATCH_RUNNER "${runnerRaw}". Expected one of: agy, claude, codex, custom.`,
       )
     }
+    if (!isWatchMode(watchModeRaw)) {
+      throw new Error(
+        `Unsupported AR_WATCH_MODE "${watchModeRaw}". Expected one of: dual, single.`,
+      )
+    }
     const runner: WatchRunnerKind = runnerRaw
+    const watchMode: WatchMode = watchModeRaw
     if (runner === 'custom' && (!customCmd || !customCmd.trim())) {
       throw new Error('Runner "custom" requires AR_WATCH_CUSTOM_CMD (or --custom-cmd).')
     }
+    const resolvedFrontdeskModel =
+      frontdeskModel ?? (runner === 'agy' ? DEFAULT_FRONTDESK_AGY_MODEL : model)
+    const resolvedWorkerModel =
+      workerModel ?? model ?? (runner === 'agy' ? DEFAULT_WORKER_AGY_MODEL : undefined)
+
     return {
       mode: 'watch',
       config: {
@@ -198,8 +256,12 @@ export function parseCliArgs(
         agentId,
         workDir,
         runner,
+        mode: watchMode,
         model,
+        frontdeskModel: resolvedFrontdeskModel,
+        workerModel: resolvedWorkerModel,
         effort,
+        frontdeskEffort,
         pollIntervalMs: Math.max(250, pollIntervalMs),
         leaseTtlSeconds: Math.max(30, Math.min(3600, leaseTtlSeconds)),
         instructionsFile,
@@ -207,12 +269,20 @@ export function parseCliArgs(
         once,
         logFile,
         maxConcurrentRuns: Math.max(1, maxConcurrentRuns),
+        maxConcurrentFrontdesk:
+          maxConcurrentFrontdesk !== undefined ? Math.max(1, maxConcurrentFrontdesk) : undefined,
+        maxConcurrentWorkers:
+          maxConcurrentWorkers !== undefined ? Math.max(1, maxConcurrentWorkers) : undefined,
         runTimeoutMs: Math.max(0, runTimeoutMs),
+        frontdeskTimeoutMs: Math.max(0, frontdeskTimeoutMs),
+        frontdeskWarmTtlMs: Math.max(0, frontdeskWarmTtlMs),
         agyBin,
         claudeBin,
         codexBin,
         agySkipPermissions,
         agyNoServer,
+        useServer,
+        useSse,
         smartStartupSeed,
       },
     }
