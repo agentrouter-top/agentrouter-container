@@ -3121,4 +3121,169 @@ describe('agent-bridge usage metering, transcript extraction, dirty retry & quot
     // 15,500 + 3,500 (2nd worker run) + 1,500 (failed frontdesk turn!) = 20,500
     expect(usageAfterErr.usageSummary.billableTokens).toBe(20_500)
   })
+
+  it('builds PAYG / Monthly Pass Frontdesk prompt without quote-lock approval_gate barrier and skips blocked_member_limit projects with zero runner invocations', async () => {
+    const paygContainer = {
+      ...BID_DELIVERY_RECIPE_V1,
+      pricingPolicy: {
+        ...BID_DELIVERY_RECIPE_V1.pricingPolicy!,
+        billingMode: 'payg' as const,
+        monthlyPlans: [
+          {
+            id: 'personal_monthly',
+            label: '个人月卡',
+            priceCredits: 9900,
+            monthlyTokens: 1_500_000,
+            waiveOutcomeFee: true,
+            allowImmediateUpload: true,
+            summary: '每月 150 万算力',
+          },
+        ],
+      },
+    }
+
+    const baseProject = {
+      id: 'prj_payg_1',
+      containerId: paygContainer.id,
+      subject: 'usr_payg_1',
+      title: '按量直传标书项目',
+      status: 'open' as const,
+      workflowMode: 'consult' as const,
+      paymentStatus: 'waived' as const,
+      uploadUnlocked: true,
+      studioStatus: null,
+      usageSummary: null,
+      currentStageId: 'consult',
+      intakeData: {},
+      mountedVaultProfileId: null,
+      claimedBy: null,
+      leaseExpiresAt: null,
+      activeHoldId: null,
+      lastEventSeq: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+
+    const prompt = buildFrontdeskPrompt({
+      container: paygContainer,
+      project: baseProject,
+      sandboxDir: '/tmp/prj_payg_1',
+      syncResult: {
+        projectId: baseProject.id,
+        sandboxDir: '/tmp/prj_payg_1',
+        lastEventSeq: 1,
+        projectMetadataPath: '/tmp/prj_payg_1/project.json',
+        vaultProfilePath: null,
+        vaultItemsPath: null,
+        downloaded: [],
+        skipped: [],
+        vaultItemsCount: 0,
+      },
+      reason: 'new_project',
+      newCustomerEvents: [],
+      conversationId: null,
+      priorHandledSeq: 0,
+      studioStatus: {
+        state: 'idle',
+        currentTaskType: null,
+        currentTaskSummary: null,
+        startedAt: null,
+        lastCompletedSummary: null,
+        lastCompletedAt: null,
+        lastStatus: null,
+        lastError: null,
+        workerTurnCount: 0,
+        queuedDispatch: false,
+        updatedAt: new Date().toISOString(),
+      },
+      workerRunningNow: false,
+      customInstructions: null,
+    })
+
+    expect(prompt).toContain('Direct Collaboration Rules (Pay-As-You-Go / Active Monthly Pass')
+    expect(prompt).toContain('Do NOT demand upfront payment or post a quote-lock `approval_gate` card')
+    expect(prompt).toContain('项目空间')
+    expect(prompt).not.toContain('确认下单并付款')
+
+    // Verify watch daemon skips a project with quotaStatus === 'blocked_member_limit' cleanly (0 runs!)
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-member-cap-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    const blockedProject = {
+      ...baseProject,
+      id: 'prj_member_cap_1',
+      usageSummary: {
+        quotaStatus: 'blocked_member_limit' as const,
+        inputTokens: 50_000,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        billableTokens: 50_000,
+        turnCount: 1,
+        includedTokens: 0,
+        bonusTokens: 0,
+        effectiveIncludedTokens: 0,
+        hardCapTokens: null,
+        usagePercent: 100,
+        warnAtPercent: 80,
+        overageMode: 'metered_overage' as const,
+        overageTokens: 0,
+        overageUnitTokens: 10_000,
+        overageCreditsPerUnit: 100,
+        overageUnitsBilled: 0,
+        overageCreditsCharged: 0,
+        unpaidOverageCredits: 0,
+        flatRevisionFeeWaived: true,
+        blocked: true,
+        blockReason: '个人月度限额已达上限',
+        warnedAt: null,
+        overageStartedAt: null,
+        blockedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        billingMode: 'payg' as const,
+        payerType: 'organization' as const,
+        payerAccountId: 'org_1',
+        payerName: '星辰科技',
+        activeBillingSource: 'monthly_pass' as const,
+        monthlyPassTokensTotal: 500_000,
+        monthlyPassTokensUsed: 50_000,
+        monthlyPassPlanLabel: '企业团队月卡',
+        memberMonthlyTokenLimit: 50_000,
+        memberMonthlyTokensUsed: 50_000,
+        monthlyTokensCharged: 50_000,
+      },
+    }
+
+    let runnerCalls = 0
+    const mockClient = {
+      getCatalog: async () => ({
+        protocolVersion: 'abp/1.0',
+        catalog: { catalogVersion: '1.0.0', currency: 'CNY', creditsPerYuan: 100, primitives: [] },
+        container: paygContainer,
+      }),
+      listProjects: async () => ({ projects: [blockedProject] }),
+    } as unknown as AgentBridgeClient
+
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: 'http://127.0.0.1:9999',
+        token: 'ar_brg_member_cap',
+        agentId: 'watch-member-cap',
+        workDir,
+        mode: 'dual',
+        runner: 'agy',
+        useSse: false,
+      }),
+      client: mockClient,
+      logToStdout: false,
+      runnerExecutor: async () => {
+        runnerCalls += 1
+        return { exitCode: 0, conversationId: 'should-never-run', durationMs: 1 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    const sweep = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep.skippedQuotaBlocked).toContain(blockedProject.id)
+    expect(runnerCalls).toBe(0)
+  })
 })

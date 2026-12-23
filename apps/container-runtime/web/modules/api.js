@@ -91,6 +91,109 @@ export async function getCredits() {
   return apiFetch('/api/container/v1/credits')
 }
 
+export async function getBillingSummary() {
+  return apiFetch('/api/container/v1/billing/summary')
+}
+
+export async function subscribeMonthlyPlan({
+  planId,
+  billingAccountId,
+  simulated = false,
+  idempotencyKey,
+}) {
+  return apiFetch('/api/container/v1/billing/subscriptions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      planId,
+      ...(billingAccountId ? { billingAccountId } : {}),
+      simulated: Boolean(simulated),
+      idempotencyKey: idempotencyKey || generateIdempotencyKey('sub'),
+    }),
+  })
+}
+
+export async function createBillingOrganization({ name, switchContext = true }) {
+  return apiFetch('/api/container/v1/billing/organizations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, switchContext }),
+  })
+}
+
+export async function switchBillingContext(billingAccountId) {
+  return apiFetch('/api/container/v1/billing/context', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ billingAccountId }),
+  })
+}
+
+export async function listOrganizationMembers(orgId) {
+  return apiFetch(`/api/container/v1/billing/organizations/${encodeURIComponent(orgId)}/members`)
+}
+
+export async function addOrganizationMember(
+  orgId,
+  { subject, displayName, role = 'member', monthlyTokenLimit = null },
+) {
+  return apiFetch(`/api/container/v1/billing/organizations/${encodeURIComponent(orgId)}/members`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      subject,
+      ...(displayName ? { displayName } : {}),
+      role,
+      monthlyTokenLimit,
+    }),
+  })
+}
+
+export async function updateOrganizationMember(orgId, memberSubject, patch) {
+  return apiFetch(
+    `/api/container/v1/billing/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(memberSubject)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+  )
+}
+
+export async function getOrganizationUsage(orgId, period) {
+  const qs = period ? `?period=${encodeURIComponent(period)}` : ''
+  return apiFetch(`/api/container/v1/billing/organizations/${encodeURIComponent(orgId)}/usage${qs}`)
+}
+
+export async function topUpOrganization(
+  orgId,
+  { amountCredits, reason, simulated = true, idempotencyKey },
+) {
+  return apiFetch(`/api/container/v1/billing/organizations/${encodeURIComponent(orgId)}/topup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      amountCredits,
+      ...(reason ? { reason } : {}),
+      simulated,
+      idempotencyKey: idempotencyKey || generateIdempotencyKey('org_topup'),
+    }),
+  })
+}
+
+export async function simulatedWalletTopUp({ amountCredits, billingAccountId, reason, idempotencyKey }) {
+  return apiFetch('/api/container/v1/billing/topup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      amountCredits,
+      ...(billingAccountId ? { billingAccountId } : {}),
+      ...(reason ? { reason } : {}),
+      idempotencyKey: idempotencyKey || generateIdempotencyKey('sim_topup'),
+    }),
+  })
+}
+
 export async function createTopUpOrder({ amountYuan, paymentType, idempotencyKey }) {
   return apiFetch('/api/container/v1/credits/topup-orders', {
     method: 'POST',

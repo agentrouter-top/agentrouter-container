@@ -432,10 +432,25 @@ export const USAGE_OVERAGE_MODES = ['warn_only', 'hard_stop', 'metered_overage']
 export const UsageOverageModeSchema = z.enum(USAGE_OVERAGE_MODES)
 export type UsageOverageMode = z.infer<typeof UsageOverageModeSchema>
 
+export const BILLING_MODES = ['payg', 'outcome_hybrid'] as const
+export const BillingModeSchema = z.enum(BILLING_MODES)
+export type BillingMode = z.infer<typeof BillingModeSchema>
+
+export const MonthlyPlanDefinitionSchema = z.object({
+  id: z.string().min(1).max(64),
+  label: z.string().min(1).max(120),
+  priceCredits: z.number().int().nonnegative(),
+  monthlyTokens: z.number().int().positive(),
+  waiveOutcomeFee: z.boolean().default(true),
+  allowImmediateUpload: z.boolean().default(true),
+  summary: z.string().min(1).max(400),
+})
+export type MonthlyPlanDefinition = z.infer<typeof MonthlyPlanDefinitionSchema>
+
 export const UsageQuotaPolicySchema = z
   .object({
     enabled: z.boolean().default(true),
-    includedTokensPerProject: z.number().int().positive(),
+    includedTokensPerProject: z.number().int().nonnegative(),
     warnAtPercent: z.number().int().min(1).max(99).default(80),
     overageMode: UsageOverageModeSchema.default('hard_stop'),
     hardCapTokensPerProject: z.number().int().positive().optional(),
@@ -471,10 +486,13 @@ export type UsageQuotaPolicy = z.infer<typeof UsageQuotaPolicySchema>
 export const ContainerPricingPolicySchema = z.object({
   currency: z.literal('CNY').default('CNY'),
   creditsPerYuan: z.literal(100).default(100),
+  billingMode: BillingModeSchema.default('outcome_hybrid'),
   holdOnApprovalGate: z.boolean().default(true),
   settleOnDeliverablePublish: z.boolean().default(true),
   starterGrantCredits: z.number().int().nonnegative().default(0),
   tiers: z.array(PricingTierGuideSchema).default([]),
+  monthlyPlans: z.array(MonthlyPlanDefinitionSchema).default([]),
+  allowOrganizationBilling: z.boolean().default(true),
   outcomeFees: OutcomeFeeScheduleSchema.optional(),
   usageQuota: UsageQuotaPolicySchema.optional(),
 })
@@ -619,6 +637,19 @@ export function validateContainerManifest(
   ) {
     errors.push(
       'pricingPolicy.usageQuota with overageMode="metered_overage" requires primitive "billing_credits" to be enabled',
+    )
+  }
+  const monthlyPlans = def.pricingPolicy?.monthlyPlans ?? []
+  const seenPlanIds = new Set<string>()
+  for (const plan of monthlyPlans) {
+    if (seenPlanIds.has(plan.id)) {
+      errors.push(`Duplicate monthly plan id: ${plan.id}`)
+    }
+    seenPlanIds.add(plan.id)
+  }
+  if (monthlyPlans.some(p => p.priceCredits > 0) && !enabledPrimitives.has('billing_credits')) {
+    errors.push(
+      'pricingPolicy.monthlyPlans with non-zero priceCredits requires primitive "billing_credits" to be enabled',
     )
   }
 

@@ -6,11 +6,11 @@ import * as api from './modules/api.js'
 import {
   describeSelectedFiles,
   renderAccountSection,
-  renderCreditsModalContent,
   renderProjectSwitcher,
   renderQuickUploadView,
   renderVaultContent,
 } from './modules/account-drawer.js'
+import { renderUnifiedBillingModal } from './modules/billing-modal.js'
 import { renderInteractiveCard } from './modules/cards.js'
 import { renderQuotaBanner, renderQuotaDrawerSection } from './modules/quota.js'
 import {
@@ -21,6 +21,8 @@ import {
   formatTime,
   formatYuanShort,
   getUsageSummary,
+  hasActiveMonthlyPass,
+  isPaygContainer,
   isProjectClosed,
   isProjectQuotaBlocked,
   isUploadLocked,
@@ -166,14 +168,18 @@ function renderQuotaSurfaces() {
     project: state.viewMode === 'workroom' ? activeProj : null,
     usageSummary: state.viewMode === 'workroom' ? usageSummary : null,
     definition: state.definition,
-    onOpenUsageDetails: openStudioProgressDrawer,
-    onOpenCredits: openCreditsModal,
+    billing: state.billing,
+    onOpenUsageDetails: () => openStudioProgressDrawer('project'),
+    onOpenCredits: (tab) => openCreditsModal(tab || 'wallet'),
   })
   renderQuotaDrawerSection(el('studio-quota-section'), {
     project: activeProj,
     usageSummary,
     definition: state.definition,
-    onOpenCredits: openCreditsModal,
+    onOpenCredits: (tab) => {
+      closeAllDrawers()
+      openCreditsModal(tab || 'wallet')
+    },
   })
 }
 
@@ -188,15 +194,21 @@ function updateComposerLockAndDisabled() {
   const closed = inWorkroom && isProjectClosed(proj)
   const quotaBlocked = inWorkroom && isProjectQuotaBlocked(proj)
   const composerDisabled = purged || closed || quotaBlocked
-  const locked = inWelcome || isUploadLocked(proj)
+  const immediateUploadWelcome = isPaygContainer(state.definition) || hasActiveMonthlyPass(state.billing)
+  const locked = inWelcome ? !immediateUploadWelcome : isUploadLocked(proj)
 
   el('btn-composer-lock')?.classList.toggle('hidden', !locked || composerDisabled)
   el('lbl-composer-attach')?.classList.toggle('hidden', locked || composerDisabled)
 
   if (el('chat-input')) {
     el('chat-input').disabled = composerDisabled
+    const qs = getUsageSummary(proj)?.quotaStatus
     el('chat-input').placeholder = quotaBlocked
-      ? '本项目当前额度已暂停，暂无法发送新消息（历史与成稿下载不受影响）'
+      ? qs === 'blocked_member_limit'
+        ? '本月个人限额已达上限，暂无法发送新消息（历史与成稿下载不受影响）'
+        : qs === 'blocked_insufficient_credits'
+          ? '当前账户余额不足，请充值或开通月卡后继续（历史与成稿下载不受影响）'
+          : '本项目当前额度已暂停，暂无法发送新消息（历史与成稿下载不受影响）'
       : '输入消息或补充要求…'
   }
   if (el('btn-chat-send')) el('btn-chat-send').disabled = composerDisabled
@@ -389,9 +401,21 @@ function applyBranding(def) {
   }
 
   const zeroCost = isZeroCostContainer(def)
+  const paygMode = isPaygContainer(def)
   const roleEl = document.querySelector('.consultant-role')
-  if (roleEl && zeroCost) {
-    roleEl.textContent = '先聊需求 · 确认方案 · 上传文件直接开工（内测期 ¥0）'
+  if (roleEl) {
+    if (paygMode) {
+      roleEl.textContent = '直接沟通或上传材料 · 按实际算力透明计费（支持月卡与企业统一账户）'
+    } else if (zeroCost) {
+      roleEl.textContent = '先聊需求 · 确认方案 · 上传文件直接开工（内测期 ¥0）'
+    }
+  }
+  if (welcomeCopyEl && paygMode) {
+    const starterYuan = Number(def?.pricingPolicy?.starterGrantCredits || 0) / (def?.pricingPolicy?.creditsPerYuan || 100)
+    welcomeCopyEl.textContent =
+      starterYuan > 0
+        ? `不用先填复杂表格，也无需预付大额费用。直接打字、语音或上传项目材料，系统按实际算力透明计费（新用户立赠 ¥${Number.isInteger(starterYuan) ? starterYuan : starterYuan.toFixed(2)} 体验金）。`
+        : '不用先填复杂表格，也无需预付大额费用。直接打字、语音或上传项目材料，系统按实际算力透明计费，也可随时开通月卡或企业统一账户。'
   }
   const lockBtn = el('btn-composer-lock')
   if (lockBtn) {
@@ -404,7 +428,7 @@ function applyBranding(def) {
     }
     lockBtn.title = zeroCost ? '确认方案后即可上传文件' : '付款后即可上传文件'
   }
-  if (zeroCost) {
+  if (zeroCost || paygMode) {
     const firstChip = document.querySelector('#starter-chips .starter-chip')
     if (firstChip && firstChip.textContent?.includes('报价')) {
       firstChip.textContent = '我想做一份投标技术方案，先理一下核心要求和目录'
@@ -423,12 +447,26 @@ function renderTopbarAccountPill() {
     lbl.textContent = '登录 / 账户'
     return
   }
+  const activeAcc = state.billing?.activeAccount
+  const cpy = state.billing?.creditsPerYuan || state.credits?.account?.creditsPerYuan || 100
+  if (activeAcc) {
+    const sub = activeAcc.activeSubscription
+    const hasPass = Boolean(sub && Number(sub.monthlyTokensRemaining || 0) > 0)
+    const yuan = formatYuanShort(activeAcc.balanceCredits, cpy)
+    if (activeAcc.type === 'organization') {
+      const shortOrg = activeAcc.name.length > 6 ? `${activeAcc.name.slice(0, 6)}…` : activeAcc.name
+      lbl.textContent = hasPass ? `企业·${shortOrg} · 月卡` : `企业·${shortOrg} · ${yuan}`
+      return
+    }
+    const baseName = state.me.isGuest ? '访客' : state.me.name || '账户'
+    lbl.textContent = hasPass ? `${baseName} · 月卡` : `${baseName} · ${yuan}`
+    return
+  }
   if (isZeroCostContainer(state.definition)) {
     lbl.textContent = state.me.isGuest ? '访客账户' : state.me.name || '我的账户'
     return
   }
   if (state.credits?.account) {
-    const cpy = state.credits.account.creditsPerYuan || 100
     const yuan = formatYuanShort(state.credits.account.balanceCredits, cpy)
     lbl.textContent = state.me.isGuest ? `访客 · ${yuan}` : `${state.me.name || '账户'} · ${yuan}`
     return
@@ -500,6 +538,7 @@ function refreshAccountAndProjectDrawers() {
     me: state.me,
     projects: state.projects,
     credits: state.credits,
+    billing: state.billing,
     onBindRegister: async (payload) => {
       await api.registerLocalAccount(payload)
       showToast('账号绑定成功，您的历史记录与文件已保留')
@@ -540,6 +579,9 @@ function refreshAccountAndProjectDrawers() {
       state.events = []
       state.projects = []
       state.credits = null
+      state.billing = null
+      state.orgUsage = null
+      state.selectedOrgId = null
       state.vaultProfiles = []
       state.vaultItems = []
       state.sharedSpaces = { studioFiles: [], customerFiles: [] }
@@ -552,9 +594,9 @@ function refreshAccountAndProjectDrawers() {
         startFreshConsultationView()
       }
     },
-    onOpenCredits: () => {
+    onOpenCredits: (tab) => {
       closeAllDrawers()
-      openCreditsModal()
+      openCreditsModal(tab || 'wallet')
     },
   })
 
@@ -654,6 +696,9 @@ async function refreshSessionData() {
   state.me = await api.getMe()
   if (!state.me.authenticated) {
     state.credits = null
+    state.billing = null
+    state.orgUsage = null
+    state.selectedOrgId = null
     state.projects = []
     state.vaultProfiles = []
     state.vaultItems = []
@@ -662,16 +707,19 @@ async function refreshSessionData() {
     renderTopbarAccountPill()
     renderStorefrontNavCta()
     refreshAccountAndProjectDrawers()
+    updateComposerLockAndDisabled()
     return
   }
 
-  const [creditsRes, projectsRes, vaultRes, spacesRes] = await Promise.all([
+  const [creditsRes, billingRes, projectsRes, vaultRes, spacesRes] = await Promise.all([
     api.getCredits(),
+    api.getBillingSummary().catch(() => null),
     api.listProjects(),
     api.listVaultProfiles(),
     api.getSharedSpaces().catch(() => ({ studioFiles: [], customerFiles: [] })),
   ])
   state.credits = creditsRes
+  state.billing = billingRes
   state.projects = projectsRes.projects || []
   state.vaultProfiles = vaultRes.profiles || []
   state.sharedSpaces = {
@@ -695,6 +743,7 @@ async function refreshSessionData() {
   renderStorefrontNavCta()
   refreshAccountAndProjectDrawers()
   updateOpenCanvasButton()
+  updateComposerLockAndDisabled()
 }
 
 async function ensureGuestAuthenticated() {
@@ -855,8 +904,35 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
 
 async function refreshCreditsAndSync() {
   if (!state.me?.authenticated) return
-  state.credits = await api.getCredits()
+  const [creditsRes, billingRes] = await Promise.all([
+    api.getCredits(),
+    api.getBillingSummary().catch(() => null),
+  ])
+  state.credits = creditsRes
+  state.billing = billingRes
+  const orgs = (billingRes?.accounts || []).filter((a) => a.type === 'organization')
+  if (orgs.length > 0) {
+    if (!state.selectedOrgId || !orgs.some((o) => o.id === state.selectedOrgId)) {
+      state.selectedOrgId =
+        billingRes?.activeAccount?.type === 'organization'
+          ? billingRes.activeAccount.id
+          : orgs[0].id
+    }
+    if (state.billingModalTab === 'team' || !el('credits-modal')?.classList.contains('hidden')) {
+      try {
+        state.orgUsage = await api.getOrganizationUsage(state.selectedOrgId)
+      } catch {
+        state.orgUsage = null
+      }
+    }
+  } else {
+    state.selectedOrgId = null
+    state.orgUsage = null
+  }
   renderTopbarAccountPill()
+  refreshAccountAndProjectDrawers()
+  renderQuotaSurfaces()
+  updateComposerLockAndDisabled()
   if (!el('credits-modal')?.classList.contains('hidden')) {
     renderCreditsModal()
   }
@@ -1527,24 +1603,163 @@ async function handlePurgeActiveProject() {
   }
 }
 
-// ---- Credits Modal & Returning Epay Order Check ----------------------------------------------------------
+// ---- Unified Billing Modal & Returning Epay Order Check --------------------------------------------------
+
+// Always land at the top of the modal body so the Payer Bar, Monthly Pass Hero and
+// Org Pool Summary are never clipped above the fold after a tab switch or re-open.
+function resetCreditsModalScroll() {
+  const body = el('credits-modal-body')
+  const card = el('credits-modal')?.querySelector('.studio-modal-card')
+  if (body) body.scrollTop = 0
+  if (card) card.scrollTop = 0
+}
 
 function renderCreditsModal() {
-  renderCreditsModalContent({
+  renderUnifiedBillingModal({
+    tabsEl: el('credits-modal-tabs'),
+    bodyEl: el('credits-modal-body'),
+    activeTab: state.billingModalTab,
+    billing: state.billing,
     credits: state.credits,
     definition: state.definition,
-    balanceCardsEl: el('credits-balance-cards'),
-    feeScheduleEl: el('credits-fee-schedule'),
-    epaySectionEl: el('credits-epay-section'),
-    devTopupSectionEl: el('credits-dev-topup-section'),
-    ledgerListEl: el('credits-ledger-list'),
+    selectedOrgId: state.selectedOrgId,
+    orgUsage: state.orgUsage,
+    onSelectTab: async (nextTab) => {
+      const tabChanged = state.billingModalTab !== nextTab
+      state.billingModalTab = nextTab
+      renderCreditsModal()
+      resetCreditsModalScroll()
+      if (nextTab === 'team' && state.selectedOrgId) {
+        try {
+          state.orgUsage = await api.getOrganizationUsage(state.selectedOrgId)
+          renderCreditsModal()
+          if (tabChanged) resetCreditsModalScroll()
+        } catch {
+          // ignore
+        }
+      }
+    },
+    onSwitchContext: async (billingAccountId) => {
+      try {
+        await api.switchBillingContext(billingAccountId)
+        await refreshCreditsAndSync()
+        showToast('已切换当前付费账户，新建项目将自动使用该账户结算')
+      } catch (err) {
+        showToast(err.message || '切换账户失败', 'warn')
+      }
+    },
+    onSubscribePlan: async ({ planId, billingAccountId, simulated }) => {
+      try {
+        const res = await api.subscribeMonthlyPlan({ planId, billingAccountId, simulated })
+        await refreshCreditsAndSync()
+        await refreshActiveProjectMeta({ syncEvents: true })
+        const unblockedCount = Array.isArray(res.unblockedProjects)
+          ? res.unblockedProjects.filter((u) => u.unblocked).length
+          : 0
+        showToast(
+          unblockedCount > 0
+            ? `月卡已开通生效，并已自动恢复 ${unblockedCount} 个暂停项目`
+            : '月卡已开通生效，算力池优先抵扣且免单次基础费',
+        )
+      } catch (err) {
+        showToast(err.message || '开通月卡失败', 'warn')
+      }
+    },
+    onQuickTopUp: async ({ amountCredits, billingAccountId, isOrg }) => {
+      try {
+        if (isOrg && billingAccountId) {
+          await api.topUpOrganization(billingAccountId, { amountCredits, simulated: true })
+        } else {
+          await api.simulatedWalletTopUp({ amountCredits, billingAccountId })
+        }
+        await refreshCreditsAndSync()
+        await refreshActiveProjectMeta({ syncEvents: true })
+        showToast(`充值成功（+${formatYuanShort(amountCredits)}），余额已入账`)
+      } catch (err) {
+        showToast(err.message || '充值失败', 'warn')
+      }
+    },
+    onEpayTopUp: async ({ amountYuan, paymentType }) => {
+      const res = await api.createTopUpOrder({ amountYuan, paymentType })
+      if (!api.isSafeRedirectUrl(res.checkoutUrl)) {
+        throw new Error('支付网关返回了无效的跳转地址')
+      }
+      window.location.assign(res.checkoutUrl)
+    },
+    onCreateOrg: async ({ name, switchContext }) => {
+      const res = await api.createBillingOrganization({ name, switchContext })
+      state.selectedOrgId = res.organization.id
+      await refreshCreditsAndSync()
+      state.orgUsage = await api.getOrganizationUsage(res.organization.id).catch(() => null)
+      renderCreditsModal()
+      showToast(`企业统一付费账户「${res.organization.name}」已创建并设为当前付费账户`)
+    },
+    onSelectOrg: async (orgId) => {
+      state.selectedOrgId = orgId
+      state.orgUsage = await api.getOrganizationUsage(orgId).catch(() => null)
+      renderCreditsModal()
+    },
+    onAddMember: async (orgId, payload) => {
+      await api.addOrganizationMember(orgId, payload)
+      await refreshCreditsAndSync()
+      state.orgUsage = await api.getOrganizationUsage(orgId).catch(() => null)
+      renderCreditsModal()
+      showToast(`已添加团队成员 ${payload.displayName || payload.subject}`)
+    },
+    onUpdateMemberLimit: async (orgId, memberSubject, monthlyTokenLimit) => {
+      try {
+        const res = await api.updateOrganizationMember(orgId, memberSubject, { monthlyTokenLimit })
+        state.orgUsage = await api.getOrganizationUsage(orgId).catch(() => null)
+        await refreshActiveProjectMeta({ syncEvents: true })
+        renderCreditsModal()
+        const restored = Array.isArray(res.unblockedProjects) ? res.unblockedProjects.length : 0
+        showToast(
+          monthlyTokenLimit === null
+            ? restored > 0
+              ? `已切换为全员共用池，并自动恢复 ${restored} 个项目`
+              : '已切换为全员共用池'
+            : restored > 0
+              ? `月度限额已更新，并自动恢复 ${restored} 个项目`
+              : '成员月度限额已保存',
+        )
+      } catch (err) {
+        showToast(err.message || '更新限额失败', 'warn')
+      }
+    },
+    onTopUpOrg: async (orgId, amountCredits) => {
+      try {
+        await api.topUpOrganization(orgId, { amountCredits, simulated: true })
+        await refreshCreditsAndSync()
+        state.orgUsage = await api.getOrganizationUsage(orgId).catch(() => null)
+        await refreshActiveProjectMeta({ syncEvents: true })
+        renderCreditsModal()
+        showToast(`企业统一钱包充值成功（+${formatYuanShort(amountCredits)}）`)
+      } catch (err) {
+        showToast(err.message || '企业充值失败', 'warn')
+      }
+    },
   })
 }
 
-function openCreditsModal() {
+async function openCreditsModal(initialTab = 'wallet') {
+  state.billingModalTab =
+    initialTab === 'team' || initialTab === 'pricing' ? initialTab : 'wallet'
   el('credits-modal')?.classList.remove('hidden')
-  if (state.credits) renderCreditsModal()
-  void refreshCreditsAndSync().then(renderCreditsModal)
+  resetCreditsModalScroll()
+  if (!state.me?.authenticated && state.me?.authMode !== 'oidc') {
+    try {
+      await ensureGuestAuthenticated()
+    } catch {
+      // fall through
+    }
+  }
+  renderCreditsModal()
+  resetCreditsModalScroll()
+  await refreshCreditsAndSync()
+  renderCreditsModal()
+  // Content height grows once live billing arrives; pin to top again after layout settles.
+  resetCreditsModalScroll()
+  requestAnimationFrame(resetCreditsModalScroll)
 }
 
 async function checkReturningTopupOrder() {
@@ -1829,54 +2044,13 @@ function bindListeners() {
     }
   })
 
-  // Credits modal listeners
+  // Credits modal close listener
   el('btn-credits-close')?.addEventListener('click', () => {
     el('credits-modal')?.classList.add('hidden')
   })
-
-  el('epay-topup-form')?.addEventListener('submit', async (e) => {
-    e.preventDefault()
-    const errEl = el('epay-error')
-    const btn = el('btn-epay-submit')
-    errEl?.classList.add('hidden')
-    btn.disabled = true
-    try {
-      const amountYuan = Number(el('epay-amount-yuan')?.value)
-      const paymentType = el('epay-payment-type')?.value || 'wxpay'
-      const res = await api.createTopUpOrder({ amountYuan, paymentType })
-      if (!api.isSafeRedirectUrl(res.checkoutUrl)) {
-        throw new Error('支付网关返回了无效的跳转地址')
-      }
-      window.location.assign(res.checkoutUrl)
-    } catch (err) {
-      if (errEl) {
-        errEl.textContent = err.message
-        errEl.classList.remove('hidden')
-      }
-      btn.disabled = false
-    }
-  })
-
-  el('dev-topup-form')?.addEventListener('submit', async (e) => {
-    e.preventDefault()
-    const errEl = el('dev-topup-error')
-    const btn = el('btn-dev-topup')
-    errEl?.classList.add('hidden')
-    btn.disabled = true
-    try {
-      const amountCredits = Number(el('dev-topup-amount')?.value)
-      await api.devSelfTopUp({ amountCredits })
-      await refreshCreditsAndSync()
-      renderCreditsModal()
-      await refreshActiveProjectMeta({ syncEvents: true })
-      showToast('积分充值成功')
-    } catch (err) {
-      if (errEl) {
-        errEl.textContent = err.message
-        errEl.classList.remove('hidden')
-      }
-    } finally {
-      btn.disabled = false
+  el('credits-modal')?.addEventListener('click', (e) => {
+    if (e.target === el('credits-modal')) {
+      el('credits-modal')?.classList.add('hidden')
     }
   })
 }
@@ -1952,6 +2126,7 @@ async function init() {
   window.__closeCanvas = () => workspaceCanvas?.close()
   window.__openStudioDrawer = (tab) => openStudioProgressDrawer(tab)
   window.__refreshSharedSpaces = () => refreshSharedSpaces()
+  window.__openBillingModal = (tab) => openCreditsModal(tab || 'wallet')
 
   window.addEventListener('hashchange', () => {
     if (window.location.hash === '#workroom' && state.layer !== 'workroom') {

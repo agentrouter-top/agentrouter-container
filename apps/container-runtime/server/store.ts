@@ -27,6 +27,13 @@ import {
   computeBillableTokens,
   evaluateUsageQuotaState,
   isProjectQuotaBlocked,
+  type BillingAccountMember,
+  type BillingAccountSummary,
+  type BillingAccountType,
+  type BillingMemberRole,
+  type BillingMemberStatus,
+  type BillingMode,
+  type BillingSubscription,
   type BridgeProjectSpacesResponse,
   type CardResponseAction,
   type ContainerDefinition,
@@ -38,6 +45,8 @@ import {
   type EventLane,
   type EventPayload,
   type InteractiveCard,
+  type MonthlyPlanDefinition,
+  type OrganizationUsageBreakdown,
   type PaymentStatus,
   type Project,
   type ProjectEvent,
@@ -77,6 +86,88 @@ const LoginLocalAccountSchema = z.object({
   username: z.string().trim().min(1).max(64),
   password: z.string().min(1).max(128),
 })
+
+const CreateOrganizationInputSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  switchContext: z.boolean().default(true),
+})
+
+const SwitchBillingContextInputSchema = z.object({
+  billingAccountId: z.string().trim().min(1).max(128),
+})
+
+const AddOrganizationMemberInputSchema = z.object({
+  subject: z.string().trim().min(1).max(128),
+  displayName: z.string().trim().min(1).max(128).optional(),
+  role: z.enum(['admin', 'member']).default('member'),
+  monthlyTokenLimit: z.number().int().nonnegative().nullable().optional(),
+})
+
+const UpdateOrganizationMemberInputSchema = z.object({
+  displayName: z.string().trim().min(1).max(128).nullable().optional(),
+  role: z.enum(['admin', 'member']).optional(),
+  monthlyTokenLimit: z.number().int().nonnegative().nullable().optional(),
+  status: z.enum(['active', 'disabled']).optional(),
+})
+
+const SubscribeMonthlyPlanInputSchema = z.object({
+  planId: z.string().trim().min(1).max(64),
+  billingAccountId: z.string().trim().min(1).max(128).optional(),
+  simulated: z.boolean().default(false),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
+})
+
+const TopUpOrganizationInputSchema = z.object({
+  amountCredits: z.number().int().positive(),
+  reason: z.string().trim().min(1).max(400).optional(),
+  simulated: z.boolean().optional(),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
+})
+
+function currentBillingPeriodKey(now: Date = new Date()): string {
+  const y = now.getUTCFullYear()
+  const m = String(now.getUTCMonth() + 1).padStart(2, '0')
+  return `${y}-${m}`
+}
+
+function personalBillingAccountIdFor(subject: string): string {
+  return `bac_p_${createHash('sha256').update(subject).digest('hex').slice(0, 16)}`
+}
+
+interface BillingAccountRow {
+  id: string
+  type: BillingAccountType
+  name: string
+  ownerSubject: string
+  walletSubject: string
+  createdAt: string
+  updatedAt: string
+}
+
+interface ProjectBillingOverlay {
+  billingMode?: BillingMode
+  payerType?: BillingAccountType
+  payerAccountId?: string | null
+  payerName?: string | null
+  monthlyPassTokensTotal?: number | null
+  monthlyPassTokensUsed?: number
+  monthlyPassPlanLabel?: string | null
+  memberMonthlyTokenLimit?: number | null
+  memberMonthlyTokensUsed?: number
+  availableBalanceCredits?: number
+}
+
+interface ResolvedProjectBillingContext {
+  account: BillingAccountRow
+  walletSubject: string
+  subscription: BillingSubscription | null
+  matchedPlan: MonthlyPlanDefinition | null
+  memberRole: BillingMemberRole
+  memberStatus: BillingMemberStatus
+  memberMonthlyTokenLimit: number | null
+  memberMonthlyTokensUsed: number
+  periodKey: string
+}
 
 const AI_TRIGGERING_CARD_ACTIONS = new Set<CardResponseAction>([
   'approve',
@@ -200,16 +291,19 @@ export class ContainerStore {
   readonly pool: Pool
   readonly storage: SandboxStorage
   readonly container: ContainerDefinition
+  readonly autoGrantStarterCredits: boolean
   readonly eventsBus = new EventEmitter()
 
   constructor(options: {
     pool: Pool
     storage: SandboxStorage
     container: ContainerDefinition
+    autoGrantStarterCredits?: boolean
   }) {
     this.pool = options.pool
     this.storage = options.storage
     this.container = options.container
+    this.autoGrantStarterCredits = Boolean(options.autoGrantStarterCredits)
     this.eventsBus.setMaxListeners(200)
   }
 
@@ -248,11 +342,184 @@ export class ContainerStore {
     return policy?.enabled ? policy : null
   }
 
+  private getBillingMode(): BillingMode {
+    return this.container.pricingPolicy?.billingMode ?? 'outcome_hybrid'
+  }
+
+  private getMonthlyPlans(): MonthlyPlanDefinition[] {
+    return this.container.pricingPolicy?.monthlyPlans ?? []
+  }
+
+  private findMonthlyPlan(planId: string): MonthlyPlanDefinition | null {
+    return this.getMonthlyPlans().find((p) => p.id === planId) ?? null
+  }
+
   private mapProjectRow(
     row: Record<string, unknown>,
     availableBalanceCredits?: number,
+    overlay?: ProjectBillingOverlay,
   ): Project {
-    return mapProject(row, this.getUsageQuotaPolicy(), availableBalanceCredits)
+    return mapProject(row, this.getUsageQuotaPolicy(), {
+      billingMode: this.getBillingMode(),
+      ...(overlay ?? {}),
+      ...(availableBalanceCredits !== undefined ? { availableBalanceCredits } : {}),
+    })
+  }
+
+  private async enrichProjectRows(
+    rows: Record<string, unknown>[],
+    queryable: Pool | PoolClient = this.pool,
+    balanceOverrides?: Map<string, number>,
+  ): Promise<Project[]> {
+    if (rows.length === 0) return []
+    const policy = this.getUsageQuotaPolicy()
+    const billingMode = this.getBillingMode()
+    const periodKey = currentBillingPeriodKey()
+
+    const accountIds = new Set<string>()
+    const legacySubjects = new Set<string>()
+    for (const r of rows) {
+      if (r.billing_account_id) accountIds.add(String(r.billing_account_id))
+      else legacySubjects.add(String(r.subject))
+    }
+
+    const accountsById = new Map<string, BillingAccountRow>()
+    const personalBySubject = new Map<string, BillingAccountRow>()
+
+    if (accountIds.size > 0) {
+      const accRes = await queryable.query(
+        `SELECT * FROM billing_accounts WHERE id = ANY($1::text[])`,
+        [[...accountIds]],
+      )
+      for (const row of accRes.rows) {
+        const mapped = mapBillingAccountRow(row)
+        accountsById.set(mapped.id, mapped)
+      }
+    }
+    if (legacySubjects.size > 0) {
+      const legRes = await queryable.query(
+        `SELECT * FROM billing_accounts WHERE type = 'personal' AND wallet_subject = ANY($1::text[])`,
+        [[...legacySubjects]],
+      )
+      for (const row of legRes.rows) {
+        const mapped = mapBillingAccountRow(row)
+        accountsById.set(mapped.id, mapped)
+        personalBySubject.set(mapped.walletSubject, mapped)
+      }
+    }
+
+    const allAccountIds = [...accountsById.keys()]
+    const activeSubsByAccount = new Map<string, BillingSubscription>()
+    if (allAccountIds.length > 0) {
+      const subRes = await queryable.query(
+        `SELECT DISTINCT ON (billing_account_id) *
+         FROM billing_subscriptions
+         WHERE billing_account_id = ANY($1::text[])
+           AND status = 'active'
+           AND period_end > NOW()
+         ORDER BY billing_account_id, period_end DESC`,
+        [allAccountIds],
+      )
+      for (const row of subRes.rows) {
+        const sub = mapBillingSubscription(row)
+        activeSubsByAccount.set(sub.billingAccountId, sub)
+      }
+    }
+
+    const orgAccountIds = [...accountsById.values()]
+      .filter((a) => a.type === 'organization')
+      .map((a) => a.id)
+
+    const memberLimits = new Map<string, number | null>()
+    const memberUsage = new Map<string, number>()
+
+    if (orgAccountIds.length > 0) {
+      const memRes = await queryable.query(
+        `SELECT billing_account_id, subject, monthly_token_limit
+         FROM billing_account_members
+         WHERE billing_account_id = ANY($1::text[])`,
+        [orgAccountIds],
+      )
+      for (const row of memRes.rows) {
+        const key = `${String(row.billing_account_id)}::${String(row.subject)}`
+        memberLimits.set(
+          key,
+          row.monthly_token_limit !== null && row.monthly_token_limit !== undefined
+            ? Number(row.monthly_token_limit)
+            : null,
+        )
+      }
+
+      const useRes = await queryable.query(
+        `SELECT billing_account_id, subject, billable_tokens
+         FROM billing_member_period_usage
+         WHERE billing_account_id = ANY($1::text[]) AND period_key = $2`,
+        [orgAccountIds, periodKey],
+      )
+      for (const row of useRes.rows) {
+        const key = `${String(row.billing_account_id)}::${String(row.subject)}`
+        memberUsage.set(key, Number(row.billable_tokens ?? 0))
+      }
+    }
+
+    const walletBalances = new Map<string, number>()
+    if (policy?.overageMode === 'metered_overage') {
+      const walletSubjects = new Set<string>()
+      for (const r of rows) {
+        const acc = r.billing_account_id
+          ? accountsById.get(String(r.billing_account_id))
+          : personalBySubject.get(String(r.subject))
+        walletSubjects.add(acc?.walletSubject ?? String(r.subject))
+      }
+      if (walletSubjects.size > 0) {
+        const balRes = await queryable.query(
+          `SELECT subject, balance_credits FROM credit_accounts WHERE subject = ANY($1::text[])`,
+          [[...walletSubjects]],
+        )
+        for (const row of balRes.rows) {
+          walletBalances.set(String(row.subject), Number(row.balance_credits ?? 0))
+        }
+      }
+    }
+
+    return rows.map((row) => {
+      const subject = String(row.subject)
+      const acc = row.billing_account_id
+        ? accountsById.get(String(row.billing_account_id))
+        : personalBySubject.get(subject)
+      const sub = acc ? activeSubsByAccount.get(acc.id) ?? null : null
+      const walletSubject = acc?.walletSubject ?? subject
+      const memberKey = acc && acc.type === 'organization' ? `${acc.id}::${subject}` : null
+      const overlay: ProjectBillingOverlay = {
+        billingMode,
+        payerType: acc?.type ?? 'personal',
+        payerAccountId: acc?.id ?? (row.billing_account_id ? String(row.billing_account_id) : null),
+        payerName: acc?.name ?? null,
+        monthlyPassTokensTotal: sub ? sub.monthlyTokensTotal : null,
+        monthlyPassTokensUsed: sub ? sub.monthlyTokensUsed : 0,
+        monthlyPassPlanLabel: sub ? sub.planLabel : null,
+        ...(memberKey !== null
+          ? {
+              memberMonthlyTokenLimit: memberLimits.has(memberKey)
+                ? (memberLimits.get(memberKey) ?? null)
+                : null,
+              memberMonthlyTokensUsed: memberUsage.get(memberKey) ?? 0,
+            }
+          : {}),
+      }
+
+      const overrideBalance = balanceOverrides?.get(String(row.id))
+      const liveBalance =
+        overrideBalance !== undefined
+          ? overrideBalance
+          : policy?.overageMode === 'metered_overage' &&
+              (policy.includedTokensPerProject === 0 ||
+                row.quota_status === 'blocked_insufficient_credits')
+            ? (walletBalances.get(walletSubject) ?? 0)
+            : undefined
+
+      return this.mapProjectRow(row, liveBalance, overlay)
+    })
   }
 
   // ---- Local Account Auth --------------------------------------------------------------------------------
@@ -355,13 +622,17 @@ export class ContainerStore {
     return mapCreditAccount(rows[0]!)
   }
 
-  async getCreditStatus(subject: string): Promise<CreditStatusResult> {
-    await this.pool.query(
-      `INSERT INTO credit_accounts (subject, balance_credits, held_credits, currency, credits_per_yuan, updated_at)
-       VALUES ($1, 0, 0, 'CNY', 100, NOW())
-       ON CONFLICT (subject) DO NOTHING`,
-      [subject],
-    )
+  async getCreditStatus(subject: string, displayName?: string | null): Promise<CreditStatusResult> {
+    if (this.autoGrantStarterCredits) {
+      await this.ensurePersonalBillingAccount(subject, displayName)
+    } else {
+      await this.pool.query(
+        `INSERT INTO credit_accounts (subject, balance_credits, held_credits, currency, credits_per_yuan, updated_at)
+         VALUES ($1, 0, 0, 'CNY', 100, NOW())
+         ON CONFLICT (subject) DO NOTHING`,
+        [subject],
+      )
+    }
     const accRes = await this.pool.query(`SELECT * FROM credit_accounts WHERE subject = $1`, [subject])
     const holdsRes = await this.pool.query(
       `SELECT * FROM credit_holds WHERE subject = $1 ORDER BY created_at DESC`,
@@ -672,10 +943,11 @@ export class ContainerStore {
     client: PoolClient,
     input: {
       subject: string
-      projectId: string
+      projectId?: string | null
       amountCredits: number
       reason: string
       idempotencyKey: string
+      ledgerType?: 'charge' | 'subscription'
       metadata?: Record<string, unknown>
     },
   ): Promise<{ account: CreditAccount; entry: CreditLedgerEntry; deduplicated: boolean }> {
@@ -711,19 +983,21 @@ export class ContainerStore {
     const updatedAcc = mapCreditAccount(updatedAccRes.rows[0]!)
 
     const entryId = `led_${randomUUID().slice(0, 12)}`
+    const ledgerType = input.ledgerType ?? 'charge'
     const entryRes = await client.query(
       `INSERT INTO credit_ledger (
          id, subject, type, amount_credits, balance_after, held_after,
          project_id, idempotency_key, reason, metadata, created_at
-       ) VALUES ($1, $2, 'charge', $3, $4, $5, $6, $7, $8, $9::jsonb, NOW())
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, NOW())
        RETURNING *`,
       [
         entryId,
         input.subject,
+        ledgerType,
         input.amountCredits,
         updatedAcc.balanceCredits,
         updatedAcc.heldCredits,
-        input.projectId,
+        input.projectId ?? null,
         input.idempotencyKey,
         input.reason,
         JSON.stringify(input.metadata ?? {}),
@@ -975,6 +1249,1024 @@ export class ContainerStore {
     }
   }
 
+  // ---- Unified Billing Accounts, Monthly Subscriptions & Enterprise Quotas -------------------------------
+
+  async ensurePersonalBillingAccount(
+    subject: string,
+    displayName?: string | null,
+  ): Promise<BillingAccountRow> {
+    return withTransaction(this.pool, (client) =>
+      this.ensurePersonalBillingAccountTx(client, subject, displayName, { grantStarter: true }),
+    )
+  }
+
+  private async ensurePersonalBillingAccountTx(
+    client: PoolClient,
+    subject: string,
+    displayName?: string | null,
+    options: { grantStarter?: boolean } = {},
+  ): Promise<BillingAccountRow> {
+    const personalId = personalBillingAccountIdFor(subject)
+    const accountName = displayName?.trim() ? `${displayName.trim()}（个人账户）` : '个人账户'
+    await client.query(
+      `INSERT INTO billing_accounts (id, type, name, owner_subject, wallet_subject, created_at, updated_at)
+       VALUES ($1, 'personal', $2, $3, $3, NOW(), NOW())
+       ON CONFLICT (wallet_subject) DO NOTHING`,
+      [personalId, accountName, subject],
+    )
+    const { rows } = await client.query(
+      `SELECT * FROM billing_accounts WHERE wallet_subject = $1`,
+      [subject],
+    )
+    const account = mapBillingAccountRow(rows[0]!)
+    await client.query(
+      `INSERT INTO billing_account_members (
+         billing_account_id, subject, display_name, role, monthly_token_limit, status, created_at, updated_at
+       ) VALUES ($1, $2, $3, 'owner', NULL, 'active', NOW(), NOW())
+       ON CONFLICT (billing_account_id, subject) DO NOTHING`,
+      [account.id, subject, displayName?.trim() || null],
+    )
+
+    if (options.grantStarter !== false && this.autoGrantStarterCredits) {
+      const starterGrant = this.container.pricingPolicy?.starterGrantCredits ?? 0
+      if (starterGrant > 0) {
+        await this.applyCreditDepositTx(
+          client,
+          subject,
+          'grant',
+          starterGrant,
+          '新用户体验赠金',
+          `starter-grant:${subject}`,
+          { billingAccountId: account.id, starterGrant: true },
+        )
+      }
+    }
+
+    return account
+  }
+
+  private async getActiveSubscriptionTx(
+    client: PoolClient | Pool,
+    billingAccountId: string,
+    forUpdate = false,
+  ): Promise<BillingSubscription | null> {
+    const sql = `SELECT * FROM billing_subscriptions
+       WHERE billing_account_id = $1
+         AND status = 'active'
+         AND period_end > NOW()
+       ORDER BY period_end DESC
+       LIMIT 1${forUpdate ? ' FOR UPDATE' : ''}`
+    const { rows } = await client.query(sql, [billingAccountId])
+    return rows[0] ? mapBillingSubscription(rows[0]) : null
+  }
+
+  private async resolveActiveBillingAccountTx(
+    client: PoolClient,
+    subject: string,
+    displayName?: string | null,
+    options: { grantStarter?: boolean } = {},
+  ): Promise<{
+    account: BillingAccountRow
+    memberRole: BillingMemberRole
+    memberStatus: BillingMemberStatus
+    memberMonthlyTokenLimit: number | null
+  }> {
+    const personal = await this.ensurePersonalBillingAccountTx(client, subject, displayName, options)
+    const ctxRes = await client.query(
+      `SELECT active_billing_account_id FROM user_billing_context WHERE subject = $1`,
+      [subject],
+    )
+    const activeId = ctxRes.rows[0]?.active_billing_account_id
+      ? String(ctxRes.rows[0].active_billing_account_id)
+      : null
+    if (activeId && activeId !== personal.id) {
+      const accRes = await client.query(
+        `SELECT a.*, m.role AS member_role, m.status AS member_status, m.monthly_token_limit
+         FROM billing_accounts a
+         INNER JOIN billing_account_members m
+           ON m.billing_account_id = a.id AND m.subject = $2
+         WHERE a.id = $1 AND m.status = 'active'`,
+        [activeId, subject],
+      )
+      if (accRes.rows[0]) {
+        const row = accRes.rows[0]
+        return {
+          account: mapBillingAccountRow(row),
+          memberRole: row.member_role as BillingMemberRole,
+          memberStatus: row.member_status as BillingMemberStatus,
+          memberMonthlyTokenLimit:
+            row.monthly_token_limit !== null && row.monthly_token_limit !== undefined
+              ? Number(row.monthly_token_limit)
+              : null,
+        }
+      }
+    }
+    return {
+      account: personal,
+      memberRole: 'owner',
+      memberStatus: 'active',
+      memberMonthlyTokenLimit: null,
+    }
+  }
+
+  /**
+   * Resolve a project's billing account, optional locked active subscription, and organization member quota.
+   * Strict lock order: callers hold `projects FOR UPDATE` FIRST; this locks `billing_subscriptions` SECOND;
+   * callers then lock `credit_accounts` THIRD. Never calls `ensureCreditAccountTx` here!
+   */
+  private async resolveProjectBillingContextTx(
+    client: PoolClient,
+    projRow: Record<string, unknown>,
+    options: { lockSubscription?: boolean } = {},
+  ): Promise<ResolvedProjectBillingContext> {
+    const subject = String(projRow.subject)
+    const periodKey = currentBillingPeriodKey()
+
+    let account: BillingAccountRow
+    if (projRow.billing_account_id) {
+      const accRes = await client.query(`SELECT * FROM billing_accounts WHERE id = $1`, [
+        String(projRow.billing_account_id),
+      ])
+      if (accRes.rows[0]) {
+        account = mapBillingAccountRow(accRes.rows[0])
+      } else {
+        account = await this.ensurePersonalBillingAccountTx(client, subject, null, {
+          grantStarter: false,
+        })
+      }
+    } else {
+      account = await this.ensurePersonalBillingAccountTx(client, subject, null, {
+        grantStarter: false,
+      })
+    }
+
+    const subscription = await this.getActiveSubscriptionTx(
+      client,
+      account.id,
+      Boolean(options.lockSubscription),
+    )
+    const matchedPlan = subscription ? this.findMonthlyPlan(subscription.planId) : null
+
+    let memberRole: BillingMemberRole = 'owner'
+    let memberStatus: BillingMemberStatus = 'active'
+    let memberMonthlyTokenLimit: number | null = null
+    let memberMonthlyTokensUsed = 0
+
+    if (account.type === 'organization') {
+      const memRes = await client.query(
+        `SELECT role, status, monthly_token_limit
+         FROM billing_account_members
+         WHERE billing_account_id = $1 AND subject = $2`,
+        [account.id, subject],
+      )
+      if (memRes.rows[0]) {
+        memberRole = memRes.rows[0].role as BillingMemberRole
+        memberStatus = memRes.rows[0].status as BillingMemberStatus
+        memberMonthlyTokenLimit =
+          memRes.rows[0].monthly_token_limit !== null &&
+          memRes.rows[0].monthly_token_limit !== undefined
+            ? Number(memRes.rows[0].monthly_token_limit)
+            : null
+      }
+      const useRes = await client.query(
+        `SELECT billable_tokens
+         FROM billing_member_period_usage
+         WHERE billing_account_id = $1 AND subject = $2 AND period_key = $3`,
+        [account.id, subject, periodKey],
+      )
+      if (useRes.rows[0]) {
+        memberMonthlyTokensUsed = Number(useRes.rows[0].billable_tokens ?? 0)
+      }
+    }
+
+    return {
+      account,
+      walletSubject: account.walletSubject,
+      subscription,
+      matchedPlan,
+      memberRole,
+      memberStatus,
+      memberMonthlyTokenLimit,
+      memberMonthlyTokensUsed,
+      periodKey,
+    }
+  }
+
+  private buildBillingOverlayFromContext(
+    ctx: ResolvedProjectBillingContext,
+    overrides?: {
+      monthlyPassTokensUsed?: number
+      memberMonthlyTokensUsed?: number
+      availableBalanceCredits?: number
+    },
+  ): ProjectBillingOverlay {
+    return {
+      billingMode: this.getBillingMode(),
+      payerType: ctx.account.type,
+      payerAccountId: ctx.account.id,
+      payerName: ctx.account.name,
+      monthlyPassTokensTotal: ctx.subscription ? ctx.subscription.monthlyTokensTotal : null,
+      monthlyPassTokensUsed:
+        overrides?.monthlyPassTokensUsed ??
+        (ctx.subscription ? ctx.subscription.monthlyTokensUsed : 0),
+      monthlyPassPlanLabel: ctx.subscription ? ctx.subscription.planLabel : null,
+      ...(ctx.account.type === 'organization'
+        ? {
+            memberMonthlyTokenLimit: ctx.memberMonthlyTokenLimit,
+            memberMonthlyTokensUsed:
+              overrides?.memberMonthlyTokensUsed ?? ctx.memberMonthlyTokensUsed,
+          }
+        : {}),
+      ...(overrides?.availableBalanceCredits !== undefined
+        ? { availableBalanceCredits: overrides.availableBalanceCredits }
+        : {}),
+    }
+  }
+
+  private async buildBillingAccountSummary(
+    client: Pool | PoolClient,
+    account: BillingAccountRow,
+    viewerSubject: string,
+  ): Promise<BillingAccountSummary> {
+    const periodKey = currentBillingPeriodKey()
+    const walletRes = await client.query(
+      `SELECT balance_credits, held_credits FROM credit_accounts WHERE subject = $1`,
+      [account.walletSubject],
+    )
+    const sub = await this.getActiveSubscriptionTx(client, account.id, false)
+    const countRes = await client.query(
+      `SELECT COUNT(*)::int AS cnt
+       FROM billing_account_members
+       WHERE billing_account_id = $1 AND status = 'active'`,
+      [account.id],
+    )
+    const memRes = await client.query(
+      `SELECT role, monthly_token_limit
+       FROM billing_account_members
+       WHERE billing_account_id = $1 AND subject = $2`,
+      [account.id, viewerSubject],
+    )
+    const useRes = await client.query(
+      `SELECT billable_tokens
+       FROM billing_member_period_usage
+       WHERE billing_account_id = $1 AND subject = $2 AND period_key = $3`,
+      [account.id, viewerSubject, periodKey],
+    )
+
+    return {
+      id: account.id,
+      type: account.type,
+      name: account.name,
+      ownerSubject: account.ownerSubject,
+      walletSubject: account.walletSubject,
+      role: (memRes.rows[0]?.role as BillingMemberRole | undefined) ?? 'owner',
+      balanceCredits: walletRes.rows[0] ? Number(walletRes.rows[0].balance_credits ?? 0) : 0,
+      heldCredits: walletRes.rows[0] ? Number(walletRes.rows[0].held_credits ?? 0) : 0,
+      activeSubscription: sub,
+      memberCount: Number(countRes.rows[0]?.cnt ?? 1),
+      memberMonthlyTokenLimit:
+        memRes.rows[0]?.monthly_token_limit !== null &&
+        memRes.rows[0]?.monthly_token_limit !== undefined
+          ? Number(memRes.rows[0].monthly_token_limit)
+          : null,
+      memberMonthlyTokensUsed: useRes.rows[0] ? Number(useRes.rows[0].billable_tokens ?? 0) : 0,
+      createdAt: account.createdAt,
+      updatedAt: account.updatedAt,
+    }
+  }
+
+  async getBillingSummary(
+    subject: string,
+    displayName?: string | null,
+  ): Promise<{
+    billingMode: BillingMode
+    allowOrganizationBilling: boolean
+    creditsPerYuan: 100
+    currency: 'CNY'
+    monthlyPlans: MonthlyPlanDefinition[]
+    usageQuotaPolicy: UsageQuotaPolicy | null
+    outcomeFees: ContainerDefinition['pricingPolicy'] extends infer P
+      ? P extends { outcomeFees?: infer O }
+        ? O | null
+        : null
+      : null
+    activeAccount: BillingAccountSummary
+    accounts: BillingAccountSummary[]
+    activeWallet: CreditAccount
+    activeLedger: CreditLedgerEntry[]
+  }> {
+    const activeCtx = await withTransaction(this.pool, (client) =>
+      this.resolveActiveBillingAccountTx(client, subject, displayName, { grantStarter: true }),
+    )
+
+    const { rows: acctRows } = await this.pool.query(
+      `SELECT a.*
+       FROM billing_accounts a
+       INNER JOIN billing_account_members m
+         ON m.billing_account_id = a.id AND m.subject = $1
+       WHERE m.status = 'active'
+       ORDER BY CASE WHEN a.type = 'personal' THEN 0 ELSE 1 END, a.created_at ASC`,
+      [subject],
+    )
+
+    const accounts: BillingAccountSummary[] = []
+    for (const r of acctRows) {
+      accounts.push(
+        await this.buildBillingAccountSummary(this.pool, mapBillingAccountRow(r), subject),
+      )
+    }
+    const activeAccount =
+      accounts.find((a) => a.id === activeCtx.account.id) ??
+      (await this.buildBillingAccountSummary(this.pool, activeCtx.account, subject))
+
+    const activeWalletStatus = await this.getCreditStatusForWalletSubject(activeAccount.walletSubject)
+
+    return {
+      billingMode: this.getBillingMode(),
+      allowOrganizationBilling: this.container.pricingPolicy?.allowOrganizationBilling ?? true,
+      creditsPerYuan: 100,
+      currency: 'CNY',
+      monthlyPlans: this.getMonthlyPlans(),
+      usageQuotaPolicy: this.getUsageQuotaPolicy(),
+      outcomeFees: this.container.pricingPolicy?.outcomeFees ?? null,
+      activeAccount,
+      accounts,
+      activeWallet: activeWalletStatus.account,
+      activeLedger: activeWalletStatus.ledger,
+    }
+  }
+
+  private async getCreditStatusForWalletSubject(walletSubject: string): Promise<CreditStatusResult> {
+    await this.pool.query(
+      `INSERT INTO credit_accounts (subject, balance_credits, held_credits, currency, credits_per_yuan, updated_at)
+       VALUES ($1, 0, 0, 'CNY', 100, NOW())
+       ON CONFLICT (subject) DO NOTHING`,
+      [walletSubject],
+    )
+    const accRes = await this.pool.query(`SELECT * FROM credit_accounts WHERE subject = $1`, [
+      walletSubject,
+    ])
+    const holdsRes = await this.pool.query(
+      `SELECT * FROM credit_holds WHERE subject = $1 ORDER BY created_at DESC`,
+      [walletSubject],
+    )
+    const ledgerRes = await this.pool.query(
+      `SELECT * FROM credit_ledger WHERE subject = $1 ORDER BY created_at ASC`,
+      [walletSubject],
+    )
+    return {
+      account: mapCreditAccount(accRes.rows[0]!),
+      holds: holdsRes.rows.map(mapCreditHold),
+      ledger: ledgerRes.rows.map(mapCreditLedgerEntry),
+    }
+  }
+
+  async resolveTopUpWalletSubject(
+    callerSubject: string,
+    billingAccountId?: string | null,
+  ): Promise<string> {
+    if (!billingAccountId) return callerSubject
+    const { rows } = await this.pool.query(
+      `SELECT a.wallet_subject, a.type, m.role, m.status
+       FROM billing_accounts a
+       INNER JOIN billing_account_members m
+         ON m.billing_account_id = a.id AND m.subject = $2
+       WHERE a.id = $1`,
+      [billingAccountId, callerSubject],
+    )
+    const row = rows[0]
+    if (!row || row.status !== 'active') {
+      throw new HttpError(403, 'forbidden', 'Billing account not found or access denied')
+    }
+    if (row.type === 'organization' && row.role !== 'owner' && row.role !== 'admin') {
+      throw new HttpError(
+        403,
+        'org_admin_required',
+        'Only organization owner or admin can top up the unified organization wallet',
+      )
+    }
+    return String(row.wallet_subject)
+  }
+
+  async createOrganization(
+    subject: string,
+    displayName: string | null,
+    rawBody: unknown,
+  ): Promise<{ organization: BillingAccountSummary; activeAccountId: string }> {
+    if (this.container.pricingPolicy?.allowOrganizationBilling === false) {
+      throw new HttpError(
+        403,
+        'organization_billing_disabled',
+        'Organization billing is disabled for this container',
+      )
+    }
+    const body = CreateOrganizationInputSchema.parse(rawBody)
+
+    const orgRow = await withTransaction(this.pool, async (client) => {
+      await this.ensurePersonalBillingAccountTx(client, subject, displayName, { grantStarter: true })
+
+      const orgId = `org_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+      const walletSubject = `org:${orgId}`
+
+      const { rows } = await client.query(
+        `INSERT INTO billing_accounts (id, type, name, owner_subject, wallet_subject, created_at, updated_at)
+         VALUES ($1, 'organization', $2, $3, $4, NOW(), NOW())
+         RETURNING *`,
+        [orgId, body.name, subject, walletSubject],
+      )
+      await this.ensureCreditAccountTx(client, walletSubject)
+      await client.query(
+        `INSERT INTO billing_account_members (
+           billing_account_id, subject, display_name, role, monthly_token_limit, status, created_at, updated_at
+         ) VALUES ($1, $2, $3, 'owner', NULL, 'active', NOW(), NOW())`,
+        [orgId, subject, displayName?.trim() || null],
+      )
+
+      if (body.switchContext) {
+        await client.query(
+          `INSERT INTO user_billing_context (subject, active_billing_account_id, updated_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (subject) DO UPDATE
+           SET active_billing_account_id = EXCLUDED.active_billing_account_id,
+               updated_at = NOW()`,
+          [subject, orgId],
+        )
+      }
+
+      return mapBillingAccountRow(rows[0]!)
+    })
+
+    const organization = await this.buildBillingAccountSummary(this.pool, orgRow, subject)
+    const activeCtx = await withTransaction(this.pool, (client) =>
+      this.resolveActiveBillingAccountTx(client, subject, displayName, { grantStarter: false }),
+    )
+    return { organization, activeAccountId: activeCtx.account.id }
+  }
+
+  async switchBillingContext(
+    subject: string,
+    displayName: string | null,
+    rawBody: unknown,
+  ): Promise<{ activeAccount: BillingAccountSummary }> {
+    const body = SwitchBillingContextInputSchema.parse(rawBody)
+
+    const accountRow = await withTransaction(this.pool, async (client) => {
+      await this.ensurePersonalBillingAccountTx(client, subject, displayName, { grantStarter: true })
+
+      const { rows } = await client.query(
+        `SELECT a.*, m.status AS member_status
+         FROM billing_accounts a
+         INNER JOIN billing_account_members m
+           ON m.billing_account_id = a.id AND m.subject = $2
+         WHERE a.id = $1`,
+        [body.billingAccountId, subject],
+      )
+      if (!rows[0] || rows[0].member_status !== 'active') {
+        throw new HttpError(
+          403,
+          'billing_account_forbidden',
+          'Billing account does not exist or you are not an active member',
+        )
+      }
+
+      await client.query(
+        `INSERT INTO user_billing_context (subject, active_billing_account_id, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (subject) DO UPDATE
+         SET active_billing_account_id = EXCLUDED.active_billing_account_id,
+             updated_at = NOW()`,
+        [subject, body.billingAccountId],
+      )
+      return mapBillingAccountRow(rows[0])
+    })
+
+    const activeAccount = await this.buildBillingAccountSummary(this.pool, accountRow, subject)
+    return { activeAccount }
+  }
+
+  private async requireOrgMembershipTx(
+    client: Pool | PoolClient,
+    orgId: string,
+    callerSubject: string,
+    requireAdmin: boolean,
+  ): Promise<{ org: BillingAccountRow; callerRole: BillingMemberRole }> {
+    const { rows } = await client.query(
+      `SELECT a.*, m.role AS caller_role, m.status AS caller_status
+       FROM billing_accounts a
+       LEFT JOIN billing_account_members m
+         ON m.billing_account_id = a.id AND m.subject = $2
+       WHERE a.id = $1 AND a.type = 'organization'`,
+      [orgId, callerSubject],
+    )
+    const row = rows[0]
+    if (!row) {
+      throw new HttpError(404, 'organization_not_found', `Organization not found: ${orgId}`)
+    }
+    if (!row.caller_role || row.caller_status !== 'active') {
+      throw new HttpError(403, 'forbidden', 'You are not an active member of this organization')
+    }
+    const callerRole = row.caller_role as BillingMemberRole
+    if (requireAdmin && callerRole !== 'owner' && callerRole !== 'admin') {
+      throw new HttpError(
+        403,
+        'org_admin_required',
+        'Only organization owner or admin can manage members and billing settings',
+      )
+    }
+    return { org: mapBillingAccountRow(row), callerRole }
+  }
+
+  async listOrganizationMembers(
+    callerSubject: string,
+    orgId: string,
+    periodKey = currentBillingPeriodKey(),
+  ): Promise<{ organizationId: string; periodKey: string; members: BillingAccountMember[] }> {
+    await this.requireOrgMembershipTx(this.pool, orgId, callerSubject, false)
+    const { rows } = await this.pool.query(
+      `SELECT m.*,
+              COALESCE(u.billable_tokens, 0) AS period_billable_tokens,
+              COALESCE(u.overage_credits_charged, 0) AS period_overage_credits_charged
+       FROM billing_account_members m
+       LEFT JOIN billing_member_period_usage u
+         ON u.billing_account_id = m.billing_account_id
+        AND u.subject = m.subject
+        AND u.period_key = $2
+       WHERE m.billing_account_id = $1
+       ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.created_at ASC`,
+      [orgId, periodKey],
+    )
+    return {
+      organizationId: orgId,
+      periodKey,
+      members: rows.map(mapBillingAccountMember),
+    }
+  }
+
+  async addOrganizationMember(
+    callerSubject: string,
+    orgId: string,
+    rawBody: unknown,
+  ): Promise<{ member: BillingAccountMember }> {
+    const body = AddOrganizationMemberInputSchema.parse(rawBody)
+    const periodKey = currentBillingPeriodKey()
+
+    const member = await withTransaction(this.pool, async (client) => {
+      await this.requireOrgMembershipTx(client, orgId, callerSubject, true)
+
+      // Allow referencing either exact subject or a local_account username
+      let targetSubject = body.subject
+      let inferredDisplayName = body.displayName ?? null
+      const acctMatch = await client.query(
+        `SELECT subject, display_name FROM customer_accounts WHERE username = $1 OR subject = $1 LIMIT 1`,
+        [body.subject],
+      )
+      if (acctMatch.rows[0]) {
+        targetSubject = String(acctMatch.rows[0].subject)
+        if (!inferredDisplayName && acctMatch.rows[0].display_name) {
+          inferredDisplayName = String(acctMatch.rows[0].display_name)
+        }
+      }
+
+      const existing = await client.query(
+        `SELECT role FROM billing_account_members WHERE billing_account_id = $1 AND subject = $2`,
+        [orgId, targetSubject],
+      )
+      if (existing.rows[0]?.role === 'owner') {
+        throw new HttpError(409, 'cannot_modify_owner', 'Organization owner already belongs to this account')
+      }
+
+      const limitVal = body.monthlyTokenLimit !== undefined ? body.monthlyTokenLimit : null
+      await client.query(
+        `INSERT INTO billing_account_members (
+           billing_account_id, subject, display_name, role, monthly_token_limit, status, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, 'active', NOW(), NOW())
+         ON CONFLICT (billing_account_id, subject) DO UPDATE
+         SET display_name = COALESCE(EXCLUDED.display_name, billing_account_members.display_name),
+             role = EXCLUDED.role,
+             monthly_token_limit = EXCLUDED.monthly_token_limit,
+             status = 'active',
+             updated_at = NOW()`,
+        [orgId, targetSubject, inferredDisplayName, body.role, limitVal],
+      )
+
+      const { rows } = await client.query(
+        `SELECT m.*,
+                COALESCE(u.billable_tokens, 0) AS period_billable_tokens,
+                COALESCE(u.overage_credits_charged, 0) AS period_overage_credits_charged
+         FROM billing_account_members m
+         LEFT JOIN billing_member_period_usage u
+           ON u.billing_account_id = m.billing_account_id
+          AND u.subject = m.subject
+          AND u.period_key = $3
+         WHERE m.billing_account_id = $1 AND m.subject = $2`,
+        [orgId, targetSubject, periodKey],
+      )
+      return mapBillingAccountMember(rows[0]!)
+    })
+
+    return { member }
+  }
+
+  async updateOrganizationMember(
+    callerSubject: string,
+    orgId: string,
+    memberSubject: string,
+    rawBody: unknown,
+  ): Promise<{
+    member: BillingAccountMember
+    unblockedProjects: Array<{ projectId: string; usageSummary: ProjectUsageSummary }>
+  }> {
+    const body = UpdateOrganizationMemberInputSchema.parse(rawBody)
+    const periodKey = currentBillingPeriodKey()
+
+    const member = await withTransaction(this.pool, async (client) => {
+      await this.requireOrgMembershipTx(client, orgId, callerSubject, true)
+
+      const existingRes = await client.query(
+        `SELECT * FROM billing_account_members
+         WHERE billing_account_id = $1 AND subject = $2
+         FOR UPDATE`,
+        [orgId, memberSubject],
+      )
+      if (!existingRes.rows[0]) {
+        throw new HttpError(404, 'member_not_found', `Organization member not found: ${memberSubject}`)
+      }
+      const existing = existingRes.rows[0]
+      if (existing.role === 'owner') {
+        if (body.role !== undefined || body.status === 'disabled') {
+          throw new HttpError(409, 'cannot_demote_owner', 'Cannot change role or disable organization owner')
+        }
+      }
+
+      const nextRole = body.role ?? String(existing.role)
+      const nextStatus = body.status ?? String(existing.status)
+      const nextDisplayName =
+        body.displayName !== undefined
+          ? body.displayName
+          : existing.display_name !== null
+            ? String(existing.display_name)
+            : null
+      const nextLimit =
+        body.monthlyTokenLimit !== undefined
+          ? body.monthlyTokenLimit
+          : existing.monthly_token_limit !== null && existing.monthly_token_limit !== undefined
+            ? Number(existing.monthly_token_limit)
+            : null
+
+      await client.query(
+        `UPDATE billing_account_members
+         SET role = $3,
+             status = $4,
+             display_name = $5,
+             monthly_token_limit = $6,
+             updated_at = NOW()
+         WHERE billing_account_id = $1 AND subject = $2`,
+        [orgId, memberSubject, nextRole, nextStatus, nextDisplayName, nextLimit],
+      )
+
+      const { rows } = await client.query(
+        `SELECT m.*,
+                COALESCE(u.billable_tokens, 0) AS period_billable_tokens,
+                COALESCE(u.overage_credits_charged, 0) AS period_overage_credits_charged
+         FROM billing_account_members m
+         LEFT JOIN billing_member_period_usage u
+           ON u.billing_account_id = m.billing_account_id
+          AND u.subject = m.subject
+          AND u.period_key = $3
+         WHERE m.billing_account_id = $1 AND m.subject = $2`,
+        [orgId, memberSubject, periodKey],
+      )
+      return mapBillingAccountMember(rows[0]!)
+    })
+
+    const unblockedProjects = await this.reconcileBlockedProjectsForMember(orgId, memberSubject)
+    return { member, unblockedProjects }
+  }
+
+  async getOrganizationUsage(
+    callerSubject: string,
+    orgId: string,
+    periodKey = currentBillingPeriodKey(),
+  ): Promise<OrganizationUsageBreakdown> {
+    if (!/^\d{4}-\d{2}$/.test(periodKey)) {
+      throw new HttpError(400, 'invalid_period', 'period must be in YYYY-MM format')
+    }
+    const { org } = await this.requireOrgMembershipTx(this.pool, orgId, callerSubject, false)
+    const walletRes = await this.pool.query(
+      `SELECT balance_credits, held_credits FROM credit_accounts WHERE subject = $1`,
+      [org.walletSubject],
+    )
+    const sub = await this.getActiveSubscriptionTx(this.pool, org.id, false)
+    const membersRes = await this.listOrganizationMembers(callerSubject, orgId, periodKey)
+
+    let totalBillableTokens = 0
+    let totalOverageCreditsCharged = 0
+    for (const m of membersRes.members) {
+      totalBillableTokens += m.monthlyTokensUsed
+      totalOverageCreditsCharged += m.monthlyOverageCreditsCharged
+    }
+
+    return {
+      organizationId: org.id,
+      organizationName: org.name,
+      periodKey,
+      totalBillableTokens,
+      totalOverageCreditsCharged,
+      balanceCredits: walletRes.rows[0] ? Number(walletRes.rows[0].balance_credits ?? 0) : 0,
+      heldCredits: walletRes.rows[0] ? Number(walletRes.rows[0].held_credits ?? 0) : 0,
+      activeSubscription: sub,
+      members: membersRes.members,
+    }
+  }
+
+  async topUpOrganization(
+    orgId: string,
+    input: {
+      callerSubject?: string | null
+      isAdminOrBridge: boolean
+      allowSimulated: boolean
+      rawBody: unknown
+    },
+  ): Promise<{
+    account: CreditAccount
+    entry: CreditLedgerEntry
+    unblockedProjects: Array<{
+      projectId: string
+      unblocked: boolean
+      chargedCredits: number
+      usageSummary: ProjectUsageSummary
+    }>
+  }> {
+    const body = TopUpOrganizationInputSchema.parse(input.rawBody)
+
+    const orgRes = await this.pool.query(
+      `SELECT * FROM billing_accounts WHERE id = $1 AND type = 'organization'`,
+      [orgId],
+    )
+    if (!orgRes.rows[0]) {
+      throw new HttpError(404, 'organization_not_found', `Organization not found: ${orgId}`)
+    }
+    const org = mapBillingAccountRow(orgRes.rows[0])
+
+    if (!input.isAdminOrBridge) {
+      if (!input.callerSubject) {
+        throw new HttpError(401, 'unauthorized', 'Authentication required')
+      }
+      await this.requireOrgMembershipTx(this.pool, orgId, input.callerSubject, true)
+      if (!input.allowSimulated) {
+        throw new HttpError(
+          403,
+          'dev_simulated_payment_disabled',
+          'Direct organization self top-up is disabled on this runtime',
+        )
+      }
+    }
+
+    const depositType: 'grant' | 'topup' = input.isAdminOrBridge ? 'grant' : 'topup'
+    const reason =
+      body.reason?.trim() ||
+      (input.isAdminOrBridge
+        ? `企业统一账户赠金（${org.name}）`
+        : `企业统一账户模拟充值（${org.name}）`)
+    const idemKey = body.idempotencyKey?.trim() || `org_topup_${randomUUID()}`
+
+    const deposited = await withTransaction(this.pool, (client) =>
+      this.applyCreditDepositTx(client, org.walletSubject, depositType, body.amountCredits, reason, idemKey, {
+        billingAccountId: org.id,
+        actorSubject: input.callerSubject ?? 'admin',
+      }),
+    )
+
+    const unblockedProjects = await this.reconcileBlockedProjectsForBillingAccount(org.id)
+    if (unblockedProjects.some((r) => r.chargedCredits > 0)) {
+      const accRes = await this.pool.query(`SELECT * FROM credit_accounts WHERE subject = $1`, [
+        org.walletSubject,
+      ])
+      if (accRes.rows[0]) {
+        return {
+          account: mapCreditAccount(accRes.rows[0]),
+          entry: deposited.entry,
+          unblockedProjects,
+        }
+      }
+    }
+    return {
+      account: deposited.account,
+      entry: deposited.entry,
+      unblockedProjects,
+    }
+  }
+
+  async subscribeToMonthlyPlan(
+    subject: string,
+    displayName: string | null,
+    rawBody: unknown,
+    options: { allowSimulated: boolean },
+  ): Promise<{
+    subscription: BillingSubscription
+    account: CreditAccount
+    ledgerEntry: CreditLedgerEntry | null
+    unblockedProjects: Array<{
+      projectId: string
+      unblocked: boolean
+      chargedCredits: number
+      usageSummary: ProjectUsageSummary
+    }>
+  }> {
+    const body = SubscribeMonthlyPlanInputSchema.parse(rawBody)
+    const plan = this.findMonthlyPlan(body.planId)
+    if (!plan) {
+      throw new HttpError(404, 'plan_not_found', `Monthly plan not found: ${body.planId}`)
+    }
+
+    const txRes = await withTransaction(this.pool, async (client) => {
+      let targetAccount: BillingAccountRow
+      if (body.billingAccountId) {
+        await this.ensurePersonalBillingAccountTx(client, subject, displayName, { grantStarter: true })
+        const accRes = await client.query(
+          `SELECT a.*, m.role AS member_role, m.status AS member_status
+           FROM billing_accounts a
+           INNER JOIN billing_account_members m
+             ON m.billing_account_id = a.id AND m.subject = $2
+           WHERE a.id = $1 AND m.status = 'active'`,
+          [body.billingAccountId, subject],
+        )
+        if (!accRes.rows[0]) {
+          throw new HttpError(403, 'forbidden', 'Target billing account not found or access denied')
+        }
+        targetAccount = mapBillingAccountRow(accRes.rows[0])
+        if (
+          targetAccount.type === 'organization' &&
+          accRes.rows[0].member_role !== 'owner' &&
+          accRes.rows[0].member_role !== 'admin'
+        ) {
+          throw new HttpError(
+            403,
+            'org_admin_required',
+            'Only organization owner or admin can purchase or renew a monthly plan',
+          )
+        }
+      } else {
+        const active = await this.resolveActiveBillingAccountTx(client, subject, displayName, {
+          grantStarter: true,
+        })
+        targetAccount = active.account
+        if (
+          targetAccount.type === 'organization' &&
+          active.memberRole !== 'owner' &&
+          active.memberRole !== 'admin'
+        ) {
+          throw new HttpError(
+            403,
+            'org_admin_required',
+            'Only organization owner or admin can purchase or renew a monthly plan',
+          )
+        }
+      }
+
+      const walletSubject = targetAccount.walletSubject
+      const idemKey = body.idempotencyKey ? `sub:${body.idempotencyKey}` : `sub:${randomUUID()}`
+
+      // Lock Order: billing_subscriptions BEFORE credit_accounts
+      const existingSub = await this.getActiveSubscriptionTx(client, targetAccount.id, true)
+      const acc = await this.ensureCreditAccountTx(client, walletSubject)
+
+      if (body.idempotencyKey) {
+        const dupLedger = await client.query(
+          `SELECT * FROM credit_ledger WHERE subject = $1 AND idempotency_key = $2`,
+          [walletSubject, idemKey],
+        )
+        if (dupLedger.rows[0] && existingSub) {
+          return {
+            billingAccountId: targetAccount.id,
+            subscription: existingSub,
+            account: acc,
+            ledgerEntry: mapCreditLedgerEntry(dupLedger.rows[0]),
+            deduplicated: true,
+          }
+        }
+      }
+
+      let updatedAccount = acc
+      let ledgerEntry: CreditLedgerEntry | null = null
+
+      if (plan.priceCredits > 0) {
+        if (body.simulated) {
+          if (!options.allowSimulated) {
+            throw new HttpError(
+              403,
+              'dev_simulated_payment_disabled',
+              'Simulated monthly plan payment is disabled on this runtime',
+            )
+          }
+          const shortfall = Math.max(0, plan.priceCredits - updatedAccount.balanceCredits)
+          if (shortfall > 0) {
+            const topped = await this.applyCreditDepositTx(
+              client,
+              walletSubject,
+              'topup',
+              shortfall,
+              `模拟支付充值（开通 ${plan.label}）`,
+              `simtopup:${idemKey}`,
+              { billingAccountId: targetAccount.id, planId: plan.id, actorSubject: subject },
+            )
+            updatedAccount = topped.account
+          }
+        }
+
+        const charged = await this.chargeCreditsTx(client, {
+          subject: walletSubject,
+          amountCredits: plan.priceCredits,
+          ledgerType: 'subscription',
+          reason: `开通/续费月卡：${plan.label}`,
+          idempotencyKey: idemKey,
+          metadata: {
+            planId: plan.id,
+            planLabel: plan.label,
+            monthlyTokens: plan.monthlyTokens,
+            billingAccountId: targetAccount.id,
+            actorSubject: subject,
+          },
+        })
+        updatedAccount = charged.account
+        ledgerEntry = charged.entry
+      }
+
+      let carryRemaining = 0
+      if (existingSub) {
+        carryRemaining = Math.max(0, existingSub.monthlyTokensTotal - existingSub.monthlyTokensUsed)
+        await client.query(
+          `UPDATE billing_subscriptions SET status = 'cancelled', updated_at = NOW() WHERE id = $1`,
+          [existingSub.id],
+        )
+      }
+
+      const subId = `sub_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+      const totalTokens = plan.monthlyTokens + carryRemaining
+      const { rows: subRows } = await client.query(
+        `INSERT INTO billing_subscriptions (
+           id, billing_account_id, plan_id, plan_label, status,
+           monthly_tokens_total, monthly_tokens_used, price_credits,
+           period_start, period_end, created_at, updated_at
+         ) VALUES (
+           $1, $2, $3, $4, 'active',
+           $5, 0, $6,
+           NOW(), NOW() + INTERVAL '30 days', NOW(), NOW()
+         )
+         RETURNING *`,
+        [subId, targetAccount.id, plan.id, plan.label, totalTokens, plan.priceCredits],
+      )
+
+      // Unlock open consult projects for this billing account if plan allows immediate upload
+      if (plan.allowImmediateUpload) {
+        if (targetAccount.type === 'personal') {
+          await client.query(
+            `UPDATE projects
+             SET upload_unlocked = TRUE,
+                 payment_status = CASE WHEN payment_status = 'unpaid' AND $3 THEN 'waived' ELSE payment_status END,
+                 updated_at = NOW()
+             WHERE (billing_account_id = $1 OR (billing_account_id IS NULL AND subject = $2))
+               AND purged_at IS NULL
+               AND status NOT IN ('cancelled', 'completed')
+               AND upload_unlocked = FALSE`,
+            [targetAccount.id, targetAccount.ownerSubject, plan.waiveOutcomeFee],
+          )
+        } else {
+          await client.query(
+            `UPDATE projects
+             SET upload_unlocked = TRUE,
+                 payment_status = CASE WHEN payment_status = 'unpaid' AND $2 THEN 'waived' ELSE payment_status END,
+                 updated_at = NOW()
+             WHERE billing_account_id = $1
+               AND purged_at IS NULL
+               AND status NOT IN ('cancelled', 'completed')
+               AND upload_unlocked = FALSE`,
+            [targetAccount.id, plan.waiveOutcomeFee],
+          )
+        }
+      }
+
+      return {
+        billingAccountId: targetAccount.id,
+        subscription: mapBillingSubscription(subRows[0]!),
+        account: updatedAccount,
+        ledgerEntry,
+        deduplicated: false,
+      }
+    })
+
+    const unblockedProjects = txRes.deduplicated
+      ? []
+      : await this.reconcileBlockedProjectsForBillingAccount(txRes.billingAccountId)
+
+    return {
+      subscription: txRes.subscription,
+      account: txRes.account,
+      ledgerEntry: txRes.ledgerEntry,
+      unblockedProjects,
+    }
+  }
+
   // ---- Customer Vault ------------------------------------------------------------------------------------
 
   async listVaultProfiles(subject: string): Promise<VaultProfile[]> {
@@ -1110,7 +2402,7 @@ export class ContainerStore {
       `SELECT * FROM projects WHERE subject = $1 ORDER BY created_at DESC`,
       [subject],
     )
-    return rows.map((r) => this.mapProjectRow(r))
+    return this.enrichProjectRows(rows)
   }
 
   async listProjectsForBridge(statuses: ProjectStatus[] | null, limit = 50): Promise<Project[]> {
@@ -1120,13 +2412,13 @@ export class ContainerStore {
         `SELECT * FROM projects WHERE status = ANY($1::text[]) ORDER BY created_at DESC LIMIT $2`,
         [statuses, boundedLimit],
       )
-      return rows.map((r) => this.mapProjectRow(r))
+      return this.enrichProjectRows(rows)
     }
     const { rows } = await this.pool.query(
       `SELECT * FROM projects ORDER BY created_at DESC LIMIT $1`,
       [boundedLimit],
     )
-    return rows.map((r) => this.mapProjectRow(r))
+    return this.enrichProjectRows(rows)
   }
 
   async getProjectOrThrow(projectId: string, expectedSubject?: string): Promise<Project> {
@@ -1134,14 +2426,19 @@ export class ContainerStore {
     if (!rows[0]) {
       throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
     }
-    const project = this.mapProjectRow(rows[0])
+    const enriched = await this.enrichProjectRows([rows[0]])
+    const project = enriched[0]!
     if (expectedSubject && project.subject !== expectedSubject) {
       throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
     }
     return project
   }
 
-  async createProject(subject: string, rawBody: unknown): Promise<Project> {
+  async createProject(
+    subject: string,
+    rawBody: unknown,
+    displayName?: string | null,
+  ): Promise<Project> {
     const body = CreateProjectInputSchema.parse(rawBody)
     if (body.mountedVaultProfileId) {
       const vpRes = await this.pool.query(`SELECT subject FROM vault_profiles WHERE id = $1`, [
@@ -1156,33 +2453,122 @@ export class ContainerStore {
       }
     }
 
-    const id = `prj_${randomUUID().slice(0, 12)}`
-    const workflowMode: WorkflowMode = body.workflowMode
-    const uploadUnlocked = workflowMode === 'direct'
-    const paymentStatus: PaymentStatus = 'unpaid'
-    const initialStage =
-      workflowMode === 'consult' ? 'consult' : (this.container.stages[0]?.id ?? null)
-    const { rows } = await this.pool.query(
-      `INSERT INTO projects (
-         id, container_id, subject, title, status, workflow_mode, payment_status,
-         upload_unlocked, studio_status, current_stage_id, intake_data,
-         mounted_vault_profile_id, last_event_seq, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, NULL, $8, $9::jsonb, $10, 0, NOW(), NOW())
-       RETURNING *`,
-      [
-        id,
-        this.container.id,
-        subject,
-        body.title,
-        workflowMode,
-        paymentStatus,
-        uploadUnlocked,
-        initialStage,
-        JSON.stringify(body.intakeData),
-        body.mountedVaultProfileId ?? null,
-      ],
-    )
-    return this.mapProjectRow(rows[0]!)
+    const policy = this.getUsageQuotaPolicy()
+    const billingMode = this.getBillingMode()
+
+    return withTransaction(this.pool, async (client) => {
+      const activeBilling = await this.resolveActiveBillingAccountTx(client, subject, displayName, {
+        grantStarter: true,
+      })
+      const billingAccount = activeBilling.account
+      const activeSub = await this.getActiveSubscriptionTx(client, billingAccount.id, false)
+      const matchedPlan = activeSub ? this.findMonthlyPlan(activeSub.planId) : null
+      const walletRes = await client.query(
+        `SELECT balance_credits FROM credit_accounts WHERE subject = $1`,
+        [billingAccount.walletSubject],
+      )
+      const balanceCredits = walletRes.rows[0] ? Number(walletRes.rows[0].balance_credits ?? 0) : 0
+
+      let memberUsed = 0
+      if (billingAccount.type === 'organization') {
+        const useRes = await client.query(
+          `SELECT billable_tokens
+           FROM billing_member_period_usage
+           WHERE billing_account_id = $1 AND subject = $2 AND period_key = $3`,
+          [billingAccount.id, subject, currentBillingPeriodKey()],
+        )
+        memberUsed = useRes.rows[0] ? Number(useRes.rows[0].billable_tokens ?? 0) : 0
+      }
+
+      const hasActiveMonthlyPass = Boolean(
+        activeSub && activeSub.monthlyTokensTotal > activeSub.monthlyTokensUsed,
+      )
+      const planAllowsImmediateUpload = matchedPlan ? matchedPlan.allowImmediateUpload : true
+      const planWaivesOutcomeFee = matchedPlan ? matchedPlan.waiveOutcomeFee : true
+      const memberBlocked =
+        billingAccount.type === 'organization' &&
+        activeBilling.memberMonthlyTokenLimit !== null &&
+        memberUsed >= activeBilling.memberMonthlyTokenLimit
+      const minCredits =
+        policy?.minCreditsToContinue ??
+        (policy?.overageMode === 'metered_overage' ? policy.overageCreditsPerUnit : 0)
+      const canPay = hasActiveMonthlyPass || balanceCredits >= minCredits
+
+      const id = `prj_${randomUUID().slice(0, 12)}`
+      const workflowMode: WorkflowMode = body.workflowMode
+      let uploadUnlocked = workflowMode === 'direct'
+      let paymentStatus: PaymentStatus = 'unpaid'
+
+      if (workflowMode === 'direct') {
+        uploadUnlocked = true
+        if (hasActiveMonthlyPass && planWaivesOutcomeFee) {
+          paymentStatus = 'waived'
+        }
+      } else {
+        if (hasActiveMonthlyPass && planAllowsImmediateUpload && !memberBlocked) {
+          uploadUnlocked = true
+          paymentStatus = planWaivesOutcomeFee ? 'waived' : 'unpaid'
+        } else if (billingMode === 'payg' && canPay && !memberBlocked) {
+          uploadUnlocked = true
+          paymentStatus = 'waived'
+        }
+      }
+
+      const initialQuotaStatus: ProjectQuotaStatus = memberBlocked
+        ? 'blocked_member_limit'
+        : 'normal'
+      const initialStage =
+        workflowMode === 'consult' ? 'consult' : (this.container.stages[0]?.id ?? null)
+
+      const { rows } = await client.query(
+        `INSERT INTO projects (
+           id, container_id, subject, billing_account_id, title, status, workflow_mode,
+           payment_status, upload_unlocked, studio_status, quota_status,
+           usage_monthly_pass_tokens, current_stage_id, intake_data,
+           mounted_vault_profile_id, last_event_seq, created_at, updated_at
+         ) VALUES (
+           $1, $2, $3, $4, $5, 'open', $6,
+           $7, $8, NULL, $9,
+           0, $10, $11::jsonb,
+           $12, 0, NOW(), NOW()
+         )
+         RETURNING *`,
+        [
+          id,
+          this.container.id,
+          subject,
+          billingAccount.id,
+          body.title,
+          workflowMode,
+          paymentStatus,
+          uploadUnlocked,
+          initialQuotaStatus,
+          initialStage,
+          JSON.stringify(body.intakeData),
+          body.mountedVaultProfileId ?? null,
+        ],
+      )
+
+      const overlay: ProjectBillingOverlay = {
+        billingMode,
+        payerType: billingAccount.type,
+        payerAccountId: billingAccount.id,
+        payerName: billingAccount.name,
+        monthlyPassTokensTotal: activeSub ? activeSub.monthlyTokensTotal : null,
+        monthlyPassTokensUsed: activeSub ? activeSub.monthlyTokensUsed : 0,
+        monthlyPassPlanLabel: activeSub ? activeSub.planLabel : null,
+        ...(billingAccount.type === 'organization'
+          ? {
+              memberMonthlyTokenLimit: activeBilling.memberMonthlyTokenLimit,
+              memberMonthlyTokensUsed: memberUsed,
+            }
+          : {}),
+        ...(policy?.overageMode === 'metered_overage' && policy.includedTokensPerProject === 0
+          ? { availableBalanceCredits: balanceCredits }
+          : {}),
+      }
+      return this.mapProjectRow(rows[0]!, undefined, overlay)
+    })
   }
 
   async claimProject(projectId: string, rawBody: unknown): Promise<{
@@ -1323,7 +2709,7 @@ export class ContainerStore {
     }
   }
 
-  // ---- Usage Quota, Metered Overage & Auto-Unblock -------------------------------------------------------
+  // ---- Usage Quota, 3-Layer Waterfall, Metered Overage & Auto-Unblock ------------------------------------
 
   private async markProjectBlockedInsufficientCredits(projectId: string): Promise<void> {
     const policy = this.getUsageQuotaPolicy()
@@ -1335,15 +2721,33 @@ export class ContainerStore {
       ])
       const row = projRes.rows[0]
       if (!row) return null
-      const acc = await this.ensureCreditAccountTx(client, String(row.subject))
+      const billingCtx = await this.resolveProjectBillingContextTx(client, row, {
+        lockSubscription: true,
+      })
+      const acc = await this.ensureCreditAccountTx(client, billingCtx.walletSubject)
+      const nowIso = new Date().toISOString()
       const evaluated = evaluateUsageQuotaState({
         policy,
+        billingMode: this.getBillingMode(),
+        payerType: billingCtx.account.type,
+        payerAccountId: billingCtx.account.id,
+        payerName: billingCtx.account.name,
         inputTokens: Number(row.usage_input_tokens ?? 0),
         cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
         outputTokens: Number(row.usage_output_tokens ?? 0),
         billableTokens: Number(row.usage_billable_tokens ?? 0),
         turnCount: Number(row.usage_turn_count ?? 0),
         bonusTokens: Number(row.bonus_tokens ?? 0),
+        monthlyTokensCharged: Number(row.usage_monthly_pass_tokens ?? 0),
+        monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+        monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
+        monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+        ...(billingCtx.account.type === 'organization'
+          ? {
+              memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+              memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+            }
+          : {}),
         overageUnitsBilled: Number(row.overage_units_billed ?? 0),
         overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
         availableBalanceCredits: acc.balanceCredits,
@@ -1351,12 +2755,11 @@ export class ContainerStore {
         warnedAt: toIsoOrNull(row.usage_warned_at),
         overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
         blockedAt: toIsoOrNull(row.usage_blocked_at),
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       })
       if (evaluated.quotaStatus !== 'blocked_insufficient_credits') return null
 
       const prevBlocked = isProjectQuotaBlocked((row.quota_status || 'normal') as ProjectQuotaStatus)
-      const nowIso = new Date().toISOString()
       await client.query(
         `UPDATE projects
          SET quota_status = 'blocked_insufficient_credits',
@@ -1378,7 +2781,7 @@ export class ContainerStore {
             stageId: 'quota.blocked_insufficient_credits',
             label: '余额不足已暂停自动处理',
             status: 'blocked',
-            summary: evaluated.blockReason ?? '账户余额不足以继续按量超额计费，充值后将自动恢复。',
+            summary: evaluated.blockReason ?? '账户余额不足以继续按量计费，充值或开通月卡后将自动恢复。',
             lane: 'system',
           },
         )
@@ -1386,8 +2789,97 @@ export class ContainerStore {
       }
 
       const finalRow = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
-      const finalProject = this.mapProjectRow(finalRow.rows[0]!, acc.balanceCredits)
+      const overlay = this.buildBillingOverlayFromContext(billingCtx, {
+        availableBalanceCredits: acc.balanceCredits,
+      })
+      const finalProject = this.mapProjectRow(finalRow.rows[0]!, acc.balanceCredits, overlay)
       return { usageSummary: finalProject.usageSummary!, event: evt }
+    })
+
+    if (updated) {
+      if (updated.event) this.notifyProject(projectId, updated.event)
+      this.notifyUsageStatus(projectId, updated.usageSummary)
+    }
+  }
+
+  private async markProjectBlockedMemberLimit(projectId: string): Promise<void> {
+    const policy = this.getUsageQuotaPolicy()
+
+    const updated = await withTransaction(this.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      const row = projRes.rows[0]
+      if (!row) return null
+      const billingCtx = await this.resolveProjectBillingContextTx(client, row, {
+        lockSubscription: false,
+      })
+      if (
+        billingCtx.account.type !== 'organization' ||
+        billingCtx.memberMonthlyTokenLimit === null ||
+        billingCtx.memberMonthlyTokensUsed < billingCtx.memberMonthlyTokenLimit
+      ) {
+        return null
+      }
+
+      const nowIso = new Date().toISOString()
+      const prevBlocked = isProjectQuotaBlocked((row.quota_status || 'normal') as ProjectQuotaStatus)
+      await client.query(
+        `UPDATE projects
+         SET quota_status = 'blocked_member_limit',
+             usage_blocked_at = COALESCE(usage_blocked_at, $2),
+             usage_updated_at = $2,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [projectId, nowIso],
+      )
+
+      const evaluated = evaluateUsageQuotaState({
+        policy,
+        billingMode: this.getBillingMode(),
+        payerType: billingCtx.account.type,
+        payerAccountId: billingCtx.account.id,
+        payerName: billingCtx.account.name,
+        inputTokens: Number(row.usage_input_tokens ?? 0),
+        cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
+        outputTokens: Number(row.usage_output_tokens ?? 0),
+        billableTokens: Number(row.usage_billable_tokens ?? 0),
+        turnCount: Number(row.usage_turn_count ?? 0),
+        bonusTokens: Number(row.bonus_tokens ?? 0),
+        monthlyTokensCharged: Number(row.usage_monthly_pass_tokens ?? 0),
+        monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+        monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
+        monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+        memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+        memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+        overageUnitsBilled: Number(row.overage_units_billed ?? 0),
+        overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
+        persistedQuotaStatus: 'blocked_member_limit',
+        warnedAt: toIsoOrNull(row.usage_warned_at),
+        overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
+        blockedAt: toIsoOrNull(row.usage_blocked_at) ?? nowIso,
+        updatedAt: nowIso,
+      })
+
+      let evt: ProjectEvent | null = null
+      if (!prevBlocked) {
+        const emitted = await this.appendEventTx(
+          client,
+          projectId,
+          { role: 'system', id: 'usage-quota' },
+          {
+            kind: 'milestone',
+            stageId: 'quota.blocked_member_limit',
+            label: '个人月度限额已达上限',
+            status: 'blocked',
+            summary: evaluated.blockReason ?? '个人月度额度已达企业管理员设置的上限，已暂停自动处理。',
+            lane: 'system',
+          },
+        )
+        evt = emitted.event
+      }
+
+      return { usageSummary: evaluated, event: evt }
     })
 
     if (updated) {
@@ -1406,66 +2898,226 @@ export class ContainerStore {
     updatedUsageSummary: ProjectUsageSummary | null
   }> {
     const policy = this.getUsageQuotaPolicy()
-    if (!policy) {
-      return { flatRevisionFeeWaived: false, unblockedEvents: [], updatedUsageSummary: null }
-    }
-
+    const billingMode = this.getBillingMode()
     const projectId = String(projRow.id)
     const prevQuotaStatus = (projRow.quota_status || 'normal') as ProjectQuotaStatus
     const billableTokens = Number(projRow.usage_billable_tokens ?? 0)
     const bonusTokens = Number(projRow.bonus_tokens ?? 0)
+    const monthlyTokensCharged = Number(projRow.usage_monthly_pass_tokens ?? 0)
     const prevCreditsCharged = Number(projRow.overage_credits_charged ?? 0)
     const prevUnitsBilled = Number(projRow.overage_units_billed ?? 0)
-    const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
-    const hardCapTokens =
-      policy.overageMode === 'hard_stop'
-        ? effectiveIncluded
-        : policy.hardCapTokensPerProject !== undefined
-          ? policy.hardCapTokensPerProject + bonusTokens
-          : null
 
-    if (
-      prevQuotaStatus === 'blocked_hard_cap' ||
-      (hardCapTokens !== null && billableTokens >= hardCapTokens)
-    ) {
-      const evaluated = evaluateUsageQuotaState({
-        policy,
-        inputTokens: Number(projRow.usage_input_tokens ?? 0),
-        cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
-        outputTokens: Number(projRow.usage_output_tokens ?? 0),
-        billableTokens,
-        turnCount: Number(projRow.usage_turn_count ?? 0),
-        bonusTokens,
-        overageUnitsBilled: prevUnitsBilled,
-        overageCreditsCharged: prevCreditsCharged,
-        persistedQuotaStatus: 'blocked_hard_cap',
-        warnedAt: toIsoOrNull(projRow.usage_warned_at),
-        overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
-        blockedAt: toIsoOrNull(projRow.usage_blocked_at),
-        updatedAt: toIsoOrNull(projRow.usage_updated_at),
-      })
-      throw new HttpError(
-        403,
-        'project_quota_hard_cap',
-        evaluated.blockReason ?? '本项目已达到用量上限，已暂停自动处理。',
-        {
-          quotaStatus: 'blocked_hard_cap',
+    // Strict lock order: caller holds `projects FOR UPDATE` FIRST -> lock `billing_subscriptions` SECOND -> `credit_accounts` THIRD
+    const billingCtx = await this.resolveProjectBillingContextTx(client, projRow, {
+      lockSubscription: true,
+    })
+
+    const monthlyPassRemaining = billingCtx.subscription
+      ? Math.max(
+          0,
+          billingCtx.subscription.monthlyTokensTotal - billingCtx.subscription.monthlyTokensUsed,
+        )
+      : 0
+
+    // 1. Hard Cap check (highest precedence)
+    if (policy) {
+      const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
+      const hardCapTokens =
+        policy.overageMode === 'hard_stop'
+          ? effectiveIncluded
+          : policy.hardCapTokensPerProject !== undefined
+            ? policy.hardCapTokensPerProject + bonusTokens
+            : null
+
+      if (
+        prevQuotaStatus === 'blocked_hard_cap' ||
+        (hardCapTokens !== null && billableTokens >= hardCapTokens)
+      ) {
+        const evaluated = evaluateUsageQuotaState({
+          policy,
+          billingMode,
+          payerType: billingCtx.account.type,
+          payerAccountId: billingCtx.account.id,
+          payerName: billingCtx.account.name,
+          inputTokens: Number(projRow.usage_input_tokens ?? 0),
+          cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+          outputTokens: Number(projRow.usage_output_tokens ?? 0),
           billableTokens,
-          hardCapTokens: evaluated.hardCapTokens,
-          effectiveIncludedTokens: evaluated.effectiveIncludedTokens,
+          turnCount: Number(projRow.usage_turn_count ?? 0),
+          bonusTokens,
+          monthlyTokensCharged,
+          monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+          monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
+          monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+          ...(billingCtx.account.type === 'organization'
+            ? {
+                memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+                memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+              }
+            : {}),
+          overageUnitsBilled: prevUnitsBilled,
+          overageCreditsCharged: prevCreditsCharged,
+          persistedQuotaStatus: 'blocked_hard_cap',
+          warnedAt: toIsoOrNull(projRow.usage_warned_at),
+          overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
+          blockedAt: toIsoOrNull(projRow.usage_blocked_at),
+          updatedAt: toIsoOrNull(projRow.usage_updated_at),
+        })
+        throw new HttpError(
+          403,
+          'project_quota_hard_cap',
+          evaluated.blockReason ?? '本项目已达到用量上限，已暂停自动处理。',
+          {
+            quotaStatus: 'blocked_hard_cap',
+            billableTokens,
+            hardCapTokens: evaluated.hardCapTokens,
+            effectiveIncludedTokens: evaluated.effectiveIncludedTokens,
+          },
+        )
+      }
+    }
+
+    // 2. Organization Member Cap check (blocks ONLY this member, never colleagues)
+    if (billingCtx.account.type === 'organization') {
+      if (billingCtx.memberStatus === 'disabled') {
+        throw new HttpError(
+          403,
+          'member_disabled',
+          '您在当前企业统一账户中的成员权限已被停用，请联系企业管理员。',
+          { billingAccountId: billingCtx.account.id },
+        )
+      }
+      if (
+        billingCtx.memberMonthlyTokenLimit !== null &&
+        billingCtx.memberMonthlyTokensUsed >= billingCtx.memberMonthlyTokenLimit
+      ) {
+        throw new HttpError(
+          403,
+          'member_monthly_limit_reached',
+          '您本月的个人可用额度已达企业管理员设置的上限，已暂停自动处理（不影响团队其他成员）。历史与成稿下载不受影响。',
+          {
+            quotaStatus: 'blocked_member_limit',
+            billingAccountId: billingCtx.account.id,
+            memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+            memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+            syncMemberBlocked: prevQuotaStatus !== 'blocked_member_limit',
+          },
+        )
+      }
+    }
+
+    const unblockedEvents: ProjectEvent[] = []
+    let updatedUsageSummary: ProjectUsageSummary | null = null
+
+    // If previously blocked by member limit and limit is now lifted/reset, clear block inline
+    if (prevQuotaStatus === 'blocked_member_limit') {
+      const nowIso = new Date().toISOString()
+      const nextStatus: ProjectQuotaStatus = monthlyPassRemaining > 0 ? 'normal' : 'normal'
+      await client.query(
+        `UPDATE projects
+         SET quota_status = $2, usage_blocked_at = NULL, usage_updated_at = $3, updated_at = NOW()
+         WHERE id = $1`,
+        [projectId, nextStatus, nowIso],
+      )
+      const { event } = await this.appendEventTx(
+        client,
+        projectId,
+        { role: 'system', id: 'usage-quota' },
+        {
+          kind: 'milestone',
+          stageId: 'quota.unblocked',
+          label: '个人月度限额已恢复',
+          status: 'completed',
+          summary: '成员月度额度已充足，项目自动处理已恢复。',
+          lane: 'system',
         },
       )
+      unblockedEvents.push(event)
     }
+
+    if (!policy) {
+      return {
+        flatRevisionFeeWaived: Boolean(billingMode === 'payg' || monthlyPassRemaining > 0),
+        unblockedEvents,
+        updatedUsageSummary,
+      }
+    }
+
+    // 3. Layer 1 Active Monthly Pass Pool -> waives wallet balance requirement!
+    if (monthlyPassRemaining > 0) {
+      if (prevQuotaStatus === 'blocked_insufficient_credits') {
+        const nowIso = new Date().toISOString()
+        await client.query(
+          `UPDATE projects
+           SET quota_status = 'normal', usage_blocked_at = NULL, usage_updated_at = $2, updated_at = NOW()
+           WHERE id = $1`,
+          [projectId, nowIso],
+        )
+        const { event } = await this.appendEventTx(
+          client,
+          projectId,
+          { role: 'system', id: 'usage-quota' },
+          {
+            kind: 'milestone',
+            stageId: 'quota.unblocked',
+            label: '月卡额度生效，项目自动处理已恢复',
+            status: 'completed',
+            summary: '账户月卡额度已激活，工作室将继续为您处理。',
+            lane: 'system',
+          },
+        )
+        unblockedEvents.push(event)
+        updatedUsageSummary = evaluateUsageQuotaState({
+          policy,
+          billingMode,
+          payerType: billingCtx.account.type,
+          payerAccountId: billingCtx.account.id,
+          payerName: billingCtx.account.name,
+          inputTokens: Number(projRow.usage_input_tokens ?? 0),
+          cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+          outputTokens: Number(projRow.usage_output_tokens ?? 0),
+          billableTokens,
+          turnCount: Number(projRow.usage_turn_count ?? 0),
+          bonusTokens,
+          monthlyTokensCharged,
+          monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+          monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
+          monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+          ...(billingCtx.account.type === 'organization'
+            ? {
+                memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+                memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+              }
+            : {}),
+          overageUnitsBilled: prevUnitsBilled,
+          overageCreditsCharged: prevCreditsCharged,
+          persistedQuotaStatus: 'normal',
+          warnedAt: toIsoOrNull(projRow.usage_warned_at),
+          overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
+          blockedAt: null,
+          updatedAt: nowIso,
+        })
+      }
+      return {
+        flatRevisionFeeWaived: true,
+        unblockedEvents,
+        updatedUsageSummary,
+      }
+    }
+
+    // 4. Layer 2 & Layer 3 Metered Overage / Pure PAYG check against unified payer wallet
+    const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
+    const nonPassBillable = Math.max(0, billableTokens - monthlyTokensCharged)
 
     if (
       policy.overageMode === 'metered_overage' &&
       (prevQuotaStatus === 'blocked_insufficient_credits' ||
         prevQuotaStatus === 'metered_overage' ||
-        billableTokens >= effectiveIncluded)
+        nonPassBillable >= effectiveIncluded)
     ) {
-      // Strict lock order: caller already holds projects FOR UPDATE; lock credit_accounts SECOND.
-      const acc = await this.ensureCreditAccountTx(client, subject)
-      const overageTokens = Math.max(0, billableTokens - effectiveIncluded)
+      // Lock Order #3: credit_accounts FOR UPDATE (strictly AFTER projects & billing_subscriptions)
+      const acc = await this.ensureCreditAccountTx(client, billingCtx.walletSubject)
+      const overageTokens = Math.max(0, nonPassBillable - effectiveIncluded)
       const targetUnits =
         overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
       const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
@@ -1479,30 +3131,49 @@ export class ContainerStore {
           let remainingBalance = acc.balanceCredits
           if (unpaidBefore > 0) {
             const charged = await this.chargeCreditsTx(client, {
-              subject,
+              subject: billingCtx.walletSubject,
               projectId,
               amountCredits: unpaidBefore,
               reason: `Inline settle overage arrears (${projectId})`,
               idempotencyKey: `inline-settle:${projectId}:${prevCreditsCharged + unpaidBefore}`,
-              metadata: { overageTokens, targetUnits, totalDueCredits },
+              metadata: {
+                overageTokens,
+                targetUnits,
+                totalDueCredits,
+                billingAccountId: billingCtx.account.id,
+                actorSubject: subject,
+              },
             })
             remainingBalance = charged.account.balanceCredits
             nextCreditsCharged = prevCreditsCharged + unpaidBefore
             nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+            if (billingCtx.account.type === 'organization') {
+              await client.query(
+                `INSERT INTO billing_member_period_usage (
+                   billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
+                 ) VALUES ($1, $2, $3, 0, $4, NOW())
+                 ON CONFLICT (billing_account_id, subject, period_key)
+                 DO UPDATE SET
+                   overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged,
+                   updated_at = NOW()`,
+                [billingCtx.account.id, subject, billingCtx.periodKey, unpaidBefore],
+              )
+            }
           }
 
           const nowIso = new Date().toISOString()
+          const nextStatus: ProjectQuotaStatus = billableTokens > 0 ? 'metered_overage' : 'normal'
           await client.query(
             `UPDATE projects
-             SET quota_status = 'metered_overage',
-                 overage_credits_charged = $2,
-                 overage_units_billed = $3,
-                 usage_overage_started_at = COALESCE(usage_overage_started_at, $4),
+             SET quota_status = $2,
+                 overage_credits_charged = $3,
+                 overage_units_billed = $4,
+                 usage_overage_started_at = COALESCE(usage_overage_started_at, $5),
                  usage_blocked_at = NULL,
-                 usage_updated_at = $4,
+                 usage_updated_at = $5,
                  updated_at = NOW()
              WHERE id = $1`,
-            [projectId, nextCreditsCharged, nextUnitsBilled, nowIso],
+            [projectId, nextStatus, nextCreditsCharged, nextUnitsBilled, nowIso],
           )
 
           const { event } = await this.appendEventTx(
@@ -1512,7 +3183,7 @@ export class ContainerStore {
             {
               kind: 'milestone',
               stageId: 'quota.unblocked',
-              label: '已恢复按量超额处理',
+              label: '已恢复按量处理',
               status: 'completed',
               summary:
                 unpaidBefore > 0
@@ -1521,19 +3192,34 @@ export class ContainerStore {
               lane: 'system',
             },
           )
+          unblockedEvents.push(event)
 
-          const updatedUsageSummary = evaluateUsageQuotaState({
+          updatedUsageSummary = evaluateUsageQuotaState({
             policy,
+            billingMode,
+            payerType: billingCtx.account.type,
+            payerAccountId: billingCtx.account.id,
+            payerName: billingCtx.account.name,
             inputTokens: Number(projRow.usage_input_tokens ?? 0),
             cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
             outputTokens: Number(projRow.usage_output_tokens ?? 0),
             billableTokens,
             turnCount: Number(projRow.usage_turn_count ?? 0),
             bonusTokens,
+            monthlyTokensCharged,
+            monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+            monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
+            monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+            ...(billingCtx.account.type === 'organization'
+              ? {
+                  memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+                  memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+                }
+              : {}),
             overageUnitsBilled: nextUnitsBilled,
             overageCreditsCharged: nextCreditsCharged,
             availableBalanceCredits: remainingBalance,
-            persistedQuotaStatus: 'metered_overage',
+            persistedQuotaStatus: nextStatus,
             warnedAt: toIsoOrNull(projRow.usage_warned_at),
             overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at) ?? nowIso,
             blockedAt: null,
@@ -1541,7 +3227,7 @@ export class ContainerStore {
           })
           return {
             flatRevisionFeeWaived: updatedUsageSummary.flatRevisionFeeWaived,
-            unblockedEvents: [event],
+            unblockedEvents,
             updatedUsageSummary,
           }
         }
@@ -1549,42 +3235,50 @@ export class ContainerStore {
         throw new HttpError(
           402,
           'insufficient_credits_for_overage',
-          '项目已进入按量超额阶段，当前账户余额不足，已暂停自动处理。请充值后继续。',
+          '当前账户余额不足，已暂停自动处理。请充值或开通月卡后继续。',
           {
             quotaStatus: 'blocked_insufficient_credits',
             requiredCredits: unpaidBefore + minCredits,
             unpaidOverageCredits: unpaidBefore,
             minCreditsToContinue: minCredits,
             availableCredits: acc.balanceCredits,
+            billingAccountId: billingCtx.account.id,
           },
         )
       }
 
-      // Cross-project wallet drain check while in metered_overage
+      // Cross-project wallet drain or zero-balance PAYG check
       if (unpaidBefore > 0 || acc.balanceCredits < minCredits) {
         throw new HttpError(
           402,
           'insufficient_credits_for_overage',
-          '账户余额不足以继续按量超额计费，已暂停自动处理。请充值后继续。',
+          '当前账户余额不足以继续按量计费，已暂停自动处理。请充值或开通月卡后继续。',
           {
             quotaStatus: 'blocked_insufficient_credits',
             requiredCredits: unpaidBefore + minCredits,
             unpaidOverageCredits: unpaidBefore,
             minCreditsToContinue: minCredits,
             availableCredits: acc.balanceCredits,
+            billingAccountId: billingCtx.account.id,
             syncBlocked: true,
           },
         )
       }
 
       return {
-        flatRevisionFeeWaived: Boolean(policy.waiveFlatRevisionFeeInOverage),
-        unblockedEvents: [],
-        updatedUsageSummary: null,
+        flatRevisionFeeWaived: Boolean(
+          billingMode === 'payg' || policy.waiveFlatRevisionFeeInOverage,
+        ),
+        unblockedEvents,
+        updatedUsageSummary,
       }
     }
 
-    return { flatRevisionFeeWaived: false, unblockedEvents: [], updatedUsageSummary: null }
+    return {
+      flatRevisionFeeWaived: billingMode === 'payg',
+      unblockedEvents,
+      updatedUsageSummary,
+    }
   }
 
   async reportProjectUsage(
@@ -1603,6 +3297,7 @@ export class ContainerStore {
   }> {
     const body = ReportProjectUsageRequestSchema.parse(rawBody)
     const policy = this.getUsageQuotaPolicy()
+    const billingMode = this.getBillingMode()
 
     const result = await withTransaction(this.pool, async (client) => {
       // Lock Order #1: projects FOR UPDATE
@@ -1615,6 +3310,11 @@ export class ContainerStore {
       const projRow = projRes.rows[0]
       const subject = String(projRow.subject)
       const agentId = agentIdHeader ?? (projRow.claimed_by ? String(projRow.claimed_by) : 'agent')
+
+      // Lock Order #2: billing_subscriptions FOR UPDATE (via resolveProjectBillingContextTx)
+      const billingCtx = await this.resolveProjectBillingContextTx(client, projRow, {
+        lockSubscription: true,
+      })
 
       // Idempotency check on (project_id, idempotency_key)
       const dupRes = await client.query(
@@ -1632,20 +3332,37 @@ export class ContainerStore {
         }
         let availBalance: number | undefined
         if (policy?.overageMode === 'metered_overage') {
-          const acc = await this.ensureCreditAccountTx(client, subject)
+          const acc = await this.ensureCreditAccountTx(client, billingCtx.walletSubject)
           availBalance = acc.balanceCredits
         }
-        const existingProject = this.mapProjectRow(projRow, availBalance)
+        const overlay = this.buildBillingOverlayFromContext(billingCtx, {
+          availableBalanceCredits: availBalance,
+        })
+        const existingProject = this.mapProjectRow(projRow, availBalance, overlay)
         const existingSummary =
           existingProject.usageSummary ??
           evaluateUsageQuotaState({
             policy,
+            billingMode,
+            payerType: billingCtx.account.type,
+            payerAccountId: billingCtx.account.id,
+            payerName: billingCtx.account.name,
             inputTokens: Number(projRow.usage_input_tokens ?? 0),
             cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
             outputTokens: Number(projRow.usage_output_tokens ?? 0),
             billableTokens: Number(projRow.usage_billable_tokens ?? 0),
             turnCount: Number(projRow.usage_turn_count ?? 0),
             bonusTokens: Number(projRow.bonus_tokens ?? 0),
+            monthlyTokensCharged: Number(projRow.usage_monthly_pass_tokens ?? 0),
+            monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+            monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
+            monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+            ...(billingCtx.account.type === 'organization'
+              ? {
+                  memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+                  memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+                }
+              : {}),
             overageUnitsBilled: Number(projRow.overage_units_billed ?? 0),
             overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
             availableBalanceCredits: availBalance,
@@ -1743,8 +3460,48 @@ export class ContainerStore {
       const nextBillable = Number(projRow.usage_billable_tokens ?? 0) + deltaBillableTokens
       const nextTurns = Number(projRow.usage_turn_count ?? 0) + effectiveTurnCount
       const bonusTokens = Number(projRow.bonus_tokens ?? 0)
+      const prevMonthlyPassTokens = Number(projRow.usage_monthly_pass_tokens ?? 0)
       const prevUnitsBilled = Number(projRow.overage_units_billed ?? 0)
       const prevCreditsCharged = Number(projRow.overage_credits_charged ?? 0)
+
+      // Organization per-member monthly usage attribution
+      let nextMemberTokensUsed = billingCtx.memberMonthlyTokensUsed
+      if (billingCtx.account.type === 'organization' && deltaBillableTokens > 0) {
+        const memUpsert = await client.query(
+          `INSERT INTO billing_member_period_usage (
+             billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
+           ) VALUES ($1, $2, $3, $4, 0, NOW())
+           ON CONFLICT (billing_account_id, subject, period_key)
+           DO UPDATE SET
+             billable_tokens = billing_member_period_usage.billable_tokens + EXCLUDED.billable_tokens,
+             updated_at = NOW()
+           RETURNING billable_tokens`,
+          [billingCtx.account.id, subject, billingCtx.periodKey, deltaBillableTokens],
+        )
+        nextMemberTokensUsed = Number(memUpsert.rows[0]?.billable_tokens ?? nextMemberTokensUsed)
+      }
+
+      // Layer 1: Active Monthly Pass Pool deduction (0 wallet credits!)
+      let passAbsorbed = 0
+      let nextSubTokensUsed = billingCtx.subscription ? billingCtx.subscription.monthlyTokensUsed : 0
+      if (billingCtx.subscription && deltaBillableTokens > 0) {
+        const subRemaining = Math.max(
+          0,
+          billingCtx.subscription.monthlyTokensTotal - billingCtx.subscription.monthlyTokensUsed,
+        )
+        passAbsorbed = Math.min(deltaBillableTokens, subRemaining)
+        if (passAbsorbed > 0) {
+          await client.query(
+            `UPDATE billing_subscriptions
+             SET monthly_tokens_used = monthly_tokens_used + $2, updated_at = NOW()
+             WHERE id = $1`,
+            [billingCtx.subscription.id, passAbsorbed],
+          )
+          nextSubTokensUsed += passAbsorbed
+        }
+      }
+      const nextMonthlyPassTokens = prevMonthlyPassTokens + passAbsorbed
+      const nonPassBillable = Math.max(0, nextBillable - nextMonthlyPassTokens)
 
       let nextUnitsBilled = prevUnitsBilled
       let nextCreditsCharged = prevCreditsCharged
@@ -1752,13 +3509,13 @@ export class ContainerStore {
       let ledgerEntry: CreditLedgerEntry | null = null
       let availableBalanceCredits: number | undefined
 
-      // Lock Order #2: credit_accounts FOR UPDATE (strictly AFTER projects FOR UPDATE)
+      // Lock Order #3: Layer 2 & Layer 3 -> credit_accounts FOR UPDATE (strictly AFTER projects & billing_subscriptions)
       if (policy?.overageMode === 'metered_overage') {
-        const acc = await this.ensureCreditAccountTx(client, subject)
+        const acc = await this.ensureCreditAccountTx(client, billingCtx.walletSubject)
         availableBalanceCredits = acc.balanceCredits
 
         const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
-        const overageTokens = Math.max(0, nextBillable - effectiveIncluded)
+        const overageTokens = Math.max(0, nonPassBillable - effectiveIncluded)
         const targetUnits =
           overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
         const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
@@ -1767,10 +3524,13 @@ export class ContainerStore {
 
         if (chargeNow > 0) {
           const charged = await this.chargeCreditsTx(client, {
-            subject,
+            subject: billingCtx.walletSubject,
             projectId,
             amountCredits: chargeNow,
-            reason: `Metered overage charge (${targetUnits} units, ${projectId})`,
+            reason:
+              effectiveIncluded === 0
+                ? `按量计费扣费（${targetUnits} 计量单位，${projectId}）`
+                : `Metered overage charge (${targetUnits} units, ${projectId})`,
             idempotencyKey: `usage:${projectId}:${body.idempotencyKey}`,
             metadata: {
               overageTokens,
@@ -1778,6 +3538,9 @@ export class ContainerStore {
               totalDueCredits,
               reportIdempotencyKey: body.idempotencyKey,
               lane: body.lane ?? null,
+              billingAccountId: billingCtx.account.id,
+              actorSubject: subject,
+              monthlyPassAbsorbed: passAbsorbed,
             },
           })
           chargedCredits = chargeNow
@@ -1785,6 +3548,19 @@ export class ContainerStore {
           availableBalanceCredits = charged.account.balanceCredits
           nextCreditsCharged = prevCreditsCharged + chargeNow
           nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+
+          if (billingCtx.account.type === 'organization') {
+            await client.query(
+              `INSERT INTO billing_member_period_usage (
+                 billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
+               ) VALUES ($1, $2, $3, 0, $4, NOW())
+               ON CONFLICT (billing_account_id, subject, period_key)
+               DO UPDATE SET
+                 overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged,
+                 updated_at = NOW()`,
+              [billingCtx.account.id, subject, billingCtx.periodKey, chargeNow],
+            )
+          }
         }
       }
 
@@ -1795,12 +3571,26 @@ export class ContainerStore {
 
       const evaluated = evaluateUsageQuotaState({
         policy,
+        billingMode,
+        payerType: billingCtx.account.type,
+        payerAccountId: billingCtx.account.id,
+        payerName: billingCtx.account.name,
         inputTokens: nextInput,
         cacheReadTokens: nextCacheRead,
         outputTokens: nextOutput,
         billableTokens: nextBillable,
         turnCount: nextTurns,
         bonusTokens,
+        monthlyTokensCharged: nextMonthlyPassTokens,
+        monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+        monthlyPassTokensUsed: nextSubTokensUsed,
+        monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+        ...(billingCtx.account.type === 'organization'
+          ? {
+              memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+              memberMonthlyTokensUsed: nextMemberTokensUsed,
+            }
+          : {}),
         overageUnitsBilled: nextUnitsBilled,
         overageCreditsCharged: nextCreditsCharged,
         availableBalanceCredits,
@@ -1819,15 +3609,15 @@ export class ContainerStore {
       let nextBlockedAt = nowBlocked ? (prevBlockedAt ?? nowIso) : null
       const emittedEvents: ProjectEvent[] = []
 
-      if (policy) {
-        if (!prevWarnedAt && evaluated.quotaStatus === 'warning') {
+      if (policy || evaluated.quotaStatus === 'blocked_member_limit') {
+        if (policy && !prevWarnedAt && evaluated.quotaStatus === 'warning') {
           nextWarnedAt = nowIso
           const warnSummary =
             policy.overageMode === 'metered_overage'
-              ? `本项目包含额度已使用 ${evaluated.usagePercent}%（${nextBillable.toLocaleString('en-US')} / ${evaluated.effectiveIncludedTokens.toLocaleString('en-US')}）。超出包含额度后将自动切换为按量计费（每 ${policy.overageUnitTokens.toLocaleString('en-US')} 计量单位 ¥${(policy.overageCreditsPerUnit / 100).toFixed(2)}）${policy.waiveFlatRevisionFeeInOverage ? '，并免收固定修改费' : ''}。`
+              ? `本项目包含额度已使用 ${evaluated.usagePercent}%（${nonPassBillable.toLocaleString('en-US')} / ${evaluated.effectiveIncludedTokens.toLocaleString('en-US')}）。超出包含额度后将自动切换为按量计费（每 ${policy.overageUnitTokens.toLocaleString('en-US')} 计量单位 ¥${(policy.overageCreditsPerUnit / 100).toFixed(2)}）${policy.waiveFlatRevisionFeeInOverage ? '，并免收固定修改费' : ''}。`
               : policy.overageMode === 'hard_stop'
-                ? `本项目包含额度已使用 ${evaluated.usagePercent}%（${nextBillable.toLocaleString('en-US')} / ${evaluated.effectiveIncludedTokens.toLocaleString('en-US')}），用完后将暂停自动处理。`
-                : `本项目包含额度已使用 ${evaluated.usagePercent}%（${nextBillable.toLocaleString('en-US')} / ${evaluated.effectiveIncludedTokens.toLocaleString('en-US')}）。`
+                ? `本项目包含额度已使用 ${evaluated.usagePercent}%（${nonPassBillable.toLocaleString('en-US')} / ${evaluated.effectiveIncludedTokens.toLocaleString('en-US')}），用完后将暂停自动处理。`
+                : `本项目包含额度已使用 ${evaluated.usagePercent}%（${nonPassBillable.toLocaleString('en-US')} / ${evaluated.effectiveIncludedTokens.toLocaleString('en-US')}）。`
           const { event } = await this.appendEventTx(
             client,
             projectId,
@@ -1845,7 +3635,12 @@ export class ContainerStore {
           emittedEvents.push(event)
         }
 
-        if (!prevOverageStartedAt && evaluated.quotaStatus === 'metered_overage') {
+        if (
+          policy &&
+          !prevOverageStartedAt &&
+          evaluated.quotaStatus === 'metered_overage' &&
+          evaluated.effectiveIncludedTokens > 0
+        ) {
           nextOverageStartedAt = nowIso
           if (!nextWarnedAt) nextWarnedAt = nowIso
           const { event } = await this.appendEventTx(
@@ -1866,25 +3661,30 @@ export class ContainerStore {
 
         if (
           (!wasBlocked && nowBlocked) ||
-          (prevQuotaStatus === 'blocked_insufficient_credits' &&
-            evaluated.quotaStatus === 'blocked_hard_cap')
+          (wasBlocked && nowBlocked && prevQuotaStatus !== evaluated.quotaStatus)
         ) {
           nextBlockedAt = nowIso
           if (!nextWarnedAt) nextWarnedAt = nowIso
+          const stageId =
+            evaluated.quotaStatus === 'blocked_hard_cap'
+              ? 'quota.blocked_hard_cap'
+              : evaluated.quotaStatus === 'blocked_member_limit'
+                ? 'quota.blocked_member_limit'
+                : 'quota.blocked_insufficient_credits'
+          const label =
+            evaluated.quotaStatus === 'blocked_hard_cap'
+              ? '项目额度已达上限'
+              : evaluated.quotaStatus === 'blocked_member_limit'
+                ? '个人月度限额已达上限'
+                : '余额不足已暂停自动处理'
           const { event } = await this.appendEventTx(
             client,
             projectId,
             { role: 'system', id: 'usage-quota' },
             {
               kind: 'milestone',
-              stageId:
-                evaluated.quotaStatus === 'blocked_hard_cap'
-                  ? 'quota.blocked_hard_cap'
-                  : 'quota.blocked_insufficient_credits',
-              label:
-                evaluated.quotaStatus === 'blocked_hard_cap'
-                  ? '项目额度已达上限'
-                  : '余额不足已暂停自动处理',
+              stageId,
+              label,
               status: 'blocked',
               summary: evaluated.blockReason ?? '项目自动处理已暂停。',
               lane: 'system',
@@ -1912,11 +3712,13 @@ export class ContainerStore {
 
       await client.query(
         `UPDATE projects
-         SET quota_status = $2,
+         SET billing_account_id = COALESCE(billing_account_id, $14),
+             quota_status = $2,
              usage_input_tokens = $3,
              usage_cache_read_tokens = $4,
              usage_output_tokens = $5,
              usage_billable_tokens = $6,
+             usage_monthly_pass_tokens = $15,
              usage_turn_count = $7,
              overage_units_billed = $8,
              overage_credits_charged = $9,
@@ -1940,25 +3742,29 @@ export class ContainerStore {
           nextOverageStartedAt,
           nextBlockedAt,
           nowIso,
+          billingCtx.account.id,
+          nextMonthlyPassTokens,
         ],
       )
 
       const reportId = `urg_${randomUUID().slice(0, 12)}`
       await client.query(
         `INSERT INTO project_usage_reports (
-           id, project_id, subject, agent_id, idempotency_key,
+           id, project_id, subject, billing_account_id, actor_subject, agent_id, idempotency_key,
            lane, runner, model, conversation_id, step_from, step_to, applied_steps,
-           input_tokens, cache_read_tokens, output_tokens, billable_tokens, turn_count,
-           charged_credits, ledger_entry_id, quota_status_after, metadata, created_at
+           input_tokens, cache_read_tokens, output_tokens, billable_tokens, monthly_pass_tokens_delta,
+           turn_count, charged_credits, ledger_entry_id, quota_status_after, metadata, created_at
          ) VALUES (
-           $1, $2, $3, $4, $5,
-           $6, $7, $8, $9, $10, $11, $12,
-           $13, $14, $15, $16, $17,
-           $18, $19, $20, $21::jsonb, NOW()
+           $1, $2, $3, $4, $5, $6, $7,
+           $8, $9, $10, $11, $12, $13, $14,
+           $15, $16, $17, $18, $19,
+           $20, $21, $22, $23, $24::jsonb, NOW()
          )`,
         [
           reportId,
           projectId,
+          subject,
+          billingCtx.account.id,
           subject,
           agentId,
           body.idempotencyKey,
@@ -1973,6 +3779,7 @@ export class ContainerStore {
           deltaCacheRead,
           deltaOutput,
           deltaBillableTokens,
+          passAbsorbed,
           effectiveTurnCount,
           chargedCredits,
           ledgerEntry?.id ?? null,
@@ -1982,7 +3789,12 @@ export class ContainerStore {
       )
 
       const refreshed = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
-      const updatedProject = this.mapProjectRow(refreshed.rows[0]!, availableBalanceCredits)
+      const overlay = this.buildBillingOverlayFromContext(billingCtx, {
+        monthlyPassTokensUsed: nextSubTokensUsed,
+        memberMonthlyTokensUsed: nextMemberTokensUsed,
+        availableBalanceCredits,
+      })
+      const updatedProject = this.mapProjectRow(refreshed.rows[0]!, availableBalanceCredits, overlay)
       const finalSummary: ProjectUsageSummary = {
         ...evaluated,
         warnedAt: nextWarnedAt,
@@ -2014,7 +3826,68 @@ export class ContainerStore {
   }
 
   async reconcileBlockedProjectsForSubject(
-    subject: string,
+    walletOrPersonalSubject: string,
+  ): Promise<
+    Array<{
+      projectId: string
+      unblocked: boolean
+      chargedCredits: number
+      usageSummary: ProjectUsageSummary
+    }>
+  > {
+    if (walletOrPersonalSubject.startsWith('org:')) {
+      return this.reconcileBlockedProjectsForBillingAccount(walletOrPersonalSubject.slice(4))
+    }
+    const { rows } = await this.pool.query(
+      `SELECT id FROM billing_accounts WHERE wallet_subject = $1 LIMIT 1`,
+      [walletOrPersonalSubject],
+    )
+    if (rows[0]) {
+      return this.reconcileBlockedProjectsForBillingAccount(String(rows[0].id))
+    }
+    return this.reconcileBlockedProjectsByPredicate(
+      `subject = $1 AND billing_account_id IS NULL AND quota_status = 'blocked_insufficient_credits' AND purged_at IS NULL AND status NOT IN ('cancelled', 'completed')`,
+      [walletOrPersonalSubject],
+    )
+  }
+
+  async reconcileBlockedProjectsForBillingAccount(
+    billingAccountId: string,
+  ): Promise<
+    Array<{
+      projectId: string
+      unblocked: boolean
+      chargedCredits: number
+      usageSummary: ProjectUsageSummary
+    }>
+  > {
+    const accRes = await this.pool.query(`SELECT * FROM billing_accounts WHERE id = $1`, [
+      billingAccountId,
+    ])
+    const accRow = accRes.rows[0]
+    if (!accRow) return []
+
+    if (accRow.type === 'personal') {
+      return this.reconcileBlockedProjectsByPredicate(
+        `(billing_account_id = $1 OR (billing_account_id IS NULL AND subject = $2))
+         AND quota_status = 'blocked_insufficient_credits'
+         AND purged_at IS NULL
+         AND status NOT IN ('cancelled', 'completed')`,
+        [billingAccountId, String(accRow.owner_subject)],
+      )
+    }
+    return this.reconcileBlockedProjectsByPredicate(
+      `billing_account_id = $1
+       AND quota_status = 'blocked_insufficient_credits'
+       AND purged_at IS NULL
+       AND status NOT IN ('cancelled', 'completed')`,
+      [billingAccountId],
+    )
+  }
+
+  private async reconcileBlockedProjectsByPredicate(
+    whereClause: string,
+    params: unknown[],
   ): Promise<
     Array<{
       projectId: string
@@ -2027,15 +3900,11 @@ export class ContainerStore {
     if (!policy || policy.overageMode !== 'metered_overage') {
       return []
     }
+    const billingMode = this.getBillingMode()
 
     const candidates = await this.pool.query(
-      `SELECT id FROM projects
-       WHERE subject = $1
-         AND quota_status = 'blocked_insufficient_credits'
-         AND purged_at IS NULL
-         AND status NOT IN ('cancelled', 'completed')
-       ORDER BY updated_at DESC`,
-      [subject],
+      `SELECT id FROM projects WHERE ${whereClause} ORDER BY updated_at DESC`,
+      params,
     )
     const results: Array<{
       projectId: string
@@ -2047,7 +3916,7 @@ export class ContainerStore {
     for (const row of candidates.rows) {
       const projectId = String(row.id)
       const outcome = await withTransaction(this.pool, async (client) => {
-        // Strict lock order: projects FOR UPDATE FIRST, credit_accounts FOR UPDATE SECOND
+        // Strict lock order: projects -> billing_subscriptions -> credit_accounts
         const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
           projectId,
         ])
@@ -2062,16 +3931,22 @@ export class ContainerStore {
           return null
         }
 
-        const acc = await this.ensureCreditAccountTx(client, subject)
+        const subject = String(projRow.subject)
+        const billingCtx = await this.resolveProjectBillingContextTx(client, projRow, {
+          lockSubscription: true,
+        })
+        const acc = await this.ensureCreditAccountTx(client, billingCtx.walletSubject)
         let balance = acc.balanceCredits
 
         const billableTokens = Number(projRow.usage_billable_tokens ?? 0)
         const bonusTokens = Number(projRow.bonus_tokens ?? 0)
+        const monthlyTokensCharged = Number(projRow.usage_monthly_pass_tokens ?? 0)
         const prevCreditsCharged = Number(projRow.overage_credits_charged ?? 0)
         const prevUnitsBilled = Number(projRow.overage_units_billed ?? 0)
 
         const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
-        const overageTokens = Math.max(0, billableTokens - effectiveIncluded)
+        const nonPassBillable = Math.max(0, billableTokens - monthlyTokensCharged)
+        const overageTokens = Math.max(0, nonPassBillable - effectiveIncluded)
         const targetUnits =
           overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
         const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
@@ -2083,27 +3958,60 @@ export class ContainerStore {
 
         if (chargeNow > 0) {
           const charged = await this.chargeCreditsTx(client, {
-            subject,
+            subject: billingCtx.walletSubject,
             projectId,
             amountCredits: chargeNow,
             reason: `Auto-settle overage arrears on top-up (${projectId})`,
             idempotencyKey: `reconcile:${projectId}:${prevCreditsCharged + chargeNow}`,
-            metadata: { overageTokens, targetUnits, totalDueCredits },
+            metadata: {
+              overageTokens,
+              targetUnits,
+              totalDueCredits,
+              billingAccountId: billingCtx.account.id,
+              actorSubject: subject,
+            },
           })
           balance = charged.account.balanceCredits
           nextCreditsCharged = prevCreditsCharged + chargeNow
           nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+
+          if (billingCtx.account.type === 'organization') {
+            await client.query(
+              `INSERT INTO billing_member_period_usage (
+                 billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
+               ) VALUES ($1, $2, $3, 0, $4, NOW())
+               ON CONFLICT (billing_account_id, subject, period_key)
+               DO UPDATE SET
+                 overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged,
+                 updated_at = NOW()`,
+              [billingCtx.account.id, subject, billingCtx.periodKey, chargeNow],
+            )
+          }
         }
 
         const nowIso = new Date().toISOString()
         const evaluated = evaluateUsageQuotaState({
           policy,
+          billingMode,
+          payerType: billingCtx.account.type,
+          payerAccountId: billingCtx.account.id,
+          payerName: billingCtx.account.name,
           inputTokens: Number(projRow.usage_input_tokens ?? 0),
           cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
           outputTokens: Number(projRow.usage_output_tokens ?? 0),
           billableTokens,
           turnCount: Number(projRow.usage_turn_count ?? 0),
           bonusTokens,
+          monthlyTokensCharged,
+          monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+          monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
+          monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+          ...(billingCtx.account.type === 'organization'
+            ? {
+                memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+                memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+              }
+            : {}),
           overageUnitsBilled: nextUnitsBilled,
           overageCreditsCharged: nextCreditsCharged,
           availableBalanceCredits: balance,
@@ -2141,6 +4049,9 @@ export class ContainerStore {
               nowIso,
             ],
           )
+          const hasPass =
+            billingCtx.subscription &&
+            billingCtx.subscription.monthlyTokensTotal > billingCtx.subscription.monthlyTokensUsed
           const { event } = await this.appendEventTx(
             client,
             projectId,
@@ -2148,12 +4059,14 @@ export class ContainerStore {
             {
               kind: 'milestone',
               stageId: 'quota.unblocked',
-              label: '充值到账，项目自动处理已恢复',
+              label: hasPass ? '月卡已激活，项目自动处理已恢复' : '充值到账，项目自动处理已恢复',
               status: 'completed',
               summary:
                 chargeNow > 0
                   ? `已自动结算待付超额费用（¥${(chargeNow / 100).toFixed(2)}），工作室将继续处理您的项目。`
-                  : '账户余额已充足，工作室将继续处理您的项目。',
+                  : hasPass
+                    ? '月卡算力已激活，工作室将继续处理您的项目。'
+                    : '账户余额已充足，工作室将继续处理您的项目。',
               lane: 'system',
             },
           )
@@ -2211,6 +4124,130 @@ export class ContainerStore {
     return results
   }
 
+  async reconcileBlockedProjectsForMember(
+    billingAccountId: string,
+    memberSubject: string,
+  ): Promise<Array<{ projectId: string; usageSummary: ProjectUsageSummary }>> {
+    const policy = this.getUsageQuotaPolicy()
+    const billingMode = this.getBillingMode()
+    const candidates = await this.pool.query(
+      `SELECT id FROM projects
+       WHERE billing_account_id = $1
+         AND subject = $2
+         AND quota_status = 'blocked_member_limit'
+         AND purged_at IS NULL
+         AND status NOT IN ('cancelled', 'completed')
+       ORDER BY updated_at DESC`,
+      [billingAccountId, memberSubject],
+    )
+
+    const unblocked: Array<{ projectId: string; usageSummary: ProjectUsageSummary }> = []
+
+    for (const row of candidates.rows) {
+      const projectId = String(row.id)
+      const outcome = await withTransaction(this.pool, async (client) => {
+        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+          projectId,
+        ])
+        const projRow = projRes.rows[0]
+        if (!projRow || projRow.quota_status !== 'blocked_member_limit') return null
+
+        const billingCtx = await this.resolveProjectBillingContextTx(client, projRow, {
+          lockSubscription: false,
+        })
+        let availableBalanceCredits: number | undefined
+        if (policy?.overageMode === 'metered_overage') {
+          const acc = await this.ensureCreditAccountTx(client, billingCtx.walletSubject)
+          availableBalanceCredits = acc.balanceCredits
+        }
+
+        const nowIso = new Date().toISOString()
+        const evaluated = evaluateUsageQuotaState({
+          policy,
+          billingMode,
+          payerType: billingCtx.account.type,
+          payerAccountId: billingCtx.account.id,
+          payerName: billingCtx.account.name,
+          inputTokens: Number(projRow.usage_input_tokens ?? 0),
+          cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+          outputTokens: Number(projRow.usage_output_tokens ?? 0),
+          billableTokens: Number(projRow.usage_billable_tokens ?? 0),
+          turnCount: Number(projRow.usage_turn_count ?? 0),
+          bonusTokens: Number(projRow.bonus_tokens ?? 0),
+          monthlyTokensCharged: Number(projRow.usage_monthly_pass_tokens ?? 0),
+          monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+          monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
+          monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+          memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+          memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+          overageUnitsBilled: Number(projRow.overage_units_billed ?? 0),
+          overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
+          availableBalanceCredits,
+          persistedQuotaStatus: 'blocked_member_limit',
+          warnedAt: toIsoOrNull(projRow.usage_warned_at),
+          overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
+          blockedAt: toIsoOrNull(projRow.usage_blocked_at),
+          updatedAt: nowIso,
+        })
+
+        if (evaluated.quotaStatus === 'blocked_member_limit') {
+          return null
+        }
+
+        const nextBlockedAt = evaluated.blocked
+          ? (toIsoOrNull(projRow.usage_blocked_at) ?? nowIso)
+          : null
+        await client.query(
+          `UPDATE projects
+           SET quota_status = $2,
+               usage_blocked_at = $3,
+               usage_updated_at = $4,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [projectId, evaluated.quotaStatus, nextBlockedAt, nowIso],
+        )
+
+        let emittedEvent: ProjectEvent | null = null
+        if (!evaluated.blocked) {
+          const { event } = await this.appendEventTx(
+            client,
+            projectId,
+            { role: 'system', id: 'usage-quota' },
+            {
+              kind: 'milestone',
+              stageId: 'quota.unblocked',
+              label: '成员月度限额已调整，项目自动处理已恢复',
+              status: 'completed',
+              summary: '企业管理员已调整您的月度额度上限，工作室将继续处理您的项目。',
+              lane: 'system',
+            },
+          )
+          emittedEvent = event
+        }
+
+        return {
+          projectId,
+          usageSummary: {
+            ...evaluated,
+            blockedAt: nextBlockedAt,
+            updatedAt: nowIso,
+          },
+          emittedEvent,
+        }
+      })
+
+      if (outcome) {
+        if (outcome.emittedEvent) this.notifyProject(outcome.projectId, outcome.emittedEvent)
+        this.notifyUsageStatus(outcome.projectId, outcome.usageSummary)
+        if (!outcome.usageSummary.blocked) {
+          unblocked.push({ projectId: outcome.projectId, usageSummary: outcome.usageSummary })
+        }
+      }
+    }
+
+    return unblocked
+  }
+
   async grantProjectQuotaBonus(
     projectId: string,
     rawBody: unknown,
@@ -2223,6 +4260,7 @@ export class ContainerStore {
   }> {
     const body = GrantProjectQuotaRequestSchema.parse(rawBody)
     const policy = this.getUsageQuotaPolicy()
+    const billingMode = this.getBillingMode()
 
     const result = await withTransaction(this.pool, async (client) => {
       const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
@@ -2232,12 +4270,14 @@ export class ContainerStore {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
       const projRow = projRes.rows[0]
-      const subject = String(projRow.subject)
+      const billingCtx = await this.resolveProjectBillingContextTx(client, projRow, {
+        lockSubscription: false,
+      })
       const eventIdemKey = body.idempotencyKey ? `quota-grant:${body.idempotencyKey}` : undefined
 
       let availableBalanceCredits: number | undefined
       if (policy?.overageMode === 'metered_overage') {
-        const acc = await this.ensureCreditAccountTx(client, subject)
+        const acc = await this.ensureCreditAccountTx(client, billingCtx.walletSubject)
         availableBalanceCredits = acc.balanceCredits
       }
 
@@ -2247,11 +4287,15 @@ export class ContainerStore {
           [projectId, eventIdemKey],
         )
         if (dupRes.rows[0]) {
-          const existingProject = this.mapProjectRow(projRow, availableBalanceCredits)
+          const overlay = this.buildBillingOverlayFromContext(billingCtx, {
+            availableBalanceCredits,
+          })
+          const existingProject = this.mapProjectRow(projRow, availableBalanceCredits, overlay)
           const existingSummary =
             existingProject.usageSummary ??
             evaluateUsageQuotaState({
               policy,
+              billingMode,
               billableTokens: Number(projRow.usage_billable_tokens ?? 0),
               bonusTokens: Number(projRow.bonus_tokens ?? 0),
               availableBalanceCredits,
@@ -2274,12 +4318,26 @@ export class ContainerStore {
 
       const evaluated = evaluateUsageQuotaState({
         policy,
+        billingMode,
+        payerType: billingCtx.account.type,
+        payerAccountId: billingCtx.account.id,
+        payerName: billingCtx.account.name,
         inputTokens: Number(projRow.usage_input_tokens ?? 0),
         cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
         outputTokens: Number(projRow.usage_output_tokens ?? 0),
         billableTokens: Number(projRow.usage_billable_tokens ?? 0),
         turnCount: Number(projRow.usage_turn_count ?? 0),
         bonusTokens: nextBonus,
+        monthlyTokensCharged: Number(projRow.usage_monthly_pass_tokens ?? 0),
+        monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+        monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
+        monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+        ...(billingCtx.account.type === 'organization'
+          ? {
+              memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+              memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+            }
+          : {}),
         overageUnitsBilled: Number(projRow.overage_units_billed ?? 0),
         overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
         availableBalanceCredits,
@@ -2322,7 +4380,10 @@ export class ContainerStore {
       )
 
       const refreshed = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
-      const updatedProject = this.mapProjectRow(refreshed.rows[0]!, availableBalanceCredits)
+      const overlay = this.buildBillingOverlayFromContext(billingCtx, {
+        availableBalanceCredits,
+      })
+      const updatedProject = this.mapProjectRow(refreshed.rows[0]!, availableBalanceCredits, overlay)
       const finalSummary: ProjectUsageSummary = {
         ...evaluated,
         blockedAt: nextBlockedAt,
@@ -2372,33 +4433,29 @@ export class ContainerStore {
       throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
     }
 
+    const enriched = await this.enrichProjectRows([row])
+    const project = enriched[0]!
     const policy = this.getUsageQuotaPolicy()
-    let availableBalanceCredits: number | undefined
-    if (policy?.overageMode === 'metered_overage') {
-      const accRes = await this.pool.query(
-        `SELECT balance_credits FROM credit_accounts WHERE subject = $1`,
-        [subject],
-      )
-      availableBalanceCredits = accRes.rows[0] ? Number(accRes.rows[0].balance_credits) : 0
-    }
-
-    const usageSummary = evaluateUsageQuotaState({
-      policy,
-      inputTokens: Number(row.usage_input_tokens ?? 0),
-      cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
-      outputTokens: Number(row.usage_output_tokens ?? 0),
-      billableTokens: Number(row.usage_billable_tokens ?? 0),
-      turnCount: Number(row.usage_turn_count ?? 0),
-      bonusTokens: Number(row.bonus_tokens ?? 0),
-      overageUnitsBilled: Number(row.overage_units_billed ?? 0),
-      overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
-      availableBalanceCredits,
-      persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
-      warnedAt: toIsoOrNull(row.usage_warned_at),
-      overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
-      blockedAt: toIsoOrNull(row.usage_blocked_at),
-      updatedAt: toIsoOrNull(row.usage_updated_at),
-    })
+    const usageSummary =
+      project.usageSummary ??
+      evaluateUsageQuotaState({
+        policy,
+        billingMode: this.getBillingMode(),
+        inputTokens: Number(row.usage_input_tokens ?? 0),
+        cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
+        outputTokens: Number(row.usage_output_tokens ?? 0),
+        billableTokens: Number(row.usage_billable_tokens ?? 0),
+        turnCount: Number(row.usage_turn_count ?? 0),
+        bonusTokens: Number(row.bonus_tokens ?? 0),
+        monthlyTokensCharged: Number(row.usage_monthly_pass_tokens ?? 0),
+        overageUnitsBilled: Number(row.overage_units_billed ?? 0),
+        overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
+        persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
+        warnedAt: toIsoOrNull(row.usage_warned_at),
+        overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
+        blockedAt: toIsoOrNull(row.usage_blocked_at),
+        updatedAt: toIsoOrNull(row.usage_updated_at),
+      })
 
     // Customer-safe history: intentionally omits agent_id, conversation_id, runner, model, metadata
     const histRes = await this.pool.query(
@@ -2507,6 +4564,8 @@ export class ContainerStore {
       } catch (err) {
         if (err instanceof HttpError && err.details?.syncBlocked) {
           await this.markProjectBlockedInsufficientCredits(input.projectId)
+        } else if (err instanceof HttpError && err.details?.syncMemberBlocked) {
+          await this.markProjectBlockedMemberLimit(input.projectId)
         }
         throw err
       }
@@ -3122,6 +5181,8 @@ export class ContainerStore {
     } catch (err) {
       if (err instanceof HttpError && err.details?.syncBlocked) {
         await this.markProjectBlockedInsufficientCredits(projectId)
+      } else if (err instanceof HttpError && err.details?.syncMemberBlocked) {
+        await this.markProjectBlockedMemberLimit(projectId)
       }
       throw err
     }
@@ -3304,7 +5365,19 @@ export class ContainerStore {
       const includedRevisionsRemaining =
         body.includedRevisionsRemaining ??
         (outcomeFees ? Math.max(0, includedFreeRevisions - priorRevisionsUsed) : undefined)
-      const flatRevisionFeeWaived = Boolean(project.usageSummary?.flatRevisionFeeWaived)
+      const billingCtx = await this.resolveProjectBillingContextTx(client, projRes.rows[0], {
+        lockSubscription: false,
+      })
+      const activePassWaivesFee = Boolean(
+        billingCtx.subscription &&
+          billingCtx.subscription.monthlyTokensTotal > billingCtx.subscription.monthlyTokensUsed &&
+          (billingCtx.matchedPlan ? billingCtx.matchedPlan.waiveOutcomeFee : true),
+      )
+      const flatRevisionFeeWaived = Boolean(
+        this.getBillingMode() === 'payg' ||
+          activePassWaivesFee ||
+          project.usageSummary?.flatRevisionFeeWaived,
+      )
       const nextRevisionFeeCredits = flatRevisionFeeWaived
         ? 0
         : (body.nextRevisionFeeCredits ??
@@ -3543,6 +5616,18 @@ export class ContainerStore {
               updatedUsageSummary: null as ProjectUsageSummary | null,
             }
 
+        const billingCtx = await this.resolveProjectBillingContextTx(client, projRes.rows[0], {
+          lockSubscription: false,
+        })
+        const walletSubject = billingCtx.walletSubject
+        const outcomeFeeWaived = Boolean(
+          this.getBillingMode() === 'payg' ||
+            (billingCtx.subscription &&
+              billingCtx.subscription.monthlyTokensTotal >
+                billingCtx.subscription.monthlyTokensUsed &&
+              (billingCtx.matchedPlan ? billingCtx.matchedPlan.waiveOutcomeFee : true)),
+        )
+
         let creditHold: CreditHold | null = null
         let creditLedgerEntry: CreditLedgerEntry | null = null
         const committedVaultItems: VaultItem[] = []
@@ -3555,7 +5640,8 @@ export class ContainerStore {
 
         if (card.type === 'approval_gate') {
           const mustHold = Boolean(
-            card.quote &&
+            !outcomeFeeWaived &&
+              card.quote &&
               card.quote.credits > 0 &&
               (card.requireCreditHold || project.workflowMode === 'consult'),
           )
@@ -3574,7 +5660,7 @@ export class ContainerStore {
               }
             }
             const held = await this.holdCreditsTx(client, {
-              subject,
+              subject: walletSubject,
               projectId: project.id,
               cardId,
               amountCredits: card.quote.credits,
@@ -3602,7 +5688,7 @@ export class ContainerStore {
             nextStatus = 'cancelled'
           } else if (body.action === 'approve') {
             nextUploadUnlocked = true
-            nextPaymentStatus = creditHold ? 'held' : 'paid'
+            nextPaymentStatus = creditHold ? 'held' : outcomeFeeWaived ? 'waived' : 'paid'
             nextStatus = 'in_progress'
           } else {
             nextStatus = 'in_progress'
@@ -3655,7 +5741,9 @@ export class ContainerStore {
           const includedFreeRevisions = outcomeFees?.includedFreeRevisions ?? 0
           const revisionRequestCredits = outcomeFees?.revisionRequestCredits ?? 0
           const flatRevisionFeeWaived =
-            quotaCheck.flatRevisionFeeWaived || Boolean(project.usageSummary?.flatRevisionFeeWaived)
+            outcomeFeeWaived ||
+            quotaCheck.flatRevisionFeeWaived ||
+            Boolean(project.usageSummary?.flatRevisionFeeWaived)
           const revisionFee = flatRevisionFeeWaived
             ? 0
             : priorRevisionsUsed >= includedFreeRevisions
@@ -3689,7 +5777,7 @@ export class ContainerStore {
               }
             }
             const held = await this.holdCreditsTx(client, {
-              subject,
+              subject: walletSubject,
               projectId: project.id,
               cardId,
               amountCredits: revisionFee,
@@ -3829,6 +5917,8 @@ export class ContainerStore {
     } catch (err) {
       if (err instanceof HttpError && err.details?.syncBlocked) {
         await this.markProjectBlockedInsufficientCredits(projectId)
+      } else if (err instanceof HttpError && err.details?.syncMemberBlocked) {
+        await this.markProjectBlockedMemberLimit(projectId)
       }
       throw err
     }
@@ -3966,7 +6056,11 @@ export class ContainerStore {
           )
         }
 
-        const acc = await this.ensureCreditAccountTx(client, subject)
+        const billingCtx = await this.resolveProjectBillingContextTx(client, projRes.rows[0], {
+          lockSubscription: false,
+        })
+        const walletSubject = billingCtx.walletSubject
+        const acc = await this.ensureCreditAccountTx(client, walletSubject)
         const quoteCredits = card.quote?.credits ?? 0
         const neededCredits = Math.max(0, quoteCredits - acc.balanceCredits)
         let simulatedTopupCredits = 0
@@ -3975,7 +6069,7 @@ export class ContainerStore {
         if (neededCredits > 0) {
           const topped = await this.applyCreditDepositTx(
             client,
-            subject,
+            walletSubject,
             'topup',
             neededCredits,
             `Dev simulated checkout (${input.paymentMethod})`,
@@ -3984,6 +6078,8 @@ export class ContainerStore {
               paymentMethod: input.paymentMethod,
               projectId: project.id,
               cardId: input.cardId,
+              billingAccountId: billingCtx.account.id,
+              actorSubject: subject,
             },
           )
           simulatedTopupCredits = neededCredits
@@ -4011,7 +6107,7 @@ export class ContainerStore {
             }
           }
           const held = await this.holdCreditsTx(client, {
-            subject,
+            subject: walletSubject,
             projectId: project.id,
             cardId: input.cardId,
             amountCredits: quoteCredits,
@@ -4073,6 +6169,8 @@ export class ContainerStore {
     } catch (err) {
       if (err instanceof HttpError && err.details?.syncBlocked) {
         await this.markProjectBlockedInsufficientCredits(input.projectId)
+      } else if (err instanceof HttpError && err.details?.syncMemberBlocked) {
+        await this.markProjectBlockedMemberLimit(input.projectId)
       }
       throw err
     }
@@ -4396,10 +6494,11 @@ function toIsoOrNull(val: unknown): string | null {
 function mapProject(
   row: Record<string, unknown>,
   usageQuotaPolicy: UsageQuotaPolicy | null = null,
-  availableBalanceCredits?: number,
+  overlay: ProjectBillingOverlay = {},
 ): Project {
   const hasRecordedUsage =
     Number(row.usage_billable_tokens ?? 0) > 0 ||
+    Number(row.usage_monthly_pass_tokens ?? 0) > 0 ||
     Number(row.usage_turn_count ?? 0) > 0 ||
     Number(row.bonus_tokens ?? 0) > 0 ||
     (row.quota_status !== undefined && row.quota_status !== null && row.quota_status !== 'normal')
@@ -4408,15 +6507,25 @@ function mapProject(
     usageQuotaPolicy || hasRecordedUsage
       ? evaluateUsageQuotaState({
           policy: usageQuotaPolicy,
+          billingMode: overlay.billingMode,
+          payerType: overlay.payerType,
+          payerAccountId: overlay.payerAccountId,
+          payerName: overlay.payerName,
           inputTokens: Number(row.usage_input_tokens ?? 0),
           cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
           outputTokens: Number(row.usage_output_tokens ?? 0),
           billableTokens: Number(row.usage_billable_tokens ?? 0),
           turnCount: Number(row.usage_turn_count ?? 0),
           bonusTokens: Number(row.bonus_tokens ?? 0),
+          monthlyTokensCharged: Number(row.usage_monthly_pass_tokens ?? 0),
+          monthlyPassTokensTotal: overlay.monthlyPassTokensTotal,
+          monthlyPassTokensUsed: overlay.monthlyPassTokensUsed,
+          monthlyPassPlanLabel: overlay.monthlyPassPlanLabel,
+          memberMonthlyTokenLimit: overlay.memberMonthlyTokenLimit,
+          memberMonthlyTokensUsed: overlay.memberMonthlyTokensUsed,
           overageUnitsBilled: Number(row.overage_units_billed ?? 0),
           overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
-          availableBalanceCredits,
+          availableBalanceCredits: overlay.availableBalanceCredits,
           persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
           warnedAt: toIsoOrNull(row.usage_warned_at),
           overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
@@ -4429,6 +6538,7 @@ function mapProject(
     id: String(row.id),
     containerId: String(row.container_id),
     subject: String(row.subject),
+    ...(row.billing_account_id ? { billingAccountId: String(row.billing_account_id) } : {}),
     title: String(row.title),
     status: row.status as ProjectStatus,
     workflowMode: (row.workflow_mode === 'consult' ? 'consult' : 'direct') as WorkflowMode,
@@ -4443,6 +6553,56 @@ function mapProject(
     leaseExpiresAt: toIsoOrNull(row.lease_expires_at),
     activeHoldId: row.active_hold_id ? String(row.active_hold_id) : null,
     lastEventSeq: Number(row.last_event_seq ?? 0),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  }
+}
+
+function mapBillingAccountRow(row: Record<string, unknown>): BillingAccountRow {
+  return {
+    id: String(row.id),
+    type: row.type as BillingAccountType,
+    name: String(row.name),
+    ownerSubject: String(row.owner_subject),
+    walletSubject: String(row.wallet_subject),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  }
+}
+
+function mapBillingSubscription(row: Record<string, unknown>): BillingSubscription {
+  const total = Number(row.monthly_tokens_total ?? 0)
+  const used = Number(row.monthly_tokens_used ?? 0)
+  return {
+    id: String(row.id),
+    billingAccountId: String(row.billing_account_id),
+    planId: String(row.plan_id),
+    planLabel: String(row.plan_label),
+    status: row.status as BillingSubscription['status'],
+    monthlyTokensTotal: total,
+    monthlyTokensUsed: used,
+    monthlyTokensRemaining: Math.max(0, total - used),
+    priceCredits: Number(row.price_credits ?? 0),
+    periodStart: toIso(row.period_start),
+    periodEnd: toIso(row.period_end),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  }
+}
+
+function mapBillingAccountMember(row: Record<string, unknown>): BillingAccountMember {
+  return {
+    billingAccountId: String(row.billing_account_id),
+    subject: String(row.subject),
+    displayName: row.display_name !== null && row.display_name !== undefined ? String(row.display_name) : null,
+    role: row.role as BillingMemberRole,
+    monthlyTokenLimit:
+      row.monthly_token_limit !== null && row.monthly_token_limit !== undefined
+        ? Number(row.monthly_token_limit)
+        : null,
+    monthlyTokensUsed: Number(row.period_billable_tokens ?? 0),
+    monthlyOverageCreditsCharged: Number(row.period_overage_credits_charged ?? 0),
+    status: (row.status === 'disabled' ? 'disabled' : 'active') as BillingMemberStatus,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   }

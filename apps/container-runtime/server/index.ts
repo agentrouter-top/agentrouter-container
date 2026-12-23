@@ -110,6 +110,7 @@ export async function startContainerRuntime(
       pool,
       storage,
       container: config.container,
+      autoGrantStarterCredits: config.autoGrantStarterCredits,
     })
 
     await runWithDbRetry(async () => {

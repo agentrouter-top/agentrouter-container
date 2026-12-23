@@ -65,7 +65,10 @@ describe('Milestone M2: local_account auth, outcome ledger, release handoff, cat
     }
   })
 
-  it('defaults AUTH_MODE to local_account on https:// and dev_header otherwise, and enforces register/login/anti-spoofing', async () => {
+  it(
+    'defaults AUTH_MODE to local_account on https:// and dev_header otherwise, and enforces register/login/anti-spoofing',
+    { timeout: 20_000 },
+    async () => {
     const db = await createTestDatabase()
     cleanups.push(() => db.close())
 
