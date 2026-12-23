@@ -1862,6 +1862,21 @@ export function buildFrontdeskPrompt(input: {
 
   appendVoicePromptSection(lines, voiceAttachments, true)
 
+  const defaultQuoteCredits =
+    input.container?.pricingPolicy?.outcomeFees?.initialDraftCredits ??
+    input.container?.pricingPolicy?.tiers?.[0]?.credits ??
+    29900
+  const quoteCreditsPerYuan =
+    input.container?.pricingPolicy?.outcomeFees?.creditsPerYuan ??
+    input.container?.pricingPolicy?.creditsPerYuan ??
+    100
+  const isZeroCostConsult = defaultQuoteCredits === 0
+  const quoteYuanVal = defaultQuoteCredits / quoteCreditsPerYuan
+  const quoteYuanLabel = Number.isInteger(quoteYuanVal)
+    ? `¥${quoteYuanVal}`
+    : `¥${quoteYuanVal.toFixed(2)}`
+  const defaultApproveLabel = isZeroCostConsult ? '免费确认并开始' : '确认下单并付款'
+
   if (isConsultPrePayment) {
     lines.push('')
     lines.push('## Consult-First Consultant Rules (Pre-Payment — CRITICAL)')
@@ -1871,17 +1886,23 @@ export function buildFrontdeskPrompt(input: {
     lines.push(
       '- **ZERO SYSTEM JARGON**: Speak in plain, friendly human Chinese (matching the customer\'s language). NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, or `uploadUnlocked`.',
     )
+    if (isZeroCostConsult) {
+      lines.push(
+        `- Answer questions and clarify scope patiently. When requirements are clear and the customer is ready to proceed, post an \`approval_gate\` card via \`container_post_card\` with clear \`scopeItems\`, CNY quote (\`quote: {"credits": 0, "currency": "CNY", "creditsPerYuan": ${quoteCreditsPerYuan}}\`, i.e. \`¥0 免费体验\`), \`requireCreditHold: false\`, and \`approveLabel: "${defaultApproveLabel}"\`.`,
+      )
+    } else {
+      lines.push(
+        `- Answer questions and clarify scope patiently. When requirements are clear and the customer is ready to order/proceed, post an \`approval_gate\` card via \`container_post_card\` with clear \`scopeItems\`, CNY quote (\`quote: {"credits": ${defaultQuoteCredits}, "currency": "CNY", "creditsPerYuan": ${quoteCreditsPerYuan}}\`, i.e. \`${quoteYuanLabel}\`), \`requireCreditHold: true\`, and \`approveLabel: "${defaultApproveLabel}"\`.`,
+      )
+    }
     lines.push(
-      '- Answer questions and clarify scope patiently. When requirements are clear and the customer is ready to order/proceed, post an `approval_gate` card via `container_post_card` with clear `scopeItems`, CNY quote (`quote: {"credits": 29900, "currency": "CNY", "creditsPerYuan": 100}`, i.e. `¥299`), `requireCreditHold: true`, and `approveLabel: "确认下单并付款"`.',
-    )
-    lines.push(
-      '- **DO NOT DISPATCH HEAVY WORK YET**: Do NOT write `.ar-studio-dispatch.json` for `analyze` or `draft` and do NOT press the customer to upload tender documents yet — file upload is locked until they confirm and pay.',
+      '- **DO NOT DISPATCH HEAVY WORK YET**: Do NOT write `.ar-studio-dispatch.json` for `analyze` or `draft` and do NOT press the customer to upload tender documents yet — file upload is locked until they confirm.',
     )
   } else if (isConsultUnlocked) {
     lines.push('')
     lines.push('## Consult-First Post-Payment Rules (Upload Unlocked)')
     lines.push(
-      '- Payment and order confirmation are complete (`uploadUnlocked=true`). Warmly confirm their order and let them know file upload is now unlocked.',
+      '- Order confirmation is complete (`uploadUnlocked=true`). Warmly confirm their order and let them know file upload is now unlocked.',
     )
     if (!hasNonVoiceDocs) {
       lines.push(
@@ -1910,7 +1931,7 @@ export function buildFrontdeskPrompt(input: {
   )
   if (isConsultPrePayment) {
     lines.push(
-      `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE PAYMENT**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT write \`${dispatchPath}\`. Focus on warm consultation and posting \`approval_gate\` (\`确认下单并付款\`) when ready.`,
+      `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE PAYMENT**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT write \`${dispatchPath}\`. Focus on warm consultation and posting \`approval_gate\` (\`${defaultApproveLabel}\`) when ready.`,
     )
   } else if (isConsultUnlocked && !hasNonVoiceDocs) {
     lines.push(
