@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/pro
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { BID_DELIVERY_RECIPE_V1 } from '@agentrouter-top/container-protocol/recipes'
 import { AgentBridgeClient } from '../src/client.ts'
 import { parseCliArgs } from '../src/cli.ts'
 import { HeartbeatManager } from '../src/heartbeat.ts'
@@ -2033,6 +2034,61 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
     expect(consultUnpaidPrompt).toContain('Consult-First Consultant Rules (Pre-Payment')
     expect(consultUnpaidPrompt).toContain('确认下单并付款')
     expect(consultUnpaidPrompt).toContain('DO NOT DISPATCH HEAVY WORK YET')
+
+    const zeroCostConsultPrompt = buildFrontdeskPrompt({
+      container: {
+        ...BID_DELIVERY_RECIPE_V1,
+        pricingPolicy: {
+          ...BID_DELIVERY_RECIPE_V1.pricingPolicy!,
+          holdOnApprovalGate: false,
+          settleOnDeliverablePublish: false,
+          starterGrantCredits: 0,
+          outcomeFees: {
+            ...BID_DELIVERY_RECIPE_V1.pricingPolicy!.outcomeFees!,
+            initialDraftCredits: 0,
+            revisionRequestCredits: 0,
+          },
+          tiers: BID_DELIVERY_RECIPE_V1.pricingPolicy!.tiers.map(t => ({ ...t, credits: 0 })),
+        },
+      },
+      project: {
+        id: 'prj_prompt_zero',
+        containerId: 'bid-delivery-v1',
+        subject: 'gst_zero',
+        title: 'Zero Price Pilot',
+        status: 'open',
+        workflowMode: 'consult',
+        paymentStatus: 'unpaid',
+        uploadUnlocked: false,
+        studioStatus: null,
+        currentStageId: 'consult',
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: null,
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      sandboxDir: baseSync.sandboxDir,
+      syncResult: baseSync,
+      reason: 'customer_events',
+      newCustomerEvents: [],
+      conversationId: null,
+      priorHandledSeq: 0,
+      studioStatus,
+      workerRunningNow: false,
+      customInstructions: null,
+      voiceAttachments: [],
+    })
+
+    expect(zeroCostConsultPrompt).toContain('"credits": 0')
+    expect(zeroCostConsultPrompt).toContain('¥0 免费体验')
+    expect(zeroCostConsultPrompt).toContain('requireCreditHold: false')
+    expect(zeroCostConsultPrompt).toContain('免费确认并开始')
+    expect(zeroCostConsultPrompt).not.toContain('29900')
+    expect(zeroCostConsultPrompt).not.toContain('¥299')
 
     const voiceOnlySkipped = [
       {
