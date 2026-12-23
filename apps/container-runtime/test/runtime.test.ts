@@ -1253,12 +1253,24 @@ describe('container-runtime persistent PostgreSQL + real Agent Bridge MCP E2E', 
         expect(buf.byteLength, `${name} size`).toBeGreaterThan(1000)
       }
 
-      // 3. Frontend ES modules (including new storefront.js and unified quota.js)
-      for (const modPath of ['/app.js', '/modules/storefront.js', '/modules/quota.js']) {
+      // 3. Frontend ES modules (including storefront.js, hero-3d-studio.js, and quota.js) & vendored Three.js
+      for (const modPath of [
+        '/app.js',
+        '/modules/storefront.js',
+        '/modules/hero-3d-studio.js',
+        '/modules/quota.js',
+      ]) {
         const res = await fetch(`${baseUrl}${modPath}`)
         expect(res.status, `${modPath} status`).toBe(200)
         expect(res.headers.get('content-type'), `${modPath} mime`).toContain('application/javascript')
       }
+
+      const threeRes = await fetch(`${baseUrl}/vendor/three.module.min.js`)
+      expect(threeRes.status).toBe(200)
+      expect(threeRes.headers.get('content-type')).toBe('application/javascript; charset=utf-8')
+      expect(threeRes.headers.get('cache-control')).toBe('public, max-age=86400')
+      const threeBuf = await threeRes.arrayBuffer()
+      expect(threeBuf.byteLength).toBeGreaterThan(500_000)
 
       // 4. Missing asset with extension -> 404; encoded path traversal -> 403
       const missingRes = await fetch(`${baseUrl}/assets/covers/nonexistent.webp`)
