@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import type { Pool, PoolClient } from 'pg'
+import { z } from 'zod'
 import {
   ClaimProjectRequestSchema,
   CreateProjectInputSchema,
@@ -9,6 +10,7 @@ import {
   PostAgentEventInputSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
+  ReleaseProjectRequestSchema,
   RespondCardRequestSchema,
   TopUpCreditsRequestSchema,
   UpsertVaultItemInputSchema,
@@ -28,9 +30,24 @@ import {
   type VaultItem,
   type VaultProfile,
 } from '@agentrouter-top/container-protocol'
+import { hashPassword, verifyPassword } from './auth.ts'
 import { withTransaction } from './db.ts'
 import { HttpError } from './errors.ts'
 import type { SandboxStorage } from './storage.ts'
+
+const RegisterLocalAccountSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9._-]{2,64}$/, 'username must be 2-64 characters of [a-zA-Z0-9._-]'),
+  password: z.string().min(6).max(128),
+  name: z.string().trim().min(1).max(128).optional(),
+})
+
+const LoginLocalAccountSchema = z.object({
+  username: z.string().trim().min(1).max(64),
+  password: z.string().min(1).max(128),
+})
 
 export interface CreditStatusResult {
   account: CreditAccount
@@ -75,6 +92,61 @@ export class ContainerStore {
 
   private notifyProject(projectId: string, event: ProjectEvent): void {
     this.eventsBus.emit(`project:${projectId}`, event)
+  }
+
+  // ---- Local Account Auth --------------------------------------------------------------------------------
+
+  async registerLocalAccount(rawBody: unknown): Promise<{
+    subject: string
+    username: string
+    name: string
+  }> {
+    const body = RegisterLocalAccountSchema.parse(rawBody)
+    const subject = `loc_${body.username}`
+    const displayName = body.name ?? body.username
+    const passwordHash = await hashPassword(body.password)
+
+    try {
+      await this.pool.query(
+        `INSERT INTO customer_accounts (subject, username, display_name, password_hash, created_at)
+         VALUES ($1, $2, $3, $4, NOW())`,
+        [subject, body.username, displayName, passwordHash],
+      )
+    } catch (err) {
+      if ((err as { code?: string })?.code === '23505') {
+        throw new HttpError(409, 'username_taken', `Username "${body.username}" is already taken`)
+      }
+      throw err
+    }
+
+    return { subject, username: body.username, name: displayName }
+  }
+
+  async loginLocalAccount(rawBody: unknown): Promise<{
+    subject: string
+    username: string
+    name: string
+  }> {
+    const body = LoginLocalAccountSchema.parse(rawBody)
+    const { rows } = await this.pool.query(
+      `SELECT subject, username, display_name, password_hash
+       FROM customer_accounts
+       WHERE username = $1`,
+      [body.username],
+    )
+    const row = rows[0]
+    if (!row) {
+      throw new HttpError(401, 'invalid_credentials', 'Invalid username or password')
+    }
+    const ok = await verifyPassword(body.password, String(row.password_hash))
+    if (!ok) {
+      throw new HttpError(401, 'invalid_credentials', 'Invalid username or password')
+    }
+    return {
+      subject: String(row.subject),
+      username: String(row.username),
+      name: String(row.display_name),
+    }
   }
 
   // ---- Atomic Credit Wallet & Ledger ---------------------------------------------------------------------
@@ -141,6 +213,56 @@ export class ContainerStore {
     return this.applyCreditDeposit(subject, 'topup', body.amountCredits, body.reason, body.idempotencyKey)
   }
 
+  private async applyCreditDepositTx(
+    client: PoolClient,
+    subject: string,
+    type: 'grant' | 'topup',
+    amountCredits: number,
+    reason: string,
+    idempotencyKey: string,
+    metadata: Record<string, unknown> = {},
+  ): Promise<{ account: CreditAccount; entry: CreditLedgerEntry }> {
+    const acc = await this.ensureCreditAccountTx(client, subject)
+    const existing = await client.query(
+      `SELECT * FROM credit_ledger WHERE subject = $1 AND idempotency_key = $2`,
+      [subject, idempotencyKey],
+    )
+    if (existing.rows[0] && existing.rows[0].subject === subject) {
+      return { account: acc, entry: mapCreditLedgerEntry(existing.rows[0]) }
+    }
+
+    const nextBalance = acc.balanceCredits + amountCredits
+    const updatedAccRes = await client.query(
+      `UPDATE credit_accounts
+       SET balance_credits = $2, updated_at = NOW()
+       WHERE subject = $1
+       RETURNING *`,
+      [subject, nextBalance],
+    )
+    const updatedAcc = mapCreditAccount(updatedAccRes.rows[0]!)
+
+    const entryId = `led_${randomUUID().slice(0, 12)}`
+    const entryRes = await client.query(
+      `INSERT INTO credit_ledger (
+         id, subject, type, amount_credits, balance_after, held_after,
+         idempotency_key, reason, metadata, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, NOW())
+       RETURNING *`,
+      [
+        entryId,
+        subject,
+        type,
+        amountCredits,
+        updatedAcc.balanceCredits,
+        updatedAcc.heldCredits,
+        idempotencyKey,
+        reason,
+        JSON.stringify(metadata),
+      ],
+    )
+    return { account: updatedAcc, entry: mapCreditLedgerEntry(entryRes.rows[0]!) }
+  }
+
   private async applyCreditDeposit(
     subject: string,
     type: 'grant' | 'topup',
@@ -153,46 +275,9 @@ export class ContainerStore {
     }
 
     try {
-      return await withTransaction(this.pool, async (client) => {
-        const acc = await this.ensureCreditAccountTx(client, subject)
-        const existing = await client.query(
-          `SELECT * FROM credit_ledger WHERE subject = $1 AND idempotency_key = $2`,
-          [subject, idempotencyKey],
-        )
-        if (existing.rows[0] && existing.rows[0].subject === subject) {
-          return { account: acc, entry: mapCreditLedgerEntry(existing.rows[0]) }
-        }
-
-        const nextBalance = acc.balanceCredits + amountCredits
-        const updatedAccRes = await client.query(
-          `UPDATE credit_accounts
-           SET balance_credits = $2, updated_at = NOW()
-           WHERE subject = $1
-           RETURNING *`,
-          [subject, nextBalance],
-        )
-        const updatedAcc = mapCreditAccount(updatedAccRes.rows[0]!)
-
-        const entryId = `led_${randomUUID().slice(0, 12)}`
-        const entryRes = await client.query(
-          `INSERT INTO credit_ledger (
-             id, subject, type, amount_credits, balance_after, held_after,
-             idempotency_key, reason, metadata, created_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '{}'::jsonb, NOW())
-           RETURNING *`,
-          [
-            entryId,
-            subject,
-            type,
-            amountCredits,
-            updatedAcc.balanceCredits,
-            updatedAcc.heldCredits,
-            idempotencyKey,
-            reason,
-          ],
-        )
-        return { account: updatedAcc, entry: mapCreditLedgerEntry(entryRes.rows[0]!) }
-      })
+      return await withTransaction(this.pool, (client) =>
+        this.applyCreditDepositTx(client, subject, type, amountCredits, reason, idempotencyKey),
+      )
     } catch (err) {
       if ((err as { code?: string })?.code === '23505') {
         const existing = await this.pool.query(
@@ -214,6 +299,152 @@ export class ContainerStore {
       }
       throw err
     }
+  }
+
+  async createTopUpOrder(input: {
+    subject: string
+    amountYuan: number
+    paymentType: 'alipay' | 'wxpay'
+    idempotencyKey?: string
+    buildCheckoutUrl: (order: { orderId: string; outTradeNo: string; amountFen: number }) => string
+  }): Promise<{
+    orderId: string
+    outTradeNo: string
+    amountCredits: number
+    amountFen: number
+    status: string
+    checkoutUrl: string
+  }> {
+    const amountFen = Math.round(input.amountYuan * 100)
+    if (
+      !Number.isSafeInteger(amountFen) ||
+      amountFen <= 0 ||
+      Math.abs(amountFen - input.amountYuan * 100) > 1e-6
+    ) {
+      throw new HttpError(
+        400,
+        'invalid_amount',
+        'amountYuan must be a positive amount with at most 2 decimal places',
+      )
+    }
+    const amountCredits = amountFen // ¥1 = 100 fen = 100 credits
+
+    const outTradeNo = input.idempotencyKey
+      ? `tr_${createHash('sha256').update(`${input.subject}:${input.idempotencyKey}`).digest('hex').slice(0, 24)}`
+      : `tr_${randomUUID().replace(/-/g, '').slice(0, 24)}`
+
+    if (input.idempotencyKey) {
+      const existing = await this.pool.query(
+        `SELECT * FROM topup_orders WHERE out_trade_no = $1`,
+        [outTradeNo],
+      )
+      if (existing.rows[0] && existing.rows[0].subject === input.subject) {
+        const row = existing.rows[0]
+        return {
+          orderId: String(row.id),
+          outTradeNo: String(row.out_trade_no),
+          amountCredits: Number(row.amount_credits),
+          amountFen: Number(row.amount_fen),
+          status: String(row.status),
+          checkoutUrl: String(row.desk_url ?? ''),
+        }
+      }
+    }
+
+    const orderId = `ord_${randomUUID().slice(0, 12)}`
+    const checkoutUrl = input.buildCheckoutUrl({ orderId, outTradeNo, amountFen })
+
+    await this.pool.query(
+      `INSERT INTO topup_orders (
+         id, subject, out_trade_no, amount_credits, amount_fen, status, desk_url, created_at
+       ) VALUES ($1, $2, $3, $4, $5, 'pending', $6, NOW())`,
+      [orderId, input.subject, outTradeNo, amountCredits, amountFen, checkoutUrl],
+    )
+
+    return {
+      orderId,
+      outTradeNo,
+      amountCredits,
+      amountFen,
+      status: 'pending',
+      checkoutUrl,
+    }
+  }
+
+  async getTopUpOrder(
+    subject: string,
+    orderId: string,
+  ): Promise<{
+    id: string
+    outTradeNo: string
+    status: string
+    amountCredits: number
+    amountFen: number
+    createdAt: string
+    paidAt: string | null
+  }> {
+    const { rows } = await this.pool.query(`SELECT * FROM topup_orders WHERE id = $1`, [orderId])
+    if (!rows[0]) {
+      throw new HttpError(404, 'order_not_found', `Top-up order not found: ${orderId}`)
+    }
+    const row = rows[0]
+    if (row.subject !== subject) {
+      throw new HttpError(403, 'forbidden', 'Top-up order belongs to another subject')
+    }
+    return {
+      id: String(row.id),
+      outTradeNo: String(row.out_trade_no),
+      status: String(row.status),
+      amountCredits: Number(row.amount_credits),
+      amountFen: Number(row.amount_fen),
+      createdAt: toIso(row.created_at),
+      paidAt: toIsoOrNull(row.paid_at),
+    }
+  }
+
+  async completeEpayTopUpOrder(input: {
+    outTradeNo: string
+    paidFen: number
+    tradeNo?: string
+  }): Promise<{ orderId: string; alreadyPaid: boolean }> {
+    return withTransaction(this.pool, async (client) => {
+      const { rows } = await client.query(
+        `SELECT * FROM topup_orders WHERE out_trade_no = $1 FOR UPDATE`,
+        [input.outTradeNo],
+      )
+      if (!rows[0]) {
+        throw new HttpError(404, 'order_not_found', `Top-up order not found: ${input.outTradeNo}`)
+      }
+      const row = rows[0]
+      const expectedFen = Number(row.amount_fen)
+      if (expectedFen !== input.paidFen) {
+        throw new HttpError(
+          400,
+          'amount_mismatch',
+          `Paid amount (${input.paidFen} fen) does not match order amount (${expectedFen} fen)`,
+        )
+      }
+      if (row.status === 'paid') {
+        return { orderId: String(row.id), alreadyPaid: true }
+      }
+
+      await client.query(
+        `UPDATE topup_orders SET status = 'paid', paid_at = NOW() WHERE id = $1`,
+        [row.id],
+      )
+
+      await this.applyCreditDepositTx(
+        client,
+        String(row.subject),
+        'topup',
+        Number(row.amount_credits),
+        `Epay top-up (${input.outTradeNo})`,
+        `epay:${input.outTradeNo}`,
+        input.tradeNo ? { tradeNo: input.tradeNo } : {},
+      )
+
+      return { orderId: String(row.id), alreadyPaid: false }
+    })
   }
 
   private async holdCreditsTx(
@@ -727,6 +958,66 @@ export class ContainerStore {
     })
   }
 
+  async releaseProject(projectId: string, rawBody: unknown): Promise<{
+    project: Project
+    releasedBy: string
+  }> {
+    const body = ReleaseProjectRequestSchema.parse(rawBody)
+
+    const result = await withTransaction(this.pool, async (client) => {
+      const { rows } = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const project = mapProject(rows[0])
+      if (project.claimedBy !== body.agentId) {
+        throw new HttpError(
+          409,
+          'lease_owned_by_other',
+          project.claimedBy
+            ? `Project leased by ${project.claimedBy}`
+            : `Project ${projectId} is not currently claimed by ${body.agentId}`,
+        )
+      }
+
+      const nextStatus: ProjectStatus = project.status === 'claimed' ? 'open' : project.status
+      const updated = await client.query(
+        `UPDATE projects
+         SET claimed_by = NULL, lease_expires_at = NULL, status = $2, updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [projectId, nextStatus],
+      )
+
+      const { event } = await this.appendEventTx(
+        client,
+        project.id,
+        { role: 'agent', id: body.agentId },
+        {
+          kind: 'milestone',
+          stageId: project.currentStageId ?? 'handoff',
+          label: 'Agent lease released',
+          status: 'in_progress',
+          summary: body.reason?.trim() || `Lease released by ${body.agentId} for handoff.`,
+        },
+      )
+
+      return {
+        project: mapProject(updated.rows[0]!),
+        releasedBy: body.agentId,
+        event,
+      }
+    })
+
+    this.notifyProject(projectId, result.event)
+    return {
+      project: result.project,
+      releasedBy: result.releasedBy,
+    }
+  }
+
   // ---- Sandbox Files -------------------------------------------------------------------------------------
 
   async uploadFile(input: {
@@ -741,7 +1032,30 @@ export class ContainerStore {
     data: Uint8Array
     expectedSha256?: string
   }): Promise<SandboxFile> {
-    const project = await this.getProjectOrThrow(input.projectId, input.expectedSubject)
+    const projRes = await this.pool.query(`SELECT * FROM projects WHERE id = $1`, [input.projectId])
+    if (!projRes.rows[0]) {
+      throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
+    }
+    const project = mapProject(projRes.rows[0])
+    if (input.expectedSubject && project.subject !== input.expectedSubject) {
+      throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+    }
+    if (input.uploadedBy === 'customer') {
+      if (projRes.rows[0].purged_at) {
+        throw new HttpError(
+          409,
+          'project_purged',
+          `Project ${project.id} has been purged and can no longer accept file uploads`,
+        )
+      }
+      if (project.status === 'cancelled' || project.status === 'completed') {
+        throw new HttpError(
+          409,
+          'project_closed',
+          `Project ${project.id} is ${project.status} and can no longer accept file uploads`,
+        )
+      }
+    }
     const fileId = `fil_${randomUUID().slice(0, 12)}`
     const stored = await this.storage.writeProjectFile({
       subject: project.subject,
@@ -939,6 +1253,20 @@ export class ContainerStore {
       if (project.subject !== subject) {
         throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
       }
+      if (projRes.rows[0].purged_at) {
+        throw new HttpError(
+          409,
+          'project_purged',
+          `Project ${project.id} has been purged and can no longer accept messages`,
+        )
+      }
+      if (project.status === 'cancelled' || project.status === 'completed') {
+        throw new HttpError(
+          409,
+          'project_closed',
+          `Project ${project.id} is ${project.status} and can no longer accept messages`,
+        )
+      }
 
       return this.appendEventTx(
         client,
@@ -1048,6 +1376,37 @@ export class ContainerStore {
       const project = mapProject(projRes.rows[0])
       const agentId = agentIdHeader ?? project.claimedBy ?? 'agent'
 
+      if (body.idempotencyKey) {
+        const dupRes = await client.query(
+          `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+          [project.id, body.idempotencyKey],
+        )
+        if (dupRes.rows[0]) {
+          const existingEvt = mapProjectEvent(dupRes.rows[0])
+          let existingHold: CreditHold | null = null
+          let existingDeliverables: DeliverableFileRef[] = []
+          if (
+            existingEvt.payload.kind === 'card' &&
+            existingEvt.payload.card.type === 'deliverable_bundle'
+          ) {
+            existingDeliverables = existingEvt.payload.card.files
+            if (existingEvt.payload.card.settleHoldId) {
+              const hRes = await client.query(`SELECT * FROM credit_holds WHERE id = $1`, [
+                existingEvt.payload.card.settleHoldId,
+              ])
+              if (hRes.rows[0]) existingHold = mapCreditHold(hRes.rows[0])
+            }
+          }
+          return {
+            event: existingEvt,
+            deliverables: existingDeliverables,
+            settledHold: existingHold,
+            ledgerEntry: null,
+            deduplicated: true,
+          }
+        }
+      }
+
       const deliverables: DeliverableFileRef[] = []
       for (const ref of body.files) {
         const fileRes = await client.query(
@@ -1069,6 +1428,39 @@ export class ContainerStore {
           description: ref.description,
         })
       }
+
+      const priorBundlesRes = await client.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM project_events
+         WHERE project_id = $1
+           AND payload->>'kind' = 'card'
+           AND payload->'card'->>'type' = 'deliverable_bundle'`,
+        [project.id],
+      )
+      const revisionNumber = body.revisionNumber ?? Number(priorBundlesRes.rows[0]?.cnt ?? 0)
+
+      const priorRevRes = await client.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM project_events
+         WHERE project_id = $1
+           AND payload->>'kind' = 'card_response'
+           AND payload->>'cardType' = 'deliverable_bundle'
+           AND payload->>'action' = 'request_changes'`,
+        [project.id],
+      )
+      const priorRevisionsUsed = Number(priorRevRes.rows[0]?.cnt ?? 0)
+      const outcomeFees = this.container.pricingPolicy?.outcomeFees
+      const includedFreeRevisions = outcomeFees?.includedFreeRevisions ?? 0
+      const includedRevisionsRemaining =
+        body.includedRevisionsRemaining ??
+        (outcomeFees ? Math.max(0, includedFreeRevisions - priorRevisionsUsed) : undefined)
+      const nextRevisionFeeCredits =
+        body.nextRevisionFeeCredits ??
+        (outcomeFees
+          ? priorRevisionsUsed >= includedFreeRevisions
+            ? outcomeFees.revisionRequestCredits
+            : 0
+          : undefined)
 
       let settledHold: CreditHold | null = null
       let ledgerEntry: CreditLedgerEntry | null = null
@@ -1111,6 +1503,9 @@ export class ContainerStore {
             summary: body.summary,
             files: deliverables,
             matrix: body.matrix,
+            revisionNumber,
+            includedRevisionsRemaining,
+            nextRevisionFeeCredits,
             settleHoldId: settledHold?.id,
             settledCredits: settledHold?.amountCredits,
             acceptLabel: 'Accept Deliverables',
@@ -1120,10 +1515,12 @@ export class ContainerStore {
         body.idempotencyKey,
       )
 
-      await client.query(
-        `UPDATE projects SET status = 'delivered', active_hold_id = $2, updated_at = NOW() WHERE id = $1`,
-        [project.id, nextActiveHoldId],
-      )
+      if (!deduplicated) {
+        await client.query(
+          `UPDATE projects SET status = 'delivered', active_hold_id = $2, updated_at = NOW() WHERE id = $1`,
+          [project.id, nextActiveHoldId],
+        )
+      }
 
       return { event, deliverables, settledHold, ledgerEntry, deduplicated }
     })
@@ -1243,6 +1640,14 @@ export class ContainerStore {
         )
       }
 
+      if (project.status === 'cancelled' || project.status === 'completed') {
+        throw new HttpError(
+          409,
+          'project_closed',
+          `Project ${project.id} is ${project.status} and can no longer accept card responses`,
+        )
+      }
+
       const cardEventRes = await client.query(
         `SELECT * FROM project_events
          WHERE project_id = $1 AND card_id = $2
@@ -1268,7 +1673,8 @@ export class ContainerStore {
       let creditHold: CreditHold | null = null
       let creditLedgerEntry: CreditLedgerEntry | null = null
       const committedVaultItems: VaultItem[] = []
-      let nextStatus = project.status
+      let chargedCredits: number | undefined
+      let nextStatus: ProjectStatus = project.status
       let nextActiveHoldId = project.activeHoldId
       let nextMountedVaultProfileId = project.mountedVaultProfileId
 
@@ -1321,7 +1727,94 @@ export class ContainerStore {
       } else if (card.type === 'clarification_form') {
         nextStatus = 'in_progress'
       } else if (card.type === 'deliverable_bundle' && body.action === 'accept') {
+        if (nextActiveHoldId) {
+          const activeHoldRes = await client.query(
+            `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
+            [nextActiveHoldId],
+          )
+          if (activeHoldRes.rows[0]?.status === 'held') {
+            const settled = await this.settleHoldTx(
+              client,
+              nextActiveHoldId,
+              project.id,
+              `Settle hold on deliverable acceptance (${cardId})`,
+              body.idempotencyKey ? `settle:${body.idempotencyKey}` : `settle:accept:${cardId}`,
+            )
+            creditHold = settled.hold
+            creditLedgerEntry = settled.entry
+          }
+          nextActiveHoldId = null
+        }
         nextStatus = 'completed'
+      } else if (card.type === 'deliverable_bundle' && body.action === 'request_changes') {
+        const comment = body.comment?.trim()
+        if (!comment) {
+          throw new HttpError(
+            400,
+            'revision_comment_required',
+            'A non-empty comment is required when requesting changes',
+          )
+        }
+
+        const priorRevRes = await client.query(
+          `SELECT COUNT(*)::int AS cnt
+           FROM project_events
+           WHERE project_id = $1
+             AND payload->>'kind' = 'card_response'
+             AND payload->>'cardType' = 'deliverable_bundle'
+             AND payload->>'action' = 'request_changes'`,
+          [project.id],
+        )
+        const priorRevisionsUsed = Number(priorRevRes.rows[0]?.cnt ?? 0)
+        const outcomeFees = this.container.pricingPolicy?.outcomeFees
+        const includedFreeRevisions = outcomeFees?.includedFreeRevisions ?? 0
+        const revisionRequestCredits = outcomeFees?.revisionRequestCredits ?? 0
+        const revisionFee =
+          priorRevisionsUsed >= includedFreeRevisions ? revisionRequestCredits : 0
+
+        if (body.expectedCredits !== undefined && body.expectedCredits !== revisionFee) {
+          throw new HttpError(
+            409,
+            'fee_mismatch',
+            `Revision fee mismatch: expected ${body.expectedCredits}, actual ${revisionFee}`,
+            { expectedCredits: body.expectedCredits, actualCredits: revisionFee },
+          )
+        }
+
+        const billingEnabled = this.container.primitives.some(
+          (p) => p.id === 'billing_credits' && p.enabled,
+        )
+        if (revisionFee > 0 && billingEnabled) {
+          if (project.activeHoldId) {
+            const activeHoldRes = await client.query(
+              `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
+              [project.activeHoldId],
+            )
+            if (activeHoldRes.rows[0]?.status === 'held') {
+              throw new HttpError(
+                409,
+                'active_hold_exists',
+                `Project ${project.id} already has an active credit hold (${project.activeHoldId})`,
+              )
+            }
+          }
+          const held = await this.holdCreditsTx(client, {
+            subject,
+            projectId: project.id,
+            cardId,
+            amountCredits: revisionFee,
+            reason: `Escrow hold for revision request on ${card.version}`,
+            idempotencyKey: body.idempotencyKey
+              ? `hold:${body.idempotencyKey}`
+              : `hold:rev:${cardId}:${project.lastEventSeq}`,
+          })
+          creditHold = held.hold
+          creditLedgerEntry = held.entry
+          nextActiveHoldId = held.hold.id
+        }
+
+        chargedCredits = revisionFee
+        nextStatus = 'in_progress'
       } else if (card.type === 'vault_proposal' && body.action === 'commit_vault') {
         const selectedIds = new Set(
           body.approvedItemIds && body.approvedItemIds.length > 0
@@ -1412,6 +1905,11 @@ export class ContainerStore {
           action: body.action,
           values: body.values,
           approvedItemIds: body.approvedItemIds,
+          attachmentFileIds:
+            body.attachmentFileIds && body.attachmentFileIds.length > 0
+              ? body.attachmentFileIds
+              : undefined,
+          chargedCredits,
           comment: body.comment,
           creditHoldId: creditHold?.id,
           vaultCommitIds:
@@ -1611,6 +2109,7 @@ function redactCard(card: InteractiveCard): InteractiveCard {
         version: card.version,
         title: '[REDACTED]',
         summary: '[REDACTED]',
+        revisionNumber: card.revisionNumber,
         files: [
           {
             fileId: 'redacted',

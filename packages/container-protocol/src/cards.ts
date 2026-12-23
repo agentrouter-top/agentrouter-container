@@ -154,6 +154,9 @@ export const DeliverableBundleCardSchema = z.object({
   summary: z.string().min(1),
   files: z.array(DeliverableFileRefSchema).min(1),
   matrix: DeliverableMatrixSchema.optional(),
+  revisionNumber: z.number().int().nonnegative().default(0),
+  includedRevisionsRemaining: z.number().int().nonnegative().optional(),
+  nextRevisionFeeCredits: z.number().int().nonnegative().optional(),
   settleHoldId: z.string().min(1).optional(),
   settledCredits: z.number().int().nonnegative().optional(),
   acceptLabel: z.string().min(1).default('Accept Deliverables'),
@@ -218,6 +221,8 @@ export const CardResponseInputSchema = z.object({
   action: CardResponseActionSchema,
   values: z.record(z.string(), z.unknown()).optional(),
   approvedItemIds: z.array(z.string().min(1)).optional(),
+  attachmentFileIds: z.array(z.string().min(1)).optional(),
+  expectedCredits: z.number().int().nonnegative().optional(),
   comment: z.string().max(4000).optional(),
   idempotencyKey: z.string().min(1).max(128).optional(),
 })

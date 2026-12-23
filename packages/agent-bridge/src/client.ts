@@ -13,6 +13,7 @@ import {
   ProjectEventSchema,
   ProposeVaultResponseSchema,
   PublishDeliverablesResponseSchema,
+  ReleaseProjectResponseSchema,
   SandboxManifestResponseSchema,
   UploadSandboxFileResponseSchema,
   type BridgeCatalogResponse,
@@ -28,6 +29,7 @@ import {
   type ProposeVaultResponse,
   type PublishDeliverablesRequest,
   type PublishDeliverablesResponse,
+  type ReleaseProjectResponse,
   type SandboxArea,
   type SandboxManifestResponse,
   type UploadSandboxFileResponse,
@@ -192,6 +194,15 @@ export class AgentBridgeClient {
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/heartbeat`,
       HeartbeatResponseSchema,
       { agentId: this.agentId, leaseTtlSeconds },
+    )
+  }
+
+  async releaseProject(projectId: string, reason?: string): Promise<ReleaseProjectResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/release`,
+      ReleaseProjectResponseSchema,
+      reason !== undefined ? { agentId: this.agentId, reason } : { agentId: this.agentId },
     )
   }
 

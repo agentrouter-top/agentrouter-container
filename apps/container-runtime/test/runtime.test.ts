@@ -31,6 +31,7 @@ async function createTestDatabase(): Promise<TestDatabase> {
     await bootstrapSchema(pool)
     await pool.query(
       `TRUNCATE TABLE credit_ledger, credit_holds, credit_accounts,
+                      topup_orders, customer_accounts,
                       vault_items, vault_profiles, sandbox_files,
                       project_events, projects, container_config CASCADE`,
     )
@@ -834,21 +835,34 @@ describe('container-runtime persistent PostgreSQL + real Agent Bridge MCP E2E', 
         if (!runtime1Closed) await runtime1.close()
       })
 
-      // Health endpoint works and does NOT create probe files on disk
+      // Health endpoint works and defaults AUTH_MODE=local_account on https:// PUBLIC_ORIGIN without creating probe files
       const healthRes = await fetch(`${runtime1.baseUrl}/api/health`)
       expect(healthRes.status).toBe(200)
-      const healthBody = (await healthRes.json()) as { ok: boolean; recipe: string }
+      const healthBody = (await healthRes.json()) as { ok: boolean; recipe: string; authMode: string }
       expect(healthBody.ok).toBe(true)
       expect(healthBody.recipe).toBe('generic-workspace-v1')
+      expect(healthBody.authMode).toBe('local_account')
       expect(await readdir(storageDir)).toEqual([])
 
-      // Sign in without explicit SESSION_SECRET -> deterministic HMAC fallback from BRIDGE_TOKEN
-      const signInRes = await fetch(`${runtime1.baseUrl}/api/container/v1/auth/session`, {
+      // Passwordless /auth/session MUST be rejected with 403 in local_account mode
+      const devSessionBlocked = await fetch(`${runtime1.baseUrl}/api/container/v1/auth/session`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ subject: 'generic_user_01', name: 'Generic User' }),
       })
-      expect(signInRes.status).toBe(200)
+      expect(devSessionBlocked.status).toBe(403)
+
+      // Register local account without explicit SESSION_SECRET -> deterministic HMAC fallback from BRIDGE_TOKEN
+      const signInRes = await fetch(`${runtime1.baseUrl}/api/container/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'generic_user_01',
+          password: 'strong-password-123',
+          name: 'Generic User',
+        }),
+      })
+      expect(signInRes.status).toBe(201)
       const sessionCookie = (signInRes.headers.get('set-cookie') ?? '').split(';')[0]!
       expect(sessionCookie).toContain('ar_session=')
 
@@ -865,7 +879,7 @@ describe('container-runtime persistent PostgreSQL + real Agent Bridge MCP E2E', 
         })
       ).json()) as { authenticated: boolean; subject: string }
       expect(meAfterRestart.authenticated).toBe(true)
-      expect(meAfterRestart.subject).toBe('generic_user_01')
+      expect(meAfterRestart.subject).toBe('loc_generic_user_01')
     },
   )
 

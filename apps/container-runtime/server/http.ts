@@ -5,6 +5,7 @@ import path from 'node:path'
 import { ZodError, z } from 'zod'
 import {
   ABP_PROTOCOL_VERSION,
+  ModelTokenRequestSchema,
   SafeRelativePathSchema,
   SandboxAreaSchema,
   estimateContainerPricing,
@@ -13,6 +14,12 @@ import {
 import type { AuthService } from './auth.ts'
 import type { RuntimeConfig } from './config.ts'
 import { HttpError } from './errors.ts'
+import {
+  CreateTopUpOrderBodySchema,
+  buildEpayCheckoutUrl,
+  epayMoneyCents,
+  epayVerify,
+} from './payment.ts'
 import type { ContainerStore } from './store.ts'
 
 const DevSessionBodySchema = z.object({
@@ -194,6 +201,18 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'POST' && rest === '/release') {
+      const rawBody = (await readJsonBody(req)) as Record<string, unknown>
+      const agentIdHeader = headerStr(req, 'x-agent-id')?.trim()
+      const payload =
+        rawBody && typeof rawBody === 'object' && !('agentId' in rawBody) && agentIdHeader
+          ? { ...rawBody, agentId: agentIdHeader }
+          : rawBody
+      const result = await store.releaseProject(projectId, payload)
+      sendJson(res, 200, result)
+      return
+    }
+
     if (method === 'GET' && rest === '/sandbox') {
       const manifest = await store.getSandboxManifest(projectId)
       sendJson(res, 200, manifest)
@@ -270,21 +289,21 @@ export function createContainerRuntimeServer(options: {
     }
 
     if (method === 'POST' && rest === '/events') {
-      const agentId = headerStr(req, 'x-agent-id')
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await store.postAgentEvent(projectId, agentId, await readJsonBody(req))
       sendJson(res, result.deduplicated ? 200 : 201, result)
       return
     }
 
     if (method === 'POST' && rest === '/deliverables') {
-      const agentId = headerStr(req, 'x-agent-id')
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await store.publishDeliverables(projectId, agentId, await readJsonBody(req))
       sendJson(res, 201, result)
       return
     }
 
     if (method === 'POST' && rest === '/vault-proposals') {
-      const agentId = headerStr(req, 'x-agent-id')
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await store.proposeVault(projectId, agentId, await readJsonBody(req))
       sendJson(res, result.deduplicated ? 200 : 201, result)
       return
@@ -306,6 +325,16 @@ export function createContainerRuntimeServer(options: {
       sendJson(res, 200, {
         container: config.container,
         catalog: config.catalog,
+        pricingEstimate: estimateContainerPricing(config.container, config.catalog),
+      })
+      return
+    }
+
+    if (method === 'GET' && pathname === '/api/container/v1/catalog') {
+      sendJson(res, 200, {
+        protocolVersion: ABP_PROTOCOL_VERSION,
+        catalog: config.catalog,
+        container: config.container,
         pricingEstimate: estimateContainerPricing(config.container, config.catalog),
       })
       return
@@ -347,6 +376,56 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'POST' && pathname === '/api/container/v1/auth/register') {
+      if (auth.authMode !== 'local_account') {
+        throw new HttpError(
+          403,
+          'local_account_disabled',
+          'Local account registration is only enabled when AUTH_MODE=local_account',
+        )
+      }
+      const account = await store.registerLocalAccount(await readJsonBody(req))
+      const setCookie = auth.createSessionCookieHeader(account.subject, account.name)
+      sendJson(
+        res,
+        201,
+        {
+          authenticated: true,
+          subject: account.subject,
+          username: account.username,
+          name: account.name,
+          authMode: auth.authMode,
+        },
+        { 'Set-Cookie': setCookie },
+      )
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/auth/login') {
+      if (auth.authMode !== 'local_account') {
+        throw new HttpError(
+          403,
+          'local_account_disabled',
+          'Local account login is only enabled when AUTH_MODE=local_account',
+        )
+      }
+      const account = await store.loginLocalAccount(await readJsonBody(req))
+      const setCookie = auth.createSessionCookieHeader(account.subject, account.name)
+      sendJson(
+        res,
+        200,
+        {
+          authenticated: true,
+          subject: account.subject,
+          username: account.username,
+          name: account.name,
+          authMode: auth.authMode,
+        },
+        { 'Set-Cookie': setCookie },
+      )
+      return
+    }
+
     if (method === 'POST' && pathname === '/api/container/v1/auth/logout') {
       sendJson(res, 200, { authenticated: false }, { 'Set-Cookie': auth.clearSessionCookieHeader() })
       return
@@ -374,6 +453,86 @@ export function createContainerRuntimeServer(options: {
         'Set-Cookie': setCookies,
       })
       res.end()
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/model-tokens') {
+      if (!auth.isBridgeRequest(req)) {
+        await auth.requireCustomerIdentity(req)
+      }
+      const body = ModelTokenRequestSchema.parse(await readJsonBody(req))
+      const modelComputeEnabled = config.container.primitives.some(
+        (p) => p.id === 'model_compute' && p.enabled,
+      )
+      if (!modelComputeEnabled) {
+        throw new HttpError(
+          403,
+          'primitive_disabled',
+          'Primitive "model_compute" is disabled for this container',
+        )
+      }
+      if (!config.modelGateway) {
+        throw new HttpError(
+          503,
+          'model_compute_not_configured',
+          'Model compute gateway is not configured on this runtime',
+        )
+      }
+      if (
+        body.model &&
+        config.modelGateway.allowedModels.length > 0 &&
+        !config.modelGateway.allowedModels.includes(body.model)
+      ) {
+        throw new HttpError(
+          403,
+          'model_not_allowed',
+          `Requested model "${body.model}" is not in allowedModels`,
+        )
+      }
+      sendJson(res, 200, {
+        baseUrl: config.modelGateway.baseUrl,
+        apiKey: config.modelGateway.apiKey,
+        allowedModels: config.modelGateway.allowedModels,
+      })
+      return
+    }
+
+    // Unauthenticated Epay asynchronous gateway callback (verified via MD5 signature + timingSafeEqual)
+    if (method === 'GET' && pathname === '/api/container/v1/payments/epay/notify') {
+      if (!config.epay) {
+        throw new HttpError(503, 'epay_not_configured', 'Epay gateway is not configured')
+      }
+      const query: Record<string, string> = {}
+      for (const [k, v] of url.searchParams.entries()) {
+        query[k] = v
+      }
+      if (!epayVerify(query, config.epay.key)) {
+        throw new HttpError(400, 'invalid_signature', 'Epay callback signature verification failed')
+      }
+      if (query.pid !== config.epay.pid) {
+        throw new HttpError(400, 'invalid_pid', 'Epay merchant pid mismatch')
+      }
+      if (query.trade_status !== 'TRADE_SUCCESS') {
+        throw new HttpError(400, 'invalid_trade_status', 'Epay trade_status is not TRADE_SUCCESS')
+      }
+      const outTradeNo = query.out_trade_no?.trim() ?? ''
+      const paidFen = epayMoneyCents(query.money ?? '')
+      if (!outTradeNo || paidFen === null) {
+        throw new HttpError(400, 'invalid_notify_params', 'Missing out_trade_no or invalid money')
+      }
+
+      await store.completeEpayTopUpOrder({
+        outTradeNo,
+        paidFen,
+        tradeNo: query.trade_no?.trim() || undefined,
+      })
+
+      const okBody = Buffer.from('success', 'utf8')
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Length': String(okBody.byteLength),
+      })
+      res.end(okBody)
       return
     }
 
@@ -414,7 +573,48 @@ export function createContainerRuntimeServer(options: {
     const subject = identity.subject
 
     if (method === 'GET' && pathname === '/api/container/v1/credits') {
-      sendJson(res, 200, await store.getCreditStatus(subject))
+      const status = await store.getCreditStatus(subject)
+      sendJson(res, 200, {
+        ...status,
+        topupConfig: {
+          epayEnabled: Boolean(config.epay),
+          allowDevSelfTopup: auth.authMode === 'dev_header' && config.allowDevSelfTopup,
+        },
+      })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/credits/topup-orders') {
+      if (!config.epay) {
+        throw new HttpError(503, 'epay_not_configured', 'Epay gateway is not configured')
+      }
+      const body = CreateTopUpOrderBodySchema.parse(await readJsonBody(req))
+      const baseOrigin = config.publicBaseUrl || resolveRequestBaseUrl(req)
+      const order = await store.createTopUpOrder({
+        subject,
+        amountYuan: body.amountYuan,
+        paymentType: body.paymentType,
+        idempotencyKey: body.idempotencyKey,
+        buildCheckoutUrl: ({ orderId, outTradeNo, amountFen }) =>
+          buildEpayCheckoutUrl({
+            epay: config.epay!,
+            publicBaseUrl: baseOrigin,
+            orderId,
+            outTradeNo,
+            paymentType: body.paymentType,
+            amountFen,
+            productName: `${config.container.branding.title} Credits`,
+          }),
+      })
+      sendJson(res, 201, order)
+      return
+    }
+
+    const topUpOrderMatch = pathname.match(/^\/api\/container\/v1\/credits\/topup-orders\/([^/]+)$/)
+    if (method === 'GET' && topUpOrderMatch) {
+      const orderId = decodePathParam(topUpOrderMatch[1]!)
+      const order = await store.getTopUpOrder(subject, orderId)
+      sendJson(res, 200, order)
       return
     }
 
@@ -814,6 +1014,12 @@ function sendJson(
     ...extraHeaders,
   })
   res.end(body)
+}
+
+function resolveRequestBaseUrl(req: IncomingMessage): string {
+  const proto = headerStr(req, 'x-forwarded-proto')?.split(',')[0]?.trim() || 'http'
+  const host = headerStr(req, 'x-forwarded-host')?.split(',')[0]?.trim() || req.headers.host || '127.0.0.1:3000'
+  return `${proto}://${host}`
 }
 
 function contentDisposition(filename: string): string {

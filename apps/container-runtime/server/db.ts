@@ -148,6 +148,27 @@ const SCHEMA_STATEMENTS: string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_ledger_subject_idempotency
      ON credit_ledger (subject, idempotency_key)`,
   `CREATE INDEX IF NOT EXISTS idx_credit_ledger_subject ON credit_ledger (subject, created_at ASC)`,
+
+  `CREATE TABLE IF NOT EXISTS customer_accounts (
+    subject TEXT PRIMARY KEY,
+    username TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS topup_orders (
+    id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    out_trade_no TEXT UNIQUE NOT NULL,
+    amount_credits BIGINT NOT NULL CHECK (amount_credits > 0),
+    amount_fen BIGINT NOT NULL CHECK (amount_fen > 0),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'failed')),
+    desk_url TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    paid_at TIMESTAMPTZ
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_topup_orders_subject ON topup_orders (subject, created_at DESC)`,
 ]
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {

@@ -1,8 +1,28 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
+import { promisify } from 'node:util'
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose'
 import type { AuthMode, OidcConfig } from './config.ts'
 import { HttpError } from './errors.ts'
+
+const scryptAsync = promisify(scrypt)
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = randomBytes(16).toString('hex')
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer
+  return `${salt}:${derived.toString('hex')}`
+}
+
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  const colon = storedHash.indexOf(':')
+  if (colon <= 0) return false
+  const salt = storedHash.slice(0, colon)
+  const expectedHex = storedHash.slice(colon + 1)
+  if (!salt || !/^[0-9a-f]{128}$/i.test(expectedHex)) return false
+  const expected = Buffer.from(expectedHex, 'hex')
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer
+  return derived.length === expected.length && timingSafeEqual(derived, expected)
+}
 
 export const SESSION_COOKIE_NAME = 'ar_session'
 const OIDC_TX_COOKIE_NAME = 'ar_oidc_tx'
@@ -131,9 +151,13 @@ export class AuthService {
     this.jwks = options.customJwks
   }
 
-  requireBridgeAuth(req: IncomingMessage): void {
+  isBridgeRequest(req: IncomingMessage): boolean {
     const token = extractBearerToken(req)
-    if (!token || !timingSafeTokenMatch(token, this.bridgeToken)) {
+    return Boolean(token && timingSafeTokenMatch(token, this.bridgeToken))
+  }
+
+  requireBridgeAuth(req: IncomingMessage): void {
+    if (!this.isBridgeRequest(req)) {
       throw new HttpError(401, 'unauthorized', 'Invalid or missing scoped Bearer token')
     }
   }
@@ -177,6 +201,19 @@ export class AuthService {
       return null
     }
 
+    if (this.authMode === 'local_account') {
+      const cookies = parseCookies(req.headers.cookie)
+      const session = verifyToken<SessionPayload>(cookies[SESSION_COOKIE_NAME], this.sessionSecret)
+      if (session?.sub) {
+        return {
+          subject: session.sub,
+          name: session.name ?? session.sub,
+          source: 'session_cookie',
+        }
+      }
+      return null
+    }
+
     // OIDC mode: accept verified JWT Bearer token OR signed HttpOnly session cookie from OIDC callback.
     const bearer = extractBearerToken(req)
     if (bearer) {
@@ -203,10 +240,19 @@ export class AuthService {
   async requireCustomerIdentity(req: IncomingMessage): Promise<CustomerIdentity> {
     const identity = await this.resolveCustomerIdentity(req)
     if (!identity) {
+      if (this.authMode === 'local_account' && headerStr(req, 'x-subject')?.trim()) {
+        throw new HttpError(
+          403,
+          'dev_header_disabled',
+          'X-Subject header authentication is disabled in local_account mode',
+        )
+      }
       const hint =
         this.authMode === 'dev_header'
           ? 'Provide X-Subject header or sign in via /api/container/v1/auth/session'
-          : 'Provide a valid OIDC Bearer JWT or sign in via OIDC'
+          : this.authMode === 'local_account'
+            ? 'Sign in or register via /api/container/v1/auth/login or /api/container/v1/auth/register'
+            : 'Provide a valid OIDC Bearer JWT or sign in via OIDC'
       throw new HttpError(401, 'unauthorized', `Authentication required. ${hint}`)
     }
     return identity

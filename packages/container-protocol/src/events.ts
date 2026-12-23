@@ -63,6 +63,8 @@ export const CardResponseEventBodySchema = z.object({
   action: CardResponseActionSchema,
   values: z.record(z.string(), z.unknown()).optional(),
   approvedItemIds: z.array(z.string().min(1)).optional(),
+  attachmentFileIds: z.array(z.string().min(1)).optional(),
+  chargedCredits: z.number().int().nonnegative().optional(),
   comment: z.string().optional(),
   creditHoldId: z.string().min(1).optional(),
   vaultCommitIds: z.array(z.string().min(1)).optional(),

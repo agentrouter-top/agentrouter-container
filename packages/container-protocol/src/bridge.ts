@@ -83,6 +83,18 @@ export const HeartbeatResponseSchema = z.object({
 })
 export type HeartbeatResponse = z.infer<typeof HeartbeatResponseSchema>
 
+export const ReleaseProjectRequestSchema = z.object({
+  agentId: z.string().min(1).max(128),
+  reason: z.string().max(500).optional(),
+})
+export type ReleaseProjectRequest = z.infer<typeof ReleaseProjectRequestSchema>
+
+export const ReleaseProjectResponseSchema = z.object({
+  project: ProjectSchema,
+  releasedBy: z.string().min(1),
+})
+export type ReleaseProjectResponse = z.infer<typeof ReleaseProjectResponseSchema>
+
 // ---- 3. Sandbox & Mounted Vault --------------------------------------------------------------------------
 
 export const SandboxFileDescriptorSchema = SandboxFileSchema.extend({
@@ -155,6 +167,9 @@ export const PublishDeliverablesRequestSchema = z.object({
     )
     .min(1),
   matrix: DeliverableMatrixSchema.optional(),
+  revisionNumber: z.number().int().nonnegative().optional(),
+  includedRevisionsRemaining: z.number().int().nonnegative().optional(),
+  nextRevisionFeeCredits: z.number().int().nonnegative().optional(),
   settleHoldId: z.string().min(1).optional(),
   idempotencyKey: z.string().min(1).max(128).optional(),
 })
@@ -209,3 +224,17 @@ export const TopUpCreditsRequestSchema = z.object({
   idempotencyKey: z.string().min(1).max(128),
 })
 export type TopUpCreditsRequest = z.infer<typeof TopUpCreditsRequestSchema>
+
+export const ModelTokenRequestSchema = z.object({
+  projectId: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+})
+export type ModelTokenRequest = z.infer<typeof ModelTokenRequestSchema>
+
+export const ModelTokenResponseSchema = z.object({
+  baseUrl: z.string().url(),
+  apiKey: z.string().min(1),
+  allowedModels: z.array(z.string()),
+  expiresAt: z.string().datetime().optional(),
+})
+export type ModelTokenResponse = z.infer<typeof ModelTokenResponseSchema>

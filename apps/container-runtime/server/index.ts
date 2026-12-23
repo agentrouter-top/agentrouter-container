@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
 import { AuthService } from './auth.ts'
 import { loadRuntimeConfig, type RuntimeConfig } from './config.ts'
 import { bootstrapSchema, createDatabasePool } from './db.ts'
@@ -15,44 +16,135 @@ export interface RunningContainerRuntime {
   close: () => Promise<void>
 }
 
+export interface DbRetryOptions {
+  maxAttempts?: number
+  initialDelayMs?: number
+  maxDelayMs?: number
+}
+
+const TRANSIENT_DB_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENOTFOUND',
+  'EPIPE',
+  'EAI_AGAIN',
+  '57P01',
+  '57P02',
+  '57P03',
+  '08000',
+  '08001',
+  '08003',
+  '08004',
+  '08006',
+  '08007',
+])
+
+export function isTransientDbError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const candidate = err as { code?: unknown; message?: unknown; cause?: unknown }
+  if (typeof candidate.code === 'string' && TRANSIENT_DB_CODES.has(candidate.code)) {
+    return true
+  }
+  if (typeof candidate.message === 'string') {
+    const msg = candidate.message.toLowerCase()
+    if (
+      msg.includes('econnrefused') ||
+      msg.includes('econnreset') ||
+      msg.includes('etimedout') ||
+      msg.includes('connection terminated') ||
+      msg.includes('timeout exceeded when trying to connect') ||
+      msg.includes('database system is starting up') ||
+      msg.includes('the database system is shutting down')
+    ) {
+      return true
+    }
+  }
+  if (candidate.cause) {
+    return isTransientDbError(candidate.cause)
+  }
+  return false
+}
+
+export async function runWithDbRetry<T>(
+  operation: () => Promise<T>,
+  options: DbRetryOptions = {},
+): Promise<T> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 10)
+  const initialDelayMs = Math.max(10, options.initialDelayMs ?? 500)
+  const maxDelayMs = Math.max(initialDelayMs, options.maxDelayMs ?? 5000)
+
+  let lastError: unknown
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await operation()
+    } catch (err) {
+      lastError = err
+      if (attempt >= maxAttempts || !isTransientDbError(err)) {
+        throw err
+      }
+      const backoffMs = Math.min(maxDelayMs, initialDelayMs * Math.pow(2, attempt - 1))
+      const code = (err as { code?: unknown })?.code
+      process.stderr.write(
+        `[container-runtime] transient database connection error on attempt ${attempt}/${maxAttempts}${typeof code === 'string' ? ` (${code})` : ''}; retrying in ${backoffMs}ms\n`,
+      )
+      await delay(backoffMs)
+    }
+  }
+  throw lastError
+}
+
 export async function startContainerRuntime(
   env: Record<string, string | undefined> = process.env,
+  options: { dbRetry?: DbRetryOptions } = {},
 ): Promise<RunningContainerRuntime> {
   const config = loadRuntimeConfig(env)
   const pool = createDatabasePool(config.databaseUrl)
   const storage = new SandboxStorage(config.storageDir)
 
-  await storage.ensureWritable()
-  await bootstrapSchema(pool)
+  try {
+    await storage.ensureWritable()
 
-  const store = new ContainerStore({
-    pool,
-    storage,
-    container: config.container,
-  })
-  await store.syncContainerConfig()
+    const store = new ContainerStore({
+      pool,
+      storage,
+      container: config.container,
+    })
 
-  const auth = new AuthService({
-    authMode: config.authMode,
-    bridgeToken: config.bridgeToken,
-    adminToken: config.adminToken,
-    sessionSecret: config.sessionSecret,
-    cookieSecure: config.cookieSecure,
-    oidc: config.oidc,
-  })
+    await runWithDbRetry(async () => {
+      await bootstrapSchema(pool)
+      await store.syncContainerConfig()
+    }, options.dbRetry)
 
-  const server = createContainerRuntimeServer({ config, store, auth })
-  const baseUrl = await server.start()
+    const auth = new AuthService({
+      authMode: config.authMode,
+      bridgeToken: config.bridgeToken,
+      adminToken: config.adminToken,
+      sessionSecret: config.sessionSecret,
+      cookieSecure: config.cookieSecure,
+      oidc: config.oidc,
+    })
 
-  return {
-    config,
-    store,
-    server,
-    baseUrl,
-    close: async () => {
-      await server.stop()
-      await pool.end()
-    },
+    const server = createContainerRuntimeServer({ config, store, auth })
+    const baseUrl = await server.start()
+
+    let closed = false
+    return {
+      config,
+      store,
+      server,
+      baseUrl,
+      close: async () => {
+        if (closed) return
+        closed = true
+        await server.stop()
+        await pool.end()
+      },
+    }
+  } catch (err) {
+    await pool.end().catch(() => {})
+    throw err
   }
 }
 
