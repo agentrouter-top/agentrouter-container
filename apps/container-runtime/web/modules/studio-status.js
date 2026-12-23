@@ -22,21 +22,21 @@ const TASK_CUSTOMER_SUMMARIES = {
   draft: '正在为您撰写与完善交付初稿（后台异步制作中，可随时留言）',
   revise: '正在按您的新反馈进行专项优化与修订',
   deliver: '正在整理封装正式交付成稿，请稍候',
+  default: '工作室正在后台加紧制作中，您可随时在下方继续沟通',
 }
 
 function formatStudioSummary(studio) {
   const raw = String(studio?.summary || '').trim()
   const looksInternalOrEnglish =
     !raw ||
-    /\bprj_[a-zA-Z0-9_-]+/i.test(raw) ||
-    /^(New returning-customer|Customer approved|Customer uploaded|Please perform|Draft|Analyze|Revise)/i.test(raw) ||
+    /^[A-Za-z]/.test(raw) ||
+    /\bprj_[a-z0-9_-]+|\b(returning_quick_upload|New project intake|New returning-customer|Customer approved|Customer uploaded|extract key)\b/i.test(
+      raw,
+    ) ||
     !/[\u4e00-\u9fff]/.test(raw)
 
   if (looksInternalOrEnglish) {
-    return (
-      TASK_CUSTOMER_SUMMARIES[studio?.taskType] ||
-      '工作室正在后台加紧制作中，您可随时在下方继续沟通'
-    )
+    return TASK_CUSTOMER_SUMMARIES[studio?.taskType] || TASK_CUSTOMER_SUMMARIES.default
   }
   return raw.replace(/\s*\(?\bprj_[a-zA-Z0-9_-]+\)?/gi, '').trim()
 }
