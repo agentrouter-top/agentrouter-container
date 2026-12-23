@@ -6,17 +6,23 @@ import {
   ClaimProjectRequestSchema,
   CreateProjectInputSchema,
   CreateVaultProfileInputSchema,
+  GrantProjectQuotaRequestSchema,
   HeartbeatRequestSchema,
   PostAgentEventInputSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
   ReleaseProjectRequestSchema,
+  ReportProjectUsageRequestSchema,
   RespondCardRequestSchema,
   StudioStatusSummarySchema,
   TopUpCreditsRequestSchema,
   UnlockUploadRequestSchema,
   UpdateStudioStatusRequestSchema,
   UpsertVaultItemInputSchema,
+  computeBillableTokens,
+  evaluateUsageQuotaState,
+  isProjectQuotaBlocked,
+  type CardResponseAction,
   type ContainerDefinition,
   type CreditAccount,
   type CreditHold,
@@ -29,11 +35,16 @@ import {
   type PaymentStatus,
   type Project,
   type ProjectEvent,
+  type ProjectQuotaStatus,
   type ProjectStatus,
+  type ProjectUsageHistoryItem,
+  type ProjectUsageSummary,
   type SandboxArea,
   type SandboxFile,
   type SandboxFileDescriptor,
   type StudioStatusSummary,
+  type UsageQuotaPolicy,
+  type UsageReportStep,
   type VaultItem,
   type VaultProfile,
   type WorkflowMode,
@@ -57,6 +68,13 @@ const LoginLocalAccountSchema = z.object({
   username: z.string().trim().min(1).max(64),
   password: z.string().min(1).max(128),
 })
+
+const AI_TRIGGERING_CARD_ACTIONS = new Set<CardResponseAction>([
+  'approve',
+  'submit',
+  'request_revision',
+  'request_changes',
+])
 
 export interface CreditStatusResult {
   account: CreditAccount
@@ -105,6 +123,22 @@ export class ContainerStore {
 
   private notifyStudioStatus(projectId: string, studioStatus: StudioStatusSummary): void {
     this.eventsBus.emit(`studio_status:${projectId}`, studioStatus)
+  }
+
+  private notifyUsageStatus(projectId: string, usageSummary: ProjectUsageSummary): void {
+    this.eventsBus.emit(`usage_status:${projectId}`, usageSummary)
+  }
+
+  private getUsageQuotaPolicy(): UsageQuotaPolicy | null {
+    const policy = this.container.pricingPolicy?.usageQuota
+    return policy?.enabled ? policy : null
+  }
+
+  private mapProjectRow(
+    row: Record<string, unknown>,
+    availableBalanceCredits?: number,
+  ): Project {
+    return mapProject(row, this.getUsageQuotaPolicy(), availableBalanceCredits)
   }
 
   // ---- Local Account Auth --------------------------------------------------------------------------------
@@ -238,13 +272,23 @@ export class ContainerStore {
   }): Promise<{ account: CreditAccount; entry: CreditLedgerEntry }> {
     const subject = input.subject.trim()
     if (!subject) throw new HttpError(400, 'invalid_subject', 'subject is required')
-    return this.applyCreditDeposit(
+    const deposited = await this.applyCreditDeposit(
       subject,
       'grant',
       input.amountCredits,
       input.reason?.trim() || 'Admin credit grant',
       input.idempotencyKey?.trim() || `grant_${randomUUID()}`,
     )
+    const reconciled = await this.reconcileBlockedProjectsForSubject(subject)
+    if (reconciled.some((r) => r.chargedCredits > 0)) {
+      const accRes = await this.pool.query(`SELECT * FROM credit_accounts WHERE subject = $1`, [
+        subject,
+      ])
+      if (accRes.rows[0]) {
+        return { account: mapCreditAccount(accRes.rows[0]), entry: deposited.entry }
+      }
+    }
+    return deposited
   }
 
   async topUpCredits(
@@ -252,7 +296,23 @@ export class ContainerStore {
     rawBody: unknown,
   ): Promise<{ account: CreditAccount; entry: CreditLedgerEntry }> {
     const body = TopUpCreditsRequestSchema.parse(rawBody)
-    return this.applyCreditDeposit(subject, 'topup', body.amountCredits, body.reason, body.idempotencyKey)
+    const deposited = await this.applyCreditDeposit(
+      subject,
+      'topup',
+      body.amountCredits,
+      body.reason,
+      body.idempotencyKey,
+    )
+    const reconciled = await this.reconcileBlockedProjectsForSubject(subject)
+    if (reconciled.some((r) => r.chargedCredits > 0)) {
+      const accRes = await this.pool.query(`SELECT * FROM credit_accounts WHERE subject = $1`, [
+        subject,
+      ])
+      if (accRes.rows[0]) {
+        return { account: mapCreditAccount(accRes.rows[0]), entry: deposited.entry }
+      }
+    }
+    return deposited
   }
 
   private async applyCreditDepositTx(
@@ -449,7 +509,7 @@ export class ContainerStore {
     paidFen: number
     tradeNo?: string
   }): Promise<{ orderId: string; alreadyPaid: boolean }> {
-    return withTransaction(this.pool, async (client) => {
+    const txRes = await withTransaction(this.pool, async (client) => {
       const { rows } = await client.query(
         `SELECT * FROM topup_orders WHERE out_trade_no = $1 FOR UPDATE`,
         [input.outTradeNo],
@@ -467,7 +527,7 @@ export class ContainerStore {
         )
       }
       if (row.status === 'paid') {
-        return { orderId: String(row.id), alreadyPaid: true }
+        return { orderId: String(row.id), subject: String(row.subject), alreadyPaid: true }
       }
 
       await client.query(
@@ -485,8 +545,81 @@ export class ContainerStore {
         input.tradeNo ? { tradeNo: input.tradeNo } : {},
       )
 
-      return { orderId: String(row.id), alreadyPaid: false }
+      return { orderId: String(row.id), subject: String(row.subject), alreadyPaid: false }
     })
+
+    if (!txRes.alreadyPaid) {
+      await this.reconcileBlockedProjectsForSubject(txRes.subject)
+    }
+    return { orderId: txRes.orderId, alreadyPaid: txRes.alreadyPaid }
+  }
+
+  private async chargeCreditsTx(
+    client: PoolClient,
+    input: {
+      subject: string
+      projectId: string
+      amountCredits: number
+      reason: string
+      idempotencyKey: string
+      metadata?: Record<string, unknown>
+    },
+  ): Promise<{ account: CreditAccount; entry: CreditLedgerEntry; deduplicated: boolean }> {
+    if (!Number.isInteger(input.amountCredits) || input.amountCredits <= 0) {
+      throw new HttpError(400, 'invalid_amount', 'amountCredits must be a positive integer')
+    }
+    const acc = await this.ensureCreditAccountTx(client, input.subject)
+    const existing = await client.query(
+      `SELECT * FROM credit_ledger WHERE subject = $1 AND idempotency_key = $2`,
+      [input.subject, input.idempotencyKey],
+    )
+    if (existing.rows[0] && existing.rows[0].subject === input.subject) {
+      return { account: acc, entry: mapCreditLedgerEntry(existing.rows[0]), deduplicated: true }
+    }
+
+    if (acc.balanceCredits < input.amountCredits) {
+      throw new HttpError(
+        402,
+        'insufficient_credits',
+        `Insufficient credits: need ${input.amountCredits}, available ${acc.balanceCredits}`,
+        { requiredCredits: input.amountCredits, availableCredits: acc.balanceCredits },
+      )
+    }
+
+    const nextBalance = acc.balanceCredits - input.amountCredits
+    const updatedAccRes = await client.query(
+      `UPDATE credit_accounts
+       SET balance_credits = $2, updated_at = NOW()
+       WHERE subject = $1
+       RETURNING *`,
+      [input.subject, nextBalance],
+    )
+    const updatedAcc = mapCreditAccount(updatedAccRes.rows[0]!)
+
+    const entryId = `led_${randomUUID().slice(0, 12)}`
+    const entryRes = await client.query(
+      `INSERT INTO credit_ledger (
+         id, subject, type, amount_credits, balance_after, held_after,
+         project_id, idempotency_key, reason, metadata, created_at
+       ) VALUES ($1, $2, 'charge', $3, $4, $5, $6, $7, $8, $9::jsonb, NOW())
+       RETURNING *`,
+      [
+        entryId,
+        input.subject,
+        input.amountCredits,
+        updatedAcc.balanceCredits,
+        updatedAcc.heldCredits,
+        input.projectId,
+        input.idempotencyKey,
+        input.reason,
+        JSON.stringify(input.metadata ?? {}),
+      ],
+    )
+    return {
+      account: updatedAcc,
+      entry: mapCreditLedgerEntry(entryRes.rows[0]!),
+      deduplicated: false,
+    }
   }
 
   private async holdCreditsTx(
@@ -863,7 +996,7 @@ export class ContainerStore {
       `SELECT * FROM projects WHERE subject = $1 ORDER BY created_at DESC`,
       [subject],
     )
-    return rows.map(mapProject)
+    return rows.map((r) => this.mapProjectRow(r))
   }
 
   async listProjectsForBridge(statuses: ProjectStatus[] | null, limit = 50): Promise<Project[]> {
@@ -873,13 +1006,13 @@ export class ContainerStore {
         `SELECT * FROM projects WHERE status = ANY($1::text[]) ORDER BY created_at DESC LIMIT $2`,
         [statuses, boundedLimit],
       )
-      return rows.map(mapProject)
+      return rows.map((r) => this.mapProjectRow(r))
     }
     const { rows } = await this.pool.query(
       `SELECT * FROM projects ORDER BY created_at DESC LIMIT $1`,
       [boundedLimit],
     )
-    return rows.map(mapProject)
+    return rows.map((r) => this.mapProjectRow(r))
   }
 
   async getProjectOrThrow(projectId: string, expectedSubject?: string): Promise<Project> {
@@ -887,7 +1020,7 @@ export class ContainerStore {
     if (!rows[0]) {
       throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
     }
-    const project = mapProject(rows[0])
+    const project = this.mapProjectRow(rows[0])
     if (expectedSubject && project.subject !== expectedSubject) {
       throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
     }
@@ -935,7 +1068,7 @@ export class ContainerStore {
         body.mountedVaultProfileId ?? null,
       ],
     )
-    return mapProject(rows[0]!)
+    return this.mapProjectRow(rows[0]!)
   }
 
   async claimProject(projectId: string, rawBody: unknown): Promise<{
@@ -952,7 +1085,7 @@ export class ContainerStore {
       if (!rows[0]) {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
-      const project = mapProject(rows[0])
+      const project = this.mapProjectRow(rows[0])
       const now = Date.now()
       if (
         project.claimedBy &&
@@ -979,7 +1112,7 @@ export class ContainerStore {
         [projectId, body.agentId, leaseExpiresAt, nextStatus],
       )
       return {
-        project: mapProject(updated.rows[0]!),
+        project: this.mapProjectRow(updated.rows[0]!),
         leaseTtlSeconds: body.leaseTtlSeconds,
         leaseExpiresAt,
       }
@@ -1000,7 +1133,7 @@ export class ContainerStore {
       if (!rows[0]) {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
-      const project = mapProject(rows[0])
+      const project = this.mapProjectRow(rows[0])
       if (project.claimedBy && project.claimedBy !== body.agentId) {
         throw new HttpError(409, 'lease_owned_by_other', `Project leased by ${project.claimedBy}`)
       }
@@ -1029,7 +1162,7 @@ export class ContainerStore {
       if (!rows[0]) {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
-      const project = mapProject(rows[0])
+      const project = this.mapProjectRow(rows[0])
       if (project.claimedBy !== body.agentId) {
         throw new HttpError(
           409,
@@ -1063,7 +1196,7 @@ export class ContainerStore {
       )
 
       return {
-        project: mapProject(updated.rows[0]!),
+        project: this.mapProjectRow(updated.rows[0]!),
         releasedBy: body.agentId,
         event,
       }
@@ -1074,6 +1207,1111 @@ export class ContainerStore {
       project: result.project,
       releasedBy: result.releasedBy,
     }
+  }
+
+  // ---- Usage Quota, Metered Overage & Auto-Unblock -------------------------------------------------------
+
+  private async markProjectBlockedInsufficientCredits(projectId: string): Promise<void> {
+    const policy = this.getUsageQuotaPolicy()
+    if (!policy || policy.overageMode !== 'metered_overage') return
+
+    const updated = await withTransaction(this.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      const row = projRes.rows[0]
+      if (!row) return null
+      const acc = await this.ensureCreditAccountTx(client, String(row.subject))
+      const evaluated = evaluateUsageQuotaState({
+        policy,
+        inputTokens: Number(row.usage_input_tokens ?? 0),
+        cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
+        outputTokens: Number(row.usage_output_tokens ?? 0),
+        billableTokens: Number(row.usage_billable_tokens ?? 0),
+        turnCount: Number(row.usage_turn_count ?? 0),
+        bonusTokens: Number(row.bonus_tokens ?? 0),
+        overageUnitsBilled: Number(row.overage_units_billed ?? 0),
+        overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
+        availableBalanceCredits: acc.balanceCredits,
+        persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
+        warnedAt: toIsoOrNull(row.usage_warned_at),
+        overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
+        blockedAt: toIsoOrNull(row.usage_blocked_at),
+        updatedAt: new Date().toISOString(),
+      })
+      if (evaluated.quotaStatus !== 'blocked_insufficient_credits') return null
+
+      const prevBlocked = isProjectQuotaBlocked((row.quota_status || 'normal') as ProjectQuotaStatus)
+      const nowIso = new Date().toISOString()
+      await client.query(
+        `UPDATE projects
+         SET quota_status = 'blocked_insufficient_credits',
+             usage_blocked_at = COALESCE(usage_blocked_at, $2),
+             usage_updated_at = $2,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [projectId, nowIso],
+      )
+
+      let evt: ProjectEvent | null = null
+      if (!prevBlocked) {
+        const emitted = await this.appendEventTx(
+          client,
+          projectId,
+          { role: 'system', id: 'usage-quota' },
+          {
+            kind: 'milestone',
+            stageId: 'quota.blocked_insufficient_credits',
+            label: '余额不足已暂停自动处理',
+            status: 'blocked',
+            summary: evaluated.blockReason ?? '账户余额不足以继续按量超额计费，充值后将自动恢复。',
+            lane: 'system',
+          },
+        )
+        evt = emitted.event
+      }
+
+      const finalRow = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
+      const finalProject = this.mapProjectRow(finalRow.rows[0]!, acc.balanceCredits)
+      return { usageSummary: finalProject.usageSummary!, event: evt }
+    })
+
+    if (updated) {
+      if (updated.event) this.notifyProject(projectId, updated.event)
+      this.notifyUsageStatus(projectId, updated.usageSummary)
+    }
+  }
+
+  private async assertProjectQuotaAllowsExecutionTx(
+    client: PoolClient,
+    projRow: Record<string, unknown>,
+    subject: string,
+  ): Promise<{
+    flatRevisionFeeWaived: boolean
+    unblockedEvents: ProjectEvent[]
+    updatedUsageSummary: ProjectUsageSummary | null
+  }> {
+    const policy = this.getUsageQuotaPolicy()
+    if (!policy) {
+      return { flatRevisionFeeWaived: false, unblockedEvents: [], updatedUsageSummary: null }
+    }
+
+    const projectId = String(projRow.id)
+    const prevQuotaStatus = (projRow.quota_status || 'normal') as ProjectQuotaStatus
+    const billableTokens = Number(projRow.usage_billable_tokens ?? 0)
+    const bonusTokens = Number(projRow.bonus_tokens ?? 0)
+    const prevCreditsCharged = Number(projRow.overage_credits_charged ?? 0)
+    const prevUnitsBilled = Number(projRow.overage_units_billed ?? 0)
+    const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
+    const hardCapTokens =
+      policy.overageMode === 'hard_stop'
+        ? effectiveIncluded
+        : policy.hardCapTokensPerProject !== undefined
+          ? policy.hardCapTokensPerProject + bonusTokens
+          : null
+
+    if (
+      prevQuotaStatus === 'blocked_hard_cap' ||
+      (hardCapTokens !== null && billableTokens >= hardCapTokens)
+    ) {
+      const evaluated = evaluateUsageQuotaState({
+        policy,
+        inputTokens: Number(projRow.usage_input_tokens ?? 0),
+        cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+        outputTokens: Number(projRow.usage_output_tokens ?? 0),
+        billableTokens,
+        turnCount: Number(projRow.usage_turn_count ?? 0),
+        bonusTokens,
+        overageUnitsBilled: prevUnitsBilled,
+        overageCreditsCharged: prevCreditsCharged,
+        persistedQuotaStatus: 'blocked_hard_cap',
+        warnedAt: toIsoOrNull(projRow.usage_warned_at),
+        overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
+        blockedAt: toIsoOrNull(projRow.usage_blocked_at),
+        updatedAt: toIsoOrNull(projRow.usage_updated_at),
+      })
+      throw new HttpError(
+        403,
+        'project_quota_hard_cap',
+        evaluated.blockReason ?? '本项目已达到用量上限，已暂停自动处理。',
+        {
+          quotaStatus: 'blocked_hard_cap',
+          billableTokens,
+          hardCapTokens: evaluated.hardCapTokens,
+          effectiveIncludedTokens: evaluated.effectiveIncludedTokens,
+        },
+      )
+    }
+
+    if (
+      policy.overageMode === 'metered_overage' &&
+      (prevQuotaStatus === 'blocked_insufficient_credits' ||
+        prevQuotaStatus === 'metered_overage' ||
+        billableTokens >= effectiveIncluded)
+    ) {
+      // Strict lock order: caller already holds projects FOR UPDATE; lock credit_accounts SECOND.
+      const acc = await this.ensureCreditAccountTx(client, subject)
+      const overageTokens = Math.max(0, billableTokens - effectiveIncluded)
+      const targetUnits =
+        overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
+      const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
+      const unpaidBefore = Math.max(0, totalDueCredits - prevCreditsCharged)
+      const minCredits = policy.minCreditsToContinue ?? policy.overageCreditsPerUnit
+
+      if (prevQuotaStatus === 'blocked_insufficient_credits') {
+        if (acc.balanceCredits >= unpaidBefore + minCredits) {
+          let nextCreditsCharged = prevCreditsCharged
+          let nextUnitsBilled = prevUnitsBilled
+          let remainingBalance = acc.balanceCredits
+          if (unpaidBefore > 0) {
+            const charged = await this.chargeCreditsTx(client, {
+              subject,
+              projectId,
+              amountCredits: unpaidBefore,
+              reason: `Inline settle overage arrears (${projectId})`,
+              idempotencyKey: `inline-settle:${projectId}:${prevCreditsCharged + unpaidBefore}`,
+              metadata: { overageTokens, targetUnits, totalDueCredits },
+            })
+            remainingBalance = charged.account.balanceCredits
+            nextCreditsCharged = prevCreditsCharged + unpaidBefore
+            nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+          }
+
+          const nowIso = new Date().toISOString()
+          await client.query(
+            `UPDATE projects
+             SET quota_status = 'metered_overage',
+                 overage_credits_charged = $2,
+                 overage_units_billed = $3,
+                 usage_overage_started_at = COALESCE(usage_overage_started_at, $4),
+                 usage_blocked_at = NULL,
+                 usage_updated_at = $4,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [projectId, nextCreditsCharged, nextUnitsBilled, nowIso],
+          )
+
+          const { event } = await this.appendEventTx(
+            client,
+            projectId,
+            { role: 'system', id: 'usage-quota' },
+            {
+              kind: 'milestone',
+              stageId: 'quota.unblocked',
+              label: '已恢复按量超额处理',
+              status: 'completed',
+              summary:
+                unpaidBefore > 0
+                  ? `已结清待结算超额费用（${unpaidBefore} 积分），项目自动处理已恢复。`
+                  : '账户余额已满足续费条件，项目自动处理已恢复。',
+              lane: 'system',
+            },
+          )
+
+          const updatedUsageSummary = evaluateUsageQuotaState({
+            policy,
+            inputTokens: Number(projRow.usage_input_tokens ?? 0),
+            cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+            outputTokens: Number(projRow.usage_output_tokens ?? 0),
+            billableTokens,
+            turnCount: Number(projRow.usage_turn_count ?? 0),
+            bonusTokens,
+            overageUnitsBilled: nextUnitsBilled,
+            overageCreditsCharged: nextCreditsCharged,
+            availableBalanceCredits: remainingBalance,
+            persistedQuotaStatus: 'metered_overage',
+            warnedAt: toIsoOrNull(projRow.usage_warned_at),
+            overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at) ?? nowIso,
+            blockedAt: null,
+            updatedAt: nowIso,
+          })
+          return {
+            flatRevisionFeeWaived: updatedUsageSummary.flatRevisionFeeWaived,
+            unblockedEvents: [event],
+            updatedUsageSummary,
+          }
+        }
+
+        throw new HttpError(
+          402,
+          'insufficient_credits_for_overage',
+          '项目已进入按量超额阶段，当前账户余额不足，已暂停自动处理。请充值后继续。',
+          {
+            quotaStatus: 'blocked_insufficient_credits',
+            requiredCredits: unpaidBefore + minCredits,
+            unpaidOverageCredits: unpaidBefore,
+            minCreditsToContinue: minCredits,
+            availableCredits: acc.balanceCredits,
+          },
+        )
+      }
+
+      // Cross-project wallet drain check while in metered_overage
+      if (unpaidBefore > 0 || acc.balanceCredits < minCredits) {
+        throw new HttpError(
+          402,
+          'insufficient_credits_for_overage',
+          '账户余额不足以继续按量超额计费，已暂停自动处理。请充值后继续。',
+          {
+            quotaStatus: 'blocked_insufficient_credits',
+            requiredCredits: unpaidBefore + minCredits,
+            unpaidOverageCredits: unpaidBefore,
+            minCreditsToContinue: minCredits,
+            availableCredits: acc.balanceCredits,
+            syncBlocked: true,
+          },
+        )
+      }
+
+      return {
+        flatRevisionFeeWaived: Boolean(policy.waiveFlatRevisionFeeInOverage),
+        unblockedEvents: [],
+        updatedUsageSummary: null,
+      }
+    }
+
+    return { flatRevisionFeeWaived: false, unblockedEvents: [], updatedUsageSummary: null }
+  }
+
+  async reportProjectUsage(
+    projectId: string,
+    agentIdHeader: string | undefined,
+    rawBody: unknown,
+  ): Promise<{
+    project: Project
+    usageSummary: ProjectUsageSummary
+    deduplicated: boolean
+    appliedSteps: number
+    deltaBillableTokens: number
+    chargedCredits: number
+    ledgerEntry: CreditLedgerEntry | null
+    emittedEvents: ProjectEvent[]
+  }> {
+    const body = ReportProjectUsageRequestSchema.parse(rawBody)
+    const policy = this.getUsageQuotaPolicy()
+
+    const result = await withTransaction(this.pool, async (client) => {
+      // Lock Order #1: projects FOR UPDATE
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const projRow = projRes.rows[0]
+      const subject = String(projRow.subject)
+      const agentId = agentIdHeader ?? (projRow.claimed_by ? String(projRow.claimed_by) : 'agent')
+
+      // Idempotency check on (project_id, idempotency_key)
+      const dupRes = await client.query(
+        `SELECT * FROM project_usage_reports WHERE project_id = $1 AND idempotency_key = $2`,
+        [projectId, body.idempotencyKey],
+      )
+      if (dupRes.rows[0]) {
+        const rep = dupRes.rows[0]
+        let existingLedger: CreditLedgerEntry | null = null
+        if (rep.ledger_entry_id) {
+          const ledRes = await client.query(`SELECT * FROM credit_ledger WHERE id = $1`, [
+            rep.ledger_entry_id,
+          ])
+          if (ledRes.rows[0]) existingLedger = mapCreditLedgerEntry(ledRes.rows[0])
+        }
+        let availBalance: number | undefined
+        if (policy?.overageMode === 'metered_overage') {
+          const acc = await this.ensureCreditAccountTx(client, subject)
+          availBalance = acc.balanceCredits
+        }
+        const existingProject = this.mapProjectRow(projRow, availBalance)
+        const existingSummary =
+          existingProject.usageSummary ??
+          evaluateUsageQuotaState({
+            policy,
+            inputTokens: Number(projRow.usage_input_tokens ?? 0),
+            cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+            outputTokens: Number(projRow.usage_output_tokens ?? 0),
+            billableTokens: Number(projRow.usage_billable_tokens ?? 0),
+            turnCount: Number(projRow.usage_turn_count ?? 0),
+            bonusTokens: Number(projRow.bonus_tokens ?? 0),
+            overageUnitsBilled: Number(projRow.overage_units_billed ?? 0),
+            overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
+            availableBalanceCredits: availBalance,
+            persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
+          })
+        return {
+          project: existingProject,
+          usageSummary: existingSummary,
+          deduplicated: true,
+          appliedSteps: Number(rep.applied_steps ?? 0),
+          deltaBillableTokens: Number(rep.billable_tokens ?? 0),
+          chargedCredits: Number(rep.charged_credits ?? 0),
+          ledgerEntry: existingLedger,
+          emittedEvents: [] as ProjectEvent[],
+        }
+      }
+
+      // Compute step deltas with atomic conversation watermark filtering
+      let deltaInput = 0
+      let deltaCacheRead = 0
+      let deltaOutput = 0
+      let appliedSteps = 0
+      let stepFrom: number | null = null
+      let stepTo: number | null = null
+      let effectiveModel = body.model ?? null
+
+      if (body.steps && body.steps.length > 0) {
+        const dedupedByStep = new Map<number, UsageReportStep>()
+        for (const s of body.steps) {
+          dedupedByStep.set(s.stepIndex, s)
+        }
+        const sortedSteps = [...dedupedByStep.values()].sort((a, b) => a.stepIndex - b.stepIndex)
+
+        let watermark = -1
+        if (body.conversationId) {
+          await client.query(
+            `INSERT INTO project_usage_conversations (
+               project_id, conversation_id, lane, last_step_index, updated_at
+             ) VALUES ($1, $2, $3, -1, NOW())
+             ON CONFLICT (project_id, conversation_id) DO NOTHING`,
+            [projectId, body.conversationId, body.lane ?? null],
+          )
+          const convRes = await client.query(
+            `SELECT last_step_index FROM project_usage_conversations
+             WHERE project_id = $1 AND conversation_id = $2
+             FOR UPDATE`,
+            [projectId, body.conversationId],
+          )
+          watermark = Number(convRes.rows[0]?.last_step_index ?? -1)
+        }
+
+        const freshSteps = sortedSteps.filter((s) => s.stepIndex > watermark)
+        for (const s of freshSteps) {
+          deltaInput += s.inputTokens
+          deltaCacheRead += s.cacheReadTokens
+          deltaOutput += s.outputTokens
+          appliedSteps += 1
+          if (s.model) effectiveModel = s.model
+        }
+        if (freshSteps.length > 0) {
+          stepFrom = freshSteps[0]!.stepIndex
+          stepTo = freshSteps[freshSteps.length - 1]!.stepIndex
+          if (body.conversationId) {
+            await client.query(
+              `UPDATE project_usage_conversations
+               SET last_step_index = $3, lane = COALESCE($4, lane), updated_at = NOW()
+               WHERE project_id = $1 AND conversation_id = $2`,
+              [projectId, body.conversationId, stepTo, body.lane ?? null],
+            )
+          }
+        }
+      } else {
+        deltaInput = body.inputTokens ?? 0
+        deltaCacheRead = body.cacheReadTokens ?? 0
+        deltaOutput = body.outputTokens ?? 0
+      }
+
+      const effectiveTurnCount =
+        body.steps && body.steps.length > 0 && appliedSteps === 0 ? 0 : body.turnCount
+
+      const deltaBillableTokens = computeBillableTokens(
+        { inputTokens: deltaInput, cacheReadTokens: deltaCacheRead, outputTokens: deltaOutput },
+        policy
+          ? {
+              cacheReadWeightBps: policy.cacheReadWeightBps,
+              outputWeightBps: policy.outputWeightBps,
+            }
+          : undefined,
+      )
+
+      const prevQuotaStatus = (projRow.quota_status || 'normal') as ProjectQuotaStatus
+      const nextInput = Number(projRow.usage_input_tokens ?? 0) + deltaInput
+      const nextCacheRead = Number(projRow.usage_cache_read_tokens ?? 0) + deltaCacheRead
+      const nextOutput = Number(projRow.usage_output_tokens ?? 0) + deltaOutput
+      const nextBillable = Number(projRow.usage_billable_tokens ?? 0) + deltaBillableTokens
+      const nextTurns = Number(projRow.usage_turn_count ?? 0) + effectiveTurnCount
+      const bonusTokens = Number(projRow.bonus_tokens ?? 0)
+      const prevUnitsBilled = Number(projRow.overage_units_billed ?? 0)
+      const prevCreditsCharged = Number(projRow.overage_credits_charged ?? 0)
+
+      let nextUnitsBilled = prevUnitsBilled
+      let nextCreditsCharged = prevCreditsCharged
+      let chargedCredits = 0
+      let ledgerEntry: CreditLedgerEntry | null = null
+      let availableBalanceCredits: number | undefined
+
+      // Lock Order #2: credit_accounts FOR UPDATE (strictly AFTER projects FOR UPDATE)
+      if (policy?.overageMode === 'metered_overage') {
+        const acc = await this.ensureCreditAccountTx(client, subject)
+        availableBalanceCredits = acc.balanceCredits
+
+        const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
+        const overageTokens = Math.max(0, nextBillable - effectiveIncluded)
+        const targetUnits =
+          overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
+        const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
+        const unpaidBefore = Math.max(0, totalDueCredits - prevCreditsCharged)
+        const chargeNow = Math.min(availableBalanceCredits, unpaidBefore)
+
+        if (chargeNow > 0) {
+          const charged = await this.chargeCreditsTx(client, {
+            subject,
+            projectId,
+            amountCredits: chargeNow,
+            reason: `Metered overage charge (${targetUnits} units, ${projectId})`,
+            idempotencyKey: `usage:${projectId}:${body.idempotencyKey}`,
+            metadata: {
+              overageTokens,
+              targetUnits,
+              totalDueCredits,
+              reportIdempotencyKey: body.idempotencyKey,
+              lane: body.lane ?? null,
+            },
+          })
+          chargedCredits = chargeNow
+          ledgerEntry = charged.entry
+          availableBalanceCredits = charged.account.balanceCredits
+          nextCreditsCharged = prevCreditsCharged + chargeNow
+          nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+        }
+      }
+
+      const nowIso = new Date().toISOString()
+      const prevWarnedAt = toIsoOrNull(projRow.usage_warned_at)
+      const prevOverageStartedAt = toIsoOrNull(projRow.usage_overage_started_at)
+      const prevBlockedAt = toIsoOrNull(projRow.usage_blocked_at)
+
+      const evaluated = evaluateUsageQuotaState({
+        policy,
+        inputTokens: nextInput,
+        cacheReadTokens: nextCacheRead,
+        outputTokens: nextOutput,
+        billableTokens: nextBillable,
+        turnCount: nextTurns,
+        bonusTokens,
+        overageUnitsBilled: nextUnitsBilled,
+        overageCreditsCharged: nextCreditsCharged,
+        availableBalanceCredits,
+        persistedQuotaStatus: prevQuotaStatus,
+        warnedAt: prevWarnedAt,
+        overageStartedAt: prevOverageStartedAt,
+        blockedAt: prevBlockedAt,
+        updatedAt: nowIso,
+      })
+
+      const wasBlocked = isProjectQuotaBlocked(prevQuotaStatus)
+      const nowBlocked = evaluated.blocked
+
+      let nextWarnedAt = prevWarnedAt
+      let nextOverageStartedAt = prevOverageStartedAt
+      let nextBlockedAt = nowBlocked ? (prevBlockedAt ?? nowIso) : null
+      const emittedEvents: ProjectEvent[] = []
+
+      if (policy) {
+        if (!prevWarnedAt && evaluated.quotaStatus === 'warning') {
+          nextWarnedAt = nowIso
+          const warnSummary =
+            policy.overageMode === 'metered_overage'
+              ? `本项目包含额度已使用 ${evaluated.usagePercent}%（${nextBillable.toLocaleString('en-US')} / ${evaluated.effectiveIncludedTokens.toLocaleString('en-US')}）。超出包含额度后将自动切换为按量计费（每 ${policy.overageUnitTokens.toLocaleString('en-US')} 计量单位 ¥${(policy.overageCreditsPerUnit / 100).toFixed(2)}）${policy.waiveFlatRevisionFeeInOverage ? '，并免收固定修改费' : ''}。`
+              : policy.overageMode === 'hard_stop'
+                ? `本项目包含额度已使用 ${evaluated.usagePercent}%（${nextBillable.toLocaleString('en-US')} / ${evaluated.effectiveIncludedTokens.toLocaleString('en-US')}），用完后将暂停自动处理。`
+                : `本项目包含额度已使用 ${evaluated.usagePercent}%（${nextBillable.toLocaleString('en-US')} / ${evaluated.effectiveIncludedTokens.toLocaleString('en-US')}）。`
+          const { event } = await this.appendEventTx(
+            client,
+            projectId,
+            { role: 'system', id: 'usage-quota' },
+            {
+              kind: 'milestone',
+              stageId: 'quota.warning',
+              label: `额度预警（已使用 ${evaluated.usagePercent}%）`,
+              status: 'in_progress',
+              progress: Math.min(100, evaluated.usagePercent),
+              summary: warnSummary,
+              lane: 'system',
+            },
+          )
+          emittedEvents.push(event)
+        }
+
+        if (!prevOverageStartedAt && evaluated.quotaStatus === 'metered_overage') {
+          nextOverageStartedAt = nowIso
+          if (!nextWarnedAt) nextWarnedAt = nowIso
+          const { event } = await this.appendEventTx(
+            client,
+            projectId,
+            { role: 'system', id: 'usage-quota' },
+            {
+              kind: 'milestone',
+              stageId: 'quota.metered_overage',
+              label: '已自动切换按量超额计费',
+              status: 'in_progress',
+              summary: `本项目包含额度已用完，已自动切换为按量超额计费（每 ${policy.overageUnitTokens.toLocaleString('en-US')} 计量单位 ¥${(policy.overageCreditsPerUnit / 100).toFixed(2)}）${evaluated.flatRevisionFeeWaived ? '，后续修订免收固定修改费' : ''}。`,
+              lane: 'system',
+            },
+          )
+          emittedEvents.push(event)
+        }
+
+        if (
+          (!wasBlocked && nowBlocked) ||
+          (prevQuotaStatus === 'blocked_insufficient_credits' &&
+            evaluated.quotaStatus === 'blocked_hard_cap')
+        ) {
+          nextBlockedAt = nowIso
+          if (!nextWarnedAt) nextWarnedAt = nowIso
+          const { event } = await this.appendEventTx(
+            client,
+            projectId,
+            { role: 'system', id: 'usage-quota' },
+            {
+              kind: 'milestone',
+              stageId:
+                evaluated.quotaStatus === 'blocked_hard_cap'
+                  ? 'quota.blocked_hard_cap'
+                  : 'quota.blocked_insufficient_credits',
+              label:
+                evaluated.quotaStatus === 'blocked_hard_cap'
+                  ? '项目额度已达上限'
+                  : '余额不足已暂停自动处理',
+              status: 'blocked',
+              summary: evaluated.blockReason ?? '项目自动处理已暂停。',
+              lane: 'system',
+            },
+          )
+          emittedEvents.push(event)
+        } else if (wasBlocked && !nowBlocked) {
+          nextBlockedAt = null
+          const { event } = await this.appendEventTx(
+            client,
+            projectId,
+            { role: 'system', id: 'usage-quota' },
+            {
+              kind: 'milestone',
+              stageId: 'quota.unblocked',
+              label: '项目自动处理已恢复',
+              status: 'completed',
+              summary: '项目额度/余额已恢复，工作室将继续为您处理。',
+              lane: 'system',
+            },
+          )
+          emittedEvents.push(event)
+        }
+      }
+
+      await client.query(
+        `UPDATE projects
+         SET quota_status = $2,
+             usage_input_tokens = $3,
+             usage_cache_read_tokens = $4,
+             usage_output_tokens = $5,
+             usage_billable_tokens = $6,
+             usage_turn_count = $7,
+             overage_units_billed = $8,
+             overage_credits_charged = $9,
+             usage_warned_at = $10,
+             usage_overage_started_at = $11,
+             usage_blocked_at = $12,
+             usage_updated_at = $13,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          projectId,
+          evaluated.quotaStatus,
+          nextInput,
+          nextCacheRead,
+          nextOutput,
+          nextBillable,
+          nextTurns,
+          nextUnitsBilled,
+          nextCreditsCharged,
+          nextWarnedAt,
+          nextOverageStartedAt,
+          nextBlockedAt,
+          nowIso,
+        ],
+      )
+
+      const reportId = `urg_${randomUUID().slice(0, 12)}`
+      await client.query(
+        `INSERT INTO project_usage_reports (
+           id, project_id, subject, agent_id, idempotency_key,
+           lane, runner, model, conversation_id, step_from, step_to, applied_steps,
+           input_tokens, cache_read_tokens, output_tokens, billable_tokens, turn_count,
+           charged_credits, ledger_entry_id, quota_status_after, metadata, created_at
+         ) VALUES (
+           $1, $2, $3, $4, $5,
+           $6, $7, $8, $9, $10, $11, $12,
+           $13, $14, $15, $16, $17,
+           $18, $19, $20, $21::jsonb, NOW()
+         )`,
+        [
+          reportId,
+          projectId,
+          subject,
+          agentId,
+          body.idempotencyKey,
+          body.lane ?? null,
+          body.runner ?? null,
+          effectiveModel,
+          body.conversationId ?? null,
+          stepFrom,
+          stepTo,
+          appliedSteps,
+          deltaInput,
+          deltaCacheRead,
+          deltaOutput,
+          deltaBillableTokens,
+          effectiveTurnCount,
+          chargedCredits,
+          ledgerEntry?.id ?? null,
+          evaluated.quotaStatus,
+          JSON.stringify(body.metadata ?? {}),
+        ],
+      )
+
+      const refreshed = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
+      const updatedProject = this.mapProjectRow(refreshed.rows[0]!, availableBalanceCredits)
+      const finalSummary: ProjectUsageSummary = {
+        ...evaluated,
+        warnedAt: nextWarnedAt,
+        overageStartedAt: nextOverageStartedAt,
+        blockedAt: nextBlockedAt,
+        updatedAt: nowIso,
+      }
+
+      return {
+        project: { ...updatedProject, usageSummary: finalSummary },
+        usageSummary: finalSummary,
+        deduplicated: false,
+        appliedSteps,
+        deltaBillableTokens,
+        chargedCredits,
+        ledgerEntry,
+        emittedEvents,
+      }
+    })
+
+    if (!result.deduplicated) {
+      for (const evt of result.emittedEvents) {
+        this.notifyProject(projectId, evt)
+      }
+      this.notifyUsageStatus(projectId, result.usageSummary)
+    }
+
+    return result
+  }
+
+  async reconcileBlockedProjectsForSubject(
+    subject: string,
+  ): Promise<
+    Array<{
+      projectId: string
+      unblocked: boolean
+      chargedCredits: number
+      usageSummary: ProjectUsageSummary
+    }>
+  > {
+    const policy = this.getUsageQuotaPolicy()
+    if (!policy || policy.overageMode !== 'metered_overage') {
+      return []
+    }
+
+    const candidates = await this.pool.query(
+      `SELECT id FROM projects
+       WHERE subject = $1
+         AND quota_status = 'blocked_insufficient_credits'
+         AND purged_at IS NULL
+         AND status NOT IN ('cancelled', 'completed')
+       ORDER BY updated_at DESC`,
+      [subject],
+    )
+    const results: Array<{
+      projectId: string
+      unblocked: boolean
+      chargedCredits: number
+      usageSummary: ProjectUsageSummary
+    }> = []
+
+    for (const row of candidates.rows) {
+      const projectId = String(row.id)
+      const outcome = await withTransaction(this.pool, async (client) => {
+        // Strict lock order: projects FOR UPDATE FIRST, credit_accounts FOR UPDATE SECOND
+        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+          projectId,
+        ])
+        const projRow = projRes.rows[0]
+        if (
+          !projRow ||
+          projRow.quota_status !== 'blocked_insufficient_credits' ||
+          projRow.purged_at ||
+          projRow.status === 'cancelled' ||
+          projRow.status === 'completed'
+        ) {
+          return null
+        }
+
+        const acc = await this.ensureCreditAccountTx(client, subject)
+        let balance = acc.balanceCredits
+
+        const billableTokens = Number(projRow.usage_billable_tokens ?? 0)
+        const bonusTokens = Number(projRow.bonus_tokens ?? 0)
+        const prevCreditsCharged = Number(projRow.overage_credits_charged ?? 0)
+        const prevUnitsBilled = Number(projRow.overage_units_billed ?? 0)
+
+        const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
+        const overageTokens = Math.max(0, billableTokens - effectiveIncluded)
+        const targetUnits =
+          overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
+        const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
+        const unpaidBefore = Math.max(0, totalDueCredits - prevCreditsCharged)
+        const chargeNow = Math.min(balance, unpaidBefore)
+
+        let nextCreditsCharged = prevCreditsCharged
+        let nextUnitsBilled = prevUnitsBilled
+
+        if (chargeNow > 0) {
+          const charged = await this.chargeCreditsTx(client, {
+            subject,
+            projectId,
+            amountCredits: chargeNow,
+            reason: `Auto-settle overage arrears on top-up (${projectId})`,
+            idempotencyKey: `reconcile:${projectId}:${prevCreditsCharged + chargeNow}`,
+            metadata: { overageTokens, targetUnits, totalDueCredits },
+          })
+          balance = charged.account.balanceCredits
+          nextCreditsCharged = prevCreditsCharged + chargeNow
+          nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+        }
+
+        const nowIso = new Date().toISOString()
+        const evaluated = evaluateUsageQuotaState({
+          policy,
+          inputTokens: Number(projRow.usage_input_tokens ?? 0),
+          cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+          outputTokens: Number(projRow.usage_output_tokens ?? 0),
+          billableTokens,
+          turnCount: Number(projRow.usage_turn_count ?? 0),
+          bonusTokens,
+          overageUnitsBilled: nextUnitsBilled,
+          overageCreditsCharged: nextCreditsCharged,
+          availableBalanceCredits: balance,
+          persistedQuotaStatus: 'blocked_insufficient_credits',
+          warnedAt: toIsoOrNull(projRow.usage_warned_at),
+          overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
+          blockedAt: toIsoOrNull(projRow.usage_blocked_at),
+          updatedAt: nowIso,
+        })
+
+        const unblocked = !evaluated.blocked
+        let emittedEvent: ProjectEvent | null = null
+
+        if (unblocked) {
+          const nextOverageStartedAt =
+            evaluated.quotaStatus === 'metered_overage'
+              ? (toIsoOrNull(projRow.usage_overage_started_at) ?? nowIso)
+              : toIsoOrNull(projRow.usage_overage_started_at)
+          await client.query(
+            `UPDATE projects
+             SET quota_status = $2,
+                 overage_units_billed = $3,
+                 overage_credits_charged = $4,
+                 usage_overage_started_at = $5,
+                 usage_blocked_at = NULL,
+                 usage_updated_at = $6,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [
+              projectId,
+              evaluated.quotaStatus,
+              nextUnitsBilled,
+              nextCreditsCharged,
+              nextOverageStartedAt,
+              nowIso,
+            ],
+          )
+          const { event } = await this.appendEventTx(
+            client,
+            projectId,
+            { role: 'system', id: 'usage-quota' },
+            {
+              kind: 'milestone',
+              stageId: 'quota.unblocked',
+              label: '充值到账，项目自动处理已恢复',
+              status: 'completed',
+              summary:
+                chargeNow > 0
+                  ? `已自动结算待付超额费用（¥${(chargeNow / 100).toFixed(2)}），工作室将继续处理您的项目。`
+                  : '账户余额已充足，工作室将继续处理您的项目。',
+              lane: 'system',
+            },
+          )
+          emittedEvent = event
+          return {
+            projectId,
+            unblocked: true,
+            chargedCredits: chargeNow,
+            usageSummary: {
+              ...evaluated,
+              overageStartedAt: nextOverageStartedAt,
+              blockedAt: null,
+              updatedAt: nowIso,
+            },
+            emittedEvent,
+          }
+        }
+
+        if (chargeNow > 0) {
+          await client.query(
+            `UPDATE projects
+             SET overage_units_billed = $2,
+                 overage_credits_charged = $3,
+                 usage_updated_at = $4,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [projectId, nextUnitsBilled, nextCreditsCharged, nowIso],
+          )
+          return {
+            projectId,
+            unblocked: false,
+            chargedCredits: chargeNow,
+            usageSummary: evaluated,
+            emittedEvent: null,
+          }
+        }
+
+        return null
+      })
+
+      if (outcome) {
+        if (outcome.emittedEvent) {
+          this.notifyProject(outcome.projectId, outcome.emittedEvent)
+        }
+        this.notifyUsageStatus(outcome.projectId, outcome.usageSummary)
+        results.push({
+          projectId: outcome.projectId,
+          unblocked: outcome.unblocked,
+          chargedCredits: outcome.chargedCredits,
+          usageSummary: outcome.usageSummary,
+        })
+      }
+    }
+
+    return results
+  }
+
+  async grantProjectQuotaBonus(
+    projectId: string,
+    rawBody: unknown,
+  ): Promise<{
+    project: Project
+    usageSummary: ProjectUsageSummary
+    grantedBonusTokens: number
+    unblocked: boolean
+    emittedEvents: ProjectEvent[]
+  }> {
+    const body = GrantProjectQuotaRequestSchema.parse(rawBody)
+    const policy = this.getUsageQuotaPolicy()
+
+    const result = await withTransaction(this.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const projRow = projRes.rows[0]
+      const subject = String(projRow.subject)
+      const eventIdemKey = body.idempotencyKey ? `quota-grant:${body.idempotencyKey}` : undefined
+
+      let availableBalanceCredits: number | undefined
+      if (policy?.overageMode === 'metered_overage') {
+        const acc = await this.ensureCreditAccountTx(client, subject)
+        availableBalanceCredits = acc.balanceCredits
+      }
+
+      if (eventIdemKey) {
+        const dupRes = await client.query(
+          `SELECT id FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+          [projectId, eventIdemKey],
+        )
+        if (dupRes.rows[0]) {
+          const existingProject = this.mapProjectRow(projRow, availableBalanceCredits)
+          const existingSummary =
+            existingProject.usageSummary ??
+            evaluateUsageQuotaState({
+              policy,
+              billableTokens: Number(projRow.usage_billable_tokens ?? 0),
+              bonusTokens: Number(projRow.bonus_tokens ?? 0),
+              availableBalanceCredits,
+            })
+          return {
+            project: existingProject,
+            usageSummary: existingSummary,
+            grantedBonusTokens: 0,
+            unblocked: false,
+            emittedEvents: [] as ProjectEvent[],
+            deduplicated: true,
+          }
+        }
+      }
+
+      const prevQuotaStatus = (projRow.quota_status || 'normal') as ProjectQuotaStatus
+      const wasBlocked = isProjectQuotaBlocked(prevQuotaStatus)
+      const nextBonus = Number(projRow.bonus_tokens ?? 0) + body.bonusTokens
+      const nowIso = new Date().toISOString()
+
+      const evaluated = evaluateUsageQuotaState({
+        policy,
+        inputTokens: Number(projRow.usage_input_tokens ?? 0),
+        cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+        outputTokens: Number(projRow.usage_output_tokens ?? 0),
+        billableTokens: Number(projRow.usage_billable_tokens ?? 0),
+        turnCount: Number(projRow.usage_turn_count ?? 0),
+        bonusTokens: nextBonus,
+        overageUnitsBilled: Number(projRow.overage_units_billed ?? 0),
+        overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
+        availableBalanceCredits,
+        persistedQuotaStatus: prevQuotaStatus,
+        warnedAt: toIsoOrNull(projRow.usage_warned_at),
+        overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
+        blockedAt: toIsoOrNull(projRow.usage_blocked_at),
+        updatedAt: nowIso,
+      })
+
+      const unblocked = wasBlocked && !evaluated.blocked
+      const nextBlockedAt = evaluated.blocked
+        ? (toIsoOrNull(projRow.usage_blocked_at) ?? nowIso)
+        : null
+
+      await client.query(
+        `UPDATE projects
+         SET bonus_tokens = $2,
+             quota_status = $3,
+             usage_blocked_at = $4,
+             usage_updated_at = $5,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [projectId, nextBonus, evaluated.quotaStatus, nextBlockedAt, nowIso],
+      )
+
+      const { event } = await this.appendEventTx(
+        client,
+        projectId,
+        { role: 'system', id: 'usage-quota' },
+        {
+          kind: 'milestone',
+          stageId: unblocked ? 'quota.unblocked' : 'quota.bonus_granted',
+          label: unblocked ? '已扩容并恢复自动处理' : '项目额度已扩容',
+          status: 'completed',
+          summary: `已为本项目增加 ${body.bonusTokens.toLocaleString('en-US')} 计量额度（${body.reason}）${unblocked ? '，自动处理已恢复' : ''}。`,
+          lane: 'system',
+        },
+        eventIdemKey,
+      )
+
+      const refreshed = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
+      const updatedProject = this.mapProjectRow(refreshed.rows[0]!, availableBalanceCredits)
+      const finalSummary: ProjectUsageSummary = {
+        ...evaluated,
+        blockedAt: nextBlockedAt,
+        updatedAt: nowIso,
+      }
+
+      return {
+        project: { ...updatedProject, usageSummary: finalSummary },
+        usageSummary: finalSummary,
+        grantedBonusTokens: body.bonusTokens,
+        unblocked,
+        emittedEvents: [event],
+        deduplicated: false,
+      }
+    })
+
+    if (!result.deduplicated) {
+      for (const evt of result.emittedEvents) {
+        this.notifyProject(projectId, evt)
+      }
+      this.notifyUsageStatus(projectId, result.usageSummary)
+    }
+
+    return {
+      project: result.project,
+      usageSummary: result.usageSummary,
+      grantedBonusTokens: result.grantedBonusTokens,
+      unblocked: result.unblocked,
+      emittedEvents: result.emittedEvents,
+    }
+  }
+
+  async getProjectUsage(
+    projectId: string,
+    subject: string,
+  ): Promise<{
+    projectId: string
+    usageSummary: ProjectUsageSummary
+    history: ProjectUsageHistoryItem[]
+  }> {
+    const projRes = await this.pool.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
+    if (!projRes.rows[0]) {
+      throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+    }
+    const row = projRes.rows[0]
+    if (String(row.subject) !== subject) {
+      throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+    }
+
+    const policy = this.getUsageQuotaPolicy()
+    let availableBalanceCredits: number | undefined
+    if (policy?.overageMode === 'metered_overage') {
+      const accRes = await this.pool.query(
+        `SELECT balance_credits FROM credit_accounts WHERE subject = $1`,
+        [subject],
+      )
+      availableBalanceCredits = accRes.rows[0] ? Number(accRes.rows[0].balance_credits) : 0
+    }
+
+    const usageSummary = evaluateUsageQuotaState({
+      policy,
+      inputTokens: Number(row.usage_input_tokens ?? 0),
+      cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
+      outputTokens: Number(row.usage_output_tokens ?? 0),
+      billableTokens: Number(row.usage_billable_tokens ?? 0),
+      turnCount: Number(row.usage_turn_count ?? 0),
+      bonusTokens: Number(row.bonus_tokens ?? 0),
+      overageUnitsBilled: Number(row.overage_units_billed ?? 0),
+      overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
+      availableBalanceCredits,
+      persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
+      warnedAt: toIsoOrNull(row.usage_warned_at),
+      overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
+      blockedAt: toIsoOrNull(row.usage_blocked_at),
+      updatedAt: toIsoOrNull(row.usage_updated_at),
+    })
+
+    // Customer-safe history: intentionally omits agent_id, conversation_id, runner, model, metadata
+    const histRes = await this.pool.query(
+      `SELECT id, lane, input_tokens, cache_read_tokens, output_tokens, billable_tokens,
+              turn_count, charged_credits, quota_status_after, created_at
+       FROM project_usage_reports
+       WHERE project_id = $1
+       ORDER BY created_at DESC
+       LIMIT 50`,
+      [projectId],
+    )
+    const history: ProjectUsageHistoryItem[] = histRes.rows.map((r) => ({
+      id: String(r.id),
+      lane: (r.lane === 'frontdesk' || r.lane === 'worker' || r.lane === 'system'
+        ? r.lane
+        : null) as EventLane | null,
+      inputTokens: Number(r.input_tokens ?? 0),
+      cacheReadTokens: Number(r.cache_read_tokens ?? 0),
+      outputTokens: Number(r.output_tokens ?? 0),
+      billableTokens: Number(r.billable_tokens ?? 0),
+      turnCount: Number(r.turn_count ?? 0),
+      chargedCredits: Number(r.charged_credits ?? 0),
+      quotaStatusAfter: (r.quota_status_after || 'normal') as ProjectQuotaStatus,
+      createdAt: toIso(r.created_at),
+    }))
+
+    return { projectId, usageSummary, history }
   }
 
   // ---- Sandbox Files -------------------------------------------------------------------------------------
@@ -1091,40 +2329,87 @@ export class ContainerStore {
     expectedSha256?: string
     allowLockedConsultUpload?: boolean
   }): Promise<SandboxFile> {
-    const projRes = await this.pool.query(`SELECT * FROM projects WHERE id = $1`, [input.projectId])
-    if (!projRes.rows[0]) {
-      throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
-    }
-    const project = mapProject(projRes.rows[0])
-    if (input.expectedSubject && project.subject !== input.expectedSubject) {
-      throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-    }
+    let project: Project
+    let quotaUnblockedEvents: ProjectEvent[] = []
+    let quotaUpdatedSummary: ProjectUsageSummary | null = null
+
     if (input.uploadedBy === 'customer') {
-      if (projRes.rows[0].purged_at) {
-        throw new HttpError(
-          409,
-          'project_purged',
-          `Project ${project.id} has been purged and can no longer accept file uploads`,
-        )
+      try {
+        const preCheck = await withTransaction(this.pool, async (client) => {
+          const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+            input.projectId,
+          ])
+          if (!projRes.rows[0]) {
+            throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
+          }
+          const proj = this.mapProjectRow(projRes.rows[0])
+          if (input.expectedSubject && proj.subject !== input.expectedSubject) {
+            throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+          }
+          if (projRes.rows[0].purged_at) {
+            throw new HttpError(
+              409,
+              'project_purged',
+              `Project ${proj.id} has been purged and can no longer accept file uploads`,
+            )
+          }
+          if (proj.status === 'cancelled' || proj.status === 'completed') {
+            throw new HttpError(
+              409,
+              'project_closed',
+              `Project ${proj.id} is ${proj.status} and can no longer accept file uploads`,
+            )
+          }
+          if (
+            !input.allowLockedConsultUpload &&
+            proj.workflowMode === 'consult' &&
+            !proj.uploadUnlocked
+          ) {
+            const isZeroCost =
+              this.container.pricingPolicy?.outcomeFees?.initialDraftCredits === 0 &&
+              !this.container.pricingPolicy?.holdOnApprovalGate
+            throw new HttpError(
+              403,
+              'upload_locked',
+              isZeroCost
+                ? '当前处于需求沟通阶段，请先确认方案后再上传材料。'
+                : '当前处于咨询阶段，请先确认方案并完成付款后再上传材料。',
+            )
+          }
+          const quotaCheck = await this.assertProjectQuotaAllowsExecutionTx(
+            client,
+            projRes.rows[0],
+            proj.subject,
+          )
+          return {
+            project: proj,
+            unblockedEvents: quotaCheck.unblockedEvents,
+            updatedUsageSummary: quotaCheck.updatedUsageSummary,
+          }
+        })
+        project = preCheck.project
+        quotaUnblockedEvents = preCheck.unblockedEvents
+        quotaUpdatedSummary = preCheck.updatedUsageSummary
+      } catch (err) {
+        if (err instanceof HttpError && err.details?.syncBlocked) {
+          await this.markProjectBlockedInsufficientCredits(input.projectId)
+        }
+        throw err
       }
-      if (project.status === 'cancelled' || project.status === 'completed') {
-        throw new HttpError(
-          409,
-          'project_closed',
-          `Project ${project.id} is ${project.status} and can no longer accept file uploads`,
-        )
+      for (const evt of quotaUnblockedEvents) {
+        this.notifyProject(project.id, evt)
       }
-      if (!input.allowLockedConsultUpload && project.workflowMode === 'consult' && !project.uploadUnlocked) {
-        const isZeroCost =
-          this.container.pricingPolicy?.outcomeFees?.initialDraftCredits === 0 &&
-          !this.container.pricingPolicy?.holdOnApprovalGate
-        throw new HttpError(
-          403,
-          'upload_locked',
-          isZeroCost
-            ? '当前处于需求沟通阶段，请先确认方案后再上传材料。'
-            : '当前处于咨询阶段，请先确认方案并完成付款后再上传材料。',
-        )
+      if (quotaUpdatedSummary) {
+        this.notifyUsageStatus(project.id, quotaUpdatedSummary)
+      }
+    } else {
+      const projRes = await this.pool.query(`SELECT * FROM projects WHERE id = $1`, [input.projectId])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
+      }
+      project = this.mapProjectRow(projRes.rows[0])
+      if (input.expectedSubject && project.subject !== input.expectedSubject) {
+        throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
       }
     }
     const fileId = `fil_${randomUUID().slice(0, 12)}`
@@ -1316,65 +2601,109 @@ export class ContainerStore {
       throw new HttpError(400, 'empty_message', 'Message body cannot be empty')
     }
 
-    const result = await withTransaction(this.pool, async (client) => {
-      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
-        projectId,
-      ])
-      if (!projRes.rows[0]) {
-        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
-      }
-      const project = mapProject(projRes.rows[0])
-      if (project.subject !== subject) {
-        throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-      }
-      if (projRes.rows[0].purged_at) {
-        throw new HttpError(
-          409,
-          'project_purged',
-          `Project ${project.id} has been purged and can no longer accept messages`,
-        )
-      }
-      if (project.status === 'cancelled' || project.status === 'completed') {
-        throw new HttpError(
-          409,
-          'project_closed',
-          `Project ${project.id} is ${project.status} and can no longer accept messages`,
-        )
-      }
-
-      if (attachments.length > 0) {
-        const fileIds = attachments.map((att) => att.fileId)
-        const fileCheck = await client.query(
-          `SELECT id FROM sandbox_files
-           WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
-          [project.id, fileIds],
-        )
-        const foundIds = new Set(fileCheck.rows.map((r) => String(r.id)))
-        const missingId = fileIds.find((id) => !foundIds.has(id))
-        if (missingId) {
-          throw new HttpError(404, 'file_not_found', `Attachment file not found: ${missingId}`)
+    let result: {
+      event: ProjectEvent
+      deduplicated: boolean
+      unblockedEvents: ProjectEvent[]
+      updatedUsageSummary: ProjectUsageSummary | null
+    }
+    try {
+      result = await withTransaction(this.pool, async (client) => {
+        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+          projectId,
+        ])
+        if (!projRes.rows[0]) {
+          throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
         }
+        const project = this.mapProjectRow(projRes.rows[0])
+        if (project.subject !== subject) {
+          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+        }
+        if (input.idempotencyKey) {
+          const existing = await client.query(
+            `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+            [project.id, input.idempotencyKey],
+          )
+          if (existing.rows[0]) {
+            return {
+              event: mapProjectEvent(existing.rows[0]),
+              deduplicated: true,
+              unblockedEvents: [] as ProjectEvent[],
+              updatedUsageSummary: null as ProjectUsageSummary | null,
+            }
+          }
+        }
+        if (projRes.rows[0].purged_at) {
+          throw new HttpError(
+            409,
+            'project_purged',
+            `Project ${project.id} has been purged and can no longer accept messages`,
+          )
+        }
+        if (project.status === 'cancelled' || project.status === 'completed') {
+          throw new HttpError(
+            409,
+            'project_closed',
+            `Project ${project.id} is ${project.status} and can no longer accept messages`,
+          )
+        }
+
+        const quotaCheck = await this.assertProjectQuotaAllowsExecutionTx(
+          client,
+          projRes.rows[0],
+          subject,
+        )
+
+        if (attachments.length > 0) {
+          const fileIds = attachments.map((att) => att.fileId)
+          const fileCheck = await client.query(
+            `SELECT id FROM sandbox_files
+             WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
+            [project.id, fileIds],
+          )
+          const foundIds = new Set(fileCheck.rows.map((r) => String(r.id)))
+          const missingId = fileIds.find((id) => !foundIds.has(id))
+          if (missingId) {
+            throw new HttpError(404, 'file_not_found', `Attachment file not found: ${missingId}`)
+          }
+        }
+
+        const appended = await this.appendEventTx(
+          client,
+          project.id,
+          { role: 'customer', id: subject, name: actorName ?? undefined },
+          {
+            kind: 'text',
+            body: normalizedBody,
+            format: input.format ?? 'plain',
+            attachments,
+            ...(input.lane ? { lane: input.lane } : {}),
+          },
+          input.idempotencyKey,
+        )
+        return {
+          ...appended,
+          unblockedEvents: quotaCheck.unblockedEvents,
+          updatedUsageSummary: quotaCheck.updatedUsageSummary,
+        }
+      })
+    } catch (err) {
+      if (err instanceof HttpError && err.details?.syncBlocked) {
+        await this.markProjectBlockedInsufficientCredits(projectId)
       }
+      throw err
+    }
 
-      return this.appendEventTx(
-        client,
-        project.id,
-        { role: 'customer', id: subject, name: actorName ?? undefined },
-        {
-          kind: 'text',
-          body: normalizedBody,
-          format: input.format ?? 'plain',
-          attachments,
-          ...(input.lane ? { lane: input.lane } : {}),
-        },
-        input.idempotencyKey,
-      )
-    })
-
+    for (const evt of result.unblockedEvents) {
+      this.notifyProject(projectId, evt)
+    }
+    if (result.updatedUsageSummary) {
+      this.notifyUsageStatus(projectId, result.updatedUsageSummary)
+    }
     if (!result.deduplicated) {
       this.notifyProject(projectId, result.event)
     }
-    return result
+    return { event: result.event, deduplicated: result.deduplicated }
   }
 
   async postAgentEvent(
@@ -1391,7 +2720,7 @@ export class ContainerStore {
       if (!projRes.rows[0]) {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
-      const project = mapProject(projRes.rows[0])
+      const project = this.mapProjectRow(projRes.rows[0])
       const agentId = agentIdHeader ?? project.claimedBy ?? 'agent'
 
       let payload: EventPayload
@@ -1462,7 +2791,7 @@ export class ContainerStore {
       if (!projRes.rows[0]) {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
-      const project = mapProject(projRes.rows[0])
+      const project = this.mapProjectRow(projRes.rows[0])
       const agentId = agentIdHeader ?? project.claimedBy ?? 'agent'
 
       if (body.idempotencyKey) {
@@ -1543,13 +2872,15 @@ export class ContainerStore {
       const includedRevisionsRemaining =
         body.includedRevisionsRemaining ??
         (outcomeFees ? Math.max(0, includedFreeRevisions - priorRevisionsUsed) : undefined)
-      const nextRevisionFeeCredits =
-        body.nextRevisionFeeCredits ??
-        (outcomeFees
-          ? priorRevisionsUsed >= includedFreeRevisions
-            ? outcomeFees.revisionRequestCredits
-            : 0
-          : undefined)
+      const flatRevisionFeeWaived = Boolean(project.usageSummary?.flatRevisionFeeWaived)
+      const nextRevisionFeeCredits = flatRevisionFeeWaived
+        ? 0
+        : (body.nextRevisionFeeCredits ??
+          (outcomeFees
+            ? priorRevisionsUsed >= includedFreeRevisions
+              ? outcomeFees.revisionRequestCredits
+              : 0
+            : undefined))
 
       let settledHold: CreditHold | null = null
       let ledgerEntry: CreditLedgerEntry | null = null
@@ -1639,7 +2970,7 @@ export class ContainerStore {
       if (!projRes.rows[0]) {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
-      const project = mapProject(projRes.rows[0])
+      const project = this.mapProjectRow(projRes.rows[0])
       const agentId = agentIdHeader ?? project.claimedBy ?? 'agent'
       const cardId = `crd_${randomUUID().slice(0, 12)}`
 
@@ -1684,352 +3015,398 @@ export class ContainerStore {
   }> {
     const body = RespondCardRequestSchema.parse(rawBody)
 
-    const result = await withTransaction(this.pool, async (client) => {
-      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
-        projectId,
-      ])
-      if (!projRes.rows[0]) {
-        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
-      }
-      const project = mapProject(projRes.rows[0])
-      if (project.subject !== subject) {
-        throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-      }
-
-      // Idempotent replay check FIRST before state guards or side effects
-      if (body.idempotencyKey) {
-        const dupRes = await client.query(
-          `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
-          [project.id, body.idempotencyKey],
-        )
-        if (dupRes.rows[0]) {
-          const existingEvt = mapProjectEvent(dupRes.rows[0])
-          let existingHold: CreditHold | null = null
-          if (existingEvt.payload.kind === 'card_response' && existingEvt.payload.creditHoldId) {
-            const hRes = await client.query(`SELECT * FROM credit_holds WHERE id = $1`, [
-              existingEvt.payload.creditHoldId,
-            ])
-            if (hRes.rows[0]) existingHold = mapCreditHold(hRes.rows[0])
-          }
-          return {
-            event: existingEvt,
-            creditHold: existingHold,
-            creditLedgerEntry: null,
-            committedVaultItems: [],
-            deduplicated: true,
-          }
+    let result: {
+      event: ProjectEvent
+      creditHold: CreditHold | null
+      creditLedgerEntry: CreditLedgerEntry | null
+      committedVaultItems: VaultItem[]
+      deduplicated: boolean
+      unblockedEvents: ProjectEvent[]
+      updatedUsageSummary: ProjectUsageSummary | null
+    }
+    try {
+      result = await withTransaction(this.pool, async (client) => {
+        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+          projectId,
+        ])
+        if (!projRes.rows[0]) {
+          throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
         }
-      }
+        const project = this.mapProjectRow(projRes.rows[0])
+        if (project.subject !== subject) {
+          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+        }
 
-      if (projRes.rows[0].purged_at) {
-        throw new HttpError(
-          409,
-          'project_purged',
-          `Project ${project.id} has been purged and can no longer accept card responses`,
-        )
-      }
-
-      if (project.status === 'cancelled' || project.status === 'completed') {
-        throw new HttpError(
-          409,
-          'project_closed',
-          `Project ${project.id} is ${project.status} and can no longer accept card responses`,
-        )
-      }
-
-      const cardEventRes = await client.query(
-        `SELECT * FROM project_events
-         WHERE project_id = $1 AND card_id = $2
-         ORDER BY seq DESC
-         LIMIT 1
-         FOR UPDATE`,
-        [project.id, cardId],
-      )
-      const cardRow = cardEventRes.rows[0]
-      if (!cardRow) {
-        throw new HttpError(404, 'card_not_found', `Card not found: ${cardId}`)
-      }
-      const cardPayload = cardRow.payload as Extract<EventPayload, { kind: 'card' }>
-      if (cardRow.card_status !== 'open' || cardPayload.status !== 'open') {
-        throw new HttpError(
-          409,
-          'card_already_responded',
-          `Card ${cardId} is no longer open (status=${String(cardRow.card_status ?? cardPayload.status)})`,
-        )
-      }
-      const card: InteractiveCard = cardPayload.card
-
-      let creditHold: CreditHold | null = null
-      let creditLedgerEntry: CreditLedgerEntry | null = null
-      const committedVaultItems: VaultItem[] = []
-      let chargedCredits: number | undefined
-      let nextStatus: ProjectStatus = project.status
-      let nextActiveHoldId = project.activeHoldId
-      let nextMountedVaultProfileId = project.mountedVaultProfileId
-      let nextUploadUnlocked = project.uploadUnlocked
-      let nextPaymentStatus = project.paymentStatus
-
-      if (card.type === 'approval_gate') {
-        const mustHold = Boolean(
-          card.quote &&
-            card.quote.credits > 0 &&
-            (card.requireCreditHold || project.workflowMode === 'consult'),
-        )
-        if (body.action === 'approve' && mustHold && card.quote) {
-          if (project.activeHoldId) {
-            const activeHoldRes = await client.query(
-              `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
-              [project.activeHoldId],
-            )
-            if (activeHoldRes.rows[0]?.status === 'held') {
-              throw new HttpError(
-                409,
-                'active_hold_exists',
-                `Project ${project.id} already has an active credit hold (${project.activeHoldId})`,
-              )
+        // Idempotent replay check FIRST before state guards or side effects
+        if (body.idempotencyKey) {
+          const dupRes = await client.query(
+            `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+            [project.id, body.idempotencyKey],
+          )
+          if (dupRes.rows[0]) {
+            const existingEvt = mapProjectEvent(dupRes.rows[0])
+            let existingHold: CreditHold | null = null
+            if (existingEvt.payload.kind === 'card_response' && existingEvt.payload.creditHoldId) {
+              const hRes = await client.query(`SELECT * FROM credit_holds WHERE id = $1`, [
+                existingEvt.payload.creditHoldId,
+              ])
+              if (hRes.rows[0]) existingHold = mapCreditHold(hRes.rows[0])
+            }
+            return {
+              event: existingEvt,
+              creditHold: existingHold,
+              creditLedgerEntry: null,
+              committedVaultItems: [],
+              deduplicated: true,
+              unblockedEvents: [] as ProjectEvent[],
+              updatedUsageSummary: null as ProjectUsageSummary | null,
             }
           }
-          const held = await this.holdCreditsTx(client, {
-            subject,
-            projectId: project.id,
-            cardId,
-            amountCredits: card.quote.credits,
-            reason: `Hold for approval_gate ${cardId}`,
-            idempotencyKey: body.idempotencyKey
-              ? `hold:${project.id}:${body.idempotencyKey}`
-              : `hold:${cardId}`,
-          })
-          creditHold = held.hold
-          creditLedgerEntry = held.entry
-          nextActiveHoldId = held.hold.id
-          nextUploadUnlocked = true
-          nextPaymentStatus = 'held'
-          nextStatus = 'in_progress'
-        } else if (body.action === 'reject') {
-          if (nextActiveHoldId) {
-            await this.releaseHoldTx(
-              client,
-              nextActiveHoldId,
-              `Release hold on reject ${cardId}`,
-              `release:${cardId}`,
-            )
-            nextActiveHoldId = null
-          }
-          nextStatus = 'cancelled'
-        } else if (body.action === 'approve') {
-          nextUploadUnlocked = true
-          nextPaymentStatus = creditHold ? 'held' : 'paid'
-          nextStatus = 'in_progress'
-        } else {
-          nextStatus = 'in_progress'
-        }
-      } else if (card.type === 'clarification_form') {
-        nextStatus = 'in_progress'
-      } else if (card.type === 'deliverable_bundle' && body.action === 'accept') {
-        if (nextActiveHoldId) {
-          const activeHoldRes = await client.query(
-            `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
-            [nextActiveHoldId],
-          )
-          if (activeHoldRes.rows[0]?.status === 'held') {
-            const settled = await this.settleHoldTx(
-              client,
-              nextActiveHoldId,
-              project.id,
-              `Settle hold on deliverable acceptance (${cardId})`,
-              body.idempotencyKey
-                ? `settle:${project.id}:${body.idempotencyKey}`
-                : `settle:accept:${cardId}`,
-            )
-            creditHold = settled.hold
-            creditLedgerEntry = settled.entry
-          }
-          nextActiveHoldId = null
-        }
-        nextStatus = 'completed'
-      } else if (card.type === 'deliverable_bundle' && body.action === 'request_changes') {
-        const comment = body.comment?.trim()
-        if (!comment) {
-          throw new HttpError(
-            400,
-            'revision_comment_required',
-            'A non-empty comment is required when requesting changes',
-          )
         }
 
-        const priorRevRes = await client.query(
-          `SELECT COUNT(*)::int AS cnt
-           FROM project_events
-           WHERE project_id = $1
-             AND payload->>'kind' = 'card_response'
-             AND payload->>'cardType' = 'deliverable_bundle'
-             AND payload->>'action' = 'request_changes'`,
-          [project.id],
-        )
-        const priorRevisionsUsed = Number(priorRevRes.rows[0]?.cnt ?? 0)
-        const outcomeFees = this.container.pricingPolicy?.outcomeFees
-        const includedFreeRevisions = outcomeFees?.includedFreeRevisions ?? 0
-        const revisionRequestCredits = outcomeFees?.revisionRequestCredits ?? 0
-        const revisionFee =
-          priorRevisionsUsed >= includedFreeRevisions ? revisionRequestCredits : 0
-
-        if (body.expectedCredits !== undefined && body.expectedCredits !== revisionFee) {
+        if (projRes.rows[0].purged_at) {
           throw new HttpError(
             409,
-            'fee_mismatch',
-            `Revision fee mismatch: expected ${body.expectedCredits}, actual ${revisionFee}`,
-            { expectedCredits: body.expectedCredits, actualCredits: revisionFee },
+            'project_purged',
+            `Project ${project.id} has been purged and can no longer accept card responses`,
           )
         }
 
-        const billingEnabled = this.container.primitives.some(
-          (p) => p.id === 'billing_credits' && p.enabled,
+        if (project.status === 'cancelled' || project.status === 'completed') {
+          throw new HttpError(
+            409,
+            'project_closed',
+            `Project ${project.id} is ${project.status} and can no longer accept card responses`,
+          )
+        }
+
+        const cardEventRes = await client.query(
+          `SELECT * FROM project_events
+           WHERE project_id = $1 AND card_id = $2
+           ORDER BY seq DESC
+           LIMIT 1
+           FOR UPDATE`,
+          [project.id, cardId],
         )
-        if (revisionFee > 0 && billingEnabled) {
-          if (project.activeHoldId) {
+        const cardRow = cardEventRes.rows[0]
+        if (!cardRow) {
+          throw new HttpError(404, 'card_not_found', `Card not found: ${cardId}`)
+        }
+        const cardPayload = cardRow.payload as Extract<EventPayload, { kind: 'card' }>
+        if (cardRow.card_status !== 'open' || cardPayload.status !== 'open') {
+          throw new HttpError(
+            409,
+            'card_already_responded',
+            `Card ${cardId} is no longer open (status=${String(cardRow.card_status ?? cardPayload.status)})`,
+          )
+        }
+        const card: InteractiveCard = cardPayload.card
+
+        // Quota gate ONLY on AI-triggering actions; NEVER block accept, reject, commit_vault, dismiss, acknowledge!
+        const quotaCheck = AI_TRIGGERING_CARD_ACTIONS.has(body.action)
+          ? await this.assertProjectQuotaAllowsExecutionTx(client, projRes.rows[0], subject)
+          : {
+              flatRevisionFeeWaived: Boolean(project.usageSummary?.flatRevisionFeeWaived),
+              unblockedEvents: [] as ProjectEvent[],
+              updatedUsageSummary: null as ProjectUsageSummary | null,
+            }
+
+        let creditHold: CreditHold | null = null
+        let creditLedgerEntry: CreditLedgerEntry | null = null
+        const committedVaultItems: VaultItem[] = []
+        let chargedCredits: number | undefined
+        let nextStatus: ProjectStatus = project.status
+        let nextActiveHoldId = project.activeHoldId
+        let nextMountedVaultProfileId = project.mountedVaultProfileId
+        let nextUploadUnlocked = project.uploadUnlocked
+        let nextPaymentStatus = project.paymentStatus
+
+        if (card.type === 'approval_gate') {
+          const mustHold = Boolean(
+            card.quote &&
+              card.quote.credits > 0 &&
+              (card.requireCreditHold || project.workflowMode === 'consult'),
+          )
+          if (body.action === 'approve' && mustHold && card.quote) {
+            if (project.activeHoldId) {
+              const activeHoldRes = await client.query(
+                `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
+                [project.activeHoldId],
+              )
+              if (activeHoldRes.rows[0]?.status === 'held') {
+                throw new HttpError(
+                  409,
+                  'active_hold_exists',
+                  `Project ${project.id} already has an active credit hold (${project.activeHoldId})`,
+                )
+              }
+            }
+            const held = await this.holdCreditsTx(client, {
+              subject,
+              projectId: project.id,
+              cardId,
+              amountCredits: card.quote.credits,
+              reason: `Hold for approval_gate ${cardId}`,
+              idempotencyKey: body.idempotencyKey
+                ? `hold:${project.id}:${body.idempotencyKey}`
+                : `hold:${cardId}`,
+            })
+            creditHold = held.hold
+            creditLedgerEntry = held.entry
+            nextActiveHoldId = held.hold.id
+            nextUploadUnlocked = true
+            nextPaymentStatus = 'held'
+            nextStatus = 'in_progress'
+          } else if (body.action === 'reject') {
+            if (nextActiveHoldId) {
+              await this.releaseHoldTx(
+                client,
+                nextActiveHoldId,
+                `Release hold on reject ${cardId}`,
+                `release:${cardId}`,
+              )
+              nextActiveHoldId = null
+            }
+            nextStatus = 'cancelled'
+          } else if (body.action === 'approve') {
+            nextUploadUnlocked = true
+            nextPaymentStatus = creditHold ? 'held' : 'paid'
+            nextStatus = 'in_progress'
+          } else {
+            nextStatus = 'in_progress'
+          }
+        } else if (card.type === 'clarification_form') {
+          nextStatus = 'in_progress'
+        } else if (card.type === 'deliverable_bundle' && body.action === 'accept') {
+          if (nextActiveHoldId) {
             const activeHoldRes = await client.query(
               `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
-              [project.activeHoldId],
+              [nextActiveHoldId],
             )
             if (activeHoldRes.rows[0]?.status === 'held') {
-              throw new HttpError(
-                409,
-                'active_hold_exists',
-                `Project ${project.id} already has an active credit hold (${project.activeHoldId})`,
+              const settled = await this.settleHoldTx(
+                client,
+                nextActiveHoldId,
+                project.id,
+                `Settle hold on deliverable acceptance (${cardId})`,
+                body.idempotencyKey
+                  ? `settle:${project.id}:${body.idempotencyKey}`
+                  : `settle:accept:${cardId}`,
               )
+              creditHold = settled.hold
+              creditLedgerEntry = settled.entry
+            }
+            nextActiveHoldId = null
+          }
+          nextStatus = 'completed'
+        } else if (card.type === 'deliverable_bundle' && body.action === 'request_changes') {
+          const comment = body.comment?.trim()
+          if (!comment) {
+            throw new HttpError(
+              400,
+              'revision_comment_required',
+              'A non-empty comment is required when requesting changes',
+            )
+          }
+
+          const priorRevRes = await client.query(
+            `SELECT COUNT(*)::int AS cnt
+             FROM project_events
+             WHERE project_id = $1
+               AND payload->>'kind' = 'card_response'
+               AND payload->>'cardType' = 'deliverable_bundle'
+               AND payload->>'action' = 'request_changes'`,
+            [project.id],
+          )
+          const priorRevisionsUsed = Number(priorRevRes.rows[0]?.cnt ?? 0)
+          const outcomeFees = this.container.pricingPolicy?.outcomeFees
+          const includedFreeRevisions = outcomeFees?.includedFreeRevisions ?? 0
+          const revisionRequestCredits = outcomeFees?.revisionRequestCredits ?? 0
+          const flatRevisionFeeWaived =
+            quotaCheck.flatRevisionFeeWaived || Boolean(project.usageSummary?.flatRevisionFeeWaived)
+          const revisionFee = flatRevisionFeeWaived
+            ? 0
+            : priorRevisionsUsed >= includedFreeRevisions
+              ? revisionRequestCredits
+              : 0
+
+          if (body.expectedCredits !== undefined && body.expectedCredits !== revisionFee) {
+            throw new HttpError(
+              409,
+              'fee_mismatch',
+              `Revision fee mismatch: expected ${body.expectedCredits}, actual ${revisionFee}`,
+              { expectedCredits: body.expectedCredits, actualCredits: revisionFee },
+            )
+          }
+
+          const billingEnabled = this.container.primitives.some(
+            (p) => p.id === 'billing_credits' && p.enabled,
+          )
+          if (revisionFee > 0 && billingEnabled) {
+            if (project.activeHoldId) {
+              const activeHoldRes = await client.query(
+                `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
+                [project.activeHoldId],
+              )
+              if (activeHoldRes.rows[0]?.status === 'held') {
+                throw new HttpError(
+                  409,
+                  'active_hold_exists',
+                  `Project ${project.id} already has an active credit hold (${project.activeHoldId})`,
+                )
+              }
+            }
+            const held = await this.holdCreditsTx(client, {
+              subject,
+              projectId: project.id,
+              cardId,
+              amountCredits: revisionFee,
+              reason: `Escrow hold for revision request on ${card.version}`,
+              idempotencyKey: body.idempotencyKey
+                ? `hold:${project.id}:${body.idempotencyKey}`
+                : `hold:rev:${cardId}:${project.lastEventSeq}`,
+            })
+            creditHold = held.hold
+            creditLedgerEntry = held.entry
+            nextActiveHoldId = held.hold.id
+          }
+
+          chargedCredits = revisionFee
+          nextStatus = 'in_progress'
+        } else if (card.type === 'vault_proposal' && body.action === 'commit_vault') {
+          const selectedIds = new Set(
+            body.approvedItemIds && body.approvedItemIds.length > 0
+              ? body.approvedItemIds
+              : card.items.map((i) => i.proposalItemId),
+          )
+          let targetProfileId = card.targetProfileId ?? nextMountedVaultProfileId
+
+          if (targetProfileId) {
+            const vpCheck = await client.query(
+              `SELECT id FROM vault_profiles WHERE id = $1 AND subject = $2`,
+              [targetProfileId, subject],
+            )
+            if (!vpCheck.rows[0]) {
+              targetProfileId = null
             }
           }
-          const held = await this.holdCreditsTx(client, {
-            subject,
-            projectId: project.id,
-            cardId,
-            amountCredits: revisionFee,
-            reason: `Escrow hold for revision request on ${card.version}`,
-            idempotencyKey: body.idempotencyKey
-              ? `hold:${project.id}:${body.idempotencyKey}`
-              : `hold:rev:${cardId}:${project.lastEventSeq}`,
-          })
-          creditHold = held.hold
-          creditLedgerEntry = held.entry
-          nextActiveHoldId = held.hold.id
-        }
 
-        chargedCredits = revisionFee
-        nextStatus = 'in_progress'
-      } else if (card.type === 'vault_proposal' && body.action === 'commit_vault') {
-        const selectedIds = new Set(
-          body.approvedItemIds && body.approvedItemIds.length > 0
-            ? body.approvedItemIds
-            : card.items.map((i) => i.proposalItemId),
-        )
-        let targetProfileId = card.targetProfileId ?? nextMountedVaultProfileId
+          if (!targetProfileId) {
+            const autoId = `vpf_${randomUUID().slice(0, 12)}`
+            await client.query(
+              `INSERT INTO vault_profiles (
+                 id, subject, container_id, profile_type, name, metadata, created_at, updated_at
+               ) VALUES ($1, $2, $3, $4, $5, '{}'::jsonb, NOW(), NOW())`,
+              [
+                autoId,
+                subject,
+                this.container.id,
+                this.container.vaultSchema?.profileType ?? 'default',
+                `${subject} Vault`,
+              ],
+            )
+            targetProfileId = autoId
+            nextMountedVaultProfileId = autoId
+          }
 
-        if (targetProfileId) {
-          const vpCheck = await client.query(
-            `SELECT id FROM vault_profiles WHERE id = $1 AND subject = $2`,
-            [targetProfileId, subject],
-          )
-          if (!vpCheck.rows[0]) {
-            targetProfileId = null
+          for (const proposal of card.items) {
+            if (!selectedIds.has(proposal.proposalItemId)) continue
+            const itemId = `vit_${randomUUID().slice(0, 12)}`
+            const itemRes = await client.query(
+              `INSERT INTO vault_items (
+                 id, profile_id, subject, category, title, summary, content,
+                 file_ids, tags, verified, expires_at, created_at, updated_at
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, TRUE, $10, NOW(), NOW())
+               RETURNING *`,
+              [
+                itemId,
+                targetProfileId,
+                subject,
+                proposal.category,
+                proposal.title,
+                proposal.summary ?? null,
+                JSON.stringify(proposal.content),
+                JSON.stringify(proposal.sourceFileIds),
+                JSON.stringify(proposal.tags),
+                proposal.expiresAt ?? null,
+              ],
+            )
+            committedVaultItems.push(mapVaultItem(itemRes.rows[0]!))
           }
         }
 
-        if (!targetProfileId) {
-          const autoId = `vpf_${randomUUID().slice(0, 12)}`
-          await client.query(
-            `INSERT INTO vault_profiles (
-               id, subject, container_id, profile_type, name, metadata, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, '{}'::jsonb, NOW(), NOW())`,
-            [
-              autoId,
-              subject,
-              this.container.id,
-              this.container.vaultSchema?.profileType ?? 'default',
-              `${subject} Vault`,
-            ],
-          )
-          targetProfileId = autoId
-          nextMountedVaultProfileId = autoId
+        // Mark original card event as responded
+        const updatedCardPayload: EventPayload = {
+          ...cardPayload,
+          status: 'responded',
         }
+        await client.query(
+          `UPDATE project_events SET card_status = 'responded', payload = $2::jsonb WHERE seq = $1`,
+          [cardRow.seq, JSON.stringify(updatedCardPayload)],
+        )
 
-        for (const proposal of card.items) {
-          if (!selectedIds.has(proposal.proposalItemId)) continue
-          const itemId = `vit_${randomUUID().slice(0, 12)}`
-          const itemRes = await client.query(
-            `INSERT INTO vault_items (
-               id, profile_id, subject, category, title, summary, content,
-               file_ids, tags, verified, expires_at, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, TRUE, $10, NOW(), NOW())
-             RETURNING *`,
-            [
-              itemId,
-              targetProfileId,
-              subject,
-              proposal.category,
-              proposal.title,
-              proposal.summary ?? null,
-              JSON.stringify(proposal.content),
-              JSON.stringify(proposal.sourceFileIds),
-              JSON.stringify(proposal.tags),
-              proposal.expiresAt ?? null,
-            ],
-          )
-          committedVaultItems.push(mapVaultItem(itemRes.rows[0]!))
-        }
-      }
+        await client.query(
+          `UPDATE projects
+           SET status = $2, active_hold_id = $3, mounted_vault_profile_id = $4,
+               upload_unlocked = $5, payment_status = $6, updated_at = NOW()
+           WHERE id = $1`,
+          [
+            project.id,
+            nextStatus,
+            nextActiveHoldId,
+            nextMountedVaultProfileId,
+            nextUploadUnlocked,
+            nextPaymentStatus,
+          ],
+        )
 
-      // Mark original card event as responded
-      const updatedCardPayload: EventPayload = {
-        ...cardPayload,
-        status: 'responded',
-      }
-      await client.query(
-        `UPDATE project_events SET card_status = 'responded', payload = $2::jsonb WHERE seq = $1`,
-        [cardRow.seq, JSON.stringify(updatedCardPayload)],
-      )
-
-      await client.query(
-        `UPDATE projects
-         SET status = $2, active_hold_id = $3, mounted_vault_profile_id = $4,
-             upload_unlocked = $5, payment_status = $6, updated_at = NOW()
-         WHERE id = $1`,
-        [
+        const { event, deduplicated } = await this.appendEventTx(
+          client,
           project.id,
-          nextStatus,
-          nextActiveHoldId,
-          nextMountedVaultProfileId,
-          nextUploadUnlocked,
-          nextPaymentStatus,
-        ],
-      )
+          { role: 'customer', id: subject },
+          {
+            kind: 'card_response',
+            cardId,
+            cardType: card.type,
+            action: body.action,
+            values: body.values,
+            approvedItemIds: body.approvedItemIds,
+            attachmentFileIds:
+              body.attachmentFileIds && body.attachmentFileIds.length > 0
+                ? body.attachmentFileIds
+                : undefined,
+            chargedCredits,
+            comment: body.comment,
+            creditHoldId: creditHold?.id,
+            vaultCommitIds:
+              committedVaultItems.length > 0 ? committedVaultItems.map((i) => i.id) : undefined,
+          },
+          body.idempotencyKey,
+        )
 
-      const { event, deduplicated } = await this.appendEventTx(
-        client,
-        project.id,
-        { role: 'customer', id: subject },
-        {
-          kind: 'card_response',
-          cardId,
-          cardType: card.type,
-          action: body.action,
-          values: body.values,
-          approvedItemIds: body.approvedItemIds,
-          attachmentFileIds:
-            body.attachmentFileIds && body.attachmentFileIds.length > 0
-              ? body.attachmentFileIds
-              : undefined,
-          chargedCredits,
-          comment: body.comment,
-          creditHoldId: creditHold?.id,
-          vaultCommitIds:
-            committedVaultItems.length > 0 ? committedVaultItems.map((i) => i.id) : undefined,
-        },
-        body.idempotencyKey,
-      )
+        return {
+          event,
+          creditHold,
+          creditLedgerEntry,
+          committedVaultItems,
+          deduplicated,
+          unblockedEvents: quotaCheck.unblockedEvents,
+          updatedUsageSummary: quotaCheck.updatedUsageSummary,
+        }
+      })
+    } catch (err) {
+      if (err instanceof HttpError && err.details?.syncBlocked) {
+        await this.markProjectBlockedInsufficientCredits(projectId)
+      }
+      throw err
+    }
 
-      return { event, creditHold, creditLedgerEntry, committedVaultItems, deduplicated }
-    })
-
+    for (const evt of result.unblockedEvents) {
+      this.notifyProject(projectId, evt)
+    }
+    if (result.updatedUsageSummary) {
+      this.notifyUsageStatus(projectId, result.updatedUsageSummary)
+    }
     if (!result.deduplicated) {
       this.notifyProject(projectId, result.event)
     }
@@ -2058,189 +3435,222 @@ export class ContainerStore {
   }> {
     const effectiveKey = input.idempotencyKey?.trim() || `devsim_${randomUUID()}`
 
-    const result = await withTransaction(this.pool, async (client) => {
-      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
-        input.projectId,
-      ])
-      if (!projRes.rows[0]) {
-        throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
-      }
-      const project = mapProject(projRes.rows[0])
-      if (project.subject !== subject) {
-        throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-      }
-
-      // Idempotent replay check FIRST before state guards or side effects
-      const dupRes = await client.query(
-        `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
-        [project.id, effectiveKey],
-      )
-      if (dupRes.rows[0]) {
-        const existingEvt = mapProjectEvent(dupRes.rows[0])
-        let existingHold: CreditHold | null = null
-        if (existingEvt.payload.kind === 'card_response' && existingEvt.payload.creditHoldId) {
-          const hRes = await client.query(`SELECT * FROM credit_holds WHERE id = $1`, [
-            existingEvt.payload.creditHoldId,
-          ])
-          if (hRes.rows[0]) existingHold = mapCreditHold(hRes.rows[0])
+    let result: {
+      event: ProjectEvent
+      creditHold: CreditHold | null
+      creditLedgerEntry: CreditLedgerEntry | null
+      project: Project
+      simulatedTopupCredits: number
+      deduplicated: boolean
+      unblockedEvents: ProjectEvent[]
+      updatedUsageSummary: ProjectUsageSummary | null
+    }
+    try {
+      result = await withTransaction(this.pool, async (client) => {
+        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+          input.projectId,
+        ])
+        if (!projRes.rows[0]) {
+          throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
         }
-        return {
-          event: existingEvt,
-          creditHold: existingHold,
-          creditLedgerEntry: null,
-          project,
-          simulatedTopupCredits: 0,
-          deduplicated: true,
+        const project = this.mapProjectRow(projRes.rows[0])
+        if (project.subject !== subject) {
+          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
         }
-      }
 
-      if (projRes.rows[0].purged_at) {
-        throw new HttpError(
-          409,
-          'project_purged',
-          `Project ${project.id} has been purged and can no longer accept card responses`,
+        // Idempotent replay check FIRST before state guards or side effects
+        const dupRes = await client.query(
+          `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+          [project.id, effectiveKey],
         )
-      }
-      if (project.status === 'cancelled' || project.status === 'completed') {
-        throw new HttpError(
-          409,
-          'project_closed',
-          `Project ${project.id} is ${project.status} and can no longer accept card responses`,
-        )
-      }
-
-      const cardEventRes = await client.query(
-        `SELECT * FROM project_events
-         WHERE project_id = $1 AND card_id = $2
-         ORDER BY seq DESC
-         LIMIT 1
-         FOR UPDATE`,
-        [project.id, input.cardId],
-      )
-      const cardRow = cardEventRes.rows[0]
-      if (!cardRow) {
-        throw new HttpError(404, 'card_not_found', `Card not found: ${input.cardId}`)
-      }
-      const cardPayload = cardRow.payload as Extract<EventPayload, { kind: 'card' }>
-      if (cardRow.card_status !== 'open' || cardPayload.status !== 'open') {
-        throw new HttpError(
-          409,
-          'card_already_responded',
-          `Card ${input.cardId} is no longer open (status=${String(cardRow.card_status ?? cardPayload.status)})`,
-        )
-      }
-      const card: InteractiveCard = cardPayload.card
-      if (card.type !== 'approval_gate') {
-        throw new HttpError(
-          400,
-          'invalid_card_type',
-          `Dev simulated checkout only supports approval_gate cards (got ${card.type})`,
-        )
-      }
-
-      const acc = await this.ensureCreditAccountTx(client, subject)
-      const quoteCredits = card.quote?.credits ?? 0
-      const neededCredits = Math.max(0, quoteCredits - acc.balanceCredits)
-      let simulatedTopupCredits = 0
-      let creditLedgerEntry: CreditLedgerEntry | null = null
-
-      if (neededCredits > 0) {
-        const topped = await this.applyCreditDepositTx(
-          client,
-          subject,
-          'topup',
-          neededCredits,
-          `Dev simulated checkout (${input.paymentMethod})`,
-          `devsim:${project.id}:${effectiveKey}`,
-          {
-            paymentMethod: input.paymentMethod,
-            projectId: project.id,
-            cardId: input.cardId,
-          },
-        )
-        simulatedTopupCredits = neededCredits
-        creditLedgerEntry = topped.entry
-      }
-
-      let creditHold: CreditHold | null = null
-      let nextActiveHoldId = project.activeHoldId
-      const mustHold = Boolean(
-        quoteCredits > 0 && (card.requireCreditHold || project.workflowMode === 'consult'),
-      )
-
-      if (mustHold) {
-        if (project.activeHoldId) {
-          const activeHoldRes = await client.query(
-            `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
-            [project.activeHoldId],
-          )
-          if (activeHoldRes.rows[0]?.status === 'held') {
-            throw new HttpError(
-              409,
-              'active_hold_exists',
-              `Project ${project.id} already has an active credit hold (${project.activeHoldId})`,
-            )
+        if (dupRes.rows[0]) {
+          const existingEvt = mapProjectEvent(dupRes.rows[0])
+          let existingHold: CreditHold | null = null
+          if (existingEvt.payload.kind === 'card_response' && existingEvt.payload.creditHoldId) {
+            const hRes = await client.query(`SELECT * FROM credit_holds WHERE id = $1`, [
+              existingEvt.payload.creditHoldId,
+            ])
+            if (hRes.rows[0]) existingHold = mapCreditHold(hRes.rows[0])
+          }
+          return {
+            event: existingEvt,
+            creditHold: existingHold,
+            creditLedgerEntry: null,
+            project,
+            simulatedTopupCredits: 0,
+            deduplicated: true,
+            unblockedEvents: [] as ProjectEvent[],
+            updatedUsageSummary: null as ProjectUsageSummary | null,
           }
         }
-        const held = await this.holdCreditsTx(client, {
+
+        if (projRes.rows[0].purged_at) {
+          throw new HttpError(
+            409,
+            'project_purged',
+            `Project ${project.id} has been purged and can no longer accept card responses`,
+          )
+        }
+        if (project.status === 'cancelled' || project.status === 'completed') {
+          throw new HttpError(
+            409,
+            'project_closed',
+            `Project ${project.id} is ${project.status} and can no longer accept card responses`,
+          )
+        }
+
+        const quotaCheck = await this.assertProjectQuotaAllowsExecutionTx(
+          client,
+          projRes.rows[0],
           subject,
-          projectId: project.id,
-          cardId: input.cardId,
-          amountCredits: quoteCredits,
-          reason: `Hold for approval_gate ${input.cardId}`,
-          idempotencyKey: `hold:${project.id}:${effectiveKey}`,
-        })
-        creditHold = held.hold
-        creditLedgerEntry = held.entry
-        nextActiveHoldId = held.hold.id
+        )
+
+        const cardEventRes = await client.query(
+          `SELECT * FROM project_events
+           WHERE project_id = $1 AND card_id = $2
+           ORDER BY seq DESC
+           LIMIT 1
+           FOR UPDATE`,
+          [project.id, input.cardId],
+        )
+        const cardRow = cardEventRes.rows[0]
+        if (!cardRow) {
+          throw new HttpError(404, 'card_not_found', `Card not found: ${input.cardId}`)
+        }
+        const cardPayload = cardRow.payload as Extract<EventPayload, { kind: 'card' }>
+        if (cardRow.card_status !== 'open' || cardPayload.status !== 'open') {
+          throw new HttpError(
+            409,
+            'card_already_responded',
+            `Card ${input.cardId} is no longer open (status=${String(cardRow.card_status ?? cardPayload.status)})`,
+          )
+        }
+        const card: InteractiveCard = cardPayload.card
+        if (card.type !== 'approval_gate') {
+          throw new HttpError(
+            400,
+            'invalid_card_type',
+            `Dev simulated checkout only supports approval_gate cards (got ${card.type})`,
+          )
+        }
+
+        const acc = await this.ensureCreditAccountTx(client, subject)
+        const quoteCredits = card.quote?.credits ?? 0
+        const neededCredits = Math.max(0, quoteCredits - acc.balanceCredits)
+        let simulatedTopupCredits = 0
+        let creditLedgerEntry: CreditLedgerEntry | null = null
+
+        if (neededCredits > 0) {
+          const topped = await this.applyCreditDepositTx(
+            client,
+            subject,
+            'topup',
+            neededCredits,
+            `Dev simulated checkout (${input.paymentMethod})`,
+            `devsim:${project.id}:${effectiveKey}`,
+            {
+              paymentMethod: input.paymentMethod,
+              projectId: project.id,
+              cardId: input.cardId,
+            },
+          )
+          simulatedTopupCredits = neededCredits
+          creditLedgerEntry = topped.entry
+        }
+
+        let creditHold: CreditHold | null = null
+        let nextActiveHoldId = project.activeHoldId
+        const mustHold = Boolean(
+          quoteCredits > 0 && (card.requireCreditHold || project.workflowMode === 'consult'),
+        )
+
+        if (mustHold) {
+          if (project.activeHoldId) {
+            const activeHoldRes = await client.query(
+              `SELECT status FROM credit_holds WHERE id = $1 FOR UPDATE`,
+              [project.activeHoldId],
+            )
+            if (activeHoldRes.rows[0]?.status === 'held') {
+              throw new HttpError(
+                409,
+                'active_hold_exists',
+                `Project ${project.id} already has an active credit hold (${project.activeHoldId})`,
+              )
+            }
+          }
+          const held = await this.holdCreditsTx(client, {
+            subject,
+            projectId: project.id,
+            cardId: input.cardId,
+            amountCredits: quoteCredits,
+            reason: `Hold for approval_gate ${input.cardId}`,
+            idempotencyKey: `hold:${project.id}:${effectiveKey}`,
+          })
+          creditHold = held.hold
+          creditLedgerEntry = held.entry
+          nextActiveHoldId = held.hold.id
+        }
+
+        const nextPaymentStatus: PaymentStatus = creditHold ? 'held' : 'paid'
+        const updatedCardPayload: EventPayload = {
+          ...cardPayload,
+          status: 'responded',
+        }
+        await client.query(
+          `UPDATE project_events SET card_status = 'responded', payload = $2::jsonb WHERE seq = $1`,
+          [cardRow.seq, JSON.stringify(updatedCardPayload)],
+        )
+
+        const updatedProjRes = await client.query(
+          `UPDATE projects
+           SET status = 'in_progress', active_hold_id = $2, upload_unlocked = TRUE,
+               payment_status = $3, updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [project.id, nextActiveHoldId, nextPaymentStatus],
+        )
+
+        const { event, deduplicated } = await this.appendEventTx(
+          client,
+          project.id,
+          { role: 'customer', id: subject },
+          {
+            kind: 'card_response',
+            cardId: input.cardId,
+            cardType: 'approval_gate',
+            action: 'approve',
+            creditHoldId: creditHold?.id,
+          },
+          effectiveKey,
+        )
+
+        const refreshedProjRes = await client.query(`SELECT * FROM projects WHERE id = $1`, [
+          project.id,
+        ])
+        return {
+          event,
+          creditHold,
+          creditLedgerEntry,
+          project: this.mapProjectRow(refreshedProjRes.rows[0] ?? updatedProjRes.rows[0]!),
+          simulatedTopupCredits,
+          deduplicated,
+          unblockedEvents: quotaCheck.unblockedEvents,
+          updatedUsageSummary: quotaCheck.updatedUsageSummary,
+        }
+      })
+    } catch (err) {
+      if (err instanceof HttpError && err.details?.syncBlocked) {
+        await this.markProjectBlockedInsufficientCredits(input.projectId)
       }
+      throw err
+    }
 
-      const nextPaymentStatus: PaymentStatus = creditHold ? 'held' : 'paid'
-      const updatedCardPayload: EventPayload = {
-        ...cardPayload,
-        status: 'responded',
-      }
-      await client.query(
-        `UPDATE project_events SET card_status = 'responded', payload = $2::jsonb WHERE seq = $1`,
-        [cardRow.seq, JSON.stringify(updatedCardPayload)],
-      )
-
-      const updatedProjRes = await client.query(
-        `UPDATE projects
-         SET status = 'in_progress', active_hold_id = $2, upload_unlocked = TRUE,
-             payment_status = $3, updated_at = NOW()
-         WHERE id = $1
-         RETURNING *`,
-        [project.id, nextActiveHoldId, nextPaymentStatus],
-      )
-
-      const { event, deduplicated } = await this.appendEventTx(
-        client,
-        project.id,
-        { role: 'customer', id: subject },
-        {
-          kind: 'card_response',
-          cardId: input.cardId,
-          cardType: 'approval_gate',
-          action: 'approve',
-          creditHoldId: creditHold?.id,
-        },
-        effectiveKey,
-      )
-
-      const refreshedProjRes = await client.query(`SELECT * FROM projects WHERE id = $1`, [
-        project.id,
-      ])
-      return {
-        event,
-        creditHold,
-        creditLedgerEntry,
-        project: mapProject(refreshedProjRes.rows[0] ?? updatedProjRes.rows[0]!),
-        simulatedTopupCredits,
-        deduplicated,
-      }
-    })
-
+    for (const evt of result.unblockedEvents) {
+      this.notifyProject(input.projectId, evt)
+    }
+    if (result.updatedUsageSummary) {
+      this.notifyUsageStatus(input.projectId, result.updatedUsageSummary)
+    }
     if (!result.deduplicated) {
       this.notifyProject(input.projectId, result.event)
     }
@@ -2267,7 +3677,7 @@ export class ContainerStore {
       if (!projRes.rows[0]) {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
-      const project = mapProject(projRes.rows[0])
+      const project = this.mapProjectRow(projRes.rows[0])
       const agentId = agentIdHeader ?? project.claimedBy ?? 'container-runtime'
 
       await client.query(
@@ -2290,7 +3700,7 @@ export class ContainerStore {
       )
 
       const updated = await client.query(`SELECT * FROM projects WHERE id = $1`, [project.id])
-      return { project: mapProject(updated.rows[0]!), event }
+      return { project: this.mapProjectRow(updated.rows[0]!), event }
     })
 
     this.notifyProject(projectId, result.event)
@@ -2320,7 +3730,7 @@ export class ContainerStore {
     if (!rows[0]) {
       throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
     }
-    const project = mapProject(rows[0])
+    const project = this.mapProjectRow(rows[0])
     this.notifyStudioStatus(project.id, studioStatus)
     return { project, studioStatus }
   }
@@ -2341,7 +3751,7 @@ export class ContainerStore {
       if (!projRes.rows[0]) {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
-      const project = mapProject(projRes.rows[0])
+      const project = this.mapProjectRow(projRes.rows[0])
       if (project.subject !== subject) {
         throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
       }
@@ -2424,7 +3834,7 @@ export class ContainerStore {
       const updatedProjRes = await client.query(`SELECT * FROM projects WHERE id = $1`, [project.id])
       return {
         purged: true as const,
-        project: mapProject(updatedProjRes.rows[0]!),
+        project: this.mapProjectRow(updatedProjRes.rows[0]!),
         releasedHold,
         event,
       }
@@ -2551,7 +3961,38 @@ function toIsoOrNull(val: unknown): string | null {
   return toIso(val)
 }
 
-function mapProject(row: Record<string, unknown>): Project {
+function mapProject(
+  row: Record<string, unknown>,
+  usageQuotaPolicy: UsageQuotaPolicy | null = null,
+  availableBalanceCredits?: number,
+): Project {
+  const hasRecordedUsage =
+    Number(row.usage_billable_tokens ?? 0) > 0 ||
+    Number(row.usage_turn_count ?? 0) > 0 ||
+    Number(row.bonus_tokens ?? 0) > 0 ||
+    (row.quota_status !== undefined && row.quota_status !== null && row.quota_status !== 'normal')
+
+  const usageSummary =
+    usageQuotaPolicy || hasRecordedUsage
+      ? evaluateUsageQuotaState({
+          policy: usageQuotaPolicy,
+          inputTokens: Number(row.usage_input_tokens ?? 0),
+          cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
+          outputTokens: Number(row.usage_output_tokens ?? 0),
+          billableTokens: Number(row.usage_billable_tokens ?? 0),
+          turnCount: Number(row.usage_turn_count ?? 0),
+          bonusTokens: Number(row.bonus_tokens ?? 0),
+          overageUnitsBilled: Number(row.overage_units_billed ?? 0),
+          overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
+          availableBalanceCredits,
+          persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
+          warnedAt: toIsoOrNull(row.usage_warned_at),
+          overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
+          blockedAt: toIsoOrNull(row.usage_blocked_at),
+          updatedAt: toIsoOrNull(row.usage_updated_at),
+        })
+      : null
+
   return {
     id: String(row.id),
     containerId: String(row.container_id),
@@ -2562,6 +4003,7 @@ function mapProject(row: Record<string, unknown>): Project {
     paymentStatus: (row.payment_status ?? 'unpaid') as PaymentStatus,
     uploadUnlocked: row.upload_unlocked !== undefined ? Boolean(row.upload_unlocked) : true,
     studioStatus: row.studio_status ? StudioStatusSummarySchema.parse(row.studio_status) : null,
+    usageSummary,
     currentStageId: row.current_stage_id ? String(row.current_stage_id) : null,
     intakeData: (row.intake_data ?? {}) as Record<string, unknown>,
     mountedVaultProfileId: row.mounted_vault_profile_id ? String(row.mounted_vault_profile_id) : null,

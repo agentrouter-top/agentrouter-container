@@ -14,6 +14,7 @@ import {
   ProposeVaultResponseSchema,
   PublishDeliverablesResponseSchema,
   ReleaseProjectResponseSchema,
+  ReportProjectUsageResponseSchema,
   SandboxManifestResponseSchema,
   UnlockUploadResponseSchema,
   UpdateStudioStatusResponseSchema,
@@ -32,6 +33,8 @@ import {
   type PublishDeliverablesRequest,
   type PublishDeliverablesResponse,
   type ReleaseProjectResponse,
+  type ReportProjectUsageRequest,
+  type ReportProjectUsageResponse,
   type SandboxArea,
   type SandboxManifestResponse,
   type UnlockUploadResponse,
@@ -341,6 +344,18 @@ export class AgentBridgeClient {
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/unlock-upload`,
       UnlockUploadResponseSchema,
       reason !== undefined ? { reason } : {},
+    )
+  }
+
+  async reportUsage(
+    projectId: string,
+    input: ReportProjectUsageRequest,
+  ): Promise<ReportProjectUsageResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/usage`,
+      ReportProjectUsageResponseSchema,
+      input,
     )
   }
 

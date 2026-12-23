@@ -17,8 +17,11 @@ import {
   deriveStageDisplayLabel,
   formatBytes,
   formatTime,
+  formatYuan,
   formatYuanShort,
+  getUsageSummary,
   isProjectClosed,
+  isProjectQuotaBlocked,
   isUploadLocked,
   isZeroCostContainer,
   state,
@@ -115,6 +118,70 @@ function setComposerMode(mode) {
   }
 }
 
+function renderQuotaBanner(project) {
+  const banner = el('quota-banner')
+  if (!banner) return
+  banner.textContent = ''
+  banner.classList.remove('is-warning', 'is-metered_overage', 'is-blocked')
+
+  if (state.viewMode !== 'workroom' || !project || isProjectClosed(project)) {
+    banner.classList.add('hidden')
+    return
+  }
+
+  const usage = getUsageSummary(project)
+  if (!usage || usage.quotaStatus === 'normal') {
+    banner.classList.add('hidden')
+    return
+  }
+
+  const inner = document.createElement('div')
+  inner.className = 'quota-banner-inner'
+  const textEl = document.createElement('div')
+  textEl.className = 'quota-banner-text'
+
+  if (usage.quotaStatus === 'warning') {
+    banner.classList.add('is-warning')
+    const modeHint =
+      usage.overageMode === 'metered_overage'
+        ? `超出后将自动切换按量计费（每 ${Number(usage.overageUnitTokens || 0).toLocaleString('zh-CN')} 计量单位 ${formatYuan(usage.overageCreditsPerUnit)}），并免收固定修改费。`
+        : usage.overageMode === 'hard_stop'
+          ? '用完后将暂停自动处理，您仍可随时查看历史并下载成果文件。'
+          : ''
+    textEl.textContent = `项目包含额度已使用 ${usage.usagePercent}%。${modeHint}`
+    inner.appendChild(textEl)
+  } else if (usage.quotaStatus === 'metered_overage') {
+    banner.classList.add('is-metered_overage')
+    const parts = [
+      `已自动切换按量超额计费（每 ${Number(usage.overageUnitTokens || 0).toLocaleString('zh-CN')} 计量单位 ${formatYuan(usage.overageCreditsPerUnit)}）`,
+    ]
+    if (usage.flatRevisionFeeWaived) parts.push('免收固定修改费')
+    if (usage.overageCreditsCharged > 0) {
+      parts.push(`已计费 ${formatYuan(usage.overageCreditsCharged)}`)
+    }
+    textEl.textContent = parts.join(' · ')
+    inner.appendChild(textEl)
+  } else if (usage.quotaStatus === 'blocked_insufficient_credits') {
+    banner.classList.add('is-blocked')
+    textEl.textContent =
+      usage.blockReason || '项目已进入按量超额阶段，账户余额不足已暂停自动处理，充值后自动恢复。'
+    const topupBtn = document.createElement('button')
+    topupBtn.type = 'button'
+    topupBtn.className = 'quota-banner-action'
+    topupBtn.textContent = '前往充值并恢复'
+    topupBtn.addEventListener('click', () => openCreditsModal())
+    inner.append(textEl, topupBtn)
+  } else if (usage.quotaStatus === 'blocked_hard_cap') {
+    banner.classList.add('is-blocked')
+    textEl.textContent =
+      usage.blockReason || '本项目额度已用完，已暂停自动处理。您仍可随时查看历史并下载已生成的成果文件。'
+    inner.appendChild(textEl)
+  }
+
+  banner.appendChild(inner)
+  banner.classList.remove('hidden')
+}
+
 function updateComposerLockAndDisabled() {
   const inWorkroom = state.viewMode === 'workroom'
   const inWelcome = state.viewMode === 'welcome'
@@ -123,15 +190,23 @@ function updateComposerLockAndDisabled() {
 
   const proj = state.activeProject
   const purged = Boolean(proj?.purgedAt)
+  const closed = inWorkroom && isProjectClosed(proj)
+  const quotaBlocked = inWorkroom && isProjectQuotaBlocked(proj)
+  const composerDisabled = purged || closed || quotaBlocked
   const locked = inWelcome || isUploadLocked(proj)
 
-  el('btn-composer-lock')?.classList.toggle('hidden', !locked || purged)
-  el('lbl-composer-attach')?.classList.toggle('hidden', locked || purged)
+  el('btn-composer-lock')?.classList.toggle('hidden', !locked || composerDisabled)
+  el('lbl-composer-attach')?.classList.toggle('hidden', locked || composerDisabled)
 
-  if (el('chat-input')) el('chat-input').disabled = purged
-  if (el('btn-chat-send')) el('btn-chat-send').disabled = purged
-  if (el('btn-hold-talk')) el('btn-hold-talk').disabled = purged
-  if (el('composer-file-input')) el('composer-file-input').disabled = purged
+  if (el('chat-input')) {
+    el('chat-input').disabled = composerDisabled
+    el('chat-input').placeholder = quotaBlocked
+      ? '本项目当前额度已暂停，暂无法发送新消息（历史与成稿下载不受影响）'
+      : '输入消息或补充要求…'
+  }
+  if (el('btn-chat-send')) el('btn-chat-send').disabled = composerDisabled
+  if (el('btn-hold-talk')) el('btn-hold-talk').disabled = composerDisabled
+  if (el('composer-file-input')) el('composer-file-input').disabled = composerDisabled
 }
 
 function setViewMode(mode) {
@@ -146,6 +221,8 @@ function setViewMode(mode) {
     state.closeSse?.()
     state.closeSse = null
     state.studioStatus = null
+    state.usageSummary = null
+    renderQuotaBanner(null)
     renderStudioStrip(el('studio-status-strip'), {
       project: null,
       definition: state.definition,
@@ -457,6 +534,7 @@ async function openProject(projectId) {
   state.events = detail.events || []
   state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), 0)
   state.studioStatus = detail.project?.studioStatus || null
+  state.usageSummary = detail.project?.usageSummary || null
   state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false)
 
   setViewMode('workroom')
@@ -497,12 +575,27 @@ async function openProject(projectId) {
         })
       }
     },
+    onUsageStatus: (data) => {
+      if (data && data.projectId === state.activeProjectId && data.usageSummary) {
+        const wasBlocked = isProjectQuotaBlocked(state.activeProject)
+        state.usageSummary = data.usageSummary
+        if (state.activeProject) {
+          state.activeProject.usageSummary = data.usageSummary
+        }
+        const nowBlocked = isProjectQuotaBlocked(state.activeProject)
+        renderWorkroomChrome()
+        if (wasBlocked !== nowBlocked) {
+          renderTimeline()
+        }
+      }
+    },
   })
 }
 
 async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
   if (!state.activeProjectId) return
   const prevUnlocked = Boolean(state.activeProject?.uploadUnlocked)
+  const prevBlocked = isProjectQuotaBlocked(state.activeProject)
   const wasConsult = state.activeProject?.workflowMode === 'consult'
 
   const detail = await api.getProjectDetail(state.activeProjectId)
@@ -511,6 +604,8 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
   if (detail.project?.studioStatus) {
     state.studioStatus = detail.project.studioStatus
   }
+  state.usageSummary = detail.project?.usageSummary || null
+  const nowBlocked = isProjectQuotaBlocked(state.activeProject)
 
   if (syncEvents && Array.isArray(detail.events)) {
     let added = false
@@ -533,6 +628,9 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
   }
 
   renderWorkroomChrome()
+  if (prevBlocked !== nowBlocked) {
+    renderTimeline()
+  }
   await Promise.all([refreshCreditsAndSync(), refreshProjectsOnly()])
 }
 
@@ -569,6 +667,7 @@ function renderWorkroomChrome() {
   }
 
   refreshFrontdeskIndicator()
+  renderQuotaBanner(proj)
   updateComposerLockAndDisabled()
 
   renderStudioStrip(el('studio-status-strip'), {
@@ -1120,6 +1219,7 @@ async function checkReturningTopupOrder() {
         }
         await refreshCreditsAndSync()
         renderCreditsModal()
+        await refreshActiveProjectMeta({ syncEvents: true })
         params.delete('topupOrder')
         const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`
         window.history.replaceState({}, '', nextUrl)
@@ -1289,7 +1389,11 @@ function bindListeners() {
     hudStatusEl: el('voice-hud-status'),
     hudHintEl: el('voice-hud-hint'),
     hudBarsContainer: el('voice-hud-bars'),
-    canRecord: () => !state.activeProject?.purgedAt && !sendingMessage,
+    canRecord: () =>
+      !state.activeProject?.purgedAt &&
+      !isProjectClosed(state.activeProject) &&
+      !isProjectQuotaBlocked(state.activeProject) &&
+      !sendingMessage,
     onSendVoice: handleSendVoice,
     onNotice: (msg, tone) => showToast(msg, tone || 'warn'),
     onUnsupportedFallback: (msg) => {
@@ -1394,6 +1498,7 @@ function bindListeners() {
       await api.devSelfTopUp({ amountCredits })
       await refreshCreditsAndSync()
       renderCreditsModal()
+      await refreshActiveProjectMeta({ syncEvents: true })
       showToast('积分充值成功')
     } catch (err) {
       if (errEl) {

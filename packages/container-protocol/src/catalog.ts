@@ -428,6 +428,46 @@ export const OutcomeFeeScheduleSchema = z.object({
 })
 export type OutcomeFeeSchedule = z.infer<typeof OutcomeFeeScheduleSchema>
 
+export const USAGE_OVERAGE_MODES = ['warn_only', 'hard_stop', 'metered_overage'] as const
+export const UsageOverageModeSchema = z.enum(USAGE_OVERAGE_MODES)
+export type UsageOverageMode = z.infer<typeof UsageOverageModeSchema>
+
+export const UsageQuotaPolicySchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    includedTokensPerProject: z.number().int().positive(),
+    warnAtPercent: z.number().int().min(1).max(99).default(80),
+    overageMode: UsageOverageModeSchema.default('hard_stop'),
+    hardCapTokensPerProject: z.number().int().positive().optional(),
+    overageUnitTokens: z.number().int().positive().default(10_000),
+    overageCreditsPerUnit: z.number().int().nonnegative().default(0),
+    minCreditsToContinue: z.number().int().nonnegative().optional(),
+    cacheReadWeightBps: z.number().int().min(0).max(10_000).default(1000),
+    outputWeightBps: z.number().int().min(0).max(100_000).default(10_000),
+    waiveFlatRevisionFeeInOverage: z.boolean().default(true),
+    hardCapMessage: z.string().max(400).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (
+      val.hardCapTokensPerProject !== undefined &&
+      val.hardCapTokensPerProject < val.includedTokensPerProject
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['hardCapTokensPerProject'],
+        message: 'hardCapTokensPerProject must be >= includedTokensPerProject',
+      })
+    }
+    if (val.overageMode === 'metered_overage' && val.overageCreditsPerUnit <= 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['overageCreditsPerUnit'],
+        message: 'overageCreditsPerUnit must be > 0 when overageMode is "metered_overage"',
+      })
+    }
+  })
+export type UsageQuotaPolicy = z.infer<typeof UsageQuotaPolicySchema>
+
 export const ContainerPricingPolicySchema = z.object({
   currency: z.literal('CNY').default('CNY'),
   creditsPerYuan: z.literal(100).default(100),
@@ -436,6 +476,7 @@ export const ContainerPricingPolicySchema = z.object({
   starterGrantCredits: z.number().int().nonnegative().default(0),
   tiers: z.array(PricingTierGuideSchema).default([]),
   outcomeFees: OutcomeFeeScheduleSchema.optional(),
+  usageQuota: UsageQuotaPolicySchema.optional(),
 })
 export type ContainerPricingPolicy = z.infer<typeof ContainerPricingPolicySchema>
 
@@ -569,6 +610,16 @@ export function validateContainerManifest(
       outcomeFees.finalAcceptanceCredits > 0)
   if (hasNonZeroOutcomeFee && !enabledPrimitives.has('billing_credits')) {
     errors.push('pricingPolicy.outcomeFees with non-zero fees requires primitive "billing_credits" to be enabled')
+  }
+  const usageQuota = def.pricingPolicy?.usageQuota
+  if (
+    usageQuota?.enabled &&
+    usageQuota.overageMode === 'metered_overage' &&
+    !enabledPrimitives.has('billing_credits')
+  ) {
+    errors.push(
+      'pricingPolicy.usageQuota with overageMode="metered_overage" requires primitive "billing_credits" to be enabled',
+    )
   }
 
   const fieldIds = new Set<string>()

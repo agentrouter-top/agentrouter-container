@@ -153,6 +153,10 @@ export async function getProjectDetail(projectId) {
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}`)
 }
 
+export async function getProjectUsage(projectId) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/usage`)
+}
+
 export async function uploadProjectFile(projectId, file, prefix = null) {
   const safeName = (file.name || 'upload.bin').replace(/[\\/]+/g, '_')
   const safePrefix = prefix
@@ -248,7 +252,11 @@ export function buildFileDownloadUrl(projectId, fileId, { inline = false } = {})
   return inline ? `${base}?inline=1` : base
 }
 
-export function connectProjectSse(projectId, afterSeq, { onEvent, onStudioStatus, onError }) {
+export function connectProjectSse(
+  projectId,
+  afterSeq,
+  { onEvent, onStudioStatus, onUsageStatus, onError },
+) {
   const url = `/api/container/v1/projects/${encodeURIComponent(projectId)}/events/stream?cursor=${Math.max(0, Number(afterSeq) || 0)}`
   const es = new EventSource(url)
 
@@ -265,6 +273,15 @@ export function connectProjectSse(projectId, afterSeq, { onEvent, onStudioStatus
     try {
       const data = JSON.parse(msg.data)
       onStudioStatus?.(data)
+    } catch {
+      // ignore malformed frames
+    }
+  })
+
+  es.addEventListener('usage_status', (msg) => {
+    try {
+      const data = JSON.parse(msg.data)
+      onUsageStatus?.(data)
     } catch {
       // ignore malformed frames
     }

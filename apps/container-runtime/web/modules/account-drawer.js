@@ -504,6 +504,7 @@ export function renderCreditsModalContent({
       hold: '托管预冻结',
       settle: '交付结算',
       release: '托管退回',
+      charge: '超额按量计费',
     }
     for (const entry of entries) {
       const row = document.createElement('div')

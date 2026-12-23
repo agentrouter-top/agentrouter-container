@@ -4,8 +4,16 @@
 // stream-json frontdesk sessions, atomic studio dispatch/notes/status coordination, and zero idle AI token cost.
 import { spawn, type ChildProcess } from 'node:child_process'
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
-import type { ContainerDefinition, Project, ProjectEvent } from '@agentrouter-top/container-protocol'
+import {
+  isProjectQuotaBlocked,
+  type ContainerDefinition,
+  type Project,
+  type ProjectEvent,
+  type ReportProjectUsageRequest,
+  type UsageReportStep,
+} from '@agentrouter-top/container-protocol'
 import { AgentBridgeClient, BridgeHttpError } from './client.ts'
 import { HeartbeatManager } from './heartbeat.ts'
 import { resolveSafeSandboxPath, sanitizeSegment } from './path-safety.ts'
@@ -100,6 +108,14 @@ export interface ProjectWatchState {
   lastWorkerRunAt: string | null
   lastWorkerStatus: 'idle' | 'running' | 'ok' | 'error' | null
   lastWorkerError: string | null
+  transcriptCursors: Record<string, number>
+}
+
+export interface RunnerTurnUsage {
+  inputTokens: number
+  cacheReadTokens?: number
+  outputTokens: number
+  model?: string
 }
 
 export interface RunnerTurnRequest {
@@ -126,6 +142,7 @@ export interface RunnerTurnResult {
   responseText?: string
   timedOut?: boolean
   errorMessage?: string
+  usage?: RunnerTurnUsage
 }
 
 export type WatchRunnerExecutor = (req: RunnerTurnRequest) => Promise<RunnerTurnResult>
@@ -137,6 +154,7 @@ export interface WatchPollSummary {
   seededIdle: string[]
   skippedTerminal: string[]
   skippedOtherAgent: string[]
+  skippedQuotaBlocked: string[]
   skippedInFlight: string[]
   idle: string[]
 }
@@ -166,6 +184,7 @@ export interface ParsedRunnerJsonOutput {
   numTurns?: number
   durationSeconds?: number
   responseText?: string
+  usage?: RunnerTurnUsage
 }
 
 export const DEFAULT_FRONTDESK_AGY_MODEL = 'Gemini Helium (Low)'
@@ -298,8 +317,175 @@ export function redactSecrets(text: string, secrets: readonly string[] = []): st
 }
 
 /**
+ * Resolve the Antigravity (`agy`) CLI App Data directory containing `brain/<conversationId>/.system_generated/logs/transcript.jsonl`.
+ */
+export function resolveAgyAppDataDir(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const explicit = env.AGY_APP_DATA_DIR?.trim() || env.ANTIGRAVITY_APP_DATA_DIR?.trim()
+  if (explicit) return path.resolve(explicit)
+  return path.join(os.homedir(), '.gemini', 'antigravity-cli')
+}
+
+export function getAgyTranscriptPath(
+  conversationId: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const cleanId = conversationId.trim()
+  if (!cleanId || /[/\\]/.test(cleanId) || cleanId === '.' || cleanId === '..' || cleanId.includes('..')) {
+    throw new Error(`Invalid conversationId for transcript path: ${conversationId}`)
+  }
+  return path.join(
+    resolveAgyAppDataDir(env),
+    'brain',
+    cleanId,
+    '.system_generated',
+    'logs',
+    'transcript.jsonl',
+  )
+}
+
+function parseNonNegInt(val: unknown): number {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return 0
+  return Math.floor(val)
+}
+
+function parseOptionalIsoDate(val: unknown): string | undefined {
+  if (typeof val !== 'string' || !val.trim()) return undefined
+  const ms = Date.parse(val)
+  if (!Number.isFinite(ms)) return undefined
+  return new Date(ms).toISOString()
+}
+
+export function parseUsageObject(raw: unknown): RunnerTurnUsage | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  const inputTokens = parseNonNegInt(obj.input_tokens ?? obj.inputTokens ?? obj.prompt_tokens)
+  const cacheReadTokens = parseNonNegInt(
+    obj.cache_read_tokens ?? obj.cache_read_input_tokens ?? obj.cacheReadTokens,
+  )
+  const outputTokens = parseNonNegInt(
+    obj.output_tokens ?? obj.outputTokens ?? obj.completion_tokens,
+  )
+  if (inputTokens === 0 && cacheReadTokens === 0 && outputTokens === 0) {
+    return undefined
+  }
+  const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : undefined
+  return {
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    ...(model ? { model } : {}),
+  }
+}
+
+/**
+ * Read new model-token steps from `agy`'s `transcript.jsonl` strictly after `afterStepIndex`.
+ * Includes bounded flush retry `[0, 150, 300]ms`, deduplication by `step_index`, and safe malformed-line handling.
+ */
+export async function extractAgyTranscriptSteps(
+  conversationId: string,
+  afterStepIndex: number,
+  options: {
+    env?: Record<string, string | undefined>
+    retryDelaysMs?: readonly number[]
+  } = {},
+): Promise<{
+  steps: UsageReportStep[]
+  maxStepIndex: number
+  foundFile: boolean
+}> {
+  let transcriptPath: string
+  try {
+    transcriptPath = getAgyTranscriptPath(conversationId, options.env)
+  } catch {
+    return { steps: [], maxStepIndex: afterStepIndex, foundFile: false }
+  }
+
+  const delays = options.retryDelaysMs ?? [0, 150, 300]
+  let foundFile = false
+  let highestSeen = afterStepIndex
+
+  for (const delayMs of delays) {
+    if (delayMs > 0) {
+      await sleep(delayMs)
+    }
+
+    let raw: string
+    try {
+      raw = await readFile(transcriptPath, 'utf8')
+      foundFile = true
+    } catch {
+      continue
+    }
+
+    const stepMap = new Map<number, UsageReportStep>()
+    let fileMaxStep = afterStepIndex
+    const lines = raw.split(/\r?\n/)
+
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!trimmed || !trimmed.startsWith('{')) continue
+      let obj: Record<string, unknown>
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+        obj = parsed as Record<string, unknown>
+      } catch {
+        // Safely ignore malformed or partially flushed trailing JSONL lines
+        continue
+      }
+
+      const rawStepIndex = obj.step_index
+      if (
+        typeof rawStepIndex !== 'number' ||
+        !Number.isInteger(rawStepIndex) ||
+        rawStepIndex < 0
+      ) {
+        continue
+      }
+      if (rawStepIndex > fileMaxStep) {
+        fileMaxStep = rawStepIndex
+      }
+      if (rawStepIndex <= afterStepIndex) {
+        continue
+      }
+
+      const inputTokens = parseNonNegInt(obj.input_tokens)
+      const cacheReadTokens = parseNonNegInt(obj.cache_read_tokens)
+      const outputTokens = parseNonNegInt(obj.output_tokens)
+      if (inputTokens === 0 && cacheReadTokens === 0 && outputTokens === 0) {
+        continue
+      }
+
+      const model =
+        typeof obj.model === 'string' && obj.model.trim().length > 0 ? obj.model.trim() : undefined
+      const createdAt = parseOptionalIsoDate(obj.created_at)
+
+      stepMap.set(rawStepIndex, {
+        stepIndex: rawStepIndex,
+        ...(model ? { model } : {}),
+        inputTokens,
+        cacheReadTokens,
+        outputTokens,
+        ...(createdAt ? { createdAt } : {}),
+      })
+    }
+
+    highestSeen = Math.max(highestSeen, fileMaxStep)
+    if (stepMap.size > 0) {
+      const steps = [...stepMap.values()].sort((a, b) => a.stepIndex - b.stepIndex)
+      const maxStepIndex = Math.max(highestSeen, steps[steps.length - 1]!.stepIndex)
+      return { steps, maxStepIndex, foundFile: true }
+    }
+  }
+
+  return { steps: [], maxStepIndex: highestSeen, foundFile }
+}
+
+/**
  * Parse JSON output from local AI CLIs (`agy --output-format json`, `claude --output-format json`, etc.)
- * to extract persistent conversation/session IDs.
+ * to extract persistent conversation/session IDs and optional stdout token usage.
  */
 export function parseRunnerJsonOutput(stdout: string): ParsedRunnerJsonOutput {
   const trimmed = stdout.trim()
@@ -341,8 +527,9 @@ export function parseRunnerJsonOutput(stdout: string): ParsedRunnerJsonOutput {
       const durationSeconds =
         typeof target.duration_seconds === 'number' ? target.duration_seconds : undefined
       const responseText = typeof target.response === 'string' ? target.response : undefined
-      if (conversationId || status !== undefined || numTurns !== undefined) {
-        return { conversationId, status, numTurns, durationSeconds, responseText }
+      const usage = parseUsageObject(target.usage ?? parsed.usage)
+      if (conversationId || status !== undefined || numTurns !== undefined || usage !== undefined) {
+        return { conversationId, status, numTurns, durationSeconds, responseText, usage }
       }
     } catch {
       // Try next candidate line
@@ -773,6 +960,7 @@ export class AgyWarmFrontdeskPool {
     session.stderrBuffer = ''
 
     const failed = ['ERROR', 'FAILED', 'FAILURE'].includes(status.toUpperCase()) || Boolean(errText)
+    const usage = parseUsageObject(resObj.usage ?? parsed.usage)
     this.armIdleTimer(session)
 
     turn.resolve({
@@ -780,6 +968,7 @@ export class AgyWarmFrontdeskPool {
       conversationId: session.conversationId,
       durationMs,
       responseText,
+      usage,
       stdoutSummary: responseText
         ? redactSecrets(responseText.trim(), this.secretsToRedact).slice(0, 400)
         : undefined,
@@ -1020,6 +1209,16 @@ export async function readWatchState(
         ? parsed.lastWorkerStatus
         : null
 
+    const rawCursors = parsed.transcriptCursors
+    const transcriptCursors: Record<string, number> = {}
+    if (rawCursors && typeof rawCursors === 'object' && !Array.isArray(rawCursors)) {
+      for (const [k, v] of Object.entries(rawCursors as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isInteger(v) && v >= -1) {
+          transcriptCursors[k] = v
+        }
+      }
+    }
+
     return {
       version: 1,
       projectId,
@@ -1040,6 +1239,7 @@ export async function readWatchState(
       lastWorkerRunAt: typeof parsed.lastWorkerRunAt === 'string' ? parsed.lastWorkerRunAt : null,
       lastWorkerStatus,
       lastWorkerError: typeof parsed.lastWorkerError === 'string' ? parsed.lastWorkerError : null,
+      transcriptCursors,
     }
   } catch {
     return null
@@ -2178,6 +2378,14 @@ export class AgentWatchDaemon {
   private readonly workerRetryState = new Map<string, { failures: number; nextRetryAt: number }>()
   private readonly stateMutexes = new Map<string, Promise<void>>()
   private readonly knownProjects = new Map<string, Project>()
+  private readonly dirtyUsageProjects = new Map<
+    string,
+    Array<{
+      payload: ReportProjectUsageRequest
+      conversationId: string | null
+      maxStepIndex: number | null
+    }>
+  >()
   private readonly sseSubscriptions = new Map<
     string,
     { controller: AbortController; promise: Promise<void> }
@@ -2350,6 +2558,7 @@ export class AgentWatchDaemon {
           lastWorkerRunAt: null,
           lastWorkerStatus: null,
           lastWorkerError: null,
+          transcriptCursors: {},
         }
       const next = updater(existing)
       await writeWatchStateAtomic(this.config.workDir, next)
@@ -2429,6 +2638,215 @@ export class AgentWatchDaemon {
       const msg = err instanceof Error ? err.message : String(err)
       this.log('WARN', 'instructions_file_unreadable', { file, error: msg })
       return null
+    }
+  }
+
+  // ---- Usage Metering, Transcript Snapshotting & Dirty Retry Queue ---------------------------------------
+
+  private async snapshotBaselineTranscriptCursorIfNeeded(
+    projectId: string,
+    conversationId: string | null,
+  ): Promise<number> {
+    if (this.config.runner !== 'agy' || !conversationId) {
+      return -1
+    }
+    const existingState = await readWatchState(this.config.workDir, projectId)
+    if (existingState && Object.prototype.hasOwnProperty.call(existingState.transcriptCursors, conversationId)) {
+      return existingState.transcriptCursors[conversationId]!
+    }
+    // Pre-existing conversationId absent from transcriptCursors -> snapshot current highest step_index
+    // BEFORE invoking the runner so upgrading watch never retroactively bills historic steps!
+    const snapshot = await extractAgyTranscriptSteps(conversationId, -1, { retryDelaysMs: [0] })
+    const baseline = snapshot.foundFile && snapshot.maxStepIndex >= 0 ? snapshot.maxStepIndex : -1
+    await this.updateWatchStateAtomic(projectId, (cur) => {
+      if (Object.prototype.hasOwnProperty.call(cur.transcriptCursors, conversationId)) {
+        return cur
+      }
+      return {
+        ...cur,
+        transcriptCursors: {
+          ...cur.transcriptCursors,
+          [conversationId]: baseline,
+        },
+      }
+    })
+    return baseline
+  }
+
+  private enqueueDirtyUsageReport(
+    projectId: string,
+    entry: {
+      payload: ReportProjectUsageRequest
+      conversationId: string | null
+      maxStepIndex: number | null
+    },
+  ): void {
+    let list = this.dirtyUsageProjects.get(projectId)
+    if (!list) {
+      list = []
+      this.dirtyUsageProjects.set(projectId, list)
+    }
+    if (!list.some((item) => item.payload.idempotencyKey === entry.payload.idempotencyKey)) {
+      list.push(entry)
+    }
+  }
+
+  private async flushDirtyUsageReports(): Promise<void> {
+    if (this.dirtyUsageProjects.size === 0) return
+    for (const [projectId, queue] of [...this.dirtyUsageProjects.entries()]) {
+      const remaining: typeof queue = []
+      for (const item of queue) {
+        try {
+          const res = await this.client.reportUsage(projectId, item.payload)
+          this.knownProjects.set(projectId, res.project)
+          if (item.conversationId && item.maxStepIndex !== null) {
+            const convId = item.conversationId
+            const maxStep = item.maxStepIndex
+            await this.updateWatchStateAtomic(projectId, (cur) => ({
+              ...cur,
+              transcriptCursors: {
+                ...cur.transcriptCursors,
+                [convId]: Math.max(cur.transcriptCursors[convId] ?? -1, maxStep),
+              },
+            }))
+          }
+          if (isProjectQuotaBlocked(res.project)) {
+            this.warmFrontdeskPool.closeProject(projectId)
+            this.heartbeats.stop(projectId)
+          }
+          this.log('INFO', 'usage_report_flushed', {
+            projectId,
+            idempotencyKey: item.payload.idempotencyKey,
+            deltaBillableTokens: res.deltaBillableTokens,
+            chargedCredits: res.chargedCredits,
+            quotaStatus: res.usageSummary.quotaStatus,
+          })
+        } catch (err) {
+          if (err instanceof BridgeHttpError && err.status === 404) {
+            // Project no longer exists; drop stale entry cleanly
+            continue
+          }
+          remaining.push(item)
+          const msg = redactSecrets(
+            err instanceof Error ? err.message : String(err),
+            this.secretsToRedact,
+          )
+          this.log('WARN', 'usage_report_flush_retry', {
+            projectId,
+            idempotencyKey: item.payload.idempotencyKey,
+            error: msg.slice(0, 200),
+          })
+        }
+      }
+      if (remaining.length > 0) {
+        this.dirtyUsageProjects.set(projectId, remaining)
+      } else {
+        this.dirtyUsageProjects.delete(projectId)
+      }
+    }
+  }
+
+  private async reportTurnUsage(params: {
+    projectId: string
+    lane: WatchLane
+    conversationId: string | null
+    baselineCursor: number
+    result: RunnerTurnResult
+    turnKey: string
+    model?: string
+  }): Promise<Project | null> {
+    const { projectId, lane, conversationId, baselineCursor, result, turnKey, model } = params
+    const eventLane = lane === 'single' ? undefined : lane
+
+    let payload: ReportProjectUsageRequest | null = null
+    let maxStepIndex: number | null = null
+
+    if (
+      result.usage &&
+      (result.usage.inputTokens > 0 ||
+        (result.usage.cacheReadTokens ?? 0) > 0 ||
+        result.usage.outputTokens > 0)
+    ) {
+      payload = {
+        idempotencyKey: `turn:${projectId}:${lane}:${turnKey}`,
+        ...(eventLane ? { lane: eventLane } : {}),
+        runner: this.config.runner,
+        model: result.usage.model ?? model,
+        ...(conversationId ? { conversationId } : {}),
+        turnCount: 1,
+        inputTokens: result.usage.inputTokens,
+        cacheReadTokens: result.usage.cacheReadTokens ?? 0,
+        outputTokens: result.usage.outputTokens,
+      }
+    } else if (this.config.runner === 'agy' && conversationId) {
+      const currentState = await readWatchState(this.config.workDir, projectId)
+      const cursor = Math.max(
+        baselineCursor,
+        currentState?.transcriptCursors?.[conversationId] ?? -1,
+      )
+      const extracted = await extractAgyTranscriptSteps(conversationId, cursor, {
+        retryDelaysMs: this.customRunnerExecutor ? [0] : [0, 150, 300],
+      })
+      if (extracted.steps.length > 0) {
+        const firstIdx = extracted.steps[0]!.stepIndex
+        const lastIdx = extracted.steps[extracted.steps.length - 1]!.stepIndex
+        maxStepIndex = extracted.maxStepIndex
+        payload = {
+          idempotencyKey: `agy:${projectId}:${conversationId}:${firstIdx}-${lastIdx}`,
+          ...(eventLane ? { lane: eventLane } : {}),
+          runner: 'agy',
+          model,
+          conversationId,
+          turnCount: 1,
+          steps: extracted.steps,
+        }
+      }
+    }
+
+    if (!payload) {
+      return this.knownProjects.get(projectId) ?? null
+    }
+
+    try {
+      const res = await this.client.reportUsage(projectId, payload)
+      this.knownProjects.set(projectId, res.project)
+      if (conversationId && maxStepIndex !== null) {
+        const finalMax = maxStepIndex
+        await this.updateWatchStateAtomic(projectId, (cur) => ({
+          ...cur,
+          transcriptCursors: {
+            ...cur.transcriptCursors,
+            [conversationId]: Math.max(cur.transcriptCursors[conversationId] ?? -1, finalMax),
+          },
+        }))
+      }
+      if (isProjectQuotaBlocked(res.project)) {
+        this.warmFrontdeskPool.closeProject(projectId)
+        this.heartbeats.stop(projectId)
+      }
+      this.log('INFO', 'usage_reported', {
+        projectId,
+        lane,
+        appliedSteps: res.appliedSteps,
+        deltaBillableTokens: res.deltaBillableTokens,
+        chargedCredits: res.chargedCredits,
+        quotaStatus: res.usageSummary.quotaStatus,
+        deduplicated: res.deduplicated,
+      })
+      return res.project
+    } catch (err) {
+      const msg = redactSecrets(
+        err instanceof Error ? err.message : String(err),
+        this.secretsToRedact,
+      )
+      this.enqueueDirtyUsageReport(projectId, { payload, conversationId, maxStepIndex })
+      this.log('WARN', 'usage_report_deferred', {
+        projectId,
+        lane,
+        idempotencyKey: payload.idempotencyKey,
+        error: msg.slice(0, 200),
+      })
+      return this.knownProjects.get(projectId) ?? null
     }
   }
 
@@ -2556,11 +2974,13 @@ export class AgentWatchDaemon {
       seededIdle: [],
       skippedTerminal: [],
       skippedOtherAgent: [],
+      skippedQuotaBlocked: [],
       skippedInFlight: [],
       idle: [],
     }
 
     await this.ensureCatalogLoaded()
+    await this.flushDirtyUsageReports()
     const { projects } = await this.client.listProjects({ limit: 100 })
     summary.projectsScanned = projects.length
 
@@ -2590,6 +3010,16 @@ export class AgentWatchDaemon {
       if (ownedByOther) {
         this.stopSseSubscription(project.id)
         summary.skippedOtherAgent.push(project.id)
+        continue
+      }
+
+      // Quota guard #1: skip quota-blocked projects cleanly, close warm frontdesk pool,
+      // and leave `.ar-studio-dispatch.json` untouched so auto-unblock resumes pending work.
+      if (isProjectQuotaBlocked(project)) {
+        this.heartbeats.stop(project.id)
+        this.stopSseSubscription(project.id)
+        this.warmFrontdeskPool.closeProject(project.id)
+        summary.skippedQuotaBlocked.push(project.id)
         continue
       }
 
@@ -2698,6 +3128,12 @@ export class AgentWatchDaemon {
     | { status: 'in_flight'; sseCursor?: number }
     | { status: 'idle'; sseCursor?: number }
   > {
+    // Quota guard #2: never start Frontdesk evaluation on a quota-blocked project
+    if (isProjectQuotaBlocked(project)) {
+      this.warmFrontdeskPool.closeProject(project.id)
+      return { status: 'idle' }
+    }
+
     // Synchronous guard prevents concurrent SSE + poll sweeps from ever launching duplicate Lane 1 turns
     if (this.frontdeskActiveRuns.has(project.id) || this.frontdeskEvaluating.has(project.id)) {
       if (options.fromSse) {
@@ -2747,6 +3183,7 @@ export class AgentWatchDaemon {
             lastWorkerRunAt: null,
             lastWorkerStatus: null,
             lastWorkerError: null,
+            transcriptCursors: {},
           }
           await writeWatchStateAtomic(this.config.workDir, seededState)
 
@@ -2828,6 +3265,7 @@ export class AgentWatchDaemon {
           lastWorkerRunAt: null,
           lastWorkerStatus: null,
           lastWorkerError: null,
+          transcriptCursors: {},
         }
         const promise = this.launchFrontdeskTurn({
           project,
@@ -2956,6 +3394,18 @@ export class AgentWatchDaemon {
       // 1. Claim project (or renew lease if already owned by this agent)
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
       this.knownProjects.set(project.id, claimed.project)
+
+      // Quota guard #3: post-claim check against authoritative server project state
+      if (isProjectQuotaBlocked(claimed.project)) {
+        this.heartbeats.stop(project.id)
+        this.warmFrontdeskPool.closeProject(project.id)
+        this.log('INFO', 'quota_blocked_skip', {
+          projectId: project.id,
+          lane,
+          quotaStatus: claimed.project.usageSummary?.quotaStatus ?? 'blocked',
+        })
+        return
+      }
       this.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
 
       // 2. Sync sandbox inputs & Vault metadata locally
@@ -3027,6 +3477,12 @@ export class AgentWatchDaemon {
         workerActive: this.workerActiveRuns.has(project.id),
       })
 
+      // 3b. Snapshot baseline transcript cursor for pre-existing conversations before invoking runner
+      const baselineCursor = await this.snapshotBaselineTranscriptCursorIfNeeded(
+        project.id,
+        currentConversationId,
+      )
+
       // 4. Invoke AI CLI runner (using warm stream-json pool for `agy` Frontdesk when enabled)
       const timeoutMs =
         lane === 'frontdesk'
@@ -3051,6 +3507,21 @@ export class AgentWatchDaemon {
 
       const nextConversationId = result.conversationId ?? currentConversationId
       const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
+
+      // 4b. ALWAYS report usage idempotently (both success AND error/timeout!)
+      const turnKey = `${state.turnCount + 1}:${targetSeq}:${startedAt}`
+      const projectAfterUsage =
+        (await this.reportTurnUsage({
+          projectId: project.id,
+          lane,
+          conversationId: nextConversationId,
+          baselineCursor,
+          result,
+          turnKey,
+          model: effectiveModel,
+        })) ??
+        this.knownProjects.get(project.id) ??
+        claimed.project
 
       if (ok) {
         let safeHandledSeq = Math.max(state.lastHandledSeq, targetSeq)
@@ -3104,7 +3575,7 @@ export class AgentWatchDaemon {
           const hasDispatch = await hasPendingDispatchFile(syncResult.sandboxDir)
           if (!hasDispatch) {
             const safetyDispatch = detectSafetyNetDispatch(newCustomerEvents, {
-              project: claimed.project,
+              project: projectAfterUsage,
               hasNonVoiceInputs: hasNonVoiceInputFiles(syncResult),
               workerRunningNow: this.workerActiveRuns.has(project.id),
             })
@@ -3117,7 +3588,17 @@ export class AgentWatchDaemon {
               })
             }
           }
-          await this.maybeLaunchPendingWorker(claimed.project, Date.now())
+          // Quota guard #4: post-Frontdesk check BEFORE launching worker (preserve `.ar-studio-dispatch.json` for auto-unblock!)
+          if (isProjectQuotaBlocked(projectAfterUsage)) {
+            this.warmFrontdeskPool.closeProject(project.id)
+            this.heartbeats.stop(project.id)
+            this.log('INFO', 'worker_skipped_quota_blocked', {
+              projectId: project.id,
+              quotaStatus: projectAfterUsage.usageSummary?.quotaStatus ?? 'blocked',
+            })
+          } else {
+            await this.maybeLaunchPendingWorker(projectAfterUsage, Date.now())
+          }
         }
       } else {
         const errorText = redactSecrets(
@@ -3184,6 +3665,7 @@ export class AgentWatchDaemon {
     nowMs: number,
   ): Promise<{ promise: Promise<void> } | null> {
     if (this.stopping || this.mode !== 'dual') return null
+    if (isProjectQuotaBlocked(project)) return null
     const sandboxDir = getProjectSandboxDir(this.config.workDir, project.id)
 
     if (!(await hasPendingDispatchFile(sandboxDir))) {
@@ -3263,6 +3745,24 @@ export class AgentWatchDaemon {
       // 1. Ensure active project lease & heartbeat while background studio works
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
       this.knownProjects.set(project.id, claimed.project)
+
+      // Quota guard #5: post-claim check in worker — preserve `.ar-studio-dispatch.json` for auto-unblock!
+      if (isProjectQuotaBlocked(claimed.project)) {
+        const hasNewerDispatch = await hasPendingDispatchFile(sandboxDir)
+        if (!hasNewerDispatch) {
+          await rename(inflightPath, path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)).catch(() => {})
+        } else {
+          await rm(inflightPath, { force: true }).catch(() => {})
+        }
+        this.heartbeats.stop(project.id)
+        this.warmFrontdeskPool.closeProject(project.id)
+        this.log('INFO', 'worker_aborted_quota_blocked', {
+          projectId: project.id,
+          taskType: dispatch.taskType,
+          quotaStatus: claimed.project.usageSummary?.quotaStatus ?? 'blocked',
+        })
+        return
+      }
       this.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
 
       // 2. Sync latest sandbox inputs & Vault files
@@ -3339,6 +3839,12 @@ export class AgentWatchDaemon {
         hasNotes: notesBefore.trim().length > 0,
       })
 
+      // 4b. Snapshot baseline transcript cursor for pre-existing worker conversation before invoking runner
+      const baselineCursor = await this.snapshotBaselineTranscriptCursorIfNeeded(
+        project.id,
+        workerConversationId,
+      )
+
       // 5. Execute flagship Background Studio Worker turn
       const result = await this.invokeRunnerWithTimeout(
         {
@@ -3360,6 +3866,17 @@ export class AgentWatchDaemon {
       const nextWorkerConversationId = result.conversationId ?? workerConversationId
       const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
       const finishedAtIso = new Date().toISOString()
+
+      // 5b. ALWAYS report worker usage idempotently (both success AND error/timeout!)
+      await this.reportTurnUsage({
+        projectId: project.id,
+        lane: 'worker',
+        conversationId: nextWorkerConversationId,
+        baselineCursor,
+        result,
+        turnKey: `${(watchState?.workerTurnCount ?? 0) + 1}:${dispatch.taskType}:${startedAt}`,
+        model: effectiveModel,
+      })
 
       if (ok) {
         await rm(inflightPath, { force: true }).catch(() => {})
@@ -3712,6 +4229,7 @@ export class AgentWatchDaemon {
           stdoutSummary: stdoutSummary || undefined,
           stderrSummary: stderrSummary || undefined,
           responseText: parsed.responseText,
+          usage: parsed.usage,
           timedOut: timedOutOrAborted,
           errorMessage,
         })

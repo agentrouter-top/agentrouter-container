@@ -390,6 +390,133 @@ body {
   border-bottom-color: rgba(179, 58, 46, 0.24);
 }
 
+/* ---- Usage Quota Banner & Drawer Meter ---- */
+.quota-banner {
+  padding: 9px 18px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--amber-soft);
+  color: var(--charcoal);
+  flex-shrink: 0;
+}
+
+.quota-banner-inner {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.quota-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.quota-banner.is-warning {
+  background: var(--amber-soft);
+  color: var(--charcoal);
+  border-bottom-color: rgba(178, 123, 46, 0.28);
+}
+
+.quota-banner.is-metered_overage {
+  background: #EAF2EE;
+  color: var(--sage);
+  border-bottom-color: rgba(46, 111, 94, 0.26);
+}
+
+.quota-banner.is-blocked {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-bottom-color: rgba(179, 58, 46, 0.28);
+}
+
+.quota-banner-action {
+  appearance: none;
+  border: 1px solid currentColor;
+  background: var(--ivory);
+  color: inherit;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 12px;
+  min-height: 34px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.drawer-usage-meter {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--linen);
+  border: 1px solid var(--border-subtle);
+}
+
+.drawer-usage-meter.is-warning {
+  background: var(--amber-soft);
+  border-color: rgba(178, 123, 46, 0.28);
+}
+
+.drawer-usage-meter.is-metered_overage {
+  background: #EAF2EE;
+  border-color: rgba(46, 111, 94, 0.26);
+}
+
+.drawer-usage-meter.is-blocked_insufficient_credits,
+.drawer-usage-meter.is-blocked_hard_cap {
+  background: var(--danger-soft);
+  border-color: rgba(179, 58, 46, 0.28);
+}
+
+.drawer-usage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.drawer-usage-badge {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--ivory);
+  color: var(--charcoal);
+}
+
+.drawer-usage-track {
+  margin: 8px 0 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(42, 37, 32, 0.12);
+  overflow: hidden;
+}
+
+.drawer-usage-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--sage);
+  transition: width 0.25s ease;
+}
+
+.drawer-usage-meter.is-warning .drawer-usage-fill {
+  background: var(--amber);
+}
+
+.drawer-usage-meter.is-blocked_insufficient_credits .drawer-usage-fill,
+.drawer-usage-meter.is-blocked_hard_cap .drawer-usage-fill {
+  background: var(--danger);
+}
+
+.drawer-usage-stats {
+  line-height: 1.45;
+}
+
 /* ---- Main Studio Viewport ---- */
 .studio-main {
   flex: 1;

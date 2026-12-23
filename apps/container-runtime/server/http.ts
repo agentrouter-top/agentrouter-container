@@ -359,6 +359,13 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'POST' && rest === '/usage') {
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const result = await store.reportProjectUsage(projectId, agentId, await readJsonBody(req))
+      sendJson(res, result.deduplicated ? 200 : 201, result)
+      return
+    }
+
     throw new HttpError(404, 'not_found', `Bridge route not found: ${method} ${pathname}`)
   }
 
@@ -649,6 +656,16 @@ export function createContainerRuntimeServer(options: {
       const body = GrantCreditsBodySchema.parse(await readJsonBody(req))
       const result = await store.grantCredits(body)
       sendJson(res, 201, result)
+      return
+    }
+
+    // Admin / bridge project quota bonus grant endpoint (guarded by ADMIN_TOKEN or BRIDGE_TOKEN)
+    const quotaGrantMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/quota-grant$/)
+    if (method === 'POST' && quotaGrantMatch) {
+      auth.requireAdminOrBridgeAuth(req)
+      const projectId = decodePathParam(quotaGrantMatch[1]!)
+      const result = await store.grantProjectQuotaBonus(projectId, await readJsonBody(req))
+      sendJson(res, 200, result)
       return
     }
 
@@ -1006,6 +1023,12 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'GET' && rest === '/usage') {
+      const usage = await store.getProjectUsage(projectId, subject)
+      sendJson(res, 200, usage)
+      return
+    }
+
     if (method === 'DELETE' && rest === '/purge') {
       const result = await store.purgeProject(projectId, subject)
       sendJson(res, 200, result)
@@ -1076,10 +1099,20 @@ export function createContainerRuntimeServer(options: {
         cleanup()
       }
     }
+    const onUsageStatus = (usageSummary: unknown) => {
+      if (closed) return
+      try {
+        res.write(`event: usage_status\ndata: ${JSON.stringify({ projectId, usageSummary })}\n\n`)
+      } catch {
+        cleanup()
+      }
+    }
     const eventChannel = `project:${projectId}`
     const studioChannel = `studio_status:${projectId}`
+    const usageChannel = `usage_status:${projectId}`
     store.eventsBus.on(eventChannel, onNudge)
     store.eventsBus.on(studioChannel, onStudioStatus)
+    store.eventsBus.on(usageChannel, onUsageStatus)
 
     const pollTimer = setInterval(() => {
       void drain()
@@ -1103,6 +1136,7 @@ export function createContainerRuntimeServer(options: {
       clearInterval(keepaliveTimer)
       store.eventsBus.off(eventChannel, onNudge)
       store.eventsBus.off(studioChannel, onStudioStatus)
+      store.eventsBus.off(usageChannel, onUsageStatus)
       activeSseCleanups.delete(cleanup)
       try {
         res.end()
