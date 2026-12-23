@@ -1080,6 +1080,46 @@ export class InMemoryContainerServer {
       return
     }
 
+    const projectEventsMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/events$/)
+    if (method === 'POST' && projectEventsMatch) {
+      const projectId = decodeURIComponent(projectEventsMatch[1]!)
+      const project = this.getProjectOrThrow(projectId, subject)
+      if (project.status === 'cancelled' || project.status === 'completed') {
+        throw new HttpFailure(409, 'project_closed', `Project ${projectId} is already ${project.status}`)
+      }
+      const raw = (await readJsonBody(req)) as {
+        body?: unknown
+        format?: unknown
+        attachments?: unknown
+        idempotencyKey?: unknown
+      }
+      if (typeof raw.body !== 'string' || !raw.body.trim()) {
+        throw new HttpFailure(400, 'invalid_message', 'Message body must be a non-empty string')
+      }
+      const format = raw.format === 'markdown' ? 'markdown' : 'plain'
+      const attachments = Array.isArray(raw.attachments) ? raw.attachments : []
+      const idempotencyKey =
+        typeof raw.idempotencyKey === 'string' && raw.idempotencyKey.trim()
+          ? raw.idempotencyKey.trim()
+          : undefined
+      if (project.status === 'awaiting_customer') {
+        project.status = 'in_progress'
+      }
+      const { event, deduplicated } = this.appendEvent(
+        project,
+        { role: 'customer', id: subject },
+        {
+          kind: 'text',
+          body: raw.body.trim(),
+          format,
+          attachments,
+        },
+        idempotencyKey,
+      )
+      sendJson(res, deduplicated ? 200 : 201, { event, deduplicated })
+      return
+    }
+
     const respondMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/cards\/([^/]+)\/respond$/)
     if (method === 'POST' && respondMatch) {
       const projectId = decodeURIComponent(respondMatch[1]!)
