@@ -1,9 +1,11 @@
 import { Pool, type PoolClient } from 'pg'
 
 export function createDatabasePool(databaseUrl: string): Pool {
+  const envMax = Number(process.env.PG_POOL_MAX)
+  const max = Number.isInteger(envMax) && envMax > 0 ? envMax : 16
   return new Pool({
     connectionString: databaseUrl,
-    max: 16,
+    max,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
   })
@@ -53,9 +55,14 @@ const SCHEMA_STATEMENTS: string[] = [
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_overage_started_at TIMESTAMPTZ`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_blocked_at TIMESTAMPTZ`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_updated_at TIMESTAMPTZ`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS billing_account_id TEXT`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_monthly_pass_tokens BIGINT NOT NULL DEFAULT 0`,
   `CREATE INDEX IF NOT EXISTS idx_projects_subject_quota_blocked
      ON projects (subject, updated_at DESC)
      WHERE quota_status = 'blocked_insufficient_credits'`,
+  `CREATE INDEX IF NOT EXISTS idx_projects_billing_account_blocked
+     ON projects (billing_account_id, updated_at DESC)
+     WHERE quota_status IN ('blocked_insufficient_credits', 'blocked_member_limit')`,
 
   `CREATE TABLE IF NOT EXISTS project_usage_conversations (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -93,6 +100,11 @@ const SCHEMA_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_project_usage_reports_project_created
      ON project_usage_reports (project_id, created_at DESC)`,
+  `ALTER TABLE project_usage_reports ADD COLUMN IF NOT EXISTS billing_account_id TEXT`,
+  `ALTER TABLE project_usage_reports ADD COLUMN IF NOT EXISTS actor_subject TEXT`,
+  `ALTER TABLE project_usage_reports ADD COLUMN IF NOT EXISTS monthly_pass_tokens_delta BIGINT NOT NULL DEFAULT 0`,
+  `CREATE INDEX IF NOT EXISTS idx_project_usage_reports_billing_actor
+     ON project_usage_reports (billing_account_id, actor_subject, created_at DESC)`,
 
   `CREATE TABLE IF NOT EXISTS project_events (
     seq BIGSERIAL PRIMARY KEY,
@@ -214,7 +226,7 @@ const SCHEMA_STATEMENTS: string[] = [
   `CREATE TABLE IF NOT EXISTS credit_ledger (
     id TEXT PRIMARY KEY,
     subject TEXT NOT NULL REFERENCES credit_accounts(subject),
-    type TEXT NOT NULL CHECK (type IN ('grant', 'topup', 'hold', 'settle', 'release', 'charge')),
+    type TEXT NOT NULL CHECK (type IN ('grant', 'topup', 'hold', 'settle', 'release', 'charge', 'subscription')),
     amount_credits BIGINT NOT NULL CHECK (amount_credits > 0),
     balance_after BIGINT NOT NULL CHECK (balance_after >= 0),
     held_after BIGINT NOT NULL CHECK (held_after >= 0),
@@ -229,11 +241,69 @@ const SCHEMA_STATEMENTS: string[] = [
   `ALTER TABLE credit_ledger DROP CONSTRAINT IF EXISTS credit_ledger_type_check`,
   `ALTER TABLE credit_ledger
      ADD CONSTRAINT credit_ledger_type_check
-     CHECK (type IN ('grant', 'topup', 'hold', 'settle', 'release', 'charge'))`,
+     CHECK (type IN ('grant', 'topup', 'hold', 'settle', 'release', 'charge', 'subscription'))`,
   `ALTER TABLE credit_ledger DROP CONSTRAINT IF EXISTS credit_ledger_idempotency_key_key`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_ledger_subject_idempotency
      ON credit_ledger (subject, idempotency_key)`,
   `CREATE INDEX IF NOT EXISTS idx_credit_ledger_subject ON credit_ledger (subject, created_at ASC)`,
+
+  `CREATE TABLE IF NOT EXISTS billing_accounts (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL CHECK (type IN ('personal', 'organization')),
+    name TEXT NOT NULL,
+    owner_subject TEXT NOT NULL,
+    wallet_subject TEXT NOT NULL UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_billing_accounts_owner ON billing_accounts (owner_subject, created_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS billing_account_members (
+    billing_account_id TEXT NOT NULL REFERENCES billing_accounts(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    display_name TEXT,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
+    monthly_token_limit BIGINT CHECK (monthly_token_limit IS NULL OR monthly_token_limit >= 0),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (billing_account_id, subject)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_billing_account_members_subject
+     ON billing_account_members (subject, status)`,
+
+  `CREATE TABLE IF NOT EXISTS user_billing_context (
+    subject TEXT PRIMARY KEY,
+    active_billing_account_id TEXT NOT NULL REFERENCES billing_accounts(id) ON DELETE CASCADE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS billing_subscriptions (
+    id TEXT PRIMARY KEY,
+    billing_account_id TEXT NOT NULL REFERENCES billing_accounts(id) ON DELETE CASCADE,
+    plan_id TEXT NOT NULL,
+    plan_label TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'expired', 'cancelled')),
+    monthly_tokens_total BIGINT NOT NULL CHECK (monthly_tokens_total > 0),
+    monthly_tokens_used BIGINT NOT NULL DEFAULT 0 CHECK (monthly_tokens_used >= 0),
+    price_credits BIGINT NOT NULL DEFAULT 0 CHECK (price_credits >= 0),
+    period_start TIMESTAMPTZ NOT NULL,
+    period_end TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_billing_subscriptions_account_active
+     ON billing_subscriptions (billing_account_id, status, period_end DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS billing_member_period_usage (
+    billing_account_id TEXT NOT NULL REFERENCES billing_accounts(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    billable_tokens BIGINT NOT NULL DEFAULT 0 CHECK (billable_tokens >= 0),
+    overage_credits_charged BIGINT NOT NULL DEFAULT 0 CHECK (overage_credits_charged >= 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (billing_account_id, subject, period_key)
+  )`,
 
   `CREATE TABLE IF NOT EXISTS customer_accounts (
     subject TEXT PRIMARY KEY,

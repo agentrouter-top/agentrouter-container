@@ -733,54 +733,17 @@
       </div>
     </aside>
 
-    <!-- Credits & Top-Up Modal -->
+    <!-- Unified Billing, Monthly Pass & Enterprise Quota Modal -->
     <div id="credits-modal" class="studio-modal hidden" role="dialog" aria-modal="true" aria-labelledby="credits-modal-title">
-      <div class="studio-modal-card">
+      <div class="studio-modal-card studio-modal-card-wide">
         <div class="studio-modal-head">
-          <h3 id="credits-modal-title">账户余额与交易记录</h3>
+          <h3 id="credits-modal-title">计费与额度</h3>
           <button id="btn-credits-close" type="button" class="btn btn-ghost btn-touch">关闭</button>
         </div>
 
-        <div class="studio-modal-body stack">
-          <div id="credits-balance-cards" class="card-metrics-grid"></div>
-          <div id="credits-fee-schedule" class="drawer-studio-card hidden"></div>
-          <div id="topup-order-banner" class="studio-banner hidden"></div>
-
-          <section id="credits-epay-section" class="drawer-studio-card hidden">
-            <h4>在线充值</h4>
-            <form id="epay-topup-form" class="stack-sm">
-              <label class="field">
-                <span>充值金额（元）</span>
-                <input id="epay-amount-yuan" type="number" min="1" max="50000" step="1" value="300" required />
-              </label>
-              <label class="field">
-                <span>支付方式</span>
-                <select id="epay-payment-type">
-                  <option value="wxpay">微信支付</option>
-                  <option value="alipay">支付宝</option>
-                </select>
-              </label>
-              <button id="btn-epay-submit" type="submit" class="btn btn-primary btn-touch full-width">
-                前往支付充值
-              </button>
-            </form>
-            <p id="epay-error" class="error-text hidden"></p>
-          </section>
-
-          <section id="credits-dev-topup-section" class="drawer-studio-card hidden">
-            <h4>开发调试快捷充值</h4>
-            <form id="dev-topup-form" class="inline-form">
-              <input id="dev-topup-amount" type="number" min="100" step="100" value="30000" required />
-              <button id="btn-dev-topup" type="submit" class="btn btn-secondary btn-touch">充入积分</button>
-            </form>
-            <p id="dev-topup-error" class="error-text hidden"></p>
-          </section>
-
-          <section class="drawer-section">
-            <h4>资金明细</h4>
-            <div id="credits-ledger-list" class="stack-sm"></div>
-          </section>
-        </div>
+        <div id="credits-modal-tabs" class="segmented-tabs segmented-tabs-3" role="tablist" aria-label="计费与额度视图"></div>
+        <div id="topup-order-banner" class="studio-banner hidden"></div>
+        <div id="credits-modal-body" class="studio-modal-body stack"></div>
       </div>
     </div>
   </div>

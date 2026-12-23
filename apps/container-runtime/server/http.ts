@@ -493,6 +493,7 @@ export function createContainerRuntimeServer(options: {
       }
       const guestSubject = `gst_${randomUUID().replace(/-/g, '').slice(0, 16)}`
       const guestName = '访客客户'
+      await store.ensurePersonalBillingAccount(guestSubject, guestName)
       const setCookie = auth.createSessionCookieHeader(guestSubject, guestName)
       sendJson(
         res,
@@ -547,6 +548,7 @@ export function createContainerRuntimeServer(options: {
           ? existing.subject
           : null
       const account = await store.registerLocalAccount(await readJsonBody(req), guestSubject)
+      await store.ensurePersonalBillingAccount(account.subject, account.name)
       const setCookie = auth.createSessionCookieHeader(account.subject, account.name)
       sendJson(
         res,
@@ -783,12 +785,31 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    // Unified organization wallet top-up: supports admin/bridge grant OR org owner/admin dev simulated top-up
+    const orgTopUpMatch = pathname.match(/^\/api\/container\/v1\/billing\/organizations\/([^/]+)\/topup$/)
+    if (method === 'POST' && orgTopUpMatch) {
+      const orgId = decodePathParam(orgTopUpMatch[1]!)
+      const isAdminOrBridge = auth.isAdminOrBridgeRequest(req)
+      const caller = isAdminOrBridge ? await auth.resolveCustomerIdentity(req) : await auth.requireCustomerIdentity(req)
+      const allowSimulated =
+        config.allowDevSimulatedPayment ||
+        (auth.authMode === 'dev_header' && config.allowDevSelfTopup)
+      const result = await store.topUpOrganization(orgId, {
+        callerSubject: caller?.subject ?? null,
+        isAdminOrBridge,
+        allowSimulated,
+        rawBody: await readJsonBody(req),
+      })
+      sendJson(res, 201, result)
+      return
+    }
+
     // All remaining customer endpoints require an authenticated subject
     const identity = await auth.requireCustomerIdentity(req)
     const subject = identity.subject
 
     if (method === 'GET' && pathname === '/api/container/v1/credits') {
-      const status = await store.getCreditStatus(subject)
+      const status = await store.getCreditStatus(subject, identity.name)
       sendJson(res, 200, {
         ...status,
         topupConfig: {
@@ -797,6 +818,124 @@ export function createContainerRuntimeServer(options: {
           ...(config.allowDevSimulatedPayment ? { allowDevSimulatedPayment: true } : {}),
         },
       })
+      return
+    }
+
+    // ---- Unified Billing, Monthly Pass & Enterprise Organization Routes -----------------------------------
+
+    if (method === 'GET' && pathname === '/api/container/v1/billing/summary') {
+      const summary = await store.getBillingSummary(subject, identity.name)
+      sendJson(res, 200, {
+        ...summary,
+        topupConfig: {
+          epayEnabled: Boolean(config.epay),
+          allowDevSelfTopup: auth.authMode === 'dev_header' && config.allowDevSelfTopup,
+          ...(config.allowDevSimulatedPayment ? { allowDevSimulatedPayment: true } : {}),
+        },
+      })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/subscriptions') {
+      const allowSimulated =
+        config.allowDevSimulatedPayment ||
+        (auth.authMode === 'dev_header' && config.allowDevSelfTopup)
+      const result = await store.subscribeToMonthlyPlan(
+        subject,
+        identity.name,
+        await readJsonBody(req),
+        { allowSimulated },
+      )
+      sendJson(res, 201, result)
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/organizations') {
+      const result = await store.createOrganization(subject, identity.name, await readJsonBody(req))
+      sendJson(res, 201, result)
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/context') {
+      const result = await store.switchBillingContext(subject, identity.name, await readJsonBody(req))
+      sendJson(res, 200, result)
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/topup') {
+      const allowSimulated =
+        config.allowDevSimulatedPayment ||
+        (auth.authMode === 'dev_header' && config.allowDevSelfTopup)
+      if (!allowSimulated) {
+        throw new HttpError(
+          403,
+          'dev_simulated_payment_disabled',
+          'Simulated wallet top-up is disabled on this runtime',
+        )
+      }
+      const rawBody = (await readJsonBody(req)) as Record<string, unknown>
+      const billingAccountId =
+        typeof rawBody.billingAccountId === 'string' && rawBody.billingAccountId.trim()
+          ? rawBody.billingAccountId.trim()
+          : null
+      const amountCredits = Number(rawBody.amountCredits)
+      if (!Number.isInteger(amountCredits) || amountCredits <= 0) {
+        throw new HttpError(400, 'invalid_amount', 'amountCredits must be a positive integer')
+      }
+      const walletSubject = await store.resolveTopUpWalletSubject(subject, billingAccountId)
+      const result = await store.topUpCredits(walletSubject, {
+        amountCredits,
+        reason:
+          typeof rawBody.reason === 'string' && rawBody.reason.trim()
+            ? rawBody.reason.trim()
+            : '模拟支付充值',
+        idempotencyKey:
+          typeof rawBody.idempotencyKey === 'string' && rawBody.idempotencyKey.trim()
+            ? rawBody.idempotencyKey.trim()
+            : `sim_topup_${randomUUID()}`,
+      })
+      sendJson(res, 201, result)
+      return
+    }
+
+    const orgMembersMatch = pathname.match(/^\/api\/container\/v1\/billing\/organizations\/([^/]+)\/members$/)
+    if (orgMembersMatch) {
+      const orgId = decodePathParam(orgMembersMatch[1]!)
+      if (method === 'GET') {
+        const period = url.searchParams.get('period')?.trim() || undefined
+        const result = await store.listOrganizationMembers(subject, orgId, period)
+        sendJson(res, 200, result)
+        return
+      }
+      if (method === 'POST') {
+        const result = await store.addOrganizationMember(subject, orgId, await readJsonBody(req))
+        sendJson(res, 201, result)
+        return
+      }
+    }
+
+    const orgMemberPatchMatch = pathname.match(
+      /^\/api\/container\/v1\/billing\/organizations\/([^/]+)\/members\/([^/]+)$/,
+    )
+    if (method === 'PATCH' && orgMemberPatchMatch) {
+      const orgId = decodePathParam(orgMemberPatchMatch[1]!)
+      const memberSubject = decodePathParam(orgMemberPatchMatch[2]!)
+      const result = await store.updateOrganizationMember(
+        subject,
+        orgId,
+        memberSubject,
+        await readJsonBody(req),
+      )
+      sendJson(res, 200, result)
+      return
+    }
+
+    const orgUsageMatch = pathname.match(/^\/api\/container\/v1\/billing\/organizations\/([^/]+)\/usage$/)
+    if (method === 'GET' && orgUsageMatch) {
+      const orgId = decodePathParam(orgUsageMatch[1]!)
+      const period = url.searchParams.get('period')?.trim() || undefined
+      const result = await store.getOrganizationUsage(subject, orgId, period)
+      sendJson(res, 200, result)
       return
     }
 
@@ -960,7 +1099,7 @@ export function createContainerRuntimeServer(options: {
     }
 
     if (method === 'POST' && pathname === '/api/container/v1/projects') {
-      const project = await store.createProject(subject, await readJsonBody(req))
+      const project = await store.createProject(subject, await readJsonBody(req), identity.name)
       sendJson(res, 201, { project })
       return
     }

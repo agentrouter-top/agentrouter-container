@@ -4,6 +4,10 @@ export const state = {
   definition: null,
   me: null,
   credits: null,
+  billing: null,
+  billingModalTab: 'wallet', // 'wallet' | 'team' | 'pricing'
+  selectedOrgId: null,
+  orgUsage: null,
   projects: [],
   vaultProfiles: [],
   vaultItems: [],
@@ -86,12 +90,33 @@ export function getUsageSummary(project) {
   return project.usageSummary || (project === state.activeProject ? state.usageSummary : null) || null
 }
 
+export function formatCompactTokens(value) {
+  const n = Number(value || 0)
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  if (n >= 10_000) {
+    const wan = n / 10_000
+    return `${Number.isInteger(wan) ? wan : wan.toFixed(wan >= 100 ? 0 : 1)}万`
+  }
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+  return n.toLocaleString('zh-CN')
+}
+
+export function isPaygContainer(definition = state.definition) {
+  return definition?.pricingPolicy?.billingMode === 'payg'
+}
+
+export function hasActiveMonthlyPass(billing = state.billing) {
+  const sub = billing?.activeAccount?.activeSubscription
+  return Boolean(sub && Number(sub.monthlyTokensRemaining || 0) > 0)
+}
+
 export function isProjectQuotaBlocked(project) {
   const summary = getUsageSummary(project)
   if (!summary) return false
   return (
     summary.blocked === true ||
     summary.quotaStatus === 'blocked_insufficient_credits' ||
+    summary.quotaStatus === 'blocked_member_limit' ||
     summary.quotaStatus === 'blocked_hard_cap'
   )
 }
@@ -155,7 +180,12 @@ export function deriveProjectStatusLabel(project) {
   if (project.purgedAt) return '已清理'
   if (project.status === 'completed') return '已完成'
   if (project.status === 'cancelled') return '已取消'
-  if (isProjectQuotaBlocked(project)) return '额度已暂停'
+  if (isProjectQuotaBlocked(project)) {
+    const qs = getUsageSummary(project)?.quotaStatus
+    if (qs === 'blocked_member_limit') return '个人限额暂停'
+    if (qs === 'blocked_insufficient_credits') return '余额不足暂停'
+    return '额度已暂停'
+  }
   const studio = getStudioStatus(project)
   if (studio?.state === 'running') return '制作中'
   if (project.workflowMode === 'consult' && !project.uploadUnlocked) return '咨询中'

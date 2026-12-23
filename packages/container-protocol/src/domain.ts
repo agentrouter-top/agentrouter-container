@@ -1,7 +1,12 @@
 // Core domain models: Projects, Sandbox Files, Customer Vault, and Credit Ledger (¥1 = 100 credits).
 // Security model for V1: standard tenant `subject` ownership + scoped Bearer token for Agent Bridge.
 import { z } from 'zod'
-import { UsageOverageModeSchema, type UsageQuotaPolicy } from './catalog.ts'
+import {
+  BillingModeSchema,
+  UsageOverageModeSchema,
+  type BillingMode,
+  type UsageQuotaPolicy,
+} from './catalog.ts'
 
 export const CREDITS_PER_YUAN = 100 as const
 
@@ -51,6 +56,95 @@ export const StudioStatusSummarySchema = z.object({
 })
 export type StudioStatusSummary = z.infer<typeof StudioStatusSummarySchema>
 
+// ---- Unified Billing Accounts, Monthly Subscriptions & Enterprise Quotas ---------------------------------
+
+export const BILLING_ACCOUNT_TYPES = ['personal', 'organization'] as const
+export const BillingAccountTypeSchema = z.enum(BILLING_ACCOUNT_TYPES)
+export type BillingAccountType = z.infer<typeof BillingAccountTypeSchema>
+
+export const BILLING_MEMBER_ROLES = ['owner', 'admin', 'member'] as const
+export const BillingMemberRoleSchema = z.enum(BILLING_MEMBER_ROLES)
+export type BillingMemberRole = z.infer<typeof BillingMemberRoleSchema>
+
+export const BILLING_MEMBER_STATUSES = ['active', 'disabled'] as const
+export const BillingMemberStatusSchema = z.enum(BILLING_MEMBER_STATUSES)
+export type BillingMemberStatus = z.infer<typeof BillingMemberStatusSchema>
+
+export const BILLING_SUBSCRIPTION_STATUSES = ['active', 'expired', 'cancelled'] as const
+export const BillingSubscriptionStatusSchema = z.enum(BILLING_SUBSCRIPTION_STATUSES)
+export type BillingSubscriptionStatus = z.infer<typeof BillingSubscriptionStatusSchema>
+
+export const ACTIVE_BILLING_SOURCES = [
+  'monthly_pass',
+  'project_included',
+  'wallet_payg',
+  'free_pilot',
+] as const
+export const ActiveBillingSourceSchema = z.enum(ACTIVE_BILLING_SOURCES)
+export type ActiveBillingSource = z.infer<typeof ActiveBillingSourceSchema>
+
+export const BillingSubscriptionSchema = z.object({
+  id: z.string().min(1),
+  billingAccountId: z.string().min(1),
+  planId: z.string().min(1),
+  planLabel: z.string().min(1),
+  status: BillingSubscriptionStatusSchema,
+  monthlyTokensTotal: z.number().int().positive(),
+  monthlyTokensUsed: z.number().int().nonnegative().default(0),
+  monthlyTokensRemaining: z.number().int().nonnegative().default(0),
+  priceCredits: z.number().int().nonnegative().default(0),
+  periodStart: z.string().datetime(),
+  periodEnd: z.string().datetime(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+})
+export type BillingSubscription = z.infer<typeof BillingSubscriptionSchema>
+
+export const BillingAccountMemberSchema = z.object({
+  billingAccountId: z.string().min(1),
+  subject: z.string().min(1),
+  displayName: z.string().nullable().default(null),
+  role: BillingMemberRoleSchema,
+  monthlyTokenLimit: z.number().int().nonnegative().nullable().default(null),
+  monthlyTokensUsed: z.number().int().nonnegative().default(0),
+  monthlyOverageCreditsCharged: z.number().int().nonnegative().default(0),
+  status: BillingMemberStatusSchema.default('active'),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+})
+export type BillingAccountMember = z.infer<typeof BillingAccountMemberSchema>
+
+export const BillingAccountSummarySchema = z.object({
+  id: z.string().min(1),
+  type: BillingAccountTypeSchema,
+  name: z.string().min(1),
+  ownerSubject: z.string().min(1),
+  walletSubject: z.string().min(1),
+  role: BillingMemberRoleSchema.default('owner'),
+  balanceCredits: z.number().int().nonnegative().default(0),
+  heldCredits: z.number().int().nonnegative().default(0),
+  activeSubscription: BillingSubscriptionSchema.nullable().default(null),
+  memberCount: z.number().int().nonnegative().default(1),
+  memberMonthlyTokenLimit: z.number().int().nonnegative().nullable().default(null),
+  memberMonthlyTokensUsed: z.number().int().nonnegative().default(0),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+})
+export type BillingAccountSummary = z.infer<typeof BillingAccountSummarySchema>
+
+export const OrganizationUsageBreakdownSchema = z.object({
+  organizationId: z.string().min(1),
+  organizationName: z.string().min(1),
+  periodKey: z.string().regex(/^\d{4}-\d{2}$/),
+  totalBillableTokens: z.number().int().nonnegative().default(0),
+  totalOverageCreditsCharged: z.number().int().nonnegative().default(0),
+  balanceCredits: z.number().int().nonnegative().default(0),
+  heldCredits: z.number().int().nonnegative().default(0),
+  activeSubscription: BillingSubscriptionSchema.nullable().default(null),
+  members: z.array(BillingAccountMemberSchema).default([]),
+})
+export type OrganizationUsageBreakdown = z.infer<typeof OrganizationUsageBreakdownSchema>
+
 // ---- Project Usage Quota & Metered Overage ---------------------------------------------------------------
 
 export const PROJECT_QUOTA_STATUSES = [
@@ -58,6 +152,7 @@ export const PROJECT_QUOTA_STATUSES = [
   'warning',
   'metered_overage',
   'blocked_insufficient_credits',
+  'blocked_member_limit',
   'blocked_hard_cap',
 ] as const
 export const ProjectQuotaStatusSchema = z.enum(PROJECT_QUOTA_STATUSES)
@@ -90,6 +185,17 @@ export const ProjectUsageSummarySchema = z.object({
   overageStartedAt: z.string().datetime().nullable().default(null),
   blockedAt: z.string().datetime().nullable().default(null),
   updatedAt: z.string().datetime().nullable().default(null),
+  billingMode: BillingModeSchema.default('outcome_hybrid'),
+  payerType: BillingAccountTypeSchema.default('personal'),
+  payerAccountId: z.string().nullable().default(null),
+  payerName: z.string().nullable().default(null),
+  activeBillingSource: ActiveBillingSourceSchema.default('project_included'),
+  monthlyPassTokensTotal: z.number().int().nonnegative().nullable().default(null),
+  monthlyPassTokensUsed: z.number().int().nonnegative().default(0),
+  monthlyPassPlanLabel: z.string().nullable().default(null),
+  memberMonthlyTokenLimit: z.number().int().nonnegative().nullable().default(null),
+  memberMonthlyTokensUsed: z.number().int().nonnegative().default(0),
+  monthlyTokensCharged: z.number().int().nonnegative().default(0),
 })
 export type ProjectUsageSummary = z.infer<typeof ProjectUsageSummarySchema>
 
@@ -127,12 +233,22 @@ export function computeBillableTokens(
 
 export interface EvaluateUsageQuotaInput {
   policy: UsageQuotaPolicy | null | undefined
+  billingMode?: BillingMode
+  payerType?: BillingAccountType
+  payerAccountId?: string | null
+  payerName?: string | null
   inputTokens?: number
   cacheReadTokens?: number
   outputTokens?: number
   billableTokens: number
   turnCount?: number
   bonusTokens?: number
+  monthlyTokensCharged?: number
+  monthlyPassTokensTotal?: number | null
+  monthlyPassTokensUsed?: number
+  monthlyPassPlanLabel?: string | null
+  memberMonthlyTokenLimit?: number | null
+  memberMonthlyTokensUsed?: number
   overageUnitsBilled?: number
   overageCreditsCharged?: number
   availableBalanceCredits?: number
@@ -145,14 +261,36 @@ export interface EvaluateUsageQuotaInput {
 
 /**
  * Deterministic project quota state evaluator shared identically by runtime, mock-server, and tests.
+ * Supports 3-layer automatic waterfall deduction:
+ *   Layer 1: Active Monthly Pass Pool -> Layer 2: Per-Project Included Allowance (>= 0) -> Layer 3: Unified Wallet PAYG.
+ * Precedence: blocked_hard_cap > blocked_member_limit > blocked_insufficient_credits > metered_overage / warning / normal.
  */
 export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): ProjectUsageSummary {
+  const billingMode: BillingMode = input.billingMode ?? 'outcome_hybrid'
+  const payerType: BillingAccountType = input.payerType ?? 'personal'
+  const payerAccountId = input.payerAccountId ?? null
+  const payerName = input.payerName ?? null
   const inputTokens = Math.max(0, Math.floor(input.inputTokens ?? 0))
   const cacheReadTokens = Math.max(0, Math.floor(input.cacheReadTokens ?? 0))
   const outputTokens = Math.max(0, Math.floor(input.outputTokens ?? 0))
   const billableTokens = Math.max(0, Math.floor(input.billableTokens))
   const turnCount = Math.max(0, Math.floor(input.turnCount ?? 0))
   const bonusTokens = Math.max(0, Math.floor(input.bonusTokens ?? 0))
+  const monthlyTokensCharged = Math.max(
+    0,
+    Math.min(billableTokens, Math.floor(input.monthlyTokensCharged ?? 0)),
+  )
+  const monthlyPassTokensTotal =
+    input.monthlyPassTokensTotal !== undefined && input.monthlyPassTokensTotal !== null
+      ? Math.max(0, Math.floor(input.monthlyPassTokensTotal))
+      : null
+  const monthlyPassTokensUsed = Math.max(0, Math.floor(input.monthlyPassTokensUsed ?? 0))
+  const monthlyPassPlanLabel = input.monthlyPassPlanLabel ?? null
+  const memberMonthlyTokenLimit =
+    input.memberMonthlyTokenLimit !== undefined && input.memberMonthlyTokenLimit !== null
+      ? Math.max(0, Math.floor(input.memberMonthlyTokenLimit))
+      : null
+  const memberMonthlyTokensUsed = Math.max(0, Math.floor(input.memberMonthlyTokensUsed ?? 0))
   const overageUnitsBilled = Math.max(0, Math.floor(input.overageUnitsBilled ?? 0))
   const overageCreditsCharged = Math.max(0, Math.floor(input.overageCreditsCharged ?? 0))
   const warnedAt = input.warnedAt ?? null
@@ -160,10 +298,21 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
   const blockedAt = input.blockedAt ?? null
   const updatedAt = input.updatedAt ?? null
 
+  const hasActiveMonthlyPass = monthlyPassTokensTotal !== null && monthlyPassTokensTotal > 0
+  const monthlyPassRemaining = hasActiveMonthlyPass
+    ? Math.max(0, monthlyPassTokensTotal - monthlyPassTokensUsed)
+    : 0
+
+  const memberCapTripped =
+    input.memberMonthlyTokenLimit !== undefined
+      ? memberMonthlyTokenLimit !== null && memberMonthlyTokensUsed >= memberMonthlyTokenLimit
+      : input.persistedQuotaStatus === 'blocked_member_limit'
+
   const policy = input.policy
   if (!policy || !policy.enabled) {
+    const blocked = memberCapTripped
     return {
-      quotaStatus: 'normal',
+      quotaStatus: blocked ? 'blocked_member_limit' : 'normal',
       inputTokens,
       cacheReadTokens,
       outputTokens,
@@ -183,12 +332,25 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
       overageCreditsCharged,
       unpaidOverageCredits: 0,
       flatRevisionFeeWaived: false,
-      blocked: false,
-      blockReason: null,
+      blocked,
+      blockReason: blocked
+        ? '您本月的个人可用额度已达企业管理员设置的上限，已暂停自动处理（不影响团队其他成员）。历史记录与已生成成果文件仍可随时查看和下载；如需继续，请联系企业管理员调整您的月度限额。'
+        : null,
       warnedAt,
       overageStartedAt,
-      blockedAt: null,
+      blockedAt: blocked ? blockedAt : null,
       updatedAt,
+      billingMode,
+      payerType,
+      payerAccountId,
+      payerName,
+      activeBillingSource: monthlyPassRemaining > 0 ? 'monthly_pass' : 'free_pilot',
+      monthlyPassTokensTotal,
+      monthlyPassTokensUsed,
+      monthlyPassPlanLabel,
+      memberMonthlyTokenLimit,
+      memberMonthlyTokensUsed,
+      monthlyTokensCharged,
     }
   }
 
@@ -201,12 +363,21 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
         ? policy.hardCapTokensPerProject + bonusTokens
         : null
 
-  const usagePercent =
-    effectiveIncludedTokens > 0
-      ? Number((BigInt(billableTokens) * 100n) / BigInt(effectiveIncludedTokens))
-      : 0
+  const nonPassBillableTokens = Math.max(0, billableTokens - monthlyTokensCharged)
 
-  const overageTokens = Math.max(0, billableTokens - effectiveIncludedTokens)
+  let usagePercent: number
+  if (effectiveIncludedTokens > 0) {
+    usagePercent = Number((BigInt(nonPassBillableTokens) * 100n) / BigInt(effectiveIncludedTokens))
+  } else if (monthlyPassRemaining > 0 && monthlyPassTokensTotal && monthlyPassTokensTotal > 0) {
+    usagePercent = Math.min(
+      100,
+      Number((BigInt(monthlyPassTokensUsed) * 100n) / BigInt(monthlyPassTokensTotal)),
+    )
+  } else {
+    usagePercent = billableTokens > 0 ? 100 : 0
+  }
+
+  const overageTokens = Math.max(0, nonPassBillableTokens - effectiveIncludedTokens)
   const targetOverageUnits =
     policy.overageMode === 'metered_overage' && overageTokens > 0
       ? Math.ceil(overageTokens / policy.overageUnitTokens)
@@ -223,7 +394,28 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
   let quotaStatus: ProjectQuotaStatus
   if (hardCapTokens !== null && billableTokens >= hardCapTokens) {
     quotaStatus = 'blocked_hard_cap'
-  } else if (billableTokens >= effectiveIncludedTokens) {
+  } else if (memberCapTripped) {
+    quotaStatus = 'blocked_member_limit'
+  } else if (monthlyPassRemaining > 0) {
+    quotaStatus = 'normal'
+  } else if (
+    effectiveIncludedTokens === 0 &&
+    policy.overageMode === 'metered_overage'
+  ) {
+    if (unpaidOverageCredits > 0) {
+      quotaStatus = 'blocked_insufficient_credits'
+    } else if (input.availableBalanceCredits !== undefined) {
+      if (input.availableBalanceCredits < minCreditsToContinue) {
+        quotaStatus = 'blocked_insufficient_credits'
+      } else {
+        quotaStatus = billableTokens > 0 ? 'metered_overage' : 'normal'
+      }
+    } else if (input.persistedQuotaStatus === 'blocked_insufficient_credits') {
+      quotaStatus = 'blocked_insufficient_credits'
+    } else {
+      quotaStatus = billableTokens > 0 ? 'metered_overage' : 'normal'
+    }
+  } else if (nonPassBillableTokens >= effectiveIncludedTokens) {
     if (policy.overageMode === 'warn_only') {
       quotaStatus = 'warning'
     } else if (policy.overageMode === 'metered_overage') {
@@ -243,7 +435,7 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
       quotaStatus = 'blocked_hard_cap'
     }
   } else if (
-    BigInt(billableTokens) * 100n >=
+    BigInt(nonPassBillableTokens) * 100n >=
     BigInt(policy.warnAtPercent) * BigInt(effectiveIncludedTokens)
   ) {
     quotaStatus = 'warning'
@@ -252,7 +444,9 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
   }
 
   const blocked =
-    quotaStatus === 'blocked_hard_cap' || quotaStatus === 'blocked_insufficient_credits'
+    quotaStatus === 'blocked_hard_cap' ||
+    quotaStatus === 'blocked_member_limit' ||
+    quotaStatus === 'blocked_insufficient_credits'
 
   let blockReason: string | null = null
   if (quotaStatus === 'blocked_hard_cap') {
@@ -261,17 +455,31 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
       (policy.overageMode === 'hard_stop'
         ? '本项目包含额度已用完，已暂停自动处理。您仍可随时查看历史记录并下载已生成的成果文件；如需继续，请联系服务工作室扩容。'
         : '本项目已达到最高安全用量上限，已暂停自动处理。您仍可随时查看历史记录并下载已生成的成果文件；如需继续，请联系服务工作室扩容。')
+  } else if (quotaStatus === 'blocked_member_limit') {
+    blockReason =
+      '您本月的个人可用额度已达企业管理员设置的上限，已暂停自动处理（不影响团队其他成员）。历史记录与已生成成果文件仍可随时查看和下载；如需继续，请联系企业管理员调整您的月度限额。'
   } else if (quotaStatus === 'blocked_insufficient_credits') {
     blockReason =
       unpaidOverageCredits > 0
-        ? '项目已进入按量超额阶段且存在待结算超额费用，当前账户余额不足，已暂停自动处理。充值后将自动结算并恢复处理。'
-        : '项目已进入按量超额阶段，当前账户余额不足以继续计费，已暂停自动处理。充值后将自动恢复处理。'
+        ? '项目已进入按量超额阶段且存在待结算超额费用，当前账户余额不足，已暂停自动处理。充值或开通月卡后将自动恢复处理。'
+        : '当前账户余额不足以继续按量计费，已暂停自动处理。充值或开通月卡后将自动恢复处理。'
   }
 
+  const activeBillingSource: ActiveBillingSource =
+    monthlyPassRemaining > 0
+      ? 'monthly_pass'
+      : effectiveIncludedTokens > 0 && nonPassBillableTokens < effectiveIncludedTokens
+        ? 'project_included'
+        : policy.overageMode === 'metered_overage'
+          ? 'wallet_payg'
+          : 'project_included'
+
   const flatRevisionFeeWaived = Boolean(
-    policy.overageMode === 'metered_overage' &&
-      policy.waiveFlatRevisionFeeInOverage &&
-      billableTokens >= effectiveIncludedTokens,
+    billingMode === 'payg' ||
+      monthlyPassRemaining > 0 ||
+      (policy.overageMode === 'metered_overage' &&
+        policy.waiveFlatRevisionFeeInOverage &&
+        nonPassBillableTokens >= effectiveIncludedTokens),
   )
 
   return {
@@ -301,6 +509,17 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
     overageStartedAt,
     blockedAt: blocked ? blockedAt : null,
     updatedAt,
+    billingMode,
+    payerType,
+    payerAccountId,
+    payerName,
+    activeBillingSource,
+    monthlyPassTokensTotal,
+    monthlyPassTokensUsed,
+    monthlyPassPlanLabel,
+    memberMonthlyTokenLimit,
+    memberMonthlyTokensUsed,
+    monthlyTokensCharged,
   }
 }
 
@@ -314,13 +533,18 @@ export function isProjectQuotaBlocked(
 ): boolean {
   if (!input) return false
   if (typeof input === 'string') {
-    return input === 'blocked_insufficient_credits' || input === 'blocked_hard_cap'
+    return (
+      input === 'blocked_insufficient_credits' ||
+      input === 'blocked_member_limit' ||
+      input === 'blocked_hard_cap'
+    )
   }
   const summary = 'usageSummary' in input ? input.usageSummary : input
   if (!summary) return false
   return (
     summary.blocked === true ||
     summary.quotaStatus === 'blocked_insufficient_credits' ||
+    summary.quotaStatus === 'blocked_member_limit' ||
     summary.quotaStatus === 'blocked_hard_cap'
   )
 }
@@ -330,6 +554,7 @@ export const ProjectSchema = z.object({
   containerId: z.string().min(1),
   /** Tenant owner from AgentIdentity session (`subject`). */
   subject: z.string().min(1),
+  billingAccountId: z.string().min(1).nullable().optional(),
   title: z.string().min(1),
   status: ProjectStatusSchema,
   workflowMode: WorkflowModeSchema.default('direct'),
@@ -523,7 +748,15 @@ export const CreditAccountSchema = z.object({
 })
 export type CreditAccount = z.infer<typeof CreditAccountSchema>
 
-export const CREDIT_LEDGER_TYPES = ['grant', 'topup', 'hold', 'settle', 'release', 'charge'] as const
+export const CREDIT_LEDGER_TYPES = [
+  'grant',
+  'topup',
+  'hold',
+  'settle',
+  'release',
+  'charge',
+  'subscription',
+] as const
 export const CreditLedgerEntryTypeSchema = z.enum(CREDIT_LEDGER_TYPES)
 export type CreditLedgerEntryType = z.infer<typeof CreditLedgerEntryTypeSchema>
 

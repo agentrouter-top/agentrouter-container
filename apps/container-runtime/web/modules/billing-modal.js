@@ -1,0 +1,969 @@
+// Serene 3-Tab Unified Billing & Enterprise Quota Modal (「计费与额度」).
+// Tabs:
+//   1. `wallet`  — 余额与月卡 (Payer Switcher, Active Monthly Pass Hero, Monthly Plans, Wallet & Top-Up, Ledger)
+//   2. `team`    — 企业团队与限额 (Create Unified Org Payer, Unified Pool Bar, Member Caps & Per-Member Monthly Spend)
+//   3. `pricing` — 透明计费说明 (Dynamic 3-Layer Waterfall from live billingMode, monthlyPlans & usageQuotaPolicy — zero hardcoded ¥299)
+
+import {
+  formatCompactTokens,
+  formatFullTime,
+  formatYuan,
+  formatYuanShort,
+  isZeroCostContainer,
+} from './state.js'
+
+function makeEl(tag, className, text) {
+  const el = document.createElement(tag)
+  if (className) el.className = className
+  if (text !== undefined) el.textContent = String(text)
+  return el
+}
+
+function formatDateShort(iso) {
+  if (!iso) return ''
+  try {
+    const d = new Date(iso)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  } catch {
+    return iso
+  }
+}
+
+// Opaque machine identifiers (e.g. gst_e167fe4884a94304) are never shown raw to customers.
+const OPAQUE_ID_RE = /^[a-z]{2,6}_[a-f0-9]{10,}$/i
+
+function isOpaqueAccountId(value) {
+  return OPAQUE_ID_RE.test(String(value || ''))
+}
+
+function friendlyMemberName(member) {
+  if (member?.displayName) return member.displayName
+  const id = String(member?.subject || '')
+  if (!isOpaqueAccountId(id)) return id || '团队成员'
+  return id.startsWith('gst_') ? '访客成员' : '团队成员'
+}
+
+function discreetAccountHandle(id) {
+  const raw = String(id || '')
+  if (!raw) return ''
+  return isOpaqueAccountId(raw) ? `账号尾号 ${raw.slice(-4)}` : raw
+}
+
+function renderMetricTiles(gridEl, tiles) {
+  gridEl.dataset.count = String(tiles.length)
+  tiles.forEach((t, index) => {
+    const cell = makeEl('div', `card-metric-tile${index === 0 ? ' is-primary' : ''}`)
+    cell.append(
+      makeEl('div', 'card-metric-label', t.label),
+      makeEl('div', 'card-metric-value', t.value),
+      makeEl('div', 'card-metric-sub muted small', t.sub),
+    )
+    gridEl.appendChild(cell)
+  })
+}
+
+export function renderUnifiedBillingModal({
+  tabsEl,
+  bodyEl,
+  activeTab = 'wallet',
+  billing,
+  credits,
+  definition,
+  selectedOrgId,
+  orgUsage,
+  onSelectTab,
+  onSwitchContext,
+  onSubscribePlan,
+  onQuickTopUp,
+  onEpayTopUp,
+  onCreateOrg,
+  onSelectOrg,
+  onAddMember,
+  onUpdateMemberLimit,
+  onTopUpOrg,
+}) {
+  if (!tabsEl || !bodyEl) return
+
+  // Render 3 crisp tabs
+  tabsEl.replaceChildren()
+  const tabDefs = [
+    { id: 'wallet', label: '余额与月卡' },
+    { id: 'team', label: '企业团队与限额' },
+    { id: 'pricing', label: '透明计费说明' },
+  ]
+  for (const t of tabDefs) {
+    const btn = makeEl(
+      'button',
+      `segmented-tab${activeTab === t.id ? ' active' : ''}`,
+      t.label,
+    )
+    btn.type = 'button'
+    btn.dataset.billingTab = t.id
+    btn.setAttribute('role', 'tab')
+    btn.setAttribute('aria-selected', activeTab === t.id ? 'true' : 'false')
+    btn.setAttribute('aria-controls', bodyEl.id || 'credits-modal-body')
+    btn.addEventListener('click', () => onSelectTab?.(t.id))
+    tabsEl.appendChild(btn)
+  }
+
+  bodyEl.replaceChildren()
+
+  if (!billing && !credits) {
+    bodyEl.appendChild(makeEl('p', 'muted small', '正在加载计费与额度信息…'))
+    return
+  }
+
+  const cpy = billing?.creditsPerYuan || definition?.pricingPolicy?.creditsPerYuan || 100
+  const topupCfg = billing?.topupConfig || credits?.topupConfig || {}
+  const allowSimulated = Boolean(topupCfg.allowDevSimulatedPayment || topupCfg.allowDevSelfTopup)
+
+  if (activeTab === 'wallet') {
+    renderWalletAndPassTab(bodyEl, {
+      billing,
+      credits,
+      definition,
+      cpy,
+      topupCfg,
+      allowSimulated,
+      onSwitchContext,
+      onSubscribePlan,
+      onQuickTopUp,
+      onEpayTopUp,
+    })
+  } else if (activeTab === 'team') {
+    renderTeamAndQuotaTab(bodyEl, {
+      billing,
+      cpy,
+      selectedOrgId,
+      orgUsage,
+      allowSimulated,
+      onCreateOrg,
+      onSelectOrg,
+      onSwitchContext,
+      onAddMember,
+      onUpdateMemberLimit,
+      onTopUpOrg,
+      onSelectTab,
+    })
+  } else {
+    renderTransparentPricingTab(bodyEl, {
+      billing,
+      definition,
+      cpy,
+    })
+  }
+}
+
+function renderWalletAndPassTab(
+  container,
+  {
+    billing,
+    credits,
+    definition,
+    cpy,
+    topupCfg,
+    allowSimulated,
+    onSwitchContext,
+    onSubscribePlan,
+    onQuickTopUp,
+    onEpayTopUp,
+  },
+) {
+  const activeAccount = billing?.activeAccount || null
+  const accounts = Array.isArray(billing?.accounts) ? billing.accounts : []
+  const wallet = billing?.activeWallet || credits?.account || { balanceCredits: 0, heldCredits: 0 }
+  const ledger = billing?.activeLedger || credits?.ledger || []
+  const plans = Array.isArray(billing?.monthlyPlans) ? billing.monthlyPlans : []
+  const sub = activeAccount?.activeSubscription || null
+  const isOrg = activeAccount?.type === 'organization'
+  const canManageActive = !isOrg || activeAccount?.role === 'owner' || activeAccount?.role === 'admin'
+  const zeroCost = isZeroCostContainer(definition) && billing?.billingMode !== 'payg'
+
+  // 1. Active Payer Card & Switcher
+  const payerCard = makeEl('section', 'billing-payer-bar')
+  const payerLeft = makeEl('div', 'billing-payer-info')
+  const payerBadge = makeEl(
+    'span',
+    `billing-payer-badge${isOrg ? ' is-org' : ''}`,
+    isOrg ? '企业统一账户' : '个人账户',
+  )
+  const payerName = makeEl(
+    'strong',
+    'billing-payer-name',
+    isOrg ? activeAccount.name : '当前由个人钱包结算',
+  )
+  payerLeft.append(payerBadge, payerName)
+  payerCard.appendChild(payerLeft)
+
+  if (accounts.length > 1) {
+    const switcher = document.createElement('select')
+    switcher.className = 'billing-payer-select'
+    switcher.setAttribute('aria-label', '切换当前付费账户')
+    for (const acc of accounts) {
+      const opt = document.createElement('option')
+      opt.value = acc.id
+      opt.textContent =
+        acc.type === 'organization'
+          ? `企业 · ${acc.name} (${formatYuanShort(acc.balanceCredits, cpy)})`
+          : `个人账户 (${formatYuanShort(acc.balanceCredits, cpy)})`
+      if (acc.id === activeAccount?.id) opt.selected = true
+      switcher.appendChild(opt)
+    }
+    switcher.addEventListener('change', (e) => {
+      const nextId = e.target.value
+      if (nextId && nextId !== activeAccount?.id) {
+        void onSwitchContext?.(nextId)
+      }
+    })
+    payerCard.appendChild(switcher)
+  }
+  container.appendChild(payerCard)
+
+  // 2. Active Monthly Pass Hero (if active)
+  if (sub && Number(sub.monthlyTokensTotal || 0) > 0) {
+    const total = Number(sub.monthlyTokensTotal)
+    const used = Number(sub.monthlyTokensUsed || 0)
+    const rem = Math.max(0, total - used)
+    const remPct = Math.max(0, Math.min(100, Math.round((rem / total) * 100)))
+    const usedPct = 100 - remPct
+
+    const passHero = makeEl('section', 'billing-pass-hero')
+    const passHead = makeEl('div', 'billing-pass-head')
+    const passTitleWrap = makeEl('div', 'billing-pass-title-wrap')
+    passTitleWrap.append(
+      makeEl('span', 'billing-pass-pill', '月卡生效中'),
+      makeEl('strong', 'billing-pass-name', sub.planLabel),
+    )
+    const passRemain = makeEl('span', 'billing-pass-remain', `本月剩余 ${remPct}%`)
+    passHead.append(passTitleWrap, passRemain)
+
+    const track = makeEl('div', 'billing-pass-track')
+    const fill = makeEl('span', 'billing-pass-fill')
+    fill.style.width = `${Math.max(rem > 0 ? 3 : 0, remPct)}%`
+    track.appendChild(fill)
+
+    const passMeta = makeEl(
+      'div',
+      'billing-pass-meta',
+      `剩余 ${formatCompactTokens(rem)} / ${formatCompactTokens(total)} 算力（已用 ${usedPct}%）· `,
+    )
+    passMeta.appendChild(
+      makeEl('span', 'billing-pass-expiry', `有效期至 ${formatDateShort(sub.periodEnd)}`),
+    )
+    const passNote = makeEl(
+      'p',
+      'billing-pass-note',
+      '优先消耗月卡算力（钱包 0 扣费），免单次基础费且支持材料直传；月卡用尽后自动无缝衔接统一钱包按量计费。',
+    )
+    passHero.append(passHead, track, passMeta, passNote)
+    container.appendChild(passHero)
+  }
+
+  // 3. Unified Wallet Metrics
+  const metricsGrid = makeEl('div', 'card-metrics-grid billing-metrics-grid')
+  const unitCredits = billing?.usageQuotaPolicy?.overageCreditsPerUnit || 100
+  const unitTokens = billing?.usageQuotaPolicy?.overageUnitTokens || 10_000
+  const tiles = zeroCost
+    ? [
+        { label: '当前计费', value: '¥0', sub: '内测体验期免费' },
+        { label: '可用余额', value: formatYuan(wallet.balanceCredits, cpy), sub: '无需充值' },
+      ]
+    : [
+        {
+          label: isOrg ? '企业统一余额' : '个人可用余额',
+          value: formatYuan(wallet.balanceCredits, cpy),
+          sub: `${Number(wallet.balanceCredits || 0).toLocaleString('zh-CN')} 积分`,
+        },
+        {
+          label: '按量计费单价',
+          value: `${formatYuanShort(unitCredits, cpy)} / ${formatCompactTokens(unitTokens)}`,
+          sub: '按实际算力阶梯计费',
+        },
+        {
+          label: Number(wallet.heldCredits || 0) > 0 ? '托管担保中' : '当前计费模式',
+          value:
+            Number(wallet.heldCredits || 0) > 0
+              ? formatYuan(wallet.heldCredits, cpy)
+              : billing?.billingMode === 'payg'
+                ? '按量即用'
+                : '成果+按量',
+          sub: Number(wallet.heldCredits || 0) > 0 ? '交付验收后结算' : '月卡优先抵扣',
+        },
+      ]
+  renderMetricTiles(metricsGrid, tiles)
+  container.appendChild(metricsGrid)
+
+  // 4. Available Monthly Plans
+  if (plans.length > 0) {
+    const planSection = makeEl('section', 'billing-section')
+    const sectionHead = makeEl('div', 'billing-section-head')
+    sectionHead.append(
+      makeEl('h4', '', '月卡算力套餐'),
+      makeEl('span', 'muted small', '月卡算力优先抵扣 · 免单次基础费'),
+    )
+    planSection.appendChild(sectionHead)
+
+    const planGrid = makeEl('div', 'billing-plan-grid')
+    for (const plan of plans) {
+      const isCurrent = sub && sub.planId === plan.id
+      const card = makeEl('article', `billing-plan-card${isCurrent ? ' is-current' : ''}`)
+      const top = makeEl('div', 'billing-plan-top')
+      const titleEl = makeEl('div', 'billing-plan-title', plan.label)
+      if (isCurrent) titleEl.appendChild(makeEl('span', 'billing-plan-current', '使用中'))
+      top.append(
+        titleEl,
+        makeEl('div', 'billing-plan-price', `${formatYuanShort(plan.priceCredits, cpy)} / 月`),
+      )
+      const quota = makeEl(
+        'div',
+        'billing-plan-quota',
+        `含 ${formatCompactTokens(plan.monthlyTokens)} 计费算力`,
+      )
+      const desc = makeEl('p', 'billing-plan-summary', plan.summary)
+
+      const btn = makeEl(
+        'button',
+        `btn ${isCurrent ? 'btn-secondary' : 'btn-primary'} btn-touch full-width`,
+        !canManageActive
+          ? '仅企业管理员可开通'
+          : isCurrent
+            ? allowSimulated
+              ? '一键续费叠加（模拟支付）'
+              : '余额续费叠加'
+            : allowSimulated
+              ? '一键开通（体验模拟）'
+              : '余额立即开通',
+      )
+      btn.type = 'button'
+      btn.disabled = !canManageActive
+      btn.dataset.planId = plan.id
+      btn.addEventListener('click', async () => {
+        btn.disabled = true
+        try {
+          await onSubscribePlan?.({
+            planId: plan.id,
+            billingAccountId: activeAccount?.id,
+            simulated: allowSimulated,
+          })
+        } finally {
+          btn.disabled = !canManageActive
+        }
+      })
+
+      card.append(top, quota, desc, btn)
+      planGrid.appendChild(card)
+    }
+    planSection.appendChild(planGrid)
+    container.appendChild(planSection)
+  }
+
+  // 5. Quick Top-Up (Dev Simulated OR Epay)
+  if (canManageActive && (allowSimulated || topupCfg.epayEnabled)) {
+    const topupBox = makeEl('section', 'drawer-studio-card billing-topup-card')
+    topupBox.appendChild(
+      makeEl(
+        'h4',
+        '',
+        isOrg ? `企业统一钱包充值（${activeAccount.name}）` : '钱包充值',
+      ),
+    )
+
+    if (allowSimulated) {
+      const presetRow = makeEl('div', 'billing-preset-row')
+      const presets = [
+        { yuan: 20, credits: 2000 },
+        { yuan: 100, credits: 10_000 },
+        { yuan: 500, credits: 50_000 },
+      ]
+      for (const p of presets) {
+        const b = makeEl('button', 'btn btn-secondary btn-touch billing-preset-btn', `+ ¥${p.yuan}`)
+        b.type = 'button'
+        b.addEventListener('click', async () => {
+          b.disabled = true
+          try {
+            await onQuickTopUp?.({
+              amountCredits: p.credits,
+              billingAccountId: activeAccount?.id,
+              isOrg,
+            })
+          } finally {
+            b.disabled = false
+          }
+        })
+        presetRow.appendChild(b)
+      }
+      topupBox.appendChild(presetRow)
+      topupBox.appendChild(
+        makeEl('p', 'muted small', '开发测试环境已开启模拟充值，入账后若存在暂停项目将立即自动恢复。'),
+      )
+    }
+
+    if (topupCfg.epayEnabled) {
+      const epayForm = document.createElement('form')
+      epayForm.className = 'stack-sm mt-3'
+      const amtLabel = makeEl('label', 'field')
+      amtLabel.appendChild(makeEl('span', '', '在线充值金额（元）'))
+      const amtInput = document.createElement('input')
+      amtInput.type = 'number'
+      amtInput.min = '1'
+      amtInput.max = '50000'
+      amtInput.step = '1'
+      amtInput.value = '100'
+      amtInput.required = true
+      amtLabel.appendChild(amtInput)
+
+      const typeLabel = makeEl('label', 'field')
+      typeLabel.appendChild(makeEl('span', '', '支付方式'))
+      const typeSel = document.createElement('select')
+      typeSel.innerHTML = '<option value="wxpay">微信支付</option><option value="alipay">支付宝</option>'
+      typeLabel.appendChild(typeSel)
+
+      const errEl = makeEl('p', 'error-text hidden')
+      const submitBtn = makeEl('button', 'btn btn-primary btn-touch full-width', '前往在线支付')
+      submitBtn.type = 'submit'
+
+      epayForm.append(amtLabel, typeLabel, submitBtn, errEl)
+      epayForm.addEventListener('submit', async (e) => {
+        e.preventDefault()
+        errEl.classList.add('hidden')
+        submitBtn.disabled = true
+        try {
+          await onEpayTopUp?.({
+            amountYuan: Number(amtInput.value),
+            paymentType: typeSel.value,
+          })
+        } catch (err) {
+          errEl.textContent = err.message
+          errEl.classList.remove('hidden')
+          submitBtn.disabled = false
+        }
+      })
+      topupBox.appendChild(epayForm)
+    }
+
+    container.appendChild(topupBox)
+  }
+
+  // 6. Consumption Ledger
+  const ledgerSection = makeEl('section', 'drawer-section')
+  ledgerSection.appendChild(makeEl('h4', '', '资金与算力明细'))
+  const ledgerList = makeEl('div', 'stack-sm')
+  const entries = [...ledger].reverse().slice(0, 30)
+  if (entries.length === 0) {
+    ledgerList.appendChild(makeEl('p', 'muted small', '暂无资金与消费记录。'))
+  } else {
+    const labels = {
+      grant: '体验赠金',
+      topup: '充值入账',
+      hold: '托管预冻结',
+      settle: '交付结算',
+      release: '托管退回',
+      charge: '按量计费',
+      subscription: '月卡开通',
+    }
+    for (const entry of entries) {
+      const row = makeEl('div', 'ledger-entry-card')
+      const top = makeEl('div', 'ledger-entry-top')
+      const isCredit = entry.type === 'grant' || entry.type === 'topup' || entry.type === 'release'
+      top.append(
+        makeEl('span', 'ledger-entry-kind', labels[entry.type] || entry.type),
+        makeEl(
+          'span',
+          `ledger-entry-amount ${isCredit ? 'is-plus' : 'is-minus'}`,
+          `${isCredit ? '+' : '-'}${formatYuan(entry.amountCredits, cpy)}`,
+        ),
+      )
+      const actorHint = entry.metadata?.actorSubject
+        ? ` · 成员 ${discreetAccountHandle(entry.metadata.actorSubject)}`
+        : ''
+      const subRow = makeEl(
+        'div',
+        'ledger-entry-sub',
+        `${entry.reason || ''}${actorHint} · ${formatFullTime(entry.createdAt)}`,
+      )
+      row.append(top, subRow)
+      ledgerList.appendChild(row)
+    }
+  }
+  ledgerSection.appendChild(ledgerList)
+  container.appendChild(ledgerSection)
+}
+
+function renderTeamAndQuotaTab(
+  container,
+  {
+    billing,
+    cpy,
+    selectedOrgId,
+    orgUsage,
+    allowSimulated,
+    onCreateOrg,
+    onSelectOrg,
+    onSwitchContext,
+    onAddMember,
+    onUpdateMemberLimit,
+    onTopUpOrg,
+    onSelectTab,
+  },
+) {
+  const accounts = Array.isArray(billing?.accounts) ? billing.accounts : []
+  const orgs = accounts.filter((a) => a.type === 'organization')
+  const activeAccountId = billing?.activeAccount?.id || null
+
+  if (orgs.length === 0) {
+    const emptyCard = makeEl('section', 'drawer-studio-card billing-org-create-card')
+    emptyCard.append(
+      makeEl('h4', '', '创建企业统一付费账户'),
+      makeEl(
+        'p',
+        'muted small',
+        '一家公司只需维护一个统一钱包与一张团队月卡，所有员工共享公司额度；管理员可按需为个别成员设置独立月度限额（到达限额仅暂停本人，绝不影响其他同事）。',
+      ),
+    )
+    const form = document.createElement('form')
+    form.className = 'stack-sm mt-3'
+    const nameField = makeEl('label', 'field')
+    nameField.appendChild(makeEl('span', '', '企业或团队名称 *'))
+    const nameInput = document.createElement('input')
+    nameInput.type = 'text'
+    nameInput.required = true
+    nameInput.maxLength = 120
+    nameInput.placeholder = '例如：星辰信息技术有限公司'
+    nameInput.id = 'org-create-name-input'
+    nameField.appendChild(nameInput)
+
+    const errEl = makeEl('p', 'error-text hidden')
+    const btn = makeEl('button', 'btn btn-primary btn-touch full-width', '一键创建企业统一付费账户')
+    btn.type = 'submit'
+    btn.id = 'btn-create-org-submit'
+
+    form.append(nameField, errEl, btn)
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault()
+      errEl.classList.add('hidden')
+      const name = nameInput.value.trim()
+      if (!name) return
+      btn.disabled = true
+      try {
+        await onCreateOrg?.({ name, switchContext: true })
+      } catch (err) {
+        errEl.textContent = err.message
+        errEl.classList.remove('hidden')
+        btn.disabled = false
+      }
+    })
+    emptyCard.appendChild(form)
+    container.appendChild(emptyCard)
+    return
+  }
+
+  const currentOrg =
+    orgs.find((o) => o.id === selectedOrgId) ||
+    orgs.find((o) => o.id === activeAccountId) ||
+    orgs[0]
+  const isAdmin = currentOrg.role === 'owner' || currentOrg.role === 'admin'
+  const isCurrentActive = currentOrg.id === activeAccountId
+
+  // Org Header & Selector
+  const orgHeader = makeEl('section', 'billing-payer-bar')
+  const left = makeEl('div', 'billing-payer-info')
+  left.append(
+    makeEl('span', 'billing-payer-badge is-org', isCurrentActive ? '当前生效企业' : '企业账户'),
+    makeEl('strong', 'billing-payer-name', currentOrg.name),
+  )
+  orgHeader.appendChild(left)
+
+  const rightActions = makeEl('div', 'billing-org-head-actions')
+  if (orgs.length > 1) {
+    const sel = document.createElement('select')
+    sel.className = 'billing-payer-select'
+    for (const o of orgs) {
+      const opt = document.createElement('option')
+      opt.value = o.id
+      opt.textContent = o.name
+      if (o.id === currentOrg.id) opt.selected = true
+      sel.appendChild(opt)
+    }
+    sel.addEventListener('change', (e) => onSelectOrg?.(e.target.value))
+    rightActions.appendChild(sel)
+  }
+  if (!isCurrentActive) {
+    const useBtn = makeEl('button', 'btn btn-secondary btn-touch', '设为当前付费账户')
+    useBtn.type = 'button'
+    useBtn.addEventListener('click', () => void onSwitchContext?.(currentOrg.id))
+    rightActions.appendChild(useBtn)
+  }
+  orgHeader.appendChild(rightActions)
+  container.appendChild(orgHeader)
+
+  // Unified Company Pool Summary Tiles
+  const metrics = makeEl('div', 'card-metrics-grid billing-metrics-grid')
+  const orgSub = orgUsage?.activeSubscription || currentOrg.activeSubscription || null
+  const orgSubText = orgSub
+    ? `剩 ${formatCompactTokens(orgSub.monthlyTokensRemaining)} / ${formatCompactTokens(orgSub.monthlyTokensTotal)}`
+    : '未开通月卡'
+  const orgTiles = [
+    {
+      label: '企业统一余额',
+      value: formatYuan(orgUsage?.balanceCredits ?? currentOrg.balanceCredits, cpy),
+      sub: '全员共用同一钱包',
+    },
+    {
+      label: '企业共享月卡',
+      value: orgSub ? orgSub.planLabel : '按量计费',
+      sub: orgSubText,
+    },
+    {
+      label: `本月消耗 (${orgUsage?.periodKey || '当月'})`,
+      value: `${formatCompactTokens(orgUsage?.totalBillableTokens || 0)} 算力`,
+      sub:
+        Number(orgUsage?.totalOverageCreditsCharged || 0) > 0
+          ? `钱包计费 ${formatYuan(orgUsage.totalOverageCreditsCharged, cpy)}`
+          : `${currentOrg.memberCount} 位成员`,
+    },
+  ]
+  renderMetricTiles(metrics, orgTiles)
+  container.appendChild(metrics)
+
+  if (isAdmin) {
+    const quickBar = makeEl('div', 'billing-org-quickbar')
+    if (allowSimulated) {
+      const topBtn = makeEl('button', 'btn btn-secondary btn-touch', '+ 为企业钱包模拟充入 ¥500')
+      topBtn.type = 'button'
+      topBtn.addEventListener('click', async () => {
+        topBtn.disabled = true
+        try {
+          await onTopUpOrg?.(currentOrg.id, 50_000)
+        } finally {
+          topBtn.disabled = false
+        }
+      })
+      quickBar.appendChild(topBtn)
+    }
+    const passBtn = makeEl('button', 'btn btn-ghost btn-touch', '开通 / 续费企业月卡 ›')
+    passBtn.type = 'button'
+    passBtn.addEventListener('click', async () => {
+      if (!isCurrentActive) await onSwitchContext?.(currentOrg.id)
+      onSelectTab?.('wallet')
+    })
+    quickBar.appendChild(passBtn)
+    container.appendChild(quickBar)
+  }
+
+  // Member Quota & Real-time Monthly Spend List
+  const membersSection = makeEl('section', 'billing-section')
+  const memHead = makeEl('div', 'billing-section-head')
+  memHead.append(
+    makeEl('h4', '', '成员额度与本月消耗'),
+    makeEl('span', 'muted small', '设限仅管控该成员本人，不影响同事'),
+  )
+  membersSection.appendChild(memHead)
+
+  const members = Array.isArray(orgUsage?.members) ? orgUsage.members : []
+  const listWrap = makeEl('div', 'billing-member-list')
+  if (members.length === 0) {
+    listWrap.appendChild(makeEl('p', 'muted small', '正在加载成员消耗明细…'))
+  } else {
+    const roleLabels = { owner: '所有者', admin: '管理员', member: '成员' }
+    for (const m of members) {
+      const row = makeEl('div', 'billing-member-row')
+      const top = makeEl('div', 'billing-member-top')
+      const identityWrap = makeEl('div', 'billing-member-id')
+      const memberName = friendlyMemberName(m)
+      identityWrap.append(
+        makeEl('strong', 'billing-member-name', memberName),
+        makeEl('span', 'billing-role-pill', roleLabels[m.role] || m.role),
+      )
+      const handle = discreetAccountHandle(m.subject)
+      if (handle && handle !== memberName) {
+        const handleEl = makeEl('span', 'billing-member-handle', handle)
+        if (isOpaqueAccountId(m.subject)) handleEl.title = m.subject
+        identityWrap.appendChild(handleEl)
+      }
+
+      const hasCap = m.monthlyTokenLimit !== null && m.monthlyTokenLimit !== undefined
+      const used = Number(m.monthlyTokensUsed || 0)
+      const capNum = hasCap ? Number(m.monthlyTokenLimit) : null
+      const capReached = hasCap && used >= capNum
+
+      const quotaBadge = makeEl(
+        'span',
+        `billing-quota-badge${capReached ? ' is-blocked' : hasCap ? ' is-capped' : ''}`,
+        hasCap
+          ? capReached
+            ? `已达上限 (${formatCompactTokens(used)} / ${formatCompactTokens(capNum)})`
+            : `月限额 ${formatCompactTokens(capNum)} · 已用 ${formatCompactTokens(used)}`
+          : `全员共用 · 本月已用 ${formatCompactTokens(used)}`,
+      )
+      top.append(identityWrap, quotaBadge)
+      row.appendChild(top)
+
+      if (hasCap && capNum > 0) {
+        const pct = Math.min(100, Math.round((used / capNum) * 100))
+        const bar = makeEl('div', 'billing-member-bar')
+        const fill = makeEl('span', `billing-member-bar-fill${capReached ? ' is-blocked' : ''}`)
+        fill.style.width = `${Math.max(used > 0 ? 3 : 0, pct)}%`
+        bar.appendChild(fill)
+        row.appendChild(bar)
+      }
+
+      if (isAdmin) {
+        const ctrlRow = makeEl('div', 'billing-member-controls')
+        const modeWrap = makeEl('div', 'billing-mode-pills')
+        const sharedBtn = makeEl(
+          'button',
+          `billing-mini-pill${!hasCap ? ' is-active' : ''}`,
+          '全员共用',
+        )
+        sharedBtn.type = 'button'
+        const capBtn = makeEl(
+          'button',
+          `billing-mini-pill${hasCap ? ' is-active' : ''}`,
+          '设月度限额',
+        )
+        capBtn.type = 'button'
+
+        const editorWrap = makeEl('div', `billing-limit-editor${hasCap ? '' : ' hidden'}`)
+        const limitInput = document.createElement('input')
+        limitInput.type = 'number'
+        limitInput.min = '0'
+        limitInput.step = '10000'
+        limitInput.value = String(hasCap ? capNum : 200_000)
+        limitInput.placeholder = '月算力上限'
+        limitInput.setAttribute('aria-label', `${memberName} 月度算力上限`)
+
+        const saveBtn = makeEl('button', 'btn btn-secondary billing-save-limit-btn', '保存限额')
+        saveBtn.type = 'button'
+        saveBtn.addEventListener('click', async () => {
+          const val = Number(limitInput.value)
+          if (!Number.isInteger(val) || val < 0) return
+          saveBtn.disabled = true
+          try {
+            await onUpdateMemberLimit?.(currentOrg.id, m.subject, val)
+          } finally {
+            saveBtn.disabled = false
+          }
+        })
+        editorWrap.append(limitInput, saveBtn)
+
+        sharedBtn.addEventListener('click', async () => {
+          if (!hasCap) return
+          sharedBtn.disabled = true
+          try {
+            await onUpdateMemberLimit?.(currentOrg.id, m.subject, null)
+          } finally {
+            sharedBtn.disabled = false
+          }
+        })
+        capBtn.addEventListener('click', () => {
+          capBtn.classList.add('is-active')
+          sharedBtn.classList.remove('is-active')
+          editorWrap.classList.remove('hidden')
+          limitInput.focus()
+        })
+
+        modeWrap.append(sharedBtn, capBtn)
+        ctrlRow.append(modeWrap, editorWrap)
+        row.appendChild(ctrlRow)
+      }
+
+      listWrap.appendChild(row)
+    }
+  }
+  membersSection.appendChild(listWrap)
+  container.appendChild(membersSection)
+
+  // Add Member Form (owner/admin only)
+  if (isAdmin) {
+    const addBox = makeEl('section', 'drawer-studio-card')
+    addBox.appendChild(makeEl('h4', '', '添加团队成员'))
+    const form = document.createElement('form')
+    form.className = 'stack-sm mt-3'
+
+    const grid = makeEl('div', 'billing-form-grid')
+    const subjField = makeEl('label', 'field')
+    subjField.appendChild(makeEl('span', '', '成员账号 / 用户名 *'))
+    const subjInput = document.createElement('input')
+    subjInput.type = 'text'
+    subjInput.required = true
+    subjInput.placeholder = '输入成员的登录账号或用户名'
+    subjInput.autocomplete = 'off'
+    subjInput.id = 'org-add-member-subject'
+    subjField.appendChild(subjInput)
+
+    const nameField = makeEl('label', 'field')
+    nameField.appendChild(makeEl('span', '', '成员称呼（可选）'))
+    const nameInput = document.createElement('input')
+    nameInput.type = 'text'
+    nameInput.placeholder = '例如：张工'
+    nameInput.id = 'org-add-member-name'
+    nameField.appendChild(nameInput)
+    grid.append(subjField, nameField)
+
+    const capRow = makeEl('div', 'billing-form-grid')
+    const modeField = makeEl('label', 'field')
+    modeField.appendChild(makeEl('span', '', '额度模式'))
+    const modeSel = document.createElement('select')
+    modeSel.id = 'org-add-member-mode'
+    modeSel.innerHTML =
+      '<option value="shared">全员共用（不设个人上限）</option><option value="capped">设月度限额（超限仅暂停本人）</option>'
+    modeField.appendChild(modeSel)
+
+    const limitField = makeEl('label', 'field hidden')
+    limitField.appendChild(makeEl('span', '', '月度算力上限'))
+    const limitInput = document.createElement('input')
+    limitInput.type = 'number'
+    limitInput.min = '0'
+    limitInput.step = '10000'
+    limitInput.value = '100000'
+    limitInput.id = 'org-add-member-limit'
+    limitField.appendChild(limitInput)
+    capRow.append(modeField, limitField)
+
+    modeSel.addEventListener('change', () => {
+      limitField.classList.toggle('hidden', modeSel.value !== 'capped')
+    })
+
+    const errEl = makeEl('p', 'error-text hidden')
+    const submitBtn = makeEl('button', 'btn btn-primary btn-touch full-width', '添加成员到企业账户')
+    submitBtn.type = 'submit'
+    submitBtn.id = 'btn-add-member-submit'
+
+    form.append(grid, capRow, errEl, submitBtn)
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault()
+      errEl.classList.add('hidden')
+      const subj = subjInput.value.trim()
+      if (!subj) return
+      submitBtn.disabled = true
+      try {
+        await onAddMember?.(currentOrg.id, {
+          subject: subj,
+          displayName: nameInput.value.trim() || undefined,
+          role: 'member',
+          monthlyTokenLimit: modeSel.value === 'capped' ? Number(limitInput.value) : null,
+        })
+        subjInput.value = ''
+        nameInput.value = ''
+      } catch (err) {
+        errEl.textContent = err.message
+        errEl.classList.remove('hidden')
+      } finally {
+        submitBtn.disabled = false
+      }
+    })
+    addBox.appendChild(form)
+    container.appendChild(addBox)
+  }
+
+  // Secondary collapse to create another organization
+  const createMore = document.createElement('details')
+  createMore.className = 'quick-optional-details'
+  const sum = document.createElement('summary')
+  sum.textContent = '+ 新建另一个企业统一账户'
+  createMore.appendChild(sum)
+  const moreForm = document.createElement('form')
+  moreForm.className = 'inline-form mt-3'
+  const moreInput = document.createElement('input')
+  moreInput.type = 'text'
+  moreInput.required = true
+  moreInput.placeholder = '输入新企业名称'
+  const moreBtn = makeEl('button', 'btn btn-secondary btn-touch', '创建')
+  moreBtn.type = 'submit'
+  moreForm.append(moreInput, moreBtn)
+  moreForm.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const name = moreInput.value.trim()
+    if (!name) return
+    moreBtn.disabled = true
+    try {
+      await onCreateOrg?.({ name, switchContext: true })
+      moreInput.value = ''
+    } finally {
+      moreBtn.disabled = false
+    }
+  })
+  createMore.appendChild(moreForm)
+  container.appendChild(createMore)
+}
+
+function renderTransparentPricingTab(container, { billing, definition, cpy }) {
+  const mode = billing?.billingMode || definition?.pricingPolicy?.billingMode || 'outcome_hybrid'
+  const quota = billing?.usageQuotaPolicy || definition?.pricingPolicy?.usageQuota || null
+  const plans = Array.isArray(billing?.monthlyPlans)
+    ? billing.monthlyPlans
+    : definition?.pricingPolicy?.monthlyPlans || []
+  const fees = billing?.outcomeFees || definition?.pricingPolicy?.outcomeFees || null
+
+  const modeCard = makeEl('section', 'drawer-studio-card')
+  modeCard.append(
+    makeEl('h4', '', mode === 'payg' ? '当前模式：纯粹按量计费 + 可选月卡' : '当前模式：成果交付 + 月卡 / 按量融合'),
+    makeEl(
+      'p',
+      'muted small',
+      mode === 'payg'
+        ? '无预付大额套餐门槛，新建项目立即开放材料上传，按实际模型协作算力实时透明结算；高频使用可随时开通月卡享受更低单价。'
+        : '非月卡项目按单次成果价包含大额免费算力，超出后自动切换按量续跑；开通月卡即可免单次基础费、直传材料并优先消耗月卡算力池。',
+    ),
+  )
+  container.appendChild(modeCard)
+
+  // 3-Layer Waterfall Card
+  const wfCard = makeEl('section', 'drawer-studio-card')
+  wfCard.appendChild(makeEl('h4', '', '三层自动扣费顺序（从省钱到兜底）'))
+  const steps = makeEl('ol', 'billing-waterfall-list')
+
+  const s1 = document.createElement('li')
+  s1.innerHTML = `<strong>第一层 · 月卡算力池优先</strong><span>若个人或企业账户已开通月卡，优先从当月算力池抵扣，钱包扣费 ¥0.00，且免单次基础费与修订费。</span>`
+  steps.appendChild(s1)
+
+  const included = Number(quota?.includedTokensPerProject || 0)
+  const s2 = document.createElement('li')
+  if (included > 0) {
+    s2.innerHTML = `<strong>第二层 · 项目包含算力（${formatCompactTokens(included)}）</strong><span>单项目内置 ${included.toLocaleString('zh-CN')} 计费算力${fees && Number(fees.initialDraftCredits || 0) > 0 ? `（基础参考价 ${formatYuanShort(fees.initialDraftCredits, cpy)}）` : ''}，未用完前不额外按量扣费。</span>`
+  } else {
+    s2.innerHTML = `<strong>第二层 · 按量直计（0 预付门槛）</strong><span>当前空间已设为纯按量起步，无单次基础费门槛，从第 1 算力单位起精准按需计费。</span>`
+  }
+  steps.appendChild(s2)
+
+  const unitTok = Number(quota?.overageUnitTokens || 10_000)
+  const unitCred = Number(quota?.overageCreditsPerUnit || 100)
+  const cachePct = Math.round((Number(quota?.cacheReadWeightBps ?? 1000) / 10_000) * 100)
+  const s3 = document.createElement('li')
+  s3.innerHTML = `<strong>第三层 · 统一钱包按量续跑（${formatYuan(unitCred, cpy)} / ${formatCompactTokens(unitTok)}算力）</strong><span>月卡用尽或未开月卡时自动无缝衔接个人/企业统一钱包，缓存命中仅按 ${cachePct}% 折算；余额不足自动暂停不扣负，充值或开通月卡立即自动恢复。</span>`
+  steps.appendChild(s3)
+
+  wfCard.appendChild(steps)
+  container.appendChild(wfCard)
+
+  if (plans.length > 0) {
+    const planTable = makeEl('section', 'drawer-studio-card')
+    planTable.appendChild(makeEl('h4', '', '可选月卡方案一览'))
+    const ul = makeEl('div', 'stack-sm mt-3')
+    for (const p of plans) {
+      const item = makeEl('div', 'billing-pricing-row')
+      item.append(
+        makeEl('strong', '', `${p.label} · ${formatYuanShort(p.priceCredits, cpy)}/月`),
+        makeEl(
+          'span',
+          'muted small',
+          `每月含 ${formatCompactTokens(p.monthlyTokens)} 计费算力 · ${p.summary}`,
+        ),
+      )
+      ul.appendChild(item)
+    }
+    planTable.appendChild(ul)
+    container.appendChild(planTable)
+  }
+
+  const safetyCard = makeEl('section', 'billing-safety-note')
+  safetyCard.append(
+    makeEl('strong', '', '资产始终可控，永不锁死'),
+    makeEl(
+      'p',
+      'small',
+      '无论余额是否充足或个人限额是否已满，您的项目空间成稿下载、文档画布在线预览、Word (.docx) 导出、共享空间资料查阅以及成果验收均 100% 保持畅通。',
+    ),
+  )
+  container.appendChild(safetyCard)
+}

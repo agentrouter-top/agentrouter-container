@@ -1870,9 +1870,20 @@ function appendContainerContextLines(lines: string[], container: ContainerDefini
   if (container.pricingPolicy) {
     const pp = container.pricingPolicy
     lines.push(
-      `- Pricing Policy: ${pp.creditsPerYuan} credits = 1 ${pp.currency}, holdOnApprovalGate=${pp.holdOnApprovalGate}, settleOnDeliverablePublish=${pp.settleOnDeliverablePublish}`,
+      `- Pricing Policy: billingMode=${pp.billingMode}, ${pp.creditsPerYuan} credits = 1 ${pp.currency}, holdOnApprovalGate=${pp.holdOnApprovalGate}, settleOnDeliverablePublish=${pp.settleOnDeliverablePublish}`,
     )
-    if (pp.outcomeFees) {
+    if (pp.usageQuota?.enabled) {
+      const uq = pp.usageQuota
+      lines.push(
+        `- Usage Quota: includedTokensPerProject=${uq.includedTokensPerProject}, overageMode=${uq.overageMode}, overageRate=${uq.overageCreditsPerUnit} credits / ${uq.overageUnitTokens} billable tokens`,
+      )
+    }
+    if (pp.monthlyPlans && pp.monthlyPlans.length > 0) {
+      lines.push(
+        `- Monthly Pass Plans: ${pp.monthlyPlans.map((p) => `${p.label} (¥${(p.priceCredits / pp.creditsPerYuan).toFixed(0)} / ${p.monthlyTokens.toLocaleString('en-US')} tokens)`).join('; ')}`,
+      )
+    }
+    if (pp.outcomeFees && pp.billingMode !== 'payg') {
       const of = pp.outcomeFees
       lines.push(
         `- Outcome Fees: analysis=${of.analysisCredits}, initialDraft=${of.initialDraftCredits}, includedFreeRevisions=${of.includedFreeRevisions}, revisionRequest=${of.revisionRequestCredits}, finalAcceptance=${of.finalAcceptanceCredits}`,
@@ -2162,6 +2173,14 @@ export function buildFrontdeskPrompt(input: {
 
   appendVoicePromptSection(lines, voiceAttachments, true)
 
+  const billingMode = input.container?.pricingPolicy?.billingMode ?? 'outcome_hybrid'
+  const hasActiveMonthlyPass = Boolean(
+    input.project.usageSummary &&
+      input.project.usageSummary.monthlyPassTokensTotal !== null &&
+      input.project.usageSummary.monthlyPassTokensTotal >
+        input.project.usageSummary.monthlyPassTokensUsed,
+  )
+  const isPaygOrPass = billingMode === 'payg' || hasActiveMonthlyPass
   const defaultQuoteCredits =
     input.container?.pricingPolicy?.outcomeFees?.initialDraftCredits ??
     input.container?.pricingPolicy?.tiers?.[0]?.credits ??
@@ -2179,7 +2198,18 @@ export function buildFrontdeskPrompt(input: {
 
   if (isConsultPrePayment) {
     lines.push('')
-    if (isZeroCostConsult) {
+    if (billingMode === 'payg') {
+      lines.push('## Pay-As-You-Go Consultation Rules (No Upfront Quote Barrier)')
+      lines.push(
+        '- Communicate like a direct, candid project partner (zero customer-service/sales clichés).',
+      )
+      lines.push(
+        '- **ZERO SYSTEM JARGON**: Speak in plain, natural Chinese (matching the customer\'s language). NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, or `uploadUnlocked`.',
+      )
+      lines.push(
+        '- Do NOT post an upfront fixed-price `approval_gate` card. Clarify their goal and, if balance/monthly pass is needed to unlock file uploads, briefly let them know they can top up or activate a monthly pass in 「计费与额度」.',
+      )
+    } else if (isZeroCostConsult) {
       lines.push('## Consult-First Pre-Confirmation Rules (Zero-Cost / ¥0 — CRITICAL)')
       lines.push(
         '- Communicate like a direct, candid project partner (zero customer-service/sales clichés, no exclamation-mark hype).',
@@ -2207,24 +2237,43 @@ export function buildFrontdeskPrompt(input: {
     )
   } else if (isConsultUnlocked) {
     lines.push('')
-    lines.push(
-      isZeroCostConsult
-        ? '## Consult-First Upload-Unlocked Rules (Zero-Cost / ¥0)'
-        : '## Consult-First Post-Payment Rules (Upload Unlocked)',
-    )
-    lines.push(
-      isZeroCostConsult
-        ? '- Confirmation is complete (`uploadUnlocked=true`, ¥0). Confirm directly that file upload is now unlocked — do NOT mention payment or checkout.'
-        : '- Confirmation is complete (`uploadUnlocked=true`). Confirm directly that file upload is now unlocked.',
-    )
-    if (!hasNonVoiceDocs) {
+    if (isPaygOrPass) {
+      lines.push('## Direct Collaboration Rules (Pay-As-You-Go / Active Monthly Pass — Upload Already Unlocked)')
       lines.push(
-        '- No non-voice documents have been uploaded to `inputs/` yet. Let the customer know they can upload their materials now (or tell you to start without files), and wait until non-voice materials arrive before dispatching heavy `analyze`/`draft` work to `.ar-studio-dispatch.json`.',
+        '- File upload is ALREADY unlocked (`uploadUnlocked=true`). Do NOT demand upfront payment or post a quote-lock `approval_gate` card!',
       )
+      lines.push(
+        '- **ZERO SYSTEM JARGON**: Speak in plain, natural Chinese. NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, or `uploadUnlocked`. Only explain usage-based billing or monthly pass benefits transparently if the customer explicitly asks.',
+      )
+      if (!hasNonVoiceDocs) {
+        lines.push(
+          '- No non-voice documents have been uploaded to `inputs/` yet. Invite the customer directly to upload their materials into the 项目空间 (or tell you to begin drafting right away), and wait until materials arrive or the customer asks to proceed before dispatching heavy `analyze`/`draft` work to `.ar-studio-dispatch.json`.',
+        )
+      } else {
+        lines.push(
+          '- Non-voice documents are now present in `inputs/`. Acknowledge receipt directly and dispatch `analyze` or `draft` (including any spoken voice context summary) to `.ar-studio-dispatch.json`!',
+        )
+      }
     } else {
       lines.push(
-        '- Non-voice documents are now present in `inputs/`. Acknowledge receipt directly and dispatch `analyze` or `draft` (including any spoken voice context summary) to `.ar-studio-dispatch.json`!',
+        isZeroCostConsult
+          ? '## Consult-First Upload-Unlocked Rules (Zero-Cost / ¥0)'
+          : '## Consult-First Post-Payment Rules (Upload Unlocked)',
       )
+      lines.push(
+        isZeroCostConsult
+          ? '- Confirmation is complete (`uploadUnlocked=true`, ¥0). Confirm directly that file upload is now unlocked — do NOT mention payment or checkout.'
+          : '- Confirmation is complete (`uploadUnlocked=true`). Confirm directly that file upload is now unlocked.',
+      )
+      if (!hasNonVoiceDocs) {
+        lines.push(
+          '- No non-voice documents have been uploaded to `inputs/` yet. Let the customer know they can upload their materials now (or tell you to start without files), and wait until non-voice materials arrive before dispatching heavy `analyze`/`draft` work to `.ar-studio-dispatch.json`.',
+        )
+      } else {
+        lines.push(
+          '- Non-voice documents are now present in `inputs/`. Acknowledge receipt directly and dispatch `analyze` or `draft` (including any spoken voice context summary) to `.ar-studio-dispatch.json`!',
+        )
+      }
     }
   }
 

@@ -184,6 +184,7 @@ export function renderAccountSection(containerEl, {
   me,
   projects,
   credits,
+  billing,
   onBindRegister,
   onLogin,
   onDevSession,
@@ -223,17 +224,27 @@ export function renderAccountSection(containerEl, {
   }
   statusCard.appendChild(desc)
 
-  if (authenticated && credits?.account) {
-    const cpy = credits.account.creditsPerYuan || 100
+  if (authenticated && (billing?.activeAccount || credits?.account)) {
+    const activeAcc = billing?.activeAccount
+    const cpy = billing?.creditsPerYuan || credits?.account?.creditsPerYuan || 100
+    const balanceCredits = activeAcc
+      ? Number(activeAcc.balanceCredits || 0)
+      : Number(credits?.account?.balanceCredits || 0)
+    const activeSub = activeAcc?.activeSubscription
     const walletRow = document.createElement('div')
     walletRow.className = 'drawer-wallet-row'
     const bal = document.createElement('span')
-    bal.textContent = `账户余额：${formatYuan(credits.account.balanceCredits, cpy)}`
+    const payerPrefix = activeAcc?.type === 'organization' ? `企业 · ${activeAcc.name} · ` : ''
+    const passTag =
+      activeSub && Number(activeSub.monthlyTokensRemaining || 0) > 0
+        ? ` · ${activeSub.planLabel}生效中`
+        : ''
+    bal.textContent = `${payerPrefix}余额 ${formatYuan(balanceCredits, cpy)}${passTag}`
     const ledgerBtn = document.createElement('button')
     ledgerBtn.type = 'button'
     ledgerBtn.className = 'link-btn'
-    ledgerBtn.textContent = '账本与充值 ›'
-    ledgerBtn.addEventListener('click', () => onOpenCredits?.())
+    ledgerBtn.textContent = '计费与额度 ›'
+    ledgerBtn.addEventListener('click', () => onOpenCredits?.('wallet'))
     walletRow.append(bal, ledgerBtn)
     statusCard.appendChild(walletRow)
   }

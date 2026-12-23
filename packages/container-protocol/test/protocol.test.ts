@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   ABP_PROTOCOL_VERSION,
   BID_DELIVERY_RECIPE_V1,
+  BILLING_ACCOUNT_TYPES,
+  BILLING_MEMBER_ROLES,
+  BILLING_MODES,
+  BillingAccountMemberSchema,
+  BillingAccountSummarySchema,
+  BillingModeSchema,
+  BillingSubscriptionSchema,
   BridgePromoteSpaceFileRequestSchema,
   BridgeProjectSpacesResponseSchema,
   CARD_TYPES,
@@ -16,6 +23,8 @@ import {
   InteractiveCardSchema,
   ModelTokenRequestSchema,
   ModelTokenResponseSchema,
+  MonthlyPlanDefinitionSchema,
+  OrganizationUsageBreakdownSchema,
   OutcomeFeeScheduleSchema,
   PLATFORM_CAPABILITY_CATALOG,
   PRIMITIVE_IDS,
@@ -486,9 +495,11 @@ describe('container-protocol 5 interactive cards, events, paths & credits', () =
       'warning',
       'metered_overage',
       'blocked_insufficient_credits',
+      'blocked_member_limit',
       'blocked_hard_cap',
     ])
     expect(CREDIT_LEDGER_TYPES).toContain('charge')
+    expect(CREDIT_LEDGER_TYPES).toContain('subscription')
 
     // bid-delivery-v1 default usageQuota
     expect(BID_DELIVERY_RECIPE_V1.pricingPolicy?.usageQuota).toEqual({
@@ -880,5 +891,168 @@ describe('container-protocol 5 interactive cards, events, paths & credits', () =
       fileId: 'fil_01',
     })
     expect(bridgePromote.scope).toBe('shared_customer')
+  })
+
+  it('validates unified billing modes (payg / outcome_hybrid), includedTokensPerProject=0, monthlyPlans, org billing & blocked_member_limit', () => {
+    expect(BILLING_MODES).toEqual(['payg', 'outcome_hybrid'])
+    expect(BILLING_ACCOUNT_TYPES).toEqual(['personal', 'organization'])
+    expect(BILLING_MEMBER_ROLES).toEqual(['owner', 'admin', 'member'])
+    expect(BillingModeSchema.parse('payg')).toBe('payg')
+
+    const plan = MonthlyPlanDefinitionSchema.parse({
+      id: 'personal_monthly',
+      label: '个人月卡',
+      priceCredits: 9900,
+      monthlyTokens: 1_500_000,
+      summary: '每月含 150 万计费算力，免单次基础费',
+    })
+    expect(plan.waiveOutcomeFee).toBe(true)
+    expect(plan.allowImmediateUpload).toBe(true)
+
+    const paygManifest = ContainerDefinitionSchema.parse({
+      id: 'payg-studio-v1',
+      version: '1.0.0',
+      name: 'PAYG Studio',
+      description: 'Pure PAYG from token 1 with optional monthly passes.',
+      branding: { title: 'PAYG Studio' },
+      primitives: [
+        { id: 'collab_channel', enabled: true, tier: 'standard', config: {} },
+        { id: 'billing_credits', enabled: true, tier: 'standard', config: {} },
+      ],
+      intake: { fields: [] },
+      pricingPolicy: {
+        billingMode: 'payg',
+        starterGrantCredits: 2000,
+        monthlyPlans: [plan],
+        usageQuota: {
+          enabled: true,
+          includedTokensPerProject: 0,
+          overageMode: 'metered_overage',
+          overageUnitTokens: 10_000,
+          overageCreditsPerUnit: 100,
+          minCreditsToContinue: 100,
+        },
+      },
+    })
+    expect(validateContainerManifest(paygManifest).valid).toBe(true)
+    expect(paygManifest.pricingPolicy?.billingMode).toBe('payg')
+    expect(paygManifest.pricingPolicy?.allowOrganizationBilling).toBe(true)
+    expect(paygManifest.pricingPolicy?.usageQuota?.includedTokensPerProject).toBe(0)
+
+    // Evaluate pure PAYG (includedTokensPerProject = 0) with zero division guard
+    const paygPolicy = paygManifest.pricingPolicy!.usageQuota!
+    const paygZero = evaluateUsageQuotaState({
+      policy: paygPolicy,
+      billingMode: 'payg',
+      billableTokens: 0,
+      availableBalanceCredits: 2000,
+    })
+    expect(paygZero.usagePercent).toBe(0)
+    expect(paygZero.quotaStatus).toBe('normal')
+    expect(paygZero.activeBillingSource).toBe('wallet_payg')
+    expect(paygZero.blocked).toBe(false)
+
+    const paygToken1 = evaluateUsageQuotaState({
+      policy: paygPolicy,
+      billingMode: 'payg',
+      billableTokens: 1,
+      overageUnitsBilled: 1,
+      overageCreditsCharged: 100,
+      availableBalanceCredits: 1900,
+    })
+    expect(paygToken1.usagePercent).toBe(100)
+    expect(paygToken1.overageTokens).toBe(1)
+    expect(paygToken1.quotaStatus).toBe('metered_overage')
+    expect(paygToken1.activeBillingSource).toBe('wallet_payg')
+
+    // Layer 1 Monthly Pass covers usage even when wallet balance is 0
+    const passActive = evaluateUsageQuotaState({
+      policy: paygPolicy,
+      billingMode: 'payg',
+      billableTokens: 250_000,
+      monthlyTokensCharged: 250_000,
+      monthlyPassTokensTotal: 1_500_000,
+      monthlyPassTokensUsed: 250_000,
+      monthlyPassPlanLabel: '个人月卡',
+      availableBalanceCredits: 0,
+    })
+    expect(passActive.quotaStatus).toBe('normal')
+    expect(passActive.activeBillingSource).toBe('monthly_pass')
+    expect(passActive.overageTokens).toBe(0)
+    expect(passActive.blocked).toBe(false)
+
+    // blocked_member_limit takes precedence over wallet/pass and is blocked by isProjectQuotaBlocked
+    const memberBlocked = evaluateUsageQuotaState({
+      policy: paygPolicy,
+      billingMode: 'payg',
+      payerType: 'organization',
+      payerAccountId: 'bac_org1',
+      payerName: '星辰科技',
+      billableTokens: 50_000,
+      monthlyTokensCharged: 50_000,
+      monthlyPassTokensTotal: 7_000_000,
+      monthlyPassTokensUsed: 50_000,
+      memberMonthlyTokenLimit: 50_000,
+      memberMonthlyTokensUsed: 50_000,
+      availableBalanceCredits: 50_000,
+    })
+    expect(memberBlocked.quotaStatus).toBe('blocked_member_limit')
+    expect(memberBlocked.blocked).toBe(true)
+    expect(memberBlocked.blockReason).toContain('上限')
+    expect(isProjectQuotaBlocked(memberBlocked)).toBe(true)
+    expect(isProjectQuotaBlocked('blocked_member_limit')).toBe(true)
+
+    const now = new Date().toISOString()
+    const sub = BillingSubscriptionSchema.parse({
+      id: 'sub_01',
+      billingAccountId: 'bac_org1',
+      planId: 'team_monthly',
+      planLabel: '企业团队月卡',
+      status: 'active',
+      monthlyTokensTotal: 7_000_000,
+      monthlyTokensUsed: 50_000,
+      monthlyTokensRemaining: 6_950_000,
+      priceCredits: 39900,
+      periodStart: now,
+      periodEnd: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+    const member = BillingAccountMemberSchema.parse({
+      billingAccountId: 'bac_org1',
+      subject: 'emp_a',
+      displayName: '张工',
+      role: 'member',
+      monthlyTokenLimit: 50_000,
+      monthlyTokensUsed: 50_000,
+      createdAt: now,
+      updatedAt: now,
+    })
+    const acctSummary = BillingAccountSummarySchema.parse({
+      id: 'bac_org1',
+      type: 'organization',
+      name: '星辰科技',
+      ownerSubject: 'boss_1',
+      walletSubject: 'org:bac_org1',
+      role: 'owner',
+      balanceCredits: 50_000,
+      activeSubscription: sub,
+      memberCount: 2,
+      createdAt: now,
+      updatedAt: now,
+    })
+    expect(acctSummary.activeSubscription?.monthlyTokensRemaining).toBe(6_950_000)
+
+    const orgUsage = OrganizationUsageBreakdownSchema.parse({
+      organizationId: 'bac_org1',
+      organizationName: '星辰科技',
+      periodKey: '2026-12',
+      totalBillableTokens: 50_000,
+      totalOverageCreditsCharged: 0,
+      balanceCredits: 50_000,
+      activeSubscription: sub,
+      members: [member],
+    })
+    expect(orgUsage.members).toHaveLength(1)
   })
 })
