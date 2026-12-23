@@ -17,6 +17,7 @@ import {
   SafeRelativePathSchema,
   SandboxAreaSchema,
   SandboxFileSchema,
+  StudioStatusSummarySchema,
   VaultItemSchema,
   VaultProfileSchema,
 } from './domain.ts'
@@ -94,6 +95,30 @@ export const ReleaseProjectResponseSchema = z.object({
   releasedBy: z.string().min(1),
 })
 export type ReleaseProjectResponse = z.infer<typeof ReleaseProjectResponseSchema>
+
+export const UpdateStudioStatusRequestSchema = z.object({
+  state: z.enum(['idle', 'running']),
+  taskType: z.string().min(1).nullable().optional(),
+  summary: z.string().nullable().optional(),
+  startedAt: z.string().datetime().nullable().optional(),
+})
+export type UpdateStudioStatusRequest = z.infer<typeof UpdateStudioStatusRequestSchema>
+
+export const UpdateStudioStatusResponseSchema = z.object({
+  project: ProjectSchema,
+  studioStatus: StudioStatusSummarySchema,
+})
+export type UpdateStudioStatusResponse = z.infer<typeof UpdateStudioStatusResponseSchema>
+
+export const UnlockUploadRequestSchema = z.object({
+  reason: z.string().max(500).optional(),
+})
+export type UnlockUploadRequest = z.infer<typeof UnlockUploadRequestSchema>
+
+export const UnlockUploadResponseSchema = z.object({
+  project: ProjectSchema,
+})
+export type UnlockUploadResponse = z.infer<typeof UnlockUploadResponseSchema>
 
 // ---- 3. Sandbox & Mounted Vault --------------------------------------------------------------------------
 

@@ -70,6 +70,7 @@ export interface RuntimeConfig {
   adminToken?: string
   authMode: AuthMode
   allowDevSelfTopup: boolean
+  allowDevSimulatedPayment: boolean
   sessionSecret: string
   cookieSecure: boolean
   publicBaseUrl?: string
@@ -178,6 +179,8 @@ export function loadRuntimeConfig(
     authMode = publicBaseUrl?.startsWith('https://') ? 'local_account' : 'dev_header'
   }
 
+  const allowDevSimulatedPayment = env.ALLOW_DEV_SIMULATED_PAYMENT === 'true' && authMode !== 'oidc'
+
   let oidc: OidcConfig | undefined
   if (authMode === 'oidc') {
     const issuer = (env.OIDC_ISSUER ?? '').trim()
@@ -239,6 +242,7 @@ export function loadRuntimeConfig(
     adminToken,
     authMode,
     allowDevSelfTopup,
+    allowDevSimulatedPayment,
     sessionSecret,
     cookieSecure,
     publicBaseUrl,

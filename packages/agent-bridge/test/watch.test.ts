@@ -5,8 +5,10 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AgentBridgeClient } from '../src/client.ts'
 import { parseCliArgs } from '../src/cli.ts'
+import { HeartbeatManager } from '../src/heartbeat.ts'
 import { InMemoryContainerServer } from '../src/mock-server.ts'
 import { getProjectSandboxDir } from '../src/sandbox.ts'
+import { createBridgeTools } from '../src/tools.ts'
 import {
   AgentWatchDaemon,
   AgyWarmFrontdeskPool,
@@ -16,13 +18,18 @@ import {
   STUDIO_NOTES_FILENAME,
   STUDIO_STATUS_FILENAME,
   buildAgyWarmFrontdeskCommand,
+  buildFrontdeskPrompt,
   buildRunnerCommand,
+  buildWatchPrompt,
   detectSafetyNetDispatch,
+  hasNonVoiceInputFiles,
   parseRunnerJsonOutput,
   parseStudioDispatchContent,
+  prepareVoiceAttachmentsForTurn,
   readStudioStatus,
   readWatchState,
   redactSecrets,
+  resolveFfmpegBinary,
   type RunnerTurnRequest,
   type WatchConfig,
 } from '../src/watch.ts'
@@ -171,6 +178,10 @@ describe('agent-bridge watch unit helpers', () => {
         subject: 'sub_1',
         title: 'Demo',
         status: 'claimed',
+        workflowMode: 'direct',
+        paymentStatus: 'unpaid',
+        uploadUnlocked: true,
+        studioStatus: null,
         currentStageId: null,
         intakeData: {},
         mountedVaultProfileId: null,
@@ -899,6 +910,10 @@ describe('agent-bridge Dual-Lane Frontdesk + Background Studio Worker & SSE arch
         subject: 'sub_1',
         title: 'Dual Lane Cmd',
         status: 'claimed',
+        workflowMode: 'direct',
+        paymentStatus: 'unpaid',
+        uploadUnlocked: true,
+        studioStatus: null,
         currentStageId: null,
         intakeData: {},
         mountedVaultProfileId: null,
@@ -1518,6 +1533,10 @@ rl.on('line', (line) => {
         subject: 'sub_w',
         title: 'Warm Pool Test',
         status: 'claimed',
+        workflowMode: 'direct',
+        paymentStatus: 'unpaid',
+        uploadUnlocked: true,
+        studioStatus: null,
         currentStageId: null,
         intakeData: {},
         mountedVaultProfileId: null,
@@ -1676,5 +1695,637 @@ rl.on('line', (line) => {
     expect(finalStatus.queuedDispatch).toBe(false)
     expect(finalStatus.workerTurnCount).toBe(2)
     expect(finalStatus.lastCompletedSummary).toContain('propose_vault')
+  })
+})
+
+describe('agent-bridge M2 voice transcoding, consult-first workflow, studioStatus sync, and lane tools', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    delete process.env.AR_WATCH_LANE
+    delete process.env.AR_WATCH_FFMPEG_BIN
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  it('resolves AR_WATCH_FFMPEG_BIN, transcodes .webm -> .mp3 across downloaded & skipped sync paths, caches by fileId, and falls back when ffmpeg is absent or fails', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-voice-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const sandboxDir = path.join(tmpRoot, 'prj_voice_1')
+    await mkdir(path.join(sandboxDir, 'inputs', 'voice'), { recursive: true })
+
+    const webmDownloaded = path.join(sandboxDir, 'inputs', 'voice', 'clip1.webm')
+    const webmSkipped = path.join(sandboxDir, 'inputs', 'voice', 'clip2.webm')
+    const oggNative = path.join(sandboxDir, 'inputs', 'voice', 'clip3.ogg')
+    await writeFile(webmDownloaded, Buffer.from('fake-webm-1'))
+    await writeFile(webmSkipped, Buffer.from('fake-webm-2'))
+    await writeFile(oggNative, Buffer.from('OggS-native'))
+
+    const ffmpegLogPath = path.join(tmpRoot, 'ffmpeg-calls.log')
+    const ffmpegScriptPath = path.join(tmpRoot, 'mock-ffmpeg.mjs')
+    await writeFile(
+      ffmpegScriptPath,
+      `
+import { appendFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('-version')) {
+  process.stdout.write('ffmpeg version mock-1.0\\n');
+  process.exit(0);
+}
+if (process.env.MOCK_FFMPEG_FAIL === '1') {
+  process.exit(1);
+}
+const outFile = args[args.length - 1];
+appendFileSync(${JSON.stringify(ffmpegLogPath)}, outFile + '\\n');
+writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
+`,
+      'utf8',
+    )
+
+    let mockFfmpegBin: string
+    if (process.platform === 'win32') {
+      mockFfmpegBin = path.join(tmpRoot, 'mock-ffmpeg.cmd')
+      await writeFile(
+        mockFfmpegBin,
+        `@echo off\r\n"${process.execPath}" "${ffmpegScriptPath}" %*\r\n`,
+        'utf8',
+      )
+    } else {
+      mockFfmpegBin = path.join(tmpRoot, 'mock-ffmpeg.sh')
+      await writeFile(
+        mockFfmpegBin,
+        `#!/bin/sh\nexec "${process.execPath}" "${ffmpegScriptPath}" "$@"\n`,
+        { encoding: 'utf8', mode: 0o755 },
+      )
+    }
+
+    const resolved = await resolveFfmpegBinary({ AR_WATCH_FFMPEG_BIN: mockFfmpegBin })
+    expect(resolved).toBe(mockFfmpegBin)
+
+    const events = [
+      {
+        seq: 1,
+        id: 'evt_v1',
+        projectId: 'prj_voice_1',
+        actor: { role: 'customer' as const, id: 'gst_1' },
+        createdAt: new Date().toISOString(),
+        payload: {
+          kind: 'text' as const,
+          body: '[语音消息 4"]',
+          format: 'plain' as const,
+          attachments: [
+            {
+              fileId: 'fil_dl_webm',
+              filename: 'clip1.webm',
+              mimeType: 'audio/webm',
+              bytes: 11,
+              kind: 'voice' as const,
+              durationMs: 4200,
+            },
+          ],
+        },
+      },
+      {
+        seq: 2,
+        id: 'evt_v2',
+        projectId: 'prj_voice_1',
+        actor: { role: 'customer' as const, id: 'gst_1' },
+        createdAt: new Date().toISOString(),
+        payload: {
+          kind: 'text' as const,
+          body: '[语音消息 6"]',
+          format: 'plain' as const,
+          attachments: [
+            {
+              fileId: 'fil_sk_webm',
+              filename: 'clip2.webm',
+              mimeType: 'audio/webm;codecs=opus',
+              bytes: 11,
+              kind: 'voice' as const,
+              durationMs: 6000,
+            },
+            {
+              fileId: 'fil_sk_ogg',
+              filename: 'clip3.ogg',
+              mimeType: 'audio/ogg',
+              bytes: 11,
+              kind: 'voice' as const,
+              durationMs: 3000,
+            },
+          ],
+        },
+      },
+    ]
+
+    const syncResult = {
+      downloaded: [
+        {
+          fileId: 'fil_dl_webm',
+          area: 'inputs',
+          remotePath: 'voice/clip1.webm',
+          localPath: webmDownloaded,
+          sha256: 'a'.repeat(64),
+          bytes: 11,
+        },
+      ],
+      skipped: [
+        {
+          fileId: 'fil_sk_webm',
+          area: 'inputs',
+          remotePath: 'voice/clip2.webm',
+          localPath: webmSkipped,
+          sha256: 'b'.repeat(64),
+          bytes: 11,
+        },
+        {
+          fileId: 'fil_sk_ogg',
+          area: 'inputs',
+          remotePath: 'voice/clip3.ogg',
+          localPath: oggNative,
+          sha256: 'c'.repeat(64),
+          bytes: 11,
+        },
+      ],
+    }
+
+    const prepared1 = await prepareVoiceAttachmentsForTurn({
+      sandboxDir,
+      syncResult,
+      newCustomerEvents: events,
+      env: { AR_WATCH_FFMPEG_BIN: mockFfmpegBin },
+    })
+    expect(prepared1).toHaveLength(3)
+    expect(prepared1[0]!.localPath).toBe(path.join(sandboxDir, 'working', 'voice', 'fil_dl_webm.mp3'))
+    expect(prepared1[0]!.transcoded).toBe(true)
+    expect(prepared1[1]!.localPath).toBe(path.join(sandboxDir, 'working', 'voice', 'fil_sk_webm.mp3'))
+    expect(prepared1[1]!.transcoded).toBe(true)
+    expect(prepared1[2]!.localPath).toBe(oggNative)
+    expect(prepared1[2]!.transcoded).toBe(false)
+
+    // Second run uses cached .mp3 files without re-invoking ffmpeg
+    const preparedCached = await prepareVoiceAttachmentsForTurn({
+      sandboxDir,
+      syncResult,
+      newCustomerEvents: events,
+      ffmpegBin: null,
+    })
+    expect(preparedCached[0]!.localPath).toBe(prepared1[0]!.localPath)
+    expect(preparedCached[1]!.localPath).toBe(prepared1[1]!.localPath)
+    const ffmpegCalls = (await readFile(ffmpegLogPath, 'utf8')).trim().split(/\r?\n/)
+    expect(ffmpegCalls).toHaveLength(2)
+
+    // Uncached .mp4 falls back cleanly when ffmpeg is absent or fails
+    const mp4Path = path.join(sandboxDir, 'inputs', 'voice', 'clip4.mp4')
+    await writeFile(mp4Path, Buffer.from('fake-mp4'))
+    const mp4Event = [
+      {
+        seq: 3,
+        id: 'evt_v3',
+        projectId: 'prj_voice_1',
+        actor: { role: 'customer' as const, id: 'gst_1' },
+        createdAt: new Date().toISOString(),
+        payload: {
+          kind: 'text' as const,
+          body: '[语音消息 2"]',
+          format: 'plain' as const,
+          attachments: [
+            {
+              fileId: 'fil_mp4_nocache',
+              filename: 'clip4.mp4',
+              mimeType: 'audio/mp4',
+              bytes: 8,
+              kind: 'voice' as const,
+              durationMs: 2000,
+            },
+          ],
+        },
+      },
+    ]
+    const fallbackAbsent = await prepareVoiceAttachmentsForTurn({
+      sandboxDir,
+      syncResult: {
+        downloaded: [
+          {
+            fileId: 'fil_mp4_nocache',
+            area: 'inputs',
+            remotePath: 'voice/clip4.mp4',
+            localPath: mp4Path,
+            sha256: 'd'.repeat(64),
+            bytes: 8,
+          },
+        ],
+        skipped: [],
+      },
+      newCustomerEvents: mp4Event,
+      ffmpegBin: null,
+    })
+    expect(fallbackAbsent[0]!.localPath).toBe(mp4Path)
+    expect(fallbackAbsent[0]!.transcoded).toBe(false)
+
+    process.env.MOCK_FFMPEG_FAIL = '1'
+    let warned = false
+    const fallbackFailed = await prepareVoiceAttachmentsForTurn({
+      sandboxDir,
+      syncResult: {
+        downloaded: [
+          {
+            fileId: 'fil_mp4_nocache',
+            area: 'inputs',
+            remotePath: 'voice/clip4.mp4',
+            localPath: mp4Path,
+            sha256: 'd'.repeat(64),
+            bytes: 8,
+          },
+        ],
+        skipped: [],
+      },
+      newCustomerEvents: mp4Event,
+      ffmpegBin: mockFfmpegBin,
+      onWarn: () => {
+        warned = true
+      },
+    })
+    delete process.env.MOCK_FFMPEG_FAIL
+    expect(warned).toBe(true)
+    expect(fallbackFailed[0]!.localPath).toBe(mp4Path)
+    expect(fallbackFailed[0]!.transcoded).toBe(false)
+  })
+
+  it('builds voice listening + Worker handoff prompts and switches Frontdesk behavior across consult-unpaid, consult-unlocked, and direct modes', () => {
+    const baseSync = {
+      projectId: 'prj_prompt_1',
+      sandboxDir: '/tmp/ar-work/prj_prompt_1',
+      projectMetadataPath: '/tmp/ar-work/prj_prompt_1/project.json',
+      vaultProfilePath: null,
+      vaultItemsPath: null,
+      downloaded: [],
+      skipped: [],
+      vaultItemsCount: 0,
+      lastEventSeq: 0,
+    }
+    const voiceAttachments = [
+      {
+        eventSeq: 2,
+        fileId: 'fil_v1',
+        filename: 'voice-msg.webm',
+        mimeType: 'audio/webm',
+        durationMs: 5400,
+        originalPath: '/tmp/ar-work/prj_prompt_1/inputs/voice/clip.webm',
+        localPath: '/tmp/ar-work/prj_prompt_1/working/voice/fil_v1.mp3',
+        transcoded: true,
+      },
+    ]
+    const studioStatus = {
+      state: 'idle' as const,
+      currentTaskType: null,
+      currentTaskSummary: null,
+      startedAt: null,
+      lastCompletedSummary: null,
+      lastCompletedAt: null,
+      lastStatus: null,
+      lastError: null,
+      workerTurnCount: 0,
+      queuedDispatch: false,
+      updatedAt: new Date().toISOString(),
+    }
+
+    const consultUnpaidPrompt = buildFrontdeskPrompt({
+      container: null,
+      project: {
+        id: 'prj_prompt_1',
+        containerId: 'bid-delivery-v1',
+        subject: 'gst_1',
+        title: 'Consultation',
+        status: 'open',
+        workflowMode: 'consult',
+        paymentStatus: 'unpaid',
+        uploadUnlocked: false,
+        studioStatus: null,
+        currentStageId: 'consult',
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: null,
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 2,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      sandboxDir: baseSync.sandboxDir,
+      syncResult: baseSync,
+      reason: 'customer_events',
+      newCustomerEvents: [],
+      conversationId: null,
+      priorHandledSeq: 0,
+      studioStatus,
+      workerRunningNow: false,
+      customInstructions: null,
+      voiceAttachments,
+    })
+
+    expect(consultUnpaidPrompt).toContain('## Voice Messages Attached (ACTION REQUIRED)')
+    expect(consultUnpaidPrompt).toContain('/tmp/ar-work/prj_prompt_1/working/voice/fil_v1.mp3')
+    expect(consultUnpaidPrompt).toContain('5400ms')
+    expect(consultUnpaidPrompt).toContain('read_file')
+    expect(consultUnpaidPrompt).toContain('Worker Voice Context Handoff')
+    expect(consultUnpaidPrompt).toContain('Consult-First Consultant Rules (Pre-Payment')
+    expect(consultUnpaidPrompt).toContain('确认下单并付款')
+    expect(consultUnpaidPrompt).toContain('DO NOT DISPATCH HEAVY WORK YET')
+
+    const consultUnlockedNoDocsPrompt = buildFrontdeskPrompt({
+      container: null,
+      project: {
+        id: 'prj_prompt_1',
+        containerId: 'bid-delivery-v1',
+        subject: 'gst_1',
+        title: 'Consultation',
+        status: 'in_progress',
+        workflowMode: 'consult',
+        paymentStatus: 'held',
+        uploadUnlocked: true,
+        studioStatus: null,
+        currentStageId: 'consult',
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: null,
+        leaseExpiresAt: null,
+        activeHoldId: 'hld_1',
+        lastEventSeq: 3,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      sandboxDir: baseSync.sandboxDir,
+      syncResult: {
+        ...baseSync,
+        skipped: [
+          {
+            fileId: 'fil_v1',
+            area: 'inputs',
+            remotePath: 'voice/clip.webm',
+            localPath: '/tmp/ar-work/prj_prompt_1/inputs/voice/clip.webm',
+            sha256: 'a'.repeat(64),
+            bytes: 100,
+          },
+        ],
+      },
+      reason: 'customer_events',
+      newCustomerEvents: [],
+      conversationId: 'conv_1',
+      priorHandledSeq: 2,
+      studioStatus,
+      workerRunningNow: false,
+      customInstructions: null,
+    })
+    expect(consultUnlockedNoDocsPrompt).toContain('Consult-First Post-Payment Rules (Upload Unlocked)')
+    expect(consultUnlockedNoDocsPrompt).toContain('WAIT FOR MATERIALS BEFORE DISPATCHING')
+    expect(hasNonVoiceInputFiles({ downloaded: [], skipped: consultUnlockedNoDocsPrompt ? [] : [] })).toBe(false)
+
+    const directPrompt = buildFrontdeskPrompt({
+      container: null,
+      project: {
+        id: 'prj_prompt_2',
+        containerId: 'bid-delivery-v1',
+        subject: 'loc_1',
+        title: 'Direct Returner',
+        status: 'open',
+        workflowMode: 'direct',
+        paymentStatus: 'unpaid',
+        uploadUnlocked: true,
+        studioStatus: null,
+        currentStageId: 'intake',
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: null,
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      sandboxDir: baseSync.sandboxDir,
+      syncResult: baseSync,
+      reason: 'new_project',
+      newCustomerEvents: [],
+      conversationId: null,
+      priorHandledSeq: 0,
+      studioStatus,
+      workerRunningNow: false,
+      customInstructions: null,
+    })
+    expect(directPrompt).toContain('DISPATCH HEAVY WORK TO STUDIO TEAM')
+    expect(directPrompt).not.toContain('Consult-First Consultant Rules')
+
+    const singleWatchPrompt = buildWatchPrompt({
+      container: null,
+      project: {
+        id: 'prj_prompt_1',
+        containerId: 'bid-delivery-v1',
+        subject: 'gst_1',
+        title: 'Single Lane Voice',
+        status: 'open',
+        workflowMode: 'direct',
+        paymentStatus: 'unpaid',
+        uploadUnlocked: true,
+        studioStatus: null,
+        currentStageId: null,
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: null,
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      sandboxDir: baseSync.sandboxDir,
+      syncResult: baseSync,
+      reason: 'customer_events',
+      newCustomerEvents: [],
+      conversationId: null,
+      priorHandledSeq: 0,
+      customInstructions: null,
+      voiceAttachments,
+    })
+    expect(singleWatchPrompt).toContain('## Voice Messages Attached (ACTION REQUIRED)')
+    expect(singleWatchPrompt).toContain('read_file')
+  })
+
+  it('suppresses safety-net auto-draft on approval_gate approve in consult mode when no non-voice documents exist', () => {
+    const approveEvents = [
+      {
+        seq: 5,
+        id: 'evt_5',
+        projectId: 'prj_c1',
+        actor: { role: 'customer' as const, id: 'gst_1' },
+        createdAt: new Date().toISOString(),
+        payload: {
+          kind: 'card_response' as const,
+          cardId: 'crd_consult_gate',
+          cardType: 'approval_gate' as const,
+          action: 'approve' as const,
+          creditHoldId: 'hld_consult_1',
+        },
+      },
+    ]
+
+    expect(
+      detectSafetyNetDispatch(approveEvents, {
+        project: { workflowMode: 'consult' },
+        hasNonVoiceInputs: false,
+      }),
+    ).toBeNull()
+
+    expect(
+      detectSafetyNetDispatch(approveEvents, {
+        project: { workflowMode: 'consult' },
+        hasNonVoiceInputs: true,
+      }),
+    )?.toMatchObject({ taskType: 'draft', source: 'safety_net' })
+
+    expect(
+      detectSafetyNetDispatch(approveEvents, {
+        project: { workflowMode: 'direct' },
+        hasNonVoiceInputs: false,
+      }),
+    )?.toMatchObject({ taskType: 'draft', source: 'safety_net' })
+  })
+
+  it('syncs worker studioStatus running -> idle to server, reconciles stale studioStatus in pollOnce, and propagates AR_WATCH_LANE in tools.ts', async () => {
+    const secretToken = 'ar_brg_m2_status_secret'
+    const server = new InMemoryContainerServer({ bridgeToken: secretToken })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-m2-status-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const workDir = path.join(tmpRoot, 'ar-work')
+
+    // 1. Test tools.ts `lane` propagation from AR_WATCH_LANE
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_m2', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Studio Status & Lane Project', workflowMode: 'direct' }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    const bridgeClient = new AgentBridgeClient({
+      baseUrl,
+      token: secretToken,
+      agentId: 'm2-agent-1',
+    })
+    const heartbeats = new HeartbeatManager(bridgeClient)
+    cleanups.push(async () => heartbeats.stopAll())
+    const tools = createBridgeTools({ client: bridgeClient, heartbeats, workDir })
+    const postTool = tools.find(t => t.name === 'container_post_message')!
+
+    process.env.AR_WATCH_LANE = 'frontdesk'
+    const fdMsg = (await postTool.execute({
+      projectId: project.id,
+      kind: 'text',
+      body: 'Frontdesk greeting',
+    })) as { event: { payload: { lane?: string } } }
+    expect(fdMsg.event.payload.lane).toBe('frontdesk')
+
+    process.env.AR_WATCH_LANE = 'worker'
+    const wkMsg = (await postTool.execute({
+      projectId: project.id,
+      kind: 'milestone',
+      stageId: 'draft',
+      label: 'Drafting',
+      status: 'in_progress',
+    })) as { event: { payload: { lane?: string } } }
+    expect(wkMsg.event.payload.lane).toBe('worker')
+
+    delete process.env.AR_WATCH_LANE
+
+    // 2. Test unlockUpload client helper
+    const consultRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_m2', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Consult Unlock Project', workflowMode: 'consult' }),
+    })
+    const { project: consultProj } = (await consultRes.json()) as {
+      project: { id: string; uploadUnlocked: boolean }
+    }
+    expect(consultProj.uploadUnlocked).toBe(false)
+    const unlocked = await bridgeClient.unlockUpload(consultProj.id, 'VIP exception')
+    expect(unlocked.project.uploadUnlocked).toBe(true)
+
+    // 3. Test Worker studioStatus sync (`running` during worker -> `idle` on completion)
+    let releaseWorker!: () => void
+    let resolveWorkerRunning!: () => void
+    const workerRunning = new Promise<void>(r => {
+      resolveWorkerRunning = r
+    })
+    const workerGate = new Promise<void>(r => {
+      releaseWorker = r
+    })
+
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'm2-agent-1',
+        workDir,
+        mode: 'dual',
+        smartStartupSeed: false,
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        if (req.lane === 'frontdesk' && req.project.id === project.id) {
+          await writeFile(
+            path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
+            JSON.stringify({
+              taskType: 'analyze',
+              summary: 'Analyze direct project',
+              requestedAt: new Date().toISOString(),
+            }),
+            'utf8',
+          )
+          return { exitCode: 0, conversationId: 'conv_fd_m2', durationMs: 5 }
+        }
+        if (req.lane === 'worker') {
+          resolveWorkerRunning()
+          await workerGate
+          return { exitCode: 0, conversationId: 'conv_wk_m2', durationMs: 20 }
+        }
+        return { exitCode: 0, conversationId: 'conv_other', durationMs: 5 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    await daemon.pollOnce({ waitForRuns: 'frontdesk' })
+    await workerRunning
+
+    // Server-side project.studioStatus must be 'running' while worker is active
+    const midList = await bridgeClient.listProjects()
+    const midProj = midList.projects.find(p => p.id === project.id)!
+    expect(midProj.studioStatus?.state).toBe('running')
+    expect(midProj.studioStatus?.taskType).toBe('analyze')
+
+    releaseWorker()
+    await daemon.waitForIdle()
+
+    // Server-side project.studioStatus must reconcile to 'idle' after worker finishes
+    const afterList = await bridgeClient.listProjects()
+    const afterProj = afterList.projects.find(p => p.id === project.id)!
+    expect(afterProj.studioStatus?.state).toBe('idle')
+    expect(afterProj.studioStatus?.summary).toContain('Analyze direct project')
+
+    // 4. Test stale `studioStatus: 'running'` reconciliation in pollOnce when no worker & no dispatch exist
+    await bridgeClient.updateStudioStatus(consultProj.id, {
+      state: 'running',
+      taskType: 'draft',
+      summary: 'Stale crashed task',
+      startedAt: new Date().toISOString(),
+    })
+    await daemon.pollOnce({ waitForRuns: true })
+
+    const reconciledList = await bridgeClient.listProjects()
+    const reconciledProj = reconciledList.projects.find(p => p.id === consultProj.id)!
+    expect(reconciledProj.studioStatus?.state).toBe('idle')
+    expect(reconciledProj.studioStatus?.taskType).toBeNull()
   })
 })

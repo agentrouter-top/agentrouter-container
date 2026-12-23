@@ -1,0 +1,898 @@
+// Warm mobile-first renderers for Interactive Cards (Website 2).
+// Covers all 5 protocol card types (analysis_report, clarification_form, approval_gate,
+// deliverable_bundle, vault_proposal) + graceful fallbacks.
+
+import { buildFileDownloadUrl } from './api.js'
+import {
+  computeNextRevisionInfo,
+  formatBytes,
+  formatCredits,
+  formatYuan,
+  formatYuanShort,
+  isProjectClosed,
+} from './state.js'
+
+const CARD_LABEL_ZH = {
+  'Accept Deliverables': '确认验收成稿',
+  'Request Changes': '提交修改意见',
+  'Save Selected to Vault': '写入企业资料库',
+  Skip: '暂不保存',
+  'Approve & Continue': '确认下单并付款',
+  'Request Revision': '调整方案',
+  Cancel: '暂不委托',
+  Submit: '提交信息',
+}
+
+function localizeLabel(label) {
+  if (typeof label !== 'string' || !label) return label
+  if (Object.prototype.hasOwnProperty.call(CARD_LABEL_ZH, label)) {
+    return CARD_LABEL_ZH[label]
+  }
+  return label
+}
+
+export function renderInteractiveCard({
+  cardId,
+  card,
+  isResponded,
+  project,
+  definition,
+  events,
+  credits,
+  onRespondCard,
+  onDevSimulatedCheckout,
+  onEpayPayForCard,
+  onOpenCredits,
+  onUploadFile,
+}) {
+  const box = document.createElement('div')
+  const sevClass = card.type === 'analysis_report' && card.severity ? ` severity-${card.severity}` : ''
+  box.className = `studio-card card-type-${card.type}${sevClass}`
+  box.dataset.cardId = cardId
+  box.dataset.cardType = card.type
+
+  const header = document.createElement('div')
+  header.className = 'studio-card-header'
+  const title = document.createElement('h3')
+  title.className = 'studio-card-title'
+  title.textContent = card.title || '服务卡片'
+  header.appendChild(title)
+
+  if (isResponded && card.type !== 'analysis_report') {
+    const doneNote = document.createElement('span')
+    doneNote.className = 'studio-card-done-pill'
+    doneNote.textContent = '已确认'
+    header.appendChild(doneNote)
+  }
+  box.appendChild(header)
+
+  if (card.summary || card.description) {
+    const p = document.createElement('p')
+    p.className = 'studio-card-summary'
+    p.textContent = card.summary || card.description
+    box.appendChild(p)
+  }
+
+  const locked = Boolean(isResponded || isProjectClosed(project))
+
+  if (card.type === 'analysis_report' || card.type === 'result_review') {
+    renderAnalysisReport(box, card)
+  } else if (card.type === 'clarification_form') {
+    renderClarificationForm(box, cardId, card, locked, { onRespondCard, onUploadFile, project })
+  } else if (card.type === 'approval_gate' || card.type === 'revision_quote') {
+    renderApprovalGate(box, cardId, card, locked, {
+      project,
+      credits,
+      onRespondCard,
+      onDevSimulatedCheckout,
+      onEpayPayForCard,
+      onOpenCredits,
+    })
+  } else if (card.type === 'deliverable_bundle') {
+    renderDeliverableBundle(box, cardId, card, locked, {
+      project,
+      definition,
+      events,
+      onRespondCard,
+      onOpenCredits,
+      onUploadFile,
+    })
+  } else if (card.type === 'vault_proposal') {
+    renderVaultProposal(box, cardId, card, locked, { onRespondCard })
+  } else {
+    const pre = document.createElement('pre')
+    pre.className = 'small muted'
+    pre.textContent = JSON.stringify(card, null, 2)
+    box.appendChild(pre)
+  }
+
+  return box
+}
+
+function renderAnalysisReport(box, card) {
+  if (card.metrics?.length) {
+    const grid = document.createElement('div')
+    grid.className = 'card-metrics-grid'
+    for (const m of card.metrics) {
+      const cell = document.createElement('div')
+      cell.className = 'card-metric-tile'
+      const lbl = document.createElement('div')
+      lbl.className = 'card-metric-label'
+      lbl.textContent = m.label
+      const val = document.createElement('div')
+      val.className = 'card-metric-value'
+      val.textContent = `${m.value}${m.unit ? ` ${m.unit}` : ''}`
+      cell.append(lbl, val)
+      grid.appendChild(cell)
+    }
+    box.appendChild(grid)
+  }
+
+  for (const sec of card.sections || []) {
+    const div = document.createElement('div')
+    div.className = 'studio-card-section'
+    const h = document.createElement('h4')
+    h.textContent = sec.heading
+    div.appendChild(h)
+
+    if (sec.body) {
+      const p = document.createElement('p')
+      p.textContent = sec.body
+      div.appendChild(p)
+    }
+    if (sec.bullets?.length) {
+      const ul = document.createElement('ul')
+      ul.className = 'studio-list'
+      for (const b of sec.bullets) {
+        const li = document.createElement('li')
+        li.textContent = b
+        ul.appendChild(li)
+      }
+      div.appendChild(ul)
+    }
+    if (sec.items?.length) {
+      const list = document.createElement('div')
+      list.className = 'kv-card-list'
+      for (const item of sec.items) {
+        const row = document.createElement('div')
+        row.className = `kv-card-item status-${item.status || 'neutral'}`
+        const top = document.createElement('div')
+        top.className = 'kv-card-top'
+        const k = document.createElement('span')
+        k.className = 'kv-card-key'
+        k.textContent = item.key
+        const v = document.createElement('span')
+        v.className = 'kv-card-val'
+        v.textContent = item.value
+        top.append(k, v)
+        row.appendChild(top)
+        if (item.note) {
+          const note = document.createElement('div')
+          note.className = 'kv-card-note'
+          note.textContent = item.note
+          row.appendChild(note)
+        }
+        list.appendChild(row)
+      }
+      div.appendChild(list)
+    }
+    box.appendChild(div)
+  }
+
+  if (card.risks?.length) {
+    const div = document.createElement('div')
+    div.className = 'studio-card-section'
+    const h = document.createElement('h4')
+    h.textContent = '重点注意事项'
+    div.appendChild(h)
+    const list = document.createElement('div')
+    list.className = 'risk-card-list'
+    for (const r of card.risks) {
+      const item = document.createElement('div')
+      item.className = `risk-card risk-${r.level}`
+      const t = document.createElement('div')
+      t.className = 'risk-card-title'
+      t.textContent = r.title
+      const d = document.createElement('div')
+      d.className = 'risk-card-detail'
+      d.textContent = `${r.detail}${r.mitigation ? `（建议：${r.mitigation}）` : ''}`
+      item.append(t, d)
+      list.appendChild(item)
+    }
+    div.appendChild(list)
+    box.appendChild(div)
+  }
+
+  if (card.nextStepHint) {
+    const hint = document.createElement('p')
+    hint.className = 'muted small'
+    hint.style.marginTop = '10px'
+    hint.textContent = card.nextStepHint
+    box.appendChild(hint)
+  }
+}
+
+function renderClarificationForm(box, cardId, card, locked, { onRespondCard, onUploadFile, project }) {
+  const form = document.createElement('form')
+  form.className = 'stack-sm'
+
+  for (const field of card.fields || []) {
+    const wrap = document.createElement('label')
+    wrap.className = 'field'
+    const span = document.createElement('span')
+    span.textContent = field.label + (field.required ? ' *' : '')
+    wrap.appendChild(span)
+
+    let input
+    if (field.type === 'textarea') {
+      input = document.createElement('textarea')
+      input.rows = 3
+    } else if (field.type === 'select' || field.type === 'multiselect') {
+      input = document.createElement('select')
+      if (field.type === 'multiselect') input.multiple = true
+      if (field.type === 'select') {
+        const opt = document.createElement('option')
+        opt.value = ''
+        opt.textContent = '请选择'
+        input.appendChild(opt)
+      }
+      for (const o of field.options || []) {
+        const opt = document.createElement('option')
+        opt.value = o.value
+        opt.textContent = o.label
+        input.appendChild(opt)
+      }
+    } else if (field.type === 'boolean') {
+      input = document.createElement('input')
+      input.type = 'checkbox'
+    } else if (field.type === 'file') {
+      input = document.createElement('input')
+      input.type = 'file'
+      input.multiple = true
+    } else {
+      input = document.createElement('input')
+      input.type = field.type === 'number' ? 'number' : field.type === 'date' ? 'date' : 'text'
+    }
+
+    input.dataset.cardFieldId = field.id
+    input.dataset.cardFieldType = field.type
+    if (field.placeholder && 'placeholder' in input) input.placeholder = field.placeholder
+    if (field.required && field.type !== 'boolean') input.required = true
+    if (locked) input.disabled = true
+
+    wrap.appendChild(input)
+    if (field.helpText) {
+      const h = document.createElement('span')
+      h.className = 'muted small'
+      h.textContent = field.helpText
+      wrap.appendChild(h)
+    }
+    form.appendChild(wrap)
+  }
+
+  const errEl = document.createElement('p')
+  errEl.className = 'error-text hidden'
+
+  if (!locked) {
+    const btn = document.createElement('button')
+    btn.type = 'submit'
+    btn.className = 'btn btn-primary btn-touch full-width'
+    btn.textContent = localizeLabel(card.submitLabel) || '提交补充信息'
+    form.append(btn, errEl)
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault()
+      btn.disabled = true
+      errEl.classList.add('hidden')
+      try {
+        const values = {}
+        const attachmentFileIds = []
+        for (const input of form.querySelectorAll('[data-card-field-id]')) {
+          const id = input.dataset.cardFieldId
+          const type = input.dataset.cardFieldType
+          if (type === 'file') {
+            const picked = Array.from(input.files || [])
+            const uploadedIds = []
+            for (const f of picked) {
+              const up = await onUploadFile(project.id, f, `clarification/${id}`)
+              uploadedIds.push(up.file.id)
+              attachmentFileIds.push(up.file.id)
+            }
+            values[id] = uploadedIds
+          } else if (type === 'boolean') {
+            values[id] = input.checked
+          } else if (type === 'multiselect') {
+            values[id] = Array.from(input.selectedOptions).map((o) => o.value)
+          } else if (type === 'number') {
+            values[id] = input.value === '' ? null : Number(input.value)
+          } else {
+            values[id] = input.value
+          }
+        }
+        await onRespondCard(cardId, {
+          action: 'submit',
+          values,
+          attachmentFileIds: attachmentFileIds.length > 0 ? attachmentFileIds : undefined,
+        })
+      } catch (err) {
+        errEl.textContent = err.message
+        errEl.classList.remove('hidden')
+        btn.disabled = false
+      }
+    })
+  }
+
+  box.appendChild(form)
+}
+
+function renderApprovalGate(
+  box,
+  cardId,
+  card,
+  locked,
+  { project, credits, onRespondCard, onDevSimulatedCheckout, onEpayPayForCard, onOpenCredits },
+) {
+  if (card.scopeItems?.length) {
+    const scopeList = document.createElement('ul')
+    scopeList.className = 'scope-check-list'
+    for (const item of card.scopeItems) {
+      const li = document.createElement('li')
+      li.className = item.included === false ? 'is-excluded' : 'is-included'
+      const mark = document.createElement('span')
+      mark.className = 'scope-mark'
+      mark.textContent = item.included === false ? '—' : '✓'
+      const text = document.createElement('span')
+      text.textContent = `${item.label}${item.detail ? `：${item.detail}` : ''}`
+      li.append(mark, text)
+      scopeList.appendChild(li)
+    }
+    box.appendChild(scopeList)
+  }
+
+  const quoteCredits = Number(card.quote?.credits || 0)
+  const cpy = card.quote?.creditsPerYuan || 100
+
+  if (card.quote) {
+    const qBox = document.createElement('div')
+    qBox.className = 'studio-quote-box'
+
+    const topRow = document.createElement('div')
+    topRow.className = 'studio-quote-top'
+    const lbl = document.createElement('span')
+    lbl.className = 'studio-quote-label'
+    lbl.textContent = '服务报价'
+    const price = document.createElement('span')
+    price.className = 'studio-quote-price'
+    price.textContent = formatYuan(quoteCredits, cpy)
+    topRow.append(lbl, price)
+    qBox.appendChild(topRow)
+
+    const subCredits = document.createElement('div')
+    subCredits.className = 'studio-quote-sub'
+    subCredits.textContent = '托管担保 · 确认验收后结算，取消自动退回'
+    qBox.appendChild(subCredits)
+
+    if (card.quote.breakdown?.length) {
+      const ul = document.createElement('ul')
+      ul.className = 'studio-quote-breakdown'
+      for (const b of card.quote.breakdown) {
+        const li = document.createElement('li')
+        li.textContent = `${b.label}：${formatYuanShort(b.credits, cpy)}${b.note ? `（${b.note}）` : ''}`
+        ul.appendChild(li)
+      }
+      qBox.appendChild(ul)
+    }
+    if (card.quote.note) {
+      const note = document.createElement('div')
+      note.className = 'muted small'
+      note.style.marginTop = '6px'
+      note.textContent = card.quote.note
+      qBox.appendChild(note)
+    }
+    box.appendChild(qBox)
+  }
+
+  if (locked) return
+
+  const balance = Number(credits?.account?.balanceCredits || 0)
+  const needsPayment = quoteCredits > 0 && balance < quoteCredits
+  const topupCfg = credits?.topupConfig || {}
+  const allowDevSim = Boolean(topupCfg.allowDevSimulatedPayment)
+  const epayEnabled = Boolean(topupCfg.epayEnabled)
+
+  const commentInput = document.createElement('input')
+  commentInput.type = 'text'
+  commentInput.className = 'card-comment-input'
+  commentInput.placeholder = '可选：补充要求或备注给顾问…'
+
+  const actions = document.createElement('div')
+  actions.className = 'card-actions-row'
+  const errEl = document.createElement('p')
+  errEl.className = 'error-text hidden'
+
+  const primaryBtn = document.createElement('button')
+  primaryBtn.type = 'button'
+  primaryBtn.className = 'btn btn-primary btn-touch'
+  primaryBtn.textContent = needsPayment
+    ? `确认下单并付款 ${formatYuanShort(quoteCredits, cpy)}`
+    : localizeLabel(card.approveLabel) || '确认方案并开始'
+
+  // Inline payment drawer for Path (b) Dev Simulated or Path (c) Epay
+  const paySheet = document.createElement('div')
+  paySheet.className = 'checkout-sheet hidden'
+
+  if (needsPayment && (allowDevSim || epayEnabled)) {
+    const sheetTitle = document.createElement('div')
+    sheetTitle.className = 'checkout-sheet-title'
+    sheetTitle.textContent = '确认订单与付款'
+
+    const sheetMeta = document.createElement('div')
+    sheetMeta.className = 'checkout-sheet-meta'
+    sheetMeta.textContent = `应付金额 ${formatYuan(quoteCredits, cpy)}（当前余额 ${formatYuan(balance, cpy)}）`
+
+    const methodRow = document.createElement('div')
+    methodRow.className = 'checkout-methods'
+
+    let selectedMethod = 'wxpay'
+    const methods = [
+      { id: 'wxpay', label: '微信支付' },
+      { id: 'alipay', label: '支付宝' },
+    ]
+    const methodBtns = []
+    for (const m of methods) {
+      const mb = document.createElement('button')
+      mb.type = 'button'
+      mb.className = `method-pill${m.id === selectedMethod ? ' active' : ''}`
+      mb.textContent = m.label
+      mb.addEventListener('click', () => {
+        selectedMethod = m.id
+        for (const other of methodBtns) {
+          other.classList.toggle('active', other === mb)
+        }
+      })
+      methodBtns.push(mb)
+      methodRow.appendChild(mb)
+    }
+
+    const confirmPayBtn = document.createElement('button')
+    confirmPayBtn.type = 'button'
+    confirmPayBtn.className = 'btn btn-primary btn-touch full-width'
+    confirmPayBtn.textContent = allowDevSim
+      ? `确认付款 ${formatYuan(quoteCredits, cpy)}（Dev 模拟支付）`
+      : `前往支付 ${formatYuan(quoteCredits, cpy)}`
+
+    confirmPayBtn.addEventListener('click', async () => {
+      confirmPayBtn.disabled = true
+      primaryBtn.disabled = true
+      errEl.classList.add('hidden')
+      try {
+        if (allowDevSim) {
+          await onDevSimulatedCheckout({
+            projectId: project.id,
+            cardId,
+            paymentMethod: selectedMethod,
+          })
+        } else if (epayEnabled) {
+          const shortfallCredits = Math.max(100, quoteCredits - balance)
+          const amountYuan = Math.ceil(shortfallCredits / cpy)
+          await onEpayPayForCard({
+            projectId: project.id,
+            cardId,
+            amountYuan,
+            paymentType: selectedMethod,
+          })
+        }
+      } catch (err) {
+        errEl.textContent = err.message
+        errEl.classList.remove('hidden')
+        confirmPayBtn.disabled = false
+        primaryBtn.disabled = false
+      }
+    })
+
+    paySheet.append(sheetTitle, sheetMeta, methodRow, confirmPayBtn)
+  }
+
+  const setButtonsDisabled = (disabled) => {
+    for (const b of actions.querySelectorAll('button')) b.disabled = disabled
+  }
+
+  primaryBtn.addEventListener('click', async () => {
+    errEl.classList.add('hidden')
+    if (needsPayment && (allowDevSim || epayEnabled)) {
+      paySheet.classList.toggle('hidden')
+      return
+    }
+
+    setButtonsDisabled(true)
+    try {
+      await onRespondCard(cardId, {
+        action: 'approve',
+        comment: commentInput.value.trim() || undefined,
+      })
+    } catch (err) {
+      if (err.status === 402) {
+        errEl.textContent = ''
+        errEl.append(document.createTextNode(`余额不足（当前 ${formatYuan(balance, cpy)}），`))
+        const link = document.createElement('button')
+        link.type = 'button'
+        link.className = 'link-btn'
+        link.textContent = '查看充值方式'
+        link.addEventListener('click', () => onOpenCredits?.())
+        errEl.appendChild(link)
+      } else {
+        errEl.textContent = err.message
+      }
+      errEl.classList.remove('hidden')
+      setButtonsDisabled(false)
+    }
+  })
+
+  const reviseBtn = document.createElement('button')
+  reviseBtn.type = 'button'
+  reviseBtn.className = 'btn btn-secondary btn-touch'
+  reviseBtn.textContent = localizeLabel(card.reviseLabel) || '调整方案'
+  reviseBtn.addEventListener('click', async () => {
+    setButtonsDisabled(true)
+    errEl.classList.add('hidden')
+    try {
+      await onRespondCard(cardId, {
+        action: 'request_revision',
+        comment: commentInput.value.trim() || undefined,
+      })
+    } catch (err) {
+      errEl.textContent = err.message
+      errEl.classList.remove('hidden')
+      setButtonsDisabled(false)
+    }
+  })
+
+  const rejectBtn = document.createElement('button')
+  rejectBtn.type = 'button'
+  rejectBtn.className = 'btn btn-ghost btn-touch'
+  rejectBtn.textContent = localizeLabel(card.rejectLabel) || '暂不委托'
+  rejectBtn.addEventListener('click', async () => {
+    setButtonsDisabled(true)
+    errEl.classList.add('hidden')
+    try {
+      await onRespondCard(cardId, {
+        action: 'reject',
+        comment: commentInput.value.trim() || undefined,
+      })
+    } catch (err) {
+      errEl.textContent = err.message
+      errEl.classList.remove('hidden')
+      setButtonsDisabled(false)
+    }
+  })
+
+  actions.append(primaryBtn, reviseBtn, rejectBtn)
+  box.append(commentInput, actions, paySheet, errEl)
+}
+
+function renderDeliverableBundle(
+  box,
+  cardId,
+  card,
+  locked,
+  { project, definition, events, onRespondCard, onOpenCredits, onUploadFile },
+) {
+  const revInfo = computeNextRevisionInfo(card, definition, events)
+
+  const summaryBar = document.createElement('div')
+  summaryBar.className = 'deliverable-summary-strip'
+
+  const ver = document.createElement('span')
+  ver.className = 'deliverable-version'
+  ver.textContent = `版本 ${card.version}`
+  summaryBar.appendChild(ver)
+
+  const revHint = document.createElement('span')
+  revHint.className = 'muted small'
+  revHint.textContent =
+    revInfo.remainingFree > 0
+      ? `含免费修改剩余 ${revInfo.remainingFree} 次`
+      : `下轮修改费 ${formatYuanShort(revInfo.nextFeeCredits, revInfo.creditsPerYuan)}`
+  summaryBar.appendChild(revHint)
+  box.appendChild(summaryBar)
+
+  // Tactile mobile-first file cards (NO cold OA SHA-256 table wall)
+  if (card.files?.length) {
+    const fileCards = document.createElement('div')
+    fileCards.className = 'deliverable-file-cards'
+    for (const f of card.files) {
+      const cardEl = document.createElement('div')
+      cardEl.className = 'deliverable-file-card'
+
+      const info = document.createElement('div')
+      info.className = 'deliverable-file-info'
+      const name = document.createElement('div')
+      name.className = 'deliverable-file-name'
+      name.textContent = f.filename
+      const sub = document.createElement('div')
+      sub.className = 'deliverable-file-sub'
+      sub.textContent = [f.role || f.description, formatBytes(f.bytes)].filter(Boolean).join(' · ')
+      info.append(name, sub)
+
+      const dl = document.createElement('a')
+      dl.className = 'btn btn-secondary btn-touch deliverable-dl-btn'
+      dl.href = buildFileDownloadUrl(project.id, f.fileId)
+      dl.target = '_blank'
+      dl.rel = 'noopener'
+      dl.textContent = '下载查看'
+
+      cardEl.append(info, dl)
+      fileCards.appendChild(cardEl)
+    }
+    box.appendChild(fileCards)
+  }
+
+  // Collapsible audit & matrix details
+  if ((card.files?.some((f) => f.sha256)) || card.matrix?.columns?.length) {
+    const details = document.createElement('details')
+    details.className = 'deliverable-details'
+    const summary = document.createElement('summary')
+    summary.textContent = card.matrix?.title
+      ? `查看「${card.matrix.title}」与文件校验详情`
+      : '查看文件校验详情 (SHA-256)'
+    details.appendChild(summary)
+
+    if (card.matrix?.columns?.length) {
+      const list = document.createElement('div')
+      list.className = 'kv-card-list'
+      for (const r of card.matrix.rows || []) {
+        const rowEl = document.createElement('div')
+        rowEl.className = 'kv-card-item'
+        for (const col of card.matrix.columns) {
+          const line = document.createElement('div')
+          line.className = 'small'
+          const val = r[col.key]
+          line.textContent = `${col.label}：${val === null || val === undefined ? '-' : String(val)}`
+          rowEl.appendChild(line)
+        }
+        list.appendChild(rowEl)
+      }
+      details.appendChild(list)
+    }
+
+    for (const f of card.files || []) {
+      if (!f.sha256) continue
+      const p = document.createElement('div')
+      p.className = 'mono small muted'
+      p.style.marginTop = '6px'
+      p.style.wordBreak = 'break-all'
+      p.textContent = `${f.filename}: ${f.sha256}`
+      details.appendChild(p)
+    }
+    box.appendChild(details)
+  }
+
+  if (locked) return
+
+  const actions = document.createElement('div')
+  actions.className = 'card-actions-row'
+  const errEl = document.createElement('p')
+  errEl.className = 'error-text hidden'
+
+  const acceptBtn = document.createElement('button')
+  acceptBtn.type = 'button'
+  acceptBtn.className = 'btn btn-primary btn-touch'
+  acceptBtn.textContent = localizeLabel(card.acceptLabel) || '确认验收成稿'
+
+  const reviseToggleBtn = document.createElement('button')
+  reviseToggleBtn.type = 'button'
+  reviseToggleBtn.className = 'btn btn-secondary btn-touch'
+  reviseToggleBtn.textContent = localizeLabel(card.requestChangesLabel) || '提出修改意见'
+
+  const revPanel = document.createElement('form')
+  revPanel.className = 'revision-panel stack-sm hidden'
+
+  const feePreview = document.createElement('div')
+  feePreview.className = 'revision-fee-preview'
+  feePreview.textContent =
+    revInfo.nextFeeCredits === 0
+      ? `本次在免费修改额度内（当前剩余 ${revInfo.remainingFree} 次）`
+      : `本次修改费用：${formatCredits(revInfo.nextFeeCredits, revInfo.creditsPerYuan)}`
+  revPanel.appendChild(feePreview)
+
+  const commentField = document.createElement('label')
+  commentField.className = 'field'
+  const commentLbl = document.createElement('span')
+  commentLbl.textContent = '需要修改的内容 *'
+  const commentArea = document.createElement('textarea')
+  commentArea.rows = 3
+  commentArea.required = true
+  commentArea.placeholder = '请直接告诉我们需要调整哪些部分…'
+  commentField.append(commentLbl, commentArea)
+
+  const fileField = document.createElement('label')
+  fileField.className = 'field'
+  const fileLbl = document.createElement('span')
+  fileLbl.textContent = '补充参考附件（可选）'
+  const fileInput = document.createElement('input')
+  fileInput.type = 'file'
+  fileInput.multiple = true
+  fileField.append(fileLbl, fileInput)
+
+  const revErr = document.createElement('p')
+  revErr.className = 'error-text hidden'
+
+  const revActions = document.createElement('div')
+  revActions.className = 'card-actions-row'
+  const submitRevBtn = document.createElement('button')
+  submitRevBtn.type = 'submit'
+  submitRevBtn.className = 'btn btn-primary btn-touch'
+  submitRevBtn.textContent =
+    revInfo.nextFeeCredits === 0
+      ? '提交免费修改'
+      : `确认提交（${formatYuanShort(revInfo.nextFeeCredits, revInfo.creditsPerYuan)}）`
+
+  const cancelRevBtn = document.createElement('button')
+  cancelRevBtn.type = 'button'
+  cancelRevBtn.className = 'btn btn-ghost btn-touch'
+  cancelRevBtn.textContent = '取消'
+  revActions.append(submitRevBtn, cancelRevBtn)
+
+  revPanel.append(commentField, fileField, revActions, revErr)
+
+  acceptBtn.addEventListener('click', async () => {
+    acceptBtn.disabled = true
+    reviseToggleBtn.disabled = true
+    errEl.classList.add('hidden')
+    try {
+      await onRespondCard(cardId, { action: 'accept' })
+    } catch (err) {
+      errEl.textContent = err.message
+      errEl.classList.remove('hidden')
+      acceptBtn.disabled = false
+      reviseToggleBtn.disabled = false
+    }
+  })
+
+  reviseToggleBtn.addEventListener('click', () => {
+    revPanel.classList.toggle('hidden')
+    if (!revPanel.classList.contains('hidden')) {
+      commentArea.focus()
+    }
+  })
+
+  cancelRevBtn.addEventListener('click', () => {
+    revPanel.classList.add('hidden')
+    revErr.classList.add('hidden')
+  })
+
+  revPanel.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const comment = commentArea.value.trim()
+    if (!comment) {
+      revErr.textContent = '请先填写具体修改意见。'
+      revErr.classList.remove('hidden')
+      return
+    }
+    submitRevBtn.disabled = true
+    acceptBtn.disabled = true
+    revErr.classList.add('hidden')
+    try {
+      const attachmentFileIds = []
+      const picked = Array.from(fileInput.files || [])
+      for (const f of picked) {
+        const up = await onUploadFile(project.id, f, `revision/${card.version}`)
+        attachmentFileIds.push(up.file.id)
+      }
+      await onRespondCard(cardId, {
+        action: 'request_changes',
+        comment,
+        attachmentFileIds: attachmentFileIds.length > 0 ? attachmentFileIds : undefined,
+        expectedCredits: revInfo.nextFeeCredits,
+      })
+    } catch (err) {
+      if (err.status === 402) {
+        revErr.textContent = ''
+        revErr.append(document.createTextNode('余额不足，'))
+        const link = document.createElement('button')
+        link.type = 'button'
+        link.className = 'link-btn'
+        link.textContent = '前往充值'
+        link.addEventListener('click', () => onOpenCredits?.())
+        revErr.appendChild(link)
+      } else {
+        revErr.textContent = err.message
+      }
+      revErr.classList.remove('hidden')
+      submitRevBtn.disabled = false
+      acceptBtn.disabled = false
+    }
+  })
+
+  actions.append(acceptBtn, reviseToggleBtn)
+  box.append(actions, errEl, revPanel)
+}
+
+function renderVaultProposal(box, cardId, card, locked, { onRespondCard }) {
+  const list = document.createElement('div')
+  list.className = 'stack-sm'
+
+  const checkboxes = []
+  for (const item of card.items || []) {
+    const row = document.createElement('label')
+    row.className = 'checkbox-card-row'
+
+    const cb = document.createElement('input')
+    cb.type = 'checkbox'
+    cb.checked = true
+    cb.value = item.proposalItemId
+    if (locked) cb.disabled = true
+    checkboxes.push(cb)
+
+    const body = document.createElement('div')
+    body.className = 'checkbox-card-body'
+    const title = document.createElement('div')
+    title.className = 'checkbox-card-title'
+    title.textContent = item.title
+    body.appendChild(title)
+
+    if (item.summary) {
+      const s = document.createElement('div')
+      s.className = 'muted small'
+      s.textContent = item.summary
+      body.appendChild(s)
+    }
+
+    row.append(cb, body)
+    list.appendChild(row)
+  }
+  box.appendChild(list)
+
+  if (locked) return
+
+  const actions = document.createElement('div')
+  actions.className = 'card-actions-row'
+  const errEl = document.createElement('p')
+  errEl.className = 'error-text hidden'
+
+  const commitBtn = document.createElement('button')
+  commitBtn.type = 'button'
+  commitBtn.className = 'btn btn-primary btn-touch'
+  commitBtn.textContent = localizeLabel(card.approveAllLabel) || '存入企业资料库'
+
+  const dismissBtn = document.createElement('button')
+  dismissBtn.type = 'button'
+  dismissBtn.className = 'btn btn-secondary btn-touch'
+  dismissBtn.textContent = localizeLabel(card.dismissLabel) || '暂不保存'
+
+  commitBtn.addEventListener('click', async () => {
+    const selected = checkboxes.filter((c) => c.checked).map((c) => c.value)
+    if (selected.length === 0) {
+      errEl.textContent = '请至少勾选一项，或点击“暂不保存”。'
+      errEl.classList.remove('hidden')
+      return
+    }
+    commitBtn.disabled = true
+    dismissBtn.disabled = true
+    errEl.classList.add('hidden')
+    try {
+      await onRespondCard(cardId, { action: 'commit_vault', approvedItemIds: selected })
+    } catch (err) {
+      errEl.textContent = err.message
+      errEl.classList.remove('hidden')
+      commitBtn.disabled = false
+      dismissBtn.disabled = false
+    }
+  })
+
+  dismissBtn.addEventListener('click', async () => {
+    commitBtn.disabled = true
+    dismissBtn.disabled = true
+    try {
+      await onRespondCard(cardId, { action: 'dismiss' })
+    } catch (err) {
+      errEl.textContent = err.message
+      errEl.classList.remove('hidden')
+      commitBtn.disabled = false
+      dismissBtn.disabled = false
+    }
+  })
+
+  actions.append(commitBtn, dismissBtn)
+  box.append(actions, errEl)
+}

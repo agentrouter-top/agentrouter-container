@@ -3,12 +3,18 @@
 // architecture with real-time outbound SSE subscriptions (< 1s customer detection), persistent warm `agy`
 // stream-json frontdesk sessions, atomic studio dispatch/notes/status coordination, and zero idle AI token cost.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { ContainerDefinition, Project, ProjectEvent } from '@agentrouter-top/container-protocol'
 import { AgentBridgeClient, BridgeHttpError } from './client.ts'
 import { HeartbeatManager } from './heartbeat.ts'
-import { getProjectSandboxDir, syncProjectSandbox, type SyncSandboxResult } from './sandbox.ts'
+import { resolveSafeSandboxPath, sanitizeSegment } from './path-safety.ts'
+import {
+  getProjectSandboxDir,
+  syncProjectSandbox,
+  type SyncSandboxResult,
+  type SyncStateFileEntry,
+} from './sandbox.ts'
 
 export type WatchRunnerKind = 'agy' | 'claude' | 'codex' | 'custom'
 export type WatchMode = 'dual' | 'single'
@@ -190,6 +196,78 @@ const MAX_RETRY_BACKOFF_MS = 300_000
 const MAX_SSE_RECONNECT_MS = 30_000
 const DEFAULT_FRONTDESK_TIMEOUT_MS = 180_000
 const DEFAULT_FRONTDESK_WARM_TTL_MS = 900_000
+const FFMPEG_PROBE_TIMEOUT_MS = 3_000
+const FFMPEG_TRANSCODE_TIMEOUT_MS = 15_000
+
+const READ_FILE_AUDIO_EXTENSIONS = new Set([
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.opus',
+  '.flac',
+])
+const TRANSCODE_AUDIO_EXTENSIONS = new Set(['.webm', '.mp4'])
+
+export interface VoiceAttachmentPromptItem {
+  eventSeq: number
+  fileId: string
+  filename: string
+  mimeType: string
+  durationMs?: number
+  originalPath: string
+  localPath: string
+  transcoded: boolean
+}
+
+function extFromAudioMime(mimeType: string): string {
+  const base = mimeType.split(';')[0]?.trim().toLowerCase() ?? ''
+  switch (base) {
+    case 'audio/mpeg':
+    case 'audio/mp3':
+      return '.mp3'
+    case 'audio/wav':
+    case 'audio/wave':
+    case 'audio/x-wav':
+      return '.wav'
+    case 'audio/mp4':
+    case 'audio/m4a':
+    case 'audio/x-m4a':
+      return '.m4a'
+    case 'audio/aac':
+      return '.aac'
+    case 'audio/ogg':
+      return '.ogg'
+    case 'audio/opus':
+      return '.opus'
+    case 'audio/flac':
+      return '.flac'
+    case 'audio/webm':
+      return '.webm'
+    default:
+      return ''
+  }
+}
+
+function isVoiceEventAttachment(att: { kind?: string; mimeType: string }): boolean {
+  return att.kind === 'voice' || att.mimeType.toLowerCase().startsWith('audio/')
+}
+
+export function hasNonVoiceInputFiles(
+  syncResult: Pick<SyncSandboxResult, 'downloaded' | 'skipped'>,
+): boolean {
+  const allFiles = [...syncResult.downloaded, ...syncResult.skipped]
+  for (const f of allFiles) {
+    if (f.area !== 'inputs') continue
+    const normalizedRemote = f.remotePath.replace(/\\/g, '/').toLowerCase()
+    if (normalizedRemote.startsWith('voice/') || normalizedRemote.includes('/voice/')) continue
+    const ext = path.extname(normalizedRemote)
+    if (READ_FILE_AUDIO_EXTENSIONS.has(ext) || TRANSCODE_AUDIO_EXTENSIONS.has(ext)) continue
+    return true
+  }
+  return false
+}
 
 export function isWatchRunnerKind(value: string): value is WatchRunnerKind {
   return value === 'agy' || value === 'claude' || value === 'codex' || value === 'custom'
@@ -1127,13 +1205,321 @@ export async function claimStudioDispatchAtomic(
   }
 }
 
+async function probeFfmpegCandidate(candidate: string): Promise<boolean> {
+  const hasSeparator = candidate.includes('/') || candidate.includes('\\')
+  if (hasSeparator) {
+    try {
+      const info = await stat(candidate)
+      if (!info.isFile()) return false
+    } catch {
+      return false
+    }
+  }
+  return new Promise<boolean>((resolve) => {
+    const child = spawn(candidate, ['-version'], {
+      shell: shouldUseShellForBinary(candidate),
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+      resolve(false)
+    }, FFMPEG_PROBE_TIMEOUT_MS)
+    timer.unref()
+    child.once('error', () => {
+      clearTimeout(timer)
+      resolve(false)
+    })
+    child.once('close', (code) => {
+      clearTimeout(timer)
+      resolve(code === 0)
+    })
+  })
+}
+
+export async function resolveFfmpegBinary(
+  env: Record<string, string | undefined> = process.env,
+): Promise<string | null> {
+  const candidates: string[] = []
+  const customBin = env.AR_WATCH_FFMPEG_BIN?.trim()
+  if (customBin) {
+    candidates.push(customBin)
+  }
+  candidates.push('ffmpeg')
+  if (process.platform === 'win32') {
+    candidates.push('F:\\FFMpeg\\ffmpeg.exe')
+  }
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    if (!candidate || seen.has(candidate)) continue
+    seen.add(candidate)
+    if (await probeFfmpegCandidate(candidate)) {
+      return candidate
+    }
+  }
+  return null
+}
+
+async function runFfmpegTranscodeToMp3(
+  ffmpegBin: string,
+  inputPath: string,
+  outputPath: string,
+): Promise<boolean> {
+  const tmpPath = `${outputPath}.tmp.${process.pid}.${Date.now()}.mp3`
+  const exitCode = await new Promise<number | null>((resolve) => {
+    const child = spawn(
+      ffmpegBin,
+      ['-y', '-i', inputPath, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', tmpPath],
+      {
+        shell: shouldUseShellForBinary(ffmpegBin),
+        stdio: 'ignore',
+        windowsHide: true,
+      },
+    )
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+      resolve(null)
+    }, FFMPEG_TRANSCODE_TIMEOUT_MS)
+    timer.unref()
+    child.once('error', () => {
+      clearTimeout(timer)
+      resolve(null)
+    })
+    child.once('close', (code) => {
+      clearTimeout(timer)
+      resolve(code)
+    })
+  })
+
+  if (exitCode !== 0) {
+    await rm(tmpPath, { force: true }).catch(() => {})
+    return false
+  }
+  try {
+    const info = await stat(tmpPath)
+    if (!info.isFile() || info.size <= 0) {
+      await rm(tmpPath, { force: true }).catch(() => {})
+      return false
+    }
+    await rename(tmpPath, outputPath)
+    return true
+  } catch {
+    await rm(tmpPath, { force: true }).catch(() => {})
+    return false
+  }
+}
+
+async function fileExistsNonEmpty(filePath: string): Promise<boolean> {
+  try {
+    const info = await stat(filePath)
+    return info.isFile() && info.size > 0
+  } catch {
+    return false
+  }
+}
+
+export async function prepareVoiceAttachmentsForTurn(input: {
+  sandboxDir: string
+  syncResult: Pick<SyncSandboxResult, 'downloaded' | 'skipped'>
+  newCustomerEvents: readonly ProjectEvent[]
+  ffmpegBin?: string | null
+  env?: Record<string, string | undefined>
+  onWarn?: (event: string, fields: Record<string, string | number | boolean | null | undefined>) => void
+}): Promise<VoiceAttachmentPromptItem[]> {
+  const byFileId = new Map<string, SyncStateFileEntry>()
+  for (const entry of [...input.syncResult.downloaded, ...input.syncResult.skipped]) {
+    byFileId.set(entry.fileId, entry)
+  }
+
+  let syncStateFilesCache: Record<string, SyncStateFileEntry> | null = null
+  const getSyncStateFiles = async (): Promise<Record<string, SyncStateFileEntry>> => {
+    if (syncStateFilesCache) return syncStateFilesCache
+    try {
+      const raw = await readFile(path.join(input.sandboxDir, '.ar-sync-state.json'), 'utf8')
+      const parsed = JSON.parse(raw) as { files?: Record<string, SyncStateFileEntry> }
+      syncStateFilesCache = parsed.files && typeof parsed.files === 'object' ? parsed.files : {}
+    } catch {
+      syncStateFilesCache = {}
+    }
+    return syncStateFilesCache
+  }
+
+  let resolvedFfmpeg: string | null | undefined = input.ffmpegBin
+  const getFfmpeg = async (): Promise<string | null> => {
+    if (resolvedFfmpeg === undefined) {
+      resolvedFfmpeg = await resolveFfmpegBinary(input.env ?? process.env)
+    }
+    return resolvedFfmpeg
+  }
+
+  const results: VoiceAttachmentPromptItem[] = []
+
+  for (const evt of input.newCustomerEvents) {
+    if (evt.actor.role !== 'customer' || evt.payload.kind !== 'text') continue
+    for (const att of evt.payload.attachments) {
+      if (!isVoiceEventAttachment(att)) continue
+
+      let originalPath: string | null = null
+      const synced = byFileId.get(att.fileId)
+      if (synced) {
+        originalPath = synced.remotePath
+          ? resolveSafeSandboxPath(input.sandboxDir, synced.area, synced.remotePath)
+          : synced.localPath
+      } else {
+        const persisted = (await getSyncStateFiles())[att.fileId]
+        if (persisted) {
+          originalPath = persisted.remotePath
+            ? resolveSafeSandboxPath(input.sandboxDir, persisted.area, persisted.remotePath)
+            : persisted.localPath
+        } else {
+          const candidates = [
+            resolveSafeSandboxPath(input.sandboxDir, 'inputs', `voice/${att.filename}`),
+            resolveSafeSandboxPath(input.sandboxDir, 'inputs', att.filename),
+          ]
+          for (const candidate of candidates) {
+            if (await fileExistsNonEmpty(candidate)) {
+              originalPath = candidate
+              break
+            }
+          }
+        }
+      }
+
+      if (!originalPath) continue
+
+      const ext = path.extname(originalPath).toLowerCase() || extFromAudioMime(att.mimeType)
+      let localPath = originalPath
+      let transcoded = false
+
+      if (TRANSCODE_AUDIO_EXTENSIONS.has(ext)) {
+        const voiceOutDir = path.join(input.sandboxDir, 'working', 'voice')
+        const cachedMp3Path = path.join(voiceOutDir, `${sanitizeSegment(att.fileId)}.mp3`)
+        if (await fileExistsNonEmpty(cachedMp3Path)) {
+          localPath = cachedMp3Path
+          transcoded = true
+        } else {
+          const ffmpeg = await getFfmpeg()
+          if (ffmpeg) {
+            await mkdir(voiceOutDir, { recursive: true })
+            const ok = await runFfmpegTranscodeToMp3(ffmpeg, originalPath, cachedMp3Path)
+            if (ok) {
+              localPath = cachedMp3Path
+              transcoded = true
+            } else {
+              input.onWarn?.('voice_transcode_fallback', {
+                fileId: att.fileId,
+                originalPath,
+              })
+            }
+          }
+        }
+      }
+
+      results.push({
+        eventSeq: evt.seq,
+        fileId: att.fileId,
+        filename: att.filename,
+        mimeType: att.mimeType,
+        durationMs: att.durationMs,
+        originalPath,
+        localPath,
+        transcoded,
+      })
+    }
+  }
+
+  return results
+}
+
+function collectFallbackVoiceAttachments(
+  sandboxDir: string,
+  syncResult: Pick<SyncSandboxResult, 'downloaded' | 'skipped'>,
+  newCustomerEvents: readonly ProjectEvent[],
+): VoiceAttachmentPromptItem[] {
+  const byFileId = new Map<string, SyncStateFileEntry>()
+  for (const entry of [...syncResult.downloaded, ...syncResult.skipped]) {
+    byFileId.set(entry.fileId, entry)
+  }
+  const results: VoiceAttachmentPromptItem[] = []
+  for (const evt of newCustomerEvents) {
+    if (evt.actor.role !== 'customer' || evt.payload.kind !== 'text') continue
+    for (const att of evt.payload.attachments) {
+      if (!isVoiceEventAttachment(att)) continue
+      const entry = byFileId.get(att.fileId)
+      if (!entry) continue
+      const resolvedPath = entry.remotePath
+        ? resolveSafeSandboxPath(sandboxDir, entry.area, entry.remotePath)
+        : entry.localPath
+      results.push({
+        eventSeq: evt.seq,
+        fileId: att.fileId,
+        filename: att.filename,
+        mimeType: att.mimeType,
+        durationMs: att.durationMs,
+        originalPath: resolvedPath,
+        localPath: resolvedPath,
+        transcoded: false,
+      })
+    }
+  }
+  return results
+}
+
+function appendVoicePromptSection(
+  lines: string[],
+  voiceAttachments: readonly VoiceAttachmentPromptItem[],
+  includeWorkerHandoffRule: boolean,
+): void {
+  if (voiceAttachments.length === 0) return
+  lines.push('')
+  lines.push('## Voice Messages Attached (ACTION REQUIRED)')
+  for (const v of voiceAttachments) {
+    const durationText =
+      v.durationMs !== undefined
+        ? `${Math.max(1, Math.round(v.durationMs / 1000))}s (${v.durationMs}ms)`
+        : 'unknown'
+    const transcodeNote = v.transcoded ? ', transcoded=.mp3' : ''
+    lines.push(
+      `- Event #${v.eventSeq}: \`${v.localPath}\` (filename=${v.filename}, duration=${durationText}${transcodeNote})`,
+    )
+  }
+  lines.push(
+    '- **MUST LISTEN BEFORE REPLYING**: You MUST call `read_file` on each local audio file path above BEFORE sending any reply to the customer.',
+  )
+  lines.push(
+    '- Understand the customer\'s spoken intent and reply warmly in plain, clear Chinese (or the customer\'s language), or send an `approval_gate` / `clarification_form` card when appropriate.',
+  )
+  lines.push(
+    '- Never fabricate or guess spoken content if an audio file is silent, inaudible, or corrupted — politely ask the customer to repeat or type their message.',
+  )
+  if (includeWorkerHandoffRule) {
+    lines.push(
+      '- **Worker Voice Context Handoff**: Whenever you write `.ar-studio-dispatch.json` (`summary`) or append to `.ar-studio-notes.md`, you MUST include a clear summary/transcript of the customer\'s spoken requirements from the voice message(s) so the Background Studio Worker has full context.',
+    )
+  }
+}
+
 /**
  * Lightweight safety-net detector: if the Frontdesk forgot to write `.ar-studio-dispatch.json`
  * on an unambiguous heavy customer milestone (`approval_gate` approved/revise or `deliverable_bundle`
  * `request_changes`), synthesize a clean dispatch so heavy deliverables are never dropped.
+ * In `consult` mode with no non-voice document inputs yet, `approval_gate -> approve` unlocks
+ * upload without prematurely auto-dispatching `draft`.
  */
 export function detectSafetyNetDispatch(
   newCustomerEvents: readonly ProjectEvent[],
+  options?: {
+    project?: Pick<Project, 'workflowMode'>
+    hasNonVoiceInputs?: boolean
+  },
 ): StudioDispatchRequest | null {
   for (let i = newCustomerEvents.length - 1; i >= 0; i -= 1) {
     const evt = newCustomerEvents[i]
@@ -1142,6 +1528,9 @@ export function detectSafetyNetDispatch(
     if (p.kind !== 'card_response') continue
 
     if (p.cardType === 'approval_gate' && p.action === 'approve') {
+      if (options?.project?.workflowMode === 'consult' && !options.hasNonVoiceInputs) {
+        continue
+      }
       const holdNote = p.creditHoldId ? ` (creditHoldId=${p.creditHoldId})` : ''
       const commentNote = p.comment ? ` — customer note: ${p.comment}` : ''
       return {
@@ -1189,7 +1578,7 @@ function formatEventForPrompt(event: ProjectEvent): string {
   if (p.kind === 'text') {
     const attachNote =
       p.attachments.length > 0
-        ? `\n  Attachments: ${p.attachments.map(a => `${a.filename} (${a.fileId}, ${a.bytes} bytes)`).join(', ')}`
+        ? `\n  Attachments: ${p.attachments.map(a => `${a.filename} (${a.fileId}, kind=${a.kind ?? 'file'}${a.durationMs !== undefined ? `, durationMs=${a.durationMs}` : ''}, ${a.bytes} bytes)`).join(', ')}`
         : ''
     return `${header} [text]\n  ${p.body.replace(/\r?\n/g, '\n  ')}${attachNote}`
   }
@@ -1261,15 +1650,20 @@ export function buildWatchPrompt(input: {
   conversationId: string | null
   priorHandledSeq: number
   customInstructions: string | null
+  voiceAttachments?: VoiceAttachmentPromptItem[]
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
+  const voiceAttachments =
+    input.voiceAttachments ??
+    collectFallbackVoiceAttachments(input.sandboxDir, input.syncResult, input.newCustomerEvents)
 
   lines.push('# Autonomous Business Container Turn')
   lines.push('')
   lines.push(`- Project ID: \`${input.project.id}\``)
   lines.push(`- Project Title: ${input.project.title}`)
   lines.push(`- Current Status: \`${input.project.status}\``)
+  lines.push(`- Workflow Mode: \`${input.project.workflowMode}\` (uploadUnlocked=${String(input.project.uploadUnlocked)}, paymentStatus=${input.project.paymentStatus})`)
   if (input.project.currentStageId) {
     lines.push(`- Current Stage: \`${input.project.currentStageId}\``)
   }
@@ -1320,6 +1714,8 @@ export function buildWatchPrompt(input: {
     )
   }
 
+  appendVoicePromptSection(lines, voiceAttachments, false)
+
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
     lines.push('')
     lines.push('## Operator Instructions')
@@ -1358,18 +1754,27 @@ export function buildFrontdeskPrompt(input: {
   studioStatus: StudioStatusFile
   workerRunningNow: boolean
   customInstructions: string | null
+  voiceAttachments?: VoiceAttachmentPromptItem[]
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
   const dispatchPath = path.join(input.sandboxDir, STUDIO_DISPATCH_FILENAME)
   const notesPath = path.join(input.sandboxDir, STUDIO_NOTES_FILENAME)
   const effectiveStudioRunning = input.workerRunningNow || input.studioStatus.state === 'running'
+  const isConsultMode = input.project.workflowMode === 'consult'
+  const isConsultPrePayment = isConsultMode && !input.project.uploadUnlocked
+  const isConsultUnlocked = isConsultMode && input.project.uploadUnlocked
+  const hasNonVoiceDocs = hasNonVoiceInputFiles(input.syncResult)
+  const voiceAttachments =
+    input.voiceAttachments ??
+    collectFallbackVoiceAttachments(input.sandboxDir, input.syncResult, input.newCustomerEvents)
 
   lines.push('# Fast Frontdesk Coordinator Turn (Lane 1 — Non-Blocking Customer Communications)')
   lines.push('')
   lines.push(`- Project ID: \`${input.project.id}\``)
   lines.push(`- Project Title: ${input.project.title}`)
   lines.push(`- Current Status: \`${input.project.status}\``)
+  lines.push(`- Workflow Mode: \`${input.project.workflowMode}\` (uploadUnlocked=${String(input.project.uploadUnlocked)}, paymentStatus=${input.project.paymentStatus}, nonVoiceInputDocs=${String(hasNonVoiceDocs)})`)
   if (input.project.currentStageId) {
     lines.push(`- Current Stage: \`${input.project.currentStageId}\``)
   }
@@ -1440,9 +1845,53 @@ export function buildFrontdeskPrompt(input: {
   } else if (input.reason === 'new_project') {
     lines.push('')
     lines.push('## New Project Intake')
+    if (isConsultPrePayment) {
+      lines.push(
+        'This is a new Consult-First (`consult`) project before payment (`uploadUnlocked=false`). Warmly welcome the customer, briefly explain how you can help, and invite them to share their needs via voice or text. Do NOT dispatch Background Studio work yet.',
+      )
+    } else if (isConsultUnlocked && !hasNonVoiceDocs) {
+      lines.push(
+        'This Consult-First project has unlocked file upload (`uploadUnlocked=true`), and no tender documents have been uploaded yet. Warmly confirm and invite the customer to upload their materials.',
+      )
+    } else {
+      lines.push(
+        'This project was just submitted by the customer. Greet them warmly right away, confirm receipt of their project & files, and dispatch deep analysis to the Background Studio Team via `.ar-studio-dispatch.json`.',
+      )
+    }
+  }
+
+  appendVoicePromptSection(lines, voiceAttachments, true)
+
+  if (isConsultPrePayment) {
+    lines.push('')
+    lines.push('## Consult-First Consultant Rules (Pre-Payment — CRITICAL)')
     lines.push(
-      'This project was just submitted by the customer. Greet them warmly right away, confirm receipt of their project & files, and dispatch deep analysis to the Background Studio Team via `.ar-studio-dispatch.json`.',
+      '- You are a warm, patient **Frontdesk Consultant** helping a non-technical/mobile visitor before they place an order.',
     )
+    lines.push(
+      '- **ZERO SYSTEM JARGON**: Speak in plain, friendly human Chinese (matching the customer\'s language). NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, or `uploadUnlocked`.',
+    )
+    lines.push(
+      '- Answer questions and clarify scope patiently. When requirements are clear and the customer is ready to order/proceed, post an `approval_gate` card via `container_post_card` with clear `scopeItems`, CNY quote (`quote: {"credits": 29900, "currency": "CNY", "creditsPerYuan": 100}`, i.e. `¥299`), `requireCreditHold: true`, and `approveLabel: "确认下单并付款"`.',
+    )
+    lines.push(
+      '- **DO NOT DISPATCH HEAVY WORK YET**: Do NOT write `.ar-studio-dispatch.json` for `analyze` or `draft` and do NOT press the customer to upload tender documents yet — file upload is locked until they confirm and pay.',
+    )
+  } else if (isConsultUnlocked) {
+    lines.push('')
+    lines.push('## Consult-First Post-Payment Rules (Upload Unlocked)')
+    lines.push(
+      '- Payment and order confirmation are complete (`uploadUnlocked=true`). Warmly confirm their order and let them know file upload is now unlocked.',
+    )
+    if (!hasNonVoiceDocs) {
+      lines.push(
+        '- No non-voice documents have been uploaded to `inputs/` yet. Invite the customer to upload their documents/materials (or continue chatting), and wait until non-voice materials arrive before dispatching heavy `analyze`/`draft` work to `.ar-studio-dispatch.json`.',
+      )
+    } else {
+      lines.push(
+        '- Non-voice documents are now present in `inputs/`. Acknowledge receipt warmly and dispatch `analyze` or `draft` (including any spoken voice context summary) to `.ar-studio-dispatch.json`!',
+      )
+    }
   }
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
@@ -1459,16 +1908,26 @@ export function buildFrontdeskPrompt(input: {
   lines.push(
     `2. **REPLY IMMEDIATELY VIA MCP**: Send a concise, warm, helpful reply right away via \`container_post_message\` (MCP server \`agentrouter-container\`, tool \`container_post_message\`, arguments: \`{"projectId": "${input.project.id}", "kind": "text", "body": "<your reply>", "format": "markdown"}\`). Call it directly without reading extra schemas or heavy project files. Match the customer's language and mention live Studio Team progress when relevant.`,
   )
+  if (isConsultPrePayment) {
+    lines.push(
+      `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE PAYMENT**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT write \`${dispatchPath}\`. Focus on warm consultation and posting \`approval_gate\` (\`确认下单并付款\`) when ready.`,
+    )
+  } else if (isConsultUnlocked && !hasNonVoiceDocs) {
+    lines.push(
+      `3. **WAIT FOR MATERIALS BEFORE DISPATCHING**: Because no non-voice materials exist in \`inputs/\` yet, confirm payment/upload unlock and invite the customer to upload files; only write \`${dispatchPath}\` once materials are uploaded or the customer explicitly asks to proceed without files.`,
+    )
+  } else {
+    lines.push(
+      `3. **DISPATCH HEAVY WORK TO STUDIO TEAM**: Whenever the customer's input requires heavy studio work (new project deep file analysis, drafting deliverables after approval, executing revision requests, generating deliverables or Vault proposals), write valid JSON to \`${dispatchPath}\`:`,
+    )
+    lines.push('   ```json')
+    lines.push(
+      '   {"taskType": "analyze" | "draft" | "revise" | "propose_vault" | "custom", "summary": "<concise actionable brief for the studio team (including any spoken voice context)>", "requestedAt": "<ISO-8601 timestamp>"}',
+    )
+    lines.push('   ```')
+  }
   lines.push(
-    `3. **DISPATCH HEAVY WORK TO STUDIO TEAM**: Whenever the customer's input requires heavy studio work (new project deep file analysis, drafting deliverables after approval, executing revision requests, generating deliverables or Vault proposals), write valid JSON to \`${dispatchPath}\`:`,
-  )
-  lines.push('   ```json')
-  lines.push(
-    '   {"taskType": "analyze" | "draft" | "revise" | "propose_vault" | "custom", "summary": "<concise actionable brief for the studio team>", "requestedAt": "<ISO-8601 timestamp>"}',
-  )
-  lines.push('   ```')
-  lines.push(
-    `4. **MID-FLIGHT TWEAKS WHILE STUDIO IS RUNNING**: If the Background Studio Team is ALREADY RUNNING and the customer sends a mid-flight clarification, adjustment, or extra requirement, **APPEND** a concise timestamped bullet to \`${notesPath}\` (preserving any existing notes) and tell the customer right away that you have relayed their instruction to the working studio team! (Only write \`${dispatchPath}\` if a separate follow-up job should be queued after the active one.)`,
+    `4. **MID-FLIGHT TWEAKS WHILE STUDIO IS RUNNING**: If the Background Studio Team is ALREADY RUNNING and the customer sends a mid-flight clarification, adjustment, or extra requirement, **APPEND** a concise timestamped bullet to \`${notesPath}\` (preserving any existing notes, and summarizing any spoken voice instructions) and tell the customer right away that you have relayed their instruction to the working studio team! (Only write \`${dispatchPath}\` if a separate follow-up job should be queued after the active one.)`,
   )
   lines.push(
     '5. **PURE CHAT / STATUS CHECKS**: If the customer is just asking for status, thanking you, or chatting with no heavy work required, only reply via `container_post_message` and do NOT write `.ar-studio-dispatch.json`.',
@@ -2077,6 +2536,36 @@ export class AgentWatchDaemon {
         }
       }
 
+      // Reconcile stale remote `studioStatus: 'running'` if no local worker is active and no pending dispatch exists
+      if (
+        project.studioStatus?.state === 'running' &&
+        !this.workerActiveRuns.has(project.id)
+      ) {
+        const sandboxDir = getProjectSandboxDir(this.config.workDir, project.id)
+        if (!(await hasPendingDispatchFile(sandboxDir))) {
+          await this.client
+            .updateStudioStatus(project.id, {
+              state: 'idle',
+              taskType: null,
+              summary: null,
+              startedAt: null,
+            })
+            .catch(() => {})
+          const localStatus = await readStudioStatus(sandboxDir)
+          if (localStatus.state === 'running') {
+            await writeStudioStatusAtomic(sandboxDir, {
+              ...localStatus,
+              state: 'idle',
+              currentTaskType: null,
+              currentTaskSummary: null,
+              startedAt: null,
+              updatedAt: new Date().toISOString(),
+            }).catch(() => {})
+          }
+          this.log('INFO', 'studio_status_reconciled_idle', { projectId: project.id })
+        }
+      }
+
       const outcome = await this.evaluateProjectFrontdesk(project, nowMs, { fromSse: false })
       if (outcome.status === 'triggered') {
         launchedFrontdesk.push(outcome.promise)
@@ -2385,6 +2874,14 @@ export class AgentWatchDaemon {
       // 2. Sync sandbox inputs & Vault metadata locally
       const syncResult = await syncProjectSandbox(this.client, project.id, this.config.workDir)
 
+      // 2b. Prepare voice attachments (match across downloaded+skipped, transcode .webm/.mp4 -> .mp3)
+      const voiceAttachments = await prepareVoiceAttachmentsForTurn({
+        sandboxDir: syncResult.sandboxDir,
+        syncResult,
+        newCustomerEvents,
+        onWarn: (event, fields) => this.log('WARN', event, { projectId: project.id, ...fields }),
+      })
+
       // 3. Build lane-specific prompt
       const customInstructions = await this.loadCustomInstructions()
       let promptText: string
@@ -2404,6 +2901,7 @@ export class AgentWatchDaemon {
           studioStatus,
           workerRunningNow: this.workerActiveRuns.has(project.id),
           customInstructions,
+          voiceAttachments,
         })
         promptFile = path.join(syncResult.sandboxDir, FRONTDESK_PROMPT_FILENAME)
       } else {
@@ -2417,6 +2915,7 @@ export class AgentWatchDaemon {
           conversationId: currentConversationId,
           priorHandledSeq: state.lastHandledSeq,
           customInstructions,
+          voiceAttachments,
         })
         promptFile = path.join(syncResult.sandboxDir, WATCH_PROMPT_FILENAME)
       }
@@ -2517,7 +3016,10 @@ export class AgentWatchDaemon {
         if (lane === 'frontdesk' && !this.stopping) {
           const hasDispatch = await hasPendingDispatchFile(syncResult.sandboxDir)
           if (!hasDispatch) {
-            const safetyDispatch = detectSafetyNetDispatch(newCustomerEvents)
+            const safetyDispatch = detectSafetyNetDispatch(newCustomerEvents, {
+              project: claimed.project,
+              hasNonVoiceInputs: hasNonVoiceInputFiles(syncResult),
+            })
             if (safetyDispatch) {
               await writeStudioDispatchAtomic(syncResult.sandboxDir, safetyDispatch)
               this.log('INFO', 'safety_net_dispatch', {
@@ -2694,6 +3196,15 @@ export class AgentWatchDaemon {
         updatedAt: startedAtIso,
       })
 
+      await this.client
+        .updateStudioStatus(project.id, {
+          state: 'running',
+          taskType: dispatch.taskType,
+          summary: dispatch.summary,
+          startedAt: startedAtIso,
+        })
+        .catch(() => {})
+
       await this.updateWatchStateAtomic(project.id, (cur) => ({
         ...cur,
         lastWorkerStatus: 'running',
@@ -2780,12 +3291,13 @@ export class AgentWatchDaemon {
         }))
 
         const queued = await hasPendingDispatchFile(syncResult.sandboxDir)
+        const completionSummary = `${dispatch.taskType}: ${dispatch.summary}`.slice(0, 400)
         await writeStudioStatusAtomic(syncResult.sandboxDir, {
           state: 'idle',
           currentTaskType: null,
           currentTaskSummary: null,
           startedAt: null,
-          lastCompletedSummary: `${dispatch.taskType}: ${dispatch.summary}`.slice(0, 400),
+          lastCompletedSummary: completionSummary,
           lastCompletedAt: finishedAtIso,
           lastStatus: 'ok',
           lastError: null,
@@ -2793,6 +3305,15 @@ export class AgentWatchDaemon {
           queuedDispatch: queued,
           updatedAt: finishedAtIso,
         })
+
+        await this.client
+          .updateStudioStatus(project.id, {
+            state: 'idle',
+            taskType: null,
+            summary: completionSummary,
+            startedAt: null,
+          })
+          .catch(() => {})
 
         this.log('INFO', 'worker_finish', {
           projectId: project.id,
@@ -2844,6 +3365,15 @@ export class AgentWatchDaemon {
           updatedAt: finishedAtIso,
         })
 
+        await this.client
+          .updateStudioStatus(project.id, {
+            state: 'idle',
+            taskType: null,
+            summary: null,
+            startedAt: null,
+          })
+          .catch(() => {})
+
         this.log('ERROR', 'worker_finish', {
           projectId: project.id,
           lane: 'worker',
@@ -2879,6 +3409,15 @@ export class AgentWatchDaemon {
         queuedDispatch: await hasPendingDispatchFile(sandboxDir),
         updatedAt: new Date().toISOString(),
       }).catch(() => {})
+
+      await this.client
+        .updateStudioStatus(project.id, {
+          state: 'idle',
+          taskType: null,
+          summary: null,
+          startedAt: null,
+        })
+        .catch(() => {})
 
       this.log('ERROR', 'worker_exception', {
         projectId: project.id,

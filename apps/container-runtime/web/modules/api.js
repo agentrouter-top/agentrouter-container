@@ -1,0 +1,280 @@
+// HTTP & SSE transport module for Warm Service Studio (Website 2).
+// Strictly decoupled behind /api/container/v1/* endpoints.
+
+export function isSafeRedirectUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false
+  if (rawUrl.startsWith('/') && !rawUrl.startsWith('//')) return true
+  try {
+    const parsed = new URL(rawUrl)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+export function generateIdempotencyKey(prefix = 'req') {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+}
+
+export async function apiFetch(url, options = {}) {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    ...options,
+  })
+  const contentType = res.headers.get('content-type') || ''
+  const isJson = contentType.includes('application/json')
+  const data = isJson ? await res.json() : await res.text()
+  if (!res.ok) {
+    const errObj = isJson && data && data.error ? data.error : null
+    const err = new Error(errObj ? errObj.message : `请求失败 (${res.status})`)
+    err.status = res.status
+    err.code = errObj ? errObj.code : 'http_error'
+    err.details = errObj ? errObj.details : undefined
+    throw err
+  }
+  return data
+}
+
+export async function getDefinition() {
+  return apiFetch('/api/container/v1/definition')
+}
+
+export async function getMe() {
+  return apiFetch('/api/container/v1/me')
+}
+
+export async function ensureGuestSession() {
+  return apiFetch('/api/container/v1/auth/guest', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+}
+
+export async function loginLocalAccount(username, password) {
+  return apiFetch('/api/container/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+}
+
+export async function registerLocalAccount({ username, password, name, bindGuest = true }) {
+  return apiFetch('/api/container/v1/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username,
+      password,
+      name: name || undefined,
+      bindGuest,
+    }),
+  })
+}
+
+export async function createDevSession(subject, name) {
+  return apiFetch('/api/container/v1/auth/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ subject, name: name || undefined }),
+  })
+}
+
+export async function logout() {
+  return apiFetch('/api/container/v1/auth/logout', { method: 'POST' })
+}
+
+export async function getCredits() {
+  return apiFetch('/api/container/v1/credits')
+}
+
+export async function createTopUpOrder({ amountYuan, paymentType, idempotencyKey }) {
+  return apiFetch('/api/container/v1/credits/topup-orders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      amountYuan,
+      paymentType,
+      idempotencyKey: idempotencyKey || generateIdempotencyKey('epay_order'),
+    }),
+  })
+}
+
+export async function getTopUpOrder(orderId) {
+  return apiFetch(`/api/container/v1/credits/topup-orders/${encodeURIComponent(orderId)}`)
+}
+
+export async function devSelfTopUp({ amountCredits, reason, idempotencyKey }) {
+  return apiFetch('/api/container/v1/credits/topup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      amountCredits,
+      reason: reason || 'Dev instant self top-up',
+      idempotencyKey: idempotencyKey || generateIdempotencyKey('dev_topup'),
+    }),
+  })
+}
+
+export async function devSimulatedCheckout({ projectId, cardId, paymentMethod, idempotencyKey }) {
+  return apiFetch('/api/container/v1/payments/dev-simulated/checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      projectId,
+      cardId,
+      paymentMethod: paymentMethod || 'wxpay',
+      idempotencyKey: idempotencyKey || generateIdempotencyKey('devsim'),
+    }),
+  })
+}
+
+export async function listProjects() {
+  return apiFetch('/api/container/v1/projects')
+}
+
+export async function createProject({ title, workflowMode = 'direct', intakeData = {}, mountedVaultProfileId }) {
+  return apiFetch('/api/container/v1/projects', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title,
+      workflowMode,
+      intakeData,
+      mountedVaultProfileId: mountedVaultProfileId || undefined,
+    }),
+  })
+}
+
+export async function getProjectDetail(projectId) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}`)
+}
+
+export async function uploadProjectFile(projectId, file, prefix = null) {
+  const safeName = (file.name || 'upload.bin').replace(/[\\/]+/g, '_')
+  const safePrefix = prefix
+    ? String(prefix).replace(/^[/\\]+|[/\\]+$/g, '').replace(/\.\.+/g, '_')
+    : ''
+  const relPath = safePrefix ? `${safePrefix}/${safeName}` : safeName
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/files`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-Sandbox-Path': encodeURIComponent(relPath),
+      'X-Sandbox-Filename': encodeURIComponent(safeName),
+      'X-Sandbox-Mime-Type': file.type || 'application/octet-stream',
+    },
+    body: file,
+  })
+}
+
+export async function uploadVoiceBlob(projectId, blob, mimeType) {
+  const normalizedMime = (mimeType || blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm'
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/voice`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': normalizedMime,
+      'X-Sandbox-Mime-Type': normalizedMime,
+    },
+    body: blob,
+  })
+}
+
+export async function postProjectMessage(projectId, { body, format = 'plain', attachments = [], idempotencyKey }) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      body,
+      format,
+      attachments,
+      idempotencyKey: idempotencyKey || generateIdempotencyKey('msg'),
+    }),
+  })
+}
+
+export async function respondToCard(projectId, cardId, payload) {
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/cards/${encodeURIComponent(cardId)}/respond`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export async function purgeProject(projectId) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/purge`, {
+    method: 'DELETE',
+  })
+}
+
+export async function listVaultProfiles() {
+  return apiFetch('/api/container/v1/vault/profiles')
+}
+
+export async function createVaultProfile({ name, profileType = 'default' }) {
+  return apiFetch('/api/container/v1/vault/profiles', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, profileType }),
+  })
+}
+
+export async function listVaultItems(profileId) {
+  return apiFetch(`/api/container/v1/vault/items?profileId=${encodeURIComponent(profileId)}`)
+}
+
+export async function createVaultItem({ profileId, category, title, summary, content }) {
+  return apiFetch('/api/container/v1/vault/items', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      profileId: profileId || undefined,
+      category,
+      title,
+      summary: summary || undefined,
+      content,
+    }),
+  })
+}
+
+export function buildFileDownloadUrl(projectId, fileId, { inline = false } = {}) {
+  const base = `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/download`
+  return inline ? `${base}?inline=1` : base
+}
+
+export function connectProjectSse(projectId, afterSeq, { onEvent, onStudioStatus, onError }) {
+  const url = `/api/container/v1/projects/${encodeURIComponent(projectId)}/events/stream?cursor=${Math.max(0, Number(afterSeq) || 0)}`
+  const es = new EventSource(url)
+
+  es.addEventListener('project_event', (msg) => {
+    try {
+      const evt = JSON.parse(msg.data)
+      onEvent?.(evt)
+    } catch {
+      // ignore malformed frames
+    }
+  })
+
+  es.addEventListener('studio_status', (msg) => {
+    try {
+      const data = JSON.parse(msg.data)
+      onStudioStatus?.(data)
+    } catch {
+      // ignore malformed frames
+    }
+  })
+
+  es.onerror = (err) => {
+    onError?.(err)
+  }
+
+  return () => {
+    es.close()
+  }
+}

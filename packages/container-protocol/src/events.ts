@@ -19,11 +19,16 @@ export const EventActorSchema = z.object({
 })
 export type EventActor = z.infer<typeof EventActorSchema>
 
+export const EventLaneSchema = z.enum(['frontdesk', 'worker', 'system'])
+export type EventLane = z.infer<typeof EventLaneSchema>
+
 export const EventAttachmentSchema = z.object({
   fileId: z.string().min(1),
   filename: z.string().min(1),
   mimeType: z.string().min(1),
   bytes: z.number().int().nonnegative(),
+  kind: z.enum(['file', 'voice']).optional(),
+  durationMs: z.number().int().nonnegative().optional(),
 })
 export type EventAttachment = z.infer<typeof EventAttachmentSchema>
 
@@ -32,6 +37,7 @@ export const TextEventBodySchema = z.object({
   body: z.string().min(1),
   format: z.enum(['plain', 'markdown']).default('markdown'),
   attachments: z.array(EventAttachmentSchema).default([]),
+  lane: EventLaneSchema.optional(),
 })
 export type TextEventBody = z.infer<typeof TextEventBodySchema>
 
@@ -45,6 +51,7 @@ export const MilestoneEventBodySchema = z.object({
   status: MilestoneStatusSchema,
   progress: z.number().int().min(0).max(100).optional(),
   summary: z.string().optional(),
+  lane: EventLaneSchema.optional(),
 })
 export type MilestoneEventBody = z.infer<typeof MilestoneEventBodySchema>
 

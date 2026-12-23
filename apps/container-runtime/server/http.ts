@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -5,13 +6,14 @@ import path from 'node:path'
 import { ZodError, z } from 'zod'
 import {
   ABP_PROTOCOL_VERSION,
+  EventLaneSchema,
   ModelTokenRequestSchema,
   SafeRelativePathSchema,
   SandboxAreaSchema,
   estimateContainerPricing,
   type ProjectStatus,
 } from '@agentrouter-top/container-protocol'
-import type { AuthService } from './auth.ts'
+import type { AuthService, CustomerIdentity } from './auth.ts'
 import type { RuntimeConfig } from './config.ts'
 import { HttpError } from './errors.ts'
 import {
@@ -34,21 +36,53 @@ const GrantCreditsBodySchema = z.object({
   idempotencyKey: z.string().trim().min(1).max(128).optional(),
 })
 
-const PostCustomerMessageBodySchema = z.object({
-  body: z.string().trim().min(1).max(20_000),
-  format: z.enum(['plain', 'markdown']).default('plain'),
-  attachments: z
-    .array(
-      z.object({
-        fileId: z.string().min(1),
-        filename: z.string().min(1),
-        mimeType: z.string().min(1),
-        bytes: z.number().int().nonnegative(),
-      }),
-    )
-    .default([]),
+const PostCustomerMessageBodySchema = z
+  .object({
+    body: z.string().max(20_000).default(''),
+    format: z.enum(['plain', 'markdown']).default('plain'),
+    lane: EventLaneSchema.optional(),
+    attachments: z
+      .array(
+        z.object({
+          fileId: z.string().min(1),
+          filename: z.string().min(1),
+          mimeType: z.string().min(1),
+          bytes: z.number().int().nonnegative(),
+          kind: z.enum(['file', 'voice']).optional(),
+          durationMs: z.number().int().nonnegative().optional(),
+        }),
+      )
+      .default([]),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  })
+  .refine((data) => data.body.trim().length > 0 || data.attachments.length > 0, {
+    message: 'Message body or at least one attachment is required',
+  })
+
+const DevSimulatedCheckoutBodySchema = z.object({
+  projectId: z.string().min(1),
+  cardId: z.string().min(1),
+  paymentMethod: z.enum(['alipay', 'wxpay']),
   idempotencyKey: z.string().trim().min(1).max(128).optional(),
 })
+
+const MAX_VOICE_BYTES = 10 * 1024 * 1024
+
+const VOICE_MIME_EXT: Record<string, string> = {
+  'audio/webm': '.webm',
+  'audio/ogg': '.ogg',
+  'audio/mp4': '.m4a',
+  'audio/m4a': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/aac': '.aac',
+  'audio/opus': '.opus',
+  'audio/flac': '.flac',
+}
 
 export interface ContainerRuntimeServer {
   readonly server: Server
@@ -309,7 +343,33 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'POST' && rest === '/unlock-upload') {
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const result = await store.unlockUpload(projectId, agentId, await readJsonBody(req))
+      sendJson(res, 200, result)
+      return
+    }
+
+    if (method === 'POST' && rest === '/studio-status') {
+      const result = await store.updateStudioStatus(projectId, await readJsonBody(req))
+      sendJson(res, 200, result)
+      return
+    }
+
     throw new HttpError(404, 'not_found', `Bridge route not found: ${method} ${pathname}`)
+  }
+
+  async function computeIsGuest(identity: CustomerIdentity | null): Promise<boolean> {
+    if (!identity) return false
+    if (auth.authMode === 'local_account') {
+      return (
+        identity.subject.startsWith('gst_') && !(await store.hasCustomerAccount(identity.subject))
+      )
+    }
+    if (auth.authMode === 'dev_header') {
+      return identity.subject.startsWith('gst_')
+    }
+    return false
   }
 
   // ---- Customer Container Routes -------------------------------------------------------------------------
@@ -346,9 +406,47 @@ export function createContainerRuntimeServer(options: {
         authenticated: Boolean(identity),
         subject: identity?.subject ?? null,
         name: identity?.name ?? null,
+        isGuest: await computeIsGuest(identity),
         authMode: auth.authMode,
         oidcLoginUrl: auth.getOidcLoginUrl(),
       })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/auth/guest') {
+      if (auth.authMode !== 'local_account' && auth.authMode !== 'dev_header') {
+        throw new HttpError(
+          403,
+          'guest_disabled',
+          'Guest sessions are only enabled in local_account or dev_header mode',
+        )
+      }
+      const existing = await auth.resolveCustomerIdentity(req)
+      if (existing) {
+        sendJson(res, 200, {
+          authenticated: true,
+          subject: existing.subject,
+          name: existing.name,
+          isGuest: await computeIsGuest(existing),
+          authMode: auth.authMode,
+        })
+        return
+      }
+      const guestSubject = `gst_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+      const guestName = '访客客户'
+      const setCookie = auth.createSessionCookieHeader(guestSubject, guestName)
+      sendJson(
+        res,
+        201,
+        {
+          authenticated: true,
+          subject: guestSubject,
+          name: guestName,
+          isGuest: true,
+          authMode: auth.authMode,
+        },
+        { 'Set-Cookie': setCookie },
+      )
       return
     }
 
@@ -384,7 +482,12 @@ export function createContainerRuntimeServer(options: {
           'Local account registration is only enabled when AUTH_MODE=local_account',
         )
       }
-      const account = await store.registerLocalAccount(await readJsonBody(req))
+      const existing = await auth.resolveCustomerIdentity(req)
+      const guestSubject =
+        existing?.source === 'session_cookie' && existing.subject.startsWith('gst_')
+          ? existing.subject
+          : null
+      const account = await store.registerLocalAccount(await readJsonBody(req), guestSubject)
       const setCookie = auth.createSessionCookieHeader(account.subject, account.name)
       sendJson(
         res,
@@ -394,6 +497,7 @@ export function createContainerRuntimeServer(options: {
           subject: account.subject,
           username: account.username,
           name: account.name,
+          isGuest: false,
           authMode: auth.authMode,
         },
         { 'Set-Cookie': setCookie },
@@ -579,8 +683,23 @@ export function createContainerRuntimeServer(options: {
         topupConfig: {
           epayEnabled: Boolean(config.epay),
           allowDevSelfTopup: auth.authMode === 'dev_header' && config.allowDevSelfTopup,
+          ...(config.allowDevSimulatedPayment ? { allowDevSimulatedPayment: true } : {}),
         },
       })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/payments/dev-simulated/checkout') {
+      if (!config.allowDevSimulatedPayment) {
+        throw new HttpError(
+          403,
+          'dev_simulated_payment_disabled',
+          'Dev simulated payment is disabled on this runtime',
+        )
+      }
+      const body = DevSimulatedCheckoutBodySchema.parse(await readJsonBody(req))
+      const result = await store.devSimulatedCheckout(subject, body)
+      sendJson(res, 200, result)
       return
     }
 
@@ -724,17 +843,129 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'POST' && rest === '/voice') {
+      const rawMime =
+        headerStr(req, 'x-sandbox-mime-type') ?? headerStr(req, 'content-type') ?? ''
+      const baseMime = rawMime.split(';')[0]?.trim().toLowerCase() ?? ''
+      const ext = VOICE_MIME_EXT[baseMime]
+      if (!ext) {
+        throw new HttpError(
+          400,
+          'invalid_audio_type',
+          `Unsupported audio MIME type: ${baseMime || 'unknown'}`,
+        )
+      }
+      const bytes = await readRawBody(req, Math.min(config.maxUploadBytes, MAX_VOICE_BYTES))
+      if (bytes.byteLength === 0) {
+        throw new HttpError(400, 'empty_audio', 'Audio payload cannot be empty')
+      }
+      // Intentionally ignore X-Sandbox-Path so locked consult projects cannot write arbitrary paths
+      const relPath = `voice/${randomUUID()}${ext}`
+      const rawFilename = decodeHeaderValue(headerStr(req, 'x-sandbox-filename') ?? '').trim()
+      const safeFilename =
+        (rawFilename ? path.posix.basename(rawFilename.replace(/\\/g, '/')) : '') ||
+        `voice-${Date.now()}${ext}`
+      const expectedSha256 = headerStr(req, 'x-sandbox-sha256')
+
+      const file = await store.uploadFile({
+        projectId,
+        expectedSubject: subject,
+        area: 'inputs',
+        relativePath: relPath,
+        filename: safeFilename,
+        mimeType: baseMime,
+        uploadedBy: 'customer',
+        data: bytes,
+        expectedSha256,
+        allowLockedConsultUpload: true,
+      })
+      sendJson(res, 201, { file })
+      return
+    }
+
     const fileDownloadMatch = rest.match(/^\/files\/([^/]+)\/download$/)
-    if (method === 'GET' && fileDownloadMatch) {
+    if ((method === 'GET' || method === 'HEAD') && fileDownloadMatch) {
       const fileId = decodePathParam(fileDownloadMatch[1]!)
       const { meta, bytes } = await store.getFileForDownload(projectId, fileId, subject)
+      const total = bytes.byteLength
+      const forceDownload = url.searchParams.get('download') === '1'
+      const forceInline = url.searchParams.get('inline') === '1'
+      const useInline =
+        !forceDownload && (forceInline || meta.mimeType.toLowerCase().startsWith('audio/'))
+      const disposition = useInline
+        ? contentDispositionInline(meta.filename)
+        : contentDisposition(meta.filename)
+
+      const rangeHeader = headerStr(req, 'range')?.trim()
+      if (rangeHeader) {
+        const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i)
+        if (!rangeMatch || (!rangeMatch[1] && !rangeMatch[2])) {
+          res.writeHead(416, {
+            'Content-Range': `bytes */${total}`,
+            'Accept-Ranges': 'bytes',
+          })
+          res.end()
+          return
+        }
+        const startStr = rangeMatch[1]!
+        const endStr = rangeMatch[2]!
+        let start: number
+        let end: number
+        if (!startStr && endStr) {
+          const suffix = Number(endStr)
+          if (!Number.isInteger(suffix) || suffix <= 0 || total === 0) {
+            res.writeHead(416, {
+              'Content-Range': `bytes */${total}`,
+              'Accept-Ranges': 'bytes',
+            })
+            res.end()
+            return
+          }
+          start = Math.max(0, total - suffix)
+          end = total - 1
+        } else {
+          start = Number(startStr)
+          end = endStr ? Number(endStr) : total - 1
+        }
+
+        if (
+          !Number.isInteger(start) ||
+          !Number.isInteger(end) ||
+          total === 0 ||
+          start < 0 ||
+          start >= total ||
+          end < start
+        ) {
+          res.writeHead(416, {
+            'Content-Range': `bytes */${total}`,
+            'Accept-Ranges': 'bytes',
+          })
+          res.end()
+          return
+        }
+
+        const clampedEnd = Math.min(end, total - 1)
+        const slice = bytes.subarray(start, clampedEnd + 1)
+        res.writeHead(206, {
+          'Content-Type': meta.mimeType,
+          'Content-Length': String(slice.byteLength),
+          'Content-Range': `bytes ${start}-${clampedEnd}/${total}`,
+          'Accept-Ranges': 'bytes',
+          'X-Content-Sha256': meta.sha256,
+          'Content-Disposition': disposition,
+        })
+        res.end(method === 'HEAD' ? undefined : Buffer.from(slice))
+        return
+      }
+
       res.writeHead(200, {
         'Content-Type': meta.mimeType,
-        'Content-Length': String(bytes.byteLength),
+        'Content-Length': String(total),
+        'Accept-Ranges': 'bytes',
         'X-Content-Sha256': meta.sha256,
-        'Content-Disposition': contentDisposition(meta.filename),
+        'Content-Disposition': disposition,
       })
-      res.end(Buffer.from(bytes))
+      res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
       return
     }
 
@@ -834,8 +1065,18 @@ export function createContainerRuntimeServer(options: {
     const onNudge = () => {
       void drain()
     }
+    const onStudioStatus = (studioStatus: unknown) => {
+      if (closed) return
+      try {
+        res.write(`event: studio_status\ndata: ${JSON.stringify({ projectId, studioStatus })}\n\n`)
+      } catch {
+        cleanup()
+      }
+    }
     const eventChannel = `project:${projectId}`
+    const studioChannel = `studio_status:${projectId}`
     store.eventsBus.on(eventChannel, onNudge)
+    store.eventsBus.on(studioChannel, onStudioStatus)
 
     const pollTimer = setInterval(() => {
       void drain()
@@ -858,6 +1099,7 @@ export function createContainerRuntimeServer(options: {
       clearInterval(pollTimer)
       clearInterval(keepaliveTimer)
       store.eventsBus.off(eventChannel, onNudge)
+      store.eventsBus.off(studioChannel, onStudioStatus)
       activeSseCleanups.delete(cleanup)
       try {
         res.end()
@@ -1025,6 +1267,11 @@ function resolveRequestBaseUrl(req: IncomingMessage): string {
 function contentDisposition(filename: string): string {
   const asciiFallback = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download'
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+}
+
+function contentDispositionInline(filename: string): string {
+  const asciiFallback = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'media'
+  return `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`
 }
 
 function staticMimeType(filePath: string): string {
