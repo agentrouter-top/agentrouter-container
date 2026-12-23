@@ -1,3 +1,5 @@
+import { createHero3DStudio } from './hero-3d-studio.js';
+
 const CASES = [
   {
     id: 'case-smart-park',
@@ -297,72 +299,6 @@ const CASES = [
   }
 ];
 
-const STAGES = [
-  {
-    role: '审标拆解员',
-    time: '14:02:11',
-    tag: '评分拆解',
-    text: '第 14 页评分项 4.2 要求明确本地驻场 15 人与 30 分钟响应承诺，原方案未覆盖。',
-    status: '评分项 4.2 待补全',
-    statusClass: 'is-review',
-    sandboxClass: 'state-checking',
-    sandboxTitle: '资料核对中',
-    sandboxMeta: '解析 186 页招标文件 · 42 项评分细则',
-    coverage: 92
-  },
-  {
-    role: '合规质检',
-    time: '14:02:29',
-    tag: '退回重写',
-    tone: 'reject',
-    text: '技术方案第 3 章参数偏弱，与招标偏离表第 7 条不一致 — 退回重写。',
-    status: '偏离表第 7 条不一致 · 退回重写',
-    statusClass: 'is-reject',
-    sandboxClass: 'state-flagged',
-    sandboxTitle: '发现偏离项',
-    sandboxMeta: '合规质检拦截第 3 章偏离风险 · 等待修订',
-    coverage: 92
-  },
-  {
-    role: '技术主笔',
-    time: '14:03:04',
-    tag: '实时修订',
-    text: '已收到，正在重写第 3.2 节运维保障矩阵并补齐历史中标业绩索引…',
-    status: '技术主笔重写中…',
-    statusClass: 'is-writing',
-    sandboxClass: 'state-building',
-    sandboxTitle: '成稿包整理中',
-    sandboxMeta: '同步更新正文、评分索引与业绩附件',
-    coverage: 98
-  },
-  {
-    role: '交付统筹',
-    time: '14:03:48',
-    tag: '复检通过',
-    tone: 'verified',
-    text: '复检通过（评分覆盖率 100%），已同步生成成稿包 v1.0 至专属文件沙箱。',
-    status: '复检通过 · 已锁定',
-    statusClass: 'is-verified',
-    sandboxClass: 'state-ready',
-    sandboxTitle: '成稿包 v1.0 · 3 份文件就绪',
-    sandboxMeta: 'SHA-256 verified · 加密独立工作空间',
-    coverage: 100
-  }
-];
-
-const AGENTS = [
-  { id: 'analyst', role: '审标拆解员', glyph: '审', activity: ['拆解 42 项细则', '锁定偏离条款', '同步响应矩阵', '完成评分覆盖'] },
-  { id: 'qa', role: '合规质检', glyph: '质', activity: ['核对响应证据', '拦截 3 章偏离', '复核修订内容', '逐项验收通过'] },
-  { id: 'writer', role: '技术主笔', glyph: '笔', activity: ['梳理原稿章节', '定位退回问题', '重写 3.2 节矩阵', '成稿已锁定'] },
-  { id: 'coordinator', role: '交付统筹', glyph: '统', activity: ['建立交付清单', '等待风险修订', '整理附件索引', '同步成稿 v1.0'] }
-];
-
-const ROLE_GLYPHS = { 审标拆解员: '审', 合规质检: '质', 技术主笔: '笔', 交付统筹: '统' };
-
-const FILE_NAMES = ['技术方案正文_v1.0.docx', '评分响应索引.xlsx', '合规复核报告.pdf'];
-const OLD_TEXT = '原稿摘录：拟采用常规远程巡检与按需派单，故障响应不超过 4 小时。';
-const NEW_TEXT = '修订成稿：项目配置本地驻场服务团队 15 人，提供 7×24 小时全时值守；接报后 15 分钟内响应、30 分钟内到场处置，并按 SLA 要求完成故障分级、升级与闭环记录（附历史中标业绩索引 P.184）。';
-
 function setText(root, selector, value) {
   const element = root.querySelector(selector);
   if (element) element.textContent = value;
@@ -405,14 +341,10 @@ export function createStorefrontController({
   const storefront = doc.querySelector('#layer-storefront');
   const app = doc.querySelector('#app');
   const stage = doc.querySelector('#hero-teamwork-stage');
-  const stageButtons = [...doc.querySelectorAll('#tw-steps [data-stage-step]')];
+  const hero3d = stage ? createHero3DStudio(stage, { beatDurationMs: 4800 }) : null;
   const listeners = [];
-  let activeStage = 0;
-  let timer = null;
-  let stagePaused = false;
   let activeCase = null;
   let lastModalFocus = null;
-  let destroyed = false;
   let filter = 'all';
 
   const listen = (element, event, handler, options) => {
@@ -430,178 +362,17 @@ export function createStorefrontController({
     }
   };
 
-  function stopTimer() {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-  }
-
-  function scheduleNext() {
-    stopTimer();
-    if (destroyed || stagePaused) return;
-    timer = setTimeout(() => {
-      renderStage((activeStage + 1) % STAGES.length);
-      scheduleNext();
-    }, 4800);
-  }
-
-  function renderAgents(index) {
-    const strip = doc.querySelector('#tw-agents-strip');
-    if (!strip) return;
-    strip.replaceChildren();
-
-    AGENTS.forEach((agent, agentIndex) => {
-      const pill = makeElement('div', 'tw-agent-pill');
-      pill.dataset.agentId = agent.id;
-      pill.setAttribute('role', 'listitem');
-      const statusDot = makeElement('span', 'tw-agent-dot');
-      statusDot.setAttribute('aria-hidden', 'true');
-      const details = makeElement('span', 'tw-agent-text');
-      const name = makeElement('span', 'tw-agent-name', agent.role);
-      const activity = makeElement('span', 'tw-agent-activity', agent.activity[index]);
-      details.append(name, activity);
-      pill.append(statusDot, details);
-
-      if (agentIndex < index) pill.classList.add('is-done');
-      else if (agentIndex === index) pill.classList.add(index === 1 ? 'is-flagging' : 'is-active');
-
-      strip.append(pill);
-    });
-  }
-
-  function renderFeed(index) {
-    const feed = doc.querySelector('#tw-feed');
-    if (!feed) return;
-    feed.replaceChildren();
-
-    STAGES.forEach((item, itemIndex) => {
-      const row = makeElement('article', 'tw-msg');
-      row.dataset.step = String(itemIndex);
-      row.classList.add(itemIndex < index ? 'is-past' : itemIndex === index ? 'is-current' : 'is-upcoming');
-      if (item.tone) row.classList.add(`is-${item.tone}`);
-
-      const avatar = makeElement('span', 'tw-msg-avatar', ROLE_GLYPHS[item.role] || item.role[0]);
-      avatar.setAttribute('aria-hidden', 'true');
-
-      const bodyWrap = makeElement('div', 'tw-msg-body');
-      const heading = makeElement('div', 'tw-msg-head');
-      heading.append(
-        makeElement('span', 'tw-msg-role', item.role),
-        makeElement('span', 'tw-msg-tag', item.tag),
-        makeElement('time', 'tw-msg-time', item.time)
-      );
-      bodyWrap.append(heading, makeElement('p', 'tw-msg-text', item.text));
-      row.append(avatar, bodyWrap);
-      feed.append(row);
-    });
-  }
-
-  function renderSteps(index) {
-    stageButtons.forEach(button => {
-      const stepIndex = Number(button.dataset.stageStep);
-      const current = stepIndex === index;
-      button.classList.remove('is-active', 'is-current', 'is-past');
-      if (current) {
-        // Restart CSS keyframe smoothly for the active step progress bar
-        void button.offsetWidth;
-        button.classList.add('is-active', 'is-current');
-      } else if (stepIndex < index) {
-        button.classList.add('is-past');
-      }
-      button.setAttribute('aria-pressed', String(current));
-      button.setAttribute('aria-current', current ? 'step' : 'false');
-    });
-  }
-
-  function renderDocument(index) {
-    const state = STAGES[index];
-    const status = setText(doc, '#tw-doc-status', state.status);
-    if (status) {
-      status.classList.remove('is-review', 'is-reject', 'is-writing', 'is-verified');
-      status.classList.add(state.statusClass);
-    }
-
-    const surface = doc.querySelector('#tw-doc-surface');
-    const oldLine = surface?.querySelector('.tw-diff-old');
-    const newLine = surface?.querySelector('.tw-diff-new');
-    if (oldLine) {
-      oldLine.textContent = OLD_TEXT;
-      oldLine.classList.remove('is-inspecting', 'is-flagged', 'is-struck');
-      if (index === 0) oldLine.classList.add('is-inspecting');
-      if (index === 1) oldLine.classList.add('is-flagged');
-      if (index >= 2) oldLine.classList.add('is-struck');
-      if (index === 1) {
-        const flag = makeElement('span', 'tw-diff-tag', '偏离红线');
-        oldLine.append(flag);
-      }
-    }
-    if (newLine) {
-      newLine.textContent = NEW_TEXT;
-      newLine.classList.remove('is-visible', 'is-entering', 'is-verified');
-      if (index >= 2) newLine.classList.add('is-visible');
-      if (index === 2) {
-        newLine.classList.add('is-entering');
-        requestAnimationFrame(() => {
-          if (newLine.isConnected && activeStage === 2) newLine.classList.remove('is-entering');
-        });
-      }
-      if (index === 3) newLine.classList.add('is-verified');
-    }
-
-    const verify = doc.querySelector('#tw-doc-verify');
-    if (verify) {
-      verify.textContent = '✓ 已与评分项 4.2 及偏离表第 7 条逐项核对';
-      verify.classList.toggle('is-visible', index === 3);
-      verify.setAttribute('aria-hidden', index === 3 ? 'false' : 'true');
-    }
-  }
-
-  function renderSandbox(index) {
-    const state = STAGES[index];
-    const sandbox = doc.querySelector('#tw-sandbox');
-    if (sandbox) {
-      sandbox.classList.remove('state-checking', 'state-flagged', 'state-building', 'state-ready');
-      sandbox.classList.add(state.sandboxClass);
-    }
-    setText(doc, '#tw-sandbox-title', state.sandboxTitle);
-    setText(doc, '#tw-sandbox-meta', state.sandboxMeta);
-
-    const files = doc.querySelector('#tw-sandbox-files');
-    if (files) {
-      files.replaceChildren();
-      FILE_NAMES.forEach(name => {
-        const chip = makeElement('span', 'tw-file-chip', name);
-        if (index === 3) chip.classList.add('is-ready');
-        files.append(chip);
-      });
-    }
-    const coverage = doc.querySelector('#tw-coverage-val');
-    if (coverage) coverage.textContent = `${state.coverage}%`;
-    const fill = doc.querySelector('#tw-coverage-fill');
-    if (fill) {
-      fill.style.width = `${state.coverage}%`;
-      fill.classList.toggle('is-complete', index === 3);
-    }
-  }
-
-  function renderStage(index) {
-    activeStage = Math.max(0, Math.min(STAGES.length - 1, Number(index) || 0));
-    renderAgents(activeStage);
-    renderFeed(activeStage);
-    renderSteps(activeStage);
-    renderDocument(activeStage);
-    renderSandbox(activeStage);
-  }
-
   function showStorefront({ preserveScroll = false } = {}) {
     if (storefront) storefront.classList.remove('hidden');
     if (app) app.classList.add('hidden');
     body?.classList.remove('is-workroom-mode');
+    hero3d?.resume();
+    requestAnimationFrame(() => hero3d?.resize());
     if (!preserveScroll) window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   function showWorkroom() {
+    hero3d?.pause();
     if (storefront) storefront.classList.add('hidden');
     if (app) app.classList.remove('hidden');
     body?.classList.add('is-workroom-mode');
@@ -784,40 +555,6 @@ export function createStorefrontController({
     doc.querySelector('#cosmos-gallery')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
 
-  for (const button of stageButtons) {
-    listen(button, 'click', () => {
-      renderStage(Number(button.dataset.stageStep));
-      scheduleNext();
-    });
-  }
-
-  if (stage) {
-    listen(stage, 'pointerenter', () => {
-      stagePaused = true;
-      stage.classList.add('is-paused');
-      stopTimer();
-    });
-    listen(stage, 'pointerleave', () => {
-      stagePaused = stage.contains(doc.activeElement);
-      if (!stagePaused) {
-        stage.classList.remove('is-paused');
-        scheduleNext();
-      }
-    });
-    listen(stage, 'focusin', () => {
-      stagePaused = true;
-      stage.classList.add('is-paused');
-      stopTimer();
-    });
-    listen(stage, 'focusout', event => {
-      if (!stage.contains(event.relatedTarget) && !stage.matches(':hover')) {
-        stagePaused = false;
-        stage.classList.remove('is-paused');
-        scheduleNext();
-      }
-    });
-  }
-
   const filters = doc.querySelector('#cosmos-filters');
   if (filters) {
     listen(filters, 'click', event => {
@@ -869,15 +606,12 @@ export function createStorefrontController({
     }
   });
 
-  renderStage(0);
   renderGallery();
-  scheduleNext();
 
   function destroy() {
-    destroyed = true;
-    stopTimer();
+    hero3d?.destroy();
     listeners.splice(0).forEach(remove => remove());
   }
 
-  return { showStorefront, showWorkroom, openCaseModal, closeCaseModal, destroy };
+  return { showStorefront, showWorkroom, openCaseModal, closeCaseModal, hero3d, destroy };
 }

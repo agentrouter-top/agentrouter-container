@@ -1189,11 +1189,17 @@ export function createContainerRuntimeServer(options: {
     }
 
     const contentType = staticMimeType(targetPath)
+    const isVendorAsset = cleanRel.startsWith('vendor/') && /\.(js|mjs)$/i.test(targetPath)
     const isMediaAsset = /\.(webp|png|jpe?g|gif|avif|svg|ico|woff2?)$/i.test(targetPath)
+    const cacheControl = isVendorAsset
+      ? 'public, max-age=86400'
+      : isMediaAsset
+        ? 'public, max-age=3600'
+        : 'no-cache'
     res.writeHead(200, {
       'Content-Type': contentType,
       'Content-Length': String(content.byteLength),
-      'Cache-Control': isMediaAsset ? 'public, max-age=3600' : 'no-cache',
+      'Cache-Control': cacheControl,
     })
     res.end(headOnly ? undefined : content)
   }

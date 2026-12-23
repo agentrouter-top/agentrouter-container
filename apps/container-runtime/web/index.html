@@ -60,166 +60,134 @@
           </div>
         </div>
 
-        <!-- Obsidian-Glass Multi-Agent TeamWork Studio Stage -->
-        <div id="hero-teamwork-stage" class="tw-stage" aria-label="多 Agent 实时协同工作演示">
-          <div class="tw-rail">
-            <div class="tw-rail-left">
-              <span class="tw-rail-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span class="tw-rail-title">专属独立工作空间 · 华东智造园区千万级运维技术标</span>
-            </div>
-            <div class="tw-rail-right">
-              <span class="tw-live-badge"><span class="tw-live-dot"></span>4 位专员协作中 · 最高支持 12 位并发</span>
-            </div>
-          </div>
+        <!-- Sunlit 3D Multi-Agent Studio Diorama Stage -->
+        <div
+          id="hero-teamwork-stage"
+          class="h3d-stage"
+          role="region"
+          aria-label="序章 · 标书智能交付空间，四位专业 Agent 实时协同"
+          data-beat="0"
+          data-tone="indigo"
+        >
+          <canvas class="h3d-canvas" aria-hidden="true"></canvas>
 
-          <div class="tw-grid">
-            <!-- Left: collaboration -->
-            <div class="tw-collab-pane">
-              <div id="tw-agents-strip" class="tw-agents-strip" role="list" aria-label="协作专员">
-                <div class="tw-agent-pill is-active" data-agent-id="analyst" role="listitem">
-                  <span class="tw-agent-dot" aria-hidden="true"></span>
-                  <span class="tw-agent-text">
-                    <span class="tw-agent-name">审标拆解员</span>
-                    <span class="tw-agent-activity">拆解评分细则 42 项</span>
-                  </span>
-                </div>
-                <div class="tw-agent-pill" data-agent-id="qa" role="listitem">
-                  <span class="tw-agent-dot" aria-hidden="true"></span>
-                  <span class="tw-agent-text">
-                    <span class="tw-agent-name">合规质检</span>
-                    <span class="tw-agent-activity">待命 · 偏离表比对</span>
-                  </span>
-                </div>
-                <div class="tw-agent-pill" data-agent-id="writer" role="listitem">
-                  <span class="tw-agent-dot" aria-hidden="true"></span>
-                  <span class="tw-agent-text">
-                    <span class="tw-agent-name">技术主笔</span>
-                    <span class="tw-agent-activity">待命 · 第 3 章</span>
-                  </span>
-                </div>
-                <div class="tw-agent-pill" data-agent-id="coordinator" role="listitem">
-                  <span class="tw-agent-dot" aria-hidden="true"></span>
-                  <span class="tw-agent-text">
-                    <span class="tw-agent-name">交付统筹</span>
-                    <span class="tw-agent-activity">待命 · 成稿打包</span>
-                  </span>
-                </div>
-              </div>
-
-              <div id="tw-feed" class="tw-feed" aria-live="polite">
-                <article class="tw-msg is-current" data-step="0">
-                  <span class="tw-msg-avatar" aria-hidden="true">审</span>
-                  <div class="tw-msg-body">
-                    <div class="tw-msg-head">
-                      <span class="tw-msg-role">审标拆解员</span>
-                      <span class="tw-msg-tag">评分拆解</span>
-                      <time class="tw-msg-time">14:02:11</time>
-                    </div>
-                    <p class="tw-msg-text">第 14 页评分项 4.2 要求明确本地驻场 15 人与 30 分钟响应承诺，原方案未覆盖。</p>
-                  </div>
-                </article>
-                <article class="tw-msg is-upcoming is-reject" data-step="1">
-                  <span class="tw-msg-avatar" aria-hidden="true">质</span>
-                  <div class="tw-msg-body">
-                    <div class="tw-msg-head">
-                      <span class="tw-msg-role">合规质检</span>
-                      <span class="tw-msg-tag">退回重写</span>
-                      <time class="tw-msg-time">14:02:29</time>
-                    </div>
-                    <p class="tw-msg-text">技术方案第 3 章参数偏弱，与招标偏离表第 7 条不一致 — 退回重写。</p>
-                  </div>
-                </article>
-                <article class="tw-msg is-upcoming" data-step="2">
-                  <span class="tw-msg-avatar" aria-hidden="true">笔</span>
-                  <div class="tw-msg-body">
-                    <div class="tw-msg-head">
-                      <span class="tw-msg-role">技术主笔</span>
-                      <span class="tw-msg-tag">实时修订</span>
-                      <time class="tw-msg-time">14:03:04</time>
-                    </div>
-                    <p class="tw-msg-text">已收到，正在重写第 3.2 节运维保障矩阵并补齐历史中标业绩索引…</p>
-                  </div>
-                </article>
-                <article class="tw-msg is-upcoming is-verified" data-step="3">
-                  <span class="tw-msg-avatar" aria-hidden="true">统</span>
-                  <div class="tw-msg-body">
-                    <div class="tw-msg-head">
-                      <span class="tw-msg-role">交付统筹</span>
-                      <span class="tw-msg-tag">复检通过</span>
-                      <time class="tw-msg-time">14:03:48</time>
-                    </div>
-                    <p class="tw-msg-text">复检通过（评分覆盖率 100%），已同步生成成稿包 v1.0 至专属文件沙箱。</p>
-                  </div>
-                </article>
-              </div>
-
-              <div id="tw-steps" class="tw-steps" role="group" aria-label="协作阶段">
-                <button type="button" class="stage-step-btn is-active" data-stage-step="0" aria-pressed="true">
-                  <span class="tw-step-bar" aria-hidden="true"></span>
-                  <span class="tw-step-num">01</span>
-                  <span class="tw-step-label">审标拆解</span>
-                </button>
-                <button type="button" class="stage-step-btn" data-stage-step="1" aria-pressed="false">
-                  <span class="tw-step-bar" aria-hidden="true"></span>
-                  <span class="tw-step-num">02</span>
-                  <span class="tw-step-label">偏离拦截</span>
-                </button>
-                <button type="button" class="stage-step-btn" data-stage-step="2" aria-pressed="false">
-                  <span class="tw-step-bar" aria-hidden="true"></span>
-                  <span class="tw-step-num">03</span>
-                  <span class="tw-step-label">并行重写</span>
-                </button>
-                <button type="button" class="stage-step-btn" data-stage-step="3" aria-pressed="false">
-                  <span class="tw-step-bar" aria-hidden="true"></span>
-                  <span class="tw-step-num">04</span>
-                  <span class="tw-step-label">沙箱交付</span>
-                </button>
-              </div>
+          <div class="h3d-overlay" aria-hidden="true">
+            <div class="h3d-studio-pill">
+              <span class="h3d-live-dot"></span>
+              <span>专属专业工作环境 · 多 Agent 实时协同</span>
             </div>
 
-            <!-- Right: live workspace -->
-            <div class="tw-workspace-pane">
-              <div class="tw-doc-head">
-                <span class="tw-doc-chapter">第 3.2 节 · 运维保障矩阵</span>
-                <span id="tw-doc-status" class="tw-doc-status is-review">评分项 4.2 待补全</span>
-              </div>
+            <div class="h3d-hint">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 20 20"
+                fill="none"
+                xmlns="http://www.w3.org/2000/svg"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4 6.5C1 8 1 11.5 4.5 13S14 15 17 12M4 6.5v4M4 6.5 8 7M16 5.5C13 4 9 4 7 4.5M16 5.5l-1 3M16 5.5l-3-1"
+                  stroke="currentColor"
+                  stroke-width="1.35"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <span>拖动可旋转视角</span>
+            </div>
 
-              <div id="tw-doc-surface" class="tw-doc-surface">
-                <p class="tw-doc-context">
-                  <span class="tw-doc-ref">招标文件 P.14</span>评分项 4.2「本地化运维服务能力」· 8 分 · 需明确驻场规模与响应时限
-                </p>
-                <p class="tw-diff-old is-inspecting">原稿摘录：项目拟安排常规远程巡检与按需派单支持，故障响应时限原则上不超过 4 小时。</p>
-                <p class="tw-diff-new">修订成稿：项目配置本地驻场服务团队 15 人，提供 7×24 小时全时值守；接报后 15 分钟内响应、30 分钟内到场处置，并按 SLA 要求完成故障分级、升级与闭环记录（附历史中标业绩索引 P.184）。</p>
-                <p id="tw-doc-verify" class="tw-doc-verify">✓ 已与评分项 4.2 及偏离表第 7 条逐项核对</p>
-              </div>
+            <div class="h3d-bubbles">
+              <svg
+                class="h3d-stems"
+                xmlns="http://www.w3.org/2000/svg"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+              >
+                <path class="h3d-stem-shadow"></path>
+                <path class="h3d-stem"></path>
+                <circle class="h3d-stem-dot" r="3"></circle>
+              </svg>
 
-              <div class="tw-meta-footer">
-                <div class="tw-coverage">
-                  <div class="tw-coverage-head">
-                    <span class="tw-coverage-label">评分细则覆盖率</span>
-                    <span id="tw-coverage-val" class="tw-coverage-val">92%</span>
-                  </div>
-                  <div class="tw-coverage-track" aria-hidden="true">
-                    <span id="tw-coverage-fill" class="tw-coverage-fill" style="width: 92%"></span>
-                  </div>
-                  <span class="tw-coverage-caption">42 项评分细则 · 逐条响应索引</span>
-                </div>
+              <span class="h3d-role-tag" data-role="0">审标拆解员</span>
+              <span class="h3d-role-tag" data-role="1">合规质检</span>
+              <span class="h3d-role-tag" data-role="2">技术主笔</span>
+              <span class="h3d-role-tag" data-role="3">交付统筹</span>
 
-                <div id="tw-sandbox" class="tw-sandbox state-checking">
-                  <div class="tw-sandbox-head">
-                    <span class="tw-sandbox-dot" aria-hidden="true"></span>
-                    <span id="tw-sandbox-title" class="tw-sandbox-title">资料核对中</span>
-                  </div>
-                  <span id="tw-sandbox-meta" class="tw-sandbox-meta">解析 186 页招标文件 · 42 项评分细则</span>
-                  <div id="tw-sandbox-files" class="tw-sandbox-files">
-                    <span class="tw-file-chip">技术方案正文_v1.0.docx</span>
-                    <span class="tw-file-chip">评分响应索引.xlsx</span>
-                    <span class="tw-file-chip">合规复核报告.pdf</span>
-                  </div>
-                </div>
+              <div class="h3d-bubble" data-tone="indigo">
+                <div class="h3d-bubble-tag">审标拆解员</div>
+                <div class="h3d-bubble-text">第 14 页评分项 4.2 缺 15 人驻场承诺</div>
               </div>
             </div>
           </div>
+
+          <div class="h3d-fallback" hidden>
+            <div class="h3d-fallback-art" aria-hidden="true">
+              <span class="h3d-fallback-orbit h3d-fallback-orbit-a"></span>
+              <span class="h3d-fallback-orbit h3d-fallback-orbit-b"></span>
+              <div class="h3d-fallback-mark">序</div>
+            </div>
+
+            <strong>专属标书智能交付空间</strong>
+            <p>审标拆解、合规复检、专业修订与成稿交付，协同有序。</p>
+
+            <div class="h3d-fallback-agents" aria-hidden="true">
+              <span>审标拆解员</span>
+              <span>合规质检</span>
+              <span>技术主笔</span>
+              <span>交付统筹</span>
+            </div>
+          </div>
+
+          <nav id="tw-steps" aria-label="标书智能交付流程">
+            <button
+              type="button"
+              class="stage-step-btn is-active"
+              data-stage-step="0"
+              aria-current="step"
+            >
+              <span class="h3d-step-no">01</span>
+              <span class="h3d-step-label">审标拆解</span>
+              <span class="h3d-step-bar" aria-hidden="true"></span>
+            </button>
+
+            <button
+              type="button"
+              class="stage-step-btn"
+              data-stage-step="1"
+            >
+              <span class="h3d-step-no">02</span>
+              <span class="h3d-step-label">退回重写</span>
+              <span class="h3d-step-bar" aria-hidden="true"></span>
+            </button>
+
+            <button
+              type="button"
+              class="stage-step-btn"
+              data-stage-step="2"
+            >
+              <span class="h3d-step-no">03</span>
+              <span class="h3d-step-label">并行修订</span>
+              <span class="h3d-step-bar" aria-hidden="true"></span>
+            </button>
+
+            <button
+              type="button"
+              class="stage-step-btn"
+              data-stage-step="3"
+            >
+              <span class="h3d-step-no">04</span>
+              <span class="h3d-step-label">成稿交付</span>
+              <span class="h3d-step-bar" aria-hidden="true"></span>
+            </button>
+          </nav>
+
+          <span
+            class="h3d-sr"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          ></span>
         </div>
       </section>
 
