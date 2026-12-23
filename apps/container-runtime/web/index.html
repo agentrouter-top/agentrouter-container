@@ -344,7 +344,7 @@
               <div id="case-modal-trail" class="case-trail"></div>
             </section>
             <section class="case-modal-section">
-              <h3 class="case-modal-section-title"><span>04</span>交付沙箱成稿包</h3>
+              <h3 class="case-modal-section-title"><span>04</span>项目空间成稿包</h3>
               <div id="case-modal-files" class="case-files"></div>
             </section>
           </div>
@@ -414,7 +414,10 @@
     <!-- Contextual Banner (e.g. Payment unlocked / Sandbox purged) -->
     <div id="workroom-banner" class="studio-banner hidden" role="status"></div>
 
-    <main class="studio-main">
+    <!-- Universal Dual-Pane Workspace Split (Left Chat + Right Pluggable Artifact Canvas) -->
+    <div id="workspace-split" class="workspace-split">
+      <div class="workspace-chat-pane">
+        <main class="studio-main">
       <!-- 1. Zero-Login Consultation Welcome View -->
       <section id="view-welcome" class="welcome-scroll">
         <div class="welcome-container">
@@ -475,6 +478,10 @@
             <span id="workroom-phase-text" class="workroom-phase-text"></span>
           </div>
           <div class="workroom-subheader-actions">
+            <button id="btn-open-canvas" type="button" class="compact-pill-btn compact-pill-canvas hidden">
+              <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 3.5h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1zM10.5 3.5v13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" /></svg>
+              <span>成果画布</span>
+            </button>
             <button id="btn-studio-drawer" type="button" class="compact-pill-btn">
               进度与文件
             </button>
@@ -557,10 +564,11 @@
       </section>
     </main>
 
-    <!-- Sticky Bottom Voice + Text Composer -->
-    <footer id="composer-dock" class="composer-dock">
-      <div class="composer-inner">
-        <div id="composer-attachments-strip" class="composer-attachments hidden"></div>
+        <!-- Sticky Bottom Voice + Text Composer -->
+        <footer id="composer-dock" class="composer-dock">
+          <div class="composer-inner">
+            <div id="composer-quote-bar" class="composer-quote-bar hidden" role="status" aria-live="polite"></div>
+            <div id="composer-attachments-strip" class="composer-attachments hidden"></div>
 
         <div class="composer-toolbar-row">
           <button
@@ -618,6 +626,23 @@
         </form>
       </div>
     </footer>
+      </div>
+
+      <div
+        id="workspace-resizer"
+        class="workspace-resizer hidden"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整对话区与成果画布宽度"
+        tabindex="0"
+      ></div>
+
+      <aside
+        id="workspace-canvas-pane"
+        class="workspace-canvas-pane hidden"
+        aria-label="项目空间成果画布"
+      ></aside>
+    </div>
 
     <!-- Floating Recording HUD -->
     <div id="voice-hud" class="voice-hud hidden" role="status" aria-live="assertive">
@@ -758,6 +783,9 @@
       </div>
     </div>
   </div>
+
+  <!-- Dedicated Print Container for Clean A4 Canvas Printout / Save-as-PDF -->
+  <div id="print-canvas-root" class="print-canvas-root" aria-hidden="true"></div>
 
   <script type="module" src="/app.js"></script>
 </body>

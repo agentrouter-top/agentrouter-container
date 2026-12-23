@@ -39,11 +39,18 @@ import {
   stopActiveVoicePlayback,
 } from './modules/voice-bubble.js'
 import { createVoiceRecorder } from './modules/voice-recorder.js'
+import {
+  createWorkspaceCanvasController,
+  isCanvasPreviewableFile,
+  registerCanvasViewer,
+} from './modules/workspace-canvas.js'
+import { registerDocumentViewers } from './modules/viewers/doc-canvas-viewer.js'
 
 const el = (id) => document.getElementById(id)
 
 let voiceRecorder = null
 let storefront = null
+let workspaceCanvas = null
 let sendingMessage = false
 const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
 
@@ -206,6 +213,8 @@ function setViewMode(mode) {
 
   if (mode !== 'workroom') {
     stopActiveVoicePlayback()
+    workspaceCanvas?.close()
+    clearComposerQuote()
     state.closeSse?.()
     state.closeSse = null
     state.studioStatus = null
@@ -218,6 +227,7 @@ function setViewMode(mode) {
   }
   renderQuotaSurfaces()
   updateComposerLockAndDisabled()
+  updateOpenCanvasButton()
 }
 
 function enterWorkroomLayer() {
@@ -227,10 +237,111 @@ function enterWorkroomLayer() {
 
 function returnToStorefrontLayer() {
   closeAllDrawers()
+  workspaceCanvas?.close()
   stopActiveVoicePlayback()
   state.layer = 'storefront'
   renderStorefrontNavCta()
   storefront?.showStorefront()
+}
+
+function renderComposerQuoteBar() {
+  const bar = el('composer-quote-bar')
+  if (!bar) return
+  bar.replaceChildren()
+  const q = state.activeQuote
+  if (!q || !q.selectedText) {
+    bar.classList.add('hidden')
+    return
+  }
+
+  bar.classList.remove('hidden')
+
+  const body = document.createElement('div')
+  body.className = 'composer-quote-content'
+
+  const metaLine = document.createElement('div')
+  metaLine.className = 'composer-quote-meta'
+
+  const badge = document.createElement('span')
+  badge.className = 'composer-quote-badge'
+  badge.textContent = '引用修订'
+
+  const source = document.createElement('span')
+  source.className = 'composer-quote-source'
+  const cleanName = String(q.filename || '').replace(/\.[^.]+$/, '')
+  source.textContent = q.sectionTitle ? `${cleanName} · ${q.sectionTitle}` : q.filename
+  metaLine.append(badge, source)
+
+  const excerpt = document.createElement('div')
+  excerpt.className = 'composer-quote-excerpt'
+  excerpt.textContent = `“${q.selectedText}”`
+
+  body.append(metaLine, excerpt)
+
+  const dismissBtn = document.createElement('button')
+  dismissBtn.type = 'button'
+  dismissBtn.className = 'composer-quote-dismiss'
+  dismissBtn.setAttribute('aria-label', '取消引用')
+  dismissBtn.title = '取消引用'
+  dismissBtn.textContent = '×'
+  dismissBtn.addEventListener('click', () => clearComposerQuote())
+
+  bar.append(body, dismissBtn)
+}
+
+function setComposerQuote(quote) {
+  if (!quote || !quote.selectedText) {
+    clearComposerQuote()
+    return
+  }
+  state.activeQuote = {
+    fileId: quote.fileId || '',
+    filename: quote.filename || '交付文档',
+    sectionTitle: quote.sectionTitle || '',
+    selectedText: String(quote.selectedText).replace(/\s+/g, ' ').trim(),
+  }
+  renderComposerQuoteBar()
+  if (state.composerMode === 'text') {
+    const input = el('chat-input')
+    if (input && !input.disabled) {
+      input.focus()
+    }
+  }
+  showToast('已加入修改引用，直接输入或按住语音说明调整要求', 'info', 2600)
+}
+
+function clearComposerQuote() {
+  state.activeQuote = null
+  renderComposerQuoteBar()
+}
+
+function buildQuotedMessageBody(userText, quote, { isVoice = false } = {}) {
+  if (!quote || !quote.selectedText) return userText
+  const cleanSnippet = String(quote.selectedText).replace(/\s+/g, ' ').trim()
+  const headerParts = [`文件：${quote.filename}`]
+  if (quote.sectionTitle) {
+    headerParts.push(`章节：${quote.sectionTitle}`)
+  }
+  const quotePrefix = `> 【引用修订】${headerParts.join('｜')}\n> 原文片段：“${cleanSnippet}”`
+  if (isVoice) {
+    return `${quotePrefix}\n\n${userText}`
+  }
+  return userText ? `${quotePrefix}\n\n用户修改意见：${userText}` : quotePrefix
+}
+
+function updateOpenCanvasButton() {
+  const btn = el('btn-open-canvas')
+  if (!btn) return
+  const previewable = workspaceCanvas?.getPreviewableFiles() || []
+  const shouldShow = state.viewMode === 'workroom' && previewable.length > 0
+  btn.classList.toggle('hidden', !shouldShow)
+  btn.classList.toggle('is-active', Boolean(workspaceCanvas?.isOpen()))
+}
+
+function openFileInWorkspaceCanvas(fileOrId, options = {}) {
+  if (!workspaceCanvas) return
+  closeAllDrawers()
+  void workspaceCanvas.openFile(fileOrId, options)
 }
 
 function applyBranding(def) {
@@ -565,6 +676,7 @@ async function openProject(projectId) {
   state.activeProjectId = projectId
   rememberActiveProjectId(projectId)
   state.composerPendingFiles = []
+  clearComposerQuote()
   renderComposerAttachments()
   showBanner('')
 
@@ -576,6 +688,12 @@ async function openProject(projectId) {
   state.studioStatus = detail.project?.studioStatus || null
   state.usageSummary = detail.project?.usageSummary || null
   state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false)
+
+  workspaceCanvas?.setProjectContext({
+    project: state.activeProject,
+    files: state.activeFiles,
+    events: state.events,
+  })
 
   enterWorkroomLayer()
   setViewMode('workroom')
@@ -613,6 +731,7 @@ async function openProject(projectId) {
           files: state.activeFiles,
           studioStatus: state.studioStatus,
           onPurge: handlePurgeActiveProject,
+          onOpenFileInCanvas: openFileInWorkspaceCanvas,
         })
       }
     },
@@ -712,6 +831,13 @@ function renderWorkroomChrome() {
   renderQuotaSurfaces()
   updateComposerLockAndDisabled()
 
+  workspaceCanvas?.setProjectContext({
+    project: proj,
+    files: state.activeFiles,
+    events: state.events,
+  })
+  updateOpenCanvasButton()
+
   renderStudioStrip(el('studio-status-strip'), {
     project: proj,
     definition: state.definition,
@@ -725,6 +851,7 @@ function renderWorkroomChrome() {
     files: state.activeFiles,
     studioStatus: state.studioStatus,
     onPurge: handlePurgeActiveProject,
+    onOpenFileInCanvas: openFileInWorkspaceCanvas,
   })
 }
 
@@ -736,44 +863,76 @@ function openStudioProgressDrawer() {
     files: state.activeFiles,
     studioStatus: state.studioStatus,
     onPurge: handlePurgeActiveProject,
+    onOpenFileInCanvas: openFileInWorkspaceCanvas,
   })
   openDrawer('drawer-studio')
+}
+
+function appendInlineFormattedTokens(targetEl, line) {
+  const tokenRegex = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g
+  let lastIndex = 0
+  let match
+  tokenRegex.lastIndex = 0
+  while ((match = tokenRegex.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      targetEl.appendChild(document.createTextNode(line.slice(lastIndex, match.index)))
+    }
+    const token = match[0]
+    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      const strong = document.createElement('strong')
+      strong.textContent = token.slice(2, -2)
+      targetEl.appendChild(strong)
+    } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+      const code = document.createElement('code')
+      code.textContent = token.slice(1, -1)
+      targetEl.appendChild(code)
+    } else {
+      targetEl.appendChild(document.createTextNode(token))
+    }
+    lastIndex = match.index + token.length
+  }
+  if (lastIndex < line.length) {
+    targetEl.appendChild(document.createTextNode(line.slice(lastIndex)))
+  }
 }
 
 function renderFormattedText(containerEl, text) {
   if (!containerEl || !text) return
   const lines = String(text).split(/\r?\n/)
-  const tokenRegex = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g
+  let i = 0
+  let hasPriorText = false
 
-  lines.forEach((line, lineIdx) => {
-    if (lineIdx > 0) {
+  while (i < lines.length) {
+    const line = lines[i]
+    if (/^>\s?/.test(line)) {
+      const quoteBlock = document.createElement('div')
+      quoteBlock.className = 'msg-quote-block'
+      let qIdx = 0
+      while (i < lines.length && /^>\s?/.test(lines[i])) {
+        const qLine = lines[i].replace(/^>\s?/, '')
+        const p = document.createElement('div')
+        p.className = qIdx === 0 && qLine.includes('【引用修订】') ? 'msg-quote-head' : 'msg-quote-line'
+        appendInlineFormattedTokens(p, qLine)
+        quoteBlock.appendChild(p)
+        qIdx += 1
+        i += 1
+      }
+      containerEl.appendChild(quoteBlock)
+      // Consume one blank separator line right after quote block for tight vertical rhythm
+      if (i < lines.length && lines[i].trim() === '') {
+        i += 1
+      }
+      hasPriorText = false
+      continue
+    }
+
+    if (hasPriorText) {
       containerEl.appendChild(document.createElement('br'))
     }
-    let lastIndex = 0
-    let match
-    tokenRegex.lastIndex = 0
-    while ((match = tokenRegex.exec(line)) !== null) {
-      if (match.index > lastIndex) {
-        containerEl.appendChild(document.createTextNode(line.slice(lastIndex, match.index)))
-      }
-      const token = match[0]
-      if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
-        const strong = document.createElement('strong')
-        strong.textContent = token.slice(2, -2)
-        containerEl.appendChild(strong)
-      } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
-        const code = document.createElement('code')
-        code.textContent = token.slice(1, -1)
-        containerEl.appendChild(code)
-      } else {
-        containerEl.appendChild(document.createTextNode(token))
-      }
-      lastIndex = match.index + token.length
-    }
-    if (lastIndex < line.length) {
-      containerEl.appendChild(document.createTextNode(line.slice(lastIndex)))
-    }
-  })
+    appendInlineFormattedTokens(containerEl, line)
+    hasPriorText = true
+    i += 1
+  }
 }
 
 function isAutoVoicePlaceholderBody(body, attachments) {
@@ -879,12 +1038,21 @@ function renderTimeline() {
           const attWrap = document.createElement('div')
           attWrap.className = 'msg-attachments'
           for (const att of fileAtts) {
+            const canPreview = isCanvasPreviewableFile(att)
             const a = document.createElement('a')
             a.className = 'msg-file-link'
             a.href = api.buildFileDownloadUrl(state.activeProjectId, att.fileId)
             a.target = '_blank'
             a.rel = 'noopener'
-            a.textContent = `${att.filename} (${formatBytes(att.bytes)})`
+            a.textContent = canPreview
+              ? `${att.filename} (${formatBytes(att.bytes)}) · 在线查看`
+              : `${att.filename} (${formatBytes(att.bytes)})`
+            if (canPreview) {
+              a.addEventListener('click', (e) => {
+                e.preventDefault()
+                openFileInWorkspaceCanvas(att)
+              })
+            }
             attWrap.appendChild(a)
           }
           bubble.appendChild(attWrap)
@@ -919,6 +1087,7 @@ function renderTimeline() {
           onEpayPayForCard: handleEpayPayForCard,
           onOpenCredits: openCreditsModal,
           onUploadFile: api.uploadProjectFile,
+          onOpenFileInCanvas: openFileInWorkspaceCanvas,
         }),
       )
     }
@@ -966,18 +1135,22 @@ async function handleSendTextMessage(rawText) {
       })
     }
 
-    const finalBody = body || `已上传 ${attachments.length} 个材料文件。`
+    const activeQuote = state.activeQuote ? { ...state.activeQuote } : null
+    const baseBody = body || `已上传 ${attachments.length} 个材料文件。`
+    const finalBody = activeQuote ? buildQuotedMessageBody(baseBody, activeQuote) : baseBody
     if (el('chat-input')) {
       el('chat-input').value = ''
       el('chat-input').style.height = 'auto'
     }
     state.composerPendingFiles = []
     renderComposerAttachments()
+    clearComposerQuote()
 
     const res = await api.postProjectMessage(project.id, {
       body: finalBody,
-      format: 'plain',
+      format: activeQuote ? 'markdown' : 'plain',
       attachments,
+      quote: activeQuote || undefined,
     })
 
     if (isNewlyCreated) {
@@ -1012,12 +1185,19 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
 
   try {
     const sec = Math.max(1, Math.round(durationMs / 1000))
+    const activeQuote = state.activeQuote ? { ...state.activeQuote } : null
     const { project, isNewlyCreated } = await createOrGetConsultProject('语音咨询需求')
     const up = await api.uploadVoiceBlob(project.id, blob, mimeType)
 
+    const voiceBody = activeQuote
+      ? buildQuotedMessageBody(`[语音修改意见 ${sec}"]`, activeQuote, { isVoice: true })
+      : `[语音消息 ${sec}"]`
+    clearComposerQuote()
+
     const res = await api.postProjectMessage(project.id, {
-      body: `[语音消息 ${sec}"]`,
-      format: 'plain',
+      body: voiceBody,
+      format: activeQuote ? 'markdown' : 'plain',
+      quote: activeQuote || undefined,
       attachments: [
         {
           fileId: up.file.id,
@@ -1322,6 +1502,17 @@ function bindListeners() {
   el('btn-studio-drawer')?.addEventListener('click', openStudioProgressDrawer)
   el('btn-close-studio')?.addEventListener('click', closeAllDrawers)
 
+  el('btn-open-canvas')?.addEventListener('click', () => {
+    if (!workspaceCanvas) return
+    if (workspaceCanvas.isOpen()) {
+      workspaceCanvas.close()
+    } else {
+      const target = workspaceCanvas.getDefaultOpenFile()
+      if (target) openFileInWorkspaceCanvas(target)
+      else showToast('当前项目暂无可在线审阅的文档', 'info')
+    }
+  })
+
   el('btn-account-drawer')?.addEventListener('click', () => {
     refreshAccountAndProjectDrawers()
     openDrawer('drawer-account')
@@ -1581,6 +1772,21 @@ async function enterWorkroomSmart() {
 }
 
 async function init() {
+  registerDocumentViewers(registerCanvasViewer)
+  workspaceCanvas = createWorkspaceCanvasController({
+    appEl: el('app'),
+    splitEl: el('workspace-split'),
+    resizerEl: el('workspace-resizer'),
+    paneEl: el('workspace-canvas-pane'),
+    onQuoteToChat: setComposerQuote,
+    onOpenStateChange: (open, file) => {
+      state.canvasOpen = open
+      state.activeCanvasFileId = file?.id || null
+      updateOpenCanvasButton()
+    },
+    onShowToast: showToast,
+  })
+
   bindListeners()
 
   storefront = createStorefrontController({
@@ -1613,6 +1819,8 @@ async function init() {
   }
   window.__enterWorkroom = () => enterWorkroomSmart()
   window.__showStorefront = () => returnToStorefrontLayer()
+  window.__openFileInCanvas = (fileOrId, opts) => workspaceCanvas?.openFile(fileOrId, opts)
+  window.__closeCanvas = () => workspaceCanvas?.close()
 
   window.addEventListener('hashchange', () => {
     if (window.location.hash === '#workroom' && state.layer !== 'workroom') {

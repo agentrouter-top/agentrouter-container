@@ -187,7 +187,10 @@ export async function uploadVoiceBlob(projectId, blob, mimeType) {
   })
 }
 
-export async function postProjectMessage(projectId, { body, format = 'plain', attachments = [], idempotencyKey }) {
+export async function postProjectMessage(
+  projectId,
+  { body, format = 'plain', attachments = [], quote = undefined, idempotencyKey },
+) {
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/events`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -195,6 +198,7 @@ export async function postProjectMessage(projectId, { body, format = 'plain', at
       body,
       format,
       attachments,
+      ...(quote ? { quote } : {}),
       idempotencyKey: idempotencyKey || generateIdempotencyKey('msg'),
     }),
   })
@@ -250,6 +254,26 @@ export async function createVaultItem({ profileId, category, title, summary, con
 export function buildFileDownloadUrl(projectId, fileId, { inline = false } = {}) {
   const base = `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/download`
   return inline ? `${base}?inline=1` : base
+}
+
+export function buildFileExportUrl(projectId, fileId, format = 'docx') {
+  const base = `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/export`
+  return `${base}?format=${encodeURIComponent(format)}`
+}
+
+export async function fetchFileArrayBuffer(projectId, fileId) {
+  const res = await fetch(buildFileDownloadUrl(projectId, fileId), {
+    credentials: 'same-origin',
+  })
+  if (!res.ok) {
+    throw new Error(`加载文件失败 (${res.status})`)
+  }
+  return res.arrayBuffer()
+}
+
+export async function fetchFileText(projectId, fileId) {
+  const buf = await fetchFileArrayBuffer(projectId, fileId)
+  return new TextDecoder('utf-8').decode(buf)
 }
 
 export function connectProjectSse(

@@ -40,7 +40,7 @@ const BEATS = [
   {
     role: '交付统筹',
     tag: '交付统筹 · 复检通过',
-    text: '复检 100% 通过，成稿包 v1.0 已入沙箱 ✓',
+    text: '复检 100% 通过，成稿包 v1.0 已入项目空间 ✓',
     label: '成稿交付',
     tone: 'verified',
     hue: 0x397d68
