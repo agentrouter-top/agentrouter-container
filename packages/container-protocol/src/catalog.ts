@@ -228,6 +228,7 @@ export const PLATFORM_CAPABILITY_CATALOG: CapabilityCatalog = CapabilityCatalogS
         'GET /api/bridge/v1/projects',
         'POST /api/bridge/v1/projects/:projectId/claim',
         'POST /api/bridge/v1/projects/:projectId/heartbeat',
+        'POST /api/bridge/v1/projects/:projectId/release',
         'GET /api/bridge/v1/projects/:projectId/events',
         'GET /api/bridge/v1/projects/:projectId/events/stream',
         'POST /api/bridge/v1/projects/:projectId/events',
@@ -416,6 +417,17 @@ export const PricingTierGuideSchema = z.object({
 })
 export type PricingTierGuide = z.infer<typeof PricingTierGuideSchema>
 
+export const OutcomeFeeScheduleSchema = z.object({
+  analysisCredits: z.number().int().nonnegative().default(0),
+  initialDraftCredits: z.number().int().nonnegative().default(0),
+  includedFreeRevisions: z.number().int().nonnegative().default(0),
+  revisionRequestCredits: z.number().int().nonnegative().default(0),
+  finalAcceptanceCredits: z.number().int().nonnegative().default(0),
+  currency: z.literal('CNY').default('CNY'),
+  creditsPerYuan: z.literal(100).default(100),
+})
+export type OutcomeFeeSchedule = z.infer<typeof OutcomeFeeScheduleSchema>
+
 export const ContainerPricingPolicySchema = z.object({
   currency: z.literal('CNY').default('CNY'),
   creditsPerYuan: z.literal(100).default(100),
@@ -423,6 +435,7 @@ export const ContainerPricingPolicySchema = z.object({
   settleOnDeliverablePublish: z.boolean().default(true),
   starterGrantCredits: z.number().int().nonnegative().default(0),
   tiers: z.array(PricingTierGuideSchema).default([]),
+  outcomeFees: OutcomeFeeScheduleSchema.optional(),
 })
 export type ContainerPricingPolicy = z.infer<typeof ContainerPricingPolicySchema>
 
@@ -546,6 +559,16 @@ export function validateContainerManifest(
   }
   if (def.pricingPolicy?.holdOnApprovalGate && !enabledPrimitives.has('billing_credits')) {
     errors.push('pricingPolicy.holdOnApprovalGate requires primitive "billing_credits" to be enabled')
+  }
+  const outcomeFees = def.pricingPolicy?.outcomeFees
+  const hasNonZeroOutcomeFee =
+    outcomeFees !== undefined &&
+    (outcomeFees.analysisCredits > 0 ||
+      outcomeFees.initialDraftCredits > 0 ||
+      outcomeFees.revisionRequestCredits > 0 ||
+      outcomeFees.finalAcceptanceCredits > 0)
+  if (hasNonZeroOutcomeFee && !enabledPrimitives.has('billing_credits')) {
+    errors.push('pricingPolicy.outcomeFees with non-zero fees requires primitive "billing_credits" to be enabled')
   }
 
   const fieldIds = new Set<string>()

@@ -19,6 +19,7 @@ import {
   PostAgentEventInputSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
+  ReleaseProjectRequestSchema,
   RespondCardRequestSchema,
   SafeRelativePathSchema,
   SandboxAreaSchema,
@@ -606,6 +607,39 @@ export class InMemoryContainerServer {
       return
     }
 
+    if (method === 'POST' && rest === '/release') {
+      const body = ReleaseProjectRequestSchema.parse(await readJsonBody(req))
+      if (!project.claimedBy) {
+        throw new HttpFailure(409, 'lease_not_active', `Project ${projectId} is not currently claimed`)
+      }
+      if (project.claimedBy !== body.agentId) {
+        throw new HttpFailure(409, 'lease_owned_by_other', `Project leased by ${project.claimedBy}`)
+      }
+      project.claimedBy = null
+      project.leaseExpiresAt = null
+      if (project.status === 'claimed') {
+        project.status = 'open'
+      }
+      project.updatedAt = nowIso()
+      const actorAgentId = headerStr(req, 'x-agent-id') ?? body.agentId
+      this.appendEvent(
+        project,
+        { role: 'agent', id: actorAgentId },
+        {
+          kind: 'milestone',
+          stageId: project.currentStageId ?? 'handoff',
+          label: 'Agent released project lease',
+          status: 'in_progress',
+          summary: body.reason ?? `Released by ${body.agentId}`,
+        },
+      )
+      sendJson(res, 200, {
+        project,
+        releasedBy: body.agentId,
+      })
+      return
+    }
+
     if (method === 'GET' && rest === '/sandbox') {
       const projectFiles = [...this.files.values()]
         .filter(f => f.meta.projectId === project.id)
@@ -801,6 +835,26 @@ export class InMemoryContainerServer {
         }
       }
 
+      const projectEvents = this.eventsByProject.get(project.id) ?? []
+      const priorDeliverablesCount = projectEvents.filter(
+        e => e.payload.kind === 'card' && e.payload.card.type === 'deliverable_bundle',
+      ).length
+      const priorRevisionRequests = projectEvents.filter(
+        e =>
+          e.payload.kind === 'card_response' &&
+          e.payload.cardType === 'deliverable_bundle' &&
+          e.payload.action === 'request_changes',
+      ).length
+      const outcomeFees = this.container.pricingPolicy?.outcomeFees
+      const computedRemaining = outcomeFees
+        ? Math.max(0, outcomeFees.includedFreeRevisions - priorRevisionRequests)
+        : undefined
+      const computedNextFee = outcomeFees
+        ? computedRemaining! > 0
+          ? 0
+          : outcomeFees.revisionRequestCredits
+        : undefined
+
       const cardId = `crd_${randomUUID().slice(0, 12)}`
       const { event } = this.appendEvent(
         project,
@@ -816,6 +870,9 @@ export class InMemoryContainerServer {
             summary: body.summary,
             files: deliverables,
             matrix: body.matrix,
+            revisionNumber: body.revisionNumber ?? priorDeliverablesCount,
+            includedRevisionsRemaining: body.includedRevisionsRemaining ?? computedRemaining,
+            nextRevisionFeeCredits: body.nextRevisionFeeCredits ?? computedNextFee,
             settleHoldId: settledHold?.id,
             settledCredits: settledHold?.amountCredits,
             acceptLabel: 'Accept Deliverables',
@@ -1028,6 +1085,9 @@ export class InMemoryContainerServer {
       const projectId = decodeURIComponent(respondMatch[1]!)
       const cardId = decodeURIComponent(respondMatch[2]!)
       const project = this.getProjectOrThrow(projectId, subject)
+      if (project.status === 'cancelled' || project.status === 'completed') {
+        throw new HttpFailure(409, 'project_closed', `Project ${projectId} is already ${project.status}`)
+      }
       const cardRec = this.cardsById.get(cardId)
       if (!cardRec || cardRec.projectId !== project.id) {
         throw new HttpFailure(404, 'card_not_found', `Card not found: ${cardId}`)
@@ -1036,6 +1096,7 @@ export class InMemoryContainerServer {
 
       let creditHold: CreditHold | null = null
       let creditLedgerEntry: CreditLedgerEntry | null = null
+      let chargedCredits: number | undefined
       const committedVaultItems: VaultItem[] = []
 
       if (cardRec.card.type === 'approval_gate') {
@@ -1050,6 +1111,7 @@ export class InMemoryContainerServer {
           )
           creditHold = held.hold
           creditLedgerEntry = held.entry
+          chargedCredits = cardRec.card.quote.credits
           project.activeHoldId = held.hold.id
           project.status = 'in_progress'
         } else if (body.action === 'reject') {
@@ -1064,7 +1126,61 @@ export class InMemoryContainerServer {
       } else if (cardRec.card.type === 'clarification_form') {
         project.status = 'in_progress'
       } else if (cardRec.card.type === 'deliverable_bundle' && body.action === 'accept') {
+        if (project.activeHoldId) {
+          const settled = this.settleHold(
+            project.activeHoldId,
+            `Settle remaining hold on acceptance (${project.id})`,
+            `settle:accept:${cardId}`,
+          )
+          creditLedgerEntry = settled.entry
+          project.activeHoldId = null
+        }
         project.status = 'completed'
+      } else if (cardRec.card.type === 'deliverable_bundle' && body.action === 'request_changes') {
+        if (!body.comment || !body.comment.trim()) {
+          throw new HttpFailure(400, 'revision_comment_required', 'Revision feedback comment is required')
+        }
+        const projectEvents = this.eventsByProject.get(project.id) ?? []
+        const priorRequests = projectEvents.filter(
+          e =>
+            e.payload.kind === 'card_response' &&
+            e.payload.cardType === 'deliverable_bundle' &&
+            e.payload.action === 'request_changes',
+        ).length
+        const outcomeFees = this.container.pricingPolicy?.outcomeFees
+        const revisionFee = outcomeFees
+          ? priorRequests < outcomeFees.includedFreeRevisions
+            ? 0
+            : outcomeFees.revisionRequestCredits
+          : 0
+        if (body.expectedCredits !== undefined && body.expectedCredits !== revisionFee) {
+          throw new HttpFailure(
+            409,
+            'fee_mismatch',
+            `Expected ${body.expectedCredits} credits but authoritative revision fee is ${revisionFee}`,
+            { expectedCredits: body.expectedCredits, actualCredits: revisionFee },
+          )
+        }
+        if (revisionFee > 0) {
+          if (project.activeHoldId) {
+            throw new HttpFailure(409, 'active_hold_exists', 'An unresolved credit hold already exists on this project')
+          }
+          const held = this.holdCredits(
+            subject,
+            project.id,
+            cardId,
+            revisionFee,
+            `Escrow hold for revision request on ${cardRec.card.version}`,
+            body.idempotencyKey
+              ? `hold:${body.idempotencyKey}`
+              : `hold:rev:${cardId}:${project.lastEventSeq}`,
+          )
+          creditHold = held.hold
+          creditLedgerEntry = held.entry
+          project.activeHoldId = held.hold.id
+        }
+        chargedCredits = revisionFee
+        project.status = 'in_progress'
       } else if (cardRec.card.type === 'vault_proposal' && body.action === 'commit_vault') {
         const selectedIds = new Set(
           body.approvedItemIds && body.approvedItemIds.length > 0
@@ -1123,6 +1239,8 @@ export class InMemoryContainerServer {
           action: body.action,
           values: body.values,
           approvedItemIds: body.approvedItemIds,
+          attachmentFileIds: body.attachmentFileIds,
+          chargedCredits,
           comment: body.comment,
           creditHoldId: creditHold?.id,
           vaultCommitIds: committedVaultItems.length > 0 ? committedVaultItems.map(i => i.id) : undefined,

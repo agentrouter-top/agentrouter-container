@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { access, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { SafeRelativePathSchema, SandboxAreaSchema, type SandboxArea } from '@agentrouter-top/container-protocol'
 import { HttpError } from './errors.ts'
@@ -30,10 +30,38 @@ export class SandboxStorage {
 
   async ensureWritable(): Promise<void> {
     await mkdir(this.baseDir, { recursive: true })
-    await access(this.baseDir, fsConstants.R_OK | fsConstants.W_OK)
+    try {
+      await access(this.baseDir, fsConstants.R_OK | fsConstants.W_OK)
+    } catch {
+      try {
+        await chmod(this.baseDir, 0o775)
+      } catch {
+        // best-effort chmod; fall through to access check and diagnostic
+      }
+      try {
+        await access(this.baseDir, fsConstants.R_OK | fsConstants.W_OK)
+      } catch (err) {
+        throw this.permissionDiagnosticError(err)
+      }
+    }
+
     const probeFile = path.join(this.baseDir, `.health-probe-${process.pid}-${randomUUID().slice(0, 8)}`)
-    await writeFile(probeFile, 'ok', 'utf8')
-    await unlink(probeFile)
+    try {
+      await writeFile(probeFile, 'ok', 'utf8')
+      await unlink(probeFile)
+    } catch (err) {
+      throw this.permissionDiagnosticError(err)
+    }
+  }
+
+  private permissionDiagnosticError(err: unknown): Error {
+    const code = (err as NodeJS.ErrnoException)?.code ?? 'UNKNOWN'
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 'n/a'
+    const gid = typeof process.getgid === 'function' ? process.getgid() : 'n/a'
+    return new Error(
+      `Storage directory "${this.baseDir}" is not writable (code=${code}, uid=${uid}, gid=${gid}). ` +
+        `Ensure the mounted PVC directory allows read/write access for container USER node (uid=1000, fsGroup=1000).`,
+    )
   }
 
   getProjectRootDir(subject: string, projectId: string): string {

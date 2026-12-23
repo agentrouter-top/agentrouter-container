@@ -13,7 +13,7 @@ export const BID_DELIVERY_RECIPE_V1: ContainerDefinition = ContainerDefinitionSc
   branding: {
     title: '标书智能交付空间',
     subtitle: '上传招标文件，自动拆解评分点与废标项，按节点确认交付',
-    accentColor: '#1d4ed8',
+    accentColor: '#9E472A',
     locale: 'zh-CN',
     welcomeCopy: '上传招标文件并挂载您的企业资质库，AI 专员将在几分钟内输出评分结构与风险清单。',
   },
@@ -171,6 +171,15 @@ export const BID_DELIVERY_RECIPE_V1: ContainerDefinition = ContainerDefinitionSc
     holdOnApprovalGate: true,
     settleOnDeliverablePublish: true,
     starterGrantCredits: 5000,
+    outcomeFees: {
+      analysisCredits: 0,
+      initialDraftCredits: 29900,
+      includedFreeRevisions: 2,
+      revisionRequestCredits: 5000,
+      finalAcceptanceCredits: 0,
+      currency: 'CNY',
+      creditsPerYuan: 100,
+    },
     tiers: [
       {
         id: 'standard_bid',

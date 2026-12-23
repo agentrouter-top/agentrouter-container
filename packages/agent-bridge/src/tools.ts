@@ -137,6 +137,20 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
     ),
 
     defineTool(
+      'container_release_project',
+      'Release the active lease on a claimed project and stop its local background heartbeat so another Platform or Local AI Agent can take over.',
+      z.object({
+        projectId: z.string().min(1),
+        reason: z.string().max(500).optional(),
+      }),
+      async (args) => {
+        const released = await ctx.client.releaseProject(args.projectId, args.reason)
+        ctx.heartbeats.stop(args.projectId)
+        return released
+      },
+    ),
+
+    defineTool(
       'container_sync_sandbox',
       'Download project input/working files and mounted Customer Vault profile & items into an isolated local folder (<workDir>/prj_<id>/) with safe filename sanitization and SHA-256 verification.',
       z.object({
@@ -172,7 +186,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
     defineTool(
       'container_wait_reply',
-      'Wait for the next customer message or card_response using SSE with automatic cursor catch-up fallback so local PC sleep/reconnects never lose replies.',
+      'Wait for the next customer message or card_response (clarification_form submissions, approval_gate decisions, and deliverable_bundle revision requests via request_changes including any revision creditHoldId) using SSE with automatic cursor catch-up fallback so local PC sleep/reconnects never lose replies.',
       z.object({
         projectId: z.string().min(1),
         afterSeq: z.number().int().nonnegative().optional(),
@@ -299,6 +313,9 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           )
           .min(1),
         matrix: DeliverableMatrixSchema.optional(),
+        revisionNumber: z.number().int().nonnegative().optional(),
+        includedRevisionsRemaining: z.number().int().nonnegative().optional(),
+        nextRevisionFeeCredits: z.number().int().nonnegative().optional(),
         settleHoldId: z.string().min(1).optional(),
         idempotencyKey: z.string().min(1).max(128).optional(),
       }),
@@ -336,6 +353,9 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           summary: args.summary,
           files: uploadedRefs,
           matrix: args.matrix,
+          revisionNumber: args.revisionNumber,
+          includedRevisionsRemaining: args.includedRevisionsRemaining,
+          nextRevisionFeeCredits: args.nextRevisionFeeCredits,
           settleHoldId: args.settleHoldId,
           idempotencyKey: args.idempotencyKey,
         })

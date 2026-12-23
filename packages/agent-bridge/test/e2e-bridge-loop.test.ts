@@ -187,11 +187,13 @@ describe('agent-bridge full E2E Business Container loop', () => {
       'agentrouter-container-bridge',
     )
     const toolsListRes = await rpc.request('tools/list')
-    const listedNames = (toolsListRes.result as { tools: Array<{ name: string }> }).tools.map(t => t.name)
+    const listedTools = (toolsListRes.result as { tools: Array<{ name: string; description: string }> }).tools
+    const listedNames = listedTools.map(t => t.name)
     expect(listedNames).toEqual([
       'container_catalog',
       'container_list_projects',
       'container_claim_project',
+      'container_release_project',
       'container_sync_sandbox',
       'container_get_events',
       'container_wait_reply',
@@ -200,6 +202,8 @@ describe('agent-bridge full E2E Business Container loop', () => {
       'container_publish_deliverables',
       'container_propose_vault',
     ])
+    const waitTool = listedTools.find(t => t.name === 'container_wait_reply')
+    expect(waitTool?.description).toContain('request_changes')
 
     // 4. Agent inspects catalog ("Agent as Primary Developer")
     const catalogData = await rpc.callTool('container_catalog')
@@ -617,5 +621,276 @@ describe('agent-bridge full E2E Business Container loop', () => {
     }
     expect(toolResult.isError).toBe(false)
     expect(toolResult.structuredContent.container.id).toBe('generic-workspace-v1')
+  })
+
+  it('supports container_release_project handoff and outcome-based revision fees (free rounds -> paid escrow hold -> settle)', async () => {
+    const server = new InMemoryContainerServer({
+      container: BID_DELIVERY_RECIPE_V1,
+      bridgeToken: 'ar_brg_outcome_test',
+    })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const workDirA = await mkdtemp(path.join(os.tmpdir(), 'ar-bridge-handoff-a-'))
+    const workDirB = await mkdtemp(path.join(os.tmpdir(), 'ar-bridge-handoff-b-'))
+    cleanups.push(() => rm(workDirA, { recursive: true, force: true }))
+    cleanups.push(() => rm(workDirB, { recursive: true, force: true }))
+
+    const customerHeaders = (extra: Record<string, string> = {}) => ({
+      'X-Subject': 'sub_outcome_user',
+      ...extra,
+    })
+
+    // Fund customer with 40,000 credits (¥400)
+    const topupRes = await fetch(`${baseUrl}/api/container/v1/credits/topup`, {
+      method: 'POST',
+      headers: customerHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        amountCredits: 40_000,
+        reason: 'Outcome test topup',
+        idempotencyKey: 'outcome_topup_1',
+      }),
+    })
+    expect(topupRes.status).toBe(201)
+
+    const projRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: customerHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ title: 'Outcome Milestone Bid Project' }),
+    })
+    expect(projRes.status).toBe(201)
+    const { project } = (await projRes.json()) as { project: { id: string } }
+
+    // Agent A (Platform AI) claims, starts heartbeat, then releases for Agent B (Local AI)
+    const clientA = new AgentBridgeClient({ baseUrl, token: 'ar_brg_outcome_test', agentId: 'platform-ai-1' })
+    const heartbeatsA = new HeartbeatManager(clientA)
+    const toolsA = createBridgeTools({ client: clientA, heartbeats: heartbeatsA, workDir: workDirA })
+    const callA = (name: string, args: Record<string, unknown>) =>
+      toolsA.find(t => t.name === name)!.execute(args) as Promise<Record<string, unknown>>
+
+    await callA('container_claim_project', { projectId: project.id, leaseTtlSeconds: 120 })
+    expect(heartbeatsA.list()).toHaveLength(1)
+
+    const released = await callA('container_release_project', {
+      projectId: project.id,
+      reason: 'Triage complete; hand off to local specialist',
+    })
+    expect(released.releasedBy).toBe('platform-ai-1')
+    expect((released.project as { claimedBy: string | null; status: string }).claimedBy).toBeNull()
+    expect((released.project as { status: string }).status).toBe('open')
+    expect(heartbeatsA.list()).toHaveLength(0)
+
+    // Agent B claims the released project
+    const clientB = new AgentBridgeClient({ baseUrl, token: 'ar_brg_outcome_test', agentId: 'local-specialist-1' })
+    const heartbeatsB = new HeartbeatManager(clientB)
+    cleanups.push(async () => heartbeatsB.stopAll())
+    const toolsB = createBridgeTools({ client: clientB, heartbeats: heartbeatsB, workDir: workDirB })
+    const callB = (name: string, args: Record<string, unknown>) =>
+      toolsB.find(t => t.name === name)!.execute(args) as Promise<Record<string, unknown>>
+
+    const claimedB = await callB('container_claim_project', { projectId: project.id })
+    expect((claimedB.project as { claimedBy: string }).claimedBy).toBe('local-specialist-1')
+
+    // Unauthorized release by Agent A now fails with 409 lease_owned_by_other
+    await expect(clientA.releaseProject(project.id)).rejects.toMatchObject({
+      status: 409,
+      code: 'lease_owned_by_other',
+    })
+
+    // Initial draft approval_gate (29,900 credits)
+    await callB('container_post_card', {
+      projectId: project.id,
+      cardId: 'crd_init_gate',
+      card: {
+        type: 'approval_gate',
+        title: 'Initial Draft Fee',
+        summary: 'Hold 29,900 credits for initial draft + 2 free revisions.',
+        scopeItems: [{ label: 'Initial draft package' }],
+        quote: { credits: 29_900 },
+        requireCreditHold: true,
+      },
+    })
+    const approveInit = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/cards/crd_init_gate/respond`,
+      {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ action: 'approve', idempotencyKey: 'appr_init_1' }),
+      },
+    )
+    expect(approveInit.status).toBe(200)
+
+    // Publish v1.0 -> settles 29,900 hold, exposes 2 free revisions remaining
+    const docV1 = path.join(workDirB, 'draft-v1.md')
+    await writeFile(docV1, '# Draft v1.0\n', 'utf8')
+    const pub1 = await callB('container_publish_deliverables', {
+      projectId: project.id,
+      version: 'v1.0',
+      title: 'Initial Draft v1.0',
+      summary: 'First draft ready.',
+      files: [{ localPath: docV1 }],
+      revisionNumber: 0,
+      includedRevisionsRemaining: 2,
+      nextRevisionFeeCredits: 0,
+      idempotencyKey: 'pub_v1_outcome',
+    })
+    expect((pub1.settledHold as { amountCredits: number }).amountCredits).toBe(29_900)
+    const cardV1Id = (pub1.event as { payload: { cardId: string } }).payload.cardId
+
+    // Upload attachment for revision #1 and request free revision #1
+    const refFileRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/files`, {
+      method: 'POST',
+      headers: customerHeaders({
+        'Content-Type': 'application/octet-stream',
+        'X-Sandbox-Path': 'notes/rev1-notes.txt',
+        'X-Sandbox-Filename': 'rev1-notes.txt',
+      }),
+      body: 'Add section on DR plan',
+    })
+    const { file: refFile } = (await refFileRes.json()) as { file: { id: string } }
+
+    const rev1Res = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/cards/${cardV1Id}/respond`,
+      {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          action: 'request_changes',
+          comment: 'Please add disaster recovery details.',
+          attachmentFileIds: [refFile.id],
+          expectedCredits: 0,
+          idempotencyKey: 'rev_req_1',
+        }),
+      },
+    )
+    expect(rev1Res.status).toBe(200)
+    const rev1Body = (await rev1Res.json()) as {
+      creditHold: unknown
+      event: { payload: { chargedCredits: number; attachmentFileIds: string[] } }
+    }
+    expect(rev1Body.creditHold).toBeNull()
+    expect(rev1Body.event.payload.chargedCredits).toBe(0)
+    expect(rev1Body.event.payload.attachmentFileIds).toEqual([refFile.id])
+
+    // Publish v1.1 (1 free revision remaining)
+    const pub11 = await callB('container_publish_deliverables', {
+      projectId: project.id,
+      version: 'v1.1',
+      title: 'Revision v1.1',
+      summary: 'Added DR section.',
+      files: [{ localPath: docV1 }],
+      idempotencyKey: 'pub_v1_1',
+    })
+    const cardV11Id = (pub11.event as { payload: { cardId: string; card: { revisionNumber: number; includedRevisionsRemaining: number } } }).payload.cardId
+    expect((pub11.event as { payload: { card: { revisionNumber: number } } }).payload.card.revisionNumber).toBe(1)
+    expect((pub11.event as { payload: { card: { includedRevisionsRemaining: number } } }).payload.card.includedRevisionsRemaining).toBe(1)
+
+    // Free revision #2
+    const rev2Res = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/cards/${cardV11Id}/respond`,
+      {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          action: 'request_changes',
+          comment: 'Adjust formatting in Appendix A.',
+          expectedCredits: 0,
+          idempotencyKey: 'rev_req_2',
+        }),
+      },
+    )
+    expect(rev2Res.status).toBe(200)
+
+    // Publish v1.2 (0 free revisions remaining, nextRevisionFeeCredits = 5000)
+    const pub12 = await callB('container_publish_deliverables', {
+      projectId: project.id,
+      version: 'v1.2',
+      title: 'Revision v1.2',
+      summary: 'Adjusted Appendix A.',
+      files: [{ localPath: docV1 }],
+      idempotencyKey: 'pub_v1_2',
+    })
+    const cardV12Payload = (pub12.event as {
+      payload: { cardId: string; card: { includedRevisionsRemaining: number; nextRevisionFeeCredits: number } }
+    }).payload
+    expect(cardV12Payload.card.includedRevisionsRemaining).toBe(0)
+    expect(cardV12Payload.card.nextRevisionFeeCredits).toBe(5000)
+
+    // Mismatched expectedCredits fails with 409 fee_mismatch
+    const mismatchRes = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/cards/${cardV12Payload.cardId}/respond`,
+      {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          action: 'request_changes',
+          comment: 'One more change.',
+          expectedCredits: 0,
+        }),
+      },
+    )
+    expect(mismatchRes.status).toBe(409)
+
+    // Paid revision #3 -> holds 5,000 credits in escrow!
+    const rev3Res = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/cards/${cardV12Payload.cardId}/respond`,
+      {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          action: 'request_changes',
+          comment: 'Add executive summary matrix.',
+          expectedCredits: 5000,
+          idempotencyKey: 'rev_req_3',
+        }),
+      },
+    )
+    expect(rev3Res.status).toBe(200)
+    const rev3Body = (await rev3Res.json()) as {
+      creditHold: { id: string; amountCredits: number; status: string }
+      event: { payload: { chargedCredits: number; creditHoldId: string } }
+    }
+    expect(rev3Body.creditHold.amountCredits).toBe(5000)
+    expect(rev3Body.creditHold.status).toBe('held')
+    expect(rev3Body.event.payload.chargedCredits).toBe(5000)
+    expect(rev3Body.event.payload.creditHoldId).toBe(rev3Body.creditHold.id)
+
+    // Publish v2.0 -> automatically settles the 5,000 revision hold!
+    const pub20 = await callB('container_publish_deliverables', {
+      projectId: project.id,
+      version: 'v2.0',
+      title: 'Final Revised Draft v2.0',
+      summary: 'Added executive summary matrix.',
+      files: [{ localPath: docV1 }],
+      idempotencyKey: 'pub_v2_0',
+    })
+    expect((pub20.settledHold as { id: string; status: string; amountCredits: number }).status).toBe('settled')
+    expect((pub20.settledHold as { amountCredits: number }).amountCredits).toBe(5000)
+
+    const creditSummary = server.getCreditStatus('sub_outcome_user')
+    expect(creditSummary.account.balanceCredits).toBe(5100)
+    expect(creditSummary.account.heldCredits).toBe(0)
+
+    // Customer accepts v2.0 -> completed; subsequent card response rejected with 409 project_closed
+    const cardV20Id = (pub20.event as { payload: { cardId: string } }).payload.cardId
+    const acceptRes = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/cards/${cardV20Id}/respond`,
+      {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ action: 'accept' }),
+      },
+    )
+    expect(acceptRes.status).toBe(200)
+
+    const closedRes = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/cards/${cardV20Id}/respond`,
+      {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ action: 'request_changes', comment: 'Too late' }),
+      },
+    )
+    expect(closedRes.status).toBe(409)
   })
 })

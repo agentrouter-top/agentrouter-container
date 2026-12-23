@@ -8,6 +8,7 @@ import {
   type ContainerDefinition,
 } from '@agentrouter-top/container-protocol'
 import * as builtInRecipes from '@agentrouter-top/container-protocol/recipes'
+import { loadEpayConfig, type EpayConfig } from './payment.ts'
 
 export const DEFAULT_GENERIC_CONTAINER: ContainerDefinition = ContainerDefinitionSchema.parse({
   id: 'generic-workspace-v1',
@@ -42,7 +43,7 @@ export const DEFAULT_GENERIC_CONTAINER: ContainerDefinition = ContainerDefinitio
   },
 })
 
-export type AuthMode = 'dev_header' | 'oidc'
+export type AuthMode = 'dev_header' | 'local_account' | 'oidc'
 
 export interface OidcConfig {
   issuer: string
@@ -52,6 +53,12 @@ export interface OidcConfig {
   clientSecret?: string
   loginUrl?: string
   publicBaseUrl?: string
+}
+
+export interface ModelGatewayConfig {
+  baseUrl: string
+  apiKey: string
+  allowedModels: string[]
 }
 
 export interface RuntimeConfig {
@@ -67,6 +74,8 @@ export interface RuntimeConfig {
   cookieSecure: boolean
   publicBaseUrl?: string
   oidc?: OidcConfig
+  modelGateway?: ModelGatewayConfig
+  epay?: EpayConfig
   container: ContainerDefinition
   catalog: CapabilityCatalog
   webDir: string
@@ -148,15 +157,26 @@ export function loadRuntimeConfig(
   }
 
   const adminToken = env.ADMIN_TOKEN?.trim() || undefined
-  const rawAuthMode = (env.AUTH_MODE ?? 'dev_header').trim()
-  if (rawAuthMode !== 'dev_header' && rawAuthMode !== 'oidc') {
-    throw new Error(`Invalid AUTH_MODE "${rawAuthMode}": expected "dev_header" or "oidc"`)
-  }
-  const authMode: AuthMode = rawAuthMode
-
   const allowDevSelfTopup = env.ALLOW_DEV_SELF_TOPUP === 'true'
   const publicBaseUrl =
     (env.PUBLIC_BASE_URL ?? env.PUBLIC_ORIGIN)?.trim()?.replace(/\/+$/, '') || undefined
+
+  const explicitAuthMode = env.AUTH_MODE?.trim()
+  let authMode: AuthMode
+  if (explicitAuthMode) {
+    if (
+      explicitAuthMode !== 'dev_header' &&
+      explicitAuthMode !== 'local_account' &&
+      explicitAuthMode !== 'oidc'
+    ) {
+      throw new Error(
+        `Invalid AUTH_MODE "${explicitAuthMode}": expected "dev_header", "local_account", or "oidc"`,
+      )
+    }
+    authMode = explicitAuthMode
+  } else {
+    authMode = publicBaseUrl?.startsWith('https://') ? 'local_account' : 'dev_header'
+  }
 
   let oidc: OidcConfig | undefined
   if (authMode === 'oidc') {
@@ -174,6 +194,27 @@ export function loadRuntimeConfig(
       publicBaseUrl,
     }
   }
+
+  const modelGatewayUrl = env.MODEL_GATEWAY_URL?.trim().replace(/\/+$/, '')
+  const modelApiKey = env.MODEL_API_KEY?.trim()
+  let modelGateway: ModelGatewayConfig | undefined
+  if (modelGatewayUrl && modelApiKey) {
+    const envModels = env.MODEL_ALLOWED_MODELS?.split(',')
+      .map((m) => m.trim())
+      .filter(Boolean)
+    const primitiveCfgModels = container.primitives.find((p) => p.id === 'model_compute')?.config
+      ?.allowedModels
+    const manifestModels = Array.isArray(primitiveCfgModels)
+      ? primitiveCfgModels.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+      : []
+    modelGateway = {
+      baseUrl: modelGatewayUrl,
+      apiKey: modelApiKey,
+      allowedModels: envModels && envModels.length > 0 ? envModels : manifestModels,
+    }
+  }
+
+  const epay = loadEpayConfig(env)
 
   const sessionSecret =
     env.SESSION_SECRET?.trim() ||
@@ -202,6 +243,8 @@ export function loadRuntimeConfig(
     cookieSecure,
     publicBaseUrl,
     oidc,
+    modelGateway,
+    epay,
     container,
     catalog: PLATFORM_CAPABILITY_CATALOG,
     webDir,
