@@ -1,7 +1,11 @@
 #!/usr/bin/env node
-// AgentRouter Business Container Bridge CLI & MCP stdio server.
+// AgentRouter Business Container Bridge CLI:
+//   - Default / `mcp`: MCP stdio server for interactive or tool-calling local AI Agents
+//   - `watch`: 100% autonomous zero-idle-cost fulfillment daemon (`agy`, `claude`, `codex`, `custom`)
+//
 // Usage:
 //   AR_BRIDGE_URL=https://your-container.example.com AR_BRIDGE_TOKEN=ar_brg_xxx node packages/agent-bridge/src/cli.ts
+//   AR_BRIDGE_URL=https://your-container.example.com AR_BRIDGE_TOKEN=ar_brg_xxx node packages/agent-bridge/src/cli.ts watch
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,6 +13,13 @@ import { AgentBridgeClient } from './client.ts'
 import { HeartbeatManager } from './heartbeat.ts'
 import { McpStdioServer } from './mcp-server.ts'
 import { createBridgeTools } from './tools.ts'
+import {
+  AgentWatchDaemon,
+  isWatchRunnerKind,
+  redactSecrets,
+  type WatchConfig,
+  type WatchRunnerKind,
+} from './watch.ts'
 
 export interface BridgeCliConfig {
   url: string
@@ -17,27 +28,113 @@ export interface BridgeCliConfig {
   workDir: string
 }
 
-const HELP_TEXT = `agentrouter-bridge (ABP v1 MCP stdio server)
+export type ParsedCliArgs =
+  | { mode: 'run'; config: BridgeCliConfig }
+  | { mode: 'watch'; config: WatchConfig }
+  | { mode: 'help' }
+  | { mode: 'version' }
 
-Environment variables (or CLI flags):
+const HELP_TEXT = `agentrouter-bridge (ABP v1 MCP stdio server + autonomous watch daemon)
+
+Subcommands:
+  mcp (default)                        Run the MCP stdio server over stdin/stdout
+  watch                                Run the zero-idle-cost autonomous fulfillment daemon
+
+Core environment variables (or CLI flags):
   AR_BRIDGE_URL   / --url <url>        Base URL of the Business Container (required)
   AR_BRIDGE_TOKEN / --token <token>    Scoped Bearer token for Agent Bridge (required)
   AR_AGENT_ID     / --agent-id <id>    Agent identifier (default: local-<hostname>)
   AR_WORK_DIR     / --work-dir <dir>   Local sandbox directory (default: ./ar-work)
+
+Watch mode environment variables (or CLI flags):
+  AR_WATCH_RUNNER / --runner <name>    AI CLI runner: agy (default), claude, codex, custom
+  AR_WATCH_MODEL  / --model <name>     Optional model passed to the AI runner
+  AR_WATCH_EFFORT / --effort <level>   Optional reasoning effort (agy)
+  AR_WATCH_POLL_MS / --poll-ms <ms>    Poll interval in ms (default: 5000)
+  AR_WATCH_LEASE_TTL / --lease-ttl <s> Project lease TTL in seconds (default: 300)
+  AR_WATCH_INSTRUCTIONS_FILE / --instructions-file <path>
+                                       Optional external domain prompt/persona file
+  AR_WATCH_CUSTOM_CMD / --custom-cmd <cmd>
+                                       Shell command when runner=custom (uses AR_* env vars)
+  AR_WATCH_LOG_FILE / --log-file <p>   Operational log file (default: <workDir>/watch.log)
+  AR_WATCH_MAX_CONCURRENT / --max-concurrent <n>
+                                       Max concurrent project turns (default: 3)
+  AR_WATCH_RUN_TIMEOUT_MS / --run-timeout-ms <ms>
+                                       Per-turn timeout in ms (default: 1800000; 0 disables)
+  AR_WATCH_ONCE=1 / --once             Run a single poll pass and exit cleanly
+  AR_WATCH_NO_SEED=1 / --no-seed       Disable smart startup seeding of pre-existing projects
   --help                               Show this help
   --version                            Print version
 `
 
+function parseBoolEnv(val: string | undefined, defaultValue: boolean): boolean {
+  if (val === undefined || val === '') return defaultValue
+  const lower = val.trim().toLowerCase()
+  if (lower === '1' || lower === 'true' || lower === 'yes' || lower === 'on') return true
+  if (lower === '0' || lower === 'false' || lower === 'no' || lower === 'off') return false
+  return defaultValue
+}
+
+function parseIntArg(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined || raw === '') return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n) || !Number.isInteger(n)) {
+    throw new Error(`Invalid integer value for ${name}: ${raw}`)
+  }
+  return n
+}
+
 export function parseCliArgs(
   argv: string[],
   env: Record<string, string | undefined> = process.env,
-): { mode: 'run'; config: BridgeCliConfig } | { mode: 'help' | 'version' } {
+): ParsedCliArgs {
+  let subcommand: 'mcp' | 'watch' = 'mcp'
+  let startIdx = 0
+
+  if (argv[0] === 'watch') {
+    subcommand = 'watch'
+    startIdx = 1
+  } else if (argv[0] === 'mcp') {
+    subcommand = 'mcp'
+    startIdx = 1
+  }
+
   let url = env.AR_BRIDGE_URL ?? ''
   let token = env.AR_BRIDGE_TOKEN ?? ''
   let agentId = env.AR_AGENT_ID ?? `local-${os.hostname()}`
-  let workDir = env.AR_WORK_DIR ?? path.resolve(process.cwd(), 'ar-work')
+  let workDir = env.AR_WORK_DIR
+    ? path.resolve(env.AR_WORK_DIR)
+    : path.resolve(process.cwd(), 'ar-work')
 
-  for (let i = 0; i < argv.length; i += 1) {
+  let runnerRaw = env.AR_WATCH_RUNNER ?? 'agy'
+  let model = env.AR_WATCH_MODEL || undefined
+  let effort = env.AR_WATCH_EFFORT || undefined
+  let pollIntervalMs = parseIntArg(env.AR_WATCH_POLL_MS, 5_000, 'AR_WATCH_POLL_MS')
+  let leaseTtlSeconds = parseIntArg(env.AR_WATCH_LEASE_TTL, 300, 'AR_WATCH_LEASE_TTL')
+  let instructionsFile = env.AR_WATCH_INSTRUCTIONS_FILE
+    ? path.resolve(env.AR_WATCH_INSTRUCTIONS_FILE)
+    : undefined
+  let customCmd = env.AR_WATCH_CUSTOM_CMD || undefined
+  let once = parseBoolEnv(env.AR_WATCH_ONCE, false)
+  let logFile = env.AR_WATCH_LOG_FILE ? path.resolve(env.AR_WATCH_LOG_FILE) : undefined
+  let maxConcurrentRuns = parseIntArg(
+    env.AR_WATCH_MAX_CONCURRENT,
+    3,
+    'AR_WATCH_MAX_CONCURRENT',
+  )
+  let runTimeoutMs = parseIntArg(
+    env.AR_WATCH_RUN_TIMEOUT_MS,
+    1_800_000,
+    'AR_WATCH_RUN_TIMEOUT_MS',
+  )
+  const agyBin = env.AR_WATCH_AGY_BIN || undefined
+  const claudeBin = env.AR_WATCH_CLAUDE_BIN || undefined
+  const codexBin = env.AR_WATCH_CODEX_BIN || undefined
+  const agySkipPermissions = parseBoolEnv(env.AR_WATCH_AGY_SKIP_PERMISSIONS, true)
+  const agyNoServer = parseBoolEnv(env.AR_WATCH_AGY_NO_SERVER, false)
+  let smartStartupSeed = !parseBoolEnv(env.AR_WATCH_NO_SEED, false)
+
+  for (let i = startIdx; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--help' || arg === '-h') return { mode: 'help' }
     if (arg === '--version' || arg === '-v') return { mode: 'version' }
@@ -49,6 +146,30 @@ export function parseCliArgs(
       agentId = argv[++i]!
     } else if (arg === '--work-dir' && argv[i + 1]) {
       workDir = path.resolve(argv[++i]!)
+    } else if (arg === '--runner' && argv[i + 1]) {
+      runnerRaw = argv[++i]!
+    } else if (arg === '--model' && argv[i + 1]) {
+      model = argv[++i]!
+    } else if (arg === '--effort' && argv[i + 1]) {
+      effort = argv[++i]!
+    } else if (arg === '--poll-ms' && argv[i + 1]) {
+      pollIntervalMs = parseIntArg(argv[++i], 5_000, '--poll-ms')
+    } else if (arg === '--lease-ttl' && argv[i + 1]) {
+      leaseTtlSeconds = parseIntArg(argv[++i], 300, '--lease-ttl')
+    } else if (arg === '--instructions-file' && argv[i + 1]) {
+      instructionsFile = path.resolve(argv[++i]!)
+    } else if (arg === '--custom-cmd' && argv[i + 1]) {
+      customCmd = argv[++i]!
+    } else if (arg === '--log-file' && argv[i + 1]) {
+      logFile = path.resolve(argv[++i]!)
+    } else if (arg === '--max-concurrent' && argv[i + 1]) {
+      maxConcurrentRuns = parseIntArg(argv[++i], 3, '--max-concurrent')
+    } else if (arg === '--run-timeout-ms' && argv[i + 1]) {
+      runTimeoutMs = parseIntArg(argv[++i], 1_800_000, '--run-timeout-ms')
+    } else if (arg === '--once') {
+      once = true
+    } else if (arg === '--no-seed') {
+      smartStartupSeed = false
     }
   }
 
@@ -59,6 +180,44 @@ export function parseCliArgs(
     throw new Error('Missing AR_BRIDGE_TOKEN (or --token). Run with --help for usage.')
   }
 
+  if (subcommand === 'watch') {
+    if (!isWatchRunnerKind(runnerRaw)) {
+      throw new Error(
+        `Unsupported AR_WATCH_RUNNER "${runnerRaw}". Expected one of: agy, claude, codex, custom.`,
+      )
+    }
+    const runner: WatchRunnerKind = runnerRaw
+    if (runner === 'custom' && (!customCmd || !customCmd.trim())) {
+      throw new Error('Runner "custom" requires AR_WATCH_CUSTOM_CMD (or --custom-cmd).')
+    }
+    return {
+      mode: 'watch',
+      config: {
+        url,
+        token,
+        agentId,
+        workDir,
+        runner,
+        model,
+        effort,
+        pollIntervalMs: Math.max(250, pollIntervalMs),
+        leaseTtlSeconds: Math.max(30, Math.min(3600, leaseTtlSeconds)),
+        instructionsFile,
+        customCmd,
+        once,
+        logFile,
+        maxConcurrentRuns: Math.max(1, maxConcurrentRuns),
+        runTimeoutMs: Math.max(0, runTimeoutMs),
+        agyBin,
+        claudeBin,
+        codexBin,
+        agySkipPermissions,
+        agyNoServer,
+        smartStartupSeed,
+      },
+    }
+  }
+
   return {
     mode: 'run',
     config: { url, token, agentId, workDir },
@@ -67,12 +226,28 @@ export function parseCliArgs(
 
 export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Promise<void> {
   const parsed = parseCliArgs(argv)
-  if (parsed.mode !== 'run') {
-    if (parsed.mode === 'help') {
-      process.stderr.write(HELP_TEXT)
-    } else {
-      process.stderr.write('agentrouter-bridge 0.1.0\n')
+  if (parsed.mode === 'help') {
+    process.stderr.write(HELP_TEXT)
+    return
+  }
+  if (parsed.mode === 'version') {
+    process.stderr.write('agentrouter-bridge 0.1.0\n')
+    return
+  }
+
+  if (parsed.mode === 'watch') {
+    const daemon = new AgentWatchDaemon({ config: parsed.config })
+    let shuttingDown = false
+    const handleSignal = () => {
+      if (shuttingDown) return
+      shuttingDown = true
+      void daemon.stop().finally(() => {
+        process.exit(0)
+      })
     }
+    process.once('SIGINT', handleSignal)
+    process.once('SIGTERM', handleSignal)
+    await daemon.start()
     return
   }
 
@@ -84,7 +259,7 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
   })
   const heartbeats = new HeartbeatManager(client, {
     onError: (projectId, err) => {
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err), [config.token])
       process.stderr.write(`[agent-bridge] heartbeat error (${projectId}): ${msg}\n`)
     },
   })
@@ -117,7 +292,9 @@ const isDirectMain =
 
 if (isDirectMain) {
   runBridgeCli().catch((err) => {
-    process.stderr.write(`[agent-bridge] fatal: ${err instanceof Error ? err.message : String(err)}\n`)
+    const raw = err instanceof Error ? err.message : String(err)
+    const safe = redactSecrets(raw, [process.env.AR_BRIDGE_TOKEN ?? ''].filter(Boolean))
+    process.stderr.write(`[agent-bridge] fatal: ${safe}\n`)
     process.exit(1)
   })
 }
