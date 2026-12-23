@@ -1,5 +1,6 @@
-// Warm Service Studio (Website 2) — Thin Coordinator Entry Module.
-// Orchestrates modular UI components over /api/container/v1/* HTTP & SSE.
+// Product 2 V1 Storefront & Private Atelier Workroom — Thin Coordinator Entry Module.
+// Integrates Layer 1 Storefront (Hero TeamWork Motion + Cosmos Gallery) with Layer 2 Container Workroom
+// over /api/container/v1/* HTTP & SSE, preserving 100% of container-runtime behavior + PR #7 usage quota hooks.
 
 import * as api from './modules/api.js'
 import {
@@ -11,13 +12,13 @@ import {
   renderVaultContent,
 } from './modules/account-drawer.js'
 import { renderInteractiveCard } from './modules/cards.js'
+import { renderQuotaBanner, renderQuotaDrawerSection } from './modules/quota.js'
 import {
   computeFrontdeskWaiting,
   deriveConsultTitleFromText,
   deriveStageDisplayLabel,
   formatBytes,
   formatTime,
-  formatYuan,
   formatYuanShort,
   getUsageSummary,
   isProjectClosed,
@@ -26,6 +27,7 @@ import {
   isZeroCostContainer,
   state,
 } from './modules/state.js'
+import { createStorefrontController } from './modules/storefront.js'
 import {
   renderFrontdeskStatus,
   renderStudioProgressDrawer,
@@ -41,6 +43,7 @@ import { createVoiceRecorder } from './modules/voice-recorder.js'
 const el = (id) => document.getElementById(id)
 
 let voiceRecorder = null
+let storefront = null
 let sendingMessage = false
 const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
 
@@ -104,82 +107,67 @@ function openDrawer(drawerId) {
   el('drawer-backdrop')?.classList.remove('hidden')
 }
 
+function renderSeedContextBanner() {
+  const banner = el('seed-context-banner')
+  if (!banner) return
+  const tpl = state.pendingCaseTemplate
+  if (!tpl) {
+    banner.classList.add('hidden')
+    const txt = el('seed-context-text')
+    if (txt) txt.textContent = ''
+    return
+  }
+  banner.classList.remove('hidden')
+  const txt = el('seed-context-text')
+  if (txt) {
+    txt.textContent = `${tpl.title}（${tpl.stats?.agents || '多专员协同'}）`
+  }
+}
+
+function renderStorefrontNavCta() {
+  const btn = el('btn-nav-workroom')
+  if (!btn) return
+  const hasOpenProject =
+    Boolean(state.me?.authenticated) &&
+    Array.isArray(state.projects) &&
+    state.projects.some((p) => !isProjectClosed(p))
+  btn.textContent = hasOpenProject ? '回到我的项目' : '进入工作间'
+}
+
 function setComposerMode(mode) {
   state.composerMode = mode === 'voice' ? 'voice' : 'text'
   const isVoice = state.composerMode === 'voice'
   el('composer-text-wrap')?.classList.toggle('hidden', isVoice)
   el('composer-voice-wrap')?.classList.toggle('hidden', !isVoice)
   const icon = el('composer-mode-icon')
-  if (icon) icon.textContent = isVoice ? '⌨️' : '🎙️'
+  if (icon) {
+    icon.dataset.mode = isVoice ? 'keyboard' : 'voice'
+    icon.textContent = isVoice ? '键' : '语'
+  }
   const toggleBtn = el('btn-composer-mode')
   if (toggleBtn) {
+    toggleBtn.classList.toggle('is-voice-mode', isVoice)
     toggleBtn.setAttribute('aria-label', isVoice ? '切换为键盘输入' : '切换为语音说话')
     toggleBtn.title = isVoice ? '切换键盘输入' : '切换语音输入'
   }
 }
 
-function renderQuotaBanner(project) {
-  const banner = el('quota-banner')
-  if (!banner) return
-  banner.textContent = ''
-  banner.classList.remove('is-warning', 'is-metered_overage', 'is-blocked')
-
-  if (state.viewMode !== 'workroom' || !project || isProjectClosed(project)) {
-    banner.classList.add('hidden')
-    return
-  }
-
-  const usage = getUsageSummary(project)
-  if (!usage || usage.quotaStatus === 'normal') {
-    banner.classList.add('hidden')
-    return
-  }
-
-  const inner = document.createElement('div')
-  inner.className = 'quota-banner-inner'
-  const textEl = document.createElement('div')
-  textEl.className = 'quota-banner-text'
-
-  if (usage.quotaStatus === 'warning') {
-    banner.classList.add('is-warning')
-    const modeHint =
-      usage.overageMode === 'metered_overage'
-        ? `超出后将自动切换按量计费（每 ${Number(usage.overageUnitTokens || 0).toLocaleString('zh-CN')} 计量单位 ${formatYuan(usage.overageCreditsPerUnit)}），并免收固定修改费。`
-        : usage.overageMode === 'hard_stop'
-          ? '用完后将暂停自动处理，您仍可随时查看历史并下载成果文件。'
-          : ''
-    textEl.textContent = `项目包含额度已使用 ${usage.usagePercent}%。${modeHint}`
-    inner.appendChild(textEl)
-  } else if (usage.quotaStatus === 'metered_overage') {
-    banner.classList.add('is-metered_overage')
-    const parts = [
-      `已自动切换按量超额计费（每 ${Number(usage.overageUnitTokens || 0).toLocaleString('zh-CN')} 计量单位 ${formatYuan(usage.overageCreditsPerUnit)}）`,
-    ]
-    if (usage.flatRevisionFeeWaived) parts.push('免收固定修改费')
-    if (usage.overageCreditsCharged > 0) {
-      parts.push(`已计费 ${formatYuan(usage.overageCreditsCharged)}`)
-    }
-    textEl.textContent = parts.join(' · ')
-    inner.appendChild(textEl)
-  } else if (usage.quotaStatus === 'blocked_insufficient_credits') {
-    banner.classList.add('is-blocked')
-    textEl.textContent =
-      usage.blockReason || '项目已进入按量超额阶段，账户余额不足已暂停自动处理，充值后自动恢复。'
-    const topupBtn = document.createElement('button')
-    topupBtn.type = 'button'
-    topupBtn.className = 'quota-banner-action'
-    topupBtn.textContent = '前往充值并恢复'
-    topupBtn.addEventListener('click', () => openCreditsModal())
-    inner.append(textEl, topupBtn)
-  } else if (usage.quotaStatus === 'blocked_hard_cap') {
-    banner.classList.add('is-blocked')
-    textEl.textContent =
-      usage.blockReason || '本项目额度已用完，已暂停自动处理。您仍可随时查看历史并下载已生成的成果文件。'
-    inner.appendChild(textEl)
-  }
-
-  banner.appendChild(inner)
-  banner.classList.remove('hidden')
+function renderQuotaSurfaces() {
+  const activeProj = state.activeProject
+  const usageSummary = activeProj ? getUsageSummary(activeProj) : null
+  renderQuotaBanner(el('quota-banner'), {
+    project: state.viewMode === 'workroom' ? activeProj : null,
+    usageSummary: state.viewMode === 'workroom' ? usageSummary : null,
+    definition: state.definition,
+    onOpenUsageDetails: openStudioProgressDrawer,
+    onOpenCredits: openCreditsModal,
+  })
+  renderQuotaDrawerSection(el('studio-quota-section'), {
+    project: activeProj,
+    usageSummary,
+    definition: state.definition,
+    onOpenCredits: openCreditsModal,
+  })
 }
 
 function updateComposerLockAndDisabled() {
@@ -222,24 +210,44 @@ function setViewMode(mode) {
     state.closeSse = null
     state.studioStatus = null
     state.usageSummary = null
-    renderQuotaBanner(null)
     renderStudioStrip(el('studio-status-strip'), {
       project: null,
       definition: state.definition,
       studioStatus: null,
     })
   }
+  renderQuotaSurfaces()
   updateComposerLockAndDisabled()
 }
 
+function enterWorkroomLayer() {
+  state.layer = 'workroom'
+  storefront?.showWorkroom()
+}
+
+function returnToStorefrontLayer() {
+  closeAllDrawers()
+  stopActiveVoicePlayback()
+  state.layer = 'storefront'
+  renderStorefrontNavCta()
+  storefront?.showStorefront()
+}
+
 function applyBranding(def) {
-  const title = def?.branding?.title || def?.name || '服务交付工作室'
-  document.title = title
+  const rawTitle = (def?.branding?.title || def?.name || '标书智能交付空间').trim()
+  const fullTitle = rawTitle.startsWith('序章') ? rawTitle : `序章 · ${rawTitle}`
+  document.title = fullTitle
   if (def?.branding?.locale) {
     document.documentElement.lang = def.branding.locale
   }
+
+  const sfWordmark = document.querySelector('.sf-brand-wordmark')
+  if (sfWordmark) {
+    sfWordmark.textContent = rawTitle.replace(/^序章\s*[·|]\s*/, '') || '标书智能交付空间'
+  }
+
   const brandTitle = el('brand-title')
-  if (brandTitle) brandTitle.textContent = title
+  if (brandTitle) brandTitle.textContent = fullTitle
 
   const welcomeCopyEl = el('welcome-copy')
   if (welcomeCopyEl && def?.branding?.welcomeCopy) {
@@ -253,7 +261,13 @@ function applyBranding(def) {
   }
   const lockBtn = el('btn-composer-lock')
   if (lockBtn) {
-    lockBtn.textContent = zeroCost ? '🔒 确认方案后可传文件' : '🔒 付款后可传文件'
+    const labelText = zeroCost ? '确认方案后可传文件' : '付款后可传文件'
+    const existingSvg = lockBtn.querySelector('svg')
+    if (existingSvg) {
+      lockBtn.replaceChildren(existingSvg, document.createTextNode(` ${labelText}`))
+    } else {
+      lockBtn.textContent = labelText
+    }
     lockBtn.title = zeroCost ? '确认方案后即可上传文件' : '付款后即可上传文件'
   }
   if (zeroCost) {
@@ -424,7 +438,7 @@ function refreshAccountAndProjectDrawers() {
   }
 }
 
-function startFreshConsultationView() {
+function startFreshConsultationView({ seedTemplate = null } = {}) {
   state.activeProjectId = null
   state.activeProject = null
   state.activeFiles = []
@@ -432,15 +446,31 @@ function startFreshConsultationView() {
   state.lastSeq = 0
   state.composerPendingFiles = []
   state.awaitingFrontdesk = false
+  state.usageSummary = null
+  state.pendingCaseTemplate = seedTemplate
   rememberActiveProjectId(null)
   renderComposerAttachments()
+  renderSeedContextBanner()
   showBanner('')
+  enterWorkroomLayer()
   setViewMode('welcome')
   refreshFrontdeskIndicator()
   refreshAccountAndProjectDrawers()
+
+  if (seedTemplate?.seedPrompt) {
+    setComposerMode('text')
+    const input = el('chat-input')
+    if (input) {
+      input.value = seedTemplate.seedPrompt
+      input.style.height = 'auto'
+      input.style.height = `${Math.min(120, input.scrollHeight)}px`
+      input.focus()
+    }
+  }
 }
 
 function openQuickUploadView() {
+  enterWorkroomLayer()
   renderQuickUploadView({
     definition: state.definition,
     vaultProfiles: state.vaultProfiles,
@@ -461,6 +491,7 @@ async function refreshSessionData() {
     state.vaultProfiles = []
     state.vaultItems = []
     renderTopbarAccountPill()
+    renderStorefrontNavCta()
     refreshAccountAndProjectDrawers()
     return
   }
@@ -486,12 +517,14 @@ async function refreshSessionData() {
   }
 
   renderTopbarAccountPill()
+  renderStorefrontNavCta()
   refreshAccountAndProjectDrawers()
 }
 
 async function ensureGuestAuthenticated() {
   if (state.me?.authenticated) return state.me
   if (state.me?.authMode === 'oidc') {
+    enterWorkroomLayer()
     setViewMode('oidc-gate')
     throw new Error('请先完成统一身份认证登录')
   }
@@ -507,11 +540,18 @@ async function createOrGetConsultProject(seedText) {
   }
 
   const title = deriveConsultTitleFromText(seedText)
+  const intakeData = { entry: 'atelier_consult' }
+  if (state.pendingCaseTemplate) {
+    intakeData.referenceCaseId = state.pendingCaseTemplate.id
+    intakeData.referenceCaseTitle = state.pendingCaseTemplate.title
+  }
   const created = await api.createProject({
     title,
     workflowMode: 'consult',
-    intakeData: { entry: 'warm_consult_studio' },
+    intakeData,
   })
+  state.pendingCaseTemplate = null
+  renderSeedContextBanner()
   return { project: created.project, isNewlyCreated: true }
 }
 
@@ -537,6 +577,7 @@ async function openProject(projectId) {
   state.usageSummary = detail.project?.usageSummary || null
   state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false)
 
+  enterWorkroomLayer()
   setViewMode('workroom')
   renderWorkroomChrome()
   renderTimeline()
@@ -624,7 +665,7 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
   }
 
   if (wasConsult && !prevUnlocked && detail.project?.uploadUnlocked) {
-    showBanner('✨ 上传通道已开启！您现在可以随时上传项目文件或补充材料了。', 'ok')
+    showBanner('上传通道已开启，您现在可以随时上传项目文件或补充材料。', 'ok')
   }
 
   renderWorkroomChrome()
@@ -647,6 +688,7 @@ async function refreshProjectsOnly() {
   if (!state.me?.authenticated) return
   const res = await api.listProjects()
   state.projects = res.projects || []
+  renderStorefrontNavCta()
   refreshAccountAndProjectDrawers()
 }
 
@@ -667,7 +709,7 @@ function renderWorkroomChrome() {
   }
 
   refreshFrontdeskIndicator()
-  renderQuotaBanner(proj)
+  renderQuotaSurfaces()
   updateComposerLockAndDisabled()
 
   renderStudioStrip(el('studio-status-strip'), {
@@ -687,6 +729,7 @@ function renderWorkroomChrome() {
 }
 
 function openStudioProgressDrawer() {
+  renderQuotaSurfaces()
   renderStudioProgressDrawer(el('studio-drawer-body'), {
     project: state.activeProject,
     definition: state.definition,
@@ -754,7 +797,7 @@ function renderTimeline() {
   if (state.events.length === 0) {
     const empty = document.createElement('div')
     empty.className = 'milestone-pill'
-    empty.textContent = '已进入服务空间，顾问正在为您查看需求…'
+    empty.textContent = '已进入专属交付空间，顾问正在为您查看需求…'
     timeline.appendChild(empty)
     return
   }
@@ -841,7 +884,7 @@ function renderTimeline() {
             a.href = api.buildFileDownloadUrl(state.activeProjectId, att.fileId)
             a.target = '_blank'
             a.rel = 'noopener'
-            a.textContent = `📎 ${att.filename} (${formatBytes(att.bytes)})`
+            a.textContent = `${att.filename} (${formatBytes(att.bytes)})`
             attWrap.appendChild(a)
           }
           bubble.appendChild(attWrap)
@@ -957,7 +1000,7 @@ async function handleSendTextMessage(rawText) {
     showToast(err.message, 'warn')
   } finally {
     sendingMessage = false
-    if (sendBtn) sendBtn.disabled = Boolean(state.activeProject?.purgedAt)
+    updateComposerLockAndDisabled()
     refreshFrontdeskIndicator()
   }
 }
@@ -1034,7 +1077,7 @@ async function handleDevSimulatedCheckout({ projectId, cardId, paymentMethod }) 
     const wasLocked = isUploadLocked(state.activeProject)
     state.activeProject = res.project
     if (wasLocked && res.project.uploadUnlocked) {
-      showBanner('✨ 模拟付款成功！文件上传通道已解锁，您可以上传招标资料了。', 'ok')
+      showBanner('付款已确认，文件上传通道现已解锁。', 'ok')
     }
   }
   if (res.event && !state.events.some((e) => e.seq === res.event.seq)) {
@@ -1201,6 +1244,7 @@ async function checkReturningTopupOrder() {
   const orderId = params.get('topupOrder')?.trim()
   if (!orderId) return
 
+  enterWorkroomLayer()
   openCreditsModal()
   const banner = el('topup-order-banner')
   if (banner) {
@@ -1263,6 +1307,12 @@ async function checkReturningTopupOrder() {
 // ---- Listeners & Boot ------------------------------------------------------------------------------------
 
 function bindListeners() {
+  el('btn-back-storefront')?.addEventListener('click', returnToStorefrontLayer)
+  el('btn-clear-seed')?.addEventListener('click', () => {
+    state.pendingCaseTemplate = null
+    renderSeedContextBanner()
+  })
+
   el('btn-projects-drawer')?.addEventListener('click', () => {
     refreshAccountAndProjectDrawers()
     openDrawer('drawer-projects')
@@ -1342,7 +1392,7 @@ function bindListeners() {
   // Mobile Safari / WeChat resume sync: catch up any events/status missed while tab was backgrounded
   const syncOnForeground = () => {
     if (document.hidden) return
-    if (state.viewMode === 'workroom' && state.activeProjectId) {
+    if (state.layer === 'workroom' && state.viewMode === 'workroom' && state.activeProjectId) {
       if (state.closeSse?.isClosed?.()) {
         void openProject(state.activeProjectId)
       } else {
@@ -1511,8 +1561,39 @@ function bindListeners() {
   })
 }
 
+async function enterWorkroomSmart() {
+  if (!state.me?.authenticated && state.me?.authMode === 'oidc') {
+    if (api.isSafeRedirectUrl(state.me.oidcLoginUrl)) {
+      el('oidc-login-link')?.setAttribute('href', state.me.oidcLoginUrl)
+    }
+    enterWorkroomLayer()
+    setViewMode('oidc-gate')
+    return
+  }
+  if (state.me?.authenticated && state.projects.length > 0) {
+    const remembered = loadRememberedProjectId()
+    const target =
+      (remembered && state.projects.find((p) => p.id === remembered)) || state.projects[0]
+    await openProject(target.id)
+  } else {
+    startFreshConsultationView()
+  }
+}
+
 async function init() {
   bindListeners()
+
+  storefront = createStorefrontController({
+    onStartProject: () => {
+      startFreshConsultationView()
+    },
+    onEnterWorkroom: () => {
+      void enterWorkroomSmart()
+    },
+    onUseCaseTemplate: (caseItem) => {
+      startFreshConsultationView({ seedTemplate: caseItem })
+    },
+  })
 
   // Default mobile / touch viewports to WeChat hold-to-talk mode for effortless mobile voice use
   const preferVoice =
@@ -1526,26 +1607,37 @@ async function init() {
 
   await refreshSessionData()
 
-  if (!state.me?.authenticated && state.me?.authMode === 'oidc') {
-    if (api.isSafeRedirectUrl(state.me.oidcLoginUrl)) {
-      el('oidc-login-link')?.setAttribute('href', state.me.oidcLoginUrl)
-    }
-    setViewMode('oidc-gate')
-  } else if (state.me?.authenticated && state.projects.length > 0) {
-    const remembered = loadRememberedProjectId()
-    const target =
-      (remembered && state.projects.find((p) => p.id === remembered)) || state.projects[0]
-    await openProject(target.id)
-  } else {
-    startFreshConsultationView()
+  // Expose safe navigation hooks
+  window.__openDemoProject = async (projectId) => {
+    await openProject(projectId || state.projects[0]?.id)
   }
+  window.__enterWorkroom = () => enterWorkroomSmart()
+  window.__showStorefront = () => returnToStorefrontLayer()
 
-  await checkReturningTopupOrder()
+  window.addEventListener('hashchange', () => {
+    if (window.location.hash === '#workroom' && state.layer !== 'workroom') {
+      void enterWorkroomSmart()
+    }
+  })
+
+  const params = new URLSearchParams(window.location.search)
+  if (
+    params.get('view') === 'workroom' ||
+    params.get('topupOrder') ||
+    window.location.hash === '#workroom'
+  ) {
+    await enterWorkroomSmart()
+    await checkReturningTopupOrder()
+  } else {
+    state.layer = 'storefront'
+    renderStorefrontNavCta()
+    storefront.showStorefront({ preserveScroll: true })
+  }
 }
 
 init().catch((err) => {
   const main = document.querySelector('.studio-main')
   if (main) {
-    main.textContent = `服务工作室初始化失败：${err.message}`
+    main.textContent = `服务空间初始化失败：${err.message}`
   }
 })

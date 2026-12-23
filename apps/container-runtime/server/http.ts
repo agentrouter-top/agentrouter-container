@@ -1155,12 +1155,24 @@ export function createContainerRuntimeServer(options: {
   // ---- Static Web UI Serving -----------------------------------------------------------------------------
 
   async function serveStaticWeb(pathname: string, headOnly: boolean, res: ServerResponse): Promise<void> {
-    const cleanRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '')
+    let decodedPath: string
+    try {
+      decodedPath = decodeURIComponent(pathname)
+    } catch {
+      throw new HttpError(400, 'invalid_path', 'Malformed static asset path')
+    }
+    if (decodedPath.includes('\0') || decodedPath.includes('\\')) {
+      throw new HttpError(403, 'forbidden', 'Invalid static asset path')
+    }
+    const cleanRel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '')
     const resolvedWebDir = path.resolve(config.webDir)
     let targetPath = path.resolve(resolvedWebDir, cleanRel)
 
     if (!targetPath.startsWith(resolvedWebDir + path.sep) && targetPath !== resolvedWebDir) {
       throw new HttpError(403, 'forbidden', 'Invalid static asset path')
+    }
+    if (targetPath === resolvedWebDir) {
+      targetPath = path.join(resolvedWebDir, 'index.html')
     }
 
     let content: Buffer
@@ -1177,10 +1189,11 @@ export function createContainerRuntimeServer(options: {
     }
 
     const contentType = staticMimeType(targetPath)
+    const isMediaAsset = /\.(webp|png|jpe?g|gif|avif|svg|ico|woff2?)$/i.test(targetPath)
     res.writeHead(200, {
       'Content-Type': contentType,
       'Content-Length': String(content.byteLength),
-      'Cache-Control': 'no-cache',
+      'Cache-Control': isMediaAsset ? 'public, max-age=3600' : 'no-cache',
     })
     res.end(headOnly ? undefined : content)
   }
@@ -1324,10 +1337,23 @@ function staticMimeType(filePath: string): string {
       return 'application/json; charset=utf-8'
     case '.svg':
       return 'image/svg+xml'
+    case '.webp':
+      return 'image/webp'
     case '.png':
       return 'image/png'
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg'
+    case '.gif':
+      return 'image/gif'
+    case '.avif':
+      return 'image/avif'
     case '.ico':
       return 'image/x-icon'
+    case '.woff2':
+      return 'font/woff2'
+    case '.woff':
+      return 'font/woff'
     default:
       return 'application/octet-stream'
   }
