@@ -733,8 +733,9 @@ export function attachAnnotationPopover({
 
   function positionPopover(range, rect, vpRect) {
     const wasHidden = popover.classList.contains('hidden')
+    popover.style.maxWidth = `${Math.max(240, viewportEl.clientWidth - 24)}px`
     popover.classList.remove('hidden')
-    const popWidth = popover.offsetWidth || 360
+    const popWidth = popover.offsetWidth || 340
     const popHeight = popover.offsetHeight || 44
     const GAP = 12
     const EDGE = 8
@@ -748,15 +749,16 @@ export function attachAnnotationPopover({
     const visibleTop = viewportEl.scrollTop + EDGE
     const visibleBottom = viewportEl.scrollTop + viewportEl.clientHeight - EDGE
 
+    const topClearance = firstLine.top - vpRect.top
     const topCandidate = toRelY(firstLine.top) - popHeight - GAP
     const bottomCandidate = toRelY(lastLine.bottom) + GAP
     let placement = 'top'
     let top = topCandidate
-    if (topCandidate < visibleTop) {
+    if (topCandidate < visibleTop || topClearance < Math.max(76, popHeight + GAP + EDGE)) {
       if (bottomCandidate + popHeight <= visibleBottom) {
         placement = 'bottom'
         top = bottomCandidate
-      } else {
+      } else if (topCandidate < visibleTop) {
         placement = 'top'
         top = visibleTop
       }
@@ -1807,6 +1809,10 @@ const tiptapMarkdownViewer = {
         btn.addEventListener('click', () => {
           h.scrollIntoView({ behavior: 'smooth', block: 'start' })
           setActiveTocIdx(idx)
+          if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+            tocOpen = false
+            syncTocVisibility()
+          }
         })
         tocList.appendChild(btn)
         return { el: h, btn, idx }
@@ -1854,7 +1860,9 @@ const tiptapMarkdownViewer = {
 
     let tocOpen =
       headingEntries.length >= 2 &&
-      (container.clientWidth >= 560 || (container.clientWidth === 0 && window.innerWidth >= 1024))
+      typeof window !== 'undefined' &&
+      window.innerWidth >= 1024 &&
+      (container.clientWidth >= 560 || container.clientWidth === 0)
     const syncTocVisibility = () => {
       tocRail.classList.toggle('hidden', !tocOpen || diffMode)
       tocBtn.classList.toggle('is-active', tocOpen && !diffMode)
