@@ -456,7 +456,7 @@ export function createWorkspaceCanvasController({
     const tabsStrip = document.createElement('div')
     tabsStrip.className = 'canvas-file-tabs'
     tabsStrip.setAttribute('role', 'tablist')
-    tabsStrip.setAttribute('aria-label', '本单文件切换')
+    tabsStrip.setAttribute('aria-label', '项目空间文件切换')
 
     const tabGroups = catalog.groups.length > 0
       ? catalog.groups
