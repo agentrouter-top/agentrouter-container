@@ -1306,7 +1306,7 @@ async function handleQuickUploadSubmit(evt) {
   }
 
   submitBtn.disabled = true
-  if (statusEl) statusEl.textContent = '正在准备项目空间…'
+  if (statusEl) statusEl.textContent = '正在准备专属工作空间…'
 
   try {
     await ensureGuestAuthenticated()
