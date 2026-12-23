@@ -326,6 +326,22 @@ const SCHEMA_STATEMENTS: string[] = [
     paid_at TIMESTAMPTZ
   )`,
   `CREATE INDEX IF NOT EXISTS idx_topup_orders_subject ON topup_orders (subject, created_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS telemetry_outbox (
+    id BIGSERIAL PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    occurred_at TIMESTAMPTZ NOT NULL,
+    event_type TEXT NOT NULL,
+    external_order_id TEXT,
+    payload JSONB NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    sent_at TIMESTAMPTZ,
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS telemetry_outbox_pending_idx
+     ON telemetry_outbox (next_attempt_at, id) WHERE sent_at IS NULL`,
 ]
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {

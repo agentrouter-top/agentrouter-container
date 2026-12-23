@@ -31,6 +31,7 @@ import {
   epayVerify,
 } from './payment.ts'
 import type { ContainerStore } from './store.ts'
+import { flushTelemetryOutbox, getTelemetrySummary, isTelemetryConfigured } from './telemetry.ts'
 
 const DevSessionBodySchema = z.object({
   subject: z.string().trim().min(1).max(128),
@@ -82,6 +83,12 @@ const DevSimulatedCheckoutBodySchema = z.object({
   paymentMethod: z.enum(['alipay', 'wxpay']),
   idempotencyKey: z.string().trim().min(1).max(128).optional(),
 })
+
+const ReportTelemetryBodySchema = z
+  .object({
+    backfill: z.boolean().optional(),
+  })
+  .default({})
 
 const MAX_VOICE_BYTES = 10 * 1024 * 1024
 
@@ -223,6 +230,12 @@ export function createContainerRuntimeServer(options: {
         catalog: config.catalog,
         container: config.container,
       })
+      return
+    }
+
+    if (method === 'GET' && pathname === '/api/bridge/v1/telemetry') {
+      const summary = await getTelemetrySummary(store.pool, config)
+      sendJson(res, 200, summary)
       return
     }
 
@@ -801,6 +814,30 @@ export function createContainerRuntimeServer(options: {
         rawBody: await readJsonBody(req),
       })
       sendJson(res, 201, result)
+      return
+    }
+
+    if (method === 'GET' && pathname === '/api/container/v1/telemetry/summary') {
+      auth.requireAdminOrBridgeAuth(req)
+      const summary = await getTelemetrySummary(store.pool, config)
+      sendJson(res, 200, summary)
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/telemetry/report') {
+      auth.requireAdminOrBridgeAuth(req)
+      const body = ReportTelemetryBodySchema.parse(await readJsonBody(req))
+      if (!isTelemetryConfigured(config)) {
+        throw new HttpError(
+          503,
+          'telemetry_not_configured',
+          'Store telemetry URL, token, or project ID is not configured',
+        )
+      }
+      const result = await flushTelemetryOutbox(store.pool, config, {
+        backfill: body.backfill,
+      })
+      sendJson(res, result.ok ? 200 : 502, result)
       return
     }
 

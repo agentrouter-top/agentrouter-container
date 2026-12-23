@@ -1,0 +1,797 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { mkdtemp, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { PGlite } from '@electric-sql/pglite'
+import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
+import { afterEach, describe, expect, it } from 'vitest'
+import { AgentBridgeClient } from '@agentrouter-top/agent-bridge'
+import { loadRuntimeConfig } from '../server/config.ts'
+import { bootstrapSchema, createDatabasePool } from '../server/db.ts'
+import { startContainerRuntime } from '../server/index.ts'
+import { epaySigned } from '../server/payment.ts'
+import { backfillTelemetryOutbox, flushTelemetryOutbox, type TelemetrySummary } from '../server/telemetry.ts'
+
+interface TestDatabase {
+  databaseUrl: string
+  close: () => Promise<void>
+}
+
+async function createTestDatabase(): Promise<TestDatabase> {
+  const externalUrl = process.env.TEST_DATABASE_URL?.trim()
+  if (externalUrl) {
+    const pool = createDatabasePool(externalUrl)
+    await bootstrapSchema(pool)
+    await pool.query(
+      `TRUNCATE TABLE telemetry_outbox, project_usage_reports, project_usage_conversations,
+                      credit_ledger, credit_holds, credit_accounts,
+                      topup_orders, customer_accounts,
+                      vault_items, vault_profiles, sandbox_files,
+                      project_events, projects, container_config CASCADE`,
+    )
+    await pool.end()
+    return {
+      databaseUrl: externalUrl,
+      close: async () => {},
+    }
+  }
+
+  const pglite = new PGlite()
+  await pglite.waitReady
+  const socketServer = new PGLiteSocketServer({ db: pglite, host: '127.0.0.1', port: 0 })
+  await socketServer.start()
+  const rawConn = socketServer.getServerConn()
+  const portMatch = rawConn.match(/:(\d+)$/)
+  if (!portMatch) {
+    throw new Error(`Unexpected PGLiteSocketServer conn: ${rawConn}`)
+  }
+  const databaseUrl = `postgres://postgres@127.0.0.1:${portMatch[1]}/postgres`
+  return {
+    databaseUrl,
+    close: async () => {
+      await socketServer.stop()
+      await pglite.close()
+    },
+  }
+}
+
+interface CapturedStoreRequest {
+  method: string
+  url: string
+  authorization: string | undefined
+  requestId: string | undefined
+  body: {
+    appId: string
+    events: Array<Record<string, unknown>>
+  }
+}
+
+async function startMockStoreServer(options: {
+  handler?: (req: CapturedStoreRequest) => { status: number; body: unknown }
+} = {}): Promise<{
+  baseUrl: string
+  requests: CapturedStoreRequest[]
+  setMode: (mode: 'ok' | 'fail503') => void
+  close: () => Promise<void>
+}> {
+  const requests: CapturedStoreRequest[] = []
+  let mode: 'ok' | 'fail503' = 'ok'
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const parsed = raw ? (JSON.parse(raw) as CapturedStoreRequest['body']) : { appId: '', events: [] }
+      const captured: CapturedStoreRequest = {
+        method: (req.method ?? 'GET').toUpperCase(),
+        url: req.url ?? '/',
+        authorization: req.headers.authorization,
+        requestId:
+          typeof req.headers['agentrouter-request-id'] === 'string'
+            ? req.headers['agentrouter-request-id']
+            : undefined,
+        body: parsed,
+      }
+      requests.push(captured)
+
+      if (options.handler) {
+        const result = options.handler(captured)
+        const payload = JSON.stringify(result.body)
+        res.writeHead(result.status, {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(payload)),
+        })
+        res.end(payload)
+        return
+      }
+
+      if (mode === 'fail503') {
+        const payload = JSON.stringify({ error: 'store_temporarily_unavailable' })
+        res.writeHead(503, {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(payload)),
+        })
+        res.end(payload)
+        return
+      }
+
+      const payload = JSON.stringify({
+        accepted: captured.body.events.length,
+        deduplicated: 0,
+      })
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(payload)),
+      })
+      res.end(payload)
+    })
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  const addr = server.address() as AddressInfo
+
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    requests,
+    setMode: (next) => {
+      mode = next
+    },
+    close: async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    },
+  }
+}
+
+describe('Container Runtime Telemetry Outbox, Summary & Push Reporting', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  it('parses optional telemetry config fields cleanly with safe defaults', () => {
+    const baseCfg = loadRuntimeConfig({
+      DATABASE_URL: 'postgres://postgres@127.0.0.1:5432/postgres',
+      BRIDGE_TOKEN: 'brg_test_1',
+      CONTAINER_RECIPE: 'bid-delivery-v1',
+    })
+    expect(baseCfg.storeTelemetryUrl).toBeNull()
+    expect(baseCfg.storeTelemetryToken).toBeNull()
+    expect(baseCfg.storeProjectId).toBeNull()
+    expect(baseCfg.containerAppId).toBe('bid-delivery-v1')
+    expect(baseCfg.executionMode).toBe('local_bridge')
+    expect(baseCfg.telemetryFlushIntervalMs).toBe(15_000)
+
+    const derivedCfg = loadRuntimeConfig({
+      DATABASE_URL: 'postgres://postgres@127.0.0.1:5432/postgres',
+      BRIDGE_TOKEN: 'brg_test_1',
+      PUBLIC_BASE_URL: 'https://dev-app-ad-5sg5vnk2pl.agentrouter.art',
+      STORE_TELEMETRY_URL: 'https://api-dev.agentrouter.page/',
+      STORE_TELEMETRY_TOKEN: 'art_secret_123',
+      STORE_PROJECT_ID: 'pj-pilot-01',
+      EXECUTION_MODE: 'cloud_sandbox',
+      TELEMETRY_FLUSH_INTERVAL_MS: '0',
+    })
+    expect(derivedCfg.containerAppId).toBe('ad-5sg5vnk2pl')
+    expect(derivedCfg.storeTelemetryUrl).toBe('https://api-dev.agentrouter.page')
+    expect(derivedCfg.storeTelemetryToken).toBe('art_secret_123')
+    expect(derivedCfg.storeProjectId).toBe('pj-pilot-01')
+    expect(derivedCfg.executionMode).toBe('cloud_sandbox')
+    expect(derivedCfg.telemetryFlushIntervalMs).toBe(0)
+
+    expect(() =>
+      loadRuntimeConfig({
+        DATABASE_URL: 'postgres://postgres@127.0.0.1:5432/postgres',
+        BRIDGE_TOKEN: 'brg_test_1',
+        EXECUTION_MODE: 'invalid_mode',
+      }),
+    ).toThrow(/EXECUTION_MODE/)
+
+    expect(() =>
+      loadRuntimeConfig({
+        DATABASE_URL: 'postgres://postgres@127.0.0.1:5432/postgres',
+        BRIDGE_TOKEN: 'brg_test_1',
+        TELEMETRY_FLUSH_INTERVAL_MS: '-5',
+      }),
+    ).toThrow(/TELEMETRY_FLUSH_INTERVAL_MS/)
+  })
+
+  it(
+    'emits accurate outbox events across lifecycle, prevents revenueFen double-counting, enforces route auth ordering, and pushes to store with backoff',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-telemetry-storage-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const mockStore = await startMockStoreServer()
+      cleanups.push(() => mockStore.close())
+
+      const bridgeToken = 'brg_telemetry_secret'
+      const adminToken = 'adm_telemetry_secret'
+      const epayKey = 'epay_telemetry_key'
+      const telemetryToken = 'art_pilot_token_9f2a'
+
+      // Start unconfigured first to verify 503 telemetry_not_configured
+      const unconfiguredRuntime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: bridgeToken,
+        ADMIN_TOKEN: adminToken,
+        AUTH_MODE: 'local_account',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        TELEMETRY_FLUSH_INTERVAL_MS: '0',
+      })
+      const unconfiguredReportRes = await fetch(
+        `${unconfiguredRuntime.baseUrl}/api/container/v1/telemetry/report`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        },
+      )
+      expect(unconfiguredReportRes.status).toBe(503)
+      const unconfiguredBody = (await unconfiguredReportRes.json()) as {
+        error: { code: string }
+      }
+      expect(unconfiguredBody.error.code).toBe('telemetry_not_configured')
+      await unconfiguredRuntime.close()
+
+      // Start configured runtime (AUTH_MODE=local_account so customer session is enforced on customer routes!)
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: bridgeToken,
+        ADMIN_TOKEN: adminToken,
+        AUTH_MODE: 'local_account',
+        ALLOW_DEV_SIMULATED_PAYMENT: 'true',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        CONTAINER_APP_ID: 'ad-5sg5vnk2pl',
+        EXECUTION_MODE: 'local_bridge',
+        PUBLIC_BASE_URL: 'https://dev-app-ad-5sg5vnk2pl.agentrouter.art',
+        EPAY_URL: 'https://epay.example.test',
+        EPAY_PID: '1001',
+        EPAY_KEY: epayKey,
+        STORE_TELEMETRY_URL: mockStore.baseUrl,
+        STORE_TELEMETRY_TOKEN: telemetryToken,
+        STORE_PROJECT_ID: 'pj-pilot-001',
+        TELEMETRY_FLUSH_INTERVAL_MS: '0',
+      })
+      cleanups.push(() => runtime.close())
+      const baseUrl = runtime.baseUrl
+      const bridge = new AgentBridgeClient({ baseUrl, token: bridgeToken, agentId: 'agent-tel-1' })
+
+      // Verify summary & bridge endpoints require proper auth and work WITHOUT customer session cookie
+      expect((await fetch(`${baseUrl}/api/container/v1/telemetry/summary`)).status).toBe(401)
+      expect((await fetch(`${baseUrl}/api/bridge/v1/telemetry`)).status).toBe(401)
+      expect(
+        (
+          await fetch(`${baseUrl}/api/bridge/v1/telemetry`, {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          })
+        ).status,
+      ).toBe(401)
+
+      const summaryAdminRes = await fetch(`${baseUrl}/api/container/v1/telemetry/summary`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+      expect(summaryAdminRes.status).toBe(200)
+      const summaryBridgeRes = await fetch(`${baseUrl}/api/container/v1/telemetry/summary`, {
+        headers: { Authorization: `Bearer ${bridgeToken}` },
+      })
+      expect(summaryBridgeRes.status).toBe(200)
+
+      // Register local_account customer to obtain session cookie
+      const regRes = await fetch(`${baseUrl}/api/container/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'tel_customer_1', password: 'password123', name: 'Customer 1' }),
+      })
+      expect(regRes.status).toBe(201)
+      const sessionCookie = (regRes.headers.get('set-cookie') ?? '').split(';')[0]!
+      const customerHeaders = (extra: Record<string, string> = {}) => ({
+        Cookie: sessionCookie,
+        ...extra,
+      })
+
+      // 1. Epay top-up -> topup.paid once, replay emits 0 duplicate outbox rows
+      const topupOrderRes = await fetch(`${baseUrl}/api/container/v1/credits/topup-orders`, {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ amountYuan: 50, paymentType: 'alipay', idempotencyKey: 'topup_tel_1' }),
+      })
+      expect(topupOrderRes.status).toBe(201)
+      const topupOrder = (await topupOrderRes.json()) as { outTradeNo: string; amountFen: number }
+      expect(topupOrder.amountFen).toBe(5000)
+
+      const notifyParams = epaySigned(
+        {
+          pid: '1001',
+          trade_no: 'epay_tr_001',
+          out_trade_no: topupOrder.outTradeNo,
+          type: 'alipay',
+          name: 'Credits',
+          money: '50.00',
+          trade_status: 'TRADE_SUCCESS',
+        },
+        epayKey,
+      )
+      const notifyUrl = `${baseUrl}/api/container/v1/payments/epay/notify?${new URLSearchParams(notifyParams).toString()}`
+      expect((await fetch(notifyUrl)).status).toBe(200)
+      // Replay Epay notify -> must not duplicate topup.paid
+      expect((await fetch(notifyUrl)).status).toBe(200)
+
+      // 2. Create Project #1 (consult mode with approval_gate hold -> publish -> accept)
+      const proj1Res = await fetch(`${baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ title: 'Tender Project 1', workflowMode: 'consult' }),
+      })
+      expect(proj1Res.status).toBe(201)
+      const { project: proj1 } = (await proj1Res.json()) as { project: { id: string } }
+
+      // Post approval_gate card requiring credit hold = 1200
+      const gateRes = await bridge.postEvent(proj1.id, {
+        idempotencyKey: 'gate_1',
+        payload: {
+          kind: 'card',
+          cardId: 'crd_gate_1',
+          card: {
+            type: 'approval_gate',
+            title: 'Confirm Proposal',
+            summary: 'Hold 1200 credits',
+            scopeItems: [{ label: 'Drafting', included: true }],
+            quote: { credits: 1200, currency: 'CNY', breakdown: [] },
+            requireCreditHold: true,
+            approveLabel: 'Approve',
+            reviseLabel: 'Revise',
+            rejectLabel: 'Reject',
+          },
+        },
+      })
+      expect(gateRes.deduplicated).toBe(false)
+
+      // Customer approves gate (holds 1200 credits from prior topup; NOT a cash event)
+      const approveRes = await fetch(`${baseUrl}/api/container/v1/projects/${proj1.id}/cards/crd_gate_1/respond`, {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ action: 'approve', idempotencyKey: 'resp_gate_1' }),
+      })
+      expect(approveRes.status).toBe(200)
+
+      // Upload Project Space files (input + deliverable)
+      const inputFileRes = await fetch(`${baseUrl}/api/container/v1/projects/${proj1.id}/files`, {
+        method: 'POST',
+        headers: customerHeaders({
+          'X-Sandbox-Path': 'spec/tender.txt',
+          'X-Sandbox-Filename': 'tender.txt',
+          'X-Sandbox-Mime-Type': 'text/plain',
+        }),
+        body: 'Tender specification content',
+      })
+      expect(inputFileRes.status).toBe(201)
+
+      const delivUpload = await bridge.uploadFile(proj1.id, {
+        area: 'deliverables',
+        path: 'v1/proposal.md',
+        filename: 'proposal.md',
+        mimeType: 'text/markdown',
+        data: new TextEncoder().encode('# Proposal v1'),
+      })
+
+      // Report usage with token counts -> usage.reported (revenueFen = 0), replay emits 0 duplicates
+      const usage1 = await bridge.reportUsage(proj1.id, {
+        idempotencyKey: 'usage_tel_1',
+        lane: 'worker',
+        runner: 'claude',
+        model: 'claude-sonnet-4-5',
+        inputTokens: 1000,
+        cacheReadTokens: 500,
+        outputTokens: 300,
+        turnCount: 2,
+      })
+      expect(usage1.deduplicated).toBe(false)
+      const usage1Dup = await bridge.reportUsage(proj1.id, {
+        idempotencyKey: 'usage_tel_1',
+        lane: 'worker',
+        runner: 'claude',
+        model: 'claude-sonnet-4-5',
+        inputTokens: 1000,
+        cacheReadTokens: 500,
+        outputTokens: 300,
+        turnCount: 2,
+      })
+      expect(usage1Dup.deduplicated).toBe(true)
+
+      // Publish deliverables (settleOnDeliverablePublish is true on bid-delivery-v1 -> settles hold)
+      const pubRes = await bridge.publishDeliverables(proj1.id, {
+        version: 'v1.0',
+        title: 'Final Proposal',
+        summary: 'Ready for review',
+        files: [{ fileId: delivUpload.file.id }],
+        idempotencyKey: 'pub_tel_1',
+      })
+      expect(pubRes.settledHold?.amountCredits).toBe(1200)
+      const delivCardId = pubRes.event.payload.kind === 'card' ? pubRes.event.payload.cardId : ''
+      expect(delivCardId).toBeTruthy()
+
+      // Customer accepts deliverables -> order.completed (revenueFen = 0), replay emits 0 duplicates
+      const acceptRes = await fetch(
+        `${baseUrl}/api/container/v1/projects/${proj1.id}/cards/${delivCardId}/respond`,
+        {
+          method: 'POST',
+          headers: customerHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ action: 'accept', idempotencyKey: 'accept_tel_1' }),
+        },
+      )
+      expect(acceptRes.status).toBe(200)
+      const acceptReplay = await fetch(
+        `${baseUrl}/api/container/v1/projects/${proj1.id}/cards/${delivCardId}/respond`,
+        {
+          method: 'POST',
+          headers: customerHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ action: 'accept', idempotencyKey: 'accept_tel_1' }),
+        },
+      )
+      expect(acceptReplay.status).toBe(200)
+
+      // 3. Create Project #2 -> purgeProject (order.cancelled once)
+      const proj2Res = await fetch(`${baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: customerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ title: 'Cancelled Project 2', workflowMode: 'direct' }),
+      })
+      expect(proj2Res.status).toBe(201)
+      const { project: proj2 } = (await proj2Res.json()) as { project: { id: string } }
+
+      expect(
+        (
+          await fetch(`${baseUrl}/api/container/v1/projects/${proj2.id}/purge`, {
+            method: 'DELETE',
+            headers: customerHeaders(),
+          })
+        ).status,
+      ).toBe(200)
+      // Second purge must NOT emit a second order.cancelled
+      expect(
+        (
+          await fetch(`${baseUrl}/api/container/v1/projects/${proj2.id}/purge`, {
+            method: 'DELETE',
+            headers: customerHeaders(),
+          })
+        ).status,
+      ).toBe(200)
+
+      // 4. Create Project #3 by a fresh customer (0 balance) -> devSimulatedCheckout -> order.paid with revenueFen = 1500
+      const reg2Res = await fetch(`${baseUrl}/api/container/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'tel_customer_2', password: 'password123', name: 'Customer 2' }),
+      })
+      expect(reg2Res.status).toBe(201)
+      const sessionCookie2 = (reg2Res.headers.get('set-cookie') ?? '').split(';')[0]!
+
+      const proj3Res = await fetch(`${baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { Cookie: sessionCookie2, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'DevSim Project 3', workflowMode: 'consult' }),
+      })
+      expect(proj3Res.status).toBe(201)
+      const { project: proj3 } = (await proj3Res.json()) as { project: { id: string } }
+
+      await bridge.postEvent(proj3.id, {
+        idempotencyKey: 'gate_3',
+        payload: {
+          kind: 'card',
+          cardId: 'crd_gate_3',
+          card: {
+            type: 'approval_gate',
+            title: 'Pay Gate 3',
+            summary: 'Direct simulated checkout',
+            scopeItems: [{ label: 'Work', included: true }],
+            quote: { credits: 1500, currency: 'CNY', breakdown: [] },
+            requireCreditHold: true,
+            approveLabel: 'Approve',
+            reviseLabel: 'Revise',
+            rejectLabel: 'Reject',
+          },
+        },
+      })
+
+      const devSimRes = await fetch(
+        `${baseUrl}/api/container/v1/payments/dev-simulated/checkout`,
+        {
+          method: 'POST',
+          headers: { Cookie: sessionCookie2, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: proj3.id,
+            cardId: 'crd_gate_3',
+            paymentMethod: 'wxpay',
+            idempotencyKey: 'devsim_tel_3',
+          }),
+        },
+      )
+      expect(devSimRes.status).toBe(200)
+      // Replay devSimulatedCheckout -> 0 duplicate outbox rows
+      expect(
+        (
+          await fetch(`${baseUrl}/api/container/v1/payments/dev-simulated/checkout`, {
+            method: 'POST',
+            headers: { Cookie: sessionCookie2, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              projectId: proj3.id,
+              cardId: 'crd_gate_3',
+              paymentMethod: 'wxpay',
+              idempotencyKey: 'devsim_tel_3',
+            }),
+          })
+        ).status,
+      ).toBe(200)
+
+      // Check telemetry_outbox rows before pushing
+      const outboxBefore = await runtime.store.pool.query(
+        `SELECT idempotency_key, event_type, external_order_id, payload, sent_at
+         FROM telemetry_outbox
+         ORDER BY id ASC`,
+      )
+      const events = outboxBefore.rows.map((r) => ({
+        idempotencyKey: String(r.idempotency_key),
+        eventType: String(r.event_type),
+        externalOrderId: r.external_order_id ? String(r.external_order_id) : null,
+        payload: r.payload as Record<string, unknown>,
+      }))
+
+      // Exact expected event types:
+      // topup.paid (1), order.created (3), usage.reported (1), order.delivered (1),
+      // outcome.settled (1), order.completed (1), order.cancelled (1), order.paid (1)
+      expect(events.filter((e) => e.eventType === 'topup.paid')).toHaveLength(1)
+      expect(events.filter((e) => e.eventType === 'order.created')).toHaveLength(3)
+      expect(events.filter((e) => e.eventType === 'usage.reported')).toHaveLength(1)
+      expect(events.filter((e) => e.eventType === 'order.delivered')).toHaveLength(1)
+      expect(events.filter((e) => e.eventType === 'outcome.settled')).toHaveLength(1)
+      expect(events.filter((e) => e.eventType === 'order.completed')).toHaveLength(1)
+      expect(events.filter((e) => e.eventType === 'order.cancelled')).toHaveLength(1)
+      expect(events.filter((e) => e.eventType === 'order.paid')).toHaveLength(1)
+
+      // Revenue Double-Count Guard assertions:
+      const topupEvt = events.find((e) => e.eventType === 'topup.paid')!
+      expect(topupEvt.payload.revenueFen).toBe(5000)
+      expect(topupEvt.payload.creditsDelta).toBe(5000)
+
+      const orderPaidEvt = events.find((e) => e.eventType === 'order.paid')!
+      expect(orderPaidEvt.payload.revenueFen).toBe(1500)
+      expect(orderPaidEvt.payload.creditsDelta).toBe(1500)
+
+      const settledEvt = events.find((e) => e.eventType === 'outcome.settled')!
+      expect(settledEvt.payload.revenueFen).toBe(0)
+      expect(settledEvt.payload.creditsDelta).toBe(1200)
+
+      const completedEvt = events.find((e) => e.eventType === 'order.completed')!
+      expect(completedEvt.payload.revenueFen).toBe(0)
+
+      const usageEvt = events.find((e) => e.eventType === 'usage.reported')!
+      expect(usageEvt.payload.revenueFen).toBe(0)
+      expect(usageEvt.payload.inputTokens).toBe(1000)
+      expect(usageEvt.payload.cacheReadTokens).toBe(500)
+      expect(usageEvt.payload.outputTokens).toBe(300)
+      expect(usageEvt.payload.turnCount).toBe(2)
+      expect((usageEvt.payload.dimensions as Record<string, unknown>).executionMode).toBe(
+        'local_bridge',
+      )
+
+      const totalRevenueFen = events.reduce((acc, e) => acc + Number(e.payload.revenueFen ?? 0), 0)
+      expect(totalRevenueFen).toBe(6500) // 5000 (epay topup) + 1500 (devsim direct) = 6500, zero double-count!
+
+      // Check GET /api/bridge/v1/telemetry & /api/container/v1/telemetry/summary
+      const bridgeTelRes = await fetch(`${baseUrl}/api/bridge/v1/telemetry`, {
+        headers: { Authorization: `Bearer ${bridgeToken}` },
+      })
+      expect(bridgeTelRes.status).toBe(200)
+      const bridgeTelText = await bridgeTelRes.text()
+      expect(bridgeTelText).not.toContain(telemetryToken)
+      const summary = JSON.parse(bridgeTelText) as TelemetrySummary
+      expect(summary.recipe).toBe('bid-delivery-v1')
+      expect(summary.executionMode).toBe('local_bridge')
+      expect(summary.appId).toBe('ad-5sg5vnk2pl')
+      expect(summary.orders.total).toBe(2) // proj1 (completed) + proj3 (in_progress); proj2 was purged!
+      expect(summary.orders.byStatus).toEqual({ completed: 1, in_progress: 1 })
+      expect(summary.deliveries.publishedCount).toBe(1)
+      expect(summary.projectSpace.fileCount).toBe(2)
+      expect(summary.projectSpace.totalBytes).toBeGreaterThan(0)
+      expect(summary.outcomes).toEqual({
+        heldCredits: 1500, // proj3 still held
+        settledCredits: 1200, // proj1 settled
+        chargedCredits: 0,
+        topupPaidFen: 5000,
+        topupPaidCount: 1,
+      })
+      expect(summary.usage).toMatchObject({
+        inputTokens: 1000,
+        cacheReadTokens: 500,
+        outputTokens: 300,
+        turnCount: 2,
+        reportCount: 1,
+      })
+      expect(summary.outbox.pending).toBe(events.length)
+      expect(summary.outbox.sent).toBe(0)
+      expect(summary.outbox.lastSentAt).toBeNull()
+
+      // 5. Simulate Store 503 failure -> verify backoff & zero token leakage & runtime remains healthy
+      mockStore.setMode('fail503')
+      const failReportRes = await fetch(`${baseUrl}/api/container/v1/telemetry/report`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      })
+      expect(failReportRes.status).toBe(502)
+      const failBody = (await failReportRes.json()) as {
+        ok: boolean
+        sent: number
+        remaining: number
+        error?: string
+      }
+      expect(failBody.ok).toBe(false)
+      expect(failBody.sent).toBe(0)
+      expect(failBody.remaining).toBe(events.length)
+      expect(failBody.error).toContain('503')
+      expect(failBody.error).not.toContain(telemetryToken)
+
+      // Health check must still be 200 OK
+      expect((await fetch(`${baseUrl}/api/health`)).status).toBe(200)
+
+      // Verify attempts incremented and next_attempt_at pushed into future
+      const backedOffRows = await runtime.store.pool.query(
+        `SELECT attempts, next_attempt_at, last_error FROM telemetry_outbox WHERE sent_at IS NULL`,
+      )
+      expect(backedOffRows.rows.every((r) => Number(r.attempts) === 1)).toBe(true)
+      expect(
+        backedOffRows.rows.every((r) => new Date(r.next_attempt_at as string | Date).getTime() > Date.now()),
+      ).toBe(true)
+      expect(backedOffRows.rows.every((r) => !String(r.last_error).includes(telemetryToken))).toBe(true)
+
+      // Immediate retry while backed off should NOT hit mockStore again
+      const reqCountBeforeBackoffRetry = mockStore.requests.length
+      const skippedRes = await flushTelemetryOutbox(runtime.store.pool, runtime.config)
+      expect(skippedRes.ok).toBe(true)
+      expect(skippedRes.sent).toBe(0)
+      expect(skippedRes.remaining).toBe(events.length)
+      expect(mockStore.requests.length).toBe(reqCountBeforeBackoffRetry)
+
+      // Reset next_attempt_at to NOW() and restore mockStore to 200 OK -> flush succeeds
+      await runtime.store.pool.query(`UPDATE telemetry_outbox SET next_attempt_at = NOW()`)
+      mockStore.setMode('ok')
+
+      const okReportRes = await fetch(`${baseUrl}/api/container/v1/telemetry/report`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bridgeToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ backfill: true }),
+      })
+      expect(okReportRes.status).toBe(200)
+      const okReport = (await okReportRes.json()) as {
+        ok: boolean
+        sent: number
+        deduplicated: number
+        remaining: number
+      }
+      expect(okReport.ok).toBe(true)
+      expect(okReport.sent).toBe(events.length)
+      expect(okReport.remaining).toBe(0)
+
+      // Verify mockStore received exact endpoint, Bearer token, AgentRouter-Request-Id, and appId
+      const lastStoreReq = mockStore.requests[mockStore.requests.length - 1]!
+      expect(lastStoreReq.method).toBe('POST')
+      expect(lastStoreReq.url).toBe('/api/agentrouter/v1/projects/pj-pilot-001/telemetry')
+      expect(lastStoreReq.authorization).toBe(`Bearer ${telemetryToken}`)
+      expect(lastStoreReq.requestId).toMatch(/^tel_[0-9a-f]{16}$/)
+      expect(lastStoreReq.body.appId).toBe('ad-5sg5vnk2pl')
+      expect(lastStoreReq.body.events).toHaveLength(events.length)
+
+      // Verify outbox summary reflects sent state
+      const afterSummary = (await (
+        await fetch(`${baseUrl}/api/container/v1/telemetry/summary`, {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        })
+      ).json()) as TelemetrySummary
+      expect(afterSummary.outbox.pending).toBe(0)
+      expect(afterSummary.outbox.sent).toBe(events.length)
+      expect(afterSummary.outbox.lastSentAt).not.toBeNull()
+
+      // Verify backfill is 100% idempotent (0 new rows added when called again)
+      const backfillRepeat = await backfillTelemetryOutbox(runtime.store.pool, runtime.config)
+      expect(backfillRepeat.enqueued).toBe(0)
+    },
+  )
+
+  it(
+    'backfills pre-existing rows idempotently when telemetry_outbox starts empty',
+    { timeout: 20_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-telemetry-backfill-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const mockStore = await startMockStoreServer()
+      cleanups.push(() => mockStore.close())
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_bf_secret',
+        ADMIN_TOKEN: 'adm_bf_secret',
+        AUTH_MODE: 'dev_header',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        STORE_TELEMETRY_URL: mockStore.baseUrl,
+        STORE_TELEMETRY_TOKEN: 'art_bf_token',
+        STORE_PROJECT_ID: 'pj-bf-01',
+        TELEMETRY_FLUSH_INTERVAL_MS: '0',
+      })
+      cleanups.push(() => runtime.close())
+
+      // Create a project + report usage, then clear telemetry_outbox to simulate pre-upgrade legacy rows
+      const pRes = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'bf_user_1' },
+        body: JSON.stringify({ title: 'Legacy Project', workflowMode: 'direct' }),
+      })
+      const { project } = (await pRes.json()) as { project: { id: string } }
+
+      const bridge = new AgentBridgeClient({
+        baseUrl: runtime.baseUrl,
+        token: 'brg_bf_secret',
+        agentId: 'agent-bf',
+      })
+      await bridge.reportUsage(project.id, {
+        idempotencyKey: 'legacy_usage_1',
+        inputTokens: 200,
+        outputTokens: 100,
+        turnCount: 1,
+      })
+
+      await runtime.store.pool.query(`DELETE FROM telemetry_outbox`)
+
+      const reportRes = await fetch(`${runtime.baseUrl}/api/container/v1/telemetry/report`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer adm_bf_secret',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ backfill: true }),
+      })
+      expect(reportRes.status).toBe(200)
+      const body = (await reportRes.json()) as { ok: boolean; sent: number; remaining: number }
+      expect(body.ok).toBe(true)
+      expect(body.sent).toBe(2) // order.created + usage.reported
+      expect(body.remaining).toBe(0)
+      expect(mockStore.requests).toHaveLength(1)
+      expect(mockStore.requests[0]!.body.events.map((e) => e.eventType).sort()).toEqual([
+        'order.created',
+        'usage.reported',
+      ])
+    },
+  )
+})

@@ -69,9 +69,11 @@ import {
   type WorkflowMode,
 } from '@agentrouter-top/container-protocol'
 import { hashPassword, verifyPassword } from './auth.ts'
+import type { ExecutionMode } from './config.ts'
 import { withTransaction } from './db.ts'
 import { HttpError } from './errors.ts'
 import type { SandboxStorage } from './storage.ts'
+import { enqueueTelemetryEvent } from './telemetry.ts'
 
 const RegisterLocalAccountSchema = z.object({
   username: z
@@ -335,6 +337,7 @@ export class ContainerStore {
   readonly storage: SandboxStorage
   readonly container: ContainerDefinition
   readonly autoGrantStarterCredits: boolean
+  readonly executionMode: ExecutionMode
   readonly eventsBus = new EventEmitter()
 
   constructor(options: {
@@ -342,12 +345,21 @@ export class ContainerStore {
     storage: SandboxStorage
     container: ContainerDefinition
     autoGrantStarterCredits?: boolean
+    executionMode?: ExecutionMode
   }) {
     this.pool = options.pool
     this.storage = options.storage
     this.container = options.container
     this.autoGrantStarterCredits = Boolean(options.autoGrantStarterCredits)
+    this.executionMode = options.executionMode ?? 'local_bridge'
     this.eventsBus.setMaxListeners(200)
+  }
+
+  private telemetryBaseDimensions(): Record<string, unknown> {
+    return {
+      recipe: this.container.id,
+      executionMode: this.executionMode,
+    }
   }
 
   async syncContainerConfig(): Promise<void> {
@@ -972,6 +984,21 @@ export class ContainerStore {
         `epay:${input.outTradeNo}`,
         input.tradeNo ? { tradeNo: input.tradeNo } : {},
       )
+
+      await enqueueTelemetryEvent(client, {
+        idempotencyKey: `topup:${String(row.id)}`,
+        occurredAt: new Date().toISOString(),
+        eventType: 'topup.paid',
+        customerRef: String(row.subject),
+        revenueFen: Number(row.amount_fen),
+        creditsDelta: Number(row.amount_credits),
+        status: 'paid',
+        dimensions: {
+          ...this.telemetryBaseDimensions(),
+          outTradeNo: input.outTradeNo,
+          ...(input.tradeNo ? { tradeNo: input.tradeNo } : {}),
+        },
+      })
 
       return { orderId: String(row.id), subject: String(row.subject), alreadyPaid: false }
     })
@@ -2697,8 +2724,23 @@ export class ContainerStore {
             ? { availableBalanceCredits: balanceCredits }
             : {}),
         }
+        const project = this.mapProjectRow(projectRow, undefined, overlay)
+        await enqueueTelemetryEvent(client, {
+          idempotencyKey: `order:created:${project.id}`,
+          occurredAt: project.createdAt,
+          eventType: 'order.created',
+          externalOrderId: project.id,
+          customerRef: subject,
+          revenueFen: 0,
+          creditsDelta: 0,
+          status: project.status,
+          dimensions: {
+            ...this.telemetryBaseDimensions(),
+            workflowMode,
+          },
+        })
         return {
-          project: this.mapProjectRow(projectRow, undefined, overlay),
+          project,
           starterFile,
           openingEvent,
         }
@@ -3932,6 +3974,29 @@ export class ContainerStore {
           JSON.stringify(body.metadata ?? {}),
         ],
       )
+
+      await enqueueTelemetryEvent(client, {
+        idempotencyKey: `usage:${reportId}`,
+        occurredAt: nowIso,
+        eventType: 'usage.reported',
+        externalOrderId: projectId,
+        customerRef: subject,
+        model: effectiveModel,
+        revenueFen: 0,
+        creditsDelta: chargedCredits,
+        inputTokens: deltaInput,
+        cacheReadTokens: deltaCacheRead,
+        outputTokens: deltaOutput,
+        billableTokens: deltaBillableTokens,
+        turnCount: effectiveTurnCount,
+        status: evaluated.quotaStatus,
+        dimensions: {
+          ...this.telemetryBaseDimensions(),
+          lane: body.lane ?? null,
+          runner: body.runner ?? null,
+          quotaStatus: evaluated.quotaStatus,
+        },
+      })
 
       const refreshed = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
       const overlay = this.buildBillingOverlayFromContext(billingCtx, {
@@ -5590,6 +5655,41 @@ export class ContainerStore {
           `UPDATE projects SET status = 'delivered', active_hold_id = $2, updated_at = NOW() WHERE id = $1`,
           [project.id, nextActiveHoldId],
         )
+
+        await enqueueTelemetryEvent(client, {
+          idempotencyKey: `deliverable:${event.id}`,
+          occurredAt: event.createdAt,
+          eventType: 'order.delivered',
+          externalOrderId: project.id,
+          customerRef: project.subject,
+          revenueFen: 0,
+          creditsDelta: 0,
+          status: 'delivered',
+          dimensions: {
+            ...this.telemetryBaseDimensions(),
+            version: body.version,
+            revisionNumber,
+            fileCount: deliverables.length,
+          },
+        })
+
+        if (settledHold && ledgerEntry) {
+          await enqueueTelemetryEvent(client, {
+            idempotencyKey: `ledger:${ledgerEntry.id}`,
+            occurredAt: ledgerEntry.createdAt,
+            eventType: 'outcome.settled',
+            externalOrderId: project.id,
+            customerRef: project.subject,
+            revenueFen: 0,
+            creditsDelta: ledgerEntry.amountCredits,
+            status: 'settled',
+            dimensions: {
+              ...this.telemetryBaseDimensions(),
+              holdId: settledHold.id,
+              source: 'publish_deliverables',
+            },
+          })
+        }
       }
 
       return { event, deliverables, settledHold, ledgerEntry, deduplicated }
@@ -6049,6 +6149,42 @@ export class ContainerStore {
           body.idempotencyKey,
         )
 
+        if (!deduplicated && card.type === 'deliverable_bundle' && body.action === 'accept') {
+          if (creditLedgerEntry) {
+            await enqueueTelemetryEvent(client, {
+              idempotencyKey: `ledger:${creditLedgerEntry.id}`,
+              occurredAt: creditLedgerEntry.createdAt,
+              eventType: 'outcome.settled',
+              externalOrderId: project.id,
+              customerRef: project.subject,
+              revenueFen: 0,
+              creditsDelta: creditLedgerEntry.amountCredits,
+              status: 'settled',
+              dimensions: {
+                ...this.telemetryBaseDimensions(),
+                holdId: creditHold?.id ?? null,
+                cardId,
+                source: 'accept_deliverables',
+              },
+            })
+          }
+
+          await enqueueTelemetryEvent(client, {
+            idempotencyKey: `order:completed:${project.id}:${cardId}`,
+            occurredAt: event.createdAt,
+            eventType: 'order.completed',
+            externalOrderId: project.id,
+            customerRef: project.subject,
+            revenueFen: 0,
+            creditsDelta: creditHold?.amountCredits ?? 0,
+            status: 'completed',
+            dimensions: {
+              ...this.telemetryBaseDimensions(),
+              cardId,
+            },
+          })
+        }
+
         return {
           event,
           creditHold,
@@ -6210,6 +6346,7 @@ export class ContainerStore {
         const neededCredits = Math.max(0, quoteCredits - acc.balanceCredits)
         let simulatedTopupCredits = 0
         let creditLedgerEntry: CreditLedgerEntry | null = null
+        let topupLedgerEntry: CreditLedgerEntry | null = null
 
         if (neededCredits > 0) {
           const topped = await this.applyCreditDepositTx(
@@ -6229,6 +6366,7 @@ export class ContainerStore {
           )
           simulatedTopupCredits = neededCredits
           creditLedgerEntry = topped.entry
+          topupLedgerEntry = topped.entry
         }
 
         let creditHold: CreditHold | null = null
@@ -6296,6 +6434,27 @@ export class ContainerStore {
           },
           effectiveKey,
         )
+
+        if (!deduplicated) {
+          const paidAmount = simulatedTopupCredits > 0 ? simulatedTopupCredits : 0
+          await enqueueTelemetryEvent(client, {
+            idempotencyKey: topupLedgerEntry
+              ? `ledger:${topupLedgerEntry.id}`
+              : `order:paid:${project.id}:${input.cardId}`,
+            occurredAt: event.createdAt,
+            eventType: 'order.paid',
+            externalOrderId: project.id,
+            customerRef: subject,
+            revenueFen: paidAmount,
+            creditsDelta: paidAmount,
+            status: 'paid',
+            dimensions: {
+              ...this.telemetryBaseDimensions(),
+              paymentMethod: input.paymentMethod,
+              cardId: input.cardId,
+            },
+          })
+        }
 
         const refreshedProjRes = await client.query(`SELECT * FROM projects WHERE id = $1`, [
           project.id,
@@ -6427,6 +6586,7 @@ export class ContainerStore {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
       const project = this.mapProjectRow(projRes.rows[0])
+      const newlyPurged = !projRes.rows[0].purged_at
       if (project.subject !== subject) {
         throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
       }
@@ -6507,6 +6667,19 @@ export class ContainerStore {
       )
 
       const updatedProjRes = await client.query(`SELECT * FROM projects WHERE id = $1`, [project.id])
+      if (newlyPurged) {
+        await enqueueTelemetryEvent(client, {
+          idempotencyKey: `order:cancelled:${project.id}`,
+          occurredAt: event.createdAt,
+          eventType: 'order.cancelled',
+          externalOrderId: project.id,
+          customerRef: project.subject,
+          revenueFen: 0,
+          creditsDelta: 0,
+          status: 'cancelled',
+          dimensions: this.telemetryBaseDimensions(),
+        })
+      }
       return {
         purged: true as const,
         project: this.mapProjectRow(updatedProjRes.rows[0]!),
