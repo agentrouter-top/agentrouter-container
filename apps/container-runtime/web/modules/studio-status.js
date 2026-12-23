@@ -17,6 +17,30 @@ const TASK_LABELS = {
   deliver: '整理封装交付成稿包',
 }
 
+const TASK_CUSTOMER_SUMMARIES = {
+  analyze: '正在深度梳理您上传的材料与需求要点（后台异步推进，可随时继续对话）',
+  draft: '正在为您撰写与完善交付初稿（后台异步制作中，可随时留言）',
+  revise: '正在按您的新反馈进行专项优化与修订',
+  deliver: '正在整理封装正式交付成稿，请稍候',
+}
+
+function formatStudioSummary(studio) {
+  const raw = String(studio?.summary || '').trim()
+  const looksInternalOrEnglish =
+    !raw ||
+    /\bprj_[a-zA-Z0-9_-]+/i.test(raw) ||
+    /^(New returning-customer|Customer approved|Customer uploaded|Please perform|Draft|Analyze|Revise)/i.test(raw) ||
+    !/[\u4e00-\u9fff]/.test(raw)
+
+  if (looksInternalOrEnglish) {
+    return (
+      TASK_CUSTOMER_SUMMARIES[studio?.taskType] ||
+      '工作室正在后台加紧制作中，您可随时在下方继续沟通'
+    )
+  }
+  return raw.replace(/\s*\(?\bprj_[a-zA-Z0-9_-]+\)?/gi, '').trim()
+}
+
 export function renderFrontdeskStatus(pillEl, { awaitingFrontdesk = false, project = null } = {}) {
   if (!pillEl) return
   pillEl.textContent = ''
@@ -87,10 +111,10 @@ export function renderStudioStrip(stripEl, { project, definition, studioStatus, 
   }
   textWrap.appendChild(primaryLine)
 
-  if (isRunning && resolvedStudio.summary) {
+  if (isRunning) {
     const sub = document.createElement('div')
     sub.className = 'studio-strip-summary'
-    sub.textContent = resolvedStudio.summary
+    sub.textContent = formatStudioSummary(resolvedStudio)
     textWrap.appendChild(sub)
   }
 
@@ -136,8 +160,7 @@ export function renderStudioProgressDrawer(containerEl, { project, definition, f
   const statusDesc = document.createElement('p')
   statusDesc.className = 'drawer-studio-desc'
   if (isRunning) {
-    statusDesc.textContent =
-      resolvedStudio.summary || TASK_LABELS[resolvedStudio.taskType] || '正在处理您的材料与交付成稿，您可以继续和前台顾问沟通，无需等待。'
+    statusDesc.textContent = formatStudioSummary(resolvedStudio)
   } else if (isUploadLocked(project)) {
     statusDesc.textContent = '当前处于方案沟通阶段，确认订单并付款后即可上传材料并启动制作。'
   } else {

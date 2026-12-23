@@ -534,6 +534,42 @@ function openStudioProgressDrawer() {
   openDrawer('drawer-studio')
 }
 
+function renderFormattedText(containerEl, text) {
+  if (!containerEl || !text) return
+  const lines = String(text).split(/\r?\n/)
+  const tokenRegex = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g
+
+  lines.forEach((line, lineIdx) => {
+    if (lineIdx > 0) {
+      containerEl.appendChild(document.createElement('br'))
+    }
+    let lastIndex = 0
+    let match
+    tokenRegex.lastIndex = 0
+    while ((match = tokenRegex.exec(line)) !== null) {
+      if (match.index > lastIndex) {
+        containerEl.appendChild(document.createTextNode(line.slice(lastIndex, match.index)))
+      }
+      const token = match[0]
+      if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+        const strong = document.createElement('strong')
+        strong.textContent = token.slice(2, -2)
+        containerEl.appendChild(strong)
+      } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+        const code = document.createElement('code')
+        code.textContent = token.slice(1, -1)
+        containerEl.appendChild(code)
+      } else {
+        containerEl.appendChild(document.createTextNode(token))
+      }
+      lastIndex = match.index + token.length
+    }
+    if (lastIndex < line.length) {
+      containerEl.appendChild(document.createTextNode(line.slice(lastIndex)))
+    }
+  })
+}
+
 function isAutoVoicePlaceholderBody(body, attachments) {
   if (!attachments?.some(isVoiceAttachment)) return false
   const trimmed = String(body || '').trim()
@@ -627,7 +663,7 @@ function renderTimeline() {
         const bubble = document.createElement('div')
         bubble.className = 'msg-bubble'
         if (!suppressTextBubble && payload.body) {
-          bubble.textContent = payload.body
+          renderFormattedText(bubble, payload.body)
         }
         if (fileAtts.length > 0 && state.activeProjectId) {
           const attWrap = document.createElement('div')

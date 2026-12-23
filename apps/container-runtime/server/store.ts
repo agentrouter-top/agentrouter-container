@@ -511,8 +511,16 @@ export class ContainerStore {
         [existingLedger.rows[0].hold_id],
       )
       if (holdRes.rows[0]) {
+        const existingHold = mapCreditHold(holdRes.rows[0])
+        if (existingHold.projectId !== input.projectId) {
+          throw new HttpError(
+            409,
+            'idempotency_key_conflict',
+            'Idempotency key already belongs to another project',
+          )
+        }
         return {
-          hold: mapCreditHold(holdRes.rows[0]),
+          hold: existingHold,
           entry: mapCreditLedgerEntry(existingLedger.rows[0]),
         }
       }
@@ -1782,7 +1790,9 @@ export class ContainerStore {
             cardId,
             amountCredits: card.quote.credits,
             reason: `Hold for approval_gate ${cardId}`,
-            idempotencyKey: body.idempotencyKey ? `hold:${body.idempotencyKey}` : `hold:${cardId}`,
+            idempotencyKey: body.idempotencyKey
+              ? `hold:${project.id}:${body.idempotencyKey}`
+              : `hold:${cardId}`,
           })
           creditHold = held.hold
           creditLedgerEntry = held.entry
@@ -1822,7 +1832,9 @@ export class ContainerStore {
               nextActiveHoldId,
               project.id,
               `Settle hold on deliverable acceptance (${cardId})`,
-              body.idempotencyKey ? `settle:${body.idempotencyKey}` : `settle:accept:${cardId}`,
+              body.idempotencyKey
+                ? `settle:${project.id}:${body.idempotencyKey}`
+                : `settle:accept:${cardId}`,
             )
             creditHold = settled.hold
             creditLedgerEntry = settled.entry
@@ -1889,7 +1901,7 @@ export class ContainerStore {
             amountCredits: revisionFee,
             reason: `Escrow hold for revision request on ${card.version}`,
             idempotencyKey: body.idempotencyKey
-              ? `hold:${body.idempotencyKey}`
+              ? `hold:${project.id}:${body.idempotencyKey}`
               : `hold:rev:${cardId}:${project.lastEventSeq}`,
           })
           creditHold = held.hold
@@ -2134,7 +2146,7 @@ export class ContainerStore {
           'topup',
           neededCredits,
           `Dev simulated checkout (${input.paymentMethod})`,
-          `devsim:${effectiveKey}`,
+          `devsim:${project.id}:${effectiveKey}`,
           {
             paymentMethod: input.paymentMethod,
             projectId: project.id,
@@ -2171,7 +2183,7 @@ export class ContainerStore {
           cardId: input.cardId,
           amountCredits: quoteCredits,
           reason: `Hold for approval_gate ${input.cardId}`,
-          idempotencyKey: `hold:${effectiveKey}`,
+          idempotencyKey: `hold:${project.id}:${effectiveKey}`,
         })
         creditHold = held.hold
         creditLedgerEntry = held.entry

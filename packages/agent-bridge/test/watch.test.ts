@@ -2034,6 +2034,16 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
     expect(consultUnpaidPrompt).toContain('确认下单并付款')
     expect(consultUnpaidPrompt).toContain('DO NOT DISPATCH HEAVY WORK YET')
 
+    const voiceOnlySkipped = [
+      {
+        fileId: 'fil_v1',
+        area: 'inputs',
+        remotePath: 'voice/clip.webm',
+        localPath: '/tmp/ar-work/prj_prompt_1/inputs/voice/clip.webm',
+        sha256: 'a'.repeat(64),
+        bytes: 100,
+      },
+    ]
     const consultUnlockedNoDocsPrompt = buildFrontdeskPrompt({
       container: null,
       project: {
@@ -2059,16 +2069,7 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
       sandboxDir: baseSync.sandboxDir,
       syncResult: {
         ...baseSync,
-        skipped: [
-          {
-            fileId: 'fil_v1',
-            area: 'inputs',
-            remotePath: 'voice/clip.webm',
-            localPath: '/tmp/ar-work/prj_prompt_1/inputs/voice/clip.webm',
-            sha256: 'a'.repeat(64),
-            bytes: 100,
-          },
-        ],
+        skipped: voiceOnlySkipped,
       },
       reason: 'customer_events',
       newCustomerEvents: [],
@@ -2080,7 +2081,22 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
     })
     expect(consultUnlockedNoDocsPrompt).toContain('Consult-First Post-Payment Rules (Upload Unlocked)')
     expect(consultUnlockedNoDocsPrompt).toContain('WAIT FOR MATERIALS BEFORE DISPATCHING')
-    expect(hasNonVoiceInputFiles({ downloaded: [], skipped: consultUnlockedNoDocsPrompt ? [] : [] })).toBe(false)
+    expect(hasNonVoiceInputFiles({ downloaded: [], skipped: voiceOnlySkipped })).toBe(false)
+    expect(
+      hasNonVoiceInputFiles({
+        downloaded: [
+          {
+            fileId: 'fil_doc_1',
+            area: 'inputs',
+            remotePath: 'rfp/spec.pdf',
+            localPath: '/tmp/ar-work/prj_prompt_1/inputs/rfp/spec.pdf',
+            sha256: 'b'.repeat(64),
+            bytes: 2048,
+          },
+        ],
+        skipped: voiceOnlySkipped,
+      }),
+    ).toBe(true)
 
     const directPrompt = buildFrontdeskPrompt({
       container: null,
@@ -2327,5 +2343,194 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
     const reconciledProj = reconciledList.projects.find(p => p.id === consultProj.id)!
     expect(reconciledProj.studioStatus?.state).toBe('idle')
     expect(reconciledProj.studioStatus?.taskType).toBeNull()
+  })
+
+  it('handles missing/corrupt audio files gracefully, preserves voice prompt on retry via syncResult.skipped, and recovers stale studioStatus on restart', async () => {
+    const secretToken = 'ar_brg_m2_edge_retry'
+    const server = new InMemoryContainerServer({ bridgeToken: secretToken })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-edge-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const workDir = path.join(tmpRoot, 'ar-work')
+
+    // 1. Corrupt/missing audio files in prepareVoiceAttachmentsForTurn fall back cleanly without throwing
+    const edgeSb = path.join(tmpRoot, 'edge_sb')
+    await mkdir(path.join(edgeSb, 'inputs', 'voice'), { recursive: true })
+    const corruptWebm = path.join(edgeSb, 'inputs', 'voice', 'corrupt.webm')
+    const missingWebm = path.join(edgeSb, 'inputs', 'voice', 'missing.webm')
+    await writeFile(corruptWebm, Buffer.from('corrupt-bytes'))
+
+    const preparedEdge = await prepareVoiceAttachmentsForTurn({
+      sandboxDir: edgeSb,
+      syncResult: {
+        downloaded: [],
+        skipped: [
+          {
+            fileId: 'fil_c',
+            area: 'inputs',
+            remotePath: 'voice/corrupt.webm',
+            localPath: corruptWebm,
+            sha256: 'a'.repeat(64),
+            bytes: 13,
+          },
+          {
+            fileId: 'fil_m',
+            area: 'inputs',
+            remotePath: 'voice/missing.webm',
+            localPath: missingWebm,
+            sha256: 'b'.repeat(64),
+            bytes: 50,
+          },
+        ],
+      },
+      newCustomerEvents: [
+        {
+          seq: 1,
+          id: 'evt_e1',
+          projectId: 'prj_e1',
+          actor: { role: 'customer', id: 'sub_e' },
+          createdAt: new Date().toISOString(),
+          payload: {
+            kind: 'text',
+            body: '[语音消息]',
+            format: 'plain',
+            attachments: [
+              {
+                fileId: 'fil_c',
+                filename: 'corrupt.webm',
+                mimeType: 'audio/webm',
+                bytes: 13,
+                kind: 'voice',
+                durationMs: 1200,
+              },
+              {
+                fileId: 'fil_m',
+                filename: 'missing.webm',
+                mimeType: 'audio/webm',
+                bytes: 50,
+                kind: 'voice',
+                durationMs: 2200,
+              },
+            ],
+          },
+        },
+      ],
+      ffmpegBin: null,
+    })
+    expect(preparedEdge).toHaveLength(2)
+    expect(preparedEdge[0]!.transcoded).toBe(false)
+    expect(preparedEdge[1]!.transcoded).toBe(false)
+
+    // 2. Full daemon retry where voice file is already synced (in syncResult.skipped) on retry turn
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_retry', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Voice Retry Project', workflowMode: 'direct' }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    const upRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/files`, {
+      method: 'POST',
+      headers: {
+        'X-Subject': 'sub_retry',
+        'Content-Type': 'audio/webm',
+        'X-Sandbox-Path': 'voice/retry-clip.webm',
+        'X-Sandbox-Filename': 'retry-clip.webm',
+        'X-Sandbox-Mime-Type': 'audio/webm',
+      },
+      body: Buffer.from('corrupt-webm-for-retry'),
+    })
+    const { file: vFile } = (await upRes.json()) as {
+      file: { id: string; filename: string; mimeType: string; bytes: number }
+    }
+
+    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_retry', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        body: '[语音消息 2"]',
+        attachments: [
+          {
+            fileId: vFile.id,
+            filename: vFile.filename,
+            mimeType: vFile.mimeType,
+            bytes: vFile.bytes,
+            kind: 'voice',
+            durationMs: 2000,
+          },
+        ],
+      }),
+    })
+
+    let attempts = 0
+    const prompts: string[] = []
+    const daemon1 = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'edge-agent-1',
+        workDir,
+        mode: 'dual',
+      }),
+      baseRetryMs: 5,
+      logToStdout: false,
+      runnerExecutor: async req => {
+        attempts += 1
+        prompts.push(req.promptText)
+        if (attempts === 1) {
+          return { exitCode: 1, conversationId: null, durationMs: 5, errorMessage: 'transient fail' }
+        }
+        return { exitCode: 0, conversationId: 'conv_retry_1', durationMs: 5 }
+      },
+    })
+    cleanups.push(() => daemon1.stop())
+
+    await daemon1.pollOnce({ waitForRuns: true })
+    await new Promise(r => setTimeout(r, 20))
+    await daemon1.pollOnce({ waitForRuns: true })
+
+    expect(attempts).toBe(2)
+    expect(prompts[1]).toContain('## Voice Messages Attached (ACTION REQUIRED)')
+    expect(prompts[1]).toContain('retry-clip.webm')
+    await daemon1.stop()
+
+    // 3. Stale studioStatus='running' + leftover .ar-studio-dispatch.inflight.json reconciled on restart
+    const bridgeClient = new AgentBridgeClient({
+      baseUrl,
+      token: secretToken,
+      agentId: 'edge-agent-1',
+    })
+    await bridgeClient.updateStudioStatus(project.id, {
+      state: 'running',
+      taskType: 'draft',
+      summary: 'Crashed worker',
+      startedAt: new Date().toISOString(),
+    })
+    const projSb = getProjectSandboxDir(workDir, project.id)
+    await writeFile(
+      path.join(projSb, '.ar-studio-dispatch.inflight.json'),
+      JSON.stringify({ taskType: 'draft', summary: 'Crashed worker' }),
+      'utf8',
+    )
+
+    const daemon2 = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'edge-agent-1',
+        workDir,
+        mode: 'dual',
+      }),
+      logToStdout: false,
+      runnerExecutor: async () => ({ exitCode: 0, conversationId: 'conv_retry_1', durationMs: 5 }),
+    })
+    cleanups.push(() => daemon2.stop())
+
+    await daemon2.pollOnce({ waitForRuns: true })
+    const afterList = await bridgeClient.listProjects()
+    const afterProj = afterList.projects.find(p => p.id === project.id)!
+    expect(afterProj.studioStatus?.state).toBe('idle')
   })
 })

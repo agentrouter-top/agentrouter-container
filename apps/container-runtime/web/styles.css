@@ -662,6 +662,24 @@ body {
   border-color: var(--border-subtle);
 }
 
+.msg-bubble strong {
+  font-weight: 700;
+}
+
+.msg-bubble code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--sand);
+  color: var(--charcoal);
+}
+
+.event-row.role-customer .msg-bubble code {
+  background: rgba(255, 253, 249, 0.2);
+  color: var(--ivory);
+}
+
 .msg-attachments {
   display: flex;
   flex-direction: column;

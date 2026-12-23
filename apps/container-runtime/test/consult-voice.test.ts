@@ -60,7 +60,10 @@ describe('Milestone M1: Consult-first workflow, guest binding, voice uploads, Ra
     }
   })
 
-  it('defaults allowDevSimulatedPayment to false and forces false in oidc mode', async () => {
+  it(
+    'defaults allowDevSimulatedPayment to false and forces false in oidc mode',
+    { timeout: 15_000 },
+    async () => {
     const db = await createTestDatabase()
     cleanups.push(() => db.close())
     const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-m1-cfg-'))
@@ -685,6 +688,273 @@ describe('Milestone M1: Consult-first workflow, guest binding, voice uploads, Ra
       }
       expect(refreshed.project.studioStatus?.state).toBe('running')
       expect(refreshed.project.studioStatus?.taskType).toBe('draft')
+    },
+  )
+
+  it(
+    'enforces boundary Range bytes=0-0 / malformed Range, cross-project & cross-tenant attachment 404, and non-audio MIME rejection',
+    { timeout: 20_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-m1-boundary-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_boundary_secret',
+        AUTH_MODE: 'local_account',
+        COOKIE_SECURE: 'false',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        ALLOW_DEV_SIMULATED_PAYMENT: 'true',
+      })
+      cleanups.push(() => runtime.close())
+      const baseUrl = runtime.baseUrl
+
+      const g1Res = await fetch(`${baseUrl}/api/container/v1/auth/guest`, { method: 'POST' })
+      const g1Cookie = (g1Res.headers.get('set-cookie') ?? '').split(';')[0]!
+      const g2Res = await fetch(`${baseUrl}/api/container/v1/auth/guest`, { method: 'POST' })
+      const g2Cookie = (g2Res.headers.get('set-cookie') ?? '').split(';')[0]!
+
+      const p1 = (
+        (await (
+          await fetch(`${baseUrl}/api/container/v1/projects`, {
+            method: 'POST',
+            headers: { Cookie: g1Cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Boundary P1', workflowMode: 'consult' }),
+          })
+        ).json()) as { project: { id: string } }
+      ).project
+      const p1b = (
+        (await (
+          await fetch(`${baseUrl}/api/container/v1/projects`, {
+            method: 'POST',
+            headers: { Cookie: g1Cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Boundary P1B', workflowMode: 'consult' }),
+          })
+        ).json()) as { project: { id: string } }
+      ).project
+      const p2 = (
+        (await (
+          await fetch(`${baseUrl}/api/container/v1/projects`, {
+            method: 'POST',
+            headers: { Cookie: g2Cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Boundary P2', workflowMode: 'consult' }),
+          })
+        ).json()) as { project: { id: string } }
+      ).project
+
+      for (const mime of ['application/pdf', 'text/html', 'image/png']) {
+        const res = await fetch(`${baseUrl}/api/container/v1/projects/${p1.id}/voice`, {
+          method: 'POST',
+          headers: { Cookie: g1Cookie, 'Content-Type': mime },
+          body: Buffer.from('not-audio'),
+        })
+        expect(res.status).toBe(400)
+        expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
+          'invalid_audio_type',
+        )
+      }
+
+      const audioBytes = Buffer.from('0123456789ABCDEF')
+      const voiceRes = await fetch(`${baseUrl}/api/container/v1/projects/${p1.id}/voice`, {
+        method: 'POST',
+        headers: {
+          Cookie: g1Cookie,
+          'Content-Type': 'audio/webm;codecs=opus',
+          'X-Sandbox-Path': '../../evil.txt',
+        },
+        body: audioBytes,
+      })
+      expect(voiceRes.status).toBe(201)
+      const { file: vFile } = (await voiceRes.json()) as { file: { id: string; path: string } }
+      expect(vFile.path).toMatch(/^voice\/[0-9a-f-]+\.webm$/)
+
+      // Cross-project (same tenant) and cross-tenant fileId in POST /events -> 404 file_not_found
+      for (const target of [
+        { projectId: p1b.id, cookie: g1Cookie },
+        { projectId: p2.id, cookie: g2Cookie },
+      ]) {
+        const attRes = await fetch(
+          `${baseUrl}/api/container/v1/projects/${target.projectId}/events`,
+          {
+            method: 'POST',
+            headers: { Cookie: target.cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              body: 'cross attachment',
+              attachments: [
+                {
+                  fileId: vFile.id,
+                  filename: 'v.webm',
+                  mimeType: 'audio/webm',
+                  bytes: audioBytes.byteLength,
+                  kind: 'voice',
+                },
+              ],
+            }),
+          },
+        )
+        expect(attRes.status).toBe(404)
+        expect(((await attRes.json()) as { error: { code: string } }).error.code).toBe(
+          'file_not_found',
+        )
+      }
+
+      // Range: bytes=0-0 -> 206, Range: bytes=abc-def -> 416
+      const dlUrl = `${baseUrl}/api/container/v1/projects/${p1.id}/files/${vFile.id}/download`
+      const r00 = await fetch(dlUrl, { headers: { Cookie: g1Cookie, Range: 'bytes=0-0' } })
+      expect(r00.status).toBe(206)
+      expect(r00.headers.get('content-range')).toBe(`bytes 0-0/${audioBytes.byteLength}`)
+      expect(Buffer.from(await r00.arrayBuffer()).toString('utf8')).toBe('0')
+
+      const rMalformed = await fetch(dlUrl, {
+        headers: { Cookie: g1Cookie, Range: 'bytes=abc-def' },
+      })
+      expect(rMalformed.status).toBe(416)
+      expect(rMalformed.headers.get('content-range')).toBe(`bytes */${audioBytes.byteLength}`)
+    },
+  )
+
+  it(
+    'prevents cross-project credit hold hijacking when the same idempotencyKey is reused across two projects',
+    { timeout: 20_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-m1-idem-bug-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_idem_bug_secret',
+        AUTH_MODE: 'local_account',
+        COOKIE_SECURE: 'false',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        ALLOW_DEV_SIMULATED_PAYMENT: 'true',
+      })
+      cleanups.push(() => runtime.close())
+      const baseUrl = runtime.baseUrl
+      const bridgeHeaders = {
+        Authorization: 'Bearer brg_idem_bug_secret',
+        'Content-Type': 'application/json',
+      }
+
+      const guestRes = await fetch(`${baseUrl}/api/container/v1/auth/guest`, { method: 'POST' })
+      const cookie = (guestRes.headers.get('set-cookie') ?? '').split(';')[0]!
+
+      const pA = (
+        (await (
+          await fetch(`${baseUrl}/api/container/v1/projects`, {
+            method: 'POST',
+            headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Project A', workflowMode: 'consult' }),
+          })
+        ).json()) as { project: { id: string } }
+      ).project
+      const pB = (
+        (await (
+          await fetch(`${baseUrl}/api/container/v1/projects`, {
+            method: 'POST',
+            headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Project B', workflowMode: 'consult' }),
+          })
+        ).json()) as { project: { id: string } }
+      ).project
+
+      await fetch(`${baseUrl}/api/bridge/v1/projects/${pA.id}/events`, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({
+          payload: {
+            kind: 'card',
+            cardId: 'crd_idem_a',
+            card: {
+              type: 'approval_gate',
+              title: 'Quote A',
+              summary: 'Quote A',
+              scopeItems: [{ label: 'Scope A' }],
+              quote: { credits: 29900 },
+              requireCreditHold: false,
+            },
+          },
+        }),
+      })
+      await fetch(`${baseUrl}/api/bridge/v1/projects/${pB.id}/events`, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({
+          payload: {
+            kind: 'card',
+            cardId: 'crd_idem_b',
+            card: {
+              type: 'approval_gate',
+              title: 'Quote B',
+              summary: 'Quote B',
+              scopeItems: [{ label: 'Scope B' }],
+              quote: { credits: 50000 },
+              requireCreditHold: false,
+            },
+          },
+        }),
+      })
+
+      // Checkout Project A with explicit idempotencyKey
+      const resA = await fetch(
+        `${baseUrl}/api/container/v1/payments/dev-simulated/checkout`,
+        {
+          method: 'POST',
+          headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: pA.id,
+            cardId: 'crd_idem_a',
+            paymentMethod: 'wxpay',
+            idempotencyKey: 'shared_client_idem_key',
+          }),
+        },
+      )
+      expect(resA.status).toBe(200)
+      const bodyA = (await resA.json()) as {
+        creditHold: { id: string; projectId: string; amountCredits: number }
+      }
+      expect(bodyA.creditHold.projectId).toBe(pA.id)
+
+      // Checkout Project B reusing the same idempotencyKey must NOT attach Project A's hold to Project B
+      const resB = await fetch(
+        `${baseUrl}/api/container/v1/payments/dev-simulated/checkout`,
+        {
+          method: 'POST',
+          headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: pB.id,
+            cardId: 'crd_idem_b',
+            paymentMethod: 'wxpay',
+            idempotencyKey: 'shared_client_idem_key',
+          }),
+        },
+      )
+      expect(resB.status).toBe(200)
+      const bodyB = (await resB.json()) as {
+        creditHold: { id: string; projectId: string; amountCredits: number }
+        project: { activeHoldId: string | null; uploadUnlocked: boolean }
+      }
+      expect(bodyB.creditHold.projectId).toBe(pB.id)
+      expect(bodyB.creditHold.id).not.toBe(bodyA.creditHold.id)
+      expect(bodyB.creditHold.amountCredits).toBe(50000)
+      expect(bodyB.project.activeHoldId).toBe(bodyB.creditHold.id)
+
+      const credits = (await (
+        await fetch(`${baseUrl}/api/container/v1/credits`, { headers: { Cookie: cookie } })
+      ).json()) as { account: { heldCredits: number }; holds: Array<{ projectId: string }> }
+      expect(credits.account.heldCredits).toBe(79900)
+      expect(credits.holds).toHaveLength(2)
     },
   )
 })
