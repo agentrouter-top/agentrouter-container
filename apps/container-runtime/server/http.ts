@@ -1099,8 +1099,18 @@ export function createContainerRuntimeServer(options: {
     }
 
     if (method === 'POST' && pathname === '/api/container/v1/projects') {
-      const project = await store.createProject(subject, await readJsonBody(req), identity.name)
-      sendJson(res, 201, { project })
+      const created = await store.createProject(subject, await readJsonBody(req), identity.name)
+      sendJson(
+        res,
+        201,
+        created.starterFile
+          ? {
+              project: created.project,
+              starterFile: created.starterFile,
+              openingEvent: created.openingEvent,
+            }
+          : { project: created.project },
+      )
       return
     }
 

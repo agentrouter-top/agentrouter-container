@@ -60,6 +60,7 @@ import {
   type SharedSpaceScope,
   type SharedSpacesSnapshot,
   type SpaceFile,
+  type StarterTemplateSeed,
   type StudioStatusSummary,
   type UsageQuotaPolicy,
   type UsageReportStep,
@@ -258,6 +259,48 @@ function inferSpaceMimeType(filename: string, rawMime?: string): string {
     default:
       return baseMime || 'application/octet-stream'
   }
+}
+
+function sanitizeStarterTemplateSeed(tpl: StarterTemplateSeed): {
+  safeVersion: string
+  safeFilename: string
+  relativePath: string
+} {
+  const rawVersion = (tpl.versionLabel || 'v0.1').trim()
+  if (
+    !rawVersion ||
+    rawVersion === '.' ||
+    rawVersion === '..' ||
+    !/^[a-zA-Z0-9._-]{1,32}$/.test(rawVersion) ||
+    rawVersion.includes('..')
+  ) {
+    throw new HttpError(400, 'invalid_version_label', 'Starter template versionLabel contains unsafe characters')
+  }
+
+  const rawFilename = tpl.filename.trim()
+  if (
+    !rawFilename ||
+    rawFilename === '.' ||
+    rawFilename === '..' ||
+    rawFilename.includes('/') ||
+    rawFilename.includes('\\') ||
+    rawFilename.includes('\0') ||
+    rawFilename.includes('..')
+  ) {
+    throw new HttpError(400, 'invalid_filename', 'Starter template filename contains unsafe characters')
+  }
+
+  const ext = path.extname(rawFilename).toLowerCase()
+  if (ext && ext !== '.md' && ext !== '.markdown' && ext !== '.txt') {
+    throw new HttpError(
+      400,
+      'invalid_template_extension',
+      `Starter template filename must be Markdown or plain text, got "${ext}"`,
+    )
+  }
+  const safeFilename = ext ? rawFilename : `${rawFilename}.md`
+  const relativePath = SafeRelativePathSchema.parse(`${rawVersion}/${safeFilename}`)
+  return { safeVersion: rawVersion, safeFilename, relativePath }
 }
 
 function buildAllowedSpaceExtensionSet(configured?: string[]): Set<string> | null {
@@ -2438,7 +2481,11 @@ export class ContainerStore {
     subject: string,
     rawBody: unknown,
     displayName?: string | null,
-  ): Promise<Project> {
+  ): Promise<{
+    project: Project
+    starterFile: SandboxFile | null
+    openingEvent: ProjectEvent | null
+  }> {
     const body = CreateProjectInputSchema.parse(rawBody)
     if (body.mountedVaultProfileId) {
       const vpRes = await this.pool.query(`SELECT subject FROM vault_profiles WHERE id = $1`, [
@@ -2453,122 +2500,220 @@ export class ContainerStore {
       }
     }
 
+    const tpl = body.starterTemplate ?? null
+    const sanitizedTpl = tpl ? sanitizeStarterTemplateSeed(tpl) : null
+    const id = `prj_${randomUUID().slice(0, 12)}`
+    const starterFileId = tpl ? `fil_${randomUUID().slice(0, 12)}` : null
+
+    let storedStarter: { storageRelPath: string; bytes: number; sha256: string } | null = null
+    if (tpl && sanitizedTpl && starterFileId) {
+      const contentBytes = Buffer.from(tpl.contentMarkdown, 'utf8')
+      storedStarter = await this.storage.writeProjectFile({
+        subject,
+        projectId: id,
+        area: 'deliverables',
+        fileId: starterFileId,
+        relativePath: sanitizedTpl.relativePath,
+        data: contentBytes,
+      })
+    }
+
     const policy = this.getUsageQuotaPolicy()
     const billingMode = this.getBillingMode()
 
-    return withTransaction(this.pool, async (client) => {
-      const activeBilling = await this.resolveActiveBillingAccountTx(client, subject, displayName, {
-        grantStarter: true,
-      })
-      const billingAccount = activeBilling.account
-      const activeSub = await this.getActiveSubscriptionTx(client, billingAccount.id, false)
-      const matchedPlan = activeSub ? this.findMonthlyPlan(activeSub.planId) : null
-      const walletRes = await client.query(
-        `SELECT balance_credits FROM credit_accounts WHERE subject = $1`,
-        [billingAccount.walletSubject],
-      )
-      const balanceCredits = walletRes.rows[0] ? Number(walletRes.rows[0].balance_credits ?? 0) : 0
-
-      let memberUsed = 0
-      if (billingAccount.type === 'organization') {
-        const useRes = await client.query(
-          `SELECT billable_tokens
-           FROM billing_member_period_usage
-           WHERE billing_account_id = $1 AND subject = $2 AND period_key = $3`,
-          [billingAccount.id, subject, currentBillingPeriodKey()],
+    let createdResult: {
+      project: Project
+      starterFile: SandboxFile | null
+      openingEvent: ProjectEvent | null
+    }
+    try {
+      createdResult = await withTransaction(this.pool, async (client) => {
+        const activeBilling = await this.resolveActiveBillingAccountTx(client, subject, displayName, {
+          grantStarter: true,
+        })
+        const billingAccount = activeBilling.account
+        const activeSub = await this.getActiveSubscriptionTx(client, billingAccount.id, false)
+        const matchedPlan = activeSub ? this.findMonthlyPlan(activeSub.planId) : null
+        const walletRes = await client.query(
+          `SELECT balance_credits FROM credit_accounts WHERE subject = $1`,
+          [billingAccount.walletSubject],
         )
-        memberUsed = useRes.rows[0] ? Number(useRes.rows[0].billable_tokens ?? 0) : 0
-      }
+        const balanceCredits = walletRes.rows[0] ? Number(walletRes.rows[0].balance_credits ?? 0) : 0
 
-      const hasActiveMonthlyPass = Boolean(
-        activeSub && activeSub.monthlyTokensTotal > activeSub.monthlyTokensUsed,
-      )
-      const planAllowsImmediateUpload = matchedPlan ? matchedPlan.allowImmediateUpload : true
-      const planWaivesOutcomeFee = matchedPlan ? matchedPlan.waiveOutcomeFee : true
-      const memberBlocked =
-        billingAccount.type === 'organization' &&
-        activeBilling.memberMonthlyTokenLimit !== null &&
-        memberUsed >= activeBilling.memberMonthlyTokenLimit
-      const minCredits =
-        policy?.minCreditsToContinue ??
-        (policy?.overageMode === 'metered_overage' ? policy.overageCreditsPerUnit : 0)
-      const canPay = hasActiveMonthlyPass || balanceCredits >= minCredits
-
-      const id = `prj_${randomUUID().slice(0, 12)}`
-      const workflowMode: WorkflowMode = body.workflowMode
-      let uploadUnlocked = workflowMode === 'direct'
-      let paymentStatus: PaymentStatus = 'unpaid'
-
-      if (workflowMode === 'direct') {
-        uploadUnlocked = true
-        if (hasActiveMonthlyPass && planWaivesOutcomeFee) {
-          paymentStatus = 'waived'
+        let memberUsed = 0
+        if (billingAccount.type === 'organization') {
+          const useRes = await client.query(
+            `SELECT billable_tokens
+             FROM billing_member_period_usage
+             WHERE billing_account_id = $1 AND subject = $2 AND period_key = $3`,
+            [billingAccount.id, subject, currentBillingPeriodKey()],
+          )
+          memberUsed = useRes.rows[0] ? Number(useRes.rows[0].billable_tokens ?? 0) : 0
         }
-      } else {
-        if (hasActiveMonthlyPass && planAllowsImmediateUpload && !memberBlocked) {
+
+        const hasActiveMonthlyPass = Boolean(
+          activeSub && activeSub.monthlyTokensTotal > activeSub.monthlyTokensUsed,
+        )
+        const planAllowsImmediateUpload = matchedPlan ? matchedPlan.allowImmediateUpload : true
+        const planWaivesOutcomeFee = matchedPlan ? matchedPlan.waiveOutcomeFee : true
+        const memberBlocked =
+          billingAccount.type === 'organization' &&
+          activeBilling.memberMonthlyTokenLimit !== null &&
+          memberUsed >= activeBilling.memberMonthlyTokenLimit
+        const minCredits =
+          policy?.minCreditsToContinue ??
+          (policy?.overageMode === 'metered_overage' ? policy.overageCreditsPerUnit : 0)
+        const canPay = hasActiveMonthlyPass || balanceCredits >= minCredits
+
+        const workflowMode: WorkflowMode = body.workflowMode
+        let uploadUnlocked = workflowMode === 'direct'
+        let paymentStatus: PaymentStatus = 'unpaid'
+
+        if (workflowMode === 'direct') {
           uploadUnlocked = true
-          paymentStatus = planWaivesOutcomeFee ? 'waived' : 'unpaid'
-        } else if (billingMode === 'payg' && canPay && !memberBlocked) {
-          uploadUnlocked = true
-          paymentStatus = 'waived'
+          if (hasActiveMonthlyPass && planWaivesOutcomeFee) {
+            paymentStatus = 'waived'
+          }
+        } else {
+          if (hasActiveMonthlyPass && planAllowsImmediateUpload && !memberBlocked) {
+            uploadUnlocked = true
+            paymentStatus = planWaivesOutcomeFee ? 'waived' : 'unpaid'
+          } else if (billingMode === 'payg' && canPay && !memberBlocked) {
+            uploadUnlocked = true
+            paymentStatus = 'waived'
+          }
         }
+
+        const initialQuotaStatus: ProjectQuotaStatus = memberBlocked
+          ? 'blocked_member_limit'
+          : 'normal'
+        const initialStage =
+          workflowMode === 'consult' ? 'consult' : (this.container.stages[0]?.id ?? null)
+
+        const mergedIntakeData: Record<string, unknown> =
+          tpl && sanitizedTpl && starterFileId
+            ? {
+                ...body.intakeData,
+                templateId: tpl.templateId,
+                templateTitle: tpl.templateTitle,
+                starterTemplateFileId: starterFileId,
+                starterTemplateFilename: sanitizedTpl.safeFilename,
+                starterTemplatePath: `deliverables/${sanitizedTpl.relativePath}`,
+                starterTemplateVersion: sanitizedTpl.safeVersion,
+              }
+            : body.intakeData
+
+        const { rows } = await client.query(
+          `INSERT INTO projects (
+             id, container_id, subject, billing_account_id, title, status, workflow_mode,
+             payment_status, upload_unlocked, studio_status, quota_status,
+             usage_monthly_pass_tokens, current_stage_id, intake_data,
+             mounted_vault_profile_id, last_event_seq, created_at, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, 'open', $6,
+             $7, $8, NULL, $9,
+             0, $10, $11::jsonb,
+             $12, 0, NOW(), NOW()
+           )
+           RETURNING *`,
+          [
+            id,
+            this.container.id,
+            subject,
+            billingAccount.id,
+            body.title,
+            workflowMode,
+            paymentStatus,
+            uploadUnlocked,
+            initialQuotaStatus,
+            initialStage,
+            JSON.stringify(mergedIntakeData),
+            body.mountedVaultProfileId ?? null,
+          ],
+        )
+
+        let projectRow = rows[0]!
+        let starterFile: SandboxFile | null = null
+        let openingEvent: ProjectEvent | null = null
+
+        if (tpl && sanitizedTpl && starterFileId && storedStarter) {
+          const fileRes = await client.query(
+            `INSERT INTO sandbox_files (
+               id, project_id, subject, area, path, filename, mime_type,
+               bytes, sha256, version, uploaded_by, storage_rel_path, created_at
+             ) VALUES ($1, $2, $3, 'deliverables', $4, $5, 'text/markdown; charset=utf-8', $6, $7, $8, 'agent', $9, NOW())
+             RETURNING *`,
+            [
+              starterFileId,
+              id,
+              subject,
+              sanitizedTpl.relativePath,
+              sanitizedTpl.safeFilename,
+              storedStarter.bytes,
+              storedStarter.sha256,
+              sanitizedTpl.safeVersion,
+              storedStarter.storageRelPath,
+            ],
+          )
+          starterFile = mapSandboxFile(fileRes.rows[0]!)
+
+          const appended = await this.appendEventTx(
+            client,
+            id,
+            { role: 'agent', id: 'template_guide', name: '专属顾问' },
+            {
+              kind: 'text',
+              body: tpl.openingMessage,
+              format: 'markdown',
+              attachments: [],
+              lane: 'frontdesk',
+              meta: {
+                templateId: tpl.templateId,
+                starterFileId: starterFile.id,
+                starterFilename: sanitizedTpl.safeFilename,
+                versionLabel: sanitizedTpl.safeVersion,
+              },
+            },
+          )
+          openingEvent = appended.event
+          projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
+        }
+
+        const overlay: ProjectBillingOverlay = {
+          billingMode,
+          payerType: billingAccount.type,
+          payerAccountId: billingAccount.id,
+          payerName: billingAccount.name,
+          monthlyPassTokensTotal: activeSub ? activeSub.monthlyTokensTotal : null,
+          monthlyPassTokensUsed: activeSub ? activeSub.monthlyTokensUsed : 0,
+          monthlyPassPlanLabel: activeSub ? activeSub.planLabel : null,
+          ...(billingAccount.type === 'organization'
+            ? {
+                memberMonthlyTokenLimit: activeBilling.memberMonthlyTokenLimit,
+                memberMonthlyTokensUsed: memberUsed,
+              }
+            : {}),
+          ...(policy?.overageMode === 'metered_overage' && policy.includedTokensPerProject === 0
+            ? { availableBalanceCredits: balanceCredits }
+            : {}),
+        }
+        return {
+          project: this.mapProjectRow(projectRow, undefined, overlay),
+          starterFile,
+          openingEvent,
+        }
+      })
+    } catch (err) {
+      if (storedStarter) {
+        await this.storage.deleteStoredFile(storedStarter.storageRelPath).catch(() => {})
       }
+      throw err
+    }
 
-      const initialQuotaStatus: ProjectQuotaStatus = memberBlocked
-        ? 'blocked_member_limit'
-        : 'normal'
-      const initialStage =
-        workflowMode === 'consult' ? 'consult' : (this.container.stages[0]?.id ?? null)
-
-      const { rows } = await client.query(
-        `INSERT INTO projects (
-           id, container_id, subject, billing_account_id, title, status, workflow_mode,
-           payment_status, upload_unlocked, studio_status, quota_status,
-           usage_monthly_pass_tokens, current_stage_id, intake_data,
-           mounted_vault_profile_id, last_event_seq, created_at, updated_at
-         ) VALUES (
-           $1, $2, $3, $4, $5, 'open', $6,
-           $7, $8, NULL, $9,
-           0, $10, $11::jsonb,
-           $12, 0, NOW(), NOW()
-         )
-         RETURNING *`,
-        [
-          id,
-          this.container.id,
-          subject,
-          billingAccount.id,
-          body.title,
-          workflowMode,
-          paymentStatus,
-          uploadUnlocked,
-          initialQuotaStatus,
-          initialStage,
-          JSON.stringify(body.intakeData),
-          body.mountedVaultProfileId ?? null,
-        ],
-      )
-
-      const overlay: ProjectBillingOverlay = {
-        billingMode,
-        payerType: billingAccount.type,
-        payerAccountId: billingAccount.id,
-        payerName: billingAccount.name,
-        monthlyPassTokensTotal: activeSub ? activeSub.monthlyTokensTotal : null,
-        monthlyPassTokensUsed: activeSub ? activeSub.monthlyTokensUsed : 0,
-        monthlyPassPlanLabel: activeSub ? activeSub.planLabel : null,
-        ...(billingAccount.type === 'organization'
-          ? {
-              memberMonthlyTokenLimit: activeBilling.memberMonthlyTokenLimit,
-              memberMonthlyTokensUsed: memberUsed,
-            }
-          : {}),
-        ...(policy?.overageMode === 'metered_overage' && policy.includedTokensPerProject === 0
-          ? { availableBalanceCredits: balanceCredits }
-          : {}),
-      }
-      return this.mapProjectRow(rows[0]!, undefined, overlay)
-    })
+    if (createdResult.openingEvent) {
+      this.notifyProject(createdResult.project.id, createdResult.openingEvent)
+    }
+    return createdResult
   }
 
   async claimProject(projectId: string, rawBody: unknown): Promise<{

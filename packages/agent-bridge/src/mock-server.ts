@@ -1895,8 +1895,70 @@ export class InMemoryContainerServer {
       const workflowMode: WorkflowMode = body.workflowMode ?? 'direct'
       const paymentStatus: PaymentStatus = 'unpaid'
       const uploadUnlocked = workflowMode === 'direct'
+      const projectId = `prj_${randomUUID().slice(0, 12)}`
+      const tpl = body.starterTemplate ?? null
+
+      let starterFile: SandboxFile | null = null
+      let openingEvent: ProjectEvent | null = null
+      let mergedIntakeData: Record<string, unknown> = { ...body.intakeData }
+
+      if (tpl) {
+        const safeVersion = (tpl.versionLabel || 'v0.1').trim()
+        if (
+          !safeVersion ||
+          safeVersion === '.' ||
+          safeVersion === '..' ||
+          !/^[a-zA-Z0-9._-]{1,32}$/.test(safeVersion) ||
+          safeVersion.includes('..')
+        ) {
+          throw new HttpFailure(400, 'invalid_version_label', 'Starter template versionLabel contains unsafe characters')
+        }
+        const rawFilename = tpl.filename.trim()
+        if (
+          !rawFilename ||
+          rawFilename === '.' ||
+          rawFilename === '..' ||
+          rawFilename.includes('/') ||
+          rawFilename.includes('\\') ||
+          rawFilename.includes('\0') ||
+          rawFilename.includes('..')
+        ) {
+          throw new HttpFailure(400, 'invalid_filename', 'Starter template filename contains unsafe characters')
+        }
+        const hasExt = /\.[a-zA-Z0-9]+$/.test(rawFilename)
+        const safeFilename = hasExt ? rawFilename : `${rawFilename}.md`
+        const relPath = SafeRelativePathSchema.parse(`${safeVersion}/${safeFilename}`)
+        const bytes = new Uint8Array(Buffer.from(tpl.contentMarkdown, 'utf8'))
+        const sha256 = createHash('sha256').update(bytes).digest('hex')
+        const fileId = `fil_${randomUUID().slice(0, 12)}`
+        starterFile = {
+          id: fileId,
+          projectId,
+          subject,
+          area: 'deliverables',
+          path: relPath,
+          filename: safeFilename,
+          mimeType: 'text/markdown; charset=utf-8',
+          bytes: bytes.byteLength,
+          sha256,
+          version: safeVersion,
+          uploadedBy: 'agent',
+          createdAt: ts,
+        }
+        this.files.set(fileId, { meta: starterFile, bytes })
+        mergedIntakeData = {
+          ...mergedIntakeData,
+          templateId: tpl.templateId,
+          templateTitle: tpl.templateTitle,
+          starterTemplateFileId: fileId,
+          starterTemplateFilename: safeFilename,
+          starterTemplatePath: `deliverables/${relPath}`,
+          starterTemplateVersion: safeVersion,
+        }
+      }
+
       const project: Project = {
-        id: `prj_${randomUUID().slice(0, 12)}`,
+        id: projectId,
         containerId: this.container.id,
         subject,
         title: body.title,
@@ -1907,7 +1969,7 @@ export class InMemoryContainerServer {
         studioStatus: null,
         usageSummary: null,
         currentStageId: workflowMode === 'consult' ? 'consult' : (this.container.stages[0]?.id ?? null),
-        intakeData: body.intakeData,
+        intakeData: mergedIntakeData,
         mountedVaultProfileId: body.mountedVaultProfileId ?? null,
         claimedBy: null,
         leaseExpiresAt: null,
@@ -1919,7 +1981,33 @@ export class InMemoryContainerServer {
       this.refreshProjectUsageSummary(project)
       this.projects.set(project.id, project)
       this.eventsByProject.set(project.id, [])
-      sendJson(res, 201, { project })
+
+      if (tpl && starterFile) {
+        const appended = this.appendEvent(
+          project,
+          { role: 'agent', id: 'template_guide', name: '专属顾问' },
+          {
+            kind: 'text',
+            body: tpl.openingMessage,
+            format: 'markdown',
+            attachments: [],
+            lane: 'frontdesk',
+            meta: {
+              templateId: tpl.templateId,
+              starterFileId: starterFile.id,
+              starterFilename: starterFile.filename,
+              versionLabel: starterFile.version ?? 'v0.1',
+            },
+          },
+        )
+        openingEvent = appended.event
+      }
+
+      sendJson(
+        res,
+        201,
+        starterFile ? { project, starterFile, openingEvent } : { project },
+      )
       return
     }
 

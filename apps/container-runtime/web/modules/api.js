@@ -239,7 +239,13 @@ export async function listProjects() {
   return apiFetch('/api/container/v1/projects')
 }
 
-export async function createProject({ title, workflowMode = 'direct', intakeData = {}, mountedVaultProfileId }) {
+export async function createProject({
+  title,
+  workflowMode = 'direct',
+  intakeData = {},
+  mountedVaultProfileId,
+  starterTemplate,
+}) {
   return apiFetch('/api/container/v1/projects', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -248,6 +254,7 @@ export async function createProject({ title, workflowMode = 'direct', intakeData
       workflowMode,
       intakeData,
       mountedVaultProfileId: mountedVaultProfileId || undefined,
+      ...(starterTemplate ? { starterTemplate } : {}),
     }),
   })
 }

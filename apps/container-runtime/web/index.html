@@ -351,8 +351,8 @@
         </div>
 
         <div class="case-modal-footer">
-          <p id="case-modal-footer-note" class="case-modal-footer-note">交付内容为脱敏示例结构；实际项目将依据招标文件与确认资料生成。</p>
-          <button id="btn-case-use-template" type="button" class="sf-btn-primary">按这类标准，让团队替我做一份</button>
+          <p id="case-modal-footer-note" class="case-modal-footer-note">点击后右侧立即展开完整范本（v0.1），专属顾问直接引导你补齐信息并逐章替换为正式稿。</p>
+          <button id="btn-case-use-template" type="button" class="sf-btn-primary">以此范本开始定制</button>
         </div>
       </div>
     </div>
@@ -418,54 +418,35 @@
     <div id="workspace-split" class="workspace-split">
       <div class="workspace-chat-pane">
         <main class="studio-main">
-      <!-- 1. Zero-Login Consultation Welcome View -->
+      <!-- 1. Template-First Live Start Gallery -->
       <section id="view-welcome" class="welcome-scroll">
-        <div class="welcome-container">
-          <div id="seed-context-banner" class="seed-context-banner hidden" role="status">
-            <span class="seed-context-mark" aria-hidden="true"></span>
-            <div class="seed-context-copy">
-              <span class="seed-context-label">参照交付案例</span>
-              <span id="seed-context-text" class="seed-context-text"></span>
+        <div class="welcome-container welcome-template-gallery">
+          <header class="wtg-header">
+            <div class="wtg-kicker">
+              <span class="wtg-kicker-dot" aria-hidden="true"></span>
+              <span>从真实范本开始 · 零断层定制</span>
             </div>
-            <button id="btn-clear-seed" type="button" class="seed-context-clear">清除参照</button>
-          </div>
-
-          <div class="welcome-greeting-card">
-            <div class="consultant-intro">
-              <div class="consultant-avatar" aria-hidden="true">顾</div>
-              <div>
-                <div class="consultant-name">您的专属服务顾问</div>
-                <div class="consultant-role">先聊需求 · 确认方案后付款 · 再传文件交付</div>
-              </div>
-            </div>
-
-            <h2 class="welcome-heading">您好，今天想为您准备哪份交付成果？</h2>
-            <p id="welcome-copy" class="welcome-copy">
-              不用先填复杂表格，也不用先付款。直接打字或按住说话告诉我您的需求、大致时间和重点要求，我先帮您梳理方案与透明报价。
+            <h2 class="wtg-heading">挑一个最接近的真实范本，立刻开改</h2>
+            <p id="welcome-copy" class="wtg-subtitle">
+              点选后右侧立即展开完整可用范本，顾问直接对着范本引导你补齐信息并逐章替换为你的正式方案。
             </p>
+            <nav id="wtg-filters" class="wtg-filters" aria-label="范本分类"></nav>
+          </header>
 
-            <div id="starter-chips" class="starter-chips">
-              <button
-                type="button"
-                class="starter-chip"
-                data-starter-prompt="我想做一份项目投标技术方案，预计下周截标，想先咨询下方案和报价"
-              >
-                我想做一份投标技术方案，先聊聊方案和报价
-              </button>
-              <button
-                type="button"
-                class="starter-chip"
-                data-starter-prompt="材料还在整理中，想先语音沟通一下核心要求和交付周期"
-              >
-                材料还没整理好，想先口头沟通要求
-              </button>
-            </div>
+          <div id="wtg-grid" class="wtg-grid" role="list" aria-label="可用真实范本列表"></div>
 
-            <div class="welcome-shortcut-row">
-              <button id="btn-welcome-quick-upload" type="button" class="shortcut-link-btn">
-                我是老客户，直接上传材料交付 ›
-              </button>
-            </div>
+          <div class="wtg-secondary-bar">
+            <button id="btn-welcome-blank" type="button" class="wtg-secondary-btn">
+              不套范本，直接发语音 / 传文件从零开始
+            </button>
+            <span class="wtg-secondary-sep" aria-hidden="true">·</span>
+            <button id="btn-welcome-shared-space" type="button" class="wtg-secondary-btn">
+              从共享空间复用资料
+            </button>
+            <span class="wtg-secondary-sep" aria-hidden="true">·</span>
+            <button id="btn-welcome-quick-upload" type="button" class="wtg-secondary-btn">
+              老客户快捷上传材料 ›
+            </button>
           </div>
         </div>
       </section>

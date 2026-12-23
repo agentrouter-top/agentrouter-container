@@ -29,6 +29,12 @@ import {
   isZeroCostContainer,
   state,
 } from './modules/state.js'
+import {
+  STARTER_TEMPLATES,
+  buildStarterTemplateSeed,
+  countTemplatePlaceholders,
+  getStarterTemplateById,
+} from './modules/templates.js'
 import { createStorefrontController } from './modules/storefront.js'
 import {
   renderFrontdeskStatus,
@@ -114,23 +120,6 @@ function openDrawer(drawerId) {
   closeAllDrawers()
   el(drawerId)?.classList.remove('hidden')
   el('drawer-backdrop')?.classList.remove('hidden')
-}
-
-function renderSeedContextBanner() {
-  const banner = el('seed-context-banner')
-  if (!banner) return
-  const tpl = state.pendingCaseTemplate
-  if (!tpl) {
-    banner.classList.add('hidden')
-    const txt = el('seed-context-text')
-    if (txt) txt.textContent = ''
-    return
-  }
-  banner.classList.remove('hidden')
-  const txt = el('seed-context-text')
-  if (txt) {
-    txt.textContent = `${tpl.title}（${tpl.stats?.agents || '多专员协同'}）`
-  }
 }
 
 function renderStorefrontNavCta() {
@@ -334,17 +323,11 @@ function setComposerQuote(quote) {
       input.focus()
     }
   }
-  showToast(
-    spaceScope === 'project'
-      ? '已加入修改引用，直接输入或按住语音说明调整要求'
-      : '已加入共享空间引用，可直接说明如何使用或修订这段内容',
-    'info',
-    2600,
-  )
 }
 
 function clearComposerQuote() {
   state.activeQuote = null
+  window.dispatchEvent(new CustomEvent('ar:quote-cleared'))
   renderComposerQuoteBar()
 }
 
@@ -395,28 +378,7 @@ function applyBranding(def) {
   const brandTitle = el('brand-title')
   if (brandTitle) brandTitle.textContent = fullTitle
 
-  const welcomeCopyEl = el('welcome-copy')
-  if (welcomeCopyEl && def?.branding?.welcomeCopy) {
-    welcomeCopyEl.textContent = def.branding.welcomeCopy
-  }
-
   const zeroCost = isZeroCostContainer(def)
-  const paygMode = isPaygContainer(def)
-  const roleEl = document.querySelector('.consultant-role')
-  if (roleEl) {
-    if (paygMode) {
-      roleEl.textContent = '直接沟通或上传材料 · 按实际算力透明计费（支持月卡与企业统一账户）'
-    } else if (zeroCost) {
-      roleEl.textContent = '先聊需求 · 确认方案 · 上传文件直接开工（内测期 ¥0）'
-    }
-  }
-  if (welcomeCopyEl && paygMode) {
-    const starterYuan = Number(def?.pricingPolicy?.starterGrantCredits || 0) / (def?.pricingPolicy?.creditsPerYuan || 100)
-    welcomeCopyEl.textContent =
-      starterYuan > 0
-        ? `不用先填复杂表格，也无需预付大额费用。直接打字、语音或上传项目材料，系统按实际算力透明计费（新用户立赠 ¥${Number.isInteger(starterYuan) ? starterYuan : starterYuan.toFixed(2)} 体验金）。`
-        : '不用先填复杂表格，也无需预付大额费用。直接打字、语音或上传项目材料，系统按实际算力透明计费，也可随时开通月卡或企业统一账户。'
-  }
   const lockBtn = el('btn-composer-lock')
   if (lockBtn) {
     const labelText = zeroCost ? '确认方案后可传文件' : '付款后可传文件'
@@ -427,16 +389,6 @@ function applyBranding(def) {
       lockBtn.textContent = labelText
     }
     lockBtn.title = zeroCost ? '确认方案后即可上传文件' : '付款后即可上传文件'
-  }
-  if (zeroCost || paygMode) {
-    const firstChip = document.querySelector('#starter-chips .starter-chip')
-    if (firstChip && firstChip.textContent?.includes('报价')) {
-      firstChip.textContent = '我想做一份投标技术方案，先理一下核心要求和目录'
-      firstChip.setAttribute(
-        'data-starter-prompt',
-        '我想做一份项目投标技术方案，预计下周截标，先帮我理一下核心要求和推进步骤',
-      )
-    }
   }
 }
 
@@ -624,7 +576,95 @@ function refreshAccountAndProjectDrawers() {
   }
 }
 
-function startFreshConsultationView({ seedTemplate = null } = {}) {
+const WTG_CATEGORIES = [
+  { key: 'all', label: '全部范本' },
+  { key: 'gov', label: '政企技术标' },
+  { key: 'medical', label: '医疗与信创' },
+  { key: 'consult', label: '咨询与治理' },
+  { key: 'industry', label: '工程与制造' },
+]
+
+function renderWelcomeTemplateGallery() {
+  const filtersEl = el('wtg-filters')
+  const gridEl = el('wtg-grid')
+  if (!gridEl) return
+
+  const activeCategory = state.welcomeCategory || 'all'
+
+  if (filtersEl) {
+    filtersEl.replaceChildren()
+    for (const cat of WTG_CATEGORIES) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      const isSelected = activeCategory === cat.key
+      btn.className = `wtg-filter-pill${isSelected ? ' is-active' : ''}`
+      btn.dataset.wtgCategory = cat.key
+      btn.setAttribute('aria-pressed', String(isSelected))
+      btn.textContent = cat.label
+      btn.addEventListener('click', () => {
+        state.welcomeCategory = cat.key
+        renderWelcomeTemplateGallery()
+      })
+      filtersEl.appendChild(btn)
+    }
+  }
+
+  const items =
+    activeCategory === 'all'
+      ? STARTER_TEMPLATES
+      : STARTER_TEMPLATES.filter((t) => t.categoryKey === activeCategory)
+
+  gridEl.replaceChildren()
+  for (const tpl of items) {
+    const isLaunching = state.launchingTemplateId === tpl.id
+    const isBusy = Boolean(state.launchingTemplateId)
+    const placeholderCount = countTemplatePlaceholders(tpl.contentMarkdown)
+
+    const card = document.createElement('button')
+    card.type = 'button'
+    card.className = `wtg-card${isLaunching ? ' is-launching' : ''}`
+    card.setAttribute('role', 'listitem')
+    card.dataset.templateId = tpl.id
+    card.disabled = isBusy
+
+    const topRow = document.createElement('div')
+    topRow.className = 'wtg-card-top'
+
+    const catTag = document.createElement('span')
+    catTag.className = 'wtg-card-category'
+    catTag.textContent = tpl.category
+
+    const slotMeta = document.createElement('span')
+    slotMeta.className = 'wtg-card-slots'
+    slotMeta.textContent = placeholderCount > 0 ? `${placeholderCount} 处待替换` : '完整范本'
+
+    topRow.append(catTag, slotMeta)
+
+    const title = document.createElement('h3')
+    title.className = 'wtg-card-title'
+    title.textContent = tpl.title
+
+    const hint = document.createElement('p')
+    hint.className = 'wtg-card-hint'
+    hint.textContent = tpl.structureHint
+
+    const footRow = document.createElement('div')
+    footRow.className = 'wtg-card-foot'
+
+    const cta = document.createElement('span')
+    cta.className = 'wtg-card-cta'
+    cta.textContent = isLaunching ? '正在展开范本…' : '以此范本开始 →'
+
+    footRow.appendChild(cta)
+    card.append(topRow, title, hint, footRow)
+    card.addEventListener('click', () => {
+      void startProjectFromTemplate(tpl)
+    })
+    gridEl.appendChild(card)
+  }
+}
+
+function startFreshConsultationView() {
   state.activeProjectId = null
   state.activeProject = null
   state.activeFiles = []
@@ -633,24 +673,94 @@ function startFreshConsultationView({ seedTemplate = null } = {}) {
   state.composerPendingFiles = []
   state.awaitingFrontdesk = false
   state.usageSummary = null
-  state.pendingCaseTemplate = seedTemplate
+  state.launchingTemplateId = null
   rememberActiveProjectId(null)
   renderComposerAttachments()
-  renderSeedContextBanner()
   showBanner('')
   enterWorkroomLayer()
   setViewMode('welcome')
+  renderWelcomeTemplateGallery()
   refreshFrontdeskIndicator()
   refreshAccountAndProjectDrawers()
+}
 
-  if (seedTemplate?.seedPrompt) {
-    setComposerMode('text')
-    const input = el('chat-input')
-    if (input) {
-      input.value = seedTemplate.seedPrompt
-      input.style.height = 'auto'
-      input.style.height = `${Math.min(120, input.scrollHeight)}px`
-      input.focus()
+async function startProjectFromTemplate(templateOrId) {
+  const tpl =
+    typeof templateOrId === 'string' ? getStarterTemplateById(templateOrId) : templateOrId
+  if (!tpl || state.launchingTemplateId) return
+
+  state.launchingTemplateId = tpl.id
+  renderWelcomeTemplateGallery()
+  const slowToastTimer = setTimeout(() => {
+    showToast(`正在为您展开《${tpl.title}》范本工作间…`, 'info', 4000)
+  }, 260)
+
+  try {
+    await ensureGuestAuthenticated()
+    const starterTemplate = buildStarterTemplateSeed(tpl)
+    const workflowMode =
+      isPaygContainer(state.definition) ||
+      hasActiveMonthlyPass(state.billing) ||
+      isZeroCostContainer(state.definition)
+        ? 'direct'
+        : 'consult'
+
+    const created = await api.createProject({
+      title: tpl.title,
+      workflowMode,
+      intakeData: { entry: 'template_first' },
+      starterTemplate,
+    })
+
+    const project = created.project
+    const starterFile = created.starterFile || null
+    const openingEvent = created.openingEvent || null
+
+    state.closeSse?.()
+    state.closeSse = null
+    stopActiveVoicePlayback()
+
+    state.activeProjectId = project.id
+    rememberActiveProjectId(project.id)
+    state.activeProject = project
+    state.activeFiles = starterFile ? [starterFile] : []
+    state.events = openingEvent ? [openingEvent] : []
+    state.lastSeq = openingEvent?.seq || project.lastEventSeq || 0
+    state.studioStatus = project.studioStatus || null
+    state.usageSummary = project.usageSummary || null
+    state.awaitingFrontdesk = false
+    state.composerPendingFiles = []
+    clearComposerQuote()
+    renderComposerAttachments()
+    showBanner('')
+
+    workspaceCanvas?.setProjectContext({
+      project: state.activeProject,
+      files: state.activeFiles,
+      events: state.events,
+      sharedSpaces: state.sharedSpaces,
+    })
+
+    enterWorkroomLayer()
+    setViewMode('workroom')
+    renderWorkroomChrome()
+    renderTimeline()
+    connectWorkroomSse(project.id)
+
+    // Zero-cliff dual-pane: immediately open the real v0.1 starter template on desktop (>= 1024px)
+    if (starterFile && window.innerWidth >= 1024) {
+      void openFileInWorkspaceCanvas(starterFile)
+    }
+
+    // Sync project list & billing asynchronously without blocking instant opening
+    void Promise.all([refreshProjectsOnly(), refreshCreditsAndSync()]).catch(() => {})
+  } catch (err) {
+    showToast(err?.message || '展开范本工作间失败，请重试', 'warn')
+  } finally {
+    clearTimeout(slowToastTimer)
+    state.launchingTemplateId = null
+    if (state.viewMode === 'welcome') {
+      renderWelcomeTemplateGallery()
     }
   }
 }
@@ -766,56 +876,18 @@ async function createOrGetConsultProject(seedText) {
 
   const title = deriveConsultTitleFromText(seedText)
   const intakeData = { entry: 'atelier_consult' }
-  if (state.pendingCaseTemplate) {
-    intakeData.referenceCaseId = state.pendingCaseTemplate.id
-    intakeData.referenceCaseTitle = state.pendingCaseTemplate.title
-  }
   const created = await api.createProject({
     title,
     workflowMode: 'consult',
     intakeData,
   })
-  state.pendingCaseTemplate = null
-  renderSeedContextBanner()
   return { project: created.project, isNewlyCreated: true }
 }
 
 // ---- Project Opening, SSE & Timeline ---------------------------------------------------------------------
 
-async function openProject(projectId) {
+function connectWorkroomSse(projectId) {
   state.closeSse?.()
-  state.closeSse = null
-  stopActiveVoicePlayback()
-
-  state.activeProjectId = projectId
-  rememberActiveProjectId(projectId)
-  state.composerPendingFiles = []
-  clearComposerQuote()
-  renderComposerAttachments()
-  showBanner('')
-
-  const detail = await api.getProjectDetail(projectId)
-  state.activeProject = detail.project
-  state.activeFiles = detail.files || []
-  state.events = detail.events || []
-  state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), 0)
-  state.studioStatus = detail.project?.studioStatus || null
-  state.usageSummary = detail.project?.usageSummary || null
-  state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false)
-
-  workspaceCanvas?.setProjectContext({
-    project: state.activeProject,
-    files: state.activeFiles,
-    events: state.events,
-    sharedSpaces: state.sharedSpaces,
-  })
-
-  enterWorkroomLayer()
-  setViewMode('workroom')
-  renderWorkroomChrome()
-  renderTimeline()
-  refreshAccountAndProjectDrawers()
-
   state.closeSse = api.connectProjectSse(projectId, state.lastSeq, {
     onEvent: (evt) => {
       if (state.events.some((existing) => existing.seq === evt.seq)) return
@@ -858,6 +930,53 @@ async function openProject(projectId) {
       }
     },
   })
+}
+
+async function openProject(projectId) {
+  state.closeSse?.()
+  state.closeSse = null
+  stopActiveVoicePlayback()
+
+  state.activeProjectId = projectId
+  rememberActiveProjectId(projectId)
+  state.composerPendingFiles = []
+  clearComposerQuote()
+  renderComposerAttachments()
+  showBanner('')
+
+  const detail = await api.getProjectDetail(projectId)
+  state.activeProject = detail.project
+  state.activeFiles = detail.files || []
+  state.events = detail.events || []
+  state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), 0)
+  state.studioStatus = detail.project?.studioStatus || null
+  state.usageSummary = detail.project?.usageSummary || null
+  state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false)
+
+  workspaceCanvas?.setProjectContext({
+    project: state.activeProject,
+    files: state.activeFiles,
+    events: state.events,
+    sharedSpaces: state.sharedSpaces,
+  })
+
+  enterWorkroomLayer()
+  setViewMode('workroom')
+  renderWorkroomChrome()
+  renderTimeline()
+  refreshAccountAndProjectDrawers()
+  connectWorkroomSse(projectId)
+
+  // On desktop, auto-open the latest deliverable / starter template so returning to a project is also zero-cliff
+  if (window.innerWidth >= 1024 && !workspaceCanvas?.isOpen()) {
+    const starterFileId = detail.project?.intakeData?.starterTemplateFileId
+    const defaultTarget =
+      workspaceCanvas?.getDefaultOpenFile() ||
+      (starterFileId ? state.activeFiles.find((f) => f.id === starterFileId) : null)
+    if (defaultTarget && (starterFileId || defaultTarget.area === 'deliverables')) {
+      void openFileInWorkspaceCanvas(defaultTarget)
+    }
+  }
 }
 
 async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
@@ -1131,6 +1250,47 @@ function renderFormattedText(containerEl, text) {
       continue
     }
 
+    if (/^\s*[-•]\s+/.test(line)) {
+      const ul = document.createElement('ul')
+      ul.className = 'msg-list'
+      while (i < lines.length && /^\s*[-•]\s+/.test(lines[i])) {
+        const li = document.createElement('li')
+        appendInlineFormattedTokens(li, lines[i].replace(/^\s*[-•]\s+/, ''))
+        ul.appendChild(li)
+        i += 1
+      }
+      containerEl.appendChild(ul)
+      if (i < lines.length && lines[i].trim() === '') i += 1
+      hasPriorText = false
+      continue
+    }
+
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement('ol')
+      ol.className = 'msg-list is-ordered'
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = document.createElement('li')
+        appendInlineFormattedTokens(li, lines[i].replace(/^\s*\d+\.\s+/, ''))
+        ol.appendChild(li)
+        i += 1
+      }
+      containerEl.appendChild(ol)
+      if (i < lines.length && lines[i].trim() === '') i += 1
+      hasPriorText = false
+      continue
+    }
+
+    if (line.trim() === '') {
+      if (hasPriorText) {
+        const spacer = document.createElement('div')
+        spacer.className = 'msg-para-gap'
+        containerEl.appendChild(spacer)
+        hasPriorText = false
+      }
+      i += 1
+      continue
+    }
+
     if (hasPriorText) {
       containerEl.appendChild(document.createElement('br'))
     }
@@ -1265,6 +1425,59 @@ function renderTimeline() {
         row.appendChild(bubble)
       }
 
+      // Proactive Starter Template Quick-Open Card (prominent 1-tap open on mobile; quiet status/reopen bar on desktop)
+      const starterFileId =
+        payload.meta?.starterFileId ||
+        (evt.actor?.id === 'template_guide'
+          ? state.activeProject?.intakeData?.starterTemplateFileId
+          : null)
+      if (role === 'agent' && starterFileId) {
+        const starterFileObj =
+          state.activeFiles.find((f) => f.id === starterFileId) ||
+          state.activeFiles.find((f) => f.area === 'deliverables') ||
+          null
+        if (starterFileObj) {
+          const verLabel = starterFileObj.version || payload.meta?.versionLabel || 'v0.1'
+          const cardBtn = document.createElement('button')
+          cardBtn.type = 'button'
+          cardBtn.className = 'template-launch-card'
+          cardBtn.dataset.starterFileId = starterFileObj.id
+
+          const head = document.createElement('div')
+          head.className = 'template-launch-card-head'
+
+          const docIcon = document.createElement('span')
+          docIcon.className = 'template-launch-icon'
+          docIcon.setAttribute('aria-hidden', 'true')
+
+          const nameWrap = document.createElement('div')
+          nameWrap.className = 'template-launch-meta'
+          const nameEl = document.createElement('div')
+          nameEl.className = 'template-launch-filename'
+          nameEl.textContent = starterFileObj.filename
+          const subEl = document.createElement('div')
+          subEl.className = 'template-launch-sub'
+          subEl.textContent = `项目空间 · ${verLabel} 实时可改范本`
+          nameWrap.append(nameEl, subEl)
+
+          head.append(docIcon, nameWrap)
+
+          const actionRow = document.createElement('div')
+          actionRow.className = 'template-launch-cta'
+          actionRow.textContent = `打开范本正文（${verLabel}）· 划词即可改稿 →`
+
+          const desktopOpenHint = document.createElement('div')
+          desktopOpenHint.className = 'template-launch-open-hint'
+          desktopOpenHint.textContent = `右侧画布已展开（${verLabel}）· 点高亮槽位或划词即可改稿`
+
+          cardBtn.append(head, actionRow, desktopOpenHint)
+          cardBtn.addEventListener('click', () => {
+            openFileInWorkspaceCanvas(starterFileObj)
+          })
+          row.appendChild(cardBtn)
+        }
+      }
+
       for (const vAtt of voiceAtts) {
         if (state.activeProjectId) {
           row.appendChild(
@@ -1302,7 +1515,9 @@ function renderTimeline() {
 
   const scrollBox = el('timeline-scroll')
   if (scrollBox) {
-    scrollBox.scrollTop = scrollBox.scrollHeight
+    // On a brand-new single-event opening timeline (e.g. starter template guidance), keep scroll at top
+    // so mobile viewports read the full opening guidance + template launch card cleanly without top clipping.
+    scrollBox.scrollTop = state.events.length <= 1 ? 0 : scrollBox.scrollHeight
   }
 }
 
@@ -1832,10 +2047,6 @@ async function checkReturningTopupOrder() {
 
 function bindListeners() {
   el('btn-back-storefront')?.addEventListener('click', returnToStorefrontLayer)
-  el('btn-clear-seed')?.addEventListener('click', () => {
-    state.pendingCaseTemplate = null
-    renderSeedContextBanner()
-  })
 
   el('btn-projects-drawer')?.addEventListener('click', () => {
     refreshAccountAndProjectDrawers()
@@ -1866,6 +2077,17 @@ function bindListeners() {
 
   el('btn-quick-upload')?.addEventListener('click', openQuickUploadView)
   el('btn-welcome-quick-upload')?.addEventListener('click', openQuickUploadView)
+  el('btn-welcome-shared-space')?.addEventListener('click', () => {
+    openStudioProgressDrawer('shared')
+  })
+  el('btn-welcome-blank')?.addEventListener('click', () => {
+    setComposerMode('text')
+    const input = el('chat-input')
+    if (input && !input.disabled) {
+      input.focus()
+    }
+    showToast('直接在下方输入需求、切换语音或上传材料，即可从零开始定制', 'info', 3400)
+  })
   el('btn-quick-back')?.addEventListener('click', () => {
     if (state.activeProjectId && state.activeProject) {
       setViewMode('workroom')
@@ -1883,14 +2105,6 @@ function bindListeners() {
     preview.textContent = text || '支持 PDF、Word、Excel、ZIP 等常见格式'
   })
   el('quick-upload-form')?.addEventListener('submit', (e) => void handleQuickUploadSubmit(e))
-
-  // Starter chips
-  document.querySelectorAll('[data-starter-prompt]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const prompt = btn.getAttribute('data-starter-prompt')
-      if (prompt) void handleSendTextMessage(prompt)
-    })
-  })
 
   // Composer mode toggle (text vs hold-to-talk)
   el('btn-composer-mode')?.addEventListener('click', () => {
@@ -2100,7 +2314,7 @@ async function init() {
       void enterWorkroomSmart()
     },
     onUseCaseTemplate: (caseItem) => {
-      startFreshConsultationView({ seedTemplate: caseItem })
+      void startProjectFromTemplate(caseItem)
     },
   })
 
@@ -2127,6 +2341,7 @@ async function init() {
   window.__openStudioDrawer = (tab) => openStudioProgressDrawer(tab)
   window.__refreshSharedSpaces = () => refreshSharedSpaces()
   window.__openBillingModal = (tab) => openCreditsModal(tab || 'wallet')
+  window.__startFromTemplate = (templateId) => startProjectFromTemplate(templateId)
 
   window.addEventListener('hashchange', () => {
     if (window.location.hash === '#workroom' && state.layer !== 'workroom') {

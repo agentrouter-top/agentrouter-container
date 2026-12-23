@@ -528,7 +528,22 @@ const tiptapMarkdownViewer = {
       ctx.fetchFileText(ctx.file.id),
     ])
 
-    const { Editor, StarterKit, Table, TableRow, TableCell, TableHeader, marked, diffLines, diffWords } = bundle
+    const {
+      Editor,
+      Extension,
+      Plugin,
+      PluginKey,
+      Decoration,
+      DecorationSet,
+      StarterKit,
+      Table,
+      TableRow,
+      TableCell,
+      TableHeader,
+      marked,
+      diffLines,
+      diffWords,
+    } = bundle
     const isPlainText = getFileExtension(ctx.file.filename) === '.txt' && !/^#\s+/m.test(rawText)
     const parsedHtml = isPlainText
       ? rawText
@@ -537,6 +552,80 @@ const tiptapMarkdownViewer = {
           .join('')
       : marked.parse(rawText, { gfm: true, breaks: false })
     const safeHtml = sanitizeHtml(parsedHtml)
+
+    const PLACEHOLDER_REGEX = /\[(?:待替换|待确认)[：:][^\]\n]{1,120}\]/g
+    const isRealPlaceholderToken = (token) => {
+      const inner = token.replace(/^\[(?:待替换|待确认)[：:]/, '').replace(/\]$/, '').trim()
+      return inner.length > 0 && !/^[.…]+$/.test(inner)
+    }
+    const initialPlaceholderCount = (rawText.match(PLACEHOLDER_REGEX) || []).filter(
+      isRealPlaceholderToken,
+    ).length
+
+    // Native ProseMirror decoration plugin: highlights real `[待替换：...]` & `[待确认：...]` tokens
+    // across paragraphs, headings, lists, and table cells (skipping explanatory code spans & `...` legends).
+    const placeholderExtensions = []
+    let placeholderKey = null
+    if (Extension && Plugin && PluginKey && Decoration && DecorationSet) {
+      placeholderKey = new PluginKey('arPlaceholderHighlight')
+      const buildDecorations = (doc, selectedKey = null) => {
+        const decos = []
+        doc.descendants((node, pos) => {
+          if (!node.isText || !node.text) return
+          if (node.marks && node.marks.some((m) => m.type?.name === 'code')) return
+          const re = /\[(?:待替换|待确认)[：:][^\]\n]{1,120}\]/g
+          let match
+          while ((match = re.exec(node.text)) !== null) {
+            if (!isRealPlaceholderToken(match[0])) continue
+            const from = pos + match.index
+            const to = from + match[0].length
+            const slotKey = `${from}:${to}`
+            const isSelected = selectedKey === slotKey
+            decos.push(
+              Decoration.inline(from, to, {
+                class: `doc-placeholder-pill${isSelected ? ' is-selected-slot' : ''}`,
+                'data-placeholder-token': match[0],
+                'data-slot-key': slotKey,
+                title: '点击直接引用到左侧，让顾问帮你替换为真实信息',
+                role: 'button',
+                tabindex: '0',
+              }),
+            )
+          }
+        })
+        return DecorationSet.create(doc, decos)
+      }
+
+      const PlaceholderHighlight = Extension.create({
+        name: 'arPlaceholderHighlight',
+        addProseMirrorPlugins() {
+          return [
+            new Plugin({
+              key: placeholderKey,
+              state: {
+                init(_, { doc }) {
+                  return { selectedKey: null, deco: buildDecorations(doc, null) }
+                },
+                apply(tr, prev) {
+                  const meta = tr.getMeta(placeholderKey)
+                  const nextKey = meta && 'selectedKey' in meta ? meta.selectedKey : prev.selectedKey
+                  if (tr.docChanged || nextKey !== prev.selectedKey) {
+                    return { selectedKey: nextKey, deco: buildDecorations(tr.doc, nextKey) }
+                  }
+                  return prev
+                },
+              },
+              props: {
+                decorations(state) {
+                  return this.getState(state)?.deco ?? DecorationSet.empty
+                },
+              },
+            }),
+          ]
+        },
+      })
+      placeholderExtensions.push(PlaceholderHighlight)
+    }
 
     // Layout: collapsible TOC rail + porcelain paper viewport
     const layout = document.createElement('div')
@@ -559,21 +648,20 @@ const tiptapMarkdownViewer = {
     paper.className = 'doc-paper-sheet'
 
     const paperHeader = document.createElement('header')
-    paperHeader.className = 'doc-paper-header'
-    const paperTitle = document.createElement('div')
-    paperTitle.className = 'doc-paper-filename'
-    paperTitle.textContent = ctx.file.filename
+    paperHeader.className = 'doc-paper-header is-meta-only'
     const paperMeta = document.createElement('div')
     paperMeta.className = 'doc-paper-meta'
     const charCount = countChars(rawText)
     paperMeta.textContent = [
       ctx.currentVersionLabel ? `版本 ${ctx.currentVersionLabel}` : null,
       `约 ${charCount.toLocaleString('zh-CN')} 字`,
-      '划词即可引用修订',
+      initialPlaceholderCount > 0
+        ? `含 ${initialPlaceholderCount} 处待替换项 · 点高亮槽位或划词即可改稿`
+        : '划词即可引用修订',
     ]
       .filter(Boolean)
       .join(' · ')
-    paperHeader.append(paperTitle, paperMeta)
+    paperHeader.appendChild(paperMeta)
 
     const editorHost = document.createElement('div')
     editorHost.className = 'doc-tiptap-host'
@@ -598,10 +686,69 @@ const tiptapMarkdownViewer = {
         TableRow,
         TableHeader,
         TableCell,
+        ...placeholderExtensions,
       ],
       content: safeHtml,
       editable: true,
     })
+
+    function setSelectedPlaceholderSlot(slotKey) {
+      if (!placeholderKey || !editor?.view) return
+      try {
+        editor.view.dispatch(editor.view.state.tr.setMeta(placeholderKey, { selectedKey: slotKey }))
+      } catch {
+        // ignore if editor is already destroyed
+      }
+    }
+
+    const onQuoteCleared = () => setSelectedPlaceholderSlot(null)
+    window.addEventListener('ar:quote-cleared', onQuoteCleared)
+
+    function activatePlaceholderPill(pillEl) {
+      if (!pillEl) return
+      const token = (pillEl.dataset.placeholderToken || pillEl.textContent || '').trim()
+      if (!token) return
+      const sectionTitle = findNearestHeadingText(pillEl, editorHost)
+      const slotKey = pillEl.dataset.slotKey || null
+      setSelectedPlaceholderSlot(slotKey)
+      popoverCtrl.hide()
+      ctx.quoteToChat({
+        fileId: ctx.file.id,
+        filename: ctx.file.filename,
+        sectionTitle,
+        selectedText: token,
+      })
+    }
+
+    const onEditorClick = (e) => {
+      const pill = e.target?.closest?.('.doc-placeholder-pill')
+      if (!pill || !editorHost.contains(pill)) return
+      // If user intentionally dragged a broader multi-word selection, let the selection popover handle it
+      const sel = window.getSelection()
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > (pill.textContent || '').trim().length) {
+        return
+      }
+      e.preventDefault()
+      e.stopPropagation()
+      try {
+        window.getSelection()?.removeAllRanges()
+      } catch {
+        // ignore
+      }
+      activatePlaceholderPill(pill)
+    }
+
+    const onEditorKeyDown = (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return
+      const pill = e.target?.closest?.('.doc-placeholder-pill')
+      if (!pill || !editorHost.contains(pill)) return
+      e.preventDefault()
+      e.stopPropagation()
+      activatePlaceholderPill(pill)
+    }
+
+    editorHost.addEventListener('click', onEditorClick)
+    editorHost.addEventListener('keydown', onEditorKeyDown)
 
     // Build interactive TOC from rendered headings
     let headingEntries = []
@@ -662,8 +809,10 @@ const tiptapMarkdownViewer = {
     rebuildToc()
     editor.on('update', () => rebuildToc())
 
-    // Show TOC by default on wide desktop canvas when >= 2 headings exist
-    let tocOpen = headingEntries.length >= 2 && container.clientWidth >= 680
+    // Show TOC by default on desktop canvas (>= 1024px viewport) when >= 2 headings exist
+    let tocOpen =
+      headingEntries.length >= 2 &&
+      (container.clientWidth >= 560 || (container.clientWidth === 0 && window.innerWidth >= 1024))
     const syncTocVisibility = () => {
       tocRail.classList.toggle('hidden', !tocOpen || diffMode)
       tocBtn.classList.toggle('is-active', tocOpen && !diffMode)
@@ -812,6 +961,9 @@ const tiptapMarkdownViewer = {
       destroy() {
         if (rafScroll) cancelAnimationFrame(rafScroll)
         viewport.removeEventListener('scroll', onViewportScroll)
+        editorHost.removeEventListener('click', onEditorClick)
+        editorHost.removeEventListener('keydown', onEditorKeyDown)
+        window.removeEventListener('ar:quote-cleared', onQuoteCleared)
         popoverCtrl.destroy()
         try {
           editor.destroy()

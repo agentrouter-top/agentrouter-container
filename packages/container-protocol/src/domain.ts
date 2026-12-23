@@ -574,11 +574,22 @@ export const ProjectSchema = z.object({
 })
 export type Project = z.infer<typeof ProjectSchema>
 
+export const StarterTemplateSeedSchema = z.object({
+  templateId: z.string().trim().min(1).max(80),
+  templateTitle: z.string().trim().min(1).max(160),
+  filename: z.string().trim().min(1).max(160),
+  contentMarkdown: z.string().min(1).max(200_000),
+  openingMessage: z.string().trim().min(1).max(4000),
+  versionLabel: z.string().trim().min(1).max(32).default('v0.1'),
+})
+export type StarterTemplateSeed = z.infer<typeof StarterTemplateSeedSchema>
+
 export const CreateProjectInputSchema = z.object({
   title: z.string().trim().min(1).max(200),
   workflowMode: WorkflowModeSchema.default('direct'),
   intakeData: z.record(z.string(), z.unknown()).default({}),
   mountedVaultProfileId: z.string().min(1).nullable().optional(),
+  starterTemplate: StarterTemplateSeedSchema.optional(),
 })
 export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>
 
