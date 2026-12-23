@@ -8,6 +8,7 @@ import {
   getStudioStatus,
   isProjectClosed,
   isUploadLocked,
+  isZeroCostContainer,
 } from './state.js'
 
 const TASK_LABELS = {
@@ -53,7 +54,7 @@ export function renderFrontdeskStatus(pillEl, { awaitingFrontdesk = false, proje
   const label = document.createElement('span')
   label.className = 'frontdesk-label'
   if (project?.purgedAt) {
-    label.textContent = '项目沙箱已清理'
+    label.textContent = '项目文件已清理'
   } else if (project?.status === 'completed') {
     label.textContent = '项目已验收归档 · 顾问在线'
   } else if (awaitingFrontdesk) {
@@ -78,6 +79,7 @@ export function renderStudioStrip(stripEl, { project, definition, studioStatus, 
   const isRunning = resolvedStudio?.state === 'running'
   const stageLabel = deriveStageDisplayLabel(definition, project)
   const locked = isUploadLocked(project)
+  const zeroCost = isZeroCostContainer(definition)
 
   stripEl.classList.remove('hidden')
   stripEl.classList.toggle('is-running', isRunning)
@@ -105,7 +107,9 @@ export function renderStudioStrip(stripEl, { project, definition, studioStatus, 
   } else if (project.status === 'completed') {
     primaryLine.textContent = '全部交付阶段已完成'
   } else if (locked) {
-    primaryLine.textContent = `当前阶段：${stageLabel}（确认方案并付款后解锁上传）`
+    primaryLine.textContent = zeroCost
+      ? `当前阶段：${stageLabel}（确认方案后解锁上传）`
+      : `当前阶段：${stageLabel}（确认方案并付款后解锁上传）`
   } else {
     primaryLine.textContent = `当前阶段：${stageLabel}`
   }
@@ -147,6 +151,7 @@ export function renderStudioProgressDrawer(containerEl, { project, definition, f
 
   const resolvedStudio = studioStatus || getStudioStatus(project)
   const isRunning = resolvedStudio?.state === 'running'
+  const zeroCost = isZeroCostContainer(definition)
 
   // 1. Background Studio live status card
   const statusCard = document.createElement('div')
@@ -162,7 +167,9 @@ export function renderStudioProgressDrawer(containerEl, { project, definition, f
   if (isRunning) {
     statusDesc.textContent = formatStudioSummary(resolvedStudio)
   } else if (isUploadLocked(project)) {
-    statusDesc.textContent = '当前处于方案沟通阶段，确认订单并付款后即可上传材料并启动制作。'
+    statusDesc.textContent = zeroCost
+      ? '当前处于需求沟通阶段，确认方案后即可上传材料并启动制作（内测期 ¥0）。'
+      : '当前处于方案沟通阶段，确认订单并付款后即可上传材料并启动制作。'
   } else {
     statusDesc.textContent = '前台顾问即时响应您的消息；需要耗时编制或修改时，后台工作室会自动接力制作。'
   }
@@ -262,23 +269,27 @@ export function renderStudioProgressDrawer(containerEl, { project, definition, f
     const empty = document.createElement('p')
     empty.className = 'muted small'
     empty.textContent = isUploadLocked(project)
-      ? '确认报价并付款后，可在此上传与管理招标材料。'
+      ? zeroCost
+        ? '确认方案后，可在此上传与管理项目材料。'
+        : '确认报价并付款后，可在此上传与管理招标材料。'
       : '暂无上传或生成的文档文件。'
     filesSection.appendChild(empty)
   }
   containerEl.appendChild(filesSection)
 
-  // 4. Sandbox Cleanup Action
+  // 4. Project Cleanup Action
   if (!project.purgedAt && typeof onPurge === 'function') {
     const dangerSection = document.createElement('section')
     dangerSection.className = 'drawer-section'
     const hint = document.createElement('p')
     hint.className = 'muted small'
-    hint.textContent = '如需终止委托并清理云端文件，可销毁项目沙箱；未结算的托管金额将自动退回。'
+    hint.textContent = zeroCost
+      ? '如需终止本项目并清理云端文件，可删除本项目记录与全部已上传文件。'
+      : '如需终止委托并清理云端文件，可销毁本项目及云端文件；未结算的托管金额将自动退回。'
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'btn btn-soft-danger full-width'
-    btn.textContent = '销毁项目并清理文件'
+    btn.textContent = '删除项目并清理文件'
     btn.addEventListener('click', () => {
       void onPurge()
     })

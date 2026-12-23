@@ -83,6 +83,7 @@ export function renderVoiceBubble({ projectId, attachment, role = 'customer' }) 
     stopActiveVoicePlayback()
 
     const audio = new Audio()
+    audio.setAttribute('playsinline', '')
     audio.preload = 'metadata'
     audio.src = srcUrl
 

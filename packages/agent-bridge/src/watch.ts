@@ -196,6 +196,7 @@ const MAX_RETRY_BACKOFF_MS = 300_000
 const MAX_SSE_RECONNECT_MS = 30_000
 const DEFAULT_FRONTDESK_TIMEOUT_MS = 180_000
 const DEFAULT_FRONTDESK_WARM_TTL_MS = 900_000
+const CONSULT_INITIAL_MESSAGE_GRACE_MS = 15_000
 const FFMPEG_PROBE_TIMEOUT_MS = 3_000
 const FFMPEG_TRANSCODE_TIMEOUT_MS = 15_000
 
@@ -1495,10 +1496,10 @@ function appendVoicePromptSection(
     '- **MUST LISTEN BEFORE REPLYING**: You MUST call `read_file` on each local audio file path above BEFORE sending any reply to the customer.',
   )
   lines.push(
-    '- Understand the customer\'s spoken intent and reply warmly in plain, clear Chinese (or the customer\'s language), or send an `approval_gate` / `clarification_form` card when appropriate.',
+    '- Understand the customer\'s spoken intent and reply directly and concisely in plain, natural Chinese (or the customer\'s language), summarizing the concrete facts you heard and giving clear next steps — no sales clichés or generic customer-service greetings.',
   )
   lines.push(
-    '- Never fabricate or guess spoken content if an audio file is silent, inaudible, or corrupted — politely ask the customer to repeat or type their message.',
+    '- Never fabricate or guess spoken content if an audio file is silent, inaudible, or corrupted — state plainly what could not be heard and ask the customer to re-record or type it.',
   )
   if (includeWorkerHandoffRule) {
     lines.push(
@@ -1509,16 +1510,18 @@ function appendVoicePromptSection(
 
 /**
  * Lightweight safety-net detector: if the Frontdesk forgot to write `.ar-studio-dispatch.json`
- * on an unambiguous heavy customer milestone (`approval_gate` approved/revise or `deliverable_bundle`
- * `request_changes`), synthesize a clean dispatch so heavy deliverables are never dropped.
+ * on an unambiguous heavy customer milestone (`approval_gate` approved/revise, `deliverable_bundle`
+ * `request_changes`, or non-voice file uploads in an unlocked project), synthesize a clean dispatch
+ * so heavy deliverables are never dropped.
  * In `consult` mode with no non-voice document inputs yet, `approval_gate -> approve` unlocks
  * upload without prematurely auto-dispatching `draft`.
  */
 export function detectSafetyNetDispatch(
   newCustomerEvents: readonly ProjectEvent[],
   options?: {
-    project?: Pick<Project, 'workflowMode'>
+    project?: Pick<Project, 'workflowMode'> & Partial<Pick<Project, 'uploadUnlocked'>>
     hasNonVoiceInputs?: boolean
+    workerRunningNow?: boolean
   },
 ): StudioDispatchRequest | null {
   for (let i = newCustomerEvents.length - 1; i >= 0; i -= 1) {
@@ -1569,6 +1572,37 @@ export function detectSafetyNetDispatch(
       }
     }
   }
+
+  // Secondary safety net: customer uploaded one or more non-voice material files in an unlocked
+  // project while no background worker is running, and Frontdesk forgot to write a dispatch file.
+  if (!options?.workerRunningNow && options?.project?.uploadUnlocked !== false) {
+    const uploadedFilenames: string[] = []
+    const triggerSeqs: number[] = []
+    let latestBody = ''
+    for (const evt of newCustomerEvents) {
+      if (evt.actor.role !== 'customer' || evt.payload.kind !== 'text') continue
+      const docAtts = evt.payload.attachments.filter(att => !isVoiceEventAttachment(att))
+      if (docAtts.length === 0) continue
+      triggerSeqs.push(evt.seq)
+      for (const att of docAtts) {
+        uploadedFilenames.push(att.filename)
+      }
+      if (evt.payload.body.trim()) {
+        latestBody = evt.payload.body.trim()
+      }
+    }
+    if (uploadedFilenames.length > 0) {
+      const bodyNote = latestBody ? ` Customer note: ${latestBody.slice(0, 300)}` : ''
+      return {
+        taskType: 'analyze',
+        summary: `Safety-net dispatch: customer uploaded project materials (${uploadedFilenames.join(', ')}). Read inputs/ and timeline context, complete analysis/drafting, and publish deliverables via container_publish_deliverables.${bodyNote}`,
+        requestedAt: new Date().toISOString(),
+        triggerEventSeqs: triggerSeqs,
+        source: 'safety_net',
+      }
+    }
+  }
+
   return null
 }
 
@@ -1847,15 +1881,15 @@ export function buildFrontdeskPrompt(input: {
     lines.push('## New Project Intake')
     if (isConsultPrePayment) {
       lines.push(
-        'This is a new Consult-First (`consult`) project before payment (`uploadUnlocked=false`). Warmly welcome the customer, briefly explain how you can help, and invite them to share their needs via voice or text. Do NOT dispatch Background Studio work yet.',
+        'This is a new Consult-First (`consult`) project before confirmation (`uploadUnlocked=false`). Briefly state how you can help and ask for their concrete goal, deadline, and key requirements via voice or text. Do NOT dispatch Background Studio work yet.',
       )
     } else if (isConsultUnlocked && !hasNonVoiceDocs) {
       lines.push(
-        'This Consult-First project has unlocked file upload (`uploadUnlocked=true`), and no tender documents have been uploaded yet. Warmly confirm and invite the customer to upload their materials.',
+        'This Consult-First project has unlocked file upload (`uploadUnlocked=true`), and no project documents have been uploaded yet. Confirm upload is open and ask them to upload their materials.',
       )
     } else {
       lines.push(
-        'This project was just submitted by the customer. Greet them warmly right away, confirm receipt of their project & files, and dispatch deep analysis to the Background Studio Team via `.ar-studio-dispatch.json`.',
+        'This project was just submitted by the customer. Confirm receipt of their project & files concisely, and dispatch deep analysis to the Background Studio Team via `.ar-studio-dispatch.json`.',
       )
     }
   }
@@ -1875,67 +1909,82 @@ export function buildFrontdeskPrompt(input: {
   const quoteYuanLabel = Number.isInteger(quoteYuanVal)
     ? `¥${quoteYuanVal}`
     : `¥${quoteYuanVal.toFixed(2)}`
-  const defaultApproveLabel = isZeroCostConsult ? '免费确认并开始' : '确认下单并付款'
+  const defaultApproveLabel = isZeroCostConsult ? '确认并开始' : '确认下单并付款'
 
   if (isConsultPrePayment) {
     lines.push('')
-    lines.push('## Consult-First Consultant Rules (Pre-Payment — CRITICAL)')
-    lines.push(
-      '- You are a warm, patient **Frontdesk Consultant** helping a non-technical/mobile visitor before they place an order.',
-    )
-    lines.push(
-      '- **ZERO SYSTEM JARGON**: Speak in plain, friendly human Chinese (matching the customer\'s language). NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, or `uploadUnlocked`.',
-    )
     if (isZeroCostConsult) {
+      lines.push('## Consult-First Pre-Confirmation Rules (Zero-Cost / ¥0 — CRITICAL)')
       lines.push(
-        `- Answer questions and clarify scope patiently. When requirements are clear and the customer is ready to proceed, post an \`approval_gate\` card via \`container_post_card\` with clear \`scopeItems\`, CNY quote (\`quote: {"credits": 0, "currency": "CNY", "creditsPerYuan": ${quoteCreditsPerYuan}}\`, i.e. \`¥0 免费体验\`), \`requireCreditHold: false\`, and \`approveLabel: "${defaultApproveLabel}"\`.`,
+        '- Communicate like a direct, candid project partner (zero customer-service/sales clichés, no exclamation-mark hype).',
+      )
+      lines.push(
+        '- **ZERO SYSTEM JARGON**: Speak in plain, natural Chinese (matching the customer\'s language). NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, `uploadUnlocked`, or payment/checkout terms.',
+      )
+      lines.push(
+        `- Clarify scope and missing facts concisely. When requirements are clear enough to unlock file upload and begin work, post an \`approval_gate\` card via \`container_post_card\` with clear \`scopeItems\`, zero-cost quote (\`quote: {"credits": 0, "currency": "CNY", "creditsPerYuan": ${quoteCreditsPerYuan}}\`, i.e. \`¥0\`), \`requireCreditHold: false\`, and \`approveLabel: "${defaultApproveLabel}"\`.`,
       )
     } else {
+      lines.push('## Consult-First Consultant Rules (Pre-Payment — CRITICAL)')
       lines.push(
-        `- Answer questions and clarify scope patiently. When requirements are clear and the customer is ready to order/proceed, post an \`approval_gate\` card via \`container_post_card\` with clear \`scopeItems\`, CNY quote (\`quote: {"credits": ${defaultQuoteCredits}, "currency": "CNY", "creditsPerYuan": ${quoteCreditsPerYuan}}\`, i.e. \`${quoteYuanLabel}\`), \`requireCreditHold: true\`, and \`approveLabel: "${defaultApproveLabel}"\`.`,
+        '- Communicate clearly and candidly as a practical project partner helping the visitor clarify scope before confirming.',
+      )
+      lines.push(
+        '- **ZERO SYSTEM JARGON**: Speak in plain, natural Chinese (matching the customer\'s language). NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, or `uploadUnlocked`.',
+      )
+      lines.push(
+        `- Answer questions and clarify scope directly. When requirements are clear and the customer is ready to proceed, post an \`approval_gate\` card via \`container_post_card\` with clear \`scopeItems\`, CNY quote (\`quote: {"credits": ${defaultQuoteCredits}, "currency": "CNY", "creditsPerYuan": ${quoteCreditsPerYuan}}\`, i.e. \`${quoteYuanLabel}\`), \`requireCreditHold: true\`, and \`approveLabel: "${defaultApproveLabel}"\`.`,
       )
     }
     lines.push(
-      '- **DO NOT DISPATCH HEAVY WORK YET**: Do NOT write `.ar-studio-dispatch.json` for `analyze` or `draft` and do NOT press the customer to upload tender documents yet — file upload is locked until they confirm.',
+      '- **DO NOT DISPATCH HEAVY WORK YET**: Do NOT write `.ar-studio-dispatch.json` for `analyze` or `draft` and do NOT press the customer to upload documents yet — file upload is locked until they confirm.',
     )
   } else if (isConsultUnlocked) {
     lines.push('')
-    lines.push('## Consult-First Post-Payment Rules (Upload Unlocked)')
     lines.push(
-      '- Order confirmation is complete (`uploadUnlocked=true`). Warmly confirm their order and let them know file upload is now unlocked.',
+      isZeroCostConsult
+        ? '## Consult-First Upload-Unlocked Rules (Zero-Cost / ¥0)'
+        : '## Consult-First Post-Payment Rules (Upload Unlocked)',
+    )
+    lines.push(
+      isZeroCostConsult
+        ? '- Confirmation is complete (`uploadUnlocked=true`, ¥0). Confirm directly that file upload is now unlocked — do NOT mention payment or checkout.'
+        : '- Confirmation is complete (`uploadUnlocked=true`). Confirm directly that file upload is now unlocked.',
     )
     if (!hasNonVoiceDocs) {
       lines.push(
-        '- No non-voice documents have been uploaded to `inputs/` yet. Invite the customer to upload their documents/materials (or continue chatting), and wait until non-voice materials arrive before dispatching heavy `analyze`/`draft` work to `.ar-studio-dispatch.json`.',
+        '- No non-voice documents have been uploaded to `inputs/` yet. Let the customer know they can upload their materials now (or tell you to start without files), and wait until non-voice materials arrive before dispatching heavy `analyze`/`draft` work to `.ar-studio-dispatch.json`.',
       )
     } else {
       lines.push(
-        '- Non-voice documents are now present in `inputs/`. Acknowledge receipt warmly and dispatch `analyze` or `draft` (including any spoken voice context summary) to `.ar-studio-dispatch.json`!',
+        '- Non-voice documents are now present in `inputs/`. Acknowledge receipt directly and dispatch `analyze` or `draft` (including any spoken voice context summary) to `.ar-studio-dispatch.json`!',
       )
     }
   }
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
     lines.push('')
-    lines.push('## Operator Instructions')
+    lines.push('## Operator Instructions (HIGHEST PRIORITY — overrides default persona/wording)')
     lines.push(input.customInstructions.trim())
   }
 
   lines.push('')
   lines.push('## Fast Frontdesk Coordinator Rules (CRITICAL)')
   lines.push(
-    '1. **NEVER DO HEAVY WORK YOURSELF**: You are the fast, attentive Frontdesk Coordinator. NEVER perform heavy file analysis, long document drafting, multi-file generation, or heavy deliverable creation yourself — the dedicated Background Studio Team handles all heavy work asynchronously.',
+    '1. **NEVER DO HEAVY WORK YOURSELF**: You are the fast Frontdesk Coordinator. NEVER perform heavy file analysis, long document drafting, multi-file generation, or heavy deliverable creation yourself — the dedicated Background Studio Team handles all heavy work asynchronously.',
   )
   lines.push(
-    `2. **REPLY IMMEDIATELY VIA MCP**: Send a concise, warm, helpful reply right away via \`container_post_message\` (MCP server \`agentrouter-container\`, tool \`container_post_message\`, arguments: \`{"projectId": "${input.project.id}", "kind": "text", "body": "<your reply>", "format": "markdown"}\`). Call it directly without reading extra schemas or heavy project files. Match the customer's language and mention live Studio Team progress when relevant.`,
+    `2. **REPLY IMMEDIATELY VIA MCP**: Send a concise, direct, zero-sales reply right away via \`container_post_message\` (MCP server \`agentrouter-container\`, tool \`container_post_message\`, arguments: \`{"projectId": "${input.project.id}", "kind": "text", "body": "<your reply>", "format": "markdown"}\`). Call it directly without reading extra schemas or heavy project files. Match the customer's language and mention live Studio Team progress when relevant.`,
   )
   if (isConsultPrePayment) {
     lines.push(
-      `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE PAYMENT**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT write \`${dispatchPath}\`. Focus on warm consultation and posting \`approval_gate\` (\`${defaultApproveLabel}\`) when ready.`,
+      isZeroCostConsult
+        ? `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE CONFIRMATION**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT write \`${dispatchPath}\`. Focus on clarifying requirements and posting \`approval_gate\` (\`${defaultApproveLabel}\`, ¥0) when ready.`
+        : `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE PAYMENT**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT write \`${dispatchPath}\`. Focus on clarifying requirements and posting \`approval_gate\` (\`${defaultApproveLabel}\`) when ready.`,
     )
   } else if (isConsultUnlocked && !hasNonVoiceDocs) {
     lines.push(
-      `3. **WAIT FOR MATERIALS BEFORE DISPATCHING**: Because no non-voice materials exist in \`inputs/\` yet, confirm payment/upload unlock and invite the customer to upload files; only write \`${dispatchPath}\` once materials are uploaded or the customer explicitly asks to proceed without files.`,
+      `3. **WAIT FOR MATERIALS BEFORE DISPATCHING**: Because no non-voice materials exist in \`inputs/\` yet, confirm upload is unlocked and ask the customer to upload files; only write \`${dispatchPath}\` once materials are uploaded or the customer explicitly asks to proceed without files.`,
     )
   } else {
     lines.push(
@@ -2735,6 +2784,23 @@ export class AgentWatchDaemon {
           return { status: 'triggered', promise, sseCursor: targetSeq }
         }
 
+        // Brand-new consult project race guard: wait briefly for the customer's first text/voice
+        // message (which arrives right after POST /projects) instead of firing a blank greeting.
+        if (
+          project.workflowMode === 'consult' &&
+          !project.uploadUnlocked &&
+          allEvents.length === 0 &&
+          !this.config.once
+        ) {
+          const createdAtMs = Date.parse(project.createdAt)
+          if (
+            Number.isFinite(createdAtMs) &&
+            nowMs - createdAtMs < CONSULT_INITIAL_MESSAGE_GRACE_MS
+          ) {
+            return { status: 'idle', sseCursor: 0 }
+          }
+        }
+
         // Brand-new project with no prior agent activity
         if (this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk) {
           return { status: 'idle', sseCursor: 0 }
@@ -3040,6 +3106,7 @@ export class AgentWatchDaemon {
             const safetyDispatch = detectSafetyNetDispatch(newCustomerEvents, {
               project: claimed.project,
               hasNonVoiceInputs: hasNonVoiceInputFiles(syncResult),
+              workerRunningNow: this.workerActiveRuns.has(project.id),
             })
             if (safetyDispatch) {
               await writeStudioDispatchAtomic(syncResult.sandboxDir, safetyDispatch)

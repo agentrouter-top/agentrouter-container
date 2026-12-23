@@ -7,11 +7,23 @@ const MAX_DURATION_MS = 60_000
 const CANCEL_SLIDE_THRESHOLD_PX = 60
 
 const PREFERRED_MIMES = [
-  'audio/ogg;codecs=opus',
+  'audio/mp4;codecs=mp4a.40.2',
   'audio/mp4',
   'audio/webm;codecs=opus',
   'audio/webm',
+  'audio/ogg;codecs=opus',
+  'audio/aac',
 ]
+
+function inferFallbackAudioMime() {
+  if (typeof navigator !== 'undefined') {
+    const ua = navigator.userAgent || ''
+    if (/iP(hone|ad|od)|Macintosh.*AppleWebKit/i.test(ua) && !/Chrome|CriOS|Android/i.test(ua)) {
+      return 'audio/mp4'
+    }
+  }
+  return 'audio/webm'
+}
 
 export function negotiateAudioMimeType() {
   if (typeof window === 'undefined' || typeof window.MediaRecorder !== 'function') {
@@ -216,24 +228,36 @@ export function createVoiceRecorder({
       }
 
       const preferredMime = negotiateAudioMimeType()
-      const recorder = preferredMime
-        ? new MediaRecorder(stream, { mimeType: preferredMime })
-        : new MediaRecorder(stream)
+      let recorder
+      if (preferredMime) {
+        try {
+          recorder = new MediaRecorder(stream, { mimeType: preferredMime })
+        } catch {
+          recorder = new MediaRecorder(stream)
+        }
+      } else {
+        recorder = new MediaRecorder(stream)
+      }
 
       session.recorder = recorder
       session.chunks = []
-      session.actualMime = recorder.mimeType || preferredMime || 'audio/webm'
+      session.actualMime = recorder.mimeType || preferredMime || ''
       session.startedAt = Date.now()
 
       recorder.ondataavailable = (evt) => {
         if (evt.data && evt.data.size > 0) {
+          if (!session.actualMime && evt.data.type) {
+            session.actualMime = evt.data.type
+          }
           session.chunks.push(evt.data)
         }
       }
 
       recorder.onstop = () => {
         const durationMs = Math.max(0, Date.now() - session.startedAt)
-        const mimeType = session.actualMime || recorder.mimeType || 'audio/webm'
+        const chunkMime = session.chunks.find((c) => c && c.type)?.type || ''
+        const mimeType =
+          session.actualMime || recorder.mimeType || chunkMime || preferredMime || inferFallbackAudioMime()
         const blob = new Blob(session.chunks, { type: mimeType })
         cleanupTimersAndAudio(session)
 
@@ -258,7 +282,9 @@ export function createVoiceRecorder({
         onNotice?.('录音过程中出现异常，请重试或改用文字输入', 'warn')
       }
 
-      recorder.start(150)
+      // Start without a small timeslice: iOS Safari fragmented audio/mp4 timeslices can produce
+      // corrupted blobs when concatenated on stop, whereas single-blob stop() is reliable everywhere.
+      recorder.start()
       showHud(true, session.inCancelZone)
       setButtonLabel(session.inCancelZone ? '松开 取消' : '松开 发送', session.inCancelZone ? 'cancelling' : 'recording')
       startWaveformLoop(session)

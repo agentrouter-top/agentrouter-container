@@ -20,6 +20,7 @@ import {
   formatYuanShort,
   isProjectClosed,
   isUploadLocked,
+  isZeroCostContainer,
   state,
 } from './modules/state.js'
 import {
@@ -38,6 +39,24 @@ const el = (id) => document.getElementById(id)
 
 let voiceRecorder = null
 let sendingMessage = false
+const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
+
+function rememberActiveProjectId(projectId) {
+  try {
+    if (projectId) localStorage.setItem(LAST_PROJECT_STORAGE_KEY, projectId)
+    else localStorage.removeItem(LAST_PROJECT_STORAGE_KEY)
+  } catch {
+    // ignore storage errors in restricted WebViews
+  }
+}
+
+function loadRememberedProjectId() {
+  try {
+    return localStorage.getItem(LAST_PROJECT_STORAGE_KEY) || null
+  } catch {
+    return null
+  }
+}
 
 function showToast(message, tone = 'info', durationMs = 3200) {
   const toast = el('studio-toast')
@@ -144,6 +163,32 @@ function applyBranding(def) {
   }
   const brandTitle = el('brand-title')
   if (brandTitle) brandTitle.textContent = title
+
+  const welcomeCopyEl = el('welcome-copy')
+  if (welcomeCopyEl && def?.branding?.welcomeCopy) {
+    welcomeCopyEl.textContent = def.branding.welcomeCopy
+  }
+
+  const zeroCost = isZeroCostContainer(def)
+  const roleEl = document.querySelector('.consultant-role')
+  if (roleEl && zeroCost) {
+    roleEl.textContent = '先聊需求 · 确认方案 · 上传文件直接开工（内测期 ¥0）'
+  }
+  const lockBtn = el('btn-composer-lock')
+  if (lockBtn) {
+    lockBtn.textContent = zeroCost ? '🔒 确认方案后可传文件' : '🔒 付款后可传文件'
+    lockBtn.title = zeroCost ? '确认方案后即可上传文件' : '付款后即可上传文件'
+  }
+  if (zeroCost) {
+    const firstChip = document.querySelector('#starter-chips .starter-chip')
+    if (firstChip && firstChip.textContent?.includes('报价')) {
+      firstChip.textContent = '我想做一份投标技术方案，先理一下核心要求和目录'
+      firstChip.setAttribute(
+        'data-starter-prompt',
+        '我想做一份项目投标技术方案，预计下周截标，先帮我理一下核心要求和推进步骤',
+      )
+    }
+  }
 }
 
 function renderTopbarAccountPill() {
@@ -151,6 +196,10 @@ function renderTopbarAccountPill() {
   if (!lbl) return
   if (!state.me?.authenticated) {
     lbl.textContent = '登录 / 账户'
+    return
+  }
+  if (isZeroCostContainer(state.definition)) {
+    lbl.textContent = state.me.isGuest ? '访客账户' : state.me.name || '我的账户'
     return
   }
   if (state.credits?.account) {
@@ -306,6 +355,7 @@ function startFreshConsultationView() {
   state.lastSeq = 0
   state.composerPendingFiles = []
   state.awaitingFrontdesk = false
+  rememberActiveProjectId(null)
   renderComposerAttachments()
   showBanner('')
   setViewMode('welcome')
@@ -373,10 +423,10 @@ async function ensureGuestAuthenticated() {
   return state.me
 }
 
-async function ensureActiveConsultProject(seedText) {
+async function createOrGetConsultProject(seedText) {
   await ensureGuestAuthenticated()
   if (state.activeProjectId && state.activeProject) {
-    return state.activeProject
+    return { project: state.activeProject, isNewlyCreated: false }
   }
 
   const title = deriveConsultTitleFromText(seedText)
@@ -385,10 +435,7 @@ async function ensureActiveConsultProject(seedText) {
     workflowMode: 'consult',
     intakeData: { entry: 'warm_consult_studio' },
   })
-  const project = created.project
-  await refreshSessionData()
-  await openProject(project.id)
-  return project
+  return { project: created.project, isNewlyCreated: true }
 }
 
 // ---- Project Opening, SSE & Timeline ---------------------------------------------------------------------
@@ -399,6 +446,7 @@ async function openProject(projectId) {
   stopActiveVoicePlayback()
 
   state.activeProjectId = projectId
+  rememberActiveProjectId(projectId)
   state.composerPendingFiles = []
   renderComposerAttachments()
   showBanner('')
@@ -452,7 +500,7 @@ async function openProject(projectId) {
   })
 }
 
-async function refreshActiveProjectMeta() {
+async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
   if (!state.activeProjectId) return
   const prevUnlocked = Boolean(state.activeProject?.uploadUnlocked)
   const wasConsult = state.activeProject?.workflowMode === 'consult'
@@ -464,8 +512,24 @@ async function refreshActiveProjectMeta() {
     state.studioStatus = detail.project.studioStatus
   }
 
+  if (syncEvents && Array.isArray(detail.events)) {
+    let added = false
+    for (const evt of detail.events) {
+      if (!state.events.some((existing) => existing.seq === evt.seq)) {
+        state.events.push(evt)
+        added = true
+      }
+    }
+    if (added) {
+      state.events.sort((a, b) => a.seq - b.seq)
+      state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), state.lastSeq)
+      state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, sendingMessage)
+      renderTimeline()
+    }
+  }
+
   if (wasConsult && !prevUnlocked && detail.project?.uploadUnlocked) {
-    showBanner('✨ 上传通道已开启！您现在可以随时上传招标文件或补充材料了。', 'ok')
+    showBanner('✨ 上传通道已开启！您现在可以随时上传项目文件或补充材料了。', 'ok')
   }
 
   renderWorkroomChrome()
@@ -499,7 +563,7 @@ function renderWorkroomChrome() {
   if (phaseEl) phaseEl.textContent = deriveStageDisplayLabel(state.definition, proj)
 
   if (proj.purgedAt) {
-    showBanner('此项目沙箱已销毁，文件已清理，未结算托管金额已退回账户。', 'info')
+    showBanner('此项目已清理，云端文件已删除。', 'info')
   } else if (proj.status === 'completed') {
     showBanner('此项目已完成验收归档，感谢您的信任。', 'ok')
   }
@@ -614,8 +678,12 @@ function renderTimeline() {
     if (payload.kind === 'card_response') {
       const pill = document.createElement('div')
       pill.className = 'card-response-pill'
+      const zeroCost = isZeroCostContainer(state.definition)
       const actionLabels = {
-        approve: '已确认方案并完成下单',
+        approve:
+          zeroCost || !(typeof payload.chargedCredits === 'number' && payload.chargedCredits > 0)
+            ? '已确认方案并开始'
+            : '已确认方案并完成下单',
         request_revision: '已申请调整方案',
         reject: '已取消本次委托',
         submit: '已提交补充信息',
@@ -735,11 +803,17 @@ async function handleSendTextMessage(rawText) {
   refreshFrontdeskIndicator()
 
   try {
-    const project = await ensureActiveConsultProject(body || state.composerPendingFiles[0]?.name)
+    const { project, isNewlyCreated } = await createOrGetConsultProject(
+      body || state.composerPendingFiles[0]?.name,
+    )
 
     const attachments = []
     const pending = [...state.composerPendingFiles]
-    for (const f of pending) {
+    for (let i = 0; i < pending.length; i += 1) {
+      const f = pending[i]
+      if (pending.length > 1 || f.size >= 1024 * 1024) {
+        showToast(`正在上传文件 (${i + 1}/${pending.length})：${f.name}…`, 'info', 20_000)
+      }
       const up = await api.uploadProjectFile(project.id, f, null)
       attachments.push({
         fileId: up.file.id,
@@ -764,14 +838,22 @@ async function handleSendTextMessage(rawText) {
       attachments,
     })
 
-    state.awaitingFrontdesk = true
-    if (res.event && !state.events.some((ev) => ev.seq === res.event.seq)) {
-      state.events.push(res.event)
-      state.events.sort((a, b) => a.seq - b.seq)
-      state.lastSeq = Math.max(state.lastSeq, res.event.seq)
-      renderTimeline()
+    if (isNewlyCreated) {
+      await openProject(project.id)
+      await refreshSessionData()
+    } else {
+      state.awaitingFrontdesk = true
+      if (res.event && !state.events.some((ev) => ev.seq === res.event.seq)) {
+        state.events.push(res.event)
+        state.events.sort((a, b) => a.seq - b.seq)
+        state.lastSeq = Math.max(state.lastSeq, res.event.seq)
+        renderTimeline()
+      }
+      await refreshActiveProjectMeta()
     }
-    await refreshActiveProjectMeta()
+    if (attachments.length > 0) {
+      showToast(`已上传 ${attachments.length} 个文件`)
+    }
   } catch (err) {
     showToast(err.message, 'warn')
   } finally {
@@ -788,7 +870,7 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
 
   try {
     const sec = Math.max(1, Math.round(durationMs / 1000))
-    const project = await ensureActiveConsultProject('语音咨询需求')
+    const { project, isNewlyCreated } = await createOrGetConsultProject('语音咨询需求')
     const up = await api.uploadVoiceBlob(project.id, blob, mimeType)
 
     const res = await api.postProjectMessage(project.id, {
@@ -806,14 +888,19 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
       ],
     })
 
-    state.awaitingFrontdesk = true
-    if (res.event && !state.events.some((ev) => ev.seq === res.event.seq)) {
-      state.events.push(res.event)
-      state.events.sort((a, b) => a.seq - b.seq)
-      state.lastSeq = Math.max(state.lastSeq, res.event.seq)
-      renderTimeline()
+    if (isNewlyCreated) {
+      await openProject(project.id)
+      await refreshSessionData()
+    } else {
+      state.awaitingFrontdesk = true
+      if (res.event && !state.events.some((ev) => ev.seq === res.event.seq)) {
+        state.events.push(res.event)
+        state.events.sort((a, b) => a.seq - b.seq)
+        state.lastSeq = Math.max(state.lastSeq, res.event.seq)
+        renderTimeline()
+      }
+      await refreshActiveProjectMeta()
     }
-    await refreshActiveProjectMeta()
   } catch (err) {
     showToast(err.message || '语音发送失败，请重试', 'warn')
   } finally {
@@ -971,7 +1058,11 @@ async function handleQuickUploadSubmit(evt) {
 
 async function handlePurgeActiveProject() {
   if (!state.activeProjectId) return
-  if (!window.confirm('确认销毁此项目沙箱并清理云端文件？未结算托管金额将自动退回账户。')) {
+  const zeroCost = isZeroCostContainer(state.definition)
+  const confirmMsg = zeroCost
+    ? '确认删除此项目并清理云端文件？'
+    : '确认销毁此项目并清理云端文件？未结算托管金额将自动退回账户。'
+  if (!window.confirm(confirmMsg)) {
     return
   }
   try {
@@ -979,7 +1070,7 @@ async function handlePurgeActiveProject() {
     closeAllDrawers()
     await openProject(state.activeProjectId)
     await refreshSessionData()
-    showToast('项目沙箱已安全清理')
+    showToast('项目与云端文件已安全清理')
   } catch (err) {
     showToast(err.message, 'warn')
   }
@@ -1126,14 +1217,41 @@ function bindListeners() {
 
   // Composer locked attachment guidance
   el('btn-composer-lock')?.addEventListener('click', () => {
+    const zeroCost = isZeroCostContainer(state.definition)
     const openGate = document.querySelector('.card-type-approval_gate [data-card-id], .card-type-approval_gate')
     if (openGate && state.viewMode === 'workroom') {
       openGate.scrollIntoView({ behavior: 'smooth', block: 'center' })
-      showToast('当前为沟通阶段，确认下方报价并付款后即可上传文件', 'info', 4000)
+      showToast(
+        zeroCost
+          ? '当前为沟通阶段，点击下方「确认并开始」后即可上传文件'
+          : '当前为沟通阶段，确认下方报价并付款后即可上传文件',
+        'info',
+        4000,
+      )
     } else {
-      showToast('当前处于需求沟通阶段，确认方案并付款后即可上传文档材料（老客户可点右上角「快捷上传」）', 'info', 4200)
+      showToast(
+        zeroCost
+          ? '当前处于需求沟通阶段，确认方案后即可上传文档材料（已有材料也可点右上角「快捷上传」）'
+          : '当前处于需求沟通阶段，确认方案并付款后即可上传文档材料（老客户可点右上角「快捷上传」）',
+        'info',
+        4200,
+      )
     }
   })
+
+  // Mobile Safari / WeChat resume sync: catch up any events/status missed while tab was backgrounded
+  const syncOnForeground = () => {
+    if (document.hidden) return
+    if (state.viewMode === 'workroom' && state.activeProjectId) {
+      if (state.closeSse?.isClosed?.()) {
+        void openProject(state.activeProjectId)
+      } else {
+        void refreshActiveProjectMeta({ syncEvents: true })
+      }
+    }
+  }
+  document.addEventListener('visibilitychange', syncOnForeground)
+  window.addEventListener('online', syncOnForeground)
 
   // Composer unlocked file picker
   el('composer-file-input')?.addEventListener('change', (e) => {
@@ -1309,7 +1427,10 @@ async function init() {
     }
     setViewMode('oidc-gate')
   } else if (state.me?.authenticated && state.projects.length > 0) {
-    await openProject(state.projects[0].id)
+    const remembered = loadRememberedProjectId()
+    const target =
+      (remembered && state.projects.find((p) => p.id === remembered)) || state.projects[0]
+    await openProject(target.id)
   } else {
     startFreshConsultationView()
   }

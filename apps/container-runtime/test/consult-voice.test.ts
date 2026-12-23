@@ -957,4 +957,123 @@ describe('Milestone M1: Consult-first workflow, guest binding, voice uploads, Ra
       expect(credits.holds).toHaveLength(2)
     },
   )
+
+  it(
+    'supports iOS Safari audio/mp4 & audio/aac voice uploads and zero-cost consult upload_locked copy',
+    { timeout: 20_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-m1-ios-zero-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const zeroManifest = {
+        id: 'zero-pilot-v1',
+        version: '1.0.0-free',
+        name: 'Zero Pilot',
+        description: 'Zero-cost pilot test',
+        branding: {
+          title: 'Zero Pilot',
+          subtitle: 'Zero-cost test',
+          accentColor: '#9E472A',
+          locale: 'zh-CN',
+        },
+        primitives: [
+          { id: 'frontdoor', enabled: true, tier: 'starter', config: {} },
+          { id: 'sandbox_storage', enabled: true, tier: 'standard', config: {} },
+          { id: 'collab_channel', enabled: true, tier: 'standard', config: {} },
+          { id: 'billing_credits', enabled: true, tier: 'standard', config: {} },
+        ],
+        intake: { fields: [] },
+        stages: [{ id: 'draft', label: 'Draft' }],
+        pricingPolicy: {
+          currency: 'CNY',
+          creditsPerYuan: 100,
+          holdOnApprovalGate: false,
+          settleOnDeliverablePublish: false,
+          starterGrantCredits: 0,
+          tiers: [{ id: 'free', label: 'Free', credits: 0, summary: '¥0' }],
+          outcomeFees: {
+            analysisCredits: 0,
+            initialDraftCredits: 0,
+            includedFreeRevisions: 2,
+            revisionRequestCredits: 0,
+            finalAcceptanceCredits: 0,
+            currency: 'CNY',
+            creditsPerYuan: 100,
+          },
+        },
+      }
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_ios_zero_secret',
+        AUTH_MODE: 'local_account',
+        COOKIE_SECURE: 'false',
+        CONTAINER_DEFINITION_JSON: JSON.stringify(zeroManifest),
+      })
+      cleanups.push(() => runtime.close())
+      const baseUrl = runtime.baseUrl
+
+      const guestRes = await fetch(`${baseUrl}/api/container/v1/auth/guest`, { method: 'POST' })
+      const cookie = (guestRes.headers.get('set-cookie') ?? '').split(';')[0]!
+
+      const projRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'iOS Voice Zero Pilot', workflowMode: 'consult' }),
+      })
+      const { project } = (await projRes.json()) as { project: { id: string } }
+
+      // Locked upload error on zero-cost container must NOT mention payment ("付款")
+      const lockedRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/files`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          'Content-Type': 'application/octet-stream',
+          'X-Sandbox-Path': 'spec.md',
+        },
+        body: Buffer.from('locked'),
+      })
+      expect(lockedRes.status).toBe(403)
+      const lockedJson = (await lockedRes.json()) as { error: { code: string; message: string } }
+      expect(lockedJson.error.code).toBe('upload_locked')
+      expect(lockedJson.error.message).not.toContain('付款')
+
+      // iOS Safari audio/mp4;codecs=mp4a.40.2 -> saved as .m4a with audio/mp4 MIME & inline Range 206
+      const mp4Voice = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/voice`, {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'audio/mp4;codecs=mp4a.40.2' },
+        body: Buffer.from('00000020ftypM4A '),
+      })
+      expect(mp4Voice.status).toBe(201)
+      const { file: m4aFile } = (await mp4Voice.json()) as {
+        file: { id: string; path: string; mimeType: string }
+      }
+      expect(m4aFile.path).toMatch(/^voice\/[0-9a-f-]+\.m4a$/)
+      expect(m4aFile.mimeType).toBe('audio/mp4')
+
+      const m4aRange = await fetch(
+        `${baseUrl}/api/container/v1/projects/${project.id}/files/${m4aFile.id}/download?inline=1`,
+        { headers: { Cookie: cookie, Range: 'bytes=0-7' } },
+      )
+      expect(m4aRange.status).toBe(206)
+      expect(m4aRange.headers.get('content-type')).toBe('audio/mp4')
+      expect(m4aRange.headers.get('content-disposition')).toContain('inline;')
+
+      // audio/x-aac variant -> saved as .aac
+      const aacVoice = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/voice`, {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'audio/x-aac' },
+        body: Buffer.from('ADTS-AAC-DATA'),
+      })
+      expect(aacVoice.status).toBe(201)
+      const { file: aacFile } = (await aacVoice.json()) as { file: { path: string } }
+      expect(aacFile.path).toMatch(/^voice\/[0-9a-f-]+\.aac$/)
+    },
+  )
 })
