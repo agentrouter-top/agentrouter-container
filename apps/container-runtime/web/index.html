@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Business Container</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <h1 id="brand-title" class="brand-title">Business Container</h1>
+        <p id="brand-subtitle" class="brand-subtitle"></p>
+      </div>
+      <div class="topbar-actions">
+        <div id="credit-summary" class="credit-summary hidden" title="¥1 = 100 积分"></div>
+        <button id="btn-vault-toggle" type="button" class="btn btn-secondary hidden">Vault</button>
+        <div id="identity-controls" class="identity-controls"></div>
+      </div>
+    </header>
+
+    <div id="auth-gate" class="auth-gate hidden">
+      <div class="auth-card">
+        <h2 id="auth-title">Sign In</h2>
+        <p id="auth-welcome" class="muted"></p>
+        <div id="auth-dev-panel" class="hidden">
+          <form id="dev-signin-form" class="stack">
+            <label class="field">
+              <span>Subject ID</span>
+              <input id="dev-subject-input" name="subject" type="text" required placeholder="e.g. pilot_customer_01" autocomplete="username" />
+            </label>
+            <label class="field">
+              <span>Display Name (optional)</span>
+              <input id="dev-name-input" name="name" type="text" placeholder="e.g. Acme Corp" />
+            </label>
+            <button type="submit" class="btn btn-primary">Continue</button>
+          </form>
+        </div>
+        <div id="auth-oidc-panel" class="hidden">
+          <a id="oidc-login-link" class="btn btn-primary" href="/api/container/v1/auth/oidc/login">Sign in with SSO</a>
+        </div>
+        <p id="auth-error" class="error-text hidden"></p>
+      </div>
+    </div>
+
+    <div id="workspace" class="workspace hidden">
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <button id="btn-new-project" type="button" class="btn btn-primary full-width">+ New Project</button>
+        </div>
+        <div id="project-list" class="project-list"></div>
+      </aside>
+
+      <main class="main-pane">
+        <section id="view-new-project" class="panel hidden">
+          <div class="panel-header">
+            <h2>New Project</h2>
+            <p id="intake-welcome" class="muted"></p>
+          </div>
+          <form id="new-project-form" class="stack">
+            <label class="field">
+              <span>Project Title <strong class="req">*</strong></span>
+              <input id="project-title-input" name="title" type="text" required maxlength="200" placeholder="Enter a clear project title" />
+            </label>
+            <div id="intake-fields-container" class="stack"></div>
+            <div id="vault-mount-container" class="field hidden"></div>
+            <div id="intake-extra-files" class="field">
+              <span>Attach Files</span>
+              <input id="intake-generic-files" type="file" multiple />
+              <div id="intake-file-preview" class="muted small"></div>
+            </div>
+            <div class="form-actions">
+              <button id="btn-submit-project" type="submit" class="btn btn-primary">Create Project</button>
+              <span id="intake-status" class="muted small"></span>
+            </div>
+            <p id="intake-error" class="error-text hidden"></p>
+          </form>
+        </section>
+
+        <section id="view-workroom" class="workroom hidden">
+          <div class="workroom-header">
+            <div class="workroom-title-block">
+              <h2 id="workroom-title"></h2>
+              <div id="workroom-meta" class="muted small"></div>
+            </div>
+            <div class="workroom-actions">
+              <label class="btn btn-secondary file-btn">
+                Upload File
+                <input id="workroom-file-input" type="file" multiple hidden />
+              </label>
+              <button id="btn-purge-project" type="button" class="btn btn-danger">Purge Project</button>
+            </div>
+          </div>
+
+          <div id="workroom-stages" class="stages-bar hidden"></div>
+          <div id="workroom-files" class="files-strip hidden"></div>
+          <div id="workroom-banner" class="banner hidden"></div>
+
+          <div id="timeline" class="timeline"></div>
+
+          <form id="chat-form" class="composer">
+            <input id="chat-input" type="text" placeholder="Write a message..." autocomplete="off" />
+            <button type="submit" class="btn btn-primary">Send</button>
+          </form>
+        </section>
+
+        <section id="view-empty" class="empty-state">
+          <p id="empty-copy" class="muted">Select a project or create a new one to begin.</p>
+          <button id="btn-empty-new" type="button" class="btn btn-primary">+ New Project</button>
+        </section>
+      </main>
+    </div>
+
+    <aside id="vault-drawer" class="drawer hidden" aria-label="Vault">
+      <div class="drawer-header">
+        <h2 id="vault-drawer-title">Vault</h2>
+        <button id="btn-vault-close" type="button" class="btn btn-secondary">Close</button>
+      </div>
+      <div class="drawer-body stack">
+        <div class="section-block">
+          <h3>Profiles</h3>
+          <select id="vault-profile-select" class="input"></select>
+          <form id="vault-create-profile-form" class="inline-form">
+            <input id="vault-new-profile-name" type="text" placeholder="New profile name" required />
+            <button type="submit" class="btn btn-secondary">Create</button>
+          </form>
+        </div>
+
+        <div class="section-block">
+          <h3>Items</h3>
+          <div id="vault-items-list" class="stack-sm"></div>
+        </div>
+
+        <div class="section-block">
+          <h3>Add Item</h3>
+          <form id="vault-create-item-form" class="stack-sm">
+            <label class="field">
+              <span>Category</span>
+              <select id="vault-item-category"></select>
+              <input id="vault-item-category-text" type="text" placeholder="Category id" class="hidden" />
+            </label>
+            <label class="field">
+              <span>Title</span>
+              <input id="vault-item-title" type="text" required placeholder="Item title" />
+            </label>
+            <label class="field">
+              <span>Summary (optional)</span>
+              <input id="vault-item-summary" type="text" placeholder="Short summary" />
+            </label>
+            <label class="field">
+              <span>Structured Content (JSON)</span>
+              <textarea id="vault-item-content" rows="4">{}</textarea>
+            </label>
+            <button type="submit" class="btn btn-primary">Save to Vault</button>
+            <p id="vault-error" class="error-text hidden"></p>
+          </form>
+        </div>
+      </div>
+    </aside>
+
+    <div id="dev-switch-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3>Switch Subject (Dev Mode)</h3>
+        <form id="dev-switch-form" class="stack">
+          <label class="field">
+            <span>Subject ID</span>
+            <input id="dev-switch-subject" type="text" required />
+          </label>
+          <label class="field">
+            <span>Display Name</span>
+            <input id="dev-switch-name" type="text" />
+          </label>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Switch</button>
+            <button id="btn-switch-cancel" type="button" class="btn btn-secondary">Cancel</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

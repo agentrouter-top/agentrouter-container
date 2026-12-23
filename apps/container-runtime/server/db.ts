@@ -1,0 +1,189 @@
+import { Pool, type PoolClient } from 'pg'
+
+export function createDatabasePool(databaseUrl: string): Pool {
+  return new Pool({
+    connectionString: databaseUrl,
+    max: 16,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+  })
+}
+
+const SCHEMA_STATEMENTS: string[] = [
+  `CREATE TABLE IF NOT EXISTS container_config (
+    id TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    definition JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    container_id TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    current_stage_id TEXT,
+    intake_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    mounted_vault_profile_id TEXT,
+    claimed_by TEXT,
+    lease_expires_at TIMESTAMPTZ,
+    active_hold_id TEXT,
+    last_event_seq BIGINT NOT NULL DEFAULT 0,
+    purged_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_projects_subject_created ON projects (subject, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_projects_status_created ON projects (status, created_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS project_events (
+    seq BIGSERIAL PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    actor_role TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor_name TEXT,
+    payload JSONB NOT NULL,
+    card_id TEXT,
+    card_status TEXT,
+    idempotency_key TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_project_events_project_seq ON project_events (project_id, seq ASC)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_project_events_idempotency
+     ON project_events (project_id, idempotency_key)
+     WHERE idempotency_key IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_project_events_card
+     ON project_events (project_id, card_id)
+     WHERE card_id IS NOT NULL`,
+
+  `CREATE TABLE IF NOT EXISTS sandbox_files (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    area TEXT NOT NULL,
+    path TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    bytes BIGINT NOT NULL,
+    sha256 TEXT NOT NULL,
+    version TEXT,
+    uploaded_by TEXT NOT NULL,
+    storage_rel_path TEXT NOT NULL,
+    purged_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sandbox_files_project ON sandbox_files (project_id, created_at ASC)`,
+
+  `CREATE TABLE IF NOT EXISTS vault_profiles (
+    id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    container_id TEXT,
+    profile_type TEXT NOT NULL DEFAULT 'default',
+    name TEXT NOT NULL,
+    description TEXT,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_vault_profiles_subject ON vault_profiles (subject, created_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS vault_items (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES vault_profiles(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT,
+    content JSONB NOT NULL DEFAULT '{}'::jsonb,
+    file_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+    verified BOOLEAN NOT NULL DEFAULT TRUE,
+    expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_vault_items_profile ON vault_items (profile_id, created_at ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_vault_items_subject ON vault_items (subject, created_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS credit_accounts (
+    subject TEXT PRIMARY KEY,
+    balance_credits BIGINT NOT NULL DEFAULT 0 CHECK (balance_credits >= 0),
+    held_credits BIGINT NOT NULL DEFAULT 0 CHECK (held_credits >= 0),
+    currency TEXT NOT NULL DEFAULT 'CNY',
+    credits_per_yuan INTEGER NOT NULL DEFAULT 100,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS credit_holds (
+    id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL REFERENCES credit_accounts(subject),
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    card_id TEXT,
+    amount_credits BIGINT NOT NULL CHECK (amount_credits > 0),
+    status TEXT NOT NULL CHECK (status IN ('held', 'settled', 'released')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at TIMESTAMPTZ
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_credit_holds_subject ON credit_holds (subject, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_credit_holds_project ON credit_holds (project_id, status)`,
+
+  `CREATE TABLE IF NOT EXISTS credit_ledger (
+    id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL REFERENCES credit_accounts(subject),
+    type TEXT NOT NULL CHECK (type IN ('grant', 'topup', 'hold', 'settle', 'release')),
+    amount_credits BIGINT NOT NULL CHECK (amount_credits > 0),
+    balance_after BIGINT NOT NULL CHECK (balance_after >= 0),
+    held_after BIGINT NOT NULL CHECK (held_after >= 0),
+    project_id TEXT,
+    hold_id TEXT,
+    idempotency_key TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (subject, idempotency_key)
+  )`,
+  `ALTER TABLE credit_ledger DROP CONSTRAINT IF EXISTS credit_ledger_idempotency_key_key`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_ledger_subject_idempotency
+     ON credit_ledger (subject, idempotency_key)`,
+  `CREATE INDEX IF NOT EXISTS idx_credit_ledger_subject ON credit_ledger (subject, created_at ASC)`,
+]
+
+export async function bootstrapSchema(pool: Pool): Promise<void> {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    for (const sql of SCHEMA_STATEMENTS) {
+      await client.query(sql)
+    }
+    await client.query('COMMIT')
+  } catch (err) {
+    await client.query('ROLLBACK')
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+export async function withTransaction<T>(
+  pool: Pool,
+  fn: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const result = await fn(client)
+    await client.query('COMMIT')
+    return result
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore rollback error when connection already broken
+    }
+    throw err
+  } finally {
+    client.release()
+  }
+}

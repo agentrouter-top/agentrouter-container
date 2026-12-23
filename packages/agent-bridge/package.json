@@ -1,0 +1,38 @@
+{
+  "name": "@agentrouter-top/agent-bridge",
+  "version": "0.1.0",
+  "description": "Lightweight zero-native-dep MCP stdio server, CLI, and HTTPS+SSE client connecting any local AI Agent to an AgentRouter Business Container (ABP v1).",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "agentrouter-bridge": "./src/cli.ts"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./mock-server": {
+      "types": "./src/mock-server.ts",
+      "default": "./src/mock-server.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@agentrouter-top/container-protocol": "0.1.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2"
+  }
+}

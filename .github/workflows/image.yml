@@ -1,0 +1,67 @@
+name: image
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/container-runtime/**"
+      - "packages/container-protocol/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/image.yml"
+      - "!**.md"
+      - "!apps/container-runtime/test/**"
+      - "!packages/container-protocol/test/**"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build, smoke-check, push
+        env:
+          DOCKER_BUILDKIT: "1"
+          GHCR_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -eu
+          repo=ghcr.io/agentrouter-top/agentrouter-container
+          tag="$(date -u +%Y%m%d)-${GITHUB_SHA::12}"
+          t0=$(date +%s)
+          docker build -f apps/container-runtime/Dockerfile \
+            -t "$repo:dev" \
+            -t "$repo:$tag" \
+            -t "$repo:$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.licenses=MIT" .
+          t1=$(date +%s)
+          size=$(docker image inspect --format '{{.Size}}' "$repo:$tag")
+          smoke=$(docker run --rm "$repo:$tag" node -e "import('./apps/container-runtime/server/config.ts').then(m => { const c = m.loadContainerDefinition({ CONTAINER_RECIPE: 'generic' }); console.log('ok', c.id); })")
+          case "$smoke" in "ok generic-workspace-v1") ;; *) echo "smoke check failed: $smoke"; exit 1 ;; esac
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          docker push "$repo:dev"
+          docker push "$repo:$tag"
+          docker push "$repo:$GITHUB_SHA"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$repo:$tag")
+          docker logout ghcr.io
+          ref="$repo:$tag@${digest##*@}"
+          echo "Pushed $ref"
+          echo "Digest: $digest"
+          {
+            echo "Pushed \`$ref\` (and \`$repo:dev\`, \`$repo:$GITHUB_SHA\`)."
+            echo
+            echo "- Built from \`apps/container-runtime/Dockerfile\` in $(( t1 - t0 )) s, checked & pushed in $(( $(date +%s) - t1 )) s"
+            echo "- Size: $(numfmt --to=iec "$size") ($size bytes)"
+            echo "- Smoke check: \`${smoke}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,411 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
+import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose'
+import type { AuthMode, OidcConfig } from './config.ts'
+import { HttpError } from './errors.ts'
+
+export const SESSION_COOKIE_NAME = 'ar_session'
+const OIDC_TX_COOKIE_NAME = 'ar_oidc_tx'
+const DEFAULT_SESSION_TTL_SEC = 60 * 60 * 24 * 7 // 7 days
+
+export interface CustomerIdentity {
+  subject: string
+  name: string | null
+  source: 'dev_header' | 'session_cookie' | 'oidc_bearer'
+}
+
+interface SessionPayload {
+  sub: string
+  name: string | null
+  iat: number
+  exp: number
+}
+
+interface OidcTransactionPayload {
+  state: string
+  verifier: string
+  redirectUri: string
+  exp: number
+}
+
+interface OidcDiscoveryDoc {
+  issuer: string
+  authorization_endpoint: string
+  token_endpoint: string
+  jwks_uri: string
+}
+
+export function timingSafeTokenMatch(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false
+  const a = createHash('sha256').update(provided).digest()
+  const b = createHash('sha256').update(expected).digest()
+  return timingSafeEqual(a, b)
+}
+
+export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {}
+  if (!cookieHeader) return result
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx <= 0) continue
+    const key = part.slice(0, idx).trim()
+    const val = part.slice(idx + 1).trim()
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val)
+      } catch {
+        result[key] = val
+      }
+    }
+  }
+  return result
+}
+
+function signToken(payload: object, secret: string): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
+  const sig = createHmac('sha256', secret).update(encoded).digest('base64url')
+  return `${encoded}.${sig}`
+}
+
+function verifyToken<T>(raw: string | undefined, secret: string): T | null {
+  if (!raw) return null
+  const dot = raw.indexOf('.')
+  if (dot <= 0) return null
+  const encoded = raw.slice(0, dot)
+  const providedSig = raw.slice(dot + 1)
+  if (!providedSig) return null
+
+  const expectedSig = createHmac('sha256', secret).update(encoded).digest('base64url')
+  if (!timingSafeTokenMatch(providedSig, expectedSig)) return null
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T & {
+      exp?: number
+    }
+    if (typeof parsed.exp === 'number' && parsed.exp < Math.floor(Date.now() / 1000)) {
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function extractBearerToken(req: IncomingMessage): string | null {
+  const auth = req.headers.authorization
+  if (!auth) return null
+  const match = auth.match(/^Bearer\s+(.+)$/i)
+  return match?.[1]?.trim() ?? null
+}
+
+function headerStr(req: IncomingMessage, name: string): string | undefined {
+  const raw = req.headers[name.toLowerCase()]
+  return Array.isArray(raw) ? raw[0] : raw
+}
+
+export class AuthService {
+  readonly authMode: AuthMode
+  readonly oidc?: OidcConfig
+  private readonly bridgeToken: string
+  private readonly adminToken?: string
+  private readonly sessionSecret: string
+  private readonly cookieSecure: boolean
+  private jwks?: JWTVerifyGetKey
+  private discoveryCache?: OidcDiscoveryDoc
+
+  constructor(options: {
+    authMode: AuthMode
+    bridgeToken: string
+    adminToken?: string
+    sessionSecret: string
+    cookieSecure: boolean
+    oidc?: OidcConfig
+    customJwks?: JWTVerifyGetKey
+  }) {
+    this.authMode = options.authMode
+    this.bridgeToken = options.bridgeToken
+    this.adminToken = options.adminToken
+    this.sessionSecret = options.sessionSecret
+    this.cookieSecure = options.cookieSecure
+    this.oidc = options.oidc
+    this.jwks = options.customJwks
+  }
+
+  requireBridgeAuth(req: IncomingMessage): void {
+    const token = extractBearerToken(req)
+    if (!token || !timingSafeTokenMatch(token, this.bridgeToken)) {
+      throw new HttpError(401, 'unauthorized', 'Invalid or missing scoped Bearer token')
+    }
+  }
+
+  requireAdminOrBridgeAuth(req: IncomingMessage): void {
+    const bearer = extractBearerToken(req)
+    const adminHeader = headerStr(req, 'x-admin-token')?.trim()
+    const candidates = [bearer, adminHeader].filter((v): v is string => Boolean(v))
+
+    for (const candidate of candidates) {
+      if (this.adminToken && timingSafeTokenMatch(candidate, this.adminToken)) {
+        return
+      }
+      if (timingSafeTokenMatch(candidate, this.bridgeToken)) {
+        return
+      }
+    }
+    throw new HttpError(401, 'unauthorized', 'Admin or Bridge token required')
+  }
+
+  async resolveCustomerIdentity(req: IncomingMessage): Promise<CustomerIdentity | null> {
+    if (this.authMode === 'dev_header') {
+      const headerSubject = headerStr(req, 'x-subject')?.trim()
+      if (headerSubject) {
+        return {
+          subject: headerSubject,
+          name: headerStr(req, 'x-subject-name')?.trim() || headerSubject,
+          source: 'dev_header',
+        }
+      }
+
+      const cookies = parseCookies(req.headers.cookie)
+      const session = verifyToken<SessionPayload>(cookies[SESSION_COOKIE_NAME], this.sessionSecret)
+      if (session?.sub) {
+        return {
+          subject: session.sub,
+          name: session.name ?? session.sub,
+          source: 'session_cookie',
+        }
+      }
+      return null
+    }
+
+    // OIDC mode: accept verified JWT Bearer token OR signed HttpOnly session cookie from OIDC callback.
+    const bearer = extractBearerToken(req)
+    if (bearer) {
+      const verified = await this.verifyOidcJwt(bearer)
+      return {
+        subject: verified.subject,
+        name: verified.name,
+        source: 'oidc_bearer',
+      }
+    }
+
+    const cookies = parseCookies(req.headers.cookie)
+    const session = verifyToken<SessionPayload>(cookies[SESSION_COOKIE_NAME], this.sessionSecret)
+    if (session?.sub) {
+      return {
+        subject: session.sub,
+        name: session.name ?? session.sub,
+        source: 'session_cookie',
+      }
+    }
+    return null
+  }
+
+  async requireCustomerIdentity(req: IncomingMessage): Promise<CustomerIdentity> {
+    const identity = await this.resolveCustomerIdentity(req)
+    if (!identity) {
+      const hint =
+        this.authMode === 'dev_header'
+          ? 'Provide X-Subject header or sign in via /api/container/v1/auth/session'
+          : 'Provide a valid OIDC Bearer JWT or sign in via OIDC'
+      throw new HttpError(401, 'unauthorized', `Authentication required. ${hint}`)
+    }
+    return identity
+  }
+
+  createSessionCookieHeader(subject: string, name?: string | null, ttlSec = DEFAULT_SESSION_TTL_SEC): string {
+    const now = Math.floor(Date.now() / 1000)
+    const payload: SessionPayload = {
+      sub: subject,
+      name: name?.trim() || subject,
+      iat: now,
+      exp: now + ttlSec,
+    }
+    const value = signToken(payload, this.sessionSecret)
+    const parts = [
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      `Max-Age=${ttlSec}`,
+    ]
+    if (this.cookieSecure) parts.push('Secure')
+    return parts.join('; ')
+  }
+
+  clearSessionCookieHeader(): string {
+    const parts = [
+      `${SESSION_COOKIE_NAME}=`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Max-Age=0',
+    ]
+    if (this.cookieSecure) parts.push('Secure')
+    return parts.join('; ')
+  }
+
+  getOidcLoginUrl(): string | null {
+    if (this.authMode !== 'oidc' || !this.oidc) return null
+    if (this.oidc.loginUrl) return this.oidc.loginUrl
+    if (this.oidc.clientId) return '/api/container/v1/auth/oidc/login'
+    return null
+  }
+
+  private async getDiscovery(): Promise<OidcDiscoveryDoc> {
+    if (!this.oidc) {
+      throw new HttpError(500, 'oidc_not_configured', 'OIDC is not configured')
+    }
+    if (this.discoveryCache) return this.discoveryCache
+
+    const discoveryUrl = `${this.oidc.issuer}/.well-known/openid-configuration`
+    const res = await fetch(discoveryUrl)
+    if (!res.ok) {
+      throw new HttpError(502, 'oidc_discovery_failed', `Failed to load OIDC discovery from ${discoveryUrl}`)
+    }
+    const doc = (await res.json()) as Partial<OidcDiscoveryDoc>
+    if (!doc.jwks_uri || !doc.authorization_endpoint || !doc.token_endpoint) {
+      throw new HttpError(502, 'oidc_discovery_invalid', 'OIDC discovery response missing required endpoints')
+    }
+    this.discoveryCache = {
+      issuer: doc.issuer ?? this.oidc.issuer,
+      authorization_endpoint: doc.authorization_endpoint,
+      token_endpoint: doc.token_endpoint,
+      jwks_uri: doc.jwks_uri,
+    }
+    return this.discoveryCache
+  }
+
+  private async getJwks(): Promise<JWTVerifyGetKey> {
+    if (this.jwks) return this.jwks
+    if (!this.oidc) {
+      throw new HttpError(500, 'oidc_not_configured', 'OIDC is not configured')
+    }
+    let jwksUri = this.oidc.jwksUri
+    if (!jwksUri) {
+      const discovery = await this.getDiscovery()
+      jwksUri = discovery.jwks_uri
+    }
+    this.jwks = createRemoteJWKSet(new URL(jwksUri))
+    return this.jwks
+  }
+
+  async verifyOidcJwt(token: string): Promise<{ subject: string; name: string | null }> {
+    if (!this.oidc) {
+      throw new HttpError(500, 'oidc_not_configured', 'OIDC is not configured')
+    }
+    try {
+      const jwks = await this.getJwks()
+      const { payload } = await jwtVerify(token, jwks, {
+        issuer: this.oidc.issuer,
+        audience: this.oidc.audience,
+      })
+      const sub = typeof payload.sub === 'string' ? payload.sub.trim() : ''
+      if (!sub) {
+        throw new HttpError(401, 'invalid_token', 'OIDC JWT is missing subject (sub) claim')
+      }
+      const nameCandidate =
+        (typeof payload.name === 'string' && payload.name) ||
+        (typeof payload.preferred_username === 'string' && payload.preferred_username) ||
+        (typeof payload.email === 'string' && payload.email) ||
+        sub
+      return { subject: sub, name: nameCandidate }
+    } catch (err) {
+      if (err instanceof HttpError) throw err
+      throw new HttpError(401, 'invalid_token', 'OIDC JWT verification failed')
+    }
+  }
+
+  async buildOidcLoginRedirect(req: IncomingMessage): Promise<{ redirectUrl: string; setCookie: string }> {
+    if (this.authMode !== 'oidc' || !this.oidc?.clientId) {
+      throw new HttpError(400, 'oidc_login_unavailable', 'OIDC interactive login is not configured')
+    }
+    const discovery = await this.getDiscovery()
+    const baseUrl = this.resolvePublicBaseUrl(req)
+    const redirectUri = `${baseUrl}/api/container/v1/auth/oidc/callback`
+    const state = randomBytes(16).toString('base64url')
+    const verifier = randomBytes(32).toString('base64url')
+    const challenge = createHash('sha256').update(verifier).digest('base64url')
+
+    const authUrl = new URL(discovery.authorization_endpoint)
+    authUrl.searchParams.set('response_type', 'code')
+    authUrl.searchParams.set('client_id', this.oidc.clientId)
+    authUrl.searchParams.set('redirect_uri', redirectUri)
+    authUrl.searchParams.set('scope', 'openid profile email')
+    authUrl.searchParams.set('state', state)
+    authUrl.searchParams.set('code_challenge', challenge)
+    authUrl.searchParams.set('code_challenge_method', 'S256')
+
+    const txToken = signToken(
+      {
+        state,
+        verifier,
+        redirectUri,
+        exp: Math.floor(Date.now() / 1000) + 600,
+      } satisfies OidcTransactionPayload,
+      this.sessionSecret,
+    )
+    const parts = [
+      `${OIDC_TX_COOKIE_NAME}=${encodeURIComponent(txToken)}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Max-Age=600',
+    ]
+    if (this.cookieSecure) parts.push('Secure')
+
+    return { redirectUrl: authUrl.toString(), setCookie: parts.join('; ') }
+  }
+
+  async handleOidcCallback(
+    req: IncomingMessage,
+    code: string,
+    state: string,
+  ): Promise<{ setCookies: string[] }> {
+    if (this.authMode !== 'oidc' || !this.oidc?.clientId) {
+      throw new HttpError(400, 'oidc_login_unavailable', 'OIDC callback is not configured')
+    }
+    const cookies = parseCookies(req.headers.cookie)
+    const tx = verifyToken<OidcTransactionPayload>(cookies[OIDC_TX_COOKIE_NAME], this.sessionSecret)
+    if (!tx || !timingSafeTokenMatch(state, tx.state)) {
+      throw new HttpError(400, 'invalid_oidc_state', 'OIDC state validation failed')
+    }
+
+    const discovery = await this.getDiscovery()
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: tx.redirectUri,
+      client_id: this.oidc.clientId,
+      code_verifier: tx.verifier,
+    })
+    if (this.oidc.clientSecret) {
+      body.set('client_secret', this.oidc.clientSecret)
+    }
+
+    const tokenRes = await fetch(discovery.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    })
+    if (!tokenRes.ok) {
+      throw new HttpError(401, 'oidc_token_exchange_failed', 'Failed to exchange OIDC authorization code')
+    }
+    const tokens = (await tokenRes.json()) as { id_token?: string; access_token?: string }
+    const jwt = tokens.id_token ?? tokens.access_token
+    if (!jwt) {
+      throw new HttpError(401, 'oidc_missing_token', 'OIDC token endpoint did not return a JWT')
+    }
+    const verified = await this.verifyOidcJwt(jwt)
+    const clearTx = `${OIDC_TX_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${this.cookieSecure ? '; Secure' : ''}`
+    return {
+      setCookies: [this.createSessionCookieHeader(verified.subject, verified.name), clearTx],
+    }
+  }
+
+  private resolvePublicBaseUrl(req: IncomingMessage): string {
+    if (this.oidc?.publicBaseUrl) return this.oidc.publicBaseUrl
+    const proto = headerStr(req, 'x-forwarded-proto')?.split(',')[0]?.trim() || 'http'
+    const host = headerStr(req, 'x-forwarded-host')?.split(',')[0]?.trim() || req.headers.host || '127.0.0.1:3000'
+    return `${proto}://${host}`
+  }
+}

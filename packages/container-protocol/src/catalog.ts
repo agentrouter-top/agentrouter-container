@@ -1,0 +1,620 @@
+// Modular Capability Catalog & Composable Business Container Manifest.
+// Designed for "Agent as Primary Developer" ("留有余地，按需购买"):
+// an Agent queries the catalog, enables only the primitives its business workflow needs,
+// inspects machine-readable credit pricing, and provisions a declarative ContainerDefinition.
+import { z } from 'zod'
+
+export const PRIMITIVE_IDS = [
+  'frontdoor',
+  'sandbox_storage',
+  'collab_channel',
+  'billing_credits',
+  'model_compute',
+] as const
+
+export const PrimitiveIdSchema = z.enum(PRIMITIVE_IDS)
+export type PrimitiveId = z.infer<typeof PrimitiveIdSchema>
+
+/** Unit pricing rate expressed in integer credits (¥1.00 = 100 credits). */
+export const MeteredRateSchema = z.object({
+  metric: z.string().min(1),
+  unit: z.string().min(1),
+  creditsPerUnit: z.number().int().nonnegative(),
+  includedFreeUnits: z.number().int().nonnegative().default(0),
+  description: z.string().min(1),
+})
+export type MeteredRate = z.infer<typeof MeteredRateSchema>
+
+export const PrimitiveTierSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  monthlyBaseCredits: z.number().int().nonnegative(),
+  limits: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
+})
+export type PrimitiveTier = z.infer<typeof PrimitiveTierSchema>
+
+export const PrimitivePricingSchema = z.object({
+  currency: z.literal('CNY').default('CNY'),
+  creditsPerYuan: z.literal(100).default(100),
+  tiers: z.array(PrimitiveTierSchema).min(1),
+  meteredRates: z.array(MeteredRateSchema).default([]),
+})
+export type PrimitivePricing = z.infer<typeof PrimitivePricingSchema>
+
+export const PrimitiveConfigFieldSchema = z.object({
+  key: z.string().min(1),
+  type: z.enum(['string', 'number', 'boolean', 'string_array', 'object']),
+  required: z.boolean().default(false),
+  defaultValue: z.unknown().optional(),
+  description: z.string().min(1),
+})
+export type PrimitiveConfigField = z.infer<typeof PrimitiveConfigFieldSchema>
+
+export const CapabilityPrimitiveSchema = z.object({
+  id: PrimitiveIdSchema,
+  name: z.string().min(1),
+  tagline: z.string().min(1),
+  description: z.string().min(1),
+  optional: z.boolean().default(true),
+  dependencies: z.array(PrimitiveIdSchema).default([]),
+  capabilities: z.array(z.string().min(1)).min(1),
+  endpoints: z.array(z.string().min(1)).default([]),
+  pricing: PrimitivePricingSchema,
+  configFields: z.array(PrimitiveConfigFieldSchema).default([]),
+})
+export type CapabilityPrimitive = z.infer<typeof CapabilityPrimitiveSchema>
+
+export const CapabilityCatalogSchema = z.object({
+  catalogVersion: z.string().min(1),
+  currency: z.literal('CNY').default('CNY'),
+  creditsPerYuan: z.literal(100).default(100),
+  primitives: z.array(CapabilityPrimitiveSchema).min(1),
+})
+export type CapabilityCatalog = z.infer<typeof CapabilityCatalogSchema>
+
+/**
+ * Built-in platform capability catalog (V1).
+ * Any Agent can inspect this catalog via `container_catalog` and enable any valid subset.
+ * Notice `model_compute` is strictly optional so BYO local Agents (Antigravity, Claude Code,
+ * Codex, Cursor, OpenClaw) pay 0 platform credits for model inference.
+ */
+export const PLATFORM_CAPABILITY_CATALOG: CapabilityCatalog = CapabilityCatalogSchema.parse({
+  catalogVersion: '1.0.0',
+  currency: 'CNY',
+  creditsPerYuan: 100,
+  primitives: [
+    {
+      id: 'frontdoor',
+      name: 'Customer Frontdoor',
+      tagline: 'Declarative customer Web App, OIDC session auth & tenant isolation',
+      description:
+        'Hosted customer workspace rendered purely from ContainerDefinition: login via AgentIdentity subject ownership, declarative project intake form, project timeline, and structured interactive cards.',
+      optional: true,
+      dependencies: [],
+      capabilities: [
+        'subject_tenant_isolation',
+        'declarative_intake_form',
+        'interactive_card_renderer',
+        'branded_customer_portal',
+      ],
+      endpoints: [
+        'GET /api/container/v1/definition',
+        'POST /api/container/v1/projects',
+        'GET /api/container/v1/projects',
+      ],
+      pricing: {
+        currency: 'CNY',
+        creditsPerYuan: 100,
+        tiers: [
+          {
+            id: 'starter',
+            label: 'Starter',
+            monthlyBaseCredits: 0,
+            limits: { maxActiveProjects: 20, customDomain: false },
+          },
+          {
+            id: 'pro',
+            label: 'Pro',
+            monthlyBaseCredits: 9900,
+            limits: { maxActiveProjects: 500, customDomain: true },
+          },
+        ],
+        meteredRates: [
+          {
+            metric: 'active_customer_seat',
+            unit: 'seat/month',
+            creditsPerUnit: 500,
+            includedFreeUnits: 10,
+            description: 'Active signed-in customer subjects beyond included free seats.',
+          },
+        ],
+      },
+      configFields: [
+        {
+          key: 'locale',
+          type: 'string',
+          required: false,
+          defaultValue: 'zh-CN',
+          description: 'Default UI locale for the customer frontdoor.',
+        },
+        {
+          key: 'allowSelfSignup',
+          type: 'boolean',
+          required: false,
+          defaultValue: true,
+          description: 'Whether authenticated users may create projects directly.',
+        },
+      ],
+    },
+    {
+      id: 'sandbox_storage',
+      name: 'Project Sandbox & Customer Vault',
+      tagline: 'Isolated per-project file sandbox plus reusable customer asset Vault',
+      description:
+        'Provides SHA-256 verified inputs/working/deliverables file storage per project and reusable customer Vault profiles that can be mounted across projects and updated via 1-click Vault proposals.',
+      optional: true,
+      dependencies: [],
+      capabilities: [
+        'project_file_sandbox',
+        'sha256_integrity',
+        'versioned_deliverables',
+        'customer_vault_profiles',
+      ],
+      endpoints: [
+        'GET /api/bridge/v1/projects/:projectId/sandbox',
+        'GET /api/bridge/v1/projects/:projectId/sandbox/files/:fileId/content',
+        'POST /api/bridge/v1/projects/:projectId/sandbox/files',
+        'GET /api/container/v1/vault/profiles',
+      ],
+      pricing: {
+        currency: 'CNY',
+        creditsPerYuan: 100,
+        tiers: [
+          {
+            id: 'standard',
+            label: 'Standard',
+            monthlyBaseCredits: 0,
+            limits: { maxFileBytes: 104857600, retentionDays: 90 },
+          },
+          {
+            id: 'enterprise',
+            label: 'Enterprise',
+            monthlyBaseCredits: 19900,
+            limits: { maxFileBytes: 524288000, retentionDays: 365 },
+          },
+        ],
+        meteredRates: [
+          {
+            metric: 'storage_gb_month',
+            unit: 'GB/month',
+            creditsPerUnit: 20,
+            includedFreeUnits: 5,
+            description: 'Encrypted object storage across project sandboxes and Vault files.',
+          },
+        ],
+      },
+      configFields: [
+        {
+          key: 'maxFileBytes',
+          type: 'number',
+          required: false,
+          defaultValue: 52428800,
+          description: 'Maximum single file size in bytes.',
+        },
+        {
+          key: 'vaultEnabled',
+          type: 'boolean',
+          required: false,
+          defaultValue: true,
+          description: 'Enable reusable customer Vault profiles and 1-click proposals.',
+        },
+      ],
+    },
+    {
+      id: 'collab_channel',
+      name: 'Collab Channel & Agent Bridge (ABP v1)',
+      tagline: 'Ordered timeline, 5 interactive cards, SSE + cursor catch-up & local Agent bridge',
+      description:
+        'Append-only per-project event timeline with monotonic cursor catch-up, real-time SSE push, structured interactive cards, and scoped Bearer Agent Bridge Protocol for local or cloud Agents.',
+      optional: false,
+      dependencies: [],
+      capabilities: [
+        'ordered_event_timeline',
+        'cursor_catchup_sse',
+        'five_interactive_cards',
+        'agent_claim_lease_heartbeat',
+      ],
+      endpoints: [
+        'GET /api/bridge/v1/projects',
+        'POST /api/bridge/v1/projects/:projectId/claim',
+        'POST /api/bridge/v1/projects/:projectId/heartbeat',
+        'GET /api/bridge/v1/projects/:projectId/events',
+        'GET /api/bridge/v1/projects/:projectId/events/stream',
+        'POST /api/bridge/v1/projects/:projectId/events',
+      ],
+      pricing: {
+        currency: 'CNY',
+        creditsPerYuan: 100,
+        tiers: [
+          {
+            id: 'standard',
+            label: 'Standard',
+            monthlyBaseCredits: 0,
+            limits: { maxConcurrentAgents: 5, eventRetentionDays: 180 },
+          },
+          {
+            id: 'scale',
+            label: 'Scale',
+            monthlyBaseCredits: 14900,
+            limits: { maxConcurrentAgents: 100, eventRetentionDays: 730 },
+          },
+        ],
+        meteredRates: [
+          {
+            metric: 'completed_project',
+            unit: 'project',
+            creditsPerUnit: 100,
+            includedFreeUnits: 20,
+            description: 'Platform orchestration fee per delivered project beyond free tier.',
+          },
+        ],
+      },
+      configFields: [
+        {
+          key: 'defaultLeaseTtlSeconds',
+          type: 'number',
+          required: false,
+          defaultValue: 300,
+          description: 'Default Agent claim lease TTL in seconds.',
+        },
+      ],
+    },
+    {
+      id: 'billing_credits',
+      name: 'Credit Wallet & Escrow Ledger',
+      tagline: '¥1 = 100 credits wallet with atomic hold on approval gate & settle on delivery',
+      description:
+        'Built-in customer credit wallet and immutable ledger supporting grant, topup, hold (escrow when customer approves an approval_gate), settle (atomic capture on deliverable_bundle publish), and release.',
+      optional: true,
+      dependencies: ['collab_channel'],
+      capabilities: [
+        'credit_wallet',
+        'idempotent_credit_ledger',
+        'approval_gate_escrow_hold',
+        'deliverable_atomic_settle',
+      ],
+      endpoints: [
+        'GET /api/container/v1/credits',
+        'POST /api/container/v1/credits/topup',
+        'POST /api/bridge/v1/projects/:projectId/deliverables',
+      ],
+      pricing: {
+        currency: 'CNY',
+        creditsPerYuan: 100,
+        tiers: [
+          {
+            id: 'standard',
+            label: 'Standard',
+            monthlyBaseCredits: 0,
+            limits: { platformTakeRateBps: 0 },
+          },
+        ],
+        meteredRates: [],
+      },
+      configFields: [
+        {
+          key: 'holdOnApprovalGate',
+          type: 'boolean',
+          required: false,
+          defaultValue: true,
+          description: 'Atomically hold quoted credits when customer approves an approval_gate.',
+        },
+        {
+          key: 'settleOnDeliverablePublish',
+          type: 'boolean',
+          required: false,
+          defaultValue: true,
+          description: 'Atomically settle held credits when Agent publishes a deliverable_bundle.',
+        },
+      ],
+    },
+    {
+      id: 'model_compute',
+      name: 'Managed Model Compute (Optional)',
+      tagline: 'Metered LLM/tool routing via AgentRouter Store — omit when using your own local Agent',
+      description:
+        'Optional cloud model routing backed by AgentRouter NewAPI/Store. Leave disabled if your local Agent (Antigravity, Claude Code, Codex, Cursor, OpenClaw) supplies its own inference.',
+      optional: true,
+      dependencies: ['billing_credits'],
+      capabilities: ['metered_llm_routing', 'scoped_project_model_keys'],
+      endpoints: ['POST /api/container/v1/model-tokens'],
+      pricing: {
+        currency: 'CNY',
+        creditsPerYuan: 100,
+        tiers: [
+          {
+            id: 'payg',
+            label: 'Pay As You Go',
+            monthlyBaseCredits: 0,
+            limits: { passThroughStoreRates: true },
+          },
+        ],
+        meteredRates: [
+          {
+            metric: 'store_model_points',
+            unit: '100 store points',
+            creditsPerUnit: 100,
+            includedFreeUnits: 0,
+            description: 'Pass-through metered model cost billed at AgentRouter Store rates.',
+          },
+        ],
+      },
+      configFields: [
+        {
+          key: 'allowedModels',
+          type: 'string_array',
+          required: false,
+          defaultValue: [],
+          description: 'Optional allowlist of model IDs permitted for this container.',
+        },
+      ],
+    },
+  ],
+})
+
+// ---- Declarative Container Definition (strictly domain-agnostic) -----------------------------------------
+
+export const PrimitiveSelectionSchema = z.object({
+  id: PrimitiveIdSchema,
+  enabled: z.boolean().default(true),
+  tier: z.string().min(1).default('standard'),
+  config: z.record(z.string(), z.unknown()).default({}),
+})
+export type PrimitiveSelection = z.infer<typeof PrimitiveSelectionSchema>
+
+export const SelectOptionSchema = z.object({
+  value: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().optional(),
+})
+export type SelectOption = z.infer<typeof SelectOptionSchema>
+
+export const IntakeFieldSchema = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+  label: z.string().min(1),
+  type: z.enum(['text', 'textarea', 'number', 'date', 'select', 'multiselect', 'boolean', 'file_upload']),
+  required: z.boolean().default(false),
+  placeholder: z.string().optional(),
+  helpText: z.string().optional(),
+  options: z.array(SelectOptionSchema).optional(),
+  acceptExtensions: z.array(z.string().min(1)).optional(),
+  maxFiles: z.number().int().positive().optional(),
+})
+export type IntakeField = z.infer<typeof IntakeFieldSchema>
+
+export const StageDefinitionSchema = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
+  label: z.string().min(1),
+  description: z.string().optional(),
+})
+export type StageDefinition = z.infer<typeof StageDefinitionSchema>
+
+export const VaultCategoryDefinitionSchema = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
+  label: z.string().min(1),
+  description: z.string().optional(),
+  hasExpiration: z.boolean().default(false),
+  suggestedFields: z.array(z.string().min(1)).default([]),
+})
+export type VaultCategoryDefinition = z.infer<typeof VaultCategoryDefinitionSchema>
+
+export const PricingTierGuideSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  credits: z.number().int().nonnegative(),
+  summary: z.string().min(1),
+})
+export type PricingTierGuide = z.infer<typeof PricingTierGuideSchema>
+
+export const ContainerPricingPolicySchema = z.object({
+  currency: z.literal('CNY').default('CNY'),
+  creditsPerYuan: z.literal(100).default(100),
+  holdOnApprovalGate: z.boolean().default(true),
+  settleOnDeliverablePublish: z.boolean().default(true),
+  starterGrantCredits: z.number().int().nonnegative().default(0),
+  tiers: z.array(PricingTierGuideSchema).default([]),
+})
+export type ContainerPricingPolicy = z.infer<typeof ContainerPricingPolicySchema>
+
+export const BridgePolicySchema = z.object({
+  leaseTtlSeconds: z.number().int().min(30).max(3600).default(300),
+  heartbeatIntervalSeconds: z.number().int().min(10).max(600).default(60),
+  maxFileBytes: z.number().int().positive().default(52_428_800),
+  allowedFileExtensions: z.array(z.string().min(1)).optional(),
+})
+export type BridgePolicy = z.infer<typeof BridgePolicySchema>
+
+export const ContainerBrandingSchema = z.object({
+  title: z.string().min(1),
+  subtitle: z.string().optional(),
+  accentColor: z.string().min(1).default('#2563eb'),
+  locale: z.string().min(2).default('zh-CN'),
+  welcomeCopy: z.string().optional(),
+})
+export type ContainerBranding = z.infer<typeof ContainerBrandingSchema>
+
+export const ContainerDefinitionSchema = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9-]{2,63}$/),
+  version: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().min(1),
+  branding: ContainerBrandingSchema,
+  primitives: z.array(PrimitiveSelectionSchema).min(1),
+  intake: z.object({
+    fields: z.array(IntakeFieldSchema).default([]),
+    vaultMount: z
+      .object({
+        enabled: z.boolean().default(false),
+        profileType: z.string().min(1).default('default'),
+        label: z.string().min(1).default('Reusable Vault'),
+        required: z.boolean().default(false),
+      })
+      .default({ enabled: false, profileType: 'default', label: 'Reusable Vault', required: false }),
+  }),
+  stages: z.array(StageDefinitionSchema).default([]),
+  vaultSchema: z
+    .object({
+      profileType: z.string().min(1),
+      profileLabel: z.string().min(1),
+      categories: z.array(VaultCategoryDefinitionSchema).default([]),
+    })
+    .optional(),
+  pricingPolicy: ContainerPricingPolicySchema.optional(),
+  bridgePolicy: BridgePolicySchema.default({
+    leaseTtlSeconds: 300,
+    heartbeatIntervalSeconds: 60,
+    maxFileBytes: 52_428_800,
+  }),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+})
+export type ContainerDefinition = z.infer<typeof ContainerDefinitionSchema>
+
+export interface ManifestValidationResult {
+  valid: boolean
+  errors: string[]
+  enabledPrimitives: PrimitiveId[]
+}
+
+/** Validate a ContainerDefinition against the platform CapabilityCatalog dependency & uniqueness rules. */
+export function validateContainerManifest(
+  definition: ContainerDefinition,
+  catalog: CapabilityCatalog = PLATFORM_CAPABILITY_CATALOG,
+): ManifestValidationResult {
+  const errors: string[] = []
+  const parsed = ContainerDefinitionSchema.safeParse(definition)
+  if (!parsed.success) {
+    return {
+      valid: false,
+      errors: parsed.error.issues.map(i => `${i.path.join('.') || 'root'}: ${i.message}`),
+      enabledPrimitives: [],
+    }
+  }
+
+  const def = parsed.data
+  const catalogById = new Map(catalog.primitives.map(p => [p.id, p]))
+  const seenPrimitives = new Set<PrimitiveId>()
+  const enabledPrimitives = new Set<PrimitiveId>()
+
+  for (const sel of def.primitives) {
+    if (seenPrimitives.has(sel.id)) {
+      errors.push(`Duplicate primitive selection: ${sel.id}`)
+      continue
+    }
+    seenPrimitives.add(sel.id)
+    const spec = catalogById.get(sel.id)
+    if (!spec) {
+      errors.push(`Unknown primitive in catalog: ${sel.id}`)
+      continue
+    }
+    if (sel.enabled) {
+      enabledPrimitives.add(sel.id)
+      const tierExists = spec.pricing.tiers.some(t => t.id === sel.tier)
+      if (!tierExists) {
+        errors.push(`Primitive "${sel.id}" has unknown tier "${sel.tier}"`)
+      }
+    }
+  }
+
+  for (const spec of catalog.primitives) {
+    if (!spec.optional && !enabledPrimitives.has(spec.id)) {
+      errors.push(`Required primitive "${spec.id}" must be enabled`)
+    }
+  }
+
+  for (const id of enabledPrimitives) {
+    const spec = catalogById.get(id)
+    if (!spec) continue
+    for (const dep of spec.dependencies) {
+      if (!enabledPrimitives.has(dep)) {
+        errors.push(`Primitive "${id}" requires "${dep}" to be enabled`)
+      }
+    }
+  }
+
+  if (def.intake.vaultMount.enabled && !enabledPrimitives.has('sandbox_storage')) {
+    errors.push('intake.vaultMount requires primitive "sandbox_storage" to be enabled')
+  }
+  if (def.pricingPolicy?.holdOnApprovalGate && !enabledPrimitives.has('billing_credits')) {
+    errors.push('pricingPolicy.holdOnApprovalGate requires primitive "billing_credits" to be enabled')
+  }
+
+  const fieldIds = new Set<string>()
+  for (const field of def.intake.fields) {
+    if (fieldIds.has(field.id)) errors.push(`Duplicate intake field id: ${field.id}`)
+    fieldIds.add(field.id)
+  }
+
+  const stageIds = new Set<string>()
+  for (const stage of def.stages) {
+    if (stageIds.has(stage.id)) errors.push(`Duplicate stage id: ${stage.id}`)
+    stageIds.add(stage.id)
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    enabledPrimitives: [...enabledPrimitives],
+  }
+}
+
+export interface ContainerPricingEstimate {
+  currency: 'CNY'
+  creditsPerYuan: 100
+  monthlyBaseCredits: number
+  monthlyBaseYuan: number
+  enabledPrimitives: Array<{
+    id: PrimitiveId
+    tier: string
+    monthlyBaseCredits: number
+    meteredRates: MeteredRate[]
+  }>
+  disabledPrimitives: PrimitiveId[]
+}
+
+/** Calculate exact monthly base & metered pricing for only the primitives selected in a manifest. */
+export function estimateContainerPricing(
+  definition: ContainerDefinition,
+  catalog: CapabilityCatalog = PLATFORM_CAPABILITY_CATALOG,
+): ContainerPricingEstimate {
+  const catalogById = new Map(catalog.primitives.map(p => [p.id, p]))
+  const selectedById = new Map(definition.primitives.map(p => [p.id, p]))
+
+  let monthlyBaseCredits = 0
+  const enabledPrimitives: ContainerPricingEstimate['enabledPrimitives'] = []
+  const disabledPrimitives: PrimitiveId[] = []
+
+  for (const spec of catalog.primitives) {
+    const sel = selectedById.get(spec.id)
+    if (!sel || !sel.enabled) {
+      disabledPrimitives.push(spec.id)
+      continue
+    }
+    const tier = spec.pricing.tiers.find(t => t.id === sel.tier) ?? spec.pricing.tiers[0]!
+    monthlyBaseCredits += tier.monthlyBaseCredits
+    enabledPrimitives.push({
+      id: spec.id,
+      tier: tier.id,
+      monthlyBaseCredits: tier.monthlyBaseCredits,
+      meteredRates: spec.pricing.meteredRates,
+    })
+  }
+
+  return {
+    currency: 'CNY',
+    creditsPerYuan: 100,
+    monthlyBaseCredits,
+    monthlyBaseYuan: monthlyBaseCredits / 100,
+    enabledPrimitives,
+    disabledPrimitives,
+  }
+}

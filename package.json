@@ -1,0 +1,20 @@
+{
+  "name": "agentrouter-container",
+  "version": "0.1.0",
+  "description": "Open AI-Native Business Container Protocol (ABP v1), Local Agent MCP Bridge, and Generic Container Runtime",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "npm run test --workspaces",
+    "check": "npm run check --workspace apps/container-runtime"
+  }
+}
