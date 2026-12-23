@@ -1913,6 +1913,82 @@ export type PromptSyncResult = Omit<
     >
   >
 
+export interface StarterTemplateContextInfo {
+  templateId: string | null
+  templateTitle: string | null
+  fileId: string | null
+  filename: string
+  versionLabel: string
+  relativeSandboxPath: string
+}
+
+export function extractStarterTemplateInfo(
+  project: Pick<Project, 'intakeData'>,
+): StarterTemplateContextInfo | null {
+  const intake = project.intakeData
+  if (!intake || typeof intake !== 'object') return null
+  const filename =
+    typeof intake.starterTemplateFilename === 'string' && intake.starterTemplateFilename.trim()
+      ? intake.starterTemplateFilename.trim()
+      : null
+  if (!filename) return null
+  const versionLabel =
+    typeof intake.starterTemplateVersion === 'string' && intake.starterTemplateVersion.trim()
+      ? intake.starterTemplateVersion.trim()
+      : 'v0.1'
+  const relativeSandboxPath =
+    typeof intake.starterTemplatePath === 'string' && intake.starterTemplatePath.trim()
+      ? intake.starterTemplatePath.trim()
+      : `deliverables/${versionLabel}/${filename}`
+  const templateId =
+    typeof intake.templateId === 'string' && intake.templateId.trim() ? intake.templateId.trim() : null
+  const templateTitle =
+    typeof intake.templateTitle === 'string' && intake.templateTitle.trim()
+      ? intake.templateTitle.trim()
+      : null
+  const fileId =
+    typeof intake.starterTemplateFileId === 'string' && intake.starterTemplateFileId.trim()
+      ? intake.starterTemplateFileId.trim()
+      : null
+  return {
+    templateId,
+    templateTitle,
+    fileId,
+    filename,
+    versionLabel,
+    relativeSandboxPath,
+  }
+}
+
+function appendStarterTemplatePromptSection(
+  lines: string[],
+  project: Pick<Project, 'intakeData'>,
+  lane: WatchLane,
+): void {
+  const info = extractStarterTemplateInfo(project)
+  if (!info) return
+  lines.push('')
+  lines.push('## Starter Template Context (IMPORTANT)')
+  lines.push(
+    `- This project started from real starter template \`${info.filename}\` (\`${info.versionLabel}\`${info.templateTitle ? ` · ${info.templateTitle}` : ''}), already open in the customer's right-hand Document Canvas and synced locally at \`${info.relativeSandboxPath}\`.`,
+  )
+  if (lane === 'worker') {
+    lines.push(
+      `- Read \`${info.relativeSandboxPath}\` first as your authoritative baseline structure. Incorporate the customer's provided details, uploaded RFP/files, voice summaries, and quoted edits, replacing every applicable \`[待替换：...]\` placeholder cleanly with concrete project-specific content.`,
+    )
+    lines.push(
+      `- Publish the customized deliverable as \`v1.0\` under \`deliverables/v1.0/${info.filename}\` (preserving the exact same base filename \`${info.filename}\` so the customer sees exact \`${info.versionLabel} → v1.0\` improvements in Version Diff!).`,
+    )
+  } else {
+    lines.push(
+      `- The customer has already seen the proactive template guide pointing out \`[待替换：...]\` placeholders and inviting them to upload materials, speak/type project specifics, or click/quote placeholders directly from the open template. Do NOT repeat a generic welcome greeting.`,
+    )
+    lines.push(
+      `- Guide them naturally to provide any missing project details (or analyze their uploaded RFP/files/quotes) and dispatch heavy drafting/revision to the Background Studio Team so they replace \`[待替换：...]\` placeholders cleanly when drafting \`v1.0\` (enabling exact \`${info.versionLabel} → v1.0\` Version Diff in the Document Canvas).`,
+    )
+  }
+}
+
 function appendWorkspaceSpaceMapSection(
   lines: string[],
   syncResult: Pick<PromptSyncResult, 'sharedStudioCount' | 'sharedCustomerCount' | 'sharedFiles'>,
@@ -1988,6 +2064,7 @@ export function buildWatchPrompt(input: {
   }
 
   appendWorkspaceSpaceMapSection(lines, input.syncResult)
+  appendStarterTemplatePromptSection(lines, input.project, 'single')
 
   if (!isResuming && input.container) {
     appendContainerContextLines(lines, input.container)
@@ -2101,6 +2178,7 @@ export function buildFrontdeskPrompt(input: {
   }
 
   appendWorkspaceSpaceMapSection(lines, input.syncResult)
+  appendStarterTemplatePromptSection(lines, input.project, 'frontdesk')
 
   lines.push('')
   lines.push('## Live Background Studio Team Status')
@@ -2365,6 +2443,7 @@ export function buildWorkerPrompt(input: {
   }
 
   appendWorkspaceSpaceMapSection(lines, input.syncResult)
+  appendStarterTemplatePromptSection(lines, input.project, 'worker')
 
   lines.push('')
   lines.push('## Dispatched Studio Assignment')
@@ -3278,8 +3357,11 @@ export class AgentWatchDaemon {
           (max, e) => (e.actor.role === 'agent' && e.seq > max ? e.seq : max),
           0,
         )
+        const isStarterTemplateSeed =
+          Boolean(extractStarterTemplateInfo(project)) ||
+          allEvents.some((e) => e.actor.role === 'agent' && e.actor.id === 'template_guide')
 
-        if (this.config.smartStartupSeed && latestAgentSeq > 0) {
+        if ((this.config.smartStartupSeed || isStarterTemplateSeed) && latestAgentSeq > 0) {
           const unansweredCustomerEvents = allEvents.filter(
             e => e.actor.role === 'customer' && e.seq > latestAgentSeq,
           )

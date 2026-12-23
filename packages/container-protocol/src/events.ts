@@ -38,6 +38,7 @@ export const TextEventBodySchema = z.object({
   format: z.enum(['plain', 'markdown']).default('markdown'),
   attachments: z.array(EventAttachmentSchema).default([]),
   lane: EventLaneSchema.optional(),
+  meta: z.record(z.string(), z.unknown()).optional(),
 })
 export type TextEventBody = z.infer<typeof TextEventBodySchema>
 

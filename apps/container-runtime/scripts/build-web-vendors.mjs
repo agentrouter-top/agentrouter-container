@@ -30,7 +30,9 @@ async function main() {
   await build({
     stdin: {
       contents: `
-        export { Editor } from '@tiptap/core'
+        export { Editor, Extension } from '@tiptap/core'
+        export { Plugin, PluginKey } from '@tiptap/pm/state'
+        export { Decoration, DecorationSet } from '@tiptap/pm/view'
         export { StarterKit } from '@tiptap/starter-kit'
         export { Table } from '@tiptap/extension-table'
         export { TableRow } from '@tiptap/extension-table-row'

@@ -22,8 +22,10 @@ import {
   buildFrontdeskPrompt,
   buildRunnerCommand,
   buildWatchPrompt,
+  buildWorkerPrompt,
   detectSafetyNetDispatch,
   extractAgyTranscriptSteps,
+  extractStarterTemplateInfo,
   getAgyTranscriptPath,
   hasNonVoiceInputFiles,
   parseRunnerJsonOutput,
@@ -3285,5 +3287,133 @@ describe('agent-bridge usage metering, transcript extraction, dirty retry & quot
     const sweep = await daemon.pollOnce({ waitForRuns: true })
     expect(sweep.skippedQuotaBlocked).toContain(blockedProject.id)
     expect(runnerCalls).toBe(0)
+  })
+
+  it('skips duplicate unsolicited greeting on starterTemplate projects (even with smartStartupSeed=false) and carries full starter template context into Frontdesk & Worker prompts on first customer message', async () => {
+    const secretToken = 'ar_brg_starter_watch_secret'
+    const server = new InMemoryContainerServer({ bridgeToken: secretToken })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-starter-tpl-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const workDir = path.join(tmpRoot, 'ar-work')
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_tpl_user', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '智慧园区千万级运维技术标',
+        workflowMode: 'direct',
+        intakeData: { entry: 'template_first' },
+        starterTemplate: {
+          templateId: 'case-smart-park',
+          templateTitle: '智慧园区千万级运维技术标',
+          filename: '智慧园区运维技术标_范本.md',
+          contentMarkdown: '# 智慧园区综合运维技术方案\n\n面向 [待替换：招标单位名称] 提供运维服务。',
+          openingMessage: '已为您展开范本，请提供招标单位和园区规模，或直接点击右侧待替换项改稿。',
+          versionLabel: 'v0.1',
+        },
+      }),
+    })
+    expect(createRes.status).toBe(201)
+    const { project, starterFile, openingEvent } = (await createRes.json()) as {
+      project: { id: string; intakeData: Record<string, unknown> }
+      starterFile: { id: string; path: string }
+      openingEvent: { seq: number; actor: { role: string; id: string } }
+    }
+    expect(starterFile.path).toBe('v0.1/智慧园区运维技术标_范本.md')
+    expect(openingEvent.seq).toBe(1)
+    expect(openingEvent.actor.role).toBe('agent')
+
+    const capturedTurns: RunnerTurnRequest[] = []
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'watch-tpl-agent',
+        workDir,
+        mode: 'dual',
+        runner: 'agy',
+        useSse: false,
+        smartStartupSeed: false, // Even with smartStartupSeed=false, MUST NOT fire duplicate welcome!
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        capturedTurns.push(req)
+        if (req.lane === 'frontdesk') {
+          await writeFile(
+            path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
+            JSON.stringify({
+              taskType: 'draft',
+              summary: '替换招标单位为星河高新区管委会，生成 v1.0 正式技术标',
+              requestedAt: new Date().toISOString(),
+            }),
+            'utf8',
+          )
+        }
+        return { exitCode: 0, conversationId: `conv_${req.lane}_tpl`, durationMs: 10 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    // Poll 1: Brand-new starterTemplate project -> 0 AI turns!
+    const sweep1 = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep1.seededIdle).toEqual([project.id])
+    expect(sweep1.triggered).toEqual([])
+    expect(capturedTurns).toHaveLength(0)
+
+    // Customer sends first customization message quoting a placeholder
+    const msgRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_tpl_user', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        body: '招标单位是星河高新区管委会，园区面积15万平米，请按此替换生成正式稿。',
+      }),
+    })
+    expect(msgRes.status).toBe(201)
+
+    // Poll 2: Triggers Frontdesk AND Worker, both carrying full starterTemplate context + local file synced!
+    const sweep2 = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep2.triggered).toEqual([project.id])
+    expect(capturedTurns.length).toBeGreaterThanOrEqual(2)
+
+    const frontdeskTurn = capturedTurns.find((t) => t.lane === 'frontdesk')!
+    const workerTurn = capturedTurns.find((t) => t.lane === 'worker')!
+    expect(frontdeskTurn).toBeTruthy()
+    expect(workerTurn).toBeTruthy()
+
+    expect(frontdeskTurn.promptText).toContain('## Starter Template Context (IMPORTANT)')
+    expect(frontdeskTurn.promptText).toContain('智慧园区运维技术标_范本.md')
+    expect(frontdeskTurn.promptText).toContain('deliverables/v0.1/智慧园区运维技术标_范本.md')
+    expect(frontdeskTurn.promptText).toContain('v0.1 → v1.0')
+    expect(frontdeskTurn.promptText).toContain('星河高新区管委会')
+
+    expect(workerTurn.promptText).toContain('## Starter Template Context (IMPORTANT)')
+    expect(workerTurn.promptText).toContain('deliverables/v0.1/智慧园区运维技术标_范本.md')
+    expect(workerTurn.promptText).toContain('deliverables/v1.0/智慧园区运维技术标_范本.md')
+    expect(workerTurn.promptText).toContain('[待替换：...]')
+
+    // Verify v0.1 starter template file was actually synced locally into the sandbox
+    const localStarter = await readFile(
+      path.join(
+        getProjectSandboxDir(workDir, project.id),
+        'deliverables',
+        'v0.1',
+        '智慧园区运维技术标_范本.md',
+      ),
+      'utf8',
+    )
+    expect(localStarter).toContain('[待替换：招标单位名称]')
+
+    // Direct helper verification
+    expect(extractStarterTemplateInfo(frontdeskTurn.project)).toEqual({
+      templateId: 'case-smart-park',
+      templateTitle: '智慧园区千万级运维技术标',
+      fileId: starterFile.id,
+      filename: '智慧园区运维技术标_范本.md',
+      versionLabel: 'v0.1',
+      relativeSandboxPath: 'deliverables/v0.1/智慧园区运维技术标_范本.md',
+    })
   })
 })

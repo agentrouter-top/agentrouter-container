@@ -10397,3 +10397,643 @@ textarea {
     padding: 16px 15px 15px;
   }
 }
+
+
+/* ==========================================================================
+   TEMPLATE-FIRST LIVE ATELIER · WORKROOM GALLERY, LAUNCH CARD & PLACEHOLDERS
+   Misty Alabaster & Twilight Indigo — calm editorial craft, zero clutter.
+   ========================================================================== */
+
+/* ---- Storefront Cosmos Gallery Quick-Start Action ---- */
+.cosmos-quick-start-btn {
+  appearance: none;
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 13px;
+  border: 1px solid rgba(196, 188, 234, 0.3);
+  border-radius: var(--radius-pill);
+  background: linear-gradient(155deg, rgba(43, 37, 66, 0.92) 0%, rgba(21, 19, 32, 0.94) 100%);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  color: #F6F4FC;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(6px);
+  transition:
+    opacity 0.24s var(--ease-out),
+    transform 0.24s var(--ease-out),
+    background 0.2s ease,
+    border-color 0.2s ease;
+}
+
+.cosmos-item:hover .cosmos-quick-start-btn,
+.cosmos-item:focus-within .cosmos-quick-start-btn {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.cosmos-quick-start-btn:hover,
+.cosmos-quick-start-btn:focus-visible {
+  outline: none;
+  border-color: rgba(196, 188, 234, 0.65);
+  background: linear-gradient(155deg, #5B4D96 0%, #2B2542 100%);
+  box-shadow: 0 8px 20px -8px rgba(21, 19, 32, 0.55);
+}
+
+@media (max-width: 768px) {
+  .cosmos-quick-start-btn {
+    opacity: 1;
+    transform: none;
+    height: 28px;
+    padding: 0 11px;
+    font-size: 11.5px;
+  }
+}
+
+/* ---- Workroom Template-First Start Gallery (#view-welcome) ---- */
+.welcome-scroll:has(.welcome-template-gallery) {
+  padding: 20px 24px 28px;
+  align-items: flex-start;
+}
+
+.welcome-container.welcome-template-gallery {
+  max-width: 1080px;
+  margin: 0 auto;
+  gap: 14px;
+}
+
+.wtg-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 2px 0;
+}
+
+.wtg-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--color-indigo);
+}
+
+.wtg-kicker-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-indigo);
+  box-shadow: 0 0 0 3px rgba(91, 77, 150, 0.14);
+}
+
+.wtg-heading {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: clamp(1.35rem, 2.1vw, 1.72rem);
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  color: var(--color-ink);
+  text-wrap: balance;
+}
+
+.wtg-subtitle {
+  margin: 0;
+  max-width: 680px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--color-ink-muted);
+}
+
+.wtg-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.wtg-filter-pill {
+  appearance: none;
+  min-height: 31px;
+  padding: 0 13px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.76);
+  color: var(--color-ink-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+}
+
+.wtg-filter-pill:hover {
+  border-color: var(--line-focus);
+  color: var(--color-indigo);
+  background: #FFFFFF;
+}
+
+.wtg-filter-pill.is-active {
+  border-color: #2A2748;
+  background: #2A2748;
+  color: #F6F5FA;
+  font-weight: 600;
+}
+
+.wtg-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 11px;
+}
+
+@media (max-width: 1120px) {
+  .wtg-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.wtg-card {
+  appearance: none;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  gap: 6px;
+  padding: 14px 16px 13px;
+  border: 1px solid rgba(43, 37, 66, 0.09);
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow:
+    0 1px 2px rgba(21, 19, 32, 0.03),
+    0 8px 20px -18px rgba(43, 37, 66, 0.22);
+  cursor: pointer;
+  transition:
+    border-color 0.2s ease,
+    background-color 0.2s ease,
+    transform 0.2s var(--ease-out),
+    box-shadow 0.2s ease;
+}
+
+.wtg-card:hover:not(:disabled),
+.wtg-card:focus-visible:not(:disabled) {
+  outline: none;
+  border-color: rgba(91, 77, 150, 0.42);
+  background: #FFFFFF;
+  transform: translateY(-1px);
+  box-shadow:
+    0 0 0 3px rgba(91, 77, 150, 0.07),
+    0 14px 28px -18px rgba(91, 77, 150, 0.36);
+}
+
+.wtg-card:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.wtg-card:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.wtg-card.is-launching {
+  opacity: 1;
+  border-color: var(--color-indigo);
+  background: linear-gradient(145deg, rgba(238, 235, 247, 0.9) 0%, #FFFFFF 70%);
+}
+
+.wtg-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wtg-card-category {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.wtg-card-slots {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: #825113;
+}
+
+.wtg-card-title {
+  margin: 2px 0 0;
+  font-family: var(--font-serif);
+  font-size: 15.5px;
+  font-weight: 700;
+  line-height: 1.38;
+  color: var(--color-ink);
+}
+
+.wtg-card-hint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--color-ink-muted);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+
+.wtg-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid rgba(43, 37, 66, 0.06);
+}
+
+.wtg-card-cta {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-ink-muted);
+  white-space: nowrap;
+  transition: transform 0.18s ease, color 0.18s ease;
+}
+
+.wtg-card:hover .wtg-card-cta,
+.wtg-card:focus-visible .wtg-card-cta,
+.wtg-card.is-launching .wtg-card-cta {
+  color: var(--color-indigo);
+  transform: translateX(2px);
+}
+
+.wtg-secondary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 12px;
+  padding: 10px 16px;
+  border: 1px solid var(--line-soft);
+  border-radius: 14px;
+  background: rgba(250, 249, 252, 0.8);
+}
+
+.wtg-secondary-btn {
+  appearance: none;
+  min-height: 34px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-ink-muted);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: color 0.18s ease, background-color 0.18s ease;
+}
+
+.wtg-secondary-btn:hover,
+.wtg-secondary-btn:focus-visible {
+  outline: none;
+  color: var(--color-indigo);
+  background: rgba(91, 77, 150, 0.07);
+}
+
+.wtg-secondary-sep {
+  color: var(--color-ink-faint);
+  font-size: 12px;
+  user-select: none;
+}
+
+/* ---- Pass-2 Craft Refinements: Palette, Toast Clearance, Canvas Hierarchy & Mobile Fit ---- */
+/* Toast floats calmly below topbar so it NEVER collides with #composer-quote-bar or bottom input */
+.studio-toast {
+  top: 72px;
+  bottom: auto;
+  background: rgba(42, 39, 72, 0.96);
+  box-shadow: 0 10px 28px -10px rgba(21, 19, 32, 0.42);
+}
+
+/* Keep topbar account pill in Twilight Indigo family */
+.top-pill-account {
+  background: #2A2748;
+  border-color: #2A2748;
+}
+
+/* Keep 成果画布 toggle as calm selected-tab pill so 导出 Word remains the single primary indigo CTA */
+.compact-pill-canvas.is-active {
+  background: var(--color-indigo-tint);
+  border-color: rgba(91, 77, 150, 0.34);
+  color: var(--color-indigo-hover);
+  box-shadow: none;
+}
+
+.compact-pill-canvas.is-active:hover {
+  background: var(--color-mist-lavender);
+  color: var(--color-ink);
+}
+
+/* Wider TOC rail with crisp 2-line chapter wrapping instead of harsh 1-line ellipsis */
+.doc-toc-rail {
+  width: 204px;
+}
+
+.doc-toc-item {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  line-height: 1.45;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+/* Streamlined document paper header & unified heading color hierarchy */
+.doc-paper-header.is-meta-only {
+  padding-bottom: 12px;
+  margin-bottom: 18px;
+}
+
+.doc-paper-meta {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: #645E78;
+}
+
+.doc-tiptap-host .ProseMirror h3 {
+  color: var(--color-ink);
+}
+
+.doc-tiptap-host .ProseMirror p,
+.doc-tiptap-host .ProseMirror li {
+  line-height: 1.95;
+}
+
+/* ---- Structured Markdown Lists inside Agent Opening Messages ---- */
+.msg-bubble .msg-list {
+  margin: 7px 0 6px;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.msg-bubble .msg-list li {
+  line-height: 1.62;
+}
+
+.msg-bubble .msg-para-gap {
+  height: 7px;
+}
+
+.msg-bubble code {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(166, 107, 38, 0.1);
+  color: #7A4809;
+  font-family: var(--font-sans);
+  font-size: 0.9em;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.event-row.role-customer .msg-bubble code {
+  background: rgba(255, 255, 255, 0.14);
+  color: #F6F4FC;
+}
+
+/* ---- Proactive Starter Template Quick-Open Card inside Timeline ---- */
+.template-launch-card {
+  appearance: none;
+  width: 100%;
+  max-width: 520px;
+  margin-top: 8px;
+  padding: 13px 15px;
+  border: 1px solid rgba(91, 77, 150, 0.22);
+  border-radius: 15px;
+  background:
+    linear-gradient(135deg, rgba(238, 235, 247, 0.72) 0%, rgba(255, 255, 255, 0.96) 55%);
+  box-shadow:
+    0 1px 2px rgba(21, 19, 32, 0.04),
+    0 10px 24px -18px rgba(91, 77, 150, 0.4);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  cursor: pointer;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.18s ease;
+}
+
+.template-launch-card:hover,
+.template-launch-card:focus-visible {
+  outline: none;
+  border-color: var(--color-indigo);
+  transform: translateY(-1px);
+  box-shadow:
+    0 0 0 3px rgba(91, 77, 150, 0.09),
+    0 14px 28px -18px rgba(91, 77, 150, 0.45);
+}
+
+.template-launch-card-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.template-launch-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--color-indigo-tint);
+  position: relative;
+  flex-shrink: 0;
+}
+
+.template-launch-icon::after {
+  content: "";
+  position: absolute;
+  inset: 7px;
+  background: var(--color-indigo);
+  -webkit-mask: var(--icon-doc) center / contain no-repeat;
+  mask: var(--icon-doc) center / contain no-repeat;
+}
+
+.template-launch-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.template-launch-filename {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.template-launch-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--color-ink-muted);
+}
+
+.template-launch-cta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 11px;
+  background: var(--color-indigo);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: 0 4px 12px -6px rgba(91, 77, 150, 0.65);
+}
+
+.template-launch-open-hint {
+  display: none;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--color-indigo);
+  padding-top: 6px;
+  border-top: 1px dashed rgba(91, 77, 150, 0.2);
+}
+
+/* On desktop when the right-hand canvas is ALREADY open, keep the inline card quiet & compact */
+@media (min-width: 1024px) {
+  #app.has-canvas-open .template-launch-card {
+    padding: 10px 14px;
+    gap: 6px;
+    background: rgba(250, 249, 252, 0.92);
+    border-color: rgba(91, 77, 150, 0.16);
+    box-shadow: none;
+  }
+
+  #app.has-canvas-open .template-launch-card .template-launch-cta {
+    display: none;
+  }
+
+  #app.has-canvas-open .template-launch-card .template-launch-open-hint {
+    display: block;
+  }
+}
+
+/* ---- Interactive `[待替换：...]` Highlight Pills inside Tiptap Document Canvas ----
+   3 distinct states: default amber dashed -> hover solid amber -> selected twilight indigo */
+.doc-tiptap-host .ProseMirror .doc-placeholder-pill {
+  display: inline;
+  padding: 2px 7px;
+  margin: 0 2px;
+  border-radius: 6px;
+  border: 1px dashed rgba(176, 108, 28, 0.56);
+  background: #FEF5E4;
+  color: #7A4809;
+  font-weight: 600;
+  font-size: 0.94em;
+  cursor: pointer;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.doc-tiptap-host .ProseMirror .doc-placeholder-pill:hover,
+.doc-tiptap-host .ProseMirror .doc-placeholder-pill:focus-visible {
+  outline: none;
+  border-style: solid;
+  border-color: #B06C1C;
+  background: #FCEAD0;
+  color: #5F3604;
+  box-shadow: 0 0 0 2.5px rgba(176, 108, 28, 0.14);
+}
+
+.doc-tiptap-host .ProseMirror .doc-placeholder-pill.is-selected-slot,
+.doc-tiptap-host .ProseMirror .doc-placeholder-pill.is-quoted-flash {
+  border-style: solid;
+  border-color: var(--color-indigo);
+  background: #EFEBF9;
+  color: var(--color-indigo-hover);
+  box-shadow: 0 0 0 3px rgba(91, 77, 150, 0.18);
+}
+
+/* ---- Mobile Responsive Refinements for Template-First Gallery & Guided Workroom ---- */
+@media (max-width: 720px) {
+  .welcome-scroll:has(.welcome-template-gallery) {
+    padding: 16px 14px 22px;
+  }
+
+  .wtg-grid {
+    grid-template-columns: 1fr;
+    gap: 9px;
+  }
+
+  .wtg-card {
+    padding: 13px 14px 12px;
+  }
+
+  .wtg-secondary-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    padding: 10px 12px;
+  }
+
+  .wtg-secondary-sep {
+    display: none;
+  }
+
+  .wtg-secondary-btn {
+    text-align: center;
+  }
+}
+
+@media (max-width: 600px) {
+  /* Hide idle stage strip on narrow mobile because workroom subheader already displays stage & actions */
+  .studio-status-strip:not(.is-running) {
+    display: none;
+  }
+
+  /* Keep non-blocking PAYG banner ultra-compact on 390px so conversation & launch card sit above the fold */
+  .quota-banner.is-payg[data-tone="payg"] {
+    padding: 0 12px;
+  }
+
+  .quota-banner.is-payg[data-tone="payg"] .quota-banner-inner {
+    min-height: 36px;
+    padding: 5px 0;
+    gap: 8px;
+  }
+
+  .quota-banner.is-payg[data-tone="payg"] .quota-banner-text {
+    font-size: 12px;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
