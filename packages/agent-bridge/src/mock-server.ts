@@ -14,12 +14,14 @@ import {
   ContainerDefinitionSchema,
   CreateProjectInputSchema,
   CreateVaultProfileInputSchema,
+  GrantProjectQuotaRequestSchema,
   HeartbeatRequestSchema,
   PLATFORM_CAPABILITY_CATALOG,
   PostAgentEventInputSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
   ReleaseProjectRequestSchema,
+  ReportProjectUsageRequestSchema,
   RespondCardRequestSchema,
   SafeRelativePathSchema,
   SandboxAreaSchema,
@@ -28,18 +30,28 @@ import {
   UnlockUploadRequestSchema,
   UpdateStudioStatusRequestSchema,
   UpsertVaultItemInputSchema,
+  computeBillableTokens,
+  evaluateUsageQuotaState,
+  isProjectQuotaBlocked,
   type CapabilityCatalog,
+  type CardResponseAction,
   type ContainerDefinition,
   type CreditAccount,
   type CreditHold,
   type CreditLedgerEntry,
   type DeliverableFileRef,
+  type EventLane,
   type InteractiveCard,
   type PaymentStatus,
   type Project,
   type ProjectEvent,
+  type ProjectQuotaStatus,
   type ProjectStatus,
+  type ProjectUsageHistoryItem,
+  type ProjectUsageSummary,
   type SandboxFile,
+  type UsageQuotaPolicy,
+  type UsageReportStep,
   type VaultItem,
   type VaultProfile,
   type WorkflowMode,
@@ -94,6 +106,40 @@ interface CardRecord {
   status: 'open' | 'responded' | 'expired' | 'superseded'
 }
 
+interface ProjectUsageTracker {
+  quotaStatus: ProjectQuotaStatus
+  inputTokens: number
+  cacheReadTokens: number
+  outputTokens: number
+  billableTokens: number
+  turnCount: number
+  bonusTokens: number
+  overageUnitsBilled: number
+  overageCreditsCharged: number
+  warnedAt: string | null
+  overageStartedAt: string | null
+  blockedAt: string | null
+  updatedAt: string | null
+  conversationWatermarks: Map<string, number>
+  reportsByIdem: Map<
+    string,
+    {
+      appliedSteps: number
+      deltaBillableTokens: number
+      chargedCredits: number
+      ledgerEntry: CreditLedgerEntry | null
+    }
+  >
+  history: ProjectUsageHistoryItem[]
+}
+
+const MOCK_AI_TRIGGERING_ACTIONS = new Set<CardResponseAction>([
+  'approve',
+  'submit',
+  'request_revision',
+  'request_changes',
+])
+
 class HttpFailure extends Error {
   readonly status: number
   readonly code: string
@@ -126,6 +172,8 @@ export class InMemoryContainerServer {
   private readonly creditLedger: CreditLedgerEntry[] = []
   private readonly ledgerByIdempotency = new Map<string, CreditLedgerEntry>()
   private readonly sseSubscribers = new Map<string, Set<ServerResponse>>()
+  private readonly usageTrackers = new Map<string, ProjectUsageTracker>()
+  private readonly quotaGrantIdempotency = new Set<string>()
 
   constructor(options: MockContainerServerOptions = {}) {
     this.container = options.container ?? DEFAULT_GENERIC_CONTAINER
@@ -192,13 +240,95 @@ export class InMemoryContainerServer {
     return acc
   }
 
+  private getUsageQuotaPolicy(): UsageQuotaPolicy | null {
+    const policy = this.container.pricingPolicy?.usageQuota
+    return policy?.enabled ? policy : null
+  }
+
+  private getOrCreateUsageTracker(projectId: string): ProjectUsageTracker {
+    let tracker = this.usageTrackers.get(projectId)
+    if (!tracker) {
+      tracker = {
+        quotaStatus: 'normal',
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        billableTokens: 0,
+        turnCount: 0,
+        bonusTokens: 0,
+        overageUnitsBilled: 0,
+        overageCreditsCharged: 0,
+        warnedAt: null,
+        overageStartedAt: null,
+        blockedAt: null,
+        updatedAt: null,
+        conversationWatermarks: new Map(),
+        reportsByIdem: new Map(),
+        history: [],
+      }
+      this.usageTrackers.set(projectId, tracker)
+    }
+    return tracker
+  }
+
+  private refreshProjectUsageSummary(
+    project: Project,
+    availableBalanceCredits?: number,
+  ): ProjectUsageSummary | null {
+    const policy = this.getUsageQuotaPolicy()
+    const tracker = this.getOrCreateUsageTracker(project.id)
+    const hasRecorded =
+      tracker.billableTokens > 0 ||
+      tracker.turnCount > 0 ||
+      tracker.bonusTokens > 0 ||
+      tracker.quotaStatus !== 'normal'
+    if (!policy && !hasRecorded) {
+      project.usageSummary = null
+      return null
+    }
+    const summary = evaluateUsageQuotaState({
+      policy,
+      inputTokens: tracker.inputTokens,
+      cacheReadTokens: tracker.cacheReadTokens,
+      outputTokens: tracker.outputTokens,
+      billableTokens: tracker.billableTokens,
+      turnCount: tracker.turnCount,
+      bonusTokens: tracker.bonusTokens,
+      overageUnitsBilled: tracker.overageUnitsBilled,
+      overageCreditsCharged: tracker.overageCreditsCharged,
+      availableBalanceCredits,
+      persistedQuotaStatus: tracker.quotaStatus,
+      warnedAt: tracker.warnedAt,
+      overageStartedAt: tracker.overageStartedAt,
+      blockedAt: tracker.blockedAt,
+      updatedAt: tracker.updatedAt,
+    })
+    project.usageSummary = summary
+    return summary
+  }
+
+  private broadcastUsageStatus(projectId: string, usageSummary: ProjectUsageSummary): void {
+    const subs = this.sseSubscribers.get(projectId)
+    if (!subs) return
+    const frame = `event: usage_status\ndata: ${JSON.stringify({ projectId, usageSummary })}\n\n`
+    for (const res of subs) {
+      try {
+        res.write(frame)
+      } catch {
+        subs.delete(res)
+      }
+    }
+  }
+
   grantCredits(
     subject: string,
     amountCredits: number,
     reason: string,
     idempotencyKey = `grant_${randomUUID()}`,
   ): CreditLedgerEntry {
-    return this.applyCreditDeposit(subject, 'grant', amountCredits, reason, idempotencyKey)
+    const entry = this.applyCreditDeposit(subject, 'grant', amountCredits, reason, idempotencyKey)
+    this.reconcileBlockedProjectsForSubject(subject)
+    return entry
   }
 
   topUpCredits(
@@ -207,7 +337,238 @@ export class InMemoryContainerServer {
     reason: string,
     idempotencyKey: string,
   ): CreditLedgerEntry {
-    return this.applyCreditDeposit(subject, 'topup', amountCredits, reason, idempotencyKey)
+    const entry = this.applyCreditDeposit(subject, 'topup', amountCredits, reason, idempotencyKey)
+    this.reconcileBlockedProjectsForSubject(subject)
+    return entry
+  }
+
+  chargeCredits(
+    subject: string,
+    projectId: string,
+    amountCredits: number,
+    reason: string,
+    idempotencyKey: string,
+    metadata: Record<string, unknown> = {},
+  ): CreditLedgerEntry {
+    const existing = this.ledgerByIdempotency.get(idempotencyKey)
+    if (existing) return existing
+    if (!Number.isInteger(amountCredits) || amountCredits <= 0) {
+      throw new HttpFailure(400, 'invalid_amount', 'amountCredits must be a positive integer')
+    }
+    const acc = this.getOrCreateCreditAccount(subject)
+    if (acc.balanceCredits < amountCredits) {
+      throw new HttpFailure(
+        402,
+        'insufficient_credits',
+        `Insufficient credits: need ${amountCredits}, available ${acc.balanceCredits}`,
+        { requiredCredits: amountCredits, availableCredits: acc.balanceCredits },
+      )
+    }
+    acc.balanceCredits -= amountCredits
+    acc.updatedAt = nowIso()
+
+    const entry: CreditLedgerEntry = {
+      id: `led_${randomUUID().slice(0, 12)}`,
+      subject,
+      type: 'charge',
+      amountCredits,
+      balanceAfter: acc.balanceCredits,
+      heldAfter: acc.heldCredits,
+      projectId,
+      idempotencyKey,
+      reason,
+      metadata,
+      createdAt: acc.updatedAt,
+    }
+    this.creditLedger.push(entry)
+    this.ledgerByIdempotency.set(idempotencyKey, entry)
+    return entry
+  }
+
+  private reconcileBlockedProjectsForSubject(subject: string): void {
+    const policy = this.getUsageQuotaPolicy()
+    if (!policy || policy.overageMode !== 'metered_overage') return
+
+    const candidates = [...this.projects.values()]
+      .filter((p) => {
+        if (p.subject !== subject) return false
+        if (p.status === 'cancelled' || p.status === 'completed') return false
+        return this.getOrCreateUsageTracker(p.id).quotaStatus === 'blocked_insufficient_credits'
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+
+    for (const project of candidates) {
+      const tracker = this.getOrCreateUsageTracker(project.id)
+      const acc = this.getOrCreateCreditAccount(subject)
+      const effectiveIncluded = policy.includedTokensPerProject + tracker.bonusTokens
+      const overageTokens = Math.max(0, tracker.billableTokens - effectiveIncluded)
+      const targetUnits =
+        overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
+      const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
+      const unpaidBefore = Math.max(0, totalDueCredits - tracker.overageCreditsCharged)
+      const chargeNow = Math.min(acc.balanceCredits, unpaidBefore)
+
+      if (chargeNow > 0) {
+        this.chargeCredits(
+          subject,
+          project.id,
+          chargeNow,
+          `Auto-settle overage arrears on top-up (${project.id})`,
+          `reconcile:${project.id}:${tracker.overageCreditsCharged + chargeNow}`,
+          { overageTokens, targetUnits, totalDueCredits },
+        )
+        tracker.overageCreditsCharged += chargeNow
+        tracker.overageUnitsBilled = Math.floor(
+          tracker.overageCreditsCharged / policy.overageCreditsPerUnit,
+        )
+      }
+
+      const ts = nowIso()
+      tracker.updatedAt = ts
+      const evaluated = evaluateUsageQuotaState({
+        policy,
+        inputTokens: tracker.inputTokens,
+        cacheReadTokens: tracker.cacheReadTokens,
+        outputTokens: tracker.outputTokens,
+        billableTokens: tracker.billableTokens,
+        turnCount: tracker.turnCount,
+        bonusTokens: tracker.bonusTokens,
+        overageUnitsBilled: tracker.overageUnitsBilled,
+        overageCreditsCharged: tracker.overageCreditsCharged,
+        availableBalanceCredits: acc.balanceCredits,
+        persistedQuotaStatus: tracker.quotaStatus,
+        warnedAt: tracker.warnedAt,
+        overageStartedAt: tracker.overageStartedAt,
+        blockedAt: tracker.blockedAt,
+        updatedAt: ts,
+      })
+
+      if (!evaluated.blocked) {
+        tracker.quotaStatus = evaluated.quotaStatus
+        tracker.blockedAt = null
+        if (evaluated.quotaStatus === 'metered_overage' && !tracker.overageStartedAt) {
+          tracker.overageStartedAt = ts
+        }
+        const summary = this.refreshProjectUsageSummary(project, acc.balanceCredits)!
+        this.appendEvent(
+          project,
+          { role: 'system', id: 'usage-quota' },
+          {
+            kind: 'milestone',
+            stageId: 'quota.unblocked',
+            label: '充值到账，项目自动处理已恢复',
+            status: 'completed',
+            summary:
+              chargeNow > 0
+                ? `已自动结算待付超额费用（¥${(chargeNow / 100).toFixed(2)}），工作室将继续处理您的项目。`
+                : '账户余额已充足，工作室将继续处理您的项目。',
+            lane: 'system',
+          },
+        )
+        this.broadcastUsageStatus(project.id, summary)
+      } else if (chargeNow > 0) {
+        const summary = this.refreshProjectUsageSummary(project, acc.balanceCredits)!
+        this.broadcastUsageStatus(project.id, summary)
+      }
+    }
+  }
+
+  private assertQuotaAllowsCustomerExecution(project: Project): { flatRevisionFeeWaived: boolean } {
+    const policy = this.getUsageQuotaPolicy()
+    if (!policy) return { flatRevisionFeeWaived: false }
+
+    const tracker = this.getOrCreateUsageTracker(project.id)
+    const effectiveIncluded = policy.includedTokensPerProject + tracker.bonusTokens
+    const hardCap =
+      policy.overageMode === 'hard_stop'
+        ? effectiveIncluded
+        : policy.hardCapTokensPerProject !== undefined
+          ? policy.hardCapTokensPerProject + tracker.bonusTokens
+          : null
+
+    if (
+      tracker.quotaStatus === 'blocked_hard_cap' ||
+      (hardCap !== null && tracker.billableTokens >= hardCap)
+    ) {
+      const summary = this.refreshProjectUsageSummary(project)
+      throw new HttpFailure(
+        403,
+        'project_quota_hard_cap',
+        summary?.blockReason ?? '本项目已达到用量上限，已暂停自动处理。',
+        { quotaStatus: 'blocked_hard_cap' },
+      )
+    }
+
+    if (
+      policy.overageMode === 'metered_overage' &&
+      (tracker.quotaStatus === 'blocked_insufficient_credits' ||
+        tracker.quotaStatus === 'metered_overage' ||
+        tracker.billableTokens >= effectiveIncluded)
+    ) {
+      const acc = this.getOrCreateCreditAccount(project.subject)
+      const overageTokens = Math.max(0, tracker.billableTokens - effectiveIncluded)
+      const targetUnits =
+        overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
+      const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
+      const unpaidBefore = Math.max(0, totalDueCredits - tracker.overageCreditsCharged)
+      const minCredits = policy.minCreditsToContinue ?? policy.overageCreditsPerUnit
+
+      if (tracker.quotaStatus === 'blocked_insufficient_credits') {
+        if (acc.balanceCredits >= unpaidBefore + minCredits) {
+          if (unpaidBefore > 0) {
+            this.chargeCredits(
+              project.subject,
+              project.id,
+              unpaidBefore,
+              `Inline settle overage arrears (${project.id})`,
+              `inline-settle:${project.id}:${tracker.overageCreditsCharged + unpaidBefore}`,
+            )
+            tracker.overageCreditsCharged += unpaidBefore
+            tracker.overageUnitsBilled = Math.floor(
+              tracker.overageCreditsCharged / policy.overageCreditsPerUnit,
+            )
+          }
+          tracker.quotaStatus = 'metered_overage'
+          tracker.blockedAt = null
+          tracker.updatedAt = nowIso()
+          const summary = this.refreshProjectUsageSummary(project, acc.balanceCredits)!
+          this.broadcastUsageStatus(project.id, summary)
+          return { flatRevisionFeeWaived: Boolean(policy.waiveFlatRevisionFeeInOverage) }
+        }
+        throw new HttpFailure(
+          402,
+          'insufficient_credits_for_overage',
+          '账户余额不足以继续按量超额计费，请先充值。',
+          {
+            quotaStatus: 'blocked_insufficient_credits',
+            requiredCredits: unpaidBefore + minCredits,
+            availableCredits: acc.balanceCredits,
+          },
+        )
+      }
+
+      if (unpaidBefore > 0 || acc.balanceCredits < minCredits) {
+        tracker.quotaStatus = 'blocked_insufficient_credits'
+        tracker.blockedAt = tracker.blockedAt ?? nowIso()
+        tracker.updatedAt = nowIso()
+        const summary = this.refreshProjectUsageSummary(project, acc.balanceCredits)!
+        this.broadcastUsageStatus(project.id, summary)
+        throw new HttpFailure(
+          402,
+          'insufficient_credits_for_overage',
+          '账户余额不足以继续按量超额计费，请先充值。',
+          {
+            quotaStatus: 'blocked_insufficient_credits',
+            requiredCredits: unpaidBefore + minCredits,
+            availableCredits: acc.balanceCredits,
+          },
+        )
+      }
+
+      return { flatRevisionFeeWaived: Boolean(policy.waiveFlatRevisionFeeInOverage) }
+    }
+
+    return { flatRevisionFeeWaived: false }
   }
 
   private applyCreditDeposit(
@@ -867,11 +1228,14 @@ export class InMemoryContainerServer {
       const computedRemaining = outcomeFees
         ? Math.max(0, outcomeFees.includedFreeRevisions - priorRevisionRequests)
         : undefined
-      const computedNextFee = outcomeFees
-        ? computedRemaining! > 0
-          ? 0
-          : outcomeFees.revisionRequestCredits
-        : undefined
+      const flatWaived = Boolean(project.usageSummary?.flatRevisionFeeWaived)
+      const computedNextFee = flatWaived
+        ? 0
+        : outcomeFees
+          ? computedRemaining! > 0
+            ? 0
+            : outcomeFees.revisionRequestCredits
+          : undefined
 
       const cardId = `crd_${randomUUID().slice(0, 12)}`
       const { event } = this.appendEvent(
@@ -890,7 +1254,7 @@ export class InMemoryContainerServer {
             matrix: body.matrix,
             revisionNumber: body.revisionNumber ?? priorDeliverablesCount,
             includedRevisionsRemaining: body.includedRevisionsRemaining ?? computedRemaining,
-            nextRevisionFeeCredits: body.nextRevisionFeeCredits ?? computedNextFee,
+            nextRevisionFeeCredits: flatWaived ? 0 : (body.nextRevisionFeeCredits ?? computedNextFee),
             settleHoldId: settledHold?.id,
             settledCredits: settledHold?.amountCredits,
             acceptLabel: 'Accept Deliverables',
@@ -975,6 +1339,250 @@ export class InMemoryContainerServer {
       return
     }
 
+    if (method === 'POST' && rest === '/usage') {
+      const body = ReportProjectUsageRequestSchema.parse(await readJsonBody(req))
+      const policy = this.getUsageQuotaPolicy()
+      const tracker = this.getOrCreateUsageTracker(project.id)
+
+      const existing = tracker.reportsByIdem.get(body.idempotencyKey)
+      if (existing) {
+        const avail =
+          policy?.overageMode === 'metered_overage'
+            ? this.getOrCreateCreditAccount(project.subject).balanceCredits
+            : undefined
+        const usageSummary =
+          this.refreshProjectUsageSummary(project, avail) ??
+          evaluateUsageQuotaState({ policy, billableTokens: tracker.billableTokens })
+        sendJson(res, 200, {
+          project,
+          usageSummary,
+          deduplicated: true,
+          appliedSteps: existing.appliedSteps,
+          deltaBillableTokens: existing.deltaBillableTokens,
+          chargedCredits: existing.chargedCredits,
+          ledgerEntry: existing.ledgerEntry,
+          emittedEvents: [],
+        })
+        return
+      }
+
+      let deltaInput = 0
+      let deltaCacheRead = 0
+      let deltaOutput = 0
+      let appliedSteps = 0
+
+      if (body.steps && body.steps.length > 0) {
+        const deduped = new Map<number, UsageReportStep>()
+        for (const s of body.steps) deduped.set(s.stepIndex, s)
+        const sorted = [...deduped.values()].sort((a, b) => a.stepIndex - b.stepIndex)
+        const watermark = body.conversationId
+          ? (tracker.conversationWatermarks.get(body.conversationId) ?? -1)
+          : -1
+        const fresh = sorted.filter((s) => s.stepIndex > watermark)
+        for (const s of fresh) {
+          deltaInput += s.inputTokens
+          deltaCacheRead += s.cacheReadTokens
+          deltaOutput += s.outputTokens
+          appliedSteps += 1
+        }
+        if (fresh.length > 0 && body.conversationId) {
+          tracker.conversationWatermarks.set(body.conversationId, fresh[fresh.length - 1]!.stepIndex)
+        }
+      } else {
+        deltaInput = body.inputTokens ?? 0
+        deltaCacheRead = body.cacheReadTokens ?? 0
+        deltaOutput = body.outputTokens ?? 0
+      }
+
+      const effectiveTurnCount =
+        body.steps && body.steps.length > 0 && appliedSteps === 0 ? 0 : body.turnCount
+      const deltaBillableTokens = computeBillableTokens(
+        { inputTokens: deltaInput, cacheReadTokens: deltaCacheRead, outputTokens: deltaOutput },
+        policy
+          ? {
+              cacheReadWeightBps: policy.cacheReadWeightBps,
+              outputWeightBps: policy.outputWeightBps,
+            }
+          : undefined,
+      )
+
+      const prevQuotaStatus = tracker.quotaStatus
+      const wasBlocked = isProjectQuotaBlocked(prevQuotaStatus)
+      tracker.inputTokens += deltaInput
+      tracker.cacheReadTokens += deltaCacheRead
+      tracker.outputTokens += deltaOutput
+      tracker.billableTokens += deltaBillableTokens
+      tracker.turnCount += effectiveTurnCount
+
+      let chargedCredits = 0
+      let ledgerEntry: CreditLedgerEntry | null = null
+      let availBalance: number | undefined
+
+      if (policy?.overageMode === 'metered_overage') {
+        const acc = this.getOrCreateCreditAccount(project.subject)
+        availBalance = acc.balanceCredits
+        const effectiveIncluded = policy.includedTokensPerProject + tracker.bonusTokens
+        const overageTokens = Math.max(0, tracker.billableTokens - effectiveIncluded)
+        const targetUnits =
+          overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
+        const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
+        const unpaidBefore = Math.max(0, totalDueCredits - tracker.overageCreditsCharged)
+        const chargeNow = Math.min(availBalance, unpaidBefore)
+        if (chargeNow > 0) {
+          ledgerEntry = this.chargeCredits(
+            project.subject,
+            project.id,
+            chargeNow,
+            `Metered overage charge (${targetUnits} units, ${project.id})`,
+            `usage:${project.id}:${body.idempotencyKey}`,
+            { overageTokens, targetUnits, totalDueCredits },
+          )
+          chargedCredits = chargeNow
+          availBalance = acc.balanceCredits
+          tracker.overageCreditsCharged += chargeNow
+          tracker.overageUnitsBilled = Math.floor(
+            tracker.overageCreditsCharged / policy.overageCreditsPerUnit,
+          )
+        }
+      }
+
+      const ts = nowIso()
+      tracker.updatedAt = ts
+      const evaluated = evaluateUsageQuotaState({
+        policy,
+        inputTokens: tracker.inputTokens,
+        cacheReadTokens: tracker.cacheReadTokens,
+        outputTokens: tracker.outputTokens,
+        billableTokens: tracker.billableTokens,
+        turnCount: tracker.turnCount,
+        bonusTokens: tracker.bonusTokens,
+        overageUnitsBilled: tracker.overageUnitsBilled,
+        overageCreditsCharged: tracker.overageCreditsCharged,
+        availableBalanceCredits: availBalance,
+        persistedQuotaStatus: prevQuotaStatus,
+        warnedAt: tracker.warnedAt,
+        overageStartedAt: tracker.overageStartedAt,
+        blockedAt: tracker.blockedAt,
+        updatedAt: ts,
+      })
+
+      const emittedEvents: ProjectEvent[] = []
+      if (policy) {
+        if (!tracker.warnedAt && evaluated.quotaStatus === 'warning') {
+          tracker.warnedAt = ts
+          emittedEvents.push(
+            this.appendEvent(
+              project,
+              { role: 'system', id: 'usage-quota' },
+              {
+                kind: 'milestone',
+                stageId: 'quota.warning',
+                label: `额度预警（已使用 ${evaluated.usagePercent}%）`,
+                status: 'in_progress',
+                progress: Math.min(100, evaluated.usagePercent),
+                lane: 'system',
+              },
+            ).event,
+          )
+        }
+        if (!tracker.overageStartedAt && evaluated.quotaStatus === 'metered_overage') {
+          tracker.overageStartedAt = ts
+          if (!tracker.warnedAt) tracker.warnedAt = ts
+          emittedEvents.push(
+            this.appendEvent(
+              project,
+              { role: 'system', id: 'usage-quota' },
+              {
+                kind: 'milestone',
+                stageId: 'quota.metered_overage',
+                label: '已自动切换按量超额计费',
+                status: 'in_progress',
+                lane: 'system',
+              },
+            ).event,
+          )
+        }
+        if (
+          (!wasBlocked && evaluated.blocked) ||
+          (prevQuotaStatus === 'blocked_insufficient_credits' &&
+            evaluated.quotaStatus === 'blocked_hard_cap')
+        ) {
+          tracker.blockedAt = ts
+          if (!tracker.warnedAt) tracker.warnedAt = ts
+          emittedEvents.push(
+            this.appendEvent(
+              project,
+              { role: 'system', id: 'usage-quota' },
+              {
+                kind: 'milestone',
+                stageId:
+                  evaluated.quotaStatus === 'blocked_hard_cap'
+                    ? 'quota.blocked_hard_cap'
+                    : 'quota.blocked_insufficient_credits',
+                label:
+                  evaluated.quotaStatus === 'blocked_hard_cap'
+                    ? '项目额度已达上限'
+                    : '余额不足已暂停自动处理',
+                status: 'blocked',
+                summary: evaluated.blockReason ?? undefined,
+                lane: 'system',
+              },
+            ).event,
+          )
+        } else if (wasBlocked && !evaluated.blocked) {
+          tracker.blockedAt = null
+          emittedEvents.push(
+            this.appendEvent(
+              project,
+              { role: 'system', id: 'usage-quota' },
+              {
+                kind: 'milestone',
+                stageId: 'quota.unblocked',
+                label: '项目自动处理已恢复',
+                status: 'completed',
+                lane: 'system',
+              },
+            ).event,
+          )
+        }
+      }
+
+      tracker.quotaStatus = evaluated.quotaStatus
+      const usageSummary =
+        this.refreshProjectUsageSummary(project, availBalance) ?? evaluated
+      tracker.reportsByIdem.set(body.idempotencyKey, {
+        appliedSteps,
+        deltaBillableTokens,
+        chargedCredits,
+        ledgerEntry,
+      })
+      tracker.history.unshift({
+        id: `urg_${randomUUID().slice(0, 12)}`,
+        lane: (body.lane ?? null) as EventLane | null,
+        inputTokens: deltaInput,
+        cacheReadTokens: deltaCacheRead,
+        outputTokens: deltaOutput,
+        billableTokens: deltaBillableTokens,
+        turnCount: effectiveTurnCount,
+        chargedCredits,
+        quotaStatusAfter: evaluated.quotaStatus,
+        createdAt: ts,
+      })
+      this.broadcastUsageStatus(project.id, usageSummary)
+
+      sendJson(res, 201, {
+        project,
+        usageSummary,
+        deduplicated: false,
+        appliedSteps,
+        deltaBillableTokens,
+        chargedCredits,
+        ledgerEntry,
+        emittedEvents,
+      })
+      return
+    }
+
     throw new HttpFailure(404, 'not_found', `Bridge route not found: ${method} ${pathname}`)
   }
 
@@ -989,6 +1597,83 @@ export class InMemoryContainerServer {
   ): Promise<void> {
     if (method === 'GET' && pathname === '/api/container/v1/definition') {
       sendJson(res, 200, { container: this.container, catalog: this.catalog })
+      return
+    }
+
+    const quotaGrantMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/quota-grant$/)
+    if (method === 'POST' && quotaGrantMatch) {
+      this.requireBridgeAuth(req)
+      const projectId = decodeURIComponent(quotaGrantMatch[1]!)
+      const project = this.getProjectOrThrow(projectId)
+      const body = GrantProjectQuotaRequestSchema.parse(await readJsonBody(req))
+      const policy = this.getUsageQuotaPolicy()
+      const tracker = this.getOrCreateUsageTracker(project.id)
+      const avail =
+        policy?.overageMode === 'metered_overage'
+          ? this.getOrCreateCreditAccount(project.subject).balanceCredits
+          : undefined
+
+      const idem = body.idempotencyKey ? `${project.id}:${body.idempotencyKey}` : null
+      if (idem && this.quotaGrantIdempotency.has(idem)) {
+        const usageSummary =
+          this.refreshProjectUsageSummary(project, avail) ??
+          evaluateUsageQuotaState({ policy, billableTokens: tracker.billableTokens })
+        sendJson(res, 200, {
+          project,
+          usageSummary,
+          grantedBonusTokens: 0,
+          unblocked: false,
+          emittedEvents: [],
+        })
+        return
+      }
+      if (idem) this.quotaGrantIdempotency.add(idem)
+
+      const wasBlocked = isProjectQuotaBlocked(tracker.quotaStatus)
+      tracker.bonusTokens += body.bonusTokens
+      const ts = nowIso()
+      tracker.updatedAt = ts
+      const evaluated = evaluateUsageQuotaState({
+        policy,
+        inputTokens: tracker.inputTokens,
+        cacheReadTokens: tracker.cacheReadTokens,
+        outputTokens: tracker.outputTokens,
+        billableTokens: tracker.billableTokens,
+        turnCount: tracker.turnCount,
+        bonusTokens: tracker.bonusTokens,
+        overageUnitsBilled: tracker.overageUnitsBilled,
+        overageCreditsCharged: tracker.overageCreditsCharged,
+        availableBalanceCredits: avail,
+        persistedQuotaStatus: tracker.quotaStatus,
+        warnedAt: tracker.warnedAt,
+        overageStartedAt: tracker.overageStartedAt,
+        blockedAt: tracker.blockedAt,
+        updatedAt: ts,
+      })
+      const unblocked = wasBlocked && !evaluated.blocked
+      tracker.quotaStatus = evaluated.quotaStatus
+      tracker.blockedAt = evaluated.blocked ? (tracker.blockedAt ?? ts) : null
+      const usageSummary = this.refreshProjectUsageSummary(project, avail) ?? evaluated
+      const { event } = this.appendEvent(
+        project,
+        { role: 'system', id: 'usage-quota' },
+        {
+          kind: 'milestone',
+          stageId: unblocked ? 'quota.unblocked' : 'quota.bonus_granted',
+          label: unblocked ? '已扩容并恢复自动处理' : '项目额度已扩容',
+          status: 'completed',
+          summary: body.reason,
+          lane: 'system',
+        },
+      )
+      this.broadcastUsageStatus(project.id, usageSummary)
+      sendJson(res, 200, {
+        project,
+        usageSummary,
+        grantedBonusTokens: body.bonusTokens,
+        unblocked,
+        emittedEvents: [event],
+      })
       return
     }
 
@@ -1096,6 +1781,7 @@ export class InMemoryContainerServer {
         paymentStatus,
         uploadUnlocked,
         studioStatus: null,
+        usageSummary: null,
         currentStageId: workflowMode === 'consult' ? 'consult' : (this.container.stages[0]?.id ?? null),
         intakeData: body.intakeData,
         mountedVaultProfileId: body.mountedVaultProfileId ?? null,
@@ -1106,9 +1792,31 @@ export class InMemoryContainerServer {
         createdAt: ts,
         updatedAt: ts,
       }
+      this.refreshProjectUsageSummary(project)
       this.projects.set(project.id, project)
       this.eventsByProject.set(project.id, [])
       sendJson(res, 201, { project })
+      return
+    }
+
+    const projectUsageMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/usage$/)
+    if (method === 'GET' && projectUsageMatch) {
+      const projectId = decodeURIComponent(projectUsageMatch[1]!)
+      const project = this.getProjectOrThrow(projectId, subject)
+      const policy = this.getUsageQuotaPolicy()
+      const avail =
+        policy?.overageMode === 'metered_overage'
+          ? this.getOrCreateCreditAccount(subject).balanceCredits
+          : undefined
+      const tracker = this.getOrCreateUsageTracker(project.id)
+      const usageSummary =
+        this.refreshProjectUsageSummary(project, avail) ??
+        evaluateUsageQuotaState({ policy, billableTokens: tracker.billableTokens })
+      sendJson(res, 200, {
+        projectId: project.id,
+        usageSummary,
+        history: tracker.history.slice(0, 50),
+      })
       return
     }
 
@@ -1116,6 +1824,7 @@ export class InMemoryContainerServer {
     if (method === 'POST' && projectFileMatch) {
       const projectId = decodeURIComponent(projectFileMatch[1]!)
       const project = this.getProjectOrThrow(projectId, subject)
+      this.assertQuotaAllowsCustomerExecution(project)
       const bytes = await readRawBody(req)
       const relPath = SafeRelativePathSchema.parse(
         decodeURIComponent(headerStr(req, 'x-sandbox-path') ?? 'input.bin'),
@@ -1148,6 +1857,7 @@ export class InMemoryContainerServer {
       if (project.status === 'cancelled' || project.status === 'completed') {
         throw new HttpFailure(409, 'project_closed', `Project ${projectId} is already ${project.status}`)
       }
+      this.assertQuotaAllowsCustomerExecution(project)
       const raw = (await readJsonBody(req)) as {
         body?: unknown
         format?: unknown
@@ -1195,6 +1905,9 @@ export class InMemoryContainerServer {
         throw new HttpFailure(404, 'card_not_found', `Card not found: ${cardId}`)
       }
       const body = RespondCardRequestSchema.parse(await readJsonBody(req))
+      const quotaCheck = MOCK_AI_TRIGGERING_ACTIONS.has(body.action)
+        ? this.assertQuotaAllowsCustomerExecution(project)
+        : { flatRevisionFeeWaived: Boolean(project.usageSummary?.flatRevisionFeeWaived) }
 
       let creditHold: CreditHold | null = null
       let creditLedgerEntry: CreditLedgerEntry | null = null
@@ -1261,11 +1974,13 @@ export class InMemoryContainerServer {
             e.payload.action === 'request_changes',
         ).length
         const outcomeFees = this.container.pricingPolicy?.outcomeFees
-        const revisionFee = outcomeFees
-          ? priorRequests < outcomeFees.includedFreeRevisions
-            ? 0
-            : outcomeFees.revisionRequestCredits
-          : 0
+        const revisionFee = quotaCheck.flatRevisionFeeWaived
+          ? 0
+          : outcomeFees
+            ? priorRequests < outcomeFees.includedFreeRevisions
+              ? 0
+              : outcomeFees.revisionRequestCredits
+            : 0
         if (body.expectedCredits !== undefined && body.expectedCredits !== revisionFee) {
           throw new HttpFailure(
             409,

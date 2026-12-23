@@ -10,6 +10,7 @@ import {
   formatYuan,
   formatYuanShort,
   isProjectClosed,
+  isProjectQuotaBlocked,
 } from './state.js'
 
 const CARD_LABEL_ZH = {
@@ -74,15 +75,22 @@ export function renderInteractiveCard({
   }
 
   const locked = Boolean(isResponded || isProjectClosed(project))
+  const quotaBlocked = !locked && isProjectQuotaBlocked(project)
 
   if (card.type === 'analysis_report' || card.type === 'result_review') {
     renderAnalysisReport(box, card)
   } else if (card.type === 'clarification_form') {
-    renderClarificationForm(box, cardId, card, locked, { onRespondCard, onUploadFile, project })
+    renderClarificationForm(box, cardId, card, locked || quotaBlocked, {
+      onRespondCard,
+      onUploadFile,
+      project,
+      quotaBlocked,
+    })
   } else if (card.type === 'approval_gate' || card.type === 'revision_quote') {
     renderApprovalGate(box, cardId, card, locked, {
       project,
       credits,
+      quotaBlocked,
       onRespondCard,
       onDevSimulatedCheckout,
       onEpayPayForCard,
@@ -93,6 +101,7 @@ export function renderInteractiveCard({
       project,
       definition,
       events,
+      quotaBlocked,
       onRespondCard,
       onOpenCredits,
       onUploadFile,
@@ -330,7 +339,7 @@ function renderApprovalGate(
   cardId,
   card,
   locked,
-  { project, credits, onRespondCard, onDevSimulatedCheckout, onEpayPayForCard, onOpenCredits },
+  { project, credits, quotaBlocked = false, onRespondCard, onDevSimulatedCheckout, onEpayPayForCard, onOpenCredits },
 ) {
   if (card.scopeItems?.length) {
     const scopeList = document.createElement('ul')
@@ -416,6 +425,7 @@ function renderApprovalGate(
   const primaryBtn = document.createElement('button')
   primaryBtn.type = 'button'
   primaryBtn.className = 'btn btn-primary btn-touch'
+  if (quotaBlocked) primaryBtn.disabled = true
   const localizedApprove =
     quoteCredits === 0 && card.approveLabel === 'Approve & Continue'
       ? '确认并开始'
@@ -539,6 +549,7 @@ function renderApprovalGate(
   reviseBtn.type = 'button'
   reviseBtn.className = 'btn btn-secondary btn-touch'
   reviseBtn.textContent = localizeLabel(card.reviseLabel) || '调整方案'
+  if (quotaBlocked) reviseBtn.disabled = true
   reviseBtn.addEventListener('click', async () => {
     setButtonsDisabled(true)
     errEl.classList.add('hidden')
@@ -582,9 +593,9 @@ function renderDeliverableBundle(
   cardId,
   card,
   locked,
-  { project, definition, events, onRespondCard, onOpenCredits, onUploadFile },
+  { project, definition, events, quotaBlocked = false, onRespondCard, onOpenCredits, onUploadFile },
 ) {
-  const revInfo = computeNextRevisionInfo(card, definition, events)
+  const revInfo = computeNextRevisionInfo(card, definition, events, project)
 
   const summaryBar = document.createElement('div')
   summaryBar.className = 'deliverable-summary-strip'
@@ -596,8 +607,9 @@ function renderDeliverableBundle(
 
   const revHint = document.createElement('span')
   revHint.className = 'muted small'
-  revHint.textContent =
-    revInfo.remainingFree > 0
+  revHint.textContent = revInfo.flatRevisionFeeWaived
+    ? '按量超额阶段 · 免收固定修改费'
+    : revInfo.remainingFree > 0
       ? `含免费修改剩余 ${revInfo.remainingFree} 次`
       : revInfo.nextFeeCredits === 0
         ? '修改免费（¥0）'
@@ -692,14 +704,19 @@ function renderDeliverableBundle(
   reviseToggleBtn.type = 'button'
   reviseToggleBtn.className = 'btn btn-secondary btn-touch'
   reviseToggleBtn.textContent = localizeLabel(card.requestChangesLabel) || '提出修改意见'
+  if (quotaBlocked) {
+    reviseToggleBtn.disabled = true
+    reviseToggleBtn.title = '额度暂停期间暂无法发起新修改，但可随时下载与验收成稿'
+  }
 
   const revPanel = document.createElement('form')
   revPanel.className = 'revision-panel stack-sm hidden'
 
   const feePreview = document.createElement('div')
   feePreview.className = 'revision-fee-preview'
-  feePreview.textContent =
-    revInfo.nextFeeCredits === 0
+  feePreview.textContent = revInfo.flatRevisionFeeWaived
+    ? '当前处于按量超额计费阶段，免收固定修改费（按实际处理用量计费）'
+    : revInfo.nextFeeCredits === 0
       ? revInfo.remainingFree > 0
         ? `本次在免费修改额度内（当前剩余 ${revInfo.remainingFree} 次）`
         : '本次修改免费（¥0）'

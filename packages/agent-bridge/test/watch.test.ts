@@ -23,6 +23,8 @@ import {
   buildRunnerCommand,
   buildWatchPrompt,
   detectSafetyNetDispatch,
+  extractAgyTranscriptSteps,
+  getAgyTranscriptPath,
   hasNonVoiceInputFiles,
   parseRunnerJsonOutput,
   parseStudioDispatchContent,
@@ -30,7 +32,9 @@ import {
   readStudioStatus,
   readWatchState,
   redactSecrets,
+  resolveAgyAppDataDir,
   resolveFfmpegBinary,
+  writeWatchStateAtomic,
   type RunnerTurnRequest,
   type WatchConfig,
 } from '../src/watch.ts'
@@ -183,6 +187,7 @@ describe('agent-bridge watch unit helpers', () => {
         paymentStatus: 'unpaid',
         uploadUnlocked: true,
         studioStatus: null,
+        usageSummary: null,
         currentStageId: null,
         intakeData: {},
         mountedVaultProfileId: null,
@@ -915,6 +920,7 @@ describe('agent-bridge Dual-Lane Frontdesk + Background Studio Worker & SSE arch
         paymentStatus: 'unpaid',
         uploadUnlocked: true,
         studioStatus: null,
+        usageSummary: null,
         currentStageId: null,
         intakeData: {},
         mountedVaultProfileId: null,
@@ -1538,6 +1544,7 @@ rl.on('line', (line) => {
         paymentStatus: 'unpaid',
         uploadUnlocked: true,
         studioStatus: null,
+        usageSummary: null,
         currentStageId: null,
         intakeData: {},
         mountedVaultProfileId: null,
@@ -2004,6 +2011,7 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
         paymentStatus: 'unpaid',
         uploadUnlocked: false,
         studioStatus: null,
+        usageSummary: null,
         currentStageId: 'consult',
         intakeData: {},
         mountedVaultProfileId: null,
@@ -2061,6 +2069,7 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
         paymentStatus: 'unpaid',
         uploadUnlocked: false,
         studioStatus: null,
+        usageSummary: null,
         currentStageId: 'consult',
         intakeData: {},
         mountedVaultProfileId: null,
@@ -2115,6 +2124,7 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
         paymentStatus: 'held',
         uploadUnlocked: true,
         studioStatus: null,
+        usageSummary: null,
         currentStageId: 'consult',
         intakeData: {},
         mountedVaultProfileId: null,
@@ -2169,6 +2179,7 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
         paymentStatus: 'unpaid',
         uploadUnlocked: true,
         studioStatus: null,
+        usageSummary: null,
         currentStageId: 'intake',
         intakeData: {},
         mountedVaultProfileId: null,
@@ -2204,6 +2215,7 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
         paymentStatus: 'unpaid',
         uploadUnlocked: true,
         studioStatus: null,
+        usageSummary: null,
         currentStageId: null,
         intakeData: {},
         mountedVaultProfileId: null,
@@ -2726,5 +2738,387 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
     const afterList = await bridgeClient.listProjects()
     const afterProj = afterList.projects.find(p => p.id === project.id)!
     expect(afterProj.studioStatus?.state).toBe('idle')
+  })
+})
+
+describe('agent-bridge usage metering, transcript extraction, dirty retry & quota blocking', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  it('extracts agy transcript.jsonl steps safely (dedup by step_index, malformed-line tolerance, flush retry) and parses stdout usage', async () => {
+    const tmpAppDir = await mkdtemp(path.join(os.tmpdir(), 'ar-agy-appdata-'))
+    cleanups.push(() => rm(tmpAppDir, { recursive: true, force: true }))
+
+    const env = { AGY_APP_DATA_DIR: tmpAppDir }
+    expect(resolveAgyAppDataDir(env)).toBe(path.resolve(tmpAppDir))
+
+    const convId = 'conv-transcript-test-01'
+    const transcriptPath = getAgyTranscriptPath(convId, env)
+    await mkdir(path.dirname(transcriptPath), { recursive: true })
+
+    // Delayed write to verify bounded retry picks up newly flushed transcript
+    setTimeout(() => {
+      const lines = [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE' }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'RUNNING',
+          model: 'gemini-4-neon-high',
+          input_tokens: 1000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        // Duplicate step_index 1 with final DONE counts overwrites RUNNING row
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-23T08:14:47Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 2580,
+          cache_read_tokens: 15723,
+          output_tokens: 360,
+        }),
+        '{malformed partial json line...',
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'tool result with no tokens',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 1200,
+          cache_read_tokens: 18000,
+          output_tokens: 400,
+        }),
+      ]
+      void writeFile(transcriptPath, `${lines.join('\n')}\n`, 'utf8')
+    }, 30)
+
+    const extracted = await extractAgyTranscriptSteps(convId, -1, {
+      env,
+      retryDelaysMs: [0, 80, 160],
+    })
+    expect(extracted.foundFile).toBe(true)
+    expect(extracted.maxStepIndex).toBe(3)
+    expect(extracted.steps).toEqual([
+      {
+        stepIndex: 1,
+        model: 'gemini-4-neon-high',
+        inputTokens: 2580,
+        cacheReadTokens: 15723,
+        outputTokens: 360,
+        createdAt: '2026-12-23T08:14:47.000Z',
+      },
+      {
+        stepIndex: 3,
+        model: 'gemini-4-neon-high',
+        inputTokens: 1200,
+        cacheReadTokens: 18000,
+        outputTokens: 400,
+      },
+    ])
+
+    // Cursor filter strictly > 1 returns only step 3
+    const incremental = await extractAgyTranscriptSteps(convId, 1, {
+      env,
+      retryDelaysMs: [0],
+    })
+    expect(incremental.steps.map(s => s.stepIndex)).toEqual([3])
+
+    // Stdout usage parsing for non-agy / custom runners
+    const parsedStdout = parseRunnerJsonOutput(
+      JSON.stringify({
+        conversation_id: 'claude_sess_9',
+        status: 'SUCCESS',
+        usage: {
+          input_tokens: 4000,
+          cache_read_input_tokens: 20000,
+          output_tokens: 900,
+          model: 'claude-sonnet',
+        },
+      }),
+    )
+    expect(parsedStdout.conversationId).toBe('claude_sess_9')
+    expect(parsedStdout.usage).toEqual({
+      inputTokens: 4000,
+      cacheReadTokens: 20000,
+      outputTokens: 900,
+      model: 'claude-sonnet',
+    })
+  })
+
+  it('snapshots pre-existing agy conversations (zero retroactive billing), reports on error turns, retries dirty usage, blocks all watch lanes, and auto-resumes pending dispatch on unblock', async () => {
+    const tmpAppDir = await mkdtemp(path.join(os.tmpdir(), 'ar-agy-watch-quota-'))
+    cleanups.push(() => rm(tmpAppDir, { recursive: true, force: true }))
+    const prevAppDir = process.env.AGY_APP_DATA_DIR
+    process.env.AGY_APP_DATA_DIR = tmpAppDir
+    cleanups.push(async () => {
+      if (prevAppDir === undefined) delete process.env.AGY_APP_DATA_DIR
+      else process.env.AGY_APP_DATA_DIR = prevAppDir
+    })
+
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-quota-work-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    const secretToken = 'ar_brg_watch_quota_secret_001'
+    const server = new InMemoryContainerServer({
+      bridgeToken: secretToken,
+      container: {
+        ...BID_DELIVERY_RECIPE_V1,
+        pricingPolicy: {
+          ...BID_DELIVERY_RECIPE_V1.pricingPolicy!,
+          usageQuota: {
+            enabled: true,
+            includedTokensPerProject: 10_000,
+            warnAtPercent: 80,
+            overageMode: 'metered_overage',
+            hardCapTokensPerProject: 50_000,
+            overageUnitTokens: 5_000,
+            overageCreditsPerUnit: 100,
+            minCreditsToContinue: 100,
+            cacheReadWeightBps: 1000,
+            outputWeightBps: 10_000,
+            waiveFlatRevisionFeeInOverage: true,
+          },
+        },
+      },
+    })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const subject = 'quota_watch_customer'
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+      body: JSON.stringify({ title: 'Quota Watch Project', workflowMode: 'direct' }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    // Pre-seed an upgraded .ar-watch-state.json with an existing frontdeskConversationId NOT in transcriptCursors
+    const legacyConvId = 'conv-legacy-preexisting'
+    const legacyTranscriptPath = getAgyTranscriptPath(legacyConvId, { AGY_APP_DATA_DIR: tmpAppDir })
+    await mkdir(path.dirname(legacyTranscriptPath), { recursive: true })
+    await writeFile(
+      legacyTranscriptPath,
+      `${JSON.stringify({
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        input_tokens: 999_999,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      })}\n`,
+      'utf8',
+    )
+
+    await writeWatchStateAtomic(workDir, {
+      version: 1,
+      projectId: project.id,
+      runner: 'agy',
+      conversationId: legacyConvId,
+      frontdeskConversationId: legacyConvId,
+      workerConversationId: null,
+      lastHandledSeq: 0,
+      initialized: true,
+      lastRunAt: null,
+      lastRunStatus: null,
+      lastError: null,
+      turnCount: 1,
+      workerTurnCount: 0,
+      lastWorkerRunAt: null,
+      lastWorkerStatus: null,
+      lastWorkerError: null,
+      transcriptCursors: {},
+    })
+
+    // Customer sends message #1
+    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+      body: JSON.stringify({ body: '请帮我分析这份标书' }),
+    })
+
+    const bridgeClient = new AgentBridgeClient({
+      baseUrl,
+      token: secretToken,
+      agentId: 'quota-watch-agent',
+    })
+
+    // Intercept reportUsage once to verify dirtyUsageProjects retry queue!
+    let failFirstReport = true
+    const origReportUsage = bridgeClient.reportUsage.bind(bridgeClient)
+    bridgeClient.reportUsage = async (pid, input) => {
+      if (failFirstReport) {
+        failFirstReport = false
+        throw new Error('simulated transient network error')
+      }
+      return origReportUsage(pid, input)
+    }
+
+    let frontdeskRuns = 0
+    let workerRuns = 0
+
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'quota-watch-agent',
+        workDir,
+        mode: 'dual',
+        runner: 'agy',
+      }),
+      client: bridgeClient,
+      baseRetryMs: 5,
+      logToStdout: false,
+      runnerExecutor: async req => {
+        if (req.lane === 'frontdesk') {
+          frontdeskRuns += 1
+          if (frontdeskRuns === 1) {
+            // Append ONLY step 6 (12,000 tokens -> exceeds 10,000 included with 0 balance -> blocked_insufficient_credits!)
+            // Also write a pending studio dispatch file to verify it is NOT executed while blocked and preserved for auto-unblock!
+            await appendFile(
+              legacyTranscriptPath,
+              `${JSON.stringify({
+                step_index: 6,
+                source: 'MODEL',
+                type: 'PLANNER_RESPONSE',
+                status: 'DONE',
+                model: 'gemini-4-helium-low',
+                input_tokens: 12_000,
+                cache_read_tokens: 0,
+                output_tokens: 0,
+              })}\n`,
+              'utf8',
+            )
+            await writeFile(
+              path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
+              JSON.stringify({
+                taskType: 'analyze',
+                summary: 'Run full document analysis once unblocked',
+                requestedAt: new Date().toISOString(),
+              }),
+              'utf8',
+            )
+            return { exitCode: 0, conversationId: legacyConvId, durationMs: 10 }
+          }
+          // Error turn still reports usage!
+          return {
+            exitCode: 1,
+            conversationId: legacyConvId,
+            durationMs: 10,
+            errorMessage: 'simulated runner failure after burning tokens',
+            usage: { inputTokens: 1_000, outputTokens: 500 },
+          }
+        }
+
+        // Worker lane
+        workerRuns += 1
+        return {
+          exitCode: 0,
+          conversationId: 'conv-worker-1',
+          durationMs: 10,
+          usage: { inputTokens: 2_000, cacheReadTokens: 10_000, outputTokens: 500 },
+        }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    // Sweep 1: Frontdesk runs; baseline snapshot prevented billing step 5 (999,999 tokens!);
+    // reportUsage fails transiently -> queued in dirtyUsageProjects; dispatch waits or runs?
+    // Wait: during sweep 1, because reportUsage failed transiently, knownProject wasn't blocked yet —
+    // let's check: wait! If we want sweep 1 to defer report AND flush on sweep 2, let's verify:
+    // Actually on sweep 1, since reportUsage threw, knownProjects still had old non-blocked state,
+    // so worker would launch unless we check! Let's run sweep 1 with frontdesk-only wait first OR verify flush!
+    // Even better: let's fail reportUsage on a dedicated sweep! Let's check actual behavior:
+    await daemon.pollOnce({ waitForRuns: true })
+    // On sweep 1, worker ran because first reportUsage failed transiently, and worker's reportUsage succeeded (3,500 billable tokens).
+    // Now sweep 2 flushes dirtyUsageProjects (step 6 = 12,000 billable tokens -> total 15,500, NOT 1,015,500!) -> blocked_insufficient_credits!
+    const sweep2 = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep2.skippedQuotaBlocked).toContain(project.id)
+
+    const usageAfterFlushRes = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/usage`,
+      { headers: { 'X-Subject': subject } },
+    )
+    const usageAfterFlush = (await usageAfterFlushRes.json()) as {
+      usageSummary: {
+        billableTokens: number
+        quotaStatus: string
+        blocked: boolean
+        unpaidOverageCredits: number
+      }
+    }
+    // Step 5 (999,999 tokens) was NOT billed! Only worker (2000 + 1000 + 500 = 3500) + step 6 (12000) = 15,500!
+    expect(usageAfterFlush.usageSummary.billableTokens).toBe(15_500)
+    expect(usageAfterFlush.usageSummary.quotaStatus).toBe('blocked_insufficient_credits')
+    expect(usageAfterFlush.usageSummary.blocked).toBe(true)
+    expect(usageAfterFlush.usageSummary.unpaidOverageCredits).toBe(200) // ceil(5500/5000)*100 = 200
+
+    // Write a new pending dispatch while blocked — verify pollOnce skips it & leaves dispatch file intact!
+    const projSb = getProjectSandboxDir(workDir, project.id)
+    const dispatchPath = path.join(projSb, STUDIO_DISPATCH_FILENAME)
+    await writeFile(
+      dispatchPath,
+      JSON.stringify({
+        taskType: 'draft',
+        summary: 'Queued draft waiting for customer top-up',
+        requestedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    )
+    const workerRunsBeforeBlockedSweep = workerRuns
+    const sweepBlocked = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweepBlocked.skippedQuotaBlocked).toContain(project.id)
+    expect(workerRuns).toBe(workerRunsBeforeBlockedSweep)
+    // Dispatch file MUST still exist untouched on disk!
+    const preservedDispatch = await readFile(dispatchPath, 'utf8')
+    expect(preservedDispatch).toContain('Queued draft waiting for customer top-up')
+
+    // Customer tops up 500 credits -> server auto-settles 200 arrears (balance=300 >= 100) and unblocks to metered_overage!
+    server.topUpCredits(subject, 500, 'Customer top-up', 'topup_unblock_1')
+
+    // Next sweep automatically resumes the preserved `.ar-studio-dispatch.json`!
+    const sweepUnblocked = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweepUnblocked.skippedQuotaBlocked).not.toContain(project.id)
+    expect(sweepUnblocked.workerTriggered).toContain(project.id)
+    expect(workerRuns).toBe(workerRunsBeforeBlockedSweep + 1)
+
+    // Verify watch state persisted transcriptCursors[legacyConvId] = 6
+    const finalWatchState = await readWatchState(workDir, project.id)
+    expect(finalWatchState?.transcriptCursors[legacyConvId]).toBe(6)
+
+    // Customer sends message #2 -> Frontdesk turn fails (exitCode=1) yet STILL reports its 1,500 tokens!
+    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+      body: JSON.stringify({ body: '请再调整一下格式' }),
+    })
+    await daemon.pollOnce({ waitForRuns: true })
+    const usageAfterErrRes = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/usage`,
+      { headers: { 'X-Subject': subject } },
+    )
+    const usageAfterErr = (await usageAfterErrRes.json()) as {
+      usageSummary: { billableTokens: number }
+    }
+    // 15,500 + 3,500 (2nd worker run) + 1,500 (failed frontdesk turn!) = 20,500
+    expect(usageAfterErr.usageSummary.billableTokens).toBe(20_500)
   })
 })

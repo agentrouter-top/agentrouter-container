@@ -4,29 +4,42 @@ import {
   BID_DELIVERY_RECIPE_V1,
   CARD_TYPES,
   CREDITS_PER_YUAN,
+  CREDIT_LEDGER_TYPES,
   CardResponseInputSchema,
   ContainerDefinitionSchema,
   CreateProjectInputSchema,
   DeliverableBundleCardSchema,
+  GrantProjectQuotaRequestSchema,
+  GrantProjectQuotaResponseSchema,
   InteractiveCardSchema,
   ModelTokenRequestSchema,
   ModelTokenResponseSchema,
   OutcomeFeeScheduleSchema,
   PLATFORM_CAPABILITY_CATALOG,
   PRIMITIVE_IDS,
+  PROJECT_QUOTA_STATUSES,
   ProjectEventSchema,
   ProjectSchema,
+  ProjectUsageSummarySchema,
   PublishDeliverablesRequestSchema,
   ReleaseProjectRequestSchema,
   ReleaseProjectResponseSchema,
+  ReportProjectUsageRequestSchema,
+  ReportProjectUsageResponseSchema,
   SafeRelativePathSchema,
   StudioStatusSummarySchema,
+  USAGE_OVERAGE_MODES,
   UnlockUploadRequestSchema,
   UnlockUploadResponseSchema,
   UpdateStudioStatusRequestSchema,
   UpdateStudioStatusResponseSchema,
+  UsageQuotaPolicySchema,
+  UsageReportStepSchema,
+  computeBillableTokens,
   creditsToYuan,
   estimateContainerPricing,
+  evaluateUsageQuotaState,
+  isProjectQuotaBlocked,
   validateContainerManifest,
   yuanToCredits,
 } from '../src/index.ts'
@@ -453,5 +466,295 @@ describe('container-protocol 5 interactive cards, events, paths & credits', () =
       project: { ...legacyProject, uploadUnlocked: true },
     })
     expect(unlockRes.project.uploadUnlocked).toBe(true)
+    expect(legacyProject.usageSummary).toBeNull()
+  })
+
+  it('validates UsageQuotaPolicySchema, manifest billing_credits dependency, and bid-delivery-v1 default usageQuota', () => {
+    expect(USAGE_OVERAGE_MODES).toEqual(['warn_only', 'hard_stop', 'metered_overage'])
+    expect(PROJECT_QUOTA_STATUSES).toEqual([
+      'normal',
+      'warning',
+      'metered_overage',
+      'blocked_insufficient_credits',
+      'blocked_hard_cap',
+    ])
+    expect(CREDIT_LEDGER_TYPES).toContain('charge')
+
+    // bid-delivery-v1 default usageQuota
+    expect(BID_DELIVERY_RECIPE_V1.pricingPolicy?.usageQuota).toEqual({
+      enabled: true,
+      includedTokensPerProject: 800_000,
+      warnAtPercent: 80,
+      overageMode: 'metered_overage',
+      hardCapTokensPerProject: 3_000_000,
+      overageUnitTokens: 10_000,
+      overageCreditsPerUnit: 100,
+      minCreditsToContinue: 100,
+      cacheReadWeightBps: 1000,
+      outputWeightBps: 10_000,
+      waiveFlatRevisionFeeInOverage: true,
+    })
+
+    // hardCapTokensPerProject < includedTokensPerProject rejected
+    expect(
+      UsageQuotaPolicySchema.safeParse({
+        includedTokensPerProject: 500_000,
+        hardCapTokensPerProject: 400_000,
+      }).success,
+    ).toBe(false)
+
+    // metered_overage with overageCreditsPerUnit === 0 rejected
+    expect(
+      UsageQuotaPolicySchema.safeParse({
+        includedTokensPerProject: 500_000,
+        overageMode: 'metered_overage',
+        overageCreditsPerUnit: 0,
+      }).success,
+    ).toBe(false)
+
+    // metered_overage without billing_credits primitive rejected by validateContainerManifest
+    const missingBilling = ContainerDefinitionSchema.parse({
+      id: 'metered-no-billing-v1',
+      version: '1.0.0',
+      name: 'No Billing',
+      description: 'Metered overage without billing_credits.',
+      branding: { title: 'No Billing' },
+      primitives: [{ id: 'collab_channel', enabled: true, tier: 'standard', config: {} }],
+      intake: { fields: [] },
+      pricingPolicy: {
+        holdOnApprovalGate: false,
+        usageQuota: {
+          enabled: true,
+          includedTokensPerProject: 100_000,
+          overageMode: 'metered_overage',
+          overageCreditsPerUnit: 50,
+        },
+      },
+    })
+    const res = validateContainerManifest(missingBilling)
+    expect(res.valid).toBe(false)
+    expect(res.errors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('overageMode="metered_overage" requires primitive "billing_credits"'),
+      ]),
+    )
+
+    // hard_stop without billing_credits IS valid
+    const hardStopNoBilling = ContainerDefinitionSchema.parse({
+      id: 'hard-stop-no-billing-v1',
+      version: '1.0.0',
+      name: 'Hard Stop Free',
+      description: 'Hard stop quota without billing_credits.',
+      branding: { title: 'Hard Stop Free' },
+      primitives: [{ id: 'collab_channel', enabled: true, tier: 'standard', config: {} }],
+      intake: { fields: [] },
+      pricingPolicy: {
+        holdOnApprovalGate: false,
+        usageQuota: {
+          enabled: true,
+          includedTokensPerProject: 350_000,
+          overageMode: 'hard_stop',
+        },
+      },
+    })
+    expect(validateContainerManifest(hardStopNoBilling).valid).toBe(true)
+  })
+
+  it('computes deterministic integer billable tokens and evaluates all usage quota transitions cleanly', () => {
+    // 10% cache weight + 100% output weight default
+    expect(
+      computeBillableTokens({ inputTokens: 10_000, cacheReadTokens: 50_000, outputTokens: 2_500 }),
+    ).toBe(17_500)
+    // Custom 0% cache, 2.5x output
+    expect(
+      computeBillableTokens(
+        { inputTokens: 1_000, cacheReadTokens: 99_999, outputTokens: 2_000 },
+        { cacheReadWeightBps: 0, outputWeightBps: 25_000 },
+      ),
+    ).toBe(6_000)
+    // Half-up integer rounding on small cache counts (5 * 1000 / 10000 = 0.5 -> 1; 4 * 1000 / 10000 = 0.4 -> 0)
+    expect(
+      computeBillableTokens({ inputTokens: 0, cacheReadTokens: 5, outputTokens: 0 }),
+    ).toBe(1)
+    expect(
+      computeBillableTokens({ inputTokens: 0, cacheReadTokens: 4, outputTokens: 0 }),
+    ).toBe(0)
+
+    const meteredPolicy = UsageQuotaPolicySchema.parse({
+      enabled: true,
+      includedTokensPerProject: 100_000,
+      warnAtPercent: 80,
+      overageMode: 'metered_overage',
+      hardCapTokensPerProject: 200_000,
+      overageUnitTokens: 10_000,
+      overageCreditsPerUnit: 100,
+      minCreditsToContinue: 100,
+      waiveFlatRevisionFeeInOverage: true,
+    })
+
+    // 79,999 -> normal (79%)
+    const sNormal = evaluateUsageQuotaState({
+      policy: meteredPolicy,
+      billableTokens: 79_999,
+      availableBalanceCredits: 0,
+    })
+    expect(sNormal.quotaStatus).toBe('normal')
+    expect(sNormal.usagePercent).toBe(79)
+    expect(sNormal.blocked).toBe(false)
+    expect(sNormal.flatRevisionFeeWaived).toBe(false)
+    expect(isProjectQuotaBlocked(sNormal)).toBe(false)
+
+    // 80,000 -> warning (80%)
+    const sWarn = evaluateUsageQuotaState({
+      policy: meteredPolicy,
+      billableTokens: 80_000,
+      availableBalanceCredits: 0,
+    })
+    expect(sWarn.quotaStatus).toBe('warning')
+    expect(sWarn.usagePercent).toBe(80)
+    expect(sWarn.blocked).toBe(false)
+    expect(sWarn.flatRevisionFeeWaived).toBe(false)
+
+    // 115,000 with 200 charged and 300 balance -> metered_overage + flatRevisionFeeWaived
+    const sOverage = evaluateUsageQuotaState({
+      policy: meteredPolicy,
+      billableTokens: 115_000,
+      overageUnitsBilled: 2,
+      overageCreditsCharged: 200,
+      availableBalanceCredits: 300,
+    })
+    expect(sOverage.quotaStatus).toBe('metered_overage')
+    expect(sOverage.overageTokens).toBe(15_000)
+    expect(sOverage.unpaidOverageCredits).toBe(0)
+    expect(sOverage.flatRevisionFeeWaived).toBe(true)
+    expect(isProjectQuotaBlocked(sOverage)).toBe(false)
+
+    // 115,000 with 100 charged (100 unpaid arrears) -> blocked_insufficient_credits
+    const sArrears = evaluateUsageQuotaState({
+      policy: meteredPolicy,
+      billableTokens: 115_000,
+      overageUnitsBilled: 1,
+      overageCreditsCharged: 100,
+      availableBalanceCredits: 0,
+    })
+    expect(sArrears.quotaStatus).toBe('blocked_insufficient_credits')
+    expect(sArrears.unpaidOverageCredits).toBe(100)
+    expect(sArrears.blocked).toBe(true)
+    expect(isProjectQuotaBlocked(sArrears)).toBe(true)
+
+    // 200,000 -> blocked_hard_cap even with high balance
+    const sHardCap = evaluateUsageQuotaState({
+      policy: meteredPolicy,
+      billableTokens: 200_000,
+      overageUnitsBilled: 10,
+      overageCreditsCharged: 1000,
+      availableBalanceCredits: 50_000,
+    })
+    expect(sHardCap.quotaStatus).toBe('blocked_hard_cap')
+    expect(sHardCap.blocked).toBe(true)
+    expect(isProjectQuotaBlocked(sHardCap)).toBe(true)
+
+    // Bonus 50,000 lifts hardCap to 250,000 & effectiveIncluded to 150,000 -> unblocks to metered_overage!
+    const sUnblocked = evaluateUsageQuotaState({
+      policy: meteredPolicy,
+      billableTokens: 200_000,
+      bonusTokens: 50_000,
+      overageUnitsBilled: 10,
+      overageCreditsCharged: 1000,
+      availableBalanceCredits: 50_000,
+    })
+    expect(sUnblocked.effectiveIncludedTokens).toBe(150_000)
+    expect(sUnblocked.hardCapTokens).toBe(250_000)
+    expect(sUnblocked.quotaStatus).toBe('metered_overage')
+    expect(sUnblocked.blocked).toBe(false)
+
+    // hard_stop mode stops at includedTokensPerProject
+    const hardStopPolicy = UsageQuotaPolicySchema.parse({
+      enabled: true,
+      includedTokensPerProject: 350_000,
+      overageMode: 'hard_stop',
+      hardCapMessage: 'Custom hard stop message',
+    })
+    const sStop = evaluateUsageQuotaState({
+      policy: hardStopPolicy,
+      billableTokens: 350_000,
+    })
+    expect(sStop.quotaStatus).toBe('blocked_hard_cap')
+    expect(sStop.blockReason).toBe('Custom hard stop message')
+
+    // warn_only never blocks when no hardCapTokensPerProject
+    const warnOnlyPolicy = UsageQuotaPolicySchema.parse({
+      enabled: true,
+      includedTokensPerProject: 100_000,
+      overageMode: 'warn_only',
+    })
+    const sWarnOnly = evaluateUsageQuotaState({
+      policy: warnOnlyPolicy,
+      billableTokens: 500_000,
+    })
+    expect(sWarnOnly.quotaStatus).toBe('warning')
+    expect(sWarnOnly.blocked).toBe(false)
+  })
+
+  it('validates usage reporting and quota grant bridge schemas', () => {
+    const step = UsageReportStepSchema.parse({
+      stepIndex: 4,
+      model: 'gemini-4-neon-high',
+      inputTokens: 2580,
+      cacheReadTokens: 15723,
+      outputTokens: 360,
+    })
+    expect(step.stepIndex).toBe(4)
+
+    const reportReq = ReportProjectUsageRequestSchema.parse({
+      idempotencyKey: 'agy:prj_1:conv_1:1-4',
+      lane: 'frontdesk',
+      runner: 'agy',
+      conversationId: 'conv_1',
+      steps: [step],
+    })
+    expect(reportReq.steps?.length).toBe(1)
+
+    // Rejects report with neither steps nor token counts
+    expect(
+      ReportProjectUsageRequestSchema.safeParse({
+        idempotencyKey: 'empty_1',
+      }).success,
+    ).toBe(false)
+
+    const summary = ProjectUsageSummarySchema.parse({})
+    const project = ProjectSchema.parse({
+      id: 'prj_u1',
+      containerId: 'bid-delivery-v1',
+      subject: 'sub_1',
+      title: 'Quota Project',
+      status: 'in_progress',
+      usageSummary: summary,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    const reportRes = ReportProjectUsageResponseSchema.parse({
+      project,
+      usageSummary: summary,
+      appliedSteps: 1,
+      deltaBillableTokens: 4512,
+      chargedCredits: 0,
+    })
+    expect(reportRes.deltaBillableTokens).toBe(4512)
+
+    const grantReq = GrantProjectQuotaRequestSchema.parse({
+      bonusTokens: 200_000,
+      reason: 'Pilot expansion',
+    })
+    expect(grantReq.bonusTokens).toBe(200_000)
+
+    const grantRes = GrantProjectQuotaResponseSchema.parse({
+      project,
+      usageSummary: summary,
+      grantedBonusTokens: 200_000,
+      unblocked: true,
+    })
+    expect(grantRes.unblocked).toBe(true)
   })
 })

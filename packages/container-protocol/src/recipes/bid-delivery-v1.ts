@@ -180,6 +180,19 @@ export const BID_DELIVERY_RECIPE_V1: ContainerDefinition = ContainerDefinitionSc
       currency: 'CNY',
       creditsPerYuan: 100,
     },
+    usageQuota: {
+      enabled: true,
+      includedTokensPerProject: 800_000,
+      warnAtPercent: 80,
+      overageMode: 'metered_overage',
+      hardCapTokensPerProject: 3_000_000,
+      overageUnitTokens: 10_000,
+      overageCreditsPerUnit: 100,
+      minCreditsToContinue: 100,
+      cacheReadWeightBps: 1000,
+      outputWeightBps: 10_000,
+      waiveFlatRevisionFeeInOverage: true,
+    },
     tiers: [
       {
         id: 'standard_bid',

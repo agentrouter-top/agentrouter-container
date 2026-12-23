@@ -40,6 +40,59 @@ const SCHEMA_STATEMENTS: string[] = [
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'unpaid'`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS upload_unlocked BOOLEAN NOT NULL DEFAULT TRUE`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS studio_status JSONB`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS quota_status TEXT NOT NULL DEFAULT 'normal'`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_input_tokens BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_cache_read_tokens BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_output_tokens BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_billable_tokens BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_turn_count INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS bonus_tokens BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS overage_units_billed INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS overage_credits_charged BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_warned_at TIMESTAMPTZ`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_overage_started_at TIMESTAMPTZ`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_blocked_at TIMESTAMPTZ`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_updated_at TIMESTAMPTZ`,
+  `CREATE INDEX IF NOT EXISTS idx_projects_subject_quota_blocked
+     ON projects (subject, updated_at DESC)
+     WHERE quota_status = 'blocked_insufficient_credits'`,
+
+  `CREATE TABLE IF NOT EXISTS project_usage_conversations (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL,
+    lane TEXT,
+    last_step_index INTEGER NOT NULL DEFAULT -1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (project_id, conversation_id)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS project_usage_reports (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    lane TEXT,
+    runner TEXT,
+    model TEXT,
+    conversation_id TEXT,
+    step_from INTEGER,
+    step_to INTEGER,
+    applied_steps INTEGER NOT NULL DEFAULT 0,
+    input_tokens BIGINT NOT NULL DEFAULT 0,
+    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0,
+    billable_tokens BIGINT NOT NULL DEFAULT 0,
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    charged_credits BIGINT NOT NULL DEFAULT 0,
+    ledger_entry_id TEXT,
+    quota_status_after TEXT NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (project_id, idempotency_key)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_project_usage_reports_project_created
+     ON project_usage_reports (project_id, created_at DESC)`,
 
   `CREATE TABLE IF NOT EXISTS project_events (
     seq BIGSERIAL PRIMARY KEY,
@@ -136,7 +189,7 @@ const SCHEMA_STATEMENTS: string[] = [
   `CREATE TABLE IF NOT EXISTS credit_ledger (
     id TEXT PRIMARY KEY,
     subject TEXT NOT NULL REFERENCES credit_accounts(subject),
-    type TEXT NOT NULL CHECK (type IN ('grant', 'topup', 'hold', 'settle', 'release')),
+    type TEXT NOT NULL CHECK (type IN ('grant', 'topup', 'hold', 'settle', 'release', 'charge')),
     amount_credits BIGINT NOT NULL CHECK (amount_credits > 0),
     balance_after BIGINT NOT NULL CHECK (balance_after >= 0),
     held_after BIGINT NOT NULL CHECK (held_after >= 0),
@@ -148,6 +201,10 @@ const SCHEMA_STATEMENTS: string[] = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (subject, idempotency_key)
   )`,
+  `ALTER TABLE credit_ledger DROP CONSTRAINT IF EXISTS credit_ledger_type_check`,
+  `ALTER TABLE credit_ledger
+     ADD CONSTRAINT credit_ledger_type_check
+     CHECK (type IN ('grant', 'topup', 'hold', 'settle', 'release', 'charge'))`,
   `ALTER TABLE credit_ledger DROP CONSTRAINT IF EXISTS credit_ledger_idempotency_key_key`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_ledger_subject_idempotency
      ON credit_ledger (subject, idempotency_key)`,

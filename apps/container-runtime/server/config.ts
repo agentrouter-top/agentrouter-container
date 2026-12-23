@@ -3,9 +3,11 @@ import path from 'node:path'
 import {
   ContainerDefinitionSchema,
   PLATFORM_CAPABILITY_CATALOG,
+  UsageQuotaPolicySchema,
   validateContainerManifest,
   type CapabilityCatalog,
   type ContainerDefinition,
+  type UsageQuotaPolicy,
 } from '@agentrouter-top/container-protocol'
 import * as builtInRecipes from '@agentrouter-top/container-protocol/recipes'
 import { loadEpayConfig, type EpayConfig } from './payment.ts'
@@ -100,6 +102,120 @@ function getBuiltInRecipeMap(): Map<string, ContainerDefinition> {
   return map
 }
 
+function parseOptionalEnvBoolean(
+  env: Record<string, string | undefined>,
+  key: string,
+): boolean | undefined {
+  const raw = env[key]?.trim()
+  if (!raw) return undefined
+  if (raw === 'true' || raw === '1') return true
+  if (raw === 'false' || raw === '0') return false
+  throw new Error(`Invalid boolean env ${key}="${raw}" (expected true/false/1/0)`)
+}
+
+function parseOptionalEnvInt(
+  env: Record<string, string | undefined>,
+  key: string,
+): number | undefined {
+  const raw = env[key]?.trim()
+  if (!raw) return undefined
+  const num = Number(raw)
+  if (!Number.isInteger(num)) {
+    throw new Error(`Invalid integer env ${key}="${raw}"`)
+  }
+  return num
+}
+
+function applyUsageQuotaEnvOverrides(
+  definition: ContainerDefinition,
+  env: Record<string, string | undefined>,
+): ContainerDefinition {
+  const keys = [
+    'USAGE_QUOTA_ENABLED',
+    'USAGE_QUOTA_INCLUDED_TOKENS',
+    'USAGE_QUOTA_WARN_PERCENT',
+    'USAGE_QUOTA_OVERAGE_MODE',
+    'USAGE_QUOTA_HARD_CAP_TOKENS',
+    'USAGE_QUOTA_OVERAGE_UNIT_TOKENS',
+    'USAGE_QUOTA_OVERAGE_CREDITS_PER_UNIT',
+    'USAGE_QUOTA_MIN_CREDITS_TO_CONTINUE',
+    'USAGE_QUOTA_CACHE_READ_WEIGHT_BPS',
+    'USAGE_QUOTA_OUTPUT_WEIGHT_BPS',
+    'USAGE_QUOTA_WAIVE_FLAT_REVISION_FEE',
+    'USAGE_QUOTA_HARD_CAP_MESSAGE',
+  ] as const
+
+  const hasAny = keys.some((k) => env[k] !== undefined && env[k]!.trim().length > 0)
+  if (!hasAny) return definition
+
+  const enabledOverride = parseOptionalEnvBoolean(env, 'USAGE_QUOTA_ENABLED')
+  const baseQuota = definition.pricingPolicy?.usageQuota
+
+  if (enabledOverride === false && !baseQuota) {
+    return definition
+  }
+
+  const includedOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_INCLUDED_TOKENS')
+  const warnPercentOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_WARN_PERCENT')
+  const overageModeOverride = env.USAGE_QUOTA_OVERAGE_MODE?.trim() || undefined
+  const rawHardCap = env.USAGE_QUOTA_HARD_CAP_TOKENS?.trim()
+  let hardCapOverride: number | null | undefined = undefined
+  if (rawHardCap) {
+    if (rawHardCap === 'none' || rawHardCap === 'null') {
+      hardCapOverride = null
+    } else {
+      hardCapOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_HARD_CAP_TOKENS')
+    }
+  }
+  const overageUnitOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_OVERAGE_UNIT_TOKENS')
+  const overageCreditsOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_OVERAGE_CREDITS_PER_UNIT')
+  const minCreditsOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_MIN_CREDITS_TO_CONTINUE')
+  const cacheWeightOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_CACHE_READ_WEIGHT_BPS')
+  const outputWeightOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_OUTPUT_WEIGHT_BPS')
+  const waiveFlatOverride = parseOptionalEnvBoolean(env, 'USAGE_QUOTA_WAIVE_FLAT_REVISION_FEE')
+  const hardCapMessageOverride = env.USAGE_QUOTA_HARD_CAP_MESSAGE?.trim()
+
+  const nextOverageMode = overageModeOverride ?? baseQuota?.overageMode ?? 'hard_stop'
+
+  const mergedRaw: Record<string, unknown> = {
+    ...(baseQuota ?? {}),
+    ...(enabledOverride !== undefined ? { enabled: enabledOverride } : {}),
+    ...(includedOverride !== undefined ? { includedTokensPerProject: includedOverride } : {}),
+    ...(warnPercentOverride !== undefined ? { warnAtPercent: warnPercentOverride } : {}),
+    ...(overageModeOverride !== undefined ? { overageMode: overageModeOverride } : {}),
+    ...(overageUnitOverride !== undefined ? { overageUnitTokens: overageUnitOverride } : {}),
+    ...(overageCreditsOverride !== undefined ? { overageCreditsPerUnit: overageCreditsOverride } : {}),
+    ...(minCreditsOverride !== undefined ? { minCreditsToContinue: minCreditsOverride } : {}),
+    ...(cacheWeightOverride !== undefined ? { cacheReadWeightBps: cacheWeightOverride } : {}),
+    ...(outputWeightOverride !== undefined ? { outputWeightBps: outputWeightOverride } : {}),
+    ...(waiveFlatOverride !== undefined ? { waiveFlatRevisionFeeInOverage: waiveFlatOverride } : {}),
+    ...(hardCapMessageOverride ? { hardCapMessage: hardCapMessageOverride } : {}),
+  }
+
+  if (hardCapOverride === null) {
+    delete mergedRaw.hardCapTokensPerProject
+  } else if (hardCapOverride !== undefined) {
+    mergedRaw.hardCapTokensPerProject = hardCapOverride
+  } else if (nextOverageMode === 'hard_stop' && overageModeOverride === 'hard_stop') {
+    // Switching an existing metered_overage recipe to hard_stop via env clears stale metered hardCap
+    delete mergedRaw.hardCapTokensPerProject
+  }
+
+  const parsedQuota: UsageQuotaPolicy = UsageQuotaPolicySchema.parse(mergedRaw)
+  const billingEnabled = definition.primitives.some((p) => p.id === 'billing_credits' && p.enabled)
+
+  return ContainerDefinitionSchema.parse({
+    ...definition,
+    pricingPolicy: {
+      ...(definition.pricingPolicy ?? {
+        holdOnApprovalGate: billingEnabled,
+        settleOnDeliverablePublish: billingEnabled,
+      }),
+      usageQuota: parsedQuota,
+    },
+  })
+}
+
 export function loadContainerDefinition(
   env: Record<string, string | undefined> = process.env,
   catalog: CapabilityCatalog = PLATFORM_CAPABILITY_CATALOG,
@@ -128,6 +244,8 @@ export function loadContainerDefinition(
     }
     definition = found
   }
+
+  definition = applyUsageQuotaEnvOverrides(definition, env)
 
   const validation = validateContainerManifest(definition, catalog)
   if (!validation.valid) {

@@ -12,8 +12,10 @@ import {
   CreditAccountSchema,
   CreditHoldSchema,
   CreditLedgerEntrySchema,
+  ProjectQuotaStatusSchema,
   ProjectSchema,
   ProjectStatusSchema,
+  ProjectUsageSummarySchema,
   SafeRelativePathSchema,
   SandboxAreaSchema,
   SandboxFileSchema,
@@ -21,7 +23,7 @@ import {
   VaultItemSchema,
   VaultProfileSchema,
 } from './domain.ts'
-import { ProjectEventSchema } from './events.ts'
+import { EventLaneSchema, ProjectEventSchema } from './events.ts'
 
 export const ABP_PROTOCOL_VERSION = 'abp/1.0' as const
 
@@ -263,3 +265,88 @@ export const ModelTokenResponseSchema = z.object({
   expiresAt: z.string().datetime().optional(),
 })
 export type ModelTokenResponse = z.infer<typeof ModelTokenResponseSchema>
+
+// ---- 7. Project Usage Reporting & Quota Grant ------------------------------------------------------------
+
+export const UsageReportStepSchema = z.object({
+  stepIndex: z.number().int().nonnegative(),
+  model: z.string().min(1).max(128).optional(),
+  inputTokens: z.number().int().nonnegative().default(0),
+  cacheReadTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  createdAt: z.string().datetime().optional(),
+})
+export type UsageReportStep = z.infer<typeof UsageReportStepSchema>
+
+export const ReportProjectUsageRequestSchema = z
+  .object({
+    idempotencyKey: z.string().min(1).max(160),
+    lane: EventLaneSchema.optional(),
+    runner: z.string().min(1).max(64).optional(),
+    model: z.string().min(1).max(128).optional(),
+    conversationId: z.string().min(1).max(160).optional(),
+    turnCount: z.number().int().nonnegative().default(1),
+    inputTokens: z.number().int().nonnegative().optional(),
+    cacheReadTokens: z.number().int().nonnegative().optional(),
+    outputTokens: z.number().int().nonnegative().optional(),
+    steps: z.array(UsageReportStepSchema).max(500).optional(),
+    metadata: z.record(z.string(), z.unknown()).default({}),
+  })
+  .refine(
+    (val) =>
+      (val.steps !== undefined && val.steps.length > 0) ||
+      val.inputTokens !== undefined ||
+      val.cacheReadTokens !== undefined ||
+      val.outputTokens !== undefined,
+    { message: 'Either non-empty steps or token counts must be provided' },
+  )
+export type ReportProjectUsageRequest = z.input<typeof ReportProjectUsageRequestSchema>
+
+export const ReportProjectUsageResponseSchema = z.object({
+  project: ProjectSchema,
+  usageSummary: ProjectUsageSummarySchema,
+  deduplicated: z.boolean().default(false),
+  appliedSteps: z.number().int().nonnegative().default(0),
+  deltaBillableTokens: z.number().int().nonnegative().default(0),
+  chargedCredits: z.number().int().nonnegative().default(0),
+  ledgerEntry: CreditLedgerEntrySchema.nullable().default(null),
+  emittedEvents: z.array(ProjectEventSchema).default([]),
+})
+export type ReportProjectUsageResponse = z.infer<typeof ReportProjectUsageResponseSchema>
+
+export const GrantProjectQuotaRequestSchema = z.object({
+  bonusTokens: z.number().int().positive(),
+  reason: z.string().trim().min(1).max(500).default('Admin quota bonus grant'),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
+})
+export type GrantProjectQuotaRequest = z.input<typeof GrantProjectQuotaRequestSchema>
+
+export const GrantProjectQuotaResponseSchema = z.object({
+  project: ProjectSchema,
+  usageSummary: ProjectUsageSummarySchema,
+  grantedBonusTokens: z.number().int().nonnegative(),
+  unblocked: z.boolean().default(false),
+  emittedEvents: z.array(ProjectEventSchema).default([]),
+})
+export type GrantProjectQuotaResponse = z.infer<typeof GrantProjectQuotaResponseSchema>
+
+export const ProjectUsageHistoryItemSchema = z.object({
+  id: z.string().min(1),
+  lane: EventLaneSchema.nullable().default(null),
+  inputTokens: z.number().int().nonnegative(),
+  cacheReadTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  billableTokens: z.number().int().nonnegative(),
+  turnCount: z.number().int().nonnegative(),
+  chargedCredits: z.number().int().nonnegative(),
+  quotaStatusAfter: ProjectQuotaStatusSchema,
+  createdAt: z.string().datetime(),
+})
+export type ProjectUsageHistoryItem = z.infer<typeof ProjectUsageHistoryItemSchema>
+
+export const GetProjectUsageResponseSchema = z.object({
+  projectId: z.string().min(1),
+  usageSummary: ProjectUsageSummarySchema,
+  history: z.array(ProjectUsageHistoryItemSchema),
+})
+export type GetProjectUsageResponse = z.infer<typeof GetProjectUsageResponseSchema>

@@ -18,6 +18,7 @@ export const state = {
   composerMode: 'text', // 'text' | 'voice'
   awaitingFrontdesk: false,
   studioStatus: null,
+  usageSummary: null,
   viewMode: 'welcome', // 'welcome' | 'workroom' | 'quick-upload' | 'oidc-gate'
   toastTimer: null,
 }
@@ -71,6 +72,26 @@ export function isUploadLocked(project) {
 export function isProjectClosed(project) {
   if (!project) return false
   return Boolean(project.purgedAt) || project.status === 'cancelled' || project.status === 'completed'
+}
+
+export function getUsageSummary(project) {
+  if (!project) return state.usageSummary || null
+  return project.usageSummary || (project === state.activeProject ? state.usageSummary : null) || null
+}
+
+export function isProjectQuotaBlocked(project) {
+  const summary = getUsageSummary(project)
+  if (!summary) return false
+  return (
+    summary.blocked === true ||
+    summary.quotaStatus === 'blocked_insufficient_credits' ||
+    summary.quotaStatus === 'blocked_hard_cap'
+  )
+}
+
+export function isFlatRevisionFeeWaived(project) {
+  const summary = getUsageSummary(project)
+  return Boolean(summary?.flatRevisionFeeWaived)
 }
 
 export function getStudioStatus(project) {
@@ -127,6 +148,7 @@ export function deriveProjectStatusLabel(project) {
   if (project.purgedAt) return '已清理'
   if (project.status === 'completed') return '已完成'
   if (project.status === 'cancelled') return '已取消'
+  if (isProjectQuotaBlocked(project)) return '额度已暂停'
   const studio = getStudioStatus(project)
   if (studio?.state === 'running') return '制作中'
   if (project.workflowMode === 'consult' && !project.uploadUnlocked) return '咨询中'
@@ -191,9 +213,24 @@ export function isZeroCostContainer(definition = state.definition) {
   return Boolean(fees || tiers.length > 0)
 }
 
-export function computeNextRevisionInfo(card, definition = state.definition, events = state.events) {
+export function computeNextRevisionInfo(
+  card,
+  definition = state.definition,
+  events = state.events,
+  project = state.activeProject,
+) {
   const fees = getOutcomeFees(definition)
   const cpy = fees?.creditsPerYuan || definition?.pricingPolicy?.creditsPerYuan || 100
+  const flatRevisionFeeWaived = isFlatRevisionFeeWaived(project)
+
+  if (flatRevisionFeeWaived) {
+    return {
+      remainingFree: 0,
+      nextFeeCredits: 0,
+      creditsPerYuan: cpy,
+      flatRevisionFeeWaived: true,
+    }
+  }
 
   let remainingFree = 0
   if (typeof card?.includedRevisionsRemaining === 'number') {
@@ -210,5 +247,5 @@ export function computeNextRevisionInfo(card, definition = state.definition, eve
     nextFeeCredits = remainingFree > 0 ? 0 : Math.max(0, fees.revisionRequestCredits || 0)
   }
 
-  return { remainingFree, nextFeeCredits, creditsPerYuan: cpy }
+  return { remainingFree, nextFeeCredits, creditsPerYuan: cpy, flatRevisionFeeWaived: false }
 }
