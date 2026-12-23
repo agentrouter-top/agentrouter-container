@@ -233,6 +233,11 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'GET' && pathname === '/api/bridge/v1/agent-profile') {
+      sendJson(res, 200, config.agentProfile)
+      return
+    }
+
     if (method === 'GET' && pathname === '/api/bridge/v1/telemetry') {
       const summary = await getTelemetrySummary(store.pool, config)
       sendJson(res, 200, summary)
@@ -425,6 +430,35 @@ export function createContainerRuntimeServer(options: {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await store.reportProjectUsage(projectId, agentId, await readJsonBody(req))
       sendJson(res, result.deduplicated ? 200 : 201, result)
+      return
+    }
+
+    if (method === 'GET' && rest === '/annotations') {
+      const result = await store.listAnnotations(projectId, parseAnnotationQuery(url))
+      sendJson(res, 200, result)
+      return
+    }
+
+    if (method === 'POST' && rest === '/annotations/resolve') {
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const result = await store.resolveAnnotationsAsBridge(
+        projectId,
+        agentId,
+        await readJsonBody(req),
+      )
+      sendJson(res, 200, result)
+      return
+    }
+
+    const bridgeAnnotationPatchMatch = rest.match(/^\/annotations\/([^/]+)$/)
+    if (method === 'PATCH' && bridgeAnnotationPatchMatch) {
+      const annotationId = decodePathParam(bridgeAnnotationPatchMatch[1]!)
+      const result = await store.updateAnnotationAsBridge(
+        projectId,
+        annotationId,
+        await readJsonBody(req),
+      )
+      sendJson(res, 200, result)
       return
     }
 
@@ -1166,7 +1200,49 @@ export function createContainerRuntimeServer(options: {
         limit: 200,
         expectedSubject: subject,
       })
-      sendJson(res, 200, { project, files, events: eventsPage.events })
+      const { annotations } = await store.listAnnotations(projectId, {}, subject)
+      sendJson(res, 200, { project, files, events: eventsPage.events, annotations })
+      return
+    }
+
+    if (method === 'GET' && rest === '/annotations') {
+      const result = await store.listAnnotations(projectId, parseAnnotationQuery(url), subject)
+      sendJson(res, 200, result)
+      return
+    }
+
+    if (method === 'POST' && rest === '/annotations') {
+      const result = await store.createAnnotation(
+        projectId,
+        subject,
+        identity.name,
+        await readJsonBody(req),
+      )
+      sendJson(res, 201, result)
+      return
+    }
+
+    if (method === 'POST' && rest === '/annotations/batch') {
+      const result = await store.createAnnotationBatch(
+        projectId,
+        subject,
+        identity.name,
+        await readJsonBody(req),
+      )
+      sendJson(res, 201, result)
+      return
+    }
+
+    const customerAnnotationPatchMatch = rest.match(/^\/annotations\/([^/]+)$/)
+    if (method === 'PATCH' && customerAnnotationPatchMatch) {
+      const annotationId = decodePathParam(customerAnnotationPatchMatch[1]!)
+      const result = await store.updateAnnotationAsCustomer(
+        projectId,
+        annotationId,
+        subject,
+        await readJsonBody(req),
+      )
+      sendJson(res, 200, result)
       return
     }
 
@@ -1285,6 +1361,21 @@ export function createContainerRuntimeServer(options: {
         mimeType: meta.mimeType,
         sha256: meta.sha256,
       }, bytes)
+      return
+    }
+
+    const filePutMatch = rest.match(/^\/files\/([^/]+)$/)
+    if (method === 'PUT' && filePutMatch) {
+      const fileId = decodePathParam(filePutMatch[1]!)
+      const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
+      const result = await store.saveWorkingDraftFile(
+        projectId,
+        fileId,
+        subject,
+        await readJsonBody(req, jsonLimit),
+        config.maxUploadBytes,
+      )
+      sendJson(res, 200, result)
       return
     }
 
@@ -1434,12 +1525,22 @@ export function createContainerRuntimeServer(options: {
         cleanup()
       }
     }
+    const onAnnotationEvent = (annotation: unknown) => {
+      if (closed) return
+      try {
+        res.write(`event: annotation_event\ndata: ${JSON.stringify({ projectId, annotation })}\n\n`)
+      } catch {
+        cleanup()
+      }
+    }
     const eventChannel = `project:${projectId}`
     const studioChannel = `studio_status:${projectId}`
     const usageChannel = `usage_status:${projectId}`
+    const annotationChannel = `annotation:${projectId}`
     store.eventsBus.on(eventChannel, onNudge)
     store.eventsBus.on(studioChannel, onStudioStatus)
     store.eventsBus.on(usageChannel, onUsageStatus)
+    store.eventsBus.on(annotationChannel, onAnnotationEvent)
 
     const pollTimer = setInterval(() => {
       void drain()
@@ -1464,6 +1565,7 @@ export function createContainerRuntimeServer(options: {
       store.eventsBus.off(eventChannel, onNudge)
       store.eventsBus.off(studioChannel, onStudioStatus)
       store.eventsBus.off(usageChannel, onUsageStatus)
+      store.eventsBus.off(annotationChannel, onAnnotationEvent)
       activeSseCleanups.delete(cleanup)
       try {
         res.end()
@@ -1598,6 +1700,17 @@ function decodeHeaderValue(raw: string): string {
   }
 }
 
+function parseAnnotationQuery(url: URL): Record<string, string> {
+  const query: Record<string, string> = {}
+  const targetId = url.searchParams.get('targetId')?.trim()
+  const status = url.searchParams.get('status')?.trim()
+  const batchId = url.searchParams.get('batchId')?.trim()
+  if (targetId) query.targetId = targetId
+  if (status) query.status = status
+  if (batchId) query.batchId = batchId
+  return query
+}
+
 function parseCursor(url: URL, req: IncomingMessage): number {
   const candidates = [
     url.searchParams.get('afterSeq'),
@@ -1630,8 +1743,8 @@ async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Uint
   return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength)
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const raw = await readRawBody(req, 2 * 1024 * 1024)
+async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
+  const raw = await readRawBody(req, maxBytes)
   if (raw.byteLength === 0) return {}
   try {
     return JSON.parse(Buffer.from(raw).toString('utf8'))

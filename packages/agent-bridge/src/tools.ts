@@ -1,27 +1,39 @@
 // The 10 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
 // (Antigravity, Claude Code, Codex, Cursor, OpenClaw).
 // Strictly generic Product 1 primitives — works with ANY Business Container consumer app.
-import { readFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { z } from 'zod'
 import {
+  ANNOTATION_STATUSES,
+  ArtifactAnchorSchema,
   DeliverableMatrixSchema,
   InteractiveCardSchema,
   MilestoneStatusSchema,
   ProjectStatusSchema,
+  SafeRelativePathSchema,
+  TRIAGE_DECISIONS,
   VaultProposalItemSchema,
   estimateContainerPricing,
   validateContainerManifest,
 } from '@agentrouter-top/container-protocol'
 import type { AgentBridgeClient } from './client.ts'
 import type { HeartbeatManager } from './heartbeat.ts'
-import { sanitizeSegment } from './path-safety.ts'
-import { readProjectCursor, syncProjectSandbox, writeProjectCursor } from './sandbox.ts'
+import { resolveSafeSandboxPath, sanitizeSegment } from './path-safety.ts'
+import {
+  getProjectSandboxDir,
+  readProjectCursor,
+  syncProjectSandbox,
+  writeProjectCursor,
+} from './sandbox.ts'
 
 export interface BridgeToolContext {
   client: AgentBridgeClient
   heartbeats: HeartbeatManager
   workDir: string
+  isolationProfileId?: string | null
+  strictIsolation?: boolean
 }
 
 export interface BridgeToolDefinition {
@@ -70,6 +82,13 @@ function inferMimeType(filename: string): string {
 }
 
 export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[] {
+  const rawStrict = process.env.AR_WATCH_STRICT_ISOLATION?.trim().toLowerCase()
+  const envStrict =
+    rawStrict === '1' || rawStrict === 'true' || rawStrict === 'yes' || rawStrict === 'on'
+  const sandboxOpts = {
+    isolationProfileId: ctx.isolationProfileId ?? (process.env.AR_WATCH_ISOLATION_PROFILE || null),
+    strictIsolation: ctx.strictIsolation ?? envStrict,
+  }
   const defineTool = <T extends z.ZodType>(
     name: string,
     description: string,
@@ -157,7 +176,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         projectId: z.string().min(1),
       }),
       async (args) => {
-        return syncProjectSandbox(ctx.client, args.projectId, ctx.workDir)
+        return syncProjectSandbox(ctx.client, args.projectId, ctx.workDir, sandboxOpts)
       },
     ),
 
@@ -183,13 +202,13 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
       }),
       async (args) => {
         const afterSeq =
-          args.afterSeq ?? (await readProjectCursor(ctx.workDir, args.projectId))
+          args.afterSeq ?? (await readProjectCursor(ctx.workDir, args.projectId, sandboxOpts))
         const res = await ctx.client.getEvents(args.projectId, {
           afterSeq,
           limit: args.limit,
         })
         if (args.advanceCursor && res.lastSeq > afterSeq) {
-          await writeProjectCursor(ctx.workDir, args.projectId, res.lastSeq)
+          await writeProjectCursor(ctx.workDir, args.projectId, res.lastSeq, sandboxOpts)
         }
         return res
       },
@@ -208,7 +227,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
       }),
       async (args) => {
         const afterSeq =
-          args.afterSeq ?? (await readProjectCursor(ctx.workDir, args.projectId))
+          args.afterSeq ?? (await readProjectCursor(ctx.workDir, args.projectId, sandboxOpts))
         const res = await ctx.client.waitForEvent(args.projectId, {
           afterSeq,
           timeoutMs: args.timeoutMs,
@@ -227,7 +246,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           },
         })
         if (res.lastSeq > afterSeq) {
-          await writeProjectCursor(ctx.workDir, args.projectId, res.lastSeq)
+          await writeProjectCursor(ctx.workDir, args.projectId, res.lastSeq, sandboxOpts)
         }
         return res
       },
@@ -397,6 +416,173 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           items: args.items,
           idempotencyKey: args.idempotencyKey,
         })
+      },
+    ),
+
+    defineTool(
+      'container_list_annotations',
+      'List structured customer/agent annotations on project artifacts, optionally filtered by targetId, status, or batchId.',
+      z.object({
+        projectId: z.string().min(1),
+        targetId: z.string().min(1).max(128).optional(),
+        status: z.enum(ANNOTATION_STATUSES).optional(),
+        batchId: z.string().min(1).max(128).optional(),
+      }),
+      async (args) => {
+        return ctx.client.listAnnotations(args.projectId, {
+          targetId: args.targetId,
+          status: args.status,
+          batchId: args.batchId,
+        })
+      },
+    ),
+
+    defineTool(
+      'container_update_annotation',
+      'Update triage metadata or status on a single project annotation (status, triageDecision, batchId, specialistRole, resolutionNote).',
+      z.object({
+        projectId: z.string().min(1),
+        annotationId: z.string().min(1),
+        status: z.enum(ANNOTATION_STATUSES).optional(),
+        triageDecision: z.enum(TRIAGE_DECISIONS).nullable().optional(),
+        batchId: z.string().min(1).max(128).nullable().optional(),
+        specialistRole: z.string().min(1).max(64).nullable().optional(),
+        resolutionNote: z.string().max(2000).nullable().optional(),
+      }),
+      async (args) => {
+        return ctx.client.updateAnnotation(args.projectId, args.annotationId, {
+          status: args.status,
+          triageDecision: args.triageDecision,
+          batchId: args.batchId,
+          specialistRole: args.specialistRole,
+          resolutionNote: args.resolutionNote,
+        })
+      },
+    ),
+
+    defineTool(
+      'container_resolve_annotations',
+      'Atomically update 1..100 annotations to triaged, in_progress, resolved, or dismissed and emit an annotation_resolution timeline event.',
+      z.object({
+        projectId: z.string().min(1),
+        annotationIds: z.array(z.string().min(1)).min(1).max(100),
+        status: z.enum(['triaged', 'in_progress', 'resolved', 'dismissed']),
+        triageDecision: z.enum(TRIAGE_DECISIONS).optional(),
+        specialistRole: z.string().min(1).max(64).optional(),
+        note: z.string().max(2000).optional(),
+        targetAnchor: ArtifactAnchorSchema.optional(),
+        idempotencyKey: z.string().min(1).max(128).optional(),
+      }),
+      async (args) => {
+        return ctx.client.resolveAnnotations(args.projectId, {
+          annotationIds: args.annotationIds,
+          status: args.status,
+          triageDecision: args.triageDecision,
+          specialistRole: args.specialistRole,
+          note: args.note,
+          targetAnchor: args.targetAnchor,
+          idempotencyKey: args.idempotencyKey,
+        })
+      },
+    ),
+
+    defineTool(
+      'container_dispatch_specialist',
+      'Atomically enqueue a disjoint parallel specialist worker job into .ar-studio-dispatches/<dispatchId>.json (with optional waveId manifest) for bounded concurrent background execution.',
+      z.object({
+        projectId: z.string().min(1),
+        specialistRole: z.string().trim().min(1).max(64),
+        taskType: z.enum(['analyze', 'draft', 'revise', 'propose_vault', 'assemble', 'custom']),
+        summary: z.string().trim().min(1).max(4000),
+        workItemId: z.string().trim().min(1).max(128).optional(),
+        targetScope: SafeRelativePathSchema,
+        annotationIds: z.array(z.string().min(1)).max(100).optional(),
+        triggerEventSeqs: z.array(z.number().int().nonnegative()).max(100).optional(),
+        waveId: z.string().trim().min(1).max(128).optional(),
+        dispatchId: z.string().trim().min(1).max(128).optional(),
+      }),
+      async (args) => {
+        const projectDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
+        const canonicalScope = args.targetScope.startsWith('working/')
+          ? args.targetScope
+          : `working/${args.targetScope}`
+        const relUnderWorking = canonicalScope.slice('working/'.length)
+        // Enforce containment inside <projectDir>/working/
+        resolveSafeSandboxPath(projectDir, 'working', relUnderWorking)
+
+        const dispatchId = sanitizeSegment(
+          args.dispatchId ?? `dsp_${Date.now()}_${randomUUID().slice(0, 8)}`,
+        )
+        const waveId = args.waveId ? sanitizeSegment(args.waveId) : undefined
+        const dispatchPath = resolveSafeSandboxPath(
+          projectDir,
+          '.ar-studio-dispatches',
+          `${dispatchId}.json`,
+        )
+        const requestedAt = new Date().toISOString()
+
+        const payload = {
+          dispatchId,
+          ...(waveId ? { waveId } : {}),
+          taskType: args.taskType,
+          specialistRole: args.specialistRole,
+          ...(args.workItemId ? { workItemId: args.workItemId } : {}),
+          targetScope: canonicalScope,
+          ...(args.annotationIds ? { annotationIds: args.annotationIds } : {}),
+          ...(args.triggerEventSeqs ? { triggerEventSeqs: args.triggerEventSeqs } : {}),
+          summary: args.summary,
+          requestedAt,
+          source: 'coordinator' as const,
+        }
+
+        await mkdir(path.dirname(dispatchPath), { recursive: true })
+        const tmpDispatch = `${dispatchPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}`
+        await writeFile(tmpDispatch, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+        await rename(tmpDispatch, dispatchPath)
+
+        if (waveId) {
+          const wavePath = resolveSafeSandboxPath(projectDir, '.ar-studio-waves', `${waveId}.json`)
+          await mkdir(path.dirname(wavePath), { recursive: true })
+          let existing: {
+            waveId: string
+            projectId: string
+            createdAt: string
+            assembleQueued: boolean
+            dispatchIds: string[]
+            annotationIds?: string[]
+          } | null = null
+          try {
+            existing = JSON.parse(await readFile(wavePath, 'utf8'))
+          } catch {
+            existing = null
+          }
+          const dispatchIds = Array.from(
+            new Set([...(existing?.dispatchIds ?? []), dispatchId]),
+          )
+          const annotationIds = Array.from(
+            new Set([...(existing?.annotationIds ?? []), ...(args.annotationIds ?? [])]),
+          )
+          const waveDoc = {
+            waveId,
+            projectId: args.projectId,
+            createdAt: existing?.createdAt ?? requestedAt,
+            assembleQueued: existing?.assembleQueued ?? false,
+            dispatchIds,
+            annotationIds,
+          }
+          const tmpWave = `${wavePath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}`
+          await writeFile(tmpWave, `${JSON.stringify(waveDoc, null, 2)}\n`, 'utf8')
+          await rename(tmpWave, wavePath)
+        }
+
+        return {
+          queued: true,
+          dispatchId,
+          waveId: waveId ?? null,
+          dispatchFile: dispatchPath,
+          targetScope: canonicalScope,
+          specialistRole: args.specialistRole,
+        }
       },
     ),
   ]

@@ -3,12 +3,14 @@
 import { createHash } from 'node:crypto'
 import {
   ABP_PROTOCOL_VERSION,
+  BridgeAgentProfileResponseSchema,
   BridgeCatalogResponseSchema,
   BridgeErrorResponseSchema,
   BridgeProjectSpacesResponseSchema,
   ClaimProjectResponseSchema,
   GetEventsResponseSchema,
   HeartbeatResponseSchema,
+  ListAnnotationsResponseSchema,
   ListProjectsResponseSchema,
   PostEventResponseSchema,
   ProjectEventSchema,
@@ -17,16 +19,21 @@ import {
   PublishDeliverablesResponseSchema,
   ReleaseProjectResponseSchema,
   ReportProjectUsageResponseSchema,
+  ResolveAnnotationsResponseSchema,
   SandboxManifestResponseSchema,
   UnlockUploadResponseSchema,
+  UpdateAnnotationResponseSchema,
   UpdateStudioStatusResponseSchema,
   UploadSandboxFileResponseSchema,
+  type BridgeAgentProfileResponse,
   type BridgeCatalogResponse,
   type BridgePromoteSpaceFileRequest,
   type BridgeProjectSpacesResponse,
   type ClaimProjectResponse,
   type GetEventsResponse,
   type HeartbeatResponse,
+  type ListAnnotationsQuery,
+  type ListAnnotationsResponse,
   type ListProjectsQuery,
   type ListProjectsResponse,
   type PostAgentEventInput,
@@ -40,9 +47,13 @@ import {
   type ReleaseProjectResponse,
   type ReportProjectUsageRequest,
   type ReportProjectUsageResponse,
+  type ResolveAnnotationsRequest,
+  type ResolveAnnotationsResponse,
   type SandboxArea,
   type SandboxManifestResponse,
   type UnlockUploadResponse,
+  type UpdateAnnotationRequest,
+  type UpdateAnnotationResponse,
   type UpdateStudioStatusRequest,
   type UpdateStudioStatusResponse,
   type UploadSandboxFileResponse,
@@ -174,6 +185,62 @@ export class AgentBridgeClient {
 
   async getCatalog(): Promise<BridgeCatalogResponse> {
     return this.requestJson('GET', '/api/bridge/v1/catalog', BridgeCatalogResponseSchema)
+  }
+
+  async getAgentProfile(): Promise<BridgeAgentProfileResponse | null> {
+    try {
+      return await this.requestJson(
+        'GET',
+        '/api/bridge/v1/agent-profile',
+        BridgeAgentProfileResponseSchema,
+      )
+    } catch (err) {
+      if (err instanceof BridgeHttpError && err.status === 404) {
+        return null
+      }
+      throw err
+    }
+  }
+
+  async listAnnotations(
+    projectId: string,
+    query: Partial<ListAnnotationsQuery> = {},
+  ): Promise<ListAnnotationsResponse> {
+    const params = new URLSearchParams()
+    if (query.targetId) params.set('targetId', query.targetId)
+    if (query.status) params.set('status', query.status)
+    if (query.batchId) params.set('batchId', query.batchId)
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/annotations${qs ? `?${qs}` : ''}`,
+      ListAnnotationsResponseSchema,
+    )
+  }
+
+  async updateAnnotation(
+    projectId: string,
+    annotationId: string,
+    input: UpdateAnnotationRequest,
+  ): Promise<UpdateAnnotationResponse> {
+    return this.requestJson(
+      'PATCH',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/annotations/${encodeURIComponent(annotationId)}`,
+      UpdateAnnotationResponseSchema,
+      input,
+    )
+  }
+
+  async resolveAnnotations(
+    projectId: string,
+    input: ResolveAnnotationsRequest,
+  ): Promise<ResolveAnnotationsResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/annotations/resolve`,
+      ResolveAnnotationsResponseSchema,
+      input,
+    )
   }
 
   async listProjects(query: Partial<ListProjectsQuery> = {}): Promise<ListProjectsResponse> {

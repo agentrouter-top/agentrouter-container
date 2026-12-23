@@ -1,11 +1,16 @@
-// Pluggable Document Canvas Viewers (Option A — Mature Self-Hosted Open-Source Components):
-//   1. Tiptap Rich Document Canvas (.md / .markdown / .txt) with collapsible TOC, floating
-//      selection-to-chat quote popover, version diff view, real Word (.docx) export & Print/PDF.
-//   2. Native .docx Preview powered by self-hosted `docx-preview` + `jszip`.
-//   3. Native .pdf Preview powered by self-hosted `pdfjs-dist` with high-DPI canvas + selectable TextLayer.
-// All vendor bundles are lazy-loaded dynamically on first use — zero initial page-load overhead & zero CDN.
+// Pluggable Document Canvas Viewers (Self-Hosted Open-Source Components):
+//   1. Tiptap Rich Document Canvas (.md / .markdown / .txt) with GFM Markdown round-trip,
+//      TenderPageBreak + cover/control/TOC DOM preservation, working-draft save,
+//      1-click domain-agnostic preset marker bar, multi-mark persistent inline decorations,
+//      version diff view, Word (.docx) export & clean A4 Print/PDF.
+//   2. Read-only native .docx Preview (`docx-preview` + `jszip`) with section marker pins & focusAnchor.
+//   3. Read-only native .pdf Preview (`pdfjs-dist`) with page marker pins & focusAnchor.
 
-import { getFileExtension } from '../workspace-canvas.js'
+import {
+  DEFAULT_ANNOTATION_PRESETS,
+  getFileExtension,
+  isSharedSpaceScope,
+} from '../workspace-canvas.js'
 
 let tiptapBundlePromise = null
 let docxBundlePromise = null
@@ -36,6 +41,463 @@ function loadPdfJsBundle() {
   }
   return pdfjsBundlePromise
 }
+
+// =========================================================================
+// PURE HELPERS (Exported for unit testing in Node/Vitest without a DOM)
+// =========================================================================
+
+function getElementChildren(node) {
+  if (!node || !node.childNodes) return []
+  return Array.from(node.childNodes).filter((c) => c && c.nodeType === 1)
+}
+
+function isTiptapHeadingRow(tr) {
+  if (!tr || !tr.parentNode) return false
+  const parent = tr.parentNode
+  if (parent.nodeName === 'THEAD') return true
+  const cells = getElementChildren(tr)
+  if (cells.length === 0 || !cells.every((c) => c.nodeName === 'TH')) return false
+  if (parent.nodeName === 'TABLE') {
+    const firstRow = getElementChildren(parent).find((c) => c.nodeName === 'TR')
+    return firstRow === tr
+  }
+  if (parent.nodeName === 'TBODY') {
+    const table = parent.parentNode
+    const nonColSibs = getElementChildren(table).filter(
+      (c) =>
+        c.nodeName !== 'COLGROUP' &&
+        c.nodeName !== 'CAPTION' &&
+        !(c.nodeName === 'THEAD' && !String(c.textContent || '').trim()),
+    )
+    if (nonColSibs[0] !== parent) return false
+    const firstTr = getElementChildren(parent).find((c) => c.nodeName === 'TR')
+    return firstTr === tr
+  }
+  return false
+}
+
+function formatGfmTableCell(content, node) {
+  const rowCells = getElementChildren(node.parentNode)
+  const idx = rowCells.indexOf(node)
+  const cleaned = String(content || '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .replace(/\|/g, '\\|')
+  return `${idx === 0 ? '| ' : ' '}${cleaned} |`
+}
+
+export function createGfmTurndownService(TurndownService, gfm) {
+  const service = new TurndownService({
+    headingStyle: 'atx',
+    hr: '---',
+    bulletListMarker: '-',
+    codeBlockStyle: 'fenced',
+    emDelimiter: '*',
+    strongDelimiter: '**',
+  })
+  if (typeof gfm === 'function') {
+    service.use(gfm)
+  }
+
+  service.addRule('tenderPageBreak', {
+    filter(node) {
+      if (node.nodeName !== 'HR') return false
+      const cls = node.getAttribute?.('class') || ''
+      return (
+        node.getAttribute?.('data-pagebreak') === 'true' ||
+        /(?:^|\s)page-break(?:\s|$)/.test(cls)
+      )
+    },
+    replacement() {
+      return '\n\n<!-- pagebreak -->\n\n'
+    },
+  })
+
+  service.addRule('tenderCoverBlock', {
+    filter(node) {
+      if (node.nodeName !== 'DIV') return false
+      const kind = node.getAttribute?.('data-tender-block') || ''
+      const cls = node.getAttribute?.('class') || ''
+      return kind === 'cover' || /(?:^|\s)tender-cover-block(?:\s|$)/.test(cls)
+    },
+    replacement(content) {
+      const trimmed = String(content || '').trim()
+      return trimmed ? `\n\n<!-- cover:start -->\n${trimmed}\n<!-- cover:end -->\n\n` : ''
+    },
+  })
+
+  service.addRule('tenderStructureBlock', {
+    filter(node) {
+      if (node.nodeName !== 'DIV') return false
+      const kind = node.getAttribute?.('data-tender-block') || ''
+      const cls = node.getAttribute?.('class') || ''
+      return (
+        kind === 'control' ||
+        kind === 'toc' ||
+        /(?:^|\s)tender-(?:control|toc)-block(?:\s|$)/.test(cls)
+      )
+    },
+    replacement(content) {
+      const trimmed = String(content || '').trim()
+      return trimmed ? `\n\n${trimmed}\n\n` : ''
+    },
+  })
+
+  service.addRule('tableColgroup', {
+    filter: ['colgroup', 'col'],
+    replacement() {
+      return ''
+    },
+  })
+
+  service.addRule('tiptapTableCell', {
+    filter: ['th', 'td'],
+    replacement(content, node) {
+      return formatGfmTableCell(content, node)
+    },
+  })
+
+  service.addRule('tiptapTableRow', {
+    filter: 'tr',
+    replacement(content, node) {
+      let borderCells = ''
+      const alignMap = { left: ':---', right: '---:', center: ':---:' }
+      if (isTiptapHeadingRow(node)) {
+        const cells = getElementChildren(node)
+        for (let i = 0; i < cells.length; i += 1) {
+          const cell = cells[i]
+          const alignAttr = (cell.getAttribute?.('align') || '').toLowerCase()
+          const styleAttr = cell.getAttribute?.('style') || ''
+          const styleMatch = styleAttr.match(/text-align:\s*(left|center|right)/i)
+          const align = alignAttr || (styleMatch ? styleMatch[1].toLowerCase() : '')
+          const border = alignMap[align] || '---'
+          borderCells += formatGfmTableCell(border, cell)
+        }
+      }
+      return `\n${content}${borderCells ? `\n${borderCells}` : ''}`
+    },
+  })
+
+  service.addRule('tiptapTable', {
+    filter(node) {
+      if (node.nodeName !== 'TABLE') return false
+      const rows = node.querySelectorAll
+        ? Array.from(node.querySelectorAll('tr'))
+        : Array.from(node.rows || [])
+      return rows.length > 0 && isTiptapHeadingRow(rows[0])
+    },
+    replacement(content) {
+      const cleaned = String(content || '').replace(/\n\n+/g, '\n').trim()
+      return cleaned ? `\n\n${cleaned}\n\n` : ''
+    },
+  })
+
+  service.addRule('tiptapListItem', {
+    filter: 'li',
+    replacement(content, node, options) {
+      const cleaned = String(content || '')
+        .replace(/^\n+/, '')
+        .replace(/\n+$/, '')
+        .replace(/\n/gm, '\n  ')
+        .replace(/^(\[[ xX]\])\s+/, '$1 ')
+      const parent = node.parentNode
+      let prefix = `${options.bulletListMarker} `
+      if (parent && parent.nodeName === 'OL') {
+        const start = parent.getAttribute?.('start')
+        const items = getElementChildren(parent).filter((c) => c.nodeName === 'LI')
+        const idx = items.indexOf(node)
+        prefix = `${start ? Number(start) + idx : idx + 1}. `
+      }
+      const nextEl = node.nextSibling
+      return prefix + cleaned + (nextEl && !/\n$/.test(cleaned) ? '\n' : '')
+    },
+  })
+
+  return service
+}
+
+export function serializeEditorHtmlToGfm(html, deps = {}) {
+  if (deps.TurndownService) {
+    const service = createGfmTurndownService(deps.TurndownService, deps.gfm)
+    const md = service
+      .turndown(String(html || ''))
+      .replace(/\\\[((?:待替换|待确认)[：:][^\]\\\n]{1,120})\\\]/g, '[$1]')
+    return md.replace(/\n{3,}/g, '\n\n').trim() + (md.trim() ? '\n' : '')
+  }
+  if (typeof deps.htmlToGfmMarkdown === 'function') {
+    return deps.htmlToGfmMarkdown(html)
+  }
+  throw new Error('TurndownService or htmlToGfmMarkdown is required to serialize GFM Markdown')
+}
+
+function wrapTenderSectionInHtml(html, headingPattern, blockKind, className) {
+  const headingRegex = new RegExp(
+    `(<h1[^>]*>\\s*${headingPattern}\\s*<\\/h1>)`,
+    'i',
+  )
+  const match = headingRegex.exec(html)
+  if (!match || match.index === undefined) return html
+  const startIdx = match.index
+  const afterHeading = startIdx + match[0].length
+
+  const rest = html.slice(afterHeading)
+  const stopMatch = /(<hr\b[^>]*data-pagebreak="true"[^>]*\/?>|<h1\b)/i.exec(rest)
+  const endIdx = stopMatch && stopMatch.index !== undefined
+    ? afterHeading + stopMatch.index
+    : html.length
+
+  const sectionHtml = html.slice(startIdx, endIdx).trim()
+  if (!sectionHtml) return html
+  const wrapped = `<div class="${className}" data-tender-block="${blockKind}">${sectionHtml}</div>`
+  return `${html.slice(0, startIdx)}${wrapped}${html.slice(endIdx)}`
+}
+
+export function prepareMarkdownForEditorHtml(rawText, marked, { isPlainText = false } = {}) {
+  const text = String(rawText || '')
+  if (isPlainText) {
+    return text
+      .split(/\r?\n\r?\n+/)
+      .map(
+        (para) =>
+          `<p>${para
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/\r?\n/g, '<br />')}</p>`,
+      )
+      .join('')
+  }
+
+  const coverBlocks = []
+  let prepared = text.replace(
+    /<!--\s*cover:start\s*-->([\s\S]*?)<!--\s*cover:end\s*-->/gi,
+    (_m, inner) => {
+      const idx = coverBlocks.length
+      const innerHtml = marked.parse(String(inner || '').trim(), { gfm: true, breaks: false })
+      coverBlocks.push(
+        `<div class="tender-cover-block" data-tender-block="cover">${innerHtml}</div>`,
+      )
+      return `\n\n<p>@@AR_COVER_BLOCK_${idx}@@</p>\n\n`
+    },
+  )
+
+  prepared = prepared.replace(
+    /(?:<!--\s*pagebreak\s*-->|^[ \t]*---pagebreak---[ \t]*$)/gim,
+    '\n\n<hr class="page-break" data-pagebreak="true" />\n\n',
+  )
+
+  let html = marked.parse(prepared, { gfm: true, breaks: false })
+  html = html.replace(
+    /<p>\s*(<hr\b[^>]*data-pagebreak="true"[^>]*\/?>)\s*<\/p>/gi,
+    '$1',
+  )
+
+  for (let i = 0; i < coverBlocks.length; i += 1) {
+    const tokenRe = new RegExp(`<p>\\s*@@AR_COVER_BLOCK_${i}@@\\s*<\\/p>`, 'g')
+    html = html.replace(tokenRe, coverBlocks[i])
+  }
+
+  html = wrapTenderSectionInHtml(
+    html,
+    '文档控制与修订记录[^<]*',
+    'control',
+    'tender-control-block',
+  )
+  html = wrapTenderSectionInHtml(html, '目录', 'toc', 'tender-toc-block')
+
+  return html
+}
+
+const BLOCK_BOUNDARY_NODES = new Set([
+  'paragraph',
+  'heading',
+  'tableCell',
+  'tableHeader',
+  'listItem',
+  'blockquote',
+  'codeBlock',
+])
+
+export function extractLinearDocIndex(doc) {
+  const entries = []
+  let currentHeading = ''
+
+  function walk(node, pos) {
+    if (!node) return
+    const typeName = node.type?.name || ''
+
+    if (typeName === 'heading') {
+      currentHeading = (node.textContent || '').replace(/\s+/g, ' ').trim()
+    }
+
+    if (node.isText && node.text) {
+      for (let i = 0; i < node.text.length; i += 1) {
+        entries.push({
+          ch: node.text[i],
+          pmPos: pos + i,
+          sectionTitle: currentHeading,
+        })
+      }
+      return
+    }
+
+    if (typeName === 'hardBreak') {
+      entries.push({
+        ch: ' ',
+        pmPos: pos,
+        sectionTitle: currentHeading,
+      })
+      return
+    }
+
+    let childPos = pos + (typeName === 'doc' ? 0 : 1)
+    const count = node.childCount || 0
+    for (let i = 0; i < count; i += 1) {
+      const child = node.child(i)
+      walk(child, childPos)
+      childPos += child.nodeSize
+    }
+
+    if (BLOCK_BOUNDARY_NODES.has(typeName)) {
+      const last = entries[entries.length - 1]
+      if (last && last.pmPos !== -1) {
+        entries.push({
+          ch: ' ',
+          pmPos: -1,
+          sectionTitle: currentHeading,
+        })
+      }
+    }
+  }
+
+  walk(doc, 0)
+
+  const normChars = []
+  const normIndices = []
+  let prevWasSpace = true
+  for (let i = 0; i < entries.length; i += 1) {
+    const ch = entries[i].ch
+    if (/\s/.test(ch)) {
+      if (!prevWasSpace) {
+        normChars.push(' ')
+        normIndices.push(i)
+        prevWasSpace = true
+      }
+    } else {
+      normChars.push(ch)
+      normIndices.push(i)
+      prevWasSpace = false
+    }
+  }
+
+  return {
+    entries,
+    normStr: normChars.join(''),
+    normIndices,
+  }
+}
+
+function normalizeSearchPhrase(val) {
+  return String(val || '').replace(/\s+/g, ' ').trim()
+}
+
+export function findAnnotationRangesInDoc(doc, annotations = []) {
+  if (!doc || !Array.isArray(annotations) || annotations.length === 0) return []
+  const { entries, normStr, normIndices } = extractLinearDocIndex(doc)
+  if (!normStr) return []
+
+  const results = []
+  for (const annotation of annotations) {
+    const locator = annotation?.anchor?.locator || annotation?.locator || null
+    const exactRaw = locator?.exact ? normalizeSearchPhrase(locator.exact) : ''
+    if (!exactRaw) continue
+
+    // Support truncated `…` suffix when selection exceeded popover preview cap
+    const exactCandidates = [exactRaw]
+    if (exactRaw.endsWith('…')) {
+      exactCandidates.push(exactRaw.slice(0, -1).trim())
+    }
+
+    let matchedNormStart = -1
+    let matchedNormEnd = -1
+    let bestScore = -1
+
+    const targetSection = normalizeSearchPhrase(locator?.sectionTitle || '').toLowerCase()
+    const prefixNorm = normalizeSearchPhrase(locator?.prefix || '')
+    const suffixNorm = normalizeSearchPhrase(locator?.suffix || '')
+
+    for (const candidate of exactCandidates) {
+      if (!candidate) continue
+      let searchFrom = 0
+      while (searchFrom <= normStr.length - candidate.length) {
+        const idx = normStr.indexOf(candidate, searchFrom)
+        if (idx === -1) break
+        searchFrom = idx + Math.max(1, candidate.length)
+
+        let score = 1
+        const startEntry = entries[normIndices[idx]]
+        const sec = normalizeSearchPhrase(startEntry?.sectionTitle || '').toLowerCase()
+        if (targetSection && sec) {
+          if (sec === targetSection) score += 120
+          else if (sec.includes(targetSection) || targetSection.includes(sec)) score += 70
+        }
+
+        if (prefixNorm) {
+          const leftCtx = normStr.slice(Math.max(0, idx - prefixNorm.length - 12), idx).trimEnd()
+          if (leftCtx.endsWith(prefixNorm)) score += 80
+          else if (prefixNorm.length >= 4 && leftCtx.includes(prefixNorm.slice(-Math.min(12, prefixNorm.length)))) {
+            score += 35
+          }
+        }
+
+        if (suffixNorm) {
+          const endIdx = idx + candidate.length
+          const rightCtx = normStr.slice(endIdx, endIdx + suffixNorm.length + 12).trimStart()
+          if (rightCtx.startsWith(suffixNorm)) score += 80
+          else if (suffixNorm.length >= 4 && rightCtx.includes(suffixNorm.slice(0, Math.min(12, suffixNorm.length)))) {
+            score += 35
+          }
+        }
+
+        if (score > bestScore) {
+          bestScore = score
+          matchedNormStart = idx
+          matchedNormEnd = idx + candidate.length
+        }
+      }
+      if (matchedNormStart >= 0) break
+    }
+
+    if (matchedNormStart < 0) continue
+
+    let from = -1
+    let to = -1
+    for (let k = matchedNormStart; k < matchedNormEnd; k += 1) {
+      const entry = entries[normIndices[k]]
+      if (entry && entry.pmPos >= 0) {
+        if (from === -1) from = entry.pmPos
+        to = entry.pmPos + 1
+      }
+    }
+
+    if (from >= 0 && to > from) {
+      const startEntry = entries[normIndices[matchedNormStart]]
+      results.push({
+        annotation,
+        from,
+        to,
+        sectionTitle: startEntry?.sectionTitle || locator?.sectionTitle || '',
+      })
+    }
+  }
+
+  return results
+}
+
+// =========================================================================
+// DOM & TOOLBAR UI HELPERS
+// =========================================================================
 
 function makeToolbarBtn({ id, label, iconPath, title, className = 'canvas-tool-btn', active = false }) {
   const btn = document.createElement('button')
@@ -94,7 +556,6 @@ function makeToolbarLink({ id, label, href, iconPath, title, className = 'canvas
   return a
 }
 
-// Strict DOM sanitizer before mounting Markdown HTML into Tiptap
 function sanitizeHtml(rawHtml) {
   const doc = new DOMParser().parseFromString(String(rawHtml || ''), 'text/html')
   const blockedTags = doc.body.querySelectorAll('script, iframe, object, embed, style, link, meta, form')
@@ -107,7 +568,10 @@ function sanitizeHtml(rawHtml) {
       const val = String(attr.value || '').trim().toLowerCase()
       if (name.startsWith('on')) {
         el.removeAttribute(attr.name)
-      } else if ((name === 'href' || name === 'src') && (val.startsWith('javascript:') || val.startsWith('data:text/html'))) {
+      } else if (
+        (name === 'href' || name === 'src') &&
+        (val.startsWith('javascript:') || val.startsWith('data:text/html'))
+      ) {
         el.removeAttribute(attr.name)
       }
     }
@@ -126,7 +590,6 @@ function findNearestHeadingText(startNode, rootEl) {
     return (directHeading.textContent || '').trim()
   }
 
-  // Collect headings in document order and find the last one preceding startNode
   const headings = Array.from(rootEl.querySelectorAll(headingSelector))
   let nearest = ''
   for (const h of headings) {
@@ -143,24 +606,182 @@ function findNearestHeadingText(startNode, rootEl) {
   return nearest
 }
 
-// Shared Floating Selection Popover: `✦ 引用这段让 AI 改`
-function attachSelectionQuotePopover({ viewportEl, getContentRoot, getSectionTitle, onQuote }) {
-  const popover = document.createElement('button')
-  popover.type = 'button'
-  popover.className = 'doc-quote-popover hidden'
-  popover.id = 'doc-quote-popover'
-  popover.innerHTML = '<span class="doc-quote-spark" aria-hidden="true">✦</span><span>引用这段让 AI 改</span>'
+function extractSelectionAffixes(range, rootEl, maxChars = 40) {
+  try {
+    const preRange = document.createRange()
+    preRange.selectNodeContents(rootEl)
+    preRange.setEnd(range.startContainer, range.startOffset)
+    const before = preRange.toString().replace(/\s+/g, ' ')
+    const prefix = before.slice(Math.max(0, before.length - maxChars)).trimStart()
+
+    const postRange = document.createRange()
+    postRange.selectNodeContents(rootEl)
+    postRange.setStart(range.endContainer, range.endOffset)
+    const after = postRange.toString().replace(/\s+/g, ' ')
+    const suffix = after.slice(0, maxChars).trimEnd()
+
+    return { prefix, suffix }
+  } catch {
+    return { prefix: '', suffix: '' }
+  }
+}
+
+const ANNOTATION_STATUS_LABELS = {
+  open: '待处理',
+  triaged: '已受理',
+  in_progress: '修订中',
+  resolved: '已解决',
+  dismissed: '已忽略',
+}
+
+function resolvePresetTone(presetId, presets = DEFAULT_ANNOTATION_PRESETS) {
+  const matched = presets.find((p) => p.id === presetId)
+  return matched?.tone || 'accent'
+}
+
+// =========================================================================
+// REUSABLE FLOATING PRESET MARKER CHIP BAR (`attachAnnotationPopover`)
+// 1-click preset submission (zero forced typing) + optional `+ 备注` + `✦ 引用到对话`
+// =========================================================================
+
+export function attachAnnotationPopover({
+  viewportEl,
+  getContentRoot,
+  getSectionTitle,
+  getPageNumber,
+  locatorKind = 'text_quote',
+  presets = DEFAULT_ANNOTATION_PRESETS,
+  canAnnotate = () => true,
+  onAnnotate,
+  onQuote,
+  onError,
+}) {
+  const resolvedPresets =
+    Array.isArray(presets) && presets.length > 0 ? presets : DEFAULT_ANNOTATION_PRESETS
+
+  const popover = document.createElement('div')
+  popover.className = 'annotation-chip-bar hidden'
+  popover.id = 'annotation-chip-bar'
+  popover.setAttribute('role', 'toolbar')
+  popover.setAttribute('aria-label', '划词批注与引用工具栏')
+
+  const chipsRow = document.createElement('div')
+  chipsRow.className = 'annotation-chips-row'
+
+  const chipButtons = []
+  for (const preset of resolvedPresets) {
+    const chip = document.createElement('button')
+    chip.type = 'button'
+    chip.className = `annotation-preset-chip tone-${preset.tone || 'accent'}`
+    chip.dataset.presetId = preset.id
+    chip.title = preset.description || `1 键标记：${preset.label}`
+    const dot = document.createElement('span')
+    dot.className = 'annotation-chip-dot'
+    dot.setAttribute('aria-hidden', 'true')
+    const lbl = document.createElement('span')
+    lbl.textContent = preset.label
+    chip.append(dot, lbl)
+    chipButtons.push({ chip, preset })
+    chipsRow.appendChild(chip)
+  }
+
+  const noteToggleBtn = document.createElement('button')
+  noteToggleBtn.type = 'button'
+  noteToggleBtn.className = 'annotation-note-toggle'
+  noteToggleBtn.textContent = '+ 备注'
+  noteToggleBtn.title = '附带可选文字说明'
+
+  const quoteBtn = document.createElement('button')
+  quoteBtn.type = 'button'
+  quoteBtn.className = 'annotation-quote-fallback'
+  quoteBtn.innerHTML = '<span class="doc-quote-spark" aria-hidden="true">✦</span><span>引用到对话</span>'
+  quoteBtn.title = '将选区引用到左侧对话输入框'
+
+  chipsRow.append(noteToggleBtn, quoteBtn)
+
+  const noteRow = document.createElement('div')
+  noteRow.className = 'annotation-note-row hidden'
+  const noteInput = document.createElement('input')
+  noteInput.type = 'text'
+  noteInput.className = 'annotation-note-input'
+  noteInput.maxLength = 600
+  noteInput.placeholder = '输入可选备注后，点击上方标签立即提交…'
+  noteRow.appendChild(noteInput)
+
+  popover.append(chipsRow, noteRow)
   viewportEl.appendChild(popover)
 
   let pendingSelection = null
   let timer = null
+  let noteExpanded = false
+  let submitting = false
+  let interactingInside = false
+
+  function resetNoteRow() {
+    noteExpanded = false
+    noteInput.value = ''
+    noteRow.classList.add('hidden')
+    noteToggleBtn.classList.remove('is-active')
+  }
 
   function hidePopover() {
     pendingSelection = null
+    interactingInside = false
     popover.classList.add('hidden')
+    resetNoteRow()
+  }
+
+  function positionPopover(range, rect, vpRect) {
+    const wasHidden = popover.classList.contains('hidden')
+    popover.classList.remove('hidden')
+    const popWidth = popover.offsetWidth || 360
+    const popHeight = popover.offsetHeight || 44
+    const GAP = 12
+    const EDGE = 8
+
+    const lineRects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1)
+    const firstLine = lineRects.find((r) => r.bottom >= vpRect.top + EDGE) || lineRects[0] || rect
+    const lastLine = lineRects.length ? lineRects[lineRects.length - 1] : rect
+
+    const toRelX = (clientX) => clientX - vpRect.left + viewportEl.scrollLeft
+    const toRelY = (clientY) => clientY - vpRect.top + viewportEl.scrollTop
+    const visibleTop = viewportEl.scrollTop + EDGE
+    const visibleBottom = viewportEl.scrollTop + viewportEl.clientHeight - EDGE
+
+    const topCandidate = toRelY(firstLine.top) - popHeight - GAP
+    const bottomCandidate = toRelY(lastLine.bottom) + GAP
+    let placement = 'top'
+    let top = topCandidate
+    if (topCandidate < visibleTop) {
+      if (bottomCandidate + popHeight <= visibleBottom) {
+        placement = 'bottom'
+        top = bottomCandidate
+      } else {
+        placement = 'top'
+        top = visibleTop
+      }
+    }
+
+    const anchorLine = placement === 'top' ? firstLine : lastLine
+    const anchorX = toRelX(anchorLine.left + anchorLine.width / 2)
+    const minLeft = viewportEl.scrollLeft + 12
+    const maxLeft = Math.max(minLeft, viewportEl.scrollLeft + viewportEl.clientWidth - popWidth - 12)
+    const left = Math.max(minLeft, Math.min(maxLeft, anchorX - popWidth / 2))
+    const caretX = Math.max(18, Math.min(popWidth - 18, anchorX - left))
+
+    if (popover.dataset.placement !== placement && !wasHidden) {
+      popover.style.animation = 'none'
+      void popover.offsetWidth
+      popover.style.animation = ''
+    }
+    popover.dataset.placement = placement
+    popover.style.setProperty('--caret-x', `${Math.round(caretX)}px`)
+    popover.style.left = `${Math.round(left)}px`
+    popover.style.top = `${Math.round(top)}px`
   }
 
   function updatePopover() {
+    if (interactingInside || submitting) return
     const rootEl = typeof getContentRoot === 'function' ? getContentRoot() : null
     if (!rootEl || !rootEl.isConnected) {
       hidePopover()
@@ -168,6 +789,8 @@ function attachSelectionQuotePopover({ viewportEl, getContentRoot, getSectionTit
     }
     const sel = window.getSelection()
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      // Keep popover open while user is typing optional comment inside noteInput
+      if (document.activeElement === noteInput && pendingSelection) return
       hidePopover()
       return
     }
@@ -192,72 +815,36 @@ function attachSelectionQuotePopover({ viewportEl, getContentRoot, getSectionTit
     }
 
     const vpRect = viewportEl.getBoundingClientRect()
-    // Selection scrolled fully out of the visible viewport: hide (re-shown on scroll back)
     if (rect.bottom < vpRect.top || rect.top > vpRect.bottom) {
       popover.classList.add('hidden')
       return
     }
+
     const sectionTitle =
       typeof getSectionTitle === 'function'
         ? getSectionTitle(range.startContainer, rootEl)
         : findNearestHeadingText(range.startContainer, rootEl)
+    const pageNum =
+      typeof getPageNumber === 'function' ? getPageNumber(range.startContainer, rootEl) : null
+    const { prefix, suffix } = extractSelectionAffixes(range, rootEl)
 
     pendingSelection = {
       selectedText: rawText.length > 600 ? `${rawText.slice(0, 600)}…` : rawText,
+      exact: rawText.length > 1800 ? rawText.slice(0, 1800) : rawText,
+      prefix,
+      suffix,
       sectionTitle: sectionTitle || '',
+      page: pageNum || undefined,
+      kind: pageNum ? 'page_region' : locatorKind,
     }
 
-    const wasHidden = popover.classList.contains('hidden')
-    popover.classList.remove('hidden')
-    const popWidth = popover.offsetWidth || 176
-    const popHeight = popover.offsetHeight || 38
-    const GAP = 12
-    const EDGE = 8
-
-    // Anchor to the first visible line (top placement) or last line (bottom placement) so the
-    // pill hugs where the selection starts/ends instead of the full multi-line bounding box.
-    const lineRects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1)
-    const firstLine = lineRects.find((r) => r.bottom >= vpRect.top + EDGE) || lineRects[0] || rect
-    const lastLine = lineRects.length ? lineRects[lineRects.length - 1] : rect
-
-    const toRelX = (clientX) => clientX - vpRect.left + viewportEl.scrollLeft
-    const toRelY = (clientY) => clientY - vpRect.top + viewportEl.scrollTop
-    const visibleTop = viewportEl.scrollTop + EDGE
-    const visibleBottom = viewportEl.scrollTop + viewportEl.clientHeight - EDGE
-
-    // Prefer sitting cleanly ABOVE the selection; fall back below only when there is no room.
-    const topCandidate = toRelY(firstLine.top) - popHeight - GAP
-    const bottomCandidate = toRelY(lastLine.bottom) + GAP
-    let placement = 'top'
-    let top = topCandidate
-    if (topCandidate < visibleTop) {
-      if (bottomCandidate + popHeight <= visibleBottom) {
-        placement = 'bottom'
-        top = bottomCandidate
-      } else {
-        // Selection fills the whole viewport: pin just inside the top edge
-        placement = 'top'
-        top = visibleTop
-      }
+    const annotateAllowed = Boolean(canAnnotate())
+    for (const { chip } of chipButtons) {
+      chip.classList.toggle('is-disabled', !annotateAllowed)
     }
+    noteToggleBtn.classList.toggle('hidden', !annotateAllowed)
 
-    const anchorLine = placement === 'top' ? firstLine : lastLine
-    const anchorX = toRelX(anchorLine.left + anchorLine.width / 2)
-    const minLeft = viewportEl.scrollLeft + 12
-    const maxLeft = Math.max(minLeft, viewportEl.scrollLeft + viewportEl.clientWidth - popWidth - 12)
-    const left = Math.max(minLeft, Math.min(maxLeft, anchorX - popWidth / 2))
-    const caretX = Math.max(18, Math.min(popWidth - 18, anchorX - left))
-
-    if (popover.dataset.placement !== placement && !wasHidden) {
-      // Replay entrance motion in the new direction
-      popover.style.animation = 'none'
-      void popover.offsetWidth
-      popover.style.animation = ''
-    }
-    popover.dataset.placement = placement
-    popover.style.setProperty('--caret-x', `${Math.round(caretX)}px`)
-    popover.style.left = `${Math.round(left)}px`
-    popover.style.top = `${Math.round(top)}px`
+    positionPopover(range, rect, vpRect)
   }
 
   function scheduleUpdate() {
@@ -266,15 +853,89 @@ function attachSelectionQuotePopover({ viewportEl, getContentRoot, getSectionTit
   }
 
   popover.addEventListener('mousedown', (e) => {
-    // Keep text selection alive until click triggers
-    e.preventDefault()
+    // Allow clicking into noteInput cleanly while keeping selection preserved for buttons
+    if (e.target !== noteInput) {
+      e.preventDefault()
+    } else {
+      interactingInside = true
+    }
   })
 
-  popover.addEventListener('click', (e) => {
+  noteInput.addEventListener('focus', () => {
+    interactingInside = true
+  })
+
+  noteInput.addEventListener('blur', () => {
+    setTimeout(() => {
+      interactingInside = false
+    }, 120)
+  })
+
+  noteToggleBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    noteExpanded = !noteExpanded
+    noteRow.classList.toggle('hidden', !noteExpanded)
+    noteToggleBtn.classList.toggle('is-active', noteExpanded)
+    if (noteExpanded) {
+      interactingInside = true
+      noteInput.focus()
+    }
+  })
+
+  for (const { chip, preset } of chipButtons) {
+    chip.addEventListener('click', async (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (!pendingSelection || submitting) return
+      if (!canAnnotate()) {
+        onError?.('当前暂未进入项目上下文，请点击「引用到对话」发送给顾问')
+        return
+      }
+      const comment = noteInput.value.trim() || null
+      if (preset.requiresComment && !comment) {
+        if (!noteExpanded) {
+          noteExpanded = true
+          noteRow.classList.remove('hidden')
+          noteToggleBtn.classList.add('is-active')
+        }
+        noteInput.focus()
+        onError?.(`「${preset.label}」需要补充简短说明后再提交`)
+        return
+      }
+
+      submitting = true
+      chip.classList.add('is-submitting')
+      const snapshot = { ...pendingSelection }
+      try {
+        await onAnnotate?.({
+          preset,
+          comment,
+          selection: snapshot,
+        })
+        try {
+          window.getSelection()?.removeAllRanges()
+        } catch {
+          // ignore
+        }
+        hidePopover()
+      } catch (err) {
+        onError?.(err?.message || '批注提交失败，请重试')
+      } finally {
+        submitting = false
+        chip.classList.remove('is-submitting')
+      }
+    })
+  }
+
+  quoteBtn.addEventListener('click', (e) => {
     e.preventDefault()
     e.stopPropagation()
     if (!pendingSelection) return
-    const payload = { ...pendingSelection }
+    const payload = {
+      selectedText: pendingSelection.selectedText,
+      sectionTitle: pendingSelection.sectionTitle,
+    }
     try {
       window.getSelection()?.removeAllRanges()
     } catch {
@@ -288,7 +949,6 @@ function attachSelectionQuotePopover({ viewportEl, getContentRoot, getSectionTit
   const onDocKeyUp = () => scheduleUpdate()
   const onSelectionChange = () => scheduleUpdate()
   const onViewportScroll = () => {
-    // Re-evaluate whenever a live selection exists (it may scroll into / out of view)
     const liveSel = window.getSelection()
     if ((liveSel && !liveSel.isCollapsed) || !popover.classList.contains('hidden')) {
       scheduleUpdate()
@@ -313,6 +973,123 @@ function attachSelectionQuotePopover({ viewportEl, getContentRoot, getSectionTit
   }
 }
 
+// Compact Status Card for clicking inline marker pins/badges
+function createAnnotationStatusCard(viewportEl, { presets, onJumpTimeline, onDismiss }) {
+  const card = document.createElement('div')
+  card.className = 'annotation-focus-card hidden'
+  card.setAttribute('role', 'dialog')
+  card.setAttribute('aria-label', '批注详情')
+  viewportEl.appendChild(card)
+
+  let activeAnnotation = null
+
+  function hide() {
+    activeAnnotation = null
+    card.classList.add('hidden')
+  }
+
+  function show(annotation, anchorEl) {
+    if (!annotation) return
+    activeAnnotation = annotation
+    const tone = resolvePresetTone(annotation.presetId, presets)
+    const statusLabel = ANNOTATION_STATUS_LABELS[annotation.status] || annotation.status || '待处理'
+
+    card.replaceChildren()
+
+    const head = document.createElement('div')
+    head.className = 'annotation-focus-card-head'
+    const presetBadge = document.createElement('span')
+    presetBadge.className = `annotation-status-chip tone-${tone}`
+    presetBadge.textContent = annotation.presetLabel || annotation.presetId
+    const statusPill = document.createElement('span')
+    statusPill.className = `annotation-lifecycle-pill status-${annotation.status || 'open'}`
+    statusPill.textContent = statusLabel
+    const closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.className = 'annotation-focus-card-close'
+    closeBtn.setAttribute('aria-label', '关闭批注详情')
+    closeBtn.textContent = '×'
+    closeBtn.addEventListener('click', hide)
+    head.append(presetBadge, statusPill, closeBtn)
+    card.appendChild(head)
+
+    if (annotation.comment) {
+      const commentEl = document.createElement('div')
+      commentEl.className = 'annotation-focus-card-note'
+      commentEl.textContent = annotation.comment
+      card.appendChild(commentEl)
+    }
+
+    if (annotation.resolutionNote) {
+      const resEl = document.createElement('div')
+      resEl.className = 'annotation-focus-card-resolution'
+      resEl.textContent = `处理说明：${annotation.resolutionNote}`
+      card.appendChild(resEl)
+    }
+
+    const actions = document.createElement('div')
+    actions.className = 'annotation-focus-card-actions'
+
+    const jumpBtn = document.createElement('button')
+    jumpBtn.type = 'button'
+    jumpBtn.className = 'annotation-focus-jump-btn'
+    jumpBtn.textContent = '定位到时间线 ↗'
+    jumpBtn.addEventListener('click', () => {
+      onJumpTimeline?.(annotation)
+      hide()
+    })
+    actions.appendChild(jumpBtn)
+
+    if (annotation.status === 'open' && typeof onDismiss === 'function') {
+      const dismissBtn = document.createElement('button')
+      dismissBtn.type = 'button'
+      dismissBtn.className = 'annotation-focus-dismiss-btn'
+      dismissBtn.textContent = '撤回'
+      dismissBtn.addEventListener('click', async () => {
+        dismissBtn.disabled = true
+        try {
+          await onDismiss(annotation)
+          hide()
+        } finally {
+          dismissBtn.disabled = false
+        }
+      })
+      actions.appendChild(dismissBtn)
+    }
+
+    card.appendChild(actions)
+    card.classList.remove('hidden')
+
+    if (anchorEl && viewportEl) {
+      const vpRect = viewportEl.getBoundingClientRect()
+      const aRect = anchorEl.getBoundingClientRect()
+      const cardW = card.offsetWidth || 260
+      const top = Math.max(
+        viewportEl.scrollTop + 10,
+        aRect.bottom - vpRect.top + viewportEl.scrollTop + 8,
+      )
+      const left = Math.max(
+        viewportEl.scrollLeft + 12,
+        Math.min(
+          viewportEl.scrollLeft + viewportEl.clientWidth - cardW - 12,
+          aRect.left - vpRect.left + viewportEl.scrollLeft - cardW / 2,
+        ),
+      )
+      card.style.top = `${Math.round(top)}px`
+      card.style.left = `${Math.round(left)}px`
+    }
+  }
+
+  return {
+    show,
+    hide,
+    getActiveId: () => activeAnnotation?.id || null,
+    destroy() {
+      card.remove()
+    },
+  }
+}
+
 function triggerCleanDocumentPrint({ title, versionLabel, contentEl }) {
   const printRoot = document.getElementById('print-canvas-root')
   if (!printRoot || !contentEl) {
@@ -333,8 +1110,19 @@ function triggerCleanDocumentPrint({ title, versionLabel, contentEl }) {
   header.append(h1, meta)
 
   const bodyClone = contentEl.cloneNode(true)
-  bodyClone.querySelectorAll('.doc-quote-popover').forEach((n) => n.remove())
-  printRoot.append(header, bodyClone)
+  bodyClone
+    .querySelectorAll(
+      '.doc-quote-popover, .annotation-chip-bar, .annotation-inline-pin, .annotation-focus-card, .readonly-marker-strip',
+    )
+    .forEach((n) => n.remove())
+
+  const hasCoverBlock = Boolean(bodyClone.querySelector('.tender-cover-block'))
+  if (hasCoverBlock) {
+    // Formal tender cover already serves as Page 1; keep print header hidden or compact after cover
+    printRoot.append(bodyClone)
+  } else {
+    printRoot.append(header, bodyClone)
+  }
 
   document.body.classList.add('is-printing-canvas')
   const cleanup = () => {
@@ -351,6 +1139,16 @@ function triggerCleanDocumentPrint({ title, versionLabel, contentEl }) {
 
 function countChars(text) {
   return String(text || '').replace(/\s+/g, '').length
+}
+
+function pulseElementFocus(el, durationMs = 2000) {
+  if (!el || !el.isConnected) return
+  el.classList.remove('is-anchor-focus')
+  void el.offsetWidth
+  el.classList.add('is-anchor-focus')
+  setTimeout(() => {
+    el.classList.remove('is-anchor-focus')
+  }, durationMs)
 }
 
 // =========================================================================
@@ -381,7 +1179,15 @@ function buildInlineWordDiffFragment(oldStr, newStr, diffWordsFn) {
   return { delFrag, addFrag }
 }
 
-function renderVersionDiffSurface({ olderText, newerText, olderLabel, newerLabel, diffLines, diffWords, onExitDiff }) {
+function renderVersionDiffSurface({
+  olderText,
+  newerText,
+  olderLabel,
+  newerLabel,
+  diffLines,
+  diffWords,
+  onExitDiff,
+}) {
   const changes = diffLines(olderText, newerText)
   let addedLines = 0
   let removedLines = 0
@@ -430,7 +1236,6 @@ function renderVersionDiffSurface({ olderText, newerText, olderLabel, newerLabel
     const part = changes[i]
     const next = changes[i + 1]
 
-    // Pair adjacent removed + added blocks to highlight inline word-level modifications
     if (part.removed && next && next.added) {
       const oldLines = part.value.replace(/\n$/, '').split('\n')
       const newLines = next.value.replace(/\n$/, '').split('\n')
@@ -523,7 +1328,7 @@ const tiptapMarkdownViewer = {
     )
   },
   async mount(container, ctx) {
-    const [bundle, rawText] = await Promise.all([
+    const [bundle, loadedRawText] = await Promise.all([
       loadTiptapBundle(),
       ctx.fetchFileText(ctx.file.id),
     ])
@@ -531,6 +1336,8 @@ const tiptapMarkdownViewer = {
     const {
       Editor,
       Extension,
+      Node: TiptapNode,
+      mergeAttributes,
       Plugin,
       PluginKey,
       Decoration,
@@ -544,14 +1351,18 @@ const tiptapMarkdownViewer = {
       diffLines,
       diffWords,
     } = bundle
+
+    let rawText = loadedRawText
+    let currentFileSha256 = ctx.file.sha256 || ''
     const isPlainText = getFileExtension(ctx.file.filename) === '.txt' && !/^#\s+/m.test(rawText)
-    const parsedHtml = isPlainText
-      ? rawText
-          .split(/\r?\n\r?\n+/)
-          .map((para) => `<p>${para.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r?\n/g, '<br />')}</p>`)
-          .join('')
-      : marked.parse(rawText, { gfm: true, breaks: false })
-    const safeHtml = sanitizeHtml(parsedHtml)
+    const preparedHtml = prepareMarkdownForEditorHtml(rawText, marked, { isPlainText })
+    const safeHtml = sanitizeHtml(preparedHtml)
+
+    const presets =
+      Array.isArray(ctx.annotationPresets) && ctx.annotationPresets.length > 0
+        ? ctx.annotationPresets
+        : DEFAULT_ANNOTATION_PRESETS
+    let currentAnnotations = Array.isArray(ctx.annotations) ? [...ctx.annotations] : []
 
     const PLACEHOLDER_REGEX = /\[(?:待替换|待确认)[：:][^\]\n]{1,120}\]/g
     const isRealPlaceholderToken = (token) => {
@@ -562,13 +1373,85 @@ const tiptapMarkdownViewer = {
       isRealPlaceholderToken,
     ).length
 
-    // Native ProseMirror decoration plugin: highlights real `[待替换：...]` & `[待确认：...]` tokens
-    // across paragraphs, headings, lists, and table cells (skipping explanatory code spans & `...` legends).
-    const placeholderExtensions = []
+    // Custom Tiptap Nodes preserving formal tender pagination & cover/control/TOC structures
+    const customNodes = []
+    if (TiptapNode && mergeAttributes) {
+      const TenderPageBreak = TiptapNode.create({
+        name: 'tenderPageBreak',
+        priority: 1000,
+        group: 'block',
+        atom: true,
+        selectable: true,
+        parseHTML() {
+          return [
+            { tag: 'hr[data-pagebreak="true"]', priority: 1000 },
+            { tag: 'hr.page-break', priority: 1000 },
+          ]
+        },
+        renderHTML({ HTMLAttributes }) {
+          return [
+            'hr',
+            mergeAttributes(HTMLAttributes, {
+              class: 'page-break',
+              'data-pagebreak': 'true',
+            }),
+          ]
+        },
+      })
+
+      const TenderBlock = TiptapNode.create({
+        name: 'tenderBlock',
+        priority: 1000,
+        group: 'block',
+        content: 'block+',
+        defining: true,
+        addAttributes() {
+          return {
+            blockKind: {
+              default: 'cover',
+              parseHTML: (element) => {
+                const attr = element.getAttribute('data-tender-block')
+                if (attr) return attr
+                if (element.classList.contains('tender-control-block')) return 'control'
+                if (element.classList.contains('tender-toc-block')) return 'toc'
+                return 'cover'
+              },
+              renderHTML: (attributes) => ({
+                'data-tender-block': attributes.blockKind,
+              }),
+            },
+          }
+        },
+        parseHTML() {
+          return [
+            { tag: 'div[data-tender-block]', priority: 1000 },
+            { tag: 'div.tender-cover-block', priority: 1000 },
+            { tag: 'div.tender-control-block', priority: 1000 },
+            { tag: 'div.tender-toc-block', priority: 1000 },
+          ]
+        },
+        renderHTML({ node, HTMLAttributes }) {
+          const kind = node.attrs.blockKind || 'cover'
+          return [
+            'div',
+            mergeAttributes(HTMLAttributes, {
+              class: `tender-${kind}-block`,
+              'data-tender-block': kind,
+            }),
+            0,
+          ]
+        },
+      })
+
+      customNodes.push(TenderPageBreak, TenderBlock)
+    }
+
+    // ProseMirror Plugin 1: `[待替换：...]` slot highlights
+    const pluginExtensions = []
     let placeholderKey = null
     if (Extension && Plugin && PluginKey && Decoration && DecorationSet) {
       placeholderKey = new PluginKey('arPlaceholderHighlight')
-      const buildDecorations = (doc, selectedKey = null) => {
+      const buildPlaceholderDecorations = (doc, selectedKey = null) => {
         const decos = []
         doc.descendants((node, pos) => {
           if (!node.isText || !node.text) return
@@ -596,35 +1479,155 @@ const tiptapMarkdownViewer = {
         return DecorationSet.create(doc, decos)
       }
 
-      const PlaceholderHighlight = Extension.create({
-        name: 'arPlaceholderHighlight',
-        addProseMirrorPlugins() {
-          return [
-            new Plugin({
-              key: placeholderKey,
-              state: {
-                init(_, { doc }) {
-                  return { selectedKey: null, deco: buildDecorations(doc, null) }
+      pluginExtensions.push(
+        Extension.create({
+          name: 'arPlaceholderHighlight',
+          addProseMirrorPlugins() {
+            return [
+              new Plugin({
+                key: placeholderKey,
+                state: {
+                  init(_, { doc }) {
+                    return { selectedKey: null, deco: buildPlaceholderDecorations(doc, null) }
+                  },
+                  apply(tr, prev) {
+                    const meta = tr.getMeta(placeholderKey)
+                    const nextKey = meta && 'selectedKey' in meta ? meta.selectedKey : prev.selectedKey
+                    if (tr.docChanged || nextKey !== prev.selectedKey) {
+                      return { selectedKey: nextKey, deco: buildPlaceholderDecorations(tr.doc, nextKey) }
+                    }
+                    return prev
+                  },
                 },
-                apply(tr, prev) {
-                  const meta = tr.getMeta(placeholderKey)
-                  const nextKey = meta && 'selectedKey' in meta ? meta.selectedKey : prev.selectedKey
-                  if (tr.docChanged || nextKey !== prev.selectedKey) {
-                    return { selectedKey: nextKey, deco: buildDecorations(tr.doc, nextKey) }
-                  }
-                  return prev
+                props: {
+                  decorations(state) {
+                    return this.getState(state)?.deco ?? DecorationSet.empty
+                  },
                 },
-              },
-              props: {
-                decorations(state) {
-                  return this.getState(state)?.deco ?? DecorationSet.empty
-                },
-              },
+              }),
+            ]
+          },
+        }),
+      )
+    }
+
+    // ProseMirror Plugin 2: Persistent Multi-Mark Annotation Highlights & Clickable Marker Pins
+    let annotationKey = null
+    let statusCardCtrl = null
+    if (Extension && Plugin && PluginKey && Decoration && DecorationSet) {
+      annotationKey = new PluginKey('arAnnotationHighlight')
+      const buildAnnotationDecorations = (doc, list, focusState = null) => {
+        const decos = []
+        const activeList = (list || []).filter((a) => a.status !== 'dismissed')
+        const matched = findAnnotationRangesInDoc(doc, activeList)
+
+        for (const item of matched) {
+          const { annotation, from, to } = item
+          const tone = resolvePresetTone(annotation.presetId, presets)
+          const isFocused = focusState?.annotationId === annotation.id
+          const status = annotation.status || 'open'
+
+          decos.push(
+            Decoration.inline(from, to, {
+              class: `annotation-highlight tone-${tone} status-${status}${isFocused ? ' is-anchor-focus' : ''}`,
+              'data-annotation-id': annotation.id,
+              'data-annotation-status': status,
+              title: `${annotation.presetLabel}${annotation.comment ? `：${annotation.comment}` : ''}`,
             }),
-          ]
-        },
-      })
-      placeholderExtensions.push(PlaceholderHighlight)
+          )
+
+          decos.push(
+            Decoration.widget(
+              to,
+              () => {
+                const pin = document.createElement('button')
+                pin.type = 'button'
+                pin.className = `annotation-inline-pin tone-${tone} status-${status}${isFocused ? ' is-anchor-focus' : ''}`
+                pin.dataset.annotationId = annotation.id
+                pin.dataset.annotationStatus = status
+                pin.title = `${annotation.presetLabel}（${ANNOTATION_STATUS_LABELS[status] || status}）· 点击定位时间线`
+
+                const dot = document.createElement('span')
+                dot.className = 'annotation-inline-pin-dot'
+                dot.setAttribute('aria-hidden', 'true')
+                const label = document.createElement('span')
+                label.textContent = annotation.presetLabel || annotation.presetId
+                pin.append(dot, label)
+
+                pin.addEventListener('click', (e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  statusCardCtrl?.show(annotation, pin)
+                  if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+                    ctx.onAnnotationClick?.(annotation)
+                  }
+                })
+                return pin
+              },
+              { side: 1, key: `pin_${annotation.id}_${status}` },
+            ),
+          )
+        }
+
+        if (focusState?.range && !focusState.annotationId) {
+          const { from, to } = focusState.range
+          if (from >= 0 && to > from && to <= doc.content.size) {
+            decos.push(
+              Decoration.inline(from, to, {
+                class: 'annotation-highlight tone-accent is-anchor-focus',
+              }),
+            )
+          }
+        }
+
+        return DecorationSet.create(doc, decos)
+      }
+
+      pluginExtensions.push(
+        Extension.create({
+          name: 'arAnnotationHighlight',
+          addProseMirrorPlugins() {
+            return [
+              new Plugin({
+                key: annotationKey,
+                state: {
+                  init(_, { doc }) {
+                    return {
+                      annotations: currentAnnotations,
+                      focusState: null,
+                      deco: buildAnnotationDecorations(doc, currentAnnotations, null),
+                    }
+                  },
+                  apply(tr, prev) {
+                    const meta = tr.getMeta(annotationKey)
+                    const nextAnnotations =
+                      meta && 'annotations' in meta ? meta.annotations : prev.annotations
+                    const nextFocus =
+                      meta && 'focusState' in meta ? meta.focusState : prev.focusState
+                    if (
+                      tr.docChanged ||
+                      nextAnnotations !== prev.annotations ||
+                      nextFocus !== prev.focusState
+                    ) {
+                      return {
+                        annotations: nextAnnotations,
+                        focusState: nextFocus,
+                        deco: buildAnnotationDecorations(tr.doc, nextAnnotations, nextFocus),
+                      }
+                    }
+                    return prev
+                  },
+                },
+                props: {
+                  decorations(state) {
+                    return this.getState(state)?.deco ?? DecorationSet.empty
+                  },
+                },
+              }),
+            ]
+          },
+        }),
+      )
     }
 
     // Layout: collapsible TOC rail + porcelain paper viewport
@@ -656,8 +1659,8 @@ const tiptapMarkdownViewer = {
       ctx.currentVersionLabel ? `版本 ${ctx.currentVersionLabel}` : null,
       `约 ${charCount.toLocaleString('zh-CN')} 字`,
       initialPlaceholderCount > 0
-        ? `含 ${initialPlaceholderCount} 处待替换项 · 点高亮槽位或划词即可改稿`
-        : '划词即可引用修订',
+        ? `含 ${initialPlaceholderCount} 处待替换项 · 划词即可 1 键批注或改稿`
+        : '划词即可 1 键批注或改稿',
     ]
       .filter(Boolean)
       .join(' · ')
@@ -676,6 +1679,19 @@ const tiptapMarkdownViewer = {
     layout.append(tocRail, viewport)
     container.replaceChildren(layout)
 
+    statusCardCtrl = createAnnotationStatusCard(viewport, {
+      presets,
+      onJumpTimeline: (annotation) => ctx.onAnnotationClick?.(annotation),
+      onDismiss:
+        typeof ctx.updateAnnotation === 'function'
+          ? async (annotation) => {
+              await ctx.updateAnnotation(annotation.id, { status: 'dismissed' })
+              ctx.showToast?.('已撤回该批注')
+            }
+          : null,
+    })
+
+    const isSharedReadOnly = isSharedSpaceScope(ctx.spaceScope)
     const editor = new Editor({
       element: editorHost,
       extensions: [
@@ -686,11 +1702,16 @@ const tiptapMarkdownViewer = {
         TableRow,
         TableHeader,
         TableCell,
-        ...placeholderExtensions,
+        ...customNodes,
+        ...pluginExtensions,
       ],
       content: safeHtml,
-      editable: true,
+      editable: !isSharedReadOnly,
     })
+
+    let baselineMarkdown = serializeEditorHtmlToGfm(editor.getHTML(), bundle)
+    let hasUnsavedChanges = false
+    let savingDraft = false
 
     function setSelectedPlaceholderSlot(slotKey) {
       if (!placeholderKey || !editor?.view) return
@@ -721,9 +1742,23 @@ const tiptapMarkdownViewer = {
     }
 
     const onEditorClick = (e) => {
+      const pinEl = e.target?.closest?.('.annotation-inline-pin')
+      if (pinEl) return
+
+      const hlEl = e.target?.closest?.('.annotation-highlight[data-annotation-id]')
+      if (hlEl && editorHost.contains(hlEl)) {
+        const sel = window.getSelection()
+        if (sel && !sel.isCollapsed) return
+        const annId = hlEl.dataset.annotationId
+        const ann = currentAnnotations.find((a) => a.id === annId)
+        if (ann) {
+          statusCardCtrl.show(ann, hlEl)
+          return
+        }
+      }
+
       const pill = e.target?.closest?.('.doc-placeholder-pill')
       if (!pill || !editorHost.contains(pill)) return
-      // If user intentionally dragged a broader multi-word selection, let the selection popover handle it
       const sel = window.getSelection()
       if (sel && !sel.isCollapsed && sel.toString().trim().length > (pill.textContent || '').trim().length) {
         return
@@ -739,6 +1774,11 @@ const tiptapMarkdownViewer = {
     }
 
     const onEditorKeyDown = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && !isSharedReadOnly) {
+        e.preventDefault()
+        void handleSaveDraft()
+        return
+      }
       if (e.key !== 'Enter' && e.key !== ' ') return
       const pill = e.target?.closest?.('.doc-placeholder-pill')
       if (!pill || !editorHost.contains(pill)) return
@@ -807,9 +1847,11 @@ const tiptapMarkdownViewer = {
     viewport.addEventListener('scroll', onViewportScroll, { passive: true })
 
     rebuildToc()
-    editor.on('update', () => rebuildToc())
 
-    // Show TOC by default on desktop canvas (>= 1024px viewport) when >= 2 headings exist
+    // Toolbar contextual actions
+    const actionsEl = ctx.toolbarActionsEl
+    actionsEl.replaceChildren()
+
     let tocOpen =
       headingEntries.length >= 2 &&
       (container.clientWidth >= 560 || (container.clientWidth === 0 && window.innerWidth >= 1024))
@@ -819,10 +1861,6 @@ const tiptapMarkdownViewer = {
       layout.classList.toggle('has-toc-open', tocOpen && !diffMode)
     }
 
-    // Toolbar contextual actions
-    const actionsEl = ctx.toolbarActionsEl
-    actionsEl.replaceChildren()
-
     const tocBtn = makeToolbarBtn({
       id: 'btn-canvas-toc',
       label: '目录',
@@ -831,24 +1869,109 @@ const tiptapMarkdownViewer = {
       active: tocOpen,
     })
     tocBtn.addEventListener('click', () => {
-      if (diffMode) setDiffMode(false)
+      if (diffMode) void setDiffMode(false)
       tocOpen = !tocOpen
       syncTocVisibility()
     })
     actionsEl.appendChild(tocBtn)
 
-    // Version Diff toggle (when another version exists)
-    const compareTarget = ctx.previousVersionFile || ctx.nextVersionFile || null
-    const compareIsOlder = Boolean(ctx.previousVersionFile)
-    const compareLabel = ctx.previousVersionLabel || ctx.nextVersionLabel || '另一版本'
+    // Draft Save bar (status pill + 保存草稿 button for project files)
+    let draftStatusBadge = null
+    let saveDraftBtn = null
+    function syncDraftSaveUi() {
+      if (!draftStatusBadge || !saveDraftBtn) return
+      if (savingDraft) {
+        draftStatusBadge.textContent = '保存中…'
+        draftStatusBadge.className = 'canvas-draft-status is-saving'
+        saveDraftBtn.disabled = true
+      } else if (hasUnsavedChanges) {
+        draftStatusBadge.textContent = '未保存修改'
+        draftStatusBadge.className = 'canvas-draft-status is-dirty'
+        saveDraftBtn.disabled = false
+        saveDraftBtn.classList.add('is-dirty')
+      } else {
+        draftStatusBadge.textContent =
+          ctx.file.area === 'working' ? '草稿已保存' : '已同步'
+        draftStatusBadge.className = 'canvas-draft-status is-saved'
+        saveDraftBtn.disabled = true
+        saveDraftBtn.classList.remove('is-dirty')
+      }
+    }
+
+    async function handleSaveDraft() {
+      if (isSharedReadOnly || savingDraft || typeof ctx.saveDraftFile !== 'function') return
+      const serializedMd = serializeEditorHtmlToGfm(editor.getHTML(), bundle)
+      savingDraft = true
+      syncDraftSaveUi()
+      try {
+        const res = await ctx.saveDraftFile({
+          fileId: ctx.file.id,
+          content: serializedMd,
+          expectedSha256: currentFileSha256 || undefined,
+        })
+        rawText = serializedMd
+        baselineMarkdown = serializedMd
+        currentFileSha256 = res.file.sha256 || ''
+        hasUnsavedChanges = false
+        ensureDiffButton()
+        if (diffBtn && ctx.previousVersionLabel) {
+          diffBtn.querySelector('span').textContent = `对比 ${ctx.previousVersionLabel}`
+        }
+        ctx.showToast?.(
+          res.forkedFromArea ? '已保存为工作草稿（保留原版本用于对比）' : '草稿已保存',
+        )
+      } catch (err) {
+        ctx.showToast?.(err?.message || '保存草稿失败，请重试', 'warn')
+      } finally {
+        savingDraft = false
+        syncDraftSaveUi()
+      }
+    }
+
+    if (!isSharedReadOnly && typeof ctx.saveDraftFile === 'function') {
+      draftStatusBadge = document.createElement('span')
+      draftStatusBadge.id = 'canvas-draft-status'
+      draftStatusBadge.className = 'canvas-draft-status is-saved'
+
+      saveDraftBtn = makeToolbarBtn({
+        id: 'btn-canvas-save-draft',
+        label: '保存草稿',
+        iconPath: 'M5 3.5h8.5L16.5 6.5v10h-13v-13zM7 3.5v4h5.5v-4M7 13h6',
+        title: '保存为项目工作草稿 (Ctrl/Cmd + S)',
+        className: 'canvas-tool-btn canvas-save-draft-btn',
+      })
+      saveDraftBtn.addEventListener('click', () => void handleSaveDraft())
+      actionsEl.append(draftStatusBadge, saveDraftBtn)
+      syncDraftSaveUi()
+    }
+
+    editor.on('update', () => {
+      rebuildToc()
+      if (!isSharedReadOnly) {
+        const nextMd = serializeEditorHtmlToGfm(editor.getHTML(), bundle)
+        hasUnsavedChanges = nextMd !== baselineMarkdown
+        syncDraftSaveUi()
+      }
+    })
+
+    // Version Diff toggle (supports both initial versions and newly forked `v0.1 -> 草稿`)
     let diffMode = false
     let diffBtn = null
 
+    function getCompareInfo() {
+      const compareTarget = ctx.previousVersionFile || ctx.nextVersionFile || null
+      const compareIsOlder = Boolean(ctx.previousVersionFile)
+      const compareLabel = ctx.previousVersionLabel || ctx.nextVersionLabel || '另一版本'
+      return { compareTarget, compareIsOlder, compareLabel }
+    }
+
     async function setDiffMode(nextMode) {
+      const { compareTarget, compareIsOlder, compareLabel } = getCompareInfo()
       if (!compareTarget) return
       diffMode = Boolean(nextMode)
       if (diffBtn) diffBtn.classList.toggle('is-active', diffMode)
       popoverCtrl.hide()
+      statusCardCtrl.hide()
 
       if (!diffMode) {
         diffHost.classList.add('hidden')
@@ -859,13 +1982,17 @@ const tiptapMarkdownViewer = {
 
       paper.classList.add('hidden')
       diffHost.classList.remove('hidden')
-      diffHost.innerHTML = '<div class="canvas-loading-state"><span class="canvas-spinner"></span><span>正在计算版本差异…</span></div>'
+      diffHost.innerHTML =
+        '<div class="canvas-loading-state"><span class="canvas-spinner"></span><span>正在计算版本差异…</span></div>'
       syncTocVisibility()
 
       try {
+        const currentDocText = isSharedReadOnly
+          ? rawText
+          : serializeEditorHtmlToGfm(editor.getHTML(), bundle)
         const otherText = await ctx.fetchFileText(compareTarget.id)
-        const olderText = compareIsOlder ? otherText : rawText
-        const newerText = compareIsOlder ? rawText : otherText
+        const olderText = compareIsOlder ? otherText : currentDocText
+        const newerText = compareIsOlder ? currentDocText : otherText
         const olderLbl = compareIsOlder ? compareLabel : (ctx.currentVersionLabel || '当前版本')
         const newerLbl = compareIsOlder ? (ctx.currentVersionLabel || '当前版本') : compareLabel
 
@@ -876,7 +2003,7 @@ const tiptapMarkdownViewer = {
           newerLabel: newerLbl,
           diffLines,
           diffWords,
-          onExitDiff: () => setDiffMode(false),
+          onExitDiff: () => void setDiffMode(false),
         })
         diffHost.replaceChildren(diffNode)
       } catch (err) {
@@ -884,16 +2011,26 @@ const tiptapMarkdownViewer = {
       }
     }
 
-    if (compareTarget) {
+    function ensureDiffButton() {
+      const { compareTarget, compareIsOlder, compareLabel } = getCompareInfo()
+      if (!compareTarget || diffBtn) return
       diffBtn = makeToolbarBtn({
         id: 'btn-canvas-diff',
-        label: compareIsOlder ? '对比改动' : `对比 ${compareLabel}`,
+        label: compareIsOlder ? `对比 ${compareLabel}` : `对比 ${compareLabel}`,
         iconPath: 'M6 4.5v11M3.5 7L6 4.5 8.5 7M14 15.5v-11M11.5 13L14 15.5 16.5 13',
         title: `对比 ${compareLabel} 与当前版本改动`,
       })
       diffBtn.addEventListener('click', () => void setDiffMode(!diffMode))
-      actionsEl.appendChild(diffBtn)
+      if (saveDraftBtn && saveDraftBtn.nextSibling) {
+        actionsEl.insertBefore(diffBtn, saveDraftBtn.nextSibling)
+      } else if (tocBtn.nextSibling) {
+        actionsEl.insertBefore(diffBtn, tocBtn.nextSibling)
+      } else {
+        actionsEl.appendChild(diffBtn)
+      }
     }
+
+    ensureDiffButton()
 
     // Export Word (.docx)
     const exportWordLink = makeToolbarLink({
@@ -934,13 +2071,37 @@ const tiptapMarkdownViewer = {
     })
     actionsEl.appendChild(downloadLink)
 
-    // Floating selection quote popover (`✦ 引用这段让 AI 改`)
-    const popoverCtrl = attachSelectionQuotePopover({
+    // Reusable 1-click Floating Preset Marker Bar + optional note + Quote-to-Chat fallback
+    const popoverCtrl = attachAnnotationPopover({
       viewportEl: viewport,
       getContentRoot: () => (diffMode ? diffHost : editorHost),
       getSectionTitle: (startNode, rootEl) => {
         if (diffMode) return `${ctx.currentVersionLabel || '最新版本'} 版本改动`
         return findNearestHeadingText(startNode, rootEl)
+      },
+      locatorKind: 'text_quote',
+      presets,
+      canAnnotate: () => Boolean(ctx.project) && typeof ctx.createAnnotation === 'function' && !diffMode,
+      onAnnotate: async ({ preset, comment, selection }) => {
+        const targetKind = isSharedReadOnly ? 'space_file' : 'file'
+        const res = await ctx.createAnnotation({
+          anchor: {
+            targetKind,
+            targetId: ctx.file.id,
+            ...(ctx.currentVersionLabel ? { version: ctx.currentVersionLabel } : {}),
+            locator: {
+              kind: 'text_quote',
+              exact: selection.exact,
+              ...(selection.prefix ? { prefix: selection.prefix } : {}),
+              ...(selection.suffix ? { suffix: selection.suffix } : {}),
+              ...(selection.sectionTitle ? { sectionTitle: selection.sectionTitle } : {}),
+            },
+          },
+          presetId: preset.id,
+          ...(comment ? { comment } : {}),
+        })
+        ctx.showToast?.(`已标记「${preset.label}」并同步给专属顾问`)
+        return res
       },
       onQuote: ({ sectionTitle, selectedText }) => {
         ctx.quoteToChat({
@@ -950,21 +2111,117 @@ const tiptapMarkdownViewer = {
           selectedText,
         })
       },
+      onError: (msg) => ctx.showToast?.(msg, 'warn'),
     })
 
+    let focusPulseTimer = null
+    async function focusAnchor(anchor) {
+      if (!anchor) return
+      if (diffMode) {
+        await setDiffMode(false)
+      }
+      statusCardCtrl.hide()
+      const locator = anchor.locator || {}
+      const targetAnn =
+        currentAnnotations.find(
+          (a) =>
+            (anchor.annotationId && a.id === anchor.annotationId) ||
+            (locator.exact && a.anchor?.locator?.exact === locator.exact),
+        ) || null
+
+      const matches = findAnnotationRangesInDoc(editor.state.doc, [
+        { id: targetAnn?.id || '__focus__', anchor },
+      ])
+
+      if (annotationKey && editor?.view) {
+        if (matches.length > 0) {
+          const { from, to } = matches[0]
+          const focusState = targetAnn
+            ? { annotationId: targetAnn.id, range: { from, to } }
+            : { annotationId: null, range: { from, to } }
+          editor.view.dispatch(editor.view.state.tr.setMeta(annotationKey, { focusState }))
+
+          if (focusPulseTimer) clearTimeout(focusPulseTimer)
+          focusPulseTimer = setTimeout(() => {
+            try {
+              editor.view.dispatch(editor.view.state.tr.setMeta(annotationKey, { focusState: null }))
+            } catch {
+              // ignore
+            }
+          }, 2000)
+
+          requestAnimationFrame(() => {
+            const hlEl =
+              (targetAnn &&
+                editorHost.querySelector(
+                  `[data-annotation-id="${CSS.escape(targetAnn.id)}"]`,
+                )) ||
+              editorHost.querySelector('.is-anchor-focus')
+            if (hlEl) {
+              hlEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            } else {
+              try {
+                const domInfo = editor.view.domAtPos(from)
+                const node =
+                  domInfo.node.nodeType === Node.ELEMENT_NODE
+                    ? domInfo.node
+                    : domInfo.node.parentElement
+                node?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+              } catch {
+                // ignore
+              }
+            }
+          })
+          return
+        }
+      }
+
+      // Fallback: match nearest heading by sectionTitle
+      if (locator.sectionTitle) {
+        const needle = normalizeSearchPhrase(locator.sectionTitle).toLowerCase()
+        const headings = Array.from(editorHost.querySelectorAll('h1, h2, h3, h4'))
+        const hit = headings.find((h) => {
+          const txt = normalizeSearchPhrase(h.textContent).toLowerCase()
+          return txt === needle || txt.includes(needle) || needle.includes(txt)
+        })
+        if (hit) {
+          hit.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          pulseElementFocus(hit, 2000)
+        }
+      }
+    }
+
+    function setAnnotations(nextList) {
+      currentAnnotations = Array.isArray(nextList) ? [...nextList] : []
+      if (annotationKey && editor?.view) {
+        try {
+          editor.view.dispatch(
+            editor.view.state.tr.setMeta(annotationKey, { annotations: currentAnnotations }),
+          )
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     syncTocVisibility()
-    if (ctx.initialDiffMode && compareTarget) {
+    if (ctx.initialDiffMode) {
       void setDiffMode(true)
     }
 
     return {
+      focusAnchor,
+      setAnnotations,
+      hasUnsavedChanges: () => hasUnsavedChanges,
       destroy() {
         if (rafScroll) cancelAnimationFrame(rafScroll)
+        if (focusPulseTimer) clearTimeout(focusPulseTimer)
         viewport.removeEventListener('scroll', onViewportScroll)
         editorHost.removeEventListener('click', onEditorClick)
         editorHost.removeEventListener('keydown', onEditorKeyDown)
         window.removeEventListener('ar:quote-cleared', onQuoteCleared)
         popoverCtrl.destroy()
+        statusCardCtrl.destroy()
         try {
           editor.destroy()
         } catch {
@@ -976,7 +2233,7 @@ const tiptapMarkdownViewer = {
 }
 
 // =========================================================================
-// VIEWER B: Native .docx Preview (`docx-preview` + `jszip`)
+// VIEWER B: Strictly Read-Only Native .docx Preview (`docx-preview` + `jszip`)
 // =========================================================================
 
 const docxPreviewViewer = {
@@ -1019,7 +2276,87 @@ const docxPreviewViewer = {
       useBase64URL: true,
     })
 
-    // Responsive fit-to-width scaling so A4 Word pages never cause horizontal overflow
+    const presets =
+      Array.isArray(ctx.annotationPresets) && ctx.annotationPresets.length > 0
+        ? ctx.annotationPresets
+        : DEFAULT_ANNOTATION_PRESETS
+    let currentAnnotations = Array.isArray(ctx.annotations) ? [...ctx.annotations] : []
+    const isSharedReadOnly = isSharedSpaceScope(ctx.spaceScope)
+
+    const statusCardCtrl = createAnnotationStatusCard(viewport, {
+      presets,
+      onJumpTimeline: (annotation) => ctx.onAnnotationClick?.(annotation),
+      onDismiss:
+        typeof ctx.updateAnnotation === 'function'
+          ? async (annotation) => {
+              await ctx.updateAnnotation(annotation.id, { status: 'dismissed' })
+              ctx.showToast?.('已撤回该批注')
+            }
+          : null,
+    })
+
+    function renderDocxSectionBadges() {
+      bodyHost.querySelectorAll('.readonly-marker-strip').forEach((n) => n.remove())
+      const sections = Array.from(bodyHost.querySelectorAll('section.ar-docx'))
+      if (sections.length === 0) return
+
+      const visibleAnns = currentAnnotations.filter((a) => a.status !== 'dismissed')
+      if (visibleAnns.length === 0) return
+
+      const bucketBySection = new Map()
+      for (const ann of visibleAnns) {
+        const loc = ann.anchor?.locator || {}
+        let targetIdx = -1
+        if (typeof loc.page === 'number' && loc.page >= 1 && loc.page <= sections.length) {
+          targetIdx = loc.page - 1
+        } else if (loc.exact) {
+          const needle = normalizeSearchPhrase(loc.exact)
+          targetIdx = sections.findIndex((sec) =>
+            normalizeSearchPhrase(sec.textContent).includes(needle),
+          )
+        }
+        if (targetIdx < 0 && loc.sectionTitle) {
+          const titleNeedle = normalizeSearchPhrase(loc.sectionTitle)
+          targetIdx = sections.findIndex((sec) =>
+            normalizeSearchPhrase(sec.textContent).includes(titleNeedle),
+          )
+        }
+        if (targetIdx < 0) targetIdx = 0
+        if (!bucketBySection.has(targetIdx)) bucketBySection.set(targetIdx, [])
+        bucketBySection.get(targetIdx).push(ann)
+      }
+
+      for (const [idx, list] of bucketBySection.entries()) {
+        const sec = sections[idx]
+        if (!sec) continue
+        const strip = document.createElement('div')
+        strip.className = 'readonly-marker-strip'
+        for (const ann of list) {
+          const tone = resolvePresetTone(ann.presetId, presets)
+          const badge = document.createElement('button')
+          badge.type = 'button'
+          badge.className = `annotation-inline-pin tone-${tone} status-${ann.status || 'open'}`
+          badge.dataset.annotationId = ann.id
+          badge.dataset.annotationStatus = ann.status || 'open'
+          const snippet = ann.anchor?.locator?.exact
+            ? ann.anchor.locator.exact.slice(0, 14)
+            : ''
+          badge.textContent = snippet ? `${ann.presetLabel} · ${snippet}` : ann.presetLabel
+          badge.title = `${ann.presetLabel}${ann.comment ? `：${ann.comment}` : ''}`
+          badge.addEventListener('click', (e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            statusCardCtrl.show(ann, badge)
+            if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+              ctx.onAnnotationClick?.(ann)
+            }
+          })
+          strip.appendChild(badge)
+        }
+        sec.prepend(strip)
+      }
+    }
+
     function fitDocxScale() {
       const sections = bodyHost.querySelectorAll('section.ar-docx')
       const availWidth = Math.max(280, viewport.clientWidth - 40)
@@ -1038,11 +2375,11 @@ const docxPreviewViewer = {
       })
     }
 
+    renderDocxSectionBadges()
     fitDocxScale()
     const ro = new ResizeObserver(() => fitDocxScale())
     ro.observe(viewport)
 
-    // Toolbar actions
     const actionsEl = ctx.toolbarActionsEl
     actionsEl.replaceChildren()
 
@@ -1071,19 +2408,48 @@ const docxPreviewViewer = {
     })
     actionsEl.append(dlWord, printBtn)
 
-    // Floating selection-to-chat popover
-    const popoverCtrl = attachSelectionQuotePopover({
+    function getDocxPageNumber(startNode, rootEl) {
+      const el = startNode.nodeType === Node.ELEMENT_NODE ? startNode : startNode.parentElement
+      const sec = el?.closest('section.ar-docx')
+      if (!sec) return null
+      const idx = Array.from(rootEl.querySelectorAll('section.ar-docx')).indexOf(sec)
+      return idx >= 0 ? idx + 1 : null
+    }
+
+    const popoverCtrl = attachAnnotationPopover({
       viewportEl: viewport,
       getContentRoot: () => bodyHost,
       getSectionTitle: (startNode, rootEl) => {
         const heading = findNearestHeadingText(startNode, rootEl)
         if (heading) return heading
-        const sec = (startNode.nodeType === Node.ELEMENT_NODE ? startNode : startNode.parentElement)?.closest('section.ar-docx')
-        if (sec) {
-          const idx = Array.from(rootEl.querySelectorAll('section.ar-docx')).indexOf(sec)
-          if (idx >= 0) return `第 ${idx + 1} 页`
-        }
-        return ''
+        const page = getDocxPageNumber(startNode, rootEl)
+        return page ? `第 ${page} 页` : ''
+      },
+      getPageNumber: getDocxPageNumber,
+      locatorKind: 'block',
+      presets,
+      canAnnotate: () => Boolean(ctx.project) && typeof ctx.createAnnotation === 'function',
+      onAnnotate: async ({ preset, comment, selection }) => {
+        const targetKind = isSharedReadOnly ? 'space_file' : 'file'
+        const res = await ctx.createAnnotation({
+          anchor: {
+            targetKind,
+            targetId: ctx.file.id,
+            ...(ctx.currentVersionLabel ? { version: ctx.currentVersionLabel } : {}),
+            locator: {
+              kind: selection.page ? 'page_region' : 'block',
+              exact: selection.exact,
+              ...(selection.prefix ? { prefix: selection.prefix } : {}),
+              ...(selection.suffix ? { suffix: selection.suffix } : {}),
+              ...(selection.sectionTitle ? { sectionTitle: selection.sectionTitle } : {}),
+              ...(selection.page ? { page: selection.page } : {}),
+            },
+          },
+          presetId: preset.id,
+          ...(comment ? { comment } : {}),
+        })
+        ctx.showToast?.(`已标记「${preset.label}」并同步给专属顾问`)
+        return res
       },
       onQuote: ({ sectionTitle, selectedText }) => {
         ctx.quoteToChat({
@@ -1093,19 +2459,53 @@ const docxPreviewViewer = {
           selectedText,
         })
       },
+      onError: (msg) => ctx.showToast?.(msg, 'warn'),
     })
 
+    async function focusAnchor(anchor) {
+      if (!anchor) return
+      statusCardCtrl.hide()
+      const loc = anchor.locator || {}
+      const sections = Array.from(bodyHost.querySelectorAll('section.ar-docx'))
+      let targetEl = null
+
+      if (loc.exact) {
+        const needle = normalizeSearchPhrase(loc.exact)
+        const candidates = Array.from(bodyHost.querySelectorAll('p, li, td, th, h1, h2, h3, h4, span'))
+        targetEl =
+          candidates.find((el) => normalizeSearchPhrase(el.textContent).includes(needle)) || null
+      }
+      if (!targetEl && typeof loc.page === 'number' && sections[loc.page - 1]) {
+        targetEl = sections[loc.page - 1]
+      }
+      if (!targetEl && loc.sectionTitle) {
+        const secNeedle = normalizeSearchPhrase(loc.sectionTitle)
+        targetEl =
+          sections.find((sec) => normalizeSearchPhrase(sec.textContent).includes(secNeedle)) || null
+      }
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        pulseElementFocus(targetEl, 2000)
+      }
+    }
+
     return {
+      focusAnchor,
+      setAnnotations(nextList) {
+        currentAnnotations = Array.isArray(nextList) ? [...nextList] : []
+        renderDocxSectionBadges()
+      },
       destroy() {
         ro.disconnect()
         popoverCtrl.destroy()
+        statusCardCtrl.destroy()
       },
     }
   },
 }
 
 // =========================================================================
-// VIEWER C: Native .pdf Preview (`pdfjs-dist` with Canvas + TextLayer)
+// VIEWER C: Strictly Read-Only Native .pdf Preview (`pdfjs-dist`)
 // =========================================================================
 
 const pdfJsViewer = {
@@ -1142,7 +2542,25 @@ const pdfJsViewer = {
     viewport.appendChild(pagesWrap)
     container.replaceChildren(viewport)
 
-    // Toolbar controls: Page counter + Zoom + Download PDF
+    const presets =
+      Array.isArray(ctx.annotationPresets) && ctx.annotationPresets.length > 0
+        ? ctx.annotationPresets
+        : DEFAULT_ANNOTATION_PRESETS
+    let currentAnnotations = Array.isArray(ctx.annotations) ? [...ctx.annotations] : []
+    const isSharedReadOnly = isSharedSpaceScope(ctx.spaceScope)
+
+    const statusCardCtrl = createAnnotationStatusCard(viewport, {
+      presets,
+      onJumpTimeline: (annotation) => ctx.onAnnotationClick?.(annotation),
+      onDismiss:
+        typeof ctx.updateAnnotation === 'function'
+          ? async (annotation) => {
+              await ctx.updateAnnotation(annotation.id, { status: 'dismissed' })
+              ctx.showToast?.('已撤回该批注')
+            }
+          : null,
+    })
+
     const actionsEl = ctx.toolbarActionsEl
     actionsEl.replaceChildren()
 
@@ -1170,6 +2588,65 @@ const pdfJsViewer = {
     })
 
     actionsEl.append(pageCounter, zoomGroup, dlPdf)
+
+    function renderPdfPageBadges() {
+      pagesWrap.querySelectorAll('.readonly-marker-strip').forEach((n) => n.remove())
+      const frames = Array.from(pagesWrap.querySelectorAll('[data-pdf-page]'))
+      if (frames.length === 0) return
+
+      const visibleAnns = currentAnnotations.filter((a) => a.status !== 'dismissed')
+      if (visibleAnns.length === 0) return
+
+      const byPage = new Map()
+      for (const ann of visibleAnns) {
+        const loc = ann.anchor?.locator || {}
+        let page = typeof loc.page === 'number' && loc.page >= 1 ? loc.page : null
+        if (!page && loc.sectionTitle) {
+          const m = String(loc.sectionTitle).match(/第\s*(\d+)\s*页/)
+          if (m) page = Number(m[1])
+        }
+        if (!page && loc.exact) {
+          const needle = normalizeSearchPhrase(loc.exact)
+          const matchedFrame = frames.find((f) =>
+            normalizeSearchPhrase(f.querySelector('.pdf-text-layer')?.textContent).includes(needle),
+          )
+          if (matchedFrame) page = Number(matchedFrame.dataset.pdfPage)
+        }
+        if (!page) page = 1
+        if (!byPage.has(page)) byPage.set(page, [])
+        byPage.get(page).push(ann)
+      }
+
+      for (const [pageNum, list] of byPage.entries()) {
+        const frame = pagesWrap.querySelector(`[data-pdf-page="${pageNum}"]`)
+        if (!frame) continue
+        const strip = document.createElement('div')
+        strip.className = 'readonly-marker-strip is-pdf-strip'
+        for (const ann of list) {
+          const tone = resolvePresetTone(ann.presetId, presets)
+          const badge = document.createElement('button')
+          badge.type = 'button'
+          badge.className = `annotation-inline-pin tone-${tone} status-${ann.status || 'open'}`
+          badge.dataset.annotationId = ann.id
+          badge.dataset.annotationStatus = ann.status || 'open'
+          const snippet = ann.anchor?.locator?.exact
+            ? ann.anchor.locator.exact.slice(0, 14)
+            : ''
+          badge.textContent = snippet ? `${ann.presetLabel} · ${snippet}` : ann.presetLabel
+          badge.title = `${ann.presetLabel}${ann.comment ? `：${ann.comment}` : ''}`
+          badge.addEventListener('click', (e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            statusCardCtrl.show(ann, badge)
+            if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+              ctx.onAnnotationClick?.(ann)
+            }
+          })
+          strip.appendChild(badge)
+        }
+        frame.appendChild(strip)
+      }
+    }
 
     let renderPass = 0
 
@@ -1235,6 +2712,8 @@ const pdfJsViewer = {
           // If text layer extraction fails on scanned image PDF, canvas still renders crisply
         }
       }
+
+      renderPdfPageBadges()
     }
 
     await renderAllPages()
@@ -1263,13 +2742,44 @@ const pdfJsViewer = {
     }
     viewport.addEventListener('scroll', onScroll, { passive: true })
 
-    const popoverCtrl = attachSelectionQuotePopover({
+    function getPdfPageNumber(startNode) {
+      const el = startNode.nodeType === Node.ELEMENT_NODE ? startNode : startNode.parentElement
+      const frame = el?.closest('[data-pdf-page]')
+      return frame ? Number(frame.dataset.pdfPage) || null : null
+    }
+
+    const popoverCtrl = attachAnnotationPopover({
       viewportEl: viewport,
       getContentRoot: () => pagesWrap,
       getSectionTitle: (startNode) => {
-        const el = startNode.nodeType === Node.ELEMENT_NODE ? startNode : startNode.parentElement
-        const frame = el?.closest('[data-pdf-page]')
-        return frame ? `第 ${frame.dataset.pdfPage} 页` : ''
+        const page = getPdfPageNumber(startNode)
+        return page ? `第 ${page} 页` : ''
+      },
+      getPageNumber: getPdfPageNumber,
+      locatorKind: 'page_region',
+      presets,
+      canAnnotate: () => Boolean(ctx.project) && typeof ctx.createAnnotation === 'function',
+      onAnnotate: async ({ preset, comment, selection }) => {
+        const targetKind = isSharedReadOnly ? 'space_file' : 'file'
+        const res = await ctx.createAnnotation({
+          anchor: {
+            targetKind,
+            targetId: ctx.file.id,
+            ...(ctx.currentVersionLabel ? { version: ctx.currentVersionLabel } : {}),
+            locator: {
+              kind: 'page_region',
+              exact: selection.exact,
+              ...(selection.prefix ? { prefix: selection.prefix } : {}),
+              ...(selection.suffix ? { suffix: selection.suffix } : {}),
+              ...(selection.sectionTitle ? { sectionTitle: selection.sectionTitle } : {}),
+              ...(selection.page ? { page: selection.page } : {}),
+            },
+          },
+          presetId: preset.id,
+          ...(comment ? { comment } : {}),
+        })
+        ctx.showToast?.(`已标记「${preset.label}」并同步给专属顾问`)
+        return res
       },
       onQuote: ({ sectionTitle, selectedText }) => {
         ctx.quoteToChat({
@@ -1279,14 +2789,44 @@ const pdfJsViewer = {
           selectedText,
         })
       },
+      onError: (msg) => ctx.showToast?.(msg, 'warn'),
     })
 
+    async function focusAnchor(anchor) {
+      if (!anchor) return
+      statusCardCtrl.hide()
+      const loc = anchor.locator || {}
+      let page = typeof loc.page === 'number' && loc.page >= 1 ? loc.page : null
+      if (!page && loc.sectionTitle) {
+        const m = String(loc.sectionTitle).match(/第\s*(\d+)\s*页/)
+        if (m) page = Number(m[1])
+      }
+      let targetFrame = page ? pagesWrap.querySelector(`[data-pdf-page="${page}"]`) : null
+      if (!targetFrame && loc.exact) {
+        const needle = normalizeSearchPhrase(loc.exact)
+        targetFrame =
+          Array.from(pagesWrap.querySelectorAll('[data-pdf-page]')).find((f) =>
+            normalizeSearchPhrase(f.querySelector('.pdf-text-layer')?.textContent).includes(needle),
+          ) || null
+      }
+      if (targetFrame) {
+        targetFrame.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        pulseElementFocus(targetFrame, 2000)
+      }
+    }
+
     return {
+      focusAnchor,
+      setAnnotations(nextList) {
+        currentAnnotations = Array.isArray(nextList) ? [...nextList] : []
+        renderPdfPageBadges()
+      },
       destroy() {
         destroyed = true
         renderPass += 1
         viewport.removeEventListener('scroll', onScroll)
         popoverCtrl.destroy()
+        statusCardCtrl.destroy()
         try {
           void pdfDoc.destroy()
         } catch {

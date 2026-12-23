@@ -459,10 +459,75 @@ export async function fetchSharedFileText(fileId) {
   return new TextDecoder('utf-8').decode(buf)
 }
 
+// ---- Project Annotations & Working-Draft Persistence ----
+
+export async function listAnnotations(projectId, { targetId, status, batchId } = {}) {
+  const qs = new URLSearchParams()
+  if (targetId) qs.set('targetId', targetId)
+  if (status) qs.set('status', status)
+  if (batchId) qs.set('batchId', batchId)
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/annotations${suffix}`)
+}
+
+export async function createAnnotation(projectId, { anchor, presetId, comment, metadata }) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/annotations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      anchor,
+      presetId,
+      ...(comment !== undefined ? { comment } : {}),
+      ...(metadata ? { metadata } : {}),
+    }),
+  })
+}
+
+export async function createAnnotationBatch(projectId, { items, summary }) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/annotations/batch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      items,
+      ...(summary ? { summary } : {}),
+    }),
+  })
+}
+
+export async function updateAnnotation(projectId, annotationId, patch) {
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/annotations/${encodeURIComponent(annotationId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+  )
+}
+
+export async function saveDraftFile(
+  projectId,
+  fileId,
+  { content, expectedSha256, createWorkingCopy = true },
+) {
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content,
+        ...(expectedSha256 ? { expectedSha256 } : {}),
+        createWorkingCopy: Boolean(createWorkingCopy),
+      }),
+    },
+  )
+}
+
 export function connectProjectSse(
   projectId,
   afterSeq,
-  { onEvent, onStudioStatus, onUsageStatus, onError },
+  { onEvent, onStudioStatus, onUsageStatus, onAnnotationEvent, onError },
 ) {
   const url = `/api/container/v1/projects/${encodeURIComponent(projectId)}/events/stream?cursor=${Math.max(0, Number(afterSeq) || 0)}`
   const es = new EventSource(url)
@@ -489,6 +554,15 @@ export function connectProjectSse(
     try {
       const data = JSON.parse(msg.data)
       onUsageStatus?.(data)
+    } catch {
+      // ignore malformed frames
+    }
+  })
+
+  es.addEventListener('annotation_event', (msg) => {
+    try {
+      const data = JSON.parse(msg.data)
+      onAnnotationEvent?.(data)
     } catch {
       // ignore malformed frames
     }

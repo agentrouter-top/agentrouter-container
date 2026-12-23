@@ -40,6 +40,8 @@
     "jszip": "^3.10.2",
     "marked": "^18.4.4",
     "pdfjs-dist": "^6.5.438",
+    "turndown": "^7.2.5",
+    "turndown-plugin-gfm": "^1.0.2",
     "typescript": "6.0.3",
     "vitest": "5.1.2"
   }

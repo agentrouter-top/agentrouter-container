@@ -6,27 +6,39 @@ import { z } from 'zod'
 import {
   BridgePromoteSpaceFileRequestSchema,
   ClaimProjectRequestSchema,
+  CreateAnnotationBatchRequestSchema,
+  CreateAnnotationRequestSchema,
   CreateProjectInputSchema,
   CreateVaultProfileInputSchema,
+  DEFAULT_FALLBACK_ANNOTATION_PRESETS,
   GrantProjectQuotaRequestSchema,
   HeartbeatRequestSchema,
+  ListAnnotationsQuerySchema,
   PostAgentEventInputSchema,
   PromoteProjectFileRequestSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
   ReleaseProjectRequestSchema,
   ReportProjectUsageRequestSchema,
+  ResolveAnnotationsRequestSchema,
   RespondCardRequestSchema,
   SafeRelativePathSchema,
+  SaveDraftFileRequestSchema,
   SharedSpaceScopeSchema,
   StudioStatusSummarySchema,
   TopUpCreditsRequestSchema,
   UnlockUploadRequestSchema,
+  UpdateAnnotationRequestSchema,
   UpdateStudioStatusRequestSchema,
   UpsertVaultItemInputSchema,
   computeBillableTokens,
   evaluateUsageQuotaState,
   isProjectQuotaBlocked,
+  type AnnotationIntent,
+  type AnnotationPreset,
+  type AnnotationStatus,
+  type AnnotationTargetKind,
+  type ArtifactAnchor,
   type BillingAccountMember,
   type BillingAccountSummary,
   type BillingAccountType,
@@ -49,6 +61,7 @@ import {
   type OrganizationUsageBreakdown,
   type PaymentStatus,
   type Project,
+  type ProjectAnnotation,
   type ProjectEvent,
   type ProjectQuotaStatus,
   type ProjectStatus,
@@ -62,6 +75,7 @@ import {
   type SpaceFile,
   type StarterTemplateSeed,
   type StudioStatusSummary,
+  type TriageDecision,
   type UsageQuotaPolicy,
   type UsageReportStep,
   type VaultItem,
@@ -390,6 +404,16 @@ export class ContainerStore {
 
   private notifyUsageStatus(projectId: string, usageSummary: ProjectUsageSummary): void {
     this.eventsBus.emit(`usage_status:${projectId}`, usageSummary)
+  }
+
+  private notifyAnnotation(projectId: string, annotation: ProjectAnnotation): void {
+    this.eventsBus.emit(`annotation:${projectId}`, annotation)
+  }
+
+  getAnnotationPresets(): AnnotationPreset[] {
+    return this.container.annotationPresets && this.container.annotationPresets.length > 0
+      ? this.container.annotationPresets
+      : DEFAULT_FALLBACK_ANNOTATION_PRESETS
   }
 
   private getUsageQuotaPolicy(): UsageQuotaPolicy | null {
@@ -4857,6 +4881,263 @@ export class ContainerStore {
     return { meta, bytes }
   }
 
+  async saveWorkingDraftFile(
+    projectId: string,
+    fileId: string,
+    subject: string,
+    rawBody: unknown,
+    maxFileBytes: number = this.container.bridgePolicy.maxFileBytes,
+  ): Promise<{ file: SandboxFile; forkedFromArea: SandboxArea | null }> {
+    const body = SaveDraftFileRequestSchema.parse(rawBody)
+    const data = Buffer.from(body.content, 'utf8')
+    if (data.byteLength > maxFileBytes) {
+      throw new HttpError(
+        413,
+        'payload_too_large',
+        `Content exceeds maximum allowed size (${maxFileBytes} bytes)`,
+      )
+    }
+
+    const writtenPaths: string[] = []
+    let result: {
+      file: SandboxFile
+      forkedFromArea: SandboxArea | null
+      oldStorageRelPath: string | null
+      newStorageRelPath: string
+      unblockedEvents: ProjectEvent[]
+      updatedUsageSummary: ProjectUsageSummary | null
+    }
+
+    try {
+      result = await withTransaction(this.pool, async (client) => {
+        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+          projectId,
+        ])
+        if (!projRes.rows[0]) {
+          throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+        }
+        const project = this.mapProjectRow(projRes.rows[0])
+        if (project.subject !== subject) {
+          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+        }
+        if (projRes.rows[0].purged_at) {
+          throw new HttpError(
+            409,
+            'project_purged',
+            `Project ${project.id} has been purged and can no longer accept file edits`,
+          )
+        }
+        if (project.status === 'cancelled' || project.status === 'completed') {
+          throw new HttpError(
+            409,
+            'project_closed',
+            `Project ${project.id} is ${project.status} and can no longer accept file edits`,
+          )
+        }
+
+        // Do NOT gate on uploadUnlocked when forking/editing starter templates or working drafts
+        const quotaCheck = await this.assertProjectQuotaAllowsExecutionTx(
+          client,
+          projRes.rows[0],
+          subject,
+        )
+
+        const fileRes = await client.query(
+          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL FOR UPDATE`,
+          [fileId, project.id],
+        )
+        const sourceRow = fileRes.rows[0]
+        if (!sourceRow) {
+          throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fileId}`)
+        }
+
+        const currentSha256 = String(sourceRow.sha256)
+        if (
+          body.expectedSha256 &&
+          body.expectedSha256.toLowerCase() !== currentSha256.toLowerCase()
+        ) {
+          throw new HttpError(
+            409,
+            'conflict',
+            'File has been modified concurrently (SHA-256 mismatch)',
+            { expectedSha256: body.expectedSha256, actualSha256: currentSha256 },
+          )
+        }
+
+        const sourceArea = String(sourceRow.area) as SandboxArea
+
+        if (sourceArea === 'deliverables' || sourceArea === 'inputs') {
+          if (!body.createWorkingCopy) {
+            throw new HttpError(
+              403,
+              'immutable_area',
+              `Files in "${sourceArea}" are immutable; createWorkingCopy=true is required to fork a working draft`,
+            )
+          }
+
+          const draftPath = SafeRelativePathSchema.parse(
+            `working-drafts/${String(sourceRow.filename)}`,
+          )
+          const draftVersion = `draft:${String(sourceRow.id)}`
+
+          const existingDraftRes = await client.query(
+            `SELECT * FROM sandbox_files
+             WHERE project_id = $1 AND area = 'working' AND path = $2 AND purged_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 1
+             FOR UPDATE`,
+            [project.id, draftPath],
+          )
+
+          if (existingDraftRes.rows[0]) {
+            const existingDraft = existingDraftRes.rows[0]
+            const draftId = String(existingDraft.id)
+            const oldStorageRelPath = String(existingDraft.storage_rel_path)
+            const stored = await this.storage.writeProjectFile({
+              subject: project.subject,
+              projectId: project.id,
+              area: 'working',
+              fileId: `${draftId}_${randomUUID().slice(0, 8)}`,
+              relativePath: draftPath,
+              data,
+            })
+            writtenPaths.push(stored.storageRelPath)
+
+            const updatedRes = await client.query(
+              `UPDATE sandbox_files
+               SET bytes = $3,
+                   sha256 = $4,
+                   storage_rel_path = $5,
+                   version = $6,
+                   updated_at = NOW()
+               WHERE id = $1 AND project_id = $2
+               RETURNING *`,
+              [
+                draftId,
+                project.id,
+                stored.bytes,
+                stored.sha256,
+                stored.storageRelPath,
+                draftVersion,
+              ],
+            )
+            return {
+              file: mapSandboxFile(updatedRes.rows[0]!),
+              forkedFromArea: sourceArea,
+              oldStorageRelPath,
+              newStorageRelPath: stored.storageRelPath,
+              unblockedEvents: quotaCheck.unblockedEvents,
+              updatedUsageSummary: quotaCheck.updatedUsageSummary,
+            }
+          }
+
+          const draftId = `fil_${randomUUID().slice(0, 12)}`
+          const stored = await this.storage.writeProjectFile({
+            subject: project.subject,
+            projectId: project.id,
+            area: 'working',
+            fileId: draftId,
+            relativePath: draftPath,
+            data,
+          })
+          writtenPaths.push(stored.storageRelPath)
+
+          const insertedRes = await client.query(
+            `INSERT INTO sandbox_files (
+               id, project_id, subject, area, path, filename, mime_type,
+               bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
+             ) VALUES (
+               $1, $2, $3, 'working', $4, $5, $6,
+               $7, $8, $9, 'customer', $10, NOW(), NOW()
+             )
+             RETURNING *`,
+            [
+              draftId,
+              project.id,
+              project.subject,
+              draftPath,
+              String(sourceRow.filename),
+              String(sourceRow.mime_type),
+              stored.bytes,
+              stored.sha256,
+              draftVersion,
+              stored.storageRelPath,
+            ],
+          )
+          return {
+            file: mapSandboxFile(insertedRes.rows[0]!),
+            forkedFromArea: sourceArea,
+            oldStorageRelPath: null,
+            newStorageRelPath: stored.storageRelPath,
+            unblockedEvents: quotaCheck.unblockedEvents,
+            updatedUsageSummary: quotaCheck.updatedUsageSummary,
+          }
+        }
+
+        // In-place atomic update for existing working-area files
+        const workingId = String(sourceRow.id)
+        const oldStorageRelPath = String(sourceRow.storage_rel_path)
+        const stored = await this.storage.writeProjectFile({
+          subject: project.subject,
+          projectId: project.id,
+          area: 'working',
+          fileId: `${workingId}_${randomUUID().slice(0, 8)}`,
+          relativePath: String(sourceRow.path),
+          data,
+        })
+        writtenPaths.push(stored.storageRelPath)
+
+        const updatedRes = await client.query(
+          `UPDATE sandbox_files
+           SET bytes = $3,
+               sha256 = $4,
+               storage_rel_path = $5,
+               updated_at = NOW()
+           WHERE id = $1 AND project_id = $2
+           RETURNING *`,
+          [workingId, project.id, stored.bytes, stored.sha256, stored.storageRelPath],
+        )
+
+        return {
+          file: mapSandboxFile(updatedRes.rows[0]!),
+          forkedFromArea: null,
+          oldStorageRelPath,
+          newStorageRelPath: stored.storageRelPath,
+          unblockedEvents: quotaCheck.unblockedEvents,
+          updatedUsageSummary: quotaCheck.updatedUsageSummary,
+        }
+      })
+    } catch (err) {
+      for (const relPath of writtenPaths) {
+        await this.storage.deleteStoredFile(relPath).catch(() => {})
+      }
+      if (err instanceof HttpError && err.details?.syncBlocked) {
+        await this.markProjectBlockedInsufficientCredits(projectId)
+      } else if (err instanceof HttpError && err.details?.syncMemberBlocked) {
+        await this.markProjectBlockedMemberLimit(projectId)
+      }
+      throw err
+    }
+
+    if (
+      result.oldStorageRelPath &&
+      result.oldStorageRelPath !== result.newStorageRelPath
+    ) {
+      await this.storage.deleteStoredFile(result.oldStorageRelPath).catch(() => {})
+    }
+    for (const evt of result.unblockedEvents) {
+      this.notifyProject(projectId, evt)
+    }
+    if (result.updatedUsageSummary) {
+      this.notifyUsageStatus(projectId, result.updatedUsageSummary)
+    }
+
+    return {
+      file: result.file,
+      forkedFromArea: result.forkedFromArea,
+    }
+  }
+
   async getSandboxManifest(projectId: string): Promise<{
     project: Project
     files: SandboxFileDescriptor[]
@@ -6627,6 +6908,9 @@ export class ContainerStore {
         }
       }
 
+      // Delete all project annotations on purge
+      await client.query(`DELETE FROM project_annotations WHERE project_id = $1`, [project.id])
+
       // Mark all file rows as purged and scrub metadata
       await client.query(
         `UPDATE sandbox_files
@@ -6691,6 +6975,706 @@ export class ContainerStore {
     this.notifyProject(projectId, result.event)
     return result
   }
+
+  // ---- Project Annotations (100% Domain-Agnostic) --------------------------------------------------------
+
+  private async verifyAnnotationTargetTx(
+    client: PoolClient,
+    projectId: string,
+    subject: string,
+    anchor: ArtifactAnchor,
+  ): Promise<void> {
+    if (anchor.targetKind === 'file') {
+      const { rows } = await client.query(
+        `SELECT id FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL`,
+        [anchor.targetId, projectId],
+      )
+      if (!rows[0]) {
+        throw new HttpError(404, 'target_not_found', `Target file not found: ${anchor.targetId}`)
+      }
+      return
+    }
+    if (anchor.targetKind === 'space_file') {
+      const { rows } = await client.query(
+        `SELECT id FROM space_files
+         WHERE id = $1 AND (scope = 'shared_studio' OR (scope = 'shared_customer' AND owner_subject = $2))`,
+        [anchor.targetId, subject],
+      )
+      if (!rows[0]) {
+        throw new HttpError(
+          404,
+          'target_not_found',
+          `Target space file not found: ${anchor.targetId}`,
+        )
+      }
+      return
+    }
+    if (anchor.targetKind === 'timeline_event') {
+      const { rows } = await client.query(
+        `SELECT id FROM project_events WHERE id = $1 AND project_id = $2`,
+        [anchor.targetId, projectId],
+      )
+      if (!rows[0]) {
+        throw new HttpError(
+          404,
+          'target_not_found',
+          `Target timeline event not found: ${anchor.targetId}`,
+        )
+      }
+    }
+  }
+
+  async listAnnotations(
+    projectId: string,
+    rawQuery: unknown,
+    expectedSubject?: string,
+  ): Promise<{ projectId: string; annotations: ProjectAnnotation[] }> {
+    await this.getProjectOrThrow(projectId, expectedSubject)
+    const query = ListAnnotationsQuerySchema.parse(rawQuery)
+
+    const conditions = ['project_id = $1']
+    const params: unknown[] = [projectId]
+    if (query.targetId) {
+      params.push(query.targetId)
+      conditions.push(`target_id = $${params.length}`)
+    }
+    if (query.status) {
+      params.push(query.status)
+      conditions.push(`status = $${params.length}`)
+    }
+    if (query.batchId) {
+      params.push(query.batchId)
+      conditions.push(`batch_id = $${params.length}`)
+    }
+
+    const { rows } = await this.pool.query(
+      `SELECT * FROM project_annotations
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY created_at ASC, id ASC`,
+      params,
+    )
+    return {
+      projectId,
+      annotations: rows.map(mapProjectAnnotation),
+    }
+  }
+
+  async createAnnotation(
+    projectId: string,
+    subject: string,
+    actorName: string | null,
+    rawBody: unknown,
+  ): Promise<{ annotation: ProjectAnnotation; event: ProjectEvent }> {
+    const body = CreateAnnotationRequestSchema.parse(rawBody)
+    const presets = this.getAnnotationPresets()
+    const preset = presets.find((p) => p.id === body.presetId)
+    if (!preset) {
+      throw new HttpError(
+        400,
+        'invalid_annotation_preset',
+        `Unknown annotation preset "${body.presetId}"`,
+      )
+    }
+    const comment = body.comment?.trim() ? body.comment.trim() : null
+    if (preset.requiresComment && !comment) {
+      throw new HttpError(
+        400,
+        'comment_required',
+        `Annotation preset "${preset.id}" requires a non-empty comment`,
+      )
+    }
+
+    let result: {
+      annotation: ProjectAnnotation
+      event: ProjectEvent
+      unblockedEvents: ProjectEvent[]
+      updatedUsageSummary: ProjectUsageSummary | null
+    }
+
+    try {
+      result = await withTransaction(this.pool, async (client) => {
+        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+          projectId,
+        ])
+        if (!projRes.rows[0]) {
+          throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+        }
+        const project = this.mapProjectRow(projRes.rows[0])
+        if (project.subject !== subject) {
+          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+        }
+        if (projRes.rows[0].purged_at) {
+          throw new HttpError(
+            409,
+            'project_purged',
+            `Project ${project.id} has been purged and can no longer accept annotations`,
+          )
+        }
+        if (project.status === 'cancelled' || project.status === 'completed') {
+          throw new HttpError(
+            409,
+            'project_closed',
+            `Project ${project.id} is ${project.status} and can no longer accept annotations`,
+          )
+        }
+
+        // Do NOT gate on uploadUnlocked in consult mode
+        const quotaCheck = await this.assertProjectQuotaAllowsExecutionTx(
+          client,
+          projRes.rows[0],
+          subject,
+        )
+
+        await this.verifyAnnotationTargetTx(client, project.id, subject, body.anchor)
+
+        const annotationId = `ann_${randomUUID().slice(0, 12)}`
+        const { event } = await this.appendEventTx(
+          client,
+          project.id,
+          { role: 'customer', id: subject, name: actorName ?? undefined },
+          {
+            kind: 'annotation',
+            annotationId,
+            presetId: preset.id,
+            presetLabel: preset.label,
+            intent: preset.intent,
+            status: 'open',
+            anchor: body.anchor,
+            ...(comment !== null ? { comment } : {}),
+          },
+        )
+
+        const { rows } = await client.query(
+          `INSERT INTO project_annotations (
+             id, project_id, target_kind, target_id, anchor_json,
+             preset_id, preset_label, intent, comment, status,
+             batch_id, triage_decision, specialist_role,
+             created_by_role, created_by_id, created_by_name,
+             event_seq, resolution_seq, resolution_note, metadata,
+             created_at, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5::jsonb,
+             $6, $7, $8, $9, 'open',
+             NULL, NULL, NULL,
+             'customer', $10, $11,
+             $12, NULL, NULL, $13::jsonb,
+             NOW(), NOW()
+           )
+           RETURNING *`,
+          [
+            annotationId,
+            project.id,
+            body.anchor.targetKind,
+            body.anchor.targetId,
+            JSON.stringify(body.anchor),
+            preset.id,
+            preset.label,
+            preset.intent,
+            comment,
+            subject,
+            actorName?.trim() || null,
+            event.seq,
+            JSON.stringify(body.metadata ?? {}),
+          ],
+        )
+
+        return {
+          annotation: mapProjectAnnotation(rows[0]!),
+          event,
+          unblockedEvents: quotaCheck.unblockedEvents,
+          updatedUsageSummary: quotaCheck.updatedUsageSummary,
+        }
+      })
+    } catch (err) {
+      if (err instanceof HttpError && err.details?.syncBlocked) {
+        await this.markProjectBlockedInsufficientCredits(projectId)
+      } else if (err instanceof HttpError && err.details?.syncMemberBlocked) {
+        await this.markProjectBlockedMemberLimit(projectId)
+      }
+      throw err
+    }
+
+    for (const evt of result.unblockedEvents) {
+      this.notifyProject(projectId, evt)
+    }
+    if (result.updatedUsageSummary) {
+      this.notifyUsageStatus(projectId, result.updatedUsageSummary)
+    }
+    this.notifyProject(projectId, result.event)
+    this.notifyAnnotation(projectId, result.annotation)
+    return { annotation: result.annotation, event: result.event }
+  }
+
+  async createAnnotationBatch(
+    projectId: string,
+    subject: string,
+    actorName: string | null,
+    rawBody: unknown,
+  ): Promise<{ batchId: string; annotations: ProjectAnnotation[]; event: ProjectEvent }> {
+    const body = CreateAnnotationBatchRequestSchema.parse(rawBody)
+    const presets = this.getAnnotationPresets()
+    const presetMap = new Map(presets.map((p) => [p.id, p]))
+
+    const prepared = body.items.map((item) => {
+      const preset = presetMap.get(item.presetId)
+      if (!preset) {
+        throw new HttpError(
+          400,
+          'invalid_annotation_preset',
+          `Unknown annotation preset "${item.presetId}"`,
+        )
+      }
+      const comment = item.comment?.trim() ? item.comment.trim() : null
+      if (preset.requiresComment && !comment) {
+        throw new HttpError(
+          400,
+          'comment_required',
+          `Annotation preset "${preset.id}" requires a non-empty comment`,
+        )
+      }
+      return {
+        item,
+        preset,
+        comment,
+        annotationId: `ann_${randomUUID().slice(0, 12)}`,
+      }
+    })
+
+    let result: {
+      batchId: string
+      annotations: ProjectAnnotation[]
+      event: ProjectEvent
+      unblockedEvents: ProjectEvent[]
+      updatedUsageSummary: ProjectUsageSummary | null
+    }
+
+    try {
+      result = await withTransaction(this.pool, async (client) => {
+        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+          projectId,
+        ])
+        if (!projRes.rows[0]) {
+          throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+        }
+        const project = this.mapProjectRow(projRes.rows[0])
+        if (project.subject !== subject) {
+          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+        }
+        if (projRes.rows[0].purged_at) {
+          throw new HttpError(
+            409,
+            'project_purged',
+            `Project ${project.id} has been purged and can no longer accept annotations`,
+          )
+        }
+        if (project.status === 'cancelled' || project.status === 'completed') {
+          throw new HttpError(
+            409,
+            'project_closed',
+            `Project ${project.id} is ${project.status} and can no longer accept annotations`,
+          )
+        }
+
+        // Do NOT gate on uploadUnlocked in consult mode
+        const quotaCheck = await this.assertProjectQuotaAllowsExecutionTx(
+          client,
+          projRes.rows[0],
+          subject,
+        )
+
+        const checkedTargets = new Set<string>()
+        for (const entry of prepared) {
+          const key = `${entry.item.anchor.targetKind}:${entry.item.anchor.targetId}`
+          if (!checkedTargets.has(key)) {
+            await this.verifyAnnotationTargetTx(client, project.id, subject, entry.item.anchor)
+            checkedTargets.add(key)
+          }
+        }
+
+        const batchId = `bat_${randomUUID().slice(0, 12)}`
+        const summary = body.summary?.trim() ? body.summary.trim() : undefined
+        const { event } = await this.appendEventTx(
+          client,
+          project.id,
+          { role: 'customer', id: subject, name: actorName ?? undefined },
+          {
+            kind: 'annotation_batch',
+            batchId,
+            annotationIds: prepared.map((p) => p.annotationId),
+            ...(summary ? { summary } : {}),
+          },
+        )
+
+        const annotations: ProjectAnnotation[] = []
+        for (const entry of prepared) {
+          const { rows } = await client.query(
+            `INSERT INTO project_annotations (
+               id, project_id, target_kind, target_id, anchor_json,
+               preset_id, preset_label, intent, comment, status,
+               batch_id, triage_decision, specialist_role,
+               created_by_role, created_by_id, created_by_name,
+               event_seq, resolution_seq, resolution_note, metadata,
+               created_at, updated_at
+             ) VALUES (
+               $1, $2, $3, $4, $5::jsonb,
+               $6, $7, $8, $9, 'open',
+               $10, NULL, NULL,
+               'customer', $11, $12,
+               $13, NULL, NULL, $14::jsonb,
+               NOW(), NOW()
+             )
+             RETURNING *`,
+            [
+              entry.annotationId,
+              project.id,
+              entry.item.anchor.targetKind,
+              entry.item.anchor.targetId,
+              JSON.stringify(entry.item.anchor),
+              entry.preset.id,
+              entry.preset.label,
+              entry.preset.intent,
+              entry.comment,
+              batchId,
+              subject,
+              actorName?.trim() || null,
+              event.seq,
+              JSON.stringify(entry.item.metadata ?? {}),
+            ],
+          )
+          annotations.push(mapProjectAnnotation(rows[0]!))
+        }
+
+        return {
+          batchId,
+          annotations,
+          event,
+          unblockedEvents: quotaCheck.unblockedEvents,
+          updatedUsageSummary: quotaCheck.updatedUsageSummary,
+        }
+      })
+    } catch (err) {
+      if (err instanceof HttpError && err.details?.syncBlocked) {
+        await this.markProjectBlockedInsufficientCredits(projectId)
+      } else if (err instanceof HttpError && err.details?.syncMemberBlocked) {
+        await this.markProjectBlockedMemberLimit(projectId)
+      }
+      throw err
+    }
+
+    for (const evt of result.unblockedEvents) {
+      this.notifyProject(projectId, evt)
+    }
+    if (result.updatedUsageSummary) {
+      this.notifyUsageStatus(projectId, result.updatedUsageSummary)
+    }
+    this.notifyProject(projectId, result.event)
+    for (const ann of result.annotations) {
+      this.notifyAnnotation(projectId, ann)
+    }
+    return {
+      batchId: result.batchId,
+      annotations: result.annotations,
+      event: result.event,
+    }
+  }
+
+  async updateAnnotationAsCustomer(
+    projectId: string,
+    annotationId: string,
+    subject: string,
+    rawBody: unknown,
+  ): Promise<{ annotation: ProjectAnnotation }> {
+    const body = UpdateAnnotationRequestSchema.parse(rawBody)
+    if (
+      body.triageDecision !== undefined ||
+      body.batchId !== undefined ||
+      body.specialistRole !== undefined ||
+      body.resolutionNote !== undefined
+    ) {
+      throw new HttpError(
+        403,
+        'forbidden',
+        'Customers cannot modify agent triage or resolution fields',
+      )
+    }
+    if (body.status !== undefined && body.status !== 'open' && body.status !== 'dismissed') {
+      throw new HttpError(
+        403,
+        'forbidden',
+        'Customers may only update annotation status to "open" or "dismissed"',
+      )
+    }
+
+    const annotation = await withTransaction(this.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const project = this.mapProjectRow(projRes.rows[0])
+      if (project.subject !== subject) {
+        throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+      }
+      if (projRes.rows[0].purged_at) {
+        throw new HttpError(
+          409,
+          'project_purged',
+          `Project ${project.id} has been purged and can no longer modify annotations`,
+        )
+      }
+      if (project.status === 'cancelled' || project.status === 'completed') {
+        throw new HttpError(
+          409,
+          'project_closed',
+          `Project ${project.id} is ${project.status} and can no longer modify annotations`,
+        )
+      }
+
+      const existingRes = await client.query(
+        `SELECT * FROM project_annotations WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+        [annotationId, projectId],
+      )
+      const existing = existingRes.rows[0]
+      if (!existing) {
+        throw new HttpError(404, 'annotation_not_found', `Annotation not found: ${annotationId}`)
+      }
+
+      const nextComment =
+        body.comment !== undefined
+          ? body.comment?.trim()
+            ? body.comment.trim()
+            : null
+          : (existing.comment !== null && existing.comment !== undefined
+              ? String(existing.comment)
+              : null)
+      const nextStatus = body.status ?? String(existing.status)
+
+      const { rows } = await client.query(
+        `UPDATE project_annotations
+         SET comment = $3, status = $4, updated_at = NOW()
+         WHERE id = $1 AND project_id = $2
+         RETURNING *`,
+        [annotationId, projectId, nextComment, nextStatus],
+      )
+      return mapProjectAnnotation(rows[0]!)
+    })
+
+    this.notifyAnnotation(projectId, annotation)
+    return { annotation }
+  }
+
+  async updateAnnotationAsBridge(
+    projectId: string,
+    annotationId: string,
+    rawBody: unknown,
+  ): Promise<{ annotation: ProjectAnnotation }> {
+    const body = UpdateAnnotationRequestSchema.parse(rawBody)
+
+    const annotation = await withTransaction(this.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      if (projRes.rows[0].purged_at) {
+        throw new HttpError(
+          409,
+          'project_purged',
+          `Project ${projectId} has been purged and can no longer modify annotations`,
+        )
+      }
+
+      const existingRes = await client.query(
+        `SELECT * FROM project_annotations WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+        [annotationId, projectId],
+      )
+      const existing = existingRes.rows[0]
+      if (!existing) {
+        throw new HttpError(404, 'annotation_not_found', `Annotation not found: ${annotationId}`)
+      }
+
+      const nextComment =
+        body.comment !== undefined
+          ? body.comment?.trim()
+            ? body.comment.trim()
+            : null
+          : (existing.comment !== null && existing.comment !== undefined
+              ? String(existing.comment)
+              : null)
+      const nextStatus = body.status ?? String(existing.status)
+      const nextTriageDecision =
+        body.triageDecision !== undefined
+          ? body.triageDecision
+          : (existing.triage_decision ? String(existing.triage_decision) : null)
+      const nextBatchId =
+        body.batchId !== undefined
+          ? body.batchId
+          : (existing.batch_id ? String(existing.batch_id) : null)
+      const nextSpecialistRole =
+        body.specialistRole !== undefined
+          ? body.specialistRole
+          : (existing.specialist_role ? String(existing.specialist_role) : null)
+      const nextResolutionNote =
+        body.resolutionNote !== undefined
+          ? body.resolutionNote?.trim()
+            ? body.resolutionNote.trim()
+            : null
+          : (existing.resolution_note !== null && existing.resolution_note !== undefined
+              ? String(existing.resolution_note)
+              : null)
+
+      const { rows } = await client.query(
+        `UPDATE project_annotations
+         SET comment = $3,
+             status = $4,
+             triage_decision = $5,
+             batch_id = $6,
+             specialist_role = $7,
+             resolution_note = $8,
+             updated_at = NOW()
+         WHERE id = $1 AND project_id = $2
+         RETURNING *`,
+        [
+          annotationId,
+          projectId,
+          nextComment,
+          nextStatus,
+          nextTriageDecision,
+          nextBatchId,
+          nextSpecialistRole,
+          nextResolutionNote,
+        ],
+      )
+      return mapProjectAnnotation(rows[0]!)
+    })
+
+    this.notifyAnnotation(projectId, annotation)
+    return { annotation }
+  }
+
+  async resolveAnnotationsAsBridge(
+    projectId: string,
+    agentIdHeader: string | undefined,
+    rawBody: unknown,
+  ): Promise<{
+    annotations: ProjectAnnotation[]
+    event: ProjectEvent
+    deduplicated: boolean
+  }> {
+    const body = ResolveAnnotationsRequestSchema.parse(rawBody)
+    const uniqueIds = [...new Set(body.annotationIds)]
+    const eventIdemKey = body.idempotencyKey ? `resolve:${body.idempotencyKey}` : undefined
+
+    const result = await withTransaction(this.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      if (projRes.rows[0].purged_at) {
+        throw new HttpError(
+          409,
+          'project_purged',
+          `Project ${projectId} has been purged and can no longer resolve annotations`,
+        )
+      }
+      const agentId =
+        agentIdHeader ?? (projRes.rows[0].claimed_by ? String(projRes.rows[0].claimed_by) : 'agent')
+
+      if (eventIdemKey) {
+        const dupRes = await client.query(
+          `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+          [projectId, eventIdemKey],
+        )
+        if (dupRes.rows[0]) {
+          const existingEvt = mapProjectEvent(dupRes.rows[0])
+          const annRes = await client.query(
+            `SELECT * FROM project_annotations
+             WHERE project_id = $1 AND id = ANY($2::text[])
+             ORDER BY created_at ASC, id ASC`,
+            [projectId, uniqueIds],
+          )
+          return {
+            annotations: annRes.rows.map(mapProjectAnnotation),
+            event: existingEvt,
+            deduplicated: true,
+          }
+        }
+      }
+
+      const targetRes = await client.query(
+        `SELECT id FROM project_annotations
+         WHERE project_id = $1 AND id = ANY($2::text[])
+         FOR UPDATE`,
+        [projectId, uniqueIds],
+      )
+      const foundIds = new Set(targetRes.rows.map((r) => String(r.id)))
+      const missingId = uniqueIds.find((id) => !foundIds.has(id))
+      if (missingId) {
+        throw new HttpError(404, 'annotation_not_found', `Annotation not found: ${missingId}`)
+      }
+
+      const note = body.note?.trim() ? body.note.trim() : undefined
+      const { event } = await this.appendEventTx(
+        client,
+        projectId,
+        { role: 'agent', id: agentId },
+        {
+          kind: 'annotation_resolution',
+          annotationIds: uniqueIds,
+          status: body.status,
+          ...(body.triageDecision ? { triageDecision: body.triageDecision } : {}),
+          ...(body.specialistRole ? { specialistRole: body.specialistRole } : {}),
+          ...(note ? { note } : {}),
+          ...(body.targetAnchor ? { targetAnchor: body.targetAnchor } : {}),
+        },
+        eventIdemKey,
+      )
+
+      const updatedRes = await client.query(
+        `UPDATE project_annotations
+         SET status = $3,
+             triage_decision = COALESCE($4::text, triage_decision),
+             specialist_role = COALESCE($5::text, specialist_role),
+             resolution_note = COALESCE($6::text, resolution_note),
+             resolution_seq = $7,
+             updated_at = NOW()
+         WHERE project_id = $1 AND id = ANY($2::text[])
+         RETURNING *`,
+        [
+          projectId,
+          uniqueIds,
+          body.status,
+          body.triageDecision ?? null,
+          body.specialistRole ?? null,
+          note ?? null,
+          event.seq,
+        ],
+      )
+
+      const byId = new Map(updatedRes.rows.map((r) => [String(r.id), mapProjectAnnotation(r)]))
+      const ordered = uniqueIds
+        .map((id) => byId.get(id))
+        .filter((a): a is ProjectAnnotation => Boolean(a))
+
+      return {
+        annotations: ordered,
+        event,
+        deduplicated: false,
+      }
+    })
+
+    if (!result.deduplicated) {
+      this.notifyProject(projectId, result.event)
+      for (const ann of result.annotations) {
+        this.notifyAnnotation(projectId, ann)
+      }
+    }
+    return result
+  }
 }
 
 // ---- Redaction helper (keeps every redacted event valid under ProjectEventSchema) ------------------------
@@ -6720,6 +7704,35 @@ function redactEventPayload(payload: EventPayload): EventPayload {
         cardId: payload.cardId,
         status: 'expired',
         card: redactCard(payload.card),
+      }
+    case 'annotation':
+      return {
+        kind: 'annotation',
+        annotationId: payload.annotationId,
+        presetId: payload.presetId,
+        presetLabel: '[REDACTED]',
+        intent: payload.intent,
+        status: 'dismissed',
+        anchor: {
+          targetKind: payload.anchor.targetKind,
+          targetId: 'redacted',
+          locator: { kind: payload.anchor.locator.kind },
+        },
+        comment: null,
+      }
+    case 'annotation_batch':
+      return {
+        kind: 'annotation_batch',
+        batchId: payload.batchId,
+        annotationIds: payload.annotationIds,
+        summary: '[REDACTED]',
+      }
+    case 'annotation_resolution':
+      return {
+        kind: 'annotation_resolution',
+        annotationIds: payload.annotationIds,
+        status: payload.status,
+        note: '[REDACTED]',
       }
   }
 }
@@ -7044,6 +8057,41 @@ function mapSpaceFile(row: Record<string, unknown>): SpaceFile {
     uploadedBy: row.uploaded_by as 'customer' | 'agent' | 'admin',
     ...(row.description ? { description: String(row.description) } : {}),
     tags: Array.isArray(row.tags) ? (row.tags as string[]) : [],
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  }
+}
+
+function mapProjectAnnotation(row: Record<string, unknown>): ProjectAnnotation {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    targetKind: row.target_kind as AnnotationTargetKind,
+    targetId: String(row.target_id),
+    anchor: row.anchor_json as ArtifactAnchor,
+    presetId: String(row.preset_id),
+    presetLabel: String(row.preset_label),
+    intent: row.intent as AnnotationIntent,
+    comment: row.comment !== null && row.comment !== undefined ? String(row.comment) : null,
+    status: row.status as AnnotationStatus,
+    batchId: row.batch_id ? String(row.batch_id) : null,
+    triageDecision: row.triage_decision ? (String(row.triage_decision) as TriageDecision) : null,
+    specialistRole: row.specialist_role ? String(row.specialist_role) : null,
+    createdBy: {
+      role: row.created_by_role as ProjectAnnotation['createdBy']['role'],
+      id: String(row.created_by_id),
+      ...(row.created_by_name ? { name: String(row.created_by_name) } : {}),
+    },
+    eventSeq: Number(row.event_seq ?? 0),
+    resolutionSeq:
+      row.resolution_seq !== null && row.resolution_seq !== undefined
+        ? Number(row.resolution_seq)
+        : null,
+    resolutionNote:
+      row.resolution_note !== null && row.resolution_note !== undefined
+        ? String(row.resolution_note)
+        : null,
+    metadata: (row.metadata ?? {}) as Record<string, unknown>,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   }

@@ -3,6 +3,7 @@
 // an Agent queries the catalog, enables only the primitives its business workflow needs,
 // inspects machine-readable credit pricing, and provisions a declarative ContainerDefinition.
 import { z } from 'zod'
+import { AnnotationPresetSchema } from './annotations.ts'
 
 export const PRIMITIVE_IDS = [
   'frontdoor',
@@ -534,6 +535,7 @@ export const ContainerDefinitionSchema = z.object({
       .default({ enabled: false, profileType: 'default', label: 'Reusable Vault', required: false }),
   }),
   stages: z.array(StageDefinitionSchema).default([]),
+  annotationPresets: z.array(AnnotationPresetSchema).default([]),
   vaultSchema: z
     .object({
       profileType: z.string().min(1),
@@ -663,6 +665,12 @@ export function validateContainerManifest(
   for (const stage of def.stages) {
     if (stageIds.has(stage.id)) errors.push(`Duplicate stage id: ${stage.id}`)
     stageIds.add(stage.id)
+  }
+
+  const presetIds = new Set<string>()
+  for (const preset of def.annotationPresets) {
+    if (presetIds.has(preset.id)) errors.push(`Duplicate annotation preset id: ${preset.id}`)
+    presetIds.add(preset.id)
   }
 
   return {

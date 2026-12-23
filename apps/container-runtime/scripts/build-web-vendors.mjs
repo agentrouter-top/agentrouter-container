@@ -25,12 +25,15 @@ async function main() {
   await mkdir(vendorDir, { recursive: true })
   await mkdir(pdfjsOutDir, { recursive: true })
 
-  // 1. Tiptap + Marked + Diff unified ESM bundle
+  // 1. Tiptap + Marked + Diff + Turndown GFM unified ESM bundle
   const tiptapOut = path.join(vendorDir, 'tiptap-doc-bundle.min.js')
   await build({
     stdin: {
       contents: `
-        export { Editor, Extension } from '@tiptap/core'
+        import TurndownService from 'turndown'
+        import { gfm, highlightedCodeBlock, strikethrough, tables, taskListItems } from 'turndown-plugin-gfm'
+
+        export { Editor, Extension, Node, mergeAttributes } from '@tiptap/core'
         export { Plugin, PluginKey } from '@tiptap/pm/state'
         export { Decoration, DecorationSet } from '@tiptap/pm/view'
         export { StarterKit } from '@tiptap/starter-kit'
@@ -40,6 +43,176 @@ async function main() {
         export { TableHeader } from '@tiptap/extension-table-header'
         export { marked } from 'marked'
         export { diffLines, diffWords } from 'diff'
+        export { TurndownService, gfm, highlightedCodeBlock, strikethrough, tables, taskListItems }
+
+        function getElementChildren(node) {
+          if (!node || !node.childNodes) return []
+          return Array.from(node.childNodes).filter((c) => c && c.nodeType === 1)
+        }
+
+        function isTiptapHeadingRow(tr) {
+          if (!tr || !tr.parentNode) return false
+          const parent = tr.parentNode
+          if (parent.nodeName === 'THEAD') return true
+          const cells = getElementChildren(tr)
+          if (cells.length === 0 || !cells.every((c) => c.nodeName === 'TH')) return false
+          if (parent.nodeName === 'TABLE') {
+            const firstRowParent = getElementChildren(parent).find((c) => c.nodeName === 'TR')
+            return firstRowParent === tr
+          }
+          if (parent.nodeName === 'TBODY') {
+            const table = parent.parentNode
+            const nonColSibs = getElementChildren(table).filter(
+              (c) => c.nodeName !== 'COLGROUP' && c.nodeName !== 'CAPTION' && !(c.nodeName === 'THEAD' && !String(c.textContent || '').trim()),
+            )
+            if (nonColSibs[0] !== parent) return false
+            const firstTr = getElementChildren(parent).find((c) => c.nodeName === 'TR')
+            return firstTr === tr
+          }
+          return false
+        }
+
+        function formatGfmTableCell(content, node) {
+          const rowCells = getElementChildren(node.parentNode)
+          const idx = rowCells.indexOf(node)
+          const cleaned = String(content || '')
+            .replace(/\\r?\\n+/g, ' ')
+            .replace(/\\s{2,}/g, ' ')
+            .trim()
+            .replace(/\\|/g, '\\\\|')
+          return (idx === 0 ? '| ' : ' ') + cleaned + ' |'
+        }
+
+        export function createGfmTurndownService() {
+          const service = new TurndownService({
+            headingStyle: 'atx',
+            hr: '---',
+            bulletListMarker: '-',
+            codeBlockStyle: 'fenced',
+            emDelimiter: '*',
+            strongDelimiter: '**',
+          })
+          service.use(gfm)
+
+          service.addRule('tenderPageBreak', {
+            filter(node) {
+              if (node.nodeName !== 'HR') return false
+              const cls = node.getAttribute?.('class') || ''
+              return node.getAttribute?.('data-pagebreak') === 'true' || /(?:^|\\s)page-break(?:\\s|$)/.test(cls)
+            },
+            replacement() {
+              return '\\n\\n<!-- pagebreak -->\\n\\n'
+            },
+          })
+
+          service.addRule('tenderCoverBlock', {
+            filter(node) {
+              if (node.nodeName !== 'DIV') return false
+              const kind = node.getAttribute?.('data-tender-block') || ''
+              const cls = node.getAttribute?.('class') || ''
+              return kind === 'cover' || /(?:^|\\s)tender-cover-block(?:\\s|$)/.test(cls)
+            },
+            replacement(content) {
+              const trimmed = String(content || '').trim()
+              return trimmed ? '\\n\\n<!-- cover:start -->\\n' + trimmed + '\\n<!-- cover:end -->\\n\\n' : ''
+            },
+          })
+
+          service.addRule('tenderStructureBlock', {
+            filter(node) {
+              if (node.nodeName !== 'DIV') return false
+              const kind = node.getAttribute?.('data-tender-block') || ''
+              const cls = node.getAttribute?.('class') || ''
+              return (
+                kind === 'control' ||
+                kind === 'toc' ||
+                /(?:^|\\s)tender-(?:control|toc)-block(?:\\s|$)/.test(cls)
+              )
+            },
+            replacement(content) {
+              const trimmed = String(content || '').trim()
+              return trimmed ? '\\n\\n' + trimmed + '\\n\\n' : ''
+            },
+          })
+
+          service.addRule('tableColgroup', {
+            filter: ['colgroup', 'col'],
+            replacement() {
+              return ''
+            },
+          })
+
+          service.addRule('tiptapTableCell', {
+            filter: ['th', 'td'],
+            replacement(content, node) {
+              return formatGfmTableCell(content, node)
+            },
+          })
+
+          service.addRule('tiptapTableRow', {
+            filter: 'tr',
+            replacement(content, node) {
+              let borderCells = ''
+              const alignMap = { left: ':---', right: '---:', center: ':---:' }
+              if (isTiptapHeadingRow(node)) {
+                const cells = getElementChildren(node)
+                for (let i = 0; i < cells.length; i += 1) {
+                  const cell = cells[i]
+                  const alignAttr = (cell.getAttribute?.('align') || '').toLowerCase()
+                  const styleAttr = cell.getAttribute?.('style') || ''
+                  const styleMatch = styleAttr.match(/text-align:\\s*(left|center|right)/i)
+                  const align = alignAttr || (styleMatch ? styleMatch[1].toLowerCase() : '')
+                  const border = alignMap[align] || '---'
+                  borderCells += formatGfmTableCell(border, cell)
+                }
+              }
+              return '\\n' + content + (borderCells ? '\\n' + borderCells : '')
+            },
+          })
+
+          service.addRule('tiptapTable', {
+            filter(node) {
+              if (node.nodeName !== 'TABLE') return false
+              const rows = node.querySelectorAll ? Array.from(node.querySelectorAll('tr')) : Array.from(node.rows || [])
+              return rows.length > 0 && isTiptapHeadingRow(rows[0])
+            },
+            replacement(content) {
+              const cleaned = String(content || '').replace(/\\n\\n+/g, '\\n').trim()
+              return cleaned ? '\\n\\n' + cleaned + '\\n\\n' : ''
+            },
+          })
+
+          service.addRule('tiptapListItem', {
+            filter: 'li',
+            replacement(content, node, options) {
+              const cleaned = String(content || '')
+                .replace(/^\\n+/, '')
+                .replace(/\\n+$/, '')
+                .replace(/\\n/gm, '\\n  ')
+                .replace(/^(\\[[ xX]\\])\\s+/, '$1 ')
+              const parent = node.parentNode
+              let prefix = options.bulletListMarker + ' '
+              if (parent && parent.nodeName === 'OL') {
+                const start = parent.getAttribute?.('start')
+                const items = getElementChildren(parent).filter((c) => c.nodeName === 'LI')
+                const idx = items.indexOf(node)
+                prefix = (start ? Number(start) + idx : idx + 1) + '. '
+              }
+              const nextEl = node.nextSibling
+              return prefix + cleaned + (nextEl && !/\\n$/.test(cleaned) ? '\\n' : '')
+            },
+          })
+
+          return service
+        }
+
+        export function htmlToGfmMarkdown(html) {
+          const service = createGfmTurndownService()
+          const md = service
+            .turndown(String(html || ''))
+            .replace(/\\\\\\[((?:待替换|待确认)[：:][^\\]\\\\\\n]{1,120})\\\\\\]/g, '[$1]')
+          return md.replace(/\\n{3,}/g, '\\n\\n').trim() + (md.trim() ? '\\n' : '')
+        }
       `,
       resolveDir: appDir,
       loader: 'js',
@@ -53,7 +226,7 @@ async function main() {
     legalComments: 'none',
     outfile: tiptapOut,
     banner: {
-      js: '/* Self-hosted Document Canvas bundle: Tiptap (MIT), marked (MIT), diff (BSD-3-Clause) */',
+      js: '/* Self-hosted Document Canvas bundle: Tiptap (MIT), marked (MIT), diff (BSD-3-Clause), turndown (MIT), turndown-plugin-gfm (MIT) */',
     },
   })
 

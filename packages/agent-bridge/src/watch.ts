@@ -3,11 +3,15 @@
 // architecture with real-time outbound SSE subscriptions (< 1s customer detection), persistent warm `agy`
 // stream-json frontdesk sessions, atomic studio dispatch/notes/status coordination, and zero idle AI token cost.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { lookup as dnsLookup } from 'node:dns/promises'
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { isIP } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import {
   isProjectQuotaBlocked,
+  type BridgeAgentProfileResponse,
   type ContainerDefinition,
   type Project,
   type ProjectEvent,
@@ -20,6 +24,7 @@ import { resolveSafeSandboxPath, sanitizeSegment } from './path-safety.ts'
 import {
   getProjectSandboxDir,
   syncProjectSandbox,
+  type SandboxDirOptions,
   type SyncSandboxResult,
   type SyncStateFileEntry,
 } from './sandbox.ts'
@@ -33,14 +38,30 @@ export type StudioDispatchTaskType =
   | 'draft'
   | 'revise'
   | 'propose_vault'
+  | 'assemble'
   | 'custom'
 
 export interface StudioDispatchRequest {
+  dispatchId?: string
+  waveId?: string
   taskType: StudioDispatchTaskType
+  specialistRole?: string
+  workItemId?: string
+  targetScope?: string
+  annotationIds?: string[]
   summary: string
   requestedAt: string
   triggerEventSeqs?: number[]
-  source?: 'frontdesk' | 'safety_net'
+  source?: 'frontdesk' | 'safety_net' | 'coordinator'
+}
+
+export interface StudioWaveManifest {
+  waveId: string
+  projectId: string
+  createdAt: string
+  assembleQueued: boolean
+  dispatchIds: string[]
+  annotationIds?: string[]
 }
 
 export interface StudioStatusFile {
@@ -78,6 +99,17 @@ export interface WatchConfig {
   maxConcurrentRuns: number
   maxConcurrentFrontdesk?: number
   maxConcurrentWorkers?: number
+  maxConcurrentSpecialistsPerProject?: number
+  isolationProfileId?: string
+  strictIsolation?: boolean
+  explicitOverrides?: {
+    runner?: boolean
+    frontdeskModel?: boolean
+    workerModel?: boolean
+    instructionsFile?: boolean
+    isolationProfileId?: boolean
+    maxConcurrentSpecialists?: boolean
+  }
   runTimeoutMs: number
   frontdeskTimeoutMs?: number
   frontdeskWarmTtlMs?: number
@@ -98,6 +130,7 @@ export interface ProjectWatchState {
   conversationId: string | null
   frontdeskConversationId: string | null
   workerConversationId: string | null
+  specialistConversations?: Record<string, string>
   lastHandledSeq: number
   initialized: boolean
   lastRunAt: string | null
@@ -127,6 +160,8 @@ export interface RunnerTurnRequest {
   reason: 'new_project' | 'customer_events' | 'studio_dispatch'
   lane?: WatchLane
   model?: string
+  isolationProfileId?: string
+  strictIsolation?: boolean
   dispatch?: StudioDispatchRequest | null
   newCustomerEvents: ProjectEvent[]
   lastEventSeq: number
@@ -164,6 +199,8 @@ export interface AgentWatchDaemonOptions {
   client?: AgentBridgeClient
   heartbeats?: HeartbeatManager
   runnerExecutor?: WatchRunnerExecutor
+  fetchImpl?: typeof fetch
+  bundleLookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
   logToStdout?: boolean
   baseRetryMs?: number
   sseBaseReconnectMs?: number
@@ -191,8 +228,14 @@ export const DEFAULT_FRONTDESK_AGY_MODEL = 'Gemini Helium (Low)'
 export const DEFAULT_WORKER_AGY_MODEL = 'Gemini Neon (High)'
 
 export const STUDIO_DISPATCH_FILENAME = '.ar-studio-dispatch.json'
+export const STUDIO_DISPATCHES_DIR = '.ar-studio-dispatches'
+export const STUDIO_DISPATCHES_INFLIGHT_DIR = '.ar-studio-dispatches-inflight'
+export const STUDIO_WAVES_DIR = '.ar-studio-waves'
 export const STUDIO_NOTES_FILENAME = '.ar-studio-notes.md'
 export const STUDIO_STATUS_FILENAME = '.ar-studio-status.json'
+export const MAX_PROFILE_BUNDLE_BYTES = 256 * 1024
+export const DEFAULT_MAX_SPECIALISTS_PER_PROJECT = 3
+export const DEFAULT_MAX_CONCURRENT_WORKERS = 4
 
 const STUDIO_DISPATCH_INFLIGHT_FILENAME = '.ar-studio-dispatch.inflight.json'
 const WATCH_STATE_FILENAME = '.ar-watch-state.json'
@@ -206,6 +249,7 @@ const VALID_DISPATCH_TASK_TYPES = new Set<StudioDispatchTaskType>([
   'draft',
   'revise',
   'propose_vault',
+  'assemble',
   'custom',
 ])
 const MAX_INLINE_PROMPT_CHARS = 3500
@@ -599,7 +643,7 @@ function buildRunnerEnv(
   req: RunnerTurnRequest,
   effectiveModel: string | undefined,
 ): NodeJS.ProcessEnv {
-  return {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     AR_BRIDGE_URL: config.url,
     AR_BRIDGE_TOKEN: config.token,
@@ -612,12 +656,26 @@ function buildRunnerEnv(
     AR_TURN_REASON: req.reason,
     AR_WATCH_LANE: req.lane ?? 'single',
     AR_WATCH_EFFECTIVE_MODEL: effectiveModel ?? '',
+    AR_WATCH_STRICT_ISOLATION: (req.strictIsolation ?? config.strictIsolation) ? '1' : '0',
     AR_STUDIO_DISPATCH_TYPE: req.dispatch?.taskType ?? '',
+    AR_DISPATCH_ID: req.dispatch?.dispatchId ?? '',
+    AR_WAVE_ID: req.dispatch?.waveId ?? '',
+    AR_SPECIALIST_ROLE: req.dispatch?.specialistRole ?? '',
+    AR_WORK_ITEM_ID: req.dispatch?.workItemId ?? '',
+    AR_TARGET_SCOPE: req.dispatch?.targetScope ?? '',
+    AR_ANNOTATION_IDS: req.dispatch?.annotationIds?.join(',') ?? '',
     AR_STUDIO_DISPATCH_FILE: path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
     AR_STUDIO_NOTES_FILE: path.join(req.sandboxDir, STUDIO_NOTES_FILENAME),
     AR_STUDIO_STATUS_FILE: path.join(req.sandboxDir, STUDIO_STATUS_FILENAME),
     AR_LAST_EVENT_SEQ: String(req.lastEventSeq),
   }
+  const effectiveProfile = req.isolationProfileId ?? config.isolationProfileId
+  if (effectiveProfile) {
+    env.AR_WATCH_ISOLATION_PROFILE = effectiveProfile
+  } else {
+    delete env.AR_WATCH_ISOLATION_PROFILE
+  }
+  return env
 }
 
 /**
@@ -650,7 +708,7 @@ export function buildRunnerCommand(
       args.push('--effort', effectiveEffort)
     }
     args.push('--add-dir', req.sandboxDir)
-    if (config.agyNoServer) {
+    if (config.agyNoServer || req.lane === 'worker') {
       args.push('--no-server')
     }
     return {
@@ -758,6 +816,8 @@ interface WarmFrontdeskSession {
   projectId: string
   sandboxDir: string
   model: string | undefined
+  isolationProfileId: string | undefined
+  strictIsolation: boolean
   child: ChildProcess
   conversationId: string | null
   buffer: string
@@ -808,6 +868,8 @@ export class AgyWarmFrontdeskPool {
 
   async runTurn(req: RunnerTurnRequest): Promise<RunnerTurnResult> {
     const effectiveModel = resolveLaneModel(this.config, req)
+    const effectiveProfile = req.isolationProfileId ?? this.config.isolationProfileId
+    const effectiveStrict = Boolean(req.strictIsolation ?? this.config.strictIsolation)
     const existing = this.sessions.get(req.project.id)
     const canReuse =
       existing &&
@@ -815,6 +877,8 @@ export class AgyWarmFrontdeskPool {
       !existing.activeTurn &&
       existing.sandboxDir === req.sandboxDir &&
       existing.model === effectiveModel &&
+      existing.isolationProfileId === effectiveProfile &&
+      existing.strictIsolation === effectiveStrict &&
       existing.child.exitCode === null &&
       !existing.child.killed &&
       Boolean(existing.child.stdin?.writable)
@@ -849,6 +913,8 @@ export class AgyWarmFrontdeskPool {
       projectId: req.project.id,
       sandboxDir: req.sandboxDir,
       model: effectiveModel,
+      isolationProfileId: req.isolationProfileId ?? this.config.isolationProfileId,
+      strictIsolation: Boolean(req.strictIsolation ?? this.config.strictIsolation),
       child,
       conversationId: req.conversationId,
       buffer: '',
@@ -1176,8 +1242,9 @@ export class AgyWarmFrontdeskPool {
 export async function readWatchState(
   workDir: string,
   projectId: string,
+  sandboxOptions?: SandboxDirOptions,
 ): Promise<ProjectWatchState | null> {
-  const projectDir = getProjectSandboxDir(workDir, projectId)
+  const projectDir = getProjectSandboxDir(workDir, projectId, sandboxOptions)
   const statePath = path.join(projectDir, WATCH_STATE_FILENAME)
   try {
     const raw = await readFile(statePath, 'utf8')
@@ -1226,6 +1293,19 @@ export async function readWatchState(
       }
     }
 
+    const rawSpecialist = parsed.specialistConversations
+    const specialistConversations: Record<string, string> = {}
+    if (rawSpecialist && typeof rawSpecialist === 'object' && !Array.isArray(rawSpecialist)) {
+      for (const [k, v] of Object.entries(rawSpecialist as Record<string, unknown>)) {
+        if (typeof v === 'string' && v.trim().length > 0) {
+          specialistConversations[k] = v.trim()
+        }
+      }
+    }
+    if (workerConversationId && !specialistConversations.default) {
+      specialistConversations.default = workerConversationId
+    }
+
     return {
       version: 1,
       projectId,
@@ -1233,6 +1313,7 @@ export async function readWatchState(
       conversationId: legacyConversationId,
       frontdeskConversationId,
       workerConversationId,
+      specialistConversations,
       lastHandledSeq: parsed.lastHandledSeq,
       initialized: typeof parsed.initialized === 'boolean' ? parsed.initialized : true,
       lastRunAt: typeof parsed.lastRunAt === 'string' ? parsed.lastRunAt : null,
@@ -1253,16 +1334,35 @@ export async function readWatchState(
   }
 }
 
+async function renameWithRetry(tmpPath: string, targetPath: string): Promise<void> {
+  const delays = [2, 5, 10, 20, 40, 80]
+  for (let i = 0; ; i += 1) {
+    try {
+      await rename(tmpPath, targetPath)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && i < delays.length) {
+        await sleep(delays[i]!)
+        continue
+      }
+      await rm(tmpPath, { force: true }).catch(() => {})
+      throw err
+    }
+  }
+}
+
 export async function writeWatchStateAtomic(
   workDir: string,
   state: ProjectWatchState,
+  sandboxOptions?: SandboxDirOptions,
 ): Promise<void> {
-  const projectDir = getProjectSandboxDir(workDir, state.projectId)
+  const projectDir = getProjectSandboxDir(workDir, state.projectId, sandboxOptions)
   await mkdir(projectDir, { recursive: true })
   const statePath = path.join(projectDir, WATCH_STATE_FILENAME)
   const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
   await writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
-  await rename(tmpPath, statePath)
+  await renameWithRetry(tmpPath, statePath)
 }
 
 function makeDefaultStudioStatus(): StudioStatusFile {
@@ -1310,15 +1410,38 @@ export async function readStudioStatus(sandboxDir: string): Promise<StudioStatus
   }
 }
 
+const studioStatusMutexes = new Map<string, Promise<void>>()
+
+async function withStudioStatusLock<T>(sandboxDir: string, fn: () => Promise<T>): Promise<T> {
+  const prev = studioStatusMutexes.get(sandboxDir) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const chained = prev.then(() => gate)
+  studioStatusMutexes.set(sandboxDir, chained)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (studioStatusMutexes.get(sandboxDir) === chained) {
+      studioStatusMutexes.delete(sandboxDir)
+    }
+  }
+}
+
 export async function writeStudioStatusAtomic(
   sandboxDir: string,
   status: StudioStatusFile,
 ): Promise<void> {
-  await mkdir(sandboxDir, { recursive: true })
-  const statusPath = path.join(sandboxDir, STUDIO_STATUS_FILENAME)
-  const tmpPath = `${statusPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
-  await writeFile(tmpPath, `${JSON.stringify(status, null, 2)}\n`, 'utf8')
-  await rename(tmpPath, statusPath)
+  await withStudioStatusLock(sandboxDir, async () => {
+    await mkdir(sandboxDir, { recursive: true })
+    const statusPath = path.join(sandboxDir, STUDIO_STATUS_FILENAME)
+    const tmpPath = `${statusPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+    await writeFile(tmpPath, `${JSON.stringify(status, null, 2)}\n`, 'utf8')
+    await renameWithRetry(tmpPath, statusPath)
+  })
 }
 
 export async function readStudioNotes(sandboxDir: string): Promise<string> {
@@ -1350,9 +1473,40 @@ export function parseStudioDispatchContent(raw: string): StudioDispatchRequest |
       ? parsed.triggerEventSeqs.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
       : undefined
     const source =
-      parsed.source === 'safety_net' || parsed.source === 'frontdesk' ? parsed.source : 'frontdesk'
+      parsed.source === 'safety_net' ||
+      parsed.source === 'frontdesk' ||
+      parsed.source === 'coordinator'
+        ? parsed.source
+        : 'frontdesk'
+    const dispatchId =
+      typeof parsed.dispatchId === 'string' && parsed.dispatchId.trim()
+        ? parsed.dispatchId.trim()
+        : undefined
+    const waveId =
+      typeof parsed.waveId === 'string' && parsed.waveId.trim() ? parsed.waveId.trim() : undefined
+    const specialistRole =
+      typeof parsed.specialistRole === 'string' && parsed.specialistRole.trim()
+        ? parsed.specialistRole.trim()
+        : undefined
+    const workItemId =
+      typeof parsed.workItemId === 'string' && parsed.workItemId.trim()
+        ? parsed.workItemId.trim()
+        : undefined
+    const targetScope =
+      typeof parsed.targetScope === 'string' && parsed.targetScope.trim()
+        ? parsed.targetScope.trim()
+        : undefined
+    const annotationIds = Array.isArray(parsed.annotationIds)
+      ? parsed.annotationIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : undefined
     return {
+      ...(dispatchId ? { dispatchId } : {}),
+      ...(waveId ? { waveId } : {}),
       taskType,
+      ...(specialistRole ? { specialistRole } : {}),
+      ...(workItemId ? { workItemId } : {}),
+      ...(targetScope ? { targetScope } : {}),
+      ...(annotationIds && annotationIds.length > 0 ? { annotationIds } : {}),
       summary,
       requestedAt,
       triggerEventSeqs,
@@ -1363,13 +1517,68 @@ export function parseStudioDispatchContent(raw: string): StudioDispatchRequest |
   }
 }
 
-async function hasPendingDispatchFile(sandboxDir: string): Promise<boolean> {
+async function listPendingQueuedDispatchFilenames(sandboxDir: string): Promise<string[]> {
+  const dir = path.join(sandboxDir, STUDIO_DISPATCHES_DIR)
+  try {
+    const entries = await readdir(dir, { withFileTypes: true })
+    return entries
+      .filter((e) => e.isFile() && e.name.endsWith('.json') && !e.name.includes('.tmp.'))
+      .map((e) => e.name)
+      .sort()
+  } catch {
+    return []
+  }
+}
+
+async function hasLegacyPendingDispatchFile(sandboxDir: string): Promise<boolean> {
   const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
   try {
     const raw = await readFile(dispatchPath, 'utf8')
     return raw.trim().length > 0
   } catch {
     return false
+  }
+}
+
+async function hasPendingDispatchFile(sandboxDir: string): Promise<boolean> {
+  if (await hasLegacyPendingDispatchFile(sandboxDir)) return true
+  const queued = await listPendingQueuedDispatchFilenames(sandboxDir)
+  return queued.length > 0
+}
+
+async function hasRemainingWaveDispatches(sandboxDir: string, waveId: string): Promise<boolean> {
+  const safeWaveId = sanitizeSegment(waveId)
+  const legacyPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
+  try {
+    const raw = await readFile(legacyPath, 'utf8')
+    const parsed = parseStudioDispatchContent(raw)
+    if (parsed?.waveId && sanitizeSegment(parsed.waveId) === safeWaveId) return true
+  } catch {
+    // no legacy dispatch
+  }
+  const files = await listPendingQueuedDispatchFilenames(sandboxDir)
+  for (const name of files) {
+    try {
+      const raw = await readFile(path.join(sandboxDir, STUDIO_DISPATCHES_DIR, name), 'utf8')
+      const parsed = parseStudioDispatchContent(raw)
+      if (parsed?.waveId && sanitizeSegment(parsed.waveId) === safeWaveId) return true
+    } catch {
+      // ignore transient read race
+    }
+  }
+  return false
+}
+
+async function listWaveManifestIds(sandboxDir: string): Promise<string[]> {
+  const dir = path.join(sandboxDir, STUDIO_WAVES_DIR)
+  try {
+    const entries = await readdir(dir, { withFileTypes: true })
+    return entries
+      .filter((e) => e.isFile() && e.name.endsWith('.json') && !e.name.includes('.tmp.'))
+      .map((e) => e.name.replace(/\.json$/i, ''))
+      .sort()
+  } catch {
+    return []
   }
 }
 
@@ -1381,7 +1590,34 @@ async function writeStudioDispatchAtomic(
   const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
   const tmpPath = `${dispatchPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
   await writeFile(tmpPath, `${JSON.stringify(dispatch, null, 2)}\n`, 'utf8')
-  await rename(tmpPath, dispatchPath)
+  await renameWithRetry(tmpPath, dispatchPath)
+}
+
+async function writeQueuedSpecialistDispatchAtomic(
+  sandboxDir: string,
+  dispatch: StudioDispatchRequest,
+): Promise<string> {
+  const dispatchId = sanitizeSegment(
+    dispatch.dispatchId ?? `dsp_${Date.now()}_${randomUUID().slice(0, 8)}`,
+  )
+  const dispatchPath = resolveSafeSandboxPath(
+    sandboxDir,
+    STUDIO_DISPATCHES_DIR,
+    `${dispatchId}.json`,
+  )
+  await mkdir(path.dirname(dispatchPath), { recursive: true })
+  const payload: StudioDispatchRequest = { ...dispatch, dispatchId }
+  const tmpPath = `${dispatchPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+  await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+  await renameWithRetry(tmpPath, dispatchPath)
+  return dispatchId
+}
+
+export interface ClaimedStudioDispatch {
+  dispatch: StudioDispatchRequest
+  dispatchId: string
+  inflightPath: string
+  requeuePath: string
 }
 
 /**
@@ -1390,7 +1626,7 @@ async function writeStudioDispatchAtomic(
  */
 export async function claimStudioDispatchAtomic(
   sandboxDir: string,
-): Promise<{ dispatch: StudioDispatchRequest; inflightPath: string } | null> {
+): Promise<ClaimedStudioDispatch | null> {
   const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
   const inflightPath = path.join(sandboxDir, STUDIO_DISPATCH_INFLIGHT_FILENAME)
   try {
@@ -1406,11 +1642,295 @@ export async function claimStudioDispatchAtomic(
       await rm(inflightPath, { force: true }).catch(() => {})
       return null
     }
-    return { dispatch, inflightPath }
+    const dispatchId = sanitizeSegment(dispatch.dispatchId ?? 'default')
+    return {
+      dispatch: { ...dispatch, dispatchId },
+      dispatchId,
+      inflightPath,
+      requeuePath: dispatchPath,
+    }
   } catch {
     await rm(inflightPath, { force: true }).catch(() => {})
     return null
   }
+}
+
+export async function claimQueuedStudioDispatches(
+  sandboxDir: string,
+  options: { maxToClaim: number; activeJobIds: ReadonlySet<string> },
+): Promise<ClaimedStudioDispatch[]> {
+  const claimed: ClaimedStudioDispatch[] = []
+  if (options.maxToClaim <= 0) return claimed
+
+  // 1. Legacy single-dispatch file (uses dispatchId 'default' unless overridden)
+  if (!options.activeJobIds.has('default')) {
+    const legacy = await claimStudioDispatchAtomic(sandboxDir)
+    if (legacy) {
+      claimed.push(legacy)
+    }
+  }
+
+  if (claimed.length >= options.maxToClaim) {
+    return claimed
+  }
+
+  // 2. Parallel specialist queue under `.ar-studio-dispatches/*.json`
+  const filenames = await listPendingQueuedDispatchFilenames(sandboxDir)
+  if (filenames.length === 0) return claimed
+
+  const inflightDir = path.join(sandboxDir, STUDIO_DISPATCHES_INFLIGHT_DIR)
+  await mkdir(inflightDir, { recursive: true })
+
+  for (const name of filenames) {
+    if (claimed.length >= options.maxToClaim) break
+    const srcPath = path.join(sandboxDir, STUDIO_DISPATCHES_DIR, name)
+    const inflightPath = path.join(inflightDir, name)
+    try {
+      await rename(srcPath, inflightPath)
+    } catch {
+      continue
+    }
+
+    try {
+      const raw = await readFile(inflightPath, 'utf8')
+      const parsed = parseStudioDispatchContent(raw)
+      if (!parsed) {
+        await rm(inflightPath, { force: true }).catch(() => {})
+        continue
+      }
+      const stem = name.replace(/\.json$/i, '')
+      const dispatchId = sanitizeSegment(parsed.dispatchId ?? stem)
+      if (options.activeJobIds.has(dispatchId) || claimed.some(c => c.dispatchId === dispatchId)) {
+        // Already running with the same dispatchId; return to queue cleanly
+        await rename(inflightPath, srcPath).catch(() => {})
+        continue
+      }
+      claimed.push({
+        dispatch: { ...parsed, dispatchId },
+        dispatchId,
+        inflightPath,
+        requeuePath: srcPath,
+      })
+    } catch {
+      await rm(inflightPath, { force: true }).catch(() => {})
+    }
+  }
+
+  return claimed
+}
+
+function isPrivateIpv4Tuple(octets: readonly [number, number, number, number]): boolean {
+  const [a, b] = octets
+  if (a === 0) return true // 0.0.0.0/8
+  if (a === 10) return true // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10 CGNAT
+  if (a === 127) return true // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true // 169.254.0.0/16 link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
+  if (a === 192 && b === 0 && octets[2] === 0) return true // 192.0.0.0/24
+  if (a === 192 && b === 0 && octets[2] === 2) return true // TEST-NET-1
+  if (a === 192 && b === 168) return true // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true // 198.18.0.0/15
+  if (a === 198 && b === 51 && octets[2] === 100) return true // TEST-NET-2
+  if (a === 203 && b === 0 && octets[2] === 113) return true // TEST-NET-3
+  if (a >= 224) return true // multicast & reserved
+  return false
+}
+
+export function isPublicIpAddress(ipRaw: string): boolean {
+  const ip = ipRaw.trim().toLowerCase()
+  const family = isIP(ip)
+  if (family === 4) {
+    const parts = ip.split('.').map(Number)
+    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return false
+    }
+    return !isPrivateIpv4Tuple(parts as [number, number, number, number])
+  }
+  if (family === 6) {
+    const bare = ip.split('%')[0] ?? ip
+    if (bare === '::' || bare === '::1') return false
+    if (bare.startsWith('::ffff:')) {
+      const tail = bare.slice(7)
+      if (isIP(tail) === 4) {
+        return isPublicIpAddress(tail)
+      }
+      const hexParts = tail.split(':')
+      if (hexParts.length === 2) {
+        const hi = Number.parseInt(hexParts[0]!, 16)
+        const lo = Number.parseInt(hexParts[1]!, 16)
+        if (Number.isFinite(hi) && Number.isFinite(lo)) {
+          return !isPrivateIpv4Tuple([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff])
+        }
+      }
+      return false
+    }
+    if (/^fe[89ab]/i.test(bare)) return false // fe80::/10 link-local
+    if (/^f[cd]/i.test(bare)) return false // fc00::/7 unique local
+    if (/^ff/i.test(bare)) return false // ff00::/8 multicast
+    if (bare.startsWith('2001:db8:')) return false // documentation
+    return true
+  }
+  return false
+}
+
+export async function validateBundleUrlSafe(
+  rawUrl: string,
+  lookupFn: (hostname: string) => Promise<Array<{ address: string; family: number }>> = (h) =>
+    dnsLookup(h, { all: true }),
+): Promise<URL> {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new Error(`Invalid bundleRef URL: ${rawUrl}`)
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Unsafe bundleRef protocol "${parsed.protocol}": only https: is allowed`)
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('bundleRef URL must not contain embedded credentials')
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname.endsWith('.localdomain')
+  ) {
+    throw new Error(`Unsafe bundleRef hostname "${hostname}": local/internal hosts are blocked`)
+  }
+  if (isIP(hostname) !== 0) {
+    if (!isPublicIpAddress(hostname)) {
+      throw new Error(`Unsafe bundleRef IP address "${hostname}": non-public IP is blocked`)
+    }
+    return parsed
+  }
+
+  const resolved = await lookupFn(hostname)
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    throw new Error(`Unable to resolve bundleRef hostname "${hostname}"`)
+  }
+  for (const entry of resolved) {
+    if (!isPublicIpAddress(entry.address)) {
+      throw new Error(
+        `Unsafe bundleRef DNS resolution for "${hostname}": resolved non-public IP ${entry.address}`,
+      )
+    }
+  }
+  return parsed
+}
+
+function normalizeSha256Checksum(raw: string): string {
+  const cleaned = raw.trim().toLowerCase().replace(/^sha256:/, '')
+  if (!/^[a-f0-9]{64}$/.test(cleaned)) {
+    throw new Error(`Invalid SHA-256 checksum format: ${raw}`)
+  }
+  return cleaned
+}
+
+export async function fetchVerifiedBundleInstructions(input: {
+  bundleRef?: string | null
+  instructionsMarkdown?: string | null
+  checksum?: string | null
+  fetchImpl?: typeof fetch
+  lookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
+}): Promise<{ markdown: string; sha256: string; source: 'inline' | 'bundleRef' } | null> {
+  const expectedChecksum = input.checksum ? normalizeSha256Checksum(input.checksum) : null
+
+  if (typeof input.instructionsMarkdown === 'string' && input.instructionsMarkdown.length > 0) {
+    const bytes = Buffer.from(input.instructionsMarkdown, 'utf8')
+    if (bytes.byteLength > MAX_PROFILE_BUNDLE_BYTES) {
+      throw new Error(
+        `Inline instructionsMarkdown exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes (${bytes.byteLength})`,
+      )
+    }
+    const actualSha256 = createHash('sha256').update(bytes).digest('hex')
+    if (expectedChecksum && actualSha256 !== expectedChecksum) {
+      throw new Error(
+        `Inline instructionsMarkdown checksum mismatch: expected ${expectedChecksum}, got ${actualSha256}`,
+      )
+    }
+    return { markdown: input.instructionsMarkdown, sha256: actualSha256, source: 'inline' }
+  }
+
+  if (!input.bundleRef) {
+    return null
+  }
+
+  const safeUrl = await validateBundleUrlSafe(input.bundleRef, input.lookupFn)
+  const fetchImpl = input.fetchImpl ?? globalThis.fetch
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 15_000)
+  timer.unref()
+
+  let bytes: Uint8Array
+  try {
+    const response = await fetchImpl(safeUrl.toString(), {
+      method: 'GET',
+      redirect: 'error',
+      signal: controller.signal,
+    })
+    if (!response.ok) {
+      throw new Error(`bundleRef fetch failed with HTTP ${response.status}`)
+    }
+    const contentLengthHeader = response.headers.get('content-length')
+    if (contentLengthHeader) {
+      const declared = Number(contentLengthHeader)
+      if (Number.isFinite(declared) && declared > MAX_PROFILE_BUNDLE_BYTES) {
+        throw new Error(
+          `bundleRef payload exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes (Content-Length=${declared})`,
+        )
+      }
+    }
+    if (!response.body) {
+      const buf = new Uint8Array(await response.arrayBuffer())
+      if (buf.byteLength > MAX_PROFILE_BUNDLE_BYTES) {
+        throw new Error(`bundleRef payload exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes`)
+      }
+      bytes = buf
+    } else {
+      const reader = response.body.getReader()
+      const chunks: Uint8Array[] = []
+      let total = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value) {
+            total += value.byteLength
+            if (total > MAX_PROFILE_BUNDLE_BYTES) {
+              throw new Error(`bundleRef payload exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes`)
+            }
+            chunks.push(value)
+          }
+        }
+      } finally {
+        reader.releaseLock()
+      }
+      const merged = new Uint8Array(total)
+      let offset = 0
+      for (const c of chunks) {
+        merged.set(c, offset)
+        offset += c.byteLength
+      }
+      bytes = merged
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+
+  const actualSha256 = createHash('sha256').update(bytes).digest('hex')
+  if (expectedChecksum && actualSha256 !== expectedChecksum) {
+    throw new Error(
+      `bundleRef checksum mismatch: expected ${expectedChecksum}, got ${actualSha256}`,
+    )
+  }
+
+  const markdown = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  return { markdown, sha256: actualSha256, source: 'bundleRef' }
 }
 
 async function probeFfmpegCandidate(candidate: string): Promise<boolean> {
@@ -1850,6 +2370,36 @@ function formatEventForPrompt(event: ProjectEvent): string {
   }
   if (p.kind === 'milestone') {
     return `${header} [milestone] stage=${p.stageId} status=${p.status} label=${p.label}`
+  }
+  if (p.kind === 'annotation') {
+    const loc = p.anchor.locator
+    const parts = [
+      `${header} [annotation] annotationId=${p.annotationId} preset=${p.presetId} (${p.presetLabel}) intent=${p.intent} status=${p.status}`,
+      `  Target: ${p.anchor.targetKind}:${p.anchor.targetId} (locatorKind=${loc.kind})`,
+    ]
+    if (loc.sectionTitle) parts.push(`  Section: ${loc.sectionTitle}`)
+    if (loc.page !== undefined) parts.push(`  Page: ${loc.page}`)
+    if (loc.cellRef) parts.push(`  CellRef: ${loc.cellRef}`)
+    if (loc.exact) parts.push(`  Quoted: ${loc.exact.replace(/\r?\n/g, ' ')}`)
+    if (p.comment) parts.push(`  Comment: ${p.comment.replace(/\r?\n/g, ' ')}`)
+    return parts.join('\n')
+  }
+  if (p.kind === 'annotation_batch') {
+    const parts = [
+      `${header} [annotation_batch] batchId=${p.batchId} count=${p.annotationIds.length} annotationIds=${JSON.stringify(p.annotationIds)}`,
+    ]
+    if (p.triageDecision) parts.push(`  TriageDecision: ${p.triageDecision}`)
+    if (p.summary) parts.push(`  Summary: ${p.summary.replace(/\r?\n/g, ' ')}`)
+    return parts.join('\n')
+  }
+  if (p.kind === 'annotation_resolution') {
+    const parts = [
+      `${header} [annotation_resolution] status=${p.status} annotationIds=${JSON.stringify(p.annotationIds)}`,
+    ]
+    if (p.triageDecision) parts.push(`  TriageDecision: ${p.triageDecision}`)
+    if (p.specialistRole) parts.push(`  SpecialistRole: ${p.specialistRole}`)
+    if (p.note) parts.push(`  Note: ${p.note.replace(/\r?\n/g, ' ')}`)
+    return parts.join('\n')
   }
   return `${header} [card] cardId=${p.cardId} type=${p.card.type} status=${p.status}`
 }
@@ -2398,6 +2948,23 @@ export function buildFrontdeskPrompt(input: {
   lines.push(
     '6. **EXIT IMMEDIATELY**: Do NOT call `container_wait_reply` and do NOT wait for the Background Studio Team. Finish this turn immediately so the frontdesk stays instant and responsive for the next customer message.',
   )
+  lines.push('')
+  lines.push('## Coordinator Autonomous Triage Rules (Annotations & Parallel Specialists)')
+  lines.push(
+    '- Use `container_list_annotations` / `container_update_annotation` / `container_resolve_annotations` / `container_dispatch_specialist` when handling `annotation` or `annotation_batch` events:',
+  )
+  lines.push(
+    '  - **clarify** (`triageDecision: "clarify"`): When an annotation is ambiguous or conflicts with prior constraints without actionable parameters, update status to `triaged` (`triageDecision: "clarify"`) and ask a concise clarifying question or post a `clarification_form` card.',
+  )
+  lines.push(
+    '  - **batch** (`triageDecision: "batch"`): When multiple related annotations arrive together or target the same artifact section, group them under a shared `batchId` and dispatch 1 cohesive revision job.',
+  )
+  lines.push(
+    '  - **parallel_dispatch** (`triageDecision: "parallel_dispatch"`): When annotations span independent sections, domains, or work items, call `container_dispatch_specialist` with disjoint `targetScope` paths (e.g. `working/specialists/<role>_<id>/`) and a shared `waveId` so specialists execute concurrently without overwriting each other.',
+  )
+  lines.push(
+    '  - **auto_ack** (`triageDecision: "auto_ack"`): For positive approval/confirmation markers (`intent === "approve"`), call `container_resolve_annotations` (`status: "resolved"`, `triageDecision: "auto_ack"`) cleanly without waking background workers.',
+  )
 
   return `${lines.join('\n')}\n`
 }
@@ -2448,6 +3015,24 @@ export function buildWorkerPrompt(input: {
   lines.push('')
   lines.push('## Dispatched Studio Assignment')
   lines.push(`- Task Type: \`${input.dispatch.taskType}\``)
+  if (input.dispatch.dispatchId) {
+    lines.push(`- Dispatch ID: \`${input.dispatch.dispatchId}\``)
+  }
+  if (input.dispatch.waveId) {
+    lines.push(`- Wave ID: \`${input.dispatch.waveId}\``)
+  }
+  if (input.dispatch.specialistRole) {
+    lines.push(`- Specialist Role: \`${input.dispatch.specialistRole}\``)
+  }
+  if (input.dispatch.workItemId) {
+    lines.push(`- Work Item ID: \`${input.dispatch.workItemId}\``)
+  }
+  if (input.dispatch.targetScope) {
+    lines.push(`- Assigned Disjoint Target Scope: \`${input.dispatch.targetScope}\``)
+  }
+  if (input.dispatch.annotationIds && input.dispatch.annotationIds.length > 0) {
+    lines.push(`- Target Annotation IDs: ${input.dispatch.annotationIds.join(', ')}`)
+  }
   lines.push(`- Requested At: ${input.dispatch.requestedAt}`)
   if (input.dispatch.source) {
     lines.push(`- Dispatch Source: \`${input.dispatch.source}\``)
@@ -2492,6 +3077,15 @@ export function buildWorkerPrompt(input: {
   lines.push(
     '- Write intermediate work under `working/` and final deliverables under `deliverables/` inside the sandbox directory before publishing.',
   )
+  if (input.dispatch.taskType === 'assemble') {
+    lines.push(
+      '- **WAVE ASSEMBLER ROLE**: All parallel specialist jobs in this wave have completed. Inspect all specialist outputs under `working/specialists/`, merge them cleanly into `deliverables/`, publish via `container_publish_deliverables`, and mark completed annotations via `container_resolve_annotations`.',
+    )
+  } else if (input.dispatch.targetScope) {
+    lines.push(
+      `- **DISJOINT SPECIALIST BOUNDARY**: Write your outputs ONLY under \`${input.dispatch.targetScope}\`. Do NOT write to sibling specialist directories or overwrite \`deliverables/\` directly — the wave assembler merges specialist outputs once all parallel jobs finish.`,
+    )
+  }
   lines.push(
     `- **CHECK MID-FLIGHT NOTES BEFORE PUBLISHING**: Before finalizing outputs or calling \`container_publish_deliverables\` / \`container_post_card\`, check \`${notesPath}\` (if it exists) for any late-arriving customer instructions relayed by the Frontdesk while you were working, and incorporate them cleanly.`,
   )
@@ -2554,6 +3148,10 @@ export class AgentWatchDaemon {
   private readonly heartbeats: HeartbeatManager
   private readonly ownsHeartbeats: boolean
   private readonly customRunnerExecutor?: WatchRunnerExecutor
+  private readonly fetchImpl?: typeof fetch
+  private readonly bundleLookupFn?: (
+    hostname: string,
+  ) => Promise<Array<{ address: string; family: number }>>
   private readonly warmFrontdeskPool: AgyWarmFrontdeskPool
   private readonly logToStdout: boolean
   private readonly baseRetryMs: number
@@ -2566,8 +3164,12 @@ export class AgentWatchDaemon {
   private readonly frontdeskEvaluating = new Set<string>()
   private readonly frontdeskPendingRecheck = new Set<string>()
 
-  private readonly workerActiveRuns = new Set<string>()
+  private readonly workerActiveJobs = new Map<string, Set<string>>()
   private readonly workerRunPromises = new Map<string, Promise<void>>()
+  private readonly activeNotesBaseline = new Map<string, string>()
+  private readonly activeWaveJobs = new Map<string, Set<string>>()
+  private readonly activeWaveAnnotations = new Map<string, Set<string>>()
+  private workerLaunchQueue: Promise<void> = Promise.resolve()
 
   private readonly activeChildren = new Map<string, ChildProcess>()
   private readonly frontdeskRetryState = new Map<string, { failures: number; nextRetryAt: number }>()
@@ -2590,6 +3192,14 @@ export class AgentWatchDaemon {
 
   private containerCache: ContainerDefinition | null = null
   private catalogAttempted = false
+  private agentProfileCache: BridgeAgentProfileResponse | null = null
+  private agentProfileAttempted = false
+  private effectiveIsolationProfileId: string | undefined
+  private effectiveFrontdeskModel: string | undefined
+  private effectiveWorkerModel: string | undefined
+  private effectiveMaxSpecialistsPerProject: number
+  private profileInstructionsFile: string | undefined
+  private profileInstructionsText: string | null = null
   private stopController: AbortController | null = null
   private stopping = false
   private sseEnabled = false
@@ -2600,6 +3210,15 @@ export class AgentWatchDaemon {
     this.config = options.config
     this.mode = options.config.mode ?? 'dual'
     this.secretsToRedact = [options.config.token].filter(Boolean)
+    this.effectiveIsolationProfileId = options.config.isolationProfileId
+    this.effectiveFrontdeskModel = options.config.frontdeskModel
+    this.effectiveWorkerModel = options.config.workerModel
+    this.effectiveMaxSpecialistsPerProject = Math.max(
+      1,
+      options.config.maxConcurrentSpecialistsPerProject ?? DEFAULT_MAX_SPECIALISTS_PER_PROJECT,
+    )
+    this.fetchImpl = options.fetchImpl
+    this.bundleLookupFn = options.bundleLookupFn
     this.client =
       options.client ??
       new AgentBridgeClient({
@@ -2631,6 +3250,47 @@ export class AgentWatchDaemon {
     this.onLog = options.onLog
   }
 
+  private getSandboxOptions(): SandboxDirOptions {
+    return {
+      isolationProfileId: this.effectiveIsolationProfileId,
+      strictIsolation: this.config.strictIsolation,
+    }
+  }
+
+  private resolveProjectSandboxDir(projectId: string): string {
+    return getProjectSandboxDir(this.config.workDir, projectId, this.getSandboxOptions())
+  }
+
+  private getProjectActiveWorkerCount(projectId: string): number {
+    return this.workerActiveJobs.get(projectId)?.size ?? 0
+  }
+
+  private getTotalActiveWorkerJobs(): number {
+    let total = 0
+    for (const set of this.workerActiveJobs.values()) {
+      total += set.size
+    }
+    return total
+  }
+
+  private addActiveWorkerJob(projectId: string, dispatchId: string): void {
+    let set = this.workerActiveJobs.get(projectId)
+    if (!set) {
+      set = new Set()
+      this.workerActiveJobs.set(projectId, set)
+    }
+    set.add(dispatchId)
+  }
+
+  private removeActiveWorkerJob(projectId: string, dispatchId: string): void {
+    const set = this.workerActiveJobs.get(projectId)
+    if (!set) return
+    set.delete(dispatchId)
+    if (set.size === 0) {
+      this.workerActiveJobs.delete(projectId)
+    }
+  }
+
   private get maxConcurrentFrontdesk(): number {
     return Math.max(
       1,
@@ -2642,11 +3302,15 @@ export class AgentWatchDaemon {
   }
 
   private get maxConcurrentWorkers(): number {
-    return Math.max(1, this.config.maxConcurrentWorkers ?? this.config.maxConcurrentRuns)
+    return Math.max(1, this.config.maxConcurrentWorkers ?? DEFAULT_MAX_CONCURRENT_WORKERS)
+  }
+
+  private get maxConcurrentSpecialistsPerProject(): number {
+    return this.effectiveMaxSpecialistsPerProject
   }
 
   getActiveRuns(): string[] {
-    const combined = new Set<string>([...this.frontdeskActiveRuns, ...this.workerActiveRuns])
+    const combined = new Set<string>([...this.frontdeskActiveRuns, ...this.getWorkerActiveRuns()])
     return [...combined]
   }
 
@@ -2655,7 +3319,29 @@ export class AgentWatchDaemon {
   }
 
   getWorkerActiveRuns(): string[] {
-    return [...this.workerActiveRuns]
+    return [...this.workerActiveJobs.entries()]
+      .filter(([, set]) => set.size > 0)
+      .map(([projectId]) => projectId)
+  }
+
+  getWorkerActiveJobIds(projectId: string): string[] {
+    return [...(this.workerActiveJobs.get(projectId) ?? [])]
+  }
+
+  getEffectiveProfileSettings(): {
+    isolationProfileId: string | undefined
+    frontdeskModel: string | undefined
+    workerModel: string | undefined
+    maxConcurrentSpecialistsPerProject: number
+    profileInstructionsFile: string | undefined
+  } {
+    return {
+      isolationProfileId: this.effectiveIsolationProfileId,
+      frontdeskModel: this.effectiveFrontdeskModel,
+      workerModel: this.effectiveWorkerModel,
+      maxConcurrentSpecialistsPerProject: this.effectiveMaxSpecialistsPerProject,
+      profileInstructionsFile: this.profileInstructionsFile,
+    }
   }
 
   getActiveSseProjects(): string[] {
@@ -2733,10 +3419,11 @@ export class AgentWatchDaemon {
     const chained = prev.then(() => gate)
     this.stateMutexes.set(projectId, chained)
 
+    const sandboxOpts = this.getSandboxOptions()
     await prev
     try {
       const existing =
-        (await readWatchState(this.config.workDir, projectId)) ??
+        (await readWatchState(this.config.workDir, projectId, sandboxOpts)) ??
         fallbackBase ?? {
           version: 1,
           projectId,
@@ -2744,6 +3431,7 @@ export class AgentWatchDaemon {
           conversationId: null,
           frontdeskConversationId: null,
           workerConversationId: null,
+          specialistConversations: {},
           lastHandledSeq: 0,
           initialized: false,
           lastRunAt: null,
@@ -2757,7 +3445,7 @@ export class AgentWatchDaemon {
           transcriptCursors: {},
         }
       const next = updater(existing)
-      await writeWatchStateAtomic(this.config.workDir, next)
+      await writeWatchStateAtomic(this.config.workDir, next, sandboxOpts)
       return next
     } finally {
       release()
@@ -2765,6 +3453,99 @@ export class AgentWatchDaemon {
         this.stateMutexes.delete(projectId)
       }
     }
+  }
+
+  async ensureAgentProfileSynced(): Promise<BridgeAgentProfileResponse | null> {
+    if (this.agentProfileAttempted) {
+      return this.agentProfileCache
+    }
+    this.agentProfileAttempted = true
+    try {
+      const profile = await this.client.getAgentProfile()
+      this.agentProfileCache = profile
+      if (!profile) return null
+
+      const overrides = this.config.explicitOverrides
+      if (
+        !overrides?.isolationProfileId &&
+        !this.config.isolationProfileId &&
+        profile.isolationProfileId
+      ) {
+        this.effectiveIsolationProfileId = profile.isolationProfileId
+      }
+      const frontdeskWasExplicit =
+        overrides?.frontdeskModel ??
+        (this.config.frontdeskModel !== undefined &&
+          this.config.frontdeskModel !== DEFAULT_FRONTDESK_AGY_MODEL)
+      if (!frontdeskWasExplicit && profile.frontdeskModel) {
+        this.effectiveFrontdeskModel = profile.frontdeskModel
+      }
+      const workerWasExplicit =
+        overrides?.workerModel ??
+        (this.config.workerModel !== undefined &&
+          this.config.workerModel !== DEFAULT_WORKER_AGY_MODEL)
+      if (!workerWasExplicit && profile.workerModel) {
+        this.effectiveWorkerModel = profile.workerModel
+      }
+      const maxSpecWasExplicit =
+        overrides?.maxConcurrentSpecialists ??
+        this.config.maxConcurrentSpecialistsPerProject !== undefined
+      if (!maxSpecWasExplicit && profile.maxConcurrentSpecialists) {
+        this.effectiveMaxSpecialistsPerProject = Math.max(1, profile.maxConcurrentSpecialists)
+      }
+
+      const instructionsWasExplicit =
+        overrides?.instructionsFile ?? Boolean(this.config.instructionsFile)
+      if (!instructionsWasExplicit && (profile.instructionsMarkdown || profile.bundleRef)) {
+        try {
+          const verified = await fetchVerifiedBundleInstructions({
+            bundleRef: profile.bundleRef,
+            instructionsMarkdown: profile.instructionsMarkdown,
+            checksum: profile.checksum,
+            fetchImpl: this.fetchImpl,
+            lookupFn: this.bundleLookupFn,
+          })
+          if (verified) {
+            const safeProfileKey = sanitizeSegment(this.effectiveIsolationProfileId || 'default')
+            const targetPath = path.resolve(
+              this.config.workDir,
+              'profiles',
+              safeProfileKey,
+              'instructions.md',
+            )
+            await mkdir(path.dirname(targetPath), { recursive: true })
+            const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`
+            await writeFile(tmpPath, verified.markdown, 'utf8')
+            await rename(tmpPath, targetPath)
+            this.profileInstructionsFile = targetPath
+            this.profileInstructionsText = verified.markdown
+            this.log('INFO', 'agent_profile_bundle_synced', {
+              isolationProfileId: this.effectiveIsolationProfileId ?? 'default',
+              source: verified.source,
+              sha256: verified.sha256,
+              bytes: Buffer.byteLength(verified.markdown, 'utf8'),
+            })
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          this.log('WARN', 'agent_profile_bundle_rejected', {
+            error: redactSecrets(msg, this.secretsToRedact).slice(0, 300),
+          })
+        }
+      }
+
+      this.log('INFO', 'agent_profile_loaded', {
+        recipe: profile.recipe ?? 'none',
+        executionMode: profile.executionMode ?? 'local_bridge',
+        isolationProfileId: this.effectiveIsolationProfileId ?? 'default',
+        maxConcurrentSpecialists: this.effectiveMaxSpecialistsPerProject,
+      })
+    } catch (err) {
+      this.agentProfileAttempted = false
+      const msg = err instanceof Error ? err.message : String(err)
+      this.log('WARN', 'agent_profile_fetch_failed', { error: msg })
+    }
+    return this.agentProfileCache
   }
 
   private async ensureCatalogLoaded(): Promise<ContainerDefinition | null> {
@@ -2826,11 +3607,14 @@ export class AgentWatchDaemon {
   }
 
   private async loadCustomInstructions(): Promise<string | null> {
-    const file = this.config.instructionsFile
-    if (!file) return null
+    const file = this.config.instructionsFile ?? this.profileInstructionsFile
+    if (!file) return this.profileInstructionsText
     try {
       return await readFile(file, 'utf8')
     } catch (err) {
+      if (!this.config.instructionsFile && this.profileInstructionsText) {
+        return this.profileInstructionsText
+      }
       const msg = err instanceof Error ? err.message : String(err)
       this.log('WARN', 'instructions_file_unreadable', { file, error: msg })
       return null
@@ -2846,7 +3630,11 @@ export class AgentWatchDaemon {
     if (this.config.runner !== 'agy' || !conversationId) {
       return -1
     }
-    const existingState = await readWatchState(this.config.workDir, projectId)
+    const existingState = await readWatchState(
+      this.config.workDir,
+      projectId,
+      this.getSandboxOptions(),
+    )
     if (existingState && Object.prototype.hasOwnProperty.call(existingState.transcriptCursors, conversationId)) {
       return existingState.transcriptCursors[conversationId]!
     }
@@ -2975,7 +3763,11 @@ export class AgentWatchDaemon {
         outputTokens: result.usage.outputTokens,
       }
     } else if (this.config.runner === 'agy' && conversationId) {
-      const currentState = await readWatchState(this.config.workDir, projectId)
+      const currentState = await readWatchState(
+        this.config.workDir,
+        projectId,
+        this.getSandboxOptions(),
+      )
       const cursor = Math.max(
         baselineCursor,
         currentState?.transcriptCursors?.[conversationId] ?? -1,
@@ -3140,7 +3932,11 @@ export class AgentWatchDaemon {
       backoffMs = Math.min(MAX_SSE_RECONNECT_MS, backoffMs * 2)
 
       // Refresh cursor from durable disk state before reconnecting so we never miss or replay events
-      const state = await readWatchState(this.config.workDir, projectId)
+      const state = await readWatchState(
+        this.config.workDir,
+        projectId,
+        this.getSandboxOptions(),
+      )
       if (state && state.lastHandledSeq > cursor) {
         cursor = state.lastHandledSeq
       }
@@ -3175,6 +3971,7 @@ export class AgentWatchDaemon {
       idle: [],
     }
 
+    await this.ensureAgentProfileSynced()
     await this.ensureCatalogLoaded()
     await this.flushDirtyUsageReports()
     const { projects } = await this.client.listProjects({ limit: 100 })
@@ -3210,7 +4007,7 @@ export class AgentWatchDaemon {
       }
 
       // Quota guard #1: skip quota-blocked projects cleanly, close warm frontdesk pool,
-      // and leave `.ar-studio-dispatch.json` untouched so auto-unblock resumes pending work.
+      // and leave `.ar-studio-dispatch.json` / `.ar-studio-dispatches/*.json` untouched so auto-unblock resumes pending work.
       if (isProjectQuotaBlocked(project)) {
         this.heartbeats.stop(project.id)
         this.stopSseSubscription(project.id)
@@ -3223,21 +4020,21 @@ export class AgentWatchDaemon {
         activeWatchableIds.add(project.id)
       }
 
-      // In dual mode, also pick up any pending/queued `.ar-studio-dispatch.json` independently of Lane 1!
+      // In dual mode, also pick up any pending/queued `.ar-studio-dispatch.json` or `.ar-studio-dispatches/*.json` independently of Lane 1!
       if (this.mode === 'dual' && project.status !== 'draft') {
         const workerLaunched = await this.maybeLaunchPendingWorker(project, nowMs)
         if (workerLaunched) {
-          launchedWorkers.push(workerLaunched.promise)
+          launchedWorkers.push(...workerLaunched.promises)
           summary.workerTriggered.push(project.id)
         }
       }
 
-      // Reconcile stale remote `studioStatus: 'running'` if no local worker is active and no pending dispatch exists
+      // Reconcile stale remote `studioStatus: 'running'` if no local worker job is active and no pending dispatch exists
       if (
         project.studioStatus?.state === 'running' &&
-        !this.workerActiveRuns.has(project.id)
+        this.getProjectActiveWorkerCount(project.id) === 0
       ) {
-        const sandboxDir = getProjectSandboxDir(this.config.workDir, project.id)
+        const sandboxDir = this.resolveProjectSandboxDir(project.id)
         if (!(await hasPendingDispatchFile(sandboxDir))) {
           await this.client
             .updateStudioStatus(project.id, {
@@ -3345,7 +4142,8 @@ export class AgentWatchDaemon {
 
     this.frontdeskEvaluating.add(project.id)
     try {
-      const state = await readWatchState(this.config.workDir, project.id)
+      const sandboxOpts = this.getSandboxOptions()
+      const state = await readWatchState(this.config.workDir, project.id, sandboxOpts)
 
       if (state === null) {
         if (project.status === 'draft') {
@@ -3372,6 +4170,7 @@ export class AgentWatchDaemon {
             conversationId: null,
             frontdeskConversationId: null,
             workerConversationId: null,
+            specialistConversations: {},
             lastHandledSeq: latestAgentSeq,
             initialized: true,
             lastRunAt: null,
@@ -3384,7 +4183,7 @@ export class AgentWatchDaemon {
             lastWorkerError: null,
             transcriptCursors: {},
           }
-          await writeWatchStateAtomic(this.config.workDir, seededState)
+          await writeWatchStateAtomic(this.config.workDir, seededState, sandboxOpts)
 
           if (unansweredCustomerEvents.length === 0) {
             this.log('INFO', 'startup_seeded_idle', {
@@ -3454,6 +4253,7 @@ export class AgentWatchDaemon {
           conversationId: null,
           frontdeskConversationId: null,
           workerConversationId: null,
+          specialistConversations: {},
           lastHandledSeq: 0,
           initialized: false,
           lastRunAt: null,
@@ -3576,18 +4376,25 @@ export class AgentWatchDaemon {
     const lane: WatchLane = this.mode === 'dual' ? 'frontdesk' : 'single'
     const currentConversationId =
       lane === 'frontdesk' ? state.frontdeskConversationId : state.conversationId
-    const effectiveModel = resolveLaneModel(this.config, {
-      project,
-      sandboxDir: '',
-      promptFile: '',
-      promptText: '',
-      conversationId: currentConversationId,
-      reason,
-      lane,
-      newCustomerEvents,
-      lastEventSeq: targetSeq,
-      signal: new AbortController().signal,
-    })
+    const effectiveModel = resolveLaneModel(
+      {
+        ...this.config,
+        frontdeskModel: this.effectiveFrontdeskModel,
+        workerModel: this.effectiveWorkerModel,
+      },
+      {
+        project,
+        sandboxDir: '',
+        promptFile: '',
+        promptText: '',
+        conversationId: currentConversationId,
+        reason,
+        lane,
+        newCustomerEvents,
+        lastEventSeq: targetSeq,
+        signal: new AbortController().signal,
+      },
+    )
 
     try {
       // 1. Claim project (or renew lease if already owned by this agent)
@@ -3608,7 +4415,12 @@ export class AgentWatchDaemon {
       this.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
 
       // 2. Sync sandbox inputs & Vault metadata locally
-      const syncResult = await syncProjectSandbox(this.client, project.id, this.config.workDir)
+      const syncResult = await syncProjectSandbox(
+        this.client,
+        project.id,
+        this.config.workDir,
+        this.getSandboxOptions(),
+      )
 
       // 2b. Prepare voice attachments (match across downloaded+skipped, transcode .webm/.mp4 -> .mp3)
       const voiceAttachments = await prepareVoiceAttachmentsForTurn({
@@ -3622,6 +4434,7 @@ export class AgentWatchDaemon {
       const customInstructions = await this.loadCustomInstructions()
       let promptText: string
       let promptFile: string
+      const workerActiveNow = this.getProjectActiveWorkerCount(project.id) > 0
 
       if (lane === 'frontdesk') {
         const studioStatus = await readStudioStatus(syncResult.sandboxDir)
@@ -3635,7 +4448,7 @@ export class AgentWatchDaemon {
           conversationId: currentConversationId,
           priorHandledSeq: state.lastHandledSeq,
           studioStatus,
-          workerRunningNow: this.workerActiveRuns.has(project.id),
+          workerRunningNow: workerActiveNow,
           customInstructions,
           voiceAttachments,
         })
@@ -3673,7 +4486,7 @@ export class AgentWatchDaemon {
         eventSeqs: seqsSummary,
         targetSeq,
         downloadedFiles: syncResult.downloaded.length,
-        workerActive: this.workerActiveRuns.has(project.id),
+        workerActive: workerActiveNow,
       })
 
       // 3b. Snapshot baseline transcript cursor for pre-existing conversations before invoking runner
@@ -3698,6 +4511,8 @@ export class AgentWatchDaemon {
           reason,
           lane,
           model: effectiveModel,
+          isolationProfileId: this.effectiveIsolationProfileId,
+          strictIsolation: this.config.strictIsolation,
           newCustomerEvents,
           lastEventSeq: targetSeq,
         },
@@ -3776,7 +4591,7 @@ export class AgentWatchDaemon {
             const safetyDispatch = detectSafetyNetDispatch(newCustomerEvents, {
               project: projectAfterUsage,
               hasNonVoiceInputs: hasNonVoiceInputFiles(syncResult),
-              workerRunningNow: this.workerActiveRuns.has(project.id),
+              workerRunningNow: this.getProjectActiveWorkerCount(project.id) > 0,
             })
             if (safetyDispatch) {
               await writeStudioDispatchAtomic(syncResult.sandboxDir, safetyDispatch)
@@ -3859,74 +4674,285 @@ export class AgentWatchDaemon {
 
   // ---- Lane 2: Asynchronous Background Studio Worker -----------------------------------------------------
 
+  private withWorkerLaunchLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.workerLaunchQueue.then(fn, fn)
+    this.workerLaunchQueue = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
   private async maybeLaunchPendingWorker(
     project: Project,
     nowMs: number,
-  ): Promise<{ promise: Promise<void> } | null> {
-    if (this.stopping || this.mode !== 'dual') return null
-    if (isProjectQuotaBlocked(project)) return null
-    const sandboxDir = getProjectSandboxDir(this.config.workDir, project.id)
+  ): Promise<{ promises: Promise<void>[] } | null> {
+    return this.withWorkerLaunchLock(async () => {
+      if (this.stopping || this.mode !== 'dual') return null
+      if (isProjectQuotaBlocked(project)) return null
+      const sandboxDir = this.resolveProjectSandboxDir(project.id)
 
-    if (!(await hasPendingDispatchFile(sandboxDir))) {
-      return null
-    }
-
-    if (this.workerActiveRuns.has(project.id)) {
-      const curStatus = await readStudioStatus(sandboxDir)
-      if (!curStatus.queuedDispatch) {
-        await writeStudioStatusAtomic(sandboxDir, {
-          ...curStatus,
-          queuedDispatch: true,
-          updatedAt: new Date().toISOString(),
-        })
-        this.log('INFO', 'worker_dispatch_queued', { projectId: project.id })
+      if (!(await hasPendingDispatchFile(sandboxDir))) {
+        return null
       }
-      return null
+
+      const retry = this.workerRetryState.get(project.id)
+      if (retry && nowMs < retry.nextRetryAt) {
+        return null
+      }
+
+      const activeForProject = this.getProjectActiveWorkerCount(project.id)
+      const totalActive = this.getTotalActiveWorkerJobs()
+      const availableProjectSlots = Math.max(0, this.maxConcurrentSpecialistsPerProject - activeForProject)
+      const availableGlobalSlots = Math.max(0, this.maxConcurrentWorkers - totalActive)
+      const maxToClaim = Math.min(availableProjectSlots, availableGlobalSlots)
+
+      if (maxToClaim <= 0) {
+        if (activeForProject > 0) {
+          const curStatus = await readStudioStatus(sandboxDir)
+          if (!curStatus.queuedDispatch) {
+            await writeStudioStatusAtomic(sandboxDir, {
+              ...curStatus,
+              queuedDispatch: true,
+              updatedAt: new Date().toISOString(),
+            })
+            this.log('INFO', 'worker_dispatch_queued', { projectId: project.id })
+          }
+        }
+        return null
+      }
+
+      const activeJobIds = this.workerActiveJobs.get(project.id) ?? new Set<string>()
+      const claimedList = await claimQueuedStudioDispatches(sandboxDir, {
+        maxToClaim,
+        activeJobIds,
+      })
+
+      if (claimedList.length === 0) {
+        if (activeForProject > 0 && (await hasPendingDispatchFile(sandboxDir))) {
+          const curStatus = await readStudioStatus(sandboxDir)
+          if (!curStatus.queuedDispatch) {
+            await writeStudioStatusAtomic(sandboxDir, {
+              ...curStatus,
+              queuedDispatch: true,
+              updatedAt: new Date().toISOString(),
+            })
+            this.log('INFO', 'worker_dispatch_queued', { projectId: project.id })
+          }
+        }
+        return null
+      }
+
+      const promises = claimedList.map((item) =>
+        this.launchWorkerTurn({
+          project,
+          sandboxDir,
+          dispatch: item.dispatch,
+          dispatchId: item.dispatchId,
+          inflightPath: item.inflightPath,
+          requeuePath: item.requeuePath,
+        }),
+      )
+
+      return { promises }
+    })
+  }
+
+  private addActiveWaveJob(projectId: string, safeWaveId: string, dispatchId: string): void {
+    const waveKey = `${projectId}:${safeWaveId}`
+    let set = this.activeWaveJobs.get(waveKey)
+    if (!set) {
+      set = new Set()
+      this.activeWaveJobs.set(waveKey, set)
+    }
+    set.add(dispatchId)
+  }
+
+  private removeActiveWaveJob(projectId: string, safeWaveId: string, dispatchId: string): void {
+    const waveKey = `${projectId}:${safeWaveId}`
+    const set = this.activeWaveJobs.get(waveKey)
+    if (!set) return
+    set.delete(dispatchId)
+    if (set.size === 0) {
+      this.activeWaveJobs.delete(waveKey)
+    }
+  }
+
+  private async maybeEnqueueWaveAssemblerForWave(
+    projectId: string,
+    sandboxDir: string,
+    waveId: string,
+    finishedDispatch?: StudioDispatchRequest,
+  ): Promise<void> {
+    const safeWaveId = sanitizeSegment(waveId)
+    const waveKey = `${projectId}:${safeWaveId}`
+    if ((this.activeWaveJobs.get(waveKey)?.size ?? 0) > 0) return
+    if (await hasRemainingWaveDispatches(sandboxDir, safeWaveId)) return
+
+    const wavePath = resolveSafeSandboxPath(sandboxDir, STUDIO_WAVES_DIR, `${safeWaveId}.json`)
+    let waveDoc: StudioWaveManifest = {
+      waveId: safeWaveId,
+      projectId,
+      createdAt: new Date().toISOString(),
+      assembleQueued: false,
+      dispatchIds: finishedDispatch?.dispatchId ? [finishedDispatch.dispatchId] : [],
+      annotationIds: finishedDispatch?.annotationIds ?? [],
+    }
+    try {
+      const raw = await readFile(wavePath, 'utf8')
+      const parsed = JSON.parse(raw) as Partial<StudioWaveManifest>
+      if (parsed && typeof parsed === 'object') {
+        waveDoc = {
+          waveId: parsed.waveId ?? safeWaveId,
+          projectId: parsed.projectId ?? projectId,
+          createdAt: parsed.createdAt ?? waveDoc.createdAt,
+          assembleQueued: Boolean(parsed.assembleQueued),
+          dispatchIds: Array.isArray(parsed.dispatchIds) ? parsed.dispatchIds : waveDoc.dispatchIds,
+          annotationIds: Array.isArray(parsed.annotationIds)
+            ? parsed.annotationIds
+            : waveDoc.annotationIds,
+        }
+      }
+    } catch {
+      // Wave manifest optional if coordinator wrote dispatch files directly
     }
 
-    const retry = this.workerRetryState.get(project.id)
-    if (retry && nowMs < retry.nextRetryAt) {
-      return null
+    if (waveDoc.assembleQueued) return
+
+    const projectActive = this.workerActiveJobs.get(projectId)
+    if (projectActive && waveDoc.dispatchIds.some((id) => projectActive.has(id))) {
+      return
     }
 
-    if (this.workerActiveRuns.size >= this.maxConcurrentWorkers) {
-      return null
+    const trackedWaveAnns = [...(this.activeWaveAnnotations.get(waveKey) ?? [])]
+    const mergedAnnotationIds = Array.from(
+      new Set([
+        ...(waveDoc.annotationIds ?? []),
+        ...trackedWaveAnns,
+        ...(finishedDispatch?.annotationIds ?? []),
+      ]),
+    )
+    this.activeWaveAnnotations.delete(waveKey)
+    const updatedWave: StudioWaveManifest = {
+      ...waveDoc,
+      assembleQueued: true,
+      annotationIds: mergedAnnotationIds,
     }
+    await mkdir(path.dirname(wavePath), { recursive: true })
+    const tmpWave = `${wavePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+    await writeFile(tmpWave, `${JSON.stringify(updatedWave, null, 2)}\n`, 'utf8')
+    await renameWithRetry(tmpWave, wavePath)
 
-    const claimedDispatch = await claimStudioDispatchAtomic(sandboxDir)
-    if (!claimedDispatch) {
-      return null
-    }
+    const assembleDispatchId = await writeQueuedSpecialistDispatchAtomic(sandboxDir, {
+      dispatchId: `assemble_${safeWaveId}`,
+      waveId: safeWaveId,
+      taskType: 'assemble',
+      specialistRole: 'assembler',
+      targetScope: 'deliverables',
+      ...(mergedAnnotationIds.length > 0 ? { annotationIds: mergedAnnotationIds } : {}),
+      summary: `Wave ${safeWaveId} specialists completed. Merge outputs from working/specialists/ into deliverables/, publish via container_publish_deliverables, and resolve completed annotations via container_resolve_annotations.`,
+      requestedAt: new Date().toISOString(),
+      source: 'coordinator',
+    })
 
-    return {
-      promise: this.launchWorkerTurn({
-        project,
-        sandboxDir,
-        dispatch: claimedDispatch.dispatch,
-        inflightPath: claimedDispatch.inflightPath,
-      }),
-    }
+    this.log('INFO', 'wave_assembler_enqueued', {
+      projectId,
+      waveId: safeWaveId,
+      assembleDispatchId,
+      annotationCount: mergedAnnotationIds.length,
+    })
   }
 
   private launchWorkerTurn(params: {
     project: Project
     sandboxDir: string
     dispatch: StudioDispatchRequest
+    dispatchId: string
     inflightPath: string
+    requeuePath: string
   }): Promise<void> {
-    const { project } = params
-    this.workerActiveRuns.add(project.id)
-    const runPromise = this.executeWorkerTurn(params).finally(async () => {
-      this.workerActiveRuns.delete(project.id)
-      this.workerRunPromises.delete(project.id)
-      // Immediately claim & launch any follow-up dispatch queued while this worker ran
-      // BEFORE this runPromise settles so waitForIdle() / --once never observe a race gap.
-      if (!this.stopping) {
-        const latestProject = this.knownProjects.get(project.id) ?? project
-        await this.maybeLaunchPendingWorker(latestProject, Date.now())
+    const { project, dispatch, dispatchId, sandboxDir } = params
+    const jobKey = `${project.id}:${dispatchId}`
+    const safeWaveId =
+      dispatch.waveId?.trim() && dispatch.taskType !== 'assemble'
+        ? sanitizeSegment(dispatch.waveId.trim())
+        : null
+    this.addActiveWorkerJob(project.id, dispatchId)
+    if (safeWaveId) {
+      this.addActiveWaveJob(project.id, safeWaveId, dispatchId)
+      if (dispatch.annotationIds?.length) {
+        const waveKey = `${project.id}:${safeWaveId}`
+        let set = this.activeWaveAnnotations.get(waveKey)
+        if (!set) {
+          set = new Set()
+          this.activeWaveAnnotations.set(waveKey, set)
+        }
+        for (const annId of dispatch.annotationIds) {
+          set.add(annId)
+        }
       }
-    })
-    this.workerRunPromises.set(project.id, runPromise)
+    }
+    const runPromise = this.executeWorkerTurn(params)
+      .then((ok) => ok)
+      .catch(() => false)
+      .then(async (ok) => {
+        this.removeActiveWorkerJob(project.id, dispatchId)
+        if (safeWaveId) {
+          this.removeActiveWaveJob(project.id, safeWaveId, dispatchId)
+        }
+        this.workerRunPromises.delete(jobKey)
+
+        // Trigger wave assembler for this wave AND any other drained wave manifests on this project
+        if (!this.stopping && ok) {
+          const checkedWaves = new Set<string>()
+          if (safeWaveId) {
+            checkedWaves.add(safeWaveId)
+            await this.maybeEnqueueWaveAssemblerForWave(project.id, sandboxDir, safeWaveId, dispatch)
+          }
+          for (const manifestWaveId of await listWaveManifestIds(sandboxDir)) {
+            if (checkedWaves.has(manifestWaveId)) continue
+            checkedWaves.add(manifestWaveId)
+            await this.maybeEnqueueWaveAssemblerForWave(project.id, sandboxDir, manifestWaveId)
+          }
+        }
+
+        // Reconcile consumed mid-flight notes ONLY after the last active worker job finishes
+        // AND no pending dispatch files remain on disk (including queued specialists or assemblers).
+        if (
+          this.getProjectActiveWorkerCount(project.id) === 0 &&
+          !(await hasPendingDispatchFile(sandboxDir))
+        ) {
+          const consumedNotes = this.activeNotesBaseline.get(project.id)
+          if (consumedNotes !== undefined) {
+            this.activeNotesBaseline.delete(project.id)
+            await this.reconcileConsumedStudioNotes(sandboxDir, consumedNotes, project.id)
+          }
+        }
+
+        // Immediately claim & launch any follow-up or assembler dispatch queued while this worker ran
+        // BEFORE this runPromise settles so waitForIdle() / --once never observe a race gap.
+        if (!this.stopping) {
+          const latestProject = this.knownProjects.get(project.id) ?? project
+          await this.maybeLaunchPendingWorker(latestProject, Date.now())
+          // If global worker slots remain available, wake any other known projects waiting on maxConcurrentWorkers
+          if (this.getTotalActiveWorkerJobs() < this.maxConcurrentWorkers) {
+            for (const other of this.knownProjects.values()) {
+              if (this.stopping || this.getTotalActiveWorkerJobs() >= this.maxConcurrentWorkers) {
+                break
+              }
+              if (
+                other.id === project.id ||
+                other.status === 'draft' ||
+                TERMINAL_PROJECT_STATUSES.has(other.status)
+              ) {
+                continue
+              }
+              await this.maybeLaunchPendingWorker(other, Date.now())
+            }
+          }
+        }
+      })
+    this.workerRunPromises.set(jobKey, runPromise)
     return runPromise
   }
 
@@ -3934,42 +4960,54 @@ export class AgentWatchDaemon {
     project: Project
     sandboxDir: string
     dispatch: StudioDispatchRequest
+    dispatchId: string
     inflightPath: string
-  }): Promise<void> {
-    const { project, sandboxDir, dispatch, inflightPath } = params
+    requeuePath: string
+  }): Promise<boolean> {
+    const { project, sandboxDir, dispatch, dispatchId, inflightPath, requeuePath } = params
     const startedAt = Date.now()
     const startedAtIso = new Date(startedAt).toISOString()
+    const roleKey = dispatch.specialistRole?.trim() || 'default'
 
     try {
       // 1. Ensure active project lease & heartbeat while background studio works
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
       this.knownProjects.set(project.id, claimed.project)
 
-      // Quota guard #5: post-claim check in worker — preserve `.ar-studio-dispatch.json` for auto-unblock!
+      // Quota guard #5: post-claim check in worker — preserve dispatch for auto-unblock!
       if (isProjectQuotaBlocked(claimed.project)) {
-        const hasNewerDispatch = await hasPendingDispatchFile(sandboxDir)
-        if (!hasNewerDispatch) {
-          await rename(inflightPath, path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)).catch(() => {})
-        } else {
+        const hasNewer = await hasLegacyPendingDispatchFile(sandboxDir)
+        if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewer) {
           await rm(inflightPath, { force: true }).catch(() => {})
+        } else {
+          await rename(inflightPath, requeuePath).catch(() => {})
         }
         this.heartbeats.stop(project.id)
         this.warmFrontdeskPool.closeProject(project.id)
         this.log('INFO', 'worker_aborted_quota_blocked', {
           projectId: project.id,
+          dispatchId,
           taskType: dispatch.taskType,
           quotaStatus: claimed.project.usageSummary?.quotaStatus ?? 'blocked',
         })
-        return
+        return false
       }
       this.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
 
       // 2. Sync latest sandbox inputs & Vault files
-      const syncResult = await syncProjectSandbox(this.client, project.id, this.config.workDir)
+      const sandboxOpts = this.getSandboxOptions()
+      const syncResult = await syncProjectSandbox(
+        this.client,
+        project.id,
+        this.config.workDir,
+        sandboxOpts,
+      )
 
-      // 3. Read worker conversation state + snapshot any mid-flight customer notes
-      const watchState = await readWatchState(this.config.workDir, project.id)
-      const workerConversationId = watchState?.workerConversationId ?? null
+      // 3. Read specialist conversation state + snapshot any mid-flight customer notes
+      const watchState = await readWatchState(this.config.workDir, project.id, sandboxOpts)
+      const specialistConversationId =
+        watchState?.specialistConversations?.[roleKey] ??
+        (roleKey === 'default' ? watchState?.workerConversationId ?? null : null)
       const notesBefore = await readStudioNotes(syncResult.sandboxDir)
       const prevStatus = await readStudioStatus(syncResult.sandboxDir)
 
@@ -3997,7 +5035,7 @@ export class AgentWatchDaemon {
         lastWorkerStatus: 'running',
       }))
 
-      // 4. Build worker prompt & write to dedicated `.ar-worker-prompt.md`
+      // 4. Build worker prompt & write to isolated per-job prompt file
       const customInstructions = await this.loadCustomInstructions()
       const promptText = buildWorkerPrompt({
         container: this.containerCache,
@@ -4006,42 +5044,57 @@ export class AgentWatchDaemon {
         syncResult,
         dispatch,
         studioNotes: notesBefore,
-        conversationId: workerConversationId,
+        conversationId: specialistConversationId,
         customInstructions,
       })
-      const promptFile = path.join(syncResult.sandboxDir, WORKER_PROMPT_FILENAME)
+      const safeDispatchId = sanitizeSegment(dispatchId)
+      const promptFilename =
+        safeDispatchId === 'default'
+          ? WORKER_PROMPT_FILENAME
+          : `.ar-worker-prompt-${safeDispatchId}.md`
+      const promptFile = path.join(syncResult.sandboxDir, promptFilename)
       await writeFile(promptFile, promptText, 'utf8')
 
-      const effectiveModel = resolveLaneModel(this.config, {
-        project: claimed.project,
-        sandboxDir: syncResult.sandboxDir,
-        promptFile,
-        promptText,
-        conversationId: workerConversationId,
-        reason: 'studio_dispatch',
-        lane: 'worker',
-        dispatch,
-        newCustomerEvents: [],
-        lastEventSeq: claimed.project.lastEventSeq,
-        signal: new AbortController().signal,
-      })
+      const effectiveModel = resolveLaneModel(
+        {
+          ...this.config,
+          frontdeskModel: this.effectiveFrontdeskModel,
+          workerModel: this.effectiveWorkerModel,
+        },
+        {
+          project: claimed.project,
+          sandboxDir: syncResult.sandboxDir,
+          promptFile,
+          promptText,
+          conversationId: specialistConversationId,
+          reason: 'studio_dispatch',
+          lane: 'worker',
+          dispatch,
+          newCustomerEvents: [],
+          lastEventSeq: claimed.project.lastEventSeq,
+          signal: new AbortController().signal,
+        },
+      )
 
       this.log('INFO', 'worker_start', {
         projectId: project.id,
         lane: 'worker',
+        dispatchId,
+        specialistRole: roleKey,
+        waveId: dispatch.waveId ?? undefined,
         taskType: dispatch.taskType,
         source: dispatch.source ?? 'frontdesk',
         runner: this.config.runner,
         model: effectiveModel ?? 'default',
-        resume: Boolean(workerConversationId),
-        conversationId: workerConversationId ?? 'new',
+        resume: Boolean(specialistConversationId),
+        conversationId: specialistConversationId ?? 'new',
         hasNotes: notesBefore.trim().length > 0,
       })
 
-      // 4b. Snapshot baseline transcript cursor for pre-existing worker conversation before invoking runner
+      // 4b. Snapshot baseline transcript cursor for pre-existing specialist conversation before invoking runner
       const baselineCursor = await this.snapshotBaselineTranscriptCursorIfNeeded(
         project.id,
-        workerConversationId,
+        specialistConversationId,
       )
 
       // 5. Execute flagship Background Studio Worker turn
@@ -4051,10 +5104,12 @@ export class AgentWatchDaemon {
           sandboxDir: syncResult.sandboxDir,
           promptFile,
           promptText,
-          conversationId: workerConversationId,
+          conversationId: specialistConversationId,
           reason: 'studio_dispatch',
           lane: 'worker',
           model: effectiveModel,
+          isolationProfileId: this.effectiveIsolationProfileId,
+          strictIsolation: this.config.strictIsolation,
           dispatch,
           newCustomerEvents: [],
           lastEventSeq: claimed.project.lastEventSeq,
@@ -4062,7 +5117,7 @@ export class AgentWatchDaemon {
         this.config.runTimeoutMs,
       )
 
-      const nextWorkerConversationId = result.conversationId ?? workerConversationId
+      const nextWorkerConversationId = result.conversationId ?? specialistConversationId
       const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
       const finishedAtIso = new Date().toISOString()
 
@@ -4073,7 +5128,7 @@ export class AgentWatchDaemon {
         conversationId: nextWorkerConversationId,
         baselineCursor,
         result,
-        turnKey: `${(watchState?.workerTurnCount ?? 0) + 1}:${dispatch.taskType}:${startedAt}`,
+        turnKey: `${(watchState?.workerTurnCount ?? 0) + 1}:${dispatchId}:${dispatch.taskType}:${startedAt}`,
         model: effectiveModel,
       })
 
@@ -4081,13 +5136,22 @@ export class AgentWatchDaemon {
         await rm(inflightPath, { force: true }).catch(() => {})
         this.workerRetryState.delete(project.id)
 
-        // Preserve any brand-new mid-flight notes appended while the worker was running,
-        // while clearing the notes prefix that was already handed to this completed run.
-        await this.reconcileConsumedStudioNotes(syncResult.sandboxDir, notesBefore)
+        // Defer `.ar-studio-notes.md` cleanup until the last concurrent worker job finishes
+        if (notesBefore) {
+          const prevRecorded = this.activeNotesBaseline.get(project.id) ?? ''
+          if (notesBefore.length >= prevRecorded.length) {
+            this.activeNotesBaseline.set(project.id, notesBefore)
+          }
+        }
 
         const updatedState = await this.updateWatchStateAtomic(project.id, (cur) => ({
           ...cur,
-          workerConversationId: nextWorkerConversationId,
+          workerConversationId:
+            roleKey === 'default' ? nextWorkerConversationId : cur.workerConversationId,
+          specialistConversations: {
+            ...cur.specialistConversations,
+            ...(nextWorkerConversationId ? { [roleKey]: nextWorkerConversationId } : {}),
+          },
           workerTurnCount: cur.workerTurnCount + 1,
           lastWorkerRunAt: finishedAtIso,
           lastWorkerStatus: 'ok',
@@ -4095,33 +5159,38 @@ export class AgentWatchDaemon {
         }))
 
         const queued = await hasPendingDispatchFile(syncResult.sandboxDir)
+        const otherJobsRunning = (this.workerActiveJobs.get(project.id)?.size ?? 0) > 1
         const completionSummary = `${dispatch.taskType}: ${dispatch.summary}`.slice(0, 400)
-        await writeStudioStatusAtomic(syncResult.sandboxDir, {
-          state: 'idle',
-          currentTaskType: null,
-          currentTaskSummary: null,
-          startedAt: null,
-          lastCompletedSummary: completionSummary,
-          lastCompletedAt: finishedAtIso,
-          lastStatus: 'ok',
-          lastError: null,
-          workerTurnCount: updatedState.workerTurnCount,
-          queuedDispatch: queued,
-          updatedAt: finishedAtIso,
-        })
-
-        await this.client
-          .updateStudioStatus(project.id, {
+        if (!otherJobsRunning) {
+          await writeStudioStatusAtomic(syncResult.sandboxDir, {
             state: 'idle',
-            taskType: null,
-            summary: completionSummary,
+            currentTaskType: null,
+            currentTaskSummary: null,
             startedAt: null,
+            lastCompletedSummary: completionSummary,
+            lastCompletedAt: finishedAtIso,
+            lastStatus: 'ok',
+            lastError: null,
+            workerTurnCount: updatedState.workerTurnCount,
+            queuedDispatch: queued,
+            updatedAt: finishedAtIso,
           })
-          .catch(() => {})
+
+          await this.client
+            .updateStudioStatus(project.id, {
+              state: 'idle',
+              taskType: null,
+              summary: completionSummary,
+              startedAt: null,
+            })
+            .catch(() => {})
+        }
 
         this.log('INFO', 'worker_finish', {
           projectId: project.id,
           lane: 'worker',
+          dispatchId,
+          specialistRole: roleKey,
           taskType: dispatch.taskType,
           status: 'ok',
           exitCode: result.exitCode,
@@ -4130,6 +5199,7 @@ export class AgentWatchDaemon {
           workerTurnCount: updatedState.workerTurnCount,
           queuedNext: queued,
         })
+        return true
       } else {
         const errorText = redactSecrets(
           result.errorMessage ||
@@ -4138,36 +5208,92 @@ export class AgentWatchDaemon {
           this.secretsToRedact,
         )
         // Re-queue inflight dispatch if no newer dispatch superseded it so transient errors auto-retry
-        const hasNewerDispatch = await hasPendingDispatchFile(syncResult.sandboxDir)
-        if (!hasNewerDispatch) {
-          await rename(inflightPath, path.join(syncResult.sandboxDir, STUDIO_DISPATCH_FILENAME)).catch(
-            () => {},
-          )
-        } else {
+        const hasNewerLegacy = await hasLegacyPendingDispatchFile(syncResult.sandboxDir)
+        if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewerLegacy) {
           await rm(inflightPath, { force: true }).catch(() => {})
+        } else {
+          await rename(inflightPath, requeuePath).catch(() => {})
         }
 
         const updatedState = await this.updateWatchStateAtomic(project.id, (cur) => ({
           ...cur,
-          workerConversationId: nextWorkerConversationId,
+          workerConversationId:
+            roleKey === 'default' ? nextWorkerConversationId : cur.workerConversationId,
+          specialistConversations: {
+            ...cur.specialistConversations,
+            ...(nextWorkerConversationId ? { [roleKey]: nextWorkerConversationId } : {}),
+          },
           lastWorkerRunAt: finishedAtIso,
           lastWorkerStatus: 'error',
           lastWorkerError: errorText.slice(0, 500),
         }))
         this.recordRetryBackoff(this.workerRetryState, project.id)
 
-        await writeStudioStatusAtomic(syncResult.sandboxDir, {
-          ...(await readStudioStatus(syncResult.sandboxDir)),
+        const otherJobsRunning = (this.workerActiveJobs.get(project.id)?.size ?? 0) > 1
+        if (!otherJobsRunning) {
+          await writeStudioStatusAtomic(syncResult.sandboxDir, {
+            ...(await readStudioStatus(syncResult.sandboxDir)),
+            state: 'idle',
+            currentTaskType: null,
+            currentTaskSummary: null,
+            startedAt: null,
+            lastStatus: 'error',
+            lastError: errorText.slice(0, 300),
+            workerTurnCount: updatedState.workerTurnCount,
+            queuedDispatch: await hasPendingDispatchFile(syncResult.sandboxDir),
+            updatedAt: finishedAtIso,
+          })
+
+          await this.client
+            .updateStudioStatus(project.id, {
+              state: 'idle',
+              taskType: null,
+              summary: null,
+              startedAt: null,
+            })
+            .catch(() => {})
+        }
+
+        this.log('ERROR', 'worker_finish', {
+          projectId: project.id,
+          lane: 'worker',
+          dispatchId,
+          specialistRole: roleKey,
+          taskType: dispatch.taskType,
+          status: result.timedOut ? 'timeout' : 'error',
+          exitCode: result.exitCode,
+          durationMs: result.durationMs,
+          conversationId: nextWorkerConversationId ?? 'none',
+          error: errorText.slice(0, 300),
+        })
+        return false
+      }
+    } catch (err) {
+      const durationMs = Date.now() - startedAt
+      const msg = redactSecrets(
+        err instanceof Error ? err.message : String(err),
+        this.secretsToRedact,
+      )
+      const hasNewerLegacy = await hasLegacyPendingDispatchFile(sandboxDir)
+      if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewerLegacy) {
+        await rm(inflightPath, { force: true }).catch(() => {})
+      } else {
+        await rename(inflightPath, requeuePath).catch(() => {})
+      }
+      this.recordRetryBackoff(this.workerRetryState, project.id)
+      const otherJobsRunning = (this.workerActiveJobs.get(project.id)?.size ?? 0) > 1
+      if (!otherJobsRunning) {
+        await writeStudioStatusAtomic(sandboxDir, {
+          ...(await readStudioStatus(sandboxDir)),
           state: 'idle',
           currentTaskType: null,
           currentTaskSummary: null,
           startedAt: null,
           lastStatus: 'error',
-          lastError: errorText.slice(0, 300),
-          workerTurnCount: updatedState.workerTurnCount,
-          queuedDispatch: await hasPendingDispatchFile(syncResult.sandboxDir),
-          updatedAt: finishedAtIso,
-        })
+          lastError: msg.slice(0, 300),
+          queuedDispatch: await hasPendingDispatchFile(sandboxDir),
+          updatedAt: new Date().toISOString(),
+        }).catch(() => {})
 
         await this.client
           .updateStudioStatus(project.id, {
@@ -4177,66 +5303,27 @@ export class AgentWatchDaemon {
             startedAt: null,
           })
           .catch(() => {})
-
-        this.log('ERROR', 'worker_finish', {
-          projectId: project.id,
-          lane: 'worker',
-          taskType: dispatch.taskType,
-          status: result.timedOut ? 'timeout' : 'error',
-          exitCode: result.exitCode,
-          durationMs: result.durationMs,
-          conversationId: nextWorkerConversationId ?? 'none',
-          error: errorText.slice(0, 300),
-        })
       }
-    } catch (err) {
-      const durationMs = Date.now() - startedAt
-      const msg = redactSecrets(
-        err instanceof Error ? err.message : String(err),
-        this.secretsToRedact,
-      )
-      const hasNewerDispatch = await hasPendingDispatchFile(sandboxDir)
-      if (!hasNewerDispatch) {
-        await rename(inflightPath, path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)).catch(() => {})
-      } else {
-        await rm(inflightPath, { force: true }).catch(() => {})
-      }
-      this.recordRetryBackoff(this.workerRetryState, project.id)
-      await writeStudioStatusAtomic(sandboxDir, {
-        ...(await readStudioStatus(sandboxDir)),
-        state: 'idle',
-        currentTaskType: null,
-        currentTaskSummary: null,
-        startedAt: null,
-        lastStatus: 'error',
-        lastError: msg.slice(0, 300),
-        queuedDispatch: await hasPendingDispatchFile(sandboxDir),
-        updatedAt: new Date().toISOString(),
-      }).catch(() => {})
-
-      await this.client
-        .updateStudioStatus(project.id, {
-          state: 'idle',
-          taskType: null,
-          summary: null,
-          startedAt: null,
-        })
-        .catch(() => {})
 
       this.log('ERROR', 'worker_exception', {
         projectId: project.id,
         lane: 'worker',
+        dispatchId,
         durationMs,
         error: msg.slice(0, 300),
       })
+      return false
     }
   }
 
   private async reconcileConsumedStudioNotes(
     sandboxDir: string,
     notesBefore: string,
+    projectId?: string,
   ): Promise<void> {
     if (!notesBefore) return
+    if (projectId && this.getProjectActiveWorkerCount(projectId) > 0) return
+    if (await hasPendingDispatchFile(sandboxDir)) return
     const notesPath = path.join(sandboxDir, STUDIO_NOTES_FILENAME)
     const notesAfter = await readStudioNotes(sandboxDir)
     if (!notesAfter) return
@@ -4329,7 +5416,7 @@ export class AgentWatchDaemon {
   private spawnCliRunner(req: RunnerTurnRequest): Promise<RunnerTurnResult> {
     const startedAt = Date.now()
     const built = buildRunnerCommand(this.config, req)
-    const childKey = `${req.lane ?? 'single'}:${req.project.id}`
+    const childKey = `${req.lane ?? 'single'}:${req.project.id}:${req.dispatch?.dispatchId ?? 'default'}`
 
     return new Promise<RunnerTurnResult>((resolve) => {
       let stdout = ''
@@ -4442,6 +5529,7 @@ export class AgentWatchDaemon {
     this.sseEnabled = !this.config.once && (this.config.useSse ?? true)
 
     await mkdir(this.config.workDir, { recursive: true })
+    await this.ensureAgentProfileSynced()
     this.log('INFO', 'watch_started', {
       url: this.config.url,
       agentId: this.config.agentId,
@@ -4451,15 +5539,16 @@ export class AgentWatchDaemon {
       model: this.config.model ?? 'default',
       frontdeskModel:
         this.mode === 'dual'
-          ? (this.config.frontdeskModel ??
+          ? (this.effectiveFrontdeskModel ??
             (this.config.runner === 'agy' ? DEFAULT_FRONTDESK_AGY_MODEL : this.config.model ?? 'default'))
           : 'n/a',
       workerModel:
         this.mode === 'dual'
-          ? (this.config.workerModel ??
+          ? (this.effectiveWorkerModel ??
             this.config.model ??
             (this.config.runner === 'agy' ? DEFAULT_WORKER_AGY_MODEL : 'default'))
           : 'n/a',
+      isolationProfileId: this.effectiveIsolationProfileId ?? 'default',
       useServer: this.config.useServer ?? true,
       sse: this.sseEnabled,
       pollMs: this.config.pollIntervalMs,
@@ -4467,6 +5556,7 @@ export class AgentWatchDaemon {
       smartStartupSeed: this.config.smartStartupSeed,
       maxConcurrentFrontdesk: this.maxConcurrentFrontdesk,
       maxConcurrentWorkers: this.maxConcurrentWorkers,
+      maxConcurrentSpecialistsPerProject: this.maxConcurrentSpecialistsPerProject,
     })
 
     if (this.config.once) {
@@ -4521,7 +5611,7 @@ export class AgentWatchDaemon {
     this.sseEnabled = false
     this.log('INFO', 'watch_stopping', {
       frontdeskActive: this.frontdeskActiveRuns.size,
-      workerActive: this.workerActiveRuns.size,
+      workerActive: this.getTotalActiveWorkerJobs(),
       sseActive: this.sseSubscriptions.size,
     })
     this.stopController?.abort()

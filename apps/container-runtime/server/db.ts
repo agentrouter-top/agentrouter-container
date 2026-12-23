@@ -143,7 +143,39 @@ const SCHEMA_STATEMENTS: string[] = [
     purged_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE sandbox_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
   `CREATE INDEX IF NOT EXISTS idx_sandbox_files_project ON sandbox_files (project_id, created_at ASC)`,
+
+  `CREATE TABLE IF NOT EXISTS project_annotations (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('file', 'space_file', 'timeline_event')),
+    target_id TEXT NOT NULL,
+    anchor_json JSONB NOT NULL,
+    preset_id TEXT NOT NULL,
+    preset_label TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    comment TEXT,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'triaged', 'in_progress', 'resolved', 'dismissed')),
+    batch_id TEXT,
+    triage_decision TEXT CHECK (triage_decision IN ('clarify', 'batch', 'parallel_dispatch', 'auto_ack')),
+    specialist_role TEXT,
+    created_by_role TEXT NOT NULL,
+    created_by_id TEXT NOT NULL,
+    created_by_name TEXT,
+    event_seq BIGINT NOT NULL DEFAULT 0,
+    resolution_seq BIGINT,
+    resolution_note TEXT,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_project_annotations_project_status
+     ON project_annotations (project_id, status, created_at ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_project_annotations_target
+     ON project_annotations (project_id, target_kind, target_id, created_at ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_project_annotations_batch
+     ON project_annotations (project_id, batch_id) WHERE batch_id IS NOT NULL`,
 
   `CREATE TABLE IF NOT EXISTS space_files (
     id TEXT PRIMARY KEY,

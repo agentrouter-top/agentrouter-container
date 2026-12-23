@@ -1,3 +1,5 @@
+export * from './actors.ts'
+export * from './annotations.ts'
 export * from './catalog.ts'
 export * from './cards.ts'
 export * from './events.ts'

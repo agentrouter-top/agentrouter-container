@@ -70,7 +70,15 @@ Watch mode environment variables (or CLI flags):
                                        Shell command when runner=custom (uses AR_* env vars)
   AR_WATCH_LOG_FILE / --log-file <p>   Operational log file (default: <workDir>/watch.log)
   AR_WATCH_MAX_CONCURRENT / --max-concurrent <n>
-                                       Max concurrent worker/project turns (default: 3)
+                                       Max concurrent frontdesk/legacy runs (default: 3)
+  AR_WATCH_MAX_CONCURRENT_WORKERS / --max-workers <n>
+                                       Max concurrent worker jobs globally (default: 4)
+  AR_WATCH_MAX_SPECIALISTS_PER_PROJECT / --max-specialists-per-project <n>
+                                       Max concurrent specialist workers per project (default: 3)
+  AR_WATCH_ISOLATION_PROFILE / --isolation-profile <id>
+                                       Optional sandbox isolation profile directory
+  AR_WATCH_STRICT_ISOLATION / --strict-isolation
+                                       Force isolated profile directory even if legacy state exists
   AR_WATCH_RUN_TIMEOUT_MS / --run-timeout-ms <ms>
                                        Per-turn worker timeout in ms (default: 1800000; 0 disables)
   AR_WATCH_FRONTDESK_TIMEOUT_MS <ms>   Per-turn frontdesk timeout in ms (default: 180000)
@@ -144,9 +152,25 @@ export function parseCliArgs(
   const maxConcurrentFrontdesk = env.AR_WATCH_MAX_CONCURRENT_FRONTDESK
     ? parseIntArg(env.AR_WATCH_MAX_CONCURRENT_FRONTDESK, 6, 'AR_WATCH_MAX_CONCURRENT_FRONTDESK')
     : undefined
-  const maxConcurrentWorkers = env.AR_WATCH_MAX_CONCURRENT_WORKERS
-    ? parseIntArg(env.AR_WATCH_MAX_CONCURRENT_WORKERS, 3, 'AR_WATCH_MAX_CONCURRENT_WORKERS')
+  let maxConcurrentWorkers = env.AR_WATCH_MAX_CONCURRENT_WORKERS
+    ? parseIntArg(env.AR_WATCH_MAX_CONCURRENT_WORKERS, 4, 'AR_WATCH_MAX_CONCURRENT_WORKERS')
     : undefined
+  let maxConcurrentSpecialistsPerProject = env.AR_WATCH_MAX_SPECIALISTS_PER_PROJECT
+    ? parseIntArg(
+        env.AR_WATCH_MAX_SPECIALISTS_PER_PROJECT,
+        3,
+        'AR_WATCH_MAX_SPECIALISTS_PER_PROJECT',
+      )
+    : undefined
+  let isolationProfileId = env.AR_WATCH_ISOLATION_PROFILE || undefined
+  let strictIsolation = parseBoolEnv(env.AR_WATCH_STRICT_ISOLATION, false)
+
+  let explicitRunner = Boolean(env.AR_WATCH_RUNNER)
+  let explicitFrontdeskModel = Boolean(env.AR_WATCH_FRONTDESK_MODEL || env.AR_WATCH_MODEL)
+  let explicitWorkerModel = Boolean(env.AR_WATCH_WORKER_MODEL || env.AR_WATCH_MODEL)
+  let explicitInstructionsFile = Boolean(env.AR_WATCH_INSTRUCTIONS_FILE)
+  let explicitIsolationProfile = Boolean(env.AR_WATCH_ISOLATION_PROFILE)
+  let explicitMaxSpecialists = Boolean(env.AR_WATCH_MAX_SPECIALISTS_PER_PROJECT)
   let runTimeoutMs = parseIntArg(
     env.AR_WATCH_RUN_TIMEOUT_MS,
     1_800_000,
@@ -187,12 +211,17 @@ export function parseCliArgs(
       watchModeRaw = argv[++i]!
     } else if (arg === '--runner' && argv[i + 1]) {
       runnerRaw = argv[++i]!
+      explicitRunner = true
     } else if (arg === '--model' && argv[i + 1]) {
       model = argv[++i]!
+      explicitFrontdeskModel = true
+      explicitWorkerModel = true
     } else if (arg === '--frontdesk-model' && argv[i + 1]) {
       frontdeskModel = argv[++i]!
+      explicitFrontdeskModel = true
     } else if (arg === '--worker-model' && argv[i + 1]) {
       workerModel = argv[++i]!
+      explicitWorkerModel = true
     } else if (arg === '--effort' && argv[i + 1]) {
       effort = argv[++i]!
     } else if (arg === '--poll-ms' && argv[i + 1]) {
@@ -201,12 +230,27 @@ export function parseCliArgs(
       leaseTtlSeconds = parseIntArg(argv[++i], 300, '--lease-ttl')
     } else if (arg === '--instructions-file' && argv[i + 1]) {
       instructionsFile = path.resolve(argv[++i]!)
+      explicitInstructionsFile = true
     } else if (arg === '--custom-cmd' && argv[i + 1]) {
       customCmd = argv[++i]!
     } else if (arg === '--log-file' && argv[i + 1]) {
       logFile = path.resolve(argv[++i]!)
     } else if (arg === '--max-concurrent' && argv[i + 1]) {
       maxConcurrentRuns = parseIntArg(argv[++i], 3, '--max-concurrent')
+    } else if (arg === '--max-workers' && argv[i + 1]) {
+      maxConcurrentWorkers = parseIntArg(argv[++i], 4, '--max-workers')
+    } else if (arg === '--max-specialists-per-project' && argv[i + 1]) {
+      maxConcurrentSpecialistsPerProject = parseIntArg(
+        argv[++i],
+        3,
+        '--max-specialists-per-project',
+      )
+      explicitMaxSpecialists = true
+    } else if (arg === '--isolation-profile' && argv[i + 1]) {
+      isolationProfileId = argv[++i]!
+      explicitIsolationProfile = true
+    } else if (arg === '--strict-isolation') {
+      strictIsolation = true
     } else if (arg === '--run-timeout-ms' && argv[i + 1]) {
       runTimeoutMs = parseIntArg(argv[++i], 1_800_000, '--run-timeout-ms')
     } else if (arg === '--once') {
@@ -273,6 +317,20 @@ export function parseCliArgs(
           maxConcurrentFrontdesk !== undefined ? Math.max(1, maxConcurrentFrontdesk) : undefined,
         maxConcurrentWorkers:
           maxConcurrentWorkers !== undefined ? Math.max(1, maxConcurrentWorkers) : undefined,
+        maxConcurrentSpecialistsPerProject:
+          maxConcurrentSpecialistsPerProject !== undefined
+            ? Math.max(1, maxConcurrentSpecialistsPerProject)
+            : undefined,
+        isolationProfileId,
+        strictIsolation,
+        explicitOverrides: {
+          runner: explicitRunner,
+          frontdeskModel: explicitFrontdeskModel,
+          workerModel: explicitWorkerModel,
+          instructionsFile: explicitInstructionsFile,
+          isolationProfileId: explicitIsolationProfile,
+          maxConcurrentSpecialists: explicitMaxSpecialists,
+        },
         runTimeoutMs: Math.max(0, runTimeoutMs),
         frontdeskTimeoutMs: Math.max(0, frontdeskTimeoutMs),
         frontdeskWarmTtlMs: Math.max(0, frontdeskWarmTtlMs),

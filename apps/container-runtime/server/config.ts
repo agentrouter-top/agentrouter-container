@@ -1,13 +1,16 @@
 import { createHmac } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { z } from 'zod'
 import {
   BillingModeSchema,
+  BridgeAgentProfileResponseSchema,
   ContainerDefinitionSchema,
   MonthlyPlanDefinitionSchema,
   PLATFORM_CAPABILITY_CATALOG,
   UsageQuotaPolicySchema,
   validateContainerManifest,
+  type BridgeAgentProfileResponse,
   type CapabilityCatalog,
   type ContainerDefinition,
   type UsageQuotaPolicy,
@@ -97,6 +100,7 @@ export interface RuntimeConfig {
   containerAppId: string
   executionMode: ExecutionMode
   telemetryFlushIntervalMs: number
+  agentProfile: BridgeAgentProfileResponse
 }
 
 function getBuiltInRecipeMap(): Map<string, ContainerDefinition> {
@@ -313,6 +317,117 @@ export function loadContainerDefinition(
   return definition
 }
 
+function loadAgentProfile(
+  env: Record<string, string | undefined>,
+  container: ContainerDefinition,
+  executionMode: ExecutionMode,
+): BridgeAgentProfileResponse {
+  let fromJson: Record<string, unknown> = {}
+  const rawProfileJson = env.AGENT_PROFILE_JSON?.trim()
+  if (rawProfileJson) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawProfileJson)
+    } catch (err) {
+      throw new Error(
+        `Invalid AGENT_PROFILE_JSON: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid AGENT_PROFILE_JSON: expected a JSON object')
+    }
+    fromJson = parsed as Record<string, unknown>
+  }
+
+  let instructionsFromFile: string | undefined
+  const instructionsFilePath = env.AGENT_INSTRUCTIONS_FILE?.trim()
+  if (instructionsFilePath) {
+    try {
+      instructionsFromFile = readFileSync(path.resolve(instructionsFilePath), 'utf8')
+    } catch (err) {
+      throw new Error(
+        `Failed to read AGENT_INSTRUCTIONS_FILE "${instructionsFilePath}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      )
+    }
+  }
+
+  const pickOptionalStr = (envKey: string, jsonKey: string): string | null => {
+    const envVal = env[envKey]?.trim()
+    if (envVal) return envVal
+    const jsonVal = fromJson[jsonKey]
+    if (typeof jsonVal === 'string' && jsonVal.trim()) return jsonVal.trim()
+    return null
+  }
+
+  const recipe = pickOptionalStr('AGENT_RECIPE', 'recipe') ?? container.id
+  const rawExecMode = pickOptionalStr('AGENT_EXECUTION_MODE', 'executionMode') ?? executionMode
+  const isolationProfileId = pickOptionalStr('AGENT_ISOLATION_PROFILE_ID', 'isolationProfileId')
+  const bundleRef = pickOptionalStr('AGENT_BUNDLE_REF', 'bundleRef')
+  const bundleVersion = pickOptionalStr('AGENT_BUNDLE_VERSION', 'bundleVersion')
+  const checksum = pickOptionalStr('AGENT_BUNDLE_CHECKSUM', 'checksum')
+  const defaultRunner = pickOptionalStr('AGENT_DEFAULT_RUNNER', 'defaultRunner')
+  const frontdeskModel = pickOptionalStr('AGENT_FRONTDESK_MODEL', 'frontdeskModel')
+  const workerModel = pickOptionalStr('AGENT_WORKER_MODEL', 'workerModel')
+
+  const maxSpecEnv = parseOptionalEnvInt(env, 'AGENT_MAX_CONCURRENT_SPECIALISTS')
+  const maxSpecJson =
+    typeof fromJson.maxConcurrentSpecialists === 'number'
+      ? fromJson.maxConcurrentSpecialists
+      : null
+  const maxConcurrentSpecialists = maxSpecEnv ?? maxSpecJson
+
+  const instructionsMarkdown =
+    instructionsFromFile ??
+    (env.AGENT_INSTRUCTIONS_MARKDOWN?.trim() ||
+      (typeof fromJson.instructionsMarkdown === 'string' ? fromJson.instructionsMarkdown : null))
+
+  const hasExplicitProfile = Boolean(
+    rawProfileJson ||
+      env.AGENT_RECIPE?.trim() ||
+      env.AGENT_EXECUTION_MODE?.trim() ||
+      env.AGENT_BUNDLE_REF?.trim() ||
+      env.AGENT_BUNDLE_VERSION?.trim() ||
+      env.AGENT_ISOLATION_PROFILE_ID?.trim() ||
+      env.AGENT_BUNDLE_CHECKSUM?.trim() ||
+      instructionsFilePath ||
+      env.AGENT_DEFAULT_RUNNER?.trim() ||
+      env.AGENT_FRONTDESK_MODEL?.trim() ||
+      env.AGENT_WORKER_MODEL?.trim() ||
+      maxSpecEnv !== undefined ||
+      env.AGENT_INSTRUCTIONS_MARKDOWN?.trim(),
+  )
+
+  const updatedAt =
+    typeof fromJson.updatedAt === 'string' && fromJson.updatedAt.trim()
+      ? fromJson.updatedAt.trim()
+      : hasExplicitProfile
+        ? new Date().toISOString()
+        : null
+
+  try {
+    return BridgeAgentProfileResponseSchema.parse({
+      recipe,
+      executionMode: rawExecMode,
+      isolationProfileId,
+      bundleRef,
+      bundleVersion,
+      checksum,
+      defaultRunner,
+      frontdeskModel,
+      workerModel,
+      maxConcurrentSpecialists,
+      instructionsMarkdown,
+      updatedAt,
+    })
+  } catch (err) {
+    throw new Error(
+      `Invalid agent profile configuration: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+}
+
 function deriveContainerAppId(
   publicBaseUrl: string | undefined,
   containerId: string,
@@ -468,6 +583,8 @@ export function loadRuntimeConfig(
     telemetryFlushIntervalMs = parsedFlush
   }
 
+  const agentProfile = loadAgentProfile(env, container, executionMode)
+
   return {
     port,
     host,
@@ -497,5 +614,6 @@ export function loadRuntimeConfig(
     containerAppId,
     executionMode,
     telemetryFlushIntervalMs,
+    agentProfile,
   }
 }
