@@ -10,6 +10,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net'
 import {
   ABP_PROTOCOL_VERSION,
+  BridgePromoteSpaceFileRequestSchema,
   ClaimProjectRequestSchema,
   ContainerDefinitionSchema,
   CreateProjectInputSchema,
@@ -50,6 +51,8 @@ import {
   type ProjectUsageHistoryItem,
   type ProjectUsageSummary,
   type SandboxFile,
+  type SharedSpaceScope,
+  type SpaceFile,
   type UsageQuotaPolicy,
   type UsageReportStep,
   type VaultItem,
@@ -96,6 +99,11 @@ export interface MockContainerServerOptions {
 
 interface StoredFile {
   meta: SandboxFile
+  bytes: Uint8Array
+}
+
+interface StoredSpaceFile {
+  meta: SpaceFile
   bytes: Uint8Array
 }
 
@@ -162,6 +170,7 @@ export class InMemoryContainerServer {
   private baseUrlValue: string | null = null
   private readonly projects = new Map<string, Project>()
   private readonly files = new Map<string, StoredFile>()
+  private readonly spaceFiles = new Map<string, StoredSpaceFile>()
   private readonly eventsByProject = new Map<string, ProjectEvent[]>()
   private readonly cardsById = new Map<string, CardRecord>()
   private readonly idempotentEvents = new Map<string, ProjectEvent>()
@@ -763,6 +772,46 @@ export class InMemoryContainerServer {
     }
   }
 
+  // ---- Direct Dual-Layer Space Helpers (also exposed over HTTP) ------------------------------------------
+
+  addSpaceFile(input: {
+    scope: SharedSpaceScope
+    ownerSubject: string | null
+    path: string
+    filename?: string
+    mimeType?: string
+    uploadedBy?: 'customer' | 'agent' | 'admin'
+    description?: string
+    tags?: string[]
+    bytes: Uint8Array
+  }): SpaceFile {
+    const normalizedPath = SafeRelativePathSchema.parse(input.path)
+    const filename = input.filename || normalizedPath.split('/').pop() || 'file'
+    const sha256 = createHash('sha256').update(input.bytes).digest('hex')
+    const ts = nowIso()
+    const meta: SpaceFile = {
+      id: `spf_${randomUUID().slice(0, 12)}`,
+      scope: input.scope,
+      ownerSubject: input.scope === 'shared_studio' ? null : input.ownerSubject,
+      path: normalizedPath,
+      filename,
+      mimeType: input.mimeType ?? 'application/octet-stream',
+      sizeBytes: input.bytes.byteLength,
+      sha256,
+      uploadedBy: input.uploadedBy ?? (input.scope === 'shared_studio' ? 'admin' : 'customer'),
+      ...(input.description ? { description: input.description } : {}),
+      tags: input.tags ?? [],
+      createdAt: ts,
+      updatedAt: ts,
+    }
+    this.spaceFiles.set(meta.id, { meta, bytes: input.bytes })
+    return meta
+  }
+
+  deleteSpaceFile(fileId: string): boolean {
+    return this.spaceFiles.delete(fileId)
+  }
+
   // ---- Event Timeline Helpers ----------------------------------------------------------------------------
 
   private appendEvent(
@@ -918,6 +967,23 @@ export class InMemoryContainerServer {
       return
     }
 
+    const bridgeSpaceContentMatch = pathname.match(/^\/api\/bridge\/v1\/spaces\/files\/([^/]+)\/content$/)
+    if (method === 'GET' && bridgeSpaceContentMatch) {
+      const fileId = decodeURIComponent(bridgeSpaceContentMatch[1]!)
+      const stored = this.spaceFiles.get(fileId)
+      if (!stored) {
+        throw new HttpFailure(404, 'space_file_not_found', `Shared space file not found: ${fileId}`)
+      }
+      res.writeHead(200, {
+        'Content-Type': stored.meta.mimeType,
+        'Content-Length': String(stored.bytes.byteLength),
+        'X-Content-Sha256': stored.meta.sha256,
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(stored.meta.filename)}`,
+      })
+      res.end(Buffer.from(stored.bytes))
+      return
+    }
+
     // Match /api/bridge/v1/projects/:projectId/...
     const match = pathname.match(/^\/api\/bridge\/v1\/projects\/([^/]+)(\/.*)?$/)
     if (!match) {
@@ -1025,6 +1091,64 @@ export class InMemoryContainerServer {
       }
 
       sendJson(res, 200, { project, files: projectFiles, vault })
+      return
+    }
+
+    if (method === 'GET' && rest === '/spaces') {
+      const sharedStudio = [...this.spaceFiles.values()]
+        .map((s) => s.meta)
+        .filter((f) => f.scope === 'shared_studio' && f.ownerSubject === null)
+      const sharedCustomer = [...this.spaceFiles.values()]
+        .map((s) => s.meta)
+        .filter((f) => f.scope === 'shared_customer' && f.ownerSubject === project.subject)
+      const projectFiles = [...this.files.values()]
+        .filter((f) => f.meta.projectId === project.id)
+        .map((f) => f.meta)
+      sendJson(res, 200, {
+        projectId: project.id,
+        ownerSubject: project.subject,
+        sharedStudio,
+        sharedCustomer,
+        projectFiles,
+      })
+      return
+    }
+
+    if (method === 'POST' && rest === '/spaces/promote') {
+      const body = BridgePromoteSpaceFileRequestSchema.parse(await readJsonBody(req))
+      const stored = this.files.get(body.fileId)
+      if (!stored || stored.meta.projectId !== project.id) {
+        throw new HttpFailure(404, 'file_not_found', `Sandbox file not found: ${body.fileId}`)
+      }
+      const targetScope = body.scope
+      const ownerSubject = targetScope === 'shared_studio' ? null : project.subject
+      const targetPath = body.targetPath ?? stored.meta.filename
+      const targetFilename = targetPath.split('/').pop() || stored.meta.filename
+      const existing = [...this.spaceFiles.values()]
+        .map((s) => s.meta)
+        .find(
+          (f) =>
+            f.scope === targetScope &&
+            f.ownerSubject === ownerSubject &&
+            f.sha256 === stored.meta.sha256 &&
+            f.filename === targetFilename,
+        )
+      if (existing) {
+        sendJson(res, 200, { spaceFile: existing, deduplicated: true })
+        return
+      }
+      const spaceFile = this.addSpaceFile({
+        scope: targetScope,
+        ownerSubject,
+        path: targetPath,
+        filename: targetFilename,
+        mimeType: stored.meta.mimeType,
+        uploadedBy: 'agent',
+        description: body.description,
+        tags: body.tags,
+        bytes: stored.bytes,
+      })
+      sendJson(res, 201, { spaceFile, deduplicated: false })
       return
     }
 

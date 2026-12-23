@@ -279,9 +279,16 @@ export function hasNonVoiceInputFiles(
 ): boolean {
   const allFiles = [...syncResult.downloaded, ...syncResult.skipped]
   for (const f of allFiles) {
+    // Strictly inspect project space `inputs/` only — NEVER count `shared/studio/` or `shared/customer/`!
     if (f.area !== 'inputs') continue
     const normalizedRemote = f.remotePath.replace(/\\/g, '/').toLowerCase()
-    if (normalizedRemote.startsWith('voice/') || normalizedRemote.includes('/voice/')) continue
+    if (
+      normalizedRemote.startsWith('shared/') ||
+      normalizedRemote.startsWith('voice/') ||
+      normalizedRemote.includes('/voice/')
+    ) {
+      continue
+    }
     const ext = path.extname(normalizedRemote)
     if (READ_FILE_AUDIO_EXTENSIONS.has(ext) || TRANSCODE_AUDIO_EXTENSIONS.has(ext)) continue
     return true
@@ -1874,11 +1881,66 @@ function appendContainerContextLines(lines: string[], container: ContainerDefini
   }
 }
 
+export type PromptSyncResult = Omit<
+  SyncSandboxResult,
+  | 'sharedStudioCount'
+  | 'sharedCustomerCount'
+  | 'sharedFiles'
+  | 'sharedDownloaded'
+  | 'sharedSkipped'
+  | 'prunedSharedFiles'
+> &
+  Partial<
+    Pick<
+      SyncSandboxResult,
+      | 'sharedStudioCount'
+      | 'sharedCustomerCount'
+      | 'sharedFiles'
+      | 'sharedDownloaded'
+      | 'sharedSkipped'
+      | 'prunedSharedFiles'
+    >
+  >
+
+function appendWorkspaceSpaceMapSection(
+  lines: string[],
+  syncResult: Pick<PromptSyncResult, 'sharedStudioCount' | 'sharedCustomerCount' | 'sharedFiles'>,
+): void {
+  const studioCount = syncResult.sharedStudioCount ?? 0
+  const customerCount = syncResult.sharedCustomerCount ?? 0
+  const sharedList = syncResult.sharedFiles ?? []
+  if (studioCount === 0 && customerCount === 0 && sharedList.length === 0) return
+
+  const studioFiles = sharedList.filter((f) => f.scope === 'shared_studio')
+  const customerFiles = sharedList.filter((f) => f.scope === 'shared_customer')
+
+  lines.push('')
+  lines.push('## Workspace Space Map (Dual-Layer Spaces)')
+  lines.push(
+    `- \`shared/studio/\` (工作室公共模板与规范 — 只读参考，共 ${studioCount || studioFiles.length} 个文件)`,
+  )
+  for (const f of studioFiles.slice(0, 20)) {
+    lines.push(`  - \`shared/studio/${f.remotePath}\` (${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`)
+  }
+  lines.push(
+    `- \`shared/customer/\` (客户跨项目共享空间 — 历史资质/业绩/素材，优先查阅，避免让客户重复上传！共 ${customerCount || customerFiles.length} 个文件)`,
+  )
+  for (const f of customerFiles.slice(0, 30)) {
+    lines.push(`  - \`shared/customer/${f.remotePath}\` (${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`)
+  }
+  lines.push(
+    '- `inputs/`, `working/`, `deliverables/` (当前项目空间 — 本项目独立读写与交付目录)',
+  )
+  lines.push(
+    '- Note: When the customer quotes `【引用共享空间】`, locate the referenced document directly under `shared/customer/` or `shared/studio/` inside this sandbox directory.',
+  )
+}
+
 export function buildWatchPrompt(input: {
   container: ContainerDefinition | null
   project: Project
   sandboxDir: string
-  syncResult: SyncSandboxResult
+  syncResult: PromptSyncResult
   reason: 'new_project' | 'customer_events'
   newCustomerEvents: ProjectEvent[]
   conversationId: string | null
@@ -1913,6 +1975,8 @@ export function buildWatchPrompt(input: {
       lines.push(`  - \`${f.localPath}\` (area=${f.area}, remote=${f.remotePath}, ${f.bytes} bytes)`)
     }
   }
+
+  appendWorkspaceSpaceMapSection(lines, input.syncResult)
 
   if (!isResuming && input.container) {
     appendContainerContextLines(lines, input.container)
@@ -1980,7 +2044,7 @@ export function buildFrontdeskPrompt(input: {
   container: ContainerDefinition | null
   project: Project
   sandboxDir: string
-  syncResult: SyncSandboxResult
+  syncResult: PromptSyncResult
   reason: 'new_project' | 'customer_events'
   newCustomerEvents: ProjectEvent[]
   conversationId: string | null
@@ -2024,6 +2088,8 @@ export function buildFrontdeskPrompt(input: {
       lines.push(`  - \`${f.remotePath}\` (area=${f.area}, ${f.bytes} bytes)`)
     }
   }
+
+  appendWorkspaceSpaceMapSection(lines, input.syncResult)
 
   lines.push('')
   lines.push('## Live Background Studio Team Status')
@@ -2218,7 +2284,7 @@ export function buildWorkerPrompt(input: {
   container: ContainerDefinition | null
   project: Project
   sandboxDir: string
-  syncResult: SyncSandboxResult
+  syncResult: PromptSyncResult
   dispatch: StudioDispatchRequest
   studioNotes: string
   conversationId: string | null
@@ -2248,6 +2314,8 @@ export function buildWorkerPrompt(input: {
       lines.push(`  - \`${f.localPath}\` (area=${f.area}, remote=${f.remotePath}, ${f.bytes} bytes)`)
     }
   }
+
+  appendWorkspaceSpaceMapSection(lines, input.syncResult)
 
   lines.push('')
   lines.push('## Dispatched Studio Assignment')

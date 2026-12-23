@@ -133,6 +133,31 @@ const SCHEMA_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sandbox_files_project ON sandbox_files (project_id, created_at ASC)`,
 
+  `CREATE TABLE IF NOT EXISTS space_files (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK (scope IN ('shared_studio', 'shared_customer')),
+    owner_subject TEXT,
+    path TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+    sha256 TEXT NOT NULL,
+    storage_rel_path TEXT NOT NULL,
+    uploaded_by TEXT NOT NULL CHECK (uploaded_by IN ('customer', 'agent', 'admin')),
+    description TEXT,
+    tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (
+      (scope = 'shared_studio' AND owner_subject IS NULL) OR
+      (scope = 'shared_customer' AND owner_subject IS NOT NULL)
+    )
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_space_files_scope_owner_updated
+     ON space_files (scope, owner_subject, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_space_files_dedup
+     ON space_files (scope, owner_subject, sha256, filename)`,
+
   `CREATE TABLE IF NOT EXISTS vault_profiles (
     id TEXT PRIMARY KEY,
     subject TEXT NOT NULL,

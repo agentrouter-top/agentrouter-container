@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   ABP_PROTOCOL_VERSION,
   BID_DELIVERY_RECIPE_V1,
+  BridgePromoteSpaceFileRequestSchema,
+  BridgeProjectSpacesResponseSchema,
   CARD_TYPES,
   CREDITS_PER_YUAN,
   CREDIT_LEDGER_TYPES,
@@ -21,12 +23,20 @@ import {
   ProjectEventSchema,
   ProjectSchema,
   ProjectUsageSummarySchema,
+  PromoteProjectFileRequestSchema,
+  PromoteProjectFileResponseSchema,
   PublishDeliverablesRequestSchema,
   ReleaseProjectRequestSchema,
   ReleaseProjectResponseSchema,
   ReportProjectUsageRequestSchema,
   ReportProjectUsageResponseSchema,
+  SHARED_SPACE_SCOPES,
+  SPACE_SCOPES,
   SafeRelativePathSchema,
+  SharedSpaceScopeSchema,
+  SharedSpacesSnapshotSchema,
+  SpaceFileSchema,
+  SpaceScopeSchema,
   StudioStatusSummarySchema,
   USAGE_OVERAGE_MODES,
   UnlockUploadRequestSchema,
@@ -756,5 +766,119 @@ describe('container-protocol 5 interactive cards, events, paths & credits', () =
       unblocked: true,
     })
     expect(grantRes.unblocked).toBe(true)
+  })
+
+  it('validates domain-agnostic Dual-Layer Spaces schemas and rejects invalid scope/owner combinations or traversal paths', () => {
+    expect(SPACE_SCOPES).toEqual(['shared_studio', 'shared_customer', 'project'])
+    expect(SHARED_SPACE_SCOPES).toEqual(['shared_studio', 'shared_customer'])
+    expect(SpaceScopeSchema.parse('project')).toBe('project')
+    expect(SharedSpaceScopeSchema.parse('shared_customer')).toBe('shared_customer')
+
+    const now = new Date().toISOString()
+    const studioFile = SpaceFileSchema.parse({
+      id: 'spf_studio_01',
+      scope: 'shared_studio',
+      ownerSubject: null,
+      path: 'templates/技术标通用大纲.md',
+      filename: '技术标通用大纲.md',
+      mimeType: 'text/markdown; charset=utf-8',
+      sizeBytes: 2048,
+      sha256: 'a'.repeat(64),
+      uploadedBy: 'admin',
+      description: '工作室公共参考规范',
+      tags: ['template', 'standard'],
+      createdAt: now,
+      updatedAt: now,
+    })
+    expect(studioFile.scope).toBe('shared_studio')
+    expect(studioFile.ownerSubject).toBeNull()
+
+    const customerFile = SpaceFileSchema.parse({
+      id: 'spf_cust_01',
+      scope: 'shared_customer',
+      ownerSubject: 'sub_acme',
+      path: 'company/营业执照.pdf',
+      filename: '营业执照.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 102400,
+      sha256: 'b'.repeat(64),
+      uploadedBy: 'customer',
+      createdAt: now,
+      updatedAt: now,
+    })
+    expect(customerFile.tags).toEqual([])
+
+    // Rejects mismatched scope / ownerSubject and unsafe paths
+    expect(
+      SpaceFileSchema.safeParse({
+        ...studioFile,
+        ownerSubject: 'sub_should_be_null',
+      }).success,
+    ).toBe(false)
+    expect(
+      SpaceFileSchema.safeParse({
+        ...customerFile,
+        ownerSubject: null,
+      }).success,
+    ).toBe(false)
+    expect(
+      SpaceFileSchema.safeParse({
+        ...customerFile,
+        path: '../escape/secret.pdf',
+      }).success,
+    ).toBe(false)
+
+    const snapshot = SharedSpacesSnapshotSchema.parse({
+      studioFiles: [studioFile],
+      customerFiles: [customerFile],
+    })
+    expect(snapshot.studioFiles).toHaveLength(1)
+    expect(snapshot.customerFiles).toHaveLength(1)
+
+    const bridgeSpaces = BridgeProjectSpacesResponseSchema.parse({
+      projectId: 'prj_01',
+      ownerSubject: 'sub_acme',
+      sharedStudio: [studioFile],
+      sharedCustomer: [customerFile],
+      projectFiles: [
+        {
+          id: 'fil_01',
+          projectId: 'prj_01',
+          subject: 'sub_acme',
+          area: 'inputs',
+          path: 'rfp.pdf',
+          filename: 'rfp.pdf',
+          mimeType: 'application/pdf',
+          bytes: 4096,
+          sha256: 'c'.repeat(64),
+          uploadedBy: 'customer',
+          createdAt: now,
+        },
+      ],
+    })
+    expect(bridgeSpaces.sharedStudio).toHaveLength(1)
+    expect(bridgeSpaces.sharedCustomer).toHaveLength(1)
+    expect(bridgeSpaces.projectFiles).toHaveLength(1)
+
+    const promoteReq = PromoteProjectFileRequestSchema.parse({
+      targetPath: 'company/资质副本.pdf',
+      description: '跨项目复用资质',
+      tags: ['qualification'],
+    })
+    expect(promoteReq.targetPath).toBe('company/资质副本.pdf')
+    expect(PromoteProjectFileRequestSchema.safeParse({ targetPath: '../bad.pdf' }).success).toBe(
+      false,
+    )
+
+    const promoteRes = PromoteProjectFileResponseSchema.parse({
+      spaceFile: customerFile,
+      deduplicated: true,
+    })
+    expect(promoteRes.deduplicated).toBe(true)
+
+    const bridgePromote = BridgePromoteSpaceFileRequestSchema.parse({
+      fileId: 'fil_01',
+    })
+    expect(bridgePromote.scope).toBe('shared_customer')
   })
 })

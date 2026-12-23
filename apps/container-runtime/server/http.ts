@@ -10,6 +10,7 @@ import {
   ModelTokenRequestSchema,
   SafeRelativePathSchema,
   SandboxAreaSchema,
+  SpaceScopeSchema,
   estimateContainerPricing,
   type ProjectStatus,
 } from '@agentrouter-top/container-protocol'
@@ -48,6 +49,7 @@ const MessageQuoteSchema = z.object({
   filename: z.string().trim().min(1).max(260),
   sectionTitle: z.string().trim().max(300).optional(),
   selectedText: z.string().trim().min(1).max(2000),
+  spaceScope: SpaceScopeSchema.optional(),
 })
 
 const PostCustomerMessageBodySchema = z
@@ -235,6 +237,21 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    const bridgeSpaceFileMatch = pathname.match(/^\/api\/bridge\/v1\/spaces\/files\/([^/]+)\/content$/)
+    if (method === 'GET' && bridgeSpaceFileMatch) {
+      const fileId = decodePathParam(bridgeSpaceFileMatch[1]!)
+      const { meta, bytes } = await store.getSpaceFileForBridge(fileId)
+      res.writeHead(200, {
+        'Content-Type': meta.mimeType,
+        'Content-Length': String(bytes.byteLength),
+        'X-Content-Sha256': meta.sha256,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Disposition': contentDisposition(meta.filename),
+      })
+      res.end(Buffer.from(bytes))
+      return
+    }
+
     const match = pathname.match(/^\/api\/bridge\/v1\/projects\/([^/]+)(\/.*)?$/)
     if (!match) {
       throw new HttpError(404, 'not_found', `Bridge route not found: ${method} ${pathname}`)
@@ -269,6 +286,22 @@ export function createContainerRuntimeServer(options: {
     if (method === 'GET' && rest === '/sandbox') {
       const manifest = await store.getSandboxManifest(projectId)
       sendJson(res, 200, manifest)
+      return
+    }
+
+    if (method === 'GET' && rest === '/spaces') {
+      const spaces = await store.getProjectSpacesForBridge(projectId)
+      sendJson(res, 200, spaces)
+      return
+    }
+
+    if (method === 'POST' && rest === '/spaces/promote') {
+      const result = await store.promoteProjectFileFromBridge(
+        projectId,
+        await readJsonBody(req),
+        config.maxUploadBytes,
+      )
+      sendJson(res, result.deduplicated ? 200 : 201, result)
       return
     }
 
@@ -685,6 +718,48 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    // Admin / bridge Studio Shared Space management (customers receive 403 forbidden)
+    if (method === 'POST' && pathname === '/api/container/v1/spaces/studio/files') {
+      if (!auth.isAdminOrBridgeRequest(req)) {
+        const customer = await auth.resolveCustomerIdentity(req)
+        if (customer) {
+          throw new HttpError(403, 'forbidden', 'Studio shared space is read-only for customers')
+        }
+        throw new HttpError(401, 'unauthorized', 'Admin or Bridge token required')
+      }
+      const uploaded = await readSpaceUploadPayload(req, config.maxUploadBytes)
+      const file = await store.uploadSpaceFile({
+        scope: 'shared_studio',
+        ownerSubject: null,
+        relativePath: uploaded.relativePath,
+        filename: uploaded.filename,
+        mimeType: uploaded.mimeType,
+        uploadedBy: auth.isBridgeRequest(req) ? 'agent' : 'admin',
+        description: uploaded.description,
+        tags: uploaded.tags,
+        data: uploaded.data,
+        expectedSha256: uploaded.expectedSha256,
+        maxFileBytes: config.maxUploadBytes,
+      })
+      sendJson(res, 201, { file })
+      return
+    }
+
+    const studioSpaceDeleteMatch = pathname.match(/^\/api\/container\/v1\/spaces\/studio\/files\/([^/]+)$/)
+    if (method === 'DELETE' && studioSpaceDeleteMatch) {
+      if (!auth.isAdminOrBridgeRequest(req)) {
+        const customer = await auth.resolveCustomerIdentity(req)
+        if (customer) {
+          throw new HttpError(403, 'forbidden', 'Studio shared space is read-only for customers')
+        }
+        throw new HttpError(401, 'unauthorized', 'Admin or Bridge token required')
+      }
+      const fileId = decodePathParam(studioSpaceDeleteMatch[1]!)
+      const result = await store.deleteStudioSpaceFile(fileId)
+      sendJson(res, 200, result)
+      return
+    }
+
     // Credit top-up: gated behind admin/bridge auth by default; customer self-topup only when
     // AUTH_MODE=dev_header AND ALLOW_DEV_SELF_TOPUP=true.
     if (method === 'POST' && pathname === '/api/container/v1/credits/topup') {
@@ -816,6 +891,69 @@ export function createContainerRuntimeServer(options: {
       }
     }
 
+    // ---- Customer Dual-Layer Shared Spaces Routes ---------------------------------------------------------
+
+    if (method === 'GET' && pathname === '/api/container/v1/spaces/shared') {
+      const snapshot = await store.listSharedSpaces(subject)
+      sendJson(res, 200, snapshot)
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/spaces/shared/files') {
+      const uploaded = await readSpaceUploadPayload(req, config.maxUploadBytes)
+      const file = await store.uploadSpaceFile({
+        scope: 'shared_customer',
+        ownerSubject: subject,
+        relativePath: uploaded.relativePath,
+        filename: uploaded.filename,
+        mimeType: uploaded.mimeType,
+        uploadedBy: 'customer',
+        description: uploaded.description,
+        tags: uploaded.tags,
+        data: uploaded.data,
+        expectedSha256: uploaded.expectedSha256,
+        maxFileBytes: config.maxUploadBytes,
+      })
+      sendJson(res, 201, { file })
+      return
+    }
+
+    const sharedContentMatch = pathname.match(/^\/api\/container\/v1\/spaces\/shared\/files\/([^/]+)\/content$/)
+    if ((method === 'GET' || method === 'HEAD') && sharedContentMatch) {
+      const fileId = decodePathParam(sharedContentMatch[1]!)
+      const { meta, bytes } = await store.getSpaceFileForCustomer(subject, fileId)
+      serveByteStreamWithRange(req, res, method, url, {
+        filename: meta.filename,
+        mimeType: meta.mimeType,
+        sha256: meta.sha256,
+      }, bytes)
+      return
+    }
+
+    const sharedExportMatch = pathname.match(/^\/api\/container\/v1\/spaces\/shared\/files\/([^/]+)\/export$/)
+    if ((method === 'GET' || method === 'HEAD') && sharedExportMatch) {
+      const fileId = decodePathParam(sharedExportMatch[1]!)
+      const format = (url.searchParams.get('format') ?? 'docx').trim().toLowerCase()
+      if (format !== 'docx') {
+        throw new HttpError(400, 'invalid_export_format', `Unsupported export format: ${format}`)
+      }
+      const { meta, bytes } = await store.getSpaceFileForCustomer(subject, fileId)
+      await serveDocxExportResponse(res, method, {
+        filename: meta.filename,
+        mimeType: meta.mimeType,
+        sha256: meta.sha256,
+      }, bytes)
+      return
+    }
+
+    const sharedDeleteMatch = pathname.match(/^\/api\/container\/v1\/spaces\/shared\/files\/([^/]+)$/)
+    if (method === 'DELETE' && sharedDeleteMatch) {
+      const fileId = decodePathParam(sharedDeleteMatch[1]!)
+      const result = await store.deleteSpaceFileAsCustomer(subject, fileId)
+      sendJson(res, 200, result)
+      return
+    }
+
     if (method === 'GET' && pathname === '/api/container/v1/projects') {
       sendJson(res, 200, { projects: await store.listProjectsBySubject(subject) })
       return
@@ -919,6 +1057,21 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    const filePromoteMatch = rest.match(/^\/files\/([^/]+)\/promote$/)
+    if (method === 'POST' && filePromoteMatch) {
+      const fileId = decodePathParam(filePromoteMatch[1]!)
+      const rawBody = await readJsonBody(req)
+      const result = await store.promoteProjectFileToSharedSpace(
+        subject,
+        projectId,
+        fileId,
+        rawBody,
+        { uploadedBy: 'customer', targetScope: 'shared_customer', maxFileBytes: config.maxUploadBytes },
+      )
+      sendJson(res, result.deduplicated ? 200 : 201, result)
+      return
+    }
+
     const fileExportMatch = rest.match(/^\/files\/([^/]+)\/export$/)
     if ((method === 'GET' || method === 'HEAD') && fileExportMatch) {
       const fileId = decodePathParam(fileExportMatch[1]!)
@@ -928,128 +1081,24 @@ export function createContainerRuntimeServer(options: {
       }
       // Uses getFileForDownload directly — allowed even when project quota is blocked
       const { meta, bytes } = await store.getFileForDownload(projectId, fileId, subject)
-      const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-
-      if (isDocxFile(meta.filename, meta.mimeType)) {
-        res.writeHead(200, {
-          'Content-Type': docxMime,
-          'Content-Length': String(bytes.byteLength),
-          'X-Content-Sha256': meta.sha256,
-          'Content-Disposition': contentDisposition(meta.filename),
-        })
-        res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
-        return
-      }
-
-      if (isMarkdownOrTextFile(meta.filename, meta.mimeType)) {
-        const markdown = Buffer.from(bytes).toString('utf8')
-        const title = extractMarkdownTitle(markdown, meta.filename)
-        const docxBuf = await markdownToDocxBuffer({
-          markdown,
-          title,
-          version: meta.version ?? undefined,
-        })
-        const exportName = buildExportDocxFilename(meta.filename)
-        res.writeHead(200, {
-          'Content-Type': docxMime,
-          'Content-Length': String(docxBuf.byteLength),
-          'Content-Disposition': contentDisposition(exportName),
-          'Cache-Control': 'no-store',
-        })
-        res.end(method === 'HEAD' ? undefined : docxBuf)
-        return
-      }
-
-      throw new HttpError(
-        400,
-        'unsupported_export_source',
-        `File "${meta.filename}" cannot be exported to Word (.docx)`,
-      )
+      await serveDocxExportResponse(res, method, {
+        filename: meta.filename,
+        mimeType: meta.mimeType,
+        sha256: meta.sha256,
+        version: meta.version,
+      }, bytes)
+      return
     }
 
     const fileDownloadMatch = rest.match(/^\/files\/([^/]+)\/download$/)
     if ((method === 'GET' || method === 'HEAD') && fileDownloadMatch) {
       const fileId = decodePathParam(fileDownloadMatch[1]!)
       const { meta, bytes } = await store.getFileForDownload(projectId, fileId, subject)
-      const total = bytes.byteLength
-      const forceDownload = url.searchParams.get('download') === '1'
-      const forceInline = url.searchParams.get('inline') === '1'
-      const useInline =
-        !forceDownload && (forceInline || meta.mimeType.toLowerCase().startsWith('audio/'))
-      const disposition = useInline
-        ? contentDispositionInline(meta.filename)
-        : contentDisposition(meta.filename)
-
-      const rangeHeader = headerStr(req, 'range')?.trim()
-      if (rangeHeader) {
-        const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i)
-        if (!rangeMatch || (!rangeMatch[1] && !rangeMatch[2])) {
-          res.writeHead(416, {
-            'Content-Range': `bytes */${total}`,
-            'Accept-Ranges': 'bytes',
-          })
-          res.end()
-          return
-        }
-        const startStr = rangeMatch[1]!
-        const endStr = rangeMatch[2]!
-        let start: number
-        let end: number
-        if (!startStr && endStr) {
-          const suffix = Number(endStr)
-          if (!Number.isInteger(suffix) || suffix <= 0 || total === 0) {
-            res.writeHead(416, {
-              'Content-Range': `bytes */${total}`,
-              'Accept-Ranges': 'bytes',
-            })
-            res.end()
-            return
-          }
-          start = Math.max(0, total - suffix)
-          end = total - 1
-        } else {
-          start = Number(startStr)
-          end = endStr ? Number(endStr) : total - 1
-        }
-
-        if (
-          !Number.isInteger(start) ||
-          !Number.isInteger(end) ||
-          total === 0 ||
-          start < 0 ||
-          start >= total ||
-          end < start
-        ) {
-          res.writeHead(416, {
-            'Content-Range': `bytes */${total}`,
-            'Accept-Ranges': 'bytes',
-          })
-          res.end()
-          return
-        }
-
-        const clampedEnd = Math.min(end, total - 1)
-        const slice = bytes.subarray(start, clampedEnd + 1)
-        res.writeHead(206, {
-          'Content-Type': meta.mimeType,
-          'Content-Length': String(slice.byteLength),
-          'Content-Range': `bytes ${start}-${clampedEnd}/${total}`,
-          'Accept-Ranges': 'bytes',
-          'X-Content-Sha256': meta.sha256,
-          'Content-Disposition': disposition,
-        })
-        res.end(method === 'HEAD' ? undefined : Buffer.from(slice))
-        return
-      }
-
-      res.writeHead(200, {
-        'Content-Type': meta.mimeType,
-        'Content-Length': String(total),
-        'Accept-Ranges': 'bytes',
-        'X-Content-Sha256': meta.sha256,
-        'Content-Disposition': disposition,
-      })
-      res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
+      serveByteStreamWithRange(req, res, method, url, {
+        filename: meta.filename,
+        mimeType: meta.mimeType,
+        sha256: meta.sha256,
+      }, bytes)
       return
     }
 
@@ -1069,13 +1118,21 @@ export function createContainerRuntimeServer(options: {
       const parsed = PostCustomerMessageBodySchema.parse(await readJsonBody(req))
       let finalBody = parsed.body
       let finalFormat = parsed.format
-      if (parsed.quote && !finalBody.includes('【引用修订】')) {
+      if (
+        parsed.quote &&
+        !finalBody.includes('【引用修订】') &&
+        !finalBody.includes('【引用共享空间】')
+      ) {
         const cleanSnippet = parsed.quote.selectedText.replace(/\s+/g, ' ').trim()
         const headerParts = [`文件：${parsed.quote.filename}`]
         if (parsed.quote.sectionTitle) {
           headerParts.push(`章节：${parsed.quote.sectionTitle}`)
         }
-        const quotePrefix = `> 【引用修订】${headerParts.join('｜')}\n> 原文片段：“${cleanSnippet}”`
+        const quoteTag =
+          parsed.quote.spaceScope === 'shared_customer' || parsed.quote.spaceScope === 'shared_studio'
+            ? '【引用共享空间】'
+            : '【引用修订】'
+        const quotePrefix = `> ${quoteTag}${headerParts.join('｜')}\n> 原文片段：“${cleanSnippet}”`
         finalBody = finalBody.trim()
           ? `${quotePrefix}\n\n用户修改意见：${finalBody.trim()}`
           : quotePrefix
@@ -1395,6 +1452,262 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   } catch {
     throw new HttpError(400, 'invalid_json', 'Request body must be valid JSON')
   }
+}
+
+function parseTagsValue(raw: string | undefined): string[] | undefined {
+  if (!raw || !raw.trim()) return undefined
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed)) {
+        return parsed.map((v) => String(v).trim()).filter(Boolean)
+      }
+    } catch {
+      // fall back to comma split
+    }
+  }
+  return trimmed
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+async function readSpaceUploadPayload(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<{
+  relativePath: string
+  filename: string
+  mimeType: string
+  description?: string
+  tags?: string[]
+  expectedSha256?: string
+  data: Uint8Array
+}> {
+  const contentType = headerStr(req, 'content-type') ?? ''
+  const isMultipart = contentType.toLowerCase().startsWith('multipart/form-data')
+
+  if (isMultipart) {
+    // Allow modest multipart header overhead above maxBytes; actual file bytes checked below
+    const rawBody = await readRawBody(req, maxBytes + 256 * 1024)
+    let form: FormData
+    try {
+      form = await new Response(Buffer.from(rawBody), {
+        headers: { 'content-type': contentType },
+      }).formData()
+    } catch {
+      throw new HttpError(400, 'invalid_multipart', 'Failed to parse multipart/form-data upload')
+    }
+
+    const fileEntry = form.get('file')
+    if (!fileEntry || typeof fileEntry === 'string') {
+      throw new HttpError(400, 'missing_file', 'Multipart upload requires a "file" field')
+    }
+    const arrayBuf = await fileEntry.arrayBuffer()
+    if (arrayBuf.byteLength > maxBytes) {
+      throw new HttpError(
+        413,
+        'payload_too_large',
+        `Uploaded file exceeds maximum size (${maxBytes} bytes)`,
+      )
+    }
+    const data = new Uint8Array(arrayBuf)
+    const rawFilenameField = typeof form.get('filename') === 'string' ? String(form.get('filename')).trim() : ''
+    const rawPathField = typeof form.get('path') === 'string' ? String(form.get('path')).trim() : ''
+    const descField = typeof form.get('description') === 'string' ? String(form.get('description')).trim() : ''
+    const tagsField = typeof form.get('tags') === 'string' ? String(form.get('tags')).trim() : ''
+    const shaField = typeof form.get('sha256') === 'string' ? String(form.get('sha256')).trim() : ''
+
+    const uploadedName =
+      rawFilenameField ||
+      (typeof (fileEntry as File).name === 'string' ? (fileEntry as File).name.trim() : '') ||
+      (rawPathField ? rawPathField.split('/').pop() ?? '' : '') ||
+      'shared-file.bin'
+    const relPath = rawPathField || uploadedName
+    const mimeType =
+      (typeof form.get('mimeType') === 'string' && String(form.get('mimeType')).trim()) ||
+      fileEntry.type ||
+      'application/octet-stream'
+
+    return {
+      relativePath: relPath,
+      filename: uploadedName,
+      mimeType,
+      description: descField || undefined,
+      tags: parseTagsValue(tagsField),
+      expectedSha256: shaField || headerStr(req, 'x-space-sha256') || headerStr(req, 'x-sandbox-sha256'),
+      data,
+    }
+  }
+
+  // Raw binary upload (mirrors POST /projects/:id/files ergonomics)
+  const data = await readRawBody(req, maxBytes)
+  const rawPath = decodeHeaderValue(
+    headerStr(req, 'x-space-path') ?? headerStr(req, 'x-sandbox-path') ?? '',
+  ).trim()
+  const rawFilename = decodeHeaderValue(
+    headerStr(req, 'x-space-filename') ?? headerStr(req, 'x-sandbox-filename') ?? '',
+  ).trim()
+  const filename = rawFilename || (rawPath ? rawPath.split('/').pop() ?? '' : '') || 'shared-file.bin'
+  const relativePath = rawPath || filename
+  const mimeType =
+    headerStr(req, 'x-space-mime-type') ??
+    headerStr(req, 'x-sandbox-mime-type') ??
+    (contentType && !contentType.toLowerCase().startsWith('application/octet-stream')
+      ? contentType
+      : 'application/octet-stream')
+  const description = decodeHeaderValue(headerStr(req, 'x-space-description') ?? '').trim() || undefined
+  const tags = parseTagsValue(decodeHeaderValue(headerStr(req, 'x-space-tags') ?? ''))
+  const expectedSha256 = headerStr(req, 'x-space-sha256') ?? headerStr(req, 'x-sandbox-sha256')
+
+  return {
+    relativePath,
+    filename,
+    mimeType,
+    description,
+    tags,
+    expectedSha256,
+    data,
+  }
+}
+
+async function serveDocxExportResponse(
+  res: ServerResponse,
+  method: string,
+  meta: { filename: string; mimeType: string; sha256: string; version?: string | null },
+  bytes: Uint8Array,
+): Promise<void> {
+  const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+
+  if (isDocxFile(meta.filename, meta.mimeType)) {
+    res.writeHead(200, {
+      'Content-Type': docxMime,
+      'Content-Length': String(bytes.byteLength),
+      'X-Content-Sha256': meta.sha256,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': contentDisposition(meta.filename),
+    })
+    res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
+    return
+  }
+
+  if (isMarkdownOrTextFile(meta.filename, meta.mimeType)) {
+    const markdown = Buffer.from(bytes).toString('utf8')
+    const title = extractMarkdownTitle(markdown, meta.filename)
+    const docxBuf = await markdownToDocxBuffer({
+      markdown,
+      title,
+      version: meta.version ?? undefined,
+    })
+    const exportName = buildExportDocxFilename(meta.filename)
+    res.writeHead(200, {
+      'Content-Type': docxMime,
+      'Content-Length': String(docxBuf.byteLength),
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': contentDisposition(exportName),
+      'Cache-Control': 'no-store',
+    })
+    res.end(method === 'HEAD' ? undefined : docxBuf)
+    return
+  }
+
+  throw new HttpError(
+    400,
+    'unsupported_export_source',
+    `File "${meta.filename}" cannot be exported to Word (.docx)`,
+  )
+}
+
+function serveByteStreamWithRange(
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  url: URL,
+  meta: { filename: string; mimeType: string; sha256: string },
+  bytes: Uint8Array,
+): void {
+  const total = bytes.byteLength
+  const forceDownload = url.searchParams.get('download') === '1'
+  const forceInline = url.searchParams.get('inline') === '1'
+  const useInline =
+    !forceDownload && (forceInline || meta.mimeType.toLowerCase().startsWith('audio/'))
+  const disposition = useInline
+    ? contentDispositionInline(meta.filename)
+    : contentDisposition(meta.filename)
+
+  const rangeHeader = headerStr(req, 'range')?.trim()
+  if (rangeHeader) {
+    const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i)
+    if (!rangeMatch || (!rangeMatch[1] && !rangeMatch[2])) {
+      res.writeHead(416, {
+        'Content-Range': `bytes */${total}`,
+        'Accept-Ranges': 'bytes',
+      })
+      res.end()
+      return
+    }
+    const startStr = rangeMatch[1]!
+    const endStr = rangeMatch[2]!
+    let start: number
+    let end: number
+    if (!startStr && endStr) {
+      const suffix = Number(endStr)
+      if (!Number.isInteger(suffix) || suffix <= 0 || total === 0) {
+        res.writeHead(416, {
+          'Content-Range': `bytes */${total}`,
+          'Accept-Ranges': 'bytes',
+        })
+        res.end()
+        return
+      }
+      start = Math.max(0, total - suffix)
+      end = total - 1
+    } else {
+      start = Number(startStr)
+      end = endStr ? Number(endStr) : total - 1
+    }
+
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      total === 0 ||
+      start < 0 ||
+      start >= total ||
+      end < start
+    ) {
+      res.writeHead(416, {
+        'Content-Range': `bytes */${total}`,
+        'Accept-Ranges': 'bytes',
+      })
+      res.end()
+      return
+    }
+
+    const clampedEnd = Math.min(end, total - 1)
+    const slice = bytes.subarray(start, clampedEnd + 1)
+    res.writeHead(206, {
+      'Content-Type': meta.mimeType,
+      'Content-Length': String(slice.byteLength),
+      'Content-Range': `bytes ${start}-${clampedEnd}/${total}`,
+      'Accept-Ranges': 'bytes',
+      'X-Content-Sha256': meta.sha256,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': disposition,
+    })
+    res.end(method === 'HEAD' ? undefined : Buffer.from(slice))
+    return
+  }
+
+  res.writeHead(200, {
+    'Content-Type': meta.mimeType,
+    'Content-Length': String(total),
+    'Accept-Ranges': 'bytes',
+    'X-Content-Sha256': meta.sha256,
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Disposition': disposition,
+  })
+  res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
 }
 
 function sendJson(

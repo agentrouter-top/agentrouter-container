@@ -5,12 +5,14 @@ import {
   ABP_PROTOCOL_VERSION,
   BridgeCatalogResponseSchema,
   BridgeErrorResponseSchema,
+  BridgeProjectSpacesResponseSchema,
   ClaimProjectResponseSchema,
   GetEventsResponseSchema,
   HeartbeatResponseSchema,
   ListProjectsResponseSchema,
   PostEventResponseSchema,
   ProjectEventSchema,
+  PromoteProjectFileResponseSchema,
   ProposeVaultResponseSchema,
   PublishDeliverablesResponseSchema,
   ReleaseProjectResponseSchema,
@@ -20,6 +22,8 @@ import {
   UpdateStudioStatusResponseSchema,
   UploadSandboxFileResponseSchema,
   type BridgeCatalogResponse,
+  type BridgePromoteSpaceFileRequest,
+  type BridgeProjectSpacesResponse,
   type ClaimProjectResponse,
   type GetEventsResponse,
   type HeartbeatResponse,
@@ -28,6 +32,7 @@ import {
   type PostAgentEventInput,
   type PostEventResponse,
   type ProjectEvent,
+  type PromoteProjectFileResponse,
   type ProposeVaultRequest,
   type ProposeVaultResponse,
   type PublishDeliverablesRequest,
@@ -219,6 +224,52 @@ export class AgentBridgeClient {
       'GET',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/sandbox`,
       SandboxManifestResponseSchema,
+    )
+  }
+
+  async getProjectSpaces(projectId: string): Promise<BridgeProjectSpacesResponse> {
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/spaces`,
+      BridgeProjectSpacesResponseSchema,
+    )
+  }
+
+  async downloadSpaceFile(
+    fileId: string,
+    expectedSha256?: string,
+  ): Promise<{ bytes: Uint8Array; sha256: string; contentType: string }> {
+    const url = `${this.baseUrl}/api/bridge/v1/spaces/files/${encodeURIComponent(fileId)}/content`
+    const response = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: this.headers(),
+    })
+    if (!response.ok) {
+      await this.throwHttpError(response)
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    if (expectedSha256 && sha256 !== expectedSha256) {
+      throw new Error(
+        `SHA-256 mismatch for space file ${fileId}: expected ${expectedSha256}, got ${sha256}`,
+      )
+    }
+    return {
+      bytes,
+      sha256,
+      contentType: response.headers.get('content-type') ?? 'application/octet-stream',
+    }
+  }
+
+  async promoteSpaceFile(
+    projectId: string,
+    input: BridgePromoteSpaceFileRequest,
+  ): Promise<PromoteProjectFileResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/spaces/promote`,
+      PromoteProjectFileResponseSchema,
+      input,
     )
   }
 

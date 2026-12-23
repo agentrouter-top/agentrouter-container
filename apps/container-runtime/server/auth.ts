@@ -162,20 +162,26 @@ export class AuthService {
     }
   }
 
-  requireAdminOrBridgeAuth(req: IncomingMessage): void {
+  isAdminOrBridgeRequest(req: IncomingMessage): boolean {
     const bearer = extractBearerToken(req)
     const adminHeader = headerStr(req, 'x-admin-token')?.trim()
     const candidates = [bearer, adminHeader].filter((v): v is string => Boolean(v))
 
     for (const candidate of candidates) {
       if (this.adminToken && timingSafeTokenMatch(candidate, this.adminToken)) {
-        return
+        return true
       }
       if (timingSafeTokenMatch(candidate, this.bridgeToken)) {
-        return
+        return true
       }
     }
-    throw new HttpError(401, 'unauthorized', 'Admin or Bridge token required')
+    return false
+  }
+
+  requireAdminOrBridgeAuth(req: IncomingMessage): void {
+    if (!this.isAdminOrBridgeRequest(req)) {
+      throw new HttpError(401, 'unauthorized', 'Admin or Bridge token required')
+    }
   }
 
   async resolveCustomerIdentity(req: IncomingMessage): Promise<CustomerIdentity | null> {

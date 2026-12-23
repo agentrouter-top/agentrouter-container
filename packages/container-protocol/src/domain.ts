@@ -397,6 +397,69 @@ export const SandboxFileSchema = z.object({
 })
 export type SandboxFile = z.infer<typeof SandboxFileSchema>
 
+// ---- Dual-Layer Spaces (Shared Space: studio + customer; Project Space: project) -------------------------
+
+export const SPACE_SCOPES = ['shared_studio', 'shared_customer', 'project'] as const
+export const SpaceScopeSchema = z.enum(SPACE_SCOPES)
+export type SpaceScope = z.infer<typeof SpaceScopeSchema>
+
+export const SHARED_SPACE_SCOPES = ['shared_studio', 'shared_customer'] as const
+export const SharedSpaceScopeSchema = z.enum(SHARED_SPACE_SCOPES)
+export type SharedSpaceScope = z.infer<typeof SharedSpaceScopeSchema>
+
+export const SpaceFileSchema = z
+  .object({
+    id: z.string().min(1),
+    scope: SharedSpaceScopeSchema,
+    ownerSubject: z.string().min(1).nullable(),
+    path: SafeRelativePathSchema,
+    filename: z.string().min(1),
+    mimeType: z.string().min(1),
+    sizeBytes: z.number().int().nonnegative(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    uploadedBy: z.enum(['customer', 'agent', 'admin']),
+    description: z.string().max(1000).optional(),
+    tags: z.array(z.string().min(1)).default([]),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.scope === 'shared_studio' && val.ownerSubject !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['ownerSubject'],
+        message: 'shared_studio files must have ownerSubject = null',
+      })
+    }
+    if (val.scope === 'shared_customer' && !val.ownerSubject) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['ownerSubject'],
+        message: 'shared_customer files require a non-null ownerSubject',
+      })
+    }
+  })
+export type SpaceFile = z.infer<typeof SpaceFileSchema>
+
+export const SharedSpacesSnapshotSchema = z.object({
+  studioFiles: z.array(SpaceFileSchema),
+  customerFiles: z.array(SpaceFileSchema),
+})
+export type SharedSpacesSnapshot = z.infer<typeof SharedSpacesSnapshotSchema>
+
+export const PromoteProjectFileRequestSchema = z.object({
+  targetPath: SafeRelativePathSchema.optional(),
+  description: z.string().max(1000).optional(),
+  tags: z.array(z.string().min(1)).max(32).optional(),
+})
+export type PromoteProjectFileRequest = z.input<typeof PromoteProjectFileRequestSchema>
+
+export const PromoteProjectFileResponseSchema = z.object({
+  spaceFile: SpaceFileSchema,
+  deduplicated: z.boolean().default(false),
+})
+export type PromoteProjectFileResponse = z.infer<typeof PromoteProjectFileResponseSchema>
+
 // ---- Customer Vault (reusable profiles & items) ----------------------------------------------------------
 
 export const VaultProfileSchema = z.object({

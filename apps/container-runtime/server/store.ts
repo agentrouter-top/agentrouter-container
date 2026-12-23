@@ -1,19 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import path from 'node:path'
 import type { Pool, PoolClient } from 'pg'
 import { z } from 'zod'
 import {
+  BridgePromoteSpaceFileRequestSchema,
   ClaimProjectRequestSchema,
   CreateProjectInputSchema,
   CreateVaultProfileInputSchema,
   GrantProjectQuotaRequestSchema,
   HeartbeatRequestSchema,
   PostAgentEventInputSchema,
+  PromoteProjectFileRequestSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
   ReleaseProjectRequestSchema,
   ReportProjectUsageRequestSchema,
   RespondCardRequestSchema,
+  SafeRelativePathSchema,
+  SharedSpaceScopeSchema,
   StudioStatusSummarySchema,
   TopUpCreditsRequestSchema,
   UnlockUploadRequestSchema,
@@ -22,6 +27,7 @@ import {
   computeBillableTokens,
   evaluateUsageQuotaState,
   isProjectQuotaBlocked,
+  type BridgeProjectSpacesResponse,
   type CardResponseAction,
   type ContainerDefinition,
   type CreditAccount,
@@ -42,6 +48,9 @@ import {
   type SandboxArea,
   type SandboxFile,
   type SandboxFileDescriptor,
+  type SharedSpaceScope,
+  type SharedSpacesSnapshot,
+  type SpaceFile,
   type StudioStatusSummary,
   type UsageQuotaPolicy,
   type UsageReportStep,
@@ -75,6 +84,111 @@ const AI_TRIGGERING_CARD_ACTIONS = new Set<CardResponseAction>([
   'request_revision',
   'request_changes',
 ])
+
+const DANGEROUS_SPACE_EXTENSIONS = new Set([
+  '.exe',
+  '.bat',
+  '.cmd',
+  '.com',
+  '.msi',
+  '.scr',
+  '.vbs',
+  '.vbe',
+  '.ps1',
+  '.psm1',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.sh',
+  '.bash',
+  '.jar',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.svg',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.php',
+  '.asp',
+  '.aspx',
+  '.jsp',
+])
+
+const DANGEROUS_SPACE_MIMES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'application/javascript',
+  'text/javascript',
+  'application/x-msdownload',
+  'application/x-dosexec',
+  'application/x-sh',
+])
+
+function inferSpaceMimeType(filename: string, rawMime?: string): string {
+  const baseMime = (rawMime ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
+  if (baseMime && baseMime !== 'application/octet-stream') {
+    return rawMime!.trim()
+  }
+  switch (path.extname(filename).toLowerCase()) {
+    case '.md':
+    case '.markdown':
+      return 'text/markdown; charset=utf-8'
+    case '.txt':
+      return 'text/plain; charset=utf-8'
+    case '.pdf':
+      return 'application/pdf'
+    case '.docx':
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    case '.doc':
+      return 'application/msword'
+    case '.xlsx':
+      return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    case '.xls':
+      return 'application/vnd.ms-excel'
+    case '.pptx':
+      return 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+    case '.ppt':
+      return 'application/vnd.ms-powerpoint'
+    case '.csv':
+      return 'text/csv; charset=utf-8'
+    case '.json':
+      return 'application/json; charset=utf-8'
+    case '.zip':
+      return 'application/zip'
+    case '.png':
+      return 'image/png'
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg'
+    case '.webp':
+      return 'image/webp'
+    default:
+      return baseMime || 'application/octet-stream'
+  }
+}
+
+function buildAllowedSpaceExtensionSet(configured?: string[]): Set<string> | null {
+  if (!configured || configured.length === 0) return null
+  const set = new Set<string>()
+  for (const raw of configured) {
+    const ext = raw.trim().toLowerCase()
+    if (!ext) continue
+    const normalized = ext.startsWith('.') ? ext : `.${ext}`
+    set.add(normalized)
+  }
+  if (set.has('.jpg')) set.add('.jpeg')
+  if (set.has('.jpeg')) set.add('.jpg')
+  if (set.has('.md')) set.add('.markdown')
+  if (set.has('.xlsx')) {
+    set.add('.xls')
+    set.add('.csv')
+  }
+  if (set.has('.pptx')) set.add('.ppt')
+  if (set.has('.png') || set.has('.jpg')) set.add('.webp')
+  return set
+}
 
 export interface CreditStatusResult {
   account: CreditAccount
@@ -2504,6 +2618,324 @@ export class ContainerStore {
     return { project, files, vault }
   }
 
+  // ---- Dual-Layer Spaces (shared_studio + shared_customer + project) -------------------------------------
+
+  private validateAndNormalizeSpaceUpload(input: {
+    relativePath: string
+    filename: string
+    mimeType?: string
+    data: Uint8Array
+    maxFileBytes?: number
+  }): {
+    normalizedPath: string
+    filename: string
+    mimeType: string
+  } {
+    const maxBytes = input.maxFileBytes ?? this.container.bridgePolicy.maxFileBytes
+    if (input.data.byteLength > maxBytes) {
+      throw new HttpError(
+        413,
+        'payload_too_large',
+        `File exceeds maximum allowed size (${maxBytes} bytes)`,
+      )
+    }
+
+    const normalizedPath = SafeRelativePathSchema.parse(input.relativePath.trim())
+    const rawFilename = (input.filename || '').trim() || path.posix.basename(normalizedPath)
+    if (
+      !rawFilename ||
+      rawFilename === '.' ||
+      rawFilename === '..' ||
+      rawFilename.includes('/') ||
+      rawFilename.includes('\\') ||
+      rawFilename.includes('\0')
+    ) {
+      throw new HttpError(400, 'invalid_filename', 'Filename contains unsafe characters or path separators')
+    }
+
+    const ext = path.extname(rawFilename).toLowerCase()
+    if (ext && DANGEROUS_SPACE_EXTENSIONS.has(ext)) {
+      throw new HttpError(400, 'disallowed_file_type', `File type "${ext}" is not permitted in shared spaces`)
+    }
+
+    const effectiveMime = inferSpaceMimeType(rawFilename, input.mimeType)
+    const baseMime = effectiveMime.split(';')[0]?.trim().toLowerCase() ?? ''
+    if (DANGEROUS_SPACE_MIMES.has(baseMime)) {
+      throw new HttpError(400, 'disallowed_file_type', `MIME type "${baseMime}" is not permitted in shared spaces`)
+    }
+
+    const allowedExts = buildAllowedSpaceExtensionSet(this.container.bridgePolicy.allowedFileExtensions)
+    if (allowedExts && ext && !allowedExts.has(ext)) {
+      throw new HttpError(
+        400,
+        'disallowed_file_type',
+        `File extension "${ext}" is not allowed by container policy`,
+      )
+    }
+
+    return {
+      normalizedPath,
+      filename: rawFilename,
+      mimeType: effectiveMime,
+    }
+  }
+
+  async listSharedSpaces(subject: string): Promise<SharedSpacesSnapshot> {
+    const studioRes = await this.pool.query(
+      `SELECT * FROM space_files
+       WHERE scope = 'shared_studio' AND owner_subject IS NULL
+       ORDER BY updated_at DESC, created_at DESC`,
+    )
+    const customerRes = await this.pool.query(
+      `SELECT * FROM space_files
+       WHERE scope = 'shared_customer' AND owner_subject = $1
+       ORDER BY updated_at DESC, created_at DESC`,
+      [subject],
+    )
+    return {
+      studioFiles: studioRes.rows.map(mapSpaceFile),
+      customerFiles: customerRes.rows.map(mapSpaceFile),
+    }
+  }
+
+  async uploadSpaceFile(input: {
+    scope: SharedSpaceScope
+    ownerSubject: string | null
+    relativePath: string
+    filename: string
+    mimeType?: string
+    uploadedBy: 'customer' | 'agent' | 'admin'
+    description?: string
+    tags?: string[]
+    data: Uint8Array
+    expectedSha256?: string
+    maxFileBytes?: number
+  }): Promise<SpaceFile> {
+    const scope = SharedSpaceScopeSchema.parse(input.scope)
+    const ownerSubject = scope === 'shared_studio' ? null : (input.ownerSubject?.trim() || null)
+    if (scope === 'shared_customer' && !ownerSubject) {
+      throw new HttpError(400, 'invalid_subject', 'ownerSubject is required for shared_customer files')
+    }
+
+    const validated = this.validateAndNormalizeSpaceUpload({
+      relativePath: input.relativePath,
+      filename: input.filename,
+      mimeType: input.mimeType,
+      data: input.data,
+      maxFileBytes: input.maxFileBytes,
+    })
+
+    const cleanTags = Array.isArray(input.tags)
+      ? input.tags.map((t) => t.trim()).filter(Boolean).slice(0, 32)
+      : []
+    const cleanDesc = input.description?.trim() ? input.description.trim().slice(0, 1000) : null
+
+    const fileId = `spf_${randomUUID().slice(0, 12)}`
+    const stored = await this.storage.writeSpaceFile({
+      scope,
+      ownerSubject,
+      fileId,
+      filename: validated.filename,
+      data: input.data,
+      expectedSha256: input.expectedSha256,
+    })
+
+    const { rows } = await this.pool.query(
+      `INSERT INTO space_files (
+         id, scope, owner_subject, path, filename, mime_type, size_bytes,
+         sha256, storage_rel_path, uploaded_by, description, tags, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, NOW(), NOW())
+       RETURNING *`,
+      [
+        fileId,
+        scope,
+        ownerSubject,
+        validated.normalizedPath,
+        validated.filename,
+        validated.mimeType,
+        stored.bytes,
+        stored.sha256,
+        stored.storageRelPath,
+        input.uploadedBy,
+        cleanDesc,
+        JSON.stringify(cleanTags),
+      ],
+    )
+    return mapSpaceFile(rows[0]!)
+  }
+
+  async getSpaceFileForCustomer(
+    subject: string,
+    fileId: string,
+  ): Promise<{ meta: SpaceFile; bytes: Uint8Array }> {
+    const { rows } = await this.pool.query(`SELECT * FROM space_files WHERE id = $1`, [fileId])
+    const row = rows[0]
+    if (!row) {
+      throw new HttpError(404, 'space_file_not_found', `Shared space file not found: ${fileId}`)
+    }
+    if (row.scope === 'shared_customer' && String(row.owner_subject) !== subject) {
+      throw new HttpError(404, 'space_file_not_found', `Shared space file not found: ${fileId}`)
+    }
+    const meta = mapSpaceFile(row)
+    const bytes = await this.storage.readStoredFile(String(row.storage_rel_path), meta.sha256)
+    return { meta, bytes }
+  }
+
+  async getSpaceFileForBridge(fileId: string): Promise<{ meta: SpaceFile; bytes: Uint8Array }> {
+    const { rows } = await this.pool.query(`SELECT * FROM space_files WHERE id = $1`, [fileId])
+    const row = rows[0]
+    if (!row) {
+      throw new HttpError(404, 'space_file_not_found', `Shared space file not found: ${fileId}`)
+    }
+    const meta = mapSpaceFile(row)
+    const bytes = await this.storage.readStoredFile(String(row.storage_rel_path), meta.sha256)
+    return { meta, bytes }
+  }
+
+  async deleteSpaceFileAsCustomer(
+    subject: string,
+    fileId: string,
+  ): Promise<{ deleted: true; id: string }> {
+    const { rows } = await this.pool.query(`SELECT * FROM space_files WHERE id = $1`, [fileId])
+    const row = rows[0]
+    if (!row) {
+      throw new HttpError(404, 'space_file_not_found', `Shared space file not found: ${fileId}`)
+    }
+    if (row.scope === 'shared_studio') {
+      throw new HttpError(
+        403,
+        'forbidden',
+        'Studio shared files are read-only and cannot be deleted by customers',
+      )
+    }
+    if (String(row.owner_subject) !== subject) {
+      throw new HttpError(404, 'space_file_not_found', `Shared space file not found: ${fileId}`)
+    }
+
+    await this.pool.query(`DELETE FROM space_files WHERE id = $1 AND owner_subject = $2`, [
+      fileId,
+      subject,
+    ])
+    await this.storage.deleteStoredFile(String(row.storage_rel_path))
+    return { deleted: true, id: fileId }
+  }
+
+  async deleteStudioSpaceFile(fileId: string): Promise<{ deleted: true; id: string }> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM space_files WHERE id = $1 AND scope = 'shared_studio'`,
+      [fileId],
+    )
+    const row = rows[0]
+    if (!row) {
+      throw new HttpError(404, 'space_file_not_found', `Studio shared file not found: ${fileId}`)
+    }
+    await this.pool.query(`DELETE FROM space_files WHERE id = $1 AND scope = 'shared_studio'`, [
+      fileId,
+    ])
+    await this.storage.deleteStoredFile(String(row.storage_rel_path))
+    return { deleted: true, id: fileId }
+  }
+
+  async promoteProjectFileToSharedSpace(
+    subject: string | undefined,
+    projectId: string,
+    fileId: string,
+    rawOpts: unknown = {},
+    options: {
+      uploadedBy?: 'customer' | 'agent' | 'admin'
+      targetScope?: SharedSpaceScope
+      maxFileBytes?: number
+    } = {},
+  ): Promise<{ spaceFile: SpaceFile; deduplicated: boolean }> {
+    const opts = PromoteProjectFileRequestSchema.parse(rawOpts ?? {})
+    const project = await this.getProjectOrThrow(projectId, subject)
+    const { meta, bytes } = await this.getFileForDownload(projectId, fileId, subject)
+
+    const targetScope: SharedSpaceScope = options.targetScope ?? 'shared_customer'
+    const ownerSubject = targetScope === 'shared_studio' ? null : project.subject
+    const targetPath = opts.targetPath ?? meta.filename
+    const targetFilename = opts.targetPath ? path.posix.basename(opts.targetPath) : meta.filename
+
+    const validated = this.validateAndNormalizeSpaceUpload({
+      relativePath: targetPath,
+      filename: targetFilename,
+      mimeType: meta.mimeType,
+      data: bytes,
+      maxFileBytes: options.maxFileBytes,
+    })
+
+    // Clean deduplication: if identical SHA-256 + filename already exists in target shared space, return it
+    const existingRes =
+      targetScope === 'shared_studio'
+        ? await this.pool.query(
+            `SELECT * FROM space_files
+             WHERE scope = 'shared_studio' AND owner_subject IS NULL AND sha256 = $1 AND filename = $2
+             ORDER BY updated_at DESC LIMIT 1`,
+            [meta.sha256, validated.filename],
+          )
+        : await this.pool.query(
+            `SELECT * FROM space_files
+             WHERE scope = 'shared_customer' AND owner_subject = $1 AND sha256 = $2 AND filename = $3
+             ORDER BY updated_at DESC LIMIT 1`,
+            [ownerSubject, meta.sha256, validated.filename],
+          )
+
+    if (existingRes.rows[0]) {
+      return { spaceFile: mapSpaceFile(existingRes.rows[0]), deduplicated: true }
+    }
+
+    const spaceFile = await this.uploadSpaceFile({
+      scope: targetScope,
+      ownerSubject,
+      relativePath: validated.normalizedPath,
+      filename: validated.filename,
+      mimeType: validated.mimeType,
+      uploadedBy: options.uploadedBy ?? 'customer',
+      description: opts.description,
+      tags: opts.tags,
+      data: bytes,
+      expectedSha256: meta.sha256,
+      maxFileBytes: options.maxFileBytes,
+    })
+    return { spaceFile, deduplicated: false }
+  }
+
+  async promoteProjectFileFromBridge(
+    projectId: string,
+    rawBody: unknown,
+    maxFileBytes?: number,
+  ): Promise<{ spaceFile: SpaceFile; deduplicated: boolean }> {
+    const body = BridgePromoteSpaceFileRequestSchema.parse(rawBody)
+    return this.promoteProjectFileToSharedSpace(
+      undefined,
+      projectId,
+      body.fileId,
+      {
+        targetPath: body.targetPath,
+        description: body.description,
+        tags: body.tags,
+      },
+      {
+        uploadedBy: 'agent',
+        targetScope: body.scope,
+        maxFileBytes,
+      },
+    )
+  }
+
+  async getProjectSpacesForBridge(projectId: string): Promise<BridgeProjectSpacesResponse> {
+    const project = await this.getProjectOrThrow(projectId)
+    const shared = await this.listSharedSpaces(project.subject)
+    const projectFiles = await this.listProjectFiles(projectId)
+    return {
+      projectId: project.id,
+      ownerSubject: project.subject,
+      sharedStudio: shared.studioFiles,
+      sharedCustomer: shared.customerFiles,
+      projectFiles,
+    }
+  }
+
   // ---- Events & Interactive Cards ------------------------------------------------------------------------
 
   async getEvents(
@@ -4118,5 +4550,23 @@ function mapCreditLedgerEntry(row: Record<string, unknown>): CreditLedgerEntry {
     reason: String(row.reason),
     metadata: (row.metadata ?? {}) as Record<string, unknown>,
     createdAt: toIso(row.created_at),
+  }
+}
+
+function mapSpaceFile(row: Record<string, unknown>): SpaceFile {
+  return {
+    id: String(row.id),
+    scope: row.scope as SharedSpaceScope,
+    ownerSubject: row.owner_subject ? String(row.owner_subject) : null,
+    path: String(row.path),
+    filename: String(row.filename),
+    mimeType: String(row.mime_type),
+    sizeBytes: Number(row.size_bytes),
+    sha256: String(row.sha256),
+    uploadedBy: row.uploaded_by as 'customer' | 'agent' | 'admin',
+    ...(row.description ? { description: String(row.description) } : {}),
+    tags: Array.isArray(row.tags) ? (row.tags as string[]) : [],
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
   }
 }

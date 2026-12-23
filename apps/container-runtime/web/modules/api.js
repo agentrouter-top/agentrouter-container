@@ -276,6 +276,79 @@ export async function fetchFileText(projectId, fileId) {
   return new TextDecoder('utf-8').decode(buf)
 }
 
+// ---- Dual-Layer Shared Spaces API ----
+
+export async function getSharedSpaces() {
+  return apiFetch('/api/container/v1/spaces/shared')
+}
+
+export async function uploadSharedFile(file, opts = {}) {
+  const safeName = (file.name || 'shared-file.bin').replace(/[\\/]+/g, '_')
+  const safePrefix = opts.prefix
+    ? String(opts.prefix).replace(/^[/\\]+|[/\\]+$/g, '').replace(/\.\.+/g, '_')
+    : ''
+  const relPath = opts.path || (safePrefix ? `${safePrefix}/${safeName}` : safeName)
+  const headers = {
+    'Content-Type': 'application/octet-stream',
+    'X-Space-Path': encodeURIComponent(relPath),
+    'X-Space-Filename': encodeURIComponent(safeName),
+    'X-Space-Mime-Type': file.type || 'application/octet-stream',
+  }
+  if (opts.description) {
+    headers['X-Space-Description'] = encodeURIComponent(String(opts.description))
+  }
+  if (Array.isArray(opts.tags) && opts.tags.length > 0) {
+    headers['X-Space-Tags'] = encodeURIComponent(opts.tags.join(','))
+  }
+  return apiFetch('/api/container/v1/spaces/shared/files', {
+    method: 'POST',
+    headers,
+    body: file,
+  })
+}
+
+export async function deleteSharedFile(fileId) {
+  return apiFetch(`/api/container/v1/spaces/shared/files/${encodeURIComponent(fileId)}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function promoteProjectFileToShared(projectId, fileId, opts = {}) {
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/promote`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts),
+    },
+  )
+}
+
+export function sharedFileContentUrl(fileId, inline = false) {
+  const base = `/api/container/v1/spaces/shared/files/${encodeURIComponent(fileId)}/content`
+  return inline ? `${base}?inline=1` : base
+}
+
+export function sharedFileExportUrl(fileId, format = 'docx') {
+  const base = `/api/container/v1/spaces/shared/files/${encodeURIComponent(fileId)}/export`
+  return `${base}?format=${encodeURIComponent(format)}`
+}
+
+export async function fetchSharedFileArrayBuffer(fileId) {
+  const res = await fetch(sharedFileContentUrl(fileId, true), {
+    credentials: 'same-origin',
+  })
+  if (!res.ok) {
+    throw new Error(`加载共享空间文件失败 (${res.status})`)
+  }
+  return res.arrayBuffer()
+}
+
+export async function fetchSharedFileText(fileId) {
+  const buf = await fetchSharedFileArrayBuffer(fileId)
+  return new TextDecoder('utf-8').decode(buf)
+}
+
 export function connectProjectSse(
   projectId,
   afterSeq,
