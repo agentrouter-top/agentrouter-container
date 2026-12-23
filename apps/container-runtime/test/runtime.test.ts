@@ -1210,4 +1210,65 @@ describe('container-runtime persistent PostgreSQL + real Agent Bridge MCP E2E', 
       expect(afterPurgeErr.error.code).toBe('project_purged')
     },
   )
+
+  it(
+    'serves V1 storefront web assets with exact MIME types and blocks encoded path traversal',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-static-assets-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        AUTH_MODE: 'dev_header',
+        BRIDGE_TOKEN: 'ar_brg_static_assets_test',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+      })
+      cleanups.push(() => runtime.close())
+      const baseUrl = runtime.baseUrl
+
+      // 1. Storefront & Workroom root HTML
+      const indexRes = await fetch(`${baseUrl}/`)
+      expect(indexRes.status).toBe(200)
+      expect(indexRes.headers.get('content-type')).toContain('text/html')
+      const indexHtml = await indexRes.text()
+      expect(indexHtml).toContain('id="layer-storefront"')
+      expect(indexHtml).toContain('id="hero-teamwork-stage"')
+      expect(indexHtml).toContain('id="cosmos-gallery"')
+      expect(indexHtml).toContain('id="quota-banner"')
+      expect(indexHtml).toContain('id="studio-quota-section"')
+
+      // 2. All 8 curated WebP gallery covers return 200 with exact image/webp MIME
+      for (let i = 1; i <= 8; i += 1) {
+        const name = `hush-0${i}.webp`
+        const res = await fetch(`${baseUrl}/assets/covers/${name}`)
+        expect(res.status, `${name} status`).toBe(200)
+        expect(res.headers.get('content-type'), `${name} mime`).toBe('image/webp')
+        const buf = await res.arrayBuffer()
+        expect(buf.byteLength, `${name} size`).toBeGreaterThan(1000)
+      }
+
+      // 3. Frontend ES modules (including new storefront.js and unified quota.js)
+      for (const modPath of ['/app.js', '/modules/storefront.js', '/modules/quota.js']) {
+        const res = await fetch(`${baseUrl}${modPath}`)
+        expect(res.status, `${modPath} status`).toBe(200)
+        expect(res.headers.get('content-type'), `${modPath} mime`).toContain('application/javascript')
+      }
+
+      // 4. Missing asset with extension -> 404; encoded path traversal -> 403
+      const missingRes = await fetch(`${baseUrl}/assets/covers/nonexistent.webp`)
+      expect(missingRes.status).toBe(404)
+
+      const traversalRes = await fetch(`${baseUrl}/%2e%2e%2fserver/http.ts`)
+      expect(traversalRes.status).toBe(403)
+
+      const backslashTraversalRes = await fetch(`${baseUrl}/assets/..%5c..%5cserver/http.ts`)
+      expect(backslashTraversalRes.status).toBe(403)
+    },
+  )
 })

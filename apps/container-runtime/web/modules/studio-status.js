@@ -5,9 +5,7 @@ import {
   deriveStageDisplayLabel,
   deriveStageList,
   formatBytes,
-  formatYuan,
   getStudioStatus,
-  getUsageSummary,
   isProjectClosed,
   isUploadLocked,
   isZeroCostContainer,
@@ -177,62 +175,6 @@ export function renderStudioProgressDrawer(containerEl, { project, definition, f
   }
   statusCard.appendChild(statusDesc)
   containerEl.appendChild(statusCard)
-
-  // 1b. Compact Project Usage Meter (when usageQuota is configured or usage recorded)
-  const usage = getUsageSummary(project)
-  if (usage && (usage.effectiveIncludedTokens > 0 || usage.billableTokens > 0)) {
-    const meter = document.createElement('section')
-    meter.className = `drawer-usage-meter is-${usage.quotaStatus}`
-
-    const headRow = document.createElement('div')
-    headRow.className = 'drawer-usage-head'
-    const titleEl = document.createElement('span')
-    titleEl.className = 'drawer-usage-title'
-    titleEl.textContent = '项目处理额度'
-    const badgeEl = document.createElement('span')
-    badgeEl.className = 'drawer-usage-badge'
-    const statusLabels = {
-      normal: '正常',
-      warning: `预警 ${usage.usagePercent}%`,
-      metered_overage: '按量超额中',
-      blocked_insufficient_credits: '余额不足暂停',
-      blocked_hard_cap: '已达上限暂停',
-    }
-    badgeEl.textContent = statusLabels[usage.quotaStatus] || usage.quotaStatus
-    headRow.append(titleEl, badgeEl)
-    meter.appendChild(headRow)
-
-    if (usage.effectiveIncludedTokens > 0) {
-      const barTrack = document.createElement('div')
-      barTrack.className = 'drawer-usage-track'
-      const barFill = document.createElement('div')
-      barFill.className = 'drawer-usage-fill'
-      barFill.style.width = `${Math.min(100, Math.max(0, Number(usage.usagePercent || 0)))}%`
-      barTrack.appendChild(barFill)
-      meter.appendChild(barTrack)
-    }
-
-    const stats = document.createElement('div')
-    stats.className = 'drawer-usage-stats muted small'
-    const usedText = `${Number(usage.billableTokens || 0).toLocaleString('zh-CN')}`
-    const incText =
-      usage.effectiveIncludedTokens > 0
-        ? ` / ${Number(usage.effectiveIncludedTokens).toLocaleString('zh-CN')}`
-        : ''
-    const parts = [`已用 ${usedText}${incText} (${usage.usagePercent || 0}%)`]
-    if (usage.overageCreditsCharged > 0) {
-      parts.push(`超额已扣 ${formatYuan(usage.overageCreditsCharged)}`)
-    }
-    if (usage.unpaidOverageCredits > 0) {
-      parts.push(`待结算 ${formatYuan(usage.unpaidOverageCredits)}`)
-    }
-    if (usage.flatRevisionFeeWaived) {
-      parts.push('已免固定修改费')
-    }
-    stats.textContent = parts.join(' · ')
-    meter.appendChild(stats)
-    containerEl.appendChild(meter)
-  }
 
   // 2. Stage Progress List (handles 'consult' stage cleanly before stages[0])
   const stagesSection = document.createElement('section')

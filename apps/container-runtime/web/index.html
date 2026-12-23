@@ -3,17 +3,397 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>服务交付工作室</title>
+  <meta name="theme-color" content="#F6F5F9" />
+  <meta name="color-scheme" content="light" />
+  <meta
+    name="description"
+    content="序章 · 标书智能交付空间：最高 12 个专业 Agent 实时协同，在专属独立工作环境中为你完成投标技术方案、咨询报告与合规文书，按成果交付。"
+  />
+  <title>序章 · 标书智能交付空间</title>
   <link
     rel="icon"
     type="image/svg+xml"
-    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23C25E3C'/%3E%3Cpath d='M9 10h14v3H9zm0 5h10v3H9zm0 5h14v3H9z' fill='%23FFFDF9'/%3E%3C/svg%3E"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23151320'/%3E%3Cpath d='M10 9h9l4 4v10H10z' fill='none' stroke='%23C4BCEA' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M13 16h7M13 19.5h5' stroke='%23F5F3FA' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E"
   />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div id="app" class="studio-shell">
-    <!-- Top Warm Studio Header -->
+  <!-- =====================================================================
+       LAYER 1 · STOREFRONT — Misty Alabaster & Twilight Indigo Gallery
+       ===================================================================== -->
+  <div id="layer-storefront" class="storefront-layer">
+    <header class="sf-nav">
+      <div class="sf-nav-inner">
+        <a class="sf-brand" href="#layer-storefront" aria-label="序章 · 标书智能交付空间 首页">
+          <svg class="sf-brand-mark" viewBox="0 0 28 28" aria-hidden="true">
+            <rect width="28" height="28" rx="7" fill="#151320" />
+            <path d="M9 7.5h7.6l3.4 3.4v9.6H9z" fill="none" stroke="#C4BCEA" stroke-width="1.3" stroke-linejoin="round" />
+            <path d="M16.6 7.5v3.4H20" fill="none" stroke="#C4BCEA" stroke-width="1.3" stroke-linejoin="round" />
+            <path d="M11.6 14.4h5.8M11.6 17.2h3.9" stroke="#F5F3FA" stroke-width="1.3" stroke-linecap="round" />
+          </svg>
+          <span class="sf-brand-name">序章</span>
+          <span class="sf-brand-wordmark">标书智能交付空间</span>
+        </a>
+
+        <nav class="sf-nav-links" aria-label="主导航">
+          <a href="#cosmos-gallery" class="sf-nav-link">交付案例</a>
+          <button id="btn-nav-workroom" type="button" class="sf-nav-cta" data-action="enter-workroom">
+            进入工作间
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <main class="sf-main">
+      <!-- ---------------- Hero ---------------- -->
+      <section class="sf-hero" aria-labelledby="sf-hero-title">
+        <div class="sf-hero-header">
+          <p class="sf-eyebrow">
+            <span class="sf-eyebrow-dot"></span><span class="sf-eyebrow-copy"><span class="sf-eyebrow-seg">最高 12 个专业 Agent 实时协同</span><span class="sf-eyebrow-sep" aria-hidden="true">·</span><span class="sf-eyebrow-seg">专属独立工作环境 · 按成果交付</span></span>
+          </p>
+          <h1 id="sf-hero-title" class="sf-hero-title">让专业的 Agent 团队，<br />为你完成文书工作</h1>
+          <div class="sf-hero-actions">
+            <button id="btn-hero-start" type="button" class="sf-btn-primary" data-action="start-project">
+              发起项目需求
+            </button>
+            <a id="btn-hero-cases" href="#cosmos-gallery" class="sf-btn-secondary">浏览真实交付案例 ↓</a>
+          </div>
+        </div>
+
+        <!-- Obsidian-Glass Multi-Agent TeamWork Studio Stage -->
+        <div id="hero-teamwork-stage" class="tw-stage" aria-label="多 Agent 实时协同工作演示">
+          <div class="tw-rail">
+            <div class="tw-rail-left">
+              <span class="tw-rail-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="tw-rail-title">专属独立工作空间 · 华东智造园区千万级运维技术标</span>
+            </div>
+            <div class="tw-rail-right">
+              <span class="tw-live-badge"><span class="tw-live-dot"></span>4 位专员协作中 · 最高支持 12 位并发</span>
+            </div>
+          </div>
+
+          <div class="tw-grid">
+            <!-- Left: collaboration -->
+            <div class="tw-collab-pane">
+              <div id="tw-agents-strip" class="tw-agents-strip" role="list" aria-label="协作专员">
+                <div class="tw-agent-pill is-active" data-agent-id="analyst" role="listitem">
+                  <span class="tw-agent-dot" aria-hidden="true"></span>
+                  <span class="tw-agent-text">
+                    <span class="tw-agent-name">审标拆解员</span>
+                    <span class="tw-agent-activity">拆解评分细则 42 项</span>
+                  </span>
+                </div>
+                <div class="tw-agent-pill" data-agent-id="qa" role="listitem">
+                  <span class="tw-agent-dot" aria-hidden="true"></span>
+                  <span class="tw-agent-text">
+                    <span class="tw-agent-name">合规质检</span>
+                    <span class="tw-agent-activity">待命 · 偏离表比对</span>
+                  </span>
+                </div>
+                <div class="tw-agent-pill" data-agent-id="writer" role="listitem">
+                  <span class="tw-agent-dot" aria-hidden="true"></span>
+                  <span class="tw-agent-text">
+                    <span class="tw-agent-name">技术主笔</span>
+                    <span class="tw-agent-activity">待命 · 第 3 章</span>
+                  </span>
+                </div>
+                <div class="tw-agent-pill" data-agent-id="coordinator" role="listitem">
+                  <span class="tw-agent-dot" aria-hidden="true"></span>
+                  <span class="tw-agent-text">
+                    <span class="tw-agent-name">交付统筹</span>
+                    <span class="tw-agent-activity">待命 · 成稿打包</span>
+                  </span>
+                </div>
+              </div>
+
+              <div id="tw-feed" class="tw-feed" aria-live="polite">
+                <article class="tw-msg is-current" data-step="0">
+                  <span class="tw-msg-avatar" aria-hidden="true">审</span>
+                  <div class="tw-msg-body">
+                    <div class="tw-msg-head">
+                      <span class="tw-msg-role">审标拆解员</span>
+                      <span class="tw-msg-tag">评分拆解</span>
+                      <time class="tw-msg-time">14:02:11</time>
+                    </div>
+                    <p class="tw-msg-text">第 14 页评分项 4.2 要求明确本地驻场 15 人与 30 分钟响应承诺，原方案未覆盖。</p>
+                  </div>
+                </article>
+                <article class="tw-msg is-upcoming is-reject" data-step="1">
+                  <span class="tw-msg-avatar" aria-hidden="true">质</span>
+                  <div class="tw-msg-body">
+                    <div class="tw-msg-head">
+                      <span class="tw-msg-role">合规质检</span>
+                      <span class="tw-msg-tag">退回重写</span>
+                      <time class="tw-msg-time">14:02:29</time>
+                    </div>
+                    <p class="tw-msg-text">技术方案第 3 章参数偏弱，与招标偏离表第 7 条不一致 — 退回重写。</p>
+                  </div>
+                </article>
+                <article class="tw-msg is-upcoming" data-step="2">
+                  <span class="tw-msg-avatar" aria-hidden="true">笔</span>
+                  <div class="tw-msg-body">
+                    <div class="tw-msg-head">
+                      <span class="tw-msg-role">技术主笔</span>
+                      <span class="tw-msg-tag">实时修订</span>
+                      <time class="tw-msg-time">14:03:04</time>
+                    </div>
+                    <p class="tw-msg-text">已收到，正在重写第 3.2 节运维保障矩阵并补齐历史中标业绩索引…</p>
+                  </div>
+                </article>
+                <article class="tw-msg is-upcoming is-verified" data-step="3">
+                  <span class="tw-msg-avatar" aria-hidden="true">统</span>
+                  <div class="tw-msg-body">
+                    <div class="tw-msg-head">
+                      <span class="tw-msg-role">交付统筹</span>
+                      <span class="tw-msg-tag">复检通过</span>
+                      <time class="tw-msg-time">14:03:48</time>
+                    </div>
+                    <p class="tw-msg-text">复检通过（评分覆盖率 100%），已同步生成成稿包 v1.0 至专属文件沙箱。</p>
+                  </div>
+                </article>
+              </div>
+
+              <div id="tw-steps" class="tw-steps" role="group" aria-label="协作阶段">
+                <button type="button" class="stage-step-btn is-active" data-stage-step="0" aria-pressed="true">
+                  <span class="tw-step-bar" aria-hidden="true"></span>
+                  <span class="tw-step-num">01</span>
+                  <span class="tw-step-label">审标拆解</span>
+                </button>
+                <button type="button" class="stage-step-btn" data-stage-step="1" aria-pressed="false">
+                  <span class="tw-step-bar" aria-hidden="true"></span>
+                  <span class="tw-step-num">02</span>
+                  <span class="tw-step-label">偏离拦截</span>
+                </button>
+                <button type="button" class="stage-step-btn" data-stage-step="2" aria-pressed="false">
+                  <span class="tw-step-bar" aria-hidden="true"></span>
+                  <span class="tw-step-num">03</span>
+                  <span class="tw-step-label">并行重写</span>
+                </button>
+                <button type="button" class="stage-step-btn" data-stage-step="3" aria-pressed="false">
+                  <span class="tw-step-bar" aria-hidden="true"></span>
+                  <span class="tw-step-num">04</span>
+                  <span class="tw-step-label">沙箱交付</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Right: live workspace -->
+            <div class="tw-workspace-pane">
+              <div class="tw-doc-head">
+                <span class="tw-doc-chapter">第 3.2 节 · 运维保障矩阵</span>
+                <span id="tw-doc-status" class="tw-doc-status is-review">评分项 4.2 待补全</span>
+              </div>
+
+              <div id="tw-doc-surface" class="tw-doc-surface">
+                <p class="tw-doc-context">
+                  <span class="tw-doc-ref">招标文件 P.14</span>评分项 4.2「本地化运维服务能力」· 8 分 · 需明确驻场规模与响应时限
+                </p>
+                <p class="tw-diff-old is-inspecting">原稿摘录：项目拟安排常规远程巡检与按需派单支持，故障响应时限原则上不超过 4 小时。</p>
+                <p class="tw-diff-new">修订成稿：项目配置本地驻场服务团队 15 人，提供 7×24 小时全时值守；接报后 15 分钟内响应、30 分钟内到场处置，并按 SLA 要求完成故障分级、升级与闭环记录（附历史中标业绩索引 P.184）。</p>
+                <p id="tw-doc-verify" class="tw-doc-verify">✓ 已与评分项 4.2 及偏离表第 7 条逐项核对</p>
+              </div>
+
+              <div class="tw-meta-footer">
+                <div class="tw-coverage">
+                  <div class="tw-coverage-head">
+                    <span class="tw-coverage-label">评分细则覆盖率</span>
+                    <span id="tw-coverage-val" class="tw-coverage-val">92%</span>
+                  </div>
+                  <div class="tw-coverage-track" aria-hidden="true">
+                    <span id="tw-coverage-fill" class="tw-coverage-fill" style="width: 92%"></span>
+                  </div>
+                  <span class="tw-coverage-caption">42 项评分细则 · 逐条响应索引</span>
+                </div>
+
+                <div id="tw-sandbox" class="tw-sandbox state-checking">
+                  <div class="tw-sandbox-head">
+                    <span class="tw-sandbox-dot" aria-hidden="true"></span>
+                    <span id="tw-sandbox-title" class="tw-sandbox-title">资料核对中</span>
+                  </div>
+                  <span id="tw-sandbox-meta" class="tw-sandbox-meta">解析 186 页招标文件 · 42 项评分细则</span>
+                  <div id="tw-sandbox-files" class="tw-sandbox-files">
+                    <span class="tw-file-chip">技术方案正文_v1.0.docx</span>
+                    <span class="tw-file-chip">评分响应索引.xlsx</span>
+                    <span class="tw-file-chip">合规复核报告.pdf</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---------------- Cosmos Works Wall ---------------- -->
+      <section id="cosmos-gallery" class="cosmos-section" aria-labelledby="cosmos-title">
+        <div class="cosmos-head">
+          <div class="cosmos-head-copy">
+            <span class="cosmos-kicker">Selected Deliverables · 2026</span>
+            <h2 id="cosmos-title" class="cosmos-title">真实交付案例</h2>
+            <p class="cosmos-subtitle">精选多行业复杂标书与咨询文书成稿，点击浏览目录、节选与多 Agent 协作实录。</p>
+          </div>
+          <nav id="cosmos-filters" class="cosmos-filters" aria-label="案例分类">
+            <button type="button" class="cosmos-filter-tab is-active" data-category="all" aria-pressed="true">全部案例</button>
+            <button type="button" class="cosmos-filter-tab" data-category="gov" aria-pressed="false">政企技术标</button>
+            <button type="button" class="cosmos-filter-tab" data-category="medical" aria-pressed="false">医疗与信创</button>
+            <button type="button" class="cosmos-filter-tab" data-category="consult" aria-pressed="false">咨询与治理</button>
+            <button type="button" class="cosmos-filter-tab" data-category="industry" aria-pressed="false">工程与制造</button>
+          </nav>
+        </div>
+
+        <div id="cosmos-grid" class="cosmos-grid">
+          <div class="cosmos-col">
+            <article class="cosmos-item" data-case-id="case-smart-park" data-category="gov" tabindex="0" role="button" aria-label="查看案例：智慧园区千万级运维技术标">
+              <div class="cosmos-media ratio-4-5">
+                <img src="/assets/covers/hush-05.webp" alt="智慧园区千万级运维技术标 成稿封面" loading="eager" decoding="async" />
+                <span class="cosmos-hint">查看成稿详情 ↗</span>
+              </div>
+              <div class="cosmos-caption">
+                <h3 class="cosmos-item-title">智慧园区千万级运维技术标</h3>
+                <p class="cosmos-item-meta">政企技术标 · 7 位专员协同 · 218 页</p>
+              </div>
+            </article>
+            <article class="cosmos-item" data-case-id="case-compute-hub" data-category="gov" tabindex="0" role="button" aria-label="查看案例：跨省算力调度中心建设方案">
+              <div class="cosmos-media ratio-16-11">
+                <img src="/assets/covers/hush-02.webp" alt="跨省算力调度中心建设方案 成稿封面" loading="lazy" decoding="async" />
+                <span class="cosmos-hint">查看成稿详情 ↗</span>
+              </div>
+              <div class="cosmos-caption">
+                <h3 class="cosmos-item-title">跨省算力调度中心建设方案</h3>
+                <p class="cosmos-item-meta">政企技术标 · 12 位专员协同 · 408 页</p>
+              </div>
+            </article>
+            <article class="cosmos-item" data-case-id="case-esg-report" data-category="consult" tabindex="0" role="button" aria-label="查看案例：集团年度 ESG 与合规披露白皮书">
+              <div class="cosmos-media ratio-3-4">
+                <img src="/assets/covers/hush-06.webp" alt="集团年度 ESG 与合规披露白皮书 成稿封面" loading="lazy" decoding="async" />
+                <span class="cosmos-hint">查看成稿详情 ↗</span>
+              </div>
+              <div class="cosmos-caption">
+                <h3 class="cosmos-item-title">集团年度 ESG 与合规披露白皮书</h3>
+                <p class="cosmos-item-meta">咨询与治理 · 6 位专员协同 · 96 页</p>
+              </div>
+            </article>
+          </div>
+
+          <div class="cosmos-col">
+            <article class="cosmos-item" data-case-id="case-hospital-xinchuang" data-category="medical" tabindex="0" role="button" aria-label="查看案例：三甲医院信创平台全套标书">
+              <div class="cosmos-media ratio-16-11">
+                <img src="/assets/covers/hush-04.webp" alt="三甲医院信创平台全套标书 成稿封面" loading="eager" decoding="async" />
+                <span class="cosmos-hint">查看成稿详情 ↗</span>
+              </div>
+              <div class="cosmos-caption">
+                <h3 class="cosmos-item-title">三甲医院信创平台全套标书</h3>
+                <p class="cosmos-item-meta">医疗与信创 · 9 位专员协同 · 342 页</p>
+              </div>
+            </article>
+            <article class="cosmos-item" data-case-id="case-finance-mlps" data-category="gov" tabindex="0" role="button" aria-label="查看案例：金融等保三级合规响应方案">
+              <div class="cosmos-media ratio-4-5">
+                <img src="/assets/covers/hush-01.webp" alt="金融等保三级合规响应方案 成稿封面" loading="lazy" decoding="async" />
+                <span class="cosmos-hint">查看成稿详情 ↗</span>
+              </div>
+              <div class="cosmos-caption">
+                <h3 class="cosmos-item-title">金融等保三级合规响应方案</h3>
+                <p class="cosmos-item-meta">政企技术标 · 6 位专员协同 · 184 页</p>
+              </div>
+            </article>
+            <article class="cosmos-item" data-case-id="case-microgrid" data-category="industry" tabindex="0" role="button" aria-label="查看案例：新能源微电网工程投标包">
+              <div class="cosmos-media ratio-5-4">
+                <img src="/assets/covers/hush-08.webp" alt="新能源微电网工程投标包 成稿封面" loading="lazy" decoding="async" />
+                <span class="cosmos-hint">查看成稿详情 ↗</span>
+              </div>
+              <div class="cosmos-caption">
+                <h3 class="cosmos-item-title">新能源微电网工程投标包</h3>
+                <p class="cosmos-item-meta">工程与制造 · 10 位专员协同 · 296 页</p>
+              </div>
+            </article>
+          </div>
+
+          <div class="cosmos-col">
+            <article class="cosmos-item" data-case-id="case-data-governance" data-category="consult" tabindex="0" role="button" aria-label="查看案例：政企数据治理咨询方案">
+              <div class="cosmos-media ratio-3-4">
+                <img src="/assets/covers/hush-03.webp" alt="政企数据治理咨询方案 成稿封面" loading="eager" decoding="async" />
+                <span class="cosmos-hint">查看成稿详情 ↗</span>
+              </div>
+              <div class="cosmos-caption">
+                <h3 class="cosmos-item-title">政企数据治理咨询方案</h3>
+                <p class="cosmos-item-meta">咨询与治理 · 5 位专员协同 · 126 页</p>
+              </div>
+            </article>
+            <article class="cosmos-item" data-case-id="case-auto-factory" data-category="industry" tabindex="0" role="button" aria-label="查看案例：制造业自动化产线集成标书">
+              <div class="cosmos-media ratio-4-3">
+                <img src="/assets/covers/hush-07.webp" alt="制造业自动化产线集成标书 成稿封面" loading="lazy" decoding="async" />
+                <span class="cosmos-hint">查看成稿详情 ↗</span>
+              </div>
+              <div class="cosmos-caption">
+                <h3 class="cosmos-item-title">制造业自动化产线集成标书</h3>
+                <p class="cosmos-item-meta">工程与制造 · 8 位专员协同 · 264 页</p>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="sf-footer">
+      <div class="sf-footer-inner">
+        <div class="sf-footer-sign">
+          <span class="sf-footer-brand">序章</span>
+          <span class="sf-footer-note">标书智能交付空间 · 专属独立工作环境 · 按成果交付</span>
+        </div>
+        <button type="button" class="sf-footer-cta" data-action="start-project">发起新的项目委托 →</button>
+      </div>
+      <div class="sf-footer-legal">© 2026 序章 · 所有案例均已脱敏处理，仅用于展示交付标准</div>
+    </footer>
+
+    <!-- ---------------- Case Detail Modal ---------------- -->
+    <div id="case-modal" class="case-modal hidden" role="dialog" aria-modal="true" aria-labelledby="case-modal-title">
+      <div class="case-modal-backdrop"></div>
+      <div class="case-modal-dialog">
+        <button id="btn-close-case-modal" type="button" class="case-modal-close" aria-label="关闭案例详情">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+        </button>
+
+        <div class="case-modal-layout">
+          <aside class="case-modal-aside">
+            <div class="case-modal-cover-wrap">
+              <img id="case-modal-cover" class="case-modal-cover" alt="" />
+            </div>
+            <span id="case-modal-category" class="case-modal-category"></span>
+            <h2 id="case-modal-title" class="case-modal-title"></h2>
+            <div id="case-modal-stats" class="case-modal-stats"></div>
+          </aside>
+
+          <div class="case-modal-content">
+            <section class="case-modal-section">
+              <h3 class="case-modal-section-title"><span>01</span>交付目录与结构</h3>
+              <div id="case-modal-outline" class="case-outline"></div>
+            </section>
+            <section class="case-modal-section">
+              <h3 class="case-modal-section-title"><span>02</span>成稿正文节选</h3>
+              <div id="case-modal-excerpt" class="case-excerpt"></div>
+            </section>
+            <section class="case-modal-section">
+              <h3 class="case-modal-section-title"><span>03</span>多 Agent 协作与质检实录</h3>
+              <div id="case-modal-trail" class="case-trail"></div>
+            </section>
+            <section class="case-modal-section">
+              <h3 class="case-modal-section-title"><span>04</span>交付沙箱成稿包</h3>
+              <div id="case-modal-files" class="case-files"></div>
+            </section>
+          </div>
+        </div>
+
+        <div class="case-modal-footer">
+          <p id="case-modal-footer-note" class="case-modal-footer-note">交付内容为脱敏示例结构；实际项目将依据招标文件与确认资料生成。</p>
+          <button id="btn-case-use-template" type="button" class="sf-btn-primary">按这类标准，让团队替我做一份</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =====================================================================
+       LAYER 2 · DECORATED CONTAINER WORKROOM
+       ===================================================================== -->
+  <div id="app" class="studio-shell hidden">
     <header class="studio-topbar">
       <div class="topbar-left">
         <button
@@ -24,6 +404,16 @@
           title="委托记录"
         >
           <span class="menu-bars" aria-hidden="true"></span>
+        </button>
+        <button
+          id="btn-back-storefront"
+          type="button"
+          class="back-storefront-btn"
+          aria-label="返回案例展厅"
+          title="返回案例展厅"
+        >
+          <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M11.5 5L6.5 10l5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          <span class="back-storefront-label">案例展厅</span>
         </button>
         <div class="brand-badge" aria-hidden="true"></div>
         <div class="brand-copy">
@@ -36,10 +426,12 @@
       </div>
 
       <div class="topbar-right">
-        <button id="btn-quick-upload" type="button" class="top-pill-btn">
-          快捷上传
+        <button id="btn-quick-upload" type="button" class="top-pill-btn" aria-label="快捷上传" title="快捷上传">
+          <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 13V4.5M6.5 8L10 4.5 13.5 8M4.5 12.5v2a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5v-2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          <span class="top-pill-label">快捷上传</span>
         </button>
         <button id="btn-account-drawer" type="button" class="top-pill-btn top-pill-account">
+          <svg class="ui-icon account-glyph" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="7.5" r="3" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M4.5 16c.9-2.6 3-4 5.5-4s4.6 1.4 5.5 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
           <span id="account-pill-label">账户</span>
         </button>
       </div>
@@ -48,17 +440,25 @@
     <!-- Non-blocking Background Studio Status Strip -->
     <div id="studio-status-strip" class="studio-status-strip hidden" aria-live="polite"></div>
 
+    <!-- PR #7 Usage Quota Strip (normal / warning / metered / blocked) -->
+    <div id="quota-banner" class="quota-banner hidden" role="status" aria-live="polite"></div>
+
     <!-- Contextual Banner (e.g. Payment unlocked / Sandbox purged) -->
     <div id="workroom-banner" class="studio-banner hidden" role="status"></div>
 
-    <!-- Usage Quota Alert / Metered Overage / Blocked Banner -->
-    <div id="quota-banner" class="quota-banner hidden" role="status" aria-live="polite"></div>
-
-    <!-- Main Centered Studio Viewport -->
     <main class="studio-main">
-      <!-- 1. Zero-Login Warm Consultation Welcome View -->
+      <!-- 1. Zero-Login Consultation Welcome View -->
       <section id="view-welcome" class="welcome-scroll">
         <div class="welcome-container">
+          <div id="seed-context-banner" class="seed-context-banner hidden" role="status">
+            <span class="seed-context-mark" aria-hidden="true"></span>
+            <div class="seed-context-copy">
+              <span class="seed-context-label">参照交付案例</span>
+              <span id="seed-context-text" class="seed-context-text"></span>
+            </div>
+            <button id="btn-clear-seed" type="button" class="seed-context-clear">清除参照</button>
+          </div>
+
           <div class="welcome-greeting-card">
             <div class="consultant-intro">
               <div class="consultant-avatar" aria-hidden="true">顾</div>
@@ -189,7 +589,7 @@
       </section>
     </main>
 
-    <!-- Sticky Bottom WeChat-Style Voice + Text Composer -->
+    <!-- Sticky Bottom Voice + Text Composer -->
     <footer id="composer-dock" class="composer-dock">
       <div class="composer-inner">
         <div id="composer-attachments-strip" class="composer-attachments hidden"></div>
@@ -201,11 +601,13 @@
             class="attach-pill-btn is-locked hidden"
             title="付款后即可上传文件"
           >
-            🔒 付款后可传文件
+            <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="4.75" y="8.75" width="10.5" height="7.5" rx="1.75" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M7 8.75V6.5a3 3 0 0 1 6 0v2.25" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+            付款后可传文件
           </button>
 
           <label id="lbl-composer-attach" class="attach-pill-btn hidden" title="上传参考文件">
-            📎 上传材料
+            <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M14.5 9.5l-4.8 4.8a3 3 0 0 1-4.3-4.3l5.3-5.3a2 2 0 0 1 2.9 2.9l-5.2 5.2a1 1 0 0 1-1.4-1.4l4.6-4.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            上传材料
             <input id="composer-file-input" type="file" multiple hidden />
           </label>
         </div>
@@ -218,7 +620,7 @@
             aria-label="切换语音或键盘输入"
             title="切换语音/文字"
           >
-            <span id="composer-mode-icon" aria-hidden="true">🎙️</span>
+            <span id="composer-mode-icon" aria-hidden="true"></span>
           </button>
 
           <!-- Text Input Mode -->
@@ -234,7 +636,7 @@
             </button>
           </div>
 
-          <!-- WeChat Hold-to-Talk Mode -->
+          <!-- Hold-to-Talk Mode -->
           <div id="composer-voice-wrap" class="composer-voice-wrap hidden">
             <button
               id="btn-hold-talk"
@@ -249,7 +651,7 @@
       </div>
     </footer>
 
-    <!-- Floating WeChat-style Recording HUD -->
+    <!-- Floating Recording HUD -->
     <div id="voice-hud" class="voice-hud hidden" role="status" aria-live="assertive">
       <div id="voice-hud-bars" class="voice-hud-bars" aria-hidden="true">
         <span class="voice-hud-bar"></span>
@@ -286,6 +688,7 @@
         <h3>交付进度与文件</h3>
         <button id="btn-close-studio" type="button" class="btn btn-ghost btn-touch">关闭</button>
       </div>
+      <section id="studio-quota-section" class="studio-quota-section" aria-label="协作算力用量"></section>
       <div id="studio-drawer-body" class="studio-drawer-body"></div>
     </aside>
 
@@ -306,11 +709,11 @@
             <button type="submit" class="btn btn-secondary btn-touch">新建</button>
           </form>
 
-          <div id="vault-items-list" class="stack-sm" style="margin-top: 12px;"></div>
+          <div id="vault-items-list" class="stack-sm mt-3"></div>
 
-          <details class="quick-optional-details" style="margin-top: 12px;">
-            <summary>+ 添加结构化资料条目</summary>
-            <form id="vault-create-item-form" class="stack-sm" style="margin-top: 10px;">
+          <details class="quick-optional-details mt-3">
+            <summary>添加结构化资料条目</summary>
+            <form id="vault-create-item-form" class="stack-sm mt-3">
               <label class="field">
                 <span>分类</span>
                 <select id="vault-item-category"></select>

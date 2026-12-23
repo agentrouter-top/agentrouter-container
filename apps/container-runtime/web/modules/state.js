@@ -19,6 +19,8 @@ export const state = {
   awaitingFrontdesk: false,
   studioStatus: null,
   usageSummary: null,
+  pendingCaseTemplate: null,
+  layer: 'storefront', // 'storefront' | 'workroom'
   viewMode: 'welcome', // 'welcome' | 'workroom' | 'quick-upload' | 'oidc-gate'
   toastTimer: null,
 }
