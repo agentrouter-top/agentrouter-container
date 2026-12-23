@@ -2,6 +2,12 @@
 // Shared identically by Cloud Container Server (apps/api or standalone), Web UI, and Local Agent Bridge.
 import { z } from 'zod'
 import {
+  ANNOTATION_STATUSES,
+  ArtifactAnchorSchema,
+  ProjectAnnotationSchema,
+  TRIAGE_DECISIONS,
+} from './annotations.ts'
+import {
   CardResponseInputSchema,
   DeliverableFileRefSchema,
   DeliverableMatrixSchema,
@@ -372,3 +378,113 @@ export const GetProjectUsageResponseSchema = z.object({
   history: z.array(ProjectUsageHistoryItemSchema),
 })
 export type GetProjectUsageResponse = z.infer<typeof GetProjectUsageResponseSchema>
+
+// ---- 8. Zero-Config Agent Profile, Project Annotations & Working-Draft Save -----------------------------
+
+export const AgentExecutionModeSchema = z.enum(['local_bridge', 'cloud_sandbox'])
+export type AgentExecutionMode = z.infer<typeof AgentExecutionModeSchema>
+
+export const AgentRunnerKindSchema = z.enum(['agy', 'claude', 'codex', 'custom'])
+export type AgentRunnerKind = z.infer<typeof AgentRunnerKindSchema>
+
+export const BridgeAgentProfileResponseSchema = z.object({
+  recipe: z.string().trim().min(1).max(120).nullable().default(null),
+  executionMode: AgentExecutionModeSchema.nullable().default(null),
+  isolationProfileId: z.string().trim().min(1).max(120).nullable().default(null),
+  bundleRef: z.string().trim().min(1).max(512).nullable().default(null),
+  bundleVersion: z.string().trim().min(1).max(64).nullable().default(null),
+  checksum: z.string().trim().min(1).max(128).nullable().default(null),
+  defaultRunner: AgentRunnerKindSchema.nullable().default(null),
+  frontdeskModel: z.string().trim().min(1).max(120).nullable().default(null),
+  workerModel: z.string().trim().min(1).max(120).nullable().default(null),
+  maxConcurrentSpecialists: z.number().int().min(1).max(8).nullable().default(null),
+  instructionsMarkdown: z.string().max(32_768).nullable().default(null),
+  updatedAt: z.string().datetime().nullable().default(null),
+})
+export type BridgeAgentProfileResponse = z.infer<typeof BridgeAgentProfileResponseSchema>
+
+export const ListAnnotationsQuerySchema = z.object({
+  targetId: z.string().min(1).max(128).optional(),
+  status: z.enum(ANNOTATION_STATUSES).optional(),
+  batchId: z.string().min(1).max(128).optional(),
+})
+export type ListAnnotationsQuery = z.infer<typeof ListAnnotationsQuerySchema>
+
+export const ListAnnotationsResponseSchema = z.object({
+  projectId: z.string().min(1),
+  annotations: z.array(ProjectAnnotationSchema),
+})
+export type ListAnnotationsResponse = z.infer<typeof ListAnnotationsResponseSchema>
+
+export const CreateAnnotationRequestSchema = z.object({
+  anchor: ArtifactAnchorSchema,
+  presetId: z.string().min(1).max(64),
+  comment: z.string().max(4000).nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+})
+export type CreateAnnotationRequest = z.input<typeof CreateAnnotationRequestSchema>
+
+export const CreateAnnotationResponseSchema = z.object({
+  annotation: ProjectAnnotationSchema,
+  event: ProjectEventSchema,
+})
+export type CreateAnnotationResponse = z.infer<typeof CreateAnnotationResponseSchema>
+
+export const CreateAnnotationBatchRequestSchema = z.object({
+  items: z.array(CreateAnnotationRequestSchema).min(1).max(50),
+  summary: z.string().max(2000).optional(),
+})
+export type CreateAnnotationBatchRequest = z.input<typeof CreateAnnotationBatchRequestSchema>
+
+export const CreateAnnotationBatchResponseSchema = z.object({
+  batchId: z.string().min(1),
+  annotations: z.array(ProjectAnnotationSchema),
+  event: ProjectEventSchema,
+})
+export type CreateAnnotationBatchResponse = z.infer<typeof CreateAnnotationBatchResponseSchema>
+
+export const UpdateAnnotationRequestSchema = z.object({
+  comment: z.string().max(4000).nullable().optional(),
+  status: z.enum(ANNOTATION_STATUSES).optional(),
+  triageDecision: z.enum(TRIAGE_DECISIONS).nullable().optional(),
+  batchId: z.string().min(1).max(128).nullable().optional(),
+  specialistRole: z.string().min(1).max(64).nullable().optional(),
+  resolutionNote: z.string().max(2000).nullable().optional(),
+})
+export type UpdateAnnotationRequest = z.input<typeof UpdateAnnotationRequestSchema>
+
+export const UpdateAnnotationResponseSchema = z.object({
+  annotation: ProjectAnnotationSchema,
+})
+export type UpdateAnnotationResponse = z.infer<typeof UpdateAnnotationResponseSchema>
+
+export const ResolveAnnotationsRequestSchema = z.object({
+  annotationIds: z.array(z.string().min(1)).min(1).max(100),
+  status: z.enum(['triaged', 'in_progress', 'resolved', 'dismissed']),
+  triageDecision: z.enum(TRIAGE_DECISIONS).optional(),
+  specialistRole: z.string().min(1).max(64).optional(),
+  note: z.string().max(2000).optional(),
+  targetAnchor: ArtifactAnchorSchema.optional(),
+  idempotencyKey: z.string().min(1).max(128).optional(),
+})
+export type ResolveAnnotationsRequest = z.input<typeof ResolveAnnotationsRequestSchema>
+
+export const ResolveAnnotationsResponseSchema = z.object({
+  annotations: z.array(ProjectAnnotationSchema),
+  event: ProjectEventSchema,
+  deduplicated: z.boolean().default(false),
+})
+export type ResolveAnnotationsResponse = z.infer<typeof ResolveAnnotationsResponseSchema>
+
+export const SaveDraftFileRequestSchema = z.object({
+  content: z.string().max(5_000_000),
+  expectedSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  createWorkingCopy: z.boolean().default(true),
+})
+export type SaveDraftFileRequest = z.input<typeof SaveDraftFileRequestSchema>
+
+export const SaveDraftFileResponseSchema = z.object({
+  file: SandboxFileSchema,
+  forkedFromArea: SandboxAreaSchema.nullable().default(null),
+})
+export type SaveDraftFileResponse = z.infer<typeof SaveDraftFileResponseSchema>

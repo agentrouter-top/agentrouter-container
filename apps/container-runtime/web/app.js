@@ -60,7 +60,64 @@ let voiceRecorder = null
 let storefront = null
 let workspaceCanvas = null
 let sendingMessage = false
+let timelineFocusTimer = null
 const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
+
+const TIMELINE_ANNOTATION_STATUS_LABELS = {
+  open: '待处理',
+  triaged: '已受理',
+  in_progress: '修订中',
+  resolved: '已解决',
+  dismissed: '已忽略',
+}
+
+function getAnnotationList() {
+  if (!Array.isArray(state.annotations)) state.annotations = []
+  return state.annotations
+}
+
+function upsertProjectAnnotation(annotation) {
+  if (!annotation || !annotation.id) return
+  const list = getAnnotationList()
+  const idx = list.findIndex((a) => a.id === annotation.id)
+  if (idx >= 0) {
+    list[idx] = annotation
+  } else {
+    list.push(annotation)
+  }
+}
+
+function resolveAnnotationPresetTone(presetId) {
+  const presets = state.definition?.annotationPresets || []
+  const hit = presets.find((p) => p.id === presetId)
+  if (hit?.tone) return hit.tone
+  if (presetId === 'verify' || presetId === 'verify_fact') return 'warn'
+  if (presetId === 'flag_risk' || presetId === 'risk_flag') return 'danger'
+  if (presetId === 'approve' || presetId === 'confirm_ok') return 'success'
+  if (presetId === 'need_evidence') return 'neutral'
+  return 'accent'
+}
+
+const timeline = {
+  focusEvent(seq) {
+    const targetSeq = Number(seq)
+    if (!Number.isFinite(targetSeq) || targetSeq <= 0) return false
+    if (window.innerWidth < 1024 && workspaceCanvas?.isOpen()) {
+      workspaceCanvas.close()
+    }
+    const rowEl = document.querySelector(`#timeline [data-event-seq="${targetSeq}"]`)
+    if (!rowEl) return false
+    rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    rowEl.classList.remove('is-timeline-focus')
+    void rowEl.offsetWidth
+    rowEl.classList.add('is-timeline-focus')
+    if (timelineFocusTimer) clearTimeout(timelineFocusTimer)
+    timelineFocusTimer = setTimeout(() => {
+      rowEl.classList.remove('is-timeline-focus')
+    }, 2000)
+    return true
+  },
+}
 
 function rememberActiveProjectId(projectId) {
   try {
@@ -502,6 +559,7 @@ function refreshAccountAndProjectDrawers() {
       state.activeProjectId = null
       state.activeProject = null
       state.events = []
+      state.annotations = []
       closeAllDrawers()
       await refreshSessionData()
       if (state.projects.length > 0) {
@@ -516,6 +574,7 @@ function refreshAccountAndProjectDrawers() {
       state.activeProjectId = null
       state.activeProject = null
       state.events = []
+      state.annotations = []
       closeAllDrawers()
       await refreshSessionData()
       if (state.projects.length > 0) {
@@ -529,6 +588,7 @@ function refreshAccountAndProjectDrawers() {
       state.activeProjectId = null
       state.activeProject = null
       state.events = []
+      state.annotations = []
       state.projects = []
       state.credits = null
       state.billing = null
@@ -669,6 +729,7 @@ function startFreshConsultationView() {
   state.activeProject = null
   state.activeFiles = []
   state.events = []
+  state.annotations = []
   state.lastSeq = 0
   state.composerPendingFiles = []
   state.awaitingFrontdesk = false
@@ -725,6 +786,7 @@ async function startProjectFromTemplate(templateOrId) {
     state.activeProject = project
     state.activeFiles = starterFile ? [starterFile] : []
     state.events = openingEvent ? [openingEvent] : []
+    state.annotations = []
     state.lastSeq = openingEvent?.seq || project.lastEventSeq || 0
     state.studioStatus = project.studioStatus || null
     state.usageSummary = project.usageSummary || null
@@ -739,6 +801,8 @@ async function startProjectFromTemplate(templateOrId) {
       files: state.activeFiles,
       events: state.events,
       sharedSpaces: state.sharedSpaces,
+      annotations: state.annotations,
+      annotationPresets: state.definition?.annotationPresets,
     })
 
     enterWorkroomLayer()
@@ -900,6 +964,13 @@ function connectWorkroomSse(projectId) {
       renderTimeline()
       void refreshActiveProjectMeta()
     },
+    onAnnotationEvent: (data) => {
+      if (data && data.projectId === state.activeProjectId && data.annotation) {
+        upsertProjectAnnotation(data.annotation)
+        workspaceCanvas?.upsertAnnotation(data.annotation)
+        renderTimeline()
+      }
+    },
     onStudioStatus: (data) => {
       if (data && data.projectId === state.activeProjectId) {
         state.studioStatus = data.studioStatus || null
@@ -948,6 +1019,7 @@ async function openProject(projectId) {
   state.activeProject = detail.project
   state.activeFiles = detail.files || []
   state.events = detail.events || []
+  state.annotations = Array.isArray(detail.annotations) ? detail.annotations : []
   state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), 0)
   state.studioStatus = detail.project?.studioStatus || null
   state.usageSummary = detail.project?.usageSummary || null
@@ -958,6 +1030,8 @@ async function openProject(projectId) {
     files: state.activeFiles,
     events: state.events,
     sharedSpaces: state.sharedSpaces,
+    annotations: state.annotations,
+    annotationPresets: state.definition?.annotationPresets,
   })
 
   enterWorkroomLayer()
@@ -988,6 +1062,9 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
   const detail = await api.getProjectDetail(state.activeProjectId)
   state.activeProject = detail.project
   state.activeFiles = detail.files || []
+  if (Array.isArray(detail.annotations)) {
+    state.annotations = detail.annotations
+  }
   if (detail.project?.studioStatus) {
     state.studioStatus = detail.project.studioStatus
   }
@@ -1090,6 +1167,8 @@ function renderWorkroomChrome() {
     files: state.activeFiles,
     events: state.events,
     sharedSpaces: state.sharedSpaces,
+    annotations: state.annotations,
+    annotationPresets: state.definition?.annotationPresets,
   })
   updateOpenCanvasButton()
 
@@ -1334,6 +1413,7 @@ function renderTimeline() {
     if (payload.kind === 'milestone') {
       const pill = document.createElement('div')
       pill.className = 'milestone-pill'
+      pill.dataset.eventSeq = String(evt.seq)
       const pct = typeof payload.progress === 'number' ? ` (${payload.progress}%)` : ''
       const summary = payload.summary ? ` · ${payload.summary}` : ''
       pill.textContent = `${payload.label}${pct}${summary}`
@@ -1344,6 +1424,7 @@ function renderTimeline() {
     if (payload.kind === 'card_response') {
       const pill = document.createElement('div')
       pill.className = 'card-response-pill'
+      pill.dataset.eventSeq = String(evt.seq)
       const zeroCost = isZeroCostContainer(state.definition)
       const actionLabels = {
         approve:
@@ -1370,6 +1451,7 @@ function renderTimeline() {
 
     const row = document.createElement('div')
     row.className = `event-row role-${role} lane-${lane}`
+    row.dataset.eventSeq = String(evt.seq)
 
     const senderRow = document.createElement('div')
     senderRow.className = 'event-sender-row'
@@ -1489,6 +1571,167 @@ function renderTimeline() {
           )
         }
       }
+    } else if (payload.kind === 'annotation') {
+      const liveAnn = getAnnotationList().find((a) => a.id === payload.annotationId) || null
+      const status = liveAnn?.status || payload.status || 'open'
+      const anchor = liveAnn?.anchor || payload.anchor
+      const locator = anchor?.locator || {}
+      const tone = resolveAnnotationPresetTone(payload.presetId)
+
+      const card = document.createElement('div')
+      card.className = `annotation-timeline-card tone-${tone} status-${status}`
+      card.dataset.annotationId = payload.annotationId
+
+      const head = document.createElement('div')
+      head.className = 'annotation-tl-head'
+      const presetBadge = document.createElement('span')
+      presetBadge.className = `annotation-status-chip tone-${tone}`
+      presetBadge.textContent = payload.presetLabel || payload.presetId
+      const statusPill = document.createElement('span')
+      statusPill.className = `annotation-lifecycle-pill status-${status}`
+      statusPill.textContent = TIMELINE_ANNOTATION_STATUS_LABELS[status] || status
+      head.append(presetBadge, statusPill)
+
+      if (locator.sectionTitle) {
+        const secLabel = document.createElement('span')
+        secLabel.className = 'annotation-tl-section'
+        secLabel.textContent = locator.sectionTitle
+        head.appendChild(secLabel)
+      }
+      card.appendChild(head)
+
+      if (locator.exact) {
+        const quoteEl = document.createElement('div')
+        quoteEl.className = 'annotation-tl-quote'
+        quoteEl.textContent = `“${locator.exact}”`
+        card.appendChild(quoteEl)
+      }
+
+      const commentText = liveAnn?.comment ?? payload.comment
+      if (commentText) {
+        const noteEl = document.createElement('div')
+        noteEl.className = 'annotation-tl-note'
+        noteEl.textContent = commentText
+        card.appendChild(noteEl)
+      }
+
+      if (liveAnn?.resolutionNote) {
+        const resNote = document.createElement('div')
+        resNote.className = 'annotation-tl-resolution'
+        resNote.textContent = `处理说明：${liveAnn.resolutionNote}`
+        card.appendChild(resNote)
+      }
+
+      const foot = document.createElement('div')
+      foot.className = 'annotation-tl-foot'
+      if (anchor?.targetId) {
+        const jumpBtn = document.createElement('button')
+        jumpBtn.type = 'button'
+        jumpBtn.className = 'annotation-tl-jump-btn'
+        jumpBtn.textContent = '定位到文稿 ↗'
+        jumpBtn.addEventListener('click', () => {
+          void workspaceCanvas?.openAndFocus(anchor.targetId, {
+            ...anchor,
+            annotationId: payload.annotationId,
+          })
+        })
+        foot.appendChild(jumpBtn)
+      }
+      card.appendChild(foot)
+      row.appendChild(card)
+    } else if (payload.kind === 'annotation_batch') {
+      const card = document.createElement('div')
+      card.className = 'annotation-timeline-card is-batch'
+      card.dataset.batchId = payload.batchId
+
+      const head = document.createElement('div')
+      head.className = 'annotation-tl-head'
+      const badge = document.createElement('span')
+      badge.className = 'annotation-status-chip tone-accent'
+      badge.textContent = `批量批注 · ${payload.annotationIds?.length || 0} 处`
+      head.appendChild(badge)
+      if (payload.triageDecision) {
+        const tri = document.createElement('span')
+        tri.className = 'annotation-lifecycle-pill status-triaged'
+        tri.textContent = payload.triageDecision
+        head.appendChild(tri)
+      }
+      card.appendChild(head)
+
+      if (payload.summary) {
+        const sumEl = document.createElement('div')
+        sumEl.className = 'annotation-tl-note'
+        sumEl.textContent = payload.summary
+        card.appendChild(sumEl)
+      }
+
+      const firstAnn = getAnnotationList().find((a) => payload.annotationIds?.includes(a.id)) || null
+      if (firstAnn?.anchor?.targetId) {
+        const foot = document.createElement('div')
+        foot.className = 'annotation-tl-foot'
+        const jumpBtn = document.createElement('button')
+        jumpBtn.type = 'button'
+        jumpBtn.className = 'annotation-tl-jump-btn'
+        jumpBtn.textContent = '定位到文稿 ↗'
+        jumpBtn.addEventListener('click', () => {
+          void workspaceCanvas?.openAndFocus(firstAnn.anchor.targetId, {
+            ...firstAnn.anchor,
+            annotationId: firstAnn.id,
+          })
+        })
+        foot.appendChild(jumpBtn)
+        card.appendChild(foot)
+      }
+      row.appendChild(card)
+    } else if (payload.kind === 'annotation_resolution') {
+      const status = payload.status || 'resolved'
+      const card = document.createElement('div')
+      card.className = `annotation-timeline-card is-resolution status-${status}`
+
+      const head = document.createElement('div')
+      head.className = 'annotation-tl-head'
+      const pill = document.createElement('span')
+      pill.className = `annotation-lifecycle-pill status-${status}`
+      pill.textContent = TIMELINE_ANNOTATION_STATUS_LABELS[status] || status
+      const countLbl = document.createElement('span')
+      countLbl.className = 'annotation-tl-section'
+      countLbl.textContent = `处理 ${payload.annotationIds?.length || 0} 处批注`
+      head.append(pill, countLbl)
+
+      if (payload.specialistRole) {
+        const roleTag = document.createElement('span')
+        roleTag.className = 'annotation-tl-role'
+        roleTag.textContent = payload.specialistRole
+        head.appendChild(roleTag)
+      }
+      card.appendChild(head)
+
+      if (payload.note) {
+        const noteEl = document.createElement('div')
+        noteEl.className = 'annotation-tl-resolution'
+        noteEl.textContent = payload.note
+        card.appendChild(noteEl)
+      }
+
+      const firstAnn = getAnnotationList().find((a) => payload.annotationIds?.includes(a.id)) || null
+      const jumpAnchor = payload.targetAnchor || firstAnn?.anchor || null
+      if (jumpAnchor?.targetId) {
+        const foot = document.createElement('div')
+        foot.className = 'annotation-tl-foot'
+        const jumpBtn = document.createElement('button')
+        jumpBtn.type = 'button'
+        jumpBtn.className = 'annotation-tl-jump-btn'
+        jumpBtn.textContent = '定位到文稿 ↗'
+        jumpBtn.addEventListener('click', () => {
+          void workspaceCanvas?.openAndFocus(jumpAnchor.targetId, {
+            ...jumpAnchor,
+            ...(firstAnn?.id ? { annotationId: firstAnn.id } : {}),
+          })
+        })
+        foot.appendChild(jumpBtn)
+        card.appendChild(foot)
+      }
+      row.appendChild(card)
     } else if (payload.kind === 'card') {
       const isResponded = payload.status !== 'open' || respondedCardIds.has(payload.cardId)
       row.appendChild(
@@ -2302,6 +2545,31 @@ async function init() {
       updateOpenCanvasButton()
     },
     onShowToast: showToast,
+    onAnnotationCreated: (res) => {
+      if (res?.annotation) {
+        upsertProjectAnnotation(res.annotation)
+        if (res.annotation.intent !== 'approve') {
+          state.awaitingFrontdesk = true
+          refreshFrontdeskIndicator()
+        }
+      }
+      if (res?.event && !state.events.some((e) => e.seq === res.event.seq)) {
+        state.events.push(res.event)
+        state.events.sort((a, b) => a.seq - b.seq)
+        state.lastSeq = Math.max(state.lastSeq, res.event.seq)
+      }
+      renderTimeline()
+    },
+    onDraftSaved: (res) => {
+      if (res?.file) {
+        state.activeFiles = state.activeFiles.filter((f) => f.id !== res.file.id)
+        state.activeFiles.push(res.file)
+        renderCurrentStudioDrawer()
+      }
+    },
+    onFocusTimelineEvent: (seq) => {
+      timeline.focusEvent(seq)
+    },
   })
 
   bindListeners()
@@ -2337,6 +2605,8 @@ async function init() {
   window.__enterWorkroom = () => enterWorkroomSmart()
   window.__showStorefront = () => returnToStorefrontLayer()
   window.__openFileInCanvas = (fileOrId, opts) => workspaceCanvas?.openFile(fileOrId, opts)
+  window.__openAndFocus = (fileId, anchor) => workspaceCanvas?.openAndFocus(fileId, anchor)
+  window.__focusTimelineEvent = (seq) => timeline.focusEvent(seq)
   window.__closeCanvas = () => workspaceCanvas?.close()
   window.__openStudioDrawer = (tab) => openStudioProgressDrawer(tab)
   window.__refreshSharedSpaces = () => refreshSharedSpaces()

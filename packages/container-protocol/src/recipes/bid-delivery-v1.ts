@@ -131,6 +131,13 @@ export const BID_DELIVERY_RECIPE_V1: ContainerDefinition = ContainerDefinitionSc
     { id: 'delivery', label: '成稿交付', description: '发布可下载成稿包并完成积分结算' },
     { id: 'vault_capture', label: '知识库沉淀', description: '将新整理业绩与资质一键回写企业库' },
   ],
+  annotationPresets: [
+    { id: 'rewrite', label: '需重写', intent: 'revise', tone: 'accent', requiresComment: false },
+    { id: 'verify_fact', label: '数据待核', intent: 'verify', tone: 'warn', requiresComment: false },
+    { id: 'risk_flag', label: '废标/偏离风险', intent: 'flag_risk', tone: 'danger', requiresComment: false },
+    { id: 'need_evidence', label: '补佐证材料', intent: 'clarify', tone: 'neutral', requiresComment: false },
+    { id: 'confirm_ok', label: '确认无误', intent: 'approve', tone: 'success', requiresComment: false },
+  ],
   vaultSchema: {
     profileType: 'company_bid_vault',
     profileLabel: '企业投标资料库',

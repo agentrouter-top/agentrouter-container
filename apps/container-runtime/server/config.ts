@@ -1,13 +1,16 @@
 import { createHmac } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { z } from 'zod'
 import {
   BillingModeSchema,
+  BridgeAgentProfileResponseSchema,
   ContainerDefinitionSchema,
   MonthlyPlanDefinitionSchema,
   PLATFORM_CAPABILITY_CATALOG,
   UsageQuotaPolicySchema,
   validateContainerManifest,
+  type BridgeAgentProfileResponse,
   type CapabilityCatalog,
   type ContainerDefinition,
   type UsageQuotaPolicy,
@@ -50,6 +53,8 @@ export const DEFAULT_GENERIC_CONTAINER: ContainerDefinition = ContainerDefinitio
 
 export type AuthMode = 'dev_header' | 'local_account' | 'oidc'
 
+export type ExecutionMode = 'local_bridge' | 'cloud_sandbox'
+
 export interface OidcConfig {
   issuer: string
   audience?: string
@@ -89,6 +94,13 @@ export interface RuntimeConfig {
   maxUploadBytes: number
   ssePollIntervalMs: number
   sseKeepaliveIntervalMs: number
+  storeTelemetryUrl: string | null
+  storeTelemetryToken: string | null
+  storeProjectId: string | null
+  containerAppId: string
+  executionMode: ExecutionMode
+  telemetryFlushIntervalMs: number
+  agentProfile: BridgeAgentProfileResponse
 }
 
 function getBuiltInRecipeMap(): Map<string, ContainerDefinition> {
@@ -305,6 +317,138 @@ export function loadContainerDefinition(
   return definition
 }
 
+function loadAgentProfile(
+  env: Record<string, string | undefined>,
+  container: ContainerDefinition,
+  executionMode: ExecutionMode,
+): BridgeAgentProfileResponse {
+  let fromJson: Record<string, unknown> = {}
+  const rawProfileJson = env.AGENT_PROFILE_JSON?.trim()
+  if (rawProfileJson) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawProfileJson)
+    } catch (err) {
+      throw new Error(
+        `Invalid AGENT_PROFILE_JSON: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid AGENT_PROFILE_JSON: expected a JSON object')
+    }
+    fromJson = parsed as Record<string, unknown>
+  }
+
+  let instructionsFromFile: string | undefined
+  const instructionsFilePath = env.AGENT_INSTRUCTIONS_FILE?.trim()
+  if (instructionsFilePath) {
+    try {
+      instructionsFromFile = readFileSync(path.resolve(instructionsFilePath), 'utf8')
+    } catch (err) {
+      throw new Error(
+        `Failed to read AGENT_INSTRUCTIONS_FILE "${instructionsFilePath}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      )
+    }
+  }
+
+  const pickOptionalStr = (envKey: string, jsonKey: string): string | null => {
+    const envVal = env[envKey]?.trim()
+    if (envVal) return envVal
+    const jsonVal = fromJson[jsonKey]
+    if (typeof jsonVal === 'string' && jsonVal.trim()) return jsonVal.trim()
+    return null
+  }
+
+  const recipe = pickOptionalStr('AGENT_RECIPE', 'recipe') ?? container.id
+  const rawExecMode = pickOptionalStr('AGENT_EXECUTION_MODE', 'executionMode') ?? executionMode
+  const isolationProfileId = pickOptionalStr('AGENT_ISOLATION_PROFILE_ID', 'isolationProfileId')
+  const bundleRef = pickOptionalStr('AGENT_BUNDLE_REF', 'bundleRef')
+  const bundleVersion = pickOptionalStr('AGENT_BUNDLE_VERSION', 'bundleVersion')
+  const checksum = pickOptionalStr('AGENT_BUNDLE_CHECKSUM', 'checksum')
+  const defaultRunner = pickOptionalStr('AGENT_DEFAULT_RUNNER', 'defaultRunner')
+  const frontdeskModel = pickOptionalStr('AGENT_FRONTDESK_MODEL', 'frontdeskModel')
+  const workerModel = pickOptionalStr('AGENT_WORKER_MODEL', 'workerModel')
+
+  const maxSpecEnv = parseOptionalEnvInt(env, 'AGENT_MAX_CONCURRENT_SPECIALISTS')
+  const maxSpecJson =
+    typeof fromJson.maxConcurrentSpecialists === 'number'
+      ? fromJson.maxConcurrentSpecialists
+      : null
+  const maxConcurrentSpecialists = maxSpecEnv ?? maxSpecJson
+
+  const instructionsMarkdown =
+    instructionsFromFile ??
+    (env.AGENT_INSTRUCTIONS_MARKDOWN?.trim() ||
+      (typeof fromJson.instructionsMarkdown === 'string' ? fromJson.instructionsMarkdown : null))
+
+  const hasExplicitProfile = Boolean(
+    rawProfileJson ||
+      env.AGENT_RECIPE?.trim() ||
+      env.AGENT_EXECUTION_MODE?.trim() ||
+      env.AGENT_BUNDLE_REF?.trim() ||
+      env.AGENT_BUNDLE_VERSION?.trim() ||
+      env.AGENT_ISOLATION_PROFILE_ID?.trim() ||
+      env.AGENT_BUNDLE_CHECKSUM?.trim() ||
+      instructionsFilePath ||
+      env.AGENT_DEFAULT_RUNNER?.trim() ||
+      env.AGENT_FRONTDESK_MODEL?.trim() ||
+      env.AGENT_WORKER_MODEL?.trim() ||
+      maxSpecEnv !== undefined ||
+      env.AGENT_INSTRUCTIONS_MARKDOWN?.trim(),
+  )
+
+  const updatedAt =
+    typeof fromJson.updatedAt === 'string' && fromJson.updatedAt.trim()
+      ? fromJson.updatedAt.trim()
+      : hasExplicitProfile
+        ? new Date().toISOString()
+        : null
+
+  try {
+    return BridgeAgentProfileResponseSchema.parse({
+      recipe,
+      executionMode: rawExecMode,
+      isolationProfileId,
+      bundleRef,
+      bundleVersion,
+      checksum,
+      defaultRunner,
+      frontdeskModel,
+      workerModel,
+      maxConcurrentSpecialists,
+      instructionsMarkdown,
+      updatedAt,
+    })
+  } catch (err) {
+    throw new Error(
+      `Invalid agent profile configuration: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+}
+
+function deriveContainerAppId(
+  publicBaseUrl: string | undefined,
+  containerId: string,
+): string {
+  if (publicBaseUrl) {
+    try {
+      const hostname = new URL(publicBaseUrl).hostname.trim()
+      if (hostname) {
+        const appMatch = hostname.match(/^(?:dev-)?app-([a-z0-9-]+)\./i)
+        if (appMatch?.[1]) {
+          return appMatch[1]
+        }
+        return hostname
+      }
+    } catch {
+      // ignore invalid URL and fall back to containerId
+    }
+  }
+  return containerId
+}
+
 export function loadRuntimeConfig(
   env: Record<string, string | undefined> = process.env,
 ): RuntimeConfig {
@@ -408,6 +552,39 @@ export function loadRuntimeConfig(
   const maxUploadBytes = Number(env.MAX_UPLOAD_BYTES ?? String(container.bridgePolicy.maxFileBytes))
   const webDir = path.resolve(import.meta.dirname, '../web')
 
+  const storeTelemetryUrl = env.STORE_TELEMETRY_URL?.trim().replace(/\/+$/, '') || null
+  const storeTelemetryToken = env.STORE_TELEMETRY_TOKEN?.trim() || null
+  const storeProjectId = env.STORE_PROJECT_ID?.trim() || null
+  const containerAppId =
+    env.CONTAINER_APP_ID?.trim() ||
+    env.APP_ID?.trim() ||
+    deriveContainerAppId(publicBaseUrl, container.id)
+
+  const rawExecutionMode = env.EXECUTION_MODE?.trim()
+  let executionMode: ExecutionMode = 'local_bridge'
+  if (rawExecutionMode) {
+    if (rawExecutionMode !== 'local_bridge' && rawExecutionMode !== 'cloud_sandbox') {
+      throw new Error(
+        `Invalid EXECUTION_MODE "${rawExecutionMode}": expected "local_bridge" or "cloud_sandbox"`,
+      )
+    }
+    executionMode = rawExecutionMode
+  }
+
+  let telemetryFlushIntervalMs = 15_000
+  const rawFlushInterval = env.TELEMETRY_FLUSH_INTERVAL_MS?.trim()
+  if (rawFlushInterval !== undefined && rawFlushInterval.length > 0) {
+    const parsedFlush = Number(rawFlushInterval)
+    if (!Number.isInteger(parsedFlush) || parsedFlush < 0) {
+      throw new Error(
+        `Invalid TELEMETRY_FLUSH_INTERVAL_MS "${rawFlushInterval}": expected a non-negative integer`,
+      )
+    }
+    telemetryFlushIntervalMs = parsedFlush
+  }
+
+  const agentProfile = loadAgentProfile(env, container, executionMode)
+
   return {
     port,
     host,
@@ -431,5 +608,12 @@ export function loadRuntimeConfig(
     maxUploadBytes: Number.isFinite(maxUploadBytes) && maxUploadBytes > 0 ? maxUploadBytes : 52_428_800,
     ssePollIntervalMs: Math.max(100, Number(env.SSE_POLL_INTERVAL_MS ?? '1000')),
     sseKeepaliveIntervalMs: Math.max(1000, Number(env.SSE_KEEPALIVE_INTERVAL_MS ?? '15000')),
+    storeTelemetryUrl,
+    storeTelemetryToken,
+    storeProjectId,
+    containerAppId,
+    executionMode,
+    telemetryFlushIntervalMs,
+    agentProfile,
   }
 }

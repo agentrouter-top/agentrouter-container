@@ -8,12 +8,22 @@
 import {
   buildFileDownloadUrl,
   buildFileExportUrl,
+  createAnnotation as apiCreateAnnotation,
   fetchFileArrayBuffer,
   fetchSharedFileArrayBuffer,
+  saveDraftFile as apiSaveDraftFile,
   sharedFileContentUrl,
   sharedFileExportUrl,
+  updateAnnotation as apiUpdateAnnotation,
 } from './api.js'
 import { formatBytes } from './state.js'
+
+export const DEFAULT_ANNOTATION_PRESETS = [
+  { id: 'revise', label: '需修订', intent: 'revise', tone: 'accent', requiresComment: false },
+  { id: 'verify', label: '待核实', intent: 'verify', tone: 'warn', requiresComment: false },
+  { id: 'flag_risk', label: '风险标记', intent: 'flag_risk', tone: 'danger', requiresComment: false },
+  { id: 'approve', label: '已确认', intent: 'approve', tone: 'success', requiresComment: false },
+]
 
 const registeredViewers = []
 const WIDTH_STORAGE_KEY = 'ar_workspace_chat_pct'
@@ -104,6 +114,9 @@ function parseVersionSortKey(ver) {
 }
 
 function compareVersionEntries(a, b) {
+  if (Boolean(a.isWorkingDraft) !== Boolean(b.isWorkingDraft)) {
+    return a.isWorkingDraft ? 1 : -1
+  }
   const va = parseVersionSortKey(a.versionLabel)
   const vb = parseVersionSortKey(b.versionLabel)
   if (va && vb) {
@@ -137,7 +150,7 @@ function buildBundleMetadataMap(events) {
   return map
 }
 
-function buildFileCatalog(files, events, sharedSpaces) {
+export function buildFileCatalog(files, events, sharedSpaces) {
   const bundleMap = buildBundleMetadataMap(events)
   const areaRank = {
     deliverables: 0,
@@ -162,28 +175,71 @@ function buildFileCatalog(files, events, sharedSpaces) {
 
   const visibleFiles = [...projectVisible, ...sharedCustomerVisible, ...sharedStudioVisible]
 
+  // Index non-working project files so `working-drafts/<stem>` or `draft:<sourceId>` stays paired
+  // with its deliverables / inputs lineage in the version switcher (`v0.1 -> 草稿`).
+  const projectById = new Map()
+  const parentByStemExt = new Map()
+  for (const f of projectVisible) {
+    projectById.set(f.id, f)
+    if (f.area !== 'working') {
+      const key = `${stripVersionFromBasename(f.filename).toLowerCase()}:${getFileExtension(f.filename)}`
+      const prev = parentByStemExt.get(key)
+      if (!prev || (prev.area !== 'deliverables' && f.area === 'deliverables')) {
+        parentByStemExt.set(key, f)
+      }
+    }
+  }
+
   const enriched = visibleFiles.map((file) => {
     const scope = resolveFileSpaceScope(file)
     const isShared = isSharedSpaceScope(scope)
     const bundleInfo = !isShared ? bundleMap.get(file.id) || null : null
     const ext = getFileExtension(file.filename)
     const stem = stripVersionFromBasename(file.filename)
+    const relPath = String(file.path || '')
+    const rawVerStr = typeof file.version === 'string' ? file.version : ''
+    const isWorkingDraft =
+      !isShared &&
+      file.area === 'working' &&
+      (relPath.startsWith('working-drafts/') || rawVerStr.startsWith('draft:'))
+
+    let pairedParent = null
+    let draftSourceId = null
+    if (isWorkingDraft) {
+      if (rawVerStr.startsWith('draft:')) {
+        draftSourceId = rawVerStr.slice('draft:'.length)
+        pairedParent = projectById.get(draftSourceId) || null
+      }
+      if (!pairedParent) {
+        pairedParent = parentByStemExt.get(`${stem.toLowerCase()}:${ext}`) || null
+      }
+    }
+
+    const parentStem = pairedParent ? stripVersionFromBasename(pairedParent.filename) : stem
+    const parentExt = pairedParent ? getFileExtension(pairedParent.filename) : ext
+    const effectiveArea = pairedParent ? pairedParent.area : file.area || 'files'
+
     const rawVersion = isShared
       ? null
-      : file.version || bundleInfo?.cardVersion || extractVersionFromFilename(file.filename) || null
+      : isWorkingDraft
+        ? '草稿'
+        : file.version || bundleInfo?.cardVersion || extractVersionFromFilename(file.filename) || null
     const groupKey = isShared
       ? `${scope}:${file.id}`
-      : `project:${file.area || 'files'}:${stem.toLowerCase()}:${ext}`
+      : `project:${effectiveArea}:${parentStem.toLowerCase()}:${parentExt}`
+
     return {
       file,
       spaceScope: scope,
-      ext,
-      stem,
+      ext: parentExt,
+      stem: parentStem,
       groupKey,
       versionLabel: rawVersion,
+      isWorkingDraft,
+      sourceFileId: pairedParent?.id || draftSourceId || null,
       role: bundleInfo?.role || null,
       bundleSeq: bundleInfo?.bundleSeq || 0,
-      areaRank: areaRank[isShared ? scope : file.area] ?? 5,
+      areaRank: areaRank[isShared ? scope : effectiveArea] ?? 5,
     }
   })
 
@@ -200,18 +256,19 @@ function buildFileCatalog(files, events, sharedSpaces) {
   for (const [groupKey, entries] of groupsMap.entries()) {
     entries.sort(compareVersionEntries)
     entries.forEach((e, idx) => {
-      if (!e.versionLabel && entries.length > 1) {
+      if (!e.versionLabel && !e.isWorkingDraft && entries.length > 1) {
         e.versionLabel = `v${idx + 1}.0`
       }
     })
     const latest = entries[entries.length - 1]
+    const primaryNonDraft = entries.find((e) => !e.isWorkingDraft) || latest
     const group = {
       groupKey,
-      label: latest.stem + latest.ext,
-      shortLabel: latest.stem,
-      area: latest.file.area,
+      label: primaryNonDraft.stem + primaryNonDraft.ext,
+      shortLabel: primaryNonDraft.stem,
+      area: primaryNonDraft.file.area,
       spaceScope: latest.spaceScope,
-      areaRank: latest.areaRank,
+      areaRank: Math.min(...entries.map((e) => e.areaRank)),
       versions: entries,
       latest,
     }
@@ -303,10 +360,15 @@ export function createWorkspaceCanvasController({
   onQuoteToChat,
   onOpenStateChange,
   onShowToast,
+  onAnnotationCreated,
+  onDraftSaved,
+  onFocusTimelineEvent,
 } = {}) {
   let project = null
   let files = []
   let events = []
+  let annotations = []
+  let annotationPresets = [...DEFAULT_ANNOTATION_PRESETS]
   let sharedSpaces = { studioFiles: [], customerFiles: [] }
   let catalog = {
     groups: [],
@@ -319,6 +381,9 @@ export function createWorkspaceCanvasController({
   let isOpen = false
   let activeFile = null
   let activeMountCleanup = null
+  let activeViewerHandle = null
+  let activeHeaderEl = null
+  let activeBodyHost = null
   let openToken = 0
   let chatWidthPct = loadSavedChatPct()
 
@@ -410,6 +475,7 @@ export function createWorkspaceCanvasController({
       }
     }
     activeMountCleanup = null
+    activeViewerHandle = null
   }
 
   function syncOpenClasses() {
@@ -426,10 +492,45 @@ export function createWorkspaceCanvasController({
     unmountActiveViewer()
     isOpen = false
     activeFile = null
+    activeHeaderEl = null
+    activeBodyHost = null
     fileTabsResizeObserver?.disconnect()
     fileTabsResizeObserver = null
     if (paneEl) paneEl.replaceChildren()
     syncOpenClasses()
+  }
+
+  function invalidateBufferCache(fileIds = []) {
+    const idSet = new Set((Array.isArray(fileIds) ? fileIds : [fileIds]).filter(Boolean))
+    if (idSet.size === 0) {
+      bufferCache.clear()
+      return
+    }
+    for (const key of [...bufferCache.keys()]) {
+      for (const id of idSet) {
+        if (key.includes(`:${id}:`)) {
+          bufferCache.delete(key)
+          break
+        }
+      }
+    }
+  }
+
+  function getAnnotationsForFile(targetFile) {
+    if (!targetFile) return []
+    const targetIds = new Set([targetFile.id])
+    const rawVer = typeof targetFile.version === 'string' ? targetFile.version : ''
+    if (rawVer.startsWith('draft:')) {
+      targetIds.add(rawVer.slice('draft:'.length))
+    }
+    const group = catalog.fileIdToGroup.get(targetFile.id)
+    if (group) {
+      const targetGroupEntry = group.versions.find((v) => v.file.id === targetFile.id)
+      if (targetGroupEntry?.sourceFileId) {
+        targetIds.add(targetGroupEntry.sourceFileId)
+      }
+    }
+    return annotations.filter((ann) => targetIds.has(ann.targetId))
   }
 
   function findKnownFileById(fileId) {
@@ -501,20 +602,20 @@ export function createWorkspaceCanvasController({
     return new TextDecoder('utf-8').decode(buf)
   }
 
-  function renderPaneShell(targetFile) {
-    if (!paneEl) return null
-    paneEl.replaceChildren()
-
+  function buildHeaderShell(targetFile, existingActionsSlot = null) {
     const targetScope = resolveFileSpaceScope(targetFile)
     const isSharedTarget = isSharedSpaceScope(targetScope)
 
     const group = catalog.fileIdToGroup.get(targetFile.id) || null
     const versions = group ? group.versions : []
     const currentVersionIdx = versions.findIndex((v) => v.file.id === targetFile.id)
+    const currentEntry = currentVersionIdx >= 0 ? versions[currentVersionIdx] : null
     const currentVersionLabel = isSharedTarget
       ? null
-      : versions[currentVersionIdx]?.versionLabel ||
-        targetFile.version ||
+      : currentEntry?.versionLabel ||
+        (typeof targetFile.version === 'string' && targetFile.version.startsWith('draft:')
+          ? '草稿'
+          : targetFile.version) ||
         extractVersionFromFilename(targetFile.filename) ||
         null
 
@@ -634,7 +735,7 @@ export function createWorkspaceCanvasController({
 
       tab.addEventListener('click', () => {
         if (!isSelected) {
-          void openFile(g.latest.file)
+          void openFile(g.latest.file, { confirmIfDirty: true })
         }
       })
       tabsStrip.appendChild(tab)
@@ -670,13 +771,18 @@ export function createWorkspaceCanvasController({
     metaSide.appendChild(spaceBadge)
 
     if (!isSharedTarget) {
+      const isWorkingDraft = Boolean(currentEntry?.isWorkingDraft) || (
+        targetFile.area === 'working' &&
+        (String(targetFile.path || '').startsWith('working-drafts/') ||
+          String(targetFile.version || '').startsWith('draft:'))
+      )
       const areaTag = document.createElement('span')
       areaTag.className = `canvas-area-tag area-${targetFile.area || 'deliverables'}`
       areaTag.textContent =
         targetFile.area === 'deliverables'
           ? '交付成稿'
           : targetFile.area === 'working'
-            ? '过程稿'
+            ? (isWorkingDraft ? '工作草稿' : '过程稿')
             : '上传资料'
       metaSide.appendChild(areaTag)
     }
@@ -691,11 +797,11 @@ export function createWorkspaceCanvasController({
         const vBtn = document.createElement('button')
         vBtn.type = 'button'
         const activeVer = vEntry.file.id === targetFile.id
-        vBtn.className = `canvas-ver-pill${activeVer ? ' is-active' : ''}`
+        vBtn.className = `canvas-ver-pill${activeVer ? ' is-active' : ''}${vEntry.isWorkingDraft ? ' is-draft' : ''}`
         vBtn.textContent = vEntry.versionLabel || 'v1.0'
         vBtn.dataset.versionFileId = vEntry.file.id
         vBtn.addEventListener('click', () => {
-          if (!activeVer) void openFile(vEntry.file)
+          if (!activeVer) void openFile(vEntry.file, { confirmIfDirty: true })
         })
         verSwitcher.appendChild(vBtn)
       }
@@ -712,28 +818,57 @@ export function createWorkspaceCanvasController({
     sizeNote.textContent = formatBytes(targetFile.bytes)
     metaSide.appendChild(sizeNote)
 
-    const actionsSlot = document.createElement('div')
-    actionsSlot.className = 'canvas-viewer-actions'
-    actionsSlot.id = 'canvas-viewer-actions'
+    const actionsSlot = existingActionsSlot || document.createElement('div')
+    if (!existingActionsSlot) {
+      actionsSlot.className = 'canvas-viewer-actions'
+      actionsSlot.id = 'canvas-viewer-actions'
+    }
 
     toolsRow.append(metaSide, actionsSlot)
     header.appendChild(toolsRow)
 
-    const bodyHost = document.createElement('div')
-    bodyHost.className = 'canvas-body-host'
-    bodyHost.id = 'canvas-body-host'
-
-    paneEl.append(header, bodyHost)
     revealActiveFileTab(tabsStrip)
 
     return {
-      bodyHost,
+      header,
       actionsSlot,
       versions,
       currentVersionLabel,
       previousVersionEntry,
       nextVersionEntry,
     }
+  }
+
+  function renderPaneShell(targetFile) {
+    if (!paneEl) return null
+    paneEl.replaceChildren()
+
+    const headerInfo = buildHeaderShell(targetFile, null)
+    const bodyHost = document.createElement('div')
+    bodyHost.className = 'canvas-body-host'
+    bodyHost.id = 'canvas-body-host'
+
+    activeHeaderEl = headerInfo.header
+    activeBodyHost = bodyHost
+    paneEl.append(headerInfo.header, bodyHost)
+
+    return {
+      bodyHost,
+      actionsSlot: headerInfo.actionsSlot,
+      versions: headerInfo.versions,
+      currentVersionLabel: headerInfo.currentVersionLabel,
+      previousVersionEntry: headerInfo.previousVersionEntry,
+      nextVersionEntry: headerInfo.nextVersionEntry,
+    }
+  }
+
+  function refreshHeaderInPlace(targetFile) {
+    if (!paneEl || !activeHeaderEl || !targetFile) return null
+    const existingActionsSlot = activeHeaderEl.querySelector('#canvas-viewer-actions')
+    const headerInfo = buildHeaderShell(targetFile, existingActionsSlot)
+    activeHeaderEl.replaceWith(headerInfo.header)
+    activeHeaderEl = headerInfo.header
+    return headerInfo
   }
 
   // Edge-fade state for the file tab strip: .has-overflow-start / .has-overflow-end
@@ -784,6 +919,15 @@ export function createWorkspaceCanvasController({
   }
 
   async function openFile(fileOrId, options = {}) {
+    if (
+      options.confirmIfDirty &&
+      activeViewerHandle?.hasUnsavedChanges?.() &&
+      typeof window !== 'undefined' &&
+      !window.confirm('当前文档有未保存的草稿修改，切换版本或文件将丢失未保存改动，确定继续吗？')
+    ) {
+      return false
+    }
+
     const target = resolveFileByIdOrObj(fileOrId)
     if (!target) {
       onShowToast?.('未找到可预览的文件', 'warn')
@@ -823,6 +967,8 @@ export function createWorkspaceCanvasController({
       spaceScope: targetScope,
       files,
       events,
+      annotationPresets,
+      annotations: getAnnotationsForFile(target),
       versions: shell.versions,
       currentVersionLabel: shell.currentVersionLabel,
       previousVersionFile: shell.previousVersionEntry?.file || null,
@@ -847,6 +993,61 @@ export function createWorkspaceCanvasController({
       },
       openFile: (nextId, nextOpts) => openFile(nextId, nextOpts),
       showToast: (msg, tone) => onShowToast?.(msg, tone),
+      createAnnotation: async ({ anchor, presetId, comment, metadata }) => {
+        if (!project) throw new Error('请先进入项目再添加批注')
+        const res = await apiCreateAnnotation(project.id, {
+          anchor,
+          presetId,
+          comment,
+          metadata,
+        })
+        if (res?.annotation) {
+          upsertAnnotation(res.annotation)
+        }
+        onAnnotationCreated?.(res)
+        return res
+      },
+      updateAnnotation: async (annotationId, patch) => {
+        if (!project) throw new Error('请先进入项目')
+        const res = await apiUpdateAnnotation(project.id, annotationId, patch)
+        if (res?.annotation) {
+          upsertAnnotation(res.annotation)
+        }
+        return res
+      },
+      saveDraftFile: async ({ fileId, content, expectedSha256 }) => {
+        if (!project) throw new Error('请先进入项目再保存草稿')
+        const targetId = fileId || ctx.file.id
+        const res = await apiSaveDraftFile(project.id, targetId, {
+          content,
+          expectedSha256,
+          createWorkingCopy: true,
+        })
+        const savedNorm = normalizeCanvasFile(res.file, 'project')
+        invalidateBufferCache([targetId, savedNorm.id])
+        const nextFiles = files.filter((f) => f.id !== savedNorm.id)
+        nextFiles.push(res.file)
+        files = nextFiles
+        catalog = buildFileCatalog(files, events, sharedSpaces)
+
+        activeFile = savedNorm
+        ctx.file = savedNorm
+        const headerInfo = refreshHeaderInPlace(savedNorm)
+        if (headerInfo) {
+          ctx.versions = headerInfo.versions
+          ctx.currentVersionLabel = headerInfo.currentVersionLabel
+          ctx.previousVersionFile = headerInfo.previousVersionEntry?.file || null
+          ctx.previousVersionLabel = headerInfo.previousVersionEntry?.versionLabel || null
+          ctx.nextVersionFile = headerInfo.nextVersionEntry?.file || null
+          ctx.nextVersionLabel = headerInfo.nextVersionEntry?.versionLabel || null
+        }
+        onOpenStateChange?.(isOpen, activeFile)
+        onDraftSaved?.(res, target)
+        return { ...res, file: savedNorm, headerInfo }
+      },
+      onAnnotationClick: (annotation) => {
+        onFocusTimelineEvent?.(annotation?.resolutionSeq || annotation?.eventSeq, annotation)
+      },
       quoteToChat: ({ fileId, filename, sectionTitle, selectedText }) => {
         onQuoteToChat?.({
           fileId: fileId || target.id,
@@ -873,10 +1074,14 @@ export function createWorkspaceCanvasController({
         return false
       }
 
+      activeViewerHandle = mountResult && typeof mountResult === 'object' ? mountResult : null
       if (mountResult && typeof mountResult.destroy === 'function') {
         activeMountCleanup = mountResult.destroy
       } else if (typeof mountResult === 'function') {
         activeMountCleanup = mountResult
+      }
+      if (options.focusAnchor && activeViewerHandle?.focusAnchor) {
+        await activeViewerHandle.focusAnchor(options.focusAnchor)
       }
       return true
     } catch (err) {
@@ -901,17 +1106,62 @@ export function createWorkspaceCanvasController({
     }
   }
 
+  async function openAndFocus(fileId, anchor) {
+    const resolvedId = fileId || anchor?.targetId
+    if (!resolvedId) return false
+    const target = resolveFileByIdOrObj(resolvedId)
+    if (!target) {
+      onShowToast?.('未找到批注关联的目标文档', 'warn')
+      return false
+    }
+    if (isOpen && activeFile && activeFile.id === target.id && activeViewerHandle?.focusAnchor) {
+      await activeViewerHandle.focusAnchor(anchor)
+      return true
+    }
+    return openFile(target, { focusAnchor: anchor })
+  }
+
+  function setAnnotations(nextAnnotations = []) {
+    annotations = Array.isArray(nextAnnotations) ? [...nextAnnotations] : []
+    if (isOpen && activeFile && activeViewerHandle?.setAnnotations) {
+      activeViewerHandle.setAnnotations(getAnnotationsForFile(activeFile))
+    }
+  }
+
+  function upsertAnnotation(annotation) {
+    if (!annotation || !annotation.id) return
+    const idx = annotations.findIndex((a) => a.id === annotation.id)
+    if (idx >= 0) {
+      annotations[idx] = annotation
+    } else {
+      annotations.push(annotation)
+    }
+    if (isOpen && activeFile && activeViewerHandle?.setAnnotations) {
+      activeViewerHandle.setAnnotations(getAnnotationsForFile(activeFile))
+    }
+  }
+
   function setProjectContext({
     project: nextProject,
     files: nextFiles = [],
     events: nextEvents = [],
     sharedSpaces: nextSharedSpaces,
+    annotations: nextAnnotations,
+    annotationPresets: nextPresets,
   }) {
     const prevProjectId = project?.id || null
     const nextProjectId = nextProject?.id || null
     project = nextProject || null
     files = Array.isArray(nextFiles) ? nextFiles : []
     events = Array.isArray(nextEvents) ? nextEvents : []
+    if (Array.isArray(nextPresets) && nextPresets.length > 0) {
+      annotationPresets = nextPresets
+    }
+    if (Array.isArray(nextAnnotations)) {
+      annotations = [...nextAnnotations]
+    } else if (prevProjectId !== nextProjectId) {
+      annotations = []
+    }
     if (nextSharedSpaces) {
       sharedSpaces = {
         studioFiles: Array.isArray(nextSharedSpaces.studioFiles) ? nextSharedSpaces.studioFiles : [],
@@ -935,6 +1185,8 @@ export function createWorkspaceCanvasController({
       const stillExists = findKnownFileById(activeFile.id)
       if (!stillExists) {
         close()
+      } else if (activeViewerHandle?.setAnnotations && Array.isArray(nextAnnotations)) {
+        activeViewerHandle.setAnnotations(getAnnotationsForFile(stillExists))
       }
     }
   }
@@ -970,7 +1222,11 @@ export function createWorkspaceCanvasController({
   return {
     setProjectContext,
     setSharedSpaces,
+    setAnnotations,
+    upsertAnnotation,
+    invalidateBufferCache,
     openFile,
+    openAndFocus,
     close,
     isOpen: () => isOpen,
     getActiveFile: () => activeFile,

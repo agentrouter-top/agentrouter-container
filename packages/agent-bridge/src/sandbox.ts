@@ -1,11 +1,13 @@
 // Local isolated project sandbox & Dual-Layer Spaces synchronization + durable cursor persistence.
 // Stores project space (`inputs/`, `working/`, `deliverables/`, `vault/`) alongside mounted
 // Shared Space (`shared/studio/`, `shared/customer/`) and `.ar-sync-state.json` under `<workDir>/prj_<id>/`.
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { BridgeProjectSpacesResponse, SharedSpaceScope, SpaceFile } from '@agentrouter-top/container-protocol'
 import { BridgeHttpError, type AgentBridgeClient } from './client.ts'
-import { resolveSafeSandboxPath, safeProjectDirName } from './path-safety.ts'
+import { resolveSafeSandboxPath, safeProjectDirName, sanitizeSegment } from './path-safety.ts'
 
 export interface SyncStateFileEntry {
   fileId: string
@@ -54,9 +56,32 @@ export interface SyncSandboxResult {
 }
 
 const SYNC_STATE_FILENAME = '.ar-sync-state.json'
+const WATCH_STATE_FILENAME = '.ar-watch-state.json'
 
-export function getProjectSandboxDir(workDir: string, projectId: string): string {
-  return path.resolve(workDir, safeProjectDirName(projectId))
+export interface SandboxDirOptions {
+  isolationProfileId?: string | null
+  strictIsolation?: boolean
+}
+
+export function getProjectSandboxDir(
+  workDir: string,
+  projectId: string,
+  options?: SandboxDirOptions,
+): string {
+  const projectDirName = safeProjectDirName(projectId)
+  const legacyDir = path.resolve(workDir, projectDirName)
+  const rawProfileId = options?.isolationProfileId?.trim()
+  if (!rawProfileId) {
+    return legacyDir
+  }
+  const safeProfileId = sanitizeSegment(rawProfileId)
+  if (!options?.strictIsolation) {
+    const legacyStatePath = path.join(legacyDir, WATCH_STATE_FILENAME)
+    if (existsSync(legacyStatePath)) {
+      return legacyDir
+    }
+  }
+  return path.resolve(workDir, 'profiles', safeProfileId, projectDirName)
 }
 
 async function readSyncState(projectDir: string, projectId: string): Promise<ProjectSyncState> {
@@ -82,12 +107,55 @@ async function readSyncState(projectDir: string, projectId: string): Promise<Pro
   }
 }
 
+async function renameWithRetry(tmpPath: string, targetPath: string): Promise<void> {
+  const delays = [2, 5, 10, 20, 40, 80]
+  for (let i = 0; ; i += 1) {
+    try {
+      await rename(tmpPath, targetPath)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && i < delays.length) {
+        await new Promise((r) => setTimeout(r, delays[i]!))
+        continue
+      }
+      await rm(tmpPath, { force: true }).catch(() => {})
+      throw err
+    }
+  }
+}
+
+async function writeFileAtomic(targetPath: string, content: string | Uint8Array): Promise<void> {
+  await mkdir(path.dirname(targetPath), { recursive: true })
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`
+  await writeFile(tmpPath, content)
+  await renameWithRetry(tmpPath, targetPath)
+}
+
 async function writeSyncStateAtomic(projectDir: string, state: ProjectSyncState): Promise<void> {
-  await mkdir(projectDir, { recursive: true })
   const statePath = path.join(projectDir, SYNC_STATE_FILENAME)
-  const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}`
-  await writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
-  await rename(tmpPath, statePath)
+  await writeFileAtomic(statePath, `${JSON.stringify(state, null, 2)}\n`)
+}
+
+const syncProjectMutexes = new Map<string, Promise<void>>()
+
+async function withProjectSyncLock<T>(projectDir: string, fn: () => Promise<T>): Promise<T> {
+  const prev = syncProjectMutexes.get(projectDir) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const chained = prev.then(() => gate)
+  syncProjectMutexes.set(projectDir, chained)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (syncProjectMutexes.get(projectDir) === chained) {
+      syncProjectMutexes.delete(projectDir)
+    }
+  }
 }
 
 async function localFileExists(filePath: string): Promise<boolean> {
@@ -106,8 +174,12 @@ function isContainedInside(rootDir: string, candidatePath: string): boolean {
   return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
-export async function readProjectCursor(workDir: string, projectId: string): Promise<number> {
-  const projectDir = getProjectSandboxDir(workDir, projectId)
+export async function readProjectCursor(
+  workDir: string,
+  projectId: string,
+  options?: SandboxDirOptions,
+): Promise<number> {
+  const projectDir = getProjectSandboxDir(workDir, projectId, options)
   const state = await readSyncState(projectDir, projectId)
   return state.lastEventSeq
 }
@@ -116,8 +188,9 @@ export async function writeProjectCursor(
   workDir: string,
   projectId: string,
   lastEventSeq: number,
+  options?: SandboxDirOptions,
 ): Promise<void> {
-  const projectDir = getProjectSandboxDir(workDir, projectId)
+  const projectDir = getProjectSandboxDir(workDir, projectId, options)
   const state = await readSyncState(projectDir, projectId)
   if (lastEventSeq > state.lastEventSeq) {
     state.lastEventSeq = lastEventSeq
@@ -135,20 +208,22 @@ export async function syncProjectSandbox(
   client: AgentBridgeClient,
   projectId: string,
   workDir: string,
+  options?: SandboxDirOptions,
 ): Promise<SyncSandboxResult> {
-  const manifest = await client.getSandbox(projectId)
+  const projectDir = getProjectSandboxDir(workDir, projectId, options)
+  return withProjectSyncLock(projectDir, async () => {
+    const manifest = await client.getSandbox(projectId)
 
-  let spaces: BridgeProjectSpacesResponse | null = null
-  try {
-    spaces = await client.getProjectSpaces(projectId)
-  } catch (err) {
-    if (!(err instanceof BridgeHttpError && err.status === 404)) {
-      throw err
+    let spaces: BridgeProjectSpacesResponse | null = null
+    try {
+      spaces = await client.getProjectSpaces(projectId)
+    } catch (err) {
+      if (!(err instanceof BridgeHttpError && err.status === 404)) {
+        throw err
+      }
     }
-  }
 
-  const projectDir = getProjectSandboxDir(workDir, projectId)
-  const sharedRootDir = path.join(projectDir, 'shared')
+    const sharedRootDir = path.join(projectDir, 'shared')
 
   await Promise.all([
     mkdir(path.join(projectDir, 'inputs'), { recursive: true }),
@@ -268,7 +343,7 @@ export async function syncProjectSandbox(
   }
 
   const projectMetadataPath = path.join(projectDir, 'project.json')
-  await writeFile(projectMetadataPath, `${JSON.stringify(manifest.project, null, 2)}\n`, 'utf8')
+  await writeFileAtomic(projectMetadataPath, `${JSON.stringify(manifest.project, null, 2)}\n`)
 
   let vaultProfilePath: string | null = null
   let vaultItemsPath: string | null = null
@@ -278,8 +353,8 @@ export async function syncProjectSandbox(
     vaultProfilePath = path.join(projectDir, 'vault', 'profile.json')
     vaultItemsPath = path.join(projectDir, 'vault', 'items.json')
     vaultItemsCount = manifest.vault.items.length
-    await writeFile(vaultProfilePath, `${JSON.stringify(manifest.vault.profile, null, 2)}\n`, 'utf8')
-    await writeFile(vaultItemsPath, `${JSON.stringify(manifest.vault.items, null, 2)}\n`, 'utf8')
+    await writeFileAtomic(vaultProfilePath, `${JSON.stringify(manifest.vault.profile, null, 2)}\n`)
+    await writeFileAtomic(vaultItemsPath, `${JSON.stringify(manifest.vault.items, null, 2)}\n`)
   }
 
   state.lastSyncedAt = new Date().toISOString()
@@ -302,4 +377,5 @@ export async function syncProjectSandbox(
     vaultItemsCount,
     lastEventSeq: state.lastEventSeq,
   }
+  })
 }
