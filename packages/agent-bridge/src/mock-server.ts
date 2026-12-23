@@ -165,6 +165,7 @@ export class InMemoryContainerServer {
     const s = this.server
     this.server = null
     this.baseUrlValue = null
+    s.closeAllConnections?.()
     await new Promise<void>((resolve) => s.close(() => resolve()))
   }
 
@@ -732,7 +733,19 @@ export class InMemoryContainerServer {
     }
 
     if (method === 'GET' && rest === '/events/stream') {
-      const afterSeq = Math.max(0, Number(url.searchParams.get('afterSeq') ?? '0'))
+      const cursorCandidates = [
+        url.searchParams.get('afterSeq'),
+        url.searchParams.get('cursor'),
+        headerStr(req, 'last-event-id'),
+      ]
+      let afterSeq = 0
+      for (const raw of cursorCandidates) {
+        if (!raw) continue
+        const n = Number(raw)
+        if (Number.isFinite(n) && n > afterSeq) {
+          afterSeq = Math.floor(n)
+        }
+      }
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',

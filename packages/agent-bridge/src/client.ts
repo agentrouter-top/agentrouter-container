@@ -331,7 +331,7 @@ export class AgentBridgeClient {
     },
   ): Promise<void> {
     const afterSeq = options.afterSeq ?? 0
-    const url = `${this.baseUrl}/api/bridge/v1/projects/${encodeURIComponent(projectId)}/events/stream?afterSeq=${afterSeq}`
+    const url = `${this.baseUrl}/api/bridge/v1/projects/${encodeURIComponent(projectId)}/events/stream?cursor=${afterSeq}&afterSeq=${afterSeq}`
     const response = await this.fetchImpl(url, {
       method: 'GET',
       headers: this.headers({ Accept: 'text/event-stream' }),

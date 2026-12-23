@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -9,8 +9,18 @@ import { InMemoryContainerServer } from '../src/mock-server.ts'
 import { getProjectSandboxDir } from '../src/sandbox.ts'
 import {
   AgentWatchDaemon,
+  AgyWarmFrontdeskPool,
+  DEFAULT_FRONTDESK_AGY_MODEL,
+  DEFAULT_WORKER_AGY_MODEL,
+  STUDIO_DISPATCH_FILENAME,
+  STUDIO_NOTES_FILENAME,
+  STUDIO_STATUS_FILENAME,
+  buildAgyWarmFrontdeskCommand,
   buildRunnerCommand,
+  detectSafetyNetDispatch,
   parseRunnerJsonOutput,
+  parseStudioDispatchContent,
+  readStudioStatus,
   readWatchState,
   redactSecrets,
   type RunnerTurnRequest,
@@ -828,5 +838,843 @@ describe('agent-bridge autonomous watch daemon E2E', () => {
     expect(sweep.skippedTerminal).toContain(p2.id)
     expect(sweep.triggered).toEqual([p1.id])
     expect(triggeredProjects).toEqual([p1.id])
+  })
+})
+
+describe('agent-bridge Dual-Lane Frontdesk + Background Studio Worker & SSE architecture', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  it('parses dual-lane CLI defaults, lane-specific models, warm agy stream-json args, dispatch JSON, safety-net triggers, and legacy state migration', async () => {
+    const dualDefault = parseCliArgs(['watch'], {
+      AR_BRIDGE_URL: 'https://example.test',
+      AR_BRIDGE_TOKEN: 'ar_brg_dual_1',
+    })
+    expect(dualDefault.mode).toBe('watch')
+    if (dualDefault.mode === 'watch') {
+      expect(dualDefault.config.mode).toBe('dual')
+      expect(dualDefault.config.pollIntervalMs).toBe(3000)
+      expect(dualDefault.config.frontdeskModel).toBe(DEFAULT_FRONTDESK_AGY_MODEL)
+      expect(dualDefault.config.workerModel).toBe(DEFAULT_WORKER_AGY_MODEL)
+      expect(dualDefault.config.useServer).toBe(true)
+      expect(dualDefault.config.useSse).toBe(true)
+    }
+
+    const singleOverride = parseCliArgs(
+      [
+        'watch',
+        '--mode',
+        'single',
+        '--frontdesk-model',
+        'Gemini Hydrogen (Low)',
+        '--worker-model',
+        'Gemini Neon (XHigh)',
+        '--no-sse',
+        '--no-use-server',
+      ],
+      {
+        AR_BRIDGE_URL: 'https://example.test',
+        AR_BRIDGE_TOKEN: 'ar_brg_single_1',
+      },
+    )
+    expect(singleOverride.mode).toBe('watch')
+    if (singleOverride.mode === 'watch') {
+      expect(singleOverride.config.mode).toBe('single')
+      expect(singleOverride.config.frontdeskModel).toBe('Gemini Hydrogen (Low)')
+      expect(singleOverride.config.workerModel).toBe('Gemini Neon (XHigh)')
+      expect(singleOverride.config.useSse).toBe(false)
+      expect(singleOverride.config.useServer).toBe(false)
+    }
+
+    const reqBase: RunnerTurnRequest = {
+      project: {
+        id: 'prj_dual_cmd',
+        containerId: 'generic-workspace-v1',
+        subject: 'sub_1',
+        title: 'Dual Lane Cmd',
+        status: 'claimed',
+        currentStageId: null,
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: 'watch-agent-01',
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      sandboxDir: '/tmp/ar-work/prj_dual_cmd',
+      promptFile: '/tmp/ar-work/prj_dual_cmd/.ar-frontdesk-prompt.md',
+      promptText: 'Hi',
+      conversationId: 'conv_fd_42',
+      reason: 'customer_events',
+      lane: 'frontdesk',
+      newCustomerEvents: [],
+      lastEventSeq: 1,
+      signal: new AbortController().signal,
+    }
+
+    const cfg = makeBaseWatchConfig({
+      runner: 'agy',
+      frontdeskModel: 'Gemini Helium (Low)',
+      workerModel: 'Gemini Neon (High)',
+      effort: 'high',
+    })
+    const warmCmd = buildAgyWarmFrontdeskCommand(cfg, reqBase)
+    expect(warmCmd.args).toEqual([
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json',
+      '--conversation',
+      'conv_fd_42',
+      '--dangerously-skip-permissions',
+      '--disable-slash-commands',
+      '--model',
+      'Gemini Helium (Low)',
+      '--add-dir',
+      '/tmp/ar-work/prj_dual_cmd',
+    ])
+
+    const workerCmd = buildRunnerCommand(cfg, { ...reqBase, lane: 'worker', conversationId: 'conv_wk_9' })
+    expect(workerCmd.args).toContain('Gemini Neon (High)')
+    expect(workerCmd.args).toContain('--effort')
+    expect(workerCmd.args).toContain('high')
+    expect(workerCmd.env.AR_WATCH_LANE).toBe('worker')
+
+    // Studio dispatch parser normalizes unknown task types safely and rejects empty summaries
+    expect(parseStudioDispatchContent('{"taskType":"draft","summary":"Build v1.0"}')).toMatchObject({
+      taskType: 'draft',
+      summary: 'Build v1.0',
+      source: 'frontdesk',
+    })
+    expect(parseStudioDispatchContent('{"taskType":"weird","summary":"Custom task"}')?.taskType).toBe('custom')
+    expect(parseStudioDispatchContent('{"taskType":"draft","summary":"  "}')).toBeNull()
+
+    // Safety-net detector catches approval_gate approve & deliverable_bundle request_changes
+    const approveSafety = detectSafetyNetDispatch([
+      {
+        seq: 9,
+        id: 'evt_9',
+        projectId: 'prj_1',
+        actor: { role: 'customer', id: 'sub_1' },
+        createdAt: new Date().toISOString(),
+        payload: {
+          kind: 'card_response',
+          cardId: 'crd_gate_1',
+          cardType: 'approval_gate',
+          action: 'approve',
+          creditHoldId: 'hld_999',
+        },
+      },
+    ])
+    expect(approveSafety).not.toBeNull()
+    expect(approveSafety!.taskType).toBe('draft')
+    expect(approveSafety!.source).toBe('safety_net')
+    expect(approveSafety!.summary).toContain('hld_999')
+
+    const reviseSafety = detectSafetyNetDispatch([
+      {
+        seq: 12,
+        id: 'evt_12',
+        projectId: 'prj_1',
+        actor: { role: 'customer', id: 'sub_1' },
+        createdAt: new Date().toISOString(),
+        payload: {
+          kind: 'card_response',
+          cardId: 'crd_deliv_1',
+          cardType: 'deliverable_bundle',
+          action: 'request_changes',
+          comment: 'Tighten chapter 2',
+          creditHoldId: 'hld_rev_2',
+        },
+      },
+    ])
+    expect(reviseSafety).not.toBeNull()
+    expect(reviseSafety!.taskType).toBe('revise')
+    expect(reviseSafety!.summary).toContain('Tighten chapter 2')
+
+    // Legacy single-lane .ar-watch-state.json upgrades cleanly: heavy conversation moves to workerConversationId
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-legacy-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const legacyDir = getProjectSandboxDir(tmpRoot, 'prj_legacy_1')
+    await mkdir(legacyDir, { recursive: true })
+    await writeFile(
+      path.join(legacyDir, '.ar-watch-state.json'),
+      JSON.stringify({
+        version: 1,
+        projectId: 'prj_legacy_1',
+        runner: 'agy',
+        conversationId: 'conv_old_heavy_neon',
+        lastHandledSeq: 40,
+        initialized: true,
+        lastRunAt: new Date().toISOString(),
+        lastRunStatus: 'ok',
+        lastError: null,
+        turnCount: 4,
+      }),
+      'utf8',
+    )
+    const migrated = await readWatchState(tmpRoot, 'prj_legacy_1')
+    expect(migrated).not.toBeNull()
+    expect(migrated!.workerConversationId).toBe('conv_old_heavy_neon')
+    expect(migrated!.frontdeskConversationId).toBeNull()
+    expect(migrated!.lastHandledSeq).toBe(40)
+  })
+
+  it('non-blocking dual-lane concurrency: Frontdesk replies in <200ms while a 2s Background Studio Worker is running on the SAME project, and mid-flight .ar-studio-notes.md is seen by the Worker', async () => {
+    const secretToken = 'ar_brg_duallane_concurrency_secret'
+    const server = new InMemoryContainerServer({ bridgeToken: secretToken })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-duallane-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const workDir = path.join(tmpRoot, 'ar-work')
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_dual', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Concurrent Dual-Lane Project' }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    const bridgeClient = new AgentBridgeClient({
+      baseUrl,
+      token: secretToken,
+      agentId: 'dual-agent-1',
+    })
+
+    let resolveWorkerStarted!: () => void
+    const workerStarted = new Promise<void>(r => {
+      resolveWorkerStarted = r
+    })
+    let workerFinished = false
+    let workerSeenMidFlightNotes = ''
+    let frontdeskSawStudioRunning = false
+    let frontdeskReply2DurationMs = Number.POSITIVE_INFINITY
+    const turnLog: Array<{ lane: string; model?: string; convIn: string | null; reason: string }> = []
+
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'dual-agent-1',
+        workDir,
+        mode: 'dual',
+        frontdeskModel: 'Gemini Helium (Low)',
+        workerModel: 'Gemini Neon (High)',
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        turnLog.push({
+          lane: req.lane ?? 'single',
+          model: req.model,
+          convIn: req.conversationId,
+          reason: req.reason,
+        })
+
+        if (req.lane === 'frontdesk' && req.reason === 'new_project') {
+          // Turn 1 Frontdesk: replies fast & dispatches heavy analysis to Background Studio Worker
+          await bridgeClient.postEvent(req.project.id, {
+            payload: {
+              kind: 'text',
+              body: 'Received! Our studio team is starting deep analysis right now.',
+              format: 'markdown',
+              attachments: [],
+            },
+          })
+          await writeFile(
+            path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
+            JSON.stringify({
+              taskType: 'analyze',
+              summary: 'Run full document analysis and outline',
+              requestedAt: new Date().toISOString(),
+            }),
+            'utf8',
+          )
+          return { exitCode: 0, conversationId: 'conv_fd_projA', durationMs: 15 }
+        }
+
+        if (req.lane === 'worker') {
+          // Simulated slow 2-second heavy background studio work
+          resolveWorkerStarted()
+          await new Promise(r => setTimeout(r, 2000))
+          // Before finalizing deliverables, worker checks mid-flight notes appended by Frontdesk!
+          try {
+            workerSeenMidFlightNotes = await readFile(
+              path.join(req.sandboxDir, STUDIO_NOTES_FILENAME),
+              'utf8',
+            )
+          } catch {
+            workerSeenMidFlightNotes = ''
+          }
+          await bridgeClient.postEvent(req.project.id, {
+            payload: {
+              kind: 'text',
+              body: 'Studio analysis complete (incorporated mid-flight note).',
+              format: 'markdown',
+              attachments: [],
+            },
+          })
+          workerFinished = true
+          return { exitCode: 0, conversationId: 'conv_wk_projA', durationMs: 2000 }
+        }
+
+        // Frontdesk Turn 2 (arrives WHILE Worker is still in its 2s sleep!)
+        if (req.lane === 'frontdesk' && req.reason === 'customer_events') {
+          frontdeskSawStudioRunning = req.promptText.includes('Studio State: **RUNNING**')
+          await appendFile(
+            path.join(req.sandboxDir, STUDIO_NOTES_FILENAME),
+            '- Mid-flight customer note: please emphasize ISO 27001 compliance in Section 3.\n',
+            'utf8',
+          )
+          await bridgeClient.postEvent(req.project.id, {
+            payload: {
+              kind: 'text',
+              body: 'Studio team is actively analyzing now — I just relayed your ISO 27001 note!',
+              format: 'markdown',
+              attachments: [],
+            },
+          })
+          return { exitCode: 0, conversationId: req.conversationId ?? 'conv_fd_projA', durationMs: 12 }
+        }
+
+        return { exitCode: 0, conversationId: req.conversationId, durationMs: 10 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    // Step 1: Frontdesk handles new_project and dispatches slow 2s Background Studio Worker
+    const sweep1 = await daemon.pollOnce({ waitForRuns: 'frontdesk' })
+    expect(sweep1.triggered).toEqual([project.id])
+    await workerStarted
+    expect(daemon.getWorkerActiveRuns()).toEqual([project.id])
+    expect(workerFinished).toBe(false)
+
+    // Verify `.ar-studio-status.json` reflects live running state while Worker is busy
+    const sandboxDir = getProjectSandboxDir(workDir, project.id)
+    const liveStatus = await readStudioStatus(sandboxDir)
+    expect(liveStatus.state).toBe('running')
+    expect(liveStatus.currentTaskType).toBe('analyze')
+
+    // Step 2: While Worker is STILL in its 2s sleep, customer sends a mid-flight chat message!
+    const midFlightMsg = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_dual', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: 'Quick check — please also emphasize ISO 27001!' }),
+    })
+    expect(midFlightMsg.status).toBe(201)
+
+    const tFrontdeskStart = Date.now()
+    const sweep2 = await daemon.pollOnce({ waitForRuns: 'frontdesk' })
+    frontdeskReply2DurationMs = Date.now() - tFrontdeskStart
+
+    // PROOF OF NON-BLOCKING CONCURRENCY:
+    // Frontdesk responded in < 200ms while the 2s Background Studio Worker was STILL actively running!
+    expect(sweep2.triggered).toEqual([project.id])
+    expect(frontdeskReply2DurationMs).toBeLessThan(200)
+    expect(workerFinished).toBe(false)
+    expect(daemon.getWorkerActiveRuns()).toEqual([project.id])
+    expect(frontdeskSawStudioRunning).toBe(true)
+
+    // Step 3: Wait for the slow Background Studio Worker to complete and verify mid-flight notes + clean state separation
+    await daemon.waitForIdle()
+    expect(workerFinished).toBe(true)
+    expect(workerSeenMidFlightNotes).toContain('ISO 27001 compliance')
+
+    const finalStatus = await readStudioStatus(sandboxDir)
+    expect(finalStatus.state).toBe('idle')
+    expect(finalStatus.lastStatus).toBe('ok')
+    expect(finalStatus.lastCompletedSummary).toContain('analyze')
+    expect(finalStatus.workerTurnCount).toBe(1)
+
+    const finalState = await readWatchState(workDir, project.id)
+    expect(finalState).not.toBeNull()
+    expect(finalState!.frontdeskConversationId).toBe('conv_fd_projA')
+    expect(finalState!.workerConversationId).toBe('conv_wk_projA')
+    expect(finalState!.turnCount).toBe(2)
+    expect(finalState!.workerTurnCount).toBe(1)
+
+    // Verify lane models were routed accurately
+    expect(turnLog.filter(t => t.lane === 'frontdesk').every(t => t.model === 'Gemini Helium (Low)')).toBe(true)
+    expect(turnLog.filter(t => t.lane === 'worker').every(t => t.model === 'Gemini Neon (High)')).toBe(true)
+
+    // Step 4: Simulated daemon restart verifies both frontdeskConversationId and workerConversationId persist separately!
+    await daemon.stop()
+    const resumedCalls: Array<{ lane: string; convIn: string | null; prompt: string }> = []
+    const daemon2 = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'dual-agent-1',
+        workDir,
+        mode: 'dual',
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        resumedCalls.push({ lane: req.lane ?? 'single', convIn: req.conversationId, prompt: req.promptText })
+        if (req.lane === 'frontdesk') {
+          await writeFile(
+            path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
+            JSON.stringify({
+              taskType: 'draft',
+              summary: 'Produce v1.0 draft after restart',
+              requestedAt: new Date().toISOString(),
+            }),
+            'utf8',
+          )
+        }
+        return { exitCode: 0, conversationId: req.conversationId, durationMs: 10 }
+      },
+    })
+    cleanups.push(() => daemon2.stop())
+
+    // Idle sweep after restart -> 0 duplicates
+    const idleAfterRestart = await daemon2.pollOnce({ waitForRuns: true })
+    expect(idleAfterRestart.triggered).toEqual([])
+    expect(resumedCalls).toHaveLength(0)
+
+    // Customer sends message after restart -> Frontdesk resumes conv_fd_projA, Worker resumes conv_wk_projA!
+    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_dual', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: 'Looks great, please draft v1.0!' }),
+    })
+    await daemon2.pollOnce({ waitForRuns: true })
+
+    expect(resumedCalls).toHaveLength(2)
+    expect(resumedCalls[0]).toMatchObject({ lane: 'frontdesk', convIn: 'conv_fd_projA' })
+    expect(resumedCalls[1]).toMatchObject({ lane: 'worker', convIn: 'conv_wk_projA' })
+    // Mid-flight note appended during Worker 1 was preserved for Worker 2 too!
+    expect(resumedCalls[1]!.prompt).toContain('ISO 27001 compliance')
+  })
+
+  it('triggers Frontdesk immediately over real-time SSE (< 500ms) without waiting for a 60s discovery poll interval', async () => {
+    const secretToken = 'ar_brg_sse_realtime_secret'
+    const server = new InMemoryContainerServer({ bridgeToken: secretToken })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-sse-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const workDir = path.join(tmpRoot, 'ar-work')
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_sse', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Realtime SSE Wakeup Project' }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    const bridgeClient = new AgentBridgeClient({
+      baseUrl,
+      token: secretToken,
+      agentId: 'sse-agent-1',
+    })
+    await bridgeClient.claimProject(project.id, 300)
+    await bridgeClient.postEvent(project.id, {
+      payload: { kind: 'text', body: 'Initial greeting', format: 'plain', attachments: [] },
+    })
+
+    let resolveSseTurn!: (atMs: number) => void
+    const sseTurnDone = new Promise<number>(r => {
+      resolveSseTurn = r
+    })
+    const seenBodies: string[] = []
+
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'sse-agent-1',
+        workDir,
+        mode: 'dual',
+        // Huge 60-second poll interval proves wakeup comes strictly from real-time SSE!
+        pollIntervalMs: 60_000,
+        useSse: true,
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        seenBodies.push(req.promptText)
+        resolveSseTurn(Date.now())
+        return { exitCode: 0, conversationId: 'conv_sse_fd', durationMs: 8 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    const startPromise = daemon.start()
+
+    // Wait for initial discovery sweep to open SSE subscription on the project
+    const waitDeadline = Date.now() + 3_000
+    while (!daemon.getActiveSseProjects().includes(project.id) && Date.now() < waitDeadline) {
+      await new Promise(r => setTimeout(r, 15))
+    }
+    expect(daemon.getActiveSseProjects()).toContain(project.id)
+    // Give server a brief tick to finish registering SSE subscriber socket
+    await new Promise(r => setTimeout(r, 40))
+
+    // Post brand-new customer message and measure real SSE detection + Frontdesk trigger latency
+    const sentAt = Date.now()
+    const msgRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_sse', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: 'Instant SSE ping!' }),
+    })
+    expect(msgRes.status).toBe(201)
+
+    const handledAt = await sseTurnDone
+    const latencyMs = handledAt - sentAt
+    expect(latencyMs).toBeLessThan(500)
+    expect(seenBodies[0]).toContain('Instant SSE ping!')
+
+    await daemon.stop()
+    await startPromise
+    expect(daemon.getActiveSseProjects()).toEqual([])
+  })
+
+  it('safety-net auto-dispatches Background Studio Worker on approval_gate approve & deliverable_bundle request_changes even if Frontdesk omits .ar-studio-dispatch.json, and supports single-lane mode', async () => {
+    const secretToken = 'ar_brg_safety_net_secret'
+    const server = new InMemoryContainerServer({ bridgeToken: secretToken })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-safety-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const workDir = path.join(tmpRoot, 'ar-work')
+
+    // Fund customer and create project with an open approval_gate card
+    await fetch(`${baseUrl}/api/container/v1/credits/topup`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_safe', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ amountCredits: 20_000, reason: 'topup', idempotencyKey: 'safe_topup_1' }),
+    })
+    const projRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_safe', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Safety Net Project' }),
+    })
+    const { project } = (await projRes.json()) as { project: { id: string } }
+
+    const bridgeClient = new AgentBridgeClient({
+      baseUrl,
+      token: secretToken,
+      agentId: 'safety-agent-1',
+    })
+    await bridgeClient.claimProject(project.id, 300)
+    await bridgeClient.postEvent(project.id, {
+      payload: {
+        kind: 'card',
+        cardId: 'crd_gate_safe',
+        card: {
+          type: 'approval_gate',
+          title: 'Approve Draft',
+          summary: 'Hold 5,000 credits',
+          scopeItems: [{ label: 'Full deliverable' }],
+          quote: { credits: 5_000 },
+          requireCreditHold: true,
+        },
+      },
+    })
+
+    const calls: Array<{ lane: string; taskType?: string; source?: string }> = []
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'safety-agent-1',
+        workDir,
+        mode: 'dual',
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        calls.push({
+          lane: req.lane ?? 'single',
+          taskType: req.dispatch?.taskType,
+          source: req.dispatch?.source,
+        })
+        // Deliberately do NOT write .ar-studio-dispatch.json in Frontdesk -> safety net must catch it!
+        return { exitCode: 0, conversationId: `conv_${req.lane}`, durationMs: 5 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    // Seed idle at seq 1
+    await daemon.pollOnce({ waitForRuns: true })
+    expect(calls).toHaveLength(0)
+
+    // Customer approves approval_gate -> Frontdesk omits dispatch -> Safety Net auto-dispatches draft Worker!
+    const approveRes = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/cards/crd_gate_safe/respond`,
+      {
+        method: 'POST',
+        headers: { 'X-Subject': 'sub_safe', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'approve', comment: 'Go ahead!' }),
+      },
+    )
+    expect(approveRes.status).toBe(200)
+
+    await daemon.pollOnce({ waitForRuns: true })
+    expect(calls).toEqual([
+      { lane: 'frontdesk', taskType: undefined, source: undefined },
+      { lane: 'worker', taskType: 'draft', source: 'safety_net' },
+    ])
+
+    // Also verify single-lane mode (`mode: 'single'`) stays single-lane and never triggers worker turns
+    const singleWorkDir = path.join(tmpRoot, 'ar-work-single')
+    const singleLanes: string[] = []
+    const singleDaemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'safety-agent-1',
+        workDir: singleWorkDir,
+        mode: 'single',
+        smartStartupSeed: false,
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        singleLanes.push(req.lane ?? 'none')
+        return { exitCode: 0, conversationId: 'conv_single_1', durationMs: 5 }
+      },
+    })
+    cleanups.push(() => singleDaemon.stop())
+
+    await singleDaemon.pollOnce({ waitForRuns: true })
+    expect(singleLanes).toEqual(['single'])
+  })
+
+  it('reuses a warm persistent agy stream-json Frontdesk process across consecutive turns (same OS PID & conversation_id)', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-warm-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    const sandboxDir = path.join(tmpRoot, 'prj_warm_1')
+    await mkdir(sandboxDir, { recursive: true })
+
+    // Create a cross-platform mock `agy` executable speaking exact stream-json NDJSON protocol
+    const mockScriptPath = path.join(tmpRoot, 'mock-agy-stream.mjs')
+    const mockCode = `
+import readline from 'node:readline';
+
+const args = process.argv.slice(2);
+const convIdx = args.indexOf('--conversation');
+const convId = (convIdx >= 0 && args[convIdx + 1]) ? args[convIdx + 1] : ('conv_warm_' + process.pid);
+let turns = 0;
+
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: convId }) + '\\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.event !== 'user' || !msg.message?.content) return;
+  turns += 1;
+  process.stdout.write(JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: convId,
+      status: 'SUCCESS',
+      response: 'PID=' + process.pid + ' TURN=' + turns + ' TEXT=' + msg.message.content.slice(0, 30),
+      num_turns: turns,
+      duration_seconds: 0.01,
+    },
+  }) + '\\n');
+});
+`
+    await writeFile(mockScriptPath, mockCode, 'utf8')
+
+    let mockBinPath: string
+    if (process.platform === 'win32') {
+      mockBinPath = path.join(tmpRoot, 'mock-agy.cmd')
+      await writeFile(mockBinPath, `@echo off\r\n"${process.execPath}" "${mockScriptPath}" %*\r\n`, 'utf8')
+    } else {
+      mockBinPath = path.join(tmpRoot, 'mock-agy.sh')
+      await writeFile(mockBinPath, `#!/bin/sh\nexec "${process.execPath}" "${mockScriptPath}" "$@"\n`, {
+        encoding: 'utf8',
+        mode: 0o755,
+      })
+    }
+
+    const pool = new AgyWarmFrontdeskPool({
+      config: makeBaseWatchConfig({
+        runner: 'agy',
+        agyBin: mockBinPath,
+        frontdeskModel: 'Gemini Helium (Low)',
+        workDir: tmpRoot,
+      }),
+      idleTtlMs: 60_000,
+    })
+    cleanups.push(() => pool.closeAllAndWait())
+
+    const baseReq: RunnerTurnRequest = {
+      project: {
+        id: 'prj_warm_1',
+        containerId: 'generic-workspace-v1',
+        subject: 'sub_w',
+        title: 'Warm Pool Test',
+        status: 'claimed',
+        currentStageId: null,
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: 'watch-agent-01',
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      sandboxDir,
+      promptFile: path.join(sandboxDir, '.ar-frontdesk-prompt.md'),
+      promptText: 'Customer turn 1',
+      conversationId: null,
+      reason: 'customer_events',
+      lane: 'frontdesk',
+      newCustomerEvents: [],
+      lastEventSeq: 1,
+      signal: new AbortController().signal,
+    }
+
+    const r1 = await pool.runTurn(baseReq)
+    expect(r1.exitCode).toBe(0)
+    expect(r1.conversationId).toMatch(/^conv_warm_\d+$/)
+    expect(r1.responseText).toContain('TURN=1')
+    expect(pool.getWarmProjectIds()).toEqual(['prj_warm_1'])
+
+    // Turn 2 reuses the EXACT same warm child process (same PID, TURN=2, 0 cold server boot!)
+    const r2 = await pool.runTurn({
+      ...baseReq,
+      promptText: 'Customer turn 2',
+      conversationId: r1.conversationId,
+    })
+    expect(r2.exitCode).toBe(0)
+    expect(r2.conversationId).toBe(r1.conversationId)
+    expect(r2.responseText).toContain('TURN=2')
+    const pid1 = r1.responseText?.match(/PID=(\d+)/)?.[1]
+    const pid2 = r2.responseText?.match(/PID=(\d+)/)?.[1]
+    expect(pid1).toBeTruthy()
+    expect(pid2).toBe(pid1)
+
+    // After closing, Turn 3 cleanly respawns passing `--conversation <id>` and preserves conversationId!
+    pool.closeProject('prj_warm_1')
+    expect(pool.getWarmProjectIds()).toEqual([])
+    const r3 = await pool.runTurn({
+      ...baseReq,
+      promptText: 'Customer turn 3 after respawn',
+      conversationId: r1.conversationId,
+    })
+    expect(r3.exitCode).toBe(0)
+    expect(r3.conversationId).toBe(r1.conversationId)
+    expect(r3.responseText).toContain('TURN=1')
+  })
+
+  it('cleanly queues a second .ar-studio-dispatch.json written while Worker 1 is still active and runs Worker 2 immediately upon completion', async () => {
+    const secretToken = 'ar_brg_queue_dispatch_secret'
+    const server = new InMemoryContainerServer({ bridgeToken: secretToken })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-queue-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const workDir = path.join(tmpRoot, 'ar-work')
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_q', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Queued Studio Dispatch Project' }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    let releaseWorker1!: () => void
+    let resolveWorker1Started!: () => void
+    const worker1Started = new Promise<void>(r => {
+      resolveWorker1Started = r
+    })
+    const worker1Gate = new Promise<void>(r => {
+      releaseWorker1 = r
+    })
+
+    const workerTasks: string[] = []
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'queue-agent-1',
+        workDir,
+        mode: 'dual',
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        if (req.lane === 'frontdesk' && req.reason === 'new_project') {
+          await writeFile(
+            path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
+            JSON.stringify({
+              taskType: 'analyze',
+              summary: 'Job 1: initial analysis',
+              requestedAt: new Date().toISOString(),
+            }),
+            'utf8',
+          )
+          return { exitCode: 0, conversationId: 'conv_fd_q', durationMs: 5 }
+        }
+        if (req.lane === 'frontdesk' && req.reason === 'customer_events') {
+          await writeFile(
+            path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
+            JSON.stringify({
+              taskType: 'propose_vault',
+              summary: 'Job 2: queued vault proposal',
+              requestedAt: new Date().toISOString(),
+            }),
+            'utf8',
+          )
+          return { exitCode: 0, conversationId: req.conversationId ?? 'conv_fd_q', durationMs: 5 }
+        }
+        if (req.lane === 'worker') {
+          workerTasks.push(`${req.dispatch?.taskType}:${req.dispatch?.summary}`)
+          if (workerTasks.length === 1) {
+            resolveWorker1Started()
+            await worker1Gate
+          }
+          return { exitCode: 0, conversationId: req.conversationId ?? 'conv_wk_q', durationMs: 10 }
+        }
+        return { exitCode: 0, conversationId: req.conversationId, durationMs: 5 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    await daemon.pollOnce({ waitForRuns: 'frontdesk' })
+    await worker1Started
+    expect(daemon.getWorkerActiveRuns()).toEqual([project.id])
+
+    // Customer sends message while Worker 1 is running -> Frontdesk writes Job 2 dispatch
+    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_q', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: 'Also extract our company certificates into Vault after analysis!' }),
+    })
+    await daemon.pollOnce({ waitForRuns: 'frontdesk' })
+
+    // Still only 1 active worker (no overlap!), and studio status marks queuedDispatch=true
+    const sandboxDir = getProjectSandboxDir(workDir, project.id)
+    expect(workerTasks).toHaveLength(1)
+    expect((await readStudioStatus(sandboxDir)).queuedDispatch).toBe(true)
+
+    // Release Worker 1 -> Job 2 automatically drains immediately!
+    releaseWorker1()
+    await daemon.waitForIdle()
+
+    expect(workerTasks).toEqual([
+      'analyze:Job 1: initial analysis',
+      'propose_vault:Job 2: queued vault proposal',
+    ])
+    const finalStatus = await readStudioStatus(sandboxDir)
+    expect(finalStatus.state).toBe('idle')
+    expect(finalStatus.queuedDispatch).toBe(false)
+    expect(finalStatus.workerTurnCount).toBe(2)
+    expect(finalStatus.lastCompletedSummary).toContain('propose_vault')
   })
 })
