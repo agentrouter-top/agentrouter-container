@@ -178,6 +178,28 @@ export function hasDeliverableFiles(files = state.activeFiles) {
   return Array.isArray(files) && files.some((f) => f && f.area === 'deliverables')
 }
 
+export function isStarterTemplateDeliverable(file, project = null) {
+  if (!file) return false
+  const ver = String(file.version || '').trim().toLowerCase()
+  if (ver === 'v0.1' || ver === '0.1') return true
+  if (project?.intakeData?.starterTemplateFileId && file.id === project.intakeData.starterTemplateFileId) {
+    return true
+  }
+  const relPath = String(file.path || '').toLowerCase()
+  const fname = String(file.filename || '').toLowerCase()
+  if (relPath.startsWith('v0.1/') || /_范本(?:\.[^.]+)?$/.test(fname)) {
+    return true
+  }
+  return false
+}
+
+export function hasPostStarterDeliverables(files = state.activeFiles, project = state.activeProject) {
+  return (
+    Array.isArray(files) &&
+    files.some((f) => f && f.area === 'deliverables' && !isStarterTemplateDeliverable(f, project))
+  )
+}
+
 export function deriveStageDisplayLabel(definition, project, files = state.activeFiles) {
   if (!project) return '需求沟通'
   if (project.purgedAt) return '已清理'
@@ -196,8 +218,15 @@ export function deriveStageDisplayLabel(definition, project, files = state.activ
       return activeStage?.label || '协同制作中'
     }
     const targetFiles = project.id && project.id === state.activeProjectId ? files : []
-    if (hasDeliverableFiles(targetFiles)) {
+    if (hasPostStarterDeliverables(targetFiles, project)) {
       return '成稿待验收'
+    }
+    if (
+      hasDeliverableFiles(targetFiles) ||
+      project.intakeData?.entry === 'template_first' ||
+      project.intakeData?.starterTemplateFileId
+    ) {
+      return project.workflowMode === 'consult' ? '需求沟通' : '待完善'
     }
   }
 

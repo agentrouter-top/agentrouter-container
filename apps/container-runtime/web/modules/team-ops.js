@@ -4,7 +4,7 @@
 //   - L2 Bounded Expandable Teamwork Trace (`#live-ops-feed`)
 // 100% domain-agnostic: reads specialist definitions exclusively from `definition?.agentProfile?.specialists`.
 
-import { formatTime } from './state.js'
+import { formatTime, state } from './state.js'
 
 export const COORDINATOR_STAGES = [
   { id: 'received', label: '正在接收需求' },
@@ -39,6 +39,68 @@ export const CHALLENGE_OUTCOME_LABELS = {
   resolved: '问题已闭环',
 }
 
+const DELIVERABLE_ENUM_LABELS = {
+  primary_deliverable: '主交付文件',
+  qa_report: '质量核验报告',
+  supporting_artifact: '配套附件',
+  reference_template: '参考模板',
+}
+
+// Domain-agnostic fallback labels for generic role IDs when `definition` is unavailable.
+const GENERIC_ROLE_FALLBACKS = {
+  delivery_lead: '交付负责人',
+  tech_writer: '主笔专员',
+  bid_analyst: '需求分析专员',
+  compliance_qa: '质量核验专员',
+}
+
+function buildRoleLabelMap(options = {}) {
+  const map = new Map(Object.entries(GENERIC_ROLE_FALLBACKS))
+  const def = options.definition || state.definition
+  const configured = Array.isArray(def?.agentProfile?.specialists)
+    ? def.agentProfile.specialists
+    : []
+  for (const spec of configured) {
+    if (spec?.id && spec?.label) {
+      map.set(spec.id, spec.label)
+    }
+  }
+  if (options.roleMap instanceof Map) {
+    for (const [k, v] of options.roleMap.entries()) {
+      if (k && v) map.set(k, v)
+    }
+  } else if (options.roleMap && typeof options.roleMap === 'object') {
+    for (const [k, v] of Object.entries(options.roleMap)) {
+      if (k && v) map.set(k, v)
+    }
+  }
+  return map
+}
+
+function extractCleanPathBasename(rawPath, stripMdExt = true) {
+  const trimmed = String(rawPath || '').replace(/[，。、；：！？,.;:!?"']+$/g, '')
+  let decoded = trimmed
+  try {
+    decoded = decodeURIComponent(trimmed)
+  } catch {
+    decoded = trimmed
+  }
+  const parts = decoded.split(/[/\\]+/).filter(Boolean)
+  const last = parts[parts.length - 1] || ''
+  if (
+    !last ||
+    last === '.' ||
+    last === '..' ||
+    /^(?:working|specialists|inputs|deliverables|AgentTeam|AgentTeam-Worktrees|tmp|var|app|projects)$/i.test(
+      last,
+    ) ||
+    /^(?:fil|ann|prj)_[a-zA-Z0-9_-]+$/i.test(last)
+  ) {
+    return '相关文稿'
+  }
+  return stripMdExt ? last.replace(/\.(?:md|markdown)$/i, '') : last
+}
+
 export function sanitizeCustomerText(raw, options = {}) {
   if (raw === null || raw === undefined) return ''
   let text = String(raw)
@@ -46,6 +108,7 @@ export function sanitizeCustomerText(raw, options = {}) {
 
   const fileMap = options.fileMap instanceof Map ? options.fileMap : null
   const stripMdExt = options.stripMdExt !== false
+  const roleMap = buildRoleLabelMap(options)
 
   // Strip internal Safety-net prompt leaks
   text = text.replace(
@@ -54,22 +117,31 @@ export function sanitizeCustomerText(raw, options = {}) {
   )
 
   // Strip internal Wave / MCP dispatch log boilerplate
-  text = text.replace(/Wave\s+[a-zA-Z0-9_-]+\s+specialists\s+completed\.?\s*/gi, '')
-  text = text.replace(/Merge outputs from\s+working\/specialists\/[^\n.;。；]*[.;。；]?\s*/gi, '')
-  text = text.replace(/publish via\s+container_[a-z_]+[^\n.;。；]*[.;。；]?\s*/gi, '')
-  text = text.replace(/\bWave\s+[a-zA-Z0-9_-]+\b/gi, '')
+  text = text.replace(/Wave\s+[a-zA-Z0-9_-]+\s+specialists\s+completed\.?[ \t]*/gi, '')
+  text = text.replace(/Merge outputs from[ \t]+working\/specialists\/[^\n.;。；]*[.;。；]?[ \t]*/gi, '')
+  text = text.replace(/publish via[ \t]+container_[a-z_]+[^\n.;。；]*[.;。；]?[ \t]*/gi, '')
+  text = text.replace(/\bWave[ \t]+[a-zA-Z0-9_-]+\b/gi, '')
 
-  // Strip internal sandbox/workspace subpaths
+  // Replace file:/// URLs and local AgentTeam host paths with clean basename (without .md) or generic label
+  text = text.replace(/file:\/\/\/[^\s)\]>，。；！？"']+/gi, (m) =>
+    extractCleanPathBasename(m, stripMdExt),
+  )
+  text = text.replace(/[A-Za-z]:[/\\]AgentTeam[^\s)\]>，。；！？"']*/gi, (m) =>
+    extractCleanPathBasename(m, stripMdExt),
+  )
+
+  // Strip internal sandbox/workspace subpaths & versioned path prefixes (preserving standalone v1.0!)
   text = text.replace(/working\/specialists\/[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*/gi, '')
-  text = text.replace(/(?:^|[\s(（"'“])(?:working|deliverables|inputs)\/(?:v\d+(?:\.\d+)*\/)?/gi, (m) => {
-    const first = m[0]
-    return /[\s(（"'“]/.test(first) ? first : ''
-  })
+  text = text.replace(
+    /(?:^|(?<=[\s(（"'“《]))(?:working|deliverables|inputs)\/(?:v\d+(?:\.\d+)*\/)?(?=[^\s])/gi,
+    '',
+  )
+  text = text.replace(/(?:^|(?<=[\s(（"'“《]))v\d+(?:\.\d+)*\/(?=[^\s/])/gi, '')
 
   // Strip MCP tool names
   text = text.replace(/\bcontainer_[a-z_]+\b/gi, '')
 
-  // Replace raw internal file IDs (`fil_...`) with friendly name or generic label
+  // Replace raw internal file IDs (`fil_...`) and strip internal annotation IDs (`ann_...`)
   text = text.replace(/\bfil_[a-zA-Z0-9-]+\b/g, (id) => {
     const mapped = fileMap?.get(id)
     if (mapped) {
@@ -77,9 +149,25 @@ export function sanitizeCustomerText(raw, options = {}) {
     }
     return '当前文档'
   })
+  text = text.replace(/[ \t]*\bann_[a-zA-Z0-9_-]+\b/g, '')
 
-  // Strip raw parenthesized or backticked snake_case role/tool slugs: (`tech_writer`), `bid_analyst`
-  text = text.replace(/\s*[（(]\s*`[a-z][a-z0-9_]*`\s*[）)]/g, '')
+  // Strip parenthesized backticked role/tool slugs first (e.g. `协作专员 (`tech_writer`)`)
+  text = text.replace(/[ \t]*[（(][ \t]*`[a-z][a-z0-9_]*`[ \t]*[）)]/g, '')
+
+  // Map known deliverable enums (optionally backticked)
+  for (const [enumKey, label] of Object.entries(DELIVERABLE_ENUM_LABELS)) {
+    const re = new RegExp(`\`?\\b${enumKey}\\b\`?`, 'g')
+    text = text.replace(re, label)
+  }
+
+  // Map known role slugs (optionally backticked) via dynamic definition / fallback
+  for (const [roleId, label] of roleMap.entries()) {
+    const escaped = roleId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const re = new RegExp(`\`?\\b${escaped}\\b\`?`, 'g')
+    text = text.replace(re, label)
+  }
+
+  // Strip any remaining standalone backticked snake_case slugs
   text = text.replace(/`[a-z][a-z0-9_]*`/g, '')
 
   // Strip raw .md / .markdown extensions in prose titles/filenames when requested
@@ -87,12 +175,22 @@ export function sanitizeCustomerText(raw, options = {}) {
     text = text.replace(/([\u4e00-\u9fffA-Za-z0-9_-]+)\.(?:md|markdown)(?![\w.])/gi, '$1')
   }
 
-  // Clean up dangling artifacts left after stripping
-  text = text.replace(/[（(]\s*[)）]/g, '')
-  text = text.replace(/\s{2,}/g, ' ')
-  text = text.replace(/\s+([，。、；：！？,.;:!?])/g, '$1')
-  text = text.replace(/[:：]\s*$/g, '')
-  text = text.trim()
+  // Clean up empty parentheses and normalize horizontal whitespace ONLY (never collapse newlines!)
+  text = text.replace(/[（(][ \t]*[)）]/g, '')
+  text = text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => {
+      const m = line.match(/^([ \t]*)(.*)$/)
+      const indent = m ? m[1] : ''
+      let body = m ? m[2] : line
+      body = body.replace(/[ \t]{2,}/g, ' ')
+      body = body.replace(/[ \t]+([，。、；：！？,.;:!?])/g, '$1')
+      body = body.replace(/[ \t]+$/g, '')
+      return `${indent}${body}`
+    })
+    .join('\n')
+  text = text.replace(/\n{3,}/g, '\n\n').trim()
 
   return text
 }
@@ -243,8 +341,11 @@ export function deriveTeamState({
         canChallenge: false,
       }
       const nextState = p.status || 'working'
-      const cleanSummary = sanitizeCustomerText(p.summary || entry.summary || '')
-      const cleanSection = sanitizeCustomerText(p.targetSection || p.targetScope || entry.targetSection || '')
+      const cleanSummary = sanitizeCustomerText(p.summary || entry.summary || '', { definition })
+      const cleanSection = sanitizeCustomerText(
+        p.targetSection || p.targetScope || entry.targetSection || '',
+        { definition },
+      )
       runtimeByRole.set(p.agentRole, {
         ...entry,
         label: p.agentLabel || entry.label,
@@ -276,8 +377,8 @@ export function deriveTeamState({
     } else if (p.kind === 'agent_handoff') {
       const fromSpec = directory.get(p.fromRole)
       const toSpec = directory.get(p.toRole)
-      const cleanSection = sanitizeCustomerText(p.targetSection || '')
-      const cleanReason = sanitizeCustomerText(p.reason || '')
+      const cleanSection = sanitizeCustomerText(p.targetSection || '', { definition })
+      const cleanReason = sanitizeCustomerText(p.reason || '', { definition })
       opsFeed.push({
         id: evt.id || `seq_${evt.seq}`,
         seq: evt.seq,
@@ -295,9 +396,9 @@ export function deriveTeamState({
       const challengerSpec = directory.get(p.challengerRole)
       const targetSpec = directory.get(p.targetRole)
       const targetEntry = runtimeByRole.get(p.targetRole)
-      const cleanIssue = sanitizeCustomerText(p.issueSummary || '')
-      const cleanRewrite = sanitizeCustomerText(p.rewriteInstruction || '')
-      const cleanSection = sanitizeCustomerText(p.targetSection || '')
+      const cleanIssue = sanitizeCustomerText(p.issueSummary || '', { definition })
+      const cleanRewrite = sanitizeCustomerText(p.rewriteInstruction || '', { definition })
+      const cleanSection = sanitizeCustomerText(p.targetSection || '', { definition })
       if (targetEntry) {
         const nextState =
           p.outcome === 'rejected' || p.outcome === 'rewrite_requested'
@@ -335,9 +436,9 @@ export function deriveTeamState({
       })
     } else if (p.kind === 'canvas_activity') {
       const spec = directory.get(p.agentRole)
-      const cleanFilename = sanitizeCustomerText(p.filename || '')
-      const cleanSection = sanitizeCustomerText(p.sectionTitle || '')
-      const cleanSummary = sanitizeCustomerText(p.summary || '')
+      const cleanFilename = sanitizeCustomerText(p.filename || '', { definition })
+      const cleanSection = sanitizeCustomerText(p.sectionTitle || '', { definition })
+      const cleanSummary = sanitizeCustomerText(p.summary || '', { definition })
       const item = {
         agentRole: p.agentRole,
         agentLabel: p.agentLabel || spec?.label || p.agentRole,
@@ -409,8 +510,10 @@ export function deriveTeamState({
       }
       const nextState = s.state || base.state || 'idle'
       const nextTone = resolveCalmTone(base.baseTone, nextState, base.canChallenge)
-      const cleanSection = sanitizeCustomerText(s.targetSection ?? base.targetSection ?? '')
-      const cleanSummary = sanitizeCustomerText(s.summary ?? base.summary ?? '')
+      const cleanSection = sanitizeCustomerText(s.targetSection ?? base.targetSection ?? '', {
+        definition,
+      })
+      const cleanSummary = sanitizeCustomerText(s.summary ?? base.summary ?? '', { definition })
       runtimeByRole.set(s.role, {
         ...base,
         label: s.label || base.label,
@@ -607,11 +710,11 @@ function buildActiveSummaryText(specialists = [], studioStatus = null, opsFeed =
 
   let detail = ''
   if (lead) {
-    const actionText = lead.targetSection
-      ? `${lead.label}${lead.state === 'reviewing' ? '复核' : '修订'}${lead.targetSection}`
-      : lead.summary
-        ? `${lead.label}${lead.summary}`
-        : `${lead.label}${SPECIALIST_STATE_LABELS[lead.state] || '处理中'}`
+    const cleanSection = sanitizeCustomerText(lead.targetSection || '')
+    const actionVerb = lead.state === 'reviewing' ? '复核' : '修订'
+    const actionText = cleanSection
+      ? `${lead.label}${actionVerb}${cleanSection}`
+      : `${lead.label}${SPECIALIST_STATE_LABELS[lead.state] || '处理中'}`
     detail = sanitizeCustomerText(actionText)
   } else if (studioStatus?.summary) {
     detail = sanitizeCustomerText(studioStatus.summary)
@@ -621,10 +724,40 @@ function buildActiveSummaryText(specialists = [], studioStatus = null, opsFeed =
   if (detail) parts.push(detail)
   if (challengeCount > 0) parts.push(`复核 ${challengeCount} 次`)
 
+  let text = parts.join(' · ')
+  if (text.length > 34) {
+    text = `${text.slice(0, 33).trimEnd()}…`
+  }
+
   return {
     lead,
-    text: parts.join(' · '),
+    text,
   }
+}
+
+function formatCompletedDuration(opsFeed = [], studioStatus = null, specialists = []) {
+  const times = []
+  for (const item of opsFeed || []) {
+    const ms = Date.parse(item?.createdAt)
+    if (Number.isFinite(ms)) times.push(ms)
+  }
+  const waveStart = Date.parse(studioStatus?.activeWave?.startedAt)
+  if (Number.isFinite(waveStart)) times.push(waveStart)
+  const waveEnd = Date.parse(studioStatus?.activeWave?.completedAt)
+  if (Number.isFinite(waveEnd)) times.push(waveEnd)
+  if (times.length < 2) {
+    for (const sp of specialists || []) {
+      const ms = Date.parse(sp?.updatedAt)
+      if (Number.isFinite(ms)) times.push(ms)
+    }
+  }
+  if (times.length < 2) return ''
+  const minMs = Math.min(...times)
+  const maxMs = Math.max(...times)
+  if (!Number.isFinite(minMs) || !Number.isFinite(maxMs) || maxMs <= minMs) return ''
+  const diffSec = Math.floor((maxMs - minMs) / 1000)
+  if (diffSec < 60) return `用时 ${Math.max(1, diffSec)} 秒`
+  return `用时 ${Math.max(1, Math.round(diffSec / 60))} 分`
 }
 
 export function renderLiveTeamBar(
@@ -699,7 +832,8 @@ export function renderLiveTeamBar(
 
     const summaryNode = document.createElement('span')
     summaryNode.className = 'l2-summary-text'
-    summaryNode.textContent = '已完成协同处理'
+    const durationText = formatCompletedDuration(opsFeed, studioStatus, specialists)
+    summaryNode.textContent = durationText ? `已完成协同处理 · ${durationText}` : '已完成协同处理'
     main.append(icon, summaryNode)
   } else {
     barEl.classList.add('is-reconnecting')

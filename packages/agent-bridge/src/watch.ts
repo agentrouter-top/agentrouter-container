@@ -10,6 +10,7 @@ import { isIP } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import {
+  BID_DELIVERY_RECIPE_V1,
   isProjectQuotaBlocked,
   type AgentChallengeOutcome,
   type BridgeAgentProfileResponse,
@@ -2529,6 +2530,7 @@ export function isExplicitArtifactEditOrAnalysisDirective(text: string): boolean
 export function sanitizeWatchCustomerSummary(
   raw: string | null | undefined,
   specialistLabel?: string,
+  specialists?: readonly Pick<SpecialistRoleProfile, 'id' | 'label'>[],
 ): string {
   if (!raw) return ''
   let text = String(raw).trim()
@@ -2577,28 +2579,59 @@ export function sanitizeWatchCustomerSummary(
     )
   } else {
     text = text
-      .replace(/\bSafety-net[^:：]*[:：]\s*(?:customer\s+requested[^—–-]*[—–-]\s*)?/gi, '')
-      .replace(/\bSafety-net[^:：]*[:：]?\s*/gi, '')
+      .replace(/\bSafety-net[^:：\n]*[:：]\s*(?:customer\s+requested[^—–\n-]*[—–-]\s*)?/gi, '')
+      .replace(/\bSafety-net[^:：\n]*[:：]?[ \t]*/gi, '')
   }
 
-  // Strip internal Wave IDs, sandbox paths, tool names, file/card/hold IDs, .md extensions, and trailing raw role slugs
+  // Strip redundant parenthesized raw role slugs before mapping standalone role IDs
+  text = text.replace(/[ \t]*\(\s*`[a-z][a-z0-9_-]*`\s*\)/g, '')
+
+  // Unwrap markdown links pointing to local AgentTeam/file paths, then strip bare local paths & internal prefixes
   text = text
-    .replace(/\bWave\s+[A-Za-z0-9_-]+\b\s*/gi, '')
+    .replace(/\[([^\]]+)\]\((?:file:\/\/\/[^)\s]+|[A-Za-z]:[/\\]AgentTeam[^)\s]+)\)/gi, '$1')
+    .replace(/file:\/\/\/[^\s)\]>]+/gi, '')
+    .replace(/[A-Za-z]:[/\\]AgentTeam[^\s)\]>]+/gi, '')
+    .replace(/\bWave\s+[A-Za-z0-9_-]+\b[ \t]*/gi, '')
     .replace(/\bworking\/specialists\/[A-Za-z0-9_/-]*/gi, '协作草稿')
     .replace(/\bworking\/specialists\/?/gi, '协作草稿')
-    .replace(/\bdeliverables\/(?:v\d+(?:\.\d+)?\/)?/gi, '')
+    .replace(/\bdeliverables\/(?:v\d+\.\d+\/)?/gi, '')
     .replace(/\binputs\/(?:voice\/)?/gi, '')
     .replace(/\bworking\/(?=[A-Za-z0-9_.-])/gi, '')
+    .replace(/\bv\d+\.\d+\/(?=\S)/gi, '')
     .replace(/\bcontainer_[a-z_]+\b/gi, '')
     .replace(/\bfil_[a-zA-Z0-9-]+\b/g, '当前文档')
+    .replace(/\bann_[a-zA-Z0-9-]+\b/g, '')
     .replace(/\.(?:markdown|md)(?=$|[\s》」』)）"'`\]，,。.;；:：!?！？])/gi, '')
     .replace(/\(?creditHoldId=[a-zA-Z0-9_-]+\)?/gi, '')
-    .replace(/\(?revision\s+creditHoldId=[a-zA-Z0-9_-]+\)?/gi, '')
-    .replace(/\b(?:card|hold)\s+(?:crd|hld)_[a-zA-Z0-9_-]+\b/gi, '')
+    .replace(/\(?revision[ \t]+creditHoldId=[a-zA-Z0-9_-]+\)?/gi, '')
+    .replace(/\b(?:card|hold)[ \t]+(?:crd|hld)_[a-zA-Z0-9_-]+\b/gi, '')
     .replace(/\b(?:crd|hld)_[a-zA-Z0-9_-]+\b/g, '')
-    .replace(/\s*\(\s*`[a-z][a-z0-9_-]*`\s*\)/g, '')
-    .replace(/\s{2,}/g, ' ')
-    .replace(/^[，,、。.;；:：\s-]+|[，,、;；\s-]+$/g, '')
+
+  // Map raw role slugs and deliverable role enums to clean Chinese display labels
+  const roleMap = new Map<string, string>()
+  for (const s of [
+    ...DEFAULT_GENERIC_SPECIALISTS,
+    ...(BID_DELIVERY_RECIPE_V1.agentProfile?.specialists ?? []),
+    ...(specialists ?? []),
+  ]) {
+    roleMap.set(s.id, s.label)
+  }
+  for (const [roleId, roleLabel] of roleMap.entries()) {
+    const escapedId = roleId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    text = text.replace(new RegExp(`\`?\\b${escapedId}\\b\`?`, 'g'), roleLabel)
+  }
+  text = text
+    .replace(/`?\bprimary_deliverable\b`?/g, '主交付文件')
+    .replace(/`?\bqa_report\b`?/g, '质量核验报告')
+
+  // Clean empty parentheses and whitespace while preserving line breaks (\n)
+  text = text
+    .replace(/\([ \t]*\)|（[ \t]*）/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/^[ \t，,、。.;；:：-]+|[ \t，,、;；-]+$/g, '')
     .trim()
 
   return text
@@ -3505,7 +3538,10 @@ export function buildFrontdeskPrompt(input: {
     '5. **PURE CHAT / STATUS CHECKS**: If the customer is just asking for status, thanking you, or chatting with no heavy work required, only reply via `container_post_message` and do NOT write `.ar-studio-dispatch.json`.',
   )
   lines.push(
-    '6. **EXIT IMMEDIATELY**: Do NOT call `container_wait_reply` and do NOT wait for the Background Studio Team. Finish this turn immediately so the frontdesk stays instant and responsive for the next customer message.',
+    '6. **CLEAN CUSTOMER-FACING OUTPUT (CRITICAL)**: In ALL customer-facing messages, cards, and team updates (`container_post_message`, `container_post_card`, `container_post_team_event`), NEVER print local filesystem paths (`file:///...`, `D:/AgentTeam/...`), internal directory prefixes (`inputs/`, `working/`, `deliverables/v0.1/`, `shared/customer/`), raw `.md` extensions, or internal IDs/enums/role slugs (`fil_...`, `ann_...`, `wave_...`, `primary_deliverable`, `qa_report`, or raw `snake_case` specialist IDs). Refer to files only by clean human title (e.g. `《园区项目核心指标》`) and specialists by their Chinese display label.',
+  )
+  lines.push(
+    '7. **EXIT IMMEDIATELY**: Do NOT call `container_wait_reply` and do NOT wait for the Background Studio Team. Finish this turn immediately so the frontdesk stays instant and responsive for the next customer message.',
   )
   lines.push('')
   lines.push('## Coordinator Autonomous Triage Rules (Annotations & Parallel Specialists)')
@@ -3660,6 +3696,9 @@ export function buildWorkerPrompt(input: {
   )
   lines.push(
     '- Publish real results, structured interactive cards (`analysis_report`, `clarification_form`, `approval_gate`, `deliverable_bundle`, `vault_proposal`), deliverables (`container_publish_deliverables`), and concise completion updates via the connected `agentrouter-container` MCP tools.',
+  )
+  lines.push(
+    '- **CLEAN CUSTOMER-FACING OUTPUT (CRITICAL)**: In ALL customer-facing messages, cards, deliverable titles/summaries, and team events, NEVER print local filesystem paths (`file:///...`, `D:/AgentTeam/...`), internal directory prefixes (`inputs/`, `working/`, `deliverables/v0.1/`), raw `.md` extensions, or internal IDs/enums/role slugs (`fil_...`, `ann_...`, `wave_...`, `primary_deliverable`, `qa_report`, or raw `snake_case` specialist IDs). Refer to files only by clean human title (e.g. `《园区项目核心指标》`).',
   )
   lines.push(
     '- IMPORTANT: Complete this background task and exit cleanly without calling `container_wait_reply`.',
@@ -4275,17 +4314,18 @@ export class AgentWatchDaemon {
     )
     const computedState = opts.state ?? (activeWorkerCount > 0 || anySpecialistBusy ? 'running' : 'idle')
     const now = new Date().toISOString()
-    const cleanWaveSummary = sanitizeWatchCustomerSummary(teamState.summary)
+    const roster = resolveTeamSpecialists(this.containerCache, this.agentProfileCache)
+    const cleanWaveSummary = sanitizeWatchCustomerSummary(teamState.summary, undefined, roster)
     const rawTopSummary =
       opts.summary !== undefined
         ? opts.summary
         : computedState === 'running'
           ? teamState.summary
           : null
-    const cleanTopSummary = rawTopSummary ? sanitizeWatchCustomerSummary(rawTopSummary) : null
+    const cleanTopSummary = rawTopSummary ? sanitizeWatchCustomerSummary(rawTopSummary, undefined, roster) : null
     const sanitizedSpecialists = [...teamState.specialists.values()].map((spec) => ({
       ...spec,
-      ...(spec.summary ? { summary: sanitizeWatchCustomerSummary(spec.summary, spec.label) } : {}),
+      ...(spec.summary ? { summary: sanitizeWatchCustomerSummary(spec.summary, spec.label, roster) } : {}),
     }))
 
     const payload: Parameters<AgentBridgeClient['updateStudioStatus']>[1] = {
@@ -4520,7 +4560,7 @@ export class AgentWatchDaemon {
     const qaDispatchIds: string[] = []
 
     const cleanSafetySummary =
-      sanitizeWatchCustomerSummary(safetyDispatch.summary) || '已启动多专才协同处理'
+      sanitizeWatchCustomerSummary(safetyDispatch.summary, undefined, roster) || '已启动多专才协同处理'
     const teamState = this.getOrInitProjectTeamState(project.id)
     teamState.waveId = waveId
     teamState.phase = 'dispatching'
@@ -6674,8 +6714,9 @@ export class AgentWatchDaemon {
         updatedAt: startedAtIso,
       })
 
+      const roster = resolveTeamSpecialists(this.containerCache, this.agentProfileCache)
       const cleanDispatchSummary =
-        sanitizeWatchCustomerSummary(dispatch.summary, specialistLabel) || '正在协同处理中'
+        sanitizeWatchCustomerSummary(dispatch.summary, specialistLabel, roster) || '正在协同处理中'
 
       if (isSpecialistJob) {
         const teamState = this.getOrInitProjectTeamState(project.id)
@@ -6909,8 +6950,9 @@ export class AgentWatchDaemon {
         const queued = await hasPendingDispatchFile(syncResult.sandboxDir)
         const otherJobsRunning = (this.workerActiveJobs.get(project.id)?.size ?? 0) > 1
         const completionSummary = `${dispatch.taskType}: ${dispatch.summary}`.slice(0, 400)
+        const roster = resolveTeamSpecialists(this.containerCache, this.agentProfileCache)
         const cleanCompletionText =
-          sanitizeWatchCustomerSummary(dispatch.summary, specialistLabel) || '已完成处理'
+          sanitizeWatchCustomerSummary(dispatch.summary, specialistLabel, roster) || '已完成处理'
         const safeWave = dispatch.waveId ? sanitizeSegment(dispatch.waveId) : undefined
 
         if (isSpecialistJob) {

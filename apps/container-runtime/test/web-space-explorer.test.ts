@@ -179,6 +179,7 @@ describe('Space Folder Explorer, Multi-Format Previewers, Diff Normalization & T
     }
     const uploadingFiles = [
       { localId: 'u1', name: '拓扑图.png', bytes: 2200, status: 'uploading', area: 'inputs' },
+      { localId: 'u_dup', name: '招标文件.pdf', bytes: 4096, status: 'done', area: 'inputs' },
       { localId: 'u2', name: '参数表.json', bytes: 600, status: 'done', area: 'shared_customer' },
     ]
 
@@ -196,21 +197,22 @@ describe('Space Folder Explorer, Multi-Format Previewers, Diff Normalization & T
       ...sections.shared.folders.map((f: { id: string; label: string; files: Array<{ id: string }>; uploads: Array<{ name: string }> }) => [f.id, f] as const),
     ])
 
-    expect(folderMap.get('deliverables')?.label).toBe('交付成稿/')
+    expect(folderMap.get('deliverables')?.label).toBe('交付成稿')
     expect(folderMap.get('deliverables')?.files.map((f) => f.id)).toEqual(['f_deliv'])
 
-    expect(folderMap.get('inputs')?.label).toBe('上传资料/')
+    expect(folderMap.get('inputs')?.label).toBe('上传资料')
     expect(folderMap.get('inputs')?.files.map((f) => f.id)).toEqual(['f_input'])
+    // Deduplicates `status === 'done'` upload row once persisted in folder files
     expect(folderMap.get('inputs')?.uploads.map((u) => u.name)).toEqual(['拓扑图.png'])
 
-    expect(folderMap.get('working')?.label).toBe('工作草稿/')
+    expect(folderMap.get('working')?.label).toBe('工作草稿')
     expect(folderMap.get('working')?.files.map((f) => f.id)).toEqual(['f_draft'])
 
-    expect(folderMap.get('shared_customer')?.label).toBe('我的共享资料/')
+    expect(folderMap.get('shared_customer')?.label).toBe('我的共享资料')
     expect(folderMap.get('shared_customer')?.files.map((f) => f.id)).toEqual(['sf_cust'])
     expect(folderMap.get('shared_customer')?.uploads.map((u) => u.name)).toEqual(['参数表.json'])
 
-    expect(folderMap.get('shared_studio')?.label).toBe('工作室参考/')
+    expect(folderMap.get('shared_studio')?.label).toBe('工作室参考')
     expect(folderMap.get('shared_studio')?.files.map((f) => f.id)).toEqual(['sf_studio'])
 
     const catalog = buildFileCatalog(files, [], sharedSpaces)
@@ -330,9 +332,23 @@ describe('Space Folder Explorer, Multi-Format Previewers, Diff Normalization & T
     }
   })
 
-  it('keeps normalizeMarkdownForDiff ## heading contract intact and enforces 0 forbidden terms & direct UI mode', async () => {
+  it('keeps normalizeMarkdownForDiff ## heading contract intact, cleans paired diff lines & resolved annotation pins, and enforces 0 forbidden terms & direct UI mode', async () => {
     const raw = '## 1\\. 总览\n1\\. 第一项\n2\\. 第二项\n金额 100\\.50'
     expect(normalizeMarkdownForDiff(raw)).toBe('## 1. 总览\n1. 第一项\n2. 第二项\n金额 100\\.50')
+
+    const docViewerSrc = await readFile(
+      path.join(WEB_DIR, 'modules', 'viewers', 'doc-canvas-viewer.js'),
+      'utf8',
+    )
+    // Stage 3 Polish: paired +/- diff lines strip heading/bullet/bold/code syntax noise cleanly
+    expect(docViewerSrc).toContain('stripDiffBoilerplateComments')
+    expect(docViewerSrc).toContain('cover:start|cover:end|pagebreak')
+    expect(docViewerSrc).toContain('cleanDiffRaw')
+    expect(docViewerSrc).toContain(".replace(/^\\s*[-*]\\s+/, '')")
+    expect(docViewerSrc).toContain(".replace(/`([^`\\n]+)`/g, '$1')")
+    // Resolved inline annotation pins display '✓ 已解决' instead of stale action verbs
+    expect(docViewerSrc).toContain("status === 'resolved'")
+    expect(docViewerSrc).toContain("'✓ 已解决'")
 
     const appJs = await readFile(path.join(WEB_DIR, 'app.js'), 'utf8')
     expect(appJs).toContain("workflowMode: 'direct'")
