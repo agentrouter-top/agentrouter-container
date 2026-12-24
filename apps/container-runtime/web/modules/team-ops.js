@@ -379,7 +379,7 @@ export function deriveTeamState({
     const p = evt.payload
     if (!p) continue
 
-    if (evt.actor?.role === 'customer' && !(p.kind === 'annotation' && p.intent === 'approve')) {
+    if (evt.actor?.role === 'customer' && p.kind !== 'annotation' && p.kind !== 'annotation_batch') {
       latestCustomerTurnSeq = evt.seq
       latestCustomerTurnAt = evt.createdAt
     }

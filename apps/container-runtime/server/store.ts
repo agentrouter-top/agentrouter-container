@@ -106,6 +106,12 @@ import type {
 } from './config.ts'
 import { withTransaction } from './db.ts'
 import { HttpError } from './errors.ts'
+import {
+  FINANCE_STARTER_DATASET,
+  prepareFinanceStarterFiles,
+  seedFinanceStarterProjectFiles,
+  type PreparedFinanceStarterBundle,
+} from './recipes/finance-copilot.ts'
 import type { SandboxStorage } from './storage.ts'
 import { enqueueTelemetryEvent } from './telemetry.ts'
 
@@ -3042,10 +3048,15 @@ export class ContainerStore {
 
     const tpl = body.starterTemplate ?? null
     const sanitizedTpl = tpl ? sanitizeStarterTemplateSeed(tpl) : null
+    const isFinanceStarter =
+      this.container.id === 'finance-copilot-v1' &&
+      body.intakeData?.entry === 'finance_starter' &&
+      !tpl
     const id = `prj_${randomUUID().slice(0, 12)}`
     const starterFileId = tpl ? `fil_${randomUUID().slice(0, 12)}` : null
 
     let storedStarter: { storageRelPath: string; bytes: number; sha256: string } | null = null
+    let preparedFinanceStarter: PreparedFinanceStarterBundle | null = null
     if (tpl && sanitizedTpl && starterFileId) {
       const contentBytes = Buffer.from(tpl.contentMarkdown, 'utf8')
       storedStarter = await this.storage.writeProjectFile({
@@ -3056,6 +3067,8 @@ export class ContainerStore {
         relativePath: sanitizedTpl.relativePath,
         data: contentBytes,
       })
+    } else if (isFinanceStarter) {
+      preparedFinanceStarter = await prepareFinanceStarterFiles(this.storage, subject, id)
     }
 
     const policy = this.getUsageQuotaPolicy()
@@ -3141,7 +3154,16 @@ export class ContainerStore {
                 starterTemplatePath: `deliverables/${sanitizedTpl.relativePath}`,
                 starterTemplateVersion: sanitizedTpl.safeVersion,
               }
-            : body.intakeData
+            : preparedFinanceStarter
+              ? {
+                  period_month: FINANCE_STARTER_DATASET.periodMonth,
+                  entity_name: FINANCE_STARTER_DATASET.entityName,
+                  ...body.intakeData,
+                  starterFileId: preparedFinanceStarter.primaryFileId,
+                  starterFilename: preparedFinanceStarter.primaryFilename,
+                  starterFilePath: `deliverables/${preparedFinanceStarter.primaryFilename}`,
+                }
+              : body.intakeData
 
         const { rows } = await client.query(
           `INSERT INTO projects (
@@ -3217,6 +3239,18 @@ export class ContainerStore {
           )
           openingEvent = appended.event
           projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
+        } else if (preparedFinanceStarter) {
+          const seeded = await seedFinanceStarterProjectFiles({
+            client,
+            projectId: id,
+            subject,
+            prepared: preparedFinanceStarter,
+            appendEvent: (txClient, projId, actor, payload) =>
+              this.appendEventTx(txClient, projId, actor, payload),
+          })
+          starterFile = seeded.primaryFile
+          openingEvent = seeded.openingEvent
+          projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
         }
 
         const overlay: ProjectBillingOverlay = {
@@ -3261,6 +3295,11 @@ export class ContainerStore {
     } catch (err) {
       if (storedStarter) {
         await this.storage.deleteStoredFile(storedStarter.storageRelPath).catch(() => {})
+      }
+      if (preparedFinanceStarter) {
+        for (const rel of preparedFinanceStarter.storageRelPaths) {
+          await this.storage.deleteStoredFile(rel).catch(() => {})
+        }
       }
       throw err
     }

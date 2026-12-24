@@ -64,16 +64,20 @@ import {
   attachGlobalSpaceDropController,
   countVisibleProjectFiles,
   createWorkspaceCanvasController,
+  getFileExtension,
   isCanvasPreviewableFile,
   registerCanvasViewer,
 } from './modules/workspace-canvas.js'
 import { registerDocumentViewers } from './modules/viewers/doc-canvas-viewer.js'
 import { registerOpsViewers } from './modules/viewers/ops-canvas-viewer.js'
+import { registerSheetViewers } from './sheet-canvas-viewer.js'
+import { createFinanceStorefrontAdapter } from './modules/finance-storefront.js'
 
 const el = (id) => document.getElementById(id)
 
 let voiceRecorder = null
 let storefront = null
+let financeStorefront = null
 let workspaceCanvas = null
 let globalDropController = null
 let sendingMessage = false
@@ -141,7 +145,7 @@ function clearStagedFilesForProject(projectId) {
   }
 }
 
-function dismissStagedContextForProject(projectId) {
+async function dismissStagedContextForProject(projectId) {
   if (!projectId) return
   clearStagedFilesForProject(projectId)
   const activeAnns = getActiveStagedAnnotations(projectId)
@@ -152,9 +156,19 @@ function dismissStagedContextForProject(projectId) {
     state.dismissedStagedAnnotationIdsByProject[projectId] = Array.from(
       new Set([...prev, ...activeAnns.map((a) => a.id)]),
     )
+    for (const ann of activeAnns) {
+      ann.status = 'dismissed'
+    }
+    workspaceCanvas?.setAnnotations(state.annotations)
+    await Promise.allSettled(
+      activeAnns.map((ann) => api.updateAnnotation(projectId, ann.id, { status: 'dismissed' })),
+    )
   }
   state.stagedPreviewOpen = false
   renderComposerStagedBar()
+  if (state.viewMode === 'workroom') {
+    renderTimeline()
+  }
 }
 
 function renderComposerStagedBar() {
@@ -184,22 +198,28 @@ function renderComposerStagedBar() {
   const left = document.createElement('div')
   left.className = 'composer-staged-left'
 
-  const label = document.createElement('span')
-  label.className = 'composer-staged-label'
-  const dot = document.createElement('span')
-  dot.className = 'composer-staged-dot'
-  dot.setAttribute('aria-hidden', 'true')
-  const lblTxt = document.createElement('span')
-  lblTxt.textContent = '待处理：'
-  label.append(dot, lblTxt)
-  left.appendChild(label)
+  const isSheetRecipe = state.definition?.canvasPluginId === 'sheet'
+
+  if (!isSheetRecipe || stagedFiles.length > 0) {
+    const label = document.createElement('span')
+    label.className = 'composer-staged-label'
+    const dot = document.createElement('span')
+    dot.className = 'composer-staged-dot'
+    dot.setAttribute('aria-hidden', 'true')
+    const lblTxt = document.createElement('span')
+    lblTxt.textContent = '待处理：'
+    label.append(dot, lblTxt)
+    left.appendChild(label)
+  }
 
   if (stagedAnns.length > 0) {
     const annChip = document.createElement('button')
     annChip.type = 'button'
     annChip.id = 'btn-staged-annotations-chip'
     annChip.className = `composer-staged-chip${state.stagedPreviewOpen ? ' is-active' : ''}`
-    annChip.textContent = `${stagedAnns.length} 处文档标记`
+    annChip.textContent = isSheetRecipe
+      ? `已暂存 ${stagedAnns.length} 条待核流水 · 随消息发送`
+      : `${stagedAnns.length} 处文档标记`
     annChip.title = '点击展开或收起待处理标记详情'
     annChip.addEventListener('click', () => {
       state.stagedPreviewOpen = !state.stagedPreviewOpen
@@ -225,16 +245,19 @@ function renderComposerStagedBar() {
   const actions = document.createElement('div')
   actions.className = 'composer-staged-actions'
 
-  const dispatchBtn = document.createElement('button')
-  dispatchBtn.type = 'button'
-  dispatchBtn.id = 'btn-staged-dispatch'
-  dispatchBtn.className = 'composer-staged-dispatch-btn'
-  dispatchBtn.textContent = '一并交给团队'
-  dispatchBtn.disabled = sendingMessage || isProjectQuotaBlocked(state.activeProject)
-  dispatchBtn.addEventListener('click', () => {
-    const draftText = el('chat-input')?.value || ''
-    void handleSendTextMessage(draftText, { forceStagedDispatch: true })
-  })
+  if (!isSheetRecipe || stagedFiles.length > 0) {
+    const dispatchBtn = document.createElement('button')
+    dispatchBtn.type = 'button'
+    dispatchBtn.id = 'btn-staged-dispatch'
+    dispatchBtn.className = 'composer-staged-dispatch-btn'
+    dispatchBtn.textContent = isSheetRecipe ? '提交复核' : '一并交给团队'
+    dispatchBtn.disabled = sendingMessage || isProjectQuotaBlocked(state.activeProject)
+    dispatchBtn.addEventListener('click', () => {
+      const draftText = el('chat-input')?.value || ''
+      void handleSendTextMessage(draftText, { forceStagedDispatch: true })
+    })
+    actions.append(dispatchBtn)
+  }
 
   const clearBtn = document.createElement('button')
   clearBtn.type = 'button'
@@ -244,10 +267,10 @@ function renderComposerStagedBar() {
   clearBtn.title = '收起待处理提示（不删除文件或标记）'
   clearBtn.textContent = '×'
   clearBtn.addEventListener('click', () => {
-    dismissStagedContextForProject(projectId)
+    void dismissStagedContextForProject(projectId)
   })
 
-  actions.append(dispatchBtn, clearBtn)
+  actions.append(clearBtn)
   row.append(left, actions)
   bar.appendChild(row)
 
@@ -258,7 +281,10 @@ function renderComposerStagedBar() {
       ...stagedAnns.map((ann) => ({
         tag: ann.presetLabel || '标记',
         text: (() => {
-          const snippet = ann.anchor?.locator?.exact || ann.anchor?.locator?.sectionTitle || '文档标记'
+          const snippet =
+            ann.anchor?.locator?.exact ||
+            ann.anchor?.locator?.sectionTitle ||
+            (isSheetRecipe ? '待核流水' : '文档标记')
           return ann.comment ? `${snippet} — ${ann.comment}` : snippet
         })(),
       })),
@@ -298,6 +324,18 @@ function isAiGateOrCircuitBreakerError(err) {
     code === 'RATE_LIMIT_EXCEEDED' ||
     code === 'DAILY_QUOTA_EXCEEDED' ||
     code === 'SITE_DAILY_BUDGET_REACHED'
+  )
+}
+
+function isQuotaGateError(err) {
+  const code = err?.code
+  return (
+    code === 'member_monthly_limit_reached' ||
+    code === 'project_quota_hard_cap' ||
+    code === 'insufficient_credits_for_quota' ||
+    code === 'insufficient_credits_for_overage' ||
+    code === 'insufficient_credits' ||
+    code === 'member_disabled'
   )
 }
 
@@ -557,6 +595,7 @@ function closeAllDrawers() {
 
 function openDrawer(drawerId) {
   closeAllDrawers()
+  el('studio-toast')?.classList.add('hidden')
   el(drawerId)?.classList.remove('hidden')
   el('drawer-backdrop')?.classList.remove('hidden')
   syncSpaceDrawerTriggers(drawerId === 'drawer-studio')
@@ -564,12 +603,13 @@ function openDrawer(drawerId) {
 
 function renderStorefrontNavCta() {
   if (storefront?.updateReturningUserView) {
-    storefront.updateReturningUserView({
+    const info = storefront.updateReturningUserView({
       me: state.me,
       projects: state.projects,
       rememberedProjectId: loadRememberedProjectId(),
       definition: state.definition,
     })
+    financeStorefront?.syncReturningView(info)
     return
   }
   const btn = el('btn-nav-workroom')
@@ -625,6 +665,12 @@ function renderQuotaSurfaces() {
       openCreditsModal(tab || 'wallet')
     },
   })
+  financeStorefront?.adaptWorkroomChrome({ project: activeProj, studioStatus: state.studioStatus })
+  financeStorefront?.adaptDrawerDom({
+    project: activeProj,
+    studioStatus: state.studioStatus,
+    usageSummary,
+  })
 }
 
 function updateComposerLockAndDisabled() {
@@ -660,7 +706,9 @@ function updateComposerLockAndDisabled() {
     const qs = getUsageSummary(proj)?.quotaStatus
     el('chat-input').placeholder = quotaBlocked
       ? qs === 'blocked_member_limit'
-        ? '本月个人限额已达上限，暂无法发送新消息（历史与成稿下载不受影响）'
+        ? state.definition?.canvasPluginId === 'sheet'
+          ? '个人限额已达上限，仍可导出'
+          : '本月个人限额已达上限，暂无法发送新消息（历史与成稿下载不受影响）'
         : qs === 'blocked_insufficient_credits'
           ? '当前账户余额不足，请充值或开通月卡后继续（历史与成稿下载不受影响）'
           : '本项目当前额度已暂停，暂无法发送新消息（历史与成稿下载不受影响）'
@@ -673,6 +721,7 @@ function updateComposerLockAndDisabled() {
   if (el('btn-chat-send')) {
     el('btn-chat-send').disabled = composerDisabled || sendingMessage || (isOpsCanvas && !hasDraft)
   }
+  if (el('btn-composer-mode')) el('btn-composer-mode').disabled = composerDisabled
   if (el('btn-hold-talk')) el('btn-hold-talk').disabled = composerDisabled || sendingMessage
   if (el('composer-file-input')) el('composer-file-input').disabled = composerDisabled
 }
@@ -861,6 +910,7 @@ function applyBranding(def) {
   if (typeof document !== 'undefined' && document.body) {
     document.body.dataset.canvasPlugin = def?.canvasPluginId || ''
     document.body.dataset.storefrontEnabled = String(storefrontEnabled)
+    document.body.classList.toggle('recipe-sheet', def?.canvasPluginId === 'sheet')
   }
 
   el('btn-back-storefront')?.classList.toggle('hidden', !storefrontEnabled)
@@ -888,6 +938,7 @@ function applyBranding(def) {
     lockBtn.title = labelText
     lockBtn.setAttribute('aria-label', labelText)
   }
+  financeStorefront?.applyDefinition(def)
 }
 
 function setAccountPillSplit(lbl, prefix, suffix) {
@@ -1123,6 +1174,9 @@ const WTG_CATEGORIES = [
 ]
 
 function renderWelcomeTemplateGallery() {
+  if (financeStorefront?.renderWelcomeView()) {
+    return
+  }
   const templateGalleryEl = document.querySelector('#view-welcome .welcome-template-gallery')
   const emptyQueueEl = el('welcome-empty-queue')
   const storefrontEnabled = state.definition?.canvasPolicy?.storefrontEnabled !== false
@@ -1322,6 +1376,54 @@ async function startProjectFromTemplate(templateOrId) {
     if (state.viewMode === 'welcome') {
       renderWelcomeTemplateGallery()
     }
+  }
+}
+
+async function startFinanceStarterProject() {
+  try {
+    await ensureGuestAuthenticated()
+    const created = await api.createProject({
+      title: '2026年12月华东运营中心月度资金与报销对账',
+      workflowMode: 'direct',
+      intakeData: { entry: 'finance_starter' },
+    })
+    await openProject(created.project.id)
+    void Promise.all([refreshProjectsOnly(), refreshCreditsAndSync()]).catch(() => {})
+  } catch (err) {
+    showToast(err?.message || '载入月度对账样例失败，请重试', 'warn')
+  }
+}
+
+async function handleStorefrontFinanceUpload(pickedFiles) {
+  const list = Array.from(pickedFiles || []).filter(Boolean)
+  if (list.length === 0) return
+  try {
+    await ensureGuestAuthenticated()
+    const baseName = String(list[0]?.name || '月度财务对账').replace(/\.[^.]+$/, '')
+    const created = await api.createProject({
+      title: baseName || '财务对账工作台',
+      workflowMode: 'direct',
+      intakeData: { entry: 'finance_upload' },
+    })
+    const uploadRes = await api.uploadProjectFiles(created.project.id, list, { prefix: null })
+    if (!uploadRes?.uploaded?.length && uploadRes?.errors?.length) {
+      showToast(uploadRes.errors[0]?.error?.message || '上传财务表格失败，请重试', 'warn')
+      return
+    }
+    await openProject(created.project.id)
+    const uploadedSheet = (uploadRes?.uploaded || []).find((f) =>
+      ['.xlsx', '.xls', '.csv'].includes(getFileExtension(f?.filename)),
+    )
+    if (
+      uploadedSheet &&
+      window.innerWidth >= 1024 &&
+      workspaceCanvas?.getActiveFile()?.id !== uploadedSheet.id
+    ) {
+      void openFileInWorkspaceCanvas(uploadedSheet)
+    }
+    void Promise.all([refreshProjectsOnly(), refreshCreditsAndSync()]).catch(() => {})
+  } catch (err) {
+    showToast(err?.message || '上传财务表格失败，请重试', 'warn')
   }
 }
 
@@ -1647,6 +1749,10 @@ function connectWorkroomSse(projectId) {
           studioStatus: state.studioStatus,
           onOpenProgress: () => openStudioProgressDrawer('project'),
         })
+        financeStorefront?.adaptWorkroomChrome({
+          project: state.activeProject,
+          studioStatus: state.studioStatus,
+        })
         const teamState = renderTeamOpsSurfaces()
         syncL1InlineStatusInPlace(teamState)
         renderCurrentStudioDrawer()
@@ -1910,6 +2016,10 @@ function renderWorkroomChrome() {
     studioStatus: state.studioStatus,
     onOpenProgress: () => openStudioProgressDrawer('project'),
   })
+  financeStorefront?.adaptWorkroomChrome({
+    project: proj,
+    studioStatus: state.studioStatus,
+  })
 
   const teamState = renderTeamOpsSurfaces()
   renderCurrentStudioDrawer()
@@ -2019,6 +2129,11 @@ function renderCurrentStudioDrawer() {
     onUploadSharedFiles: handleUploadSharedFiles,
     onDeleteSharedFile: handleDeleteSharedFile,
   })
+  financeStorefront?.adaptDrawerDom({
+    project: state.activeProject,
+    studioStatus: state.studioStatus,
+    usageSummary: state.activeProject ? getUsageSummary(state.activeProject) : null,
+  })
 }
 
 function formatUploadBatchLabel(names = []) {
@@ -2121,6 +2236,14 @@ async function handleUploadProjectFiles(pickedFiles) {
         `已放入「项目空间」：${uploadedLabel}（已暂存，发消息或点「一并交给团队」后处理）`,
         { tone: 'ok', autoHideMs: 3800 },
       )
+      if (state.definition?.canvasPluginId === 'sheet') {
+        const uploadedSheet = result.uploaded.find((f) =>
+          ['.xlsx', '.xls', '.csv'].includes(getFileExtension(f?.filename)),
+        )
+        if (uploadedSheet && (window.innerWidth >= 1024 || workspaceCanvas?.isOpen())) {
+          void openFileInWorkspaceCanvas(uploadedSheet)
+        }
+      }
     }
 
     if ((state.uploadingFiles || []).some((u) => batchIds.has(u.localId))) {
@@ -2624,14 +2747,19 @@ function renderTimeline() {
           nameEl.textContent = starterFileObj.filename.replace(/\.(?:md|markdown)$/i, '')
           const subEl = document.createElement('div')
           subEl.className = 'template-launch-sub'
-          subEl.textContent = `项目空间 · ${verLabel} 可改范本`
+          const isSheetTimeline = state.definition?.canvasPluginId === 'sheet'
+          subEl.textContent = isSheetTimeline
+            ? `项目空间 · ${verLabel} 可编辑工作簿`
+            : `项目空间 · ${verLabel} 可改范本`
           nameWrap.append(nameEl, subEl)
 
           head.append(docIcon, nameWrap)
 
           const actionRow = document.createElement('div')
           actionRow.className = 'template-launch-cta'
-          actionRow.textContent = `打开范本正文（${verLabel}）→`
+          actionRow.textContent = isSheetTimeline
+            ? `打开对账工作簿（${verLabel}）→`
+            : `打开范本正文（${verLabel}）→`
 
           cardBtn.append(head, actionRow)
           cardBtn.addEventListener('click', () => {
@@ -2655,6 +2783,9 @@ function renderTimeline() {
     } else if (payload.kind === 'annotation') {
       const liveAnn = getAnnotationList().find((a) => a.id === payload.annotationId) || null
       const status = liveAnn?.status || payload.status || 'open'
+      if (state.definition?.canvasPluginId === 'sheet' && (status === 'open' || status === 'dismissed')) {
+        continue
+      }
       const anchor = liveAnn?.anchor || payload.anchor
       const locator = anchor?.locator || {}
       const tone = resolveAnnotationPresetTone(payload.presetId)
@@ -2709,7 +2840,7 @@ function renderTimeline() {
         const jumpBtn = document.createElement('button')
         jumpBtn.type = 'button'
         jumpBtn.className = 'annotation-tl-jump-btn'
-        jumpBtn.textContent = '定位到原文'
+        jumpBtn.textContent = state.definition?.canvasPluginId === 'sheet' ? '定位到该行' : '定位到原文'
         jumpBtn.addEventListener('click', () => {
           void workspaceCanvas?.openAndFocus(anchor.targetId, {
             ...anchor,
@@ -2753,7 +2884,7 @@ function renderTimeline() {
         const jumpBtn = document.createElement('button')
         jumpBtn.type = 'button'
         jumpBtn.className = 'annotation-tl-jump-btn'
-        jumpBtn.textContent = '定位到原文'
+        jumpBtn.textContent = state.definition?.canvasPluginId === 'sheet' ? '定位到该行' : '定位到原文'
         jumpBtn.addEventListener('click', () => {
           void workspaceCanvas?.openAndFocus(firstAnn.anchor.targetId, {
             ...firstAnn.anchor,
@@ -2809,7 +2940,7 @@ function renderTimeline() {
         const jumpBtn = document.createElement('button')
         jumpBtn.type = 'button'
         jumpBtn.className = 'annotation-tl-jump-btn'
-        jumpBtn.textContent = '定位到原文'
+        jumpBtn.textContent = state.definition?.canvasPluginId === 'sheet' ? '定位到该行' : '定位到原文'
         jumpBtn.addEventListener('click', () => {
           void workspaceCanvas?.openAndFocus(jumpAnchor.targetId, {
             ...jumpAnchor,
@@ -3182,6 +3313,36 @@ async function handleSendTextMessage(rawText, { forceStagedDispatch = false } = 
     } catch (sendErr) {
       state.awaitingFrontdesk = false
       state.coordinatorReceiptState = null
+      if (isQuotaGateError(sendErr)) {
+        if (el('chat-input') && body) {
+          el('chat-input').value = body
+        }
+        if (pending.length > 0 && remainingPending.length > 0) {
+          state.composerPendingFiles = remainingPending
+          renderComposerAttachments()
+        }
+        showToast(sendErr.message || '当前额度已受限，暂无法发送新消息', 'warn', 4500)
+        if (targetProjectId) {
+          await refreshActiveProjectMeta({ syncEvents: true }).catch(() => {})
+          if (
+            sendErr?.details?.quotaStatus &&
+            state.usageSummary &&
+            state.usageSummary.quotaStatus !== sendErr.details.quotaStatus
+          ) {
+            state.usageSummary = {
+              ...state.usageSummary,
+              quotaStatus: sendErr.details.quotaStatus,
+              blocked: true,
+              blockReason: sendErr.message,
+            }
+            if (state.activeProject) {
+              state.activeProject.usageSummary = state.usageSummary
+            }
+            renderWorkroomChrome()
+          }
+        }
+        return
+      }
       if (isAiGateOrCircuitBreakerError(sendErr)) {
         if (el('chat-input') && body) {
           el('chat-input').value = body
@@ -3300,6 +3461,13 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
       })
     } catch (sendErr) {
       clearComposerQuote()
+      if (isQuotaGateError(sendErr)) {
+        showToast(sendErr.message || '当前额度已受限，暂无法发送语音消息', 'warn', 4500)
+        if (targetProjectId) {
+          await refreshActiveProjectMeta({ syncEvents: true }).catch(() => {})
+        }
+        return
+      }
       if (isAiGateOrCircuitBreakerError(sendErr)) {
         if (sendErr.code === 'AI_ACCESS_REQUIRES_INVITE') {
           openAiGateModal(sendErr.message)
@@ -4184,6 +4352,7 @@ async function init() {
   hydrateStagedFilesFromSession()
   registerDocumentViewers(registerCanvasViewer)
   registerOpsViewers(registerCanvasViewer)
+  registerSheetViewers(registerCanvasViewer)
   workspaceCanvas = createWorkspaceCanvasController({
     appEl: el('app'),
     splitEl: el('workspace-split'),
@@ -4201,6 +4370,25 @@ async function init() {
     onShowToast: showToast,
     onOpenSpaceDrawer: (tab) => toggleStudioProgressDrawer(tab || 'project'),
     onRespondCard: handleRespondCard,
+    onUploadProjectFiles: handleUploadProjectFiles,
+    onQuotaBlocked: () => {
+      if (state.activeProjectId) {
+        void refreshActiveProjectMeta({ syncEvents: true })
+      }
+    },
+    onSubmitStaged: () => {
+      if (sendingMessage || isProjectQuotaBlocked(state.activeProject)) return
+      if (window.innerWidth < 1024 && workspaceCanvas?.isOpen()) {
+        workspaceCanvas.close()
+      }
+      const draftText = el('chat-input')?.value || ''
+      void handleSendTextMessage(draftText, { forceStagedDispatch: true })
+    },
+    onClearStaged: () => {
+      if (state.activeProjectId) {
+        void dismissStagedContextForProject(state.activeProjectId)
+      }
+    },
     onAnnotationCreated: (res) => {
       if (res?.annotation) {
         upsertProjectAnnotation(res.annotation)
@@ -4277,6 +4465,12 @@ async function init() {
     onUseCaseTemplate: (caseItem) => {
       void startProjectFromTemplate(caseItem)
     },
+  })
+
+  financeStorefront = createFinanceStorefrontAdapter({
+    onLoadStarter: startFinanceStarterProject,
+    onUploadFiles: handleStorefrontFinanceUpload,
+    onShowToast: showToast,
   })
 
   // Default BOTH mobile and desktop composer to text mode (`setComposerMode('text')`)
