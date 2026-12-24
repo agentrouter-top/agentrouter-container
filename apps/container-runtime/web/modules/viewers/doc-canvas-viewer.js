@@ -1440,8 +1440,15 @@ function renderVersionDiffSurface({
       const paired = oldLines.length === 1 && newLines.length === 1
 
       if (paired) {
-        const cleanOld = oldLines[0].replace(/^#{1,6}\s+/, '').replace(/\*\*/g, '')
-        const cleanNew = newLines[0].replace(/^#{1,6}\s+/, '').replace(/\*\*/g, '')
+        const isBullet = /^\s*[-*]\s+/.test(oldLines[0]) || /^\s*[-*]\s+/.test(newLines[0])
+        const cleanDiffRaw = (str) =>
+          str
+            .replace(/^#{1,6}\s+/, '')
+            .replace(/^\s*[-*]\s+/, '')
+            .replace(/\*\*/g, '')
+            .replace(/`([^`\n]+)`/g, '$1')
+        const cleanOld = (isBullet ? '• ' : '') + cleanDiffRaw(oldLines[0])
+        const cleanNew = (isBullet ? '• ' : '') + cleanDiffRaw(newLines[0])
         const { delFrag, addFrag } = buildInlineWordDiffFragment(cleanOld, cleanNew, diffWords)
 
         const delRow = document.createElement('div')
@@ -1758,7 +1765,10 @@ const tiptapMarkdownViewer = {
                 dot.className = 'annotation-inline-pin-dot'
                 dot.setAttribute('aria-hidden', 'true')
                 const label = document.createElement('span')
-                label.textContent = annotation.presetLabel || annotation.presetId
+                label.textContent =
+                  status === 'resolved'
+                    ? '✓ 已解决'
+                    : annotation.presetLabel || annotation.presetId
                 pin.append(dot, label)
 
                 pin.addEventListener('click', (e) => {
@@ -2151,10 +2161,13 @@ const tiptapMarkdownViewer = {
     const actionsEl = ctx.toolbarActionsEl
     actionsEl.replaceChildren()
 
+    const spaceSidebarVisible = Boolean(ctx.isSpaceSidebarVisible?.())
+    const wideDesktop = typeof window !== 'undefined' && window.innerWidth >= 1600
     let tocOpen =
       headingEntries.length >= 2 &&
       typeof window !== 'undefined' &&
       window.innerWidth >= 1024 &&
+      (!spaceSidebarVisible || wideDesktop) &&
       (container.clientWidth >= 560 || container.clientWidth === 0)
     const syncTocVisibility = () => {
       tocRail.classList.toggle('hidden', !tocOpen || diffMode)
@@ -2683,13 +2696,15 @@ const docxPreviewViewer = {
           const tone = resolvePresetTone(ann.presetId, presets)
           const badge = document.createElement('button')
           badge.type = 'button'
-          badge.className = `annotation-inline-pin tone-${tone} status-${ann.status || 'open'}`
+          const status = ann.status || 'open'
+          badge.className = `annotation-inline-pin tone-${tone} status-${status}`
           badge.dataset.annotationId = ann.id
-          badge.dataset.annotationStatus = ann.status || 'open'
+          badge.dataset.annotationStatus = status
           const snippet = ann.anchor?.locator?.exact
             ? ann.anchor.locator.exact.slice(0, 14)
             : ''
-          badge.textContent = snippet ? `${ann.presetLabel} · ${snippet}` : ann.presetLabel
+          const baseLbl = status === 'resolved' ? '✓ 已解决' : ann.presetLabel
+          badge.textContent = snippet ? `${baseLbl} · ${snippet}` : baseLbl
           badge.title = `${ann.presetLabel}${ann.comment ? `：${ann.comment}` : ''}`
           badge.addEventListener('click', (e) => {
             e.preventDefault()
@@ -2975,13 +2990,15 @@ const pdfJsViewer = {
           const tone = resolvePresetTone(ann.presetId, presets)
           const badge = document.createElement('button')
           badge.type = 'button'
-          badge.className = `annotation-inline-pin tone-${tone} status-${ann.status || 'open'}`
+          const status = ann.status || 'open'
+          badge.className = `annotation-inline-pin tone-${tone} status-${status}`
           badge.dataset.annotationId = ann.id
-          badge.dataset.annotationStatus = ann.status || 'open'
+          badge.dataset.annotationStatus = status
           const snippet = ann.anchor?.locator?.exact
             ? ann.anchor.locator.exact.slice(0, 14)
             : ''
-          badge.textContent = snippet ? `${ann.presetLabel} · ${snippet}` : ann.presetLabel
+          const baseLbl = status === 'resolved' ? '✓ 已解决' : ann.presetLabel
+          badge.textContent = snippet ? `${baseLbl} · ${snippet}` : baseLbl
           badge.title = `${ann.presetLabel}${ann.comment ? `：${ann.comment}` : ''}`
           badge.addEventListener('click', (e) => {
             e.preventDefault()

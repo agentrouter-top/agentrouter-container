@@ -393,19 +393,19 @@ export function buildSpaceTreeSections({
       folders: [
         {
           id: 'deliverables',
-          label: '交付成稿/',
+          label: '交付成稿',
           files: delivFiles,
           uploads: filterPendingForFolder('deliverables', delivFiles),
         },
         {
           id: 'inputs',
-          label: '上传资料/',
+          label: '上传资料',
           files: inputFiles,
           uploads: filterPendingForFolder('inputs', inputFiles),
         },
         {
           id: 'working',
-          label: '工作草稿/',
+          label: '工作草稿',
           files: workFiles,
           uploads: filterPendingForFolder('working', workFiles),
         },
@@ -417,13 +417,13 @@ export function buildSpaceTreeSections({
       folders: [
         {
           id: 'shared_customer',
-          label: '我的共享资料/',
+          label: '我的共享资料',
           files: sharedCustomer,
           uploads: filterPendingForFolder('shared_customer', sharedCustomer),
         },
         {
           id: 'shared_studio',
-          label: '工作室参考/',
+          label: '工作室参考',
           files: sharedStudio,
           uploads: [],
         },
@@ -743,7 +743,10 @@ export function createWorkspaceCanvasController({
 
         if (folder.files.length === 0 && folder.uploads.length === 0) {
           const emptyHint = document.createElement('div')
-          emptyHint.className = 'space-explorer-empty'
+          emptyHint.className =
+            folder.id === 'inputs'
+              ? 'space-explorer-empty space-explorer-drop-hint'
+              : 'space-explorer-empty'
           emptyHint.textContent =
             folder.id === 'inputs'
               ? '拖拽文件到此处即可放入「项目空间」'
@@ -1160,7 +1163,7 @@ export function createWorkspaceCanvasController({
 
         const lbl = document.createElement('span')
         lbl.className = 'canvas-tab-label'
-        lbl.textContent = g.latest.file.filename
+        lbl.textContent = g.latest.file.filename.replace(/\.(?:md|markdown)$/i, '')
 
         tab.append(dot, lbl)
 
@@ -1433,6 +1436,8 @@ export function createWorkspaceCanvasController({
       nextVersionLabel: shell.nextVersionEntry?.versionLabel || null,
       toolbarActionsEl: shell.actionsSlot,
       initialDiffMode: Boolean(options.diff),
+      isSpaceSidebarVisible: () =>
+        !spaceSidebarCollapsed && typeof window !== 'undefined' && window.innerWidth >= 1024,
       onDiffModeChange: (active) => {
         isDiffModeActive = Boolean(active)
         if (paneEl) paneEl.classList.toggle('is-diff-active', isDiffModeActive)
@@ -1767,6 +1772,13 @@ export function createWorkspaceCanvasController({
 
     clearUpdateBanner()
     const hasUnsaved = Boolean(activeViewerHandle?.hasUnsavedChanges?.())
+    if (!hasUnsaved) {
+      if (activeFile.id !== payload.fileId) {
+        void openFile(payload.fileId)
+      }
+      onShowToast?.(`已更新至 ${payload.version || '最新版本'}`, 'info', 2800)
+      return
+    }
     const banner = document.createElement('div')
     banner.id = 'canvas-update-banner'
     banner.className = 'canvas-update-banner'

@@ -16,8 +16,8 @@ import {
 import { sanitizeCustomerText } from './team-ops.js'
 import { getFileExtension, isCanvasPreviewableFile } from './workspace-canvas.js'
 
-export function sanitizeCardCopy(raw, { stripMdExt = true } = {}) {
-  let text = sanitizeCustomerText(raw, { stripMdExt })
+export function sanitizeCardCopy(raw, { stripMdExt = true, definition = null } = {}) {
+  let text = sanitizeCustomerText(raw, { stripMdExt, definition })
   if (!text) return ''
   text = text.replace(/1\s*键/g, '一键')
   text = text.replace(/槽位/g, '待完善项')
@@ -83,7 +83,7 @@ export function resolveCardContributors({
       role: role || explicitLabel,
       label: explicitLabel || spec?.label || role,
       tone: calmTone,
-      summary: sanitizeCardCopy(summary || ''),
+      summary: sanitizeCardCopy(summary || '', { definition }),
     })
   }
 
@@ -149,7 +149,7 @@ export function renderInteractiveCard({
   header.className = 'studio-card-header'
   const title = document.createElement('h3')
   title.className = 'studio-card-title'
-  title.textContent = sanitizeCardCopy(card.title) || '服务卡片'
+  title.textContent = sanitizeCardCopy(card.title, { definition }) || '服务卡片'
   header.appendChild(title)
 
   if (isResponded && card.type !== 'analysis_report') {
@@ -195,7 +195,7 @@ export function renderInteractiveCard({
   if (card.summary || card.description) {
     const p = document.createElement('p')
     p.className = 'studio-card-summary'
-    p.textContent = sanitizeCardCopy(card.summary || card.description)
+    p.textContent = sanitizeCardCopy(card.summary || card.description, { definition })
     box.appendChild(p)
   }
 
@@ -203,7 +203,7 @@ export function renderInteractiveCard({
   const quotaBlocked = !locked && isProjectQuotaBlocked(project)
 
   if (card.type === 'analysis_report' || card.type === 'result_review') {
-    renderAnalysisReport(box, card)
+    renderAnalysisReport(box, card, definition)
   } else if (card.type === 'clarification_form') {
     renderClarificationForm(box, cardId, card, locked || quotaBlocked, {
       onRespondCard,
@@ -246,7 +246,7 @@ export function renderInteractiveCard({
   return box
 }
 
-function renderAnalysisReport(box, card) {
+function renderAnalysisReport(box, card, definition = null) {
   if (card.metrics?.length) {
     const grid = document.createElement('div')
     grid.className = 'card-metrics-grid'
@@ -269,12 +269,12 @@ function renderAnalysisReport(box, card) {
     const div = document.createElement('div')
     div.className = 'studio-card-section'
     const h = document.createElement('h4')
-    h.textContent = sanitizeCardCopy(sec.heading)
+    h.textContent = sanitizeCardCopy(sec.heading, { definition })
     div.appendChild(h)
 
     if (sec.body) {
       const p = document.createElement('p')
-      p.textContent = sanitizeCardCopy(sec.body)
+      p.textContent = sanitizeCardCopy(sec.body, { definition })
       div.appendChild(p)
     }
     if (sec.bullets?.length) {
@@ -282,7 +282,7 @@ function renderAnalysisReport(box, card) {
       ul.className = 'studio-list'
       for (const b of sec.bullets) {
         const li = document.createElement('li')
-        li.textContent = sanitizeCardCopy(b)
+        li.textContent = sanitizeCardCopy(b, { definition })
         ul.appendChild(li)
       }
       div.appendChild(ul)
@@ -805,7 +805,7 @@ function renderDeliverableBundle(
       if (canPreview) {
         info.setAttribute('role', 'button')
         info.setAttribute('tabindex', '0')
-        info.title = `在线审阅 ${sanitizeCardCopy(f.filename)}`
+        info.title = `在线审阅 ${sanitizeCardCopy(f.filename, { definition })}`
         const openHandler = () => {
           onOpenFileInCanvas({
             fileId: f.fileId,
@@ -828,11 +828,11 @@ function renderDeliverableBundle(
 
       const name = document.createElement('div')
       name.className = 'deliverable-file-name'
-      name.textContent = sanitizeCardCopy(f.filename, { stripMdExt: true }) || f.filename
+      name.textContent = sanitizeCardCopy(f.filename, { stripMdExt: true, definition }) || f.filename
       const sub = document.createElement('div')
       sub.className = 'deliverable-file-sub'
       sub.textContent = [
-        sanitizeCardCopy(f.role || f.description),
+        sanitizeCardCopy(f.role || f.description, { definition }),
         filePlaceholders > 0 ? `${filePlaceholders} 处待完善项` : null,
         formatBytes(f.bytes),
       ]

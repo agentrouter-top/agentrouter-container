@@ -24,6 +24,7 @@ import {
   deriveStageDisplayLabel,
   isNonChatEventKind,
   isSubstantiveAgentReply,
+  state as appState,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/modules/state.js'
 import {
@@ -653,6 +654,37 @@ describe('M4 Multi-Agent Frontend Workroom & Canvas UX', () => {
     expect(sanitizeCustomerText('已更新 inputs/需求说明.md 与 fil_unmapped999')).toBe(
       '已更新 需求说明 与 当前文档',
     )
+
+    // Stage 3 Polish: preserves \n\n paragraphs & \n list indentation while stripping ann_...,
+    // file:///..., inputs/, v0.1/, and mapping primary_deliverable / qa_report / delivery_lead
+    const definition = {
+      agentProfile: {
+        specialists: [{ id: 'delivery_lead', label: '交付总负责人' }],
+      },
+    }
+    const multilineRaw = [
+      '请查看 primary_deliverable 与 `qa_report`（由 `delivery_lead` 汇总）：',
+      '',
+      '- 已核对 file:///C:/tmp/inputs/招标要求.md 中的评分项',
+      '  - 处理批注 ann_9918_xyz 与 inputs/补充清单.md',
+      '  - 参考 v0.1/智慧园区运维技术标_范本.md 更新至 v1.0',
+      '',
+      '后续如有疑问请随时告知。',
+    ].join('\n')
+
+    const multilineCleaned = sanitizeCustomerText(multilineRaw, { definition })
+    expect(multilineCleaned).toContain('主交付文件')
+    expect(multilineCleaned).toContain('质量核验报告')
+    expect(multilineCleaned).toContain('交付总负责人')
+    expect(multilineCleaned).not.toContain('primary_deliverable')
+    expect(multilineCleaned).not.toContain('qa_report')
+    expect(multilineCleaned).not.toContain('delivery_lead')
+    expect(multilineCleaned).not.toContain('ann_9918_xyz')
+    expect(multilineCleaned).not.toContain('file:///')
+    expect(multilineCleaned).not.toContain('inputs/')
+    expect(multilineCleaned).not.toContain('v0.1/')
+    expect(multilineCleaned).toContain('v1.0')
+    expect(multilineCleaned).toContain('\n\n- 已核对 招标要求 中的评分项\n  - 处理批注 与 补充清单\n  - 参考 智慧园区运维技术标_范本 更新至 v1.0\n\n后续如有疑问请随时告知。')
   })
 
   it('prioritizes terminal/delivered/awaiting stage labels ahead of stale currentStageId in deriveStageDisplayLabel()', () => {
@@ -714,6 +746,44 @@ describe('M4 Multi-Agent Frontend Workroom & Canvas UX', () => {
         studioStatus: { state: 'running' },
       }),
     ).toBe('全稿编制')
+
+    // Stage 3 Polish: fresh active v0.1 starter project -> '待完善' (NOT '成稿待验收'),
+    // whereas post-starter v1.0+ deliverables -> '成稿待验收'
+    const prevActiveId = appState.activeProjectId
+    try {
+      const starterProj = {
+        id: 'p_starter_v01',
+        status: 'in_progress',
+        workflowMode: 'direct',
+        currentStageId: 'intake',
+        intakeData: { entry: 'template_first', starterTemplateFileId: 'fil_v01' },
+      }
+      const starterFiles = [
+        {
+          id: 'fil_v01',
+          area: 'deliverables',
+          version: 'v0.1',
+          path: 'v0.1/智慧园区运维技术标_范本.md',
+          filename: '智慧园区运维技术标_范本.md',
+        },
+      ]
+      appState.activeProjectId = starterProj.id
+      expect(deriveStageDisplayLabel(definition, starterProj, starterFiles)).toBe('待完善')
+
+      const v10Files = [
+        ...starterFiles,
+        {
+          id: 'fil_v10',
+          area: 'deliverables',
+          version: 'v1.0',
+          path: 'v1.0/智慧园区运维技术标.md',
+          filename: '智慧园区运维技术标.md',
+        },
+      ]
+      expect(deriveStageDisplayLabel(definition, starterProj, v10Files)).toBe('成稿待验收')
+    } finally {
+      appState.activeProjectId = prevActiveId
+    }
   })
 
   it('renders #quota-banner ONLY on warning or blocked_* states and hides it in healthy normal/PAYG states', () => {

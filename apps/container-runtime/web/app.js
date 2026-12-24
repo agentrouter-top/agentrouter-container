@@ -48,6 +48,7 @@ import {
   renderCoordinatorReceiptCard,
   renderLiveOpsFeed,
   renderLiveTeamBar,
+  resolveSpecialistDirectory,
   sanitizeCustomerText,
 } from './modules/team-ops.js'
 import {
@@ -1658,7 +1659,6 @@ function renderFormattedText(containerEl, text) {
   if (!containerEl || !text) return
   const lines = String(text).split(/\r?\n/)
   let i = 0
-  let hasPriorText = false
 
   while (i < lines.length) {
     const line = lines[i]
@@ -1679,11 +1679,9 @@ function renderFormattedText(containerEl, text) {
         i += 1
       }
       containerEl.appendChild(quoteBlock)
-      // Consume one blank separator line right after quote block for tight vertical rhythm
       if (i < lines.length && lines[i].trim() === '') {
         i += 1
       }
-      hasPriorText = false
       continue
     }
 
@@ -1698,7 +1696,6 @@ function renderFormattedText(containerEl, text) {
       }
       containerEl.appendChild(ul)
       if (i < lines.length && lines[i].trim() === '') i += 1
-      hasPriorText = false
       continue
     }
 
@@ -1713,27 +1710,32 @@ function renderFormattedText(containerEl, text) {
       }
       containerEl.appendChild(ol)
       if (i < lines.length && lines[i].trim() === '') i += 1
-      hasPriorText = false
       continue
     }
 
     if (line.trim() === '') {
-      if (hasPriorText) {
-        const spacer = document.createElement('div')
-        spacer.className = 'msg-para-gap'
-        containerEl.appendChild(spacer)
-        hasPriorText = false
-      }
       i += 1
       continue
     }
 
-    if (hasPriorText) {
-      containerEl.appendChild(document.createElement('br'))
+    const para = document.createElement('div')
+    para.className = 'msg-para'
+    let firstInPara = true
+    while (
+      i < lines.length &&
+      lines[i].trim() !== '' &&
+      !/^>\s?/.test(lines[i]) &&
+      !/^\s*[-•]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      if (!firstInPara) {
+        para.appendChild(document.createElement('br'))
+      }
+      appendInlineFormattedTokens(para, lines[i])
+      firstInPara = false
+      i += 1
     }
-    appendInlineFormattedTokens(containerEl, line)
-    hasPriorText = true
-    i += 1
+    containerEl.appendChild(para)
   }
 }
 
@@ -2163,9 +2165,16 @@ function renderTimeline() {
       head.append(pill, countLbl)
 
       if (payload.specialistRole) {
+        const specDir = resolveSpecialistDirectory(state.definition, state.studioStatus, state.events)
+        const dirEntry = specDir.get(payload.specialistRole)
+        const isCoord = payload.specialistRole === 'delivery_lead' || payload.specialistRole === 'coordinator'
+        const resolvedRoleLabel =
+          payload.specialistLabel ||
+          dirEntry?.label ||
+          (isCoord ? state.definition?.agentProfile?.coordinatorLabel || '项目统筹' : '协作专员')
         const roleTag = document.createElement('span')
         roleTag.className = 'annotation-tl-role'
-        roleTag.textContent = payload.specialistRole
+        roleTag.textContent = resolvedRoleLabel
         head.appendChild(roleTag)
       }
       card.appendChild(head)

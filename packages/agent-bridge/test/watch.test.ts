@@ -3639,7 +3639,55 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
     expect(frontdeskPrompt).toContain('inputs/dropped-notes.txt')
     expect(frontdeskPrompt).toContain('read_file')
     expect(frontdeskPrompt).toContain('INSPECT SPACE FILES DIRECTLY')
+    expect(frontdeskPrompt).toContain('CLEAN CUSTOMER-FACING OUTPUT')
     expect(frontdeskPrompt).not.toContain('without reading extra schemas or heavy project files')
+
+    const workerPrompt = buildWorkerPrompt({
+      container: null,
+      project: {
+        id: 'prj_space_fd',
+        containerId: 'generic-v1',
+        subject: 'sub_1',
+        title: 'Space Auto-Read Project',
+        status: 'open',
+        workflowMode: 'direct',
+        paymentStatus: 'paid',
+        uploadUnlocked: true,
+        studioStatus: null,
+        usageSummary: null,
+        currentStageId: 'intake',
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: null,
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      sandboxDir: '/tmp/prj_space',
+      syncResult: {
+        projectId: 'prj_space_fd',
+        sandboxDir: '/tmp/prj_space',
+        projectMetadataPath: '/tmp/prj_space/project.json',
+        vaultProfilePath: null,
+        vaultItemsPath: null,
+        downloaded: [],
+        skipped: [],
+        vaultItemsCount: 0,
+        lastEventSeq: 1,
+      },
+      dispatch: {
+        taskType: 'revise',
+        summary: 'Update section 3',
+        requestedAt: new Date().toISOString(),
+      },
+      studioNotes: '',
+      conversationId: null,
+      customInstructions: null,
+    })
+    expect(workerPrompt).toContain('CLEAN CUSTOMER-FACING OUTPUT')
+    expect(workerPrompt).toContain('file:///...')
   })
 
   it('sanitizes customer-facing coordinator, team_activity, canvas_activity, and studioStatus summaries with zero internal token leaks', async () => {
@@ -3658,6 +3706,15 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
     expect(
       sanitizeWatchCustomerSummary('已更新 协作草稿.md 与 标书.md'),
     ).toBe('已更新 协作草稿 与 标书')
+
+    expect(
+      sanitizeWatchCustomerSummary(
+        '已查阅 [园区投标核心指标](file:///D:/AgentTeam/ar-work/prj_1/inputs/园区投标核心指标.md) 与 D:\\AgentTeam\\ar-work\\prj_1\\deliverables\\v0.1\\方案.md\n' +
+          '批注 ann_987654-abc 处理完成：bid_analyst -> tech_writer -> compliance_qa -> delivery_lead 已输出 v1.0 primary_deliverable 与 qa_report（inputs/补充材料.md，v0.1/旧稿.md）',
+      ),
+    ).toBe(
+      '已查阅 园区投标核心指标 与\n批注 处理完成：审标拆解员 -> 技术主笔 -> 合规质检 -> 交付统筹 已输出 v1.0 主交付文件 与 质量核验报告（补充材料，旧稿）',
+    )
 
     expect(
       sanitizeWatchCustomerSummary(

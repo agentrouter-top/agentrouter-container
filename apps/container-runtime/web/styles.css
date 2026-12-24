@@ -7470,8 +7470,8 @@ textarea {
   color: var(--color-indigo);
 }
 
-/* Narrow chat pane (e.g. 43% split on 1024-1280px): stack info above a left-aligned action row */
-@container (max-width: 470px) {
+/* Narrow chat pane (e.g. 43% split on 1024-1440px) or >= 3 actions: stack info cleanly above action row */
+@container (max-width: 600px) {
   .deliverable-file-card {
     flex-direction: column;
     align-items: stretch;
@@ -7481,6 +7481,16 @@ textarea {
   .deliverable-file-actions {
     justify-content: flex-start;
   }
+}
+
+.deliverable-file-card:has(.deliverable-file-actions > :nth-child(3)) {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.deliverable-file-card:has(.deliverable-file-actions > :nth-child(3)) .deliverable-file-actions {
+  justify-content: flex-start;
 }
 
 @media (max-width: 600px) {
@@ -14260,4 +14270,20 @@ button.crc-specialist-pill {
   .composer-dock {
     padding: 6px 10px calc(8px + env(safe-area-inset-bottom, 0px));
   }
+}
+
+@media (hover: none), (max-width: 1023px) {
+  .space-explorer-drop-hint {
+    display: none;
+  }
+}
+
+.msg-bubble .msg-para {
+  margin: 0;
+}
+
+.msg-bubble .msg-para + .msg-para,
+.msg-bubble .msg-para + .msg-list,
+.msg-bubble .msg-list + .msg-para {
+  margin-top: 6px;
 }
