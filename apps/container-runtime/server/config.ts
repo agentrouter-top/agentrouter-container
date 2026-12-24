@@ -296,6 +296,15 @@ export function loadContainerDefinition(
       )
     }
     definition = ContainerDefinitionSchema.parse(raw)
+    if (definition.agentProfile === undefined) {
+      const builtIn = getBuiltInRecipeMap().get(definition.id)
+      if (builtIn?.agentProfile) {
+        definition = ContainerDefinitionSchema.parse({
+          ...definition,
+          agentProfile: builtIn.agentProfile,
+        })
+      }
+    }
   } else if (!recipeId || recipeId === 'default' || recipeId === 'generic') {
     definition = DEFAULT_GENERIC_CONTAINER
   } else {
