@@ -1,9 +1,20 @@
 import { spawn } from 'node:child_process'
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { BID_DELIVERY_RECIPE_V1 } from '@agentrouter-top/container-protocol/recipes'
+import {
+  ABP_PROTOCOL_VERSION,
+  PLATFORM_CAPABILITY_CATALOG,
+  type Project,
+  type ProjectEvent,
+} from '@agentrouter-top/container-protocol'
+import {
+  BID_DELIVERY_RECIPE_V1,
+  SUPPLY_OPS_RECIPE_V1,
+} from '@agentrouter-top/container-protocol/recipes'
 import { AgentBridgeClient } from '../src/client.ts'
 import { parseCliArgs } from '../src/cli.ts'
 import { HeartbeatManager } from '../src/heartbeat.ts'
@@ -27,8 +38,10 @@ import {
   detectSafetyNetDispatch,
   extractAgyTranscriptSteps,
   extractStarterTemplateInfo,
+  formatEventForPrompt,
   getAgyTranscriptPath,
   hasNonVoiceInputFiles,
+  isActionableIntakeEvent,
   isExplicitArtifactEditOrAnalysisDirective,
   parseRunnerJsonOutput,
   parseStudioDispatchContent,
@@ -3899,5 +3912,644 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
     if (projAfter?.studioStatus?.summary) {
       expect(projAfter.studioStatus.summary).not.toMatch(leakPattern)
     }
+  })
+})
+
+describe('agent-bridge signal_received intake wakeup & formatting (Milestone D)', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  function makeSignalEvent(overrides: {
+    seq?: number
+    coalesced?: boolean
+    occurrenceCount?: number
+    eventId?: string
+    traceId?: string
+  } = {}): ProjectEvent {
+    const seq = overrides.seq ?? 1
+    return {
+      seq,
+      id: `evt_sig_${seq}`,
+      projectId: 'prj_ops_1',
+      actor: { role: 'system', id: 'signal_intake', name: '外部信号接入' },
+      createdAt: '2026-12-24T11:00:00.000Z',
+      payload: {
+        kind: 'signal_received',
+        eventId: overrides.eventId ?? `sig_${seq}`,
+        eventType: 'supply.channel.degraded.v1',
+        source: 'store-detector',
+        severity: 'critical',
+        subject: 'channel:42',
+        dedupeKey: 'channel:42:claude-sonnet:missing_message_stop',
+        traceId: overrides.traceId ?? `trc_${seq}`,
+        occurredAt: '2026-12-24T11:00:00.000Z',
+        caseId: 'case_ops_42',
+        coalesced: overrides.coalesced ?? false,
+        occurrenceCount: overrides.occurrenceCount ?? 1,
+        payload: {
+          probeType: 'missing_message_stop',
+          channelId: 42,
+          model: 'claude-sonnet-4-5',
+          errorRate: 0.37,
+        },
+      },
+    }
+  }
+
+  it('isActionableIntakeEvent returns true only for customer events or system signal_received events', () => {
+    const customerText: ProjectEvent = {
+      seq: 1,
+      id: 'evt_cust_1',
+      projectId: 'prj_1',
+      actor: { role: 'customer', id: 'sub_1', name: 'Customer' },
+      createdAt: '2026-12-24T11:00:00.000Z',
+      payload: { kind: 'text', body: 'Hello', format: 'plain', attachments: [] },
+    }
+    const signalEvt = makeSignalEvent({ seq: 2 })
+    const systemText: ProjectEvent = {
+      seq: 3,
+      id: 'evt_sys_text',
+      projectId: 'prj_1',
+      actor: { role: 'system', id: 'callback_worker', name: 'System' },
+      createdAt: '2026-12-24T11:00:00.000Z',
+      payload: { kind: 'text', body: '已回执', format: 'plain', attachments: [] },
+    }
+    const systemMilestone: ProjectEvent = {
+      seq: 4,
+      id: 'evt_sys_ms',
+      projectId: 'prj_1',
+      actor: { role: 'system', id: 'runtime', name: 'System' },
+      createdAt: '2026-12-24T11:00:00.000Z',
+      payload: { kind: 'milestone', stageId: 'signal_intake', label: 'Intake', status: 'started' },
+    }
+    const agentText: ProjectEvent = {
+      seq: 5,
+      id: 'evt_agent_1',
+      projectId: 'prj_1',
+      actor: { role: 'agent', id: 'watch-1', name: 'Agent' },
+      createdAt: '2026-12-24T11:00:00.000Z',
+      payload: { kind: 'text', body: 'Investigating', format: 'plain', attachments: [] },
+    }
+
+    expect(isActionableIntakeEvent(customerText)).toBe(true)
+    expect(isActionableIntakeEvent(signalEvt)).toBe(true)
+    expect(isActionableIntakeEvent(systemText)).toBe(false)
+    expect(isActionableIntakeEvent(systemMilestone)).toBe(false)
+    expect(isActionableIntakeEvent(agentText)).toBe(false)
+  })
+
+  it('formatEventForPrompt formats signal_received cleanly without crashing and includes all signal fields', () => {
+    const signalEvt = makeSignalEvent({
+      seq: 3,
+      coalesced: true,
+      occurrenceCount: 4,
+      traceId: 'trc_probe_999',
+    })
+
+    const formatted = formatEventForPrompt(signalEvt)
+    expect(formatted).toContain('- Event #3 (2026-12-24T11:00:00.000Z) by system:signal_intake [signal_received]')
+    expect(formatted).toContain('eventType=supply.channel.degraded.v1')
+    expect(formatted).toContain('severity=critical')
+    expect(formatted).toContain('subject=channel:42')
+    expect(formatted).toContain('dedupeKey=channel:42:claude-sonnet:missing_message_stop')
+    expect(formatted).toContain('traceId=trc_probe_999')
+    expect(formatted).toContain('caseId=case_ops_42')
+    expect(formatted).toContain('coalesced=true')
+    expect(formatted).toContain('occurrenceCount=4')
+    expect(formatted).toContain('Payload: {"probeType":"missing_message_stop","channelId":42,"model":"claude-sonnet-4-5","errorRate":0.37}')
+
+    // Verify card events continue formatting cleanly via [card]
+    const cardEvt: ProjectEvent = {
+      seq: 4,
+      id: 'evt_card_1',
+      projectId: 'prj_ops_1',
+      actor: { role: 'agent', id: 'watch-1', name: 'Lead' },
+      createdAt: '2026-12-24T11:01:00.000Z',
+      payload: {
+        kind: 'card',
+        cardId: 'crd_ops_1',
+        status: 'open',
+        card: {
+          type: 'approval_gate',
+          title: '切换通道审批',
+          summary: '请审批通道切换方案',
+          scopeItems: [{ label: '禁用异常通道 #42', included: true }],
+          requireCreditHold: false,
+          approveLabel: '批准执行',
+          reviseLabel: '调整方案',
+          rejectLabel: '驳回/维持现状',
+        },
+      },
+    }
+    expect(formatEventForPrompt(cardEvt)).toContain('[card] cardId=crd_ops_1 type=approval_gate status=open')
+
+    // Verify buildWatchPrompt & buildFrontdeskPrompt include formatted signal_received events cleanly
+    const opsProject: Project = {
+      id: 'prj_ops_1',
+      containerId: SUPPLY_OPS_RECIPE_V1.id,
+      subject: 'ops_operator',
+      title: 'channel:42 异常告警',
+      status: 'open',
+      workflowMode: 'direct',
+      paymentStatus: 'waived',
+      uploadUnlocked: true,
+      studioStatus: null,
+      usageSummary: null,
+      currentStageId: 'signal_intake',
+      intakeData: {},
+      mountedVaultProfileId: null,
+      claimedBy: null,
+      leaseExpiresAt: null,
+      activeHoldId: null,
+      lastEventSeq: 3,
+      createdAt: '2026-12-24T11:00:00.000Z',
+      updatedAt: '2026-12-24T11:00:00.000Z',
+    }
+    const syncResult = {
+      projectId: opsProject.id,
+      sandboxDir: '/tmp/prj_ops_1',
+      projectMetadataPath: '/tmp/prj_ops_1/project.json',
+      vaultProfilePath: null,
+      vaultItemsPath: null,
+      downloaded: [],
+      skipped: [],
+      vaultItemsCount: 0,
+      lastEventSeq: 3,
+    }
+    const watchPrompt = buildWatchPrompt({
+      container: SUPPLY_OPS_RECIPE_V1,
+      project: opsProject,
+      sandboxDir: '/tmp/prj_ops_1',
+      syncResult,
+      reason: 'new_project',
+      newCustomerEvents: [signalEvt],
+      conversationId: null,
+      priorHandledSeq: 0,
+      customInstructions: null,
+    })
+    expect(watchPrompt).toContain('[signal_received]')
+    expect(watchPrompt).toContain('dedupeKey=channel:42:claude-sonnet:missing_message_stop')
+
+    const frontdeskPrompt = buildFrontdeskPrompt({
+      container: SUPPLY_OPS_RECIPE_V1,
+      project: opsProject,
+      sandboxDir: '/tmp/prj_ops_1',
+      syncResult,
+      reason: 'customer_events',
+      newCustomerEvents: [signalEvt],
+      conversationId: null,
+      priorHandledSeq: 0,
+      studioStatus: {
+        state: 'idle',
+        currentTaskType: null,
+        currentTaskSummary: null,
+        startedAt: null,
+        lastCompletedSummary: null,
+        lastCompletedAt: null,
+        lastStatus: null,
+        lastError: null,
+        workerTurnCount: 0,
+        queuedDispatch: false,
+        updatedAt: '2026-12-24T11:00:00.000Z',
+      },
+      workerRunningNow: false,
+      customInstructions: null,
+    })
+    expect(frontdeskPrompt).toContain('[signal_received]')
+    expect(frontdeskPrompt).toContain('occurrenceCount=4')
+  })
+
+  it('wakes on initial + SSE coalesced signal_received events, triggers incremental deltas, and supports smartStartupSeed', async () => {
+    const bridgeToken = 'ar_brg_signal_e2e_secret'
+    const projects = new Map<string, Project>()
+    const eventsByProject = new Map<string, ProjectEvent[]>()
+    const sseSubscribers = new Map<string, Set<ServerResponse>>()
+
+    const pushSseEvent = (projectId: string, evt: ProjectEvent) => {
+      const subs = sseSubscribers.get(projectId)
+      if (!subs) return
+      const frame = `id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`
+      for (const res of subs) {
+        res.write(frame)
+      }
+    }
+
+    const emitProjectEvent = (
+      projectId: string,
+      input: { actor: ProjectEvent['actor']; payload: ProjectEvent['payload'] },
+    ): ProjectEvent => {
+      const list = eventsByProject.get(projectId) ?? []
+      const seq = list.length + 1
+      const evt: ProjectEvent = {
+        seq,
+        id: `evt_${projectId}_${seq}`,
+        projectId,
+        actor: input.actor,
+        createdAt: new Date().toISOString(),
+        payload: input.payload,
+      }
+      list.push(evt)
+      eventsByProject.set(projectId, list)
+      const proj = projects.get(projectId)
+      if (proj) {
+        proj.lastEventSeq = seq
+        proj.updatedAt = new Date().toISOString()
+      }
+      pushSseEvent(projectId, evt)
+      return evt
+    }
+
+    const httpServer = createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1')
+      const pathname = url.pathname
+      const method = req.method || 'GET'
+
+      const sendJson = (status: number, body: unknown) => {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify(body))
+      }
+
+      if (req.headers.authorization !== `Bearer ${bridgeToken}`) {
+        sendJson(401, { error: { code: 'unauthorized', message: 'Unauthorized' } })
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/bridge/v1/catalog') {
+        sendJson(200, {
+          protocolVersion: ABP_PROTOCOL_VERSION,
+          catalog: PLATFORM_CAPABILITY_CATALOG,
+          container: SUPPLY_OPS_RECIPE_V1,
+        })
+        return
+      }
+      if (method === 'GET' && pathname === '/api/bridge/v1/agent-profile') {
+        sendJson(404, { error: { code: 'not_found', message: 'No custom profile' } })
+        return
+      }
+      if (method === 'GET' && pathname === '/api/bridge/v1/projects') {
+        sendJson(200, { projects: Array.from(projects.values()) })
+        return
+      }
+
+      const match = pathname.match(/^\/api\/bridge\/v1\/projects\/([^/]+)(\/.*)?$/)
+      if (!match) {
+        sendJson(404, { error: { code: 'not_found', message: 'Route not found' } })
+        return
+      }
+      const projectId = decodeURIComponent(match[1]!)
+      const sub = match[2] ?? ''
+      const proj = projects.get(projectId)
+      if (!proj) {
+        sendJson(404, { error: { code: 'project_not_found', message: 'Project not found' } })
+        return
+      }
+
+      if (method === 'POST' && sub === '/claim') {
+        let raw = ''
+        req.on('data', (c) => { raw += c })
+        req.on('end', () => {
+          const body = JSON.parse(raw || '{}') as { agentId?: string; leaseTtlSeconds?: number }
+          const leaseTtlSeconds = body.leaseTtlSeconds ?? 300
+          const leaseExpiresAt = new Date(Date.now() + leaseTtlSeconds * 1000).toISOString()
+          proj.claimedBy = body.agentId ?? 'signal-watch'
+          proj.leaseExpiresAt = leaseExpiresAt
+          if (proj.status === 'open') proj.status = 'claimed'
+          sendJson(200, { project: proj, leaseTtlSeconds, leaseExpiresAt })
+        })
+        return
+      }
+      if (method === 'POST' && sub === '/heartbeat') {
+        const leaseExpiresAt = new Date(Date.now() + 300_000).toISOString()
+        proj.leaseExpiresAt = leaseExpiresAt
+        sendJson(200, { projectId, agentId: proj.claimedBy ?? 'signal-watch', leaseExpiresAt })
+        return
+      }
+      if (method === 'GET' && sub === '/sandbox') {
+        sendJson(200, { project: proj, files: [], vault: null })
+        return
+      }
+      if (method === 'GET' && sub === '/spaces') {
+        sendJson(200, {
+          projectId,
+          ownerSubject: proj.subject,
+          sharedStudio: [],
+          sharedCustomer: [],
+          projectFiles: [],
+        })
+        return
+      }
+      if (method === 'GET' && sub === '/events') {
+        const afterSeq = Number(url.searchParams.get('afterSeq') ?? '0')
+        const all = eventsByProject.get(projectId) ?? []
+        const filtered = all.filter((e) => e.seq > afterSeq)
+        sendJson(200, {
+          projectId,
+          events: filtered,
+          lastSeq: all.length > 0 ? all[all.length - 1]!.seq : 0,
+          hasMore: false,
+        })
+        return
+      }
+      if (method === 'POST' && sub === '/events') {
+        let raw = ''
+        req.on('data', (c) => { raw += c })
+        req.on('end', () => {
+          const body = JSON.parse(raw || '{}') as { payload: ProjectEvent['payload'] }
+          const evt = emitProjectEvent(projectId, {
+            actor: { role: 'agent', id: 'signal-watch', name: 'Ops Agent' },
+            payload: body.payload,
+          })
+          sendJson(201, { event: evt, deduplicated: false })
+        })
+        return
+      }
+      if (method === 'GET' && sub === '/events/stream') {
+        const afterSeq = Number(url.searchParams.get('afterSeq') ?? '0')
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        })
+        res.write(': connected\n\n')
+        const all = eventsByProject.get(projectId) ?? []
+        for (const evt of all) {
+          if (evt.seq > afterSeq) {
+            res.write(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
+          }
+        }
+        let subs = sseSubscribers.get(projectId)
+        if (!subs) {
+          subs = new Set()
+          sseSubscribers.set(projectId, subs)
+        }
+        subs.add(res)
+        req.on('close', () => {
+          subs?.delete(res)
+        })
+        return
+      }
+      if (method === 'POST' && sub === '/usage') {
+        sendJson(200, {
+          project: proj,
+          appliedSteps: 0,
+          deltaBillableTokens: 0,
+          chargedCredits: 0,
+          ledgerEntry: null,
+        })
+        return
+      }
+      if (method === 'POST' && sub === '/studio-status') {
+        sendJson(200, {
+          project: proj,
+          studioStatus: {
+            state: 'idle',
+            taskType: null,
+            summary: null,
+            startedAt: null,
+            updatedAt: new Date().toISOString(),
+            coordinatorStage: null,
+            activeWave: null,
+            specialists: [],
+          },
+        })
+        return
+      }
+      sendJson(404, { error: { code: 'not_found', message: `Unhandled ${method} ${pathname}` } })
+    })
+
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()))
+    const port = (httpServer.address() as AddressInfo).port
+    const baseUrl = `http://127.0.0.1:${port}`
+    cleanups.push(async () => {
+      for (const subs of sseSubscribers.values()) {
+        for (const res of subs) res.end()
+      }
+      httpServer.closeAllConnections?.()
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()))
+    })
+
+    const addProject = (id: string, title: string): Project => {
+      const now = new Date().toISOString()
+      const p: Project = {
+        id,
+        containerId: SUPPLY_OPS_RECIPE_V1.id,
+        subject: 'ops_operator',
+        title,
+        status: 'open',
+        workflowMode: 'direct',
+        paymentStatus: 'waived',
+        uploadUnlocked: true,
+        studioStatus: null,
+        usageSummary: null,
+        currentStageId: 'signal_intake',
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: null,
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 0,
+        createdAt: now,
+        updatedAt: now,
+      }
+      projects.set(id, p)
+      eventsByProject.set(id, [])
+      return p
+    }
+
+    // Project 1: brand-new signal project (1 initial signal_received)
+    addProject('prj_sig_live', 'Channel #42 Degraded')
+    emitProjectEvent('prj_sig_live', {
+      actor: { role: 'system', id: 'signal_intake', name: '外部信号接入' },
+      payload: makeSignalEvent({ seq: 1, coalesced: false, occurrenceCount: 1 }).payload,
+    })
+
+    // Project 2: pre-existing agent reply (seq 2) + unanswered coalesced signal_received (seq 3) -> smartStartupSeed triggers!
+    addProject('prj_sig_seed_unanswered', 'Seeded Unanswered Signal')
+    emitProjectEvent('prj_sig_seed_unanswered', {
+      actor: { role: 'system', id: 'signal_intake', name: '外部信号接入' },
+      payload: makeSignalEvent({ seq: 1, coalesced: false, occurrenceCount: 1 }).payload,
+    })
+    emitProjectEvent('prj_sig_seed_unanswered', {
+      actor: { role: 'agent', id: 'signal-watch', name: 'Ops Agent' },
+      payload: { kind: 'text', body: 'Initial triage complete', format: 'plain', attachments: [] },
+    })
+    emitProjectEvent('prj_sig_seed_unanswered', {
+      actor: { role: 'system', id: 'signal_intake', name: '外部信号接入' },
+      payload: makeSignalEvent({ seq: 3, coalesced: true, occurrenceCount: 2, traceId: 'trc_seed_3' }).payload,
+    })
+
+    // Project 3: pre-existing signal (seq 1) already answered by agent (seq 2) -> smartStartupSeed seeds idle!
+    addProject('prj_sig_seed_idle', 'Seeded Already Answered Signal')
+    emitProjectEvent('prj_sig_seed_idle', {
+      actor: { role: 'system', id: 'signal_intake', name: '外部信号接入' },
+      payload: makeSignalEvent({ seq: 1, coalesced: false, occurrenceCount: 1 }).payload,
+    })
+    emitProjectEvent('prj_sig_seed_idle', {
+      actor: { role: 'agent', id: 'signal-watch', name: 'Ops Agent' },
+      payload: { kind: 'text', body: 'Already handled', format: 'plain', attachments: [] },
+    })
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-signal-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+    const workDir = path.join(tmpRoot, 'ar-work')
+
+    const recordedTurns: Array<{
+      projectId: string
+      reason: string
+      seqs: number[]
+      promptText: string
+    }> = []
+    let resolveSseTurn2: (() => void) | null = null
+    const sseTurn2Done = new Promise<void>((resolve) => {
+      resolveSseTurn2 = resolve
+    })
+    let sseTurn2Triggered = false
+
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: bridgeToken,
+        agentId: 'signal-watch',
+        workDir,
+        mode: 'dual',
+        // Long poll interval proves real-time SSE handles coalesced signal_received immediately
+        pollIntervalMs: 60_000,
+        useSse: true,
+        emitCoordinatorReceipts: false,
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        recordedTurns.push({
+          projectId: req.project.id,
+          reason: req.reason,
+          seqs: req.newCustomerEvents.map((e) => e.seq),
+          promptText: req.promptText,
+        })
+        if (req.project.id === 'prj_sig_live' && req.reason === 'customer_events' && !sseTurn2Triggered) {
+          sseTurn2Triggered = true
+          resolveSseTurn2?.()
+        }
+        return {
+          exitCode: 0,
+          conversationId: req.conversationId ?? `conv_${req.project.id}`,
+          durationMs: 5,
+        }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    const startPromise = daemon.start()
+
+    // Wait for initial sweep turns + SSE subscription on prj_sig_live
+    const deadline = Date.now() + 5_000
+    while (
+      (!daemon.getActiveSseProjects().includes('prj_sig_live') || recordedTurns.length < 2) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+
+    expect(daemon.getActiveSseProjects()).toContain('prj_sig_live')
+    // Project 3 (already answered) must be seeded idle with 0 turns!
+    const idleState = await readWatchState(workDir, 'prj_sig_seed_idle')
+    expect(idleState).not.toBeNull()
+    expect(idleState!.lastHandledSeq).toBe(2)
+    expect(idleState!.turnCount).toBe(0)
+    expect(recordedTurns.some((t) => t.projectId === 'prj_sig_seed_idle')).toBe(false)
+
+    // Project 1 (brand-new) and Project 2 (unanswered coalesced signal) both triggered!
+    const p1Turn1 = recordedTurns.find((t) => t.projectId === 'prj_sig_live')
+    expect(p1Turn1).toBeDefined()
+    expect(p1Turn1!.reason).toBe('new_project')
+    expect(p1Turn1!.seqs).toEqual([1])
+    expect(p1Turn1!.promptText).toContain('[signal_received]')
+    expect(p1Turn1!.promptText).toContain('occurrenceCount=1')
+
+    const p2Turn1 = recordedTurns.find((t) => t.projectId === 'prj_sig_seed_unanswered')
+    expect(p2Turn1).toBeDefined()
+    expect(p2Turn1!.reason).toBe('customer_events')
+    expect(p2Turn1!.seqs).toEqual([3])
+    expect(p2Turn1!.promptText).toContain('coalesced=true occurrenceCount=2')
+    expect(p2Turn1!.promptText).toContain('traceId=trc_seed_3')
+
+    // Give server a brief tick to settle SSE socket before pushing a coalesced signal_received
+    await new Promise((r) => setTimeout(r, 40))
+
+    const sentAt = Date.now()
+    emitProjectEvent('prj_sig_live', {
+      actor: { role: 'system', id: 'signal_intake', name: '外部信号接入' },
+      payload: makeSignalEvent({
+        seq: 2,
+        coalesced: true,
+        occurrenceCount: 2,
+        eventId: 'sig_coalesced_2',
+        traceId: 'trc_coalesced_2',
+      }).payload,
+    })
+
+    await sseTurn2Done
+    expect(Date.now() - sentAt).toBeLessThan(1_000)
+
+    // Wait briefly for Turn 2 state persistence
+    const stateDeadline = Date.now() + 2_000
+    while (Date.now() < stateDeadline) {
+      const s = await readWatchState(workDir, 'prj_sig_live')
+      if (s && s.lastHandledSeq >= 2) break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+
+    const p1Turn2 = recordedTurns.find(
+      (t) => t.projectId === 'prj_sig_live' && t.reason === 'customer_events',
+    )
+    expect(p1Turn2).toBeDefined()
+    expect(p1Turn2!.seqs).toEqual([2])
+    expect(p1Turn2!.promptText).toContain('coalesced=true occurrenceCount=2')
+    expect(p1Turn2!.promptText).toContain('traceId=trc_coalesced_2')
+
+    // Emit two rapid coalesced signal_received events and trigger an incremental delta poll
+    // (simulating bursts coalesced into one delta batch without skipping any seq)
+    emitProjectEvent('prj_sig_live', {
+      actor: { role: 'system', id: 'signal_intake', name: '外部信号接入' },
+      payload: makeSignalEvent({
+        seq: 3,
+        coalesced: true,
+        occurrenceCount: 3,
+        eventId: 'sig_coalesced_3',
+        traceId: 'trc_coalesced_3',
+      }).payload,
+    })
+    emitProjectEvent('prj_sig_live', {
+      actor: { role: 'system', id: 'signal_intake', name: '外部信号接入' },
+      payload: makeSignalEvent({
+        seq: 4,
+        coalesced: true,
+        occurrenceCount: 4,
+        eventId: 'sig_coalesced_4',
+        traceId: 'trc_coalesced_4',
+      }).payload,
+    })
+
+    const deltaPollDeadline = Date.now() + 3_000
+    while (Date.now() < deltaPollDeadline) {
+      const s = await readWatchState(workDir, 'prj_sig_live')
+      if (s && s.lastHandledSeq >= 4) break
+      await new Promise((r) => setTimeout(r, 20))
+    }
+
+    const finalP1State = await readWatchState(workDir, 'prj_sig_live')
+    expect(finalP1State!.lastHandledSeq).toBe(4)
+    const allP1Seqs = recordedTurns
+      .filter((t) => t.projectId === 'prj_sig_live')
+      .flatMap((t) => t.seqs)
+    expect(allP1Seqs).toEqual([1, 2, 3, 4])
+
+    await daemon.stop()
+    await startPromise
   })
 })

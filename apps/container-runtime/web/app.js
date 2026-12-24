@@ -22,6 +22,7 @@ import {
   formatYuanShort,
   getUsageSummary,
   hasActiveMonthlyPass,
+  isBillingEnabled,
   isNonChatEventKind,
   isPaygContainer,
   isProjectClosed,
@@ -65,6 +66,7 @@ import {
   registerCanvasViewer,
 } from './modules/workspace-canvas.js'
 import { registerDocumentViewers } from './modules/viewers/doc-canvas-viewer.js'
+import { registerOpsViewers } from './modules/viewers/ops-canvas-viewer.js'
 
 const el = (id) => document.getElementById(id)
 
@@ -360,6 +362,11 @@ function setComposerMode(mode) {
 }
 
 function renderQuotaSurfaces() {
+  if (!isBillingEnabled(state.definition)) {
+    el('quota-banner')?.classList.add('hidden')
+    el('studio-quota-section')?.classList.add('hidden')
+    return
+  }
   const activeProj = state.activeProject
   const usageSummary = activeProj ? getUsageSummary(activeProj) : null
   renderQuotaBanner(el('quota-banner'), {
@@ -384,19 +391,30 @@ function renderQuotaSurfaces() {
 function updateComposerLockAndDisabled() {
   const inWorkroom = state.viewMode === 'workroom'
   const inWelcome = state.viewMode === 'welcome'
-  const showComposer = inWorkroom || inWelcome
+  const storefrontEnabled = state.definition?.canvasPolicy?.storefrontEnabled !== false
+  const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
+  const showComposer = inWorkroom || (inWelcome && storefrontEnabled)
   el('composer-dock')?.classList.toggle('hidden', !showComposer)
 
   const proj = state.activeProject
   const purged = Boolean(proj?.purgedAt)
   const closed = inWorkroom && isProjectClosed(proj)
   const quotaBlocked = inWorkroom && isProjectQuotaBlocked(proj)
-  const composerDisabled = purged || closed || quotaBlocked
+  const operatorBlocked = isOperatorShared && (!state.me?.authenticated || Boolean(state.me?.isGuest))
+  const composerDisabled = purged || closed || quotaBlocked || operatorBlocked
   const immediateUploadWelcome = isPaygContainer(state.definition) || hasActiveMonthlyPass(state.billing)
   const locked = inWelcome ? !immediateUploadWelcome : isUploadLocked(proj)
 
+  const isOpsCanvas = state.definition?.canvasPluginId === 'ops-canvas'
+  const keepOpsAttachVisible = isOpsCanvas && !locked
+
   el('btn-composer-lock')?.classList.toggle('hidden', !locked || composerDisabled)
-  el('lbl-composer-attach')?.classList.toggle('hidden', locked || composerDisabled)
+  const attachLbl = el('lbl-composer-attach')
+  if (attachLbl) {
+    attachLbl.classList.toggle('hidden', (locked || composerDisabled) && !keepOpsAttachVisible)
+    attachLbl.classList.toggle('is-disabled', composerDisabled)
+    attachLbl.setAttribute('aria-disabled', String(composerDisabled))
+  }
 
   if (el('chat-input')) {
     el('chat-input').disabled = composerDisabled
@@ -409,7 +427,13 @@ function updateComposerLockAndDisabled() {
           : '本项目当前额度已暂停，暂无法发送新消息（历史与成稿下载不受影响）'
       : '输入消息或补充要求…'
   }
-  if (el('btn-chat-send')) el('btn-chat-send').disabled = composerDisabled
+  const hasDraft = Boolean(
+    el('chat-input')?.value?.trim() ||
+      (Array.isArray(state.composerPendingFiles) && state.composerPendingFiles.length > 0),
+  )
+  if (el('btn-chat-send')) {
+    el('btn-chat-send').disabled = composerDisabled || (isOpsCanvas && !hasDraft)
+  }
   if (el('btn-hold-talk')) el('btn-hold-talk').disabled = composerDisabled
   if (el('composer-file-input')) el('composer-file-input').disabled = composerDisabled
 }
@@ -585,12 +609,24 @@ function openFileInWorkspaceCanvas(fileOrId, options = {}) {
 }
 
 function applyBranding(def) {
+  const storefrontEnabled = def?.canvasPolicy?.storefrontEnabled !== false
   const rawTitle = (def?.branding?.title || def?.name || '标书智能交付空间').trim()
-  const fullTitle = rawTitle.startsWith('序章') ? rawTitle : `序章 · ${rawTitle}`
+  const fullTitle = storefrontEnabled
+    ? (rawTitle.startsWith('序章') ? rawTitle : `序章 · ${rawTitle}`)
+    : rawTitle
   document.title = fullTitle
   if (def?.branding?.locale) {
     document.documentElement.lang = def.branding.locale
   }
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.dataset.canvasPlugin = def?.canvasPluginId || ''
+    document.body.dataset.storefrontEnabled = String(storefrontEnabled)
+  }
+
+  el('btn-back-storefront')?.classList.toggle('hidden', !storefrontEnabled)
+  const hideQuickUpload =
+    !storefrontEnabled && Array.isArray(def?.intake?.fields) && def.intake.fields.length === 0
+  el('btn-quick-upload')?.classList.toggle('hidden', hideQuickUpload)
 
   const sfWordmark = document.querySelector('.sf-brand-wordmark')
   if (sfWordmark) {
@@ -600,10 +636,15 @@ function applyBranding(def) {
   const brandTitle = el('brand-title')
   if (brandTitle) brandTitle.textContent = fullTitle
 
+  const billingEnabled = isBillingEnabled(def)
   const zeroCost = isZeroCostContainer(def) && !isPaygContainer(def)
   const lockBtn = el('btn-composer-lock')
   if (lockBtn) {
-    const labelText = zeroCost ? '确认方案后可传文件' : '付款后可传文件'
+    const labelText = !billingEnabled
+      ? '确认后可上传文件'
+      : zeroCost
+        ? '确认方案后可传文件'
+        : '付款后可传文件'
     lockBtn.title = labelText
     lockBtn.setAttribute('aria-label', labelText)
   }
@@ -623,8 +664,15 @@ function setAccountPillSplit(lbl, prefix, suffix) {
 function renderTopbarAccountPill() {
   const lbl = el('account-pill-label')
   if (!lbl) return
+  const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
   if (!state.me?.authenticated) {
-    lbl.textContent = '登录 / 账户'
+    lbl.textContent = isOperatorShared ? '操作员登录' : '登录 / 账户'
+    return
+  }
+  if (!isBillingEnabled(state.definition)) {
+    lbl.textContent = state.me.isGuest
+      ? (isOperatorShared ? '受限访客' : '体验账户')
+      : state.me.name || state.me.subject || '已登录操作员'
     return
   }
   const activeAcc = state.billing?.activeAccount
@@ -696,6 +744,7 @@ function refreshAccountAndProjectDrawers() {
   renderProjectSwitcher(el('projects-drawer-body'), {
     projects: state.projects,
     activeProjectId: state.activeProjectId,
+    definition: state.definition,
     sharedCount,
     onSelectProject: (projectId) => {
       closeAllDrawers()
@@ -713,18 +762,35 @@ function refreshAccountAndProjectDrawers() {
       closeAllDrawers()
       openStudioProgressDrawer('shared')
     },
+    onRefreshProjects: () => {
+      void refreshProjectsOnly().then(() => {
+        if (state.projects.length > 0 && !state.activeProjectId) {
+          closeAllDrawers()
+          void openProject(state.projects[0].id)
+        }
+      })
+    },
   })
 
   renderAccountSection(el('account-drawer-section'), {
     me: state.me,
+    definition: state.definition,
     projects: state.projects,
     credits: state.credits,
     billing: state.billing,
     onBindRegister: async (payload) => {
       await api.registerLocalAccount(payload)
-      showToast('账号绑定成功，您的历史记录与文件已保留')
+      showToast(
+        state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
+          ? '操作员账号已注册并登录'
+          : '账号绑定成功，您的历史记录与文件已保留',
+      )
       await refreshSessionData()
       refreshAccountAndProjectDrawers()
+      if (state.definition?.spacePolicy?.workspaceAccess === 'operator_shared') {
+        closeAllDrawers()
+        await enterWorkroomSmart()
+      }
     },
     onLogin: async (payload) => {
       await api.loginLocalAccount(payload.username, payload.password)
@@ -817,6 +883,31 @@ const WTG_CATEGORIES = [
 ]
 
 function renderWelcomeTemplateGallery() {
+  const templateGalleryEl = document.querySelector('#view-welcome .welcome-template-gallery')
+  const emptyQueueEl = el('welcome-empty-queue')
+  const storefrontEnabled = state.definition?.canvasPolicy?.storefrontEnabled !== false
+  const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
+
+  if (!storefrontEnabled) {
+    templateGalleryEl?.classList.add('hidden')
+    el('wtg-filters')?.classList.add('hidden')
+    el('wtg-grid')?.classList.add('hidden')
+    emptyQueueEl?.classList.remove('hidden')
+    const emptyCopy = el('ops-empty-copy')
+    if (emptyCopy && state.definition?.branding?.welcomeCopy) {
+      emptyCopy.textContent = state.definition.branding.welcomeCopy
+    }
+    const needsOperatorLogin = isOperatorShared && (!state.me?.authenticated || Boolean(state.me?.isGuest))
+    el('btn-ops-open-login')?.classList.toggle('hidden', !needsOperatorLogin)
+    el('btn-ops-refresh-queue')?.classList.toggle('hidden', needsOperatorLogin)
+    return
+  }
+
+  templateGalleryEl?.classList.remove('hidden')
+  el('wtg-filters')?.classList.remove('hidden')
+  el('wtg-grid')?.classList.remove('hidden')
+  emptyQueueEl?.classList.add('hidden')
+
   const filtersEl = el('wtg-filters')
   const gridEl = el('wtg-grid')
   if (!gridEl) return
@@ -961,6 +1052,7 @@ async function startProjectFromTemplate(templateOrId) {
     showBanner('')
 
     workspaceCanvas?.setProjectContext({
+      definition: state.definition,
       project: state.activeProject,
       files: state.activeFiles,
       events: state.events,
@@ -1037,7 +1129,9 @@ async function refreshSharedSpaces() {
 
 async function refreshSessionData() {
   state.me = await api.getMe()
-  if (!state.me.authenticated) {
+  const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
+  const billingEnabled = isBillingEnabled(state.definition)
+  if (!state.me.authenticated || (isOperatorShared && state.me.isGuest)) {
     state.credits = null
     state.billing = null
     state.orgUsage = null
@@ -1054,12 +1148,17 @@ async function refreshSessionData() {
     return
   }
 
+  const vaultEnabled = Boolean(
+    state.definition?.vaultSchema || state.definition?.intake?.vaultMount?.enabled,
+  )
   const [creditsRes, billingRes, projectsRes, vaultRes, spacesRes] = await Promise.all([
-    api.getCredits(),
-    api.getBillingSummary().catch(() => null),
+    billingEnabled ? api.getCredits() : Promise.resolve(null),
+    billingEnabled ? api.getBillingSummary().catch(() => null) : Promise.resolve(null),
     api.listProjects(),
-    api.listVaultProfiles(),
-    api.getSharedSpaces().catch(() => ({ studioFiles: [], customerFiles: [] })),
+    vaultEnabled ? api.listVaultProfiles() : Promise.resolve({ profiles: [] }),
+    state.definition?.spacePolicy?.sharedSpaceEnabled !== false
+      ? api.getSharedSpaces().catch(() => ({ studioFiles: [], customerFiles: [] }))
+      : Promise.resolve({ studioFiles: [], customerFiles: [] }),
   ])
   state.credits = creditsRes
   state.billing = billingRes
@@ -1090,6 +1189,17 @@ async function refreshSessionData() {
 }
 
 async function ensureGuestAuthenticated() {
+  const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
+  if (isOperatorShared) {
+    if (state.me?.authenticated && !state.me?.isGuest) return state.me
+    if (state.me?.authMode === 'oidc') {
+      enterWorkroomLayer()
+      setViewMode('oidc-gate')
+      throw new Error('请先完成统一身份认证登录')
+    }
+    openOperatorAuthModal()
+    throw new Error('请先登录操作员账号')
+  }
   if (state.me?.authenticated) return state.me
   if (state.me?.authMode === 'oidc') {
     enterWorkroomLayer()
@@ -1152,6 +1262,7 @@ function syncL1InlineStatusInPlace(teamState) {
 
 function shouldPollFallback() {
   if (!state.activeProjectId || state.viewMode !== 'workroom') return false
+  if (isProjectClosed(state.activeProject)) return false
   return Boolean(
     state.awaitingFrontdesk ||
       state.studioStatus?.state === 'running' ||
@@ -1215,7 +1326,10 @@ function applyIncomingProjectEvent(evt) {
   state.closeSse?.updateCursor?.(state.lastSeq)
 
   const kind = evt.payload?.kind
-  if (isSubstantiveAgentReply(evt)) {
+  if (
+    isSubstantiveAgentReply(evt) ||
+    (evt.actor?.role === 'system' && evt.payload?.meta?.callbackStatus === 'sent')
+  ) {
     state.awaitingFrontdesk = false
     state.coordinatorReceiptState = null
   } else if (kind === 'coordinator_receipt') {
@@ -1343,6 +1457,7 @@ async function openProject(projectId) {
   state.liveOpsExpanded = false
 
   workspaceCanvas?.setProjectContext({
+    definition: state.definition,
     project: state.activeProject,
     files: state.activeFiles,
     events: state.events,
@@ -1359,13 +1474,24 @@ async function openProject(projectId) {
   refreshAccountAndProjectDrawers()
   connectWorkroomSse(projectId)
 
-  // On desktop, auto-open the latest deliverable / starter template so returning to a project is also zero-cliff
+  // On desktop, auto-open the latest deliverable / starter template / primary plugin canvas so returning is zero-cliff
   if (window.innerWidth >= 1024 && !workspaceCanvas?.isOpen()) {
     const starterFileId = detail.project?.intakeData?.starterTemplateFileId
     const defaultTarget =
       workspaceCanvas?.getDefaultOpenFile() ||
       (starterFileId ? state.activeFiles.find((f) => f.id === starterFileId) : null)
-    if (defaultTarget && (starterFileId || defaultTarget.area === 'deliverables')) {
+    const primaryFilenames = state.definition?.canvasPolicy?.primaryArtifactFilenames || []
+    const autoOpenPlugin =
+      Boolean(state.definition?.canvasPolicy?.autoOpenOnDesktop) &&
+      Boolean(state.definition?.canvasPluginId) &&
+      state.definition?.canvasPluginId !== 'doc-canvas'
+    if (
+      defaultTarget &&
+      (starterFileId ||
+        defaultTarget.area === 'deliverables' ||
+        primaryFilenames.includes(defaultTarget.filename) ||
+        (autoOpenPlugin && (defaultTarget.area === 'inputs' || defaultTarget.isVirtualOpsCanvas)))
+    ) {
       void openFileInWorkspaceCanvas(defaultTarget)
     }
   }
@@ -1422,6 +1548,13 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
       state.coordinatorReceiptState = null
     }
   }
+  if (
+    state.activeProject?.status === 'completed' ||
+    state.activeProject?.status === 'cancelled'
+  ) {
+    state.awaitingFrontdesk = false
+    state.coordinatorReceiptState = null
+  }
 
   if (wasConsult && !prevUnlocked && detail.project?.uploadUnlocked) {
     showBanner('上传通道已开启，您现在可以随时上传项目文件或补充材料。', 'ok')
@@ -1438,7 +1571,7 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
 }
 
 async function refreshCreditsAndSync() {
-  if (!state.me?.authenticated) return
+  if (!state.me?.authenticated || !isBillingEnabled(state.definition)) return
   const [creditsRes, billingRes] = await Promise.all([
     api.getCredits(),
     api.getBillingSummary().catch(() => null),
@@ -1494,7 +1627,23 @@ function renderWorkroomChrome() {
   if (proj.purgedAt) {
     showBanner('此项目已清理，云端文件已删除。', 'info')
   } else if (proj.status === 'completed') {
-    showBanner('此项目已完成验收归档，感谢您的信任。', 'ok')
+    const isOpsCanvas = state.definition?.canvasPluginId === 'ops-canvas'
+    const hasOpsDecidedTimeline =
+      isOpsCanvas &&
+      (state.events || []).some(
+        (e) =>
+          e?.payload?.meta?.callbackStatus === 'sent' ||
+          e?.payload?.kind === 'card_response',
+      )
+    if (proj.intakeData?.signalCase?.status === 'recovered_upstream') {
+      showBanner('上游渠道探针已恢复正常，本工单关联门禁已自动失效归档。', 'ok')
+    } else if (hasOpsDecidedTimeline) {
+      showBanner('')
+    } else if (!isBillingEnabled(state.definition)) {
+      showBanner('此工单已完成审批并已回执。', 'ok')
+    } else {
+      showBanner('此项目已完成验收归档，感谢您的信任。', 'ok')
+    }
   }
 
   refreshFrontdeskIndicator()
@@ -1502,6 +1651,7 @@ function renderWorkroomChrome() {
   updateComposerLockAndDisabled()
 
   workspaceCanvas?.setProjectContext({
+    definition: state.definition,
     project: proj,
     files: state.activeFiles,
     events: state.events,
@@ -1542,8 +1692,8 @@ function renderTeamOpsSurfaces() {
     definition: state.definition,
     studioStatus: state.studioStatus,
     events: state.events,
-    awaitingFrontdesk: state.awaitingFrontdesk,
-    coordinatorReceiptState: state.coordinatorReceiptState,
+    awaitingFrontdesk: isProjectClosed(state.activeProject) ? false : state.awaitingFrontdesk,
+    coordinatorReceiptState: isProjectClosed(state.activeProject) ? null : state.coordinatorReceiptState,
   })
   state.canvasActivities = teamState.canvasActivities
 
@@ -2079,23 +2229,26 @@ function renderTimeline() {
       const pill = document.createElement('div')
       pill.className = 'card-response-pill'
       pill.dataset.eventSeq = String(evt.seq)
+      const billingEnabled = isBillingEnabled(state.definition)
       const zeroCost = isZeroCostContainer(state.definition) && !isPaygContainer(state.definition)
       const actionLabels = {
-        approve:
-          zeroCost || !(typeof payload.chargedCredits === 'number' && payload.chargedCredits > 0)
+        approve: !billingEnabled
+          ? '已批准执行'
+          : zeroCost || !(typeof payload.chargedCredits === 'number' && payload.chargedCredits > 0)
             ? '已确认方案并开始'
             : '已确认方案并完成下单',
-        request_revision: '已申请调整方案',
-        reject: '已取消本次委托',
+        request_revision: billingEnabled ? '已申请调整方案' : '已退回复核',
+        reject: !billingEnabled ? '已驳回并维持现状' : '已取消本次委托',
         submit: '已提交补充信息',
         accept: '已确认验收成稿',
         request_changes: '已提交修改意见',
         commit_vault: '已存入企业资料库',
         dismiss: '已跳过资料库保存',
       }
+      const isOpsCanvas = state.definition?.canvasPluginId === 'ops-canvas'
       const parts = [actionLabels[payload.action] || `已完成操作 (${payload.action})`]
-      if (payload.comment) parts.push(`说明：${payload.comment}`)
-      if (typeof payload.chargedCredits === 'number' && payload.chargedCredits > 0) {
+      if (payload.comment && !isOpsCanvas) parts.push(`说明：${payload.comment}`)
+      if (billingEnabled && typeof payload.chargedCredits === 'number' && payload.chargedCredits > 0) {
         parts.push(`托管 ${formatYuanShort(payload.chargedCredits)}`)
       }
       pill.textContent = parts.join(' · ')
@@ -2121,7 +2274,13 @@ function renderTimeline() {
     } else if (role === 'agent') {
       senderName.textContent = lane === 'worker' ? '协作团队' : '专属顾问'
     } else {
-      senderName.textContent = '工作室通知'
+      senderName.textContent =
+        evt.actor?.name ||
+        (payload.kind === 'signal_received'
+          ? '外部信号接入'
+          : payload.meta?.callbackStatus
+            ? '执行回执通知'
+            : '工作室通知')
     }
     const timeSpan = document.createElement('span')
     timeSpan.textContent = formatTime(evt.createdAt)
@@ -2133,7 +2292,7 @@ function renderTimeline() {
       const voiceAtts = attachments.filter(isVoiceAttachment)
       const fileAtts = attachments.filter((a) => !isVoiceAttachment(a))
       const suppressTextBubble = isAutoVoicePlaceholderBody(payload.body, attachments)
-      const cleanBody =
+      let cleanBody =
         role === 'agent'
           ? sanitizeCustomerText(payload.body, {
               fileMap: fileNameMap,
@@ -2143,6 +2302,14 @@ function renderTimeline() {
               .replace(/槽位/g, '待完善项')
               .replace(/1\s*键/g, '一键')
           : payload.body
+      if (
+        state.definition?.canvasPluginId === 'ops-canvas' &&
+        role === 'system' &&
+        typeof cleanBody === 'string' &&
+        (payload.meta?.callbackStatus || evt.actor?.name === '审批回执')
+      ) {
+        cleanBody = cleanBody.replace(/^已回执[：:]\s*/, '')
+      }
 
       if (!suppressTextBubble || fileAtts.length > 0) {
         const bubble = document.createElement('div')
@@ -2404,6 +2571,56 @@ function renderTimeline() {
         card.appendChild(foot)
       }
       row.appendChild(card)
+    } else if (payload.kind === 'signal_received') {
+      const sigCard = document.createElement('div')
+      const sevKey = String(payload.severity || 'warn').toLowerCase()
+      const sevLabels = {
+        critical: '严重 · CRITICAL',
+        warn: '告警 · WARN',
+        info: '提示 · INFO',
+      }
+      sigCard.className = `signal-timeline-card severity-${sevKey}`
+      sigCard.dataset.signalEventId = payload.eventId || ''
+
+      const head = document.createElement('div')
+      head.className = 'signal-tl-head'
+      const sevBadge = document.createElement('span')
+      sevBadge.className = `ops-severity-pill severity-${sevKey}`
+      sevBadge.textContent = sevLabels[sevKey] || sevKey.toUpperCase()
+      const typeEl = document.createElement('code')
+      typeEl.className = 'signal-tl-type'
+      typeEl.textContent = payload.eventType || 'signal'
+      const coalBadge = document.createElement('span')
+      coalBadge.className = `signal-tl-coalesce${payload.coalesced ? ' is-coalesced' : ''}`
+      coalBadge.textContent = payload.coalesced ? '合单追加' : '首次建单'
+      head.append(sevBadge, typeEl, coalBadge)
+      if (payload.coalesced || Number(payload.occurrenceCount || 0) > 1) {
+        const countPill = document.createElement('span')
+        countPill.className = 'ops-occurrence-pill'
+        countPill.textContent = `共 ${payload.occurrenceCount || 1} 次告警`
+        head.appendChild(countPill)
+      }
+      sigCard.appendChild(head)
+
+      const meta = document.createElement('div')
+      meta.className = 'signal-tl-meta'
+      meta.textContent = `对象：${payload.subject || '-'} · Trace：${payload.traceId || '-'}`
+      sigCard.appendChild(meta)
+
+      const foot = document.createElement('div')
+      foot.className = 'signal-tl-foot'
+      const focusBtn = document.createElement('button')
+      focusBtn.type = 'button'
+      focusBtn.className = 'signal-tl-open-btn'
+      focusBtn.textContent = '在成果画布查看取证'
+      focusBtn.addEventListener('click', () => {
+        const target = workspaceCanvas?.getDefaultOpenFile()
+        if (target) openFileInWorkspaceCanvas(target)
+      })
+      foot.appendChild(focusBtn)
+      sigCard.appendChild(foot)
+
+      row.appendChild(sigCard)
     } else if (payload.kind === 'card') {
       const isResponded = payload.status !== 'open' || respondedCardIds.has(payload.cardId)
       row.appendChild(
@@ -2423,6 +2640,15 @@ function renderTimeline() {
           onOpenCredits: openCreditsModal,
           onUploadFile: api.uploadProjectFile,
           onOpenFileInCanvas: openFileInWorkspaceCanvas,
+          onFocusOpsApproval: async () => {
+            const target = workspaceCanvas?.getDefaultOpenFile()
+            if (target) {
+              await workspaceCanvas.openFile(target)
+              setTimeout(() => {
+                document.querySelector('#ops-approval-panel')?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+              }, 80)
+            }
+          },
         }),
       )
     }
@@ -2430,7 +2656,7 @@ function renderTimeline() {
     frag.appendChild(row)
   }
 
-  if (teamState.coordinatorReceipt) {
+  if (teamState.coordinatorReceipt && !isProjectClosed(state.activeProject)) {
     const receiptCard = renderCoordinatorReceiptCard({
       receipt: teamState.coordinatorReceipt,
       onJumpToFile: (fileId) => openFileInWorkspaceCanvas(fileId),
@@ -2847,6 +3073,16 @@ async function handleRespondCard(cardId, payload) {
   }
   renderTimeline()
   await refreshActiveProjectMeta()
+  if (
+    state.activeProject?.status === 'completed' ||
+    state.activeProject?.status === 'cancelled'
+  ) {
+    state.awaitingFrontdesk = false
+    state.coordinatorReceiptState = null
+    renderTimeline()
+  }
+  refreshFrontdeskIndicator()
+  ensureFallbackPolling()
   if (payload.action === 'commit_vault') {
     const vaultRes = await api.listVaultProfiles()
     state.vaultProfiles = vaultRes.profiles || []
@@ -2984,10 +3220,13 @@ async function handleQuickUploadSubmit(evt) {
 
 async function handlePurgeActiveProject() {
   if (!state.activeProjectId) return
+  const billingEnabled = isBillingEnabled(state.definition)
   const zeroCost = isZeroCostContainer(state.definition)
-  const confirmMsg = zeroCost
-    ? '确认删除此项目并清理云端文件？'
-    : '确认销毁此项目并清理云端文件？未结算托管金额将自动退回账户。'
+  const confirmMsg = !billingEnabled
+    ? '确认清理此工单及关联文件？'
+    : zeroCost
+      ? '确认删除此项目并清理云端文件？'
+      : '确认销毁此项目并清理云端文件？未结算托管金额将自动退回账户。'
   if (!window.confirm(confirmMsg)) {
     return
   }
@@ -3000,6 +3239,50 @@ async function handlePurgeActiveProject() {
   } catch (err) {
     showToast(err.message, 'warn')
   }
+}
+
+function openOperatorAuthModal() {
+  const modal = el('operator-auth-modal')
+  const body = el('operator-auth-body')
+  if (!modal || !body) return
+  renderAccountSection(body, {
+    me: state.me,
+    definition: state.definition,
+    projects: state.projects,
+    credits: state.credits,
+    billing: state.billing,
+    onBindRegister: async (payload) => {
+      await api.registerLocalAccount(payload)
+      modal.classList.add('hidden')
+      await refreshSessionData()
+      await enterWorkroomSmart()
+      showToast('操作员账号已注册并登录')
+    },
+    onLogin: async (payload) => {
+      await api.loginLocalAccount(payload.username, payload.password)
+      modal.classList.add('hidden')
+      state.activeProjectId = null
+      state.activeProject = null
+      state.events = []
+      state.annotations = []
+      await refreshSessionData()
+      await enterWorkroomSmart()
+      showToast('操作员已登录')
+    },
+    onDevSession: async (payload) => {
+      await api.createDevSession(payload.subject, payload.name)
+      modal.classList.add('hidden')
+      await refreshSessionData()
+      await enterWorkroomSmart()
+    },
+    onLogout: async () => {
+      await api.logout()
+      await refreshSessionData()
+      openOperatorAuthModal()
+    },
+    onOpenCredits: () => {},
+  })
+  modal.classList.remove('hidden')
 }
 
 // ---- Unified Billing Modal & Returning Epay Order Check --------------------------------------------------
@@ -3141,6 +3424,9 @@ function renderCreditsModal() {
 }
 
 async function openCreditsModal(initialTab = 'wallet') {
+  if (!isBillingEnabled(state.definition)) {
+    return
+  }
   state.billingModalTab =
     initialTab === 'team' || initialTab === 'pricing' ? initialTab : 'wallet'
   el('credits-modal')?.classList.remove('hidden')
@@ -3262,6 +3548,12 @@ function bindListeners() {
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return
     if (document.getElementById('export-guard-dialog')) return
+    const opAuthModal = el('operator-auth-modal')
+    if (opAuthModal && !opAuthModal.classList.contains('hidden')) {
+      opAuthModal.classList.add('hidden')
+      e.preventDefault()
+      return
+    }
     const creditsModal = el('credits-modal')
     if (creditsModal && !creditsModal.classList.contains('hidden')) {
       creditsModal.classList.add('hidden')
@@ -3379,6 +3671,9 @@ function bindListeners() {
   chatInput?.addEventListener('input', () => {
     chatInput.style.height = 'auto'
     chatInput.style.height = `${Math.min(120, chatInput.scrollHeight)}px`
+    if (state.definition?.canvasPluginId === 'ops-canvas') {
+      updateComposerLockAndDisabled()
+    }
   })
   chatInput?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -3479,9 +3774,39 @@ function bindListeners() {
       el('credits-modal')?.classList.add('hidden')
     }
   })
+
+  // Operator auth modal & empty-queue actions
+  el('btn-operator-auth-close')?.addEventListener('click', () => {
+    el('operator-auth-modal')?.classList.add('hidden')
+  })
+  el('operator-auth-modal')?.addEventListener('click', (e) => {
+    if (e.target === el('operator-auth-modal')) {
+      el('operator-auth-modal')?.classList.add('hidden')
+    }
+  })
+  el('btn-ops-open-login')?.addEventListener('click', () => {
+    openOperatorAuthModal()
+  })
+  el('btn-ops-refresh-queue')?.addEventListener('click', () => {
+    void refreshSessionData().then(() => enterWorkroomSmart())
+  })
 }
 
 async function enterWorkroomSmart() {
+  const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
+  if (isOperatorShared && (!state.me?.authenticated || state.me?.isGuest)) {
+    if (state.me?.authMode === 'oidc') {
+      if (api.isSafeRedirectUrl(state.me.oidcLoginUrl)) {
+        el('oidc-login-link')?.setAttribute('href', state.me.oidcLoginUrl)
+      }
+      enterWorkroomLayer()
+      setViewMode('oidc-gate')
+      return
+    }
+    startFreshConsultationView()
+    openOperatorAuthModal()
+    return
+  }
   if (!state.me?.authenticated && state.me?.authMode === 'oidc') {
     if (api.isSafeRedirectUrl(state.me.oidcLoginUrl)) {
       el('oidc-login-link')?.setAttribute('href', state.me.oidcLoginUrl)
@@ -3504,6 +3829,7 @@ async function enterWorkroomSmart() {
 
 async function init() {
   registerDocumentViewers(registerCanvasViewer)
+  registerOpsViewers(registerCanvasViewer)
   workspaceCanvas = createWorkspaceCanvasController({
     appEl: el('app'),
     splitEl: el('workspace-split'),
@@ -3520,6 +3846,7 @@ async function init() {
     },
     onShowToast: showToast,
     onOpenSpaceDrawer: (tab) => toggleStudioProgressDrawer(tab || 'project'),
+    onRespondCard: handleRespondCard,
     onAnnotationCreated: (res) => {
       if (res?.annotation) {
         upsertProjectAnnotation(res.annotation)
@@ -3603,6 +3930,9 @@ async function init() {
   const defRes = await api.getDefinition()
   state.definition = defRes.container
   applyBranding(state.definition)
+  if (state.definition?.canvasPolicy?.storefrontEnabled === false) {
+    enterWorkroomLayer()
+  }
 
   await refreshSessionData()
 
@@ -3629,7 +3959,22 @@ async function init() {
 
   const params = new URLSearchParams(window.location.search)
   const requestedProjectId = params.get('project')?.trim() || ''
-  if (requestedProjectId) {
+  const storefrontEnabled = state.definition?.canvasPolicy?.storefrontEnabled !== false
+  const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
+
+  if (!storefrontEnabled) {
+    if (isOperatorShared && (!state.me?.authenticated || state.me?.isGuest)) {
+      await enterWorkroomSmart()
+    } else if (requestedProjectId && state.me?.authenticated) {
+      try {
+        await openProject(requestedProjectId)
+      } catch {
+        await enterWorkroomSmart()
+      }
+    } else {
+      await enterWorkroomSmart()
+    }
+  } else if (requestedProjectId) {
     if (!state.me?.authenticated && state.me?.authMode === 'oidc') {
       if (api.isSafeRedirectUrl(state.me.oidcLoginUrl)) {
         el('oidc-login-link')?.setAttribute('href', state.me.oidcLoginUrl)

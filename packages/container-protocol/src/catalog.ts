@@ -516,6 +516,99 @@ export const ContainerBrandingSchema = z.object({
 })
 export type ContainerBranding = z.infer<typeof ContainerBrandingSchema>
 
+// ---- Declarative Five-Tuple Policies (Event + Space + Canvas + Gate + Executor) --------------------------
+
+/** Event pattern grammar aligned with `signal-intake-contract.md` §2.5. */
+export const SIGNAL_PATTERN_REGEX = /^(\*|[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*(\.\*)?)$/
+export const SignalPatternSchema = z.string().regex(SIGNAL_PATTERN_REGEX)
+
+/** Match a concrete eventType against declarative glob patterns (`*`, `prefix.*`, or exact). */
+export function matchesEventPattern(eventType: string, patterns: readonly string[]): boolean {
+  if (!eventType || patterns.length === 0) return false
+  for (const pattern of patterns) {
+    if (!SIGNAL_PATTERN_REGEX.test(pattern)) continue
+    if (pattern === '*') return true
+    if (pattern.endsWith('.*')) {
+      const prefix = pattern.slice(0, -1) // keeps trailing '.'
+      if (eventType.startsWith(prefix)) return true
+    } else if (pattern === eventType) {
+      return true
+    }
+  }
+  return false
+}
+
+export const EventCatalogPolicySchema = z.object({
+  intakeEnabled: z.boolean().default(false),
+  acceptedPatterns: z.array(SignalPatternSchema).default([]),
+  coalesceByDedupeKey: z.boolean().default(true),
+  cooldownSeconds: z.number().int().min(10).max(86_400).default(300),
+  defaultOwnerSubject: z.string().min(1).default('ops_operator'),
+  defaultWorkflowMode: z.enum(['consult', 'direct']).default('direct'),
+  autoOpenPrimaryArtifact: z.boolean().default(true),
+  signalEventTypes: z.array(z.string().min(1)).default([]),
+})
+export type EventCatalogPolicy = z.infer<typeof EventCatalogPolicySchema>
+
+export const WORKSPACE_ACCESS_MODES = ['subject_only', 'operator_shared'] as const
+export const WorkspaceAccessSchema = z.enum(WORKSPACE_ACCESS_MODES)
+export type WorkspaceAccess = z.infer<typeof WorkspaceAccessSchema>
+
+const SpaceAreaSchema = z.enum(['inputs', 'working', 'deliverables'])
+
+export const SpacePolicySchema = z.object({
+  workspaceAccess: WorkspaceAccessSchema.default('subject_only'),
+  enabledAreas: z.array(SpaceAreaSchema).default(['inputs', 'working', 'deliverables']),
+  sharedSpaceEnabled: z.boolean().default(true),
+  defaultDrawerTab: z.enum(['project', 'shared']).default('project'),
+  probeEvidenceArea: SpaceAreaSchema.default('inputs'),
+  decisionArtifactArea: SpaceAreaSchema.default('deliverables'),
+  maxFileBytes: z.number().int().positive().default(52_428_800),
+  allowedFileExtensions: z.array(z.string().min(1)).optional(),
+})
+export type SpacePolicy = z.infer<typeof SpacePolicySchema>
+
+export const CanvasPolicySchema = z.object({
+  storefrontEnabled: z.boolean().default(true),
+  autoOpenOnDesktop: z.boolean().default(true),
+  defaultViewMode: z.enum(['split', 'canvas_first']).default('split'),
+  primaryArtifactExtensions: z.array(z.string().min(1)).default(['.md', '.json']),
+  primaryArtifactFilenames: z.array(z.string().min(1)).default([]),
+})
+export type CanvasPolicy = z.infer<typeof CanvasPolicySchema>
+
+export const DELEGATION_LEVELS = ['shadow', 'approval_always', 'single_rule_whitelist'] as const
+export const DelegationLevelSchema = z.enum(DELEGATION_LEVELS)
+export type DelegationLevel = z.infer<typeof DelegationLevelSchema>
+
+export const CALLBACK_PROTOCOLS = ['none', 'webhook', 'store_operator'] as const
+export const CallbackProtocolSchema = z.enum(CALLBACK_PROTOCOLS)
+export type CallbackProtocol = z.infer<typeof CallbackProtocolSchema>
+
+export const SingleRuleWhitelistEntrySchema = z.object({
+  ruleId: z.string().min(1).max(64),
+  // Concrete past-tense .v1 event_type only — wildcards like '*' are explicitly rejected
+  eventType: z.string().regex(/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}\.v1$/),
+  subjectPattern: z.string().min(1).max(128),
+  actionKind: z.string().min(1).max(64),
+  maxBlastRadius: z.number().int().min(1).max(10).default(1),
+  cooldownSeconds: z.number().int().min(60).max(86_400).default(600),
+})
+export type SingleRuleWhitelistEntry = z.infer<typeof SingleRuleWhitelistEntrySchema>
+
+export const GatePolicySchema = z.object({
+  delegationLevel: DelegationLevelSchema.default('approval_always'),
+  allowedDelegationLevels: z
+    .array(DelegationLevelSchema)
+    .default(['shadow', 'approval_always', 'single_rule_whitelist']),
+  requireHumanApproval: z.boolean().default(true),
+  requireReasonOnReject: z.boolean().default(false),
+  zeroSecretIsolation: z.boolean().default(true),
+  callbackProtocol: CallbackProtocolSchema.default('none'),
+  whitelistedRules: z.array(SingleRuleWhitelistEntrySchema).default([]),
+})
+export type GatePolicy = z.infer<typeof GatePolicySchema>
+
 export const SpecialistToneSchema = z.enum([
   'indigo',
   'reject',
@@ -551,6 +644,11 @@ export const ContainerDefinitionSchema = z.object({
   name: z.string().min(1),
   description: z.string().min(1),
   branding: ContainerBrandingSchema,
+  eventCatalog: EventCatalogPolicySchema.optional(),
+  spacePolicy: SpacePolicySchema.optional(),
+  canvasPluginId: z.string().min(1).optional(),
+  canvasPolicy: CanvasPolicySchema.optional(),
+  gatePolicy: GatePolicySchema.optional(),
   agentProfile: AgentTeamProfileSchema.optional(),
   primitives: z.array(PrimitiveSelectionSchema).min(1),
   intake: z.object({
@@ -710,6 +808,21 @@ export function validateContainerManifest(
         errors.push(`Duplicate agentProfile specialist id: ${specialist.id}`)
       }
       specialistIds.add(specialist.id)
+    }
+  }
+
+  if (def.gatePolicy) {
+    if (!def.gatePolicy.allowedDelegationLevels.includes(def.gatePolicy.delegationLevel)) {
+      errors.push(
+        `gatePolicy.delegationLevel "${def.gatePolicy.delegationLevel}" must be included in gatePolicy.allowedDelegationLevels`,
+      )
+    }
+    const ruleIds = new Set<string>()
+    for (const rule of def.gatePolicy.whitelistedRules) {
+      if (ruleIds.has(rule.ruleId)) {
+        errors.push(`Duplicate gatePolicy whitelist ruleId: ${rule.ruleId}`)
+      }
+      ruleIds.add(rule.ruleId)
     }
   }
 

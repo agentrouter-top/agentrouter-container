@@ -8,40 +8,56 @@ import {
   formatFullTime,
   formatYuan,
   getOutcomeFees,
+  isBillingEnabled,
   isPaygContainer,
   isZeroCostContainer,
+  state,
 } from './state.js'
 
 export function renderProjectSwitcher(containerEl, {
   projects,
   activeProjectId,
+  definition = state.definition,
   sharedCount = 0,
   onSelectProject,
   onNewConsult,
   onOpenQuickUpload,
   onOpenSharedSpace,
+  onRefreshProjects,
 }) {
   if (!containerEl) return
   containerEl.textContent = ''
 
+  const storefrontEnabled = definition?.canvasPolicy?.storefrontEnabled !== false
+  const intakeEnabled = Boolean(definition?.eventCatalog?.intakeEnabled)
+
   const actions = document.createElement('div')
   actions.className = 'drawer-actions-stack'
 
-  const newConsultBtn = document.createElement('button')
-  newConsultBtn.type = 'button'
-  newConsultBtn.className = 'btn btn-primary btn-touch full-width'
-  newConsultBtn.textContent = '+ 开始新的顾问咨询'
-  newConsultBtn.addEventListener('click', () => onNewConsult?.())
+  if (storefrontEnabled) {
+    const newConsultBtn = document.createElement('button')
+    newConsultBtn.type = 'button'
+    newConsultBtn.className = 'btn btn-primary btn-touch full-width'
+    newConsultBtn.textContent = '+ 开始新的顾问咨询'
+    newConsultBtn.addEventListener('click', () => onNewConsult?.())
 
-  const quickUploadBtn = document.createElement('button')
-  quickUploadBtn.type = 'button'
-  quickUploadBtn.className = 'btn btn-secondary btn-touch full-width'
-  quickUploadBtn.textContent = '老客户快捷上传材料'
-  quickUploadBtn.addEventListener('click', () => onOpenQuickUpload?.())
+    const quickUploadBtn = document.createElement('button')
+    quickUploadBtn.type = 'button'
+    quickUploadBtn.className = 'btn btn-secondary btn-touch full-width'
+    quickUploadBtn.textContent = '老客户快捷上传材料'
+    quickUploadBtn.addEventListener('click', () => onOpenQuickUpload?.())
 
-  actions.append(newConsultBtn, quickUploadBtn)
+    actions.append(newConsultBtn, quickUploadBtn)
+  } else if (typeof onRefreshProjects === 'function') {
+    const refreshBtn = document.createElement('button')
+    refreshBtn.type = 'button'
+    refreshBtn.className = 'btn btn-secondary btn-touch full-width'
+    refreshBtn.textContent = '刷新工单队列'
+    refreshBtn.addEventListener('click', () => onRefreshProjects?.())
+    actions.appendChild(refreshBtn)
+  }
 
-  if (typeof onOpenSharedSpace === 'function') {
+  if (typeof onOpenSharedSpace === 'function' && definition?.spacePolicy?.sharedSpaceEnabled !== false) {
     const sharedSpaceBtn = document.createElement('button')
     sharedSpaceBtn.type = 'button'
     sharedSpaceBtn.className = 'btn btn-ghost btn-touch full-width drawer-shared-entry-btn'
@@ -50,7 +66,9 @@ export function renderProjectSwitcher(containerEl, {
     actions.appendChild(sharedSpaceBtn)
   }
 
-  containerEl.appendChild(actions)
+  if (actions.childNodes.length > 0) {
+    containerEl.appendChild(actions)
+  }
 
   const listWrap = document.createElement('div')
   listWrap.className = 'project-drawer-list'
@@ -58,7 +76,9 @@ export function renderProjectSwitcher(containerEl, {
   if (!projects || projects.length === 0) {
     const empty = document.createElement('p')
     empty.className = 'muted small'
-    empty.textContent = '您还没有历史委托，随时可以直接打字或发语音开始咨询。'
+    empty.textContent = intakeEnabled && !storefrontEnabled
+      ? '等待外部告警信号接入，收到信号后将自动生成处理工单。'
+      : '您还没有历史委托，随时可以直接打字或发语音开始咨询。'
     listWrap.appendChild(empty)
   } else {
     for (const proj of projects) {
@@ -183,6 +203,7 @@ export function renderQuickUploadView({
 
 export function renderAccountSection(containerEl, {
   me,
+  definition = state.definition,
   projects,
   credits,
   billing,
@@ -198,7 +219,9 @@ export function renderAccountSection(containerEl, {
   const authMode = me?.authMode || 'local_account'
   const authenticated = Boolean(me?.authenticated)
   const isGuest = Boolean(me?.isGuest)
-  const hasGuestProjects = isGuest && (projects?.length || 0) > 0
+  const billingEnabled = isBillingEnabled(definition)
+  const isOperatorShared = definition?.spacePolicy?.workspaceAccess === 'operator_shared'
+  const hasGuestProjects = !isOperatorShared && isGuest && (projects?.length || 0) > 0
 
   // Identity status card
   const statusCard = document.createElement('div')
@@ -206,9 +229,9 @@ export function renderAccountSection(containerEl, {
   const title = document.createElement('div')
   title.className = 'drawer-studio-head'
   if (!authenticated) {
-    title.textContent = '当前尚未开始咨询会话'
+    title.textContent = isOperatorShared ? '请先登录操作员账号' : '当前尚未开始咨询会话'
   } else if (isGuest) {
-    title.textContent = '当前身份：体验账户'
+    title.textContent = isOperatorShared ? '受限访客会话（需操作员登录）' : '当前身份：体验账户'
   } else {
     title.textContent = `已登录：${me.name || me.subject}`
   }
@@ -217,15 +240,21 @@ export function renderAccountSection(containerEl, {
   const desc = document.createElement('p')
   desc.className = 'drawer-studio-desc'
   if (!authenticated) {
-    desc.textContent = '发送首条消息或语音时会自动为您建立临时会话；您也可以直接登录已有账号。'
+    desc.textContent = isOperatorShared
+      ? '当前工作台启用共享操作员空间访问控制，请使用已授权的操作员账号登录。'
+      : '发送首条消息或语音时会自动为您建立临时会话；您也可以直接登录已有账号。'
   } else if (isGuest) {
-    desc.textContent = '您当前的对话与文件仅保存在本体验会话中，绑定账号后可跨设备永久保存。'
+    desc.textContent = isOperatorShared
+      ? '匿名体验会话无权访问运维工作台，请登录正式操作员账号。'
+      : '您当前的对话与文件仅保存在本体验会话中，绑定账号后可跨设备永久保存。'
   } else {
-    desc.textContent = '您的全部委托记录、企业资料库与账本已关联到当前账号。'
+    desc.textContent = billingEnabled
+      ? '您的全部委托记录、企业资料库与账本已关联到当前账号。'
+      : '当前操作员身份已通过校验，可执行工单审查与审批门禁操作。'
   }
   statusCard.appendChild(desc)
 
-  if (authenticated && (billing?.activeAccount || credits?.account)) {
+  if (billingEnabled && authenticated && (billing?.activeAccount || credits?.account)) {
     const activeAcc = billing?.activeAccount
     const cpy = billing?.creditsPerYuan || credits?.account?.creditsPerYuan || 100
     const balanceCredits = activeAcc
@@ -270,17 +299,23 @@ export function renderAccountSection(containerEl, {
     const tabs = document.createElement('div')
     tabs.className = 'segmented-tabs'
 
+    const defaultToLogin = isOperatorShared
+
     const tabBind = document.createElement('button')
     tabBind.type = 'button'
-    tabBind.className = 'segmented-tab active'
-    tabBind.textContent = isGuest ? '绑定账号保存记录' : '注册新账号'
+    tabBind.className = `segmented-tab${defaultToLogin ? '' : ' active'}`
+    tabBind.textContent = !isOperatorShared && isGuest ? '绑定账号保存记录' : isOperatorShared ? '注册操作员账号' : '注册新账号'
 
     const tabLogin = document.createElement('button')
     tabLogin.type = 'button'
-    tabLogin.className = 'segmented-tab'
+    tabLogin.className = `segmented-tab${defaultToLogin ? ' active' : ''}`
     tabLogin.textContent = '登录已有账号'
 
-    tabs.append(tabBind, tabLogin)
+    if (defaultToLogin) {
+      tabs.append(tabLogin, tabBind)
+    } else {
+      tabs.append(tabBind, tabLogin)
+    }
     authBox.appendChild(tabs)
 
     const errEl = document.createElement('p')
@@ -288,22 +323,22 @@ export function renderAccountSection(containerEl, {
 
     // Bind / Register Form
     const bindForm = document.createElement('form')
-    bindForm.className = 'stack-sm'
+    bindForm.className = `stack-sm${defaultToLogin ? ' hidden' : ''}`
     bindForm.innerHTML = `
       <label class="field">
         <span>设置用户名 *</span>
         <input name="username" type="text" required minlength="2" maxlength="64" autocomplete="username" placeholder="例如：zhangsan_corp" />
       </label>
       <label class="field">
-        <span>称呼或公司名称（可选）</span>
-        <input name="name" type="text" maxlength="128" autocomplete="name" placeholder="例如：张先生 / 星辰科技" />
+        <span>${isOperatorShared ? '操作员显示名称（可选）' : '称呼或公司名称（可选）'}</span>
+        <input name="name" type="text" maxlength="128" autocomplete="name" placeholder="${isOperatorShared ? '例如：值班运维工程师' : '例如：张先生 / 星辰科技'}" />
       </label>
       <label class="field">
         <span>设置密码 *</span>
         <input name="password" type="password" required minlength="6" autocomplete="new-password" placeholder="至少 6 位" />
       </label>
       <button type="submit" class="btn btn-primary btn-touch full-width">
-        ${isGuest ? '绑定账号并保留当前记录' : '创建账号'}
+        ${!isOperatorShared && isGuest ? '绑定账号并保留当前记录' : '创建账号'}
       </button>
     `
     bindForm.addEventListener('submit', async (e) => {
@@ -315,7 +350,7 @@ export function renderAccountSection(containerEl, {
           username: String(fd.get('username') || '').trim(),
           name: String(fd.get('name') || '').trim() || undefined,
           password: String(fd.get('password') || ''),
-          bindGuest: isGuest,
+          bindGuest: !isOperatorShared && isGuest,
         })
       } catch (err) {
         errEl.textContent = err.message
@@ -325,7 +360,7 @@ export function renderAccountSection(containerEl, {
 
     // Login Form (with explicit warning if active unbound guest project exists)
     const loginForm = document.createElement('form')
-    loginForm.className = 'stack-sm hidden'
+    loginForm.className = `stack-sm${defaultToLogin ? '' : ' hidden'}`
 
     if (hasGuestProjects) {
       const warn = document.createElement('div')
@@ -450,6 +485,21 @@ export function renderCreditsModalContent({
   devTopupSectionEl,
   ledgerListEl,
 }) {
+  if (!isBillingEnabled(definition)) {
+    if (balanceCardsEl) balanceCardsEl.textContent = ''
+    if (feeScheduleEl) {
+      feeScheduleEl.textContent = ''
+      feeScheduleEl.classList.remove('hidden')
+      const p = document.createElement('p')
+      p.className = 'small muted'
+      p.textContent = '当前工作台未启用计费与充值功能。'
+      feeScheduleEl.appendChild(p)
+    }
+    epaySectionEl?.classList.add('hidden')
+    devTopupSectionEl?.classList.add('hidden')
+    if (ledgerListEl) ledgerListEl.textContent = ''
+    return
+  }
   if (!credits) return
   const acc = credits.account
   const cpy = acc.creditsPerYuan || 100

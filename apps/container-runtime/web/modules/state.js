@@ -203,8 +203,20 @@ export function hasPostStarterDeliverables(files = state.activeFiles, project = 
 export function deriveStageDisplayLabel(definition, project, files = state.activeFiles) {
   if (!project) return '需求沟通'
   if (project.purgedAt) return '已清理'
-  if (project.status === 'completed') return '已完成交付'
-  if (project.status === 'cancelled') return '已取消'
+  const nonBilling = !isBillingEnabled(definition)
+  if (project.status === 'completed') {
+    if (project.intakeData?.signalCase?.status === 'recovered_upstream') return '已上游恢复'
+    return nonBilling ? '已回执' : '已完成交付'
+  }
+  if (project.status === 'cancelled') return nonBilling ? '已驳回' : '已取消'
+  if (nonBilling) {
+    if (project.intakeData?.signalCase?.status === 'mitigated' || project.status === 'in_progress') {
+      return '已批准'
+    }
+    if (project.status === 'open' || project.status === 'awaiting_customer') {
+      return '待审批'
+    }
+  }
   if (project.status === 'delivered') return '成稿待验收'
   if (project.status === 'awaiting_customer') return '待确认'
 
@@ -239,8 +251,20 @@ export function deriveStageDisplayLabel(definition, project, files = state.activ
 export function deriveProjectStatusLabel(project) {
   if (!project) return ''
   if (project.purgedAt) return '已清理'
-  if (project.status === 'completed') return '已完成'
-  if (project.status === 'cancelled') return '已取消'
+  const nonBilling = !isBillingEnabled(state.definition)
+  if (project.status === 'completed') {
+    if (project.intakeData?.signalCase?.status === 'recovered_upstream') return '已上游恢复'
+    return nonBilling ? '已回执' : '已完成'
+  }
+  if (project.status === 'cancelled') return nonBilling ? '已驳回' : '已取消'
+  if (nonBilling) {
+    if (project.intakeData?.signalCase?.status === 'mitigated' || project.status === 'in_progress') {
+      return '已批准'
+    }
+    if (project.status === 'open' || project.status === 'awaiting_customer') {
+      return '待审批'
+    }
+  }
   if (isProjectQuotaBlocked(project)) {
     const qs = getUsageSummary(project)?.quotaStatus
     if (qs === 'blocked_member_limit') return '个人限额暂停'
@@ -283,7 +307,12 @@ export function computeFrontdeskWaiting(events, pendingSending) {
     if (!evt) continue
     if (isSubstantiveAgentReply(evt)) return false
     const kind = evt.payload?.kind
-    if (isNonChatEventKind(kind) || kind === 'milestone') {
+    if (
+      isNonChatEventKind(kind) ||
+      kind === 'milestone' ||
+      kind === 'signal_received' ||
+      evt.actor?.role === 'system'
+    ) {
       continue
     }
     if (evt.actor?.role === 'customer') {
@@ -320,7 +349,12 @@ export function getOutcomeFees(definition = state.definition) {
   return definition?.pricingPolicy?.outcomeFees || null
 }
 
+export function isBillingEnabled(definition = state.definition) {
+  return definition?.primitives?.some((p) => p.id === 'billing_credits' && p.enabled) !== false
+}
+
 export function isZeroCostContainer(definition = state.definition) {
+  if (!isBillingEnabled(definition)) return true
   const pp = definition?.pricingPolicy
   if (!pp) return false
   if (pp.holdOnApprovalGate) return false

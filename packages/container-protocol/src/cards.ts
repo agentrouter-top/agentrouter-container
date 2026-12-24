@@ -2,7 +2,7 @@
 // Zero domain-specific business logic: any workflow (document delivery, legal review,
 // software sprint, design studio, procurement, etc.) composes these 5 primitives.
 import { z } from 'zod'
-import { SelectOptionSchema } from './catalog.ts'
+import { DelegationLevelSchema, SelectOptionSchema } from './catalog.ts'
 
 export const CARD_TYPES = [
   'analysis_report',
@@ -120,6 +120,17 @@ export const ApprovalQuoteSchema = z.object({
 })
 export type ApprovalQuote = z.infer<typeof ApprovalQuoteSchema>
 
+export const APPROVAL_STATUSES = [
+  'pending',
+  'approved',
+  'rejected',
+  'callback_sent',
+  'callback_failed',
+  'recovered_upstream',
+] as const
+export const ApprovalStatusSchema = z.enum(APPROVAL_STATUSES)
+export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>
+
 export const ApprovalGateCardSchema = z.object({
   type: z.literal('approval_gate'),
   title: z.string().min(1),
@@ -131,6 +142,11 @@ export const ApprovalGateCardSchema = z.object({
   reviseLabel: z.string().min(1).default('Request Revision'),
   rejectLabel: z.string().min(1).default('Cancel'),
   expiresAt: z.string().datetime().optional(),
+  delegationLevel: DelegationLevelSchema.optional(),
+  zeroSecretIsolated: z.boolean().optional(),
+  approvalStatus: ApprovalStatusSchema.optional(),
+  proposedAction: z.record(z.string(), z.unknown()).optional(),
+  opsDecision: z.record(z.string(), z.unknown()).optional(),
 })
 export type ApprovalGateCard = z.infer<typeof ApprovalGateCardSchema>
 

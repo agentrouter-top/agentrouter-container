@@ -405,6 +405,12 @@ export function isSubstantiveAgentEvent(evt: ProjectEvent): boolean {
   return !NON_SUBSTANTIVE_AGENT_EVENT_KINDS.has(evt.payload.kind)
 }
 
+export function isActionableIntakeEvent(evt: ProjectEvent): boolean {
+  if (evt.actor.role === 'customer') return true
+  if (evt.actor.role === 'system' && evt.payload.kind === 'signal_received') return true
+  return false
+}
+
 const STUDIO_DISPATCH_INFLIGHT_FILENAME = '.ar-studio-dispatch.inflight.json'
 const WATCH_STATE_FILENAME = '.ar-watch-state.json'
 const WATCH_PROMPT_FILENAME = '.ar-watch-prompt.md'
@@ -2821,7 +2827,7 @@ export function detectSafetyNetDispatch(
   return null
 }
 
-function formatEventForPrompt(event: ProjectEvent): string {
+export function formatEventForPrompt(event: ProjectEvent): string {
   const header = `- Event #${event.seq} (${event.createdAt}) by ${event.actor.role}:${event.actor.id}`
   const p = event.payload
   if (p.kind === 'text') {
@@ -2906,6 +2912,12 @@ function formatEventForPrompt(event: ProjectEvent): string {
   }
   if (p.kind === 'file_updated') {
     return `${header} [file_updated] fileId=${p.fileId} filename=${p.filename}${p.version ? ` version=${p.version}` : ''}`
+  }
+  if (p.kind === 'signal_received') {
+    return [
+      `${header} [signal_received] eventType=${p.eventType} severity=${p.severity} subject=${p.subject} dedupeKey=${p.dedupeKey} traceId=${p.traceId} caseId=${p.caseId} coalesced=${p.coalesced} occurrenceCount=${p.occurrenceCount}`,
+      `  Payload: ${JSON.stringify(p.payload)}`,
+    ].join('\n')
   }
   return `${header} [card] cardId=${p.cardId} type=${p.card.type} status=${p.status}`
 }
@@ -5122,10 +5134,11 @@ export class AgentWatchDaemon {
             if (cached && evt.seq > cached.lastEventSeq) {
               cached.lastEventSeq = evt.seq
             }
-            if (evt.actor.role === 'customer' && !this.stopping) {
+            if (isActionableIntakeEvent(evt) && !this.stopping) {
               this.log('INFO', 'sse_customer_event', {
                 projectId,
                 seq: evt.seq,
+                actorRole: evt.actor.role,
                 kind: evt.payload.kind,
               })
               void this.handleSseWakeup(projectId)
@@ -5393,7 +5406,7 @@ export class AgentWatchDaemon {
 
         if ((this.config.smartStartupSeed || isStarterTemplateSeed) && latestAgentSeq > 0) {
           const unansweredCustomerEvents = allEvents.filter(
-            e => e.actor.role === 'customer' && e.seq > latestAgentSeq,
+            e => isActionableIntakeEvent(e) && e.seq > latestAgentSeq,
           )
           const seededState: ProjectWatchState = {
             version: 1,
@@ -5473,7 +5486,7 @@ export class AgentWatchDaemon {
           return { status: 'idle', sseCursor: 0 }
         }
 
-        const initialCustomerEvents = allEvents.filter(e => e.actor.role === 'customer')
+        const initialCustomerEvents = allEvents.filter(isActionableIntakeEvent)
         const targetSeq =
           initialCustomerEvents.length > 0
             ? initialCustomerEvents[initialCustomerEvents.length - 1]!.seq
@@ -5518,7 +5531,7 @@ export class AgentWatchDaemon {
           return { status: 'idle', sseCursor: state.lastHandledSeq }
         }
         const allEvents = await fetchAllEventsAfter(this.client, project.id, state.lastHandledSeq)
-        const customerEvents = allEvents.filter(e => e.actor.role === 'customer')
+        const customerEvents = allEvents.filter(isActionableIntakeEvent)
         const targetSeq =
           customerEvents.length > 0
             ? customerEvents[customerEvents.length - 1]!.seq
@@ -5540,7 +5553,7 @@ export class AgentWatchDaemon {
 
       const deltaEvents = await fetchAllEventsAfter(this.client, project.id, state.lastHandledSeq)
       const newCustomerEvents = deltaEvents.filter(
-        e => e.actor.role === 'customer' && e.seq > state.lastHandledSeq,
+        e => isActionableIntakeEvent(e) && e.seq > state.lastHandledSeq,
       )
 
       if (newCustomerEvents.length === 0) {
@@ -5799,8 +5812,8 @@ export class AgentWatchDaemon {
         try {
           const postEvents = await fetchAllEventsAfter(this.client, project.id, safeHandledSeq)
           for (const evt of postEvents) {
-            if (evt.actor.role === 'customer') {
-              // Stop before any newly arrived customer event so the next pass processes it
+            if (isActionableIntakeEvent(evt)) {
+              // Stop before any newly arrived customer/signal event so the next pass processes it
               break
             }
             if (evt.seq > safeHandledSeq) {

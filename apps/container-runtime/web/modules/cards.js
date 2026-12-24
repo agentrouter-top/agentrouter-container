@@ -9,6 +9,7 @@ import {
   formatCredits,
   formatYuan,
   formatYuanShort,
+  isBillingEnabled,
   isPaygContainer,
   isProjectClosed,
   isProjectQuotaBlocked,
@@ -52,6 +53,39 @@ const CARD_LABEL_ZH = {
   'Request Revision': '调整方案',
   Cancel: '暂不委托',
   Submit: '提交信息',
+}
+
+export const DELEGATION_LEVEL_LABELS = {
+  shadow: 'Shadow · 只查不动',
+  approval_always: 'Approval-Always · 默认锁定常开',
+  single_rule_whitelist: 'Single-Rule Whitelist · 单条白名单',
+}
+
+export const APPROVAL_STATUS_LABELS = {
+  pending: '待审批',
+  approved: '已批准',
+  rejected: '已驳回',
+  callback_sent: '已回执',
+  callback_failed: '回执失败',
+  recovered_upstream: '已上游恢复',
+}
+
+export function resolveOpsApprovalSummary({ approvalStatus = 'pending', rawSummary = '' } = {}) {
+  switch (approvalStatus) {
+    case 'approved':
+      return '审批已通过，正在向受审计执行端发送变更回执…'
+    case 'callback_sent':
+      return '渠道切换提案已批准，变更审计记录已归档。'
+    case 'rejected':
+      return '已驳回本次切换提案，维持当前渠道与路由配置不变。'
+    case 'recovered_upstream':
+      return '上游探针已恢复正常，原待审批处置方案已自动归档失效。'
+    case 'callback_failed':
+      return '审批已通过，但受审计执行端回执发送失败，请核查运维通道。'
+    case 'pending':
+    default:
+      return rawSummary || '所有拟执行变更须经人工审批放行，默认开启 Approval-Always 门禁。'
+  }
 }
 
 function localizeLabel(label) {
@@ -142,21 +176,28 @@ export function renderInteractiveCard({
   onOpenCredits,
   onUploadFile,
   onOpenFileInCanvas,
+  onFocusOpsApproval,
 }) {
+  const isOpsCanvasPlugin = definition?.canvasPluginId === 'ops-canvas'
   const box = document.createElement('div')
   const sevClass = card.type === 'analysis_report' && card.severity ? ` severity-${card.severity}` : ''
-  box.className = `studio-card card-type-${card.type}${sevClass}`
+  box.className = `studio-card card-type-${card.type}${sevClass}${isOpsCanvasPlugin ? ' is-ops-canvas-card' : ''}`
   box.dataset.cardId = cardId
   box.dataset.cardType = card.type
+  box.dataset.billingEnabled = String(isBillingEnabled(definition))
 
   const header = document.createElement('div')
   header.className = 'studio-card-header'
   const title = document.createElement('h3')
   title.className = 'studio-card-title'
-  title.textContent = sanitizeCardCopy(card.title, { definition }) || '服务卡片'
+  const isOpsGateCard =
+    isOpsCanvasPlugin && (card.type === 'approval_gate' || card.type === 'revision_quote')
+  title.textContent = isOpsGateCard
+    ? '拟变更提案摘要'
+    : sanitizeCardCopy(card.title, { definition }) || '服务卡片'
   header.appendChild(title)
 
-  if (isResponded && card.type !== 'analysis_report') {
+  if (isResponded && card.type !== 'analysis_report' && !(card.type === 'approval_gate' && isOpsCanvasPlugin)) {
     const doneNote = document.createElement('span')
     doneNote.className = 'studio-card-done-pill'
     doneNote.textContent = '已确认'
@@ -219,12 +260,14 @@ export function renderInteractiveCard({
     renderApprovalGate(box, cardId, card, locked, {
       project,
       definition,
+      events,
       credits,
       quotaBlocked,
       onRespondCard,
       onDevSimulatedCheckout,
       onEpayPayForCard,
       onOpenCredits,
+      onFocusOpsApproval,
     })
   } else if (card.type === 'deliverable_bundle') {
     renderDeliverableBundle(box, cardId, card, locked, {
@@ -471,8 +514,86 @@ function renderApprovalGate(
   cardId,
   card,
   locked,
-  { project, definition = null, credits, quotaBlocked = false, onRespondCard, onDevSimulatedCheckout, onEpayPayForCard, onOpenCredits },
+  {
+    project,
+    definition = null,
+    events = [],
+    credits,
+    quotaBlocked = false,
+    onRespondCard,
+    onDevSimulatedCheckout,
+    onEpayPayForCard,
+    onOpenCredits,
+    onFocusOpsApproval,
+  },
 ) {
+  const billingEnabled = isBillingEnabled(definition)
+  const isOpsCanvasPlugin = definition?.canvasPluginId === 'ops-canvas'
+  const delegationLevel = card.delegationLevel || definition?.gatePolicy?.delegationLevel || null
+  const zeroSecretIsolated =
+    typeof card.zeroSecretIsolated === 'boolean'
+      ? card.zeroSecretIsolated
+      : definition?.gatePolicy?.zeroSecretIsolation
+  const matchingResponse = (Array.isArray(events) ? events : []).find(
+    (e) => e?.payload?.kind === 'card_response' && e.payload.cardId === cardId,
+  )
+  const callbackEvent = (Array.isArray(events) ? events : [])
+    .filter((e) => e?.actor?.role === 'system' && e?.payload?.kind === 'text' && e?.payload?.meta?.callbackStatus)
+    .pop()
+  let approvalStatus = card.approvalStatus || 'pending'
+  if (project?.intakeData?.signalCase?.status === 'recovered_upstream' || card.approvalStatus === 'recovered_upstream') {
+    approvalStatus = 'recovered_upstream'
+  } else if (callbackEvent?.payload?.meta?.callbackStatus === 'sent') {
+    approvalStatus = 'callback_sent'
+  } else if (callbackEvent?.payload?.meta?.callbackStatus === 'failed') {
+    approvalStatus = 'callback_failed'
+  } else if (matchingResponse) {
+    approvalStatus = matchingResponse.payload.action === 'reject' ? 'rejected' : 'approved'
+  } else if (locked) {
+    approvalStatus = project?.status === 'cancelled' ? 'rejected' : 'approved'
+  }
+
+  if (isOpsCanvasPlugin) {
+    const existingSummary = box.querySelector('.studio-card-summary')
+    if (existingSummary) {
+      const cleanSummary = sanitizeCardCopy(card.summary || card.description, { definition })
+      existingSummary.textContent =
+        !cleanSummary || /审核.*放行|决定是否放行|取证完成/.test(cleanSummary)
+          ? '已完成异常取证，建议禁用异常渠道并切换至高真缓存推荐渠道。'
+          : cleanSummary
+    }
+  } else if (!billingEnabled) {
+    const existingSummary = box.querySelector('.studio-card-summary')
+    if (existingSummary) {
+      existingSummary.textContent = resolveOpsApprovalSummary({
+        approvalStatus,
+        rawSummary: sanitizeCardCopy(card.summary || card.description, { definition }),
+      })
+    }
+  }
+
+  if (!billingEnabled || card.delegationLevel || card.approvalStatus) {
+    const metaStrip = document.createElement('div')
+    metaStrip.className = 'approval-gate-meta-strip'
+    if (delegationLevel) {
+      const delBadge = document.createElement('span')
+      delBadge.className = `ops-badge ops-badge-delegation level-${delegationLevel}`
+      delBadge.textContent = DELEGATION_LEVEL_LABELS[delegationLevel] || delegationLevel
+      metaStrip.appendChild(delBadge)
+    }
+    if (zeroSecretIsolated) {
+      const secBadge = document.createElement('span')
+      secBadge.className = 'ops-badge ops-badge-secret'
+      secBadge.textContent = '零生产密钥隔离'
+      metaStrip.appendChild(secBadge)
+    }
+    const statusBadge = document.createElement('span')
+    statusBadge.className = `ops-badge ops-badge-status status-${approvalStatus}`
+    statusBadge.textContent = APPROVAL_STATUS_LABELS[approvalStatus] || approvalStatus
+    metaStrip.appendChild(statusBadge)
+    box.appendChild(metaStrip)
+  }
+
   if (card.scopeItems?.length) {
     const scopeList = document.createElement('ul')
     scopeList.className = 'scope-check-list'
@@ -480,20 +601,51 @@ function renderApprovalGate(
       const li = document.createElement('li')
       li.className = item.included === false ? 'is-excluded' : 'is-included'
       const mark = document.createElement('span')
-      mark.className = 'scope-mark'
-      mark.textContent = item.included === false ? '—' : '✓'
+      if (isOpsCanvasPlugin) {
+        if (item.included === false || approvalStatus === 'rejected' || approvalStatus === 'recovered_upstream') {
+          mark.className = 'scope-mark is-excluded-mark'
+          mark.textContent = '—'
+        } else if (approvalStatus === 'approved' || approvalStatus === 'callback_sent') {
+          mark.className = 'scope-mark is-done-mark'
+          mark.textContent = '✓'
+        } else {
+          mark.className = 'scope-mark is-pending-dot'
+          mark.textContent = '•'
+        }
+      } else {
+        mark.className = 'scope-mark'
+        mark.textContent = item.included === false ? '—' : '✓'
+      }
       const text = document.createElement('span')
-      text.textContent = `${item.label}${item.detail ? `：${item.detail}` : ''}`
+      const rawLine = `${item.label}${item.detail ? `：${item.detail}` : ''}`
+      text.textContent = rawLine.replace(/\s*->\s*/g, ' → ')
       li.append(mark, text)
       scopeList.appendChild(li)
     }
     box.appendChild(scopeList)
   }
 
-  const quoteCredits = Number(card.quote?.credits || 0)
+  if (isOpsCanvasPlugin) {
+    if (!locked && approvalStatus === 'pending') {
+      const actions = document.createElement('div')
+      actions.className = 'card-actions-row ops-card-delegate-row'
+      const openCanvasBtn = document.createElement('button')
+      openCanvasBtn.type = 'button'
+      openCanvasBtn.className = 'btn btn-touch ops-open-canvas-gate-btn'
+      openCanvasBtn.textContent = '在成果画布中审批 →'
+      openCanvasBtn.addEventListener('click', () => {
+        onFocusOpsApproval?.()
+      })
+      actions.appendChild(openCanvasBtn)
+      box.appendChild(actions)
+    }
+    return
+  }
+
+  const quoteCredits = billingEnabled ? Number(card.quote?.credits || 0) : 0
   const cpy = card.quote?.creditsPerYuan || 100
 
-  if (card.quote) {
+  if (billingEnabled && card.quote) {
     const qBox = document.createElement('div')
     qBox.className = 'studio-quote-box'
 
@@ -538,10 +690,10 @@ function renderApprovalGate(
     box.appendChild(qBox)
   }
 
-  if (locked) return
+  if (locked || approvalStatus === 'recovered_upstream') return
 
   const balance = Number(credits?.account?.balanceCredits || 0)
-  const needsPayment = quoteCredits > 0 && balance < quoteCredits
+  const needsPayment = billingEnabled && quoteCredits > 0 && balance < quoteCredits
   const topupCfg = credits?.topupConfig || {}
   const allowDevSim = Boolean(topupCfg.allowDevSimulatedPayment)
   const epayEnabled = Boolean(topupCfg.epayEnabled)
@@ -549,7 +701,9 @@ function renderApprovalGate(
   const commentInput = document.createElement('input')
   commentInput.type = 'text'
   commentInput.className = 'card-comment-input'
-  commentInput.placeholder = '可选：补充要求或备注给顾问…'
+  commentInput.placeholder = billingEnabled
+    ? '可选：补充要求或备注给顾问…'
+    : '可选：填写审批理由或执行备注…'
 
   const actions = document.createElement('div')
   actions.className = 'card-actions-row'
@@ -559,14 +713,21 @@ function renderApprovalGate(
   const primaryBtn = document.createElement('button')
   primaryBtn.type = 'button'
   primaryBtn.className = 'btn btn-primary btn-touch'
-  if (quotaBlocked) primaryBtn.disabled = true
-  const localizedApprove =
-    quoteCredits === 0 && card.approveLabel === 'Approve & Continue'
+  const shadowBlocked = delegationLevel === 'shadow'
+  if (quotaBlocked || shadowBlocked) primaryBtn.disabled = true
+  if (shadowBlocked) {
+    primaryBtn.title = 'Shadow 模式（只查不动）下不可批准执行'
+  }
+  const localizedApprove = !billingEnabled
+    ? card.approveLabel && card.approveLabel !== 'Approve & Continue'
+      ? localizeLabel(card.approveLabel)
+      : '批准执行'
+    : quoteCredits === 0 && card.approveLabel === 'Approve & Continue'
       ? '确认并开始'
       : localizeLabel(card.approveLabel)
   primaryBtn.textContent = needsPayment
     ? `确认下单并付款 ${formatYuanShort(quoteCredits, cpy)}`
-    : localizedApprove || (quoteCredits === 0 ? '确认并开始' : '确认方案并开始')
+    : localizedApprove || (billingEnabled ? (quoteCredits === 0 ? '确认并开始' : '确认方案并开始') : '批准执行')
 
   // Inline payment drawer for Path (b) Dev Simulated or Path (c) Epay
   const paySheet = document.createElement('div')
@@ -645,7 +806,13 @@ function renderApprovalGate(
   }
 
   const setButtonsDisabled = (disabled) => {
-    for (const b of actions.querySelectorAll('button')) b.disabled = disabled
+    for (const b of actions.querySelectorAll('button')) {
+      if (disabled) {
+        b.disabled = true
+      } else {
+        b.disabled = (b === primaryBtn && (quotaBlocked || shadowBlocked)) || (b === reviseBtn && quotaBlocked)
+      }
+    }
   }
 
   primaryBtn.addEventListener('click', async () => {
@@ -679,6 +846,7 @@ function renderApprovalGate(
     }
   })
 
+  const showReviseBtn = billingEnabled || (card.reviseLabel && card.reviseLabel !== 'Request Revision')
   const reviseBtn = document.createElement('button')
   reviseBtn.type = 'button'
   reviseBtn.className = 'btn btn-secondary btn-touch'
@@ -702,14 +870,25 @@ function renderApprovalGate(
   const rejectBtn = document.createElement('button')
   rejectBtn.type = 'button'
   rejectBtn.className = 'btn btn-ghost btn-touch'
-  rejectBtn.textContent = localizeLabel(card.rejectLabel) || '暂不委托'
+  rejectBtn.textContent = !billingEnabled
+    ? card.rejectLabel && card.rejectLabel !== 'Cancel'
+      ? localizeLabel(card.rejectLabel)
+      : '驳回/维持现状'
+    : localizeLabel(card.rejectLabel) || '暂不委托'
   rejectBtn.addEventListener('click', async () => {
+    const comment = commentInput.value.trim()
+    if (definition?.gatePolicy?.requireReasonOnReject && !comment) {
+      errEl.textContent = '请先填写驳回理由。'
+      errEl.classList.remove('hidden')
+      commentInput.focus()
+      return
+    }
     setButtonsDisabled(true)
     errEl.classList.add('hidden')
     try {
       await onRespondCard(cardId, {
         action: 'reject',
-        comment: commentInput.value.trim() || undefined,
+        comment: comment || undefined,
       })
     } catch (err) {
       errEl.textContent = err.message
@@ -718,7 +897,11 @@ function renderApprovalGate(
     }
   })
 
-  actions.append(primaryBtn, reviseBtn, rejectBtn)
+  if (showReviseBtn) {
+    actions.append(primaryBtn, reviseBtn, rejectBtn)
+  } else {
+    actions.append(primaryBtn, rejectBtn)
+  }
   box.append(commentInput, actions, paySheet, errEl)
 }
 

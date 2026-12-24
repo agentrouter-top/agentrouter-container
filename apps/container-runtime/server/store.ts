@@ -34,10 +34,12 @@ import {
   computeBillableTokens,
   evaluateUsageQuotaState,
   isProjectQuotaBlocked,
+  matchesEventPattern,
   type AnnotationIntent,
   type AnnotationPreset,
   type AnnotationStatus,
   type AnnotationTargetKind,
+  type ApprovalStatus,
   type ArtifactAnchor,
   type BillingAccountMember,
   type BillingAccountSummary,
@@ -52,6 +54,7 @@ import {
   type CreditAccount,
   type CreditHold,
   type CreditLedgerEntry,
+  type DelegationLevel,
   type DeliverableFileRef,
   type EventAttachment,
   type EventLane,
@@ -72,6 +75,8 @@ import {
   type SandboxFileDescriptor,
   type SharedSpaceScope,
   type SharedSpacesSnapshot,
+  type SignalEnvelope,
+  type SingleRuleWhitelistEntry,
   type SpaceFile,
   type StarterTemplateSeed,
   type StudioStatusSummary,
@@ -81,9 +86,10 @@ import {
   type VaultItem,
   type VaultProfile,
   type WorkflowMode,
+  type WorkspaceAccess,
 } from '@agentrouter-top/container-protocol'
 import { hashPassword, verifyPassword } from './auth.ts'
-import type { ExecutionMode } from './config.ts'
+import type { ApprovalCallbackConfig, ExecutionMode, SignalIntakeConfig } from './config.ts'
 import { withTransaction } from './db.ts'
 import { HttpError } from './errors.ts'
 import type { SandboxStorage } from './storage.ts'
@@ -346,12 +352,42 @@ export interface CreditStatusResult {
   ledger: CreditLedgerEntry[]
 }
 
+export interface ProjectAccessContext {
+  subject: string
+  isOperator: boolean
+  isGuest: boolean
+}
+
+export interface SignalIntakeResponse {
+  status: number
+  body: Record<string, unknown>
+}
+
+const ApprovalReceiptInputSchema = z.object({
+  cardId: z.string().min(1).optional(),
+  status: z.enum(['callback_sent', 'callback_failed']).default('callback_sent'),
+  summary: z.string().max(1000).optional(),
+  receiptRef: z.string().max(256).optional(),
+  idempotencyKey: z.string().min(1).max(128).optional(),
+})
+
+function matchesSubjectPattern(subject: string, pattern: string): boolean {
+  if (pattern === '*') return true
+  if (pattern.endsWith('*')) {
+    return subject.startsWith(pattern.slice(0, -1))
+  }
+  return subject === pattern
+}
+
 export class ContainerStore {
   readonly pool: Pool
   readonly storage: SandboxStorage
   readonly container: ContainerDefinition
   readonly autoGrantStarterCredits: boolean
   readonly executionMode: ExecutionMode
+  readonly signalIntakeConfig: SignalIntakeConfig
+  readonly approvalCallbackConfig: ApprovalCallbackConfig
+  readonly delegationLevelOverride: DelegationLevel | null
   readonly eventsBus = new EventEmitter()
 
   constructor(options: {
@@ -360,13 +396,112 @@ export class ContainerStore {
     container: ContainerDefinition
     autoGrantStarterCredits?: boolean
     executionMode?: ExecutionMode
+    signalIntake?: SignalIntakeConfig
+    approvalCallback?: ApprovalCallbackConfig
+    delegationLevelOverride?: DelegationLevel | null
   }) {
     this.pool = options.pool
     this.storage = options.storage
     this.container = options.container
     this.autoGrantStarterCredits = Boolean(options.autoGrantStarterCredits)
     this.executionMode = options.executionMode ?? 'local_bridge'
+    this.signalIntakeConfig = options.signalIntake ?? {
+      webhookSecret: null,
+      replayWindowSeconds: 300,
+      defaultOwnerSubject: options.container.eventCatalog?.defaultOwnerSubject ?? 'ops_operator',
+    }
+    this.approvalCallbackConfig = options.approvalCallback ?? {
+      mode: 'none',
+      url: null,
+      secret: null,
+      storeOperatorToken: null,
+      timeoutMs: 10_000,
+      pollIntervalMs: 2_000,
+    }
+    this.delegationLevelOverride = options.delegationLevelOverride ?? null
     this.eventsBus.setMaxListeners(200)
+  }
+
+  getWorkspaceAccess(): WorkspaceAccess {
+    return this.container.spacePolicy?.workspaceAccess ?? 'subject_only'
+  }
+
+  getEffectiveDelegationLevel(): DelegationLevel {
+    return (
+      this.delegationLevelOverride ??
+      this.container.gatePolicy?.delegationLevel ??
+      'approval_always'
+    )
+  }
+
+  requireProjectAccess(
+    project: { subject: string },
+    expectedAccess?: string | ProjectAccessContext,
+  ): string {
+    if (!expectedAccess) {
+      return project.subject
+    }
+    const workspaceAccess = this.getWorkspaceAccess()
+    if (workspaceAccess === 'operator_shared') {
+      if (typeof expectedAccess === 'string') {
+        if (expectedAccess.startsWith('gst_')) {
+          throw new HttpError(
+            403,
+            'operator_auth_required',
+            'Authenticated operator account required; anonymous guests cannot access operational workspaces',
+          )
+        }
+        return expectedAccess
+      }
+      if (
+        !expectedAccess.isOperator ||
+        expectedAccess.isGuest ||
+        expectedAccess.subject.startsWith('gst_')
+      ) {
+        throw new HttpError(
+          403,
+          'operator_auth_required',
+          'Authenticated operator account required; anonymous guests cannot access operational workspaces',
+        )
+      }
+      return expectedAccess.subject
+    }
+
+    const expectedSubject =
+      typeof expectedAccess === 'string' ? expectedAccess : expectedAccess.subject
+    if (project.subject !== expectedSubject) {
+      throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+    }
+    return expectedSubject
+  }
+
+  private assertOperatorWorkspaceCreateAccess(subjectOrAccess: string | ProjectAccessContext): string {
+    const workspaceAccess = this.getWorkspaceAccess()
+    if (workspaceAccess === 'operator_shared') {
+      if (typeof subjectOrAccess === 'string') {
+        if (subjectOrAccess.startsWith('gst_')) {
+          throw new HttpError(
+            403,
+            'operator_auth_required',
+            'Authenticated operator account required; anonymous guests cannot access operational workspaces',
+          )
+        }
+        return subjectOrAccess
+      }
+      if (
+        !subjectOrAccess.isOperator ||
+        subjectOrAccess.isGuest ||
+        subjectOrAccess.subject.startsWith('gst_')
+      ) {
+        throw new HttpError(
+          403,
+          'operator_auth_required',
+          'Authenticated operator account required; anonymous guests cannot access operational workspaces',
+        )
+      }
+      return subjectOrAccess.subject
+    }
+    return typeof subjectOrAccess === 'string' ? subjectOrAccess : subjectOrAccess.subject
   }
 
   private telemetryBaseDimensions(): Record<string, unknown> {
@@ -2499,6 +2634,26 @@ export class ContainerStore {
     return this.enrichProjectRows(rows)
   }
 
+  async listProjectsForAccess(access: ProjectAccessContext): Promise<Project[]> {
+    if (this.getWorkspaceAccess() === 'operator_shared') {
+      if (!access.isOperator || access.isGuest || access.subject.startsWith('gst_')) {
+        throw new HttpError(
+          403,
+          'operator_auth_required',
+          'Authenticated operator account required; anonymous guests cannot access operational workspaces',
+        )
+      }
+      const { rows } = await this.pool.query(
+        `SELECT * FROM projects
+         WHERE container_id = $1 AND purged_at IS NULL
+         ORDER BY updated_at DESC`,
+        [this.container.id],
+      )
+      return this.enrichProjectRows(rows)
+    }
+    return this.listProjectsBySubject(access.subject)
+  }
+
   async listProjectsForBridge(statuses: ProjectStatus[] | null, limit = 50): Promise<Project[]> {
     const boundedLimit = Math.max(1, Math.min(100, limit))
     if (statuses && statuses.length > 0) {
@@ -2515,21 +2670,22 @@ export class ContainerStore {
     return this.enrichProjectRows(rows)
   }
 
-  async getProjectOrThrow(projectId: string, expectedSubject?: string): Promise<Project> {
+  async getProjectOrThrow(
+    projectId: string,
+    expectedSubject?: string | ProjectAccessContext,
+  ): Promise<Project> {
     const { rows } = await this.pool.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
     if (!rows[0]) {
       throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
     }
     const enriched = await this.enrichProjectRows([rows[0]])
     const project = enriched[0]!
-    if (expectedSubject && project.subject !== expectedSubject) {
-      throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-    }
+    this.requireProjectAccess(project, expectedSubject)
     return project
   }
 
   async createProject(
-    subject: string,
+    subjectOrAccess: string | ProjectAccessContext,
     rawBody: unknown,
     displayName?: string | null,
   ): Promise<{
@@ -2537,6 +2693,7 @@ export class ContainerStore {
     starterFile: SandboxFile | null
     openingEvent: ProjectEvent | null
   }> {
+    const subject = this.assertOperatorWorkspaceCreateAccess(subjectOrAccess)
     const body = CreateProjectInputSchema.parse(rawBody)
     if (body.mountedVaultProfileId) {
       const vpRes = await this.pool.query(`SELECT subject FROM vault_profiles WHERE id = $1`, [
@@ -4652,7 +4809,7 @@ export class ContainerStore {
 
   async getProjectUsage(
     projectId: string,
-    subject: string,
+    expectedAccess: string | ProjectAccessContext,
   ): Promise<{
     projectId: string
     usageSummary: ProjectUsageSummary
@@ -4663,9 +4820,7 @@ export class ContainerStore {
       throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
     }
     const row = projRes.rows[0]
-    if (String(row.subject) !== subject) {
-      throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-    }
+    this.requireProjectAccess({ subject: String(row.subject) }, expectedAccess)
 
     const enriched = await this.enrichProjectRows([row])
     const project = enriched[0]!
@@ -4723,7 +4878,7 @@ export class ContainerStore {
 
   async uploadFile(input: {
     projectId: string
-    expectedSubject?: string
+    expectedSubject?: string | ProjectAccessContext
     area: SandboxArea
     relativePath: string
     filename: string
@@ -4748,9 +4903,7 @@ export class ContainerStore {
             throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
           }
           const proj = this.mapProjectRow(projRes.rows[0])
-          if (input.expectedSubject && proj.subject !== input.expectedSubject) {
-            throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-          }
+          this.requireProjectAccess(proj, input.expectedSubject)
           if (projRes.rows[0].purged_at) {
             throw new HttpError(
               409,
@@ -4815,9 +4968,7 @@ export class ContainerStore {
         throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
       }
       project = this.mapProjectRow(projRes.rows[0])
-      if (input.expectedSubject && project.subject !== input.expectedSubject) {
-        throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-      }
+      this.requireProjectAccess(project, input.expectedSubject)
     }
     const fileId = `fil_${randomUUID().slice(0, 12)}`
     const stored = await this.storage.writeProjectFile({
@@ -4854,7 +5005,10 @@ export class ContainerStore {
     return mapSandboxFile(rows[0]!)
   }
 
-  async listProjectFiles(projectId: string, expectedSubject?: string): Promise<SandboxFile[]> {
+  async listProjectFiles(
+    projectId: string,
+    expectedSubject?: string | ProjectAccessContext,
+  ): Promise<SandboxFile[]> {
     await this.getProjectOrThrow(projectId, expectedSubject)
     const { rows } = await this.pool.query(
       `SELECT * FROM sandbox_files WHERE project_id = $1 AND purged_at IS NULL ORDER BY created_at ASC`,
@@ -4866,7 +5020,7 @@ export class ContainerStore {
   async getFileForDownload(
     projectId: string,
     fileId: string,
-    expectedSubject?: string,
+    expectedSubject?: string | ProjectAccessContext,
   ): Promise<{ meta: SandboxFile; bytes: Uint8Array }> {
     await this.getProjectOrThrow(projectId, expectedSubject)
     const { rows } = await this.pool.query(
@@ -4884,7 +5038,7 @@ export class ContainerStore {
   async saveWorkingDraftFile(
     projectId: string,
     fileId: string,
-    subject: string,
+    expectedAccess: string | ProjectAccessContext,
     rawBody: unknown,
     maxFileBytes: number = this.container.bridgePolicy.maxFileBytes,
   ): Promise<{ file: SandboxFile; forkedFromArea: SandboxArea | null }> {
@@ -4917,9 +5071,8 @@ export class ContainerStore {
           throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
         }
         const project = this.mapProjectRow(projRes.rows[0])
-        if (project.subject !== subject) {
-          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-        }
+        this.requireProjectAccess(project, expectedAccess)
+        const subject = project.subject
         if (projRes.rows[0].purged_at) {
           throw new HttpError(
             409,
@@ -5387,7 +5540,7 @@ export class ContainerStore {
   }
 
   async promoteProjectFileToSharedSpace(
-    subject: string | undefined,
+    expectedAccess: string | ProjectAccessContext | undefined,
     projectId: string,
     fileId: string,
     rawOpts: unknown = {},
@@ -5398,11 +5551,22 @@ export class ContainerStore {
     } = {},
   ): Promise<{ spaceFile: SpaceFile; deduplicated: boolean }> {
     const opts = PromoteProjectFileRequestSchema.parse(rawOpts ?? {})
-    const project = await this.getProjectOrThrow(projectId, subject)
-    const { meta, bytes } = await this.getFileForDownload(projectId, fileId, subject)
+    const project = await this.getProjectOrThrow(projectId, expectedAccess)
+    const { meta, bytes } = await this.getFileForDownload(projectId, fileId, expectedAccess)
 
     const targetScope: SharedSpaceScope = options.targetScope ?? 'shared_customer'
-    const ownerSubject = targetScope === 'shared_studio' ? null : project.subject
+    const actingSubject =
+      expectedAccess === undefined
+        ? project.subject
+        : typeof expectedAccess === 'string'
+          ? expectedAccess
+          : expectedAccess.subject
+    const ownerSubject =
+      targetScope === 'shared_studio'
+        ? null
+        : this.getWorkspaceAccess() === 'operator_shared'
+          ? actingSubject
+          : project.subject
     const targetPath = opts.targetPath ?? meta.filename
     const targetFilename = opts.targetPath ? path.posix.basename(opts.targetPath) : meta.filename
 
@@ -5490,7 +5654,11 @@ export class ContainerStore {
 
   async getEvents(
     projectId: string,
-    options: { afterSeq?: number; limit?: number; expectedSubject?: string } = {},
+    options: {
+      afterSeq?: number
+      limit?: number
+      expectedSubject?: string | ProjectAccessContext
+    } = {},
   ): Promise<{
     projectId: string
     events: ProjectEvent[]
@@ -5572,7 +5740,7 @@ export class ContainerStore {
 
   async postCustomerMessage(
     projectId: string,
-    subject: string,
+    expectedAccess: string | ProjectAccessContext,
     actorName: string | null,
     input: {
       body: string
@@ -5604,9 +5772,8 @@ export class ContainerStore {
           throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
         }
         const project = this.mapProjectRow(projRes.rows[0])
-        if (project.subject !== subject) {
-          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-        }
+        const actingSubject = this.requireProjectAccess(project, expectedAccess)
+        const subject = project.subject
         if (input.idempotencyKey) {
           const existing = await client.query(
             `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
@@ -5659,7 +5826,7 @@ export class ContainerStore {
         const appended = await this.appendEventTx(
           client,
           project.id,
-          { role: 'customer', id: subject, name: actorName ?? undefined },
+          { role: 'customer', id: actingSubject, name: actorName ?? undefined },
           {
             kind: 'text',
             body: normalizedBody,
@@ -6057,7 +6224,7 @@ export class ContainerStore {
   async respondToCard(
     projectId: string,
     cardId: string,
-    subject: string,
+    expectedAccess: string | ProjectAccessContext,
     rawBody: unknown,
   ): Promise<{
     event: ProjectEvent
@@ -6075,6 +6242,7 @@ export class ContainerStore {
       deduplicated: boolean
       unblockedEvents: ProjectEvent[]
       updatedUsageSummary: ProjectUsageSummary | null
+      enqueuedCallback: boolean
     }
     try {
       result = await withTransaction(this.pool, async (client) => {
@@ -6085,9 +6253,8 @@ export class ContainerStore {
           throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
         }
         const project = this.mapProjectRow(projRes.rows[0])
-        if (project.subject !== subject) {
-          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-        }
+        const actingSubject = this.requireProjectAccess(project, expectedAccess)
+        const subject = project.subject
 
         // Idempotent replay check FIRST before state guards or side effects
         if (body.idempotencyKey) {
@@ -6112,6 +6279,7 @@ export class ContainerStore {
               deduplicated: true,
               unblockedEvents: [] as ProjectEvent[],
               updatedUsageSummary: null as ProjectUsageSummary | null,
+              enqueuedCallback: false,
             }
           }
         }
@@ -6121,14 +6289,6 @@ export class ContainerStore {
             409,
             'project_purged',
             `Project ${project.id} has been purged and can no longer accept card responses`,
-          )
-        }
-
-        if (project.status === 'cancelled' || project.status === 'completed') {
-          throw new HttpError(
-            409,
-            'project_closed',
-            `Project ${project.id} is ${project.status} and can no longer accept card responses`,
           )
         }
 
@@ -6145,6 +6305,25 @@ export class ContainerStore {
           throw new HttpError(404, 'card_not_found', `Card not found: ${cardId}`)
         }
         const cardPayload = cardRow.payload as Extract<EventPayload, { kind: 'card' }>
+        if (
+          cardPayload.card.type === 'approval_gate' &&
+          cardPayload.card.approvalStatus === 'recovered_upstream'
+        ) {
+          throw new HttpError(
+            409,
+            'recovered_upstream',
+            `Signal case for card ${cardId} has already recovered upstream`,
+          )
+        }
+
+        if (project.status === 'cancelled' || project.status === 'completed') {
+          throw new HttpError(
+            409,
+            'project_closed',
+            `Project ${project.id} is ${project.status} and can no longer accept card responses`,
+          )
+        }
+
         if (cardRow.card_status !== 'open' || cardPayload.status !== 'open') {
           throw new HttpError(
             409,
@@ -6153,6 +6332,28 @@ export class ContainerStore {
           )
         }
         const card: InteractiveCard = cardPayload.card
+
+        if (card.type === 'approval_gate') {
+          const effectiveDelegationLevel = this.getEffectiveDelegationLevel()
+          if (effectiveDelegationLevel === 'shadow' && body.action === 'approve') {
+            throw new HttpError(
+              403,
+              'shadow_mode_read_only',
+              'Shadow delegation level is read-only and blocks approval execution',
+            )
+          }
+          if (
+            this.container.gatePolicy?.requireReasonOnReject &&
+            body.action === 'reject' &&
+            !body.comment?.trim()
+          ) {
+            throw new HttpError(
+              400,
+              'reject_reason_required',
+              'A reason comment is required when rejecting this approval gate',
+            )
+          }
+        }
 
         // Quota gate ONLY on AI-triggering actions; NEVER block accept, reject, commit_vault, dismiss, acknowledge!
         const quotaCheck = AI_TRIGGERING_CARD_ACTIONS.has(body.action)
@@ -6184,8 +6385,19 @@ export class ContainerStore {
         let nextMountedVaultProfileId = project.mountedVaultProfileId
         let nextUploadUnlocked = project.uploadUnlocked
         let nextPaymentStatus = project.paymentStatus
+        let updatedCardApprovalStatus: ApprovalStatus | undefined
+        let nextIntakeData: Record<string, unknown> | null = null
+        let enqueuedCallback = false
 
         if (card.type === 'approval_gate') {
+          const scRes = await client.query(
+            `SELECT * FROM signal_cases WHERE project_id = $1 FOR UPDATE`,
+            [project.id],
+          )
+          const signalCaseRow = scRes.rows[0] ?? null
+          const nowIso = new Date().toISOString()
+          const effectiveDelegationLevel = this.getEffectiveDelegationLevel()
+
           const mustHold = Boolean(
             !outcomeFeeWaived &&
               card.quote &&
@@ -6233,12 +6445,118 @@ export class ContainerStore {
               nextActiveHoldId = null
             }
             nextStatus = 'cancelled'
+            updatedCardApprovalStatus = 'rejected'
+            if (signalCaseRow) {
+              await client.query(
+                `UPDATE signal_cases SET status = 'closed', updated_at = NOW() WHERE id = $1`,
+                [String(signalCaseRow.id)],
+              )
+              nextIntakeData = updateSignalCaseIntakeData(project.intakeData, {
+                status: 'closed',
+                lastDecision: {
+                  decision: 'rejected',
+                  operatorSubject: actingSubject,
+                  reason: body.comment?.trim() || null,
+                  decidedAt: nowIso,
+                  cardId,
+                },
+              })
+            }
           } else if (body.action === 'approve') {
             nextUploadUnlocked = true
             nextPaymentStatus = creditHold ? 'held' : outcomeFeeWaived ? 'waived' : 'paid'
             nextStatus = 'in_progress'
+            updatedCardApprovalStatus = 'approved'
           } else {
             nextStatus = 'in_progress'
+          }
+
+          if (body.action === 'approve') {
+            const callbackMode = this.approvalCallbackConfig.mode
+            const callbackUrl = this.approvalCallbackConfig.url
+            const hasOutboundCallback = callbackMode !== 'none' && Boolean(callbackUrl)
+
+            if (signalCaseRow) {
+              const nextCaseStatus =
+                hasOutboundCallback || this.container.gatePolicy?.callbackProtocol !== 'none'
+                  ? 'mitigated'
+                  : 'resolved'
+              await client.query(
+                `UPDATE signal_cases SET status = $2, updated_at = NOW() WHERE id = $1`,
+                [String(signalCaseRow.id), nextCaseStatus],
+              )
+              nextIntakeData = updateSignalCaseIntakeData(project.intakeData, {
+                status: nextCaseStatus,
+                lastDecision: {
+                  decision: 'approved',
+                  operatorSubject: actingSubject,
+                  reason: body.comment?.trim() || null,
+                  decidedAt: nowIso,
+                  cardId,
+                  delegationLevel: effectiveDelegationLevel,
+                },
+              })
+            }
+
+            if (hasOutboundCallback && callbackUrl) {
+              const callbackId = `cbk_${randomUUID().slice(0, 12)}`
+              const requestId = `req_${randomUUID().slice(0, 16)}`
+              const proposed = (card.proposedAction ?? {}) as Record<string, unknown>
+
+              const callbackPayload: Record<string, unknown> =
+                callbackMode === 'store_operator'
+                  ? {
+                      operationId:
+                        typeof proposed.operationId === 'string' && proposed.operationId.trim()
+                          ? proposed.operationId.trim()
+                          : randomUUID(),
+                      channelId: proposed.channelId ?? null,
+                      expectedStatus: proposed.expectedStatus ?? null,
+                      status: proposed.status ?? proposed.toStatus ?? null,
+                      operatorSubject: actingSubject,
+                      reason: body.comment?.trim() || null,
+                      caseId: signalCaseRow ? String(signalCaseRow.id) : null,
+                      decidedAt: nowIso,
+                    }
+                  : {
+                      eventType: 'container.approval.decided.v1',
+                      projectId: project.id,
+                      cardId,
+                      caseId: signalCaseRow ? String(signalCaseRow.id) : null,
+                      decision: 'approved',
+                      reason: body.comment?.trim() || null,
+                      operatorSubject: actingSubject,
+                      decidedAt: nowIso,
+                      proposedAction: card.proposedAction ?? null,
+                      delegationLevel: effectiveDelegationLevel,
+                      zeroSecretIsolated: true,
+                    }
+
+              const insertedCbk = await client.query(
+                `INSERT INTO approval_callbacks (
+                   id, project_id, card_id, case_id, decision, callback_mode, callback_url,
+                   request_id, payload, status, next_attempt_at, created_at, updated_at
+                 ) VALUES (
+                   $1, $2, $3, $4, 'approved', $5, $6,
+                   $7, $8::jsonb, 'pending', NOW(), NOW(), NOW()
+                 )
+                 ON CONFLICT (project_id, card_id) DO NOTHING
+                 RETURNING id`,
+                [
+                  callbackId,
+                  project.id,
+                  cardId,
+                  signalCaseRow ? String(signalCaseRow.id) : null,
+                  callbackMode,
+                  callbackUrl,
+                  requestId,
+                  JSON.stringify(callbackPayload),
+                ],
+              )
+              if ((insertedCbk.rowCount ?? insertedCbk.rows.length) > 0) {
+                enqueuedCallback = true
+              }
+            }
           }
         } else if (card.type === 'clarification_form') {
           nextStatus = 'in_progress'
@@ -6264,6 +6582,19 @@ export class ContainerStore {
             nextActiveHoldId = null
           }
           nextStatus = 'completed'
+          const closedSc = await client.query(
+            `UPDATE signal_cases
+             SET status = 'resolved', updated_at = NOW()
+             WHERE project_id = $1 AND status IN ('open', 'mitigated')
+             RETURNING id`,
+            [project.id],
+          )
+          if (closedSc.rows[0]) {
+            nextIntakeData = updateSignalCaseIntakeData(project.intakeData, {
+              status: 'resolved',
+              resolvedAt: new Date().toISOString(),
+            })
+          }
         } else if (card.type === 'deliverable_bundle' && body.action === 'request_changes') {
           const comment = body.comment?.trim()
           if (!comment) {
@@ -6403,34 +6734,57 @@ export class ContainerStore {
         }
 
         // Mark original card event as responded
+        const updatedCard: InteractiveCard =
+          card.type === 'approval_gate' && updatedCardApprovalStatus
+            ? { ...card, approvalStatus: updatedCardApprovalStatus }
+            : card
         const updatedCardPayload: EventPayload = {
           ...cardPayload,
           status: 'responded',
+          card: updatedCard,
         }
         await client.query(
           `UPDATE project_events SET card_status = 'responded', payload = $2::jsonb WHERE seq = $1`,
           [cardRow.seq, JSON.stringify(updatedCardPayload)],
         )
 
-        await client.query(
-          `UPDATE projects
-           SET status = $2, active_hold_id = $3, mounted_vault_profile_id = $4,
-               upload_unlocked = $5, payment_status = $6, updated_at = NOW()
-           WHERE id = $1`,
-          [
-            project.id,
-            nextStatus,
-            nextActiveHoldId,
-            nextMountedVaultProfileId,
-            nextUploadUnlocked,
-            nextPaymentStatus,
-          ],
-        )
+        if (nextIntakeData) {
+          await client.query(
+            `UPDATE projects
+             SET status = $2, active_hold_id = $3, mounted_vault_profile_id = $4,
+                 upload_unlocked = $5, payment_status = $6, intake_data = $7::jsonb, updated_at = NOW()
+             WHERE id = $1`,
+            [
+              project.id,
+              nextStatus,
+              nextActiveHoldId,
+              nextMountedVaultProfileId,
+              nextUploadUnlocked,
+              nextPaymentStatus,
+              JSON.stringify(nextIntakeData),
+            ],
+          )
+        } else {
+          await client.query(
+            `UPDATE projects
+             SET status = $2, active_hold_id = $3, mounted_vault_profile_id = $4,
+                 upload_unlocked = $5, payment_status = $6, updated_at = NOW()
+             WHERE id = $1`,
+            [
+              project.id,
+              nextStatus,
+              nextActiveHoldId,
+              nextMountedVaultProfileId,
+              nextUploadUnlocked,
+              nextPaymentStatus,
+            ],
+          )
+        }
 
         const { event, deduplicated } = await this.appendEventTx(
           client,
           project.id,
-          { role: 'customer', id: subject },
+          { role: 'customer', id: actingSubject },
           {
             kind: 'card_response',
             cardId,
@@ -6495,6 +6849,7 @@ export class ContainerStore {
           deduplicated,
           unblockedEvents: quotaCheck.unblockedEvents,
           updatedUsageSummary: quotaCheck.updatedUsageSummary,
+          enqueuedCallback,
         }
       })
     } catch (err) {
@@ -6514,6 +6869,9 @@ export class ContainerStore {
     }
     if (!result.deduplicated) {
       this.notifyProject(projectId, result.event)
+    }
+    if (result.enqueuedCallback) {
+      this.eventsBus.emit('approval_callback_enqueued')
     }
     return {
       event: result.event,
@@ -6876,7 +7234,7 @@ export class ContainerStore {
 
   async purgeProject(
     projectId: string,
-    subject: string,
+    expectedAccess: string | ProjectAccessContext,
   ): Promise<{
     purged: true
     project: Project
@@ -6892,9 +7250,14 @@ export class ContainerStore {
       }
       const project = this.mapProjectRow(projRes.rows[0])
       const newlyPurged = !projRes.rows[0].purged_at
-      if (project.subject !== subject) {
-        throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-      }
+      this.requireProjectAccess(project, expectedAccess)
+
+      await client.query(
+        `UPDATE signal_cases
+         SET status = 'closed', updated_at = NOW()
+         WHERE project_id = $1 AND status IN ('open', 'mitigated')`,
+        [project.id],
+      )
 
       let releasedHold: CreditHold | null = null
       if (project.activeHoldId) {
@@ -7051,7 +7414,7 @@ export class ContainerStore {
   async listAnnotations(
     projectId: string,
     rawQuery: unknown,
-    expectedSubject?: string,
+    expectedSubject?: string | ProjectAccessContext,
   ): Promise<{ projectId: string; annotations: ProjectAnnotation[] }> {
     await this.getProjectOrThrow(projectId, expectedSubject)
     const query = ListAnnotationsQuerySchema.parse(rawQuery)
@@ -7085,7 +7448,7 @@ export class ContainerStore {
 
   async createAnnotation(
     projectId: string,
-    subject: string,
+    expectedAccess: string | ProjectAccessContext,
     actorName: string | null,
     rawBody: unknown,
   ): Promise<{ annotation: ProjectAnnotation; event: ProjectEvent }> {
@@ -7124,9 +7487,8 @@ export class ContainerStore {
           throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
         }
         const project = this.mapProjectRow(projRes.rows[0])
-        if (project.subject !== subject) {
-          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-        }
+        const actingSubject = this.requireProjectAccess(project, expectedAccess)
+        const subject = project.subject
         if (projRes.rows[0].purged_at) {
           throw new HttpError(
             409,
@@ -7149,13 +7511,13 @@ export class ContainerStore {
           subject,
         )
 
-        await this.verifyAnnotationTargetTx(client, project.id, subject, body.anchor)
+        await this.verifyAnnotationTargetTx(client, project.id, actingSubject, body.anchor)
 
         const annotationId = `ann_${randomUUID().slice(0, 12)}`
         const { event } = await this.appendEventTx(
           client,
           project.id,
-          { role: 'customer', id: subject, name: actorName ?? undefined },
+          { role: 'customer', id: actingSubject, name: actorName ?? undefined },
           {
             kind: 'annotation',
             annotationId,
@@ -7195,7 +7557,7 @@ export class ContainerStore {
             preset.label,
             preset.intent,
             comment,
-            subject,
+            actingSubject,
             actorName?.trim() || null,
             event.seq,
             JSON.stringify(body.metadata ?? {}),
@@ -7231,7 +7593,7 @@ export class ContainerStore {
 
   async createAnnotationBatch(
     projectId: string,
-    subject: string,
+    expectedAccess: string | ProjectAccessContext,
     actorName: string | null,
     rawBody: unknown,
   ): Promise<{ batchId: string; annotations: ProjectAnnotation[]; event: ProjectEvent }> {
@@ -7281,9 +7643,8 @@ export class ContainerStore {
           throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
         }
         const project = this.mapProjectRow(projRes.rows[0])
-        if (project.subject !== subject) {
-          throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-        }
+        const actingSubject = this.requireProjectAccess(project, expectedAccess)
+        const subject = project.subject
         if (projRes.rows[0].purged_at) {
           throw new HttpError(
             409,
@@ -7310,7 +7671,7 @@ export class ContainerStore {
         for (const entry of prepared) {
           const key = `${entry.item.anchor.targetKind}:${entry.item.anchor.targetId}`
           if (!checkedTargets.has(key)) {
-            await this.verifyAnnotationTargetTx(client, project.id, subject, entry.item.anchor)
+            await this.verifyAnnotationTargetTx(client, project.id, actingSubject, entry.item.anchor)
             checkedTargets.add(key)
           }
         }
@@ -7320,7 +7681,7 @@ export class ContainerStore {
         const { event } = await this.appendEventTx(
           client,
           project.id,
-          { role: 'customer', id: subject, name: actorName ?? undefined },
+          { role: 'customer', id: actingSubject, name: actorName ?? undefined },
           {
             kind: 'annotation_batch',
             batchId,
@@ -7359,7 +7720,7 @@ export class ContainerStore {
               entry.preset.intent,
               entry.comment,
               batchId,
-              subject,
+              actingSubject,
               actorName?.trim() || null,
               event.seq,
               JSON.stringify(entry.item.metadata ?? {}),
@@ -7405,7 +7766,7 @@ export class ContainerStore {
   async updateAnnotationAsCustomer(
     projectId: string,
     annotationId: string,
-    subject: string,
+    expectedAccess: string | ProjectAccessContext,
     rawBody: unknown,
   ): Promise<{ annotation: ProjectAnnotation }> {
     const body = UpdateAnnotationRequestSchema.parse(rawBody)
@@ -7437,9 +7798,7 @@ export class ContainerStore {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
       const project = this.mapProjectRow(projRes.rows[0])
-      if (project.subject !== subject) {
-        throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
-      }
+      this.requireProjectAccess(project, expectedAccess)
       if (projRes.rows[0].purged_at) {
         throw new HttpError(
           409,
@@ -7699,6 +8058,1244 @@ export class ContainerStore {
     }
     return result
   }
+
+  // ---- Generic Signal Webhook Intake, Coalescing & Outbound Callback Lifecycle --------------------------
+
+  private async evaluateSingleRuleWhitelistTx(
+    client: PoolClient,
+    envelope: SignalEnvelope,
+    nowIso: string,
+  ): Promise<{
+    effectiveDelegationLevel: DelegationLevel
+    matchedRule: Record<string, unknown> | null
+    reason: string
+  }> {
+    const configuredLevel = this.getEffectiveDelegationLevel()
+    if (configuredLevel !== 'single_rule_whitelist') {
+      return {
+        effectiveDelegationLevel: configuredLevel,
+        matchedRule: null,
+        reason: 'delegation_level_not_whitelist',
+      }
+    }
+
+    const rules: readonly SingleRuleWhitelistEntry[] =
+      this.container.gatePolicy?.whitelistedRules ?? []
+    if (rules.length === 0) {
+      return {
+        effectiveDelegationLevel: 'approval_always',
+        matchedRule: null,
+        reason: 'no_whitelisted_rules_configured_fallback_approval_always',
+      }
+    }
+
+    const payloadObj = envelope.payload ?? {}
+    const proposedObj =
+      payloadObj.proposedAction &&
+      typeof payloadObj.proposedAction === 'object' &&
+      !Array.isArray(payloadObj.proposedAction)
+        ? (payloadObj.proposedAction as Record<string, unknown>)
+        : null
+    const rawActionKind =
+      typeof payloadObj.actionKind === 'string' && payloadObj.actionKind.trim()
+        ? payloadObj.actionKind.trim()
+        : proposedObj && typeof proposedObj.actionKind === 'string' && proposedObj.actionKind.trim()
+          ? proposedObj.actionKind.trim()
+          : null
+    const rawBlastRadius =
+      payloadObj.blastRadius ?? proposedObj?.blastRadius ?? payloadObj.affectedCount ?? 1
+    const blastRadius = Number(rawBlastRadius)
+
+    if (!rawActionKind || !Number.isInteger(blastRadius) || blastRadius < 1) {
+      return {
+        effectiveDelegationLevel: 'approval_always',
+        matchedRule: null,
+        reason: 'missing_or_invalid_action_bounds_fallback_approval_always',
+      }
+    }
+
+    for (const rule of rules) {
+      if (rule.eventType !== envelope.event_type) continue
+      if (!matchesSubjectPattern(envelope.subject, rule.subjectPattern)) continue
+      if (rule.actionKind !== rawActionKind) continue
+      if (blastRadius > rule.maxBlastRadius) continue
+
+      const cutoffIso = new Date(Date.now() - rule.cooldownSeconds * 1000).toISOString()
+      const recentRes = await client.query(
+        `SELECT id FROM projects
+         WHERE container_id = $1
+           AND intake_data->'signalCase'->'whitelistMatch'->>'ruleId' = $2
+           AND created_at > $3::timestamptz
+         LIMIT 1`,
+        [this.container.id, rule.ruleId, cutoffIso],
+      )
+      if (recentRes.rows[0]) {
+        return {
+          effectiveDelegationLevel: 'approval_always',
+          matchedRule: null,
+          reason: `whitelist_rule_${rule.ruleId}_cooldown_active_fallback_approval_always`,
+        }
+      }
+
+      return {
+        effectiveDelegationLevel: 'single_rule_whitelist',
+        matchedRule: {
+          ruleId: rule.ruleId,
+          eventType: rule.eventType,
+          subjectPattern: rule.subjectPattern,
+          actionKind: rule.actionKind,
+          blastRadius,
+          maxBlastRadius: rule.maxBlastRadius,
+          cooldownSeconds: rule.cooldownSeconds,
+          matchedAt: nowIso,
+        },
+        reason: 'matched',
+      }
+    }
+
+    return {
+      effectiveDelegationLevel: 'approval_always',
+      matchedRule: null,
+      reason: 'no_whitelist_rule_matched_fallback_approval_always',
+    }
+  }
+
+  async ingestSignal(envelope: SignalEnvelope): Promise<SignalIntakeResponse> {
+    const writtenStoragePaths: string[] = []
+    let notifyPayload: { projectId: string; event: ProjectEvent } | null = null
+
+    let txResult: SignalIntakeResponse
+    try {
+      txResult = await withTransaction(this.pool, async (client) => {
+        const dupRes = await client.query(
+          `SELECT * FROM signal_deliveries WHERE event_id = $1`,
+          [envelope.event_id],
+        )
+        if (dupRes.rows[0]) {
+          const prev = dupRes.rows[0]
+          return {
+            status: 200,
+            body: {
+              accepted: true,
+              duplicate: true,
+              eventId: String(prev.event_id),
+              outcome: String(prev.outcome),
+              caseId: prev.case_id ? String(prev.case_id) : null,
+              projectId: prev.project_id ? String(prev.project_id) : null,
+            },
+          }
+        }
+
+        if (envelope.event_type === 'operator.webhook_test.v1') {
+          const ins = await client.query(
+            `INSERT INTO signal_deliveries (
+               event_id, event_type, source, severity, subject, dedupe_key, trace_id,
+               occurred_at, payload, case_id, project_id, outcome, received_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6, $7,
+               $8::timestamptz, $9::jsonb, NULL, NULL, 'webhook_test', NOW()
+             )
+             ON CONFLICT (event_id) DO NOTHING
+             RETURNING event_id`,
+            [
+              envelope.event_id,
+              envelope.event_type,
+              envelope.source,
+              envelope.severity,
+              envelope.subject,
+              envelope.dedupe_key,
+              envelope.trace_id,
+              envelope.occurred_at,
+              JSON.stringify(envelope.payload),
+            ],
+          )
+          if ((ins.rowCount ?? ins.rows.length) === 0) {
+            return {
+              status: 200,
+              body: {
+                accepted: true,
+                duplicate: true,
+                eventId: envelope.event_id,
+                outcome: 'webhook_test',
+                caseId: null,
+                projectId: null,
+              },
+            }
+          }
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              accepted: true,
+              test: true,
+              eventId: envelope.event_id,
+            },
+          }
+        }
+
+        const eventCatalog = this.container.eventCatalog
+        const isSubscribed =
+          Boolean(eventCatalog?.intakeEnabled) &&
+          matchesEventPattern(envelope.event_type, eventCatalog?.acceptedPatterns ?? [])
+
+        if (!isSubscribed) {
+          await client.query(
+            `INSERT INTO signal_deliveries (
+               event_id, event_type, source, severity, subject, dedupe_key, trace_id,
+               occurred_at, payload, case_id, project_id, outcome, received_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6, $7,
+               $8::timestamptz, $9::jsonb, NULL, NULL, 'ignored', NOW()
+             )
+             ON CONFLICT (event_id) DO NOTHING`,
+            [
+              envelope.event_id,
+              envelope.event_type,
+              envelope.source,
+              envelope.severity,
+              envelope.subject,
+              envelope.dedupe_key,
+              envelope.trace_id,
+              envelope.occurred_at,
+              JSON.stringify(envelope.payload),
+            ],
+          )
+          return {
+            status: 200,
+            body: {
+              accepted: false,
+              ignored: true,
+              reason: 'event_type_not_subscribed',
+              eventId: envelope.event_id,
+            },
+          }
+        }
+
+        // Serialize concurrent arrivals with identical dedupe_key before querying/creating active cases
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
+          `${this.container.id}:${envelope.dedupe_key}`,
+        ])
+
+        // Re-check event_id idempotency after acquiring advisory lock
+        const dupAfterLock = await client.query(
+          `SELECT * FROM signal_deliveries WHERE event_id = $1`,
+          [envelope.event_id],
+        )
+        if (dupAfterLock.rows[0]) {
+          const prev = dupAfterLock.rows[0]
+          return {
+            status: 200,
+            body: {
+              accepted: true,
+              duplicate: true,
+              eventId: String(prev.event_id),
+              outcome: String(prev.outcome),
+              caseId: prev.case_id ? String(prev.case_id) : null,
+              projectId: prev.project_id ? String(prev.project_id) : null,
+            },
+          }
+        }
+
+        const activeRes = await client.query(
+          `SELECT sc.*, p.status AS project_status, p.purged_at AS project_purged_at, p.intake_data AS project_intake_data
+           FROM signal_cases sc
+           JOIN projects p ON p.id = sc.project_id
+           WHERE sc.container_id = $1
+             AND sc.dedupe_key = $2
+             AND sc.status IN ('open', 'mitigated')
+           FOR UPDATE OF sc, p`,
+          [this.container.id, envelope.dedupe_key],
+        )
+        let activeCase = activeRes.rows[0] ?? null
+        if (
+          activeCase &&
+          (activeCase.project_purged_at ||
+            activeCase.project_status === 'completed' ||
+            activeCase.project_status === 'cancelled')
+        ) {
+          const settledStatus =
+            activeCase.project_purged_at || activeCase.project_status === 'cancelled'
+              ? 'closed'
+              : 'resolved'
+          await client.query(
+            `UPDATE signal_cases SET status = $2, updated_at = NOW() WHERE id = $1`,
+            [String(activeCase.id), settledStatus],
+          )
+          activeCase = null
+        }
+        const nowIso = new Date().toISOString()
+        const signalActor: ProjectEvent['actor'] = {
+          role: 'system',
+          id: 'signal_intake',
+          name: '外部信号接入',
+        }
+
+        if (envelope.event_type === 'supply.channel.recovered.v1') {
+          if (
+            !activeCase ||
+            activeCase.project_status === 'completed' ||
+            activeCase.project_status === 'cancelled'
+          ) {
+            await client.query(
+              `INSERT INTO signal_deliveries (
+                 event_id, event_type, source, severity, subject, dedupe_key, trace_id,
+                 occurred_at, payload, case_id, project_id, outcome, received_at
+               ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7,
+                 $8::timestamptz, $9::jsonb, NULL, NULL, 'recovery_noop', NOW()
+               )
+               ON CONFLICT (event_id) DO NOTHING`,
+              [
+                envelope.event_id,
+                envelope.event_type,
+                envelope.source,
+                envelope.severity,
+                envelope.subject,
+                envelope.dedupe_key,
+                envelope.trace_id,
+                envelope.occurred_at,
+                JSON.stringify(envelope.payload),
+              ],
+            )
+            return {
+              status: 200,
+              body: {
+                accepted: true,
+                recovered: true,
+                noOpenCase: true,
+                eventId: envelope.event_id,
+              },
+            }
+          }
+
+          const caseId = String(activeCase.id)
+          const projectId = String(activeCase.project_id)
+          const nextCount = Number(activeCase.occurrence_count ?? 1) + 1
+          const existingTimeline = Array.isArray(activeCase.timeline)
+            ? (activeCase.timeline as Array<Record<string, unknown>>)
+            : []
+          const nextTimeline = [
+            ...existingTimeline,
+            {
+              eventId: envelope.event_id,
+              eventType: envelope.event_type,
+              severity: envelope.severity,
+              occurredAt: envelope.occurred_at,
+              traceId: envelope.trace_id,
+              summary: '上游信号已恢复',
+              payload: envelope.payload,
+            },
+          ]
+
+          await client.query(
+            `UPDATE signal_cases
+             SET status = 'recovered_upstream',
+                 occurrence_count = $2,
+                 last_seen_at = NOW(),
+                 latest_event_type = $3,
+                 severity = $4,
+                 latest_event_id = $5,
+                 latest_trace_id = $6,
+                 latest_payload = $7::jsonb,
+                 timeline = $8::jsonb,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [
+              caseId,
+              nextCount,
+              envelope.event_type,
+              envelope.severity,
+              envelope.event_id,
+              envelope.trace_id,
+              JSON.stringify(envelope.payload),
+              JSON.stringify(nextTimeline),
+            ],
+          )
+
+          // Supersede any open approval_gate cards on the project
+          const openCardsRes = await client.query(
+            `SELECT seq, payload
+             FROM project_events
+             WHERE project_id = $1 AND card_id IS NOT NULL AND card_status = 'open'
+             FOR UPDATE`,
+            [projectId],
+          )
+          for (const cardRow of openCardsRes.rows) {
+            const p = cardRow.payload as Extract<EventPayload, { kind: 'card' }>
+            if (p.kind === 'card' && p.card.type === 'approval_gate') {
+              const supersededPayload: EventPayload = {
+                ...p,
+                status: 'superseded',
+                card: {
+                  ...p.card,
+                  approvalStatus: 'recovered_upstream',
+                },
+              }
+              await client.query(
+                `UPDATE project_events
+                 SET card_status = 'superseded', payload = $2::jsonb
+                 WHERE seq = $1`,
+                [cardRow.seq, JSON.stringify(supersededPayload)],
+              )
+            }
+          }
+
+          const updatedIntake = updateSignalCaseIntakeData(
+            (activeCase.project_intake_data ?? {}) as Record<string, unknown>,
+            {
+              status: 'recovered_upstream',
+              occurrenceCount: nextCount,
+              lastSeenAt: nowIso,
+              latestEventId: envelope.event_id,
+              latestEventType: envelope.event_type,
+              latestTraceId: envelope.trace_id,
+              latestPayload: envelope.payload,
+              timeline: nextTimeline,
+            },
+          )
+
+          await client.query(
+            `UPDATE projects
+             SET status = 'completed', intake_data = $2::jsonb, updated_at = NOW()
+             WHERE id = $1`,
+            [projectId, JSON.stringify(updatedIntake)],
+          )
+
+          const { event } = await this.appendEventTx(client, projectId, signalActor, {
+            kind: 'signal_received',
+            eventId: envelope.event_id,
+            eventType: envelope.event_type,
+            source: envelope.source,
+            severity: envelope.severity,
+            subject: envelope.subject,
+            dedupeKey: envelope.dedupe_key,
+            traceId: envelope.trace_id,
+            occurredAt: envelope.occurred_at,
+            caseId,
+            coalesced: true,
+            occurrenceCount: nextCount,
+            payload: envelope.payload,
+          })
+
+          await client.query(
+            `INSERT INTO signal_deliveries (
+               event_id, event_type, source, severity, subject, dedupe_key, trace_id,
+               occurred_at, payload, case_id, project_id, outcome, received_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6, $7,
+               $8::timestamptz, $9::jsonb, $10, $11, 'recovered', NOW()
+             )`,
+            [
+              envelope.event_id,
+              envelope.event_type,
+              envelope.source,
+              envelope.severity,
+              envelope.subject,
+              envelope.dedupe_key,
+              envelope.trace_id,
+              envelope.occurred_at,
+              JSON.stringify(envelope.payload),
+              caseId,
+              projectId,
+            ],
+          )
+
+          notifyPayload = { projectId, event }
+          return {
+            status: 200,
+            body: {
+              accepted: true,
+              recovered: true,
+              caseId,
+              projectId,
+              occurrenceCount: nextCount,
+              eventId: envelope.event_id,
+            },
+          }
+        }
+
+        const cooldownSeconds = eventCatalog?.cooldownSeconds ?? 300
+        const occurredMs = Date.parse(envelope.occurred_at)
+        const cooldownUntil = new Date(
+          (Number.isFinite(occurredMs) ? occurredMs : Date.now()) + cooldownSeconds * 1000,
+        ).toISOString()
+        const shouldCoalesce = eventCatalog?.coalesceByDedupeKey !== false
+
+        if (
+          shouldCoalesce &&
+          activeCase &&
+          activeCase.project_status !== 'completed' &&
+          activeCase.project_status !== 'cancelled'
+        ) {
+          const caseId = String(activeCase.id)
+          const projectId = String(activeCase.project_id)
+          const nextCount = Number(activeCase.occurrence_count ?? 1) + 1
+          const existingTimeline = Array.isArray(activeCase.timeline)
+            ? (activeCase.timeline as Array<Record<string, unknown>>)
+            : []
+          const nextTimeline = [
+            ...existingTimeline,
+            {
+              eventId: envelope.event_id,
+              eventType: envelope.event_type,
+              severity: envelope.severity,
+              occurredAt: envelope.occurred_at,
+              traceId: envelope.trace_id,
+              summary: `第 ${nextCount} 次重复信号合单`,
+              payload: envelope.payload,
+            },
+          ]
+
+          await client.query(
+            `UPDATE signal_cases
+             SET occurrence_count = $2,
+                 last_seen_at = NOW(),
+                 cooldown_until = $3::timestamptz,
+                 latest_event_type = $4,
+                 severity = $5,
+                 latest_event_id = $6,
+                 latest_trace_id = $7,
+                 latest_payload = $8::jsonb,
+                 timeline = $9::jsonb,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [
+              caseId,
+              nextCount,
+              cooldownUntil,
+              envelope.event_type,
+              envelope.severity,
+              envelope.event_id,
+              envelope.trace_id,
+              JSON.stringify(envelope.payload),
+              JSON.stringify(nextTimeline),
+            ],
+          )
+
+          const projRowRes = await client.query(`SELECT subject, intake_data FROM projects WHERE id = $1`, [
+            projectId,
+          ])
+          const projSubject = String(projRowRes.rows[0]?.subject ?? this.signalIntakeConfig.defaultOwnerSubject)
+          const updatedIntake = updateSignalCaseIntakeData(
+            (projRowRes.rows[0]?.intake_data ?? {}) as Record<string, unknown>,
+            {
+              occurrenceCount: nextCount,
+              lastSeenAt: nowIso,
+              cooldownUntil,
+              latestEventId: envelope.event_id,
+              latestEventType: envelope.event_type,
+              latestTraceId: envelope.trace_id,
+              latestPayload: envelope.payload,
+              timeline: nextTimeline,
+            },
+          )
+
+          await client.query(
+            `UPDATE projects SET intake_data = $2::jsonb, updated_at = NOW() WHERE id = $1`,
+            [projectId, JSON.stringify(updatedIntake)],
+          )
+
+          const evidenceArea = this.container.spacePolicy?.probeEvidenceArea ?? 'inputs'
+          const probeFilename = `probe-signal-${String(nextCount).padStart(3, '0')}.json`
+          const probeFileId = `fil_${randomUUID().slice(0, 12)}`
+          const probeBytes = Buffer.from(
+            JSON.stringify(
+              {
+                eventId: envelope.event_id,
+                eventType: envelope.event_type,
+                schemaVersion: envelope.schema_version,
+                occurredAt: envelope.occurred_at,
+                source: envelope.source,
+                severity: envelope.severity,
+                subject: envelope.subject,
+                dedupeKey: envelope.dedupe_key,
+                traceId: envelope.trace_id,
+                occurrenceCount: nextCount,
+                payload: envelope.payload,
+              },
+              null,
+              2,
+            ),
+            'utf8',
+          )
+          const storedProbe = await this.storage.writeProjectFile({
+            subject: projSubject,
+            projectId,
+            area: evidenceArea,
+            fileId: probeFileId,
+            relativePath: probeFilename,
+            data: probeBytes,
+          })
+          writtenStoragePaths.push(storedProbe.storageRelPath)
+
+          await client.query(
+            `INSERT INTO sandbox_files (
+               id, project_id, subject, area, path, filename, mime_type,
+               bytes, sha256, version, uploaded_by, storage_rel_path, created_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6, 'application/json; charset=utf-8',
+               $7, $8, $9, 'agent', $10, NOW()
+             )`,
+            [
+              probeFileId,
+              projectId,
+              projSubject,
+              evidenceArea,
+              probeFilename,
+              probeFilename,
+              storedProbe.bytes,
+              storedProbe.sha256,
+              `v${nextCount}`,
+              storedProbe.storageRelPath,
+            ],
+          )
+
+          const { event } = await this.appendEventTx(client, projectId, signalActor, {
+            kind: 'signal_received',
+            eventId: envelope.event_id,
+            eventType: envelope.event_type,
+            source: envelope.source,
+            severity: envelope.severity,
+            subject: envelope.subject,
+            dedupeKey: envelope.dedupe_key,
+            traceId: envelope.trace_id,
+            occurredAt: envelope.occurred_at,
+            caseId,
+            coalesced: true,
+            occurrenceCount: nextCount,
+            payload: envelope.payload,
+          })
+
+          await client.query(
+            `INSERT INTO signal_deliveries (
+               event_id, event_type, source, severity, subject, dedupe_key, trace_id,
+               occurred_at, payload, case_id, project_id, outcome, received_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6, $7,
+               $8::timestamptz, $9::jsonb, $10, $11, 'coalesced', NOW()
+             )`,
+            [
+              envelope.event_id,
+              envelope.event_type,
+              envelope.source,
+              envelope.severity,
+              envelope.subject,
+              envelope.dedupe_key,
+              envelope.trace_id,
+              envelope.occurred_at,
+              JSON.stringify(envelope.payload),
+              caseId,
+              projectId,
+            ],
+          )
+
+          notifyPayload = { projectId, event }
+          return {
+            status: 200,
+            body: {
+              accepted: true,
+              coalesced: true,
+              caseId,
+              projectId,
+              occurrenceCount: nextCount,
+              eventId: envelope.event_id,
+            },
+          }
+        }
+
+        // Open a brand new signal case + project
+        const projectId = `prj_${randomUUID().slice(0, 12)}`
+        const caseId = `cas_${randomUUID().slice(0, 12)}`
+        const ownerSubject =
+          this.signalIntakeConfig.defaultOwnerSubject ||
+          eventCatalog?.defaultOwnerSubject ||
+          'ops_operator'
+        const workflowMode: WorkflowMode = eventCatalog?.defaultWorkflowMode ?? 'direct'
+        const initialStage = this.container.stages[0]?.id ?? null
+        const whitelistEval = await this.evaluateSingleRuleWhitelistTx(client, envelope, nowIso)
+
+        const initialTimeline = [
+          {
+            eventId: envelope.event_id,
+            eventType: envelope.event_type,
+            severity: envelope.severity,
+            occurredAt: envelope.occurred_at,
+            traceId: envelope.trace_id,
+            summary: '首次告警接入建单',
+            payload: envelope.payload,
+          },
+        ]
+
+        const signalCaseData: Record<string, unknown> = {
+          caseId,
+          dedupeKey: envelope.dedupe_key,
+          source: envelope.source,
+          subject: envelope.subject,
+          severity: envelope.severity,
+          status: 'open',
+          occurrenceCount: 1,
+          firstSeenAt: nowIso,
+          lastSeenAt: nowIso,
+          cooldownUntil,
+          latestEventId: envelope.event_id,
+          latestEventType: envelope.event_type,
+          latestTraceId: envelope.trace_id,
+          latestPayload: envelope.payload,
+          timeline: initialTimeline,
+          delegationLevel: whitelistEval.effectiveDelegationLevel,
+          whitelistDecision: whitelistEval.reason,
+          ...(whitelistEval.matchedRule ? { whitelistMatch: whitelistEval.matchedRule } : {}),
+        }
+
+        const payloadSummary =
+          typeof envelope.payload?.summary === 'string' && envelope.payload.summary.trim()
+            ? envelope.payload.summary.trim()
+            : typeof envelope.payload?.channelName === 'string' &&
+                envelope.payload.channelName.trim()
+              ? envelope.payload.channelName.trim()
+              : envelope.subject
+        const title = `[${envelope.severity.toUpperCase()}] ${payloadSummary} · ${envelope.event_type}`.slice(
+          0,
+          200,
+        )
+
+        const activeBilling = await this.resolveActiveBillingAccountTx(client, ownerSubject, ownerSubject, {
+          grantStarter: false,
+        })
+
+        await client.query(
+          `INSERT INTO projects (
+             id, container_id, subject, billing_account_id, title, status, workflow_mode,
+             payment_status, upload_unlocked, studio_status, quota_status,
+             usage_monthly_pass_tokens, current_stage_id, intake_data,
+             mounted_vault_profile_id, last_event_seq, created_at, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, 'open', $6,
+             'waived', TRUE, NULL, 'normal',
+             0, $7, $8::jsonb,
+             NULL, 0, NOW(), NOW()
+           )`,
+          [
+            projectId,
+            this.container.id,
+            ownerSubject,
+            activeBilling.account.id,
+            title,
+            workflowMode,
+            initialStage,
+            JSON.stringify({ signalCase: signalCaseData }),
+          ],
+        )
+
+        await client.query(
+          `INSERT INTO signal_cases (
+             id, container_id, dedupe_key, project_id, subject, source,
+             latest_event_type, severity, status, occurrence_count,
+             first_seen_at, last_seen_at, cooldown_until,
+             latest_event_id, latest_trace_id, latest_payload, timeline,
+             created_at, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, $8, 'open', 1,
+             NOW(), NOW(), $9::timestamptz,
+             $10, $11, $12::jsonb, $13::jsonb,
+             NOW(), NOW()
+           )`,
+          [
+            caseId,
+            this.container.id,
+            envelope.dedupe_key,
+            projectId,
+            envelope.subject,
+            envelope.source,
+            envelope.event_type,
+            envelope.severity,
+            cooldownUntil,
+            envelope.event_id,
+            envelope.trace_id,
+            JSON.stringify(envelope.payload),
+            JSON.stringify(initialTimeline),
+          ],
+        )
+
+        const evidenceArea = this.container.spacePolicy?.probeEvidenceArea ?? 'inputs'
+        const probeFilename = 'probe-signal-001.json'
+        const probeFileId = `fil_${randomUUID().slice(0, 12)}`
+        const probeBytes = Buffer.from(
+          JSON.stringify(
+            {
+              eventId: envelope.event_id,
+              eventType: envelope.event_type,
+              schemaVersion: envelope.schema_version,
+              occurredAt: envelope.occurred_at,
+              source: envelope.source,
+              severity: envelope.severity,
+              subject: envelope.subject,
+              dedupeKey: envelope.dedupe_key,
+              traceId: envelope.trace_id,
+              occurrenceCount: 1,
+              payload: envelope.payload,
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        )
+        const storedProbe = await this.storage.writeProjectFile({
+          subject: ownerSubject,
+          projectId,
+          area: evidenceArea,
+          fileId: probeFileId,
+          relativePath: probeFilename,
+          data: probeBytes,
+        })
+        writtenStoragePaths.push(storedProbe.storageRelPath)
+
+        await client.query(
+          `INSERT INTO sandbox_files (
+             id, project_id, subject, area, path, filename, mime_type,
+             bytes, sha256, version, uploaded_by, storage_rel_path, created_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6, 'application/json; charset=utf-8',
+             $7, $8, 'v1', 'agent', $9, NOW()
+           )`,
+          [
+            probeFileId,
+            projectId,
+            ownerSubject,
+            evidenceArea,
+            probeFilename,
+            probeFilename,
+            storedProbe.bytes,
+            storedProbe.sha256,
+            storedProbe.storageRelPath,
+          ],
+        )
+
+        const { event } = await this.appendEventTx(client, projectId, signalActor, {
+          kind: 'signal_received',
+          eventId: envelope.event_id,
+          eventType: envelope.event_type,
+          source: envelope.source,
+          severity: envelope.severity,
+          subject: envelope.subject,
+          dedupeKey: envelope.dedupe_key,
+          traceId: envelope.trace_id,
+          occurredAt: envelope.occurred_at,
+          caseId,
+          coalesced: false,
+          occurrenceCount: 1,
+          payload: envelope.payload,
+        })
+
+        await client.query(
+          `INSERT INTO signal_deliveries (
+             event_id, event_type, source, severity, subject, dedupe_key, trace_id,
+             occurred_at, payload, case_id, project_id, outcome, received_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7,
+             $8::timestamptz, $9::jsonb, $10, $11, 'opened', NOW()
+           )`,
+          [
+            envelope.event_id,
+            envelope.event_type,
+            envelope.source,
+            envelope.severity,
+            envelope.subject,
+            envelope.dedupe_key,
+            envelope.trace_id,
+            envelope.occurred_at,
+            JSON.stringify(envelope.payload),
+            caseId,
+            projectId,
+          ],
+        )
+
+        notifyPayload = { projectId, event }
+        return {
+          status: 201,
+          body: {
+            accepted: true,
+            coalesced: false,
+            caseId,
+            projectId,
+            occurrenceCount: 1,
+            eventId: envelope.event_id,
+            delegationLevel: whitelistEval.effectiveDelegationLevel,
+            whitelistMatched: Boolean(whitelistEval.matchedRule),
+          },
+        }
+      })
+    } catch (err) {
+      for (const relPath of writtenStoragePaths) {
+        await this.storage.deleteStoredFile(relPath).catch(() => {})
+      }
+      throw err
+    }
+
+    const emitted = notifyPayload as { projectId: string; event: ProjectEvent } | null
+    if (emitted) {
+      this.notifyProject(emitted.projectId, emitted.event)
+    }
+    return txResult
+  }
+
+  private async updateCardApprovalStatusTx(
+    client: PoolClient,
+    projectId: string,
+    cardId: string,
+    approvalStatus: ApprovalStatus,
+  ): Promise<void> {
+    const cardRes = await client.query(
+      `SELECT seq, payload FROM project_events WHERE project_id = $1 AND card_id = $2 ORDER BY seq DESC LIMIT 1 FOR UPDATE`,
+      [projectId, cardId],
+    )
+    const row = cardRes.rows[0]
+    if (!row) return
+    const p = row.payload as Extract<EventPayload, { kind: 'card' }>
+    if (p.kind === 'card' && p.card.type === 'approval_gate') {
+      const nextPayload: EventPayload = {
+        ...p,
+        card: {
+          ...p.card,
+          approvalStatus,
+        },
+      }
+      await client.query(`UPDATE project_events SET payload = $2::jsonb WHERE seq = $1`, [
+        row.seq,
+        JSON.stringify(nextPayload),
+      ])
+    }
+  }
+
+  async markApprovalCallbackSucceeded(input: {
+    callbackId: string
+    projectId: string
+    cardId: string
+    caseId: string | null
+    attempts: number
+    httpStatus: number
+    requestId: string
+  }): Promise<void> {
+    const emitted = await withTransaction(this.pool, async (client) => {
+      await client.query(
+        `UPDATE approval_callbacks
+         SET status = 'sent',
+             attempts = $2,
+             http_status = $3,
+             last_error = NULL,
+             sent_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [input.callbackId, input.attempts, input.httpStatus],
+      )
+
+      if (input.caseId) {
+        await client.query(
+          `UPDATE signal_cases
+           SET status = 'resolved', updated_at = NOW()
+           WHERE id = $1 AND status IN ('open', 'mitigated')`,
+          [input.caseId],
+        )
+      }
+
+      const projRes = await client.query(`SELECT intake_data FROM projects WHERE id = $1 FOR UPDATE`, [
+        input.projectId,
+      ])
+      if (projRes.rows[0]) {
+        const nextIntake = updateSignalCaseIntakeData(
+          (projRes.rows[0].intake_data ?? {}) as Record<string, unknown>,
+          {
+            status: 'resolved',
+            callbackStatus: 'sent',
+            callbackSentAt: new Date().toISOString(),
+          },
+        )
+        await client.query(
+          `UPDATE projects SET status = 'completed', intake_data = $2::jsonb, updated_at = NOW() WHERE id = $1`,
+          [input.projectId, JSON.stringify(nextIntake)],
+        )
+      }
+
+      await this.updateCardApprovalStatusTx(client, input.projectId, input.cardId, 'callback_sent')
+
+      const { event } = await this.appendEventTx(
+        client,
+        input.projectId,
+        { role: 'system', id: 'approval_callback', name: '审批回执' },
+        {
+          kind: 'text',
+          body: '已回执：受审计执行端已确认变更生效。',
+          format: 'plain',
+          attachments: [],
+          lane: 'system',
+          meta: {
+            callbackStatus: 'sent',
+            cardId: input.cardId,
+            caseId: input.caseId,
+            httpStatus: input.httpStatus,
+            requestId: input.requestId,
+          },
+        },
+      )
+      return event
+    })
+
+    this.notifyProject(input.projectId, emitted)
+  }
+
+  async markApprovalCallbackTerminalFailure(input: {
+    callbackId: string
+    projectId: string
+    cardId: string
+    caseId: string | null
+    status: 'failed' | 'abandoned'
+    attempts: number
+    httpStatus: number | null
+    lastError: string
+    requestId: string
+  }): Promise<void> {
+    const emitted = await withTransaction(this.pool, async (client) => {
+      await client.query(
+        `UPDATE approval_callbacks
+         SET status = $2,
+             attempts = $3,
+             http_status = $4,
+             last_error = $5,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [input.callbackId, input.status, input.attempts, input.httpStatus, input.lastError],
+      )
+
+      const projRes = await client.query(`SELECT intake_data FROM projects WHERE id = $1 FOR UPDATE`, [
+        input.projectId,
+      ])
+      if (projRes.rows[0]) {
+        const nextIntake = updateSignalCaseIntakeData(
+          (projRes.rows[0].intake_data ?? {}) as Record<string, unknown>,
+          {
+            callbackStatus: input.status,
+            callbackError: input.lastError,
+          },
+        )
+        await client.query(
+          `UPDATE projects SET intake_data = $2::jsonb, updated_at = NOW() WHERE id = $1`,
+          [input.projectId, JSON.stringify(nextIntake)],
+        )
+      }
+
+      await this.updateCardApprovalStatusTx(client, input.projectId, input.cardId, 'callback_failed')
+
+      const { event } = await this.appendEventTx(
+        client,
+        input.projectId,
+        { role: 'system', id: 'approval_callback', name: '审批回执' },
+        {
+          kind: 'text',
+          body: `回执失败（${input.status}）：${input.lastError}`,
+          format: 'plain',
+          attachments: [],
+          lane: 'system',
+          meta: {
+            callbackStatus: input.status,
+            cardId: input.cardId,
+            caseId: input.caseId,
+            httpStatus: input.httpStatus,
+            requestId: input.requestId,
+            error: input.lastError,
+          },
+        },
+      )
+      return event
+    })
+
+    this.notifyProject(input.projectId, emitted)
+  }
+
+  async recordApprovalReceipt(
+    projectId: string,
+    agentIdHeader: string | undefined,
+    rawBody: unknown,
+  ): Promise<{
+    project: Project
+    event: ProjectEvent
+    cardId: string
+    approvalStatus: 'callback_sent' | 'callback_failed'
+    deduplicated: boolean
+  }> {
+    const body = ApprovalReceiptInputSchema.parse(rawBody ?? {})
+    const eventIdemKey = body.idempotencyKey ? `receipt:${body.idempotencyKey}` : undefined
+
+    const result = await withTransaction(this.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const projRow = projRes.rows[0]
+      if (projRow.purged_at) {
+        throw new HttpError(409, 'project_purged', `Project ${projectId} has been purged`)
+      }
+
+      if (eventIdemKey) {
+        const dupRes = await client.query(
+          `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+          [projectId, eventIdemKey],
+        )
+        if (dupRes.rows[0]) {
+          const existingEvt = mapProjectEvent(dupRes.rows[0])
+          return {
+            project: this.mapProjectRow(projRow),
+            event: existingEvt,
+            cardId: body.cardId ?? '',
+            approvalStatus: body.status,
+            deduplicated: true,
+          }
+        }
+      }
+
+      const cardRes = body.cardId
+        ? await client.query(
+            `SELECT seq, card_id, payload
+             FROM project_events
+             WHERE project_id = $1 AND card_id = $2
+             ORDER BY seq DESC LIMIT 1 FOR UPDATE`,
+            [projectId, body.cardId],
+          )
+        : await client.query(
+            `SELECT seq, card_id, payload
+             FROM project_events
+             WHERE project_id = $1
+               AND card_id IS NOT NULL
+               AND payload->>'kind' = 'card'
+               AND payload->'card'->>'type' = 'approval_gate'
+             ORDER BY seq DESC LIMIT 1 FOR UPDATE`,
+            [projectId],
+          )
+      const cardRow = cardRes.rows[0]
+      if (!cardRow || !cardRow.card_id) {
+        throw new HttpError(404, 'card_not_found', `Approval gate card not found on project ${projectId}`)
+      }
+      const cardId = String(cardRow.card_id)
+
+      await this.updateCardApprovalStatusTx(client, projectId, cardId, body.status)
+
+      const scRes = await client.query(
+        `SELECT id FROM signal_cases WHERE project_id = $1 FOR UPDATE`,
+        [projectId],
+      )
+      const caseId = scRes.rows[0] ? String(scRes.rows[0].id) : null
+      const nowIso = new Date().toISOString()
+
+      if (body.status === 'callback_sent') {
+        if (caseId) {
+          await client.query(
+            `UPDATE signal_cases SET status = 'resolved', updated_at = NOW()
+             WHERE id = $1 AND status IN ('open', 'mitigated')`,
+            [caseId],
+          )
+        }
+        await client.query(
+          `UPDATE approval_callbacks
+           SET status = 'sent', sent_at = COALESCE(sent_at, NOW()), updated_at = NOW()
+           WHERE project_id = $1 AND card_id = $2`,
+          [projectId, cardId],
+        )
+        const nextIntake = updateSignalCaseIntakeData(
+          (projRow.intake_data ?? {}) as Record<string, unknown>,
+          {
+            status: 'resolved',
+            callbackStatus: 'sent',
+            callbackSentAt: nowIso,
+            ...(body.receiptRef ? { receiptRef: body.receiptRef } : {}),
+          },
+        )
+        await client.query(
+          `UPDATE projects
+           SET status = 'completed', intake_data = $2::jsonb, updated_at = NOW()
+           WHERE id = $1`,
+          [projectId, JSON.stringify(nextIntake)],
+        )
+      } else {
+        await client.query(
+          `UPDATE approval_callbacks
+           SET status = 'failed', last_error = COALESCE($3, last_error), updated_at = NOW()
+           WHERE project_id = $1 AND card_id = $2`,
+          [projectId, cardId, body.summary ?? null],
+        )
+        const nextIntake = updateSignalCaseIntakeData(
+          (projRow.intake_data ?? {}) as Record<string, unknown>,
+          {
+            callbackStatus: 'failed',
+            ...(body.summary ? { callbackError: body.summary } : {}),
+          },
+        )
+        await client.query(
+          `UPDATE projects SET intake_data = $2::jsonb, updated_at = NOW() WHERE id = $1`,
+          [projectId, JSON.stringify(nextIntake)],
+        )
+      }
+
+      const actorId = agentIdHeader ?? (projRow.claimed_by ? String(projRow.claimed_by) : 'agent')
+      const { event } = await this.appendEventTx(
+        client,
+        projectId,
+        { role: 'system', id: actorId, name: '审批回执' },
+        {
+          kind: 'text',
+          body:
+            body.summary?.trim() ||
+            (body.status === 'callback_sent'
+              ? '已回执：执行端已确认变更生效。'
+              : '回执失败：执行端未确认变更生效。'),
+          format: 'plain',
+          attachments: [],
+          lane: 'system',
+          meta: {
+            callbackStatus: body.status === 'callback_sent' ? 'sent' : 'failed',
+            cardId,
+            caseId,
+            ...(body.receiptRef ? { receiptRef: body.receiptRef } : {}),
+          },
+        },
+        eventIdemKey,
+      )
+
+      const updatedProjRes = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
+      return {
+        project: this.mapProjectRow(updatedProjRes.rows[0]!),
+        event,
+        cardId,
+        approvalStatus: body.status,
+        deduplicated: false,
+      }
+    })
+
+    if (!result.deduplicated) {
+      this.notifyProject(projectId, result.event)
+    }
+    return result
+  }
+}
+
+function updateSignalCaseIntakeData(
+  intakeData: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const existing =
+    intakeData.signalCase &&
+    typeof intakeData.signalCase === 'object' &&
+    !Array.isArray(intakeData.signalCase)
+      ? (intakeData.signalCase as Record<string, unknown>)
+      : {}
+  return {
+    ...intakeData,
+    signalCase: {
+      ...existing,
+      ...patch,
+    },
+  }
 }
 
 // ---- Redaction helper (keeps every redacted event valid under ProjectEventSchema) ------------------------
@@ -7802,6 +9399,22 @@ function redactEventPayload(payload: EventPayload): EventPayload {
         fileId: 'redacted',
         filename: '[REDACTED]',
         summary: '[REDACTED]',
+      }
+    case 'signal_received':
+      return {
+        kind: 'signal_received',
+        eventId: payload.eventId,
+        eventType: payload.eventType,
+        source: '[REDACTED]',
+        severity: payload.severity,
+        subject: '[REDACTED]',
+        dedupeKey: '[REDACTED]',
+        traceId: payload.traceId,
+        occurredAt: payload.occurredAt,
+        caseId: payload.caseId,
+        coalesced: payload.coalesced,
+        occurrenceCount: payload.occurrenceCount,
+        payload: {},
       }
   }
 }
