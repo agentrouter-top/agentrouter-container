@@ -426,12 +426,12 @@
         <button id="btn-open-canvas" type="button" class="compact-pill-btn compact-pill-canvas hidden" aria-label="成果画布" title="成果画布">
           <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 3.5h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1zM10.5 3.5v13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" /></svg>
           <span class="pill-label-full">成果画布</span>
-          <span class="pill-label-compact">画布</span>
+          <span class="pill-label-compact">成果画布</span>
         </button>
         <button id="btn-studio-drawer" type="button" class="compact-pill-btn hidden" aria-label="项目空间" aria-controls="drawer-studio" aria-expanded="false" title="项目空间与共享空间">
           <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5A1.5 1.5 0 0 1 4.5 4h3l1.2 1.5H15.5A1.5 1.5 0 0 1 17 7v7.5A1.5 1.5 0 0 1 15.5 16h-11A1.5 1.5 0 0 1 3 14.5v-9z" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" /></svg>
           <span class="pill-label-full">项目空间</span>
-          <span class="pill-label-compact">空间</span>
+          <span class="pill-label-compact">项目空间</span>
           <span id="topbar-space-count" class="space-pill-count hidden" aria-hidden="true"></span>
         </button>
         <button id="btn-quick-upload" type="button" class="top-pill-btn" aria-label="快捷上传" title="快捷上传">
@@ -490,6 +490,24 @@
             <button id="btn-welcome-quick-upload" type="button" class="wtg-secondary-btn">
               老客户快捷上传材料 ›
             </button>
+          </div>
+        </div>
+
+        <div id="welcome-empty-queue" class="welcome-container welcome-empty-queue hidden">
+          <div class="ops-empty-queue-card">
+            <div class="ops-empty-badge">信号接入就绪</div>
+            <h2 id="ops-empty-title" class="ops-empty-title">等待外部告警信号接入…</h2>
+            <p id="ops-empty-copy" class="ops-empty-copy">
+              外部探针信号将自动验签并按 dedupe_key 合单建单，多专才完成取证验真后由人工审批门禁放行。
+            </p>
+            <div id="ops-empty-actions" class="ops-empty-actions">
+              <button id="btn-ops-open-login" type="button" class="btn btn-primary btn-touch hidden">
+                登录操作员账号
+              </button>
+              <button id="btn-ops-refresh-queue" type="button" class="btn btn-secondary btn-touch">
+                刷新工单队列
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -768,6 +786,17 @@
         <div id="credits-modal-tabs" class="segmented-tabs segmented-tabs-3" role="tablist" aria-label="计费与额度视图"></div>
         <div id="topup-order-banner" class="studio-banner hidden"></div>
         <div id="credits-modal-body" class="studio-modal-body stack"></div>
+      </div>
+    </div>
+
+    <!-- Operator Authentication Modal (used when spacePolicy.workspaceAccess === 'operator_shared') -->
+    <div id="operator-auth-modal" class="studio-modal hidden" role="dialog" aria-modal="true" aria-labelledby="operator-auth-title">
+      <div class="studio-modal-card">
+        <div class="studio-modal-head">
+          <h3 id="operator-auth-title">操作员身份认证</h3>
+          <button id="btn-operator-auth-close" type="button" class="btn btn-ghost btn-touch">关闭</button>
+        </div>
+        <div id="operator-auth-body" class="studio-modal-body stack"></div>
       </div>
     </div>
   </div>

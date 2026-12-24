@@ -10,11 +10,12 @@ import {
   ModelTokenRequestSchema,
   SafeRelativePathSchema,
   SandboxAreaSchema,
+  SignalEnvelopeSchema,
   SpaceScopeSchema,
   estimateContainerPricing,
   type ProjectStatus,
 } from '@agentrouter-top/container-protocol'
-import type { AuthService, CustomerIdentity } from './auth.ts'
+import { isAuthorizedOperator, type AuthService, type CustomerIdentity } from './auth.ts'
 import type { RuntimeConfig } from './config.ts'
 import {
   buildExportDocxFilename,
@@ -30,7 +31,8 @@ import {
   epayMoneyCents,
   epayVerify,
 } from './payment.ts'
-import type { ContainerStore } from './store.ts'
+import { verifyWebhookSignature } from './signals.ts'
+import type { ContainerStore, ProjectAccessContext } from './store.ts'
 import { flushTelemetryOutbox, getTelemetrySummary, isTelemetryConfigured } from './telemetry.ts'
 
 const DevSessionBodySchema = z.object({
@@ -426,6 +428,13 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'POST' && rest === '/approval-receipt') {
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const result = await store.recordApprovalReceipt(projectId, agentId, await readJsonBody(req))
+      sendJson(res, 200, result)
+      return
+    }
+
     if (method === 'POST' && rest === '/usage') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await store.reportProjectUsage(projectId, agentId, await readJsonBody(req))
@@ -487,6 +496,42 @@ export function createContainerRuntimeServer(options: {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
+    if (method === 'POST' && pathname === '/api/container/v1/signals/intake') {
+      const rawBytes = await readRawBody(req, 1024 * 1024)
+      const rawBody = Buffer.from(rawBytes).toString('utf8')
+      const verified = verifyWebhookSignature({
+        rawBody,
+        timestamp: headerStr(req, 'x-agentrouter-timestamp'),
+        eventId: headerStr(req, 'x-agentrouter-event-id'),
+        signature: headerStr(req, 'x-agentrouter-signature'),
+        secret: config.signalIntake.webhookSecret,
+        replayWindowSeconds: config.signalIntake.replayWindowSeconds,
+      })
+
+      let parsedJson: unknown
+      try {
+        parsedJson = rawBody.length > 0 ? JSON.parse(rawBody) : {}
+      } catch {
+        throw new HttpError(400, 'invalid_json', 'Signal webhook body must be valid JSON')
+      }
+
+      const envelope = SignalEnvelopeSchema.parse(parsedJson)
+      if (envelope.event_id !== verified.eventId) {
+        throw new HttpError(
+          400,
+          'event_id_mismatch',
+          'X-AgentRouter-Event-Id header does not match payload.event_id',
+        )
+      }
+      if (envelope.schema_version !== 'v1') {
+        throw new HttpError(400, 'unsupported_schema_version', 'Only schema_version="v1" is supported')
+      }
+
+      const outcome = await store.ingestSignal(envelope)
+      sendJson(res, outcome.status, outcome.body)
+      return
+    }
+
     if (method === 'GET' && pathname === '/api/container/v1/definition') {
       sendJson(res, 200, {
         container: config.container,
@@ -508,11 +553,15 @@ export function createContainerRuntimeServer(options: {
 
     if (method === 'GET' && pathname === '/api/container/v1/me') {
       const identity = await auth.resolveCustomerIdentity(req)
+      const isGuest = await computeIsGuest(identity)
+      const isOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects)
       sendJson(res, 200, {
         authenticated: Boolean(identity),
         subject: identity?.subject ?? null,
         name: identity?.name ?? null,
-        isGuest: await computeIsGuest(identity),
+        isGuest,
+        isOperator,
+        workspaceAccess: store.getWorkspaceAccess(),
         authMode: auth.authMode,
         oidcLoginUrl: auth.getOidcLoginUrl(),
       })
@@ -878,6 +927,9 @@ export function createContainerRuntimeServer(options: {
     // All remaining customer endpoints require an authenticated subject
     const identity = await auth.requireCustomerIdentity(req)
     const subject = identity.subject
+    const isGuest = await computeIsGuest(identity)
+    const isOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects)
+    const access: ProjectAccessContext = { subject, isOperator, isGuest }
 
     if (method === 'GET' && pathname === '/api/container/v1/credits') {
       const status = await store.getCreditStatus(subject, identity.name)
@@ -1165,12 +1217,12 @@ export function createContainerRuntimeServer(options: {
     }
 
     if (method === 'GET' && pathname === '/api/container/v1/projects') {
-      sendJson(res, 200, { projects: await store.listProjectsBySubject(subject) })
+      sendJson(res, 200, { projects: await store.listProjectsForAccess(access) })
       return
     }
 
     if (method === 'POST' && pathname === '/api/container/v1/projects') {
-      const created = await store.createProject(subject, await readJsonBody(req), identity.name)
+      const created = await store.createProject(access, await readJsonBody(req), identity.name)
       sendJson(
         res,
         201,
@@ -1193,20 +1245,20 @@ export function createContainerRuntimeServer(options: {
     const rest = projectMatch[2] ?? ''
 
     if (method === 'GET' && rest === '') {
-      const project = await store.getProjectOrThrow(projectId, subject)
-      const files = await store.listProjectFiles(projectId, subject)
+      const project = await store.getProjectOrThrow(projectId, access)
+      const files = await store.listProjectFiles(projectId, access)
       const eventsPage = await store.getEvents(projectId, {
         afterSeq: 0,
         limit: 200,
-        expectedSubject: subject,
+        expectedSubject: access,
       })
-      const { annotations } = await store.listAnnotations(projectId, {}, subject)
+      const { annotations } = await store.listAnnotations(projectId, {}, access)
       sendJson(res, 200, { project, files, events: eventsPage.events, annotations })
       return
     }
 
     if (method === 'GET' && rest === '/annotations') {
-      const result = await store.listAnnotations(projectId, parseAnnotationQuery(url), subject)
+      const result = await store.listAnnotations(projectId, parseAnnotationQuery(url), access)
       sendJson(res, 200, result)
       return
     }
@@ -1214,7 +1266,7 @@ export function createContainerRuntimeServer(options: {
     if (method === 'POST' && rest === '/annotations') {
       const result = await store.createAnnotation(
         projectId,
-        subject,
+        access,
         identity.name,
         await readJsonBody(req),
       )
@@ -1225,7 +1277,7 @@ export function createContainerRuntimeServer(options: {
     if (method === 'POST' && rest === '/annotations/batch') {
       const result = await store.createAnnotationBatch(
         projectId,
-        subject,
+        access,
         identity.name,
         await readJsonBody(req),
       )
@@ -1239,7 +1291,7 @@ export function createContainerRuntimeServer(options: {
       const result = await store.updateAnnotationAsCustomer(
         projectId,
         annotationId,
-        subject,
+        access,
         await readJsonBody(req),
       )
       sendJson(res, 200, result)
@@ -1247,7 +1299,7 @@ export function createContainerRuntimeServer(options: {
     }
 
     if (method === 'GET' && rest === '/files') {
-      const files = await store.listProjectFiles(projectId, subject)
+      const files = await store.listProjectFiles(projectId, access)
       sendJson(res, 200, { files })
       return
     }
@@ -1266,7 +1318,7 @@ export function createContainerRuntimeServer(options: {
 
       const file = await store.uploadFile({
         projectId,
-        expectedSubject: subject,
+        expectedSubject: access,
         area: 'inputs',
         relativePath: relPath,
         filename,
@@ -1305,7 +1357,7 @@ export function createContainerRuntimeServer(options: {
 
       const file = await store.uploadFile({
         projectId,
-        expectedSubject: subject,
+        expectedSubject: access,
         area: 'inputs',
         relativePath: relPath,
         filename: safeFilename,
@@ -1324,7 +1376,7 @@ export function createContainerRuntimeServer(options: {
       const fileId = decodePathParam(filePromoteMatch[1]!)
       const rawBody = await readJsonBody(req)
       const result = await store.promoteProjectFileToSharedSpace(
-        subject,
+        access,
         projectId,
         fileId,
         rawBody,
@@ -1342,7 +1394,7 @@ export function createContainerRuntimeServer(options: {
         throw new HttpError(400, 'invalid_export_format', `Unsupported export format: ${format}`)
       }
       // Uses getFileForDownload directly — allowed even when project quota is blocked
-      const { meta, bytes } = await store.getFileForDownload(projectId, fileId, subject)
+      const { meta, bytes } = await store.getFileForDownload(projectId, fileId, access)
       await serveDocxExportResponse(res, method, {
         filename: meta.filename,
         mimeType: meta.mimeType,
@@ -1355,7 +1407,7 @@ export function createContainerRuntimeServer(options: {
     const fileDownloadMatch = rest.match(/^\/files\/([^/]+)\/download$/)
     if ((method === 'GET' || method === 'HEAD') && fileDownloadMatch) {
       const fileId = decodePathParam(fileDownloadMatch[1]!)
-      const { meta, bytes } = await store.getFileForDownload(projectId, fileId, subject)
+      const { meta, bytes } = await store.getFileForDownload(projectId, fileId, access)
       serveByteStreamWithRange(req, res, method, url, {
         filename: meta.filename,
         mimeType: meta.mimeType,
@@ -1371,7 +1423,7 @@ export function createContainerRuntimeServer(options: {
       const result = await store.saveWorkingDraftFile(
         projectId,
         fileId,
-        subject,
+        access,
         await readJsonBody(req, jsonLimit),
         config.maxUploadBytes,
       )
@@ -1385,7 +1437,7 @@ export function createContainerRuntimeServer(options: {
       const page = await store.getEvents(projectId, {
         afterSeq,
         limit: Number.isFinite(limit) ? limit : 100,
-        expectedSubject: subject,
+        expectedSubject: access,
       })
       sendJson(res, 200, page)
       return
@@ -1415,7 +1467,7 @@ export function createContainerRuntimeServer(options: {
           : quotePrefix
         finalFormat = 'markdown'
       }
-      const result = await store.postCustomerMessage(projectId, subject, identity.name, {
+      const result = await store.postCustomerMessage(projectId, access, identity.name, {
         body: finalBody,
         format: finalFormat,
         lane: parsed.lane,
@@ -1427,7 +1479,7 @@ export function createContainerRuntimeServer(options: {
     }
 
     if (method === 'GET' && rest === '/events/stream') {
-      await store.getProjectOrThrow(projectId, subject)
+      await store.getProjectOrThrow(projectId, access)
       const afterSeq = parseCursor(url, req)
       openSseStream(projectId, afterSeq, req, res)
       return
@@ -1436,19 +1488,19 @@ export function createContainerRuntimeServer(options: {
     const cardRespondMatch = rest.match(/^\/cards\/([^/]+)\/respond$/)
     if (method === 'POST' && cardRespondMatch) {
       const cardId = decodePathParam(cardRespondMatch[1]!)
-      const result = await store.respondToCard(projectId, cardId, subject, await readJsonBody(req))
+      const result = await store.respondToCard(projectId, cardId, access, await readJsonBody(req))
       sendJson(res, 200, result)
       return
     }
 
     if (method === 'GET' && rest === '/usage') {
-      const usage = await store.getProjectUsage(projectId, subject)
+      const usage = await store.getProjectUsage(projectId, access)
       sendJson(res, 200, usage)
       return
     }
 
     if (method === 'DELETE' && rest === '/purge') {
-      const result = await store.purgeProject(projectId, subject)
+      const result = await store.purgeProject(projectId, access)
       sendJson(res, 200, result)
       return
     }

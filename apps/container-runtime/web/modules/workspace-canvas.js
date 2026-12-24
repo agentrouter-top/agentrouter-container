@@ -713,7 +713,9 @@ export function createWorkspaceCanvasController({
   onDraftSaved,
   onFocusTimelineEvent,
   onOpenSpaceDrawer,
+  onRespondCard,
 } = {}) {
+  let definition = null
   let project = null
   let files = []
   let events = []
@@ -726,6 +728,48 @@ export function createWorkspaceCanvasController({
     bundleMap: new Map(),
     visibleFiles: [],
     projectVisible: [],
+  }
+
+  const VIRTUAL_OPS_FILE_ID = '__ops_live_canvas__'
+
+  function findPrimaryPluginArtifact() {
+    const primaryNames = Array.isArray(definition?.canvasPolicy?.primaryArtifactFilenames)
+      ? definition.canvasPolicy.primaryArtifactFilenames
+      : []
+    if (primaryNames.length === 0) return null
+    for (const name of primaryNames) {
+      const hit = catalog.groups.find(
+        (g) => g.spaceScope === 'project' && g.latest?.file?.filename === name,
+      )
+      if (hit?.latest?.file) return hit.latest.file
+    }
+    return null
+  }
+
+  function hasLiveOpsSignalContext() {
+    if (definition?.canvasPluginId !== 'ops-canvas' || !project) return false
+    return Boolean(
+      project.intakeData?.signalCase ||
+        events.some(
+          (e) =>
+            e?.payload?.kind === 'signal_received' ||
+            e?.payload?.card?.type === 'approval_gate',
+        ),
+    )
+  }
+
+  function buildVirtualOpsCanvasFile() {
+    const primaryName = definition?.canvasPolicy?.primaryArtifactFilenames?.[0] || 'ops-decision.json'
+    return {
+      id: VIRTUAL_OPS_FILE_ID,
+      filename: primaryName,
+      area: definition?.spacePolicy?.decisionArtifactArea || 'deliverables',
+      mimeType: 'application/json',
+      bytes: 0,
+      spaceScope: 'project',
+      scope: 'project',
+      isVirtualOpsCanvas: true,
+    }
   }
 
   let isOpen = false
@@ -969,6 +1013,12 @@ export function createWorkspaceCanvasController({
   }
 
   function findKnownFileById(fileId) {
+    if (fileId === VIRTUAL_OPS_FILE_ID) {
+      const realPrimary = findPrimaryPluginArtifact()
+      if (realPrimary) return realPrimary
+      if (hasLiveOpsSignalContext()) return buildVirtualOpsCanvasFile()
+      return null
+    }
     const inProj = files.find((f) => f.id === fileId)
     if (inProj) return normalizeCanvasFile(inProj, 'project')
     const inCust = (sharedSpaces?.customerFiles || []).find((f) => f.id === fileId)
@@ -982,6 +1032,9 @@ export function createWorkspaceCanvasController({
     if (!fileOrId) return null
     if (typeof fileOrId === 'string') {
       return findKnownFileById(fileOrId)
+    }
+    if (fileOrId.isVirtualOpsCanvas || fileOrId.id === VIRTUAL_OPS_FILE_ID) {
+      return findKnownFileById(VIRTUAL_OPS_FILE_ID) || buildVirtualOpsCanvasFile()
     }
     const id = fileOrId.id || fileOrId.fileId
     if (id) {
@@ -1118,8 +1171,8 @@ export function createWorkspaceCanvasController({
     tabsStrip.addEventListener('scroll', () => syncFileTabsOverflow(tabsStrip), { passive: true })
 
     if (targetFile) {
-      const tabGroups = catalog.groups.length > 0
-        ? catalog.groups
+      let tabGroups = catalog.groups.length > 0
+        ? [...catalog.groups]
         : [
             {
               groupKey: targetFile.id,
@@ -1131,6 +1184,24 @@ export function createWorkspaceCanvasController({
               versions: [{ file: targetFile, versionLabel: currentVersionLabel }],
             },
           ]
+
+      if (hasLiveOpsSignalContext() && !findPrimaryPluginArtifact()) {
+        const vFile = buildVirtualOpsCanvasFile()
+        if (!tabGroups.some((g) => g.versions.some((v) => v.file.id === VIRTUAL_OPS_FILE_ID))) {
+          tabGroups = [
+            {
+              groupKey: VIRTUAL_OPS_FILE_ID,
+              label: vFile.filename,
+              shortLabel: stripVersionFromBasename(vFile.filename),
+              area: vFile.area,
+              spaceScope: 'project',
+              latest: { file: vFile },
+              versions: [{ file: vFile, versionLabel: '实时视图' }],
+            },
+            ...tabGroups,
+          ]
+        }
+      }
 
       const hasTargetGroup = tabGroups.some((g) => g.versions.some((v) => v.file.id === targetFile.id))
       const renderedGroups = hasTargetGroup
@@ -1229,15 +1300,23 @@ export function createWorkspaceCanvasController({
     metaSide.className = 'canvas-doc-meta'
 
     if (targetFile) {
-      const spaceBadge = document.createElement('span')
-      spaceBadge.className = `canvas-space-badge scope-${targetScope}`
-      spaceBadge.textContent =
-        targetScope === 'shared_customer'
-          ? '共享空间'
-          : targetScope === 'shared_studio'
-            ? '工作室参考'
-            : '项目空间'
-      metaSide.appendChild(spaceBadge)
+      const hideRedundantProjectPill =
+        definition?.canvasPluginId === 'ops-canvas' &&
+        !isSharedTarget &&
+        (targetFile.isVirtualOpsCanvas ||
+          targetFile.filename === 'ops-decision.json' ||
+          targetFile.filename.endsWith('.ops.json'))
+      if (!hideRedundantProjectPill) {
+        const spaceBadge = document.createElement('span')
+        spaceBadge.className = `canvas-space-badge scope-${targetScope}`
+        spaceBadge.textContent =
+          targetScope === 'shared_customer'
+            ? '共享空间'
+            : targetScope === 'shared_studio'
+              ? '工作室参考'
+              : '项目空间'
+        metaSide.appendChild(spaceBadge)
+      }
 
       if (!isSharedTarget && versions.length > 1) {
         const verSwitcher = document.createElement('div')
@@ -1410,21 +1489,45 @@ export function createWorkspaceCanvasController({
     loading.innerHTML = '<span class="canvas-spinner" aria-hidden="true"></span><span>正在加载文档画布…</span>'
     shell.bodyHost.replaceChildren(loading)
 
-    const matchedViewer = registeredViewers.find((v) => {
-      try {
-        return Boolean(v.match(target))
-      } catch {
-        return false
-      }
-    })
+    const matchCtx = {
+      definition,
+      project,
+      files,
+      events,
+      sharedSpaces,
+      annotations,
+      annotationPresets,
+    }
+    const matchedViewer =
+      registeredViewers.find((v) => {
+        try {
+          return Boolean(
+            v.pluginId &&
+              definition?.canvasPluginId &&
+              v.pluginId === definition.canvasPluginId &&
+              v.match(target, matchCtx),
+          )
+        } catch {
+          return false
+        }
+      }) ||
+      registeredViewers.find((v) => {
+        try {
+          return Boolean(v.match(target, matchCtx))
+        } catch {
+          return false
+        }
+      })
 
     clearUpdateBanner()
     const ctx = {
+      definition,
       project,
       file: target,
       spaceScope: targetScope,
       files,
       events,
+      sharedSpaces,
       annotationPresets,
       annotations: getAnnotationsForFile(target),
       canvasActivities: getActivitiesForFile(target),
@@ -1456,6 +1559,8 @@ export function createWorkspaceCanvasController({
         return project ? buildFileExportUrl(project.id, fileId, 'docx') : '#'
       },
       openFile: (nextId, nextOpts) => openFile(nextId, nextOpts),
+      openSpaceDrawer: (tab = 'project') => onOpenSpaceDrawer?.(tab),
+      respondToCard: (cardId, payload) => onRespondCard?.(cardId, payload),
       showToast: (msg, tone) => onShowToast?.(msg, tone),
       createAnnotation: async ({ anchor, presetId, comment, metadata }) => {
         if (!project) throw new Error('请先进入项目再添加批注')
@@ -1607,6 +1712,7 @@ export function createWorkspaceCanvasController({
   }
 
   function setProjectContext({
+    definition: nextDefinition,
     project: nextProject,
     files: nextFiles = [],
     events: nextEvents = [],
@@ -1616,6 +1722,9 @@ export function createWorkspaceCanvasController({
   }) {
     const prevProjectId = project?.id || null
     const nextProjectId = nextProject?.id || null
+    if (nextDefinition !== undefined) {
+      definition = nextDefinition || null
+    }
     project = nextProject || null
     files = Array.isArray(nextFiles) ? nextFiles : []
     events = Array.isArray(nextEvents) ? nextEvents : []
@@ -1651,11 +1760,31 @@ export function createWorkspaceCanvasController({
     }
 
     if (isOpen && activeFile) {
+      if (activeFile.isVirtualOpsCanvas) {
+        const realPrimary = findPrimaryPluginArtifact()
+        if (realPrimary) {
+          void openFile(realPrimary)
+          return
+        }
+      }
       const stillExists = findKnownFileById(activeFile.id)
       if (!stillExists) {
         close()
+        return
+      }
+      const resolvedAnnotations = getAnnotationsForFile(stillExists)
+      if (typeof activeViewerHandle?.updateContext === 'function') {
+        activeViewerHandle.updateContext({
+          definition,
+          project,
+          files,
+          events,
+          sharedSpaces,
+          annotations: resolvedAnnotations,
+          annotationPresets,
+        })
       } else if (activeViewerHandle?.setAnnotations && Array.isArray(nextAnnotations)) {
-        activeViewerHandle.setAnnotations(getAnnotationsForFile(stillExists))
+        activeViewerHandle.setAnnotations(resolvedAnnotations)
       }
     }
   }
@@ -1688,12 +1817,19 @@ export function createWorkspaceCanvasController({
   }
 
   function getDefaultOpenFile() {
+    const primaryArtifact = findPrimaryPluginArtifact()
+    if (primaryArtifact && isCanvasPreviewableFile(primaryArtifact)) {
+      return primaryArtifact
+    }
     const previewable = getPreviewableFiles()
-    if (previewable.length === 0) return null
     const deliverable = catalog.groups.find(
       (g) => g.spaceScope === 'project' && g.area === 'deliverables' && isCanvasPreviewableFile(g.latest.file),
     )
     if (deliverable) return deliverable.latest.file
+    if (hasLiveOpsSignalContext()) {
+      return buildVirtualOpsCanvasFile()
+    }
+    if (previewable.length === 0) return null
     return catalog.groups.find((g) => isCanvasPreviewableFile(g.latest.file))?.latest?.file || previewable[0]
   }
 

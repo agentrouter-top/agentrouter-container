@@ -7,6 +7,7 @@ import { bootstrapSchema, createDatabasePool } from './db.ts'
 import { createContainerRuntimeServer, type ContainerRuntimeServer } from './http.ts'
 import { SandboxStorage } from './storage.ts'
 import { ContainerStore } from './store.ts'
+import { startApprovalCallbackWorker } from './signals.ts'
 import { startTelemetryWorker } from './telemetry.ts'
 
 export interface RunningContainerRuntime {
@@ -113,6 +114,9 @@ export async function startContainerRuntime(
       container: config.container,
       autoGrantStarterCredits: config.autoGrantStarterCredits,
       executionMode: config.executionMode,
+      signalIntake: config.signalIntake,
+      approvalCallback: config.approvalCallback,
+      delegationLevelOverride: config.delegationLevelOverride,
     })
 
     await runWithDbRetry(async () => {
@@ -132,6 +136,7 @@ export async function startContainerRuntime(
     const server = createContainerRuntimeServer({ config, store, auth })
     const baseUrl = await server.start()
     const telemetryWorker = startTelemetryWorker(pool, config)
+    const approvalCallbackWorker = startApprovalCallbackWorker(pool, config, store)
 
     let closed = false
     return {
@@ -142,6 +147,7 @@ export async function startContainerRuntime(
       close: async () => {
         if (closed) return
         closed = true
+        approvalCallbackWorker.stop()
         telemetryWorker.stop()
         await server.stop()
         await pool.end()

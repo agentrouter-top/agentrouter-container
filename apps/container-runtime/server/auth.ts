@@ -34,6 +34,20 @@ export interface CustomerIdentity {
   source: 'dev_header' | 'session_cookie' | 'oidc_bearer'
 }
 
+export function isAuthorizedOperator(
+  identity: CustomerIdentity | null,
+  isGuest: boolean,
+  operatorSubjects: readonly string[] = [],
+): boolean {
+  if (!identity || isGuest || identity.subject.startsWith('gst_')) {
+    return false
+  }
+  if (operatorSubjects.length > 0) {
+    return operatorSubjects.includes(identity.subject)
+  }
+  return true
+}
+
 interface SessionPayload {
   sub: string
   name: string | null

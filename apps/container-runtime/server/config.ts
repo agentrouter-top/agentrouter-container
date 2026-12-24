@@ -6,6 +6,7 @@ import {
   BillingModeSchema,
   BridgeAgentProfileResponseSchema,
   ContainerDefinitionSchema,
+  DelegationLevelSchema,
   MonthlyPlanDefinitionSchema,
   PLATFORM_CAPABILITY_CATALOG,
   UsageQuotaPolicySchema,
@@ -13,6 +14,7 @@ import {
   type BridgeAgentProfileResponse,
   type CapabilityCatalog,
   type ContainerDefinition,
+  type DelegationLevel,
   type UsageQuotaPolicy,
 } from '@agentrouter-top/container-protocol'
 import * as builtInRecipes from '@agentrouter-top/container-protocol/recipes'
@@ -71,6 +73,24 @@ export interface ModelGatewayConfig {
   allowedModels: string[]
 }
 
+export interface SignalIntakeConfig {
+  webhookSecret: string | null
+  replayWindowSeconds: number
+  defaultOwnerSubject: string
+}
+
+export type ApprovalCallbackMode = 'none' | 'webhook' | 'store_operator'
+
+export interface ApprovalCallbackConfig {
+  mode: ApprovalCallbackMode
+  url: string | null
+  /** Strictly APPROVAL_CALLBACK_SECRET; never falls back to SIGNAL_WEBHOOK_SECRET. */
+  secret: string | null
+  storeOperatorToken: string | null
+  timeoutMs: number
+  pollIntervalMs: number
+}
+
 export interface RuntimeConfig {
   port: number
   host: string
@@ -101,6 +121,10 @@ export interface RuntimeConfig {
   executionMode: ExecutionMode
   telemetryFlushIntervalMs: number
   agentProfile: BridgeAgentProfileResponse
+  signalIntake: SignalIntakeConfig
+  approvalCallback: ApprovalCallbackConfig
+  operatorSubjects: string[]
+  delegationLevelOverride: DelegationLevel | null
 }
 
 function getBuiltInRecipeMap(): Map<string, ContainerDefinition> {
@@ -614,6 +638,94 @@ export function loadRuntimeConfig(
 
   const agentProfile = loadAgentProfile(env, container, executionMode)
 
+  const replayWindowRaw = parseOptionalEnvInt(env, 'SIGNAL_REPLAY_WINDOW_SECONDS')
+  const replayWindowSeconds = replayWindowRaw ?? 300
+  if (replayWindowSeconds < 10 || replayWindowSeconds > 86_400) {
+    throw new Error(
+      `Invalid SIGNAL_REPLAY_WINDOW_SECONDS="${replayWindowSeconds}" (expected integer 10..86400)`,
+    )
+  }
+
+  const signalIntake: SignalIntakeConfig = {
+    webhookSecret: env.SIGNAL_WEBHOOK_SECRET?.trim() || null,
+    replayWindowSeconds,
+    defaultOwnerSubject:
+      env.SIGNAL_DEFAULT_OWNER_SUBJECT?.trim() ||
+      container.eventCatalog?.defaultOwnerSubject ||
+      'ops_operator',
+  }
+
+  const rawCallbackMode = (env.APPROVAL_CALLBACK_MODE?.trim() || 'none') as string
+  if (
+    rawCallbackMode !== 'none' &&
+    rawCallbackMode !== 'webhook' &&
+    rawCallbackMode !== 'store_operator'
+  ) {
+    throw new Error(
+      `Invalid APPROVAL_CALLBACK_MODE="${rawCallbackMode}" (expected "none", "webhook", or "store_operator")`,
+    )
+  }
+  const approvalCallbackMode: ApprovalCallbackMode = rawCallbackMode
+  const rawCallbackUrl = env.APPROVAL_CALLBACK_URL?.trim() || null
+  if (rawCallbackUrl) {
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(rawCallbackUrl)
+    } catch {
+      throw new Error(`Invalid APPROVAL_CALLBACK_URL: "${rawCallbackUrl}"`)
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error(
+        `Invalid APPROVAL_CALLBACK_URL protocol "${parsedUrl.protocol}" (expected http: or https:)`,
+      )
+    }
+  }
+  // Strictly isolated from SIGNAL_WEBHOOK_SECRET — no fallback!
+  const approvalCallbackSecret = env.APPROVAL_CALLBACK_SECRET?.trim() || null
+  const storeOperatorToken = env.STORE_OPERATOR_API_TOKEN?.trim() || null
+
+  if (approvalCallbackMode === 'webhook' && !approvalCallbackSecret) {
+    throw new Error(
+      'APPROVAL_CALLBACK_MODE="webhook" requires APPROVAL_CALLBACK_SECRET (must not reuse SIGNAL_WEBHOOK_SECRET)',
+    )
+  }
+  if (approvalCallbackMode === 'store_operator' && !storeOperatorToken) {
+    throw new Error('APPROVAL_CALLBACK_MODE="store_operator" requires STORE_OPERATOR_API_TOKEN')
+  }
+
+  const callbackTimeoutRaw = parseOptionalEnvInt(env, 'APPROVAL_CALLBACK_TIMEOUT_MS')
+  const callbackTimeoutMs = callbackTimeoutRaw ?? 10_000
+  if (callbackTimeoutMs < 500) {
+    throw new Error(`Invalid APPROVAL_CALLBACK_TIMEOUT_MS="${callbackTimeoutMs}" (expected >= 500)`)
+  }
+
+  const callbackPollRaw = parseOptionalEnvInt(env, 'APPROVAL_CALLBACK_POLL_INTERVAL_MS')
+  const callbackPollIntervalMs = callbackPollRaw ?? 2_000
+  if (callbackPollIntervalMs < 50) {
+    throw new Error(
+      `Invalid APPROVAL_CALLBACK_POLL_INTERVAL_MS="${callbackPollIntervalMs}" (expected >= 50)`,
+    )
+  }
+
+  const approvalCallback: ApprovalCallbackConfig = {
+    mode: approvalCallbackMode,
+    url: rawCallbackUrl,
+    secret: approvalCallbackSecret,
+    storeOperatorToken,
+    timeoutMs: callbackTimeoutMs,
+    pollIntervalMs: callbackPollIntervalMs,
+  }
+
+  const operatorSubjects = (env.OPERATOR_SUBJECTS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+  const rawDelegationOverride = env.DELEGATION_LEVEL_OVERRIDE?.trim()
+  const delegationLevelOverride = rawDelegationOverride
+    ? DelegationLevelSchema.parse(rawDelegationOverride)
+    : null
+
   return {
     port,
     host,
@@ -644,5 +756,9 @@ export function loadRuntimeConfig(
     executionMode,
     telemetryFlushIntervalMs,
     agentProfile,
+    signalIntake,
+    approvalCallback,
+    operatorSubjects,
+    delegationLevelOverride,
   }
 }

@@ -6,6 +6,9 @@ import {
   AgentHandoffEventBodySchema,
   AgentTeamProfileSchema,
   AnalysisReportCardSchema,
+  APPROVAL_STATUSES,
+  ApprovalGateCardSchema,
+  ApprovalStatusSchema,
   BID_DELIVERY_RECIPE_V1,
   BILLING_ACCOUNT_TYPES,
   BILLING_MEMBER_ROLES,
@@ -17,20 +20,27 @@ import {
   BridgeAgentProfileResponseSchema,
   BridgePromoteSpaceFileRequestSchema,
   BridgeProjectSpacesResponseSchema,
+  CALLBACK_PROTOCOLS,
   CARD_TYPES,
   CREDITS_PER_YUAN,
   CREDIT_LEDGER_TYPES,
+  CallbackProtocolSchema,
   CanvasActivityEventBodySchema,
+  CanvasPolicySchema,
   CardContributorSchema,
   CardResponseInputSchema,
   ContainerDefinitionSchema,
   CoordinatorReceiptEventBodySchema,
   CoordinatorReceiptStageSchema,
   CreateProjectInputSchema,
+  DELEGATION_LEVELS,
+  DelegationLevelSchema,
   DeliverableBundleCardSchema,
   EventActorSchema,
+  EventCatalogPolicySchema,
   EventPayloadSchema,
   FileUpdatedEventBodySchema,
+  GatePolicySchema,
   GrantProjectQuotaRequestSchema,
   GrantProjectQuotaResponseSchema,
   InteractiveCardSchema,
@@ -55,11 +65,20 @@ import {
   ReportProjectUsageRequestSchema,
   ReportProjectUsageResponseSchema,
   SHARED_SPACE_SCOPES,
+  SIGNAL_EVENT_TYPE_REGEX,
+  SIGNAL_SEVERITIES,
   SPACE_SCOPES,
+  SUPPLY_OPS_RECIPE_V1,
   SafeRelativePathSchema,
   SharedSpaceScopeSchema,
   SharedSpacesSnapshotSchema,
+  SignalEnvelopeSchema,
+  SignalPatternSchema,
+  SignalReceivedEventBodySchema,
+  SignalSeveritySchema,
+  SingleRuleWhitelistEntrySchema,
   SpaceFileSchema,
+  SpacePolicySchema,
   SpaceScopeSchema,
   SpecialistActivityStatusSchema,
   SpecialistRoleProfileSchema,
@@ -75,11 +94,14 @@ import {
   UpdateStudioStatusResponseSchema,
   UsageQuotaPolicySchema,
   UsageReportStepSchema,
+  WORKSPACE_ACCESS_MODES,
+  WorkspaceAccessSchema,
   computeBillableTokens,
   creditsToYuan,
   estimateContainerPricing,
   evaluateUsageQuotaState,
   isProjectQuotaBlocked,
+  matchesEventPattern,
   validateContainerManifest,
   yuanToCredits,
 } from '../src/index.ts'
@@ -1485,5 +1507,308 @@ describe('container-protocol M1 multi-agent collaboration, studio-status & agent
     })
     expect(fullBridgeProfile.specialists).toHaveLength(4)
     expect(fullBridgeProfile.qaLoopEnabled).toBe(true)
+  })
+})
+
+describe('container-protocol five-tuple schemas, signal intake contracts & supply-ops-v1', () => {
+  it('validates five-tuple policy schemas and matchesEventPattern helper', () => {
+    expect(WORKSPACE_ACCESS_MODES).toEqual(['subject_only', 'operator_shared'])
+    expect(WorkspaceAccessSchema.parse('operator_shared')).toBe('operator_shared')
+    expect(DELEGATION_LEVELS).toEqual(['shadow', 'approval_always', 'single_rule_whitelist'])
+    expect(DelegationLevelSchema.parse('approval_always')).toBe('approval_always')
+    expect(CALLBACK_PROTOCOLS).toEqual(['none', 'webhook', 'store_operator'])
+    expect(CallbackProtocolSchema.parse('store_operator')).toBe('store_operator')
+
+    const eventCatalog = EventCatalogPolicySchema.parse({})
+    expect(eventCatalog.intakeEnabled).toBe(false)
+    expect(eventCatalog.coalesceByDedupeKey).toBe(true)
+    expect(eventCatalog.cooldownSeconds).toBe(300)
+    expect(eventCatalog.defaultWorkflowMode).toBe('direct')
+
+    const spacePolicy = SpacePolicySchema.parse({})
+    expect(spacePolicy.workspaceAccess).toBe('subject_only')
+    expect(spacePolicy.enabledAreas).toEqual(['inputs', 'working', 'deliverables'])
+    expect(spacePolicy.probeEvidenceArea).toBe('inputs')
+    expect(spacePolicy.decisionArtifactArea).toBe('deliverables')
+
+    const canvasPolicy = CanvasPolicySchema.parse({})
+    expect(canvasPolicy.storefrontEnabled).toBe(true)
+    expect(canvasPolicy.autoOpenOnDesktop).toBe(true)
+    expect(canvasPolicy.defaultViewMode).toBe('split')
+
+    const gatePolicy = GatePolicySchema.parse({})
+    expect(gatePolicy.delegationLevel).toBe('approval_always')
+    expect(gatePolicy.requireHumanApproval).toBe(true)
+    expect(gatePolicy.zeroSecretIsolation).toBe(true)
+    expect(gatePolicy.callbackProtocol).toBe('none')
+    expect(gatePolicy.whitelistedRules).toEqual([])
+    expect('callbackUrl' in gatePolicy).toBe(false)
+    expect('callbackSecret' in gatePolicy).toBe(false)
+
+    // Pattern validation and matchesEventPattern
+    expect(SignalPatternSchema.safeParse('*').success).toBe(true)
+    expect(SignalPatternSchema.safeParse('supply.channel.*').success).toBe(true)
+    expect(SignalPatternSchema.safeParse('billing.zero_cache_spike.v1').success).toBe(true)
+    expect(SignalPatternSchema.safeParse('INVALID').success).toBe(false)
+    expect(SignalPatternSchema.safeParse('supply..*').success).toBe(false)
+
+    const patterns = ['supply.channel.*', 'billing.zero_cache_spike.v1']
+    expect(matchesEventPattern('supply.channel.degraded.v1', patterns)).toBe(true)
+    expect(matchesEventPattern('supply.channel.recovered.v1', patterns)).toBe(true)
+    expect(matchesEventPattern('billing.zero_cache_spike.v1', patterns)).toBe(true)
+    expect(matchesEventPattern('supply.channels.degraded.v1', patterns)).toBe(false)
+    expect(matchesEventPattern('order.paid.v1', patterns)).toBe(false)
+    expect(matchesEventPattern('anything.at.all.v1', ['*'])).toBe(true)
+    expect(matchesEventPattern('supply.channel.degraded.v1', [])).toBe(false)
+  })
+
+  it('enforces SingleRuleWhitelistEntrySchema concrete .v1 eventType and rejects wildcards', () => {
+    const validRule = SingleRuleWhitelistEntrySchema.parse({
+      ruleId: 'disable_fake_stream_ch12',
+      eventType: 'supply.channel.degraded.v1',
+      subjectPattern: 'channel:12',
+      actionKind: 'ops.channels.status',
+      maxBlastRadius: 1,
+      cooldownSeconds: 600,
+    })
+    expect(validRule.eventType).toBe('supply.channel.degraded.v1')
+
+    // Reject wildcards, non-v1 versions, and invalid bounds
+    for (const badEventType of [
+      '*',
+      'supply.*',
+      'supply.channel.*',
+      'supply.channel.degraded',
+      'supply.channel.degraded.v2',
+      'degraded.v1',
+      'a.b.c.d.e.v1',
+    ]) {
+      expect(
+        SingleRuleWhitelistEntrySchema.safeParse({
+          ruleId: 'bad_rule',
+          eventType: badEventType,
+          subjectPattern: 'channel:12',
+          actionKind: 'ops.channels.status',
+        }).success,
+      ).toBe(false)
+    }
+
+    expect(
+      SingleRuleWhitelistEntrySchema.safeParse({
+        ruleId: 'too_wide',
+        eventType: 'supply.channel.degraded.v1',
+        subjectPattern: 'channel:12',
+        actionKind: 'ops.channels.status',
+        maxBlastRadius: 20,
+      }).success,
+    ).toBe(false)
+
+    // Manifest validator rejects mismatched delegationLevel or duplicate ruleId
+    const badGateManifest = ContainerDefinitionSchema.parse({
+      id: 'bad-gate-policy-v1',
+      version: '1.0.0',
+      name: 'Bad Gate',
+      description: 'Gate policy validation test',
+      branding: { title: 'Bad Gate' },
+      gatePolicy: {
+        delegationLevel: 'single_rule_whitelist',
+        allowedDelegationLevels: ['shadow', 'approval_always'],
+        whitelistedRules: [
+          {
+            ruleId: 'dup_1',
+            eventType: 'supply.channel.degraded.v1',
+            subjectPattern: 'channel:12',
+            actionKind: 'ops.channels.status',
+          },
+          {
+            ruleId: 'dup_1',
+            eventType: 'supply.channel.degraded.v1',
+            subjectPattern: 'channel:13',
+            actionKind: 'ops.channels.status',
+          },
+        ],
+      },
+      primitives: [{ id: 'collab_channel', enabled: true, tier: 'standard', config: {} }],
+      intake: { fields: [] },
+    })
+    const gateRes = validateContainerManifest(badGateManifest)
+    expect(gateRes.valid).toBe(false)
+    expect(gateRes.errors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('must be included in gatePolicy.allowedDelegationLevels'),
+        expect.stringContaining('Duplicate gatePolicy whitelist ruleId: dup_1'),
+      ]),
+    )
+  })
+
+  it('validates SignalEnvelopeSchema and SignalReceivedEventBodySchema inside EventPayloadSchema', () => {
+    expect(SIGNAL_SEVERITIES).toEqual(['info', 'warn', 'critical'])
+    expect(SignalSeveritySchema.parse('critical')).toBe('critical')
+    expect(SIGNAL_EVENT_TYPE_REGEX.test('supply.channel.degraded.v1')).toBe(true)
+    expect(SIGNAL_EVENT_TYPE_REGEX.test('supply.channel.*')).toBe(false)
+
+    const validEnvelope = SignalEnvelopeSchema.parse({
+      event_id: 'evt_sig_001',
+      event_type: 'supply.channel.degraded.v1',
+      schema_version: 'v1',
+      occurred_at: '2026-12-24T18:30:00+08:00',
+      source: 'store-detector',
+      severity: 'critical',
+      subject: 'channel:42',
+      dedupe_key: 'supply.channel.degraded:42:missing_message_stop',
+      trace_id: 'trc_abc_123',
+      payload: {
+        probeType: 'missing_message_stop',
+        channelId: 42,
+      },
+    })
+    expect(validEnvelope.schema_version).toBe('v1')
+
+    expect(
+      SignalEnvelopeSchema.safeParse({
+        ...validEnvelope,
+        schema_version: 'v2',
+      }).success,
+    ).toBe(false)
+    expect(
+      SignalEnvelopeSchema.safeParse({
+        ...validEnvelope,
+        event_type: 'supply.channel.*',
+      }).success,
+    ).toBe(false)
+
+    const signalBody = SignalReceivedEventBodySchema.parse({
+      kind: 'signal_received',
+      eventId: validEnvelope.event_id,
+      eventType: validEnvelope.event_type,
+      source: validEnvelope.source,
+      severity: validEnvelope.severity,
+      subject: validEnvelope.subject,
+      dedupeKey: validEnvelope.dedupe_key,
+      traceId: validEnvelope.trace_id,
+      occurredAt: validEnvelope.occurred_at,
+      caseId: 'case_001',
+      coalesced: true,
+      occurrenceCount: 2,
+      payload: validEnvelope.payload,
+      lane: 'system',
+    })
+    expect(EventPayloadSchema.parse(signalBody).kind).toBe('signal_received')
+
+    const evt = ProjectEventSchema.parse({
+      seq: 1,
+      id: 'evt_proj_sig_1',
+      projectId: 'prj_ops_1',
+      actor: { role: 'system', id: 'signal_intake', name: '外部信号接入' },
+      createdAt: new Date().toISOString(),
+      payload: signalBody,
+    })
+    expect(evt.actor.role).toBe('system')
+    expect(evt.payload.kind === 'signal_received' && evt.payload.occurrenceCount).toBe(2)
+
+    // signal_received is system-emitted and not accepted on PostAgentEventInputSchema
+    expect(PostAgentEventInputSchema.safeParse({ payload: signalBody }).success).toBe(false)
+  })
+
+  it('extends ApprovalGateCardSchema backward-compatibly with ops gate metadata', () => {
+    expect(APPROVAL_STATUSES).toEqual([
+      'pending',
+      'approved',
+      'rejected',
+      'callback_sent',
+      'callback_failed',
+      'recovered_upstream',
+    ])
+    expect(ApprovalStatusSchema.parse('callback_sent')).toBe('callback_sent')
+
+    const legacyCard = ApprovalGateCardSchema.parse({
+      type: 'approval_gate',
+      title: 'Legacy Approval',
+      summary: 'Confirm scope',
+      scopeItems: [{ label: 'Draft' }],
+    })
+    expect(legacyCard.delegationLevel).toBeUndefined()
+    expect(legacyCard.zeroSecretIsolated).toBeUndefined()
+    expect(legacyCard.approvalStatus).toBeUndefined()
+
+    const opsCard = ApprovalGateCardSchema.parse({
+      type: 'approval_gate',
+      title: '切换故障渠道并启用候选渠道 #88',
+      summary: '2 轮实测真缓存 94%，毛利提升 6.2%',
+      scopeItems: [
+        { label: '停用渠道 #42 (missing_message_stop)' },
+        { label: '切换至候选渠道 #88' },
+      ],
+      delegationLevel: 'approval_always',
+      zeroSecretIsolated: true,
+      approvalStatus: 'pending',
+      proposedAction: { kind: 'ops.channels.status', channelId: 42, expectedStatus: 1, status: 2 },
+      opsDecision: { recommendedVendorId: 'vendor_88', rollbackChannelId: 42 },
+    })
+    expect(opsCard.delegationLevel).toBe('approval_always')
+    expect(opsCard.zeroSecretIsolated).toBe(true)
+    expect(opsCard.approvalStatus).toBe('pending')
+    expect(opsCard.proposedAction?.channelId).toBe(42)
+  })
+
+  it('validates BID_DELIVERY_RECIPE_V1 declarative five-tuple metadata without regression', () => {
+    expect(BID_DELIVERY_RECIPE_V1.canvasPluginId).toBe('doc-canvas')
+    expect(BID_DELIVERY_RECIPE_V1.canvasPolicy?.storefrontEnabled).toBe(true)
+    expect(BID_DELIVERY_RECIPE_V1.spacePolicy?.workspaceAccess).toBe('subject_only')
+    expect(BID_DELIVERY_RECIPE_V1.eventCatalog?.intakeEnabled).toBe(false)
+    expect(BID_DELIVERY_RECIPE_V1.gatePolicy?.delegationLevel).toBe('approval_always')
+    expect(BID_DELIVERY_RECIPE_V1.gatePolicy?.callbackProtocol).toBe('none')
+    expect(validateContainerManifest(BID_DELIVERY_RECIPE_V1).valid).toBe(true)
+  })
+
+  it('validates Sample #2 (supply-ops-v1) five-tuple recipe, disabled billing/model primitives, and 4 specialists', () => {
+    const validation = validateContainerManifest(SUPPLY_OPS_RECIPE_V1)
+    expect(validation.valid).toBe(true)
+    expect(validation.errors).toEqual([])
+    expect(validation.enabledPrimitives).toEqual([
+      'frontdoor',
+      'sandbox_storage',
+      'collab_channel',
+    ])
+
+    const pricing = estimateContainerPricing(SUPPLY_OPS_RECIPE_V1)
+    expect(pricing.disabledPrimitives).toEqual(['billing_credits', 'model_compute'])
+
+    expect(SUPPLY_OPS_RECIPE_V1.id).toBe('supply-ops-v1')
+    expect(SUPPLY_OPS_RECIPE_V1.eventCatalog?.intakeEnabled).toBe(true)
+    expect(SUPPLY_OPS_RECIPE_V1.eventCatalog?.acceptedPatterns).toEqual([
+      'supply.channel.*',
+      'billing.zero_cache_spike.v1',
+      'project.telemetry.*',
+      'operator.webhook_test.v1',
+    ])
+    expect(SUPPLY_OPS_RECIPE_V1.spacePolicy?.workspaceAccess).toBe('operator_shared')
+    expect(SUPPLY_OPS_RECIPE_V1.canvasPluginId).toBe('ops-canvas')
+    expect(SUPPLY_OPS_RECIPE_V1.canvasPolicy?.storefrontEnabled).toBe(false)
+    expect(SUPPLY_OPS_RECIPE_V1.canvasPolicy?.primaryArtifactFilenames).toContain('ops-decision.json')
+    expect(SUPPLY_OPS_RECIPE_V1.gatePolicy?.delegationLevel).toBe('approval_always')
+    expect(SUPPLY_OPS_RECIPE_V1.gatePolicy?.requireHumanApproval).toBe(true)
+    expect(SUPPLY_OPS_RECIPE_V1.gatePolicy?.zeroSecretIsolation).toBe(true)
+    expect(SUPPLY_OPS_RECIPE_V1.gatePolicy?.callbackProtocol).toBe('store_operator')
+    expect(SUPPLY_OPS_RECIPE_V1.gatePolicy?.whitelistedRules).toEqual([])
+
+    expect(SUPPLY_OPS_RECIPE_V1.stages.map(s => s.id)).toEqual([
+      'signal_intake',
+      'forensics_verify',
+      'human_approval',
+      'callback_receipt',
+    ])
+    expect(SUPPLY_OPS_RECIPE_V1.annotationPresets.length).toBeGreaterThanOrEqual(4)
+    expect(SUPPLY_OPS_RECIPE_V1.agentProfile?.coordinatorLabel).toBe('运维交付总控')
+    expect(SUPPLY_OPS_RECIPE_V1.agentProfile?.specialists.map(s => ({
+      id: s.id,
+      label: s.label,
+      canChallenge: s.canChallenge,
+    }))).toEqual([
+      { id: 'log_forensics', label: '日志取证员', canChallenge: false },
+      { id: 'probe_verifier', label: '商家探针验真员', canChallenge: false },
+      { id: 'cost_risk_auditor', label: '成本与风险核算员', canChallenge: true },
+      { id: 'ops_delivery_lead', label: '运维交付总控', canChallenge: false },
+    ])
   })
 })

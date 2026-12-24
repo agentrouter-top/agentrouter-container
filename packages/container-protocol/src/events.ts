@@ -250,6 +250,44 @@ export const FileUpdatedEventBodySchema = z.object({
 })
 export type FileUpdatedEventBody = z.infer<typeof FileUpdatedEventBodySchema>
 
+export const SIGNAL_EVENT_TYPE_REGEX = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}\.v1$/
+
+export const SIGNAL_SEVERITIES = ['info', 'warn', 'critical'] as const
+export const SignalSeveritySchema = z.enum(SIGNAL_SEVERITIES)
+export type SignalSeverity = z.infer<typeof SignalSeveritySchema>
+
+export const SignalEnvelopeSchema = z.object({
+  event_id: z.string().min(1).max(128),
+  event_type: z.string().regex(SIGNAL_EVENT_TYPE_REGEX),
+  schema_version: z.literal('v1'),
+  occurred_at: z.string().datetime({ offset: true }),
+  source: z.string().min(1).max(128),
+  severity: SignalSeveritySchema,
+  subject: z.string().min(1).max(256),
+  dedupe_key: z.string().min(1).max(256),
+  trace_id: z.string().min(1).max(128),
+  payload: z.record(z.string(), z.unknown()).default({}),
+})
+export type SignalEnvelope = z.infer<typeof SignalEnvelopeSchema>
+
+export const SignalReceivedEventBodySchema = z.object({
+  kind: z.literal('signal_received'),
+  eventId: z.string().min(1),
+  eventType: z.string().min(1),
+  source: z.string().min(1),
+  severity: SignalSeveritySchema,
+  subject: z.string().min(1),
+  dedupeKey: z.string().min(1),
+  traceId: z.string().min(1),
+  occurredAt: z.string().min(1),
+  caseId: z.string().min(1),
+  coalesced: z.boolean().default(false),
+  occurrenceCount: z.number().int().positive().default(1),
+  payload: z.record(z.string(), z.unknown()).default({}),
+  lane: EventLaneSchema.optional(),
+})
+export type SignalReceivedEventBody = z.infer<typeof SignalReceivedEventBodySchema>
+
 export const EventPayloadSchema = z.discriminatedUnion('kind', [
   TextEventBodySchema,
   MilestoneEventBodySchema,
@@ -264,6 +302,7 @@ export const EventPayloadSchema = z.discriminatedUnion('kind', [
   AgentChallengeEventBodySchema,
   CanvasActivityEventBodySchema,
   FileUpdatedEventBodySchema,
+  SignalReceivedEventBodySchema,
 ])
 export type EventPayload = z.infer<typeof EventPayloadSchema>
 

@@ -376,6 +376,73 @@ const SCHEMA_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS telemetry_outbox_pending_idx
      ON telemetry_outbox (next_attempt_at, id) WHERE sent_at IS NULL`,
+
+  `CREATE TABLE IF NOT EXISTS signal_deliveries (
+    event_id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    source TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    occurred_at TIMESTAMPTZ NOT NULL,
+    payload JSONB NOT NULL,
+    case_id TEXT,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    outcome TEXT NOT NULL,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_signal_deliveries_dedupe ON signal_deliveries (dedupe_key, received_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS signal_cases (
+    id TEXT PRIMARY KEY,
+    container_id TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    source TEXT NOT NULL,
+    latest_event_type TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('open', 'mitigated', 'recovered_upstream', 'resolved', 'closed')),
+    occurrence_count INTEGER NOT NULL DEFAULT 1 CHECK (occurrence_count >= 1),
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    cooldown_until TIMESTAMPTZ,
+    latest_event_id TEXT NOT NULL,
+    latest_trace_id TEXT NOT NULL,
+    latest_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    timeline JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_signal_cases_active_dedupe
+     ON signal_cases (container_id, dedupe_key)
+     WHERE status IN ('open', 'mitigated')`,
+  `CREATE INDEX IF NOT EXISTS idx_signal_cases_project ON signal_cases (project_id)`,
+
+  `CREATE TABLE IF NOT EXISTS approval_callbacks (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    card_id TEXT NOT NULL,
+    case_id TEXT,
+    decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
+    callback_mode TEXT NOT NULL CHECK (callback_mode IN ('none', 'webhook', 'store_operator')),
+    callback_url TEXT,
+    request_id TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('skipped', 'pending', 'sent', 'failed', 'abandoned')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    http_status INTEGER,
+    last_error TEXT,
+    sent_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (project_id, card_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_approval_callbacks_pending
+     ON approval_callbacks (next_attempt_at, id)
+     WHERE status IN ('pending', 'failed')`,
 ]
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {
