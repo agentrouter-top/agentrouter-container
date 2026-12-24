@@ -1,0 +1,244 @@
+/* ---- Welcome consultation ---- */
+.welcome-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 48px 20px 40px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+}
+
+.welcome-container {
+  width: 100%;
+  max-width: 720px;
+  margin: auto 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.seed-context-banner {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 12px 12px 18px;
+  border: 1px solid rgba(91, 77, 150, 0.16);
+  border-radius: 16px;
+  background: linear-gradient(90deg, rgba(238, 235, 247, 0.9) 0%, rgba(250, 249, 252, 0.9) 100%);
+  animation: stripIn 0.32s var(--ease-out);
+}
+
+.seed-context-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--color-indigo);
+  flex-shrink: 0;
+  -webkit-mask: var(--icon-doc) center / 18px no-repeat;
+  mask: var(--icon-doc) center / 18px no-repeat;
+}
+
+.seed-context-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.seed-context-label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.1em;
+  color: var(--color-indigo);
+}
+
+.seed-context-text {
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.seed-context-clear {
+  appearance: none;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--color-ink-muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.2s ease, background-color 0.2s ease;
+}
+
+.seed-context-clear:hover {
+  color: var(--color-ink);
+  background: rgba(43, 37, 66, 0.05);
+}
+
+.welcome-greeting-card {
+  position: relative;
+  padding: 40px 44px 28px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-xl);
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow: var(--shadow-plate);
+  overflow: hidden;
+}
+
+.welcome-greeting-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 10%;
+  right: 10%;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(196, 188, 234, 0), rgba(171, 160, 230, 0.6), rgba(145, 190, 203, 0.5), rgba(145, 190, 203, 0));
+}
+
+.consultant-intro {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 28px;
+}
+
+.consultant-avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: linear-gradient(150deg, var(--color-indigo) 0%, var(--color-ink-plum) 100%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  color: var(--hero-text);
+  font-family: var(--font-serif);
+  font-size: 18px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.consultant-name {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--color-ink);
+}
+
+.consultant-role {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-ink-muted);
+}
+
+.welcome-heading {
+  margin: 0 0 12px;
+  font-family: var(--font-serif);
+  font-size: clamp(1.375rem, 2.2vw, 1.75rem);
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  color: var(--color-ink);
+  text-wrap: balance;
+}
+
+.welcome-copy {
+  margin: 0 0 28px;
+  font-size: 15px;
+  line-height: 1.85;
+  color: var(--color-ink-muted);
+}
+
+.starter-chips {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line-soft);
+}
+
+.starter-chip {
+  appearance: none;
+  position: relative;
+  width: 100%;
+  min-height: 56px;
+  padding: 14px 40px 14px 2px;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+  color: var(--color-ink-plum);
+  text-align: left;
+  font-size: 15px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: color 0.2s ease, padding 0.3s var(--ease-out);
+}
+
+.starter-chip::after {
+  content: "";
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  width: 16px;
+  height: 16px;
+  transform: translateY(-50%);
+  background: var(--color-ink-faint);
+  -webkit-mask: var(--icon-arrow) center / contain no-repeat;
+  mask: var(--icon-arrow) center / contain no-repeat;
+  transition: background-color 0.2s ease, transform 0.3s var(--ease-out);
+}
+
+.starter-chip:hover {
+  color: var(--color-indigo);
+  padding-left: 8px;
+}
+
+.starter-chip:hover::after {
+  background: var(--color-indigo);
+  transform: translate(3px, -50%);
+}
+
+.starter-chip:active {
+  color: var(--color-indigo-hover);
+}
+
+.welcome-shortcut-row {
+  margin-top: 18px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.shortcut-link-btn {
+  appearance: none;
+  min-height: 44px;
+  padding: 10px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--color-indigo);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: rgba(91, 77, 150, 0.3);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 6px;
+  transition: color 0.2s ease, text-decoration-color 0.2s ease;
+}
+
+.shortcut-link-btn:hover {
+  color: var(--color-indigo-hover);
+  text-decoration-color: currentColor;
+}
+
+#view-oidc-gate .welcome-greeting-card {
+  padding-bottom: 40px;
+}
+

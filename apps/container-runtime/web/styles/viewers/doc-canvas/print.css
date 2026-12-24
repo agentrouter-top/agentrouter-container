@@ -1,0 +1,164 @@
+/* ---- Dedicated A4 Print Stylesheet & Tender Structure Blocks ---- */
+.print-canvas-root {
+  display: none;
+}
+
+.tender-cover-block {
+  margin: 0 0 24px;
+  padding: 28px 24px;
+  border: 1px solid rgba(91, 77, 150, 0.22);
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(239, 235, 247, 0.45) 0%, #FFFFFF 36%);
+}
+
+.tender-control-block {
+  margin: 18px 0 22px;
+  padding: 16px 20px;
+  border: 1px solid rgba(91, 77, 150, 0.16);
+  border-radius: 12px;
+  background: #FAF9FC;
+}
+
+.tender-toc-block {
+  margin: 20px 0 28px;
+  padding: 24px 28px 26px;
+  border: 1px solid rgba(43, 37, 66, 0.09);
+  border-radius: 14px;
+  background: linear-gradient(180deg, #FCFBFE 0%, #F7F6FB 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.85) inset;
+}
+
+.page-break {
+  height: 0;
+  margin: 22px 0;
+  border: 0;
+  border-top: 1px dashed rgba(91, 77, 150, 0.22);
+}
+
+@media print {
+  @page {
+    size: A4;
+    margin: 18mm 16mm;
+  }
+
+  @page :first {
+    margin-top: 22mm;
+  }
+
+  body.is-printing-canvas {
+    background: #FFFFFF !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  body.is-printing-canvas #layer-storefront,
+  body.is-printing-canvas #app {
+    display: none !important;
+  }
+
+  body.is-printing-canvas #print-canvas-root {
+    display: block !important;
+    color: #151320;
+    font-family: "Microsoft YaHei", "PingFang SC", "Inter", sans-serif;
+    font-size: 10.5pt;
+    line-height: 1.7;
+  }
+
+  #print-canvas-root .doc-paper-sheet {
+    padding: 8mm 6mm;
+    border: 0;
+    box-shadow: none;
+    background: transparent;
+  }
+
+  .annotation-chip-bar,
+  .annotation-inline-pin,
+  .doc-quote-popover {
+    display: none !important;
+  }
+
+  .tender-cover-block {
+    border: 0;
+    padding: 0;
+    background: transparent !important;
+    break-after: page;
+    page-break-after: always;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .tender-control-block,
+  .tender-toc-block {
+    border: 0;
+    padding: 0;
+    background: transparent !important;
+    break-after: page;
+    page-break-after: always;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .page-break {
+    break-before: page;
+    page-break-before: always;
+    height: 0;
+    border: 0;
+    margin: 0;
+  }
+
+  .print-doc-header {
+    margin-bottom: 16pt;
+    padding-bottom: 10pt;
+    border-bottom: 1.5pt solid #5B4D96;
+  }
+
+  .print-doc-header h1 {
+    margin: 0 0 4pt;
+    font-size: 18pt;
+    color: #151320;
+  }
+
+  .print-doc-header p {
+    margin: 0;
+    font-size: 9pt;
+    color: #746F83;
+  }
+
+  #print-canvas-root h1,
+  #print-canvas-root h2,
+  #print-canvas-root h3,
+  #print-canvas-root h4 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  #print-canvas-root table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10pt 0;
+  }
+
+  #print-canvas-root thead {
+    display: table-header-group;
+  }
+
+  #print-canvas-root tr,
+  #print-canvas-root blockquote,
+  #print-canvas-root pre {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  #print-canvas-root th,
+  #print-canvas-root td {
+    border: 0.75pt solid #C9C3D9;
+    padding: 6pt 8pt;
+  }
+
+  #print-canvas-root th {
+    background: #EFEBF7 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}
+

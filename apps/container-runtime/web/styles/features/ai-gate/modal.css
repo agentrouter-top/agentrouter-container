@@ -1,0 +1,103 @@
+/* AI Access / Invite Gate Modal */
+
+#ai-gate-modal {
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+#ai-gate-modal .ai-gate-card {
+  width: min(460px, calc(100vw - 24px));
+  max-width: 100%;
+  box-sizing: border-box;
+  border-radius: 16px;
+  background: #FFFFFF;
+  opacity: 1;
+  padding: 22px 24px 24px;
+}
+
+.ai-gate-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ai-gate-eyebrow {
+  font: 600 10.5px/1.2 var(--font-mono, monospace);
+  letter-spacing: 0.08em;
+  color: var(--color-indigo, #5243C2);
+}
+
+.ai-gate-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--color-ink-muted, #57526B);
+}
+
+.ai-gate-input-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ai-gate-input-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono, monospace);
+  letter-spacing: 0.03em;
+}
+
+.ai-gate-redeem-btn {
+  flex: none;
+  white-space: nowrap;
+}
+
+.ai-gate-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--color-ink-faint, #8A84A0);
+  font-size: 12px;
+}
+
+.ai-gate-divider::before,
+.ai-gate-divider::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: rgba(21, 19, 32, 0.1);
+}
+
+@media (max-width: 640px) {
+  .composer-staged-row {
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+
+  .composer-staged-left {
+    gap: 5px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+
+  .composer-staged-chip {
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .composer-staged-dispatch-btn {
+    padding: 0 10px;
+    font-size: 11.5px;
+  }
+
+  .ai-gate-input-row {
+    flex-direction: column;
+  }
+
+  .ai-gate-redeem-btn {
+    width: 100%;
+  }
+}

@@ -1,0 +1,114 @@
+/* ==========================================================================
+   序章 · 标书智能交付空间 — V1 Flagship Stylesheet
+   Misty Alabaster & Twilight Indigo Editorial Gallery
+   Layer 1: Storefront (hero + obsidian-glass TeamWork stage + cosmos wall)
+   Layer 2: Decorated container workroom (#app.studio-shell)
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   0. Tokens
+   -------------------------------------------------------------------------- */
+:root {
+  /* Core palette */
+  --color-canvas: #F6F5F9;
+  --color-surface: #FAF9FC;
+  --color-surface-porcelain: #FFFFFF;
+  --color-mist-lavender: #E6E1F2;
+  --color-mist-blue: #DCE6F3;
+  --color-ink: #151320;
+  --color-ink-plum: #2B2542;
+  --color-ink-plum-raised: #3B3166;
+  --color-ink-muted: #746F83;
+  --color-ink-faint: #9A96A7;
+  --color-indigo: #5B4D96;
+  --color-indigo-hover: #4D4085;
+  --color-indigo-tint: #EEEBF7;
+  --color-glacier: #3D7A8A;
+  --color-glacier-tint: #E4EEF1;
+  --color-silver-blue: #8D9FB8;
+
+  /* Hero obsidian-glass stage */
+  --hero-stage: #12111B;
+  --hero-stage-raised: #1A1826;
+  --hero-stage-inset: #0D0C14;
+  --hero-text: #F5F3FA;
+  --hero-text-muted: #B5B0C4;
+  --hero-text-faint: #817B91;
+  --hero-rim: rgba(196, 188, 234, 0.22);
+  --hero-rim-soft: rgba(196, 188, 234, 0.12);
+  --hero-glow: rgba(107, 143, 173, 0.14);
+  --hero-pass: #7CC2A7;
+  --hero-review: #E2A964;
+  --hero-reject: #E58C9B;
+  --hero-info: #93B4D4;
+  --hero-indigo: #ABA0E6;
+
+  /* Hairlines & translucency */
+  --line-soft: rgba(43, 37, 66, 0.09);
+  --line-mid: rgba(43, 37, 66, 0.15);
+  --line-focus: rgba(91, 77, 150, 0.36);
+  --glass-nav: rgba(250, 249, 252, 0.78);
+  --glass-panel: rgba(250, 249, 252, 0.64);
+  --glass-white: rgba(255, 255, 255, 0.72);
+  --opal-lavender: rgba(190, 181, 226, 0.25);
+  --opal-glacier: rgba(145, 190, 203, 0.2);
+
+  /* Semantic status */
+  --status-pass: #397D68;
+  --status-pass-tint: #E5F1EC;
+  --status-review: #A66B26;
+  --status-review-tint: #F7EEDD;
+  --status-reject: #A74455;
+  --status-reject-tint: #F6E8EC;
+  --status-info: #4F7191;
+  --status-info-tint: #E6EDF4;
+
+  /* Typography */
+  --font-sans: "Inter", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  /* Latin serif first so CJK fallbacks with monospaced Latin glyphs never set "Agent" / "3.2" */
+  --font-serif: "Palatino Linotype", "Palatino", "Book Antiqua", Georgia, "Source Han Serif SC", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif CN", "Songti SC", "STSong", "SimSun", serif;
+  --font-mono: "IBM Plex Mono", "SFMono-Regular", "Cascadia Code", "JetBrains Mono", "Consolas", "Noto Sans Mono CJK SC", monospace;
+
+  --text-display: clamp(2.375rem, 4.2vw, 3.75rem);
+  --text-section: clamp(1.8125rem, 2.7vw, 2.375rem);
+  --text-case: clamp(1.3125rem, 1.8vw, 1.5625rem);
+  --text-lead: clamp(1rem, 1.2vw, 1.125rem);
+
+  /* Spacing */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --space-20: 80px;
+  --space-24: 96px;
+  --space-32: 128px;
+
+  /* Radii */
+  --radius-xs: 8px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-xl: 24px;
+  --radius-pill: 999px;
+
+  /* Elevation — soft, architectural, never glowing */
+  --shadow-hairline: 0 1px 2px rgba(21, 19, 32, 0.04);
+  --shadow-plate: 0 1px 2px rgba(21, 19, 32, 0.04), 0 8px 24px -12px rgba(21, 19, 32, 0.1);
+  --shadow-float: 0 1px 2px rgba(21, 19, 32, 0.05), 0 24px 60px -24px rgba(21, 19, 32, 0.28);
+  --shadow-stage: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 2px 4px rgba(21, 19, 32, 0.06), 0 48px 96px -48px rgba(21, 19, 32, 0.55);
+
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-soft: cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* Inline glyph masks */
+  --icon-mic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='9' y='3' width='6' height='11.5' rx='3'/%3E%3Cpath d='M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7'/%3E%3C/svg%3E");
+  --icon-keyboard: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2.75' y='6' width='18.5' height='12' rx='2.5'/%3E%3Cpath d='M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8 14h8'/%3E%3C/svg%3E");
+  --icon-doc: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.4' stroke-linejoin='round'%3E%3Cpath d='M5 2.75h6.5L15 6.25v11H5z'/%3E%3Cpath d='M11.5 2.75v3.5H15M7.5 10.5h5M7.5 13.25h3.5' stroke-linecap='round'/%3E%3C/svg%3E");
+  --icon-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5l3 3 6-7'/%3E%3C/svg%3E");
+  --icon-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 8h9.5M8.5 4l4 4-4 4'/%3E%3C/svg%3E");
+}
+

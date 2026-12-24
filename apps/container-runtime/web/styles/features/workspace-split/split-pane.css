@@ -1,0 +1,399 @@
+/* ==========================================================================
+   UNIVERSAL DUAL-PANE WORKSPACE & PLUGGABLE DOCUMENT CANVAS
+   Harmonized with Misty Alabaster & Twilight Indigo Editorial Palette
+   ========================================================================== */
+
+.workspace-split {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  position: relative;
+  overflow: hidden;
+  --workspace-chat-width: 43%;
+}
+
+.workspace-chat-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  transition: flex-basis 0.28s var(--ease-out), width 0.28s var(--ease-out);
+}
+
+.workspace-split.is-resizing,
+.workspace-split.is-resizing * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  cursor: col-resize !important;
+}
+
+.workspace-split.is-resizing .workspace-chat-pane {
+  transition: none;
+}
+
+/* Desktop split-screen (>= 1024px) */
+@media (min-width: 1024px) {
+  .workspace-split.is-canvas-open .workspace-chat-pane {
+    flex: 0 0 var(--workspace-chat-width, 43%);
+    width: var(--workspace-chat-width, 43%);
+    max-width: 64%;
+    min-width: 340px;
+  }
+
+  .workspace-split.is-canvas-open .timeline-scroll {
+    padding: 22px 18px 28px;
+  }
+
+  .workspace-split.is-canvas-open .composer-dock {
+    padding: 10px 16px 14px;
+  }
+
+  .workspace-split.is-canvas-open .msg-bubble {
+    max-width: 92%;
+  }
+
+  .workspace-split.is-canvas-open .studio-card {
+    padding: 20px 22px 22px;
+  }
+
+  /* Shared 56px header rail: chat subheader + canvas file tabs share one continuous hairline */
+  .workspace-split.is-canvas-open .workroom-subheader {
+    min-height: 56px;
+    padding: 0 16px 0 20px;
+  }
+
+  /* Full-bleed chrome rhythm: no narrow 820px strip floating above the split */
+  #app.has-canvas-open .studio-status-strip .studio-strip-inner,
+  #app.has-canvas-open .quota-banner .quota-banner-inner {
+    max-width: none;
+    margin: 0;
+  }
+
+  #app.has-canvas-open .studio-status-strip {
+    padding: 7px 20px;
+  }
+
+  #app.has-canvas-open .studio-strip-btn {
+    min-height: 32px;
+  }
+
+  #app.has-canvas-open .quota-banner {
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+
+  /* Toast stays anchored inside the left chat pane, never straddling the divider */
+  #app.has-canvas-open .studio-toast {
+    left: calc(var(--workspace-chat-width, 43%) / 2);
+    max-width: min(440px, calc(var(--workspace-chat-width, 43%) - 48px));
+  }
+
+  .workspace-resizer:not(.hidden) + .workspace-canvas-pane {
+    border-left: 0;
+  }
+}
+
+/* Hairline Resizer Handle */
+.workspace-resizer {
+  position: relative;
+  flex: 0 0 1px;
+  width: 1px;
+  background: var(--line-soft);
+  cursor: col-resize;
+  z-index: 20;
+  outline: none;
+  transition: background-color 0.2s ease;
+}
+
+/* Generous 13px invisible hit area */
+.workspace-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -6px;
+  right: -6px;
+  cursor: col-resize;
+}
+
+/* Twilight indigo grip pill (revealed on hover / drag / keyboard focus) */
+.workspace-resizer::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 7px;
+  height: 40px;
+  border: 1px solid rgba(91, 77, 150, 0.3);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-surface-porcelain);
+  background-image: radial-gradient(circle, rgba(91, 77, 150, 0.62) 0.9px, transparent 1.3px);
+  background-size: 5px 6px;
+  background-position: center;
+  background-repeat: repeat-y;
+  box-shadow: 0 1px 2px rgba(21, 19, 32, 0.06), 0 6px 14px -8px rgba(43, 37, 66, 0.3);
+  opacity: 0;
+  transform: translate(-50%, -50%) scaleY(0.6);
+  transition:
+    opacity 0.2s ease,
+    transform 0.26s var(--ease-out),
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
+  pointer-events: none;
+}
+
+.workspace-resizer:hover,
+.workspace-resizer:focus-visible {
+  background: rgba(91, 77, 150, 0.34);
+}
+
+.workspace-resizer:hover::after,
+.workspace-resizer:focus-visible::after,
+.workspace-split.is-resizing .workspace-resizer::after {
+  opacity: 1;
+  transform: translate(-50%, -50%) scaleY(1);
+}
+
+.workspace-split.is-resizing .workspace-resizer {
+  background: var(--color-indigo);
+}
+
+.workspace-split.is-resizing .workspace-resizer::after,
+.workspace-resizer:focus-visible::after {
+  border-color: var(--color-indigo);
+  background-color: var(--color-indigo);
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.85) 0.9px, transparent 1.3px);
+  box-shadow: 0 0 0 3px rgba(91, 77, 150, 0.14), 0 6px 14px -8px rgba(43, 37, 66, 0.4);
+}
+
+/* Right-hand Pluggable Artifact Canvas Pane */
+.workspace-canvas-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background:
+    radial-gradient(65% 45% at 100% 0%, rgba(230, 225, 242, 0.5) 0%, rgba(230, 225, 242, 0) 70%),
+    linear-gradient(180deg, #F7F6FA 0%, #F2F0F7 100%);
+  border-left: 1px solid var(--line-soft);
+  position: relative;
+  animation: canvasPaneIn 0.28s var(--ease-out) both;
+}
+
+@keyframes canvasPaneIn {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+/* Subheader quick-open canvas pill */
+.workroom-subheader-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.compact-pill-canvas {
+  border-color: rgba(91, 77, 150, 0.22);
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+  font-weight: 600;
+}
+
+.compact-pill-canvas .ui-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.compact-pill-canvas:hover,
+.compact-pill-canvas.is-active {
+  border-color: var(--color-indigo);
+  background: var(--color-indigo);
+  color: #FFFFFF;
+}
+
+/* Deliverable file card upgraded actions */
+.deliverable-file-card.is-previewable .deliverable-file-info {
+  cursor: pointer;
+  border-radius: 8px;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  transition: background-color 0.2s ease;
+}
+
+.deliverable-file-card.is-previewable .deliverable-file-info:hover {
+  background: rgba(91, 77, 150, 0.05);
+}
+
+.deliverable-file-card.is-previewable .deliverable-file-info:hover .deliverable-file-name {
+  color: var(--color-indigo);
+}
+
+.deliverable-file-cards {
+  container-type: inline-size;
+}
+
+.deliverable-file-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 4px;
+  flex-shrink: 0;
+}
+
+/* Serene tinted-indigo editorial pill: quieter than the primary "确认验收成稿" CTA */
+.btn.deliverable-review-btn {
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 13px 0 11px;
+  border: 1px solid rgba(91, 77, 150, 0.22);
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.75) inset, 0 1px 2px rgba(43, 37, 66, 0.04);
+}
+
+.btn.deliverable-review-btn::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2.8' y='3.8' width='14.4' height='12.4' rx='2.6'/%3E%3Cpath d='M11.2 3.8v12.4M13.4 7.6h1.6M13.4 10h1.6'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2.8' y='3.8' width='14.4' height='12.4' rx='2.6'/%3E%3Cpath d='M11.2 3.8v12.4M13.4 7.6h1.6M13.4 10h1.6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.btn.deliverable-review-btn:hover:not(:disabled),
+.btn.deliverable-review-btn:focus-visible {
+  border-color: var(--color-indigo);
+  background: var(--color-indigo);
+  color: #FFFFFF;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.14) inset, 0 6px 14px -8px rgba(91, 77, 150, 0.6);
+}
+
+.deliverable-file-actions .btn.deliverable-dl-btn {
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+/* 导出 Word: hairline porcelain outline (secondary tier) */
+.deliverable-file-actions .btn-secondary.deliverable-dl-btn {
+  border-color: var(--line-mid);
+  background: var(--color-surface-porcelain);
+  color: var(--color-ink-plum);
+}
+
+.deliverable-file-actions .btn-secondary.deliverable-dl-btn:hover:not(:disabled) {
+  border-color: var(--line-focus);
+  background: var(--color-surface-porcelain);
+  color: var(--color-indigo);
+}
+
+/* 下载: quiet text link (tertiary tier) */
+.deliverable-file-actions .btn-ghost.deliverable-dl-btn {
+  padding: 0 10px;
+  color: var(--color-ink-muted);
+}
+
+.deliverable-file-actions .btn-ghost.deliverable-dl-btn:hover:not(:disabled) {
+  background: rgba(91, 77, 150, 0.06);
+  color: var(--color-indigo);
+}
+
+/* Narrow chat pane (e.g. 43% split on 1024-1440px) or >= 3 actions: stack info cleanly above action row */
+@container (max-width: 600px) {
+  .deliverable-file-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .deliverable-file-actions {
+    justify-content: flex-start;
+  }
+}
+
+.deliverable-file-card:has(.deliverable-file-actions > :nth-child(3)) {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.deliverable-file-card:has(.deliverable-file-actions > :nth-child(3)) .deliverable-file-actions {
+  justify-content: flex-start;
+}
+
+@media (max-width: 600px) {
+  .deliverable-file-actions {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .deliverable-file-actions .btn.deliverable-review-btn,
+  .deliverable-file-actions .btn.deliverable-dl-btn {
+    width: 100%;
+    min-height: 44px;
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+}
+
+/* Drawer file row with inline canvas open + mini download */
+.drawer-file-card.is-previewable {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 32px;
+}
+
+.drawer-file-open-btn {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.drawer-file-dl-mini {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-porcelain);
+  color: var(--color-ink-muted);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: border-color 0.2s ease, color 0.2s ease;
+}
+
+.drawer-file-dl-mini:hover {
+  border-color: var(--line-focus);
+  color: var(--color-indigo);
+}
+

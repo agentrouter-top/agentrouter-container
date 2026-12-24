@@ -1,0 +1,167 @@
+/* ---- Composer Quote-to-Chat Bridge Pill (#composer-quote-bar) ---- */
+.composer-quote-bar {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 2px;
+  padding: 10px 8px 10px 16px;
+  border: 1px solid rgba(91, 77, 150, 0.2);
+  border-radius: 14px;
+  background:
+    linear-gradient(90deg, var(--color-indigo) 0, var(--color-indigo) 2px, transparent 2px),
+    linear-gradient(100deg, rgba(238, 235, 247, 0.96) 0%, rgba(246, 244, 251, 0.94) 45%, rgba(255, 255, 255, 0.98) 100%);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.8) inset,
+    0 1px 2px rgba(21, 19, 32, 0.04),
+    0 8px 20px -14px rgba(91, 77, 150, 0.4);
+  overflow: hidden;
+  animation: stripIn 0.22s var(--ease-out) both;
+}
+
+.composer-quote-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.composer-quote-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* ✦ echoes the floating "✦ 引用这段让 AI 改" popover for an unmistakable loop */
+.composer-quote-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px 0 7px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(160deg, #3B3166 0%, #262041 100%);
+  color: #F8F6FF;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.14) inset;
+}
+
+.composer-quote-badge::before {
+  content: "\2726";
+  color: #C9BFFA;
+  font-size: 10px;
+}
+
+.composer-quote-source {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-quote-excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--color-ink-muted);
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.composer-quote-dismiss {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-top: -2px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-ink-muted);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.composer-quote-dismiss:hover,
+.composer-quote-dismiss:focus-visible {
+  outline: none;
+  background: rgba(167, 68, 85, 0.1);
+  color: var(--status-reject);
+}
+
+/* Quoted revision block inside chat timeline bubbles */
+.msg-quote-block {
+  margin-bottom: 10px;
+  padding: 9px 12px 10px 14px;
+  border: 1px solid rgba(91, 77, 150, 0.14);
+  border-left: 2px solid var(--color-indigo);
+  border-radius: 4px 12px 12px 4px;
+  background: rgba(91, 77, 150, 0.06);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: normal;
+}
+
+.msg-quote-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed rgba(91, 77, 150, 0.2);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--color-indigo);
+}
+
+.msg-quote-head::before {
+  content: "\2726";
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--color-indigo);
+}
+
+.msg-quote-line {
+  color: var(--color-ink-muted);
+}
+
+.event-row.role-customer .msg-quote-block {
+  border-color: rgba(196, 188, 234, 0.16);
+  border-left-color: #C4BCEA;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.04) 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+}
+
+.event-row.role-customer .msg-quote-head {
+  border-bottom-color: rgba(196, 188, 234, 0.2);
+  color: #E2DCFF;
+}
+
+.event-row.role-customer .msg-quote-head::before {
+  color: #C9BFFA;
+}
+
+.event-row.role-customer .msg-quote-line {
+  color: rgba(245, 243, 250, 0.8);
+}
+
+.diff-line.is-heading .diff-gutter {
+  padding-top: 12px;
+}
+

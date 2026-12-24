@@ -1,0 +1,403 @@
+/* ==========================================================================
+   CASE DETAIL MODAL — frosted porcelain editorial
+   ========================================================================== */
+.case-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+}
+
+.case-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(21, 19, 32, 0.36);
+  -webkit-backdrop-filter: blur(10px) saturate(120%);
+  backdrop-filter: blur(10px) saturate(120%);
+  animation: fadeIn 0.24s ease both;
+}
+
+.case-modal-dialog {
+  position: relative;
+  width: min(1080px, 100%);
+  height: min(780px, calc(100dvh - 64px));
+  display: flex;
+  flex-direction: column;
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  border-radius: var(--radius-xl);
+  background: rgba(250, 249, 252, 0.94);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  backdrop-filter: blur(24px) saturate(140%);
+  box-shadow: 0 0 0 1px rgba(43, 37, 66, 0.06), 0 40px 100px -32px rgba(21, 19, 32, 0.45);
+  overflow: hidden;
+  animation: dialogIn 0.36s var(--ease-out) both;
+}
+
+.case-modal-close {
+  appearance: none;
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.82);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  color: var(--color-ink-plum);
+  cursor: pointer;
+  transition: background-color 0.2s ease, color 0.2s ease, transform 0.25s var(--ease-out);
+}
+
+.case-modal-close svg {
+  width: 18px;
+  height: 18px;
+}
+
+.case-modal-close:hover {
+  background: var(--color-surface-porcelain);
+  color: var(--color-ink);
+  transform: rotate(90deg);
+}
+
+.case-modal-layout {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+}
+
+.case-modal-aside {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 32px;
+  border-right: 1px solid var(--line-soft);
+  overscroll-behavior: contain;
+}
+
+.case-modal-cover-wrap {
+  overflow: hidden;
+  border-radius: 14px;
+  aspect-ratio: 4 / 3;
+  background: linear-gradient(135deg, var(--color-mist-lavender), var(--color-mist-blue));
+}
+
+.case-modal-cover {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.case-modal-category {
+  display: inline-block;
+  margin-top: 24px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  color: var(--color-indigo);
+}
+
+.case-modal-category:empty {
+  display: none;
+}
+
+.case-modal-title {
+  margin: 8px 0 0;
+  font-family: var(--font-serif);
+  font-size: var(--text-case);
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  color: var(--color-ink);
+}
+
+.case-modal-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 24px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.case-modal-stats:empty {
+  display: none;
+}
+
+.case-modal-stats > * {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin: 0;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.case-modal-stats > :nth-child(2n) {
+  padding-left: 18px;
+  border-left: 1px solid var(--line-soft);
+}
+
+.case-modal-stats > :nth-child(2n + 1) {
+  padding-right: 18px;
+}
+
+.case-modal-stats > * > :first-child,
+.case-stat-label,
+.case-modal-stats dt {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-ink-muted);
+  letter-spacing: 0.02em;
+}
+
+.case-modal-stats > * > :last-child:not(:first-child),
+.case-stat-value,
+.case-modal-stats dd {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--color-ink);
+}
+
+.case-modal-content {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 36px 40px 40px;
+  overscroll-behavior: contain;
+}
+
+.case-modal-section + .case-modal-section {
+  margin-top: 36px;
+}
+
+.case-modal-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0 0 14px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--color-ink-plum);
+}
+
+.case-modal-section-title span {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-ink-faint);
+}
+
+/* Outline */
+.case-outline ol,
+.case-outline ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.case-outline > :not(ol):not(ul),
+.case-outline li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--color-ink-plum);
+}
+
+.case-outline > :first-child:not(ol):not(ul),
+.case-outline li:first-child {
+  border-top: 1px solid var(--line-soft);
+}
+
+/* Page-number column only. NOTE: the former `.case-outline > * > :last-child`
+   also matched the final <li> of the generated <ul> (ul > li:last-child),
+   shrinking outline row 5 to faint 11.5px mono. Scope to non-list rows. */
+.case-outline li > :last-child:not(:first-child),
+.case-outline > :not(ol):not(ul) > :last-child:not(:first-child) {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--color-ink-faint);
+}
+
+/* Excerpt — porcelain reading plate */
+.case-excerpt {
+  padding: 28px 30px;
+  border: 1px solid var(--line-soft);
+  border-radius: 14px;
+  background: var(--color-surface-porcelain);
+  box-shadow: var(--shadow-hairline);
+}
+
+.case-excerpt:empty {
+  min-height: 120px;
+}
+
+.case-excerpt h3,
+.case-excerpt h4,
+.case-excerpt h5,
+.case-excerpt strong:first-child {
+  display: block;
+  margin: 0 0 12px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-indigo);
+  letter-spacing: 0.02em;
+}
+
+.case-excerpt p {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 15px;
+  line-height: 1.95;
+  color: var(--color-ink-plum);
+  text-align: justify;
+}
+
+.case-excerpt p + p {
+  margin-top: 12px;
+}
+
+/* Trail */
+.case-trail ol,
+.case-trail ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.case-trail > :not(ol):not(ul),
+.case-trail li {
+  position: relative;
+  padding: 0 0 18px 24px;
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--color-ink-plum);
+}
+
+.case-trail > :not(ol):not(ul)::before,
+.case-trail li::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 8px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--color-indigo);
+  background: var(--color-surface);
+}
+
+.case-trail > :not(ol):not(ul)::after,
+.case-trail li::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 19px;
+  bottom: 2px;
+  width: 1px;
+  background: var(--line-mid);
+}
+
+.case-trail > :last-child::after,
+.case-trail li:last-child::after {
+  display: none;
+}
+
+.case-trail strong,
+.case-trail [class*="role"] {
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.case-trail [class*="detail"],
+.case-trail small {
+  display: block;
+  font-size: 13px;
+  color: var(--color-ink-muted);
+}
+
+/* Files */
+.case-files ol,
+.case-files ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.case-files > :not(ol):not(ul),
+.case-files li {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding: 10px 0 10px 30px;
+  border-bottom: 1px solid var(--line-soft);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--color-ink);
+}
+
+.case-files > :first-child:not(ol):not(ul),
+.case-files li:first-child {
+  border-top: 1px solid var(--line-soft);
+}
+
+.case-files > :not(ol):not(ul)::before,
+.case-files li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  transform: translateY(-50%);
+  background: var(--color-glacier);
+  -webkit-mask: var(--icon-doc) center / contain no-repeat;
+  mask: var(--icon-doc) center / contain no-repeat;
+}
+
+.case-files > * > :not(:first-child),
+.case-files li > :not(:first-child) {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--color-ink-faint);
+}
+
+.case-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 16px 24px 16px 32px;
+  border-top: 1px solid var(--line-soft);
+  background: rgba(255, 255, 255, 0.72);
+  flex-shrink: 0;
+}
+
+.case-modal-footer-note {
+  margin: 0;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--color-ink-muted);
+}
+

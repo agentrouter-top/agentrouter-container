@@ -1,0 +1,78 @@
+import { readdir, readFile } from 'node:fs/promises'
+import path from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { listCssImports, readResolvedWebCss, WEB_DIR } from './helpers/read-web-css.ts'
+
+const STYLES_DIR = path.join(WEB_DIR, 'styles')
+const MAX_MODULE_LINES = 800
+
+async function walkCss(dir: string): Promise<string[]> {
+  const out: string[] = []
+  for (const e of await readdir(dir, { withFileTypes: true })) {
+    const full = path.join(dir, e.name)
+    if (e.isDirectory()) out.push(...(await walkCss(full)))
+    else if (e.name.endsWith('.css')) out.push(full)
+  }
+  return out
+}
+
+function braceBalance(css: string): number {
+  const bare = css.replace(/\/\*[\s\S]*?\*\//g, '').replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, '""')
+  let depth = 0
+  for (const ch of bare) {
+    if (ch === '{') depth += 1
+    else if (ch === '}') depth -= 1
+    if (depth < 0) return -1
+  }
+  return depth
+}
+
+describe('web stylesheet manifest (styles.css -> styles/**)', () => {
+  it('keeps styles.css a pure, ordered, duplicate-free @import manifest', async () => {
+    const manifest = await readFile(path.join(WEB_DIR, 'styles.css'), 'utf8')
+    const imports = listCssImports(manifest)
+    expect(imports.length).toBeGreaterThan(10)
+    expect(new Set(imports).size, 'duplicate @import in manifest').toBe(imports.length)
+    const residue = manifest
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/@import\s+'[^']+'\s*;/g, '')
+      .trim()
+    expect(residue, 'styles.css must contain only @import lines and comments').toBe('')
+    for (const rel of imports) {
+      expect(rel, 'imports must be local ./styles/ files').toMatch(/^\.\/styles\/[\w./-]+\.css$/)
+      expect(rel).not.toContain('..')
+    }
+  })
+
+  it('imports every module under styles/ (no orphans) and every import resolves', async () => {
+    const manifest = await readFile(path.join(WEB_DIR, 'styles.css'), 'utf8')
+    const imported = listCssImports(manifest).map((rel) => path.resolve(WEB_DIR, rel))
+    const onDisk = await walkCss(STYLES_DIR)
+    expect([...onDisk].sort()).toEqual([...imported].sort())
+  })
+
+  it('keeps every module <= 800 lines with balanced braces', async () => {
+    for (const file of await walkCss(STYLES_DIR)) {
+      const src = await readFile(file, 'utf8')
+      const rel = path.relative(WEB_DIR, file).replace(/\\/g, '/')
+      expect(src.split('\n').length, `${rel} exceeds ${MAX_MODULE_LINES} lines`).toBeLessThanOrEqual(MAX_MODULE_LINES + 1)
+      expect(braceBalance(src), `${rel} must be self-contained (balanced braces)`).toBe(0)
+      expect(src.endsWith('\n'), `${rel} must end with a newline`).toBe(true)
+    }
+  })
+
+  it('resolves to one cascade with tokens first, the shell before viewers, and ops/AI gate last', async () => {
+    const css = await readResolvedWebCss()
+    expect(css.startsWith('/* ====')).toBe(true)
+    const at = (needle: string) => {
+      const i = css.indexOf(needle)
+      expect(i, `missing ${needle}`).toBeGreaterThanOrEqual(0)
+      return i
+    }
+    expect(at(':root {')).toBeLessThan(at('LAYER 1 · STOREFRONT'))
+    expect(at('LAYER 1 · STOREFRONT')).toBeLessThan(at('LAYER 2 · DECORATED CONTAINER WORKROOM'))
+    expect(at('LAYER 2 · DECORATED CONTAINER WORKROOM')).toBeLessThan(at('Pluggable Ops Canvas'))
+    expect(at('Pluggable Ops Canvas')).toBeLessThan(at('AI Access / Invite Gate Modal'))
+    expect(braceBalance(css)).toBe(0)
+  })
+})

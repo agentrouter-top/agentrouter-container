@@ -1,0 +1,250 @@
+/* ---- 10. Mobile (< 1024px) Single-Row Topbar & Space Switcher ---- */
+@media (max-width: 1023px) {
+  .studio-shell.is-workroom-active .studio-topbar {
+    min-height: 48px;
+    height: 48px;
+    padding: 4px 10px;
+    gap: 6px;
+    overflow: hidden;
+  }
+
+  .studio-shell.is-workroom-active .topbar-left {
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .studio-shell.is-workroom-active .topbar-right {
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .studio-shell.is-workroom-active #btn-projects-drawer {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+  }
+
+  .studio-shell.is-workroom-active #btn-back-storefront {
+    width: 28px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .studio-shell.is-workroom-active .back-storefront-label,
+  .studio-shell.is-workroom-active #btn-quick-upload,
+  .studio-shell.is-workroom-active #workroom-phase-text,
+  .studio-shell.is-workroom-active .pill-label-full,
+  .studio-shell.is-workroom-active .top-pill-account .account-glyph {
+    display: none !important;
+  }
+
+  .studio-shell.is-workroom-active .pill-label-compact {
+    display: inline;
+  }
+
+  .studio-shell.is-workroom-active .workroom-head-copy {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .studio-shell.is-workroom-active .workroom-head-copy .workroom-project-title,
+  .studio-shell.is-workroom-active #workroom-title {
+    min-width: 0;
+    flex: 1 1 auto;
+    font-size: 13px;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .studio-shell.is-workroom-active .compact-pill-btn,
+  .studio-shell.is-workroom-active .top-pill-btn {
+    min-height: 30px;
+    height: 30px;
+    padding: 0 7px;
+    font-size: 11.5px;
+    gap: 3px;
+  }
+
+  .studio-shell.is-workroom-active .compact-pill-btn .ui-icon {
+    width: 13px;
+    height: 13px;
+  }
+
+  .studio-shell.is-workroom-active .top-pill-account,
+  .studio-shell.is-workroom-active #btn-account-drawer {
+    flex-shrink: 0;
+    max-width: 82px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .studio-shell.is-workroom-active #account-pill-label {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .live-team-bar {
+    padding: 5px 10px;
+  }
+
+  .live-ops-feed {
+    padding: 6px 10px 8px;
+    max-height: min(34vh, 220px);
+  }
+
+  .studio-shell.is-workroom-active .space-pill-count {
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    font-size: 10px;
+  }
+
+  .space-upload-notice {
+    top: 54px;
+    bottom: auto;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    max-width: calc(100vw - 24px);
+  }
+
+  .workspace-canvas-pane.is-diff-active .canvas-tabs-row,
+  .workspace-canvas-pane.is-diff-active .canvas-tools-row {
+    display: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .composer-dock {
+    padding: 6px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (hover: none), (max-width: 1023px) {
+  .space-explorer-drop-hint {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .canvas-tabs-row {
+    gap: 6px;
+    padding: 4px 6px;
+  }
+
+  .canvas-mobile-back {
+    padding: 0 8px 0 6px;
+    font-size: 12px;
+  }
+
+  .canvas-space-tree-btn {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+
+  .canvas-space-tree-btn .canvas-space-label {
+    display: inline;
+  }
+
+  .canvas-file-tab:not(.is-active) {
+    display: none;
+  }
+
+  .canvas-file-tab.is-active {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 138px;
+    padding: 0 8px;
+    font-size: 12px;
+    overflow: hidden;
+  }
+
+  .studio-shell.is-workroom-active .studio-topbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    min-height: 0;
+    height: auto;
+    padding: 8px 10px;
+  }
+
+  .studio-shell.is-workroom-active .topbar-left {
+    width: 100%;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .studio-shell.is-workroom-active .workroom-head-copy {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .studio-shell.is-workroom-active .workroom-head-copy .workroom-project-title,
+  .studio-shell.is-workroom-active #workroom-title {
+    min-width: 0;
+    flex: 1 1 auto;
+    white-space: normal;
+    display: block;
+    -webkit-line-clamp: unset;
+    line-clamp: unset;
+    font-size: 13px;
+    line-height: 1.3;
+    overflow: visible;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+
+  .studio-shell.is-workroom-active #workroom-phase-text {
+    display: inline-flex !important;
+    align-items: center;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .studio-shell.is-workroom-active .topbar-right {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .studio-shell.is-workroom-active .compact-pill-btn,
+  .studio-shell.is-workroom-active .top-pill-btn {
+    min-height: 40px;
+    height: auto;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .studio-shell.is-workroom-active .account-pill-prefix {
+    display: none;
+  }
+
+  .studio-shell.is-workroom-active #btn-account-drawer {
+    flex-shrink: 0;
+    max-width: none;
+    white-space: nowrap;
+  }
+}
+
+.msg-bubble .msg-para {
+  margin: 0;
+}
+
+.msg-bubble .msg-para + .msg-para,
+.msg-bubble .msg-para + .msg-list,
+.msg-bubble .msg-list + .msg-para {
+  margin-top: 6px;
+}
+

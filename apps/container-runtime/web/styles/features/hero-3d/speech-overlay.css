@@ -1,0 +1,228 @@
+/* Speaker connector */
+
+#hero-teamwork-stage .h3d-stems {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  fill: none;
+}
+
+#hero-teamwork-stage .h3d-stem-shadow,
+#hero-teamwork-stage .h3d-stem {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+#hero-teamwork-stage .h3d-stem-shadow {
+  stroke: rgba(255, 255, 255, 0.93);
+  stroke-width: 4.5;
+}
+
+#hero-teamwork-stage .h3d-stem {
+  stroke: rgba(var(--h3d-accent-rgb), 0.56);
+  stroke-width: 1.45;
+  transition: stroke 280ms ease;
+}
+
+#hero-teamwork-stage .h3d-stem-dot {
+  fill: var(--h3d-accent);
+  stroke: rgba(255, 255, 255, 0.97);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+  transition: fill 280ms ease;
+}
+
+/* Projected speech card */
+
+#hero-teamwork-stage .h3d-bubble {
+  --h3d-card-color: #6956ce;
+  --h3d-card-rgb: 105, 86, 206;
+
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 4;
+
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 5px;
+
+  width: max-content;
+  min-width: 0;
+  max-width: min(322px, calc(100% - 32px));
+  min-height: 66px;
+  margin: 0;
+  padding: 12px 16px 13px;
+
+  border: 1px solid rgba(255, 255, 255, 0.99);
+  border-radius: 19px;
+
+  background:
+    linear-gradient(
+      112deg,
+      rgba(255, 255, 255, 0.98) 0%,
+      rgba(255, 255, 255, 0.96) 62%,
+      rgba(253, 251, 255, 0.95) 100%
+    );
+
+  box-shadow:
+    0 1px 2px rgba(51, 39, 86, 0.035),
+    0 4px 12px rgba(51, 39, 86, 0.036),
+    0 14px 31px -11px rgba(65, 49, 107, 0.17),
+    0 0 0 1px rgba(var(--h3d-card-rgb), 0.065),
+    inset 0 1px 0 rgba(255, 255, 255, 1);
+
+  color: var(--h3d-ink);
+  font-family: var(--h3d-font);
+  text-align: left;
+  transform-origin: center bottom;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  will-change: transform;
+}
+
+#hero-teamwork-stage .h3d-bubble[data-tone="indigo"] {
+  --h3d-card-color: #6753cb;
+  --h3d-card-rgb: 103, 83, 203;
+}
+
+#hero-teamwork-stage .h3d-bubble[data-tone="reject"] {
+  --h3d-card-color: #bb5041;
+  --h3d-card-rgb: 187, 80, 65;
+}
+
+#hero-teamwork-stage .h3d-bubble[data-tone="writing"] {
+  --h3d-card-color: #326e7e;
+  --h3d-card-rgb: 50, 110, 126;
+}
+
+#hero-teamwork-stage .h3d-bubble[data-tone="verified"] {
+  --h3d-card-color: #30765c;
+  --h3d-card-rgb: 48, 118, 92;
+}
+
+#hero-teamwork-stage .h3d-bubble-tag {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 7px;
+  max-width: 100%;
+  min-height: 16px;
+  margin: 0;
+  padding: 0;
+
+  color: var(--h3d-card-color);
+  font-family: var(--h3d-font);
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 16px;
+  letter-spacing: 0.035em;
+  white-space: nowrap;
+}
+
+#hero-teamwork-stage .h3d-bubble-tag::before {
+  content: "";
+  display: inline-block;
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--h3d-card-color);
+  box-shadow: 0 0 0 3px rgba(var(--h3d-card-rgb), 0.09);
+}
+
+#hero-teamwork-stage .h3d-bubble-text {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+
+  color: #3d3559;
+  font-family: var(--h3d-font);
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+  letter-spacing: 0.005em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  text-wrap: pretty;
+}
+
+/* Desktop micro nameplates */
+
+#hero-teamwork-stage .h3d-role-tag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+
+  width: max-content;
+  max-width: 110px;
+  min-height: 23px;
+  margin: 0;
+  padding: 4px 9px;
+
+  border: 1px solid rgba(255, 255, 255, 0.91);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.82);
+
+  box-shadow:
+    0 2px 8px rgba(55, 39, 89, 0.042),
+    0 5px 16px -7px rgba(55, 39, 89, 0.095);
+
+  color: #514868;
+  font-family: var(--h3d-font);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 13px;
+  letter-spacing: 0.025em;
+  white-space: nowrap;
+
+  opacity: 0;
+  backface-visibility: hidden;
+  will-change: transform;
+  transition: opacity 230ms ease;
+}
+
+#hero-teamwork-stage .h3d-role-tag::before {
+  content: "";
+  display: inline-block;
+  flex: 0 0 4px;
+  width: 4px;
+  height: 4px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: #7363ba;
+}
+
+#hero-teamwork-stage .h3d-role-tag[data-role="0"]::before {
+  background: #51477d;
+}
+
+#hero-teamwork-stage .h3d-role-tag[data-role="1"]::before {
+  background: #8b79c1;
+}
+
+#hero-teamwork-stage .h3d-role-tag[data-role="2"]::before {
+  background: #5392a1;
+}
+
+#hero-teamwork-stage .h3d-role-tag[data-role="3"]::before {
+  background: #5d9d84;
+}
+

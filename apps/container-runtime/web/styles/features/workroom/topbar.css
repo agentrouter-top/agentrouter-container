@@ -1,0 +1,275 @@
+/* ==========================================================================
+   LAYER 2 · DECORATED CONTAINER WORKROOM
+   ========================================================================== */
+.studio-shell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: transparent;
+}
+
+/* ---- Topbar ---- */
+.studio-topbar {
+  position: relative;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  min-height: 64px;
+  padding: 10px 20px;
+  background: var(--glass-nav);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  border-bottom: 1px solid var(--line-soft);
+  flex-shrink: 0;
+}
+
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.icon-touch-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--glass-white);
+  color: var(--color-ink);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.icon-touch-btn:hover {
+  background: var(--color-surface-porcelain);
+  border-color: var(--line-mid);
+}
+
+.menu-bars {
+  position: relative;
+  display: block;
+  width: 16px;
+  height: 1.5px;
+  border-radius: 2px;
+  background: var(--color-ink);
+  transform: translateY(-3px);
+}
+
+.menu-bars::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  width: 11px;
+  height: 1.5px;
+  border-radius: 2px;
+  background: var(--color-ink);
+  transition: width 0.25s var(--ease-out);
+}
+
+.icon-touch-btn:hover .menu-bars::after {
+  width: 16px;
+}
+
+.back-storefront-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0 12px 0 8px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--color-ink-muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.2s ease, background-color 0.2s ease;
+}
+
+.back-storefront-btn:hover {
+  color: var(--color-indigo);
+  background: rgba(91, 77, 150, 0.06);
+}
+
+.brand-badge {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: linear-gradient(150deg, var(--color-ink-plum-raised) 0%, var(--color-ink) 100%);
+  box-shadow: inset 0 0 0 1px rgba(196, 188, 234, 0.22);
+  flex-shrink: 0;
+}
+
+.brand-badge::before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: 8px;
+  width: 12px;
+  height: 14px;
+  border: 1.3px solid rgba(196, 188, 234, 0.9);
+  border-radius: 2px 5px 2px 2px;
+}
+
+.brand-badge::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  top: 14px;
+  width: 6px;
+  height: 1.3px;
+  border-radius: 1px;
+  background: #F5F3FA;
+  box-shadow: 0 3px 0 #F5F3FA;
+}
+
+.brand-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.brand-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+  color: var(--color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frontdesk-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 2px;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--status-pass);
+}
+
+.frontdesk-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frontdesk-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-pass);
+  flex-shrink: 0;
+}
+
+.frontdesk-dot.is-online {
+  box-shadow: 0 0 0 3px rgba(57, 125, 104, 0.14);
+}
+
+.frontdesk-dot.is-thinking {
+  background: var(--color-indigo);
+  box-shadow: 0 0 0 3px rgba(91, 77, 150, 0.14);
+  animation: dotBreath 1.2s var(--ease-soft) infinite;
+}
+
+.frontdesk-status-pill:has(.is-thinking) {
+  color: var(--color-indigo);
+}
+
+.frontdesk-dot.is-idle {
+  background: var(--color-ink-faint);
+  box-shadow: none;
+}
+
+.frontdesk-status-pill:has(.is-idle) {
+  color: var(--color-ink-muted);
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.top-pill-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--line-mid);
+  border-radius: var(--radius-pill);
+  background: var(--glass-white);
+  color: var(--color-ink-plum);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.top-pill-btn .ui-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--color-ink-muted);
+  transition: color 0.2s ease;
+}
+
+.top-pill-btn:hover {
+  background: var(--color-surface-porcelain);
+  border-color: var(--line-focus);
+  color: var(--color-indigo);
+}
+
+.top-pill-btn:hover .ui-icon {
+  color: var(--color-indigo);
+}
+
+.top-pill-account {
+  background: var(--color-ink);
+  border-color: var(--color-ink);
+  color: var(--hero-text);
+}
+
+.top-pill-account .ui-icon {
+  color: rgba(196, 188, 234, 0.9);
+}
+
+.top-pill-account:hover {
+  background: var(--color-ink-plum);
+  border-color: var(--color-ink-plum);
+  color: #FFFFFF;
+}
+
+.top-pill-account:hover .ui-icon {
+  color: #FFFFFF;
+}
+

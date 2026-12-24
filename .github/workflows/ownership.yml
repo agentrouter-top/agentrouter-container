@@ -1,0 +1,41 @@
+name: ownership
+# Zero-install module ownership + monolith-ceiling gate (<5s). Runs on PRs only; the same commits
+# are re-validated by `ci` (check) in the merge queue, so merge_group needs no ownership re-run.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
+permissions:
+  contents: read
+concurrency:
+  group: ownership-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  ownership:
+    name: ownership
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Skip in merge queue (already enforced on the PR)
+        if: github.event_name == 'merge_group'
+        run: echo "ownership already enforced on the pull request"
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - name: Validate registry (no overlapping zones)
+        if: github.event_name == 'pull_request'
+        run: node scripts/check-module-ownership.mjs --repo agentrouter-container --validate-registry
+      - name: Check module ownership boundaries
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+          ALLOW_SHARED: ${{ contains(github.event.pull_request.labels.*.name, 'coordinator-approved') }}
+        run: |
+          if [ "$ALLOW_SHARED" = "true" ]; then
+            node scripts/check-module-ownership.mjs --repo agentrouter-container --base "$BASE_REF" --allow-shared-core
+          else
+            node scripts/check-module-ownership.mjs --repo agentrouter-container --base "$BASE_REF"
+          fi

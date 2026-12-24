@@ -1,0 +1,350 @@
+/* ---- Background studio status strip ---- */
+.studio-status-strip {
+  padding: 9px 20px;
+  background: rgba(250, 249, 252, 0.86);
+  border-bottom: 1px solid var(--line-soft);
+  flex-shrink: 0;
+}
+
+.studio-status-strip.is-running {
+  background: linear-gradient(90deg, rgba(229, 241, 236, 0.9) 0%, rgba(250, 249, 252, 0.9) 70%);
+  border-bottom-color: rgba(57, 125, 104, 0.16);
+}
+
+.studio-strip-inner {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.studio-strip-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.studio-indicator {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color-ink-faint);
+  flex-shrink: 0;
+}
+
+.studio-indicator.running {
+  background: var(--status-pass);
+  box-shadow: 0 0 0 4px rgba(57, 125, 104, 0.14);
+  animation: dotBreath 1.4s var(--ease-soft) infinite;
+}
+
+.studio-strip-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.studio-strip-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-strip-summary {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-strip-btn {
+  appearance: none;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid rgba(57, 125, 104, 0.24);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-porcelain);
+  color: var(--status-pass);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.2s ease;
+}
+
+.studio-strip-btn:hover {
+  background: var(--status-pass-tint);
+}
+
+.studio-status-strip:not(.hidden) ~ .studio-main .workroom-subheader-actions {
+  display: none;
+}
+
+/* ---- Usage quota banner (PR #7) ----
+   State hooks accepted: .is-{state} | .state-{state} | .quota-{state} | [data-state]
+   states: normal · warning · metered/overage · blocked/exhausted
+   Inner vocabulary: .quota-banner-inner > .quota-banner-icon? .quota-banner-text(.quota-banner-title) .quota-banner-action */
+.quota-banner {
+  position: relative;
+  padding: 0 20px;
+  background: rgba(250, 249, 252, 0.9);
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--color-ink-plum);
+  flex-shrink: 0;
+  animation: stripIn 0.3s var(--ease-out);
+}
+
+.quota-banner::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--line-mid);
+}
+
+.quota-banner-inner {
+  max-width: 820px;
+  min-height: 48px;
+  margin: 0 auto;
+  padding: 8px 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.quota-banner-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+
+.quota-banner-text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--color-ink-plum);
+}
+
+.quota-banner-text strong,
+.quota-banner-title {
+  font-weight: 600;
+  margin-right: 6px;
+}
+
+.quota-banner-action {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--line-mid);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-porcelain);
+  color: var(--color-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.quota-banner-action:hover {
+  border-color: var(--line-focus);
+  color: var(--color-indigo);
+}
+
+/* normal */
+.quota-banner.is-normal .quota-banner-text,
+.quota-banner.state-normal .quota-banner-text,
+.quota-banner.quota-normal .quota-banner-text,
+.quota-banner[data-state="normal"] .quota-banner-text {
+  color: var(--color-ink-muted);
+}
+
+/* warning */
+.quota-banner.is-warning,
+.quota-banner.state-warning,
+.quota-banner.quota-warning,
+.quota-banner[data-state="warning"] {
+  background: linear-gradient(90deg, rgba(247, 238, 221, 0.95) 0%, rgba(250, 249, 252, 0.92) 65%);
+  border-bottom-color: rgba(166, 107, 38, 0.18);
+  color: var(--status-review);
+}
+
+.quota-banner.is-warning::before,
+.quota-banner.state-warning::before,
+.quota-banner.quota-warning::before,
+.quota-banner[data-state="warning"]::before {
+  background: var(--status-review);
+}
+
+.quota-banner.is-warning .quota-banner-title,
+.quota-banner.state-warning .quota-banner-title,
+.quota-banner.quota-warning .quota-banner-title,
+.quota-banner[data-state="warning"] .quota-banner-title,
+.quota-banner.is-warning .quota-banner-text strong,
+.quota-banner.state-warning .quota-banner-text strong,
+.quota-banner[data-state="warning"] .quota-banner-text strong {
+  color: var(--status-review);
+}
+
+/* metered / overage */
+.quota-banner.is-metered,
+.quota-banner.state-metered,
+.quota-banner.quota-metered,
+.quota-banner[data-state="metered"],
+.quota-banner.is-overage,
+.quota-banner.state-overage,
+.quota-banner.quota-overage,
+.quota-banner[data-state="overage"] {
+  background: rgba(247, 238, 221, 0.78);
+  border-bottom-color: rgba(166, 107, 38, 0.2);
+  color: var(--status-review);
+}
+
+.quota-banner.is-metered::before,
+.quota-banner.state-metered::before,
+.quota-banner.quota-metered::before,
+.quota-banner[data-state="metered"]::before,
+.quota-banner.is-overage::before,
+.quota-banner.state-overage::before,
+.quota-banner.quota-overage::before,
+.quota-banner[data-state="overage"]::before {
+  background: var(--status-review);
+}
+
+.quota-banner.is-metered .quota-banner-title,
+.quota-banner.state-metered .quota-banner-title,
+.quota-banner[data-state="metered"] .quota-banner-title,
+.quota-banner.is-overage .quota-banner-title,
+.quota-banner.state-overage .quota-banner-title,
+.quota-banner[data-state="overage"] .quota-banner-title,
+.quota-banner.is-metered .quota-banner-text strong,
+.quota-banner.state-metered .quota-banner-text strong,
+.quota-banner[data-state="metered"] .quota-banner-text strong {
+  color: var(--status-review);
+}
+
+/* blocked / exhausted */
+.quota-banner.is-blocked,
+.quota-banner.state-blocked,
+.quota-banner.quota-blocked,
+.quota-banner[data-state="blocked"],
+.quota-banner.is-exhausted,
+.quota-banner.state-exhausted,
+.quota-banner.quota-exhausted,
+.quota-banner[data-state="exhausted"] {
+  background: linear-gradient(90deg, rgba(246, 232, 236, 0.96) 0%, rgba(250, 249, 252, 0.92) 70%);
+  border-bottom-color: rgba(167, 68, 85, 0.2);
+  color: var(--status-reject);
+}
+
+.quota-banner.is-blocked::before,
+.quota-banner.state-blocked::before,
+.quota-banner.quota-blocked::before,
+.quota-banner[data-state="blocked"]::before,
+.quota-banner.is-exhausted::before,
+.quota-banner.state-exhausted::before,
+.quota-banner.quota-exhausted::before,
+.quota-banner[data-state="exhausted"]::before {
+  background: var(--status-reject);
+}
+
+.quota-banner.is-blocked .quota-banner-title,
+.quota-banner.state-blocked .quota-banner-title,
+.quota-banner[data-state="blocked"] .quota-banner-title,
+.quota-banner.is-exhausted .quota-banner-title,
+.quota-banner.state-exhausted .quota-banner-title,
+.quota-banner[data-state="exhausted"] .quota-banner-title,
+.quota-banner.is-blocked .quota-banner-text strong,
+.quota-banner.state-blocked .quota-banner-text strong,
+.quota-banner[data-state="blocked"] .quota-banner-text strong {
+  color: var(--status-reject);
+}
+
+.quota-banner.is-blocked .quota-banner-action,
+.quota-banner.state-blocked .quota-banner-action,
+.quota-banner.quota-blocked .quota-banner-action,
+.quota-banner[data-state="blocked"] .quota-banner-action,
+.quota-banner.is-exhausted .quota-banner-action,
+.quota-banner.state-exhausted .quota-banner-action,
+.quota-banner[data-state="exhausted"] .quota-banner-action {
+  background: var(--status-reject);
+  border-color: var(--status-reject);
+  color: #FFFFFF;
+}
+
+.quota-banner.is-blocked .quota-banner-action:hover,
+.quota-banner.state-blocked .quota-banner-action:hover,
+.quota-banner[data-state="blocked"] .quota-banner-action:hover,
+.quota-banner.is-exhausted .quota-banner-action:hover,
+.quota-banner.state-exhausted .quota-banner-action:hover,
+.quota-banner[data-state="exhausted"] .quota-banner-action:hover {
+  background: #8F3445;
+  border-color: #8F3445;
+  color: #FFFFFF;
+}
+
+/* ---- Contextual banner ---- */
+.studio-banner {
+  padding: 11px 20px;
+  font-size: 13px;
+  line-height: 1.6;
+  background: rgba(247, 238, 221, 0.9);
+  color: var(--color-ink-plum);
+  border-bottom: 1px solid rgba(166, 107, 38, 0.18);
+  text-align: center;
+  flex-shrink: 0;
+  animation: stripIn 0.3s var(--ease-out);
+}
+
+.studio-banner.ok {
+  background: rgba(229, 241, 236, 0.92);
+  color: #1B5E47;
+  border-bottom-color: rgba(57, 125, 104, 0.18);
+}
+
+.studio-banner.error {
+  background: rgba(246, 232, 236, 0.94);
+  color: var(--status-reject);
+  border-bottom-color: rgba(167, 68, 85, 0.2);
+}
+
+.studio-modal .studio-banner {
+  border: 1px solid rgba(166, 107, 38, 0.16);
+  border-radius: 12px;
+  text-align: left;
+}
+
+/* ---- Main viewport ---- */
+.studio-main {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+

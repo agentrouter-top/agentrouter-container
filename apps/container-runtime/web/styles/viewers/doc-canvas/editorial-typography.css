@@ -1,0 +1,218 @@
+/* ---- Tiptap ProseMirror Editorial Typography ---- */
+.doc-tiptap-host .ProseMirror {
+  outline: none;
+  color: var(--color-ink-plum);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.88;
+  word-break: break-word;
+}
+
+.doc-tiptap-host .ProseMirror ::selection {
+  background: rgba(91, 77, 150, 0.2);
+}
+
+.doc-tiptap-host .ProseMirror > *:first-child {
+  margin-top: 0;
+}
+
+.doc-tiptap-host .ProseMirror strong {
+  font-weight: 650;
+  color: var(--color-ink);
+}
+
+.doc-tiptap-host .ProseMirror h1 {
+  margin: 1.6em 0 0.85em;
+  padding-bottom: 0.45em;
+  border-bottom: 1px solid var(--line-soft);
+  font-family: var(--font-serif);
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.32;
+  letter-spacing: 0.01em;
+  color: var(--color-ink);
+  scroll-margin-top: 20px;
+}
+
+.doc-tiptap-host .ProseMirror h2 {
+  margin: 1.75em 0 0.65em;
+  font-family: var(--font-serif);
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.005em;
+  color: var(--color-ink);
+  scroll-margin-top: 20px;
+}
+
+.doc-tiptap-host .ProseMirror h3 {
+  margin: 1.45em 0 0.5em;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.5;
+  letter-spacing: 0.01em;
+  color: var(--color-indigo);
+  scroll-margin-top: 20px;
+}
+
+.doc-tiptap-host .ProseMirror h4 {
+  margin: 1.1em 0 0.4em;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--color-ink-plum);
+}
+
+.doc-tiptap-host .ProseMirror p {
+  margin: 0 0 1em;
+}
+
+.doc-tiptap-host .ProseMirror ul,
+.doc-tiptap-host .ProseMirror ol {
+  margin: 0 0 1.1em;
+  padding-left: 1.5em;
+}
+
+.doc-tiptap-host .ProseMirror li {
+  margin: 0.3em 0;
+}
+
+.doc-tiptap-host .ProseMirror li::marker {
+  color: var(--color-indigo);
+  font-weight: 600;
+}
+
+.doc-tiptap-host .ProseMirror li > p {
+  margin: 0;
+}
+
+/* Editorial pull-quote: hairline indigo rule, lavender wash and a faint serif quote mark */
+.doc-tiptap-host .ProseMirror blockquote {
+  position: relative;
+  margin: 1.4em 0;
+  padding: 14px 20px 14px 44px;
+  border-left: 2px solid var(--color-indigo);
+  border-radius: 0 12px 12px 0;
+  background: linear-gradient(90deg, rgba(238, 235, 247, 0.78) 0%, rgba(246, 245, 249, 0.55) 55%, rgba(250, 249, 252, 0) 100%);
+  color: var(--color-ink-plum);
+}
+
+.doc-tiptap-host .ProseMirror blockquote::before {
+  content: "\201C";
+  position: absolute;
+  left: 14px;
+  top: 6px;
+  font-family: var(--font-serif);
+  font-size: 34px;
+  line-height: 1;
+  color: rgba(91, 77, 150, 0.34);
+  pointer-events: none;
+}
+
+.doc-tiptap-host .ProseMirror blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.doc-tiptap-host .ProseMirror code {
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+}
+
+.doc-tiptap-host .ProseMirror pre {
+  margin: 1.1em 0;
+  padding: 14px 18px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--color-surface);
+  overflow-x: auto;
+}
+
+.doc-tiptap-host .ProseMirror pre code {
+  padding: 0;
+  background: transparent;
+  color: var(--color-ink-plum);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.doc-tiptap-host .ProseMirror hr {
+  margin: 1.6em 0;
+  border: 0;
+  border-top: 1px solid var(--line-mid);
+}
+
+/* Horizontal-safe editorial tables (5-column Chinese SLA matrices stay on clean lines) */
+.doc-tiptap-host .ProseMirror .tableWrapper {
+  margin: 1.4em 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.doc-tiptap-host .ProseMirror table {
+  width: 100%;
+  margin: 1.4em 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid rgba(43, 37, 66, 0.12);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #FFFFFF;
+  font-size: 13.5px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+
+.doc-tiptap-host .ProseMirror .tableWrapper table {
+  margin: 0;
+}
+
+.doc-tiptap-host .ProseMirror th,
+.doc-tiptap-host .ProseMirror td {
+  padding: 9px 12px;
+  border: 0;
+  border-right: 1px solid rgba(43, 37, 66, 0.065);
+  border-bottom: 1px solid rgba(43, 37, 66, 0.08);
+  text-align: left;
+  vertical-align: top;
+  word-break: normal;
+  overflow-wrap: break-word;
+  transition: background-color 0.16s ease;
+}
+
+.doc-tiptap-host .ProseMirror tr > :last-child {
+  border-right: 0;
+}
+
+.doc-tiptap-host .ProseMirror tr:last-child > td {
+  border-bottom: 0;
+}
+
+.doc-tiptap-host .ProseMirror th {
+  padding-top: 10px;
+  padding-bottom: 10px;
+  background: #F3EFFA;
+  border-bottom-color: rgba(91, 77, 150, 0.16);
+  color: var(--color-ink);
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.doc-tiptap-host .ProseMirror tr:nth-child(even) > td {
+  background: rgba(250, 249, 252, 0.7);
+}
+
+.doc-tiptap-host .ProseMirror tr:hover > td {
+  background: rgba(238, 235, 247, 0.45);
+}
+
+.doc-tiptap-host .ProseMirror th p,
+.doc-tiptap-host .ProseMirror td p {
+  margin: 0;
+}
+

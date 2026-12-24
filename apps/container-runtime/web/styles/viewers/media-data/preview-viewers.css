@@ -1,0 +1,171 @@
+/* ---- 8. Canvas Focus, Paper Width, Rich Diff & Image/Data Viewers ---- */
+.canvas-viewer-activity-strip {
+  display: none !important;
+}
+
+@media (min-width: 1024px) {
+  .doc-paper-sheet {
+    max-width: 720px;
+    padding: 36px 44px 56px;
+  }
+
+  .doc-canvas-layout.has-toc-open .doc-paper-sheet {
+    max-width: 720px;
+    padding: 32px 32px 52px;
+  }
+}
+
+.doc-diff-body strong {
+  font-weight: 650;
+  color: var(--color-ink);
+}
+
+.doc-diff-body code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+}
+
+.diff-line.is-heading.heading-lv-1 .diff-text { font-size: 16px; }
+.diff-line.is-heading.heading-lv-2 .diff-text { font-size: 15px; }
+
+/* Image Preview Viewer */
+.doc-paper-viewport.is-image-viewport {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.image-preview-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: 100%;
+}
+
+.image-preview-frame {
+  border-radius: 12px;
+  border: 1px solid var(--line-soft);
+  background: #FFFFFF;
+  padding: 10px;
+  box-shadow: var(--shadow-plate);
+  overflow: auto;
+  max-width: 100%;
+}
+
+.image-preview-frame.is-contain .image-preview-img {
+  max-width: 100%;
+  max-height: calc(100vh - 220px);
+  object-fit: contain;
+}
+
+.image-preview-frame.is-actual .image-preview-img {
+  max-width: none;
+  max-height: none;
+}
+
+.image-preview-caption {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--color-ink-muted);
+}
+
+/* CSV & JSON Data Preview Viewer */
+.doc-paper-sheet.is-data-sheet {
+  max-width: 860px;
+  padding: 28px 32px 44px;
+}
+
+.data-json-pre {
+  margin: 14px 0 0;
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px solid var(--line-soft);
+  background: var(--color-surface);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-x: auto;
+  white-space: pre;
+  color: var(--color-ink-plum);
+}
+
+.data-csv-table-wrap {
+  margin-top: 14px;
+  overflow-x: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: #FFFFFF;
+}
+
+.data-csv-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.data-csv-table th,
+.data-csv-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  border-right: 1px solid var(--line-soft);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.data-csv-table th {
+  background: #F3EFFA;
+  font-weight: 650;
+  color: var(--color-ink);
+}
+
+/* ---- 9. Annotation Quote & Contrast Polish + Drawer Stage Collapse ---- */
+.annotation-tl-quote {
+  font-style: normal;
+}
+
+.annotation-timeline-card.status-resolved {
+  opacity: 0.96;
+}
+
+.annotation-timeline-card.status-resolved .annotation-tl-quote {
+  color: var(--color-ink-plum);
+}
+
+.space-drawer-upload-mini {
+  min-height: 32px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.drawer-stage-details {
+  margin-top: 14px;
+  padding-top: 12px;
+}
+
+.drawer-stage-summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 36px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink-plum);
+}
+
+.drawer-stage-summary::-webkit-details-marker {
+  display: none;
+}
+
+.drawer-stage-details[open] .drawer-studio-card {
+  margin-top: 10px;
+}
+
