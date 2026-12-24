@@ -69,13 +69,13 @@ if ($Teardown) {
   $tearScript = @"
 set -euo pipefail
 PR_DIR="$RemoteBaseDir/$prSlug"
-if [ -f "\$PR_DIR/server.pid" ]; then
-  PID=\$(cat "\$PR_DIR/server.pid" || true)
-  [ -n "\$PID" ] && kill "\$PID" 2>/dev/null || true
+if [ -f "`$PR_DIR/server.pid" ]; then
+  PID=`$(cat "`$PR_DIR/server.pid" || true)
+  [ -n "`$PID" ] && kill "`$PID" 2>/dev/null || true
 fi
 docker rm -f "${prSlug}-web" "${prSlug}-pg" 2>/dev/null || true
 docker network rm "${prSlug}-net" 2>/dev/null || true
-rm -rf "\$PR_DIR"
+rm -rf "`$PR_DIR"
 echo "[preview] Cleaned up $prSlug cleanly (zero impact on other containers/PRs)."
 "@
   Invoke-RemoteWsl -BashScript $tearScript
@@ -211,7 +211,7 @@ EOF
   PGLITE_DATA_DIR="$PR_DIR/pgdata" \
   CONTAINER_RECIPE="__RECIPE__" \
   BRIDGE_TOKEN="$BRIDGE_TOKEN" \
-  nohup node "$WORK/.preview-start.mjs" > "$PR_DIR/server.log" 2>&1 &
+  setsid nohup node "$WORK/.preview-start.mjs" > "$PR_DIR/server.log" 2>&1 &
   echo $! > "$PR_DIR/server.pid"
 fi
 
@@ -246,7 +246,7 @@ if ($RunAudit) {
   Write-Host "[preview] Running Playwright interactive-audit against http://127.0.0.1:$port ..." -ForegroundColor Cyan
   $auditScript = @"
 set -euo pipefail
-export PLAYWRIGHT_BROWSERS_PATH="\$HOME/agentteam-build/pw-browsers"
+export PLAYWRIGHT_BROWSERS_PATH="`$HOME/agentteam-build/pw-browsers"
 cd "$RemoteBaseDir/$prSlug/work"
 node apps/container-runtime/scripts/interactive-audit.mjs --url "http://127.0.0.1:$port" --screenshot-dir "$RemoteBaseDir/$prSlug/shots"
 "@
