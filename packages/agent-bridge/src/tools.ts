@@ -1,8 +1,9 @@
-// The 17 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
+// The 22 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
 // (Antigravity, Claude Code, Codex, Cursor, OpenClaw).
-// Strictly generic Product 1 primitives — works with ANY Business Container consumer app.
+// Strictly generic Product 1 primitives — Cloud-First direct space access + works with ANY Business Container consumer app.
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { z } from 'zod'
 import {
@@ -10,6 +11,7 @@ import {
   AgentChallengeEventBodySchema,
   AgentHandoffEventBodySchema,
   ArtifactAnchorSchema,
+  BridgeSpacePatchEditSchema,
   CanvasActivityEventBodySchema,
   CardContributorSchema,
   DeliverableMatrixSchema,
@@ -25,7 +27,7 @@ import {
   estimateContainerPricing,
   validateContainerManifest,
 } from '@agentrouter-top/container-protocol'
-import type { AgentBridgeClient } from './client.ts'
+import { BridgeHttpError, type AgentBridgeClient } from './client.ts'
 import type { HeartbeatManager } from './heartbeat.ts'
 import { resolveSafeSandboxPath, sanitizeSegment } from './path-safety.ts'
 import {
@@ -88,7 +90,7 @@ function inferMimeType(filename: string): string {
   }
 }
 
-export const BRIDGE_MCP_TOOL_COUNT = 17
+export const BRIDGE_MCP_TOOL_COUNT = 22
 
 export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[] {
   const rawStrict = process.env.AR_WATCH_STRICT_ISOLATION?.trim().toLowerCase()
@@ -197,6 +199,355 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
       }),
       async (args) => {
         return ctx.client.getProjectSpaces(args.projectId)
+      },
+    ),
+
+    defineTool(
+      'container_space_list',
+      'Cloud-First Space listing: list project files (inputs/, working/, deliverables/) and mounted shared files (shared_customer, shared_studio) directly from cloud storage with IDs, folders, versions, sizes, MIME types, and SHA-256 checksums — zero local disk sync required.',
+      z.object({
+        projectId: z.string().min(1),
+        scope: z.enum(['all', 'project', 'shared_customer', 'shared_studio']).default('all'),
+        area: z.enum(['inputs', 'working', 'deliverables']).optional(),
+        folder: z.string().max(256).optional(),
+      }),
+      async (args) => {
+        let projectFiles: Array<{
+          fileId: string
+          scope: 'project'
+          area: string
+          folder: string
+          path: string
+          filename: string
+          mimeType: string
+          bytes: number
+          sha256: string
+          version: string | null
+          uploadedBy: string
+          updatedAt: string
+        }> = []
+        let sharedCustomer: Array<{
+          fileId: string
+          scope: 'shared_customer'
+          folder: string
+          path: string
+          filename: string
+          mimeType: string
+          bytes: number
+          sha256: string
+          description: string | null
+          updatedAt: string
+        }> = []
+        let sharedStudio: Array<{
+          fileId: string
+          scope: 'shared_studio'
+          folder: string
+          path: string
+          filename: string
+          mimeType: string
+          bytes: number
+          sha256: string
+          description: string | null
+          updatedAt: string
+        }> = []
+
+        const folderOf = (p: string): string => {
+          const clean = p.replace(/\\/g, '/')
+          const idx = clean.lastIndexOf('/')
+          return idx > 0 ? clean.slice(0, idx) : ''
+        }
+
+        try {
+          const spaces = await ctx.client.getProjectSpaces(args.projectId)
+          projectFiles = spaces.projectFiles.map((f) => ({
+            fileId: f.id,
+            scope: 'project' as const,
+            area: f.area,
+            folder: folderOf(f.path),
+            path: f.path,
+            filename: f.filename,
+            mimeType: f.mimeType,
+            bytes: f.bytes,
+            sha256: f.sha256,
+            version: f.version ?? null,
+            uploadedBy: f.uploadedBy,
+            updatedAt: f.createdAt,
+          }))
+          sharedCustomer = spaces.sharedCustomer.map((f) => ({
+            fileId: f.id,
+            scope: 'shared_customer' as const,
+            folder: folderOf(f.path),
+            path: f.path,
+            filename: f.filename,
+            mimeType: f.mimeType,
+            bytes: f.sizeBytes,
+            sha256: f.sha256,
+            description: f.description ?? null,
+            updatedAt: f.updatedAt,
+          }))
+          sharedStudio = spaces.sharedStudio.map((f) => ({
+            fileId: f.id,
+            scope: 'shared_studio' as const,
+            folder: folderOf(f.path),
+            path: f.path,
+            filename: f.filename,
+            mimeType: f.mimeType,
+            bytes: f.sizeBytes,
+            sha256: f.sha256,
+            description: f.description ?? null,
+            updatedAt: f.updatedAt,
+          }))
+        } catch (err) {
+          if (!(err instanceof BridgeHttpError && err.status === 404)) throw err
+          const sb = await ctx.client.getSandbox(args.projectId)
+          projectFiles = sb.files.map((f) => ({
+            fileId: f.id,
+            scope: 'project' as const,
+            area: f.area,
+            folder: folderOf(f.path),
+            path: f.path,
+            filename: f.filename,
+            mimeType: f.mimeType,
+            bytes: f.bytes,
+            sha256: f.sha256,
+            version: f.version ?? null,
+            uploadedBy: f.uploadedBy,
+            updatedAt: f.createdAt,
+          }))
+        }
+
+        const folderFilter = args.folder?.trim().replace(/^\/+|\/+$/g, '').toLowerCase() || null
+        const matchesFolder = (p: string) =>
+          !folderFilter || p.replace(/\\/g, '/').toLowerCase().startsWith(folderFilter)
+
+        const filteredProject =
+          args.scope === 'all' || args.scope === 'project'
+            ? projectFiles.filter(
+                (f) => (!args.area || f.area === args.area) && matchesFolder(f.path),
+              )
+            : []
+        const filteredSharedCustomer =
+          args.scope === 'all' || args.scope === 'shared_customer'
+            ? sharedCustomer.filter((f) => matchesFolder(f.path))
+            : []
+        const filteredSharedStudio =
+          args.scope === 'all' || args.scope === 'shared_studio'
+            ? sharedStudio.filter((f) => matchesFolder(f.path))
+            : []
+
+        return {
+          projectId: args.projectId,
+          projectFiles: filteredProject,
+          sharedCustomer: filteredSharedCustomer,
+          sharedStudio: filteredSharedStudio,
+          totalCount:
+            filteredProject.length + filteredSharedCustomer.length + filteredSharedStudio.length,
+        }
+      },
+    ),
+
+    defineTool(
+      'container_space_read',
+      'Read a text, Markdown, JSON, or CSV file directly from Cloud Space by fileId with optional 1-indexed line range (startLine/endLine) — zero local directory sync needed.',
+      z.object({
+        projectId: z.string().min(1),
+        fileId: z.string().min(1),
+        startLine: z.number().int().min(1).optional(),
+        endLine: z.number().int().min(1).optional(),
+      }),
+      async (args) => {
+        try {
+          return await ctx.client.readSpaceFileText(args.projectId, args.fileId, {
+            startLine: args.startLine,
+            endLine: args.endLine,
+          })
+        } catch (err) {
+          // Graceful fallback for legacy servers that don't expose GET /space/files/:fileId/text yet
+          if (!(err instanceof BridgeHttpError && err.status === 404)) throw err
+          let bytes: Uint8Array
+          let sha256: string
+          let contentType: string
+          let scope: 'project' | 'shared_customer' | 'shared_studio' = 'project'
+          try {
+            const dl = await ctx.client.downloadFile(args.projectId, args.fileId)
+            bytes = dl.bytes
+            sha256 = dl.sha256
+            contentType = dl.contentType
+          } catch {
+            const dl = await ctx.client.downloadSpaceFile(args.fileId)
+            bytes = dl.bytes
+            sha256 = dl.sha256
+            contentType = dl.contentType
+            scope = 'shared_customer'
+          }
+          const fullText = Buffer.from(bytes).toString('utf8')
+          const allLines = fullText.length === 0 ? [] : fullText.split(/\r?\n/)
+          const startLine = Math.max(1, args.startLine ?? 1)
+          const endLine =
+            allLines.length === 0
+              ? 0
+              : Math.min(allLines.length, args.endLine ?? startLine + 799, startLine + 799)
+          const slice =
+            allLines.length === 0 || startLine > allLines.length
+              ? []
+              : allLines.slice(startLine - 1, endLine)
+          return {
+            fileId: args.fileId,
+            scope,
+            area: null,
+            path: args.fileId,
+            filename: args.fileId,
+            mimeType: contentType,
+            bytes: bytes.byteLength,
+            sha256,
+            version: null,
+            totalLines: allLines.length,
+            startLine,
+            endLine,
+            truncated: endLine < allLines.length,
+            content: slice.join('\n'),
+          }
+        }
+      },
+    ),
+
+    defineTool(
+      'container_space_write',
+      'Create or overwrite a working or deliverable text/Markdown/JSON/CSV file directly in Cloud Space with optional optimistic SHA-256 concurrency safety (expectedSha256), automatically emitting a live file_updated SSE event to the customer workspace.',
+      z.object({
+        projectId: z.string().min(1),
+        area: z.enum(['working', 'deliverables']).default('working'),
+        path: SafeRelativePathSchema,
+        filename: z.string().trim().min(1).max(260).optional(),
+        content: z.string().max(5_000_000),
+        mimeType: z.string().trim().min(1).max(160).optional(),
+        version: z.string().trim().min(1).max(64).optional(),
+        expectedSha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+        summary: z.string().trim().max(1000).optional(),
+        agentRole: z.string().trim().min(1).max(64).optional(),
+        agentLabel: z.string().trim().min(1).max(120).optional(),
+        waveId: z.string().trim().min(1).max(128).optional(),
+        emitFileUpdatedEvent: z.boolean().default(true),
+      }),
+      async (args) => {
+        return ctx.client.writeSpaceFileText(args.projectId, {
+          area: args.area,
+          path: args.path,
+          filename: args.filename,
+          content: args.content,
+          mimeType: args.mimeType,
+          version: args.version,
+          expectedSha256: args.expectedSha256,
+          summary: args.summary,
+          agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
+          agentLabel: args.agentLabel,
+          waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
+          emitFileUpdatedEvent: args.emitFileUpdatedEvent,
+        })
+      },
+    ),
+
+    defineTool(
+      'container_space_patch',
+      'Apply targeted exact text replacements (edits: [{target, replacement}]) to a Cloud Space file by fileId with optimistic SHA-256 safety (expectedSha256), automatically copy-on-write forking immutable files into working/ and emitting a live file_updated SSE event.',
+      z.object({
+        projectId: z.string().min(1),
+        fileId: z.string().min(1),
+        edits: z.array(BridgeSpacePatchEditSchema).min(1).max(50),
+        expectedSha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+        createWorkingCopy: z.boolean().default(true),
+        targetPath: SafeRelativePathSchema.optional(),
+        version: z.string().trim().min(1).max(64).optional(),
+        summary: z.string().trim().max(1000).optional(),
+        agentRole: z.string().trim().min(1).max(64).optional(),
+        agentLabel: z.string().trim().min(1).max(120).optional(),
+        waveId: z.string().trim().min(1).max(128).optional(),
+        emitFileUpdatedEvent: z.boolean().default(true),
+      }),
+      async (args) => {
+        return ctx.client.patchSpaceFileText(args.projectId, args.fileId, {
+          edits: args.edits,
+          expectedSha256: args.expectedSha256,
+          createWorkingCopy: args.createWorkingCopy,
+          targetPath: args.targetPath,
+          version: args.version,
+          summary: args.summary,
+          agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
+          agentLabel: args.agentLabel,
+          waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
+          emitFileUpdatedEvent: args.emitFileUpdatedEvent,
+        })
+      },
+    ),
+
+    defineTool(
+      'container_space_fetch_local',
+      'Escape hatch ONLY for large binary files (scanned PDF, DOCX, XLSX, images, audio/video): downloads a single file on demand into a disposable per-turn temp folder (automatically purged at turn end). Prefer container_space_read for text/Markdown/JSON/CSV.',
+      z.object({
+        projectId: z.string().min(1),
+        fileId: z.string().min(1),
+        scope: z.enum(['project', 'shared_customer', 'shared_studio']).default('project'),
+        filename: z.string().trim().min(1).max(260).optional(),
+      }),
+      async (args) => {
+        const turnTempBase =
+          process.env.AR_TURN_TEMP_DIR?.trim() ||
+          path.join(os.tmpdir(), 'ar-turn-fetch', sanitizeSegment(args.projectId))
+        await mkdir(turnTempBase, { recursive: true })
+
+        let bytes: Uint8Array
+        let sha256: string
+        let contentType: string
+        let resolvedFilename = args.filename
+
+        if (args.scope === 'project') {
+          if (!resolvedFilename) {
+            try {
+              const spaces = await ctx.client.getProjectSpaces(args.projectId)
+              const found = spaces.projectFiles.find((f) => f.id === args.fileId)
+              if (found) resolvedFilename = found.filename
+            } catch {
+              // ignore lookup failure
+            }
+          }
+          const dl = await ctx.client.downloadFile(args.projectId, args.fileId)
+          bytes = dl.bytes
+          sha256 = dl.sha256
+          contentType = dl.contentType
+        } else {
+          if (!resolvedFilename) {
+            try {
+              const spaces = await ctx.client.getProjectSpaces(args.projectId)
+              const pool =
+                args.scope === 'shared_studio' ? spaces.sharedStudio : spaces.sharedCustomer
+              const found = pool.find((f) => f.id === args.fileId)
+              if (found) resolvedFilename = found.filename
+            } catch {
+              // ignore lookup failure
+            }
+          }
+          const dl = await ctx.client.downloadSpaceFile(args.fileId)
+          bytes = dl.bytes
+          sha256 = dl.sha256
+          contentType = dl.contentType
+        }
+
+        const safeName = sanitizeSegment(resolvedFilename || `${args.fileId}.bin`)
+        const uniqueDir = path.join(turnTempBase, sanitizeSegment(args.fileId))
+        await mkdir(uniqueDir, { recursive: true })
+        const localPath = path.join(uniqueDir, safeName)
+        await writeFile(localPath, bytes)
+
+        return {
+          fileId: args.fileId,
+          scope: args.scope,
+          filename: safeName,
+          mimeType: contentType,
+          bytes: bytes.byteLength,
+          sha256,
+          localPath,
+          disposableDir: turnTempBase,
+        }
       },
     ),
 
@@ -339,7 +690,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
     defineTool(
       'container_publish_deliverables',
-      'Upload local versioned deliverable files to the project sandbox and atomically publish a deliverable_bundle card (with optional verification matrix and atomic credit hold settlement).',
+      'Publish versioned deliverables as an atomic deliverable_bundle card (with optional verification matrix and atomic credit hold settlement). Accepts either existing Cloud Space fileId(s) written via container_space_write OR localPath(s) to upload.',
       z.object({
         projectId: z.string().min(1),
         version: z.string().min(1),
@@ -347,13 +698,18 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         summary: z.string().min(1),
         files: z
           .array(
-            z.object({
-              localPath: z.string().min(1),
-              filename: z.string().min(1).optional(),
-              mimeType: z.string().min(1).optional(),
-              role: z.string().optional(),
-              description: z.string().optional(),
-            }),
+            z
+              .object({
+                fileId: z.string().min(1).optional(),
+                localPath: z.string().min(1).optional(),
+                filename: z.string().min(1).optional(),
+                mimeType: z.string().min(1).optional(),
+                role: z.string().optional(),
+                description: z.string().optional(),
+              })
+              .refine((f) => Boolean(f.fileId || f.localPath), {
+                message: 'Each deliverable file requires either fileId (Cloud Space) or localPath',
+              }),
           )
           .min(1),
         matrix: DeliverableMatrixSchema.optional(),
@@ -373,7 +729,15 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         const safeVersion = sanitizeSegment(args.version)
 
         for (const item of args.files) {
-          const resolvedLocal = path.resolve(item.localPath)
+          if (item.fileId) {
+            uploadedRefs.push({
+              fileId: item.fileId,
+              role: item.role,
+              description: item.description,
+            })
+            continue
+          }
+          const resolvedLocal = path.resolve(item.localPath!)
           const data = await readFile(resolvedLocal)
           const filename = sanitizeSegment(item.filename ?? path.basename(resolvedLocal))
           const remotePath = `${safeVersion}/${filename}`

@@ -146,7 +146,7 @@ describe('agent-bridge Dual-Layer Spaces Sync, Pruning & Prompt Space Map', () =
     expect(frontdeskPrompt).toContain('Workspace Space Map')
     expect(frontdeskPrompt).toContain('shared/studio/templates/写作规范.md')
     expect(frontdeskPrompt).toContain('shared/customer/company/企业资质.md')
-    expect(frontdeskPrompt).toContain('避免让客户重复上传')
+    expect(frontdeskPrompt).toContain('客户跨项目共享空间')
 
     const workerPrompt = buildWorkerPrompt({
       container: BID_DELIVERY_RECIPE_V1,

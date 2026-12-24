@@ -91,6 +91,26 @@ export interface ApprovalCallbackConfig {
   pollIntervalMs: number
 }
 
+export type AiAccessGateMode = 'open' | 'authenticated' | 'allowlist_or_invite'
+
+export interface AiInviteCodeSeed {
+  code: string
+  maxUses: number
+}
+
+export interface AiAccessGateConfig {
+  mode: AiAccessGateMode
+  allowlistAccounts: string[]
+  inviteCodes: AiInviteCodeSeed[]
+  rateLimitTurnsPerMinute: number
+  rateLimitIpTurnsPerMinute: number
+  concurrentTurnLockEnabled: boolean
+  inFlightTurnTtlSeconds: number
+  dailyAccountTokenCap: number
+  dailyProjectTurnCap: number
+  globalDailyTokenCap: number
+}
+
 export interface RuntimeConfig {
   port: number
   host: string
@@ -120,11 +140,13 @@ export interface RuntimeConfig {
   containerAppId: string
   executionMode: ExecutionMode
   telemetryFlushIntervalMs: number
+  businessSyncIntervalMs: number
   agentProfile: BridgeAgentProfileResponse
   signalIntake: SignalIntakeConfig
   approvalCallback: ApprovalCallbackConfig
   operatorSubjects: string[]
   delegationLevelOverride: DelegationLevel | null
+  aiAccessGate: AiAccessGateConfig
 }
 
 function getBuiltInRecipeMap(): Map<string, ContainerDefinition> {
@@ -726,6 +748,84 @@ export function loadRuntimeConfig(
     ? DelegationLevelSchema.parse(rawDelegationOverride)
     : null
 
+  let businessSyncIntervalMs = 60_000
+  const rawBusinessSyncInterval = env.BUSINESS_SYNC_INTERVAL_MS?.trim()
+  if (rawBusinessSyncInterval !== undefined && rawBusinessSyncInterval.length > 0) {
+    const parsedSync = Number(rawBusinessSyncInterval)
+    if (!Number.isInteger(parsedSync) || parsedSync < 0) {
+      throw new Error(
+        `Invalid BUSINESS_SYNC_INTERVAL_MS "${rawBusinessSyncInterval}": expected a non-negative integer`,
+      )
+    }
+    businessSyncIntervalMs = parsedSync
+  }
+
+  const rawGateMode = (env.AI_ACCESS_GATE_MODE?.trim() || 'open') as string
+  if (
+    rawGateMode !== 'open' &&
+    rawGateMode !== 'authenticated' &&
+    rawGateMode !== 'allowlist_or_invite'
+  ) {
+    throw new Error(
+      `Invalid AI_ACCESS_GATE_MODE "${rawGateMode}": expected "open", "authenticated", or "allowlist_or_invite"`,
+    )
+  }
+  const aiGateMode: AiAccessGateMode = rawGateMode
+
+  const allowlistAccounts = (env.AI_ALLOWLIST_ACCOUNTS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+  const inviteCodes: AiInviteCodeSeed[] = []
+  const rawInviteCodes = (env.AI_INVITE_CODES ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  for (const token of rawInviteCodes) {
+    const sepIdx = token.lastIndexOf(':')
+    let code = token
+    let maxUses = 100
+    if (sepIdx > 0) {
+      const maybeCount = Number(token.slice(sepIdx + 1))
+      if (Number.isInteger(maybeCount) && maybeCount > 0) {
+        code = token.slice(0, sepIdx).trim()
+        maxUses = maybeCount
+      }
+    }
+    if (code) {
+      inviteCodes.push({ code, maxUses })
+    }
+  }
+
+  const parseNonNegCap = (key: string, fallback: number): number => {
+    const v = parseOptionalEnvInt(env, key)
+    if (v === undefined) return fallback
+    if (v < 0) {
+      throw new Error(`Invalid ${key}="${v}" (must be >= 0)`)
+    }
+    return v
+  }
+
+  const concurrentLockEnv = parseOptionalEnvBoolean(env, 'CONCURRENT_TURN_LOCK_ENABLED')
+  const inFlightTurnTtlSeconds = Math.max(
+    10,
+    parseNonNegCap('INFLIGHT_TURN_LOCK_TTL_SECONDS', 180),
+  )
+
+  const aiAccessGate: AiAccessGateConfig = {
+    mode: aiGateMode,
+    allowlistAccounts,
+    inviteCodes,
+    rateLimitTurnsPerMinute: parseNonNegCap('RATE_LIMIT_TURNS_PER_MINUTE', 12),
+    rateLimitIpTurnsPerMinute: parseNonNegCap('RATE_LIMIT_IP_TURNS_PER_MINUTE', 30),
+    concurrentTurnLockEnabled: concurrentLockEnv ?? aiGateMode !== 'open',
+    inFlightTurnTtlSeconds,
+    dailyAccountTokenCap: parseNonNegCap('DAILY_ACCOUNT_TOKEN_CAP', 0),
+    dailyProjectTurnCap: parseNonNegCap('DAILY_PROJECT_TURN_CAP', 0),
+    globalDailyTokenCap: parseNonNegCap('GLOBAL_DAILY_TOKEN_CAP', 0),
+  }
+
   return {
     port,
     host,
@@ -755,10 +855,12 @@ export function loadRuntimeConfig(
     containerAppId,
     executionMode,
     telemetryFlushIntervalMs,
+    businessSyncIntervalMs,
     agentProfile,
     signalIntake,
     approvalCallback,
     operatorSubjects,
     delegationLevelOverride,
+    aiAccessGate,
   }
 }

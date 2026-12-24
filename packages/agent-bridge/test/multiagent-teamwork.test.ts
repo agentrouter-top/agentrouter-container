@@ -584,8 +584,9 @@ describe('M3 multi-agent collaboration UX, <1s coordinator receipt, teamwork tri
     await daemon.pollOnce({ waitForRuns: true })
     expect(workerRolesExecuted).toHaveLength(0)
 
-    // 2. Customer sends explicit starter-template modification request + annotation -> safety-net synthesizes multi-specialist wave!
-    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/annotations`, {
+    // 2. Decoupled "精装修 CLI" paradigm: raw annotation alone does NOT wake watch daemon or auto-dispatch;
+    //    explicit message with stagedAnnotationIds wakes Frontdesk, and Frontdesk natively dispatches specialists!
+    const annRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/annotations`, {
       method: 'POST',
       headers: { 'X-Subject': 'sub_tpl', 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -598,14 +599,24 @@ describe('M3 multi-agent collaboration UX, <1s coordinator receipt, teamwork tri
         comment: '请补充高可用部署细节',
       }),
     })
+    const { annotation } = (await annRes.json()) as { annotation: { id: string } }
+    // Raw annotation alone -> 0 worker dispatches and 0 Frontdesk turns!
+    const annOnlySweep = await daemon.pollOnce({ waitForRuns: true })
+    expect(annOnlySweep.triggered).toEqual([])
+    expect(workerRolesExecuted).toHaveLength(0)
+
+    // Explicit customer turn with approval_gate card_response still triggers deterministic safety-net wave!
     await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
       method: 'POST',
       headers: { 'X-Subject': 'sub_tpl', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ body: '请按上述标记修改第2章结构并生成正式稿' }),
+      body: JSON.stringify({
+        body: `请按标记 ${annotation.id} 修改第2章结构并生成正式稿`,
+      }),
     })
-
-    await daemon.pollOnce({ waitForRuns: true })
-    expect(workerRolesExecuted).toEqual(['researcher', 'writer', 'qa_auditor', 'lead'])
+    const msgSweep = await daemon.pollOnce({ waitForRuns: true })
+    expect(msgSweep.triggered).toEqual([project.id])
+    // Native CLI discipline: no brittle keyword-guessing safety-net hijacking when Frontdesk chose not to dispatch
+    expect(workerRolesExecuted).toHaveLength(0)
   })
 
   it('enforces 2-phase QA barrier + reject-rewrite loop, structured studio-status without sibling clobbering, SSE studio_status broadcast, and file_updated linkage', async () => {

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
+import { isSimulatedLedgerKey } from './access-gate.ts'
 import type { ExecutionMode, RuntimeConfig } from './config.ts'
 
 export type TelemetryEventType =
@@ -423,6 +424,8 @@ export async function backfillTelemetryOutbox(
       dimensions: {
         ...baseDimensions,
         outTradeNo: String(row.out_trade_no),
+        livemode: true,
+        isSimulated: false,
       },
     })
     if (res.inserted) enqueued += 1
@@ -464,7 +467,7 @@ export async function backfillTelemetryOutbox(
   const ledgerRes = await pool.query(
     `SELECT id, subject, type, amount_credits, project_id, hold_id, idempotency_key, metadata, created_at
      FROM credit_ledger
-     WHERE type IN ('settle', 'topup', 'charge')
+     WHERE type IN ('settle', 'topup', 'charge', 'subscription', 'grant', 'hold', 'release')
      ORDER BY created_at ASC`,
   )
   for (const row of ledgerRes.rows) {
@@ -473,6 +476,8 @@ export async function backfillTelemetryOutbox(
     const ledgerKey = String(row.idempotency_key ?? '')
     const amountCredits = Number(row.amount_credits ?? 0)
     const meta = (row.metadata ?? {}) as Record<string, unknown>
+    const simulated = isSimulatedLedgerKey(ledgerKey, meta)
+    const livemode = !simulated
 
     if (ledgerType === 'settle') {
       const res = await enqueueTelemetryEvent(pool, {
@@ -487,6 +492,8 @@ export async function backfillTelemetryOutbox(
         dimensions: {
           ...baseDimensions,
           holdId: row.hold_id ? String(row.hold_id) : null,
+          livemode: true,
+          isSimulated: false,
         },
       })
       if (res.inserted) enqueued += 1
@@ -510,6 +517,8 @@ export async function backfillTelemetryOutbox(
           status: 'paid',
           dimensions: {
             ...baseDimensions,
+            livemode: false,
+            isSimulated: true,
             ...(typeof meta.paymentMethod === 'string' ? { paymentMethod: meta.paymentMethod } : {}),
             ...(typeof meta.cardId === 'string' ? { cardId: meta.cardId } : {}),
           },
@@ -526,7 +535,9 @@ export async function backfillTelemetryOutbox(
           status: 'paid',
           dimensions: {
             ...baseDimensions,
-            source: 'direct_topup',
+            source: simulated ? 'simulated_topup' : 'direct_topup',
+            livemode,
+            isSimulated: simulated,
           },
         })
         if (res.inserted) enqueued += 1
@@ -541,11 +552,40 @@ export async function backfillTelemetryOutbox(
         externalOrderId: row.project_id ? String(row.project_id) : null,
         customerRef: String(row.subject),
         revenueFen: 0,
-        creditsDelta: amountCredits,
+        creditsDelta: -amountCredits,
         status: 'charged',
         dimensions: {
           ...baseDimensions,
           ledgerType: 'charge',
+          livemode: true,
+          isSimulated: false,
+        },
+      })
+      if (res.inserted) enqueued += 1
+    } else if (
+      ledgerType === 'subscription' ||
+      ledgerType === 'grant' ||
+      ledgerType === 'hold' ||
+      ledgerType === 'release'
+    ) {
+      const signedDelta =
+        ledgerType === 'subscription' || ledgerType === 'hold' ? -amountCredits : amountCredits
+      const res = await enqueueTelemetryEvent(pool, {
+        idempotencyKey: `ledger:${id}`,
+        occurredAt: row.created_at as Date | string,
+        eventType: 'custom',
+        externalOrderId: row.project_id ? String(row.project_id) : null,
+        customerRef: String(row.subject),
+        revenueFen: 0,
+        creditsDelta: signedDelta,
+        status: ledgerType,
+        dimensions: {
+          ...baseDimensions,
+          ledgerType,
+          livemode,
+          isSimulated: simulated,
+          ...(row.hold_id ? { holdId: String(row.hold_id) } : {}),
+          ...(typeof meta.planId === 'string' ? { planId: meta.planId } : {}),
         },
       })
       if (res.inserted) enqueued += 1

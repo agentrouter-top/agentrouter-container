@@ -15,7 +15,9 @@ import {
   estimateContainerPricing,
   type ProjectStatus,
 } from '@agentrouter-top/container-protocol'
+import { AiAccessGateService } from './access-gate.ts'
 import { isAuthorizedOperator, type AuthService, type CustomerIdentity } from './auth.ts'
+import { StoreBusinessSyncReporter } from './business-sync.ts'
 import type { RuntimeConfig } from './config.ts'
 import {
   buildExportDocxFilename,
@@ -61,6 +63,8 @@ const PostCustomerMessageBodySchema = z
     format: z.enum(['plain', 'markdown']).default('plain'),
     lane: EventLaneSchema.optional(),
     quote: MessageQuoteSchema.optional(),
+    stagedAnnotationIds: z.array(z.string().min(1).max(128)).max(100).default([]),
+    stagedFileIds: z.array(z.string().min(1).max(128)).max(100).default([]),
     attachments: z
       .array(
         z.object({
@@ -75,9 +79,26 @@ const PostCustomerMessageBodySchema = z
       .default([]),
     idempotencyKey: z.string().trim().min(1).max(128).optional(),
   })
-  .refine((data) => data.body.trim().length > 0 || data.attachments.length > 0, {
-    message: 'Message body or at least one attachment is required',
+  .refine(
+    (data) =>
+      data.body.trim().length > 0 ||
+      data.attachments.length > 0 ||
+      data.stagedAnnotationIds.length > 0 ||
+      data.stagedFileIds.length > 0,
+    {
+      message: 'Message body, attachment, or staged context is required',
+    },
+  )
+
+const RedeemInviteBodySchema = z.object({
+  code: z.string().trim().min(1).max(64),
+})
+
+const BusinessSyncTriggerBodySchema = z
+  .object({
+    syncMode: z.enum(['incremental', 'snapshot_backfill']).optional(),
   })
+  .default({})
 
 const DevSimulatedCheckoutBodySchema = z.object({
   projectId: z.string().min(1),
@@ -124,8 +145,19 @@ export function createContainerRuntimeServer(options: {
   config: RuntimeConfig
   store: ContainerStore
   auth: AuthService
+  accessGate?: AiAccessGateService
+  businessSyncReporter?: StoreBusinessSyncReporter
 }): ContainerRuntimeServer {
   const { config, store, auth } = options
+  const accessGate =
+    options.accessGate ??
+    new AiAccessGateService(store.pool, config.aiAccessGate, {
+      container: config.container,
+      executionMode: config.executionMode,
+      containerAppId: config.containerAppId,
+    })
+  const businessSyncReporter =
+    options.businessSyncReporter ?? new StoreBusinessSyncReporter(store.pool, config)
   const activeSseCleanups = new Set<() => void>()
   let boundUrl: string | null = null
 
@@ -156,6 +188,11 @@ export function createContainerRuntimeServer(options: {
             error: err instanceof Error ? err.message : String(err),
           })
         }
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/redeem-invite') {
+        await handleRedeemInvite(req, res)
         return
       }
 
@@ -196,9 +233,19 @@ export function createContainerRuntimeServer(options: {
         return
       }
       if (err instanceof HttpError) {
-        sendJson(res, err.status, {
-          error: { code: err.code, message: err.message, details: err.details },
-        })
+        const extraHeaders: Record<string, string> = {}
+        const retryAfter = err.details?.retryAfterSeconds
+        if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) {
+          extraHeaders['Retry-After'] = String(Math.ceil(retryAfter))
+        }
+        sendJson(
+          res,
+          err.status,
+          {
+            error: { code: err.code, message: err.message, details: err.details },
+          },
+          Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
+        )
         return
       }
       if (err instanceof ZodError) {
@@ -325,6 +372,50 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    const spaceTextReadMatch = rest.match(/^\/space\/files\/([^/]+)\/text$/)
+    if (method === 'GET' && spaceTextReadMatch) {
+      const fileId = decodePathParam(spaceTextReadMatch[1]!)
+      const startLineRaw = url.searchParams.get('startLine')
+      const endLineRaw = url.searchParams.get('endLine')
+      const startLine = startLineRaw ? Number(startLineRaw) : undefined
+      const endLine = endLineRaw ? Number(endLineRaw) : undefined
+      const result = await store.readCloudSpaceTextFile(projectId, fileId, {
+        ...(startLine !== undefined && Number.isFinite(startLine) ? { startLine } : {}),
+        ...(endLine !== undefined && Number.isFinite(endLine) ? { endLine } : {}),
+      })
+      sendJson(res, 200, result)
+      return
+    }
+
+    if (method === 'PUT' && rest === '/space/files') {
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
+      const result = await store.writeCloudSpaceTextFile(
+        projectId,
+        agentId,
+        await readJsonBody(req, jsonLimit),
+        config.maxUploadBytes,
+      )
+      sendJson(res, result.created ? 201 : 200, result)
+      return
+    }
+
+    const spaceTextPatchMatch = rest.match(/^\/space\/files\/([^/]+)$/)
+    if (method === 'PATCH' && spaceTextPatchMatch) {
+      const fileId = decodePathParam(spaceTextPatchMatch[1]!)
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
+      const result = await store.patchCloudSpaceTextFile(
+        projectId,
+        fileId,
+        agentId,
+        await readJsonBody(req, jsonLimit),
+        config.maxUploadBytes,
+      )
+      sendJson(res, 200, result)
+      return
+    }
+
     const fileContentMatch =
       rest.match(/^\/sandbox\/files\/([^/]+)\/content$/) ??
       rest.match(/^\/files\/([^/]+)\/(?:content|download)$/)
@@ -397,6 +488,10 @@ export function createContainerRuntimeServer(options: {
     if (method === 'POST' && rest === '/events') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await store.postAgentEvent(projectId, agentId, await readJsonBody(req))
+      const k = result.event.payload.kind
+      if (k === 'text' || k === 'card' || k === 'annotation_resolution') {
+        accessGate.clearTurnInFlight(projectId)
+      }
       sendJson(res, result.deduplicated ? 200 : 201, result)
       return
     }
@@ -404,6 +499,8 @@ export function createContainerRuntimeServer(options: {
     if (method === 'POST' && rest === '/deliverables') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await store.publishDeliverables(projectId, agentId, await readJsonBody(req))
+      accessGate.clearTurnInFlight(projectId)
+      businessSyncReporter.notifyMutation()
       sendJson(res, 201, result)
       return
     }
@@ -424,6 +521,9 @@ export function createContainerRuntimeServer(options: {
 
     if (method === 'POST' && rest === '/studio-status') {
       const result = await store.updateStudioStatus(projectId, await readJsonBody(req))
+      if (result.studioStatus.state === 'idle') {
+        accessGate.clearTurnInFlight(projectId)
+      }
       sendJson(res, 200, result)
       return
     }
@@ -438,6 +538,7 @@ export function createContainerRuntimeServer(options: {
     if (method === 'POST' && rest === '/usage') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await store.reportProjectUsage(projectId, agentId, await readJsonBody(req))
+      businessSyncReporter.notifyMutation()
       sendJson(res, result.deduplicated ? 200 : 201, result)
       return
     }
@@ -485,6 +586,23 @@ export function createContainerRuntimeServer(options: {
       return identity.subject.startsWith('gst_')
     }
     return false
+  }
+
+  async function handleRedeemInvite(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const identity = await auth.requireCustomerIdentity(req)
+    const isGuest = await computeIsGuest(identity)
+    const isOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects)
+    const body = RedeemInviteBodySchema.parse(await readJsonBody(req))
+    const redeemed = await accessGate.redeemInviteCode(identity.subject, body.code)
+    const isExplicitOperator = Boolean(
+      identity && !isGuest && config.operatorSubjects.includes(identity.subject),
+    )
+    const aiAccess = await accessGate.evaluateAccess({
+      subject: identity.subject,
+      isGuest,
+      isOperator: isExplicitOperator,
+    })
+    sendJson(res, 200, { ...redeemed, aiAccess })
   }
 
   // ---- Customer Container Routes -------------------------------------------------------------------------
@@ -555,16 +673,30 @@ export function createContainerRuntimeServer(options: {
       const identity = await auth.resolveCustomerIdentity(req)
       const isGuest = await computeIsGuest(identity)
       const isOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects)
+      const isExplicitOperator = Boolean(
+        identity && !isGuest && config.operatorSubjects.includes(identity.subject),
+      )
+      const aiAccess = await accessGate.evaluateAccess({
+        subject: identity?.subject ?? null,
+        isGuest,
+        isOperator: isExplicitOperator,
+      })
       sendJson(res, 200, {
         authenticated: Boolean(identity),
         subject: identity?.subject ?? null,
         name: identity?.name ?? null,
         isGuest,
         isOperator,
+        aiAccess,
         workspaceAccess: store.getWorkspaceAccess(),
         authMode: auth.authMode,
         oidcLoginUrl: auth.getOidcLoginUrl(),
       })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/auth/redeem-invite') {
+      await handleRedeemInvite(req, res)
       return
     }
 
@@ -924,11 +1056,27 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'POST' && pathname === '/api/container/v1/telemetry/business-sync') {
+      auth.requireAdminOrBridgeAuth(req)
+      const body = BusinessSyncTriggerBodySchema.parse(await readJsonBody(req))
+      if (!businessSyncReporter.isConfigured()) {
+        throw new HttpError(
+          503,
+          'business_sync_not_configured',
+          'Store telemetry URL, token, or project ID is not configured',
+        )
+      }
+      const result = await businessSyncReporter.syncNow({ syncMode: body.syncMode })
+      sendJson(res, result.ok ? 200 : 502, result)
+      return
+    }
+
     // All remaining customer endpoints require an authenticated subject
     const identity = await auth.requireCustomerIdentity(req)
     const subject = identity.subject
     const isGuest = await computeIsGuest(identity)
     const isOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects)
+    const isExplicitOperator = Boolean(!isGuest && config.operatorSubjects.includes(subject))
     const access: ProjectAccessContext = { subject, isOperator, isGuest }
 
     if (method === 'GET' && pathname === '/api/container/v1/credits') {
@@ -1275,12 +1423,22 @@ export function createContainerRuntimeServer(options: {
     }
 
     if (method === 'POST' && rest === '/annotations/batch') {
+      const existingProj = await store.getProjectOrThrow(projectId, access)
+      await accessGate.assertAiTurnAllowed({
+        projectId,
+        subject,
+        clientIp: resolveClientIp(req),
+        isGuest,
+        isOperator: isExplicitOperator,
+        studioStatus: existingProj.studioStatus,
+      })
       const result = await store.createAnnotationBatch(
         projectId,
         access,
         identity.name,
         await readJsonBody(req),
       )
+      accessGate.markTurnInFlight(projectId)
       sendJson(res, 201, result)
       return
     }
@@ -1445,6 +1603,15 @@ export function createContainerRuntimeServer(options: {
 
     if (method === 'POST' && rest === '/events') {
       const parsed = PostCustomerMessageBodySchema.parse(await readJsonBody(req))
+      const existingProj = await store.getProjectOrThrow(projectId, access)
+      await accessGate.assertAiTurnAllowed({
+        projectId,
+        subject,
+        clientIp: resolveClientIp(req),
+        isGuest,
+        isOperator: isExplicitOperator,
+        studioStatus: existingProj.studioStatus,
+      })
       let finalBody = parsed.body
       let finalFormat = parsed.format
       if (
@@ -1472,8 +1639,13 @@ export function createContainerRuntimeServer(options: {
         format: finalFormat,
         lane: parsed.lane,
         attachments: parsed.attachments,
+        stagedAnnotationIds: parsed.stagedAnnotationIds,
+        stagedFileIds: parsed.stagedFileIds,
         idempotencyKey: parsed.idempotencyKey,
       })
+      if (!result.deduplicated) {
+        accessGate.markTurnInFlight(projectId)
+      }
       sendJson(res, result.deduplicated ? 200 : 201, result)
       return
     }
@@ -1488,7 +1660,25 @@ export function createContainerRuntimeServer(options: {
     const cardRespondMatch = rest.match(/^\/cards\/([^/]+)\/respond$/)
     if (method === 'POST' && cardRespondMatch) {
       const cardId = decodePathParam(cardRespondMatch[1]!)
-      const result = await store.respondToCard(projectId, cardId, access, await readJsonBody(req))
+      const rawCardBody = (await readJsonBody(req)) as Record<string, unknown>
+      const cardAction = typeof rawCardBody?.action === 'string' ? rawCardBody.action : ''
+      if (
+        cardAction === 'submit' ||
+        cardAction === 'approve' ||
+        cardAction === 'request_changes' ||
+        cardAction === 'request_revision'
+      ) {
+        const existingProj = await store.getProjectOrThrow(projectId, access)
+        await accessGate.assertAiTurnAllowed({
+          projectId,
+          subject,
+          clientIp: resolveClientIp(req),
+          isGuest,
+          isOperator,
+          studioStatus: existingProj.studioStatus,
+        })
+      }
+      const result = await store.respondToCard(projectId, cardId, access, rawCardBody)
       sendJson(res, 200, result)
       return
     }
@@ -2080,6 +2270,14 @@ function resolveRequestBaseUrl(req: IncomingMessage): string {
   const proto = headerStr(req, 'x-forwarded-proto')?.split(',')[0]?.trim() || 'http'
   const host = headerStr(req, 'x-forwarded-host')?.split(',')[0]?.trim() || req.headers.host || '127.0.0.1:3000'
   return `${proto}://${host}`
+}
+
+function resolveClientIp(req: IncomingMessage): string {
+  const xff = headerStr(req, 'x-forwarded-for')?.split(',')[0]?.trim()
+  if (xff) return xff
+  const realIp = headerStr(req, 'x-real-ip')?.trim()
+  if (realIp) return realIp
+  return req.socket?.remoteAddress || '127.0.0.1'
 }
 
 function contentDisposition(filename: string): string {

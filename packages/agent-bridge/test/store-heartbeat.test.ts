@@ -80,7 +80,7 @@ describe('StoreExecutorHeartbeatReporter', () => {
       workDir: os.tmpdir(),
     })
     expect(tools.length).toBe(BRIDGE_MCP_TOOL_COUNT)
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(17)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(22)
   })
 
   it('detects host OS names cleanly across Windows, macOS, and Linux', () => {
@@ -189,7 +189,7 @@ describe('StoreExecutorHeartbeatReporter', () => {
       runner: 'agy',
       profileRecipe: 'bid-studio',
       profileVersion: '1.2.0',
-      mcpToolCount: 17,
+      mcpToolCount: 22,
       maxConcurrency: 4,
       activeJobs: 1,
       queuedJobs: 2,
@@ -590,7 +590,7 @@ describe('StoreExecutorHeartbeatReporter', () => {
     expect(received[0]!.payload.displayName).toBe('Test Windows Host')
     expect(received[0]!.payload.runner).toBe('agy')
     expect(received[0]!.payload.maxConcurrency).toBe(4)
-    expect(received[0]!.payload.mcpToolCount).toBe(17)
+    expect(received[0]!.payload.mcpToolCount).toBe(22)
     expect(received[0]!.payload.profileRecipe).toBe(BID_DELIVERY_RECIPE_V1.id)
     expect(received[0]!.payload.profileVersion).toBe(BID_DELIVERY_RECIPE_V1.version)
 

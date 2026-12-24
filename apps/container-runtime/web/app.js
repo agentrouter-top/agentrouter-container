@@ -20,6 +20,8 @@ import {
   formatBytes,
   formatTime,
   formatYuanShort,
+  getActiveStagedAnnotations,
+  getActiveStagedFiles,
   getUsageSummary,
   hasActiveMonthlyPass,
   isBillingEnabled,
@@ -85,6 +87,243 @@ let topbarSpacePulseTimer = null
 let seenTimelineProjectId = null
 const seenTimelineEventKeys = new Set()
 const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
+const STAGED_FILES_STORAGE_KEY = 'ar_staged_files_v1'
+
+function hydrateStagedFilesFromSession() {
+  try {
+    const raw = window.sessionStorage?.getItem(STAGED_FILES_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      state.stagedFilesByProject = parsed
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function persistStagedFilesToSession() {
+  try {
+    window.sessionStorage?.setItem(
+      STAGED_FILES_STORAGE_KEY,
+      JSON.stringify(state.stagedFilesByProject || {}),
+    )
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function stageUploadedFilesForProject(projectId, uploadedFiles) {
+  if (!projectId || !Array.isArray(uploadedFiles) || uploadedFiles.length === 0) return
+  const existing = Array.isArray(state.stagedFilesByProject[projectId])
+    ? [...state.stagedFilesByProject[projectId]]
+    : []
+  const seen = new Set(existing.map((f) => f.id))
+  for (const f of uploadedFiles) {
+    if (!f?.id || seen.has(f.id)) continue
+    seen.add(f.id)
+    existing.push({
+      id: f.id,
+      filename: f.filename || f.path || f.id,
+      bytes: Number(f.bytes || 0),
+      area: f.area || 'inputs',
+    })
+  }
+  state.stagedFilesByProject[projectId] = existing
+  persistStagedFilesToSession()
+}
+
+function clearStagedFilesForProject(projectId) {
+  if (!projectId) return
+  if (state.stagedFilesByProject && state.stagedFilesByProject[projectId]) {
+    delete state.stagedFilesByProject[projectId]
+    persistStagedFilesToSession()
+  }
+}
+
+function dismissStagedContextForProject(projectId) {
+  if (!projectId) return
+  clearStagedFilesForProject(projectId)
+  const activeAnns = getActiveStagedAnnotations(projectId)
+  if (activeAnns.length > 0) {
+    const prev = Array.isArray(state.dismissedStagedAnnotationIdsByProject[projectId])
+      ? state.dismissedStagedAnnotationIdsByProject[projectId]
+      : []
+    state.dismissedStagedAnnotationIdsByProject[projectId] = Array.from(
+      new Set([...prev, ...activeAnns.map((a) => a.id)]),
+    )
+  }
+  state.stagedPreviewOpen = false
+  renderComposerStagedBar()
+}
+
+function renderComposerStagedBar() {
+  const bar = el('composer-staged-bar')
+  if (!bar) return
+  const projectId = state.activeProjectId
+  if (!projectId || state.viewMode !== 'workroom' || isProjectClosed(state.activeProject)) {
+    bar.classList.add('hidden')
+    bar.textContent = ''
+    return
+  }
+  const stagedAnns = getActiveStagedAnnotations(projectId)
+  const stagedFiles = getActiveStagedFiles(projectId)
+  if (stagedAnns.length === 0 && stagedFiles.length === 0) {
+    state.stagedPreviewOpen = false
+    bar.classList.add('hidden')
+    bar.textContent = ''
+    return
+  }
+
+  bar.classList.remove('hidden')
+  bar.textContent = ''
+
+  const row = document.createElement('div')
+  row.className = 'composer-staged-row'
+
+  const left = document.createElement('div')
+  left.className = 'composer-staged-left'
+
+  const label = document.createElement('span')
+  label.className = 'composer-staged-label'
+  const dot = document.createElement('span')
+  dot.className = 'composer-staged-dot'
+  dot.setAttribute('aria-hidden', 'true')
+  const lblTxt = document.createElement('span')
+  lblTxt.textContent = '待处理：'
+  label.append(dot, lblTxt)
+  left.appendChild(label)
+
+  if (stagedAnns.length > 0) {
+    const annChip = document.createElement('button')
+    annChip.type = 'button'
+    annChip.id = 'btn-staged-annotations-chip'
+    annChip.className = `composer-staged-chip${state.stagedPreviewOpen ? ' is-active' : ''}`
+    annChip.textContent = `${stagedAnns.length} 处文档标记`
+    annChip.title = '点击展开或收起待处理标记详情'
+    annChip.addEventListener('click', () => {
+      state.stagedPreviewOpen = !state.stagedPreviewOpen
+      renderComposerStagedBar()
+    })
+    left.appendChild(annChip)
+  }
+
+  if (stagedFiles.length > 0) {
+    const fileChip = document.createElement('button')
+    fileChip.type = 'button'
+    fileChip.id = 'btn-staged-files-chip'
+    fileChip.className = `composer-staged-chip${state.stagedPreviewOpen ? ' is-active' : ''}`
+    fileChip.textContent = `${stagedFiles.length} 份新资料`
+    fileChip.title = '点击展开或收起已暂存资料列表'
+    fileChip.addEventListener('click', () => {
+      state.stagedPreviewOpen = !state.stagedPreviewOpen
+      renderComposerStagedBar()
+    })
+    left.appendChild(fileChip)
+  }
+
+  const actions = document.createElement('div')
+  actions.className = 'composer-staged-actions'
+
+  const dispatchBtn = document.createElement('button')
+  dispatchBtn.type = 'button'
+  dispatchBtn.id = 'btn-staged-dispatch'
+  dispatchBtn.className = 'composer-staged-dispatch-btn'
+  dispatchBtn.textContent = '一并交给团队'
+  dispatchBtn.disabled = sendingMessage || isProjectQuotaBlocked(state.activeProject)
+  dispatchBtn.addEventListener('click', () => {
+    const draftText = el('chat-input')?.value || ''
+    void handleSendTextMessage(draftText, { forceStagedDispatch: true })
+  })
+
+  const clearBtn = document.createElement('button')
+  clearBtn.type = 'button'
+  clearBtn.id = 'btn-staged-clear'
+  clearBtn.className = 'composer-staged-clear-btn'
+  clearBtn.setAttribute('aria-label', '暂不附带这些待处理项')
+  clearBtn.title = '收起待处理提示（不删除文件或标记）'
+  clearBtn.textContent = '×'
+  clearBtn.addEventListener('click', () => {
+    dismissStagedContextForProject(projectId)
+  })
+
+  actions.append(dispatchBtn, clearBtn)
+  row.append(left, actions)
+  bar.appendChild(row)
+
+  if (state.stagedPreviewOpen) {
+    const preview = document.createElement('div')
+    preview.className = 'composer-staged-preview'
+    const allItems = [
+      ...stagedAnns.map((ann) => ({
+        tag: ann.presetLabel || '标记',
+        text: (() => {
+          const snippet = ann.anchor?.locator?.exact || ann.anchor?.locator?.sectionTitle || '文档标记'
+          return ann.comment ? `${snippet} — ${ann.comment}` : snippet
+        })(),
+      })),
+      ...stagedFiles.map((f) => ({
+        tag: '新资料',
+        text: f.bytes ? `${f.filename} (${formatBytes(f.bytes)})` : f.filename,
+      })),
+    ]
+    const maxVisible = 4
+    for (const entry of allItems.slice(0, maxVisible)) {
+      const item = document.createElement('div')
+      item.className = 'composer-staged-preview-item'
+      const tag = document.createElement('span')
+      tag.className = 'composer-staged-preview-tag'
+      tag.textContent = entry.tag
+      const txt = document.createElement('span')
+      txt.className = 'composer-staged-preview-text'
+      txt.textContent = entry.text
+      item.append(tag, txt)
+      preview.appendChild(item)
+    }
+    if (allItems.length > maxVisible) {
+      const more = document.createElement('div')
+      more.className = 'composer-staged-preview-more'
+      more.textContent = `另有 ${allItems.length - maxVisible} 项待处理（发送后将一并提交给团队）`
+      preview.appendChild(more)
+    }
+    bar.appendChild(preview)
+  }
+}
+
+function isAiGateOrCircuitBreakerError(err) {
+  const code = err?.code
+  return (
+    code === 'AI_ACCESS_REQUIRES_INVITE' ||
+    code === 'CONCURRENT_TURN_ACTIVE' ||
+    code === 'RATE_LIMIT_EXCEEDED' ||
+    code === 'DAILY_QUOTA_EXCEEDED' ||
+    code === 'SITE_DAILY_BUDGET_REACHED'
+  )
+}
+
+function openAiGateModal(message = '') {
+  const modal = el('ai-gate-modal')
+  if (!modal) return
+  const desc = el('ai-gate-desc')
+  if (desc && message) {
+    desc.textContent = message
+  }
+  const errEl = el('ai-gate-error')
+  if (errEl) {
+    errEl.textContent = ''
+    errEl.classList.add('hidden')
+  }
+  modal.classList.remove('hidden')
+  const codeInput = el('ai-gate-code-input')
+  if (codeInput) {
+    codeInput.value = ''
+    setTimeout(() => codeInput.focus(), 40)
+  }
+}
+
+function closeAiGateModal() {
+  el('ai-gate-modal')?.classList.add('hidden')
+}
 
 const TIMELINE_ANNOTATION_STATUS_LABELS = {
   open: '待处理',
@@ -470,6 +709,7 @@ function setViewMode(mode) {
     renderLiveOpsFeed(el('live-ops-feed'), { opsFeed: [] })
   }
   renderComposerRetryBar()
+  renderComposerStagedBar()
   renderQuotaSurfaces()
   updateComposerLockAndDisabled()
   updateOpenCanvasButton()
@@ -1379,6 +1619,7 @@ function connectWorkroomSse(projectId) {
       if (data && data.projectId === state.activeProjectId && data.annotation) {
         upsertProjectAnnotation(data.annotation)
         workspaceCanvas?.upsertAnnotation(data.annotation)
+        renderComposerStagedBar()
         renderTimeline()
       }
     },
@@ -1470,6 +1711,7 @@ async function openProject(projectId) {
   setViewMode('workroom')
   syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId })
   renderWorkroomChrome()
+  renderComposerStagedBar()
   renderTimeline()
   refreshAccountAndProjectDrawers()
   connectWorkroomSse(projectId)
@@ -1869,9 +2111,14 @@ async function handleUploadProjectFiles(pickedFiles) {
         { tone: 'warn', autoHideMs: 4200 },
       )
     } else if (result.uploaded.length > 0) {
+      stageUploadedFilesForProject(targetProjectId, result.uploaded)
+      renderComposerStagedBar()
       pulseSpaceTriggerBadges()
       const uploadedLabel = formatUploadBatchLabel(result.uploaded.map((f) => f.filename))
-      showSpaceUploadNotice(`已放入「项目空间」：${uploadedLabel}`, { tone: 'ok', autoHideMs: 3400 })
+      showSpaceUploadNotice(
+        `已放入「项目空间」：${uploadedLabel}（已暂存，发消息或点「一并交给团队」后处理）`,
+        { tone: 'ok', autoHideMs: 3800 },
+      )
     }
 
     if ((state.uploadingFiles || []).some((u) => batchIds.has(u.localId))) {
@@ -2818,27 +3065,50 @@ async function retryFailedMessage(localId) {
     }
   } finally {
     sendingMessage = false
+    renderComposerStagedBar()
     updateComposerLockAndDisabled()
     refreshFrontdeskIndicator()
     ensureFallbackPolling()
   }
 }
 
-async function handleSendTextMessage(rawText) {
+async function handleSendTextMessage(rawText, { forceStagedDispatch = false } = {}) {
   const body = String(rawText || '').trim()
-  if (!body && state.composerPendingFiles.length === 0) return
+  const activeStagedAnns = state.activeProjectId
+    ? getActiveStagedAnnotations(state.activeProjectId)
+    : []
+  const activeStagedFiles = state.activeProjectId
+    ? getActiveStagedFiles(state.activeProjectId)
+    : []
+  const hasStaged = activeStagedAnns.length > 0 || activeStagedFiles.length > 0
+  if (!body && state.composerPendingFiles.length === 0 && !(forceStagedDispatch && hasStaged)) {
+    return
+  }
   if (sendingMessage) return
 
   sendingMessage = true
   const sendBtn = el('btn-chat-send')
   if (sendBtn) sendBtn.disabled = true
+  renderComposerStagedBar()
   refreshFrontdeskIndicator()
 
   const idempotencyKey = api.generateIdempotencyKey('msg')
   const localId = idempotencyKey
   const activeQuote = state.activeQuote ? { ...state.activeQuote } : null
   const pending = [...state.composerPendingFiles]
-  const baseBody = body || `已上传 ${pending.length} 个材料文件。`
+  const stagedAnnotationIds = activeStagedAnns.map((a) => a.id)
+  const stagedFileIds = activeStagedFiles.map((f) => f.id)
+  let baseBody = body
+  if (!baseBody) {
+    if (pending.length > 0) {
+      baseBody = `已上传 ${pending.length} 个材料文件。`
+    } else if (hasStaged) {
+      const parts = []
+      if (stagedAnnotationIds.length > 0) parts.push(`${stagedAnnotationIds.length} 处文档标记`)
+      if (stagedFileIds.length > 0) parts.push(`${stagedFileIds.length} 份新资料`)
+      baseBody = `请一并处理已暂存的 ${parts.join('和')}。`
+    }
+  }
   const finalBody = activeQuote ? buildQuotedMessageBody(baseBody, activeQuote) : baseBody
   const format = activeQuote ? 'markdown' : 'plain'
 
@@ -2901,11 +3171,26 @@ async function handleSendTextMessage(rawText) {
         format,
         attachments: uploadedAttachments,
         quote: activeQuote || undefined,
+        stagedAnnotationIds,
+        stagedFileIds,
         idempotencyKey,
       })
+      clearStagedFilesForProject(project.id)
+      state.stagedPreviewOpen = false
     } catch (sendErr) {
       state.awaitingFrontdesk = false
       state.coordinatorReceiptState = null
+      if (isAiGateOrCircuitBreakerError(sendErr)) {
+        if (el('chat-input') && body) {
+          el('chat-input').value = body
+        }
+        if (sendErr.code === 'AI_ACCESS_REQUIRES_INVITE') {
+          openAiGateModal(sendErr.message)
+        } else {
+          showToast(sendErr.message || '当前暂无法发送，请稍后再试', 'warn', 4500)
+        }
+        return
+      }
       if (el('chat-input')) {
         el('chat-input').value = ''
         el('chat-input').style.height = 'auto'
@@ -2957,6 +3242,7 @@ async function handleSendTextMessage(rawText) {
     }
   } finally {
     sendingMessage = false
+    renderComposerStagedBar()
     updateComposerLockAndDisabled()
     refreshFrontdeskIndicator()
     ensureFallbackPolling()
@@ -3012,6 +3298,14 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
       })
     } catch (sendErr) {
       clearComposerQuote()
+      if (isAiGateOrCircuitBreakerError(sendErr)) {
+        if (sendErr.code === 'AI_ACCESS_REQUIRES_INVITE') {
+          openAiGateModal(sendErr.message)
+        } else {
+          showToast(sendErr.message || '当前暂无法发送，请稍后再试', 'warn', 4500)
+        }
+        return
+      }
       recordFailedMessage({
         localId,
         projectId: targetProjectId,
@@ -3058,6 +3352,7 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
     }
   } finally {
     sendingMessage = false
+    renderComposerStagedBar()
     updateComposerLockAndDisabled()
     refreshFrontdeskIndicator()
     ensureFallbackPolling()
@@ -3551,6 +3846,12 @@ function bindListeners() {
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return
     if (document.getElementById('export-guard-dialog')) return
+    const aiGateModal = el('ai-gate-modal')
+    if (aiGateModal && !aiGateModal.classList.contains('hidden')) {
+      closeAiGateModal()
+      e.preventDefault()
+      return
+    }
     const opAuthModal = el('operator-auth-modal')
     if (opAuthModal && !opAuthModal.classList.contains('hidden')) {
       opAuthModal.classList.add('hidden')
@@ -3793,6 +4094,53 @@ function bindListeners() {
   el('btn-ops-refresh-queue')?.addEventListener('click', () => {
     void refreshSessionData().then(() => enterWorkroomSmart())
   })
+
+  // AI Access / Invite Gate Modal bindings
+  el('btn-ai-gate-close')?.addEventListener('click', closeAiGateModal)
+  el('ai-gate-modal')?.addEventListener('click', (e) => {
+    if (e.target === el('ai-gate-modal')) {
+      closeAiGateModal()
+    }
+  })
+  el('ai-gate-invite-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const codeInput = el('ai-gate-code-input')
+    const errEl = el('ai-gate-error')
+    const redeemBtn = el('btn-ai-gate-redeem')
+    const code = String(codeInput?.value || '').trim()
+    if (!code) return
+    if (errEl) {
+      errEl.textContent = ''
+      errEl.classList.add('hidden')
+    }
+    if (redeemBtn) redeemBtn.disabled = true
+    try {
+      await ensureGuestAuthenticated()
+      const res = await api.redeemInviteCode(code)
+      if (state.me && res?.aiAccess) {
+        state.me.aiAccess = res.aiAccess
+      }
+      closeAiGateModal()
+      await refreshSessionData()
+      showToast('邀请码已生效，AI 协同权限已解锁，现在可以发送消息', 'ok', 4200)
+      const chatInput = el('chat-input')
+      if (chatInput && !chatInput.disabled) {
+        chatInput.focus()
+      }
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err?.message || '邀请码兑换失败，请重试'
+        errEl.classList.remove('hidden')
+      }
+    } finally {
+      if (redeemBtn) redeemBtn.disabled = false
+    }
+  })
+  el('btn-ai-gate-signin')?.addEventListener('click', () => {
+    closeAiGateModal()
+    refreshAccountAndProjectDrawers()
+    openDrawer('drawer-account')
+  })
 }
 
 async function enterWorkroomSmart() {
@@ -3831,6 +4179,7 @@ async function enterWorkroomSmart() {
 }
 
 async function init() {
+  hydrateStagedFilesFromSession()
   registerDocumentViewers(registerCanvasViewer)
   registerOpsViewers(registerCanvasViewer)
   workspaceCanvas = createWorkspaceCanvasController({
@@ -3865,6 +4214,7 @@ async function init() {
         state.coordinatorReceiptState = null
       }
       refreshFrontdeskIndicator()
+      renderComposerStagedBar()
       renderTimeline()
     },
     onDraftSaved: (res) => {

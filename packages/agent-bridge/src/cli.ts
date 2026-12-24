@@ -19,10 +19,12 @@ import {
   DEFAULT_WORKER_AGY_MODEL,
   isWatchMode,
   isWatchRunnerKind,
+  isWatchWorkspaceMode,
   redactSecrets,
   type WatchConfig,
   type WatchMode,
   type WatchRunnerKind,
+  type WatchWorkspaceMode,
 } from './watch.ts'
 
 export interface BridgeCliConfig {
@@ -53,6 +55,8 @@ Core environment variables (or CLI flags):
 Watch mode environment variables (or CLI flags):
   AR_WATCH_MODE   / --mode <dual|single>
                                        Lane mode: dual (default: fast Frontdesk + async Worker) or single
+  AR_WATCH_WORKSPACE_MODE / --workspace-mode <cloud_mcp|legacy_sync>
+                                       Workspace mode: cloud_mcp (default: direct Cloud Space MCP, zero full-dir disk sync) or legacy_sync
   AR_WATCH_RUNNER / --runner <name>    AI CLI runner: agy (default), claude, codex, custom
   AR_WATCH_FRONTDESK_MODEL / --frontdesk-model <name>
                                        Fast Lane 1 Frontdesk model (default for agy: "${DEFAULT_FRONTDESK_AGY_MODEL}")
@@ -146,6 +150,7 @@ export function parseCliArgs(
     : path.resolve(process.cwd(), 'ar-work')
 
   let watchModeRaw = env.AR_WATCH_MODE ?? 'dual'
+  let workspaceModeRaw = env.AR_WATCH_WORKSPACE_MODE ?? 'cloud_mcp'
   let runnerRaw = env.AR_WATCH_RUNNER ?? 'agy'
   let model = env.AR_WATCH_MODEL || undefined
   let frontdeskModel = env.AR_WATCH_FRONTDESK_MODEL || undefined
@@ -239,6 +244,8 @@ export function parseCliArgs(
       workDir = path.resolve(argv[++i]!)
     } else if (arg === '--mode' && argv[i + 1]) {
       watchModeRaw = argv[++i]!
+    } else if (arg === '--workspace-mode' && argv[i + 1]) {
+      workspaceModeRaw = argv[++i]!
     } else if (arg === '--runner' && argv[i + 1]) {
       runnerRaw = argv[++i]!
       explicitRunner = true
@@ -332,8 +339,14 @@ export function parseCliArgs(
         `Unsupported AR_WATCH_MODE "${watchModeRaw}". Expected one of: dual, single.`,
       )
     }
+    if (!isWatchWorkspaceMode(workspaceModeRaw)) {
+      throw new Error(
+        `Unsupported AR_WATCH_WORKSPACE_MODE "${workspaceModeRaw}". Expected one of: cloud_mcp, legacy_sync.`,
+      )
+    }
     const runner: WatchRunnerKind = runnerRaw
     const watchMode: WatchMode = watchModeRaw
+    const workspaceMode: WatchWorkspaceMode = workspaceModeRaw
     if (runner === 'custom' && (!customCmd || !customCmd.trim())) {
       throw new Error('Runner "custom" requires AR_WATCH_CUSTOM_CMD (or --custom-cmd).')
     }
@@ -351,6 +364,7 @@ export function parseCliArgs(
         workDir,
         runner,
         mode: watchMode,
+        workspaceMode,
         model,
         frontdeskModel: resolvedFrontdeskModel,
         workerModel: resolvedWorkerModel,

@@ -596,6 +596,7 @@
         <footer id="composer-dock" class="composer-dock">
           <div class="composer-inner">
             <div id="composer-retry-bar" class="composer-retry-bar hidden" role="status" aria-live="polite"></div>
+            <div id="composer-staged-bar" class="composer-staged-bar hidden" role="region" aria-label="待处理暂存上下文"></div>
             <div id="composer-quote-bar" class="composer-quote-bar hidden" role="status" aria-live="polite"></div>
             <div id="composer-attachments-strip" class="composer-attachments hidden"></div>
 
@@ -692,8 +693,8 @@
         <div class="global-drop-icon" aria-hidden="true">
           <svg class="ui-icon" viewBox="0 0 24 24"><path d="M4 7.5A2 2 0 0 1 6 5.5h3.6l1.7 2H18a2 2 0 0 1 2 2v7A2 2 0 0 1 18 18.5H6a2 2 0 0 1-2-2v-9z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" /><path d="M12 15V10.5M9.5 12.8 12 10.3l2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
         </div>
-        <div id="global-drop-title" class="global-drop-title">松开即可放入「项目空间」· 协作团队将自动查阅</div>
-        <div id="global-drop-sub" class="global-drop-sub">支持拖拽任意资料文件，后台自动同步且不打断当前工作</div>
+        <div id="global-drop-title" class="global-drop-title">松开即可放入「项目空间」· 暂存待发送</div>
+        <div id="global-drop-sub" class="global-drop-sub">静默存入云端工作区，发消息或点击「一并交给团队」后处理</div>
       </div>
     </div>
 
@@ -797,6 +798,51 @@
           <button id="btn-operator-auth-close" type="button" class="btn btn-ghost btn-touch">关闭</button>
         </div>
         <div id="operator-auth-body" class="studio-modal-body stack"></div>
+      </div>
+    </div>
+
+    <!-- AI Access / Invite Gate Modal -->
+    <div id="ai-gate-modal" class="studio-modal hidden" role="dialog" aria-modal="true" aria-labelledby="ai-gate-title">
+      <div class="studio-modal-card ai-gate-card">
+        <div class="studio-modal-head">
+          <div class="ai-gate-head-copy">
+            <span class="ai-gate-eyebrow">ACCESS GATE · 协同准入</span>
+            <h3 id="ai-gate-title">解锁 AI 协同工作间</h3>
+          </div>
+          <button id="btn-ai-gate-close" type="button" class="btn btn-ghost btn-touch" aria-label="关闭">关闭</button>
+        </div>
+        <div class="studio-modal-body stack">
+          <p id="ai-gate-desc" class="ai-gate-desc">
+            案例展厅与 8 套真实范本可随时免费预览；启动 AI 协同编审目前面向已授权账号、受邀用户或已充值账户开放。
+          </p>
+          <form id="ai-gate-invite-form" class="ai-gate-invite-form stack-sm">
+            <label class="field">
+              <span>输入邀请码立即解锁</span>
+              <div class="ai-gate-input-row">
+                <input
+                  id="ai-gate-code-input"
+                  name="code"
+                  type="text"
+                  maxlength="64"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="请输入邀请码"
+                  required
+                />
+                <button id="btn-ai-gate-redeem" type="submit" class="btn btn-primary btn-touch ai-gate-redeem-btn">
+                  兑换解锁
+                </button>
+              </div>
+            </label>
+            <p id="ai-gate-error" class="error-text hidden" role="alert"></p>
+          </form>
+          <div class="ai-gate-divider"><span>或使用已有授权账号</span></div>
+          <div class="ai-gate-alt-actions">
+            <button id="btn-ai-gate-signin" type="button" class="btn btn-secondary btn-touch full-width">
+              登录 / 注册账号
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

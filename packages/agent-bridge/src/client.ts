@@ -7,6 +7,9 @@ import {
   BridgeCatalogResponseSchema,
   BridgeErrorResponseSchema,
   BridgeProjectSpacesResponseSchema,
+  BridgeSpacePatchTextResponseSchema,
+  BridgeSpaceReadTextResponseSchema,
+  BridgeSpaceWriteTextResponseSchema,
   ClaimProjectResponseSchema,
   GetEventsResponseSchema,
   HeartbeatResponseSchema,
@@ -30,6 +33,11 @@ import {
   type BridgeCatalogResponse,
   type BridgePromoteSpaceFileRequest,
   type BridgeProjectSpacesResponse,
+  type BridgeSpacePatchTextRequest,
+  type BridgeSpacePatchTextResponse,
+  type BridgeSpaceReadTextResponse,
+  type BridgeSpaceWriteTextRequest,
+  type BridgeSpaceWriteTextResponse,
   type ClaimProjectResponse,
   type GetEventsResponse,
   type HeartbeatResponse,
@@ -338,6 +346,47 @@ export class AgentBridgeClient {
       'POST',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/spaces/promote`,
       PromoteProjectFileResponseSchema,
+      input,
+    )
+  }
+
+  async readSpaceFileText(
+    projectId: string,
+    fileId: string,
+    options: { startLine?: number; endLine?: number } = {},
+  ): Promise<BridgeSpaceReadTextResponse> {
+    const params = new URLSearchParams()
+    if (options.startLine !== undefined) params.set('startLine', String(options.startLine))
+    if (options.endLine !== undefined) params.set('endLine', String(options.endLine))
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/space/files/${encodeURIComponent(fileId)}/text${qs ? `?${qs}` : ''}`,
+      BridgeSpaceReadTextResponseSchema,
+    )
+  }
+
+  async writeSpaceFileText(
+    projectId: string,
+    input: BridgeSpaceWriteTextRequest,
+  ): Promise<BridgeSpaceWriteTextResponse> {
+    return this.requestJson(
+      'PUT',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/space/files`,
+      BridgeSpaceWriteTextResponseSchema,
+      input,
+    )
+  }
+
+  async patchSpaceFileText(
+    projectId: string,
+    fileId: string,
+    input: BridgeSpacePatchTextRequest,
+  ): Promise<BridgeSpacePatchTextResponse> {
+    return this.requestJson(
+      'PATCH',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/space/files/${encodeURIComponent(fileId)}`,
+      BridgeSpacePatchTextResponseSchema,
       input,
     )
   }

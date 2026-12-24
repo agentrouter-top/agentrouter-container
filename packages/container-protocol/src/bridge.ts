@@ -502,3 +502,77 @@ export const SaveDraftFileResponseSchema = z.object({
   forkedFromArea: SandboxAreaSchema.nullable().default(null),
 })
 export type SaveDraftFileResponse = z.infer<typeof SaveDraftFileResponseSchema>
+
+// ---- 9. Direct Cloud-First Space Read / Write / Patch Schemas --------------------------------------------
+
+export const BridgeSpaceReadTextResponseSchema = z.object({
+  fileId: z.string().min(1),
+  scope: z.enum(['project', 'shared_customer', 'shared_studio']),
+  area: SandboxAreaSchema.nullable().default(null),
+  path: z.string().min(1),
+  filename: z.string().min(1),
+  mimeType: z.string().min(1),
+  bytes: z.number().int().nonnegative(),
+  sha256: z.string().min(1),
+  version: z.string().nullable().optional(),
+  totalLines: z.number().int().nonnegative(),
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().nonnegative(),
+  truncated: z.boolean().default(false),
+  content: z.string(),
+})
+export type BridgeSpaceReadTextResponse = z.infer<typeof BridgeSpaceReadTextResponseSchema>
+
+export const BridgeSpaceWriteTextRequestSchema = z.object({
+  area: z.enum(['working', 'deliverables']).default('working'),
+  path: SafeRelativePathSchema,
+  filename: z.string().trim().min(1).max(260).optional(),
+  content: z.string().max(5_000_000),
+  mimeType: z.string().trim().min(1).max(160).optional(),
+  version: z.string().trim().min(1).max(64).optional(),
+  expectedSha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+  summary: z.string().trim().max(1000).optional(),
+  agentRole: z.string().trim().min(1).max(64).optional(),
+  agentLabel: z.string().trim().min(1).max(120).optional(),
+  waveId: z.string().trim().min(1).max(128).optional(),
+  emitFileUpdatedEvent: z.boolean().default(true),
+})
+export type BridgeSpaceWriteTextRequest = z.input<typeof BridgeSpaceWriteTextRequestSchema>
+
+export const BridgeSpaceWriteTextResponseSchema = z.object({
+  file: SandboxFileDescriptorSchema,
+  created: z.boolean().default(false),
+  previousFileId: z.string().min(1).nullable().default(null),
+  event: ProjectEventSchema.nullable().default(null),
+})
+export type BridgeSpaceWriteTextResponse = z.infer<typeof BridgeSpaceWriteTextResponseSchema>
+
+export const BridgeSpacePatchEditSchema = z.object({
+  target: z.string().min(1),
+  replacement: z.string(),
+  replaceAll: z.boolean().default(false),
+})
+export type BridgeSpacePatchEdit = z.input<typeof BridgeSpacePatchEditSchema>
+
+export const BridgeSpacePatchTextRequestSchema = z.object({
+  edits: z.array(BridgeSpacePatchEditSchema).min(1).max(50),
+  expectedSha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+  createWorkingCopy: z.boolean().default(true),
+  targetPath: SafeRelativePathSchema.optional(),
+  version: z.string().trim().min(1).max(64).optional(),
+  summary: z.string().trim().max(1000).optional(),
+  agentRole: z.string().trim().min(1).max(64).optional(),
+  agentLabel: z.string().trim().min(1).max(120).optional(),
+  waveId: z.string().trim().min(1).max(128).optional(),
+  emitFileUpdatedEvent: z.boolean().default(true),
+})
+export type BridgeSpacePatchTextRequest = z.input<typeof BridgeSpacePatchTextRequestSchema>
+
+export const BridgeSpacePatchTextResponseSchema = z.object({
+  file: SandboxFileDescriptorSchema,
+  forkedFromArea: SandboxAreaSchema.nullable().default(null),
+  previousFileId: z.string().min(1).nullable().default(null),
+  appliedEdits: z.number().int().nonnegative(),
+  event: ProjectEventSchema.nullable().default(null),
+})
+export type BridgeSpacePatchTextResponse = z.infer<typeof BridgeSpacePatchTextResponseSchema>

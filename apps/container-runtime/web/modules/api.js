@@ -87,6 +87,14 @@ export async function logout() {
   return apiFetch('/api/container/v1/auth/logout', { method: 'POST' })
 }
 
+export async function redeemInviteCode(code) {
+  return apiFetch('/api/auth/redeem-invite', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: String(code || '').trim() }),
+  })
+}
+
 export async function getCredits() {
   return apiFetch('/api/container/v1/credits')
 }
@@ -324,8 +332,18 @@ export async function uploadVoiceBlob(projectId, blob, mimeType) {
 
 export async function postProjectMessage(
   projectId,
-  { body, format = 'plain', attachments = [], quote = undefined, idempotencyKey },
+  {
+    body,
+    format = 'plain',
+    attachments = [],
+    quote = undefined,
+    stagedAnnotationIds = undefined,
+    stagedFileIds = undefined,
+    idempotencyKey,
+  },
 ) {
+  const cleanAnns = Array.isArray(stagedAnnotationIds) ? stagedAnnotationIds.filter(Boolean) : []
+  const cleanFiles = Array.isArray(stagedFileIds) ? stagedFileIds.filter(Boolean) : []
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/events`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -334,6 +352,8 @@ export async function postProjectMessage(
       format,
       attachments,
       ...(quote ? { quote } : {}),
+      ...(cleanAnns.length > 0 ? { stagedAnnotationIds: cleanAnns } : {}),
+      ...(cleanFiles.length > 0 ? { stagedFileIds: cleanFiles } : {}),
       idempotencyKey: idempotencyKey || generateIdempotencyKey('msg'),
     }),
   })

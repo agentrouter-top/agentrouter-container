@@ -20,7 +20,7 @@ const repoRoot = path.resolve(appDir, '..', '..')
 const require = createRequire(import.meta.url)
 
 function parseArgs(argv) {
-  const opts = { url: '', playwrightPath: '', executablePath: '' }
+  const opts = { url: '', playwrightPath: '', executablePath: '', screenshotDir: '' }
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]
     if (a === '--url' && argv[i + 1]) {
@@ -29,6 +29,8 @@ function parseArgs(argv) {
       opts.playwrightPath = argv[++i]
     } else if (a === '--chrome' && argv[i + 1]) {
       opts.executablePath = argv[++i]
+    } else if (a === '--screenshot-dir' && argv[i + 1]) {
+      opts.screenshotDir = argv[++i]
     }
   }
   return opts
@@ -147,6 +149,9 @@ async function main() {
     }
   }
 
+  if (opts.screenshotDir) {
+    await fs.mkdir(opts.screenshotDir, { recursive: true })
+  }
   console.log(`Target: ${baseUrl} (${isLocal ? 'local PGlite' : 'live deployment'})`)
 
   const browser = await chromium.launch({
@@ -804,12 +809,44 @@ async function main() {
       )
 
       // ================================================================
-      // 9. WORKROOM CHAT, FAILED-SEND RETRY, L2 LIVE OPS, VOICE, ACCOUNT & BILLING
+      // 9. STAGED CONTEXT BAR ("精装修 CLI"), WORKROOM CHAT, FAILED-SEND RETRY, L2 LIVE OPS, VOICE, ACCOUNT & BILLING
       // ================================================================
       if (vp.width < 1024 && (await page.locator('#workspace-canvas-pane').isVisible())) {
         await page.locator('#btn-canvas-mobile-back').click()
         await page.waitForTimeout(300)
       }
+
+      // Verify Staged Context Bar appears after silent uploads (0 turns triggered automatically!)
+      const stagedBarVisible = await page.locator('#composer-staged-bar').isVisible()
+      const stagedFilesChipText = (await page.locator('#btn-staged-files-chip').textContent())?.trim() || ''
+      let stagedPreviewShown = false
+      let stagedNoOverflow = true
+      if (stagedBarVisible) {
+        await page.locator('#btn-staged-files-chip').click()
+        await page.waitForTimeout(150)
+        stagedPreviewShown = await page.locator('.composer-staged-preview').isVisible()
+        stagedNoOverflow = await page.evaluate(
+          () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+        )
+        if (opts.screenshotDir) {
+          await page.screenshot({ path: path.join(opts.screenshotDir, `${vp.name}-staged-bar.png`) })
+        }
+        await page.locator('#btn-staged-dispatch').click()
+        await page.waitForTimeout(900)
+      }
+      const stagedClearedAfterDispatch = await page.locator('#composer-staged-bar').isHidden()
+      const timelineHasStagedTurn = ((await page.locator('#timeline').textContent()) || '').includes('已暂存')
+      record(
+        vp.name,
+        'Staged Context Bar: silent uploads chip + preview + "一并交给团队" dispatch + clear (0 overflow)',
+        stagedBarVisible &&
+          stagedFilesChipText.includes('份新资料') &&
+          stagedPreviewShown &&
+          stagedNoOverflow &&
+          stagedClearedAfterDispatch &&
+          timelineHasStagedTurn,
+        `vis=${stagedBarVisible}, chip=${stagedFilesChipText}, preview=${stagedPreviewShown}, overflowOk=${stagedNoOverflow}, cleared=${stagedClearedAfterDispatch}`,
+      )
 
       // Shift+Enter newline + Enter send
       const input = page.locator('#chat-input')
@@ -1032,9 +1069,103 @@ async function main() {
     }
   }
 
+  async function runGatedCheck() {
+    if (!isLocal) return
+    process.env.PG_POOL_MAX = '1'
+    const { PGlite } = await import(
+      pathToFileURL(path.join(repoRoot, 'node_modules/@electric-sql/pglite/dist/index.js')).href
+    )
+    const { PGLiteSocketServer } = await import(
+      pathToFileURL(path.join(repoRoot, 'node_modules/@electric-sql/pglite-socket/dist/index.js')).href
+    )
+    const { startContainerRuntime } = await import(
+      pathToFileURL(path.join(appDir, 'server', 'index.ts')).href
+    )
+    const pglite = new PGlite()
+    await pglite.waitReady
+    const socketServer = new PGLiteSocketServer({ db: pglite, host: '127.0.0.1', port: 0 })
+    await socketServer.start()
+    const portMatch = socketServer.getServerConn().match(/:(\d+)$/)
+    const databaseUrl = `postgres://postgres@127.0.0.1:${portMatch[1]}/postgres`
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ar-interactive-gate-'))
+    const gatedRuntime = await startContainerRuntime({
+      HOST: '127.0.0.1',
+      PORT: '0',
+      DATABASE_URL: databaseUrl,
+      STORAGE_DIR: storageDir,
+      BRIDGE_TOKEN: 'brg_gate_audit_secret',
+      AUTH_MODE: 'local_account',
+      CONTAINER_RECIPE: 'bid-delivery-v1',
+      AI_ACCESS_GATE_MODE: 'allowlist_or_invite',
+      AI_ALLOWLIST_ACCOUNTS: 'loc_z131629634',
+      AI_INVITE_CODES: 'AUDIT2026:10',
+      SSE_POLL_INTERVAL_MS: '60000',
+    })
+
+    try {
+      for (const vp of [
+        { name: 'desktop-1440', width: 1440, height: 900 },
+        { name: 'mobile-390', width: 390, height: 844 },
+      ]) {
+        const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } })
+        const page = await ctx.newPage()
+        const errs = []
+        page.on('pageerror', (e) => errs.push(e.message))
+        page.on('console', (m) => {
+          if (m.type() === 'error' && !/status of 403/i.test(m.text())) errs.push(m.text())
+        })
+        try {
+          await page.goto(gatedRuntime.baseUrl, { waitUntil: 'networkidle' })
+          // Storefront & template preview still 100% browsable!
+          await page.locator('#cosmos-grid .cosmos-item').first().click()
+          await page.locator('#btn-case-use-template').click()
+          await page.locator('#view-workroom').waitFor({ state: 'visible', timeout: 10000 })
+          await page.waitForTimeout(500)
+          if (vp.width < 1024 && (await page.locator('#workspace-canvas-pane').isVisible())) {
+            await page.locator('#btn-canvas-mobile-back').click()
+            await page.waitForTimeout(250)
+          }
+          // Guest attempts to send chat -> calm #ai-gate-modal opens, draft preserved, 0 overflow!
+          await page.locator('#chat-input').fill('受限访客发送测试')
+          await page.locator('#btn-chat-send').click()
+          await page.locator('#ai-gate-modal').waitFor({ state: 'visible', timeout: 5000 })
+          await page.waitForTimeout(300)
+          const draftPreserved = (await page.locator('#chat-input').inputValue()) === '受限访客发送测试'
+          const noOverflow = await page.evaluate(
+            () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+          )
+          if (opts.screenshotDir) {
+            await page.screenshot({ path: path.join(opts.screenshotDir, `${vp.name}-invite-gate.png`) })
+          }
+          // Redeem valid invite code -> modal closes -> send succeeds!
+          await page.locator('#ai-gate-code-input').fill('AUDIT2026')
+          await page.locator('#btn-ai-gate-redeem').click()
+          await page.locator('#ai-gate-modal').waitFor({ state: 'hidden', timeout: 5000 })
+          await page.locator('#btn-chat-send').click()
+          await page.waitForTimeout(800)
+          const unlockedSent = ((await page.locator('#timeline').textContent()) || '').includes('受限访客发送测试')
+          record(
+            vp.name,
+            'AI Access Gate Modal: guest blocked -> draft preserved -> invite code unlocks & sends (0 overflow)',
+            draftPreserved && noOverflow && unlockedSent && errs.length === 0,
+            `draft=${draftPreserved}, overflowOk=${noOverflow}, sent=${unlockedSent}, errs=${errs.length}`,
+          )
+        } finally {
+          await ctx.close()
+        }
+      }
+    } finally {
+      await gatedRuntime.close()
+      await socketServer.stop()
+      await pglite.close()
+      await fs.rm(storageDir, { recursive: true, force: true })
+    }
+  }
+
   try {
     await runViewport({ name: 'desktop-1440', width: 1440, height: 900 })
     await runViewport({ name: 'mobile-390', width: 390, height: 844 })
+    await runGatedCheck()
   } finally {
     await browser.close()
     if (localCleanup) await localCleanup()
