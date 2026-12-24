@@ -1,4 +1,10 @@
 import { createHero3DStudio } from './hero-3d-studio.js';
+import {
+  deriveProjectStatusLabel,
+  deriveStageDisplayLabel,
+  formatFullTime,
+  isProjectClosed,
+} from './state.js';
 import { STARTER_TEMPLATES } from './templates.js';
 
 function setText(root, selector, value) {
@@ -18,9 +24,68 @@ function normalizeCaseId(value) {
   return String(value ?? '').trim();
 }
 
+export function truncateProjectTitle(title, maxChars = 16) {
+  const clean = String(title || '').trim();
+  if (!clean) return '最近项目';
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(4, maxChars - 1)).trimEnd()}…`;
+}
+
+export function selectReturningUserState({
+  me = null,
+  projects = [],
+  rememberedProjectId = null,
+  maxRecent = 4,
+} = {}) {
+  if (!me?.authenticated || !Array.isArray(projects) || projects.length === 0) {
+    return {
+      isReturningUser: false,
+      latestProject: null,
+      recentProjects: [],
+      totalCount: 0,
+    };
+  }
+
+  const resumable = projects.filter((p) => p && p.id && !p.purgedAt);
+  if (resumable.length === 0) {
+    return {
+      isReturningUser: false,
+      latestProject: null,
+      recentProjects: [],
+      totalCount: 0,
+    };
+  }
+
+  const byRecency = [...resumable].sort((a, b) => {
+    const aClosed = isProjectClosed(a) ? 1 : 0;
+    const bClosed = isProjectClosed(b) ? 1 : 0;
+    if (aClosed !== bClosed) return aClosed - bClosed;
+    return String(b.updatedAt || b.createdAt || '').localeCompare(
+      String(a.updatedAt || a.createdAt || ''),
+    );
+  });
+
+  const remembered =
+    rememberedProjectId &&
+    byRecency.find((p) => p.id === rememberedProjectId && !isProjectClosed(p));
+  const latestProject = remembered || byRecency[0] || null;
+
+  const recentProjects = latestProject
+    ? [latestProject, ...byRecency.filter((p) => p.id !== latestProject.id)].slice(0, maxRecent)
+    : byRecency.slice(0, maxRecent);
+
+  return {
+    isReturningUser: Boolean(latestProject),
+    latestProject,
+    recentProjects,
+    totalCount: resumable.length,
+  };
+}
+
 export function createStorefrontController({
   onStartProject,
   onEnterWorkroom,
+  onResumeProject,
   onUseCaseTemplate,
 } = {}) {
   const doc = document;
@@ -33,6 +98,7 @@ export function createStorefrontController({
   let activeCase = null;
   let lastModalFocus = null;
   let filter = 'all';
+  let latestResumeProjectId = null;
 
   const listen = (element, event, handler, options) => {
     if (!element) return;
@@ -264,7 +330,138 @@ export function createStorefrontController({
     });
   }
 
-  bindClick('#btn-hero-start, [data-action="start-project"]', () => onStartProject?.());
+  function updateReturningUserView({
+    me = null,
+    projects = [],
+    rememberedProjectId = null,
+    definition = null,
+  } = {}) {
+    const info = selectReturningUserState({ me, projects, rememberedProjectId, maxRecent: 4 });
+    latestResumeProjectId = info.latestProject?.id || null;
+
+    const navEl = doc.querySelector('.sf-nav');
+    const navWorkroomBtn = doc.querySelector('#btn-nav-workroom');
+    const navNewBtn = doc.querySelector('#btn-nav-new-project');
+    const heroPrimaryBtn = doc.querySelector('#btn-hero-start');
+    const heroNewBtn = doc.querySelector('#btn-hero-new-project');
+    const heroCasesBtn = doc.querySelector('#btn-hero-cases');
+    const resumeSection = doc.querySelector('#sf-resume-section');
+    const resumeGrid = doc.querySelector('#sf-resume-grid');
+
+    navEl?.classList.toggle('has-returning-user', info.isReturningUser);
+
+    if (navWorkroomBtn) {
+      navWorkroomBtn.textContent = info.isReturningUser ? '进入工作台' : '进入工作间';
+      navWorkroomBtn.classList.toggle('is-returning-primary', info.isReturningUser);
+    }
+    if (navNewBtn) {
+      navNewBtn.classList.toggle('hidden', !info.isReturningUser);
+    }
+
+    if (heroPrimaryBtn) {
+      if (info.isReturningUser && info.latestProject) {
+        const shortTitle = truncateProjectTitle(info.latestProject.title, 16);
+        heroPrimaryBtn.textContent = `继续上次项目：${shortTitle}`;
+        heroPrimaryBtn.title = `继续上次项目：${info.latestProject.title}`;
+        heroPrimaryBtn.dataset.entryMode = 'resume';
+        heroPrimaryBtn.dataset.resumeProjectId = info.latestProject.id;
+      } else {
+        heroPrimaryBtn.textContent = '发起项目需求';
+        heroPrimaryBtn.title = '';
+        heroPrimaryBtn.dataset.entryMode = 'new';
+        delete heroPrimaryBtn.dataset.resumeProjectId;
+      }
+    }
+
+    if (heroNewBtn) {
+      heroNewBtn.classList.toggle('hidden', !info.isReturningUser);
+    }
+    if (heroCasesBtn) {
+      heroCasesBtn.classList.toggle('hidden', info.isReturningUser);
+    }
+
+    if (resumeSection && resumeGrid) {
+      if (!info.isReturningUser) {
+        resumeSection.classList.add('hidden');
+        resumeGrid.replaceChildren();
+      } else {
+        resumeSection.classList.remove('hidden');
+        resumeGrid.replaceChildren();
+        info.recentProjects.forEach((proj, idx) => {
+          const card = makeElement(
+            'button',
+            `sf-resume-card${idx === 0 ? ' is-latest' : ''}`,
+          );
+          card.type = 'button';
+          card.setAttribute('role', 'listitem');
+          card.dataset.projectId = proj.id;
+          card.title = `继续项目：${proj.title}`;
+
+          const top = makeElement('div', 'sf-resume-card-top');
+          const badges = makeElement('div', 'sf-resume-card-badges');
+          if (idx === 0) {
+            badges.append(makeElement('span', 'sf-resume-pill is-recent', '最近工作'));
+          }
+          const stageLabel =
+            deriveStageDisplayLabel(definition, proj) || deriveProjectStatusLabel(proj);
+          badges.append(
+            makeElement(
+              'span',
+              `sf-resume-pill${isProjectClosed(proj) ? ' is-done' : ''}`,
+              stageLabel,
+            ),
+          );
+          const verTag =
+            proj.latestVersion ||
+            proj.intakeData?.starterTemplateVersion ||
+            null;
+          if (verTag) {
+            badges.append(makeElement('span', 'sf-resume-ver mono', verTag));
+          }
+          top.append(badges);
+
+          const titleEl = makeElement('h3', 'sf-resume-card-title', proj.title);
+
+          const foot = makeElement('div', 'sf-resume-card-foot');
+          const timeEl = makeElement(
+            'span',
+            'sf-resume-card-time',
+            formatFullTime(proj.updatedAt || proj.createdAt),
+          );
+          const arrowEl = makeElement('span', 'sf-resume-card-cta', '继续 →');
+          foot.append(timeEl, arrowEl);
+
+          card.append(top, titleEl, foot);
+          card.addEventListener('click', () => {
+            if (typeof onResumeProject === 'function') {
+              onResumeProject(proj.id);
+            } else {
+              onEnterWorkroom?.();
+            }
+          });
+          resumeGrid.append(card);
+        });
+      }
+    }
+
+    return info;
+  }
+
+  bindClick('a.sf-brand', () => {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+  bindClick('#btn-hero-start', () => {
+    if (latestResumeProjectId) {
+      if (typeof onResumeProject === 'function') {
+        onResumeProject(latestResumeProjectId);
+      } else {
+        onEnterWorkroom?.();
+      }
+      return;
+    }
+    onStartProject?.();
+  });
+  bindClick('[data-action="start-project"]', () => onStartProject?.());
   bindClick('#btn-nav-workroom, [data-action="enter-workroom"]', () => onEnterWorkroom?.());
   bindClick('#btn-hero-cases, a[href="#cosmos-gallery"]', () => {
     doc.querySelector('#cosmos-gallery')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -328,5 +525,13 @@ export function createStorefrontController({
     listeners.splice(0).forEach((remove) => remove());
   }
 
-  return { showStorefront, showWorkroom, openCaseModal, closeCaseModal, hero3d, destroy };
+  return {
+    showStorefront,
+    showWorkroom,
+    openCaseModal,
+    closeCaseModal,
+    updateReturningUserView,
+    hero3d,
+    destroy,
+  };
 }

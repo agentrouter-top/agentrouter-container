@@ -1737,9 +1737,7 @@ export function createWorkspaceCanvasController({
     clearUpdateBanner()
     const hasUnsaved = Boolean(activeViewerHandle?.hasUnsavedChanges?.())
     if (!hasUnsaved) {
-      if (activeFile.id !== payload.fileId) {
-        void openFile(payload.fileId)
-      }
+      void openFile(payload.fileId)
       onShowToast?.(`已更新至 ${payload.version || '最新版本'}`, 'info', 2800)
       return
     }

@@ -37,6 +37,9 @@
 
         <nav class="sf-nav-links" aria-label="主导航">
           <a href="#cosmos-gallery" class="sf-nav-link">交付案例</a>
+          <button id="btn-nav-new-project" type="button" class="sf-nav-secondary hidden" data-action="start-project">
+            新建项目
+          </button>
           <button id="btn-nav-workroom" type="button" class="sf-nav-cta" data-action="enter-workroom">
             进入工作间
           </button>
@@ -53,8 +56,11 @@
           </p>
           <h1 id="sf-hero-title" class="sf-hero-title">让专业的 Agent 团队，<br />为你完成文书工作</h1>
           <div class="sf-hero-actions">
-            <button id="btn-hero-start" type="button" class="sf-btn-primary" data-action="start-project">
+            <button id="btn-hero-start" type="button" class="sf-btn-primary" data-hero-primary="true">
               发起项目需求
+            </button>
+            <button id="btn-hero-new-project" type="button" class="sf-btn-secondary hidden" data-action="start-project">
+              新建项目
             </button>
             <a id="btn-hero-cases" href="#cosmos-gallery" class="sf-btn-secondary">浏览真实交付案例 ↓</a>
           </div>
@@ -189,6 +195,25 @@
             aria-atomic="true"
           ></span>
         </div>
+      </section>
+
+      <!-- ---------------- Returning User Quick-Resume Strip (hidden for new users) ---------------- -->
+      <section id="sf-resume-section" class="sf-resume-section hidden" aria-labelledby="sf-resume-title">
+        <div class="sf-resume-head">
+          <div class="sf-resume-head-copy">
+            <span class="sf-resume-kicker">Continue Working · 我的近期项目</span>
+            <h2 id="sf-resume-title" class="sf-resume-title">继续上次工作</h2>
+          </div>
+          <div class="sf-resume-head-actions">
+            <button id="btn-resume-new-project" type="button" class="sf-resume-new-btn" data-action="start-project">
+              + 新建项目
+            </button>
+            <button id="btn-resume-workspace" type="button" class="sf-resume-all-btn" data-action="enter-workroom">
+              进入工作台 →
+            </button>
+          </div>
+        </div>
+        <div id="sf-resume-grid" class="sf-resume-grid" role="list" aria-label="近期项目列表"></div>
       </section>
 
       <!-- ---------------- Cosmos Works Wall ---------------- -->

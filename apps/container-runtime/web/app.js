@@ -37,7 +37,7 @@ import {
   countTemplatePlaceholders,
   getStarterTemplateById,
 } from './modules/templates.js'
-import { createStorefrontController } from './modules/storefront.js'
+import { createStorefrontController, selectReturningUserState } from './modules/storefront.js'
 import {
   renderFrontdeskStatus,
   renderStudioProgressDrawer,
@@ -154,6 +154,41 @@ function loadRememberedProjectId() {
     return localStorage.getItem(LAST_PROJECT_STORAGE_KEY) || null
   } catch {
     return null
+  }
+}
+
+function syncBrowserUrl({
+  layer = state.layer,
+  viewMode = state.viewMode,
+  projectId = state.activeProjectId,
+} = {}) {
+  if (typeof window === 'undefined' || !window.history?.replaceState) return
+  try {
+    const url = new URL(window.location.href)
+    if (layer === 'workroom') {
+      if (viewMode === 'workroom' && projectId) {
+        url.searchParams.set('project', projectId)
+        url.searchParams.delete('view')
+      } else if (viewMode === 'welcome') {
+        url.searchParams.delete('project')
+        url.searchParams.set('view', 'new')
+      } else {
+        url.searchParams.delete('project')
+        url.searchParams.set('view', 'workroom')
+      }
+      if (url.hash === '#workroom') url.hash = ''
+    } else {
+      url.searchParams.delete('project')
+      url.searchParams.delete('view')
+      if (url.hash === '#workroom') url.hash = ''
+    }
+    const next = `${url.pathname}${url.search}${url.hash}`
+    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
+    if (next !== current) {
+      window.history.replaceState({}, '', next)
+    }
+  } catch {
+    // ignore history errors in restricted WebViews
   }
 }
 
@@ -287,13 +322,23 @@ function openDrawer(drawerId) {
 }
 
 function renderStorefrontNavCta() {
+  if (storefront?.updateReturningUserView) {
+    storefront.updateReturningUserView({
+      me: state.me,
+      projects: state.projects,
+      rememberedProjectId: loadRememberedProjectId(),
+      definition: state.definition,
+    })
+    return
+  }
   const btn = el('btn-nav-workroom')
   if (!btn) return
-  const hasOpenProject =
-    Boolean(state.me?.authenticated) &&
-    Array.isArray(state.projects) &&
-    state.projects.some((p) => !isProjectClosed(p))
-  btn.textContent = hasOpenProject ? '回到我的项目' : '进入工作间'
+  const info = selectReturningUserState({
+    me: state.me,
+    projects: state.projects,
+    rememberedProjectId: loadRememberedProjectId(),
+  })
+  btn.textContent = info.isReturningUser ? '进入工作台' : '进入工作间'
 }
 
 function setComposerMode(mode) {
@@ -418,6 +463,7 @@ function returnToStorefrontLayer() {
   workspaceCanvas?.close()
   stopActiveVoicePlayback()
   state.layer = 'storefront'
+  syncBrowserUrl({ layer: 'storefront', viewMode: state.viewMode, projectId: null })
   renderStorefrontNavCta()
   storefront?.showStorefront()
 }
@@ -866,6 +912,7 @@ function startFreshConsultationView() {
   showBanner('')
   enterWorkroomLayer()
   setViewMode('welcome')
+  syncBrowserUrl({ layer: 'workroom', viewMode: 'welcome', projectId: null })
   renderWelcomeTemplateGallery()
   refreshFrontdeskIndicator()
   refreshAccountAndProjectDrawers()
@@ -924,6 +971,7 @@ async function startProjectFromTemplate(templateOrId) {
 
     enterWorkroomLayer()
     setViewMode('workroom')
+    syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId: project.id })
     renderWorkroomChrome()
     renderTimeline()
     connectWorkroomSse(project.id)
@@ -946,6 +994,10 @@ async function startProjectFromTemplate(templateOrId) {
 }
 
 function openQuickUploadView() {
+  state.preQuickUploadView =
+    state.viewMode === 'workroom' && state.activeProjectId && state.activeProject
+      ? 'workroom'
+      : 'welcome'
   enterWorkroomLayer()
   renderQuickUploadView({
     definition: state.definition,
@@ -955,6 +1007,7 @@ function openQuickUploadView() {
   })
   el('quick-upload-error')?.classList.add('hidden')
   setViewMode('quick-upload')
+  syncBrowserUrl({ layer: 'workroom', viewMode: 'quick-upload', projectId: null })
 }
 
 // ---- Session & Data Refresh ------------------------------------------------------------------------------
@@ -1300,6 +1353,7 @@ async function openProject(projectId) {
 
   enterWorkroomLayer()
   setViewMode('workroom')
+  syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId })
   renderWorkroomChrome()
   renderTimeline()
   refreshAccountAndProjectDrawers()
@@ -1615,6 +1669,7 @@ async function handleUploadProjectFiles(pickedFiles) {
       rememberActiveProjectId(targetProjectId)
       enterWorkroomLayer()
       setViewMode('workroom')
+      syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId: targetProjectId })
       renderWorkroomChrome()
       renderTimeline()
       connectWorkroomSse(targetProjectId)
@@ -3237,10 +3292,18 @@ function bindListeners() {
     showToast('直接在下方输入需求、切换语音或上传材料，即可从零开始定制', 'info', 3400)
   })
   el('btn-quick-back')?.addEventListener('click', () => {
-    if (state.activeProjectId && state.activeProject) {
+    if (
+      state.preQuickUploadView === 'workroom' &&
+      state.activeProjectId &&
+      state.activeProject
+    ) {
       setViewMode('workroom')
-    } else if (state.projects.length > 0 && !state.activeProjectId) {
-      void openProject(state.projects[0].id)
+      syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId: state.activeProjectId })
+      renderWorkroomChrome()
+      if (window.innerWidth >= 1024 && !workspaceCanvas?.isOpen()) {
+        const defaultTarget = workspaceCanvas?.getDefaultOpenFile()
+        if (defaultTarget) void openFileInWorkspaceCanvas(defaultTarget)
+      }
     } else {
       startFreshConsultationView()
     }
@@ -3427,11 +3490,13 @@ async function enterWorkroomSmart() {
     setViewMode('oidc-gate')
     return
   }
-  if (state.me?.authenticated && state.projects.length > 0) {
-    const remembered = loadRememberedProjectId()
-    const target =
-      (remembered && state.projects.find((p) => p.id === remembered)) || state.projects[0]
-    await openProject(target.id)
+  const returning = selectReturningUserState({
+    me: state.me,
+    projects: state.projects,
+    rememberedProjectId: loadRememberedProjectId(),
+  })
+  if (returning.isReturningUser && returning.latestProject) {
+    await openProject(returning.latestProject.id)
   } else {
     startFreshConsultationView()
   }
@@ -3520,6 +3585,13 @@ async function init() {
     onEnterWorkroom: () => {
       void enterWorkroomSmart()
     },
+    onResumeProject: (projectId) => {
+      if (projectId) {
+        void openProject(projectId).catch(() => enterWorkroomSmart())
+      } else {
+        void enterWorkroomSmart()
+      }
+    },
     onUseCaseTemplate: (caseItem) => {
       void startProjectFromTemplate(caseItem)
     },
@@ -3556,7 +3628,27 @@ async function init() {
   })
 
   const params = new URLSearchParams(window.location.search)
-  if (
+  const requestedProjectId = params.get('project')?.trim() || ''
+  if (requestedProjectId) {
+    if (!state.me?.authenticated && state.me?.authMode === 'oidc') {
+      if (api.isSafeRedirectUrl(state.me.oidcLoginUrl)) {
+        el('oidc-login-link')?.setAttribute('href', state.me.oidcLoginUrl)
+      }
+      enterWorkroomLayer()
+      setViewMode('oidc-gate')
+    } else if (state.me?.authenticated) {
+      try {
+        await openProject(requestedProjectId)
+        await checkReturningTopupOrder()
+      } catch {
+        await enterWorkroomSmart()
+      }
+    } else {
+      await enterWorkroomSmart()
+    }
+  } else if (params.get('view') === 'new') {
+    startFreshConsultationView()
+  } else if (
     params.get('view') === 'workroom' ||
     params.get('topupOrder') ||
     window.location.hash === '#workroom'
