@@ -1017,14 +1017,16 @@ async function main() {
     } finally {
       // Purge all disposable guest test projects when running against a live deployment!
       if (!isLocal && createdProjectIds.size > 0) {
+        const purged = []
         for (const pid of createdProjectIds) {
           try {
-            await context.request.delete(`${baseUrl}/api/container/v1/projects/${pid}`)
+            const res = await context.request.delete(`${baseUrl}/api/container/v1/projects/${pid}/purge`)
+            purged.push(`${pid}:${res.status()}`)
           } catch {
-            // best-effort purge
+            purged.push(`${pid}:err`)
           }
         }
-        console.log(`[${vp.name}] Purged ${createdProjectIds.size} disposable test project(s): ${Array.from(createdProjectIds).join(', ')}`)
+        console.log(`[${vp.name}] Purged ${createdProjectIds.size} disposable test project(s): ${purged.join(', ')}`)
       }
       await context.close()
     }
