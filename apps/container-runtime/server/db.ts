@@ -443,6 +443,37 @@ const SCHEMA_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_approval_callbacks_pending
      ON approval_callbacks (next_attempt_at, id)
      WHERE status IN ('pending', 'failed')`,
+
+  `CREATE TABLE IF NOT EXISTS ai_invite_codes (
+    code TEXT PRIMARY KEY,
+    max_uses INTEGER NOT NULL DEFAULT 100 CHECK (max_uses > 0),
+    used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+    label TEXT,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS ai_invite_redemptions (
+    subject TEXT PRIMARY KEY,
+    code TEXT NOT NULL REFERENCES ai_invite_codes(code) ON DELETE RESTRICT,
+    redeemed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS business_sync_state (
+    id TEXT PRIMARY KEY,
+    source_seq BIGINT NOT NULL DEFAULT 0,
+    source_epoch TEXT NOT NULL,
+    last_checksum TEXT,
+    last_synced_at TIMESTAMPTZ,
+    last_status INTEGER,
+    last_error TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_project_usage_reports_created_subject
+     ON project_usage_reports (created_at DESC, subject)`,
 ]
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {

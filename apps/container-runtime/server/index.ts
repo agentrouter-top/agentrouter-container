@@ -1,7 +1,9 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
+import { AiAccessGateService } from './access-gate.ts'
 import { AuthService } from './auth.ts'
+import { StoreBusinessSyncReporter } from './business-sync.ts'
 import { loadRuntimeConfig, type RuntimeConfig } from './config.ts'
 import { bootstrapSchema, createDatabasePool } from './db.ts'
 import { createContainerRuntimeServer, type ContainerRuntimeServer } from './http.ts'
@@ -13,6 +15,8 @@ import { startTelemetryWorker } from './telemetry.ts'
 export interface RunningContainerRuntime {
   config: RuntimeConfig
   store: ContainerStore
+  accessGate: AiAccessGateService
+  businessSyncReporter: StoreBusinessSyncReporter
   server: ContainerRuntimeServer
   baseUrl: string
   close: () => Promise<void>
@@ -113,15 +117,26 @@ export async function startContainerRuntime(
       storage,
       container: config.container,
       autoGrantStarterCredits: config.autoGrantStarterCredits,
+      aiAccessGateMode: config.aiAccessGate.mode,
       executionMode: config.executionMode,
       signalIntake: config.signalIntake,
       approvalCallback: config.approvalCallback,
       delegationLevelOverride: config.delegationLevelOverride,
     })
 
+    const accessGate = new AiAccessGateService(pool, config.aiAccessGate, {
+      container: config.container,
+      executionMode: config.executionMode,
+      containerAppId: config.containerAppId,
+    })
+
+    const businessSyncReporter = new StoreBusinessSyncReporter(pool, config)
+    store.setBusinessMutationHook(() => businessSyncReporter.notifyMutation())
+
     await runWithDbRetry(async () => {
       await bootstrapSchema(pool)
       await store.syncContainerConfig()
+      await accessGate.syncConfiguredInviteCodes()
     }, options.dbRetry)
 
     const auth = new AuthService({
@@ -133,21 +148,31 @@ export async function startContainerRuntime(
       oidc: config.oidc,
     })
 
-    const server = createContainerRuntimeServer({ config, store, auth })
+    const server = createContainerRuntimeServer({
+      config,
+      store,
+      auth,
+      accessGate,
+      businessSyncReporter,
+    })
     const baseUrl = await server.start()
     const telemetryWorker = startTelemetryWorker(pool, config)
+    businessSyncReporter.start()
     const approvalCallbackWorker = startApprovalCallbackWorker(pool, config, store)
 
     let closed = false
     return {
       config,
       store,
+      accessGate,
+      businessSyncReporter,
       server,
       baseUrl,
       close: async () => {
         if (closed) return
         closed = true
         approvalCallbackWorker.stop()
+        businessSyncReporter.stop()
         telemetryWorker.stop()
         await server.stop()
         await pool.end()

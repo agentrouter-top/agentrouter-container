@@ -428,12 +428,12 @@ describe('agent-bridge autonomous watch daemon E2E', () => {
     expect(savedState1!.lastHandledSeq).toBe(1) // mock runner posted clarification_form as seq 1
     expect(savedState1!.turnCount).toBe(1)
 
-    // Verify file was synced into sandbox
-    const syncedFile = await readFile(
-      path.join(getProjectSandboxDir(workDir, project.id), 'inputs', 'brief', 'spec.txt'),
-      'utf8',
-    )
-    expect(syncedFile).toBe('Initial customer brief')
+    // Verify Cloud-First default mode keeps customer files off host disk & lists them in Cloud Space Map!
+    expect(callsAfterTurn1[0]!.promptText).toContain('Cloud Space Map (MCP Direct Access)')
+    expect(callsAfterTurn1[0]!.promptText).toContain('inputs/brief/spec.txt')
+    await expect(
+      readFile(path.join(getProjectSandboxDir(workDir, project.id), 'inputs', 'brief', 'spec.txt'), 'utf8'),
+    ).rejects.toThrow()
 
     // Idle poll: 0 new runs
     const sweepIdle = await daemon1.pollOnce({ waitForRuns: true })
@@ -2060,9 +2060,9 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
     expect(consultUnpaidPrompt).toContain('5400ms')
     expect(consultUnpaidPrompt).toContain('read_file')
     expect(consultUnpaidPrompt).toContain('Worker Voice Context Handoff')
-    expect(consultUnpaidPrompt).toContain('Consult-First Consultant Rules (Pre-Payment')
+    expect(consultUnpaidPrompt).toContain('Native CLI Workspace & MCP Discipline')
     expect(consultUnpaidPrompt).toContain('确认下单并付款')
-    expect(consultUnpaidPrompt).toContain('DO NOT DISPATCH HEAVY WORK YET')
+    expect(consultUnpaidPrompt).toContain('Consult upload is locked')
 
     const zeroCostConsultPrompt = buildFrontdeskPrompt({
       container: {
@@ -2113,11 +2113,8 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
       voiceAttachments: [],
     })
 
-    expect(zeroCostConsultPrompt).toContain('"credits": 0')
-    expect(zeroCostConsultPrompt).toContain('¥0')
-    expect(zeroCostConsultPrompt).toContain('requireCreditHold: false')
     expect(zeroCostConsultPrompt).toContain('确认并开始')
-    expect(zeroCostConsultPrompt).toContain('Consult-First Pre-Confirmation Rules (Zero-Cost / ¥0')
+    expect(zeroCostConsultPrompt).toContain('Consult upload is locked')
     expect(zeroCostConsultPrompt).not.toContain('29900')
     expect(zeroCostConsultPrompt).not.toContain('¥299')
     expect(zeroCostConsultPrompt).not.toContain('Warmly')
@@ -2169,8 +2166,8 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
       workerRunningNow: false,
       customInstructions: null,
     })
-    expect(consultUnlockedNoDocsPrompt).toContain('Consult-First Post-Payment Rules (Upload Unlocked)')
-    expect(consultUnlockedNoDocsPrompt).toContain('WAIT FOR MATERIALS BEFORE DISPATCHING')
+    expect(consultUnlockedNoDocsPrompt).toContain('uploadUnlocked=true')
+    expect(consultUnlockedNoDocsPrompt).toContain('Native CLI Workspace & MCP Discipline')
     expect(hasNonVoiceInputFiles({ downloaded: [], skipped: voiceOnlySkipped })).toBe(false)
     expect(
       hasNonVoiceInputFiles({
@@ -2221,8 +2218,8 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
       workerRunningNow: false,
       customInstructions: null,
     })
-    expect(directPrompt).toContain('DISPATCH HEAVY WORK TO STUDIO TEAM')
-    expect(directPrompt).not.toContain('Consult-First Consultant Rules')
+    expect(directPrompt).toContain('container_dispatch_specialist')
+    expect(directPrompt).not.toContain('Consult upload is locked')
 
     const singleWatchPrompt = buildWatchPrompt({
       container: null,
@@ -2299,7 +2296,7 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
       }),
     )?.toMatchObject({ taskType: 'draft', source: 'safety_net' })
 
-    // Post-unlock non-voice file upload triggers safety-net analyze dispatch when Frontdesk forgets
+    // Native CLI discipline: raw file upload does NOT auto-dispatch via safety-net; CLI Agent decides via MCP
     const docUploadEvent = [
       {
         seq: 8,
@@ -2329,7 +2326,7 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
         hasNonVoiceInputs: true,
         workerRunningNow: false,
       }),
-    )?.toMatchObject({ taskType: 'analyze', source: 'safety_net' })
+    ).toBeNull()
 
     // Locked consult project or already-running worker does NOT auto-dispatch
     expect(
@@ -3221,9 +3218,8 @@ describe('agent-bridge usage metering, transcript extraction, dirty retry & quot
       customInstructions: null,
     })
 
-    expect(prompt).toContain('Direct Collaboration Rules (Pay-As-You-Go / Active Monthly Pass')
-    expect(prompt).toContain('Do NOT demand upfront payment or post a quote-lock `approval_gate` card')
-    expect(prompt).toContain('项目空间')
+    expect(prompt).toContain('Native CLI Workspace & MCP Discipline')
+    expect(prompt).toContain('container_space_read')
     expect(prompt).not.toContain('确认下单并付款')
 
     // Verify watch daemon skips a project with quotaStatus === 'blocked_member_limit' cleanly (0 runs!)
@@ -3413,17 +3409,20 @@ describe('agent-bridge usage metering, transcript extraction, dirty retry & quot
     expect(workerTurn.promptText).toContain('deliverables/v1.0/智慧园区运维技术标_范本.md')
     expect(workerTurn.promptText).toContain('[待替换：...]')
 
-    // Verify v0.1 starter template file was actually synced locally into the sandbox
-    const localStarter = await readFile(
-      path.join(
-        getProjectSandboxDir(workDir, project.id),
-        'deliverables',
-        'v0.1',
-        '智慧园区运维技术标_范本.md',
+    // Verify Cloud-First mode did NOT sync customer deliverables to host disk — instead surfaces fileId in Cloud Space Map!
+    expect(frontdeskTurn.promptText).toContain('Cloud Space Map (MCP Direct Access)')
+    expect(frontdeskTurn.promptText).toContain(`fileId=\`${starterFile.id}\``)
+    await expect(
+      readFile(
+        path.join(
+          getProjectSandboxDir(workDir, project.id),
+          'deliverables',
+          'v0.1',
+          '智慧园区运维技术标_范本.md',
+        ),
+        'utf8',
       ),
-      'utf8',
-    )
-    expect(localStarter).toContain('[待替换：招标单位名称]')
+    ).rejects.toThrow()
 
     // Direct helper verification
     expect(extractStarterTemplateInfo(frontdeskTurn.project)).toEqual({
@@ -3651,8 +3650,8 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
 
     expect(frontdeskPrompt).toContain('inputs/dropped-notes.txt')
     expect(frontdeskPrompt).toContain('read_file')
-    expect(frontdeskPrompt).toContain('INSPECT SPACE FILES DIRECTLY')
-    expect(frontdeskPrompt).toContain('CLEAN CUSTOMER-FACING OUTPUT')
+    expect(frontdeskPrompt).toContain('container_space_read')
+    expect(frontdeskPrompt).toContain('3 Crisp Boundaries')
     expect(frontdeskPrompt).not.toContain('without reading extra schemas or heavy project files')
 
     const workerPrompt = buildWorkerPrompt({
@@ -3699,8 +3698,8 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
       conversationId: null,
       customInstructions: null,
     })
-    expect(workerPrompt).toContain('CLEAN CUSTOMER-FACING OUTPUT')
-    expect(workerPrompt).toContain('file:///...')
+    expect(workerPrompt).toContain('Background Studio Execution Discipline')
+    expect(workerPrompt).toContain('zero internal paths/IDs/role slugs')
 
     // PAYG / metered compute billing MUST forbid false free-trial claims in both Frontdesk & Worker prompts
     const paygContainer = {
@@ -3781,10 +3780,9 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
       conversationId: null,
       customInstructions: null,
     })
-    expect(paygFrontdesk).toContain('NO FALSE FREE-TRIAL CLAIMS')
-    expect(paygFrontdesk).toContain('按实际算力计费')
-    expect(paygWorker).toContain('NO FALSE FREE-TRIAL CLAIMS')
-    expect(paygWorker).toContain('按实际算力计费')
+    expect(paygFrontdesk).toContain('内测期免费')
+    expect(paygFrontdesk).toContain('免费 ¥0')
+    expect(paygWorker).toContain('no false free-trial claims')
   })
 
   it('sanitizes customer-facing coordinator, team_activity, canvas_activity, and studioStatus summaries with zero internal token leaks', async () => {

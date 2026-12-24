@@ -46,6 +46,7 @@ import { BRIDGE_MCP_TOOL_COUNT } from './tools.ts'
 export type WatchRunnerKind = 'agy' | 'claude' | 'codex' | 'custom'
 export type WatchMode = 'dual' | 'single'
 export type WatchLane = 'frontdesk' | 'worker' | 'single'
+export type WatchWorkspaceMode = 'cloud_mcp' | 'legacy_sync'
 
 export type StudioDispatchTaskType =
   | 'analyze'
@@ -121,6 +122,7 @@ export interface WatchConfig {
   workDir: string
   runner: WatchRunnerKind
   mode?: WatchMode
+  workspaceMode?: WatchWorkspaceMode
   model?: string
   frontdeskModel?: string
   workerModel?: string
@@ -198,6 +200,8 @@ export interface RunnerTurnUsage {
 export interface RunnerTurnRequest {
   project: Project
   sandboxDir: string
+  turnTempDir?: string
+  workspaceMode?: WatchWorkspaceMode
   promptFile: string
   promptText: string
   conversationId: string | null
@@ -406,7 +410,12 @@ export function isSubstantiveAgentEvent(evt: ProjectEvent): boolean {
 }
 
 export function isActionableIntakeEvent(evt: ProjectEvent): boolean {
-  if (evt.actor.role === 'customer') return true
+  if (evt.actor.role === 'customer') {
+    // Decoupled "精装修 CLI" paradigm: raw inline annotations are STAGED silently (0 turns, 0 tokens).
+    // Only explicit turn submissions (text, card_response, annotation_batch) wake the agent!
+    if (evt.payload.kind === 'annotation') return false
+    return true
+  }
   if (evt.actor.role === 'system' && evt.payload.kind === 'signal_received') return true
   return false
 }
@@ -545,6 +554,10 @@ export function isWatchRunnerKind(value: string): value is WatchRunnerKind {
 
 export function isWatchMode(value: string): value is WatchMode {
   return value === 'dual' || value === 'single'
+}
+
+export function isWatchWorkspaceMode(value: string): value is WatchWorkspaceMode {
+  return value === 'cloud_mcp' || value === 'legacy_sync'
 }
 
 /**
@@ -857,6 +870,8 @@ function buildRunnerEnv(
     AR_SESSION_ID: req.conversationId ?? '',
     AR_TURN_REASON: req.reason,
     AR_WATCH_LANE: req.lane ?? 'single',
+    AR_WATCH_WORKSPACE_MODE: req.workspaceMode ?? config.workspaceMode ?? 'cloud_mcp',
+    AR_TURN_TEMP_DIR: req.turnTempDir ?? '',
     AR_WATCH_EFFECTIVE_MODEL: effectiveModel ?? '',
     AR_WATCH_STRICT_ISOLATION: (req.strictIsolation ?? config.strictIsolation) ? '1' : '0',
     AR_STUDIO_DISPATCH_TYPE: req.dispatch?.taskType ?? '',
@@ -2665,11 +2680,10 @@ export function sanitizeWatchCustomerSummary(
 }
 
 /**
- * Lightweight safety-net detector: if the Frontdesk forgot to write `.ar-studio-dispatch.json`
- * or call `container_dispatch_specialist` on an unambiguous teamwork trigger (`approval_gate`
- * approved/revise, `deliverable_bundle` `request_changes`, non-voice file uploads, non-approve
- * `annotation` / `annotation_batch` markers, or explicit artifact modification/analysis requests
- * when editable artifacts exist), synthesize a clean dispatch so teamwork is never dropped.
+ * Minimal deterministic safety-net detector: ONLY handles explicit structured `card_response`
+ * workflow transitions (`approval_gate` approved/revision, `deliverable_bundle` `request_changes`).
+ * Fragile keyword-guessing heuristics and raw annotation/file auto-dispatches have been removed
+ * in favor of native CLI Agent judgment and explicit staged-context submission.
  */
 export function detectSafetyNetDispatch(
   newCustomerEvents: readonly ProjectEvent[],
@@ -2694,7 +2708,7 @@ export function detectSafetyNetDispatch(
       const commentNote = p.comment ? ` — customer note: ${p.comment}` : ''
       return {
         taskType: 'draft',
-        summary: `Safety-net dispatch: customer approved approval_gate card ${p.cardId}${holdNote}${commentNote}. Proceed with full deliverable production and publish via container_publish_deliverables.`,
+        summary: `Customer approved approval_gate card ${p.cardId}${holdNote}${commentNote}. Proceed with deliverable production and publish via container_publish_deliverables.`,
         requestedAt: new Date().toISOString(),
         triggerEventSeqs: [evt.seq],
         source: 'safety_net',
@@ -2710,7 +2724,7 @@ export function detectSafetyNetDispatch(
       const commentNote = p.comment ? ` — requested changes: ${p.comment}` : ''
       return {
         taskType: 'revise',
-        summary: `Safety-net dispatch: customer requested revisions on deliverable_bundle card ${p.cardId}${holdNote}${attachNote}${commentNote}. Execute revisions and publish updated deliverables.`,
+        summary: `Customer requested revisions on deliverable_bundle card ${p.cardId}${holdNote}${attachNote}${commentNote}. Execute revisions and publish updated deliverables.`,
         requestedAt: new Date().toISOString(),
         triggerEventSeqs: [evt.seq],
         source: 'safety_net',
@@ -2721,104 +2735,9 @@ export function detectSafetyNetDispatch(
       const commentNote = p.comment ? ` — requested outline adjustments: ${p.comment}` : ''
       return {
         taskType: 'revise',
-        summary: `Safety-net dispatch: customer requested revisions on approval_gate card ${p.cardId}${commentNote}. Update plan/scope and post revised approval_gate.`,
+        summary: `Customer requested revisions on approval_gate card ${p.cardId}${commentNote}. Update plan/scope and post revised approval_gate.`,
         requestedAt: new Date().toISOString(),
         triggerEventSeqs: [evt.seq],
-        source: 'safety_net',
-      }
-    }
-  }
-
-  // Secondary safety net: customer submitted non-approve annotations or annotation_batch
-  if (!options?.workerRunningNow && options?.project?.uploadUnlocked !== false) {
-    const annIds: string[] = []
-    const annSeqs: number[] = []
-    const annDetails: string[] = []
-    for (const evt of newCustomerEvents) {
-      if (evt.actor.role !== 'customer') continue
-      if (evt.payload.kind === 'annotation' && evt.payload.intent !== 'approve') {
-        annIds.push(evt.payload.annotationId)
-        annSeqs.push(evt.seq)
-        const quote = evt.payload.anchor.locator.exact
-          ? `"${evt.payload.anchor.locator.exact.slice(0, 80)}"`
-          : evt.payload.anchor.targetId
-        annDetails.push(
-          `${evt.payload.presetLabel}(${quote})${evt.payload.comment ? `: ${evt.payload.comment.slice(0, 120)}` : ''}`,
-        )
-      } else if (
-        evt.payload.kind === 'annotation_batch' &&
-        evt.payload.triageDecision !== 'auto_ack'
-      ) {
-        annIds.push(...evt.payload.annotationIds)
-        annSeqs.push(evt.seq)
-        if (evt.payload.summary) annDetails.push(evt.payload.summary.slice(0, 150))
-      }
-    }
-    if (annIds.length > 0) {
-      const uniqueIds = Array.from(new Set(annIds))
-      return {
-        taskType: 'revise',
-        annotationIds: uniqueIds,
-        summary: `Safety-net annotation teamwork dispatch (${uniqueIds.length} annotation(s)): ${annDetails.join('; ') || 'Address customer annotations and publish revised deliverables.'}`,
-        requestedAt: new Date().toISOString(),
-        triggerEventSeqs: annSeqs,
-        source: 'safety_net',
-      }
-    }
-  }
-
-  // Tertiary safety net: customer uploaded one or more non-voice material files in an unlocked
-  // project while no background worker is running, and Frontdesk forgot to write a dispatch file.
-  if (!options?.workerRunningNow && options?.project?.uploadUnlocked !== false) {
-    const uploadedFilenames: string[] = []
-    const triggerSeqs: number[] = []
-    let latestBody = ''
-    for (const evt of newCustomerEvents) {
-      if (evt.actor.role !== 'customer' || evt.payload.kind !== 'text') continue
-      const docAtts = evt.payload.attachments.filter(att => !isVoiceEventAttachment(att))
-      if (docAtts.length === 0) continue
-      triggerSeqs.push(evt.seq)
-      for (const att of docAtts) {
-        uploadedFilenames.push(att.filename)
-      }
-      if (evt.payload.body.trim()) {
-        latestBody = evt.payload.body.trim()
-      }
-    }
-    if (uploadedFilenames.length > 0) {
-      const bodyNote = latestBody ? ` Customer note: ${latestBody.slice(0, 300)}` : ''
-      return {
-        taskType: 'analyze',
-        summary: `Safety-net dispatch: customer uploaded project materials (${uploadedFilenames.join(', ')}). Read inputs/ and timeline context, complete analysis/drafting, and publish deliverables via container_publish_deliverables.${bodyNote}`,
-        requestedAt: new Date().toISOString(),
-        triggerEventSeqs: triggerSeqs,
-        source: 'safety_net',
-      }
-    }
-  }
-
-  // Quaternary safety net: customer sent explicit artifact modification / restructuring / analysis
-  // instructions on an unlocked project that already has deliverables/ or working/ artifacts.
-  if (
-    !options?.workerRunningNow &&
-    options?.project?.uploadUnlocked !== false &&
-    (options?.hasDeliverableOrWorkingArtifacts || options?.hasNonVoiceInputs)
-  ) {
-    const editTexts: string[] = []
-    const triggerSeqs: number[] = []
-    for (const evt of newCustomerEvents) {
-      if (evt.actor.role !== 'customer' || evt.payload.kind !== 'text') continue
-      if (isExplicitArtifactEditOrAnalysisDirective(evt.payload.body)) {
-        triggerSeqs.push(evt.seq)
-        editTexts.push(evt.payload.body.trim().slice(0, 400))
-      }
-    }
-    if (editTexts.length > 0) {
-      return {
-        taskType: 'revise',
-        summary: `Safety-net artifact edit dispatch: customer requested revisions/analysis on existing project artifacts — ${editTexts.join(' | ')}`,
-        requestedAt: new Date().toISOString(),
-        triggerEventSeqs: triggerSeqs,
         source: 'safety_net',
       }
     }
@@ -2835,7 +2754,25 @@ export function formatEventForPrompt(event: ProjectEvent): string {
       p.attachments.length > 0
         ? `\n  Attachments: ${p.attachments.map(a => `${a.filename} (${a.fileId}, kind=${a.kind ?? 'file'}${a.durationMs !== undefined ? `, durationMs=${a.durationMs}` : ''}, ${a.bytes} bytes)`).join(', ')}`
         : ''
-    return `${header} [text]\n  ${p.body.replace(/\r?\n/g, '\n  ')}${attachNote}`
+    const meta = p.meta && typeof p.meta === 'object' ? (p.meta as Record<string, unknown>) : null
+    const stagedAnns = Array.isArray(meta?.stagedAnnotationIds)
+      ? (meta!.stagedAnnotationIds as unknown[]).filter((v): v is string => typeof v === 'string' && v.length > 0)
+      : []
+    const stagedFiles = Array.isArray(meta?.stagedFileIds)
+      ? (meta!.stagedFileIds as unknown[]).filter((v): v is string => typeof v === 'string' && v.length > 0)
+      : []
+    const stagedNoteParts: string[] = []
+    if (stagedAnns.length > 0) {
+      stagedNoteParts.push(
+        `\n  StagedAnnotationIds (${stagedAnns.length}): ${JSON.stringify(stagedAnns)} — inspect via container_list_annotations and resolve via container_resolve_annotations`,
+      )
+    }
+    if (stagedFiles.length > 0) {
+      stagedNoteParts.push(
+        `\n  StagedFileIds (${stagedFiles.length}): ${JSON.stringify(stagedFiles)} — inspect via container_space_read (or container_space_fetch_local for binaries)`,
+      )
+    }
+    return `${header} [text]\n  ${p.body.replace(/\r?\n/g, '\n  ')}${attachNote}${stagedNoteParts.join('')}`
   }
   if (p.kind === 'card_response') {
     const parts: string[] = [
@@ -2979,7 +2916,9 @@ export type PromptSyncResult = Omit<
       | 'sharedSkipped'
       | 'prunedSharedFiles'
     >
-  >
+  > & {
+    cloudMode?: boolean
+  }
 
 export interface StarterTemplateContextInfo {
   templateId: string | null
@@ -3092,21 +3031,21 @@ export function appendWorkspaceSpaceMapSection(
   lines: string[],
   syncResult: Pick<
     PromptSyncResult,
-    'downloaded' | 'skipped' | 'sharedStudioCount' | 'sharedCustomerCount' | 'sharedFiles'
+    'downloaded' | 'skipped' | 'sharedStudioCount' | 'sharedCustomerCount' | 'sharedFiles' | 'cloudMode'
   >,
 ): void {
   const studioCount = syncResult.sharedStudioCount ?? 0
   const customerCount = syncResult.sharedCustomerCount ?? 0
   const sharedList = syncResult.sharedFiles ?? []
+  const isCloudMode = Boolean(syncResult.cloudMode)
 
-  // Combine newly downloaded and previously synced (skipped) project files, deduplicated by localPath
-  const seenLocalPaths = new Set<string>()
+  const seenKeys = new Set<string>()
   const projectFiles: SyncStateFileEntry[] = []
   for (const entry of [...(syncResult.downloaded ?? []), ...(syncResult.skipped ?? [])]) {
     if (isInternalOrVoiceSyncEntry(entry)) continue
-    const dedupKey = path.normalize(entry.localPath)
-    if (seenLocalPaths.has(dedupKey)) continue
-    seenLocalPaths.add(dedupKey)
+    const dedupKey = isCloudMode ? `${entry.fileId}:${entry.area}:${entry.remotePath}` : path.normalize(entry.localPath)
+    if (seenKeys.has(dedupKey)) continue
+    seenKeys.add(dedupKey)
     projectFiles.push(entry)
   }
 
@@ -3126,57 +3065,67 @@ export function appendWorkspaceSpaceMapSection(
   const deliverablesFiles = projectFiles.filter((f) => f.area === 'deliverables')
 
   lines.push('')
-  lines.push('## Workspace Space Map (Dual-Layer Spaces)')
+  lines.push(isCloudMode ? '## Cloud Space Map (MCP Direct Access)' : '## Workspace Space Map (Dual-Layer Spaces)')
+
+  const fmtProjFile = (prefix: string, f: SyncStateFileEntry) => {
+    const cleanRemote = f.remotePath.replace(/\\/g, '/')
+    return isCloudMode
+      ? `  - \`${prefix}/${cleanRemote}\` (fileId=\`${f.fileId}\`, ${f.bytes} bytes)`
+      : `  - \`${prefix}/${cleanRemote}\` (${f.bytes} bytes, localPath=\`${f.localPath}\`)`
+  }
 
   if (inputsFiles.length > 0) {
     lines.push(
-      `- \`inputs/\` (当前项目空间 — 客户上传/拖入的资料，共 ${inputsFiles.length} 个文件，可直接 \`read_file\` 查看)`,
+      `- \`inputs/\` (项目资料，共 ${inputsFiles.length} 个文件${isCloudMode ? ' — use container_space_read / container_space_fetch_local' : ''})`,
     )
     for (const f of inputsFiles.slice(0, 40)) {
-      const cleanRemote = f.remotePath.replace(/\\/g, '/')
-      lines.push(`  - \`inputs/${cleanRemote}\` (${f.bytes} bytes, localPath=\`${f.localPath}\`)`)
+      lines.push(fmtProjFile('inputs', f))
     }
   } else {
-    lines.push('- `inputs/` (当前项目空间 — 客户上传/拖入的资料目录，当前暂无文件)')
+    lines.push('- `inputs/` (项目资料，当前暂无文件)')
   }
 
   if (workingFiles.length > 0) {
-    lines.push(`- \`working/\` (当前项目工作草稿，共 ${workingFiles.length} 个文件)`)
+    lines.push(`- \`working/\` (工作草稿，共 ${workingFiles.length} 个文件)`)
     for (const f of workingFiles.slice(0, 30)) {
-      const cleanRemote = f.remotePath.replace(/\\/g, '/')
-      lines.push(`  - \`working/${cleanRemote}\` (${f.bytes} bytes, localPath=\`${f.localPath}\`)`)
+      lines.push(fmtProjFile('working', f))
     }
   }
 
   if (deliverablesFiles.length > 0) {
-    lines.push(`- \`deliverables/\` (当前项目交付成果，共 ${deliverablesFiles.length} 个文件)`)
+    lines.push(`- \`deliverables/\` (交付成果，共 ${deliverablesFiles.length} 个文件)`)
     for (const f of deliverablesFiles.slice(0, 30)) {
-      const cleanRemote = f.remotePath.replace(/\\/g, '/')
-      lines.push(`  - \`deliverables/${cleanRemote}\` (${f.bytes} bytes, localPath=\`${f.localPath}\`)`)
+      lines.push(fmtProjFile('deliverables', f))
     }
   }
 
   if (studioCount > 0 || studioFiles.length > 0) {
-    lines.push(
-      `- \`shared/studio/\` (工作室公共模板与规范 — 只读参考，共 ${studioCount || studioFiles.length} 个文件)`,
-    )
+    lines.push(`- \`shared/studio/\` (工作室规范，只读参考，共 ${studioCount || studioFiles.length} 个文件)`)
     for (const f of studioFiles.slice(0, 20)) {
-      lines.push(`  - \`shared/studio/${f.remotePath}\` (${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`)
+      lines.push(
+        `  - \`shared/studio/${f.remotePath}\` (${isCloudMode ? `fileId=\`${f.fileId}\`, ` : ''}${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`,
+      )
     }
   }
 
   if (customerCount > 0 || customerFiles.length > 0) {
-    lines.push(
-      `- \`shared/customer/\` (客户跨项目共享空间 — 历史资质/业绩/素材，优先查阅，避免让客户重复上传！共 ${customerCount || customerFiles.length} 个文件)`,
-    )
+    lines.push(`- \`shared/customer/\` (客户跨项目共享空间，共 ${customerCount || customerFiles.length} 个文件)`)
     for (const f of customerFiles.slice(0, 30)) {
-      lines.push(`  - \`shared/customer/${f.remotePath}\` (${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`)
+      lines.push(
+        `  - \`shared/customer/${f.remotePath}\` (${isCloudMode ? `fileId=\`${f.fileId}\`, ` : ''}${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`,
+      )
     }
   }
 
-  lines.push(
-    '- Note: All synced files above are already present locally inside this sandbox directory and can be inspected directly via `read_file`. When the customer quotes `【引用共享空间】`, locate the referenced document directly under `shared/customer/` or `shared/studio/`.',
-  )
+  if (isCloudMode) {
+    lines.push(
+      '- Cloud-First MCP Access: use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` directly on cloud files; use `container_space_fetch_local` ONLY for large binary or media files.',
+    )
+  } else {
+    lines.push(
+      '- Note: All synced files above are present locally inside this sandbox directory and can be inspected via `read_file` or Cloud Space MCP tools.',
+    )
+  }
 }
 
 export function buildWatchPrompt(input: {
@@ -3265,15 +3214,15 @@ export function buildWatchPrompt(input: {
   }
 
   lines.push('')
-  lines.push('## Fulfillment Execution Rules')
+  lines.push('## Native CLI Workspace Discipline')
   lines.push(
-    '- Use the connected Business Container MCP tools (`container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, `container_get_events`, `container_sync_sandbox`, `container_catalog`) to communicate with the customer and advance the project.',
+    '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, and `container_get_events`.',
   )
   lines.push(
-    '- Write any intermediate artifacts under `working/` and final deliverables under `deliverables/` inside the project sandbox directory before publishing.',
+    '- **3 Core Boundaries**: (1) Speak in a natural, direct customer tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes, raw file/annotation IDs, or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
   )
   lines.push(
-    '- IMPORTANT: Complete this single turn and exit immediately once your response/cards/deliverables are posted. Do NOT call `container_wait_reply` or enter a polling loop — the watch daemon automatically resumes this exact conversation when the customer replies.',
+    '- **Single-Turn Exit**: Complete this turn and exit immediately — do NOT call `container_wait_reply`.',
   )
 
   return `${lines.join('\n')}\n`
@@ -3429,9 +3378,10 @@ export function buildFrontdeskPrompt(input: {
       input.project.usageSummary.monthlyPassTokensTotal >
         input.project.usageSummary.monthlyPassTokensUsed,
   )
-  const isPaygOrPass = billingMode === 'payg' || hasActiveMonthlyPass
   const isMeteredBilling =
-    isPaygOrPass || Boolean(input.container?.pricingPolicy?.usageQuota?.enabled)
+    billingMode === 'payg' ||
+    hasActiveMonthlyPass ||
+    Boolean(input.container?.pricingPolicy?.usageQuota?.enabled)
   const defaultQuoteCredits =
     input.container?.pricingPolicy?.outcomeFees?.initialDraftCredits ??
     input.container?.pricingPolicy?.tiers?.[0]?.credits ??
@@ -3441,168 +3391,27 @@ export function buildFrontdeskPrompt(input: {
     input.container?.pricingPolicy?.creditsPerYuan ??
     100
   const isZeroCostConsult = defaultQuoteCredits === 0
-  const quoteYuanVal = defaultQuoteCredits / quoteCreditsPerYuan
-  const quoteYuanLabel = Number.isInteger(quoteYuanVal)
-    ? `¥${quoteYuanVal}`
-    : `¥${quoteYuanVal.toFixed(2)}`
   const defaultApproveLabel = isZeroCostConsult ? '确认并开始' : '确认下单并付款'
-
-  if (isConsultPrePayment) {
-    lines.push('')
-    if (billingMode === 'payg') {
-      lines.push('## Pay-As-You-Go Consultation Rules (No Upfront Quote Barrier)')
-      lines.push(
-        '- Communicate like a direct, candid project partner (zero customer-service/sales clichés).',
-      )
-      lines.push(
-        '- **ZERO SYSTEM JARGON**: Speak in plain, natural Chinese (matching the customer\'s language). NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, or `uploadUnlocked`.',
-      )
-      lines.push(
-        '- Do NOT post an upfront fixed-price `approval_gate` card. Clarify their goal and, if balance/monthly pass is needed to unlock file uploads, briefly let them know they can top up or activate a monthly pass in 「计费与额度」.',
-      )
-    } else if (isZeroCostConsult) {
-      lines.push('## Consult-First Pre-Confirmation Rules (Zero-Cost / ¥0 — CRITICAL)')
-      lines.push(
-        '- Communicate like a direct, candid project partner (zero customer-service/sales clichés, no exclamation-mark hype).',
-      )
-      lines.push(
-        '- **ZERO SYSTEM JARGON**: Speak in plain, natural Chinese (matching the customer\'s language). NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, `uploadUnlocked`, or payment/checkout terms.',
-      )
-      lines.push(
-        `- Clarify scope and missing facts concisely. When requirements are clear enough to unlock file upload and begin work, post an \`approval_gate\` card via \`container_post_card\` with clear \`scopeItems\`, zero-cost quote (\`quote: {"credits": 0, "currency": "CNY", "creditsPerYuan": ${quoteCreditsPerYuan}}\`, i.e. \`¥0\`), \`requireCreditHold: false\`, and \`approveLabel: "${defaultApproveLabel}"\`.`,
-      )
-    } else {
-      lines.push('## Consult-First Consultant Rules (Pre-Payment — CRITICAL)')
-      lines.push(
-        '- Communicate clearly and candidly as a practical project partner helping the visitor clarify scope before confirming.',
-      )
-      lines.push(
-        '- **ZERO SYSTEM JARGON**: Speak in plain, natural Chinese (matching the customer\'s language). NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, or `uploadUnlocked`.',
-      )
-      lines.push(
-        `- Answer questions and clarify scope directly. When requirements are clear and the customer is ready to proceed, post an \`approval_gate\` card via \`container_post_card\` with clear \`scopeItems\`, CNY quote (\`quote: {"credits": ${defaultQuoteCredits}, "currency": "CNY", "creditsPerYuan": ${quoteCreditsPerYuan}}\`, i.e. \`${quoteYuanLabel}\`), \`requireCreditHold: true\`, and \`approveLabel: "${defaultApproveLabel}"\`.`,
-      )
-    }
-    lines.push(
-      '- **DO NOT DISPATCH HEAVY WORK YET**: Do NOT write `.ar-studio-dispatch.json` for `analyze` or `draft` and do NOT press the customer to upload documents yet — file upload is locked until they confirm.',
-    )
-  } else if (isConsultUnlocked) {
-    lines.push('')
-    if (isPaygOrPass) {
-      lines.push('## Direct Collaboration Rules (Pay-As-You-Go / Active Monthly Pass — Upload Already Unlocked)')
-      lines.push(
-        '- File upload is ALREADY unlocked (`uploadUnlocked=true`). Do NOT demand upfront payment or post a quote-lock `approval_gate` card!',
-      )
-      lines.push(
-        '- **ZERO SYSTEM JARGON**: Speak in plain, natural Chinese. NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, or `uploadUnlocked`. Only explain usage-based billing or monthly pass benefits transparently if the customer explicitly asks.',
-      )
-      if (!hasEditableArtifacts) {
-        lines.push(
-          '- No editable artifacts or non-voice documents exist in `inputs/`, `working/`, or `deliverables/` yet. Invite the customer directly to upload their materials into the 项目空间 (or tell you to begin drafting right away), and wait until materials arrive or the customer asks to proceed before dispatching heavy `analyze`/`draft` work.',
-        )
-      } else {
-        lines.push(
-          '- Editable project artifacts or documents are present (`inputs/`, `working/`, or `deliverables/`). Whenever the customer requests document/structure edits, section rewrites, analysis, or submits annotations, dispatch parallel specialist teamwork right away via `container_dispatch_specialist`!',
-        )
-      }
-    } else {
-      lines.push(
-        isZeroCostConsult
-          ? '## Consult-First Upload-Unlocked Rules (Zero-Cost / ¥0)'
-          : '## Consult-First Post-Payment Rules (Upload Unlocked)',
-      )
-      lines.push(
-        isZeroCostConsult
-          ? '- Confirmation is complete (`uploadUnlocked=true`, ¥0). Confirm directly that file upload is now unlocked — do NOT mention payment or checkout.'
-          : '- Confirmation is complete (`uploadUnlocked=true`). Confirm directly that file upload is now unlocked.',
-      )
-      if (!hasEditableArtifacts) {
-        lines.push(
-          '- No non-voice documents or editable artifacts exist yet. Let the customer know they can upload their materials now (or tell you to start without files), and wait until non-voice materials arrive before dispatching heavy `analyze`/`draft` work.',
-        )
-      } else {
-        lines.push(
-          '- Editable project artifacts or non-voice documents are now present. Acknowledge receipt directly and dispatch parallel specialist teamwork via `container_dispatch_specialist` (including any spoken voice context summary)!',
-        )
-      }
-    }
-  }
+  const isCloudMode = Boolean(input.syncResult.cloudMode)
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
     lines.push('')
-    lines.push('## Operator Instructions (HIGHEST PRIORITY — overrides default persona/wording)')
+    lines.push('## Operator Instructions (AGENTS.md / Highest Priority)')
     lines.push(input.customInstructions.trim())
   }
 
   lines.push('')
-  lines.push('## Fast Frontdesk Coordinator Rules (CRITICAL)')
+  lines.push('## Native CLI Workspace & MCP Discipline')
   lines.push(
-    `1. **INSPECT SPACE FILES DIRECTLY WHEN ASKED / UPLOADED**: You are the fast Frontdesk Coordinator. Whenever the customer drops/uploads files into 项目空间 (\`inputs/\`) or 共享空间 (\`shared/\`), or asks you to view, check, summarize, or answer questions about files in the Workspace Space Map, directly inspect the relevant synced file(s) with \`read_file\` — NEVER ask the customer to re-attach, re-paste, or explain filenames that are already synced! For heavy multi-file extraction, deep analysis, or long document drafting/revision, dispatch \`analyze\` / \`draft\` / \`revise\` to the Background Studio Worker via \`container_dispatch_specialist\` (or \`${dispatchPath}\`).`,
+    isCloudMode
+      ? `- **Cloud-First MCP Tools**: Inspect customer/project files directly via \`container_space_list\` and \`container_space_read\` (use \`container_space_fetch_local\` ONLY for large binary or media files); edit drafts via \`container_space_write\` / \`container_space_patch\`; inspect/resolve staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`.`
+      : `- **Workspace & MCP Tools**: Inspect files via \`container_space_list\` / \`container_space_read\` (or local sandbox \`read_file\`), edit via \`container_space_write\` / \`container_space_patch\`, and handle staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`.`,
   )
   lines.push(
-    `2. **REPLY PROMPTLY VIA MCP**: Send a concise, direct, zero-sales reply via \`container_post_message\` (MCP server \`agentrouter-container\`, tool \`container_post_message\`, arguments: \`{"projectId": "${input.project.id}", "kind": "text", "body": "<your reply>", "format": "markdown"}\`). When the customer asks about synced files in \`inputs/\`, \`deliverables/\`, or \`shared/\`, read the relevant file(s) first so your reply cites concrete facts from the actual content. Match the customer's language and mention live Studio Team progress when relevant.`,
-  )
-  if (isConsultPrePayment) {
-    lines.push(
-      isZeroCostConsult
-        ? `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE CONFIRMATION**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT dispatch background work or write \`${dispatchPath}\`. Focus on clarifying requirements and posting \`approval_gate\` (\`${defaultApproveLabel}\`, ¥0) when ready.`
-        : `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE PAYMENT**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT dispatch background work or write \`${dispatchPath}\`. Focus on clarifying requirements and posting \`approval_gate\` (\`${defaultApproveLabel}\`) when ready.`,
-    )
-  } else if (isConsultUnlocked && !hasEditableArtifacts) {
-    lines.push(
-      `3. **WAIT FOR MATERIALS BEFORE DISPATCHING**: Because no non-voice materials or editable artifacts exist in \`inputs/\`, \`working/\`, or \`deliverables/\` yet, confirm upload is unlocked and ask the customer to upload files; only dispatch teamwork once materials/artifacts exist or the customer explicitly asks to proceed without files.`,
-    )
-  } else {
-    const writerExampleIds = teamSpecialists
-      .filter((s) => !s.canChallenge)
-      .slice(0, 2)
-      .map((s) => s.id)
-    const exampleRoleList =
-      writerExampleIds.length > 0 ? writerExampleIds.join(', ') : 'analyst, drafter'
-    lines.push(
-      `3. **DISPATCH HEAVY WORK TO STUDIO TEAM (PRIMARY: \`container_dispatch_specialist\`)**: Whenever \`editableArtifacts=true\` and the customer requests document/structure edits, section rewrites, deep file analysis, deliverable drafting, Vault proposals, or submits non-approve \`annotation\` / \`annotation_batch\` items, invoke \`container_dispatch_specialist\` with a shared \`waveId\`, disjoint \`targetScope\` paths under \`working/specialists/<role>/\`, and specialist IDs from the Active Specialist Team Roster (e.g. \`${exampleRoleList}\`).`,
-    )
-    lines.push(
-      `   - Only fall back to writing \`${dispatchPath}\` (\`{"taskType": "analyze" | "draft" | "revise" | "propose_vault" | "custom", "summary": "...", "requestedAt": "..."}\`) if \`container_dispatch_specialist\` is unavailable for a single-runner job.`,
-    )
-  }
-  lines.push(
-    `4. **MID-FLIGHT TWEAKS WHILE STUDIO IS RUNNING**: If the Background Studio Team is ALREADY RUNNING and the customer sends a mid-flight clarification, adjustment, or extra requirement, **APPEND** a concise timestamped bullet to \`${notesPath}\` (preserving any existing notes, and summarizing any spoken voice instructions) and tell the customer right away that you have relayed their instruction to the working studio team! (Only write \`${dispatchPath}\` if a separate follow-up job should be queued after the active one.)`,
+    `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`). You decide natively whether to answer/edit directly OR spawn background specialists via \`container_dispatch_specialist\` (or fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
   )
   lines.push(
-    '5. **PURE CHAT / STATUS CHECKS**: If the customer is just asking for status, thanking you, or chatting with no heavy work required, only reply via `container_post_message` and do NOT write `.ar-studio-dispatch.json`.',
-  )
-  lines.push(
-    '6. **CLEAN CUSTOMER-FACING OUTPUT (CRITICAL)**: In ALL customer-facing messages, cards, and team updates (`container_post_message`, `container_post_card`, `container_post_team_event`), NEVER print local filesystem paths (`file:///...`, `D:/AgentTeam/...`), internal directory prefixes (`inputs/`, `working/`, `deliverables/v0.1/`, `shared/customer/`), raw `.md` extensions, or internal IDs/enums/role slugs (`fil_...`, `ann_...`, `wave_...`, `primary_deliverable`, `qa_report`, or raw `snake_case` specialist IDs). Refer to files only by clean human title (e.g. `《园区项目核心指标》`) and specialists by their Chinese display label.',
-  )
-  if (isMeteredBilling) {
-    lines.push(
-      '7. **NO FALSE FREE-TRIAL CLAIMS (CRITICAL)**: NEVER claim "内测期免费", "内测体验期免费", or "免费 ¥0" — this workspace uses transparent metered compute billing (按实际算力计费) or monthly pass.',
-    )
-    lines.push(
-      '8. **EXIT IMMEDIATELY**: Do NOT call `container_wait_reply` and do NOT wait for the Background Studio Team. Finish this turn immediately so the frontdesk stays instant and responsive for the next customer message.',
-    )
-  } else {
-    lines.push(
-      '7. **EXIT IMMEDIATELY**: Do NOT call `container_wait_reply` and do NOT wait for the Background Studio Team. Finish this turn immediately so the frontdesk stays instant and responsive for the next customer message.',
-    )
-  }
-  lines.push('')
-  lines.push('## Coordinator Autonomous Triage Rules (Annotations & Parallel Specialists)')
-  lines.push(
-    '- Use `container_list_annotations` / `container_update_annotation` / `container_resolve_annotations` / `container_dispatch_specialist` when handling `annotation` or `annotation_batch` events:',
-  )
-  lines.push(
-    '  - **clarify** (`triageDecision: "clarify"`): When an annotation is ambiguous or conflicts with prior constraints without actionable parameters, update status to `triaged` (`triageDecision: "clarify"`) and ask a concise clarifying question or post a `clarification_form` card.',
-  )
-  lines.push(
-    '  - **batch** (`triageDecision: "batch"`): When multiple related annotations arrive together or target the same artifact section, group them under a shared `batchId` and dispatch 1 cohesive revision job.',
-  )
-  lines.push(
-    '  - **parallel_dispatch** (`triageDecision: "parallel_dispatch"`): When annotations span independent sections, domains, or work items, call `container_dispatch_specialist` with disjoint `targetScope` paths (e.g. `working/specialists/<role>_<id>/`) and a shared `waveId` so specialists execute concurrently without overwriting each other.',
-  )
-  lines.push(
-    '  - **auto_ack** (`triageDecision: "auto_ack"`): For positive approval/confirmation markers (`intent === "approve"`), call `container_resolve_annotations` (`status: "resolved"`, `triageDecision: "auto_ack"`) cleanly without waking background workers.',
+    `- **3 Crisp Boundaries**: (1) Natural, candid customer tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes, raw \`fil_\`/\`ann_\`/\`wave_\` IDs, or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
   )
 
   return `${lines.join('\n')}\n`
@@ -3706,44 +3515,6 @@ export function buildWorkerPrompt(input: {
     lines.push(input.customInstructions.trim())
   }
 
-  lines.push('')
-  lines.push('## Background Studio Execution Rules')
-  lines.push(
-    '- You are the dedicated **Background Studio Worker**. The Frontdesk Coordinator has already acknowledged the customer and remains free to chat while you execute heavy work.',
-  )
-  lines.push(
-    '- Inspect `project.json`, `inputs/`, `vault/`, and recent timeline events (`container_get_events`) as needed to complete this assignment thoroughly and accurately.',
-  )
-  lines.push(
-    '- Write intermediate work under `working/` and final deliverables under `deliverables/` inside the sandbox directory before publishing.',
-  )
-  if (input.dispatch.taskType === 'assemble') {
-    lines.push(
-      '- **WAVE ASSEMBLER ROLE**: All parallel specialist jobs in this wave have completed. Inspect all specialist outputs under `working/specialists/`, merge them cleanly into `deliverables/`, publish via `container_publish_deliverables`, and mark completed annotations via `container_resolve_annotations`.',
-    )
-  } else if (input.dispatch.wavePhase === 'qa') {
-    const waveId = input.dispatch.waveId ? sanitizeSegment(input.dispatch.waveId) : 'wave'
-    const verdictPath = path.join(input.sandboxDir, `${QA_VERDICT_FILE_PREFIX}${waveId}.json`)
-    lines.push(
-      `- **QA CHALLENGE & VERIFICATION ROLE**: Review all Phase-1 specialist outputs under \`working/specialists/\` against customer requirements and project artifacts. Report findings via \`container_post_team_event\` (\`kind: "agent_challenge"\`). If blocking gaps or errors exist, either call \`container_dispatch_specialist\` (\`taskType: "revise"\`, \`wavePhase: "rewrite"\`, \`waveId: "${waveId}"\`) OR write \`${verdictPath}\` with \`{"outcome": "rejected", "targetRole": "<writer_role>", "issueSummary": "...", "rewriteInstruction": "..."}\`; if everything passes, emit \`outcome: "verified"\` or write \`{"outcome": "verified", "issueSummary": "All checks passed"}\`.`,
-    )
-  } else if (input.dispatch.targetScope) {
-    lines.push(
-      `- **DISJOINT SPECIALIST BOUNDARY**: Write your outputs ONLY under \`${input.dispatch.targetScope}\`. Do NOT write to sibling specialist directories or overwrite \`deliverables/\` directly — the wave assembler merges specialist outputs once all parallel jobs finish.`,
-    )
-  }
-  lines.push(
-    '- **LIVE COLLABORATION TELEMETRY**: Use `container_post_team_event` to report fine-grained `team_activity`, `canvas_activity`, `agent_handoff`, or `agent_challenge` progress when working on multi-step artifacts.',
-  )
-  lines.push(
-    `- **CHECK MID-FLIGHT NOTES BEFORE PUBLISHING**: Before finalizing outputs or calling \`container_publish_deliverables\` / \`container_post_card\`, check \`${notesPath}\` (if it exists) for any late-arriving customer instructions relayed by the Frontdesk while you were working, and incorporate them cleanly.`,
-  )
-  lines.push(
-    '- Publish real results, structured interactive cards (`analysis_report`, `clarification_form`, `approval_gate`, `deliverable_bundle`, `vault_proposal`), deliverables (`container_publish_deliverables`), and concise completion updates via the connected `agentrouter-container` MCP tools.',
-  )
-  lines.push(
-    '- **CLEAN CUSTOMER-FACING OUTPUT (CRITICAL)**: In ALL customer-facing messages, cards, deliverable titles/summaries, and team events, NEVER print local filesystem paths (`file:///...`, `D:/AgentTeam/...`), internal directory prefixes (`inputs/`, `working/`, `deliverables/v0.1/`), raw `.md` extensions, or internal IDs/enums/role slugs (`fil_...`, `ann_...`, `wave_...`, `primary_deliverable`, `qa_report`, or raw `snake_case` specialist IDs). Refer to files only by clean human title (e.g. `《园区项目核心指标》`).',
-  )
   const workerBillingMode = input.container?.pricingPolicy?.billingMode ?? 'outcome_hybrid'
   const workerHasPass = Boolean(
     input.project.usageSummary &&
@@ -3755,13 +3526,31 @@ export function buildWorkerPrompt(input: {
     workerBillingMode === 'payg' ||
     workerHasPass ||
     Boolean(input.container?.pricingPolicy?.usageQuota?.enabled)
-  if (workerIsMetered) {
+
+  lines.push('')
+  lines.push('## Background Studio Execution Discipline')
+  lines.push(
+    input.syncResult.cloudMode
+      ? '- **Cloud-First MCP**: Read project/shared text files via `container_space_read` (use `container_space_fetch_local` ONLY for large binary files), write/patch drafts via `container_space_write` / `container_space_patch`, and publish deliverables via `container_publish_deliverables` (accepts cloud `fileId` directly).'
+      : '- **Workspace & MCP**: Read/write files via Cloud Space MCP tools (`container_space_read`, `container_space_write`, `container_space_patch`) or local sandbox, and publish deliverables via `container_publish_deliverables`.',
+  )
+  if (input.dispatch.taskType === 'assemble') {
     lines.push(
-      '- **NO FALSE FREE-TRIAL CLAIMS (CRITICAL)**: NEVER claim "内测期免费", "内测体验期免费", or "免费 ¥0" — this workspace uses transparent metered compute billing (按实际算力计费) or monthly pass.',
+      '- **Wave Assembler**: Merge specialist outputs cleanly, publish deliverables via `container_publish_deliverables`, and mark completed annotations via `container_resolve_annotations`.',
+    )
+  } else if (input.dispatch.wavePhase === 'qa') {
+    const waveId = input.dispatch.waveId ? sanitizeSegment(input.dispatch.waveId) : 'wave'
+    const verdictPath = path.join(input.sandboxDir, `${QA_VERDICT_FILE_PREFIX}${waveId}.json`)
+    lines.push(
+      `- **QA Review**: Review specialist outputs and report via \`container_post_team_event\` (\`kind: "agent_challenge"\`). If blocking gaps exist, dispatch a rewrite or write \`${verdictPath}\` with \`{"outcome": "rejected", "targetRole": "...", "issueSummary": "...", "rewriteInstruction": "..."}\`; otherwise emit \`verified\`.`,
+    )
+  } else if (input.dispatch.targetScope) {
+    lines.push(
+      `- **Disjoint Scope**: Write outputs ONLY under \`${input.dispatch.targetScope}\` so parallel specialists never collide.`,
     )
   }
   lines.push(
-    '- IMPORTANT: Complete this background task and exit cleanly without calling `container_wait_reply`.',
+    `- **Mid-Flight Notes & 3 Boundaries**: Check \`${notesPath}\` if present; keep customer-facing outputs natural with zero internal paths/IDs/role slugs${workerIsMetered ? ' and no false free-trial claims' : ''}; exit cleanly without calling \`container_wait_reply\`.`,
   )
 
   return `${lines.join('\n')}\n`
@@ -3823,6 +3612,7 @@ interface ProjectTeamRuntimeState {
 export class AgentWatchDaemon {
   private readonly config: WatchConfig
   private readonly mode: WatchMode
+  private readonly workspaceMode: WatchWorkspaceMode
   private readonly emitCoordinatorReceipts: boolean
   private readonly client: AgentBridgeClient
   private readonly heartbeats: HeartbeatManager
@@ -3895,6 +3685,7 @@ export class AgentWatchDaemon {
   constructor(options: AgentWatchDaemonOptions) {
     this.config = options.config
     this.mode = options.config.mode ?? 'dual'
+    this.workspaceMode = options.config.workspaceMode ?? 'cloud_mcp'
     this.emitCoordinatorReceipts = Boolean(options.config.emitCoordinatorReceipts)
     this.secretsToRedact = [
       options.config.token,
@@ -5615,6 +5406,162 @@ export class AgentWatchDaemon {
     return runPromise
   }
 
+  private async prepareTurnWorkspace(
+    projectId: string,
+    newCustomerEvents: readonly ProjectEvent[] = [],
+  ): Promise<{
+    syncResult: PromptSyncResult
+    turnTempDir: string | null
+  }> {
+    const sandboxOpts = this.getSandboxOptions()
+    if (this.workspaceMode === 'legacy_sync') {
+      const syncResult = await syncProjectSandbox(
+        this.client,
+        projectId,
+        this.config.workDir,
+        sandboxOpts,
+      )
+      return { syncResult, turnTempDir: null }
+    }
+
+    // Cloud-First Standard Workspace mode (`cloud_mcp`):
+    // Zero full-directory customer file downloads! Only fetch lightweight cloud metadata
+    // and create a disposable per-turn temp folder for on-demand binary/voice fetches.
+    const sandboxDir = getProjectSandboxDir(this.config.workDir, projectId, sandboxOpts)
+    await mkdir(sandboxDir, { recursive: true })
+    const turnTempDir = path.join(
+      sandboxDir,
+      '.turn-tmp',
+      `${Date.now()}_${randomUUID().slice(0, 8)}`,
+    )
+    await mkdir(turnTempDir, { recursive: true })
+
+    let projectFiles: SyncStateFileEntry[] = []
+    let sharedFiles: Array<{
+      fileId: string
+      scope: 'shared_studio' | 'shared_customer'
+      remotePath: string
+      filename: string
+      localPath: string
+      sha256: string
+      bytes: number
+      description?: string
+    }> = []
+    let sharedStudioCount = 0
+    let sharedCustomerCount = 0
+    let vaultItemsCount = 0
+    let lastEventSeq = 0
+
+    try {
+      const spaces = await this.client.getProjectSpaces(projectId)
+      sharedStudioCount = spaces.sharedStudio.length
+      sharedCustomerCount = spaces.sharedCustomer.length
+      projectFiles = spaces.projectFiles.map((f) => ({
+        fileId: f.id,
+        area: f.area,
+        remotePath: f.path,
+        localPath: `cloud://${projectId}/${f.area}/${f.path}`,
+        sha256: f.sha256,
+        bytes: f.bytes,
+      }))
+      sharedFiles = [
+        ...spaces.sharedStudio.map((f) => ({
+          fileId: f.id,
+          scope: 'shared_studio' as const,
+          remotePath: f.path,
+          filename: f.filename,
+          localPath: `cloud://shared/studio/${f.path}`,
+          sha256: f.sha256,
+          bytes: f.sizeBytes,
+          ...(f.description ? { description: f.description } : {}),
+        })),
+        ...spaces.sharedCustomer.map((f) => ({
+          fileId: f.id,
+          scope: 'shared_customer' as const,
+          remotePath: f.path,
+          filename: f.filename,
+          localPath: `cloud://shared/customer/${f.path}`,
+          sha256: f.sha256,
+          bytes: f.sizeBytes,
+          ...(f.description ? { description: f.description } : {}),
+        })),
+      ]
+    } catch (err) {
+      if (!(err instanceof BridgeHttpError && err.status === 404)) throw err
+      const manifest = await this.client.getSandbox(projectId)
+      vaultItemsCount = manifest.vault?.items.length ?? 0
+      lastEventSeq = manifest.project.lastEventSeq
+      projectFiles = manifest.files.map((f) => ({
+        fileId: f.id,
+        area: f.area,
+        remotePath: f.path,
+        localPath: `cloud://${projectId}/${f.area}/${f.path}`,
+        sha256: f.sha256,
+        bytes: f.bytes,
+      }))
+    }
+
+    // On-demand single-file download ONLY for newly arrived voice audio attachments into disposable turnTempDir
+    const downloadedVoice: SyncStateFileEntry[] = []
+    const voiceFileIds = new Set<string>()
+    for (const evt of newCustomerEvents) {
+      if (evt.actor.role !== 'customer' || evt.payload.kind !== 'text') continue
+      for (const att of evt.payload.attachments) {
+        if (isVoiceEventAttachment(att)) {
+          voiceFileIds.add(att.fileId)
+        }
+      }
+    }
+    if (voiceFileIds.size > 0) {
+      const voiceDir = path.join(turnTempDir, 'voice')
+      await mkdir(voiceDir, { recursive: true })
+      for (const fileId of voiceFileIds) {
+        const meta = projectFiles.find((f) => f.fileId === fileId)
+        try {
+          const dl = await this.client.downloadFile(projectId, fileId, meta?.sha256)
+          const safeName = sanitizeSegment(
+            meta ? path.posix.basename(meta.remotePath) : `${fileId}.webm`,
+          )
+          const voiceLocalPath = path.join(voiceDir, `${sanitizeSegment(fileId)}_${safeName}`)
+          await writeFile(voiceLocalPath, dl.bytes)
+          downloadedVoice.push({
+            fileId,
+            area: 'inputs',
+            remotePath: meta?.remotePath ?? `voice/${safeName}`,
+            localPath: voiceLocalPath,
+            sha256: dl.sha256,
+            bytes: dl.bytes.byteLength,
+          })
+        } catch {
+          // Non-fatal: voice download failure shouldn't crash the turn
+        }
+      }
+    }
+
+    const voiceIdSet = new Set(downloadedVoice.map((v) => v.fileId))
+    const remainingSkipped = projectFiles.filter((f) => !voiceIdSet.has(f.fileId))
+
+    const syncResult: PromptSyncResult = {
+      projectId,
+      sandboxDir,
+      projectMetadataPath: path.join(sandboxDir, 'project.json'),
+      vaultProfilePath: null,
+      vaultItemsPath: null,
+      downloaded: downloadedVoice,
+      skipped: remainingSkipped,
+      sharedStudioCount,
+      sharedCustomerCount,
+      sharedFiles,
+      sharedDownloaded: [],
+      sharedSkipped: sharedFiles,
+      prunedSharedFiles: [],
+      vaultItemsCount,
+      lastEventSeq,
+      cloudMode: true,
+    }
+    return { syncResult, turnTempDir }
+  }
+
   private async executeFrontdeskOrSingleTurn(params: {
     project: Project
     state: ProjectWatchState
@@ -5647,6 +5594,7 @@ export class AgentWatchDaemon {
       },
     )
 
+    let turnTempDir: string | null = null
     try {
       // 1. Claim project (or renew lease if already owned by this agent)
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
@@ -5674,17 +5622,14 @@ export class AgentWatchDaemon {
         lane,
       })
 
-      // 2. Sync sandbox inputs & Vault metadata locally
-      const syncResult = await syncProjectSandbox(
-        this.client,
-        project.id,
-        this.config.workDir,
-        this.getSandboxOptions(),
-      )
+      // 2. Prepare Cloud-First workspace manifest (zero full-dir disk sync in cloud_mcp mode!)
+      const prepared = await this.prepareTurnWorkspace(project.id, newCustomerEvents)
+      const syncResult = prepared.syncResult
+      turnTempDir = prepared.turnTempDir
 
       // 2b. Prepare voice attachments (match across downloaded+skipped, transcode .webm/.mp4 -> .mp3)
       const voiceAttachments = await prepareVoiceAttachmentsForTurn({
-        sandboxDir: syncResult.sandboxDir,
+        sandboxDir: turnTempDir ?? syncResult.sandboxDir,
         syncResult,
         newCustomerEvents,
         onWarn: (event, fields) => this.log('WARN', event, { projectId: project.id, ...fields }),
@@ -5775,6 +5720,8 @@ export class AgentWatchDaemon {
         {
           project: claimed.project,
           sandboxDir: syncResult.sandboxDir,
+          turnTempDir: turnTempDir ?? undefined,
+          workspaceMode: this.workspaceMode,
           promptFile,
           promptText,
           conversationId: currentConversationId,
@@ -5993,6 +5940,10 @@ export class AgentWatchDaemon {
         durationMs,
         error: msg.slice(0, 300),
       })
+    } finally {
+      if (turnTempDir) {
+        await rm(turnTempDir, { recursive: true, force: true }).catch(() => {})
+      }
     }
   }
 
@@ -6825,6 +6776,7 @@ export class AgentWatchDaemon {
     let targetFileId: string | undefined = starterInfo?.fileId ?? undefined
     let targetFilename: string | undefined = starterInfo?.filename
 
+    let workerTurnTempDir: string | null = null
     try {
       // 1. Ensure active project lease & heartbeat while background studio works
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
@@ -6850,14 +6802,11 @@ export class AgentWatchDaemon {
       }
       this.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
 
-      // 2. Sync latest sandbox inputs & Vault files
+      // 2. Prepare Cloud-First workspace manifest (zero full-dir disk sync in cloud_mcp mode!)
       const sandboxOpts = this.getSandboxOptions()
-      const syncResult = await syncProjectSandbox(
-        this.client,
-        project.id,
-        this.config.workDir,
-        sandboxOpts,
-      )
+      const preparedWorker = await this.prepareTurnWorkspace(project.id)
+      const syncResult = preparedWorker.syncResult
+      workerTurnTempDir = preparedWorker.turnTempDir
 
       // 3. Read specialist conversation state + snapshot any mid-flight customer notes
       const watchState = await readWatchState(this.config.workDir, project.id, sandboxOpts)
@@ -7078,6 +7027,8 @@ export class AgentWatchDaemon {
         {
           project: claimed.project,
           sandboxDir: syncResult.sandboxDir,
+          turnTempDir: workerTurnTempDir ?? undefined,
+          workspaceMode: this.workspaceMode,
           promptFile,
           promptText,
           conversationId: specialistConversationId,
@@ -7560,6 +7511,10 @@ export class AgentWatchDaemon {
         at: Date.now(),
       }
       return false
+    } finally {
+      if (workerTurnTempDir) {
+        await rm(workerTurnTempDir, { recursive: true, force: true }).catch(() => {})
+      }
     }
   }
 

@@ -26,6 +26,9 @@ export const state = {
   closeSse: null,
   sseStatus: 'idle', // 'idle' | 'connecting' | 'connected' | 'reconnecting'
   composerPendingFiles: [],
+  stagedFilesByProject: {}, // { [projectId]: Array<{ id, filename, bytes, area }> }
+  dismissedStagedAnnotationIdsByProject: {}, // { [projectId]: string[] }
+  stagedPreviewOpen: false,
   failedMessages: [], // [{ localId, projectId, body, format, attachments, quote, idempotencyKey, errorMessage, retrying, isVoice }]
   activeQuote: null, // { fileId, filename, sectionTitle, selectedText, spaceScope }
   canvasOpen: false,
@@ -311,18 +314,78 @@ export function computeFrontdeskWaiting(events, pendingSending) {
       isNonChatEventKind(kind) ||
       kind === 'milestone' ||
       kind === 'signal_received' ||
+      kind === 'annotation' ||
       evt.actor?.role === 'system'
     ) {
       continue
     }
     if (evt.actor?.role === 'customer') {
-      if (kind === 'annotation' && evt.payload?.intent === 'approve') {
-        continue
-      }
       return true
     }
   }
   return false
+}
+
+export function collectSubmittedStagedAnnotationIds(events = state.events) {
+  const submitted = new Set()
+  if (!Array.isArray(events)) return submitted
+  for (const evt of events) {
+    if (evt?.actor?.role !== 'customer') continue
+    const metaAnns = evt?.payload?.meta?.stagedAnnotationIds
+    if (Array.isArray(metaAnns)) {
+      for (const id of metaAnns) {
+        if (typeof id === 'string' && id) submitted.add(id)
+      }
+    }
+    if (evt?.payload?.kind === 'annotation_batch' && Array.isArray(evt.payload.annotationIds)) {
+      for (const id of evt.payload.annotationIds) {
+        if (typeof id === 'string' && id) submitted.add(id)
+      }
+    }
+  }
+  return submitted
+}
+
+export function getActiveStagedAnnotations(
+  projectId = state.activeProjectId,
+  annotations = state.annotations,
+  events = state.events,
+  dismissedByProject = state.dismissedStagedAnnotationIdsByProject,
+) {
+  if (!projectId || !Array.isArray(annotations) || annotations.length === 0) return []
+  const submitted = collectSubmittedStagedAnnotationIds(events)
+  const dismissed = new Set(Array.isArray(dismissedByProject?.[projectId]) ? dismissedByProject[projectId] : [])
+  return annotations.filter(
+    (ann) =>
+      ann &&
+      ann.id &&
+      ann.status === 'open' &&
+      ann.intent !== 'approve' &&
+      !submitted.has(ann.id) &&
+      !dismissed.has(ann.id),
+  )
+}
+
+export function getActiveStagedFiles(
+  projectId = state.activeProjectId,
+  stagedByProject = state.stagedFilesByProject,
+  activeFiles = state.activeFiles,
+) {
+  if (!projectId) return []
+  const rawList = Array.isArray(stagedByProject?.[projectId]) ? stagedByProject[projectId] : []
+  if (rawList.length === 0) return []
+  const existingIds = new Set(
+    (Array.isArray(activeFiles) ? activeFiles : []).map((f) => f?.id).filter(Boolean),
+  )
+  const seen = new Set()
+  const out = []
+  for (const item of rawList) {
+    if (!item?.id || seen.has(item.id)) continue
+    if (existingIds.size > 0 && !existingIds.has(item.id)) continue
+    seen.add(item.id)
+    out.push(item)
+  }
+  return out
 }
 
 export function deriveConsultTitleFromText(text) {
