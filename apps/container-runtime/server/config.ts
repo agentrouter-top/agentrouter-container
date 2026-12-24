@@ -153,6 +153,8 @@ export interface RuntimeConfig {
   operatorSubjects: string[]
   delegationLevelOverride: DelegationLevel | null
   aiAccessGate: AiAccessGateConfig
+  executorAffinityGraceMs: number
+  executorOnlineTtlMs: number
 }
 
 function getBuiltInRecipeMap(): Map<string, ContainerDefinition> {
@@ -896,6 +898,17 @@ export function loadRuntimeConfig(
     globalDailyTokenCap: parseNonNegCap('GLOBAL_DAILY_TOKEN_CAP', 0),
   }
 
+  const executorAffinityGraceMs = parseNonNegCap('AR_EXECUTOR_AFFINITY_GRACE_MS', 4_000)
+  if (executorAffinityGraceMs > 60_000) {
+    throw new Error(
+      `Invalid AR_EXECUTOR_AFFINITY_GRACE_MS="${executorAffinityGraceMs}" (expected 0..60000)`,
+    )
+  }
+  const executorOnlineTtlMs = Math.max(
+    1_000,
+    parseNonNegCap('AR_EXECUTOR_ONLINE_TTL_MS', 90_000),
+  )
+
   return {
     port,
     host,
@@ -932,5 +945,7 @@ export function loadRuntimeConfig(
     operatorSubjects,
     delegationLevelOverride,
     aiAccessGate,
+    executorAffinityGraceMs,
+    executorOnlineTtlMs,
   }
 }

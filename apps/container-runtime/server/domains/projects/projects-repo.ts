@@ -1,0 +1,596 @@
+import { randomUUID } from 'node:crypto'
+import {
+  ClaimProjectRequestSchema,
+  CreateProjectInputSchema,
+  HeartbeatRequestSchema,
+  ReleaseProjectRequestSchema,
+  type PaymentStatus,
+  type Project,
+  type ProjectEvent,
+  type ProjectQuotaStatus,
+  type ProjectStatus,
+  type SandboxFile,
+  type WorkflowMode,
+} from '@agentrouter-top/container-protocol'
+import { withTransaction } from '../../db.ts'
+import { HttpError } from '../../errors.ts'
+import {
+  FINANCE_STARTER_DATASET,
+  prepareFinanceStarterFiles,
+  seedFinanceStarterProjectFiles,
+  type PreparedFinanceStarterBundle,
+} from '../../recipes/finance-copilot.ts'
+import { enqueueTelemetryEvent } from '../../telemetry.ts'
+import { mapSandboxFile } from '../shared/mappers.ts'
+import {
+  currentBillingPeriodKey,
+  sanitizeStarterTemplateSeed,
+  type ProjectAccessContext,
+  type ProjectBillingOverlay,
+  type StoreDomainContext,
+} from '../shared/types.ts'
+
+export class ProjectsDomain {
+  private readonly ctx: StoreDomainContext
+
+  constructor(ctx: StoreDomainContext) {
+    this.ctx = ctx
+  }
+
+  async listProjectsBySubject(subject: string): Promise<Project[]> {
+    const { rows } = await this.ctx.pool.query(
+      `SELECT * FROM projects WHERE subject = $1 ORDER BY created_at DESC`,
+      [subject],
+    )
+    return this.ctx.enrichProjectRows(rows)
+  }
+
+  async listProjectsForAccess(access: ProjectAccessContext): Promise<Project[]> {
+    if (this.ctx.getWorkspaceAccess() === 'operator_shared') {
+      if (!access.isOperator || access.isGuest || access.subject.startsWith('gst_')) {
+        throw new HttpError(
+          403,
+          'operator_auth_required',
+          'Authenticated operator account required; anonymous guests cannot access operational workspaces',
+        )
+      }
+      const { rows } = await this.ctx.pool.query(
+        `SELECT * FROM projects
+         WHERE container_id = $1 AND purged_at IS NULL
+         ORDER BY updated_at DESC`,
+        [this.ctx.container.id],
+      )
+      return this.ctx.enrichProjectRows(rows)
+    }
+    return this.listProjectsBySubject(access.subject)
+  }
+
+  async listProjectsForBridge(statuses: ProjectStatus[] | null, limit = 50): Promise<Project[]> {
+    const boundedLimit = Math.max(1, Math.min(100, limit))
+    if (statuses && statuses.length > 0) {
+      const { rows } = await this.ctx.pool.query(
+        `SELECT * FROM projects WHERE status = ANY($1::text[]) ORDER BY created_at DESC LIMIT $2`,
+        [statuses, boundedLimit],
+      )
+      return this.ctx.enrichProjectRows(rows)
+    }
+    const { rows } = await this.ctx.pool.query(
+      `SELECT * FROM projects ORDER BY created_at DESC LIMIT $1`,
+      [boundedLimit],
+    )
+    return this.ctx.enrichProjectRows(rows)
+  }
+
+  async getProjectOrThrow(
+    projectId: string,
+    expectedSubject?: string | ProjectAccessContext,
+  ): Promise<Project> {
+    const { rows } = await this.ctx.pool.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
+    if (!rows[0]) {
+      throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+    }
+    const enriched = await this.ctx.enrichProjectRows([rows[0]])
+    const project = enriched[0]!
+    this.ctx.requireProjectAccess(project, expectedSubject)
+    return project
+  }
+
+  async createProject(
+    subjectOrAccess: string | ProjectAccessContext,
+    rawBody: unknown,
+    displayName?: string | null,
+  ): Promise<{
+    project: Project
+    starterFile: SandboxFile | null
+    openingEvent: ProjectEvent | null
+  }> {
+    const subject = this.ctx.assertOperatorWorkspaceCreateAccess(subjectOrAccess)
+    const body = CreateProjectInputSchema.parse(rawBody)
+    if (body.mountedVaultProfileId) {
+      const vpRes = await this.ctx.pool.query(`SELECT subject FROM vault_profiles WHERE id = $1`, [
+        body.mountedVaultProfileId,
+      ])
+      if (!vpRes.rows[0] || vpRes.rows[0].subject !== subject) {
+        throw new HttpError(
+          403,
+          'invalid_vault_profile',
+          'Mounted vault profile does not exist or is not owned by subject',
+        )
+      }
+    }
+
+    const tpl = body.starterTemplate ?? null
+    const sanitizedTpl = tpl ? sanitizeStarterTemplateSeed(tpl) : null
+    const isFinanceStarter =
+      this.ctx.container.id === 'finance-copilot-v1' &&
+      body.intakeData?.entry === 'finance_starter' &&
+      !tpl
+    const id = `prj_${randomUUID().slice(0, 12)}`
+    const starterFileId = tpl ? `fil_${randomUUID().slice(0, 12)}` : null
+
+    let storedStarter: { storageRelPath: string; bytes: number; sha256: string } | null = null
+    let preparedFinanceStarter: PreparedFinanceStarterBundle | null = null
+    if (tpl && sanitizedTpl && starterFileId) {
+      const contentBytes = Buffer.from(tpl.contentMarkdown, 'utf8')
+      storedStarter = await this.ctx.storage.writeProjectFile({
+        subject,
+        projectId: id,
+        area: 'deliverables',
+        fileId: starterFileId,
+        relativePath: sanitizedTpl.relativePath,
+        data: contentBytes,
+      })
+    } else if (isFinanceStarter) {
+      preparedFinanceStarter = await prepareFinanceStarterFiles(this.ctx.storage, subject, id)
+    }
+
+    const policy = this.ctx.getUsageQuotaPolicy()
+    const billingMode = this.ctx.getBillingMode()
+
+    let createdResult: {
+      project: Project
+      starterFile: SandboxFile | null
+      openingEvent: ProjectEvent | null
+    }
+    try {
+      createdResult = await withTransaction(this.ctx.pool, async (client) => {
+        const activeBilling = await this.ctx.resolveActiveBillingAccountTx(client, subject, displayName, {
+          grantStarter: true,
+        })
+        const billingAccount = activeBilling.account
+        const activeSub = await this.ctx.getActiveSubscriptionTx(client, billingAccount.id, false)
+        const matchedPlan = activeSub ? this.ctx.findMonthlyPlan(activeSub.planId) : null
+        const walletRes = await client.query(
+          `SELECT balance_credits FROM credit_accounts WHERE subject = $1`,
+          [billingAccount.walletSubject],
+        )
+        const balanceCredits = walletRes.rows[0] ? Number(walletRes.rows[0].balance_credits ?? 0) : 0
+
+        let memberUsed = 0
+        if (billingAccount.type === 'organization') {
+          const useRes = await client.query(
+            `SELECT billable_tokens
+             FROM billing_member_period_usage
+             WHERE billing_account_id = $1 AND subject = $2 AND period_key = $3`,
+            [billingAccount.id, subject, currentBillingPeriodKey()],
+          )
+          memberUsed = useRes.rows[0] ? Number(useRes.rows[0].billable_tokens ?? 0) : 0
+        }
+
+        const hasActiveMonthlyPass = Boolean(
+          activeSub && activeSub.monthlyTokensTotal > activeSub.monthlyTokensUsed,
+        )
+        const planAllowsImmediateUpload = matchedPlan ? matchedPlan.allowImmediateUpload : true
+        const planWaivesOutcomeFee = matchedPlan ? matchedPlan.waiveOutcomeFee : true
+        const memberBlocked =
+          billingAccount.type === 'organization' &&
+          activeBilling.memberMonthlyTokenLimit !== null &&
+          memberUsed >= activeBilling.memberMonthlyTokenLimit
+        const minCredits =
+          policy?.minCreditsToContinue ??
+          (policy?.overageMode === 'metered_overage' ? policy.overageCreditsPerUnit : 0)
+        const canPay = hasActiveMonthlyPass || balanceCredits >= minCredits
+
+        const workflowMode: WorkflowMode = body.workflowMode
+        let uploadUnlocked = workflowMode === 'direct'
+        let paymentStatus: PaymentStatus = 'unpaid'
+
+        if (workflowMode === 'direct') {
+          uploadUnlocked = true
+          if (hasActiveMonthlyPass && planWaivesOutcomeFee) {
+            paymentStatus = 'waived'
+          }
+        } else {
+          if (hasActiveMonthlyPass && planAllowsImmediateUpload && !memberBlocked) {
+            uploadUnlocked = true
+            paymentStatus = planWaivesOutcomeFee ? 'waived' : 'unpaid'
+          } else if (billingMode === 'payg' && canPay && !memberBlocked) {
+            uploadUnlocked = true
+            paymentStatus = 'waived'
+          }
+        }
+
+        const initialQuotaStatus: ProjectQuotaStatus = memberBlocked
+          ? 'blocked_member_limit'
+          : 'normal'
+        const initialStage =
+          workflowMode === 'consult' ? 'consult' : (this.ctx.container.stages[0]?.id ?? null)
+
+        const mergedIntakeData: Record<string, unknown> =
+          tpl && sanitizedTpl && starterFileId
+            ? {
+                ...body.intakeData,
+                templateId: tpl.templateId,
+                templateTitle: tpl.templateTitle,
+                starterTemplateFileId: starterFileId,
+                starterTemplateFilename: sanitizedTpl.safeFilename,
+                starterTemplatePath: `deliverables/${sanitizedTpl.relativePath}`,
+                starterTemplateVersion: sanitizedTpl.safeVersion,
+              }
+            : preparedFinanceStarter
+              ? {
+                  period_month: FINANCE_STARTER_DATASET.periodMonth,
+                  entity_name: FINANCE_STARTER_DATASET.entityName,
+                  ...body.intakeData,
+                  starterFileId: preparedFinanceStarter.primaryFileId,
+                  starterFilename: preparedFinanceStarter.primaryFilename,
+                  starterFilePath: `deliverables/${preparedFinanceStarter.primaryFilename}`,
+                }
+              : body.intakeData
+
+        const { rows } = await client.query(
+          `INSERT INTO projects (
+             id, container_id, subject, billing_account_id, title, status, workflow_mode,
+             payment_status, upload_unlocked, studio_status, quota_status,
+             usage_monthly_pass_tokens, current_stage_id, intake_data,
+             mounted_vault_profile_id, last_event_seq, created_at, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, 'open', $6,
+             $7, $8, NULL, $9,
+             0, $10, $11::jsonb,
+             $12, 0, NOW(), NOW()
+           )
+           RETURNING *`,
+          [
+            id,
+            this.ctx.container.id,
+            subject,
+            billingAccount.id,
+            body.title,
+            workflowMode,
+            paymentStatus,
+            uploadUnlocked,
+            initialQuotaStatus,
+            initialStage,
+            JSON.stringify(mergedIntakeData),
+            body.mountedVaultProfileId ?? null,
+          ],
+        )
+
+        let projectRow = rows[0]!
+        let starterFile: SandboxFile | null = null
+        let openingEvent: ProjectEvent | null = null
+
+        if (tpl && sanitizedTpl && starterFileId && storedStarter) {
+          const fileRes = await client.query(
+            `INSERT INTO sandbox_files (
+               id, project_id, subject, area, path, filename, mime_type,
+               bytes, sha256, version, uploaded_by, storage_rel_path, created_at
+             ) VALUES ($1, $2, $3, 'deliverables', $4, $5, 'text/markdown; charset=utf-8', $6, $7, $8, 'agent', $9, NOW())
+             RETURNING *`,
+            [
+              starterFileId,
+              id,
+              subject,
+              sanitizedTpl.relativePath,
+              sanitizedTpl.safeFilename,
+              storedStarter.bytes,
+              storedStarter.sha256,
+              sanitizedTpl.safeVersion,
+              storedStarter.storageRelPath,
+            ],
+          )
+          starterFile = mapSandboxFile(fileRes.rows[0]!)
+
+          const appended = await this.ctx.appendEventTx(
+            client,
+            id,
+            { role: 'agent', id: 'template_guide', name: '专属顾问' },
+            {
+              kind: 'text',
+              body: tpl.openingMessage,
+              format: 'markdown',
+              attachments: [],
+              lane: 'frontdesk',
+              meta: {
+                templateId: tpl.templateId,
+                starterFileId: starterFile.id,
+                starterFilename: sanitizedTpl.safeFilename,
+                versionLabel: sanitizedTpl.safeVersion,
+              },
+            },
+          )
+          openingEvent = appended.event
+          projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
+        } else if (preparedFinanceStarter) {
+          const seeded = await seedFinanceStarterProjectFiles({
+            client,
+            projectId: id,
+            subject,
+            prepared: preparedFinanceStarter,
+            appendEvent: (txClient, projId, actor, payload) =>
+              this.ctx.appendEventTx(txClient, projId, actor, payload),
+          })
+          starterFile = seeded.primaryFile
+          openingEvent = seeded.openingEvent
+          projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
+        }
+
+        const overlay: ProjectBillingOverlay = {
+          billingMode,
+          payerType: billingAccount.type,
+          payerAccountId: billingAccount.id,
+          payerName: billingAccount.name,
+          monthlyPassTokensTotal: activeSub ? activeSub.monthlyTokensTotal : null,
+          monthlyPassTokensUsed: activeSub ? activeSub.monthlyTokensUsed : 0,
+          monthlyPassPlanLabel: activeSub ? activeSub.planLabel : null,
+          ...(billingAccount.type === 'organization'
+            ? {
+                memberMonthlyTokenLimit: activeBilling.memberMonthlyTokenLimit,
+                memberMonthlyTokensUsed: memberUsed,
+              }
+            : {}),
+          ...(policy?.overageMode === 'metered_overage' && policy.includedTokensPerProject === 0
+            ? { availableBalanceCredits: balanceCredits }
+            : {}),
+        }
+        const project = this.ctx.mapProjectRow(projectRow, undefined, overlay)
+        await enqueueTelemetryEvent(client, {
+          idempotencyKey: `order:created:${project.id}`,
+          occurredAt: project.createdAt,
+          eventType: 'order.created',
+          externalOrderId: project.id,
+          customerRef: subject,
+          revenueFen: 0,
+          creditsDelta: 0,
+          status: project.status,
+          dimensions: {
+            ...this.ctx.telemetryBaseDimensions(),
+            workflowMode,
+          },
+        })
+        return {
+          project,
+          starterFile,
+          openingEvent,
+        }
+      })
+    } catch (err) {
+      if (storedStarter) {
+        await this.ctx.storage.deleteStoredFile(storedStarter.storageRelPath).catch(() => {})
+      }
+      if (preparedFinanceStarter) {
+        for (const rel of preparedFinanceStarter.storageRelPaths) {
+          await this.ctx.storage.deleteStoredFile(rel).catch(() => {})
+        }
+      }
+      throw err
+    }
+
+    if (createdResult.openingEvent) {
+      this.ctx.notifyProject(createdResult.project.id, createdResult.openingEvent)
+    }
+    return createdResult
+  }
+
+  async claimProject(projectId: string, rawBody: unknown): Promise<{
+    project: Project
+    leaseTtlSeconds: number
+    leaseExpiresAt: string
+  }> {
+    const body = ClaimProjectRequestSchema.parse(rawBody)
+
+    return withTransaction(this.ctx.pool, async (client) => {
+      const { rows } = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const project = this.ctx.mapProjectRow(rows[0])
+      const now = Date.now()
+      const claimingExecutorId = body.executorId?.trim() || body.agentId
+      const isSameOwner =
+        project.claimedBy === body.agentId &&
+        (!project.preferredExecutorId || project.preferredExecutorId === claimingExecutorId)
+      if (
+        project.claimedBy &&
+        !isSameOwner &&
+        project.leaseExpiresAt &&
+        Date.parse(project.leaseExpiresAt) > now
+      ) {
+        throw new HttpError(
+          409,
+          'already_claimed',
+          `Project ${projectId} is currently leased by ${project.claimedBy}`,
+        )
+      }
+
+      await this.ctx.recordExecutorPresenceTx(client, {
+        executorId: claimingExecutorId,
+        activeRuns: body.activeRuns,
+        maxConcurrent: body.maxConcurrent,
+        status: 'online',
+      })
+
+      const isSelfRenewal =
+        isSameOwner &&
+        Boolean(project.leaseExpiresAt) &&
+        Date.parse(project.leaseExpiresAt!) > now
+      if (!isSelfRenewal) {
+        const affinity = await this.ctx.evaluateSoftAffinityTx(client, project, claimingExecutorId)
+        if (!affinity.allowed) {
+          const retryAfterMs = affinity.retryAfterMs ?? 500
+          throw new HttpError(
+            409,
+            'affinity_grace_window',
+            `Project ${projectId} is reserved in soft affinity grace window for ${affinity.preferredExecutorId}`,
+            {
+              preferredExecutorId: affinity.preferredExecutorId,
+              retryAfterMs,
+              retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMs / 1000)),
+            },
+          )
+        }
+      }
+
+      const leaseExpiresAt = new Date(now + body.leaseTtlSeconds * 1000).toISOString()
+      const nextStatus: ProjectStatus =
+        project.status === 'open' || project.status === 'draft' ? 'claimed' : project.status
+      const isExecutorFailover =
+        Boolean(project.preferredExecutorId) && project.preferredExecutorId !== claimingExecutorId
+
+      const updated = await client.query(
+        `UPDATE projects
+         SET claimed_by = $2,
+             lease_expires_at = $3,
+             status = $4,
+             preferred_executor_id = $5,
+             last_executor_seen_at = NOW(),
+             session_epoch = CASE WHEN $6::boolean THEN COALESCE(session_epoch, 1) + 1 ELSE COALESCE(session_epoch, 1) END,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [projectId, body.agentId, leaseExpiresAt, nextStatus, claimingExecutorId, isExecutorFailover],
+      )
+      return {
+        project: this.ctx.mapProjectRow(updated.rows[0]!),
+        leaseTtlSeconds: body.leaseTtlSeconds,
+        leaseExpiresAt,
+      }
+    })
+  }
+
+  async heartbeatProject(projectId: string, rawBody: unknown): Promise<{
+    projectId: string
+    agentId: string
+    leaseExpiresAt: string
+  }> {
+    const body = HeartbeatRequestSchema.parse(rawBody)
+
+    return withTransaction(this.ctx.pool, async (client) => {
+      const { rows } = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const project = this.ctx.mapProjectRow(rows[0])
+      const executorId = body.executorId?.trim() || body.agentId
+      const isSameOwner =
+        project.claimedBy === body.agentId &&
+        (!project.preferredExecutorId || project.preferredExecutorId === executorId)
+      if (project.claimedBy && !isSameOwner) {
+        throw new HttpError(409, 'lease_owned_by_other', `Project leased by ${project.claimedBy}`)
+      }
+
+      await this.ctx.recordExecutorPresenceTx(client, {
+        executorId,
+        activeRuns: body.activeRuns,
+        maxConcurrent: body.maxConcurrent,
+        status: 'online',
+      })
+      const leaseExpiresAt = new Date(Date.now() + body.leaseTtlSeconds * 1000).toISOString()
+      await client.query(
+        `UPDATE projects
+         SET claimed_by = $2,
+             lease_expires_at = $3,
+             preferred_executor_id = $4,
+             last_executor_seen_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [projectId, body.agentId, leaseExpiresAt, executorId],
+      )
+      return { projectId: project.id, agentId: body.agentId, leaseExpiresAt }
+    })
+  }
+
+  async releaseProject(projectId: string, rawBody: unknown): Promise<{
+    project: Project
+    releasedBy: string
+  }> {
+    const body = ReleaseProjectRequestSchema.parse(rawBody)
+
+    const result = await withTransaction(this.ctx.pool, async (client) => {
+      const { rows } = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const project = this.ctx.mapProjectRow(rows[0])
+      const releasingExecutorId = body.executorId?.trim() || body.agentId
+      const isSameOwner =
+        project.claimedBy === body.agentId &&
+        (!project.preferredExecutorId || project.preferredExecutorId === releasingExecutorId)
+      if (!isSameOwner) {
+        throw new HttpError(
+          409,
+          'lease_owned_by_other',
+          project.claimedBy
+            ? `Project leased by ${project.claimedBy}`
+            : `Project ${projectId} is not currently claimed by ${body.agentId}`,
+        )
+      }
+
+      const isSilentRelease = body.silent || !body.clearAffinity
+      const nextStatus: ProjectStatus =
+        isSilentRelease
+          ? project.status
+          : project.status === 'claimed'
+            ? 'open'
+            : project.status
+      const updated = await client.query(
+        `UPDATE projects
+         SET claimed_by = NULL,
+             lease_expires_at = NULL,
+             status = $2,
+             preferred_executor_id = CASE WHEN $3::boolean THEN NULL ELSE preferred_executor_id END,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [projectId, nextStatus, body.clearAffinity],
+      )
+
+      const appended = isSilentRelease
+        ? null
+        : await this.ctx.appendEventTx(
+            client,
+            project.id,
+            { role: 'agent', id: body.agentId },
+            {
+              kind: 'milestone',
+              stageId: project.currentStageId ?? 'handoff',
+              label: 'Agent lease released',
+              status: 'in_progress',
+              summary: body.reason?.trim() || `Lease released by ${body.agentId} for handoff.`,
+            },
+          )
+
+      return {
+        project: this.ctx.mapProjectRow(updated.rows[0]!),
+        releasedBy: body.agentId,
+        event: appended?.event ?? null,
+      }
+    })
+
+    if (result.event) {
+      this.ctx.notifyProject(projectId, result.event)
+    }
+    return {
+      project: result.project,
+      releasedBy: result.releasedBy,
+    }
+  }
+
+}

@@ -1,32 +1,26 @@
 // Autonomous Local Fulfillment Daemon (`agent-bridge watch`) for AgentRouter Business Containers (ABP v1).
-// Strictly domain-agnostic: supports Dual-Lane "Fast Frontdesk Coordinator + Asynchronous Background Studio Worker"
-// architecture with real-time outbound SSE subscriptions (< 1s customer detection), persistent warm `agy`
-// stream-json frontdesk sessions, atomic studio dispatch/notes/status coordination, and zero idle AI token cost.
+// Modularized helpers live under `./watch/*`; this entrypoint preserves 100% backward-compatible exports
+// while hosting `AgentWatchDaemon` (Dual-Lane Frontdesk + Worker + Breakthrough 7 Two-Layer Memory).
 import { spawn, type ChildProcess } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
-import { lookup as dnsLookup } from 'node:dns/promises'
+import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { isIP } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import {
-  BID_DELIVERY_RECIPE_V1,
   isProjectQuotaBlocked,
   resolveCliStreamProfile,
-  type AgentChallengeOutcome,
   type BridgeAgentProfileResponse,
   type CliStreamProfile,
   type ContainerDefinition,
   type CoordinatorReceiptStage,
+  type HandoffContextResponse,
   type Project,
   type ProjectEvent,
   type ReportProjectUsageRequest,
   type SpecialistActivityStatus,
-  type SpecialistRoleProfile,
   type StudioActiveWave,
   type StudioSpecialistRuntimeStatus,
-  type UsageReportStep,
 } from '@agentrouter-top/container-protocol'
 import { AgentBridgeClient, BridgeHttpError } from './client.ts'
 import {
@@ -42,7 +36,6 @@ import {
   getProjectSandboxDir,
   syncProjectSandbox,
   type SandboxDirOptions,
-  type SyncSandboxResult,
   type SyncStateFileEntry,
 } from './sandbox.ts'
 import {
@@ -59,6 +52,98 @@ import {
   resolveAgyAppDataDir,
 } from './subagent-tree.ts'
 import { BRIDGE_MCP_TOOL_COUNT } from './tools.ts'
+import { fetchVerifiedBundleInstructions } from './watch/bundle-ssrf.ts'
+import {
+  buildClientRollingHandoffSummary,
+  computeAffinityRetryDelayMs,
+  isAffinityGraceConflict,
+  resolveWatchExecutorId,
+} from './watch/handoff.ts'
+import {
+  buildFrontdeskPrompt,
+  buildWatchPrompt,
+  buildWorkerPrompt,
+} from './watch/prompt-builders.ts'
+import {
+  detectSafetyNetDispatch,
+  sanitizeWatchCustomerSummary,
+} from './watch/prompt-safety.ts'
+import {
+  StreamJsonTurnAccumulator,
+  buildRunnerCommand,
+  parseRunnerJsonOutput,
+  resolveLaneModel,
+} from './watch/runner-command.ts'
+import {
+  claimQueuedStudioDispatches,
+  claimStudioDispatchAtomic,
+  fetchAllEventsAfter,
+  hasLegacyPendingDispatchFile,
+  hasPendingDispatchFile,
+  hasRemainingWaveDispatches,
+  isLeaseExpired,
+  listPendingQueuedDispatchFilenames,
+  listWaveManifestIds,
+  parseStudioDispatchContent,
+  readStudioNotes,
+  readStudioStatus,
+  readWatchState,
+  renameWithRetry,
+  sleep,
+  writeQueuedSpecialistDispatchAtomic,
+  writeStudioDispatchAtomic,
+  writeStudioStatusAtomic,
+  writeWatchStateAtomic,
+  type ClaimedStudioDispatch,
+} from './watch/state.ts'
+import {
+  CONSULT_INITIAL_MESSAGE_GRACE_MS,
+  DEFAULT_FRONTDESK_AGY_MODEL,
+  DEFAULT_FRONTDESK_TIMEOUT_MS,
+  DEFAULT_MAX_CHALLENGE_ROUNDS,
+  DEFAULT_MAX_CONCURRENT_WORKERS,
+  DEFAULT_MAX_SPECIALISTS_PER_PROJECT,
+  DEFAULT_WORKER_AGY_MODEL,
+  FRONTDESK_PROMPT_FILENAME,
+  MAX_RETRY_BACKOFF_MS,
+  MAX_SSE_RECONNECT_MS,
+  QA_VERDICT_FILE_PREFIX,
+  STUDIO_DISPATCHES_DIR,
+  STUDIO_DISPATCHES_INFLIGHT_DIR,
+  STUDIO_DISPATCH_FILENAME,
+  STUDIO_NOTES_FILENAME,
+  STUDIO_WAVES_DIR,
+  TERMINAL_PROJECT_STATUSES,
+  WATCH_PROMPT_FILENAME,
+  WORKER_PROMPT_FILENAME,
+  extractStarterTemplateInfo,
+  findAssemblerSpecialistProfile,
+  findQaSpecialistProfile,
+  hasConfiguredAgentProfile,
+  hasDeliverableOrWorkingArtifacts,
+  hasNonVoiceInputFiles,
+  isActionableIntakeEvent,
+  isQaLoopActive,
+  isSubstantiveAgentEvent,
+  resolveCoordinatorLabel,
+  resolveTeamSpecialists,
+  type AgentWatchDaemonOptions,
+  type ProjectWatchState,
+  type PromptSyncResult,
+  type RunnerTurnRequest,
+  type RunnerTurnResult,
+  type StudioDispatchRequest,
+  type StudioQaVerdictFile,
+  type StudioWaveManifest,
+  type WatchConfig,
+  type WatchLane,
+  type WatchMode,
+  type WatchPollSummary,
+  type WatchRunnerExecutor,
+  type WatchWorkspaceMode,
+} from './watch/types.ts'
+import { isVoiceEventAttachment, prepareVoiceAttachmentsForTurn } from './watch/voice.ts'
+import { AgyWarmFrontdeskPool } from './watch/warm-pool.ts'
 
 export {
   extractAgyTranscriptSteps,
@@ -66,3627 +151,15 @@ export {
   redactSecrets,
   resolveAgyAppDataDir,
 }
-
-export type WatchRunnerKind = 'agy' | 'claude' | 'codex' | 'custom'
-export type WatchMode = 'dual' | 'single'
-export type WatchLane = 'frontdesk' | 'worker' | 'single'
-export type WatchWorkspaceMode = 'cloud_mcp' | 'legacy_sync'
-
-export type StudioDispatchTaskType =
-  | 'analyze'
-  | 'draft'
-  | 'revise'
-  | 'propose_vault'
-  | 'assemble'
-  | 'custom'
-
-export type StudioWavePhase = 'writers' | 'qa' | 'rewriting' | 'assembling' | 'completed'
-
-export interface StudioDispatchRequest {
-  dispatchId?: string
-  waveId?: string
-  taskType: StudioDispatchTaskType
-  specialistRole?: string
-  workItemId?: string
-  targetScope?: string
-  annotationIds?: string[]
-  summary: string
-  requestedAt: string
-  triggerEventSeqs?: number[]
-  source?: 'frontdesk' | 'safety_net' | 'coordinator'
-  wavePhase?: 'writers' | 'qa' | 'rewrite' | 'assemble'
-  challengeRound?: number
-}
-
-export interface StudioWaveManifest {
-  waveId: string
-  projectId: string
-  createdAt: string
-  assembleQueued: boolean
-  dispatchIds: string[]
-  annotationIds?: string[]
-  phase?: StudioWavePhase
-  challengeRound?: number
-  maxChallengeRounds?: number
-  qaDispatchIds?: string[]
-  qaQueued?: boolean
-  writerRoles?: string[]
-  qaRole?: string
-}
-
-export interface StudioQaVerdictFile {
-  outcome: AgentChallengeOutcome
-  severity?: 'minor' | 'major' | 'blocking'
-  targetRole?: string
-  targetSection?: string
-  annotationIds?: string[]
-  issueSummary: string
-  rewriteInstruction?: string
-  round?: number
-}
-
-export interface StudioStatusFile {
-  state: 'idle' | 'running'
-  currentTaskType: StudioDispatchTaskType | null
-  currentTaskSummary: string | null
-  startedAt: string | null
-  lastCompletedSummary: string | null
-  lastCompletedAt: string | null
-  lastStatus: 'ok' | 'error' | null
-  lastError: string | null
-  workerTurnCount: number
-  queuedDispatch: boolean
-  updatedAt: string
-}
-
-export interface WatchConfig {
-  url: string
-  token: string
-  agentId: string
-  workDir: string
-  runner: WatchRunnerKind
-  mode?: WatchMode
-  workspaceMode?: WatchWorkspaceMode
-  model?: string
-  frontdeskModel?: string
-  workerModel?: string
-  effort?: string
-  frontdeskEffort?: string
-  pollIntervalMs: number
-  leaseTtlSeconds: number
-  instructionsFile?: string
-  customCmd?: string
-  once: boolean
-  logFile?: string
-  maxConcurrentRuns: number
-  maxConcurrentFrontdesk?: number
-  maxConcurrentWorkers?: number
-  maxConcurrentSpecialistsPerProject?: number
-  isolationProfileId?: string
-  strictIsolation?: boolean
-  explicitOverrides?: {
-    runner?: boolean
-    frontdeskModel?: boolean
-    workerModel?: boolean
-    instructionsFile?: boolean
-    isolationProfileId?: boolean
-    maxConcurrentSpecialists?: boolean
-  }
-  runTimeoutMs: number
-  frontdeskTimeoutMs?: number
-  frontdeskWarmTtlMs?: number
-  agyBin?: string
-  claudeBin?: string
-  codexBin?: string
-  agySkipPermissions: boolean
-  agyNoServer: boolean
-  useServer?: boolean
-  useSse?: boolean
-  smartStartupSeed: boolean
-  emitCoordinatorReceipts?: boolean
-  storeApiUrl?: string
-  storeProjectId?: string
-  storeTelemetryToken?: string
-  storeAppId?: string
-  executorNodeId?: string
-  executorDisplayName?: string
-  storeHeartbeatIntervalMs?: number
-}
-
-export interface ProjectWatchState {
-  version: 1
-  projectId: string
-  runner: WatchRunnerKind
-  conversationId: string | null
-  frontdeskConversationId: string | null
-  workerConversationId: string | null
-  specialistConversations?: Record<string, string>
-  lastHandledSeq: number
-  initialized: boolean
-  lastRunAt: string | null
-  lastRunStatus: 'ok' | 'error' | null
-  lastError: string | null
-  turnCount: number
-  workerTurnCount: number
-  lastWorkerRunAt: string | null
-  lastWorkerStatus: 'idle' | 'running' | 'ok' | 'error' | null
-  lastWorkerError: string | null
-  transcriptCursors: Record<string, number>
-}
-
-export interface RunnerTurnUsage {
-  inputTokens: number
-  cacheReadTokens?: number
-  outputTokens: number
-  model?: string
-}
-
-export interface RunnerTurnRequest {
-  project: Project
-  sandboxDir: string
-  turnTempDir?: string
-  workspaceMode?: WatchWorkspaceMode
-  promptFile: string
-  promptText: string
-  conversationId: string | null
-  reason: 'new_project' | 'customer_events' | 'studio_dispatch'
-  lane?: WatchLane
-  model?: string
-  isolationProfileId?: string
-  strictIsolation?: boolean
-  cliStreamProfile?: CliStreamProfile
-  dispatch?: StudioDispatchRequest | null
-  newCustomerEvents: ProjectEvent[]
-  lastEventSeq: number
-  signal: AbortSignal
-}
-
-export interface RunnerTurnResult {
-  exitCode: number
-  conversationId: string | null
-  durationMs: number
-  stdoutSummary?: string
-  stderrSummary?: string
-  responseText?: string
-  timedOut?: boolean
-  errorMessage?: string
-  usage?: RunnerTurnUsage
-}
-
-export type WatchRunnerExecutor = (req: RunnerTurnRequest) => Promise<RunnerTurnResult>
-
-export interface WatchPollSummary {
-  projectsScanned: number
-  triggered: string[]
-  workerTriggered: string[]
-  seededIdle: string[]
-  skippedTerminal: string[]
-  skippedOtherAgent: string[]
-  skippedQuotaBlocked: string[]
-  skippedInFlight: string[]
-  idle: string[]
-}
-
-export interface AgentWatchDaemonOptions {
-  config: WatchConfig
-  client?: AgentBridgeClient
-  heartbeats?: HeartbeatManager
-  storeHeartbeatReporter?: StoreExecutorHeartbeatReporter
-  runnerExecutor?: WatchRunnerExecutor
-  fetchImpl?: typeof fetch
-  bundleLookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
-  logToStdout?: boolean
-  baseRetryMs?: number
-  sseBaseReconnectMs?: number
-  onLog?: (line: string) => void
-}
-
-export interface BuiltRunnerCommand {
-  command: string
-  args: string[]
-  shell: boolean
-  cwd: string
-  env: NodeJS.ProcessEnv
-}
-
-export interface ParsedRunnerJsonOutput {
-  conversationId: string | null
-  status?: string
-  numTurns?: number
-  durationSeconds?: number
-  responseText?: string
-  usage?: RunnerTurnUsage
-}
-
-export const DEFAULT_FRONTDESK_AGY_MODEL = 'Gemini Helium (Low)'
-export const DEFAULT_WORKER_AGY_MODEL = 'Gemini Neon (High)'
-
-export const STUDIO_DISPATCH_FILENAME = '.ar-studio-dispatch.json'
-export const STUDIO_DISPATCHES_DIR = '.ar-studio-dispatches'
-export const STUDIO_DISPATCHES_INFLIGHT_DIR = '.ar-studio-dispatches-inflight'
-export const STUDIO_WAVES_DIR = '.ar-studio-waves'
-export const STUDIO_NOTES_FILENAME = '.ar-studio-notes.md'
-export const STUDIO_STATUS_FILENAME = '.ar-studio-status.json'
-export const MAX_PROFILE_BUNDLE_BYTES = 256 * 1024
-export const DEFAULT_MAX_SPECIALISTS_PER_PROJECT = 3
-export const DEFAULT_MAX_CONCURRENT_WORKERS = 4
-export const DEFAULT_MAX_CHALLENGE_ROUNDS = 2
-export const QA_VERDICT_FILE_PREFIX = '.ar-qa-verdict-'
-
-export const DEFAULT_GENERIC_SPECIALISTS: readonly SpecialistRoleProfile[] = [
-  {
-    id: 'analyst',
-    label: 'Analysis Specialist',
-    shortRole: 'Analyst',
-    tone: 'indigo',
-    responsibilities: ['Analyze requirements, constraints, and key risks'],
-    canChallenge: false,
-  },
-  {
-    id: 'drafter',
-    label: 'Drafting Specialist',
-    shortRole: 'Drafter',
-    tone: 'writing',
-    responsibilities: ['Draft and revise core deliverables'],
-    canChallenge: false,
-  },
-  {
-    id: 'reviewer',
-    label: 'Quality Reviewer',
-    shortRole: 'QA',
-    tone: 'reject',
-    responsibilities: ['Verify quality, constraints, and completeness'],
-    canChallenge: true,
-  },
-  {
-    id: 'assembler',
-    label: 'Delivery Lead',
-    shortRole: 'Lead',
-    tone: 'verified',
-    responsibilities: ['Merge specialist outputs and publish deliverables'],
-    canChallenge: false,
-  },
-]
-
-export function hasConfiguredAgentProfile(
-  container: ContainerDefinition | null | undefined,
-  agentProfile: BridgeAgentProfileResponse | null | undefined,
-): boolean {
-  return Boolean(
-    (container?.agentProfile?.specialists && container.agentProfile.specialists.length > 0) ||
-      (agentProfile?.specialists && agentProfile.specialists.length > 0),
-  )
-}
-
-export function resolveTeamSpecialists(
-  container: ContainerDefinition | null | undefined,
-  agentProfile: BridgeAgentProfileResponse | null | undefined,
-): SpecialistRoleProfile[] {
-  if (container?.agentProfile?.specialists && container.agentProfile.specialists.length > 0) {
-    return container.agentProfile.specialists
-  }
-  if (agentProfile?.specialists && agentProfile.specialists.length > 0) {
-    return agentProfile.specialists
-  }
-  return [...DEFAULT_GENERIC_SPECIALISTS]
-}
-
-export function resolveCoordinatorLabel(
-  container: ContainerDefinition | null | undefined,
-  agentProfile: BridgeAgentProfileResponse | null | undefined,
-): string {
-  return (
-    container?.agentProfile?.coordinatorLabel ??
-    agentProfile?.coordinatorLabel ??
-    'Coordinator'
-  )
-}
-
-export function isQaLoopActive(
-  container: ContainerDefinition | null | undefined,
-  agentProfile: BridgeAgentProfileResponse | null | undefined,
-): boolean {
-  const enabled =
-    container?.agentProfile?.qaLoopEnabled ?? agentProfile?.qaLoopEnabled ?? false
-  if (!enabled) return false
-  return resolveTeamSpecialists(container, agentProfile).some((s) => s.canChallenge)
-}
-
-export function findQaSpecialistProfile(
-  specialists: readonly SpecialistRoleProfile[],
-): SpecialistRoleProfile | null {
-  return specialists.find((s) => s.canChallenge) ?? null
-}
-
-export function findAssemblerSpecialistProfile(
-  specialists: readonly SpecialistRoleProfile[],
-): SpecialistRoleProfile {
-  return (
-    specialists.find(
-      (s) =>
-        !s.canChallenge &&
-        (s.id === 'assembler' ||
-          s.id.includes('assembler') ||
-          s.id.includes('lead') ||
-          s.tone === 'verified'),
-    ) ?? {
-      id: 'assembler',
-      label: 'Delivery Lead',
-      shortRole: 'Lead',
-      tone: 'verified',
-      responsibilities: ['Merge specialist outputs and publish deliverables'],
-      canChallenge: false,
-    }
-  )
-}
-
-const NON_SUBSTANTIVE_AGENT_EVENT_KINDS = new Set<string>([
-  'coordinator_receipt',
-  'team_activity',
-  'agent_handoff',
-  'agent_challenge',
-  'canvas_activity',
-  'file_updated',
-  'subagent_tree',
-])
-
-export function isSubstantiveAgentEvent(evt: ProjectEvent): boolean {
-  if (evt.actor.role !== 'agent') return false
-  return !NON_SUBSTANTIVE_AGENT_EVENT_KINDS.has(evt.payload.kind)
-}
-
-export function isActionableIntakeEvent(evt: ProjectEvent): boolean {
-  if (evt.actor.role === 'customer') {
-    // Decoupled "精装修 CLI" paradigm: raw inline annotations are STAGED silently (0 turns, 0 tokens).
-    // Only explicit turn submissions (text, card_response, annotation_batch) wake the agent!
-    if (evt.payload.kind === 'annotation') return false
-    return true
-  }
-  if (evt.actor.role === 'system' && evt.payload.kind === 'signal_received') return true
-  return false
-}
-
-const STUDIO_DISPATCH_INFLIGHT_FILENAME = '.ar-studio-dispatch.inflight.json'
-const WATCH_STATE_FILENAME = '.ar-watch-state.json'
-const WATCH_PROMPT_FILENAME = '.ar-watch-prompt.md'
-const FRONTDESK_PROMPT_FILENAME = '.ar-frontdesk-prompt.md'
-const WORKER_PROMPT_FILENAME = '.ar-worker-prompt.md'
-
-const TERMINAL_PROJECT_STATUSES = new Set<string>(['completed', 'cancelled', 'purged'])
-const VALID_DISPATCH_TASK_TYPES = new Set<StudioDispatchTaskType>([
-  'analyze',
-  'draft',
-  'revise',
-  'propose_vault',
-  'assemble',
-  'custom',
-])
-const MAX_INLINE_PROMPT_CHARS = 3500
-const MAX_STREAM_INLINE_PROMPT_CHARS = 24_000
-const MAX_EVENT_PAGES = 50
-const MAX_RETRY_BACKOFF_MS = 300_000
-const MAX_SSE_RECONNECT_MS = 30_000
-const DEFAULT_FRONTDESK_TIMEOUT_MS = 180_000
-const DEFAULT_FRONTDESK_WARM_TTL_MS = 900_000
-const CONSULT_INITIAL_MESSAGE_GRACE_MS = 15_000
-const FFMPEG_PROBE_TIMEOUT_MS = 3_000
-const FFMPEG_TRANSCODE_TIMEOUT_MS = 15_000
-
-const READ_FILE_AUDIO_EXTENSIONS = new Set([
-  '.mp3',
-  '.wav',
-  '.m4a',
-  '.aac',
-  '.ogg',
-  '.opus',
-  '.flac',
-])
-const TRANSCODE_AUDIO_EXTENSIONS = new Set(['.webm', '.mp4'])
-
-export interface VoiceAttachmentPromptItem {
-  eventSeq: number
-  fileId: string
-  filename: string
-  mimeType: string
-  durationMs?: number
-  originalPath: string
-  localPath: string
-  transcoded: boolean
-}
-
-function extFromAudioMime(mimeType: string): string {
-  const base = mimeType.split(';')[0]?.trim().toLowerCase() ?? ''
-  switch (base) {
-    case 'audio/mpeg':
-    case 'audio/mp3':
-      return '.mp3'
-    case 'audio/wav':
-    case 'audio/wave':
-    case 'audio/x-wav':
-      return '.wav'
-    case 'audio/mp4':
-    case 'audio/m4a':
-    case 'audio/x-m4a':
-      return '.m4a'
-    case 'audio/aac':
-      return '.aac'
-    case 'audio/ogg':
-      return '.ogg'
-    case 'audio/opus':
-      return '.opus'
-    case 'audio/flac':
-      return '.flac'
-    case 'audio/webm':
-      return '.webm'
-    default:
-      return ''
-  }
-}
-
-function isVoiceEventAttachment(att: { kind?: string; mimeType: string }): boolean {
-  return att.kind === 'voice' || att.mimeType.toLowerCase().startsWith('audio/')
-}
-
-export function hasNonVoiceInputFiles(
-  syncResult: Pick<SyncSandboxResult, 'downloaded' | 'skipped'>,
-): boolean {
-  const allFiles = [...syncResult.downloaded, ...syncResult.skipped]
-  for (const f of allFiles) {
-    // Strictly inspect project space `inputs/` only — NEVER count `shared/studio/` or `shared/customer/`!
-    if (f.area !== 'inputs') continue
-    const normalizedRemote = f.remotePath.replace(/\\/g, '/').toLowerCase()
-    if (
-      normalizedRemote.startsWith('shared/') ||
-      normalizedRemote.startsWith('voice/') ||
-      normalizedRemote.includes('/voice/')
-    ) {
-      continue
-    }
-    const ext = path.extname(normalizedRemote)
-    if (READ_FILE_AUDIO_EXTENSIONS.has(ext) || TRANSCODE_AUDIO_EXTENSIONS.has(ext)) continue
-    return true
-  }
-  return false
-}
-
-export function hasDeliverableOrWorkingArtifacts(
-  syncResult: Pick<SyncSandboxResult, 'downloaded' | 'skipped'>,
-): boolean {
-  const allFiles = [...syncResult.downloaded, ...syncResult.skipped]
-  for (const f of allFiles) {
-    if (f.area !== 'deliverables' && f.area !== 'working') continue
-    const normalizedRemote = f.remotePath.replace(/\\/g, '/').toLowerCase()
-    if (
-      normalizedRemote.startsWith('shared/') ||
-      normalizedRemote.startsWith('voice/') ||
-      normalizedRemote.includes('/voice/')
-    ) {
-      continue
-    }
-    return true
-  }
-  return false
-}
-
-export function hasEditableProjectArtifacts(
-  syncResult: Pick<SyncSandboxResult, 'downloaded' | 'skipped'>,
-): boolean {
-  return hasNonVoiceInputFiles(syncResult) || hasDeliverableOrWorkingArtifacts(syncResult)
-}
-
-export function isWatchRunnerKind(value: string): value is WatchRunnerKind {
-  return value === 'agy' || value === 'claude' || value === 'codex' || value === 'custom'
-}
-
-export function isWatchMode(value: string): value is WatchMode {
-  return value === 'dual' || value === 'single'
-}
-
-export function isWatchWorkspaceMode(value: string): value is WatchWorkspaceMode {
-  return value === 'cloud_mcp' || value === 'legacy_sync'
-}
-
-function parseNonNegInt(val: unknown): number {
-  if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return 0
-  return Math.floor(val)
-}
-
-export function parseUsageObject(raw: unknown): RunnerTurnUsage | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  const obj = raw as Record<string, unknown>
-  const inputTokens = parseNonNegInt(obj.input_tokens ?? obj.inputTokens ?? obj.prompt_tokens)
-  const cacheReadTokens = parseNonNegInt(
-    obj.cache_read_tokens ?? obj.cache_read_input_tokens ?? obj.cacheReadTokens,
-  )
-  const outputTokens = parseNonNegInt(
-    obj.output_tokens ?? obj.outputTokens ?? obj.completion_tokens,
-  )
-  if (inputTokens === 0 && cacheReadTokens === 0 && outputTokens === 0) {
-    return undefined
-  }
-  const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : undefined
-  return {
-    inputTokens,
-    cacheReadTokens,
-    outputTokens,
-    ...(model ? { model } : {}),
-  }
-}
-
-export interface StreamJsonTurnAccumulatorOptions {
-  onConversationId?: (conversationId: string) => void
-  maxDeltaChars?: number
-  maxStdoutChars?: number
-}
-
-export interface FinalizedStreamJsonTurn extends ParsedRunnerJsonOutput {
-  sawResultFrame: boolean
-  errorText?: string
-  rawStdoutTail: string
-}
-
-/**
- * Incremental NDJSON accumulator for `agy --output-format stream-json` (and legacy single-line JSON fallback).
- * - Immediately captures `conversation_id` from Frame 1 (`init` / `step_update` / `result`).
- * - Bounds raw stdout & `text_delta` retention so >2 MB of intermediate deltas never drops the final `result` frame.
- * - Drops raw intermediate frames in-memory and falls back safely to `parseRunnerJsonOutput` on non-stream output.
- */
-export class StreamJsonTurnAccumulator {
-  private readonly onConversationId?: (conversationId: string) => void
-  private readonly maxDeltaChars: number
-  private readonly maxStdoutChars: number
-
-  private lineBuffer = ''
-  private rawStdoutTail = ''
-  private textDeltaBuffer = ''
-  private conversationId: string | null = null
-  private sawResultFrame = false
-  private status: string | undefined
-  private numTurns: number | undefined
-  private durationSeconds: number | undefined
-  private responseText: string | undefined
-  private errorText: string | undefined
-  private usage: RunnerTurnUsage | undefined
-  private latestStepUsage: RunnerTurnUsage | undefined
-
-  constructor(options: StreamJsonTurnAccumulatorOptions = {}) {
-    this.onConversationId = options.onConversationId
-    this.maxDeltaChars = Math.max(4096, options.maxDeltaChars ?? 256 * 1024)
-    this.maxStdoutChars = Math.max(4096, options.maxStdoutChars ?? 256 * 1024)
-  }
-
-  getConversationId(): string | null {
-    return this.conversationId
-  }
-
-  feed(chunk: string): void {
-    if (!chunk) return
-    this.appendBoundedStdout(chunk)
-    this.lineBuffer += chunk
-    const lines = this.lineBuffer.split(/\r?\n/)
-    this.lineBuffer = lines.pop() ?? ''
-    for (const line of lines) {
-      this.processLine(line)
-    }
-  }
-
-  flush(): void {
-    if (this.lineBuffer.trim()) {
-      this.processLine(this.lineBuffer)
-    }
-    this.lineBuffer = ''
-  }
-
-  finalize(): FinalizedStreamJsonTurn {
-    this.flush()
-    if (this.sawResultFrame) {
-      return {
-        conversationId: this.conversationId,
-        status: this.status,
-        numTurns: this.numTurns,
-        durationSeconds: this.durationSeconds,
-        responseText: this.responseText ?? (this.textDeltaBuffer || undefined),
-        usage: this.usage ?? this.latestStepUsage,
-        sawResultFrame: true,
-        ...(this.errorText ? { errorText: this.errorText } : {}),
-        rawStdoutTail: this.rawStdoutTail,
-      }
-    }
-
-    const fallback = parseRunnerJsonOutput(this.rawStdoutTail)
-    return {
-      ...fallback,
-      conversationId: fallback.conversationId ?? this.conversationId,
-      responseText: fallback.responseText ?? (this.textDeltaBuffer || undefined),
-      usage: fallback.usage ?? this.latestStepUsage,
-      sawResultFrame: false,
-      rawStdoutTail: this.rawStdoutTail,
-    }
-  }
-
-  private appendBoundedStdout(chunk: string): void {
-    const combined = this.rawStdoutTail + chunk
-    if (combined.length <= this.maxStdoutChars) {
-      this.rawStdoutTail = combined
-    } else {
-      this.rawStdoutTail = combined.slice(combined.length - this.maxStdoutChars)
-    }
-  }
-
-  private captureConversationId(rawId: unknown): void {
-    if (typeof rawId !== 'string') return
-    const trimmed = rawId.trim()
-    if (!trimmed) return
-    if (this.conversationId !== trimmed) {
-      this.conversationId = trimmed
-      this.onConversationId?.(trimmed)
-    }
-  }
-
-  private processLine(rawLine: string): void {
-    const trimmed = rawLine.trim()
-    if (!trimmed || !trimmed.startsWith('{')) return
-    let parsed: Record<string, unknown>
-    try {
-      const val = JSON.parse(trimmed)
-      if (!val || typeof val !== 'object' || Array.isArray(val)) return
-      parsed = val as Record<string, unknown>
-    } catch {
-      return
-    }
-
-    const stepUpdate =
-      parsed.step_update &&
-      typeof parsed.step_update === 'object' &&
-      !Array.isArray(parsed.step_update)
-        ? (parsed.step_update as Record<string, unknown>)
-        : null
-    const resObj =
-      parsed.result && typeof parsed.result === 'object' && !Array.isArray(parsed.result)
-        ? (parsed.result as Record<string, unknown>)
-        : null
-
-    this.captureConversationId(
-      parsed.conversation_id ??
-        parsed.conversationId ??
-        stepUpdate?.conversation_id ??
-        stepUpdate?.conversationId ??
-        resObj?.conversation_id ??
-        resObj?.conversationId ??
-        parsed.session_id ??
-        parsed.sessionId,
-    )
-
-    if (parsed.event === 'step_update' && stepUpdate) {
-      if (typeof stepUpdate.text_delta === 'string' && stepUpdate.text_delta.length > 0) {
-        const remaining = this.maxDeltaChars - this.textDeltaBuffer.length
-        if (remaining > 0) {
-          this.textDeltaBuffer += stepUpdate.text_delta.slice(0, remaining)
-        }
-      }
-      const stepUsage = parseUsageObject(stepUpdate.usage)
-      if (stepUsage) {
-        this.latestStepUsage = stepUsage
-      }
-      return
-    }
-
-    if (parsed.event === 'result') {
-      this.sawResultFrame = true
-      const target = resObj ?? parsed
-      this.captureConversationId(
-        target.conversation_id ?? target.conversationId ?? parsed.conversation_id,
-      )
-      if (typeof target.status === 'string') {
-        this.status = target.status
-      }
-      if (typeof target.num_turns === 'number') {
-        this.numTurns = target.num_turns
-      }
-      if (typeof target.duration_seconds === 'number') {
-        this.durationSeconds = target.duration_seconds
-      }
-      if (typeof target.response === 'string') {
-        this.responseText = target.response
-      }
-      if (typeof target.error === 'string' && target.error.trim()) {
-        this.errorText = target.error.trim()
-      }
-      const resultUsage = parseUsageObject(target.usage ?? parsed.usage)
-      if (resultUsage) {
-        this.usage = resultUsage
-      }
-    }
-  }
-}
-
-/**
- * Parse JSON output from local AI CLIs (`agy --output-format stream-json`, `claude --output-format json`, etc.)
- * to extract persistent conversation/session IDs and optional stdout token usage.
- */
-export function parseRunnerJsonOutput(stdout: string): ParsedRunnerJsonOutput {
-  const trimmed = stdout.trim()
-  if (!trimmed) {
-    return { conversationId: null }
-  }
-
-  const candidates: string[] = [trimmed]
-  const lines = trimmed.split(/\r?\n/)
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i]?.trim()
-    if (line && line.startsWith('{') && line.endsWith('}')) {
-      candidates.push(line)
-    }
-  }
-
-  for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate) as Record<string, unknown>
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
-      const stepUpdate =
-        parsed.step_update &&
-        typeof parsed.step_update === 'object' &&
-        !Array.isArray(parsed.step_update)
-          ? (parsed.step_update as Record<string, unknown>)
-          : null
-      const target =
-        parsed.event === 'result' &&
-        parsed.result &&
-        typeof parsed.result === 'object' &&
-        !Array.isArray(parsed.result)
-          ? (parsed.result as Record<string, unknown>)
-          : parsed
-
-      const rawId =
-        target.conversation_id ??
-        target.conversationId ??
-        target.session_id ??
-        target.sessionId ??
-        stepUpdate?.conversation_id ??
-        stepUpdate?.conversationId ??
-        parsed.conversation_id
-      const conversationId =
-        typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null
-      const status = typeof target.status === 'string' ? target.status : undefined
-      const numTurns = typeof target.num_turns === 'number' ? target.num_turns : undefined
-      const durationSeconds =
-        typeof target.duration_seconds === 'number' ? target.duration_seconds : undefined
-      const responseText = typeof target.response === 'string' ? target.response : undefined
-      const usage = parseUsageObject(target.usage ?? parsed.usage ?? stepUpdate?.usage)
-      if (conversationId || status !== undefined || numTurns !== undefined || usage !== undefined) {
-        return { conversationId, status, numTurns, durationSeconds, responseText, usage }
-      }
-    } catch {
-      // Try next candidate line
-    }
-  }
-
-  return { conversationId: null }
-}
-
-function buildInlinePromptArg(req: RunnerTurnRequest, maxChars = MAX_INLINE_PROMPT_CHARS): string {
-  if (req.promptText.length <= maxChars) {
-    return req.promptText
-  }
-  const laneLabel =
-    req.lane === 'frontdesk'
-      ? 'fast Frontdesk Coordinator'
-      : req.lane === 'worker'
-        ? 'Background Studio Worker'
-        : 'autonomous Business Container'
-  return [
-    `Process ${laneLabel} turn (${req.reason}) for project ${req.project.id} ("${req.project.title}").`,
-    `Read the complete turn instructions and context from: ${req.promptFile}`,
-    `Project sandbox directory: ${req.sandboxDir}`,
-    'Use the connected Business Container MCP tools to execute this turn, then exit immediately without calling container_wait_reply.',
-  ].join('\n')
-}
-
-function shouldUseShellForBinary(command: string): boolean {
-  if (process.platform !== 'win32') return false
-  return /\.(cmd|bat)$/i.test(command)
-}
-
-function resolveLaneModel(config: WatchConfig, req: RunnerTurnRequest): string | undefined {
-  if (req.model) return req.model
-  if (req.lane === 'frontdesk') {
-    return (
-      config.frontdeskModel ??
-      (config.runner === 'agy' ? DEFAULT_FRONTDESK_AGY_MODEL : config.model)
-    )
-  }
-  if (req.lane === 'worker') {
-    return (
-      config.workerModel ??
-      config.model ??
-      (config.runner === 'agy' ? DEFAULT_WORKER_AGY_MODEL : undefined)
-    )
-  }
-  return config.model
-}
-
-function resolveLaneEffort(config: WatchConfig, req: RunnerTurnRequest): string | undefined {
-  if (req.lane === 'frontdesk') {
-    return config.frontdeskEffort
-  }
-  return config.effort
-}
-
-function buildRunnerEnv(
-  config: WatchConfig,
-  req: RunnerTurnRequest,
-  effectiveModel: string | undefined,
-): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    AR_BRIDGE_URL: config.url,
-    AR_BRIDGE_TOKEN: config.token,
-    AR_AGENT_ID: config.agentId,
-    AR_WORK_DIR: config.workDir,
-    AR_PROJECT_ID: req.project.id,
-    AR_SANDBOX_DIR: req.sandboxDir,
-    AR_PROMPT_FILE: req.promptFile,
-    AR_SESSION_ID: req.conversationId ?? '',
-    AR_TURN_REASON: req.reason,
-    AR_WATCH_LANE: req.lane ?? 'single',
-    AR_WATCH_WORKSPACE_MODE: req.workspaceMode ?? config.workspaceMode ?? 'cloud_mcp',
-    AR_TURN_TEMP_DIR: req.turnTempDir ?? '',
-    AR_WATCH_EFFECTIVE_MODEL: effectiveModel ?? '',
-    AR_WATCH_STRICT_ISOLATION: (req.strictIsolation ?? config.strictIsolation) ? '1' : '0',
-    AR_STUDIO_DISPATCH_TYPE: req.dispatch?.taskType ?? '',
-    AR_DISPATCH_ID: req.dispatch?.dispatchId ?? '',
-    AR_WAVE_ID: req.dispatch?.waveId ?? '',
-    AR_SPECIALIST_ROLE: req.dispatch?.specialistRole ?? '',
-    AR_WORK_ITEM_ID: req.dispatch?.workItemId ?? '',
-    AR_TARGET_SCOPE: req.dispatch?.targetScope ?? '',
-    AR_ANNOTATION_IDS: req.dispatch?.annotationIds?.join(',') ?? '',
-    AR_STUDIO_DISPATCH_FILE: path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
-    AR_STUDIO_NOTES_FILE: path.join(req.sandboxDir, STUDIO_NOTES_FILENAME),
-    AR_STUDIO_STATUS_FILE: path.join(req.sandboxDir, STUDIO_STATUS_FILENAME),
-    AR_LAST_EVENT_SEQ: String(req.lastEventSeq),
-    AR_CLI_STREAM_PROFILE_JSON: JSON.stringify(
-      req.cliStreamProfile ?? resolveCliStreamProfile(null),
-    ),
-  }
-  const effectiveProfile = req.isolationProfileId ?? config.isolationProfileId
-  if (effectiveProfile) {
-    env.AR_WATCH_ISOLATION_PROFILE = effectiveProfile
-  } else {
-    delete env.AR_WATCH_ISOLATION_PROFILE
-  }
-  return env
-}
-
-/**
- * Construct the exact OS command, arguments, cwd, and environment for the configured local AI CLI runner.
- */
-export function buildRunnerCommand(
-  config: WatchConfig,
-  req: RunnerTurnRequest,
-): BuiltRunnerCommand {
-  const effectiveModel = resolveLaneModel(config, req)
-  const effectiveEffort = resolveLaneEffort(config, req)
-  const env = buildRunnerEnv(config, req, effectiveModel)
-  const inlinePrompt = buildInlinePromptArg(req)
-
-  if (config.runner === 'agy') {
-    const command = config.agyBin || 'agy'
-    const useShell = shouldUseShellForBinary(command)
-    const agyPrompt = useShell
-      ? `"Process turn (${req.reason}) for project ${req.project.id}. Read instructions from ${req.promptFile} and exit without calling container_wait_reply."`
-      : inlinePrompt
-    const args: string[] = ['-p', agyPrompt]
-    if (req.conversationId) {
-      args.push('--conversation', req.conversationId)
-    }
-    args.push('--mode', 'auto')
-    if (config.agySkipPermissions) {
-      args.push('--dangerously-skip-permissions')
-    }
-    args.push('--output-format', 'stream-json')
-    if (effectiveModel) {
-      args.push('--model', useShell ? `"${effectiveModel}"` : effectiveModel)
-    }
-    if (effectiveEffort) {
-      args.push('--effort', effectiveEffort)
-    }
-    args.push('--add-dir', useShell ? `"${req.sandboxDir}"` : req.sandboxDir)
-    if (config.agyNoServer || req.lane === 'worker') {
-      args.push('--no-server')
-    }
-    return {
-      command,
-      args,
-      shell: useShell,
-      cwd: req.sandboxDir,
-      env,
-    }
-  }
-
-  if (config.runner === 'claude') {
-    const command = config.claudeBin || 'claude'
-    const args: string[] = ['-p', inlinePrompt, '--output-format', 'json']
-    if (req.conversationId) {
-      args.push('--resume', req.conversationId)
-    }
-    if (effectiveModel) {
-      args.push('--model', effectiveModel)
-    }
-    return {
-      command,
-      args,
-      shell: shouldUseShellForBinary(command),
-      cwd: req.sandboxDir,
-      env,
-    }
-  }
-
-  if (config.runner === 'codex') {
-    const command = config.codexBin || 'codex'
-    const args: string[] = req.conversationId
-      ? ['exec', 'resume', req.conversationId, inlinePrompt]
-      : ['exec', inlinePrompt]
-    if (effectiveModel) {
-      args.push('--model', effectiveModel)
-    }
-    return {
-      command,
-      args,
-      shell: shouldUseShellForBinary(command),
-      cwd: req.sandboxDir,
-      env,
-    }
-  }
-
-  if (!config.customCmd || !config.customCmd.trim()) {
-    throw new Error('Custom watch runner requires AR_WATCH_CUSTOM_CMD (or --custom-cmd).')
-  }
-  return {
-    command: config.customCmd,
-    args: [],
-    shell: true,
-    cwd: req.sandboxDir,
-    env,
-  }
-}
-
-/**
- * Construct the persistent warm `agy` stream-json Frontdesk command.
- * Keeps the `agy` language server & MCP tools warm across consecutive customer messages so
- * subsequent Frontdesk turns skip cold CLI server boot entirely (~38ms dispatch overhead).
- */
-export function buildAgyWarmFrontdeskCommand(
-  config: WatchConfig,
-  req: RunnerTurnRequest,
-): BuiltRunnerCommand {
-  const effectiveModel = resolveLaneModel(config, req)
-  const effectiveEffort = resolveLaneEffort(config, req)
-  const command = config.agyBin || 'agy'
-  const args: string[] = [
-    '--input-format',
-    'stream-json',
-    '--output-format',
-    'stream-json',
-  ]
-  if (req.conversationId) {
-    args.push('--conversation', req.conversationId)
-  }
-  if (config.agySkipPermissions) {
-    args.push('--dangerously-skip-permissions')
-  }
-  args.push('--disable-slash-commands')
-  if (effectiveModel) {
-    args.push('--model', effectiveModel)
-  }
-  if (effectiveEffort) {
-    args.push('--effort', effectiveEffort)
-  }
-  args.push('--add-dir', req.sandboxDir)
-  if (config.agyNoServer) {
-    args.push('--no-server')
-  }
-
-  return {
-    command,
-    args,
-    shell: shouldUseShellForBinary(command),
-    cwd: req.sandboxDir,
-    env: buildRunnerEnv(config, req, effectiveModel),
-  }
-}
-
-interface WarmFrontdeskSession {
-  projectId: string
-  sandboxDir: string
-  model: string | undefined
-  isolationProfileId: string | undefined
-  strictIsolation: boolean
-  child: ChildProcess
-  conversationId: string | null
-  buffer: string
-  stdoutDecoder: StringDecoder
-  stderrBuffer: string
-  idleTimer: ReturnType<typeof setTimeout> | null
-  closed: boolean
-  activeTurn: {
-    startedAt: number
-    resolve: (result: RunnerTurnResult) => void
-    cleanup: () => void
-  } | null
-}
-
-/**
- * Manages per-project persistent warm `agy --input-format stream-json --output-format stream-json`
- * Frontdesk processes with automatic idle TTL eviction and transparent crash/restart recovery.
- */
-export class AgyWarmFrontdeskPool {
-  private readonly config: WatchConfig
-  private readonly secretsToRedact: readonly string[]
-  private readonly idleTtlMs: number
-  private readonly onLog?: (
-    level: 'INFO' | 'WARN' | 'ERROR',
-    event: string,
-    fields: Record<string, string | number | boolean | null | undefined>,
-  ) => void
-  private readonly sessions = new Map<string, WarmFrontdeskSession>()
-
-  constructor(options: {
-    config: WatchConfig
-    secretsToRedact?: readonly string[]
-    idleTtlMs?: number
-    onLog?: (
-      level: 'INFO' | 'WARN' | 'ERROR',
-      event: string,
-      fields: Record<string, string | number | boolean | null | undefined>,
-    ) => void
-  }) {
-    this.config = options.config
-    this.secretsToRedact = options.secretsToRedact ?? []
-    this.idleTtlMs = options.idleTtlMs ?? options.config.frontdeskWarmTtlMs ?? DEFAULT_FRONTDESK_WARM_TTL_MS
-    this.onLog = options.onLog
-  }
-
-  getWarmProjectIds(): string[] {
-    return [...this.sessions.keys()]
-  }
-
-  async runTurn(req: RunnerTurnRequest): Promise<RunnerTurnResult> {
-    const effectiveModel = resolveLaneModel(this.config, req)
-    const effectiveProfile = req.isolationProfileId ?? this.config.isolationProfileId
-    const effectiveStrict = Boolean(req.strictIsolation ?? this.config.strictIsolation)
-    const existing = this.sessions.get(req.project.id)
-    const canReuse =
-      existing &&
-      !existing.closed &&
-      !existing.activeTurn &&
-      existing.sandboxDir === req.sandboxDir &&
-      existing.model === effectiveModel &&
-      existing.isolationProfileId === effectiveProfile &&
-      existing.strictIsolation === effectiveStrict &&
-      existing.child.exitCode === null &&
-      !existing.child.killed &&
-      Boolean(existing.child.stdin?.writable)
-
-    if (canReuse && existing) {
-      const res = await this.dispatchToSession(existing, req, true)
-      if (!res.needsRetry) {
-        return res.result
-      }
-      // Existing warm process died right before we dispatched; transparently respawn with persisted conversationId
-      this.closeProject(req.project.id)
-    } else if (existing) {
-      this.closeProject(req.project.id)
-    }
-
-    const fresh = this.spawnSession(req, effectiveModel)
-    const res = await this.dispatchToSession(fresh, req, false)
-    return res.result
-  }
-
-  private spawnSession(req: RunnerTurnRequest, effectiveModel: string | undefined): WarmFrontdeskSession {
-    const built = buildAgyWarmFrontdeskCommand(this.config, req)
-    const child = spawn(built.command, built.args, {
-      cwd: built.cwd,
-      env: built.env,
-      shell: built.shell,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
-
-    const session: WarmFrontdeskSession = {
-      projectId: req.project.id,
-      sandboxDir: req.sandboxDir,
-      model: effectiveModel,
-      isolationProfileId: req.isolationProfileId ?? this.config.isolationProfileId,
-      strictIsolation: Boolean(req.strictIsolation ?? this.config.strictIsolation),
-      child,
-      conversationId: req.conversationId,
-      buffer: '',
-      stdoutDecoder: new StringDecoder('utf8'),
-      stderrBuffer: '',
-      idleTimer: null,
-      closed: false,
-      activeTurn: null,
-    }
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      session.buffer += session.stdoutDecoder.write(chunk)
-      const lines = session.buffer.split(/\r?\n/)
-      session.buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        this.handleStdoutLine(session, line)
-      }
-    })
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (session.stderrBuffer.length < 100_000) {
-        session.stderrBuffer += chunk.toString('utf8')
-      }
-    })
-
-    child.once('error', (err) => {
-      session.closed = true
-      if (this.sessions.get(session.projectId) === session) {
-        this.sessions.delete(session.projectId)
-      }
-      if (session.idleTimer) {
-        clearTimeout(session.idleTimer)
-        session.idleTimer = null
-      }
-      if (session.activeTurn) {
-        const turn = session.activeTurn
-        session.activeTurn = null
-        turn.cleanup()
-        turn.resolve({
-          exitCode: 1,
-          conversationId: session.conversationId,
-          durationMs: Date.now() - turn.startedAt,
-          errorMessage: `Failed to spawn warm agy frontdesk "${built.command}": ${err.message}`,
-        })
-      }
-    })
-
-    child.once('close', (code, signal) => {
-      const trailing = session.stdoutDecoder.end()
-      if (trailing) {
-        session.buffer += trailing
-      }
-      if (session.buffer.trim()) {
-        const remainingLines = session.buffer.split(/\r?\n/)
-        session.buffer = ''
-        for (const line of remainingLines) {
-          this.handleStdoutLine(session, line)
-        }
-      }
-      session.closed = true
-      if (this.sessions.get(session.projectId) === session) {
-        this.sessions.delete(session.projectId)
-      }
-      if (session.idleTimer) {
-        clearTimeout(session.idleTimer)
-        session.idleTimer = null
-      }
-      if (session.activeTurn) {
-        const turn = session.activeTurn
-        session.activeTurn = null
-        turn.cleanup()
-        const stderrSummary = redactSecrets(session.stderrBuffer.trim(), this.secretsToRedact).slice(0, 400)
-        turn.resolve({
-          exitCode: code ?? 1,
-          conversationId: session.conversationId,
-          durationMs: Date.now() - turn.startedAt,
-          stderrSummary: stderrSummary || undefined,
-          errorMessage:
-            stderrSummary ||
-            `Warm frontdesk exited unexpectedly with code ${code ?? 'null'}${signal ? ` (signal ${signal})` : ''}`,
-        })
-      }
-    })
-
-    this.sessions.set(req.project.id, session)
-    this.onLog?.('INFO', 'frontdesk_warm_spawn', {
-      projectId: req.project.id,
-      model: effectiveModel ?? 'default',
-      resume: Boolean(req.conversationId),
-    })
-    return session
-  }
-
-  private handleStdoutLine(session: WarmFrontdeskSession, rawLine: string): void {
-    const line = rawLine.trim()
-    if (!line) return
-    let parsed: Record<string, unknown>
-    try {
-      parsed = JSON.parse(line) as Record<string, unknown>
-    } catch {
-      return
-    }
-    const stepUpdateObj =
-      parsed.step_update &&
-      typeof parsed.step_update === 'object' &&
-      !Array.isArray(parsed.step_update)
-        ? (parsed.step_update as Record<string, unknown>)
-        : null
-    const rawEarlyConvId =
-      parsed.conversation_id ?? stepUpdateObj?.conversation_id ?? stepUpdateObj?.conversationId
-    if (typeof rawEarlyConvId === 'string' && rawEarlyConvId.trim()) {
-      session.conversationId = rawEarlyConvId.trim()
-    }
-    if (parsed.event !== 'result') return
-
-    const resObj =
-      parsed.result && typeof parsed.result === 'object' && !Array.isArray(parsed.result)
-        ? (parsed.result as Record<string, unknown>)
-        : parsed
-
-    const rawConvId = resObj.conversation_id ?? resObj.conversationId ?? parsed.conversation_id
-    if (typeof rawConvId === 'string' && rawConvId.trim()) {
-      session.conversationId = rawConvId.trim()
-    }
-
-    const turn = session.activeTurn
-    if (!turn) return
-    session.activeTurn = null
-    turn.cleanup()
-
-    const durationMs = Date.now() - turn.startedAt
-    const status = typeof resObj.status === 'string' ? resObj.status : 'SUCCESS'
-    const responseText = typeof resObj.response === 'string' ? resObj.response : undefined
-    const errText = typeof resObj.error === 'string' && resObj.error.trim() ? resObj.error.trim() : undefined
-    const stderrSummary = redactSecrets(session.stderrBuffer.trim(), this.secretsToRedact).slice(0, 400)
-    session.stderrBuffer = ''
-
-    const failed = ['ERROR', 'FAILED', 'FAILURE'].includes(status.toUpperCase()) || Boolean(errText)
-    const usage = parseUsageObject(resObj.usage ?? parsed.usage)
-    this.armIdleTimer(session)
-
-    turn.resolve({
-      exitCode: failed ? 1 : 0,
-      conversationId: session.conversationId,
-      durationMs,
-      responseText,
-      usage,
-      stdoutSummary: responseText
-        ? redactSecrets(responseText.trim(), this.secretsToRedact).slice(0, 400)
-        : undefined,
-      stderrSummary: stderrSummary || undefined,
-      errorMessage: failed ? errText || stderrSummary || `Warm frontdesk reported status=${status}` : undefined,
-    })
-  }
-
-  private dispatchToSession(
-    session: WarmFrontdeskSession,
-    req: RunnerTurnRequest,
-    wasReused: boolean,
-  ): Promise<{ result: RunnerTurnResult; needsRetry: boolean }> {
-    const startedAt = Date.now()
-    if (session.idleTimer) {
-      clearTimeout(session.idleTimer)
-      session.idleTimer = null
-    }
-    session.stderrBuffer = ''
-
-    return new Promise((resolve) => {
-      let settled = false
-      let killTimer: ReturnType<typeof setTimeout> | null = null
-
-      const finish = (result: RunnerTurnResult, needsRetry = false) => {
-        if (settled) return
-        settled = true
-        if (killTimer) clearTimeout(killTimer)
-        req.signal.removeEventListener('abort', onAbort)
-        resolve({ result, needsRetry })
-      }
-
-      const onAbort = () => {
-        if (session.activeTurn) {
-          session.activeTurn = null
-        }
-        this.terminateSession(session)
-        finish({
-          exitCode: 124,
-          conversationId: session.conversationId ?? req.conversationId,
-          durationMs: Date.now() - startedAt,
-          timedOut: true,
-          errorMessage: 'Warm frontdesk turn aborted or timed out',
-        })
-      }
-
-      if (req.signal.aborted) {
-        onAbort()
-        return
-      }
-      req.signal.addEventListener('abort', onAbort, { once: true })
-
-      session.activeTurn = {
-        startedAt,
-        cleanup: () => {
-          if (killTimer) clearTimeout(killTimer)
-          req.signal.removeEventListener('abort', onAbort)
-        },
-        resolve: (result) => {
-          // If a reused session died almost instantly with exitCode != 0 before executing, retry cleanly once
-          const shouldRetry =
-            wasReused && result.exitCode !== 0 && session.closed && result.durationMs < 2_000
-          finish(result, shouldRetry)
-        },
-      }
-
-      const promptContent = buildInlinePromptArg(req, MAX_STREAM_INLINE_PROMPT_CHARS)
-      const payload = `${JSON.stringify({ event: 'user', message: { content: promptContent } })}\n`
-
-      try {
-        if (!session.child.stdin || !session.child.stdin.writable) {
-          throw new Error('Warm frontdesk stdin is not writable')
-        }
-        session.child.stdin.write(payload, 'utf8', (err) => {
-          if (err && !settled) {
-            session.activeTurn = null
-            this.terminateSession(session)
-            finish(
-              {
-                exitCode: 1,
-                conversationId: session.conversationId ?? req.conversationId,
-                durationMs: Date.now() - startedAt,
-                errorMessage: `Warm frontdesk stdin write failed: ${err.message}`,
-              },
-              wasReused,
-            )
-          }
-        })
-      } catch (err) {
-        session.activeTurn = null
-        this.terminateSession(session)
-        finish(
-          {
-            exitCode: 1,
-            conversationId: session.conversationId ?? req.conversationId,
-            durationMs: Date.now() - startedAt,
-            errorMessage: err instanceof Error ? err.message : String(err),
-          },
-          wasReused,
-        )
-      }
-    })
-  }
-
-  private armIdleTimer(session: WarmFrontdeskSession): void {
-    if (session.idleTimer) {
-      clearTimeout(session.idleTimer)
-      session.idleTimer = null
-    }
-    if (this.idleTtlMs <= 0 || session.closed) return
-    session.idleTimer = setTimeout(() => {
-      if (session.activeTurn) return
-      this.onLog?.('INFO', 'frontdesk_warm_idle_evict', {
-        projectId: session.projectId,
-        idleTtlMs: this.idleTtlMs,
-      })
-      this.closeProject(session.projectId)
-    }, this.idleTtlMs)
-    session.idleTimer.unref()
-  }
-
-  private terminateSession(session: WarmFrontdeskSession): void {
-    if (this.sessions.get(session.projectId) === session) {
-      this.sessions.delete(session.projectId)
-    }
-    if (session.idleTimer) {
-      clearTimeout(session.idleTimer)
-      session.idleTimer = null
-    }
-    if (session.activeTurn) {
-      const turn = session.activeTurn
-      session.activeTurn = null
-      turn.cleanup()
-      turn.resolve({
-        exitCode: 124,
-        conversationId: session.conversationId,
-        durationMs: Date.now() - turn.startedAt,
-        timedOut: true,
-        errorMessage: 'Warm frontdesk session terminated',
-      })
-    }
-    if (session.closed) return
-    session.closed = true
-    try {
-      session.child.stdin?.end()
-    } catch {
-      // ignore
-    }
-    try {
-      session.child.kill('SIGTERM')
-    } catch {
-      // ignore
-    }
-    const forceTimer = setTimeout(() => {
-      if (session.child.exitCode === null) {
-        try {
-          session.child.kill('SIGKILL')
-        } catch {
-          // ignore
-        }
-      }
-    }, 3_000)
-    forceTimer.unref()
-  }
-
-  closeProject(projectId: string): void {
-    const session = this.sessions.get(projectId)
-    if (!session) return
-    this.terminateSession(session)
-  }
-
-  closeAll(): void {
-    for (const session of [...this.sessions.values()]) {
-      this.terminateSession(session)
-    }
-    this.sessions.clear()
-  }
-
-  async closeAllAndWait(timeoutMs = 2_000): Promise<void> {
-    const sessions = [...this.sessions.values()]
-    if (sessions.length === 0) return
-    const exits = sessions.map((session) => {
-      if (session.child.exitCode !== null) return Promise.resolve()
-      return new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, timeoutMs)
-        timer.unref()
-        session.child.once('close', () => {
-          clearTimeout(timer)
-          resolve()
-        })
-      })
-    })
-    this.closeAll()
-    await Promise.all(exits)
-  }
-}
-
-export async function readWatchState(
-  workDir: string,
-  projectId: string,
-  sandboxOptions?: SandboxDirOptions,
-): Promise<ProjectWatchState | null> {
-  const projectDir = getProjectSandboxDir(workDir, projectId, sandboxOptions)
-  const statePath = path.join(projectDir, WATCH_STATE_FILENAME)
-  try {
-    const raw = await readFile(statePath, 'utf8')
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    if (typeof parsed.lastHandledSeq !== 'number') return null
-    const runner: WatchRunnerKind =
-      typeof parsed.runner === 'string' && isWatchRunnerKind(parsed.runner)
-        ? parsed.runner
-        : 'agy'
-    const legacyConversationId =
-      typeof parsed.conversationId === 'string' && parsed.conversationId.length > 0
-        ? parsed.conversationId
-        : null
-    const hasDualFields =
-      'frontdeskConversationId' in parsed || 'workerConversationId' in parsed
-
-    const frontdeskConversationId = hasDualFields
-      ? typeof parsed.frontdeskConversationId === 'string' && parsed.frontdeskConversationId.length > 0
-        ? parsed.frontdeskConversationId
-        : null
-      : null
-
-    // Upgrading an older single-lane state file to dual-lane preserves the heavy conversation in workerConversationId
-    // while giving Frontdesk a fresh, fast lightweight conversation.
-    const workerConversationId = hasDualFields
-      ? typeof parsed.workerConversationId === 'string' && parsed.workerConversationId.length > 0
-        ? parsed.workerConversationId
-        : null
-      : legacyConversationId
-
-    const lastWorkerStatus =
-      parsed.lastWorkerStatus === 'idle' ||
-      parsed.lastWorkerStatus === 'running' ||
-      parsed.lastWorkerStatus === 'ok' ||
-      parsed.lastWorkerStatus === 'error'
-        ? parsed.lastWorkerStatus
-        : null
-
-    const rawCursors = parsed.transcriptCursors
-    const transcriptCursors: Record<string, number> = {}
-    if (rawCursors && typeof rawCursors === 'object' && !Array.isArray(rawCursors)) {
-      for (const [k, v] of Object.entries(rawCursors as Record<string, unknown>)) {
-        if (typeof v === 'number' && Number.isInteger(v) && v >= -1) {
-          transcriptCursors[k] = v
-        }
-      }
-    }
-
-    const rawSpecialist = parsed.specialistConversations
-    const specialistConversations: Record<string, string> = {}
-    if (rawSpecialist && typeof rawSpecialist === 'object' && !Array.isArray(rawSpecialist)) {
-      for (const [k, v] of Object.entries(rawSpecialist as Record<string, unknown>)) {
-        if (typeof v === 'string' && v.trim().length > 0) {
-          specialistConversations[k] = v.trim()
-        }
-      }
-    }
-    if (workerConversationId && !specialistConversations.default) {
-      specialistConversations.default = workerConversationId
-    }
-
-    return {
-      version: 1,
-      projectId,
-      runner,
-      conversationId: legacyConversationId,
-      frontdeskConversationId,
-      workerConversationId,
-      specialistConversations,
-      lastHandledSeq: parsed.lastHandledSeq,
-      initialized: typeof parsed.initialized === 'boolean' ? parsed.initialized : true,
-      lastRunAt: typeof parsed.lastRunAt === 'string' ? parsed.lastRunAt : null,
-      lastRunStatus:
-        parsed.lastRunStatus === 'ok' || parsed.lastRunStatus === 'error'
-          ? parsed.lastRunStatus
-          : null,
-      lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
-      turnCount: typeof parsed.turnCount === 'number' ? parsed.turnCount : 0,
-      workerTurnCount: typeof parsed.workerTurnCount === 'number' ? parsed.workerTurnCount : 0,
-      lastWorkerRunAt: typeof parsed.lastWorkerRunAt === 'string' ? parsed.lastWorkerRunAt : null,
-      lastWorkerStatus,
-      lastWorkerError: typeof parsed.lastWorkerError === 'string' ? parsed.lastWorkerError : null,
-      transcriptCursors,
-    }
-  } catch {
-    return null
-  }
-}
-
-async function renameWithRetry(tmpPath: string, targetPath: string): Promise<void> {
-  const delays = [2, 5, 10, 20, 40, 80]
-  for (let i = 0; ; i += 1) {
-    try {
-      await rename(tmpPath, targetPath)
-      return
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code
-      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && i < delays.length) {
-        await sleep(delays[i]!)
-        continue
-      }
-      await rm(tmpPath, { force: true }).catch(() => {})
-      throw err
-    }
-  }
-}
-
-export async function writeWatchStateAtomic(
-  workDir: string,
-  state: ProjectWatchState,
-  sandboxOptions?: SandboxDirOptions,
-): Promise<void> {
-  const projectDir = getProjectSandboxDir(workDir, state.projectId, sandboxOptions)
-  await mkdir(projectDir, { recursive: true })
-  const statePath = path.join(projectDir, WATCH_STATE_FILENAME)
-  const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
-  await writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
-  await renameWithRetry(tmpPath, statePath)
-}
-
-function makeDefaultStudioStatus(): StudioStatusFile {
-  return {
-    state: 'idle',
-    currentTaskType: null,
-    currentTaskSummary: null,
-    startedAt: null,
-    lastCompletedSummary: null,
-    lastCompletedAt: null,
-    lastStatus: null,
-    lastError: null,
-    workerTurnCount: 0,
-    queuedDispatch: false,
-    updatedAt: new Date(0).toISOString(),
-  }
-}
-
-export async function readStudioStatus(sandboxDir: string): Promise<StudioStatusFile> {
-  const statusPath = path.join(sandboxDir, STUDIO_STATUS_FILENAME)
-  try {
-    const raw = await readFile(statusPath, 'utf8')
-    const parsed = JSON.parse(raw) as Partial<StudioStatusFile>
-    const base = makeDefaultStudioStatus()
-    return {
-      state: parsed.state === 'running' ? 'running' : 'idle',
-      currentTaskType:
-        typeof parsed.currentTaskType === 'string' &&
-        VALID_DISPATCH_TASK_TYPES.has(parsed.currentTaskType as StudioDispatchTaskType)
-          ? (parsed.currentTaskType as StudioDispatchTaskType)
-          : null,
-      currentTaskSummary: typeof parsed.currentTaskSummary === 'string' ? parsed.currentTaskSummary : null,
-      startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : null,
-      lastCompletedSummary:
-        typeof parsed.lastCompletedSummary === 'string' ? parsed.lastCompletedSummary : null,
-      lastCompletedAt: typeof parsed.lastCompletedAt === 'string' ? parsed.lastCompletedAt : null,
-      lastStatus: parsed.lastStatus === 'ok' || parsed.lastStatus === 'error' ? parsed.lastStatus : null,
-      lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
-      workerTurnCount: typeof parsed.workerTurnCount === 'number' ? parsed.workerTurnCount : base.workerTurnCount,
-      queuedDispatch: Boolean(parsed.queuedDispatch),
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : base.updatedAt,
-    }
-  } catch {
-    return makeDefaultStudioStatus()
-  }
-}
-
-const studioStatusMutexes = new Map<string, Promise<void>>()
-
-async function withStudioStatusLock<T>(sandboxDir: string, fn: () => Promise<T>): Promise<T> {
-  const prev = studioStatusMutexes.get(sandboxDir) ?? Promise.resolve()
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  const chained = prev.then(() => gate)
-  studioStatusMutexes.set(sandboxDir, chained)
-  await prev
-  try {
-    return await fn()
-  } finally {
-    release()
-    if (studioStatusMutexes.get(sandboxDir) === chained) {
-      studioStatusMutexes.delete(sandboxDir)
-    }
-  }
-}
-
-export async function writeStudioStatusAtomic(
-  sandboxDir: string,
-  status: StudioStatusFile,
-): Promise<void> {
-  await withStudioStatusLock(sandboxDir, async () => {
-    await mkdir(sandboxDir, { recursive: true })
-    const statusPath = path.join(sandboxDir, STUDIO_STATUS_FILENAME)
-    const tmpPath = `${statusPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
-    await writeFile(tmpPath, `${JSON.stringify(status, null, 2)}\n`, 'utf8')
-    await renameWithRetry(tmpPath, statusPath)
-  })
-}
-
-export async function readStudioNotes(sandboxDir: string): Promise<string> {
-  const notesPath = path.join(sandboxDir, STUDIO_NOTES_FILENAME)
-  try {
-    return await readFile(notesPath, 'utf8')
-  } catch {
-    return ''
-  }
-}
-
-export function parseStudioDispatchContent(raw: string): StudioDispatchRequest | null {
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-    const rawType = typeof parsed.taskType === 'string' ? parsed.taskType.trim() : 'custom'
-    const taskType: StudioDispatchTaskType = VALID_DISPATCH_TASK_TYPES.has(
-      rawType as StudioDispatchTaskType,
-    )
-      ? (rawType as StudioDispatchTaskType)
-      : 'custom'
-    const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : ''
-    if (!summary) return null
-    const requestedAt =
-      typeof parsed.requestedAt === 'string' && parsed.requestedAt.trim()
-        ? parsed.requestedAt.trim()
-        : new Date().toISOString()
-    const triggerEventSeqs = Array.isArray(parsed.triggerEventSeqs)
-      ? parsed.triggerEventSeqs.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
-      : undefined
-    const source =
-      parsed.source === 'safety_net' ||
-      parsed.source === 'frontdesk' ||
-      parsed.source === 'coordinator'
-        ? parsed.source
-        : 'frontdesk'
-    const dispatchId =
-      typeof parsed.dispatchId === 'string' && parsed.dispatchId.trim()
-        ? parsed.dispatchId.trim()
-        : undefined
-    const waveId =
-      typeof parsed.waveId === 'string' && parsed.waveId.trim() ? parsed.waveId.trim() : undefined
-    const specialistRole =
-      typeof parsed.specialistRole === 'string' && parsed.specialistRole.trim()
-        ? parsed.specialistRole.trim()
-        : undefined
-    const workItemId =
-      typeof parsed.workItemId === 'string' && parsed.workItemId.trim()
-        ? parsed.workItemId.trim()
-        : undefined
-    const targetScope =
-      typeof parsed.targetScope === 'string' && parsed.targetScope.trim()
-        ? parsed.targetScope.trim()
-        : undefined
-    const annotationIds = Array.isArray(parsed.annotationIds)
-      ? parsed.annotationIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
-      : undefined
-    const wavePhase =
-      parsed.wavePhase === 'writers' ||
-      parsed.wavePhase === 'qa' ||
-      parsed.wavePhase === 'rewrite' ||
-      parsed.wavePhase === 'assemble'
-        ? parsed.wavePhase
-        : undefined
-    const challengeRound =
-      typeof parsed.challengeRound === 'number' &&
-      Number.isInteger(parsed.challengeRound) &&
-      parsed.challengeRound > 0
-        ? parsed.challengeRound
-        : undefined
-    return {
-      ...(dispatchId ? { dispatchId } : {}),
-      ...(waveId ? { waveId } : {}),
-      taskType,
-      ...(specialistRole ? { specialistRole } : {}),
-      ...(workItemId ? { workItemId } : {}),
-      ...(targetScope ? { targetScope } : {}),
-      ...(annotationIds && annotationIds.length > 0 ? { annotationIds } : {}),
-      ...(wavePhase ? { wavePhase } : {}),
-      ...(challengeRound !== undefined ? { challengeRound } : {}),
-      summary,
-      requestedAt,
-      triggerEventSeqs,
-      source,
-    }
-  } catch {
-    return null
-  }
-}
-
-async function listPendingQueuedDispatchFilenames(sandboxDir: string): Promise<string[]> {
-  const dir = path.join(sandboxDir, STUDIO_DISPATCHES_DIR)
-  try {
-    const entries = await readdir(dir, { withFileTypes: true })
-    return entries
-      .filter((e) => e.isFile() && e.name.endsWith('.json') && !e.name.includes('.tmp.'))
-      .map((e) => e.name)
-      .sort()
-  } catch {
-    return []
-  }
-}
-
-async function hasLegacyPendingDispatchFile(sandboxDir: string): Promise<boolean> {
-  const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
-  try {
-    const raw = await readFile(dispatchPath, 'utf8')
-    return raw.trim().length > 0
-  } catch {
-    return false
-  }
-}
-
-async function hasPendingDispatchFile(sandboxDir: string): Promise<boolean> {
-  if (await hasLegacyPendingDispatchFile(sandboxDir)) return true
-  const queued = await listPendingQueuedDispatchFilenames(sandboxDir)
-  return queued.length > 0
-}
-
-async function hasRemainingWaveDispatches(sandboxDir: string, waveId: string): Promise<boolean> {
-  const safeWaveId = sanitizeSegment(waveId)
-  const legacyPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
-  try {
-    const raw = await readFile(legacyPath, 'utf8')
-    const parsed = parseStudioDispatchContent(raw)
-    if (parsed?.waveId && sanitizeSegment(parsed.waveId) === safeWaveId) return true
-  } catch {
-    // no legacy dispatch
-  }
-  const files = await listPendingQueuedDispatchFilenames(sandboxDir)
-  for (const name of files) {
-    try {
-      const raw = await readFile(path.join(sandboxDir, STUDIO_DISPATCHES_DIR, name), 'utf8')
-      const parsed = parseStudioDispatchContent(raw)
-      if (parsed?.waveId && sanitizeSegment(parsed.waveId) === safeWaveId) return true
-    } catch {
-      // ignore transient read race
-    }
-  }
-  return false
-}
-
-async function listWaveManifestIds(sandboxDir: string): Promise<string[]> {
-  const dir = path.join(sandboxDir, STUDIO_WAVES_DIR)
-  try {
-    const entries = await readdir(dir, { withFileTypes: true })
-    return entries
-      .filter((e) => e.isFile() && e.name.endsWith('.json') && !e.name.includes('.tmp.'))
-      .map((e) => e.name.replace(/\.json$/i, ''))
-      .sort()
-  } catch {
-    return []
-  }
-}
-
-async function writeStudioDispatchAtomic(
-  sandboxDir: string,
-  dispatch: StudioDispatchRequest,
-): Promise<void> {
-  await mkdir(sandboxDir, { recursive: true })
-  const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
-  const tmpPath = `${dispatchPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
-  await writeFile(tmpPath, `${JSON.stringify(dispatch, null, 2)}\n`, 'utf8')
-  await renameWithRetry(tmpPath, dispatchPath)
-}
-
-async function writeQueuedSpecialistDispatchAtomic(
-  sandboxDir: string,
-  dispatch: StudioDispatchRequest,
-): Promise<string> {
-  const dispatchId = sanitizeSegment(
-    dispatch.dispatchId ?? `dsp_${Date.now()}_${randomUUID().slice(0, 8)}`,
-  )
-  const dispatchPath = resolveSafeSandboxPath(
-    sandboxDir,
-    STUDIO_DISPATCHES_DIR,
-    `${dispatchId}.json`,
-  )
-  await mkdir(path.dirname(dispatchPath), { recursive: true })
-  const payload: StudioDispatchRequest = { ...dispatch, dispatchId }
-  const tmpPath = `${dispatchPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
-  await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
-  await renameWithRetry(tmpPath, dispatchPath)
-  return dispatchId
-}
-
-export interface ClaimedStudioDispatch {
-  dispatch: StudioDispatchRequest
-  dispatchId: string
-  inflightPath: string
-  requeuePath: string
-}
-
-/**
- * Atomically claim `<sandboxDir>/.ar-studio-dispatch.json` by renaming it to an inflight file,
- * ensuring any new dispatch written while the worker runs never collides with the active job.
- */
-export async function claimStudioDispatchAtomic(
-  sandboxDir: string,
-): Promise<ClaimedStudioDispatch | null> {
-  const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
-  const inflightPath = path.join(sandboxDir, STUDIO_DISPATCH_INFLIGHT_FILENAME)
-  try {
-    await rename(dispatchPath, inflightPath)
-  } catch {
-    return null
-  }
-
-  try {
-    const raw = await readFile(inflightPath, 'utf8')
-    const dispatch = parseStudioDispatchContent(raw)
-    if (!dispatch) {
-      await rm(inflightPath, { force: true }).catch(() => {})
-      return null
-    }
-    const dispatchId = sanitizeSegment(dispatch.dispatchId ?? 'default')
-    return {
-      dispatch: { ...dispatch, dispatchId },
-      dispatchId,
-      inflightPath,
-      requeuePath: dispatchPath,
-    }
-  } catch {
-    await rm(inflightPath, { force: true }).catch(() => {})
-    return null
-  }
-}
-
-export async function claimQueuedStudioDispatches(
-  sandboxDir: string,
-  options: {
-    maxToClaim: number
-    activeJobIds: ReadonlySet<string>
-    canClaim?: (
-      dispatch: StudioDispatchRequest,
-      alreadyClaimed: readonly ClaimedStudioDispatch[],
-    ) => boolean | Promise<boolean>
-  },
-): Promise<ClaimedStudioDispatch[]> {
-  const claimed: ClaimedStudioDispatch[] = []
-  if (options.maxToClaim <= 0) return claimed
-
-  // 1. Legacy single-dispatch file (uses dispatchId 'default' unless overridden)
-  if (!options.activeJobIds.has('default')) {
-    const legacy = await claimStudioDispatchAtomic(sandboxDir)
-    if (legacy) {
-      if (options.canClaim && !(await options.canClaim(legacy.dispatch, claimed))) {
-        await rename(legacy.inflightPath, legacy.requeuePath).catch(() => {})
-      } else {
-        claimed.push(legacy)
-      }
-    }
-  }
-
-  if (claimed.length >= options.maxToClaim) {
-    return claimed
-  }
-
-  // 2. Parallel specialist queue under `.ar-studio-dispatches/*.json`
-  const filenames = await listPendingQueuedDispatchFilenames(sandboxDir)
-  if (filenames.length === 0) return claimed
-
-  const inflightDir = path.join(sandboxDir, STUDIO_DISPATCHES_INFLIGHT_DIR)
-  await mkdir(inflightDir, { recursive: true })
-
-  for (const name of filenames) {
-    if (claimed.length >= options.maxToClaim) break
-    const srcPath = path.join(sandboxDir, STUDIO_DISPATCHES_DIR, name)
-    const inflightPath = path.join(inflightDir, name)
-    try {
-      await rename(srcPath, inflightPath)
-    } catch {
-      continue
-    }
-
-    try {
-      const raw = await readFile(inflightPath, 'utf8')
-      const parsed = parseStudioDispatchContent(raw)
-      if (!parsed) {
-        await rm(inflightPath, { force: true }).catch(() => {})
-        continue
-      }
-      const stem = name.replace(/\.json$/i, '')
-      const dispatchId = sanitizeSegment(parsed.dispatchId ?? stem)
-      if (options.activeJobIds.has(dispatchId) || claimed.some(c => c.dispatchId === dispatchId)) {
-        // Already running with the same dispatchId; return to queue cleanly
-        await rename(inflightPath, srcPath).catch(() => {})
-        continue
-      }
-      const dispatchWithId = { ...parsed, dispatchId }
-      if (options.canClaim && !(await options.canClaim(dispatchWithId, claimed))) {
-        await rename(inflightPath, srcPath).catch(() => {})
-        continue
-      }
-      claimed.push({
-        dispatch: dispatchWithId,
-        dispatchId,
-        inflightPath,
-        requeuePath: srcPath,
-      })
-    } catch {
-      await rm(inflightPath, { force: true }).catch(() => {})
-    }
-  }
-
-  return claimed
-}
-
-function isPrivateIpv4Tuple(octets: readonly [number, number, number, number]): boolean {
-  const [a, b] = octets
-  if (a === 0) return true // 0.0.0.0/8
-  if (a === 10) return true // 10.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10 CGNAT
-  if (a === 127) return true // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true // 169.254.0.0/16 link-local & cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
-  if (a === 192 && b === 0 && octets[2] === 0) return true // 192.0.0.0/24
-  if (a === 192 && b === 0 && octets[2] === 2) return true // TEST-NET-1
-  if (a === 192 && b === 168) return true // 192.168.0.0/16
-  if (a === 198 && (b === 18 || b === 19)) return true // 198.18.0.0/15
-  if (a === 198 && b === 51 && octets[2] === 100) return true // TEST-NET-2
-  if (a === 203 && b === 0 && octets[2] === 113) return true // TEST-NET-3
-  if (a >= 224) return true // multicast & reserved
-  return false
-}
-
-export function isPublicIpAddress(ipRaw: string): boolean {
-  const ip = ipRaw.trim().toLowerCase()
-  const family = isIP(ip)
-  if (family === 4) {
-    const parts = ip.split('.').map(Number)
-    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) {
-      return false
-    }
-    return !isPrivateIpv4Tuple(parts as [number, number, number, number])
-  }
-  if (family === 6) {
-    const bare = ip.split('%')[0] ?? ip
-    if (bare === '::' || bare === '::1') return false
-    if (bare.startsWith('::ffff:')) {
-      const tail = bare.slice(7)
-      if (isIP(tail) === 4) {
-        return isPublicIpAddress(tail)
-      }
-      const hexParts = tail.split(':')
-      if (hexParts.length === 2) {
-        const hi = Number.parseInt(hexParts[0]!, 16)
-        const lo = Number.parseInt(hexParts[1]!, 16)
-        if (Number.isFinite(hi) && Number.isFinite(lo)) {
-          return !isPrivateIpv4Tuple([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff])
-        }
-      }
-      return false
-    }
-    if (/^fe[89ab]/i.test(bare)) return false // fe80::/10 link-local
-    if (/^f[cd]/i.test(bare)) return false // fc00::/7 unique local
-    if (/^ff/i.test(bare)) return false // ff00::/8 multicast
-    if (bare.startsWith('2001:db8:')) return false // documentation
-    return true
-  }
-  return false
-}
-
-export async function validateBundleUrlSafe(
-  rawUrl: string,
-  lookupFn: (hostname: string) => Promise<Array<{ address: string; family: number }>> = (h) =>
-    dnsLookup(h, { all: true }),
-): Promise<URL> {
-  let parsed: URL
-  try {
-    parsed = new URL(rawUrl)
-  } catch {
-    throw new Error(`Invalid bundleRef URL: ${rawUrl}`)
-  }
-  if (parsed.protocol !== 'https:') {
-    throw new Error(`Unsafe bundleRef protocol "${parsed.protocol}": only https: is allowed`)
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('bundleRef URL must not contain embedded credentials')
-  }
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
-  if (
-    !hostname ||
-    hostname === 'localhost' ||
-    hostname.endsWith('.localhost') ||
-    hostname.endsWith('.local') ||
-    hostname.endsWith('.internal') ||
-    hostname.endsWith('.localdomain')
-  ) {
-    throw new Error(`Unsafe bundleRef hostname "${hostname}": local/internal hosts are blocked`)
-  }
-  if (isIP(hostname) !== 0) {
-    if (!isPublicIpAddress(hostname)) {
-      throw new Error(`Unsafe bundleRef IP address "${hostname}": non-public IP is blocked`)
-    }
-    return parsed
-  }
-
-  const resolved = await lookupFn(hostname)
-  if (!Array.isArray(resolved) || resolved.length === 0) {
-    throw new Error(`Unable to resolve bundleRef hostname "${hostname}"`)
-  }
-  for (const entry of resolved) {
-    if (!isPublicIpAddress(entry.address)) {
-      throw new Error(
-        `Unsafe bundleRef DNS resolution for "${hostname}": resolved non-public IP ${entry.address}`,
-      )
-    }
-  }
-  return parsed
-}
-
-function normalizeSha256Checksum(raw: string): string {
-  const cleaned = raw.trim().toLowerCase().replace(/^sha256:/, '')
-  if (!/^[a-f0-9]{64}$/.test(cleaned)) {
-    throw new Error(`Invalid SHA-256 checksum format: ${raw}`)
-  }
-  return cleaned
-}
-
-export async function fetchVerifiedBundleInstructions(input: {
-  bundleRef?: string | null
-  instructionsMarkdown?: string | null
-  checksum?: string | null
-  fetchImpl?: typeof fetch
-  lookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
-}): Promise<{ markdown: string; sha256: string; source: 'inline' | 'bundleRef' } | null> {
-  const expectedChecksum = input.checksum ? normalizeSha256Checksum(input.checksum) : null
-
-  if (typeof input.instructionsMarkdown === 'string' && input.instructionsMarkdown.length > 0) {
-    const bytes = Buffer.from(input.instructionsMarkdown, 'utf8')
-    if (bytes.byteLength > MAX_PROFILE_BUNDLE_BYTES) {
-      throw new Error(
-        `Inline instructionsMarkdown exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes (${bytes.byteLength})`,
-      )
-    }
-    const actualSha256 = createHash('sha256').update(bytes).digest('hex')
-    if (expectedChecksum && actualSha256 !== expectedChecksum) {
-      throw new Error(
-        `Inline instructionsMarkdown checksum mismatch: expected ${expectedChecksum}, got ${actualSha256}`,
-      )
-    }
-    return { markdown: input.instructionsMarkdown, sha256: actualSha256, source: 'inline' }
-  }
-
-  if (!input.bundleRef) {
-    return null
-  }
-
-  const safeUrl = await validateBundleUrlSafe(input.bundleRef, input.lookupFn)
-  const fetchImpl = input.fetchImpl ?? globalThis.fetch
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 15_000)
-  timer.unref()
-
-  let bytes: Uint8Array
-  try {
-    const response = await fetchImpl(safeUrl.toString(), {
-      method: 'GET',
-      redirect: 'error',
-      signal: controller.signal,
-    })
-    if (!response.ok) {
-      throw new Error(`bundleRef fetch failed with HTTP ${response.status}`)
-    }
-    const contentLengthHeader = response.headers.get('content-length')
-    if (contentLengthHeader) {
-      const declared = Number(contentLengthHeader)
-      if (Number.isFinite(declared) && declared > MAX_PROFILE_BUNDLE_BYTES) {
-        throw new Error(
-          `bundleRef payload exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes (Content-Length=${declared})`,
-        )
-      }
-    }
-    if (!response.body) {
-      const buf = new Uint8Array(await response.arrayBuffer())
-      if (buf.byteLength > MAX_PROFILE_BUNDLE_BYTES) {
-        throw new Error(`bundleRef payload exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes`)
-      }
-      bytes = buf
-    } else {
-      const reader = response.body.getReader()
-      const chunks: Uint8Array[] = []
-      let total = 0
-      try {
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          if (value) {
-            total += value.byteLength
-            if (total > MAX_PROFILE_BUNDLE_BYTES) {
-              throw new Error(`bundleRef payload exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes`)
-            }
-            chunks.push(value)
-          }
-        }
-      } finally {
-        reader.releaseLock()
-      }
-      const merged = new Uint8Array(total)
-      let offset = 0
-      for (const c of chunks) {
-        merged.set(c, offset)
-        offset += c.byteLength
-      }
-      bytes = merged
-    }
-  } finally {
-    clearTimeout(timer)
-  }
-
-  const actualSha256 = createHash('sha256').update(bytes).digest('hex')
-  if (expectedChecksum && actualSha256 !== expectedChecksum) {
-    throw new Error(
-      `bundleRef checksum mismatch: expected ${expectedChecksum}, got ${actualSha256}`,
-    )
-  }
-
-  const markdown = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-  return { markdown, sha256: actualSha256, source: 'bundleRef' }
-}
-
-async function probeFfmpegCandidate(candidate: string): Promise<boolean> {
-  const hasSeparator = candidate.includes('/') || candidate.includes('\\')
-  if (hasSeparator) {
-    try {
-      const info = await stat(candidate)
-      if (!info.isFile()) return false
-    } catch {
-      return false
-    }
-  }
-  return new Promise<boolean>((resolve) => {
-    const child = spawn(candidate, ['-version'], {
-      shell: shouldUseShellForBinary(candidate),
-      stdio: 'ignore',
-      windowsHide: true,
-    })
-    const timer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL')
-      } catch {
-        // ignore
-      }
-      resolve(false)
-    }, FFMPEG_PROBE_TIMEOUT_MS)
-    timer.unref()
-    child.once('error', () => {
-      clearTimeout(timer)
-      resolve(false)
-    })
-    child.once('close', (code) => {
-      clearTimeout(timer)
-      resolve(code === 0)
-    })
-  })
-}
-
-export async function resolveFfmpegBinary(
-  env: Record<string, string | undefined> = process.env,
-): Promise<string | null> {
-  const candidates: string[] = []
-  const customBin = env.AR_WATCH_FFMPEG_BIN?.trim()
-  if (customBin) {
-    candidates.push(customBin)
-  }
-  candidates.push('ffmpeg')
-  if (process.platform === 'win32') {
-    candidates.push('F:\\FFMpeg\\ffmpeg.exe')
-  }
-  const seen = new Set<string>()
-  for (const candidate of candidates) {
-    if (!candidate || seen.has(candidate)) continue
-    seen.add(candidate)
-    if (await probeFfmpegCandidate(candidate)) {
-      return candidate
-    }
-  }
-  return null
-}
-
-async function runFfmpegTranscodeToMp3(
-  ffmpegBin: string,
-  inputPath: string,
-  outputPath: string,
-): Promise<boolean> {
-  const tmpPath = `${outputPath}.tmp.${process.pid}.${Date.now()}.mp3`
-  const exitCode = await new Promise<number | null>((resolve) => {
-    const child = spawn(
-      ffmpegBin,
-      ['-y', '-i', inputPath, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', tmpPath],
-      {
-        shell: shouldUseShellForBinary(ffmpegBin),
-        stdio: 'ignore',
-        windowsHide: true,
-      },
-    )
-    const timer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL')
-      } catch {
-        // ignore
-      }
-      resolve(null)
-    }, FFMPEG_TRANSCODE_TIMEOUT_MS)
-    timer.unref()
-    child.once('error', () => {
-      clearTimeout(timer)
-      resolve(null)
-    })
-    child.once('close', (code) => {
-      clearTimeout(timer)
-      resolve(code)
-    })
-  })
-
-  if (exitCode !== 0) {
-    await rm(tmpPath, { force: true }).catch(() => {})
-    return false
-  }
-  try {
-    const info = await stat(tmpPath)
-    if (!info.isFile() || info.size <= 0) {
-      await rm(tmpPath, { force: true }).catch(() => {})
-      return false
-    }
-    await rename(tmpPath, outputPath)
-    return true
-  } catch {
-    await rm(tmpPath, { force: true }).catch(() => {})
-    return false
-  }
-}
-
-async function fileExistsNonEmpty(filePath: string): Promise<boolean> {
-  try {
-    const info = await stat(filePath)
-    return info.isFile() && info.size > 0
-  } catch {
-    return false
-  }
-}
-
-export async function prepareVoiceAttachmentsForTurn(input: {
-  sandboxDir: string
-  syncResult: Pick<SyncSandboxResult, 'downloaded' | 'skipped'>
-  newCustomerEvents: readonly ProjectEvent[]
-  ffmpegBin?: string | null
-  env?: Record<string, string | undefined>
-  onWarn?: (event: string, fields: Record<string, string | number | boolean | null | undefined>) => void
-}): Promise<VoiceAttachmentPromptItem[]> {
-  const byFileId = new Map<string, SyncStateFileEntry>()
-  for (const entry of [...input.syncResult.downloaded, ...input.syncResult.skipped]) {
-    byFileId.set(entry.fileId, entry)
-  }
-
-  let syncStateFilesCache: Record<string, SyncStateFileEntry> | null = null
-  const getSyncStateFiles = async (): Promise<Record<string, SyncStateFileEntry>> => {
-    if (syncStateFilesCache) return syncStateFilesCache
-    try {
-      const raw = await readFile(path.join(input.sandboxDir, '.ar-sync-state.json'), 'utf8')
-      const parsed = JSON.parse(raw) as { files?: Record<string, SyncStateFileEntry> }
-      syncStateFilesCache = parsed.files && typeof parsed.files === 'object' ? parsed.files : {}
-    } catch {
-      syncStateFilesCache = {}
-    }
-    return syncStateFilesCache
-  }
-
-  let resolvedFfmpeg: string | null | undefined = input.ffmpegBin
-  const getFfmpeg = async (): Promise<string | null> => {
-    if (resolvedFfmpeg === undefined) {
-      resolvedFfmpeg = await resolveFfmpegBinary(input.env ?? process.env)
-    }
-    return resolvedFfmpeg
-  }
-
-  const results: VoiceAttachmentPromptItem[] = []
-
-  for (const evt of input.newCustomerEvents) {
-    if (evt.actor.role !== 'customer' || evt.payload.kind !== 'text') continue
-    for (const att of evt.payload.attachments) {
-      if (!isVoiceEventAttachment(att)) continue
-
-      let originalPath: string | null = null
-      const synced = byFileId.get(att.fileId)
-      if (synced) {
-        originalPath = synced.remotePath
-          ? resolveSafeSandboxPath(input.sandboxDir, synced.area, synced.remotePath)
-          : synced.localPath
-      } else {
-        const persisted = (await getSyncStateFiles())[att.fileId]
-        if (persisted) {
-          originalPath = persisted.remotePath
-            ? resolveSafeSandboxPath(input.sandboxDir, persisted.area, persisted.remotePath)
-            : persisted.localPath
-        } else {
-          const candidates = [
-            resolveSafeSandboxPath(input.sandboxDir, 'inputs', `voice/${att.filename}`),
-            resolveSafeSandboxPath(input.sandboxDir, 'inputs', att.filename),
-          ]
-          for (const candidate of candidates) {
-            if (await fileExistsNonEmpty(candidate)) {
-              originalPath = candidate
-              break
-            }
-          }
-        }
-      }
-
-      if (!originalPath) continue
-
-      const ext = path.extname(originalPath).toLowerCase() || extFromAudioMime(att.mimeType)
-      let localPath = originalPath
-      let transcoded = false
-
-      if (TRANSCODE_AUDIO_EXTENSIONS.has(ext)) {
-        const voiceOutDir = path.join(input.sandboxDir, 'working', 'voice')
-        const cachedMp3Path = path.join(voiceOutDir, `${sanitizeSegment(att.fileId)}.mp3`)
-        if (await fileExistsNonEmpty(cachedMp3Path)) {
-          localPath = cachedMp3Path
-          transcoded = true
-        } else {
-          const ffmpeg = await getFfmpeg()
-          if (ffmpeg) {
-            await mkdir(voiceOutDir, { recursive: true })
-            const ok = await runFfmpegTranscodeToMp3(ffmpeg, originalPath, cachedMp3Path)
-            if (ok) {
-              localPath = cachedMp3Path
-              transcoded = true
-            } else {
-              input.onWarn?.('voice_transcode_fallback', {
-                fileId: att.fileId,
-                originalPath,
-              })
-            }
-          }
-        }
-      }
-
-      results.push({
-        eventSeq: evt.seq,
-        fileId: att.fileId,
-        filename: att.filename,
-        mimeType: att.mimeType,
-        durationMs: att.durationMs,
-        originalPath,
-        localPath,
-        transcoded,
-      })
-    }
-  }
-
-  return results
-}
-
-function collectFallbackVoiceAttachments(
-  sandboxDir: string,
-  syncResult: Pick<SyncSandboxResult, 'downloaded' | 'skipped'>,
-  newCustomerEvents: readonly ProjectEvent[],
-): VoiceAttachmentPromptItem[] {
-  const byFileId = new Map<string, SyncStateFileEntry>()
-  for (const entry of [...syncResult.downloaded, ...syncResult.skipped]) {
-    byFileId.set(entry.fileId, entry)
-  }
-  const results: VoiceAttachmentPromptItem[] = []
-  for (const evt of newCustomerEvents) {
-    if (evt.actor.role !== 'customer' || evt.payload.kind !== 'text') continue
-    for (const att of evt.payload.attachments) {
-      if (!isVoiceEventAttachment(att)) continue
-      const entry = byFileId.get(att.fileId)
-      if (!entry) continue
-      const resolvedPath = entry.remotePath
-        ? resolveSafeSandboxPath(sandboxDir, entry.area, entry.remotePath)
-        : entry.localPath
-      results.push({
-        eventSeq: evt.seq,
-        fileId: att.fileId,
-        filename: att.filename,
-        mimeType: att.mimeType,
-        durationMs: att.durationMs,
-        originalPath: resolvedPath,
-        localPath: resolvedPath,
-        transcoded: false,
-      })
-    }
-  }
-  return results
-}
-
-function appendVoicePromptSection(
-  lines: string[],
-  voiceAttachments: readonly VoiceAttachmentPromptItem[],
-  includeWorkerHandoffRule: boolean,
-): void {
-  if (voiceAttachments.length === 0) return
-  lines.push('')
-  lines.push('## Voice Messages Attached (ACTION REQUIRED)')
-  for (const v of voiceAttachments) {
-    const durationText =
-      v.durationMs !== undefined
-        ? `${Math.max(1, Math.round(v.durationMs / 1000))}s (${v.durationMs}ms)`
-        : 'unknown'
-    const transcodeNote = v.transcoded ? ', transcoded=.mp3' : ''
-    lines.push(
-      `- Event #${v.eventSeq}: \`${v.localPath}\` (filename=${v.filename}, duration=${durationText}${transcodeNote})`,
-    )
-  }
-  lines.push(
-    '- **MUST LISTEN BEFORE REPLYING**: You MUST call `read_file` on each local audio file path above BEFORE sending any reply to the customer.',
-  )
-  lines.push(
-    '- Understand the customer\'s spoken intent and reply directly and concisely in plain, natural Chinese (or the customer\'s language), summarizing the concrete facts you heard and giving clear next steps — no sales clichés or generic customer-service greetings.',
-  )
-  lines.push(
-    '- Never fabricate or guess spoken content if an audio file is silent, inaudible, or corrupted — state plainly what could not be heard and ask the customer to re-record or type it.',
-  )
-  if (includeWorkerHandoffRule) {
-    lines.push(
-      '- **Worker Voice Context Handoff**: Whenever you write `.ar-studio-dispatch.json` (`summary`) or append to `.ar-studio-notes.md`, you MUST include a clear summary/transcript of the customer\'s spoken requirements from the voice message(s) so the Background Studio Worker has full context.',
-    )
-  }
-}
-
-export function isExplicitArtifactEditOrAnalysisDirective(text: string): boolean {
-  const trimmed = text.trim()
-  if (!trimmed) return false
-
-  const pureGreetingOrStatus =
-    /^(你好|您好|谢谢|多谢|感谢|在吗|进度怎么样[？?]?|好了吗[？?]?|怎么收费[？?]?|多少钱[？?]?|hi|hello|thanks|thank you)[!！。.~～?？\s]*$/i
-  if (pureGreetingOrStatus.test(trimmed)) {
-    return false
-  }
-
-  const directivePattern =
-    /(修改|调整|改写|重写|补充|完善|增加|新增|删除|去掉|替换|优化|重构|拆分|合并|编制|起草|撰写|生成|制定|分析|拆解|审阅|核对|核实|润色|更新|重新组织|结构调整|调整结构|章节调整|目录调整|\b(revise|rewrite|restructure|edit|draft|modify|replace|update\s+section|add\s+section|remove\s+section|analyze|review\s+and\s+revise)\b)/i
-
-  const textOnlyDisclaimer =
-    /(只需文字解答|仅文字回复|仅文字解答|只文字回复|只做文字解答|文字解答即可|文字回复即可|纯咨询)/i
-  const contrastivePositiveEdit =
-    /(?:但|但是|不过|而是|只要|只把|请帮我|麻烦).{0,20}(?:修改|调整|改写|重写|补充|完善|增加|新增|删除|去掉|替换|优化|重构|生成|更新|revise|rewrite|edit)/i
-  if (textOnlyDisclaimer.test(trimmed) && !contrastivePositiveEdit.test(trimmed)) {
-    return false
-  }
-
-  // Split into sentence/clause segments (preserving trailing ?/？) so a negated clause like
-  // "不需要修改第1章，但请帮我修改第3章的报价表。" still detects the positive edit clause.
-  const rawClauses = trimmed
-    .split(/(?<=[，,。；;！？!?])|\n+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const clauses = rawClauses.length > 0 ? rawClauses : [trimmed]
-
-  const negativeEditClausePattern =
-    /(?:不需要|暂不需要|无需|不用|不必|无须|不要|暂不|先不)(?:再)?(?:修改|改写|改动|改稿|调整|生成|制作)|(?:不用|无需|不)改稿|(?:不|不用|无需)改文档/i
-  const pricingOrFeeMetaQuestion =
-    /(怎么收费|怎么计费|如何收费|如何计费|怎么算|如何算|多少钱|收费标准|要付费|另收费|额外收费|收费吗|扣费|价格|how much|what does it cost)/i
-  const howToQuestionPattern =
-    /(?:(?:如何|怎么|怎样).{0,20}(?:修改|调整|改写|重写|补充|完善|删除|去掉|替换|导出|下载|保存|使用|操作|查看|打开|上传|计费|收费|算|生成)|\b(?:how\s+to\s+(?:export|download|use|edit|modify)|how\s+do\s+i)\b)/i
-  const statusOrChecklistQuestionPattern =
-    /(?:工作时间|营业时间|几点到几点|什么时候|方便吗|可以吗|行吗|支持吗|能导出吗|能修改吗|可以修改吗|能改吗|可以改吗|主要应?核对哪些|需要核对哪些|应该核对哪些|核对哪些要素|有哪些要素|注意什么|有哪些注意事项|什么意思|怎么回事|为什么还没|怎么还没|还没更新|进度怎样|进度怎么样|一般怎么|通常怎么|通常是怎样|是怎么.*的|是如何.*的|怎么工作的|什么原理|\b(?:when\s+will|why\s+hasn't|why\s+has\s+it\s+not|how\s+does\s+.*\s+generate)\b)/i
-  const capabilityQuestionSuffix =
-    /(?:能|可以|能不能|可不可以|是否可以|是否能)[^，,。；;]{0,20}(?:修改|调整|改写|重写|补充|导出|下载|删除|替换|生成|改)[^，,。；;]{0,8}(?:吗|嘛|么)[？?]?$/i
-  const directPoliteEditInQuestion =
-    /(?:请(?!问)|帮我|帮忙|麻烦|请您(?!问)|请你(?!问))\s*(?:把|将|修改|调整|改写|重写|补充|完善|更新|删除|替换|生成)/
-  const hasDirectImperativePrefix =
-    /(?:请(?!问)|帮我|帮忙|麻烦|请您(?!问)|请你(?!问)|(?:^|[，,。；;\s])(?!.*(?:如何|怎么|怎样|能否|可以|能不能).{0,6}(?:把|将))(?:把|将)|按要求|根据.*(?:修改|调整|补充|生成|改写|重写)|重新(?:撰写|生成|整理|编写|修改)|立即|马上)/
-
-  for (const rawClause of clauses) {
-    const clause = rawClause
-      .replace(/^(?:但|但是|不过|可是|然而|而是|另外|顺便|还有|只要|只把|只要把|只要将)\s*/, '')
-      .trim()
-    if (!clause) continue
-
-    if (negativeEditClausePattern.test(clause)) {
-      continue
-    }
-    if (pricingOrFeeMetaQuestion.test(clause)) {
-      continue
-    }
-    if (howToQuestionPattern.test(clause) && !hasDirectImperativePrefix.test(clause)) {
-      continue
-    }
-    if (statusOrChecklistQuestionPattern.test(clause) && !directPoliteEditInQuestion.test(clause)) {
-      continue
-    }
-    if (capabilityQuestionSuffix.test(clause) && !directPoliteEditInQuestion.test(clause)) {
-      continue
-    }
-    if (
-      /^如果.*(?:怎么|多少|要|会|吗|[？?]$)/.test(clause) &&
-      !hasDirectImperativePrefix.test(clause)
-    ) {
-      continue
-    }
-
-    if (clause.includes('【引用修订】') || clause.includes('【引用共享空间】')) {
-      return true
-    }
-    if (directivePattern.test(clause)) {
-      return true
-    }
-  }
-
-  return false
-}
-
-export function sanitizeWatchCustomerSummary(
-  raw: string | null | undefined,
-  specialistLabel?: string,
-  specialists?: readonly Pick<SpecialistRoleProfile, 'id' | 'label'>[],
-): string {
-  if (!raw) return ''
-  let text = String(raw).trim()
-  if (!text) return ''
-
-  // Strip duplicate leading [Role] / [QA Round N Rewrite] tags and internal taskType prefixes
-  text = text.replace(/^\[(?:QA\s+Round\s+\d+\s+Rewrite|[^\]]{1,40})\]\s*/i, '')
-  text = text.replace(/^(?:analyze|draft|revise|propose_vault|assemble|custom)\s*[:：]\s*/i, '')
-  if (specialistLabel) {
-    const escapedLabel = specialistLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    text = text.replace(new RegExp(`^${escapedLabel}\\s*[:：]?\\s*`), '')
-  }
-
-  // Map internal Wave / Safety-net English dispatch boilerplate to clean customer-facing Chinese
-  if (/^Wave\s+[A-Za-z0-9_-]+\s+specialists\s+completed/i.test(text)) {
-    return '各专才已完成协作，正在合并成果并生成交付版本'
-  }
-  if (/^Review\s+Phase-1\s+specialist\s+outputs/i.test(text)) {
-    return '正在复核各专才产出质量与一致性'
-  }
-  if (/^Safety-net\s+dispatch:\s*customer\s+approved/i.test(text)) {
-    return '已确认方案，正在推进正式成果制作与交付'
-  }
-  if (/^Safety-net\s+dispatch:\s*customer\s+requested\s+revisions\s+on\s+deliverable_bundle/i.test(text)) {
-    const match = text.match(/requested changes:\s*(.+)$/i)
-    text = match?.[1] ? `根据修改意见修订交付成果：${match[1]}` : '正在根据修改意见修订交付成果'
-  } else if (/^Safety-net\s+dispatch:\s*customer\s+requested\s+revisions\s+on\s+approval_gate/i.test(text)) {
-    const match = text.match(/requested outline adjustments:\s*(.+)$/i)
-    text = match?.[1] ? `根据调整意见更新方案大纲：${match[1]}` : '正在根据调整意见更新方案大纲'
-  } else if (/^Safety-net\s+annotation\s+teamwork\s+dispatch/i.test(text)) {
-    const match = text.match(/\):\s*(.+)$/)
-    const detail = match?.[1] && !/Address customer annotations/i.test(match[1]) ? match[1] : ''
-    text = detail ? `正在处理文稿批注修订：${detail}` : '正在处理文稿批注并生成修订版本'
-  } else if (/^Safety-net\s+dispatch:\s*customer\s+uploaded\s+project\s+materials/i.test(text)) {
-    const filesMatch = text.match(/project\s+materials\s*\(([^)]+)\)/i)
-    const noteMatch = text.match(/Customer note:\s*(.+)$/i)
-    const parts: string[] = []
-    if (filesMatch?.[1]) parts.push(`已接收项目资料（${filesMatch[1]}），正在分析整理`)
-    else parts.push('已接收项目资料，正在分析整理')
-    if (noteMatch?.[1]) parts.push(noteMatch[1])
-    text = parts.join('：')
-  } else if (/^Safety-net\s+artifact\s+edit\s+dispatch/i.test(text)) {
-    text = text.replace(
-      /^Safety-net\s+artifact\s+edit\s+dispatch(?:\s*:\s*customer\s+requested[^—–-]*)?\s*[—–:-]\s*/i,
-      '',
-    )
-  } else {
-    text = text
-      .replace(/\bSafety-net[^:：\n]*[:：]\s*(?:customer\s+requested[^—–\n-]*[—–-]\s*)?/gi, '')
-      .replace(/\bSafety-net[^:：\n]*[:：]?[ \t]*/gi, '')
-  }
-
-  // Strip redundant parenthesized raw role slugs before mapping standalone role IDs
-  text = text.replace(/[ \t]*\(\s*`[a-z][a-z0-9_-]*`\s*\)/g, '')
-
-  // Unwrap markdown links pointing to local AgentTeam/file paths, then strip bare local paths & internal prefixes
-  text = text
-    .replace(/\[([^\]]+)\]\((?:file:\/\/\/[^)\s]+|[A-Za-z]:[/\\]AgentTeam[^)\s]+)\)/gi, '$1')
-    .replace(/file:\/\/\/[^\s)\]>]+/gi, '')
-    .replace(/[A-Za-z]:[/\\]AgentTeam[^\s)\]>]+/gi, '')
-    .replace(/\bWave\s+[A-Za-z0-9_-]+\b[ \t]*/gi, '')
-    .replace(/\bworking\/specialists\/[A-Za-z0-9_/-]*/gi, '协作草稿')
-    .replace(/\bworking\/specialists\/?/gi, '协作草稿')
-    .replace(/\bdeliverables\/(?:v\d+\.\d+\/)?/gi, '')
-    .replace(/\binputs\/(?:voice\/)?/gi, '')
-    .replace(/\bworking\/(?=[A-Za-z0-9_.-])/gi, '')
-    .replace(/\bv\d+\.\d+\/(?=\S)/gi, '')
-    .replace(/\bcontainer_[a-z_]+\b/gi, '')
-    .replace(/\bfil_[a-zA-Z0-9-]+\b/g, '当前文档')
-    .replace(/\bann_[a-zA-Z0-9-]+\b/g, '')
-    .replace(/\.(?:markdown|md)(?=$|[\s》」』)）"'`\]，,。.;；:：!?！？])/gi, '')
-    .replace(/\(?creditHoldId=[a-zA-Z0-9_-]+\)?/gi, '')
-    .replace(/\(?revision[ \t]+creditHoldId=[a-zA-Z0-9_-]+\)?/gi, '')
-    .replace(/\b(?:card|hold)[ \t]+(?:crd|hld)_[a-zA-Z0-9_-]+\b/gi, '')
-    .replace(/\b(?:crd|hld)_[a-zA-Z0-9_-]+\b/g, '')
-    .replace(/[（(][^()（）\n]*(?:内测(?:体验)?期[^()（）\n]*免费|免费[ \t]*¥0)[^()（）\n]*[)）]/g, '')
-    .replace(/(?:当前)?内测(?:体验)?期(?:内)?(?:初稿[、，,与和]?修改[、，,与和]?验收)?(?:全部)?(?:免费[ \t]*(?:¥0)?|¥0)/g, '')
-    .replace(/免费[ \t]*¥0/g, '')
-
-  // Map raw role slugs and deliverable role enums to clean Chinese display labels
-  const roleMap = new Map<string, string>()
-  for (const s of [
-    ...DEFAULT_GENERIC_SPECIALISTS,
-    ...(BID_DELIVERY_RECIPE_V1.agentProfile?.specialists ?? []),
-    ...(specialists ?? []),
-  ]) {
-    roleMap.set(s.id, s.label)
-  }
-  for (const [roleId, roleLabel] of roleMap.entries()) {
-    const escapedId = roleId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    text = text.replace(new RegExp(`\`?\\b${escapedId}\\b\`?`, 'g'), roleLabel)
-  }
-  text = text
-    .replace(/`?\bprimary_deliverable\b`?/g, '主交付文件')
-    .replace(/`?\bqa_report\b`?/g, '质量核验报告')
-
-  // Clean empty parentheses and whitespace while preserving line breaks (\n)
-  text = text
-    .replace(/\([ \t]*\)|（[ \t]*）/g, '')
-    .replace(/[ \t]{2,}/g, ' ')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n[ \t]+/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .replace(/^[ \t·•，,、。.;；:：-]+|[ \t·•，,、;；-]+$/g, '')
-    .trim()
-
-  return text
-}
-
-/**
- * Minimal deterministic safety-net detector: ONLY handles explicit structured `card_response`
- * workflow transitions (`approval_gate` approved/revision, `deliverable_bundle` `request_changes`).
- * Fragile keyword-guessing heuristics and raw annotation/file auto-dispatches have been removed
- * in favor of native CLI Agent judgment and explicit staged-context submission.
- */
-export function detectSafetyNetDispatch(
-  newCustomerEvents: readonly ProjectEvent[],
-  options?: {
-    project?: Pick<Project, 'workflowMode'> & Partial<Pick<Project, 'uploadUnlocked'>>
-    hasNonVoiceInputs?: boolean
-    hasDeliverableOrWorkingArtifacts?: boolean
-    workerRunningNow?: boolean
-  },
-): StudioDispatchRequest | null {
-  for (let i = newCustomerEvents.length - 1; i >= 0; i -= 1) {
-    const evt = newCustomerEvents[i]
-    if (!evt || evt.actor.role !== 'customer') continue
-    const p = evt.payload
-    if (p.kind !== 'card_response') continue
-
-    if (p.cardType === 'approval_gate' && p.action === 'approve') {
-      if (options?.project?.workflowMode === 'consult' && !options.hasNonVoiceInputs) {
-        continue
-      }
-      const holdNote = p.creditHoldId ? ` (creditHoldId=${p.creditHoldId})` : ''
-      const commentNote = p.comment ? ` — customer note: ${p.comment}` : ''
-      return {
-        taskType: 'draft',
-        summary: `Customer approved approval_gate card ${p.cardId}${holdNote}${commentNote}. Proceed with deliverable production and publish via container_publish_deliverables.`,
-        requestedAt: new Date().toISOString(),
-        triggerEventSeqs: [evt.seq],
-        source: 'safety_net',
-      }
-    }
-
-    if (p.cardType === 'deliverable_bundle' && p.action === 'request_changes') {
-      const holdNote = p.creditHoldId ? ` (revision creditHoldId=${p.creditHoldId})` : ''
-      const attachNote =
-        p.attachmentFileIds && p.attachmentFileIds.length > 0
-          ? ` (attachments: ${p.attachmentFileIds.join(', ')})`
-          : ''
-      const commentNote = p.comment ? ` — requested changes: ${p.comment}` : ''
-      return {
-        taskType: 'revise',
-        summary: `Customer requested revisions on deliverable_bundle card ${p.cardId}${holdNote}${attachNote}${commentNote}. Execute revisions and publish updated deliverables.`,
-        requestedAt: new Date().toISOString(),
-        triggerEventSeqs: [evt.seq],
-        source: 'safety_net',
-      }
-    }
-
-    if (p.cardType === 'approval_gate' && p.action === 'request_revision') {
-      const commentNote = p.comment ? ` — requested outline adjustments: ${p.comment}` : ''
-      return {
-        taskType: 'revise',
-        summary: `Customer requested revisions on approval_gate card ${p.cardId}${commentNote}. Update plan/scope and post revised approval_gate.`,
-        requestedAt: new Date().toISOString(),
-        triggerEventSeqs: [evt.seq],
-        source: 'safety_net',
-      }
-    }
-  }
-
-  return null
-}
-
-export function formatEventForPrompt(event: ProjectEvent): string {
-  const header = `- Event #${event.seq} (${event.createdAt}) by ${event.actor.role}:${event.actor.id}`
-  const p = event.payload
-  if (p.kind === 'text') {
-    const attachNote =
-      p.attachments.length > 0
-        ? `\n  Attachments: ${p.attachments.map(a => `${a.filename} (${a.fileId}, kind=${a.kind ?? 'file'}${a.durationMs !== undefined ? `, durationMs=${a.durationMs}` : ''}, ${a.bytes} bytes)`).join(', ')}`
-        : ''
-    const meta = p.meta && typeof p.meta === 'object' ? (p.meta as Record<string, unknown>) : null
-    const stagedAnns = Array.isArray(meta?.stagedAnnotationIds)
-      ? (meta!.stagedAnnotationIds as unknown[]).filter((v): v is string => typeof v === 'string' && v.length > 0)
-      : []
-    const stagedFiles = Array.isArray(meta?.stagedFileIds)
-      ? (meta!.stagedFileIds as unknown[]).filter((v): v is string => typeof v === 'string' && v.length > 0)
-      : []
-    const stagedNoteParts: string[] = []
-    if (stagedAnns.length > 0) {
-      stagedNoteParts.push(
-        `\n  StagedAnnotationIds (${stagedAnns.length}): ${JSON.stringify(stagedAnns)} — inspect via container_list_annotations and resolve via container_resolve_annotations`,
-      )
-    }
-    if (stagedFiles.length > 0) {
-      stagedNoteParts.push(
-        `\n  StagedFileIds (${stagedFiles.length}): ${JSON.stringify(stagedFiles)} — inspect via container_space_read (or container_space_fetch_local for binaries)`,
-      )
-    }
-    return `${header} [text]\n  ${p.body.replace(/\r?\n/g, '\n  ')}${attachNote}${stagedNoteParts.join('')}`
-  }
-  if (p.kind === 'card_response') {
-    const parts: string[] = [
-      `${header} [card_response] cardId=${p.cardId} cardType=${p.cardType} action=${p.action}`,
-    ]
-    if (p.comment) parts.push(`  Comment: ${p.comment}`)
-    if (p.values && Object.keys(p.values).length > 0) {
-      parts.push(`  Values: ${JSON.stringify(p.values)}`)
-    }
-    if (p.approvedItemIds && p.approvedItemIds.length > 0) {
-      parts.push(`  ApprovedItemIds: ${JSON.stringify(p.approvedItemIds)}`)
-    }
-    if (p.attachmentFileIds && p.attachmentFileIds.length > 0) {
-      parts.push(`  AttachmentFileIds: ${JSON.stringify(p.attachmentFileIds)}`)
-    }
-    if (p.chargedCredits !== undefined) {
-      parts.push(`  ChargedCredits: ${p.chargedCredits}`)
-    }
-    if (p.creditHoldId) {
-      parts.push(`  CreditHoldId: ${p.creditHoldId}`)
-    }
-    if (p.vaultCommitIds && p.vaultCommitIds.length > 0) {
-      parts.push(`  VaultCommitIds: ${JSON.stringify(p.vaultCommitIds)}`)
-    }
-    return parts.join('\n')
-  }
-  if (p.kind === 'milestone') {
-    return `${header} [milestone] stage=${p.stageId} status=${p.status} label=${p.label}`
-  }
-  if (p.kind === 'annotation') {
-    const loc = p.anchor.locator
-    const parts = [
-      `${header} [annotation] annotationId=${p.annotationId} preset=${p.presetId} (${p.presetLabel}) intent=${p.intent} status=${p.status}`,
-      `  Target: ${p.anchor.targetKind}:${p.anchor.targetId} (locatorKind=${loc.kind})`,
-    ]
-    if (loc.sectionTitle) parts.push(`  Section: ${loc.sectionTitle}`)
-    if (loc.page !== undefined) parts.push(`  Page: ${loc.page}`)
-    if (loc.cellRef) parts.push(`  CellRef: ${loc.cellRef}`)
-    if (loc.exact) parts.push(`  Quoted: ${loc.exact.replace(/\r?\n/g, ' ')}`)
-    if (p.comment) parts.push(`  Comment: ${p.comment.replace(/\r?\n/g, ' ')}`)
-    return parts.join('\n')
-  }
-  if (p.kind === 'annotation_batch') {
-    const parts = [
-      `${header} [annotation_batch] batchId=${p.batchId} count=${p.annotationIds.length} annotationIds=${JSON.stringify(p.annotationIds)}`,
-    ]
-    if (p.triageDecision) parts.push(`  TriageDecision: ${p.triageDecision}`)
-    if (p.summary) parts.push(`  Summary: ${p.summary.replace(/\r?\n/g, ' ')}`)
-    return parts.join('\n')
-  }
-  if (p.kind === 'annotation_resolution') {
-    const parts = [
-      `${header} [annotation_resolution] status=${p.status} annotationIds=${JSON.stringify(p.annotationIds)}`,
-    ]
-    if (p.triageDecision) parts.push(`  TriageDecision: ${p.triageDecision}`)
-    if (p.specialistRole) parts.push(`  SpecialistRole: ${p.specialistRole}`)
-    if (p.note) parts.push(`  Note: ${p.note.replace(/\r?\n/g, ' ')}`)
-    return parts.join('\n')
-  }
-  if (p.kind === 'coordinator_receipt') {
-    return `${header} [coordinator_receipt] stage=${p.stage}${p.summary ? ` summary=${p.summary}` : ''}`
-  }
-  if (p.kind === 'team_activity') {
-    return `${header} [team_activity] role=${p.agentRole} status=${p.status} summary=${p.summary}`
-  }
-  if (p.kind === 'agent_handoff') {
-    return `${header} [agent_handoff] ${p.fromRole} -> ${p.toRole}: ${p.reason}`
-  }
-  if (p.kind === 'agent_challenge') {
-    return `${header} [agent_challenge] challenger=${p.challengerRole} target=${p.targetRole} outcome=${p.outcome} round=${p.round} issue=${p.issueSummary}`
-  }
-  if (p.kind === 'canvas_activity') {
-    return `${header} [canvas_activity] role=${p.agentRole} action=${p.action}${p.filename ? ` file=${p.filename}` : ''}`
-  }
-  if (p.kind === 'file_updated') {
-    return `${header} [file_updated] fileId=${p.fileId} filename=${p.filename}${p.version ? ` version=${p.version}` : ''}`
-  }
-  if (p.kind === 'signal_received') {
-    return [
-      `${header} [signal_received] eventType=${p.eventType} severity=${p.severity} subject=${p.subject} dedupeKey=${p.dedupeKey} traceId=${p.traceId} caseId=${p.caseId} coalesced=${p.coalesced} occurrenceCount=${p.occurrenceCount}`,
-      `  Payload: ${JSON.stringify(p.payload)}`,
-    ].join('\n')
-  }
-  if (p.kind === 'subagent_tree') {
-    return `${header} [subagent_tree] root=${p.rootConversationId} tier=${p.tier} totalNodes=${p.totalNodes} truncated=${p.truncated}`
-  }
-  return `${header} [card] cardId=${p.cardId} type=${p.card.type} status=${p.status}`
-}
-
-function appendContainerContextLines(lines: string[], container: ContainerDefinition): void {
-  lines.push('')
-  lines.push('## Container Definition Context')
-  lines.push(`- Container: ${container.name} (\`${container.id}\` v${container.version})`)
-  lines.push(`- Description: ${container.description}`)
-  if (container.branding.locale) {
-    lines.push(`- Locale: ${container.branding.locale}`)
-  }
-  if (container.stages.length > 0) {
-    lines.push(
-      `- Workflow Stages: ${container.stages.map(s => `${s.id} (${s.label})`).join(' -> ')}`,
-    )
-  }
-  if (container.pricingPolicy) {
-    const pp = container.pricingPolicy
-    lines.push(
-      `- Pricing Policy: billingMode=${pp.billingMode}, ${pp.creditsPerYuan} credits = 1 ${pp.currency}, holdOnApprovalGate=${pp.holdOnApprovalGate}, settleOnDeliverablePublish=${pp.settleOnDeliverablePublish}`,
-    )
-    if (pp.usageQuota?.enabled) {
-      const uq = pp.usageQuota
-      lines.push(
-        `- Usage Quota: includedTokensPerProject=${uq.includedTokensPerProject}, overageMode=${uq.overageMode}, overageRate=${uq.overageCreditsPerUnit} credits / ${uq.overageUnitTokens} billable tokens`,
-      )
-    }
-    if (pp.monthlyPlans && pp.monthlyPlans.length > 0) {
-      lines.push(
-        `- Monthly Pass Plans: ${pp.monthlyPlans.map((p) => `${p.label} (¥${(p.priceCredits / pp.creditsPerYuan).toFixed(0)} / ${p.monthlyTokens.toLocaleString('en-US')} tokens)`).join('; ')}`,
-      )
-    }
-    if (pp.outcomeFees && pp.billingMode !== 'payg') {
-      const of = pp.outcomeFees
-      lines.push(
-        `- Outcome Fees: analysis=${of.analysisCredits}, initialDraft=${of.initialDraftCredits}, includedFreeRevisions=${of.includedFreeRevisions}, revisionRequest=${of.revisionRequestCredits}, finalAcceptance=${of.finalAcceptanceCredits}`,
-      )
-    }
-  }
-}
-
-export type PromptSyncResult = Omit<
-  SyncSandboxResult,
-  | 'sharedStudioCount'
-  | 'sharedCustomerCount'
-  | 'sharedFiles'
-  | 'sharedDownloaded'
-  | 'sharedSkipped'
-  | 'prunedSharedFiles'
-> &
-  Partial<
-    Pick<
-      SyncSandboxResult,
-      | 'sharedStudioCount'
-      | 'sharedCustomerCount'
-      | 'sharedFiles'
-      | 'sharedDownloaded'
-      | 'sharedSkipped'
-      | 'prunedSharedFiles'
-    >
-  > & {
-    cloudMode?: boolean
-  }
-
-export interface StarterTemplateContextInfo {
-  templateId: string | null
-  templateTitle: string | null
-  fileId: string | null
-  filename: string
-  versionLabel: string
-  relativeSandboxPath: string
-}
-
-export function extractStarterTemplateInfo(
-  project: Pick<Project, 'intakeData'>,
-): StarterTemplateContextInfo | null {
-  const intake = project.intakeData
-  if (!intake || typeof intake !== 'object') return null
-  const filename =
-    typeof intake.starterTemplateFilename === 'string' && intake.starterTemplateFilename.trim()
-      ? intake.starterTemplateFilename.trim()
-      : null
-  if (!filename) return null
-  const versionLabel =
-    typeof intake.starterTemplateVersion === 'string' && intake.starterTemplateVersion.trim()
-      ? intake.starterTemplateVersion.trim()
-      : 'v0.1'
-  const relativeSandboxPath =
-    typeof intake.starterTemplatePath === 'string' && intake.starterTemplatePath.trim()
-      ? intake.starterTemplatePath.trim()
-      : `deliverables/${versionLabel}/${filename}`
-  const templateId =
-    typeof intake.templateId === 'string' && intake.templateId.trim() ? intake.templateId.trim() : null
-  const templateTitle =
-    typeof intake.templateTitle === 'string' && intake.templateTitle.trim()
-      ? intake.templateTitle.trim()
-      : null
-  const fileId =
-    typeof intake.starterTemplateFileId === 'string' && intake.starterTemplateFileId.trim()
-      ? intake.starterTemplateFileId.trim()
-      : null
-  return {
-    templateId,
-    templateTitle,
-    fileId,
-    filename,
-    versionLabel,
-    relativeSandboxPath,
-  }
-}
-
-function appendStarterTemplatePromptSection(
-  lines: string[],
-  project: Pick<Project, 'intakeData'>,
-  lane: WatchLane,
-): void {
-  const info = extractStarterTemplateInfo(project)
-  if (!info) return
-  lines.push('')
-  lines.push('## Starter Template Context (IMPORTANT)')
-  lines.push(
-    `- This project started from real starter template \`${info.filename}\` (\`${info.versionLabel}\`${info.templateTitle ? ` · ${info.templateTitle}` : ''}), already open in the customer's right-hand Document Canvas and synced locally at \`${info.relativeSandboxPath}\`.`,
-  )
-  if (lane === 'worker') {
-    lines.push(
-      `- Read \`${info.relativeSandboxPath}\` first as your authoritative baseline structure. Incorporate the customer's provided details, uploaded RFP/files, voice summaries, and quoted edits, replacing every applicable \`[待替换：...]\` placeholder cleanly with concrete project-specific content.`,
-    )
-    lines.push(
-      `- Publish the customized deliverable as \`v1.0\` under \`deliverables/v1.0/${info.filename}\` (preserving the exact same base filename \`${info.filename}\` so the customer sees exact \`${info.versionLabel} → v1.0\` improvements in Version Diff!).`,
-    )
-  } else {
-    lines.push(
-      `- The customer has already seen the proactive template guide pointing out \`[待替换：...]\` placeholders and inviting them to upload materials, speak/type project specifics, or click/quote placeholders directly from the open template. Do NOT repeat a generic welcome greeting.`,
-    )
-    lines.push(
-      `- Guide them naturally to provide any missing project details (or analyze their uploaded RFP/files/quotes) and dispatch heavy drafting/revision to the Background Studio Team so they replace \`[待替换：...]\` placeholders cleanly when drafting \`v1.0\` (enabling exact \`${info.versionLabel} → v1.0\` Version Diff in the Document Canvas).`,
-    )
-  }
-}
-
-function isInternalOrVoiceSyncEntry(entry: SyncStateFileEntry): boolean {
-  const normalizedRemote = entry.remotePath.replace(/\\/g, '/')
-  const base = path.posix.basename(normalizedRemote)
-  const localBase = path.basename(entry.localPath)
-  if (base.startsWith('.ar-') || localBase.startsWith('.ar-')) {
-    return true
-  }
-  if (normalizedRemote.split('/').some((seg) => seg.startsWith('.ar-'))) {
-    return true
-  }
-  if (
-    entry.area === 'working' &&
-    (normalizedRemote.startsWith('specialists/') ||
-      normalizedRemote.includes('/specialists/') ||
-      normalizedRemote.startsWith('voice/') ||
-      normalizedRemote.includes('/voice/'))
-  ) {
-    return true
-  }
-  const lowerRemote = normalizedRemote.toLowerCase()
-  if (
-    entry.area === 'inputs' &&
-    (lowerRemote.startsWith('voice/') || lowerRemote.includes('/voice/')) &&
-    (READ_FILE_AUDIO_EXTENSIONS.has(path.posix.extname(lowerRemote)) ||
-      TRANSCODE_AUDIO_EXTENSIONS.has(path.posix.extname(lowerRemote)))
-  ) {
-    return true
-  }
-  return false
-}
-
-export function appendWorkspaceSpaceMapSection(
-  lines: string[],
-  syncResult: Pick<
-    PromptSyncResult,
-    'downloaded' | 'skipped' | 'sharedStudioCount' | 'sharedCustomerCount' | 'sharedFiles' | 'cloudMode'
-  >,
-): void {
-  const studioCount = syncResult.sharedStudioCount ?? 0
-  const customerCount = syncResult.sharedCustomerCount ?? 0
-  const sharedList = syncResult.sharedFiles ?? []
-  const isCloudMode = Boolean(syncResult.cloudMode)
-
-  const seenKeys = new Set<string>()
-  const projectFiles: SyncStateFileEntry[] = []
-  for (const entry of [...(syncResult.downloaded ?? []), ...(syncResult.skipped ?? [])]) {
-    if (isInternalOrVoiceSyncEntry(entry)) continue
-    const dedupKey = isCloudMode ? `${entry.fileId}:${entry.area}:${entry.remotePath}` : path.normalize(entry.localPath)
-    if (seenKeys.has(dedupKey)) continue
-    seenKeys.add(dedupKey)
-    projectFiles.push(entry)
-  }
-
-  if (
-    studioCount === 0 &&
-    customerCount === 0 &&
-    sharedList.length === 0 &&
-    projectFiles.length === 0
-  ) {
-    return
-  }
-
-  const studioFiles = sharedList.filter((f) => f.scope === 'shared_studio')
-  const customerFiles = sharedList.filter((f) => f.scope === 'shared_customer')
-  const inputsFiles = projectFiles.filter((f) => f.area === 'inputs')
-  const workingFiles = projectFiles.filter((f) => f.area === 'working')
-  const deliverablesFiles = projectFiles.filter((f) => f.area === 'deliverables')
-
-  lines.push('')
-  lines.push(isCloudMode ? '## Cloud Space Map (MCP Direct Access)' : '## Workspace Space Map (Dual-Layer Spaces)')
-
-  const fmtProjFile = (prefix: string, f: SyncStateFileEntry) => {
-    const cleanRemote = f.remotePath.replace(/\\/g, '/')
-    return isCloudMode
-      ? `  - \`${prefix}/${cleanRemote}\` (fileId=\`${f.fileId}\`, ${f.bytes} bytes)`
-      : `  - \`${prefix}/${cleanRemote}\` (${f.bytes} bytes, localPath=\`${f.localPath}\`)`
-  }
-
-  if (inputsFiles.length > 0) {
-    lines.push(
-      `- \`inputs/\` (项目资料，共 ${inputsFiles.length} 个文件${isCloudMode ? ' — use container_space_read / container_space_fetch_local' : ''})`,
-    )
-    for (const f of inputsFiles.slice(0, 40)) {
-      lines.push(fmtProjFile('inputs', f))
-    }
-  } else {
-    lines.push('- `inputs/` (项目资料，当前暂无文件)')
-  }
-
-  if (workingFiles.length > 0) {
-    lines.push(`- \`working/\` (工作草稿，共 ${workingFiles.length} 个文件)`)
-    for (const f of workingFiles.slice(0, 30)) {
-      lines.push(fmtProjFile('working', f))
-    }
-  }
-
-  if (deliverablesFiles.length > 0) {
-    lines.push(`- \`deliverables/\` (交付成果，共 ${deliverablesFiles.length} 个文件)`)
-    for (const f of deliverablesFiles.slice(0, 30)) {
-      lines.push(fmtProjFile('deliverables', f))
-    }
-  }
-
-  if (studioCount > 0 || studioFiles.length > 0) {
-    lines.push(`- \`shared/studio/\` (工作室规范，只读参考，共 ${studioCount || studioFiles.length} 个文件)`)
-    for (const f of studioFiles.slice(0, 20)) {
-      lines.push(
-        `  - \`shared/studio/${f.remotePath}\` (${isCloudMode ? `fileId=\`${f.fileId}\`, ` : ''}${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`,
-      )
-    }
-  }
-
-  if (customerCount > 0 || customerFiles.length > 0) {
-    lines.push(`- \`shared/customer/\` (客户跨项目共享空间，共 ${customerCount || customerFiles.length} 个文件)`)
-    for (const f of customerFiles.slice(0, 30)) {
-      lines.push(
-        `  - \`shared/customer/${f.remotePath}\` (${isCloudMode ? `fileId=\`${f.fileId}\`, ` : ''}${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`,
-      )
-    }
-  }
-
-  if (isCloudMode) {
-    lines.push(
-      '- Cloud-First MCP Access: use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` directly on cloud files; use `container_space_fetch_local` ONLY for large binary or media files.',
-    )
-  } else {
-    lines.push(
-      '- Note: All synced files above are present locally inside this sandbox directory and can be inspected via `read_file` or Cloud Space MCP tools.',
-    )
-  }
-}
-
-export function buildWatchPrompt(input: {
-  container: ContainerDefinition | null
-  project: Project
-  sandboxDir: string
-  syncResult: PromptSyncResult
-  reason: 'new_project' | 'customer_events'
-  newCustomerEvents: ProjectEvent[]
-  conversationId: string | null
-  priorHandledSeq: number
-  customInstructions: string | null
-  voiceAttachments?: VoiceAttachmentPromptItem[]
-}): string {
-  const lines: string[] = []
-  const isResuming = Boolean(input.conversationId)
-  const voiceAttachments =
-    input.voiceAttachments ??
-    collectFallbackVoiceAttachments(input.sandboxDir, input.syncResult, input.newCustomerEvents)
-
-  lines.push('# Autonomous Business Container Turn')
-  lines.push('')
-  lines.push(`- Project ID: \`${input.project.id}\``)
-  lines.push(`- Project Title: ${input.project.title}`)
-  lines.push(`- Current Status: \`${input.project.status}\``)
-  lines.push(`- Workflow Mode: \`${input.project.workflowMode}\` (uploadUnlocked=${String(input.project.uploadUnlocked)}, paymentStatus=${input.project.paymentStatus})`)
-  if (input.project.currentStageId) {
-    lines.push(`- Current Stage: \`${input.project.currentStageId}\``)
-  }
-  if (input.project.activeHoldId) {
-    lines.push(`- Active Credit Hold ID: \`${input.project.activeHoldId}\``)
-  }
-  lines.push(`- Turn Trigger: \`${input.reason}\` (${isResuming ? 'resuming existing session' : 'new local session'})`)
-  lines.push(`- Local Sandbox Directory: \`${input.sandboxDir}\``)
-  lines.push(`- Synced Files: ${input.syncResult.downloaded.length} newly downloaded, ${input.syncResult.skipped.length} up-to-date, ${input.syncResult.vaultItemsCount} mounted Vault items`)
-  if (input.syncResult.downloaded.length > 0) {
-    lines.push('- Newly Downloaded Sandbox Files:')
-    for (const f of input.syncResult.downloaded) {
-      lines.push(`  - \`${f.localPath}\` (area=${f.area}, remote=${f.remotePath}, ${f.bytes} bytes)`)
-    }
-  }
-
-  appendWorkspaceSpaceMapSection(lines, input.syncResult)
-  appendStarterTemplatePromptSection(lines, input.project, 'single')
-
-  if (!isResuming && input.container) {
-    appendContainerContextLines(lines, input.container)
-  }
-
-  if (!isResuming && Object.keys(input.project.intakeData).length > 0) {
-    lines.push('')
-    lines.push('## Project Intake Data')
-    lines.push('```json')
-    lines.push(JSON.stringify(input.project.intakeData, null, 2))
-    lines.push('```')
-  }
-
-  if (!isResuming && input.priorHandledSeq > 0) {
-    lines.push('')
-    lines.push('## Session Handoff Notice')
-    lines.push(
-      `Prior timeline events up to seq #${input.priorHandledSeq} were handled before this local AI conversation started. Call \`container_get_events\` (with \`afterSeq: 0\`) and inspect \`project.json\` / sandbox files if you need prior context before responding.`,
-    )
-  }
-
-  if (input.newCustomerEvents.length > 0) {
-    lines.push('')
-    lines.push('## New Customer Events Since Last Handled Cursor')
-    for (const evt of input.newCustomerEvents) {
-      lines.push(formatEventForPrompt(evt))
-    }
-  } else if (input.reason === 'new_project') {
-    lines.push('')
-    lines.push('## Initial Project Intake')
-    lines.push(
-      'This project was newly submitted and claimed for you. Inspect `project.json`, any files under `inputs/`, and mounted `vault/` metadata, then begin fulfillment according to the container workflow.',
-    )
-  }
-
-  appendVoicePromptSection(lines, voiceAttachments, false)
-
-  if (input.customInstructions && input.customInstructions.trim().length > 0) {
-    lines.push('')
-    lines.push('## Operator Instructions')
-    lines.push(input.customInstructions.trim())
-  }
-
-  lines.push('')
-  lines.push('## Native CLI Workspace Discipline')
-  lines.push(
-    '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, and `container_get_events`.',
-  )
-  lines.push(
-    '- **3 Core Boundaries**: (1) Speak in a natural, direct customer tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes, raw file/annotation IDs, or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
-  )
-  lines.push(
-    '- **Single-Turn Exit**: Complete this turn and exit immediately — do NOT call `container_wait_reply`.',
-  )
-
-  return `${lines.join('\n')}\n`
-}
-
-/**
- * Lane 1 Prompt: Fast, attentive Frontdesk Coordinator.
- * Replies in seconds, relays live background studio status, dispatches heavy tasks to
- * `.ar-studio-dispatch.json` (or relays mid-flight tweaks to `.ar-studio-notes.md`), and exits immediately.
- */
-export function buildFrontdeskPrompt(input: {
-  container: ContainerDefinition | null
-  agentProfile?: BridgeAgentProfileResponse | null
-  project: Project
-  sandboxDir: string
-  syncResult: PromptSyncResult
-  reason: 'new_project' | 'customer_events'
-  newCustomerEvents: ProjectEvent[]
-  conversationId: string | null
-  priorHandledSeq: number
-  studioStatus: StudioStatusFile
-  workerRunningNow: boolean
-  customInstructions: string | null
-  voiceAttachments?: VoiceAttachmentPromptItem[]
-}): string {
-  const lines: string[] = []
-  const isResuming = Boolean(input.conversationId)
-  const dispatchPath = path.join(input.sandboxDir, STUDIO_DISPATCH_FILENAME)
-  const notesPath = path.join(input.sandboxDir, STUDIO_NOTES_FILENAME)
-  const effectiveStudioRunning = input.workerRunningNow || input.studioStatus.state === 'running'
-  const isConsultMode = input.project.workflowMode === 'consult'
-  const isConsultPrePayment = isConsultMode && !input.project.uploadUnlocked
-  const isConsultUnlocked = isConsultMode && input.project.uploadUnlocked
-  const hasNonVoiceDocs = hasNonVoiceInputFiles(input.syncResult)
-  const hasEditableArtifacts = hasEditableProjectArtifacts(input.syncResult)
-  const teamSpecialists = resolveTeamSpecialists(input.container, input.agentProfile)
-  const coordinatorLabel = resolveCoordinatorLabel(input.container, input.agentProfile)
-  const qaLoopEnabled = isQaLoopActive(input.container, input.agentProfile)
-  const voiceAttachments =
-    input.voiceAttachments ??
-    collectFallbackVoiceAttachments(input.sandboxDir, input.syncResult, input.newCustomerEvents)
-
-  lines.push('# Fast Frontdesk Coordinator Turn (Lane 1 — Non-Blocking Customer Communications)')
-  lines.push('')
-  lines.push(`- Project ID: \`${input.project.id}\``)
-  lines.push(`- Project Title: ${input.project.title}`)
-  lines.push(`- Current Status: \`${input.project.status}\``)
-  lines.push(`- Workflow Mode: \`${input.project.workflowMode}\` (uploadUnlocked=${String(input.project.uploadUnlocked)}, paymentStatus=${input.project.paymentStatus}, nonVoiceInputDocs=${String(hasNonVoiceDocs)}, editableArtifacts=${String(hasEditableArtifacts)})`)
-  lines.push(`- Coordinator Role: ${coordinatorLabel} (qaLoopEnabled=${String(qaLoopEnabled)})`)
-  if (input.project.currentStageId) {
-    lines.push(`- Current Stage: \`${input.project.currentStageId}\``)
-  }
-  if (input.project.activeHoldId) {
-    lines.push(`- Active Credit Hold ID: \`${input.project.activeHoldId}\``)
-  }
-  lines.push(`- Turn Trigger: \`${input.reason}\` (${isResuming ? 'resuming warm frontdesk session' : 'new frontdesk session'})`)
-  lines.push(`- Local Sandbox Directory: \`${input.sandboxDir}\``)
-  lines.push(`- Synced Files: ${input.syncResult.downloaded.length} newly downloaded, ${input.syncResult.skipped.length} up-to-date, ${input.syncResult.vaultItemsCount} mounted Vault items`)
-  if (input.syncResult.downloaded.length > 0) {
-    lines.push('- Newly Uploaded/Synced Files:')
-    for (const f of input.syncResult.downloaded) {
-      lines.push(`  - \`${f.remotePath}\` (area=${f.area}, ${f.bytes} bytes)`)
-    }
-  }
-
-  appendWorkspaceSpaceMapSection(lines, input.syncResult)
-  appendStarterTemplatePromptSection(lines, input.project, 'frontdesk')
-
-  lines.push('')
-  lines.push('## Active Specialist Team Roster')
-  for (const spec of teamSpecialists) {
-    const resp = spec.responsibilities.length > 0 ? spec.responsibilities.join('; ') : spec.label
-    lines.push(
-      `- \`${spec.id}\` (${spec.label}${spec.canChallenge ? ', QA Challenger' : ''}): ${resp}`,
-    )
-  }
-
-  lines.push('')
-  lines.push('## Live Background Studio Team Status')
-  if (effectiveStudioRunning) {
-    lines.push(`- Studio State: **RUNNING**`)
-    lines.push(`- Active Task Type: \`${input.studioStatus.currentTaskType ?? 'custom'}\``)
-    lines.push(`- Active Task Summary: ${input.studioStatus.currentTaskSummary ?? 'Executing background fulfillment work'}`)
-    if (input.studioStatus.startedAt) {
-      lines.push(`- Started At: ${input.studioStatus.startedAt}`)
-    }
-    if (input.studioStatus.queuedDispatch) {
-      lines.push('- Queued Follow-Up Dispatch: yes (waiting behind current task)')
-    }
-  } else {
-    lines.push('- Studio State: **IDLE**')
-    if (input.studioStatus.lastCompletedSummary) {
-      lines.push(`- Last Completed Work: ${input.studioStatus.lastCompletedSummary}`)
-    }
-    if (input.studioStatus.lastCompletedAt) {
-      lines.push(`- Last Completed At: ${input.studioStatus.lastCompletedAt}`)
-    }
-    if (input.studioStatus.lastStatus === 'error' && input.studioStatus.lastError) {
-      lines.push(`- Last Worker Error: ${input.studioStatus.lastError}`)
-    }
-  }
-
-  if (!isResuming && input.container) {
-    appendContainerContextLines(lines, input.container)
-  }
-
-  if (!isResuming && Object.keys(input.project.intakeData).length > 0) {
-    lines.push('')
-    lines.push('## Project Intake Data')
-    lines.push('```json')
-    lines.push(JSON.stringify(input.project.intakeData, null, 2))
-    lines.push('```')
-  }
-
-  if (!isResuming && input.priorHandledSeq > 0) {
-    lines.push('')
-    lines.push('## Session Handoff Notice')
-    lines.push(
-      `Prior timeline events up to seq #${input.priorHandledSeq} were already handled before this frontdesk session started. Answer concisely based on the current event & live Studio Team Status above; only call \`container_get_events\` if the customer explicitly refers to earlier timeline history you lack.`,
-    )
-  }
-
-  if (input.newCustomerEvents.length > 0) {
-    lines.push('')
-    lines.push('## New Customer Events')
-    for (const evt of input.newCustomerEvents) {
-      lines.push(formatEventForPrompt(evt))
-    }
-  } else if (input.reason === 'new_project') {
-    lines.push('')
-    lines.push('## New Project Intake')
-    if (isConsultPrePayment) {
-      lines.push(
-        'This is a new Consult-First (`consult`) project before confirmation (`uploadUnlocked=false`). Briefly state how you can help and ask for their concrete goal, deadline, and key requirements via voice or text. Do NOT dispatch Background Studio work yet.',
-      )
-    } else if (isConsultUnlocked && !hasEditableArtifacts) {
-      lines.push(
-        'This Consult-First project has unlocked file upload (`uploadUnlocked=true`), and no project documents or editable artifacts have been uploaded yet. Confirm upload is open and ask them to upload their materials.',
-      )
-    } else {
-      lines.push(
-        'This project was just submitted by the customer with editable project artifacts or materials. Confirm receipt concisely and dispatch parallel specialist teamwork via `container_dispatch_specialist`.',
-      )
-    }
-  }
-
-  appendVoicePromptSection(lines, voiceAttachments, true)
-
-  const billingMode = input.container?.pricingPolicy?.billingMode ?? 'outcome_hybrid'
-  const hasActiveMonthlyPass = Boolean(
-    input.project.usageSummary &&
-      input.project.usageSummary.monthlyPassTokensTotal !== null &&
-      input.project.usageSummary.monthlyPassTokensTotal >
-        input.project.usageSummary.monthlyPassTokensUsed,
-  )
-  const isMeteredBilling =
-    billingMode === 'payg' ||
-    hasActiveMonthlyPass ||
-    Boolean(input.container?.pricingPolicy?.usageQuota?.enabled)
-  const defaultQuoteCredits =
-    input.container?.pricingPolicy?.outcomeFees?.initialDraftCredits ??
-    input.container?.pricingPolicy?.tiers?.[0]?.credits ??
-    29900
-  const quoteCreditsPerYuan =
-    input.container?.pricingPolicy?.outcomeFees?.creditsPerYuan ??
-    input.container?.pricingPolicy?.creditsPerYuan ??
-    100
-  const isZeroCostConsult = defaultQuoteCredits === 0
-  const defaultApproveLabel = isZeroCostConsult ? '确认并开始' : '确认下单并付款'
-  const isCloudMode = Boolean(input.syncResult.cloudMode)
-
-  if (input.customInstructions && input.customInstructions.trim().length > 0) {
-    lines.push('')
-    lines.push('## Operator Instructions (AGENTS.md / Highest Priority)')
-    lines.push(input.customInstructions.trim())
-  }
-
-  lines.push('')
-  lines.push('## Native CLI Workspace & MCP Discipline')
-  lines.push(
-    isCloudMode
-      ? `- **Cloud-First MCP Tools**: Inspect customer/project files directly via \`container_space_list\` and \`container_space_read\` (use \`container_space_fetch_local\` ONLY for large binary or media files); edit drafts via \`container_space_write\` / \`container_space_patch\`; inspect/resolve staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`.`
-      : `- **Workspace & MCP Tools**: Inspect files via \`container_space_list\` / \`container_space_read\` (or local sandbox \`read_file\`), edit via \`container_space_write\` / \`container_space_patch\`, and handle staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`.`,
-  )
-  lines.push(
-    `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`). You decide natively whether to answer/edit directly OR spawn background specialists via \`container_dispatch_specialist\` (or fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
-  )
-  lines.push(
-    `- **3 Crisp Boundaries**: (1) Natural, candid customer tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes, raw \`fil_\`/\`ann_\`/\`wave_\` IDs, or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
-  )
-
-  return `${lines.join('\n')}\n`
-}
-
-/**
- * Lane 2 Prompt: Asynchronous Background Studio Worker.
- * Runs heavy analysis, drafting, revisions, deliverable publishing, and Vault proposals without
- * ever blocking Lane 1 customer communication.
- */
-export function buildWorkerPrompt(input: {
-  container: ContainerDefinition | null
-  agentProfile?: BridgeAgentProfileResponse | null
-  project: Project
-  sandboxDir: string
-  syncResult: PromptSyncResult
-  dispatch: StudioDispatchRequest
-  studioNotes: string
-  conversationId: string | null
-  customInstructions: string | null
-}): string {
-  const lines: string[] = []
-  const isResuming = Boolean(input.conversationId)
-  const notesPath = path.join(input.sandboxDir, STUDIO_NOTES_FILENAME)
-
-  lines.push('# Background Studio Worker Turn (Lane 2 — Asynchronous Heavy Fulfillment)')
-  lines.push('')
-  lines.push(`- Project ID: \`${input.project.id}\``)
-  lines.push(`- Project Title: ${input.project.title}`)
-  lines.push(`- Current Status: \`${input.project.status}\``)
-  if (input.project.currentStageId) {
-    lines.push(`- Current Stage: \`${input.project.currentStageId}\``)
-  }
-  if (input.project.activeHoldId) {
-    lines.push(`- Active Credit Hold ID: \`${input.project.activeHoldId}\``)
-  }
-  lines.push(`- Worker Session: ${isResuming ? 'resuming existing studio worker conversation' : 'new studio worker conversation'}`)
-  lines.push(`- Local Sandbox Directory: \`${input.sandboxDir}\``)
-  lines.push(`- Synced Files: ${input.syncResult.downloaded.length} newly downloaded, ${input.syncResult.skipped.length} up-to-date, ${input.syncResult.vaultItemsCount} mounted Vault items`)
-  if (input.syncResult.downloaded.length > 0) {
-    lines.push('- Newly Downloaded Sandbox Files:')
-    for (const f of input.syncResult.downloaded) {
-      lines.push(`  - \`${f.localPath}\` (area=${f.area}, remote=${f.remotePath}, ${f.bytes} bytes)`)
-    }
-  }
-
-  appendWorkspaceSpaceMapSection(lines, input.syncResult)
-  appendStarterTemplatePromptSection(lines, input.project, 'worker')
-
-  lines.push('')
-  lines.push('## Dispatched Studio Assignment')
-  lines.push(`- Task Type: \`${input.dispatch.taskType}\``)
-  if (input.dispatch.dispatchId) {
-    lines.push(`- Dispatch ID: \`${input.dispatch.dispatchId}\``)
-  }
-  if (input.dispatch.waveId) {
-    lines.push(`- Wave ID: \`${input.dispatch.waveId}\``)
-  }
-  if (input.dispatch.specialistRole) {
-    lines.push(`- Specialist Role: \`${input.dispatch.specialistRole}\``)
-  }
-  if (input.dispatch.workItemId) {
-    lines.push(`- Work Item ID: \`${input.dispatch.workItemId}\``)
-  }
-  if (input.dispatch.targetScope) {
-    lines.push(`- Assigned Disjoint Target Scope: \`${input.dispatch.targetScope}\``)
-  }
-  if (input.dispatch.annotationIds && input.dispatch.annotationIds.length > 0) {
-    lines.push(`- Target Annotation IDs: ${input.dispatch.annotationIds.join(', ')}`)
-  }
-  lines.push(`- Requested At: ${input.dispatch.requestedAt}`)
-  if (input.dispatch.source) {
-    lines.push(`- Dispatch Source: \`${input.dispatch.source}\``)
-  }
-  if (input.dispatch.triggerEventSeqs && input.dispatch.triggerEventSeqs.length > 0) {
-    lines.push(`- Trigger Event Seqs: ${input.dispatch.triggerEventSeqs.join(', ')}`)
-  }
-  lines.push(`- Brief: ${input.dispatch.summary}`)
-
-  if (input.studioNotes.trim().length > 0) {
-    lines.push('')
-    lines.push('## Mid-Flight Customer Notes Relayed by Frontdesk')
-    lines.push(input.studioNotes.trim())
-  }
-
-  if (!isResuming && input.container) {
-    appendContainerContextLines(lines, input.container)
-  }
-
-  if (!isResuming && Object.keys(input.project.intakeData).length > 0) {
-    lines.push('')
-    lines.push('## Project Intake Data')
-    lines.push('```json')
-    lines.push(JSON.stringify(input.project.intakeData, null, 2))
-    lines.push('```')
-  }
-
-  if (input.customInstructions && input.customInstructions.trim().length > 0) {
-    lines.push('')
-    lines.push('## Operator Instructions')
-    lines.push(input.customInstructions.trim())
-  }
-
-  const workerBillingMode = input.container?.pricingPolicy?.billingMode ?? 'outcome_hybrid'
-  const workerHasPass = Boolean(
-    input.project.usageSummary &&
-      input.project.usageSummary.monthlyPassTokensTotal !== null &&
-      input.project.usageSummary.monthlyPassTokensTotal >
-        input.project.usageSummary.monthlyPassTokensUsed,
-  )
-  const workerIsMetered =
-    workerBillingMode === 'payg' ||
-    workerHasPass ||
-    Boolean(input.container?.pricingPolicy?.usageQuota?.enabled)
-
-  lines.push('')
-  lines.push('## Background Studio Execution Discipline')
-  lines.push(
-    input.syncResult.cloudMode
-      ? '- **Cloud-First MCP**: Read project/shared text files via `container_space_read` (use `container_space_fetch_local` ONLY for large binary files), write/patch drafts via `container_space_write` / `container_space_patch`, and publish deliverables via `container_publish_deliverables` (accepts cloud `fileId` directly).'
-      : '- **Workspace & MCP**: Read/write files via Cloud Space MCP tools (`container_space_read`, `container_space_write`, `container_space_patch`) or local sandbox, and publish deliverables via `container_publish_deliverables`.',
-  )
-  if (input.dispatch.taskType === 'assemble') {
-    lines.push(
-      '- **Wave Assembler**: Merge specialist outputs cleanly, publish deliverables via `container_publish_deliverables`, and mark completed annotations via `container_resolve_annotations`.',
-    )
-  } else if (input.dispatch.wavePhase === 'qa') {
-    const waveId = input.dispatch.waveId ? sanitizeSegment(input.dispatch.waveId) : 'wave'
-    const verdictPath = path.join(input.sandboxDir, `${QA_VERDICT_FILE_PREFIX}${waveId}.json`)
-    lines.push(
-      `- **QA Review**: Review specialist outputs and report via \`container_post_team_event\` (\`kind: "agent_challenge"\`). If blocking gaps exist, dispatch a rewrite or write \`${verdictPath}\` with \`{"outcome": "rejected", "targetRole": "...", "issueSummary": "...", "rewriteInstruction": "..."}\`; otherwise emit \`verified\`.`,
-    )
-  } else if (input.dispatch.targetScope) {
-    lines.push(
-      `- **Disjoint Scope**: Write outputs ONLY under \`${input.dispatch.targetScope}\` so parallel specialists never collide.`,
-    )
-  }
-  lines.push(
-    `- **Mid-Flight Notes & 3 Boundaries**: Check \`${notesPath}\` if present; keep customer-facing outputs natural with zero internal paths/IDs/role slugs${workerIsMetered ? ' and no false free-trial claims' : ''}; exit cleanly without calling \`container_wait_reply\`.`,
-  )
-
-  return `${lines.join('\n')}\n`
-}
-
-function isLeaseExpired(leaseExpiresAt: string | null, nowMs: number): boolean {
-  if (!leaseExpiresAt) return true
-  const parsed = Date.parse(leaseExpiresAt)
-  if (!Number.isFinite(parsed)) return true
-  return parsed <= nowMs
-}
-
-async function fetchAllEventsAfter(
-  client: AgentBridgeClient,
-  projectId: string,
-  afterSeq: number,
-): Promise<ProjectEvent[]> {
-  const collected: ProjectEvent[] = []
-  let cursor = afterSeq
-  for (let page = 0; page < MAX_EVENT_PAGES; page += 1) {
-    const res = await client.getEvents(projectId, { afterSeq: cursor, limit: 200 })
-    for (const evt of res.events) {
-      if (evt.seq > cursor) {
-        cursor = evt.seq
-        collected.push(evt)
-      }
-    }
-    if (!res.hasMore || res.events.length === 0) break
-  }
-  return collected
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal?.aborted) return Promise.resolve()
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    const onAbort = () => {
-      clearTimeout(timer)
-      resolve()
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-  })
-}
+export * from './watch/types.ts'
+export * from './watch/runner-command.ts'
+export * from './watch/warm-pool.ts'
+export * from './watch/state.ts'
+export * from './watch/bundle-ssrf.ts'
+export * from './watch/voice.ts'
+export * from './watch/handoff.ts'
+export * from './watch/prompt-safety.ts'
+export * from './watch/prompt-builders.ts'
 
 interface ProjectTeamRuntimeState {
   waveId: string | null
@@ -3775,9 +248,14 @@ export class AgentWatchDaemon {
   private lastWorkerError: { message: string; at: number } | null = null
   private cumulativeEdgeFilteredBytesSaved = 0
   private lastSubagentRunsCount = 0
+  private readonly executorId: string
+  private readonly pendingHandoffUpdates = new Set<Promise<void>>()
+  private readonly heldLeaseProjectIds = new Set<string>()
+  private readonly affinityWakeupTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   constructor(options: AgentWatchDaemonOptions) {
     this.config = options.config
+    this.executorId = resolveWatchExecutorId(options.config)
     this.mode = options.config.mode ?? 'dual'
     this.workspaceMode = options.config.workspaceMode ?? 'cloud_mcp'
     this.emitCoordinatorReceipts = Boolean(options.config.emitCoordinatorReceipts)
@@ -3800,7 +278,25 @@ export class AgentWatchDaemon {
         baseUrl: options.config.url,
         token: options.config.token,
         agentId: options.config.agentId,
+        executorId: this.executorId,
       })
+    if (typeof this.client.setExecutorLoadProvider === 'function') {
+      this.client.setExecutorLoadProvider(
+        () => ({
+          executorId: this.executorId,
+          // In dual mode, customer turns enter through Frontdesk slots: report Frontdesk intake
+          // capacity so Frontdesk saturation triggers instant 0ms peer failover instead of stalling.
+          activeRuns:
+            this.mode === 'dual'
+              ? this.frontdeskActiveRuns.size
+              : this.frontdeskActiveRuns.size + this.getTotalActiveWorkerJobs(),
+          maxConcurrent:
+            this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
+          status: this.stopping ? 'offline' : 'online',
+        }),
+        this.executorId,
+      )
+    }
     this.ownsHeartbeats = !options.heartbeats
     this.heartbeats =
       options.heartbeats ??
@@ -4064,9 +560,88 @@ export class AgentWatchDaemon {
   }
 
   async waitForIdle(): Promise<void> {
-    while (this.frontdeskRunPromises.size > 0 || this.workerRunPromises.size > 0) {
-      const batch = [...this.frontdeskRunPromises.values(), ...this.workerRunPromises.values()]
+    while (
+      this.frontdeskRunPromises.size > 0 ||
+      this.workerRunPromises.size > 0 ||
+      this.pendingHandoffUpdates.size > 0
+    ) {
+      const batch = [
+        ...this.frontdeskRunPromises.values(),
+        ...this.workerRunPromises.values(),
+        ...this.pendingHandoffUpdates.values(),
+      ]
       await Promise.allSettled(batch)
+    }
+  }
+
+  private enqueueHandoffSummaryUpdate(fn: () => Promise<void>): void {
+    const task = Promise.resolve()
+      .then(fn)
+      .catch(() => {})
+      .finally(() => {
+        this.pendingHandoffUpdates.delete(task)
+      })
+    this.pendingHandoffUpdates.add(task)
+  }
+
+  private scheduleAffinityWakeup(projectId: string, delayMs: number): void {
+    this.clearAffinityWakeup(projectId)
+    if (this.stopping) return
+    const timer = setTimeout(() => {
+      this.affinityWakeupTimers.delete(projectId)
+      if (!this.stopping) {
+        void this.handleSseWakeup(projectId)
+      }
+    }, Math.max(50, Math.min(10_000, delayMs)))
+    timer.unref?.()
+    this.affinityWakeupTimers.set(projectId, timer)
+  }
+
+  private clearAffinityWakeup(projectId: string): void {
+    const existing = this.affinityWakeupTimers.get(projectId)
+    if (existing) {
+      clearTimeout(existing)
+      this.affinityWakeupTimers.delete(projectId)
+    }
+  }
+
+  private clearAllAffinityWakeups(): void {
+    for (const [projectId, timer] of [...this.affinityWakeupTimers.entries()]) {
+      clearTimeout(timer)
+      this.affinityWakeupTimers.delete(projectId)
+    }
+  }
+
+  private async releaseIdleLeaseIfUnused(
+    projectId: string,
+    sandboxDir: string,
+    options: { ignoreCurrentFrontdesk?: boolean; clearAffinity?: boolean } = {},
+  ): Promise<void> {
+    if (!options.ignoreCurrentFrontdesk && this.frontdeskActiveRuns.has(projectId)) return
+    if (this.getProjectActiveWorkerCount(projectId) > 0) return
+    if (!this.stopping && (await hasPendingDispatchFile(sandboxDir).catch(() => false))) return
+
+    this.heartbeats.stop(projectId)
+    const wasHeld = this.heldLeaseProjectIds.delete(projectId)
+    const known = this.knownProjects.get(projectId)
+    const isOwnedByUs =
+      wasHeld ||
+      (known?.claimedBy === this.client.agentId &&
+        (!known.preferredExecutorId || known.preferredExecutorId === this.executorId))
+    if (!isOwnedByUs || typeof this.client.releaseProject !== 'function') return
+
+    try {
+      const res = await this.client.releaseProject(projectId, undefined, {
+        clearAffinity: options.clearAffinity ?? false,
+        silent: true,
+      })
+      if (res?.project) {
+        this.knownProjects.set(projectId, res.project)
+      }
+    } catch (err) {
+      // Fail-open: older servers or already-released leases must never break turn completion
+      const msg = err instanceof Error ? err.message : String(err)
+      this.log('WARN', 'idle_lease_release_failed', { projectId, error: msg.slice(0, 200) })
     }
   }
 
@@ -4298,11 +873,27 @@ export class AgentWatchDaemon {
   }
 
   private async ensureOwnedLeaseFresh(project: Project): Promise<void> {
-    if (project.claimedBy !== this.client.agentId) return
+    const isOwnedByUs =
+      project.claimedBy === this.client.agentId &&
+      (!project.preferredExecutorId || project.preferredExecutorId === this.executorId)
+    if (!isOwnedByUs) return
     if (TERMINAL_PROJECT_STATUSES.has(project.status)) {
       this.heartbeats.stop(project.id)
+      this.heldLeaseProjectIds.delete(project.id)
       return
     }
+    const sandboxDir = this.resolveProjectSandboxDir(project.id)
+    const hasLocalActiveWork =
+      this.frontdeskActiveRuns.has(project.id) ||
+      this.getProjectActiveWorkerCount(project.id) > 0 ||
+      (await hasPendingDispatchFile(sandboxDir).catch(() => false))
+    if (!hasLocalActiveWork) {
+      // Idle between turns: never hold an exclusive hard lease forever; release silently while
+      // preserving soft executor affinity (`preferred_executor_id`) so failover works immediately.
+      await this.releaseIdleLeaseIfUnused(project.id, sandboxDir, { clearAffinity: false })
+      return
+    }
+    this.heldLeaseProjectIds.add(project.id)
     const existing = this.heartbeats.list().find(l => l.projectId === project.id)
     if (existing) return
 
@@ -5132,6 +1723,7 @@ export class AgentWatchDaemon {
   }
 
   private stopSseSubscription(projectId: string): void {
+    this.clearAffinityWakeup(projectId)
     const entry = this.sseSubscriptions.get(projectId)
     if (!entry) return
     this.sseSubscriptions.delete(projectId)
@@ -5139,6 +1731,7 @@ export class AgentWatchDaemon {
   }
 
   private stopAllSseSubscriptions(): void {
+    this.clearAllAffinityWakeups()
     for (const [projectId, entry] of [...this.sseSubscriptions.entries()]) {
       this.sseSubscriptions.delete(projectId)
       entry.controller.abort()
@@ -5282,7 +1875,8 @@ export class AgentWatchDaemon {
 
       const ownedByOther =
         project.claimedBy !== null &&
-        project.claimedBy !== this.client.agentId &&
+        (project.claimedBy !== this.client.agentId ||
+          (Boolean(project.preferredExecutorId) && project.preferredExecutorId !== this.executorId)) &&
         !isLeaseExpired(project.leaseExpiresAt, nowMs)
       if (ownedByOther) {
         this.stopSseSubscription(project.id)
@@ -5848,9 +2442,19 @@ export class AgentWatchDaemon {
     this.activeTurnBudgets.set(`${project.id}:${lane}`, turnBudget)
 
     let turnTempDir: string | null = null
+    let claimedLease = false
+    let turnSandboxDir = this.resolveProjectSandboxDir(project.id)
+    let pendingHandoffSummary: {
+      handoffSummary: string
+      handoffSummarySeq: number
+      preferredExecutorId: string
+    } | null = null
     try {
       // 1. Claim project (or renew lease if already owned by this agent)
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
+      claimedLease = true
+      this.heldLeaseProjectIds.add(project.id)
+      this.clearAffinityWakeup(project.id)
       this.knownProjects.set(project.id, claimed.project)
 
       // Quota guard #3: post-claim check against authoritative server project state
@@ -5879,6 +2483,7 @@ export class AgentWatchDaemon {
       // 2. Prepare Cloud-First workspace manifest (zero full-dir disk sync in cloud_mcp mode!)
       const prepared = await this.prepareTurnWorkspace(project.id, newCustomerEvents)
       const syncResult = prepared.syncResult
+      turnSandboxDir = syncResult.sandboxDir
       turnTempDir = prepared.turnTempDir
 
       // 2b. Prepare voice attachments (match across downloaded+skipped, transcode .webm/.mp4 -> .mp3)
@@ -5889,8 +2494,35 @@ export class AgentWatchDaemon {
         onWarn: (event, fields) => this.log('WARN', event, { projectId: project.id, ...fields }),
       })
 
-      // 3. Build lane-specific prompt
+      // 3. Build lane-specific prompt (inject Cloud Rolling Handoff Memory on multi-machine cold handoff!)
       const customInstructions = await this.loadCustomInstructions()
+      let handoffContext: HandoffContextResponse | null = null
+      const isColdHandoff =
+        !currentConversationId &&
+        (state.lastHandledSeq > 0 || (claimed.project.handoffSummarySeq ?? 0) > 0)
+      if (isColdHandoff && typeof this.client.getHandoffContext === 'function') {
+        try {
+          handoffContext = await this.client.getHandoffContext(project.id)
+          if (handoffContext) {
+            this.log('INFO', 'cold_handoff_context_loaded', {
+              projectId: project.id,
+              lane,
+              sessionEpoch: handoffContext.sessionEpoch,
+              summarySeq: handoffContext.handoffSummarySeq,
+              recentTurns: handoffContext.recentTurns.length,
+              spaceFiles: handoffContext.spaceManifest.length,
+              unresolvedAnnotations: handoffContext.unresolvedAnnotations.length,
+            })
+          }
+        } catch (err) {
+          this.log('WARN', 'cold_handoff_context_failed', {
+            projectId: project.id,
+            lane,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+      }
+
       let promptText: string
       let promptFile: string
       const workerActiveNow = this.getProjectActiveWorkerCount(project.id) > 0
@@ -5911,6 +2543,7 @@ export class AgentWatchDaemon {
           workerRunningNow: workerActiveNow,
           customInstructions,
           voiceAttachments,
+          handoffContext,
         })
         promptFile = path.join(syncResult.sandboxDir, FRONTDESK_PROMPT_FILENAME)
       } else {
@@ -5925,6 +2558,7 @@ export class AgentWatchDaemon {
           priorHandledSeq: state.lastHandledSeq,
           customInstructions,
           voiceAttachments,
+          handoffContext,
         })
         promptFile = path.join(syncResult.sandboxDir, WATCH_PROMPT_FILENAME)
       }
@@ -6048,6 +2682,24 @@ export class AgentWatchDaemon {
           state,
         )
         this.frontdeskRetryState.delete(project.id)
+
+        // Prepare Cloud Rolling Handoff Memory (L2) update; dispatched right after idle-lease
+        // release in finally so `/release` and `/handoff-summary` never contend on the same project row.
+        if (typeof this.client.updateHandoffSummary === 'function') {
+          const summaryText = buildClientRollingHandoffSummary({
+            project: projectAfterUsage,
+            previousSummary: handoffContext?.handoffSummary ?? projectAfterUsage.handoffSummary,
+            handledEvents: newCustomerEvents,
+            assistantSummary: result.responseText ?? result.stdoutSummary ?? null,
+            secretsToRedact: this.secretsToRedact,
+          })
+          const summarySeq = Math.max(updatedState.lastHandledSeq, targetSeq)
+          pendingHandoffSummary = {
+            handoffSummary: summaryText,
+            handoffSummarySeq: summarySeq,
+            preferredExecutorId: this.executorId,
+          }
+        }
 
         const trafficStats = this.getClientTrafficStats()
         this.log('INFO', 'run_finish', {
@@ -6185,6 +2837,22 @@ export class AgentWatchDaemon {
       }
     } catch (err) {
       const durationMs = Date.now() - startedAt
+      if (isAffinityGraceConflict(err)) {
+        const retryAfterMs = computeAffinityRetryDelayMs(err)
+        this.frontdeskRetryState.set(project.id, {
+          failures: 0,
+          nextRetryAt: Date.now() + retryAfterMs,
+        })
+        this.scheduleAffinityWakeup(project.id, retryAfterMs)
+        this.log('INFO', 'affinity_grace_deferred', {
+          projectId: project.id,
+          lane,
+          preferredExecutorId: String(err.details?.preferredExecutorId ?? ''),
+          retryAfterMs,
+          durationMs,
+        })
+        return
+      }
       if (err instanceof BridgeHttpError && err.status === 409) {
         this.log('WARN', 'claim_conflict', {
           projectId: project.id,
@@ -6206,6 +2874,18 @@ export class AgentWatchDaemon {
         error: msg.slice(0, 300),
       })
     } finally {
+      if (claimedLease) {
+        await this.releaseIdleLeaseIfUnused(project.id, turnSandboxDir, {
+          ignoreCurrentFrontdesk: true,
+          clearAffinity: false,
+        })
+      }
+      if (pendingHandoffSummary && typeof this.client.updateHandoffSummary === 'function') {
+        const summaryToPost = pendingHandoffSummary
+        this.enqueueHandoffSummaryUpdate(async () => {
+          await this.client.updateHandoffSummary(project.id, summaryToPost)
+        })
+      }
       if (this.activeTurnBudgets.get(project.id) === turnBudget) {
         this.activeTurnBudgets.delete(project.id)
       }
@@ -7020,6 +3700,11 @@ export class AgentWatchDaemon {
             }
           }
         }
+
+        // Release idle hard lease silently (preserving soft affinity) once all local work on this project finishes
+        await this.releaseIdleLeaseIfUnused(project.id, sandboxDir, {
+          clearAffinity: this.stopping,
+        })
       })
     this.workerRunPromises.set(jobKey, runPromise)
     return runPromise
@@ -7056,6 +3741,7 @@ export class AgentWatchDaemon {
     try {
       // 1. Ensure active project lease & heartbeat while background studio works
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
+      this.heldLeaseProjectIds.add(project.id)
       this.knownProjects.set(project.id, claimed.project)
 
       // Quota guard #5: post-claim check in worker — preserve dispatch for auto-unblock!
@@ -7735,6 +4421,28 @@ export class AgentWatchDaemon {
       }
     } catch (err) {
       const durationMs = Date.now() - startedAt
+      if (isAffinityGraceConflict(err)) {
+        const hasNewerLegacy = await hasLegacyPendingDispatchFile(sandboxDir)
+        if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewerLegacy) {
+          await rm(inflightPath, { force: true }).catch(() => {})
+        } else {
+          await rename(inflightPath, requeuePath).catch(() => {})
+        }
+        const retryAfterMs = computeAffinityRetryDelayMs(err)
+        this.workerRetryState.set(project.id, {
+          failures: 0,
+          nextRetryAt: Date.now() + retryAfterMs,
+        })
+        this.log('INFO', 'worker_affinity_grace_deferred', {
+          projectId: project.id,
+          lane: 'worker',
+          dispatchId,
+          preferredExecutorId: String(err.details?.preferredExecutorId ?? ''),
+          retryAfterMs,
+          durationMs,
+        })
+        return false
+      }
       const msg = redactSecrets(
         err instanceof Error ? err.message : String(err),
         this.secretsToRedact,
@@ -8160,6 +4868,7 @@ export class AgentWatchDaemon {
   private async waitForShutdownCleanup(): Promise<void> {
     this.storeHeartbeat?.stop()
     this.stopAllSseSubscriptions()
+    this.clearAllAffinityWakeups()
     await this.warmFrontdeskPool.closeAllAndWait()
     const running = [
       ...this.frontdeskRunPromises.values(),
@@ -8167,6 +4876,31 @@ export class AgentWatchDaemon {
     ]
     if (running.length > 0) {
       await Promise.allSettled(running)
+    }
+    if (this.pendingHandoffUpdates.size > 0) {
+      await Promise.allSettled([...this.pendingHandoffUpdates])
+    }
+    // Explicitly release any still-held project leases (clearing affinity silently) so peers take over in 0ms
+    const leaseIdsToRelease = [...this.heldLeaseProjectIds]
+    this.heldLeaseProjectIds.clear()
+    for (const pid of leaseIdsToRelease) {
+      this.heartbeats.stop(pid)
+      if (typeof this.client.releaseProject === 'function') {
+        await this.client
+          .releaseProject(pid, undefined, { clearAffinity: true, silent: true })
+          .catch(() => {})
+      }
+    }
+    if (typeof this.client.sendExecutorHeartbeat === 'function') {
+      await this.client
+        .sendExecutorHeartbeat({
+          executorId: this.executorId,
+          activeRuns: 0,
+          maxConcurrent:
+            this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
+          status: 'offline',
+        })
+        .catch(() => {})
     }
     if (this.ownsHeartbeats) {
       this.heartbeats.stopAll()

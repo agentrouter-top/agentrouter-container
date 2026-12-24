@@ -1,0 +1,580 @@
+import { randomUUID } from 'node:crypto'
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import type { ProjectEvent } from '@agentrouter-top/container-protocol'
+import type { AgentBridgeClient } from '../client.ts'
+import { resolveSafeSandboxPath, sanitizeSegment } from '../path-safety.ts'
+import { getProjectSandboxDir, type SandboxDirOptions } from '../sandbox.ts'
+import {
+  MAX_EVENT_PAGES,
+  STUDIO_DISPATCHES_DIR,
+  STUDIO_DISPATCHES_INFLIGHT_DIR,
+  STUDIO_DISPATCH_FILENAME,
+  STUDIO_DISPATCH_INFLIGHT_FILENAME,
+  STUDIO_NOTES_FILENAME,
+  STUDIO_STATUS_FILENAME,
+  STUDIO_WAVES_DIR,
+  VALID_DISPATCH_TASK_TYPES,
+  WATCH_STATE_FILENAME,
+  isWatchRunnerKind,
+  type ProjectWatchState,
+  type StudioDispatchRequest,
+  type StudioDispatchTaskType,
+  type StudioStatusFile,
+  type WatchRunnerKind,
+} from './types.ts'
+
+export async function readWatchState(
+  workDir: string,
+  projectId: string,
+  sandboxOptions?: SandboxDirOptions,
+): Promise<ProjectWatchState | null> {
+  const projectDir = getProjectSandboxDir(workDir, projectId, sandboxOptions)
+  const statePath = path.join(projectDir, WATCH_STATE_FILENAME)
+  try {
+    const raw = await readFile(statePath, 'utf8')
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (typeof parsed.lastHandledSeq !== 'number') return null
+    const runner: WatchRunnerKind =
+      typeof parsed.runner === 'string' && isWatchRunnerKind(parsed.runner)
+        ? parsed.runner
+        : 'agy'
+    const legacyConversationId =
+      typeof parsed.conversationId === 'string' && parsed.conversationId.length > 0
+        ? parsed.conversationId
+        : null
+    const hasDualFields =
+      'frontdeskConversationId' in parsed || 'workerConversationId' in parsed
+
+    const frontdeskConversationId = hasDualFields
+      ? typeof parsed.frontdeskConversationId === 'string' && parsed.frontdeskConversationId.length > 0
+        ? parsed.frontdeskConversationId
+        : null
+      : null
+
+    // Upgrading an older single-lane state file to dual-lane preserves the heavy conversation in workerConversationId
+    // while giving Frontdesk a fresh, fast lightweight conversation.
+    const workerConversationId = hasDualFields
+      ? typeof parsed.workerConversationId === 'string' && parsed.workerConversationId.length > 0
+        ? parsed.workerConversationId
+        : null
+      : legacyConversationId
+
+    const lastWorkerStatus =
+      parsed.lastWorkerStatus === 'idle' ||
+      parsed.lastWorkerStatus === 'running' ||
+      parsed.lastWorkerStatus === 'ok' ||
+      parsed.lastWorkerStatus === 'error'
+        ? parsed.lastWorkerStatus
+        : null
+
+    const rawCursors = parsed.transcriptCursors
+    const transcriptCursors: Record<string, number> = {}
+    if (rawCursors && typeof rawCursors === 'object' && !Array.isArray(rawCursors)) {
+      for (const [k, v] of Object.entries(rawCursors as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isInteger(v) && v >= -1) {
+          transcriptCursors[k] = v
+        }
+      }
+    }
+
+    const rawSpecialist = parsed.specialistConversations
+    const specialistConversations: Record<string, string> = {}
+    if (rawSpecialist && typeof rawSpecialist === 'object' && !Array.isArray(rawSpecialist)) {
+      for (const [k, v] of Object.entries(rawSpecialist as Record<string, unknown>)) {
+        if (typeof v === 'string' && v.trim().length > 0) {
+          specialistConversations[k] = v.trim()
+        }
+      }
+    }
+    if (workerConversationId && !specialistConversations.default) {
+      specialistConversations.default = workerConversationId
+    }
+
+    return {
+      version: 1,
+      projectId,
+      runner,
+      conversationId: legacyConversationId,
+      frontdeskConversationId,
+      workerConversationId,
+      specialistConversations,
+      lastHandledSeq: parsed.lastHandledSeq,
+      initialized: typeof parsed.initialized === 'boolean' ? parsed.initialized : true,
+      lastRunAt: typeof parsed.lastRunAt === 'string' ? parsed.lastRunAt : null,
+      lastRunStatus:
+        parsed.lastRunStatus === 'ok' || parsed.lastRunStatus === 'error'
+          ? parsed.lastRunStatus
+          : null,
+      lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
+      turnCount: typeof parsed.turnCount === 'number' ? parsed.turnCount : 0,
+      workerTurnCount: typeof parsed.workerTurnCount === 'number' ? parsed.workerTurnCount : 0,
+      lastWorkerRunAt: typeof parsed.lastWorkerRunAt === 'string' ? parsed.lastWorkerRunAt : null,
+      lastWorkerStatus,
+      lastWorkerError: typeof parsed.lastWorkerError === 'string' ? parsed.lastWorkerError : null,
+      transcriptCursors,
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function renameWithRetry(tmpPath: string, targetPath: string): Promise<void> {
+  const delays = [2, 5, 10, 20, 40, 80]
+  for (let i = 0; ; i += 1) {
+    try {
+      await rename(tmpPath, targetPath)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && i < delays.length) {
+        await sleep(delays[i]!)
+        continue
+      }
+      await rm(tmpPath, { force: true }).catch(() => {})
+      throw err
+    }
+  }
+}
+
+export async function writeWatchStateAtomic(
+  workDir: string,
+  state: ProjectWatchState,
+  sandboxOptions?: SandboxDirOptions,
+): Promise<void> {
+  const projectDir = getProjectSandboxDir(workDir, state.projectId, sandboxOptions)
+  await mkdir(projectDir, { recursive: true })
+  const statePath = path.join(projectDir, WATCH_STATE_FILENAME)
+  const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+  await writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+  await renameWithRetry(tmpPath, statePath)
+}
+
+export function makeDefaultStudioStatus(): StudioStatusFile {
+  return {
+    state: 'idle',
+    currentTaskType: null,
+    currentTaskSummary: null,
+    startedAt: null,
+    lastCompletedSummary: null,
+    lastCompletedAt: null,
+    lastStatus: null,
+    lastError: null,
+    workerTurnCount: 0,
+    queuedDispatch: false,
+    updatedAt: new Date(0).toISOString(),
+  }
+}
+
+export async function readStudioStatus(sandboxDir: string): Promise<StudioStatusFile> {
+  const statusPath = path.join(sandboxDir, STUDIO_STATUS_FILENAME)
+  try {
+    const raw = await readFile(statusPath, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<StudioStatusFile>
+    const base = makeDefaultStudioStatus()
+    return {
+      state: parsed.state === 'running' ? 'running' : 'idle',
+      currentTaskType:
+        typeof parsed.currentTaskType === 'string' &&
+        VALID_DISPATCH_TASK_TYPES.has(parsed.currentTaskType as StudioDispatchTaskType)
+          ? (parsed.currentTaskType as StudioDispatchTaskType)
+          : null,
+      currentTaskSummary: typeof parsed.currentTaskSummary === 'string' ? parsed.currentTaskSummary : null,
+      startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : null,
+      lastCompletedSummary:
+        typeof parsed.lastCompletedSummary === 'string' ? parsed.lastCompletedSummary : null,
+      lastCompletedAt: typeof parsed.lastCompletedAt === 'string' ? parsed.lastCompletedAt : null,
+      lastStatus: parsed.lastStatus === 'ok' || parsed.lastStatus === 'error' ? parsed.lastStatus : null,
+      lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
+      workerTurnCount: typeof parsed.workerTurnCount === 'number' ? parsed.workerTurnCount : base.workerTurnCount,
+      queuedDispatch: Boolean(parsed.queuedDispatch),
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : base.updatedAt,
+    }
+  } catch {
+    return makeDefaultStudioStatus()
+  }
+}
+
+const studioStatusMutexes = new Map<string, Promise<void>>()
+
+export async function withStudioStatusLock<T>(sandboxDir: string, fn: () => Promise<T>): Promise<T> {
+  const prev = studioStatusMutexes.get(sandboxDir) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const chained = prev.then(() => gate)
+  studioStatusMutexes.set(sandboxDir, chained)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (studioStatusMutexes.get(sandboxDir) === chained) {
+      studioStatusMutexes.delete(sandboxDir)
+    }
+  }
+}
+
+export async function writeStudioStatusAtomic(
+  sandboxDir: string,
+  status: StudioStatusFile,
+): Promise<void> {
+  await withStudioStatusLock(sandboxDir, async () => {
+    await mkdir(sandboxDir, { recursive: true })
+    const statusPath = path.join(sandboxDir, STUDIO_STATUS_FILENAME)
+    const tmpPath = `${statusPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+    await writeFile(tmpPath, `${JSON.stringify(status, null, 2)}\n`, 'utf8')
+    await renameWithRetry(tmpPath, statusPath)
+  })
+}
+
+export async function readStudioNotes(sandboxDir: string): Promise<string> {
+  const notesPath = path.join(sandboxDir, STUDIO_NOTES_FILENAME)
+  try {
+    return await readFile(notesPath, 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+export function parseStudioDispatchContent(raw: string): StudioDispatchRequest | null {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const rawType = typeof parsed.taskType === 'string' ? parsed.taskType.trim() : 'custom'
+    const taskType: StudioDispatchTaskType = VALID_DISPATCH_TASK_TYPES.has(
+      rawType as StudioDispatchTaskType,
+    )
+      ? (rawType as StudioDispatchTaskType)
+      : 'custom'
+    const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : ''
+    if (!summary) return null
+    const requestedAt =
+      typeof parsed.requestedAt === 'string' && parsed.requestedAt.trim()
+        ? parsed.requestedAt.trim()
+        : new Date().toISOString()
+    const triggerEventSeqs = Array.isArray(parsed.triggerEventSeqs)
+      ? parsed.triggerEventSeqs.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+      : undefined
+    const source =
+      parsed.source === 'safety_net' ||
+      parsed.source === 'frontdesk' ||
+      parsed.source === 'coordinator'
+        ? parsed.source
+        : 'frontdesk'
+    const dispatchId =
+      typeof parsed.dispatchId === 'string' && parsed.dispatchId.trim()
+        ? parsed.dispatchId.trim()
+        : undefined
+    const waveId =
+      typeof parsed.waveId === 'string' && parsed.waveId.trim() ? parsed.waveId.trim() : undefined
+    const specialistRole =
+      typeof parsed.specialistRole === 'string' && parsed.specialistRole.trim()
+        ? parsed.specialistRole.trim()
+        : undefined
+    const workItemId =
+      typeof parsed.workItemId === 'string' && parsed.workItemId.trim()
+        ? parsed.workItemId.trim()
+        : undefined
+    const targetScope =
+      typeof parsed.targetScope === 'string' && parsed.targetScope.trim()
+        ? parsed.targetScope.trim()
+        : undefined
+    const annotationIds = Array.isArray(parsed.annotationIds)
+      ? parsed.annotationIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : undefined
+    const wavePhase =
+      parsed.wavePhase === 'writers' ||
+      parsed.wavePhase === 'qa' ||
+      parsed.wavePhase === 'rewrite' ||
+      parsed.wavePhase === 'assemble'
+        ? parsed.wavePhase
+        : undefined
+    const challengeRound =
+      typeof parsed.challengeRound === 'number' &&
+      Number.isInteger(parsed.challengeRound) &&
+      parsed.challengeRound > 0
+        ? parsed.challengeRound
+        : undefined
+    return {
+      ...(dispatchId ? { dispatchId } : {}),
+      ...(waveId ? { waveId } : {}),
+      taskType,
+      ...(specialistRole ? { specialistRole } : {}),
+      ...(workItemId ? { workItemId } : {}),
+      ...(targetScope ? { targetScope } : {}),
+      ...(annotationIds && annotationIds.length > 0 ? { annotationIds } : {}),
+      ...(wavePhase ? { wavePhase } : {}),
+      ...(challengeRound !== undefined ? { challengeRound } : {}),
+      summary,
+      requestedAt,
+      triggerEventSeqs,
+      source,
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function listPendingQueuedDispatchFilenames(sandboxDir: string): Promise<string[]> {
+  const dir = path.join(sandboxDir, STUDIO_DISPATCHES_DIR)
+  try {
+    const entries = await readdir(dir, { withFileTypes: true })
+    return entries
+      .filter((e) => e.isFile() && e.name.endsWith('.json') && !e.name.includes('.tmp.'))
+      .map((e) => e.name)
+      .sort()
+  } catch {
+    return []
+  }
+}
+
+export async function hasLegacyPendingDispatchFile(sandboxDir: string): Promise<boolean> {
+  const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
+  try {
+    const raw = await readFile(dispatchPath, 'utf8')
+    return raw.trim().length > 0
+  } catch {
+    return false
+  }
+}
+
+export async function hasPendingDispatchFile(sandboxDir: string): Promise<boolean> {
+  if (await hasLegacyPendingDispatchFile(sandboxDir)) return true
+  const queued = await listPendingQueuedDispatchFilenames(sandboxDir)
+  return queued.length > 0
+}
+
+export async function hasRemainingWaveDispatches(sandboxDir: string, waveId: string): Promise<boolean> {
+  const safeWaveId = sanitizeSegment(waveId)
+  const legacyPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
+  try {
+    const raw = await readFile(legacyPath, 'utf8')
+    const parsed = parseStudioDispatchContent(raw)
+    if (parsed?.waveId && sanitizeSegment(parsed.waveId) === safeWaveId) return true
+  } catch {
+    // no legacy dispatch
+  }
+  const files = await listPendingQueuedDispatchFilenames(sandboxDir)
+  for (const name of files) {
+    try {
+      const raw = await readFile(path.join(sandboxDir, STUDIO_DISPATCHES_DIR, name), 'utf8')
+      const parsed = parseStudioDispatchContent(raw)
+      if (parsed?.waveId && sanitizeSegment(parsed.waveId) === safeWaveId) return true
+    } catch {
+      // ignore transient read race
+    }
+  }
+  return false
+}
+
+export async function listWaveManifestIds(sandboxDir: string): Promise<string[]> {
+  const dir = path.join(sandboxDir, STUDIO_WAVES_DIR)
+  try {
+    const entries = await readdir(dir, { withFileTypes: true })
+    return entries
+      .filter((e) => e.isFile() && e.name.endsWith('.json') && !e.name.includes('.tmp.'))
+      .map((e) => e.name.replace(/\.json$/i, ''))
+      .sort()
+  } catch {
+    return []
+  }
+}
+
+export async function writeStudioDispatchAtomic(
+  sandboxDir: string,
+  dispatch: StudioDispatchRequest,
+): Promise<void> {
+  await mkdir(sandboxDir, { recursive: true })
+  const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
+  const tmpPath = `${dispatchPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+  await writeFile(tmpPath, `${JSON.stringify(dispatch, null, 2)}\n`, 'utf8')
+  await renameWithRetry(tmpPath, dispatchPath)
+}
+
+export async function writeQueuedSpecialistDispatchAtomic(
+  sandboxDir: string,
+  dispatch: StudioDispatchRequest,
+): Promise<string> {
+  const dispatchId = sanitizeSegment(
+    dispatch.dispatchId ?? `dsp_${Date.now()}_${randomUUID().slice(0, 8)}`,
+  )
+  const dispatchPath = resolveSafeSandboxPath(
+    sandboxDir,
+    STUDIO_DISPATCHES_DIR,
+    `${dispatchId}.json`,
+  )
+  await mkdir(path.dirname(dispatchPath), { recursive: true })
+  const payload: StudioDispatchRequest = { ...dispatch, dispatchId }
+  const tmpPath = `${dispatchPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+  await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+  await renameWithRetry(tmpPath, dispatchPath)
+  return dispatchId
+}
+
+export interface ClaimedStudioDispatch {
+  dispatch: StudioDispatchRequest
+  dispatchId: string
+  inflightPath: string
+  requeuePath: string
+}
+
+/**
+ * Atomically claim `<sandboxDir>/.ar-studio-dispatch.json` by renaming it to an inflight file,
+ * ensuring any new dispatch written while the worker runs never collides with the active job.
+ */
+export async function claimStudioDispatchAtomic(
+  sandboxDir: string,
+): Promise<ClaimedStudioDispatch | null> {
+  const dispatchPath = path.join(sandboxDir, STUDIO_DISPATCH_FILENAME)
+  const inflightPath = path.join(sandboxDir, STUDIO_DISPATCH_INFLIGHT_FILENAME)
+  try {
+    await rename(dispatchPath, inflightPath)
+  } catch {
+    return null
+  }
+
+  try {
+    const raw = await readFile(inflightPath, 'utf8')
+    const dispatch = parseStudioDispatchContent(raw)
+    if (!dispatch) {
+      await rm(inflightPath, { force: true }).catch(() => {})
+      return null
+    }
+    const dispatchId = sanitizeSegment(dispatch.dispatchId ?? 'default')
+    return {
+      dispatch: { ...dispatch, dispatchId },
+      dispatchId,
+      inflightPath,
+      requeuePath: dispatchPath,
+    }
+  } catch {
+    await rm(inflightPath, { force: true }).catch(() => {})
+    return null
+  }
+}
+
+export async function claimQueuedStudioDispatches(
+  sandboxDir: string,
+  options: {
+    maxToClaim: number
+    activeJobIds: ReadonlySet<string>
+    canClaim?: (
+      dispatch: StudioDispatchRequest,
+      alreadyClaimed: readonly ClaimedStudioDispatch[],
+    ) => boolean | Promise<boolean>
+  },
+): Promise<ClaimedStudioDispatch[]> {
+  const claimed: ClaimedStudioDispatch[] = []
+  if (options.maxToClaim <= 0) return claimed
+
+  // 1. Legacy single-dispatch file (uses dispatchId 'default' unless overridden)
+  if (!options.activeJobIds.has('default')) {
+    const legacy = await claimStudioDispatchAtomic(sandboxDir)
+    if (legacy) {
+      if (options.canClaim && !(await options.canClaim(legacy.dispatch, claimed))) {
+        await rename(legacy.inflightPath, legacy.requeuePath).catch(() => {})
+      } else {
+        claimed.push(legacy)
+      }
+    }
+  }
+
+  if (claimed.length >= options.maxToClaim) {
+    return claimed
+  }
+
+  // 2. Parallel specialist queue under `.ar-studio-dispatches/*.json`
+  const filenames = await listPendingQueuedDispatchFilenames(sandboxDir)
+  if (filenames.length === 0) return claimed
+
+  const inflightDir = path.join(sandboxDir, STUDIO_DISPATCHES_INFLIGHT_DIR)
+  await mkdir(inflightDir, { recursive: true })
+
+  for (const name of filenames) {
+    if (claimed.length >= options.maxToClaim) break
+    const srcPath = path.join(sandboxDir, STUDIO_DISPATCHES_DIR, name)
+    const inflightPath = path.join(inflightDir, name)
+    try {
+      await rename(srcPath, inflightPath)
+    } catch {
+      continue
+    }
+
+    try {
+      const raw = await readFile(inflightPath, 'utf8')
+      const parsed = parseStudioDispatchContent(raw)
+      if (!parsed) {
+        await rm(inflightPath, { force: true }).catch(() => {})
+        continue
+      }
+      const stem = name.replace(/\.json$/i, '')
+      const dispatchId = sanitizeSegment(parsed.dispatchId ?? stem)
+      if (options.activeJobIds.has(dispatchId) || claimed.some(c => c.dispatchId === dispatchId)) {
+        // Already running with the same dispatchId; return to queue cleanly
+        await rename(inflightPath, srcPath).catch(() => {})
+        continue
+      }
+      const dispatchWithId = { ...parsed, dispatchId }
+      if (options.canClaim && !(await options.canClaim(dispatchWithId, claimed))) {
+        await rename(inflightPath, srcPath).catch(() => {})
+        continue
+      }
+      claimed.push({
+        dispatch: dispatchWithId,
+        dispatchId,
+        inflightPath,
+        requeuePath: srcPath,
+      })
+    } catch {
+      await rm(inflightPath, { force: true }).catch(() => {})
+    }
+  }
+
+  return claimed
+}
+
+
+export function isLeaseExpired(leaseExpiresAt: string | null, nowMs: number): boolean {
+  if (!leaseExpiresAt) return true
+  const parsed = Date.parse(leaseExpiresAt)
+  if (!Number.isFinite(parsed)) return true
+  return parsed <= nowMs
+}
+
+export async function fetchAllEventsAfter(
+  client: AgentBridgeClient,
+  projectId: string,
+  afterSeq: number,
+): Promise<ProjectEvent[]> {
+  const collected: ProjectEvent[] = []
+  let cursor = afterSeq
+  for (let page = 0; page < MAX_EVENT_PAGES; page += 1) {
+    const res = await client.getEvents(projectId, { afterSeq: cursor, limit: 200 })
+    for (const evt of res.events) {
+      if (evt.seq > cursor) {
+        cursor = evt.seq
+        collected.push(evt)
+      }
+    }
+    if (!res.hasMore || res.events.length === 0) break
+  }
+  return collected
+}
+
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+

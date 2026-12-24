@@ -506,6 +506,23 @@ const SCHEMA_STATEMENTS: string[] = [
      ON project_traffic_daily (day_utc DESC, project_id)`,
   `CREATE INDEX IF NOT EXISTS idx_project_traffic_daily_subject_day
      ON project_traffic_daily (subject, day_utc DESC)`,
+
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS preferred_executor_id TEXT`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS last_executor_seen_at TIMESTAMPTZ`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS handoff_summary TEXT`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS handoff_summary_seq BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS session_epoch INTEGER NOT NULL DEFAULT 1`,
+
+  `CREATE TABLE IF NOT EXISTS bridge_executors (
+    executor_id TEXT PRIMARY KEY,
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    active_runs INTEGER NOT NULL DEFAULT 0 CHECK (active_runs >= 0),
+    max_concurrent INTEGER NOT NULL DEFAULT 3 CHECK (max_concurrent >= 0),
+    status TEXT NOT NULL DEFAULT 'online' CHECK (status IN ('online', 'draining', 'offline')),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_bridge_executors_last_seen
+     ON bridge_executors (last_seen_at DESC)`,
 ]
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {

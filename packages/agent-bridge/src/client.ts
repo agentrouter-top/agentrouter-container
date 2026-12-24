@@ -6,12 +6,14 @@ import {
   BridgeAgentProfileResponseSchema,
   BridgeCatalogResponseSchema,
   BridgeErrorResponseSchema,
+  BridgeExecutorHeartbeatResponseSchema,
   BridgeProjectSpacesResponseSchema,
   BridgeSpacePatchTextResponseSchema,
   BridgeSpaceReadTextResponseSchema,
   BridgeSpaceWriteTextResponseSchema,
   ClaimProjectResponseSchema,
   GetEventsResponseSchema,
+  HandoffContextResponseSchema,
   HeartbeatResponseSchema,
   ListAnnotationsResponseSchema,
   ListProjectsResponseSchema,
@@ -28,10 +30,14 @@ import {
   TrafficSummaryResponseSchema,
   UnlockUploadResponseSchema,
   UpdateAnnotationResponseSchema,
+  UpdateHandoffSummaryResponseSchema,
   UpdateStudioStatusResponseSchema,
   UploadSandboxFileResponseSchema,
   type BridgeAgentProfileResponse,
   type BridgeCatalogResponse,
+  type BridgeExecutorHeartbeatRequest,
+  type BridgeExecutorHeartbeatResponse,
+  type BridgeExecutorStatus,
   type BridgePromoteSpaceFileRequest,
   type BridgeProjectSpacesResponse,
   type BridgeSpacePatchTextRequest,
@@ -41,6 +47,7 @@ import {
   type BridgeSpaceWriteTextResponse,
   type ClaimProjectResponse,
   type GetEventsResponse,
+  type HandoffContextResponse,
   type HeartbeatResponse,
   type ListAnnotationsQuery,
   type ListAnnotationsResponse,
@@ -66,6 +73,8 @@ import {
   type UnlockUploadResponse,
   type UpdateAnnotationRequest,
   type UpdateAnnotationResponse,
+  type UpdateHandoffSummaryRequest,
+  type UpdateHandoffSummaryResponse,
   type UpdateStudioStatusRequest,
   type UpdateStudioStatusResponse,
   type UploadSandboxFileResponse,
@@ -85,10 +94,19 @@ export class BridgeHttpError extends Error {
   }
 }
 
+export interface ExecutorLoadSnapshot {
+  executorId?: string
+  activeRuns: number
+  maxConcurrent: number
+  status?: BridgeExecutorStatus
+}
+
 export interface AgentBridgeClientOptions {
   baseUrl: string
   token: string
   agentId: string
+  executorId?: string
+  getExecutorLoad?: () => ExecutorLoadSnapshot
   fetchImpl?: typeof fetch
   requestTimeoutMs?: number
 }
@@ -128,6 +146,8 @@ export class AgentBridgeClient {
   readonly baseUrl: string
   readonly token: string
   readonly agentId: string
+  private executorId?: string
+  private getExecutorLoad?: () => ExecutorLoadSnapshot
   private readonly fetchImpl: typeof fetch
   private readonly requestTimeoutMs: number
   private trafficBytesIn = 0
@@ -138,8 +158,22 @@ export class AgentBridgeClient {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '')
     this.token = options.token
     this.agentId = options.agentId
+    this.executorId = options.executorId?.trim() || undefined
+    this.getExecutorLoad = options.getExecutorLoad
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
+  }
+
+  setExecutorLoadProvider(provider: (() => ExecutorLoadSnapshot) | undefined, executorId?: string): void {
+    this.getExecutorLoad = provider
+    if (executorId !== undefined) {
+      this.executorId = executorId.trim() || undefined
+    }
+  }
+
+  getExecutorId(): string {
+    const snap = this.getExecutorLoad?.()
+    return snap?.executorId?.trim() || this.executorId || this.agentId
   }
 
   getTrafficStats(): BridgeClientTrafficStats {
@@ -181,10 +215,19 @@ export class AgentBridgeClient {
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
+    const load = this.getExecutorLoad?.()
+    const execId = load?.executorId?.trim() || this.executorId
     return {
       Authorization: `Bearer ${this.token}`,
       'X-Agent-Id': this.agentId,
       'X-ABP-Version': ABP_PROTOCOL_VERSION,
+      ...(execId ? { 'X-Executor-Id': execId } : {}),
+      ...(load
+        ? {
+            'X-Executor-Active-Runs': String(Math.max(0, Math.trunc(load.activeRuns))),
+            'X-Executor-Max-Concurrent': String(Math.max(1, Math.trunc(load.maxConcurrent))),
+          }
+        : {}),
       ...extra,
     }
   }
@@ -332,31 +375,122 @@ export class AgentBridgeClient {
     )
   }
 
-  async claimProject(projectId: string, leaseTtlSeconds = 300): Promise<ClaimProjectResponse> {
+  async claimProject(
+    projectId: string,
+    leaseTtlSeconds = 300,
+    extra?: { executorId?: string; activeRuns?: number; maxConcurrent?: number },
+  ): Promise<ClaimProjectResponse> {
+    const load = this.getExecutorLoad?.()
+    const executorId = extra?.executorId?.trim() || load?.executorId?.trim() || this.executorId
+    const activeRuns = extra?.activeRuns ?? load?.activeRuns
+    const maxConcurrent = extra?.maxConcurrent ?? load?.maxConcurrent
     return this.requestJson(
       'POST',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/claim`,
       ClaimProjectResponseSchema,
-      { agentId: this.agentId, leaseTtlSeconds },
+      {
+        agentId: this.agentId,
+        leaseTtlSeconds,
+        ...(executorId ? { executorId } : {}),
+        ...(activeRuns !== undefined ? { activeRuns } : {}),
+        ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+      },
     )
   }
 
-  async heartbeat(projectId: string, leaseTtlSeconds = 300): Promise<HeartbeatResponse> {
+  async heartbeat(
+    projectId: string,
+    leaseTtlSeconds = 300,
+    extra?: { executorId?: string; activeRuns?: number; maxConcurrent?: number },
+  ): Promise<HeartbeatResponse> {
+    const load = this.getExecutorLoad?.()
+    const executorId = extra?.executorId?.trim() || load?.executorId?.trim() || this.executorId
+    const activeRuns = extra?.activeRuns ?? load?.activeRuns
+    const maxConcurrent = extra?.maxConcurrent ?? load?.maxConcurrent
     return this.requestJson(
       'POST',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/heartbeat`,
       HeartbeatResponseSchema,
-      { agentId: this.agentId, leaseTtlSeconds },
+      {
+        agentId: this.agentId,
+        leaseTtlSeconds,
+        ...(executorId ? { executorId } : {}),
+        ...(activeRuns !== undefined ? { activeRuns } : {}),
+        ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+      },
     )
   }
 
-  async releaseProject(projectId: string, reason?: string): Promise<ReleaseProjectResponse> {
+  async releaseProject(
+    projectId: string,
+    reason?: string,
+    options?: { clearAffinity?: boolean; silent?: boolean; executorId?: string },
+  ): Promise<ReleaseProjectResponse> {
+    const load = this.getExecutorLoad?.()
+    const executorId = options?.executorId?.trim() || load?.executorId?.trim() || this.executorId
+    const body: Record<string, unknown> = { agentId: this.agentId }
+    if (executorId) body.executorId = executorId
+    if (reason !== undefined) body.reason = reason
+    if (options?.clearAffinity !== undefined) body.clearAffinity = options.clearAffinity
+    if (options?.silent !== undefined) body.silent = options.silent
     return this.requestJson(
       'POST',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/release`,
       ReleaseProjectResponseSchema,
-      reason !== undefined ? { agentId: this.agentId, reason } : { agentId: this.agentId },
+      body,
     )
+  }
+
+  async sendExecutorHeartbeat(
+    input: BridgeExecutorHeartbeatRequest,
+  ): Promise<BridgeExecutorHeartbeatResponse | null> {
+    try {
+      return await this.requestJson(
+        'POST',
+        '/api/bridge/v1/executors/heartbeat',
+        BridgeExecutorHeartbeatResponseSchema,
+        input,
+      )
+    } catch (err) {
+      if (err instanceof BridgeHttpError && err.status === 404) {
+        return null
+      }
+      throw err
+    }
+  }
+
+  async getHandoffContext(projectId: string): Promise<HandoffContextResponse | null> {
+    try {
+      return await this.requestJson(
+        'GET',
+        `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/handoff-context`,
+        HandoffContextResponseSchema,
+      )
+    } catch (err) {
+      if (err instanceof BridgeHttpError && err.status === 404) {
+        return null
+      }
+      throw err
+    }
+  }
+
+  async updateHandoffSummary(
+    projectId: string,
+    input: UpdateHandoffSummaryRequest,
+  ): Promise<UpdateHandoffSummaryResponse | null> {
+    try {
+      return await this.requestJson(
+        'POST',
+        `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/handoff-summary`,
+        UpdateHandoffSummaryResponseSchema,
+        input,
+      )
+    } catch (err) {
+      if (err instanceof BridgeHttpError && err.status === 404) {
+        return null
+      }
+      throw err
+    }
   }
 
   async getSandbox(projectId: string): Promise<SandboxManifestResponse> {

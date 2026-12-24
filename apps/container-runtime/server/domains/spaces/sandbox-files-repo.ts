@@ -1,0 +1,472 @@
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  SafeRelativePathSchema,
+  SaveDraftFileRequestSchema,
+  type ProjectEvent,
+  type ProjectUsageSummary,
+  type SandboxArea,
+  type SandboxFile,
+  type SandboxFileDescriptor,
+  type VaultItem,
+  type VaultProfile,
+  type Project,
+} from '@agentrouter-top/container-protocol'
+import { withTransaction } from '../../db.ts'
+import { HttpError } from '../../errors.ts'
+import { mapSandboxFile, mapVaultItem, mapVaultProfile } from '../shared/mappers.ts'
+import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
+
+export class SandboxFilesDomain {
+  private readonly ctx: StoreDomainContext
+
+  constructor(ctx: StoreDomainContext) {
+    this.ctx = ctx
+  }
+
+  async uploadFile(input: {
+    projectId: string
+    expectedSubject?: string | ProjectAccessContext
+    area: SandboxArea
+    relativePath: string
+    filename: string
+    mimeType: string
+    version?: string
+    uploadedBy: 'customer' | 'agent'
+    data: Uint8Array
+    expectedSha256?: string
+    allowLockedConsultUpload?: boolean
+  }): Promise<SandboxFile> {
+    let project: Project
+    let quotaUnblockedEvents: ProjectEvent[] = []
+    let quotaUpdatedSummary: ProjectUsageSummary | null = null
+
+    if (input.uploadedBy === 'customer') {
+      try {
+        const preCheck = await withTransaction(this.ctx.pool, async (client) => {
+          const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+            input.projectId,
+          ])
+          if (!projRes.rows[0]) {
+            throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
+          }
+          const proj = this.ctx.mapProjectRow(projRes.rows[0])
+          this.ctx.requireProjectAccess(proj, input.expectedSubject)
+          if (projRes.rows[0].purged_at) {
+            throw new HttpError(
+              409,
+              'project_purged',
+              `Project ${proj.id} has been purged and can no longer accept file uploads`,
+            )
+          }
+          if (proj.status === 'cancelled' || proj.status === 'completed') {
+            throw new HttpError(
+              409,
+              'project_closed',
+              `Project ${proj.id} is ${proj.status} and can no longer accept file uploads`,
+            )
+          }
+          if (
+            !input.allowLockedConsultUpload &&
+            proj.workflowMode === 'consult' &&
+            !proj.uploadUnlocked
+          ) {
+            const isZeroCost =
+              this.ctx.container.pricingPolicy?.outcomeFees?.initialDraftCredits === 0 &&
+              !this.ctx.container.pricingPolicy?.holdOnApprovalGate
+            throw new HttpError(
+              403,
+              'upload_locked',
+              isZeroCost
+                ? '当前处于需求沟通阶段，请先确认方案后再上传材料。'
+                : '当前处于咨询阶段，请先确认方案并完成付款后再上传材料。',
+            )
+          }
+          const quotaCheck = await this.ctx.assertProjectQuotaAllowsExecutionTx(
+            client,
+            projRes.rows[0],
+            proj.subject,
+          )
+          return {
+            project: proj,
+            unblockedEvents: quotaCheck.unblockedEvents,
+            updatedUsageSummary: quotaCheck.updatedUsageSummary,
+          }
+        })
+        project = preCheck.project
+        quotaUnblockedEvents = preCheck.unblockedEvents
+        quotaUpdatedSummary = preCheck.updatedUsageSummary
+      } catch (err) {
+        if (err instanceof HttpError && err.details?.syncBlocked) {
+          await this.ctx.markProjectBlockedInsufficientCredits(input.projectId)
+        } else if (err instanceof HttpError && err.details?.syncMemberBlocked) {
+          await this.ctx.markProjectBlockedMemberLimit(input.projectId)
+        }
+        throw err
+      }
+      for (const evt of quotaUnblockedEvents) {
+        this.ctx.notifyProject(project.id, evt)
+      }
+      if (quotaUpdatedSummary) {
+        this.ctx.notifyUsageStatus(project.id, quotaUpdatedSummary)
+      }
+    } else {
+      const projRes = await this.ctx.pool.query(`SELECT * FROM projects WHERE id = $1`, [input.projectId])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
+      }
+      project = this.ctx.mapProjectRow(projRes.rows[0])
+      this.ctx.requireProjectAccess(project, input.expectedSubject)
+    }
+    const fileId = `fil_${randomUUID().slice(0, 12)}`
+    const stored = await this.ctx.storage.writeProjectFile({
+      subject: project.subject,
+      projectId: project.id,
+      area: input.area,
+      fileId,
+      relativePath: input.relativePath,
+      data: input.data,
+      expectedSha256: input.expectedSha256,
+    })
+
+    const { rows } = await this.ctx.pool.query(
+      `INSERT INTO sandbox_files (
+         id, project_id, subject, area, path, filename, mime_type,
+         bytes, sha256, version, uploaded_by, storage_rel_path, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+       RETURNING *`,
+      [
+        fileId,
+        project.id,
+        project.subject,
+        input.area,
+        input.relativePath,
+        input.filename,
+        input.mimeType,
+        stored.bytes,
+        stored.sha256,
+        input.version ?? null,
+        input.uploadedBy,
+        stored.storageRelPath,
+      ],
+    )
+    return mapSandboxFile(rows[0]!)
+  }
+
+  async listProjectFiles(
+    projectId: string,
+    expectedSubject?: string | ProjectAccessContext,
+  ): Promise<SandboxFile[]> {
+    await this.ctx.getProjectOrThrow(projectId, expectedSubject)
+    const { rows } = await this.ctx.pool.query(
+      `SELECT * FROM sandbox_files WHERE project_id = $1 AND purged_at IS NULL ORDER BY created_at ASC`,
+      [projectId],
+    )
+    return rows.map(mapSandboxFile)
+  }
+
+  async getFileForDownload(
+    projectId: string,
+    fileId: string,
+    expectedSubject?: string | ProjectAccessContext,
+  ): Promise<{ meta: SandboxFile; bytes: Uint8Array }> {
+    await this.ctx.getProjectOrThrow(projectId, expectedSubject)
+    const { rows } = await this.ctx.pool.query(
+      `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL`,
+      [fileId, projectId],
+    )
+    if (!rows[0]) {
+      throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fileId}`)
+    }
+    const meta = mapSandboxFile(rows[0])
+    const bytes = await this.ctx.storage.readStoredFile(rows[0].storage_rel_path as string, meta.sha256)
+    return { meta, bytes }
+  }
+
+  async saveWorkingDraftFile(
+    projectId: string,
+    fileId: string,
+    expectedAccess: string | ProjectAccessContext,
+    rawBody: unknown,
+    maxFileBytes: number = this.ctx.container.bridgePolicy.maxFileBytes,
+  ): Promise<{ file: SandboxFile; forkedFromArea: SandboxArea | null }> {
+    const body = SaveDraftFileRequestSchema.parse(rawBody)
+    const data = Buffer.from(body.content, 'utf8')
+    if (data.byteLength > maxFileBytes) {
+      throw new HttpError(
+        413,
+        'payload_too_large',
+        `Content exceeds maximum allowed size (${maxFileBytes} bytes)`,
+      )
+    }
+
+    const writtenPaths: string[] = []
+    let result: {
+      file: SandboxFile
+      forkedFromArea: SandboxArea | null
+      oldStorageRelPath: string | null
+      newStorageRelPath: string
+      unblockedEvents: ProjectEvent[]
+      updatedUsageSummary: ProjectUsageSummary | null
+    }
+
+    try {
+      result = await withTransaction(this.ctx.pool, async (client) => {
+        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+          projectId,
+        ])
+        if (!projRes.rows[0]) {
+          throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+        }
+        const project = this.ctx.mapProjectRow(projRes.rows[0])
+        this.ctx.requireProjectAccess(project, expectedAccess)
+        const subject = project.subject
+        if (projRes.rows[0].purged_at) {
+          throw new HttpError(
+            409,
+            'project_purged',
+            `Project ${project.id} has been purged and can no longer accept file edits`,
+          )
+        }
+        if (project.status === 'cancelled' || project.status === 'completed') {
+          throw new HttpError(
+            409,
+            'project_closed',
+            `Project ${project.id} is ${project.status} and can no longer accept file edits`,
+          )
+        }
+
+        // Do NOT gate on uploadUnlocked when forking/editing starter templates or working drafts
+        const quotaCheck = await this.ctx.assertProjectQuotaAllowsExecutionTx(
+          client,
+          projRes.rows[0],
+          subject,
+        )
+
+        const fileRes = await client.query(
+          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL FOR UPDATE`,
+          [fileId, project.id],
+        )
+        const sourceRow = fileRes.rows[0]
+        if (!sourceRow) {
+          throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fileId}`)
+        }
+
+        const currentSha256 = String(sourceRow.sha256)
+        if (
+          body.expectedSha256 &&
+          body.expectedSha256.toLowerCase() !== currentSha256.toLowerCase()
+        ) {
+          throw new HttpError(
+            409,
+            'conflict',
+            'File has been modified concurrently (SHA-256 mismatch)',
+            { expectedSha256: body.expectedSha256, actualSha256: currentSha256 },
+          )
+        }
+
+        const sourceArea = String(sourceRow.area) as SandboxArea
+
+        if (sourceArea === 'deliverables' || sourceArea === 'inputs') {
+          if (!body.createWorkingCopy) {
+            throw new HttpError(
+              403,
+              'immutable_area',
+              `Files in "${sourceArea}" are immutable; createWorkingCopy=true is required to fork a working draft`,
+            )
+          }
+
+          const draftPath = SafeRelativePathSchema.parse(
+            `working-drafts/${String(sourceRow.filename)}`,
+          )
+          const draftVersion = `draft:${String(sourceRow.id)}`
+
+          const existingDraftRes = await client.query(
+            `SELECT * FROM sandbox_files
+             WHERE project_id = $1 AND area = 'working' AND path = $2 AND purged_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 1
+             FOR UPDATE`,
+            [project.id, draftPath],
+          )
+
+          if (existingDraftRes.rows[0]) {
+            const existingDraft = existingDraftRes.rows[0]
+            const draftId = String(existingDraft.id)
+            const oldStorageRelPath = String(existingDraft.storage_rel_path)
+            const stored = await this.ctx.storage.writeProjectFile({
+              subject: project.subject,
+              projectId: project.id,
+              area: 'working',
+              fileId: `${draftId}_${randomUUID().slice(0, 8)}`,
+              relativePath: draftPath,
+              data,
+            })
+            writtenPaths.push(stored.storageRelPath)
+
+            const updatedRes = await client.query(
+              `UPDATE sandbox_files
+               SET bytes = $3,
+                   sha256 = $4,
+                   storage_rel_path = $5,
+                   version = $6,
+                   updated_at = NOW()
+               WHERE id = $1 AND project_id = $2
+               RETURNING *`,
+              [
+                draftId,
+                project.id,
+                stored.bytes,
+                stored.sha256,
+                stored.storageRelPath,
+                draftVersion,
+              ],
+            )
+            return {
+              file: mapSandboxFile(updatedRes.rows[0]!),
+              forkedFromArea: sourceArea,
+              oldStorageRelPath,
+              newStorageRelPath: stored.storageRelPath,
+              unblockedEvents: quotaCheck.unblockedEvents,
+              updatedUsageSummary: quotaCheck.updatedUsageSummary,
+            }
+          }
+
+          const draftId = `fil_${randomUUID().slice(0, 12)}`
+          const stored = await this.ctx.storage.writeProjectFile({
+            subject: project.subject,
+            projectId: project.id,
+            area: 'working',
+            fileId: draftId,
+            relativePath: draftPath,
+            data,
+          })
+          writtenPaths.push(stored.storageRelPath)
+
+          const insertedRes = await client.query(
+            `INSERT INTO sandbox_files (
+               id, project_id, subject, area, path, filename, mime_type,
+               bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
+             ) VALUES (
+               $1, $2, $3, 'working', $4, $5, $6,
+               $7, $8, $9, 'customer', $10, NOW(), NOW()
+             )
+             RETURNING *`,
+            [
+              draftId,
+              project.id,
+              project.subject,
+              draftPath,
+              String(sourceRow.filename),
+              String(sourceRow.mime_type),
+              stored.bytes,
+              stored.sha256,
+              draftVersion,
+              stored.storageRelPath,
+            ],
+          )
+          return {
+            file: mapSandboxFile(insertedRes.rows[0]!),
+            forkedFromArea: sourceArea,
+            oldStorageRelPath: null,
+            newStorageRelPath: stored.storageRelPath,
+            unblockedEvents: quotaCheck.unblockedEvents,
+            updatedUsageSummary: quotaCheck.updatedUsageSummary,
+          }
+        }
+
+        // In-place atomic update for existing working-area files
+        const workingId = String(sourceRow.id)
+        const oldStorageRelPath = String(sourceRow.storage_rel_path)
+        const stored = await this.ctx.storage.writeProjectFile({
+          subject: project.subject,
+          projectId: project.id,
+          area: 'working',
+          fileId: `${workingId}_${randomUUID().slice(0, 8)}`,
+          relativePath: String(sourceRow.path),
+          data,
+        })
+        writtenPaths.push(stored.storageRelPath)
+
+        const updatedRes = await client.query(
+          `UPDATE sandbox_files
+           SET bytes = $3,
+               sha256 = $4,
+               storage_rel_path = $5,
+               updated_at = NOW()
+           WHERE id = $1 AND project_id = $2
+           RETURNING *`,
+          [workingId, project.id, stored.bytes, stored.sha256, stored.storageRelPath],
+        )
+
+        return {
+          file: mapSandboxFile(updatedRes.rows[0]!),
+          forkedFromArea: null,
+          oldStorageRelPath,
+          newStorageRelPath: stored.storageRelPath,
+          unblockedEvents: quotaCheck.unblockedEvents,
+          updatedUsageSummary: quotaCheck.updatedUsageSummary,
+        }
+      })
+    } catch (err) {
+      for (const relPath of writtenPaths) {
+        await this.ctx.storage.deleteStoredFile(relPath).catch(() => {})
+      }
+      if (err instanceof HttpError && err.details?.syncBlocked) {
+        await this.ctx.markProjectBlockedInsufficientCredits(projectId)
+      } else if (err instanceof HttpError && err.details?.syncMemberBlocked) {
+        await this.ctx.markProjectBlockedMemberLimit(projectId)
+      }
+      throw err
+    }
+
+    if (
+      result.oldStorageRelPath &&
+      result.oldStorageRelPath !== result.newStorageRelPath
+    ) {
+      await this.ctx.storage.deleteStoredFile(result.oldStorageRelPath).catch(() => {})
+    }
+    for (const evt of result.unblockedEvents) {
+      this.ctx.notifyProject(projectId, evt)
+    }
+    if (result.updatedUsageSummary) {
+      this.ctx.notifyUsageStatus(projectId, result.updatedUsageSummary)
+    }
+
+    return {
+      file: result.file,
+      forkedFromArea: result.forkedFromArea,
+    }
+  }
+
+
+  async getSandboxManifest(projectId: string): Promise<{
+    project: Project
+    files: SandboxFileDescriptor[]
+    vault: { profile: VaultProfile; items: VaultItem[] } | null
+  }> {
+    const project = await this.ctx.getProjectOrThrow(projectId)
+    const files = (await this.listProjectFiles(projectId)).map((meta) => ({
+      ...meta,
+      downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(project.id)}/sandbox/files/${encodeURIComponent(meta.id)}/content`,
+    }))
+
+    let vault: { profile: VaultProfile; items: VaultItem[] } | null = null
+    if (project.mountedVaultProfileId) {
+      const profRes = await this.ctx.pool.query(
+        `SELECT * FROM vault_profiles WHERE id = $1 AND subject = $2`,
+        [project.mountedVaultProfileId, project.subject],
+      )
+      if (profRes.rows[0]) {
+        const profile = mapVaultProfile(profRes.rows[0])
+        const itemsRes = await this.ctx.pool.query(
+          `SELECT * FROM vault_items WHERE profile_id = $1 ORDER BY created_at ASC`,
+          [profile.id],
+        )
+        vault = { profile, items: itemsRes.rows.map(mapVaultItem) }
+      }
+    }
+
+    return { project, files, vault }
+  }
+
+}

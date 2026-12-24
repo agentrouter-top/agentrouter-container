@@ -1,0 +1,658 @@
+import { randomUUID } from 'node:crypto'
+import type { PoolClient } from 'pg'
+import {
+  PostAgentEventInputSchema,
+  ProposeVaultRequestSchema,
+  PublishDeliverablesRequestSchema,
+  type CreditHold,
+  type CreditLedgerEntry,
+  type DeliverableFileRef,
+  type EventAttachment,
+  type EventLane,
+  type EventPayload,
+  type ProjectEvent,
+  type ProjectUsageSummary,
+} from '@agentrouter-top/container-protocol'
+import { withTransaction } from '../../db.ts'
+import { HttpError } from '../../errors.ts'
+import { enqueueTelemetryEvent } from '../../telemetry.ts'
+import { mapCreditHold, mapProjectEvent, mapSandboxFile } from '../shared/mappers.ts'
+import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
+
+export class EventsDomain {
+  private readonly ctx: StoreDomainContext
+
+  constructor(ctx: StoreDomainContext) {
+    this.ctx = ctx
+  }
+
+  async getEvents(
+    projectId: string,
+    options: {
+      afterSeq?: number
+      limit?: number
+      expectedSubject?: string | ProjectAccessContext
+    } = {},
+  ): Promise<{
+    projectId: string
+    events: ProjectEvent[]
+    lastSeq: number
+    hasMore: boolean
+  }> {
+    await this.ctx.getProjectOrThrow(projectId, options.expectedSubject)
+    const afterSeq = Math.max(0, Math.floor(options.afterSeq ?? 0))
+    const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 100)))
+
+    const { rows } = await this.ctx.pool.query(
+      `SELECT * FROM project_events
+       WHERE project_id = $1 AND seq > $2
+       ORDER BY seq ASC
+       LIMIT $3`,
+      [projectId, afterSeq, limit + 1],
+    )
+    const hasMore = rows.length > limit
+    const pageRows = hasMore ? rows.slice(0, limit) : rows
+    const events = pageRows.map(mapProjectEvent)
+    const lastSeq = events.length > 0 ? events[events.length - 1]!.seq : afterSeq
+
+    return { projectId, events, lastSeq, hasMore }
+  }
+
+  async appendEventTx(
+    client: PoolClient,
+    projectId: string,
+    actor: ProjectEvent['actor'],
+    payload: EventPayload,
+    idempotencyKey?: string,
+  ): Promise<{ event: ProjectEvent; deduplicated: boolean }> {
+    if (idempotencyKey) {
+      const existing = await client.query(
+        `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+        [projectId, idempotencyKey],
+      )
+      if (existing.rows[0]) {
+        return { event: mapProjectEvent(existing.rows[0]), deduplicated: true }
+      }
+    }
+
+    const eventId = `evt_${randomUUID().slice(0, 12)}`
+    const cardId = payload.kind === 'card' ? payload.cardId : null
+    const cardStatus = payload.kind === 'card' ? payload.status : null
+    const actorMeta: Record<string, string> = {}
+    if (actor.agentRole) actorMeta.agentRole = actor.agentRole
+    if (actor.agentLabel) actorMeta.agentLabel = actor.agentLabel
+    if (actor.waveId) actorMeta.waveId = actor.waveId
+    if (actor.dispatchId) actorMeta.dispatchId = actor.dispatchId
+
+    const { rows } = await client.query(
+      `INSERT INTO project_events (
+         id, project_id, actor_role, actor_id, actor_name, actor_meta,
+         payload, card_id, card_status, idempotency_key, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, NOW())
+       RETURNING *`,
+      [
+        eventId,
+        projectId,
+        actor.role,
+        actor.id,
+        actor.name ?? null,
+        JSON.stringify(actorMeta),
+        JSON.stringify(payload),
+        cardId,
+        cardStatus,
+        idempotencyKey ?? null,
+      ],
+    )
+    const event = mapProjectEvent(rows[0]!)
+
+    await client.query(
+      `UPDATE projects SET last_event_seq = $2, updated_at = NOW() WHERE id = $1`,
+      [projectId, event.seq],
+    )
+    return { event, deduplicated: false }
+  }
+
+  async postCustomerMessage(
+    projectId: string,
+    expectedAccess: string | ProjectAccessContext,
+    actorName: string | null,
+    input: {
+      body: string
+      format?: 'plain' | 'markdown'
+      lane?: EventLane
+      attachments?: EventAttachment[]
+      stagedAnnotationIds?: string[]
+      stagedFileIds?: string[]
+      idempotencyKey?: string
+    },
+  ): Promise<{ event: ProjectEvent; deduplicated: boolean }> {
+    const attachments = input.attachments ?? []
+    const stagedAnnotationIds = Array.from(
+      new Set((input.stagedAnnotationIds ?? []).map((id) => id.trim()).filter(Boolean)),
+    ).slice(0, 100)
+    const stagedFileIds = Array.from(
+      new Set((input.stagedFileIds ?? []).map((id) => id.trim()).filter(Boolean)),
+    ).slice(0, 100)
+    const trimmed = input.body.trim()
+    let fallbackBody = ''
+    if (!trimmed) {
+      if (stagedAnnotationIds.length > 0 || stagedFileIds.length > 0) {
+        const parts: string[] = []
+        if (stagedAnnotationIds.length > 0) parts.push(`${stagedAnnotationIds.length} 处文档标记`)
+        if (stagedFileIds.length > 0) parts.push(`${stagedFileIds.length} 份新资料`)
+        fallbackBody = `请一并处理已暂存的 ${parts.join('和')}。`
+      } else if (attachments.length > 0) {
+        fallbackBody = '[语音消息]'
+      }
+    }
+    const normalizedBody = trimmed || fallbackBody
+    if (!normalizedBody) {
+      throw new HttpError(400, 'empty_message', 'Message body cannot be empty')
+    }
+
+    let result: {
+      event: ProjectEvent
+      deduplicated: boolean
+      unblockedEvents: ProjectEvent[]
+      updatedUsageSummary: ProjectUsageSummary | null
+    }
+    try {
+      result = await withTransaction(this.ctx.pool, async (client) => {
+        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+          projectId,
+        ])
+        if (!projRes.rows[0]) {
+          throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+        }
+        const project = this.ctx.mapProjectRow(projRes.rows[0])
+        const actingSubject = this.ctx.requireProjectAccess(project, expectedAccess)
+        const subject = project.subject
+        if (input.idempotencyKey) {
+          const existing = await client.query(
+            `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+            [project.id, input.idempotencyKey],
+          )
+          if (existing.rows[0]) {
+            return {
+              event: mapProjectEvent(existing.rows[0]),
+              deduplicated: true,
+              unblockedEvents: [] as ProjectEvent[],
+              updatedUsageSummary: null as ProjectUsageSummary | null,
+            }
+          }
+        }
+        if (projRes.rows[0].purged_at) {
+          throw new HttpError(
+            409,
+            'project_purged',
+            `Project ${project.id} has been purged and can no longer accept messages`,
+          )
+        }
+        if (project.status === 'cancelled' || project.status === 'completed') {
+          throw new HttpError(
+            409,
+            'project_closed',
+            `Project ${project.id} is ${project.status} and can no longer accept messages`,
+          )
+        }
+
+        const quotaCheck = await this.ctx.assertProjectQuotaAllowsExecutionTx(
+          client,
+          projRes.rows[0],
+          subject,
+        )
+
+        if (attachments.length > 0) {
+          const fileIds = attachments.map((att) => att.fileId)
+          const fileCheck = await client.query(
+            `SELECT id FROM sandbox_files
+             WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
+            [project.id, fileIds],
+          )
+          const foundIds = new Set(fileCheck.rows.map((r) => String(r.id)))
+          const missingId = fileIds.find((id) => !foundIds.has(id))
+          if (missingId) {
+            throw new HttpError(404, 'file_not_found', `Attachment file not found: ${missingId}`)
+          }
+        }
+
+        const metaObj: Record<string, unknown> = {}
+        if (stagedAnnotationIds.length > 0) {
+          const annCheck = await client.query(
+            `SELECT id FROM project_annotations WHERE project_id = $1 AND id = ANY($2::text[])`,
+            [project.id, stagedAnnotationIds],
+          )
+          const validAnnIds = annCheck.rows.map((r) => String(r.id))
+          if (validAnnIds.length > 0) {
+            metaObj.stagedAnnotationIds = validAnnIds
+          }
+        }
+        if (stagedFileIds.length > 0) {
+          const sfCheck = await client.query(
+            `SELECT id, filename, area, path FROM sandbox_files
+             WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
+            [project.id, stagedFileIds],
+          )
+          const validFileIds = sfCheck.rows.map((r) => String(r.id))
+          if (validFileIds.length > 0) {
+            metaObj.stagedFileIds = validFileIds
+            metaObj.stagedFiles = sfCheck.rows.map((r) => ({
+              fileId: String(r.id),
+              filename: String(r.filename),
+              area: String(r.area),
+              path: String(r.path),
+            }))
+          }
+        }
+
+        const appended = await this.appendEventTx(
+          client,
+          project.id,
+          { role: 'customer', id: actingSubject, name: actorName ?? undefined },
+          {
+            kind: 'text',
+            body: normalizedBody,
+            format: input.format ?? 'plain',
+            attachments,
+            ...(input.lane ? { lane: input.lane } : {}),
+            ...(Object.keys(metaObj).length > 0 ? { meta: metaObj } : {}),
+          },
+          input.idempotencyKey,
+        )
+        return {
+          ...appended,
+          unblockedEvents: quotaCheck.unblockedEvents,
+          updatedUsageSummary: quotaCheck.updatedUsageSummary,
+        }
+      })
+    } catch (err) {
+      if (err instanceof HttpError && err.details?.syncBlocked) {
+        await this.ctx.markProjectBlockedInsufficientCredits(projectId)
+      } else if (err instanceof HttpError && err.details?.syncMemberBlocked) {
+        await this.ctx.markProjectBlockedMemberLimit(projectId)
+      }
+      throw err
+    }
+
+    for (const evt of result.unblockedEvents) {
+      this.ctx.notifyProject(projectId, evt)
+    }
+    if (result.updatedUsageSummary) {
+      this.ctx.notifyUsageStatus(projectId, result.updatedUsageSummary)
+    }
+    if (!result.deduplicated) {
+      this.ctx.notifyProject(projectId, result.event)
+    }
+    return { event: result.event, deduplicated: result.deduplicated }
+  }
+
+  async postAgentEvent(
+    projectId: string,
+    agentIdHeader: string | undefined,
+    rawBody: unknown,
+  ): Promise<{ event: ProjectEvent; deduplicated: boolean }> {
+    const body = PostAgentEventInputSchema.parse(rawBody)
+
+    const result = await withTransaction(this.ctx.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const project = this.ctx.mapProjectRow(projRes.rows[0])
+      const agentId = agentIdHeader ?? project.claimedBy ?? 'agent'
+
+      let payload: EventPayload
+      let nextStatus = project.status
+      let nextStageId = project.currentStageId
+      let shouldUpdateStageOrStatus = false
+
+      if (body.payload.kind === 'card') {
+        const cardId = body.payload.cardId ?? `crd_${randomUUID().slice(0, 12)}`
+        payload = {
+          kind: 'card',
+          cardId,
+          card: body.payload.card,
+          status: 'open',
+        }
+        if (
+          body.payload.card.type === 'clarification_form' ||
+          body.payload.card.type === 'approval_gate'
+        ) {
+          nextStatus = 'awaiting_customer'
+          shouldUpdateStageOrStatus = true
+        }
+      } else {
+        payload = body.payload
+        if (body.payload.kind === 'milestone') {
+          nextStageId = body.payload.stageId
+          if (nextStatus === 'claimed') nextStatus = 'in_progress'
+          shouldUpdateStageOrStatus = true
+        }
+      }
+
+      const actorName = body.actor?.name?.trim() || undefined
+      const actor: ProjectEvent['actor'] = {
+        role: 'agent',
+        id: agentId,
+        ...(actorName ? { name: actorName } : {}),
+        ...(body.actor?.agentRole ? { agentRole: body.actor.agentRole } : {}),
+        ...(body.actor?.agentLabel ? { agentLabel: body.actor.agentLabel } : {}),
+        ...(body.actor?.waveId ? { waveId: body.actor.waveId } : {}),
+        ...(body.actor?.dispatchId ? { dispatchId: body.actor.dispatchId } : {}),
+      }
+
+      const appended = await this.appendEventTx(
+        client,
+        project.id,
+        actor,
+        payload,
+        body.idempotencyKey,
+      )
+
+      if (!appended.deduplicated && shouldUpdateStageOrStatus) {
+        await client.query(
+          `UPDATE projects SET status = $2, current_stage_id = $3, updated_at = NOW() WHERE id = $1`,
+          [project.id, nextStatus, nextStageId],
+        )
+      }
+      if (!appended.deduplicated && (payload.kind === 'text' || payload.kind === 'card')) {
+        await this.ctx.refreshDeterministicHandoffSummaryTx(
+          client,
+          project.id,
+          appended.event.seq,
+          agentId,
+        )
+      }
+      return appended
+    })
+
+    if (!result.deduplicated) {
+      this.ctx.notifyProject(projectId, result.event)
+    }
+    return result
+  }
+
+  async publishDeliverables(
+    projectId: string,
+    agentIdHeader: string | undefined,
+    rawBody: unknown,
+  ): Promise<{
+    event: ProjectEvent
+    deliverables: DeliverableFileRef[]
+    settledHold: CreditHold | null
+    ledgerEntry: CreditLedgerEntry | null
+  }> {
+    const body = PublishDeliverablesRequestSchema.parse(rawBody)
+
+    const result = await withTransaction(this.ctx.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const project = this.ctx.mapProjectRow(projRes.rows[0])
+      const agentId = agentIdHeader ?? project.claimedBy ?? 'agent'
+
+      if (body.idempotencyKey) {
+        const dupRes = await client.query(
+          `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+          [project.id, body.idempotencyKey],
+        )
+        if (dupRes.rows[0]) {
+          const existingEvt = mapProjectEvent(dupRes.rows[0])
+          let existingHold: CreditHold | null = null
+          let existingDeliverables: DeliverableFileRef[] = []
+          if (
+            existingEvt.payload.kind === 'card' &&
+            existingEvt.payload.card.type === 'deliverable_bundle'
+          ) {
+            existingDeliverables = existingEvt.payload.card.files
+            if (existingEvt.payload.card.settleHoldId) {
+              const hRes = await client.query(`SELECT * FROM credit_holds WHERE id = $1`, [
+                existingEvt.payload.card.settleHoldId,
+              ])
+              if (hRes.rows[0]) existingHold = mapCreditHold(hRes.rows[0])
+            }
+          }
+          return {
+            event: existingEvt,
+            deliverables: existingDeliverables,
+            settledHold: existingHold,
+            ledgerEntry: null,
+            deduplicated: true,
+          }
+        }
+      }
+
+      const deliverables: DeliverableFileRef[] = []
+      for (const ref of body.files) {
+        const fileRes = await client.query(
+          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL`,
+          [ref.fileId, project.id],
+        )
+        if (!fileRes.rows[0]) {
+          throw new HttpError(404, 'file_not_found', `Deliverable file not found: ${ref.fileId}`)
+        }
+        const meta = mapSandboxFile(fileRes.rows[0])
+        deliverables.push({
+          fileId: meta.id,
+          filename: meta.filename,
+          path: meta.path,
+          mimeType: meta.mimeType,
+          bytes: meta.bytes,
+          sha256: meta.sha256,
+          role: ref.role,
+          description: ref.description,
+        })
+      }
+
+      const priorBundlesRes = await client.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM project_events
+         WHERE project_id = $1
+           AND payload->>'kind' = 'card'
+           AND payload->'card'->>'type' = 'deliverable_bundle'`,
+        [project.id],
+      )
+      const revisionNumber = body.revisionNumber ?? Number(priorBundlesRes.rows[0]?.cnt ?? 0)
+
+      const priorRevRes = await client.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM project_events
+         WHERE project_id = $1
+           AND payload->>'kind' = 'card_response'
+           AND payload->>'cardType' = 'deliverable_bundle'
+           AND payload->>'action' = 'request_changes'`,
+        [project.id],
+      )
+      const priorRevisionsUsed = Number(priorRevRes.rows[0]?.cnt ?? 0)
+      const outcomeFees = this.ctx.container.pricingPolicy?.outcomeFees
+      const includedFreeRevisions = outcomeFees?.includedFreeRevisions ?? 0
+      const includedRevisionsRemaining =
+        body.includedRevisionsRemaining ??
+        (outcomeFees ? Math.max(0, includedFreeRevisions - priorRevisionsUsed) : undefined)
+      const billingCtx = await this.ctx.resolveProjectBillingContextTx(client, projRes.rows[0], {
+        lockSubscription: false,
+      })
+      const activePassWaivesFee = Boolean(
+        billingCtx.subscription &&
+          billingCtx.subscription.monthlyTokensTotal > billingCtx.subscription.monthlyTokensUsed &&
+          (billingCtx.matchedPlan ? billingCtx.matchedPlan.waiveOutcomeFee : true),
+      )
+      const flatRevisionFeeWaived = Boolean(
+        this.ctx.getBillingMode() === 'payg' ||
+          activePassWaivesFee ||
+          project.usageSummary?.flatRevisionFeeWaived,
+      )
+      const nextRevisionFeeCredits = flatRevisionFeeWaived
+        ? 0
+        : (body.nextRevisionFeeCredits ??
+          (outcomeFees
+            ? priorRevisionsUsed >= includedFreeRevisions
+              ? outcomeFees.revisionRequestCredits
+              : 0
+            : undefined))
+
+      let settledHold: CreditHold | null = null
+      let ledgerEntry: CreditLedgerEntry | null = null
+      let nextActiveHoldId = project.activeHoldId
+
+      const holdIdToSettle =
+        body.settleHoldId ??
+        (this.ctx.container.pricingPolicy?.settleOnDeliverablePublish
+          ? project.activeHoldId ?? undefined
+          : undefined)
+
+      if (holdIdToSettle) {
+        const settled = await this.ctx.settleHoldTx(
+          client,
+          holdIdToSettle,
+          project.id,
+          `Settle hold on deliverable ${body.version} (${project.id})`,
+          body.idempotencyKey ? `settle:${body.idempotencyKey}` : `settle:${holdIdToSettle}`,
+        )
+        settledHold = settled.hold
+        ledgerEntry = settled.entry
+        if (nextActiveHoldId === holdIdToSettle) {
+          nextActiveHoldId = null
+        }
+      }
+
+      const cardId = `crd_${randomUUID().slice(0, 12)}`
+      const { event, deduplicated } = await this.appendEventTx(
+        client,
+        project.id,
+        { role: 'agent', id: agentId },
+        {
+          kind: 'card',
+          cardId,
+          status: 'open',
+          card: {
+            type: 'deliverable_bundle',
+            version: body.version,
+            title: body.title,
+            summary: body.summary,
+            files: deliverables,
+            matrix: body.matrix,
+            revisionNumber,
+            includedRevisionsRemaining,
+            nextRevisionFeeCredits,
+            settleHoldId: settledHold?.id,
+            settledCredits: settledHold?.amountCredits,
+            acceptLabel: 'Accept Deliverables',
+            requestChangesLabel: 'Request Changes',
+            ...(body.contributors !== undefined ? { contributors: body.contributors } : {}),
+          },
+        },
+        body.idempotencyKey,
+      )
+
+      if (!deduplicated) {
+        await client.query(
+          `UPDATE projects SET status = 'delivered', active_hold_id = $2, updated_at = NOW() WHERE id = $1`,
+          [project.id, nextActiveHoldId],
+        )
+
+        await enqueueTelemetryEvent(client, {
+          idempotencyKey: `deliverable:${event.id}`,
+          occurredAt: event.createdAt,
+          eventType: 'order.delivered',
+          externalOrderId: project.id,
+          customerRef: project.subject,
+          revenueFen: 0,
+          creditsDelta: 0,
+          status: 'delivered',
+          dimensions: {
+            ...this.ctx.telemetryBaseDimensions(),
+            version: body.version,
+            revisionNumber,
+            fileCount: deliverables.length,
+          },
+        })
+
+        if (settledHold && ledgerEntry) {
+          await enqueueTelemetryEvent(client, {
+            idempotencyKey: `ledger:${ledgerEntry.id}`,
+            occurredAt: ledgerEntry.createdAt,
+            eventType: 'outcome.settled',
+            externalOrderId: project.id,
+            customerRef: project.subject,
+            revenueFen: 0,
+            creditsDelta: ledgerEntry.amountCredits,
+            status: 'settled',
+            dimensions: {
+              ...this.ctx.telemetryBaseDimensions(),
+              holdId: settledHold.id,
+              source: 'publish_deliverables',
+            },
+          })
+        }
+      }
+
+      if (!deduplicated) {
+        await this.ctx.refreshDeterministicHandoffSummaryTx(client, project.id, event.seq, agentId)
+      }
+      return { event, deliverables, settledHold, ledgerEntry, deduplicated }
+    })
+
+    if (!result.deduplicated) {
+      this.ctx.notifyProject(projectId, result.event)
+    }
+    return {
+      event: result.event,
+      deliverables: result.deliverables,
+      settledHold: result.settledHold,
+      ledgerEntry: result.ledgerEntry,
+    }
+  }
+
+  async proposeVault(
+    projectId: string,
+    agentIdHeader: string | undefined,
+    rawBody: unknown,
+  ): Promise<{ event: ProjectEvent; deduplicated: boolean }> {
+    const body = ProposeVaultRequestSchema.parse(rawBody)
+
+    const result = await withTransaction(this.ctx.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const project = this.ctx.mapProjectRow(projRes.rows[0])
+      const agentId = agentIdHeader ?? project.claimedBy ?? 'agent'
+      const cardId = `crd_${randomUUID().slice(0, 12)}`
+
+      return this.appendEventTx(
+        client,
+        project.id,
+        { role: 'agent', id: agentId },
+        {
+          kind: 'card',
+          cardId,
+          status: 'open',
+          card: {
+            type: 'vault_proposal',
+            title: body.title,
+            summary: body.summary,
+            targetProfileId: body.targetProfileId ?? project.mountedVaultProfileId ?? undefined,
+            items: body.items,
+            approveAllLabel: 'Save Selected to Vault',
+            dismissLabel: 'Skip',
+          },
+        },
+        body.idempotencyKey,
+      )
+    })
+
+    if (!result.deduplicated) {
+      this.ctx.notifyProject(projectId, result.event)
+    }
+    return result
+  }
+
+}

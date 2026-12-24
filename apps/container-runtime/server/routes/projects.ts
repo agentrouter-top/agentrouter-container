@@ -1,0 +1,394 @@
+import { randomUUID } from 'node:crypto'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import path from 'node:path'
+import { SafeRelativePathSchema } from '@agentrouter-top/container-protocol'
+import { HttpError } from '../errors.ts'
+import {
+  MAX_VOICE_BYTES,
+  PostCustomerMessageBodySchema,
+  VOICE_MIME_EXT,
+  decodeHeaderValue,
+  decodePathParam,
+  headerStr,
+  openSseStream,
+  parseAnnotationQuery,
+  parseCursor,
+  readJsonBody,
+  readJsonBodyWithBytes,
+  readRawBody,
+  resolveClientIp,
+  sendJson,
+  serveByteStreamWithRange,
+  serveDocxExportResponse,
+  type CustomerRouteIdentity,
+  type RouteContext,
+} from './helpers.ts'
+
+export async function tryRouteCustomerProjects(
+  ctx: RouteContext,
+  customer: CustomerRouteIdentity,
+  method: string,
+  pathname: string,
+  url: URL,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<boolean> {
+  const { config, store, accessGate } = ctx
+  const { identity, subject, isGuest, isOperator, isExplicitOperator, access } = customer
+    if (method === 'GET' && pathname === '/api/container/v1/projects') {
+      sendJson(res, 200, { projects: await store.listProjectsForAccess(access) })
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/projects') {
+      const created = await store.createProject(access, await readJsonBody(req), identity.name)
+      sendJson(
+        res,
+        201,
+        created.starterFile
+          ? {
+              project: created.project,
+              starterFile: created.starterFile,
+              openingEvent: created.openingEvent,
+            }
+          : { project: created.project },
+      )
+      return true
+    }
+
+    const projectMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)(\/.*)?$/)
+    if (!projectMatch) {
+      return false
+    }
+    const projectId = decodePathParam(projectMatch[1]!)
+    const rest = projectMatch[2] ?? ''
+
+    if (method === 'GET' && rest === '') {
+      const project = await store.getProjectOrThrow(projectId, access)
+      const files = await store.listProjectFiles(projectId, access)
+      const eventsPage = await store.getEvents(projectId, {
+        afterSeq: 0,
+        limit: 200,
+        expectedSubject: access,
+      })
+      const { annotations } = await store.listAnnotations(projectId, {}, access)
+      sendJson(res, 200, { project, files, events: eventsPage.events, annotations })
+      return true
+    }
+
+    if (method === 'GET' && rest === '/annotations') {
+      const result = await store.listAnnotations(projectId, parseAnnotationQuery(url), access)
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'POST' && rest === '/annotations') {
+      const result = await store.createAnnotation(
+        projectId,
+        access,
+        identity.name,
+        await readJsonBody(req),
+      )
+      sendJson(res, 201, result)
+      return true
+    }
+
+    if (method === 'POST' && rest === '/annotations/batch') {
+      const existingProj = await store.getProjectOrThrow(projectId, access)
+      await accessGate.assertAiTurnAllowed({
+        projectId,
+        subject,
+        clientIp: resolveClientIp(req),
+        isGuest,
+        isOperator: isExplicitOperator,
+        studioStatus: existingProj.studioStatus,
+      })
+      const result = await store.createAnnotationBatch(
+        projectId,
+        access,
+        identity.name,
+        await readJsonBody(req),
+      )
+      accessGate.markTurnInFlight(projectId)
+      sendJson(res, 201, result)
+      return true
+    }
+
+    const customerAnnotationPatchMatch = rest.match(/^\/annotations\/([^/]+)$/)
+    if (method === 'PATCH' && customerAnnotationPatchMatch) {
+      const annotationId = decodePathParam(customerAnnotationPatchMatch[1]!)
+      const result = await store.updateAnnotationAsCustomer(
+        projectId,
+        annotationId,
+        access,
+        await readJsonBody(req),
+      )
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'GET' && rest === '/files') {
+      const files = await store.listProjectFiles(projectId, access)
+      sendJson(res, 200, { files })
+      return true
+    }
+
+    if (method === 'POST' && rest === '/files') {
+      const bytes = await readRawBody(req, config.maxUploadBytes)
+      const relPath = SafeRelativePathSchema.parse(
+        decodeHeaderValue(headerStr(req, 'x-sandbox-path') ?? '') || 'input.bin',
+      )
+      const filename =
+        decodeHeaderValue(headerStr(req, 'x-sandbox-filename') ?? '') ||
+        relPath.split('/').pop() ||
+        'input.bin'
+      const mimeType = headerStr(req, 'x-sandbox-mime-type') ?? 'application/octet-stream'
+      const expectedSha256 = headerStr(req, 'x-sandbox-sha256')
+
+      const file = await store.uploadFile({
+        projectId,
+        expectedSubject: access,
+        area: 'inputs',
+        relativePath: relPath,
+        filename,
+        mimeType,
+        uploadedBy: 'customer',
+        data: bytes,
+        expectedSha256,
+      })
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
+      sendJson(res, 201, { file })
+      return true
+    }
+
+    if (method === 'POST' && rest === '/voice') {
+      const rawMime =
+        headerStr(req, 'x-sandbox-mime-type') ?? headerStr(req, 'content-type') ?? ''
+      const baseMime = rawMime.split(';')[0]?.trim().toLowerCase() ?? ''
+      const ext = VOICE_MIME_EXT[baseMime]
+      if (!ext) {
+        throw new HttpError(
+          400,
+          'invalid_audio_type',
+          `Unsupported audio MIME type: ${baseMime || 'unknown'}`,
+        )
+      }
+      const bytes = await readRawBody(req, Math.min(config.maxUploadBytes, MAX_VOICE_BYTES))
+      if (bytes.byteLength === 0) {
+        throw new HttpError(400, 'empty_audio', 'Audio payload cannot be empty')
+      }
+      // Intentionally ignore X-Sandbox-Path so locked consult projects cannot write arbitrary paths
+      const relPath = `voice/${randomUUID()}${ext}`
+      const rawFilename = decodeHeaderValue(headerStr(req, 'x-sandbox-filename') ?? '').trim()
+      const safeFilename =
+        (rawFilename ? path.posix.basename(rawFilename.replace(/\\/g, '/')) : '') ||
+        `voice-${Date.now()}${ext}`
+      const expectedSha256 = headerStr(req, 'x-sandbox-sha256')
+
+      const file = await store.uploadFile({
+        projectId,
+        expectedSubject: access,
+        area: 'inputs',
+        relativePath: relPath,
+        filename: safeFilename,
+        mimeType: baseMime,
+        uploadedBy: 'customer',
+        data: bytes,
+        expectedSha256,
+        allowLockedConsultUpload: true,
+      })
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
+      sendJson(res, 201, { file })
+      return true
+    }
+
+    const filePromoteMatch = rest.match(/^\/files\/([^/]+)\/promote$/)
+    if (method === 'POST' && filePromoteMatch) {
+      const fileId = decodePathParam(filePromoteMatch[1]!)
+      const rawBody = await readJsonBody(req)
+      const result = await store.promoteProjectFileToSharedSpace(
+        access,
+        projectId,
+        fileId,
+        rawBody,
+        { uploadedBy: 'customer', targetScope: 'shared_customer', maxFileBytes: config.maxUploadBytes },
+      )
+      sendJson(res, result.deduplicated ? 200 : 201, result)
+      return true
+    }
+
+    const fileExportMatch = rest.match(/^\/files\/([^/]+)\/export$/)
+    if ((method === 'GET' || method === 'HEAD') && fileExportMatch) {
+      const fileId = decodePathParam(fileExportMatch[1]!)
+      const format = (url.searchParams.get('format') ?? 'docx').trim().toLowerCase()
+      if (format !== 'docx') {
+        throw new HttpError(400, 'invalid_export_format', `Unsupported export format: ${format}`)
+      }
+      // Uses getFileForDownload directly — allowed even when project quota is blocked
+      const { meta, bytes } = await store.getFileForDownload(projectId, fileId, access)
+      await serveDocxExportResponse(
+        res,
+        method,
+        {
+          filename: meta.filename,
+          mimeType: meta.mimeType,
+          sha256: meta.sha256,
+          version: meta.version,
+        },
+        bytes,
+        (outBytes) =>
+          outBytes > 0
+            ? store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes })
+            : Promise.resolve(),
+      )
+      return true
+    }
+
+    const fileDownloadMatch = rest.match(/^\/files\/([^/]+)\/download$/)
+    if ((method === 'GET' || method === 'HEAD') && fileDownloadMatch) {
+      const fileId = decodePathParam(fileDownloadMatch[1]!)
+      const { meta, bytes } = await store.getFileForDownload(projectId, fileId, access)
+      await serveByteStreamWithRange(
+        req,
+        res,
+        method,
+        url,
+        {
+          filename: meta.filename,
+          mimeType: meta.mimeType,
+          sha256: meta.sha256,
+        },
+        bytes,
+        (outBytes) =>
+          outBytes > 0
+            ? store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes })
+            : Promise.resolve(),
+      )
+      return true
+    }
+
+    const filePutMatch = rest.match(/^\/files\/([^/]+)$/)
+    if (method === 'PUT' && filePutMatch) {
+      const fileId = decodePathParam(filePutMatch[1]!)
+      const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req, jsonLimit)
+      const result = await store.saveWorkingDraftFile(
+        projectId,
+        fileId,
+        access,
+        rawBody,
+        config.maxUploadBytes,
+      )
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'GET' && rest === '/events') {
+      const afterSeq = parseCursor(url, req)
+      const limit = Number(url.searchParams.get('limit') ?? '100')
+      const page = await store.getEvents(projectId, {
+        afterSeq,
+        limit: Number.isFinite(limit) ? limit : 100,
+        expectedSubject: access,
+      })
+      sendJson(res, 200, page)
+      return true
+    }
+
+    if (method === 'POST' && rest === '/events') {
+      const parsed = PostCustomerMessageBodySchema.parse(await readJsonBody(req))
+      const existingProj = await store.getProjectOrThrow(projectId, access)
+      await accessGate.assertAiTurnAllowed({
+        projectId,
+        subject,
+        clientIp: resolveClientIp(req),
+        isGuest,
+        isOperator: isExplicitOperator,
+        studioStatus: existingProj.studioStatus,
+      })
+      let finalBody = parsed.body
+      let finalFormat = parsed.format
+      if (
+        parsed.quote &&
+        !finalBody.includes('【引用修订】') &&
+        !finalBody.includes('【引用共享空间】')
+      ) {
+        const cleanSnippet = parsed.quote.selectedText.replace(/\s+/g, ' ').trim()
+        const headerParts = [`文件：${parsed.quote.filename}`]
+        if (parsed.quote.sectionTitle) {
+          headerParts.push(`章节：${parsed.quote.sectionTitle}`)
+        }
+        const quoteTag =
+          parsed.quote.spaceScope === 'shared_customer' || parsed.quote.spaceScope === 'shared_studio'
+            ? '【引用共享空间】'
+            : '【引用修订】'
+        const quotePrefix = `> ${quoteTag}${headerParts.join('｜')}\n> 原文片段：“${cleanSnippet}”`
+        finalBody = finalBody.trim()
+          ? `${quotePrefix}\n\n用户修改意见：${finalBody.trim()}`
+          : quotePrefix
+        finalFormat = 'markdown'
+      }
+      const result = await store.postCustomerMessage(projectId, access, identity.name, {
+        body: finalBody,
+        format: finalFormat,
+        lane: parsed.lane,
+        attachments: parsed.attachments,
+        stagedAnnotationIds: parsed.stagedAnnotationIds,
+        stagedFileIds: parsed.stagedFileIds,
+        idempotencyKey: parsed.idempotencyKey,
+      })
+      if (!result.deduplicated) {
+        accessGate.markTurnInFlight(projectId)
+      }
+      sendJson(res, result.deduplicated ? 200 : 201, result)
+      return true
+    }
+
+    if (method === 'GET' && rest === '/events/stream') {
+      await store.getProjectOrThrow(projectId, access)
+      const afterSeq = parseCursor(url, req)
+      openSseStream(ctx, projectId, afterSeq, req, res)
+      return true
+    }
+
+    const cardRespondMatch = rest.match(/^\/cards\/([^/]+)\/respond$/)
+    if (method === 'POST' && cardRespondMatch) {
+      const cardId = decodePathParam(cardRespondMatch[1]!)
+      const rawCardBody = (await readJsonBody(req)) as Record<string, unknown>
+      const cardAction = typeof rawCardBody?.action === 'string' ? rawCardBody.action : ''
+      if (
+        cardAction === 'submit' ||
+        cardAction === 'approve' ||
+        cardAction === 'request_changes' ||
+        cardAction === 'request_revision'
+      ) {
+        const existingProj = await store.getProjectOrThrow(projectId, access)
+        await accessGate.assertAiTurnAllowed({
+          projectId,
+          subject,
+          clientIp: resolveClientIp(req),
+          isGuest,
+          isOperator,
+          studioStatus: existingProj.studioStatus,
+        })
+      }
+      const result = await store.respondToCard(projectId, cardId, access, rawCardBody)
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'GET' && rest === '/usage') {
+      const usage = await store.getProjectUsage(projectId, access)
+      sendJson(res, 200, usage)
+      return true
+    }
+
+    if (method === 'DELETE' && rest === '/purge') {
+      const result = await store.purgeProject(projectId, access)
+      sendJson(res, 200, result)
+      return true
+    }
+
+    return false
+}

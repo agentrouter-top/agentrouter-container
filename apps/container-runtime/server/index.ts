@@ -122,6 +122,8 @@ export async function startContainerRuntime(
       signalIntake: config.signalIntake,
       approvalCallback: config.approvalCallback,
       delegationLevelOverride: config.delegationLevelOverride,
+      executorAffinityGraceMs: config.executorAffinityGraceMs,
+      executorOnlineTtlMs: config.executorOnlineTtlMs,
     })
 
     const accessGate = new AiAccessGateService(pool, config.aiAccessGate, {

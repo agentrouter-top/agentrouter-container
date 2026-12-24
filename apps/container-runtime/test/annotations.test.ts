@@ -183,18 +183,25 @@ describe('Domain-Agnostic Annotations, Working-Draft Save, Agent Profile & SSE S
       }
     }
 
-    // Also verify annotation/draft methods in store.ts & http.ts have zero docx/pdf special cases
+    // Also verify annotation/draft modules and store facade have zero docx/pdf special cases
     const storeSrc = await readFile(path.join(serverDir, 'store.ts'), 'utf8')
-    const annSectionStart = storeSrc.indexOf('// ---- Project Annotations')
-    expect(annSectionStart).toBeGreaterThan(-1)
-    const annSection = storeSrc.slice(annSectionStart)
-    expect(annSection).not.toMatch(/docx|pdf/i)
+    expect(storeSrc).not.toMatch(/docx|pdf/i)
 
-    const draftSectionStart = storeSrc.indexOf('async saveWorkingDraftFile')
-    const draftSectionEnd = storeSrc.indexOf('async getSandboxManifest')
+    const annSrc = await readFile(
+      path.join(serverDir, 'domains', 'projects', 'annotations-repo.ts'),
+      'utf8',
+    )
+    expect(annSrc).not.toMatch(/docx|pdf/i)
+
+    const sandboxSrc = await readFile(
+      path.join(serverDir, 'domains', 'spaces', 'sandbox-files-repo.ts'),
+      'utf8',
+    )
+    const draftSectionStart = sandboxSrc.indexOf('async saveWorkingDraftFile')
+    const draftSectionEnd = sandboxSrc.indexOf('async getSandboxManifest')
     expect(draftSectionStart).toBeGreaterThan(-1)
     expect(draftSectionEnd).toBeGreaterThan(draftSectionStart)
-    const draftSection = storeSrc.slice(draftSectionStart, draftSectionEnd)
+    const draftSection = sandboxSrc.slice(draftSectionStart, draftSectionEnd)
     expect(draftSection).not.toMatch(/docx|pdf/i)
   })
 

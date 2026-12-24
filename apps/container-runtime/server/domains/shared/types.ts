@@ -1,0 +1,495 @@
+import { createHash } from 'node:crypto'
+import type { EventEmitter } from 'node:events'
+import path from 'node:path'
+import type { Pool, PoolClient } from 'pg'
+import type {
+  AnnotationPreset,
+  BillingAccountType,
+  BillingMemberRole,
+  BillingMemberStatus,
+  BillingMode,
+  BillingSubscription,
+  CardResponseAction,
+  ContainerDefinition,
+  CreditAccount,
+  CreditHold,
+  CreditLedgerEntry,
+  DelegationLevel,
+  EventPayload,
+  MonthlyPlanDefinition,
+  Project,
+  ProjectAnnotation,
+  ProjectEvent,
+  ProjectUsageSummary,
+  SandboxFile,
+  StarterTemplateSeed,
+  StudioStatusSummary,
+  UsageQuotaPolicy,
+  WorkspaceAccess,
+} from '@agentrouter-top/container-protocol'
+import { SafeRelativePathSchema } from '@agentrouter-top/container-protocol'
+import type {
+  AiAccessGateMode,
+  ApprovalCallbackConfig,
+  ExecutionMode,
+  SignalIntakeConfig,
+} from '../../config.ts'
+import { HttpError } from '../../errors.ts'
+import type { SandboxStorage } from '../../storage.ts'
+
+export interface CreditStatusResult {
+  account: CreditAccount
+  holds: CreditHold[]
+  ledger: CreditLedgerEntry[]
+}
+
+export interface ProjectAccessContext {
+  subject: string
+  isOperator: boolean
+  isGuest: boolean
+}
+
+export interface SignalIntakeResponse {
+  status: number
+  body: Record<string, unknown>
+}
+
+export interface BillingAccountRow {
+  id: string
+  type: BillingAccountType
+  name: string
+  ownerSubject: string
+  walletSubject: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ProjectBillingOverlay {
+  billingMode?: BillingMode
+  payerType?: BillingAccountType
+  payerAccountId?: string | null
+  payerName?: string | null
+  monthlyPassTokensTotal?: number | null
+  monthlyPassTokensUsed?: number
+  monthlyPassPlanLabel?: string | null
+  memberMonthlyTokenLimit?: number | null
+  memberMonthlyTokensUsed?: number
+  availableBalanceCredits?: number
+}
+
+export interface ResolvedProjectBillingContext {
+  account: BillingAccountRow
+  walletSubject: string
+  subscription: BillingSubscription | null
+  matchedPlan: MonthlyPlanDefinition | null
+  memberRole: BillingMemberRole
+  memberStatus: BillingMemberStatus
+  memberMonthlyTokenLimit: number | null
+  memberMonthlyTokensUsed: number
+  periodKey: string
+}
+
+export interface ExecutorPresenceInput {
+  executorId: string
+  activeRuns?: number
+  maxConcurrent?: number
+  status?: 'online' | 'draining' | 'offline'
+}
+
+export interface SoftAffinityCheckResult {
+  allowed: boolean
+  preferredExecutorId: string | null
+  retryAfterMs?: number
+  reason?: string
+}
+
+/**
+ * Typed hub shared across domain repositories composed by `ContainerStore`.
+ * Keeps every domain module focused, independently testable, and free of circular class inheritance.
+ */
+export interface StoreDomainContext {
+  readonly pool: Pool
+  readonly storage: SandboxStorage
+  readonly container: ContainerDefinition
+  readonly autoGrantStarterCredits: boolean
+  readonly aiAccessGateMode: AiAccessGateMode
+  readonly executionMode: ExecutionMode
+  readonly signalIntakeConfig: SignalIntakeConfig
+  readonly approvalCallbackConfig: ApprovalCallbackConfig
+  readonly delegationLevelOverride: DelegationLevel | null
+  readonly executorAffinityGraceMs: number
+  readonly executorOnlineTtlMs: number
+  readonly eventsBus: EventEmitter
+
+  emitBusinessMutation(): void
+  getWorkspaceAccess(): WorkspaceAccess
+  getEffectiveDelegationLevel(): DelegationLevel
+  requireProjectAccess(
+    project: { subject: string },
+    expectedAccess?: string | ProjectAccessContext,
+  ): string
+  assertOperatorWorkspaceCreateAccess(subjectOrAccess: string | ProjectAccessContext): string
+  telemetryBaseDimensions(): Record<string, unknown>
+
+  notifyProject(projectId: string, event: ProjectEvent): void
+  notifyStudioStatus(projectId: string, studioStatus: StudioStatusSummary): void
+  notifyUsageStatus(projectId: string, usageSummary: ProjectUsageSummary): void
+  notifyAnnotation(projectId: string, annotation: ProjectAnnotation): void
+
+  getAnnotationPresets(): AnnotationPreset[]
+  getUsageQuotaPolicy(): UsageQuotaPolicy | null
+  getBillingMode(): BillingMode
+  getMonthlyPlans(): MonthlyPlanDefinition[]
+  findMonthlyPlan(planId: string): MonthlyPlanDefinition | null
+  mapProjectRow(
+    row: Record<string, unknown>,
+    availableBalanceCredits?: number,
+    overlay?: ProjectBillingOverlay,
+  ): Project
+  enrichProjectRows(
+    rows: Record<string, unknown>[],
+    queryable?: Pool | PoolClient,
+    balanceOverrides?: Map<string, number>,
+  ): Promise<Project[]>
+
+  // Cross-domain transactional & service primitives
+  flushTrafficWrites(): Promise<void>
+  ensureCreditAccountTx(client: PoolClient, subject: string): Promise<CreditAccount>
+  applyCreditDepositTx(
+    client: PoolClient,
+    subject: string,
+    type: 'grant' | 'topup',
+    amountCredits: number,
+    reason: string,
+    idempotencyKey: string,
+    metadata?: Record<string, unknown>,
+  ): Promise<{ account: CreditAccount; entry: CreditLedgerEntry }>
+  chargeCreditsTx(
+    client: PoolClient,
+    input: {
+      subject: string
+      projectId?: string | null
+      amountCredits: number
+      reason: string
+      idempotencyKey: string
+      ledgerType?: 'charge' | 'subscription'
+      metadata?: Record<string, unknown>
+    },
+  ): Promise<{ account: CreditAccount; entry: CreditLedgerEntry; deduplicated: boolean }>
+  holdCreditsTx(
+    client: PoolClient,
+    input: {
+      subject: string
+      projectId: string
+      cardId?: string
+      amountCredits: number
+      reason: string
+      idempotencyKey: string
+    },
+  ): Promise<{ hold: CreditHold; entry: CreditLedgerEntry }>
+  settleHoldTx(
+    client: PoolClient,
+    holdId: string,
+    expectedProjectId: string,
+    reason: string,
+    idempotencyKey: string,
+  ): Promise<{ hold: CreditHold; entry: CreditLedgerEntry }>
+  releaseHoldTx(
+    client: PoolClient,
+    holdId: string,
+    reason: string,
+    idempotencyKey: string,
+  ): Promise<{ hold: CreditHold; entry: CreditLedgerEntry }>
+  getCreditStatusForWalletSubject(walletSubject: string): Promise<CreditStatusResult>
+
+  ensurePersonalBillingAccount(
+    subject: string,
+    displayName?: string | null,
+  ): Promise<BillingAccountRow>
+  ensurePersonalBillingAccountTx(
+    client: PoolClient,
+    subject: string,
+    displayName?: string | null,
+    options?: { grantStarter?: boolean },
+  ): Promise<BillingAccountRow>
+  getActiveSubscriptionTx(
+    client: Pool | PoolClient,
+    billingAccountId: string,
+    forUpdate?: boolean,
+  ): Promise<BillingSubscription | null>
+  resolveActiveBillingAccountTx(
+    client: PoolClient,
+    subject: string,
+    displayName?: string | null,
+    options?: { grantStarter?: boolean },
+  ): Promise<{
+    account: BillingAccountRow
+    memberRole: BillingMemberRole
+    memberStatus: BillingMemberStatus
+    memberMonthlyTokenLimit: number | null
+  }>
+  resolveProjectBillingContextTx(
+    client: PoolClient,
+    projRow: Record<string, unknown>,
+    options?: { lockSubscription?: boolean },
+  ): Promise<ResolvedProjectBillingContext>
+  buildBillingOverlayFromContext(
+    ctx: ResolvedProjectBillingContext,
+    overrides?: {
+      monthlyPassTokensUsed?: number
+      memberMonthlyTokensUsed?: number
+      availableBalanceCredits?: number
+    },
+  ): ProjectBillingOverlay
+
+  reconcileBlockedProjectsForSubject(
+    subject: string,
+  ): Promise<
+    Array<{
+      projectId: string
+      unblocked: boolean
+      chargedCredits: number
+      usageSummary: ProjectUsageSummary
+    }>
+  >
+  reconcileBlockedProjectsForBillingAccount(
+    billingAccountId: string,
+  ): Promise<
+    Array<{
+      projectId: string
+      unblocked: boolean
+      chargedCredits: number
+      usageSummary: ProjectUsageSummary
+    }>
+  >
+  reconcileBlockedProjectsForMember(
+    billingAccountId: string,
+    memberSubject: string,
+  ): Promise<Array<{ projectId: string; usageSummary: ProjectUsageSummary }>>
+  markProjectBlockedInsufficientCredits(projectId: string): Promise<void>
+  markProjectBlockedMemberLimit(projectId: string): Promise<void>
+  assertProjectQuotaAllowsExecutionTx(
+    client: PoolClient,
+    projRow: Record<string, unknown>,
+    subject: string,
+  ): Promise<{
+    flatRevisionFeeWaived: boolean
+    unblockedEvents: ProjectEvent[]
+    updatedUsageSummary: ProjectUsageSummary | null
+  }>
+
+  getProjectOrThrow(
+    projectId: string,
+    expectedSubject?: string | ProjectAccessContext,
+  ): Promise<Project>
+  listProjectFiles(
+    projectId: string,
+    expectedSubject?: string | ProjectAccessContext,
+  ): Promise<SandboxFile[]>
+  getFileForDownload(
+    projectId: string,
+    fileId: string,
+    expectedSubject?: string | ProjectAccessContext,
+  ): Promise<{ meta: SandboxFile; bytes: Uint8Array }>
+
+  appendEventTx(
+    client: PoolClient,
+    projectId: string,
+    actor: ProjectEvent['actor'],
+    payload: EventPayload,
+    idempotencyKey?: string,
+  ): Promise<{ event: ProjectEvent; deduplicated: boolean }>
+
+  recordExecutorPresenceTx(client: PoolClient, input: ExecutorPresenceInput): Promise<void>
+  evaluateSoftAffinityTx(
+    client: PoolClient,
+    project: Project,
+    claimingExecutorId: string,
+  ): Promise<SoftAffinityCheckResult>
+  refreshDeterministicHandoffSummaryTx(
+    client: PoolClient,
+    projectId: string,
+    latestSeq: number,
+    executorId?: string | null,
+  ): Promise<void>
+}
+
+export const AI_TRIGGERING_CARD_ACTIONS = new Set<CardResponseAction>([
+  'approve',
+  'submit',
+  'request_revision',
+  'request_changes',
+])
+
+export const DANGEROUS_SPACE_EXTENSIONS = new Set([
+  '.exe',
+  '.bat',
+  '.cmd',
+  '.com',
+  '.msi',
+  '.scr',
+  '.vbs',
+  '.vbe',
+  '.ps1',
+  '.psm1',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.sh',
+  '.bash',
+  '.jar',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.svg',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.php',
+  '.asp',
+  '.aspx',
+  '.jsp',
+])
+
+export const DANGEROUS_SPACE_MIMES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'application/javascript',
+  'text/javascript',
+  'application/x-msdownload',
+  'application/x-dosexec',
+  'application/x-sh',
+])
+
+export function currentBillingPeriodKey(now: Date = new Date()): string {
+  const y = now.getUTCFullYear()
+  const m = String(now.getUTCMonth() + 1).padStart(2, '0')
+  return `${y}-${m}`
+}
+
+export function personalBillingAccountIdFor(subject: string): string {
+  return `bac_p_${createHash('sha256').update(subject).digest('hex').slice(0, 16)}`
+}
+
+export function matchesSubjectPattern(subject: string, pattern: string): boolean {
+  if (pattern === '*') return true
+  if (pattern.endsWith('*')) {
+    return subject.startsWith(pattern.slice(0, -1))
+  }
+  return subject === pattern
+}
+
+export function inferSpaceMimeType(filename: string, rawMime?: string): string {
+  const baseMime = (rawMime ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
+  if (baseMime && baseMime !== 'application/octet-stream') {
+    return rawMime!.trim()
+  }
+  switch (path.extname(filename).toLowerCase()) {
+    case '.md':
+    case '.markdown':
+      return 'text/markdown; charset=utf-8'
+    case '.txt':
+      return 'text/plain; charset=utf-8'
+    case '.pdf':
+      return 'application/pdf'
+    case '.docx':
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    case '.doc':
+      return 'application/msword'
+    case '.xlsx':
+      return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    case '.xls':
+      return 'application/vnd.ms-excel'
+    case '.pptx':
+      return 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+    case '.ppt':
+      return 'application/vnd.ms-powerpoint'
+    case '.csv':
+      return 'text/csv; charset=utf-8'
+    case '.json':
+      return 'application/json; charset=utf-8'
+    case '.zip':
+      return 'application/zip'
+    case '.png':
+      return 'image/png'
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg'
+    case '.webp':
+      return 'image/webp'
+    default:
+      return baseMime || 'application/octet-stream'
+  }
+}
+
+export function sanitizeStarterTemplateSeed(tpl: StarterTemplateSeed): {
+  safeVersion: string
+  safeFilename: string
+  relativePath: string
+} {
+  const rawVersion = (tpl.versionLabel || 'v0.1').trim()
+  if (
+    !rawVersion ||
+    rawVersion === '.' ||
+    rawVersion === '..' ||
+    !/^[a-zA-Z0-9._-]{1,32}$/.test(rawVersion) ||
+    rawVersion.includes('..')
+  ) {
+    throw new HttpError(
+      400,
+      'invalid_version_label',
+      'Starter template versionLabel contains unsafe characters',
+    )
+  }
+
+  const rawFilename = tpl.filename.trim()
+  if (
+    !rawFilename ||
+    rawFilename === '.' ||
+    rawFilename === '..' ||
+    rawFilename.includes('/') ||
+    rawFilename.includes('\\') ||
+    rawFilename.includes('\0') ||
+    rawFilename.includes('..')
+  ) {
+    throw new HttpError(
+      400,
+      'invalid_filename',
+      'Starter template filename contains unsafe characters',
+    )
+  }
+
+  const ext = path.extname(rawFilename).toLowerCase()
+  if (ext && ext !== '.md' && ext !== '.markdown' && ext !== '.txt') {
+    throw new HttpError(
+      400,
+      'invalid_template_extension',
+      `Starter template filename must be Markdown or plain text, got "${ext}"`,
+    )
+  }
+  const safeFilename = ext ? rawFilename : `${rawFilename}.md`
+  const relativePath = SafeRelativePathSchema.parse(`${rawVersion}/${safeFilename}`)
+  return { safeVersion: rawVersion, safeFilename, relativePath }
+}
+
+export function buildAllowedSpaceExtensionSet(configured?: string[]): Set<string> | null {
+  if (!configured || configured.length === 0) return null
+  const set = new Set<string>()
+  for (const raw of configured) {
+    const ext = raw.trim().toLowerCase()
+    if (!ext) continue
+    const normalized = ext.startsWith('.') ? ext : `.${ext}`
+    set.add(normalized)
+  }
+  if (set.has('.jpg')) set.add('.jpeg')
+  if (set.has('.jpeg')) set.add('.jpg')
+  if (set.has('.md')) set.add('.markdown')
+  if (set.has('.xlsx')) {
+    set.add('.xls')
+    set.add('.csv')
+  }
+  if (set.has('.pptx')) set.add('.ppt')
+  if (set.has('.png') || set.has('.jpg')) set.add('.webp')
+  return set
+}
