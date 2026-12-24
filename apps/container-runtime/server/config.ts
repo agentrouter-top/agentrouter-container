@@ -24,6 +24,7 @@ import {
 } from '@agentrouter-top/container-protocol'
 import * as builtInRecipes from '@agentrouter-top/container-protocol/recipes'
 import { loadEpayConfig, type EpayConfig } from './payment.ts'
+import { FINANCE_AGENT_INSTRUCTIONS_MD } from './recipes/finance-copilot.ts'
 
 export const DEFAULT_GENERIC_CONTAINER: ContainerDefinition = ContainerDefinitionSchema.parse({
   id: 'generic-workspace-v1',
@@ -438,10 +439,15 @@ function loadAgentProfile(
       : null
   const maxConcurrentSpecialists = maxSpecEnv ?? maxSpecJson
 
+  const defaultRecipeInstructions =
+    container.id === 'finance-copilot-v1' ? FINANCE_AGENT_INSTRUCTIONS_MD : null
+
   const instructionsMarkdown =
     instructionsFromFile ??
     (env.AGENT_INSTRUCTIONS_MARKDOWN?.trim() ||
-      (typeof fromJson.instructionsMarkdown === 'string' ? fromJson.instructionsMarkdown : null))
+      (typeof fromJson.instructionsMarkdown === 'string' && fromJson.instructionsMarkdown.trim()
+        ? fromJson.instructionsMarkdown
+        : defaultRecipeInstructions))
 
   const coordinatorLabel =
     fromJson.coordinatorLabel === null

@@ -43,6 +43,8 @@ const PREVIEWABLE_EXTS = new Set([
   '.webp',
   '.gif',
   '.csv',
+  '.xlsx',
+  '.xls',
   '.json',
 ])
 
@@ -714,6 +716,10 @@ export function createWorkspaceCanvasController({
   onFocusTimelineEvent,
   onOpenSpaceDrawer,
   onRespondCard,
+  onUploadProjectFiles,
+  onQuotaBlocked,
+  onSubmitStaged,
+  onClearStaged,
 } = {}) {
   let definition = null
   let project = null
@@ -785,6 +791,13 @@ export function createWorkspaceCanvasController({
   let isDiffModeActive = false
   let canvasActivities = []
   let openToken = 0
+  let hasCustomChatPct = false
+  try {
+    const savedRaw = localStorage.getItem(WIDTH_STORAGE_KEY)
+    hasCustomChatPct = Boolean(savedRaw && Number.isFinite(Number(savedRaw)))
+  } catch {
+    hasCustomChatPct = false
+  }
   let chatWidthPct = loadSavedChatPct()
 
   // Cache fetched buffers per space+fileId+sha256 to make switching tabs/versions instant
@@ -1530,6 +1543,7 @@ export function createWorkspaceCanvasController({
       sharedSpaces,
       annotationPresets,
       annotations: getAnnotationsForFile(target),
+      allAnnotations: annotations,
       canvasActivities: getActivitiesForFile(target),
       versions: shell.versions,
       currentVersionLabel: shell.currentVersionLabel,
@@ -1561,6 +1575,10 @@ export function createWorkspaceCanvasController({
       openFile: (nextId, nextOpts) => openFile(nextId, nextOpts),
       openSpaceDrawer: (tab = 'project') => onOpenSpaceDrawer?.(tab),
       respondToCard: (cardId, payload) => onRespondCard?.(cardId, payload),
+      uploadFiles: (pickedFiles) => onUploadProjectFiles?.(pickedFiles),
+      onQuotaBlocked: (err) => onQuotaBlocked?.(err),
+      submitStagedAnnotations: () => onSubmitStaged?.(),
+      clearStagedAnnotations: () => onClearStaged?.(),
       showToast: (msg, tone) => onShowToast?.(msg, tone),
       createAnnotation: async ({ anchor, presetId, comment, metadata }) => {
         if (!project) throw new Error('请先进入项目再添加批注')
@@ -1694,7 +1712,9 @@ export function createWorkspaceCanvasController({
   function setAnnotations(nextAnnotations = []) {
     annotations = Array.isArray(nextAnnotations) ? [...nextAnnotations] : []
     if (isOpen && activeFile && activeViewerHandle?.setAnnotations) {
-      activeViewerHandle.setAnnotations(getAnnotationsForFile(activeFile))
+      activeViewerHandle.setAnnotations(
+        definition?.canvasPluginId === 'sheet' ? annotations : getAnnotationsForFile(activeFile),
+      )
     }
   }
 
@@ -1707,7 +1727,9 @@ export function createWorkspaceCanvasController({
       annotations.push(annotation)
     }
     if (isOpen && activeFile && activeViewerHandle?.setAnnotations) {
-      activeViewerHandle.setAnnotations(getAnnotationsForFile(activeFile))
+      activeViewerHandle.setAnnotations(
+        definition?.canvasPluginId === 'sheet' ? annotations : getAnnotationsForFile(activeFile),
+      )
     }
   }
 
@@ -1724,6 +1746,9 @@ export function createWorkspaceCanvasController({
     const nextProjectId = nextProject?.id || null
     if (nextDefinition !== undefined) {
       definition = nextDefinition || null
+      if (!hasCustomChatPct && definition?.canvasPluginId === 'sheet') {
+        applyChatWidth(31)
+      }
     }
     project = nextProject || null
     files = Array.isArray(nextFiles) ? nextFiles : []
@@ -1781,10 +1806,13 @@ export function createWorkspaceCanvasController({
           events,
           sharedSpaces,
           annotations: resolvedAnnotations,
+          allAnnotations: annotations,
           annotationPresets,
         })
       } else if (activeViewerHandle?.setAnnotations && Array.isArray(nextAnnotations)) {
-        activeViewerHandle.setAnnotations(resolvedAnnotations)
+        activeViewerHandle.setAnnotations(
+          definition?.canvasPluginId === 'sheet' ? annotations : resolvedAnnotations,
+        )
       }
     }
   }
@@ -1820,6 +1848,20 @@ export function createWorkspaceCanvasController({
     const primaryArtifact = findPrimaryPluginArtifact()
     if (primaryArtifact && isCanvasPreviewableFile(primaryArtifact)) {
       return primaryArtifact
+    }
+    if (definition?.canvasPluginId === 'sheet') {
+      const sheetPriority = ['.xlsx', '.xls', '.csv', '.sheet.json']
+      const projectGroups = catalog.groups.filter((g) => g.spaceScope === 'project')
+      for (const ext of sheetPriority) {
+        const hit = projectGroups.find((g) => {
+          const fname = String(g.latest?.file?.filename || '').toLowerCase()
+          return (
+            (ext === '.sheet.json' ? fname.endsWith('.sheet.json') : getFileExtension(fname) === ext) &&
+            isCanvasPreviewableFile(g.latest.file)
+          )
+        })
+        if (hit) return hit.latest.file
+      }
     }
     const previewable = getPreviewableFiles()
     const deliverable = catalog.groups.find(
