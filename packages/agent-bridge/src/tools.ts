@@ -1,4 +1,4 @@
-// The 10 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
+// The 17 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
 // (Antigravity, Claude Code, Codex, Cursor, OpenClaw).
 // Strictly generic Product 1 primitives — works with ANY Business Container consumer app.
 import { randomUUID } from 'node:crypto'
@@ -87,6 +87,8 @@ function inferMimeType(filename: string): string {
       return 'application/octet-stream'
   }
 }
+
+export const BRIDGE_MCP_TOOL_COUNT = 17
 
 export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[] {
   const rawStrict = process.env.AR_WATCH_STRICT_ISOLATION?.trim().toLowerCase()
