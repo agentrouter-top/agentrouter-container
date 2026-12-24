@@ -8,12 +8,17 @@ import {
   TRIAGE_DECISIONS,
 } from './annotations.ts'
 import {
+  CardContributorSchema,
   CardResponseInputSchema,
   DeliverableFileRefSchema,
   DeliverableMatrixSchema,
   VaultProposalItemSchema,
 } from './cards.ts'
-import { CapabilityCatalogSchema, ContainerDefinitionSchema } from './catalog.ts'
+import {
+  CapabilityCatalogSchema,
+  ContainerDefinitionSchema,
+  SpecialistRoleProfileSchema,
+} from './catalog.ts'
 import {
   CreditAccountSchema,
   CreditHoldSchema,
@@ -27,11 +32,13 @@ import {
   SandboxFileSchema,
   SharedSpaceScopeSchema,
   SpaceFileSchema,
+  StudioActiveWaveSchema,
+  StudioSpecialistRuntimeStatusSchema,
   StudioStatusSummarySchema,
   VaultItemSchema,
   VaultProfileSchema,
 } from './domain.ts'
-import { EventLaneSchema, ProjectEventSchema } from './events.ts'
+import { CoordinatorReceiptStageSchema, EventLaneSchema, ProjectEventSchema } from './events.ts'
 
 export const ABP_PROTOCOL_VERSION = 'abp/1.0' as const
 
@@ -111,8 +118,11 @@ export const UpdateStudioStatusRequestSchema = z.object({
   taskType: z.string().min(1).nullable().optional(),
   summary: z.string().nullable().optional(),
   startedAt: z.string().datetime().nullable().optional(),
+  coordinatorStage: CoordinatorReceiptStageSchema.nullable().optional(),
+  activeWave: StudioActiveWaveSchema.nullable().optional(),
+  specialists: z.array(StudioSpecialistRuntimeStatusSchema).optional(),
 })
-export type UpdateStudioStatusRequest = z.infer<typeof UpdateStudioStatusRequestSchema>
+export type UpdateStudioStatusRequest = z.input<typeof UpdateStudioStatusRequestSchema>
 
 export const UpdateStudioStatusResponseSchema = z.object({
   project: ProjectSchema,
@@ -226,6 +236,7 @@ export const PublishDeliverablesRequestSchema = z.object({
   includedRevisionsRemaining: z.number().int().nonnegative().optional(),
   nextRevisionFeeCredits: z.number().int().nonnegative().optional(),
   settleHoldId: z.string().min(1).optional(),
+  contributors: z.array(CardContributorSchema).max(16).optional(),
   idempotencyKey: z.string().min(1).max(128).optional(),
 })
 export type PublishDeliverablesRequest = z.input<typeof PublishDeliverablesRequestSchema>
@@ -399,6 +410,9 @@ export const BridgeAgentProfileResponseSchema = z.object({
   workerModel: z.string().trim().min(1).max(120).nullable().default(null),
   maxConcurrentSpecialists: z.number().int().min(1).max(8).nullable().default(null),
   instructionsMarkdown: z.string().max(32_768).nullable().default(null),
+  coordinatorLabel: z.string().trim().min(1).max(120).nullable().optional(),
+  qaLoopEnabled: z.boolean().optional(),
+  specialists: z.array(SpecialistRoleProfileSchema).optional(),
   updatedAt: z.string().datetime().nullable().default(null),
 })
 export type BridgeAgentProfileResponse = z.infer<typeof BridgeAgentProfileResponseSchema>

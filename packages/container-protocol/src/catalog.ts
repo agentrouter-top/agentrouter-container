@@ -516,12 +516,42 @@ export const ContainerBrandingSchema = z.object({
 })
 export type ContainerBranding = z.infer<typeof ContainerBrandingSchema>
 
+export const SpecialistToneSchema = z.enum([
+  'indigo',
+  'reject',
+  'writing',
+  'verified',
+  'neutral',
+  'accent',
+])
+export type SpecialistTone = z.infer<typeof SpecialistToneSchema>
+
+export const SpecialistRoleProfileSchema = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
+  label: z.string().min(1).max(120),
+  shortRole: z.string().min(1).max(64).optional(),
+  description: z.string().max(400).optional(),
+  tone: SpecialistToneSchema.default('neutral'),
+  responsibilities: z.array(z.string().min(1).max(200)).default([]),
+  canChallenge: z.boolean().default(false),
+})
+export type SpecialistRoleProfile = z.infer<typeof SpecialistRoleProfileSchema>
+
+export const AgentTeamProfileSchema = z.object({
+  coordinatorLabel: z.string().min(1).max(120),
+  teamHeadline: z.string().max(300).optional(),
+  specialists: z.array(SpecialistRoleProfileSchema).min(1).max(16),
+  qaLoopEnabled: z.boolean().default(false),
+})
+export type AgentTeamProfile = z.infer<typeof AgentTeamProfileSchema>
+
 export const ContainerDefinitionSchema = z.object({
   id: z.string().regex(/^[a-z][a-z0-9-]{2,63}$/),
   version: z.string().min(1),
   name: z.string().min(1),
   description: z.string().min(1),
   branding: ContainerBrandingSchema,
+  agentProfile: AgentTeamProfileSchema.optional(),
   primitives: z.array(PrimitiveSelectionSchema).min(1),
   intake: z.object({
     fields: z.array(IntakeFieldSchema).default([]),
@@ -671,6 +701,16 @@ export function validateContainerManifest(
   for (const preset of def.annotationPresets) {
     if (presetIds.has(preset.id)) errors.push(`Duplicate annotation preset id: ${preset.id}`)
     presetIds.add(preset.id)
+  }
+
+  if (def.agentProfile) {
+    const specialistIds = new Set<string>()
+    for (const specialist of def.agentProfile.specialists) {
+      if (specialistIds.has(specialist.id)) {
+        errors.push(`Duplicate agentProfile specialist id: ${specialist.id}`)
+      }
+      specialistIds.add(specialist.id)
+    }
   }
 
   return {

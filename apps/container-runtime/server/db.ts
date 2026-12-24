@@ -113,12 +113,14 @@ const SCHEMA_STATEMENTS: string[] = [
     actor_role TEXT NOT NULL,
     actor_id TEXT NOT NULL,
     actor_name TEXT,
+    actor_meta JSONB NOT NULL DEFAULT '{}'::jsonb,
     payload JSONB NOT NULL,
     card_id TEXT,
     card_status TEXT,
     idempotency_key TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE project_events ADD COLUMN IF NOT EXISTS actor_meta JSONB NOT NULL DEFAULT '{}'::jsonb`,
   `CREATE INDEX IF NOT EXISTS idx_project_events_project_seq ON project_events (project_id, seq ASC)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_project_events_idempotency
      ON project_events (project_id, idempotency_key)

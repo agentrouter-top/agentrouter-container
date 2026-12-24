@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
   ABP_PROTOCOL_VERSION,
+  AgentChallengeEventBodySchema,
+  AgentChallengeOutcomeSchema,
+  AgentHandoffEventBodySchema,
+  AgentTeamProfileSchema,
+  AnalysisReportCardSchema,
   BID_DELIVERY_RECIPE_V1,
   BILLING_ACCOUNT_TYPES,
   BILLING_MEMBER_ROLES,
@@ -9,15 +14,23 @@ import {
   BillingAccountSummarySchema,
   BillingModeSchema,
   BillingSubscriptionSchema,
+  BridgeAgentProfileResponseSchema,
   BridgePromoteSpaceFileRequestSchema,
   BridgeProjectSpacesResponseSchema,
   CARD_TYPES,
   CREDITS_PER_YUAN,
   CREDIT_LEDGER_TYPES,
+  CanvasActivityEventBodySchema,
+  CardContributorSchema,
   CardResponseInputSchema,
   ContainerDefinitionSchema,
+  CoordinatorReceiptEventBodySchema,
+  CoordinatorReceiptStageSchema,
   CreateProjectInputSchema,
   DeliverableBundleCardSchema,
+  EventActorSchema,
+  EventPayloadSchema,
+  FileUpdatedEventBodySchema,
   GrantProjectQuotaRequestSchema,
   GrantProjectQuotaResponseSchema,
   InteractiveCardSchema,
@@ -29,6 +42,8 @@ import {
   PLATFORM_CAPABILITY_CATALOG,
   PRIMITIVE_IDS,
   PROJECT_QUOTA_STATUSES,
+  PostAgentEventActorInputSchema,
+  PostAgentEventInputSchema,
   ProjectEventSchema,
   ProjectSchema,
   ProjectUsageSummarySchema,
@@ -46,7 +61,13 @@ import {
   SharedSpacesSnapshotSchema,
   SpaceFileSchema,
   SpaceScopeSchema,
+  SpecialistActivityStatusSchema,
+  SpecialistRoleProfileSchema,
+  SpecialistToneSchema,
+  StudioActiveWaveSchema,
+  StudioSpecialistRuntimeStatusSchema,
   StudioStatusSummarySchema,
+  TeamActivityEventBodySchema,
   USAGE_OVERAGE_MODES,
   UnlockUploadRequestSchema,
   UnlockUploadResponseSchema,
@@ -1054,5 +1075,415 @@ describe('container-protocol 5 interactive cards, events, paths & credits', () =
       members: [member],
     })
     expect(orgUsage.members).toHaveLength(1)
+  })
+})
+
+describe('container-protocol M1 multi-agent collaboration, studio-status & agentProfile contracts', () => {
+  it('extends EventActorSchema backward-compatibly with optional specialist and wave attribution', () => {
+    const legacyActor = EventActorSchema.parse({
+      role: 'agent',
+      id: 'local-team-1',
+    })
+    expect(legacyActor).toEqual({ role: 'agent', id: 'local-team-1' })
+
+    const namedActor = EventActorSchema.parse({
+      role: 'customer',
+      id: 'sub_1',
+      name: 'Alice',
+    })
+    expect(namedActor).toEqual({ role: 'customer', id: 'sub_1', name: 'Alice' })
+
+    const specialistActor = EventActorSchema.parse({
+      role: 'agent',
+      id: 'local-team-1',
+      name: 'Studio Team',
+      agentRole: 'compliance_qa',
+      agentLabel: '合规质检',
+      waveId: 'wave_001',
+      dispatchId: 'dsp_002',
+    })
+    expect(specialistActor.agentRole).toBe('compliance_qa')
+    expect(specialistActor.agentLabel).toBe('合规质检')
+    expect(specialistActor.waveId).toBe('wave_001')
+    expect(specialistActor.dispatchId).toBe('dsp_002')
+  })
+
+  it('validates all 6 new event payloads, PostAgentEventInput actor metadata, and rejects non-agent event kinds', () => {
+    expect(CoordinatorReceiptStageSchema.options).toEqual([
+      'received',
+      'triaging',
+      'dispatching',
+      'replying',
+    ])
+    expect(SpecialistActivityStatusSchema.options).toEqual([
+      'queued',
+      'working',
+      'reviewing',
+      'rejected',
+      'revising',
+      'done',
+      'error',
+    ])
+    expect(AgentChallengeOutcomeSchema.options).toEqual([
+      'rejected',
+      'rewrite_requested',
+      'verified',
+      'resolved',
+    ])
+
+    const receipt = CoordinatorReceiptEventBodySchema.parse({
+      kind: 'coordinator_receipt',
+      stage: 'dispatching',
+      replyToSeq: 12,
+      summary: '已派发 3 位专才并行处理',
+      specialistCount: 3,
+      waveId: 'wave_10',
+      lane: 'frontdesk',
+    })
+    expect(receipt.stage).toBe('dispatching')
+
+    const teamActivity = TeamActivityEventBodySchema.parse({
+      kind: 'team_activity',
+      agentRole: 'tech_writer',
+      agentLabel: '技术主笔',
+      status: 'revising',
+      waveId: 'wave_10',
+      dispatchId: 'dsp_10_writer',
+      taskType: 'revise',
+      targetScope: 'working/specialists/tech_writer/',
+      targetFileId: 'fil_doc_1',
+      targetSection: '3.2 Service Levels',
+      annotationIds: ['ann_1', 'ann_2'],
+      summary: '正在重写第 3.2 节运维响应矩阵',
+      progress: 65,
+      lane: 'worker',
+    })
+    expect(teamActivity.status).toBe('revising')
+
+    const handoff = AgentHandoffEventBodySchema.parse({
+      kind: 'agent_handoff',
+      fromRole: 'compliance_qa',
+      fromLabel: '合规质检',
+      toRole: 'tech_writer',
+      toLabel: '技术主笔',
+      waveId: 'wave_10',
+      reason: '第 3.2 节参数低于要求，打回重写',
+      targetSection: '3.2 Service Levels',
+      artifactIds: ['fil_doc_1'],
+      annotationIds: ['ann_1'],
+      lane: 'worker',
+    })
+    expect(handoff.toRole).toBe('tech_writer')
+
+    const challenge = AgentChallengeEventBodySchema.parse({
+      kind: 'agent_challenge',
+      challengerRole: 'compliance_qa',
+      challengerLabel: '合规质检',
+      targetRole: 'tech_writer',
+      targetLabel: '技术主笔',
+      outcome: 'rejected',
+      waveId: 'wave_10',
+      targetFileId: 'fil_doc_1',
+      targetSection: '3.2 Service Levels',
+      annotationIds: ['ann_1'],
+      issueSummary: 'SLA 响应时间写为 4 小时，与要求 15 分钟冲突',
+      rewriteInstruction: '请改为 15 分钟内响应并补充值守排班表',
+    })
+    expect(challenge.severity).toBe('major')
+    expect(challenge.round).toBe(1)
+
+    const canvasActivity = CanvasActivityEventBodySchema.parse({
+      kind: 'canvas_activity',
+      agentRole: 'tech_writer',
+      agentLabel: '技术主笔',
+      action: 'editing',
+      targetId: 'fil_doc_1',
+      filename: 'solution.md',
+      sectionTitle: '3.2 Service Levels',
+      annotationIds: ['ann_1'],
+      waveId: 'wave_10',
+    })
+    expect(canvasActivity.targetKind).toBe('file')
+
+    const fileUpdated = FileUpdatedEventBodySchema.parse({
+      kind: 'file_updated',
+      fileId: 'fil_doc_2',
+      filename: 'solution.md',
+      area: 'deliverables',
+      version: 'v1.1',
+      previousFileId: 'fil_doc_1',
+      previousVersion: 'v1.0',
+      agentRole: 'delivery_lead',
+      agentLabel: '交付统筹',
+      summary: '已完成合稿并发布 v1.1',
+      waveId: 'wave_10',
+    })
+    expect(fileUpdated.previousFileId).toBe('fil_doc_1')
+
+    const now = new Date().toISOString()
+    for (const payload of [receipt, teamActivity, handoff, challenge, canvasActivity, fileUpdated]) {
+      const parsedEnvelope = EventPayloadSchema.parse(payload)
+      expect(parsedEnvelope.kind).toBe(payload.kind)
+
+      const agentInput = PostAgentEventInputSchema.parse({
+        idempotencyKey: `idem_${payload.kind}`,
+        actor: PostAgentEventActorInputSchema.parse({
+          agentRole: 'delivery_lead',
+          agentLabel: '交付统筹',
+          waveId: 'wave_10',
+        }),
+        payload,
+      })
+      expect(agentInput.payload.kind).toBe(payload.kind)
+      expect(agentInput.actor?.agentRole).toBe('delivery_lead')
+
+      const projectEvent = ProjectEventSchema.parse({
+        seq: 42,
+        id: `evt_${payload.kind}`,
+        projectId: 'prj_multiagent',
+        actor: {
+          role: 'agent',
+          id: 'agent-1',
+          agentRole: 'delivery_lead',
+          waveId: 'wave_10',
+        },
+        createdAt: now,
+        payload,
+      })
+      expect(projectEvent.payload.kind).toBe(payload.kind)
+    }
+
+    // Legacy PostAgentEventInput without actor still parses cleanly
+    const legacyPost = PostAgentEventInputSchema.parse({
+      payload: { kind: 'text', body: 'Hello' },
+    })
+    expect(legacyPost.actor).toBeUndefined()
+
+    // Rejects customer/annotation-only payloads on PostAgentEventInputSchema
+    for (const forbiddenPayload of [
+      {
+        kind: 'card_response',
+        cardId: 'crd_1',
+        cardType: 'approval_gate',
+        action: 'approve',
+      },
+      {
+        kind: 'annotation',
+        annotationId: 'ann_1',
+        presetId: 'revise',
+        presetLabel: '需修订',
+        intent: 'revise',
+        anchor: { targetId: 'fil_1', locator: { kind: 'text_quote', exact: 'SLA' } },
+      },
+      {
+        kind: 'annotation_batch',
+        batchId: 'bat_1',
+        annotationIds: ['ann_1'],
+      },
+      {
+        kind: 'annotation_resolution',
+        annotationIds: ['ann_1'],
+        status: 'resolved',
+      },
+    ]) {
+      expect(PostAgentEventInputSchema.safeParse({ payload: forbiddenPayload }).success).toBe(false)
+    }
+  })
+
+  it('preserves StudioStatusSummarySchema scalar structural parity while supporting structured activeWave and specialists', () => {
+    const now = new Date().toISOString()
+    // Exact scalar parse must not inject undefined/extra keys for existing callers
+    const legacySummary = StudioStatusSummarySchema.parse({
+      state: 'running',
+      taskType: 'draft',
+      summary: 'Drafting section 2',
+      startedAt: now,
+      updatedAt: now,
+    })
+    expect(Object.keys(legacySummary).sort()).toEqual([
+      'startedAt',
+      'state',
+      'summary',
+      'taskType',
+      'updatedAt',
+    ])
+
+    const specialist = StudioSpecialistRuntimeStatusSchema.parse({
+      role: 'tech_writer',
+      label: '技术主笔',
+      state: 'revising',
+      dispatchId: 'dsp_1',
+      waveId: 'wave_1',
+      targetFileId: 'fil_1',
+      targetSection: '第 3.2 节',
+      annotationIds: ['ann_1'],
+      round: 2,
+      updatedAt: now,
+    })
+    expect(specialist.state).toBe('revising')
+
+    const activeWave = StudioActiveWaveSchema.parse({
+      waveId: 'wave_1',
+      phase: 'rewriting',
+      summary: '质检打回后重写中',
+      startedAt: now,
+      updatedAt: now,
+      totalJobs: 3,
+      completedJobs: 1,
+      rejectedCount: 1,
+    })
+    expect(activeWave.rejectedCount).toBe(1)
+
+    const structuredReq = UpdateStudioStatusRequestSchema.parse({
+      state: 'running',
+      taskType: 'multiagent_wave',
+      summary: '多专才协同修订中',
+      startedAt: now,
+      coordinatorStage: 'dispatching',
+      activeWave: { waveId: 'wave_1', totalJobs: 2 },
+      specialists: [{ role: 'tech_writer', label: '技术主笔', state: 'working' }],
+    })
+    expect(structuredReq.coordinatorStage).toBe('dispatching')
+    expect(structuredReq.activeWave?.phase).toBe('executing')
+    expect(structuredReq.activeWave?.totalJobs).toBe(2)
+
+    const structuredSummary = StudioStatusSummarySchema.parse({
+      state: 'running',
+      taskType: 'multiagent_wave',
+      summary: '多专才协同修订中',
+      startedAt: now,
+      updatedAt: now,
+      coordinatorStage: 'dispatching',
+      activeWave,
+      specialists: [specialist],
+    })
+    expect(structuredSummary.specialists).toHaveLength(1)
+    expect(structuredSummary.activeWave?.waveId).toBe('wave_1')
+  })
+
+  it('supports optional CardContributorSchema on analysis_report, deliverable_bundle, and PublishDeliverablesRequest', () => {
+    const contributor = CardContributorSchema.parse({
+      role: 'compliance_qa',
+      label: '合规质检',
+      summary: '完成偏离核验与复检放行',
+    })
+    expect(contributor.role).toBe('compliance_qa')
+
+    const report = AnalysisReportCardSchema.parse({
+      type: 'analysis_report',
+      title: 'Audit',
+      summary: 'Summary',
+      sections: [{ id: 's1', heading: 'Findings', bullets: ['A'] }],
+      contributors: [contributor],
+    })
+    expect(report.contributors).toHaveLength(1)
+
+    const bundle = DeliverableBundleCardSchema.parse({
+      type: 'deliverable_bundle',
+      version: 'v1.0',
+      title: 'Final Pack',
+      summary: 'Ready',
+      files: [
+        {
+          fileId: 'fil_1',
+          filename: 'final.md',
+          path: 'v1.0/final.md',
+          mimeType: 'text/markdown',
+          bytes: 120,
+          sha256: 'a'.repeat(64),
+        },
+      ],
+      contributors: [{ role: 'tech_writer', label: '技术主笔' }],
+    })
+    expect(bundle.contributors?.[0]?.role).toBe('tech_writer')
+
+    const pubReq = PublishDeliverablesRequestSchema.parse({
+      version: 'v1.0',
+      title: 'Final Pack',
+      summary: 'Ready',
+      files: [{ fileId: 'fil_1' }],
+      contributors: [contributor],
+    })
+    expect(pubReq.contributors?.[0]?.label).toBe('合规质检')
+  })
+
+  it('validates SpecialistRoleProfile, AgentTeamProfile, BridgeAgentProfileResponse extensions, and bid-delivery-v1 4-specialist roster', () => {
+    expect(SpecialistToneSchema.options).toEqual([
+      'indigo',
+      'reject',
+      'writing',
+      'verified',
+      'neutral',
+      'accent',
+    ])
+
+    const customRole = SpecialistRoleProfileSchema.parse({
+      id: 'legal_reviewer',
+      label: 'Legal Reviewer',
+      tone: 'reject',
+      canChallenge: true,
+    })
+    expect(customRole.responsibilities).toEqual([])
+
+    const teamProfile = AgentTeamProfileSchema.parse({
+      coordinatorLabel: 'Lead Coordinator',
+      specialists: [customRole],
+      qaLoopEnabled: true,
+    })
+    expect(teamProfile.qaLoopEnabled).toBe(true)
+
+    // Validates bid-delivery-v1 recipe agentProfile matches 3D Hero Studio 4 specialists
+    expect(validateContainerManifest(BID_DELIVERY_RECIPE_V1).valid).toBe(true)
+    expect(BID_DELIVERY_RECIPE_V1.agentProfile?.coordinatorLabel).toBe('交付统筹')
+    expect(BID_DELIVERY_RECIPE_V1.agentProfile?.qaLoopEnabled).toBe(true)
+    expect(BID_DELIVERY_RECIPE_V1.agentProfile?.specialists.map(s => ({
+      id: s.id,
+      label: s.label,
+      shortRole: s.shortRole,
+      tone: s.tone,
+      canChallenge: s.canChallenge,
+    }))).toEqual([
+      { id: 'bid_analyst', label: '审标拆解员', shortRole: '审标', tone: 'indigo', canChallenge: false },
+      { id: 'compliance_qa', label: '合规质检', shortRole: '质检', tone: 'reject', canChallenge: true },
+      { id: 'tech_writer', label: '技术主笔', shortRole: '主笔', tone: 'writing', canChallenge: false },
+      { id: 'delivery_lead', label: '交付统筹', shortRole: '统筹', tone: 'verified', canChallenge: false },
+    ])
+
+    // Rejects duplicate specialist IDs inside ContainerDefinition.agentProfile
+    const dupSpecialistManifest = ContainerDefinitionSchema.parse({
+      id: 'dup-specialists-v1',
+      version: '1.0.0',
+      name: 'Dup Specialists',
+      description: 'Container with duplicate specialist ids.',
+      branding: { title: 'Dup Specialists' },
+      agentProfile: {
+        coordinatorLabel: 'Coordinator',
+        specialists: [
+          { id: 'writer', label: 'Writer 1' },
+          { id: 'writer', label: 'Writer 2' },
+        ],
+      },
+      primitives: [{ id: 'collab_channel', enabled: true, tier: 'standard', config: {} }],
+      intake: { fields: [] },
+    })
+    const dupResult = validateContainerManifest(dupSpecialistManifest)
+    expect(dupResult.valid).toBe(false)
+    expect(dupResult.errors).toEqual(
+      expect.arrayContaining([expect.stringContaining('Duplicate agentProfile specialist id: writer')]),
+    )
+
+    // BridgeAgentProfileResponse remains backward-compatible and accepts optional team roster
+    const emptyBridgeProfile = BridgeAgentProfileResponseSchema.parse({})
+    expect(emptyBridgeProfile.coordinatorLabel).toBeUndefined()
+    expect(emptyBridgeProfile.specialists).toBeUndefined()
+
+    const fullBridgeProfile = BridgeAgentProfileResponseSchema.parse({
+      recipe: 'bid-delivery-v1',
+      coordinatorLabel: '交付统筹',
+      qaLoopEnabled: true,
+      specialists: BID_DELIVERY_RECIPE_V1.agentProfile?.specialists,
+    })
+    expect(fullBridgeProfile.specialists).toHaveLength(4)
+    expect(fullBridgeProfile.qaLoopEnabled).toBe(true)
   })
 })

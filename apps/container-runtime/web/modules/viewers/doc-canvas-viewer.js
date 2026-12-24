@@ -579,6 +579,31 @@ function sanitizeHtml(rawHtml) {
   return doc.body.innerHTML
 }
 
+export function getCleanHeadingText(el) {
+  if (!el) return ''
+  const parts = []
+  const walk = (node) => {
+    if (!node) return
+    if (node.nodeType === 3) {
+      if (node.textContent) parts.push(node.textContent)
+      return
+    }
+    if (node.nodeType === 1) {
+      if (
+        node.classList?.contains('canvas-heading-agent-badge') ||
+        node.classList?.contains('annotation-inline-pin')
+      ) {
+        return
+      }
+      for (const child of node.childNodes || []) {
+        walk(child)
+      }
+    }
+  }
+  walk(el)
+  return parts.join('').replace(/\s+/g, ' ').trim()
+}
+
 function findNearestHeadingText(startNode, rootEl) {
   if (!startNode || !rootEl) return ''
   let el = startNode.nodeType === Node.ELEMENT_NODE ? startNode : startNode.parentElement
@@ -587,7 +612,7 @@ function findNearestHeadingText(startNode, rootEl) {
   const headingSelector = 'h1, h2, h3, h4'
   const directHeading = el.closest(headingSelector)
   if (directHeading && rootEl.contains(directHeading)) {
-    return (directHeading.textContent || '').trim()
+    return getCleanHeadingText(directHeading)
   }
 
   const headings = Array.from(rootEl.querySelectorAll(headingSelector))
@@ -595,9 +620,9 @@ function findNearestHeadingText(startNode, rootEl) {
   for (const h of headings) {
     const pos = h.compareDocumentPosition(startNode)
     if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
-      nearest = (h.textContent || '').trim()
+      nearest = getCleanHeadingText(h)
     } else if (pos & Node.DOCUMENT_POSITION_CONTAINS) {
-      nearest = (h.textContent || '').trim()
+      nearest = getCleanHeadingText(h)
       break
     } else {
       break
@@ -632,6 +657,44 @@ const ANNOTATION_STATUS_LABELS = {
   in_progress: '修订中',
   resolved: '已解决',
   dismissed: '已忽略',
+}
+
+const CANVAS_ACTIVITY_ACTION_LABELS = {
+  reading: '查阅中',
+  editing: '正在修订',
+  reviewing: '质检复核中',
+  diff_ready: '新版可对比',
+  idle: '已就绪',
+}
+
+function renderCanvasActivityStrip(stripEl, activities = []) {
+  if (!stripEl) return
+  stripEl.textContent = ''
+  const active = (Array.isArray(activities) ? activities : []).filter(
+    (a) => a && a.action && a.action !== 'idle',
+  )
+  if (active.length === 0) {
+    stripEl.classList.add('hidden')
+    return
+  }
+  stripEl.classList.remove('hidden')
+  for (const act of active) {
+    const pill = document.createElement('span')
+    pill.className = `canvas-activity-pill tone-${act.tone || 'neutral'} action-${act.action}`
+    pill.dataset.agentRole = act.agentRole || ''
+
+    const dot = document.createElement('span')
+    dot.className = 'canvas-activity-dot'
+    dot.setAttribute('aria-hidden', 'true')
+
+    const text = document.createElement('span')
+    const actionLabel = CANVAS_ACTIVITY_ACTION_LABELS[act.action] || '协同处理中'
+    const targetPart = act.sectionTitle ? ` ${act.sectionTitle}` : ''
+    text.textContent = `${act.agentLabel || act.agentRole || '专才'} ${actionLabel}${targetPart}`
+
+    pill.append(dot, text)
+    stripEl.appendChild(pill)
+  }
 }
 
 function resolvePresetTone(presetId, presets = DEFAULT_ANNOTATION_PRESETS) {
@@ -1181,6 +1244,13 @@ function buildInlineWordDiffFragment(oldStr, newStr, diffWordsFn) {
   return { delFrag, addFrag }
 }
 
+export function normalizeMarkdownForDiff(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^(\s*(?:#{1,6}\s+)?\d+)\\\./, '$1.'))
+    .join('\n')
+}
+
 function renderVersionDiffSurface({
   olderText,
   newerText,
@@ -1190,7 +1260,9 @@ function renderVersionDiffSurface({
   diffWords,
   onExitDiff,
 }) {
-  const changes = diffLines(olderText, newerText)
+  const normOlderText = normalizeMarkdownForDiff(olderText)
+  const normNewerText = normalizeMarkdownForDiff(newerText)
+  const changes = diffLines(normOlderText, normNewerText)
   let addedLines = 0
   let removedLines = 0
 
@@ -1365,6 +1437,7 @@ const tiptapMarkdownViewer = {
         ? ctx.annotationPresets
         : DEFAULT_ANNOTATION_PRESETS
     let currentAnnotations = Array.isArray(ctx.annotations) ? [...ctx.annotations] : []
+    let currentCanvasActivities = Array.isArray(ctx.canvasActivities) ? [...ctx.canvasActivities] : []
 
     const PLACEHOLDER_REGEX = /\[(?:待替换|待确认)[：:][^\]\n]{1,120}\]/g
     const isRealPlaceholderToken = (token) => {
@@ -1632,6 +1705,91 @@ const tiptapMarkdownViewer = {
       )
     }
 
+    // ProseMirror Plugin 3: Live Specialist Revision Linkage Badges on Matching Section Headings
+    let canvasActivityKey = null
+    if (Extension && Plugin && PluginKey && Decoration && DecorationSet) {
+      canvasActivityKey = new PluginKey('arCanvasActivityHighlight')
+      const buildActivityDecorations = (doc, activities = []) => {
+        const active = (Array.isArray(activities) ? activities : []).filter(
+          (a) => a && a.action && a.action !== 'idle' && a.sectionTitle,
+        )
+        if (active.length === 0) return DecorationSet.empty
+        const decos = []
+        doc.descendants((node, pos) => {
+          if (node.type?.name !== 'heading') return
+          const headingNorm = normalizeSearchPhrase(node.textContent).toLowerCase()
+          if (!headingNorm) return
+          const matching = active.filter((act) => {
+            const needle = normalizeSearchPhrase(act.sectionTitle).toLowerCase()
+            return needle && (headingNorm === needle || headingNorm.includes(needle) || needle.includes(headingNorm))
+          })
+          if (matching.length === 0) return
+          decos.push(
+            Decoration.node(pos, pos + node.nodeSize, {
+              class: 'has-live-agent-activity',
+            }),
+          )
+          const endPos = pos + node.nodeSize - 1
+          for (const act of matching) {
+            decos.push(
+              Decoration.widget(
+                endPos,
+                () => {
+                  const badge = document.createElement('span')
+                  badge.className = `canvas-heading-agent-badge tone-${act.tone || 'neutral'} action-${act.action}`
+                  badge.dataset.agentRole = act.agentRole || ''
+                  badge.setAttribute('contenteditable', 'false')
+                  const actionLbl = CANVAS_ACTIVITY_ACTION_LABELS[act.action] || '协同中'
+                  badge.textContent = `${act.agentLabel || act.agentRole} · ${actionLbl}`
+                  return badge
+                },
+                { side: 1, key: `act_${act.agentRole}_${pos}_${act.action}` },
+              ),
+            )
+          }
+        })
+        return DecorationSet.create(doc, decos)
+      }
+
+      pluginExtensions.push(
+        Extension.create({
+          name: 'arCanvasActivityHighlight',
+          addProseMirrorPlugins() {
+            return [
+              new Plugin({
+                key: canvasActivityKey,
+                state: {
+                  init(_, { doc }) {
+                    return {
+                      activities: currentCanvasActivities,
+                      deco: buildActivityDecorations(doc, currentCanvasActivities),
+                    }
+                  },
+                  apply(tr, prev) {
+                    const meta = tr.getMeta(canvasActivityKey)
+                    const nextActivities =
+                      meta && 'activities' in meta ? meta.activities : prev.activities
+                    if (tr.docChanged || nextActivities !== prev.activities) {
+                      return {
+                        activities: nextActivities,
+                        deco: buildActivityDecorations(tr.doc, nextActivities),
+                      }
+                    }
+                    return prev
+                  },
+                },
+                props: {
+                  decorations(state) {
+                    return this.getState(state)?.deco ?? DecorationSet.empty
+                  },
+                },
+              }),
+            ]
+          },
+        }),
+      )
+    }
+
     // Layout: collapsible TOC rail + porcelain paper viewport
     const layout = document.createElement('div')
     layout.className = 'doc-canvas-layout'
@@ -1667,6 +1825,11 @@ const tiptapMarkdownViewer = {
       .filter(Boolean)
       .join(' · ')
     paperHeader.appendChild(paperMeta)
+
+    const activityStripEl = document.createElement('div')
+    activityStripEl.className = 'canvas-viewer-activity-strip hidden'
+    paperHeader.appendChild(activityStripEl)
+    renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
 
     const editorHost = document.createElement('div')
     editorHost.className = 'doc-tiptap-host'
@@ -1804,7 +1967,7 @@ const tiptapMarkdownViewer = {
         const btn = document.createElement('button')
         btn.type = 'button'
         btn.className = `doc-toc-item level-${level}${idx === 0 ? ' is-active' : ''}`
-        const labelText = (h.textContent || '').trim() || `第 ${idx + 1} 节`
+        const labelText = getCleanHeadingText(h) || `第 ${idx + 1} 节`
         const label = document.createElement('span')
         label.className = 'doc-toc-label'
         label.textContent = labelText
@@ -2019,7 +2182,13 @@ const tiptapMarkdownViewer = {
         })
         diffHost.replaceChildren(diffNode)
       } catch (err) {
-        diffHost.innerHTML = `<div class="canvas-fallback-card is-error"><p class="canvas-fallback-meta">无法加载对比版本：${err?.message || '请求失败'}</p></div>`
+        const errCard = document.createElement('div')
+        errCard.className = 'canvas-fallback-card is-error'
+        const errMeta = document.createElement('p')
+        errMeta.className = 'canvas-fallback-meta'
+        errMeta.textContent = `无法加载对比版本：${err?.message || '请求失败'}`
+        errCard.appendChild(errMeta)
+        diffHost.replaceChildren(errCard)
       }
     }
 
@@ -2193,7 +2362,7 @@ const tiptapMarkdownViewer = {
         const needle = normalizeSearchPhrase(locator.sectionTitle).toLowerCase()
         const headings = Array.from(editorHost.querySelectorAll('h1, h2, h3, h4'))
         const hit = headings.find((h) => {
-          const txt = normalizeSearchPhrase(h.textContent).toLowerCase()
+          const txt = normalizeSearchPhrase(getCleanHeadingText(h)).toLowerCase()
           return txt === needle || txt.includes(needle) || needle.includes(txt)
         })
         if (hit) {
@@ -2216,6 +2385,20 @@ const tiptapMarkdownViewer = {
       }
     }
 
+    function setCanvasActivity(activities) {
+      currentCanvasActivities = Array.isArray(activities) ? [...activities] : []
+      renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
+      if (canvasActivityKey && editor?.view) {
+        try {
+          editor.view.dispatch(
+            editor.view.state.tr.setMeta(canvasActivityKey, { activities: currentCanvasActivities }),
+          )
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     syncTocVisibility()
     if (ctx.initialDiffMode) {
       void setDiffMode(true)
@@ -2224,6 +2407,8 @@ const tiptapMarkdownViewer = {
     return {
       focusAnchor,
       setAnnotations,
+      setCanvasActivity,
+      setDiffMode,
       hasUnsavedChanges: () => hasUnsavedChanges,
       destroy() {
         if (rafScroll) cancelAnimationFrame(rafScroll)
@@ -2269,14 +2454,20 @@ const docxPreviewViewer = {
     const stage = document.createElement('div')
     stage.className = 'docx-preview-stage'
 
+    const activityStripEl = document.createElement('div')
+    activityStripEl.className = 'canvas-viewer-activity-strip hidden'
+
     const styleHost = document.createElement('div')
     styleHost.className = 'docx-preview-styles'
     const bodyHost = document.createElement('div')
     bodyHost.className = 'docx-preview-body'
 
-    stage.append(styleHost, bodyHost)
+    stage.append(activityStripEl, styleHost, bodyHost)
     viewport.appendChild(stage)
     container.replaceChildren(viewport)
+
+    let currentCanvasActivities = Array.isArray(ctx.canvasActivities) ? [...ctx.canvasActivities] : []
+    renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
 
     await renderAsync(arrayBuffer, bodyHost, styleHost, {
       className: 'ar-docx',
@@ -2507,6 +2698,10 @@ const docxPreviewViewer = {
         currentAnnotations = Array.isArray(nextList) ? [...nextList] : []
         renderDocxSectionBadges()
       },
+      setCanvasActivity(activities) {
+        currentCanvasActivities = Array.isArray(activities) ? [...activities] : []
+        renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
+      },
       destroy() {
         ro.disconnect()
         popoverCtrl.destroy()
@@ -2549,9 +2744,14 @@ const pdfJsViewer = {
     const viewport = document.createElement('div')
     viewport.className = 'doc-paper-viewport is-pdf-viewport'
 
+    const activityStripEl = document.createElement('div')
+    activityStripEl.className = 'canvas-viewer-activity-strip hidden'
+    let currentCanvasActivities = Array.isArray(ctx.canvasActivities) ? [...ctx.canvasActivities] : []
+    renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
+
     const pagesWrap = document.createElement('div')
     pagesWrap.className = 'pdf-pages-stack'
-    viewport.appendChild(pagesWrap)
+    viewport.append(activityStripEl, pagesWrap)
     container.replaceChildren(viewport)
 
     const presets =
@@ -2832,6 +3032,10 @@ const pdfJsViewer = {
       setAnnotations(nextList) {
         currentAnnotations = Array.isArray(nextList) ? [...nextList] : []
         renderPdfPageBadges()
+      },
+      setCanvasActivity(activities) {
+        currentCanvasActivities = Array.isArray(activities) ? [...activities] : []
+        renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
       },
       destroy() {
         destroyed = true

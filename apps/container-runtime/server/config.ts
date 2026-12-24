@@ -383,6 +383,23 @@ function loadAgentProfile(
     (env.AGENT_INSTRUCTIONS_MARKDOWN?.trim() ||
       (typeof fromJson.instructionsMarkdown === 'string' ? fromJson.instructionsMarkdown : null))
 
+  const coordinatorLabel =
+    fromJson.coordinatorLabel === null
+      ? null
+      : typeof fromJson.coordinatorLabel === 'string' && fromJson.coordinatorLabel.trim()
+        ? fromJson.coordinatorLabel.trim()
+        : container.agentProfile?.coordinatorLabel
+
+  const qaLoopEnabled =
+    typeof fromJson.qaLoopEnabled === 'boolean'
+      ? fromJson.qaLoopEnabled
+      : container.agentProfile?.qaLoopEnabled
+
+  const specialists =
+    fromJson.specialists !== undefined
+      ? fromJson.specialists
+      : container.agentProfile?.specialists
+
   const hasExplicitProfile = Boolean(
     rawProfileJson ||
       env.AGENT_RECIPE?.trim() ||
@@ -419,6 +436,9 @@ function loadAgentProfile(
       workerModel,
       maxConcurrentSpecialists,
       instructionsMarkdown,
+      ...(coordinatorLabel !== undefined ? { coordinatorLabel } : {}),
+      ...(qaLoopEnabled !== undefined ? { qaLoopEnabled } : {}),
+      ...(specialists !== undefined ? { specialists } : {}),
       updatedAt,
     })
   } catch (err) {

@@ -524,57 +524,184 @@ export async function saveDraftFile(
   )
 }
 
+export async function getProjectEvents(projectId, afterSeq = 0, limit = 100) {
+  const qs = new URLSearchParams({
+    afterSeq: String(Math.max(0, Number(afterSeq) || 0)),
+    limit: String(Math.max(1, Math.min(200, Number(limit) || 100))),
+  })
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/events?${qs.toString()}`,
+  )
+}
+
+export const SSE_RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000, 30000]
+
+export function computeReconnectDelayMs(attempt = 0, randomFn = Math.random) {
+  const idx = Math.min(Math.max(0, Math.floor(Number(attempt) || 0)), SSE_RECONNECT_DELAYS_MS.length - 1)
+  const base = SSE_RECONNECT_DELAYS_MS[idx]
+  const rawRand = typeof randomFn === 'function' ? Number(randomFn()) : 0.5
+  const r = Number.isFinite(rawRand) ? Math.min(1, Math.max(0, rawRand)) : 0.5
+  return Math.min(30000, Math.round(base * (0.85 + 0.15 * r)))
+}
+
 export function connectProjectSse(
   projectId,
   afterSeq,
-  { onEvent, onStudioStatus, onUsageStatus, onAnnotationEvent, onError },
+  {
+    onEvent,
+    onStudioStatus,
+    onUsageStatus,
+    onAnnotationEvent,
+    onStatusChange,
+    onError,
+    EventSourceImpl,
+    randomFn,
+  } = {},
 ) {
-  const url = `/api/container/v1/projects/${encodeURIComponent(projectId)}/events/stream?cursor=${Math.max(0, Number(afterSeq) || 0)}`
-  const es = new EventSource(url)
+  const ES = EventSourceImpl || globalThis.EventSource
+  let currentCursor = Math.max(0, Number(afterSeq) || 0)
+  let reconnectAttempt = 0
+  let reconnectTimer = null
+  let closed = false
+  let es = null
+  let status = 'connecting'
 
-  es.addEventListener('project_event', (msg) => {
-    try {
-      const evt = JSON.parse(msg.data)
-      onEvent?.(evt)
-    } catch {
-      // ignore malformed frames
-    }
-  })
-
-  es.addEventListener('studio_status', (msg) => {
-    try {
-      const data = JSON.parse(msg.data)
-      onStudioStatus?.(data)
-    } catch {
-      // ignore malformed frames
-    }
-  })
-
-  es.addEventListener('usage_status', (msg) => {
-    try {
-      const data = JSON.parse(msg.data)
-      onUsageStatus?.(data)
-    } catch {
-      // ignore malformed frames
-    }
-  })
-
-  es.addEventListener('annotation_event', (msg) => {
-    try {
-      const data = JSON.parse(msg.data)
-      onAnnotationEvent?.(data)
-    } catch {
-      // ignore malformed frames
-    }
-  })
-
-  es.onerror = (err) => {
-    onError?.(err)
+  function setStatus(nextStatus, meta = {}) {
+    status = nextStatus
+    onStatusChange?.(nextStatus, { cursor: currentCursor, ...meta })
   }
+
+  function openStream() {
+    if (closed || !ES) return
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+    if (es) {
+      try {
+        es.close()
+      } catch {
+        // ignore
+      }
+      es = null
+    }
+
+    const url = `/api/container/v1/projects/${encodeURIComponent(projectId)}/events/stream?cursor=${currentCursor}&afterSeq=${currentCursor}`
+    setStatus(reconnectAttempt > 0 ? 'reconnecting' : 'connecting', { attempt: reconnectAttempt })
+    const instance = new ES(url)
+    es = instance
+
+    instance.onopen = () => {
+      if (closed || es !== instance) return
+      reconnectAttempt = 0
+      setStatus('connected', { attempt: 0 })
+    }
+
+    instance.addEventListener('project_event', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        const evt = JSON.parse(msg.data)
+        if (typeof evt?.seq === 'number' && evt.seq > currentCursor) {
+          currentCursor = evt.seq
+        }
+        reconnectAttempt = 0
+        if (status !== 'connected') {
+          setStatus('connected', { attempt: 0 })
+        }
+        onEvent?.(evt)
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
+    instance.addEventListener('studio_status', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        const data = JSON.parse(msg.data)
+        onStudioStatus?.(data)
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
+    instance.addEventListener('usage_status', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        const data = JSON.parse(msg.data)
+        onUsageStatus?.(data)
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
+    instance.addEventListener('annotation_event', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        const data = JSON.parse(msg.data)
+        onAnnotationEvent?.(data)
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
+    instance.onerror = (err) => {
+      if (closed || es !== instance) return
+      try {
+        instance.close()
+      } catch {
+        // ignore
+      }
+      if (es === instance) {
+        es = null
+      }
+      const delayMs = computeReconnectDelayMs(reconnectAttempt, randomFn)
+      reconnectAttempt += 1
+      setStatus('reconnecting', { attempt: reconnectAttempt, delayMs })
+      onError?.(err, { attempt: reconnectAttempt, delayMs, cursor: currentCursor })
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null
+        if (!closed) {
+          openStream()
+        }
+      }, delayMs)
+    }
+  }
+
+  openStream()
 
   const close = () => {
-    es.close()
+    closed = true
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+    if (es) {
+      try {
+        es.close()
+      } catch {
+        // ignore
+      }
+      es = null
+    }
+    setStatus('closed', { attempt: reconnectAttempt })
   }
-  close.isClosed = () => es.readyState === 2
+  close.isClosed = () => closed || (!es && !reconnectTimer)
+  close.getCursor = () => currentCursor
+  close.getStatus = () => status
+  close.updateCursor = (seq) => {
+    const n = Number(seq)
+    if (Number.isFinite(n) && n > currentCursor) {
+      currentCursor = n
+    }
+  }
+  close.reconnectNow = () => {
+    if (closed) return
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+    reconnectAttempt = 0
+    openStream()
+  }
   return close
 }

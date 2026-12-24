@@ -883,6 +883,7 @@ describe('agent-bridge Dual-Lane Frontdesk + Background Studio Worker & SSE arch
       expect(dualDefault.config.workerModel).toBe(DEFAULT_WORKER_AGY_MODEL)
       expect(dualDefault.config.useServer).toBe(true)
       expect(dualDefault.config.useSse).toBe(true)
+      expect(dualDefault.config.emitCoordinatorReceipts).toBe(true)
     }
 
     const singleOverride = parseCliArgs(
@@ -896,6 +897,7 @@ describe('agent-bridge Dual-Lane Frontdesk + Background Studio Worker & SSE arch
         'Gemini Neon (XHigh)',
         '--no-sse',
         '--no-use-server',
+        '--no-coordinator-receipts',
       ],
       {
         AR_BRIDGE_URL: 'https://example.test',
@@ -909,6 +911,7 @@ describe('agent-bridge Dual-Lane Frontdesk + Background Studio Worker & SSE arch
       expect(singleOverride.config.workerModel).toBe('Gemini Neon (XHigh)')
       expect(singleOverride.config.useSse).toBe(false)
       expect(singleOverride.config.useServer).toBe(false)
+      expect(singleOverride.config.emitCoordinatorReceipts).toBe(false)
     }
 
     const reqBase: RunnerTurnRequest = {

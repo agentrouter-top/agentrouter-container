@@ -382,8 +382,11 @@ export function createWorkspaceCanvasController({
   let activeFile = null
   let activeMountCleanup = null
   let activeViewerHandle = null
+  let activeCtx = null
   let activeHeaderEl = null
+  let activeUpdateBannerEl = null
   let activeBodyHost = null
+  let canvasActivities = []
   let openToken = 0
   let chatWidthPct = loadSavedChatPct()
 
@@ -476,6 +479,65 @@ export function createWorkspaceCanvasController({
     }
     activeMountCleanup = null
     activeViewerHandle = null
+    activeCtx = null
+  }
+
+  function clearUpdateBanner() {
+    if (activeUpdateBannerEl) {
+      activeUpdateBannerEl.remove()
+      activeUpdateBannerEl = null
+    }
+  }
+
+  function getActivitiesForFile(targetFile) {
+    if (!targetFile || !Array.isArray(canvasActivities) || canvasActivities.length === 0) return []
+    const group = catalog.fileIdToGroup.get(targetFile.id)
+    const groupFileIds = new Set([targetFile.id])
+    if (group) {
+      for (const v of group.versions || []) {
+        if (v?.file?.id) groupFileIds.add(v.file.id)
+      }
+    }
+    const targetName = String(targetFile.filename || '').toLowerCase()
+    return canvasActivities.filter((act) => {
+      if (!act || act.action === 'idle') return false
+      if (act.targetId && groupFileIds.has(act.targetId)) return true
+      if (act.filename && targetName && act.filename.toLowerCase() === targetName) return true
+      return false
+    })
+  }
+
+  function renderHeaderActivityBadge(headerEl, targetFile) {
+    if (!headerEl || !targetFile) return
+    const slot = headerEl.querySelector('#canvas-header-activity-slot')
+    if (!slot) return
+    slot.textContent = ''
+    const matching = getActivitiesForFile(targetFile)
+    if (matching.length === 0) {
+      slot.classList.add('hidden')
+      return
+    }
+    slot.classList.remove('hidden')
+    const act = matching[0]
+    const pill = document.createElement('span')
+    pill.className = `canvas-header-activity-pill tone-${act.tone || 'neutral'}`
+    const dot = document.createElement('span')
+    dot.className = 'canvas-activity-dot'
+    dot.setAttribute('aria-hidden', 'true')
+    const actionLabel =
+      act.action === 'editing'
+        ? '修订中'
+        : act.action === 'reviewing'
+          ? '复核中'
+          : act.action === 'reading'
+            ? '查阅中'
+            : act.action === 'diff_ready'
+              ? '新版就绪'
+              : '协同中'
+    const txt = document.createElement('span')
+    txt.textContent = `${act.agentLabel || act.agentRole} ${actionLabel}${matching.length > 1 ? ` +${matching.length - 1}` : ''}`
+    pill.append(dot, txt)
+    slot.appendChild(pill)
   }
 
   function syncOpenClasses() {
@@ -490,6 +552,7 @@ export function createWorkspaceCanvasController({
     if (!isOpen && !activeFile) return
     openToken += 1
     unmountActiveViewer()
+    clearUpdateBanner()
     isOpen = false
     activeFile = null
     activeHeaderEl = null
@@ -818,6 +881,11 @@ export function createWorkspaceCanvasController({
     sizeNote.textContent = formatBytes(targetFile.bytes)
     metaSide.appendChild(sizeNote)
 
+    const activitySlot = document.createElement('span')
+    activitySlot.id = 'canvas-header-activity-slot'
+    activitySlot.className = 'canvas-header-activity-slot hidden'
+    metaSide.appendChild(activitySlot)
+
     const actionsSlot = existingActionsSlot || document.createElement('div')
     if (!existingActionsSlot) {
       actionsSlot.className = 'canvas-viewer-actions'
@@ -827,6 +895,7 @@ export function createWorkspaceCanvasController({
     toolsRow.append(metaSide, actionsSlot)
     header.appendChild(toolsRow)
 
+    renderHeaderActivityBadge(header, targetFile)
     revealActiveFileTab(tabsStrip)
 
     return {
@@ -961,6 +1030,7 @@ export function createWorkspaceCanvasController({
       }
     })
 
+    clearUpdateBanner()
     const ctx = {
       project,
       file: target,
@@ -969,6 +1039,7 @@ export function createWorkspaceCanvasController({
       events,
       annotationPresets,
       annotations: getAnnotationsForFile(target),
+      canvasActivities: getActivitiesForFile(target),
       versions: shell.versions,
       currentVersionLabel: shell.currentVersionLabel,
       previousVersionFile: shell.previousVersionEntry?.file || null,
@@ -1075,6 +1146,7 @@ export function createWorkspaceCanvasController({
       }
 
       activeViewerHandle = mountResult && typeof mountResult === 'object' ? mountResult : null
+      activeCtx = ctx
       if (mountResult && typeof mountResult.destroy === 'function') {
         activeMountCleanup = mountResult.destroy
       } else if (typeof mountResult === 'function') {
@@ -1219,17 +1291,113 @@ export function createWorkspaceCanvasController({
     return catalog.groups.find((g) => isCanvasPreviewableFile(g.latest.file))?.latest?.file || previewable[0]
   }
 
+  function setCanvasActivity(nextActivities = []) {
+    canvasActivities = Array.isArray(nextActivities) ? [...nextActivities] : []
+    if (isOpen && activeFile) {
+      if (activeHeaderEl) {
+        renderHeaderActivityBadge(activeHeaderEl, activeFile)
+      }
+      if (activeViewerHandle?.setCanvasActivity) {
+        activeViewerHandle.setCanvasActivity(getActivitiesForFile(activeFile))
+      }
+    }
+  }
+
+  function notifyFileUpdated(payload) {
+    if (!payload || !payload.fileId) return
+    invalidateBufferCache([payload.fileId, payload.previousFileId].filter(Boolean))
+    if (!isOpen || !activeFile || !paneEl) return
+
+    const headerInfo = refreshHeaderInPlace(activeFile)
+    if (headerInfo && activeCtx) {
+      activeCtx.versions = headerInfo.versions
+      activeCtx.currentVersionLabel = headerInfo.currentVersionLabel
+      activeCtx.previousVersionFile = headerInfo.previousVersionEntry?.file || null
+      activeCtx.previousVersionLabel = headerInfo.previousVersionEntry?.versionLabel || null
+      activeCtx.nextVersionFile = headerInfo.nextVersionEntry?.file || null
+      activeCtx.nextVersionLabel = headerInfo.nextVersionEntry?.versionLabel || null
+    }
+
+    const activeGroup = catalog.fileIdToGroup.get(activeFile.id)
+    const sameGroup =
+      activeFile.id === payload.fileId ||
+      (Boolean(payload.previousFileId) &&
+        (activeFile.id === payload.previousFileId ||
+          activeFile.version === `draft:${payload.previousFileId}`)) ||
+      Boolean(activeGroup?.versions?.some((v) => v.file.id === payload.fileId))
+
+    if (!sameGroup) return
+
+    clearUpdateBanner()
+    const hasUnsaved = Boolean(activeViewerHandle?.hasUnsavedChanges?.())
+    const banner = document.createElement('div')
+    banner.id = 'canvas-update-banner'
+    banner.className = 'canvas-update-banner'
+    banner.setAttribute('role', 'status')
+
+    const msg = document.createElement('span')
+    msg.className = 'canvas-update-msg'
+    const who = payload.agentLabel || '工作团队'
+    const ver = payload.version ? ` ${payload.version}` : ''
+    msg.textContent = hasUnsaved
+      ? `「${who}」已发布新版本${ver}（您当前的未保存草稿已保留）`
+      : `「${who}」已发布新版本${ver}`
+
+    const actions = document.createElement('div')
+    actions.className = 'canvas-update-actions'
+
+    const diffBtn = document.createElement('button')
+    diffBtn.type = 'button'
+    diffBtn.className = 'canvas-update-btn is-diff'
+    diffBtn.textContent = '查看红绿改动对比'
+    diffBtn.addEventListener('click', () => {
+      if (!activeViewerHandle?.hasUnsavedChanges?.() && activeFile?.id === payload.fileId && activeViewerHandle?.setDiffMode) {
+        clearUpdateBanner()
+        void activeViewerHandle.setDiffMode(true)
+      } else {
+        void openFile(payload.fileId, { diff: true, confirmIfDirty: true })
+      }
+    })
+
+    const switchBtn = document.createElement('button')
+    switchBtn.type = 'button'
+    switchBtn.className = 'canvas-update-btn is-switch'
+    switchBtn.textContent = '切换至新版'
+    switchBtn.addEventListener('click', () => {
+      void openFile(payload.fileId, { confirmIfDirty: true })
+    })
+
+    const closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.className = 'canvas-update-dismiss'
+    closeBtn.setAttribute('aria-label', '关闭提示')
+    closeBtn.textContent = '×'
+    closeBtn.addEventListener('click', () => clearUpdateBanner())
+
+    actions.append(diffBtn, switchBtn, closeBtn)
+    banner.append(msg, actions)
+    activeUpdateBannerEl = banner
+    if (activeBodyHost && activeBodyHost.parentNode === paneEl) {
+      paneEl.insertBefore(banner, activeBodyHost)
+    } else {
+      paneEl.appendChild(banner)
+    }
+  }
+
   return {
     setProjectContext,
     setSharedSpaces,
     setAnnotations,
     upsertAnnotation,
+    setCanvasActivity,
+    notifyFileUpdated,
     invalidateBufferCache,
     openFile,
     openAndFocus,
     close,
     isOpen: () => isOpen,
     getActiveFile: () => activeFile,
+    getActiveViewerHandle: () => activeViewerHandle,
     getPreviewableFiles,
     getDefaultOpenFile,
   }

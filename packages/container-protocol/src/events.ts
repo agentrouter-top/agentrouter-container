@@ -124,6 +124,132 @@ export const AnnotationResolutionEventBodySchema = z.object({
 })
 export type AnnotationResolutionEventBody = z.infer<typeof AnnotationResolutionEventBodySchema>
 
+export const CoordinatorReceiptStageSchema = z.enum([
+  'received',
+  'triaging',
+  'dispatching',
+  'replying',
+])
+export type CoordinatorReceiptStage = z.infer<typeof CoordinatorReceiptStageSchema>
+
+export const CoordinatorReceiptEventBodySchema = z.object({
+  kind: z.literal('coordinator_receipt'),
+  stage: CoordinatorReceiptStageSchema,
+  replyToSeq: z.number().int().positive().optional(),
+  summary: z.string().max(1000).optional(),
+  specialistCount: z.number().int().nonnegative().optional(),
+  waveId: z.string().min(1).max(128).optional(),
+  lane: EventLaneSchema.optional(),
+  meta: z.record(z.string(), z.unknown()).optional(),
+})
+export type CoordinatorReceiptEventBody = z.infer<typeof CoordinatorReceiptEventBodySchema>
+
+export const SpecialistActivityStatusSchema = z.enum([
+  'queued',
+  'working',
+  'reviewing',
+  'rejected',
+  'revising',
+  'done',
+  'error',
+])
+export type SpecialistActivityStatus = z.infer<typeof SpecialistActivityStatusSchema>
+
+export const TeamActivityEventBodySchema = z.object({
+  kind: z.literal('team_activity'),
+  agentRole: z.string().min(1).max(64),
+  agentLabel: z.string().min(1).max(120).optional(),
+  status: SpecialistActivityStatusSchema,
+  waveId: z.string().min(1).max(128).optional(),
+  dispatchId: z.string().min(1).max(128).optional(),
+  taskType: z.string().min(1).max(64).optional(),
+  targetScope: z.string().max(256).optional(),
+  targetFileId: z.string().min(1).max(128).optional(),
+  targetSection: z.string().max(256).optional(),
+  annotationIds: z.array(z.string().min(1)).max(100).optional(),
+  summary: z.string().min(1).max(2000),
+  progress: z.number().int().min(0).max(100).optional(),
+  lane: EventLaneSchema.optional(),
+})
+export type TeamActivityEventBody = z.infer<typeof TeamActivityEventBodySchema>
+
+export const AgentHandoffEventBodySchema = z.object({
+  kind: z.literal('agent_handoff'),
+  fromRole: z.string().min(1).max(64),
+  fromLabel: z.string().min(1).max(120).optional(),
+  toRole: z.string().min(1).max(64),
+  toLabel: z.string().min(1).max(120).optional(),
+  waveId: z.string().min(1).max(128).optional(),
+  dispatchId: z.string().min(1).max(128).optional(),
+  reason: z.string().min(1).max(2000),
+  targetSection: z.string().max(256).optional(),
+  artifactIds: z.array(z.string().min(1)).max(50).optional(),
+  annotationIds: z.array(z.string().min(1)).max(100).optional(),
+  lane: EventLaneSchema.optional(),
+})
+export type AgentHandoffEventBody = z.infer<typeof AgentHandoffEventBodySchema>
+
+export const AgentChallengeOutcomeSchema = z.enum([
+  'rejected',
+  'rewrite_requested',
+  'verified',
+  'resolved',
+])
+export type AgentChallengeOutcome = z.infer<typeof AgentChallengeOutcomeSchema>
+
+export const AgentChallengeEventBodySchema = z.object({
+  kind: z.literal('agent_challenge'),
+  challengerRole: z.string().min(1).max(64),
+  challengerLabel: z.string().min(1).max(120).optional(),
+  targetRole: z.string().min(1).max(64),
+  targetLabel: z.string().min(1).max(120).optional(),
+  outcome: AgentChallengeOutcomeSchema,
+  severity: z.enum(['minor', 'major', 'blocking']).default('major'),
+  waveId: z.string().min(1).max(128).optional(),
+  dispatchId: z.string().min(1).max(128).optional(),
+  targetFileId: z.string().min(1).max(128).optional(),
+  targetSection: z.string().max(256).optional(),
+  annotationIds: z.array(z.string().min(1)).max(100).optional(),
+  issueSummary: z.string().min(1).max(2000),
+  rewriteInstruction: z.string().max(2000).optional(),
+  round: z.number().int().positive().default(1),
+  lane: EventLaneSchema.optional(),
+})
+export type AgentChallengeEventBody = z.infer<typeof AgentChallengeEventBodySchema>
+
+export const CanvasActivityEventBodySchema = z.object({
+  kind: z.literal('canvas_activity'),
+  agentRole: z.string().min(1).max(64),
+  agentLabel: z.string().min(1).max(120).optional(),
+  action: z.enum(['reading', 'editing', 'reviewing', 'diff_ready', 'idle']),
+  targetKind: z.enum(['file', 'space_file']).default('file'),
+  targetId: z.string().min(1).max(128).optional(),
+  filename: z.string().min(1).max(260).optional(),
+  sectionTitle: z.string().max(300).optional(),
+  annotationIds: z.array(z.string().min(1)).max(100).optional(),
+  waveId: z.string().min(1).max(128).optional(),
+  dispatchId: z.string().min(1).max(128).optional(),
+  summary: z.string().max(1000).optional(),
+  lane: EventLaneSchema.optional(),
+})
+export type CanvasActivityEventBody = z.infer<typeof CanvasActivityEventBodySchema>
+
+export const FileUpdatedEventBodySchema = z.object({
+  kind: z.literal('file_updated'),
+  fileId: z.string().min(1).max(128),
+  filename: z.string().min(1).max(260),
+  area: z.enum(['inputs', 'working', 'deliverables']).optional(),
+  version: z.string().max(64).optional(),
+  previousFileId: z.string().min(1).max(128).optional(),
+  previousVersion: z.string().max(64).optional(),
+  agentRole: z.string().min(1).max(64).optional(),
+  agentLabel: z.string().min(1).max(120).optional(),
+  summary: z.string().max(1000).optional(),
+  waveId: z.string().min(1).max(128).optional(),
+  lane: EventLaneSchema.optional(),
+})
+export type FileUpdatedEventBody = z.infer<typeof FileUpdatedEventBodySchema>
+
 export const EventPayloadSchema = z.discriminatedUnion('kind', [
   TextEventBodySchema,
   MilestoneEventBodySchema,
@@ -132,6 +258,12 @@ export const EventPayloadSchema = z.discriminatedUnion('kind', [
   AnnotationEventBodySchema,
   AnnotationBatchEventBodySchema,
   AnnotationResolutionEventBodySchema,
+  CoordinatorReceiptEventBodySchema,
+  TeamActivityEventBodySchema,
+  AgentHandoffEventBodySchema,
+  AgentChallengeEventBodySchema,
+  CanvasActivityEventBodySchema,
+  FileUpdatedEventBodySchema,
 ])
 export type EventPayload = z.infer<typeof EventPayloadSchema>
 
@@ -145,9 +277,19 @@ export const ProjectEventSchema = z.object({
 })
 export type ProjectEvent = z.infer<typeof ProjectEventSchema>
 
+export const PostAgentEventActorInputSchema = z.object({
+  name: z.string().max(120).optional(),
+  agentRole: z.string().min(1).max(64).optional(),
+  agentLabel: z.string().min(1).max(120).optional(),
+  waveId: z.string().min(1).max(128).optional(),
+  dispatchId: z.string().min(1).max(128).optional(),
+})
+export type PostAgentEventActorInput = z.infer<typeof PostAgentEventActorInputSchema>
+
 /** Input accepted by POST /api/bridge/v1/projects/:projectId/events */
 export const PostAgentEventInputSchema = z.object({
   idempotencyKey: z.string().min(1).max(128).optional(),
+  actor: PostAgentEventActorInputSchema.optional(),
   payload: z.discriminatedUnion('kind', [
     TextEventBodySchema,
     MilestoneEventBodySchema,
@@ -156,6 +298,12 @@ export const PostAgentEventInputSchema = z.object({
       cardId: z.string().min(1).optional(),
       card: InteractiveCardSchema,
     }),
+    CoordinatorReceiptEventBodySchema,
+    TeamActivityEventBodySchema,
+    AgentHandoffEventBodySchema,
+    AgentChallengeEventBodySchema,
+    CanvasActivityEventBodySchema,
+    FileUpdatedEventBodySchema,
   ]),
 })
 export type PostAgentEventInput = z.input<typeof PostAgentEventInputSchema>

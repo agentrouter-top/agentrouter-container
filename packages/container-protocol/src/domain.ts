@@ -7,6 +7,7 @@ import {
   type BillingMode,
   type UsageQuotaPolicy,
 } from './catalog.ts'
+import { CoordinatorReceiptStageSchema } from './events.ts'
 
 export const CREDITS_PER_YUAN = 100 as const
 
@@ -47,12 +48,56 @@ export const PAYMENT_STATUSES = ['unpaid', 'held', 'paid', 'waived'] as const
 export const PaymentStatusSchema = z.enum(PAYMENT_STATUSES)
 export type PaymentStatus = z.infer<typeof PaymentStatusSchema>
 
+export const StudioSpecialistRuntimeStatusSchema = z.object({
+  role: z.string().min(1).max(64),
+  label: z.string().min(1).max(120),
+  state: z
+    .enum(['idle', 'queued', 'working', 'reviewing', 'rejected', 'revising', 'done', 'error'])
+    .default('idle'),
+  dispatchId: z.string().min(1).max(128).optional(),
+  waveId: z.string().min(1).max(128).optional(),
+  taskType: z.string().min(1).max(64).optional(),
+  targetFileId: z.string().min(1).max(128).optional(),
+  targetSection: z.string().max(256).optional(),
+  annotationIds: z.array(z.string().min(1)).max(100).optional(),
+  summary: z.string().max(500).nullable().optional(),
+  round: z.number().int().positive().optional(),
+  updatedAt: z.string().datetime().optional(),
+})
+export type StudioSpecialistRuntimeStatus = z.infer<typeof StudioSpecialistRuntimeStatusSchema>
+
+export const StudioActiveWaveSchema = z.object({
+  waveId: z.string().min(1).max(128),
+  phase: z
+    .enum([
+      'triaging',
+      'dispatching',
+      'executing',
+      'qa_review',
+      'rewriting',
+      'assembling',
+      'completed',
+      'error',
+    ])
+    .default('executing'),
+  summary: z.string().max(500).optional(),
+  startedAt: z.string().datetime().optional(),
+  updatedAt: z.string().datetime().optional(),
+  totalJobs: z.number().int().nonnegative().default(0),
+  completedJobs: z.number().int().nonnegative().default(0),
+  rejectedCount: z.number().int().nonnegative().default(0),
+})
+export type StudioActiveWave = z.infer<typeof StudioActiveWaveSchema>
+
 export const StudioStatusSummarySchema = z.object({
   state: z.enum(['idle', 'running']).default('idle'),
   taskType: z.string().min(1).nullable().default(null),
   summary: z.string().nullable().default(null),
   startedAt: z.string().datetime().nullable().default(null),
   updatedAt: z.string().datetime().nullable().default(null),
+  coordinatorStage: CoordinatorReceiptStageSchema.nullable().optional(),
+  activeWave: StudioActiveWaveSchema.nullable().optional(),
+  specialists: z.array(StudioSpecialistRuntimeStatusSchema).optional(),
 })
 export type StudioStatusSummary = z.infer<typeof StudioStatusSummarySchema>
 

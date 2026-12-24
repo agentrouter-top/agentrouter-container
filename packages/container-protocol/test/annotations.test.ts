@@ -209,10 +209,20 @@ describe('container-protocol annotations, presets, event payloads & bridge profi
     })
     expect(wrappedEvent.payload.kind).toBe('annotation_resolution')
 
-    // PostAgentEventInputSchema MUST reject annotation/annotation_batch/annotation_resolution
+    // PostAgentEventInputSchema MUST reject annotation/annotation_batch/annotation_resolution/card_response
     expect(PostAgentEventInputSchema.safeParse({ payload: annPayload }).success).toBe(false)
     expect(PostAgentEventInputSchema.safeParse({ payload: batchPayload }).success).toBe(false)
     expect(PostAgentEventInputSchema.safeParse({ payload: resolvePayload }).success).toBe(false)
+    expect(
+      PostAgentEventInputSchema.safeParse({
+        payload: {
+          kind: 'card_response',
+          cardId: 'crd_1',
+          cardType: 'approval_gate',
+          action: 'approve',
+        },
+      }).success,
+    ).toBe(false)
   })
 
   it('validates bridge agent-profile, annotation CRUD/resolve, and draft save schemas', () => {
@@ -307,6 +317,8 @@ describe('container-protocol annotations, presets, event payloads & bridge profi
       'events.ts',
       'catalog.ts',
       'bridge.ts',
+      'cards.ts',
+      'domain.ts',
     ]
     const forbidden = /\b(bid|tender|tiptap|docx|pdf)\b|标书/i
     for (const file of coreFiles) {

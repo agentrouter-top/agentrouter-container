@@ -22,9 +22,11 @@ import {
   formatYuanShort,
   getUsageSummary,
   hasActiveMonthlyPass,
+  isNonChatEventKind,
   isPaygContainer,
   isProjectClosed,
   isProjectQuotaBlocked,
+  isSubstantiveAgentReply,
   isUploadLocked,
   isZeroCostContainer,
   state,
@@ -41,6 +43,13 @@ import {
   renderStudioProgressDrawer,
   renderStudioStrip,
 } from './modules/studio-status.js'
+import {
+  deriveTeamState,
+  formatElapsedCompact,
+  renderCoordinatorReceiptCard,
+  renderLiveOpsFeed,
+  renderLiveTeamBar,
+} from './modules/team-ops.js'
 import {
   isVoiceAttachment,
   renderVoiceBubble,
@@ -61,6 +70,9 @@ let storefront = null
 let workspaceCanvas = null
 let sendingMessage = false
 let timelineFocusTimer = null
+let fallbackPollTimer = null
+let fallbackPollInFlight = false
+let receiptTickTimer = null
 const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
 
 const TIMELINE_ANNOTATION_STATUS_LABELS = {
@@ -271,18 +283,25 @@ function setViewMode(mode) {
 
   if (mode !== 'workroom') {
     stopActiveVoicePlayback()
+    stopFallbackPolling()
+    stopReceiptTickTimer()
     workspaceCanvas?.close()
     clearComposerQuote()
     state.closeSse?.()
     state.closeSse = null
+    state.sseStatus = 'idle'
     state.studioStatus = null
     state.usageSummary = null
+    state.coordinatorReceiptState = null
     renderStudioStrip(el('studio-status-strip'), {
       project: null,
       definition: state.definition,
       studioStatus: null,
     })
+    renderLiveTeamBar(el('live-team-bar'), { specialists: [] })
+    renderLiveOpsFeed(el('live-ops-feed'), { opsFeed: [] })
   }
+  renderComposerRetryBar()
   renderQuotaSurfaces()
   updateComposerLockAndDisabled()
   updateOpenCanvasButton()
@@ -948,21 +967,133 @@ async function createOrGetConsultProject(seedText) {
   return { project: created.project, isNewlyCreated: true }
 }
 
-// ---- Project Opening, SSE & Timeline ---------------------------------------------------------------------
+// ---- Project Opening, SSE, Fallback Poll & Timeline ------------------------------------------------------
+
+function stopFallbackPolling() {
+  if (fallbackPollTimer) {
+    clearInterval(fallbackPollTimer)
+    fallbackPollTimer = null
+  }
+  fallbackPollInFlight = false
+}
+
+function stopReceiptTickTimer() {
+  if (receiptTickTimer) {
+    clearInterval(receiptTickTimer)
+    receiptTickTimer = null
+  }
+}
+
+function shouldPollFallback() {
+  if (!state.activeProjectId || state.viewMode !== 'workroom') return false
+  return Boolean(
+    state.awaitingFrontdesk ||
+      state.studioStatus?.state === 'running' ||
+      state.sseStatus === 'reconnecting',
+  )
+}
+
+async function runFallbackEventsPoll() {
+  if (fallbackPollInFlight || !state.activeProjectId || state.viewMode !== 'workroom') return
+  fallbackPollInFlight = true
+  try {
+    const res = await api.getProjectEvents(state.activeProjectId, state.lastSeq)
+    const incoming = Array.isArray(res?.events) ? res.events : []
+    if (incoming.length > 0) {
+      let anyChatChange = false
+      let anyFileUpdated = false
+      for (const evt of incoming) {
+        const resApply = applyIncomingProjectEvent(evt)
+        if (resApply.added) {
+          if (resApply.isFileUpdated) anyFileUpdated = true
+          anyChatChange = true
+        }
+      }
+      if (anyChatChange) {
+        renderTeamOpsSurfaces()
+        renderTimeline()
+        refreshFrontdeskIndicator()
+        if (!anyFileUpdated) {
+          void refreshActiveProjectMeta()
+        }
+      }
+    }
+    ensureFallbackPolling()
+  } catch {
+    // Non-fatal; next interval or SSE will recover
+  } finally {
+    fallbackPollInFlight = false
+  }
+}
+
+function ensureFallbackPolling() {
+  if (!shouldPollFallback()) {
+    stopFallbackPolling()
+    return
+  }
+  if (!fallbackPollTimer) {
+    fallbackPollTimer = setInterval(() => {
+      void runFallbackEventsPoll()
+    }, 2500)
+  }
+}
+
+function applyIncomingProjectEvent(evt) {
+  if (!evt || typeof evt.seq !== 'number') return { added: false }
+  if (state.events.some((existing) => existing.seq === evt.seq)) {
+    return { added: false }
+  }
+  state.events.push(evt)
+  state.events.sort((a, b) => a.seq - b.seq)
+  state.lastSeq = Math.max(state.lastSeq, evt.seq)
+  state.closeSse?.updateCursor?.(state.lastSeq)
+
+  const kind = evt.payload?.kind
+  if (isSubstantiveAgentReply(evt)) {
+    state.awaitingFrontdesk = false
+    state.coordinatorReceiptState = null
+  } else if (kind === 'coordinator_receipt') {
+    state.coordinatorReceiptState = {
+      ...evt.payload,
+      active: true,
+      startedAt: state.coordinatorReceiptState?.startedAt || evt.createdAt,
+    }
+  } else if (kind === 'file_updated' && evt.payload?.fileId) {
+    workspaceCanvas?.invalidateBufferCache?.([evt.payload.fileId, evt.payload.previousFileId])
+    void refreshActiveProjectMeta({ syncEvents: true }).then(() => {
+      workspaceCanvas?.notifyFileUpdated?.(evt.payload)
+    })
+  }
+
+  return {
+    added: true,
+    isFileUpdated: kind === 'file_updated',
+    isNonChat: isNonChatEventKind(kind),
+  }
+}
 
 function connectWorkroomSse(projectId) {
   state.closeSse?.()
+  state.sseStatus = 'connecting'
   state.closeSse = api.connectProjectSse(projectId, state.lastSeq, {
+    onStatusChange: (nextStatus) => {
+      state.sseStatus = nextStatus
+      renderTeamOpsSurfaces()
+      ensureFallbackPolling()
+    },
+    onError: () => {
+      ensureFallbackPolling()
+    },
     onEvent: (evt) => {
-      if (state.events.some((existing) => existing.seq === evt.seq)) return
-      state.events.push(evt)
-      state.events.sort((a, b) => a.seq - b.seq)
-      state.lastSeq = Math.max(state.lastSeq, evt.seq)
-      if (evt.actor?.role === 'agent') {
-        state.awaitingFrontdesk = false
-      }
+      const applied = applyIncomingProjectEvent(evt)
+      if (!applied.added) return
+      renderTeamOpsSurfaces()
       renderTimeline()
-      void refreshActiveProjectMeta()
+      refreshFrontdeskIndicator()
+      ensureFallbackPolling()
+      if (!applied.isFileUpdated) {
+        void refreshActiveProjectMeta({ syncEvents: evt.payload?.kind === 'annotation_resolution' })
+      }
     },
     onAnnotationEvent: (data) => {
       if (data && data.projectId === state.activeProjectId && data.annotation) {
@@ -977,13 +1108,24 @@ function connectWorkroomSse(projectId) {
         if (state.activeProject) {
           state.activeProject.studioStatus = state.studioStatus
         }
+        if (data.studioStatus?.coordinatorStage && state.awaitingFrontdesk) {
+          state.coordinatorReceiptState = {
+            ...(state.coordinatorReceiptState || {}),
+            stage: data.studioStatus.coordinatorStage,
+            active: true,
+            startedAt: state.coordinatorReceiptState?.startedAt || new Date().toISOString(),
+          }
+        }
         renderStudioStrip(el('studio-status-strip'), {
           project: state.activeProject,
           definition: state.definition,
           studioStatus: state.studioStatus,
           onOpenProgress: () => openStudioProgressDrawer('project'),
         })
+        renderTeamOpsSurfaces()
+        renderTimeline()
         renderCurrentStudioDrawer()
+        ensureFallbackPolling()
       }
     },
     onUsageStatus: (data) => {
@@ -1001,6 +1143,7 @@ function connectWorkroomSse(projectId) {
       }
     },
   })
+  ensureFallbackPolling()
 }
 
 async function openProject(projectId) {
@@ -1024,6 +1167,8 @@ async function openProject(projectId) {
   state.studioStatus = detail.project?.studioStatus || null
   state.usageSummary = detail.project?.usageSummary || null
   state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false)
+  state.coordinatorReceiptState = null
+  state.liveOpsExpanded = false
 
   workspaceCanvas?.setProjectContext({
     project: state.activeProject,
@@ -1071,18 +1216,36 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
   state.usageSummary = detail.project?.usageSummary || null
   const nowBlocked = isProjectQuotaBlocked(state.activeProject)
 
+  const updatedFilePayloads = []
   if (syncEvents && Array.isArray(detail.events)) {
     let added = false
     for (const evt of detail.events) {
       if (!state.events.some((existing) => existing.seq === evt.seq)) {
         state.events.push(evt)
         added = true
+        if (evt.payload?.kind === 'coordinator_receipt') {
+          state.coordinatorReceiptState = {
+            ...evt.payload,
+            active: true,
+            startedAt: state.coordinatorReceiptState?.startedAt || evt.createdAt,
+          }
+        } else if (evt.payload?.kind === 'file_updated' && evt.payload?.fileId) {
+          workspaceCanvas?.invalidateBufferCache?.([
+            evt.payload.fileId,
+            evt.payload.previousFileId,
+          ])
+          updatedFilePayloads.push(evt.payload)
+        }
       }
     }
     if (added) {
       state.events.sort((a, b) => a.seq - b.seq)
       state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), state.lastSeq)
+      state.closeSse?.updateCursor?.(state.lastSeq)
       state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, sendingMessage)
+      if (!state.awaitingFrontdesk) {
+        state.coordinatorReceiptState = null
+      }
       renderTimeline()
     }
   }
@@ -1092,6 +1255,9 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
   }
 
   renderWorkroomChrome()
+  for (const fp of updatedFilePayloads) {
+    workspaceCanvas?.notifyFileUpdated?.(fp)
+  }
   if (prevBlocked !== nowBlocked) {
     renderTimeline()
   }
@@ -1179,7 +1345,99 @@ function renderWorkroomChrome() {
     onOpenProgress: () => openStudioProgressDrawer('project'),
   })
 
+  const teamState = renderTeamOpsSurfaces()
   renderCurrentStudioDrawer()
+  ensureFallbackPolling()
+  return teamState
+}
+
+function renderTeamOpsSurfaces() {
+  if (!state.activeProject || state.viewMode !== 'workroom') {
+    stopReceiptTickTimer()
+    renderLiveTeamBar(el('live-team-bar'), { specialists: [] })
+    renderLiveOpsFeed(el('live-ops-feed'), { opsFeed: [] })
+    return {
+      specialists: [],
+      activeSpecialists: [],
+      coordinatorReceipt: null,
+      opsFeed: [],
+      canvasActivities: [],
+    }
+  }
+
+  const teamState = deriveTeamState({
+    definition: state.definition,
+    studioStatus: state.studioStatus,
+    events: state.events,
+    awaitingFrontdesk: state.awaitingFrontdesk,
+    coordinatorReceiptState: state.coordinatorReceiptState,
+  })
+  state.canvasActivities = teamState.canvasActivities
+
+  const handleJump = (fileOrId, item, opts = {}) => {
+    if (!fileOrId) return
+    if (item?.targetSection || (Array.isArray(item?.annotationIds) && item.annotationIds.length > 0)) {
+      const firstAnnId = item.annotationIds?.[0] || null
+      const matchedAnn = firstAnnId
+        ? getAnnotationList().find((a) => a.id === firstAnnId)
+        : null
+      if (matchedAnn?.anchor) {
+        void workspaceCanvas?.openAndFocus(fileOrId, { ...matchedAnn.anchor, annotationId: matchedAnn.id })
+        return
+      }
+      if (item?.targetSection && !opts.diff) {
+        void workspaceCanvas?.openAndFocus(fileOrId, {
+          targetKind: 'file',
+          targetId: fileOrId,
+          locator: { kind: 'section', sectionTitle: item.targetSection },
+        })
+        return
+      }
+    }
+    openFileInWorkspaceCanvas(fileOrId, opts)
+  }
+
+  renderLiveTeamBar(el('live-team-bar'), {
+    specialists: teamState.specialists,
+    sseStatus: state.sseStatus,
+    opsCount: teamState.opsFeed.length,
+    opsExpanded: state.liveOpsExpanded,
+    onToggleOps: () => {
+      state.liveOpsExpanded = !state.liveOpsExpanded
+      renderTeamOpsSurfaces()
+    },
+    onJumpToFile: handleJump,
+  })
+
+  renderLiveOpsFeed(el('live-ops-feed'), {
+    opsFeed: teamState.opsFeed,
+    expanded: state.liveOpsExpanded,
+    onToggleExpand: () => {
+      state.liveOpsExpanded = !state.liveOpsExpanded
+      renderTeamOpsSurfaces()
+    },
+    onJumpToFile: handleJump,
+  })
+
+  workspaceCanvas?.setCanvasActivity?.(teamState.canvasActivities)
+
+  if (teamState.coordinatorReceipt) {
+    if (!receiptTickTimer) {
+      receiptTickTimer = setInterval(() => {
+        const timerEl = document.querySelector('#coordinator-receipt-card [data-crc-timer]')
+        const cardEl = el('coordinator-receipt-card')
+        if (!timerEl || !cardEl) {
+          stopReceiptTickTimer()
+          return
+        }
+        timerEl.textContent = formatElapsedCompact(cardEl.dataset.startedAt)
+      }, 1000)
+    }
+  } else {
+    stopReceiptTickTimer()
+  }
+
+  return teamState
 }
 
 function renderCurrentStudioDrawer() {
@@ -1385,10 +1643,99 @@ function isAutoVoicePlaceholderBody(body, attachments) {
   return /^\[语音消息(?:\s+\d+["”']?)?\]$/.test(trimmed) || trimmed === ''
 }
 
+function getFailedMessagesForCurrentView() {
+  const list = Array.isArray(state.failedMessages) ? state.failedMessages : []
+  if (state.viewMode === 'workroom' && state.activeProjectId) {
+    return list.filter((m) => !m.projectId || m.projectId === state.activeProjectId)
+  }
+  return list
+}
+
+function buildFailedMessageCard(entry, { compact = false } = {}) {
+  const card = document.createElement('div')
+  card.className = `failed-msg-card${compact ? ' is-compact' : ''}`
+  card.dataset.failedLocalId = entry.localId
+
+  const textWrap = document.createElement('div')
+  textWrap.className = 'failed-msg-copy'
+
+  const head = document.createElement('div')
+  head.className = 'failed-msg-head'
+  const badge = document.createElement('span')
+  badge.className = 'failed-msg-badge'
+  badge.textContent = '发送失败'
+  const errNote = document.createElement('span')
+  errNote.className = 'failed-msg-err'
+  errNote.textContent = entry.errorMessage || '网络波动导致未能送达，草稿与附件已为您保留'
+  head.append(badge, errNote)
+
+  const preview = document.createElement('div')
+  preview.className = 'failed-msg-preview'
+  const attNote =
+    entry.attachments?.length > 0
+      ? `（含 ${entry.attachments.length} 个已上传附件）`
+      : entry.pendingFiles?.length > 0
+        ? `（含 ${entry.pendingFiles.length} 个待传附件）`
+        : ''
+  preview.textContent = `${entry.body || ''}${attNote}`.trim()
+
+  textWrap.append(head, preview)
+
+  const actions = document.createElement('div')
+  actions.className = 'failed-msg-actions'
+
+  const retryBtn = document.createElement('button')
+  retryBtn.type = 'button'
+  retryBtn.className = 'btn btn-primary btn-touch failed-retry-btn'
+  retryBtn.disabled = Boolean(entry.retrying)
+  retryBtn.textContent = entry.retrying ? '正在重发…' : '重新发送'
+  retryBtn.addEventListener('click', () => {
+    void retryFailedMessage(entry.localId)
+  })
+
+  const discardBtn = document.createElement('button')
+  discardBtn.type = 'button'
+  discardBtn.className = 'btn btn-ghost btn-touch failed-discard-btn'
+  discardBtn.disabled = Boolean(entry.retrying)
+  discardBtn.textContent = '放弃'
+  discardBtn.addEventListener('click', () => {
+    discardFailedMessage(entry.localId)
+  })
+
+  actions.append(retryBtn, discardBtn)
+  card.append(textWrap, actions)
+  return card
+}
+
+function renderComposerRetryBar() {
+  const bar = el('composer-retry-bar')
+  if (!bar) return
+  bar.replaceChildren()
+  const items = getFailedMessagesForCurrentView()
+  // On welcome view, #timeline is hidden, so #composer-retry-bar is the primary persistent surface;
+  // on workroom view, also show in #composer-retry-bar so even if scrolled up, retry stays visible.
+  if (items.length === 0 || (state.viewMode !== 'welcome' && state.viewMode !== 'workroom')) {
+    bar.classList.add('hidden')
+    return
+  }
+  bar.classList.remove('hidden')
+  for (const entry of items) {
+    bar.appendChild(buildFailedMessageCard(entry, { compact: true }))
+  }
+}
+
 function renderTimeline() {
   const timeline = el('timeline')
+  renderComposerRetryBar()
   if (!timeline) return
+  const scrollBox = el('timeline-scroll')
+  const wasNearBottom = scrollBox
+    ? scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight <= 140
+    : true
   timeline.textContent = ''
+
+  const teamState = renderTeamOpsSurfaces()
+  const failedForTimeline = getFailedMessagesForCurrentView()
 
   const respondedCardIds = new Set()
   for (const evt of state.events) {
@@ -1397,7 +1744,7 @@ function renderTimeline() {
     }
   }
 
-  if (state.events.length === 0) {
+  if (state.events.length === 0 && !teamState.coordinatorReceipt && failedForTimeline.length === 0) {
     const empty = document.createElement('div')
     empty.className = 'milestone-pill'
     empty.textContent = '已进入专属交付空间，顾问正在为您查看需求…'
@@ -1409,6 +1756,10 @@ function renderTimeline() {
     const role = evt.actor?.role || 'system'
     const payload = evt.payload
     const lane = payload?.lane || (role === 'agent' ? 'frontdesk' : role)
+
+    if (isNonChatEventKind(payload?.kind)) {
+      continue
+    }
 
     if (payload.kind === 'milestone') {
       const pill = document.createElement('div')
@@ -1739,6 +2090,8 @@ function renderTimeline() {
           cardId: payload.cardId,
           card: payload.card,
           isResponded,
+          actor: evt.actor || null,
+          eventSeq: evt.seq,
           project: state.activeProject,
           definition: state.definition,
           events: state.events,
@@ -1756,15 +2109,173 @@ function renderTimeline() {
     timeline.appendChild(row)
   }
 
-  const scrollBox = el('timeline-scroll')
+  if (teamState.coordinatorReceipt) {
+    const receiptCard = renderCoordinatorReceiptCard({
+      receipt: teamState.coordinatorReceipt,
+      onJumpToFile: (fileId) => openFileInWorkspaceCanvas(fileId),
+    })
+    if (receiptCard) {
+      timeline.appendChild(receiptCard)
+    }
+  }
+
+  for (const failed of failedForTimeline) {
+    timeline.appendChild(buildFailedMessageCard(failed))
+  }
+
   if (scrollBox) {
     // On a brand-new single-event opening timeline (e.g. starter template guidance), keep scroll at top
     // so mobile viewports read the full opening guidance + template launch card cleanly without top clipping.
-    scrollBox.scrollTop = state.events.length <= 1 ? 0 : scrollBox.scrollHeight
+    if (state.events.length <= 1 && !teamState.coordinatorReceipt && failedForTimeline.length === 0) {
+      scrollBox.scrollTop = 0
+    } else if (wasNearBottom || Boolean(teamState.coordinatorReceipt) || failedForTimeline.length > 0) {
+      scrollBox.scrollTop = scrollBox.scrollHeight
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (scrollBox.isConnected) {
+            scrollBox.scrollTop = scrollBox.scrollHeight
+          }
+        })
+      }
+    }
   }
 }
 
-// ---- Actions: Chat, Voice, Cards, Payment, Quick Upload --------------------------------------------------
+// ---- Actions: Chat, Voice, Persistent Retry, Cards, Payment, Quick Upload --------------------------------
+
+function recordFailedMessage(entry) {
+  if (!Array.isArray(state.failedMessages)) state.failedMessages = []
+  const idx = state.failedMessages.findIndex((m) => m.localId === entry.localId)
+  if (idx >= 0) {
+    state.failedMessages[idx] = entry
+  } else {
+    state.failedMessages.push(entry)
+  }
+  renderComposerRetryBar()
+  if (state.viewMode === 'workroom') {
+    renderTimeline()
+  }
+}
+
+function discardFailedMessage(localId) {
+  if (!Array.isArray(state.failedMessages)) return
+  state.failedMessages = state.failedMessages.filter((m) => m.localId !== localId)
+  renderComposerRetryBar()
+  if (state.viewMode === 'workroom') {
+    renderTimeline()
+  }
+}
+
+async function retryFailedMessage(localId) {
+  const entry = (state.failedMessages || []).find((m) => m.localId === localId)
+  if (!entry || entry.retrying || sendingMessage) return
+
+  entry.retrying = true
+  renderComposerRetryBar()
+  if (state.viewMode === 'workroom') renderTimeline()
+
+  sendingMessage = true
+  refreshFrontdeskIndicator()
+
+  try {
+    let targetProjectId = entry.projectId || state.activeProjectId
+    let isNewlyCreated = false
+    let res = null
+
+    try {
+      if (!targetProjectId) {
+        const created = await createOrGetConsultProject(
+          entry.body || entry.pendingFiles?.[0]?.name || (entry.isVoice ? '语音咨询需求' : '新项目委托'),
+        )
+        targetProjectId = created.project.id
+        isNewlyCreated = created.isNewlyCreated
+        entry.projectId = targetProjectId
+      }
+
+      const attachments = Array.isArray(entry.attachments) ? [...entry.attachments] : []
+      if (entry.isVoice && entry.voiceBlob && attachments.length === 0) {
+        const up = await api.uploadVoiceBlob(targetProjectId, entry.voiceBlob, entry.voiceMimeType)
+        attachments.push({
+          fileId: up.file.id,
+          filename: up.file.filename,
+          mimeType: up.file.mimeType,
+          bytes: up.file.bytes,
+          kind: 'voice',
+          durationMs: entry.durationMs,
+        })
+        entry.attachments = attachments
+      } else if (Array.isArray(entry.pendingFiles) && entry.pendingFiles.length > 0) {
+        const remaining = []
+        for (let i = 0; i < entry.pendingFiles.length; i += 1) {
+          const f = entry.pendingFiles[i]
+          try {
+            const up = await api.uploadProjectFile(targetProjectId, f, null)
+            attachments.push({
+              fileId: up.file.id,
+              filename: up.file.filename,
+              mimeType: up.file.mimeType,
+              bytes: up.file.bytes,
+              kind: 'file',
+            })
+          } catch (uploadErr) {
+            remaining.push(...entry.pendingFiles.slice(i))
+            entry.attachments = attachments
+            entry.pendingFiles = remaining
+            throw uploadErr
+          }
+        }
+        entry.attachments = attachments
+        entry.pendingFiles = []
+      }
+
+      res = await api.postProjectMessage(targetProjectId, {
+        body: entry.body,
+        format: entry.format || 'plain',
+        attachments,
+        quote: entry.quote || undefined,
+        idempotencyKey: entry.idempotencyKey,
+      })
+    } catch (sendErr) {
+      entry.retrying = false
+      entry.errorMessage = sendErr?.message || '重新发送失败，请稍后再试'
+      renderComposerRetryBar()
+      if (state.viewMode === 'workroom') renderTimeline()
+      showToast(entry.errorMessage, 'warn')
+      return
+    }
+
+    // Delivery succeeded: permanently clear failed draft before running best-effort UI/meta sync
+    state.failedMessages = state.failedMessages.filter((m) => m.localId !== localId)
+    renderComposerRetryBar()
+
+    try {
+      if (isNewlyCreated || state.activeProjectId !== targetProjectId) {
+        await openProject(targetProjectId)
+        await refreshSessionData()
+      } else {
+        state.awaitingFrontdesk = true
+        state.coordinatorReceiptState = {
+          stage: 'received',
+          active: true,
+          startedAt: new Date().toISOString(),
+        }
+        if (res?.event) {
+          applyIncomingProjectEvent(res.event)
+        }
+        renderTimeline()
+        await refreshActiveProjectMeta({ syncEvents: true })
+      }
+      showToast('已重新发送')
+    } catch {
+      showToast('消息已送达，正在同步最新状态…')
+    }
+  } finally {
+    sendingMessage = false
+    updateComposerLockAndDisabled()
+    refreshFrontdeskIndicator()
+    ensureFallbackPolling()
+  }
+}
 
 async function handleSendTextMessage(rawText) {
   const body = String(rawText || '').trim()
@@ -1776,68 +2287,112 @@ async function handleSendTextMessage(rawText) {
   if (sendBtn) sendBtn.disabled = true
   refreshFrontdeskIndicator()
 
+  const idempotencyKey = api.generateIdempotencyKey('msg')
+  const localId = idempotencyKey
+  const activeQuote = state.activeQuote ? { ...state.activeQuote } : null
+  const pending = [...state.composerPendingFiles]
+  const baseBody = body || `已上传 ${pending.length} 个材料文件。`
+  const finalBody = activeQuote ? buildQuotedMessageBody(baseBody, activeQuote) : baseBody
+  const format = activeQuote ? 'markdown' : 'plain'
+
+  let targetProjectId = state.activeProjectId || null
+  let isNewlyCreated = false
+  const uploadedAttachments = []
+  let remainingPending = [...pending]
+
   try {
-    const { project, isNewlyCreated } = await createOrGetConsultProject(
-      body || state.composerPendingFiles[0]?.name,
-    )
+    let res = null
+    try {
+      const createdOrExisting = await createOrGetConsultProject(body || pending[0]?.name)
+      const project = createdOrExisting.project
+      targetProjectId = project.id
+      isNewlyCreated = createdOrExisting.isNewlyCreated
 
-    const attachments = []
-    const pending = [...state.composerPendingFiles]
-    for (let i = 0; i < pending.length; i += 1) {
-      const f = pending[i]
-      if (pending.length > 1 || f.size >= 1024 * 1024) {
-        showToast(`正在上传文件 (${i + 1}/${pending.length})：${f.name}…`, 'info', 20_000)
+      for (let i = 0; i < pending.length; i += 1) {
+        const f = pending[i]
+        if (pending.length > 1 || f.size >= 1024 * 1024) {
+          showToast(`正在上传文件 (${i + 1}/${pending.length})：${f.name}…`, 'info', 20_000)
+        }
+        const up = await api.uploadProjectFile(project.id, f, null)
+        uploadedAttachments.push({
+          fileId: up.file.id,
+          filename: up.file.filename,
+          mimeType: up.file.mimeType,
+          bytes: up.file.bytes,
+          kind: 'file',
+        })
+        remainingPending = pending.slice(i + 1)
       }
-      const up = await api.uploadProjectFile(project.id, f, null)
-      attachments.push({
-        fileId: up.file.id,
-        filename: up.file.filename,
-        mimeType: up.file.mimeType,
-        bytes: up.file.bytes,
-        kind: 'file',
+
+      if (el('chat-input')) {
+        el('chat-input').value = ''
+        el('chat-input').style.height = 'auto'
+      }
+      state.composerPendingFiles = []
+      renderComposerAttachments()
+      clearComposerQuote()
+
+      res = await api.postProjectMessage(project.id, {
+        body: finalBody,
+        format,
+        attachments: uploadedAttachments,
+        quote: activeQuote || undefined,
+        idempotencyKey,
       })
-    }
-
-    const activeQuote = state.activeQuote ? { ...state.activeQuote } : null
-    const baseBody = body || `已上传 ${attachments.length} 个材料文件。`
-    const finalBody = activeQuote ? buildQuotedMessageBody(baseBody, activeQuote) : baseBody
-    if (el('chat-input')) {
-      el('chat-input').value = ''
-      el('chat-input').style.height = 'auto'
-    }
-    state.composerPendingFiles = []
-    renderComposerAttachments()
-    clearComposerQuote()
-
-    const res = await api.postProjectMessage(project.id, {
-      body: finalBody,
-      format: activeQuote ? 'markdown' : 'plain',
-      attachments,
-      quote: activeQuote || undefined,
-    })
-
-    if (isNewlyCreated) {
-      await openProject(project.id)
-      await refreshSessionData()
-    } else {
-      state.awaitingFrontdesk = true
-      if (res.event && !state.events.some((ev) => ev.seq === res.event.seq)) {
-        state.events.push(res.event)
-        state.events.sort((a, b) => a.seq - b.seq)
-        state.lastSeq = Math.max(state.lastSeq, res.event.seq)
-        renderTimeline()
+    } catch (sendErr) {
+      if (el('chat-input')) {
+        el('chat-input').value = ''
+        el('chat-input').style.height = 'auto'
       }
-      await refreshActiveProjectMeta()
+      state.composerPendingFiles = []
+      renderComposerAttachments()
+      clearComposerQuote()
+      recordFailedMessage({
+        localId,
+        projectId: targetProjectId,
+        body: finalBody,
+        format,
+        attachments: uploadedAttachments,
+        pendingFiles: remainingPending,
+        quote: activeQuote,
+        idempotencyKey,
+        isVoice: false,
+        errorMessage: sendErr?.message || '发送失败，请重试',
+        retrying: false,
+      })
+      showToast(sendErr?.message || '发送失败，请点击重新发送', 'warn')
+      return
     }
-    if (attachments.length > 0) {
-      showToast(`已上传 ${attachments.length} 个文件`)
+
+    // Delivery succeeded; post-send refresh errors must never record a false failed message
+    try {
+      if (isNewlyCreated) {
+        await openProject(targetProjectId)
+        await refreshSessionData()
+      } else {
+        state.awaitingFrontdesk = true
+        state.coordinatorReceiptState = {
+          stage: 'received',
+          active: true,
+          startedAt: new Date().toISOString(),
+        }
+        if (res?.event) {
+          applyIncomingProjectEvent(res.event)
+        }
+        renderTimeline()
+        await refreshActiveProjectMeta({ syncEvents: true })
+      }
+      if (uploadedAttachments.length > 0) {
+        showToast(`已上传 ${uploadedAttachments.length} 个文件`)
+      }
+    } catch {
+      showToast('消息已送达，正在同步最新状态…')
     }
-  } catch (err) {
-    showToast(err.message, 'warn')
   } finally {
     sendingMessage = false
     updateComposerLockAndDisabled()
     refreshFrontdeskIndicator()
+    ensureFallbackPolling()
   }
 }
 
@@ -1846,51 +2401,92 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
   sendingMessage = true
   refreshFrontdeskIndicator()
 
+  const sec = Math.max(1, Math.round(durationMs / 1000))
+  const activeQuote = state.activeQuote ? { ...state.activeQuote } : null
+  const idempotencyKey = api.generateIdempotencyKey('voice')
+  const localId = idempotencyKey
+  const voiceBody = activeQuote
+    ? buildQuotedMessageBody(`[语音修改意见 ${sec}"]`, activeQuote, { isVoice: true })
+    : `[语音消息 ${sec}"]`
+  const format = activeQuote ? 'markdown' : 'plain'
+
+  let targetProjectId = state.activeProjectId || null
+  let isNewlyCreated = false
+  const uploadedAttachments = []
+
   try {
-    const sec = Math.max(1, Math.round(durationMs / 1000))
-    const activeQuote = state.activeQuote ? { ...state.activeQuote } : null
-    const { project, isNewlyCreated } = await createOrGetConsultProject('语音咨询需求')
-    const up = await api.uploadVoiceBlob(project.id, blob, mimeType)
+    let res = null
+    try {
+      const createdOrExisting = await createOrGetConsultProject('语音咨询需求')
+      const project = createdOrExisting.project
+      targetProjectId = project.id
+      isNewlyCreated = createdOrExisting.isNewlyCreated
 
-    const voiceBody = activeQuote
-      ? buildQuotedMessageBody(`[语音修改意见 ${sec}"]`, activeQuote, { isVoice: true })
-      : `[语音消息 ${sec}"]`
-    clearComposerQuote()
+      const up = await api.uploadVoiceBlob(project.id, blob, mimeType)
+      uploadedAttachments.push({
+        fileId: up.file.id,
+        filename: up.file.filename,
+        mimeType: up.file.mimeType,
+        bytes: up.file.bytes,
+        kind: 'voice',
+        durationMs,
+      })
 
-    const res = await api.postProjectMessage(project.id, {
-      body: voiceBody,
-      format: activeQuote ? 'markdown' : 'plain',
-      quote: activeQuote || undefined,
-      attachments: [
-        {
-          fileId: up.file.id,
-          filename: up.file.filename,
-          mimeType: up.file.mimeType,
-          bytes: up.file.bytes,
-          kind: 'voice',
-          durationMs,
-        },
-      ],
-    })
+      clearComposerQuote()
 
-    if (isNewlyCreated) {
-      await openProject(project.id)
-      await refreshSessionData()
-    } else {
-      state.awaitingFrontdesk = true
-      if (res.event && !state.events.some((ev) => ev.seq === res.event.seq)) {
-        state.events.push(res.event)
-        state.events.sort((a, b) => a.seq - b.seq)
-        state.lastSeq = Math.max(state.lastSeq, res.event.seq)
-        renderTimeline()
-      }
-      await refreshActiveProjectMeta()
+      res = await api.postProjectMessage(project.id, {
+        body: voiceBody,
+        format,
+        quote: activeQuote || undefined,
+        attachments: uploadedAttachments,
+        idempotencyKey,
+      })
+    } catch (sendErr) {
+      clearComposerQuote()
+      recordFailedMessage({
+        localId,
+        projectId: targetProjectId,
+        body: voiceBody,
+        format,
+        attachments: uploadedAttachments,
+        voiceBlob: uploadedAttachments.length === 0 ? blob : null,
+        voiceMimeType: mimeType,
+        durationMs,
+        quote: activeQuote,
+        idempotencyKey,
+        isVoice: true,
+        errorMessage: sendErr?.message || '语音发送失败，请重试',
+        retrying: false,
+      })
+      showToast(sendErr?.message || '语音发送失败，请重试', 'warn')
+      return
     }
-  } catch (err) {
-    showToast(err.message || '语音发送失败，请重试', 'warn')
+
+    // Delivery succeeded; post-send refresh errors must never record a false failed message
+    try {
+      if (isNewlyCreated) {
+        await openProject(targetProjectId)
+        await refreshSessionData()
+      } else {
+        state.awaitingFrontdesk = true
+        state.coordinatorReceiptState = {
+          stage: 'received',
+          active: true,
+          startedAt: new Date().toISOString(),
+        }
+        if (res?.event) {
+          applyIncomingProjectEvent(res.event)
+        }
+        renderTimeline()
+        await refreshActiveProjectMeta({ syncEvents: true })
+      }
+    } catch {
+      showToast('语音已送达，正在同步最新状态…')
+    }
   } finally {
     sendingMessage = false
     refreshFrontdeskIndicator()
+    ensureFallbackPolling()
   }
 }
 
@@ -2381,15 +2977,16 @@ function bindListeners() {
     }
   })
 
-  // Mobile Safari / WeChat resume sync: catch up any events/status missed while tab was backgrounded
+  // Mobile Safari / WeChat resume & network recovery sync: catch up any events/status missed
   const syncOnForeground = () => {
     if (document.hidden) return
     if (state.layer === 'workroom' && state.viewMode === 'workroom' && state.activeProjectId) {
       if (state.closeSse?.isClosed?.()) {
-        void openProject(state.activeProjectId)
-      } else {
-        void refreshActiveProjectMeta({ syncEvents: true })
+        connectWorkroomSse(state.activeProjectId)
+      } else if (state.sseStatus === 'reconnecting') {
+        state.closeSse?.reconnectNow?.()
       }
+      void refreshActiveProjectMeta({ syncEvents: true })
     }
   }
   document.addEventListener('visibilitychange', syncOnForeground)

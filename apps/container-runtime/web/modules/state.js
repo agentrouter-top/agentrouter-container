@@ -18,14 +18,20 @@ export const state = {
   sharedSpaces: { studioFiles: [], customerFiles: [] },
   studioDrawerTab: 'project', // 'project' | 'shared'
   events: [],
+  annotations: [],
   lastSeq: 0,
   closeSse: null,
+  sseStatus: 'idle', // 'idle' | 'connecting' | 'connected' | 'reconnecting'
   composerPendingFiles: [],
+  failedMessages: [], // [{ localId, projectId, body, format, attachments, quote, idempotencyKey, errorMessage, retrying, isVoice }]
   activeQuote: null, // { fileId, filename, sectionTitle, selectedText, spaceScope }
   canvasOpen: false,
   activeCanvasFileId: null,
+  canvasActivities: [],
   composerMode: 'text', // 'text' | 'voice'
   awaitingFrontdesk: false,
+  coordinatorReceiptState: null, // { stage, summary, specialistCount, waveId, replyToSeq, startedAt, updatedAt }
+  liveOpsExpanded: false,
   studioStatus: null,
   usageSummary: null,
   welcomeCategory: 'all',
@@ -196,12 +202,43 @@ export function deriveProjectStatusLabel(project) {
   return '进行中'
 }
 
+export const NON_CHAT_EVENT_KINDS = new Set([
+  'coordinator_receipt',
+  'team_activity',
+  'agent_handoff',
+  'agent_challenge',
+  'canvas_activity',
+  'file_updated',
+])
+
+export function isNonChatEventKind(kind) {
+  return NON_CHAT_EVENT_KINDS.has(kind)
+}
+
+export function isSubstantiveAgentReply(evt) {
+  if (!evt || evt.actor?.role !== 'agent') return false
+  const kind = evt.payload?.kind
+  return kind === 'text' || kind === 'card' || kind === 'annotation_resolution'
+}
+
 export function computeFrontdeskWaiting(events, pendingSending) {
   if (pendingSending) return true
   if (!events || events.length === 0) return false
-  const last = events[events.length - 1]
-  if (!last) return false
-  if (last.actor?.role === 'customer') return true
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const evt = events[i]
+    if (!evt) continue
+    if (isSubstantiveAgentReply(evt)) return false
+    const kind = evt.payload?.kind
+    if (isNonChatEventKind(kind) || kind === 'milestone') {
+      continue
+    }
+    if (evt.actor?.role === 'customer') {
+      if (kind === 'annotation' && evt.payload?.intent === 'approve') {
+        continue
+      }
+      return true
+    }
+  }
   return false
 }
 

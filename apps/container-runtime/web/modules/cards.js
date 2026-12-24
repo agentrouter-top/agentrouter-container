@@ -33,10 +33,74 @@ function localizeLabel(label) {
   return label
 }
 
+export function resolveCardContributors({
+  card,
+  actor = null,
+  eventSeq = null,
+  events = [],
+  definition = null,
+} = {}) {
+  const specMap = new Map()
+  for (const s of definition?.agentProfile?.specialists || []) {
+    if (s?.id) specMap.set(s.id, s)
+  }
+
+  const out = []
+  const seen = new Set()
+  const pushRole = (role, explicitLabel, summary) => {
+    const key = role || explicitLabel
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    const spec = role ? specMap.get(role) : null
+    out.push({
+      role: role || explicitLabel,
+      label: explicitLabel || spec?.label || role,
+      tone: spec?.tone || 'neutral',
+      summary: summary || '',
+    })
+  }
+
+  if (Array.isArray(card?.contributors) && card.contributors.length > 0) {
+    for (const c of card.contributors) {
+      pushRole(c?.role, c?.label, c?.summary)
+    }
+    return out
+  }
+
+  const targetWaveId = actor?.waveId || null
+  const upperSeq = Number.isFinite(Number(eventSeq)) ? Number(eventSeq) : Infinity
+  const priorEvents = (Array.isArray(events) ? events : []).filter(
+    (e) => e && (e.seq === undefined || Number(e.seq) < upperSeq),
+  )
+
+  for (const evt of priorEvents) {
+    const p = evt?.payload
+    if (!p) continue
+    if (targetWaveId) {
+      const evtWave = evt.actor?.waveId || p.waveId
+      if (evtWave && evtWave !== targetWaveId) continue
+    }
+    if (p.kind === 'team_activity') {
+      pushRole(p.agentRole, p.agentLabel)
+    } else if (p.kind === 'agent_challenge') {
+      pushRole(p.challengerRole, p.challengerLabel)
+      pushRole(p.targetRole, p.targetLabel)
+    }
+  }
+
+  if (actor?.agentRole || actor?.agentLabel) {
+    pushRole(actor.agentRole, actor.agentLabel)
+  }
+
+  return out
+}
+
 export function renderInteractiveCard({
   cardId,
   card,
   isResponded,
+  actor = null,
+  eventSeq = null,
   project,
   definition,
   events,
@@ -69,6 +133,30 @@ export function renderInteractiveCard({
   }
   box.appendChild(header)
 
+  const contributors = resolveCardContributors({
+    card,
+    actor,
+    eventSeq,
+    events,
+    definition,
+  })
+  if (contributors.length > 0) {
+    const contribRow = document.createElement('div')
+    contribRow.className = 'card-contributors-row'
+    const prefix = document.createElement('span')
+    prefix.className = 'card-contributors-prefix'
+    prefix.textContent = '协同产出：'
+    contribRow.appendChild(prefix)
+    for (const c of contributors) {
+      const pill = document.createElement('span')
+      pill.className = `card-contributor-pill tone-${c.tone || 'neutral'}`
+      pill.textContent = c.label
+      if (c.summary) pill.title = c.summary
+      contribRow.appendChild(pill)
+    }
+    box.appendChild(contribRow)
+  }
+
   if (card.summary || card.description) {
     const p = document.createElement('p')
     p.className = 'studio-card-summary'
@@ -100,6 +188,7 @@ export function renderInteractiveCard({
     })
   } else if (card.type === 'deliverable_bundle') {
     renderDeliverableBundle(box, cardId, card, locked, {
+      eventSeq,
       project,
       definition,
       events,
@@ -597,6 +686,7 @@ function renderDeliverableBundle(
   card,
   locked,
   {
+    eventSeq = null,
     project,
     definition,
     events,
@@ -608,6 +698,23 @@ function renderDeliverableBundle(
   },
 ) {
   const revInfo = computeNextRevisionInfo(card, definition, events, project)
+  const upperSeq = Number.isFinite(Number(eventSeq)) ? Number(eventSeq) : Infinity
+  const hasPriorVersion =
+    Number(card?.revisionNumber || 0) > 0 ||
+    Boolean(project?.intakeData?.starterTemplateFileId && card?.version && card.version !== 'v0.1') ||
+    (Array.isArray(events) &&
+      events.some((evt) => {
+        if (!evt || (evt.seq !== undefined && Number(evt.seq) >= upperSeq)) return false
+        if (evt.payload?.kind === 'file_updated' && evt.payload.previousFileId) return true
+        if (
+          evt.payload?.kind === 'card' &&
+          evt.payload.cardId !== cardId &&
+          evt.payload.card?.type === 'deliverable_bundle'
+        ) {
+          return true
+        }
+        return false
+      }))
 
   const summaryBar = document.createElement('div')
   summaryBar.className = 'deliverable-summary-strip'
@@ -697,6 +804,28 @@ function renderDeliverableBundle(
           })
         })
         btns.appendChild(previewBtn)
+
+        if (hasPriorVersion) {
+          const diffBtn = document.createElement('button')
+          diffBtn.type = 'button'
+          diffBtn.className = 'btn btn-secondary btn-touch deliverable-diff-btn'
+          diffBtn.textContent = '查看红绿改动对比'
+          diffBtn.addEventListener('click', () => {
+            onOpenFileInCanvas(
+              {
+                fileId: f.fileId,
+                filename: f.filename,
+                mimeType: f.mimeType,
+                bytes: f.bytes,
+                area: 'deliverables',
+                version: card.version,
+                sha256: f.sha256,
+              },
+              { diff: true },
+            )
+          })
+          btns.appendChild(diffBtn)
+        }
       }
 
       if (canExportDocx) {
