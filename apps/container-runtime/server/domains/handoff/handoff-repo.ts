@@ -37,22 +37,42 @@ const MAX_HANDOFF_SUMMARY_CHARS = 8_000
 const MAX_FALLBACK_SUMMARY_CHARS = 2_400
 
 const SECRET_AND_PATH_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [
-  // Scoped tokens & credentials
-  { pattern: /\b(?:ar_brg|art|whsec|ghp|ghs|gho|glpat|sk|pk)_[A-Za-z0-9._-]{6,}/g, replacement: '[REDACTED_TOKEN]' },
+  // Scoped tokens, API keys & cloud credentials
+  {
+    pattern:
+      /\b(?:ar_brg|brg|art|whsec|ghp|ghs|gho|ghu|ghr|github_pat|glpat|sk|pk)_[A-Za-z0-9._-]{6,}/g,
+    replacement: '[REDACTED_TOKEN]',
+  },
+  { pattern: /\bAKIA[0-9A-Z]{16}\b/g, replacement: '[REDACTED_TOKEN]' },
   { pattern: /\bsk-[A-Za-z0-9._-]{8,}/g, replacement: '[REDACTED_TOKEN]' },
   { pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, replacement: 'Bearer [REDACTED]' },
-  { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, replacement: '[REDACTED_JWT]' },
-  { pattern: /\bpostgres(?:ql)?:\/\/[^\s'"`]+/gi, replacement: '[REDACTED_DB_URL]' },
-  { pattern: /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@[^\s'"`]+/gi, replacement: '[REDACTED_CREDENTIAL_URL]' },
   {
-    pattern: /\b((?:api[_-]?key|bridge[_-]?token|access[_-]?token|auth[_-]?token|secret|password|authorization)\s*[:=]\s*["']?)([^\s"',;]{6,})(["']?)/gi,
+    pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+    replacement: '[REDACTED_JWT]',
+  },
+  { pattern: /\bpostgres(?:ql)?:\/\/[^\s'"`]+/gi, replacement: '[REDACTED_DB_URL]' },
+  {
+    pattern: /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:[^/\s@]+@[^\s'"`]+/gi,
+    replacement: '[REDACTED_CREDENTIAL_URL]',
+  },
+  {
+    pattern:
+      /\b((?:api[_-]?key|bridge[_-]?token|access[_-]?token|auth[_-]?token|secret|password|authorization)\s*[:=]\s*["']?)([^\s"',;]{6,})(["']?)/gi,
     replacement: '$1[REDACTED]$3',
   },
-  // Local filesystem paths (Windows & Unix) and hidden internal watch files
+  // Local filesystem paths (file://, Windows drive, Windows UNC, Unix system/home) & hidden watch files
+  { pattern: /\bfile:\/\/\/[^\s"'`<>|)]+/gi, replacement: '[LOCAL_PATH]' },
+  { pattern: /\\\\[^\s"'`<>|)]+/g, replacement: '[LOCAL_PATH]' },
   { pattern: /\b[A-Za-z]:\\[^\s"'`<>|]+/g, replacement: '[LOCAL_PATH]' },
   { pattern: /\b[A-Za-z]:\/[^\s"'`<>|]+/g, replacement: '[LOCAL_PATH]' },
-  { pattern: /(?:^|[\s(`'"])(\/(?:Users|home|root|etc|var|tmp|opt|mnt|proc|data\/sandbox)\/[^\s"'`<>|)]+)/g, replacement: ' [LOCAL_PATH]' },
-  { pattern: /\.ar-(?:watch-state|studio-dispatch(?:es)?|studio-status|studio-notes|qa-verdict|turn-tmp)[^\s"'`)]*/gi, replacement: '[INTERNAL_STATE]' },
+  {
+    pattern: /(^|[\s(`'"])(\/(?:Users|home|root|etc|var|tmp|opt|mnt|proc|data\/sandbox)\/[^\s"'`<>|)]+)/g,
+    replacement: '$1[LOCAL_PATH]',
+  },
+  {
+    pattern: /\.ar-(?:watch-state|studio-dispatch(?:es)?|studio-status|studio-notes|qa-verdict|turn-tmp)[^\s"'`)]*/gi,
+    replacement: '[INTERNAL_STATE]',
+  },
 ]
 
 export function sanitizeHandoffText(raw: string, maxChars: number = MAX_HANDOFF_SUMMARY_CHARS): string {

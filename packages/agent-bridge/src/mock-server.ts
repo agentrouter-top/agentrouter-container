@@ -1113,22 +1113,28 @@ export class InMemoryContainerServer {
       }
       project.claimedBy = null
       project.leaseExpiresAt = null
-      if (project.status === 'claimed') {
+      const isSilentRelease = body.silent || !body.clearAffinity
+      if (!isSilentRelease && project.status === 'claimed') {
         project.status = 'open'
       }
+      if (body.clearAffinity) {
+        project.preferredExecutorId = null
+      }
       project.updatedAt = nowIso()
-      const actorAgentId = headerStr(req, 'x-agent-id') ?? body.agentId
-      this.appendEvent(
-        project,
-        { role: 'agent', id: actorAgentId },
-        {
-          kind: 'milestone',
-          stageId: project.currentStageId ?? 'handoff',
-          label: 'Agent released project lease',
-          status: 'in_progress',
-          summary: body.reason ?? `Released by ${body.agentId}`,
-        },
-      )
+      if (!isSilentRelease) {
+        const actorAgentId = headerStr(req, 'x-agent-id') ?? body.agentId
+        this.appendEvent(
+          project,
+          { role: 'agent', id: actorAgentId },
+          {
+            kind: 'milestone',
+            stageId: project.currentStageId ?? 'handoff',
+            label: 'Agent released project lease',
+            status: 'in_progress',
+            summary: body.reason ?? `Released by ${body.agentId}`,
+          },
+        )
+      }
       sendJson(res, 200, {
         project,
         releasedBy: body.agentId,

@@ -250,6 +250,8 @@ export class AgentWatchDaemon {
   private lastSubagentRunsCount = 0
   private readonly executorId: string
   private readonly pendingHandoffUpdates = new Set<Promise<void>>()
+  private readonly heldLeaseProjectIds = new Set<string>()
+  private readonly affinityWakeupTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   constructor(options: AgentWatchDaemonOptions) {
     this.config = options.config
@@ -282,8 +284,14 @@ export class AgentWatchDaemon {
       this.client.setExecutorLoadProvider(
         () => ({
           executorId: this.executorId,
-          activeRuns: this.frontdeskActiveRuns.size + this.getTotalActiveWorkerJobs(),
-          maxConcurrent: this.maxConcurrentFrontdesk + this.maxConcurrentWorkers,
+          // In dual mode, customer turns enter through Frontdesk slots: report Frontdesk intake
+          // capacity so Frontdesk saturation triggers instant 0ms peer failover instead of stalling.
+          activeRuns:
+            this.mode === 'dual'
+              ? this.frontdeskActiveRuns.size
+              : this.frontdeskActiveRuns.size + this.getTotalActiveWorkerJobs(),
+          maxConcurrent:
+            this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
           status: this.stopping ? 'offline' : 'online',
         }),
         this.executorId,
@@ -576,6 +584,67 @@ export class AgentWatchDaemon {
     this.pendingHandoffUpdates.add(task)
   }
 
+  private scheduleAffinityWakeup(projectId: string, delayMs: number): void {
+    this.clearAffinityWakeup(projectId)
+    if (this.stopping) return
+    const timer = setTimeout(() => {
+      this.affinityWakeupTimers.delete(projectId)
+      if (!this.stopping) {
+        void this.handleSseWakeup(projectId)
+      }
+    }, Math.max(50, Math.min(10_000, delayMs)))
+    timer.unref?.()
+    this.affinityWakeupTimers.set(projectId, timer)
+  }
+
+  private clearAffinityWakeup(projectId: string): void {
+    const existing = this.affinityWakeupTimers.get(projectId)
+    if (existing) {
+      clearTimeout(existing)
+      this.affinityWakeupTimers.delete(projectId)
+    }
+  }
+
+  private clearAllAffinityWakeups(): void {
+    for (const [projectId, timer] of [...this.affinityWakeupTimers.entries()]) {
+      clearTimeout(timer)
+      this.affinityWakeupTimers.delete(projectId)
+    }
+  }
+
+  private async releaseIdleLeaseIfUnused(
+    projectId: string,
+    sandboxDir: string,
+    options: { ignoreCurrentFrontdesk?: boolean; clearAffinity?: boolean } = {},
+  ): Promise<void> {
+    if (!options.ignoreCurrentFrontdesk && this.frontdeskActiveRuns.has(projectId)) return
+    if (this.getProjectActiveWorkerCount(projectId) > 0) return
+    if (!this.stopping && (await hasPendingDispatchFile(sandboxDir).catch(() => false))) return
+
+    this.heartbeats.stop(projectId)
+    const wasHeld = this.heldLeaseProjectIds.delete(projectId)
+    const known = this.knownProjects.get(projectId)
+    const isOwnedByUs =
+      wasHeld ||
+      (known?.claimedBy === this.client.agentId &&
+        (!known.preferredExecutorId || known.preferredExecutorId === this.executorId))
+    if (!isOwnedByUs || typeof this.client.releaseProject !== 'function') return
+
+    try {
+      const res = await this.client.releaseProject(projectId, undefined, {
+        clearAffinity: options.clearAffinity ?? false,
+        silent: true,
+      })
+      if (res?.project) {
+        this.knownProjects.set(projectId, res.project)
+      }
+    } catch (err) {
+      // Fail-open: older servers or already-released leases must never break turn completion
+      const msg = err instanceof Error ? err.message : String(err)
+      this.log('WARN', 'idle_lease_release_failed', { projectId, error: msg.slice(0, 200) })
+    }
+  }
+
   private getLogFilePath(): string | null {
     if (this.config.logFile === '') return null
     return this.config.logFile ?? path.join(this.config.workDir, 'watch.log')
@@ -804,11 +873,27 @@ export class AgentWatchDaemon {
   }
 
   private async ensureOwnedLeaseFresh(project: Project): Promise<void> {
-    if (project.claimedBy !== this.client.agentId) return
+    const isOwnedByUs =
+      project.claimedBy === this.client.agentId &&
+      (!project.preferredExecutorId || project.preferredExecutorId === this.executorId)
+    if (!isOwnedByUs) return
     if (TERMINAL_PROJECT_STATUSES.has(project.status)) {
       this.heartbeats.stop(project.id)
+      this.heldLeaseProjectIds.delete(project.id)
       return
     }
+    const sandboxDir = this.resolveProjectSandboxDir(project.id)
+    const hasLocalActiveWork =
+      this.frontdeskActiveRuns.has(project.id) ||
+      this.getProjectActiveWorkerCount(project.id) > 0 ||
+      (await hasPendingDispatchFile(sandboxDir).catch(() => false))
+    if (!hasLocalActiveWork) {
+      // Idle between turns: never hold an exclusive hard lease forever; release silently while
+      // preserving soft executor affinity (`preferred_executor_id`) so failover works immediately.
+      await this.releaseIdleLeaseIfUnused(project.id, sandboxDir, { clearAffinity: false })
+      return
+    }
+    this.heldLeaseProjectIds.add(project.id)
     const existing = this.heartbeats.list().find(l => l.projectId === project.id)
     if (existing) return
 
@@ -1638,6 +1723,7 @@ export class AgentWatchDaemon {
   }
 
   private stopSseSubscription(projectId: string): void {
+    this.clearAffinityWakeup(projectId)
     const entry = this.sseSubscriptions.get(projectId)
     if (!entry) return
     this.sseSubscriptions.delete(projectId)
@@ -1645,6 +1731,7 @@ export class AgentWatchDaemon {
   }
 
   private stopAllSseSubscriptions(): void {
+    this.clearAllAffinityWakeups()
     for (const [projectId, entry] of [...this.sseSubscriptions.entries()]) {
       this.sseSubscriptions.delete(projectId)
       entry.controller.abort()
@@ -1788,7 +1875,8 @@ export class AgentWatchDaemon {
 
       const ownedByOther =
         project.claimedBy !== null &&
-        project.claimedBy !== this.client.agentId &&
+        (project.claimedBy !== this.client.agentId ||
+          (Boolean(project.preferredExecutorId) && project.preferredExecutorId !== this.executorId)) &&
         !isLeaseExpired(project.leaseExpiresAt, nowMs)
       if (ownedByOther) {
         this.stopSseSubscription(project.id)
@@ -2354,9 +2442,19 @@ export class AgentWatchDaemon {
     this.activeTurnBudgets.set(`${project.id}:${lane}`, turnBudget)
 
     let turnTempDir: string | null = null
+    let claimedLease = false
+    let turnSandboxDir = this.resolveProjectSandboxDir(project.id)
+    let pendingHandoffSummary: {
+      handoffSummary: string
+      handoffSummarySeq: number
+      preferredExecutorId: string
+    } | null = null
     try {
       // 1. Claim project (or renew lease if already owned by this agent)
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
+      claimedLease = true
+      this.heldLeaseProjectIds.add(project.id)
+      this.clearAffinityWakeup(project.id)
       this.knownProjects.set(project.id, claimed.project)
 
       // Quota guard #3: post-claim check against authoritative server project state
@@ -2385,6 +2483,7 @@ export class AgentWatchDaemon {
       // 2. Prepare Cloud-First workspace manifest (zero full-dir disk sync in cloud_mcp mode!)
       const prepared = await this.prepareTurnWorkspace(project.id, newCustomerEvents)
       const syncResult = prepared.syncResult
+      turnSandboxDir = syncResult.sandboxDir
       turnTempDir = prepared.turnTempDir
 
       // 2b. Prepare voice attachments (match across downloaded+skipped, transcode .webm/.mp4 -> .mp3)
@@ -2584,7 +2683,8 @@ export class AgentWatchDaemon {
         )
         this.frontdeskRetryState.delete(project.id)
 
-        // Fire-and-forget safe update of Cloud Rolling Handoff Memory (L2)
+        // Prepare Cloud Rolling Handoff Memory (L2) update; dispatched right after idle-lease
+        // release in finally so `/release` and `/handoff-summary` never contend on the same project row.
         if (typeof this.client.updateHandoffSummary === 'function') {
           const summaryText = buildClientRollingHandoffSummary({
             project: projectAfterUsage,
@@ -2594,13 +2694,11 @@ export class AgentWatchDaemon {
             secretsToRedact: this.secretsToRedact,
           })
           const summarySeq = Math.max(updatedState.lastHandledSeq, targetSeq)
-          this.enqueueHandoffSummaryUpdate(async () => {
-            await this.client.updateHandoffSummary(project.id, {
-              handoffSummary: summaryText,
-              handoffSummarySeq: summarySeq,
-              preferredExecutorId: this.executorId,
-            })
-          })
+          pendingHandoffSummary = {
+            handoffSummary: summaryText,
+            handoffSummarySeq: summarySeq,
+            preferredExecutorId: this.executorId,
+          }
         }
 
         const trafficStats = this.getClientTrafficStats()
@@ -2745,6 +2843,7 @@ export class AgentWatchDaemon {
           failures: 0,
           nextRetryAt: Date.now() + retryAfterMs,
         })
+        this.scheduleAffinityWakeup(project.id, retryAfterMs)
         this.log('INFO', 'affinity_grace_deferred', {
           projectId: project.id,
           lane,
@@ -2775,6 +2874,18 @@ export class AgentWatchDaemon {
         error: msg.slice(0, 300),
       })
     } finally {
+      if (claimedLease) {
+        await this.releaseIdleLeaseIfUnused(project.id, turnSandboxDir, {
+          ignoreCurrentFrontdesk: true,
+          clearAffinity: false,
+        })
+      }
+      if (pendingHandoffSummary && typeof this.client.updateHandoffSummary === 'function') {
+        const summaryToPost = pendingHandoffSummary
+        this.enqueueHandoffSummaryUpdate(async () => {
+          await this.client.updateHandoffSummary(project.id, summaryToPost)
+        })
+      }
       if (this.activeTurnBudgets.get(project.id) === turnBudget) {
         this.activeTurnBudgets.delete(project.id)
       }
@@ -3589,6 +3700,11 @@ export class AgentWatchDaemon {
             }
           }
         }
+
+        // Release idle hard lease silently (preserving soft affinity) once all local work on this project finishes
+        await this.releaseIdleLeaseIfUnused(project.id, sandboxDir, {
+          clearAffinity: this.stopping,
+        })
       })
     this.workerRunPromises.set(jobKey, runPromise)
     return runPromise
@@ -3625,6 +3741,7 @@ export class AgentWatchDaemon {
     try {
       // 1. Ensure active project lease & heartbeat while background studio works
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
+      this.heldLeaseProjectIds.add(project.id)
       this.knownProjects.set(project.id, claimed.project)
 
       // Quota guard #5: post-claim check in worker — preserve dispatch for auto-unblock!
@@ -4751,6 +4868,7 @@ export class AgentWatchDaemon {
   private async waitForShutdownCleanup(): Promise<void> {
     this.storeHeartbeat?.stop()
     this.stopAllSseSubscriptions()
+    this.clearAllAffinityWakeups()
     await this.warmFrontdeskPool.closeAllAndWait()
     const running = [
       ...this.frontdeskRunPromises.values(),
@@ -4762,12 +4880,24 @@ export class AgentWatchDaemon {
     if (this.pendingHandoffUpdates.size > 0) {
       await Promise.allSettled([...this.pendingHandoffUpdates])
     }
+    // Explicitly release any still-held project leases (clearing affinity silently) so peers take over in 0ms
+    const leaseIdsToRelease = [...this.heldLeaseProjectIds]
+    this.heldLeaseProjectIds.clear()
+    for (const pid of leaseIdsToRelease) {
+      this.heartbeats.stop(pid)
+      if (typeof this.client.releaseProject === 'function') {
+        await this.client
+          .releaseProject(pid, undefined, { clearAffinity: true, silent: true })
+          .catch(() => {})
+      }
+    }
     if (typeof this.client.sendExecutorHeartbeat === 'function') {
       await this.client
         .sendExecutorHeartbeat({
           executorId: this.executorId,
           activeRuns: 0,
-          maxConcurrent: this.maxConcurrentFrontdesk + this.maxConcurrentWorkers,
+          maxConcurrent:
+            this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
           status: 'offline',
         })
         .catch(() => {})

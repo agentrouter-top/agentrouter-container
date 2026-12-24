@@ -161,9 +161,16 @@ export async function routeBridge(
     if (method === 'POST' && rest === '/release') {
       const rawBody = (await readJsonBody(req)) as Record<string, unknown>
       const agentIdHeader = headerStr(req, 'x-agent-id')?.trim()
+      const execMeta = extractExecutorHeaders(req)
       const payload =
-        rawBody && typeof rawBody === 'object' && !('agentId' in rawBody) && agentIdHeader
-          ? { ...rawBody, agentId: agentIdHeader }
+        rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+          ? {
+              ...(agentIdHeader && !('agentId' in rawBody) ? { agentId: agentIdHeader } : {}),
+              ...(execMeta.executorId && !('executorId' in rawBody)
+                ? { executorId: execMeta.executorId }
+                : {}),
+              ...rawBody,
+            }
           : rawBody
       const result = await store.releaseProject(projectId, payload)
       sendJson(res, 200, result)

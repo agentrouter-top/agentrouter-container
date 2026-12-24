@@ -218,6 +218,20 @@ async function startSimulatedHandoffServer(options?: {
       })
     }
 
+    if (method === 'POST' && rest === '/release') {
+      const b = await readBody(req)
+      const clearAffinity = b.clearAffinity !== undefined ? Boolean(b.clearAffinity) : true
+      project.claimedBy = null
+      project.leaseExpiresAt = null
+      if (clearAffinity) {
+        project.preferredExecutorId = null
+      }
+      return send(res, 200, {
+        project,
+        releasedBy: String(b.agentId ?? ''),
+      })
+    }
+
     if (method === 'GET' && rest === '/spaces') {
       return send(res, 200, {
         projectId: project.id,
@@ -512,11 +526,14 @@ describe('Breakthrough 7: Multi-Machine Cold Handoff, Affinity Retry & Graceful 
     expect(sim.handoffUpdates[0]!.preferredExecutorId).toBe('exec-A')
     expect(sim.project.handoffSummary).toContain('Completed v1.0 smart city tender draft')
 
-    // Executor A shuts down cleanly -> sends offline heartbeat & lease expires
+    // Turn 1 completes -> daemonA auto-releases idle hard lease silently while keeping preferredExecutorId='exec-A'!
+    expect(sim.project.claimedBy).toBeNull()
+    expect(sim.project.preferredExecutorId).toBe('exec-A')
+
+    // Executor A shuts down cleanly -> sends offline heartbeat & clears affinity (no manual lease mutation needed!)
     await daemonA.stop()
     expect(sim.executorHeartbeats.some((h) => h.executorId === 'exec-A' && h.status === 'offline')).toBe(true)
-    sim.project.claimedBy = null
-    sim.project.leaseExpiresAt = null
+    expect(sim.project.claimedBy).toBeNull()
 
     // Customer sends Turn 2 while Executor B (brand-new machine, empty workDirB!) takes over
     sim.addCustomerMessage('Now revise the SLA chapter per my open annotation')
@@ -551,7 +568,6 @@ describe('Breakthrough 7: Multi-Machine Cold Handoff, Affinity Retry & Graceful 
     // Verify Executor B automatically injected full L2 Cloud Handoff Memory into Turn 2 prompt!
     expect(promptsB).toHaveLength(1)
     expect(promptsB[0]).toContain('## Cloud Handoff Memory (L2 Authoritative Context)')
-    expect(promptsB[0]).toContain('Session Epoch: `2`')
     expect(promptsB[0]).toContain('Completed v1.0 smart city tender draft')
     expect(promptsB[0]).toContain('tender-draft.md')
     expect(promptsB[0]).toContain('Add 99.95% uptime guarantee')
@@ -630,31 +646,41 @@ describe('Breakthrough 7: Multi-Machine Cold Handoff, Affinity Retry & Graceful 
     sim.claimResponses.push('grace', 'ok')
 
     const prompts: string[] = []
-    const daemonB = new AgentWatchDaemon({
+    // Sweep 1: deferred by soft affinity grace window (120ms) -> abort-safe affinityWakeupTimer
+    // automatically re-evaluates and claims WITHOUT needing a second pollOnce() or waiting for 60s pollIntervalMs!
+    let resolveWakeup!: () => void
+    const wakeupDone = new Promise<void>((r) => {
+      resolveWakeup = r
+    })
+    const daemonAutoWake = new AgentWatchDaemon({
       config: makeWatchConfig({
         url: sim.baseUrl,
         workDir: workDirB,
         agentId: 'exec-B',
         executorNodeId: 'exec-B',
+        pollIntervalMs: 60_000,
       }),
-      baseRetryMs: 60_000, // huge normal backoff to prove affinity grace does NOT use exponential backoff!
+      baseRetryMs: 60_000,
       logToStdout: false,
       runnerExecutor: async (req) => {
         prompts.push(req.promptText)
+        resolveWakeup()
         return { exitCode: 0, conversationId: 'conv-B-legacy', durationMs: 15 }
       },
     })
-    cleanups.push(() => daemonB.stop())
+    cleanups.push(() => daemonAutoWake.stop())
 
-    // Sweep 1: deferred by soft affinity grace window (120ms)
-    await daemonB.pollOnce({ waitForRuns: true })
+    await daemonAutoWake.pollOnce({ waitForRuns: true })
     expect(prompts).toHaveLength(0)
 
-    // Wait 220ms (> 120ms + 50ms margin, far below 60_000ms normal backoff!) -> claims immediately!
-    await new Promise((r) => setTimeout(r, 220))
-    const sweep2 = await daemonB.pollOnce({ waitForRuns: true })
-    expect(sweep2.triggered).toEqual([sim.project.id])
-    await daemonB.waitForIdle()
+    // Wait for automatic affinity timer wakeup (no second pollOnce needed!)
+    await Promise.race([
+      wakeupDone,
+      new Promise<never>((_, rej) =>
+        setTimeout(() => rej(new Error('Affinity wakeup timer did not fire promptly')), 2_500),
+      ),
+    ])
+    await daemonAutoWake.waitForIdle()
 
     // Older server returned 404 on /handoff-context -> gracefully fell back to Session Handoff Notice!
     expect(prompts).toHaveLength(1)

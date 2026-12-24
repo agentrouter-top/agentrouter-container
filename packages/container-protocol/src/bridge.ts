@@ -113,6 +113,7 @@ export const ReleaseProjectRequestSchema = z.object({
   executorId: z.string().min(1).max(128).optional(),
   reason: z.string().max(500).optional(),
   clearAffinity: z.boolean().default(true),
+  silent: z.boolean().default(false),
 })
 export type ReleaseProjectRequest = z.infer<typeof ReleaseProjectRequestSchema>
 

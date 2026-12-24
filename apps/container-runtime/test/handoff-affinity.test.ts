@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
-import { AgentBridgeClient, BridgeHttpError } from '@agentrouter-top/agent-bridge'
+import { AgentBridgeClient, AgentWatchDaemon, BridgeHttpError } from '@agentrouter-top/agent-bridge'
 import { AuthService } from '../server/auth.ts'
 import { loadRuntimeConfig } from '../server/config.ts'
 import { createContainerRuntimeServer } from '../server/http.ts'
@@ -40,28 +40,48 @@ describe('Breakthrough 7: Soft Executor Affinity, Cloud Rolling Handoff Memory &
     }
   })
 
-  it('sanitizes secrets, tokens, DB URLs, and local filesystem paths from handoff text', () => {
+  it('sanitizes secrets, tokens, cloud keys, multi-scheme DB/broker URLs, file:/// URIs, UNC & local paths while preserving newlines', () => {
     const dirty = [
-      'Use token ar_brg_superSecretToken12345 and sk-liveKey9876543210',
+      'Use token ar_brg_superSecretToken12345, brg_shortToken1234, sk-liveKey9876543210',
+      'GitHub/AWS: github_pat_11ABCDEF123456, ghu_userTok123456, ghr_refTok123456, AKIAIOSFODNN7EXAMPLE',
       'Header: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.signature12345',
-      'DB: postgresql://admin:secretPass@10.0.0.5:5432/prod',
-      'Win path: C:\\Users\\maybe\\secrets\\keys.txt and Unix /home/build/app/.env',
+      'DBs: postgresql://admin:secretPass@10.0.0.5:5432/prod redis://:redisPass@10.0.0.6:6379/0 mysql://root:myPass@db/app amqp://u:amqpPass@mq/v mongodb+srv://u:mongoPass@cluster/db',
+      'Paths: file:///home/ubuntu/key.pem and \\\\fileserver\\finance\\secret.txt and C:\\Users\\maybe\\secrets\\keys.txt',
+      '/home/build/app/.env',
+      'Keep this next line intact',
       'Internal file .ar-watch-state.json and .ar-studio-dispatch.json',
     ].join('\n')
 
-    const clean = sanitizeHandoffText(dirty, 1000)
-    expect(clean).not.toContain('ar_brg_superSecretToken12345')
-    expect(clean).not.toContain('sk-liveKey9876543210')
-    expect(clean).not.toContain('signature12345')
-    expect(clean).not.toContain('secretPass')
-    expect(clean).not.toContain('C:\\Users\\maybe')
-    expect(clean).not.toContain('/home/build/app')
-    expect(clean).not.toContain('.ar-watch-state.json')
-    expect(clean).not.toContain('.ar-studio-dispatch.json')
+    const clean = sanitizeHandoffText(dirty, 2000)
+    for (const forbidden of [
+      'ar_brg_superSecretToken12345',
+      'brg_shortToken1234',
+      'sk-liveKey9876543210',
+      'github_pat_11ABCDEF123456',
+      'ghu_userTok123456',
+      'ghr_refTok123456',
+      'AKIAIOSFODNN7EXAMPLE',
+      'signature12345',
+      'secretPass',
+      'redisPass',
+      'myPass',
+      'amqpPass',
+      'mongoPass',
+      'key.pem',
+      'fileserver',
+      'C:\\Users\\maybe',
+      '/home/build/app',
+      '.ar-watch-state.json',
+      '.ar-studio-dispatch.json',
+    ]) {
+      expect(clean, `must redact ${forbidden}`).not.toContain(forbidden)
+    }
     expect(clean).toContain('[REDACTED_TOKEN]')
     expect(clean).toContain('[REDACTED_DB_URL]')
+    expect(clean).toContain('[REDACTED_CREDENTIAL_URL]')
     expect(clean).toContain('[LOCAL_PATH]')
     expect(clean).toContain('[INTERNAL_STATE]')
+    expect(clean).toContain('\n[LOCAL_PATH]\nKeep this next line intact')
   })
 
   it(
@@ -113,12 +133,34 @@ describe('Breakthrough 7: Soft Executor Affinity, Cloud Rolling Handoff Memory &
       expect(claim1.project.preferredExecutorId).toBe('exec-A')
       expect(claim1.project.sessionEpoch).toBe(1)
 
-      // Turn 1 completes; release lease while PRESERVING affinity (`clearAffinity: false`) to simulate
-      // an idle project whose warm cache still lives on exec-A.
+      // Turn 1 completes; silent release preserving affinity (`clearAffinity: false, silent: true`)
+      // clears claimedBy without spamming customer timeline with a milestone event.
       await clientA.postEvent(project.id, {
         payload: { kind: 'text', body: 'Turn 1 answered on Executor A', format: 'plain', attachments: [] },
       })
-      await clientA.releaseProject(project.id, 'idle between turns', { clearAffinity: false })
+      const eventsBeforeSilent = await clientA.getEvents(project.id, { afterSeq: 0 })
+      const silentRel = await clientA.releaseProject(project.id, 'idle between turns', {
+        clearAffinity: false,
+        silent: true,
+      })
+      expect(silentRel.project.claimedBy).toBeNull()
+      expect(silentRel.project.preferredExecutorId).toBe('exec-A')
+      const eventsAfterSilent = await clientA.getEvents(project.id, { afterSeq: 0 })
+      expect(eventsAfterSilent.events.length).toBe(eventsBeforeSilent.events.length)
+
+      // Same agentId + DIFFERENT executorId must NOT bypass active lease OR soft affinity!
+      const sameAgentOtherExec = new AgentBridgeClient({
+        baseUrl: runtime.baseUrl,
+        token: 'ar_brg_affinity_test_token',
+        agentId: 'exec-A',
+        executorId: 'exec-A-machine-2',
+      })
+      await clientA.claimProject(project.id, 60)
+      await expect(sameAgentOtherExec.claimProject(project.id, 60)).rejects.toMatchObject({
+        status: 409,
+        code: 'already_claimed',
+      })
+      await clientA.releaseProject(project.id, undefined, { clearAffinity: false, silent: true })
 
       // Customer posts follow-up Turn 2
       const turn2Res = await fetch(`${runtime.baseUrl}/api/container/v1/projects/${project.id}/events`, {
@@ -550,6 +592,190 @@ describe('Breakthrough 7: Soft Executor Affinity, Cloud Rolling Handoff Memory &
         expect(symRes.status).toBe(403)
         expect(await symRes.text()).not.toContain('TOP_SECRET_OUTSIDE_WEB_DIR')
       }
+    },
+  )
+
+  it(
+    'real two-daemon E2E against PGlite: auto-releases idle lease silently, fails over in 0ms when Frontdesk saturates, and injects L2 handoff context',
+    { timeout: 45_000 },
+    async () => {
+      const db = await startTempPg()
+      cleanups.push(() => db.close())
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), 'ar-two-daemon-e2e-'))
+      cleanups.push(() => rm(rootDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        PORT: '0',
+        HOST: '127.0.0.1',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: path.join(rootDir, 'storage'),
+        BRIDGE_TOKEN: 'ar_brg_two_daemon_e2e',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        AUTH_MODE: 'dev_header',
+        AR_EXECUTOR_AFFINITY_GRACE_MS: '5000',
+        AR_EXECUTOR_ONLINE_TTL_MS: '60000',
+      })
+      cleanups.push(() => runtime.close())
+
+      const subject = 'cust_two_daemon'
+      const createProj = async (title: string) => {
+        const r = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+          body: JSON.stringify({ title, workflowMode: 'direct' }),
+        })
+        return ((await r.json()) as { project: { id: string } }).project
+      }
+      const p1 = await createProj('Main Tender Project')
+      await fetch(`${runtime.baseUrl}/api/container/v1/projects/${p1.id}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+        body: JSON.stringify({ body: 'Turn 1: draft architecture overview' }),
+      })
+
+      const clientA = new AgentBridgeClient({
+        baseUrl: runtime.baseUrl,
+        token: 'ar_brg_two_daemon_e2e',
+        agentId: 'shared-watch-agent',
+        executorId: 'node-A',
+      })
+      let releaseHoldOnP2!: () => void
+      const holdP2 = new Promise<void>((r) => {
+        releaseHoldOnP2 = r
+      })
+      let p2Started!: () => void
+      const p2Running = new Promise<void>((r) => {
+        p2Started = r
+      })
+
+      const daemonA = new AgentWatchDaemon({
+        config: {
+          url: runtime.baseUrl,
+          token: 'ar_brg_two_daemon_e2e',
+          agentId: 'shared-watch-agent',
+          executorNodeId: 'node-A',
+          workDir: path.join(rootDir, 'work-a'),
+          runner: 'codex',
+          mode: 'dual',
+          workspaceMode: 'cloud_mcp',
+          pollIntervalMs: 500,
+          leaseTtlSeconds: 300,
+          once: false,
+          maxConcurrentRuns: 1,
+          maxConcurrentFrontdesk: 1,
+          maxConcurrentWorkers: 4,
+          runTimeoutMs: 15_000,
+          agySkipPermissions: true,
+          agyNoServer: false,
+          useSse: false,
+          smartStartupSeed: true,
+        },
+        logToStdout: false,
+        runnerExecutor: async (req) => {
+          if (req.project.id === p1.id) {
+            await clientA.postEvent(p1.id, {
+              payload: { kind: 'text', body: 'Completed architecture overview on node-A.', format: 'plain', attachments: [] },
+            })
+            return {
+              exitCode: 0,
+              conversationId: 'conv-node-A-1',
+              durationMs: 20,
+              responseText: 'Architecture overview v1 finished on node-A.',
+            }
+          }
+          p2Started()
+          await holdP2
+          return { exitCode: 0, conversationId: 'conv-node-A-p2', durationMs: 20 }
+        },
+      })
+      cleanups.push(async () => {
+        releaseHoldOnP2()
+        await daemonA.stop()
+      })
+
+      // 1. Daemon A handles Turn 1 on p1 and AUTOMATICALLY releases idle hard lease silently!
+      await daemonA.pollOnce({ waitForRuns: true })
+      await daemonA.waitForIdle()
+      const p1AfterT1 = await runtime.store.getProjectOrThrow(p1.id)
+      expect(p1AfterT1.claimedBy).toBeNull()
+      expect(p1AfterT1.preferredExecutorId).toBe('node-A')
+      const p1EvtsAfterT1 = await runtime.store.getEvents(p1.id, { afterSeq: 0 })
+      expect(
+        p1EvtsAfterT1.events.some(
+          (e) => e.payload.kind === 'milestone' && e.payload.label === 'Agent lease released',
+        ),
+      ).toBe(false)
+
+      // 2. Occupy Daemon A's single Frontdesk slot (1/1) on p2 (Workers stay 0/4!)
+      const p2 = await createProj('Saturating Project')
+      await fetch(`${runtime.baseUrl}/api/container/v1/projects/${p2.id}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+        body: JSON.stringify({ body: 'Hold Frontdesk slot 1/1' }),
+      })
+      const pollP2Promise = daemonA.pollOnce({ waitForRuns: false })
+      await p2Running
+      await pollP2Promise
+      await daemonA.pollOnce({ waitForRuns: false })
+
+      // 3. Customer posts Turn 2 on p1 while node-A is Frontdesk-saturated -> Daemon B fails over in 0ms!
+      await fetch(`${runtime.baseUrl}/api/container/v1/projects/${p1.id}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+        body: JSON.stringify({ body: 'Turn 2: add security compliance checklist' }),
+      })
+
+      let capturedBPrompt = ''
+      const daemonB = new AgentWatchDaemon({
+        config: {
+          url: runtime.baseUrl,
+          token: 'ar_brg_two_daemon_e2e',
+          agentId: 'shared-watch-agent',
+          executorNodeId: 'node-B',
+          workDir: path.join(rootDir, 'work-b'),
+          runner: 'codex',
+          mode: 'dual',
+          workspaceMode: 'cloud_mcp',
+          pollIntervalMs: 500,
+          leaseTtlSeconds: 300,
+          once: false,
+          maxConcurrentRuns: 2,
+          maxConcurrentFrontdesk: 2,
+          runTimeoutMs: 15_000,
+          agySkipPermissions: true,
+          agyNoServer: false,
+          useSse: false,
+          smartStartupSeed: true,
+        },
+        logToStdout: false,
+        runnerExecutor: async (req) => {
+          capturedBPrompt = req.promptText
+          return {
+            exitCode: 0,
+            conversationId: 'conv-node-B-2',
+            durationMs: 25,
+            responseText: 'Security compliance checklist added on node-B.',
+          }
+        },
+      })
+      cleanups.push(() => daemonB.stop())
+
+      const t0 = Date.now()
+      const sweepB = await daemonB.pollOnce({ waitForRuns: true })
+      const elapsedMs = Date.now() - t0
+      await daemonB.waitForIdle()
+
+      expect(sweepB.triggered).toContain(p1.id)
+      expect(elapsedMs).toBeLessThan(3_000)
+      expect(capturedBPrompt).toContain('## Cloud Handoff Memory (L2 Authoritative Context)')
+      expect(capturedBPrompt).toContain('Completed architecture overview on node-A')
+      const p1AfterT2 = await runtime.store.getProjectOrThrow(p1.id)
+      expect(p1AfterT2.claimedBy).toBeNull()
+      expect(p1AfterT2.preferredExecutorId).toBe('node-B')
+      expect(p1AfterT2.sessionEpoch).toBe(2)
+
+      releaseHoldOnP2()
+      await daemonA.waitForIdle()
     },
   )
 })

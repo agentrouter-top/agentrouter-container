@@ -399,9 +399,13 @@ export class ProjectsDomain {
       }
       const project = this.ctx.mapProjectRow(rows[0])
       const now = Date.now()
+      const claimingExecutorId = body.executorId?.trim() || body.agentId
+      const isSameOwner =
+        project.claimedBy === body.agentId &&
+        (!project.preferredExecutorId || project.preferredExecutorId === claimingExecutorId)
       if (
         project.claimedBy &&
-        project.claimedBy !== body.agentId &&
+        !isSameOwner &&
         project.leaseExpiresAt &&
         Date.parse(project.leaseExpiresAt) > now
       ) {
@@ -412,7 +416,6 @@ export class ProjectsDomain {
         )
       }
 
-      const claimingExecutorId = body.executorId?.trim() || body.agentId
       await this.ctx.recordExecutorPresenceTx(client, {
         executorId: claimingExecutorId,
         activeRuns: body.activeRuns,
@@ -421,7 +424,7 @@ export class ProjectsDomain {
       })
 
       const isSelfRenewal =
-        project.claimedBy === body.agentId &&
+        isSameOwner &&
         Boolean(project.leaseExpiresAt) &&
         Date.parse(project.leaseExpiresAt!) > now
       if (!isSelfRenewal) {
@@ -483,11 +486,14 @@ export class ProjectsDomain {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
       const project = this.ctx.mapProjectRow(rows[0])
-      if (project.claimedBy && project.claimedBy !== body.agentId) {
+      const executorId = body.executorId?.trim() || body.agentId
+      const isSameOwner =
+        project.claimedBy === body.agentId &&
+        (!project.preferredExecutorId || project.preferredExecutorId === executorId)
+      if (project.claimedBy && !isSameOwner) {
         throw new HttpError(409, 'lease_owned_by_other', `Project leased by ${project.claimedBy}`)
       }
 
-      const executorId = body.executorId?.trim() || body.agentId
       await this.ctx.recordExecutorPresenceTx(client, {
         executorId,
         activeRuns: body.activeRuns,
@@ -523,7 +529,11 @@ export class ProjectsDomain {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
       const project = this.ctx.mapProjectRow(rows[0])
-      if (project.claimedBy !== body.agentId) {
+      const releasingExecutorId = body.executorId?.trim() || body.agentId
+      const isSameOwner =
+        project.claimedBy === body.agentId &&
+        (!project.preferredExecutorId || project.preferredExecutorId === releasingExecutorId)
+      if (!isSameOwner) {
         throw new HttpError(
           409,
           'lease_owned_by_other',
@@ -533,7 +543,13 @@ export class ProjectsDomain {
         )
       }
 
-      const nextStatus: ProjectStatus = project.status === 'claimed' ? 'open' : project.status
+      const isSilentRelease = body.silent || !body.clearAffinity
+      const nextStatus: ProjectStatus =
+        isSilentRelease
+          ? project.status
+          : project.status === 'claimed'
+            ? 'open'
+            : project.status
       const updated = await client.query(
         `UPDATE projects
          SET claimed_by = NULL,
@@ -546,27 +562,31 @@ export class ProjectsDomain {
         [projectId, nextStatus, body.clearAffinity],
       )
 
-      const { event } = await this.ctx.appendEventTx(
-        client,
-        project.id,
-        { role: 'agent', id: body.agentId },
-        {
-          kind: 'milestone',
-          stageId: project.currentStageId ?? 'handoff',
-          label: 'Agent lease released',
-          status: 'in_progress',
-          summary: body.reason?.trim() || `Lease released by ${body.agentId} for handoff.`,
-        },
-      )
+      const appended = isSilentRelease
+        ? null
+        : await this.ctx.appendEventTx(
+            client,
+            project.id,
+            { role: 'agent', id: body.agentId },
+            {
+              kind: 'milestone',
+              stageId: project.currentStageId ?? 'handoff',
+              label: 'Agent lease released',
+              status: 'in_progress',
+              summary: body.reason?.trim() || `Lease released by ${body.agentId} for handoff.`,
+            },
+          )
 
       return {
         project: this.ctx.mapProjectRow(updated.rows[0]!),
         releasedBy: body.agentId,
-        event,
+        event: appended?.event ?? null,
       }
     })
 
-    this.ctx.notifyProject(projectId, result.event)
+    if (result.event) {
+      this.ctx.notifyProject(projectId, result.event)
+    }
     return {
       project: result.project,
       releasedBy: result.releasedBy,

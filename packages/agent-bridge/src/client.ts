@@ -424,11 +424,15 @@ export class AgentBridgeClient {
   async releaseProject(
     projectId: string,
     reason?: string,
-    options?: { clearAffinity?: boolean },
+    options?: { clearAffinity?: boolean; silent?: boolean; executorId?: string },
   ): Promise<ReleaseProjectResponse> {
+    const load = this.getExecutorLoad?.()
+    const executorId = options?.executorId?.trim() || load?.executorId?.trim() || this.executorId
     const body: Record<string, unknown> = { agentId: this.agentId }
+    if (executorId) body.executorId = executorId
     if (reason !== undefined) body.reason = reason
     if (options?.clearAffinity !== undefined) body.clearAffinity = options.clearAffinity
+    if (options?.silent !== undefined) body.silent = options.silent
     return this.requestJson(
       'POST',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/release`,
