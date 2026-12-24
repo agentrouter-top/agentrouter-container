@@ -1,0 +1,327 @@
+/* ============================================================
+   序章 · 标书智能交付空间
+   Alabaster daylight / twilight indigo / editorial glass
+   ============================================================ */
+
+#hero-teamwork-stage {
+  --h3d-page: #f6f5f9;
+  --h3d-ink: #322b54;
+  --h3d-muted: #77718c;
+  --h3d-soft-ink: #625a7d;
+  --h3d-indigo: #6c5ce7;
+  --h3d-plum: #6d5bae;
+  --h3d-coral: #e06d5b;
+  --h3d-teal: #3d7a8a;
+  --h3d-jade: #397d68;
+
+  --h3d-accent: #6956ce;
+  --h3d-accent-rgb: 105, 86, 206;
+  --h3d-accent-soft: #eeeafa;
+
+  --h3d-stage-radius: 32px;
+  --h3d-font:
+    "PingFang SC",
+    "Microsoft YaHei",
+    "Noto Sans SC",
+    "Hiragino Sans GB",
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+
+  position: relative;
+  isolation: isolate;
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 1180px;
+  height: 520px;
+  min-width: 0;
+  min-height: 0;
+  margin: 34px auto 0;
+  padding: 0;
+  overflow: hidden;
+  overflow: clip;
+
+  border: 1px solid rgba(112, 97, 159, 0.105);
+  border-radius: var(--h3d-stage-radius);
+
+  background:
+    radial-gradient(
+      ellipse 56% 79% at 21% 11%,
+      rgba(255, 252, 242, 0.98) 0%,
+      rgba(255, 250, 239, 0.76) 31%,
+      rgba(255, 250, 241, 0) 77%
+    ),
+    radial-gradient(
+      ellipse 66% 95% at 86% 14%,
+      rgba(227, 225, 249, 0.86) 0%,
+      rgba(234, 232, 249, 0.59) 40%,
+      rgba(240, 237, 249, 0) 81%
+    ),
+    radial-gradient(
+      ellipse 59% 43% at 48% 80%,
+      rgba(235, 227, 231, 0.58) 0%,
+      rgba(239, 232, 240, 0) 100%
+    ),
+    linear-gradient(
+      157deg,
+      #fbf9f8 0%,
+      #f5f2f8 40%,
+      #efedf7 74%,
+      #f5f3f9 100%
+    );
+
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.55),
+    0 1px 3px rgba(59, 42, 96, 0.025),
+    0 20px 60px -34px rgba(74, 57, 111, 0.17);
+
+  color: var(--h3d-ink);
+  font-family: var(--h3d-font);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.5;
+  letter-spacing: 0;
+  text-align: left;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+  container-type: inline-size;
+  container-name: hero-studio;
+}
+
+#hero-teamwork-stage,
+#hero-teamwork-stage *,
+#hero-teamwork-stage *::before,
+#hero-teamwork-stage *::after {
+  box-sizing: border-box;
+}
+
+#hero-teamwork-stage[data-tone="indigo"] {
+  --h3d-accent: #6956ce;
+  --h3d-accent-rgb: 105, 86, 206;
+  --h3d-accent-soft: #eeeafa;
+}
+
+#hero-teamwork-stage[data-tone="reject"] {
+  --h3d-accent: #bf5347;
+  --h3d-accent-rgb: 191, 83, 71;
+  --h3d-accent-soft: #fcece8;
+}
+
+#hero-teamwork-stage[data-tone="writing"] {
+  --h3d-accent: #346f80;
+  --h3d-accent-rgb: 52, 111, 128;
+  --h3d-accent-soft: #e5f1f4;
+}
+
+#hero-teamwork-stage[data-tone="verified"] {
+  --h3d-accent: #33765f;
+  --h3d-accent-rgb: 51, 118, 95;
+  --h3d-accent-soft: #e4f3eb;
+}
+
+/* Subtle daylight falloff, independent of the WebGL clear buffer. */
+
+#hero-teamwork-stage::before,
+#hero-teamwork-stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+#hero-teamwork-stage::before {
+  background:
+    linear-gradient(
+      126deg,
+      rgba(255, 255, 255, 0) 5%,
+      rgba(255, 255, 255, 0.25) 25%,
+      rgba(255, 255, 255, 0) 48%
+    ),
+    radial-gradient(
+      ellipse 38% 50% at 43% 31%,
+      rgba(255, 255, 255, 0.48),
+      transparent 100%
+    );
+}
+
+#hero-teamwork-stage::after {
+  background:
+    linear-gradient(
+      to bottom,
+      rgba(255, 255, 255, 0.12) 0%,
+      transparent 16%,
+      transparent 82%,
+      rgba(246, 245, 249, 0.3) 100%
+    );
+}
+
+/* WebGL surface */
+
+#hero-teamwork-stage .h3d-canvas {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  opacity: 0;
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition: opacity 480ms cubic-bezier(0.2, 0.72, 0.25, 1);
+}
+
+#hero-teamwork-stage.h3d-ready .h3d-canvas {
+  opacity: 1;
+}
+
+#hero-teamwork-stage .h3d-canvas.is-dragging {
+  cursor: grabbing;
+}
+
+#hero-teamwork-stage .h3d-canvas:active {
+  cursor: grabbing;
+}
+
+/* Spatial overlay */
+
+#hero-teamwork-stage .h3d-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#hero-teamwork-stage .h3d-overlay *,
+#hero-teamwork-stage .h3d-overlay *::before,
+#hero-teamwork-stage .h3d-overlay *::after {
+  pointer-events: none;
+}
+
+#hero-teamwork-stage .h3d-studio-pill,
+#hero-teamwork-stage .h3d-hint {
+  position: absolute;
+  z-index: 6;
+  top: 19px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-height: 31px;
+  margin: 0;
+  white-space: nowrap;
+  border: 1px solid rgba(255, 255, 255, 0.93);
+  border-radius: 999px;
+
+  background: rgba(255, 255, 255, 0.63);
+  box-shadow:
+    0 2px 7px rgba(59, 45, 95, 0.024),
+    0 8px 24px -13px rgba(60, 44, 104, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.83);
+
+  -webkit-backdrop-filter: blur(17px) saturate(1.14);
+  backdrop-filter: blur(17px) saturate(1.14);
+
+  font-family: var(--h3d-font);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.025em;
+}
+
+#hero-teamwork-stage .h3d-studio-pill {
+  left: 21px;
+  gap: 9px;
+  padding: 8px 13px 8px 12px;
+  color: #58516f;
+}
+
+#hero-teamwork-stage .h3d-live-dot {
+  position: relative;
+  display: inline-block;
+  flex: 0 0 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #71b69d;
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.52),
+    0 0 0 3px rgba(106, 177, 150, 0.12);
+}
+
+#hero-teamwork-stage .h3d-live-dot::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border: 1px solid rgba(95, 169, 143, 0.55);
+  border-radius: 50%;
+  animation: h3d-live-pulse 3.2s ease-out infinite;
+}
+
+@keyframes h3d-live-pulse {
+  0%,
+  14% {
+    transform: scale(0.78);
+    opacity: 0.5;
+  }
+
+  76%,
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+#hero-teamwork-stage .h3d-hint {
+  right: 21px;
+  gap: 6px;
+  padding: 7px 12px;
+  color: #79718e;
+  background: rgba(255, 255, 255, 0.48);
+  border-color: rgba(255, 255, 255, 0.78);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+}
+
+#hero-teamwork-stage .h3d-hint svg {
+  display: block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  opacity: 0.82;
+}
+
+#hero-teamwork-stage .h3d-bubbles {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: block;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 300ms ease;
+}
+
+#hero-teamwork-stage.h3d-ready .h3d-bubbles {
+  opacity: 1;
+}
+

@@ -1,0 +1,269 @@
+/* -------------------------------------------------------------------------
+   2. Floating preset marker chip bar (twilight obsidian glass)
+   ------------------------------------------------------------------------- */
+
+.annotation-chip-bar {
+  --caret-x: 50%;
+  --chipbar-top: rgba(40, 34, 62, 0.95);
+  --chipbar-bottom: rgba(22, 20, 34, 0.96);
+  --chipbar-shift: 4px;
+  position: absolute;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: max-content;
+  max-width: min(600px, calc(100vw - 24px));
+  padding: 8px;
+  border: 1px solid rgba(238, 235, 247, 0.14);
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--chipbar-top) 0%, var(--chipbar-bottom) 100%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 0 0 1px rgba(169, 156, 230, 0.06),
+    0 22px 44px -16px rgba(21, 19, 32, 0.6),
+    0 6px 14px -4px rgba(21, 19, 32, 0.28);
+  color: #EEECF6;
+  font-family: var(--font-sans);
+  animation: ann-chipbar-in 200ms var(--ease-out) both;
+}
+
+.annotation-chip-bar[data-placement='bottom'] {
+  --chipbar-shift: -4px;
+}
+
+.annotation-chip-bar::after {
+  content: "";
+  position: absolute;
+  left: clamp(16px, var(--caret-x), calc(100% - 16px));
+  width: 16px;
+  height: 8px;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.annotation-chip-bar[data-placement='top']::after {
+  bottom: -8px;
+  background: var(--chipbar-bottom);
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+}
+
+.annotation-chip-bar[data-placement='bottom']::after {
+  top: -8px;
+  background: var(--chipbar-top);
+  clip-path: polygon(50% 0, 100% 100%, 0 100%);
+}
+
+.annotation-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.annotation-preset-chip {
+  --chip-tone: #C9C5D6;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 12px 0 10px;
+  border: 1px solid rgba(238, 235, 247, 0.12);
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.05);
+  color: #EEECF6;
+  font: 500 12.5px/1.2 var(--font-sans);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    color 160ms var(--ease-out),
+    box-shadow 200ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.annotation-preset-chip.tone-neutral { --chip-tone: #C9C5D6; }
+.annotation-preset-chip.tone-accent  { --chip-tone: #ADA1EA; }
+.annotation-preset-chip.tone-warn    { --chip-tone: #E4AA62; }
+.annotation-preset-chip.tone-danger  { --chip-tone: #EA8B9B; }
+.annotation-preset-chip.tone-success { --chip-tone: #7FC6AD; }
+
+.annotation-preset-chip:hover {
+  border-color: color-mix(in srgb, var(--chip-tone) 55%, transparent);
+  background: color-mix(in srgb, var(--chip-tone) 18%, transparent);
+  color: #FFFFFF;
+  box-shadow: 0 6px 14px -8px color-mix(in srgb, var(--chip-tone) 70%, transparent);
+  transform: translateY(-1px);
+}
+
+.annotation-preset-chip:active {
+  background: color-mix(in srgb, var(--chip-tone) 28%, transparent);
+  box-shadow: none;
+  transform: translateY(0) scale(0.97);
+}
+
+.annotation-preset-chip:focus-visible {
+  outline: none;
+  border-color: var(--chip-tone);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--chip-tone) 35%, transparent);
+}
+
+.annotation-chip-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--chip-tone, #C9C5D6);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--chip-tone, #C9C5D6) 22%, transparent);
+  transition: box-shadow 200ms var(--ease-out), transform 200ms var(--ease-out);
+}
+
+.annotation-preset-chip:hover .annotation-chip-dot {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--chip-tone) 30%, transparent);
+  transform: scale(1.08);
+}
+
+.annotation-preset-chip.is-submitting {
+  border-color: color-mix(in srgb, var(--chip-tone) 50%, transparent);
+  background: color-mix(in srgb, var(--chip-tone) 16%, transparent);
+  cursor: progress;
+  transform: none;
+}
+
+.annotation-preset-chip.is-submitting .annotation-chip-dot {
+  animation: ann-draft-saving 0.9s ease-in-out infinite;
+}
+
+.annotation-preset-chip.is-disabled,
+.annotation-preset-chip:disabled {
+  opacity: 0.38;
+  pointer-events: none;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+
+.annotation-note-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px dashed rgba(238, 235, 247, 0.24);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: rgba(238, 236, 246, 0.82);
+  font: 500 12px/1 var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    color 160ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.annotation-note-toggle:hover {
+  border-style: solid;
+  border-color: rgba(173, 161, 234, 0.55);
+  background: rgba(173, 161, 234, 0.14);
+  color: #FFFFFF;
+}
+
+.annotation-note-toggle:active {
+  transform: scale(0.97);
+}
+
+.annotation-note-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(173, 161, 234, 0.4);
+}
+
+.annotation-note-toggle.is-active {
+  border-style: solid;
+  border-color: var(--color-indigo);
+  background: var(--color-indigo);
+  color: #FFFFFF;
+  box-shadow: 0 6px 16px -8px rgba(91, 77, 150, 0.9);
+}
+
+.annotation-quote-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid rgba(196, 188, 234, 0.28);
+  border-radius: var(--radius-pill);
+  background: rgba(91, 77, 150, 0.28);
+  color: #F6F4FC;
+  font: 600 12px/1 var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.annotation-quote-fallback:hover {
+  border-color: rgba(196, 188, 234, 0.52);
+  background: rgba(91, 77, 150, 0.46);
+  color: #FFFFFF;
+}
+
+.annotation-quote-fallback:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(173, 161, 234, 0.4);
+}
+
+.annotation-note-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(238, 235, 247, 0.08);
+}
+
+.annotation-note-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid rgba(238, 235, 247, 0.16);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #FFFFFF;
+  font: 400 13.5px/1.4 var(--font-sans);
+  caret-color: #ADA1EA;
+  transition:
+    border-color 160ms var(--ease-out),
+    background-color 160ms var(--ease-out),
+    box-shadow 200ms var(--ease-out);
+}
+
+.annotation-note-input::placeholder {
+  color: rgba(238, 236, 246, 0.46);
+}
+
+.annotation-note-input:hover {
+  border-color: rgba(238, 235, 247, 0.26);
+}
+
+.annotation-note-input:focus {
+  outline: none;
+  border-color: rgba(173, 161, 234, 0.78);
+  background: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 0 0 3px rgba(173, 161, 234, 0.22);
+}
+

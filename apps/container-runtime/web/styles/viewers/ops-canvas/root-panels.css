@@ -1,0 +1,340 @@
+/* Ops Canvas Root & Panels */
+.ops-canvas-root {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 0;
+  padding: 16px 18px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: #F8F9FB;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.ops-security-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid rgba(17, 24, 39, 0.08);
+  border-radius: 12px;
+  background: #FFFFFF;
+}
+
+.ops-security-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ops-state-flow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11.5px;
+}
+
+.ops-flow-sep {
+  color: #9CA3AF;
+  font-size: 11px;
+}
+
+.ops-flow-step {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #F3F4F6;
+  color: #51566B;
+  font-weight: 550;
+}
+
+.ops-flow-step.is-active {
+  background: #111827;
+  color: #FFFFFF;
+}
+
+.ops-flow-step.is-active.status-pending {
+  background: #B45309;
+  color: #FFFFFF;
+}
+
+.ops-flow-step.is-active.status-approved,
+.ops-flow-step.is-active.status-callback_sent {
+  background: #047857;
+  color: #FFFFFF;
+}
+
+.ops-flow-step.is-active.status-rejected {
+  background: #B91C1C;
+  color: #FFFFFF;
+}
+
+.ops-flow-step.is-active.status-recovered_upstream {
+  background: #0369A1;
+  color: #FFFFFF;
+}
+
+.ops-panel {
+  padding: 14px 16px;
+  border: 1px solid rgba(17, 24, 39, 0.08);
+  border-radius: 12px;
+  background: #FFFFFF;
+  box-shadow: 0 1px 2px rgba(17, 24, 39, 0.03);
+  min-width: 0;
+}
+
+.ops-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.ops-panel-head.is-wrap {
+  flex-wrap: wrap;
+}
+
+.ops-panel-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  color: #111827;
+  line-height: 1.4;
+}
+
+.ops-panel-sub {
+  margin: 4px 0 12px;
+  font-size: 13px;
+  color: #4B5563;
+  line-height: 1.55;
+}
+
+.ops-signal-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ops-severity-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.ops-severity-pill.severity-critical {
+  background: #FEF2F2;
+  color: #B91C1C;
+  border: 1px solid rgba(220, 38, 38, 0.2);
+}
+
+.ops-severity-pill.severity-warn {
+  background: #FFFBEB;
+  color: #B45309;
+  border: 1px solid rgba(217, 119, 6, 0.2);
+}
+
+.ops-severity-pill.severity-info {
+  background: #EFF6FF;
+  color: #1D4ED8;
+  border: 1px solid rgba(37, 99, 235, 0.2);
+}
+
+.ops-probe-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  background: #F3F4F6;
+  color: #1F2937;
+}
+
+.ops-occurrence-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 650;
+  background: #EEF2FF;
+  color: #3730A3;
+}
+
+.ops-btn-subtle {
+  appearance: none;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid rgba(17, 24, 39, 0.14);
+  border-radius: 8px;
+  background: #FFFFFF;
+  color: #1F2937;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ops-btn-subtle:hover {
+  border-color: #2563EB;
+  color: #1D4ED8;
+  background: #EFF6FF;
+}
+
+.ops-signal-summary {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #374151;
+}
+
+.ops-meta-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.ops-meta-cell {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #F9FAFB;
+  border: 1px solid rgba(17, 24, 39, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ops-meta-cell.is-wide {
+  grid-column: span 2;
+}
+
+.ops-meta-label {
+  font-size: 11px;
+  color: #4B5563;
+}
+
+.ops-meta-val {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: #111827;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.ops-evidence-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.ops-evidence-tile {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: #F9FAFB;
+  border: 1px solid rgba(17, 24, 39, 0.07);
+}
+
+.ops-evidence-tile.tone-critical {
+  background: #FEF2F2;
+  border-color: rgba(220, 38, 38, 0.2);
+}
+
+.ops-evidence-tile.tone-warn {
+  background: #FFFBEB;
+  border-color: rgba(217, 119, 6, 0.2);
+}
+
+.ops-evidence-label {
+  font-size: 11px;
+  color: #4B5563;
+}
+
+.ops-evidence-value {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 650;
+  color: #111827;
+  font-variant-numeric: tabular-nums;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.ops-subhead {
+  font-size: 12px;
+  font-weight: 650;
+  color: #374151;
+  margin-bottom: 6px;
+}
+
+.ops-occurrence-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.ops-tl-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #F9FAFB;
+  border: 1px solid rgba(17, 24, 39, 0.06);
+  font-size: 12px;
+}
+
+.ops-tl-tag {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #EFF6FF;
+  color: #1D4ED8;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ops-tl-tag.is-coalesced {
+  background: #FEF3C7;
+  color: #92400E;
+}
+
+.ops-tl-code,
+.ops-tl-trace {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #374151;
+}
+
+.ops-tl-time {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #6B7280;
+}
+
+.ops-tl-summary {
+  width: 100%;
+  font-size: 11.5px;
+  color: #4B5563;
+}
+

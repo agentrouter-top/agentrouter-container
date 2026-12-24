@@ -1,0 +1,468 @@
+/* ---- Drawers ---- */
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  background: rgba(21, 19, 32, 0.28);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  animation: fadeIn 0.2s ease both;
+}
+
+.studio-drawer {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  z-index: 60;
+  width: min(420px, 92vw);
+  display: flex;
+  flex-direction: column;
+  background: rgba(250, 249, 252, 0.98);
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
+  box-shadow: var(--shadow-float);
+}
+
+.drawer-left {
+  left: 0;
+  border-right: 1px solid var(--line-soft);
+  animation: drawerInLeft 0.34s var(--ease-out) both;
+}
+
+.drawer-right {
+  right: 0;
+  border-left: 1px solid var(--line-soft);
+  animation: drawerInRight 0.34s var(--ease-out) both;
+}
+
+.studio-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 64px;
+  padding: 10px 12px 10px 22px;
+  border-bottom: 1px solid var(--line-soft);
+  flex-shrink: 0;
+}
+
+.studio-drawer-head h3 {
+  margin: 0;
+  min-width: 0;
+  font-family: var(--font-serif);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--color-ink);
+}
+
+.studio-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 22px 28px;
+  overscroll-behavior: contain;
+}
+
+.drawer-actions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 20px;
+}
+
+.project-drawer-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line-soft);
+}
+
+.project-drawer-item {
+  appearance: none;
+  position: relative;
+  width: 100%;
+  min-height: 56px;
+  padding: 12px 12px 12px 16px;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+  color: var(--color-ink-plum);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.2s ease;
+}
+
+.project-drawer-item:hover {
+  background: rgba(91, 77, 150, 0.04);
+}
+
+.project-drawer-item.is-active {
+  background: var(--color-indigo-tint);
+}
+
+.project-drawer-item.is-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--color-indigo);
+}
+
+.project-drawer-title {
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--color-ink);
+  word-break: break-word;
+}
+
+.project-drawer-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-ink-faint);
+}
+
+.drawer-studio-card {
+  margin-bottom: 16px;
+  padding: 18px;
+  border-radius: 14px;
+  background: var(--color-surface-porcelain);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+
+.drawer-studio-card h4 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--color-ink);
+}
+
+.drawer-studio-card.is-running {
+  background: linear-gradient(180deg, rgba(229, 241, 236, 0.8) 0%, #FFFFFF 100%);
+  box-shadow: inset 0 0 0 1px rgba(57, 125, 104, 0.18);
+}
+
+.drawer-studio-head {
+  margin-bottom: 4px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--color-ink);
+}
+
+.drawer-studio-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--color-ink-muted);
+}
+
+.drawer-wallet-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.drawer-section {
+  margin-top: 18px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.drawer-section h4 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--color-ink);
+}
+
+.stage-progress-list {
+  position: relative;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.stage-progress-item {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.stage-progress-item:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 11.5px;
+  top: 28px;
+  bottom: -12px;
+  width: 1px;
+  background: var(--line-mid);
+}
+
+.stage-progress-item.is-done:not(:last-child)::after {
+  background: rgba(57, 125, 104, 0.4);
+}
+
+.stage-progress-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid var(--line-mid);
+  background: var(--color-surface-porcelain);
+  color: var(--color-ink-faint);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.stage-progress-item.is-current .stage-progress-dot {
+  border-color: var(--color-indigo);
+  background: var(--color-indigo);
+  color: #FFFFFF;
+  box-shadow: 0 0 0 4px rgba(91, 77, 150, 0.12);
+}
+
+.stage-progress-item.is-done .stage-progress-dot {
+  border-color: var(--status-pass);
+  background: var(--status-pass);
+  color: #FFFFFF;
+}
+
+.stage-progress-body {
+  min-width: 0;
+  padding-top: 1px;
+}
+
+.stage-progress-name {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--color-ink);
+}
+
+.stage-progress-item:not(.is-current):not(.is-done) .stage-progress-name {
+  color: var(--color-ink-muted);
+}
+
+.stage-progress-desc {
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--color-ink-muted);
+}
+
+.drawer-file-group-label {
+  margin: 16px 0 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-ink-faint);
+}
+
+.drawer-file-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line-soft);
+}
+
+.drawer-file-card {
+  position: relative;
+  display: block;
+  min-height: 52px;
+  padding: 10px 8px 10px 32px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--color-ink);
+  text-decoration: none;
+  transition: background-color 0.2s ease;
+}
+
+.drawer-file-card::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 13px;
+  width: 18px;
+  height: 18px;
+  background: var(--color-glacier);
+  -webkit-mask: var(--icon-doc) center / contain no-repeat;
+  mask: var(--icon-doc) center / contain no-repeat;
+}
+
+.drawer-file-card:hover {
+  background: var(--color-glacier-tint);
+}
+
+.drawer-file-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--color-ink);
+  word-break: break-all;
+}
+
+.drawer-file-card:hover .drawer-file-name {
+  color: var(--color-glacier);
+}
+
+.drawer-file-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-ink-faint);
+}
+
+/* ---- Studio drawer usage quota meter (PR #7) ----
+   Vocabulary: .quota-meter > .quota-meter-head(.quota-meter-title + .quota-meter-value)
+               .quota-meter-track > .quota-meter-fill, .quota-meter-caption, .quota-meter-action
+   State: .is-warning | .is-metered | .is-blocked on .quota-meter (or the section). */
+.studio-quota-section {
+  flex-shrink: 0;
+  padding: 18px 22px;
+  border-bottom: 1px solid var(--line-soft);
+  background:
+    radial-gradient(80% 140% at 100% 0%, rgba(230, 225, 242, 0.55) 0%, rgba(230, 225, 242, 0) 60%),
+    var(--color-surface);
+}
+
+.studio-quota-section:empty {
+  display: none;
+}
+
+.studio-quota-section h4,
+.studio-quota-section h5 {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--color-ink);
+}
+
+.quota-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.quota-meter-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.quota-meter-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.quota-meter-value {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-meter-track,
+.studio-quota-section [role="progressbar"] {
+  position: relative;
+  height: 4px;
+  border-radius: 4px;
+  background: rgba(43, 37, 66, 0.08);
+  overflow: hidden;
+}
+
+.quota-meter-fill,
+.studio-quota-section [role="progressbar"] > span {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--color-silver-blue) 0%, var(--color-indigo) 100%);
+  transition: width 0.7s var(--ease-out), background 0.3s ease;
+}
+
+.studio-quota-section progress {
+  width: 100%;
+  height: 4px;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(43, 37, 66, 0.08);
+  overflow: hidden;
+  appearance: none;
+}
+
+.studio-quota-section progress::-webkit-progress-bar {
+  background: rgba(43, 37, 66, 0.08);
+  border-radius: 4px;
+}
+
+.studio-quota-section progress::-webkit-progress-value {
+  background: linear-gradient(90deg, var(--color-silver-blue) 0%, var(--color-indigo) 100%);
+  border-radius: 4px;
+}
+
+.studio-quota-section progress::-moz-progress-bar {
+  background: var(--color-indigo);
+  border-radius: 4px;
+}
+
+.quota-meter-caption,
+.studio-quota-section p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--color-ink-muted);
+}
+
+.quota-meter-action {
+  align-self: flex-start;
+}
+
+.quota-meter.is-warning .quota-meter-fill,
+.quota-meter.is-metered .quota-meter-fill,
+.studio-quota-section.is-warning .quota-meter-fill,
+.studio-quota-section.is-metered .quota-meter-fill {
+  background: linear-gradient(90deg, #D3A46A 0%, var(--status-review) 100%);
+}
+
+.quota-meter.is-warning .quota-meter-value,
+.quota-meter.is-metered .quota-meter-value,
+.studio-quota-section.is-warning .quota-meter-value,
+.studio-quota-section.is-metered .quota-meter-value {
+  color: var(--status-review);
+}
+
+.quota-meter.is-blocked .quota-meter-fill,
+.studio-quota-section.is-blocked .quota-meter-fill {
+  background: linear-gradient(90deg, #C77484 0%, var(--status-reject) 100%);
+}
+
+.quota-meter.is-blocked .quota-meter-value,
+.studio-quota-section.is-blocked .quota-meter-value {
+  color: var(--status-reject);
+}
+

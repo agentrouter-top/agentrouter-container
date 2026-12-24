@@ -1,0 +1,366 @@
+{
+  "$schema": "https://agentrouter.top/schemas/module-ownership.v1.json",
+  "version": "1.1.0",
+  "description": "Strict non-overlapping ownership zones for parallel AI-agent development in agentrouter-container. Every tracked file belongs to exactly one zone, sharedCore, or an append-only barrel (enforced by `node scripts/check-module-ownership.mjs --validate-registry`). Registry slices for agentrouter-store / agentrouter-apps live in those repositories.",
+  "policy": {
+    "defaultMaxLinesPerModule": 800,
+    "allowSharedBarrelTouch": "append-only",
+    "forbiddenCrossZoneEdits": true,
+    "coordinatorApprovalRequiredForSharedCore": true,
+    "maxZonesPerPullRequest": 2
+  },
+  "repositories": {
+    "agentrouter-container": {
+      "sharedCore": {
+        "owner": "platform-coordinator",
+        "requiresCoordinatorReview": true,
+        "paths": [
+          "package.json",
+          "package-lock.json",
+          "MODULE_OWNERSHIP.json",
+          "apps/container-runtime/package.json",
+          "packages/container-protocol/package.json",
+          "packages/agent-bridge/package.json",
+          "packages/container-protocol/src/domain.ts",
+          "packages/container-protocol/src/events.ts",
+          "packages/container-protocol/src/index.ts",
+          "apps/container-runtime/server/db.ts",
+          "apps/container-runtime/server/config.ts",
+          "apps/container-runtime/server/errors.ts",
+          "apps/container-runtime/server/index.ts",
+          "apps/container-runtime/web/index.html",
+          "apps/container-runtime/web/styles/tokens.css",
+          "apps/container-runtime/web/styles/base.css"
+        ]
+      },
+      "appendOnlyBarrels": {
+        "description": "Thin manifests/barrels that every feature appends one line to. Edits must add lines only (zero deleted lines).",
+        "paths": [
+          "apps/container-runtime/web/styles.css",
+          "packages/container-protocol/src/recipes/index.ts"
+        ]
+      },
+      "zones": [
+        {
+          "id": "recipe-bid-delivery",
+          "title": "Bid Delivery Recipe (Schema + Templates + Prompts)",
+          "paths": [
+            "packages/container-protocol/src/recipes/bid-delivery-v1.ts",
+            "packages/container-protocol/src/recipes/bid-delivery-v1/**",
+            "apps/container-runtime/web/modules/recipes/bid-delivery/**"
+          ],
+          "testCmd": "npm run test --workspace packages/container-protocol"
+        },
+        {
+          "id": "recipe-supply-ops",
+          "title": "Supply Ops Recipe (Schema + Signals + Ops Prompts + audit)",
+          "paths": [
+            "packages/container-protocol/src/recipes/supply-ops-v1.ts",
+            "packages/container-protocol/src/recipes/supply-ops-v1/**",
+            "apps/container-runtime/web/modules/recipes/supply-ops/**",
+            "apps/container-runtime/test/signal-intake.test.ts",
+            "apps/container-runtime/scripts/supply-ops-audit.mjs"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/signal-intake.test.ts"
+        },
+        {
+          "id": "recipe-finance-copilot",
+          "title": "Finance Copilot Recipe (Campaign C: protocol + server recipe + storefront + audit)",
+          "paths": [
+            "packages/container-protocol/src/recipes/finance-copilot-v1.ts",
+            "packages/container-protocol/src/recipes/finance-copilot-v1/**",
+            "apps/container-runtime/server/recipes/finance-copilot.ts",
+            "apps/container-runtime/server/recipes/finance-copilot/**",
+            "apps/container-runtime/web/modules/finance-storefront.js",
+            "apps/container-runtime/test/finance-copilot.test.ts",
+            "apps/container-runtime/scripts/finance-copilot-audit.mjs"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/finance-copilot.test.ts"
+        },
+        {
+          "id": "viewer-sheet-canvas",
+          "title": "Sheet & Reconciliation Canvas Viewer (Campaign A) + Co-located CSS",
+          "paths": [
+            "apps/container-runtime/web/sheet-canvas-viewer.js",
+            "apps/container-runtime/web/sheet-canvas.css",
+            "apps/container-runtime/web/modules/sheet-*.js",
+            "apps/container-runtime/web/modules/sheet-*.d.ts",
+            "apps/container-runtime/web/modules/viewers/sheet-canvas/**",
+            "apps/container-runtime/web/styles/viewers/sheet-canvas/**"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/finance-copilot.test.ts"
+        },
+        {
+          "id": "viewer-doc-canvas",
+          "title": "Document / A4 Editorial Canvas Viewer + Co-located CSS",
+          "paths": [
+            "apps/container-runtime/web/modules/viewers/doc-canvas-viewer.js",
+            "apps/container-runtime/web/modules/viewers/doc-canvas/**",
+            "apps/container-runtime/web/styles/viewers/doc-canvas/**",
+            "apps/container-runtime/test/doc-canvas.test.ts",
+            "apps/container-runtime/test/web-interactive-toc-resume.test.ts",
+            "apps/container-runtime/test/gate2-pagebreak-regression.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/doc-canvas.test.ts apps/container-runtime/test/web-interactive-toc-resume.test.ts"
+        },
+        {
+          "id": "viewer-ops-canvas",
+          "title": "Operations / Supply-Ops Canvas Viewer + Co-located CSS",
+          "paths": [
+            "apps/container-runtime/web/modules/viewers/ops-canvas-viewer.js",
+            "apps/container-runtime/web/modules/viewers/ops-canvas/**",
+            "apps/container-runtime/web/styles/viewers/ops-canvas/**",
+            "apps/container-runtime/test/web-ops-canvas.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/web-ops-canvas.test.ts"
+        },
+        {
+          "id": "viewer-media-data",
+          "title": "Image & Text/CSV/JSON Preview Viewers + Co-located CSS",
+          "paths": [
+            "apps/container-runtime/web/modules/viewers/image-preview.js",
+            "apps/container-runtime/web/modules/viewers/text-data-preview.js",
+            "apps/container-runtime/web/styles/viewers/media-data/**"
+          ],
+          "testCmd": "npm run typecheck --workspace apps/container-runtime"
+        },
+        {
+          "id": "web-storefront-hero",
+          "title": "Storefront Landing, 3D Studio Hero & Template Gallery",
+          "paths": [
+            "apps/container-runtime/web/modules/storefront.js",
+            "apps/container-runtime/web/modules/hero-3d-studio.js",
+            "apps/container-runtime/web/modules/templates.js",
+            "apps/container-runtime/web/assets/**",
+            "apps/container-runtime/web/styles/features/storefront/**",
+            "apps/container-runtime/web/styles/features/hero-3d/**",
+            "apps/container-runtime/web/styles/features/template-gallery/**",
+            "apps/container-runtime/test/starter-template.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/starter-template.test.ts"
+        },
+        {
+          "id": "web-workroom-chat",
+          "title": "Workroom Chat Timeline, Composer, Voice & Annotations",
+          "paths": [
+            "apps/container-runtime/web/features/workroom/**",
+            "apps/container-runtime/web/modules/cards.js",
+            "apps/container-runtime/web/modules/voice-bubble.js",
+            "apps/container-runtime/web/modules/voice-recorder.js",
+            "apps/container-runtime/web/styles/features/workroom/**",
+            "apps/container-runtime/web/styles/features/annotations/**",
+            "apps/container-runtime/test/web-annotations.test.ts",
+            "apps/container-runtime/test/consult-voice.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/web-annotations.test.ts apps/container-runtime/test/consult-voice.test.ts"
+        },
+        {
+          "id": "web-spaces-team",
+          "title": "Dual Spaces Drawer, Workspace Split/Canvas Host, Team Ops & Studio Status",
+          "paths": [
+            "apps/container-runtime/web/features/spaces/**",
+            "apps/container-runtime/web/modules/studio-status.js",
+            "apps/container-runtime/web/modules/team-ops.js",
+            "apps/container-runtime/web/modules/workspace-canvas.js",
+            "apps/container-runtime/web/styles/features/spaces/**",
+            "apps/container-runtime/web/styles/features/team-ops/**",
+            "apps/container-runtime/web/styles/features/workspace-split/**",
+            "apps/container-runtime/test/web-space-explorer.test.ts",
+            "apps/container-runtime/test/web-multiagent-ux.test.ts",
+            "apps/container-runtime/test/multiagent-events.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/web-space-explorer.test.ts apps/container-runtime/test/web-multiagent-ux.test.ts"
+        },
+        {
+          "id": "web-billing-account",
+          "title": "Account Drawer, Billing Modal & Quota Surfaces",
+          "paths": [
+            "apps/container-runtime/web/modules/account-drawer.js",
+            "apps/container-runtime/web/modules/billing-modal.js",
+            "apps/container-runtime/web/modules/quota.js",
+            "apps/container-runtime/web/styles/features/billing-account/**"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/unified-billing.test.ts apps/container-runtime/test/usage-quota.test.ts"
+        },
+        {
+          "id": "web-app-shell",
+          "title": "Web App Shell, Shared Client State & API Client",
+          "paths": [
+            "apps/container-runtime/web/app.js",
+            "apps/container-runtime/web/modules/api.js",
+            "apps/container-runtime/web/modules/state.js",
+            "apps/container-runtime/web/features/shell/**",
+            "apps/container-runtime/test/terminology-boundary.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/terminology-boundary.test.ts"
+        },
+        {
+          "id": "access-gate",
+          "title": "AI Access / Invite Gate (server auth + modal CSS)",
+          "paths": [
+            "apps/container-runtime/server/auth.ts",
+            "apps/container-runtime/server/access-gate.ts",
+            "apps/container-runtime/server/domains/auth/**",
+            "apps/container-runtime/server/routes/auth.ts",
+            "apps/container-runtime/web/styles/features/ai-gate/**"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/runtime.test.ts"
+        },
+        {
+          "id": "server-domain-billing",
+          "title": "Server Billing, Credits, Orgs, Monthly Plans & Payments",
+          "paths": [
+            "apps/container-runtime/server/domains/billing/**",
+            "apps/container-runtime/server/routes/billing.ts",
+            "apps/container-runtime/server/payment.ts",
+            "apps/container-runtime/test/unified-billing.test.ts",
+            "apps/container-runtime/test/usage-quota.test.ts",
+            "apps/container-runtime/test/traffic-tree-billing.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/unified-billing.test.ts apps/container-runtime/test/usage-quota.test.ts"
+        },
+        {
+          "id": "server-domain-spaces",
+          "title": "Server Project Files, Cloud Space Text/Patch & Shared Spaces",
+          "paths": [
+            "apps/container-runtime/server/domains/spaces/**",
+            "apps/container-runtime/server/routes/spaces.ts",
+            "apps/container-runtime/server/storage.ts",
+            "apps/container-runtime/server/path-safety.ts",
+            "apps/container-runtime/test/dual-spaces.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/dual-spaces.test.ts"
+        },
+        {
+          "id": "server-domain-projects",
+          "title": "Server Projects, Events, Cards, Annotations, Vault & Export",
+          "paths": [
+            "apps/container-runtime/server/domains/projects/**",
+            "apps/container-runtime/server/domains/vault/**",
+            "apps/container-runtime/server/routes/projects.ts",
+            "apps/container-runtime/server/routes/bridge.ts",
+            "apps/container-runtime/server/docx-export.ts",
+            "apps/container-runtime/test/runtime.test.ts",
+            "apps/container-runtime/test/annotations.test.ts",
+            "apps/container-runtime/test/docx-export.test.ts",
+            "apps/container-runtime/test/m2-features.test.ts",
+            "apps/container-runtime/test/flagship-convergence.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/runtime.test.ts apps/container-runtime/test/annotations.test.ts apps/container-runtime/test/docx-export.test.ts"
+        },
+        {
+          "id": "server-domain-signals-telemetry",
+          "title": "Server Signals Intake, Telemetry & Store Business Sync",
+          "paths": [
+            "apps/container-runtime/server/domains/signals/**",
+            "apps/container-runtime/server/routes/signals.ts",
+            "apps/container-runtime/server/signals.ts",
+            "apps/container-runtime/server/telemetry.ts",
+            "apps/container-runtime/server/business-sync.ts",
+            "apps/container-runtime/test/telemetry.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/telemetry.test.ts apps/container-runtime/test/signal-intake.test.ts"
+        },
+        {
+          "id": "server-facades",
+          "title": "Server Facades (store.ts / http.ts thin entrypoints, CORS, static serving)",
+          "paths": [
+            "apps/container-runtime/server/store.ts",
+            "apps/container-runtime/server/http.ts"
+          ],
+          "testCmd": "npm run check --workspace apps/container-runtime"
+        },
+        {
+          "id": "bridge-watch-core",
+          "title": "Agent Bridge Watch Daemon (Runners, Warm Pool, Waves, Voice)",
+          "paths": [
+            "packages/agent-bridge/src/watch/**",
+            "packages/agent-bridge/src/watch.ts",
+            "packages/agent-bridge/src/tools.ts",
+            "packages/agent-bridge/src/cli.ts",
+            "packages/agent-bridge/test/watch.test.ts",
+            "packages/agent-bridge/test/gate2-qa-barrier-regression.test.ts",
+            "packages/agent-bridge/test/m2-specialists-onboarding.test.ts",
+            "packages/agent-bridge/test/multiagent-teamwork.test.ts"
+          ],
+          "testCmd": "npm run check --workspace packages/agent-bridge"
+        },
+        {
+          "id": "bridge-subagent-tree-heartbeat",
+          "title": "Agent Bridge Sub-Agent Traffic Tree (Campaign C), Edge Filter & Store Heartbeat",
+          "paths": [
+            "packages/agent-bridge/src/subagent-tree.ts",
+            "packages/agent-bridge/src/edge-filter.ts",
+            "packages/agent-bridge/src/heartbeat.ts",
+            "packages/agent-bridge/src/store-heartbeat.ts",
+            "packages/agent-bridge/test/subagent-tree-edge-filter.test.ts",
+            "packages/agent-bridge/test/store-heartbeat.test.ts"
+          ],
+          "testCmd": "npx vitest run packages/agent-bridge/test/subagent-tree-edge-filter.test.ts packages/agent-bridge/test/store-heartbeat.test.ts"
+        },
+        {
+          "id": "bridge-client-sandbox",
+          "title": "Agent Bridge Client, MCP Server, Mock Server & Sandbox",
+          "paths": [
+            "packages/agent-bridge/src/client.ts",
+            "packages/agent-bridge/src/index.ts",
+            "packages/agent-bridge/src/mcp-server.ts",
+            "packages/agent-bridge/src/mock-server.ts",
+            "packages/agent-bridge/src/path-safety.ts",
+            "packages/agent-bridge/src/sandbox.ts",
+            "packages/agent-bridge/test/dual-spaces.test.ts",
+            "packages/agent-bridge/test/e2e-bridge-loop.test.ts",
+            "packages/agent-bridge/test/path-safety.test.ts"
+          ],
+          "testCmd": "npm run check --workspace packages/agent-bridge"
+        },
+        {
+          "id": "protocol-contracts",
+          "title": "Container Protocol Contracts (actors, annotations, bridge, cards, catalog)",
+          "paths": [
+            "packages/container-protocol/src/actors.ts",
+            "packages/container-protocol/src/annotations.ts",
+            "packages/container-protocol/src/bridge.ts",
+            "packages/container-protocol/src/cards.ts",
+            "packages/container-protocol/src/catalog.ts",
+            "packages/container-protocol/tsconfig.json",
+            "packages/container-protocol/test/**"
+          ],
+          "testCmd": "npm run check --workspace packages/container-protocol"
+        },
+        {
+          "id": "tooling-ci",
+          "title": "Dev Tooling, Ownership Guard, CI Workflows, Docker, Audits & Vendor Bundles",
+          "paths": [
+            ".github/**",
+            ".gitignore",
+            ".node-version",
+            "scripts/**",
+            "apps/container-runtime/.node-version",
+            "apps/container-runtime/Dockerfile",
+            "apps/container-runtime/tsconfig.json",
+            "apps/container-runtime/scripts/build-web-vendors.mjs",
+            "apps/container-runtime/scripts/interactive-audit.mjs",
+            "apps/container-runtime/web/vendor/**",
+            "apps/container-runtime/test/helpers/**",
+            "apps/container-runtime/test/web-css-manifest.test.ts",
+            "packages/agent-bridge/tsconfig.json"
+          ],
+          "testCmd": "node scripts/check-module-ownership.mjs --validate-registry && npx vitest run apps/container-runtime/test/web-css-manifest.test.ts"
+        },
+        {
+          "id": "docs",
+          "title": "Documentation & License",
+          "paths": [
+            "README.md",
+            "LICENSE",
+            "packages/agent-bridge/README.md",
+            "packages/container-protocol/README.md",
+            "docs/**"
+          ],
+          "testCmd": "node scripts/check-module-ownership.mjs --validate-registry"
+        }
+      ]
+    }
+  }
+}

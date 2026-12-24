@@ -1,0 +1,108 @@
+/* ---- Floating Selection Popover (`✦ 引用这段让 AI 改`) ---- */
+.doc-quote-popover {
+  position: absolute;
+  z-index: 35;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 15px 0 13px;
+  border: 1px solid rgba(196, 188, 234, 0.32);
+  border-radius: var(--radius-pill);
+  background: linear-gradient(160deg, #3B3166 0%, #262041 100%);
+  color: #F8F6FF;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  cursor: pointer;
+  --caret-x: 50%;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.16) inset,
+    0 0 0 1px rgba(21, 19, 32, 0.04),
+    0 14px 30px -10px rgba(21, 19, 32, 0.46);
+  animation: quotePopInTop 0.18s var(--ease-out) both;
+  transition: background 0.18s ease, box-shadow 0.18s ease;
+}
+
+/* Directional pointer caret (rotated square, inherits the pill's edge tone) */
+.doc-quote-popover::after {
+  content: "";
+  position: absolute;
+  left: var(--caret-x, 50%);
+  width: 9px;
+  height: 9px;
+  border: 1px solid rgba(196, 188, 234, 0.32);
+  pointer-events: none;
+}
+
+.doc-quote-popover[data-placement="top"]::after,
+.doc-quote-popover:not([data-placement])::after {
+  bottom: -5px;
+  border-top: 0;
+  border-left: 0;
+  border-radius: 0 0 2px 0;
+  background: #262041;
+  transform: translateX(-50%) rotate(45deg);
+}
+
+.doc-quote-popover[data-placement="bottom"] {
+  animation-name: quotePopInBottom;
+}
+
+.doc-quote-popover[data-placement="bottom"]::after {
+  top: -5px;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 2px 0 0 0;
+  background: #3A3065;
+  transform: translateX(-50%) rotate(45deg);
+}
+
+.doc-quote-popover:hover,
+.doc-quote-popover:focus-visible {
+  outline: none;
+  background: linear-gradient(160deg, #4B3E80 0%, #2B2542 100%);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.18) inset,
+    0 0 0 3px rgba(91, 77, 150, 0.18),
+    0 16px 32px -10px rgba(21, 19, 32, 0.5);
+}
+
+.doc-quote-popover[data-placement="top"]:hover::after,
+.doc-quote-popover:not([data-placement]):hover::after {
+  background: #2B2542;
+}
+
+.doc-quote-popover[data-placement="bottom"]:hover::after {
+  background: #4A3D7E;
+}
+
+.doc-quote-spark {
+  color: #C9BFFA;
+  font-size: 13px;
+}
+
+@keyframes quotePopInTop {
+  from {
+    opacity: 0;
+    transform: translateY(5px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes quotePopInBottom {
+  from {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+

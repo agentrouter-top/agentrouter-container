@@ -1,0 +1,388 @@
+/* -------------------------------------------------------------------------
+   3. Persistent inline document decorations
+   ------------------------------------------------------------------------- */
+
+.annotation-highlight {
+  padding: 0.04em 1px;
+  border-radius: 2px;
+  background-color: color-mix(in srgb, var(--ann-tone) 13%, transparent);
+  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--ann-tone) 62%, transparent);
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  transition:
+    background-color 180ms var(--ease-out),
+    box-shadow 180ms var(--ease-out);
+}
+
+.annotation-highlight:hover {
+  background-color: color-mix(in srgb, var(--ann-tone) 22%, transparent);
+  box-shadow: inset 0 -2px 0 var(--ann-tone);
+}
+
+.annotation-highlight:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.annotation-highlight.status-triaged {
+  background-color: color-mix(in srgb, var(--ann-tone) 16%, transparent);
+  box-shadow: inset 0 -2px 0 var(--ann-tone);
+}
+
+.annotation-highlight.status-in_progress {
+  background-color: color-mix(in srgb, var(--ann-tone) 14%, transparent);
+  background-image: linear-gradient(90deg, var(--ann-tone) 58%, transparent 0);
+  background-repeat: repeat-x;
+  background-position: 0 100%;
+  background-size: 6px 2px;
+  box-shadow: none;
+}
+
+.annotation-highlight.status-resolved {
+  background-color: color-mix(in srgb, var(--status-pass) 6%, transparent);
+  background-image: none;
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--status-pass) 45%, transparent);
+}
+
+.annotation-highlight.status-resolved:hover {
+  background-color: color-mix(in srgb, var(--status-pass) 12%, transparent);
+  box-shadow: inset 0 -1px 0 var(--status-pass);
+}
+
+.annotation-highlight.is-anchor-focus {
+  animation: ann-anchor-pulse 2s var(--ease-out) 1 both;
+}
+
+.annotation-inline-pin {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  margin: 0 4px 0 3px;
+  padding: 0 8px 0 6px;
+  border: 1px solid color-mix(in srgb, var(--ann-tone) 42%, transparent);
+  border-radius: var(--radius-pill);
+  background: var(--ann-tone-tint);
+  color: var(--ann-tone);
+  font: 600 10.5px/1 var(--font-sans);
+  letter-spacing: 0.01em;
+  vertical-align: middle;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(21, 19, 32, 0.08);
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    transform 160ms var(--ease-out),
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    box-shadow 200ms var(--ease-out);
+}
+
+.annotation-inline-pin:hover {
+  border-color: var(--ann-tone);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ann-tone) 16%, transparent);
+  transform: translateY(-0.5px);
+}
+
+.annotation-inline-pin:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--line-focus);
+}
+
+.annotation-inline-pin-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ann-tone);
+}
+
+.annotation-inline-pin.status-resolved {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--status-pass) 55%, transparent);
+  background: var(--status-pass-tint);
+  color: var(--status-pass);
+  box-shadow: none;
+  opacity: 0.84;
+}
+
+.annotation-inline-pin.status-resolved .annotation-inline-pin-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--status-pass);
+}
+
+.annotation-inline-pin.is-anchor-focus {
+  animation: ann-pin-pulse 2s var(--ease-out) 1 both;
+}
+
+section.ar-docx .readonly-marker-strip,
+.pdf-page-frame .readonly-marker-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0 0 16px;
+  padding: 8px 12px;
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--color-indigo);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-indigo-tint) 50%, var(--color-surface-porcelain));
+  color: var(--color-ink-plum);
+  font: 500 12px/1.4 var(--font-sans);
+  letter-spacing: 0.01em;
+}
+
+section.ar-docx .readonly-marker-strip .annotation-inline-pin,
+.pdf-page-frame .readonly-marker-strip .annotation-inline-pin {
+  margin: 0;
+  vertical-align: middle;
+}
+
+.pdf-page-frame .readonly-marker-strip.is-pdf-strip {
+  position: sticky;
+  top: 8px;
+  z-index: 3;
+  margin: 8px;
+  border-color: color-mix(in srgb, var(--color-indigo) 16%, transparent);
+  background: rgba(255, 255, 255, 0.88);
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
+  backdrop-filter: blur(10px) saturate(140%);
+  box-shadow: 0 8px 20px -12px rgba(21, 19, 32, 0.3);
+}
+
+/* -------------------------------------------------------------------------
+   4. Compact floating status card
+   ------------------------------------------------------------------------- */
+
+.annotation-focus-card {
+  position: absolute;
+  z-index: 70;
+  display: grid;
+  gap: 10px;
+  width: min(340px, calc(100vw - 24px));
+  padding: 16px 14px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 14px;
+  background: var(--color-surface-porcelain);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  box-shadow:
+    0 26px 52px -22px rgba(21, 19, 32, 0.38),
+    0 8px 18px -8px rgba(43, 37, 66, 0.18);
+  overflow: hidden;
+  animation: ann-card-in 220ms var(--ease-out) both;
+}
+
+.annotation-focus-card::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 3px;
+  background: linear-gradient(90deg, var(--color-indigo) 0%, var(--color-glacier) 100%);
+  opacity: 0.9;
+}
+
+.annotation-focus-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.annotation-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 10px 0 8px;
+  border-radius: var(--radius-pill);
+  background: var(--ann-tone-tint);
+  color: var(--ann-tone);
+  font: 600 11.5px/1 var(--font-sans);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.annotation-status-chip::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.annotation-lifecycle-pill {
+  --life-c: var(--color-ink-muted);
+  --life-bg: var(--color-surface);
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--life-c) 28%, transparent);
+  border-radius: var(--radius-pill);
+  background: var(--life-bg);
+  color: var(--life-c);
+  font: 600 10.5px/1 var(--font-mono);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.annotation-lifecycle-pill.status-open {
+  --life-c: var(--color-indigo);
+  --life-bg: var(--color-indigo-tint);
+}
+
+.annotation-lifecycle-pill.status-triaged {
+  --life-c: var(--color-glacier);
+  --life-bg: var(--color-glacier-tint);
+}
+
+.annotation-lifecycle-pill.status-in_progress {
+  --life-c: var(--status-review);
+  --life-bg: var(--status-review-tint);
+}
+
+.annotation-lifecycle-pill.status-resolved {
+  --life-c: var(--status-pass);
+  --life-bg: var(--status-pass-tint);
+}
+
+.annotation-lifecycle-pill.status-dismissed {
+  --life-c: var(--color-ink-faint);
+  --life-bg: var(--color-surface);
+  border-style: dashed;
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+
+.annotation-focus-card-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin: -4px -4px -4px auto;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink-faint);
+  font: 400 18px/1 var(--font-sans);
+  cursor: pointer;
+  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out);
+}
+
+.annotation-focus-card-close:hover {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+}
+
+.annotation-focus-card-close:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--line-focus);
+}
+
+.annotation-focus-card-note {
+  max-height: 9.6em;
+  margin: 0;
+  overflow-y: auto;
+  color: var(--color-ink-plum);
+  font: 400 14.5px/1.6 var(--font-serif);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  overscroll-behavior: contain;
+}
+
+.annotation-focus-card-resolution {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--status-pass);
+  border-radius: 0 8px 8px 0;
+  background: var(--status-pass-tint);
+  color: var(--color-ink-plum);
+  font: 400 13px/1.55 var(--font-sans);
+  overflow-wrap: anywhere;
+}
+
+.annotation-focus-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.annotation-focus-jump-btn,
+.annotation-focus-dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  font: 600 12.5px/1 var(--font-sans);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    color 160ms var(--ease-out),
+    box-shadow 200ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.annotation-focus-jump-btn {
+  border: 1px solid var(--color-indigo);
+  background: var(--color-indigo);
+  color: #FFFFFF;
+  box-shadow: 0 6px 14px -8px color-mix(in srgb, var(--color-indigo) 80%, transparent);
+}
+
+.annotation-focus-jump-btn:hover {
+  border-color: var(--color-indigo-hover);
+  background: var(--color-indigo-hover);
+}
+
+.annotation-focus-dismiss-btn {
+  border: 1px solid var(--line-mid);
+  background: transparent;
+  color: var(--color-ink-muted);
+}
+
+.annotation-focus-dismiss-btn:hover {
+  border-color: color-mix(in srgb, var(--status-reject) 40%, transparent);
+  background: var(--status-reject-tint);
+  color: var(--status-reject);
+}
+
+.annotation-focus-jump-btn:active,
+.annotation-focus-dismiss-btn:active {
+  transform: translateY(1px);
+}
+
+.annotation-focus-jump-btn:focus-visible,
+.annotation-focus-dismiss-btn:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--color-surface-porcelain),
+    0 0 0 4px var(--line-focus);
+}
+
+.annotation-focus-jump-btn:disabled,
+.annotation-focus-dismiss-btn:disabled {
+  opacity: 0.45;
+  box-shadow: none;
+  transform: none;
+  cursor: not-allowed;
+}
+

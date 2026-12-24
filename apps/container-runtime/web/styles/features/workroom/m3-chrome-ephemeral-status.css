@@ -1,0 +1,133 @@
+/* ==========================================================================
+   M3 UX DENOISE, 3-TIER L1/L2, SPACE FOLDER EXPLORER & MOBILE CHROME BUDGET
+   Linear / Notion / Cursor Quiet Sophistication
+   ========================================================================== */
+
+/* ---- 1. Single Source of Truth Top Chrome & Workroom Header ---- */
+.workroom,
+.welcome-scroll {
+  position: relative;
+}
+
+.studio-shell.is-workroom-active #studio-status-strip {
+  display: none !important;
+}
+
+.studio-shell.is-workroom-active .brand-badge,
+.studio-shell.is-workroom-active .brand-copy {
+  display: none;
+}
+
+.studio-topbar {
+  min-height: 52px;
+  padding: 6px 16px;
+}
+
+.workroom-head-copy {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.workroom-head-copy .workroom-project-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workroom-head-copy .workroom-phase-text {
+  font-size: 11.5px;
+  color: var(--color-ink-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pill-label-compact {
+  display: none;
+}
+
+.studio-topbar .compact-pill-btn {
+  min-height: 34px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+.studio-topbar .top-pill-btn {
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 12.5px;
+}
+
+.studio-topbar .icon-touch-btn,
+.studio-topbar .back-storefront-btn {
+  width: 34px;
+  height: 34px;
+  min-height: 34px;
+}
+
+.studio-topbar .back-storefront-btn {
+  width: auto;
+  padding: 0 8px 0 6px;
+}
+
+/* ---- 2. L1 Ephemeral Inline Status (<= 28px, 0 stepper boxes, 0 timer) ---- */
+.coordinator-receipt-card.l1-inline-status {
+  align-self: flex-start;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  max-width: 100%;
+  padding: 2px 4px;
+  margin: 2px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--color-ink-muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.l1-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-indigo);
+  box-shadow: 0 0 0 3px rgba(91, 77, 150, 0.14);
+  flex-shrink: 0;
+  animation: dotBreath 1.4s var(--ease-soft) infinite;
+}
+
+.l1-status-text {
+  color: var(--color-ink-muted);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.l1-status-jump {
+  appearance: none;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--color-indigo);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.l1-status-jump:hover {
+  text-decoration: underline;
+}
+

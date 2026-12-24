@@ -1,0 +1,391 @@
+/* Four-beat navigation — separate interactive stacking context */
+
+#hero-teamwork-stage #tw-steps {
+  position: absolute;
+  z-index: 10;
+  right: auto;
+  bottom: 18px;
+  left: 50%;
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+
+  width: max-content;
+  max-width: calc(100% - 40px);
+  min-height: 54px;
+  margin: 0;
+  padding: 5px;
+
+  border: 1px solid rgba(255, 255, 255, 0.96);
+  border-radius: 999px;
+
+  background:
+    linear-gradient(
+      to bottom,
+      rgba(255, 255, 255, 0.83),
+      rgba(250, 248, 254, 0.79)
+    );
+
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 1px 3px rgba(61, 45, 104, 0.04),
+    0 8px 20px -8px rgba(61, 45, 104, 0.12),
+    0 20px 40px -18px rgba(58, 41, 102, 0.17);
+
+  -webkit-backdrop-filter: blur(24px) saturate(1.22);
+  backdrop-filter: blur(24px) saturate(1.22);
+
+  transform: translateX(-50%);
+  pointer-events: auto;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#hero-teamwork-stage #tw-steps .stage-step-btn {
+  --step-color: #6956ce;
+  --step-rgb: 105, 86, 206;
+
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+
+  width: auto;
+  min-width: 119px;
+  min-height: 42px;
+  margin: 0;
+  padding: 10px 16px 11px;
+  overflow: hidden;
+
+  appearance: none;
+  -webkit-appearance: none;
+
+  border: 1px solid transparent;
+  border-radius: 999px;
+  outline: none;
+  background: transparent;
+  box-shadow: none;
+
+  color: #77708d;
+  font-family: var(--h3d-font);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 19px;
+  letter-spacing: 0.018em;
+  text-align: center;
+  text-decoration: none;
+  white-space: nowrap;
+
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+
+  transition:
+    background-color 240ms ease,
+    border-color 240ms ease,
+    color 240ms ease,
+    box-shadow 240ms ease,
+    transform 160ms ease;
+}
+
+#hero-teamwork-stage #tw-steps .stage-step-btn[data-stage-step="0"] {
+  --step-color: #6552c4;
+  --step-rgb: 101, 82, 196;
+}
+
+#hero-teamwork-stage #tw-steps .stage-step-btn[data-stage-step="1"] {
+  --step-color: #b94d40;
+  --step-rgb: 185, 77, 64;
+}
+
+#hero-teamwork-stage #tw-steps .stage-step-btn[data-stage-step="2"] {
+  --step-color: #346f80;
+  --step-rgb: 52, 111, 128;
+}
+
+#hero-teamwork-stage #tw-steps .stage-step-btn[data-stage-step="3"] {
+  --step-color: #33745d;
+  --step-rgb: 51, 116, 93;
+}
+
+#hero-teamwork-stage #tw-steps .stage-step-btn.is-active,
+#hero-teamwork-stage #tw-steps .stage-step-btn[aria-current="step"] {
+  border-color: rgba(var(--step-rgb), 0.075);
+  background-color: rgba(var(--step-rgb), 0.085);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.7),
+    0 1px 3px rgba(var(--step-rgb), 0.025);
+  color: var(--step-color);
+  font-weight: 600;
+}
+
+#hero-teamwork-stage #tw-steps .stage-step-btn:focus-visible {
+  outline: 2px solid rgba(var(--step-rgb), 0.68);
+  outline-offset: -3px;
+}
+
+#hero-teamwork-stage #tw-steps .stage-step-btn:active {
+  transform: scale(0.965);
+}
+
+#hero-teamwork-stage #tw-steps .stage-step-btn > span {
+  pointer-events: none;
+}
+
+#hero-teamwork-stage .h3d-step-no {
+  display: inline-block;
+  flex: 0 0 auto;
+  color: currentColor;
+  font-family:
+    "SF Pro Display",
+    "Helvetica Neue",
+    Arial,
+    sans-serif;
+  font-size: 10px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  letter-spacing: 0.015em;
+  opacity: 0.65;
+}
+
+#hero-teamwork-stage .stage-step-btn.is-active .h3d-step-no {
+  opacity: 0.94;
+}
+
+#hero-teamwork-stage .h3d-step-label {
+  display: inline-block;
+  flex: 0 0 auto;
+  line-height: inherit;
+}
+
+#hero-teamwork-stage .h3d-step-bar {
+  position: absolute;
+  right: 16px;
+  bottom: 5px;
+  left: 16px;
+  z-index: 2;
+
+  display: block;
+  height: 2px;
+  margin: 0;
+  padding: 0;
+
+  border-radius: 999px;
+  background:
+    linear-gradient(
+      90deg,
+      rgba(var(--step-rgb), 0.46),
+      rgba(var(--step-rgb), 0.96)
+    );
+
+  opacity: 0;
+  transform: scaleX(0);
+  transform-origin: left center;
+  will-change: transform;
+  transition: opacity 220ms ease;
+}
+
+#hero-teamwork-stage .stage-step-btn.is-active .h3d-step-bar {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  #hero-teamwork-stage #tw-steps .stage-step-btn:hover {
+    color: var(--step-color);
+    background-color: rgba(var(--step-rgb), 0.055);
+  }
+
+  #hero-teamwork-stage #tw-steps .stage-step-btn.is-active:hover {
+    background-color: rgba(var(--step-rgb), 0.115);
+  }
+}
+
+/* Accessible status channel */
+
+#hero-teamwork-stage .h3d-sr {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  clip-path: inset(50%) !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Sunlit editorial fallback */
+
+#hero-teamwork-stage .h3d-fallback[hidden] {
+  display: none !important;
+}
+
+#hero-teamwork-stage .h3d-fallback {
+  position: absolute;
+  inset: 60px 24px 84px;
+  z-index: 2;
+
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 13px;
+
+  margin: 0;
+  padding: 12px;
+
+  color: var(--h3d-ink);
+  font-family: var(--h3d-font);
+  text-align: center;
+  pointer-events: none;
+}
+
+#hero-teamwork-stage .h3d-fallback-art {
+  position: relative;
+  display: grid;
+  flex: none;
+  width: 154px;
+  height: 130px;
+  margin-bottom: 9px;
+  place-items: center;
+}
+
+#hero-teamwork-stage .h3d-fallback-orbit {
+  position: absolute;
+  inset: 17px 5px;
+  border: 1px solid rgba(119, 99, 187, 0.19);
+  border-radius: 50%;
+}
+
+#hero-teamwork-stage .h3d-fallback-orbit-a {
+  transform: rotate(-29deg);
+}
+
+#hero-teamwork-stage .h3d-fallback-orbit-b {
+  transform: rotate(29deg);
+  border-color: rgba(112, 159, 153, 0.24);
+}
+
+#hero-teamwork-stage .h3d-fallback-orbit::before,
+#hero-teamwork-stage .h3d-fallback-orbit::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  margin-top: -4px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: #9a8bce;
+  box-shadow: 0 2px 6px rgba(75, 56, 129, 0.12);
+}
+
+#hero-teamwork-stage .h3d-fallback-orbit::before {
+  left: -4px;
+}
+
+#hero-teamwork-stage .h3d-fallback-orbit::after {
+  right: -4px;
+  background: #79ae9c;
+}
+
+#hero-teamwork-stage .h3d-fallback-mark {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  width: 86px;
+  height: 86px;
+  border: 1px solid rgba(255, 255, 255, 0.98);
+  border-radius: 30px;
+  place-items: center;
+
+  background:
+    radial-gradient(
+      circle at 31% 22%,
+      #fff 0%,
+      #f7f4fc 46%,
+      #e9e3f5 100%
+    );
+
+  box-shadow:
+    inset 0 1px 1px #fff,
+    0 12px 30px -11px rgba(76, 53, 134, 0.22);
+
+  color: #61528e;
+  font-family:
+    "Songti SC",
+    "STSong",
+    "Noto Serif SC",
+    serif;
+  font-size: 36px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+#hero-teamwork-stage .h3d-fallback strong {
+  margin: 0;
+  color: #40365f;
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+}
+
+#hero-teamwork-stage .h3d-fallback p {
+  max-width: 440px;
+  margin: 0;
+  color: #7b718f;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.9;
+  letter-spacing: 0.02em;
+}
+
+#hero-teamwork-stage .h3d-fallback-agents {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin-top: 4px;
+}
+
+#hero-teamwork-stage .h3d-fallback-agents span {
+  padding: 5px 11px;
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.5);
+  color: #746a92;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+#hero-teamwork-stage.h3d-failed .h3d-canvas,
+#hero-teamwork-stage.h3d-failed .h3d-bubbles,
+#hero-teamwork-stage.h3d-failed .h3d-hint {
+  display: none;
+}
+
+#hero-teamwork-stage.h3d-failed .h3d-live-dot {
+  background: #a59ac7;
+  box-shadow: 0 0 0 3px rgba(165, 154, 199, 0.13);
+}
+
+#hero-teamwork-stage.h3d-failed .h3d-live-dot::after {
+  animation: none;
+}
+
+#hero-teamwork-stage.h3d-failed .h3d-step-bar {
+  display: none;
+}
+

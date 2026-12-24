@@ -1,0 +1,195 @@
+/* =========================================================================
+   序章 · 标书智能交付空间 — Annotation & Draft Layer (Claude Opus 5.5 Polish)
+   Misty Alabaster × Twilight Indigo editorial system
+   ========================================================================= */
+
+/* -------------------------------------------------------------------------
+   0. Shared tone tokens (light surfaces)
+   ------------------------------------------------------------------------- */
+
+:is(.annotation-highlight, .annotation-inline-pin, .annotation-status-chip, .annotation-timeline-card) {
+  --ann-tone: var(--color-indigo);
+  --ann-tone-tint: var(--color-indigo-tint);
+}
+
+:is(.annotation-highlight, .annotation-inline-pin, .annotation-status-chip, .annotation-timeline-card).tone-neutral {
+  --ann-tone: var(--color-ink-muted);
+  --ann-tone-tint: color-mix(in srgb, var(--color-ink-muted) 11%, var(--color-surface-porcelain));
+}
+
+:is(.annotation-highlight, .annotation-inline-pin, .annotation-status-chip, .annotation-timeline-card).tone-accent {
+  --ann-tone: var(--color-indigo);
+  --ann-tone-tint: var(--color-indigo-tint);
+}
+
+:is(.annotation-highlight, .annotation-inline-pin, .annotation-status-chip, .annotation-timeline-card).tone-warn {
+  --ann-tone: var(--status-review);
+  --ann-tone-tint: var(--status-review-tint);
+}
+
+:is(.annotation-highlight, .annotation-inline-pin, .annotation-status-chip, .annotation-timeline-card).tone-danger {
+  --ann-tone: var(--status-reject);
+  --ann-tone-tint: var(--status-reject-tint);
+}
+
+:is(.annotation-highlight, .annotation-inline-pin, .annotation-status-chip, .annotation-timeline-card).tone-success {
+  --ann-tone: var(--status-pass);
+  --ann-tone-tint: var(--status-pass-tint);
+}
+
+/* -------------------------------------------------------------------------
+   1. Draft save toolbar controls
+   ------------------------------------------------------------------------- */
+
+.canvas-draft-status {
+  --draft-dot: var(--color-ink-faint);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 11px 0 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  color: var(--color-ink-muted);
+  font: 500 12px/1 var(--font-sans);
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
+  transition:
+    color 220ms var(--ease-out),
+    background-color 220ms var(--ease-out),
+    border-color 220ms var(--ease-out);
+}
+
+.canvas-draft-status::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--draft-dot);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--draft-dot) 18%, transparent);
+  transition: background-color 220ms var(--ease-out), box-shadow 220ms var(--ease-out);
+}
+
+.canvas-draft-status.is-saved {
+  --draft-dot: var(--status-pass);
+  color: var(--status-pass);
+  background: var(--status-pass-tint);
+  border-color: color-mix(in srgb, var(--status-pass) 22%, transparent);
+}
+
+.canvas-draft-status.is-dirty {
+  --draft-dot: var(--status-review);
+  color: var(--status-review);
+  background: var(--status-review-tint);
+  border-color: color-mix(in srgb, var(--status-review) 26%, transparent);
+}
+
+.canvas-draft-status.is-saving {
+  --draft-dot: var(--color-indigo);
+  color: var(--color-indigo);
+  background: var(--color-indigo-tint);
+  border-color: color-mix(in srgb, var(--color-indigo) 24%, transparent);
+}
+
+.canvas-draft-status.is-saving::before {
+  animation: ann-draft-saving 1.1s ease-in-out infinite;
+}
+
+.canvas-save-draft-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--line-mid);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-porcelain);
+  color: var(--color-ink-plum);
+  font: 600 12.5px/1 var(--font-sans);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    color 180ms var(--ease-out),
+    background-color 180ms var(--ease-out),
+    border-color 180ms var(--ease-out),
+    box-shadow 220ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.canvas-save-draft-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--color-indigo) 45%, transparent);
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+}
+
+.canvas-save-draft-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.canvas-save-draft-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--line-focus);
+}
+
+.canvas-save-draft-btn.is-dirty {
+  border-color: var(--color-indigo);
+  background: var(--color-indigo);
+  color: #FFFFFF;
+  box-shadow: 0 8px 18px -10px color-mix(in srgb, var(--color-indigo) 80%, transparent);
+}
+
+.canvas-save-draft-btn.is-dirty:hover:not(:disabled) {
+  border-color: var(--color-indigo-hover);
+  background: var(--color-indigo-hover);
+  color: #FFFFFF;
+  box-shadow: 0 10px 22px -10px color-mix(in srgb, var(--color-indigo-hover) 85%, transparent);
+}
+
+.canvas-save-draft-btn.is-dirty:focus-visible {
+  box-shadow:
+    0 0 0 2px var(--color-surface-porcelain),
+    0 0 0 4px var(--line-focus);
+}
+
+.canvas-save-draft-btn:disabled,
+.canvas-save-draft-btn.is-dirty:disabled {
+  border-color: var(--line-soft);
+  background: var(--color-surface);
+  color: var(--color-ink-faint);
+  box-shadow: none;
+  transform: none;
+  cursor: not-allowed;
+}
+
+.canvas-ver-pill.is-draft {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px dashed color-mix(in srgb, var(--status-review) 55%, transparent);
+  background: var(--status-review-tint);
+  color: var(--status-review);
+}
+
+.canvas-ver-pill.is-draft.is-active {
+  border-style: solid;
+  border-color: var(--color-indigo);
+  background: var(--color-surface-porcelain);
+  color: var(--color-indigo);
+}
+
+.canvas-ver-pill.is-draft::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
