@@ -25,5 +25,9 @@ Tests that need the whole stylesheet use `readResolvedWebCss()` from `test/helpe
 ```powershell
 scripts/dev/remote-offload.ps1 -RepoPath . -Command "npm run check"                      # clean HEAD bundle
 scripts/dev/remote-offload.ps1 -RepoPath . -IncludeUncommitted -Command "npm run check"  # include working tree
-scripts/dev/preview-pr.ps1 -PrNumber 42 -RunAudit                                         # ephemeral preview + click-audit
+scripts/dev/preview-pr.ps1 -PrNumber 42                                                   # loopback-only preview on modpc-lan (SSH tunnel to view)
+scripts/dev/preview-pr.ps1 -PrNumber 42 -Teardown                                          # remove it
 ```
+
+`-RunAudit` needs Playwright on the host (not yet installed on modpc-lan); run the click audits locally with `--local` until it is.
+
