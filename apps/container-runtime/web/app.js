@@ -432,9 +432,9 @@ function updateComposerLockAndDisabled() {
       (Array.isArray(state.composerPendingFiles) && state.composerPendingFiles.length > 0),
   )
   if (el('btn-chat-send')) {
-    el('btn-chat-send').disabled = composerDisabled || (isOpsCanvas && !hasDraft)
+    el('btn-chat-send').disabled = composerDisabled || sendingMessage || (isOpsCanvas && !hasDraft)
   }
-  if (el('btn-hold-talk')) el('btn-hold-talk').disabled = composerDisabled
+  if (el('btn-hold-talk')) el('btn-hold-talk').disabled = composerDisabled || sendingMessage
   if (el('composer-file-input')) el('composer-file-input').disabled = composerDisabled
 }
 
@@ -2716,6 +2716,7 @@ async function retryFailedMessage(localId) {
   if (state.viewMode === 'workroom') renderTimeline()
 
   sendingMessage = true
+  updateComposerLockAndDisabled()
   refreshFrontdeskIndicator()
   const sendStartedAt = state.coordinatorReceiptState?.startedAt || new Date().toISOString()
 
@@ -2965,6 +2966,7 @@ async function handleSendTextMessage(rawText) {
 async function handleSendVoice({ blob, mimeType, durationMs }) {
   if (sendingMessage) return
   sendingMessage = true
+  updateComposerLockAndDisabled()
   refreshFrontdeskIndicator()
 
   const sec = Math.max(1, Math.round(durationMs / 1000))
@@ -3056,6 +3058,7 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
     }
   } finally {
     sendingMessage = false
+    updateComposerLockAndDisabled()
     refreshFrontdeskIndicator()
     ensureFallbackPolling()
   }
