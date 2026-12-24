@@ -15,6 +15,7 @@ import { SandboxStorage } from '../server/storage.ts'
 
 interface TestDatabase {
   databaseUrl: string
+  query: (sql: string, params?: unknown[]) => Promise<void>
   close: () => Promise<void>
 }
 
@@ -32,6 +33,14 @@ async function createTestDatabase(): Promise<TestDatabase> {
     await pool.end()
     return {
       databaseUrl: externalUrl,
+      query: async (sql: string, params?: unknown[]) => {
+        const qPool = createDatabasePool(externalUrl)
+        try {
+          await qPool.query(sql, params)
+        } finally {
+          await qPool.end()
+        }
+      },
       close: async () => {},
     }
   }
@@ -48,6 +57,9 @@ async function createTestDatabase(): Promise<TestDatabase> {
   const databaseUrl = `postgres://postgres@127.0.0.1:${portMatch[1]}/postgres`
   return {
     databaseUrl,
+    query: async (sql: string, params?: unknown[]) => {
+      await pglite.query(sql, params)
+    },
     close: async () => {
       await socketServer.stop()
       await pglite.close()
@@ -1020,5 +1032,43 @@ describe('Milestone M2: local_account auth, outcome ledger, release handoff, cat
     expect(((await purgedMsgRes.json()) as { error: { code: string } }).error.code).toBe(
       'project_purged',
     )
+
+    // 3. Bridge project listing must strictly exclude purged rows (both purged_at IS NOT NULL
+    // and legacy rows with status='purged' / purged_at IS NULL) so Watch polling never hits Zod poll_error.
+    const pOpenRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': subject, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Active Open Project' }),
+    })
+    const { project: openProj } = (await pOpenRes.json()) as { project: { id: string } }
+
+    const pLegacyPurgedRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': subject, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Legacy Status Purged Project' }),
+    })
+    const { project: legacyPurgedProj } = (await pLegacyPurgedRes.json()) as {
+      project: { id: string }
+    }
+    await db.query(`UPDATE projects SET status = 'purged', purged_at = NULL WHERE id = $1`, [
+      legacyPurgedProj.id,
+    ])
+
+    const bridgeAll = await bridge.listProjects({ limit: 50 })
+    const allIds = bridgeAll.projects.map((p) => p.id)
+    expect(allIds).toContain(openProj.id)
+    expect(allIds).toContain(closedProj.id)
+    expect(allIds).not.toContain(purgedProj.id)
+    expect(allIds).not.toContain(legacyPurgedProj.id)
+
+    const bridgeFiltered = await bridge.listProjects({
+      status: ['open', 'completed', 'cancelled'],
+      limit: 50,
+    })
+    const filteredIds = bridgeFiltered.projects.map((p) => p.id)
+    expect(filteredIds).toContain(openProj.id)
+    expect(filteredIds).toContain(closedProj.id)
+    expect(filteredIds).not.toContain(purgedProj.id)
+    expect(filteredIds).not.toContain(legacyPurgedProj.id)
   })
 })

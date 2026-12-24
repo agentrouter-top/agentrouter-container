@@ -86,7 +86,8 @@
             "apps/container-runtime/web/modules/sheet-*.js",
             "apps/container-runtime/web/modules/sheet-*.d.ts",
             "apps/container-runtime/web/modules/viewers/sheet-canvas/**",
-            "apps/container-runtime/web/styles/viewers/sheet-canvas/**"
+            "apps/container-runtime/web/styles/viewers/sheet-canvas/**",
+            "apps/container-runtime/test/sheet-hotfix.test.ts"
           ],
           "testCmd": "npx vitest run apps/container-runtime/test/finance-copilot.test.ts"
         },
@@ -236,6 +237,7 @@
           "title": "Server Projects, Events, Cards, Annotations, Vault & Export",
           "paths": [
             "apps/container-runtime/server/domains/projects/**",
+            "apps/container-runtime/server/domains/handoff/**",
             "apps/container-runtime/server/domains/vault/**",
             "apps/container-runtime/server/routes/projects.ts",
             "apps/container-runtime/server/routes/bridge.ts",
@@ -244,7 +246,8 @@
             "apps/container-runtime/test/annotations.test.ts",
             "apps/container-runtime/test/docx-export.test.ts",
             "apps/container-runtime/test/m2-features.test.ts",
-            "apps/container-runtime/test/flagship-convergence.test.ts"
+            "apps/container-runtime/test/flagship-convergence.test.ts",
+            "apps/container-runtime/test/handoff-affinity.test.ts"
           ],
           "testCmd": "npx vitest run apps/container-runtime/test/runtime.test.ts apps/container-runtime/test/annotations.test.ts apps/container-runtime/test/docx-export.test.ts"
         },
@@ -263,10 +266,13 @@
         },
         {
           "id": "server-facades",
-          "title": "Server Facades (store.ts / http.ts thin entrypoints, CORS, static serving)",
+          "title": "Server Facades (store.ts / http.ts thin entrypoints, shared store/route helpers, CORS, static serving)",
           "paths": [
             "apps/container-runtime/server/store.ts",
-            "apps/container-runtime/server/http.ts"
+            "apps/container-runtime/server/http.ts",
+            "apps/container-runtime/server/domains/shared/**",
+            "apps/container-runtime/server/routes/helpers.ts",
+            "apps/container-runtime/server/routes/streaming.ts"
           ],
           "testCmd": "npm run check --workspace apps/container-runtime"
         },
@@ -279,6 +285,7 @@
             "packages/agent-bridge/src/tools.ts",
             "packages/agent-bridge/src/cli.ts",
             "packages/agent-bridge/test/watch.test.ts",
+            "packages/agent-bridge/test/cold-handoff-memory.test.ts",
             "packages/agent-bridge/test/gate2-qa-barrier-regression.test.ts",
             "packages/agent-bridge/test/m2-specialists-onboarding.test.ts",
             "packages/agent-bridge/test/multiagent-teamwork.test.ts"

@@ -69,13 +69,17 @@ export class ProjectsDomain {
     const boundedLimit = Math.max(1, Math.min(100, limit))
     if (statuses && statuses.length > 0) {
       const { rows } = await this.ctx.pool.query(
-        `SELECT * FROM projects WHERE status = ANY($1::text[]) ORDER BY created_at DESC LIMIT $2`,
+        `SELECT * FROM projects
+         WHERE purged_at IS NULL AND status <> 'purged' AND status = ANY($1::text[])
+         ORDER BY created_at DESC LIMIT $2`,
         [statuses, boundedLimit],
       )
       return this.ctx.enrichProjectRows(rows)
     }
     const { rows } = await this.ctx.pool.query(
-      `SELECT * FROM projects ORDER BY created_at DESC LIMIT $1`,
+      `SELECT * FROM projects
+       WHERE purged_at IS NULL AND status <> 'purged'
+       ORDER BY created_at DESC LIMIT $1`,
       [boundedLimit],
     )
     return this.ctx.enrichProjectRows(rows)
