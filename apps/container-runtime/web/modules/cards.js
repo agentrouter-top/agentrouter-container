@@ -14,7 +14,11 @@ import {
   isProjectQuotaBlocked,
 } from './state.js'
 import { sanitizeCustomerText } from './team-ops.js'
-import { getFileExtension, isCanvasPreviewableFile } from './workspace-canvas.js'
+import {
+  getFileExtension,
+  isCanvasPreviewableFile,
+  showPreExportGuardDialog,
+} from './workspace-canvas.js'
 
 export function sanitizeCardCopy(raw, { stripMdExt = true, definition = null } = {}) {
   let text = sanitizeCustomerText(raw, { stripMdExt, definition })
@@ -895,12 +899,15 @@ function renderDeliverableBundle(
         if (filePlaceholders > 0) {
           exportBtn.dataset.placeholderCount = String(filePlaceholders)
           exportBtn.addEventListener('click', (e) => {
-            if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-              const ok = window.confirm(
-                `当前文稿仍有 ${filePlaceholders} 处待完善项尚未补充，确认仍要导出 Word 吗？`,
-              )
-              if (!ok) e.preventDefault()
-            }
+            if (typeof document === 'undefined') return
+            e.preventDefault()
+            showPreExportGuardDialog({
+              placeholderCount: filePlaceholders,
+              filename: f.filename,
+              onConfirm: () => {
+                window.open(exportBtn.href, '_blank', 'noopener')
+              },
+            })
           })
         }
         btns.appendChild(exportBtn)

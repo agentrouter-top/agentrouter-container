@@ -75,6 +75,8 @@ let fallbackPollTimer = null
 let fallbackPollInFlight = false
 let lastToastMessage = ''
 let lastToastAt = 0
+let seenTimelineProjectId = null
+const seenTimelineEventKeys = new Set()
 const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
 
 const TIMELINE_ANNOTATION_STATUS_LABELS = {
@@ -473,6 +475,17 @@ function applyBranding(def) {
   }
 }
 
+function setAccountPillSplit(lbl, prefix, suffix) {
+  lbl.textContent = ''
+  const preEl = document.createElement('span')
+  preEl.className = 'account-pill-prefix'
+  preEl.textContent = `${prefix} · `
+  const balEl = document.createElement('span')
+  balEl.className = 'account-pill-balance'
+  balEl.textContent = suffix
+  lbl.append(preEl, balEl)
+}
+
 function renderTopbarAccountPill() {
   const lbl = el('account-pill-label')
   if (!lbl) return
@@ -488,11 +501,11 @@ function renderTopbarAccountPill() {
     const yuan = formatYuanShort(activeAcc.balanceCredits, cpy)
     if (activeAcc.type === 'organization') {
       const shortOrg = activeAcc.name.length > 6 ? `${activeAcc.name.slice(0, 6)}…` : activeAcc.name
-      lbl.textContent = hasPass ? `企业·${shortOrg} · 月卡` : `企业·${shortOrg} · ${yuan}`
+      setAccountPillSplit(lbl, `企业·${shortOrg}`, hasPass ? '月卡' : yuan)
       return
     }
     const baseName = state.me.isGuest ? '体验账户' : state.me.name || '账户'
-    lbl.textContent = hasPass ? `${baseName} · 月卡` : `${baseName} · ${yuan}`
+    setAccountPillSplit(lbl, baseName, hasPass ? '月卡' : yuan)
     return
   }
   if (isZeroCostContainer(state.definition) && !isPaygContainer(state.definition)) {
@@ -501,7 +514,8 @@ function renderTopbarAccountPill() {
   }
   if (state.credits?.account) {
     const yuan = formatYuanShort(state.credits.account.balanceCredits, cpy)
-    lbl.textContent = state.me.isGuest ? `体验 · ${yuan}` : `${state.me.name || '账户'} · ${yuan}`
+    const baseName = state.me.isGuest ? '体验账户' : state.me.name || '账户'
+    setAccountPillSplit(lbl, baseName, yuan)
     return
   }
   lbl.textContent = state.me.isGuest ? '体验账户' : state.me.name || '我的账户'
@@ -1167,6 +1181,8 @@ async function openProject(projectId) {
   stopActiveVoicePlayback()
 
   state.activeProjectId = projectId
+  seenTimelineProjectId = null
+  seenTimelineEventKeys.clear()
   rememberActiveProjectId(projectId)
   state.composerPendingFiles = []
   clearComposerQuote()
@@ -1837,6 +1853,12 @@ function renderTimeline() {
 
   const teamState = renderTeamOpsSurfaces()
   const failedForTimeline = getFailedMessagesForCurrentView()
+  const projectKey = state.activeProjectId || '__none__'
+  const isInitialProjectRender = seenTimelineProjectId !== projectKey
+  if (isInitialProjectRender) {
+    seenTimelineProjectId = projectKey
+    seenTimelineEventKeys.clear()
+  }
 
   const fileNameMap = new Map()
   for (const f of state.activeFiles || []) {
@@ -1913,8 +1935,13 @@ function renderTimeline() {
       continue
     }
 
+    const evtKey =
+      evt.seq != null ? `seq:${evt.seq}` : evt.id ? `id:${evt.id}` : null
+    const isNewRow = Boolean(evtKey && !isInitialProjectRender && !seenTimelineEventKeys.has(evtKey))
+    if (evtKey) seenTimelineEventKeys.add(evtKey)
+
     const row = document.createElement('div')
-    row.className = `event-row role-${role} lane-${lane}`
+    row.className = isNewRow ? `event-row role-${role} lane-${lane} is-new-event` : `event-row role-${role} lane-${lane}`
     row.dataset.eventSeq = String(evt.seq)
 
     const senderRow = document.createElement('div')
@@ -1940,7 +1967,11 @@ function renderTimeline() {
       const suppressTextBubble = isAutoVoicePlaceholderBody(payload.body, attachments)
       const cleanBody =
         role === 'agent'
-          ? sanitizeCustomerText(payload.body, { fileMap: fileNameMap, stripMdExt: true })
+          ? sanitizeCustomerText(payload.body, {
+              fileMap: fileNameMap,
+              stripMdExt: true,
+              definition: state.definition,
+            })
               .replace(/槽位/g, '待完善项')
               .replace(/1\s*键/g, '一键')
           : payload.body
@@ -2084,7 +2115,7 @@ function renderTimeline() {
       if (liveAnn?.resolutionNote) {
         const resNote = document.createElement('div')
         resNote.className = 'annotation-tl-resolution'
-        resNote.textContent = `处理说明：${sanitizeCustomerText(liveAnn.resolutionNote, { fileMap: fileNameMap })}`
+        resNote.textContent = `处理说明：${sanitizeCustomerText(liveAnn.resolutionNote, { fileMap: fileNameMap, definition: state.definition })}`
         card.appendChild(resNote)
       }
 
@@ -2127,7 +2158,7 @@ function renderTimeline() {
       if (payload.summary) {
         const sumEl = document.createElement('div')
         sumEl.className = 'annotation-tl-note'
-        sumEl.textContent = sanitizeCustomerText(payload.summary, { fileMap: fileNameMap })
+        sumEl.textContent = sanitizeCustomerText(payload.summary, { fileMap: fileNameMap, definition: state.definition })
         card.appendChild(sumEl)
       }
 
@@ -2182,7 +2213,7 @@ function renderTimeline() {
       if (payload.note) {
         const noteEl = document.createElement('div')
         noteEl.className = 'annotation-tl-resolution'
-        noteEl.textContent = sanitizeCustomerText(payload.note, { fileMap: fileNameMap })
+        noteEl.textContent = sanitizeCustomerText(payload.note, { fileMap: fileNameMap, definition: state.definition })
         card.appendChild(noteEl)
       }
 

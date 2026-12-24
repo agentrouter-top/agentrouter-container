@@ -3676,7 +3676,11 @@ a {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  animation: msgIn 0.32s var(--ease-out) both;
+  animation: none;
+}
+
+.event-row.is-new-event {
+  animation: msgIn 0.24s var(--ease-out) both;
 }
 
 .event-row.role-customer {
@@ -3990,7 +3994,11 @@ a {
   border-radius: var(--radius-lg);
   background: var(--color-surface-porcelain);
   box-shadow: var(--shadow-plate);
-  animation: msgIn 0.36s var(--ease-out) both;
+  animation: none;
+}
+
+.event-row.is-new-event .studio-card {
+  animation: msgIn 0.24s var(--ease-out) both;
 }
 
 .studio-card::before {
@@ -14213,7 +14221,10 @@ button.crc-specialist-pill {
     flex: 1;
   }
 
-  .studio-shell.is-workroom-active .workroom-head-copy .workroom-project-title {
+  .studio-shell.is-workroom-active .workroom-head-copy .workroom-project-title,
+  .studio-shell.is-workroom-active #workroom-title {
+    min-width: 0;
+    flex: 1;
     font-size: 13.5px;
     line-height: 1.3;
   }
@@ -14232,8 +14243,11 @@ button.crc-specialist-pill {
     height: 14px;
   }
 
-  .studio-shell.is-workroom-active .top-pill-account {
-    max-width: 92px;
+  .studio-shell.is-workroom-active .top-pill-account,
+  .studio-shell.is-workroom-active #btn-account-drawer {
+    flex-shrink: 0;
+    max-width: none;
+    white-space: nowrap;
   }
 
   .live-team-bar {
@@ -14278,6 +14292,23 @@ button.crc-specialist-pill {
   }
 }
 
+@media (max-width: 639px) {
+  .studio-shell.is-workroom-active .account-pill-prefix {
+    display: none;
+  }
+
+  .studio-shell.is-workroom-active #btn-account-drawer {
+    flex-shrink: 0;
+    max-width: none;
+    white-space: nowrap;
+  }
+
+  .studio-shell.is-workroom-active #workroom-title {
+    min-width: 0;
+    flex: 1;
+  }
+}
+
 .msg-bubble .msg-para {
   margin: 0;
 }
@@ -14286,4 +14317,92 @@ button.crc-specialist-pill {
 .msg-bubble .msg-para + .msg-list,
 .msg-bubble .msg-list + .msg-para {
   margin-top: 6px;
+}
+
+/* ---- In-App Pre-Export Guard Dialog ---- */
+.modal-backdrop.export-guard-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(24, 24, 30, 0.34);
+  backdrop-filter: blur(4px);
+}
+
+.export-guard-card {
+  width: min(420px, 100%);
+  padding: 24px;
+  border-radius: 16px;
+  border: 1px solid var(--line-mid, rgba(0, 0, 0, 0.1));
+  background: var(--color-surface-porcelain, #ffffff);
+  box-shadow: 0 20px 48px rgba(17, 24, 39, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.export-guard-badge {
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(217, 119, 6, 0.1);
+  color: #b45309;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.export-guard-title {
+  margin: 2px 0 0;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--color-ink, #111827);
+}
+
+.export-guard-body {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--color-ink-muted, #4b5563);
+}
+
+.export-guard-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.export-guard-btn {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.export-guard-btn.is-secondary {
+  border: 1px solid var(--line-mid, rgba(0, 0, 0, 0.14));
+  background: transparent;
+  color: var(--color-ink, #1f2937);
+}
+
+.export-guard-btn.is-secondary:hover {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.export-guard-btn.is-primary {
+  border: 1px solid transparent;
+  background: var(--color-indigo, #4338ca);
+  color: #ffffff;
+}
+
+.export-guard-btn.is-primary:hover {
+  filter: brightness(1.06);
 }
