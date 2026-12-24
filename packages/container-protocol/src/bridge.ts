@@ -78,7 +78,10 @@ export type ListProjectsResponse = z.infer<typeof ListProjectsResponseSchema>
 
 export const ClaimProjectRequestSchema = z.object({
   agentId: z.string().min(1).max(128),
+  executorId: z.string().min(1).max(128).optional(),
   leaseTtlSeconds: z.number().int().min(30).max(3600).default(300),
+  activeRuns: z.number().int().nonnegative().max(1000).optional(),
+  maxConcurrent: z.number().int().positive().max(1000).optional(),
 })
 export type ClaimProjectRequest = z.infer<typeof ClaimProjectRequestSchema>
 
@@ -91,7 +94,10 @@ export type ClaimProjectResponse = z.infer<typeof ClaimProjectResponseSchema>
 
 export const HeartbeatRequestSchema = z.object({
   agentId: z.string().min(1).max(128),
+  executorId: z.string().min(1).max(128).optional(),
   leaseTtlSeconds: z.number().int().min(30).max(3600).default(300),
+  activeRuns: z.number().int().nonnegative().max(1000).optional(),
+  maxConcurrent: z.number().int().positive().max(1000).optional(),
 })
 export type HeartbeatRequest = z.infer<typeof HeartbeatRequestSchema>
 
@@ -104,7 +110,9 @@ export type HeartbeatResponse = z.infer<typeof HeartbeatResponseSchema>
 
 export const ReleaseProjectRequestSchema = z.object({
   agentId: z.string().min(1).max(128),
+  executorId: z.string().min(1).max(128).optional(),
   reason: z.string().max(500).optional(),
+  clearAffinity: z.boolean().default(true),
 })
 export type ReleaseProjectRequest = z.infer<typeof ReleaseProjectRequestSchema>
 
@@ -635,3 +643,85 @@ export const BridgeSpacePatchTextResponseSchema = z.object({
   event: ProjectEventSchema.nullable().default(null),
 })
 export type BridgeSpacePatchTextResponse = z.infer<typeof BridgeSpacePatchTextResponseSchema>
+
+// ---- 10. Two-Layer Conversation Memory (Soft Executor Affinity + Cloud Rolling Handoff Memory) -----------
+
+export const BridgeExecutorStatusSchema = z.enum(['online', 'draining', 'offline'])
+export type BridgeExecutorStatus = z.infer<typeof BridgeExecutorStatusSchema>
+
+export const BridgeExecutorHeartbeatRequestSchema = z.object({
+  executorId: z.string().trim().min(1).max(128),
+  activeRuns: z.number().int().nonnegative().max(1000).default(0),
+  maxConcurrent: z.number().int().positive().max(1000).default(3),
+  status: BridgeExecutorStatusSchema.default('online'),
+})
+export type BridgeExecutorHeartbeatRequest = z.input<typeof BridgeExecutorHeartbeatRequestSchema>
+
+export const BridgeExecutorHeartbeatResponseSchema = z.object({
+  executorId: z.string().min(1),
+  status: BridgeExecutorStatusSchema,
+  activeRuns: z.number().int().nonnegative(),
+  maxConcurrent: z.number().int().positive(),
+  lastSeenAt: z.string().datetime(),
+})
+export type BridgeExecutorHeartbeatResponse = z.infer<typeof BridgeExecutorHeartbeatResponseSchema>
+
+export const HandoffRecentTurnSchema = z.object({
+  seq: z.number().int().positive(),
+  role: z.enum(['customer', 'assistant', 'system']),
+  kind: z.string().min(1).max(64),
+  summary: z.string().max(4000),
+  createdAt: z.string().datetime(),
+})
+export type HandoffRecentTurn = z.infer<typeof HandoffRecentTurnSchema>
+
+export const HandoffSpaceFileItemSchema = z.object({
+  fileId: z.string().min(1),
+  area: SandboxAreaSchema,
+  path: z.string().min(1),
+  filename: z.string().min(1),
+  bytes: z.number().int().nonnegative(),
+  version: z.string().nullable().optional(),
+})
+export type HandoffSpaceFileItem = z.infer<typeof HandoffSpaceFileItemSchema>
+
+export const HandoffUnresolvedAnnotationSchema = z.object({
+  id: z.string().min(1),
+  targetId: z.string().min(1),
+  presetLabel: z.string().min(1),
+  status: z.enum(['open', 'triaged', 'in_progress']),
+  comment: z.string().max(1000).nullable().default(null),
+  sectionTitle: z.string().max(256).nullable().default(null),
+  quote: z.string().max(500).nullable().default(null),
+})
+export type HandoffUnresolvedAnnotation = z.infer<typeof HandoffUnresolvedAnnotationSchema>
+
+export const HandoffContextResponseSchema = z.object({
+  projectId: z.string().min(1),
+  sessionEpoch: z.number().int().nonnegative(),
+  preferredExecutorId: z.string().min(1).max(128).nullable(),
+  handoffSummary: z.string().max(16_000).nullable(),
+  handoffSummarySeq: z.number().int().nonnegative(),
+  recentTurns: z.array(HandoffRecentTurnSchema).max(20),
+  spaceManifest: z.array(HandoffSpaceFileItemSchema).max(50),
+  unresolvedAnnotations: z.array(HandoffUnresolvedAnnotationSchema).max(50),
+})
+export type HandoffContextResponse = z.infer<typeof HandoffContextResponseSchema>
+
+export const UpdateHandoffSummaryRequestSchema = z.object({
+  handoffSummary: z.string().trim().min(1).max(8_000),
+  handoffSummarySeq: z.number().int().nonnegative(),
+  preferredExecutorId: z.string().trim().min(1).max(128).optional(),
+  bumpSessionEpoch: z.boolean().default(false),
+})
+export type UpdateHandoffSummaryRequest = z.input<typeof UpdateHandoffSummaryRequestSchema>
+
+export const UpdateHandoffSummaryResponseSchema = z.object({
+  projectId: z.string().min(1),
+  sessionEpoch: z.number().int().nonnegative(),
+  preferredExecutorId: z.string().min(1).max(128).nullable(),
+  handoffSummary: z.string().max(16_000).nullable(),
+  handoffSummarySeq: z.number().int().nonnegative(),
+  updated: z.boolean(),
+})
+export type UpdateHandoffSummaryResponse = z.infer<typeof UpdateHandoffSummaryResponseSchema>

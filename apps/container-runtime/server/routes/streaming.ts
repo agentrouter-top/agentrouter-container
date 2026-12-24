@@ -1,0 +1,344 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import {
+  buildExportDocxFilename,
+  extractMarkdownTitle,
+  isDocxFile,
+  isMarkdownOrTextFile,
+  markdownToDocxBuffer,
+} from '../docx-export.ts'
+import { HttpError } from '../errors.ts'
+import type { RouteContext } from './helpers.ts'
+
+function readHeader(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name.toLowerCase()]
+  return Array.isArray(value) ? value[0] : value
+}
+
+export function contentDisposition(filename: string): string {
+  const asciiFallback = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download'
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+}
+
+export function contentDispositionInline(filename: string): string {
+  const asciiFallback = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'media'
+  return `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+}
+
+export function openSseStream(
+  ctx: RouteContext,
+  projectId: string,
+  initialAfterSeq: number,
+  req: IncomingMessage,
+  res: ServerResponse,
+): void {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    'X-Accel-Buffering': 'no',
+    Connection: 'keep-alive',
+  })
+  res.write(`: connected ${projectId}\n\n`)
+
+  let lastSentSeq = Math.max(0, initialAfterSeq)
+  let closed = false
+  let draining = false
+  let drainRequested = false
+  let pendingSseBytesOut = 0
+  let sseTrafficTimer: ReturnType<typeof setTimeout> | null = null
+  let unregisterDeferredFlush: (() => void) | null = null
+
+  const flushSseTraffic = () => {
+    if (sseTrafficTimer) {
+      clearTimeout(sseTrafficTimer)
+      sseTrafficTimer = null
+    }
+    if (unregisterDeferredFlush) {
+      unregisterDeferredFlush()
+      unregisterDeferredFlush = null
+    }
+    const bytesToFlush = pendingSseBytesOut
+    if (bytesToFlush > 0) {
+      pendingSseBytesOut = 0
+      ctx.store.recordProjectTraffic(projectId, { bridgeEventsBytesOut: bytesToFlush })
+    }
+  }
+
+  const scheduleSseTrafficFlush = (delayMs = 1000) => {
+    if (sseTrafficTimer) return
+    sseTrafficTimer = setTimeout(() => {
+      sseTrafficTimer = null
+      flushSseTraffic()
+    }, delayMs)
+    sseTrafficTimer.unref?.()
+  }
+
+  const writeSseFrame = (frame: string) => {
+    res.write(frame)
+    pendingSseBytesOut += Buffer.byteLength(frame, 'utf8')
+    if (!closed) {
+      scheduleSseTrafficFlush(1000)
+    }
+  }
+
+  const drain = async () => {
+    if (closed) return
+    if (draining) {
+      drainRequested = true
+      return
+    }
+    draining = true
+    try {
+      while (!closed) {
+        drainRequested = false
+        const page = await ctx.store.getEvents(projectId, { afterSeq: lastSentSeq, limit: 100 })
+        for (const evt of page.events) {
+          if (closed) break
+          if (evt.seq > lastSentSeq) {
+            lastSentSeq = evt.seq
+            writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
+          }
+        }
+        if (!page.hasMore && !drainRequested) {
+          break
+        }
+      }
+    } catch {
+      // Transient DB errors will retry on the next poll tick unless closed.
+    } finally {
+      draining = false
+    }
+  }
+
+  const onNudge = () => {
+    void drain()
+  }
+  const onStudioStatus = (studioStatus: unknown) => {
+    if (closed) return
+    try {
+      writeSseFrame(`event: studio_status\ndata: ${JSON.stringify({ projectId, studioStatus })}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
+  const onUsageStatus = (usageSummary: unknown) => {
+    if (closed) return
+    try {
+      writeSseFrame(`event: usage_status\ndata: ${JSON.stringify({ projectId, usageSummary })}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
+  const onAnnotationEvent = (annotation: unknown) => {
+    if (closed) return
+    try {
+      writeSseFrame(`event: annotation_event\ndata: ${JSON.stringify({ projectId, annotation })}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
+  const eventChannel = `project:${projectId}`
+  const studioChannel = `studio_status:${projectId}`
+  const usageChannel = `usage_status:${projectId}`
+  const annotationChannel = `annotation:${projectId}`
+  ctx.store.eventsBus.on(eventChannel, onNudge)
+  ctx.store.eventsBus.on(studioChannel, onStudioStatus)
+  ctx.store.eventsBus.on(usageChannel, onUsageStatus)
+  ctx.store.eventsBus.on(annotationChannel, onAnnotationEvent)
+
+  const pollTimer = setInterval(() => {
+    void drain()
+  }, ctx.config.ssePollIntervalMs)
+  pollTimer.unref?.()
+
+  const keepaliveTimer = setInterval(() => {
+    if (closed) return
+    try {
+      res.write(': keepalive\n\n')
+    } catch {
+      cleanup()
+    }
+  }, ctx.config.sseKeepaliveIntervalMs)
+  keepaliveTimer.unref?.()
+
+  const cleanup = (immediate = false) => {
+    if (closed) return
+    closed = true
+    clearInterval(pollTimer)
+    clearInterval(keepaliveTimer)
+    if (immediate) {
+      flushSseTraffic()
+    } else if (pendingSseBytesOut > 0) {
+      if (sseTrafficTimer) {
+        clearTimeout(sseTrafficTimer)
+        sseTrafficTimer = null
+      }
+      unregisterDeferredFlush = ctx.store.registerDeferredTrafficFlush(flushSseTraffic)
+      scheduleSseTrafficFlush(1000)
+    }
+    ctx.store.eventsBus.off(eventChannel, onNudge)
+    ctx.store.eventsBus.off(studioChannel, onStudioStatus)
+    ctx.store.eventsBus.off(usageChannel, onUsageStatus)
+    ctx.store.eventsBus.off(annotationChannel, onAnnotationEvent)
+    ctx.activeSseCleanups.delete(cleanup)
+    try {
+      res.end()
+    } catch {
+      // ignore
+    }
+  }
+
+  ctx.activeSseCleanups.add(cleanup)
+  req.on('close', () => cleanup(false))
+  res.on('close', () => cleanup(false))
+
+  void drain()
+}
+
+export async function serveDocxExportResponse(
+  res: ServerResponse,
+  method: string,
+  meta: { filename: string; mimeType: string; sha256: string; version?: string | null },
+  bytes: Uint8Array,
+  onBeforeSend?: (bytesOut: number) => Promise<void>,
+): Promise<number> {
+  const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+
+  if (isDocxFile(meta.filename, meta.mimeType)) {
+    const outBytes = method === 'HEAD' ? 0 : bytes.byteLength
+    if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
+    res.writeHead(200, {
+      'Content-Type': docxMime,
+      'Content-Length': String(bytes.byteLength),
+      'X-Content-Sha256': meta.sha256,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': contentDisposition(meta.filename),
+    })
+    res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
+    return outBytes
+  }
+
+  if (isMarkdownOrTextFile(meta.filename, meta.mimeType)) {
+    const markdown = Buffer.from(bytes).toString('utf8')
+    const title = extractMarkdownTitle(markdown, meta.filename)
+    const docxBuf = await markdownToDocxBuffer({
+      markdown,
+      title,
+      version: meta.version ?? undefined,
+    })
+    const exportName = buildExportDocxFilename(meta.filename)
+    const outBytes = method === 'HEAD' ? 0 : docxBuf.byteLength
+    if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
+    res.writeHead(200, {
+      'Content-Type': docxMime,
+      'Content-Length': String(docxBuf.byteLength),
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': contentDisposition(exportName),
+      'Cache-Control': 'no-store',
+    })
+    res.end(method === 'HEAD' ? undefined : docxBuf)
+    return outBytes
+  }
+
+  throw new HttpError(
+    400,
+    'unsupported_export_source',
+    `File "${meta.filename}" cannot be exported to Word (.docx)`,
+  )
+}
+
+export async function serveByteStreamWithRange(
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  url: URL,
+  meta: { filename: string; mimeType: string; sha256: string },
+  bytes: Uint8Array,
+  onBeforeSend?: (bytesOut: number) => Promise<void>,
+): Promise<number> {
+  const total = bytes.byteLength
+  const forceDownload = url.searchParams.get('download') === '1'
+  const forceInline = url.searchParams.get('inline') === '1'
+  const useInline =
+    !forceDownload && (forceInline || meta.mimeType.toLowerCase().startsWith('audio/'))
+  const disposition = useInline
+    ? contentDispositionInline(meta.filename)
+    : contentDisposition(meta.filename)
+
+  const rangeHeader = readHeader(req, 'range')?.trim()
+  if (rangeHeader) {
+    const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i)
+    if (!rangeMatch || (!rangeMatch[1] && !rangeMatch[2])) {
+      res.writeHead(416, {
+        'Content-Range': `bytes */${total}`,
+        'Accept-Ranges': 'bytes',
+      })
+      res.end()
+      return 0
+    }
+    const startStr = rangeMatch[1]!
+    const endStr = rangeMatch[2]!
+    let start: number
+    let end: number
+    if (!startStr && endStr) {
+      const suffix = Number(endStr)
+      if (!Number.isInteger(suffix) || suffix <= 0 || total === 0) {
+        res.writeHead(416, {
+          'Content-Range': `bytes */${total}`,
+          'Accept-Ranges': 'bytes',
+        })
+        res.end()
+        return 0
+      }
+      start = Math.max(0, total - suffix)
+      end = total - 1
+    } else {
+      start = Number(startStr)
+      end = endStr ? Number(endStr) : total - 1
+    }
+
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      total === 0 ||
+      start < 0 ||
+      start >= total ||
+      end < start
+    ) {
+      res.writeHead(416, {
+        'Content-Range': `bytes */${total}`,
+        'Accept-Ranges': 'bytes',
+      })
+      res.end()
+      return 0
+    }
+
+    const clampedEnd = Math.min(end, total - 1)
+    const slice = bytes.subarray(start, clampedEnd + 1)
+    const outBytes = method === 'HEAD' ? 0 : slice.byteLength
+    if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
+    res.writeHead(206, {
+      'Content-Type': meta.mimeType,
+      'Content-Length': String(slice.byteLength),
+      'Content-Range': `bytes ${start}-${clampedEnd}/${total}`,
+      'Accept-Ranges': 'bytes',
+      'X-Content-Sha256': meta.sha256,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': disposition,
+    })
+    res.end(method === 'HEAD' ? undefined : Buffer.from(slice))
+    return outBytes
+  }
+
+  const outBytes = method === 'HEAD' ? 0 : total
+  if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
+  res.writeHead(200, {
+    'Content-Type': meta.mimeType,
+    'Content-Length': String(total),
+    'Accept-Ranges': 'bytes',
+    'X-Content-Sha256': meta.sha256,
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Disposition': disposition,
+  })
+  res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
+  return outBytes
+}

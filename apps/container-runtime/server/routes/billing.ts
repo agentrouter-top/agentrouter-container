@@ -1,0 +1,320 @@
+import { randomUUID } from 'node:crypto'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { HttpError } from '../errors.ts'
+import {
+  CreateTopUpOrderBodySchema,
+  buildEpayCheckoutUrl,
+  epayMoneyCents,
+  epayVerify,
+} from '../payment.ts'
+import {
+  DevSimulatedCheckoutBodySchema,
+  GrantCreditsBodySchema,
+  decodePathParam,
+  readJsonBody,
+  resolveRequestBaseUrl,
+  sendJson,
+  type CustomerRouteIdentity,
+  type RouteContext,
+} from './helpers.ts'
+
+export async function tryRoutePreAuthBilling(
+  ctx: RouteContext,
+  method: string,
+  pathname: string,
+  url: URL,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<boolean> {
+  const { config, store, auth } = ctx
+    if (method === 'GET' && pathname === '/api/container/v1/payments/epay/notify') {
+      if (!config.epay) {
+        throw new HttpError(503, 'epay_not_configured', 'Epay gateway is not configured')
+      }
+      const query: Record<string, string> = {}
+      for (const [k, v] of url.searchParams.entries()) {
+        query[k] = v
+      }
+      if (!epayVerify(query, config.epay.key)) {
+        throw new HttpError(400, 'invalid_signature', 'Epay callback signature verification failed')
+      }
+      if (query.pid !== config.epay.pid) {
+        throw new HttpError(400, 'invalid_pid', 'Epay merchant pid mismatch')
+      }
+      if (query.trade_status !== 'TRADE_SUCCESS') {
+        throw new HttpError(400, 'invalid_trade_status', 'Epay trade_status is not TRADE_SUCCESS')
+      }
+      const outTradeNo = query.out_trade_no?.trim() ?? ''
+      const paidFen = epayMoneyCents(query.money ?? '')
+      if (!outTradeNo || paidFen === null) {
+        throw new HttpError(400, 'invalid_notify_params', 'Missing out_trade_no or invalid money')
+      }
+
+      await store.completeEpayTopUpOrder({
+        outTradeNo,
+        paidFen,
+        tradeNo: query.trade_no?.trim() || undefined,
+      })
+
+      const okBody = Buffer.from('success', 'utf8')
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Length': String(okBody.byteLength),
+      })
+      res.end(okBody)
+      return true
+    }
+
+
+    if (method === 'POST' && pathname === '/api/container/v1/credits/grant') {
+      auth.requireAdminOrBridgeAuth(req)
+      const body = GrantCreditsBodySchema.parse(await readJsonBody(req))
+      const result = await store.grantCredits(body)
+      sendJson(res, 201, result)
+      return true
+    }
+
+    // Admin / bridge project quota bonus grant endpoint (guarded by ADMIN_TOKEN or BRIDGE_TOKEN)
+    const quotaGrantMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/quota-grant$/)
+    if (method === 'POST' && quotaGrantMatch) {
+      auth.requireAdminOrBridgeAuth(req)
+      const projectId = decodePathParam(quotaGrantMatch[1]!)
+      const result = await store.grantProjectQuotaBonus(projectId, await readJsonBody(req))
+      sendJson(res, 200, result)
+      return true
+    }
+
+
+    if (method === 'POST' && pathname === '/api/container/v1/credits/topup') {
+      const allowSelfTopup = auth.authMode === 'dev_header' && config.allowDevSelfTopup
+      if (!allowSelfTopup) {
+        auth.requireAdminOrBridgeAuth(req)
+        const rawBody = (await readJsonBody(req)) as Record<string, unknown>
+        const bodySubject = typeof rawBody.subject === 'string' ? rawBody.subject.trim() : ''
+        const fallbackIdentity = bodySubject ? null : await auth.resolveCustomerIdentity(req)
+        const targetSubject = bodySubject || fallbackIdentity?.subject || ''
+        if (!targetSubject) {
+          throw new HttpError(400, 'invalid_subject', 'subject is required for credit top-up')
+        }
+        const result = await store.topUpCredits(targetSubject, rawBody)
+        sendJson(res, 201, result)
+        return true
+      }
+      const identity = await auth.requireCustomerIdentity(req)
+      const result = await store.topUpCredits(identity.subject, await readJsonBody(req))
+      sendJson(res, 201, result)
+      return true
+    }
+
+    // Unified organization wallet top-up: supports admin/bridge grant OR org owner/admin dev simulated top-up
+    const orgTopUpMatch = pathname.match(/^\/api\/container\/v1\/billing\/organizations\/([^/]+)\/topup$/)
+    if (method === 'POST' && orgTopUpMatch) {
+      const orgId = decodePathParam(orgTopUpMatch[1]!)
+      const isAdminOrBridge = auth.isAdminOrBridgeRequest(req)
+      const caller = isAdminOrBridge ? await auth.resolveCustomerIdentity(req) : await auth.requireCustomerIdentity(req)
+      const allowSimulated =
+        config.allowDevSimulatedPayment ||
+        (auth.authMode === 'dev_header' && config.allowDevSelfTopup)
+      const result = await store.topUpOrganization(orgId, {
+        callerSubject: caller?.subject ?? null,
+        isAdminOrBridge,
+        allowSimulated,
+        rawBody: await readJsonBody(req),
+      })
+      sendJson(res, 201, result)
+      return true
+    }
+  return false
+}
+
+export async function tryRouteCustomerBilling(
+  ctx: RouteContext,
+  customer: CustomerRouteIdentity,
+  method: string,
+  pathname: string,
+  url: URL,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<boolean> {
+  const { config, store, auth } = ctx
+  const { identity, subject, access } = customer
+    if (method === 'GET' && pathname === '/api/container/v1/credits') {
+      const status = await store.getCreditStatus(subject, identity.name)
+      sendJson(res, 200, {
+        ...status,
+        topupConfig: {
+          epayEnabled: Boolean(config.epay),
+          allowDevSelfTopup: auth.authMode === 'dev_header' && config.allowDevSelfTopup,
+          ...(config.allowDevSimulatedPayment ? { allowDevSimulatedPayment: true } : {}),
+        },
+      })
+      return true
+    }
+
+    // ---- Unified Billing, Monthly Pass & Enterprise Organization Routes -----------------------------------
+
+    if (method === 'GET' && pathname === '/api/container/v1/billing/summary') {
+      const summary = await store.getBillingSummary(subject, identity.name)
+      sendJson(res, 200, {
+        ...summary,
+        topupConfig: {
+          epayEnabled: Boolean(config.epay),
+          allowDevSelfTopup: auth.authMode === 'dev_header' && config.allowDevSelfTopup,
+          ...(config.allowDevSimulatedPayment ? { allowDevSimulatedPayment: true } : {}),
+        },
+      })
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/subscriptions') {
+      const allowSimulated =
+        config.allowDevSimulatedPayment ||
+        (auth.authMode === 'dev_header' && config.allowDevSelfTopup)
+      const result = await store.subscribeToMonthlyPlan(
+        subject,
+        identity.name,
+        await readJsonBody(req),
+        { allowSimulated },
+      )
+      sendJson(res, 201, result)
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/organizations') {
+      const result = await store.createOrganization(subject, identity.name, await readJsonBody(req))
+      sendJson(res, 201, result)
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/context') {
+      const result = await store.switchBillingContext(subject, identity.name, await readJsonBody(req))
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/topup') {
+      const allowSimulated =
+        config.allowDevSimulatedPayment ||
+        (auth.authMode === 'dev_header' && config.allowDevSelfTopup)
+      if (!allowSimulated) {
+        throw new HttpError(
+          403,
+          'dev_simulated_payment_disabled',
+          'Simulated wallet top-up is disabled on this runtime',
+        )
+      }
+      const rawBody = (await readJsonBody(req)) as Record<string, unknown>
+      const billingAccountId =
+        typeof rawBody.billingAccountId === 'string' && rawBody.billingAccountId.trim()
+          ? rawBody.billingAccountId.trim()
+          : null
+      const amountCredits = Number(rawBody.amountCredits)
+      if (!Number.isInteger(amountCredits) || amountCredits <= 0) {
+        throw new HttpError(400, 'invalid_amount', 'amountCredits must be a positive integer')
+      }
+      const walletSubject = await store.resolveTopUpWalletSubject(subject, billingAccountId)
+      const result = await store.topUpCredits(walletSubject, {
+        amountCredits,
+        reason:
+          typeof rawBody.reason === 'string' && rawBody.reason.trim()
+            ? rawBody.reason.trim()
+            : '模拟支付充值',
+        idempotencyKey:
+          typeof rawBody.idempotencyKey === 'string' && rawBody.idempotencyKey.trim()
+            ? rawBody.idempotencyKey.trim()
+            : `sim_topup_${randomUUID()}`,
+      })
+      sendJson(res, 201, result)
+      return true
+    }
+
+    const orgMembersMatch = pathname.match(/^\/api\/container\/v1\/billing\/organizations\/([^/]+)\/members$/)
+    if (orgMembersMatch) {
+      const orgId = decodePathParam(orgMembersMatch[1]!)
+      if (method === 'GET') {
+        const period = url.searchParams.get('period')?.trim() || undefined
+        const result = await store.listOrganizationMembers(subject, orgId, period)
+        sendJson(res, 200, result)
+        return true
+      }
+      if (method === 'POST') {
+        const result = await store.addOrganizationMember(subject, orgId, await readJsonBody(req))
+        sendJson(res, 201, result)
+        return true
+      }
+    }
+
+    const orgMemberPatchMatch = pathname.match(
+      /^\/api\/container\/v1\/billing\/organizations\/([^/]+)\/members\/([^/]+)$/,
+    )
+    if (method === 'PATCH' && orgMemberPatchMatch) {
+      const orgId = decodePathParam(orgMemberPatchMatch[1]!)
+      const memberSubject = decodePathParam(orgMemberPatchMatch[2]!)
+      const result = await store.updateOrganizationMember(
+        subject,
+        orgId,
+        memberSubject,
+        await readJsonBody(req),
+      )
+      sendJson(res, 200, result)
+      return true
+    }
+
+    const orgUsageMatch = pathname.match(/^\/api\/container\/v1\/billing\/organizations\/([^/]+)\/usage$/)
+    if (method === 'GET' && orgUsageMatch) {
+      const orgId = decodePathParam(orgUsageMatch[1]!)
+      const period = url.searchParams.get('period')?.trim() || undefined
+      const result = await store.getOrganizationUsage(subject, orgId, period)
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/payments/dev-simulated/checkout') {
+      if (!config.allowDevSimulatedPayment) {
+        throw new HttpError(
+          403,
+          'dev_simulated_payment_disabled',
+          'Dev simulated payment is disabled on this runtime',
+        )
+      }
+      const body = DevSimulatedCheckoutBodySchema.parse(await readJsonBody(req))
+      const result = await store.devSimulatedCheckout(subject, body)
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/credits/topup-orders') {
+      if (!config.epay) {
+        throw new HttpError(503, 'epay_not_configured', 'Epay gateway is not configured')
+      }
+      const body = CreateTopUpOrderBodySchema.parse(await readJsonBody(req))
+      const baseOrigin = config.publicBaseUrl || resolveRequestBaseUrl(req)
+      const order = await store.createTopUpOrder({
+        subject,
+        amountYuan: body.amountYuan,
+        paymentType: body.paymentType,
+        idempotencyKey: body.idempotencyKey,
+        buildCheckoutUrl: ({ orderId, outTradeNo, amountFen }) =>
+          buildEpayCheckoutUrl({
+            epay: config.epay!,
+            publicBaseUrl: baseOrigin,
+            orderId,
+            outTradeNo,
+            paymentType: body.paymentType,
+            amountFen,
+            productName: `${config.container.branding.title} Credits`,
+          }),
+      })
+      sendJson(res, 201, order)
+      return true
+    }
+
+    const topUpOrderMatch = pathname.match(/^\/api\/container\/v1\/credits\/topup-orders\/([^/]+)$/)
+    if (method === 'GET' && topUpOrderMatch) {
+      const orderId = decodePathParam(topUpOrderMatch[1]!)
+      const order = await store.getTopUpOrder(subject, orderId)
+      sendJson(res, 200, order)
+      return true
+    }
+  return false
+}
