@@ -25,6 +25,7 @@ import {
   ResolveAnnotationsResponseSchema,
   SandboxManifestResponseSchema,
   StudioStatusSummarySchema,
+  TrafficSummaryResponseSchema,
   UnlockUploadResponseSchema,
   UpdateAnnotationResponseSchema,
   UpdateStudioStatusResponseSchema,
@@ -61,6 +62,7 @@ import {
   type SandboxArea,
   type SandboxManifestResponse,
   type StudioStatusSummary,
+  type TrafficSummaryResponse,
   type UnlockUploadResponse,
   type UpdateAnnotationRequest,
   type UpdateAnnotationResponse,
@@ -116,12 +118,21 @@ export interface WaitForEventResult {
   timedOut: boolean
 }
 
+export interface BridgeClientTrafficStats {
+  bytesIn: number
+  bytesOut: number
+  byProject: Record<string, { bytesIn: number; bytesOut: number }>
+}
+
 export class AgentBridgeClient {
   readonly baseUrl: string
   readonly token: string
   readonly agentId: string
   private readonly fetchImpl: typeof fetch
   private readonly requestTimeoutMs: number
+  private trafficBytesIn = 0
+  private trafficBytesOut = 0
+  private readonly trafficByProject = new Map<string, { bytesIn: number; bytesOut: number }>()
 
   constructor(options: AgentBridgeClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '')
@@ -129,6 +140,44 @@ export class AgentBridgeClient {
     this.agentId = options.agentId
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
+  }
+
+  getTrafficStats(): BridgeClientTrafficStats {
+    const byProject: Record<string, { bytesIn: number; bytesOut: number }> = {}
+    for (const [pid, stats] of this.trafficByProject.entries()) {
+      byProject[pid] = { bytesIn: stats.bytesIn, bytesOut: stats.bytesOut }
+    }
+    return {
+      bytesIn: this.trafficBytesIn,
+      bytesOut: this.trafficBytesOut,
+      byProject,
+    }
+  }
+
+  private extractProjectId(endpointPath: string): string | null {
+    const match = endpointPath.match(/^\/api\/bridge\/v1\/projects\/([^/?#]+)/)
+    if (!match?.[1]) return null
+    try {
+      return decodeURIComponent(match[1])
+    } catch {
+      return match[1]
+    }
+  }
+
+  private recordTraffic(projectId: string | null, deltaIn: number, deltaOut: number): void {
+    const inBytes = Math.max(0, Math.floor(deltaIn))
+    const outBytes = Math.max(0, Math.floor(deltaOut))
+    this.trafficBytesIn += inBytes
+    this.trafficBytesOut += outBytes
+    if (projectId) {
+      let entry = this.trafficByProject.get(projectId)
+      if (!entry) {
+        entry = { bytesIn: 0, bytesOut: 0 }
+        this.trafficByProject.set(projectId, entry)
+      }
+      entry.bytesIn += inBytes
+      entry.bytesOut += outBytes
+    }
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
@@ -151,19 +200,33 @@ export class AgentBridgeClient {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs)
     const combinedSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+    const projectId = this.extractProjectId(endpointPath)
+    const bodyText = body !== undefined ? JSON.stringify(body) : undefined
+    const reqBytes = bodyText !== undefined ? Buffer.byteLength(bodyText, 'utf8') : 0
 
     try {
       const response = await this.fetchImpl(url, {
         method,
         headers: this.headers(body !== undefined ? { 'Content-Type': 'application/json' } : undefined),
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+        body: bodyText,
         signal: combinedSignal,
       })
 
       if (!response.ok) {
+        this.recordTraffic(projectId, 0, reqBytes)
         await this.throwHttpError(response)
       }
-      const json = await response.json()
+      let json: unknown
+      let respBytes = 0
+      if (typeof response.text === 'function') {
+        const rawText = await response.text()
+        respBytes = Buffer.byteLength(rawText, 'utf8')
+        json = JSON.parse(rawText)
+      } else {
+        json = await response.json()
+        respBytes = Buffer.byteLength(JSON.stringify(json), 'utf8')
+      }
+      this.recordTraffic(projectId, respBytes, reqBytes)
       return schema.parse(json)
     } finally {
       clearTimeout(timer)
@@ -325,6 +388,7 @@ export class AgentBridgeClient {
       await this.throwHttpError(response)
     }
     const bytes = new Uint8Array(await response.arrayBuffer())
+    this.recordTraffic(null, bytes.byteLength, 0)
     const sha256 = createHash('sha256').update(bytes).digest('hex')
     if (expectedSha256 && sha256 !== expectedSha256) {
       throw new Error(
@@ -405,6 +469,7 @@ export class AgentBridgeClient {
       await this.throwHttpError(response)
     }
     const bytes = new Uint8Array(await response.arrayBuffer())
+    this.recordTraffic(projectId, bytes.byteLength, 0)
     const sha256 = createHash('sha256').update(bytes).digest('hex')
     if (expectedSha256 && sha256 !== expectedSha256) {
       throw new Error(
@@ -440,10 +505,35 @@ export class AgentBridgeClient {
       body: bodyBytes,
     })
     if (!response.ok) {
+      this.recordTraffic(projectId, 0, bodyBytes.byteLength)
       await this.throwHttpError(response)
     }
-    const json = await response.json()
+    let json: unknown
+    let respBytes = 0
+    if (typeof response.text === 'function') {
+      const rawText = await response.text()
+      respBytes = Buffer.byteLength(rawText, 'utf8')
+      json = JSON.parse(rawText)
+    } else {
+      json = await response.json()
+      respBytes = Buffer.byteLength(JSON.stringify(json), 'utf8')
+    }
+    this.recordTraffic(projectId, respBytes, bodyBytes.byteLength)
     return UploadSandboxFileResponseSchema.parse(json)
+  }
+
+  async getTrafficSummary(
+    options: { projectId?: string; days?: number } = {},
+  ): Promise<TrafficSummaryResponse> {
+    const params = new URLSearchParams()
+    if (options.projectId) params.set('projectId', options.projectId)
+    if (options.days !== undefined) params.set('days', String(options.days))
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/telemetry/traffic${qs ? `?${qs}` : ''}`,
+      TrafficSummaryResponseSchema,
+    )
   }
 
   async getEvents(
@@ -593,6 +683,9 @@ export class AgentBridgeClient {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
+        if (value) {
+          this.recordTraffic(projectId, value.byteLength, 0)
+        }
         buffer += decoder.decode(value, { stream: true })
         const lines = buffer.split(/\r?\n/)
         buffer = lines.pop() ?? ''

@@ -474,6 +474,38 @@ const SCHEMA_STATEMENTS: string[] = [
 
   `CREATE INDEX IF NOT EXISTS idx_project_usage_reports_created_subject
      ON project_usage_reports (created_at DESC, subject)`,
+
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS traffic_bytes_in BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS traffic_bytes_out BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS usage_subagent_runs_count INTEGER NOT NULL DEFAULT 0`,
+
+  `ALTER TABLE project_usage_conversations ADD COLUMN IF NOT EXISTS is_subagent BOOLEAN NOT NULL DEFAULT FALSE`,
+  `ALTER TABLE project_usage_conversations ADD COLUMN IF NOT EXISTS parent_conversation_id TEXT`,
+  `ALTER TABLE project_usage_conversations ADD COLUMN IF NOT EXISTS role TEXT`,
+  `ALTER TABLE project_usage_conversations ADD COLUMN IF NOT EXISTS type_name TEXT`,
+
+  `ALTER TABLE project_usage_reports ADD COLUMN IF NOT EXISTS subagent_runs_count INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE project_usage_reports ADD COLUMN IF NOT EXISTS by_model JSONB NOT NULL DEFAULT '{}'::jsonb`,
+
+  `CREATE TABLE IF NOT EXISTS project_traffic_daily (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    day_utc TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    billing_account_id TEXT,
+    bridge_events_bytes_in BIGINT NOT NULL DEFAULT 0 CHECK (bridge_events_bytes_in >= 0),
+    bridge_events_bytes_out BIGINT NOT NULL DEFAULT 0 CHECK (bridge_events_bytes_out >= 0),
+    file_bytes_in BIGINT NOT NULL DEFAULT 0 CHECK (file_bytes_in >= 0),
+    file_bytes_out BIGINT NOT NULL DEFAULT 0 CHECK (file_bytes_out >= 0),
+    traffic_bytes_in BIGINT NOT NULL DEFAULT 0 CHECK (traffic_bytes_in >= 0),
+    traffic_bytes_out BIGINT NOT NULL DEFAULT 0 CHECK (traffic_bytes_out >= 0),
+    subagent_runs_count INTEGER NOT NULL DEFAULT 0 CHECK (subagent_runs_count >= 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (project_id, day_utc)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_project_traffic_daily_day_project
+     ON project_traffic_daily (day_utc DESC, project_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_project_traffic_daily_subject_day
+     ON project_traffic_daily (subject, day_utc DESC)`,
 ]
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {

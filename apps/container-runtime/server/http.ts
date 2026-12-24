@@ -158,7 +158,7 @@ export function createContainerRuntimeServer(options: {
     })
   const businessSyncReporter =
     options.businessSyncReporter ?? new StoreBusinessSyncReporter(store.pool, config)
-  const activeSseCleanups = new Set<() => void>()
+  const activeSseCleanups = new Set<(immediate?: boolean) => void>()
   let boundUrl: string | null = null
 
   const server = createServer((req, res) => {
@@ -293,6 +293,12 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'GET' && pathname === '/api/bridge/v1/telemetry/traffic') {
+      const trafficSummary = await store.getProjectTrafficSummary(parseTrafficQuery(url))
+      sendJson(res, 200, trafficSummary)
+      return
+    }
+
     if (method === 'GET' && pathname === '/api/bridge/v1/projects') {
       const statusParam = url.searchParams.get('status')
       const statuses = statusParam
@@ -352,13 +358,17 @@ export function createContainerRuntimeServer(options: {
 
     if (method === 'GET' && rest === '/sandbox') {
       const manifest = await store.getSandboxManifest(projectId)
-      sendJson(res, 200, manifest)
+      await sendJsonAndMeter(res, 200, manifest, (outBytes) =>
+        store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes }),
+      )
       return
     }
 
     if (method === 'GET' && rest === '/spaces') {
       const spaces = await store.getProjectSpacesForBridge(projectId)
-      sendJson(res, 200, spaces)
+      await sendJsonAndMeter(res, 200, spaces, (outBytes) =>
+        store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes }),
+      )
       return
     }
 
@@ -383,19 +393,23 @@ export function createContainerRuntimeServer(options: {
         ...(startLine !== undefined && Number.isFinite(startLine) ? { startLine } : {}),
         ...(endLine !== undefined && Number.isFinite(endLine) ? { endLine } : {}),
       })
-      sendJson(res, 200, result)
+      await sendJsonAndMeter(res, 200, result, (outBytes) =>
+        store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes }),
+      )
       return
     }
 
     if (method === 'PUT' && rest === '/space/files') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req, jsonLimit)
       const result = await store.writeCloudSpaceTextFile(
         projectId,
         agentId,
-        await readJsonBody(req, jsonLimit),
+        rawBody,
         config.maxUploadBytes,
       )
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
       sendJson(res, result.created ? 201 : 200, result)
       return
     }
@@ -405,13 +419,15 @@ export function createContainerRuntimeServer(options: {
       const fileId = decodePathParam(spaceTextPatchMatch[1]!)
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req, jsonLimit)
       const result = await store.patchCloudSpaceTextFile(
         projectId,
         fileId,
         agentId,
-        await readJsonBody(req, jsonLimit),
+        rawBody,
         config.maxUploadBytes,
       )
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
       sendJson(res, 200, result)
       return
     }
@@ -422,6 +438,7 @@ export function createContainerRuntimeServer(options: {
     if (method === 'GET' && fileContentMatch) {
       const fileId = decodePathParam(fileContentMatch[1]!)
       const { meta, bytes } = await store.getFileForDownload(projectId, fileId)
+      await store.recordProjectTrafficAsync(projectId, { fileBytesOut: bytes.byteLength })
       res.writeHead(200, {
         'Content-Type': meta.mimeType,
         'Content-Length': String(bytes.byteLength),
@@ -458,6 +475,7 @@ export function createContainerRuntimeServer(options: {
         expectedSha256,
       })
 
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
       sendJson(res, 201, {
         file: {
           ...meta,
@@ -474,7 +492,9 @@ export function createContainerRuntimeServer(options: {
         afterSeq,
         limit: Number.isFinite(limit) ? limit : 100,
       })
-      sendJson(res, 200, page)
+      await sendJsonAndMeter(res, 200, page, (outBytes) =>
+        store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesOut: outBytes }),
+      )
       return
     }
 
@@ -487,7 +507,9 @@ export function createContainerRuntimeServer(options: {
 
     if (method === 'POST' && rest === '/events') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const result = await store.postAgentEvent(projectId, agentId, await readJsonBody(req))
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
+      const result = await store.postAgentEvent(projectId, agentId, rawBody)
+      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
       const k = result.event.payload.kind
       if (k === 'text' || k === 'card' || k === 'annotation_resolution') {
         accessGate.clearTurnInFlight(projectId)
@@ -498,7 +520,9 @@ export function createContainerRuntimeServer(options: {
 
     if (method === 'POST' && rest === '/deliverables') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const result = await store.publishDeliverables(projectId, agentId, await readJsonBody(req))
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
+      const result = await store.publishDeliverables(projectId, agentId, rawBody)
+      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
       accessGate.clearTurnInFlight(projectId)
       businessSyncReporter.notifyMutation()
       sendJson(res, 201, result)
@@ -507,7 +531,9 @@ export function createContainerRuntimeServer(options: {
 
     if (method === 'POST' && rest === '/vault-proposals') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const result = await store.proposeVault(projectId, agentId, await readJsonBody(req))
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
+      const result = await store.proposeVault(projectId, agentId, rawBody)
+      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
       sendJson(res, result.deduplicated ? 200 : 201, result)
       return
     }
@@ -520,7 +546,9 @@ export function createContainerRuntimeServer(options: {
     }
 
     if (method === 'POST' && rest === '/studio-status') {
-      const result = await store.updateStudioStatus(projectId, await readJsonBody(req))
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
+      const result = await store.updateStudioStatus(projectId, rawBody)
+      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
       if (result.studioStatus.state === 'idle') {
         accessGate.clearTurnInFlight(projectId)
       }
@@ -537,7 +565,9 @@ export function createContainerRuntimeServer(options: {
 
     if (method === 'POST' && rest === '/usage') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const result = await store.reportProjectUsage(projectId, agentId, await readJsonBody(req))
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
+      const result = await store.reportProjectUsage(projectId, agentId, rawBody)
+      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
       businessSyncReporter.notifyMutation()
       sendJson(res, result.deduplicated ? 200 : 201, result)
       return
@@ -551,11 +581,13 @@ export function createContainerRuntimeServer(options: {
 
     if (method === 'POST' && rest === '/annotations/resolve') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
       const result = await store.resolveAnnotationsAsBridge(
         projectId,
         agentId,
-        await readJsonBody(req),
+        rawBody,
       )
+      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
       sendJson(res, 200, result)
       return
     }
@@ -1039,6 +1071,13 @@ export function createContainerRuntimeServer(options: {
       return
     }
 
+    if (method === 'GET' && pathname === '/api/container/v1/telemetry/traffic') {
+      auth.requireAdminOrBridgeAuth(req)
+      const trafficSummary = await store.getProjectTrafficSummary(parseTrafficQuery(url))
+      sendJson(res, 200, trafficSummary)
+      return
+    }
+
     if (method === 'POST' && pathname === '/api/container/v1/telemetry/report') {
       auth.requireAdminOrBridgeAuth(req)
       const body = ReportTelemetryBodySchema.parse(await readJsonBody(req))
@@ -1485,6 +1524,7 @@ export function createContainerRuntimeServer(options: {
         data: bytes,
         expectedSha256,
       })
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
       sendJson(res, 201, { file })
       return
     }
@@ -1525,6 +1565,7 @@ export function createContainerRuntimeServer(options: {
         expectedSha256,
         allowLockedConsultUpload: true,
       })
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
       sendJson(res, 201, { file })
       return
     }
@@ -1553,12 +1594,21 @@ export function createContainerRuntimeServer(options: {
       }
       // Uses getFileForDownload directly — allowed even when project quota is blocked
       const { meta, bytes } = await store.getFileForDownload(projectId, fileId, access)
-      await serveDocxExportResponse(res, method, {
-        filename: meta.filename,
-        mimeType: meta.mimeType,
-        sha256: meta.sha256,
-        version: meta.version,
-      }, bytes)
+      await serveDocxExportResponse(
+        res,
+        method,
+        {
+          filename: meta.filename,
+          mimeType: meta.mimeType,
+          sha256: meta.sha256,
+          version: meta.version,
+        },
+        bytes,
+        (outBytes) =>
+          outBytes > 0
+            ? store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes })
+            : Promise.resolve(),
+      )
       return
     }
 
@@ -1566,11 +1616,22 @@ export function createContainerRuntimeServer(options: {
     if ((method === 'GET' || method === 'HEAD') && fileDownloadMatch) {
       const fileId = decodePathParam(fileDownloadMatch[1]!)
       const { meta, bytes } = await store.getFileForDownload(projectId, fileId, access)
-      serveByteStreamWithRange(req, res, method, url, {
-        filename: meta.filename,
-        mimeType: meta.mimeType,
-        sha256: meta.sha256,
-      }, bytes)
+      await serveByteStreamWithRange(
+        req,
+        res,
+        method,
+        url,
+        {
+          filename: meta.filename,
+          mimeType: meta.mimeType,
+          sha256: meta.sha256,
+        },
+        bytes,
+        (outBytes) =>
+          outBytes > 0
+            ? store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes })
+            : Promise.resolve(),
+      )
       return
     }
 
@@ -1578,13 +1639,15 @@ export function createContainerRuntimeServer(options: {
     if (method === 'PUT' && filePutMatch) {
       const fileId = decodePathParam(filePutMatch[1]!)
       const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req, jsonLimit)
       const result = await store.saveWorkingDraftFile(
         projectId,
         fileId,
         access,
-        await readJsonBody(req, jsonLimit),
+        rawBody,
         config.maxUploadBytes,
       )
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
       sendJson(res, 200, result)
       return
     }
@@ -1718,6 +1781,42 @@ export function createContainerRuntimeServer(options: {
     let closed = false
     let draining = false
     let drainRequested = false
+    let pendingSseBytesOut = 0
+    let sseTrafficTimer: ReturnType<typeof setTimeout> | null = null
+    let unregisterDeferredFlush: (() => void) | null = null
+
+    const flushSseTraffic = () => {
+      if (sseTrafficTimer) {
+        clearTimeout(sseTrafficTimer)
+        sseTrafficTimer = null
+      }
+      if (unregisterDeferredFlush) {
+        unregisterDeferredFlush()
+        unregisterDeferredFlush = null
+      }
+      const bytesToFlush = pendingSseBytesOut
+      if (bytesToFlush > 0) {
+        pendingSseBytesOut = 0
+        store.recordProjectTraffic(projectId, { bridgeEventsBytesOut: bytesToFlush })
+      }
+    }
+
+    const scheduleSseTrafficFlush = (delayMs = 1000) => {
+      if (sseTrafficTimer) return
+      sseTrafficTimer = setTimeout(() => {
+        sseTrafficTimer = null
+        flushSseTraffic()
+      }, delayMs)
+      sseTrafficTimer.unref?.()
+    }
+
+    const writeSseFrame = (frame: string) => {
+      res.write(frame)
+      pendingSseBytesOut += Buffer.byteLength(frame, 'utf8')
+      if (!closed) {
+        scheduleSseTrafficFlush(1000)
+      }
+    }
 
     const drain = async () => {
       if (closed) return
@@ -1734,7 +1833,7 @@ export function createContainerRuntimeServer(options: {
             if (closed) break
             if (evt.seq > lastSentSeq) {
               lastSentSeq = evt.seq
-              res.write(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
+              writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
             }
           }
           if (!page.hasMore && !drainRequested) {
@@ -1754,7 +1853,7 @@ export function createContainerRuntimeServer(options: {
     const onStudioStatus = (studioStatus: unknown) => {
       if (closed) return
       try {
-        res.write(`event: studio_status\ndata: ${JSON.stringify({ projectId, studioStatus })}\n\n`)
+        writeSseFrame(`event: studio_status\ndata: ${JSON.stringify({ projectId, studioStatus })}\n\n`)
       } catch {
         cleanup()
       }
@@ -1762,7 +1861,7 @@ export function createContainerRuntimeServer(options: {
     const onUsageStatus = (usageSummary: unknown) => {
       if (closed) return
       try {
-        res.write(`event: usage_status\ndata: ${JSON.stringify({ projectId, usageSummary })}\n\n`)
+        writeSseFrame(`event: usage_status\ndata: ${JSON.stringify({ projectId, usageSummary })}\n\n`)
       } catch {
         cleanup()
       }
@@ -1770,7 +1869,7 @@ export function createContainerRuntimeServer(options: {
     const onAnnotationEvent = (annotation: unknown) => {
       if (closed) return
       try {
-        res.write(`event: annotation_event\ndata: ${JSON.stringify({ projectId, annotation })}\n\n`)
+        writeSseFrame(`event: annotation_event\ndata: ${JSON.stringify({ projectId, annotation })}\n\n`)
       } catch {
         cleanup()
       }
@@ -1799,11 +1898,21 @@ export function createContainerRuntimeServer(options: {
     }, config.sseKeepaliveIntervalMs)
     keepaliveTimer.unref?.()
 
-    const cleanup = () => {
+    const cleanup = (immediate = false) => {
       if (closed) return
       closed = true
       clearInterval(pollTimer)
       clearInterval(keepaliveTimer)
+      if (immediate) {
+        flushSseTraffic()
+      } else if (pendingSseBytesOut > 0) {
+        if (sseTrafficTimer) {
+          clearTimeout(sseTrafficTimer)
+          sseTrafficTimer = null
+        }
+        unregisterDeferredFlush = store.registerDeferredTrafficFlush(flushSseTraffic)
+        scheduleSseTrafficFlush(1000)
+      }
       store.eventsBus.off(eventChannel, onNudge)
       store.eventsBus.off(studioChannel, onStudioStatus)
       store.eventsBus.off(usageChannel, onUsageStatus)
@@ -1817,8 +1926,8 @@ export function createContainerRuntimeServer(options: {
     }
 
     activeSseCleanups.add(cleanup)
-    req.on('close', cleanup)
-    res.on('close', cleanup)
+    req.on('close', () => cleanup(false))
+    res.on('close', () => cleanup(false))
 
     void drain()
   }
@@ -1908,7 +2017,7 @@ export function createContainerRuntimeServer(options: {
     },
     stop: async () => {
       for (const cleanup of [...activeSseCleanups]) {
-        cleanup()
+        cleanup(true)
       }
       activeSseCleanups.clear()
       if (!boundUrl) return
@@ -1939,6 +2048,23 @@ function decodeHeaderValue(raw: string): string {
     return decodeURIComponent(raw)
   } catch {
     return raw
+  }
+}
+
+function parseTrafficQuery(url: URL): { projectId?: string; days?: number } {
+  const projectId = url.searchParams.get('projectId')?.trim() || undefined
+  const rawDays = url.searchParams.get('days')?.trim()
+  let days: number | undefined
+  if (rawDays) {
+    const parsed = Number(rawDays)
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 365) {
+      throw new HttpError(400, 'invalid_query', 'days must be an integer between 1 and 365')
+    }
+    days = parsed
+  }
+  return {
+    ...(projectId ? { projectId } : {}),
+    ...(days !== undefined ? { days } : {}),
   }
 }
 
@@ -1985,14 +2111,25 @@ async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Uint
   return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength)
 }
 
-async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
+async function readJsonBodyWithBytes(
+  req: IncomingMessage,
+  maxBytes = 2 * 1024 * 1024,
+): Promise<{ body: unknown; bytes: number }> {
   const raw = await readRawBody(req, maxBytes)
-  if (raw.byteLength === 0) return {}
+  if (raw.byteLength === 0) return { body: {}, bytes: 0 }
   try {
-    return JSON.parse(Buffer.from(raw).toString('utf8'))
+    return {
+      body: JSON.parse(Buffer.from(raw).toString('utf8')),
+      bytes: raw.byteLength,
+    }
   } catch {
     throw new HttpError(400, 'invalid_json', 'Request body must be valid JSON')
   }
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
+  const { body } = await readJsonBodyWithBytes(req, maxBytes)
+  return body
 }
 
 function parseTagsValue(raw: string | undefined): string[] | undefined {
@@ -2118,10 +2255,13 @@ async function serveDocxExportResponse(
   method: string,
   meta: { filename: string; mimeType: string; sha256: string; version?: string | null },
   bytes: Uint8Array,
-): Promise<void> {
+  onBeforeSend?: (bytesOut: number) => Promise<void>,
+): Promise<number> {
   const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
   if (isDocxFile(meta.filename, meta.mimeType)) {
+    const outBytes = method === 'HEAD' ? 0 : bytes.byteLength
+    if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
     res.writeHead(200, {
       'Content-Type': docxMime,
       'Content-Length': String(bytes.byteLength),
@@ -2130,7 +2270,7 @@ async function serveDocxExportResponse(
       'Content-Disposition': contentDisposition(meta.filename),
     })
     res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
-    return
+    return outBytes
   }
 
   if (isMarkdownOrTextFile(meta.filename, meta.mimeType)) {
@@ -2142,6 +2282,8 @@ async function serveDocxExportResponse(
       version: meta.version ?? undefined,
     })
     const exportName = buildExportDocxFilename(meta.filename)
+    const outBytes = method === 'HEAD' ? 0 : docxBuf.byteLength
+    if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
     res.writeHead(200, {
       'Content-Type': docxMime,
       'Content-Length': String(docxBuf.byteLength),
@@ -2150,7 +2292,7 @@ async function serveDocxExportResponse(
       'Cache-Control': 'no-store',
     })
     res.end(method === 'HEAD' ? undefined : docxBuf)
-    return
+    return outBytes
   }
 
   throw new HttpError(
@@ -2160,14 +2302,15 @@ async function serveDocxExportResponse(
   )
 }
 
-function serveByteStreamWithRange(
+async function serveByteStreamWithRange(
   req: IncomingMessage,
   res: ServerResponse,
   method: string,
   url: URL,
   meta: { filename: string; mimeType: string; sha256: string },
   bytes: Uint8Array,
-): void {
+  onBeforeSend?: (bytesOut: number) => Promise<void>,
+): Promise<number> {
   const total = bytes.byteLength
   const forceDownload = url.searchParams.get('download') === '1'
   const forceInline = url.searchParams.get('inline') === '1'
@@ -2186,7 +2329,7 @@ function serveByteStreamWithRange(
         'Accept-Ranges': 'bytes',
       })
       res.end()
-      return
+      return 0
     }
     const startStr = rangeMatch[1]!
     const endStr = rangeMatch[2]!
@@ -2200,7 +2343,7 @@ function serveByteStreamWithRange(
           'Accept-Ranges': 'bytes',
         })
         res.end()
-        return
+        return 0
       }
       start = Math.max(0, total - suffix)
       end = total - 1
@@ -2222,11 +2365,13 @@ function serveByteStreamWithRange(
         'Accept-Ranges': 'bytes',
       })
       res.end()
-      return
+      return 0
     }
 
     const clampedEnd = Math.min(end, total - 1)
     const slice = bytes.subarray(start, clampedEnd + 1)
+    const outBytes = method === 'HEAD' ? 0 : slice.byteLength
+    if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
     res.writeHead(206, {
       'Content-Type': meta.mimeType,
       'Content-Length': String(slice.byteLength),
@@ -2237,9 +2382,11 @@ function serveByteStreamWithRange(
       'Content-Disposition': disposition,
     })
     res.end(method === 'HEAD' ? undefined : Buffer.from(slice))
-    return
+    return outBytes
   }
 
+  const outBytes = method === 'HEAD' ? 0 : total
+  if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
   res.writeHead(200, {
     'Content-Type': meta.mimeType,
     'Content-Length': String(total),
@@ -2249,6 +2396,25 @@ function serveByteStreamWithRange(
     'Content-Disposition': disposition,
   })
   res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
+  return outBytes
+}
+
+async function sendJsonAndMeter(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  onBeforeSend: (bytesOut: number) => Promise<void>,
+  extraHeaders?: Record<string, string | string[]>,
+): Promise<number> {
+  const body = Buffer.from(JSON.stringify(payload))
+  await onBeforeSend(body.byteLength)
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': String(body.byteLength),
+    ...extraHeaders,
+  })
+  res.end(body)
+  return body.byteLength
 }
 
 function sendJson(
@@ -2256,7 +2422,7 @@ function sendJson(
   status: number,
   payload: unknown,
   extraHeaders?: Record<string, string | string[]>,
-): void {
+): number {
   const body = Buffer.from(JSON.stringify(payload))
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -2264,6 +2430,7 @@ function sendJson(
     ...extraHeaders,
   })
   res.end(body)
+  return body.byteLength
 }
 
 function resolveRequestBaseUrl(req: IncomingMessage): string {

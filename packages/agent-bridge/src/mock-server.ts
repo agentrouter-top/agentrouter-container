@@ -138,6 +138,8 @@ interface ProjectUsageTracker {
   overageStartedAt: string | null
   blockedAt: string | null
   updatedAt: string | null
+  subagentRunsCount: number
+  seenSubagentConversations: Set<string>
   conversationWatermarks: Map<string, number>
   reportsByIdem: Map<
     string,
@@ -284,6 +286,8 @@ export class InMemoryContainerServer {
         overageStartedAt: null,
         blockedAt: null,
         updatedAt: null,
+        subagentRunsCount: 0,
+        seenSubagentConversations: new Set(),
         conversationWatermarks: new Map(),
         reportsByIdem: new Map(),
         history: [],
@@ -324,6 +328,7 @@ export class InMemoryContainerServer {
       overageStartedAt: tracker.overageStartedAt,
       blockedAt: tracker.blockedAt,
       updatedAt: tracker.updatedAt,
+      subagentRunsCount: tracker.subagentRunsCount,
     })
     project.usageSummary = summary
     return summary
@@ -999,6 +1004,9 @@ export class InMemoryContainerServer {
         ...(this.container.agentProfile?.specialists
           ? { specialists: this.container.agentProfile.specialists }
           : {}),
+        ...(this.container.agentProfile?.cliStreamProfile
+          ? { cliStreamProfile: this.container.agentProfile.cliStreamProfile }
+          : {}),
         updatedAt: nowIso(),
         ...(this.agentProfileOverride ?? {}),
       })
@@ -1662,8 +1670,47 @@ export class InMemoryContainerServer {
       let deltaCacheRead = 0
       let deltaOutput = 0
       let appliedSteps = 0
+      let usedStepList = false
 
-      if (body.steps && body.steps.length > 0) {
+      if (body.conversationSteps && body.conversationSteps.length > 0) {
+        usedStepList = true
+        const sortedConvs = [...body.conversationSteps].sort((a, b) =>
+          a.conversationId.localeCompare(b.conversationId),
+        )
+        for (const conv of sortedConvs) {
+          if (conv.steps.length === 0) continue
+          const deduped = new Map<number, UsageReportStep>()
+          for (const s of conv.steps) deduped.set(s.stepIndex, s)
+          const sorted = [...deduped.values()].sort((a, b) => a.stepIndex - b.stepIndex)
+          const watermark = tracker.conversationWatermarks.get(conv.conversationId) ?? -1
+          const fresh = sorted.filter((s) => s.stepIndex > watermark)
+          for (const s of fresh) {
+            deltaInput += s.inputTokens
+            deltaCacheRead += s.cacheReadTokens
+            deltaOutput += s.outputTokens
+            appliedSteps += 1
+          }
+          if (fresh.length > 0) {
+            tracker.conversationWatermarks.set(
+              conv.conversationId,
+              fresh[fresh.length - 1]!.stepIndex,
+            )
+            if (conv.isSubagent) {
+              tracker.seenSubagentConversations.add(conv.conversationId)
+            }
+          }
+        }
+        if (tracker.seenSubagentConversations.size > tracker.subagentRunsCount) {
+          tracker.subagentRunsCount = tracker.seenSubagentConversations.size
+        } else if (
+          appliedSteps > 0 &&
+          body.subagentRunsCount !== undefined &&
+          body.subagentRunsCount > tracker.subagentRunsCount
+        ) {
+          tracker.subagentRunsCount = body.subagentRunsCount
+        }
+      } else if (body.steps && body.steps.length > 0) {
+        usedStepList = true
         const deduped = new Map<number, UsageReportStep>()
         for (const s of body.steps) deduped.set(s.stepIndex, s)
         const sorted = [...deduped.values()].sort((a, b) => a.stepIndex - b.stepIndex)
@@ -1684,10 +1731,12 @@ export class InMemoryContainerServer {
         deltaInput = body.inputTokens ?? 0
         deltaCacheRead = body.cacheReadTokens ?? 0
         deltaOutput = body.outputTokens ?? 0
+        if (body.subagentRunsCount !== undefined) {
+          tracker.subagentRunsCount += body.subagentRunsCount
+        }
       }
 
-      const effectiveTurnCount =
-        body.steps && body.steps.length > 0 && appliedSteps === 0 ? 0 : body.turnCount
+      const effectiveTurnCount = usedStepList && appliedSteps === 0 ? 0 : body.turnCount
       const deltaBillableTokens = computeBillableTokens(
         { inputTokens: deltaInput, cacheReadTokens: deltaCacheRead, outputTokens: deltaOutput },
         policy
@@ -1756,6 +1805,7 @@ export class InMemoryContainerServer {
         overageStartedAt: tracker.overageStartedAt,
         blockedAt: tracker.blockedAt,
         updatedAt: ts,
+        subagentRunsCount: tracker.subagentRunsCount,
       })
 
       const emittedEvents: ProjectEvent[] = []

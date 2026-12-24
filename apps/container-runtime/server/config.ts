@@ -5,14 +5,19 @@ import { z } from 'zod'
 import {
   BillingModeSchema,
   BridgeAgentProfileResponseSchema,
+  CliStreamProfileInputSchema,
+  CliStreamTierSchema,
   ContainerDefinitionSchema,
   DelegationLevelSchema,
   MonthlyPlanDefinitionSchema,
   PLATFORM_CAPABILITY_CATALOG,
   UsageQuotaPolicySchema,
+  resolveCliStreamProfile,
   validateContainerManifest,
   type BridgeAgentProfileResponse,
   type CapabilityCatalog,
+  type CliStreamProfile,
+  type CliStreamProfileInput,
   type ContainerDefinition,
   type DelegationLevel,
   type UsageQuotaPolicy,
@@ -455,6 +460,9 @@ function loadAgentProfile(
       ? fromJson.specialists
       : container.agentProfile?.specialists
 
+  const rawCliStreamProfileJson = env.AGENT_CLI_STREAM_PROFILE_JSON?.trim()
+  const rawCliStreamTier = env.AGENT_CLI_STREAM_TIER?.trim()
+
   const hasExplicitProfile = Boolean(
     rawProfileJson ||
       env.AGENT_RECIPE?.trim() ||
@@ -468,7 +476,9 @@ function loadAgentProfile(
       env.AGENT_FRONTDESK_MODEL?.trim() ||
       env.AGENT_WORKER_MODEL?.trim() ||
       maxSpecEnv !== undefined ||
-      env.AGENT_INSTRUCTIONS_MARKDOWN?.trim(),
+      env.AGENT_INSTRUCTIONS_MARKDOWN?.trim() ||
+      rawCliStreamProfileJson ||
+      rawCliStreamTier,
   )
 
   const updatedAt =
@@ -479,6 +489,59 @@ function loadAgentProfile(
         : null
 
   try {
+    let cliStreamProfileInput: unknown = container.agentProfile?.cliStreamProfile
+    if (fromJson.cliStreamProfile !== undefined) {
+      cliStreamProfileInput = fromJson.cliStreamProfile
+    }
+
+    let cliStreamProfile: CliStreamProfile | null
+    if (cliStreamProfileInput === null && !rawCliStreamProfileJson && !rawCliStreamTier) {
+      cliStreamProfile = null
+    } else {
+      let baseInput: CliStreamProfileInput = {}
+      if (
+        cliStreamProfileInput &&
+        typeof cliStreamProfileInput === 'object' &&
+        !Array.isArray(cliStreamProfileInput)
+      ) {
+        baseInput = CliStreamProfileInputSchema.parse(cliStreamProfileInput)
+      } else if (cliStreamProfileInput !== undefined && cliStreamProfileInput !== null) {
+        throw new Error('Invalid agentProfile.cliStreamProfile: expected an object')
+      }
+
+      if (rawCliStreamProfileJson) {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(rawCliStreamProfileJson)
+        } catch (err) {
+          throw new Error(
+            `Invalid AGENT_CLI_STREAM_PROFILE_JSON: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Invalid AGENT_CLI_STREAM_PROFILE_JSON: expected a JSON object')
+        }
+        const envInput = CliStreamProfileInputSchema.parse(parsed)
+        if (envInput.tier && envInput.tier !== baseInput.tier) {
+          baseInput = envInput
+        } else {
+          baseInput = { ...baseInput, ...envInput }
+        }
+      }
+
+      if (rawCliStreamTier) {
+        const parsedTier = CliStreamTierSchema.parse(rawCliStreamTier)
+        if (rawCliStreamProfileJson) {
+          const envInput = CliStreamProfileInputSchema.parse(JSON.parse(rawCliStreamProfileJson))
+          baseInput = { ...envInput, tier: parsedTier }
+        } else {
+          baseInput = { tier: parsedTier }
+        }
+      }
+
+      cliStreamProfile = resolveCliStreamProfile(baseInput)
+    }
+
     return BridgeAgentProfileResponseSchema.parse({
       recipe,
       executionMode: rawExecMode,
@@ -494,6 +557,7 @@ function loadAgentProfile(
       ...(coordinatorLabel !== undefined ? { coordinatorLabel } : {}),
       ...(qaLoopEnabled !== undefined ? { qaLoopEnabled } : {}),
       ...(specialists !== undefined ? { specialists } : {}),
+      cliStreamProfile,
       updatedAt,
     })
   } catch (err) {

@@ -303,6 +303,9 @@ describe('M3 multi-agent collaboration UX, <1s coordinator receipt, teamwork tri
               memberMonthlyTokenLimit: null,
               memberMonthlyTokensUsed: 0,
               monthlyTokensCharged: 0,
+              subagentRunsCount: 0,
+              trafficBytesIn: 0,
+              trafficBytesOut: 0,
             },
           },
         }

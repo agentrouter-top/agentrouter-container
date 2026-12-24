@@ -29,6 +29,7 @@ import {
 } from '../web/modules/state.js'
 import {
   deriveTeamState,
+  escapeHtml,
   renderCoordinatorReceiptCard,
   renderLiveOpsFeed,
   renderLiveTeamBar,
@@ -1029,5 +1030,195 @@ describe('M4 Multi-Agent Frontend Workroom & Canvas UX', () => {
     expect(appJs).toContain('refreshActiveProjectMeta({ syncEvents: true })')
     expect(appJs).toContain('重新发送')
     expect(appJs).toContain('放弃')
+  })
+
+  it('treats subagent_tree as non-chat telemetry, keeps L0/L1 quiet, and renders sanitized tree inside L2+ expandable ops feed', () => {
+    // 1. NON_CHAT_EVENT_KINDS & frontdesk waiting gating
+    expect(NON_CHAT_EVENT_KINDS.has('subagent_tree')).toBe(true)
+    expect(isNonChatEventKind('subagent_tree')).toBe(true)
+    expect(
+      isSubstantiveAgentReply({ actor: { role: 'agent' }, payload: { kind: 'subagent_tree' } }),
+    ).toBe(false)
+
+    const eventsWithTree = [
+      { seq: 1, actor: { role: 'customer', id: 'u1' }, payload: { kind: 'text', body: '核查上游波动' } },
+      {
+        seq: 2,
+        actor: { role: 'agent', id: 'bridge' },
+        createdAt: '2026-12-24T04:00:01.000Z',
+        payload: {
+          kind: 'subagent_tree',
+          rootConversationId: 'conv_root',
+          tier: 'L2',
+          totalNodes: 3,
+          truncated: false,
+          summary: '已启动子协作节点排查 C:\\Users\\ops\\secret.log 与 沙箱 节点 <think>internal</think>',
+          nodes: [
+            {
+              conversationId: 'conv_root',
+              parentConversationId: null,
+              role: '主控协调',
+              model: 'claude-sonnet-4-5',
+              depth: 0,
+              status: 'done',
+              stepCount: 2,
+              inputTokens: 1200,
+              cacheReadTokens: 300,
+              outputTokens: 450,
+              toolNames: ['read_file', 'container_post_message'],
+            },
+            {
+              conversationId: 'conv_child_1',
+              parentConversationId: 'conv_root',
+              role: '日志取证<script>alert(1)</script>',
+              model: 'gemini-2.5-pro',
+              depth: 1,
+              status: 'running',
+              stepCount: 3,
+              inputTokens: 2000,
+              cacheReadTokens: 0,
+              outputTokens: 500,
+              toolNames: ['search_logs', 'C:\\Users\\admin\\key.pem', '沙箱探针'],
+            },
+            {
+              conversationId: 'conv_deep_6',
+              parentConversationId: 'conv_child_1',
+              role: '深度核验员',
+              depth: 7,
+              status: 'error',
+              stepCount: 1,
+              inputTokens: 0,
+              cacheReadTokens: 0,
+              outputTokens: 0,
+              toolNames: ['probe_channel'],
+            },
+          ],
+        },
+      },
+    ]
+
+    expect(computeFrontdeskWaiting(eventsWithTree, false)).toBe(true)
+    expect(
+      computeFrontdeskWaiting(
+        [
+          ...eventsWithTree,
+          { seq: 3, actor: { role: 'agent', id: 'bridge' }, payload: { kind: 'text', body: '已完成核查。' } },
+        ],
+        false,
+      ),
+    ).toBe(false)
+
+    // 2. bid-delivery-v1 (L1) & L0 & omitted profile completely ignore subagent_tree
+    for (const def of [
+      { id: 'bid-delivery-v1', agentProfile: { cliStreamProfile: { tier: 'L1' } } },
+      { id: 'bid-delivery-v1', agentProfile: {} },
+      { id: 'minimal-v1', agentProfile: { cliStreamProfile: { tier: 'L0' } } },
+    ]) {
+      const l1Derived = deriveTeamState({
+        definition: def,
+        studioStatus: { state: 'idle' },
+        events: eventsWithTree,
+      })
+      expect(l1Derived.subagentTree).toBeNull()
+      expect(l1Derived.opsFeed).toEqual([])
+      expect(l1Derived.teamworkPhase).toBe('idle')
+    }
+
+    // 3. supply-ops-v1 (L2) captures subagent_tree and renders restrained tree in expanded ops feed
+    const restoreDom = installMiniDom()
+    try {
+      const l2Definition = {
+        id: 'supply-ops-v1',
+        agentProfile: {
+          coordinatorLabel: '运维交付总控',
+          cliStreamProfile: { tier: 'L2' },
+          specialists: [
+            { id: 'log_forensics', label: '日志取证员', tone: 'indigo' },
+          ],
+        },
+      }
+      const l2Derived = deriveTeamState({
+        definition: l2Definition,
+        studioStatus: { state: 'running' },
+        events: eventsWithTree,
+      })
+
+      expect(l2Derived.subagentTree).toBeTruthy()
+      expect(l2Derived.subagentTree.totalNodes).toBe(3)
+      expect(l2Derived.subagentTree.nodes).toHaveLength(3)
+      expect(l2Derived.subagentTree.summary).not.toContain('沙箱')
+      expect(l2Derived.subagentTree.summary).not.toContain('C:\\Users')
+      expect(l2Derived.subagentTree.summary).not.toContain('<think>')
+
+      const barEl = document.createElement('div') as unknown as MiniElement
+      const barRes = renderLiveTeamBar(barEl, {
+        specialists: l2Derived.specialists,
+        studioStatus: { state: 'running' },
+        opsFeed: l2Derived.opsFeed,
+        subagentTree: l2Derived.subagentTree,
+        opsCount: l2Derived.opsFeed.length,
+        opsExpanded: false,
+        onToggleOps: () => {},
+      })
+      expect(barRes.shouldHide).toBe(false)
+      const toggleBtn = barEl.querySelector('.live-ops-toggle-btn')
+      expect(toggleBtn?.id).toBe('btn-toggle-live-ops')
+
+      const feedEl = document.createElement('div') as unknown as MiniElement
+      // Hidden when collapsed
+      renderLiveOpsFeed(feedEl, {
+        opsFeed: l2Derived.opsFeed,
+        subagentTree: l2Derived.subagentTree,
+        expanded: false,
+        onToggleExpand: () => {},
+      })
+      expect(feedEl.classList.contains('hidden')).toBe(true)
+
+      // Visible when expanded
+      renderLiveOpsFeed(feedEl, {
+        opsFeed: l2Derived.opsFeed,
+        subagentTree: l2Derived.subagentTree,
+        expanded: true,
+        onToggleExpand: () => {},
+      })
+      expect(feedEl.classList.contains('hidden')).toBe(false)
+      expect(feedEl.textContent).toContain('子协作链路')
+      expect(feedEl.textContent).toContain('3 节点')
+      expect(feedEl.textContent).toContain('主控协调')
+      expect(feedEl.textContent).toContain('claude-sonnet-4-5')
+      expect(feedEl.textContent).toContain('1.9k tokens')
+      expect(feedEl.textContent).toContain('2.5k tokens')
+      expect(feedEl.textContent).toContain('read_file')
+      expect(feedEl.textContent).toContain('probe_channel')
+
+      // Depth indentation is clamped at 4
+      const nodeEls = feedEl.querySelectorAll('.team-subagent-tree-node')
+      expect(nodeEls).toHaveLength(3)
+      expect(nodeEls[0]?.dataset.depth).toBe('0')
+      expect(nodeEls[1]?.dataset.depth).toBe('1')
+      expect(nodeEls[2]?.dataset.depth).toBe('4')
+
+      // XSS safety: <script> was never parsed into an element; escapeHtml escapes tags
+      expect(feedEl.querySelectorAll('script')).toHaveLength(0)
+      expect(escapeHtml('<script>alert(1)</script>')).toBe('&lt;script&gt;alert(1)&lt;/script&gt;')
+
+      // Zero forbidden terms or raw paths or internal MCP names in rendered output
+      const renderedText = feedEl.textContent
+      for (const forbidden of [
+        '沙箱',
+        '本单文件',
+        '应用项目',
+        '中控台',
+        '应用存储资源',
+        '执行沙箱',
+        'C:\\Users',
+        'container_post_message',
+        '<think>',
+      ]) {
+        expect(renderedText).not.toContain(forbidden)
+      }
+    } finally {
+      restoreDom()
+    }
   })
 })

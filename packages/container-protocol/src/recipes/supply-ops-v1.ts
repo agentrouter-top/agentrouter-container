@@ -66,6 +66,7 @@ export const SUPPLY_OPS_RECIPE_V1: ContainerDefinition = ContainerDefinitionSche
     coordinatorLabel: '运维交付总控',
     teamHeadline: '供给运维多专才协同工作室 · 日志取证、商家探针验真、成本风险核算、运维交付总控',
     qaLoopEnabled: true,
+    cliStreamProfile: { tier: 'L2' },
     specialists: [
       {
         id: 'log_forensics',

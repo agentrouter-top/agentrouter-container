@@ -22,6 +22,8 @@ import {
   BridgeProjectSpacesResponseSchema,
   CALLBACK_PROTOCOLS,
   CARD_TYPES,
+  CLI_STREAM_TIERS,
+  CLI_STREAM_TIER_DEFAULTS,
   CREDITS_PER_YUAN,
   CREDIT_LEDGER_TYPES,
   CallbackProtocolSchema,
@@ -29,7 +31,11 @@ import {
   CanvasPolicySchema,
   CardContributorSchema,
   CardResponseInputSchema,
+  CliStreamProfileInputSchema,
+  CliStreamProfileSchema,
+  CliStreamTierSchema,
   ContainerDefinitionSchema,
+  ConversationUsageStepsSchema,
   CoordinatorReceiptEventBodySchema,
   CoordinatorReceiptStageSchema,
   CreateProjectInputSchema,
@@ -46,6 +52,7 @@ import {
   InteractiveCardSchema,
   ModelTokenRequestSchema,
   ModelTokenResponseSchema,
+  ModelUsageBreakdownSchema,
   MonthlyPlanDefinitionSchema,
   OrganizationUsageBreakdownSchema,
   OutcomeFeeScheduleSchema,
@@ -56,6 +63,7 @@ import {
   PostAgentEventInputSchema,
   ProjectEventSchema,
   ProjectSchema,
+  ProjectTrafficDailyItemSchema,
   ProjectUsageSummarySchema,
   PromoteProjectFileRequestSchema,
   PromoteProjectFileResponseSchema,
@@ -86,7 +94,10 @@ import {
   StudioActiveWaveSchema,
   StudioSpecialistRuntimeStatusSchema,
   StudioStatusSummarySchema,
+  SubagentTreeEventBodySchema,
+  SubagentTreeNodeSchema,
   TeamActivityEventBodySchema,
+  TrafficSummaryResponseSchema,
   USAGE_OVERAGE_MODES,
   UnlockUploadRequestSchema,
   UnlockUploadResponseSchema,
@@ -102,6 +113,7 @@ import {
   evaluateUsageQuotaState,
   isProjectQuotaBlocked,
   matchesEventPattern,
+  resolveCliStreamProfile,
   validateContainerManifest,
   yuanToCredits,
 } from '../src/index.ts'
@@ -1810,5 +1822,279 @@ describe('container-protocol five-tuple schemas, signal intake contracts & suppl
       { id: 'cost_risk_auditor', label: '成本与风险核算员', canChallenge: true },
       { id: 'ops_delivery_lead', label: '运维交付总控', canChallenge: false },
     ])
+  })
+})
+
+describe('container-protocol Campaign C M1: cliStreamProfile, subagent_tree, full-tree usage & traffic metering', () => {
+  it('resolves CliStreamProfileSchema L0-L3 tier defaults without clobbering tier presets and preserves overrides', () => {
+    expect(CLI_STREAM_TIERS).toEqual(['L0', 'L1', 'L2', 'L3'])
+    expect(CliStreamTierSchema.parse('L2')).toBe('L2')
+    expect(CliStreamProfileInputSchema.parse({})).toEqual({})
+
+    expect(resolveCliStreamProfile()).toEqual(CLI_STREAM_TIER_DEFAULTS.L1)
+    expect(resolveCliStreamProfile(null)).toEqual(CLI_STREAM_TIER_DEFAULTS.L1)
+    expect(CliStreamProfileSchema.parse({})).toEqual(CLI_STREAM_TIER_DEFAULTS.L1)
+
+    expect(CliStreamProfileSchema.parse({ tier: 'L0' })).toEqual({
+      tier: 'L0',
+      includeSubagentTree: false,
+      includeToolNames: false,
+      includeToolSummaries: false,
+      includeThinkingSummary: false,
+      maxPayloadBytesPerTurn: 16_384,
+    })
+    expect(CliStreamProfileSchema.parse({ tier: 'L1' })).toEqual({
+      tier: 'L1',
+      includeSubagentTree: false,
+      includeToolNames: false,
+      includeToolSummaries: false,
+      includeThinkingSummary: false,
+      maxPayloadBytesPerTurn: 65_536,
+    })
+    expect(CliStreamProfileSchema.parse({ tier: 'L2' })).toEqual({
+      tier: 'L2',
+      includeSubagentTree: true,
+      includeToolNames: true,
+      includeToolSummaries: true,
+      includeThinkingSummary: false,
+      maxPayloadBytesPerTurn: 524_288,
+    })
+    expect(CliStreamProfileSchema.parse({ tier: 'L3' })).toEqual({
+      tier: 'L3',
+      includeSubagentTree: true,
+      includeToolNames: true,
+      includeToolSummaries: true,
+      includeThinkingSummary: true,
+      maxPayloadBytesPerTurn: 4_194_304,
+    })
+
+    // Explicit overrides apply on top of tier defaults
+    expect(
+      CliStreamProfileSchema.parse({
+        tier: 'L2',
+        includeToolSummaries: false,
+        maxPayloadBytesPerTurn: 131_072,
+      }),
+    ).toEqual({
+      tier: 'L2',
+      includeSubagentTree: true,
+      includeToolNames: true,
+      includeToolSummaries: false,
+      includeThinkingSummary: false,
+      maxPayloadBytesPerTurn: 131_072,
+    })
+
+    // Bounds check for maxPayloadBytesPerTurn [1024, 16_777_216]
+    expect(CliStreamProfileSchema.safeParse({ maxPayloadBytesPerTurn: 512 }).success).toBe(false)
+    expect(CliStreamProfileSchema.safeParse({ maxPayloadBytesPerTurn: 20_000_000 }).success).toBe(false)
+
+    // Recipe defaults & BridgeAgentProfileResponseSchema
+    expect(BID_DELIVERY_RECIPE_V1.agentProfile?.cliStreamProfile).toEqual(CLI_STREAM_TIER_DEFAULTS.L1)
+    expect(SUPPLY_OPS_RECIPE_V1.agentProfile?.cliStreamProfile).toEqual(CLI_STREAM_TIER_DEFAULTS.L2)
+
+    const bridgeDefault = BridgeAgentProfileResponseSchema.parse({})
+    expect(bridgeDefault.cliStreamProfile).toBeUndefined()
+
+    const bridgeNull = BridgeAgentProfileResponseSchema.parse({ cliStreamProfile: null })
+    expect(bridgeNull.cliStreamProfile).toBeNull()
+
+    const bridgeL2 = BridgeAgentProfileResponseSchema.parse({
+      recipe: 'supply-ops-v1',
+      cliStreamProfile: { tier: 'L2', includeThinkingSummary: true },
+    })
+    expect(bridgeL2.cliStreamProfile).toEqual({
+      ...CLI_STREAM_TIER_DEFAULTS.L2,
+      includeThinkingSummary: true,
+    })
+  })
+
+  it('validates SubagentTreeNodeSchema and SubagentTreeEventBodySchema across EventPayload and PostAgentEventInput', () => {
+    const rootNode = SubagentTreeNodeSchema.parse({
+      conversationId: 'conv_root',
+      role: 'Project Orchestrator',
+      typeName: 'self',
+      model: 'Gemini Neon (High)',
+      depth: 0,
+      status: 'done',
+      stepCount: 4,
+      inputTokens: 1200,
+      cacheReadTokens: 8000,
+      outputTokens: 320,
+      toolNames: ['invoke_subagent', 'send_message'],
+    })
+    expect(rootNode.parentConversationId).toBeNull()
+
+    const childNode = SubagentTreeNodeSchema.parse({
+      conversationId: 'conv_child_1',
+      parentConversationId: 'conv_root',
+      role: 'Compliance QA',
+      depth: 1,
+      toolSummaries: ['Checked section 3.2 parameters'],
+      thinkingSummary: 'Verified SLA compliance against spec.',
+    })
+    expect(childNode.status).toBe('running')
+    expect(childNode.stepCount).toBe(0)
+
+    const treePayload = SubagentTreeEventBodySchema.parse({
+      kind: 'subagent_tree',
+      rootConversationId: 'conv_root',
+      tier: 'L2',
+      totalNodes: 2,
+      nodes: [rootNode, childNode],
+      summary: '2 active nodes across 1 subagent level',
+      waveId: 'wave_tree_1',
+      lane: 'worker',
+    })
+    expect(treePayload.truncated).toBe(false)
+    expect(EventPayloadSchema.parse(treePayload).kind).toBe('subagent_tree')
+
+    const postInput = PostAgentEventInputSchema.parse({
+      idempotencyKey: 'idem_tree_1',
+      payload: treePayload,
+    })
+    expect(postInput.payload.kind).toBe('subagent_tree')
+
+    const projectEvent = ProjectEventSchema.parse({
+      seq: 99,
+      id: 'evt_tree_99',
+      projectId: 'prj_tree_1',
+      actor: { role: 'agent', id: 'bridge-1' },
+      createdAt: new Date().toISOString(),
+      payload: treePayload,
+    })
+    expect(projectEvent.payload.kind).toBe('subagent_tree')
+  })
+
+  it('validates ReportProjectUsageRequestSchema with conversationSteps, subagentRunsCount, and byModel while remaining backward-compatible', () => {
+    const modelBreakdown = ModelUsageBreakdownSchema.parse({
+      inputTokens: 3000,
+      cacheReadTokens: 12000,
+      outputTokens: 600,
+      billableTokens: 4800,
+      stepCount: 3,
+    })
+    expect(modelBreakdown.billableTokens).toBe(4800)
+
+    const convSteps = ConversationUsageStepsSchema.parse({
+      conversationId: 'conv_sub_1',
+      parentConversationId: 'conv_root',
+      role: 'Worker A',
+      typeName: 'self',
+      model: 'Gemini Neon (High)',
+      isSubagent: true,
+      steps: [
+        {
+          stepIndex: 0,
+          model: 'Gemini Neon (High)',
+          inputTokens: 1500,
+          cacheReadTokens: 5000,
+          outputTokens: 300,
+        },
+      ],
+    })
+    expect(convSteps.isSubagent).toBe(true)
+
+    const treeUsageReq = ReportProjectUsageRequestSchema.parse({
+      idempotencyKey: 'agy-tree:prj_1:conv_root:abc123',
+      runner: 'agy',
+      conversationId: 'conv_root',
+      conversationSteps: [convSteps],
+      subagentRunsCount: 1,
+      byModel: {
+        'Gemini Neon (High)': modelBreakdown,
+      },
+    })
+    expect(treeUsageReq.conversationSteps).toHaveLength(1)
+    expect(treeUsageReq.subagentRunsCount).toBe(1)
+
+    // Rejects when conversationSteps has only empty steps arrays and no steps/scalar tokens
+    expect(
+      ReportProjectUsageRequestSchema.safeParse({
+        idempotencyKey: 'empty_tree_req',
+        conversationSteps: [{ conversationId: 'conv_1', steps: [] }],
+      }).success,
+    ).toBe(false)
+
+    // Legacy scalar-only request still parses cleanly
+    const legacyReq = ReportProjectUsageRequestSchema.parse({
+      idempotencyKey: 'legacy_1',
+      inputTokens: 100,
+      outputTokens: 50,
+    })
+    expect(legacyReq.conversationSteps).toBeUndefined()
+  })
+
+  it('validates ProjectTrafficDailyItemSchema, TrafficSummaryResponseSchema, and evaluateUsageQuotaState traffic/subagent pass-through', () => {
+    const now = new Date().toISOString()
+    const item = ProjectTrafficDailyItemSchema.parse({
+      projectId: 'prj_1',
+      dayUtc: '2026-12-24',
+      subject: 'sub_1',
+      billingAccountId: null,
+      bridgeEventsBytesIn: 1024,
+      bridgeEventsBytesOut: 2048,
+      fileBytesIn: 4096,
+      fileBytesOut: 8192,
+      trafficBytesIn: 5120,
+      trafficBytesOut: 10240,
+      subagentRunsCount: 3,
+      updatedAt: now,
+    })
+    expect(item.trafficBytesIn).toBe(5120)
+
+    const summaryResp = TrafficSummaryResponseSchema.parse({
+      days: 30,
+      projectId: 'prj_1',
+      totals: {
+        trafficBytesIn: 5120,
+        trafficBytesOut: 10240,
+        bridgeEventsBytesIn: 1024,
+        bridgeEventsBytesOut: 2048,
+        fileBytesIn: 4096,
+        fileBytesOut: 8192,
+        subagentRunsCount: 3,
+      },
+      items: [item],
+    })
+    expect(summaryResp.items).toHaveLength(1)
+
+    const defaultUsageSummary = ProjectUsageSummarySchema.parse({})
+    expect(defaultUsageSummary.subagentRunsCount).toBe(0)
+    expect(defaultUsageSummary.trafficBytesIn).toBe(0)
+    expect(defaultUsageSummary.trafficBytesOut).toBe(0)
+
+    // Policy-disabled path passes through clamped integer values
+    const noPolicyState = evaluateUsageQuotaState({
+      policy: null,
+      billableTokens: 500,
+      subagentRunsCount: 4.8,
+      trafficBytesIn: 1200,
+      trafficBytesOut: -50,
+    })
+    expect(noPolicyState.subagentRunsCount).toBe(4)
+    expect(noPolicyState.trafficBytesIn).toBe(1200)
+    expect(noPolicyState.trafficBytesOut).toBe(0)
+
+    // Policy-enabled path passes through values
+    const withPolicyState = evaluateUsageQuotaState({
+      policy: {
+        enabled: true,
+        includedTokensPerProject: 100_000,
+        warnAtPercent: 80,
+        overageMode: 'hard_stop',
+        overageUnitTokens: 10_000,
+        overageCreditsPerUnit: 0,
+        cacheReadWeightBps: 1000,
+        outputWeightBps: 10_000,
+        waiveFlatRevisionFeeInOverage: true,
+      },
+      billableTokens: 10_000,
+      subagentRunsCount: 7,
+      trafficBytesIn: 65_536,
+      trafficBytesOut: 131_072,
+    })
+    expect(withPolicyState.subagentRunsCount).toBe(7)
+    expect(withPolicyState.trafficBytesIn).toBe(65_536)
+    expect(withPolicyState.trafficBytesOut).toBe(131_072)
   })
 })
