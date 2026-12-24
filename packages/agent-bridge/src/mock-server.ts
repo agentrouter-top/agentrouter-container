@@ -10,30 +10,38 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net'
 import {
   ABP_PROTOCOL_VERSION,
+  BridgeAgentProfileResponseSchema,
   BridgePromoteSpaceFileRequestSchema,
   ClaimProjectRequestSchema,
   ContainerDefinitionSchema,
+  CreateAnnotationBatchRequestSchema,
+  CreateAnnotationRequestSchema,
   CreateProjectInputSchema,
   CreateVaultProfileInputSchema,
+  DEFAULT_FALLBACK_ANNOTATION_PRESETS,
   GrantProjectQuotaRequestSchema,
   HeartbeatRequestSchema,
+  ListAnnotationsQuerySchema,
   PLATFORM_CAPABILITY_CATALOG,
   PostAgentEventInputSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
   ReleaseProjectRequestSchema,
   ReportProjectUsageRequestSchema,
+  ResolveAnnotationsRequestSchema,
   RespondCardRequestSchema,
   SafeRelativePathSchema,
   SandboxAreaSchema,
   StudioStatusSummarySchema,
   TopUpCreditsRequestSchema,
   UnlockUploadRequestSchema,
+  UpdateAnnotationRequestSchema,
   UpdateStudioStatusRequestSchema,
   UpsertVaultItemInputSchema,
   computeBillableTokens,
   evaluateUsageQuotaState,
   isProjectQuotaBlocked,
+  type BridgeAgentProfileResponse,
   type CapabilityCatalog,
   type CardResponseAction,
   type ContainerDefinition,
@@ -45,6 +53,7 @@ import {
   type InteractiveCard,
   type PaymentStatus,
   type Project,
+  type ProjectAnnotation,
   type ProjectEvent,
   type ProjectQuotaStatus,
   type ProjectStatus,
@@ -95,6 +104,7 @@ export interface MockContainerServerOptions {
   container?: ContainerDefinition
   catalog?: CapabilityCatalog
   bridgeToken?: string
+  agentProfile?: Partial<BridgeAgentProfileResponse> | null
 }
 
 interface StoredFile {
@@ -165,6 +175,7 @@ export class InMemoryContainerServer {
   readonly container: ContainerDefinition
   readonly catalog: CapabilityCatalog
   readonly bridgeToken: string
+  private readonly agentProfileOverride: Partial<BridgeAgentProfileResponse> | null
 
   private server: Server | null = null
   private baseUrlValue: string | null = null
@@ -172,6 +183,7 @@ export class InMemoryContainerServer {
   private readonly files = new Map<string, StoredFile>()
   private readonly spaceFiles = new Map<string, StoredSpaceFile>()
   private readonly eventsByProject = new Map<string, ProjectEvent[]>()
+  private readonly annotations = new Map<string, ProjectAnnotation>()
   private readonly cardsById = new Map<string, CardRecord>()
   private readonly idempotentEvents = new Map<string, ProjectEvent>()
   private readonly vaultProfiles = new Map<string, VaultProfile>()
@@ -188,6 +200,7 @@ export class InMemoryContainerServer {
     this.container = options.container ?? DEFAULT_GENERIC_CONTAINER
     this.catalog = options.catalog ?? PLATFORM_CAPABILITY_CATALOG
     this.bridgeToken = options.bridgeToken ?? 'ar_brg_test_token'
+    this.agentProfileOverride = options.agentProfile ?? null
   }
 
   get baseUrl(): string {
@@ -320,6 +333,32 @@ export class InMemoryContainerServer {
     const subs = this.sseSubscribers.get(projectId)
     if (!subs) return
     const frame = `event: usage_status\ndata: ${JSON.stringify({ projectId, usageSummary })}\n\n`
+    for (const res of subs) {
+      try {
+        res.write(frame)
+      } catch {
+        subs.delete(res)
+      }
+    }
+  }
+
+  private broadcastStudioStatus(projectId: string, studioStatus: unknown): void {
+    const subs = this.sseSubscribers.get(projectId)
+    if (!subs) return
+    const frame = `event: studio_status\ndata: ${JSON.stringify({ projectId, studioStatus })}\n\n`
+    for (const res of subs) {
+      try {
+        res.write(frame)
+      } catch {
+        subs.delete(res)
+      }
+    }
+  }
+
+  private broadcastAnnotationEvent(projectId: string, annotation: ProjectAnnotation): void {
+    const subs = this.sseSubscribers.get(projectId)
+    if (!subs) return
+    const frame = `event: annotation_event\ndata: ${JSON.stringify({ projectId, annotation })}\n\n`
     for (const res of subs) {
       try {
         res.write(frame)
@@ -951,6 +990,22 @@ export class InMemoryContainerServer {
       return
     }
 
+    if (method === 'GET' && pathname === '/api/bridge/v1/agent-profile') {
+      const profile = BridgeAgentProfileResponseSchema.parse({
+        recipe: this.container.id,
+        executionMode: 'local_bridge',
+        coordinatorLabel: this.container.agentProfile?.coordinatorLabel ?? null,
+        qaLoopEnabled: this.container.agentProfile?.qaLoopEnabled ?? false,
+        ...(this.container.agentProfile?.specialists
+          ? { specialists: this.container.agentProfile.specialists }
+          : {}),
+        updatedAt: nowIso(),
+        ...(this.agentProfileOverride ?? {}),
+      })
+      sendJson(res, 200, profile)
+      return
+    }
+
     if (method === 'GET' && pathname === '/api/bridge/v1/projects') {
       const statusParam = url.searchParams.get('status')
       const statuses = statusParam
@@ -1285,15 +1340,116 @@ export class InMemoryContainerServer {
           project.currentStageId = body.payload.stageId
           if (project.status === 'claimed') project.status = 'in_progress'
         }
+        // Notice: coordinator_receipt, team_activity, agent_handoff, agent_challenge,
+        // canvas_activity, and file_updated never mutate project.status or currentStageId.
+      }
+
+      const actor: ProjectEvent['actor'] = {
+        role: 'agent',
+        id: agentId,
+        ...(body.actor?.name ? { name: body.actor.name } : {}),
+        ...(body.actor?.agentRole ? { agentRole: body.actor.agentRole } : {}),
+        ...(body.actor?.agentLabel ? { agentLabel: body.actor.agentLabel } : {}),
+        ...(body.actor?.waveId ? { waveId: body.actor.waveId } : {}),
+        ...(body.actor?.dispatchId ? { dispatchId: body.actor.dispatchId } : {}),
       }
 
       const { event, deduplicated } = this.appendEvent(
         project,
-        { role: 'agent', id: agentId },
+        actor,
         payload,
         body.idempotencyKey,
       )
       sendJson(res, deduplicated ? 200 : 201, { event, deduplicated })
+      return
+    }
+
+    if (method === 'GET' && rest === '/annotations') {
+      const query = ListAnnotationsQuerySchema.parse({
+        targetId: url.searchParams.get('targetId') || undefined,
+        status: url.searchParams.get('status') || undefined,
+        batchId: url.searchParams.get('batchId') || undefined,
+      })
+      const list = [...this.annotations.values()].filter((ann) => {
+        if (ann.projectId !== project.id) return false
+        if (query.targetId && ann.targetId !== query.targetId) return false
+        if (query.status && ann.status !== query.status) return false
+        if (query.batchId && ann.batchId !== query.batchId) return false
+        return true
+      })
+      sendJson(res, 200, { projectId: project.id, annotations: list })
+      return
+    }
+
+    const patchAnnotationMatch = rest.match(/^\/annotations\/([^/]+)$/)
+    if (method === 'PATCH' && patchAnnotationMatch) {
+      const annId = decodeURIComponent(patchAnnotationMatch[1]!)
+      const existing = this.annotations.get(annId)
+      if (!existing || existing.projectId !== project.id) {
+        throw new HttpFailure(404, 'annotation_not_found', `Annotation not found: ${annId}`)
+      }
+      const body = UpdateAnnotationRequestSchema.parse(await readJsonBody(req))
+      const updated: ProjectAnnotation = {
+        ...existing,
+        ...(body.comment !== undefined ? { comment: body.comment } : {}),
+        ...(body.status !== undefined ? { status: body.status } : {}),
+        ...(body.triageDecision !== undefined ? { triageDecision: body.triageDecision } : {}),
+        ...(body.batchId !== undefined ? { batchId: body.batchId } : {}),
+        ...(body.specialistRole !== undefined ? { specialistRole: body.specialistRole } : {}),
+        ...(body.resolutionNote !== undefined ? { resolutionNote: body.resolutionNote } : {}),
+        updatedAt: nowIso(),
+      }
+      this.annotations.set(annId, updated)
+      this.broadcastAnnotationEvent(project.id, updated)
+      sendJson(res, 200, { annotation: updated })
+      return
+    }
+
+    if (method === 'POST' && rest === '/annotations/resolve') {
+      const body = ResolveAnnotationsRequestSchema.parse(await readJsonBody(req))
+      const agentId = headerStr(req, 'x-agent-id') ?? project.claimedBy ?? 'agent'
+      const ts = nowIso()
+      const updatedList: ProjectAnnotation[] = []
+      for (const annId of body.annotationIds) {
+        const existing = this.annotations.get(annId)
+        if (!existing || existing.projectId !== project.id) {
+          throw new HttpFailure(404, 'annotation_not_found', `Annotation not found: ${annId}`)
+        }
+        updatedList.push(existing)
+      }
+      const { event, deduplicated } = this.appendEvent(
+        project,
+        {
+          role: 'agent',
+          id: agentId,
+          ...(body.specialistRole ? { agentRole: body.specialistRole } : {}),
+        },
+        {
+          kind: 'annotation_resolution',
+          annotationIds: body.annotationIds,
+          status: body.status,
+          ...(body.triageDecision ? { triageDecision: body.triageDecision } : {}),
+          ...(body.specialistRole ? { specialistRole: body.specialistRole } : {}),
+          ...(body.note ? { note: body.note } : {}),
+          ...(body.targetAnchor ? { targetAnchor: body.targetAnchor } : {}),
+        },
+        body.idempotencyKey,
+      )
+      const finalAnns = updatedList.map((ann) => {
+        const next: ProjectAnnotation = {
+          ...ann,
+          status: body.status,
+          ...(body.triageDecision !== undefined ? { triageDecision: body.triageDecision } : {}),
+          ...(body.specialistRole !== undefined ? { specialistRole: body.specialistRole } : {}),
+          ...(body.note !== undefined ? { resolutionNote: body.note } : {}),
+          resolutionSeq: event.seq,
+          updatedAt: ts,
+        }
+        this.annotations.set(ann.id, next)
+        this.broadcastAnnotationEvent(project.id, next)
+        return next
+      })
+      sendJson(res, 200, { annotations: finalAnns, event, deduplicated })
       return
     }
 
@@ -1383,6 +1539,7 @@ export class InMemoryContainerServer {
             settledCredits: settledHold?.amountCredits,
             acceptLabel: 'Accept Deliverables',
             requestChangesLabel: 'Request Changes',
+            ...(body.contributors ? { contributors: body.contributors } : {}),
           },
         },
         body.idempotencyKey,
@@ -1429,15 +1586,26 @@ export class InMemoryContainerServer {
 
     if (method === 'POST' && rest === '/studio-status') {
       const body = UpdateStudioStatusRequestSchema.parse(await readJsonBody(req))
-      const studioStatus = StudioStatusSummarySchema.parse({
+      const rawStatus: Record<string, unknown> = {
         state: body.state,
         taskType: body.taskType ?? null,
         summary: body.summary ?? null,
         startedAt: body.startedAt ?? null,
         updatedAt: nowIso(),
-      })
+      }
+      if (body.coordinatorStage !== undefined) {
+        rawStatus.coordinatorStage = body.coordinatorStage
+      }
+      if (body.activeWave !== undefined) {
+        rawStatus.activeWave = body.activeWave
+      }
+      if (body.specialists !== undefined) {
+        rawStatus.specialists = body.specialists
+      }
+      const studioStatus = StudioStatusSummarySchema.parse(rawStatus)
       project.studioStatus = studioStatus
       project.updatedAt = nowIso()
+      this.broadcastStudioStatus(project.id, studioStatus)
       sendJson(res, 200, { project, studioStatus })
       return
     }
@@ -2101,6 +2269,125 @@ export class InMemoryContainerServer {
         idempotencyKey,
       )
       sendJson(res, deduplicated ? 200 : 201, { event, deduplicated })
+      return
+    }
+
+    const projectAnnotationsMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/annotations$/)
+    if (projectAnnotationsMatch) {
+      const projectId = decodeURIComponent(projectAnnotationsMatch[1]!)
+      const project = this.getProjectOrThrow(projectId, subject)
+      if (method === 'GET') {
+        const list = [...this.annotations.values()].filter((ann) => ann.projectId === project.id)
+        sendJson(res, 200, { projectId: project.id, annotations: list })
+        return
+      }
+      if (method === 'POST') {
+        const body = CreateAnnotationRequestSchema.parse(await readJsonBody(req))
+        const presets =
+          this.container.annotationPresets.length > 0
+            ? this.container.annotationPresets
+            : DEFAULT_FALLBACK_ANNOTATION_PRESETS
+        const preset = presets.find((p) => p.id === body.presetId) ?? presets[0]!
+        const ts = nowIso()
+        const annId = `ann_${randomUUID().slice(0, 12)}`
+        const { event } = this.appendEvent(
+          project,
+          { role: 'customer', id: subject },
+          {
+            kind: 'annotation',
+            annotationId: annId,
+            presetId: preset.id,
+            presetLabel: preset.label,
+            intent: preset.intent,
+            status: 'open',
+            anchor: body.anchor,
+            comment: body.comment ?? null,
+          },
+        )
+        const ann: ProjectAnnotation = {
+          id: annId,
+          projectId: project.id,
+          targetKind: body.anchor.targetKind,
+          targetId: body.anchor.targetId,
+          anchor: body.anchor,
+          presetId: preset.id,
+          presetLabel: preset.label,
+          intent: preset.intent,
+          comment: body.comment ?? null,
+          status: 'open',
+          batchId: null,
+          triageDecision: null,
+          specialistRole: null,
+          createdBy: { role: 'customer', id: subject },
+          eventSeq: event.seq,
+          resolutionSeq: null,
+          resolutionNote: null,
+          metadata: body.metadata ?? {},
+          createdAt: ts,
+          updatedAt: ts,
+        }
+        this.annotations.set(ann.id, ann)
+        this.broadcastAnnotationEvent(project.id, ann)
+        sendJson(res, 201, { annotation: ann, event })
+        return
+      }
+    }
+
+    const projectAnnBatchMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/annotations\/batch$/)
+    if (method === 'POST' && projectAnnBatchMatch) {
+      const projectId = decodeURIComponent(projectAnnBatchMatch[1]!)
+      const project = this.getProjectOrThrow(projectId, subject)
+      const body = CreateAnnotationBatchRequestSchema.parse(await readJsonBody(req))
+      const presets =
+        this.container.annotationPresets.length > 0
+          ? this.container.annotationPresets
+          : DEFAULT_FALLBACK_ANNOTATION_PRESETS
+      const batchId = `bat_${randomUUID().slice(0, 12)}`
+      const ts = nowIso()
+      const created: ProjectAnnotation[] = []
+      const nextSeqBase = (this.eventsByProject.get(project.id) ?? []).length + 1
+      for (const item of body.items) {
+        const preset = presets.find((p) => p.id === item.presetId) ?? presets[0]!
+        const ann: ProjectAnnotation = {
+          id: `ann_${randomUUID().slice(0, 12)}`,
+          projectId: project.id,
+          targetKind: item.anchor.targetKind,
+          targetId: item.anchor.targetId,
+          anchor: item.anchor,
+          presetId: preset.id,
+          presetLabel: preset.label,
+          intent: preset.intent,
+          comment: item.comment ?? null,
+          status: 'open',
+          batchId,
+          triageDecision: null,
+          specialistRole: null,
+          createdBy: { role: 'customer', id: subject },
+          eventSeq: nextSeqBase,
+          resolutionSeq: null,
+          resolutionNote: null,
+          metadata: item.metadata ?? {},
+          createdAt: ts,
+          updatedAt: ts,
+        }
+        this.annotations.set(ann.id, ann)
+        created.push(ann)
+      }
+      const { event } = this.appendEvent(
+        project,
+        { role: 'customer', id: subject },
+        {
+          kind: 'annotation_batch',
+          batchId,
+          annotationIds: created.map((a) => a.id),
+          summary: body.summary,
+        },
+      )
+      for (const ann of created) {
+        ann.eventSeq = event.seq
+        this.broadcastAnnotationEvent(project.id, ann)
+      }
+      sendJson(res, 201, { batchId, annotations: created, event })
       return
     }
 

@@ -408,6 +408,9 @@
     <!-- Non-blocking Background Studio Status Strip -->
     <div id="studio-status-strip" class="studio-status-strip hidden" aria-live="polite"></div>
 
+    <!-- Generic Multi-Specialist Live Team Bar -->
+    <div id="live-team-bar" class="live-team-bar hidden" aria-live="polite"></div>
+
     <!-- PR #7 Usage Quota Strip (normal / warning / metered / blocked) -->
     <div id="quota-banner" class="quota-banner hidden" role="status" aria-live="polite"></div>
 
@@ -468,6 +471,8 @@
             </button>
           </div>
         </div>
+
+        <div id="live-ops-feed" class="live-ops-feed hidden" aria-live="polite"></div>
 
         <div id="timeline-scroll" class="timeline-scroll">
           <div id="timeline" class="timeline"></div>
@@ -548,6 +553,7 @@
         <!-- Sticky Bottom Voice + Text Composer -->
         <footer id="composer-dock" class="composer-dock">
           <div class="composer-inner">
+            <div id="composer-retry-bar" class="composer-retry-bar hidden" role="status" aria-live="polite"></div>
             <div id="composer-quote-bar" class="composer-quote-bar hidden" role="status" aria-live="polite"></div>
             <div id="composer-attachments-strip" class="composer-attachments hidden"></div>
 

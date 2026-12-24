@@ -29,7 +29,8 @@ const TASK_CUSTOMER_SUMMARIES = {
 }
 
 function formatStudioSummary(studio) {
-  const raw = String(studio?.summary || '').trim()
+  const waveSummary = String(studio?.activeWave?.summary || '').trim()
+  const raw = waveSummary || String(studio?.summary || '').trim()
   const looksInternalOrEnglish =
     !raw ||
     /^[A-Za-z]/.test(raw) ||
@@ -101,9 +102,17 @@ export function renderStudioStrip(stripEl, { project, definition, studioStatus, 
 
   const primaryLine = document.createElement('div')
   primaryLine.className = 'studio-strip-title'
+  const activeSpecCount = Array.isArray(resolvedStudio?.specialists)
+    ? resolvedStudio.specialists.filter((s) =>
+        ['queued', 'working', 'reviewing', 'rejected', 'revising'].includes(s?.state),
+      ).length
+    : 0
   if (isRunning) {
-    const taskTitle = TASK_LABELS[resolvedStudio.taskType] || '后台工作室正在异步制作中'
-    primaryLine.textContent = `后台工作室制作中 · ${taskTitle}`
+    const taskTitle = TASK_LABELS[resolvedStudio.taskType] || '多专才协同制作中'
+    primaryLine.textContent =
+      activeSpecCount > 0
+        ? `后台工作室制作中 · ${taskTitle}（${activeSpecCount} 位专才协同）`
+        : `后台工作室制作中 · ${taskTitle}`
   } else if (project.purgedAt) {
     primaryLine.textContent = '项目文件已销毁清理'
   } else if (project.status === 'completed') {

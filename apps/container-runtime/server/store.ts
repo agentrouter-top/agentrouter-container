@@ -5536,12 +5536,17 @@ export class ContainerStore {
     const eventId = `evt_${randomUUID().slice(0, 12)}`
     const cardId = payload.kind === 'card' ? payload.cardId : null
     const cardStatus = payload.kind === 'card' ? payload.status : null
+    const actorMeta: Record<string, string> = {}
+    if (actor.agentRole) actorMeta.agentRole = actor.agentRole
+    if (actor.agentLabel) actorMeta.agentLabel = actor.agentLabel
+    if (actor.waveId) actorMeta.waveId = actor.waveId
+    if (actor.dispatchId) actorMeta.dispatchId = actor.dispatchId
 
     const { rows } = await client.query(
       `INSERT INTO project_events (
-         id, project_id, actor_role, actor_id, actor_name,
+         id, project_id, actor_role, actor_id, actor_name, actor_meta,
          payload, card_id, card_status, idempotency_key, created_at
-       ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, NOW())
+       ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, NOW())
        RETURNING *`,
       [
         eventId,
@@ -5549,6 +5554,7 @@ export class ContainerStore {
         actor.role,
         actor.id,
         actor.name ?? null,
+        JSON.stringify(actorMeta),
         JSON.stringify(payload),
         cardId,
         cardStatus,
@@ -5710,6 +5716,7 @@ export class ContainerStore {
       let payload: EventPayload
       let nextStatus = project.status
       let nextStageId = project.currentStageId
+      let shouldUpdateStageOrStatus = false
 
       if (body.payload.kind === 'card') {
         const cardId = body.payload.cardId ?? `crd_${randomUUID().slice(0, 12)}`
@@ -5724,24 +5731,37 @@ export class ContainerStore {
           body.payload.card.type === 'approval_gate'
         ) {
           nextStatus = 'awaiting_customer'
+          shouldUpdateStageOrStatus = true
         }
       } else {
         payload = body.payload
         if (body.payload.kind === 'milestone') {
           nextStageId = body.payload.stageId
           if (nextStatus === 'claimed') nextStatus = 'in_progress'
+          shouldUpdateStageOrStatus = true
         }
+      }
+
+      const actorName = body.actor?.name?.trim() || undefined
+      const actor: ProjectEvent['actor'] = {
+        role: 'agent',
+        id: agentId,
+        ...(actorName ? { name: actorName } : {}),
+        ...(body.actor?.agentRole ? { agentRole: body.actor.agentRole } : {}),
+        ...(body.actor?.agentLabel ? { agentLabel: body.actor.agentLabel } : {}),
+        ...(body.actor?.waveId ? { waveId: body.actor.waveId } : {}),
+        ...(body.actor?.dispatchId ? { dispatchId: body.actor.dispatchId } : {}),
       }
 
       const appended = await this.appendEventTx(
         client,
         project.id,
-        { role: 'agent', id: agentId },
+        actor,
         payload,
         body.idempotencyKey,
       )
 
-      if (!appended.deduplicated) {
+      if (!appended.deduplicated && shouldUpdateStageOrStatus) {
         await client.query(
           `UPDATE projects SET status = $2, current_stage_id = $3, updated_at = NOW() WHERE id = $1`,
           [project.id, nextStatus, nextStageId],
@@ -5926,6 +5946,7 @@ export class ContainerStore {
             settledCredits: settledHold?.amountCredits,
             acceptLabel: 'Accept Deliverables',
             requestChangesLabel: 'Request Changes',
+            ...(body.contributors !== undefined ? { contributors: body.contributors } : {}),
           },
         },
         body.idempotencyKey,
@@ -6833,6 +6854,9 @@ export class ContainerStore {
       summary: body.summary ?? null,
       startedAt: body.startedAt ?? null,
       updatedAt: new Date().toISOString(),
+      ...(body.coordinatorStage !== undefined ? { coordinatorStage: body.coordinatorStage } : {}),
+      ...(body.activeWave !== undefined ? { activeWave: body.activeWave } : {}),
+      ...(body.specialists !== undefined ? { specialists: body.specialists } : {}),
     })
 
     const { rows } = await this.pool.query(
@@ -7734,6 +7758,51 @@ function redactEventPayload(payload: EventPayload): EventPayload {
         status: payload.status,
         note: '[REDACTED]',
       }
+    case 'coordinator_receipt':
+      return {
+        kind: 'coordinator_receipt',
+        stage: payload.stage,
+        summary: '[REDACTED]',
+      }
+    case 'team_activity':
+      return {
+        kind: 'team_activity',
+        agentRole: payload.agentRole,
+        status: payload.status,
+        summary: '[REDACTED]',
+      }
+    case 'agent_handoff':
+      return {
+        kind: 'agent_handoff',
+        fromRole: payload.fromRole,
+        toRole: payload.toRole,
+        reason: '[REDACTED]',
+      }
+    case 'agent_challenge':
+      return {
+        kind: 'agent_challenge',
+        challengerRole: payload.challengerRole,
+        targetRole: payload.targetRole,
+        outcome: payload.outcome,
+        severity: payload.severity,
+        issueSummary: '[REDACTED]',
+        round: payload.round,
+      }
+    case 'canvas_activity':
+      return {
+        kind: 'canvas_activity',
+        agentRole: payload.agentRole,
+        action: payload.action,
+        targetKind: payload.targetKind,
+        summary: '[REDACTED]',
+      }
+    case 'file_updated':
+      return {
+        kind: 'file_updated',
+        fileId: 'redacted',
+        filename: '[REDACTED]',
+        summary: '[REDACTED]',
+      }
   }
 }
 
@@ -7940,6 +8009,27 @@ function mapBillingAccountMember(row: Record<string, unknown>): BillingAccountMe
 }
 
 function mapProjectEvent(row: Record<string, unknown>): ProjectEvent {
+  const rawMeta =
+    row.actor_meta && typeof row.actor_meta === 'object' && !Array.isArray(row.actor_meta)
+      ? (row.actor_meta as Record<string, unknown>)
+      : null
+  const agentRole =
+    rawMeta && typeof rawMeta.agentRole === 'string' && rawMeta.agentRole.trim()
+      ? rawMeta.agentRole.trim()
+      : undefined
+  const agentLabel =
+    rawMeta && typeof rawMeta.agentLabel === 'string' && rawMeta.agentLabel.trim()
+      ? rawMeta.agentLabel.trim()
+      : undefined
+  const waveId =
+    rawMeta && typeof rawMeta.waveId === 'string' && rawMeta.waveId.trim()
+      ? rawMeta.waveId.trim()
+      : undefined
+  const dispatchId =
+    rawMeta && typeof rawMeta.dispatchId === 'string' && rawMeta.dispatchId.trim()
+      ? rawMeta.dispatchId.trim()
+      : undefined
+
   return {
     seq: Number(row.seq),
     id: String(row.id),
@@ -7948,6 +8038,10 @@ function mapProjectEvent(row: Record<string, unknown>): ProjectEvent {
       role: row.actor_role as ProjectEvent['actor']['role'],
       id: String(row.actor_id),
       ...(row.actor_name ? { name: String(row.actor_name) } : {}),
+      ...(agentRole ? { agentRole } : {}),
+      ...(agentLabel ? { agentLabel } : {}),
+      ...(waveId ? { waveId } : {}),
+      ...(dispatchId ? { dispatchId } : {}),
     },
     createdAt: toIso(row.created_at),
     payload: row.payload as EventPayload,

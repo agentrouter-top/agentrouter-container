@@ -7,13 +7,20 @@ import path from 'node:path'
 import { z } from 'zod'
 import {
   ANNOTATION_STATUSES,
+  AgentChallengeEventBodySchema,
+  AgentHandoffEventBodySchema,
   ArtifactAnchorSchema,
+  CanvasActivityEventBodySchema,
+  CardContributorSchema,
   DeliverableMatrixSchema,
+  FileUpdatedEventBodySchema,
   InteractiveCardSchema,
   MilestoneStatusSchema,
+  PostAgentEventActorInputSchema,
   ProjectStatusSchema,
   SafeRelativePathSchema,
   TRIAGE_DECISIONS,
+  TeamActivityEventBodySchema,
   VaultProposalItemSchema,
   estimateContainerPricing,
   validateContainerManifest,
@@ -352,6 +359,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         includedRevisionsRemaining: z.number().int().nonnegative().optional(),
         nextRevisionFeeCredits: z.number().int().nonnegative().optional(),
         settleHoldId: z.string().min(1).optional(),
+        contributors: z.array(CardContributorSchema).max(16).optional(),
         idempotencyKey: z.string().min(1).max(128).optional(),
       }),
       async (args) => {
@@ -392,6 +400,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           includedRevisionsRemaining: args.includedRevisionsRemaining,
           nextRevisionFeeCredits: args.nextRevisionFeeCredits,
           settleHoldId: args.settleHoldId,
+          contributors: args.contributors,
           idempotencyKey: args.idempotencyKey,
         })
       },
@@ -500,6 +509,8 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         triggerEventSeqs: z.array(z.number().int().nonnegative()).max(100).optional(),
         waveId: z.string().trim().min(1).max(128).optional(),
         dispatchId: z.string().trim().min(1).max(128).optional(),
+        wavePhase: z.enum(['writers', 'qa', 'rewrite', 'assemble']).optional(),
+        challengeRound: z.number().int().positive().optional(),
       }),
       async (args) => {
         const projectDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
@@ -530,6 +541,8 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           targetScope: canonicalScope,
           ...(args.annotationIds ? { annotationIds: args.annotationIds } : {}),
           ...(args.triggerEventSeqs ? { triggerEventSeqs: args.triggerEventSeqs } : {}),
+          ...(args.wavePhase ? { wavePhase: args.wavePhase } : {}),
+          ...(args.challengeRound ? { challengeRound: args.challengeRound } : {}),
           summary: args.summary,
           requestedAt,
           source: 'coordinator' as const,
@@ -543,12 +556,12 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         if (waveId) {
           const wavePath = resolveSafeSandboxPath(projectDir, '.ar-studio-waves', `${waveId}.json`)
           await mkdir(path.dirname(wavePath), { recursive: true })
-          let existing: {
-            waveId: string
-            projectId: string
-            createdAt: string
-            assembleQueued: boolean
-            dispatchIds: string[]
+          let existing: Record<string, unknown> & {
+            waveId?: string
+            projectId?: string
+            createdAt?: string
+            assembleQueued?: boolean
+            dispatchIds?: string[]
             annotationIds?: string[]
           } | null = null
           try {
@@ -557,14 +570,18 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             existing = null
           }
           const dispatchIds = Array.from(
-            new Set([...(existing?.dispatchIds ?? []), dispatchId]),
+            new Set([...(Array.isArray(existing?.dispatchIds) ? existing.dispatchIds : []), dispatchId]),
           )
           const annotationIds = Array.from(
-            new Set([...(existing?.annotationIds ?? []), ...(args.annotationIds ?? [])]),
+            new Set([
+              ...(Array.isArray(existing?.annotationIds) ? existing.annotationIds : []),
+              ...(args.annotationIds ?? []),
+            ]),
           )
           const waveDoc = {
+            ...(existing ?? {}),
             waveId,
-            projectId: args.projectId,
+            projectId: existing?.projectId ?? args.projectId,
             createdAt: existing?.createdAt ?? requestedAt,
             assembleQueued: existing?.assembleQueued ?? false,
             dispatchIds,
@@ -583,6 +600,67 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           targetScope: canonicalScope,
           specialistRole: args.specialistRole,
         }
+      },
+    ),
+
+    defineTool(
+      'container_post_team_event',
+      'Emit a structured multi-agent collaboration or canvas telemetry event (team_activity, agent_handoff, agent_challenge, canvas_activity, or file_updated) with optional actor attribution metadata.',
+      z.object({
+        projectId: z.string().min(1),
+        actor: PostAgentEventActorInputSchema.optional(),
+        payload: z.discriminatedUnion('kind', [
+          TeamActivityEventBodySchema,
+          AgentHandoffEventBodySchema,
+          AgentChallengeEventBodySchema,
+          CanvasActivityEventBodySchema,
+          FileUpdatedEventBodySchema,
+        ]),
+        idempotencyKey: z.string().min(1).max(128).optional(),
+      }),
+      async (args) => {
+        const rawLane = process.env.AR_WATCH_LANE?.trim()
+        const envLane: 'frontdesk' | 'worker' | undefined =
+          rawLane === 'frontdesk' || rawLane === 'worker' ? rawLane : undefined
+        const envRole = process.env.AR_SPECIALIST_ROLE?.trim() || undefined
+        const envWaveId = process.env.AR_WAVE_ID?.trim() || undefined
+        const envDispatchId = process.env.AR_DISPATCH_ID?.trim() || undefined
+
+        const p = args.payload
+        const inferredRole =
+          args.actor?.agentRole ??
+          ('agentRole' in p ? p.agentRole : 'challengerRole' in p ? p.challengerRole : 'fromRole' in p ? p.fromRole : undefined) ??
+          envRole
+        const inferredLabel =
+          args.actor?.agentLabel ??
+          ('agentLabel' in p ? p.agentLabel : 'challengerLabel' in p ? p.challengerLabel : 'fromLabel' in p ? p.fromLabel : undefined)
+        const inferredWaveId = args.actor?.waveId ?? p.waveId ?? envWaveId
+        const inferredDispatchId =
+          args.actor?.dispatchId ??
+          ('dispatchId' in p ? p.dispatchId : undefined) ??
+          envDispatchId
+
+        const actor =
+          args.actor || inferredRole || inferredLabel || inferredWaveId || inferredDispatchId
+            ? {
+                ...(args.actor?.name ? { name: args.actor.name } : {}),
+                ...(inferredRole ? { agentRole: inferredRole } : {}),
+                ...(inferredLabel ? { agentLabel: inferredLabel } : {}),
+                ...(inferredWaveId ? { waveId: inferredWaveId } : {}),
+                ...(inferredDispatchId ? { dispatchId: inferredDispatchId } : {}),
+              }
+            : undefined
+
+        const payload =
+          !p.lane && envLane
+            ? { ...p, lane: envLane }
+            : p
+
+        return ctx.client.postEvent(args.projectId, {
+          idempotencyKey: args.idempotencyKey,
+          ...(actor ? { actor } : {}),
+          payload,
+        })
       },
     ),
   ]

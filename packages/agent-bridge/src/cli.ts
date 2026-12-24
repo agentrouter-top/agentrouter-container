@@ -194,6 +194,7 @@ export function parseCliArgs(
   let useServer = parseBoolEnv(env.AR_WATCH_USE_SERVER, true)
   let useSse = parseBoolEnv(env.AR_WATCH_USE_SSE, true)
   let smartStartupSeed = !parseBoolEnv(env.AR_WATCH_NO_SEED, false)
+  let emitCoordinatorReceipts = parseBoolEnv(env.AR_WATCH_COORDINATOR_RECEIPTS, true)
 
   for (let i = startIdx; i < argv.length; i += 1) {
     const arg = argv[i]
@@ -257,6 +258,8 @@ export function parseCliArgs(
       once = true
     } else if (arg === '--no-seed') {
       smartStartupSeed = false
+    } else if (arg === '--no-coordinator-receipts') {
+      emitCoordinatorReceipts = false
     } else if (arg === '--no-sse') {
       useSse = false
     } else if (arg === '--no-use-server') {
@@ -342,6 +345,7 @@ export function parseCliArgs(
         useServer,
         useSse,
         smartStartupSeed,
+        emitCoordinatorReceipts,
       },
     }
   }

@@ -11,11 +11,17 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   isProjectQuotaBlocked,
+  type AgentChallengeOutcome,
   type BridgeAgentProfileResponse,
   type ContainerDefinition,
+  type CoordinatorReceiptStage,
   type Project,
   type ProjectEvent,
   type ReportProjectUsageRequest,
+  type SpecialistActivityStatus,
+  type SpecialistRoleProfile,
+  type StudioActiveWave,
+  type StudioSpecialistRuntimeStatus,
   type UsageReportStep,
 } from '@agentrouter-top/container-protocol'
 import { AgentBridgeClient, BridgeHttpError } from './client.ts'
@@ -41,6 +47,8 @@ export type StudioDispatchTaskType =
   | 'assemble'
   | 'custom'
 
+export type StudioWavePhase = 'writers' | 'qa' | 'rewriting' | 'assembling' | 'completed'
+
 export interface StudioDispatchRequest {
   dispatchId?: string
   waveId?: string
@@ -53,6 +61,8 @@ export interface StudioDispatchRequest {
   requestedAt: string
   triggerEventSeqs?: number[]
   source?: 'frontdesk' | 'safety_net' | 'coordinator'
+  wavePhase?: 'writers' | 'qa' | 'rewrite' | 'assemble'
+  challengeRound?: number
 }
 
 export interface StudioWaveManifest {
@@ -62,6 +72,24 @@ export interface StudioWaveManifest {
   assembleQueued: boolean
   dispatchIds: string[]
   annotationIds?: string[]
+  phase?: StudioWavePhase
+  challengeRound?: number
+  maxChallengeRounds?: number
+  qaDispatchIds?: string[]
+  qaQueued?: boolean
+  writerRoles?: string[]
+  qaRole?: string
+}
+
+export interface StudioQaVerdictFile {
+  outcome: AgentChallengeOutcome
+  severity?: 'minor' | 'major' | 'blocking'
+  targetRole?: string
+  targetSection?: string
+  annotationIds?: string[]
+  issueSummary: string
+  rewriteInstruction?: string
+  round?: number
 }
 
 export interface StudioStatusFile {
@@ -121,6 +149,7 @@ export interface WatchConfig {
   useServer?: boolean
   useSse?: boolean
   smartStartupSeed: boolean
+  emitCoordinatorReceipts?: boolean
 }
 
 export interface ProjectWatchState {
@@ -236,6 +265,129 @@ export const STUDIO_STATUS_FILENAME = '.ar-studio-status.json'
 export const MAX_PROFILE_BUNDLE_BYTES = 256 * 1024
 export const DEFAULT_MAX_SPECIALISTS_PER_PROJECT = 3
 export const DEFAULT_MAX_CONCURRENT_WORKERS = 4
+export const DEFAULT_MAX_CHALLENGE_ROUNDS = 2
+export const QA_VERDICT_FILE_PREFIX = '.ar-qa-verdict-'
+
+export const DEFAULT_GENERIC_SPECIALISTS: readonly SpecialistRoleProfile[] = [
+  {
+    id: 'analyst',
+    label: 'Analysis Specialist',
+    shortRole: 'Analyst',
+    tone: 'indigo',
+    responsibilities: ['Analyze requirements, constraints, and key risks'],
+    canChallenge: false,
+  },
+  {
+    id: 'drafter',
+    label: 'Drafting Specialist',
+    shortRole: 'Drafter',
+    tone: 'writing',
+    responsibilities: ['Draft and revise core deliverables'],
+    canChallenge: false,
+  },
+  {
+    id: 'reviewer',
+    label: 'Quality Reviewer',
+    shortRole: 'QA',
+    tone: 'reject',
+    responsibilities: ['Verify quality, constraints, and completeness'],
+    canChallenge: true,
+  },
+  {
+    id: 'assembler',
+    label: 'Delivery Lead',
+    shortRole: 'Lead',
+    tone: 'verified',
+    responsibilities: ['Merge specialist outputs and publish deliverables'],
+    canChallenge: false,
+  },
+]
+
+export function hasConfiguredAgentProfile(
+  container: ContainerDefinition | null | undefined,
+  agentProfile: BridgeAgentProfileResponse | null | undefined,
+): boolean {
+  return Boolean(
+    (container?.agentProfile?.specialists && container.agentProfile.specialists.length > 0) ||
+      (agentProfile?.specialists && agentProfile.specialists.length > 0),
+  )
+}
+
+export function resolveTeamSpecialists(
+  container: ContainerDefinition | null | undefined,
+  agentProfile: BridgeAgentProfileResponse | null | undefined,
+): SpecialistRoleProfile[] {
+  if (container?.agentProfile?.specialists && container.agentProfile.specialists.length > 0) {
+    return container.agentProfile.specialists
+  }
+  if (agentProfile?.specialists && agentProfile.specialists.length > 0) {
+    return agentProfile.specialists
+  }
+  return [...DEFAULT_GENERIC_SPECIALISTS]
+}
+
+export function resolveCoordinatorLabel(
+  container: ContainerDefinition | null | undefined,
+  agentProfile: BridgeAgentProfileResponse | null | undefined,
+): string {
+  return (
+    container?.agentProfile?.coordinatorLabel ??
+    agentProfile?.coordinatorLabel ??
+    'Coordinator'
+  )
+}
+
+export function isQaLoopActive(
+  container: ContainerDefinition | null | undefined,
+  agentProfile: BridgeAgentProfileResponse | null | undefined,
+): boolean {
+  const enabled =
+    container?.agentProfile?.qaLoopEnabled ?? agentProfile?.qaLoopEnabled ?? false
+  if (!enabled) return false
+  return resolveTeamSpecialists(container, agentProfile).some((s) => s.canChallenge)
+}
+
+export function findQaSpecialistProfile(
+  specialists: readonly SpecialistRoleProfile[],
+): SpecialistRoleProfile | null {
+  return specialists.find((s) => s.canChallenge) ?? null
+}
+
+export function findAssemblerSpecialistProfile(
+  specialists: readonly SpecialistRoleProfile[],
+): SpecialistRoleProfile {
+  return (
+    specialists.find(
+      (s) =>
+        !s.canChallenge &&
+        (s.id === 'assembler' ||
+          s.id.includes('assembler') ||
+          s.id.includes('lead') ||
+          s.tone === 'verified'),
+    ) ?? {
+      id: 'assembler',
+      label: 'Delivery Lead',
+      shortRole: 'Lead',
+      tone: 'verified',
+      responsibilities: ['Merge specialist outputs and publish deliverables'],
+      canChallenge: false,
+    }
+  )
+}
+
+const NON_SUBSTANTIVE_AGENT_EVENT_KINDS = new Set<string>([
+  'coordinator_receipt',
+  'team_activity',
+  'agent_handoff',
+  'agent_challenge',
+  'canvas_activity',
+  'file_updated',
+])
+
+export function isSubstantiveAgentEvent(evt: ProjectEvent): boolean {
+  if (evt.actor.role !== 'agent') return false
+  return !NON_SUBSTANTIVE_AGENT_EVENT_KINDS.has(evt.payload.kind)
+}
 
 const STUDIO_DISPATCH_INFLIGHT_FILENAME = '.ar-studio-dispatch.inflight.json'
 const WATCH_STATE_FILENAME = '.ar-watch-state.json'
@@ -338,6 +490,31 @@ export function hasNonVoiceInputFiles(
     return true
   }
   return false
+}
+
+export function hasDeliverableOrWorkingArtifacts(
+  syncResult: Pick<SyncSandboxResult, 'downloaded' | 'skipped'>,
+): boolean {
+  const allFiles = [...syncResult.downloaded, ...syncResult.skipped]
+  for (const f of allFiles) {
+    if (f.area !== 'deliverables' && f.area !== 'working') continue
+    const normalizedRemote = f.remotePath.replace(/\\/g, '/').toLowerCase()
+    if (
+      normalizedRemote.startsWith('shared/') ||
+      normalizedRemote.startsWith('voice/') ||
+      normalizedRemote.includes('/voice/')
+    ) {
+      continue
+    }
+    return true
+  }
+  return false
+}
+
+export function hasEditableProjectArtifacts(
+  syncResult: Pick<SyncSandboxResult, 'downloaded' | 'skipped'>,
+): boolean {
+  return hasNonVoiceInputFiles(syncResult) || hasDeliverableOrWorkingArtifacts(syncResult)
 }
 
 export function isWatchRunnerKind(value: string): value is WatchRunnerKind {
@@ -1499,6 +1676,19 @@ export function parseStudioDispatchContent(raw: string): StudioDispatchRequest |
     const annotationIds = Array.isArray(parsed.annotationIds)
       ? parsed.annotationIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
       : undefined
+    const wavePhase =
+      parsed.wavePhase === 'writers' ||
+      parsed.wavePhase === 'qa' ||
+      parsed.wavePhase === 'rewrite' ||
+      parsed.wavePhase === 'assemble'
+        ? parsed.wavePhase
+        : undefined
+    const challengeRound =
+      typeof parsed.challengeRound === 'number' &&
+      Number.isInteger(parsed.challengeRound) &&
+      parsed.challengeRound > 0
+        ? parsed.challengeRound
+        : undefined
     return {
       ...(dispatchId ? { dispatchId } : {}),
       ...(waveId ? { waveId } : {}),
@@ -1507,6 +1697,8 @@ export function parseStudioDispatchContent(raw: string): StudioDispatchRequest |
       ...(workItemId ? { workItemId } : {}),
       ...(targetScope ? { targetScope } : {}),
       ...(annotationIds && annotationIds.length > 0 ? { annotationIds } : {}),
+      ...(wavePhase ? { wavePhase } : {}),
+      ...(challengeRound !== undefined ? { challengeRound } : {}),
       summary,
       requestedAt,
       triggerEventSeqs,
@@ -1657,7 +1849,14 @@ export async function claimStudioDispatchAtomic(
 
 export async function claimQueuedStudioDispatches(
   sandboxDir: string,
-  options: { maxToClaim: number; activeJobIds: ReadonlySet<string> },
+  options: {
+    maxToClaim: number
+    activeJobIds: ReadonlySet<string>
+    canClaim?: (
+      dispatch: StudioDispatchRequest,
+      alreadyClaimed: readonly ClaimedStudioDispatch[],
+    ) => boolean | Promise<boolean>
+  },
 ): Promise<ClaimedStudioDispatch[]> {
   const claimed: ClaimedStudioDispatch[] = []
   if (options.maxToClaim <= 0) return claimed
@@ -1666,7 +1865,11 @@ export async function claimQueuedStudioDispatches(
   if (!options.activeJobIds.has('default')) {
     const legacy = await claimStudioDispatchAtomic(sandboxDir)
     if (legacy) {
-      claimed.push(legacy)
+      if (options.canClaim && !(await options.canClaim(legacy.dispatch, claimed))) {
+        await rename(legacy.inflightPath, legacy.requeuePath).catch(() => {})
+      } else {
+        claimed.push(legacy)
+      }
     }
   }
 
@@ -1705,8 +1908,13 @@ export async function claimQueuedStudioDispatches(
         await rename(inflightPath, srcPath).catch(() => {})
         continue
       }
+      const dispatchWithId = { ...parsed, dispatchId }
+      if (options.canClaim && !(await options.canClaim(dispatchWithId, claimed))) {
+        await rename(inflightPath, srcPath).catch(() => {})
+        continue
+      }
       claimed.push({
-        dispatch: { ...parsed, dispatchId },
+        dispatch: dispatchWithId,
         dispatchId,
         inflightPath,
         requeuePath: srcPath,
@@ -2235,19 +2443,57 @@ function appendVoicePromptSection(
   }
 }
 
+export function isExplicitArtifactEditOrAnalysisDirective(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  if (trimmed.includes('【引用修订】') || trimmed.includes('【引用共享空间】')) {
+    return true
+  }
+  const pureGreetingOrStatus =
+    /^(你好|您好|谢谢|多谢|感谢|在吗|进度怎么样[？?]?|好了吗[？?]?|怎么收费[？?]?|多少钱[？?]?|hi|hello|thanks|thank you)[!！。.~～?？\s]*$/i
+  if (pureGreetingOrStatus.test(trimmed)) {
+    return false
+  }
+  // Exclude conversational meta-questions asking *about* pricing, status, reasons, or general process
+  // unless an explicit imperative/quoted modification is also present.
+  const hasDirectImperativePrefix = /(请|帮我|麻烦|把|将|按|根据|重新|直接)/.test(trimmed)
+  const isPricingOrFeeMetaQuestion =
+    /(怎么收费|怎么计费|如何收费|多少钱|收费标准|要付费|另收费|额外收费|收费吗|扣费|价格|how much|what does it cost)/i.test(
+      trimmed,
+    )
+  if (isPricingOrFeeMetaQuestion) {
+    return false
+  }
+  const isProcessOrStatusMetaQuestion =
+    /(为什么还没|怎么还没|还没更新|进度怎样|进度怎么样|一般怎么|通常怎么|通常是怎样|是怎么.*的|是如何.*的|怎么工作的|什么原理|why hasn't|why has it not|how does .* generate)/i.test(
+      trimmed,
+    )
+  if (isProcessOrStatusMetaQuestion && !hasDirectImperativePrefix) {
+    return false
+  }
+  const isHypotheticalQuestion =
+    /^如果.*(?:怎么|多少|要|会|吗|[？?]$)/.test(trimmed) && !hasDirectImperativePrefix
+  if (isHypotheticalQuestion) {
+    return false
+  }
+  const directivePattern =
+    /(修改|调整|改写|重写|补充|完善|增加|新增|删除|去掉|替换|优化|重构|拆分|合并|编制|起草|撰写|生成|制定|分析|拆解|审阅|核对|核实|润色|更新|重新组织|结构调整|调整结构|章节调整|目录调整|\b(revise|rewrite|restructure|edit|draft|modify|replace|update\s+section|add\s+section|remove\s+section|analyze|review\s+and\s+revise)\b)/i
+  return directivePattern.test(trimmed)
+}
+
 /**
  * Lightweight safety-net detector: if the Frontdesk forgot to write `.ar-studio-dispatch.json`
- * on an unambiguous heavy customer milestone (`approval_gate` approved/revise, `deliverable_bundle`
- * `request_changes`, or non-voice file uploads in an unlocked project), synthesize a clean dispatch
- * so heavy deliverables are never dropped.
- * In `consult` mode with no non-voice document inputs yet, `approval_gate -> approve` unlocks
- * upload without prematurely auto-dispatching `draft`.
+ * or call `container_dispatch_specialist` on an unambiguous teamwork trigger (`approval_gate`
+ * approved/revise, `deliverable_bundle` `request_changes`, non-voice file uploads, non-approve
+ * `annotation` / `annotation_batch` markers, or explicit artifact modification/analysis requests
+ * when editable artifacts exist), synthesize a clean dispatch so teamwork is never dropped.
  */
 export function detectSafetyNetDispatch(
   newCustomerEvents: readonly ProjectEvent[],
   options?: {
     project?: Pick<Project, 'workflowMode'> & Partial<Pick<Project, 'uploadUnlocked'>>
     hasNonVoiceInputs?: boolean
+    hasDeliverableOrWorkingArtifacts?: boolean
     workerRunningNow?: boolean
   },
 ): StudioDispatchRequest | null {
@@ -2300,7 +2546,45 @@ export function detectSafetyNetDispatch(
     }
   }
 
-  // Secondary safety net: customer uploaded one or more non-voice material files in an unlocked
+  // Secondary safety net: customer submitted non-approve annotations or annotation_batch
+  if (!options?.workerRunningNow && options?.project?.uploadUnlocked !== false) {
+    const annIds: string[] = []
+    const annSeqs: number[] = []
+    const annDetails: string[] = []
+    for (const evt of newCustomerEvents) {
+      if (evt.actor.role !== 'customer') continue
+      if (evt.payload.kind === 'annotation' && evt.payload.intent !== 'approve') {
+        annIds.push(evt.payload.annotationId)
+        annSeqs.push(evt.seq)
+        const quote = evt.payload.anchor.locator.exact
+          ? `"${evt.payload.anchor.locator.exact.slice(0, 80)}"`
+          : evt.payload.anchor.targetId
+        annDetails.push(
+          `${evt.payload.presetLabel}(${quote})${evt.payload.comment ? `: ${evt.payload.comment.slice(0, 120)}` : ''}`,
+        )
+      } else if (
+        evt.payload.kind === 'annotation_batch' &&
+        evt.payload.triageDecision !== 'auto_ack'
+      ) {
+        annIds.push(...evt.payload.annotationIds)
+        annSeqs.push(evt.seq)
+        if (evt.payload.summary) annDetails.push(evt.payload.summary.slice(0, 150))
+      }
+    }
+    if (annIds.length > 0) {
+      const uniqueIds = Array.from(new Set(annIds))
+      return {
+        taskType: 'revise',
+        annotationIds: uniqueIds,
+        summary: `Safety-net annotation teamwork dispatch (${uniqueIds.length} annotation(s)): ${annDetails.join('; ') || 'Address customer annotations and publish revised deliverables.'}`,
+        requestedAt: new Date().toISOString(),
+        triggerEventSeqs: annSeqs,
+        source: 'safety_net',
+      }
+    }
+  }
+
+  // Tertiary safety net: customer uploaded one or more non-voice material files in an unlocked
   // project while no background worker is running, and Frontdesk forgot to write a dispatch file.
   if (!options?.workerRunningNow && options?.project?.uploadUnlocked !== false) {
     const uploadedFilenames: string[] = []
@@ -2323,6 +2607,33 @@ export function detectSafetyNetDispatch(
       return {
         taskType: 'analyze',
         summary: `Safety-net dispatch: customer uploaded project materials (${uploadedFilenames.join(', ')}). Read inputs/ and timeline context, complete analysis/drafting, and publish deliverables via container_publish_deliverables.${bodyNote}`,
+        requestedAt: new Date().toISOString(),
+        triggerEventSeqs: triggerSeqs,
+        source: 'safety_net',
+      }
+    }
+  }
+
+  // Quaternary safety net: customer sent explicit artifact modification / restructuring / analysis
+  // instructions on an unlocked project that already has deliverables/ or working/ artifacts.
+  if (
+    !options?.workerRunningNow &&
+    options?.project?.uploadUnlocked !== false &&
+    (options?.hasDeliverableOrWorkingArtifacts || options?.hasNonVoiceInputs)
+  ) {
+    const editTexts: string[] = []
+    const triggerSeqs: number[] = []
+    for (const evt of newCustomerEvents) {
+      if (evt.actor.role !== 'customer' || evt.payload.kind !== 'text') continue
+      if (isExplicitArtifactEditOrAnalysisDirective(evt.payload.body)) {
+        triggerSeqs.push(evt.seq)
+        editTexts.push(evt.payload.body.trim().slice(0, 400))
+      }
+    }
+    if (editTexts.length > 0) {
+      return {
+        taskType: 'revise',
+        summary: `Safety-net artifact edit dispatch: customer requested revisions/analysis on existing project artifacts — ${editTexts.join(' | ')}`,
         requestedAt: new Date().toISOString(),
         triggerEventSeqs: triggerSeqs,
         source: 'safety_net',
@@ -2400,6 +2711,24 @@ function formatEventForPrompt(event: ProjectEvent): string {
     if (p.specialistRole) parts.push(`  SpecialistRole: ${p.specialistRole}`)
     if (p.note) parts.push(`  Note: ${p.note.replace(/\r?\n/g, ' ')}`)
     return parts.join('\n')
+  }
+  if (p.kind === 'coordinator_receipt') {
+    return `${header} [coordinator_receipt] stage=${p.stage}${p.summary ? ` summary=${p.summary}` : ''}`
+  }
+  if (p.kind === 'team_activity') {
+    return `${header} [team_activity] role=${p.agentRole} status=${p.status} summary=${p.summary}`
+  }
+  if (p.kind === 'agent_handoff') {
+    return `${header} [agent_handoff] ${p.fromRole} -> ${p.toRole}: ${p.reason}`
+  }
+  if (p.kind === 'agent_challenge') {
+    return `${header} [agent_challenge] challenger=${p.challengerRole} target=${p.targetRole} outcome=${p.outcome} round=${p.round} issue=${p.issueSummary}`
+  }
+  if (p.kind === 'canvas_activity') {
+    return `${header} [canvas_activity] role=${p.agentRole} action=${p.action}${p.filename ? ` file=${p.filename}` : ''}`
+  }
+  if (p.kind === 'file_updated') {
+    return `${header} [file_updated] fileId=${p.fileId} filename=${p.filename}${p.version ? ` version=${p.version}` : ''}`
   }
   return `${header} [card] cardId=${p.cardId} type=${p.card.type} status=${p.status}`
 }
@@ -2680,6 +3009,7 @@ export function buildWatchPrompt(input: {
  */
 export function buildFrontdeskPrompt(input: {
   container: ContainerDefinition | null
+  agentProfile?: BridgeAgentProfileResponse | null
   project: Project
   sandboxDir: string
   syncResult: PromptSyncResult
@@ -2701,6 +3031,10 @@ export function buildFrontdeskPrompt(input: {
   const isConsultPrePayment = isConsultMode && !input.project.uploadUnlocked
   const isConsultUnlocked = isConsultMode && input.project.uploadUnlocked
   const hasNonVoiceDocs = hasNonVoiceInputFiles(input.syncResult)
+  const hasEditableArtifacts = hasEditableProjectArtifacts(input.syncResult)
+  const teamSpecialists = resolveTeamSpecialists(input.container, input.agentProfile)
+  const coordinatorLabel = resolveCoordinatorLabel(input.container, input.agentProfile)
+  const qaLoopEnabled = isQaLoopActive(input.container, input.agentProfile)
   const voiceAttachments =
     input.voiceAttachments ??
     collectFallbackVoiceAttachments(input.sandboxDir, input.syncResult, input.newCustomerEvents)
@@ -2710,7 +3044,8 @@ export function buildFrontdeskPrompt(input: {
   lines.push(`- Project ID: \`${input.project.id}\``)
   lines.push(`- Project Title: ${input.project.title}`)
   lines.push(`- Current Status: \`${input.project.status}\``)
-  lines.push(`- Workflow Mode: \`${input.project.workflowMode}\` (uploadUnlocked=${String(input.project.uploadUnlocked)}, paymentStatus=${input.project.paymentStatus}, nonVoiceInputDocs=${String(hasNonVoiceDocs)})`)
+  lines.push(`- Workflow Mode: \`${input.project.workflowMode}\` (uploadUnlocked=${String(input.project.uploadUnlocked)}, paymentStatus=${input.project.paymentStatus}, nonVoiceInputDocs=${String(hasNonVoiceDocs)}, editableArtifacts=${String(hasEditableArtifacts)})`)
+  lines.push(`- Coordinator Role: ${coordinatorLabel} (qaLoopEnabled=${String(qaLoopEnabled)})`)
   if (input.project.currentStageId) {
     lines.push(`- Current Stage: \`${input.project.currentStageId}\``)
   }
@@ -2729,6 +3064,15 @@ export function buildFrontdeskPrompt(input: {
 
   appendWorkspaceSpaceMapSection(lines, input.syncResult)
   appendStarterTemplatePromptSection(lines, input.project, 'frontdesk')
+
+  lines.push('')
+  lines.push('## Active Specialist Team Roster')
+  for (const spec of teamSpecialists) {
+    const resp = spec.responsibilities.length > 0 ? spec.responsibilities.join('; ') : spec.label
+    lines.push(
+      `- \`${spec.id}\` (${spec.label}${spec.canChallenge ? ', QA Challenger' : ''}): ${resp}`,
+    )
+  }
 
   lines.push('')
   lines.push('## Live Background Studio Team Status')
@@ -2788,13 +3132,13 @@ export function buildFrontdeskPrompt(input: {
       lines.push(
         'This is a new Consult-First (`consult`) project before confirmation (`uploadUnlocked=false`). Briefly state how you can help and ask for their concrete goal, deadline, and key requirements via voice or text. Do NOT dispatch Background Studio work yet.',
       )
-    } else if (isConsultUnlocked && !hasNonVoiceDocs) {
+    } else if (isConsultUnlocked && !hasEditableArtifacts) {
       lines.push(
-        'This Consult-First project has unlocked file upload (`uploadUnlocked=true`), and no project documents have been uploaded yet. Confirm upload is open and ask them to upload their materials.',
+        'This Consult-First project has unlocked file upload (`uploadUnlocked=true`), and no project documents or editable artifacts have been uploaded yet. Confirm upload is open and ask them to upload their materials.',
       )
     } else {
       lines.push(
-        'This project was just submitted by the customer. Confirm receipt of their project & files concisely, and dispatch deep analysis to the Background Studio Team via `.ar-studio-dispatch.json`.',
+        'This project was just submitted by the customer with editable project artifacts or materials. Confirm receipt concisely and dispatch parallel specialist teamwork via `container_dispatch_specialist`.',
       )
     }
   }
@@ -2873,13 +3217,13 @@ export function buildFrontdeskPrompt(input: {
       lines.push(
         '- **ZERO SYSTEM JARGON**: Speak in plain, natural Chinese. NEVER mention `subject`, `credits`, `hold`, `seq`, `JSON`, `沙箱`, `workflowMode`, or `uploadUnlocked`. Only explain usage-based billing or monthly pass benefits transparently if the customer explicitly asks.',
       )
-      if (!hasNonVoiceDocs) {
+      if (!hasEditableArtifacts) {
         lines.push(
-          '- No non-voice documents have been uploaded to `inputs/` yet. Invite the customer directly to upload their materials into the 项目空间 (or tell you to begin drafting right away), and wait until materials arrive or the customer asks to proceed before dispatching heavy `analyze`/`draft` work to `.ar-studio-dispatch.json`.',
+          '- No editable artifacts or non-voice documents exist in `inputs/`, `working/`, or `deliverables/` yet. Invite the customer directly to upload their materials into the 项目空间 (or tell you to begin drafting right away), and wait until materials arrive or the customer asks to proceed before dispatching heavy `analyze`/`draft` work.',
         )
       } else {
         lines.push(
-          '- Non-voice documents are now present in `inputs/`. Acknowledge receipt directly and dispatch `analyze` or `draft` (including any spoken voice context summary) to `.ar-studio-dispatch.json`!',
+          '- Editable project artifacts or documents are present (`inputs/`, `working/`, or `deliverables/`). Whenever the customer requests document/structure edits, section rewrites, analysis, or submits annotations, dispatch parallel specialist teamwork right away via `container_dispatch_specialist`!',
         )
       }
     } else {
@@ -2893,13 +3237,13 @@ export function buildFrontdeskPrompt(input: {
           ? '- Confirmation is complete (`uploadUnlocked=true`, ¥0). Confirm directly that file upload is now unlocked — do NOT mention payment or checkout.'
           : '- Confirmation is complete (`uploadUnlocked=true`). Confirm directly that file upload is now unlocked.',
       )
-      if (!hasNonVoiceDocs) {
+      if (!hasEditableArtifacts) {
         lines.push(
-          '- No non-voice documents have been uploaded to `inputs/` yet. Let the customer know they can upload their materials now (or tell you to start without files), and wait until non-voice materials arrive before dispatching heavy `analyze`/`draft` work to `.ar-studio-dispatch.json`.',
+          '- No non-voice documents or editable artifacts exist yet. Let the customer know they can upload their materials now (or tell you to start without files), and wait until non-voice materials arrive before dispatching heavy `analyze`/`draft` work.',
         )
       } else {
         lines.push(
-          '- Non-voice documents are now present in `inputs/`. Acknowledge receipt directly and dispatch `analyze` or `draft` (including any spoken voice context summary) to `.ar-studio-dispatch.json`!',
+          '- Editable project artifacts or non-voice documents are now present. Acknowledge receipt directly and dispatch parallel specialist teamwork via `container_dispatch_specialist` (including any spoken voice context summary)!',
         )
       }
     }
@@ -2922,22 +3266,26 @@ export function buildFrontdeskPrompt(input: {
   if (isConsultPrePayment) {
     lines.push(
       isZeroCostConsult
-        ? `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE CONFIRMATION**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT write \`${dispatchPath}\`. Focus on clarifying requirements and posting \`approval_gate\` (\`${defaultApproveLabel}\`, ¥0) when ready.`
-        : `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE PAYMENT**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT write \`${dispatchPath}\`. Focus on clarifying requirements and posting \`approval_gate\` (\`${defaultApproveLabel}\`) when ready.`,
+        ? `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE CONFIRMATION**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT dispatch background work or write \`${dispatchPath}\`. Focus on clarifying requirements and posting \`approval_gate\` (\`${defaultApproveLabel}\`, ¥0) when ready.`
+        : `3. **DO NOT DISPATCH HEAVY STUDIO WORK BEFORE PAYMENT**: Because \`workflowMode === 'consult'\` and \`uploadUnlocked === false\`, do NOT dispatch background work or write \`${dispatchPath}\`. Focus on clarifying requirements and posting \`approval_gate\` (\`${defaultApproveLabel}\`) when ready.`,
     )
-  } else if (isConsultUnlocked && !hasNonVoiceDocs) {
+  } else if (isConsultUnlocked && !hasEditableArtifacts) {
     lines.push(
-      `3. **WAIT FOR MATERIALS BEFORE DISPATCHING**: Because no non-voice materials exist in \`inputs/\` yet, confirm upload is unlocked and ask the customer to upload files; only write \`${dispatchPath}\` once materials are uploaded or the customer explicitly asks to proceed without files.`,
+      `3. **WAIT FOR MATERIALS BEFORE DISPATCHING**: Because no non-voice materials or editable artifacts exist in \`inputs/\`, \`working/\`, or \`deliverables/\` yet, confirm upload is unlocked and ask the customer to upload files; only dispatch teamwork once materials/artifacts exist or the customer explicitly asks to proceed without files.`,
     )
   } else {
+    const writerExampleIds = teamSpecialists
+      .filter((s) => !s.canChallenge)
+      .slice(0, 2)
+      .map((s) => s.id)
+    const exampleRoleList =
+      writerExampleIds.length > 0 ? writerExampleIds.join(', ') : 'analyst, drafter'
     lines.push(
-      `3. **DISPATCH HEAVY WORK TO STUDIO TEAM**: Whenever the customer's input requires heavy studio work (new project deep file analysis, drafting deliverables after approval, executing revision requests, generating deliverables or Vault proposals), write valid JSON to \`${dispatchPath}\`:`,
+      `3. **DISPATCH HEAVY WORK TO STUDIO TEAM (PRIMARY: \`container_dispatch_specialist\`)**: Whenever \`editableArtifacts=true\` and the customer requests document/structure edits, section rewrites, deep file analysis, deliverable drafting, Vault proposals, or submits non-approve \`annotation\` / \`annotation_batch\` items, invoke \`container_dispatch_specialist\` with a shared \`waveId\`, disjoint \`targetScope\` paths under \`working/specialists/<role>/\`, and specialist IDs from the Active Specialist Team Roster (e.g. \`${exampleRoleList}\`).`,
     )
-    lines.push('   ```json')
     lines.push(
-      '   {"taskType": "analyze" | "draft" | "revise" | "propose_vault" | "custom", "summary": "<concise actionable brief for the studio team (including any spoken voice context)>", "requestedAt": "<ISO-8601 timestamp>"}',
+      `   - Only fall back to writing \`${dispatchPath}\` (\`{"taskType": "analyze" | "draft" | "revise" | "propose_vault" | "custom", "summary": "...", "requestedAt": "..."}\`) if \`container_dispatch_specialist\` is unavailable for a single-runner job.`,
     )
-    lines.push('   ```')
   }
   lines.push(
     `4. **MID-FLIGHT TWEAKS WHILE STUDIO IS RUNNING**: If the Background Studio Team is ALREADY RUNNING and the customer sends a mid-flight clarification, adjustment, or extra requirement, **APPEND** a concise timestamped bullet to \`${notesPath}\` (preserving any existing notes, and summarizing any spoken voice instructions) and tell the customer right away that you have relayed their instruction to the working studio team! (Only write \`${dispatchPath}\` if a separate follow-up job should be queued after the active one.)`,
@@ -2976,6 +3324,7 @@ export function buildFrontdeskPrompt(input: {
  */
 export function buildWorkerPrompt(input: {
   container: ContainerDefinition | null
+  agentProfile?: BridgeAgentProfileResponse | null
   project: Project
   sandboxDir: string
   syncResult: PromptSyncResult
@@ -3081,11 +3430,20 @@ export function buildWorkerPrompt(input: {
     lines.push(
       '- **WAVE ASSEMBLER ROLE**: All parallel specialist jobs in this wave have completed. Inspect all specialist outputs under `working/specialists/`, merge them cleanly into `deliverables/`, publish via `container_publish_deliverables`, and mark completed annotations via `container_resolve_annotations`.',
     )
+  } else if (input.dispatch.wavePhase === 'qa') {
+    const waveId = input.dispatch.waveId ? sanitizeSegment(input.dispatch.waveId) : 'wave'
+    const verdictPath = path.join(input.sandboxDir, `${QA_VERDICT_FILE_PREFIX}${waveId}.json`)
+    lines.push(
+      `- **QA CHALLENGE & VERIFICATION ROLE**: Review all Phase-1 specialist outputs under \`working/specialists/\` against customer requirements and project artifacts. Report findings via \`container_post_team_event\` (\`kind: "agent_challenge"\`). If blocking gaps or errors exist, either call \`container_dispatch_specialist\` (\`taskType: "revise"\`, \`wavePhase: "rewrite"\`, \`waveId: "${waveId}"\`) OR write \`${verdictPath}\` with \`{"outcome": "rejected", "targetRole": "<writer_role>", "issueSummary": "...", "rewriteInstruction": "..."}\`; if everything passes, emit \`outcome: "verified"\` or write \`{"outcome": "verified", "issueSummary": "All checks passed"}\`.`,
+    )
   } else if (input.dispatch.targetScope) {
     lines.push(
       `- **DISJOINT SPECIALIST BOUNDARY**: Write your outputs ONLY under \`${input.dispatch.targetScope}\`. Do NOT write to sibling specialist directories or overwrite \`deliverables/\` directly — the wave assembler merges specialist outputs once all parallel jobs finish.`,
     )
   }
+  lines.push(
+    '- **LIVE COLLABORATION TELEMETRY**: Use `container_post_team_event` to report fine-grained `team_activity`, `canvas_activity`, `agent_handoff`, or `agent_challenge` progress when working on multi-step artifacts.',
+  )
   lines.push(
     `- **CHECK MID-FLIGHT NOTES BEFORE PUBLISHING**: Before finalizing outputs or calling \`container_publish_deliverables\` / \`container_post_card\`, check \`${notesPath}\` (if it exists) for any late-arriving customer instructions relayed by the Frontdesk while you were working, and incorporate them cleanly.`,
   )
@@ -3141,9 +3499,21 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+interface ProjectTeamRuntimeState {
+  waveId: string | null
+  phase: StudioActiveWave['phase']
+  summary: string | null
+  startedAt: string | null
+  totalJobs: number
+  completedJobs: number
+  rejectedCount: number
+  specialists: Map<string, StudioSpecialistRuntimeStatus>
+}
+
 export class AgentWatchDaemon {
   private readonly config: WatchConfig
   private readonly mode: WatchMode
+  private readonly emitCoordinatorReceipts: boolean
   private readonly client: AgentBridgeClient
   private readonly heartbeats: HeartbeatManager
   private readonly ownsHeartbeats: boolean
@@ -3167,8 +3537,9 @@ export class AgentWatchDaemon {
   private readonly workerActiveJobs = new Map<string, Set<string>>()
   private readonly workerRunPromises = new Map<string, Promise<void>>()
   private readonly activeNotesBaseline = new Map<string, string>()
-  private readonly activeWaveJobs = new Map<string, Set<string>>()
+  private readonly activeWaveJobs = new Map<string, Map<string, 'writers' | 'qa' | 'assemble'>>()
   private readonly activeWaveAnnotations = new Map<string, Set<string>>()
+  private readonly teamRuntimeStates = new Map<string, ProjectTeamRuntimeState>()
   private workerLaunchQueue: Promise<void> = Promise.resolve()
 
   private readonly activeChildren = new Map<string, ChildProcess>()
@@ -3209,6 +3580,7 @@ export class AgentWatchDaemon {
   constructor(options: AgentWatchDaemonOptions) {
     this.config = options.config
     this.mode = options.config.mode ?? 'dual'
+    this.emitCoordinatorReceipts = Boolean(options.config.emitCoordinatorReceipts)
     this.secretsToRedact = [options.config.token].filter(Boolean)
     this.effectiveIsolationProfileId = options.config.isolationProfileId
     this.effectiveFrontdeskModel = options.config.frontdeskModel
@@ -3618,6 +3990,439 @@ export class AgentWatchDaemon {
       const msg = err instanceof Error ? err.message : String(err)
       this.log('WARN', 'instructions_file_unreadable', { file, error: msg })
       return null
+    }
+  }
+
+  // ---- Multi-Specialist Runtime Tracking, Coordinator Receipts & 2-Phase QA Barrier ----------------------
+
+  private getSpecialistLabel(roleId: string): string {
+    const roster = resolveTeamSpecialists(this.containerCache, this.agentProfileCache)
+    const found = roster.find((s) => s.id === roleId)
+    if (found) return found.label
+    if (roleId === 'assembler') {
+      return findAssemblerSpecialistProfile(roster).label
+    }
+    return roleId
+  }
+
+  private isQaRole(roleId: string | undefined): boolean {
+    if (!roleId) return false
+    const roster = resolveTeamSpecialists(this.containerCache, this.agentProfileCache)
+    return roster.some((s) => s.id === roleId && s.canChallenge)
+  }
+
+  private getOrInitProjectTeamState(projectId: string): ProjectTeamRuntimeState {
+    let teamState = this.teamRuntimeStates.get(projectId)
+    if (!teamState) {
+      teamState = {
+        waveId: null,
+        phase: 'executing',
+        summary: null,
+        startedAt: null,
+        totalJobs: 0,
+        completedJobs: 0,
+        rejectedCount: 0,
+        specialists: new Map(),
+      }
+      this.teamRuntimeStates.set(projectId, teamState)
+    }
+    if (hasConfiguredAgentProfile(this.containerCache, this.agentProfileCache)) {
+      const roster = resolveTeamSpecialists(this.containerCache, this.agentProfileCache)
+      for (const spec of roster) {
+        if (!teamState.specialists.has(spec.id)) {
+          teamState.specialists.set(spec.id, {
+            role: spec.id,
+            label: spec.label,
+            state: 'idle',
+          })
+        }
+      }
+    }
+    return teamState
+  }
+
+  private async emitStructuredStudioStatus(
+    projectId: string,
+    opts: {
+      state?: 'idle' | 'running'
+      taskType?: string | null
+      summary?: string | null
+      startedAt?: string | null
+      coordinatorStage?: CoordinatorReceiptStage | null
+    } = {},
+  ): Promise<void> {
+    if (typeof this.client.updateStudioStatus !== 'function') return
+    const teamState = this.getOrInitProjectTeamState(projectId)
+    const activeWorkerCount = this.getProjectActiveWorkerCount(projectId)
+    const anySpecialistBusy = [...teamState.specialists.values()].some(
+      (s) =>
+        s.state === 'queued' ||
+        s.state === 'working' ||
+        s.state === 'reviewing' ||
+        s.state === 'rejected' ||
+        s.state === 'revising',
+    )
+    const computedState = opts.state ?? (activeWorkerCount > 0 || anySpecialistBusy ? 'running' : 'idle')
+    const now = new Date().toISOString()
+
+    const payload: Parameters<AgentBridgeClient['updateStudioStatus']>[1] = {
+      state: computedState,
+      taskType: opts.taskType !== undefined ? opts.taskType : (computedState === 'running' ? 'custom' : null),
+      summary:
+        opts.summary !== undefined
+          ? opts.summary
+          : computedState === 'running'
+            ? teamState.summary
+            : null,
+      startedAt:
+        opts.startedAt !== undefined
+          ? opts.startedAt
+          : computedState === 'running'
+            ? teamState.startedAt ?? now
+            : null,
+      ...(opts.coordinatorStage !== undefined ? { coordinatorStage: opts.coordinatorStage } : {}),
+      ...(teamState.waveId
+        ? {
+            activeWave: {
+              waveId: teamState.waveId,
+              phase: teamState.phase,
+              ...(teamState.summary ? { summary: teamState.summary.slice(0, 500) } : {}),
+              ...(teamState.startedAt ? { startedAt: teamState.startedAt } : {}),
+              updatedAt: now,
+              totalJobs: teamState.totalJobs,
+              completedJobs: teamState.completedJobs,
+              rejectedCount: teamState.rejectedCount,
+            },
+          }
+        : {}),
+      ...(teamState.specialists.size > 0
+        ? { specialists: [...teamState.specialists.values()] }
+        : {}),
+    }
+
+    await this.client.updateStudioStatus(projectId, payload).catch(() => {})
+  }
+
+  private async postTeamEventGuarded(
+    projectId: string,
+    input: Parameters<AgentBridgeClient['postEvent']>[1],
+  ): Promise<void> {
+    if (typeof this.client.postEvent !== 'function') return
+    await this.client.postEvent(projectId, input).catch(() => {})
+  }
+
+  private async emitCoordinatorStage(params: {
+    project: Project
+    stage: CoordinatorReceiptStage
+    replyToSeq: number
+    summary: string
+    specialistCount?: number
+    waveId?: string
+    lane: WatchLane
+  }): Promise<void> {
+    const activeWorkerCount = this.getProjectActiveWorkerCount(params.project.id)
+    const teamState = this.getOrInitProjectTeamState(params.project.id)
+    const keepRunning = activeWorkerCount > 0 || params.project.studioStatus?.state === 'running'
+    await this.emitStructuredStudioStatus(params.project.id, {
+      state: keepRunning ? 'running' : 'idle',
+      taskType: keepRunning ? (params.project.studioStatus?.taskType ?? 'custom') : null,
+      summary: keepRunning ? (teamState.summary ?? params.project.studioStatus?.summary ?? null) : null,
+      startedAt: keepRunning ? (teamState.startedAt ?? params.project.studioStatus?.startedAt ?? null) : null,
+      coordinatorStage: params.stage,
+    })
+
+    if (!this.emitCoordinatorReceipts) return
+
+    const coordinatorLabel = resolveCoordinatorLabel(this.containerCache, this.agentProfileCache)
+    const assemblerProfile = findAssemblerSpecialistProfile(
+      resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
+    )
+
+    await this.postTeamEventGuarded(params.project.id, {
+      idempotencyKey: `rcpt:${params.stage}:${params.project.id}:${params.replyToSeq}`,
+      actor: {
+        name: coordinatorLabel,
+        agentRole: assemblerProfile.id,
+        agentLabel: coordinatorLabel,
+        ...(params.waveId ? { waveId: params.waveId } : {}),
+      },
+      payload: {
+        kind: 'coordinator_receipt',
+        stage: params.stage,
+        ...(params.replyToSeq > 0 ? { replyToSeq: params.replyToSeq } : {}),
+        summary: params.summary,
+        ...(params.specialistCount !== undefined ? { specialistCount: params.specialistCount } : {}),
+        ...(params.waveId ? { waveId: params.waveId } : {}),
+        lane: params.lane === 'single' ? 'frontdesk' : params.lane,
+      },
+    })
+  }
+
+  private async countPendingWaveDispatches(sandboxDir: string, waveId: string): Promise<{
+    total: number
+    writers: number
+    qa: number
+    assemble: number
+  }> {
+    const safeWaveId = sanitizeSegment(waveId)
+    const files = await listPendingQueuedDispatchFilenames(sandboxDir)
+    let writers = 0
+    let qa = 0
+    let assemble = 0
+    const qaLoop = isQaLoopActive(this.containerCache, this.agentProfileCache)
+    for (const name of files) {
+      try {
+        const raw = await readFile(path.join(sandboxDir, STUDIO_DISPATCHES_DIR, name), 'utf8')
+        const parsed = parseStudioDispatchContent(raw)
+        if (!parsed?.waveId || sanitizeSegment(parsed.waveId) !== safeWaveId) continue
+        if (parsed.taskType === 'assemble' || parsed.wavePhase === 'assemble') {
+          assemble += 1
+        } else if (
+          parsed.wavePhase === 'qa' ||
+          (qaLoop && parsed.taskType !== 'revise' && this.isQaRole(parsed.specialistRole))
+        ) {
+          qa += 1
+        } else {
+          writers += 1
+        }
+      } catch {
+        // ignore transient read race
+      }
+    }
+    return { total: writers + qa + assemble, writers, qa, assemble }
+  }
+
+  private async hasQueuedWaveReviseDispatch(sandboxDir: string, waveId: string): Promise<StudioDispatchRequest | null> {
+    const safeWaveId = sanitizeSegment(waveId)
+    const files = await listPendingQueuedDispatchFilenames(sandboxDir)
+    for (const name of files) {
+      try {
+        const raw = await readFile(path.join(sandboxDir, STUDIO_DISPATCHES_DIR, name), 'utf8')
+        const parsed = parseStudioDispatchContent(raw)
+        if (!parsed?.waveId || sanitizeSegment(parsed.waveId) !== safeWaveId) continue
+        if (parsed.taskType === 'revise' || parsed.wavePhase === 'rewrite') {
+          return parsed
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return null
+  }
+
+  private async discardPendingWaveReviseDispatches(sandboxDir: string, waveId: string): Promise<void> {
+    const safeWaveId = sanitizeSegment(waveId)
+    const files = await listPendingQueuedDispatchFilenames(sandboxDir)
+    for (const name of files) {
+      const fullPath = path.join(sandboxDir, STUDIO_DISPATCHES_DIR, name)
+      try {
+        const raw = await readFile(fullPath, 'utf8')
+        const parsed = parseStudioDispatchContent(raw)
+        if (!parsed?.waveId || sanitizeSegment(parsed.waveId) !== safeWaveId) continue
+        if (parsed.taskType === 'revise' || parsed.wavePhase === 'rewrite') {
+          await rm(fullPath, { force: true }).catch(() => {})
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async readAndConsumeQaVerdictFile(
+    sandboxDir: string,
+    safeWaveId: string,
+  ): Promise<StudioQaVerdictFile | null> {
+    const verdictPath = path.join(sandboxDir, `${QA_VERDICT_FILE_PREFIX}${safeWaveId}.json`)
+    try {
+      const raw = await readFile(verdictPath, 'utf8')
+      await rm(verdictPath, { force: true }).catch(() => {})
+      const parsed = JSON.parse(raw) as Partial<StudioQaVerdictFile>
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.outcome !== 'string') return null
+      if (
+        parsed.outcome !== 'rejected' &&
+        parsed.outcome !== 'rewrite_requested' &&
+        parsed.outcome !== 'verified' &&
+        parsed.outcome !== 'resolved'
+      ) {
+        return null
+      }
+      return {
+        outcome: parsed.outcome,
+        severity:
+          parsed.severity === 'minor' || parsed.severity === 'major' || parsed.severity === 'blocking'
+            ? parsed.severity
+            : 'major',
+        targetRole: typeof parsed.targetRole === 'string' ? parsed.targetRole : undefined,
+        targetSection: typeof parsed.targetSection === 'string' ? parsed.targetSection : undefined,
+        annotationIds: Array.isArray(parsed.annotationIds)
+          ? parsed.annotationIds.filter((s): s is string => typeof s === 'string')
+          : undefined,
+        issueSummary:
+          typeof parsed.issueSummary === 'string' && parsed.issueSummary.trim()
+            ? parsed.issueSummary.trim()
+            : 'QA review check result',
+        rewriteInstruction:
+          typeof parsed.rewriteInstruction === 'string' ? parsed.rewriteInstruction.trim() : undefined,
+        round: typeof parsed.round === 'number' ? parsed.round : undefined,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  private async synthesizeCoordinatorWave(params: {
+    project: Project
+    sandboxDir: string
+    safetyDispatch: StudioDispatchRequest
+  }): Promise<{ waveId: string; specialistCount: number }> {
+    const { project, sandboxDir, safetyDispatch } = params
+    const roster = resolveTeamSpecialists(this.containerCache, this.agentProfileCache)
+    const qaLoop = isQaLoopActive(this.containerCache, this.agentProfileCache)
+    const qaProfile = findQaSpecialistProfile(roster)
+    const assemblerProfile = findAssemblerSpecialistProfile(roster)
+
+    const writerProfiles = roster.filter(
+      (s) => !s.canChallenge && s.id !== assemblerProfile.id,
+    )
+    const chosenWriters =
+      writerProfiles.length > 0
+        ? writerProfiles.slice(0, Math.max(1, Math.min(2, this.effectiveMaxSpecialistsPerProject)))
+        : [
+            {
+              id: 'drafter',
+              label: 'Drafting Specialist',
+              tone: 'writing' as const,
+              responsibilities: ['Draft and revise deliverables'],
+              canChallenge: false,
+            },
+          ]
+
+    const waveId = sanitizeSegment(`wave_${Date.now()}_${randomUUID().slice(0, 6)}`)
+    const now = new Date().toISOString()
+    const dispatchIds: string[] = []
+    const qaDispatchIds: string[] = []
+
+    const teamState = this.getOrInitProjectTeamState(project.id)
+    teamState.waveId = waveId
+    teamState.phase = 'dispatching'
+    teamState.summary = safetyDispatch.summary.slice(0, 400)
+    teamState.startedAt = now
+    teamState.totalJobs = chosenWriters.length + (qaLoop && qaProfile ? 1 : 0) + 1
+    teamState.completedJobs = 0
+    teamState.rejectedCount = 0
+
+    for (const writer of chosenWriters) {
+      const dispatchId = await writeQueuedSpecialistDispatchAtomic(sandboxDir, {
+        waveId,
+        taskType: safetyDispatch.taskType,
+        specialistRole: writer.id,
+        targetScope: `working/specialists/${writer.id}`,
+        ...(safetyDispatch.annotationIds ? { annotationIds: safetyDispatch.annotationIds } : {}),
+        ...(safetyDispatch.triggerEventSeqs
+          ? { triggerEventSeqs: safetyDispatch.triggerEventSeqs }
+          : {}),
+        wavePhase: 'writers',
+        summary: `[${writer.label}] ${safetyDispatch.summary}`,
+        requestedAt: now,
+        source: 'coordinator',
+      })
+      dispatchIds.push(dispatchId)
+      teamState.specialists.set(writer.id, {
+        role: writer.id,
+        label: writer.label,
+        state: 'queued',
+        dispatchId,
+        waveId,
+        taskType: safetyDispatch.taskType,
+        ...(safetyDispatch.annotationIds ? { annotationIds: safetyDispatch.annotationIds } : {}),
+        summary: safetyDispatch.summary.slice(0, 300),
+        updatedAt: now,
+      })
+
+      await this.postTeamEventGuarded(project.id, {
+        actor: {
+          name: writer.label,
+          agentRole: writer.id,
+          agentLabel: writer.label,
+          waveId,
+          dispatchId,
+        },
+        payload: {
+          kind: 'team_activity',
+          agentRole: writer.id,
+          agentLabel: writer.label,
+          status: 'queued',
+          waveId,
+          dispatchId,
+          taskType: safetyDispatch.taskType,
+          targetScope: `working/specialists/${writer.id}`,
+          ...(safetyDispatch.annotationIds ? { annotationIds: safetyDispatch.annotationIds } : {}),
+          summary: `${writer.label} 已领取协同子任务`,
+          lane: 'worker',
+        },
+      })
+    }
+
+    if (qaLoop && qaProfile) {
+      const qaDispatchId = await writeQueuedSpecialistDispatchAtomic(sandboxDir, {
+        dispatchId: `qa_${waveId}_r1`,
+        waveId,
+        taskType: 'analyze',
+        specialistRole: qaProfile.id,
+        targetScope: `working/specialists/${qaProfile.id}`,
+        ...(safetyDispatch.annotationIds ? { annotationIds: safetyDispatch.annotationIds } : {}),
+        wavePhase: 'qa',
+        challengeRound: 1,
+        summary: `[${qaProfile.label}] Review Phase-1 specialist outputs under working/specialists/ for wave ${waveId}.`,
+        requestedAt: now,
+        source: 'coordinator',
+      })
+      dispatchIds.push(qaDispatchId)
+      qaDispatchIds.push(qaDispatchId)
+      teamState.specialists.set(qaProfile.id, {
+        role: qaProfile.id,
+        label: qaProfile.label,
+        state: 'queued',
+        dispatchId: qaDispatchId,
+        waveId,
+        taskType: 'analyze',
+        summary: `等待阶段一专才完成后开展质检复核`,
+        round: 1,
+        updatedAt: now,
+      })
+    }
+
+    const wavePath = resolveSafeSandboxPath(sandboxDir, STUDIO_WAVES_DIR, `${waveId}.json`)
+    await mkdir(path.dirname(wavePath), { recursive: true })
+    const waveManifest: StudioWaveManifest = {
+      waveId,
+      projectId: project.id,
+      createdAt: now,
+      assembleQueued: false,
+      dispatchIds,
+      ...(safetyDispatch.annotationIds ? { annotationIds: safetyDispatch.annotationIds } : {}),
+      phase: 'writers',
+      challengeRound: 0,
+      maxChallengeRounds: DEFAULT_MAX_CHALLENGE_ROUNDS,
+      qaDispatchIds,
+      qaQueued: qaDispatchIds.length > 0,
+      writerRoles: chosenWriters.map((w) => w.id),
+      ...(qaProfile ? { qaRole: qaProfile.id } : {}),
+    }
+    const tmpWave = `${wavePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+    await writeFile(tmpWave, `${JSON.stringify(waveManifest, null, 2)}\n`, 'utf8')
+    await renameWithRetry(tmpWave, wavePath)
+
+    await this.emitStructuredStudioStatus(project.id, {
+      state: 'running',
+      taskType: safetyDispatch.taskType,
+      summary: safetyDispatch.summary.slice(0, 400),
+      startedAt: now,
+    })
+
+    return {
+      waveId,
+      specialistCount: chosenWriters.length + (qaLoop && qaProfile ? 1 : 0),
     }
   }
 
@@ -4152,7 +4957,7 @@ export class AgentWatchDaemon {
 
         const allEvents = await fetchAllEventsAfter(this.client, project.id, 0)
         const latestAgentSeq = allEvents.reduce(
-          (max, e) => (e.actor.role === 'agent' && e.seq > max ? e.seq : max),
+          (max, e) => (isSubstantiveAgentEvent(e) && e.seq > max ? e.seq : max),
           0,
         )
         const isStarterTemplateSeed =
@@ -4414,6 +5219,15 @@ export class AgentWatchDaemon {
       }
       this.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
 
+      // 1b. Instant <1s Coordinator Receipt strictly AFTER claim + quota pass
+      await this.emitCoordinatorStage({
+        project: claimed.project,
+        stage: 'received',
+        replyToSeq: targetSeq,
+        summary: '已接收请求，正在整理上下文',
+        lane,
+      })
+
       // 2. Sync sandbox inputs & Vault metadata locally
       const syncResult = await syncProjectSandbox(
         this.client,
@@ -4440,6 +5254,7 @@ export class AgentWatchDaemon {
         const studioStatus = await readStudioStatus(syncResult.sandboxDir)
         promptText = buildFrontdeskPrompt({
           container: this.containerCache,
+          agentProfile: this.agentProfileCache,
           project: claimed.project,
           sandboxDir: syncResult.sandboxDir,
           syncResult,
@@ -4494,6 +5309,15 @@ export class AgentWatchDaemon {
         project.id,
         currentConversationId,
       )
+
+      // 3c. Emit triaging receipt stage right before invoking Frontdesk runner
+      await this.emitCoordinatorStage({
+        project: claimed.project,
+        stage: 'triaging',
+        replyToSeq: targetSeq,
+        summary: '正在分诊需求与评估协同分工',
+        lane,
+      })
 
       // 4. Invoke AI CLI runner (using warm stream-json pool for `agy` Frontdesk when enabled)
       const timeoutMs =
@@ -4586,22 +5410,68 @@ export class AgentWatchDaemon {
 
         // 5. In dual mode, check for studio dispatch written by Frontdesk (or safety-net milestone!)
         if (lane === 'frontdesk' && !this.stopping) {
-          const hasDispatch = await hasPendingDispatchFile(syncResult.sandboxDir)
+          let hasDispatch = await hasPendingDispatchFile(syncResult.sandboxDir)
+          let dispatchedWaveId: string | undefined
+          let dispatchedCount: number | undefined
+
           if (!hasDispatch) {
             const safetyDispatch = detectSafetyNetDispatch(newCustomerEvents, {
               project: projectAfterUsage,
               hasNonVoiceInputs: hasNonVoiceInputFiles(syncResult),
+              hasDeliverableOrWorkingArtifacts: hasDeliverableOrWorkingArtifacts(syncResult),
               workerRunningNow: this.getProjectActiveWorkerCount(project.id) > 0,
             })
             if (safetyDispatch) {
-              await writeStudioDispatchAtomic(syncResult.sandboxDir, safetyDispatch)
+              const shouldSynthesizeWave =
+                hasConfiguredAgentProfile(this.containerCache, this.agentProfileCache) ||
+                Boolean(safetyDispatch.annotationIds?.length) ||
+                hasDeliverableOrWorkingArtifacts(syncResult)
+
+              if (shouldSynthesizeWave) {
+                const waveInfo = await this.synthesizeCoordinatorWave({
+                  project: projectAfterUsage,
+                  sandboxDir: syncResult.sandboxDir,
+                  safetyDispatch,
+                })
+                dispatchedWaveId = waveInfo.waveId
+                dispatchedCount = waveInfo.specialistCount
+              } else {
+                await writeStudioDispatchAtomic(syncResult.sandboxDir, safetyDispatch)
+                dispatchedCount = 1
+              }
+              hasDispatch = true
               this.log('INFO', 'safety_net_dispatch', {
                 projectId: project.id,
                 taskType: safetyDispatch.taskType,
                 eventSeqs: safetyDispatch.triggerEventSeqs?.join(',') ?? '',
+                waveId: dispatchedWaveId,
               })
             }
+          } else {
+            const queuedFiles = await listPendingQueuedDispatchFilenames(syncResult.sandboxDir)
+            dispatchedCount = Math.max(1, queuedFiles.length)
           }
+
+          if (hasDispatch) {
+            await this.emitCoordinatorStage({
+              project: projectAfterUsage,
+              stage: 'dispatching',
+              replyToSeq: targetSeq,
+              summary: '已分派专才协同处理',
+              specialistCount: dispatchedCount,
+              waveId: dispatchedWaveId,
+              lane,
+            })
+          } else {
+            await this.emitCoordinatorStage({
+              project: projectAfterUsage,
+              stage: 'replying',
+              replyToSeq: targetSeq,
+              summary: '已生成回复',
+              lane,
+            })
+          }
+
           // Quota guard #4: post-Frontdesk check BEFORE launching worker (preserve `.ar-studio-dispatch.json` for auto-unblock!)
           if (isProjectQuotaBlocked(projectAfterUsage)) {
             this.warmFrontdeskPool.closeProject(project.id)
@@ -4613,6 +5483,14 @@ export class AgentWatchDaemon {
           } else {
             await this.maybeLaunchPendingWorker(projectAfterUsage, Date.now())
           }
+        } else {
+          await this.emitCoordinatorStage({
+            project: projectAfterUsage,
+            stage: 'replying',
+            replyToSeq: targetSeq,
+            summary: '已生成回复',
+            lane,
+          })
         }
       } else {
         const errorText = redactSecrets(
@@ -4723,9 +5601,46 @@ export class AgentWatchDaemon {
       }
 
       const activeJobIds = this.workerActiveJobs.get(project.id) ?? new Set<string>()
+      const qaLoop = isQaLoopActive(this.containerCache, this.agentProfileCache)
       const claimedList = await claimQueuedStudioDispatches(sandboxDir, {
         maxToClaim,
         activeJobIds,
+        canClaim: async (candidate, alreadyClaimed) => {
+          if (!candidate.waveId) return true
+          const safeWaveId = sanitizeSegment(candidate.waveId)
+          const waveKey = `${project.id}:${safeWaveId}`
+          const activePhaseMap = this.activeWaveJobs.get(waveKey)
+          let activeWriters = 0
+          let activeQa = 0
+          if (activePhaseMap) {
+            for (const phase of activePhaseMap.values()) {
+              if (phase === 'writers') activeWriters += 1
+              else if (phase === 'qa') activeQa += 1
+            }
+          }
+          for (const prev of alreadyClaimed) {
+            if (!prev.dispatch.waveId || sanitizeSegment(prev.dispatch.waveId) !== safeWaveId) {
+              continue
+            }
+            const prevKind = this.classifyWaveJobKind(prev.dispatch)
+            if (prevKind === 'writers') activeWriters += 1
+            else if (prevKind === 'qa') activeQa += 1
+          }
+          const pending = await this.countPendingWaveDispatches(sandboxDir, safeWaveId)
+
+          const isAssemble =
+            candidate.taskType === 'assemble' || candidate.wavePhase === 'assemble'
+          if (isAssemble) {
+            return activeWriters === 0 && activeQa === 0 && pending.writers === 0 && pending.qa === 0
+          }
+          const isQa =
+            candidate.wavePhase === 'qa' ||
+            (qaLoop && candidate.taskType !== 'revise' && this.isQaRole(candidate.specialistRole))
+          if (isQa) {
+            return activeWriters === 0 && pending.writers === 0
+          }
+          return true
+        },
       })
 
       if (claimedList.length === 0) {
@@ -4758,37 +5673,52 @@ export class AgentWatchDaemon {
     })
   }
 
-  private addActiveWaveJob(projectId: string, safeWaveId: string, dispatchId: string): void {
-    const waveKey = `${projectId}:${safeWaveId}`
-    let set = this.activeWaveJobs.get(waveKey)
-    if (!set) {
-      set = new Set()
-      this.activeWaveJobs.set(waveKey, set)
+  private classifyWaveJobKind(dispatch: StudioDispatchRequest): 'writers' | 'qa' | 'assemble' {
+    if (dispatch.taskType === 'assemble' || dispatch.wavePhase === 'assemble') {
+      return 'assemble'
     }
-    set.add(dispatchId)
+    if (
+      dispatch.wavePhase === 'qa' ||
+      (isQaLoopActive(this.containerCache, this.agentProfileCache) &&
+        dispatch.taskType !== 'revise' &&
+        this.isQaRole(dispatch.specialistRole))
+    ) {
+      return 'qa'
+    }
+    return 'writers'
+  }
+
+  private addActiveWaveJob(
+    projectId: string,
+    safeWaveId: string,
+    dispatchId: string,
+    kind: 'writers' | 'qa' | 'assemble',
+  ): void {
+    const waveKey = `${projectId}:${safeWaveId}`
+    let map = this.activeWaveJobs.get(waveKey)
+    if (!map) {
+      map = new Map()
+      this.activeWaveJobs.set(waveKey, map)
+    }
+    map.set(dispatchId, kind)
   }
 
   private removeActiveWaveJob(projectId: string, safeWaveId: string, dispatchId: string): void {
     const waveKey = `${projectId}:${safeWaveId}`
-    const set = this.activeWaveJobs.get(waveKey)
-    if (!set) return
-    set.delete(dispatchId)
-    if (set.size === 0) {
+    const map = this.activeWaveJobs.get(waveKey)
+    if (!map) return
+    map.delete(dispatchId)
+    if (map.size === 0) {
       this.activeWaveJobs.delete(waveKey)
     }
   }
 
-  private async maybeEnqueueWaveAssemblerForWave(
-    projectId: string,
+  private async readWaveManifest(
     sandboxDir: string,
-    waveId: string,
+    projectId: string,
+    safeWaveId: string,
     finishedDispatch?: StudioDispatchRequest,
-  ): Promise<void> {
-    const safeWaveId = sanitizeSegment(waveId)
-    const waveKey = `${projectId}:${safeWaveId}`
-    if ((this.activeWaveJobs.get(waveKey)?.size ?? 0) > 0) return
-    if (await hasRemainingWaveDispatches(sandboxDir, safeWaveId)) return
-
+  ): Promise<{ wavePath: string; waveDoc: StudioWaveManifest }> {
     const wavePath = resolveSafeSandboxPath(sandboxDir, STUDIO_WAVES_DIR, `${safeWaveId}.json`)
     let waveDoc: StudioWaveManifest = {
       waveId: safeWaveId,
@@ -4797,6 +5727,10 @@ export class AgentWatchDaemon {
       assembleQueued: false,
       dispatchIds: finishedDispatch?.dispatchId ? [finishedDispatch.dispatchId] : [],
       annotationIds: finishedDispatch?.annotationIds ?? [],
+      phase: 'writers',
+      challengeRound: 0,
+      maxChallengeRounds: DEFAULT_MAX_CHALLENGE_ROUNDS,
+      qaQueued: false,
     }
     try {
       const raw = await readFile(wavePath, 'utf8')
@@ -4811,11 +5745,449 @@ export class AgentWatchDaemon {
           annotationIds: Array.isArray(parsed.annotationIds)
             ? parsed.annotationIds
             : waveDoc.annotationIds,
+          phase: parsed.phase ?? 'writers',
+          challengeRound: typeof parsed.challengeRound === 'number' ? parsed.challengeRound : 0,
+          maxChallengeRounds:
+            typeof parsed.maxChallengeRounds === 'number'
+              ? parsed.maxChallengeRounds
+              : DEFAULT_MAX_CHALLENGE_ROUNDS,
+          qaDispatchIds: Array.isArray(parsed.qaDispatchIds) ? parsed.qaDispatchIds : undefined,
+          qaQueued: Boolean(parsed.qaQueued),
+          writerRoles: Array.isArray(parsed.writerRoles) ? parsed.writerRoles : undefined,
+          qaRole: typeof parsed.qaRole === 'string' ? parsed.qaRole : undefined,
         }
       }
     } catch {
       // Wave manifest optional if coordinator wrote dispatch files directly
     }
+    return { wavePath, waveDoc }
+  }
+
+  private async writeWaveManifestAtomic(
+    wavePath: string,
+    waveDoc: StudioWaveManifest,
+  ): Promise<void> {
+    await mkdir(path.dirname(wavePath), { recursive: true })
+    const tmpWave = `${wavePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+    await writeFile(tmpWave, `${JSON.stringify(waveDoc, null, 2)}\n`, 'utf8')
+    await renameWithRetry(tmpWave, wavePath)
+  }
+
+  private async handleWavePhaseTransition(
+    projectId: string,
+    sandboxDir: string,
+    waveId: string,
+    finishedDispatch: StudioDispatchRequest,
+    qaTurnStartSeq: number,
+  ): Promise<void> {
+    const safeWaveId = sanitizeSegment(waveId)
+    const waveKey = `${projectId}:${safeWaveId}`
+    const activePhaseMap = this.activeWaveJobs.get(waveKey)
+    if (activePhaseMap && activePhaseMap.size > 0) {
+      // Wait until all currently running jobs in this wave drain
+      let anyWriterOrQaActive = false
+      for (const kind of activePhaseMap.values()) {
+        if (kind === 'writers' || kind === 'qa') {
+          anyWriterOrQaActive = true
+          break
+        }
+      }
+      if (anyWriterOrQaActive) return
+    }
+
+    const pending = await this.countPendingWaveDispatches(sandboxDir, safeWaveId)
+    const { wavePath, waveDoc } = await this.readWaveManifest(
+      sandboxDir,
+      projectId,
+      safeWaveId,
+      finishedDispatch,
+    )
+    if (waveDoc.assembleQueued) return
+
+    const qaLoop = isQaLoopActive(this.containerCache, this.agentProfileCache)
+    const finishedKind = this.classifyWaveJobKind(finishedDispatch)
+    const roster = resolveTeamSpecialists(this.containerCache, this.agentProfileCache)
+    const qaProfile = findQaSpecialistProfile(roster)
+    const assemblerProfile = findAssemblerSpecialistProfile(roster)
+    const teamState = this.getOrInitProjectTeamState(projectId)
+
+    if (finishedKind === 'qa' && qaLoop) {
+      // Phase 2 QA finished: inspect queued revise dispatches, .ar-qa-verdict-<waveId>.json, OR agent_challenge events
+      const queuedRevise = await this.hasQueuedWaveReviseDispatch(sandboxDir, safeWaveId)
+      const verdictFile = await this.readAndConsumeQaVerdictFile(sandboxDir, safeWaveId)
+
+      let challengeEventFromQa: Extract<ProjectEvent['payload'], { kind: 'agent_challenge' }> | null =
+        null
+      if (typeof this.client.getEvents === 'function') {
+        try {
+          const postEvents = await fetchAllEventsAfter(this.client, projectId, qaTurnStartSeq)
+          for (let i = postEvents.length - 1; i >= 0; i -= 1) {
+            const evt = postEvents[i]!
+            if (evt.payload.kind === 'agent_challenge' && (!evt.payload.waveId || evt.payload.waveId === safeWaveId)) {
+              challengeEventFromQa = evt.payload
+              break
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
+      const isRejected =
+        Boolean(queuedRevise) ||
+        verdictFile?.outcome === 'rejected' ||
+        verdictFile?.outcome === 'rewrite_requested' ||
+        challengeEventFromQa?.outcome === 'rejected' ||
+        challengeEventFromQa?.outcome === 'rewrite_requested'
+
+      const currentRound = waveDoc.challengeRound ?? 0
+      const maxRounds = waveDoc.maxChallengeRounds ?? DEFAULT_MAX_CHALLENGE_ROUNDS
+
+      if (isRejected && currentRound < maxRounds) {
+        const nextRound = currentRound + 1
+        const defaultWriterRole =
+          waveDoc.writerRoles?.[0] ??
+          roster.find((s) => !s.canChallenge && s.id !== assemblerProfile.id)?.id ??
+          'drafter'
+        const targetRole =
+          queuedRevise?.specialistRole ??
+          verdictFile?.targetRole ??
+          challengeEventFromQa?.targetRole ??
+          defaultWriterRole
+        const targetLabel = this.getSpecialistLabel(targetRole)
+        const qaRole = finishedDispatch.specialistRole ?? qaProfile?.id ?? 'reviewer'
+        const qaLabel = this.getSpecialistLabel(qaRole)
+        const issueSummary =
+          verdictFile?.issueSummary ??
+          challengeEventFromQa?.issueSummary ??
+          queuedRevise?.summary ??
+          'QA review requested targeted revisions'
+        const rewriteInstruction =
+          verdictFile?.rewriteInstruction ??
+          challengeEventFromQa?.rewriteInstruction ??
+          queuedRevise?.summary ??
+          issueSummary
+        const targetSection = verdictFile?.targetSection ?? challengeEventFromQa?.targetSection
+        const annIds = Array.from(
+          new Set([
+            ...(verdictFile?.annotationIds ?? []),
+            ...(challengeEventFromQa?.annotationIds ?? []),
+            ...(queuedRevise?.annotationIds ?? []),
+            ...(waveDoc.annotationIds ?? []),
+          ]),
+        )
+
+        teamState.phase = 'rewriting'
+        teamState.rejectedCount += 1
+        teamState.specialists.set(targetRole, {
+          role: targetRole,
+          label: targetLabel,
+          state: 'rejected',
+          waveId: safeWaveId,
+          summary: issueSummary.slice(0, 300),
+          round: nextRound,
+          updatedAt: new Date().toISOString(),
+        })
+
+        if (!challengeEventFromQa) {
+          await this.postTeamEventGuarded(projectId, {
+            actor: {
+              name: qaLabel,
+              agentRole: qaRole,
+              agentLabel: qaLabel,
+              waveId: safeWaveId,
+              dispatchId: finishedDispatch.dispatchId,
+            },
+            payload: {
+              kind: 'agent_challenge',
+              challengerRole: qaRole,
+              challengerLabel: qaLabel,
+              targetRole,
+              targetLabel,
+              outcome: verdictFile?.outcome ?? 'rejected',
+              severity: verdictFile?.severity ?? 'major',
+              waveId: safeWaveId,
+              dispatchId: finishedDispatch.dispatchId,
+              ...(targetSection ? { targetSection } : {}),
+              ...(annIds.length > 0 ? { annotationIds: annIds } : {}),
+              issueSummary,
+              rewriteInstruction,
+              round: nextRound,
+              lane: 'worker',
+            },
+          })
+        }
+
+        await this.postTeamEventGuarded(projectId, {
+          actor: {
+            name: qaLabel,
+            agentRole: qaRole,
+            agentLabel: qaLabel,
+            waveId: safeWaveId,
+          },
+          payload: {
+            kind: 'agent_handoff',
+            fromRole: qaRole,
+            fromLabel: qaLabel,
+            toRole: targetRole,
+            toLabel: targetLabel,
+            waveId: safeWaveId,
+            reason: `QA round ${nextRound} handoff: ${rewriteInstruction.slice(0, 400)}`,
+            ...(targetSection ? { targetSection } : {}),
+            ...(annIds.length > 0 ? { annotationIds: annIds } : {}),
+            lane: 'worker',
+          },
+        })
+
+        let reviseDispatchId = queuedRevise?.dispatchId
+        if (!queuedRevise) {
+          reviseDispatchId = await writeQueuedSpecialistDispatchAtomic(sandboxDir, {
+            dispatchId: `revise_${safeWaveId}_r${nextRound}`,
+            waveId: safeWaveId,
+            taskType: 'revise',
+            specialistRole: targetRole,
+            targetScope: `working/specialists/${targetRole}`,
+            ...(annIds.length > 0 ? { annotationIds: annIds } : {}),
+            wavePhase: 'rewrite',
+            challengeRound: nextRound,
+            summary: `[QA Round ${nextRound} Rewrite] ${rewriteInstruction}`,
+            requestedAt: new Date().toISOString(),
+            source: 'coordinator',
+          })
+        }
+
+        await this.writeWaveManifestAtomic(wavePath, {
+          ...waveDoc,
+          phase: 'rewriting',
+          challengeRound: nextRound,
+          qaQueued: false,
+          dispatchIds: reviseDispatchId
+            ? Array.from(new Set([...waveDoc.dispatchIds, reviseDispatchId]))
+            : waveDoc.dispatchIds,
+        })
+
+        await this.postTeamEventGuarded(projectId, {
+          actor: {
+            name: targetLabel,
+            agentRole: targetRole,
+            agentLabel: targetLabel,
+            waveId: safeWaveId,
+            ...(reviseDispatchId ? { dispatchId: reviseDispatchId } : {}),
+          },
+          payload: {
+            kind: 'team_activity',
+            agentRole: targetRole,
+            agentLabel: targetLabel,
+            status: 'revising',
+            waveId: safeWaveId,
+            ...(reviseDispatchId ? { dispatchId: reviseDispatchId } : {}),
+            taskType: 'revise',
+            targetScope: `working/specialists/${targetRole}`,
+            ...(targetSection ? { targetSection } : {}),
+            ...(annIds.length > 0 ? { annotationIds: annIds } : {}),
+            summary: `${targetLabel} 根据质检意见启动第 ${nextRound} 轮重写`,
+            lane: 'worker',
+          },
+        })
+
+        await this.emitStructuredStudioStatus(projectId, {
+          state: 'running',
+          taskType: 'revise',
+          summary: `质检打回第 ${nextRound} 轮重写：${issueSummary.slice(0, 200)}`,
+        })
+
+        this.log('INFO', 'qa_challenge_rewrite_enqueued', {
+          projectId,
+          waveId: safeWaveId,
+          round: nextRound,
+          targetRole,
+          reviseDispatchId: reviseDispatchId ?? 'queued',
+        })
+        return
+      }
+
+      // QA reached maxChallengeRounds while still rejecting, OR QA verified -> resolve/verify and handoff to assembler
+      const qaRole = finishedDispatch.specialistRole ?? qaProfile?.id ?? 'reviewer'
+      const qaLabel = this.getSpecialistLabel(qaRole)
+      const targetWriterRole = waveDoc.writerRoles?.[0] ?? 'drafter'
+      const targetWriterLabel = this.getSpecialistLabel(targetWriterRole)
+
+      if (isRejected) {
+        // Enforce strict cap: discard any pending rewrite dispatches queued by QA on this capped round
+        await this.discardPendingWaveReviseDispatches(sandboxDir, safeWaveId)
+        await this.postTeamEventGuarded(projectId, {
+          actor: {
+            name: qaLabel,
+            agentRole: qaRole,
+            agentLabel: qaLabel,
+            waveId: safeWaveId,
+            dispatchId: finishedDispatch.dispatchId,
+          },
+          payload: {
+            kind: 'agent_challenge',
+            challengerRole: qaRole,
+            challengerLabel: qaLabel,
+            targetRole: targetWriterRole,
+            targetLabel: targetWriterLabel,
+            outcome: 'resolved',
+            severity: 'minor',
+            waveId: safeWaveId,
+            dispatchId: finishedDispatch.dispatchId,
+            issueSummary: `已达最大质检打回轮次（${maxRounds} 轮），由${assemblerProfile.label}直接合稿收口`,
+            round: Math.max(1, currentRound || 1),
+            lane: 'worker',
+          },
+        })
+      } else if (!challengeEventFromQa) {
+        await this.postTeamEventGuarded(projectId, {
+          actor: {
+            name: qaLabel,
+            agentRole: qaRole,
+            agentLabel: qaLabel,
+            waveId: safeWaveId,
+            dispatchId: finishedDispatch.dispatchId,
+          },
+          payload: {
+            kind: 'agent_challenge',
+            challengerRole: qaRole,
+            challengerLabel: qaLabel,
+            targetRole: targetWriterRole,
+            targetLabel: targetWriterLabel,
+            outcome: 'verified',
+            severity: 'minor',
+            waveId: safeWaveId,
+            dispatchId: finishedDispatch.dispatchId,
+            issueSummary: verdictFile?.issueSummary ?? 'QA verification passed',
+            round: Math.max(1, currentRound || 1),
+            lane: 'worker',
+          },
+        })
+      }
+
+      await this.postTeamEventGuarded(projectId, {
+        actor: {
+          name: qaLabel,
+          agentRole: qaRole,
+          agentLabel: qaLabel,
+          waveId: safeWaveId,
+        },
+        payload: {
+          kind: 'agent_handoff',
+          fromRole: qaRole,
+          fromLabel: qaLabel,
+          toRole: assemblerProfile.id,
+          toLabel: assemblerProfile.label,
+          waveId: safeWaveId,
+          reason: isRejected
+            ? `已达最大质检轮次（${maxRounds} 轮），移交 ${assemblerProfile.label} 终稿合稿`
+            : `质检通过，移交 ${assemblerProfile.label} 合稿发布`,
+          lane: 'worker',
+        },
+      })
+
+      await this.maybeEnqueueWaveAssemblerForWave(projectId, sandboxDir, safeWaveId, finishedDispatch)
+      return
+    }
+
+    // Phase 1 writer/rewrite finished: wait if any other writers are still pending in queue
+    if (pending.writers > 0) return
+
+    // If QA loop is active and QA hasn't run for this round yet, transition to Phase 2 (QA)
+    if (qaLoop && qaProfile && !waveDoc.qaQueued && finishedKind !== 'assemble') {
+      const nextRound = (waveDoc.challengeRound ?? 0) + 1
+      let qaDispatchId: string
+      if (pending.qa > 0) {
+        qaDispatchId = `qa_${safeWaveId}_r${nextRound}`
+      } else {
+        qaDispatchId = await writeQueuedSpecialistDispatchAtomic(sandboxDir, {
+          dispatchId: `qa_${safeWaveId}_r${nextRound}`,
+          waveId: safeWaveId,
+          taskType: 'analyze',
+          specialistRole: qaProfile.id,
+          targetScope: `working/specialists/${qaProfile.id}`,
+          ...(waveDoc.annotationIds?.length ? { annotationIds: waveDoc.annotationIds } : {}),
+          wavePhase: 'qa',
+          challengeRound: nextRound,
+          summary: `[${qaProfile.label}] Review Phase-1 specialist outputs under working/specialists/ for wave ${safeWaveId} (round ${nextRound}).`,
+          requestedAt: new Date().toISOString(),
+          source: 'coordinator',
+        })
+      }
+
+      teamState.phase = 'qa_review'
+      teamState.specialists.set(qaProfile.id, {
+        role: qaProfile.id,
+        label: qaProfile.label,
+        state: 'queued',
+        dispatchId: qaDispatchId,
+        waveId: safeWaveId,
+        taskType: 'analyze',
+        summary: `第 ${nextRound} 轮合规与质量复核排队中`,
+        round: nextRound,
+        updatedAt: new Date().toISOString(),
+      })
+
+      await this.writeWaveManifestAtomic(wavePath, {
+        ...waveDoc,
+        phase: 'qa',
+        qaQueued: true,
+        qaRole: qaProfile.id,
+        qaDispatchIds: Array.from(new Set([...(waveDoc.qaDispatchIds ?? []), qaDispatchId])),
+      })
+
+      const fromRole = finishedDispatch.specialistRole ?? waveDoc.writerRoles?.[0] ?? 'drafter'
+      const fromLabel = this.getSpecialistLabel(fromRole)
+      await this.postTeamEventGuarded(projectId, {
+        actor: {
+          name: fromLabel,
+          agentRole: fromRole,
+          agentLabel: fromLabel,
+          waveId: safeWaveId,
+        },
+        payload: {
+          kind: 'agent_handoff',
+          fromRole,
+          fromLabel,
+          toRole: qaProfile.id,
+          toLabel: qaProfile.label,
+          waveId: safeWaveId,
+          reason: `阶段一撰写完成，移交 ${qaProfile.label} 质检复核`,
+          lane: 'worker',
+        },
+      })
+
+      await this.emitStructuredStudioStatus(projectId, {
+        state: 'running',
+        taskType: 'analyze',
+        summary: `${qaProfile.label} 正在进行第 ${nextRound} 轮质检复核`,
+      })
+      return
+    }
+
+    // If QA dispatch is still pending in queue (e.g. just unlocked after writers drained), don't assemble yet
+    if (pending.qa > 0) return
+
+    // Otherwise proceed to Phase 3 (assemble)
+    await this.maybeEnqueueWaveAssemblerForWave(projectId, sandboxDir, safeWaveId, finishedDispatch)
+  }
+
+  private async maybeEnqueueWaveAssemblerForWave(
+    projectId: string,
+    sandboxDir: string,
+    waveId: string,
+    finishedDispatch?: StudioDispatchRequest,
+  ): Promise<void> {
+    const safeWaveId = sanitizeSegment(waveId)
+    const waveKey = `${projectId}:${safeWaveId}`
+    if ((this.activeWaveJobs.get(waveKey)?.size ?? 0) > 0) return
+    if (await hasRemainingWaveDispatches(sandboxDir, safeWaveId)) return
+
+    const { wavePath, waveDoc } = await this.readWaveManifest(
+      sandboxDir,
+      projectId,
+      safeWaveId,
+      finishedDispatch,
+    )
 
     if (waveDoc.assembleQueued) return
 
@@ -4835,20 +6207,37 @@ export class AgentWatchDaemon {
     this.activeWaveAnnotations.delete(waveKey)
     const updatedWave: StudioWaveManifest = {
       ...waveDoc,
+      phase: 'assembling',
       assembleQueued: true,
       annotationIds: mergedAnnotationIds,
     }
-    await mkdir(path.dirname(wavePath), { recursive: true })
-    const tmpWave = `${wavePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
-    await writeFile(tmpWave, `${JSON.stringify(updatedWave, null, 2)}\n`, 'utf8')
-    await renameWithRetry(tmpWave, wavePath)
+    await this.writeWaveManifestAtomic(wavePath, updatedWave)
+
+    const roster = resolveTeamSpecialists(this.containerCache, this.agentProfileCache)
+    const assemblerRole = hasConfiguredAgentProfile(this.containerCache, this.agentProfileCache)
+      ? findAssemblerSpecialistProfile(roster)
+      : { id: 'assembler', label: 'Delivery Lead' }
+
+    const teamState = this.getOrInitProjectTeamState(projectId)
+    teamState.phase = 'assembling'
+    teamState.specialists.set(assemblerRole.id, {
+      role: assemblerRole.id,
+      label: assemblerRole.label,
+      state: 'queued',
+      dispatchId: `assemble_${safeWaveId}`,
+      waveId: safeWaveId,
+      taskType: 'assemble',
+      summary: '合稿与版本发布准备中',
+      updatedAt: new Date().toISOString(),
+    })
 
     const assembleDispatchId = await writeQueuedSpecialistDispatchAtomic(sandboxDir, {
       dispatchId: `assemble_${safeWaveId}`,
       waveId: safeWaveId,
       taskType: 'assemble',
-      specialistRole: 'assembler',
+      specialistRole: assemblerRole.id,
       targetScope: 'deliverables',
+      wavePhase: 'assemble',
       ...(mergedAnnotationIds.length > 0 ? { annotationIds: mergedAnnotationIds } : {}),
       summary: `Wave ${safeWaveId} specialists completed. Merge outputs from working/specialists/ into deliverables/, publish via container_publish_deliverables, and resolve completed annotations via container_resolve_annotations.`,
       requestedAt: new Date().toISOString(),
@@ -4877,9 +6266,11 @@ export class AgentWatchDaemon {
       dispatch.waveId?.trim() && dispatch.taskType !== 'assemble'
         ? sanitizeSegment(dispatch.waveId.trim())
         : null
+    const waveJobKind = this.classifyWaveJobKind(dispatch)
+    const qaTurnStartSeq = project.lastEventSeq
     this.addActiveWorkerJob(project.id, dispatchId)
     if (safeWaveId) {
-      this.addActiveWaveJob(project.id, safeWaveId, dispatchId)
+      this.addActiveWaveJob(project.id, safeWaveId, dispatchId, waveJobKind)
       if (dispatch.annotationIds?.length) {
         const waveKey = `${project.id}:${safeWaveId}`
         let set = this.activeWaveAnnotations.get(waveKey)
@@ -4902,17 +6293,26 @@ export class AgentWatchDaemon {
         }
         this.workerRunPromises.delete(jobKey)
 
-        // Trigger wave assembler for this wave AND any other drained wave manifests on this project
+        // Trigger 2-phase QA barrier / wave assembler for this wave AND any other drained wave manifests
         if (!this.stopping && ok) {
           const checkedWaves = new Set<string>()
           if (safeWaveId) {
             checkedWaves.add(safeWaveId)
-            await this.maybeEnqueueWaveAssemblerForWave(project.id, sandboxDir, safeWaveId, dispatch)
+            await this.handleWavePhaseTransition(
+              project.id,
+              sandboxDir,
+              safeWaveId,
+              dispatch,
+              qaTurnStartSeq,
+            )
           }
           for (const manifestWaveId of await listWaveManifestIds(sandboxDir)) {
             if (checkedWaves.has(manifestWaveId)) continue
             checkedWaves.add(manifestWaveId)
-            await this.maybeEnqueueWaveAssemblerForWave(project.id, sandboxDir, manifestWaveId)
+            const pending = await this.countPendingWaveDispatches(sandboxDir, manifestWaveId)
+            if (pending.writers === 0 && pending.qa === 0) {
+              await this.maybeEnqueueWaveAssemblerForWave(project.id, sandboxDir, manifestWaveId)
+            }
           }
         }
 
@@ -4929,7 +6329,7 @@ export class AgentWatchDaemon {
           }
         }
 
-        // Immediately claim & launch any follow-up or assembler dispatch queued while this worker ran
+        // Immediately claim & launch any follow-up, QA, rewrite, or assembler dispatch queued while this worker ran
         // BEFORE this runPromise settles so waitForIdle() / --once never observe a race gap.
         if (!this.stopping) {
           const latestProject = this.knownProjects.get(project.id) ?? project
@@ -4968,6 +6368,15 @@ export class AgentWatchDaemon {
     const startedAt = Date.now()
     const startedAtIso = new Date(startedAt).toISOString()
     const roleKey = dispatch.specialistRole?.trim() || 'default'
+    const isSpecialistJob =
+      Boolean(dispatch.specialistRole) ||
+      Boolean(dispatch.waveId) ||
+      hasConfiguredAgentProfile(this.containerCache, this.agentProfileCache)
+    const specialistLabel = this.getSpecialistLabel(roleKey)
+    const safeWave = dispatch.waveId ? sanitizeSegment(dispatch.waveId) : undefined
+    const starterInfo = extractStarterTemplateInfo(project)
+    let targetFileId: string | undefined = starterInfo?.fileId ?? undefined
+    let targetFilename: string | undefined = starterInfo?.filename
 
     try {
       // 1. Ensure active project lease & heartbeat while background studio works
@@ -5011,6 +6420,30 @@ export class AgentWatchDaemon {
       const notesBefore = await readStudioNotes(syncResult.sandboxDir)
       const prevStatus = await readStudioStatus(syncResult.sandboxDir)
 
+      const waveJobKind = this.classifyWaveJobKind(dispatch)
+      const specialistStatus: SpecialistActivityStatus =
+        waveJobKind === 'qa'
+          ? 'reviewing'
+          : dispatch.wavePhase === 'rewrite' || (dispatch.challengeRound ?? 0) > 0
+            ? 'revising'
+            : 'working'
+      const claimedStarterInfo = extractStarterTemplateInfo(claimed.project)
+      targetFileId =
+        claimedStarterInfo?.fileId ?? syncResult.downloaded[0]?.fileId ?? syncResult.skipped[0]?.fileId
+      targetFilename =
+        claimedStarterInfo?.filename ?? syncResult.downloaded[0]?.remotePath?.split('/').pop()
+
+      // Snapshot existing deliverables before running assemble so we can emit file_updated with previousFileId
+      let preDeliverableFiles: Array<{ id: string; filename: string; path: string; version?: string; area: string }> = []
+      if (dispatch.taskType === 'assemble' && typeof this.client.getSandbox === 'function') {
+        try {
+          const sb = await this.client.getSandbox(project.id)
+          preDeliverableFiles = sb.files.filter((f) => f.area === 'deliverables')
+        } catch {
+          // non-fatal
+        }
+      }
+
       await writeStudioStatusAtomic(syncResult.sandboxDir, {
         ...prevStatus,
         state: 'running',
@@ -5021,14 +6454,105 @@ export class AgentWatchDaemon {
         updatedAt: startedAtIso,
       })
 
-      await this.client
-        .updateStudioStatus(project.id, {
-          state: 'running',
+      if (isSpecialistJob) {
+        const teamState = this.getOrInitProjectTeamState(project.id)
+        if (dispatch.waveId) {
+          teamState.waveId = sanitizeSegment(dispatch.waveId)
+        }
+        teamState.phase =
+          dispatch.taskType === 'assemble'
+            ? 'assembling'
+            : specialistStatus === 'reviewing'
+              ? 'qa_review'
+              : specialistStatus === 'revising'
+                ? 'rewriting'
+                : 'executing'
+        teamState.summary = dispatch.summary.slice(0, 400)
+        if (!teamState.startedAt) teamState.startedAt = startedAtIso
+        teamState.specialists.set(roleKey, {
+          role: roleKey,
+          label: specialistLabel,
+          state: specialistStatus,
+          dispatchId,
+          ...(dispatch.waveId ? { waveId: sanitizeSegment(dispatch.waveId) } : {}),
           taskType: dispatch.taskType,
-          summary: dispatch.summary,
-          startedAt: startedAtIso,
+          ...(starterInfo?.fileId ? { targetFileId: starterInfo.fileId } : {}),
+          ...(dispatch.annotationIds?.length ? { annotationIds: dispatch.annotationIds } : {}),
+          summary: dispatch.summary.slice(0, 300),
+          ...(dispatch.challengeRound ? { round: dispatch.challengeRound } : {}),
+          updatedAt: startedAtIso,
         })
-        .catch(() => {})
+      }
+
+      await this.emitStructuredStudioStatus(project.id, {
+        state: 'running',
+        taskType: dispatch.taskType,
+        summary: dispatch.summary,
+        startedAt: startedAtIso,
+      })
+
+      if (isSpecialistJob) {
+        const safeWave = dispatch.waveId ? sanitizeSegment(dispatch.waveId) : undefined
+        await this.postTeamEventGuarded(project.id, {
+          actor: {
+            name: specialistLabel,
+            agentRole: roleKey,
+            agentLabel: specialistLabel,
+            ...(safeWave ? { waveId: safeWave } : {}),
+            dispatchId,
+          },
+          payload: {
+            kind: 'team_activity',
+            agentRole: roleKey,
+            agentLabel: specialistLabel,
+            status: specialistStatus,
+            ...(safeWave ? { waveId: safeWave } : {}),
+            dispatchId,
+            taskType: dispatch.taskType,
+            ...(dispatch.targetScope ? { targetScope: dispatch.targetScope } : {}),
+            ...(starterInfo?.fileId ? { targetFileId: starterInfo.fileId } : {}),
+            ...(dispatch.annotationIds?.length ? { annotationIds: dispatch.annotationIds } : {}),
+            summary: `${specialistLabel}: ${dispatch.summary.slice(0, 240)}`,
+            lane: 'worker',
+          },
+        })
+
+        await this.postTeamEventGuarded(project.id, {
+          actor: {
+            name: specialistLabel,
+            agentRole: roleKey,
+            agentLabel: specialistLabel,
+            ...(safeWave ? { waveId: safeWave } : {}),
+            dispatchId,
+          },
+          payload: {
+            kind: 'canvas_activity',
+            agentRole: roleKey,
+            agentLabel: specialistLabel,
+            action: specialistStatus === 'reviewing' ? 'reviewing' : 'editing',
+            targetKind: 'file',
+            ...(targetFileId ? { targetId: targetFileId } : {}),
+            ...(targetFilename ? { filename: targetFilename } : {}),
+            ...(dispatch.annotationIds?.length ? { annotationIds: dispatch.annotationIds } : {}),
+            ...(safeWave ? { waveId: safeWave } : {}),
+            dispatchId,
+            summary: dispatch.summary.slice(0, 200),
+            lane: 'worker',
+          },
+        })
+
+        // Best-effort mark linked annotations as in_progress when specialist begins work
+        if (dispatch.annotationIds?.length && typeof this.client.updateAnnotation === 'function') {
+          for (const annId of dispatch.annotationIds) {
+            await this.client
+              .updateAnnotation(project.id, annId, {
+                status: 'in_progress',
+                specialistRole: roleKey,
+              })
+              .catch(() => {})
+          }
+        }
+      }
 
       await this.updateWatchStateAtomic(project.id, (cur) => ({
         ...cur,
@@ -5039,6 +6563,7 @@ export class AgentWatchDaemon {
       const customInstructions = await this.loadCustomInstructions()
       const promptText = buildWorkerPrompt({
         container: this.containerCache,
+        agentProfile: this.agentProfileCache,
         project: claimed.project,
         sandboxDir: syncResult.sandboxDir,
         syncResult,
@@ -5161,6 +6686,142 @@ export class AgentWatchDaemon {
         const queued = await hasPendingDispatchFile(syncResult.sandboxDir)
         const otherJobsRunning = (this.workerActiveJobs.get(project.id)?.size ?? 0) > 1
         const completionSummary = `${dispatch.taskType}: ${dispatch.summary}`.slice(0, 400)
+        const safeWave = dispatch.waveId ? sanitizeSegment(dispatch.waveId) : undefined
+
+        if (isSpecialistJob) {
+          const teamState = this.getOrInitProjectTeamState(project.id)
+          teamState.completedJobs += 1
+          teamState.specialists.set(roleKey, {
+            role: roleKey,
+            label: specialistLabel,
+            state: 'done',
+            dispatchId,
+            ...(safeWave ? { waveId: safeWave } : {}),
+            taskType: dispatch.taskType,
+            summary: completionSummary.slice(0, 300),
+            updatedAt: finishedAtIso,
+          })
+          if (dispatch.taskType === 'assemble' && !queued && !otherJobsRunning) {
+            teamState.phase = 'completed'
+          }
+
+          await this.postTeamEventGuarded(project.id, {
+            actor: {
+              name: specialistLabel,
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+            },
+            payload: {
+              kind: 'team_activity',
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              status: 'done',
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+              taskType: dispatch.taskType,
+              ...(dispatch.targetScope ? { targetScope: dispatch.targetScope } : {}),
+              summary: `${specialistLabel} 已完成：${dispatch.summary.slice(0, 220)}`,
+              progress: 100,
+              lane: 'worker',
+            },
+          })
+
+          await this.postTeamEventGuarded(project.id, {
+            actor: {
+              name: specialistLabel,
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+            },
+            payload: {
+              kind: 'canvas_activity',
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              action: 'idle',
+              targetKind: 'file',
+              ...(targetFileId ? { targetId: targetFileId } : {}),
+              ...(targetFilename ? { filename: targetFilename } : {}),
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+              summary: `${specialistLabel} 已完成`,
+              lane: 'worker',
+            },
+          })
+
+          // After assemble completes, detect new/updated deliverable files and emit file_updated + canvas_activity(diff_ready)
+          if (dispatch.taskType === 'assemble' && typeof this.client.getSandbox === 'function') {
+            try {
+              const postSb = await this.client.getSandbox(project.id)
+              const preIds = new Set(preDeliverableFiles.map((f) => f.id))
+              const newDeliverables = postSb.files.filter(
+                (f) => f.area === 'deliverables' && !preIds.has(f.id),
+              )
+              for (const nf of newDeliverables) {
+                const stem = nf.filename.replace(/\.[^.]+$/, '')
+                const prior =
+                  preDeliverableFiles.find((p) => p.filename === nf.filename) ??
+                  preDeliverableFiles.find((p) => p.filename.replace(/\.[^.]+$/, '') === stem) ??
+                  (starterInfo?.fileId
+                    ? {
+                        id: starterInfo.fileId,
+                        version: starterInfo.versionLabel,
+                      }
+                    : undefined)
+                await this.postTeamEventGuarded(project.id, {
+                  actor: {
+                    name: specialistLabel,
+                    agentRole: roleKey,
+                    agentLabel: specialistLabel,
+                    ...(safeWave ? { waveId: safeWave } : {}),
+                    dispatchId,
+                  },
+                  payload: {
+                    kind: 'file_updated',
+                    fileId: nf.id,
+                    filename: nf.filename,
+                    area: 'deliverables',
+                    ...(nf.version ? { version: nf.version } : {}),
+                    ...(prior ? { previousFileId: prior.id } : {}),
+                    ...(prior?.version ? { previousVersion: prior.version } : {}),
+                    agentRole: roleKey,
+                    agentLabel: specialistLabel,
+                    summary: `已更新交付物 ${nf.filename}`,
+                    ...(safeWave ? { waveId: safeWave } : {}),
+                    lane: 'worker',
+                  },
+                })
+                await this.postTeamEventGuarded(project.id, {
+                  actor: {
+                    name: specialistLabel,
+                    agentRole: roleKey,
+                    agentLabel: specialistLabel,
+                    ...(safeWave ? { waveId: safeWave } : {}),
+                    dispatchId,
+                  },
+                  payload: {
+                    kind: 'canvas_activity',
+                    agentRole: roleKey,
+                    agentLabel: specialistLabel,
+                    action: 'diff_ready',
+                    targetKind: 'file',
+                    targetId: nf.id,
+                    filename: nf.filename,
+                    ...(safeWave ? { waveId: safeWave } : {}),
+                    dispatchId,
+                    summary: `${nf.filename} 已生成新版对比`,
+                    lane: 'worker',
+                  },
+                })
+              }
+            } catch {
+              // non-fatal
+            }
+          }
+        }
+
         if (!otherJobsRunning) {
           await writeStudioStatusAtomic(syncResult.sandboxDir, {
             state: 'idle',
@@ -5176,14 +6837,18 @@ export class AgentWatchDaemon {
             updatedAt: finishedAtIso,
           })
 
-          await this.client
-            .updateStudioStatus(project.id, {
-              state: 'idle',
-              taskType: null,
-              summary: completionSummary,
-              startedAt: null,
-            })
-            .catch(() => {})
+          await this.emitStructuredStudioStatus(project.id, {
+            state: 'idle',
+            taskType: null,
+            summary: completionSummary,
+            startedAt: null,
+          })
+        } else {
+          await this.emitStructuredStudioStatus(project.id, {
+            state: 'running',
+            taskType: dispatch.taskType,
+            summary: dispatch.summary,
+          })
         }
 
         this.log('INFO', 'worker_finish', {
@@ -5230,6 +6895,63 @@ export class AgentWatchDaemon {
         this.recordRetryBackoff(this.workerRetryState, project.id)
 
         const otherJobsRunning = (this.workerActiveJobs.get(project.id)?.size ?? 0) > 1
+        if (isSpecialistJob) {
+          const teamState = this.getOrInitProjectTeamState(project.id)
+          const safeWave = dispatch.waveId ? sanitizeSegment(dispatch.waveId) : undefined
+          teamState.specialists.set(roleKey, {
+            role: roleKey,
+            label: specialistLabel,
+            state: 'error',
+            dispatchId,
+            ...(safeWave ? { waveId: safeWave } : {}),
+            taskType: dispatch.taskType,
+            summary: errorText.slice(0, 200),
+            updatedAt: finishedAtIso,
+          })
+          await this.postTeamEventGuarded(project.id, {
+            actor: {
+              name: specialistLabel,
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+            },
+            payload: {
+              kind: 'team_activity',
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              status: 'error',
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+              taskType: dispatch.taskType,
+              summary: errorText.slice(0, 300),
+              lane: 'worker',
+            },
+          })
+
+          await this.postTeamEventGuarded(project.id, {
+            actor: {
+              name: specialistLabel,
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+            },
+            payload: {
+              kind: 'canvas_activity',
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              action: 'idle',
+              targetKind: 'file',
+              ...(targetFileId ? { targetId: targetFileId } : {}),
+              ...(targetFilename ? { filename: targetFilename } : {}),
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+              summary: errorText.slice(0, 200),
+              lane: 'worker',
+            },
+          })
+        }
         if (!otherJobsRunning) {
           await writeStudioStatusAtomic(syncResult.sandboxDir, {
             ...(await readStudioStatus(syncResult.sandboxDir)),
@@ -5244,14 +6966,16 @@ export class AgentWatchDaemon {
             updatedAt: finishedAtIso,
           })
 
-          await this.client
-            .updateStudioStatus(project.id, {
-              state: 'idle',
-              taskType: null,
-              summary: null,
-              startedAt: null,
-            })
-            .catch(() => {})
+          await this.emitStructuredStudioStatus(project.id, {
+            state: 'idle',
+            taskType: null,
+            summary: null,
+            startedAt: null,
+          })
+        } else {
+          await this.emitStructuredStudioStatus(project.id, {
+            state: 'running',
+          })
         }
 
         this.log('ERROR', 'worker_finish', {
@@ -5281,6 +7005,62 @@ export class AgentWatchDaemon {
         await rename(inflightPath, requeuePath).catch(() => {})
       }
       this.recordRetryBackoff(this.workerRetryState, project.id)
+      const finishedErrAtIso = new Date().toISOString()
+      if (isSpecialistJob) {
+        const teamState = this.getOrInitProjectTeamState(project.id)
+        teamState.specialists.set(roleKey, {
+          role: roleKey,
+          label: specialistLabel,
+          state: 'error',
+          dispatchId,
+          ...(safeWave ? { waveId: safeWave } : {}),
+          taskType: dispatch.taskType,
+          summary: msg.slice(0, 200),
+          updatedAt: finishedErrAtIso,
+        })
+        await this.postTeamEventGuarded(project.id, {
+          actor: {
+            name: specialistLabel,
+            agentRole: roleKey,
+            agentLabel: specialistLabel,
+            ...(safeWave ? { waveId: safeWave } : {}),
+            dispatchId,
+          },
+          payload: {
+            kind: 'team_activity',
+            agentRole: roleKey,
+            agentLabel: specialistLabel,
+            status: 'error',
+            ...(safeWave ? { waveId: safeWave } : {}),
+            dispatchId,
+            taskType: dispatch.taskType,
+            summary: msg.slice(0, 300),
+            lane: 'worker',
+          },
+        })
+        await this.postTeamEventGuarded(project.id, {
+          actor: {
+            name: specialistLabel,
+            agentRole: roleKey,
+            agentLabel: specialistLabel,
+            ...(safeWave ? { waveId: safeWave } : {}),
+            dispatchId,
+          },
+          payload: {
+            kind: 'canvas_activity',
+            agentRole: roleKey,
+            agentLabel: specialistLabel,
+            action: 'idle',
+            targetKind: 'file',
+            ...(targetFileId ? { targetId: targetFileId } : {}),
+            ...(targetFilename ? { filename: targetFilename } : {}),
+            ...(safeWave ? { waveId: safeWave } : {}),
+            dispatchId,
+            summary: msg.slice(0, 200),
+            lane: 'worker',
+          },
+        })
+      }
       const otherJobsRunning = (this.workerActiveJobs.get(project.id)?.size ?? 0) > 1
       if (!otherJobsRunning) {
         await writeStudioStatusAtomic(sandboxDir, {
@@ -5292,17 +7072,19 @@ export class AgentWatchDaemon {
           lastStatus: 'error',
           lastError: msg.slice(0, 300),
           queuedDispatch: await hasPendingDispatchFile(sandboxDir),
-          updatedAt: new Date().toISOString(),
+          updatedAt: finishedErrAtIso,
         }).catch(() => {})
 
-        await this.client
-          .updateStudioStatus(project.id, {
-            state: 'idle',
-            taskType: null,
-            summary: null,
-            startedAt: null,
-          })
-          .catch(() => {})
+        await this.emitStructuredStudioStatus(project.id, {
+          state: 'idle',
+          taskType: null,
+          summary: null,
+          startedAt: null,
+        })
+      } else {
+        await this.emitStructuredStudioStatus(project.id, {
+          state: 'running',
+        })
       }
 
       this.log('ERROR', 'worker_exception', {

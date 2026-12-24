@@ -15,6 +15,13 @@ export const CARD_TYPES = [
 export const CardTypeSchema = z.enum(CARD_TYPES)
 export type CardType = z.infer<typeof CardTypeSchema>
 
+export const CardContributorSchema = z.object({
+  role: z.string().min(1).max(64),
+  label: z.string().min(1).max(120).optional(),
+  summary: z.string().max(300).optional(),
+})
+export type CardContributor = z.infer<typeof CardContributorSchema>
+
 // ---- 1. analysis_report ----------------------------------------------------------------------------------
 
 export const AnalysisMetricSchema = z.object({
@@ -61,6 +68,7 @@ export const AnalysisReportCardSchema = z.object({
   sections: z.array(AnalysisSectionSchema).min(1),
   risks: z.array(AnalysisRiskSchema).default([]),
   nextStepHint: z.string().optional(),
+  contributors: z.array(CardContributorSchema).max(16).optional(),
 })
 export type AnalysisReportCard = z.infer<typeof AnalysisReportCardSchema>
 
@@ -161,6 +169,7 @@ export const DeliverableBundleCardSchema = z.object({
   settledCredits: z.number().int().nonnegative().optional(),
   acceptLabel: z.string().min(1).default('Accept Deliverables'),
   requestChangesLabel: z.string().min(1).default('Request Changes'),
+  contributors: z.array(CardContributorSchema).max(16).optional(),
 })
 export type DeliverableBundleCard = z.infer<typeof DeliverableBundleCardSchema>
 

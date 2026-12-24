@@ -12,6 +12,8 @@ const FORBIDDEN_CUSTOMER_TERMS = [
   '应用存储资源',
   '可选执行沙箱',
   '执行沙箱',
+  '沙箱',
+  '本单文件',
 ] as const
 
 const SCANNED_EXTS = new Set(['.html', '.js', '.mjs', '.css', '.ts'])

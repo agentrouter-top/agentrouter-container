@@ -21,6 +21,7 @@ import {
   ReportProjectUsageResponseSchema,
   ResolveAnnotationsResponseSchema,
   SandboxManifestResponseSchema,
+  StudioStatusSummarySchema,
   UnlockUploadResponseSchema,
   UpdateAnnotationResponseSchema,
   UpdateStudioStatusResponseSchema,
@@ -51,6 +52,7 @@ import {
   type ResolveAnnotationsResponse,
   type SandboxArea,
   type SandboxManifestResponse,
+  type StudioStatusSummary,
   type UnlockUploadResponse,
   type UpdateAnnotationRequest,
   type UpdateAnnotationResponse,
@@ -487,6 +489,10 @@ export class AgentBridgeClient {
       afterSeq?: number
       signal?: AbortSignal
       onEvent: (event: ProjectEvent) => void | Promise<void>
+      onStudioStatus?: (payload: {
+        projectId: string
+        studioStatus: StudioStatusSummary
+      }) => void | Promise<void>
     },
   ): Promise<void> {
     const afterSeq = options.afterSeq ?? 0
@@ -522,6 +528,15 @@ export class AgentBridgeClient {
       if (currentEvent === 'project_event' || currentEvent === 'message') {
         const parsed = ProjectEventSchema.parse(JSON.parse(rawData))
         await options.onEvent(parsed)
+      } else if (currentEvent === 'studio_status' && options.onStudioStatus) {
+        const rawObj = JSON.parse(rawData) as { projectId?: string; studioStatus?: unknown }
+        if (rawObj && rawObj.studioStatus) {
+          const studioStatus = StudioStatusSummarySchema.parse(rawObj.studioStatus)
+          await options.onStudioStatus({
+            projectId: rawObj.projectId ?? projectId,
+            studioStatus,
+          })
+        }
       }
     }
 
