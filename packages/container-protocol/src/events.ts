@@ -22,6 +22,7 @@ import {
   CardTypeSchema,
   InteractiveCardSchema,
 } from './cards.ts'
+import { CliStreamTierSchema } from './catalog.ts'
 
 export {
   EventActorRoleSchema,
@@ -288,6 +289,37 @@ export const SignalReceivedEventBodySchema = z.object({
 })
 export type SignalReceivedEventBody = z.infer<typeof SignalReceivedEventBodySchema>
 
+export const SubagentTreeNodeSchema = z.object({
+  conversationId: z.string().min(1).max(160),
+  parentConversationId: z.string().min(1).max(160).nullable().default(null),
+  role: z.string().min(1).max(120),
+  typeName: z.string().min(1).max(120).optional(),
+  model: z.string().min(1).max(128).optional(),
+  depth: z.number().int().nonnegative().max(16),
+  status: z.enum(['running', 'done', 'error']).default('running'),
+  stepCount: z.number().int().nonnegative().default(0),
+  inputTokens: z.number().int().nonnegative().default(0),
+  cacheReadTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  toolNames: z.array(z.string().min(1).max(128)).max(64).optional(),
+  toolSummaries: z.array(z.string().min(1).max(300)).max(32).optional(),
+  thinkingSummary: z.string().max(500).optional(),
+})
+export type SubagentTreeNode = z.infer<typeof SubagentTreeNodeSchema>
+
+export const SubagentTreeEventBodySchema = z.object({
+  kind: z.literal('subagent_tree'),
+  rootConversationId: z.string().min(1).max(160),
+  tier: CliStreamTierSchema,
+  totalNodes: z.number().int().nonnegative(),
+  truncated: z.boolean().default(false),
+  nodes: z.array(SubagentTreeNodeSchema).max(128),
+  summary: z.string().max(1000).optional(),
+  waveId: z.string().min(1).max(128).optional(),
+  lane: EventLaneSchema.optional(),
+})
+export type SubagentTreeEventBody = z.infer<typeof SubagentTreeEventBodySchema>
+
 export const EventPayloadSchema = z.discriminatedUnion('kind', [
   TextEventBodySchema,
   MilestoneEventBodySchema,
@@ -303,6 +335,7 @@ export const EventPayloadSchema = z.discriminatedUnion('kind', [
   CanvasActivityEventBodySchema,
   FileUpdatedEventBodySchema,
   SignalReceivedEventBodySchema,
+  SubagentTreeEventBodySchema,
 ])
 export type EventPayload = z.infer<typeof EventPayloadSchema>
 
@@ -343,6 +376,7 @@ export const PostAgentEventInputSchema = z.object({
     AgentChallengeEventBodySchema,
     CanvasActivityEventBodySchema,
     FileUpdatedEventBodySchema,
+    SubagentTreeEventBodySchema,
   ]),
 })
 export type PostAgentEventInput = z.input<typeof PostAgentEventInputSchema>

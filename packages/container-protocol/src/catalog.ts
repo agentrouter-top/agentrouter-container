@@ -630,11 +630,89 @@ export const SpecialistRoleProfileSchema = z.object({
 })
 export type SpecialistRoleProfile = z.infer<typeof SpecialistRoleProfileSchema>
 
+export const CLI_STREAM_TIERS = ['L0', 'L1', 'L2', 'L3'] as const
+export const CliStreamTierSchema = z.enum(CLI_STREAM_TIERS)
+export type CliStreamTier = z.infer<typeof CliStreamTierSchema>
+
+export interface CliStreamProfile {
+  tier: CliStreamTier
+  includeSubagentTree: boolean
+  includeToolNames: boolean
+  includeToolSummaries: boolean
+  includeThinkingSummary: boolean
+  maxPayloadBytesPerTurn: number
+}
+
+export const CLI_STREAM_TIER_DEFAULTS: Record<CliStreamTier, CliStreamProfile> = {
+  L0: {
+    tier: 'L0',
+    includeSubagentTree: false,
+    includeToolNames: false,
+    includeToolSummaries: false,
+    includeThinkingSummary: false,
+    maxPayloadBytesPerTurn: 16_384,
+  },
+  L1: {
+    tier: 'L1',
+    includeSubagentTree: false,
+    includeToolNames: false,
+    includeToolSummaries: false,
+    includeThinkingSummary: false,
+    maxPayloadBytesPerTurn: 65_536,
+  },
+  L2: {
+    tier: 'L2',
+    includeSubagentTree: true,
+    includeToolNames: true,
+    includeToolSummaries: true,
+    includeThinkingSummary: false,
+    maxPayloadBytesPerTurn: 524_288,
+  },
+  L3: {
+    tier: 'L3',
+    includeSubagentTree: true,
+    includeToolNames: true,
+    includeToolSummaries: true,
+    includeThinkingSummary: true,
+    maxPayloadBytesPerTurn: 4_194_304,
+  },
+}
+
+export const CliStreamProfileInputSchema = z.object({
+  tier: CliStreamTierSchema.optional(),
+  includeSubagentTree: z.boolean().optional(),
+  includeToolNames: z.boolean().optional(),
+  includeToolSummaries: z.boolean().optional(),
+  includeThinkingSummary: z.boolean().optional(),
+  maxPayloadBytesPerTurn: z.number().int().min(1024).max(16_777_216).optional(),
+})
+export type CliStreamProfileInput = z.infer<typeof CliStreamProfileInputSchema>
+
+export function resolveCliStreamProfile(
+  input?: Partial<CliStreamProfileInput> | null,
+): CliStreamProfile {
+  const tier: CliStreamTier = input?.tier ?? 'L1'
+  const defaults = CLI_STREAM_TIER_DEFAULTS[tier]
+  return {
+    tier,
+    includeSubagentTree: input?.includeSubagentTree ?? defaults.includeSubagentTree,
+    includeToolNames: input?.includeToolNames ?? defaults.includeToolNames,
+    includeToolSummaries: input?.includeToolSummaries ?? defaults.includeToolSummaries,
+    includeThinkingSummary: input?.includeThinkingSummary ?? defaults.includeThinkingSummary,
+    maxPayloadBytesPerTurn: input?.maxPayloadBytesPerTurn ?? defaults.maxPayloadBytesPerTurn,
+  }
+}
+
+export const CliStreamProfileSchema = CliStreamProfileInputSchema.transform((val) =>
+  resolveCliStreamProfile(val),
+)
+
 export const AgentTeamProfileSchema = z.object({
   coordinatorLabel: z.string().min(1).max(120),
   teamHeadline: z.string().max(300).optional(),
   specialists: z.array(SpecialistRoleProfileSchema).min(1).max(16),
   qaLoopEnabled: z.boolean().default(false),
+  cliStreamProfile: CliStreamProfileSchema.optional(),
 })
 export type AgentTeamProfile = z.infer<typeof AgentTeamProfileSchema>
 

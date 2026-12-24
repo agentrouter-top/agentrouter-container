@@ -25,9 +25,19 @@ import {
   TeamActivityEventBodySchema,
   VaultProposalItemSchema,
   estimateContainerPricing,
+  resolveCliStreamProfile,
   validateContainerManifest,
+  type CliStreamProfile,
+  type PostAgentEventInput,
 } from '@agentrouter-top/container-protocol'
 import { BridgeHttpError, type AgentBridgeClient } from './client.ts'
+import {
+  TurnEdgeBudget,
+  filterOutboundTurnEvent,
+  resolveCliStreamProfileFromEnv,
+  sanitizeEdgeText,
+  sanitizePublishDeliverablesInput,
+} from './edge-filter.ts'
 import type { HeartbeatManager } from './heartbeat.ts'
 import { resolveSafeSandboxPath, sanitizeSegment } from './path-safety.ts'
 import {
@@ -99,6 +109,51 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
   const sandboxOpts = {
     isolationProfileId: ctx.isolationProfileId ?? (process.env.AR_WATCH_ISOLATION_PROFILE || null),
     strictIsolation: ctx.strictIsolation ?? envStrict,
+  }
+
+  let cachedProfile: CliStreamProfile | null = process.env.AR_CLI_STREAM_PROFILE_JSON?.trim()
+    ? resolveCliStreamProfileFromEnv(process.env)
+    : null
+  let profileFetchPromise: Promise<CliStreamProfile> | null = null
+  let turnBudget: TurnEdgeBudget | null = cachedProfile
+    ? new TurnEdgeBudget(cachedProfile.maxPayloadBytesPerTurn)
+    : null
+
+  const getProfileAndBudget = async (): Promise<{
+    profile: CliStreamProfile
+    budget: TurnEdgeBudget
+  }> => {
+    if (!cachedProfile) {
+      if (!profileFetchPromise) {
+        profileFetchPromise = (async () => {
+          try {
+            if (typeof ctx.client.getAgentProfile === 'function') {
+              const remote = await ctx.client.getAgentProfile()
+              const resolved = resolveCliStreamProfile(remote?.cliStreamProfile ?? null)
+              cachedProfile = resolved
+              if (!turnBudget) {
+                turnBudget = new TurnEdgeBudget(resolved.maxPayloadBytesPerTurn)
+              }
+              return resolved
+            }
+          } catch {
+            // ignore profile fetch error and fall back to default L1
+          }
+          const fallback = resolveCliStreamProfile(null)
+          cachedProfile = fallback
+          if (!turnBudget) {
+            turnBudget = new TurnEdgeBudget(fallback.maxPayloadBytesPerTurn)
+          }
+          return fallback
+        })()
+      }
+      await profileFetchPromise
+    }
+    const profile = cachedProfile!
+    if (!turnBudget) {
+      turnBudget = new TurnEdgeBudget(profile.maxPayloadBytesPerTurn)
+    }
+    return { profile, budget: turnBudget }
   }
   const defineTool = <T extends z.ZodType>(
     name: string,
@@ -430,6 +485,17 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         emitFileUpdatedEvent: z.boolean().default(true),
       }),
       async (args) => {
+        const { budget } = await getProfileAndBudget()
+        const cleanSummary =
+          args.summary !== undefined
+            ? sanitizeEdgeText(args.summary, { maxChars: 1000 }) || undefined
+            : undefined
+        if (args.summary && cleanSummary !== args.summary) {
+          const saved =
+            Buffer.byteLength(args.summary, 'utf8') -
+            Buffer.byteLength(cleanSummary ?? '', 'utf8')
+          budget.recordSaved(saved)
+        }
         return ctx.client.writeSpaceFileText(args.projectId, {
           area: args.area,
           path: args.path,
@@ -438,7 +504,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           mimeType: args.mimeType,
           version: args.version,
           expectedSha256: args.expectedSha256,
-          summary: args.summary,
+          summary: cleanSummary,
           agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
           agentLabel: args.agentLabel,
           waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
@@ -465,13 +531,24 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         emitFileUpdatedEvent: z.boolean().default(true),
       }),
       async (args) => {
+        const { budget } = await getProfileAndBudget()
+        const cleanSummary =
+          args.summary !== undefined
+            ? sanitizeEdgeText(args.summary, { maxChars: 1000 }) || undefined
+            : undefined
+        if (args.summary && cleanSummary !== args.summary) {
+          const saved =
+            Buffer.byteLength(args.summary, 'utf8') -
+            Buffer.byteLength(cleanSummary ?? '', 'utf8')
+          budget.recordSaved(saved)
+        }
         return ctx.client.patchSpaceFileText(args.projectId, args.fileId, {
           edits: args.edits,
           expectedSha256: args.expectedSha256,
           createWorkingCopy: args.createWorkingCopy,
           targetPath: args.targetPath,
           version: args.version,
-          summary: args.summary,
+          summary: cleanSummary,
           agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
           agentLabel: args.agentLabel,
           waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
@@ -630,6 +707,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
       async (args) => {
         const rawLane = process.env.AR_WATCH_LANE?.trim()
         const lane = rawLane === 'frontdesk' || rawLane === 'worker' ? rawLane : undefined
+        const { profile, budget } = await getProfileAndBudget()
 
         if (args.kind === 'milestone') {
           if (!args.stageId || !args.label || !args.status) {
@@ -637,7 +715,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
               'Milestone messages require stageId, label, and status.',
             )
           }
-          return ctx.client.postEvent(args.projectId, {
+          const eventInput: PostAgentEventInput = {
             idempotencyKey: args.idempotencyKey,
             payload: {
               kind: 'milestone',
@@ -648,13 +726,24 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
               summary: args.summary,
               ...(lane ? { lane } : {}),
             },
-          })
+          }
+          const filtered = filterOutboundTurnEvent(eventInput, profile, budget)
+          if (!filtered) {
+            return {
+              filtered: true,
+              reason: 'edge_filter',
+              tier: profile.tier,
+              kind: 'milestone',
+              bytesSaved: budget.bytesSaved,
+            }
+          }
+          return ctx.client.postEvent(args.projectId, filtered)
         }
 
         if (!args.body) {
           throw new Error('Text messages require a non-empty body.')
         }
-        return ctx.client.postEvent(args.projectId, {
+        const eventInput: PostAgentEventInput = {
           idempotencyKey: args.idempotencyKey,
           payload: {
             kind: 'text',
@@ -663,7 +752,9 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             attachments: [],
             ...(lane ? { lane } : {}),
           },
-        })
+        }
+        const filtered = filterOutboundTurnEvent(eventInput, profile, budget)
+        return ctx.client.postEvent(args.projectId, filtered ?? eventInput)
       },
     ),
 
@@ -677,14 +768,17 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         idempotencyKey: z.string().min(1).max(128).optional(),
       }),
       async (args) => {
-        return ctx.client.postEvent(args.projectId, {
+        const { profile, budget } = await getProfileAndBudget()
+        const eventInput: PostAgentEventInput = {
           idempotencyKey: args.idempotencyKey,
           payload: {
             kind: 'card',
             cardId: args.cardId,
             card: args.card,
           },
-        })
+        }
+        const filtered = filterOutboundTurnEvent(eventInput, profile, budget)
+        return ctx.client.postEvent(args.projectId, filtered ?? eventInput)
       },
     ),
 
@@ -756,19 +850,24 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           })
         }
 
-        return ctx.client.publishDeliverables(args.projectId, {
-          version: args.version,
-          title: args.title,
-          summary: args.summary,
-          files: uploadedRefs,
-          matrix: args.matrix,
-          revisionNumber: args.revisionNumber,
-          includedRevisionsRemaining: args.includedRevisionsRemaining,
-          nextRevisionFeeCredits: args.nextRevisionFeeCredits,
-          settleHoldId: args.settleHoldId,
-          contributors: args.contributors,
-          idempotencyKey: args.idempotencyKey,
-        })
+        const { budget } = await getProfileAndBudget()
+        const sanitizedDeliverables = sanitizePublishDeliverablesInput(
+          {
+            version: args.version,
+            title: args.title,
+            summary: args.summary,
+            files: uploadedRefs,
+            matrix: args.matrix,
+            revisionNumber: args.revisionNumber,
+            includedRevisionsRemaining: args.includedRevisionsRemaining,
+            nextRevisionFeeCredits: args.nextRevisionFeeCredits,
+            settleHoldId: args.settleHoldId,
+            contributors: args.contributors,
+            idempotencyKey: args.idempotencyKey,
+          },
+          budget,
+        )
+        return ctx.client.publishDeliverables(args.projectId, sanitizedDeliverables)
       },
     ),
 
@@ -1022,11 +1121,23 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             ? { ...p, lane: envLane }
             : p
 
-        return ctx.client.postEvent(args.projectId, {
+        const { profile, budget } = await getProfileAndBudget()
+        const eventInput: PostAgentEventInput = {
           idempotencyKey: args.idempotencyKey,
           ...(actor ? { actor } : {}),
           payload,
-        })
+        }
+        const filtered = filterOutboundTurnEvent(eventInput, profile, budget)
+        if (!filtered) {
+          return {
+            filtered: true,
+            reason: 'edge_filter',
+            tier: profile.tier,
+            kind: p.kind,
+            bytesSaved: budget.bytesSaved,
+          }
+        }
+        return ctx.client.postEvent(args.projectId, filtered)
       },
     ),
   ]

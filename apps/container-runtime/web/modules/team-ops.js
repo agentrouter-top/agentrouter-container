@@ -4,7 +4,7 @@
 //   - L2 Bounded Expandable Teamwork Trace (`#live-ops-feed`)
 // 100% domain-agnostic: reads specialist definitions exclusively from `definition?.agentProfile?.specialists`.
 
-import { formatTime, isPaygContainer, state } from './state.js'
+import { formatCompactTokens, formatTime, isPaygContainer, state } from './state.js'
 
 export const COORDINATOR_STAGES = [
   { id: 'received', label: '正在接收需求' },
@@ -37,6 +37,56 @@ export const CHALLENGE_OUTCOME_LABELS = {
   rewrite_requested: '要求修订',
   verified: '复核通过',
   resolved: '问题已闭环',
+}
+
+const SUBAGENT_NODE_STATUS_LABELS = {
+  running: '进行中',
+  done: '已完成',
+  error: '异常',
+}
+
+// Unicode-escaped internal jargon patterns so customer UI bundles never carry literal restricted terms.
+const RESTRICTED_JARGON_RE =
+  /\u53ef\u9009\u6267\u884c\u6c99\u7bb1|\u6267\u884c\u6c99\u7bb1|\u6c99\u7bb1|\u672c\u5355\u6587\u4ef6|\u5e94\u7528\u9879\u76ee|\u4e2d\u63a7\u53f0|\u5e94\u7528\u5b58\u50a8\u8d44\u6e90/g
+
+export function escapeHtml(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function sanitizeSubagentEdgeText(raw, options = {}) {
+  if (raw === null || raw === undefined) return ''
+  let text = String(raw)
+  if (!text.trim()) return ''
+  text = text.replace(/<think>[\s\S]*?<\/think>/gi, '')
+  text = text.replace(/<thought>[\s\S]*?<\/thought>/gi, '')
+  text = text.replace(/[A-Za-z]:[/\\][^\s)\]>，。；！？"']+/g, '')
+  text = text.replace(
+    /(?:^|(?<=[\s(（"'“《]))\/(?:Users|home|tmp|var|etc|app|root|brain)\/[^\s)\]>，。；！？"']+/gi,
+    '',
+  )
+  text = text.replace(RESTRICTED_JARGON_RE, '')
+  return sanitizeCustomerText(text, options)
+}
+
+function sanitizeSubagentToolChip(raw) {
+  if (raw === null || raw === undefined) return ''
+  let text = String(raw).trim()
+  if (!text) return ''
+  text = text.replace(/`/g, '')
+  text = text.replace(/<[^>]*>/g, '')
+  text = text.replace(/file:\/\/\/[^\s]+/gi, '')
+  text = text.replace(/[A-Za-z]:[/\\][^\s]+/g, '')
+  text = text.replace(/\/(?:Users|home|tmp|var|etc|app|root|brain)\/[^\s]+/gi, '')
+  text = text.replace(/\bcontainer_[a-z_]+\b/gi, '')
+  text = text.replace(RESTRICTED_JARGON_RE, '')
+  text = text.replace(/\s+/g, ' ').trim()
+  if (!text || text.length > 64) return ''
+  return text
 }
 
 const DELIVERABLE_ENUM_LABELS = {
@@ -309,8 +359,15 @@ export function deriveTeamState({
     })
   }
 
+  const cliStreamProfile = definition?.agentProfile?.cliStreamProfile || null
+  const cliStreamTier = cliStreamProfile?.tier ?? 'L1'
+  const allowSubagentTree =
+    (cliStreamTier === 'L2' || cliStreamTier === 'L3') &&
+    cliStreamProfile?.includeSubagentTree !== false
+
   const opsFeed = []
   const canvasActivityByAgent = new Map()
+  let subagentTree = null
   let latestCustomerTurnSeq = 0
   let latestCustomerTurnAt = null
   let latestSubstantiveAgentSeq = 0
@@ -499,6 +556,48 @@ export function deriveTeamState({
         agentLabel: p.agentLabel || spec?.label || '',
         summary: sanitizeCustomerText(p.summary || ''),
       })
+    } else if (p.kind === 'subagent_tree' && allowSubagentTree) {
+      const rawNodes = Array.isArray(p.nodes) ? p.nodes : []
+      subagentTree = {
+        id: evt.id || `seq_${evt.seq}`,
+        seq: evt.seq,
+        createdAt: evt.createdAt || null,
+        rootConversationId: String(p.rootConversationId || ''),
+        tier: p.tier || cliStreamTier,
+        totalNodes: Number.isFinite(Number(p.totalNodes))
+          ? Math.max(0, Number(p.totalNodes))
+          : rawNodes.length,
+        truncated: Boolean(p.truncated),
+        summary: sanitizeSubagentEdgeText(p.summary || '', { definition }),
+        nodes: rawNodes.map((node) => {
+          const cleanRole =
+            sanitizeSubagentEdgeText(node?.role || '', { definition }) || '协作节点'
+          const cleanModel = node?.model
+            ? sanitizeSubagentEdgeText(node.model, { definition })
+            : ''
+          const status =
+            node?.status === 'done' || node?.status === 'error' ? node.status : 'running'
+          const rawTools = Array.isArray(node?.toolNames) ? node.toolNames : []
+          return {
+            conversationId: String(node?.conversationId || ''),
+            parentConversationId: node?.parentConversationId
+              ? String(node.parentConversationId)
+              : null,
+            role: cleanRole,
+            typeName: node?.typeName
+              ? sanitizeSubagentEdgeText(node.typeName, { definition })
+              : '',
+            model: cleanModel,
+            depth: Math.max(0, Math.min(Number(node?.depth || 0) || 0, 16)),
+            status,
+            stepCount: Math.max(0, Number(node?.stepCount || 0) || 0),
+            inputTokens: Math.max(0, Number(node?.inputTokens || 0) || 0),
+            cacheReadTokens: Math.max(0, Number(node?.cacheReadTokens || 0) || 0),
+            outputTokens: Math.max(0, Number(node?.outputTokens || 0) || 0),
+            toolNames: rawTools.map((t) => sanitizeSubagentToolChip(t)).filter(Boolean).slice(0, 12),
+          }
+        }),
+      }
     }
   }
 
@@ -623,7 +722,10 @@ export function deriveTeamState({
       : null
 
   const isRunning = studioStatus?.state === 'running' || activeSpecialists.length > 0
-  const hasHistory = opsFeed.length > 0 || specialists.some((s) => s.state === 'done')
+  const hasHistory =
+    opsFeed.length > 0 ||
+    specialists.some((s) => s.state === 'done') ||
+    Boolean(subagentTree && subagentTree.nodes.length > 0)
   const teamworkPhase = isRunning ? 'active' : hasHistory ? 'completed' : 'idle'
 
   return {
@@ -632,6 +734,7 @@ export function deriveTeamState({
     activeSpecialists,
     coordinatorReceipt,
     opsFeed,
+    subagentTree,
     canvasActivities: Array.from(canvasActivityByAgent.values()),
     teamworkPhase,
   }
@@ -773,6 +876,7 @@ export function renderLiveTeamBar(
     specialists = [],
     studioStatus = null,
     opsFeed = [],
+    subagentTree = null,
     sseStatus = 'idle',
     opsCount = 0,
     opsExpanded = false,
@@ -790,7 +894,10 @@ export function renderLiveTeamBar(
   const doneSpecialists = (specialists || []).filter((s) => s.state === 'done')
   const isActive = studioStatus?.state === 'running' || activeSpecialists.length > 0
   const effectiveOpsCount = Number(opsCount || opsFeed?.length || 0)
-  const hasHistory = effectiveOpsCount > 0 || doneSpecialists.length > 0
+  const hasSubagentTree = Boolean(
+    subagentTree && Array.isArray(subagentTree.nodes) && subagentTree.nodes.length > 0,
+  )
+  const hasHistory = effectiveOpsCount > 0 || doneSpecialists.length > 0 || hasSubagentTree
   const showSseBadge = sseStatus === 'reconnecting'
 
   // Idle with no teamwork history -> completely hidden (0px height, zero idle grid!)
@@ -841,7 +948,8 @@ export function renderLiveTeamBar(
     summaryNode.className = 'l2-summary-text'
     const durationText = formatCompletedDuration(opsFeed, studioStatus, specialists)
     summaryNode.textContent = durationText ? `已完成协同处理 · ${durationText}` : '已完成协同处理'
-    main.append(icon, summaryNode)
+    main.appendChild(icon)
+    main.appendChild(summaryNode)
   } else {
     barEl.classList.add('is-reconnecting')
     barEl.dataset.l2State = 'reconnecting'
@@ -859,18 +967,19 @@ export function renderLiveTeamBar(
     rightControls.appendChild(ssePill)
   }
 
-  if (effectiveOpsCount > 0 && typeof onToggleOps === 'function') {
+  const toggleBadgeCount = effectiveOpsCount > 0 ? effectiveOpsCount : hasSubagentTree ? subagentTree.nodes.length : 0
+  if (toggleBadgeCount > 0 && typeof onToggleOps === 'function') {
     const opsBtn = document.createElement('button')
     opsBtn.type = 'button'
     opsBtn.id = 'btn-toggle-live-ops'
     opsBtn.className = `live-ops-toggle-btn${opsExpanded ? ' is-expanded' : ''}`
     opsBtn.setAttribute('aria-expanded', String(Boolean(opsExpanded)))
     if (opsExpanded) {
-      opsBtn.textContent = `收起轨迹 (${effectiveOpsCount}) ▾`
+      opsBtn.textContent = `收起轨迹 (${toggleBadgeCount}) ▾`
     } else if (isActive) {
-      opsBtn.textContent = `协同轨迹 (${effectiveOpsCount}) ▸`
+      opsBtn.textContent = `协同轨迹 (${toggleBadgeCount}) ▸`
     } else {
-      opsBtn.textContent = `查看轨迹 (${effectiveOpsCount}) ▸`
+      opsBtn.textContent = `查看轨迹 (${toggleBadgeCount}) ▸`
     }
     opsBtn.addEventListener('click', () => onToggleOps())
     rightControls.appendChild(opsBtn)
@@ -884,10 +993,107 @@ export function renderLiveTeamBar(
   return { shouldHide: false }
 }
 
+function renderSubagentTreeSection(subagentTree) {
+  if (!subagentTree || !Array.isArray(subagentTree.nodes) || subagentTree.nodes.length === 0) {
+    return null
+  }
+  const section = document.createElement('div')
+  section.className = 'team-subagent-tree'
+
+  const head = document.createElement('div')
+  head.className = 'team-subagent-tree-head'
+
+  const title = document.createElement('span')
+  title.className = 'team-subagent-tree-title'
+  title.textContent = '子协作链路'
+
+  const meta = document.createElement('span')
+  meta.className = 'team-subagent-tree-meta mono'
+  const totalCount = Number(subagentTree.totalNodes || subagentTree.nodes.length)
+  meta.textContent = subagentTree.truncated ? `${totalCount} 节点 · 已精简` : `${totalCount} 节点`
+
+  head.append(title, meta)
+  section.appendChild(head)
+
+  if (subagentTree.summary) {
+    const summaryEl = document.createElement('div')
+    summaryEl.className = 'team-subagent-tree-summary'
+    summaryEl.textContent = subagentTree.summary
+    section.appendChild(summaryEl)
+  }
+
+  const list = document.createElement('div')
+  list.className = 'team-subagent-tree-list'
+
+  for (const node of subagentTree.nodes) {
+    const clampedDepth = Math.max(0, Math.min(Number(node?.depth || 0) || 0, 4))
+    const row = document.createElement('div')
+    row.className = `team-subagent-tree-node status-${node.status || 'running'}`
+    row.dataset.depth = String(clampedDepth)
+    if (clampedDepth > 0) {
+      row.style.marginLeft = `${clampedDepth * 14}px`
+    }
+
+    const rowHead = document.createElement('div')
+    rowHead.className = 'team-subagent-tree-node-head'
+
+    const roleEl = document.createElement('span')
+    roleEl.className = 'team-subagent-role'
+    roleEl.textContent = node.role || '协作节点'
+    rowHead.appendChild(roleEl)
+
+    const statusEl = document.createElement('span')
+    statusEl.className = `team-subagent-status status-${node.status || 'running'}`
+    statusEl.textContent = SUBAGENT_NODE_STATUS_LABELS[node.status] || '进行中'
+    rowHead.appendChild(statusEl)
+
+    if (node.model) {
+      const modelEl = document.createElement('span')
+      modelEl.className = 'team-subagent-model mono'
+      modelEl.textContent = node.model
+      rowHead.appendChild(modelEl)
+    }
+
+    const totalTokens =
+      Number(node.inputTokens || 0) +
+      Number(node.cacheReadTokens || 0) +
+      Number(node.outputTokens || 0)
+    if (totalTokens > 0 || Number(node.stepCount || 0) > 0) {
+      const tokEl = document.createElement('span')
+      tokEl.className = 'team-subagent-tokens mono'
+      tokEl.textContent =
+        totalTokens > 0
+          ? `${formatCompactTokens(totalTokens)} tokens`
+          : `${Number(node.stepCount || 0)} 步`
+      rowHead.appendChild(tokEl)
+    }
+
+    row.appendChild(rowHead)
+
+    if (Array.isArray(node.toolNames) && node.toolNames.length > 0) {
+      const toolsEl = document.createElement('div')
+      toolsEl.className = 'team-subagent-tools'
+      for (const toolName of node.toolNames) {
+        const chip = document.createElement('span')
+        chip.className = 'team-subagent-tool-chip mono'
+        chip.textContent = toolName
+        toolsEl.appendChild(chip)
+      }
+      row.appendChild(toolsEl)
+    }
+
+    list.appendChild(row)
+  }
+
+  section.appendChild(list)
+  return section
+}
+
 export function renderLiveOpsFeed(
   feedEl,
   {
     opsFeed = [],
+    subagentTree = null,
     expanded = false,
     onToggleExpand,
     onJumpToFile,
@@ -896,9 +1102,14 @@ export function renderLiveOpsFeed(
   if (!feedEl) return
   feedEl.textContent = ''
 
+  const hasOps = Array.isArray(opsFeed) && opsFeed.length > 0
+  const hasTree = Boolean(
+    subagentTree && Array.isArray(subagentTree.nodes) && subagentTree.nodes.length > 0,
+  )
+
   // Single Source of Truth: L2 summary lives in `#live-team-bar`;
   // `#live-ops-feed` only renders the bounded trace list when explicitly expanded.
-  if (!Array.isArray(opsFeed) || opsFeed.length === 0 || !expanded) {
+  if ((!hasOps && !hasTree) || !expanded) {
     feedEl.classList.add('hidden')
     feedEl.classList.remove('is-expanded')
     return
@@ -911,7 +1122,8 @@ export function renderLiveOpsFeed(
   drawerHead.className = 'live-ops-drawer-head'
   const heading = document.createElement('span')
   heading.className = 'live-ops-drawer-title'
-  heading.textContent = `协同轨迹 (${opsFeed.length})`
+  const headerCount = hasOps ? opsFeed.length : subagentTree.nodes.length
+  heading.textContent = `协同轨迹 (${headerCount})`
   drawerHead.appendChild(heading)
 
   if (typeof onToggleExpand === 'function') {
@@ -923,6 +1135,17 @@ export function renderLiveOpsFeed(
     drawerHead.appendChild(closeBtn)
   }
   feedEl.appendChild(drawerHead)
+
+  if (hasTree) {
+    const treeEl = renderSubagentTreeSection(subagentTree)
+    if (treeEl) {
+      feedEl.appendChild(treeEl)
+    }
+  }
+
+  if (!hasOps) {
+    return
+  }
 
   const list = document.createElement('div')
   list.className = 'live-ops-list'

@@ -238,7 +238,7 @@ describe('agent-bridge watch unit helpers', () => {
       'auto',
       '--dangerously-skip-permissions',
       '--output-format',
-      'json',
+      'stream-json',
       '--model',
       'Gemini Neon (High)',
       '--effort',
@@ -259,7 +259,7 @@ describe('agent-bridge watch unit helpers', () => {
       '--mode',
       'auto',
       '--output-format',
-      'json',
+      'stream-json',
       '--add-dir',
       '/tmp/ar-work/prj_abc',
     ])
@@ -3036,13 +3036,26 @@ describe('agent-bridge usage metering, transcript extraction, dirty retry & quot
             )
             return { exitCode: 0, conversationId: legacyConvId, durationMs: 10 }
           }
-          // Error turn still reports usage!
+          // Error turn still reports usage from transcript.jsonl!
+          await appendFile(
+            legacyTranscriptPath,
+            `${JSON.stringify({
+              step_index: 7,
+              source: 'MODEL',
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              model: 'gemini-4-helium-low',
+              input_tokens: 1_000,
+              cache_read_tokens: 0,
+              output_tokens: 500,
+            })}\n`,
+            'utf8',
+          )
           return {
             exitCode: 1,
             conversationId: legacyConvId,
             durationMs: 10,
             errorMessage: 'simulated runner failure after burning tokens',
-            usage: { inputTokens: 1_000, outputTokens: 500 },
           }
         }
 
@@ -4549,5 +4562,679 @@ describe('agent-bridge signal_received intake wakeup & formatting (Milestone D)'
 
     await daemon.stop()
     await startPromise
+  })
+})
+
+describe('agent-bridge Campaign C: stream-json agy runner + recursive subagent tree billing + L1/L2 edge filtering + traffic stats', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    delete process.env.AGY_APP_DATA_DIR
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  it('spawns agy with --output-format stream-json, prefers recursive transcript subagent tree over root-only result.usage, enforces L1 vs L2 edge filtering, and logs traffic/edge metrics', async () => {
+    const tmpAppDir = await mkdtemp(path.join(os.tmpdir(), 'ar-campc-agy-app-'))
+    cleanups.push(() => rm(tmpAppDir, { recursive: true, force: true }))
+    const prevAppDir = process.env.AGY_APP_DATA_DIR
+    process.env.AGY_APP_DATA_DIR = tmpAppDir
+    cleanups.push(async () => {
+      if (prevAppDir === undefined) delete process.env.AGY_APP_DATA_DIR
+      else process.env.AGY_APP_DATA_DIR = prevAppDir
+    })
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-campc-watch-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+
+    // Create a mock `agy` CLI executable that writes a 2-level transcript.jsonl tree
+    // AND emits multi-line stream-json (init + step_update + result with root-only usage!)
+    const mockAgyScript = path.join(tmpRoot, 'mock-agy-tree.mjs')
+    await writeFile(
+      mockAgyScript,
+      `
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+const args = process.argv.slice(2);
+const outFmtIdx = args.indexOf('--output-format');
+const outFmt = outFmtIdx >= 0 ? args[outFmtIdx + 1] : '';
+if (outFmt !== 'stream-json') {
+  process.stderr.write('Expected --output-format stream-json, got ' + outFmt + '\\n');
+  process.exit(2);
+}
+
+const rootConvId = 'conv_root_stream_' + process.env.AR_PROJECT_ID;
+const childConvId = 'conv_child_stream_' + process.env.AR_PROJECT_ID;
+const appDir = ${JSON.stringify(tmpAppDir)};
+
+const writeTr = (cid, rows) => {
+  const p = path.join(appDir, 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
+  mkdirSync(path.dirname(p), { recursive: true });
+  writeFileSync(p, rows.map((r) => JSON.stringify(r)).join('\\n') + '\\n', 'utf8');
+};
+
+writeTr(rootConvId, [
+  {
+    step_index: 0,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    model: 'Gemini Neon (High)',
+    input_tokens: 1000,
+    cache_read_tokens: 0,
+    output_tokens: 200,
+    thinking: '<think>C:\\\\Users\\\\dev\\\\internal</think> Coordinating 沙箱 check',
+    tool_calls: [
+      {
+        id: 'tc_sub_1',
+        name: 'invoke_subagent',
+        args: { Role: '"Channel Investigator"', TypeName: '"self"', Model: '"Gemini Neon (High)"' },
+      },
+    ],
+  },
+  {
+    step_index: 1,
+    type: 'GENERIC',
+    tool_call_id: 'tc_sub_1',
+    status: 'DONE',
+    text: 'Created the following subagent:\\n' + JSON.stringify({ conversationId: childConvId }) + '\\nDispatched.',
+  },
+]);
+
+writeTr(childConvId, [
+  {
+    step_index: 0,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    model: 'Gemini Helium (Low)',
+    input_tokens: 4000,
+    cache_read_tokens: 5000,
+    output_tokens: 600,
+    tool_calls: [{ name: 'container_space_read', args: { Path: '/Users/dev/metrics.json' } }],
+  },
+]);
+
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: rootConvId }) + '\\n');
+process.stdout.write(JSON.stringify({
+  event: 'step_update',
+  step_update: { conversation_id: rootConvId, step_index: 1, state: 'ACTIVE', text_delta: 'Analyzing...' },
+}) + '\\n');
+process.stdout.write(JSON.stringify({
+  event: 'result',
+  result: {
+    conversation_id: rootConvId,
+    status: 'SUCCESS',
+    response: 'Done',
+    num_turns: 1,
+    // Root-only usage (smaller than full tree!) — watch MUST prefer transcript tree over this!
+    usage: { input_tokens: 1000, cache_read_tokens: 0, output_tokens: 200 },
+  },
+}) + '\\n');
+`,
+      'utf8',
+    )
+
+    let mockAgyBin: string
+    if (process.platform === 'win32') {
+      mockAgyBin = path.join(tmpRoot, 'mock-agy-tree.cmd')
+      await writeFile(
+        mockAgyBin,
+        `@echo off\r\n"${process.execPath}" "${mockAgyScript}" %*\r\n`,
+        'utf8',
+      )
+    } else {
+      mockAgyBin = path.join(tmpRoot, 'mock-agy-tree.sh')
+      await writeFile(
+        mockAgyBin,
+        `#!/bin/sh\nexec "${process.execPath}" "${mockAgyScript}" "$@"\n`,
+        { encoding: 'utf8', mode: 0o755 },
+      )
+    }
+
+    // Run 1: SUPPLY_OPS_RECIPE_V1 (default L2 -> emits sanitized subagent_tree + full tree billing!)
+    const secretL2 = 'ar_brg_campc_l2_secret'
+    const serverL2 = new InMemoryContainerServer({
+      bridgeToken: secretL2,
+      container: {
+        ...SUPPLY_OPS_RECIPE_V1,
+        pricingPolicy: {
+          ...SUPPLY_OPS_RECIPE_V1.pricingPolicy!,
+          usageQuota: {
+            enabled: true,
+            includedTokensPerProject: 200_000,
+            warnAtPercent: 80,
+            overageMode: 'warn_only',
+            cacheReadWeightBps: 1000,
+            outputWeightBps: 10_000,
+            overageUnitTokens: 10_000,
+            overageCreditsPerUnit: 0,
+            waiveFlatRevisionFeeInOverage: true,
+          },
+        },
+      },
+    })
+    const urlL2 = await serverL2.start()
+    cleanups.push(() => serverL2.stop())
+
+    const createL2 = await fetch(`${urlL2}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'ops_l2', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'L2 Tree Billing Project' }),
+    })
+    const { project: projL2 } = (await createL2.json()) as { project: { id: string } }
+
+    const workDirL2 = path.join(tmpRoot, 'work-l2')
+    const clientL2 = new AgentBridgeClient({
+      baseUrl: urlL2,
+      token: secretL2,
+      agentId: 'campc-l2-agent',
+    })
+
+    const capturedHeartbeats: Array<Record<string, unknown>> = []
+    const hbServer = createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => {
+        body += c
+      })
+      req.on('end', () => {
+        if (body) capturedHeartbeats.push(JSON.parse(body))
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end('{"ok":true}')
+      })
+    })
+    await new Promise<void>((resolve) => hbServer.listen(0, '127.0.0.1', () => resolve()))
+    const hbPort = (hbServer.address() as AddressInfo).port
+    cleanups.push(async () => {
+      hbServer.closeAllConnections?.()
+      await new Promise<void>((resolve) => hbServer.close(() => resolve()))
+    })
+
+    const daemonL2 = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: urlL2,
+        token: secretL2,
+        agentId: 'campc-l2-agent',
+        workDir: workDirL2,
+        runner: 'agy',
+        agyBin: mockAgyBin,
+        mode: 'single',
+        once: true,
+        emitCoordinatorReceipts: true,
+        storeApiUrl: `http://127.0.0.1:${hbPort}`,
+        storeProjectId: 'pj_test',
+        storeTelemetryToken: 'art_hb_secret',
+      }),
+      client: clientL2,
+      logToStdout: false,
+    })
+    cleanups.push(() => daemonL2.stop())
+
+    await daemonL2.start()
+    await daemonL2.flushLogs()
+
+    // Full tree usage billed: root (1000+200=1200) + child (4000 + 5000*0.1 + 600 = 5100) = 6300!
+    // (NOT 1200 from root-only result.usage!)
+    const usageL2Res = await fetch(`${urlL2}/api/container/v1/projects/${projL2.id}/usage`, {
+      headers: { 'X-Subject': 'ops_l2' },
+    })
+    const usageL2 = (await usageL2Res.json()) as {
+      usageSummary: { billableTokens: number; subagentRunsCount: number }
+    }
+    expect(usageL2.usageSummary.billableTokens).toBe(6300)
+    expect(usageL2.usageSummary.subagentRunsCount).toBe(1)
+
+    // L2 emitted sanitized subagent_tree event
+    const eventsL2 = (await clientL2.getEvents(projL2.id)).events
+    const treeEvtL2 = eventsL2.find((e) => e.payload.kind === 'subagent_tree')
+    expect(treeEvtL2).toBeDefined()
+    if (treeEvtL2 && treeEvtL2.payload.kind === 'subagent_tree') {
+      expect(treeEvtL2.payload.tier).toBe('L2')
+      expect(treeEvtL2.payload.totalNodes).toBe(2)
+      expect(treeEvtL2.payload.nodes[1]!.role).toBe('Channel Investigator')
+      expect(treeEvtL2.payload.nodes[1]!.toolNames).toEqual(['container_space_read'])
+      // L2 strips thinkingSummary and OS/internal paths
+      expect(treeEvtL2.payload.nodes[0]!.thinkingSummary).toBeUndefined()
+      expect(JSON.stringify(treeEvtL2.payload)).not.toMatch(/C:\\Users|\/Users\/|沙箱/)
+    }
+
+    // Verify watch.log & StoreExecutorHeartbeatSnapshot.meta telemetry
+    const watchLogL2 = await readFile(path.join(workDirL2, 'watch.log'), 'utf8')
+    expect(watchLogL2).toContain('cliStreamTier=L2')
+    expect(watchLogL2).toContain('subagentRunsCount=1')
+    expect(watchLogL2).toContain('trafficBytesIn=')
+    expect(watchLogL2).toContain('trafficBytesOut=')
+    expect(capturedHeartbeats.length).toBeGreaterThan(0)
+    const hbMeta = capturedHeartbeats[capturedHeartbeats.length - 1]!.meta as Record<string, unknown>
+    expect(hbMeta.cliStreamTier).toBe('L2')
+    expect(hbMeta.subagentRunsCount).toBe(1)
+    expect(Number(hbMeta.trafficBytesIn)).toBeGreaterThan(0)
+    expect(Number(hbMeta.trafficBytesOut)).toBeGreaterThan(0)
+    expect(Buffer.byteLength(JSON.stringify(hbMeta), 'utf8')).toBeLessThanOrEqual(4096)
+
+    // Run 2: BID_DELIVERY_RECIPE_V1 (default L1 -> suppresses subagent_tree while STILL billing full tree!)
+    const secretL1 = 'ar_brg_campc_l1_secret'
+    const serverL1 = new InMemoryContainerServer({
+      bridgeToken: secretL1,
+      container: {
+        ...BID_DELIVERY_RECIPE_V1,
+        pricingPolicy: {
+          ...BID_DELIVERY_RECIPE_V1.pricingPolicy!,
+          usageQuota: {
+            enabled: true,
+            includedTokensPerProject: 200_000,
+            warnAtPercent: 80,
+            overageMode: 'warn_only',
+            cacheReadWeightBps: 1000,
+            outputWeightBps: 10_000,
+            overageUnitTokens: 10_000,
+            overageCreditsPerUnit: 0,
+            waiveFlatRevisionFeeInOverage: true,
+          },
+        },
+      },
+    })
+    const urlL1 = await serverL1.start()
+    cleanups.push(() => serverL1.stop())
+
+    const createL1 = await fetch(`${urlL1}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'cust_l1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'L1 Quiet Tree Billing Project' }),
+    })
+    const { project: projL1 } = (await createL1.json()) as { project: { id: string } }
+
+    const workDirL1 = path.join(tmpRoot, 'work-l1')
+    const clientL1 = new AgentBridgeClient({
+      baseUrl: urlL1,
+      token: secretL1,
+      agentId: 'campc-l1-agent',
+    })
+    const daemonL1 = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: urlL1,
+        token: secretL1,
+        agentId: 'campc-l1-agent',
+        workDir: workDirL1,
+        runner: 'agy',
+        agyBin: mockAgyBin,
+        mode: 'single',
+        once: true,
+        emitCoordinatorReceipts: true,
+      }),
+      client: clientL1,
+      logToStdout: false,
+    })
+    cleanups.push(() => daemonL1.stop())
+
+    await daemonL1.start()
+    await daemonL1.flushLogs()
+
+    // Full tree STILL billed on L1!
+    const usageL1Res = await fetch(`${urlL1}/api/container/v1/projects/${projL1.id}/usage`, {
+      headers: { 'X-Subject': 'cust_l1' },
+    })
+    const usageL1 = (await usageL1Res.json()) as {
+      usageSummary: { billableTokens: number; subagentRunsCount: number }
+    }
+    expect(usageL1.usageSummary.billableTokens).toBe(6300)
+    expect(usageL1.usageSummary.subagentRunsCount).toBe(1)
+
+    // L1 MUST NOT emit subagent_tree event!
+    const eventsL1 = (await clientL1.getEvents(projL1.id)).events
+    expect(eventsL1.some((e) => e.payload.kind === 'subagent_tree')).toBe(false)
+  })
+
+  it('does NOT fall back to result.usage when root transcript.jsonl exists (foundRootFile=true) and RUNNING step is clamped', async () => {
+    const tmpAppDir = await mkdtemp(path.join(os.tmpdir(), 'ar-campc-running-noleak-'))
+    cleanups.push(() => rm(tmpAppDir, { recursive: true, force: true }))
+    const prevAppDir = process.env.AGY_APP_DATA_DIR
+    process.env.AGY_APP_DATA_DIR = tmpAppDir
+    cleanups.push(async () => {
+      if (prevAppDir === undefined) delete process.env.AGY_APP_DATA_DIR
+      else process.env.AGY_APP_DATA_DIR = prevAppDir
+    })
+
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-campc-running-work-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    const secret = 'ar_brg_running_noleak'
+    const server = new InMemoryContainerServer({
+      bridgeToken: secret,
+      container: {
+        ...BID_DELIVERY_RECIPE_V1,
+        pricingPolicy: {
+          ...BID_DELIVERY_RECIPE_V1.pricingPolicy!,
+          usageQuota: {
+            enabled: true,
+            includedTokensPerProject: 100_000,
+            warnAtPercent: 80,
+            overageMode: 'warn_only',
+            cacheReadWeightBps: 1000,
+            outputWeightBps: 10_000,
+            overageUnitTokens: 10_000,
+            overageCreditsPerUnit: 0,
+            waiveFlatRevisionFeeInOverage: true,
+          },
+        },
+      },
+    })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_running', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Clamped RUNNING Precedence Test' }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    const convId = 'conv_running_precedence'
+    const tPath = getAgyTranscriptPath(convId, { AGY_APP_DATA_DIR: tmpAppDir })
+    await mkdir(path.dirname(tPath), { recursive: true })
+
+    let reportUsageCalls = 0
+    const client = new AgentBridgeClient({ baseUrl, token: secret, agentId: 'running-guard-agent' })
+    const origReport = client.reportUsage.bind(client)
+    client.reportUsage = async (pid, input) => {
+      reportUsageCalls += 1
+      return origReport(pid, input)
+    }
+
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secret,
+        workDir,
+        runner: 'agy',
+        mode: 'single',
+      }),
+      client,
+      logToStdout: false,
+      runnerExecutor: async () => {
+        // Root transcript exists on disk with step 0 RUNNING (partial tokens) -> clamped to 0 billed steps!
+        // Runner also returns root result.usage -> MUST NOT fall back to result.usage!
+        await writeFile(
+          tPath,
+          `${JSON.stringify({
+            step_index: 0,
+            type: 'PLANNER_RESPONSE',
+            status: 'RUNNING',
+            input_tokens: 4500,
+            output_tokens: 300,
+          })}\n`,
+          'utf8',
+        )
+        return {
+          exitCode: 0,
+          conversationId: convId,
+          durationMs: 10,
+          usage: { inputTokens: 4500, outputTokens: 300 },
+        }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    await daemon.pollOnce({ waitForRuns: true })
+
+    expect(reportUsageCalls).toBe(0)
+    const usageRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/usage`, {
+      headers: { 'X-Subject': 'sub_running' },
+    })
+    const usage = (await usageRes.json()) as { usageSummary: { billableTokens: number } }
+    expect(usage.usageSummary.billableTokens).toBe(0)
+  })
+
+  it('decodes split multi-byte UTF-8 CJK/emoji sequences across child stdout Buffer chunks without U+FFFD in both spawnCliRunner and AgyWarmFrontdeskPool', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'ar-utf8-split-'))
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }))
+
+    // Script writes a single JSON line with CJK + 4-byte emoji split mid-codepoint across stdout chunks!
+    const splitScript = path.join(tmpRoot, 'split-utf8-runner.mjs')
+    await writeFile(
+      splitScript,
+      `
+const payload = JSON.stringify({
+  event: 'result',
+  result: {
+    conversation_id: 'conv_utf8_split',
+    status: 'SUCCESS',
+    response: '中文校验🚀完成',
+    num_turns: 1,
+  },
+}) + '\\n';
+const buf = Buffer.from(payload, 'utf8');
+const idx = buf.indexOf(Buffer.from('🚀', 'utf8'));
+// Split right in the middle of the 4-byte emoji (2 bytes + 2 bytes) and inside 中文 too
+const cjkIdx = buf.indexOf(Buffer.from('中', 'utf8'));
+process.stdout.write(buf.subarray(0, cjkIdx + 1));
+setTimeout(() => {
+  process.stdout.write(buf.subarray(cjkIdx + 1, idx + 2));
+  setTimeout(() => {
+    process.stdout.write(buf.subarray(idx + 2));
+  }, 10);
+}, 10);
+`,
+      'utf8',
+    )
+
+    const server = new InMemoryContainerServer({ bridgeToken: 'ar_brg_utf8_split' })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_utf8', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'UTF8 Split Project' }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    const workDir = path.join(tmpRoot, 'work')
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: 'ar_brg_utf8_split',
+        workDir,
+        runner: 'custom',
+        customCmd: `"${process.execPath}" "${splitScript}"`,
+        mode: 'single',
+        once: true,
+      }),
+      logToStdout: false,
+    })
+    cleanups.push(() => daemon.stop())
+
+    await daemon.start()
+    await daemon.flushLogs()
+    const state = await readWatchState(workDir, project.id)
+    expect(state?.conversationId).toBe('conv_utf8_split')
+
+    // Also verify AgyWarmFrontdeskPool handles split multi-byte UTF-8 Buffer chunks without \ufffd
+    const warmScript = path.join(tmpRoot, 'warm-utf8-split.mjs')
+    await writeFile(
+      warmScript,
+      `
+import readline from 'node:readline';
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'conv_warm_utf8' }) + '\\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const out = Buffer.from(JSON.stringify({
+    event: 'result',
+    result: { conversation_id: 'conv_warm_utf8', status: 'SUCCESS', response: '协作🚀成功', num_turns: 1 },
+  }) + '\\n', 'utf8');
+  const pos = out.indexOf(Buffer.from('🚀', 'utf8'));
+  process.stdout.write(out.subarray(0, pos + 2));
+  setTimeout(() => process.stdout.write(out.subarray(pos + 2)), 10);
+});
+`,
+      'utf8',
+    )
+
+    let warmBin: string
+    if (process.platform === 'win32') {
+      warmBin = path.join(tmpRoot, 'warm-utf8.cmd')
+      await writeFile(warmBin, `@echo off\r\n"${process.execPath}" "${warmScript}" %*\r\n`, 'utf8')
+    } else {
+      warmBin = path.join(tmpRoot, 'warm-utf8.sh')
+      await writeFile(warmBin, `#!/bin/sh\nexec "${process.execPath}" "${warmScript}" "$@"\n`, {
+        encoding: 'utf8',
+        mode: 0o755,
+      })
+    }
+
+    const sbDir = path.join(tmpRoot, 'sb-warm')
+    await mkdir(sbDir, { recursive: true })
+    const pool = new AgyWarmFrontdeskPool({
+      config: makeBaseWatchConfig({ runner: 'agy', agyBin: warmBin, workDir: tmpRoot }),
+    })
+    cleanups.push(() => pool.closeAllAndWait())
+
+    const res = await pool.runTurn({
+      project: {
+        id: 'prj_warm_utf8',
+        containerId: 'generic-workspace-v1',
+        subject: 'sub_utf8',
+        title: 'Warm UTF8',
+        status: 'claimed',
+        workflowMode: 'direct',
+        paymentStatus: 'unpaid',
+        uploadUnlocked: true,
+        studioStatus: null,
+        usageSummary: null,
+        currentStageId: null,
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: 'watch-agent-01',
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      sandboxDir: sbDir,
+      promptFile: path.join(sbDir, '.ar-frontdesk-prompt.md'),
+      promptText: 'Hello',
+      conversationId: null,
+      reason: 'customer_events',
+      lane: 'frontdesk',
+      newCustomerEvents: [],
+      lastEventSeq: 1,
+      signal: new AbortController().signal,
+    })
+    expect(res.exitCode).toBe(0)
+    expect(res.responseText).toBe('协作🚀成功')
+    expect(res.responseText).not.toContain('\ufffd')
+  })
+
+  it('isolates concurrent Frontdesk and Worker TurnEdgeBudgets on the same projectId', async () => {
+    const server = new InMemoryContainerServer({
+      bridgeToken: 'ar_brg_lane_budget',
+      container: {
+        ...BID_DELIVERY_RECIPE_V1,
+        agentProfile: {
+          ...BID_DELIVERY_RECIPE_V1.agentProfile!,
+          cliStreamProfile: {
+            tier: 'L1',
+            includeSubagentTree: false,
+            includeToolNames: false,
+            includeToolSummaries: false,
+            includeThinkingSummary: false,
+            maxPayloadBytesPerTurn: 4096,
+          },
+        },
+      },
+    })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_iso_budget', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Lane Budget Isolation' }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-lane-budget-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    let releaseWorker!: () => void
+    const workerGate = new Promise<void>((r) => {
+      releaseWorker = r
+    })
+    let workerStartedResolve!: () => void
+    const workerStarted = new Promise<void>((r) => {
+      workerStartedResolve = r
+    })
+
+    const postedStatusPayloads: Array<Record<string, unknown>> = []
+    const client = new AgentBridgeClient({
+      baseUrl,
+      token: 'ar_brg_lane_budget',
+      agentId: 'lane-budget-agent',
+    })
+    const origUpdateStatus = client.updateStudioStatus.bind(client)
+    client.updateStudioStatus = async (pid, input) => {
+      postedStatusPayloads.push(input as unknown as Record<string, unknown>)
+      return origUpdateStatus(pid, input)
+    }
+
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: 'ar_brg_lane_budget',
+        workDir,
+        mode: 'dual',
+        emitCoordinatorReceipts: true,
+      }),
+      client,
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        if (req.lane === 'frontdesk' && req.reason === 'new_project') {
+          await writeFile(
+            path.join(req.sandboxDir, STUDIO_DISPATCH_FILENAME),
+            JSON.stringify({
+              taskType: 'draft',
+              summary: 'Task brief for concurrent worker lane',
+              requestedAt: new Date().toISOString(),
+            }),
+            'utf8',
+          )
+          return { exitCode: 0, conversationId: 'conv_fd_iso', durationMs: 5 }
+        }
+        if (req.lane === 'worker') {
+          workerStartedResolve()
+          await workerGate
+          return { exitCode: 0, conversationId: 'conv_wk_iso', durationMs: 10 }
+        }
+        // Second frontdesk turn while worker is active
+        return { exitCode: 0, conversationId: 'conv_fd_iso', durationMs: 5 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    await daemon.pollOnce({ waitForRuns: 'frontdesk' })
+    await workerStarted
+
+    // While Worker holds its own budget on the same projectId, Frontdesk runs a second turn
+    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_iso_budget', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: 'Concurrent customer ping' }),
+    })
+    await daemon.pollOnce({ waitForRuns: 'frontdesk' })
+
+    releaseWorker()
+    await daemon.waitForIdle()
+
+    // Both Frontdesk and Worker completed cleanly and emitted studio status updates under isolated per-lane budgets
+    expect(postedStatusPayloads.some((p) => p.state === 'running')).toBe(true)
+    expect(postedStatusPayloads.some((p) => p.state === 'idle')).toBe(true)
+    expect(postedStatusPayloads.length).toBeGreaterThanOrEqual(4)
+    const finalStatus = await readStudioStatus(getProjectSandboxDir(workDir, project.id))
+    expect(finalStatus.state).toBe('idle')
+    expect(finalStatus.lastStatus).toBe('ok')
   })
 })

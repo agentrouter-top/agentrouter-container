@@ -175,6 +175,7 @@ export async function startContainerRuntime(
         businessSyncReporter.stop()
         telemetryWorker.stop()
         await server.stop()
+        await store.flushTrafficWrites()
         await pool.end()
       },
     }

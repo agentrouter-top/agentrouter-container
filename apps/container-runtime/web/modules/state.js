@@ -290,6 +290,7 @@ export const NON_CHAT_EVENT_KINDS = new Set([
   'agent_challenge',
   'canvas_activity',
   'file_updated',
+  'subagent_tree',
 ])
 
 export function isNonChatEventKind(kind) {

@@ -204,21 +204,78 @@ const SYNC_STATE_ROW_ID = 'store_business_sync'
 export async function buildBusinessSyncSnapshot(
   pool: Pool,
   config: RuntimeConfig,
-  options: { syncMode?: 'incremental' | 'snapshot_backfill'; nextSeq?: number } = {},
+  options: {
+    syncMode?: 'incremental' | 'snapshot_backfill'
+    nextSeq?: number
+    includeTrafficFields?: boolean
+  } = {},
 ): Promise<BusinessSyncPayload> {
+  const includeTrafficFields = options.includeTrafficFields === true
   const nowIso = new Date().toISOString()
   const creditsPerYuan = config.container.pricingPolicy?.creditsPerYuan ?? 100
   const effectiveFenPerCredit = creditsPerYuan > 0 ? Number((100 / creditsPerYuan).toFixed(4)) : 1
   const currency = (config.container.pricingPolicy?.currency ?? 'CNY').toUpperCase().slice(0, 3)
   const billingEnabled = config.container.primitives.some((p) => p.id === 'billing_credits' && p.enabled)
 
-  // Read sync state + pending outbox count
-  const [stateRes, outboxRes] = await Promise.all([
-    pool.query(`SELECT source_seq, source_epoch FROM business_sync_state WHERE id = $1`, [
+  // Query sync state & core business tables on a single PoolClient (safe for PG_POOL_MAX=1 / PGlite)
+  const client = await pool.connect()
+  let stateRes
+  let outboxRes
+  let billingAccountsRes
+  let creditAccountsRes
+  let customerAccountsRes
+  let projectsRes
+  let usageReportsRes
+  let ledgerRes
+  let subsRes
+  let membersRes
+  let memberUsageRes
+  let topupsRes
+  let trafficDailyRes: { rows: Array<Record<string, unknown>> }
+  try {
+    stateRes = await client.query(`SELECT source_seq, source_epoch FROM business_sync_state WHERE id = $1`, [
       SYNC_STATE_ROW_ID,
-    ]),
-    pool.query(`SELECT COUNT(*)::int AS cnt FROM telemetry_outbox WHERE sent_at IS NULL`),
-  ])
+    ])
+    outboxRes = await client.query(`SELECT COUNT(*)::int AS cnt FROM telemetry_outbox WHERE sent_at IS NULL`)
+    billingAccountsRes = await client.query(`SELECT * FROM billing_accounts ORDER BY created_at ASC`)
+    creditAccountsRes = await client.query(`SELECT * FROM credit_accounts`)
+    customerAccountsRes = await client.query(
+      `SELECT subject, username, display_name, created_at FROM customer_accounts`,
+    )
+    projectsRes = await client.query(
+      `SELECT id, subject, billing_account_id, status, quota_status,
+              usage_input_tokens, usage_cache_read_tokens, usage_output_tokens,
+              usage_billable_tokens, usage_turn_count, purged_at, created_at, updated_at
+       FROM projects`,
+    )
+    usageReportsRes = await client.query(
+      `SELECT id, project_id, subject, billing_account_id, model,
+              input_tokens, cache_read_tokens, output_tokens, billable_tokens,
+              monthly_pass_tokens_delta, turn_count, created_at
+       FROM project_usage_reports
+       ORDER BY created_at ASC`,
+    )
+    ledgerRes = await client.query(
+      `SELECT id, subject, type, amount_credits, project_id, hold_id,
+              idempotency_key, reason, metadata, created_at
+       FROM credit_ledger
+       ORDER BY created_at ASC`,
+    )
+    subsRes = await client.query(`SELECT * FROM billing_subscriptions ORDER BY created_at ASC`)
+    membersRes = await client.query(`SELECT * FROM billing_account_members ORDER BY created_at ASC`)
+    memberUsageRes = await client.query(`SELECT * FROM billing_member_period_usage`)
+    topupsRes = await client.query(`SELECT * FROM topup_orders WHERE status = 'paid' ORDER BY created_at ASC`)
+    trafficDailyRes = includeTrafficFields
+      ? await client.query(
+          `SELECT project_id, day_utc, subject, billing_account_id,
+                  traffic_bytes_in, traffic_bytes_out, subagent_runs_count
+           FROM project_traffic_daily`,
+        )
+      : { rows: [] }
+  } finally {
+    client.release()
+  }
+
   const prevSeq = toNonNegInt(stateRes.rows[0]?.source_seq ?? 0)
   const sourceSeq = options.nextSeq ?? prevSeq + 1
   const sourceEpoch =
@@ -302,47 +359,6 @@ export async function buildBusinessSyncSnapshot(
     pricingPolicySnapshot,
     sourceUpdatedAt: nowIso,
   }
-
-  // Query core business tables in parallel
-  const [
-    billingAccountsRes,
-    creditAccountsRes,
-    customerAccountsRes,
-    projectsRes,
-    usageReportsRes,
-    ledgerRes,
-    subsRes,
-    membersRes,
-    memberUsageRes,
-    topupsRes,
-  ] = await Promise.all([
-    pool.query(`SELECT * FROM billing_accounts ORDER BY created_at ASC`),
-    pool.query(`SELECT * FROM credit_accounts`),
-    pool.query(`SELECT subject, username, display_name, created_at FROM customer_accounts`),
-    pool.query(
-      `SELECT id, subject, billing_account_id, status, quota_status,
-              usage_input_tokens, usage_cache_read_tokens, usage_output_tokens,
-              usage_billable_tokens, usage_turn_count, purged_at, created_at, updated_at
-       FROM projects`,
-    ),
-    pool.query(
-      `SELECT id, project_id, subject, billing_account_id, model,
-              input_tokens, cache_read_tokens, output_tokens, billable_tokens,
-              monthly_pass_tokens_delta, turn_count, created_at
-       FROM project_usage_reports
-       ORDER BY created_at ASC`,
-    ),
-    pool.query(
-      `SELECT id, subject, type, amount_credits, project_id, hold_id,
-              idempotency_key, reason, metadata, created_at
-       FROM credit_ledger
-       ORDER BY created_at ASC`,
-    ),
-    pool.query(`SELECT * FROM billing_subscriptions ORDER BY created_at ASC`),
-    pool.query(`SELECT * FROM billing_account_members ORDER BY created_at ASC`),
-    pool.query(`SELECT * FROM billing_member_period_usage`),
-    pool.query(`SELECT * FROM topup_orders WHERE status = 'paid' ORDER BY created_at ASC`),
-  ])
 
   const customerAccountBySubject = new Map<
     string,
@@ -560,6 +576,9 @@ export async function buildBusinessSyncSnapshot(
       billableTokens: number
       passTokens: number
       turnCount: number
+      trafficBytesIn?: number
+      trafficBytesOut?: number
+      subagentRunsCount?: number
       modelTokens: Record<
         string,
         { inputTokens: number; cacheReadTokens: number; outputTokens: number; billableTokens: number }
@@ -586,6 +605,9 @@ export async function buildBusinessSyncSnapshot(
         billableTokens: 0,
         passTokens: 0,
         turnCount: 0,
+        ...(includeTrafficFields
+          ? { trafficBytesIn: 0, trafficBytesOut: 0, subagentRunsCount: 0 }
+          : {}),
         modelTokens: {},
       }
       dailyMap.set(key, entry)
@@ -685,6 +707,42 @@ export async function buildBusinessSyncSnapshot(
     daily.modelTokens[modelName] = mt
 
     updateCustomerTimestamps(customerMap.get(cRef), createdIso)
+  }
+
+  // Merge project_traffic_daily ONLY when includeTrafficFields === true
+  const customerTrafficTotals = new Map<
+    string,
+    { trafficBytesIn: number; trafficBytesOut: number; subagentRunsCount: number }
+  >()
+  if (includeTrafficFields) {
+    for (const tr of trafficDailyRes.rows) {
+      const projId = String(tr.project_id)
+      const subj = String(tr.subject)
+      const baId = tr.billing_account_id ? String(tr.billing_account_id) : null
+      const cRef =
+        (baId && customerMap.has(baId) ? baId : null) ??
+        projectToCustomerRef.get(projId) ??
+        ensureCustomerForSubject(subj)
+      const bytesIn = toNonNegInt(tr.traffic_bytes_in)
+      const bytesOut = toNonNegInt(tr.traffic_bytes_out)
+      const subRuns = toNonNegInt(tr.subagent_runs_count)
+
+      const custTotals = customerTrafficTotals.get(cRef) ?? {
+        trafficBytesIn: 0,
+        trafficBytesOut: 0,
+        subagentRunsCount: 0,
+      }
+      custTotals.trafficBytesIn += bytesIn
+      custTotals.trafficBytesOut += bytesOut
+      custTotals.subagentRunsCount += subRuns
+      customerTrafficTotals.set(cRef, custTotals)
+
+      const dayUtc = String(tr.day_utc)
+      const daily = getDaily(cRef, dayUtc)
+      daily.trafficBytesIn = (daily.trafficBytesIn ?? 0) + bytesIn
+      daily.trafficBytesOut = (daily.trafficBytesOut ?? 0) + bytesOut
+      daily.subagentRunsCount = (daily.subagentRunsCount ?? 0) + subRuns
+    }
   }
 
   // Build org members + update memberCount / blockedMemberCount
@@ -969,6 +1027,13 @@ export async function buildBusinessSyncSnapshot(
       paidCreditsBalance: 0,
       grantCreditsBalance: 0,
     }
+    const trafficTotals = includeTrafficFields
+      ? (customerTrafficTotals.get(cust.customerRef) ?? {
+          trafficBytesIn: 0,
+          trafficBytesOut: 0,
+          subagentRunsCount: 0,
+        })
+      : null
     customers.push({
       customerRef: cust.customerRef,
       accountType: cust.accountType,
@@ -994,6 +1059,13 @@ export async function buildBusinessSyncSnapshot(
       totalCacheReadTokens: cust.totalCacheReadTokens,
       totalOutputTokens: cust.totalOutputTokens,
       totalTurnCount: cust.totalTurnCount,
+      ...(trafficTotals
+        ? {
+            totalTrafficBytesIn: trafficTotals.trafficBytesIn,
+            totalTrafficBytesOut: trafficTotals.trafficBytesOut,
+            totalSubagentRunsCount: trafficTotals.subagentRunsCount,
+          }
+        : {}),
       firstSeenAt: cust.firstSeenAt,
       ...(cust.lastActiveAt ? { lastActiveAt: cust.lastActiveAt } : {}),
       sourceUpdatedAt: cust.sourceUpdatedAt,
@@ -1120,6 +1192,8 @@ export class StoreBusinessSyncReporter {
   private debounceTimer: ReturnType<typeof setTimeout> | null = null
   private inFlight = false
   private stopped = false
+  private trafficFieldsSupported: boolean | null = null
+  private trafficRetryAfterMs = 0
 
   constructor(
     pool: Pool,
@@ -1130,6 +1204,18 @@ export class StoreBusinessSyncReporter {
     this.config = config
     this.fetchImpl = options.fetchImpl ?? fetch
     this.timeoutMs = options.timeoutMs ?? 15_000
+  }
+
+  private shouldAttemptTrafficFields(): boolean {
+    if (this.trafficFieldsSupported === true) return true
+    if (this.trafficFieldsSupported === false) {
+      if (Date.now() >= this.trafficRetryAfterMs) {
+        this.trafficFieldsSupported = null
+        return true
+      }
+      return false
+    }
+    return true
   }
 
   isConfigured(): boolean {
@@ -1206,29 +1292,50 @@ export class StoreBusinessSyncReporter {
     this.inFlight = true
 
     try {
-      const snapshot = await buildBusinessSyncSnapshot(this.pool, this.config, {
-        syncMode: options.syncMode ?? 'incremental',
+      const syncMode = options.syncMode ?? 'incremental'
+      let includeTrafficFields = this.shouldAttemptTrafficFields()
+      let snapshot = await buildBusinessSyncSnapshot(this.pool, this.config, {
+        syncMode,
+        includeTrafficFields,
       })
-      const batches = buildChunkedBusinessSyncBatches(snapshot)
+      let batches = buildChunkedBusinessSyncBatches(snapshot)
       const endpoint = `${this.config.storeTelemetryUrl}/api/agentrouter/v1/projects/${encodeURIComponent(this.config.storeProjectId!)}/business-sync`
 
       let lastStatus = 200
       let lastResponse: unknown = null
       let batchesSent = 0
+      let requestIdSuffix = ''
 
-      for (const batch of batches) {
+      for (let idx = 0; idx < batches.length; ) {
+        const batch = batches[idx]!
         const res = await this.fetchImpl(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${this.config.storeTelemetryToken}`,
-            'AgentRouter-Request-Id': `bsync_${snapshot.sourceSeq}_${batchesSent}`,
+            'AgentRouter-Request-Id': `bsync_${snapshot.sourceSeq}_${idx}${requestIdSuffix}`,
           },
           body: JSON.stringify(batch),
           signal: AbortSignal.timeout(this.timeoutMs),
         })
         lastStatus = res.status
         if (!res.ok) {
+          if (includeTrafficFields && (res.status === 400 || res.status === 422)) {
+            this.trafficFieldsSupported = false
+            this.trafficRetryAfterMs = Date.now() + 3_600_000
+            includeTrafficFields = false
+            snapshot = await buildBusinessSyncSnapshot(this.pool, this.config, {
+              syncMode,
+              nextSeq: snapshot.sourceSeq,
+              includeTrafficFields: false,
+            })
+            batches = buildChunkedBusinessSyncBatches(snapshot)
+            requestIdSuffix = '_compat'
+            batchesSent = 0
+            idx = 0
+            continue
+          }
+
           let snippet = ''
           try {
             snippet = (await res.text()).trim()
@@ -1239,7 +1346,13 @@ export class StoreBusinessSyncReporter {
             `Store business-sync returned HTTP ${res.status}${snippet ? `: ${snippet}` : ''}`,
             this.config.storeTelemetryToken,
           )
-          await this.recordSyncState(snapshot.sourceSeq - 1, snapshot.sourceEpoch, snapshot.checksum, res.status, errMsg)
+          await this.recordSyncState(
+            snapshot.sourceSeq - 1,
+            snapshot.sourceEpoch,
+            snapshot.checksum,
+            res.status,
+            errMsg,
+          )
           return {
             ok: false,
             configured: true,
@@ -1262,6 +1375,15 @@ export class StoreBusinessSyncReporter {
           lastResponse = null
         }
         batchesSent += 1
+        idx += 1
+      }
+
+      if (
+        includeTrafficFields &&
+        lastStatus === 200 &&
+        (snapshot.customers.length > 0 || snapshot.dailyActivity.length > 0)
+      ) {
+        this.trafficFieldsSupported = true
       }
 
       await this.recordSyncState(

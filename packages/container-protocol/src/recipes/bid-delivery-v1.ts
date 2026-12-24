@@ -58,6 +58,7 @@ export const BID_DELIVERY_RECIPE_V1: ContainerDefinition = ContainerDefinitionSc
     coordinatorLabel: '交付统筹',
     teamHeadline: '专属多专才协同工作室 · 审标拆解、合规质检、技术主笔、交付统筹',
     qaLoopEnabled: true,
+    cliStreamProfile: { tier: 'L1' },
     specialists: [
       {
         id: 'bid_analyst',

@@ -706,7 +706,7 @@ function setViewMode(mode) {
       studioStatus: null,
     })
     renderLiveTeamBar(el('live-team-bar'), { specialists: [] })
-    renderLiveOpsFeed(el('live-ops-feed'), { opsFeed: [] })
+    renderLiveOpsFeed(el('live-ops-feed'), { opsFeed: [], subagentTree: null })
   }
   renderComposerRetryBar()
   renderComposerStagedBar()
@@ -1920,7 +1920,7 @@ function renderWorkroomChrome() {
 function renderTeamOpsSurfaces() {
   if (!state.activeProject || state.viewMode !== 'workroom') {
     renderLiveTeamBar(el('live-team-bar'), { specialists: [] })
-    renderLiveOpsFeed(el('live-ops-feed'), { opsFeed: [] })
+    renderLiveOpsFeed(el('live-ops-feed'), { opsFeed: [], subagentTree: null })
     return {
       specialists: [],
       activeSpecialists: [],
@@ -1966,6 +1966,7 @@ function renderTeamOpsSurfaces() {
     specialists: teamState.specialists,
     studioStatus: state.studioStatus,
     opsFeed: teamState.opsFeed,
+    subagentTree: teamState.subagentTree,
     sseStatus: state.sseStatus,
     opsCount: teamState.opsFeed.length,
     opsExpanded: state.liveOpsExpanded,
@@ -1978,6 +1979,7 @@ function renderTeamOpsSurfaces() {
 
   renderLiveOpsFeed(el('live-ops-feed'), {
     opsFeed: teamState.opsFeed,
+    subagentTree: teamState.subagentTree,
     expanded: state.liveOpsExpanded,
     onToggleExpand: () => {
       state.liveOpsExpanded = !state.liveOpsExpanded

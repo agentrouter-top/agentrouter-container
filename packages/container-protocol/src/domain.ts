@@ -241,6 +241,9 @@ export const ProjectUsageSummarySchema = z.object({
   memberMonthlyTokenLimit: z.number().int().nonnegative().nullable().default(null),
   memberMonthlyTokensUsed: z.number().int().nonnegative().default(0),
   monthlyTokensCharged: z.number().int().nonnegative().default(0),
+  subagentRunsCount: z.number().int().nonnegative().default(0),
+  trafficBytesIn: z.number().int().nonnegative().default(0),
+  trafficBytesOut: z.number().int().nonnegative().default(0),
 })
 export type ProjectUsageSummary = z.infer<typeof ProjectUsageSummarySchema>
 
@@ -302,6 +305,9 @@ export interface EvaluateUsageQuotaInput {
   overageStartedAt?: string | null
   blockedAt?: string | null
   updatedAt?: string | null
+  subagentRunsCount?: number
+  trafficBytesIn?: number
+  trafficBytesOut?: number
 }
 
 /**
@@ -342,6 +348,9 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
   const overageStartedAt = input.overageStartedAt ?? null
   const blockedAt = input.blockedAt ?? null
   const updatedAt = input.updatedAt ?? null
+  const subagentRunsCount = Math.max(0, Math.floor(input.subagentRunsCount ?? 0))
+  const trafficBytesIn = Math.max(0, Math.floor(input.trafficBytesIn ?? 0))
+  const trafficBytesOut = Math.max(0, Math.floor(input.trafficBytesOut ?? 0))
 
   const hasActiveMonthlyPass = monthlyPassTokensTotal !== null && monthlyPassTokensTotal > 0
   const monthlyPassRemaining = hasActiveMonthlyPass
@@ -396,6 +405,9 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
       memberMonthlyTokenLimit,
       memberMonthlyTokensUsed,
       monthlyTokensCharged,
+      subagentRunsCount,
+      trafficBytesIn,
+      trafficBytesOut,
     }
   }
 
@@ -565,6 +577,9 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
     memberMonthlyTokenLimit,
     memberMonthlyTokensUsed,
     monthlyTokensCharged,
+    subagentRunsCount,
+    trafficBytesIn,
+    trafficBytesOut,
   }
 }
 

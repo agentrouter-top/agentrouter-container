@@ -7,6 +7,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AgentBridgeClient } from '@agentrouter-top/agent-bridge'
+import { buildBusinessSyncSnapshot, StoreBusinessSyncReporter } from '../server/business-sync.ts'
 import { loadRuntimeConfig } from '../server/config.ts'
 import { bootstrapSchema, createDatabasePool } from '../server/db.ts'
 import { startContainerRuntime } from '../server/index.ts'
@@ -792,6 +793,175 @@ describe('Container Runtime Telemetry Outbox, Summary & Push Reporting', () => {
         'order.created',
         'usage.reported',
       ])
+    },
+  )
+
+  it(
+    'preserves buildBusinessSyncSnapshot default parity (includeTrafficFields=false), handles multi-batch 400/422 _compat fallback, and does not latch on empty probe',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-bsync-compat-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_bs_compat',
+        ADMIN_TOKEN: 'adm_bs_compat',
+        AUTH_MODE: 'dev_header',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        STORE_TELEMETRY_URL: 'https://store.example.test',
+        STORE_TELEMETRY_TOKEN: 'art_bs_compat_token',
+        STORE_PROJECT_ID: 'pj-bs-compat',
+        TELEMETRY_FLUSH_INTERVAL_MS: '0',
+        BUSINESS_SYNC_INTERVAL_MS: '0',
+      })
+      cleanups.push(() => runtime.close())
+
+      // 1. Empty-probe non-latching: 0 customers & 0 dailyActivity -> 200 does NOT latch trafficFieldsSupported=true
+      const probeReqs: Array<{ requestId: string; body: Record<string, unknown> }> = []
+      let strictRejectTraffic = true
+      const probeFetch: typeof fetch = async (_url, init) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        const reqId = headers['AgentRouter-Request-Id'] ?? ''
+        probeReqs.push({ requestId: reqId, body })
+
+        if (strictRejectTraffic) {
+          const customers = (body.customers as Array<Record<string, unknown>> | undefined) ?? []
+          const daily = (body.dailyActivity as Array<Record<string, unknown>> | undefined) ?? []
+          const hasTraffic =
+            customers.some((c) => 'totalTrafficBytesIn' in c) ||
+            daily.some((d) => 'trafficBytesIn' in d)
+          if (hasTraffic) {
+            return new Response(JSON.stringify({ error: 'unrecognized_keys' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          }
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
+      const emptyProbeReporter = new StoreBusinessSyncReporter(
+        runtime.store.pool,
+        runtime.config,
+        { fetchImpl: probeFetch },
+      )
+      const emptyProbeRes = await emptyProbeReporter.syncNow({ syncMode: 'snapshot_backfill' })
+      expect(emptyProbeRes.ok).toBe(true)
+      expect(probeReqs).toHaveLength(1)
+
+      // Now seed 1 project + usage + traffic, and verify emptyProbeReporter still detects HTTP 400 & falls back via _compat!
+      const pRes = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'bs_user_1' },
+        body: JSON.stringify({ title: 'Strict Compat Project', workflowMode: 'direct' }),
+      })
+      const { project } = (await pRes.json()) as { project: { id: string } }
+      runtime.store.recordProjectTraffic(project.id, { fileBytesIn: 4096, bridgeEventsBytesOut: 1024 })
+      await runtime.store.flushTrafficWrites()
+
+      // Verify buildBusinessSyncSnapshot default (includeTrafficFields=false) omits traffic fields completely
+      const defaultSnap = await buildBusinessSyncSnapshot(runtime.store.pool, runtime.config)
+      expect('totalTrafficBytesIn' in defaultSnap.customers[0]!).toBe(false)
+      expect('totalTrafficBytesOut' in defaultSnap.customers[0]!).toBe(false)
+      expect('totalSubagentRunsCount' in defaultSnap.customers[0]!).toBe(false)
+      expect('trafficBytesIn' in defaultSnap.dailyActivity[0]!).toBe(false)
+      expect('trafficBytesOut' in defaultSnap.dailyActivity[0]!).toBe(false)
+      expect('subagentRunsCount' in defaultSnap.dailyActivity[0]!).toBe(false)
+
+      const trafficSnap = await buildBusinessSyncSnapshot(runtime.store.pool, runtime.config, {
+        includeTrafficFields: true,
+      })
+      expect(trafficSnap.customers[0]!.totalTrafficBytesIn).toBe(4096)
+      expect(trafficSnap.customers[0]!.totalTrafficBytesOut).toBe(1024)
+      expect(trafficSnap.dailyActivity[0]!.trafficBytesIn).toBe(4096)
+      expect(trafficSnap.dailyActivity[0]!.trafficBytesOut).toBe(1024)
+      expect(trafficSnap.checksum).not.toBe(defaultSnap.checksum)
+
+      // Next sync on emptyProbeReporter hits 400 on strict traffic fields -> falls back with _compat -> 200
+      probeReqs.length = 0
+      const postEmptyRes = await emptyProbeReporter.syncNow({ syncMode: 'incremental' })
+      expect(postEmptyRes.ok).toBe(true)
+      expect(probeReqs).toHaveLength(2)
+      expect(probeReqs[1]!.requestId).toMatch(/_compat$/)
+      expect('totalTrafficBytesIn' in ((probeReqs[1]!.body.customers as Array<Record<string, unknown>>)[0]!)).toBe(false)
+
+      // 2. Multi-batch rollback test: seed 105 customers so buildChunkedBusinessSyncBatches emits >= 2 batches.
+      // Simulate Store accepting batch 0 (customers) and rejecting batch 1 (dailyActivity or 2nd customer chunk) with HTTP 422!
+      const multiSubjects = Array.from({ length: 105 }, (_, i) => `multi_cust_${i}`)
+      await runtime.store.pool.query(
+        `INSERT INTO credit_accounts (subject, balance_credits, held_credits, currency, credits_per_yuan, updated_at)
+         VALUES ${multiSubjects.map((_, i) => `($${i + 1}, 0, 0, 'CNY', 100, NOW())`).join(', ')}
+         ON CONFLICT (subject) DO NOTHING`,
+        multiSubjects,
+      )
+
+      const multiReqs: Array<{ requestId: string; body: Record<string, unknown> }> = []
+      const multiBatchFetch: typeof fetch = async (_url, init) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        const reqId = headers['AgentRouter-Request-Id'] ?? ''
+        multiReqs.push({ requestId: reqId, body })
+
+        // Accept batch 0 even with traffic fields, reject batch >= 1 (e.g. dailyActivity) with 422 if traffic fields exist!
+        const daily = (body.dailyActivity as Array<Record<string, unknown>> | undefined) ?? []
+        const customers = (body.customers as Array<Record<string, unknown>> | undefined) ?? []
+        if (daily.some((d) => 'trafficBytesIn' in d)) {
+          return new Response(JSON.stringify({ error: 'strict_daily_rejected' }), {
+            status: 422,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        // Also verify batch 0 didn't fail; once rolled back, customers & dailyActivity both lack traffic fields
+        if (reqId.endsWith('_compat')) {
+          expect(customers.some((c) => 'totalTrafficBytesIn' in c)).toBe(false)
+          expect(daily.some((d) => 'trafficBytesIn' in d)).toBe(false)
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
+      const multiReporter = new StoreBusinessSyncReporter(
+        runtime.store.pool,
+        runtime.config,
+        { fetchImpl: multiBatchFetch },
+      )
+      const multiRes = await multiReporter.syncNow({ syncMode: 'snapshot_backfill' })
+      expect(multiRes.ok).toBe(true)
+      expect(multiRes.batchesSent).toBeGreaterThanOrEqual(3)
+
+      // Verify batch 0 + batch 1 succeeded, batch 2 (dailyActivity) returned 422, then ALL batches 0..N-1 replayed from index 0 with _compat and recomputed checksum!
+      const compatReqs = multiReqs.filter((r) => r.requestId.endsWith('_compat'))
+      const nonCompatReqs = multiReqs.filter((r) => !r.requestId.endsWith('_compat'))
+      expect(nonCompatReqs.length).toBeGreaterThanOrEqual(2)
+      expect(compatReqs.length).toBe(multiRes.batchesSent)
+      expect(compatReqs[0]!.requestId).toBe(`bsync_${multiRes.sourceSeq}_0_compat`)
+      expect(compatReqs[0]!.body.sourceSeq).toBe(nonCompatReqs[0]!.body.sourceSeq)
+      expect(compatReqs[0]!.body.checksum).not.toBe(nonCompatReqs[0]!.body.checksum)
+
+      // Subsequent sync within 1h cooldown skips traffic fields immediately (0 422 rejections)
+      multiReqs.length = 0
+      const cooldownRes = await multiReporter.syncNow({ syncMode: 'incremental' })
+      expect(cooldownRes.ok).toBe(true)
+      expect(multiReqs.every((r) => !r.requestId.endsWith('_compat'))).toBe(true)
+      expect(
+        multiReqs.every((r) => {
+          const cs = (r.body.customers as Array<Record<string, unknown>> | undefined) ?? []
+          const ds = (r.body.dailyActivity as Array<Record<string, unknown>> | undefined) ?? []
+          return cs.every((c) => !('totalTrafficBytesIn' in c)) && ds.every((d) => !('trafficBytesIn' in d))
+        }),
+      ).toBe(true)
     },
   )
 })

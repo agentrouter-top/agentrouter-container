@@ -65,6 +65,7 @@ import {
   type EventLane,
   type EventPayload,
   type InteractiveCard,
+  type ModelUsageBreakdown,
   type MonthlyPlanDefinition,
   type OrganizationUsageBreakdown,
   type PaymentStatus,
@@ -73,6 +74,7 @@ import {
   type ProjectEvent,
   type ProjectQuotaStatus,
   type ProjectStatus,
+  type ProjectTrafficDailyItem,
   type ProjectUsageHistoryItem,
   type ProjectUsageSummary,
   type SandboxArea,
@@ -85,6 +87,7 @@ import {
   type SpaceFile,
   type StarterTemplateSeed,
   type StudioStatusSummary,
+  type TrafficSummaryResponse,
   type TriageDecision,
   type UsageQuotaPolicy,
   type UsageReportStep,
@@ -401,6 +404,8 @@ export class ContainerStore {
   readonly approvalCallbackConfig: ApprovalCallbackConfig
   readonly delegationLevelOverride: DelegationLevel | null
   readonly eventsBus = new EventEmitter()
+  private readonly pendingTrafficWrites = new Set<Promise<void>>()
+  private readonly pendingDeferredTrafficFlushes = new Set<() => void>()
   private onBusinessMutation?: () => void
 
   constructor(options: {
@@ -556,6 +561,207 @@ export class ContainerStore {
     await this.pool.query('SELECT 1')
     await this.storage.checkAccessible()
     return { dbOk: true, storageOk: true }
+  }
+
+  recordProjectTraffic(
+    projectId: string,
+    delta: {
+      bridgeEventsBytesIn?: number
+      bridgeEventsBytesOut?: number
+      fileBytesIn?: number
+      fileBytesOut?: number
+    },
+  ): void {
+    const writePromise = this.recordProjectTrafficAsync(projectId, delta).finally(() => {
+      this.pendingTrafficWrites.delete(writePromise)
+    })
+    this.pendingTrafficWrites.add(writePromise)
+  }
+
+  async recordProjectTrafficAsync(
+    projectId: string,
+    delta: {
+      bridgeEventsBytesIn?: number
+      bridgeEventsBytesOut?: number
+      fileBytesIn?: number
+      fileBytesOut?: number
+    },
+  ): Promise<void> {
+    const bridgeEventsBytesIn = Math.max(0, Math.trunc(delta.bridgeEventsBytesIn ?? 0))
+    const bridgeEventsBytesOut = Math.max(0, Math.trunc(delta.bridgeEventsBytesOut ?? 0))
+    const fileBytesIn = Math.max(0, Math.trunc(delta.fileBytesIn ?? 0))
+    const fileBytesOut = Math.max(0, Math.trunc(delta.fileBytesOut ?? 0))
+    const trafficBytesIn = bridgeEventsBytesIn + fileBytesIn
+    const trafficBytesOut = bridgeEventsBytesOut + fileBytesOut
+    if (trafficBytesIn === 0 && trafficBytesOut === 0) return
+
+    try {
+      await this.persistProjectTrafficDelta(projectId, {
+        bridgeEventsBytesIn,
+        bridgeEventsBytesOut,
+        fileBytesIn,
+        fileBytesOut,
+        trafficBytesIn,
+        trafficBytesOut,
+      })
+    } catch {
+      // Fail-open: traffic metering must never disrupt requests or shutdown
+    }
+  }
+
+  private async persistProjectTrafficDelta(
+    projectId: string,
+    delta: {
+      bridgeEventsBytesIn: number
+      bridgeEventsBytesOut: number
+      fileBytesIn: number
+      fileBytesOut: number
+      trafficBytesIn: number
+      trafficBytesOut: number
+    },
+  ): Promise<void> {
+    const dayUtc = new Date().toISOString().slice(0, 10)
+    await withTransaction(this.pool, async (client) => {
+      // Canonical lock order: ALWAYS lock/update `projects` BEFORE `project_traffic_daily`,
+      // and NEVER mutate `projects.updated_at` on traffic ticks.
+      const projRes = await client.query(
+        `UPDATE projects
+         SET traffic_bytes_in = traffic_bytes_in + $2,
+             traffic_bytes_out = traffic_bytes_out + $3
+         WHERE id = $1
+         RETURNING subject, billing_account_id`,
+        [projectId, delta.trafficBytesIn, delta.trafficBytesOut],
+      )
+      const projRow = projRes.rows[0]
+      if (!projRow) return
+
+      await client.query(
+        `INSERT INTO project_traffic_daily (
+           project_id, day_utc, subject, billing_account_id,
+           bridge_events_bytes_in, bridge_events_bytes_out,
+           file_bytes_in, file_bytes_out,
+           traffic_bytes_in, traffic_bytes_out,
+           subagent_runs_count, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, NOW())
+         ON CONFLICT (project_id, day_utc) DO UPDATE SET
+           subject = EXCLUDED.subject,
+           billing_account_id = COALESCE(EXCLUDED.billing_account_id, project_traffic_daily.billing_account_id),
+           bridge_events_bytes_in = project_traffic_daily.bridge_events_bytes_in + EXCLUDED.bridge_events_bytes_in,
+           bridge_events_bytes_out = project_traffic_daily.bridge_events_bytes_out + EXCLUDED.bridge_events_bytes_out,
+           file_bytes_in = project_traffic_daily.file_bytes_in + EXCLUDED.file_bytes_in,
+           file_bytes_out = project_traffic_daily.file_bytes_out + EXCLUDED.file_bytes_out,
+           traffic_bytes_in = project_traffic_daily.traffic_bytes_in + EXCLUDED.traffic_bytes_in,
+           traffic_bytes_out = project_traffic_daily.traffic_bytes_out + EXCLUDED.traffic_bytes_out,
+           updated_at = NOW()`,
+        [
+          projectId,
+          dayUtc,
+          String(projRow.subject),
+          projRow.billing_account_id ? String(projRow.billing_account_id) : null,
+          delta.bridgeEventsBytesIn,
+          delta.bridgeEventsBytesOut,
+          delta.fileBytesIn,
+          delta.fileBytesOut,
+          delta.trafficBytesIn,
+          delta.trafficBytesOut,
+        ],
+      )
+    })
+  }
+
+  registerDeferredTrafficFlush(fn: () => void): () => void {
+    this.pendingDeferredTrafficFlushes.add(fn)
+    return () => {
+      this.pendingDeferredTrafficFlushes.delete(fn)
+    }
+  }
+
+  async flushTrafficWrites(): Promise<void> {
+    for (const flushFn of [...this.pendingDeferredTrafficFlushes]) {
+      try {
+        flushFn()
+      } catch {
+        // fail-open
+      }
+    }
+    while (this.pendingTrafficWrites.size > 0) {
+      await Promise.allSettled([...this.pendingTrafficWrites])
+    }
+  }
+
+  async getProjectTrafficSummary(
+    options: { projectId?: string; days?: number } = {},
+  ): Promise<TrafficSummaryResponse> {
+    await this.flushTrafficWrites()
+    const days = Math.max(1, Math.min(365, Math.trunc(options.days ?? 30)))
+    const projectId = options.projectId?.trim() || null
+    const cutoffDayUtc = new Date(Date.now() - (days - 1) * 86_400_000).toISOString().slice(0, 10)
+
+    const { rows } = projectId
+      ? await this.pool.query(
+          `SELECT project_id, day_utc, subject, billing_account_id,
+                  bridge_events_bytes_in, bridge_events_bytes_out,
+                  file_bytes_in, file_bytes_out,
+                  traffic_bytes_in, traffic_bytes_out,
+                  subagent_runs_count, updated_at
+           FROM project_traffic_daily
+           WHERE day_utc >= $1 AND project_id = $2
+           ORDER BY day_utc DESC, project_id ASC`,
+          [cutoffDayUtc, projectId],
+        )
+      : await this.pool.query(
+          `SELECT project_id, day_utc, subject, billing_account_id,
+                  bridge_events_bytes_in, bridge_events_bytes_out,
+                  file_bytes_in, file_bytes_out,
+                  traffic_bytes_in, traffic_bytes_out,
+                  subagent_runs_count, updated_at
+           FROM project_traffic_daily
+           WHERE day_utc >= $1
+           ORDER BY day_utc DESC, project_id ASC`,
+          [cutoffDayUtc],
+        )
+
+    const totals = {
+      trafficBytesIn: 0,
+      trafficBytesOut: 0,
+      bridgeEventsBytesIn: 0,
+      bridgeEventsBytesOut: 0,
+      fileBytesIn: 0,
+      fileBytesOut: 0,
+      subagentRunsCount: 0,
+    }
+
+    const items: ProjectTrafficDailyItem[] = rows.map((row) => {
+      const item: ProjectTrafficDailyItem = {
+        projectId: String(row.project_id),
+        dayUtc: String(row.day_utc),
+        subject: String(row.subject),
+        ...(row.billing_account_id ? { billingAccountId: String(row.billing_account_id) } : {}),
+        bridgeEventsBytesIn: Number(row.bridge_events_bytes_in ?? 0),
+        bridgeEventsBytesOut: Number(row.bridge_events_bytes_out ?? 0),
+        fileBytesIn: Number(row.file_bytes_in ?? 0),
+        fileBytesOut: Number(row.file_bytes_out ?? 0),
+        trafficBytesIn: Number(row.traffic_bytes_in ?? 0),
+        trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
+        subagentRunsCount: Number(row.subagent_runs_count ?? 0),
+        updatedAt: toIso(row.updated_at),
+      }
+      totals.trafficBytesIn += item.trafficBytesIn
+      totals.trafficBytesOut += item.trafficBytesOut
+      totals.bridgeEventsBytesIn += item.bridgeEventsBytesIn
+      totals.bridgeEventsBytesOut += item.bridgeEventsBytesOut
+      totals.fileBytesIn += item.fileBytesIn
+      totals.fileBytesOut += item.fileBytesOut
+      totals.subagentRunsCount += item.subagentRunsCount
+      return item
+    })
+
+    return {
+      days,
+      projectId,
+      totals,
+      items,
+    }
   }
 
   private notifyProject(projectId: string, event: ProjectEvent): void {
@@ -3250,6 +3456,9 @@ export class ContainerStore {
         overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
         blockedAt: toIsoOrNull(row.usage_blocked_at),
         updatedAt: nowIso,
+        subagentRunsCount: Number(row.usage_subagent_runs_count ?? 0),
+        trafficBytesIn: Number(row.traffic_bytes_in ?? 0),
+        trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
       })
       if (evaluated.quotaStatus !== 'blocked_insufficient_credits') return null
 
@@ -3353,6 +3562,9 @@ export class ContainerStore {
         overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
         blockedAt: toIsoOrNull(row.usage_blocked_at) ?? nowIso,
         updatedAt: nowIso,
+        subagentRunsCount: Number(row.usage_subagent_runs_count ?? 0),
+        trafficBytesIn: Number(row.traffic_bytes_in ?? 0),
+        trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
       })
 
       let evt: ProjectEvent | null = null
@@ -3456,6 +3668,9 @@ export class ContainerStore {
           overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
           blockedAt: toIsoOrNull(projRow.usage_blocked_at),
           updatedAt: toIsoOrNull(projRow.usage_updated_at),
+          subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+          trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
+          trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
         })
         throw new HttpError(
           403,
@@ -3590,6 +3805,9 @@ export class ContainerStore {
           overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
           blockedAt: null,
           updatedAt: nowIso,
+          subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+          trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
+          trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
         })
       }
       return {
@@ -3718,6 +3936,9 @@ export class ContainerStore {
             overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at) ?? nowIso,
             blockedAt: null,
             updatedAt: nowIso,
+            subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+            trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
+            trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
           })
           return {
             flatRevisionFeeWaived: updatedUsageSummary.flatRevisionFeeWaived,
@@ -3861,6 +4082,9 @@ export class ContainerStore {
             overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
             availableBalanceCredits: availBalance,
             persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
+            subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+            trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
+            trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
           })
         return {
           project: existingProject,
@@ -3882,8 +4106,159 @@ export class ContainerStore {
       let stepFrom: number | null = null
       let stepTo: number | null = null
       let effectiveModel = body.model ?? null
+      let newSubagentRuns = 0
+      let reportConversationId: string | null = body.conversationId ?? null
+      const computedByModel: Record<string, ModelUsageBreakdown> = {}
 
-      if (body.steps && body.steps.length > 0) {
+      const addStepToByModel = (modelName: string | null | undefined, s: UsageReportStep) => {
+        if (!modelName) return
+        const stepBillable = computeBillableTokens(
+          { inputTokens: s.inputTokens, cacheReadTokens: s.cacheReadTokens, outputTokens: s.outputTokens },
+          policy
+            ? {
+                cacheReadWeightBps: policy.cacheReadWeightBps,
+                outputWeightBps: policy.outputWeightBps,
+              }
+            : undefined,
+        )
+        const existing = computedByModel[modelName] ?? {
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          billableTokens: 0,
+          stepCount: 0,
+        }
+        existing.inputTokens += s.inputTokens
+        existing.cacheReadTokens += s.cacheReadTokens
+        existing.outputTokens += s.outputTokens
+        existing.billableTokens = (existing.billableTokens ?? 0) + stepBillable
+        existing.stepCount = (existing.stepCount ?? 0) + 1
+        computedByModel[modelName] = existing
+      }
+
+      if (body.conversationSteps && body.conversationSteps.length > 0) {
+        const convMap = new Map<
+          string,
+          {
+            conversationId: string
+            parentConversationId?: string
+            role?: string
+            typeName?: string
+            model?: string
+            isSubagent?: boolean
+            stepsByIndex: Map<number, UsageReportStep>
+          }
+        >()
+        for (const conv of body.conversationSteps) {
+          let entry = convMap.get(conv.conversationId)
+          if (!entry) {
+            entry = {
+              conversationId: conv.conversationId,
+              parentConversationId: conv.parentConversationId,
+              role: conv.role,
+              typeName: conv.typeName,
+              model: conv.model,
+              isSubagent: conv.isSubagent,
+              stepsByIndex: new Map<number, UsageReportStep>(),
+            }
+            convMap.set(conv.conversationId, entry)
+          } else {
+            entry.parentConversationId ??= conv.parentConversationId
+            entry.role ??= conv.role
+            entry.typeName ??= conv.typeName
+            entry.model ??= conv.model
+            if (conv.isSubagent !== undefined) {
+              entry.isSubagent = Boolean(entry.isSubagent || conv.isSubagent)
+            }
+          }
+          for (const s of conv.steps) {
+            entry.stepsByIndex.set(s.stepIndex, s)
+          }
+        }
+
+        // Deterministic sort by conversationId BEFORE locking project_usage_conversations FOR UPDATE
+        const sortedConvs = [...convMap.values()].sort((a, b) =>
+          a.conversationId.localeCompare(b.conversationId),
+        )
+        if (!reportConversationId && sortedConvs[0]) {
+          reportConversationId = sortedConvs[0].conversationId
+        }
+
+        for (const conv of sortedConvs) {
+          const isSubagent = conv.isSubagent ?? Boolean(conv.parentConversationId)
+          const insertRes = await client.query(
+            `INSERT INTO project_usage_conversations (
+               project_id, conversation_id, lane, last_step_index,
+               is_subagent, parent_conversation_id, role, type_name, updated_at
+             ) VALUES ($1, $2, $3, -1, $4, $5, $6, $7, NOW())
+             ON CONFLICT (project_id, conversation_id) DO NOTHING
+             RETURNING conversation_id`,
+            [
+              projectId,
+              conv.conversationId,
+              body.lane ?? null,
+              isSubagent,
+              conv.parentConversationId ?? null,
+              conv.role ?? null,
+              conv.typeName ?? null,
+            ],
+          )
+          if (insertRes.rows.length > 0 && isSubagent) {
+            newSubagentRuns += 1
+          }
+
+          const convRes = await client.query(
+            `SELECT last_step_index FROM project_usage_conversations
+             WHERE project_id = $1 AND conversation_id = $2
+             FOR UPDATE`,
+            [projectId, conv.conversationId],
+          )
+          const watermark = Number(convRes.rows[0]?.last_step_index ?? -1)
+          const sortedSteps = [...conv.stepsByIndex.values()].sort(
+            (a, b) => a.stepIndex - b.stepIndex,
+          )
+          const freshSteps = sortedSteps.filter((s) => s.stepIndex > watermark)
+
+          for (const s of freshSteps) {
+            deltaInput += s.inputTokens
+            deltaCacheRead += s.cacheReadTokens
+            deltaOutput += s.outputTokens
+            appliedSteps += 1
+            const stepModel = s.model ?? conv.model ?? body.model ?? null
+            if (stepModel) effectiveModel = stepModel
+            addStepToByModel(stepModel, s)
+          }
+
+          if (freshSteps.length > 0) {
+            const convFirst = freshSteps[0]!.stepIndex
+            const convLast = freshSteps[freshSteps.length - 1]!.stepIndex
+            if (stepFrom === null || convFirst < stepFrom) stepFrom = convFirst
+            if (stepTo === null || convLast > stepTo) stepTo = convLast
+
+            await client.query(
+              `UPDATE project_usage_conversations
+               SET last_step_index = $3,
+                   lane = COALESCE($4, lane),
+                   is_subagent = project_usage_conversations.is_subagent OR $5,
+                   parent_conversation_id = COALESCE($6, project_usage_conversations.parent_conversation_id),
+                   role = COALESCE($7, project_usage_conversations.role),
+                   type_name = COALESCE($8, project_usage_conversations.type_name),
+                   updated_at = NOW()
+               WHERE project_id = $1 AND conversation_id = $2`,
+              [
+                projectId,
+                conv.conversationId,
+                convLast,
+                body.lane ?? null,
+                isSubagent,
+                conv.parentConversationId ?? null,
+                conv.role ?? null,
+                conv.typeName ?? null,
+              ],
+            )
+          }
+        }
+      } else if (body.steps && body.steps.length > 0) {
         const dedupedByStep = new Map<number, UsageReportStep>()
         for (const s of body.steps) {
           dedupedByStep.set(s.stepIndex, s)
@@ -3915,6 +4290,7 @@ export class ContainerStore {
           deltaOutput += s.outputTokens
           appliedSteps += 1
           if (s.model) effectiveModel = s.model
+          addStepToByModel(s.model ?? body.model ?? null, s)
         }
         if (freshSteps.length > 0) {
           stepFrom = freshSteps[0]!.stepIndex
@@ -3928,14 +4304,21 @@ export class ContainerStore {
             )
           }
         }
+        if (body.subagentRunsCount && appliedSteps > 0) {
+          newSubagentRuns = body.subagentRunsCount
+        }
       } else {
         deltaInput = body.inputTokens ?? 0
         deltaCacheRead = body.cacheReadTokens ?? 0
         deltaOutput = body.outputTokens ?? 0
+        newSubagentRuns = body.subagentRunsCount ?? 0
       }
 
-      const effectiveTurnCount =
-        body.steps && body.steps.length > 0 && appliedSteps === 0 ? 0 : body.turnCount
+      const hasStepArray =
+        (body.conversationSteps !== undefined &&
+          body.conversationSteps.some((c) => c.steps.length > 0)) ||
+        (body.steps !== undefined && body.steps.length > 0)
+      const effectiveTurnCount = hasStepArray && appliedSteps === 0 ? 0 : body.turnCount
 
       const deltaBillableTokens = computeBillableTokens(
         { inputTokens: deltaInput, cacheReadTokens: deltaCacheRead, outputTokens: deltaOutput },
@@ -3947,12 +4330,22 @@ export class ContainerStore {
           : undefined,
       )
 
+      const effectiveByModel: Record<string, ModelUsageBreakdown> =
+        Object.keys(computedByModel).length > 0
+          ? computedByModel
+          : hasStepArray && appliedSteps === 0
+            ? {}
+            : (body.byModel ?? {})
+
       const prevQuotaStatus = (projRow.quota_status || 'normal') as ProjectQuotaStatus
       const nextInput = Number(projRow.usage_input_tokens ?? 0) + deltaInput
       const nextCacheRead = Number(projRow.usage_cache_read_tokens ?? 0) + deltaCacheRead
       const nextOutput = Number(projRow.usage_output_tokens ?? 0) + deltaOutput
       const nextBillable = Number(projRow.usage_billable_tokens ?? 0) + deltaBillableTokens
       const nextTurns = Number(projRow.usage_turn_count ?? 0) + effectiveTurnCount
+      const nextSubagentRunsCount = Number(projRow.usage_subagent_runs_count ?? 0) + newSubagentRuns
+      const projTrafficBytesIn = Number(projRow.traffic_bytes_in ?? 0)
+      const projTrafficBytesOut = Number(projRow.traffic_bytes_out ?? 0)
       const bonusTokens = Number(projRow.bonus_tokens ?? 0)
       const prevMonthlyPassTokens = Number(projRow.usage_monthly_pass_tokens ?? 0)
       const prevUnitsBilled = Number(projRow.overage_units_billed ?? 0)
@@ -4093,6 +4486,9 @@ export class ContainerStore {
         overageStartedAt: prevOverageStartedAt,
         blockedAt: prevBlockedAt,
         updatedAt: nowIso,
+        subagentRunsCount: nextSubagentRunsCount,
+        trafficBytesIn: projTrafficBytesIn,
+        trafficBytesOut: projTrafficBytesOut,
       })
 
       const wasBlocked = isProjectQuotaBlocked(prevQuotaStatus)
@@ -4220,6 +4616,7 @@ export class ContainerStore {
              usage_overage_started_at = $11,
              usage_blocked_at = $12,
              usage_updated_at = $13,
+             usage_subagent_runs_count = $16,
              updated_at = NOW()
          WHERE id = $1`,
         [
@@ -4238,8 +4635,26 @@ export class ContainerStore {
           nowIso,
           billingCtx.account.id,
           nextMonthlyPassTokens,
+          nextSubagentRunsCount,
         ],
       )
+
+      // Canonical lock order: projects locked/updated BEFORE project_traffic_daily
+      if (newSubagentRuns > 0) {
+        const dayUtc = nowIso.slice(0, 10)
+        await client.query(
+          `INSERT INTO project_traffic_daily (
+             project_id, day_utc, subject, billing_account_id,
+             subagent_runs_count, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, NOW())
+           ON CONFLICT (project_id, day_utc) DO UPDATE SET
+             subject = EXCLUDED.subject,
+             billing_account_id = COALESCE(EXCLUDED.billing_account_id, project_traffic_daily.billing_account_id),
+             subagent_runs_count = project_traffic_daily.subagent_runs_count + EXCLUDED.subagent_runs_count,
+             updated_at = NOW()`,
+          [projectId, dayUtc, subject, billingCtx.account.id, newSubagentRuns],
+        )
+      }
 
       const reportId = `urg_${randomUUID().slice(0, 12)}`
       await client.query(
@@ -4247,12 +4662,14 @@ export class ContainerStore {
            id, project_id, subject, billing_account_id, actor_subject, agent_id, idempotency_key,
            lane, runner, model, conversation_id, step_from, step_to, applied_steps,
            input_tokens, cache_read_tokens, output_tokens, billable_tokens, monthly_pass_tokens_delta,
-           turn_count, charged_credits, ledger_entry_id, quota_status_after, metadata, created_at
+           turn_count, charged_credits, ledger_entry_id, quota_status_after,
+           subagent_runs_count, by_model, metadata, created_at
          ) VALUES (
            $1, $2, $3, $4, $5, $6, $7,
            $8, $9, $10, $11, $12, $13, $14,
            $15, $16, $17, $18, $19,
-           $20, $21, $22, $23, $24::jsonb, NOW()
+           $20, $21, $22, $23,
+           $24, $25::jsonb, $26::jsonb, NOW()
          )`,
         [
           reportId,
@@ -4265,7 +4682,7 @@ export class ContainerStore {
           body.lane ?? null,
           body.runner ?? null,
           effectiveModel,
-          body.conversationId ?? null,
+          reportConversationId,
           stepFrom,
           stepTo,
           appliedSteps,
@@ -4278,6 +4695,8 @@ export class ContainerStore {
           chargedCredits,
           ledgerEntry?.id ?? null,
           evaluated.quotaStatus,
+          newSubagentRuns,
+          JSON.stringify(effectiveByModel),
           JSON.stringify(body.metadata ?? {}),
         ],
       )
@@ -4537,6 +4956,9 @@ export class ContainerStore {
           overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
           blockedAt: toIsoOrNull(projRow.usage_blocked_at),
           updatedAt: nowIso,
+          subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+          trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
+          trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
         })
 
         const unblocked = !evaluated.blocked
@@ -4705,6 +5127,9 @@ export class ContainerStore {
           overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
           blockedAt: toIsoOrNull(projRow.usage_blocked_at),
           updatedAt: nowIso,
+          subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+          trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
+          trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
         })
 
         if (evaluated.quotaStatus === 'blocked_member_limit') {
@@ -4816,6 +5241,9 @@ export class ContainerStore {
               billableTokens: Number(projRow.usage_billable_tokens ?? 0),
               bonusTokens: Number(projRow.bonus_tokens ?? 0),
               availableBalanceCredits,
+              subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+              trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
+              trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
             })
           return {
             project: existingProject,
@@ -4863,6 +5291,9 @@ export class ContainerStore {
         overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
         blockedAt: toIsoOrNull(projRow.usage_blocked_at),
         updatedAt: nowIso,
+        subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+        trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
+        trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
       })
 
       const unblocked = wasBlocked && !evaluated.blocked
@@ -4941,6 +5372,7 @@ export class ContainerStore {
     usageSummary: ProjectUsageSummary
     history: ProjectUsageHistoryItem[]
   }> {
+    await this.flushTrafficWrites()
     const projRes = await this.pool.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
     if (!projRes.rows[0]) {
       throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
@@ -4970,6 +5402,9 @@ export class ContainerStore {
         overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
         blockedAt: toIsoOrNull(row.usage_blocked_at),
         updatedAt: toIsoOrNull(row.usage_updated_at),
+        subagentRunsCount: Number(row.usage_subagent_runs_count ?? 0),
+        trafficBytesIn: Number(row.traffic_bytes_in ?? 0),
+        trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
       })
 
     // Customer-safe history: intentionally omits agent_id, conversation_id, runner, model, metadata
@@ -10251,6 +10686,16 @@ function redactEventPayload(payload: EventPayload): EventPayload {
         occurrenceCount: payload.occurrenceCount,
         payload: {},
       }
+    case 'subagent_tree':
+      return {
+        kind: 'subagent_tree',
+        rootConversationId: 'redacted',
+        tier: payload.tier,
+        totalNodes: 0,
+        truncated: false,
+        nodes: [],
+        summary: '[REDACTED]',
+      }
   }
 }
 
@@ -10348,6 +10793,7 @@ function mapProject(
     Number(row.usage_billable_tokens ?? 0) > 0 ||
     Number(row.usage_monthly_pass_tokens ?? 0) > 0 ||
     Number(row.usage_turn_count ?? 0) > 0 ||
+    Number(row.usage_subagent_runs_count ?? 0) > 0 ||
     Number(row.bonus_tokens ?? 0) > 0 ||
     (row.quota_status !== undefined && row.quota_status !== null && row.quota_status !== 'normal')
 
@@ -10379,6 +10825,9 @@ function mapProject(
           overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
           blockedAt: toIsoOrNull(row.usage_blocked_at),
           updatedAt: toIsoOrNull(row.usage_updated_at),
+          subagentRunsCount: Number(row.usage_subagent_runs_count ?? 0),
+          trafficBytesIn: Number(row.traffic_bytes_in ?? 0),
+          trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
         })
       : null
 

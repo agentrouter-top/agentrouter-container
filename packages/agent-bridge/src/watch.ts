@@ -9,11 +9,14 @@ import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } fro
 import { isIP } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import {
   BID_DELIVERY_RECIPE_V1,
   isProjectQuotaBlocked,
+  resolveCliStreamProfile,
   type AgentChallengeOutcome,
   type BridgeAgentProfileResponse,
+  type CliStreamProfile,
   type ContainerDefinition,
   type CoordinatorReceiptStage,
   type Project,
@@ -26,6 +29,13 @@ import {
   type UsageReportStep,
 } from '@agentrouter-top/container-protocol'
 import { AgentBridgeClient, BridgeHttpError } from './client.ts'
+import {
+  TurnEdgeBudget,
+  buildFilteredSubagentTreeEvent,
+  filterOutboundTurnEvent,
+  filterStudioStatusUpdate,
+  redactSecrets,
+} from './edge-filter.ts'
 import { HeartbeatManager } from './heartbeat.ts'
 import { resolveSafeSandboxPath, sanitizeSegment } from './path-safety.ts'
 import {
@@ -41,7 +51,21 @@ import {
   resolveStoreHeartbeatConfig,
   type StoreExecutorHeartbeatSnapshot,
 } from './store-heartbeat.ts'
+import {
+  collectAgySubagentTreeUsage,
+  collectBaselineTreeCursors,
+  extractAgyTranscriptSteps,
+  getAgyTranscriptPath,
+  resolveAgyAppDataDir,
+} from './subagent-tree.ts'
 import { BRIDGE_MCP_TOOL_COUNT } from './tools.ts'
+
+export {
+  extractAgyTranscriptSteps,
+  getAgyTranscriptPath,
+  redactSecrets,
+  resolveAgyAppDataDir,
+}
 
 export type WatchRunnerKind = 'agy' | 'claude' | 'codex' | 'custom'
 export type WatchMode = 'dual' | 'single'
@@ -210,6 +234,7 @@ export interface RunnerTurnRequest {
   model?: string
   isolationProfileId?: string
   strictIsolation?: boolean
+  cliStreamProfile?: CliStreamProfile
   dispatch?: StudioDispatchRequest | null
   newCustomerEvents: ProjectEvent[]
   lastEventSeq: number
@@ -402,6 +427,7 @@ const NON_SUBSTANTIVE_AGENT_EVENT_KINDS = new Set<string>([
   'agent_challenge',
   'canvas_activity',
   'file_updated',
+  'subagent_tree',
 ])
 
 export function isSubstantiveAgentEvent(evt: ProjectEvent): boolean {
@@ -560,67 +586,9 @@ export function isWatchWorkspaceMode(value: string): value is WatchWorkspaceMode
   return value === 'cloud_mcp' || value === 'legacy_sync'
 }
 
-/**
- * Redact bridge credentials and bearer tokens from any operational log or error string.
- */
-export function redactSecrets(text: string, secrets: readonly string[] = []): string {
-  let out = text
-  for (const secret of secrets) {
-    if (!secret || secret.length < 4) continue
-    out = out.split(secret).join('[REDACTED]')
-    const encoded = encodeURIComponent(secret)
-    if (encoded !== secret) {
-      out = out.split(encoded).join('[REDACTED]')
-    }
-  }
-  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-  out = out.replace(/\b(?:ar_brg|art|nap|whsec)_[A-Za-z0-9._-]+\b/g, '[REDACTED]')
-  out = out.replace(
-    /((?:AR_BRIDGE_TOKEN|AR_STORE_TELEMETRY_TOKEN)\s*[:=]\s*)([^\s"',;]+)/gi,
-    '$1[REDACTED]',
-  )
-  return out
-}
-
-/**
- * Resolve the Antigravity (`agy`) CLI App Data directory containing `brain/<conversationId>/.system_generated/logs/transcript.jsonl`.
- */
-export function resolveAgyAppDataDir(
-  env: Record<string, string | undefined> = process.env,
-): string {
-  const explicit = env.AGY_APP_DATA_DIR?.trim() || env.ANTIGRAVITY_APP_DATA_DIR?.trim()
-  if (explicit) return path.resolve(explicit)
-  return path.join(os.homedir(), '.gemini', 'antigravity-cli')
-}
-
-export function getAgyTranscriptPath(
-  conversationId: string,
-  env: Record<string, string | undefined> = process.env,
-): string {
-  const cleanId = conversationId.trim()
-  if (!cleanId || /[/\\]/.test(cleanId) || cleanId === '.' || cleanId === '..' || cleanId.includes('..')) {
-    throw new Error(`Invalid conversationId for transcript path: ${conversationId}`)
-  }
-  return path.join(
-    resolveAgyAppDataDir(env),
-    'brain',
-    cleanId,
-    '.system_generated',
-    'logs',
-    'transcript.jsonl',
-  )
-}
-
 function parseNonNegInt(val: unknown): number {
   if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return 0
   return Math.floor(val)
-}
-
-function parseOptionalIsoDate(val: unknown): string | undefined {
-  if (typeof val !== 'string' || !val.trim()) return undefined
-  const ms = Date.parse(val)
-  if (!Number.isFinite(ms)) return undefined
-  return new Date(ms).toISOString()
 }
 
 export function parseUsageObject(raw: unknown): RunnerTurnUsage | undefined {
@@ -645,112 +613,195 @@ export function parseUsageObject(raw: unknown): RunnerTurnUsage | undefined {
   }
 }
 
-/**
- * Read new model-token steps from `agy`'s `transcript.jsonl` strictly after `afterStepIndex`.
- * Includes bounded flush retry `[0, 150, 300]ms`, deduplication by `step_index`, and safe malformed-line handling.
- */
-export async function extractAgyTranscriptSteps(
-  conversationId: string,
-  afterStepIndex: number,
-  options: {
-    env?: Record<string, string | undefined>
-    retryDelaysMs?: readonly number[]
-  } = {},
-): Promise<{
-  steps: UsageReportStep[]
-  maxStepIndex: number
-  foundFile: boolean
-}> {
-  let transcriptPath: string
-  try {
-    transcriptPath = getAgyTranscriptPath(conversationId, options.env)
-  } catch {
-    return { steps: [], maxStepIndex: afterStepIndex, foundFile: false }
-  }
+export interface StreamJsonTurnAccumulatorOptions {
+  onConversationId?: (conversationId: string) => void
+  maxDeltaChars?: number
+  maxStdoutChars?: number
+}
 
-  const delays = options.retryDelaysMs ?? [0, 150, 300]
-  let foundFile = false
-  let highestSeen = afterStepIndex
-
-  for (const delayMs of delays) {
-    if (delayMs > 0) {
-      await sleep(delayMs)
-    }
-
-    let raw: string
-    try {
-      raw = await readFile(transcriptPath, 'utf8')
-      foundFile = true
-    } catch {
-      continue
-    }
-
-    const stepMap = new Map<number, UsageReportStep>()
-    let fileMaxStep = afterStepIndex
-    const lines = raw.split(/\r?\n/)
-
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed || !trimmed.startsWith('{')) continue
-      let obj: Record<string, unknown>
-      try {
-        const parsed = JSON.parse(trimmed)
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
-        obj = parsed as Record<string, unknown>
-      } catch {
-        // Safely ignore malformed or partially flushed trailing JSONL lines
-        continue
-      }
-
-      const rawStepIndex = obj.step_index
-      if (
-        typeof rawStepIndex !== 'number' ||
-        !Number.isInteger(rawStepIndex) ||
-        rawStepIndex < 0
-      ) {
-        continue
-      }
-      if (rawStepIndex > fileMaxStep) {
-        fileMaxStep = rawStepIndex
-      }
-      if (rawStepIndex <= afterStepIndex) {
-        continue
-      }
-
-      const inputTokens = parseNonNegInt(obj.input_tokens)
-      const cacheReadTokens = parseNonNegInt(obj.cache_read_tokens)
-      const outputTokens = parseNonNegInt(obj.output_tokens)
-      if (inputTokens === 0 && cacheReadTokens === 0 && outputTokens === 0) {
-        continue
-      }
-
-      const model =
-        typeof obj.model === 'string' && obj.model.trim().length > 0 ? obj.model.trim() : undefined
-      const createdAt = parseOptionalIsoDate(obj.created_at)
-
-      stepMap.set(rawStepIndex, {
-        stepIndex: rawStepIndex,
-        ...(model ? { model } : {}),
-        inputTokens,
-        cacheReadTokens,
-        outputTokens,
-        ...(createdAt ? { createdAt } : {}),
-      })
-    }
-
-    highestSeen = Math.max(highestSeen, fileMaxStep)
-    if (stepMap.size > 0) {
-      const steps = [...stepMap.values()].sort((a, b) => a.stepIndex - b.stepIndex)
-      const maxStepIndex = Math.max(highestSeen, steps[steps.length - 1]!.stepIndex)
-      return { steps, maxStepIndex, foundFile: true }
-    }
-  }
-
-  return { steps: [], maxStepIndex: highestSeen, foundFile }
+export interface FinalizedStreamJsonTurn extends ParsedRunnerJsonOutput {
+  sawResultFrame: boolean
+  errorText?: string
+  rawStdoutTail: string
 }
 
 /**
- * Parse JSON output from local AI CLIs (`agy --output-format json`, `claude --output-format json`, etc.)
+ * Incremental NDJSON accumulator for `agy --output-format stream-json` (and legacy single-line JSON fallback).
+ * - Immediately captures `conversation_id` from Frame 1 (`init` / `step_update` / `result`).
+ * - Bounds raw stdout & `text_delta` retention so >2 MB of intermediate deltas never drops the final `result` frame.
+ * - Drops raw intermediate frames in-memory and falls back safely to `parseRunnerJsonOutput` on non-stream output.
+ */
+export class StreamJsonTurnAccumulator {
+  private readonly onConversationId?: (conversationId: string) => void
+  private readonly maxDeltaChars: number
+  private readonly maxStdoutChars: number
+
+  private lineBuffer = ''
+  private rawStdoutTail = ''
+  private textDeltaBuffer = ''
+  private conversationId: string | null = null
+  private sawResultFrame = false
+  private status: string | undefined
+  private numTurns: number | undefined
+  private durationSeconds: number | undefined
+  private responseText: string | undefined
+  private errorText: string | undefined
+  private usage: RunnerTurnUsage | undefined
+  private latestStepUsage: RunnerTurnUsage | undefined
+
+  constructor(options: StreamJsonTurnAccumulatorOptions = {}) {
+    this.onConversationId = options.onConversationId
+    this.maxDeltaChars = Math.max(4096, options.maxDeltaChars ?? 256 * 1024)
+    this.maxStdoutChars = Math.max(4096, options.maxStdoutChars ?? 256 * 1024)
+  }
+
+  getConversationId(): string | null {
+    return this.conversationId
+  }
+
+  feed(chunk: string): void {
+    if (!chunk) return
+    this.appendBoundedStdout(chunk)
+    this.lineBuffer += chunk
+    const lines = this.lineBuffer.split(/\r?\n/)
+    this.lineBuffer = lines.pop() ?? ''
+    for (const line of lines) {
+      this.processLine(line)
+    }
+  }
+
+  flush(): void {
+    if (this.lineBuffer.trim()) {
+      this.processLine(this.lineBuffer)
+    }
+    this.lineBuffer = ''
+  }
+
+  finalize(): FinalizedStreamJsonTurn {
+    this.flush()
+    if (this.sawResultFrame) {
+      return {
+        conversationId: this.conversationId,
+        status: this.status,
+        numTurns: this.numTurns,
+        durationSeconds: this.durationSeconds,
+        responseText: this.responseText ?? (this.textDeltaBuffer || undefined),
+        usage: this.usage ?? this.latestStepUsage,
+        sawResultFrame: true,
+        ...(this.errorText ? { errorText: this.errorText } : {}),
+        rawStdoutTail: this.rawStdoutTail,
+      }
+    }
+
+    const fallback = parseRunnerJsonOutput(this.rawStdoutTail)
+    return {
+      ...fallback,
+      conversationId: fallback.conversationId ?? this.conversationId,
+      responseText: fallback.responseText ?? (this.textDeltaBuffer || undefined),
+      usage: fallback.usage ?? this.latestStepUsage,
+      sawResultFrame: false,
+      rawStdoutTail: this.rawStdoutTail,
+    }
+  }
+
+  private appendBoundedStdout(chunk: string): void {
+    const combined = this.rawStdoutTail + chunk
+    if (combined.length <= this.maxStdoutChars) {
+      this.rawStdoutTail = combined
+    } else {
+      this.rawStdoutTail = combined.slice(combined.length - this.maxStdoutChars)
+    }
+  }
+
+  private captureConversationId(rawId: unknown): void {
+    if (typeof rawId !== 'string') return
+    const trimmed = rawId.trim()
+    if (!trimmed) return
+    if (this.conversationId !== trimmed) {
+      this.conversationId = trimmed
+      this.onConversationId?.(trimmed)
+    }
+  }
+
+  private processLine(rawLine: string): void {
+    const trimmed = rawLine.trim()
+    if (!trimmed || !trimmed.startsWith('{')) return
+    let parsed: Record<string, unknown>
+    try {
+      const val = JSON.parse(trimmed)
+      if (!val || typeof val !== 'object' || Array.isArray(val)) return
+      parsed = val as Record<string, unknown>
+    } catch {
+      return
+    }
+
+    const stepUpdate =
+      parsed.step_update &&
+      typeof parsed.step_update === 'object' &&
+      !Array.isArray(parsed.step_update)
+        ? (parsed.step_update as Record<string, unknown>)
+        : null
+    const resObj =
+      parsed.result && typeof parsed.result === 'object' && !Array.isArray(parsed.result)
+        ? (parsed.result as Record<string, unknown>)
+        : null
+
+    this.captureConversationId(
+      parsed.conversation_id ??
+        parsed.conversationId ??
+        stepUpdate?.conversation_id ??
+        stepUpdate?.conversationId ??
+        resObj?.conversation_id ??
+        resObj?.conversationId ??
+        parsed.session_id ??
+        parsed.sessionId,
+    )
+
+    if (parsed.event === 'step_update' && stepUpdate) {
+      if (typeof stepUpdate.text_delta === 'string' && stepUpdate.text_delta.length > 0) {
+        const remaining = this.maxDeltaChars - this.textDeltaBuffer.length
+        if (remaining > 0) {
+          this.textDeltaBuffer += stepUpdate.text_delta.slice(0, remaining)
+        }
+      }
+      const stepUsage = parseUsageObject(stepUpdate.usage)
+      if (stepUsage) {
+        this.latestStepUsage = stepUsage
+      }
+      return
+    }
+
+    if (parsed.event === 'result') {
+      this.sawResultFrame = true
+      const target = resObj ?? parsed
+      this.captureConversationId(
+        target.conversation_id ?? target.conversationId ?? parsed.conversation_id,
+      )
+      if (typeof target.status === 'string') {
+        this.status = target.status
+      }
+      if (typeof target.num_turns === 'number') {
+        this.numTurns = target.num_turns
+      }
+      if (typeof target.duration_seconds === 'number') {
+        this.durationSeconds = target.duration_seconds
+      }
+      if (typeof target.response === 'string') {
+        this.responseText = target.response
+      }
+      if (typeof target.error === 'string' && target.error.trim()) {
+        this.errorText = target.error.trim()
+      }
+      const resultUsage = parseUsageObject(target.usage ?? parsed.usage)
+      if (resultUsage) {
+        this.usage = resultUsage
+      }
+    }
+  }
+}
+
+/**
+ * Parse JSON output from local AI CLIs (`agy --output-format stream-json`, `claude --output-format json`, etc.)
  * to extract persistent conversation/session IDs and optional stdout token usage.
  */
 export function parseRunnerJsonOutput(stdout: string): ParsedRunnerJsonOutput {
@@ -772,6 +823,12 @@ export function parseRunnerJsonOutput(stdout: string): ParsedRunnerJsonOutput {
     try {
       const parsed = JSON.parse(candidate) as Record<string, unknown>
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      const stepUpdate =
+        parsed.step_update &&
+        typeof parsed.step_update === 'object' &&
+        !Array.isArray(parsed.step_update)
+          ? (parsed.step_update as Record<string, unknown>)
+          : null
       const target =
         parsed.event === 'result' &&
         parsed.result &&
@@ -785,6 +842,8 @@ export function parseRunnerJsonOutput(stdout: string): ParsedRunnerJsonOutput {
         target.conversationId ??
         target.session_id ??
         target.sessionId ??
+        stepUpdate?.conversation_id ??
+        stepUpdate?.conversationId ??
         parsed.conversation_id
       const conversationId =
         typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null
@@ -793,7 +852,7 @@ export function parseRunnerJsonOutput(stdout: string): ParsedRunnerJsonOutput {
       const durationSeconds =
         typeof target.duration_seconds === 'number' ? target.duration_seconds : undefined
       const responseText = typeof target.response === 'string' ? target.response : undefined
-      const usage = parseUsageObject(target.usage ?? parsed.usage)
+      const usage = parseUsageObject(target.usage ?? parsed.usage ?? stepUpdate?.usage)
       if (conversationId || status !== undefined || numTurns !== undefined || usage !== undefined) {
         return { conversationId, status, numTurns, durationSeconds, responseText, usage }
       }
@@ -885,6 +944,9 @@ function buildRunnerEnv(
     AR_STUDIO_NOTES_FILE: path.join(req.sandboxDir, STUDIO_NOTES_FILENAME),
     AR_STUDIO_STATUS_FILE: path.join(req.sandboxDir, STUDIO_STATUS_FILENAME),
     AR_LAST_EVENT_SEQ: String(req.lastEventSeq),
+    AR_CLI_STREAM_PROFILE_JSON: JSON.stringify(
+      req.cliStreamProfile ?? resolveCliStreamProfile(null),
+    ),
   }
   const effectiveProfile = req.isolationProfileId ?? config.isolationProfileId
   if (effectiveProfile) {
@@ -909,7 +971,11 @@ export function buildRunnerCommand(
 
   if (config.runner === 'agy') {
     const command = config.agyBin || 'agy'
-    const args: string[] = ['-p', inlinePrompt]
+    const useShell = shouldUseShellForBinary(command)
+    const agyPrompt = useShell
+      ? `"Process turn (${req.reason}) for project ${req.project.id}. Read instructions from ${req.promptFile} and exit without calling container_wait_reply."`
+      : inlinePrompt
+    const args: string[] = ['-p', agyPrompt]
     if (req.conversationId) {
       args.push('--conversation', req.conversationId)
     }
@@ -917,21 +983,21 @@ export function buildRunnerCommand(
     if (config.agySkipPermissions) {
       args.push('--dangerously-skip-permissions')
     }
-    args.push('--output-format', 'json')
+    args.push('--output-format', 'stream-json')
     if (effectiveModel) {
-      args.push('--model', effectiveModel)
+      args.push('--model', useShell ? `"${effectiveModel}"` : effectiveModel)
     }
     if (effectiveEffort) {
       args.push('--effort', effectiveEffort)
     }
-    args.push('--add-dir', req.sandboxDir)
+    args.push('--add-dir', useShell ? `"${req.sandboxDir}"` : req.sandboxDir)
     if (config.agyNoServer || req.lane === 'worker') {
       args.push('--no-server')
     }
     return {
       command,
       args,
-      shell: shouldUseShellForBinary(command),
+      shell: useShell,
       cwd: req.sandboxDir,
       env,
     }
@@ -1038,6 +1104,7 @@ interface WarmFrontdeskSession {
   child: ChildProcess
   conversationId: string | null
   buffer: string
+  stdoutDecoder: StringDecoder
   stderrBuffer: string
   idleTimer: ReturnType<typeof setTimeout> | null
   closed: boolean
@@ -1135,6 +1202,7 @@ export class AgyWarmFrontdeskPool {
       child,
       conversationId: req.conversationId,
       buffer: '',
+      stdoutDecoder: new StringDecoder('utf8'),
       stderrBuffer: '',
       idleTimer: null,
       closed: false,
@@ -1142,7 +1210,7 @@ export class AgyWarmFrontdeskPool {
     }
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      session.buffer += chunk.toString('utf8')
+      session.buffer += session.stdoutDecoder.write(chunk)
       const lines = session.buffer.split(/\r?\n/)
       session.buffer = lines.pop() ?? ''
       for (const line of lines) {
@@ -1179,6 +1247,17 @@ export class AgyWarmFrontdeskPool {
     })
 
     child.once('close', (code, signal) => {
+      const trailing = session.stdoutDecoder.end()
+      if (trailing) {
+        session.buffer += trailing
+      }
+      if (session.buffer.trim()) {
+        const remainingLines = session.buffer.split(/\r?\n/)
+        session.buffer = ''
+        for (const line of remainingLines) {
+          this.handleStdoutLine(session, line)
+        }
+      }
       session.closed = true
       if (this.sessions.get(session.projectId) === session) {
         this.sessions.delete(session.projectId)
@@ -1222,8 +1301,16 @@ export class AgyWarmFrontdeskPool {
     } catch {
       return
     }
-    if (typeof parsed.conversation_id === 'string' && parsed.conversation_id.trim()) {
-      session.conversationId = parsed.conversation_id.trim()
+    const stepUpdateObj =
+      parsed.step_update &&
+      typeof parsed.step_update === 'object' &&
+      !Array.isArray(parsed.step_update)
+        ? (parsed.step_update as Record<string, unknown>)
+        : null
+    const rawEarlyConvId =
+      parsed.conversation_id ?? stepUpdateObj?.conversation_id ?? stepUpdateObj?.conversationId
+    if (typeof rawEarlyConvId === 'string' && rawEarlyConvId.trim()) {
+      session.conversationId = rawEarlyConvId.trim()
     }
     if (parsed.event !== 'result') return
 
@@ -2856,6 +2943,9 @@ export function formatEventForPrompt(event: ProjectEvent): string {
       `  Payload: ${JSON.stringify(p.payload)}`,
     ].join('\n')
   }
+  if (p.kind === 'subagent_tree') {
+    return `${header} [subagent_tree] root=${p.rootConversationId} tier=${p.tier} totalNodes=${p.totalNodes} truncated=${p.truncated}`
+  }
   return `${header} [card] cardId=${p.cardId} type=${p.card.type} status=${p.status}`
 }
 
@@ -3655,8 +3745,10 @@ export class AgentWatchDaemon {
       payload: ReportProjectUsageRequest
       conversationId: string | null
       maxStepIndex: number | null
+      nextCursors: Record<string, number> | null
     }>
   >()
+  private readonly activeTurnBudgets = new Map<string, TurnEdgeBudget>()
   private readonly sseSubscriptions = new Map<
     string,
     { controller: AbortController; promise: Promise<void> }
@@ -3681,6 +3773,8 @@ export class AgentWatchDaemon {
   private lastBridgeLatencyMs: number | null = null
   private lastPollError: string | null = null
   private lastWorkerError: { message: string; at: number } | null = null
+  private cumulativeEdgeFilteredBytesSaved = 0
+  private lastSubagentRunsCount = 0
 
   constructor(options: AgentWatchDaemonOptions) {
     this.config = options.config
@@ -3851,6 +3945,8 @@ export class AgentWatchDaemon {
       this.agentProfileCache?.recipe?.trim() || this.containerCache?.id?.trim() || null
     const profileVersion =
       this.agentProfileCache?.bundleVersion?.trim() || this.containerCache?.version?.trim() || null
+    const streamProfile = this.getEffectiveCliStreamProfile()
+    const traffic = this.getClientTrafficStats()
 
     return {
       runner: this.config.runner,
@@ -3872,8 +3968,38 @@ export class AgentWatchDaemon {
         activeFrontdeskRuns: this.frontdeskActiveRuns.size,
         sseSubscriptions: this.sseSubscriptions.size,
         warmFrontdeskSessions: this.warmFrontdeskPool.getWarmProjectIds().length,
+        cliStreamTier: streamProfile.tier,
+        edgeFilteredBytesSaved: this.cumulativeEdgeFilteredBytesSaved,
+        trafficBytesIn: traffic.bytesIn,
+        trafficBytesOut: traffic.bytesOut,
+        subagentRunsCount: this.lastSubagentRunsCount,
       },
     }
+  }
+
+  getEffectiveCliStreamProfile(): CliStreamProfile {
+    return resolveCliStreamProfile(
+      this.agentProfileCache?.cliStreamProfile ??
+        this.containerCache?.agentProfile?.cliStreamProfile ??
+        null,
+    )
+  }
+
+  private getClientTrafficStats(): { bytesIn: number; bytesOut: number } {
+    if (typeof this.client.getTrafficStats === 'function') {
+      return this.client.getTrafficStats()
+    }
+    return { bytesIn: 0, bytesOut: 0 }
+  }
+
+  private resolveProjectTurnBudget(projectId: string, laneKey?: string): TurnEdgeBudget {
+    if (laneKey) {
+      const keyed = this.activeTurnBudgets.get(`${projectId}:${laneKey}`)
+      if (keyed) return keyed
+    }
+    const existing = this.activeTurnBudgets.get(projectId)
+    if (existing) return existing
+    return new TurnEdgeBudget(this.getEffectiveCliStreamProfile().maxPayloadBytesPerTurn)
   }
 
   private get maxConcurrentFrontdesk(): number {
@@ -4264,6 +4390,8 @@ export class AgentWatchDaemon {
       summary?: string | null
       startedAt?: string | null
       coordinatorStage?: CoordinatorReceiptStage | null
+      lane?: WatchLane
+      budget?: TurnEdgeBudget
     } = {},
   ): Promise<void> {
     if (typeof this.client.updateStudioStatus !== 'function') return
@@ -4321,15 +4449,34 @@ export class AgentWatchDaemon {
       ...(sanitizedSpecialists.length > 0 ? { specialists: sanitizedSpecialists } : {}),
     }
 
-    await this.client.updateStudioStatus(projectId, payload).catch(() => {})
+    const profile = this.getEffectiveCliStreamProfile()
+    const budget = opts.budget ?? this.resolveProjectTurnBudget(projectId, opts.lane)
+    const prevSaved = budget.bytesSaved
+    const filtered = filterStudioStatusUpdate(payload, profile, budget, {
+      secrets: this.secretsToRedact,
+    })
+    this.cumulativeEdgeFilteredBytesSaved += Math.max(0, budget.bytesSaved - prevSaved)
+    if (!filtered) return
+
+    await this.client.updateStudioStatus(projectId, filtered).catch(() => {})
   }
 
   private async postTeamEventGuarded(
     projectId: string,
     input: Parameters<AgentBridgeClient['postEvent']>[1],
+    budget?: TurnEdgeBudget,
   ): Promise<void> {
     if (typeof this.client.postEvent !== 'function') return
-    await this.client.postEvent(projectId, input).catch(() => {})
+    const profile = this.getEffectiveCliStreamProfile()
+    const laneHint = 'lane' in input.payload ? input.payload.lane : undefined
+    const activeBudget = budget ?? this.resolveProjectTurnBudget(projectId, laneHint)
+    const prevSaved = activeBudget.bytesSaved
+    const filtered = filterOutboundTurnEvent(input, profile, activeBudget, {
+      secrets: this.secretsToRedact,
+    })
+    this.cumulativeEdgeFilteredBytesSaved += Math.max(0, activeBudget.bytesSaved - prevSaved)
+    if (!filtered) return
+    await this.client.postEvent(projectId, filtered).catch(() => {})
   }
 
   private async emitCoordinatorStage(params: {
@@ -4340,6 +4487,7 @@ export class AgentWatchDaemon {
     specialistCount?: number
     waveId?: string
     lane: WatchLane
+    budget?: TurnEdgeBudget
   }): Promise<void> {
     const activeWorkerCount = this.getProjectActiveWorkerCount(params.project.id)
     const teamState = this.getOrInitProjectTeamState(params.project.id)
@@ -4351,6 +4499,8 @@ export class AgentWatchDaemon {
       summary: keepRunning ? (teamState.summary ?? params.project.studioStatus?.summary ?? null) : null,
       startedAt: keepRunning ? (teamState.startedAt ?? params.project.studioStatus?.startedAt ?? null) : null,
       coordinatorStage: params.stage,
+      lane: params.lane,
+      budget: params.budget,
     })
 
     if (!this.emitCoordinatorReceipts) return
@@ -4360,24 +4510,28 @@ export class AgentWatchDaemon {
       resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
     )
 
-    await this.postTeamEventGuarded(params.project.id, {
-      idempotencyKey: `rcpt:${params.stage}:${params.project.id}:${params.replyToSeq}`,
-      actor: {
-        name: coordinatorLabel,
-        agentRole: assemblerProfile.id,
-        agentLabel: coordinatorLabel,
-        ...(params.waveId ? { waveId: params.waveId } : {}),
+    await this.postTeamEventGuarded(
+      params.project.id,
+      {
+        idempotencyKey: `rcpt:${params.stage}:${params.project.id}:${params.replyToSeq}`,
+        actor: {
+          name: coordinatorLabel,
+          agentRole: assemblerProfile.id,
+          agentLabel: coordinatorLabel,
+          ...(params.waveId ? { waveId: params.waveId } : {}),
+        },
+        payload: {
+          kind: 'coordinator_receipt',
+          stage: params.stage,
+          ...(params.replyToSeq > 0 ? { replyToSeq: params.replyToSeq } : {}),
+          summary: cleanSummary,
+          ...(params.specialistCount !== undefined ? { specialistCount: params.specialistCount } : {}),
+          ...(params.waveId ? { waveId: params.waveId } : {}),
+          lane: params.lane === 'single' ? 'frontdesk' : params.lane,
+        },
       },
-      payload: {
-        kind: 'coordinator_receipt',
-        stage: params.stage,
-        ...(params.replyToSeq > 0 ? { replyToSeq: params.replyToSeq } : {}),
-        summary: cleanSummary,
-        ...(params.specialistCount !== undefined ? { specialistCount: params.specialistCount } : {}),
-        ...(params.waveId ? { waveId: params.waveId } : {}),
-        lane: params.lane === 'single' ? 'frontdesk' : params.lane,
-      },
-    })
+      params.budget,
+    )
   }
 
   private async countPendingWaveDispatches(sandboxDir: string, waveId: string): Promise<{
@@ -4667,23 +4821,25 @@ export class AgentWatchDaemon {
     if (existingState && Object.prototype.hasOwnProperty.call(existingState.transcriptCursors, conversationId)) {
       return existingState.transcriptCursors[conversationId]!
     }
-    // Pre-existing conversationId absent from transcriptCursors -> snapshot current highest step_index
-    // BEFORE invoking the runner so upgrading watch never retroactively bills historic steps!
-    const snapshot = await extractAgyTranscriptSteps(conversationId, -1, { retryDelaysMs: [0] })
-    const baseline = snapshot.foundFile && snapshot.maxStepIndex >= 0 ? snapshot.maxStepIndex : -1
-    await this.updateWatchStateAtomic(projectId, (cur) => {
-      if (Object.prototype.hasOwnProperty.call(cur.transcriptCursors, conversationId)) {
-        return cur
-      }
-      return {
-        ...cur,
-        transcriptCursors: {
-          ...cur.transcriptCursors,
-          [conversationId]: baseline,
-        },
-      }
+    // Pre-existing conversationId absent from transcriptCursors -> recursively snapshot current
+    // highest step_index across root + any pre-existing child subagent transcripts BEFORE invoking runner!
+    const baselineCursors = await collectBaselineTreeCursors({
+      rootConversationId: conversationId,
+      existingCursors: existingState?.transcriptCursors ?? {},
+      retryDelaysMs: [0],
     })
-    return baseline
+    await this.updateWatchStateAtomic(projectId, (cur) => {
+      const merged = { ...cur.transcriptCursors }
+      let changed = false
+      for (const [convId, cursor] of Object.entries(baselineCursors)) {
+        if (!Object.prototype.hasOwnProperty.call(merged, convId)) {
+          merged[convId] = cursor
+          changed = true
+        }
+      }
+      return changed ? { ...cur, transcriptCursors: merged } : cur
+    })
+    return baselineCursors[conversationId] ?? -1
   }
 
   private enqueueDirtyUsageReport(
@@ -4692,6 +4848,7 @@ export class AgentWatchDaemon {
       payload: ReportProjectUsageRequest
       conversationId: string | null
       maxStepIndex: number | null
+      nextCursors: Record<string, number> | null
     },
   ): void {
     let list = this.dirtyUsageProjects.get(projectId)
@@ -4712,7 +4869,16 @@ export class AgentWatchDaemon {
         try {
           const res = await this.client.reportUsage(projectId, item.payload)
           this.knownProjects.set(projectId, res.project)
-          if (item.conversationId && item.maxStepIndex !== null) {
+          if (item.nextCursors && Object.keys(item.nextCursors).length > 0) {
+            const nextCursors = item.nextCursors
+            await this.updateWatchStateAtomic(projectId, (cur) => {
+              const merged = { ...cur.transcriptCursors }
+              for (const [cid, val] of Object.entries(nextCursors)) {
+                merged[cid] = Math.max(merged[cid] ?? -1, val)
+              }
+              return { ...cur, transcriptCursors: merged }
+            })
+          } else if (item.conversationId && item.maxStepIndex !== null) {
             const convId = item.conversationId
             const maxStep = item.maxStepIndex
             await this.updateWatchStateAtomic(projectId, (cur) => ({
@@ -4732,7 +4898,7 @@ export class AgentWatchDaemon {
             idempotencyKey: item.payload.idempotencyKey,
             deltaBillableTokens: res.deltaBillableTokens,
             chargedCredits: res.chargedCredits,
-            quotaStatus: res.usageSummary.quotaStatus,
+            quotaStatus: res.usageSummary?.quotaStatus ?? 'unknown',
           })
         } catch (err) {
           if (err instanceof BridgeHttpError && err.status === 404) {
@@ -4767,14 +4933,103 @@ export class AgentWatchDaemon {
     result: RunnerTurnResult
     turnKey: string
     model?: string
+    streamProfile?: CliStreamProfile
+    turnBudget?: TurnEdgeBudget
+    role?: string
+    waveId?: string
   }): Promise<Project | null> {
     const { projectId, lane, conversationId, baselineCursor, result, turnKey, model } = params
     const eventLane = lane === 'single' ? undefined : lane
+    const streamProfile = params.streamProfile ?? this.getEffectiveCliStreamProfile()
+    const turnBudget =
+      params.turnBudget ?? new TurnEdgeBudget(streamProfile.maxPayloadBytesPerTurn)
 
     let payload: ReportProjectUsageRequest | null = null
     let maxStepIndex: number | null = null
+    let nextCursors: Record<string, number> | null = null
+    let subagentRunsCount = 0
+    let foundRootTranscript = false
+
+    if (this.config.runner === 'agy' && conversationId) {
+      const currentState = await readWatchState(
+        this.config.workDir,
+        projectId,
+        this.getSandboxOptions(),
+      )
+      const existingCursors: Record<string, number> = {
+        ...(currentState?.transcriptCursors ?? {}),
+      }
+      existingCursors[conversationId] = Math.max(
+        baselineCursor,
+        existingCursors[conversationId] ?? -1,
+      )
+
+      const treeResult = await collectAgySubagentTreeUsage({
+        projectId,
+        rootConversationId: conversationId,
+        cursors: existingCursors,
+        retryDelaysMs: this.customRunnerExecutor ? [0] : undefined,
+        rootRole: params.role ?? (lane === 'frontdesk' ? 'coordinator' : 'worker'),
+        rootModel: model,
+      })
+      foundRootTranscript = treeResult.foundRootFile
+      subagentRunsCount = treeResult.subagentRunsCount
+      if (subagentRunsCount > 0) {
+        this.lastSubagentRunsCount = Math.max(this.lastSubagentRunsCount, subagentRunsCount)
+      }
+
+      if (
+        streamProfile.includeSubagentTree &&
+        treeResult.foundRootFile &&
+        treeResult.treeSnapshot.totalNodes > 0 &&
+        typeof this.client.postEvent === 'function'
+      ) {
+        const prevSaved = turnBudget.bytesSaved
+        const treeEvent = buildFilteredSubagentTreeEvent(
+          treeResult.treeSnapshot,
+          streamProfile,
+          turnBudget,
+          {
+            ...(params.waveId ? { waveId: params.waveId } : {}),
+            ...(eventLane ? { lane: eventLane } : {}),
+            secrets: this.secretsToRedact,
+          },
+        )
+        this.cumulativeEdgeFilteredBytesSaved += Math.max(0, turnBudget.bytesSaved - prevSaved)
+        if (treeEvent) {
+          await this.client
+            .postEvent(projectId, { payload: treeEvent })
+            .catch(() => {})
+        }
+      }
+
+      if (treeResult.foundRootFile && treeResult.conversationSteps.length > 0) {
+        const isSingleRootOnly =
+          treeResult.conversationSteps.length === 1 &&
+          treeResult.conversationSteps[0]!.conversationId === conversationId
+        nextCursors = treeResult.nextCursors
+        maxStepIndex = nextCursors[conversationId] ?? null
+        payload = {
+          idempotencyKey: treeResult.idempotencyKey!,
+          ...(eventLane ? { lane: eventLane } : {}),
+          runner: 'agy',
+          model,
+          conversationId,
+          turnCount: 1,
+          inputTokens: treeResult.totals.inputTokens,
+          cacheReadTokens: treeResult.totals.cacheReadTokens,
+          outputTokens: treeResult.totals.outputTokens,
+          ...(isSingleRootOnly ? { steps: treeResult.conversationSteps[0]!.steps } : {}),
+          conversationSteps: treeResult.conversationSteps,
+          subagentRunsCount: treeResult.subagentRunsCount,
+          byModel: treeResult.byModel,
+        }
+      }
+    }
 
     if (
+      !payload &&
+      !foundRootTranscript &&
       result.usage &&
       (result.usage.inputTokens > 0 ||
         (result.usage.cacheReadTokens ?? 0) > 0 ||
@@ -4791,33 +5046,6 @@ export class AgentWatchDaemon {
         cacheReadTokens: result.usage.cacheReadTokens ?? 0,
         outputTokens: result.usage.outputTokens,
       }
-    } else if (this.config.runner === 'agy' && conversationId) {
-      const currentState = await readWatchState(
-        this.config.workDir,
-        projectId,
-        this.getSandboxOptions(),
-      )
-      const cursor = Math.max(
-        baselineCursor,
-        currentState?.transcriptCursors?.[conversationId] ?? -1,
-      )
-      const extracted = await extractAgyTranscriptSteps(conversationId, cursor, {
-        retryDelaysMs: this.customRunnerExecutor ? [0] : [0, 150, 300],
-      })
-      if (extracted.steps.length > 0) {
-        const firstIdx = extracted.steps[0]!.stepIndex
-        const lastIdx = extracted.steps[extracted.steps.length - 1]!.stepIndex
-        maxStepIndex = extracted.maxStepIndex
-        payload = {
-          idempotencyKey: `agy:${projectId}:${conversationId}:${firstIdx}-${lastIdx}`,
-          ...(eventLane ? { lane: eventLane } : {}),
-          runner: 'agy',
-          model,
-          conversationId,
-          turnCount: 1,
-          steps: extracted.steps,
-        }
-      }
     }
 
     if (!payload) {
@@ -4827,7 +5055,16 @@ export class AgentWatchDaemon {
     try {
       const res = await this.client.reportUsage(projectId, payload)
       this.knownProjects.set(projectId, res.project)
-      if (conversationId && maxStepIndex !== null) {
+      if (nextCursors && Object.keys(nextCursors).length > 0) {
+        const finalCursors = nextCursors
+        await this.updateWatchStateAtomic(projectId, (cur) => {
+          const merged = { ...cur.transcriptCursors }
+          for (const [cid, val] of Object.entries(finalCursors)) {
+            merged[cid] = Math.max(merged[cid] ?? -1, val)
+          }
+          return { ...cur, transcriptCursors: merged }
+        })
+      } else if (conversationId && maxStepIndex !== null) {
         const finalMax = maxStepIndex
         await this.updateWatchStateAtomic(projectId, (cur) => ({
           ...cur,
@@ -4841,14 +5078,20 @@ export class AgentWatchDaemon {
         this.warmFrontdeskPool.closeProject(projectId)
         this.heartbeats.stop(projectId)
       }
+      const trafficStats = this.getClientTrafficStats()
       this.log('INFO', 'usage_reported', {
         projectId,
         lane,
         appliedSteps: res.appliedSteps,
         deltaBillableTokens: res.deltaBillableTokens,
         chargedCredits: res.chargedCredits,
-        quotaStatus: res.usageSummary.quotaStatus,
+        quotaStatus: res.usageSummary?.quotaStatus ?? 'unknown',
         deduplicated: res.deduplicated,
+        subagentRunsCount,
+        cliStreamTier: streamProfile.tier,
+        edgeFilteredBytesSaved: turnBudget.bytesSaved,
+        trafficBytesIn: trafficStats.bytesIn,
+        trafficBytesOut: trafficStats.bytesOut,
       })
       return res.project
     } catch (err) {
@@ -4856,7 +5099,12 @@ export class AgentWatchDaemon {
         err instanceof Error ? err.message : String(err),
         this.secretsToRedact,
       )
-      this.enqueueDirtyUsageReport(projectId, { payload, conversationId, maxStepIndex })
+      this.enqueueDirtyUsageReport(projectId, {
+        payload,
+        conversationId,
+        maxStepIndex,
+        nextCursors,
+      })
       this.log('WARN', 'usage_report_deferred', {
         projectId,
         lane,
@@ -5594,6 +5842,11 @@ export class AgentWatchDaemon {
       },
     )
 
+    const streamProfile = this.getEffectiveCliStreamProfile()
+    const turnBudget = new TurnEdgeBudget(streamProfile.maxPayloadBytesPerTurn)
+    this.activeTurnBudgets.set(project.id, turnBudget)
+    this.activeTurnBudgets.set(`${project.id}:${lane}`, turnBudget)
+
     let turnTempDir: string | null = null
     try {
       // 1. Claim project (or renew lease if already owned by this agent)
@@ -5620,6 +5873,7 @@ export class AgentWatchDaemon {
         replyToSeq: targetSeq,
         summary: '已接收请求，正在整理上下文',
         lane,
+        budget: turnBudget,
       })
 
       // 2. Prepare Cloud-First workspace manifest (zero full-dir disk sync in cloud_mcp mode!)
@@ -5708,6 +5962,7 @@ export class AgentWatchDaemon {
         replyToSeq: targetSeq,
         summary: '正在查看需求并安排协作',
         lane,
+        budget: turnBudget,
       })
 
       // 4. Invoke AI CLI runner (using warm stream-json pool for `agy` Frontdesk when enabled)
@@ -5730,6 +5985,7 @@ export class AgentWatchDaemon {
           model: effectiveModel,
           isolationProfileId: this.effectiveIsolationProfileId,
           strictIsolation: this.config.strictIsolation,
+          cliStreamProfile: streamProfile,
           newCustomerEvents,
           lastEventSeq: targetSeq,
         },
@@ -5750,6 +6006,9 @@ export class AgentWatchDaemon {
           result,
           turnKey,
           model: effectiveModel,
+          streamProfile,
+          turnBudget,
+          role: lane === 'frontdesk' ? 'coordinator' : 'agent',
         })) ??
         this.knownProjects.get(project.id) ??
         claimed.project
@@ -5790,6 +6049,7 @@ export class AgentWatchDaemon {
         )
         this.frontdeskRetryState.delete(project.id)
 
+        const trafficStats = this.getClientTrafficStats()
         this.log('INFO', 'run_finish', {
           projectId: project.id,
           lane,
@@ -5799,6 +6059,11 @@ export class AgentWatchDaemon {
           conversationId: nextConversationId ?? 'none',
           lastHandledSeq: updatedState.lastHandledSeq,
           turnCount: updatedState.turnCount,
+          cliStreamTier: streamProfile.tier,
+          edgeFilteredBytesSaved: turnBudget.bytesSaved,
+          trafficBytesIn: trafficStats.bytesIn,
+          trafficBytesOut: trafficStats.bytesOut,
+          subagentRunsCount: this.lastSubagentRunsCount,
         })
 
         // 5. In dual mode, check for studio dispatch written by Frontdesk (or safety-net milestone!)
@@ -5941,6 +6206,12 @@ export class AgentWatchDaemon {
         error: msg.slice(0, 300),
       })
     } finally {
+      if (this.activeTurnBudgets.get(project.id) === turnBudget) {
+        this.activeTurnBudgets.delete(project.id)
+      }
+      if (this.activeTurnBudgets.get(`${project.id}:${lane}`) === turnBudget) {
+        this.activeTurnBudgets.delete(`${project.id}:${lane}`)
+      }
       if (turnTempDir) {
         await rm(turnTempDir, { recursive: true, force: true }).catch(() => {})
       }
@@ -6776,6 +7047,11 @@ export class AgentWatchDaemon {
     let targetFileId: string | undefined = starterInfo?.fileId ?? undefined
     let targetFilename: string | undefined = starterInfo?.filename
 
+    const streamProfile = this.getEffectiveCliStreamProfile()
+    const turnBudget = new TurnEdgeBudget(streamProfile.maxPayloadBytesPerTurn)
+    this.activeTurnBudgets.set(project.id, turnBudget)
+    this.activeTurnBudgets.set(`${project.id}:worker`, turnBudget)
+
     let workerTurnTempDir: string | null = null
     try {
       // 1. Ensure active project lease & heartbeat while background studio works
@@ -6889,57 +7165,67 @@ export class AgentWatchDaemon {
         taskType: dispatch.taskType,
         summary: cleanDispatchSummary,
         startedAt: startedAtIso,
+        lane: 'worker',
+        budget: turnBudget,
       })
 
       if (isSpecialistJob) {
         const safeWave = dispatch.waveId ? sanitizeSegment(dispatch.waveId) : undefined
-        await this.postTeamEventGuarded(project.id, {
-          actor: {
-            name: specialistLabel,
-            agentRole: roleKey,
-            agentLabel: specialistLabel,
-            ...(safeWave ? { waveId: safeWave } : {}),
-            dispatchId,
+        await this.postTeamEventGuarded(
+          project.id,
+          {
+            actor: {
+              name: specialistLabel,
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+            },
+            payload: {
+              kind: 'team_activity',
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              status: specialistStatus,
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+              taskType: dispatch.taskType,
+              ...(dispatch.targetScope ? { targetScope: dispatch.targetScope } : {}),
+              ...(starterInfo?.fileId ? { targetFileId: starterInfo.fileId } : {}),
+              ...(dispatch.annotationIds?.length ? { annotationIds: dispatch.annotationIds } : {}),
+              summary: `${specialistLabel}：${cleanDispatchSummary.slice(0, 240)}`,
+              lane: 'worker',
+            },
           },
-          payload: {
-            kind: 'team_activity',
-            agentRole: roleKey,
-            agentLabel: specialistLabel,
-            status: specialistStatus,
-            ...(safeWave ? { waveId: safeWave } : {}),
-            dispatchId,
-            taskType: dispatch.taskType,
-            ...(dispatch.targetScope ? { targetScope: dispatch.targetScope } : {}),
-            ...(starterInfo?.fileId ? { targetFileId: starterInfo.fileId } : {}),
-            ...(dispatch.annotationIds?.length ? { annotationIds: dispatch.annotationIds } : {}),
-            summary: `${specialistLabel}：${cleanDispatchSummary.slice(0, 240)}`,
-            lane: 'worker',
-          },
-        })
+          turnBudget,
+        )
 
-        await this.postTeamEventGuarded(project.id, {
-          actor: {
-            name: specialistLabel,
-            agentRole: roleKey,
-            agentLabel: specialistLabel,
-            ...(safeWave ? { waveId: safeWave } : {}),
-            dispatchId,
+        await this.postTeamEventGuarded(
+          project.id,
+          {
+            actor: {
+              name: specialistLabel,
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+            },
+            payload: {
+              kind: 'canvas_activity',
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              action: specialistStatus === 'reviewing' ? 'reviewing' : 'editing',
+              targetKind: 'file',
+              ...(targetFileId ? { targetId: targetFileId } : {}),
+              ...(targetFilename ? { filename: targetFilename } : {}),
+              ...(dispatch.annotationIds?.length ? { annotationIds: dispatch.annotationIds } : {}),
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+              summary: cleanDispatchSummary.slice(0, 200),
+              lane: 'worker',
+            },
           },
-          payload: {
-            kind: 'canvas_activity',
-            agentRole: roleKey,
-            agentLabel: specialistLabel,
-            action: specialistStatus === 'reviewing' ? 'reviewing' : 'editing',
-            targetKind: 'file',
-            ...(targetFileId ? { targetId: targetFileId } : {}),
-            ...(targetFilename ? { filename: targetFilename } : {}),
-            ...(dispatch.annotationIds?.length ? { annotationIds: dispatch.annotationIds } : {}),
-            ...(safeWave ? { waveId: safeWave } : {}),
-            dispatchId,
-            summary: cleanDispatchSummary.slice(0, 200),
-            lane: 'worker',
-          },
-        })
+          turnBudget,
+        )
 
         // Best-effort mark linked annotations as in_progress when specialist begins work
         if (dispatch.annotationIds?.length && typeof this.client.updateAnnotation === 'function') {
@@ -7037,6 +7323,7 @@ export class AgentWatchDaemon {
           model: effectiveModel,
           isolationProfileId: this.effectiveIsolationProfileId,
           strictIsolation: this.config.strictIsolation,
+          cliStreamProfile: streamProfile,
           dispatch,
           newCustomerEvents: [],
           lastEventSeq: claimed.project.lastEventSeq,
@@ -7057,6 +7344,10 @@ export class AgentWatchDaemon {
         result,
         turnKey: `${(watchState?.workerTurnCount ?? 0) + 1}:${dispatchId}:${dispatch.taskType}:${startedAt}`,
         model: effectiveModel,
+        streamProfile,
+        turnBudget,
+        role: roleKey,
+        waveId: safeWave,
       })
 
       if (ok) {
@@ -7110,51 +7401,59 @@ export class AgentWatchDaemon {
             teamState.phase = 'completed'
           }
 
-          await this.postTeamEventGuarded(project.id, {
-            actor: {
-              name: specialistLabel,
-              agentRole: roleKey,
-              agentLabel: specialistLabel,
-              ...(safeWave ? { waveId: safeWave } : {}),
-              dispatchId,
+          await this.postTeamEventGuarded(
+            project.id,
+            {
+              actor: {
+                name: specialistLabel,
+                agentRole: roleKey,
+                agentLabel: specialistLabel,
+                ...(safeWave ? { waveId: safeWave } : {}),
+                dispatchId,
+              },
+              payload: {
+                kind: 'team_activity',
+                agentRole: roleKey,
+                agentLabel: specialistLabel,
+                status: 'done',
+                ...(safeWave ? { waveId: safeWave } : {}),
+                dispatchId,
+                taskType: dispatch.taskType,
+                ...(dispatch.targetScope ? { targetScope: dispatch.targetScope } : {}),
+                summary: `${specialistLabel} 已完成：${cleanCompletionText.slice(0, 220)}`,
+                progress: 100,
+                lane: 'worker',
+              },
             },
-            payload: {
-              kind: 'team_activity',
-              agentRole: roleKey,
-              agentLabel: specialistLabel,
-              status: 'done',
-              ...(safeWave ? { waveId: safeWave } : {}),
-              dispatchId,
-              taskType: dispatch.taskType,
-              ...(dispatch.targetScope ? { targetScope: dispatch.targetScope } : {}),
-              summary: `${specialistLabel} 已完成：${cleanCompletionText.slice(0, 220)}`,
-              progress: 100,
-              lane: 'worker',
-            },
-          })
+            turnBudget,
+          )
 
-          await this.postTeamEventGuarded(project.id, {
-            actor: {
-              name: specialistLabel,
-              agentRole: roleKey,
-              agentLabel: specialistLabel,
-              ...(safeWave ? { waveId: safeWave } : {}),
-              dispatchId,
+          await this.postTeamEventGuarded(
+            project.id,
+            {
+              actor: {
+                name: specialistLabel,
+                agentRole: roleKey,
+                agentLabel: specialistLabel,
+                ...(safeWave ? { waveId: safeWave } : {}),
+                dispatchId,
+              },
+              payload: {
+                kind: 'canvas_activity',
+                agentRole: roleKey,
+                agentLabel: specialistLabel,
+                action: 'idle',
+                targetKind: 'file',
+                ...(targetFileId ? { targetId: targetFileId } : {}),
+                ...(targetFilename ? { filename: targetFilename } : {}),
+                ...(safeWave ? { waveId: safeWave } : {}),
+                dispatchId,
+                summary: `${specialistLabel} 已完成`,
+                lane: 'worker',
+              },
             },
-            payload: {
-              kind: 'canvas_activity',
-              agentRole: roleKey,
-              agentLabel: specialistLabel,
-              action: 'idle',
-              targetKind: 'file',
-              ...(targetFileId ? { targetId: targetFileId } : {}),
-              ...(targetFilename ? { filename: targetFilename } : {}),
-              ...(safeWave ? { waveId: safeWave } : {}),
-              dispatchId,
-              summary: `${specialistLabel} 已完成`,
-              lane: 'worker',
-            },
-          })
+            turnBudget,
+          )
 
           // After assemble completes, detect new/updated deliverable files and emit file_updated + canvas_activity(diff_ready)
           if (dispatch.taskType === 'assemble' && typeof this.client.getSandbox === 'function') {
@@ -7175,51 +7474,59 @@ export class AgentWatchDaemon {
                         version: starterInfo.versionLabel,
                       }
                     : undefined)
-                await this.postTeamEventGuarded(project.id, {
-                  actor: {
-                    name: specialistLabel,
-                    agentRole: roleKey,
-                    agentLabel: specialistLabel,
-                    ...(safeWave ? { waveId: safeWave } : {}),
-                    dispatchId,
+                await this.postTeamEventGuarded(
+                  project.id,
+                  {
+                    actor: {
+                      name: specialistLabel,
+                      agentRole: roleKey,
+                      agentLabel: specialistLabel,
+                      ...(safeWave ? { waveId: safeWave } : {}),
+                      dispatchId,
+                    },
+                    payload: {
+                      kind: 'file_updated',
+                      fileId: nf.id,
+                      filename: nf.filename,
+                      area: 'deliverables',
+                      ...(nf.version ? { version: nf.version } : {}),
+                      ...(prior ? { previousFileId: prior.id } : {}),
+                      ...(prior?.version ? { previousVersion: prior.version } : {}),
+                      agentRole: roleKey,
+                      agentLabel: specialistLabel,
+                      summary: `已更新交付物 ${nf.filename}`,
+                      ...(safeWave ? { waveId: safeWave } : {}),
+                      lane: 'worker',
+                    },
                   },
-                  payload: {
-                    kind: 'file_updated',
-                    fileId: nf.id,
-                    filename: nf.filename,
-                    area: 'deliverables',
-                    ...(nf.version ? { version: nf.version } : {}),
-                    ...(prior ? { previousFileId: prior.id } : {}),
-                    ...(prior?.version ? { previousVersion: prior.version } : {}),
-                    agentRole: roleKey,
-                    agentLabel: specialistLabel,
-                    summary: `已更新交付物 ${nf.filename}`,
-                    ...(safeWave ? { waveId: safeWave } : {}),
-                    lane: 'worker',
+                  turnBudget,
+                )
+                await this.postTeamEventGuarded(
+                  project.id,
+                  {
+                    actor: {
+                      name: specialistLabel,
+                      agentRole: roleKey,
+                      agentLabel: specialistLabel,
+                      ...(safeWave ? { waveId: safeWave } : {}),
+                      dispatchId,
+                    },
+                    payload: {
+                      kind: 'canvas_activity',
+                      agentRole: roleKey,
+                      agentLabel: specialistLabel,
+                      action: 'diff_ready',
+                      targetKind: 'file',
+                      targetId: nf.id,
+                      filename: nf.filename,
+                      ...(safeWave ? { waveId: safeWave } : {}),
+                      dispatchId,
+                      summary: `${nf.filename} 已生成新版对比`,
+                      lane: 'worker',
+                    },
                   },
-                })
-                await this.postTeamEventGuarded(project.id, {
-                  actor: {
-                    name: specialistLabel,
-                    agentRole: roleKey,
-                    agentLabel: specialistLabel,
-                    ...(safeWave ? { waveId: safeWave } : {}),
-                    dispatchId,
-                  },
-                  payload: {
-                    kind: 'canvas_activity',
-                    agentRole: roleKey,
-                    agentLabel: specialistLabel,
-                    action: 'diff_ready',
-                    targetKind: 'file',
-                    targetId: nf.id,
-                    filename: nf.filename,
-                    ...(safeWave ? { waveId: safeWave } : {}),
-                    dispatchId,
-                    summary: `${nf.filename} 已生成新版对比`,
-                    lane: 'worker',
-                  },
-                })
+                  turnBudget,
+                )
               }
             } catch {
               // non-fatal
@@ -7247,15 +7554,20 @@ export class AgentWatchDaemon {
             taskType: null,
             summary: completionSummary,
             startedAt: null,
+            lane: 'worker',
+            budget: turnBudget,
           })
         } else {
           await this.emitStructuredStudioStatus(project.id, {
             state: 'running',
             taskType: dispatch.taskType,
             summary: dispatch.summary,
+            lane: 'worker',
+            budget: turnBudget,
           })
         }
 
+        const trafficStats = this.getClientTrafficStats()
         this.log('INFO', 'worker_finish', {
           projectId: project.id,
           lane: 'worker',
@@ -7268,6 +7580,11 @@ export class AgentWatchDaemon {
           conversationId: nextWorkerConversationId ?? 'none',
           workerTurnCount: updatedState.workerTurnCount,
           queuedNext: queued,
+          cliStreamTier: streamProfile.tier,
+          edgeFilteredBytesSaved: turnBudget.bytesSaved,
+          trafficBytesIn: trafficStats.bytesIn,
+          trafficBytesOut: trafficStats.bytesOut,
+          subagentRunsCount: this.lastSubagentRunsCount,
         })
         if (this.lastWorkerError !== null) {
           this.lastWorkerError = null
@@ -7316,49 +7633,57 @@ export class AgentWatchDaemon {
             summary: errorText.slice(0, 200),
             updatedAt: finishedAtIso,
           })
-          await this.postTeamEventGuarded(project.id, {
-            actor: {
-              name: specialistLabel,
-              agentRole: roleKey,
-              agentLabel: specialistLabel,
-              ...(safeWave ? { waveId: safeWave } : {}),
-              dispatchId,
+          await this.postTeamEventGuarded(
+            project.id,
+            {
+              actor: {
+                name: specialistLabel,
+                agentRole: roleKey,
+                agentLabel: specialistLabel,
+                ...(safeWave ? { waveId: safeWave } : {}),
+                dispatchId,
+              },
+              payload: {
+                kind: 'team_activity',
+                agentRole: roleKey,
+                agentLabel: specialistLabel,
+                status: 'error',
+                ...(safeWave ? { waveId: safeWave } : {}),
+                dispatchId,
+                taskType: dispatch.taskType,
+                summary: errorText.slice(0, 300),
+                lane: 'worker',
+              },
             },
-            payload: {
-              kind: 'team_activity',
-              agentRole: roleKey,
-              agentLabel: specialistLabel,
-              status: 'error',
-              ...(safeWave ? { waveId: safeWave } : {}),
-              dispatchId,
-              taskType: dispatch.taskType,
-              summary: errorText.slice(0, 300),
-              lane: 'worker',
-            },
-          })
+            turnBudget,
+          )
 
-          await this.postTeamEventGuarded(project.id, {
-            actor: {
-              name: specialistLabel,
-              agentRole: roleKey,
-              agentLabel: specialistLabel,
-              ...(safeWave ? { waveId: safeWave } : {}),
-              dispatchId,
+          await this.postTeamEventGuarded(
+            project.id,
+            {
+              actor: {
+                name: specialistLabel,
+                agentRole: roleKey,
+                agentLabel: specialistLabel,
+                ...(safeWave ? { waveId: safeWave } : {}),
+                dispatchId,
+              },
+              payload: {
+                kind: 'canvas_activity',
+                agentRole: roleKey,
+                agentLabel: specialistLabel,
+                action: 'idle',
+                targetKind: 'file',
+                ...(targetFileId ? { targetId: targetFileId } : {}),
+                ...(targetFilename ? { filename: targetFilename } : {}),
+                ...(safeWave ? { waveId: safeWave } : {}),
+                dispatchId,
+                summary: errorText.slice(0, 200),
+                lane: 'worker',
+              },
             },
-            payload: {
-              kind: 'canvas_activity',
-              agentRole: roleKey,
-              agentLabel: specialistLabel,
-              action: 'idle',
-              targetKind: 'file',
-              ...(targetFileId ? { targetId: targetFileId } : {}),
-              ...(targetFilename ? { filename: targetFilename } : {}),
-              ...(safeWave ? { waveId: safeWave } : {}),
-              dispatchId,
-              summary: errorText.slice(0, 200),
-              lane: 'worker',
-            },
-          })
+            turnBudget,
+          )
         }
         if (!otherJobsRunning) {
           await writeStudioStatusAtomic(syncResult.sandboxDir, {
@@ -7379,10 +7704,14 @@ export class AgentWatchDaemon {
             taskType: null,
             summary: null,
             startedAt: null,
+            lane: 'worker',
+            budget: turnBudget,
           })
         } else {
           await this.emitStructuredStudioStatus(project.id, {
             state: 'running',
+            lane: 'worker',
+            budget: turnBudget,
           })
         }
 
@@ -7430,48 +7759,56 @@ export class AgentWatchDaemon {
           summary: msg.slice(0, 200),
           updatedAt: finishedErrAtIso,
         })
-        await this.postTeamEventGuarded(project.id, {
-          actor: {
-            name: specialistLabel,
-            agentRole: roleKey,
-            agentLabel: specialistLabel,
-            ...(safeWave ? { waveId: safeWave } : {}),
-            dispatchId,
+        await this.postTeamEventGuarded(
+          project.id,
+          {
+            actor: {
+              name: specialistLabel,
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+            },
+            payload: {
+              kind: 'team_activity',
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              status: 'error',
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+              taskType: dispatch.taskType,
+              summary: msg.slice(0, 300),
+              lane: 'worker',
+            },
           },
-          payload: {
-            kind: 'team_activity',
-            agentRole: roleKey,
-            agentLabel: specialistLabel,
-            status: 'error',
-            ...(safeWave ? { waveId: safeWave } : {}),
-            dispatchId,
-            taskType: dispatch.taskType,
-            summary: msg.slice(0, 300),
-            lane: 'worker',
+          turnBudget,
+        )
+        await this.postTeamEventGuarded(
+          project.id,
+          {
+            actor: {
+              name: specialistLabel,
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+            },
+            payload: {
+              kind: 'canvas_activity',
+              agentRole: roleKey,
+              agentLabel: specialistLabel,
+              action: 'idle',
+              targetKind: 'file',
+              ...(targetFileId ? { targetId: targetFileId } : {}),
+              ...(targetFilename ? { filename: targetFilename } : {}),
+              ...(safeWave ? { waveId: safeWave } : {}),
+              dispatchId,
+              summary: msg.slice(0, 200),
+              lane: 'worker',
+            },
           },
-        })
-        await this.postTeamEventGuarded(project.id, {
-          actor: {
-            name: specialistLabel,
-            agentRole: roleKey,
-            agentLabel: specialistLabel,
-            ...(safeWave ? { waveId: safeWave } : {}),
-            dispatchId,
-          },
-          payload: {
-            kind: 'canvas_activity',
-            agentRole: roleKey,
-            agentLabel: specialistLabel,
-            action: 'idle',
-            targetKind: 'file',
-            ...(targetFileId ? { targetId: targetFileId } : {}),
-            ...(targetFilename ? { filename: targetFilename } : {}),
-            ...(safeWave ? { waveId: safeWave } : {}),
-            dispatchId,
-            summary: msg.slice(0, 200),
-            lane: 'worker',
-          },
-        })
+          turnBudget,
+        )
       }
       const otherJobsRunning = (this.workerActiveJobs.get(project.id)?.size ?? 0) > 1
       if (!otherJobsRunning) {
@@ -7492,10 +7829,14 @@ export class AgentWatchDaemon {
           taskType: null,
           summary: null,
           startedAt: null,
+          lane: 'worker',
+          budget: turnBudget,
         })
       } else {
         await this.emitStructuredStudioStatus(project.id, {
           state: 'running',
+          lane: 'worker',
+          budget: turnBudget,
         })
       }
 
@@ -7512,6 +7853,12 @@ export class AgentWatchDaemon {
       }
       return false
     } finally {
+      if (this.activeTurnBudgets.get(project.id) === turnBudget) {
+        this.activeTurnBudgets.delete(project.id)
+      }
+      if (this.activeTurnBudgets.get(`${project.id}:worker`) === turnBudget) {
+        this.activeTurnBudgets.delete(`${project.id}:worker`)
+      }
       if (workerTurnTempDir) {
         await rm(workerTurnTempDir, { recursive: true, force: true }).catch(() => {})
       }
@@ -7621,7 +7968,8 @@ export class AgentWatchDaemon {
     const childKey = `${req.lane ?? 'single'}:${req.project.id}:${req.dispatch?.dispatchId ?? 'default'}`
 
     return new Promise<RunnerTurnResult>((resolve) => {
-      let stdout = ''
+      const accumulator = new StreamJsonTurnAccumulator()
+      const stdoutDecoder = new StringDecoder('utf8')
       let stderr = ''
       let settled = false
       let timedOutOrAborted = false
@@ -7670,9 +8018,8 @@ export class AgentWatchDaemon {
       }
 
       child.stdout?.on('data', (chunk: Buffer) => {
-        if (stdout.length < 2_000_000) {
-          stdout += chunk.toString('utf8')
-        }
+        const decoded = stdoutDecoder.write(chunk)
+        if (decoded) accumulator.feed(decoded)
       })
 
       child.stderr?.on('data', (chunk: Buffer) => {
@@ -7684,30 +8031,35 @@ export class AgentWatchDaemon {
       child.once('error', (err) => {
         finish({
           exitCode: 1,
-          conversationId: req.conversationId,
+          conversationId: accumulator.getConversationId() ?? req.conversationId,
           durationMs: Date.now() - startedAt,
           errorMessage: `Failed to spawn runner "${built.command}": ${err.message}`,
         })
       })
 
       child.once('close', (code, signal) => {
+        const trailing = stdoutDecoder.end()
+        if (trailing) accumulator.feed(trailing)
         const durationMs = Date.now() - startedAt
-        const parsed = parseRunnerJsonOutput(stdout)
+        const parsed = accumulator.finalize()
         const stderrSummary = redactSecrets(stderr.trim(), this.secretsToRedact).slice(0, 400)
-        const stdoutSummary = redactSecrets(stdout.trim(), this.secretsToRedact).slice(0, 400)
+        const rawSummarySource = parsed.responseText?.trim() || parsed.rawStdoutTail.trim()
+        const stdoutSummary = redactSecrets(rawSummarySource, this.secretsToRedact).slice(0, 400)
 
         let errorMessage: string | undefined
         if (timedOutOrAborted) {
           errorMessage = 'Runner aborted or timed out'
         } else if (code !== 0) {
           errorMessage =
+            parsed.errorText ||
             stderrSummary ||
             `Runner exited with code ${code ?? 'null'}${signal ? ` (signal ${signal})` : ''}`
         } else if (
-          parsed.status &&
-          ['ERROR', 'FAILED', 'FAILURE'].includes(parsed.status.toUpperCase())
+          (parsed.status &&
+            ['ERROR', 'FAILED', 'FAILURE'].includes(parsed.status.toUpperCase())) ||
+          Boolean(parsed.errorText)
         ) {
-          errorMessage = `Runner reported status=${parsed.status}`
+          errorMessage = parsed.errorText || `Runner reported status=${parsed.status}`
         }
 
         finish({

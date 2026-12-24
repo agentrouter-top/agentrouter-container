@@ -16,6 +16,7 @@ import {
 } from './cards.ts'
 import {
   CapabilityCatalogSchema,
+  CliStreamProfileSchema,
   ContainerDefinitionSchema,
   SpecialistRoleProfileSchema,
 } from './catalog.ts'
@@ -317,6 +318,26 @@ export const UsageReportStepSchema = z.object({
 })
 export type UsageReportStep = z.infer<typeof UsageReportStepSchema>
 
+export const ModelUsageBreakdownSchema = z.object({
+  inputTokens: z.number().int().nonnegative(),
+  cacheReadTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative(),
+  billableTokens: z.number().int().nonnegative().optional(),
+  stepCount: z.number().int().nonnegative().optional(),
+})
+export type ModelUsageBreakdown = z.infer<typeof ModelUsageBreakdownSchema>
+
+export const ConversationUsageStepsSchema = z.object({
+  conversationId: z.string().min(1).max(160),
+  parentConversationId: z.string().min(1).max(160).optional(),
+  role: z.string().min(1).max(120).optional(),
+  typeName: z.string().min(1).max(120).optional(),
+  model: z.string().min(1).max(128).optional(),
+  isSubagent: z.boolean().optional(),
+  steps: z.array(UsageReportStepSchema).max(500),
+})
+export type ConversationUsageSteps = z.infer<typeof ConversationUsageStepsSchema>
+
 export const ReportProjectUsageRequestSchema = z
   .object({
     idempotencyKey: z.string().min(1).max(160),
@@ -329,15 +350,20 @@ export const ReportProjectUsageRequestSchema = z
     cacheReadTokens: z.number().int().nonnegative().optional(),
     outputTokens: z.number().int().nonnegative().optional(),
     steps: z.array(UsageReportStepSchema).max(500).optional(),
+    conversationSteps: z.array(ConversationUsageStepsSchema).max(128).optional(),
+    subagentRunsCount: z.number().int().nonnegative().optional(),
+    byModel: z.record(z.string().min(1).max(128), ModelUsageBreakdownSchema).optional(),
     metadata: z.record(z.string(), z.unknown()).default({}),
   })
   .refine(
     (val) =>
       (val.steps !== undefined && val.steps.length > 0) ||
+      (val.conversationSteps !== undefined &&
+        val.conversationSteps.some((c) => c.steps.length > 0)) ||
       val.inputTokens !== undefined ||
       val.cacheReadTokens !== undefined ||
       val.outputTokens !== undefined,
-    { message: 'Either non-empty steps or token counts must be provided' },
+    { message: 'Either non-empty steps, conversationSteps, or token counts must be provided' },
   )
 export type ReportProjectUsageRequest = z.input<typeof ReportProjectUsageRequestSchema>
 
@@ -413,9 +439,42 @@ export const BridgeAgentProfileResponseSchema = z.object({
   coordinatorLabel: z.string().trim().min(1).max(120).nullable().optional(),
   qaLoopEnabled: z.boolean().optional(),
   specialists: z.array(SpecialistRoleProfileSchema).optional(),
+  cliStreamProfile: CliStreamProfileSchema.nullable().optional(),
   updatedAt: z.string().datetime().nullable().default(null),
 })
 export type BridgeAgentProfileResponse = z.infer<typeof BridgeAgentProfileResponseSchema>
+
+export const ProjectTrafficDailyItemSchema = z.object({
+  projectId: z.string().min(1),
+  dayUtc: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  subject: z.string().min(1),
+  billingAccountId: z.string().min(1).nullable().optional(),
+  bridgeEventsBytesIn: z.number().int().nonnegative().default(0),
+  bridgeEventsBytesOut: z.number().int().nonnegative().default(0),
+  fileBytesIn: z.number().int().nonnegative().default(0),
+  fileBytesOut: z.number().int().nonnegative().default(0),
+  trafficBytesIn: z.number().int().nonnegative().default(0),
+  trafficBytesOut: z.number().int().nonnegative().default(0),
+  subagentRunsCount: z.number().int().nonnegative().default(0),
+  updatedAt: z.string().datetime().optional(),
+})
+export type ProjectTrafficDailyItem = z.infer<typeof ProjectTrafficDailyItemSchema>
+
+export const TrafficSummaryResponseSchema = z.object({
+  days: z.number().int().positive().default(30),
+  projectId: z.string().min(1).nullable().default(null),
+  totals: z.object({
+    trafficBytesIn: z.number().int().nonnegative().default(0),
+    trafficBytesOut: z.number().int().nonnegative().default(0),
+    bridgeEventsBytesIn: z.number().int().nonnegative().default(0),
+    bridgeEventsBytesOut: z.number().int().nonnegative().default(0),
+    fileBytesIn: z.number().int().nonnegative().default(0),
+    fileBytesOut: z.number().int().nonnegative().default(0),
+    subagentRunsCount: z.number().int().nonnegative().default(0),
+  }),
+  items: z.array(ProjectTrafficDailyItemSchema).default([]),
+})
+export type TrafficSummaryResponse = z.infer<typeof TrafficSummaryResponseSchema>
 
 export const ListAnnotationsQuerySchema = z.object({
   targetId: z.string().min(1).max(128).optional(),
