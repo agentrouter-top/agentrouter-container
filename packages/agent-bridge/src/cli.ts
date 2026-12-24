@@ -86,6 +86,22 @@ Watch mode environment variables (or CLI flags):
   AR_WATCH_ONCE=1 / --once             Run a single poll pass and exit cleanly
   AR_WATCH_NO_SEED=1 / --no-seed       Disable smart startup seeding of pre-existing projects
   --no-sse                             Disable outbound SSE subscriptions (poll-only fallback)
+
+Optional Store Project Control Plane executor heartbeat (fail-open, active only when all 3 required vars are set):
+  AR_STORE_API_URL / --store-api-url <url>
+                                       Store API base URL (e.g. https://api-dev.agentrouter.page)
+  AR_STORE_PROJECT_ID / --store-project-id <id>
+                                       Store Project ID (e.g. pj-my-project-dev)
+  AR_STORE_TELEMETRY_TOKEN / --store-telemetry-token <art_...>
+                                       Scoped Store project telemetry token (art_...)
+  AR_STORE_APP_ID / --store-app-id <id>
+                                       Optional bound Store app ID (defaults to token's bound app)
+  AR_EXECUTOR_NODE_ID / --executor-node-id <id>
+                                       Optional stable executor node ID (default: hostname)
+  AR_EXECUTOR_DISPLAY_NAME / --executor-display-name <name>
+                                       Optional human-friendly executor display name
+  AR_STORE_HEARTBEAT_INTERVAL_MS / --store-heartbeat-interval-ms <ms>
+                                       Heartbeat cadence in ms (default: 30000; server TTL is 90000)
   --help                               Show this help
   --version                            Print version
 `
@@ -195,6 +211,19 @@ export function parseCliArgs(
   let useSse = parseBoolEnv(env.AR_WATCH_USE_SSE, true)
   let smartStartupSeed = !parseBoolEnv(env.AR_WATCH_NO_SEED, false)
   let emitCoordinatorReceipts = parseBoolEnv(env.AR_WATCH_COORDINATOR_RECEIPTS, true)
+  let storeApiUrl = env.AR_STORE_API_URL?.trim() || undefined
+  let storeProjectId = env.AR_STORE_PROJECT_ID?.trim() || undefined
+  let storeTelemetryToken = env.AR_STORE_TELEMETRY_TOKEN?.trim() || undefined
+  let storeAppId = env.AR_STORE_APP_ID?.trim() || undefined
+  let executorNodeId = env.AR_EXECUTOR_NODE_ID?.trim() || undefined
+  let executorDisplayName = env.AR_EXECUTOR_DISPLAY_NAME?.trim() || undefined
+  let storeHeartbeatIntervalMs = env.AR_STORE_HEARTBEAT_INTERVAL_MS
+    ? parseIntArg(
+        env.AR_STORE_HEARTBEAT_INTERVAL_MS,
+        30_000,
+        'AR_STORE_HEARTBEAT_INTERVAL_MS',
+      )
+    : undefined
 
   for (let i = startIdx; i < argv.length; i += 1) {
     const arg = argv[i]
@@ -264,6 +293,24 @@ export function parseCliArgs(
       useSse = false
     } else if (arg === '--no-use-server') {
       useServer = false
+    } else if (arg === '--store-api-url' && argv[i + 1]) {
+      storeApiUrl = argv[++i]!.trim() || undefined
+    } else if (arg === '--store-project-id' && argv[i + 1]) {
+      storeProjectId = argv[++i]!.trim() || undefined
+    } else if (arg === '--store-telemetry-token' && argv[i + 1]) {
+      storeTelemetryToken = argv[++i]!.trim() || undefined
+    } else if (arg === '--store-app-id' && argv[i + 1]) {
+      storeAppId = argv[++i]!.trim() || undefined
+    } else if (arg === '--executor-node-id' && argv[i + 1]) {
+      executorNodeId = argv[++i]!.trim() || undefined
+    } else if (arg === '--executor-display-name' && argv[i + 1]) {
+      executorDisplayName = argv[++i]!.trim() || undefined
+    } else if (arg === '--store-heartbeat-interval-ms' && argv[i + 1]) {
+      storeHeartbeatIntervalMs = parseIntArg(
+        argv[++i],
+        30_000,
+        '--store-heartbeat-interval-ms',
+      )
     }
   }
 
@@ -346,6 +393,13 @@ export function parseCliArgs(
         useSse,
         smartStartupSeed,
         emitCoordinatorReceipts,
+        storeApiUrl,
+        storeProjectId,
+        storeTelemetryToken,
+        storeAppId,
+        executorNodeId,
+        executorDisplayName,
+        storeHeartbeatIntervalMs,
       },
     }
   }
@@ -425,7 +479,12 @@ const isDirectMain =
 if (isDirectMain) {
   runBridgeCli().catch((err) => {
     const raw = err instanceof Error ? err.message : String(err)
-    const safe = redactSecrets(raw, [process.env.AR_BRIDGE_TOKEN ?? ''].filter(Boolean))
+    const safe = redactSecrets(
+      raw,
+      [process.env.AR_BRIDGE_TOKEN ?? '', process.env.AR_STORE_TELEMETRY_TOKEN ?? ''].filter(
+        Boolean,
+      ),
+    )
     process.stderr.write(`[agent-bridge] fatal: ${safe}\n`)
     process.exit(1)
   })

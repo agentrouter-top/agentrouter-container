@@ -35,6 +35,13 @@ import {
   type SyncSandboxResult,
   type SyncStateFileEntry,
 } from './sandbox.ts'
+import {
+  STORE_HEARTBEAT_BRIDGE_VERSION,
+  StoreExecutorHeartbeatReporter,
+  resolveStoreHeartbeatConfig,
+  type StoreExecutorHeartbeatSnapshot,
+} from './store-heartbeat.ts'
+import { BRIDGE_MCP_TOOL_COUNT } from './tools.ts'
 
 export type WatchRunnerKind = 'agy' | 'claude' | 'codex' | 'custom'
 export type WatchMode = 'dual' | 'single'
@@ -151,6 +158,13 @@ export interface WatchConfig {
   useSse?: boolean
   smartStartupSeed: boolean
   emitCoordinatorReceipts?: boolean
+  storeApiUrl?: string
+  storeProjectId?: string
+  storeTelemetryToken?: string
+  storeAppId?: string
+  executorNodeId?: string
+  executorDisplayName?: string
+  storeHeartbeatIntervalMs?: number
 }
 
 export interface ProjectWatchState {
@@ -228,6 +242,7 @@ export interface AgentWatchDaemonOptions {
   config: WatchConfig
   client?: AgentBridgeClient
   heartbeats?: HeartbeatManager
+  storeHeartbeatReporter?: StoreExecutorHeartbeatReporter
   runnerExecutor?: WatchRunnerExecutor
   fetchImpl?: typeof fetch
   bundleLookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
@@ -540,8 +555,11 @@ export function redactSecrets(text: string, secrets: readonly string[] = []): st
     }
   }
   out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-  out = out.replace(/\bar_brg_[A-Za-z0-9._-]+\b/g, '[REDACTED]')
-  out = out.replace(/(AR_BRIDGE_TOKEN\s*[:=]\s*)([^\s"',;]+)/gi, '$1[REDACTED]')
+  out = out.replace(/\b(?:ar_brg|art|nap|whsec)_[A-Za-z0-9._-]+\b/g, '[REDACTED]')
+  out = out.replace(
+    /((?:AR_BRIDGE_TOKEN|AR_STORE_TELEMETRY_TOKEN)\s*[:=]\s*)([^\s"',;]+)/gi,
+    '$1[REDACTED]',
+  )
   return out
 }
 
@@ -3797,6 +3815,8 @@ export class AgentWatchDaemon {
   private readonly client: AgentBridgeClient
   private readonly heartbeats: HeartbeatManager
   private readonly ownsHeartbeats: boolean
+  private readonly storeHeartbeat: StoreExecutorHeartbeatReporter | null
+  private readonly storeHeartbeatMissingEnv: string[]
   private readonly customRunnerExecutor?: WatchRunnerExecutor
   private readonly fetchImpl?: typeof fetch
   private readonly bundleLookupFn?: (
@@ -3856,12 +3876,18 @@ export class AgentWatchDaemon {
   private sseEnabled = false
   private logQueue: Promise<void> = Promise.resolve()
   private logDirReady = false
+  private lastBridgeLatencyMs: number | null = null
+  private lastPollError: string | null = null
+  private lastWorkerError: { message: string; at: number } | null = null
 
   constructor(options: AgentWatchDaemonOptions) {
     this.config = options.config
     this.mode = options.config.mode ?? 'dual'
     this.emitCoordinatorReceipts = Boolean(options.config.emitCoordinatorReceipts)
-    this.secretsToRedact = [options.config.token].filter(Boolean)
+    this.secretsToRedact = [
+      options.config.token,
+      options.config.storeTelemetryToken ?? '',
+    ].filter(Boolean)
     this.effectiveIsolationProfileId = options.config.isolationProfileId
     this.effectiveFrontdeskModel = options.config.frontdeskModel
     this.effectiveWorkerModel = options.config.workerModel
@@ -3900,6 +3926,33 @@ export class AgentWatchDaemon {
     this.baseRetryMs = options.baseRetryMs ?? 30_000
     this.sseBaseReconnectMs = options.sseBaseReconnectMs ?? 1_000
     this.onLog = options.onLog
+
+    if (options.storeHeartbeatReporter) {
+      this.storeHeartbeat = options.storeHeartbeatReporter
+      this.storeHeartbeatMissingEnv = []
+    } else {
+      const resolvedStoreHb = resolveStoreHeartbeatConfig({
+        apiUrl: options.config.storeApiUrl,
+        projectId: options.config.storeProjectId,
+        telemetryToken: options.config.storeTelemetryToken,
+        appId: options.config.storeAppId,
+        nodeId: options.config.executorNodeId,
+        displayName: options.config.executorDisplayName,
+        intervalMs: options.config.storeHeartbeatIntervalMs,
+      })
+      this.storeHeartbeatMissingEnv = resolvedStoreHb.missing
+      this.storeHeartbeat = resolvedStoreHb.config
+        ? new StoreExecutorHeartbeatReporter({
+            config: resolvedStoreHb.config,
+            getSnapshot: () => this.buildStoreHeartbeatSnapshot(),
+            defaultNodeId: os.hostname() || options.config.agentId,
+            defaultDisplayName: os.hostname() || options.config.agentId,
+            fetchImpl: this.fetchImpl,
+            secretsToRedact: this.secretsToRedact,
+            onLog: (level, event, fields) => this.log(level, event, fields),
+          })
+        : null
+    }
   }
 
   private getSandboxOptions(): SandboxDirOptions {
@@ -3931,15 +3984,92 @@ export class AgentWatchDaemon {
       set = new Set()
       this.workerActiveJobs.set(projectId, set)
     }
+    const prevSize = set.size
     set.add(dispatchId)
+    if (set.size !== prevSize) {
+      this.storeHeartbeat?.notifyTransition('worker_start')
+    }
   }
 
   private removeActiveWorkerJob(projectId: string, dispatchId: string): void {
     const set = this.workerActiveJobs.get(projectId)
     if (!set) return
-    set.delete(dispatchId)
+    const removed = set.delete(dispatchId)
     if (set.size === 0) {
       this.workerActiveJobs.delete(projectId)
+    }
+    if (removed) {
+      this.storeHeartbeat?.notifyTransition('worker_finish')
+    }
+  }
+
+  private async countQueuedWorkerJobs(): Promise<number> {
+    if (this.mode !== 'dual') return 0
+    let total = 0
+    for (const project of this.knownProjects.values()) {
+      if (TERMINAL_PROJECT_STATUSES.has(project.status)) continue
+      const sandboxDir = this.resolveProjectSandboxDir(project.id)
+      try {
+        const queuedFiles = await listPendingQueuedDispatchFilenames(sandboxDir)
+        total += queuedFiles.length
+        if (await hasLegacyPendingDispatchFile(sandboxDir)) {
+          total += 1
+        }
+      } catch {
+        // Ignore transient sandbox read errors while counting queued jobs
+      }
+    }
+    return total
+  }
+
+  private getEffectiveExecutorError(): string | null {
+    if (this.lastPollError) return this.lastPollError
+    if (this.lastWorkerError) {
+      const staleErrorWindowMs = 5 * 60_000
+      if (
+        this.workerRetryState.size === 0 &&
+        Date.now() - this.lastWorkerError.at > staleErrorWindowMs
+      ) {
+        this.lastWorkerError = null
+        return null
+      }
+      return this.lastWorkerError.message
+    }
+    return null
+  }
+
+  private async buildStoreHeartbeatSnapshot(): Promise<StoreExecutorHeartbeatSnapshot> {
+    const activeJobs =
+      this.mode === 'dual' ? this.getTotalActiveWorkerJobs() : this.frontdeskActiveRuns.size
+    const maxConcurrency =
+      this.mode === 'dual' ? this.maxConcurrentWorkers : Math.max(1, this.config.maxConcurrentRuns)
+    const queuedJobs = await this.countQueuedWorkerJobs()
+    const profileRecipe =
+      this.agentProfileCache?.recipe?.trim() || this.containerCache?.id?.trim() || null
+    const profileVersion =
+      this.agentProfileCache?.bundleVersion?.trim() || this.containerCache?.version?.trim() || null
+
+    return {
+      runner: this.config.runner,
+      profileRecipe,
+      profileVersion,
+      mcpToolCount: BRIDGE_MCP_TOOL_COUNT,
+      maxConcurrency,
+      activeJobs,
+      queuedJobs,
+      lastLatencyMs: this.lastBridgeLatencyMs,
+      lastError: this.getEffectiveExecutorError(),
+      meta: {
+        bridgeVersion: STORE_HEARTBEAT_BRIDGE_VERSION,
+        mode: this.mode,
+        agentId: this.config.agentId,
+        frontdeskModel: this.effectiveFrontdeskModel ?? null,
+        workerModel: this.effectiveWorkerModel ?? null,
+        maxSpecialistsPerProject: this.maxConcurrentSpecialistsPerProject,
+        activeFrontdeskRuns: this.frontdeskActiveRuns.size,
+        sseSubscriptions: this.sseSubscriptions.size,
+        warmFrontdeskSessions: this.warmFrontdeskPool.getWarmProjectIds().length,
+      },
     }
   }
 
@@ -4192,6 +4322,7 @@ export class AgentWatchDaemon {
         isolationProfileId: this.effectiveIsolationProfileId ?? 'default',
         maxConcurrentSpecialists: this.effectiveMaxSpecialistsPerProject,
       })
+      this.storeHeartbeat?.notifyTransition('profile_loaded')
     } catch (err) {
       this.agentProfileAttempted = false
       const msg = err instanceof Error ? err.message : String(err)
@@ -4228,6 +4359,7 @@ export class AgentWatchDaemon {
         pollMs: this.config.pollIntervalMs,
         sse: this.config.useSse ?? true,
       })
+      this.storeHeartbeat?.notifyTransition('catalog_loaded')
     } catch (err) {
       this.catalogAttempted = false
       const msg = err instanceof Error ? err.message : String(err)
@@ -5068,7 +5200,13 @@ export class AgentWatchDaemon {
     await this.ensureAgentProfileSynced()
     await this.ensureCatalogLoaded()
     await this.flushDirtyUsageReports()
+    const listStartedAt = Date.now()
     const { projects } = await this.client.listProjects({ limit: 100 })
+    this.lastBridgeLatencyMs = Math.max(0, Date.now() - listStartedAt)
+    if (this.lastPollError !== null) {
+      this.lastPollError = null
+      this.storeHeartbeat?.notifyTransition('poll_recovered')
+    }
     summary.projectsScanned = projects.length
 
     const nowMs = Date.now()
@@ -5446,9 +5584,15 @@ export class AgentWatchDaemon {
   }): Promise<void> {
     const { project } = params
     this.frontdeskActiveRuns.add(project.id)
+    if (this.mode === 'single') {
+      this.storeHeartbeat?.notifyTransition('single_run_start')
+    }
     const runPromise = this.executeFrontdeskOrSingleTurn(params).finally(() => {
       this.frontdeskActiveRuns.delete(project.id)
       this.frontdeskRunPromises.delete(project.id)
+      if (this.mode === 'single') {
+        this.storeHeartbeat?.notifyTransition('single_run_finish')
+      }
       // If an SSE customer event arrived while this Frontdesk turn was in-flight, re-evaluate immediately!
       if (this.frontdeskPendingRecheck.delete(project.id) && !this.stopping) {
         void this.handleSseWakeup(project.id)
@@ -7161,6 +7305,9 @@ export class AgentWatchDaemon {
           workerTurnCount: updatedState.workerTurnCount,
           queuedNext: queued,
         })
+        if (this.lastWorkerError !== null) {
+          this.lastWorkerError = null
+        }
         return true
       } else {
         const errorText = redactSecrets(
@@ -7287,6 +7434,10 @@ export class AgentWatchDaemon {
           conversationId: nextWorkerConversationId ?? 'none',
           error: errorText.slice(0, 300),
         })
+        this.lastWorkerError = {
+          message: errorText.slice(0, 500),
+          at: Date.now(),
+        }
         return false
       }
     } catch (err) {
@@ -7391,6 +7542,10 @@ export class AgentWatchDaemon {
         durationMs,
         error: msg.slice(0, 300),
       })
+      this.lastWorkerError = {
+        message: msg.slice(0, 500),
+        at: Date.now(),
+      }
       return false
     }
   }
@@ -7609,6 +7764,12 @@ export class AgentWatchDaemon {
 
     await mkdir(this.config.workDir, { recursive: true })
     await this.ensureAgentProfileSynced()
+    await this.ensureCatalogLoaded()
+    if (this.storeHeartbeatMissingEnv.length > 0) {
+      this.log('WARN', 'store_heartbeat_disabled', {
+        missing: this.storeHeartbeatMissingEnv.join(','),
+      })
+    }
     this.log('INFO', 'watch_started', {
       url: this.config.url,
       agentId: this.config.agentId,
@@ -7636,12 +7797,17 @@ export class AgentWatchDaemon {
       maxConcurrentFrontdesk: this.maxConcurrentFrontdesk,
       maxConcurrentWorkers: this.maxConcurrentWorkers,
       maxConcurrentSpecialistsPerProject: this.maxConcurrentSpecialistsPerProject,
+      storeHeartbeat: Boolean(this.storeHeartbeat),
     })
 
     if (this.config.once) {
       try {
         await this.pollOnce({ waitForRuns: true })
+        if (this.storeHeartbeat) {
+          await this.storeHeartbeat.sendNow('once')
+        }
       } finally {
+        this.storeHeartbeat?.stop()
         this.warmFrontdeskPool.closeAll()
         if (this.ownsHeartbeats) {
           this.heartbeats.stopAll()
@@ -7652,12 +7818,16 @@ export class AgentWatchDaemon {
       return
     }
 
+    this.storeHeartbeat?.start()
+
     while (!this.stopping) {
       try {
         await this.pollOnce({ waitForRuns: false })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
+        this.lastPollError = redactSecrets(msg, this.secretsToRedact).slice(0, 500)
         this.log('ERROR', 'poll_error', { error: msg })
+        this.storeHeartbeat?.notifyTransition('poll_error')
       }
 
       if (this.stopping) break
@@ -7668,6 +7838,7 @@ export class AgentWatchDaemon {
   }
 
   private async waitForShutdownCleanup(): Promise<void> {
+    this.storeHeartbeat?.stop()
     this.stopAllSseSubscriptions()
     await this.warmFrontdeskPool.closeAllAndWait()
     const running = [
@@ -7688,6 +7859,7 @@ export class AgentWatchDaemon {
     if (this.stopping) return
     this.stopping = true
     this.sseEnabled = false
+    this.storeHeartbeat?.stop()
     this.log('INFO', 'watch_stopping', {
       frontdeskActive: this.frontdeskActiveRuns.size,
       workerActive: this.getTotalActiveWorkerJobs(),
