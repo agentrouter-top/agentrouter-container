@@ -11,7 +11,7 @@ import {
   ProjectEventSchema,
   StudioStatusSummarySchema,
 } from '@agentrouter-top/container-protocol'
-import { loadRuntimeConfig } from '../server/config.ts'
+import { loadContainerDefinition, loadRuntimeConfig } from '../server/config.ts'
 import { bootstrapSchema, createDatabasePool } from '../server/db.ts'
 import { startContainerRuntime } from '../server/index.ts'
 
@@ -219,6 +219,56 @@ describe('Multi-Agent Runtime Backend (M2)', () => {
     expect(overriddenCfg.agentProfile.qaLoopEnabled).toBe(false)
     expect(overriddenCfg.agentProfile.specialists).toHaveLength(1)
     expect(overriddenCfg.agentProfile.specialists?.[0]?.id).toBe('reviewer')
+  })
+
+  it('inherits agentProfile from matching built-in recipe when CONTAINER_DEFINITION_JSON omits it, while preserving explicit agentProfile', () => {
+    const builtIn = loadContainerDefinition({ CONTAINER_RECIPE: 'bid-delivery-v1' })
+    const { agentProfile: _omitted, ...legacySnapshot } = builtIn
+    expect('agentProfile' in legacySnapshot).toBe(false)
+
+    const upgradedDef = loadContainerDefinition({
+      CONTAINER_DEFINITION_JSON: JSON.stringify(legacySnapshot),
+    })
+    expect(upgradedDef.agentProfile?.coordinatorLabel).toBe('交付统筹')
+    expect(upgradedDef.agentProfile?.qaLoopEnabled).toBe(true)
+    expect(upgradedDef.agentProfile?.specialists).toHaveLength(4)
+    expect(upgradedDef.agentProfile?.specialists?.map((s) => s.id)).toEqual([
+      'bid_analyst',
+      'compliance_qa',
+      'tech_writer',
+      'delivery_lead',
+    ])
+
+    const upgradedRuntimeCfg = loadRuntimeConfig({
+      DATABASE_URL: 'postgres://postgres@127.0.0.1:5432/postgres',
+      BRIDGE_TOKEN: 'brg_legacy_snapshot_test',
+      CONTAINER_DEFINITION_JSON: JSON.stringify(legacySnapshot),
+    })
+    expect(upgradedRuntimeCfg.agentProfile.coordinatorLabel).toBe('交付统筹')
+    expect(upgradedRuntimeCfg.agentProfile.specialists).toHaveLength(4)
+
+    const explicitDef = loadContainerDefinition({
+      CONTAINER_DEFINITION_JSON: JSON.stringify({
+        ...legacySnapshot,
+        agentProfile: {
+          coordinatorLabel: 'Explicit Lead',
+          qaLoopEnabled: false,
+          specialists: [
+            {
+              id: 'custom_writer',
+              label: 'Custom Writer',
+              tone: 'writing',
+              responsibilities: ['Draft sections'],
+              canChallenge: false,
+            },
+          ],
+        },
+      }),
+    })
+    expect(explicitDef.agentProfile?.coordinatorLabel).toBe('Explicit Lead')
+    expect(explicitDef.agentProfile?.qaLoopEnabled).toBe(false)
+    expect(explicitDef.agentProfile?.specialists).toHaveLength(1)
+    expect(explicitDef.agentProfile?.specialists?.[0]?.id).toBe('custom_writer')
   })
 
   it(
