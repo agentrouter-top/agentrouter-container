@@ -10921,9 +10921,12 @@ textarea {
   color: var(--color-ink);
 }
 
-/* Wider TOC rail with crisp 2-line chapter wrapping instead of harsh 1-line ellipsis */
-.doc-toc-rail {
-  width: 204px;
+/* Wider desktop TOC rail with crisp 2-line chapter wrapping; keep mobile drawer width intact */
+@media (min-width: 1024px) {
+  .doc-toc-rail {
+    flex: 0 0 204px;
+    width: 204px;
+  }
 }
 
 .doc-toc-item {
@@ -14274,14 +14277,16 @@ button.crc-specialist-pill {
   display: none !important;
 }
 
-.doc-paper-sheet {
-  max-width: 720px;
-  padding: 36px 44px 56px;
-}
+@media (min-width: 1024px) {
+  .doc-paper-sheet {
+    max-width: 720px;
+    padding: 36px 44px 56px;
+  }
 
-.doc-canvas-layout.has-toc-open .doc-paper-sheet {
-  max-width: 720px;
-  padding: 32px 36px 52px;
+  .doc-canvas-layout.has-toc-open .doc-paper-sheet {
+    max-width: 720px;
+    padding: 32px 36px 52px;
+  }
 }
 
 .doc-diff-body strong {
@@ -14675,4 +14680,327 @@ button.crc-specialist-pill {
 
 .export-guard-btn.is-primary:hover {
   filter: brightness(1.06);
+}
+
+/* ---- Interactive Heading Focus Pulse & Clickable In-Doc TOC ---- */
+.doc-tiptap-host .ProseMirror :is(h1, h2, h3, h4).is-anchor-focus {
+  border-radius: 8px;
+  animation: tocHeadingFocusPulse 1.8s var(--ease-out) both;
+}
+
+@keyframes tocHeadingFocusPulse {
+  0% {
+    background-color: rgba(91, 77, 150, 0.22);
+    box-shadow: 0 0 0 6px rgba(91, 77, 150, 0.14);
+  }
+  55% {
+    background-color: rgba(91, 77, 150, 0.1);
+    box-shadow: 0 0 0 4px rgba(91, 77, 150, 0.06);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 rgba(91, 77, 150, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doc-tiptap-host .ProseMirror :is(h1, h2, h3, h4).is-anchor-focus {
+    animation: none;
+    background-color: rgba(91, 77, 150, 0.12);
+  }
+}
+
+.doc-tiptap-host .ProseMirror .tender-toc-block li > p {
+  display: inline-block;
+  padding: 2px 7px;
+  margin-left: -7px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.doc-tiptap-host .ProseMirror .tender-toc-block li > p:hover {
+  background: rgba(91, 77, 150, 0.09);
+  color: var(--color-indigo);
+}
+
+@media (hover: none) {
+  .cosmos-quick-start-btn {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---- Returning User Storefront Topbar, Hero & Quick-Resume Strip ---- */
+.sf-nav-secondary {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 15px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--color-ink-plum);
+  font-size: 13.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.2s ease, background-color 0.2s ease, color 0.2s ease;
+}
+
+.sf-nav-secondary:hover {
+  border-color: var(--line-focus);
+  background: rgba(91, 77, 150, 0.06);
+  color: var(--color-indigo);
+}
+
+.sf-nav-cta.is-returning-primary {
+  border-color: var(--color-ink);
+  background: linear-gradient(180deg, #24203A 0%, var(--color-ink) 100%);
+  color: var(--hero-text);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.12) inset, 0 4px 12px -6px rgba(21, 19, 32, 0.45);
+}
+
+.sf-nav-cta.is-returning-primary:hover {
+  border-color: #2F2850;
+  background: linear-gradient(180deg, #2F2850 0%, #1B1829 100%);
+  color: #FFFFFF;
+}
+
+.sf-btn-primary[data-entry-mode="resume"] {
+  max-width: min(440px, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sf-resume-section {
+  max-width: 1280px;
+  margin: 44px auto 0;
+  padding: 0 32px;
+}
+
+.sf-resume-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.sf-resume-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sf-resume-kicker {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-indigo);
+}
+
+.sf-resume-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--color-ink);
+}
+
+.sf-resume-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sf-resume-new-btn,
+.sf-resume-all-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.18s ease, background-color 0.18s ease, color 0.18s ease;
+}
+
+.sf-resume-new-btn {
+  border: 1px solid var(--line-mid);
+  background: var(--glass-white);
+  color: var(--color-ink-plum);
+}
+
+.sf-resume-new-btn:hover {
+  border-color: var(--line-focus);
+  color: var(--color-indigo);
+  background: var(--color-surface-porcelain);
+}
+
+.sf-resume-all-btn {
+  border: 1px solid rgba(91, 77, 150, 0.22);
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+}
+
+.sf-resume-all-btn:hover {
+  border-color: var(--color-indigo);
+  background: var(--color-indigo);
+  color: #FFFFFF;
+}
+
+.sf-resume-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.sf-resume-card {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 112px;
+  padding: 16px 18px;
+  border: 1px solid var(--line-soft);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.84);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(21, 19, 32, 0.04);
+  transition: border-color 0.18s ease, transform 0.2s var(--ease-out), box-shadow 0.2s ease, background-color 0.18s ease;
+}
+
+.sf-resume-card.is-latest {
+  border-color: rgba(91, 77, 150, 0.28);
+  background: linear-gradient(180deg, rgba(246, 244, 252, 0.92) 0%, rgba(255, 255, 255, 0.94) 100%);
+}
+
+.sf-resume-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(91, 77, 150, 0.44);
+  background: #FFFFFF;
+  box-shadow: 0 12px 24px -16px rgba(43, 37, 66, 0.28);
+}
+
+.sf-resume-card:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.sf-resume-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sf-resume-card-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sf-resume-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(43, 37, 66, 0.06);
+  color: var(--color-ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sf-resume-pill.is-recent {
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+}
+
+.sf-resume-pill.is-done {
+  background: var(--status-pass-tint);
+  color: var(--status-pass);
+}
+
+.sf-resume-ver {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-ink-faint);
+}
+
+.sf-resume-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--color-ink);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+
+.sf-resume-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(43, 37, 66, 0.06);
+}
+
+.sf-resume-card-time {
+  font-size: 11.5px;
+  color: var(--color-ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.sf-resume-card-cta {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-indigo);
+}
+
+@media (max-width: 768px) {
+  .sf-resume-section {
+    margin-top: 32px;
+    padding: 0 18px;
+  }
+
+  .sf-resume-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .sf-nav.has-returning-user .sf-nav-link {
+    display: none;
+  }
+
+  .sf-nav.has-returning-user .sf-nav-secondary {
+    min-height: 34px;
+    padding: 0 11px;
+    font-size: 12.5px;
+  }
+
+  .sf-nav.has-returning-user .sf-nav-cta {
+    min-height: 34px;
+    padding: 0 13px;
+    font-size: 12.5px;
+  }
 }

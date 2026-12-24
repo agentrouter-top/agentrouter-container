@@ -607,6 +607,147 @@ export function getCleanHeadingText(el) {
   return parts.join('').replace(/\s+/g, ' ').trim()
 }
 
+export function normalizeHeadingLookupKey(text) {
+  return String(text || '')
+    .replace(/\s+/g, ' ')
+    .replace(/[·•・]+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+function stripHeadingParenthetical(text) {
+  return normalizeHeadingLookupKey(
+    String(text || '').replace(/\s*[（(][^）)\n]{1,60}[）)]\s*$/g, ''),
+  )
+}
+
+function extractLeadingSectionCode(text) {
+  const s = String(text || '').trim()
+  const numMatch = s.match(/^(\d+(?:\.\d+)+)(?=\s|$)/)
+  if (numMatch) return numMatch[1]
+  const chapMatch = s.match(/^(第\s*[0-9一二三四五六七八九十百]+\s*[章节篇部])/)
+  if (chapMatch) return chapMatch[1].replace(/\s+/g, '')
+  return ''
+}
+
+export function extractDirectListItemLabel(liEl) {
+  if (!liEl) return ''
+  const children = Array.from(liEl.childNodes || [])
+  for (const child of children) {
+    if (child && child.nodeType === 1 && child.tagName === 'P') {
+      const txt = getCleanHeadingText(child)
+      if (txt) return txt
+    }
+  }
+  const parts = []
+  for (const child of children) {
+    if (!child) continue
+    if (child.nodeType === 3) {
+      if (child.textContent) parts.push(child.textContent)
+    } else if (child.nodeType === 1 && child.tagName !== 'UL' && child.tagName !== 'OL') {
+      const txt = getCleanHeadingText(child)
+      if (txt) parts.push(txt)
+    }
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim()
+}
+
+export function matchInDocTocLabelToHeadingIndex(labelText, headings = []) {
+  const rawKey = normalizeHeadingLookupKey(labelText)
+  if (!rawKey || !Array.isArray(headings) || headings.length === 0) return -1
+
+  const strippedKey = stripHeadingParenthetical(labelText)
+  const labelCode = extractLeadingSectionCode(labelText)
+
+  let bestIdx = -1
+  let bestScore = 0
+
+  for (let i = 0; i < headings.length; i += 1) {
+    const h = headings[i]
+    if (!h || h.inTocBlock) continue
+    const hText = typeof h === 'string' ? h : h.text || ''
+    const hKey = normalizeHeadingLookupKey(hText)
+    if (!hKey) continue
+    const hStripped = stripHeadingParenthetical(hText)
+    const hCode = extractLeadingSectionCode(hText)
+
+    let score = 0
+    if (hKey === rawKey) {
+      score = 100
+    } else if (strippedKey && hStripped && hStripped === strippedKey) {
+      score = 94
+    } else if (labelCode && hCode && labelCode === hCode) {
+      score = 88
+    } else if (
+      labelCode &&
+      new RegExp(`(?:^|[\\s&与和、/])${labelCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s|$)`).test(
+        hText,
+      )
+    ) {
+      score = 84
+    } else if (
+      strippedKey.length >= 4 &&
+      hStripped.length >= 4 &&
+      (hStripped.includes(strippedKey) || strippedKey.includes(hStripped))
+    ) {
+      const ratio =
+        Math.min(strippedKey.length, hStripped.length) /
+        Math.max(strippedKey.length, hStripped.length)
+      score = 65 + Math.round(ratio * 20)
+    }
+
+    if (score > bestScore) {
+      bestScore = score
+      bestIdx = typeof h === 'object' && typeof h.idx === 'number' ? h.idx : i
+    }
+  }
+
+  return bestScore >= 65 ? bestIdx : -1
+}
+
+export function computeViewportScrollTarget({
+  viewportScrollTop = 0,
+  viewportClientHeight = 0,
+  viewportScrollHeight = 0,
+  viewportRectTop = 0,
+  targetRectTop = 0,
+  targetRectHeight = 0,
+  offsetTop = 24,
+  block = 'start',
+}) {
+  const maxScroll = Math.max(0, viewportScrollHeight - viewportClientHeight)
+  const relTop = targetRectTop - viewportRectTop
+  let desired
+  if (block === 'center') {
+    desired = viewportScrollTop + relTop - Math.max(0, (viewportClientHeight - targetRectHeight) / 2)
+  } else {
+    desired = viewportScrollTop + relTop - offsetTop
+  }
+  return Math.max(0, Math.min(maxScroll, Math.round(desired)))
+}
+
+function scrollViewportToElement(viewportEl, targetEl, { offsetTop = 24, block = 'start', behavior = 'smooth' } = {}) {
+  if (!viewportEl || !targetEl || !targetEl.isConnected) return null
+  const vpRect = viewportEl.getBoundingClientRect()
+  const targetRect = targetEl.getBoundingClientRect()
+  const top = computeViewportScrollTarget({
+    viewportScrollTop: viewportEl.scrollTop,
+    viewportClientHeight: viewportEl.clientHeight,
+    viewportScrollHeight: viewportEl.scrollHeight,
+    viewportRectTop: vpRect.top,
+    targetRectTop: targetRect.top,
+    targetRectHeight: targetRect.height,
+    offsetTop,
+    block,
+  })
+  if (typeof viewportEl.scrollTo === 'function') {
+    viewportEl.scrollTo({ top, behavior })
+  } else {
+    viewportEl.scrollTop = top
+  }
+  return top
+}
+
 function findNearestHeadingText(startNode, rootEl) {
   if (!startNode || !rootEl) return ''
   let el = startNode.nodeType === Node.ELEMENT_NODE ? startNode : startNode.parentElement
@@ -1064,22 +1205,20 @@ export function attachAnnotationPopover({
   })
 
   const onDocMouseUp = () => scheduleUpdate()
+  const onDocTouchEnd = () => scheduleUpdate()
   const onDocKeyUp = () => scheduleUpdate()
   const onSelectionChange = () => scheduleUpdate()
   const onViewportScroll = () => {
-    if (popover.classList.contains('hidden')) return
     if (scrollHideTimer) clearTimeout(scrollHideTimer)
     scrollHideTimer = setTimeout(() => {
       scrollHideTimer = null
-      if (!interactingInside) {
-        hidePopover()
-      } else {
-        scheduleUpdate()
-      }
-    }, 100)
+      // Reposition floating bar if selection stays inside viewport; auto-hides if scrolled offscreen
+      updatePopover()
+    }, 60)
   }
 
   document.addEventListener('mouseup', onDocMouseUp)
+  viewportEl.addEventListener('touchend', onDocTouchEnd, { passive: true })
   document.addEventListener('keyup', onDocKeyUp)
   document.addEventListener('selectionchange', onSelectionChange)
   viewportEl.addEventListener('scroll', onViewportScroll, { passive: true })
@@ -1090,6 +1229,7 @@ export function attachAnnotationPopover({
       if (timer) clearTimeout(timer)
       if (scrollHideTimer) clearTimeout(scrollHideTimer)
       document.removeEventListener('mouseup', onDocMouseUp)
+      viewportEl.removeEventListener('touchend', onDocTouchEnd)
       document.removeEventListener('keyup', onDocKeyUp)
       document.removeEventListener('selectionchange', onSelectionChange)
       viewportEl.removeEventListener('scroll', onViewportScroll)
@@ -1112,6 +1252,26 @@ function createAnnotationStatusCard(viewportEl, { presets, onJumpTimeline, onDis
     activeAnnotation = null
     card.classList.add('hidden')
   }
+
+  const onOutsidePointerDown = (e) => {
+    if (card.classList.contains('hidden')) return
+    if (card.contains(e.target)) return
+    if (e.target?.closest?.('.annotation-inline-pin, .annotation-highlight[data-annotation-id]')) {
+      return
+    }
+    hide()
+  }
+
+  const onEscapeKey = (e) => {
+    if (e.key === 'Escape' && !card.classList.contains('hidden')) {
+      e.preventDefault()
+      e.stopPropagation()
+      hide()
+    }
+  }
+
+  document.addEventListener('pointerdown', onOutsidePointerDown)
+  document.addEventListener('keydown', onEscapeKey)
 
   function show(annotation, anchorEl) {
     if (!annotation) return
@@ -1158,7 +1318,7 @@ function createAnnotationStatusCard(viewportEl, { presets, onJumpTimeline, onDis
     const jumpBtn = document.createElement('button')
     jumpBtn.type = 'button'
     jumpBtn.className = 'annotation-focus-jump-btn'
-    jumpBtn.textContent = '定位到原文'
+    jumpBtn.textContent = '查看关联对话'
     jumpBtn.addEventListener('click', () => {
       onJumpTimeline?.(annotation)
       hide()
@@ -1189,10 +1349,15 @@ function createAnnotationStatusCard(viewportEl, { presets, onJumpTimeline, onDis
       const vpRect = viewportEl.getBoundingClientRect()
       const aRect = anchorEl.getBoundingClientRect()
       const cardW = card.offsetWidth || 260
-      const top = Math.max(
-        viewportEl.scrollTop + 10,
-        aRect.bottom - vpRect.top + viewportEl.scrollTop + 8,
-      )
+      const cardH = card.offsetHeight || 130
+      const belowTop = aRect.bottom - vpRect.top + viewportEl.scrollTop + 8
+      const aboveTop = aRect.top - vpRect.top + viewportEl.scrollTop - cardH - 8
+      const visibleBottom = viewportEl.scrollTop + viewportEl.clientHeight - 10
+      const visibleTop = viewportEl.scrollTop + 10
+      const top =
+        belowTop + cardH > visibleBottom && aboveTop >= visibleTop
+          ? aboveTop
+          : Math.max(visibleTop, belowTop)
       const left = Math.max(
         viewportEl.scrollLeft + 12,
         Math.min(
@@ -1210,6 +1375,8 @@ function createAnnotationStatusCard(viewportEl, { presets, onJumpTimeline, onDis
     hide,
     getActiveId: () => activeAnnotation?.id || null,
     destroy() {
+      document.removeEventListener('pointerdown', onOutsidePointerDown)
+      document.removeEventListener('keydown', onEscapeKey)
       card.remove()
     },
   }
@@ -1933,6 +2100,69 @@ const tiptapMarkdownViewer = {
       )
     }
 
+    // ProseMirror Plugin 4: Native Heading Focus Pulse (zero direct DOM mutation on ProseMirror nodes)
+    let headingFocusKey = null
+    if (Extension && Plugin && PluginKey && Decoration && DecorationSet) {
+      headingFocusKey = new PluginKey('arHeadingFocusPulse')
+      const buildHeadingFocusDecos = (doc, focusHeadingIdx) => {
+        if (typeof focusHeadingIdx !== 'number' || focusHeadingIdx < 0) return DecorationSet.empty
+        let seen = 0
+        let targetPos = -1
+        let targetSize = 0
+        doc.descendants((node, pos) => {
+          if (targetPos >= 0) return false
+          if (node.type?.name === 'heading' && (node.attrs?.level || 2) <= 3) {
+            if (seen === focusHeadingIdx) {
+              targetPos = pos
+              targetSize = node.nodeSize
+              return false
+            }
+            seen += 1
+          }
+          return true
+        })
+        if (targetPos < 0 || targetSize <= 0) return DecorationSet.empty
+        return DecorationSet.create(doc, [
+          Decoration.node(targetPos, targetPos + targetSize, { class: 'is-anchor-focus' }),
+        ])
+      }
+
+      pluginExtensions.push(
+        Extension.create({
+          name: 'arHeadingFocusPulse',
+          addProseMirrorPlugins() {
+            return [
+              new Plugin({
+                key: headingFocusKey,
+                state: {
+                  init() {
+                    return { focusHeadingIdx: -1, deco: DecorationSet.empty }
+                  },
+                  apply(tr, prev) {
+                    const meta = tr.getMeta(headingFocusKey)
+                    const nextIdx =
+                      meta && 'focusHeadingIdx' in meta ? meta.focusHeadingIdx : prev.focusHeadingIdx
+                    if (tr.docChanged || nextIdx !== prev.focusHeadingIdx) {
+                      return {
+                        focusHeadingIdx: nextIdx,
+                        deco: buildHeadingFocusDecos(tr.doc, nextIdx),
+                      }
+                    }
+                    return prev
+                  },
+                },
+                props: {
+                  decorations(state) {
+                    return this.getState(state)?.deco ?? DecorationSet.empty
+                  },
+                },
+              }),
+            ]
+          },
+        }),
+      )
+    }
+
     // Layout: collapsible TOC rail + porcelain paper viewport
     const layout = document.createElement('div')
     layout.className = 'doc-canvas-layout'
@@ -1957,15 +2187,21 @@ const tiptapMarkdownViewer = {
     paperHeader.className = 'doc-paper-header is-meta-only'
     const paperMeta = document.createElement('div')
     paperMeta.className = 'doc-paper-meta'
-    const charCount = countChars(rawText)
-    paperMeta.textContent = [
-      `约 ${charCount.toLocaleString('zh-CN')} 字`,
-      initialPlaceholderCount > 0
-        ? `还有 ${initialPlaceholderCount} 处待完善项 · 划词即可一键批注或改稿`
-        : '划词即可一键批注或改稿',
-    ]
-      .filter(Boolean)
-      .join(' · ')
+    function updatePaperMeta(mdText) {
+      const charCount = countChars(mdText)
+      const placeholders = (String(mdText || '').match(PLACEHOLDER_REGEX) || []).filter(
+        isRealPlaceholderToken,
+      ).length
+      paperMeta.textContent = [
+        `约 ${charCount.toLocaleString('zh-CN')} 字`,
+        placeholders > 0
+          ? `还有 ${placeholders} 处待完善项 · 划词即可一键批注或改稿`
+          : '划词即可一键批注或改稿',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    }
+    updatePaperMeta(rawText)
     paperHeader.appendChild(paperMeta)
 
     const editorHost = document.createElement('div')
@@ -2060,19 +2296,38 @@ const tiptapMarkdownViewer = {
       }
 
       const pill = e.target?.closest?.('.doc-placeholder-pill')
-      if (!pill || !editorHost.contains(pill)) return
-      const sel = window.getSelection()
-      if (sel && !sel.isCollapsed && sel.toString().trim().length > (pill.textContent || '').trim().length) {
+      if (pill && editorHost.contains(pill)) {
+        const sel = window.getSelection()
+        if (sel && !sel.isCollapsed && sel.toString().trim().length > (pill.textContent || '').trim().length) {
+          return
+        }
+        e.preventDefault()
+        e.stopPropagation()
+        try {
+          window.getSelection()?.removeAllRanges()
+        } catch {
+          // ignore
+        }
+        activatePlaceholderPill(pill)
         return
       }
-      e.preventDefault()
-      e.stopPropagation()
-      try {
-        window.getSelection()?.removeAllRanges()
-      } catch {
-        // ignore
+
+      // In-document printed TOC (`.tender-toc-block li`) -> jump smoothly to matching chapter heading
+      const tocLi = e.target?.closest?.('.tender-toc-block li')
+      if (tocLi && editorHost.contains(tocLi)) {
+        const sel = window.getSelection()
+        if (sel && !sel.isCollapsed && sel.toString().trim().length >= 2) return
+        const directP = Array.from(tocLi.children || []).find((c) => c.tagName === 'P')
+        if (directP && e.target !== tocLi && !directP.contains(e.target)) return
+        const labelText = extractDirectListItemLabel(tocLi)
+        const liveHeadings = getLiveHeadingMetadata()
+        const targetIdx = matchInDocTocLabelToHeadingIndex(labelText, liveHeadings)
+        if (targetIdx >= 0) {
+          e.preventDefault()
+          e.stopPropagation()
+          jumpToHeadingIndex(targetIdx)
+        }
       }
-      activatePlaceholderPill(pill)
     }
 
     const onEditorKeyDown = (e) => {
@@ -2092,34 +2347,124 @@ const tiptapMarkdownViewer = {
     editorHost.addEventListener('click', onEditorClick)
     editorHost.addEventListener('keydown', onEditorKeyDown)
 
-    // Build interactive TOC from rendered headings
+    // Interactive TOC: NEVER mutate ProseMirror-owned heading DOM attributes directly,
+    // and NEVER retain stale DOM node references across ProseMirror DOM reconciliation.
     let headingEntries = []
+    let currentActiveTocIdx = 0
+    let manualTocLockUntil = 0
+    let pendingTocTargetTop = null
+    let headingPulseTimer = null
+
+    function pulseHeadingByIndex(idx, durationMs = 1800) {
+      if (!headingFocusKey || !editor?.view) return
+      try {
+        editor.view.dispatch(
+          editor.view.state.tr.setMeta(headingFocusKey, { focusHeadingIdx: -1 }),
+        )
+        editor.view.dispatch(
+          editor.view.state.tr.setMeta(headingFocusKey, { focusHeadingIdx: idx }),
+        )
+        if (headingPulseTimer) clearTimeout(headingPulseTimer)
+        headingPulseTimer = setTimeout(() => {
+          headingPulseTimer = null
+          try {
+            editor.view.dispatch(
+              editor.view.state.tr.setMeta(headingFocusKey, { focusHeadingIdx: -1 }),
+            )
+          } catch {
+            // ignore
+          }
+        }, durationMs)
+      } catch {
+        // ignore
+      }
+    }
+
+    function getLiveHeadings() {
+      return Array.from(editorHost.querySelectorAll('h1, h2, h3'))
+    }
+
+    function getLiveHeadingMetadata() {
+      return getLiveHeadings().map((el, idx) => ({
+        idx,
+        el,
+        level: Number(el.tagName.slice(1)) || 2,
+        text: getCleanHeadingText(el) || `第 ${idx + 1} 节`,
+        inTocBlock: Boolean(el.closest?.('.tender-toc-block')),
+      }))
+    }
+
+    function setActiveTocIdx(activeIdx, { scrollRail = false } = {}) {
+      currentActiveTocIdx = activeIdx
+      let activeBtn = null
+      for (const entry of headingEntries) {
+        const isAct = entry.idx === activeIdx
+        entry.btn.classList.toggle('is-active', isAct)
+        entry.btn.setAttribute('aria-current', isAct ? 'location' : 'false')
+        if (isAct) activeBtn = entry.btn
+      }
+      if (scrollRail && activeBtn && tocList && !tocRail.classList.contains('hidden')) {
+        const listRect = tocList.getBoundingClientRect()
+        const btnRect = activeBtn.getBoundingClientRect()
+        if (btnRect.top < listRect.top + 8 || btnRect.bottom > listRect.bottom - 8) {
+          activeBtn.scrollIntoView({ behavior: 'auto', block: 'nearest' })
+        }
+      }
+    }
+
+    function jumpToHeadingIndex(targetIdx, fallbackText = '') {
+      // Close mobile TOC overlay BEFORE measuring heading coordinates so layout never shifts mid-scroll
+      if (typeof window !== 'undefined' && window.innerWidth < 1024 && tocOpen) {
+        tocOpen = false
+        syncTocVisibility()
+      }
+      const liveHeadings = getLiveHeadings()
+      let targetEl = liveHeadings[targetIdx] || null
+      if (!targetEl && fallbackText) {
+        const meta = getLiveHeadingMetadata()
+        const matchedIdx = matchInDocTocLabelToHeadingIndex(fallbackText, meta)
+        if (matchedIdx >= 0) {
+          targetIdx = matchedIdx
+          targetEl = liveHeadings[matchedIdx] || null
+        }
+      }
+      if (!targetEl) return false
+      const targetTop = scrollViewportToElement(viewport, targetEl, {
+        offsetTop: 24,
+        block: 'start',
+        behavior: 'smooth',
+      })
+      pendingTocTargetTop = targetTop
+      manualTocLockUntil = Date.now() + 2000
+      setActiveTocIdx(targetIdx, { scrollRail: true })
+      pulseHeadingByIndex(targetIdx, 1800)
+      return true
+    }
+
     function rebuildToc() {
       tocList.replaceChildren()
-      const headings = Array.from(editorHost.querySelectorAll('h1, h2, h3'))
-      headingEntries = headings.map((h, idx) => {
-        const id = `doc-heading-${idx}`
-        h.id = id
-        const level = Number(h.tagName.slice(1)) || 2
+      const meta = getLiveHeadingMetadata()
+      const clampedActive = meta.length > 0 ? Math.min(currentActiveTocIdx, meta.length - 1) : 0
+      currentActiveTocIdx = clampedActive
+
+      headingEntries = meta.map((item) => {
         const btn = document.createElement('button')
         btn.type = 'button'
-        btn.className = `doc-toc-item level-${level}${idx === 0 ? ' is-active' : ''}`
-        const labelText = getCleanHeadingText(h) || `第 ${idx + 1} 节`
+        btn.className = `doc-toc-item level-${item.level}${item.idx === clampedActive ? ' is-active' : ''}`
+        btn.dataset.headingIdx = String(item.idx)
+        btn.setAttribute('aria-current', item.idx === clampedActive ? 'location' : 'false')
         const label = document.createElement('span')
         label.className = 'doc-toc-label'
-        label.textContent = labelText
-        btn.title = labelText
+        label.textContent = item.text
+        btn.title = item.text
         btn.appendChild(label)
-        btn.addEventListener('click', () => {
-          h.scrollIntoView({ behavior: 'smooth', block: 'start' })
-          setActiveTocIdx(idx)
-          if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-            tocOpen = false
-            syncTocVisibility()
-          }
+        btn.addEventListener('click', (e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          jumpToHeadingIndex(item.idx, item.text)
         })
         tocList.appendChild(btn)
-        return { el: h, btn, idx }
+        return { idx: item.idx, text: item.text, btn }
       })
 
       if (headingEntries.length === 0) {
@@ -2130,31 +2475,65 @@ const tiptapMarkdownViewer = {
       }
     }
 
-    function setActiveTocIdx(activeIdx) {
-      for (const entry of headingEntries) {
-        entry.btn.classList.toggle('is-active', entry.idx === activeIdx)
-      }
-    }
-
     let rafScroll = 0
+    const releaseTocLockOnUserScroll = () => {
+      pendingTocTargetTop = null
+      manualTocLockUntil = 0
+    }
     const onViewportScroll = () => {
       if (rafScroll || diffMode || headingEntries.length === 0) return
+      if (pendingTocTargetTop !== null) {
+        if (Math.abs(viewport.scrollTop - pendingTocTargetTop) <= 8) {
+          pendingTocTargetTop = null
+          manualTocLockUntil = 0
+          return
+        }
+        if (Date.now() < manualTocLockUntil) return
+        pendingTocTargetTop = null
+        manualTocLockUntil = 0
+      } else if (Date.now() < manualTocLockUntil) {
+        return
+      }
       rafScroll = requestAnimationFrame(() => {
         rafScroll = 0
+        if (pendingTocTargetTop !== null && Date.now() < manualTocLockUntil) return
+        const liveHeadings = getLiveHeadings()
+        if (liveHeadings.length === 0) return
         const vpTop = viewport.getBoundingClientRect().top
         let activeIdx = 0
-        for (const entry of headingEntries) {
-          const top = entry.el.getBoundingClientRect().top - vpTop
-          if (top <= 96) {
-            activeIdx = entry.idx
+        for (let i = 0; i < liveHeadings.length; i += 1) {
+          const top = liveHeadings[i].getBoundingClientRect().top - vpTop
+          if (top <= 44) {
+            activeIdx = i
           } else {
             break
           }
         }
-        setActiveTocIdx(activeIdx)
+        setActiveTocIdx(activeIdx, { scrollRail: true })
       })
     }
     viewport.addEventListener('scroll', onViewportScroll, { passive: true })
+    viewport.addEventListener('wheel', releaseTocLockOnUserScroll, { passive: true })
+    viewport.addEventListener('touchstart', releaseTocLockOnUserScroll, { passive: true })
+
+    // Dismiss mobile TOC overlay when tapping paper viewport or pressing Escape
+    const onViewportPointerDown = () => {
+      if (typeof window !== 'undefined' && window.innerWidth < 1024 && tocOpen) {
+        tocOpen = false
+        syncTocVisibility()
+      }
+    }
+    viewport.addEventListener('pointerdown', onViewportPointerDown)
+
+    const onDocEscapeForToc = (e) => {
+      if (e.key === 'Escape' && typeof window !== 'undefined' && window.innerWidth < 1024 && tocOpen) {
+        e.preventDefault()
+        e.stopPropagation()
+        tocOpen = false
+        syncTocVisibility()
+      }
+    }
+    document.addEventListener('keydown', onDocEscapeForToc)
 
     rebuildToc()
 
@@ -2229,6 +2608,13 @@ const tiptapMarkdownViewer = {
         baselineMarkdown = serializedMd
         currentFileSha256 = res.file.sha256 || ''
         hasUnsavedChanges = false
+        updatePaperMeta(serializedMd)
+        if (exportWordLink) {
+          exportWordLink.href = ctx.getDocxExportUrl(ctx.file.id)
+        }
+        if (downloadLink) {
+          downloadLink.href = ctx.getDownloadUrl(ctx.file.id)
+        }
         ensureDiffButton()
         if (diffBtn && ctx.previousVersionLabel) {
           diffBtn.querySelector('span').textContent = diffMode
@@ -2268,6 +2654,7 @@ const tiptapMarkdownViewer = {
       if (!isSharedReadOnly) {
         const nextMd = serializeEditorHtmlToGfm(editor.getHTML(), bundle)
         hasUnsavedChanges = nextMd !== baselineMarkdown
+        updatePaperMeta(nextMd)
         syncDraftSaveUi()
       }
     })
@@ -2335,7 +2722,12 @@ const tiptapMarkdownViewer = {
         const errMeta = document.createElement('p')
         errMeta.className = 'canvas-fallback-meta'
         errMeta.textContent = `无法加载对比版本：${err?.message || '请求失败'}`
-        errCard.appendChild(errMeta)
+        const backBtn = document.createElement('button')
+        backBtn.type = 'button'
+        backBtn.className = 'btn btn-secondary btn-touch canvas-diff-back-btn'
+        backBtn.textContent = '退出对比'
+        backBtn.addEventListener('click', () => void setDiffMode(false))
+        errCard.append(errMeta, backBtn)
         diffHost.replaceChildren(errCard)
       }
     }
@@ -2515,7 +2907,7 @@ const tiptapMarkdownViewer = {
                 )) ||
               editorHost.querySelector('.is-anchor-focus')
             if (hlEl) {
-              hlEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+              scrollViewportToElement(viewport, hlEl, { block: 'center', behavior: 'smooth' })
             } else {
               try {
                 const domInfo = editor.view.domAtPos(from)
@@ -2523,7 +2915,9 @@ const tiptapMarkdownViewer = {
                   domInfo.node.nodeType === Node.ELEMENT_NODE
                     ? domInfo.node
                     : domInfo.node.parentElement
-                node?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                if (node) {
+                  scrollViewportToElement(viewport, node, { block: 'center', behavior: 'smooth' })
+                }
               } catch {
                 // ignore
               }
@@ -2535,6 +2929,12 @@ const tiptapMarkdownViewer = {
 
       // Fallback: match nearest heading by sectionTitle
       if (locator.sectionTitle) {
+        const meta = getLiveHeadingMetadata()
+        const matchedIdx = matchInDocTocLabelToHeadingIndex(locator.sectionTitle, meta)
+        if (matchedIdx >= 0) {
+          jumpToHeadingIndex(matchedIdx, locator.sectionTitle)
+          return
+        }
         const needle = normalizeSearchPhrase(locator.sectionTitle).toLowerCase()
         const headings = Array.from(editorHost.querySelectorAll('h1, h2, h3, h4'))
         const hit = headings.find((h) => {
@@ -2542,7 +2942,7 @@ const tiptapMarkdownViewer = {
           return txt === needle || txt.includes(needle) || needle.includes(txt)
         })
         if (hit) {
-          hit.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          scrollViewportToElement(viewport, hit, { offsetTop: 24, block: 'start', behavior: 'smooth' })
           pulseElementFocus(hit, 2000)
         }
       }
@@ -2588,7 +2988,12 @@ const tiptapMarkdownViewer = {
       destroy() {
         if (rafScroll) cancelAnimationFrame(rafScroll)
         if (focusPulseTimer) clearTimeout(focusPulseTimer)
+        if (headingPulseTimer) clearTimeout(headingPulseTimer)
         viewport.removeEventListener('scroll', onViewportScroll)
+        viewport.removeEventListener('wheel', releaseTocLockOnUserScroll)
+        viewport.removeEventListener('touchstart', releaseTocLockOnUserScroll)
+        viewport.removeEventListener('pointerdown', onViewportPointerDown)
+        document.removeEventListener('keydown', onDocEscapeForToc)
         editorHost.removeEventListener('click', onEditorClick)
         editorHost.removeEventListener('keydown', onEditorKeyDown)
         window.removeEventListener('ar:quote-cleared', onQuoteCleared)
