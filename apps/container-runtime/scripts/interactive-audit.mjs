@@ -362,15 +362,44 @@ async function main() {
         return last
       }
 
-      // Click 3 distinct headings (early H1, mid H2, deep H3) and verify scrollTop & relative heading top!
+      // Verify collapsible chapter-first TOC view: long tenders start cleanly collapsed (not all 64 rows dumped at once)
+      const initialTocStats = await page.evaluate(() => {
+        const items = Array.from(document.querySelectorAll('.doc-toc-item'))
+        const visibleCount = items.filter((el) => el.offsetParent !== null).length
+        const expandBtn = document.querySelector('.doc-toc-expand-btn')
+        return {
+          total: items.length,
+          visibleCount,
+          expandLabel: expandBtn?.textContent?.trim() || '',
+          expandHidden: expandBtn ? expandBtn.classList.contains('hidden') : true,
+        }
+      })
+      record(
+        vp.name,
+        'Canvas TOC Collapsible View: starts clean with chapters & expand-all toggle',
+        initialTocStats.total > 20 &&
+          initialTocStats.visibleCount < initialTocStats.total &&
+          !initialTocStats.expandHidden &&
+          initialTocStats.expandLabel === '展开全部',
+        JSON.stringify(initialTocStats),
+      )
+
+      // Click 3 distinct headings: chapter H1 (#7) directly in collapsed view, then expand all and click mid H2 (#22) & deep H3 (#48)
       const tocCount = await page.locator('.doc-toc-item').count()
       const checkIndices = [7, Math.min(tocCount - 5, 22), Math.min(tocCount - 2, 48)]
       const jumpDeltas = []
       let allJumpsOk = true
-      for (const idx of checkIndices) {
+      let expandedAllForDeepChecks = false
+      for (let step = 0; step < checkIndices.length; step += 1) {
+        const idx = checkIndices[step]
         if (!(await tocRail.isVisible())) {
           await page.locator('#btn-canvas-toc').click()
           await tocRail.waitFor({ state: 'visible', timeout: 3000 })
+        }
+        if (step === 1 && !expandedAllForDeepChecks) {
+          await page.locator('.doc-toc-expand-btn').click()
+          await page.waitForTimeout(150)
+          expandedAllForDeepChecks = true
         }
         const beforeTop = await page.evaluate(() => Math.round(document.querySelector('.doc-paper-viewport')?.scrollTop ?? -1))
         const tocBtn = page.locator('.doc-toc-item').nth(idx)
@@ -403,6 +432,13 @@ async function main() {
           snap.activeIdx === idx
         if (!ok) allJumpsOk = false
         jumpDeltas.push(`#${idx}(${label?.slice(0, 12)}):${beforeTop}->${snap.scrollTop}(rel=${snap.relTop},act=${snap.activeIdx})`)
+      }
+      if (expandedAllForDeepChecks && (await tocRail.isVisible())) {
+        const collapseBtn = page.locator('.doc-toc-expand-btn')
+        if ((await collapseBtn.textContent())?.trim() === '收起子节') {
+          await collapseBtn.click()
+          await page.waitForTimeout(120)
+        }
       }
       record(
         vp.name,
