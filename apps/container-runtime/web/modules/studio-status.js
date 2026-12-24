@@ -12,7 +12,29 @@ import {
   isUploadLocked,
   isZeroCostContainer,
 } from './state.js'
-import { isCanvasPreviewableFile, isInternalAgentFile } from './workspace-canvas.js'
+import {
+  buildSpaceTreeSections,
+  countVisibleProjectFiles,
+  getFileKindBadge,
+  isCanvasPreviewableFile,
+  isInternalAgentFile,
+} from './workspace-canvas.js'
+
+function createDrawerSvg(pathD) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  svg.setAttribute('viewBox', '0 0 20 20')
+  svg.setAttribute('aria-hidden', 'true')
+  svg.classList.add('ui-icon')
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+  path.setAttribute('d', pathD)
+  path.setAttribute('fill', 'none')
+  path.setAttribute('stroke', 'currentColor')
+  path.setAttribute('stroke-width', '1.55')
+  path.setAttribute('stroke-linecap', 'round')
+  path.setAttribute('stroke-linejoin', 'round')
+  svg.appendChild(path)
+  return svg
+}
 
 const TASK_LABELS = {
   analyze: '资料分析与需求拆解',
@@ -206,7 +228,7 @@ function buildDrawerFileRow({
   file,
   scope = 'project',
   downloadUrl,
-  isAudio = false,
+  isActive = false,
   canPreview = false,
   canPromote = false,
   canDelete = false,
@@ -215,25 +237,50 @@ function buildDrawerFileRow({
   onDelete,
 }) {
   const row = document.createElement('div')
-  row.className = `space-file-row scope-${scope}${canPreview ? ' is-previewable' : ''}`
+  row.className = `drawer-finder-row scope-${scope}${isActive ? ' is-active' : ''}${canPreview ? ' is-previewable' : ''}`
   row.dataset.fileId = file.id
+  row.dataset.spaceScope = scope
 
-  const head = document.createElement('div')
-  head.className = 'space-file-head'
+  const mainEl = document.createElement('button')
+  mainEl.type = 'button'
+  mainEl.className = 'drawer-finder-main'
+  mainEl.title = canPreview ? `点击在画布中预览 ${file.filename}` : `点击下载 ${file.filename}`
+  mainEl.addEventListener('click', () => {
+    if (canPreview && typeof onOpen === 'function') {
+      onOpen(file)
+    } else if (downloadUrl && typeof window !== 'undefined') {
+      window.open(downloadUrl, '_blank', 'noopener')
+    }
+  })
 
-  const titleBtn = document.createElement(canPreview ? 'button' : 'div')
-  if (canPreview) {
-    titleBtn.type = 'button'
-    titleBtn.className = 'space-file-title-btn'
-    titleBtn.title = `在线审阅 ${file.filename}`
-    titleBtn.addEventListener('click', () => onOpen?.(file))
-  } else {
-    titleBtn.className = 'space-file-title-static'
+  const kind = getFileKindBadge(file.filename)
+  const typeBadge = document.createElement('span')
+  typeBadge.className = `space-file-type-tag tone-${kind.tone}`
+  typeBadge.textContent = kind.tag
+
+  const textCol = document.createElement('span')
+  textCol.className = 'drawer-finder-text'
+
+  const nameLine = document.createElement('span')
+  nameLine.className = 'drawer-finder-name-line'
+
+  const nameEl = document.createElement('span')
+  nameEl.className = 'drawer-finder-name'
+  nameEl.textContent = file.filename
+  nameLine.appendChild(nameEl)
+
+  const verTag =
+    file.version && !String(file.version).startsWith('draft:')
+      ? file.version
+      : String(file.version || '').startsWith('draft:')
+        ? '草稿'
+        : null
+  if (verTag) {
+    const tagEl = document.createElement('span')
+    tagEl.className = 'space-explorer-file-tag'
+    tagEl.textContent = verTag
+    nameLine.appendChild(tagEl)
   }
-
-  const nameEl = document.createElement('div')
-  nameEl.className = 'drawer-file-name'
-  nameEl.textContent = isAudio ? `语音文件 · ${file.filename}` : file.filename
 
   const sizeBytes = file.bytes ?? file.sizeBytes ?? 0
   const metaParts = [formatBytes(sizeBytes)]
@@ -243,31 +290,36 @@ function buildDrawerFileRow({
     metaParts.push(file.path)
   }
 
-  const metaEl = document.createElement('div')
-  metaEl.className = 'drawer-file-meta'
+  const metaEl = document.createElement('span')
+  metaEl.className = 'drawer-finder-meta'
   metaEl.textContent = metaParts.join(' · ')
 
-  titleBtn.append(nameEl, metaEl)
-  head.appendChild(titleBtn)
+  textCol.append(nameLine, metaEl)
+  mainEl.append(typeBadge, textCol)
 
   const actions = document.createElement('div')
-  actions.className = 'space-file-actions'
+  actions.className = 'drawer-finder-actions'
 
-  if (canPreview && typeof onOpen === 'function') {
-    const previewBtn = document.createElement('button')
-    previewBtn.type = 'button'
-    previewBtn.className = 'space-action-btn is-review'
-    previewBtn.textContent = '在线审阅'
-    previewBtn.addEventListener('click', () => onOpen(file))
-    actions.appendChild(previewBtn)
-  }
+  const dlLink = document.createElement('a')
+  dlLink.className = 'drawer-finder-action is-download'
+  dlLink.href = downloadUrl
+  dlLink.setAttribute('download', file.filename || '')
+  dlLink.target = '_blank'
+  dlLink.rel = 'noopener'
+  dlLink.title = `下载 ${file.filename}`
+  dlLink.setAttribute('aria-label', `下载 ${file.filename}`)
+  dlLink.append(
+    createDrawerSvg('M10 3.5v9M6.75 9.25L10 12.5l3.25-3.25M4.25 14.5v1a1 1 0 0 0 1 1h9.5a1 1 0 0 0 1-1v-1'),
+    document.createTextNode('下载'),
+  )
+  actions.appendChild(dlLink)
 
   if (canPromote && typeof onPromote === 'function') {
     const promoteBtn = document.createElement('button')
     promoteBtn.type = 'button'
-    promoteBtn.className = 'space-action-btn is-promote'
+    promoteBtn.className = 'drawer-finder-action is-promote'
     promoteBtn.textContent = '存入共享'
-    promoteBtn.title = '一键存入共享空间，后续新建项目可直接复用'
+    promoteBtn.title = '存入共享空间，后续新建项目可直接复用'
     promoteBtn.addEventListener('click', async () => {
       promoteBtn.disabled = true
       const prevText = promoteBtn.textContent
@@ -275,26 +327,19 @@ function buildDrawerFileRow({
       try {
         await onPromote(file)
       } finally {
-        promoteBtn.disabled = false
-        promoteBtn.textContent = prevText
+        if (promoteBtn.isConnected) {
+          promoteBtn.disabled = false
+          promoteBtn.textContent = prevText
+        }
       }
     })
     actions.appendChild(promoteBtn)
   }
 
-  const dlLink = document.createElement('a')
-  dlLink.className = 'space-action-btn is-download'
-  dlLink.href = downloadUrl
-  dlLink.target = '_blank'
-  dlLink.rel = 'noopener'
-  dlLink.title = '下载原文件'
-  dlLink.textContent = '下载原文件'
-  actions.appendChild(dlLink)
-
   if (canDelete && typeof onDelete === 'function') {
     const delBtn = document.createElement('button')
     delBtn.type = 'button'
-    delBtn.className = 'space-action-btn is-danger'
+    delBtn.className = 'drawer-finder-action is-danger'
     delBtn.textContent = '移除'
     delBtn.title = '从我的共享空间移除此文件'
     delBtn.addEventListener('click', async () => {
@@ -313,83 +358,157 @@ function buildDrawerFileRow({
     actions.appendChild(delBtn)
   }
 
-  row.append(head, actions)
+  row.append(mainEl, actions)
   return row
+}
+
+function buildPendingUploadRow(up) {
+  const row = document.createElement('div')
+  row.className = `drawer-finder-row is-uploading status-${up.status || 'uploading'}`
+
+  const mainEl = document.createElement('div')
+  mainEl.className = 'drawer-finder-main is-static'
+
+  const kind = getFileKindBadge(up.name)
+  const badge = document.createElement('span')
+  badge.className = `space-file-type-tag tone-${kind.tone}`
+  badge.textContent = kind.tag
+
+  const textCol = document.createElement('span')
+  textCol.className = 'drawer-finder-text'
+
+  const nameEl = document.createElement('span')
+  nameEl.className = 'drawer-finder-name'
+  nameEl.textContent = up.name
+
+  const metaEl = document.createElement('span')
+  metaEl.className = 'drawer-finder-meta'
+  metaEl.textContent =
+    up.status === 'error'
+      ? up.errorMessage || '上传失败'
+      : up.status === 'done'
+        ? '已同步'
+        : '正在上传…'
+
+  textCol.append(nameEl, metaEl)
+  mainEl.append(badge, textCol)
+  row.appendChild(mainEl)
+  return row
+}
+
+function buildFinderFolderBlock(folder, { count = 0 } = {}) {
+  const group = document.createElement('div')
+  group.className = 'drawer-folder-group'
+  group.dataset.folderId = folder.id
+
+  const head = document.createElement('div')
+  head.className = 'drawer-folder-head'
+  const icon = createDrawerSvg(
+    'M2.5 5.5A1.5 1.5 0 0 1 4 4h3.2l1.3 1.5H16A1.5 1.5 0 0 1 17.5 7v7.5A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9z',
+  )
+  const lbl = document.createElement('span')
+  lbl.className = 'drawer-folder-label'
+  lbl.textContent = folder.label
+  head.append(icon, lbl)
+
+  if (count > 0) {
+    const countEl = document.createElement('span')
+    countEl.className = 'drawer-folder-count'
+    countEl.textContent = String(count)
+    head.appendChild(countEl)
+  }
+
+  group.appendChild(head)
+  return group
 }
 
 function renderSharedSpacesPanel(
   containerEl,
   {
-    sharedSpaces = { studioFiles: [], customerFiles: [] },
+    sharedSection,
+    activeFileId = null,
     onUploadSharedFiles,
     onDeleteSharedFile,
     onOpenFileInCanvas,
   },
 ) {
-  const studioFiles = Array.isArray(sharedSpaces?.studioFiles) ? sharedSpaces.studioFiles : []
-  const customerFiles = Array.isArray(sharedSpaces?.customerFiles) ? sharedSpaces.customerFiles : []
+  const folders = sharedSection?.folders || []
+  const customerFolder = folders.find((f) => f.id === 'shared_customer') || {
+    id: 'shared_customer',
+    label: '我的共享资料',
+    files: [],
+    uploads: [],
+  }
+  const studioFolder = folders.find((f) => f.id === 'shared_studio') || {
+    id: 'shared_studio',
+    label: '工作室参考',
+    files: [],
+    uploads: [],
+  }
 
   // Section 1: Customer Cross-Project Shared Space
   const customerSection = document.createElement('section')
-  customerSection.className = 'drawer-section is-first-section'
+  customerSection.className = 'drawer-section is-first-section space-drop-target'
+  customerSection.dataset.dropScope = 'shared_customer'
 
   const custHead = document.createElement('div')
   custHead.className = 'space-section-head'
+
+  const custTitleWrap = document.createElement('div')
+  custTitleWrap.className = 'space-section-title-group'
   const custTitle = document.createElement('h4')
-  custTitle.textContent =
-    customerFiles.length > 0 ? `我的共享资料 (${customerFiles.length})` : '我的共享资料'
+  custTitle.textContent = customerFolder.label
   const custPill = document.createElement('span')
   custPill.className = 'space-scope-pill is-customer'
   custPill.textContent = '跨项目复用'
-  custHead.append(custTitle, custPill)
+  custTitleWrap.append(custTitle, custPill)
+  custHead.appendChild(custTitleWrap)
+
+  if (typeof onUploadSharedFiles === 'function') {
+    const fileInput = document.createElement('input')
+    fileInput.type = 'file'
+    fileInput.multiple = true
+    fileInput.id = 'shared-space-file-input'
+    fileInput.className = 'hidden'
+
+    const uploadBtn = document.createElement('button')
+    uploadBtn.type = 'button'
+    uploadBtn.id = 'btn-upload-shared-space'
+    uploadBtn.className = 'drawer-quiet-upload-btn'
+    uploadBtn.textContent = '+ 上传'
+    uploadBtn.title = '上传文件到我的共享空间'
+    uploadBtn.addEventListener('click', () => {
+      fileInput.click()
+    })
+
+    fileInput.addEventListener('change', async (e) => {
+      const picked = Array.from(e.target.files || [])
+      e.target.value = ''
+      if (picked.length === 0) return
+      uploadBtn.disabled = true
+      const prevLabel = uploadBtn.textContent
+      uploadBtn.textContent = '上传中…'
+      try {
+        await onUploadSharedFiles(picked)
+      } finally {
+        if (uploadBtn.isConnected) {
+          uploadBtn.disabled = false
+          uploadBtn.textContent = prevLabel
+        }
+      }
+    })
+
+    custHead.append(uploadBtn, fileInput)
+  }
+
   customerSection.appendChild(custHead)
 
   const helper = document.createElement('p')
   helper.className = 'space-helper-copy'
-  helper.textContent = '支持 PDF、Word、Markdown、Excel、图片等，单文件不超过 50 MB；仅您本人跨项目可见'
+  helper.textContent = '支持拖拽到此处或点击「+ 上传」（单文件 ≤ 50 MB）；仅您本人跨项目可见，协作团队自动读取。'
   customerSection.appendChild(helper)
 
-  // Primary multi-file upload action + drag-drop zone
-  const uploadWrap = document.createElement('div')
-  uploadWrap.className = 'space-upload-row space-drop-target'
-  uploadWrap.dataset.dropScope = 'shared_customer'
-
-  const fileInput = document.createElement('input')
-  fileInput.type = 'file'
-  fileInput.multiple = true
-  fileInput.id = 'shared-space-file-input'
-  fileInput.className = 'hidden'
-
-  const uploadBtn = document.createElement('button')
-  uploadBtn.type = 'button'
-  uploadBtn.id = 'btn-upload-shared-space'
-  uploadBtn.className = 'btn btn-primary btn-touch full-width space-upload-btn'
-  uploadBtn.textContent = '+ 上传到共享空间'
-  uploadBtn.addEventListener('click', () => {
-    fileInput.click()
-  })
-
-  fileInput.addEventListener('change', async (e) => {
-    const picked = Array.from(e.target.files || [])
-    e.target.value = ''
-    if (picked.length === 0 || typeof onUploadSharedFiles !== 'function') return
-    uploadBtn.disabled = true
-    const prevLabel = uploadBtn.textContent
-    uploadBtn.textContent = `正在上传 (${picked.length} 个文件)…`
-    try {
-      await onUploadSharedFiles(picked)
-    } finally {
-      if (uploadBtn.isConnected) {
-        uploadBtn.disabled = false
-        uploadBtn.textContent = prevLabel
-      }
-    }
-  })
-
-  uploadWrap.append(uploadBtn, fileInput)
-  customerSection.appendChild(uploadWrap)
-
-  if (customerFiles.length === 0) {
+  if (customerFolder.files.length === 0 && customerFolder.uploads.length === 0) {
     const empty = document.createElement('div')
     empty.className = 'space-empty-card'
     const emptyTitle = document.createElement('div')
@@ -397,19 +516,26 @@ function renderSharedSpacesPanel(
     emptyTitle.textContent = '共享空间暂未存入资料'
     const emptySub = document.createElement('p')
     emptySub.className = 'space-empty-desc'
-    emptySub.textContent = '支持 PDF、Word、Markdown、Excel、图片等，单文件不超过 50 MB；仅您本人跨项目可见，新建项目时协作团队会自动读取。'
+    emptySub.textContent = '可将企业资质、品牌手册或通用模板存入此处，新建项目时协作团队会自动查阅。'
     empty.append(emptyTitle, emptySub)
     customerSection.appendChild(empty)
   } else {
+    const folderBox = buildFinderFolderBlock(customerFolder, {
+      count: customerFolder.files.length + customerFolder.uploads.length,
+    })
     const list = document.createElement('div')
-    list.className = 'drawer-file-list space-file-list'
-    for (const f of customerFiles) {
+    list.className = 'drawer-finder-list'
+    for (const u of customerFolder.uploads) {
+      list.appendChild(buildPendingUploadRow(u))
+    }
+    for (const f of customerFolder.files) {
       const canPreview = typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
       list.appendChild(
         buildDrawerFileRow({
           file: { ...f, spaceScope: 'shared_customer' },
           scope: 'shared_customer',
           downloadUrl: sharedFileContentUrl(f.id, false),
+          isActive: Boolean(activeFileId && activeFileId === f.id),
           canPreview,
           canPromote: false,
           canDelete: true,
@@ -418,35 +544,41 @@ function renderSharedSpacesPanel(
         }),
       )
     }
-    customerSection.appendChild(list)
+    folderBox.appendChild(list)
+    customerSection.appendChild(folderBox)
   }
 
   containerEl.appendChild(customerSection)
 
   // Section 2: Studio Public Reference Space (Read-only; shown whenever studioFiles.length > 0)
-  if (studioFiles.length > 0) {
+  if (studioFolder.files.length > 0) {
     const studioSection = document.createElement('section')
     studioSection.className = 'drawer-section'
 
     const studioHead = document.createElement('div')
     studioHead.className = 'space-section-head'
+    const studioTitleWrap = document.createElement('div')
+    studioTitleWrap.className = 'space-section-title-group'
     const studioTitle = document.createElement('h4')
-    studioTitle.textContent = `工作室公共参考 (${studioFiles.length})`
+    studioTitle.textContent = studioFolder.label
     const studioPill = document.createElement('span')
     studioPill.className = 'space-scope-pill is-studio'
     studioPill.textContent = '只读'
-    studioHead.append(studioTitle, studioPill)
+    studioTitleWrap.append(studioTitle, studioPill)
+    studioHead.appendChild(studioTitleWrap)
     studioSection.appendChild(studioHead)
 
+    const folderBox = buildFinderFolderBlock(studioFolder, { count: studioFolder.files.length })
     const studioList = document.createElement('div')
-    studioList.className = 'drawer-file-list space-file-list'
-    for (const f of studioFiles) {
+    studioList.className = 'drawer-finder-list'
+    for (const f of studioFolder.files) {
       const canPreview = typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
       studioList.appendChild(
         buildDrawerFileRow({
           file: { ...f, spaceScope: 'shared_studio' },
           scope: 'shared_studio',
           downloadUrl: sharedFileContentUrl(f.id, false),
+          isActive: Boolean(activeFileId && activeFileId === f.id),
           canPreview,
           canPromote: false,
           canDelete: false,
@@ -454,7 +586,8 @@ function renderSharedSpacesPanel(
         }),
       )
     }
-    studioSection.appendChild(studioList)
+    folderBox.appendChild(studioList)
+    studioSection.appendChild(folderBox)
     containerEl.appendChild(studioSection)
   }
 }
@@ -465,6 +598,7 @@ export function renderStudioProgressDrawer(
     tabsEl = null,
     quotaSectionEl = null,
     activeTab = 'project',
+    activeFileId = null,
     project,
     definition,
     files = [],
@@ -480,16 +614,17 @@ export function renderStudioProgressDrawer(
     onDeleteSharedFile,
   },
 ) {
-  const visibleProjectFiles = (Array.isArray(files) ? files : []).filter((f) => !isInternalAgentFile(f))
-  const studioCount = Array.isArray(sharedSpaces?.studioFiles) ? sharedSpaces.studioFiles.length : 0
-  const customerCount = Array.isArray(sharedSpaces?.customerFiles)
-    ? sharedSpaces.customerFiles.length
-    : 0
-  const sharedTotal = studioCount + customerCount
+  const sections = buildSpaceTreeSections({ files, sharedSpaces, uploadingFiles })
+  const visibleProjectCount = countVisibleProjectFiles(files)
+  const sharedStudioCount = sections.shared.folders
+    .find((f) => f.id === 'shared_studio')?.files.length || 0
+  const sharedCustomerCount = sections.shared.folders
+    .find((f) => f.id === 'shared_customer')?.files.length || 0
+  const sharedTotal = sharedStudioCount + sharedCustomerCount
 
   renderStudioDrawerTabs(tabsEl, {
     activeTab,
-    projectFilesCount: visibleProjectFiles.length,
+    projectFilesCount: visibleProjectCount,
     sharedFilesCount: sharedTotal,
     onSelectTab,
   })
@@ -503,7 +638,8 @@ export function renderStudioProgressDrawer(
 
   if (activeTab === 'shared') {
     renderSharedSpacesPanel(containerEl, {
-      sharedSpaces,
+      sharedSection: sections.shared,
+      activeFileId,
       onUploadSharedFiles,
       onDeleteSharedFile,
       onOpenFileInCanvas,
@@ -519,7 +655,7 @@ export function renderStudioProgressDrawer(
     t.textContent = '当前尚未进入具体项目'
     const p = document.createElement('p')
     p.className = 'space-empty-desc'
-    p.textContent = '发送消息或直接拖拽文件进来，即可创建「项目空间」；也可以先切换到「共享空间」预先上传通用资料。'
+    p.textContent = '发送消息或直接拖拽文件到页面任意位置，即可自动放入「项目空间」；也可以先切换到「共享空间」预先上传通用资料。'
     emptyWrap.append(t, p)
     containerEl.appendChild(emptyWrap)
     return
@@ -529,8 +665,9 @@ export function renderStudioProgressDrawer(
   const isRunning = resolvedStudio?.state === 'running'
   const zeroCost = isZeroCostContainer(definition) && !isPaygContainer(definition)
   const uploadLocked = isUploadLocked(project)
+  const visibleProjectFiles = (Array.isArray(files) ? files : []).filter((f) => !isInternalAgentFile(f))
 
-  // 1. Project Space Files FIRST at the very top (0 billing/7-step stage clutter pushing files off-screen!)
+  // 1. Project Space Finder-like Explorer at top (browse / 1-click preview / 1-click download / promote / quiet + 上传)
   const filesSection = document.createElement('section')
   filesSection.className = 'drawer-section is-first-section space-drop-target'
   filesSection.dataset.dropScope = 'project'
@@ -538,8 +675,7 @@ export function renderStudioProgressDrawer(
   const filesHead = document.createElement('div')
   filesHead.className = 'space-section-head'
   const filesTitle = document.createElement('h4')
-  filesTitle.textContent =
-    visibleProjectFiles.length > 0 ? `项目空间文件 (${visibleProjectFiles.length})` : '项目空间文件'
+  filesTitle.textContent = '项目空间文件'
   filesHead.appendChild(filesTitle)
 
   if (!project.purgedAt && !isProjectClosed(project) && typeof onUploadProjectFiles === 'function') {
@@ -552,8 +688,9 @@ export function renderStudioProgressDrawer(
     const projUploadBtn = document.createElement('button')
     projUploadBtn.type = 'button'
     projUploadBtn.id = 'btn-upload-project-space'
-    projUploadBtn.className = 'btn btn-primary space-drawer-upload-mini'
-    projUploadBtn.textContent = '+ 上传到项目空间'
+    projUploadBtn.className = 'drawer-quiet-upload-btn'
+    projUploadBtn.textContent = '+ 上传'
+    projUploadBtn.title = '选择文件上传到项目空间'
     projUploadBtn.disabled = uploadLocked
     projUploadBtn.addEventListener('click', () => projFileInput.click())
 
@@ -573,75 +710,36 @@ export function renderStudioProgressDrawer(
   dropHint.className = 'space-helper-copy'
   dropHint.textContent = uploadLocked
     ? '当前处于咨询沟通阶段，确认方案后即可上传或拖拽文件到「项目空间」。'
-    : '支持直接拖拽文件放入「项目空间」，协作团队会自动读取并处理；点击文件即可在线预览。'
+    : '工作时直接把文件拖到页面任意处即可上传，协作团队会自动管理与查阅；此处方便随时查看或一键下载。'
   filesSection.appendChild(dropHint)
 
-  const persistedNames = new Set(
-    visibleProjectFiles.map((f) => String(f?.filename || '').trim().toLowerCase()).filter(Boolean),
-  )
-  const pendingUploads = (Array.isArray(uploadingFiles) ? uploadingFiles : []).filter((u) => {
-    if (!u || u.area === 'shared_customer') return false
-    if (u.status === 'done' && persistedNames.has(String(u.name || '').trim().toLowerCase())) {
-      return false
-    }
-    return true
-  })
-  if (pendingUploads.length > 0) {
-    const upList = document.createElement('div')
-    upList.className = 'drawer-file-list space-file-list'
-    for (const u of pendingUploads) {
-      const row = document.createElement('div')
-      row.className = `space-file-row is-uploading status-${u.status || 'uploading'}`
-      const head = document.createElement('div')
-      head.className = 'space-file-head'
-      const nameEl = document.createElement('div')
-      nameEl.className = 'drawer-file-name'
-      nameEl.textContent = u.name
-      const metaEl = document.createElement('div')
-      metaEl.className = 'drawer-file-meta'
-      metaEl.textContent =
-        u.status === 'error'
-          ? u.errorMessage || '上传失败'
-          : u.status === 'done'
-            ? '已同步'
-            : '上传中…'
-      head.append(nameEl, metaEl)
-      row.appendChild(head)
-      upList.appendChild(row)
-    }
-    filesSection.appendChild(upList)
-  }
+  let hasAnyProjectItem = false
+  const foldersWrap = document.createElement('div')
+  foldersWrap.className = 'drawer-finder-folders'
 
-  const areas = [
-    { key: 'deliverables', title: '交付成稿/' },
-    { key: 'inputs', title: '上传资料/' },
-    { key: 'working', title: '工作草稿/' },
-  ]
+  for (const folder of sections.project.folders) {
+    const itemCount = folder.files.length + folder.uploads.length
+    if (itemCount === 0) continue
+    hasAnyProjectItem = true
 
-  let hasAnyFile = false
-  for (const area of areas) {
-    const areaFiles = visibleProjectFiles.filter((f) => f.area === area.key)
-    if (areaFiles.length === 0) continue
-    hasAnyFile = true
-
-    const groupLabel = document.createElement('div')
-    groupLabel.className = 'drawer-file-group-label'
-    groupLabel.textContent = area.title
-    filesSection.appendChild(groupLabel)
-
+    const folderBox = buildFinderFolderBlock(folder, { count: itemCount })
     const stack = document.createElement('div')
-    stack.className = 'drawer-file-list space-file-list'
-    for (const f of areaFiles) {
-      const isAudio = typeof f.mimeType === 'string' && f.mimeType.startsWith('audio/')
-      const canPreview = !isAudio && typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
-      const canPromote = !isAudio && typeof onPromoteProjectFile === 'function' && !project.purgedAt
+    stack.className = 'drawer-finder-list'
+
+    for (const u of folder.uploads) {
+      stack.appendChild(buildPendingUploadRow(u))
+    }
+
+    for (const f of folder.files) {
+      const canPreview = typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
+      const canPromote = typeof onPromoteProjectFile === 'function' && !project.purgedAt
 
       stack.appendChild(
         buildDrawerFileRow({
           file: { ...f, spaceScope: 'project' },
           scope: 'project',
-          downloadUrl: buildFileDownloadUrl(project.id, f.id, { inline: isAudio }),
-          isAudio,
+          downloadUrl: buildFileDownloadUrl(project.id, f.id),
+          isActive: Boolean(activeFileId && activeFileId === f.id),
           canPreview,
           canPromote,
           canDelete: false,
@@ -650,20 +748,24 @@ export function renderStudioProgressDrawer(
         }),
       )
     }
-    filesSection.appendChild(stack)
+
+    folderBox.appendChild(stack)
+    foldersWrap.appendChild(folderBox)
   }
 
-  if (!hasAnyFile && pendingUploads.length === 0) {
+  if (hasAnyProjectItem) {
+    filesSection.appendChild(foldersWrap)
+  } else {
     const empty = document.createElement('div')
     empty.className = 'space-empty-card'
     const emptyTitle = document.createElement('div')
     emptyTitle.className = 'space-empty-title'
-    emptyTitle.textContent = '暂无项目文件'
+    emptyTitle.textContent = '项目空间暂无文件'
     const emptyDesc = document.createElement('p')
     emptyDesc.className = 'space-empty-desc'
     emptyDesc.textContent = uploadLocked
-      ? '确认方案后，可在此上传或拖拽项目材料。'
-      : '点击右上角「+ 上传到项目空间」或直接拖拽文件到此处。'
+      ? '确认方案后，可直接拖拽项目材料到页面上传。'
+      : '直接拖拽文件到工作间任意位置，或点击右上角「+ 上传」。'
     empty.append(emptyTitle, emptyDesc)
     filesSection.appendChild(empty)
   }

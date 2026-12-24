@@ -425,6 +425,135 @@ export function getFileKindBadge(filename) {
   }
 }
 
+export function countVisibleProjectFiles(files = []) {
+  return (Array.isArray(files) ? files : []).filter(
+    (f) => f && !String(f?.mimeType || '').toLowerCase().startsWith('audio/') && !isInternalAgentFile(f),
+  ).length
+}
+
+export function attachGlobalSpaceDropController({
+  target = typeof window !== 'undefined' ? window : null,
+  overlayEl = null,
+  titleEl = null,
+  subEl = null,
+  isEnabled = () => true,
+  resolveDropScope = () => 'project',
+  onDropProjectFiles,
+  onDropSharedFiles,
+} = {}) {
+  if (!target) return { destroy() {}, hide() {} }
+
+  let dragDepth = 0
+
+  const hasFiles = (e) => {
+    const dt = e?.dataTransfer
+    if (!dt) return false
+    const types = Array.from(dt.types || [])
+    if (types.includes('Files')) return true
+    return Boolean(dt.files && dt.files.length > 0)
+  }
+
+  const syncOverlayCopy = (scope) => {
+    if (!overlayEl) return
+    const isShared = scope === 'shared_customer'
+    overlayEl.dataset.dropScope = isShared ? 'shared_customer' : 'project'
+    if (titleEl) {
+      titleEl.textContent = isShared
+        ? '松开即可放入「共享空间」· 后续项目自动复用'
+        : '松开即可放入「项目空间」· 协作团队将自动查阅'
+    }
+    if (subEl) {
+      subEl.textContent = isShared
+        ? '支持 PDF、Word、表格、图片等跨项目通用资料（单文件 ≤ 50 MB）'
+        : '支持拖拽任意资料文件，后台自动同步且不打断当前工作'
+    }
+  }
+
+  const hide = () => {
+    dragDepth = 0
+    if (overlayEl) {
+      overlayEl.classList.add('hidden')
+      delete overlayEl.dataset.dropScope
+    }
+  }
+
+  const onDragEnter = (e) => {
+    if (!isEnabled() || !hasFiles(e)) return
+    e.preventDefault()
+    dragDepth += 1
+    const scope = resolveDropScope(e) === 'shared_customer' ? 'shared_customer' : 'project'
+    syncOverlayCopy(scope)
+    overlayEl?.classList.remove('hidden')
+  }
+
+  const onDragOver = (e) => {
+    if (!isEnabled() || !hasFiles(e)) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+    const scope = resolveDropScope(e) === 'shared_customer' ? 'shared_customer' : 'project'
+    syncOverlayCopy(scope)
+    overlayEl?.classList.remove('hidden')
+  }
+
+  const onDragLeave = (e) => {
+    if (!hasFiles(e)) return
+    dragDepth = Math.max(0, dragDepth - 1)
+    const leftViewport =
+      Boolean(e.isTrusted) &&
+      e.relatedTarget === null &&
+      typeof window !== 'undefined' &&
+      (e.clientX <= 0 ||
+        e.clientY <= 0 ||
+        e.clientX >= window.innerWidth ||
+        e.clientY >= window.innerHeight)
+    if (dragDepth === 0 || leftViewport) {
+      hide()
+    }
+  }
+
+  const onDrop = (e) => {
+    if (!isEnabled() || !hasFiles(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    const scope = resolveDropScope(e) === 'shared_customer' ? 'shared_customer' : 'project'
+    const dropped = Array.from(e.dataTransfer?.files || [])
+    hide()
+    if (dropped.length === 0) return
+    if (scope === 'shared_customer') {
+      void onDropSharedFiles?.(dropped)
+    } else {
+      void onDropProjectFiles?.(dropped)
+    }
+  }
+
+  const onReset = () => {
+    if (dragDepth > 0 || (overlayEl && !overlayEl.classList.contains('hidden'))) {
+      hide()
+    }
+  }
+
+  target.addEventListener('dragenter', onDragEnter)
+  target.addEventListener('dragover', onDragOver)
+  target.addEventListener('dragleave', onDragLeave)
+  target.addEventListener('drop', onDrop)
+  target.addEventListener('dragend', onReset)
+  target.addEventListener('blur', onReset)
+
+  return {
+    hide,
+    getDragDepth: () => dragDepth,
+    destroy() {
+      hide()
+      target.removeEventListener('dragenter', onDragEnter)
+      target.removeEventListener('dragover', onDragOver)
+      target.removeEventListener('dragleave', onDragLeave)
+      target.removeEventListener('drop', onDrop)
+      target.removeEventListener('dragend', onReset)
+      target.removeEventListener('blur', onReset)
+    },
+  }
+}
+
 export function buildSpaceTreeSections({
   files = [],
   sharedSpaces = { studioFiles: [], customerFiles: [] },
@@ -583,8 +712,7 @@ export function createWorkspaceCanvasController({
   onAnnotationCreated,
   onDraftSaved,
   onFocusTimelineEvent,
-  onUploadProjectFiles,
-  onUploadSharedFiles,
+  onOpenSpaceDrawer,
 } = {}) {
   let project = null
   let files = []
@@ -592,7 +720,6 @@ export function createWorkspaceCanvasController({
   let annotations = []
   let annotationPresets = [...DEFAULT_ANNOTATION_PRESETS]
   let sharedSpaces = { studioFiles: [], customerFiles: [] }
-  let uploadingFiles = []
   let catalog = {
     groups: [],
     fileIdToGroup: new Map(),
@@ -609,10 +736,8 @@ export function createWorkspaceCanvasController({
   let activeHeaderEl = null
   let activeUpdateBannerEl = null
   let activeBodyHost = null
-  let activeSidebarEl = null
-  let activeWorkspaceShellEl = null
-  let spaceSidebarCollapsed = false
-  let mobileSpaceTabOpen = false
+  let spaceDrawerOpen = false
+  let spaceBadgePulseTimer = null
   let isDiffModeActive = false
   let canvasActivities = []
   let openToken = 0
@@ -740,238 +865,43 @@ export function createWorkspaceCanvasController({
     // suppress duplicate header activity pill shouting.
   }
 
-  function renderSpaceSidebarContent(sidebarEl) {
-    if (!sidebarEl) return
-    sidebarEl.textContent = ''
-    const sections = buildSpaceTreeSections({ files, sharedSpaces, uploadingFiles })
-
-    const renderSection = (sectionDef, { uploadScope, uploadLabel, onUpload }) => {
-      const sec = document.createElement('div')
-      sec.className = `space-explorer-section scope-${uploadScope}`
-      sec.dataset.dropScope = uploadScope
-
-      const secHead = document.createElement('div')
-      secHead.className = 'space-explorer-sec-head'
-      const secTitle = document.createElement('span')
-      secTitle.className = 'space-explorer-sec-title'
-      secTitle.textContent = sectionDef.label
-      secHead.appendChild(secTitle)
-
-      if (typeof onUpload === 'function') {
-        const fileInput = document.createElement('input')
-        fileInput.type = 'file'
-        fileInput.multiple = true
-        fileInput.className = 'hidden'
-        fileInput.addEventListener('change', (e) => {
-          const picked = Array.from(e.target.files || [])
-          e.target.value = ''
-          if (picked.length > 0) void onUpload(picked)
-        })
-
-        const upBtn = document.createElement('button')
-        upBtn.type = 'button'
-        upBtn.className = 'space-explorer-upload-btn'
-        upBtn.id = uploadScope === 'project' ? 'btn-canvas-upload-project' : 'btn-canvas-upload-shared'
-        upBtn.textContent = uploadLabel
-        upBtn.addEventListener('click', () => fileInput.click())
-        secHead.append(upBtn, fileInput)
+  function syncHeaderSpaceTrigger() {
+    if (!activeHeaderEl) return
+    const btn = activeHeaderEl.querySelector('#btn-canvas-space-tree')
+    if (!btn) return
+    btn.classList.toggle('is-active', spaceDrawerOpen)
+    btn.setAttribute('aria-expanded', String(spaceDrawerOpen))
+    const countEl = btn.querySelector('.canvas-space-count')
+    if (countEl) {
+      const visibleCount = countVisibleProjectFiles(files)
+      if (visibleCount > 0) {
+        countEl.textContent = String(visibleCount)
+        countEl.classList.remove('hidden')
+      } else {
+        countEl.textContent = ''
+        countEl.classList.add('hidden')
       }
-      sec.appendChild(secHead)
-
-      const foldersWrap = document.createElement('div')
-      foldersWrap.className = 'space-explorer-folders'
-
-      for (const folder of sectionDef.folders) {
-        const hasItems = folder.files.length > 0 || folder.uploads.length > 0
-        if (folder.id === 'working' && !hasItems) continue
-        if (folder.id === 'shared_studio' && !hasItems) continue
-
-        const folderBox = document.createElement('div')
-        folderBox.className = 'space-explorer-folder'
-
-        const folderHead = document.createElement('div')
-        folderHead.className = 'space-explorer-folder-head'
-        const folderIcon = createIconSvg('M2.5 5.5A1.5 1.5 0 0 1 4 4h3.2l1.3 1.5H16A1.5 1.5 0 0 1 17.5 7v7.5A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9z')
-        const folderLbl = document.createElement('span')
-        folderLbl.textContent = folder.label
-        folderHead.append(folderIcon, folderLbl)
-        folderBox.appendChild(folderHead)
-
-        const fileList = document.createElement('div')
-        fileList.className = 'space-explorer-file-list'
-
-        for (const up of folder.uploads) {
-          const row = document.createElement('div')
-          row.className = `space-explorer-file-row is-upload-row status-${up.status || 'uploading'}`
-          const badge = document.createElement('span')
-          badge.className = `space-file-type-tag tone-${getFileKindBadge(up.name).tone}`
-          badge.textContent = getFileKindBadge(up.name).tag
-          const nameEl = document.createElement('span')
-          nameEl.className = 'space-explorer-file-name'
-          nameEl.textContent = up.name
-          const statusEl = document.createElement('span')
-          statusEl.className = 'space-explorer-file-status'
-          statusEl.textContent =
-            up.status === 'error' ? '失败' : up.status === 'done' ? '已同步' : '上传中…'
-          row.append(badge, nameEl, statusEl)
-          fileList.appendChild(row)
-        }
-
-        if (folder.files.length === 0 && folder.uploads.length === 0) {
-          const emptyHint = document.createElement('div')
-          emptyHint.className =
-            folder.id === 'inputs'
-              ? 'space-explorer-empty space-explorer-drop-hint'
-              : 'space-explorer-empty'
-          emptyHint.textContent =
-            folder.id === 'inputs'
-              ? '拖拽文件到此处即可放入「项目空间」'
-              : folder.id === 'shared_customer'
-                ? '可跨项目复用的资料（≤50 MB）'
-                : '暂无文件'
-          fileList.appendChild(emptyHint)
-        } else {
-          for (const f of folder.files) {
-            const isSelected = Boolean(activeFile && activeFile.id === f.id)
-            const previewable = isCanvasPreviewableFile(f)
-            const row = document.createElement('button')
-            row.type = 'button'
-            row.className = `space-explorer-file-row${isSelected ? ' is-active' : ''}${previewable ? ' is-previewable' : ''}`
-            row.dataset.fileId = f.id
-            row.dataset.spaceScope = f.spaceScope || 'project'
-            row.title = previewable ? `点击预览 ${f.filename}` : `${f.filename}（点击下载）`
-
-            const kind = getFileKindBadge(f.filename)
-            const badge = document.createElement('span')
-            badge.className = `space-file-type-tag tone-${kind.tone}`
-            badge.textContent = kind.tag
-
-            const nameEl = document.createElement('span')
-            nameEl.className = 'space-explorer-file-name'
-            nameEl.textContent = f.filename
-
-            const verTag = f.version && !String(f.version).startsWith('draft:')
-              ? f.version
-              : String(f.version || '').startsWith('draft:')
-                ? '草稿'
-                : null
-
-            row.append(badge, nameEl)
-            if (verTag) {
-              const tagEl = document.createElement('span')
-              tagEl.className = 'space-explorer-file-tag'
-              tagEl.textContent = verTag
-              row.appendChild(tagEl)
-            }
-
-            row.addEventListener('click', () => {
-              mobileSpaceTabOpen = false
-              if (activeWorkspaceShellEl) {
-                activeWorkspaceShellEl.classList.remove('is-mobile-space-open')
-              }
-              if (previewable) {
-                void openFile(f, { confirmIfDirty: true })
-              } else {
-                const url = isSharedSpaceScope(f.spaceScope)
-                  ? sharedFileContentUrl(f.id, false)
-                  : project
-                    ? buildFileDownloadUrl(project.id, f.id)
-                    : '#'
-                window.open(url, '_blank', 'noopener')
-              }
-            })
-            fileList.appendChild(row)
-          }
-        }
-
-        folderBox.appendChild(fileList)
-        foldersWrap.appendChild(folderBox)
-      }
-
-      sec.appendChild(foldersWrap)
-      return sec
     }
-
-    sidebarEl.appendChild(
-      renderSection(sections.project, {
-        uploadScope: 'project',
-        uploadLabel: '+ 上传',
-        onUpload: onUploadProjectFiles,
-      }),
-    )
-    sidebarEl.appendChild(
-      renderSection(sections.shared, {
-        uploadScope: 'shared_customer',
-        uploadLabel: '+ 上传',
-        onUpload: onUploadSharedFiles,
-      }),
-    )
   }
 
-  function attachCanvasDropZone(targetEl) {
-    if (!targetEl) return
-    const overlay = document.createElement('div')
-    overlay.className = 'space-drop-overlay hidden'
-    const overlayLabel = document.createElement('div')
-    overlayLabel.className = 'space-drop-overlay-pill'
-    overlayLabel.textContent = '松开即可放入「项目空间」'
-    overlay.appendChild(overlayLabel)
-    targetEl.appendChild(overlay)
+  function setSpaceDrawerOpen(open) {
+    spaceDrawerOpen = Boolean(open)
+    syncHeaderSpaceTrigger()
+  }
 
-    let dragDepth = 0
-    const hasFiles = (e) =>
-      Array.from(e.dataTransfer?.types || []).includes('Files')
-
-    const resolveDropTarget = (e) => {
-      const hitShared = e.target?.closest?.('[data-drop-scope="shared_customer"]')
-      return hitShared ? 'shared_customer' : 'project'
-    }
-
-    targetEl.addEventListener('dragenter', (e) => {
-      if (!hasFiles(e)) return
-      e.preventDefault()
-      dragDepth += 1
-      const scope = resolveDropTarget(e)
-      overlayLabel.textContent =
-        scope === 'shared_customer' ? '松开即可放入「共享空间」' : '松开即可放入「项目空间」'
-      overlay.classList.remove('hidden')
-      targetEl.classList.add('is-drag-over')
-    })
-
-    targetEl.addEventListener('dragover', (e) => {
-      if (!hasFiles(e)) return
-      e.preventDefault()
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
-      const scope = resolveDropTarget(e)
-      overlayLabel.textContent =
-        scope === 'shared_customer' ? '松开即可放入「共享空间」' : '松开即可放入「项目空间」'
-    })
-
-    targetEl.addEventListener('dragleave', (e) => {
-      if (!hasFiles(e)) return
-      dragDepth = Math.max(0, dragDepth - 1)
-      if (dragDepth === 0) {
-        overlay.classList.add('hidden')
-        targetEl.classList.remove('is-drag-over')
-      }
-    })
-
-    targetEl.addEventListener('drop', (e) => {
-      if (!hasFiles(e)) return
-      e.preventDefault()
-      e.stopPropagation()
-      dragDepth = 0
-      overlay.classList.add('hidden')
-      targetEl.classList.remove('is-drag-over')
-      const dropped = Array.from(e.dataTransfer?.files || [])
-      if (dropped.length === 0) return
-      const scope = resolveDropTarget(e)
-      if (scope === 'shared_customer') {
-        void onUploadSharedFiles?.(dropped)
-      } else {
-        void onUploadProjectFiles?.(dropped)
-      }
-    })
+  function pulseSpaceBadge() {
+    syncHeaderSpaceTrigger()
+    if (!activeHeaderEl) return
+    const btn = activeHeaderEl.querySelector('#btn-canvas-space-tree')
+    if (!btn) return
+    btn.classList.remove('is-just-dropped')
+    void btn.offsetWidth
+    btn.classList.add('is-just-dropped')
+    if (spaceBadgePulseTimer) clearTimeout(spaceBadgePulseTimer)
+    spaceBadgePulseTimer = setTimeout(() => {
+      btn.classList.remove('is-just-dropped')
+      spaceBadgePulseTimer = null
+    }, 1700)
   }
 
   function syncOpenClasses() {
@@ -987,14 +917,15 @@ export function createWorkspaceCanvasController({
     openToken += 1
     unmountActiveViewer()
     clearUpdateBanner()
+    if (spaceBadgePulseTimer) {
+      clearTimeout(spaceBadgePulseTimer)
+      spaceBadgePulseTimer = null
+    }
     isOpen = false
     isDiffModeActive = false
-    mobileSpaceTabOpen = false
     activeFile = null
     activeHeaderEl = null
     activeBodyHost = null
-    activeSidebarEl = null
-    activeWorkspaceShellEl = null
     fileTabsResizeObserver?.disconnect()
     fileTabsResizeObserver = null
     if (paneEl) {
@@ -1155,24 +1086,28 @@ export function createWorkspaceCanvasController({
     const spaceToggleBtn = document.createElement('button')
     spaceToggleBtn.type = 'button'
     spaceToggleBtn.id = 'btn-canvas-space-tree'
-    spaceToggleBtn.className = `canvas-space-tree-btn${!spaceSidebarCollapsed ? ' is-active' : ''}`
-    spaceToggleBtn.title = '展开或收起空间文件树'
-    spaceToggleBtn.setAttribute('aria-label', '文件空间')
+    spaceToggleBtn.className = `canvas-space-tree-btn${spaceDrawerOpen ? ' is-active' : ''}`
+    spaceToggleBtn.title = '查看或下载项目空间与共享空间文件'
+    spaceToggleBtn.setAttribute('aria-label', '项目空间')
+    spaceToggleBtn.setAttribute('aria-controls', 'drawer-studio')
+    spaceToggleBtn.setAttribute('aria-expanded', String(spaceDrawerOpen))
+
+    const spaceLabel = document.createElement('span')
+    spaceLabel.className = 'canvas-space-label'
+    spaceLabel.textContent = '项目空间'
+
+    const visibleCount = countVisibleProjectFiles(files)
+    const countBadge = document.createElement('span')
+    countBadge.className = `canvas-space-count${visibleCount > 0 ? '' : ' hidden'}`
+    countBadge.textContent = visibleCount > 0 ? String(visibleCount) : ''
+
     spaceToggleBtn.append(
       createIconSvg('M3 5.5A1.5 1.5 0 0 1 4.5 4h3l1.2 1.5H15.5A1.5 1.5 0 0 1 17 7v7.5A1.5 1.5 0 0 1 15.5 16h-11A1.5 1.5 0 0 1 3 14.5v-9z'),
-      document.createTextNode('空间'),
+      spaceLabel,
+      countBadge,
     )
     spaceToggleBtn.addEventListener('click', () => {
-      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-        mobileSpaceTabOpen = !mobileSpaceTabOpen
-        activeWorkspaceShellEl?.classList.toggle('is-mobile-space-open', mobileSpaceTabOpen)
-        spaceToggleBtn.classList.toggle('is-active', mobileSpaceTabOpen)
-      } else {
-        spaceSidebarCollapsed = !spaceSidebarCollapsed
-        activeSidebarEl?.classList.toggle('is-collapsed', spaceSidebarCollapsed)
-        activeWorkspaceShellEl?.classList.toggle('is-sidebar-collapsed', spaceSidebarCollapsed)
-        spaceToggleBtn.classList.toggle('is-active', !spaceSidebarCollapsed)
-      }
+      onOpenSpaceDrawer?.('project')
     })
     tabsRow.appendChild(spaceToggleBtn)
 
@@ -1261,8 +1196,6 @@ export function createWorkspaceCanvasController({
         }
 
         tab.addEventListener('click', () => {
-          mobileSpaceTabOpen = false
-          activeWorkspaceShellEl?.classList.remove('is-mobile-space-open')
           if (!isSelected) {
             void openFile(g.latest.file, { confirmIfDirty: true })
           }
@@ -1363,24 +1296,15 @@ export function createWorkspaceCanvasController({
 
     const headerInfo = buildHeaderShell(targetFile, null)
     const workspaceShell = document.createElement('div')
-    workspaceShell.className = `canvas-workspace-shell${spaceSidebarCollapsed ? ' is-sidebar-collapsed' : ''}${mobileSpaceTabOpen ? ' is-mobile-space-open' : ''}`
-
-    const sidebar = document.createElement('aside')
-    sidebar.id = 'canvas-space-explorer'
-    sidebar.className = `canvas-space-sidebar${spaceSidebarCollapsed ? ' is-collapsed' : ''}`
-    sidebar.setAttribute('aria-label', '项目空间与共享空间文件浏览器')
-    renderSpaceSidebarContent(sidebar)
+    workspaceShell.className = 'canvas-workspace-shell'
 
     const bodyHost = document.createElement('div')
     bodyHost.className = 'canvas-body-host'
     bodyHost.id = 'canvas-body-host'
 
-    workspaceShell.append(sidebar, bodyHost)
-    attachCanvasDropZone(workspaceShell)
+    workspaceShell.append(bodyHost)
 
     activeHeaderEl = headerInfo.header
-    activeSidebarEl = sidebar
-    activeWorkspaceShellEl = workspaceShell
     activeBodyHost = bodyHost
     paneEl.append(headerInfo.header, workspaceShell)
 
@@ -1512,8 +1436,7 @@ export function createWorkspaceCanvasController({
       nextVersionLabel: shell.nextVersionEntry?.versionLabel || null,
       toolbarActionsEl: shell.actionsSlot,
       initialDiffMode: Boolean(options.diff),
-      isSpaceSidebarVisible: () =>
-        !spaceSidebarCollapsed && typeof window !== 'undefined' && window.innerWidth >= 1024,
+      isSpaceSidebarVisible: () => false,
       onDiffModeChange: (active) => {
         isDiffModeActive = Boolean(active)
         if (paneEl) paneEl.classList.toggle('is-diff-active', isDiffModeActive)
@@ -1723,8 +1646,8 @@ export function createWorkspaceCanvasController({
       return
     }
 
-    if (isOpen && activeSidebarEl) {
-      renderSpaceSidebarContent(activeSidebarEl)
+    if (isOpen && activeHeaderEl) {
+      syncHeaderSpaceTrigger()
     }
 
     if (isOpen && activeFile) {
@@ -1737,44 +1660,12 @@ export function createWorkspaceCanvasController({
     }
   }
 
-  function setUploadingFiles(nextList = []) {
-    uploadingFiles = Array.isArray(nextList) ? [...nextList] : []
-    if (isOpen && activeSidebarEl) {
-      renderSpaceSidebarContent(activeSidebarEl)
-    }
+  function setUploadingFiles() {
+    // Upload status lives cleanly in the Slide-Over Space Drawer and transient notice pill.
   }
 
   function openSpaceExplorer() {
-    const defaultFile = getDefaultOpenFile()
-    if (defaultFile) {
-      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-        mobileSpaceTabOpen = true
-      } else {
-        spaceSidebarCollapsed = false
-      }
-      return openFile(defaultFile)
-    }
-    unmountActiveViewer()
-    clearUpdateBanner()
-    isDiffModeActive = false
-    activeFile = null
-    isOpen = true
-    mobileSpaceTabOpen = typeof window !== 'undefined' && window.innerWidth < 1024
-    spaceSidebarCollapsed = false
-    syncOpenClasses()
-    const shell = renderPaneShell(null)
-    if (shell) {
-      const empty = document.createElement('div')
-      empty.className = 'canvas-fallback-card'
-      const t = document.createElement('h3')
-      t.className = 'canvas-fallback-title'
-      t.textContent = '空间文件浏览器'
-      const p = document.createElement('p')
-      p.className = 'canvas-fallback-meta'
-      p.textContent = '拖拽文件到此区域即可直接放入「项目空间」，AI 协作团队将自动读取并处理；点击左侧任意文件可即时在线预览。'
-      empty.append(t, p)
-      shell.bodyHost.replaceChildren(empty)
-    }
+    onOpenSpaceDrawer?.('project')
     return Promise.resolve(true)
   }
 
@@ -1784,9 +1675,6 @@ export function createWorkspaceCanvasController({
       customerFiles: Array.isArray(nextSharedSpaces?.customerFiles) ? nextSharedSpaces.customerFiles : [],
     }
     catalog = buildFileCatalog(files, events, sharedSpaces)
-    if (isOpen && activeSidebarEl) {
-      renderSpaceSidebarContent(activeSidebarEl)
-    }
     if (isOpen && activeFile && isSharedSpaceScope(resolveFileSpaceScope(activeFile))) {
       const stillExists = findKnownFileById(activeFile.id)
       if (!stillExists) {
@@ -1902,8 +1790,9 @@ export function createWorkspaceCanvasController({
     actions.append(diffBtn, switchBtn, closeBtn)
     banner.append(msg, actions)
     activeUpdateBannerEl = banner
-    if (activeBodyHost && activeBodyHost.parentNode === activeWorkspaceShellEl) {
-      paneEl.insertBefore(banner, activeWorkspaceShellEl)
+    const shellNode = activeBodyHost?.parentNode
+    if (shellNode && shellNode.parentNode === paneEl) {
+      paneEl.insertBefore(banner, shellNode)
     } else if (activeBodyHost && activeBodyHost.parentNode === paneEl) {
       paneEl.insertBefore(banner, activeBodyHost)
     } else {
@@ -1915,6 +1804,9 @@ export function createWorkspaceCanvasController({
     setProjectContext,
     setSharedSpaces,
     setUploadingFiles,
+    setSpaceDrawerOpen,
+    syncSpaceCount: syncHeaderSpaceTrigger,
+    pulseSpaceBadge,
     setAnnotations,
     upsertAnnotation,
     setCanvasActivity,

@@ -5306,22 +5306,22 @@ textarea {
 .drawer-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 40;
-  background: rgba(21, 19, 32, 0.3);
+  z-index: 55;
+  background: rgba(21, 19, 32, 0.28);
   -webkit-backdrop-filter: blur(4px);
   backdrop-filter: blur(4px);
-  animation: fadeIn 0.24s ease both;
+  animation: fadeIn 0.2s ease both;
 }
 
 .studio-drawer {
   position: fixed;
   top: 0;
   bottom: 0;
-  z-index: 50;
+  z-index: 60;
   width: min(420px, 92vw);
   display: flex;
   flex-direction: column;
-  background: rgba(250, 249, 252, 0.97);
+  background: rgba(250, 249, 252, 0.98);
   -webkit-backdrop-filter: blur(20px);
   backdrop-filter: blur(20px);
   box-shadow: var(--shadow-float);
@@ -5854,7 +5854,7 @@ textarea {
 .studio-modal {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 65;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -13772,7 +13772,7 @@ button.crc-specialist-pill {
   white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
-  transition: border-color 0.18s ease, background-color 0.18s ease, color 0.18s ease;
+  transition: border-color 0.18s ease, background-color 0.18s ease, color 0.18s ease, box-shadow 0.24s ease;
 }
 
 .canvas-space-tree-btn .ui-icon {
@@ -13787,6 +13787,51 @@ button.crc-specialist-pill {
   color: var(--color-indigo);
 }
 
+.canvas-space-count,
+.space-pill-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: rgba(91, 77, 150, 0.12);
+  color: var(--color-indigo);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.canvas-space-tree-btn.is-just-dropped,
+#btn-studio-drawer.is-just-dropped {
+  border-color: rgba(57, 125, 104, 0.45);
+  background: var(--status-pass-tint);
+  color: var(--status-pass);
+  animation: spaceBadgePulse 1.5s var(--ease-out) both;
+}
+
+.canvas-space-tree-btn.is-just-dropped .canvas-space-count,
+#btn-studio-drawer.is-just-dropped .space-pill-count {
+  background: rgba(57, 125, 104, 0.18);
+  color: var(--status-pass);
+}
+
+@keyframes spaceBadgePulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(57, 125, 104, 0.32);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(57, 125, 104, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(57, 125, 104, 0);
+  }
+}
+
 .canvas-explorer-heading {
   font-size: 13px;
   font-weight: 650;
@@ -13799,137 +13844,276 @@ button.crc-specialist-pill {
   flex: 1;
   min-height: 0;
   min-width: 0;
+  width: 100%;
   display: flex;
   flex-direction: row;
   overflow: hidden;
 }
 
-.canvas-space-sidebar {
-  flex: 0 0 220px;
-  width: 220px;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 12px 10px 24px;
-  border-right: 1px solid var(--line-soft);
-  background: rgba(250, 249, 252, 0.9);
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+.canvas-workspace-shell > .canvas-body-host {
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
 }
 
-.canvas-space-sidebar.is-collapsed {
-  display: none;
+/* Close X button in Slide-Over Space Drawer */
+.drawer-close-icon-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-ink-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
 }
 
-.space-explorer-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.drawer-close-icon-btn:hover {
+  background: rgba(91, 77, 150, 0.08);
+  border-color: var(--line-soft);
+  color: var(--color-ink);
 }
 
-.space-explorer-sec-head {
+.drawer-close-icon-btn .ui-icon {
+  width: 17px;
+  height: 17px;
+}
+
+/* Finder-like Folder Explorer inside Slide-Over Space Drawer */
+.space-section-title-group {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 0 4px;
+  gap: 8px;
+  min-width: 0;
 }
 
-.space-explorer-sec-title {
-  font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  color: var(--color-ink-muted);
-}
-
-.space-explorer-upload-btn {
+.drawer-quiet-upload-btn {
   appearance: none;
-  height: 22px;
-  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 11px;
   border: 1px solid rgba(91, 77, 150, 0.24);
   border-radius: var(--radius-pill);
   background: var(--color-indigo-tint);
   color: var(--color-indigo);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  cursor: pointer;
   white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
 }
 
-.space-explorer-upload-btn:hover {
+.drawer-quiet-upload-btn:hover:not(:disabled) {
   background: var(--color-indigo);
+  border-color: var(--color-indigo);
   color: #FFFFFF;
 }
 
-.space-explorer-folders {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+.drawer-quiet-upload-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
-.space-explorer-folder-head {
+.drawer-finder-folders {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.drawer-folder-group {
+  display: flex;
+  flex-direction: column;
   gap: 5px;
-  padding: 2px 4px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--color-ink-plum);
 }
 
-.space-explorer-folder-head .ui-icon {
-  width: 14px;
-  height: 14px;
-  color: var(--color-indigo);
-  opacity: 0.8;
-}
-
-.space-explorer-file-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: 2px;
-}
-
-.space-explorer-file-row {
-  appearance: none;
+.drawer-folder-head {
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
-  min-height: 30px;
-  padding: 4px 6px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
-  text-align: left;
+  padding: 2px 4px;
   font-size: 12px;
+  font-weight: 650;
   color: var(--color-ink-plum);
-  cursor: pointer;
-  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
 }
 
-.space-explorer-file-row:hover {
-  background: rgba(91, 77, 150, 0.06);
+.drawer-folder-head .ui-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--color-indigo);
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.drawer-folder-label {
+  min-width: 0;
+}
+
+.drawer-folder-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--color-ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.drawer-finder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.drawer-finder-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.7);
+  transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.drawer-finder-row:hover {
+  background: var(--color-surface-porcelain);
+  border-color: var(--line-soft);
+}
+
+.drawer-finder-row.is-active {
+  background: var(--color-indigo-tint);
+  border-color: rgba(91, 77, 150, 0.24);
+  box-shadow: var(--shadow-hairline);
+}
+
+.drawer-finder-main {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+}
+
+.drawer-finder-main.is-static {
+  cursor: default;
+}
+
+.drawer-finder-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.drawer-finder-name-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.drawer-finder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
   color: var(--color-ink);
 }
 
-.space-explorer-file-row.is-active {
-  border-color: rgba(91, 77, 150, 0.22);
-  background: var(--color-surface-porcelain);
+.drawer-finder-row.is-active .drawer-finder-name {
   color: var(--color-indigo);
-  font-weight: 600;
-  box-shadow: var(--shadow-hairline);
+}
+
+.drawer-finder-meta {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--color-ink-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.drawer-finder-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.drawer-finder-action {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: var(--color-surface-porcelain);
+  color: var(--color-ink-plum);
+  font-size: 11.5px;
+  font-weight: 550;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+}
+
+.drawer-finder-action .ui-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.drawer-finder-action.is-download:hover {
+  border-color: rgba(91, 77, 150, 0.34);
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+}
+
+.drawer-finder-action.is-promote:hover {
+  border-color: rgba(58, 111, 146, 0.34);
+  background: var(--color-glacier-tint);
+  color: var(--color-glacier);
+}
+
+.drawer-finder-action.is-danger:hover {
+  border-color: rgba(185, 74, 92, 0.34);
+  background: var(--status-reject-tint);
+  color: var(--status-reject);
+}
+
+.drawer-finder-action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .space-file-type-tag {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 26px;
-  height: 17px;
-  padding: 0 4px;
-  border-radius: 4px;
+  min-width: 28px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 5px;
   font-family: var(--font-mono);
   font-size: 9.5px;
   font-weight: 700;
@@ -13944,60 +14128,145 @@ button.crc-specialist-pill {
 .space-file-type-tag.tone-pass { background: var(--status-pass-tint); color: var(--status-pass); }
 .space-file-type-tag.tone-amber { background: var(--status-review-tint); color: var(--status-review); }
 
-.space-explorer-file-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.space-explorer-file-tag,
-.space-explorer-file-status {
+.space-explorer-file-tag {
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--color-ink-muted);
   padding: 1px 5px;
   border-radius: var(--radius-pill);
-  background: rgba(43, 37, 66, 0.05);
+  background: rgba(43, 37, 66, 0.06);
   flex-shrink: 0;
 }
 
-.space-explorer-file-row.is-upload-row.status-done .space-explorer-file-status {
-  background: var(--status-pass-tint);
-  color: var(--status-pass);
-}
-
-.space-explorer-empty {
-  padding: 4px 6px;
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--color-ink-faint);
-}
-
-.space-drop-overlay {
-  position: absolute;
-  inset: 8px;
-  z-index: 80;
+/* Global Page-Wide Calm Drop Overlay */
+.global-space-drop-overlay {
+  position: fixed;
+  inset: 12px;
+  z-index: 95;
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 2px dashed var(--color-indigo);
-  border-radius: 16px;
-  background: rgba(238, 235, 247, 0.86);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
+  padding: 24px;
+  border: 1.5px dashed rgba(91, 77, 150, 0.48);
+  border-radius: 20px;
+  background: rgba(244, 242, 250, 0.84);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   pointer-events: none;
+  animation: fadeIn 0.16s ease both;
 }
 
-.space-drop-overlay-pill {
-  padding: 10px 20px;
+.global-space-drop-overlay[data-drop-scope="shared_customer"] {
+  border-color: rgba(58, 111, 146, 0.5);
+  background: rgba(238, 246, 251, 0.86);
+}
+
+.global-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: min(460px, 90vw);
+  padding: 22px 28px;
+  border: 1px solid rgba(91, 77, 150, 0.18);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 20px 44px -18px rgba(21, 19, 32, 0.22);
+  text-align: center;
+}
+
+.global-drop-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+}
+
+.global-space-drop-overlay[data-drop-scope="shared_customer"] .global-drop-icon {
+  background: var(--color-glacier-tint);
+  color: var(--color-glacier);
+}
+
+.global-drop-icon .ui-icon {
+  width: 24px;
+  height: 24px;
+}
+
+.global-drop-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--color-ink);
+  line-height: 1.45;
+}
+
+.global-drop-sub {
+  font-size: 12px;
+  color: var(--color-ink-muted);
+  line-height: 1.5;
+}
+
+/* Quiet Single-Line Space Upload Notice (auto-fades, never stacks) */
+.space-upload-notice {
+  position: fixed;
+  bottom: 20px;
+  right: 22px;
+  z-index: 78;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  max-width: min(380px, calc(100vw - 32px));
+  padding: 6px 14px;
+  border: 1px solid rgba(91, 77, 150, 0.16);
   border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.96);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 28px -12px rgba(21, 19, 32, 0.28);
+  color: var(--color-ink-plum);
+  font-size: 12px;
+  font-weight: 550;
+  pointer-events: none;
+  animation: fadeIn 0.18s ease both;
+}
+
+@media (min-width: 1024px) {
+  /* Single-entry rule: when desktop Canvas is open, its header owns the `项目空间` pill */
+  .studio-shell.has-canvas-open #btn-studio-drawer {
+    display: none;
+  }
+}
+
+.space-upload-notice-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-pass);
+  flex-shrink: 0;
+}
+
+.space-upload-notice.is-uploading .space-upload-notice-dot {
   background: var(--color-indigo);
-  color: #FFFFFF;
-  font-size: 13.5px;
-  font-weight: 600;
-  box-shadow: var(--shadow-float);
+  animation: dotBreath 1.2s ease infinite;
+}
+
+.space-upload-notice.is-warn {
+  border-color: rgba(185, 74, 92, 0.26);
+  color: var(--status-reject);
+}
+
+.space-upload-notice.is-warn .space-upload-notice-dot {
+  background: var(--status-reject);
+}
+
+.space-upload-notice-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---- 8. Canvas Focus, Paper Width, Rich Diff & Image/Data Viewers ---- */
@@ -14259,19 +14528,20 @@ button.crc-specialist-pill {
     max-height: min(34vh, 220px);
   }
 
-  .canvas-space-sidebar {
-    display: none;
+  .studio-shell.is-workroom-active .space-pill-count {
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    font-size: 10px;
   }
 
-  .canvas-workspace-shell.is-mobile-space-open .canvas-space-sidebar {
-    display: flex;
-    flex: 1 1 100%;
-    width: 100%;
-    border-right: 0;
-  }
-
-  .canvas-workspace-shell.is-mobile-space-open .canvas-body-host {
-    display: none;
+  .space-upload-notice {
+    top: 54px;
+    bottom: auto;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    max-width: calc(100vw - 24px);
   }
 
   .workspace-canvas-pane.is-diff-active .canvas-tabs-row,

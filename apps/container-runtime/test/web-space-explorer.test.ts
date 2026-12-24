@@ -4,14 +4,19 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  attachGlobalSpaceDropController,
   buildFileCatalog,
   buildSpaceTreeSections,
+  countVisibleProjectFiles,
+  createWorkspaceCanvasController,
   getFileKindBadge,
   isCanvasPreviewableFile,
   isInternalAgentFile,
   showPreExportGuardDialog,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/modules/workspace-canvas.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { renderStudioProgressDrawer } from '../web/modules/studio-status.js'
 import {
   normalizeMarkdownForDiff,
   registerDocumentViewers,
@@ -77,6 +82,9 @@ class MiniElement {
   rel = ''
   title = ''
   attributes = new Map<string, string>()
+  dataset: Record<string, string> = {}
+  style: Record<string, unknown> = { setProperty() {} }
+  disabled = false
   childNodes: Array<MiniElement | MiniTextNode> = []
   parentNode: MiniElement | null = null
   classList = new MiniClassList()
@@ -85,6 +93,12 @@ class MiniElement {
 
   constructor(tagName: string) {
     this.tagName = tagName.toUpperCase()
+  }
+  get isConnected() {
+    return true
+  }
+  get offsetWidth() {
+    return 100
   }
   get className() {
     return this.classList.toString()
@@ -103,6 +117,9 @@ class MiniElement {
   setAttribute(name: string, val: string) {
     this.attributes.set(name, String(val))
     if (name === 'id') this.id = String(val)
+  }
+  getAttribute(name: string) {
+    return this.attributes.get(name) ?? null
   }
   appendChild<T extends MiniElement | MiniTextNode>(node: T): T {
     if (node instanceof MiniElement) {
@@ -139,13 +156,31 @@ class MiniElement {
     arr.push(fn)
     this.listeners.set(type, arr)
   }
+  removeEventListener(type: string, fn: (e: unknown) => void) {
+    const arr = this.listeners.get(type) ?? []
+    const idx = arr.indexOf(fn)
+    if (idx >= 0) arr.splice(idx, 1)
+  }
+  dispatchEvent(type: string, evt: Record<string, unknown> = {}) {
+    const arr = this.listeners.get(type) ?? []
+    for (const fn of arr) {
+      fn({ preventDefault() {}, stopPropagation() {}, target: this, ...evt })
+    }
+  }
   querySelectorAll(selector: string): MiniElement[] {
     const out: MiniElement[] = []
-    const cls = selector.startsWith('.') ? selector.slice(1) : null
+    const isId = selector.startsWith('#')
+    const isClass = selector.startsWith('.')
+    const token = isId || isClass ? selector.slice(1) : selector
     const walk = (node: MiniElement) => {
       for (const child of node.childNodes) {
         if (child instanceof MiniElement) {
-          if (cls ? child.classList.contains(cls) : child.tagName.toLowerCase() === selector) {
+          const matched = isId
+            ? child.id === token
+            : isClass
+              ? child.classList.contains(token)
+              : child.tagName.toLowerCase() === token
+          if (matched) {
             out.push(child)
           }
           walk(child)
@@ -177,6 +212,7 @@ function installMiniDom() {
   ;(globalThis as unknown as { document: unknown }).document = {
     body,
     createElement: (tag: string) => new MiniElement(tag),
+    createElementNS: (_ns: string, tag: string) => new MiniElement(tag),
     createTextNode: (txt: string) => new MiniTextNode(txt),
     getElementById: (id: string) => findById(body, id),
     addEventListener: (type: string, fn: (e: unknown) => void) => {
@@ -452,6 +488,223 @@ describe('Space Folder Explorer, Multi-Format Previewers, Diff Normalization & T
       btns2[1]!.click()
       expect(confirmed).toBe(1)
       expect(document.getElementById('export-guard-dialog')).toBeNull()
+    } finally {
+      restoreDom()
+    }
+  })
+
+  it('opens full-width Canvas with zero docked Space sidebar and triggers Slide-Over Space Drawer on demand', async () => {
+    const restoreDom = installMiniDom()
+    try {
+      const appEl = new MiniElement('div')
+      const splitEl = new MiniElement('div')
+      const resizerEl = new MiniElement('div')
+      const paneEl = new MiniElement('aside')
+      const openedTabs: string[] = []
+
+      const ctrl = createWorkspaceCanvasController({
+        appEl,
+        splitEl,
+        resizerEl,
+        paneEl,
+        onOpenSpaceDrawer: (tab: string) => openedTabs.push(tab),
+      })
+
+      expect(
+        countVisibleProjectFiles([
+          { id: 'f1', filename: '方案.md', mimeType: 'text/markdown' },
+          { id: 'f_voice', filename: 'v.webm', mimeType: 'audio/webm' },
+          { id: 'f_ar', filename: '.ar-notes.md', path: '.ar-notes.md', mimeType: 'text/markdown' },
+        ]),
+      ).toBe(1)
+
+      // 0 visible files -> badge hidden (no "(0)" noise)
+      ctrl.setProjectContext({
+        project: { id: 'prj_1', title: 'Test' },
+        files: [],
+        events: [],
+      })
+      await ctrl.openFile({
+        id: 'f_ext',
+        filename: 'brief.zip',
+        mimeType: 'application/zip',
+        bytes: 512,
+        area: 'inputs',
+      })
+
+      // Zero docked sidebar in workspace shell -> 100% full-width Document Canvas
+      expect(paneEl.querySelector('#canvas-space-explorer')).toBeNull()
+      expect(paneEl.querySelector('.canvas-space-sidebar')).toBeNull()
+      expect(paneEl.querySelector('.canvas-body-host')).toBeTruthy()
+
+      const spaceBtn = paneEl.querySelector('#btn-canvas-space-tree')
+      expect(spaceBtn).toBeTruthy()
+      expect(spaceBtn?.textContent).toContain('项目空间')
+      const countBadge = spaceBtn?.querySelector('.canvas-space-count')
+      expect(countBadge?.classList.contains('hidden')).toBe(true)
+      expect(countBadge?.textContent).toBe('')
+
+      // Adding project files updates badge count cleanly without "(0)"
+      ctrl.setProjectContext({
+        project: { id: 'prj_1', title: 'Test' },
+        files: [
+          { id: 'f_ext', filename: 'brief.zip', mimeType: 'application/zip', bytes: 512, area: 'inputs' },
+          { id: 'f_pdf', filename: '招标书.pdf', mimeType: 'application/pdf', bytes: 2048, area: 'inputs' },
+        ],
+        events: [],
+      })
+      expect(countBadge?.classList.contains('hidden')).toBe(false)
+      expect(countBadge?.textContent).toBe('2')
+
+      // Clicking Canvas header `项目空间` opens the Slide-Over Space Drawer on demand
+      spaceBtn?.click()
+      expect(openedTabs).toEqual(['project'])
+
+      // Syncing drawer open state toggles aria-expanded & active pill state
+      ctrl.setSpaceDrawerOpen(true)
+      expect(spaceBtn?.classList.contains('is-active')).toBe(true)
+      expect(spaceBtn?.getAttribute('aria-expanded')).toBe('true')
+      ctrl.setSpaceDrawerOpen(false)
+      expect(spaceBtn?.classList.contains('is-active')).toBe(false)
+      expect(spaceBtn?.getAttribute('aria-expanded')).toBe('false')
+    } finally {
+      restoreDom()
+    }
+  })
+
+  it('handles page-wide drag-and-drop with flicker-free drag-depth, closed-drawer project upload, and open shared-tab routing', () => {
+    const restoreDom = installMiniDom()
+    try {
+      const target = new MiniElement('div')
+      const overlayEl = new MiniElement('div')
+      overlayEl.classList.add('hidden')
+      const titleEl = new MiniElement('div')
+      const subEl = new MiniElement('div')
+
+      const projectDrops: Array<Array<{ name: string }>> = []
+      const sharedDrops: Array<Array<{ name: string }>> = []
+      let sharedTabActive = false
+
+      const dropCtrl = attachGlobalSpaceDropController({
+        target,
+        overlayEl,
+        titleEl,
+        subEl,
+        isEnabled: () => true,
+        resolveDropScope: () => (sharedTabActive ? 'shared_customer' : 'project'),
+        onDropProjectFiles: (files: Array<{ name: string }>) => projectDrops.push(files),
+        onDropSharedFiles: (files: Array<{ name: string }>) => sharedDrops.push(files),
+      })
+
+      // Non-file text drag is completely ignored
+      target.dispatchEvent('dragenter', { dataTransfer: { types: ['text/plain'], files: [] } })
+      expect(overlayEl.classList.contains('hidden')).toBe(true)
+      expect(dropCtrl.getDragDepth()).toBe(0)
+
+      // Nested child dragenter/dragleave does NOT flicker overlay off until depth reaches 0
+      const fileDt = { types: ['Files'], files: [{ name: '需求清单.pdf' }], dropEffect: '' }
+      target.dispatchEvent('dragenter', { dataTransfer: fileDt })
+      expect(overlayEl.classList.contains('hidden')).toBe(false)
+      expect(titleEl.textContent).toContain('松开即可放入「项目空间」')
+      expect(titleEl.textContent).toContain('协作团队将自动查阅')
+
+      target.dispatchEvent('dragenter', { dataTransfer: fileDt })
+      expect(dropCtrl.getDragDepth()).toBe(2)
+      target.dispatchEvent('dragleave', { dataTransfer: fileDt })
+      expect(dropCtrl.getDragDepth()).toBe(1)
+      expect(overlayEl.classList.contains('hidden')).toBe(false)
+
+      // Drop with Space Drawer closed -> uploads to 项目空间, hides overlay, resets depth
+      target.dispatchEvent('drop', { dataTransfer: fileDt })
+      expect(overlayEl.classList.contains('hidden')).toBe(true)
+      expect(dropCtrl.getDragDepth()).toBe(0)
+      expect(projectDrops).toHaveLength(1)
+      expect(projectDrops[0]![0]!.name).toBe('需求清单.pdf')
+      expect(sharedDrops).toHaveLength(0)
+
+      // When Space Drawer is open on 共享空间 tab -> routes cleanly to 共享空间
+      sharedTabActive = true
+      const sharedDt = { types: ['Files'], files: [{ name: '企业资质.pdf' }], dropEffect: '' }
+      target.dispatchEvent('dragenter', { dataTransfer: sharedDt })
+      expect(overlayEl.classList.contains('hidden')).toBe(false)
+      expect(overlayEl.dataset.dropScope).toBe('shared_customer')
+      expect(titleEl.textContent).toContain('松开即可放入「共享空间」')
+
+      target.dispatchEvent('drop', { dataTransfer: sharedDt })
+      expect(overlayEl.classList.contains('hidden')).toBe(true)
+      expect(sharedDrops).toHaveLength(1)
+      expect(sharedDrops[0]![0]!.name).toBe('企业资质.pdf')
+
+      dropCtrl.destroy()
+    } finally {
+      restoreDom()
+    }
+  })
+
+  it('renders Finder-like Slide-Over Space Drawer with 1-click preview, 1-click Download on every file, promote & quiet + 上传 without (0) noise', () => {
+    const restoreDom = installMiniDom()
+    try {
+      const tabsEl = new MiniElement('div')
+      const bodyEl = new MiniElement('div')
+      const previewed: string[] = []
+      const promoted: string[] = []
+
+      // Empty project: zero "(0)" count badges on tabs
+      renderStudioProgressDrawer(bodyEl, {
+        tabsEl,
+        activeTab: 'project',
+        project: { id: 'prj_empty', status: 'in_progress', workflowMode: 'direct' },
+        definition: { stages: [] },
+        files: [],
+        sharedSpaces: { studioFiles: [], customerFiles: [] },
+        onUploadProjectFiles: async () => {},
+      })
+      expect(tabsEl.querySelectorAll('.space-tab-count')).toHaveLength(0)
+      expect(tabsEl.textContent).not.toContain('(0)')
+      expect(bodyEl.querySelector('#btn-upload-project-space')?.textContent).toBe('+ 上传')
+
+      // Populated project: Finder folders + 1-click preview + 1-click download + promote
+      renderStudioProgressDrawer(bodyEl, {
+        tabsEl,
+        activeTab: 'project',
+        activeFileId: 'f_deliv',
+        project: { id: 'prj_1', status: 'in_progress', workflowMode: 'direct' },
+        definition: { stages: [] },
+        files: [
+          { id: 'f_deliv', area: 'deliverables', filename: '技术方案.md', version: 'v1.0', mimeType: 'text/markdown', bytes: 4096 },
+          { id: 'f_input', area: 'inputs', filename: '招标文件.pdf', mimeType: 'application/pdf', bytes: 8192 },
+          { id: 'f_ar', area: 'working', filename: '.ar-hidden.md', path: '.ar-hidden.md', mimeType: 'text/markdown', bytes: 100 },
+        ],
+        sharedSpaces: {
+          customerFiles: [{ id: 'sf_1', filename: '资质清单.csv', mimeType: 'text/csv', bytes: 512 }],
+          studioFiles: [],
+        },
+        onOpenFileInCanvas: (f: { id: string }) => previewed.push(f.id),
+        onPromoteProjectFile: async (f: { id: string }) => {
+          promoted.push(f.id)
+        },
+        onUploadProjectFiles: async () => {},
+      })
+
+      const folderLabels = bodyEl.querySelectorAll('.drawer-folder-label').map((n) => n.textContent)
+      expect(folderLabels).toEqual(['交付成稿', '上传资料'])
+      const rows = bodyEl.querySelectorAll('.drawer-finder-row')
+      expect(rows).toHaveLength(2)
+      expect(rows[0]!.classList.contains('is-active')).toBe(true)
+
+      // Every file has a 1-click Download link with `download` attribute
+      const downloads = bodyEl.querySelectorAll('.is-download')
+      expect(downloads).toHaveLength(2)
+      expect(downloads[0]!.getAttribute('download')).toBe('技术方案.md')
+      expect(downloads[1]!.getAttribute('download')).toBe('招标文件.pdf')
+
+      // 1-click preview loads file into Canvas
+      rows[1]!.querySelector('.drawer-finder-main')?.click()
+      expect(previewed).toEqual(['f_input'])
+
+      // Promote-to-shared works cleanly
+      rows[0]!.querySelector('.is-promote')?.click()
+      expect(promoted).toEqual(['f_deliv'])
     } finally {
       restoreDom()
     }
