@@ -6,6 +6,7 @@
 import {
   buildXlsxWorkbookBuffer,
   exportRowsToCsvBytes,
+  isLegacyXlsBuffer,
   parseCsvBuffer,
   parseXlsxBuffer,
 } from './modules/sheet-ooxml.js'
@@ -13,6 +14,7 @@ import {
   buildReconciliationModel,
   filterLedgerRows,
   formatFenToYuan,
+  formatTaxRateBps,
   shouldSkipSheetName,
   sortLedgerRows,
 } from './modules/sheet-reconcile.js'
@@ -227,28 +229,67 @@ export async function loadSheetSourcesForContext(ctx) {
   return sources
 }
 
+/** Rows rendered per page: huge statements (10k+ rows) are paginated instead of freezing the tab. */
+export const SHEET_RENDER_PAGE_SIZE = 500
+const SEARCH_DEBOUNCE_MS = 200
+const SEARCH_DEBOUNCE_MIN_ROWS = 1000
+
+/** Sheet row marks are `cell_range` annotations (others, e.g. doc highlights, are not ours to count). */
+export function isSheetAnnotation(ann) {
+  const loc = ann?.anchor?.locator || {}
+  return loc.kind === 'cell_range' || Boolean(loc.custom?.rowKey) || Boolean(loc.custom?.sheetId)
+}
+
 function getAllActiveAnnotations(ctx) {
   const list = Array.isArray(ctx?.allAnnotations)
     ? ctx.allAnnotations
     : Array.isArray(ctx?.annotations)
       ? ctx.annotations
       : []
-  return list.filter((ann) => ann && ann.id && ann.status === 'open' && ann.intent !== 'approve')
+  return list.filter(
+    (ann) => ann && ann.id && ann.status === 'open' && ann.intent !== 'approve' && isSheetAnnotation(ann),
+  )
 }
 
-function findAnnotationForRow(row, openAnnotations, fallbackFileId) {
-  if (!row || !Array.isArray(openAnnotations) || openAnnotations.length === 0) return null
+/** Index open annotations by rowKey and by cellRef so per-row lookup is O(1) instead of O(annotations). */
+export function buildAnnotationIndex(openAnnotations) {
+  const byRowKey = new Map()
+  const byCellRef = new Map()
+  const push = (map, key, ann) => {
+    const list = map.get(key)
+    if (list) list.push(ann)
+    else map.set(key, [ann])
+  }
+  for (const ann of Array.isArray(openAnnotations) ? openAnnotations : []) {
+    const loc = ann?.anchor?.locator || {}
+    if (loc.custom?.rowKey) push(byRowKey, loc.custom.rowKey, ann)
+    if (loc.cellRef) push(byCellRef, loc.cellRef, ann)
+  }
+  return { byRowKey, byCellRef, size: Array.isArray(openAnnotations) ? openAnnotations.length : 0 }
+}
+
+export function findAnnotationForRow(row, annotationsOrIndex, fallbackFileId) {
+  if (!row || !annotationsOrIndex) return null
+  const index = Array.isArray(annotationsOrIndex)
+    ? buildAnnotationIndex(annotationsOrIndex)
+    : annotationsOrIndex
+  if (!index.size) return null
   const rowTargetId = row.sourceFileId || fallbackFileId || ''
-  for (const ann of openAnnotations) {
-    const loc = ann.anchor?.locator || {}
-    const custom = loc.custom || {}
+  const sameTarget = (ann) => {
     const annTargetId = ann.targetId || ann.anchor?.targetId || ''
-    if (custom.rowKey && custom.rowKey === row.rowKey && (!rowTargetId || annTargetId === rowTargetId)) {
-      return ann
-    }
-    if (loc.cellRef && loc.cellRef === row.rowId && (!rowTargetId || annTargetId === rowTargetId)) {
-      return ann
-    }
+    return !rowTargetId || annTargetId === rowTargetId
+  }
+  for (const ann of index.byRowKey.get(row.rowKey) ?? []) {
+    if (sameTarget(ann)) return ann
+  }
+  // Legacy marks (created before rowKey became file-scoped) only carry the row id + sheet title.
+  for (const ann of index.byCellRef.get(row.rowId) ?? []) {
+    const loc = ann.anchor?.locator || {}
+    const annRowKey = loc.custom?.rowKey
+    // A current-format rowKey that is not this row's belongs to a different row sharing the same rowId.
+    if (annRowKey && annRowKey !== row.rowKey && annRowKey !== `${row.sheetId}:${row.rowId}`) continue
+    if (loc.sectionTitle && row.sheetName && loc.sectionTitle !== row.sheetName) continue
+    if (sameTarget(ann)) return ann
   }
   return null
 }
@@ -321,7 +362,7 @@ function buildWorkbookSheetsForExport(model, title) {
       { value: Number((r.amountFen / 100).toFixed(2)), type: 'currency' },
       r.exclTaxFen !== null ? { value: Number((r.exclTaxFen / 100).toFixed(2)), type: 'currency' } : '',
       r.taxFen !== null ? { value: Number((r.taxFen / 100).toFixed(2)), type: 'currency' } : '',
-      r.taxRateBps !== null ? `${(r.taxRateBps / 100).toFixed(0)}%` : '',
+      r.taxRateBps !== null ? formatTaxRateBps(r.taxRateBps) : '',
       r.invoiceNo || '缺失',
       r.matchedPartnerId || '',
       { value: Number((r.varianceFen / 100).toFixed(2)), type: 'currency' },
@@ -392,7 +433,7 @@ function buildCsvExportForActiveTab(tab, model) {
       { value: (r.amountFen / 100).toFixed(2), numeric: true },
       r.exclTaxFen !== null ? { value: (r.exclTaxFen / 100).toFixed(2), numeric: true } : '',
       r.taxFen !== null ? { value: (r.taxFen / 100).toFixed(2), numeric: true } : '',
-      r.taxRateBps !== null ? `${(r.taxRateBps / 100).toFixed(0)}%` : '',
+      r.taxRateBps !== null ? formatTaxRateBps(r.taxRateBps) : '',
       r.invoiceNo || '缺失',
       r.matchedPartnerId || '',
       { value: (r.varianceFen / 100).toFixed(2), numeric: true },
@@ -461,6 +502,11 @@ export const sheetCanvasViewer = {
       activeTabId: '',
       filterMode: 'all',
       searchQuery: '',
+      searchDraft: '',
+      searchTimer: null,
+      renderLimit: SHEET_RENDER_PAGE_SIZE,
+      revealRow: null,
+      loadError: '',
       sortBy: 'date',
       sortDir: 'asc',
       editingNoteRowKey: null,
@@ -508,18 +554,40 @@ export const sheetCanvasViewer = {
       return `${primary.id}::${pool}`
     }
 
+    function describeLoadError(err) {
+      if (err?.code === 'legacy_xls_format') return err.message
+      if (err?.code === 'zip_limit_exceeded') {
+        return '表格文件解压后体积异常，已拒绝打开以保护浏览器（请确认文件来源）'
+      }
+      return `无法解析该表格文件：${err?.message || '未知错误'}`
+    }
+
+    function resetPaging() {
+      viewState.renderLimit = SHEET_RENDER_PAGE_SIZE
+    }
+
+    /** Never rejects: failures surface as a visible, retryable error banner instead of an unhandled rejection. */
     async function loadAndReconcile() {
-      const sources = await loadSheetSourcesForContext(currentCtx)
-      if (destroyed) return
-      model = buildReconciliationModel(sources)
-      viewState.loadedSignature = computeSourceSignature(currentCtx)
+      const signature = computeSourceSignature(currentCtx)
+      try {
+        const sources = await loadSheetSourcesForContext(currentCtx)
+        if (destroyed) return
+        model = buildReconciliationModel(sources)
+        viewState.loadError = ''
+      } catch (err) {
+        if (destroyed) return
+        model = buildReconciliationModel([])
+        viewState.loadError = describeLoadError(err)
+        currentCtx.showToast?.(viewState.loadError, 'warn', 4500)
+      }
+      viewState.loadedSignature = signature
       if (!model.tabs.some((t) => t.id === viewState.activeTabId)) {
         viewState.activeTabId = model.tabs[0]?.id || ''
       }
     }
 
     async function handleUploadSheetFiles(fileList) {
-      const picked = Array.from(fileList || []).filter((f) => {
+      let picked = Array.from(fileList || []).filter((f) => {
         const ext = getFileExtension(f?.name)
         return ext === '.csv' || ext === '.xlsx' || ext === '.xls'
       })
@@ -527,6 +595,28 @@ export const sheetCanvasViewer = {
         currentCtx.showToast?.('请选择 .csv 或 .xlsx 格式的财务表格文件', 'warn')
         return
       }
+      // Legacy binary .xls (OLE2) cannot be parsed in the browser: ask for .xlsx before uploading.
+      const legacy = []
+      const accepted = []
+      for (const f of picked) {
+        if (getFileExtension(f?.name) === '.xls' && typeof f.slice === 'function') {
+          try {
+            const head = new Uint8Array(await f.slice(0, 4).arrayBuffer())
+            if (isLegacyXlsBuffer(head)) {
+              legacy.push(f)
+              continue
+            }
+          } catch {
+            // fall through: let the normal path surface any error
+          }
+        }
+        accepted.push(f)
+      }
+      if (legacy.length > 0) {
+        currentCtx.showToast?.(`${legacy.map((f) => f.name).join('、')}：请先将 .xls 另存为 .xlsx 后上传`, 'warn', 4500)
+      }
+      picked = accepted
+      if (picked.length === 0) return
       if (typeof currentCtx.uploadFiles !== 'function') {
         currentCtx.showToast?.('当前环境暂不支持快捷上传，请使用项目空间上传', 'warn')
         return
@@ -535,6 +625,8 @@ export const sheetCanvasViewer = {
       render()
       try {
         await currentCtx.uploadFiles(picked)
+      } catch (err) {
+        currentCtx.showToast?.(err?.message || '上传表格失败，请重试', 'warn')
       } finally {
         viewState.uploading = false
         if (!destroyed) render()
@@ -722,6 +814,7 @@ export const sheetCanvasViewer = {
           viewState.sortBy = sortField
           viewState.sortDir = sortField === 'amountFen' || sortField === 'varianceFen' ? 'desc' : 'asc'
         }
+        resetPaging()
         render()
       })
       th.appendChild(btn)
@@ -894,9 +987,10 @@ export const sheetCanvasViewer = {
       const scroll = makeEl('div', 'sheet-table-scroll')
       scroll.id = 'sheet-table-wrap'
 
+      const annotationIndex = buildAnnotationIndex(openAnnotations)
       const stagedRowKeys = new Set()
       for (const row of activeTab?.rows || []) {
-        if (findAnnotationForRow(row, openAnnotations, currentCtx.file?.id)) {
+        if (findAnnotationForRow(row, annotationIndex, currentCtx.file?.id)) {
           stagedRowKeys.add(row.rowKey)
         }
       }
@@ -907,6 +1001,17 @@ export const sheetCanvasViewer = {
         stagedRowKeys,
       })
       const sorted = sortLedgerRows(filtered, viewState.sortBy, viewState.sortDir)
+
+      // Make sure a row we are asked to reveal (locate / focusAnchor) falls inside the rendered page.
+      if (viewState.revealRow) {
+        const { rowKey, rowId } = viewState.revealRow
+        const at = sorted.findIndex((r) => (rowKey ? r.rowKey === rowKey : r.rowId === rowId))
+        if (at >= viewState.renderLimit) {
+          viewState.renderLimit = at + 1 + Math.floor(SHEET_RENDER_PAGE_SIZE / 5)
+        }
+        viewState.revealRow = null
+      }
+      const rendered = sorted.length > viewState.renderLimit ? sorted.slice(0, viewState.renderLimit) : sorted
 
       const table = makeEl('table', `sheet-ledger-table kind-${activeTab?.kind || 'bank'}`)
       table.id = 'sheet-ledger-table'
@@ -965,8 +1070,8 @@ export const sheetCanvasViewer = {
         emptyTr.appendChild(td)
         tbody.appendChild(emptyTr)
       } else {
-        for (const row of sorted) {
-          const existingAnn = findAnnotationForRow(row, openAnnotations, currentCtx.file?.id)
+        for (const row of rendered) {
+          const existingAnn = findAnnotationForRow(row, annotationIndex, currentCtx.file?.id)
           const isStaged = Boolean(existingAnn)
           const isAnom = row.reconcileStatus === 'anomaly' || (row.anomalies && row.anomalies.length > 0)
           const tr = makeEl(
@@ -1010,7 +1115,7 @@ export const sheetCanvasViewer = {
 
             tr.appendChild(makeEl('td', 'is-num col-amount', formatFenToYuan(row.amountFen)))
 
-            const tdStatus = document.createElement('td', 'col-status')
+            const tdStatus = makeEl('td', 'col-status')
             const list = makeEl('div', 'sheet-anomaly-list')
             const anom = row.anomalies?.[0]
             if (anom) {
@@ -1053,7 +1158,7 @@ export const sheetCanvasViewer = {
 
             const tdAmt = makeEl('td', 'is-num col-amount', formatFenToYuan(row.amountFen))
             if (row.taxRateBps !== null) {
-              tdAmt.title = `税率 ${(row.taxRateBps / 100).toFixed(0)}%${row.taxFen !== null ? ` · 税额 ${formatFenToYuan(row.taxFen)}` : ''}`
+              tdAmt.title = `税率 ${formatTaxRateBps(row.taxRateBps)}${row.taxFen !== null ? ` · 税额 ${formatFenToYuan(row.taxFen)}` : ''}`
             }
             tr.appendChild(tdAmt)
 
@@ -1105,6 +1210,26 @@ export const sheetCanvasViewer = {
 
           tbody.appendChild(tr)
         }
+
+        if (rendered.length < sorted.length) {
+          const moreTr = document.createElement('tr')
+          const moreTd = makeEl('td', 'sheet-table-empty')
+          moreTd.colSpan = headTr.children.length || 7
+          const moreBtn = makeEl(
+            'button',
+            'sheet-btn',
+            `显示更多（已渲染 ${rendered.length} / ${sorted.length} 行）`,
+          )
+          moreBtn.type = 'button'
+          moreBtn.id = 'btn-sheet-show-more'
+          moreBtn.addEventListener('click', () => {
+            viewState.renderLimit += SHEET_RENDER_PAGE_SIZE
+            render()
+          })
+          moreTd.appendChild(moreBtn)
+          moreTr.appendChild(moreTd)
+          tbody.appendChild(moreTr)
+        }
       }
 
       table.appendChild(tbody)
@@ -1114,6 +1239,7 @@ export const sheetCanvasViewer = {
 
     function render() {
       if (destroyed) return
+      const hadSearchFocus = Boolean(root.querySelector('#sheet-search-input:focus'))
       const openAnnotations = getAllActiveAnnotations(currentCtx)
       const activeTab = model.tabs.find((t) => t.id === viewState.activeTabId) || model.tabs[0] || null
       root.classList.toggle('has-staged-bar', openAnnotations.length > 0)
@@ -1143,28 +1269,47 @@ export const sheetCanvasViewer = {
       searchInput.id = 'sheet-search-input'
       searchInput.className = 'sheet-search-input'
       searchInput.placeholder = '搜索单号、对方户名、发票号…'
-      searchInput.value = viewState.searchQuery
+      searchInput.value = viewState.searchDraft
       searchInput.addEventListener('input', (e) => {
-        viewState.searchQuery = e.target.value || ''
-        render()
-        const refocused = root.querySelector('#sheet-search-input')
-        if (refocused) {
-          refocused.focus()
-          const len = refocused.value.length
-          try {
-            refocused.setSelectionRange(len, len)
-          } catch {
-            // ignore
+        // Debounced: filtering + rebuilding a large ledger on every keystroke freezes the tab.
+        viewState.searchDraft = e.target.value || ''
+        if (viewState.searchTimer) clearTimeout(viewState.searchTimer)
+        const applySearch = () => {
+          viewState.searchTimer = null
+          if (destroyed) return
+          viewState.searchQuery = viewState.searchDraft
+          resetPaging()
+          render()
+          const refocused = root.querySelector('#sheet-search-input')
+          if (refocused) {
+            refocused.focus()
+            const len = refocused.value.length
+            try {
+              refocused.setSelectionRange(len, len)
+            } catch {
+              // ignore
+            }
           }
         }
+        // Small ledgers filter instantly; only large ones (where each pass is expensive) are debounced.
+        const tabRowCount = (model.tabs.find((t) => t.id === viewState.activeTabId) || model.tabs[0])?.rows?.length || 0
+        if (tabRowCount <= SEARCH_DEBOUNCE_MIN_ROWS) {
+          applySearch()
+          return
+        }
+        viewState.searchTimer = setTimeout(applySearch, SEARCH_DEBOUNCE_MS)
       })
       searchBox.appendChild(searchInput)
-      if (viewState.searchQuery) {
+      if (viewState.searchDraft) {
         const clr = makeEl('button', 'sheet-search-clear', '×')
         clr.type = 'button'
         clr.setAttribute('aria-label', '清空搜索')
         clr.addEventListener('click', () => {
+          if (viewState.searchTimer) clearTimeout(viewState.searchTimer)
+          viewState.searchTimer = null
           viewState.searchQuery = ''
+          viewState.searchDraft = ''
+          resetPaging()
           render()
         })
         searchBox.appendChild(clr)
@@ -1205,6 +1350,26 @@ export const sheetCanvasViewer = {
       toolbar.append(titleWrap, actions)
       frag.appendChild(toolbar)
 
+      if (viewState.loadError) {
+        const banner = makeEl('div', 'sheet-table-empty sheet-load-error', viewState.loadError)
+        banner.id = 'sheet-load-error'
+        banner.setAttribute('role', 'alert')
+        banner.style.color = '#b91c1c'
+        const retry = makeEl('button', 'sheet-btn', '重试')
+        retry.type = 'button'
+        retry.id = 'btn-sheet-load-retry'
+        retry.style.marginLeft = '12px'
+        retry.addEventListener('click', () => {
+          void loadAndReconcile().then(() => {
+            if (!destroyed) render()
+          })
+        })
+        banner.appendChild(retry)
+        frag.appendChild(banner)
+        root.replaceChildren(frag)
+        return
+      }
+
       // 2. 5-Card KPI Strip
       frag.appendChild(buildKpiStrip(model.kpis))
 
@@ -1231,6 +1396,7 @@ export const sheetCanvasViewer = {
         btn.appendChild(countPill)
         btn.addEventListener('click', () => {
           viewState.activeTabId = tab.id
+          resetPaging()
           render()
         })
         tabsBar.appendChild(btn)
@@ -1252,6 +1418,7 @@ export const sheetCanvasViewer = {
         pill.setAttribute('aria-pressed', String(isSelected))
         pill.addEventListener('click', () => {
           viewState.filterMode = f.id
+          resetPaging()
           render()
         })
         filtersBar.appendChild(pill)
@@ -1298,6 +1465,10 @@ export const sheetCanvasViewer = {
             if (targetTab) viewState.activeTabId = targetTab.id
             viewState.filterMode = 'all'
             viewState.searchQuery = ''
+            viewState.revealRow = { rowKey: firstMatchedRow.rowKey, rowId: firstMatchedRow.rowId }
+            if (viewState.searchTimer) clearTimeout(viewState.searchTimer)
+            viewState.searchTimer = null
+            viewState.searchDraft = ''
             render()
             const rowEl = root.querySelector(`tr[data-row-id="${CSS.escape(firstMatchedRow.rowId)}"]`)
             rowEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -1329,13 +1500,24 @@ export const sheetCanvasViewer = {
         makeEl(
           'span',
           '',
-          `当前视图：${activeTab?.name || '—'} · 显示 ${tableResult.visibleCount} / ${tableResult.totalCount} 行 · 本表已标待核 ${tableResult.stagedCount} 项`,
+          `当前视图：${activeTab?.name || '—'} · 显示 ${tableResult.visibleCount} / ${tableResult.totalCount} 行${tableResult.visibleCount > viewState.renderLimit ? `（已渲染前 ${viewState.renderLimit} 行）` : ''} · 本表已标待核 ${tableResult.stagedCount} 项`,
         ),
         makeEl('span', '', '支持拖拽 .csv / .xlsx 到工作区直接对账'),
       )
       frag.appendChild(footer)
 
       root.replaceChildren(frag)
+      if (hadSearchFocus) {
+        const again = root.querySelector('#sheet-search-input')
+        if (again) {
+          again.focus()
+          try {
+            again.setSelectionRange(again.value.length, again.value.length)
+          } catch {
+            // ignore
+          }
+        }
+      }
     }
 
     // Canvas-level drag-and-drop for CSV / XLSX
@@ -1402,8 +1584,11 @@ export const sheetCanvasViewer = {
           const hit = model.tabs.find((t) => t.name === targetSheetName || t.id === loc.custom?.sheetId)
           if (hit) viewState.activeTabId = hit.id
         }
-        render()
         const cellRef = loc.cellRef || loc.custom?.rowId
+        if (cellRef) {
+          viewState.revealRow = { rowKey: loc.custom?.rowKey && model.tabs.some((t) => (t.rows || []).some((r) => r.rowKey === loc.custom.rowKey)) ? loc.custom.rowKey : null, rowId: cellRef }
+        }
+        render()
         if (cellRef) {
           const rowEl = root.querySelector(`tr[data-row-id="${CSS.escape(cellRef)}"]`)
           rowEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -1411,6 +1596,8 @@ export const sheetCanvasViewer = {
       },
       destroy() {
         destroyed = true
+        if (viewState.searchTimer) clearTimeout(viewState.searchTimer)
+        viewState.searchTimer = null
         root.removeEventListener('dragenter', onDragEnter)
         root.removeEventListener('dragover', onDragOver)
         root.removeEventListener('dragleave', onDragLeave)

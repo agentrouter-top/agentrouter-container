@@ -276,10 +276,20 @@ export function parseTaxRateBps(raw) {
   if (hasPct) {
     return Math.round(num * 100)
   }
-  if (num > 0 && num <= 1) {
+  // Bare numbers: a value strictly below 1 is an Excel fraction (0.06 -> 6%, 0.015 -> 1.5%);
+  // a value of 1 or more is already expressed in percent points (1 -> 1% small-scale rate, 13 -> 13%).
+  if (num > 0 && num < 1) {
     return Math.round(num * 10_000)
   }
   return Math.round(num * 100)
+}
+
+/**
+ * Format basis points as a clean percent label: 600 -> "6%", 150 -> "1.5%", 100 -> "1%".
+ */
+export function formatTaxRateBps(bps) {
+  if (typeof bps !== 'number' || !Number.isFinite(bps)) return ''
+  return `${Number((bps / 100).toFixed(2))}%`
 }
 
 function normalizeInvoiceNo(raw) {
@@ -403,7 +413,8 @@ export function normalizeSheetRows(source) {
     }
 
     normalized.push({
-      rowKey: `${sheetId}:${rowId || rowIndex}`,
+      // Unique across multi-file / multi-sheet uploads: fallback ids (BNK-001...) restart in every file.
+      rowKey: `${sheetId}:${sourceFileId}:${sheetName}:${rowIndex}`,
       sourceFileId,
       sourceSpaceScope,
       sheetId,
@@ -476,7 +487,7 @@ function detectRowTaxMismatch(row) {
           type: 'tax_mismatch',
           severity: 'high',
           label: '税率/税额异常',
-          reason: `按税率 ${(row.taxRateBps / 100).toFixed(0)}% 计算应为 ${formatFenToYuan(expectedTax)}，实际申报税额 ${formatFenToYuan(row.taxFen)}`,
+          reason: `按税率 ${formatTaxRateBps(row.taxRateBps)} 计算应为 ${formatFenToYuan(expectedTax)}，实际申报税额 ${formatFenToYuan(row.taxFen)}`,
         }
       }
     }
@@ -578,40 +589,62 @@ export function reconcileLedgers({ bankRows = [], invoiceRows = [], genericRows 
   const invoiceMatched = new Set()
   const pairs = [] // { bank, invoice }
 
-  const bankById = new Map(bankRows.map((r) => [r.rowId, r]))
-  const invoiceById = new Map(invoiceRows.map((r) => [r.rowId, r]))
+  // rowId -> list: rowIds are only unique per source file, so never let one overwrite another.
+  const indexById = (rows) => {
+    const map = new Map()
+    for (const r of rows) {
+      const list = map.get(r.rowId)
+      if (list) list.push(r)
+      else map.set(r.rowId, [r])
+    }
+    return map
+  }
+  const bankById = indexById(bankRows)
+  const invoiceById = indexById(invoiceRows)
+  // Only money leaving the account can be vouched by an invoice; inflows (refunds) never match.
+  const isOutflowBank = (bank) => bank.direction === 'outflow'
 
   // Pass 1: Explicit matchedRef
   for (const inv of invoiceRows) {
     if (invoiceMatched.has(inv.rowKey) || !inv.matchedRef) continue
-    const bank = bankById.get(inv.matchedRef)
-    if (bank && !bankMatched.has(bank.rowKey)) {
+    const bank = (bankById.get(inv.matchedRef) ?? []).find(
+      (b) => !bankMatched.has(b.rowKey) && isOutflowBank(b),
+    )
+    if (bank) {
       bankMatched.add(bank.rowKey)
       invoiceMatched.add(inv.rowKey)
       pairs.push({ bank, invoice: inv })
     }
   }
   for (const bank of bankRows) {
-    if (bankMatched.has(bank.rowKey) || !bank.matchedRef) continue
-    const inv = invoiceById.get(bank.matchedRef)
-    if (inv && !invoiceMatched.has(inv.rowKey)) {
+    if (bankMatched.has(bank.rowKey) || !bank.matchedRef || !isOutflowBank(bank)) continue
+    const inv = (invoiceById.get(bank.matchedRef) ?? []).find((i) => !invoiceMatched.has(i.rowKey))
+    if (inv) {
       bankMatched.add(bank.rowKey)
       invoiceMatched.add(inv.rowKey)
       pairs.push({ bank, invoice: inv })
     }
   }
 
+  // Index invoices by normalized counterparty once (passes 2/3 are O(bank x same-counterparty invoices)).
+  const invoicesByCp = new Map()
+  invoiceRows.forEach((inv, ii) => {
+    const key = normalizeCounterpartyKey(inv.counterparty)
+    if (!key) return
+    const list = invoicesByCp.get(key)
+    if (list) list.push({ inv, ii })
+    else invoicesByCp.set(key, [{ inv, ii }])
+  })
+
   // Pass 2: Exact counterparty + exact amountFen + date within +-5 days (globally ranked by date distance)
   const pass2Candidates = []
   for (let bi = 0; bi < bankRows.length; bi++) {
     const bank = bankRows[bi]
-    if (bankMatched.has(bank.rowKey)) continue
+    if (bankMatched.has(bank.rowKey) || !isOutflowBank(bank)) continue
     const bankCp = normalizeCounterpartyKey(bank.counterparty)
     if (!bankCp) continue
-    for (let ii = 0; ii < invoiceRows.length; ii++) {
-      const inv = invoiceRows[ii]
+    for (const { inv, ii } of invoicesByCp.get(bankCp) ?? []) {
       if (invoiceMatched.has(inv.rowKey)) continue
-      if (normalizeCounterpartyKey(inv.counterparty) !== bankCp) continue
       if (inv.amountFen !== bank.amountFen) continue
       const diffDays = daysBetweenIsoDates(bank.date, inv.date)
       if (diffDays !== null && diffDays > 5) continue
@@ -641,13 +674,11 @@ export function reconcileLedgers({ bankRows = [], invoiceRows = [], genericRows 
   const pass3Candidates = []
   for (let bi = 0; bi < bankRows.length; bi++) {
     const bank = bankRows[bi]
-    if (bankMatched.has(bank.rowKey)) continue
+    if (bankMatched.has(bank.rowKey) || !isOutflowBank(bank)) continue
     const bankCp = normalizeCounterpartyKey(bank.counterparty)
     if (!bankCp) continue
-    for (let ii = 0; ii < invoiceRows.length; ii++) {
-      const inv = invoiceRows[ii]
+    for (const { inv, ii } of invoicesByCp.get(bankCp) ?? []) {
       if (invoiceMatched.has(inv.rowKey)) continue
-      if (normalizeCounterpartyKey(inv.counterparty) !== bankCp) continue
       const diffDays = daysBetweenIsoDates(bank.date, inv.date)
       if (diffDays !== null && diffDays > 5) continue
       pass3Candidates.push({
@@ -1058,6 +1089,14 @@ export function reconcileLedgers({ bankRows = [], invoiceRows = [], genericRows 
     row.reconcileStatus = row.anomalies.length > 0 ? 'anomaly' : 'unreconciled'
   }
 
+  // Discrepancy ids embed the (per-file) rowId; keep them unique across multi-file uploads.
+  const seenDiscIds = new Map()
+  for (const d of discrepancies) {
+    const n = (seenDiscIds.get(d.id) ?? 0) + 1
+    seenDiscIds.set(d.id, n)
+    if (n > 1) d.id = `${d.id}~${n}`
+  }
+
   // Sort discrepancies: high before medium, then |varianceFen| desc
   discrepancies.sort((a, b) => {
     const sevA = a.severity === 'high' ? 0 : 1
@@ -1086,7 +1125,7 @@ export function computeReconciliationKpis(
     if (row.direction === 'outflow') {
       bankOutflowFen += row.amountFen
     }
-    if (row.reconcileStatus === 'reconciled') {
+    if (row.reconcileStatus === 'reconciled' && row.direction === 'outflow') {
       reconciledCount += 1
       reconciledFen += row.amountFen
     }

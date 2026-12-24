@@ -35,7 +35,21 @@ export interface CsvCellSpec {
 export type CsvCellInput = string | number | boolean | null | undefined | CsvCellSpec
 
 export function crc32(bytes: BinaryInput): number
-export function unzipEntries(input: BinaryInput): Promise<Map<string, Uint8Array>>
+export interface UnzipLimits {
+  maxEntryBytes?: number
+  maxTotalBytes?: number
+}
+export const ZIP_MAX_ENTRY_BYTES: number
+export const ZIP_MAX_TOTAL_BYTES: number
+export const ZIP_MAX_ENTRIES: number
+export class ZipLimitError extends Error {
+  code: 'zip_limit_exceeded'
+}
+export class LegacyXlsFormatError extends Error {
+  code: 'legacy_xls_format'
+}
+export function isLegacyXlsBuffer(input: BinaryInput): boolean
+export function unzipEntries(input: BinaryInput, limits?: UnzipLimits): Promise<Map<string, Uint8Array>>
 export function zipEntries(entries: ZipEntryInput): Promise<Uint8Array>
 export function stripXmlControlChars(value: unknown): string
 export function escapeXml(value: unknown): string

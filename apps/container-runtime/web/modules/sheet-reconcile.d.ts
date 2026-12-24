@@ -149,6 +149,7 @@ export function classifySheetKind(
 ): SheetKind
 export function normalizeDateString(raw: unknown): string
 export function parseTaxRateBps(raw: unknown): number | null
+export function formatTaxRateBps(bps: number | null | undefined): string
 export function normalizeSheetRows(source: RawSheetSource): NormalizedSheetResult
 export function reconcileLedgers(input: {
   bankRows?: NormalizedLedgerRow[]
