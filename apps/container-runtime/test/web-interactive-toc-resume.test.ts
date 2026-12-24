@@ -5,6 +5,7 @@ import { marked } from 'marked'
 import { describe, expect, it } from 'vitest'
 
 import {
+  buildTocChapterGroups,
   computeViewportScrollTarget,
   extractDirectListItemLabel,
   matchInDocTocLabelToHeadingIndex,
@@ -138,6 +139,41 @@ describe('Canvas TOC Stability, In-Doc TOC Jump Matching & Returning-User Resume
 
     expect(extractDirectListItemLabel(fakeLi)).toBe('第1章 项目理解与需求深度剖析')
     expect(normalizeHeadingLookupKey('  第1章   项目理解  ')).toBe('第1章 项目理解')
+  })
+
+  it('groups multi-chapter headings cleanly for collapsible TOC rail while handling single-H1 docs', () => {
+    const multiChapter = buildTocChapterGroups([
+      { idx: 0, level: 1, text: '封面标题' },
+      { idx: 1, level: 2, text: '副标题' },
+      { idx: 2, level: 1, text: '目录' },
+      { idx: 3, level: 1, text: '第1章 概述' },
+      { idx: 4, level: 2, text: '1.1 背景' },
+      { idx: 5, level: 3, text: '1.1.1 现状' },
+      { idx: 6, level: 1, text: '第2章 方案' },
+      { idx: 7, level: 2, text: '2.1 架构' },
+    ])
+    expect(multiChapter.chapterLevel).toBe(1)
+    expect(multiChapter.hasCollapsibleGroups).toBe(true)
+    expect(multiChapter.groups).toHaveLength(4)
+    expect(multiChapter.groups[2]?.root.text).toBe('第1章 概述')
+    expect(multiChapter.groups[2]?.children.map((c: { text: string }) => c.text)).toEqual([
+      '1.1 背景',
+      '1.1.1 现状',
+    ])
+
+    const singleH1Doc = buildTocChapterGroups([
+      { idx: 0, level: 1, text: '技术方案总标题' },
+      { idx: 1, level: 2, text: '1. 项目概述' },
+      { idx: 2, level: 3, text: '1.1 目标' },
+      { idx: 3, level: 2, text: '2. SLA 矩阵' },
+    ])
+    expect(singleH1Doc.chapterLevel).toBe(2)
+    expect(singleH1Doc.hasCollapsibleGroups).toBe(true)
+    expect(singleH1Doc.groups).toHaveLength(3)
+    expect(singleH1Doc.groups[0]?.isDocTitle).toBe(true)
+    expect(singleH1Doc.groups[0]?.children).toEqual([])
+    expect(singleH1Doc.groups[1]?.root.text).toBe('1. 项目概述')
+    expect(singleH1Doc.groups[1]?.children).toHaveLength(1)
   })
 
   it('matches every in-document TOC entry across all 8 starter templates to a real non-TOC body heading', () => {

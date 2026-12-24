@@ -607,6 +607,50 @@ export function getCleanHeadingText(el) {
   return parts.join('').replace(/\s+/g, ' ').trim()
 }
 
+export function buildTocChapterGroups(headings = []) {
+  if (!Array.isArray(headings) || headings.length === 0) {
+    return { groups: [], chapterLevel: 1, hasCollapsibleGroups: false }
+  }
+  const levels = headings.map((h) => Number(h?.level) || 2)
+  const minLevel = Math.min(...levels)
+  const minLevelCount = levels.filter((lv) => lv === minLevel).length
+  const hasMultipleL2 = levels.filter((lv) => lv === 2).length >= 2
+  const singleTitleH1 = minLevel === 1 && minLevelCount === 1 && hasMultipleL2
+  const chapterLevel = singleTitleH1 ? 2 : minLevel
+
+  const groups = []
+  let currentGroup = null
+
+  for (const item of headings) {
+    const lv = Number(item?.level) || 2
+    if (singleTitleH1 && lv === 1) {
+      groups.push({
+        groupIdx: groups.length,
+        root: item,
+        children: [],
+        isDocTitle: true,
+      })
+      currentGroup = null
+      continue
+    }
+
+    if (lv <= chapterLevel || !currentGroup) {
+      currentGroup = {
+        groupIdx: groups.length,
+        root: item,
+        children: [],
+        isDocTitle: false,
+      }
+      groups.push(currentGroup)
+    } else {
+      currentGroup.children.push(item)
+    }
+  }
+
+  const hasCollapsibleGroups = groups.some((g) => g.children.length > 0)
+  return { groups, chapterLevel, hasCollapsibleGroups }
+}
+
 export function normalizeHeadingLookupKey(text) {
   return String(text || '')
     .replace(/\s+/g, ' ')
@@ -2172,7 +2216,32 @@ const tiptapMarkdownViewer = {
     tocRail.setAttribute('aria-label', '章节目录')
     const tocHead = document.createElement('div')
     tocHead.className = 'doc-toc-head'
-    tocHead.textContent = '章节目录'
+    const tocHeadTitle = document.createElement('div')
+    tocHeadTitle.className = 'doc-toc-head-title'
+    const tocHeadLabel = document.createElement('span')
+    tocHeadLabel.textContent = '章节目录'
+    tocHeadTitle.append(tocHeadLabel)
+
+    const tocHeadActions = document.createElement('div')
+    tocHeadActions.className = 'doc-toc-head-actions'
+    const tocExpandBtn = document.createElement('button')
+    tocExpandBtn.type = 'button'
+    tocExpandBtn.className = 'doc-toc-expand-btn hidden'
+    tocExpandBtn.setAttribute('aria-pressed', 'false')
+    tocExpandBtn.textContent = '展开全部'
+    tocExpandBtn.title = '展开全部子章节'
+
+    const tocCloseBtn = document.createElement('button')
+    tocCloseBtn.type = 'button'
+    tocCloseBtn.className = 'doc-toc-close-btn'
+    tocCloseBtn.setAttribute('aria-label', '收起章节目录')
+    tocCloseBtn.title = '收起目录'
+    tocCloseBtn.innerHTML =
+      '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>'
+
+    tocHeadActions.append(tocExpandBtn, tocCloseBtn)
+    tocHead.append(tocHeadTitle, tocHeadActions)
+
     const tocList = document.createElement('nav')
     tocList.className = 'doc-toc-list'
     tocRail.append(tocHead, tocList)
@@ -2214,7 +2283,11 @@ const tiptapMarkdownViewer = {
     diffHost.className = 'doc-diff-host hidden'
     viewport.appendChild(diffHost)
 
-    layout.append(tocRail, viewport)
+    const tocScrim = document.createElement('div')
+    tocScrim.className = 'doc-toc-scrim'
+    tocScrim.setAttribute('aria-hidden', 'true')
+
+    layout.append(tocRail, tocScrim, viewport)
     container.replaceChildren(layout)
 
     statusCardCtrl = createAnnotationStatusCard(viewport, {
@@ -2350,7 +2423,12 @@ const tiptapMarkdownViewer = {
     // Interactive TOC: NEVER mutate ProseMirror-owned heading DOM attributes directly,
     // and NEVER retain stale DOM node references across ProseMirror DOM reconciliation.
     let headingEntries = []
+    let tocGroupNodes = []
     let currentActiveTocIdx = 0
+    let tocInitialized = false
+    let tocExpandAll = false
+    const manualExpandedGroups = new Set()
+    const manualCollapsedGroups = new Set()
     let manualTocLockUntil = 0
     let pendingTocTargetTop = null
     let headingPulseTimer = null
@@ -2394,19 +2472,94 @@ const tiptapMarkdownViewer = {
       }))
     }
 
-    function setActiveTocIdx(activeIdx, { scrollRail = false } = {}) {
+    function findGroupIdxForHeading(headingIdx) {
+      const entry = headingEntries.find((item) => item.idx === headingIdx)
+      return entry ? entry.groupIdx : -1
+    }
+
+    function isGroupExpanded(groupNode, activeGroupIdx) {
+      if (!groupNode || !groupNode.hasChildren) return false
+      const gIdx = groupNode.groupIdx
+      if (manualCollapsedGroups.has(gIdx)) return false
+      if (tocExpandAll || manualExpandedGroups.has(gIdx)) return true
+      return gIdx === activeGroupIdx
+    }
+
+    function syncTocExpansionState() {
+      const activeGroupIdx = findGroupIdxForHeading(currentActiveTocIdx)
+      let collapsibleCount = 0
+      let expandedCount = 0
+
+      for (const g of tocGroupNodes) {
+        const hasActiveChild =
+          g.hasChildren &&
+          g.childIndices.includes(currentActiveTocIdx)
+        if (!g.hasChildren) {
+          g.groupEl.classList.remove('is-expanded', 'has-active-descendant')
+          continue
+        }
+        collapsibleCount += 1
+        const expanded = isGroupExpanded(g, activeGroupIdx)
+        if (expanded) expandedCount += 1
+        g.groupEl.classList.toggle('is-expanded', expanded)
+        g.groupEl.classList.toggle('has-active-descendant', !expanded && hasActiveChild)
+        if (g.chevronBtn) {
+          g.chevronBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
+        }
+      }
+
+      if (collapsibleCount > 0) {
+        const allOpen = tocExpandAll || expandedCount === collapsibleCount
+        tocExpandBtn.classList.remove('hidden')
+        tocExpandBtn.textContent = allOpen ? '收起子节' : '展开全部'
+        tocExpandBtn.title = allOpen ? '仅保留当前章节展开' : '展开全部子章节'
+        tocExpandBtn.setAttribute('aria-pressed', allOpen ? 'true' : 'false')
+        tocExpandBtn.classList.toggle('is-expanded-all', allOpen)
+      } else {
+        tocExpandBtn.classList.add('hidden')
+      }
+    }
+
+    tocExpandBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      const collapsibleCount = tocGroupNodes.filter((g) => g.hasChildren).length
+      const expandedCount = tocGroupNodes.filter(
+        (g) => g.hasChildren && g.groupEl.classList.contains('is-expanded'),
+      ).length
+      const nextAll = !(tocExpandAll || (collapsibleCount > 0 && expandedCount === collapsibleCount))
+      tocExpandAll = nextAll
+      manualExpandedGroups.clear()
+      manualCollapsedGroups.clear()
+      syncTocExpansionState()
+    })
+
+    function setActiveTocIdx(activeIdx, { scrollRail = false, revealActiveGroup = true } = {}) {
+      const prevGroupIdx = findGroupIdxForHeading(currentActiveTocIdx)
       currentActiveTocIdx = activeIdx
+      const nextGroupIdx = findGroupIdxForHeading(activeIdx)
+      if (revealActiveGroup && nextGroupIdx >= 0 && nextGroupIdx !== prevGroupIdx) {
+        manualCollapsedGroups.delete(nextGroupIdx)
+      }
+      syncTocExpansionState()
+
       let activeBtn = null
       for (const entry of headingEntries) {
         const isAct = entry.idx === activeIdx
         entry.btn.classList.toggle('is-active', isAct)
         entry.btn.setAttribute('aria-current', isAct ? 'location' : 'false')
+        if (entry.rowEl) {
+          entry.rowEl.classList.toggle('is-active-row', isAct)
+        }
         if (isAct) activeBtn = entry.btn
       }
       if (scrollRail && activeBtn && tocList && !tocRail.classList.contains('hidden')) {
         const listRect = tocList.getBoundingClientRect()
         const btnRect = activeBtn.getBoundingClientRect()
-        if (btnRect.top < listRect.top + 8 || btnRect.bottom > listRect.bottom - 8) {
+        if (
+          btnRect.height > 0 &&
+          (btnRect.top < listRect.top + 8 || btnRect.bottom > listRect.bottom - 8)
+        ) {
           activeBtn.scrollIntoView({ behavior: 'auto', block: 'nearest' })
         }
       }
@@ -2436,9 +2589,39 @@ const tiptapMarkdownViewer = {
       })
       pendingTocTargetTop = targetTop
       manualTocLockUntil = Date.now() + 2000
-      setActiveTocIdx(targetIdx, { scrollRail: true })
+      const targetGroupIdx = findGroupIdxForHeading(targetIdx)
+      if (targetGroupIdx >= 0) {
+        manualCollapsedGroups.delete(targetGroupIdx)
+      }
+      setActiveTocIdx(targetIdx, { scrollRail: true, revealActiveGroup: true })
       pulseHeadingByIndex(targetIdx, 1800)
       return true
+    }
+
+    function makeTocButton(item, { isChapter = false, isDocTitle = false, groupIdx = 0 } = {}) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      const extraClasses = [
+        isChapter ? 'is-chapter' : 'is-subitem',
+        isDocTitle ? 'is-doc-title' : '',
+        item.idx === currentActiveTocIdx ? 'is-active' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')
+      btn.className = `doc-toc-item level-${item.level}${extraClasses ? ` ${extraClasses}` : ''}`
+      btn.dataset.headingIdx = String(item.idx)
+      btn.setAttribute('aria-current', item.idx === currentActiveTocIdx ? 'location' : 'false')
+      const label = document.createElement('span')
+      label.className = 'doc-toc-label'
+      label.textContent = item.text
+      btn.title = item.text
+      btn.appendChild(label)
+      btn.addEventListener('click', (e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        jumpToHeadingIndex(item.idx, item.text)
+      })
+      return { btn, groupIdx }
     }
 
     function rebuildToc() {
@@ -2447,25 +2630,103 @@ const tiptapMarkdownViewer = {
       const clampedActive = meta.length > 0 ? Math.min(currentActiveTocIdx, meta.length - 1) : 0
       currentActiveTocIdx = clampedActive
 
-      headingEntries = meta.map((item) => {
-        const btn = document.createElement('button')
-        btn.type = 'button'
-        btn.className = `doc-toc-item level-${item.level}${item.idx === clampedActive ? ' is-active' : ''}`
-        btn.dataset.headingIdx = String(item.idx)
-        btn.setAttribute('aria-current', item.idx === clampedActive ? 'location' : 'false')
-        const label = document.createElement('span')
-        label.className = 'doc-toc-label'
-        label.textContent = item.text
-        btn.title = item.text
-        btn.appendChild(label)
-        btn.addEventListener('click', (e) => {
-          e.preventDefault()
-          e.stopPropagation()
-          jumpToHeadingIndex(item.idx, item.text)
+      const { groups, hasCollapsibleGroups } = buildTocChapterGroups(meta)
+      if (!tocInitialized) {
+        tocExpandAll = !hasCollapsibleGroups || meta.length <= 16
+        tocInitialized = true
+      }
+
+      tocRail.classList.toggle('has-collapsible-groups', hasCollapsibleGroups)
+
+      headingEntries = []
+      tocGroupNodes = []
+
+      for (const group of groups) {
+        const groupEl = document.createElement('div')
+        groupEl.className = `doc-toc-group${group.children.length > 0 ? ' has-children' : ''}${group.isDocTitle ? ' is-doc-title-group' : ''}`
+        groupEl.dataset.groupIdx = String(group.groupIdx)
+
+        const rowEl = document.createElement('div')
+        rowEl.className = `doc-toc-row is-chapter-row${group.root.idx === clampedActive ? ' is-active-row' : ''}`
+
+        let chevronBtn = null
+        if (hasCollapsibleGroups) {
+          if (group.children.length > 0) {
+            chevronBtn = document.createElement('button')
+            chevronBtn.type = 'button'
+            chevronBtn.className = 'doc-toc-chevron'
+            chevronBtn.setAttribute('aria-label', `展开或收起 ${group.root.text}`)
+            chevronBtn.setAttribute('aria-expanded', 'false')
+            chevronBtn.innerHTML =
+              '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M4.25 2.75L7.75 6L4.25 9.25" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+            chevronBtn.addEventListener('click', (e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              const currentlyExpanded = groupEl.classList.contains('is-expanded')
+              if (currentlyExpanded) {
+                manualExpandedGroups.delete(group.groupIdx)
+                manualCollapsedGroups.add(group.groupIdx)
+              } else {
+                manualCollapsedGroups.delete(group.groupIdx)
+                manualExpandedGroups.add(group.groupIdx)
+              }
+              syncTocExpansionState()
+            })
+            rowEl.appendChild(chevronBtn)
+          } else {
+            const spacer = document.createElement('span')
+            spacer.className = 'doc-toc-chevron-spacer'
+            spacer.setAttribute('aria-hidden', 'true')
+            rowEl.appendChild(spacer)
+          }
+        }
+
+        const rootMade = makeTocButton(group.root, {
+          isChapter: true,
+          isDocTitle: group.isDocTitle,
+          groupIdx: group.groupIdx,
         })
-        tocList.appendChild(btn)
-        return { idx: item.idx, text: item.text, btn }
-      })
+        rowEl.appendChild(rootMade.btn)
+        groupEl.appendChild(rowEl)
+        headingEntries.push({
+          idx: group.root.idx,
+          text: group.root.text,
+          btn: rootMade.btn,
+          rowEl,
+          groupIdx: group.groupIdx,
+        })
+
+        const childIndices = []
+        if (group.children.length > 0) {
+          const childrenEl = document.createElement('div')
+          childrenEl.className = 'doc-toc-children'
+          for (const child of group.children) {
+            const childMade = makeTocButton(child, {
+              isChapter: false,
+              groupIdx: group.groupIdx,
+            })
+            childrenEl.appendChild(childMade.btn)
+            childIndices.push(child.idx)
+            headingEntries.push({
+              idx: child.idx,
+              text: child.text,
+              btn: childMade.btn,
+              rowEl: null,
+              groupIdx: group.groupIdx,
+            })
+          }
+          groupEl.appendChild(childrenEl)
+        }
+
+        tocGroupNodes.push({
+          groupIdx: group.groupIdx,
+          groupEl,
+          chevronBtn,
+          hasChildren: group.children.length > 0,
+          childIndices,
+        })
+        tocList.appendChild(groupEl)
+      }
 
       if (headingEntries.length === 0) {
         const empty = document.createElement('div')
@@ -2473,6 +2734,8 @@ const tiptapMarkdownViewer = {
         empty.textContent = '本文档无多级标题'
         tocList.appendChild(empty)
       }
+
+      syncTocExpansionState()
     }
 
     let rafScroll = 0
@@ -2554,6 +2817,13 @@ const tiptapMarkdownViewer = {
       tocBtn.classList.toggle('is-active', tocOpen && !diffMode)
       layout.classList.toggle('has-toc-open', tocOpen && !diffMode)
     }
+
+    tocCloseBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      tocOpen = false
+      syncTocVisibility()
+    })
 
     const tocBtn = makeToolbarBtn({
       id: 'btn-canvas-toc',
