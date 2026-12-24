@@ -587,12 +587,23 @@ export class AgentWatchDaemon {
   private scheduleAffinityWakeup(projectId: string, delayMs: number): void {
     this.clearAffinityWakeup(projectId)
     if (this.stopping) return
+    const clampedDelay = Math.max(50, Math.min(10_000, delayMs))
     const timer = setTimeout(() => {
       this.affinityWakeupTimers.delete(projectId)
-      if (!this.stopping) {
-        void this.handleSseWakeup(projectId)
+      if (this.stopping) return
+      // Guard against OS/libuv timer slack firing 1-15ms before Date.now() reaches nextRetryAt,
+      // which would otherwise cause evaluateProjectFrontdesk() to silently drop the wakeup.
+      const retry = this.frontdeskRetryState.get(projectId)
+      if (retry && retry.failures === 0) {
+        const remaining = retry.nextRetryAt - Date.now()
+        if (remaining > 50) {
+          this.scheduleAffinityWakeup(projectId, remaining)
+          return
+        }
+        this.frontdeskRetryState.delete(projectId)
       }
-    }, Math.max(50, Math.min(10_000, delayMs)))
+      void this.handleSseWakeup(projectId)
+    }, clampedDelay + 15)
     timer.unref?.()
     this.affinityWakeupTimers.set(projectId, timer)
   }
