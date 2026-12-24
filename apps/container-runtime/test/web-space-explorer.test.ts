@@ -9,6 +9,7 @@ import {
   getFileKindBadge,
   isCanvasPreviewableFile,
   isInternalAgentFile,
+  showPreExportGuardDialog,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/modules/workspace-canvas.js'
 import {
@@ -77,6 +78,7 @@ class MiniElement {
   title = ''
   attributes = new Map<string, string>()
   childNodes: Array<MiniElement | MiniTextNode> = []
+  parentNode: MiniElement | null = null
   classList = new MiniClassList()
   private listeners = new Map<string, Array<(e: unknown) => void>>()
   private _text = ''
@@ -103,8 +105,24 @@ class MiniElement {
     if (name === 'id') this.id = String(val)
   }
   appendChild<T extends MiniElement | MiniTextNode>(node: T): T {
+    if (node instanceof MiniElement) {
+      node.parentNode = this
+    }
     this.childNodes.push(node)
     return node
+  }
+  remove() {
+    if (!this.parentNode) return
+    const idx = this.parentNode.childNodes.indexOf(this)
+    if (idx >= 0) this.parentNode.childNodes.splice(idx, 1)
+    this.parentNode = null
+  }
+  focus() {}
+  click() {
+    const arr = this.listeners.get('click') ?? []
+    for (const fn of arr) {
+      fn({ preventDefault() {}, stopPropagation() {}, target: this })
+    }
   }
   append(...nodes: Array<MiniElement | MiniTextNode | string>) {
     for (const n of nodes) {
@@ -144,9 +162,33 @@ class MiniElement {
 
 function installMiniDom() {
   const prevDoc = globalThis.document
+  const body = new MiniElement('body')
+  const docListeners = new Map<string, Array<(e: unknown) => void>>()
+  const findById = (node: MiniElement, id: string): MiniElement | null => {
+    if (node.id === id) return node
+    for (const child of node.childNodes) {
+      if (child instanceof MiniElement) {
+        const hit = findById(child, id)
+        if (hit) return hit
+      }
+    }
+    return null
+  }
   ;(globalThis as unknown as { document: unknown }).document = {
+    body,
     createElement: (tag: string) => new MiniElement(tag),
     createTextNode: (txt: string) => new MiniTextNode(txt),
+    getElementById: (id: string) => findById(body, id),
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      const arr = docListeners.get(type) ?? []
+      arr.push(fn)
+      docListeners.set(type, arr)
+    },
+    removeEventListener: (type: string, fn: (e: unknown) => void) => {
+      const arr = docListeners.get(type) ?? []
+      const idx = arr.indexOf(fn)
+      if (idx >= 0) arr.splice(idx, 1)
+    },
   }
   return () => {
     ;(globalThis as unknown as { document: unknown }).document = prevDoc
@@ -374,6 +416,44 @@ describe('Space Folder Explorer, Multi-Format Previewers, Diff Normalization & T
       for (const term of forbidden) {
         expect(src, `${path.relative(WEB_DIR, filePath)} must not contain "${term}"`).not.toContain(term)
       }
+    }
+  })
+
+  it('mounts #export-guard-dialog via showPreExportGuardDialog, invokes onConfirm on confirm, and cleans up DOM', () => {
+    const restoreDom = installMiniDom()
+    try {
+      let confirmed = 0
+      const dialog = showPreExportGuardDialog({
+        placeholderCount: 4,
+        filename: '智慧园区运维技术标.md',
+        onConfirm: () => {
+          confirmed += 1
+        },
+      })
+      expect(dialog).toBeTruthy()
+      expect(document.getElementById('export-guard-dialog')).toBeTruthy()
+      const btns = (dialog as unknown as MiniElement).querySelectorAll('button')
+      expect(btns.map((b) => b.textContent)).toEqual(['留在画布完善', '继续导出 Word'])
+
+      // Clicking "留在画布完善" dismisses without confirming
+      btns[0]!.click()
+      expect(confirmed).toBe(0)
+      expect(document.getElementById('export-guard-dialog')).toBeNull()
+
+      // Re-open and click "继续导出 Word" -> invokes onConfirm and cleans up DOM
+      const dialog2 = showPreExportGuardDialog({
+        placeholderCount: 4,
+        filename: '智慧园区运维技术标.md',
+        onConfirm: () => {
+          confirmed += 1
+        },
+      })
+      const btns2 = (dialog2 as unknown as MiniElement).querySelectorAll('button')
+      btns2[1]!.click()
+      expect(confirmed).toBe(1)
+      expect(document.getElementById('export-guard-dialog')).toBeNull()
+    } finally {
+      restoreDom()
     }
   })
 })

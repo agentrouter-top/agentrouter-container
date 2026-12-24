@@ -2606,6 +2606,9 @@ export function sanitizeWatchCustomerSummary(
     .replace(/\(?revision[ \t]+creditHoldId=[a-zA-Z0-9_-]+\)?/gi, '')
     .replace(/\b(?:card|hold)[ \t]+(?:crd|hld)_[a-zA-Z0-9_-]+\b/gi, '')
     .replace(/\b(?:crd|hld)_[a-zA-Z0-9_-]+\b/g, '')
+    .replace(/[（(][^()（）\n]*(?:内测(?:体验)?期[^()（）\n]*免费|免费[ \t]*¥0)[^()（）\n]*[)）]/g, '')
+    .replace(/(?:当前)?内测(?:体验)?期(?:内)?(?:初稿[、，,与和]?修改[、，,与和]?验收)?(?:全部)?(?:免费[ \t]*(?:¥0)?|¥0)/g, '')
+    .replace(/免费[ \t]*¥0/g, '')
 
   // Map raw role slugs and deliverable role enums to clean Chinese display labels
   const roleMap = new Map<string, string>()
@@ -2631,7 +2634,7 @@ export function sanitizeWatchCustomerSummary(
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n[ \t]+/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
-    .replace(/^[ \t，,、。.;；:：-]+|[ \t，,、;；-]+$/g, '')
+    .replace(/^[ \t·•，,、。.;；:：-]+|[ \t·•，,、;；-]+$/g, '')
     .trim()
 
   return text
@@ -3397,6 +3400,8 @@ export function buildFrontdeskPrompt(input: {
         input.project.usageSummary.monthlyPassTokensUsed,
   )
   const isPaygOrPass = billingMode === 'payg' || hasActiveMonthlyPass
+  const isMeteredBilling =
+    isPaygOrPass || Boolean(input.container?.pricingPolicy?.usageQuota?.enabled)
   const defaultQuoteCredits =
     input.container?.pricingPolicy?.outcomeFees?.initialDraftCredits ??
     input.container?.pricingPolicy?.tiers?.[0]?.credits ??
@@ -3540,9 +3545,18 @@ export function buildFrontdeskPrompt(input: {
   lines.push(
     '6. **CLEAN CUSTOMER-FACING OUTPUT (CRITICAL)**: In ALL customer-facing messages, cards, and team updates (`container_post_message`, `container_post_card`, `container_post_team_event`), NEVER print local filesystem paths (`file:///...`, `D:/AgentTeam/...`), internal directory prefixes (`inputs/`, `working/`, `deliverables/v0.1/`, `shared/customer/`), raw `.md` extensions, or internal IDs/enums/role slugs (`fil_...`, `ann_...`, `wave_...`, `primary_deliverable`, `qa_report`, or raw `snake_case` specialist IDs). Refer to files only by clean human title (e.g. `《园区项目核心指标》`) and specialists by their Chinese display label.',
   )
-  lines.push(
-    '7. **EXIT IMMEDIATELY**: Do NOT call `container_wait_reply` and do NOT wait for the Background Studio Team. Finish this turn immediately so the frontdesk stays instant and responsive for the next customer message.',
-  )
+  if (isMeteredBilling) {
+    lines.push(
+      '7. **NO FALSE FREE-TRIAL CLAIMS (CRITICAL)**: NEVER claim "内测期免费", "内测体验期免费", or "免费 ¥0" — this workspace uses transparent metered compute billing (按实际算力计费) or monthly pass.',
+    )
+    lines.push(
+      '8. **EXIT IMMEDIATELY**: Do NOT call `container_wait_reply` and do NOT wait for the Background Studio Team. Finish this turn immediately so the frontdesk stays instant and responsive for the next customer message.',
+    )
+  } else {
+    lines.push(
+      '7. **EXIT IMMEDIATELY**: Do NOT call `container_wait_reply` and do NOT wait for the Background Studio Team. Finish this turn immediately so the frontdesk stays instant and responsive for the next customer message.',
+    )
+  }
   lines.push('')
   lines.push('## Coordinator Autonomous Triage Rules (Annotations & Parallel Specialists)')
   lines.push(
@@ -3700,6 +3714,22 @@ export function buildWorkerPrompt(input: {
   lines.push(
     '- **CLEAN CUSTOMER-FACING OUTPUT (CRITICAL)**: In ALL customer-facing messages, cards, deliverable titles/summaries, and team events, NEVER print local filesystem paths (`file:///...`, `D:/AgentTeam/...`), internal directory prefixes (`inputs/`, `working/`, `deliverables/v0.1/`), raw `.md` extensions, or internal IDs/enums/role slugs (`fil_...`, `ann_...`, `wave_...`, `primary_deliverable`, `qa_report`, or raw `snake_case` specialist IDs). Refer to files only by clean human title (e.g. `《园区项目核心指标》`).',
   )
+  const workerBillingMode = input.container?.pricingPolicy?.billingMode ?? 'outcome_hybrid'
+  const workerHasPass = Boolean(
+    input.project.usageSummary &&
+      input.project.usageSummary.monthlyPassTokensTotal !== null &&
+      input.project.usageSummary.monthlyPassTokensTotal >
+        input.project.usageSummary.monthlyPassTokensUsed,
+  )
+  const workerIsMetered =
+    workerBillingMode === 'payg' ||
+    workerHasPass ||
+    Boolean(input.container?.pricingPolicy?.usageQuota?.enabled)
+  if (workerIsMetered) {
+    lines.push(
+      '- **NO FALSE FREE-TRIAL CLAIMS (CRITICAL)**: NEVER claim "内测期免费", "内测体验期免费", or "免费 ¥0" — this workspace uses transparent metered compute billing (按实际算力计费) or monthly pass.',
+    )
+  }
   lines.push(
     '- IMPORTANT: Complete this background task and exit cleanly without calling `container_wait_reply`.',
   )

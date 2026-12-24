@@ -87,6 +87,82 @@ export function isInternalAgentFile(file) {
   return false
 }
 
+export function showPreExportGuardDialog({ placeholderCount, filename, onConfirm } = {}) {
+  const count = Math.max(1, Number(placeholderCount) || 0)
+  const cleanName = String(filename || '当前文稿').replace(/\.(md|markdown)$/i, '').trim() || '当前文稿'
+  if (typeof document === 'undefined') {
+    if (typeof onConfirm === 'function') onConfirm()
+    return null
+  }
+
+  document.getElementById('export-guard-dialog')?.remove()
+
+  const backdrop = document.createElement('div')
+  backdrop.id = 'export-guard-dialog'
+  backdrop.className = 'modal-backdrop export-guard-backdrop'
+  backdrop.setAttribute('role', 'dialog')
+  backdrop.setAttribute('aria-modal', 'true')
+  backdrop.setAttribute('aria-labelledby', 'export-guard-title')
+
+  const card = document.createElement('div')
+  card.className = 'export-guard-card'
+
+  const badge = document.createElement('div')
+  badge.className = 'export-guard-badge'
+  badge.textContent = '导出前确认'
+
+  const title = document.createElement('h3')
+  title.id = 'export-guard-title'
+  title.className = 'export-guard-title'
+  title.textContent = `还有 ${count} 处待完善项`
+
+  const body = document.createElement('p')
+  body.className = 'export-guard-body'
+  body.textContent = `当前文稿「${cleanName}」尚有 ${count} 处待补充内容，建议在画布中替换后再导出正式版。`
+
+  const actions = document.createElement('div')
+  actions.className = 'export-guard-actions'
+
+  const stayBtn = document.createElement('button')
+  stayBtn.type = 'button'
+  stayBtn.className = 'export-guard-btn is-secondary'
+  stayBtn.textContent = '留在画布完善'
+
+  const proceedBtn = document.createElement('button')
+  proceedBtn.type = 'button'
+  proceedBtn.className = 'export-guard-btn is-primary'
+  proceedBtn.textContent = '继续导出 Word'
+
+  const closeDialog = () => {
+    document.removeEventListener('keydown', onKeyDown)
+    backdrop.remove()
+  }
+
+  const onKeyDown = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault()
+      closeDialog()
+    }
+  }
+
+  backdrop.addEventListener('click', (ev) => {
+    if (ev.target === backdrop) closeDialog()
+  })
+  stayBtn.addEventListener('click', closeDialog)
+  proceedBtn.addEventListener('click', () => {
+    closeDialog()
+    onConfirm?.()
+  })
+
+  document.addEventListener('keydown', onKeyDown)
+  actions.append(stayBtn, proceedBtn)
+  card.append(badge, title, body, actions)
+  backdrop.appendChild(card)
+  document.body.appendChild(backdrop)
+  stayBtn.focus?.()
+  return backdrop
+}
+
 export function isCanvasPreviewableFile(file) {
   if (!file) return false
   const mime = String(file.mimeType || '').toLowerCase()

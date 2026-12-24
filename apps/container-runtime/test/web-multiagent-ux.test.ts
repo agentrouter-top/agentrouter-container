@@ -685,6 +685,15 @@ describe('M4 Multi-Agent Frontend Workroom & Canvas UX', () => {
     expect(multilineCleaned).not.toContain('v0.1/')
     expect(multilineCleaned).toContain('v1.0')
     expect(multilineCleaned).toContain('\n\n- 已核对 招标要求 中的评分项\n  - 处理批注 与 补充清单\n  - 参考 智慧园区运维技术标_范本 更新至 v1.0\n\n后续如有疑问请随时告知。')
+
+    // Final Micro-Polish: strips contradictory free-trial phrases when container is PAYG
+    const paygDef = { pricingPolicy: { billingMode: 'payg' } }
+    expect(sanitizeCustomerText('已完成协同（当前内测期免费 ¥0）', { definition: paygDef })).toBe(
+      '已完成协同',
+    )
+    expect(sanitizeCustomerText('内测体验期免费 ¥0 · 已交付', { definition: paygDef })).toBe(
+      '· 已交付',
+    )
   })
 
   it('prioritizes terminal/delivered/awaiting stage labels ahead of stale currentStageId in deriveStageDisplayLabel()', () => {

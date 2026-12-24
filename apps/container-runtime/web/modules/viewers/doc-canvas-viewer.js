@@ -10,6 +10,7 @@ import {
   DEFAULT_ANNOTATION_PRESETS,
   getFileExtension,
   isSharedSpaceScope,
+  showPreExportGuardDialog,
 } from '../workspace-canvas.js'
 import { imagePreviewViewer } from './image-preview.js'
 import { textDataPreviewViewer } from './text-data-preview.js'
@@ -2375,11 +2376,21 @@ const tiptapMarkdownViewer = {
       statusCardCtrl.hide()
       const liveMd = isSharedReadOnly ? rawText : serializeEditorHtmlToGfm(editor.getHTML(), bundle)
       const livePlaceholders = (liveMd.match(PLACEHOLDER_REGEX) || []).filter(isRealPlaceholderToken).length
-      if (livePlaceholders > 0 && typeof window !== 'undefined' && typeof window.confirm === 'function') {
-        const ok = window.confirm(
-          `当前文稿仍有 ${livePlaceholders} 处待完善项尚未补充，确认仍要导出 Word 吗？`,
-        )
-        if (!ok) e.preventDefault()
+      if (livePlaceholders > 0) {
+        e.preventDefault()
+        showPreExportGuardDialog({
+          placeholderCount: livePlaceholders,
+          filename: ctx.file.filename,
+          onConfirm: () => {
+            const a = document.createElement('a')
+            a.href = ctx.getDocxExportUrl(ctx.file.id)
+            a.download = ''
+            a.style.display = 'none'
+            document.body.appendChild(a)
+            a.click()
+            a.remove()
+          },
+        })
       }
     })
     actionsEl.appendChild(exportWordLink)

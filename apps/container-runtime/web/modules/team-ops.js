@@ -4,7 +4,7 @@
 //   - L2 Bounded Expandable Teamwork Trace (`#live-ops-feed`)
 // 100% domain-agnostic: reads specialist definitions exclusively from `definition?.agentProfile?.specialists`.
 
-import { formatTime, state } from './state.js'
+import { formatTime, isPaygContainer, state } from './state.js'
 
 export const COORDINATOR_STAGES = [
   { id: 'received', label: '正在接收需求' },
@@ -173,6 +173,13 @@ export function sanitizeCustomerText(raw, options = {}) {
   // Strip raw .md / .markdown extensions in prose titles/filenames when requested
   if (stripMdExt) {
     text = text.replace(/([\u4e00-\u9fffA-Za-z0-9_-]+)\.(?:md|markdown)(?![\w.])/gi, '$1')
+  }
+
+  // Strip contradictory free-trial phrases when container is PAYG
+  const effectiveDef = options.definition || state.definition
+  if (effectiveDef && isPaygContainer(effectiveDef)) {
+    text = text.replace(/[（(][ \t]*(?:当前)?内测(?:体验)?期免费(?:[ \t]*¥0)?[ \t]*[)）]/g, '')
+    text = text.replace(/(?:当前)?内测(?:体验)?期免费(?:[ \t]*¥0)?/g, '')
   }
 
   // Clean up empty parentheses and normalize horizontal whitespace ONLY (never collapse newlines!)

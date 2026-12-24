@@ -3688,6 +3688,90 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
     })
     expect(workerPrompt).toContain('CLEAN CUSTOMER-FACING OUTPUT')
     expect(workerPrompt).toContain('file:///...')
+
+    // PAYG / metered compute billing MUST forbid false free-trial claims in both Frontdesk & Worker prompts
+    const paygContainer = {
+      ...BID_DELIVERY_RECIPE_V1,
+      pricingPolicy: {
+        ...BID_DELIVERY_RECIPE_V1.pricingPolicy!,
+        billingMode: 'payg' as const,
+      },
+    }
+    const paygProject = {
+      id: 'prj_payg_guard',
+      containerId: paygContainer.id,
+      subject: 'sub_1',
+      title: 'PAYG Billing Guard',
+      status: 'open' as const,
+      workflowMode: 'direct' as const,
+      paymentStatus: 'waived' as const,
+      uploadUnlocked: true,
+      studioStatus: null,
+      usageSummary: null,
+      currentStageId: 'intake',
+      intakeData: {},
+      mountedVaultProfileId: null,
+      claimedBy: null,
+      leaseExpiresAt: null,
+      activeHoldId: null,
+      lastEventSeq: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+    const paygSync = {
+      projectId: 'prj_payg_guard',
+      sandboxDir: '/tmp/prj_payg_guard',
+      projectMetadataPath: '/tmp/prj_payg_guard/project.json',
+      vaultProfilePath: null,
+      vaultItemsPath: null,
+      downloaded: [],
+      skipped: [],
+      vaultItemsCount: 0,
+      lastEventSeq: 1,
+    }
+    const paygFrontdesk = buildFrontdeskPrompt({
+      container: paygContainer,
+      project: paygProject,
+      sandboxDir: '/tmp/prj_payg_guard',
+      syncResult: paygSync,
+      reason: 'customer_events',
+      newCustomerEvents: [],
+      conversationId: null,
+      priorHandledSeq: 0,
+      studioStatus: {
+        state: 'idle',
+        currentTaskType: null,
+        currentTaskSummary: null,
+        startedAt: null,
+        lastCompletedSummary: null,
+        lastCompletedAt: null,
+        lastStatus: null,
+        lastError: null,
+        workerTurnCount: 0,
+        queuedDispatch: false,
+        updatedAt: new Date().toISOString(),
+      },
+      workerRunningNow: false,
+      customInstructions: null,
+    })
+    const paygWorker = buildWorkerPrompt({
+      container: paygContainer,
+      project: paygProject,
+      sandboxDir: '/tmp/prj_payg_guard',
+      syncResult: paygSync,
+      dispatch: {
+        taskType: 'revise',
+        summary: 'Update section 3',
+        requestedAt: new Date().toISOString(),
+      },
+      studioNotes: '',
+      conversationId: null,
+      customInstructions: null,
+    })
+    expect(paygFrontdesk).toContain('NO FALSE FREE-TRIAL CLAIMS')
+    expect(paygFrontdesk).toContain('按实际算力计费')
+    expect(paygWorker).toContain('NO FALSE FREE-TRIAL CLAIMS')
+    expect(paygWorker).toContain('按实际算力计费')
   })
 
   it('sanitizes customer-facing coordinator, team_activity, canvas_activity, and studioStatus summaries with zero internal token leaks', async () => {
@@ -3706,6 +3790,10 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
     expect(
       sanitizeWatchCustomerSummary('已更新 协作草稿.md 与 标书.md'),
     ).toBe('已更新 协作草稿 与 标书')
+
+    expect(
+      sanitizeWatchCustomerSummary('已完成协同处理（当前内测期免费 ¥0），内测体验期免费'),
+    ).toBe('已完成协同处理')
 
     expect(
       sanitizeWatchCustomerSummary(
