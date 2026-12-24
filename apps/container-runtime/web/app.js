@@ -58,6 +58,8 @@ import {
 } from './modules/voice-bubble.js'
 import { createVoiceRecorder } from './modules/voice-recorder.js'
 import {
+  attachGlobalSpaceDropController,
+  countVisibleProjectFiles,
   createWorkspaceCanvasController,
   isCanvasPreviewableFile,
   registerCanvasViewer,
@@ -69,12 +71,15 @@ const el = (id) => document.getElementById(id)
 let voiceRecorder = null
 let storefront = null
 let workspaceCanvas = null
+let globalDropController = null
 let sendingMessage = false
 let timelineFocusTimer = null
 let fallbackPollTimer = null
 let fallbackPollInFlight = false
 let lastToastMessage = ''
 let lastToastAt = 0
+let spaceNoticeTimer = null
+let topbarSpacePulseTimer = null
 let seenTimelineProjectId = null
 const seenTimelineEventKeys = new Set()
 const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
@@ -188,17 +193,97 @@ function showBanner(message, tone = 'info') {
   else if (tone === 'error') banner.classList.add('error')
 }
 
+function syncSpaceDrawerTriggers(isOpen) {
+  const topBtn = el('btn-studio-drawer')
+  if (topBtn) {
+    topBtn.classList.toggle('is-active', Boolean(isOpen))
+    topBtn.setAttribute('aria-expanded', String(Boolean(isOpen)))
+  }
+  workspaceCanvas?.setSpaceDrawerOpen?.(Boolean(isOpen))
+}
+
+function updateSpaceTriggerBadges() {
+  const count = state.viewMode === 'workroom' ? countVisibleProjectFiles(state.activeFiles) : 0
+  const countEl = el('topbar-space-count')
+  if (countEl) {
+    if (count > 0) {
+      countEl.textContent = String(count)
+      countEl.classList.remove('hidden')
+    } else {
+      countEl.textContent = ''
+      countEl.classList.add('hidden')
+    }
+  }
+  workspaceCanvas?.syncSpaceCount?.()
+}
+
+function pulseSpaceTriggerBadges() {
+  updateSpaceTriggerBadges()
+  const topBtn = el('btn-studio-drawer')
+  if (topBtn) {
+    topBtn.classList.remove('is-just-dropped')
+    void topBtn.offsetWidth
+    topBtn.classList.add('is-just-dropped')
+    if (topbarSpacePulseTimer) clearTimeout(topbarSpacePulseTimer)
+    topbarSpacePulseTimer = setTimeout(() => {
+      topBtn.classList.remove('is-just-dropped')
+      topbarSpacePulseTimer = null
+    }, 1700)
+  }
+  workspaceCanvas?.pulseSpaceBadge?.()
+}
+
+function showSpaceUploadNotice(message, { tone = 'ok', autoHideMs = 3400 } = {}) {
+  const notice = el('space-upload-notice')
+  if (!notice) return
+  if (spaceNoticeTimer) {
+    clearTimeout(spaceNoticeTimer)
+    spaceNoticeTimer = null
+  }
+  if (!message) {
+    notice.classList.add('hidden')
+    notice.classList.remove('is-uploading', 'is-warn', 'is-ok')
+    notice.textContent = ''
+    return
+  }
+  notice.replaceChildren()
+  const dot = document.createElement('span')
+  dot.className = 'space-upload-notice-dot'
+  dot.setAttribute('aria-hidden', 'true')
+  const text = document.createElement('span')
+  text.className = 'space-upload-notice-text'
+  text.textContent = message
+  notice.append(dot, text)
+  notice.classList.remove('hidden', 'is-uploading', 'is-warn', 'is-ok')
+  notice.classList.add(
+    tone === 'warn' ? 'is-warn' : tone === 'uploading' ? 'is-uploading' : 'is-ok',
+  )
+  if (autoHideMs > 0) {
+    spaceNoticeTimer = setTimeout(() => {
+      notice.classList.add('hidden')
+      spaceNoticeTimer = null
+    }, autoHideMs)
+  }
+}
+
+function isStudioDrawerOpen() {
+  const drawer = el('drawer-studio')
+  return Boolean(drawer && !drawer.classList.contains('hidden'))
+}
+
 function closeAllDrawers() {
   el('drawer-projects')?.classList.add('hidden')
   el('drawer-studio')?.classList.add('hidden')
   el('drawer-account')?.classList.add('hidden')
   el('drawer-backdrop')?.classList.add('hidden')
+  syncSpaceDrawerTriggers(false)
 }
 
 function openDrawer(drawerId) {
   closeAllDrawers()
   el(drawerId)?.classList.remove('hidden')
   el('drawer-backdrop')?.classList.remove('hidden')
+  syncSpaceDrawerTriggers(drawerId === 'drawer-studio')
 }
 
 function renderStorefrontNavCta() {
@@ -298,6 +383,7 @@ function setViewMode(mode) {
   if (!isWorkroom) {
     stopActiveVoicePlayback()
     stopFallbackPolling()
+    globalDropController?.hide?.()
     workspaceCanvas?.close()
     clearComposerQuote()
     state.closeSse?.()
@@ -318,6 +404,7 @@ function setViewMode(mode) {
   renderQuotaSurfaces()
   updateComposerLockAndDisabled()
   updateOpenCanvasButton()
+  updateSpaceTriggerBadges()
 }
 
 function enterWorkroomLayer() {
@@ -327,6 +414,7 @@ function enterWorkroomLayer() {
 
 function returnToStorefrontLayer() {
   closeAllDrawers()
+  globalDropController?.hide?.()
   workspaceCanvas?.close()
   stopActiveVoicePlayback()
   state.layer = 'storefront'
@@ -1368,6 +1456,7 @@ function renderWorkroomChrome() {
     annotationPresets: state.definition?.annotationPresets,
   })
   updateOpenCanvasButton()
+  updateSpaceTriggerBadges()
 
   renderStudioStrip(el('studio-status-strip'), {
     project: proj,
@@ -1461,6 +1550,7 @@ function renderCurrentStudioDrawer() {
     tabsEl: el('studio-drawer-tabs'),
     quotaSectionEl: el('studio-quota-section'),
     activeTab: state.studioDrawerTab,
+    activeFileId: state.activeCanvasFileId,
     project: state.activeProject,
     definition: state.definition,
     files: state.activeFiles,
@@ -1483,18 +1573,33 @@ function renderCurrentStudioDrawer() {
   })
 }
 
+function formatUploadBatchLabel(names = []) {
+  const clean = names.filter(Boolean)
+  if (clean.length === 0) return ''
+  if (clean.length === 1) return clean[0]
+  return `${clean[0]} 等 ${clean.length} 个文件`
+}
+
 async function handleUploadProjectFiles(pickedFiles) {
   const list = Array.from(pickedFiles || []).filter(Boolean)
   if (list.length === 0) return
 
   if (state.activeProject && isUploadLocked(state.activeProject)) {
-    showBanner('当前咨询尚未开启文件上传，请先在对话中确认方案后再传文件。', 'info')
+    showSpaceUploadNotice('当前处于咨询阶段，确认方案后即可上传文件', { tone: 'warn', autoHideMs: 3600 })
+    return
+  }
+
+  if (state.activeProject && isProjectClosed(state.activeProject)) {
+    showSpaceUploadNotice('当前项目已归档或清理，无法继续上传文件', { tone: 'warn', autoHideMs: 3600 })
     return
   }
 
   let targetProjectId = state.activeProjectId
   let createdQuietly = false
   const batchIds = new Set()
+  const batchLabel = formatUploadBatchLabel(list.map((f) => f.name))
+  showSpaceUploadNotice(`正在放入「项目空间」：${batchLabel}…`, { tone: 'uploading', autoHideMs: 0 })
+
   try {
     if (!targetProjectId) {
       const seedName = list[0]?.name?.replace(/\.[^.]+$/, '') || '新项目资料'
@@ -1521,7 +1626,6 @@ async function handleUploadProjectFiles(pickedFiles) {
         (u) => u && !batchIds.has(u.localId),
       )
       state.uploadingFiles = [...others, ...Array.from(activeUploads.values())]
-      workspaceCanvas?.setUploadingFiles?.(state.uploadingFiles)
       renderCurrentStudioDrawer()
     }
 
@@ -1541,29 +1645,28 @@ async function handleUploadProjectFiles(pickedFiles) {
       },
     })
 
-    if (result.errors.length > 0 && result.uploaded.length === 0) {
-      const firstErr = result.errors[0]?.error
-      showToast(firstErr?.message || '文件上传失败，请重试', 'warn')
-    } else if (result.errors.length > 0) {
-      showToast(`已同步 ${result.uploaded.length} 个文件，${result.errors.length} 个失败`, 'warn')
-    }
-
     await refreshActiveProjectMeta({ syncEvents: createdQuietly })
 
     // Immediately drop completed items from this batch once persisted in activeFiles
     state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
       (u) => u && (!batchIds.has(u.localId) || u.status !== 'done'),
     )
-    workspaceCanvas?.setUploadingFiles?.(state.uploadingFiles)
     renderCurrentStudioDrawer()
+    updateSpaceTriggerBadges()
 
-    if (result.uploaded.length > 0 && window.innerWidth >= 1024 && !workspaceCanvas?.isOpen()) {
-      const firstPreviewable = result.uploaded.find(isCanvasPreviewableFile)
-      if (firstPreviewable) {
-        void openFileInWorkspaceCanvas(firstPreviewable)
-      } else {
-        void workspaceCanvas?.openSpaceExplorer?.()
-      }
+    if (result.errors.length > 0 && result.uploaded.length === 0) {
+      const firstErr = result.errors[0]?.error
+      showSpaceUploadNotice(firstErr?.message || '文件上传失败，请重试', { tone: 'warn', autoHideMs: 4000 })
+    } else if (result.errors.length > 0) {
+      pulseSpaceTriggerBadges()
+      showSpaceUploadNotice(
+        `已放入「项目空间」${result.uploaded.length} 个文件，${result.errors.length} 个失败`,
+        { tone: 'warn', autoHideMs: 4200 },
+      )
+    } else if (result.uploaded.length > 0) {
+      pulseSpaceTriggerBadges()
+      const uploadedLabel = formatUploadBatchLabel(result.uploaded.map((f) => f.filename))
+      showSpaceUploadNotice(`已放入「项目空间」：${uploadedLabel}`, { tone: 'ok', autoHideMs: 3400 })
     }
 
     if ((state.uploadingFiles || []).some((u) => batchIds.has(u.localId))) {
@@ -1571,7 +1674,6 @@ async function handleUploadProjectFiles(pickedFiles) {
         state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
           (u) => u && !batchIds.has(u.localId),
         )
-        workspaceCanvas?.setUploadingFiles?.(state.uploadingFiles)
         renderCurrentStudioDrawer()
       }, 1600)
     }
@@ -1579,9 +1681,8 @@ async function handleUploadProjectFiles(pickedFiles) {
     state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
       (u) => u && !batchIds.has(u.localId),
     )
-    workspaceCanvas?.setUploadingFiles?.(state.uploadingFiles)
     renderCurrentStudioDrawer()
-    showToast(err?.message || '放入「项目空间」失败，请重试', 'warn')
+    showSpaceUploadNotice(err?.message || '放入「项目空间」失败，请重试', { tone: 'warn', autoHideMs: 4000 })
   }
 }
 
@@ -1591,6 +1692,7 @@ function openStudioProgressDrawer(tab = null) {
   } else if (!state.activeProject) {
     state.studioDrawerTab = 'shared'
   }
+  showSpaceUploadNotice('')
   renderQuotaSurfaces()
   renderCurrentStudioDrawer()
   openDrawer('drawer-studio')
@@ -1599,33 +1701,44 @@ function openStudioProgressDrawer(tab = null) {
   }
 }
 
+function toggleStudioProgressDrawer(tab = 'project') {
+  if (isStudioDrawerOpen() && (!tab || state.studioDrawerTab === tab)) {
+    closeAllDrawers()
+    return
+  }
+  openStudioProgressDrawer(tab)
+}
+
 async function handlePromoteProjectFile(file) {
   if (!state.activeProjectId || !file?.id) return
   try {
     const res = await api.promoteProjectFileToShared(state.activeProjectId, file.id)
     await refreshSharedSpaces()
-    showToast(
+    showSpaceUploadNotice(
       res.deduplicated
-        ? '共享空间中已有相同文件，无需重复存入'
-        : '已存入共享空间，后续新项目均可直接复用',
+        ? `共享空间中已有「${file.filename}」`
+        : `已存入「共享空间」：${file.filename}`,
+      { tone: 'ok', autoHideMs: 3200 },
     )
   } catch (err) {
-    showToast(err.message || '存入共享空间失败', 'warn')
+    showSpaceUploadNotice(err.message || '存入共享空间失败', { tone: 'warn', autoHideMs: 3800 })
   }
 }
 
 async function handleUploadSharedFiles(pickedFiles) {
-  if (!Array.isArray(pickedFiles) || pickedFiles.length === 0) return
+  const list = Array.from(pickedFiles || []).filter(Boolean)
+  if (list.length === 0) return
+  const batchLabel = formatUploadBatchLabel(list.map((f) => f.name))
+  showSpaceUploadNotice(`正在放入「共享空间」：${batchLabel}…`, { tone: 'uploading', autoHideMs: 0 })
   try {
     await ensureGuestAuthenticated()
-    for (let i = 0; i < pickedFiles.length; i += 1) {
-      const f = pickedFiles[i]
-      await api.uploadSharedFile(f)
+    for (let i = 0; i < list.length; i += 1) {
+      await api.uploadSharedFile(list[i])
     }
     await refreshSharedSpaces()
-    showToast(`已放入「共享空间」（${pickedFiles.length} 个文件）`)
+    showSpaceUploadNotice(`已放入「共享空间」：${batchLabel}`, { tone: 'ok', autoHideMs: 3400 })
   } catch (err) {
-    showToast(err.message || '上传共享空间失败', 'warn')
+    showSpaceUploadNotice(err.message || '上传共享空间失败', { tone: 'warn', autoHideMs: 4000 })
   }
 }
 
@@ -3070,7 +3183,7 @@ function bindListeners() {
   })
   el('btn-close-projects')?.addEventListener('click', closeAllDrawers)
 
-  el('btn-studio-drawer')?.addEventListener('click', () => openStudioProgressDrawer('project'))
+  el('btn-studio-drawer')?.addEventListener('click', () => toggleStudioProgressDrawer('project'))
   el('btn-close-studio')?.addEventListener('click', closeAllDrawers)
 
   el('btn-open-canvas')?.addEventListener('click', () => {
@@ -3080,7 +3193,7 @@ function bindListeners() {
     } else {
       const target = workspaceCanvas.getDefaultOpenFile()
       if (target) openFileInWorkspaceCanvas(target)
-      else void workspaceCanvas.openSpaceExplorer?.()
+      else openStudioProgressDrawer('project')
     }
   })
 
@@ -3090,6 +3203,25 @@ function bindListeners() {
   })
   el('btn-close-account')?.addEventListener('click', closeAllDrawers)
   el('drawer-backdrop')?.addEventListener('click', closeAllDrawers)
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return
+    if (document.getElementById('export-guard-dialog')) return
+    const creditsModal = el('credits-modal')
+    if (creditsModal && !creditsModal.classList.contains('hidden')) {
+      creditsModal.classList.add('hidden')
+      e.preventDefault()
+      return
+    }
+    const anyDrawerOpen =
+      !el('drawer-studio')?.classList.contains('hidden') ||
+      !el('drawer-projects')?.classList.contains('hidden') ||
+      !el('drawer-account')?.classList.contains('hidden')
+    if (anyDrawerOpen) {
+      e.preventDefault()
+      closeAllDrawers()
+    }
+  })
 
   el('btn-quick-upload')?.addEventListener('click', openQuickUploadView)
   el('btn-welcome-quick-upload')?.addEventListener('click', openQuickUploadView)
@@ -3305,73 +3437,6 @@ async function enterWorkroomSmart() {
   }
 }
 
-function attachContainerDropZone(targetEl, defaultScope = 'project') {
-  if (!targetEl) return
-  const overlay = document.createElement('div')
-  overlay.className = 'space-drop-overlay hidden'
-  const overlayLabel = document.createElement('div')
-  overlayLabel.className = 'space-drop-overlay-pill'
-  overlayLabel.textContent =
-    defaultScope === 'shared_customer' ? '松开即可放入「共享空间」' : '松开即可放入「项目空间」'
-  overlay.appendChild(overlayLabel)
-  targetEl.appendChild(overlay)
-
-  let dragDepth = 0
-  const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files')
-  const resolveScope = (e) => {
-    const scopeEl = e.target?.closest?.('[data-drop-scope]')
-    if (scopeEl?.dataset?.dropScope === 'shared_customer') return 'shared_customer'
-    if (scopeEl?.dataset?.dropScope === 'project') return 'project'
-    if (targetEl.id === 'drawer-studio' && state.studioDrawerTab === 'shared') {
-      return 'shared_customer'
-    }
-    return defaultScope
-  }
-
-  targetEl.addEventListener('dragenter', (e) => {
-    if (!hasFiles(e)) return
-    e.preventDefault()
-    dragDepth += 1
-    const scope = resolveScope(e)
-    overlayLabel.textContent =
-      scope === 'shared_customer' ? '松开即可放入「共享空间」' : '松开即可放入「项目空间」'
-    overlay.classList.remove('hidden')
-    targetEl.classList.add('is-drag-over')
-  })
-
-  targetEl.addEventListener('dragover', (e) => {
-    if (!hasFiles(e)) return
-    e.preventDefault()
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
-  })
-
-  targetEl.addEventListener('dragleave', (e) => {
-    if (!hasFiles(e)) return
-    dragDepth = Math.max(0, dragDepth - 1)
-    if (dragDepth === 0) {
-      overlay.classList.add('hidden')
-      targetEl.classList.remove('is-drag-over')
-    }
-  })
-
-  targetEl.addEventListener('drop', (e) => {
-    if (!hasFiles(e)) return
-    e.preventDefault()
-    e.stopPropagation()
-    dragDepth = 0
-    overlay.classList.add('hidden')
-    targetEl.classList.remove('is-drag-over')
-    const dropped = Array.from(e.dataTransfer?.files || [])
-    if (dropped.length === 0) return
-    const scope = resolveScope(e)
-    if (scope === 'shared_customer') {
-      void handleUploadSharedFiles(dropped)
-    } else {
-      void handleUploadProjectFiles(dropped)
-    }
-  })
-}
-
 async function init() {
   registerDocumentViewers(registerCanvasViewer)
   workspaceCanvas = createWorkspaceCanvasController({
@@ -3384,10 +3449,12 @@ async function init() {
       state.canvasOpen = open
       state.activeCanvasFileId = file?.id || null
       updateOpenCanvasButton()
+      if (isStudioDrawerOpen()) {
+        renderCurrentStudioDrawer()
+      }
     },
     onShowToast: showToast,
-    onUploadProjectFiles: handleUploadProjectFiles,
-    onUploadSharedFiles: handleUploadSharedFiles,
+    onOpenSpaceDrawer: (tab) => toggleStudioProgressDrawer(tab || 'project'),
     onAnnotationCreated: (res) => {
       if (res?.annotation) {
         upsertProjectAnnotation(res.annotation)
@@ -3409,6 +3476,7 @@ async function init() {
       if (res?.file) {
         state.activeFiles = state.activeFiles.filter((f) => f.id !== res.file.id)
         state.activeFiles.push(res.file)
+        updateSpaceTriggerBadges()
         renderCurrentStudioDrawer()
       }
     },
@@ -3418,9 +3486,32 @@ async function init() {
   })
 
   bindListeners()
-  attachContainerDropZone(el('view-workroom'), 'project')
-  attachContainerDropZone(el('view-welcome'), 'project')
-  attachContainerDropZone(el('drawer-studio'), 'project')
+  globalDropController = attachGlobalSpaceDropController({
+    target: window,
+    overlayEl: el('global-space-drop-overlay'),
+    titleEl: el('global-drop-title'),
+    subEl: el('global-drop-sub'),
+    isEnabled: () => {
+      if (state.layer !== 'workroom') return false
+      if (state.viewMode !== 'workroom' && state.viewMode !== 'welcome') return false
+      const creditsModal = el('credits-modal')
+      if (creditsModal && !creditsModal.classList.contains('hidden')) return false
+      if (document.getElementById('export-guard-dialog')) return false
+      return true
+    },
+    resolveDropScope: (e) => {
+      if (
+        isStudioDrawerOpen() &&
+        state.studioDrawerTab === 'shared' &&
+        (e.target?.closest?.('#drawer-studio') || e.target?.closest?.('[data-drop-scope="shared_customer"]'))
+      ) {
+        return 'shared_customer'
+      }
+      return 'project'
+    },
+    onDropProjectFiles: handleUploadProjectFiles,
+    onDropSharedFiles: handleUploadSharedFiles,
+  })
 
   storefront = createStorefrontController({
     onStartProject: () => {
