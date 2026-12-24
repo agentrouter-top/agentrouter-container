@@ -61,7 +61,7 @@ export function crc32(bytes) {
 
 // ---- Isomorphic deflate-raw / inflate-raw ---------------------------------------------------------------
 
-async function collectReadableStreamBytes(readable) {
+async function collectReadableStreamBytes(readable, maxBytes = Infinity) {
   const reader = readable.getReader()
   const chunks = []
   let total = 0
@@ -69,8 +69,17 @@ async function collectReadableStreamBytes(readable) {
     const { done, value } = await reader.read()
     if (done) break
     if (value && value.byteLength > 0) {
-      chunks.push(value)
       total += value.byteLength
+      if (total > maxBytes) {
+        // Abort the (de)compression stream as soon as the cap is exceeded (zip-bomb defence).
+        try {
+          await reader.cancel()
+        } catch {
+          // ignore
+        }
+        throw new ZipLimitError('ZIP entry inflates beyond the allowed size limit')
+      }
+      chunks.push(value)
     }
   }
   const out = new Uint8Array(total)
@@ -82,12 +91,19 @@ async function collectReadableStreamBytes(readable) {
   return out
 }
 
-async function runWebTransformStream(stream, data) {
+async function runWebTransformStream(stream, data, maxBytes = Infinity) {
   const writer = stream.writable.getWriter()
-  const readPromise = collectReadableStreamBytes(stream.readable)
-  await writer.write(data)
-  await writer.close()
-  return await readPromise
+  const readPromise = collectReadableStreamBytes(stream.readable, maxBytes)
+  // Swallow writer-side rejections caused by the reader aborting; the read promise carries the real error.
+  const writePromise = (async () => {
+    await writer.write(data)
+    await writer.close()
+  })().catch(() => {})
+  try {
+    return await readPromise
+  } finally {
+    await writePromise
+  }
 }
 
 async function deflateRaw(bytes) {
@@ -106,19 +122,54 @@ async function deflateRaw(bytes) {
   return null
 }
 
-async function inflateRaw(bytes) {
+async function inflateRaw(bytes, maxOutputLength = Infinity) {
   if (isNodeRuntime()) {
     const zlib = await getNodeZlib()
-    return new Uint8Array(zlib.inflateRawSync(bytes))
+    try {
+      const opts = Number.isFinite(maxOutputLength) ? { maxOutputLength: Math.max(1, maxOutputLength) } : {}
+      return new Uint8Array(zlib.inflateRawSync(bytes, opts))
+    } catch (err) {
+      if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
+        throw new ZipLimitError('ZIP entry inflates beyond the allowed size limit')
+      }
+      throw err
+    }
   }
   if (typeof DecompressionStream === 'function') {
     const stream = new DecompressionStream('deflate-raw')
-    return await runWebTransformStream(stream, bytes)
+    return await runWebTransformStream(stream, bytes, maxOutputLength)
   }
   throw new Error('DecompressionStream("deflate-raw") is unavailable in this environment')
 }
 
 // ---- PKZIP Reader & Writer ------------------------------------------------------------------------------
+
+/** Hard caps protecting viewers from decompression bombs (declared AND actual sizes are enforced). */
+export const ZIP_MAX_ENTRY_BYTES = 64 * 1024 * 1024
+export const ZIP_MAX_TOTAL_BYTES = 192 * 1024 * 1024
+export const ZIP_MAX_ENTRIES = 4096
+
+export class ZipLimitError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'ZipLimitError'
+    this.code = 'zip_limit_exceeded'
+  }
+}
+
+export class LegacyXlsFormatError extends Error {
+  constructor() {
+    super('请先将 .xls 另存为 .xlsx 后上传')
+    this.name = 'LegacyXlsFormatError'
+    this.code = 'legacy_xls_format'
+  }
+}
+
+/** Detect the OLE2 compound-document header used by legacy binary `.xls` workbooks. */
+export function isLegacyXlsBuffer(input) {
+  const b = toUint8Array(input)
+  return b.length >= 4 && b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0
+}
 
 function readUint16LE(view, offset) {
   return view.getUint16(offset, true)
@@ -157,8 +208,11 @@ function findEocdOffset(bytes, view) {
 /**
  * Unpack a PKZIP archive asynchronously into a Map<entryPath, Uint8Array>.
  */
-export async function unzipEntries(input) {
+export async function unzipEntries(input, limits = {}) {
+  const maxEntryBytes = Number.isFinite(limits?.maxEntryBytes) ? limits.maxEntryBytes : ZIP_MAX_ENTRY_BYTES
+  const maxTotalBytes = Number.isFinite(limits?.maxTotalBytes) ? limits.maxTotalBytes : ZIP_MAX_TOTAL_BYTES
   const bytes = toUint8Array(input)
+  if (isLegacyXlsBuffer(bytes)) throw new LegacyXlsFormatError()
   if (bytes.length < 22) {
     throw new Error('Invalid ZIP buffer: too short')
   }
@@ -175,8 +229,13 @@ export async function unzipEntries(input) {
     throw new Error('Invalid ZIP buffer: Central Directory out of bounds')
   }
 
+  if (totalEntries > ZIP_MAX_ENTRIES) {
+    throw new ZipLimitError(`ZIP contains too many entries (${totalEntries})`)
+  }
+
   const entries = new Map()
   let cursor = cdOffset
+  let totalUncompressed = 0
   for (let idx = 0; idx < totalEntries; idx++) {
     if (cursor + 46 > bytes.length || readUint32LE(view, cursor) !== 0x02014b50) {
       throw new Error(`Invalid ZIP Central Directory header at offset ${cursor}`)
@@ -210,12 +269,22 @@ export async function unzipEntries(input) {
       throw new Error(`Invalid ZIP entry data bounds for "${fileName}"`)
     }
 
+    if (uncompressedSize > maxEntryBytes) {
+      throw new ZipLimitError(`ZIP entry "${fileName}" declares ${uncompressedSize} bytes (limit ${maxEntryBytes})`)
+    }
+    totalUncompressed += uncompressedSize
+    if (totalUncompressed > maxTotalBytes) {
+      throw new ZipLimitError(`ZIP declares more than ${maxTotalBytes} uncompressed bytes in total`)
+    }
+
     const compressedSlice = bytes.subarray(dataStart, dataEnd)
     let uncompressed
     if (method === 0) {
       uncompressed = compressedSlice.slice()
     } else if (method === 8) {
-      uncompressed = await inflateRaw(compressedSlice)
+      // Never trust the declared size: cap the real inflate output at the declared size (+1 byte so a
+      // lying header is reported as a size mismatch rather than silently truncated).
+      uncompressed = await inflateRaw(compressedSlice, uncompressedSize + 1)
     } else {
       throw new Error(`Unsupported ZIP compression method ${method} for "${fileName}"`)
     }
@@ -568,7 +637,9 @@ function parseWorksheetXml(sheetXml, sharedStrings, xfDateFlags) {
   const rowsByIndex = new Map()
   let maxRowSeen = -1
 
-  const rowRegex = /<(?:[A-Za-z0-9_]+:)?row\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?row>/g
+  // Handles both `<row ...>...</row>` and self-closing `<row r="2" ht="20"/>` (Excel emits the latter
+  // for formatted-but-empty rows); a greedy `[^>]*` would swallow the `/` and absorb the next row.
+  const rowRegex = /<(?:[A-Za-z0-9_]+:)?row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?row>)/g
   let rowMatch
   let sequentialRow = 0
   while ((rowMatch = rowRegex.exec(sheetXml)) !== null) {
@@ -579,7 +650,7 @@ function parseWorksheetXml(sheetXml, sharedStrings, xfDateFlags) {
     if (rowIdx > maxRowSeen) maxRowSeen = rowIdx
 
     const rowValues = rowsByIndex.get(rowIdx) ?? []
-    const rowBody = rowMatch[2]
+    const rowBody = rowMatch[2] ?? ''
     const cellRegex = /<(?:[A-Za-z0-9_]+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?c>)/g
     let cellMatch
     let sequentialCol = 0
@@ -667,6 +738,7 @@ function findZipEntryText(entryMap, targetPath) {
  * Parse an `.xlsx` workbook buffer asynchronously into `{ sheets: [{ name, rows }] }`.
  */
 export async function parseXlsxBuffer(input) {
+  if (isLegacyXlsBuffer(input)) throw new LegacyXlsFormatError()
   const entryMap = await unzipEntries(input)
   const workbookXml = findZipEntryText(entryMap, 'xl/workbook.xml')
   if (!workbookXml) {

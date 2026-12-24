@@ -379,7 +379,9 @@ export function deriveTeamState({
     const p = evt.payload
     if (!p) continue
 
-    if (evt.actor?.role === 'customer' && p.kind !== 'annotation' && p.kind !== 'annotation_batch') {
+    // Free row/doc stagings (`annotation`) are not conversation turns, but a submitted
+    // `annotation_batch` is a billable customer turn and must keep the receipt card alive.
+    if (evt.actor?.role === 'customer' && p.kind !== 'annotation') {
       latestCustomerTurnSeq = evt.seq
       latestCustomerTurnAt = evt.createdAt
     }

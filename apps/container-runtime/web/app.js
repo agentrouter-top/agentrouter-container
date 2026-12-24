@@ -145,8 +145,16 @@ function clearStagedFilesForProject(projectId) {
   }
 }
 
-async function dismissStagedContextForProject(projectId) {
+/**
+ * Hide the staged-context chip row for this project.
+ *
+ * The composer `×` is LOCAL-ONLY ("收起待处理提示（不删除文件或标记）"): it must never touch the user's
+ * annotations on the server. Only the explicit sheet-canvas 「清空」 passes `{ persist: true }`, which also
+ * marks those row-flags `dismissed` server-side.
+ */
+async function dismissStagedContextForProject(projectId, opts = {}) {
   if (!projectId) return
+  const persist = opts.persist === true
   clearStagedFilesForProject(projectId)
   const activeAnns = getActiveStagedAnnotations(projectId)
   if (activeAnns.length > 0) {
@@ -156,13 +164,15 @@ async function dismissStagedContextForProject(projectId) {
     state.dismissedStagedAnnotationIdsByProject[projectId] = Array.from(
       new Set([...prev, ...activeAnns.map((a) => a.id)]),
     )
-    for (const ann of activeAnns) {
-      ann.status = 'dismissed'
+    if (persist) {
+      for (const ann of activeAnns) {
+        ann.status = 'dismissed'
+      }
+      workspaceCanvas?.setAnnotations(state.annotations)
+      await Promise.allSettled(
+        activeAnns.map((ann) => api.updateAnnotation(projectId, ann.id, { status: 'dismissed' })),
+      )
     }
-    workspaceCanvas?.setAnnotations(state.annotations)
-    await Promise.allSettled(
-      activeAnns.map((ann) => api.updateAnnotation(projectId, ann.id, { status: 'dismissed' })),
-    )
   }
   state.stagedPreviewOpen = false
   renderComposerStagedBar()
@@ -267,7 +277,7 @@ function renderComposerStagedBar() {
   clearBtn.title = '收起待处理提示（不删除文件或标记）'
   clearBtn.textContent = '×'
   clearBtn.addEventListener('click', () => {
-    void dismissStagedContextForProject(projectId)
+    void dismissStagedContextForProject(projectId, { persist: false })
   })
 
   actions.append(clearBtn)
@@ -1397,6 +1407,8 @@ async function startFinanceStarterProject() {
 async function handleStorefrontFinanceUpload(pickedFiles) {
   const list = Array.from(pickedFiles || []).filter(Boolean)
   if (list.length === 0) return
+  let createdProjectId = null
+  let hasUploaded = false
   try {
     await ensureGuestAuthenticated()
     const baseName = String(list[0]?.name || '月度财务对账').replace(/\.[^.]+$/, '')
@@ -1405,11 +1417,14 @@ async function handleStorefrontFinanceUpload(pickedFiles) {
       workflowMode: 'direct',
       intakeData: { entry: 'finance_upload' },
     })
+    createdProjectId = created.project.id
     const uploadRes = await api.uploadProjectFiles(created.project.id, list, { prefix: null })
-    if (!uploadRes?.uploaded?.length && uploadRes?.errors?.length) {
-      showToast(uploadRes.errors[0]?.error?.message || '上传财务表格失败，请重试', 'warn')
+    if (!uploadRes?.uploaded?.length) {
+      showToast(uploadRes?.errors?.[0]?.error?.message || '上传财务表格失败，请重试', 'warn')
+      await discardEmptyStorefrontProject(createdProjectId)
       return
     }
+    hasUploaded = true
     await openProject(created.project.id)
     const uploadedSheet = (uploadRes?.uploaded || []).find((f) =>
       ['.xlsx', '.xls', '.csv'].includes(getFileExtension(f?.filename)),
@@ -1424,7 +1439,21 @@ async function handleStorefrontFinanceUpload(pickedFiles) {
     void Promise.all([refreshProjectsOnly(), refreshCreditsAndSync()]).catch(() => {})
   } catch (err) {
     showToast(err?.message || '上传财务表格失败，请重试', 'warn')
+    if (createdProjectId && !hasUploaded) {
+      await discardEmptyStorefrontProject(createdProjectId)
+    }
   }
+}
+
+/** Best-effort cleanup of a storefront project whose upload failed, so no empty project is left behind. */
+async function discardEmptyStorefrontProject(projectId) {
+  if (!projectId) return
+  try {
+    await api.purgeProject(projectId)
+  } catch {
+    // best effort: the project stays listed rather than failing the toast flow
+  }
+  void refreshProjectsOnly().catch(() => {})
 }
 
 function openQuickUploadView() {
@@ -4386,7 +4415,9 @@ async function init() {
     },
     onClearStaged: () => {
       if (state.activeProjectId) {
-        void dismissStagedContextForProject(state.activeProjectId)
+        void dismissStagedContextForProject(state.activeProjectId, {
+          persist: state.definition?.canvasPluginId === 'sheet',
+        })
       }
     },
     onAnnotationCreated: (res) => {
