@@ -65,7 +65,7 @@
         },
         {
           "id": "recipe-finance-copilot",
-          "title": "Finance Copilot Recipe (Campaign C: protocol + server recipe + storefront + audit)",
+          "title": "Finance Copilot Recipe (Campaign A #32: protocol + server recipe + storefront + audit)",
           "paths": [
             "packages/container-protocol/src/recipes/finance-copilot-v1.ts",
             "packages/container-protocol/src/recipes/finance-copilot-v1/**",

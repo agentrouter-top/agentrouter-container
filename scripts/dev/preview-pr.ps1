@@ -5,7 +5,7 @@
 .DESCRIPTION
   Spins up an isolated, zero-collision ephemeral Container Runtime preview for any PR or local worktree
   on modpc-lan using:
-    - Deterministic port allocation per PR number (18000 + (PrNumber % 900))
+    - Deterministic loopback port per PR number (18000 + (PrNumber % 14000)); boot aborts if the port is already taken
     - Isolated per-PR Docker network + ephemeral Postgres 17 (tmpfs, sub-second boot) + runtime container
       OR lightweight Node+PGlite local server mode (-Mode pglite)
     - Optional immediate Playwright click-audit (`interactive-audit.mjs`) with screenshots pulled locally
@@ -36,9 +36,6 @@ param(
   [string]$Recipe = 'bid-delivery-v1',
 
   [Parameter(Mandatory = $false)]
-  [switch]$IncludeUncommitted,
-
-  [Parameter(Mandatory = $false)]
   [switch]$RunAudit,
 
   [Parameter(Mandatory = $false)]
@@ -57,7 +54,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$port = 18000 + ($PrNumber % 900)
+$port = 18000 + ($PrNumber % 14000)
 $prSlug = "ar-pr-$PrNumber"
 
 function Invoke-RemoteWsl {
@@ -122,7 +119,7 @@ $bootTemplate = @'
 set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.local/npm/bin:/usr/local/go/bin:$PATH"
 BASE="$HOME/agentteam-build"
-PR_DIR="$BASE/previews/__PR_SLUG__"
+PR_DIR="__REMOTE_BASE__/__PR_SLUG__"
 WORK="$PR_DIR/work"
 export npm_config_cache="$BASE/npm-cache"
 
@@ -132,6 +129,16 @@ if [ -f "$PR_DIR/server.pid" ]; then
 fi
 docker rm -f "__PR_SLUG__-web" "__PR_SLUG__-pg" 2>/dev/null || true
 docker network rm "__PR_SLUG__-net" 2>/dev/null || true
+
+# Never clobber a foreign listener (e.g. a different PR whose number maps to the same port)
+for i in $(seq 1 10); do
+  ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE '[:.]__PORT__$' || break
+  if [ "$i" = "10" ]; then
+    echo "Port __PORT__ is already in use by another process; refusing to start __PR_SLUG__." >&2
+    exit 1
+  fi
+  sleep 1
+done
 
 rm -rf "$WORK"
 git clone --quiet "$PR_DIR/repo.bundle" "$WORK"
@@ -159,7 +166,7 @@ if [ "__MODE__" = "docker" ]; then
     postgres:17-alpine >/dev/null
   docker build -q -f apps/container-runtime/Dockerfile -t "__PR_SLUG__:latest" . >/dev/null
   docker run -d --name "__PR_SLUG__-web" --network "__PR_SLUG__-net" \
-    -p 0.0.0.0:__PORT__:3000 \
+    -p 127.0.0.1:__PORT__:3000 \
     -e DATABASE_URL="postgres://ar:ar_ephemeral@__PR_SLUG__-pg:5432/ar_preview" \
     -e CONTAINER_RECIPE="__RECIPE__" \
     -e AUTH_MODE="local_account" \
@@ -168,7 +175,8 @@ if [ "__MODE__" = "docker" ]; then
 else
   # Lightweight PGlite-backed preview (zero Docker build time, <3s boot!)
   mkdir -p "$PR_DIR/sandbox" "$PR_DIR/pgdata"
-  cat > "$PR_DIR/start-pglite-preview.mjs" <<'EOF'
+  # Bootstrap lives INSIDE $WORK so ./apps/... and node_modules resolve relative to the script
+  cat > "$WORK/.preview-start.mjs" <<'EOF'
 import { PGlite } from '@electric-sql/pglite'
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
 import { startContainerRuntime } from './apps/container-runtime/server/index.ts'
@@ -182,13 +190,13 @@ const rt = await startContainerRuntime()
 console.log(`[preview-ready] ${rt.baseUrl}`)
 process.on('SIGTERM', async () => { await rt.close(); await pgServer.stop(); await db.close(); process.exit(0) })
 EOF
-  HOST=0.0.0.0 PORT=__PORT__ \
+  HOST=127.0.0.1 PORT=__PORT__ \
   STORAGE_DIR="$PR_DIR/sandbox" \
   PGLITE_DATA_DIR="$PR_DIR/pgdata" \
   CONTAINER_RECIPE="__RECIPE__" \
   AUTH_MODE="local_account" \
   DEV_SIMULATED_PAYMENT="true" \
-  nohup node "$PR_DIR/start-pglite-preview.mjs" > "$PR_DIR/server.log" 2>&1 &
+  nohup node "$WORK/.preview-start.mjs" > "$PR_DIR/server.log" 2>&1 &
   echo $! > "$PR_DIR/server.pid"
 fi
 
@@ -206,6 +214,7 @@ exit 1
 '@
 
 $bootScript = $bootTemplate.
+  Replace('__REMOTE_BASE__', $RemoteBaseDir).
   Replace('__PR_SLUG__', $prSlug).
   Replace('__MODE__', $Mode).
   Replace('__PORT__', "$port").
@@ -223,8 +232,8 @@ if ($RunAudit) {
   $auditScript = @"
 set -euo pipefail
 export PLAYWRIGHT_BROWSERS_PATH="\$HOME/agentteam-build/pw-browsers"
-cd "\$HOME/agentteam-build/previews/$prSlug/work"
-node apps/container-runtime/scripts/interactive-audit.mjs --url "http://127.0.0.1:$port" --screenshot-dir "\$HOME/agentteam-build/previews/$prSlug/shots"
+cd "$RemoteBaseDir/$prSlug/work"
+node apps/container-runtime/scripts/interactive-audit.mjs --url "http://127.0.0.1:$port" --screenshot-dir "$RemoteBaseDir/$prSlug/shots"
 "@
   Invoke-RemoteWsl -BashScript $auditScript
 }

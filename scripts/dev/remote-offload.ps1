@@ -218,6 +218,9 @@ export npm_config_cache="$BASE_DIR/npm-cache"
 export PLAYWRIGHT_BROWSERS_PATH="$BASE_DIR/pw-browsers"
 
 mkdir -p "$WORK_DIR"
+# Running-marker: concurrent jobs must never prune a job that is still executing.
+touch "$JOB_DIR/.running"
+trap 'rm -f "$JOB_DIR/.running"' EXIT
 T0=$(date +%s%3N)
 
 if [ "__PAYLOAD_MODE__" = "bundle" ]; then
@@ -300,7 +303,12 @@ DISK_AVAIL=$(df -h "$BASE_DIR" | awk 'NR==2 {print $4}')
 
 # Auto-clean older jobs beyond KeepLastJobs (keeping current job for optional artifact pull)
 KEEP_FROM=$(( __KEEP_LAST_JOBS__ + 1 ))
-ls -1dt "$BASE_DIR/jobs"/*/ 2>/dev/null | tail -n +$KEEP_FROM | xargs -r rm -rf
+# Skip any job holding a fresh .running marker (< 6h old); stale markers from crashed jobs are pruned.
+ls -1dt "$BASE_DIR/jobs"/*/ 2>/dev/null | tail -n +$KEEP_FROM | while IFS= read -r OLD_JOB; do
+  [ "${OLD_JOB%/}" = "$JOB_DIR" ] && continue
+  if [ -f "${OLD_JOB}.running" ] && [ -n "$(find "${OLD_JOB}.running" -mmin -360 2>/dev/null)" ]; then continue; fi
+  rm -rf "$OLD_JOB"
+done
 
 echo "__AR_OFFLOAD_META__={\"jobId\":\"__JOB_ID__\",\"exitCode\":$CMD_EXIT,\"installMode\":\"$INSTALL_MODE\",\"extractMs\":$((T_EXTRACT - T0)),\"installMs\":$((T_INSTALL - T_EXTRACT)),\"runMs\":$((T_RUN - T_INSTALL)),\"remoteTotalMs\":$((T_RUN - T0)),\"loadAvg\":\"$LOADAVG\",\"memAvailMB\":$MEM_AVAIL_MB,\"memTotalMB\":$MEM_TOTAL_MB,\"diskAvail\":\"$DISK_AVAIL\"}"
 exit $CMD_EXIT
