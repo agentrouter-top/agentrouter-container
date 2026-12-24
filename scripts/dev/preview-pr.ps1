@@ -150,6 +150,8 @@ if [ -n "${https_proxy:-}${HTTPS_PROXY:-}" ]; then
   fi
 fi
 
+# Per-preview random bridge token (never printed; stays inside this preview's process env).
+BRIDGE_TOKEN="brg_preview_$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 LOCK_HASH=$(sha256sum package-lock.json | awk '{print $1}' | cut -c1-16)
 CACHE_ENTRY="$BASE/deps-cache/$LOCK_HASH"
 if [ -d "$CACHE_ENTRY/node_modules" ]; then
@@ -169,8 +171,10 @@ if [ "__MODE__" = "docker" ]; then
     -p 127.0.0.1:__PORT__:3000 \
     -e DATABASE_URL="postgres://ar:ar_ephemeral@__PR_SLUG__-pg:5432/ar_preview" \
     -e CONTAINER_RECIPE="__RECIPE__" \
+    -e BRIDGE_TOKEN="$BRIDGE_TOKEN" \
     -e AUTH_MODE="local_account" \
-    -e DEV_SIMULATED_PAYMENT="true" \
+    -e ALLOW_DEV_SIMULATED_PAYMENT="true" \
+    -e ALLOW_DEV_SELF_TOPUP="true" \
     "__PR_SLUG__:latest" >/dev/null
 else
   # Lightweight PGlite-backed preview (zero Docker build time, <3s boot!)
@@ -181,21 +185,32 @@ import { PGlite } from '@electric-sql/pglite'
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
 import { startContainerRuntime } from './apps/container-runtime/server/index.ts'
 
+// PGlite serves a single connection: mirror the interactive-audit local bootstrap.
+process.env.PG_POOL_MAX = '1'
 const db = new PGlite(process.env.PGLITE_DATA_DIR)
+await db.waitReady
 const pgServer = new PGLiteSocketServer({ db, port: 0, host: '127.0.0.1' })
 await pgServer.start()
-const conn = pgServer.getServerConn()
-process.env.DATABASE_URL = `postgres://postgres:postgres@${conn}/postgres`
-const rt = await startContainerRuntime()
+const port = pgServer.getServerConn().match(/:(\d+)$/)[1]
+const rt = await startContainerRuntime({
+  HOST: '127.0.0.1',
+  PORT: process.env.PREVIEW_PORT,
+  DATABASE_URL: `postgres://postgres@127.0.0.1:${port}/postgres`,
+  STORAGE_DIR: process.env.STORAGE_DIR,
+  BRIDGE_TOKEN: process.env.BRIDGE_TOKEN,
+  AUTH_MODE: 'local_account',
+  CONTAINER_RECIPE: process.env.CONTAINER_RECIPE,
+  ALLOW_DEV_SIMULATED_PAYMENT: 'true',
+  ALLOW_DEV_SELF_TOPUP: 'true',
+})
 console.log(`[preview-ready] ${rt.baseUrl}`)
 process.on('SIGTERM', async () => { await rt.close(); await pgServer.stop(); await db.close(); process.exit(0) })
 EOF
-  HOST=127.0.0.1 PORT=__PORT__ \
+  PREVIEW_PORT=__PORT__ \
   STORAGE_DIR="$PR_DIR/sandbox" \
   PGLITE_DATA_DIR="$PR_DIR/pgdata" \
   CONTAINER_RECIPE="__RECIPE__" \
-  AUTH_MODE="local_account" \
-  DEV_SIMULATED_PAYMENT="true" \
+  BRIDGE_TOKEN="$BRIDGE_TOKEN" \
   nohup node "$WORK/.preview-start.mjs" > "$PR_DIR/server.log" 2>&1 &
   echo $! > "$PR_DIR/server.pid"
 fi
