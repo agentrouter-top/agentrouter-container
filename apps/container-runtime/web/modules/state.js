@@ -17,6 +17,9 @@ export const state = {
   activeFiles: [],
   sharedSpaces: { studioFiles: [], customerFiles: [] },
   studioDrawerTab: 'project', // 'project' | 'shared'
+  spaceActiveFolder: 'all', // 'all' | 'deliverables' | 'inputs' | 'working' | 'shared_customer' | 'shared_studio'
+  spaceSidebarCollapsed: false,
+  uploadingFiles: [], // [{ localId, name, bytes, status: 'uploading' | 'done' | 'error', area, errorMessage }]
   events: [],
   annotations: [],
   lastSeq: 0,
@@ -171,14 +174,36 @@ export function deriveStageList(definition, project) {
   ]
 }
 
-export function deriveStageDisplayLabel(definition, project) {
+export function hasDeliverableFiles(files = state.activeFiles) {
+  return Array.isArray(files) && files.some((f) => f && f.area === 'deliverables')
+}
+
+export function deriveStageDisplayLabel(definition, project, files = state.activeFiles) {
   if (!project) return '需求沟通'
+  if (project.purgedAt) return '已清理'
+  if (project.status === 'completed') return '已完成交付'
+  if (project.status === 'cancelled') return '已取消'
+  if (project.status === 'delivered') return '成稿待验收'
+  if (project.status === 'awaiting_customer') return '待确认'
+
+  const studio = getStudioStatus(project)
   const stages = deriveStageList(definition, project)
+  const isIntakeStage = !project.currentStageId || project.currentStageId === 'intake'
+
+  if (isIntakeStage) {
+    if (studio?.state === 'running') {
+      const activeStage = stages.find((s) => s.id !== 'intake' && s.id !== 'consult')
+      return activeStage?.label || '协同制作中'
+    }
+    const targetFiles = project.id && project.id === state.activeProjectId ? files : []
+    if (hasDeliverableFiles(targetFiles)) {
+      return '成稿待验收'
+    }
+  }
+
   const matched = stages.find((s) => s.id === project.currentStageId)
   if (matched) return matched.label
   if (project.currentStageId === 'consult') return '需求沟通'
-  if (project.status === 'completed') return '已完成交付'
-  if (project.status === 'cancelled') return '已取消'
   return stages[0]?.label || '进行中'
 }
 

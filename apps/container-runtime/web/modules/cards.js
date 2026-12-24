@@ -9,10 +9,35 @@ import {
   formatCredits,
   formatYuan,
   formatYuanShort,
+  isPaygContainer,
   isProjectClosed,
   isProjectQuotaBlocked,
 } from './state.js'
+import { sanitizeCustomerText } from './team-ops.js'
 import { getFileExtension, isCanvasPreviewableFile } from './workspace-canvas.js'
+
+export function sanitizeCardCopy(raw, { stripMdExt = true } = {}) {
+  let text = sanitizeCustomerText(raw, { stripMdExt })
+  if (!text) return ''
+  text = text.replace(/1\s*键/g, '一键')
+  text = text.replace(/槽位/g, '待完善项')
+  return text
+}
+
+export function resolveDeliverablePlaceholderCount(card, file = null) {
+  const direct = Number(file?.placeholderCount ?? card?.placeholderCount)
+  if (Number.isFinite(direct) && direct > 0) return Math.floor(direct)
+  if (Array.isArray(card?.metrics)) {
+    for (const m of card.metrics) {
+      const lbl = String(m?.label || '')
+      if (/待替换|待完善|占位/.test(lbl)) {
+        const val = Number(m?.value)
+        if (Number.isFinite(val) && val > 0) return Math.floor(val)
+      }
+    }
+  }
+  return 0
+}
 
 const CARD_LABEL_ZH = {
   'Accept Deliverables': '确认验收成稿',
@@ -52,11 +77,13 @@ export function resolveCardContributors({
     if (!key || seen.has(key)) return
     seen.add(key)
     const spec = role ? specMap.get(role) : null
+    const rawTone = spec?.tone || 'neutral'
+    const calmTone = rawTone === 'reject' || spec?.canChallenge ? 'twilight' : rawTone
     out.push({
       role: role || explicitLabel,
       label: explicitLabel || spec?.label || role,
-      tone: spec?.tone || 'neutral',
-      summary: summary || '',
+      tone: calmTone,
+      summary: sanitizeCardCopy(summary || ''),
     })
   }
 
@@ -122,7 +149,7 @@ export function renderInteractiveCard({
   header.className = 'studio-card-header'
   const title = document.createElement('h3')
   title.className = 'studio-card-title'
-  title.textContent = card.title || '服务卡片'
+  title.textContent = sanitizeCardCopy(card.title) || '服务卡片'
   header.appendChild(title)
 
   if (isResponded && card.type !== 'analysis_report') {
@@ -141,6 +168,13 @@ export function renderInteractiveCard({
     definition,
   })
   if (contributors.length > 0) {
+    const details = document.createElement('details')
+    details.className = 'card-contributors-details'
+    const summary = document.createElement('summary')
+    summary.className = 'card-contributors-summary'
+    summary.textContent = `协作详情（${contributors.length} 位专才参与）`
+    details.appendChild(summary)
+
     const contribRow = document.createElement('div')
     contribRow.className = 'card-contributors-row'
     const prefix = document.createElement('span')
@@ -154,13 +188,14 @@ export function renderInteractiveCard({
       if (c.summary) pill.title = c.summary
       contribRow.appendChild(pill)
     }
-    box.appendChild(contribRow)
+    details.appendChild(contribRow)
+    box.appendChild(details)
   }
 
   if (card.summary || card.description) {
     const p = document.createElement('p')
     p.className = 'studio-card-summary'
-    p.textContent = card.summary || card.description
+    p.textContent = sanitizeCardCopy(card.summary || card.description)
     box.appendChild(p)
   }
 
@@ -179,6 +214,7 @@ export function renderInteractiveCard({
   } else if (card.type === 'approval_gate' || card.type === 'revision_quote') {
     renderApprovalGate(box, cardId, card, locked, {
       project,
+      definition,
       credits,
       quotaBlocked,
       onRespondCard,
@@ -233,12 +269,12 @@ function renderAnalysisReport(box, card) {
     const div = document.createElement('div')
     div.className = 'studio-card-section'
     const h = document.createElement('h4')
-    h.textContent = sec.heading
+    h.textContent = sanitizeCardCopy(sec.heading)
     div.appendChild(h)
 
     if (sec.body) {
       const p = document.createElement('p')
-      p.textContent = sec.body
+      p.textContent = sanitizeCardCopy(sec.body)
       div.appendChild(p)
     }
     if (sec.bullets?.length) {
@@ -246,7 +282,7 @@ function renderAnalysisReport(box, card) {
       ul.className = 'studio-list'
       for (const b of sec.bullets) {
         const li = document.createElement('li')
-        li.textContent = b
+        li.textContent = sanitizeCardCopy(b)
         ul.appendChild(li)
       }
       div.appendChild(ul)
@@ -431,7 +467,7 @@ function renderApprovalGate(
   cardId,
   card,
   locked,
-  { project, credits, quotaBlocked = false, onRespondCard, onDevSimulatedCheckout, onEpayPayForCard, onOpenCredits },
+  { project, definition = null, credits, quotaBlocked = false, onRespondCard, onDevSimulatedCheckout, onEpayPayForCard, onOpenCredits },
 ) {
   if (card.scopeItems?.length) {
     const scopeList = document.createElement('ul')
@@ -472,7 +508,9 @@ function renderApprovalGate(
     subCredits.className = 'studio-quote-sub'
     subCredits.textContent =
       quoteCredits === 0
-        ? '当前内测体验期免费（¥0），确认后即可上传材料并启动制作'
+        ? isPaygContainer(definition)
+          ? '确认后即可上传材料并启动制作（按实际算力计费）'
+          : '确认后即可上传材料并启动制作'
         : '托管担保 · 确认验收后结算，取消自动退回'
     qBox.appendChild(subCredits)
 
@@ -726,15 +764,26 @@ function renderDeliverableBundle(
 
   const revHint = document.createElement('span')
   revHint.className = 'muted small'
+  const isPayg = isPaygContainer(definition)
   revHint.textContent = revInfo.flatRevisionFeeWaived
-    ? '按量超额阶段 · 免收固定修改费'
+    ? '按量计费阶段 · 免收固定修改费'
     : revInfo.remainingFree > 0
       ? `含免费修改剩余 ${revInfo.remainingFree} 次`
       : revInfo.nextFeeCredits === 0
-        ? '修改免费（¥0）'
+        ? isPayg
+          ? '按实际算力计费 · 无固定修改费'
+          : '本次不另收修改费'
         : `下轮修改费 ${formatYuanShort(revInfo.nextFeeCredits, revInfo.creditsPerYuan)}`
   summaryBar.appendChild(revHint)
   box.appendChild(summaryBar)
+
+  const cardPlaceholderCount = resolveDeliverablePlaceholderCount(card)
+  if (cardPlaceholderCount > 0) {
+    const notice = document.createElement('div')
+    notice.className = 'deliverable-placeholder-notice'
+    notice.textContent = `温馨提示：当前文稿仍有 ${cardPlaceholderCount} 处待完善项，建议在画布中补充完整后再导出正式稿。`
+    box.appendChild(notice)
+  }
 
   // Tactile mobile-first file cards with 1-click Workspace Canvas review + Word export + Download
   if (card.files?.length) {
@@ -747,6 +796,7 @@ function renderDeliverableBundle(
         typeof onOpenFileInCanvas === 'function' &&
         isCanvasPreviewableFile({ filename: f.filename, mimeType: f.mimeType || '' })
       const canExportDocx = ext === '.md' || ext === '.markdown' || ext === '.txt'
+      const filePlaceholders = resolveDeliverablePlaceholderCount(card, f)
 
       cardEl.className = `deliverable-file-card${canPreview ? ' is-previewable' : ''}`
 
@@ -755,7 +805,7 @@ function renderDeliverableBundle(
       if (canPreview) {
         info.setAttribute('role', 'button')
         info.setAttribute('tabindex', '0')
-        info.title = `在线审阅 ${f.filename}`
+        info.title = `在线审阅 ${sanitizeCardCopy(f.filename)}`
         const openHandler = () => {
           onOpenFileInCanvas({
             fileId: f.fileId,
@@ -778,10 +828,16 @@ function renderDeliverableBundle(
 
       const name = document.createElement('div')
       name.className = 'deliverable-file-name'
-      name.textContent = f.filename
+      name.textContent = sanitizeCardCopy(f.filename, { stripMdExt: true }) || f.filename
       const sub = document.createElement('div')
       sub.className = 'deliverable-file-sub'
-      sub.textContent = [f.role || f.description, formatBytes(f.bytes)].filter(Boolean).join(' · ')
+      sub.textContent = [
+        sanitizeCardCopy(f.role || f.description),
+        filePlaceholders > 0 ? `${filePlaceholders} 处待完善项` : null,
+        formatBytes(f.bytes),
+      ]
+        .filter(Boolean)
+        .join(' · ')
       info.append(name, sub)
 
       const btns = document.createElement('div')
@@ -809,7 +865,7 @@ function renderDeliverableBundle(
           const diffBtn = document.createElement('button')
           diffBtn.type = 'button'
           diffBtn.className = 'btn btn-secondary btn-touch deliverable-diff-btn'
-          diffBtn.textContent = '查看红绿改动对比'
+          diffBtn.textContent = '查看改动对比'
           diffBtn.addEventListener('click', () => {
             onOpenFileInCanvas(
               {
@@ -836,6 +892,17 @@ function renderDeliverableBundle(
         exportBtn.rel = 'noopener'
         exportBtn.setAttribute('download', '')
         exportBtn.textContent = '导出 Word'
+        if (filePlaceholders > 0) {
+          exportBtn.dataset.placeholderCount = String(filePlaceholders)
+          exportBtn.addEventListener('click', (e) => {
+            if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+              const ok = window.confirm(
+                `当前文稿仍有 ${filePlaceholders} 处待完善项尚未补充，确认仍要导出 Word 吗？`,
+              )
+              if (!ok) e.preventDefault()
+            }
+          })
+        }
         btns.appendChild(exportBtn)
       }
 
@@ -846,7 +913,7 @@ function renderDeliverableBundle(
       dl.href = buildFileDownloadUrl(project.id, f.fileId)
       dl.target = '_blank'
       dl.rel = 'noopener'
-      dl.textContent = canPreview ? '下载' : '下载查看'
+      dl.textContent = canPreview ? '下载原文件' : '下载查看'
       btns.appendChild(dl)
 
       cardEl.append(info, btns)
@@ -922,11 +989,13 @@ function renderDeliverableBundle(
   const feePreview = document.createElement('div')
   feePreview.className = 'revision-fee-preview'
   feePreview.textContent = revInfo.flatRevisionFeeWaived
-    ? '当前处于按量超额计费阶段，免收固定修改费（按实际处理用量计费）'
+    ? '当前处于按量计费阶段，免收固定修改费（按实际处理算力计费）'
     : revInfo.nextFeeCredits === 0
       ? revInfo.remainingFree > 0
         ? `本次在免费修改额度内（当前剩余 ${revInfo.remainingFree} 次）`
-        : '本次修改免费（¥0）'
+        : isPayg
+          ? '按实际处理算力计费，不另收固定修改费'
+          : '本次修改不另收费'
       : `本次修改费用：${formatCredits(revInfo.nextFeeCredits, revInfo.creditsPerYuan)}`
   revPanel.appendChild(feePreview)
 
@@ -959,7 +1028,7 @@ function renderDeliverableBundle(
   submitRevBtn.className = 'btn btn-primary btn-touch'
   submitRevBtn.textContent =
     revInfo.nextFeeCredits === 0
-      ? '提交免费修改'
+      ? '确认提交修改意见'
       : `确认提交（${formatYuanShort(revInfo.nextFeeCredits, revInfo.creditsPerYuan)}）`
 
   const cancelRevBtn = document.createElement('button')

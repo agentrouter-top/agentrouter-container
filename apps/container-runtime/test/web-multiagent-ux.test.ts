@@ -13,12 +13,15 @@ import {
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { renderInteractiveCard, resolveCardContributors } from '../web/modules/cards.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
+import { renderQuotaBanner } from '../web/modules/quota.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
 import { renderStudioStrip } from '../web/modules/studio-status.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { getCleanHeadingText, normalizeMarkdownForDiff } from '../web/modules/viewers/doc-canvas-viewer.js'
 import {
   NON_CHAT_EVENT_KINDS,
   computeFrontdeskWaiting,
+  deriveStageDisplayLabel,
   isNonChatEventKind,
   isSubstantiveAgentReply,
 // @ts-expect-error Untyped browser ESM module tested in Node
@@ -28,6 +31,7 @@ import {
   renderCoordinatorReceiptCard,
   renderLiveOpsFeed,
   renderLiveTeamBar,
+  sanitizeCustomerText,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/modules/team-ops.js'
 
@@ -341,7 +345,7 @@ describe('M4 Multi-Agent Frontend Workroom & Canvas UX', () => {
     )
   })
 
-  it('derives generic specialist states, coordinator receipt, QA challenge ops feed, and renders team-ops UI', () => {
+  it('derives L1/L2 3-tier states, auto-dissolves L1 on substantive reply, and renders denoised team-ops UI', () => {
     const restoreDom = installMiniDom()
     try {
       const genericDefinition = {
@@ -432,55 +436,148 @@ describe('M4 Multi-Agent Frontend Workroom & Canvas UX', () => {
       expect(derived.coordinatorReceipt).toBeTruthy()
       expect(derived.coordinatorReceipt.stage).toBe('dispatching')
       expect(derived.coordinatorReceipt.coordinatorLabel).toBe('项目总协调')
+      expect(derived.teamworkPhase).toBe('active')
       expect(derived.specialists.map((s: { role: string }) => s.role)).toEqual([
         'researcher',
         'qa_auditor',
         'lead_author',
       ])
       expect(derived.specialists[2].state).toBe('revising')
+      // Calm twilight tone for challenger specialist during reviewing (not alarm red)
+      expect(derived.specialists[1].tone).toBe('twilight')
       expect(derived.opsFeed).toHaveLength(3)
       expect(derived.canvasActivities).toHaveLength(2)
 
-      // Render coordinator receipt card
+      // L1 Ephemeral Inline Status: zero 4-step grid, zero ticking timer, clickable jump
+      const jumpedFromL1: string[] = []
       const receiptEl = renderCoordinatorReceiptCard({
         receipt: derived.coordinatorReceipt,
-        onJumpToFile: () => {},
+        onJumpToFile: (fileId: string) => jumpedFromL1.push(fileId),
       })
       expect(receiptEl.id).toBe('coordinator-receipt-card')
-      expect(receiptEl.textContent).toContain('项目总协调')
-      expect(receiptEl.textContent).toContain('调度专才协同')
+      expect(receiptEl.classList.contains('l1-inline-status')).toBe(true)
+      expect(receiptEl.querySelectorAll('.crc-step')).toHaveLength(0)
+      expect(receiptEl.querySelectorAll('.crc-stepper')).toHaveLength(0)
+      expect(receiptEl.textContent).not.toMatch(/\d+m\s*\d+s|已耗时/)
+      expect(receiptEl.textContent).toContain('正在协调')
+      receiptEl.querySelector('.l1-status-jump')?.click()
+      expect(jumpedFromL1).toEqual(['fil_main'])
 
-      // Render Live Team Bar and click specialist to jump to targetFileId
-      const jumped: string[] = []
+      // Regression test for the `7m 29s` frozen card bug:
+      // Once latestSubstantiveAgentSeq >= latestCustomerTurnSeq, L1 receipt MUST auto-dissolve to null
+      // even if historical coordinator_receipt exists, studioStatus is still running, or stale receipt state remains.
+      const eventsWithReply = [
+        ...events,
+        {
+          seq: 6,
+          actor: { role: 'agent', id: 'bridge' },
+          createdAt: '2026-12-24T03:07:29.000Z',
+          payload: { kind: 'text', body: '第2章已按要求重写并更新版本。' },
+        },
+      ]
+      const afterReply = deriveTeamState({
+        definition: genericDefinition,
+        studioStatus: {
+          state: 'running',
+          coordinatorStage: 'dispatching',
+          specialists: [
+            { role: 'lead_author', label: '主撰稿人', state: 'working', targetFileId: 'fil_main' },
+          ],
+        },
+        events: eventsWithReply,
+        awaitingFrontdesk: false,
+      })
+      expect(afterReply.coordinatorReceipt).toBeNull()
+
+      // Even if awaitingFrontdesk flag lingered with a stale non-inFlight receipt started before reply:
+      const staleAfterReply = deriveTeamState({
+        definition: genericDefinition,
+        studioStatus: { state: 'idle' },
+        events: eventsWithReply,
+        awaitingFrontdesk: true,
+        coordinatorReceiptState: {
+          stage: 'received',
+          inFlight: false,
+          startedAt: '2026-12-24T03:00:00.000Z',
+        },
+      })
+      expect(staleAfterReply.coordinatorReceipt).toBeNull()
+
+      // L2 Live Team Bar: hidden with data-l2-state="hidden" when idle with no history
       const barEl = document.createElement('div') as unknown as MiniElement
-      renderLiveTeamBar(barEl, {
+      const idleRes = renderLiveTeamBar(barEl, {
+        specialists: [{ role: 'researcher', label: '调研专员', state: 'idle' }],
+        studioStatus: { state: 'idle' },
+        opsFeed: [],
+        sseStatus: 'connected',
+        opsCount: 0,
+      })
+      expect(idleRes.shouldHide).toBe(true)
+      expect(barEl.classList.contains('hidden')).toBe(true)
+      expect(barEl.dataset.l2State).toBe('hidden')
+
+      // L2 Active: 1-line summary + unified #btn-toggle-live-ops `协同轨迹 (N)` + clickable jump
+      const jumped: string[] = []
+      const activeRes = renderLiveTeamBar(barEl, {
         specialists: derived.specialists,
+        studioStatus: { state: 'running' },
+        opsFeed: derived.opsFeed,
         sseStatus: 'reconnecting',
         opsCount: derived.opsFeed.length,
         opsExpanded: false,
         onToggleOps: () => {},
         onJumpToFile: (fileId: string) => jumped.push(fileId),
       })
-      expect(barEl.textContent).toContain('调研专员')
-      expect(barEl.textContent).toContain('打回重写')
+      expect(activeRes.shouldHide).toBe(false)
+      expect(barEl.classList.contains('hidden')).toBe(false)
+      expect(barEl.dataset.l2State).toBe('active')
+      expect(barEl.textContent).toContain('2 位专才协同中')
+      expect(barEl.textContent).toContain('主撰稿人修订第2章 架构说明')
+      expect(barEl.textContent).toContain('复核 1 次')
       expect(barEl.textContent).toContain('实时通道重连中')
-      const clickableChip = barEl.querySelectorAll('.live-team-chip')[2]
-      clickableChip?.click()
+      const toggleBtn = barEl.querySelector('.live-ops-toggle-btn')
+      expect(toggleBtn?.id).toBe('btn-toggle-live-ops')
+      expect(toggleBtn?.textContent).toContain('协同轨迹 (3)')
+      barEl.querySelector('.l2-summary-text')?.click()
       expect(jumped).toEqual(['fil_main'])
 
-      // Render expanded Live Ops Feed showing QA rejection + rewrite instruction
+      // L2 Completed retrospective summary
+      const completedRes = renderLiveTeamBar(barEl, {
+        specialists: [{ role: 'lead_author', label: '主撰稿人', state: 'done' }],
+        studioStatus: { state: 'idle' },
+        opsFeed: derived.opsFeed,
+        sseStatus: 'connected',
+        opsCount: derived.opsFeed.length,
+        opsExpanded: false,
+        onToggleOps: () => {},
+      })
+      expect(completedRes.shouldHide).toBe(false)
+      expect(barEl.dataset.l2State).toBe('completed')
+      expect(barEl.textContent).toContain('已完成协同处理')
+      expect(barEl.querySelector('.live-ops-toggle-btn')?.textContent).toContain('查看轨迹 (3)')
+
+      // #live-ops-feed hidden unless expanded: true
       const feedEl = document.createElement('div') as unknown as MiniElement
+      renderLiveOpsFeed(feedEl, {
+        opsFeed: derived.opsFeed,
+        expanded: false,
+        onToggleExpand: () => {},
+        onJumpToFile: () => {},
+      })
+      expect(feedEl.classList.contains('hidden')).toBe(true)
+
       renderLiveOpsFeed(feedEl, {
         opsFeed: derived.opsFeed,
         expanded: true,
         onToggleExpand: () => {},
         onJumpToFile: () => {},
       })
-      expect(feedEl.textContent).toContain('质检打回')
+      expect(feedEl.classList.contains('hidden')).toBe(false)
+      expect(feedEl.textContent).toContain('协同轨迹 (3)')
+      expect(feedEl.textContent).toContain('质检退回')
       expect(feedEl.textContent).toContain('缺少容灾指标数值')
       expect(feedEl.textContent).toContain('补充 RTO 与 RPO 具体指标表')
-      // When expanded, redundant summary-bar "收起" button is omitted (single collapse toggle in Live Team Bar)
-      expect(feedEl.querySelector('.live-ops-expand-btn')).toBeNull()
+      expect(feedEl.querySelector('.live-ops-close-btn')).toBeTruthy()
 
       // Fallback when agentProfile is omitted
       const noProfileDerived = deriveTeamState({
@@ -531,6 +628,146 @@ describe('M4 Multi-Agent Frontend Workroom & Canvas UX', () => {
         events: [events[4]!],
       })
       expect(afterWaveIdle.canvasActivities).toEqual([])
+    } finally {
+      restoreDom()
+    }
+  })
+
+  it('sanitizes customer-visible text against internal IDs, workspace paths, Wave/Safety-net/MCP leaks and role slugs', () => {
+    const fileMap = new Map([['fil_a1b2c3-d4', '智慧园区运维技术标.md']])
+    const raw =
+      'Safety-net: customer requested revisions/analysis on existing project artifacts — Wave w_99 specialists completed. Merge outputs from working/specialists/tech_writer/ch3.md into deliverables/v0.2/fil_a1b2c3-d4 and publish via container_publish_deliverables (`tech_writer`), `bid_analyst`.'
+
+    const cleaned = sanitizeCustomerText(raw, { fileMap })
+    expect(cleaned).not.toContain('Safety-net')
+    expect(cleaned).not.toContain('Wave')
+    expect(cleaned).not.toContain('working/specialists')
+    expect(cleaned).not.toContain('deliverables/')
+    expect(cleaned).not.toContain('fil_a1b2c3-d4')
+    expect(cleaned).not.toContain('container_publish_deliverables')
+    expect(cleaned).not.toContain('tech_writer')
+    expect(cleaned).not.toContain('bid_analyst')
+    expect(cleaned).not.toContain('.md')
+    expect(cleaned).toContain('智慧园区运维技术标')
+
+    expect(sanitizeCustomerText('已更新 inputs/需求说明.md 与 fil_unmapped999')).toBe(
+      '已更新 需求说明 与 当前文档',
+    )
+  })
+
+  it('prioritizes terminal/delivered/awaiting stage labels ahead of stale currentStageId in deriveStageDisplayLabel()', () => {
+    const definition = {
+      stages: [
+        { id: 'intake', label: '文件接收' },
+        { id: 'drafting', label: '全稿编制' },
+      ],
+    }
+
+    expect(
+      deriveStageDisplayLabel(definition, {
+        id: 'p1',
+        status: 'delivered',
+        currentStageId: 'intake',
+      }),
+    ).toBe('成稿待验收')
+    expect(
+      deriveStageDisplayLabel(definition, {
+        id: 'p2',
+        status: 'delivered',
+        currentStageId: 'drafting',
+      }),
+    ).toBe('成稿待验收')
+    expect(
+      deriveStageDisplayLabel(definition, {
+        id: 'p3',
+        status: 'awaiting_customer',
+        currentStageId: 'intake',
+      }),
+    ).toBe('待确认')
+    expect(
+      deriveStageDisplayLabel(definition, {
+        id: 'p4',
+        status: 'completed',
+        currentStageId: 'intake',
+      }),
+    ).toBe('已完成交付')
+    expect(
+      deriveStageDisplayLabel(definition, {
+        id: 'p5',
+        status: 'cancelled',
+        currentStageId: 'drafting',
+      }),
+    ).toBe('已取消')
+    expect(
+      deriveStageDisplayLabel(definition, {
+        id: 'p6',
+        purgedAt: '2026-12-24T00:00:00.000Z',
+        status: 'delivered',
+        currentStageId: 'intake',
+      }),
+    ).toBe('已清理')
+    expect(
+      deriveStageDisplayLabel(definition, {
+        id: 'p7',
+        status: 'in_progress',
+        currentStageId: 'intake',
+        studioStatus: { state: 'running' },
+      }),
+    ).toBe('全稿编制')
+  })
+
+  it('renders #quota-banner ONLY on warning or blocked_* states and hides it in healthy normal/PAYG states', () => {
+    const restoreDom = installMiniDom()
+    try {
+      const bannerEl = document.createElement('div') as unknown as MiniElement
+      const baseProject = { id: 'prj_q1', status: 'in_progress', workflowMode: 'direct' }
+
+      // Healthy normal state -> hidden
+      renderQuotaBanner(bannerEl, {
+        project: baseProject,
+        usageSummary: { quotaStatus: 'normal', billingMode: 'outcome', billableTokens: 1200, effectiveIncludedTokens: 50_000, usagePercent: 2 },
+      })
+      expect(bannerEl.classList.contains('hidden')).toBe(true)
+      expect(bannerEl.dataset.state).toBe('normal')
+      expect(bannerEl.getAttribute('aria-hidden')).toBe('true')
+
+      // Healthy PAYG / metered state -> hidden
+      renderQuotaBanner(bannerEl, {
+        project: baseProject,
+        usageSummary: { quotaStatus: 'metered_overage', billingMode: 'payg', billableTokens: 12_000, overageCreditsCharged: 120 },
+      })
+      expect(bannerEl.classList.contains('hidden')).toBe(true)
+
+      // Warning (>= 80%) -> visible
+      renderQuotaBanner(bannerEl, {
+        project: baseProject,
+        usageSummary: { quotaStatus: 'warning', usagePercent: 85, overageMode: 'metered_overage', overageUnitTokens: 10_000, overageCreditsPerUnit: 100 },
+      })
+      expect(bannerEl.classList.contains('hidden')).toBe(false)
+      expect(bannerEl.dataset.state).toBe('warning')
+      expect(bannerEl.textContent).toContain('85%')
+
+      // Blocked states -> visible
+      for (const [quotaStatus, expectedText] of [
+        ['blocked_insufficient_credits', '余额不足请充值'],
+        ['blocked_member_limit', '个人月限额已达上限'],
+        ['blocked_hard_cap', '本项目算力额度已用完'],
+      ] as const) {
+        renderQuotaBanner(bannerEl, {
+          project: baseProject,
+          usageSummary: { quotaStatus, blocked: true },
+        })
+        expect(bannerEl.classList.contains('hidden')).toBe(false)
+        expect(bannerEl.dataset.state).toBe(quotaStatus === 'blocked_hard_cap' ? 'blocked' : 'blocked')
+        expect(bannerEl.textContent).toContain(expectedText)
+      }
+
+      // Closed project -> hidden even if usage was warning
+      renderQuotaBanner(bannerEl, {
+        project: { id: 'prj_q2', status: 'completed', workflowMode: 'direct' },
+        usageSummary: { quotaStatus: 'warning', usagePercent: 90 },
+      })
+      expect(bannerEl.classList.contains('hidden')).toBe(true)
     } finally {
       restoreDom()
     }
@@ -647,6 +884,7 @@ describe('M4 Multi-Agent Frontend Workroom & Canvas UX', () => {
           title: '交付成稿包 v0.2',
           summary: '已完成修订',
           revisionNumber: 1,
+          placeholderCount: 3,
           files: [
             {
               fileId: 'fil_v2',
@@ -655,15 +893,22 @@ describe('M4 Multi-Agent Frontend Workroom & Canvas UX', () => {
               mimeType: 'text/markdown',
               bytes: 2048,
               sha256: 'a'.repeat(64),
+              placeholderCount: 3,
             },
           ],
         },
         onOpenFileInCanvas: (file: unknown, opts: unknown) => openedCalls.push({ file, opts }),
       })
 
+      const contribDetails = cardEl.querySelector('.card-contributors-details')
+      expect(contribDetails).toBeTruthy()
+      expect(contribDetails?.tagName).toBe('DETAILS')
+      expect(contribDetails?.textContent).toContain('协作详情（2 位专才参与）')
       expect(cardEl.textContent).toContain('协同产出：')
       expect(cardEl.textContent).toContain('方案主笔')
       expect(cardEl.textContent).toContain('合规审查')
+      const placeholderNotice = cardEl.querySelector('.deliverable-placeholder-notice')
+      expect(placeholderNotice?.textContent).toContain('3 处待完善项')
       const diffBtn = cardEl.querySelector('.deliverable-diff-btn')
       expect(diffBtn).toBeTruthy()
       diffBtn?.click()
@@ -680,7 +925,10 @@ describe('M4 Multi-Agent Frontend Workroom & Canvas UX', () => {
       'modules/team-ops.js',
       'modules/workspace-canvas.js',
       'modules/viewers/doc-canvas-viewer.js',
+      'modules/viewers/image-preview.js',
+      'modules/viewers/text-data-preview.js',
       'modules/cards.js',
+      'modules/quota.js',
     ]
     const hardcodedBidSpecialists = ['审标拆解员', '合规质检', '技术主笔', '交付统筹']
     for (const rel of genericModules) {

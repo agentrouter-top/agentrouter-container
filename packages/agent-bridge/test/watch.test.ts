@@ -18,6 +18,7 @@ import {
   STUDIO_DISPATCH_FILENAME,
   STUDIO_NOTES_FILENAME,
   STUDIO_STATUS_FILENAME,
+  appendWorkspaceSpaceMapSection,
   buildAgyWarmFrontdeskCommand,
   buildFrontdeskPrompt,
   buildRunnerCommand,
@@ -28,6 +29,7 @@ import {
   extractStarterTemplateInfo,
   getAgyTranscriptPath,
   hasNonVoiceInputFiles,
+  isExplicitArtifactEditOrAnalysisDirective,
   parseRunnerJsonOutput,
   parseStudioDispatchContent,
   prepareVoiceAttachmentsForTurn,
@@ -36,6 +38,7 @@ import {
   redactSecrets,
   resolveAgyAppDataDir,
   resolveFfmpegBinary,
+  sanitizeWatchCustomerSummary,
   writeWatchStateAtomic,
   type RunnerTurnRequest,
   type WatchConfig,
@@ -3418,5 +3421,338 @@ describe('agent-bridge usage metering, transcript extraction, dirty retry & quot
       versionLabel: 'v0.1',
       relativeSandboxPath: 'deliverables/v0.1/智慧园区运维技术标_范本.md',
     })
+  })
+})
+
+describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full workspace space manifest', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!()
+    }
+  })
+
+  it('prevents spurious safety_net dispatch on negative-edit disclaimers and read-only how-to/consultation questions while preserving explicit revision directives', () => {
+    const falseCases = [
+      '第7章评分响应矩阵主要应核对哪些要素？本次只需文字解答即可，暂不需要修改文档。',
+      '请先不用改稿，仅文字回复说明第3章有哪些要点。',
+      '无需修改原稿，只需文字解答。',
+      '不改文档，帮我解释一下怎么算的。',
+      '如何把右侧文稿导出为 Word 或 PDF？',
+      '如何把右侧文稿导出为 Word 或 PDF？后续我随时补充要求方便吗？',
+      '你好，请问你们的工作时间是几点到几点？计费和月卡大概是怎么算的？',
+      '什么时候能完成？怎么导出比较方便吗？',
+      '【引用修订】第3节：本次仅文字回复解释一下这段的含义，暂不需要修改文档',
+      '如何修改第3章的内容？',
+      '这个地方能修改吗？',
+    ]
+    for (const msg of falseCases) {
+      expect(
+        isExplicitArtifactEditOrAnalysisDirective(msg),
+        `Expected false for Q&A/disclaimer: ${msg}`,
+      ).toBe(false)
+      expect(
+        detectSafetyNetDispatch(
+          [
+            {
+              seq: 3,
+              id: `evt_qa_${msg.length}`,
+              projectId: 'prj_qa_guard',
+              actor: { role: 'customer', id: 'gst_1' },
+              createdAt: new Date().toISOString(),
+              payload: { kind: 'text', body: msg, format: 'plain', attachments: [] },
+            },
+          ],
+          {
+            project: { workflowMode: 'direct', uploadUnlocked: true },
+            hasDeliverableOrWorkingArtifacts: true,
+            hasNonVoiceInputs: true,
+            workerRunningNow: false,
+          },
+        ),
+        `detectSafetyNetDispatch must return null for: ${msg}`,
+      ).toBeNull()
+    }
+
+    const trueCases = [
+      '请修改第3章技术方案，补充运维SLA指标',
+      '【引用修订】第3节：将响应时间调整为15分钟内',
+      '帮我把第2章组织架构补充完整并重新生成正文',
+      '不需要修改第1章，但请帮我修改第3章的报价表。',
+      '我不需要修改报价，只要帮我把第2章目录调整一下。',
+    ]
+    for (const msg of trueCases) {
+      expect(
+        isExplicitArtifactEditOrAnalysisDirective(msg),
+        `Expected true for explicit edit directive: ${msg}`,
+      ).toBe(true)
+    }
+  })
+
+  it('appendWorkspaceSpaceMapSection surfaces inputs/, working/, and deliverables/ even when shared/ is empty, deduplicates skipped+downloaded, excludes .ar-* internals, and instructs Frontdesk to read space files directly', () => {
+    const lines: string[] = []
+    appendWorkspaceSpaceMapSection(lines, {
+      sharedStudioCount: 0,
+      sharedCustomerCount: 0,
+      sharedFiles: [],
+      downloaded: [
+        {
+          fileId: 'fil_new_1',
+          area: 'inputs',
+          remotePath: 'rfp/招标要求.pdf',
+          localPath: '/tmp/prj_space/inputs/rfp/招标要求.pdf',
+          sha256: 'a'.repeat(64),
+          bytes: 4096,
+        },
+        {
+          fileId: 'fil_internal',
+          area: 'working',
+          remotePath: '.ar-studio-status.json',
+          localPath: '/tmp/prj_space/working/.ar-studio-status.json',
+          sha256: 'b'.repeat(64),
+          bytes: 120,
+        },
+        {
+          fileId: 'fil_spec_scratch',
+          area: 'working',
+          remotePath: 'specialists/tech_writer/draft.md',
+          localPath: '/tmp/prj_space/working/specialists/tech_writer/draft.md',
+          sha256: 'c'.repeat(64),
+          bytes: 256,
+        },
+        {
+          fileId: 'fil_voice',
+          area: 'inputs',
+          remotePath: 'voice/clip.webm',
+          localPath: '/tmp/prj_space/inputs/voice/clip.webm',
+          sha256: 'd'.repeat(64),
+          bytes: 512,
+        },
+      ],
+      skipped: [
+        // Duplicate of fil_new_1 by localPath should be deduplicated
+        {
+          fileId: 'fil_new_1',
+          area: 'inputs',
+          remotePath: 'rfp/招标要求.pdf',
+          localPath: '/tmp/prj_space/inputs/rfp/招标要求.pdf',
+          sha256: 'a'.repeat(64),
+          bytes: 4096,
+        },
+        // Previously synced file in inputs/ & deliverables/ MUST still be surfaced!
+        {
+          fileId: 'fil_prev_in',
+          area: 'inputs',
+          remotePath: '企业介绍.md',
+          localPath: '/tmp/prj_space/inputs/企业介绍.md',
+          sha256: 'e'.repeat(64),
+          bytes: 1024,
+        },
+        {
+          fileId: 'fil_prev_deliv',
+          area: 'deliverables',
+          remotePath: 'v0.1/方案初稿.md',
+          localPath: '/tmp/prj_space/deliverables/v0.1/方案初稿.md',
+          sha256: 'f'.repeat(64),
+          bytes: 2048,
+        },
+      ],
+    })
+
+    const rendered = lines.join('\n')
+    expect(rendered).toContain('## Workspace Space Map (Dual-Layer Spaces)')
+    expect(rendered).toContain('inputs/rfp/招标要求.pdf')
+    expect(rendered).toContain('inputs/企业介绍.md')
+    expect(rendered).toContain('deliverables/v0.1/方案初稿.md')
+    expect(rendered).toContain('共 2 个文件') // deduplicated count for inputs/!
+    expect(rendered).not.toContain('.ar-studio-status.json')
+    expect(rendered).not.toContain('specialists/tech_writer/draft.md')
+    expect(rendered).not.toContain('voice/clip.webm')
+
+    // Frontdesk prompt MUST instruct Frontdesk to inspect synced space files directly with read_file
+    const frontdeskPrompt = buildFrontdeskPrompt({
+      container: null,
+      project: {
+        id: 'prj_space_fd',
+        containerId: 'generic-v1',
+        subject: 'sub_1',
+        title: 'Space Auto-Read Project',
+        status: 'open',
+        workflowMode: 'direct',
+        paymentStatus: 'paid',
+        uploadUnlocked: true,
+        studioStatus: null,
+        usageSummary: null,
+        currentStageId: 'intake',
+        intakeData: {},
+        mountedVaultProfileId: null,
+        claimedBy: null,
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      sandboxDir: '/tmp/prj_space',
+      syncResult: {
+        projectId: 'prj_space_fd',
+        sandboxDir: '/tmp/prj_space',
+        projectMetadataPath: '/tmp/prj_space/project.json',
+        vaultProfilePath: null,
+        vaultItemsPath: null,
+        downloaded: [],
+        skipped: [
+          {
+            fileId: 'fil_prev_in',
+            area: 'inputs',
+            remotePath: 'dropped-notes.txt',
+            localPath: '/tmp/prj_space/inputs/dropped-notes.txt',
+            sha256: 'e'.repeat(64),
+            bytes: 320,
+          },
+        ],
+        vaultItemsCount: 0,
+        lastEventSeq: 1,
+      },
+      reason: 'customer_events',
+      newCustomerEvents: [],
+      conversationId: null,
+      priorHandledSeq: 0,
+      studioStatus: {
+        state: 'idle',
+        currentTaskType: null,
+        currentTaskSummary: null,
+        startedAt: null,
+        lastCompletedSummary: null,
+        lastCompletedAt: null,
+        lastStatus: null,
+        lastError: null,
+        workerTurnCount: 0,
+        queuedDispatch: false,
+        updatedAt: new Date().toISOString(),
+      },
+      workerRunningNow: false,
+      customInstructions: null,
+    })
+
+    expect(frontdeskPrompt).toContain('inputs/dropped-notes.txt')
+    expect(frontdeskPrompt).toContain('read_file')
+    expect(frontdeskPrompt).toContain('INSPECT SPACE FILES DIRECTLY')
+    expect(frontdeskPrompt).not.toContain('without reading extra schemas or heavy project files')
+  })
+
+  it('sanitizes customer-facing coordinator, team_activity, canvas_activity, and studioStatus summaries with zero internal token leaks', async () => {
+    expect(
+      sanitizeWatchCustomerSummary(
+        'Safety-net artifact edit dispatch: customer requested revisions/analysis on existing project artifacts — 修改第3章 fil_0611e862-7a5',
+      ),
+    ).toBe('修改第3章 当前文档')
+
+    expect(
+      sanitizeWatchCustomerSummary(
+        'Safety-net: customer requested revisions/analysis on existing project artifacts — 修改第3章',
+      ),
+    ).toBe('修改第3章')
+
+    expect(
+      sanitizeWatchCustomerSummary('已更新 协作草稿.md 与 标书.md'),
+    ).toBe('已更新 协作草稿 与 标书')
+
+    expect(
+      sanitizeWatchCustomerSummary(
+        'Wave wave_v1_revise_597 specialists completed. Merge outputs from working/specialists/ into deliverables/, publish via container_publish_deliverables, and resolve completed annotations via container_resolve_annotations.',
+      ),
+    ).not.toMatch(/Wave\s+|working\/specialists\/|container_publish_deliverables|Safety-net|\bfil_/i)
+
+    const secretToken = 'ar_brg_m1_sanitize_secret'
+    const server = new InMemoryContainerServer({
+      container: BID_DELIVERY_RECIPE_V1,
+      bridgeToken: secretToken,
+    })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-m1-sanitize-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_san', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Sanitization Check Project',
+        workflowMode: 'direct',
+        starterTemplate: {
+          templateId: 'case-san',
+          templateTitle: '模板',
+          filename: '方案.md',
+          contentMarkdown: '# 方案\n\n第3章内容',
+          openingMessage: '已就绪',
+          versionLabel: 'v0.1',
+        },
+      }),
+    })
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    // Customer sends an explicit edit request; Frontdesk intentionally leaves dispatch empty so safety-net + wave runs
+    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_san', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: '请修改第3章内容并补充量化指标' }),
+    })
+
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        workDir,
+        mode: 'dual',
+        emitCoordinatorReceipts: true,
+        useSse: false,
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => ({
+        exitCode: 0,
+        conversationId: `conv_${req.lane}_${req.dispatch?.specialistRole ?? 'fd'}`,
+        durationMs: 5,
+      }),
+    })
+    cleanups.push(() => daemon.stop())
+
+    await daemon.pollOnce({ waitForRuns: true })
+
+    const bridgeClient = new AgentBridgeClient({
+      baseUrl,
+      token: secretToken,
+      agentId: 'watch-agent-01',
+    })
+    const events = (await bridgeClient.getEvents(project.id)).events
+    const customerVisibleEventTexts: string[] = []
+    for (const evt of events) {
+      if (evt.payload.kind === 'coordinator_receipt' && evt.payload.summary) {
+        customerVisibleEventTexts.push(evt.payload.summary)
+      } else if (evt.payload.kind === 'team_activity') {
+        customerVisibleEventTexts.push(evt.payload.summary)
+      } else if (evt.payload.kind === 'canvas_activity' && evt.payload.summary) {
+        customerVisibleEventTexts.push(evt.payload.summary)
+      } else if (evt.payload.kind === 'agent_handoff') {
+        customerVisibleEventTexts.push(evt.payload.reason)
+      } else if (evt.payload.kind === 'agent_challenge') {
+        customerVisibleEventTexts.push(evt.payload.issueSummary)
+      }
+    }
+
+    expect(customerVisibleEventTexts.length).toBeGreaterThan(0)
+    const leakPattern = /Safety-net|Wave\s+|working\/specialists\/|container_publish_deliverables|\bfil_[a-zA-Z0-9-]+/i
+    for (const text of customerVisibleEventTexts) {
+      expect(text, `Leaked internal ops string in customer-facing event: ${text}`).not.toMatch(
+        leakPattern,
+      )
+    }
+
+    const projAfter = (await bridgeClient.listProjects()).projects.find((p) => p.id === project.id)
+    if (projAfter?.studioStatus?.summary) {
+      expect(projAfter.studioStatus.summary).not.toMatch(leakPattern)
+    }
   })
 })

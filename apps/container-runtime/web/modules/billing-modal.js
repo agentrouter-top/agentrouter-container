@@ -9,6 +9,7 @@ import {
   formatFullTime,
   formatYuan,
   formatYuanShort,
+  isPaygContainer,
   isZeroCostContainer,
 } from './state.js'
 
@@ -40,7 +41,7 @@ function friendlyMemberName(member) {
   if (member?.displayName) return member.displayName
   const id = String(member?.subject || '')
   if (!isOpaqueAccountId(id)) return id || '团队成员'
-  return id.startsWith('gst_') ? '访客成员' : '团队成员'
+  return id.startsWith('gst_') ? '体验成员' : '团队成员'
 }
 
 function discreetAccountHandle(id) {
@@ -177,7 +178,10 @@ function renderWalletAndPassTab(
   const sub = activeAccount?.activeSubscription || null
   const isOrg = activeAccount?.type === 'organization'
   const canManageActive = !isOrg || activeAccount?.role === 'owner' || activeAccount?.role === 'admin'
-  const zeroCost = isZeroCostContainer(definition) && billing?.billingMode !== 'payg'
+  const zeroCost =
+    isZeroCostContainer(definition) &&
+    billing?.billingMode !== 'payg' &&
+    !isPaygContainer(definition)
 
   // 1. Active Payer Card & Switcher
   const payerCard = makeEl('section', 'billing-payer-bar')

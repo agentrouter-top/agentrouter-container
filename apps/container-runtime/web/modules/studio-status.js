@@ -7,11 +7,12 @@ import {
   deriveStageList,
   formatBytes,
   getStudioStatus,
+  isPaygContainer,
   isProjectClosed,
   isUploadLocked,
   isZeroCostContainer,
 } from './state.js'
-import { isCanvasPreviewableFile } from './workspace-canvas.js'
+import { isCanvasPreviewableFile, isInternalAgentFile } from './workspace-canvas.js'
 
 const TASK_LABELS = {
   analyze: '资料分析与需求拆解',
@@ -183,10 +184,12 @@ export function renderStudioDrawerTabs(
     lbl.textContent = t.label
     btn.appendChild(lbl)
 
-    const countBadge = document.createElement('span')
-    countBadge.className = 'space-tab-count'
-    countBadge.textContent = String(t.count)
-    btn.appendChild(countBadge)
+    if (Number(t.count) > 0) {
+      const countBadge = document.createElement('span')
+      countBadge.className = 'space-tab-count'
+      countBadge.textContent = String(t.count)
+      btn.appendChild(countBadge)
+    }
 
     btn.addEventListener('click', () => {
       if (activeTab !== t.id) {
@@ -284,8 +287,8 @@ function buildDrawerFileRow({
   dlLink.href = downloadUrl
   dlLink.target = '_blank'
   dlLink.rel = 'noopener'
-  dlLink.title = '下载原件'
-  dlLink.textContent = '下载'
+  dlLink.title = '下载原文件'
+  dlLink.textContent = '下载原文件'
   actions.appendChild(dlLink)
 
   if (canDelete && typeof onDelete === 'function') {
@@ -333,7 +336,8 @@ function renderSharedSpacesPanel(
   const custHead = document.createElement('div')
   custHead.className = 'space-section-head'
   const custTitle = document.createElement('h4')
-  custTitle.textContent = `我的共享空间 (${customerFiles.length})`
+  custTitle.textContent =
+    customerFiles.length > 0 ? `我的共享资料 (${customerFiles.length})` : '我的共享资料'
   const custPill = document.createElement('span')
   custPill.className = 'space-scope-pill is-customer'
   custPill.textContent = '跨项目复用'
@@ -342,12 +346,13 @@ function renderSharedSpacesPanel(
 
   const helper = document.createElement('p')
   helper.className = 'space-helper-copy'
-  helper.textContent = '上传企业资质、历史业绩或常用模板，新建任何项目时 AI 团队均可自动读取'
+  helper.textContent = '支持 PDF、Word、Markdown、Excel、图片等，单文件不超过 50 MB；仅您本人跨项目可见'
   customerSection.appendChild(helper)
 
-  // Primary multi-file upload action
+  // Primary multi-file upload action + drag-drop zone
   const uploadWrap = document.createElement('div')
-  uploadWrap.className = 'space-upload-row'
+  uploadWrap.className = 'space-upload-row space-drop-target'
+  uploadWrap.dataset.dropScope = 'shared_customer'
 
   const fileInput = document.createElement('input')
   fileInput.type = 'file'
@@ -392,7 +397,7 @@ function renderSharedSpacesPanel(
     emptyTitle.textContent = '共享空间暂未存入资料'
     const emptySub = document.createElement('p')
     emptySub.className = 'space-empty-desc'
-    emptySub.textContent = '可直接上传营业执照、资质证书或过往业绩，或在「项目空间」中将文件一键存入共享。'
+    emptySub.textContent = '支持 PDF、Word、Markdown、Excel、图片等，单文件不超过 50 MB；仅您本人跨项目可见，新建项目时协作团队会自动读取。'
     empty.append(emptyTitle, emptySub)
     customerSection.appendChild(empty)
   } else {
@@ -463,16 +468,19 @@ export function renderStudioProgressDrawer(
     project,
     definition,
     files = [],
+    uploadingFiles = [],
     sharedSpaces = { studioFiles: [], customerFiles: [] },
     studioStatus,
     onSelectTab,
     onPurge,
     onOpenFileInCanvas,
     onPromoteProjectFile,
+    onUploadProjectFiles,
     onUploadSharedFiles,
     onDeleteSharedFile,
   },
 ) {
+  const visibleProjectFiles = (Array.isArray(files) ? files : []).filter((f) => !isInternalAgentFile(f))
   const studioCount = Array.isArray(sharedSpaces?.studioFiles) ? sharedSpaces.studioFiles.length : 0
   const customerCount = Array.isArray(sharedSpaces?.customerFiles)
     ? sharedSpaces.customerFiles.length
@@ -481,7 +489,7 @@ export function renderStudioProgressDrawer(
 
   renderStudioDrawerTabs(tabsEl, {
     activeTab,
-    projectFilesCount: files.length,
+    projectFilesCount: visibleProjectFiles.length,
     sharedFilesCount: sharedTotal,
     onSelectTab,
   })
@@ -511,7 +519,7 @@ export function renderStudioProgressDrawer(
     t.textContent = '当前尚未进入具体项目'
     const p = document.createElement('p')
     p.className = 'space-empty-desc'
-    p.textContent = '发起咨询或选择委托项目后，可在此查看项目进度与文件；也可以先切换到「共享空间」预先上传通用资料。'
+    p.textContent = '发送消息或直接拖拽文件进来，即可创建「项目空间」；也可以先切换到「共享空间」预先上传通用资料。'
     emptyWrap.append(t, p)
     containerEl.appendChild(emptyWrap)
     return
@@ -519,91 +527,100 @@ export function renderStudioProgressDrawer(
 
   const resolvedStudio = studioStatus || getStudioStatus(project)
   const isRunning = resolvedStudio?.state === 'running'
-  const zeroCost = isZeroCostContainer(definition)
+  const zeroCost = isZeroCostContainer(definition) && !isPaygContainer(definition)
+  const uploadLocked = isUploadLocked(project)
 
-  // 1. Background Studio live status card
-  const statusCard = document.createElement('div')
-  statusCard.className = `drawer-studio-card${isRunning ? ' is-running' : ''}`
-
-  const statusHead = document.createElement('div')
-  statusHead.className = 'drawer-studio-head'
-  statusHead.textContent = isRunning ? '后台工作室正在异步制作中' : '后台工作室当前待命'
-  statusCard.appendChild(statusHead)
-
-  const statusDesc = document.createElement('p')
-  statusDesc.className = 'drawer-studio-desc'
-  if (isRunning) {
-    statusDesc.textContent = formatStudioSummary(resolvedStudio)
-  } else if (isUploadLocked(project)) {
-    statusDesc.textContent = zeroCost
-      ? '当前处于需求沟通阶段，确认方案后即可上传材料并启动制作（内测期 ¥0）。'
-      : '当前处于方案沟通阶段，确认订单并付款后即可上传材料并启动制作。'
-  } else {
-    statusDesc.textContent = '前台顾问即时响应您的消息；需要耗时编制或修改时，后台工作室会自动接力制作。'
-  }
-  statusCard.appendChild(statusDesc)
-  containerEl.appendChild(statusCard)
-
-  // 2. Stage Progress List
-  const stagesSection = document.createElement('section')
-  stagesSection.className = 'drawer-section'
-  const stagesTitle = document.createElement('h4')
-  stagesTitle.textContent = '服务阶段进度'
-  stagesSection.appendChild(stagesTitle)
-
-  const stages = deriveStageList(definition, project)
-  const currentIdx = stages.findIndex((s) => s.id === project.currentStageId)
-  const list = document.createElement('ol')
-  list.className = 'stage-progress-list'
-
-  stages.forEach((stage, idx) => {
-    const li = document.createElement('li')
-    const isDone = project.status === 'completed' || (currentIdx > -1 && idx < currentIdx)
-    const isCurrent = project.status !== 'completed' && stage.id === project.currentStageId
-    li.className = `stage-progress-item${isCurrent ? ' is-current' : isDone ? ' is-done' : ''}`
-
-    const badge = document.createElement('span')
-    badge.className = 'stage-progress-dot'
-    badge.textContent = isDone ? '✓' : stage.id === 'consult' ? '聊' : String(idx + (stages[0]?.id === 'consult' ? 0 : 1))
-
-    const body = document.createElement('div')
-    body.className = 'stage-progress-body'
-    const name = document.createElement('div')
-    name.className = 'stage-progress-name'
-    name.textContent = stage.label
-    body.appendChild(name)
-    if (stage.description) {
-      const desc = document.createElement('div')
-      desc.className = 'stage-progress-desc'
-      desc.textContent = stage.description
-      body.appendChild(desc)
-    }
-
-    li.append(badge, body)
-    list.appendChild(li)
-  })
-  stagesSection.appendChild(list)
-  containerEl.appendChild(stagesSection)
-
-  // 3. Project Space Files (交付成稿 / 上传资料 / 过程稿) with 在线审阅 + 存入共享 + 下载
+  // 1. Project Space Files FIRST at the very top (0 billing/7-step stage clutter pushing files off-screen!)
   const filesSection = document.createElement('section')
-  filesSection.className = 'drawer-section'
+  filesSection.className = 'drawer-section is-first-section space-drop-target'
+  filesSection.dataset.dropScope = 'project'
+
   const filesHead = document.createElement('div')
   filesHead.className = 'space-section-head'
   const filesTitle = document.createElement('h4')
-  filesTitle.textContent = `项目空间文件 (${files.length})`
+  filesTitle.textContent =
+    visibleProjectFiles.length > 0 ? `项目空间文件 (${visibleProjectFiles.length})` : '项目空间文件'
   filesHead.appendChild(filesTitle)
+
+  if (!project.purgedAt && !isProjectClosed(project) && typeof onUploadProjectFiles === 'function') {
+    const projFileInput = document.createElement('input')
+    projFileInput.type = 'file'
+    projFileInput.multiple = true
+    projFileInput.id = 'project-space-file-input'
+    projFileInput.className = 'hidden'
+
+    const projUploadBtn = document.createElement('button')
+    projUploadBtn.type = 'button'
+    projUploadBtn.id = 'btn-upload-project-space'
+    projUploadBtn.className = 'btn btn-primary space-drawer-upload-mini'
+    projUploadBtn.textContent = '+ 上传到项目空间'
+    projUploadBtn.disabled = uploadLocked
+    projUploadBtn.addEventListener('click', () => projFileInput.click())
+
+    projFileInput.addEventListener('change', async (e) => {
+      const picked = Array.from(e.target.files || [])
+      e.target.value = ''
+      if (picked.length === 0) return
+      await onUploadProjectFiles(picked)
+    })
+
+    filesHead.append(projUploadBtn, projFileInput)
+  }
+
   filesSection.appendChild(filesHead)
 
+  const dropHint = document.createElement('p')
+  dropHint.className = 'space-helper-copy'
+  dropHint.textContent = uploadLocked
+    ? '当前处于咨询沟通阶段，确认方案后即可上传或拖拽文件到「项目空间」。'
+    : '支持直接拖拽文件放入「项目空间」，协作团队会自动读取并处理；点击文件即可在线预览。'
+  filesSection.appendChild(dropHint)
+
+  const persistedNames = new Set(
+    visibleProjectFiles.map((f) => String(f?.filename || '').trim().toLowerCase()).filter(Boolean),
+  )
+  const pendingUploads = (Array.isArray(uploadingFiles) ? uploadingFiles : []).filter((u) => {
+    if (!u || u.area === 'shared_customer') return false
+    if (u.status === 'done' && persistedNames.has(String(u.name || '').trim().toLowerCase())) {
+      return false
+    }
+    return true
+  })
+  if (pendingUploads.length > 0) {
+    const upList = document.createElement('div')
+    upList.className = 'drawer-file-list space-file-list'
+    for (const u of pendingUploads) {
+      const row = document.createElement('div')
+      row.className = `space-file-row is-uploading status-${u.status || 'uploading'}`
+      const head = document.createElement('div')
+      head.className = 'space-file-head'
+      const nameEl = document.createElement('div')
+      nameEl.className = 'drawer-file-name'
+      nameEl.textContent = u.name
+      const metaEl = document.createElement('div')
+      metaEl.className = 'drawer-file-meta'
+      metaEl.textContent =
+        u.status === 'error'
+          ? u.errorMessage || '上传失败'
+          : u.status === 'done'
+            ? '已同步'
+            : '上传中…'
+      head.append(nameEl, metaEl)
+      row.appendChild(head)
+      upList.appendChild(row)
+    }
+    filesSection.appendChild(upList)
+  }
+
   const areas = [
-    { key: 'deliverables', title: '交付成稿' },
-    { key: 'inputs', title: '上传资料' },
-    { key: 'working', title: '工作室过程稿' },
+    { key: 'deliverables', title: '交付成稿/' },
+    { key: 'inputs', title: '上传资料/' },
+    { key: 'working', title: '工作草稿/' },
   ]
 
   let hasAnyFile = false
   for (const area of areas) {
-    const areaFiles = files.filter((f) => f.area === area.key)
+    const areaFiles = visibleProjectFiles.filter((f) => f.area === area.key)
     if (areaFiles.length === 0) continue
     hasAnyFile = true
 
@@ -636,19 +653,89 @@ export function renderStudioProgressDrawer(
     filesSection.appendChild(stack)
   }
 
-  if (!hasAnyFile) {
-    const empty = document.createElement('p')
-    empty.className = 'muted small'
-    empty.textContent = isUploadLocked(project)
-      ? zeroCost
-        ? '确认方案后，可在此上传与管理项目材料。'
-        : '确认报价并付款后，可在此上传与管理招标材料。'
-      : '暂无上传或生成的文档文件。'
+  if (!hasAnyFile && pendingUploads.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'space-empty-card'
+    const emptyTitle = document.createElement('div')
+    emptyTitle.className = 'space-empty-title'
+    emptyTitle.textContent = '暂无项目文件'
+    const emptyDesc = document.createElement('p')
+    emptyDesc.className = 'space-empty-desc'
+    emptyDesc.textContent = uploadLocked
+      ? '确认方案后，可在此上传或拖拽项目材料。'
+      : '点击右上角「+ 上传到项目空间」或直接拖拽文件到此处。'
+    empty.append(emptyTitle, emptyDesc)
     filesSection.appendChild(empty)
   }
   containerEl.appendChild(filesSection)
 
-  // 4. Project Cleanup Action
+  // 2. Collapsible Stage Progress & Studio Status below files
+  const stageDetails = document.createElement('details')
+  stageDetails.className = 'drawer-stage-details drawer-section'
+  const stageSummary = document.createElement('summary')
+  stageSummary.className = 'drawer-stage-summary'
+  const curStageLabel = deriveStageDisplayLabel(definition, project, visibleProjectFiles)
+  stageSummary.textContent = isRunning
+    ? `服务阶段与进展 · ${curStageLabel}（制作中）`
+    : `服务阶段与进展 · ${curStageLabel}`
+  stageDetails.appendChild(stageSummary)
+
+  const statusCard = document.createElement('div')
+  statusCard.className = `drawer-studio-card${isRunning ? ' is-running' : ''}`
+  const statusHead = document.createElement('div')
+  statusHead.className = 'drawer-studio-head'
+  statusHead.textContent = isRunning ? '协作团队正在处理中' : '协作团队当前待命'
+  statusCard.appendChild(statusHead)
+
+  const statusDesc = document.createElement('p')
+  statusDesc.className = 'drawer-studio-desc'
+  if (isRunning) {
+    statusDesc.textContent = formatStudioSummary(resolvedStudio)
+  } else if (uploadLocked) {
+    statusDesc.textContent = zeroCost
+      ? '当前处于需求沟通阶段，确认方案后即可上传材料并启动制作。'
+      : '当前处于方案沟通阶段，确认订单并付款后即可上传材料并启动制作。'
+  } else {
+    statusDesc.textContent = '专属顾问即时响应您的消息；需要编制或修订文稿时，协作团队会自动接力推进。'
+  }
+  statusCard.appendChild(statusDesc)
+  stageDetails.appendChild(statusCard)
+
+  const stages = deriveStageList(definition, project)
+  const currentIdx = stages.findIndex((s) => s.id === project.currentStageId)
+  const list = document.createElement('ol')
+  list.className = 'stage-progress-list'
+
+  stages.forEach((stage, idx) => {
+    const li = document.createElement('li')
+    const isDone = project.status === 'completed' || (currentIdx > -1 && idx < currentIdx)
+    const isCurrent = project.status !== 'completed' && stage.id === project.currentStageId
+    li.className = `stage-progress-item${isCurrent ? ' is-current' : isDone ? ' is-done' : ''}`
+
+    const badge = document.createElement('span')
+    badge.className = 'stage-progress-dot'
+    badge.textContent = isDone ? '✓' : stage.id === 'consult' ? '聊' : String(idx + (stages[0]?.id === 'consult' ? 0 : 1))
+
+    const body = document.createElement('div')
+    body.className = 'stage-progress-body'
+    const name = document.createElement('div')
+    name.className = 'stage-progress-name'
+    name.textContent = stage.label
+    body.appendChild(name)
+    if (stage.description) {
+      const desc = document.createElement('div')
+      desc.className = 'stage-progress-desc'
+      desc.textContent = stage.description
+      body.appendChild(desc)
+    }
+
+    li.append(badge, body)
+    list.appendChild(li)
+  })
+  stageDetails.appendChild(list)
+  containerEl.appendChild(stageDetails)
+
+  // 3. Project Cleanup Action
   if (!project.purgedAt && typeof onPurge === 'function') {
     const dangerSection = document.createElement('section')
     dangerSection.className = 'drawer-section'

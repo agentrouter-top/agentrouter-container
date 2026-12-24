@@ -11,6 +11,8 @@ import {
   getFileExtension,
   isSharedSpaceScope,
 } from '../workspace-canvas.js'
+import { imagePreviewViewer } from './image-preview.js'
+import { textDataPreviewViewer } from './text-data-preview.js'
 
 let tiptapBundlePromise = null
 let docxBundlePromise = null
@@ -737,7 +739,7 @@ export function attachAnnotationPopover({
     chip.type = 'button'
     chip.className = `annotation-preset-chip tone-${preset.tone || 'accent'}`
     chip.dataset.presetId = preset.id
-    chip.title = preset.description || `1 键标记：${preset.label}`
+    chip.title = preset.description || `一键标记：${preset.label}`
     const dot = document.createElement('span')
     dot.className = 'annotation-chip-dot'
     dot.setAttribute('aria-hidden', 'true')
@@ -776,18 +778,30 @@ export function attachAnnotationPopover({
 
   let pendingSelection = null
   let timer = null
+  let scrollHideTimer = null
   let noteExpanded = false
+  let armedPresetId = null
   let submitting = false
   let interactingInside = false
 
   function resetNoteRow() {
     noteExpanded = false
+    armedPresetId = null
     noteInput.value = ''
+    noteInput.placeholder = '输入可选备注后，点击上方标签立即提交…'
     noteRow.classList.add('hidden')
     noteToggleBtn.classList.remove('is-active')
   }
 
   function hidePopover() {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    if (scrollHideTimer) {
+      clearTimeout(scrollHideTimer)
+      scrollHideTimer = null
+    }
     pendingSelection = null
     interactingInside = false
     popover.classList.add('hidden')
@@ -866,7 +880,8 @@ export function attachAnnotationPopover({
       return
     }
 
-    const rawText = sel.toString().replace(/\s+/g, ' ').trim()
+    const rawExact = sel.toString().trim()
+    const rawText = rawExact.replace(/\s+/g, ' ').trim()
     if (rawText.length < 2) {
       hidePopover()
       return
@@ -933,7 +948,25 @@ export function attachAnnotationPopover({
   noteInput.addEventListener('blur', () => {
     setTimeout(() => {
       interactingInside = false
+      const sel = window.getSelection()
+      if (!sel || sel.isCollapsed) {
+        hidePopover()
+      }
     }, 120)
+  })
+
+  noteInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      hidePopover()
+      return
+    }
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault()
+      const targetPreset =
+        chipButtons.find(({ preset }) => preset.id === armedPresetId) || chipButtons[0]
+      targetPreset?.chip?.click()
+    }
   })
 
   noteToggleBtn.addEventListener('click', (e) => {
@@ -948,48 +981,67 @@ export function attachAnnotationPopover({
     }
   })
 
+  async function submitPresetAnnotation(chip, preset) {
+    if (!pendingSelection || submitting) return
+    if (!canAnnotate()) {
+      onError?.('当前暂未进入项目上下文，请点击「引用到对话」发送给顾问')
+      return
+    }
+    const comment = noteInput.value.trim() || null
+    if (preset.requiresComment && !comment) {
+      if (!noteExpanded) {
+        noteExpanded = true
+        noteRow.classList.remove('hidden')
+        noteToggleBtn.classList.add('is-active')
+      }
+      noteInput.focus()
+      onError?.(`「${preset.label}」需要补充简短说明后再提交`)
+      return
+    }
+
+    // For revise/rewrite presets when comment is empty: 1st click opens/focuses optional inline note;
+    // 2nd click or Enter submits immediately (preserving requiresComment === false).
+    const isRevisePreset =
+      preset.intent === 'revise' || preset.id === 'revise' || preset.id === 'rewrite'
+    if (isRevisePreset && !comment && !noteExpanded && armedPresetId !== preset.id) {
+      armedPresetId = preset.id
+      noteExpanded = true
+      noteRow.classList.remove('hidden')
+      noteToggleBtn.classList.add('is-active')
+      noteInput.placeholder = `可选：补充${preset.label}要求（再点「${preset.label}」或按 Enter 直接提交）`
+      interactingInside = true
+      noteInput.focus()
+      return
+    }
+
+    submitting = true
+    chip.classList.add('is-submitting')
+    const snapshot = { ...pendingSelection }
+    try {
+      await onAnnotate?.({
+        preset,
+        comment,
+        selection: snapshot,
+      })
+      try {
+        window.getSelection()?.removeAllRanges()
+      } catch {
+        // ignore
+      }
+      hidePopover()
+    } catch (err) {
+      onError?.(err?.message || '批注提交失败，请重试')
+    } finally {
+      submitting = false
+      chip.classList.remove('is-submitting')
+    }
+  }
+
   for (const { chip, preset } of chipButtons) {
     chip.addEventListener('click', async (e) => {
       e.preventDefault()
       e.stopPropagation()
-      if (!pendingSelection || submitting) return
-      if (!canAnnotate()) {
-        onError?.('当前暂未进入项目上下文，请点击「引用到对话」发送给顾问')
-        return
-      }
-      const comment = noteInput.value.trim() || null
-      if (preset.requiresComment && !comment) {
-        if (!noteExpanded) {
-          noteExpanded = true
-          noteRow.classList.remove('hidden')
-          noteToggleBtn.classList.add('is-active')
-        }
-        noteInput.focus()
-        onError?.(`「${preset.label}」需要补充简短说明后再提交`)
-        return
-      }
-
-      submitting = true
-      chip.classList.add('is-submitting')
-      const snapshot = { ...pendingSelection }
-      try {
-        await onAnnotate?.({
-          preset,
-          comment,
-          selection: snapshot,
-        })
-        try {
-          window.getSelection()?.removeAllRanges()
-        } catch {
-          // ignore
-        }
-        hidePopover()
-      } catch (err) {
-        onError?.(err?.message || '批注提交失败，请重试')
-      } finally {
-        submitting = false
-        chip.classList.remove('is-submitting')
-      }
+      await submitPresetAnnotation(chip, preset)
     })
   }
 
@@ -1014,10 +1066,16 @@ export function attachAnnotationPopover({
   const onDocKeyUp = () => scheduleUpdate()
   const onSelectionChange = () => scheduleUpdate()
   const onViewportScroll = () => {
-    const liveSel = window.getSelection()
-    if ((liveSel && !liveSel.isCollapsed) || !popover.classList.contains('hidden')) {
-      scheduleUpdate()
-    }
+    if (popover.classList.contains('hidden')) return
+    if (scrollHideTimer) clearTimeout(scrollHideTimer)
+    scrollHideTimer = setTimeout(() => {
+      scrollHideTimer = null
+      if (!interactingInside) {
+        hidePopover()
+      } else {
+        scheduleUpdate()
+      }
+    }, 100)
   }
 
   document.addEventListener('mouseup', onDocMouseUp)
@@ -1029,6 +1087,7 @@ export function attachAnnotationPopover({
     hide: hidePopover,
     destroy() {
       if (timer) clearTimeout(timer)
+      if (scrollHideTimer) clearTimeout(scrollHideTimer)
       document.removeEventListener('mouseup', onDocMouseUp)
       document.removeEventListener('keyup', onDocKeyUp)
       document.removeEventListener('selectionchange', onSelectionChange)
@@ -1098,7 +1157,7 @@ function createAnnotationStatusCard(viewportEl, { presets, onJumpTimeline, onDis
     const jumpBtn = document.createElement('button')
     jumpBtn.type = 'button'
     jumpBtn.className = 'annotation-focus-jump-btn'
-    jumpBtn.textContent = '定位到时间线 ↗'
+    jumpBtn.textContent = '定位到原文'
     jumpBtn.addEventListener('click', () => {
       onJumpTimeline?.(annotation)
       hide()
@@ -1251,6 +1310,62 @@ export function normalizeMarkdownForDiff(text) {
     .join('\n')
 }
 
+function stripDiffBoilerplateComments(text) {
+  return normalizeMarkdownForDiff(text)
+    .replace(/<!--\s*(?:cover:start|cover:end|pagebreak)\s*-->/gi, '')
+    .replace(/^[ \t]*---pagebreak---[ \t]*$/gim, '')
+    .replace(/^\n+|\n+$/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+}
+
+function appendFormattedDiffTokens(targetEl, text) {
+  const tokenRe = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g
+  let lastIndex = 0
+  let match
+  tokenRe.lastIndex = 0
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      targetEl.appendChild(document.createTextNode(text.slice(lastIndex, match.index)))
+    }
+    const tok = match[0]
+    if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+      const strong = document.createElement('strong')
+      strong.textContent = tok.slice(2, -2)
+      targetEl.appendChild(strong)
+    } else if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
+      const code = document.createElement('code')
+      code.textContent = tok.slice(1, -1)
+      targetEl.appendChild(code)
+    } else {
+      targetEl.appendChild(document.createTextNode(tok))
+    }
+    lastIndex = match.index + tok.length
+  }
+  if (lastIndex < text.length) {
+    targetEl.appendChild(document.createTextNode(text.slice(lastIndex)))
+  }
+}
+
+function renderFormattedDiffLineContent(container, rawLine, isRemoved) {
+  const headingMatch = rawLine.match(/^(#{1,6})\s+(.*)$/)
+  const bulletMatch = !headingMatch ? rawLine.match(/^\s*[-*]\s+(.*)$/) : null
+  const cleanText = headingMatch
+    ? headingMatch[2]
+    : bulletMatch
+      ? `• ${bulletMatch[1]}`
+      : rawLine
+
+  if (isRemoved) {
+    const del = document.createElement('del')
+    appendFormattedDiffTokens(del, cleanText)
+    container.appendChild(del)
+    return { isHeading: Boolean(headingMatch), headingLevel: headingMatch ? headingMatch[1].length : 0 }
+  }
+
+  appendFormattedDiffTokens(container, cleanText)
+  return { isHeading: Boolean(headingMatch), headingLevel: headingMatch ? headingMatch[1].length : 0 }
+}
+
 function renderVersionDiffSurface({
   olderText,
   newerText,
@@ -1260,9 +1375,18 @@ function renderVersionDiffSurface({
   diffWords,
   onExitDiff,
 }) {
-  const normOlderText = normalizeMarkdownForDiff(olderText)
-  const normNewerText = normalizeMarkdownForDiff(newerText)
-  const changes = diffLines(normOlderText, normNewerText)
+  const normOlderText = stripDiffBoilerplateComments(olderText)
+  const normNewerText = stripDiffBoilerplateComments(newerText)
+  const rawChanges = diffLines(normOlderText, normNewerText)
+
+  // Suppress blank-only leading/trailing diff noise
+  const changes = rawChanges.filter((part, idx) => {
+    if ((part.added || part.removed) && !part.value.trim()) {
+      if (idx === 0 || idx === rawChanges.length - 1) return false
+    }
+    return true
+  })
+
   let addedLines = 0
   let removedLines = 0
 
@@ -1297,7 +1421,7 @@ function renderVersionDiffSurface({
   const exitBtn = document.createElement('button')
   exitBtn.type = 'button'
   exitBtn.className = 'btn btn-ghost canvas-diff-back-btn'
-  exitBtn.textContent = '返回文档视图'
+  exitBtn.textContent = '退出对比'
   exitBtn.addEventListener('click', () => onExitDiff?.())
 
   header.append(headLeft, exitBtn)
@@ -1311,12 +1435,14 @@ function renderVersionDiffSurface({
     const next = changes[i + 1]
 
     if (part.removed && next && next.added) {
-      const oldLines = part.value.replace(/\n$/, '').split('\n')
-      const newLines = next.value.replace(/\n$/, '').split('\n')
+      const oldLines = part.value.replace(/\n$/, '').split('\n').filter((l) => l.trim().length > 0)
+      const newLines = next.value.replace(/\n$/, '').split('\n').filter((l) => l.trim().length > 0)
       const paired = oldLines.length === 1 && newLines.length === 1
 
       if (paired) {
-        const { delFrag, addFrag } = buildInlineWordDiffFragment(oldLines[0], newLines[0], diffWords)
+        const cleanOld = oldLines[0].replace(/^#{1,6}\s+/, '').replace(/\*\*/g, '')
+        const cleanNew = newLines[0].replace(/^#{1,6}\s+/, '').replace(/\*\*/g, '')
+        const { delFrag, addFrag } = buildInlineWordDiffFragment(cleanOld, cleanNew, diffWords)
 
         const delRow = document.createElement('div')
         delRow.className = 'diff-line is-removed'
@@ -1346,10 +1472,12 @@ function renderVersionDiffSurface({
 
     const lines = part.value.replace(/\n$/, '').split('\n')
     for (const line of lines) {
-      if (!line && !part.added && !part.removed) {
-        const spacer = document.createElement('div')
-        spacer.className = 'diff-spacer'
-        body.appendChild(spacer)
+      if (!line.trim()) {
+        if (!part.added && !part.removed) {
+          const spacer = document.createElement('div')
+          spacer.className = 'diff-spacer'
+          body.appendChild(spacer)
+        }
         continue
       }
       const row = document.createElement('div')
@@ -1361,19 +1489,9 @@ function renderVersionDiffSurface({
 
       const content = document.createElement('span')
       content.className = 'diff-text'
-      const headingMatch = line.match(/^(#{1,6})\s+(.*)$/)
-      if (headingMatch) row.classList.add('is-heading')
-      if (part.removed) {
-        const del = document.createElement('del')
-        del.textContent = line
-        content.appendChild(del)
-      } else if (headingMatch) {
-        const mark = document.createElement('span')
-        mark.className = 'diff-md-mark'
-        mark.textContent = headingMatch[1]
-        content.append(mark, document.createTextNode(headingMatch[2]))
-      } else {
-        content.textContent = line
+      const fmt = renderFormattedDiffLineContent(content, line, Boolean(part.removed))
+      if (fmt.isHeading) {
+        row.classList.add('is-heading', `heading-lv-${fmt.headingLevel}`)
       }
 
       row.append(gutter, content)
@@ -1611,16 +1729,30 @@ const tiptapMarkdownViewer = {
             }),
           )
 
+          // Anchor inline pin at the enclosing textblock end so pins NEVER split Chinese words or break table/list DOM
+          let pinPos = to
+          try {
+            const resolved = doc.resolve(Math.min(to, doc.content.size))
+            for (let d = resolved.depth; d > 0; d -= 1) {
+              if (resolved.node(d).isTextblock) {
+                pinPos = resolved.end(d)
+                break
+              }
+            }
+          } catch {
+            pinPos = to
+          }
+
           decos.push(
             Decoration.widget(
-              to,
+              pinPos,
               () => {
                 const pin = document.createElement('button')
                 pin.type = 'button'
                 pin.className = `annotation-inline-pin tone-${tone} status-${status}${isFocused ? ' is-anchor-focus' : ''}`
                 pin.dataset.annotationId = annotation.id
                 pin.dataset.annotationStatus = status
-                pin.title = `${annotation.presetLabel}（${ANNOTATION_STATUS_LABELS[status] || status}）· 点击定位时间线`
+                pin.title = `${annotation.presetLabel}（${ANNOTATION_STATUS_LABELS[status] || status}）· 点击查看或定位`
 
                 const dot = document.createElement('span')
                 dot.className = 'annotation-inline-pin-dot'
@@ -1816,20 +1948,14 @@ const tiptapMarkdownViewer = {
     paperMeta.className = 'doc-paper-meta'
     const charCount = countChars(rawText)
     paperMeta.textContent = [
-      ctx.currentVersionLabel ? `版本 ${ctx.currentVersionLabel}` : null,
       `约 ${charCount.toLocaleString('zh-CN')} 字`,
       initialPlaceholderCount > 0
-        ? `含 ${initialPlaceholderCount} 处待替换项 · 划词即可 1 键批注或改稿`
-        : '划词即可 1 键批注或改稿',
+        ? `还有 ${initialPlaceholderCount} 处待完善项 · 划词即可一键批注或改稿`
+        : '划词即可一键批注或改稿',
     ]
       .filter(Boolean)
       .join(' · ')
     paperHeader.appendChild(paperMeta)
-
-    const activityStripEl = document.createElement('div')
-    activityStripEl.className = 'canvas-viewer-activity-strip hidden'
-    paperHeader.appendChild(activityStripEl)
-    renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
 
     const editorHost = document.createElement('div')
     editorHost.className = 'doc-tiptap-host'
@@ -2050,7 +2176,7 @@ const tiptapMarkdownViewer = {
     })
     actionsEl.appendChild(tocBtn)
 
-    // Draft Save bar (status pill + 保存草稿 button for project files)
+    // Draft Save bar (status pill shown ONLY when dirty or saving; button enabled when dirty)
     let draftStatusBadge = null
     let saveDraftBtn = null
     function syncDraftSaveUi() {
@@ -2058,16 +2184,17 @@ const tiptapMarkdownViewer = {
       if (savingDraft) {
         draftStatusBadge.textContent = '保存中…'
         draftStatusBadge.className = 'canvas-draft-status is-saving'
+        draftStatusBadge.classList.remove('hidden')
         saveDraftBtn.disabled = true
       } else if (hasUnsavedChanges) {
         draftStatusBadge.textContent = '未保存修改'
         draftStatusBadge.className = 'canvas-draft-status is-dirty'
+        draftStatusBadge.classList.remove('hidden')
         saveDraftBtn.disabled = false
         saveDraftBtn.classList.add('is-dirty')
       } else {
-        draftStatusBadge.textContent =
-          ctx.file.area === 'working' ? '草稿已保存' : '已同步'
-        draftStatusBadge.className = 'canvas-draft-status is-saved'
+        draftStatusBadge.textContent = ''
+        draftStatusBadge.className = 'canvas-draft-status is-saved hidden'
         saveDraftBtn.disabled = true
         saveDraftBtn.classList.remove('is-dirty')
       }
@@ -2090,7 +2217,9 @@ const tiptapMarkdownViewer = {
         hasUnsavedChanges = false
         ensureDiffButton()
         if (diffBtn && ctx.previousVersionLabel) {
-          diffBtn.querySelector('span').textContent = `对比 ${ctx.previousVersionLabel}`
+          diffBtn.querySelector('span').textContent = diffMode
+            ? '退出对比'
+            : `对比 ${ctx.previousVersionLabel}`
         }
         ctx.showToast?.(
           res.forkedFromArea ? '已保存为工作草稿（保留原版本用于对比）' : '草稿已保存',
@@ -2144,7 +2273,12 @@ const tiptapMarkdownViewer = {
       const { compareTarget, compareIsOlder, compareLabel } = getCompareInfo()
       if (!compareTarget) return
       diffMode = Boolean(nextMode)
-      if (diffBtn) diffBtn.classList.toggle('is-active', diffMode)
+      if (diffBtn) {
+        diffBtn.classList.toggle('is-active', diffMode)
+        const spanEl = diffBtn.querySelector('span')
+        if (spanEl) spanEl.textContent = diffMode ? '退出对比' : `对比 ${compareLabel}`
+      }
+      ctx.onDiffModeChange?.(diffMode)
       popoverCtrl.hide()
       statusCardCtrl.hide()
 
@@ -2223,6 +2357,18 @@ const tiptapMarkdownViewer = {
       className: 'canvas-tool-btn is-primary-tool',
       download: true,
     })
+    exportWordLink.addEventListener('click', (e) => {
+      popoverCtrl.hide()
+      statusCardCtrl.hide()
+      const liveMd = isSharedReadOnly ? rawText : serializeEditorHtmlToGfm(editor.getHTML(), bundle)
+      const livePlaceholders = (liveMd.match(PLACEHOLDER_REGEX) || []).filter(isRealPlaceholderToken).length
+      if (livePlaceholders > 0 && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+        const ok = window.confirm(
+          `当前文稿仍有 ${livePlaceholders} 处待完善项尚未补充，确认仍要导出 Word 吗？`,
+        )
+        if (!ok) e.preventDefault()
+      }
+    })
     actionsEl.appendChild(exportWordLink)
 
     // Print / PDF
@@ -2233,6 +2379,8 @@ const tiptapMarkdownViewer = {
       title: '打印或另存为 A4 PDF',
     })
     printBtn.addEventListener('click', () => {
+      popoverCtrl.hide()
+      statusCardCtrl.hide()
       triggerCleanDocumentPrint({
         title: ctx.file.filename.replace(/\.[^.]+$/, ''),
         versionLabel: ctx.currentVersionLabel,
@@ -2244,11 +2392,15 @@ const tiptapMarkdownViewer = {
     // Download original
     const downloadLink = makeToolbarLink({
       id: 'btn-canvas-download',
-      label: '原件',
+      label: '下载原文件',
       href: ctx.getDownloadUrl(ctx.file.id),
       iconPath: 'M10 4v8.5M6.5 9.5L10 13l3.5-3.5M4.5 15.5h11',
       title: '下载原始文件',
       download: true,
+    })
+    downloadLink.addEventListener('click', () => {
+      popoverCtrl.hide()
+      statusCardCtrl.hide()
     })
     actionsEl.appendChild(downloadLink)
 
@@ -2387,7 +2539,6 @@ const tiptapMarkdownViewer = {
 
     function setCanvasActivity(activities) {
       currentCanvasActivities = Array.isArray(activities) ? [...activities] : []
-      renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
       if (canvasActivityKey && editor?.view) {
         try {
           editor.view.dispatch(
@@ -2454,20 +2605,14 @@ const docxPreviewViewer = {
     const stage = document.createElement('div')
     stage.className = 'docx-preview-stage'
 
-    const activityStripEl = document.createElement('div')
-    activityStripEl.className = 'canvas-viewer-activity-strip hidden'
-
     const styleHost = document.createElement('div')
     styleHost.className = 'docx-preview-styles'
     const bodyHost = document.createElement('div')
     bodyHost.className = 'docx-preview-body'
 
-    stage.append(activityStripEl, styleHost, bodyHost)
+    stage.append(styleHost, bodyHost)
     viewport.appendChild(stage)
     container.replaceChildren(viewport)
-
-    let currentCanvasActivities = Array.isArray(ctx.canvasActivities) ? [...ctx.canvasActivities] : []
-    renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
 
     await renderAsync(arrayBuffer, bodyHost, styleHost, {
       className: 'ar-docx',
@@ -2698,10 +2843,7 @@ const docxPreviewViewer = {
         currentAnnotations = Array.isArray(nextList) ? [...nextList] : []
         renderDocxSectionBadges()
       },
-      setCanvasActivity(activities) {
-        currentCanvasActivities = Array.isArray(activities) ? [...activities] : []
-        renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
-      },
+      setCanvasActivity() {},
       destroy() {
         ro.disconnect()
         popoverCtrl.destroy()
@@ -2744,14 +2886,9 @@ const pdfJsViewer = {
     const viewport = document.createElement('div')
     viewport.className = 'doc-paper-viewport is-pdf-viewport'
 
-    const activityStripEl = document.createElement('div')
-    activityStripEl.className = 'canvas-viewer-activity-strip hidden'
-    let currentCanvasActivities = Array.isArray(ctx.canvasActivities) ? [...ctx.canvasActivities] : []
-    renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
-
     const pagesWrap = document.createElement('div')
     pagesWrap.className = 'pdf-pages-stack'
-    viewport.append(activityStripEl, pagesWrap)
+    viewport.appendChild(pagesWrap)
     container.replaceChildren(viewport)
 
     const presets =
@@ -3033,10 +3170,7 @@ const pdfJsViewer = {
         currentAnnotations = Array.isArray(nextList) ? [...nextList] : []
         renderPdfPageBadges()
       },
-      setCanvasActivity(activities) {
-        currentCanvasActivities = Array.isArray(activities) ? [...activities] : []
-        renderCanvasActivityStrip(activityStripEl, currentCanvasActivities)
-      },
+      setCanvasActivity() {},
       destroy() {
         destroyed = true
         renderPass += 1
@@ -3057,4 +3191,6 @@ export function registerDocumentViewers(registerFn) {
   registerFn(tiptapMarkdownViewer)
   registerFn(docxPreviewViewer)
   registerFn(pdfJsViewer)
+  registerFn(imagePreviewViewer)
+  registerFn(textDataPreviewViewer)
 }
