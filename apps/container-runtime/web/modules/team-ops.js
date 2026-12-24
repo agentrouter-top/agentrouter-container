@@ -1,53 +1,117 @@
-// Generic Multi-Agent Workroom UX Components:
-//   - Coordinator Receipt Card (`#coordinator-receipt-card`)
-//   - Live Team Bar (`#live-team-bar`)
-//   - Expandable Live Ops Feed (`#live-ops-feed`)
+// Generic Multi-Agent Workroom UX Components (3-Tier Presentation):
+//   - L1 Ephemeral Inline Status (`#coordinator-receipt-card.l1-inline-status`)
+//   - L2 Collapsible Teamwork Summary Bar (`#live-team-bar`)
+//   - L2 Bounded Expandable Teamwork Trace (`#live-ops-feed`)
 // 100% domain-agnostic: reads specialist definitions exclusively from `definition?.agentProfile?.specialists`.
 
 import { formatTime } from './state.js'
 
 export const COORDINATOR_STAGES = [
-  { id: 'received', label: '已接收' },
-  { id: 'triaging', label: '分诊中' },
-  { id: 'dispatching', label: '调度专才协同' },
-  { id: 'replying', label: '组织回复' },
+  { id: 'received', label: '正在接收需求' },
+  { id: 'triaging', label: '正在查看需求' },
+  { id: 'dispatching', label: '协作团队处理中' },
+  { id: 'replying', label: '正在整理回复' },
 ]
 
 export const SPECIALIST_STATE_LABELS = {
   idle: '待命',
-  queued: '排队',
-  working: '工作中',
-  reviewing: '质检复核',
-  rejected: '打回重写',
-  revising: '打回重写',
+  queued: '排队中',
+  working: '处理中',
+  reviewing: '合规复核中',
+  rejected: '需退回修改',
+  revising: '修订中',
   done: '已完成',
-  error: '异常',
+  error: '处理异常',
 }
 
 export const CANVAS_ACTION_LABELS = {
   reading: '查阅中',
   editing: '正在修订',
-  reviewing: '质检复核中',
+  reviewing: '合规复核中',
   diff_ready: '新版可对比',
   idle: '已就绪',
 }
 
 export const CHALLENGE_OUTCOME_LABELS = {
-  rejected: '质检打回',
-  rewrite_requested: '要求重写',
+  rejected: '质检退回',
+  rewrite_requested: '要求修订',
   verified: '复核通过',
   resolved: '问题已闭环',
 }
 
+export function sanitizeCustomerText(raw, options = {}) {
+  if (raw === null || raw === undefined) return ''
+  let text = String(raw)
+  if (!text.trim()) return ''
+
+  const fileMap = options.fileMap instanceof Map ? options.fileMap : null
+  const stripMdExt = options.stripMdExt !== false
+
+  // Strip internal Safety-net prompt leaks
+  text = text.replace(
+    /Safety-net[^:\n：]*[:：]?\s*(?:customer requested revisions\/analysis on existing project artifacts\s*[—–-]\s*)?/gi,
+    '',
+  )
+
+  // Strip internal Wave / MCP dispatch log boilerplate
+  text = text.replace(/Wave\s+[a-zA-Z0-9_-]+\s+specialists\s+completed\.?\s*/gi, '')
+  text = text.replace(/Merge outputs from\s+working\/specialists\/[^\n.;。；]*[.;。；]?\s*/gi, '')
+  text = text.replace(/publish via\s+container_[a-z_]+[^\n.;。；]*[.;。；]?\s*/gi, '')
+  text = text.replace(/\bWave\s+[a-zA-Z0-9_-]+\b/gi, '')
+
+  // Strip internal sandbox/workspace subpaths
+  text = text.replace(/working\/specialists\/[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*/gi, '')
+  text = text.replace(/(?:^|[\s(（"'“])(?:working|deliverables|inputs)\/(?:v\d+(?:\.\d+)*\/)?/gi, (m) => {
+    const first = m[0]
+    return /[\s(（"'“]/.test(first) ? first : ''
+  })
+
+  // Strip MCP tool names
+  text = text.replace(/\bcontainer_[a-z_]+\b/gi, '')
+
+  // Replace raw internal file IDs (`fil_...`) with friendly name or generic label
+  text = text.replace(/\bfil_[a-zA-Z0-9-]+\b/g, (id) => {
+    const mapped = fileMap?.get(id)
+    if (mapped) {
+      return stripMdExt ? mapped.replace(/\.(?:md|markdown)$/i, '') : mapped
+    }
+    return '当前文档'
+  })
+
+  // Strip raw parenthesized or backticked snake_case role/tool slugs: (`tech_writer`), `bid_analyst`
+  text = text.replace(/\s*[（(]\s*`[a-z][a-z0-9_]*`\s*[）)]/g, '')
+  text = text.replace(/`[a-z][a-z0-9_]*`/g, '')
+
+  // Strip raw .md / .markdown extensions in prose titles/filenames when requested
+  if (stripMdExt) {
+    text = text.replace(/([\u4e00-\u9fffA-Za-z0-9_-]+)\.(?:md|markdown)(?![\w.])/gi, '$1')
+  }
+
+  // Clean up dangling artifacts left after stripping
+  text = text.replace(/[（(]\s*[)）]/g, '')
+  text = text.replace(/\s{2,}/g, ' ')
+  text = text.replace(/\s+([，。、；：！？,.;:!?])/g, '$1')
+  text = text.replace(/[:：]\s*$/g, '')
+  text = text.trim()
+
+  return text
+}
+
 export function formatElapsedCompact(startedAtIso, nowMs = Date.now()) {
-  if (!startedAtIso) return '0s'
+  if (!startedAtIso) return '已耗时 0 秒'
   const startMs = Date.parse(startedAtIso)
-  if (!Number.isFinite(startMs)) return '0s'
+  if (!Number.isFinite(startMs)) return '已耗时 0 秒'
   const diffSec = Math.max(0, Math.floor((nowMs - startMs) / 1000))
-  if (diffSec < 60) return `${diffSec}s`
+  if (diffSec < 60) return `已耗时 ${diffSec} 秒`
   const m = Math.floor(diffSec / 60)
   const s = diffSec % 60
-  return `${m}m ${String(s).padStart(2, '0')}s`
+  return s === 0 ? `已耗时 ${m} 分` : `已耗时 ${m} 分 ${s} 秒`
+}
+
+function resolveCalmTone(rawTone, state, canChallenge) {
+  if (state === 'rejected') return 'reject'
+  if (rawTone === 'reject' || canChallenge) return 'twilight'
+  return rawTone || 'neutral'
 }
 
 export function resolveSpecialistDirectory(definition, studioStatus, events = []) {
@@ -64,7 +128,8 @@ export function resolveSpecialistDirectory(definition, studioStatus, events = []
       label: spec.label || spec.shortRole || spec.id,
       shortRole: spec.shortRole || spec.label || spec.id,
       description: spec.description || '',
-      tone: spec.tone || 'neutral',
+      tone: resolveCalmTone(spec.tone || 'neutral', 'idle', spec.canChallenge),
+      baseTone: spec.tone || 'neutral',
       canChallenge: Boolean(spec.canChallenge),
     })
   }
@@ -79,10 +144,11 @@ export function resolveSpecialistDirectory(definition, studioStatus, events = []
     const created = {
       id: role,
       role,
-      label: fallbackLabel || `专才 (${role})`,
-      shortRole: fallbackLabel || role,
+      label: fallbackLabel || '协作专员',
+      shortRole: fallbackLabel || '协作专员',
       description: '',
       tone: 'neutral',
+      baseTone: 'neutral',
       canChallenge: false,
     }
     byId.set(role, created)
@@ -138,12 +204,12 @@ export function deriveTeamState({
     })
   }
 
-  // Fold historical events in order so live team bar reflects latest activity per specialist
   const opsFeed = []
   const canvasActivityByAgent = new Map()
   let latestCustomerTurnSeq = 0
   let latestCustomerTurnAt = null
   let latestSubstantiveAgentSeq = 0
+  let latestSubstantiveAgentAt = null
   let latestReceiptEvent = null
 
   for (const evt of events || []) {
@@ -161,6 +227,7 @@ export function deriveTeamState({
       (p.kind === 'text' || p.kind === 'card' || p.kind === 'annotation_resolution')
     ) {
       latestSubstantiveAgentSeq = evt.seq
+      latestSubstantiveAgentAt = evt.createdAt
     }
 
     if (p.kind === 'coordinator_receipt') {
@@ -169,22 +236,27 @@ export function deriveTeamState({
       const entry = runtimeByRole.get(p.agentRole) || {
         id: p.agentRole,
         role: p.agentRole,
-        label: p.agentLabel || p.agentRole,
-        shortRole: p.agentLabel || p.agentRole,
+        label: p.agentLabel || '协作专员',
+        shortRole: p.agentLabel || '协作专员',
         tone: 'neutral',
+        baseTone: 'neutral',
         canChallenge: false,
       }
+      const nextState = p.status || 'working'
+      const cleanSummary = sanitizeCustomerText(p.summary || entry.summary || '')
+      const cleanSection = sanitizeCustomerText(p.targetSection || p.targetScope || entry.targetSection || '')
       runtimeByRole.set(p.agentRole, {
         ...entry,
         label: p.agentLabel || entry.label,
-        state: p.status || 'working',
+        state: nextState,
+        tone: resolveCalmTone(entry.baseTone, nextState, entry.canChallenge),
         targetFileId: p.targetFileId || entry.targetFileId || null,
-        targetSection: p.targetSection || p.targetScope || entry.targetSection || '',
+        targetSection: cleanSection,
         annotationIds: Array.isArray(p.annotationIds) ? p.annotationIds : entry.annotationIds || [],
-        summary: p.summary || entry.summary || '',
+        summary: cleanSummary,
         updatedAt: evt.createdAt,
       })
-      if (p.status === 'done' || p.status === 'error') {
+      if (nextState === 'done' || nextState === 'error') {
         canvasActivityByAgent.delete(p.agentRole)
       }
       opsFeed.push({
@@ -194,16 +266,18 @@ export function deriveTeamState({
         createdAt: evt.createdAt,
         agentRole: p.agentRole,
         agentLabel: p.agentLabel || entry.label,
-        tone: entry.tone || 'neutral',
-        status: p.status,
+        tone: resolveCalmTone(entry.baseTone, nextState, entry.canChallenge),
+        status: nextState,
         targetFileId: p.targetFileId || null,
-        targetSection: p.targetSection || p.targetScope || '',
+        targetSection: cleanSection,
         annotationIds: p.annotationIds || [],
-        summary: p.summary,
+        summary: cleanSummary,
       })
     } else if (p.kind === 'agent_handoff') {
       const fromSpec = directory.get(p.fromRole)
       const toSpec = directory.get(p.toRole)
+      const cleanSection = sanitizeCustomerText(p.targetSection || '')
+      const cleanReason = sanitizeCustomerText(p.reason || '')
       opsFeed.push({
         id: evt.id || `seq_${evt.seq}`,
         seq: evt.seq,
@@ -213,14 +287,17 @@ export function deriveTeamState({
         fromLabel: p.fromLabel || fromSpec?.label || p.fromRole,
         toRole: p.toRole,
         toLabel: p.toLabel || toSpec?.label || p.toRole,
-        targetSection: p.targetSection || '',
+        targetSection: cleanSection,
         targetFileId: Array.isArray(p.artifactIds) && p.artifactIds.length > 0 ? p.artifactIds[0] : null,
-        reason: p.reason,
+        reason: cleanReason,
       })
     } else if (p.kind === 'agent_challenge') {
       const challengerSpec = directory.get(p.challengerRole)
       const targetSpec = directory.get(p.targetRole)
       const targetEntry = runtimeByRole.get(p.targetRole)
+      const cleanIssue = sanitizeCustomerText(p.issueSummary || '')
+      const cleanRewrite = sanitizeCustomerText(p.rewriteInstruction || '')
+      const cleanSection = sanitizeCustomerText(p.targetSection || '')
       if (targetEntry) {
         const nextState =
           p.outcome === 'rejected' || p.outcome === 'rewrite_requested'
@@ -231,9 +308,10 @@ export function deriveTeamState({
         runtimeByRole.set(p.targetRole, {
           ...targetEntry,
           state: nextState,
+          tone: resolveCalmTone(targetEntry.baseTone, nextState, targetEntry.canChallenge),
           targetFileId: p.targetFileId || targetEntry.targetFileId || null,
-          targetSection: p.targetSection || targetEntry.targetSection || '',
-          summary: p.rewriteInstruction || p.issueSummary || targetEntry.summary,
+          targetSection: cleanSection || targetEntry.targetSection || '',
+          summary: cleanRewrite || cleanIssue || targetEntry.summary,
           round: p.round || targetEntry.round,
           updatedAt: evt.createdAt,
         })
@@ -251,23 +329,26 @@ export function deriveTeamState({
         severity: p.severity || 'major',
         round: p.round || 1,
         targetFileId: p.targetFileId || null,
-        targetSection: p.targetSection || '',
-        issueSummary: p.issueSummary,
-        rewriteInstruction: p.rewriteInstruction || '',
+        targetSection: cleanSection,
+        issueSummary: cleanIssue,
+        rewriteInstruction: cleanRewrite,
       })
     } else if (p.kind === 'canvas_activity') {
       const spec = directory.get(p.agentRole)
+      const cleanFilename = sanitizeCustomerText(p.filename || '')
+      const cleanSection = sanitizeCustomerText(p.sectionTitle || '')
+      const cleanSummary = sanitizeCustomerText(p.summary || '')
       const item = {
         agentRole: p.agentRole,
         agentLabel: p.agentLabel || spec?.label || p.agentRole,
-        tone: spec?.tone || 'neutral',
+        tone: resolveCalmTone(spec?.baseTone, p.action === 'reviewing' ? 'reviewing' : 'working', spec?.canChallenge),
         action: p.action,
         targetKind: p.targetKind || 'file',
         targetId: p.targetId || null,
-        filename: p.filename || '',
-        sectionTitle: p.sectionTitle || '',
+        filename: cleanFilename,
+        sectionTitle: cleanSection,
         annotationIds: Array.isArray(p.annotationIds) ? p.annotationIds : [],
-        summary: p.summary || '',
+        summary: cleanSummary,
         updatedAt: evt.createdAt,
       }
       if (p.action === 'idle') {
@@ -280,7 +361,7 @@ export function deriveTeamState({
         runtimeByRole.set(p.agentRole, {
           ...rt,
           targetFileId: p.targetId || rt.targetFileId || null,
-          targetSection: p.sectionTitle || rt.targetSection || '',
+          targetSection: cleanSection || rt.targetSection || '',
           updatedAt: evt.createdAt,
         })
       }
@@ -301,14 +382,14 @@ export function deriveTeamState({
         kind: 'file_updated',
         createdAt: evt.createdAt,
         fileId: p.fileId,
-        filename: p.filename,
+        filename: sanitizeCustomerText(p.filename || ''),
         area: p.area || 'deliverables',
         version: p.version || '',
         previousFileId: p.previousFileId || null,
         previousVersion: p.previousVersion || '',
         agentRole: p.agentRole || null,
         agentLabel: p.agentLabel || spec?.label || '',
-        summary: p.summary || '',
+        summary: sanitizeCustomerText(p.summary || ''),
       })
     }
   }
@@ -320,41 +401,47 @@ export function deriveTeamState({
       const base = runtimeByRole.get(s.role) || {
         id: s.role,
         role: s.role,
-        label: s.label || s.role,
-        shortRole: s.label || s.role,
+        label: s.label || '协作专员',
+        shortRole: s.label || '协作专员',
         tone: 'neutral',
+        baseTone: 'neutral',
         canChallenge: false,
       }
+      const nextState = s.state || base.state || 'idle'
+      const nextTone = resolveCalmTone(base.baseTone, nextState, base.canChallenge)
+      const cleanSection = sanitizeCustomerText(s.targetSection ?? base.targetSection ?? '')
+      const cleanSummary = sanitizeCustomerText(s.summary ?? base.summary ?? '')
       runtimeByRole.set(s.role, {
         ...base,
         label: s.label || base.label,
-        state: s.state || base.state || 'idle',
+        state: nextState,
+        tone: nextTone,
         targetFileId: s.targetFileId ?? base.targetFileId ?? null,
-        targetSection: s.targetSection ?? base.targetSection ?? '',
+        targetSection: cleanSection,
         annotationIds: Array.isArray(s.annotationIds) ? s.annotationIds : base.annotationIds || [],
-        summary: s.summary ?? base.summary ?? '',
+        summary: cleanSummary,
         round: s.round ?? base.round ?? null,
         updatedAt: s.updatedAt || base.updatedAt || null,
       })
 
-      if (s.state === 'idle' || s.state === 'done' || s.state === 'error') {
+      if (nextState === 'idle' || nextState === 'done' || nextState === 'error') {
         canvasActivityByAgent.delete(s.role)
       } else if (
         s.targetFileId &&
-        (s.state === 'working' || s.state === 'reviewing' || s.state === 'revising')
+        (nextState === 'working' || nextState === 'reviewing' || nextState === 'revising')
       ) {
         if (!canvasActivityByAgent.has(s.role)) {
           canvasActivityByAgent.set(s.role, {
             agentRole: s.role,
             agentLabel: s.label || base.label,
-            tone: base.tone || 'neutral',
-            action: s.state === 'reviewing' ? 'reviewing' : 'editing',
+            tone: nextTone,
+            action: nextState === 'reviewing' ? 'reviewing' : 'editing',
             targetKind: 'file',
             targetId: s.targetFileId,
             filename: '',
-            sectionTitle: s.targetSection || '',
+            sectionTitle: cleanSection,
             annotationIds: Array.isArray(s.annotationIds) ? s.annotationIds : [],
-            summary: s.summary || '',
+            summary: cleanSummary,
             updatedAt: s.updatedAt || null,
           })
         }
@@ -366,53 +453,68 @@ export function deriveTeamState({
     canvasActivityByAgent.clear()
   }
 
-  // If studioStatus is idle and activeWave is completed/absent, keep completed state for specialists
-  // that finished in this project, otherwise idle.
   const specialists = Array.from(runtimeByRole.values())
   const activeSpecialists = specialists.filter((s) =>
     ['queued', 'working', 'reviewing', 'rejected', 'revising'].includes(s.state),
   )
 
-  // Determine active coordinator receipt card
+  // L1 Ephemeral Turn Status:
+  // MUST return null whenever latestSubstantiveAgentSeq >= latestCustomerTurnSeq
+  // (unless explicitly awaitingFrontdesk === true with no reply after it, i.e. an active in-flight send).
   const hasUnansweredCustomerTurn =
     latestCustomerTurnSeq > 0 && latestCustomerTurnSeq > latestSubstantiveAgentSeq
+  const hasReplyCoveringTurn =
+    latestSubstantiveAgentSeq > 0 && latestSubstantiveAgentSeq >= latestCustomerTurnSeq
+  const receiptStartedAfterLastReply =
+    Boolean(coordinatorReceiptState?.startedAt) &&
+    (!latestSubstantiveAgentAt ||
+      Date.parse(coordinatorReceiptState.startedAt) > Date.parse(latestSubstantiveAgentAt))
+  const awaitingWithoutReply =
+    Boolean(awaitingFrontdesk) &&
+    (!hasReplyCoveringTurn || Boolean(coordinatorReceiptState?.inFlight) || receiptStartedAfterLastReply)
+
+  const showReceiptCard = hasUnansweredCustomerTurn || awaitingWithoutReply
+
   const receiptEventIsFresh =
     latestReceiptEvent &&
     latestReceiptEvent.seq > latestSubstantiveAgentSeq &&
     (!latestReceiptEvent.payload?.replyToSeq ||
       latestReceiptEvent.payload.replyToSeq >= latestCustomerTurnSeq)
 
-  const liveStage =
-    coordinatorReceiptState?.stage ||
-    studioStatus?.coordinatorStage ||
-    (receiptEventIsFresh ? latestReceiptEvent.payload.stage : null) ||
-    (awaitingFrontdesk || hasUnansweredCustomerTurn ? 'received' : null)
-
-  const showReceiptCard =
-    Boolean(liveStage) &&
-    (awaitingFrontdesk || hasUnansweredCustomerTurn || Boolean(coordinatorReceiptState?.active))
+  const liveStage = showReceiptCard
+    ? coordinatorReceiptState?.stage ||
+      (receiptEventIsFresh ? latestReceiptEvent.payload.stage : null) ||
+      studioStatus?.coordinatorStage ||
+      'received'
+    : null
 
   const coordinatorLabel = definition?.agentProfile?.coordinatorLabel || '专属顾问'
-  const coordinatorReceipt = showReceiptCard
-    ? {
-        stage: liveStage,
-        coordinatorLabel,
-        summary:
-          coordinatorReceiptState?.summary ||
-          (receiptEventIsFresh ? latestReceiptEvent.payload.summary : '') ||
-          '',
-        specialistCount:
-          coordinatorReceiptState?.specialistCount ??
-          (receiptEventIsFresh ? latestReceiptEvent.payload.specialistCount : undefined) ??
-          activeSpecialists.length,
-        startedAt:
-          coordinatorReceiptState?.startedAt ||
-          latestCustomerTurnAt ||
-          (receiptEventIsFresh ? latestReceiptEvent.createdAt : null) ||
-          new Date().toISOString(),
-        activeSpecialists,
-      }
-    : null
+  const coordinatorReceipt =
+    showReceiptCard && liveStage
+      ? {
+          stage: liveStage,
+          coordinatorLabel,
+          summary: sanitizeCustomerText(
+            coordinatorReceiptState?.summary ||
+              (receiptEventIsFresh ? latestReceiptEvent.payload.summary : '') ||
+              '',
+          ),
+          specialistCount:
+            coordinatorReceiptState?.specialistCount ??
+            (receiptEventIsFresh ? latestReceiptEvent.payload.specialistCount : undefined) ??
+            activeSpecialists.length,
+          startedAt:
+            coordinatorReceiptState?.startedAt ||
+            latestCustomerTurnAt ||
+            (receiptEventIsFresh ? latestReceiptEvent.createdAt : null) ||
+            new Date().toISOString(),
+          activeSpecialists,
+        }
+      : null
+
+  const isRunning = studioStatus?.state === 'running' || activeSpecialists.length > 0
+  const hasHistory = opsFeed.length > 0 || specialists.some((s) => s.state === 'done')
+  const teamworkPhase = isRunning ? 'active' : hasHistory ? 'completed' : 'idle'
 
   return {
     coordinatorLabel,
@@ -421,93 +523,116 @@ export function deriveTeamState({
     coordinatorReceipt,
     opsFeed,
     canvasActivities: Array.from(canvasActivityByAgent.values()),
+    teamworkPhase,
   }
 }
 
-export function renderCoordinatorReceiptCard({ receipt, onJumpToFile }) {
+function buildL1StatusCopy(receipt) {
+  const label = receipt.coordinatorLabel || '专属顾问'
+  const activeCount = Array.isArray(receipt.activeSpecialists)
+    ? receipt.activeSpecialists.length
+    : Number(receipt.specialistCount || 0)
+
+  switch (receipt.stage) {
+    case 'replying':
+      return `${label}正在整理回复…`
+    case 'dispatching':
+      return activeCount > 0
+        ? `正在协调 ${activeCount} 位专才处理…`
+        : '正在为您协调处理…'
+    case 'triaging':
+      return `${label}正在查看需求…`
+    case 'received':
+    default:
+      return `${label}正在查看…`
+  }
+}
+
+export function renderCoordinatorReceiptCard({ receipt, onJumpToFile } = {}) {
   if (!receipt) return null
-  const card = document.createElement('div')
-  card.id = 'coordinator-receipt-card'
-  card.className = 'coordinator-receipt-card'
-  card.dataset.stage = receipt.stage || 'received'
+  const el = document.createElement('div')
+  el.id = 'coordinator-receipt-card'
+  el.className = 'coordinator-receipt-card l1-inline-status'
+  el.setAttribute('role', 'status')
+  el.setAttribute('aria-live', 'polite')
+  el.dataset.stage = receipt.stage || 'received'
   if (receipt.startedAt) {
-    card.dataset.startedAt = receipt.startedAt
+    el.dataset.startedAt = receipt.startedAt
   }
 
-  const head = document.createElement('div')
-  head.className = 'crc-head'
+  const dot = document.createElement('span')
+  dot.className = 'l1-status-dot crc-pulse-dot'
+  dot.setAttribute('aria-hidden', 'true')
 
-  const titleWrap = document.createElement('div')
-  titleWrap.className = 'crc-title-wrap'
-  const pulse = document.createElement('span')
-  pulse.className = 'crc-pulse-dot'
-  pulse.setAttribute('aria-hidden', 'true')
-  const title = document.createElement('span')
-  title.className = 'crc-title'
-  title.textContent = `${receipt.coordinatorLabel || '专属顾问'} 已接单处理中`
-  titleWrap.append(pulse, title)
+  const text = document.createElement('span')
+  text.className = 'l1-status-text'
+  const statusLine = buildL1StatusCopy(receipt)
+  const cleanSummary = sanitizeCustomerText(receipt.summary || '')
+  text.textContent =
+    cleanSummary && cleanSummary !== statusLine && cleanSummary.length <= 40
+      ? `${statusLine} · ${cleanSummary}`
+      : statusLine
 
-  const timerEl = document.createElement('span')
-  timerEl.className = 'crc-timer mono'
-  timerEl.dataset.crcTimer = 'true'
-  timerEl.textContent = formatElapsedCompact(receipt.startedAt)
+  el.append(dot, text)
 
-  head.append(titleWrap, timerEl)
-  card.appendChild(head)
+  // Keep optional single inline target link only if a specialist has a clickable file
+  const leadWithFile = Array.isArray(receipt.activeSpecialists)
+    ? receipt.activeSpecialists.find((sp) => sp?.targetFileId)
+    : null
+  if (leadWithFile && typeof onJumpToFile === 'function') {
+    const link = document.createElement('button')
+    link.type = 'button'
+    link.className = 'l1-status-jump'
+    link.textContent = '查看文稿'
+    link.addEventListener('click', () => onJumpToFile(leadWithFile.targetFileId, leadWithFile))
+    el.appendChild(link)
+  }
 
-  // Stage progression stepper
-  const stepper = document.createElement('div')
-  stepper.className = 'crc-stepper'
-  const activeIdx = Math.max(
-    0,
-    COORDINATOR_STAGES.findIndex((s) => s.id === receipt.stage),
+  return el
+}
+
+function buildActiveSummaryText(specialists = [], studioStatus = null, opsFeed = []) {
+  const active = specialists.filter((s) =>
+    ['queued', 'working', 'reviewing', 'rejected', 'revising'].includes(s.state),
   )
-  COORDINATOR_STAGES.forEach((st, idx) => {
-    const step = document.createElement('div')
-    step.className = `crc-step${idx < activeIdx ? ' is-done' : idx === activeIdx ? ' is-active' : ''}`
-    step.dataset.stageId = st.id
-    const dot = document.createElement('span')
-    dot.className = 'crc-step-dot'
-    dot.textContent = idx < activeIdx ? '✓' : String(idx + 1)
-    const lbl = document.createElement('span')
-    lbl.className = 'crc-step-label'
-    lbl.textContent = st.label
-    step.append(dot, lbl)
-    stepper.appendChild(step)
-  })
-  card.appendChild(stepper)
+  const count = active.length
+  const priorityOrder = { rejected: 0, revising: 1, working: 2, reviewing: 3, queued: 4 }
+  const sorted = [...active].sort(
+    (a, b) => (priorityOrder[a.state] ?? 9) - (priorityOrder[b.state] ?? 9),
+  )
+  const lead = sorted[0] || null
+  const challengeCount = Array.isArray(opsFeed)
+    ? opsFeed.filter((item) => item?.kind === 'agent_challenge').length
+    : 0
 
-  if (receipt.summary) {
-    const summaryEl = document.createElement('div')
-    summaryEl.className = 'crc-summary'
-    summaryEl.textContent = receipt.summary
-    card.appendChild(summaryEl)
+  let detail = ''
+  if (lead) {
+    const actionText = lead.targetSection
+      ? `${lead.label}${lead.state === 'reviewing' ? '复核' : '修订'}${lead.targetSection}`
+      : lead.summary
+        ? `${lead.label}${lead.summary}`
+        : `${lead.label}${SPECIALIST_STATE_LABELS[lead.state] || '处理中'}`
+    detail = sanitizeCustomerText(actionText)
+  } else if (studioStatus?.summary) {
+    detail = sanitizeCustomerText(studioStatus.summary)
   }
 
-  if (Array.isArray(receipt.activeSpecialists) && receipt.activeSpecialists.length > 0) {
-    const pillsRow = document.createElement('div')
-    pillsRow.className = 'crc-specialist-pills'
-    for (const sp of receipt.activeSpecialists) {
-      const pill = document.createElement(sp.targetFileId ? 'button' : 'span')
-      if (sp.targetFileId) {
-        pill.type = 'button'
-        pill.addEventListener('click', () => onJumpToFile?.(sp.targetFileId, sp))
-      }
-      pill.className = `crc-specialist-pill tone-${sp.tone || 'neutral'}`
-      const stateText = SPECIALIST_STATE_LABELS[sp.state] || sp.state
-      pill.textContent = `${sp.label} · ${stateText}`
-      pillsRow.appendChild(pill)
-    }
-    card.appendChild(pillsRow)
-  }
+  const parts = [count > 0 ? `${count} 位专才协同中` : '协作团队处理中']
+  if (detail) parts.push(detail)
+  if (challengeCount > 0) parts.push(`复核 ${challengeCount} 次`)
 
-  return card
+  return {
+    lead,
+    text: parts.join(' · '),
+  }
 }
 
 export function renderLiveTeamBar(
   barEl,
   {
     specialists = [],
+    studioStatus = null,
+    opsFeed = [],
     sseStatus = 'idle',
     opsCount = 0,
     opsExpanded = false,
@@ -515,71 +640,76 @@ export function renderLiveTeamBar(
     onJumpToFile,
   } = {},
 ) {
-  if (!barEl) return
+  if (!barEl) return { shouldHide: true }
   barEl.textContent = ''
+  barEl.classList.remove('is-active', 'is-completed', 'is-reconnecting')
 
+  const activeSpecialists = (specialists || []).filter((s) =>
+    ['queued', 'working', 'reviewing', 'rejected', 'revising'].includes(s.state),
+  )
+  const doneSpecialists = (specialists || []).filter((s) => s.state === 'done')
+  const isActive = studioStatus?.state === 'running' || activeSpecialists.length > 0
+  const effectiveOpsCount = Number(opsCount || opsFeed?.length || 0)
+  const hasHistory = effectiveOpsCount > 0 || doneSpecialists.length > 0
   const showSseBadge = sseStatus === 'reconnecting'
-  if ((!specialists || specialists.length === 0) && !showSseBadge && opsCount === 0) {
+
+  // Idle with no teamwork history -> completely hidden (0px height, zero idle grid!)
+  if (!isActive && !hasHistory && !showSseBadge) {
     barEl.classList.add('hidden')
-    return
+    barEl.dataset.l2State = 'hidden'
+    return { shouldHide: true }
   }
 
   barEl.classList.remove('hidden')
 
   const inner = document.createElement('div')
-  inner.className = 'live-team-bar-inner'
+  inner.className = 'live-team-bar-inner l2-summary-bar'
 
-  const rosterWrap = document.createElement('div')
-  rosterWrap.className = 'live-team-roster'
-  rosterWrap.setAttribute('role', 'list')
-  rosterWrap.setAttribute('aria-label', '专才协同实时状态')
+  const main = document.createElement('div')
+  main.className = 'l2-summary-main'
 
-  for (const sp of specialists) {
-    const isClickable = Boolean(sp.targetFileId && typeof onJumpToFile === 'function')
-    const chip = document.createElement(isClickable ? 'button' : 'div')
+  if (isActive) {
+    barEl.classList.add('is-active')
+    barEl.dataset.l2State = 'active'
+
+    const icon = document.createElement('span')
+    icon.className = 'l2-summary-spark'
+    icon.setAttribute('aria-hidden', 'true')
+    icon.textContent = '✦'
+
+    const { lead, text } = buildActiveSummaryText(specialists, studioStatus, opsFeed)
+    const isClickable = Boolean(lead?.targetFileId && typeof onJumpToFile === 'function')
+    const summaryNode = document.createElement(isClickable ? 'button' : 'span')
+    summaryNode.className = `l2-summary-text${isClickable ? ' is-clickable' : ''}`
     if (isClickable) {
-      chip.type = 'button'
-      chip.title = `点击查看「${sp.label}」正在处理的文档`
-      chip.addEventListener('click', () => onJumpToFile(sp.targetFileId, sp))
+      summaryNode.type = 'button'
+      summaryNode.title = `定位到「${lead.label}」正在处理的文档`
+      summaryNode.addEventListener('click', () => onJumpToFile(lead.targetFileId, lead))
     }
-    chip.className = `live-team-chip state-${sp.state || 'idle'} tone-${sp.tone || 'neutral'}${isClickable ? ' is-clickable' : ''}`
-    chip.setAttribute('role', 'listitem')
-    chip.dataset.specialistRole = sp.role
+    summaryNode.textContent = text
+    main.append(icon, summaryNode)
+  } else if (hasHistory) {
+    barEl.classList.add('is-completed')
+    barEl.dataset.l2State = 'completed'
 
-    const top = document.createElement('div')
-    top.className = 'live-team-chip-top'
+    const icon = document.createElement('span')
+    icon.className = 'l2-summary-check'
+    icon.setAttribute('aria-hidden', 'true')
+    icon.textContent = '✓'
 
-    const dot = document.createElement('span')
-    dot.className = 'live-team-dot'
-    dot.setAttribute('aria-hidden', 'true')
-
-    const name = document.createElement('span')
-    name.className = 'live-team-name'
-    name.textContent = sp.label
-
-    const statePill = document.createElement('span')
-    statePill.className = `live-team-state-pill state-${sp.state || 'idle'}`
-    statePill.textContent = SPECIALIST_STATE_LABELS[sp.state] || sp.state || '待命'
-
-    top.append(dot, name, statePill)
-    chip.appendChild(top)
-
-    const detailText = sp.targetSection || (sp.state !== 'idle' ? sp.summary : '')
-    if (detailText) {
-      const detail = document.createElement('div')
-      detail.className = 'live-team-detail'
-      detail.textContent = detailText
-      detail.title = detailText
-      chip.appendChild(detail)
-    }
-
-    rosterWrap.appendChild(chip)
+    const summaryNode = document.createElement('span')
+    summaryNode.className = 'l2-summary-text'
+    summaryNode.textContent = '已完成协同处理'
+    main.append(icon, summaryNode)
+  } else {
+    barEl.classList.add('is-reconnecting')
+    barEl.dataset.l2State = 'reconnecting'
   }
 
-  inner.appendChild(rosterWrap)
+  inner.appendChild(main)
 
   const rightControls = document.createElement('div')
-  rightControls.className = 'live-team-controls'
+  rightControls.className = 'live-team-controls l2-summary-controls'
 
   if (showSseBadge) {
     const ssePill = document.createElement('span')
@@ -588,14 +718,20 @@ export function renderLiveTeamBar(
     rightControls.appendChild(ssePill)
   }
 
-  if (opsCount > 0 || typeof onToggleOps === 'function') {
+  if (effectiveOpsCount > 0 && typeof onToggleOps === 'function') {
     const opsBtn = document.createElement('button')
     opsBtn.type = 'button'
     opsBtn.id = 'btn-toggle-live-ops'
     opsBtn.className = `live-ops-toggle-btn${opsExpanded ? ' is-expanded' : ''}`
     opsBtn.setAttribute('aria-expanded', String(Boolean(opsExpanded)))
-    opsBtn.textContent = opsExpanded ? `收起动态 (${opsCount})` : `协同动态 (${opsCount})`
-    opsBtn.addEventListener('click', () => onToggleOps?.())
+    if (opsExpanded) {
+      opsBtn.textContent = `收起轨迹 (${effectiveOpsCount}) ▾`
+    } else if (isActive) {
+      opsBtn.textContent = `协同轨迹 (${effectiveOpsCount}) ▸`
+    } else {
+      opsBtn.textContent = `查看轨迹 (${effectiveOpsCount}) ▸`
+    }
+    opsBtn.addEventListener('click', () => onToggleOps())
     rightControls.appendChild(opsBtn)
   }
 
@@ -604,6 +740,7 @@ export function renderLiveTeamBar(
   }
 
   barEl.appendChild(inner)
+  return { shouldHide: false }
 }
 
 export function renderLiveOpsFeed(
@@ -618,67 +755,63 @@ export function renderLiveOpsFeed(
   if (!feedEl) return
   feedEl.textContent = ''
 
-  if (!Array.isArray(opsFeed) || opsFeed.length === 0) {
+  // Single Source of Truth: L2 summary lives in `#live-team-bar`;
+  // `#live-ops-feed` only renders the bounded trace list when explicitly expanded.
+  if (!Array.isArray(opsFeed) || opsFeed.length === 0 || !expanded) {
     feedEl.classList.add('hidden')
+    feedEl.classList.remove('is-expanded')
     return
   }
 
   feedEl.classList.remove('hidden')
-  feedEl.classList.toggle('is-expanded', Boolean(expanded))
+  feedEl.classList.add('is-expanded')
 
-  const latest = opsFeed[opsFeed.length - 1]
-  const bar = document.createElement('div')
-  bar.className = 'live-ops-summary-bar'
+  const drawerHead = document.createElement('div')
+  drawerHead.className = 'live-ops-drawer-head'
+  const heading = document.createElement('span')
+  heading.className = 'live-ops-drawer-title'
+  heading.textContent = `协同轨迹 (${opsFeed.length})`
+  drawerHead.appendChild(heading)
 
-  const left = document.createElement('div')
-  left.className = 'live-ops-summary-left'
-  const badge = document.createElement('span')
-  badge.className = 'live-ops-count-pill'
-  badge.textContent = `协同记录 ${opsFeed.length}`
-
-  const preview = document.createElement('span')
-  preview.className = 'live-ops-latest-preview'
-  preview.textContent = describeOpsItemCompact(latest)
-  left.append(badge, preview)
-
-  if (!expanded && typeof onToggleExpand === 'function') {
-    const toggleBtn = document.createElement('button')
-    toggleBtn.type = 'button'
-    toggleBtn.className = 'live-ops-expand-btn'
-    toggleBtn.textContent = '展开实况'
-    toggleBtn.addEventListener('click', () => onToggleExpand())
-    bar.append(left, toggleBtn)
-  } else {
-    bar.append(left)
+  if (typeof onToggleExpand === 'function') {
+    const closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.className = 'live-ops-close-btn'
+    closeBtn.textContent = '收起'
+    closeBtn.addEventListener('click', () => onToggleExpand())
+    drawerHead.appendChild(closeBtn)
   }
-  feedEl.appendChild(bar)
-
-  if (!expanded) return
+  feedEl.appendChild(drawerHead)
 
   const list = document.createElement('div')
   list.className = 'live-ops-list'
-  // Show newest items first for quick inspection of QA challenges & handoffs
   const ordered = [...opsFeed].reverse()
   for (const item of ordered) {
     const row = document.createElement('div')
-    row.className = `live-ops-item kind-${item.kind}${item.outcome ? ` outcome-${item.outcome}` : ''}`
+    const calmOutcome =
+      item.outcome === 'rejected'
+        ? ' outcome-rejected'
+        : item.outcome
+          ? ` outcome-${item.outcome}`
+          : ''
+    row.className = `live-ops-item kind-${item.kind}${calmOutcome}`
     row.dataset.opsSeq = String(item.seq || '')
 
     const head = document.createElement('div')
     head.className = 'live-ops-item-head'
 
     const tag = document.createElement('span')
-    tag.className = `live-ops-kind-tag kind-${item.kind}${item.outcome ? ` outcome-${item.outcome}` : ''}`
+    tag.className = `live-ops-kind-tag kind-${item.kind}${calmOutcome}`
     if (item.kind === 'agent_challenge') {
-      tag.textContent = `${CHALLENGE_OUTCOME_LABELS[item.outcome] || '质检复核'} · 第${item.round || 1}轮`
+      tag.textContent = `${CHALLENGE_OUTCOME_LABELS[item.outcome] || '合规复核'} · 第${item.round || 1}轮`
     } else if (item.kind === 'agent_handoff') {
-      tag.textContent = '专才交接'
+      tag.textContent = '协作交接'
     } else if (item.kind === 'canvas_activity') {
       tag.textContent = CANVAS_ACTION_LABELS[item.action] || '画布联动'
     } else if (item.kind === 'file_updated') {
-      tag.textContent = item.version ? `新版发布 · ${item.version}` : '文档更新'
+      tag.textContent = item.version ? `版本更新 · ${item.version}` : '文档更新'
     } else {
-      tag.textContent = SPECIALIST_STATE_LABELS[item.status] || '协同动态'
+      tag.textContent = SPECIALIST_STATE_LABELS[item.status] || '协作动态'
     }
 
     const actors = document.createElement('span')
@@ -688,7 +821,7 @@ export function renderLiveOpsFeed(
     } else if (item.kind === 'agent_handoff') {
       actors.textContent = `${item.fromLabel} → ${item.toLabel}`
     } else {
-      actors.textContent = item.agentLabel || '团队协同'
+      actors.textContent = item.agentLabel || '协作团队'
     }
 
     const time = document.createElement('span')
@@ -698,21 +831,23 @@ export function renderLiveOpsFeed(
     head.append(tag, actors, time)
     row.appendChild(head)
 
-    if (item.targetSection || item.filename) {
+    const cleanTarget = sanitizeCustomerText(
+      [item.filename, item.targetSection || item.sectionTitle].filter(Boolean).join(' · '),
+    )
+    if (cleanTarget) {
       const targetLine = document.createElement('div')
       targetLine.className = 'live-ops-target'
-      targetLine.textContent = [item.filename, item.targetSection || item.sectionTitle]
-        .filter(Boolean)
-        .join(' · ')
+      targetLine.textContent = cleanTarget
       row.appendChild(targetLine)
     }
 
-    const bodyText =
+    const rawBodyText =
       item.kind === 'agent_challenge'
         ? item.issueSummary
         : item.kind === 'agent_handoff'
           ? item.reason
           : item.summary
+    const bodyText = sanitizeCustomerText(rawBodyText)
     if (bodyText) {
       const body = document.createElement('div')
       body.className = 'live-ops-body'
@@ -721,10 +856,13 @@ export function renderLiveOpsFeed(
     }
 
     if (item.kind === 'agent_challenge' && item.rewriteInstruction) {
-      const rewrite = document.createElement('div')
-      rewrite.className = 'live-ops-rewrite'
-      rewrite.textContent = `重写指令：${item.rewriteInstruction}`
-      row.appendChild(rewrite)
+      const cleanRewrite = sanitizeCustomerText(item.rewriteInstruction)
+      if (cleanRewrite) {
+        const rewrite = document.createElement('div')
+        rewrite.className = 'live-ops-rewrite'
+        rewrite.textContent = `修改建议：${cleanRewrite}`
+        row.appendChild(rewrite)
+      }
     }
 
     const jumpTargetId = item.targetFileId || item.targetId || item.fileId
@@ -732,9 +870,12 @@ export function renderLiveOpsFeed(
       const jumpBtn = document.createElement('button')
       jumpBtn.type = 'button'
       jumpBtn.className = 'live-ops-jump-btn'
-      jumpBtn.textContent = item.kind === 'file_updated' ? '查看新版 / 红绿对比 ↗' : '定位到文稿 ↗'
+      jumpBtn.textContent =
+        item.kind === 'file_updated' && item.previousFileId ? '查看新版对比' : '定位到原文'
       jumpBtn.addEventListener('click', () =>
-        onJumpToFile(jumpTargetId, item, { diff: item.kind === 'file_updated' && Boolean(item.previousFileId) }),
+        onJumpToFile(jumpTargetId, item, {
+          diff: item.kind === 'file_updated' && Boolean(item.previousFileId),
+        }),
       )
       row.appendChild(jumpBtn)
     }
@@ -743,23 +884,4 @@ export function renderLiveOpsFeed(
   }
 
   feedEl.appendChild(list)
-}
-
-function describeOpsItemCompact(item) {
-  if (!item) return ''
-  if (item.kind === 'agent_challenge') {
-    const lbl = CHALLENGE_OUTCOME_LABELS[item.outcome] || '质检复核'
-    return `${lbl}：${item.challengerLabel} → ${item.targetLabel}（${item.issueSummary}）`
-  }
-  if (item.kind === 'agent_handoff') {
-    return `${item.fromLabel} 交接给 ${item.toLabel}：${item.reason}`
-  }
-  if (item.kind === 'file_updated') {
-    return `${item.agentLabel ? `${item.agentLabel} ` : ''}更新了《${item.filename}》${item.version ? ` (${item.version})` : ''}`
-  }
-  if (item.kind === 'canvas_activity') {
-    const act = CANVAS_ACTION_LABELS[item.action] || '处理中'
-    return `${item.agentLabel} ${act} ${item.sectionTitle || item.filename || ''}`.trim()
-  }
-  return `${item.agentLabel}：${item.summary || SPECIALIST_STATE_LABELS[item.status] || ''}`
 }

@@ -2446,39 +2446,162 @@ function appendVoicePromptSection(
 export function isExplicitArtifactEditOrAnalysisDirective(text: string): boolean {
   const trimmed = text.trim()
   if (!trimmed) return false
-  if (trimmed.includes('【引用修订】') || trimmed.includes('【引用共享空间】')) {
-    return true
-  }
+
   const pureGreetingOrStatus =
     /^(你好|您好|谢谢|多谢|感谢|在吗|进度怎么样[？?]?|好了吗[？?]?|怎么收费[？?]?|多少钱[？?]?|hi|hello|thanks|thank you)[!！。.~～?？\s]*$/i
   if (pureGreetingOrStatus.test(trimmed)) {
     return false
   }
-  // Exclude conversational meta-questions asking *about* pricing, status, reasons, or general process
-  // unless an explicit imperative/quoted modification is also present.
-  const hasDirectImperativePrefix = /(请|帮我|麻烦|把|将|按|根据|重新|直接)/.test(trimmed)
-  const isPricingOrFeeMetaQuestion =
-    /(怎么收费|怎么计费|如何收费|多少钱|收费标准|要付费|另收费|额外收费|收费吗|扣费|价格|how much|what does it cost)/i.test(
-      trimmed,
-    )
-  if (isPricingOrFeeMetaQuestion) {
-    return false
-  }
-  const isProcessOrStatusMetaQuestion =
-    /(为什么还没|怎么还没|还没更新|进度怎样|进度怎么样|一般怎么|通常怎么|通常是怎样|是怎么.*的|是如何.*的|怎么工作的|什么原理|why hasn't|why has it not|how does .* generate)/i.test(
-      trimmed,
-    )
-  if (isProcessOrStatusMetaQuestion && !hasDirectImperativePrefix) {
-    return false
-  }
-  const isHypotheticalQuestion =
-    /^如果.*(?:怎么|多少|要|会|吗|[？?]$)/.test(trimmed) && !hasDirectImperativePrefix
-  if (isHypotheticalQuestion) {
-    return false
-  }
+
   const directivePattern =
     /(修改|调整|改写|重写|补充|完善|增加|新增|删除|去掉|替换|优化|重构|拆分|合并|编制|起草|撰写|生成|制定|分析|拆解|审阅|核对|核实|润色|更新|重新组织|结构调整|调整结构|章节调整|目录调整|\b(revise|rewrite|restructure|edit|draft|modify|replace|update\s+section|add\s+section|remove\s+section|analyze|review\s+and\s+revise)\b)/i
-  return directivePattern.test(trimmed)
+
+  const textOnlyDisclaimer =
+    /(只需文字解答|仅文字回复|仅文字解答|只文字回复|只做文字解答|文字解答即可|文字回复即可|纯咨询)/i
+  const contrastivePositiveEdit =
+    /(?:但|但是|不过|而是|只要|只把|请帮我|麻烦).{0,20}(?:修改|调整|改写|重写|补充|完善|增加|新增|删除|去掉|替换|优化|重构|生成|更新|revise|rewrite|edit)/i
+  if (textOnlyDisclaimer.test(trimmed) && !contrastivePositiveEdit.test(trimmed)) {
+    return false
+  }
+
+  // Split into sentence/clause segments (preserving trailing ?/？) so a negated clause like
+  // "不需要修改第1章，但请帮我修改第3章的报价表。" still detects the positive edit clause.
+  const rawClauses = trimmed
+    .split(/(?<=[，,。；;！？!?])|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const clauses = rawClauses.length > 0 ? rawClauses : [trimmed]
+
+  const negativeEditClausePattern =
+    /(?:不需要|暂不需要|无需|不用|不必|无须|不要|暂不|先不)(?:再)?(?:修改|改写|改动|改稿|调整|生成|制作)|(?:不用|无需|不)改稿|(?:不|不用|无需)改文档/i
+  const pricingOrFeeMetaQuestion =
+    /(怎么收费|怎么计费|如何收费|如何计费|怎么算|如何算|多少钱|收费标准|要付费|另收费|额外收费|收费吗|扣费|价格|how much|what does it cost)/i
+  const howToQuestionPattern =
+    /(?:(?:如何|怎么|怎样).{0,20}(?:修改|调整|改写|重写|补充|完善|删除|去掉|替换|导出|下载|保存|使用|操作|查看|打开|上传|计费|收费|算|生成)|\b(?:how\s+to\s+(?:export|download|use|edit|modify)|how\s+do\s+i)\b)/i
+  const statusOrChecklistQuestionPattern =
+    /(?:工作时间|营业时间|几点到几点|什么时候|方便吗|可以吗|行吗|支持吗|能导出吗|能修改吗|可以修改吗|能改吗|可以改吗|主要应?核对哪些|需要核对哪些|应该核对哪些|核对哪些要素|有哪些要素|注意什么|有哪些注意事项|什么意思|怎么回事|为什么还没|怎么还没|还没更新|进度怎样|进度怎么样|一般怎么|通常怎么|通常是怎样|是怎么.*的|是如何.*的|怎么工作的|什么原理|\b(?:when\s+will|why\s+hasn't|why\s+has\s+it\s+not|how\s+does\s+.*\s+generate)\b)/i
+  const capabilityQuestionSuffix =
+    /(?:能|可以|能不能|可不可以|是否可以|是否能)[^，,。；;]{0,20}(?:修改|调整|改写|重写|补充|导出|下载|删除|替换|生成|改)[^，,。；;]{0,8}(?:吗|嘛|么)[？?]?$/i
+  const directPoliteEditInQuestion =
+    /(?:请(?!问)|帮我|帮忙|麻烦|请您(?!问)|请你(?!问))\s*(?:把|将|修改|调整|改写|重写|补充|完善|更新|删除|替换|生成)/
+  const hasDirectImperativePrefix =
+    /(?:请(?!问)|帮我|帮忙|麻烦|请您(?!问)|请你(?!问)|(?:^|[，,。；;\s])(?!.*(?:如何|怎么|怎样|能否|可以|能不能).{0,6}(?:把|将))(?:把|将)|按要求|根据.*(?:修改|调整|补充|生成|改写|重写)|重新(?:撰写|生成|整理|编写|修改)|立即|马上)/
+
+  for (const rawClause of clauses) {
+    const clause = rawClause
+      .replace(/^(?:但|但是|不过|可是|然而|而是|另外|顺便|还有|只要|只把|只要把|只要将)\s*/, '')
+      .trim()
+    if (!clause) continue
+
+    if (negativeEditClausePattern.test(clause)) {
+      continue
+    }
+    if (pricingOrFeeMetaQuestion.test(clause)) {
+      continue
+    }
+    if (howToQuestionPattern.test(clause) && !hasDirectImperativePrefix.test(clause)) {
+      continue
+    }
+    if (statusOrChecklistQuestionPattern.test(clause) && !directPoliteEditInQuestion.test(clause)) {
+      continue
+    }
+    if (capabilityQuestionSuffix.test(clause) && !directPoliteEditInQuestion.test(clause)) {
+      continue
+    }
+    if (
+      /^如果.*(?:怎么|多少|要|会|吗|[？?]$)/.test(clause) &&
+      !hasDirectImperativePrefix.test(clause)
+    ) {
+      continue
+    }
+
+    if (clause.includes('【引用修订】') || clause.includes('【引用共享空间】')) {
+      return true
+    }
+    if (directivePattern.test(clause)) {
+      return true
+    }
+  }
+
+  return false
+}
+
+export function sanitizeWatchCustomerSummary(
+  raw: string | null | undefined,
+  specialistLabel?: string,
+): string {
+  if (!raw) return ''
+  let text = String(raw).trim()
+  if (!text) return ''
+
+  // Strip duplicate leading [Role] / [QA Round N Rewrite] tags and internal taskType prefixes
+  text = text.replace(/^\[(?:QA\s+Round\s+\d+\s+Rewrite|[^\]]{1,40})\]\s*/i, '')
+  text = text.replace(/^(?:analyze|draft|revise|propose_vault|assemble|custom)\s*[:：]\s*/i, '')
+  if (specialistLabel) {
+    const escapedLabel = specialistLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    text = text.replace(new RegExp(`^${escapedLabel}\\s*[:：]?\\s*`), '')
+  }
+
+  // Map internal Wave / Safety-net English dispatch boilerplate to clean customer-facing Chinese
+  if (/^Wave\s+[A-Za-z0-9_-]+\s+specialists\s+completed/i.test(text)) {
+    return '各专才已完成协作，正在合并成果并生成交付版本'
+  }
+  if (/^Review\s+Phase-1\s+specialist\s+outputs/i.test(text)) {
+    return '正在复核各专才产出质量与一致性'
+  }
+  if (/^Safety-net\s+dispatch:\s*customer\s+approved/i.test(text)) {
+    return '已确认方案，正在推进正式成果制作与交付'
+  }
+  if (/^Safety-net\s+dispatch:\s*customer\s+requested\s+revisions\s+on\s+deliverable_bundle/i.test(text)) {
+    const match = text.match(/requested changes:\s*(.+)$/i)
+    text = match?.[1] ? `根据修改意见修订交付成果：${match[1]}` : '正在根据修改意见修订交付成果'
+  } else if (/^Safety-net\s+dispatch:\s*customer\s+requested\s+revisions\s+on\s+approval_gate/i.test(text)) {
+    const match = text.match(/requested outline adjustments:\s*(.+)$/i)
+    text = match?.[1] ? `根据调整意见更新方案大纲：${match[1]}` : '正在根据调整意见更新方案大纲'
+  } else if (/^Safety-net\s+annotation\s+teamwork\s+dispatch/i.test(text)) {
+    const match = text.match(/\):\s*(.+)$/)
+    const detail = match?.[1] && !/Address customer annotations/i.test(match[1]) ? match[1] : ''
+    text = detail ? `正在处理文稿批注修订：${detail}` : '正在处理文稿批注并生成修订版本'
+  } else if (/^Safety-net\s+dispatch:\s*customer\s+uploaded\s+project\s+materials/i.test(text)) {
+    const filesMatch = text.match(/project\s+materials\s*\(([^)]+)\)/i)
+    const noteMatch = text.match(/Customer note:\s*(.+)$/i)
+    const parts: string[] = []
+    if (filesMatch?.[1]) parts.push(`已接收项目资料（${filesMatch[1]}），正在分析整理`)
+    else parts.push('已接收项目资料，正在分析整理')
+    if (noteMatch?.[1]) parts.push(noteMatch[1])
+    text = parts.join('：')
+  } else if (/^Safety-net\s+artifact\s+edit\s+dispatch/i.test(text)) {
+    text = text.replace(
+      /^Safety-net\s+artifact\s+edit\s+dispatch(?:\s*:\s*customer\s+requested[^—–-]*)?\s*[—–:-]\s*/i,
+      '',
+    )
+  } else {
+    text = text
+      .replace(/\bSafety-net[^:：]*[:：]\s*(?:customer\s+requested[^—–-]*[—–-]\s*)?/gi, '')
+      .replace(/\bSafety-net[^:：]*[:：]?\s*/gi, '')
+  }
+
+  // Strip internal Wave IDs, sandbox paths, tool names, file/card/hold IDs, .md extensions, and trailing raw role slugs
+  text = text
+    .replace(/\bWave\s+[A-Za-z0-9_-]+\b\s*/gi, '')
+    .replace(/\bworking\/specialists\/[A-Za-z0-9_/-]*/gi, '协作草稿')
+    .replace(/\bworking\/specialists\/?/gi, '协作草稿')
+    .replace(/\bdeliverables\/(?:v\d+(?:\.\d+)?\/)?/gi, '')
+    .replace(/\binputs\/(?:voice\/)?/gi, '')
+    .replace(/\bworking\/(?=[A-Za-z0-9_.-])/gi, '')
+    .replace(/\bcontainer_[a-z_]+\b/gi, '')
+    .replace(/\bfil_[a-zA-Z0-9-]+\b/g, '当前文档')
+    .replace(/\.(?:markdown|md)(?=$|[\s》」』)）"'`\]，,。.;；:：!?！？])/gi, '')
+    .replace(/\(?creditHoldId=[a-zA-Z0-9_-]+\)?/gi, '')
+    .replace(/\(?revision\s+creditHoldId=[a-zA-Z0-9_-]+\)?/gi, '')
+    .replace(/\b(?:card|hold)\s+(?:crd|hld)_[a-zA-Z0-9_-]+\b/gi, '')
+    .replace(/\b(?:crd|hld)_[a-zA-Z0-9_-]+\b/g, '')
+    .replace(/\s*\(\s*`[a-z][a-z0-9_-]*`\s*\)/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[，,、。.;；:：\s-]+|[，,、;；\s-]+$/g, '')
+    .trim()
+
+  return text
 }
 
 /**
@@ -2868,37 +2991,125 @@ function appendStarterTemplatePromptSection(
   }
 }
 
-function appendWorkspaceSpaceMapSection(
+function isInternalOrVoiceSyncEntry(entry: SyncStateFileEntry): boolean {
+  const normalizedRemote = entry.remotePath.replace(/\\/g, '/')
+  const base = path.posix.basename(normalizedRemote)
+  const localBase = path.basename(entry.localPath)
+  if (base.startsWith('.ar-') || localBase.startsWith('.ar-')) {
+    return true
+  }
+  if (normalizedRemote.split('/').some((seg) => seg.startsWith('.ar-'))) {
+    return true
+  }
+  if (
+    entry.area === 'working' &&
+    (normalizedRemote.startsWith('specialists/') ||
+      normalizedRemote.includes('/specialists/') ||
+      normalizedRemote.startsWith('voice/') ||
+      normalizedRemote.includes('/voice/'))
+  ) {
+    return true
+  }
+  const lowerRemote = normalizedRemote.toLowerCase()
+  if (
+    entry.area === 'inputs' &&
+    (lowerRemote.startsWith('voice/') || lowerRemote.includes('/voice/')) &&
+    (READ_FILE_AUDIO_EXTENSIONS.has(path.posix.extname(lowerRemote)) ||
+      TRANSCODE_AUDIO_EXTENSIONS.has(path.posix.extname(lowerRemote)))
+  ) {
+    return true
+  }
+  return false
+}
+
+export function appendWorkspaceSpaceMapSection(
   lines: string[],
-  syncResult: Pick<PromptSyncResult, 'sharedStudioCount' | 'sharedCustomerCount' | 'sharedFiles'>,
+  syncResult: Pick<
+    PromptSyncResult,
+    'downloaded' | 'skipped' | 'sharedStudioCount' | 'sharedCustomerCount' | 'sharedFiles'
+  >,
 ): void {
   const studioCount = syncResult.sharedStudioCount ?? 0
   const customerCount = syncResult.sharedCustomerCount ?? 0
   const sharedList = syncResult.sharedFiles ?? []
-  if (studioCount === 0 && customerCount === 0 && sharedList.length === 0) return
+
+  // Combine newly downloaded and previously synced (skipped) project files, deduplicated by localPath
+  const seenLocalPaths = new Set<string>()
+  const projectFiles: SyncStateFileEntry[] = []
+  for (const entry of [...(syncResult.downloaded ?? []), ...(syncResult.skipped ?? [])]) {
+    if (isInternalOrVoiceSyncEntry(entry)) continue
+    const dedupKey = path.normalize(entry.localPath)
+    if (seenLocalPaths.has(dedupKey)) continue
+    seenLocalPaths.add(dedupKey)
+    projectFiles.push(entry)
+  }
+
+  if (
+    studioCount === 0 &&
+    customerCount === 0 &&
+    sharedList.length === 0 &&
+    projectFiles.length === 0
+  ) {
+    return
+  }
 
   const studioFiles = sharedList.filter((f) => f.scope === 'shared_studio')
   const customerFiles = sharedList.filter((f) => f.scope === 'shared_customer')
+  const inputsFiles = projectFiles.filter((f) => f.area === 'inputs')
+  const workingFiles = projectFiles.filter((f) => f.area === 'working')
+  const deliverablesFiles = projectFiles.filter((f) => f.area === 'deliverables')
 
   lines.push('')
   lines.push('## Workspace Space Map (Dual-Layer Spaces)')
-  lines.push(
-    `- \`shared/studio/\` (工作室公共模板与规范 — 只读参考，共 ${studioCount || studioFiles.length} 个文件)`,
-  )
-  for (const f of studioFiles.slice(0, 20)) {
-    lines.push(`  - \`shared/studio/${f.remotePath}\` (${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`)
+
+  if (inputsFiles.length > 0) {
+    lines.push(
+      `- \`inputs/\` (当前项目空间 — 客户上传/拖入的资料，共 ${inputsFiles.length} 个文件，可直接 \`read_file\` 查看)`,
+    )
+    for (const f of inputsFiles.slice(0, 40)) {
+      const cleanRemote = f.remotePath.replace(/\\/g, '/')
+      lines.push(`  - \`inputs/${cleanRemote}\` (${f.bytes} bytes, localPath=\`${f.localPath}\`)`)
+    }
+  } else {
+    lines.push('- `inputs/` (当前项目空间 — 客户上传/拖入的资料目录，当前暂无文件)')
   }
-  lines.push(
-    `- \`shared/customer/\` (客户跨项目共享空间 — 历史资质/业绩/素材，优先查阅，避免让客户重复上传！共 ${customerCount || customerFiles.length} 个文件)`,
-  )
-  for (const f of customerFiles.slice(0, 30)) {
-    lines.push(`  - \`shared/customer/${f.remotePath}\` (${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`)
+
+  if (workingFiles.length > 0) {
+    lines.push(`- \`working/\` (当前项目工作草稿，共 ${workingFiles.length} 个文件)`)
+    for (const f of workingFiles.slice(0, 30)) {
+      const cleanRemote = f.remotePath.replace(/\\/g, '/')
+      lines.push(`  - \`working/${cleanRemote}\` (${f.bytes} bytes, localPath=\`${f.localPath}\`)`)
+    }
   }
+
+  if (deliverablesFiles.length > 0) {
+    lines.push(`- \`deliverables/\` (当前项目交付成果，共 ${deliverablesFiles.length} 个文件)`)
+    for (const f of deliverablesFiles.slice(0, 30)) {
+      const cleanRemote = f.remotePath.replace(/\\/g, '/')
+      lines.push(`  - \`deliverables/${cleanRemote}\` (${f.bytes} bytes, localPath=\`${f.localPath}\`)`)
+    }
+  }
+
+  if (studioCount > 0 || studioFiles.length > 0) {
+    lines.push(
+      `- \`shared/studio/\` (工作室公共模板与规范 — 只读参考，共 ${studioCount || studioFiles.length} 个文件)`,
+    )
+    for (const f of studioFiles.slice(0, 20)) {
+      lines.push(`  - \`shared/studio/${f.remotePath}\` (${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`)
+    }
+  }
+
+  if (customerCount > 0 || customerFiles.length > 0) {
+    lines.push(
+      `- \`shared/customer/\` (客户跨项目共享空间 — 历史资质/业绩/素材，优先查阅，避免让客户重复上传！共 ${customerCount || customerFiles.length} 个文件)`,
+    )
+    for (const f of customerFiles.slice(0, 30)) {
+      lines.push(`  - \`shared/customer/${f.remotePath}\` (${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`)
+    }
+  }
+
   lines.push(
-    '- `inputs/`, `working/`, `deliverables/` (当前项目空间 — 本项目独立读写与交付目录)',
-  )
-  lines.push(
-    '- Note: When the customer quotes `【引用共享空间】`, locate the referenced document directly under `shared/customer/` or `shared/studio/` inside this sandbox directory.',
+    '- Note: All synced files above are already present locally inside this sandbox directory and can be inspected directly via `read_file`. When the customer quotes `【引用共享空间】`, locate the referenced document directly under `shared/customer/` or `shared/studio/`.',
   )
 }
 
@@ -3258,10 +3469,10 @@ export function buildFrontdeskPrompt(input: {
   lines.push('')
   lines.push('## Fast Frontdesk Coordinator Rules (CRITICAL)')
   lines.push(
-    '1. **NEVER DO HEAVY WORK YOURSELF**: You are the fast Frontdesk Coordinator. NEVER perform heavy file analysis, long document drafting, multi-file generation, or heavy deliverable creation yourself — the dedicated Background Studio Team handles all heavy work asynchronously.',
+    `1. **INSPECT SPACE FILES DIRECTLY WHEN ASKED / UPLOADED**: You are the fast Frontdesk Coordinator. Whenever the customer drops/uploads files into 项目空间 (\`inputs/\`) or 共享空间 (\`shared/\`), or asks you to view, check, summarize, or answer questions about files in the Workspace Space Map, directly inspect the relevant synced file(s) with \`read_file\` — NEVER ask the customer to re-attach, re-paste, or explain filenames that are already synced! For heavy multi-file extraction, deep analysis, or long document drafting/revision, dispatch \`analyze\` / \`draft\` / \`revise\` to the Background Studio Worker via \`container_dispatch_specialist\` (or \`${dispatchPath}\`).`,
   )
   lines.push(
-    `2. **REPLY IMMEDIATELY VIA MCP**: Send a concise, direct, zero-sales reply right away via \`container_post_message\` (MCP server \`agentrouter-container\`, tool \`container_post_message\`, arguments: \`{"projectId": "${input.project.id}", "kind": "text", "body": "<your reply>", "format": "markdown"}\`). Call it directly without reading extra schemas or heavy project files. Match the customer's language and mention live Studio Team progress when relevant.`,
+    `2. **REPLY PROMPTLY VIA MCP**: Send a concise, direct, zero-sales reply via \`container_post_message\` (MCP server \`agentrouter-container\`, tool \`container_post_message\`, arguments: \`{"projectId": "${input.project.id}", "kind": "text", "body": "<your reply>", "format": "markdown"}\`). When the customer asks about synced files in \`inputs/\`, \`deliverables/\`, or \`shared/\`, read the relevant file(s) first so your reply cites concrete facts from the actual content. Match the customer's language and mention live Studio Team progress when relevant.`,
   )
   if (isConsultPrePayment) {
     lines.push(
@@ -4064,16 +4275,23 @@ export class AgentWatchDaemon {
     )
     const computedState = opts.state ?? (activeWorkerCount > 0 || anySpecialistBusy ? 'running' : 'idle')
     const now = new Date().toISOString()
+    const cleanWaveSummary = sanitizeWatchCustomerSummary(teamState.summary)
+    const rawTopSummary =
+      opts.summary !== undefined
+        ? opts.summary
+        : computedState === 'running'
+          ? teamState.summary
+          : null
+    const cleanTopSummary = rawTopSummary ? sanitizeWatchCustomerSummary(rawTopSummary) : null
+    const sanitizedSpecialists = [...teamState.specialists.values()].map((spec) => ({
+      ...spec,
+      ...(spec.summary ? { summary: sanitizeWatchCustomerSummary(spec.summary, spec.label) } : {}),
+    }))
 
     const payload: Parameters<AgentBridgeClient['updateStudioStatus']>[1] = {
       state: computedState,
       taskType: opts.taskType !== undefined ? opts.taskType : (computedState === 'running' ? 'custom' : null),
-      summary:
-        opts.summary !== undefined
-          ? opts.summary
-          : computedState === 'running'
-            ? teamState.summary
-            : null,
+      summary: cleanTopSummary || (computedState === 'running' ? '正在协同处理中' : null),
       startedAt:
         opts.startedAt !== undefined
           ? opts.startedAt
@@ -4086,7 +4304,7 @@ export class AgentWatchDaemon {
             activeWave: {
               waveId: teamState.waveId,
               phase: teamState.phase,
-              ...(teamState.summary ? { summary: teamState.summary.slice(0, 500) } : {}),
+              ...(cleanWaveSummary ? { summary: cleanWaveSummary.slice(0, 500) } : {}),
               ...(teamState.startedAt ? { startedAt: teamState.startedAt } : {}),
               updatedAt: now,
               totalJobs: teamState.totalJobs,
@@ -4095,9 +4313,7 @@ export class AgentWatchDaemon {
             },
           }
         : {}),
-      ...(teamState.specialists.size > 0
-        ? { specialists: [...teamState.specialists.values()] }
-        : {}),
+      ...(sanitizedSpecialists.length > 0 ? { specialists: sanitizedSpecialists } : {}),
     }
 
     await this.client.updateStudioStatus(projectId, payload).catch(() => {})
@@ -4123,6 +4339,7 @@ export class AgentWatchDaemon {
     const activeWorkerCount = this.getProjectActiveWorkerCount(params.project.id)
     const teamState = this.getOrInitProjectTeamState(params.project.id)
     const keepRunning = activeWorkerCount > 0 || params.project.studioStatus?.state === 'running'
+    const cleanSummary = sanitizeWatchCustomerSummary(params.summary) || params.summary
     await this.emitStructuredStudioStatus(params.project.id, {
       state: keepRunning ? 'running' : 'idle',
       taskType: keepRunning ? (params.project.studioStatus?.taskType ?? 'custom') : null,
@@ -4150,7 +4367,7 @@ export class AgentWatchDaemon {
         kind: 'coordinator_receipt',
         stage: params.stage,
         ...(params.replyToSeq > 0 ? { replyToSeq: params.replyToSeq } : {}),
-        summary: params.summary,
+        summary: cleanSummary,
         ...(params.specialistCount !== undefined ? { specialistCount: params.specialistCount } : {}),
         ...(params.waveId ? { waveId: params.waveId } : {}),
         lane: params.lane === 'single' ? 'frontdesk' : params.lane,
@@ -4302,10 +4519,12 @@ export class AgentWatchDaemon {
     const dispatchIds: string[] = []
     const qaDispatchIds: string[] = []
 
+    const cleanSafetySummary =
+      sanitizeWatchCustomerSummary(safetyDispatch.summary) || '已启动多专才协同处理'
     const teamState = this.getOrInitProjectTeamState(project.id)
     teamState.waveId = waveId
     teamState.phase = 'dispatching'
-    teamState.summary = safetyDispatch.summary.slice(0, 400)
+    teamState.summary = cleanSafetySummary.slice(0, 400)
     teamState.startedAt = now
     teamState.totalJobs = chosenWriters.length + (qaLoop && qaProfile ? 1 : 0) + 1
     teamState.completedJobs = 0
@@ -4335,7 +4554,7 @@ export class AgentWatchDaemon {
         waveId,
         taskType: safetyDispatch.taskType,
         ...(safetyDispatch.annotationIds ? { annotationIds: safetyDispatch.annotationIds } : {}),
-        summary: safetyDispatch.summary.slice(0, 300),
+        summary: cleanSafetySummary.slice(0, 300),
         updatedAt: now,
       })
 
@@ -4373,7 +4592,7 @@ export class AgentWatchDaemon {
         ...(safetyDispatch.annotationIds ? { annotationIds: safetyDispatch.annotationIds } : {}),
         wavePhase: 'qa',
         challengeRound: 1,
-        summary: `[${qaProfile.label}] Review Phase-1 specialist outputs under working/specialists/ for wave ${waveId}.`,
+        summary: `[${qaProfile.label}] 复核阶段一各专才产出质量与约束一致性（第 1 轮）。`,
         requestedAt: now,
         source: 'coordinator',
       })
@@ -5315,7 +5534,7 @@ export class AgentWatchDaemon {
         project: claimed.project,
         stage: 'triaging',
         replyToSeq: targetSeq,
-        summary: '正在分诊需求与评估协同分工',
+        summary: '正在查看需求并安排协作',
         lane,
       })
 
@@ -5932,7 +6151,7 @@ export class AgentWatchDaemon {
             toRole: targetRole,
             toLabel: targetLabel,
             waveId: safeWaveId,
-            reason: `QA round ${nextRound} handoff: ${rewriteInstruction.slice(0, 400)}`,
+            reason: `第 ${nextRound} 轮复核退回修改：${sanitizeWatchCustomerSummary(rewriteInstruction).slice(0, 300)}`,
             ...(targetSection ? { targetSection } : {}),
             ...(annIds.length > 0 ? { annotationIds: annIds } : {}),
             lane: 'worker',
@@ -6057,7 +6276,8 @@ export class AgentWatchDaemon {
             severity: 'minor',
             waveId: safeWaveId,
             dispatchId: finishedDispatch.dispatchId,
-            issueSummary: verdictFile?.issueSummary ?? 'QA verification passed',
+            issueSummary:
+              sanitizeWatchCustomerSummary(verdictFile?.issueSummary) || '质量复核已通过',
             round: Math.max(1, currentRound || 1),
             lane: 'worker',
           },
@@ -6108,7 +6328,7 @@ export class AgentWatchDaemon {
           ...(waveDoc.annotationIds?.length ? { annotationIds: waveDoc.annotationIds } : {}),
           wavePhase: 'qa',
           challengeRound: nextRound,
-          summary: `[${qaProfile.label}] Review Phase-1 specialist outputs under working/specialists/ for wave ${safeWaveId} (round ${nextRound}).`,
+          summary: `[${qaProfile.label}] 第 ${nextRound} 轮质检复核。`,
           requestedAt: new Date().toISOString(),
           source: 'coordinator',
         })
@@ -6239,7 +6459,7 @@ export class AgentWatchDaemon {
       targetScope: 'deliverables',
       wavePhase: 'assemble',
       ...(mergedAnnotationIds.length > 0 ? { annotationIds: mergedAnnotationIds } : {}),
-      summary: `Wave ${safeWaveId} specialists completed. Merge outputs from working/specialists/ into deliverables/, publish via container_publish_deliverables, and resolve completed annotations via container_resolve_annotations.`,
+      summary: '各专才已完成协作，正在合并成果并生成交付版本。',
       requestedAt: new Date().toISOString(),
       source: 'coordinator',
     })
@@ -6454,6 +6674,9 @@ export class AgentWatchDaemon {
         updatedAt: startedAtIso,
       })
 
+      const cleanDispatchSummary =
+        sanitizeWatchCustomerSummary(dispatch.summary, specialistLabel) || '正在协同处理中'
+
       if (isSpecialistJob) {
         const teamState = this.getOrInitProjectTeamState(project.id)
         if (dispatch.waveId) {
@@ -6467,7 +6690,7 @@ export class AgentWatchDaemon {
               : specialistStatus === 'revising'
                 ? 'rewriting'
                 : 'executing'
-        teamState.summary = dispatch.summary.slice(0, 400)
+        teamState.summary = cleanDispatchSummary.slice(0, 400)
         if (!teamState.startedAt) teamState.startedAt = startedAtIso
         teamState.specialists.set(roleKey, {
           role: roleKey,
@@ -6478,7 +6701,7 @@ export class AgentWatchDaemon {
           taskType: dispatch.taskType,
           ...(starterInfo?.fileId ? { targetFileId: starterInfo.fileId } : {}),
           ...(dispatch.annotationIds?.length ? { annotationIds: dispatch.annotationIds } : {}),
-          summary: dispatch.summary.slice(0, 300),
+          summary: cleanDispatchSummary.slice(0, 300),
           ...(dispatch.challengeRound ? { round: dispatch.challengeRound } : {}),
           updatedAt: startedAtIso,
         })
@@ -6487,7 +6710,7 @@ export class AgentWatchDaemon {
       await this.emitStructuredStudioStatus(project.id, {
         state: 'running',
         taskType: dispatch.taskType,
-        summary: dispatch.summary,
+        summary: cleanDispatchSummary,
         startedAt: startedAtIso,
       })
 
@@ -6512,7 +6735,7 @@ export class AgentWatchDaemon {
             ...(dispatch.targetScope ? { targetScope: dispatch.targetScope } : {}),
             ...(starterInfo?.fileId ? { targetFileId: starterInfo.fileId } : {}),
             ...(dispatch.annotationIds?.length ? { annotationIds: dispatch.annotationIds } : {}),
-            summary: `${specialistLabel}: ${dispatch.summary.slice(0, 240)}`,
+            summary: `${specialistLabel}：${cleanDispatchSummary.slice(0, 240)}`,
             lane: 'worker',
           },
         })
@@ -6536,7 +6759,7 @@ export class AgentWatchDaemon {
             ...(dispatch.annotationIds?.length ? { annotationIds: dispatch.annotationIds } : {}),
             ...(safeWave ? { waveId: safeWave } : {}),
             dispatchId,
-            summary: dispatch.summary.slice(0, 200),
+            summary: cleanDispatchSummary.slice(0, 200),
             lane: 'worker',
           },
         })
@@ -6686,6 +6909,8 @@ export class AgentWatchDaemon {
         const queued = await hasPendingDispatchFile(syncResult.sandboxDir)
         const otherJobsRunning = (this.workerActiveJobs.get(project.id)?.size ?? 0) > 1
         const completionSummary = `${dispatch.taskType}: ${dispatch.summary}`.slice(0, 400)
+        const cleanCompletionText =
+          sanitizeWatchCustomerSummary(dispatch.summary, specialistLabel) || '已完成处理'
         const safeWave = dispatch.waveId ? sanitizeSegment(dispatch.waveId) : undefined
 
         if (isSpecialistJob) {
@@ -6698,7 +6923,7 @@ export class AgentWatchDaemon {
             dispatchId,
             ...(safeWave ? { waveId: safeWave } : {}),
             taskType: dispatch.taskType,
-            summary: completionSummary.slice(0, 300),
+            summary: cleanCompletionText.slice(0, 300),
             updatedAt: finishedAtIso,
           })
           if (dispatch.taskType === 'assemble' && !queued && !otherJobsRunning) {
@@ -6722,7 +6947,7 @@ export class AgentWatchDaemon {
               dispatchId,
               taskType: dispatch.taskType,
               ...(dispatch.targetScope ? { targetScope: dispatch.targetScope } : {}),
-              summary: `${specialistLabel} 已完成：${dispatch.summary.slice(0, 220)}`,
+              summary: `${specialistLabel} 已完成：${cleanCompletionText.slice(0, 220)}`,
               progress: 100,
               lane: 'worker',
             },

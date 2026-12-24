@@ -8,6 +8,7 @@ import {
   formatFullTime,
   formatYuan,
   getOutcomeFees,
+  isPaygContainer,
   isZeroCostContainer,
 } from './state.js'
 
@@ -207,7 +208,7 @@ export function renderAccountSection(containerEl, {
   if (!authenticated) {
     title.textContent = '当前尚未开始咨询会话'
   } else if (isGuest) {
-    title.textContent = '当前身份：访客体验'
+    title.textContent = '当前身份：体验账户'
   } else {
     title.textContent = `已登录：${me.name || me.subject}`
   }
@@ -218,7 +219,7 @@ export function renderAccountSection(containerEl, {
   if (!authenticated) {
     desc.textContent = '发送首条消息或语音时会自动为您建立临时会话；您也可以直接登录已有账号。'
   } else if (isGuest) {
-    desc.textContent = '您当前的对话与文件仅保存在本访客会话中，绑定账号后可跨设备永久保存。'
+    desc.textContent = '您当前的对话与文件仅保存在本体验会话中，绑定账号后可跨设备永久保存。'
   } else {
     desc.textContent = '您的全部委托记录、企业资料库与账本已关联到当前账号。'
   }
@@ -254,7 +255,7 @@ export function renderAccountSection(containerEl, {
     logoutBtn.type = 'button'
     logoutBtn.className = 'btn btn-ghost btn-touch full-width'
     logoutBtn.style.marginTop = '8px'
-    logoutBtn.textContent = isGuest ? '清除当前访客会话' : '退出当前账号'
+    logoutBtn.textContent = isGuest ? '清除当前体验会话' : '退出当前账号'
     logoutBtn.addEventListener('click', () => void onLogout?.())
     statusCard.appendChild(logoutBtn)
   }
@@ -330,7 +331,7 @@ export function renderAccountSection(containerEl, {
       const warn = document.createElement('div')
       warn.className = 'guest-switch-warning'
       warn.textContent =
-        '提示：您当前有未绑定的访客咨询记录。直接登录已有账号会切换到该账号空间（原访客对话不会合并过去）。如需保留当前咨询记录，请使用「绑定账号保存记录」。'
+        '提示：您当前有未绑定的体验咨询记录。直接登录已有账号会切换到该账号空间（原体验对话不会合并过去）。如需保留当前咨询记录，请使用「绑定账号保存记录」。'
       loginForm.appendChild(warn)
     }
 
@@ -452,7 +453,7 @@ export function renderCreditsModalContent({
   if (!credits) return
   const acc = credits.account
   const cpy = acc.creditsPerYuan || 100
-  const zeroCost = isZeroCostContainer(definition)
+  const zeroCost = isZeroCostContainer(definition) && !isPaygContainer(definition)
 
   if (balanceCardsEl) {
     balanceCardsEl.textContent = ''

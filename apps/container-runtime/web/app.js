@@ -45,10 +45,10 @@ import {
 } from './modules/studio-status.js'
 import {
   deriveTeamState,
-  formatElapsedCompact,
   renderCoordinatorReceiptCard,
   renderLiveOpsFeed,
   renderLiveTeamBar,
+  sanitizeCustomerText,
 } from './modules/team-ops.js'
 import {
   isVoiceAttachment,
@@ -72,7 +72,8 @@ let sendingMessage = false
 let timelineFocusTimer = null
 let fallbackPollTimer = null
 let fallbackPollInFlight = false
-let receiptTickTimer = null
+let lastToastMessage = ''
+let lastToastAt = 0
 const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
 
 const TIMELINE_ANNOTATION_STATUS_LABELS = {
@@ -148,9 +149,15 @@ function loadRememberedProjectId() {
   }
 }
 
-function showToast(message, tone = 'info', durationMs = 3200) {
+function showToast(message, tone = 'info', durationMs = 2800) {
   const toast = el('studio-toast')
-  if (!toast) return
+  if (!toast || !message) return
+  const now = Date.now()
+  if (message === lastToastMessage && now - lastToastAt < 1800) {
+    return
+  }
+  lastToastMessage = message
+  lastToastAt = now
   if (state.toastTimer) {
     clearTimeout(state.toastTimer)
     state.toastTimer = null
@@ -276,15 +283,18 @@ function updateComposerLockAndDisabled() {
 
 function setViewMode(mode) {
   state.viewMode = mode
+  const isWorkroom = mode === 'workroom'
+  el('app')?.classList.toggle('is-workroom-active', isWorkroom)
+  el('workroom-head-copy')?.classList.toggle('hidden', !isWorkroom)
+  el('btn-studio-drawer')?.classList.toggle('hidden', !isWorkroom)
   el('view-welcome')?.classList.toggle('hidden', mode !== 'welcome')
-  el('view-workroom')?.classList.toggle('hidden', mode !== 'workroom')
+  el('view-workroom')?.classList.toggle('hidden', !isWorkroom)
   el('view-quick-upload')?.classList.toggle('hidden', mode !== 'quick-upload')
   el('view-oidc-gate')?.classList.toggle('hidden', mode !== 'oidc-gate')
 
-  if (mode !== 'workroom') {
+  if (!isWorkroom) {
     stopActiveVoicePlayback()
     stopFallbackPolling()
-    stopReceiptTickTimer()
     workspaceCanvas?.close()
     clearComposerQuote()
     state.closeSse?.()
@@ -426,8 +436,7 @@ function buildQuotedMessageBody(userText, quote, { isVoice = false } = {}) {
 function updateOpenCanvasButton() {
   const btn = el('btn-open-canvas')
   if (!btn) return
-  const previewable = workspaceCanvas?.getPreviewableFiles() || []
-  const shouldShow = state.viewMode === 'workroom' && previewable.length > 0
+  const shouldShow = state.viewMode === 'workroom' && Boolean(state.activeProject)
   btn.classList.toggle('hidden', !shouldShow)
   btn.classList.toggle('is-active', Boolean(workspaceCanvas?.isOpen()))
 }
@@ -454,17 +463,12 @@ function applyBranding(def) {
   const brandTitle = el('brand-title')
   if (brandTitle) brandTitle.textContent = fullTitle
 
-  const zeroCost = isZeroCostContainer(def)
+  const zeroCost = isZeroCostContainer(def) && !isPaygContainer(def)
   const lockBtn = el('btn-composer-lock')
   if (lockBtn) {
     const labelText = zeroCost ? '确认方案后可传文件' : '付款后可传文件'
-    const existingSvg = lockBtn.querySelector('svg')
-    if (existingSvg) {
-      lockBtn.replaceChildren(existingSvg, document.createTextNode(` ${labelText}`))
-    } else {
-      lockBtn.textContent = labelText
-    }
-    lockBtn.title = zeroCost ? '确认方案后即可上传文件' : '付款后即可上传文件'
+    lockBtn.title = labelText
+    lockBtn.setAttribute('aria-label', labelText)
   }
 }
 
@@ -486,20 +490,20 @@ function renderTopbarAccountPill() {
       lbl.textContent = hasPass ? `企业·${shortOrg} · 月卡` : `企业·${shortOrg} · ${yuan}`
       return
     }
-    const baseName = state.me.isGuest ? '访客' : state.me.name || '账户'
+    const baseName = state.me.isGuest ? '体验账户' : state.me.name || '账户'
     lbl.textContent = hasPass ? `${baseName} · 月卡` : `${baseName} · ${yuan}`
     return
   }
-  if (isZeroCostContainer(state.definition)) {
-    lbl.textContent = state.me.isGuest ? '访客账户' : state.me.name || '我的账户'
+  if (isZeroCostContainer(state.definition) && !isPaygContainer(state.definition)) {
+    lbl.textContent = state.me.isGuest ? '体验账户' : state.me.name || '我的账户'
     return
   }
   if (state.credits?.account) {
     const yuan = formatYuanShort(state.credits.account.balanceCredits, cpy)
-    lbl.textContent = state.me.isGuest ? `访客 · ${yuan}` : `${state.me.name || '账户'} · ${yuan}`
+    lbl.textContent = state.me.isGuest ? `体验 · ${yuan}` : `${state.me.name || '账户'} · ${yuan}`
     return
   }
-  lbl.textContent = state.me.isGuest ? '访客账户' : state.me.name || '我的账户'
+  lbl.textContent = state.me.isGuest ? '体验账户' : state.me.name || '我的账户'
 }
 
 function refreshFrontdeskIndicator() {
@@ -771,23 +775,14 @@ async function startProjectFromTemplate(templateOrId) {
 
   state.launchingTemplateId = tpl.id
   renderWelcomeTemplateGallery()
-  const slowToastTimer = setTimeout(() => {
-    showToast(`正在为您展开《${tpl.title}》范本工作间…`, 'info', 4000)
-  }, 260)
 
   try {
     await ensureGuestAuthenticated()
     const starterTemplate = buildStarterTemplateSeed(tpl)
-    const workflowMode =
-      isPaygContainer(state.definition) ||
-      hasActiveMonthlyPass(state.billing) ||
-      isZeroCostContainer(state.definition)
-        ? 'direct'
-        : 'consult'
 
     const created = await api.createProject({
       title: tpl.title,
-      workflowMode,
+      workflowMode: 'direct',
       intakeData: { entry: 'template_first' },
       starterTemplate,
     })
@@ -838,9 +833,8 @@ async function startProjectFromTemplate(templateOrId) {
     // Sync project list & billing asynchronously without blocking instant opening
     void Promise.all([refreshProjectsOnly(), refreshCreditsAndSync()]).catch(() => {})
   } catch (err) {
-    showToast(err?.message || '展开范本工作间失败，请重试', 'warn')
+    showToast(err?.message || '展开范本失败，请重试', 'warn')
   } finally {
-    clearTimeout(slowToastTimer)
     state.launchingTemplateId = null
     if (state.viewMode === 'welcome') {
       renderWelcomeTemplateGallery()
@@ -951,17 +945,17 @@ async function ensureGuestAuthenticated() {
   return state.me
 }
 
-async function createOrGetConsultProject(seedText) {
+async function createOrGetConsultProject(seedText, entry = 'atelier_consult') {
   await ensureGuestAuthenticated()
   if (state.activeProjectId && state.activeProject) {
     return { project: state.activeProject, isNewlyCreated: false }
   }
 
   const title = deriveConsultTitleFromText(seedText)
-  const intakeData = { entry: 'atelier_consult' }
+  const intakeData = { entry }
   const created = await api.createProject({
     title,
-    workflowMode: 'consult',
+    workflowMode: 'direct',
     intakeData,
   })
   return { project: created.project, isNewlyCreated: true }
@@ -977,10 +971,26 @@ function stopFallbackPolling() {
   fallbackPollInFlight = false
 }
 
-function stopReceiptTickTimer() {
-  if (receiptTickTimer) {
-    clearInterval(receiptTickTimer)
-    receiptTickTimer = null
+function syncL1InlineStatusInPlace(teamState) {
+  const tl = el('timeline')
+  if (!tl) return
+  const existing = el('coordinator-receipt-card')
+  if (!teamState?.coordinatorReceipt) {
+    if (existing) existing.remove()
+    return
+  }
+  const nextEl = renderCoordinatorReceiptCard({
+    receipt: teamState.coordinatorReceipt,
+    onJumpToFile: (fileId) => openFileInWorkspaceCanvas(fileId),
+  })
+  if (!nextEl) {
+    if (existing) existing.remove()
+    return
+  }
+  if (existing) {
+    existing.replaceWith(nextEl)
+  } else {
+    tl.appendChild(nextEl)
   }
 }
 
@@ -1116,14 +1126,18 @@ function connectWorkroomSse(projectId) {
             startedAt: state.coordinatorReceiptState?.startedAt || new Date().toISOString(),
           }
         }
+        const phaseEl = el('workroom-phase-text')
+        if (phaseEl && state.activeProject) {
+          phaseEl.textContent = deriveStageDisplayLabel(state.definition, state.activeProject, state.activeFiles)
+        }
         renderStudioStrip(el('studio-status-strip'), {
           project: state.activeProject,
           definition: state.definition,
           studioStatus: state.studioStatus,
           onOpenProgress: () => openStudioProgressDrawer('project'),
         })
-        renderTeamOpsSurfaces()
-        renderTimeline()
+        const teamState = renderTeamOpsSurfaces()
+        syncL1InlineStatusInPlace(teamState)
         renderCurrentStudioDrawer()
         ensureFallbackPolling()
       }
@@ -1242,11 +1256,11 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
       state.events.sort((a, b) => a.seq - b.seq)
       state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), state.lastSeq)
       state.closeSse?.updateCursor?.(state.lastSeq)
-      state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, sendingMessage)
-      if (!state.awaitingFrontdesk) {
-        state.coordinatorReceiptState = null
-      }
       renderTimeline()
+    }
+    state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, sendingMessage)
+    if (!state.awaitingFrontdesk) {
+      state.coordinatorReceiptState = null
     }
   }
 
@@ -1316,7 +1330,7 @@ function renderWorkroomChrome() {
   if (titleEl) titleEl.textContent = proj.title
 
   const phaseEl = el('workroom-phase-text')
-  if (phaseEl) phaseEl.textContent = deriveStageDisplayLabel(state.definition, proj)
+  if (phaseEl) phaseEl.textContent = deriveStageDisplayLabel(state.definition, proj, state.activeFiles)
 
   if (proj.purgedAt) {
     showBanner('此项目已清理，云端文件已删除。', 'info')
@@ -1353,7 +1367,6 @@ function renderWorkroomChrome() {
 
 function renderTeamOpsSurfaces() {
   if (!state.activeProject || state.viewMode !== 'workroom') {
-    stopReceiptTickTimer()
     renderLiveTeamBar(el('live-team-bar'), { specialists: [] })
     renderLiveOpsFeed(el('live-ops-feed'), { opsFeed: [] })
     return {
@@ -1399,6 +1412,8 @@ function renderTeamOpsSurfaces() {
 
   renderLiveTeamBar(el('live-team-bar'), {
     specialists: teamState.specialists,
+    studioStatus: state.studioStatus,
+    opsFeed: teamState.opsFeed,
     sseStatus: state.sseStatus,
     opsCount: teamState.opsFeed.length,
     opsExpanded: state.liveOpsExpanded,
@@ -1421,22 +1436,6 @@ function renderTeamOpsSurfaces() {
 
   workspaceCanvas?.setCanvasActivity?.(teamState.canvasActivities)
 
-  if (teamState.coordinatorReceipt) {
-    if (!receiptTickTimer) {
-      receiptTickTimer = setInterval(() => {
-        const timerEl = document.querySelector('#coordinator-receipt-card [data-crc-timer]')
-        const cardEl = el('coordinator-receipt-card')
-        if (!timerEl || !cardEl) {
-          stopReceiptTickTimer()
-          return
-        }
-        timerEl.textContent = formatElapsedCompact(cardEl.dataset.startedAt)
-      }, 1000)
-    }
-  } else {
-    stopReceiptTickTimer()
-  }
-
   return teamState
 }
 
@@ -1448,6 +1447,7 @@ function renderCurrentStudioDrawer() {
     project: state.activeProject,
     definition: state.definition,
     files: state.activeFiles,
+    uploadingFiles: state.uploadingFiles,
     sharedSpaces: state.sharedSpaces,
     studioStatus: state.studioStatus,
     onSelectTab: (nextTab) => {
@@ -1460,9 +1460,112 @@ function renderCurrentStudioDrawer() {
     onPurge: handlePurgeActiveProject,
     onOpenFileInCanvas: openFileInWorkspaceCanvas,
     onPromoteProjectFile: handlePromoteProjectFile,
+    onUploadProjectFiles: handleUploadProjectFiles,
     onUploadSharedFiles: handleUploadSharedFiles,
     onDeleteSharedFile: handleDeleteSharedFile,
   })
+}
+
+async function handleUploadProjectFiles(pickedFiles) {
+  const list = Array.from(pickedFiles || []).filter(Boolean)
+  if (list.length === 0) return
+
+  if (state.activeProject && isUploadLocked(state.activeProject)) {
+    showBanner('当前咨询尚未开启文件上传，请先在对话中确认方案后再传文件。', 'info')
+    return
+  }
+
+  let targetProjectId = state.activeProjectId
+  let createdQuietly = false
+  const batchIds = new Set()
+  try {
+    if (!targetProjectId) {
+      const seedName = list[0]?.name?.replace(/\.[^.]+$/, '') || '新项目资料'
+      const created = await createOrGetConsultProject(seedName, 'space_drop')
+      targetProjectId = created.project.id
+      createdQuietly = created.isNewlyCreated
+      state.activeProjectId = targetProjectId
+      state.activeProject = created.project
+      state.activeFiles = []
+      state.events = []
+      state.annotations = []
+      state.lastSeq = 0
+      rememberActiveProjectId(targetProjectId)
+      enterWorkroomLayer()
+      setViewMode('workroom')
+      renderWorkroomChrome()
+      renderTimeline()
+      connectWorkroomSse(targetProjectId)
+    }
+
+    const activeUploads = new Map()
+    const syncUploadingUi = () => {
+      const others = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
+        (u) => u && !batchIds.has(u.localId),
+      )
+      state.uploadingFiles = [...others, ...Array.from(activeUploads.values())]
+      workspaceCanvas?.setUploadingFiles?.(state.uploadingFiles)
+      renderCurrentStudioDrawer()
+    }
+
+    const result = await api.uploadProjectFiles(targetProjectId, list, {
+      prefix: null,
+      onFileStatus: ({ localId, file, status, error }) => {
+        batchIds.add(localId)
+        activeUploads.set(localId, {
+          localId,
+          name: file.name,
+          bytes: file.size,
+          status,
+          area: 'inputs',
+          errorMessage: error?.message || '',
+        })
+        syncUploadingUi()
+      },
+    })
+
+    if (result.errors.length > 0 && result.uploaded.length === 0) {
+      const firstErr = result.errors[0]?.error
+      showToast(firstErr?.message || '文件上传失败，请重试', 'warn')
+    } else if (result.errors.length > 0) {
+      showToast(`已同步 ${result.uploaded.length} 个文件，${result.errors.length} 个失败`, 'warn')
+    }
+
+    await refreshActiveProjectMeta({ syncEvents: createdQuietly })
+
+    // Immediately drop completed items from this batch once persisted in activeFiles
+    state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
+      (u) => u && (!batchIds.has(u.localId) || u.status !== 'done'),
+    )
+    workspaceCanvas?.setUploadingFiles?.(state.uploadingFiles)
+    renderCurrentStudioDrawer()
+
+    if (result.uploaded.length > 0 && window.innerWidth >= 1024 && !workspaceCanvas?.isOpen()) {
+      const firstPreviewable = result.uploaded.find(isCanvasPreviewableFile)
+      if (firstPreviewable) {
+        void openFileInWorkspaceCanvas(firstPreviewable)
+      } else {
+        void workspaceCanvas?.openSpaceExplorer?.()
+      }
+    }
+
+    if ((state.uploadingFiles || []).some((u) => batchIds.has(u.localId))) {
+      setTimeout(() => {
+        state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
+          (u) => u && !batchIds.has(u.localId),
+        )
+        workspaceCanvas?.setUploadingFiles?.(state.uploadingFiles)
+        renderCurrentStudioDrawer()
+      }, 1600)
+    }
+  } catch (err) {
+    state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
+      (u) => u && !batchIds.has(u.localId),
+    )
+    workspaceCanvas?.setUploadingFiles?.(state.uploadingFiles)
+    renderCurrentStudioDrawer()
+    showToast(err?.message || '放入「项目空间」失败，请重试', 'warn')
+  }
 }
 
 function openStudioProgressDrawer(tab = null) {
@@ -1500,13 +1603,10 @@ async function handleUploadSharedFiles(pickedFiles) {
     await ensureGuestAuthenticated()
     for (let i = 0; i < pickedFiles.length; i += 1) {
       const f = pickedFiles[i]
-      if (pickedFiles.length > 1 || f.size >= 1024 * 1024) {
-        showToast(`正在上传到共享空间 (${i + 1}/${pickedFiles.length})：${f.name}…`, 'info', 20_000)
-      }
       await api.uploadSharedFile(f)
     }
     await refreshSharedSpaces()
-    showToast(`已上传 ${pickedFiles.length} 个文件到共享空间，所有新项目均可复用`)
+    showToast(`已放入「共享空间」（${pickedFiles.length} 个文件）`)
   } catch (err) {
     showToast(err.message || '上传共享空间失败', 'warn')
   }
@@ -1732,10 +1832,14 @@ function renderTimeline() {
   const wasNearBottom = scrollBox
     ? scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight <= 140
     : true
-  timeline.textContent = ''
 
   const teamState = renderTeamOpsSurfaces()
   const failedForTimeline = getFailedMessagesForCurrentView()
+
+  const fileNameMap = new Map()
+  for (const f of state.activeFiles || []) {
+    if (f?.id && f?.filename) fileNameMap.set(f.id, f.filename)
+  }
 
   const respondedCardIds = new Set()
   for (const evt of state.events) {
@@ -1744,11 +1848,14 @@ function renderTimeline() {
     }
   }
 
+  const frag = document.createDocumentFragment()
+
   if (state.events.length === 0 && !teamState.coordinatorReceipt && failedForTimeline.length === 0) {
     const empty = document.createElement('div')
     empty.className = 'milestone-pill'
     empty.textContent = '已进入专属交付空间，顾问正在为您查看需求…'
-    timeline.appendChild(empty)
+    frag.appendChild(empty)
+    timeline.replaceChildren(frag)
     return
   }
 
@@ -1762,13 +1869,17 @@ function renderTimeline() {
     }
 
     if (payload.kind === 'milestone') {
+      // Fold routine progress milestones into stage truth / L2 trace instead of cluttering chat;
+      // retain only terminal lifecycle milestones.
+      if (payload.stageId !== 'project.purged' && payload.stageId !== 'project.completed') {
+        continue
+      }
       const pill = document.createElement('div')
       pill.className = 'milestone-pill'
       pill.dataset.eventSeq = String(evt.seq)
-      const pct = typeof payload.progress === 'number' ? ` (${payload.progress}%)` : ''
-      const summary = payload.summary ? ` · ${payload.summary}` : ''
-      pill.textContent = `${payload.label}${pct}${summary}`
-      timeline.appendChild(pill)
+      const summary = payload.summary ? ` · ${sanitizeCustomerText(payload.summary, { fileMap: fileNameMap })}` : ''
+      pill.textContent = `${payload.label}${summary}`
+      frag.appendChild(pill)
       continue
     }
 
@@ -1776,7 +1887,7 @@ function renderTimeline() {
       const pill = document.createElement('div')
       pill.className = 'card-response-pill'
       pill.dataset.eventSeq = String(evt.seq)
-      const zeroCost = isZeroCostContainer(state.definition)
+      const zeroCost = isZeroCostContainer(state.definition) && !isPaygContainer(state.definition)
       const actionLabels = {
         approve:
           zeroCost || !(typeof payload.chargedCredits === 'number' && payload.chargedCredits > 0)
@@ -1796,7 +1907,7 @@ function renderTimeline() {
         parts.push(`托管 ${formatYuanShort(payload.chargedCredits)}`)
       }
       pill.textContent = parts.join(' · ')
-      timeline.appendChild(pill)
+      frag.appendChild(pill)
       continue
     }
 
@@ -1811,7 +1922,7 @@ function renderTimeline() {
     if (role === 'customer') {
       senderName.textContent = '我'
     } else if (role === 'agent') {
-      senderName.textContent = lane === 'worker' ? '后台工作室' : '专属顾问'
+      senderName.textContent = lane === 'worker' ? '协作团队' : '专属顾问'
     } else {
       senderName.textContent = '工作室通知'
     }
@@ -1825,12 +1936,18 @@ function renderTimeline() {
       const voiceAtts = attachments.filter(isVoiceAttachment)
       const fileAtts = attachments.filter((a) => !isVoiceAttachment(a))
       const suppressTextBubble = isAutoVoicePlaceholderBody(payload.body, attachments)
+      const cleanBody =
+        role === 'agent'
+          ? sanitizeCustomerText(payload.body, { fileMap: fileNameMap, stripMdExt: true })
+              .replace(/槽位/g, '待完善项')
+              .replace(/1\s*键/g, '一键')
+          : payload.body
 
       if (!suppressTextBubble || fileAtts.length > 0) {
         const bubble = document.createElement('div')
         bubble.className = 'msg-bubble'
-        if (!suppressTextBubble && payload.body) {
-          renderFormattedText(bubble, payload.body)
+        if (!suppressTextBubble && cleanBody) {
+          renderFormattedText(bubble, cleanBody)
         }
         if (fileAtts.length > 0 && state.activeProjectId) {
           const attWrap = document.createElement('div')
@@ -1858,7 +1975,7 @@ function renderTimeline() {
         row.appendChild(bubble)
       }
 
-      // Proactive Starter Template Quick-Open Card (prominent 1-tap open on mobile; quiet status/reopen bar on desktop)
+      // Proactive Starter Template Quick-Open Card (prominent 1-tap open on mobile; quiet bar on desktop)
       const starterFileId =
         payload.meta?.starterFileId ||
         (evt.actor?.id === 'template_guide'
@@ -1887,23 +2004,19 @@ function renderTimeline() {
           nameWrap.className = 'template-launch-meta'
           const nameEl = document.createElement('div')
           nameEl.className = 'template-launch-filename'
-          nameEl.textContent = starterFileObj.filename
+          nameEl.textContent = starterFileObj.filename.replace(/\.(?:md|markdown)$/i, '')
           const subEl = document.createElement('div')
           subEl.className = 'template-launch-sub'
-          subEl.textContent = `项目空间 · ${verLabel} 实时可改范本`
+          subEl.textContent = `项目空间 · ${verLabel} 可改范本`
           nameWrap.append(nameEl, subEl)
 
           head.append(docIcon, nameWrap)
 
           const actionRow = document.createElement('div')
           actionRow.className = 'template-launch-cta'
-          actionRow.textContent = `打开范本正文（${verLabel}）· 划词即可改稿 →`
+          actionRow.textContent = `打开范本正文（${verLabel}）→`
 
-          const desktopOpenHint = document.createElement('div')
-          desktopOpenHint.className = 'template-launch-open-hint'
-          desktopOpenHint.textContent = `右侧画布已展开（${verLabel}）· 点高亮槽位或划词即可改稿`
-
-          cardBtn.append(head, actionRow, desktopOpenHint)
+          cardBtn.append(head, actionRow)
           cardBtn.addEventListener('click', () => {
             openFileInWorkspaceCanvas(starterFileObj)
           })
@@ -1969,7 +2082,7 @@ function renderTimeline() {
       if (liveAnn?.resolutionNote) {
         const resNote = document.createElement('div')
         resNote.className = 'annotation-tl-resolution'
-        resNote.textContent = `处理说明：${liveAnn.resolutionNote}`
+        resNote.textContent = `处理说明：${sanitizeCustomerText(liveAnn.resolutionNote, { fileMap: fileNameMap })}`
         card.appendChild(resNote)
       }
 
@@ -1979,7 +2092,7 @@ function renderTimeline() {
         const jumpBtn = document.createElement('button')
         jumpBtn.type = 'button'
         jumpBtn.className = 'annotation-tl-jump-btn'
-        jumpBtn.textContent = '定位到文稿 ↗'
+        jumpBtn.textContent = '定位到原文'
         jumpBtn.addEventListener('click', () => {
           void workspaceCanvas?.openAndFocus(anchor.targetId, {
             ...anchor,
@@ -2012,7 +2125,7 @@ function renderTimeline() {
       if (payload.summary) {
         const sumEl = document.createElement('div')
         sumEl.className = 'annotation-tl-note'
-        sumEl.textContent = payload.summary
+        sumEl.textContent = sanitizeCustomerText(payload.summary, { fileMap: fileNameMap })
         card.appendChild(sumEl)
       }
 
@@ -2023,7 +2136,7 @@ function renderTimeline() {
         const jumpBtn = document.createElement('button')
         jumpBtn.type = 'button'
         jumpBtn.className = 'annotation-tl-jump-btn'
-        jumpBtn.textContent = '定位到文稿 ↗'
+        jumpBtn.textContent = '定位到原文'
         jumpBtn.addEventListener('click', () => {
           void workspaceCanvas?.openAndFocus(firstAnn.anchor.targetId, {
             ...firstAnn.anchor,
@@ -2060,7 +2173,7 @@ function renderTimeline() {
       if (payload.note) {
         const noteEl = document.createElement('div')
         noteEl.className = 'annotation-tl-resolution'
-        noteEl.textContent = payload.note
+        noteEl.textContent = sanitizeCustomerText(payload.note, { fileMap: fileNameMap })
         card.appendChild(noteEl)
       }
 
@@ -2072,7 +2185,7 @@ function renderTimeline() {
         const jumpBtn = document.createElement('button')
         jumpBtn.type = 'button'
         jumpBtn.className = 'annotation-tl-jump-btn'
-        jumpBtn.textContent = '定位到文稿 ↗'
+        jumpBtn.textContent = '定位到原文'
         jumpBtn.addEventListener('click', () => {
           void workspaceCanvas?.openAndFocus(jumpAnchor.targetId, {
             ...jumpAnchor,
@@ -2106,7 +2219,7 @@ function renderTimeline() {
       )
     }
 
-    timeline.appendChild(row)
+    frag.appendChild(row)
   }
 
   if (teamState.coordinatorReceipt) {
@@ -2115,28 +2228,22 @@ function renderTimeline() {
       onJumpToFile: (fileId) => openFileInWorkspaceCanvas(fileId),
     })
     if (receiptCard) {
-      timeline.appendChild(receiptCard)
+      frag.appendChild(receiptCard)
     }
   }
 
   for (const failed of failedForTimeline) {
-    timeline.appendChild(buildFailedMessageCard(failed))
+    frag.appendChild(buildFailedMessageCard(failed))
   }
 
+  // Single synchronous DOM swap -> zero blank-timeline flash!
+  timeline.replaceChildren(frag)
+
   if (scrollBox) {
-    // On a brand-new single-event opening timeline (e.g. starter template guidance), keep scroll at top
-    // so mobile viewports read the full opening guidance + template launch card cleanly without top clipping.
     if (state.events.length <= 1 && !teamState.coordinatorReceipt && failedForTimeline.length === 0) {
       scrollBox.scrollTop = 0
     } else if (wasNearBottom || Boolean(teamState.coordinatorReceipt) || failedForTimeline.length > 0) {
       scrollBox.scrollTop = scrollBox.scrollHeight
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => {
-          if (scrollBox.isConnected) {
-            scrollBox.scrollTop = scrollBox.scrollHeight
-          }
-        })
-      }
     }
   }
 }
@@ -2176,6 +2283,7 @@ async function retryFailedMessage(localId) {
 
   sendingMessage = true
   refreshFrontdeskIndicator()
+  const sendStartedAt = state.coordinatorReceiptState?.startedAt || new Date().toISOString()
 
   try {
     let targetProjectId = entry.projectId || state.activeProjectId
@@ -2253,15 +2361,19 @@ async function retryFailedMessage(localId) {
         await openProject(targetProjectId)
         await refreshSessionData()
       } else {
-        state.awaitingFrontdesk = true
-        state.coordinatorReceiptState = {
-          stage: 'received',
-          active: true,
-          startedAt: new Date().toISOString(),
-        }
         if (res?.event) {
           applyIncomingProjectEvent(res.event)
         }
+        const stillWaiting = computeFrontdeskWaiting(state.events, false)
+        state.awaitingFrontdesk = stillWaiting
+        state.coordinatorReceiptState = stillWaiting
+          ? {
+              stage: state.coordinatorReceiptState?.stage || 'received',
+              active: true,
+              inFlight: false,
+              startedAt: sendStartedAt,
+            }
+          : null
         renderTimeline()
         await refreshActiveProjectMeta({ syncEvents: true })
       }
@@ -2299,6 +2411,26 @@ async function handleSendTextMessage(rawText) {
   let isNewlyCreated = false
   const uploadedAttachments = []
   let remainingPending = [...pending]
+  const sendStartedAt = state.coordinatorReceiptState?.startedAt || new Date().toISOString()
+
+  if (targetProjectId) {
+    state.awaitingFrontdesk = true
+    state.coordinatorReceiptState = {
+      stage: 'received',
+      active: true,
+      inFlight: true,
+      startedAt: sendStartedAt,
+    }
+    syncL1InlineStatusInPlace(
+      deriveTeamState({
+        definition: state.definition,
+        studioStatus: state.studioStatus,
+        events: state.events,
+        awaitingFrontdesk: true,
+        coordinatorReceiptState: state.coordinatorReceiptState,
+      }),
+    )
+  }
 
   try {
     let res = null
@@ -2310,9 +2442,6 @@ async function handleSendTextMessage(rawText) {
 
       for (let i = 0; i < pending.length; i += 1) {
         const f = pending[i]
-        if (pending.length > 1 || f.size >= 1024 * 1024) {
-          showToast(`正在上传文件 (${i + 1}/${pending.length})：${f.name}…`, 'info', 20_000)
-        }
         const up = await api.uploadProjectFile(project.id, f, null)
         uploadedAttachments.push({
           fileId: up.file.id,
@@ -2340,6 +2469,8 @@ async function handleSendTextMessage(rawText) {
         idempotencyKey,
       })
     } catch (sendErr) {
+      state.awaitingFrontdesk = false
+      state.coordinatorReceiptState = null
       if (el('chat-input')) {
         el('chat-input').value = ''
         el('chat-input').style.height = 'auto'
@@ -2370,20 +2501,21 @@ async function handleSendTextMessage(rawText) {
         await openProject(targetProjectId)
         await refreshSessionData()
       } else {
-        state.awaitingFrontdesk = true
-        state.coordinatorReceiptState = {
-          stage: 'received',
-          active: true,
-          startedAt: new Date().toISOString(),
-        }
         if (res?.event) {
           applyIncomingProjectEvent(res.event)
         }
+        const stillWaiting = computeFrontdeskWaiting(state.events, false)
+        state.awaitingFrontdesk = stillWaiting
+        state.coordinatorReceiptState = stillWaiting
+          ? {
+              stage: state.coordinatorReceiptState?.stage || 'received',
+              active: true,
+              inFlight: false,
+              startedAt: sendStartedAt,
+            }
+          : null
         renderTimeline()
         await refreshActiveProjectMeta({ syncEvents: true })
-      }
-      if (uploadedAttachments.length > 0) {
-        showToast(`已上传 ${uploadedAttachments.length} 个文件`)
       }
     } catch {
       showToast('消息已送达，正在同步最新状态…')
@@ -2413,6 +2545,7 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
   let targetProjectId = state.activeProjectId || null
   let isNewlyCreated = false
   const uploadedAttachments = []
+  const sendStartedAt = state.coordinatorReceiptState?.startedAt || new Date().toISOString()
 
   try {
     let res = null
@@ -2468,15 +2601,19 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
         await openProject(targetProjectId)
         await refreshSessionData()
       } else {
-        state.awaitingFrontdesk = true
-        state.coordinatorReceiptState = {
-          stage: 'received',
-          active: true,
-          startedAt: new Date().toISOString(),
-        }
         if (res?.event) {
           applyIncomingProjectEvent(res.event)
         }
+        const stillWaiting = computeFrontdeskWaiting(state.events, false)
+        state.awaitingFrontdesk = stillWaiting
+        state.coordinatorReceiptState = stillWaiting
+          ? {
+              stage: state.coordinatorReceiptState?.stage || 'received',
+              active: true,
+              inFlight: false,
+              startedAt: sendStartedAt,
+            }
+          : null
         renderTimeline()
         await refreshActiveProjectMeta({ syncEvents: true })
       }
@@ -2903,7 +3040,7 @@ function bindListeners() {
     } else {
       const target = workspaceCanvas.getDefaultOpenFile()
       if (target) openFileInWorkspaceCanvas(target)
-      else showToast('当前项目暂无可在线审阅的文档', 'info')
+      else void workspaceCanvas.openSpaceExplorer?.()
     }
   })
 
@@ -3128,6 +3265,73 @@ async function enterWorkroomSmart() {
   }
 }
 
+function attachContainerDropZone(targetEl, defaultScope = 'project') {
+  if (!targetEl) return
+  const overlay = document.createElement('div')
+  overlay.className = 'space-drop-overlay hidden'
+  const overlayLabel = document.createElement('div')
+  overlayLabel.className = 'space-drop-overlay-pill'
+  overlayLabel.textContent =
+    defaultScope === 'shared_customer' ? '松开即可放入「共享空间」' : '松开即可放入「项目空间」'
+  overlay.appendChild(overlayLabel)
+  targetEl.appendChild(overlay)
+
+  let dragDepth = 0
+  const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files')
+  const resolveScope = (e) => {
+    const scopeEl = e.target?.closest?.('[data-drop-scope]')
+    if (scopeEl?.dataset?.dropScope === 'shared_customer') return 'shared_customer'
+    if (scopeEl?.dataset?.dropScope === 'project') return 'project'
+    if (targetEl.id === 'drawer-studio' && state.studioDrawerTab === 'shared') {
+      return 'shared_customer'
+    }
+    return defaultScope
+  }
+
+  targetEl.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e)) return
+    e.preventDefault()
+    dragDepth += 1
+    const scope = resolveScope(e)
+    overlayLabel.textContent =
+      scope === 'shared_customer' ? '松开即可放入「共享空间」' : '松开即可放入「项目空间」'
+    overlay.classList.remove('hidden')
+    targetEl.classList.add('is-drag-over')
+  })
+
+  targetEl.addEventListener('dragover', (e) => {
+    if (!hasFiles(e)) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  })
+
+  targetEl.addEventListener('dragleave', (e) => {
+    if (!hasFiles(e)) return
+    dragDepth = Math.max(0, dragDepth - 1)
+    if (dragDepth === 0) {
+      overlay.classList.add('hidden')
+      targetEl.classList.remove('is-drag-over')
+    }
+  })
+
+  targetEl.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    dragDepth = 0
+    overlay.classList.add('hidden')
+    targetEl.classList.remove('is-drag-over')
+    const dropped = Array.from(e.dataTransfer?.files || [])
+    if (dropped.length === 0) return
+    const scope = resolveScope(e)
+    if (scope === 'shared_customer') {
+      void handleUploadSharedFiles(dropped)
+    } else {
+      void handleUploadProjectFiles(dropped)
+    }
+  })
+}
+
 async function init() {
   registerDocumentViewers(registerCanvasViewer)
   workspaceCanvas = createWorkspaceCanvasController({
@@ -3142,19 +3346,23 @@ async function init() {
       updateOpenCanvasButton()
     },
     onShowToast: showToast,
+    onUploadProjectFiles: handleUploadProjectFiles,
+    onUploadSharedFiles: handleUploadSharedFiles,
     onAnnotationCreated: (res) => {
       if (res?.annotation) {
         upsertProjectAnnotation(res.annotation)
-        if (res.annotation.intent !== 'approve') {
-          state.awaitingFrontdesk = true
-          refreshFrontdeskIndicator()
-        }
       }
       if (res?.event && !state.events.some((e) => e.seq === res.event.seq)) {
         state.events.push(res.event)
         state.events.sort((a, b) => a.seq - b.seq)
         state.lastSeq = Math.max(state.lastSeq, res.event.seq)
       }
+      const stillWaiting = computeFrontdeskWaiting(state.events, false)
+      state.awaitingFrontdesk = stillWaiting
+      if (!stillWaiting) {
+        state.coordinatorReceiptState = null
+      }
+      refreshFrontdeskIndicator()
       renderTimeline()
     },
     onDraftSaved: (res) => {
@@ -3170,6 +3378,9 @@ async function init() {
   })
 
   bindListeners()
+  attachContainerDropZone(el('view-workroom'), 'project')
+  attachContainerDropZone(el('view-welcome'), 'project')
+  attachContainerDropZone(el('drawer-studio'), 'project')
 
   storefront = createStorefrontController({
     onStartProject: () => {
@@ -3183,11 +3394,8 @@ async function init() {
     },
   })
 
-  // Default mobile / touch viewports to WeChat hold-to-talk mode for effortless mobile voice use
-  const preferVoice =
-    window.innerWidth <= 768 ||
-    (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches)
-  setComposerMode(preferVoice ? 'voice' : 'text')
+  // Default BOTH mobile and desktop composer to text mode (`setComposerMode('text')`)
+  setComposerMode('text')
 
   const defRes = await api.getDefinition()
   state.definition = defRes.container

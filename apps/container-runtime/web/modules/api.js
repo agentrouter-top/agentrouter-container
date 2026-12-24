@@ -267,14 +267,19 @@ export async function getProjectUsage(projectId) {
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/usage`)
 }
 
-export async function uploadProjectFile(projectId, file, prefix = null) {
+export async function listProjectFiles(projectId) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/files`)
+}
+
+export async function uploadProjectFile(projectId, file, prefix = null, options = {}) {
   const safeName = (file.name || 'upload.bin').replace(/[\\/]+/g, '_')
   const safePrefix = prefix
     ? String(prefix).replace(/^[/\\]+|[/\\]+$/g, '').replace(/\.\.+/g, '_')
     : ''
-  const relPath = safePrefix ? `${safePrefix}/${safeName}` : safeName
+  const relPath = options.relativePath || (safePrefix ? `${safePrefix}/${safeName}` : safeName)
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/files`, {
     method: 'POST',
+    ...(options.signal ? { signal: options.signal } : {}),
     headers: {
       'Content-Type': 'application/octet-stream',
       'X-Sandbox-Path': encodeURIComponent(relPath),
@@ -283,6 +288,26 @@ export async function uploadProjectFile(projectId, file, prefix = null) {
     },
     body: file,
   })
+}
+
+export async function uploadProjectFiles(projectId, files, { prefix = null, onFileStatus } = {}) {
+  const list = Array.from(files || []).filter(Boolean)
+  const uploaded = []
+  const errors = []
+  for (let i = 0; i < list.length; i += 1) {
+    const file = list[i]
+    const localId = generateIdempotencyKey('up')
+    onFileStatus?.({ localId, file, index: i, total: list.length, status: 'uploading' })
+    try {
+      const res = await uploadProjectFile(projectId, file, prefix)
+      uploaded.push(res.file)
+      onFileStatus?.({ localId, file, index: i, total: list.length, status: 'done', uploadedFile: res.file })
+    } catch (err) {
+      errors.push({ file, error: err })
+      onFileStatus?.({ localId, file, index: i, total: list.length, status: 'error', error: err })
+    }
+  }
+  return { uploaded, errors }
 }
 
 export async function uploadVoiceBlob(projectId, blob, mimeType) {

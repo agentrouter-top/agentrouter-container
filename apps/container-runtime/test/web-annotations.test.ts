@@ -15,7 +15,7 @@ import { gfm } from 'turndown-plugin-gfm'
 import { describe, expect, it } from 'vitest'
 
 // @ts-expect-error Untyped browser ESM module tested in Node
-import { buildFileCatalog } from '../web/modules/workspace-canvas.js'
+import { DEFAULT_ANNOTATION_PRESETS, buildFileCatalog } from '../web/modules/workspace-canvas.js'
 import {
   findAnnotationRangesInDoc,
   prepareMarkdownForEditorHtml,
@@ -339,5 +339,70 @@ describe('Web Annotations, Turndown GFM Round-Trip, Draft Pairing & Multi-Mark M
     expect(matches[2].annotation.id).toBe('ann_dup_after_sales')
     expect(matches[2].sectionTitle).toBe('8.3 售后服务承诺')
     expect(doc.textBetween(matches[2].from, matches[2].to, ' ')).toBe('7×24 小时响应')
+  })
+
+  it('anchors inline annotation pins at enclosing textblock end (doc.resolve(to)) without splitting words and preserves requiresComment === false', async () => {
+    for (const preset of DEFAULT_ANNOTATION_PRESETS) {
+      expect(preset.requiresComment).toBe(false)
+    }
+
+    const viewerSrc = await readFile(
+      path.join(APP_DIR, 'web', 'modules', 'viewers', 'doc-canvas-viewer.js'),
+      'utf8',
+    )
+    expect(viewerSrc).toContain('resolved.node(d).isTextblock')
+    expect(viewerSrc).toContain('pinPos = resolved.end(d)')
+
+    const schema = getSchema([StarterKit, Table, TableRow, TableHeader, TableCell])
+    const doc = schema.node('doc', null, [
+      schema.node('paragraph', null, [schema.text('请提交商务响应文件与资质清单。')]),
+      schema.node('table', null, [
+        schema.node('tableRow', null, [
+          schema.node('tableCell', null, [schema.node('paragraph', null, [schema.text('核心条款确认完毕')])]),
+        ]),
+      ]),
+    ])
+
+    const matches = findAnnotationRangesInDoc(doc, [
+      {
+        id: 'ann_mid_word',
+        presetId: 'revise',
+        presetLabel: '需修订',
+        status: 'open',
+        anchor: {
+          targetKind: 'file',
+          targetId: 'fil_1',
+          locator: { kind: 'text_quote', exact: '商务响' },
+        },
+      },
+      {
+        id: 'ann_in_cell',
+        presetId: 'verify',
+        presetLabel: '待核实',
+        status: 'open',
+        anchor: {
+          targetKind: 'file',
+          targetId: 'fil_1',
+          locator: { kind: 'text_quote', exact: '核心' },
+        },
+      },
+    ])
+
+    expect(matches).toHaveLength(2)
+    for (const m of matches) {
+      // Mid-word match ends strictly before the enclosing textblock end
+      const resolved = doc.resolve(Math.min(m.to, doc.content.size))
+      let pinPos = m.to
+      for (let d = resolved.depth; d > 0; d -= 1) {
+        if (resolved.node(d).isTextblock) {
+          pinPos = resolved.end(d)
+          break
+        }
+      }
+      expect(pinPos).toBeGreaterThan(m.to)
+      const atPin = doc.resolve(pinPos)
+      expect(atPin.parent.isTextblock).toBe(true)
+      expect(atPin.parentOffset).toBe(atPin.parent.content.size)
+    }
   })
 })

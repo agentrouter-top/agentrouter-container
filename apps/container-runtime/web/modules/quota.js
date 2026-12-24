@@ -75,21 +75,10 @@ export function renderQuotaBanner(
 
   const kind = normalizeQuotaKind(usageSummary)
   const cpy = definition?.pricingPolicy?.creditsPerYuan || 100
-  const isPayg = usageSummary.billingMode === 'payg'
-  // Pure PAYG (no included allowance) metering is the normal, healthy state: serene glacier/indigo tone.
-  // Amber is reserved for true warning/overage, rose for blocked.
-  const isPurePayg = isPayg && Number(usageSummary.effectiveIncludedTokens || 0) === 0
-  const hasPass =
-    Number(usageSummary.monthlyPassTokensTotal || 0) > 0 &&
-    Number(usageSummary.monthlyPassTokensTotal || 0) > Number(usageSummary.monthlyPassTokensUsed || 0)
-  const activeWalletBal =
-    billing?.activeAccount &&
-    (!usageSummary.payerAccountId || billing.activeAccount.id === usageSummary.payerAccountId)
-      ? Number(billing.activeAccount.balanceCredits || 0)
-      : null
 
-  // In normal state, only show a calm slim strip if active Monthly Pass or pure PAYG with active spend/balance context
-  if (kind === 'none' || (kind === 'normal' && !hasPass && !isPayg)) {
+  // Hide #quota-banner completely during healthy normal / PAYG / Monthly Pass / metered states;
+  // surface ONLY when quotaStatus is 'warning' (>= 80%) or 'blocked_*'.
+  if (kind !== 'warning' && kind !== 'blocked') {
     bannerEl.classList.add('hidden')
     bannerEl.dataset.state = 'normal'
     bannerEl.setAttribute('aria-hidden', 'true')
@@ -108,104 +97,26 @@ export function renderQuotaBanner(
       ? `企业统一账户 · ${usageSummary.payerName} · `
       : ''
 
-  if (kind === 'normal' && hasPass) {
-    bannerEl.classList.remove('hidden')
-    bannerEl.classList.add('is-normal', 'is-pass')
-    bannerEl.dataset.state = 'normal'
-    bannerEl.setAttribute('aria-hidden', 'false')
-    const remPct = getMonthlyPassRemainingPercent(usageSummary)
-    const planLabel = usageSummary.monthlyPassPlanLabel || '月卡'
-    const title = makeEl('span', 'quota-banner-title', `${planLabel}生效中 · 剩余 ${remPct}%`)
-    const parts = [
-      `${payerPrefix}优先抵扣月卡算力，免单次基础费`,
-    ]
-    if (
-      usageSummary.payerType === 'organization' &&
-      usageSummary.memberMonthlyTokenLimit !== null &&
-      usageSummary.memberMonthlyTokenLimit !== undefined
-    ) {
-      parts.push(
-        `个人月限额已用 ${formatCompactTokens(usageSummary.memberMonthlyTokensUsed)} / ${formatCompactTokens(usageSummary.memberMonthlyTokenLimit)}`,
-      )
-    }
-    text.append(title, document.createTextNode(parts.join(' · ')))
-    action.textContent = '计费与额度'
-    action.addEventListener('click', () => onOpenCredits?.('wallet'))
-    inner.append(text, action)
-    bannerEl.replaceChildren(inner)
-    return
-  }
-
-  if (kind === 'normal' && isPayg) {
-    bannerEl.classList.remove('hidden')
-    bannerEl.classList.add('is-normal', 'is-payg')
-    bannerEl.dataset.state = 'normal'
-    bannerEl.dataset.tone = 'payg'
-    bannerEl.setAttribute('aria-hidden', 'false')
-    const balLabel = activeWalletBal !== null ? `余额 ${formatYuanShort(activeWalletBal, cpy)}` : '按实际算力计费'
-    const title = makeEl('span', 'quota-banner-title', `按量计费中 · ${balLabel}`)
-    const unitRate = `${formatYuan(usageSummary.overageCreditsPerUnit || 100, cpy)} / ${formatCompactTokens(usageSummary.overageUnitTokens || 10_000)}算力`
-    text.append(
-      title,
-      document.createTextNode(`${payerPrefix}材料直传已开启 · 单价 ${unitRate}（可随时开通月卡更划算）`),
-    )
-    action.textContent = '月卡与余额'
-    action.addEventListener('click', () => onOpenCredits?.('wallet'))
-    inner.append(text, action)
-    bannerEl.replaceChildren(inner)
-    return
-  }
-
   bannerEl.classList.remove('hidden')
   bannerEl.classList.add(`is-${kind}`)
   bannerEl.dataset.state = kind
   bannerEl.setAttribute('aria-hidden', 'false')
-  if (kind === 'metered' && isPurePayg) {
-    bannerEl.classList.add('is-payg')
-    bannerEl.dataset.tone = 'payg'
-  }
 
   if (kind === 'warning') {
-    const title = makeEl('span', 'quota-banner-title', `项目包含额度已用 ${pct}%`)
+    const title = makeEl('span', 'quota-banner-title', `项目包含算力已用 ${pct}%`)
     const modeHint =
       usageSummary.overageMode === 'metered_overage'
-        ? `${payerPrefix}超出后将自动按量计费（每 ${formatCompactTokens(usageSummary.overageUnitTokens)} 算力 ${formatYuan(usageSummary.overageCreditsPerUnit, cpy)}），并免收固定修改费；成稿下载与验收始终畅通。`
+        ? `${payerPrefix}超出后将自动切换按量计费（每 ${formatCompactTokens(usageSummary.overageUnitTokens)} 算力 ${formatYuan(usageSummary.overageCreditsPerUnit, cpy)}）；成稿下载与验收始终畅通。`
         : '用完后将暂停自动处理，已生成成稿下载与验收始终畅通。'
     text.append(title, document.createTextNode(modeHint))
     action.textContent = '查看用量明细'
     action.addEventListener('click', () => onOpenUsageDetails?.())
     inner.append(text, action)
-  } else if (kind === 'metered') {
-    const title = makeEl(
-      'span',
-      'quota-banner-title',
-      isPurePayg
-        ? `按量计费中${activeWalletBal !== null ? ` · 余额 ${formatYuanShort(activeWalletBal, cpy)}` : ''}`
-        : '按量超额计费中',
-    )
-    const parts = []
-    if (payerPrefix) parts.push(payerPrefix.replace(/\s·\s$/, ''))
-    parts.push(
-      `每 ${formatCompactTokens(usageSummary.overageUnitTokens || 10_000)} 算力 ${formatYuan(usageSummary.overageCreditsPerUnit, cpy)}`,
-    )
-    if (Number(usageSummary.overageCreditsCharged || 0) > 0) {
-      parts.push(`本项目已计费 ${formatYuan(usageSummary.overageCreditsCharged, cpy)}`)
-    }
-    if (Number(usageSummary.unpaidOverageCredits || 0) > 0) {
-      parts.push(`待结算 ${formatYuan(usageSummary.unpaidOverageCredits, cpy)}`)
-    }
-    if (usageSummary.flatRevisionFeeWaived && !isPayg) {
-      parts.push('免固定修改费')
-    }
-    text.append(title, document.createTextNode(parts.join(' · ')))
-    action.textContent = '月卡与余额'
-    action.addEventListener('click', () => onOpenCredits?.('wallet'))
-    inner.append(text, action)
   } else if (usageSummary.quotaStatus === 'blocked_member_limit') {
     const title = makeEl('span', 'quota-banner-title', '个人月限额已达上限')
     const detail =
       usageSummary.blockReason ||
-      '您本月的个人可用额度已达企业管理员设置的上限，已暂停自动处理（不影响团队其他成员）。成稿下载、预览与导出始终畅通。'
+      '您本月的个人可用算力已达企业管理员设置的上限，已暂停自动处理（不影响团队其他成员）。成稿下载、预览与导出始终畅通。'
     text.append(title, document.createTextNode(detail))
     action.textContent = '查看团队限额'
     action.addEventListener('click', () => onOpenCredits?.('team'))
@@ -220,7 +131,7 @@ export function renderQuotaBanner(
     action.addEventListener('click', () => onOpenCredits?.('wallet'))
     inner.append(text, action)
   } else {
-    const title = makeEl('span', 'quota-banner-title', '本项目额度已用完')
+    const title = makeEl('span', 'quota-banner-title', '本项目算力额度已用完')
     const detail =
       usageSummary.blockReason ||
       '已暂停自动处理，您仍可随时查看历史记录并下载已生成的成果文件。'
@@ -301,14 +212,14 @@ export function renderQuotaDrawerSection(
     valueText = `已用 ${formatCompactTokens(usedNum)}`
     showBar = incNum > 0
   } else if (usageSummary.quotaStatus === 'blocked_hard_cap') {
-    titleLabel = '项目额度 · 已达上限'
+    titleLabel = '项目算力 · 已达上限'
     valueText = `${formatCompactTokens(usedNum)} / ${formatCompactTokens(usageSummary.hardCapTokens || incNum)}`
     barPct = 100
     showBar = true
   } else if (passTotal > 0 && passRem > 0) {
     const remPct = getMonthlyPassRemainingPercent(usageSummary)
     titleLabel = `${usageSummary.monthlyPassPlanLabel || '月卡算力池'} · 剩余 ${remPct}%`
-    valueText = `已用 ${formatCompactTokens(passUsed)} / ${formatCompactTokens(passTotal)}`
+    valueText = `已用 ${formatCompactTokens(passUsed)} / ${formatCompactTokens(passTotal)} 算力`
     barPct = Math.max(passUsed > 0 ? 2 : 0, Math.min(100, Math.round((passUsed / passTotal) * 100)))
     showBar = true
   } else if (usageSummary.billingMode === 'payg' && incNum === 0) {
@@ -319,11 +230,11 @@ export function renderQuotaDrawerSection(
         : `本项目 ${formatCompactTokens(usedNum)} 算力`
     showBar = false
   } else if (usageSummary.quotaStatus === 'metered_overage') {
-    titleLabel = '项目算力 · 按量续跑'
-    valueText = incNum > 0 ? `${formatCompactTokens(usedNum)} / ${formatCompactTokens(incNum)} · ${pct}%` : `${formatCompactTokens(usedNum)} 算力`
+    titleLabel = '项目算力 · 按量计费'
+    valueText = incNum > 0 ? `${formatCompactTokens(usedNum)} / ${formatCompactTokens(incNum)} 算力 · ${pct}%` : `${formatCompactTokens(usedNum)} 算力`
     showBar = incNum > 0
   } else if (incNum > 0) {
-    valueText = `${formatCompactTokens(usedNum)} / ${formatCompactTokens(incNum)} · ${pct}%`
+    valueText = `${formatCompactTokens(usedNum)} / ${formatCompactTokens(incNum)} 算力 · ${pct}%`
     showBar = true
   }
 
@@ -345,25 +256,25 @@ export function renderQuotaDrawerSection(
 
   const captionParts = []
   if (usageSummary.quotaStatus === 'blocked_member_limit') {
-    captionParts.push('个人月度限额已满，仅暂停本人新任务，不影响同事；历史与成稿下载始终畅通。')
+    captionParts.push('个人月度算力限额已满，仅暂停本人新任务，不影响同事；历史与成稿下载始终畅通。')
   } else if (usageSummary.quotaStatus === 'blocked_insufficient_credits') {
     captionParts.push('余额不足已暂停自动处理，充值或开通月卡后立即恢复；成稿下载与导出不受影响。')
   } else if (usageSummary.quotaStatus === 'blocked_hard_cap') {
-    captionParts.push('已达安全上限，历史记录与成稿下载始终畅通。')
+    captionParts.push('已达安全算力上限，历史记录与成稿下载始终畅通。')
   } else if (passTotal > 0 && passRem > 0) {
     captionParts.push(
-      `本项目已消耗 ${formatCompactTokens(usedNum)} 算力（月卡抵扣 ${formatCompactTokens(usageSummary.monthlyTokensCharged)}，钱包扣费 ¥0.00）。`,
+      `本项目已消耗 ${formatCompactTokens(usedNum)} 算力（优先抵扣月卡算力 ${formatCompactTokens(usageSummary.monthlyTokensCharged)}，不另扣账户余额）。`,
     )
   } else if (usageSummary.billingMode === 'payg' && incNum === 0) {
     captionParts.push(
-      `当前为按量计费（每 ${formatCompactTokens(usageSummary.overageUnitTokens || 10_000)} 算力 ${formatYuan(usageSummary.overageCreditsPerUnit || 100, cpy)}），无固定预付费门槛。`,
+      `当前采用按量计费（每 ${formatCompactTokens(usageSummary.overageUnitTokens || 10_000)} 算力 ${formatYuan(usageSummary.overageCreditsPerUnit || 100, cpy)}），按实际处理算力结算。`,
     )
   } else if (usageSummary.quotaStatus === 'metered_overage') {
-    captionParts.push(`已进入按量计费 · 已扣 ${formatYuan(usageSummary.overageCreditsCharged, cpy)}`)
-  } else if (zeroCost) {
-    captionParts.push(`当前为体验期额度，已用 ${usedNum.toLocaleString('zh-CN')} 算力。`)
+    captionParts.push(`已进入按量计费 · 已计费 ${formatYuan(usageSummary.overageCreditsCharged, cpy)}`)
+  } else if (zeroCost && usageSummary.billingMode !== 'payg') {
+    captionParts.push(`当前为体验算力额度，已用 ${usedNum.toLocaleString('zh-CN')} 算力。`)
   } else {
-    captionParts.push(`含内算力充裕，已用 ${usedNum.toLocaleString('zh-CN')} 算力。`)
+    captionParts.push(`包含算力充裕，已用 ${usedNum.toLocaleString('zh-CN')} 算力。`)
   }
 
   if (
