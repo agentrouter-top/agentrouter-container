@@ -1,6 +1,6 @@
 // Atomic Panorama Composer: Zero-Compute Visual Project Overview Dashboard (`web/kit/elements/project-panorama.js`).
 // Thin composer assembling 5 independent atomic elements (kpi-strip, stacked-bar, bar-list,
-// action-cards, workflow-steps). Zero raw innerHTML, zero vertical hardcoding.
+// action-cards, workflow-steps). Pure project data and DOM elements.
 
 import { formatBytes } from '../../modules/state.js'
 import { createActionCards } from './action-cards.js'
@@ -114,12 +114,32 @@ function createDocumentGlyphSvg(doc) {
   return svg
 }
 
+const overviewCache = new WeakMap()
+
+export function formatFolderDisplayName(name) {
+  return String(name || '').replaceAll(' / ', ' › ')
+}
+
+// The file array can change in place, including a rename or resize in the middle.
+function overviewSignature(files) {
+  return files.map((f) => f && [
+    f.id, f.filename, f.path, f.area, f.mimeType, f.bytes ?? f.sizeBytes, f.updatedAt, f.version,
+  ].join('\0')).join('\n')
+}
+
 /**
  * Pure zero-compute analytics selector powering the Project Overview Dashboard (`项目资料全景仪表板`).
  * Works instantly on 356+ files with zero backend/AI round-trips and zero vertical hardcoding.
  */
 export function buildProjectOverviewModel(files = [], { isPreviewable = null } = {}) {
-  const visible = (Array.isArray(files) ? files : []).filter(
+  if (!Array.isArray(files)) files = []
+  const signature = overviewSignature(files)
+  const cached = overviewCache.get(files)
+  if (cached && cached.signature === signature && cached.isPreviewable === isPreviewable &&
+      cached.entries.every((file, i) => file === files[i]) && cached.entries.length === files.length) {
+    return cached.model
+  }
+  const visible = files.filter(
     (f) => f && !String(f?.mimeType || '').toLowerCase().startsWith('audio/') && !isHiddenSystemFile(f),
   )
   const inputsOnly = visible.filter((f) => !f.area || f.area === 'inputs')
@@ -227,7 +247,7 @@ export function buildProjectOverviewModel(files = [], { isPreviewable = null } =
         entry.segments.length >= 2 ? entry.segments.slice(0, -1).join(' / ') : '根目录',
     }))
 
-  return {
+  const model = {
     totalFiles,
     totalBytes,
     avgBytes: totalFiles > 0 ? Math.round(totalBytes / totalFiles) : 0,
@@ -239,6 +259,8 @@ export function buildProjectOverviewModel(files = [], { isPreviewable = null } =
     folderBreakdown,
     notableFiles,
   }
+  overviewCache.set(files, { signature, isPreviewable, entries: files.slice(), model })
+  return model
 }
 
 /**
@@ -400,7 +422,8 @@ export function createProjectPanorama({
     meta: `${overview.folderCount} 个目录`,
     ariaLabel: '目录结构分布',
     items: overview.folderBreakdown.map((f) => ({
-      label: f.name,
+      label: formatFolderDisplayName(f.name),
+      title: f.name,
       value: f.count,
       barPct: f.barPct,
       statText: `${f.count} 份 · ${formatBytes(f.bytes)}`,
@@ -449,7 +472,8 @@ export function createProjectPanorama({
     fname.textContent = item.filename
     const fsub = doc.createElement('span')
     fsub.className = 'overview-file-meta'
-    fsub.textContent = `${formatBytes(item.bytes)} · ${item.folderLabel}`
+    fsub.textContent = `${formatBytes(item.bytes)} · ${formatFolderDisplayName(item.folderLabel)}`
+    fsub.title = item.folderLabel
     info.append(fname, fsub)
 
     rowEl.append(badge, info)

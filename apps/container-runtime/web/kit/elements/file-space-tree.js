@@ -206,7 +206,7 @@ export function createFileSpaceTree({
     doc,
     'span',
     'fst-hint-text',
-    '拖入文件或文件夹即可放入当前项目 · 需要整理目录或下载链接，直接在对话中告诉顾问',
+    '拖入文件或文件夹即可自由收件 · 顾问会自动归类到项目文件夹',
   )
   const storagePill = el(doc, 'span', 'fst-storage-pill space-storage-usage hidden')
   hintBar.append(hintText, storagePill)
@@ -595,9 +595,12 @@ export function createFileSpaceTree({
         body.appendChild(emptyInline)
       } else {
         const maxFolderCount = Math.max(1, ...subFolders.map((f) => f.fileCount))
+        const mixed = root.kind === 'project' && subFolders.length && rootFiles.length
+        if (mixed) body.appendChild(el(doc, 'div', 'fst-bucket-title', '项目文件夹'))
         for (const folder of subFolders) {
           body.appendChild(buildFolderBranch(folder, root, 1, maxFolderCount, autoExpandedKeys))
         }
+        if (mixed) body.appendChild(el(doc, 'div', 'fst-bucket-title is-inbox', '待整理来件 · 自由拖入'))
         appendPaginatedFiles(body, {
           pageKey: `${root.id}::root`,
           fileList: rootFiles,

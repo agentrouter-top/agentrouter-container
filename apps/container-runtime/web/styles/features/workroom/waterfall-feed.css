@@ -746,3 +746,32 @@
     transform: none !important;
   }
 }
+
+.wf-variant-cli-waterfall .event-sender-row.is-frontdesk-default {
+  display: none;
+}
+
+.wf-variant-cli-waterfall .event-row.lane-worker .event-sender-name {
+  color: var(--astra-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent.lane-worker .msg-bubble {
+  border-left: 1.5px solid var(--astra-cli-team);
+  padding-left: 12px;
+}
+
+.wf-variant-cli-waterfall .wf-action-group:has(.cli-disclosure) {
+  border: 0;
+  padding-inline: 0;
+  margin-inline: 0;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble.wf-agent-stream {
+  color: var(--astra-body);
+}
+
+.wf-variant-cli-waterfall .wf-prompt-chevron {
+  color: var(--astra-accent);
+}

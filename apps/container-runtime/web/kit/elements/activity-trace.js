@@ -1,3 +1,5 @@
+import { formatCliDuration } from './cli-activity-stream.js'
+
 // Atomic Design-System Element: Standalone CLI-Grade Live Tool/Step Activity Trace.
 // 100% pure-data, framework-free, recipe-agnostic, strictly createElement / textContent ONLY
 // (ZERO raw HTML string sinks).
@@ -49,7 +51,9 @@ export function normalizeActivityTraceInput(input) {
     .map((s, idx) => ({
       stepKey: String(s.stepKey || s.id || `step_${idx}`),
       label: String(s.label).trim(),
-      status: s.status === 'done' ? 'done' : 'running',
+      kind: s.kind,
+      startedAt: s.startedAt,
+      status: s.status === 'failed' ? 'failed' : s.status === 'done' ? 'done' : 'running',
       durationMs:
         typeof s.durationMs === 'number' && Number.isFinite(s.durationMs)
           ? Math.max(0, Math.round(s.durationMs))
@@ -90,6 +94,7 @@ export function renderLiveActivityTrace(
   const steps = data.steps
 
   if (steps.length === 0) {
+    liveTraces.delete(containerEl)
     containerEl.classList.add('hidden')
     containerEl.replaceChildren()
     return false
@@ -101,8 +106,7 @@ export function renderLiveActivityTrace(
   const isWorking = data.isWorking
   const lastMs = Date.parse(data.lastActivityAt)
   const startMs = Date.parse(data.startedAt)
-  const silentMs = isWorking && Number.isFinite(lastMs) ? Math.max(0, nowMs - lastMs) : 0
-  const isStalled = isWorking && (data.staleWarning || silentMs >= staleThresholdMs)
+  liveTraces.delete(containerEl)
 
   let totalDurationMs = 0
   if (Number.isFinite(startMs) && Number.isFinite(lastMs) && lastMs >= startMs) {
@@ -121,12 +125,13 @@ export function renderLiveActivityTrace(
     toggleBtn.id = 'btn-activity-trace-toggle'
     toggleBtn.setAttribute('aria-expanded', String(Boolean(expanded)))
 
-    const check = makeEl('span', 'tb-activity-check', '✓')
+    const failed = steps.filter((step) => step.status === 'failed').length
+    const check = makeEl('span', failed ? 'cli-error' : 'tb-activity-check', failed ? '!' : '✓')
     check.setAttribute('aria-hidden', 'true')
     const summaryText = makeEl(
       'span',
       'tb-activity-summary-text',
-      `已完成 ${steps.length} 步 · 用时 ${formatActivityDuration(totalDurationMs)}`,
+      `已完成 ${steps.length - failed} 步${failed ? " · 失败 " + failed + " 步" : ""} · 用时 ${formatActivityDuration(totalDurationMs)}`,
     )
     const caret = makeEl('span', 'tb-activity-caret', expanded ? '▴' : '▾')
     caret.setAttribute('aria-hidden', 'true')
@@ -140,14 +145,15 @@ export function renderLiveActivityTrace(
     if (expanded) {
       const list = makeEl('div', 'tb-activity-step-list is-collapsed-detail')
       for (const step of steps) {
-        const row = makeEl('div', 'tb-activity-step-row is-done')
+        const error = step.status === 'failed'
+        const row = makeEl('div', 'tb-activity-step-row ' + (error ? 'cli-error' : 'is-done'))
         row.append(
-          makeEl('span', 'tb-activity-step-icon is-done', '✓'),
+          makeEl('span', 'tb-activity-step-icon', error ? '!' : '✓'),
           makeEl('span', 'tb-activity-step-label', step.label),
           makeEl(
             'span',
             'tb-activity-step-dur',
-            typeof step.durationMs === 'number'
+            error ? '失败' : typeof step.durationMs === 'number'
               ? `完成 · ${formatActivityDuration(step.durationMs)}`
               : '已完成',
           ),
@@ -161,55 +167,58 @@ export function renderLiveActivityTrace(
     return true
   }
 
-  // Active live rolling trace card
-  const card = makeEl('div', `tb-activity-trace is-running${isStalled ? ' is-stalled' : ''}`)
+  // Only the current operation owns the live headline. CLI history lives in the feed.
+  const card = makeEl('div', 'tb-activity-trace is-running')
   card.id = 'live-activity-trace-card'
-
-  const head = makeEl('div', 'tb-activity-head')
-  const pulse = makeEl('span', `tb-activity-pulse${isStalled ? ' is-amber' : ' is-green'}`)
-  pulse.setAttribute('aria-hidden', 'true')
-
-  const latestStep = steps[steps.length - 1]
-  const silentSec = Math.max(Math.round(staleThresholdMs / 1000), Math.floor(silentMs / 1000))
-  const headlineText = isStalled
-    ? `响应偏慢 · 已超过 ${silentSec}s 无新动作`
-    : latestStep?.label || '正在处理中…'
-
-  const headTitle = makeEl('span', 'tb-activity-headline', headlineText)
-  const headMeta = makeEl(
-    'span',
-    'tb-activity-meta',
-    `${steps.length} 步 · 已用时 ${formatActivityDuration(totalDurationMs)}`,
-  )
-  head.append(pulse, headTitle, headMeta)
-  card.appendChild(head)
-
+  const latest = steps.findLast((step) => step.status === 'running')
   const list = makeEl('div', 'tb-activity-step-list')
-  const visibleSteps = steps.slice(-Math.max(1, maxVisibleRunningSteps))
-  for (const step of visibleSteps) {
-    const isDone = step.status === 'done'
-    const row = makeEl('div', `tb-activity-step-row ${isDone ? 'is-done' : 'is-running'}`)
-    const icon = makeEl(
-      'span',
-      `tb-activity-step-icon ${isDone ? 'is-done' : 'is-running'}`,
-      isDone ? '✓' : '●',
+  for (const step of steps.slice(-maxVisibleRunningSteps)) {
+    if (step.kind || step.status !== 'done') continue
+    const row = makeEl('div', 'tb-activity-step-row is-done')
+    const duration = step.durationMs == null ? '' : ' · ' + formatActivityDuration(step.durationMs)
+    row.append(
+      makeEl('span', 'tb-activity-step-label', step.label),
+      makeEl('span', 'tb-activity-step-dur', '✓ 完成' + duration),
     )
-    icon.setAttribute('aria-hidden', 'true')
-    const labelEl = makeEl('span', 'tb-activity-step-label', step.label)
-    const durEl = makeEl(
-      'span',
-      'tb-activity-step-dur',
-      isDone
-        ? typeof step.durationMs === 'number'
-          ? `✓ 完成 · ${formatActivityDuration(step.durationMs)}`
-          : '✓ 完成'
-        : '进行中…',
-    )
-    row.append(icon, labelEl, durEl)
     list.appendChild(row)
   }
+  if (list.childNodes.length) card.appendChild(list)
 
-  card.appendChild(list)
+  const head = makeEl('div', 'tb-activity-head')
+  const spinner = makeEl('span', 'cli-spinner', '⣻ ')
+  spinner.setAttribute('aria-hidden', 'true')
+  const label = latest?.label || '正在处理中…'
+  const headline = makeEl('span', 'tb-activity-headline', label)
+  const elapsed = makeEl('span', 'tb-activity-elapsed cli-elapsed-sec', '0s')
+  head.append(spinner, headline, elapsed)
+  card.appendChild(head)
   containerEl.appendChild(card)
+  const currentStart = Date.parse(latest?.startedAt)
+  liveTraces.set(containerEl, {
+    card, headline, elapsed, label, lastMs, staleWarning: data.staleWarning,
+    startMs: Number.isFinite(currentStart) ? currentStart : Number.isFinite(startMs) ? startMs : nowMs,
+  })
+  tickLiveActivityElapsed(containerEl, { nowMs, staleThresholdMs })
   return true
+}
+
+const liveTraces = new WeakMap()
+
+export function tickLiveActivityElapsed(
+  containerEl,
+  { nowMs = Date.now(), staleThresholdMs = DEFAULT_STALE_WARN_MS } = {},
+) {
+  const live = liveTraces.get(containerEl)
+  if (!live) return
+  const { card, elapsed, headline, label, startMs, lastMs, staleWarning } = live
+  const value = formatCliDuration(Math.max(0, nowMs - startMs))
+  // Assigning element.textContent would replace its Text child on every tick.
+  const text = elapsed.firstChild || elapsed
+  if (text.textContent !== value) text.textContent = value
+  const stalled = staleWarning || nowMs - (Number.isFinite(lastMs) ? lastMs : startMs) >= staleThresholdMs
+  if (card.classList.contains('is-stalled') === stalled) return
+  card.classList.toggle('is-stalled', stalled)
+  const title = stalled ? '响应偏慢 · 已超过 ' + Math.floor(staleThresholdMs / 1000) + 's 无新动作' : label
+  const message = headline.firstChild || headline
+  message.textContent = title
 }

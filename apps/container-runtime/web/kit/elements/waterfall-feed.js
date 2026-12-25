@@ -1,3 +1,5 @@
+import { createCliDisclosure, decodeCliActivity, groupCliActivity } from './cli-activity-stream.js'
+
 // Atomic Design-System Element: Reusable Borderless CLI Waterfall Stream (`web/kit/elements/waterfall-feed.js`).
 // 100% pure-data, framework-free, recipe-agnostic, strictly createElement / textContent ONLY
 // (ZERO raw HTML string sinks).
@@ -22,6 +24,8 @@ export const DEFAULT_MAX_ACTION_CLUSTER = 5
 const VALID_VARIANTS = new Set(Object.values(WATERFALL_VARIANTS))
 
 const ACTION_EVENT_KINDS = new Set([
+  'cli_thought',
+  'cli_action',
   'tool_activity',
   'team_activity',
   'agent_handoff',
@@ -148,6 +152,9 @@ export function extractInlineActionBeat(
 
   const seq = Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : null
   const baseId = String(evt.id || (seq !== null ? `act_seq_${seq}` : `act_${kind}`))
+
+  const cli = decodeCliActivity(evt, sanitizeText === defaultSanitize ? undefined : sanitizeText)
+  if (cli) return { ...cli, id: baseId, seq }
 
   if (kind === 'tool_activity') {
     const step = payload.step && typeof payload.step === 'object' ? payload.step : payload
@@ -343,6 +350,10 @@ export function createWaterfallActionBeat(
   const d = getDoc(doc)
   if (!d || !beat) return null
 
+  if (beat.kind === 'cli_action' || beat.kind === 'cli_thought') {
+    return createCliDisclosure([beat], d)
+  }
+
   const tone = beat.tone || 'done'
   const row = makeEl(
     d,
@@ -406,15 +417,20 @@ export function createWaterfallActionGroup(
   group.dataset.actionCount = String(normalized.length)
 
   const cap = Math.max(1, Number(maxVisible) || DEFAULT_MAX_ACTION_CLUSTER)
-  const hiddenCount = Math.max(0, normalized.length - cap)
-  const visibleBeats = hiddenCount > 0 ? normalized.slice(-cap) : normalized
-  const collapsedBeats = hiddenCount > 0 ? normalized.slice(0, hiddenCount) : []
+  const rows = groupCliActivity(normalized)
+  const hiddenCount = Math.max(0, rows.length - cap)
+  const visibleBeats = hiddenCount > 0 ? rows.slice(-cap) : rows
+  const collapsedBeats = hiddenCount > 0 ? rows.slice(0, hiddenCount) : []
+
+  const renderRow = (items, reveal) => items.length > 1
+    ? createCliDisclosure(items, d)
+    : createWaterfallActionBeat(items[0], { isNew: reveal, onOpenFile, doc: d })
 
   if (hiddenCount > 0) {
     let expanded = false
     const hiddenWrap = makeEl(d, 'div', 'wf-action-collapsed hidden')
     for (const beat of collapsedBeats) {
-      const node = createWaterfallActionBeat(beat, { isNew: false, onOpenFile, doc: d })
+      const node = renderRow(beat, false)
       if (node) hiddenWrap.appendChild(node)
     }
 
@@ -439,7 +455,7 @@ export function createWaterfallActionGroup(
   }
 
   for (const beat of visibleBeats) {
-    const node = createWaterfallActionBeat(beat, { isNew, onOpenFile, doc: d })
+    const node = renderRow(beat, isNew)
     if (node) group.appendChild(node)
   }
 
@@ -466,6 +482,9 @@ export function createWaterfallMetaHeader({
     'div',
     `event-sender-row wf-beat-header${isContinuation ? ' is-continuation' : ''}`,
   )
+  if (role === 'agent' && lane === 'frontdesk' && (!senderName || senderName === '专属顾问')) {
+    header.classList.add('is-frontdesk-default')
+  }
   if (isContinuation) {
     header.dataset.beatContinuation = 'true'
   }
@@ -686,7 +705,7 @@ export function createWaterfallFeed({
   }
 
   for (const item of list) {
-    if (item.type === 'action') {
+    if (item.type === 'action' || isInlineActionEventKind(item.payload?.kind || item.kind)) {
       const tone =
         item.tone ||
         (item.status === 'done'

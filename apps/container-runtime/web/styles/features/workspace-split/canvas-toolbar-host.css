@@ -1,9 +1,7 @@
 /* ---- Canvas Top Toolbar ---- */
 .canvas-topbar {
   flex-shrink: 0;
-  background: rgba(250, 249, 252, 0.92);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
-  backdrop-filter: blur(16px) saturate(140%);
+  background: #FFFFFF;
   border-bottom: 1px solid var(--line-soft);
 }
 

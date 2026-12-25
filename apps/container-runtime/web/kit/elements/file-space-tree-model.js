@@ -207,11 +207,14 @@ export function buildFileSpaceRoots({
   const pendingUploads = (Array.isArray(uploadingFiles) ? uploadingFiles : []).filter(Boolean)
 
   const roots = []
+  const rootOrder = { project: 0, inbox: 1, shared: 2 }
   const seenProjectIds = new Set()
 
   if (workspaceTree && Array.isArray(workspaceTree.roots) && workspaceTree.roots.length > 0) {
     for (const rawRoot of workspaceTree.roots) {
       if (!rawRoot) continue
+      const isInbox = rawRoot.kind === 'inbox'
+      const rootId = rawRoot.id || (isInbox ? '__inbox__' : rawRoot.id)
       const isActiveProj = rawRoot.kind === 'project' && rawRoot.id === activeProjectId
       const sourceFiles =
         isActiveProj && Array.isArray(files) && files.length > 0
@@ -219,7 +222,7 @@ export function buildFileSpaceRoots({
           : Array.isArray(rawRoot.files)
             ? rawRoot.files
             : []
-      const tree = buildDirectoryTree(sourceFiles, { rootId: rawRoot.id, rootKind: rawRoot.kind })
+      const tree = buildDirectoryTree(sourceFiles, { rootId, rootKind: rawRoot.kind })
       const persistedNames = new Set(
         sourceFiles.map((f) => String(f?.filename || '').trim().toLowerCase()).filter(Boolean),
       )
@@ -232,11 +235,11 @@ export function buildFileSpaceRoots({
         : []
       if (rawRoot.kind === 'project') seenProjectIds.add(rawRoot.id)
       roots.push({
-        id: rawRoot.id,
+        id: rootId,
         kind: rawRoot.kind,
-        name: rawRoot.name || (rawRoot.kind === 'shared' ? '通用资料与模板' : '未命名项目'),
+        name: rawRoot.name || (isInbox ? '待整理来件 · 自由拖入' : rawRoot.kind === 'shared' ? '通用资料与模板' : '未命名项目'),
         slug: rawRoot.slug || null,
-        projectId: rawRoot.kind === 'project' ? (rawRoot.projectId || rawRoot.id) : null,
+        projectId: rawRoot.kind === 'project' ? (rawRoot.projectId || rawRoot.id) : isInbox ? rawRoot.projectId || activeProjectId : null,
         status: rawRoot.status || null,
         isActive: isActiveProj,
         fileCount: tree.fileCount,
@@ -333,7 +336,7 @@ export function buildFileSpaceRoots({
   }
 
   roots.sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === 'project' ? -1 : 1
+    if (a.kind !== b.kind) return rootOrder[a.kind] - rootOrder[b.kind]
     if (a.isActive !== b.isActive) return a.isActive ? -1 : 1
     return 0
   })
