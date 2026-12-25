@@ -10,7 +10,7 @@
 > - `polish-18-inline-rating-prompt.html` (`R1` playable zero-pollution `1–5` rating state machine)
 > - `polish-12-agent-call-console.html` (`A3-L1` all-left single-line live-action console)
 >
-> **Supplemental Secondary Views**: Non-Word File Previews (PDF, Image/Scan, Excel/CSV, Markdown/Code), Version History & Diff, Delivery Close-Out Sheet, and Minimal Account Popover follow these exact same tokens and strict bans, with visual layouts specified in `art-supplemental-file-previews.html` and `art-supplemental-delivery-versions.html`.
+> **Supplemental Secondary Views & Edge States**: Non-Word File Previews (PDF, Image/Scan, Excel/CSV, Markdown/Code), Version History & Diff, Delivery Close-Out Sheet, Minimal Account Popover, and Production Edge-States (SSE resilience, C3 Stop/Send orb, partial upload retry, porcelain micro-confirmations, empty search, `1280×800` responsive layout, cross-project notifications) follow these exact same tokens and strict bans, with verified visual layouts in `art-supplemental-file-previews.html`, `art-supplemental-delivery-versions.html`, and `art-supplemental-edge-states.html`.
 
 ---
 
@@ -348,7 +348,7 @@ Renders inside the Left `60%` viewport as a single elevated `#FFFFFF` porcelain 
 
 ## 7. Strict Bans Checklist (Hard Audit Gate — Zero Exceptions)
 
-Every PR and visual audit MUST verify **ZERO** occurrences of all 12 prohibited anti-patterns:
+Every PR and visual audit MUST verify **ZERO** occurrences of all 14 prohibited anti-patterns:
 
 1. **0 `backdrop-filter`** (`backdrop-filter` / `-webkit-backdrop-filter`) anywhere in CSS or inline styles.
 2. **0 boxes/bubbles in `S2-D`**: No grey/tinted cards, borders, or message bubbles wrapping user prompts, process trace rows, warning/fault rows, or assistant answers.
@@ -362,6 +362,8 @@ Every PR and visual audit MUST verify **ZERO** occurrences of all 12 prohibited 
 10. **0 `排队 1/2` text in `Q3`**: Only `2px dashed #ACA2D6` left border, `❯`, message text, and 3 controls (Paper-plane `立即`, Pencil `✎`, `×`).
 11. **0 `查看白板` button & 0 click handlers on non-Swarm `A3-L1` rows or `↓ N more`**: Only `Swarm(...)` whole-row is clickable.
 12. **0 internal jargon or secret/path leaks**: Never expose `沙箱`, `本单文件`, `中控台`, `container_*`, `prj_*`, `C:\`/`D:\`/`/Users/`, or tokens/keys to customer UI.
+13. **0 native `window.confirm()` / `window.alert()` / `window.prompt()` or center-screen blocking destructive modals**: All destructive or version-restore confirmations use anchored porcelain micro-confirmation popovers (`.confirm-popover`) with zero `backdrop-filter`.
+14. **0 noisy red numeric counter badges on the Topbar notification bell**: Unread cross-project activity is signaled exclusively by a quiet `6px` twilight-indigo (`#5B4D96`) dot.
 
 ---
 
@@ -414,5 +416,58 @@ Every PR and visual audit MUST verify **ZERO** occurrences of all 12 prohibited 
 
 ### 8.2 Addendum B — Production Edge-States & Resilience UX (`@ux-edge-designer`)
 
-> **Source Prototype**: `art-supplemental-edge-states.html` (pending `@ux-edge-designer` verification @ `1440×900` & `1280×800`).
-- Covers: SSE disconnect whisper bar, in-place `C3` Stop (`■`) vs Send/Queue (`↑`) orb swap, inline `S2-D` retry row, Personal Space partial batch upload retry, anchored porcelain micro-confirmations (zero `window.confirm()`), zero-match search state, `1280×800` compact laptop proportions, and async cross-project background toast. *(Exact pixel measurements will be appended upon `@ux-edge-designer` `[done]`.)*
+> **Source Prototype**: `D:\AgentTeam\.artifacts\workroom-design-lab-20261225\art-supplemental-edge-states.html` (verified across 7 scenes at `1440×900` and `1280×800`, 0 `backdrop-filter`, 0 native `window.confirm()`, 0 red counter badges).
+
+- **Semantic Edge-State Tokens**:
+  - Amber whisper / line: `--amber-whisper: #FCF9F2`, `--amber-line: rgba(180, 113, 32, 0.20)` (ink `#8A500E`, dot `#B47120`).
+  - Emerald recovery soft fill: `--emerald-soft: #F2FAF6` (ink `#16805C`).
+  - Muted crimson fault family: `--fault: #B84A58`, `--fault-ink: #8D323E`, `--fault-ctx: #8E7579`, `--fault-whisper: #FDF8F9`, `--fault-line: rgba(184, 74, 88, 0.20)`.
+
+1. **Family 1 — Connection, Generation Control & Resilience (`?scene=resilience`)**:
+   - **Whisper Top-of-Right-Column SSE Reconnect Strip (`.sse-whisper`)**:
+     - Scoped strictly inside the Right `40%` column directly beneath the `38px` subbar — **never blocks or dims Left `60%` A4 reading**.
+     - Dimensions & styling: `height: 30px; padding: 0 var(--stream-px); background: #FCF9F2; border-bottom: 1px solid rgba(180, 113, 32, 0.20); font-size: 11.4px; color: #8A500E`.
+     - Contents: `6px` pulsing `#B47120` dot + `SSE 连接中断 · 正在重连 (2s)…` (tabular mono seconds) + whisper `#8A500E` `立即重连` link (`font-weight: 560`).
+     - Recovery lifecycle: transitions to `.is-recovered` (`background: #F2FAF6; border-bottom-color: rgba(22, 128, 92, 0.18); color: #16805C`, `连接已恢复 · 已自动补齐断点事件流`) then collapses smoothly via `.is-collapsed` (`height: 0; opacity: 0; border-bottom-width: 0; transition: height 0.24s var(--ease), opacity 0.2s ease`).
+   - **Zero-Jump `C3` Stop (`■`) ↔ Send/Queue (`↑`) Orb**:
+     - Reuses the exact fixed `32×32` circular `.c3-orb` (`30×30` at `≤1340px`) with **0px horizontal or vertical layout shift**.
+     - **Running + Empty Input (`.c3-orb.is-stop`)**: `background: #EFEBF6; border: 1px solid rgba(91, 77, 150, 0.24); color: #2A253D` containing a crisp `9.5×9.5` `border-radius: 2px` square (`■`). Hover shifts to `#FBECEF` / `rgba(184, 74, 88, 0.34)` / `#8D323E`; tooltip `停止本轮生成 (Esc)`.
+     - **Running + Non-Empty Input (`value.trim().length > 0`)**: Morphs in-place to the standard `#1A1728` `↑` orb (hover `#5B4D96`) so the user seamlessly queues a follow-up into `Q3` without cancelling the running turn.
+   - **Inline `S2-D` Fault Recovery Row (`.p-row.is-fault`)**:
+     - Strictly borderless on the `1px #ECEAF4` trace rail (**zero red error boxes**): `✕` glyph (`#B84A58`) + verb (`#8D323E`, e.g. `本轮生成中断`) + `·` + inline `#5B4D96` `点击重试` link + muted context (`#8E7579`, e.g. `(上游连接超时，已保留前 2 步上下文)`).
+   - **Long-Task Reassurance**:
+     - Running row renders `◔ 深度校核中 46.2s` + `M1` shimmer + reassuring Layer-2 heartbeat & tip (`可放心浏览其他项目，完成后会在右上角静默提醒`).
+
+2. **Family 2 — Partial Upload Failure Retry, Anchored Porcelain Micro-Confirmations & Empty Search (`?scene=upload`, `?scene=search`)**:
+   - **Partial Batch Upload Failure Strip (`.upload-fault-strip`)**:
+     - Sits cleanly inside the Personal Space porcelain memo: `background: #FDF8F9; border: 1px solid rgba(184, 74, 88, 0.20); border-left: 2.5px solid #B84A58; border-radius: 9px; padding: 13px 16px 12px`.
+     - Header row: `✕ 18 份中 16 份已入库 · 2 份失败` (`#8D323E`) + right controls `全部重试` (`#5B4D96` subtle hairline pill) and `忽略` (`#848094`).
+     - Per-file failure rows separated by `1px solid rgba(184, 74, 88, 0.12)`: filename + size (`mono`) on left, concise failure reason (`超过单文件上限 (50 MB)` / `网络中断`) + individual `重试` (`#5B4D96`) or `移除` (`#848094`) action on right.
+     - Transitions to `.is-resolved` (`background: #F2FAF6; border-color: rgba(22, 128, 92, 0.20); border-left-color: #16805C; color: #16805C`) when all failed items are retried or removed.
+     - Synchronized Left Rail cue (`.rail-fail-cue`): `✕ N 份上传未完成 | 处理`, and accurate rail counter (`个人空间 16` excluding failed files).
+   - **Anchored Porcelain Micro-Confirmation Popover (`.confirm-popover`)**:
+     - Replaces every `window.confirm()` and center-screen modal for destructive or restore actions (`删除文件`, `归档项目`, `恢复历史版本`).
+     - Solid `#FFFFFF` card (`width: 246px`, or `186px` when anchored inside Left Rail), `border: 1px solid rgba(43, 37, 66, 0.14); border-radius: 10px; box-shadow: 0 14px 34px -14px rgba(21, 19, 32, 0.24); padding: 13px 15px 12px`, `8×8` `45deg` caret (`::before`), **ZERO `backdrop-filter`**.
+     - Actions (`height: 26px`, `font-size: 11.4px`): ghost `取消` (`#76718B`) + either Danger Confirm (`background: #FDF3F5; border: 1px solid rgba(184, 74, 88, 0.30); color: #8D323E`, hover `#B84A58` / `#FFFFFF`) or Safe Restore Confirm (`background: #F5F3FA; border: 1px solid rgba(91, 77, 150, 0.26); color: #3D3073`, hover `#5B4D96` / `#FFFFFF`). Closes cleanly on `Esc`, outside click, or action completion.
+   - **Calm Search & Zero-Match Empty State (`?scene=search`)**:
+     - Whisper `27px` search input inside Left Rail (`.rail-search-input`, `border-radius: 7px; font-size: 11.6px`) with trailing `×` clear button.
+     - Synchronized zero-match states: compact `.rail-empty-search` in Left Rail + centered `.empty-search-canvas` in Personal Space featuring a `32×32` line-art search glyph (`1.35px` stroke), `18px` serif title (`没有匹配「关键词」的原件`), active filter pill with `×`, and whisper action links (`清空关键词 · 在工程仓库中检索 → · 拖入相关原件`).
+
+3. **Family 3 — `1280×800` Compact Laptop Responsive Spec (`@media (max-width: 1340px)`) (`?scene=compact`)**:
+   - **Locked Compact Tokens (`≤ 1340px`)**:
+     - `--rail-w: 196px` (from `212px`), `--stream-px: 18px` (from `24px`), Topbar `height: 48px; padding: 0 14px`, pane ribbon `height: 36px; padding: 0 12px`, A4 zoom bar `height: 34px`, `C3` pill `min-height: 41px`, `C3` orb `30×30`, `A3-L1` viewport `max-height: 108px`, `A3-L1` row height `21px` (`font-size: 11.3px`).
+   - **Smart Rigid A4 Auto-Fit & Margin-Notes Folding**:
+     - When `window.innerWidth <= 1340` AND Left Rail (`196px`) is open, `.a4-margin-col` (`140px`) folds automatically (`is-folded`) and surfaces a `22px` zoom-bar toggle button (`边注 · N`, `.a4-notes-toggle`) so the Rigid `794×1123` A4 paper renders crisply at **`69%`** without horizontal overflow.
+     - Collapsing Left Rail (`收起导航`) automatically restores side-by-side Margin Notes (`140px`) alongside **`74%`** Rigid A4 paper (`avail = deskW - pad - (foldMargin ? 0 : 152)`, `scale = clamp(0.46, 1.0, avail / 794)`).
+   - **Right `40%` (`512px`) Zero-Clip Guarantee**: All `Q3` rows (message text + all 3 controls: `立即`, `✎`, `×`) and all `A3-L1` rows (`Swarm`, `TeamWork`, `Agent`, `Cron`, `↓ N more`) remain 100% visible with zero horizontal clipping.
+
+4. **Family 4 — Async Cross-Project Background Notification (`?scene=notify`)**:
+   - **Topbar Whisper Bell (`.notify-bell-btn`)**:
+     - `28×28` circular button placed directly left of User Monogram `L`. Unread state displays ONLY a `6px` `#5B4D96` dot (`border: 1.5px solid #FAF9FC`) at top-right (**ZERO red numeric counter badges**).
+   - **Porcelain `跨项目动态` Popover (`.notify-popover`)**:
+     - `width: 328px; top: calc(100% + 9px); right: -6px; background: #FFFFFF; border: 1px solid rgba(43, 37, 66, 0.13); border-radius: 11px; box-shadow: 0 18px 42px -18px rgba(21, 19, 32, 0.24)` with top-right caret (**ZERO `backdrop-filter`**).
+     - Header (`跨项目动态` + `全部已读` whisper link), unread row soft tint `#FAF9FE` with `6px` `#5B4D96` dot, concise summary, and direct `查看初稿 →` project-switch link; footer reassurance (`仅在后台长任务完成或需确认时静默提醒，不打断当前输入`).
+   - **Calm 4s Auto-Dismiss Porcelain Toast (`.cross-toast`)**:
+     - Anchored inside Left `.main-viewport` over the `#F6F5F9` desk (`position: absolute; left: 18px; bottom: 18px; width: 348px; background: #FFFFFF; border: 1px solid rgba(43, 37, 66, 0.13); border-radius: 10px; box-shadow: 0 12px 32px -14px rgba(21, 19, 32, 0.22)` — **ZERO `backdrop-filter`**).
+     - Left `7px` `#16805C` emerald dot + kicker (`<Project Name> · 后台完成`) + deliverable summary; right `查看 →` (`#5B4D96`) + `×` dismiss; bottom `2px` `#F2EFF9` track with `#5B4D96` `4000ms` auto-dismiss hairline (pauses on hover).
+     - **Zero Focus-Steal Invariant**: Displaying or dismissing `.cross-toast` NEVER shifts keyboard focus, NEVER obscures Left Rail, and NEVER interrupts active user typing inside Right `C3`.
