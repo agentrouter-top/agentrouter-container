@@ -1,0 +1,573 @@
+// Project actions: inline project rename, dual-space drawer & file management, and project purge.
+
+import * as api from '../modules/api.js'
+import {
+  DEFAULT_MAX_FILE_BYTES,
+  formatUploadFailureSummary,
+} from '../modules/folder-drop.js'
+import {
+  getUsageSummary,
+  isBillingEnabled,
+  isBlankProject,
+  isManualReleaseProject,
+  isProjectClosed,
+  isUploadLocked,
+  isZeroCostContainer,
+  state,
+} from '../modules/state.js'
+import { renderStudioProgressDrawer } from '../modules/studio-status.js'
+import { getFileExtension } from '../modules/workspace-canvas.js'
+import {
+  el,
+  formatUploadBatchLabel,
+  persistStagedFilesToSession,
+  rememberActiveProjectId,
+  stageUploadedFilesForProject,
+} from './shell-ui.js'
+import { isDocStudioBlankProjectSupported } from './welcome-view.js'
+
+export function getMaxUploadFileBytes() {
+  const configured = Number(state.definition?.bridgePolicy?.maxFileBytes)
+  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_MAX_FILE_BYTES
+}
+
+export function createProjectActions(ctx) {
+  function cancelInlineProjectRename() {
+    ctx.inlineRenaming = false
+    el('workroom-title')?.classList.remove('hidden')
+    el('workroom-title-input')?.classList.add('hidden')
+    el('btn-rename-project')?.classList.remove('hidden')
+  }
+
+  function startInlineProjectRename() {
+    const proj = state.activeProject
+    if (!proj || proj.purgedAt || ctx.inlineRenaming) return
+    const titleEl = el('workroom-title')
+    const inputEl = el('workroom-title-input')
+    const btnEl = el('btn-rename-project')
+    if (!titleEl || !inputEl) return
+    ctx.inlineRenaming = true
+    inputEl.value = proj.title || ''
+    titleEl.classList.add('hidden')
+    btnEl?.classList.add('hidden')
+    inputEl.classList.remove('hidden')
+    inputEl.focus()
+    inputEl.select()
+  }
+
+  async function commitInlineProjectRename() {
+    if (!ctx.inlineRenaming) return
+    const proj = state.activeProject
+    const inputEl = el('workroom-title-input')
+    const nextTitle = String(inputEl?.value || '').trim()
+    cancelInlineProjectRename()
+    if (!proj || !nextTitle || nextTitle === proj.title) return
+
+    const prevTitle = proj.title
+    proj.title = nextTitle
+    if (el('workroom-title')) el('workroom-title').textContent = nextTitle
+    try {
+      const res = await api.renameProject(proj.id, nextTitle)
+      const updatedProj = res?.project || { ...proj, title: nextTitle, updatedAt: new Date().toISOString() }
+      if (res?.project) {
+        state.activeProject = res.project
+      }
+      const sortByUpdatedDesc = (a, b) =>
+        Date.parse(b?.updatedAt || b?.createdAt || 0) - Date.parse(a?.updatedAt || a?.createdAt || 0)
+      if (Array.isArray(state.projects)) {
+        let found = false
+        state.projects = state.projects.map((item) => {
+          if (item && item.id === proj.id) {
+            found = true
+            return { ...item, ...updatedProj, title: updatedProj.title || nextTitle }
+          }
+          return item
+        })
+        if (!found && updatedProj.subject === state.me?.subject) {
+          state.projects.unshift(updatedProj)
+        }
+        state.projects.sort(sortByUpdatedDesc)
+      }
+      if (Array.isArray(state.operatorProjects) && state.operatorProjects.length > 0) {
+        state.operatorProjects = state.operatorProjects
+          .map((item) =>
+            item && item.id === proj.id
+              ? {
+                  ...item,
+                  title: updatedProj.title || nextTitle,
+                  updatedAt: updatedProj.updatedAt || new Date().toISOString(),
+                }
+              : item,
+          )
+          .sort(sortByUpdatedDesc)
+      }
+      if (el('workroom-title')) el('workroom-title').textContent = updatedProj.title || nextTitle
+      ctx.renderStorefrontNavCta()
+      ctx.refreshAccountAndProjectDrawers()
+      ctx.showToast('项目名称已更新')
+    } catch (err) {
+      proj.title = prevTitle
+      if (el('workroom-title')) el('workroom-title').textContent = prevTitle
+      ctx.showToast(err?.message || '重命名失败，请重试', 'warn')
+    }
+  }
+
+  async function refreshSharedSpaces() {
+    if (!state.me?.authenticated) {
+      state.sharedSpaces = { studioFiles: [], customerFiles: [] }
+      ctx.workspaceCanvas?.setSharedSpaces(state.sharedSpaces)
+      ctx.updateOpenCanvasButton()
+      return state.sharedSpaces
+    }
+    try {
+      const res = await api.getSharedSpaces()
+      state.sharedSpaces = {
+        studioFiles: Array.isArray(res?.studioFiles) ? res.studioFiles : [],
+        customerFiles: Array.isArray(res?.customerFiles) ? res.customerFiles : [],
+      }
+    } catch {
+      state.sharedSpaces = { studioFiles: [], customerFiles: [] }
+    }
+    ctx.workspaceCanvas?.setSharedSpaces(state.sharedSpaces)
+    ctx.updateOpenCanvasButton()
+    renderCurrentStudioDrawer()
+    ctx.refreshAccountAndProjectDrawers()
+    return state.sharedSpaces
+  }
+
+  function renderCurrentStudioDrawer() {
+    renderStudioProgressDrawer(el('studio-drawer-body'), {
+      tabsEl: el('studio-drawer-tabs'),
+      quotaSectionEl: el('studio-quota-section'),
+      activeTab: state.studioDrawerTab,
+      activeFileId: state.activeCanvasFileId,
+      project: state.activeProject,
+      definition: state.definition,
+      files: state.activeFiles,
+      uploadingFiles: state.uploadingFiles,
+      sharedSpaces: state.sharedSpaces,
+      studioStatus: state.studioStatus,
+      onSelectTab: (nextTab) => {
+        state.studioDrawerTab = nextTab === 'shared' ? 'shared' : 'project'
+        renderCurrentStudioDrawer()
+        if (state.studioDrawerTab === 'shared' && state.me?.authenticated) {
+          void refreshSharedSpaces()
+        }
+      },
+      onPurge: handlePurgeActiveProject,
+      onOpenFileInCanvas: ctx.openFileInWorkspaceCanvas,
+      onPromoteProjectFile: handlePromoteProjectFile,
+      onDeleteProjectFile: handleDeleteProjectFile,
+      onImportSharedFile: handleImportSharedFileToProject,
+      onUploadProjectFiles: handleUploadProjectFiles,
+      onUploadSharedFiles: handleUploadSharedFiles,
+      onDeleteSharedFile: handleDeleteSharedFile,
+    })
+    ctx.financeStorefront?.adaptDrawerDom({
+      project: state.activeProject,
+      studioStatus: state.studioStatus,
+      usageSummary: state.activeProject ? getUsageSummary(state.activeProject) : null,
+    })
+  }
+
+  async function handleUploadProjectFiles(pickedFiles, dropMeta = null) {
+    if (Array.isArray(dropMeta?.warnings) && dropMeta.warnings.length > 0) {
+      ctx.showToast(dropMeta.warnings.join('；'), 'warn', 5500)
+    }
+
+    const list = Array.from(pickedFiles || []).filter(Boolean)
+    if (list.length === 0) {
+      if (dropMeta?.skippedJunkCount > 0) {
+        ctx.showSpaceUploadNotice('文件夹中仅包含系统临时文件，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
+      } else if (dropMeta?.folderCount > 0) {
+        ctx.showSpaceUploadNotice('拖入的文件夹为空，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
+      } else if (dropMeta?.warnings?.length > 0) {
+        ctx.showSpaceUploadNotice(dropMeta.warnings[0], { tone: 'warn', autoHideMs: 4200 })
+      } else {
+        ctx.showSpaceUploadNotice('')
+      }
+      return
+    }
+
+    if (state.activeProject && isUploadLocked(state.activeProject)) {
+      ctx.showSpaceUploadNotice('当前处于咨询阶段，确认方案后即可上传文件', { tone: 'warn', autoHideMs: 3600 })
+      return
+    }
+
+    if (state.activeProject && isProjectClosed(state.activeProject)) {
+      ctx.showSpaceUploadNotice('当前项目已归档或清理，无法继续上传文件', { tone: 'warn', autoHideMs: 3600 })
+      return
+    }
+
+    let targetProjectId = state.activeProjectId
+    let createdQuietly = false
+    const batchIds = new Set()
+    const maxFileBytes = getMaxUploadFileBytes()
+    const batchLabel = formatUploadBatchLabel(list.map((f) => f.uploadName || f.name))
+    ctx.showSpaceUploadNotice(
+      list.length > 1 ? `正在上传 0 / ${list.length} 份资料…` : `正在放入「项目空间」：${batchLabel}…`,
+      { tone: 'uploading', autoHideMs: 0 },
+    )
+
+    try {
+      if (!targetProjectId) {
+        const seedName = (list[0]?.uploadName || list[0]?.name || '').replace(/\.[^.]+$/, '') || '新项目资料'
+        const created = await ctx.createOrGetConsultProject(seedName, 'space_drop')
+        targetProjectId = created.project.id
+        createdQuietly = created.isNewlyCreated
+        state.activeProjectId = targetProjectId
+        state.activeProject = created.project
+        state.activeFiles = []
+        state.events = []
+        state.annotations = []
+        state.lastSeq = 0
+        rememberActiveProjectId(targetProjectId)
+        ctx.enterWorkroomLayer()
+        ctx.setViewMode('workroom')
+        ctx.syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId: targetProjectId })
+        ctx.renderWorkroomChrome()
+        ctx.renderTimeline()
+        ctx.connectWorkroomSse(targetProjectId)
+      }
+
+      const activeUploads = new Map()
+      const syncUploadingUi = () => {
+        const others = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
+          (u) => u && !batchIds.has(u.localId),
+        )
+        state.uploadingFiles = [...others, ...Array.from(activeUploads.values())]
+        renderCurrentStudioDrawer()
+      }
+
+      const result = await api.uploadProjectFiles(targetProjectId, list, {
+        prefix: null,
+        maxFileBytes,
+        onFileStatus: ({ localId, file, status, error, message }) => {
+          batchIds.add(localId)
+          activeUploads.set(localId, {
+            localId,
+            name: file.uploadName || file.name,
+            bytes: file.size,
+            status,
+            area: 'inputs',
+            errorMessage: message || error?.message || '',
+          })
+          syncUploadingUi()
+        },
+        onProgress: ({ completed, total }) => {
+          if (total > 1) {
+            ctx.showSpaceUploadNotice(`正在上传 ${completed} / ${total} 份资料…`, {
+              tone: 'uploading',
+              autoHideMs: 0,
+            })
+          }
+        },
+      })
+
+      await ctx.refreshActiveProjectMeta({ syncEvents: createdQuietly })
+
+      // Immediately drop completed items from this batch once persisted in activeFiles
+      state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
+        (u) => u && (!batchIds.has(u.localId) || u.status !== 'done'),
+      )
+      renderCurrentStudioDrawer()
+      ctx.updateSpaceTriggerBadges()
+
+      if (result.errors.length > 0 && result.uploaded.length === 0) {
+        const summary = result.summary || formatUploadFailureSummary(result.uploaded, result.errors, maxFileBytes)
+        ctx.showSpaceUploadNotice(summary || '文件上传失败，请重试', { tone: 'warn', autoHideMs: 5200 })
+      } else if (result.errors.length > 0) {
+        stageUploadedFilesForProject(targetProjectId, result.uploaded)
+        ctx.renderComposerStagedBar()
+        ctx.pulseSpaceTriggerBadges()
+        const summary = result.summary || formatUploadFailureSummary(result.uploaded, result.errors, maxFileBytes)
+        ctx.showSpaceUploadNotice(summary, { tone: 'warn', autoHideMs: 5600 })
+      } else if (result.uploaded.length > 0) {
+        stageUploadedFilesForProject(targetProjectId, result.uploaded)
+        ctx.renderComposerStagedBar()
+        if (state.events.length === 0 && isBlankProject(state.activeProject)) {
+          ctx.renderTimeline()
+        }
+        ctx.pulseSpaceTriggerBadges()
+        const uploadedLabel = formatUploadBatchLabel(result.uploaded.map((f) => f.filename))
+        ctx.showSpaceUploadNotice(
+          `已放入「项目空间」：${uploadedLabel}（已暂存，发消息或点「一并交给团队」后处理）`,
+          { tone: 'ok', autoHideMs: 3800 },
+        )
+        if (state.definition?.canvasPluginId === 'sheet') {
+          const uploadedSheet = result.uploaded.find((f) =>
+            ['.xlsx', '.xls', '.csv'].includes(getFileExtension(f?.filename)),
+          )
+          if (uploadedSheet && (window.innerWidth >= 1024 || ctx.workspaceCanvas?.isOpen())) {
+            void ctx.openFileInWorkspaceCanvas(uploadedSheet)
+          }
+        }
+      }
+
+      if ((state.uploadingFiles || []).some((u) => batchIds.has(u.localId))) {
+        setTimeout(() => {
+          state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
+            (u) => u && !batchIds.has(u.localId),
+          )
+          renderCurrentStudioDrawer()
+        }, 1600)
+      }
+    } catch (err) {
+      state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
+        (u) => u && !batchIds.has(u.localId),
+      )
+      renderCurrentStudioDrawer()
+      ctx.showSpaceUploadNotice(err?.message || '放入「项目空间」失败，请重试', { tone: 'warn', autoHideMs: 4000 })
+    }
+  }
+
+  function openStudioProgressDrawer(tab = null) {
+    if (tab === 'project' || tab === 'shared') {
+      state.studioDrawerTab = tab
+    } else if (!state.activeProject) {
+      state.studioDrawerTab = 'shared'
+    }
+    ctx.showSpaceUploadNotice('')
+    ctx.renderQuotaSurfaces()
+    renderCurrentStudioDrawer()
+    ctx.openDrawer('drawer-studio')
+    if (state.me?.authenticated) {
+      void refreshSharedSpaces()
+    }
+  }
+
+  function toggleStudioProgressDrawer(tab = 'project') {
+    if (ctx.isStudioDrawerOpen() && (!tab || state.studioDrawerTab === tab)) {
+      ctx.closeAllDrawers()
+      return
+    }
+    openStudioProgressDrawer(tab)
+  }
+
+  async function handlePromoteProjectFile(file) {
+    if (!state.activeProjectId || !file?.id) return
+    try {
+      const res = await api.promoteProjectFileToShared(state.activeProjectId, file.id)
+      await refreshSharedSpaces()
+      ctx.showSpaceUploadNotice(
+        res.deduplicated
+          ? `共享空间中已有「${file.filename}」`
+          : `已存入「共享空间」：${file.filename}`,
+        { tone: 'ok', autoHideMs: 3200 },
+      )
+    } catch (err) {
+      ctx.showSpaceUploadNotice(err.message || '存入共享空间失败', { tone: 'warn', autoHideMs: 3800 })
+    }
+  }
+
+  async function handleDeleteProjectFile(file) {
+    if (!state.activeProjectId || !file?.id) return
+    const projectId = state.activeProjectId
+    const wasCanvasFile = state.activeCanvasFileId === file.id
+    try {
+      await api.deleteProjectFile(projectId, file.id)
+      if (Array.isArray(state.stagedFilesByProject[projectId])) {
+        state.stagedFilesByProject[projectId] = state.stagedFilesByProject[projectId].filter(
+          (item) => item && item.id !== file.id,
+        )
+        persistStagedFilesToSession()
+      }
+      ctx.workspaceCanvas?.invalidateBufferCache?.([file.id])
+      await ctx.refreshActiveProjectMeta()
+      ctx.renderComposerStagedBar()
+      if (wasCanvasFile) {
+        const nextTarget = ctx.workspaceCanvas?.getDefaultOpenFile()
+        if (nextTarget) {
+          void ctx.openFileInWorkspaceCanvas(nextTarget)
+        } else {
+          ctx.workspaceCanvas?.close({ skipFlush: true })
+        }
+      }
+      ctx.showToast(`已从项目空间移除「${file.filename}」`)
+    } catch (err) {
+      ctx.showToast(err?.message || '移除项目文件失败', 'warn')
+    }
+  }
+
+  async function handleImportSharedFileToProject(spaceFile) {
+    if (!spaceFile?.id) return
+    try {
+      await ctx.ensureGuestAuthenticated()
+      let targetProjectId = state.activeProjectId
+      if (!targetProjectId) {
+        const cleanName = String(spaceFile.filename || '').replace(/\.[^.]+$/, '').trim() || '共享资料项目'
+        const created = await api.createProject({
+          title: cleanName,
+          workflowMode: 'direct',
+          intakeData: { entry: 'blank_project' },
+        })
+        targetProjectId = created.project.id
+        await ctx.openProject(targetProjectId)
+        void ctx.refreshProjectsOnly().catch(() => {})
+      }
+
+      const res = await api.importSharedFileToProject(targetProjectId, spaceFile.id)
+      if (res?.file) {
+        stageUploadedFilesForProject(targetProjectId, [res.file])
+      }
+      await ctx.refreshActiveProjectMeta()
+      ctx.renderComposerStagedBar()
+      if (state.events.length === 0 && (isBlankProject(state.activeProject) || isManualReleaseProject(state.activeProject))) {
+        ctx.renderTimeline()
+      }
+      ctx.pulseSpaceTriggerBadges()
+      ctx.showToast(
+        res?.deduplicated
+          ? `项目空间中已有「${spaceFile.filename}」`
+          : `已将「${spaceFile.filename}」引入当前项目`,
+        'ok',
+        3400,
+      )
+      if (state.definition?.canvasPluginId === 'sheet' && res?.file) {
+        const ext = getFileExtension(res.file.filename)
+        if (['.xlsx', '.xls', '.csv'].includes(ext) && (window.innerWidth >= 1024 || ctx.workspaceCanvas?.isOpen())) {
+          void ctx.openFileInWorkspaceCanvas(res.file)
+        }
+      }
+    } catch (err) {
+      ctx.showToast(err?.message || '引入共享资料失败', 'warn')
+    }
+  }
+
+  async function handleUploadSharedFiles(pickedFiles, dropMeta = null) {
+    if (Array.isArray(dropMeta?.warnings) && dropMeta.warnings.length > 0) {
+      ctx.showToast(dropMeta.warnings.join('；'), 'warn', 5500)
+    }
+
+    const list = Array.from(pickedFiles || []).filter(Boolean)
+    if (list.length === 0) {
+      if (dropMeta?.skippedJunkCount > 0) {
+        ctx.showSpaceUploadNotice('文件夹中仅包含系统临时文件，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
+      } else if (dropMeta?.folderCount > 0) {
+        ctx.showSpaceUploadNotice('拖入的文件夹为空，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
+      } else {
+        ctx.showSpaceUploadNotice('')
+      }
+      return
+    }
+
+    const maxFileBytes = getMaxUploadFileBytes()
+    const batchLabel = formatUploadBatchLabel(list.map((f) => f.uploadName || f.name))
+    ctx.showSpaceUploadNotice(
+      list.length > 1 ? `正在上传 0 / ${list.length} 份资料到「共享空间」…` : `正在放入「共享空间」：${batchLabel}…`,
+      { tone: 'uploading', autoHideMs: 0 },
+    )
+    try {
+      await ctx.ensureGuestAuthenticated()
+      const result = await api.uploadSharedFiles(list, {
+        maxFileBytes,
+        onProgress: ({ completed, total }) => {
+          if (total > 1) {
+            ctx.showSpaceUploadNotice(`正在上传 ${completed} / ${total} 份资料到「共享空间」…`, {
+              tone: 'uploading',
+              autoHideMs: 0,
+            })
+          }
+        },
+      })
+      await refreshSharedSpaces()
+      if (result.errors.length > 0) {
+        const summary = result.summary || formatUploadFailureSummary(result.uploaded, result.errors, maxFileBytes)
+        ctx.showSpaceUploadNotice(summary, { tone: 'warn', autoHideMs: 5200 })
+      } else {
+        ctx.showSpaceUploadNotice(`已放入「共享空间」：${batchLabel}`, { tone: 'ok', autoHideMs: 3400 })
+      }
+    } catch (err) {
+      ctx.showSpaceUploadNotice(err.message || '上传共享空间失败', { tone: 'warn', autoHideMs: 4000 })
+    }
+  }
+
+  async function handleDeleteSharedFile(file) {
+    if (!file?.id) return
+    if (!window.confirm(`确认从我的共享空间移除「${file.filename}」？`)) {
+      return
+    }
+    try {
+      await api.deleteSharedFile(file.id)
+      await refreshSharedSpaces()
+      ctx.showToast('已从共享空间移除')
+    } catch (err) {
+      ctx.showToast(err.message || '移除共享空间文件失败', 'warn')
+    }
+  }
+
+  async function handlePurgeActiveProject() {
+    if (!state.activeProjectId) return
+    const billingEnabled = isBillingEnabled(state.definition)
+    const zeroCost = isZeroCostContainer(state.definition)
+    const confirmMsg = !billingEnabled
+      ? '确认清理此工单及关联文件？'
+      : zeroCost
+        ? '确认删除此项目并清理云端文件？'
+        : '确认销毁此项目并清理云端文件？未结算托管金额将自动退回账户。'
+    if (!window.confirm(confirmMsg)) {
+      return
+    }
+    const purgedId = state.activeProjectId
+    try {
+      await api.purgeProject(purgedId)
+      ctx.closeAllDrawers()
+      state.closeSse?.()
+      state.closeSse = null
+      ctx.workspaceCanvas?.close({ skipFlush: true })
+      state.activeProjectId = null
+      state.activeProject = null
+      state.activeFiles = []
+      state.events = []
+      state.annotations = []
+      rememberActiveProjectId(null)
+      await ctx.refreshSessionData()
+      const nextProject = (state.projects || []).find((p) => p && p.id !== purgedId && !p.purgedAt)
+      if (nextProject) {
+        await ctx.openProject(nextProject.id)
+      } else if (state.me?.deliveryReleaseMode === 'manual_release' && isDocStudioBlankProjectSupported()) {
+        await ctx.openDropIntakeView()
+      } else {
+        await ctx.startFreshConsultationView()
+      }
+      ctx.showToast('项目与云端文件已安全清理')
+    } catch (err) {
+      ctx.showToast(err.message, 'warn')
+    }
+  }
+
+  function bindProjectRenameListeners() {
+    el('btn-rename-project')?.addEventListener('click', () => startInlineProjectRename())
+    el('workroom-title')?.addEventListener('dblclick', () => startInlineProjectRename())
+    el('workroom-title-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        void commitInlineProjectRename()
+      } else if (e.key === 'Escape') {
+        e.preventDefault()
+        cancelInlineProjectRename()
+      }
+    })
+    el('workroom-title-input')?.addEventListener('blur', () => {
+      void commitInlineProjectRename()
+    })
+  }
+
+  return {
+    cancelInlineProjectRename,
+    startInlineProjectRename,
+    commitInlineProjectRename,
+    refreshSharedSpaces,
+    renderCurrentStudioDrawer,
+    handleUploadProjectFiles,
+    openStudioProgressDrawer,
+    toggleStudioProgressDrawer,
+    handlePromoteProjectFile,
+    handleDeleteProjectFile,
+    handleImportSharedFileToProject,
+    handleUploadSharedFiles,
+    handleDeleteSharedFile,
+    handlePurgeActiveProject,
+    bindProjectRenameListeners,
+  }
+}
