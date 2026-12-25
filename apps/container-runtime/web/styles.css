@@ -73,5 +73,5 @@
  * - FE-4 v5-stream: styles/features/v5-stream/index.css
  */
 @import './styles/features/v5-shell/index.css';
-
 @import './styles/features/v5-canvas/index.css';
+@import './styles/features/v5-swarm/index.css';
