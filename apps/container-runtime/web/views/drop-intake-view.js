@@ -1,34 +1,54 @@
 // Zero-Friction Drop Intake view (`/?intake=drop` & default landing in manual_release mode).
-// Supports drag-and-drop of individual files and recursive folders, folder picker, and chunked batch upload.
+// Consolidated onto ../kit/drop-upload-kit.js while preserving 100% of DOM IDs, CSS hooks,
+// #drop-intake-resume-strip 48h resume toggle, and manual_release concierge drop semantics.
 
 import * as api from '../modules/api.js'
 import {
-  extractFilesFromDataTransfer,
-  extractFilesFromInputFileList,
-} from '../modules/folder-drop.js'
-import {
+  DEFAULT_PREVIEW_LIMIT,
+  bindDropUploadZone,
+  createDropUploadController,
   findResumableDropProject,
-  formatUploadCompletionSummary,
-  formatUploadFailureSummary,
-  formatUploadProgressText,
+  formatUploadBatchFeedback,
+  renderUploadFileList,
   selectResumableDropProjectCandidates,
-} from '../modules/resumable-uploader.js'
+} from '../kit/drop-upload-kit.js'
 import { deriveConsultTitleFromText, formatBytes, state } from '../modules/state.js'
 import { getMaxProjectStorageBytes, getMaxUploadFileBytes } from './project-actions.js'
 import { el } from './shell-ui.js'
 
-const DROP_INTAKE_PREVIEW_LIMIT = 50
+function resolveDirectUploadMode() {
+  return state.me?.directUploadEnabled || state.definition?.limits?.directUploadEnabled
+    ? 'auto'
+    : 'stream'
+}
 
 export function createDropIntakeView(ctx) {
-  let dropIntakeFiles = []
   let dropIntakeListExpanded = false
   let dropIntakeSubmitting = false
-  let dropIntakeScanning = false
   let dropIntakeScanNoticeTimer = null
+  let dropZoneBinding = null
   let resumeCandidate = null
   let resumeModeEnabled = true
   let resumeProbeSeq = 0
   let lastProbedProjectsKey = ''
+
+  const uploadController = createDropUploadController({
+    uploadFile: (projectId, file, prefix, opts) => api.uploadProjectFile(projectId, file, prefix, opts),
+    instantCheck: (projectId, items) => api.instantCheckProjectFiles(projectId, items),
+    presignFile: (projectId, file, prefix, opts) => api.presignProjectFile(projectId, file, prefix, opts),
+    completePresignedFile: (projectId, payload, opts) =>
+      api.completePresignedProjectFile(projectId, payload, opts),
+    uploadMode: resolveDirectUploadMode,
+    notifyIntake: (projectId, payload) => api.notifyProjectIntake(projectId, payload),
+    intakeNotifyEnabled: true,
+    intakeNotifyEntry: 'concierge_drop',
+    generateBatchId: () => api.generateIdempotencyKey('intake'),
+    maxFileBytes: getMaxUploadFileBytes,
+    maxProjectStorageBytes: getMaxProjectStorageBytes,
+    onWarnings: (warnings) => {
+      ctx.showToast(warnings.join('；'), 'warn', 5500)
+    },
+  })
 
   function renderDropIntakeResumeStrip() {
     const stripEl = el('drop-intake-resume-strip')
@@ -149,7 +169,7 @@ export function createDropIntakeView(ctx) {
     if (autoClearMs > 0) {
       dropIntakeScanNoticeTimer = setTimeout(() => {
         dropIntakeScanNoticeTimer = null
-        if (!dropIntakeScanning) {
+        if (!uploadController.getState().scanning) {
           statusEl.textContent = ''
           statusEl.classList.add('hidden')
         }
@@ -158,148 +178,34 @@ export function createDropIntakeView(ctx) {
   }
 
   function renderDropIntakeFileList() {
-    const listEl = el('drop-intake-file-list')
-    if (!listEl) return
-    listEl.replaceChildren()
-    if (dropIntakeFiles.length === 0) {
-      dropIntakeListExpanded = false
-      listEl.classList.add('hidden')
-      return
-    }
-    listEl.classList.remove('hidden')
-    if (dropIntakeFiles.length <= DROP_INTAKE_PREVIEW_LIMIT) {
-      dropIntakeListExpanded = false
-    }
-
-    let totalBytes = 0
-    const folderSet = new Set()
-    for (const f of dropIntakeFiles) {
-      totalBytes += Number(f?.size) || 0
-      const p = f?.displayPath || f?.relativePath || ''
-      const slashIdx = p.lastIndexOf('/')
-      if (slashIdx > 0) {
-        folderSet.add(p.slice(0, slashIdx))
-      }
-    }
-    const maxProjectStorageBytes = getMaxProjectStorageBytes()
-    const overProjectQuota = maxProjectStorageBytes > 0 && totalBytes > maxProjectStorageBytes
-
-    const head = document.createElement('div')
-    head.className = 'drop-intake-list-head'
-    const summarySpan = document.createElement('span')
-    const folderPart = folderSet.size > 0 ? `（${folderSet.size} 个文件夹）` : ''
-    const quotaPart =
-      maxProjectStorageBytes > 0 ? ` / ${formatBytes(maxProjectStorageBytes)} 额度` : ''
-    summarySpan.textContent = `已选 ${dropIntakeFiles.length} 份资料${folderPart} · 共 ${formatBytes(totalBytes)}${quotaPart}`
-    const clearBtn = document.createElement('button')
-    clearBtn.type = 'button'
-    clearBtn.className = 'link-btn'
-    clearBtn.textContent = '清空'
-    clearBtn.addEventListener('click', () => {
-      dropIntakeFiles = []
-      dropIntakeListExpanded = false
-      renderDropIntakeFileList()
-      syncDropIntakeSubmitState()
-    })
-    head.append(summarySpan, clearBtn)
-    listEl.appendChild(head)
-
-    if (overProjectQuota) {
-      const warnEl = document.createElement('div')
-      warnEl.className = 'drop-intake-quota-warn'
-      warnEl.textContent = `当前已选资料总大小（${formatBytes(totalBytes)}）超过单项目 ${formatBytes(maxProjectStorageBytes)} 额度，请移除部分大文件后再提交`
-      listEl.appendChild(warnEl)
-    }
-
-    const visibleCount = dropIntakeListExpanded
-      ? dropIntakeFiles.length
-      : Math.min(dropIntakeFiles.length, DROP_INTAKE_PREVIEW_LIMIT)
-    const frag = document.createDocumentFragment()
-
-    for (let idx = 0; idx < visibleCount; idx += 1) {
-      const f = dropIntakeFiles[idx]
-      const displayName = f.uploadName || f.name
-      const displayPath = f.displayPath || f.relativePath || ''
-      const folderPrefix = displayPath.includes('/')
-        ? displayPath.slice(0, displayPath.lastIndexOf('/'))
-        : ''
-
-      const row = document.createElement('div')
-      row.className = 'drop-intake-file-row'
-
-      const info = document.createElement('div')
-      info.className = 'drop-intake-file-info'
-      const nameEl = document.createElement('span')
-      nameEl.className = 'drop-intake-file-name'
-      nameEl.textContent = displayName
-      if (displayPath) nameEl.title = displayPath
-      info.appendChild(nameEl)
-
-      if (folderPrefix) {
-        const pathEl = document.createElement('span')
-        pathEl.className = 'drop-intake-file-path'
-        pathEl.textContent = folderPrefix
-        pathEl.title = displayPath
-        info.appendChild(pathEl)
-      }
-
-      const sizeEl = document.createElement('span')
-      sizeEl.className = 'drop-intake-file-size'
-      sizeEl.textContent = formatBytes(f.size)
-      info.appendChild(sizeEl)
-
-      const rmBtn = document.createElement('button')
-      rmBtn.type = 'button'
-      rmBtn.className = 'drop-intake-file-remove'
-      rmBtn.setAttribute('aria-label', `移除 ${displayName}`)
-      rmBtn.title = `移除 ${displayName}`
-      rmBtn.textContent = '×'
-      rmBtn.addEventListener('click', () => {
-        dropIntakeFiles.splice(idx, 1)
+    const rendered = renderUploadFileList(el('drop-intake-file-list'), {
+      files: uploadController.getFiles(),
+      maxProjectStorageBytes: getMaxProjectStorageBytes(),
+      previewLimit: DEFAULT_PREVIEW_LIMIT,
+      expanded: dropIntakeListExpanded,
+      formatBytes,
+      toggleButtonId: 'btn-drop-intake-toggle-list',
+      onClear: () => {
+        uploadController.clearFiles()
+        dropIntakeListExpanded = false
         renderDropIntakeFileList()
         syncDropIntakeSubmitState()
-      })
-
-      row.append(info, rmBtn)
-      frag.appendChild(row)
-    }
-
-    listEl.appendChild(frag)
-
-    if (dropIntakeFiles.length > DROP_INTAKE_PREVIEW_LIMIT) {
-      const remaining = dropIntakeFiles.length - DROP_INTAKE_PREVIEW_LIMIT
-      const toggleBtn = document.createElement('button')
-      toggleBtn.type = 'button'
-      toggleBtn.id = 'btn-drop-intake-toggle-list'
-      toggleBtn.className = 'drop-intake-expand-btn'
-      toggleBtn.textContent = dropIntakeListExpanded ? '收起列表' : `展开查看其余 ${remaining} 份`
-      toggleBtn.addEventListener('click', () => {
-        dropIntakeListExpanded = !dropIntakeListExpanded
+      },
+      onRemove: (idx) => {
+        uploadController.removeFileAt(idx)
         renderDropIntakeFileList()
-      })
-      listEl.appendChild(toggleBtn)
-    }
+        syncDropIntakeSubmitState()
+      },
+      onToggleExpand: (nextExpanded) => {
+        dropIntakeListExpanded = nextExpanded
+        renderDropIntakeFileList()
+      },
+    })
+    dropIntakeListExpanded = rendered.expanded
   }
 
   function addDropIntakeFiles(fileList) {
-    const incoming = Array.from(fileList || []).filter(Boolean)
-    if (incoming.length === 0) return 0
-    const existingKeys = new Set()
-    for (const existing of dropIntakeFiles) {
-      const existingIdentity =
-        existing.displayPath || existing.relativePath || existing.originalName || existing.name
-      existingKeys.add(`${existingIdentity}\0${existing.size}\0${existing.lastModified}`)
-    }
-    let added = 0
-    for (const f of incoming) {
-      const incomingIdentity = f.displayPath || f.relativePath || f.originalName || f.name
-      const key = `${incomingIdentity}\0${f.size}\0${f.lastModified}`
-      if (!existingKeys.has(key)) {
-        existingKeys.add(key)
-        dropIntakeFiles.push(f)
-        added += 1
-      }
-    }
+    const { added } = uploadController.addFiles(fileList)
     renderDropIntakeFileList()
     syncDropIntakeSubmitState()
     return added
@@ -307,23 +213,19 @@ export function createDropIntakeView(ctx) {
 
   function applyDropIntakeExtraction(extracted) {
     if (!extracted) return
-    if (Array.isArray(extracted.warnings) && extracted.warnings.length > 0) {
-      ctx.showToast(extracted.warnings.join('；'), 'warn', 5500)
-    }
-    if (!Array.isArray(extracted.files) || extracted.files.length === 0) {
-      if (extracted.skippedJunkCount > 0) {
-        ctx.showToast('文件夹中仅包含系统临时文件，未发现可上传资料', 'warn', 4200)
-      } else if (extracted.folderCount > 0) {
-        ctx.showToast('所选文件夹为空，未发现可上传资料', 'warn', 4200)
+    renderDropIntakeFileList()
+    syncDropIntakeSubmitState()
+
+    const feedback = extracted.feedback
+    if (!extracted.files?.length) {
+      if (feedback?.text && feedback.tone === 'warn') {
+        ctx.showToast(feedback.text, 'warn', 4200)
       }
       setDropIntakeScanStatus('')
       return
     }
-    const added = addDropIntakeFiles(extracted.files)
-    if (extracted.folderCount > 0 || extracted.skippedJunkCount > 0) {
-      const skippedNote =
-        extracted.skippedJunkCount > 0 ? `（已自动忽略 ${extracted.skippedJunkCount} 个系统临时文件）` : ''
-      setDropIntakeScanStatus(`已读取 ${added} 份资料${skippedNote}`, { autoClearMs: 4200 })
+    if (feedback?.text) {
+      setDropIntakeScanStatus(feedback.text, { autoClearMs: 4200 })
     } else {
       setDropIntakeScanStatus('')
     }
@@ -333,7 +235,8 @@ export function createDropIntakeView(ctx) {
     const btn = el('btn-drop-intake-submit')
     if (!btn) return
     const notes = el('drop-intake-notes')?.value?.trim() || ''
-    btn.disabled = dropIntakeSubmitting || dropIntakeScanning || (dropIntakeFiles.length === 0 && !notes)
+    const snap = uploadController.getState()
+    btn.disabled = dropIntakeSubmitting || snap.scanning || (snap.count === 0 && !notes)
   }
 
   async function openDropIntakeView() {
@@ -366,7 +269,7 @@ export function createDropIntakeView(ctx) {
 
   async function handleDropIntakeSubmit(evt) {
     evt.preventDefault()
-    if (dropIntakeSubmitting || dropIntakeScanning) return
+    if (dropIntakeSubmitting || uploadController.getState().scanning) return
     const notes = el('drop-intake-notes')?.value?.trim() || ''
     const customTitle = el('drop-intake-title')?.value?.trim() || ''
     const errEl = el('drop-intake-error')
@@ -374,13 +277,13 @@ export function createDropIntakeView(ctx) {
     const submitBtn = el('btn-drop-intake-submit')
 
     errEl?.classList.add('hidden')
-    if (dropIntakeFiles.length === 0 && !notes) return
+    const selectedFiles = uploadController.getFiles()
+    if (selectedFiles.length === 0 && !notes) return
 
-    const maxProjectStorageBytes = getMaxProjectStorageBytes()
-    const selectedTotalBytes = dropIntakeFiles.reduce((sum, f) => sum + (Number(f?.size) || 0), 0)
-    if (maxProjectStorageBytes > 0 && selectedTotalBytes > maxProjectStorageBytes) {
+    const selectionSummary = uploadController.getSelectionSummary()
+    if (selectionSummary.overProjectQuota) {
       if (errEl) {
-        errEl.textContent = `所选资料总大小（${formatBytes(selectedTotalBytes)}）超过单项目 ${formatBytes(maxProjectStorageBytes)} 额度，请移除部分大文件后重试`
+        errEl.textContent = `所选资料总大小（${formatBytes(selectionSummary.totalBytes)}）超过单项目 ${formatBytes(selectionSummary.maxProjectStorageBytes)} 额度，请移除部分大文件后重试`
         errEl.classList.remove('hidden')
       }
       return
@@ -403,7 +306,7 @@ export function createDropIntakeView(ctx) {
       if (isResuming) {
         project = resumeCandidate.project
       } else {
-        const firstFileName = dropIntakeFiles[0]?.uploadName || dropIntakeFiles[0]?.name || ''
+        const firstFileName = selectedFiles[0]?.uploadName || selectedFiles[0]?.name || ''
         const firstFileStem = firstFileName.replace(/\.[^.]+$/, '').trim()
         const title =
           customTitle ||
@@ -419,34 +322,30 @@ export function createDropIntakeView(ctx) {
       }
 
       const maxFileBytes = getMaxUploadFileBytes()
+      let uploadRes = null
 
-      let uploadRes = {
-        uploaded: [],
-        errors: [],
-        skippedExistingCount: 0,
-        instantDedupedCount: 0,
-        uploadedNewCount: 0,
-        summary: '',
-        completionSummary: '',
-      }
-      if (dropIntakeFiles.length > 0) {
+      if (selectedFiles.length > 0) {
         if (statusEl) {
           statusEl.textContent = isResuming
-            ? `正在核对已传文件 (${dropIntakeFiles.length} 份)…`
-            : `正在上传 0 / ${dropIntakeFiles.length} 份资料 (0%)…`
+            ? `正在核对已传文件 (${selectedFiles.length} 份)…`
+            : `正在上传 0 / ${selectedFiles.length} 份资料 (0%)…`
         }
-        uploadRes = await api.uploadProjectFiles(project.id, dropIntakeFiles, {
+        uploadRes = await uploadController.uploadQueue({
+          projectId: project.id,
           prefix: null,
           maxFileBytes,
-          onProgress: (progress) => {
+          resumed: isResuming,
+          notifyIntake: true,
+          intakeEntry: 'concierge_drop',
+          onProgress: (_progress, feedback) => {
             if (statusEl) {
-              statusEl.textContent = formatUploadProgressText(progress)
+              statusEl.textContent = feedback.text
             }
           },
         })
       }
 
-      if (uploadRes.errors.length > 0 && uploadRes.uploaded.length === 0 && !notes) {
+      if (uploadRes && uploadRes.feedback.allFailed && !notes) {
         if (!isResuming) {
           try {
             await api.purgeProject(project.id)
@@ -455,8 +354,7 @@ export function createDropIntakeView(ctx) {
           }
         }
         if (errEl) {
-          errEl.textContent =
-            uploadRes.summary || formatUploadFailureSummary(uploadRes.uploaded, uploadRes.errors, maxFileBytes)
+          errEl.textContent = uploadRes.feedback.summary
           errEl.classList.remove('hidden')
         }
         return
@@ -469,9 +367,17 @@ export function createDropIntakeView(ctx) {
           format: 'plain',
           attachments: [],
         })
+        if (!uploadRes?.intakeNotifyPromise) {
+          void uploadController.triggerIntakeNotify({
+            projectId: project.id,
+            fileCount: 0,
+            totalBytes: 0,
+            entry: 'concierge_drop',
+          })
+        }
       }
 
-      dropIntakeFiles = []
+      uploadController.clearFiles()
       dropIntakeListExpanded = false
       lastProbedProjectsKey = ''
       el('drop-intake-form')?.reset()
@@ -480,14 +386,17 @@ export function createDropIntakeView(ctx) {
 
       await ctx.refreshSessionData()
       await ctx.openProject(project.id)
-      const completionMsg = formatUploadCompletionSummary(uploadRes, {
-        maxFileBytes,
-        resumed: isResuming,
-      })
-      if (uploadRes.errors.length > 0) {
-        ctx.showToast(completionMsg, 'warn', 6000)
+
+      const feedback =
+        uploadRes?.feedback ||
+        formatUploadBatchFeedback(
+          { uploaded: [], errors: [], skippedExistingCount: 0, instantDedupedCount: 0, uploadedNewCount: 0 },
+          { maxFileBytes, resumed: isResuming },
+        )
+      if (feedback.hasErrors) {
+        ctx.showToast(feedback.text, 'warn', 6000)
       } else {
-        ctx.showToast(completionMsg, 'ok', 4500)
+        ctx.showToast(feedback.text, 'ok', 4500)
       }
     } catch (err) {
       if (errEl) {
@@ -502,118 +411,39 @@ export function createDropIntakeView(ctx) {
   }
 
   function bindDropIntakeListeners() {
-    // Zero-Friction Drop Intake bindings (supports files + recursive folders)
-    const dropSectionEl = el('view-drop-intake')
-    const dropZoneEl = el('drop-intake-zone')
-    const dropFileInput = el('drop-intake-file-input')
-    const dropFolderInput = el('drop-intake-folder-input')
-
-    const onScanProgress = ({ foundCount }) => {
-      if (foundCount > 0) {
-        setDropIntakeScanStatus(`正在读取文件夹内容… 已发现 ${foundCount} 份资料`)
-      } else {
+    dropZoneBinding?.destroy?.()
+    dropZoneBinding = bindDropUploadZone({
+      controller: uploadController,
+      dropZoneEl: el('drop-intake-zone'),
+      pageDropEl: el('view-drop-intake'),
+      fileInputEl: el('drop-intake-file-input'),
+      folderInputEl: el('drop-intake-folder-input'),
+      pickFileBtnEl: el('btn-drop-intake-pick'),
+      pickFolderBtnEl: el('btn-drop-intake-pick-folder'),
+      autoQueue: true,
+      onScanStart: () => {
+        syncDropIntakeSubmitState()
         setDropIntakeScanStatus('正在读取文件夹内容…')
-      }
-    }
+      },
+      onScanProgress: ({ foundCount }) => {
+        if (foundCount > 0) {
+          setDropIntakeScanStatus(`正在读取文件夹内容… 已发现 ${foundCount} 份资料`)
+        } else {
+          setDropIntakeScanStatus('正在读取文件夹内容…')
+        }
+      },
+      onFilesExtracted: (extracted) => {
+        applyDropIntakeExtraction(extracted)
+      },
+      onDropError: () => {
+        setDropIntakeScanStatus('')
+        ctx.showToast('读取文件夹内容失败，请重试或点击「选择文件夹」', 'warn', 4500)
+      },
+      onScanEnd: () => {
+        syncDropIntakeSubmitState()
+      },
+    })
 
-    const handleDropIntakeDataTransfer = (dataTransfer) => {
-      const existingNames = dropIntakeFiles.map((f) => f.uploadName || f.name)
-      // Snapshot DataTransfer synchronously BEFORE awaiting folder traversal
-      const extractionPromise = extractFilesFromDataTransfer(dataTransfer, {
-        existingNames,
-        onProgress: onScanProgress,
-      })
-      dropIntakeScanning = true
-      syncDropIntakeSubmitState()
-      setDropIntakeScanStatus('正在读取文件夹内容…')
-      void extractionPromise
-        .then((extracted) => {
-          applyDropIntakeExtraction(extracted)
-        })
-        .catch(() => {
-          setDropIntakeScanStatus('')
-          ctx.showToast('读取文件夹内容失败，请重试或点击「选择文件夹」', 'warn', 4500)
-        })
-        .finally(() => {
-          dropIntakeScanning = false
-          syncDropIntakeSubmitState()
-        })
-    }
-
-    el('btn-drop-intake-pick')?.addEventListener('click', (e) => {
-      e.stopPropagation()
-      dropFileInput?.click()
-    })
-    el('btn-drop-intake-pick-folder')?.addEventListener('click', (e) => {
-      e.stopPropagation()
-      dropFolderInput?.click()
-    })
-    dropZoneEl?.addEventListener('click', (e) => {
-      if (e.target?.closest?.('button')) return
-      dropFileInput?.click()
-    })
-    dropZoneEl?.addEventListener('keydown', (e) => {
-      if (e.target?.closest?.('button')) return
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault()
-        dropFileInput?.click()
-      }
-    })
-    dropZoneEl?.addEventListener('dragenter', (e) => {
-      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
-      e.preventDefault()
-      dropZoneEl.classList.add('is-drag-over')
-    })
-    dropZoneEl?.addEventListener('dragover', (e) => {
-      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
-      e.preventDefault()
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
-      dropZoneEl.classList.add('is-drag-over')
-    })
-    dropZoneEl?.addEventListener('dragleave', (e) => {
-      if (!dropZoneEl.contains(e.relatedTarget)) {
-        dropZoneEl.classList.remove('is-drag-over')
-      }
-    })
-    dropZoneEl?.addEventListener('drop', (e) => {
-      dropZoneEl.classList.remove('is-drag-over')
-      e.preventDefault()
-      e.stopPropagation()
-      handleDropIntakeDataTransfer(e.dataTransfer)
-    })
-    // Prevent accidental browser navigation when dropping near the dropzone on /?intake=drop
-    dropSectionEl?.addEventListener('dragover', (e) => {
-      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
-      e.preventDefault()
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
-      dropZoneEl?.classList.add('is-drag-over')
-    })
-    dropSectionEl?.addEventListener('dragleave', (e) => {
-      if (!dropSectionEl.contains(e.relatedTarget)) {
-        dropZoneEl?.classList.remove('is-drag-over')
-      }
-    })
-    dropSectionEl?.addEventListener('drop', (e) => {
-      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
-      dropZoneEl?.classList.remove('is-drag-over')
-      e.preventDefault()
-      e.stopPropagation()
-      handleDropIntakeDataTransfer(e.dataTransfer)
-    })
-    dropFileInput?.addEventListener('change', (e) => {
-      const existingNames = dropIntakeFiles.map((f) => f.uploadName || f.name)
-      applyDropIntakeExtraction(
-        extractFilesFromInputFileList(e.target.files, { existingNames, onProgress: onScanProgress }),
-      )
-      e.target.value = ''
-    })
-    dropFolderInput?.addEventListener('change', (e) => {
-      const existingNames = dropIntakeFiles.map((f) => f.uploadName || f.name)
-      applyDropIntakeExtraction(
-        extractFilesFromInputFileList(e.target.files, { existingNames, onProgress: onScanProgress }),
-      )
-      e.target.value = ''
-    })
     el('drop-intake-resume-checkbox')?.addEventListener('change', (e) => {
       resumeModeEnabled = Boolean(e.target.checked)
       renderDropIntakeResumeStrip()

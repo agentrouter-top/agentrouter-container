@@ -4,10 +4,10 @@ import * as api from '../modules/api.js'
 import {
   DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_PROJECT_STORAGE_BYTES,
-  formatUploadCompletionSummary,
-  formatUploadFailureSummary,
-  formatUploadProgressText,
-} from '../modules/resumable-uploader.js'
+  createDropUploadController,
+  formatFileBatchLabel,
+  formatScanFeedback,
+} from '../kit/drop-upload-kit.js'
 import {
   getUsageSummary,
   isBillingEnabled,
@@ -22,7 +22,6 @@ import { renderStudioProgressDrawer } from '../modules/studio-status.js'
 import { getFileExtension } from '../modules/workspace-canvas.js'
 import {
   el,
-  formatUploadBatchLabel,
   persistStagedFilesToSession,
   rememberActiveProjectId,
   stageUploadedFilesForProject,
@@ -54,6 +53,31 @@ export function getMaxProjectStorageBytes() {
 }
 
 export function createProjectActions(ctx) {
+  const resolveDirectUploadMode = () =>
+    state.me?.directUploadEnabled || state.definition?.limits?.directUploadEnabled ? 'auto' : 'stream'
+
+  const projectUploadController = createDropUploadController({
+    uploadFile: (projectId, file, prefix, opts) => api.uploadProjectFile(projectId, file, prefix, opts),
+    instantCheck: (projectId, items) => api.instantCheckProjectFiles(projectId, items),
+    presignFile: (projectId, file, prefix, opts) => api.presignProjectFile(projectId, file, prefix, opts),
+    completePresignedFile: (projectId, payload, opts) =>
+      api.completePresignedProjectFile(projectId, payload, opts),
+    uploadMode: resolveDirectUploadMode,
+    notifyIntake: (projectId, payload) => api.notifyProjectIntake(projectId, payload),
+    intakeNotifyEntry: 'workspace',
+    generateBatchId: () => api.generateIdempotencyKey('intake'),
+    maxFileBytes: getMaxUploadFileBytes,
+    maxProjectStorageBytes: getMaxProjectStorageBytes,
+    fileStatusThrottleMs: 180,
+  })
+
+  const sharedUploadController = createDropUploadController({
+    uploadFile: (_projectId, file, prefix) => api.uploadSharedFile(file, { prefix }),
+    instantCheck: null,
+    intakeNotifyEnabled: false,
+    maxFileBytes: getMaxUploadFileBytes,
+  })
+
   function cancelInlineProjectRename() {
     ctx.inlineRenaming = false
     el('workroom-title')?.classList.remove('hidden')
@@ -201,12 +225,12 @@ export function createProjectActions(ctx) {
 
     const list = Array.from(pickedFiles || []).filter(Boolean)
     if (list.length === 0) {
-      if (dropMeta?.skippedJunkCount > 0) {
-        ctx.showSpaceUploadNotice('文件夹中仅包含系统临时文件，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
-      } else if (dropMeta?.folderCount > 0) {
-        ctx.showSpaceUploadNotice('拖入的文件夹为空，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
-      } else if (dropMeta?.warnings?.length > 0) {
-        ctx.showSpaceUploadNotice(dropMeta.warnings[0], { tone: 'warn', autoHideMs: 4200 })
+      const scanFb = formatScanFeedback(dropMeta, { emptyFolderLabel: '拖入的文件夹' })
+      if (scanFb.text) {
+        ctx.showSpaceUploadNotice(scanFb.text, {
+          tone: scanFb.tone === 'warn' ? 'warn' : 'info',
+          autoHideMs: dropMeta?.warnings?.length > 0 && !dropMeta?.skippedJunkCount && !dropMeta?.folderCount ? 4200 : 3800,
+        })
       } else {
         ctx.showSpaceUploadNotice('')
       }
@@ -227,7 +251,7 @@ export function createProjectActions(ctx) {
     let createdQuietly = false
     const batchIds = new Set()
     const maxFileBytes = getMaxUploadFileBytes()
-    const batchLabel = formatUploadBatchLabel(list.map((f) => f.uploadName || f.name))
+    const batchLabel = formatFileBatchLabel(list.map((f) => f.uploadName || f.name))
     ctx.showSpaceUploadNotice(
       list.length > 1 ? `正在上传 0 / ${list.length} 份资料 (0%)…` : `正在放入「项目空间」：${batchLabel}…`,
       { tone: 'uploading', autoHideMs: 0 },
@@ -254,60 +278,44 @@ export function createProjectActions(ctx) {
         ctx.connectWorkroomSse(targetProjectId)
       }
 
-      const activeUploads = new Map()
-      let drawerSyncTimer = null
-      let lastDrawerSyncAt = 0
-      const flushUploadingUi = () => {
-        if (drawerSyncTimer) {
-          clearTimeout(drawerSyncTimer)
-          drawerSyncTimer = null
-        }
-        lastDrawerSyncAt = Date.now()
-        const others = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
-          (u) => u && !batchIds.has(u.localId),
-        )
-        state.uploadingFiles = [...others, ...Array.from(activeUploads.values())]
-        if (ctx.isStudioDrawerOpen()) {
-          renderCurrentStudioDrawer()
-        }
-      }
-      const syncUploadingUi = () => {
-        const now = Date.now()
-        if (now - lastDrawerSyncAt >= 180) {
-          flushUploadingUi()
-        } else if (!drawerSyncTimer) {
-          drawerSyncTimer = setTimeout(flushUploadingUi, 180)
-        }
-      }
-
-      const result = await api.uploadProjectFiles(targetProjectId, list, {
+      const result = await projectUploadController.uploadFiles(list, {
+        projectId: targetProjectId,
         prefix: null,
         maxFileBytes,
-        onFileStatus: ({ localId, file, status, error, message }) => {
+        resumed: true,
+        notifyIntake: isManualReleaseProject(state.activeProject) && !state.me?.isExplicitOperator,
+        intakeEntry: 'workspace',
+        onFileStatus: ({ localId }) => {
           batchIds.add(localId)
-          activeUploads.set(localId, {
-            localId,
-            name: file.uploadName || file.name,
-            bytes: file.size,
-            status,
-            area: 'inputs',
-            errorMessage: message || error?.message || '',
-          })
-          syncUploadingUi()
         },
-        onProgress: (progress) => {
-          if (progress.total > 1 || progress.skippedExistingCount > 0 || progress.instantDedupedCount > 0) {
-            ctx.showSpaceUploadNotice(formatUploadProgressText(progress), {
+        onFileStatusesChange: (statuses) => {
+          const others = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
+            (u) => u && !batchIds.has(u.localId),
+          )
+          state.uploadingFiles = [
+            ...others,
+            ...statuses.map((item) => ({
+              localId: item.localId,
+              name: item.name,
+              bytes: item.bytes,
+              status: item.status,
+              area: item.area || 'inputs',
+              errorMessage: item.errorMessage,
+            })),
+          ]
+          if (ctx.isStudioDrawerOpen()) {
+            renderCurrentStudioDrawer()
+          }
+        },
+        onProgress: (progress, feedback) => {
+          if (progress.total > 1 || feedback.hasInstant) {
+            ctx.showSpaceUploadNotice(feedback.text, {
               tone: 'uploading',
               autoHideMs: 0,
             })
           }
         },
       })
-      if (drawerSyncTimer) {
-        clearTimeout(drawerSyncTimer)
-        drawerSyncTimer = null
-      }
 
       await ctx.refreshActiveProjectMeta({ syncEvents: createdQuietly })
 
@@ -318,15 +326,16 @@ export function createProjectActions(ctx) {
       renderCurrentStudioDrawer()
       ctx.updateSpaceTriggerBadges()
 
-      if (result.errors.length > 0 && result.uploaded.length === 0) {
-        const summary = formatUploadCompletionSummary(result, { maxFileBytes })
-        ctx.showSpaceUploadNotice(summary || '文件上传失败，请重试', { tone: 'warn', autoHideMs: 5200 })
-      } else if (result.errors.length > 0) {
+      if (result.feedback.allFailed) {
+        ctx.showSpaceUploadNotice(result.feedback.text || '文件上传失败，请重试', {
+          tone: 'warn',
+          autoHideMs: 5200,
+        })
+      } else if (result.feedback.hasErrors) {
         stageUploadedFilesForProject(targetProjectId, result.uploaded)
         ctx.renderComposerStagedBar()
         ctx.pulseSpaceTriggerBadges()
-        const summary = formatUploadCompletionSummary(result, { maxFileBytes })
-        ctx.showSpaceUploadNotice(summary, { tone: 'warn', autoHideMs: 5600 })
+        ctx.showSpaceUploadNotice(result.feedback.text, { tone: 'warn', autoHideMs: 5600 })
       } else if (result.uploaded.length > 0) {
         stageUploadedFilesForProject(targetProjectId, result.uploaded)
         ctx.renderComposerStagedBar()
@@ -334,11 +343,9 @@ export function createProjectActions(ctx) {
           ctx.renderTimeline()
         }
         ctx.pulseSpaceTriggerBadges()
-        const hasInstant =
-          Number(result.skippedExistingCount || 0) > 0 || Number(result.instantDedupedCount || 0) > 0
-        const uploadedLabel = formatUploadBatchLabel(result.uploaded.map((f) => f.filename))
-        const noticeText = hasInstant
-          ? formatUploadCompletionSummary(result, { maxFileBytes, resumed: true })
+        const uploadedLabel = formatFileBatchLabel(result.uploaded.map((f) => f.filename))
+        const noticeText = result.feedback.hasInstant
+          ? result.feedback.text
           : `已放入「项目空间」：${uploadedLabel}（已暂存，发消息或点「一并交给团队」后处理）`
         ctx.showSpaceUploadNotice(noticeText, { tone: 'ok', autoHideMs: 4200 })
         if (state.definition?.canvasPluginId === 'sheet') {
@@ -488,10 +495,9 @@ export function createProjectActions(ctx) {
 
     const list = Array.from(pickedFiles || []).filter(Boolean)
     if (list.length === 0) {
-      if (dropMeta?.skippedJunkCount > 0) {
-        ctx.showSpaceUploadNotice('文件夹中仅包含系统临时文件，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
-      } else if (dropMeta?.folderCount > 0) {
-        ctx.showSpaceUploadNotice('拖入的文件夹为空，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
+      const scanFb = formatScanFeedback(dropMeta, { emptyFolderLabel: '拖入的文件夹' })
+      if (scanFb.text && scanFb.tone === 'warn') {
+        ctx.showSpaceUploadNotice(scanFb.text, { tone: 'warn', autoHideMs: 3800 })
       } else {
         ctx.showSpaceUploadNotice('')
       }
@@ -499,7 +505,7 @@ export function createProjectActions(ctx) {
     }
 
     const maxFileBytes = getMaxUploadFileBytes()
-    const batchLabel = formatUploadBatchLabel(list.map((f) => f.uploadName || f.name))
+    const batchLabel = formatFileBatchLabel(list.map((f) => f.uploadName || f.name))
     ctx.showSpaceUploadNotice(
       list.length > 1
         ? `正在上传 0 / ${list.length} 份资料 (0%) 到「共享空间」…`
@@ -508,24 +514,22 @@ export function createProjectActions(ctx) {
     )
     try {
       await ctx.ensureGuestAuthenticated()
-      const result = await api.uploadSharedFiles(list, {
+      const result = await sharedUploadController.uploadFiles(list, {
         maxFileBytes,
-        onProgress: (progress) => {
+        targetLabel: '共享空间',
+        batchLabel,
+        onProgress: (progress, feedback) => {
           if (progress.total > 1) {
-            ctx.showSpaceUploadNotice(
-              formatUploadProgressText(progress, { targetSuffix: ' 到「共享空间」' }),
-              {
-                tone: 'uploading',
-                autoHideMs: 0,
-              },
-            )
+            ctx.showSpaceUploadNotice(feedback.text, {
+              tone: 'uploading',
+              autoHideMs: 0,
+            })
           }
         },
       })
       await refreshSharedSpaces()
-      if (result.errors.length > 0) {
-        const summary = result.summary || formatUploadFailureSummary(result.uploaded, result.errors, maxFileBytes)
-        ctx.showSpaceUploadNotice(summary, { tone: 'warn', autoHideMs: 5200 })
+      if (result.feedback.hasErrors) {
+        ctx.showSpaceUploadNotice(result.feedback.summary, { tone: 'warn', autoHideMs: 5200 })
       } else {
         ctx.showSpaceUploadNotice(`已放入「共享空间」：${batchLabel}`, { tone: 'ok', autoHideMs: 3400 })
       }

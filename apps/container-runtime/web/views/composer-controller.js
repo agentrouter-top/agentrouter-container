@@ -1,6 +1,7 @@
 // Composer send & retry controller: text messages, staged-context dispatch, hold-to-talk voice & persistent retry.
 
 import * as api from '../modules/api.js'
+import { createDropUploadController } from '../kit/drop-upload-kit.js'
 import {
   computeFrontdeskWaiting,
   getActiveStagedAnnotations,
@@ -13,6 +14,7 @@ import {
 import { deriveTeamState } from '../modules/team-ops.js'
 import { createVoiceRecorder } from '../modules/voice-recorder.js'
 import { buildQuotedMessageBody } from './composer-ui.js'
+import { getMaxProjectStorageBytes, getMaxUploadFileBytes } from './project-actions.js'
 import {
   clearStagedFilesForProject,
   el,
@@ -22,7 +24,50 @@ import {
   stageUploadedFilesForProject,
 } from './shell-ui.js'
 
+function resolveDirectUploadMode() {
+  return state.me?.directUploadEnabled || state.definition?.limits?.directUploadEnabled
+    ? 'auto'
+    : 'stream'
+}
+
 export function createComposerController(ctx) {
+  const attachmentUploadController = createDropUploadController({
+    uploadFile: (projectId, file, prefix, opts) => api.uploadProjectFile(projectId, file, prefix, opts),
+    instantCheck: (projectId, items) => api.instantCheckProjectFiles(projectId, items),
+    presignFile: (projectId, file, prefix, opts) => api.presignProjectFile(projectId, file, prefix, opts),
+    completePresignedFile: (projectId, payload, opts) =>
+      api.completePresignedProjectFile(projectId, payload, opts),
+    uploadMode: resolveDirectUploadMode,
+    intakeNotifyEnabled: false,
+    maxFileBytes: getMaxUploadFileBytes,
+    maxProjectStorageBytes: getMaxProjectStorageBytes,
+  })
+
+  async function uploadComposerFileAttachments(projectId, files) {
+    const list = Array.isArray(files) ? files.filter(Boolean) : []
+    if (list.length === 0) {
+      return { uploadedAttachments: [], remainingFiles: [], firstError: null }
+    }
+    const result = await attachmentUploadController.uploadFiles(list, {
+      projectId,
+      prefix: null,
+      maxFileBytes: getMaxUploadFileBytes(),
+      notifyIntake: false,
+    })
+    const uploadedAttachments = result.uploaded.map((file) => ({
+      fileId: file.id,
+      filename: file.filename,
+      mimeType: file.mimeType,
+      bytes: file.bytes,
+      kind: 'file',
+    }))
+    const remainingFiles = result.errors.map((item) => item.file).filter(Boolean)
+    const firstError =
+      result.errors.length > 0
+        ? result.errors[0].error || new Error(result.errors[0].message || '上传失败')
+        : null
+    return { uploadedAttachments, remainingFiles, firstError }
+  }
   async function retryFailedMessage(localId) {
     const entry = (state.failedMessages || []).find((m) => m.localId === localId)
     if (!entry || entry.retrying || ctx.sendingMessage) return
@@ -64,27 +109,13 @@ export function createComposerController(ctx) {
           })
           entry.attachments = attachments
         } else if (Array.isArray(entry.pendingFiles) && entry.pendingFiles.length > 0) {
-          const remaining = []
-          for (let i = 0; i < entry.pendingFiles.length; i += 1) {
-            const f = entry.pendingFiles[i]
-            try {
-              const up = await api.uploadProjectFile(targetProjectId, f, null)
-              attachments.push({
-                fileId: up.file.id,
-                filename: up.file.filename,
-                mimeType: up.file.mimeType,
-                bytes: up.file.bytes,
-                kind: 'file',
-              })
-            } catch (uploadErr) {
-              remaining.push(...entry.pendingFiles.slice(i))
-              entry.attachments = attachments
-              entry.pendingFiles = remaining
-              throw uploadErr
-            }
-          }
+          const uploadOutcome = await uploadComposerFileAttachments(targetProjectId, entry.pendingFiles)
+          attachments.push(...uploadOutcome.uploadedAttachments)
           entry.attachments = attachments
-          entry.pendingFiles = []
+          entry.pendingFiles = uploadOutcome.remainingFiles
+          if (uploadOutcome.firstError) {
+            throw uploadOutcome.firstError
+          }
         }
 
         res = await api.postProjectMessage(targetProjectId, {
@@ -218,17 +249,13 @@ export function createComposerController(ctx) {
         targetProjectId = project.id
         isNewlyCreated = createdOrExisting.isNewlyCreated
 
-        for (let i = 0; i < pending.length; i += 1) {
-          const f = pending[i]
-          const up = await api.uploadProjectFile(project.id, f, null)
-          uploadedAttachments.push({
-            fileId: up.file.id,
-            filename: up.file.filename,
-            mimeType: up.file.mimeType,
-            bytes: up.file.bytes,
-            kind: 'file',
-          })
-          remainingPending = pending.slice(i + 1)
+        if (pending.length > 0) {
+          const uploadOutcome = await uploadComposerFileAttachments(project.id, pending)
+          uploadedAttachments.push(...uploadOutcome.uploadedAttachments)
+          remainingPending = uploadOutcome.remainingFiles
+          if (uploadOutcome.firstError) {
+            throw uploadOutcome.firstError
+          }
         }
 
         if (el('chat-input')) {

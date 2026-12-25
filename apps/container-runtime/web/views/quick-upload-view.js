@@ -1,17 +1,38 @@
 // Returning-Customer Quick Upload View (`workflowMode: 'direct'`).
+// Consolidated onto ../kit/drop-upload-kit.js for unified 4-concurrent streaming,
+// instant resume/dedup, presign direct-upload hook, throttled progress, and intake notification.
 
 import * as api from '../modules/api.js'
 import { describeSelectedFiles, renderQuickUploadView } from '../modules/account-drawer.js'
-import {
-  formatUploadCompletionSummary,
-  formatUploadFailureSummary,
-  formatUploadProgressText,
-} from '../modules/resumable-uploader.js'
-import { state } from '../modules/state.js'
-import { getMaxUploadFileBytes } from './project-actions.js'
+import { createDropUploadController } from '../kit/drop-upload-kit.js'
+import { isManualReleaseProject, state } from '../modules/state.js'
+import { getMaxProjectStorageBytes, getMaxUploadFileBytes } from './project-actions.js'
 import { el } from './shell-ui.js'
 
+function resolveDirectUploadMode() {
+  return state.me?.directUploadEnabled || state.definition?.limits?.directUploadEnabled
+    ? 'auto'
+    : 'stream'
+}
+
 export function createQuickUploadView(ctx) {
+  const uploadController = createDropUploadController({
+    uploadFile: (projectId, file, prefix, opts) => api.uploadProjectFile(projectId, file, prefix, opts),
+    instantCheck: (projectId, items) => api.instantCheckProjectFiles(projectId, items),
+    presignFile: (projectId, file, prefix, opts) => api.presignProjectFile(projectId, file, prefix, opts),
+    completePresignedFile: (projectId, payload, opts) =>
+      api.completePresignedProjectFile(projectId, payload, opts),
+    uploadMode: resolveDirectUploadMode,
+    notifyIntake: (projectId, payload) => api.notifyProjectIntake(projectId, payload),
+    intakeNotifyEntry: 'drop',
+    generateBatchId: () => api.generateIdempotencyKey('intake'),
+    maxFileBytes: getMaxUploadFileBytes,
+    maxProjectStorageBytes: getMaxProjectStorageBytes,
+    onWarnings: (warnings) => {
+      ctx.showToast(warnings.join('；'), 'warn', 5500)
+    },
+  })
+
   function openQuickUploadViewImpl() {
     state.preQuickUploadView =
       state.viewMode === 'workroom' && state.activeProjectId && state.activeProject
@@ -32,15 +53,25 @@ export function createQuickUploadView(ctx) {
   async function handleQuickUploadSubmit(evt) {
     evt.preventDefault()
     const filesInput = el('quick-files-input')
-    const pickedFiles = Array.from(filesInput?.files || [])
+    const rawPicked = Array.from(filesInput?.files || [])
     const errEl = el('quick-upload-error')
     const statusEl = el('quick-upload-status')
     const submitBtn = el('btn-quick-submit')
 
     errEl?.classList.add('hidden')
-    if (pickedFiles.length === 0) {
+    if (rawPicked.length === 0) {
       if (errEl) {
         errEl.textContent = '请至少选择一份要交付的材料文件。'
+        errEl.classList.remove('hidden')
+      }
+      return
+    }
+
+    const extracted = uploadController.extractFromFileList(rawPicked, { autoQueue: false })
+    const pickedFiles = extracted.files
+    if (pickedFiles.length === 0) {
+      if (errEl) {
+        errEl.textContent = extracted.feedback?.text || '请至少选择一份要交付的材料文件。'
         errEl.classList.remove('hidden')
       }
       return
@@ -53,7 +84,7 @@ export function createQuickUploadView(ctx) {
       await ctx.ensureGuestAuthenticated()
 
       const rawTitle = el('quick-title-input')?.value.trim() || ''
-      const baseFilename = pickedFiles[0].name.replace(/\.[^.]+$/, '')
+      const baseFilename = (pickedFiles[0].uploadName || pickedFiles[0].name || '').replace(/\.[^.]+$/, '')
       const title = rawTitle || `${baseFilename || '快捷交付项目'}`
       const notes = el('quick-notes-input')?.value.trim() || ''
 
@@ -87,24 +118,26 @@ export function createQuickUploadView(ctx) {
       })
       const project = created.project
 
-      const maxFileBytes = getMaxUploadFileBytes()
-      const uploadRes = await api.uploadProjectFiles(project.id, pickedFiles, {
+      const uploadRes = await uploadController.uploadFiles(pickedFiles, {
+        projectId: project.id,
         prefix: null,
-        maxFileBytes,
-        onProgress: (progress) => {
-          if (statusEl) statusEl.textContent = formatUploadProgressText(progress)
+        maxFileBytes: getMaxUploadFileBytes(),
+        allSuccessDefault: '材料已上传，工作室已为您启动交付',
+        notifyIntake: isManualReleaseProject(project) && !state.me?.isExplicitOperator,
+        intakeEntry: 'drop',
+        onProgress: (_progress, feedback) => {
+          if (statusEl) statusEl.textContent = feedback.text
         },
       })
 
-      if (uploadRes.errors.length > 0 && uploadRes.uploaded.length === 0) {
+      if (uploadRes.feedback.allFailed) {
         try {
           await api.purgeProject(project.id)
         } catch {
           // best-effort cleanup of empty project
         }
         if (errEl) {
-          errEl.textContent =
-            uploadRes.summary || formatUploadFailureSummary(uploadRes.uploaded, uploadRes.errors, maxFileBytes)
+          errEl.textContent = uploadRes.feedback.summary
           errEl.classList.remove('hidden')
         }
         return
@@ -125,15 +158,10 @@ export function createQuickUploadView(ctx) {
 
       await ctx.refreshSessionData()
       await ctx.openProject(project.id)
-      if (uploadRes.errors.length > 0) {
-        ctx.showToast(formatUploadCompletionSummary(uploadRes, { maxFileBytes }), 'warn', 6000)
+      if (uploadRes.feedback.hasErrors) {
+        ctx.showToast(uploadRes.feedback.text, 'warn', 6000)
       } else {
-        ctx.showToast(
-          formatUploadCompletionSummary(uploadRes, {
-            maxFileBytes,
-            allSuccessDefault: '材料已上传，工作室已为您启动交付',
-          }),
-        )
+        ctx.showToast(uploadRes.feedback.text)
       }
     } catch (err) {
       if (errEl) {
