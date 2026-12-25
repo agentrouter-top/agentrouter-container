@@ -639,10 +639,43 @@ export const ProjectSchema = z.object({
   sessionEpoch: z.number().int().nonnegative().optional(),
   activeHoldId: z.string().min(1).nullable().default(null),
   lastEventSeq: z.number().int().nonnegative().default(0),
+  archivedAt: z.string().datetime().nullable().optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 })
 export type Project = z.infer<typeof ProjectSchema>
+
+export const ProjectQuotaSummarySchema = z.object({
+  activeCount: z.number().int().nonnegative(),
+  archivedCount: z.number().int().nonnegative(),
+  maxActiveProjects: z.number().int().nonnegative(),
+  exempt: z.boolean(),
+})
+export type ProjectQuotaSummary = z.infer<typeof ProjectQuotaSummarySchema>
+
+export const MasterDocSourceMapEntrySchema = z.object({
+  moduleId: z.string().min(1),
+  path: z.string().min(1),
+  title: z.string(),
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  factsUsed: z.array(z.string()),
+})
+export type MasterDocSourceMapEntry = z.infer<typeof MasterDocSourceMapEntrySchema>
+
+export const MasterDocResponseSchema = z.object({
+  available: z.boolean(),
+  manifestPath: z.string().nullable(),
+  docId: z.string().nullable().optional(),
+  title: z.string().nullable(),
+  version: z.string().nullable().optional(),
+  markdown: z.string(),
+  sourceMap: z.array(MasterDocSourceMapEntrySchema),
+  facts: z.record(z.string(), z.string()).optional(),
+  factsCount: z.number().int().nonnegative().optional(),
+  unresolvedRefs: z.array(z.string()).optional(),
+})
+export type MasterDocResponse = z.infer<typeof MasterDocResponseSchema>
 
 export const StarterTemplateSeedSchema = z.object({
   templateId: z.string().trim().min(1).max(80),

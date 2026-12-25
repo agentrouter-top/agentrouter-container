@@ -22,6 +22,7 @@ import type {
   ProjectAnnotation,
   ProjectEvent,
   ProjectUsageSummary,
+  SandboxArea,
   SandboxFile,
   StarterTemplateSeed,
   StudioStatusSummary,
@@ -111,6 +112,7 @@ export interface ProjectBillingOverlay {
   memberMonthlyTokenLimit?: number | null
   memberMonthlyTokensUsed?: number
   availableBalanceCredits?: number
+  autoReleaseSubjects?: ReadonlySet<string>
 }
 
 export interface ResolvedProjectBillingContext {
@@ -154,6 +156,9 @@ export interface StoreDomainContext {
   readonly approvalCallbackConfig: ApprovalCallbackConfig
   readonly delegationLevelOverride: DelegationLevel | null
   readonly deliveryReleaseMode: DeliveryReleaseMode
+  readonly autoReleaseSubjects: ReadonlySet<string>
+  readonly maxActiveProjectsPerAccount: number
+  readonly operatorSubjects: readonly string[]
   readonly executorAffinityGraceMs: number
   readonly executorOnlineTtlMs: number
   readonly eventsBus: EventEmitter
@@ -328,6 +333,20 @@ export interface StoreDomainContext {
     fileId: string,
     expectedSubject?: string | ProjectAccessContext,
   ): Promise<{ meta: SandboxFile; bytes: Uint8Array }>
+  uploadFile(input: {
+    projectId: string
+    expectedSubject?: string | ProjectAccessContext
+    area: SandboxArea
+    relativePath: string
+    filename: string
+    mimeType: string
+    version?: string
+    uploadedBy: 'customer' | 'agent'
+    data: Uint8Array
+    expectedSha256?: string
+    allowLockedConsultUpload?: boolean
+    maxProjectStorageBytes?: number
+  }): Promise<SandboxFile>
 
   appendEventTx(
     client: PoolClient,

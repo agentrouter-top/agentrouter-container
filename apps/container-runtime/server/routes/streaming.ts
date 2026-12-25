@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { resolveProjectEffectiveReleaseMode } from '../config.ts'
 import {
   buildExportDocxFilename,
   extractMarkdownTitle,
@@ -33,6 +34,7 @@ export function openSseStream(
   res: ServerResponse,
   access?: ProjectAccessContext,
   initialDeliveryReleaseMode: 'auto' | 'manual_release' = 'auto',
+  projectOwnerSubject?: string,
 ): void {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -142,7 +144,12 @@ export function openSseStream(
   }
 
   const onReleaseMode = (mode: unknown) => {
-    manualReleaseActive = mode === 'manual_release'
+    manualReleaseActive =
+      resolveProjectEffectiveReleaseMode(
+        typeof mode === 'string' ? mode : 'auto',
+        projectOwnerSubject,
+        ctx.config.autoReleaseSubjects,
+      ) === 'manual_release'
   }
   const onNudge = () => {
     void drain()

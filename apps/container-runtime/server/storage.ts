@@ -214,6 +214,8 @@ export class SandboxStorage {
     sourceStorageRelPath: string
     expectedSourceSha256: string
     expectedBytes: number
+    sourceSubject?: string
+    sourceProjectId?: string
     subject: string
     projectId: string
     area: SandboxArea
@@ -223,7 +225,9 @@ export class SandboxStorage {
     if (!input.sourceStorageRelPath || !input.sourceStorageRelPath.trim()) {
       return null
     }
-    const projectPrefix = `${this.buildProjectPrefix(input.subject, input.projectId)}/`
+    const sourceSubject = input.sourceSubject ?? input.subject
+    const sourceProjectId = input.sourceProjectId ?? input.projectId
+    const sourceProjectPrefix = `${this.buildProjectPrefix(sourceSubject, sourceProjectId)}/`
     let normalizedSourceKey: string
     try {
       normalizedSourceKey = sanitizeRelativeSegments(input.sourceStorageRelPath).join('/')
@@ -231,8 +235,8 @@ export class SandboxStorage {
       return null
     }
 
-    // Strict project containment defense-in-depth: source blob MUST live inside THIS project's root
-    if (!normalizedSourceKey.startsWith(projectPrefix)) {
+    // Strict project containment defense-in-depth: source blob MUST live inside source project's root
+    if (!normalizedSourceKey.startsWith(sourceProjectPrefix)) {
       return null
     }
 

@@ -54,6 +54,7 @@ import type {
 import { ApprovalCallbacksDomain } from './domains/signals/approval-callbacks-repo.ts'
 import { SignalsIntakeDomain } from './domains/signals/signals-intake-repo.ts'
 import { CloudTextDomain } from './domains/spaces/cloud-text-repo.ts'
+import { MasterDocCompilerDomain } from './domains/spaces/master-doc-compiler.ts'
 import { SandboxFilesDomain } from './domains/spaces/sandbox-files-repo.ts'
 import { SharedSpacesDomain } from './domains/spaces/shared-spaces-repo.ts'
 import { VaultDomain } from './domains/vault/vault-repo.ts'
@@ -71,6 +72,9 @@ export class ContainerStore {
   readonly approvalCallbackConfig: ApprovalCallbackConfig
   readonly delegationLevelOverride: DelegationLevel | null
   readonly deliveryReleaseMode: DeliveryReleaseMode
+  readonly autoReleaseSubjects: ReadonlySet<string>
+  readonly maxActiveProjectsPerAccount: number
+  readonly operatorSubjects: readonly string[]
   readonly executorAffinityGraceMs: number
   readonly executorOnlineTtlMs: number
   readonly eventsBus = new EventEmitter()
@@ -95,6 +99,7 @@ export class ContainerStore {
   private readonly annotationsDomain: AnnotationsDomain
   private readonly sandboxFilesDomain: SandboxFilesDomain
   private readonly cloudTextDomain: CloudTextDomain
+  private readonly masterDocDomain: MasterDocCompilerDomain
   private readonly sharedSpacesDomain: SharedSpacesDomain
   private readonly signalsIntakeDomain: SignalsIntakeDomain
   private readonly approvalCallbacksDomain: ApprovalCallbacksDomain
@@ -110,6 +115,9 @@ export class ContainerStore {
     approvalCallback?: ApprovalCallbackConfig
     delegationLevelOverride?: DelegationLevel | null
     deliveryReleaseMode?: DeliveryReleaseMode
+    autoReleaseSubjects?: ReadonlySet<string> | readonly string[]
+    maxActiveProjectsPerAccount?: number
+    operatorSubjects?: readonly string[]
     executorAffinityGraceMs?: number
     executorOnlineTtlMs?: number
     onBusinessMutation?: () => void
@@ -136,6 +144,15 @@ export class ContainerStore {
     }
     this.delegationLevelOverride = options.delegationLevelOverride ?? null
     this.deliveryReleaseMode = options.deliveryReleaseMode ?? 'auto'
+    this.autoReleaseSubjects =
+      options.autoReleaseSubjects instanceof Set
+        ? new Set(options.autoReleaseSubjects)
+        : new Set(options.autoReleaseSubjects ?? [])
+    this.maxActiveProjectsPerAccount = Math.max(
+      0,
+      Math.floor(options.maxActiveProjectsPerAccount ?? 0),
+    )
+    this.operatorSubjects = [...(options.operatorSubjects ?? [])]
     this.executorAffinityGraceMs = options.executorAffinityGraceMs ?? 4_000
     this.executorOnlineTtlMs = options.executorOnlineTtlMs ?? 90_000
     this.eventsBus.setMaxListeners(200)
@@ -153,6 +170,9 @@ export class ContainerStore {
       approvalCallbackConfig: this.approvalCallbackConfig,
       delegationLevelOverride: this.delegationLevelOverride,
       deliveryReleaseMode: this.deliveryReleaseMode,
+      autoReleaseSubjects: this.autoReleaseSubjects,
+      maxActiveProjectsPerAccount: this.maxActiveProjectsPerAccount,
+      operatorSubjects: this.operatorSubjects,
       executorAffinityGraceMs: this.executorAffinityGraceMs,
       executorOnlineTtlMs: this.executorOnlineTtlMs,
       eventsBus: this.eventsBus,
@@ -230,6 +250,7 @@ export class ContainerStore {
         this.sandboxFilesDomain.listProjectFiles(projectId, expectedSubject),
       getFileForDownload: (projectId, fileId, expectedSubject) =>
         this.sandboxFilesDomain.getFileForDownload(projectId, fileId, expectedSubject),
+      uploadFile: (input) => this.sandboxFilesDomain.uploadFile(input),
 
       appendEventTx: (client, projectId, actor, payload, idempotencyKey) =>
         this.eventsDomain.appendEventTx(client, projectId, actor, payload, idempotencyKey),
@@ -265,6 +286,7 @@ export class ContainerStore {
     this.annotationsDomain = new AnnotationsDomain(ctx)
     this.sandboxFilesDomain = new SandboxFilesDomain(ctx)
     this.cloudTextDomain = new CloudTextDomain(ctx)
+    this.masterDocDomain = new MasterDocCompilerDomain(ctx)
     this.sharedSpacesDomain = new SharedSpacesDomain(ctx)
     this.signalsIntakeDomain = new SignalsIntakeDomain(ctx)
     this.approvalCallbacksDomain = new ApprovalCallbacksDomain(ctx)
@@ -433,6 +455,7 @@ export class ContainerStore {
   ): Project {
     return mapProject(row, this.getUsageQuotaPolicy(), {
       billingMode: this.getBillingMode(),
+      autoReleaseSubjects: this.autoReleaseSubjects,
       ...(overlay ?? {}),
       ...(availableBalanceCredits !== undefined ? { availableBalanceCredits } : {}),
     })
@@ -449,6 +472,7 @@ export class ContainerStore {
       policy: this.getUsageQuotaPolicy(),
       billingMode: this.getBillingMode(),
       balanceOverrides,
+      autoReleaseSubjects: this.autoReleaseSubjects,
     })
   }
 
@@ -556,6 +580,12 @@ export class ContainerStore {
     this.projectsDomain.listProjectsBySubject(...args)
   listProjectsForAccess: ProjectsDomain['listProjectsForAccess'] = (...args) =>
     this.projectsDomain.listProjectsForAccess(...args)
+  getProjectQuotaForAccess: ProjectsDomain['getProjectQuotaForAccess'] = (...args) =>
+    this.projectsDomain.getProjectQuotaForAccess(...args)
+  archiveProject: ProjectsDomain['archiveProject'] = (...args) =>
+    this.projectsDomain.archiveProject(...args)
+  unarchiveProject: ProjectsDomain['unarchiveProject'] = (...args) =>
+    this.projectsDomain.unarchiveProject(...args)
   listProjectsForOperator: OperatorReleaseDomain['listProjectsForOperator'] = (...args) =>
     this.operatorReleaseDomain.listProjectsForOperator(...args)
   listProjectsForBridge: ProjectsDomain['listProjectsForBridge'] = (...args) =>
@@ -570,6 +600,8 @@ export class ContainerStore {
     this.operatorReleaseDomain.updateProjectReleaseMode(...args)
   publishOperatorRelease: OperatorReleaseDomain['publishOperatorRelease'] = (...args) =>
     this.operatorReleaseDomain.publishOperatorRelease(...args)
+  cloneProjectInputsForOperator: OperatorReleaseDomain['cloneProjectInputs'] = (...args) =>
+    this.operatorReleaseDomain.cloneProjectInputs(...args)
   claimProject: ProjectsDomain['claimProject'] = (...args) =>
     this.projectsDomain.claimProject(...args)
   heartbeatProject: ProjectsDomain['heartbeatProject'] = (...args) =>
@@ -639,6 +671,11 @@ export class ContainerStore {
     this.cloudTextDomain.writeCloudSpaceTextFile(...args)
   patchCloudSpaceTextFile: CloudTextDomain['patchCloudSpaceTextFile'] = (...args) =>
     this.cloudTextDomain.patchCloudSpaceTextFile(...args)
+
+  resolveProjectMasterDoc: MasterDocCompilerDomain['resolveProjectMasterDoc'] = (...args) =>
+    this.masterDocDomain.resolveProjectMasterDoc(...args)
+  compileProjectMasterDoc: MasterDocCompilerDomain['compileProjectMasterDoc'] = (...args) =>
+    this.masterDocDomain.compileProjectMasterDoc(...args)
 
   listSharedSpaces: SharedSpacesDomain['listSharedSpaces'] = (...args) =>
     this.sharedSpacesDomain.listSharedSpaces(...args)

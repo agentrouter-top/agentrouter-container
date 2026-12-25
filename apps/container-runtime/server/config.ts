@@ -186,11 +186,47 @@ export interface RuntimeConfig {
   signalIntake: SignalIntakeConfig
   approvalCallback: ApprovalCallbackConfig
   operatorSubjects: string[]
+  autoReleaseSubjects: Set<string>
+  maxActiveProjectsPerAccount: number
   delegationLevelOverride: DelegationLevel | null
   deliveryReleaseMode: DeliveryReleaseMode
   aiAccessGate: AiAccessGateConfig
   executorAffinityGraceMs: number
   executorOnlineTtlMs: number
+}
+
+export function resolveEffectiveReleaseMode(
+  config: {
+    deliveryReleaseMode: DeliveryReleaseMode
+    autoReleaseSubjects: ReadonlySet<string>
+  },
+  projectOwnerSubject: string | null | undefined,
+): DeliveryReleaseMode {
+  if (config.deliveryReleaseMode !== 'manual_release') {
+    return 'auto'
+  }
+  const owner = typeof projectOwnerSubject === 'string' ? projectOwnerSubject.trim() : ''
+  if (owner && config.autoReleaseSubjects.has(owner)) {
+    return 'auto'
+  }
+  return 'manual_release'
+}
+
+export function resolveProjectEffectiveReleaseMode(
+  projectDeliveryReleaseMode: DeliveryReleaseMode | string | null | undefined,
+  projectOwnerSubject: string | null | undefined,
+  autoReleaseSubjects?: ReadonlySet<string> | null,
+): DeliveryReleaseMode {
+  const storedMode: DeliveryReleaseMode =
+    projectDeliveryReleaseMode === 'manual_release' ? 'manual_release' : 'auto'
+  if (storedMode !== 'manual_release') {
+    return 'auto'
+  }
+  const owner = typeof projectOwnerSubject === 'string' ? projectOwnerSubject.trim() : ''
+  if (owner && autoReleaseSubjects?.has(owner)) {
+    return 'auto'
+  }
+  return 'manual_release'
 }
 
 function getBuiltInRecipeMap(): Map<string, ContainerDefinition> {
@@ -928,6 +964,21 @@ export function loadRuntimeConfig(
     .map((s) => s.trim())
     .filter(Boolean)
 
+  const autoReleaseSubjects = new Set(
+    (env.AUTO_RELEASE_SUBJECTS ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  )
+
+  const maxActiveProjectsRaw = parseOptionalEnvInt(env, 'MAX_ACTIVE_PROJECTS_PER_ACCOUNT')
+  if (maxActiveProjectsRaw !== undefined && maxActiveProjectsRaw < 0) {
+    throw new Error(
+      `Invalid MAX_ACTIVE_PROJECTS_PER_ACCOUNT="${maxActiveProjectsRaw}" (must be >= 0)`,
+    )
+  }
+  const maxActiveProjectsPerAccount = maxActiveProjectsRaw ?? 0
+
   const rawDelegationOverride = env.DELEGATION_LEVEL_OVERRIDE?.trim()
   const delegationLevelOverride = rawDelegationOverride
     ? DelegationLevelSchema.parse(rawDelegationOverride)
@@ -1067,6 +1118,8 @@ export function loadRuntimeConfig(
     signalIntake,
     approvalCallback,
     operatorSubjects,
+    autoReleaseSubjects,
+    maxActiveProjectsPerAccount,
     delegationLevelOverride,
     deliveryReleaseMode,
     aiAccessGate,

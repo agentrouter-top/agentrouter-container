@@ -174,6 +174,7 @@ export class EventsDomain {
       attachments?: EventAttachment[]
       stagedAnnotationIds?: string[]
       stagedFileIds?: string[]
+      meta?: Record<string, unknown>
       idempotencyKey?: string
     },
   ): Promise<{ event: ProjectEvent; deduplicated: boolean }> {
@@ -273,6 +274,14 @@ export class EventsDomain {
         }
 
         const metaObj: Record<string, unknown> = {}
+        if (input.meta) {
+          for (const key of ['previewProjectId', 'moduleId', 'modulePath', 'sectionTitle'] as const) {
+            const v = input.meta[key]
+            if (typeof v === 'string' && v.trim()) {
+              metaObj[key] = v.trim()
+            }
+          }
+        }
         if (stagedAnnotationIds.length > 0) {
           const annCheck = await client.query(
             hideWorking

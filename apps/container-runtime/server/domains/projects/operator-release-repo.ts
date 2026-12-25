@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
 import {
   PublishReleaseInputSchema,
   SafeRelativePathSchema,
@@ -8,11 +9,17 @@ import {
   type ProjectEvent,
   type SandboxFile,
 } from '@agentrouter-top/container-protocol'
+import { resolveEffectiveReleaseMode } from '../../config.ts'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { enqueueTelemetryEvent } from '../../telemetry.ts'
 import { mapSandboxFile } from '../shared/mappers.ts'
 import type { OperatorProjectSummary, StoreDomainContext } from '../shared/types.ts'
+
+const CloneInputsBodySchema = z.object({
+  targetSubject: z.string().trim().min(1).max(128),
+  title: z.string().trim().min(1).max(200).optional(),
+})
 
 export class OperatorReleaseDomain {
   private readonly ctx: StoreDomainContext
@@ -390,6 +397,171 @@ export class OperatorReleaseDomain {
         deliveredFiles: txResult.deliveredFiles,
         event: txResult.event,
         textEvent: txResult.textEvent,
+      }
+    } catch (err) {
+      for (const copy of stagedCopies) {
+        await this.ctx.storage.deleteStoredFile(copy.stored.storageRelPath).catch(() => {})
+      }
+      throw err
+    }
+  }
+
+  async cloneProjectInputs(
+    sourceProjectId: string,
+    rawBody: unknown,
+  ): Promise<{
+    project: Project
+    copiedFiles: number
+    copiedBytes: number
+    files: SandboxFile[]
+  }> {
+    const body = CloneInputsBodySchema.parse(rawBody)
+    const srcProjRes = await this.ctx.pool.query(`SELECT * FROM projects WHERE id = $1`, [
+      sourceProjectId,
+    ])
+    if (!srcProjRes.rows[0]) {
+      throw new HttpError(404, 'project_not_found', `Project not found: ${sourceProjectId}`)
+    }
+    if (srcProjRes.rows[0].purged_at) {
+      throw new HttpError(409, 'project_purged', `Project ${sourceProjectId} has been purged`)
+    }
+    const sourceProject = this.ctx.mapProjectRow(srcProjRes.rows[0])
+
+    // Strictly copy ONLY `area = 'inputs' AND purged_at IS NULL` — zero working/, zero deliverables/, zero events!
+    const inputFilesRes = await this.ctx.pool.query(
+      `SELECT * FROM sandbox_files
+       WHERE project_id = $1 AND area = 'inputs' AND purged_at IS NULL
+       ORDER BY created_at ASC`,
+      [sourceProject.id],
+    )
+
+    const newProjectId = `prj_${randomUUID().slice(0, 12)}`
+    const targetSubject = body.targetSubject
+    const newTitle = body.title?.trim() || `${sourceProject.title} (输入克隆)`
+
+    const stagedCopies: Array<{
+      newFileId: string
+      relativePath: string
+      filename: string
+      mimeType: string
+      version: string | null
+      stored: { storageRelPath: string; bytes: number; sha256: string }
+    }> = []
+
+    try {
+      for (const row of inputFilesRes.rows) {
+        const newFileId = `fil_${randomUUID().slice(0, 12)}`
+        const relativePath = SafeRelativePathSchema.parse(String(row.path))
+        const expectedBytes = Number(row.bytes)
+        const expectedSha256 = String(row.sha256)
+        const copied = await this.ctx.storage.copyProjectFileBlob({
+          sourceSubject: sourceProject.subject,
+          sourceProjectId: sourceProject.id,
+          sourceStorageRelPath: String(row.storage_rel_path),
+          expectedSourceSha256: expectedSha256,
+          expectedBytes,
+          subject: targetSubject,
+          projectId: newProjectId,
+          area: 'inputs',
+          fileId: newFileId,
+          relativePath,
+        })
+        if (!copied) {
+          throw new HttpError(
+            500,
+            'clone_blob_copy_failed',
+            `Failed to copy input blob for file ${String(row.id)} (${String(row.path)})`,
+          )
+        }
+        stagedCopies.push({
+          newFileId,
+          relativePath,
+          filename: String(row.filename),
+          mimeType: String(row.mime_type),
+          version: row.version ? String(row.version) : null,
+          stored: copied,
+        })
+      }
+
+      const txResult = await withTransaction(this.ctx.pool, async (client) => {
+        const activeBilling = await this.ctx.resolveActiveBillingAccountTx(
+          client,
+          targetSubject,
+          null,
+          { grantStarter: true },
+        )
+        const deliveryReleaseMode = resolveEffectiveReleaseMode(
+          {
+            deliveryReleaseMode: this.ctx.deliveryReleaseMode,
+            autoReleaseSubjects: this.ctx.autoReleaseSubjects,
+          },
+          targetSubject,
+        )
+        const initialStage = this.ctx.container.stages[0]?.id ?? null
+        const intakeData = {
+          clonedFromProjectId: sourceProject.id,
+          clonedInputsOnly: true,
+        }
+        const { rows: projRows } = await client.query(
+          `INSERT INTO projects (
+             id, container_id, subject, billing_account_id, title, status, workflow_mode,
+             delivery_release_mode, payment_status, upload_unlocked, studio_status, quota_status,
+             usage_monthly_pass_tokens, current_stage_id, intake_data,
+             mounted_vault_profile_id, last_event_seq, created_at, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, 'open', 'direct',
+             $6, 'unpaid', TRUE, NULL, 'normal',
+             0, $7, $8::jsonb,
+             NULL, 0, NOW(), NOW()
+           )
+           RETURNING *`,
+          [
+            newProjectId,
+            this.ctx.container.id,
+            targetSubject,
+            activeBilling.account.id,
+            newTitle,
+            deliveryReleaseMode,
+            initialStage,
+            JSON.stringify(intakeData),
+          ],
+        )
+
+        const files: SandboxFile[] = []
+        let copiedBytes = 0
+        for (const copy of stagedCopies) {
+          const { rows: fileRows } = await client.query(
+            `INSERT INTO sandbox_files (
+               id, project_id, subject, area, path, filename, mime_type,
+               bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
+             ) VALUES ($1, $2, $3, 'inputs', $4, $5, $6, $7, $8, $9, 'customer', $10, NOW(), NOW())
+             RETURNING *`,
+            [
+              copy.newFileId,
+              newProjectId,
+              targetSubject,
+              copy.relativePath,
+              copy.filename,
+              copy.mimeType,
+              copy.stored.bytes,
+              copy.stored.sha256,
+              copy.version,
+              copy.stored.storageRelPath,
+            ],
+          )
+          files.push(mapSandboxFile(fileRows[0]!))
+          copiedBytes += copy.stored.bytes
+        }
+
+        return { projectRow: projRows[0]!, files, copiedBytes }
+      })
+
+      const enriched = await this.ctx.enrichProjectRows([txResult.projectRow])
+      return {
+        project: enriched[0]!,
+        copiedFiles: txResult.files.length,
+        copiedBytes: txResult.copiedBytes,
+        files: txResult.files,
       }
     } catch (err) {
       for (const copy of stagedCopies) {

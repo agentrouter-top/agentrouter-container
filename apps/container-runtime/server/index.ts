@@ -123,6 +123,9 @@ export async function startContainerRuntime(
       approvalCallback: config.approvalCallback,
       delegationLevelOverride: config.delegationLevelOverride,
       deliveryReleaseMode: config.deliveryReleaseMode,
+      autoReleaseSubjects: config.autoReleaseSubjects,
+      maxActiveProjectsPerAccount: config.maxActiveProjectsPerAccount,
+      operatorSubjects: config.operatorSubjects,
       executorAffinityGraceMs: config.executorAffinityGraceMs,
       executorOnlineTtlMs: config.executorOnlineTtlMs,
     })

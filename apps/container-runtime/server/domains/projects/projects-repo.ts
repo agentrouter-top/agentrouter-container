@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { Pool, PoolClient } from 'pg'
 import {
   ClaimProjectRequestSchema,
   CreateProjectInputSchema,
@@ -10,10 +11,12 @@ import {
   type Project,
   type ProjectEvent,
   type ProjectQuotaStatus,
+  type ProjectQuotaSummary,
   type ProjectStatus,
   type SandboxFile,
   type WorkflowMode,
 } from '@agentrouter-top/container-protocol'
+import { resolveEffectiveReleaseMode } from '../../config.ts'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import {
@@ -97,12 +100,197 @@ export class ProjectsDomain {
     return this.listProjectsBySubject(access.subject)
   }
 
+  private isQuotaExempt(
+    subject: string,
+    accessOrFlag?: boolean | string | ProjectAccessContext,
+  ): boolean {
+    if (this.ctx.operatorSubjects.includes(subject)) return true
+    if (typeof accessOrFlag === 'boolean') return accessOrFlag
+    if (accessOrFlag && typeof accessOrFlag === 'object') {
+      return Boolean(
+        accessOrFlag.isExplicitOperator ||
+          this.ctx.operatorSubjects.includes(accessOrFlag.subject),
+      )
+    }
+    return false
+  }
+
+  private async computeSubjectProjectQuota(
+    queryable: Pool | PoolClient,
+    subject: string,
+    isExplicitOperator: boolean,
+    billingAccountIdOverride?: string | null,
+  ): Promise<ProjectQuotaSummary> {
+    const countsRes = await queryable.query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END), 0)::int AS active_count,
+         COALESCE(SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END), 0)::int AS archived_count
+       FROM projects
+       WHERE subject = $1 AND purged_at IS NULL`,
+      [subject],
+    )
+    const activeCount = Number(countsRes.rows[0]?.active_count ?? 0)
+    const archivedCount = Number(countsRes.rows[0]?.archived_count ?? 0)
+
+    const envLimit = Math.max(0, Math.floor(this.ctx.maxActiveProjectsPerAccount))
+    let billingAccountId = billingAccountIdOverride ?? null
+    if (!billingAccountId) {
+      const ctxRes = await queryable.query(
+        `SELECT active_billing_account_id FROM user_billing_context WHERE subject = $1`,
+        [subject],
+      )
+      if (ctxRes.rows[0]?.active_billing_account_id) {
+        billingAccountId = String(ctxRes.rows[0].active_billing_account_id)
+      } else {
+        const personalRes = await queryable.query(
+          `SELECT id FROM billing_accounts WHERE type = 'personal' AND wallet_subject = $1 LIMIT 1`,
+          [subject],
+        )
+        if (personalRes.rows[0]?.id) {
+          billingAccountId = String(personalRes.rows[0].id)
+        }
+      }
+    }
+
+    let planLimit = 0
+    if (billingAccountId) {
+      const activeSub = await this.ctx.getActiveSubscriptionTx(queryable, billingAccountId, false)
+      const matchedPlan = activeSub ? this.ctx.findMonthlyPlan(activeSub.planId) : null
+      if (
+        matchedPlan?.maxActiveProjects !== undefined &&
+        Number.isFinite(matchedPlan.maxActiveProjects) &&
+        matchedPlan.maxActiveProjects > 0
+      ) {
+        planLimit = Math.floor(matchedPlan.maxActiveProjects)
+      }
+    }
+
+    const maxActiveProjects = Math.max(envLimit, planLimit)
+    const exempt = this.isQuotaExempt(subject, isExplicitOperator)
+    return {
+      activeCount,
+      archivedCount,
+      maxActiveProjects,
+      exempt,
+    }
+  }
+
+  async getProjectQuotaForAccess(access: ProjectAccessContext): Promise<ProjectQuotaSummary> {
+    return this.computeSubjectProjectQuota(
+      this.ctx.pool,
+      access.subject,
+      Boolean(access.isExplicitOperator),
+    )
+  }
+
+  async archiveProject(
+    projectId: string,
+    expectedAccess: string | ProjectAccessContext,
+  ): Promise<{ project: Project; projectQuota: ProjectQuotaSummary }> {
+    const isExplicitOp =
+      typeof expectedAccess === 'object' && Boolean(expectedAccess.isExplicitOperator)
+    const { updatedRow, projectQuota } = await withTransaction(this.ctx.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const existing = this.ctx.mapProjectRow(projRes.rows[0])
+      this.ctx.requireProjectAccess(existing, expectedAccess)
+      if (projRes.rows[0].purged_at) {
+        throw new HttpError(409, 'project_purged', `Project ${existing.id} has been purged`)
+      }
+      const res = await client.query(
+        `UPDATE projects
+         SET archived_at = COALESCE(archived_at, NOW()), updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [projectId],
+      )
+      const quota = await this.computeSubjectProjectQuota(client, existing.subject, isExplicitOp)
+      return { updatedRow: res.rows[0]!, projectQuota: quota }
+    })
+    const enriched = await this.ctx.enrichProjectRows([updatedRow])
+    return { project: enriched[0]!, projectQuota }
+  }
+
+  async unarchiveProject(
+    projectId: string,
+    expectedAccess: string | ProjectAccessContext,
+  ): Promise<{ project: Project; projectQuota: ProjectQuotaSummary }> {
+    const isExplicitOp =
+      typeof expectedAccess === 'object' && Boolean(expectedAccess.isExplicitOperator)
+    const { updatedRow, projectQuota } = await withTransaction(this.ctx.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const existing = this.ctx.mapProjectRow(projRes.rows[0])
+      this.ctx.requireProjectAccess(existing, expectedAccess)
+      if (projRes.rows[0].purged_at) {
+        throw new HttpError(409, 'project_purged', `Project ${existing.id} has been purged`)
+      }
+
+      if (projRes.rows[0].archived_at !== null && projRes.rows[0].archived_at !== undefined) {
+        const personalAcc = await this.ctx.ensurePersonalBillingAccountTx(
+          client,
+          existing.subject,
+          null,
+          { grantStarter: false },
+        )
+        await client.query(`SELECT id FROM billing_accounts WHERE id = $1 FOR UPDATE`, [
+          personalAcc.id,
+        ])
+        const quotaBefore = await this.computeSubjectProjectQuota(
+          client,
+          existing.subject,
+          isExplicitOp,
+        )
+        if (
+          !quotaBefore.exempt &&
+          quotaBefore.maxActiveProjects > 0 &&
+          quotaBefore.activeCount >= quotaBefore.maxActiveProjects
+        ) {
+          throw new HttpError(
+            403,
+            'active_project_limit_reached',
+            `活跃工程数量已达上限（当前 ${quotaBefore.activeCount}/${quotaBefore.maxActiveProjects}），请先归档其他工程释放名额或升级套餐后再恢复。`,
+            {
+              activeCount: quotaBefore.activeCount,
+              archivedCount: quotaBefore.archivedCount,
+              maxActiveProjects: quotaBefore.maxActiveProjects,
+            },
+          )
+        }
+      }
+
+      const res = await client.query(
+        `UPDATE projects
+         SET archived_at = NULL, updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [projectId],
+      )
+      const quotaAfter = await this.computeSubjectProjectQuota(
+        client,
+        existing.subject,
+        isExplicitOp,
+      )
+      return { updatedRow: res.rows[0]!, projectQuota: quotaAfter }
+    })
+    const enriched = await this.ctx.enrichProjectRows([updatedRow])
+    return { project: enriched[0]!, projectQuota }
+  }
+
   async listProjectsForBridge(statuses: ProjectStatus[] | null, limit = 50): Promise<Project[]> {
     const boundedLimit = Math.max(1, Math.min(100, limit))
     if (statuses && statuses.length > 0) {
       const { rows } = await this.ctx.pool.query(
         `SELECT * FROM projects
-         WHERE purged_at IS NULL AND status <> 'purged' AND status = ANY($1::text[])
+         WHERE purged_at IS NULL AND archived_at IS NULL AND status <> 'purged' AND status = ANY($1::text[])
          ORDER BY created_at DESC LIMIT $2`,
         [statuses, boundedLimit],
       )
@@ -110,7 +298,7 @@ export class ProjectsDomain {
     }
     const { rows } = await this.ctx.pool.query(
       `SELECT * FROM projects
-       WHERE purged_at IS NULL AND status <> 'purged'
+       WHERE purged_at IS NULL AND archived_at IS NULL AND status <> 'purged'
        ORDER BY created_at DESC LIMIT $1`,
       [boundedLimit],
     )
@@ -194,6 +382,33 @@ export class ProjectsDomain {
           grantStarter: true,
         })
         const billingAccount = activeBilling.account
+        const isExplicitOp =
+          typeof subjectOrAccess === 'object' && Boolean(subjectOrAccess.isExplicitOperator)
+        await client.query(`SELECT id FROM billing_accounts WHERE id = $1 FOR UPDATE`, [
+          billingAccount.id,
+        ])
+        const quota = await this.computeSubjectProjectQuota(
+          client,
+          subject,
+          isExplicitOp,
+          billingAccount.id,
+        )
+        if (
+          !quota.exempt &&
+          quota.maxActiveProjects > 0 &&
+          quota.activeCount >= quota.maxActiveProjects
+        ) {
+          throw new HttpError(
+            403,
+            'active_project_limit_reached',
+            `活跃工程数量已达上限（当前 ${quota.activeCount}/${quota.maxActiveProjects}），请先归档已完成工程释放名额或升级套餐。`,
+            {
+              activeCount: quota.activeCount,
+              archivedCount: quota.archivedCount,
+              maxActiveProjects: quota.maxActiveProjects,
+            },
+          )
+        }
         const activeSub = await this.ctx.getActiveSubscriptionTx(client, billingAccount.id, false)
         const matchedPlan = activeSub ? this.ctx.findMonthlyPlan(activeSub.planId) : null
         const walletRes = await client.query(
@@ -274,12 +489,17 @@ export class ProjectsDomain {
                 }
               : body.intakeData
 
-        const isExplicitOp =
-          typeof subjectOrAccess === 'object' && Boolean(subjectOrAccess.isExplicitOperator)
+        const defaultReleaseMode = resolveEffectiveReleaseMode(
+          {
+            deliveryReleaseMode: this.ctx.deliveryReleaseMode,
+            autoReleaseSubjects: this.ctx.autoReleaseSubjects,
+          },
+          subject,
+        )
         const deliveryReleaseMode: DeliveryReleaseMode =
           isExplicitOp && body.deliveryReleaseMode
             ? body.deliveryReleaseMode
-            : this.ctx.deliveryReleaseMode
+            : defaultReleaseMode
 
         const { rows } = await client.query(
           `INSERT INTO projects (

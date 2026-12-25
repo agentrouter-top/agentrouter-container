@@ -9,6 +9,7 @@ import {
   MAX_VOICE_BYTES,
   PostCustomerMessageBodySchema,
   VOICE_MIME_EXT,
+  contentDisposition,
   decodeHeaderValue,
   decodePathParam,
   headerStr,
@@ -68,6 +69,17 @@ function consumeIntakeNotifyRateLimit(key: string, nowMs = Date.now()): boolean 
   return true
 }
 
+function sendActiveProjectLimitError(res: ServerResponse, err: HttpError): void {
+  sendJson(res, 403, {
+    error: 'active_project_limit_reached',
+    code: 'active_project_limit_reached',
+    message: err.message,
+    activeCount: Number(err.details?.activeCount ?? 0),
+    archivedCount: Number(err.details?.archivedCount ?? 0),
+    maxActiveProjects: Number(err.details?.maxActiveProjects ?? 0),
+  })
+}
+
 export async function tryRouteCustomerProjects(
   ctx: RouteContext,
   customer: CustomerRouteIdentity,
@@ -80,23 +92,35 @@ export async function tryRouteCustomerProjects(
   const { config, store, accessGate } = ctx
   const { identity, subject, isGuest, isOperator, isExplicitOperator, access } = customer
     if (method === 'GET' && pathname === '/api/container/v1/projects') {
-      sendJson(res, 200, { projects: await store.listProjectsForAccess(access) })
+      const [projects, projectQuota] = await Promise.all([
+        store.listProjectsForAccess(access),
+        store.getProjectQuotaForAccess(access),
+      ])
+      sendJson(res, 200, { projects, projectQuota })
       return true
     }
 
     if (method === 'POST' && pathname === '/api/container/v1/projects') {
-      const created = await store.createProject(access, await readJsonBody(req), identity.name)
-      sendJson(
-        res,
-        201,
-        created.starterFile
-          ? {
-              project: created.project,
-              starterFile: created.starterFile,
-              openingEvent: created.openingEvent,
-            }
-          : { project: created.project },
-      )
+      try {
+        const created = await store.createProject(access, await readJsonBody(req), identity.name)
+        sendJson(
+          res,
+          201,
+          created.starterFile
+            ? {
+                project: created.project,
+                starterFile: created.starterFile,
+                openingEvent: created.openingEvent,
+              }
+            : { project: created.project },
+        )
+      } catch (err) {
+        if (err instanceof HttpError && err.code === 'active_project_limit_reached') {
+          sendActiveProjectLimitError(res, err)
+          return true
+        }
+        throw err
+      }
       return true
     }
 
@@ -123,6 +147,75 @@ export async function tryRouteCustomerProjects(
     if (method === 'PATCH' && rest === '') {
       const result = await store.updateProjectTitle(projectId, access, await readJsonBody(req))
       sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'POST' && rest === '/archive') {
+      const result = await store.archiveProject(projectId, access)
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'POST' && rest === '/unarchive') {
+      try {
+        const result = await store.unarchiveProject(projectId, access)
+        sendJson(res, 200, result)
+      } catch (err) {
+        if (err instanceof HttpError && err.code === 'active_project_limit_reached') {
+          sendActiveProjectLimitError(res, err)
+          return true
+        }
+        throw err
+      }
+      return true
+    }
+
+    if (method === 'GET' && rest === '/master-doc') {
+      const manifestPath = url.searchParams.get('manifestPath')?.trim() || undefined
+      const result = await store.resolveProjectMasterDoc(projectId, access, {
+        ...(manifestPath ? { manifestPath } : {}),
+      })
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'POST' && rest === '/master-doc/compile') {
+      const format = (url.searchParams.get('format') ?? 'docx').trim().toLowerCase()
+      if (format !== 'docx' && format !== 'json') {
+        throw new HttpError(400, 'invalid_compile_format', `Unsupported compile format: ${format}`)
+      }
+      const compiled = await store.compileProjectMasterDoc(
+        projectId,
+        access,
+        await readJsonBody(req),
+        {
+          saveForJson: format === 'json',
+          maxProjectStorageBytes: config.maxProjectStorageBytes,
+        },
+      )
+      if (format === 'json') {
+        sendJson(res, 200, {
+          file: compiled.file,
+          downloadUrl: compiled.downloadUrl,
+          manifestPath: compiled.manifestPath,
+          title: compiled.title,
+          version: compiled.version,
+        })
+        return true
+      }
+      await store.recordProjectTrafficAsync(projectId, {
+        fileBytesOut: compiled.docxBuffer.byteLength,
+      })
+      res.writeHead(200, {
+        'Content-Type':
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'Content-Length': String(compiled.docxBuffer.byteLength),
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Disposition': contentDisposition(compiled.filename),
+        'Cache-Control': 'no-store',
+        ...(compiled.file ? { 'X-Compiled-File-Id': compiled.file.id } : {}),
+      })
+      res.end(compiled.docxBuffer)
       return true
     }
 
@@ -507,6 +600,16 @@ export async function tryRouteCustomerProjects(
           : quotePrefix
         finalFormat = 'markdown'
       }
+      const previewContextMeta: Record<string, string> = {}
+      const previewProjectId = parsed.previewProjectId ?? parsed.meta?.previewProjectId
+      const moduleId = parsed.moduleId ?? parsed.meta?.moduleId
+      const modulePath = parsed.modulePath ?? parsed.meta?.modulePath
+      const sectionTitle = parsed.sectionTitle ?? parsed.meta?.sectionTitle
+      if (previewProjectId) previewContextMeta.previewProjectId = previewProjectId
+      if (moduleId) previewContextMeta.moduleId = moduleId
+      if (modulePath) previewContextMeta.modulePath = modulePath
+      if (sectionTitle) previewContextMeta.sectionTitle = sectionTitle
+
       const result = await store.postCustomerMessage(projectId, access, identity.name, {
         body: finalBody,
         format: finalFormat,
@@ -514,6 +617,7 @@ export async function tryRouteCustomerProjects(
         attachments: parsed.attachments,
         stagedAnnotationIds: parsed.stagedAnnotationIds,
         stagedFileIds: parsed.stagedFileIds,
+        ...(Object.keys(previewContextMeta).length > 0 ? { meta: previewContextMeta } : {}),
         idempotencyKey: parsed.idempotencyKey,
       })
       if (!result.deduplicated && !isManualRelease) {
@@ -534,6 +638,7 @@ export async function tryRouteCustomerProjects(
         res,
         access,
         existingProj.deliveryReleaseMode ?? 'auto',
+        existingProj.subject,
       )
       return true
     }
