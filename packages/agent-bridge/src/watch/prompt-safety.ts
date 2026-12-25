@@ -168,6 +168,9 @@ export function sanitizeWatchCustomerSummary(
     .replace(/\bworking\/(?=[A-Za-z0-9_.-])/gi, '')
     .replace(/\bv\d+\.\d+\/(?=\S)/gi, '')
     .replace(/\bcontainer_[a-z_]+\b/gi, '')
+    .replace(/\bcloud_mcp\b/gi, '')
+    .replace(/未下载本地/g, '')
+    .replace(/\bprj_[a-zA-Z0-9_-]+\b/g, '当前项目')
     .replace(/\bfil_[a-zA-Z0-9-]+\b/g, '当前文档')
     .replace(/\bann_[a-zA-Z0-9-]+\b/g, '')
     .replace(/\.(?:markdown|md)(?=$|[\s》」』)）"'`\]，,。.;；:：!?！？])/gi, '')
@@ -276,6 +279,145 @@ export function detectSafetyNetDispatch(
   return null
 }
 
+export interface StructuredPreviewContext {
+  eventSeq?: number
+  previewProjectId?: string
+  previewProjectTitle?: string
+  moduleId?: string
+  modulePath?: string
+  sectionTitle?: string
+  annotationId?: string
+}
+
+function sanitizePreviewField(raw: unknown, maxLen = 200): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw
+    .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  if (!cleaned) return undefined
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned
+}
+
+function readPreviewFieldsFromRecord(
+  record: Record<string, unknown> | null | undefined,
+): Omit<StructuredPreviewContext, 'eventSeq' | 'annotationId'> {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return {}
+  const nested =
+    (record.previewContext &&
+    typeof record.previewContext === 'object' &&
+    !Array.isArray(record.previewContext)
+      ? (record.previewContext as Record<string, unknown>)
+      : null) ??
+    (record.preview && typeof record.preview === 'object' && !Array.isArray(record.preview)
+      ? (record.preview as Record<string, unknown>)
+      : null)
+
+  const previewProjectId =
+    sanitizePreviewField(record.previewProjectId, 128) ??
+    sanitizePreviewField(nested?.previewProjectId, 128) ??
+    sanitizePreviewField(nested?.projectId, 128)
+  const previewProjectTitle =
+    sanitizePreviewField(record.previewProjectTitle, 200) ??
+    sanitizePreviewField(nested?.previewProjectTitle, 200) ??
+    sanitizePreviewField(nested?.projectTitle, 200)
+  const moduleId =
+    sanitizePreviewField(record.moduleId, 160) ?? sanitizePreviewField(nested?.moduleId, 160)
+  const modulePath =
+    sanitizePreviewField(record.modulePath, 300) ?? sanitizePreviewField(nested?.modulePath, 300)
+  const sectionTitle =
+    sanitizePreviewField(record.sectionTitle, 240) ?? sanitizePreviewField(nested?.sectionTitle, 240)
+
+  return {
+    ...(previewProjectId ? { previewProjectId } : {}),
+    ...(previewProjectTitle ? { previewProjectTitle } : {}),
+    ...(moduleId ? { moduleId } : {}),
+    ...(modulePath ? { modulePath } : {}),
+    ...(sectionTitle ? { sectionTitle } : {}),
+  }
+}
+
+function hasAnyPreviewField(
+  ctx: Omit<StructuredPreviewContext, 'eventSeq' | 'annotationId'>,
+): boolean {
+  return Boolean(ctx.previewProjectId || ctx.moduleId || ctx.modulePath || ctx.sectionTitle)
+}
+
+export function extractPreviewContextsFromEvent(event: ProjectEvent): StructuredPreviewContext[] {
+  const results: StructuredPreviewContext[] = []
+  const p = event.payload
+
+  if (p.kind === 'text') {
+    const meta = p.meta && typeof p.meta === 'object' ? (p.meta as Record<string, unknown>) : null
+    const top = readPreviewFieldsFromRecord(meta)
+    if (hasAnyPreviewField(top)) {
+      results.push({ eventSeq: event.seq, ...top })
+    }
+    const rawItems =
+      (Array.isArray(meta?.stagedAnnotations) ? meta.stagedAnnotations : null) ??
+      (Array.isArray(meta?.annotations) ? meta.annotations : null)
+    if (rawItems) {
+      for (const item of rawItems) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+        const rec = item as Record<string, unknown>
+        const sub = readPreviewFieldsFromRecord(rec)
+        const annotationId = sanitizePreviewField(rec.annotationId ?? rec.id, 128)
+        if (hasAnyPreviewField(sub)) {
+          results.push({
+            eventSeq: event.seq,
+            ...(annotationId ? { annotationId } : {}),
+            ...sub,
+          })
+        }
+      }
+    }
+    return results
+  }
+
+  if (p.kind === 'annotation') {
+    const loc = p.anchor.locator
+    const customFields = readPreviewFieldsFromRecord(loc.custom)
+    const sectionTitle = customFields.sectionTitle ?? sanitizePreviewField(loc.sectionTitle, 240)
+    const modulePath = customFields.modulePath ?? sanitizePreviewField(loc.blockPath, 300)
+    const combined: Omit<StructuredPreviewContext, 'eventSeq' | 'annotationId'> = {
+      ...customFields,
+      ...(modulePath ? { modulePath } : {}),
+      ...(sectionTitle ? { sectionTitle } : {}),
+    }
+    if (hasAnyPreviewField(combined)) {
+      results.push({
+        eventSeq: event.seq,
+        annotationId: p.annotationId,
+        ...combined,
+      })
+    }
+    return results
+  }
+
+  if (p.kind === 'card_response') {
+    const valFields = readPreviewFieldsFromRecord(p.values)
+    if (hasAnyPreviewField(valFields)) {
+      results.push({ eventSeq: event.seq, ...valFields })
+    }
+    return results
+  }
+
+  return results
+}
+
+function formatPreviewContextInline(ctx: StructuredPreviewContext): string {
+  const parts: string[] = []
+  if (ctx.previewProjectId) parts.push(`previewProjectId=${ctx.previewProjectId}`)
+  if (ctx.previewProjectTitle) {
+    parts.push(`previewProjectTitle=${JSON.stringify(ctx.previewProjectTitle)}`)
+  }
+  if (ctx.moduleId) parts.push(`moduleId=${ctx.moduleId}`)
+  if (ctx.modulePath) parts.push(`modulePath=${ctx.modulePath}`)
+  if (ctx.sectionTitle) parts.push(`sectionTitle=${JSON.stringify(ctx.sectionTitle)}`)
+  if (ctx.annotationId) parts.push(`annotationId=${ctx.annotationId}`)
+  return parts.join(' ')
+}
+
 export function formatEventForPrompt(event: ProjectEvent): string {
   const header = `- Event #${event.seq} (${event.createdAt}) by ${event.actor.role}:${event.actor.id}`
   const p = event.payload
@@ -291,7 +433,14 @@ export function formatEventForPrompt(event: ProjectEvent): string {
     const stagedFiles = Array.isArray(meta?.stagedFileIds)
       ? (meta!.stagedFileIds as unknown[]).filter((v): v is string => typeof v === 'string' && v.length > 0)
       : []
+    const previewContexts = extractPreviewContextsFromEvent(event)
     const stagedNoteParts: string[] = []
+    for (const ctx of previewContexts) {
+      const inline = formatPreviewContextInline(ctx)
+      if (inline) {
+        stagedNoteParts.push(`\n  PreviewContext: ${inline}`)
+      }
+    }
     if (stagedAnns.length > 0) {
       stagedNoteParts.push(
         `\n  StagedAnnotationIds (${stagedAnns.length}): ${JSON.stringify(stagedAnns)} — inspect via container_list_annotations and resolve via container_resolve_annotations`,
@@ -338,6 +487,12 @@ export function formatEventForPrompt(event: ProjectEvent): string {
       `${header} [annotation] annotationId=${p.annotationId} preset=${p.presetId} (${p.presetLabel}) intent=${p.intent} status=${p.status}`,
       `  Target: ${p.anchor.targetKind}:${p.anchor.targetId} (locatorKind=${loc.kind})`,
     ]
+    const previewMeta = readPreviewFieldsFromRecord(loc.custom)
+    if (previewMeta.previewProjectId || previewMeta.moduleId || previewMeta.modulePath) {
+      const inline = formatPreviewContextInline(previewMeta)
+      if (inline) parts.push(`  PreviewContext: ${inline}`)
+    }
+    if (loc.blockPath) parts.push(`  BlockPath: ${loc.blockPath}`)
     if (loc.sectionTitle) parts.push(`  Section: ${loc.sectionTitle}`)
     if (loc.page !== undefined) parts.push(`  Page: ${loc.page}`)
     if (loc.cellRef) parts.push(`  CellRef: ${loc.cellRef}`)

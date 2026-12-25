@@ -146,6 +146,7 @@ import {
 import { isVoiceEventAttachment, prepareVoiceAttachmentsForTurn } from './watch/voice.ts'
 import { AgyWarmFrontdeskPool } from './watch/warm-pool.ts'
 import { ensureCloudWorkspaceAgentsMd } from './watch/workspace-agents-md.ts'
+import { ensureCloudWorkspaceSkills } from './watch/workspace-skills.ts'
 
 export {
   extractAgyTranscriptSteps,
@@ -163,6 +164,7 @@ export * from './watch/handoff.ts'
 export * from './watch/prompt-safety.ts'
 export * from './watch/prompt-builders.ts'
 export * from './watch/workspace-agents-md.ts'
+export * from './watch/workspace-skills.ts'
 
 interface ProjectTeamRuntimeState {
   waveId: string | null
@@ -2349,17 +2351,20 @@ export class AgentWatchDaemon {
 
     // Cloud-First Standard Workspace mode (`cloud_mcp`):
     // Zero full-directory customer file downloads! Only fetch lightweight cloud metadata,
-    // keep the managed Cloud-First `AGENTS.md` workspace guide up-to-date, and create a
-    // disposable per-turn temp folder for on-demand binary/voice fetches.
+    // keep the managed Business-Partner `AGENTS.md` + built-in Knowledge Skills up-to-date,
+    // and create a disposable per-turn temp folder for on-demand binary/voice fetches.
     const sandboxDir = getProjectSandboxDir(this.config.workDir, projectId, sandboxOpts)
     await mkdir(sandboxDir, { recursive: true })
-    await ensureCloudWorkspaceAgentsMd({
-      sandboxDir,
-      projectId,
-      projectTitle: this.knownProjects.get(projectId)?.title ?? null,
-      container: this.containerCache,
-      agentProfile: this.agentProfileCache,
-    })
+    await Promise.all([
+      ensureCloudWorkspaceAgentsMd({
+        sandboxDir,
+        projectId,
+        projectTitle: this.knownProjects.get(projectId)?.title ?? null,
+        container: this.containerCache,
+        agentProfile: this.agentProfileCache,
+      }),
+      ensureCloudWorkspaceSkills({ sandboxDir }),
+    ])
     const turnTempDir = path.join(
       sandboxDir,
       '.turn-tmp',
