@@ -7,6 +7,7 @@ import {
   markdownToDocxBuffer,
 } from '../docx-export.ts'
 import { HttpError } from '../errors.ts'
+import type { ProjectAccessContext } from '../domains/shared/types.ts'
 import type { RouteContext } from './helpers.ts'
 
 function readHeader(req: IncomingMessage, name: string): string | undefined {
@@ -30,6 +31,8 @@ export function openSseStream(
   initialAfterSeq: number,
   req: IncomingMessage,
   res: ServerResponse,
+  access?: ProjectAccessContext,
+  initialDeliveryReleaseMode: 'auto' | 'manual_release' = 'auto',
 ): void {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -80,6 +83,28 @@ export function openSseStream(
     }
   }
 
+  const isCustomerNonOperator = Boolean(access && !access.isExplicitOperator)
+  let manualReleaseActive = initialDeliveryReleaseMode === 'manual_release'
+
+  const isWorkingAnnotationForCustomer = async (annotation: unknown): Promise<boolean> => {
+    if (!isCustomerNonOperator || !manualReleaseActive) return false
+    const rec = annotation && typeof annotation === 'object' ? (annotation as Record<string, unknown>) : null
+    const anchor =
+      rec?.anchor && typeof rec.anchor === 'object' ? (rec.anchor as Record<string, unknown>) : null
+    const targetKind = String(anchor?.targetKind ?? rec?.targetKind ?? '')
+    const targetId = String(anchor?.targetId ?? rec?.targetId ?? '')
+    if (targetKind !== 'file' || !targetId) return false
+    try {
+      const { rows } = await ctx.store.pool.query(
+        `SELECT area FROM sandbox_files WHERE id = $1 AND project_id = $2`,
+        [targetId, projectId],
+      )
+      return String(rows[0]?.area ?? '') === 'working'
+    } catch {
+      return true
+    }
+  }
+
   const drain = async () => {
     if (closed) return
     if (draining) {
@@ -90,13 +115,20 @@ export function openSseStream(
     try {
       while (!closed) {
         drainRequested = false
-        const page = await ctx.store.getEvents(projectId, { afterSeq: lastSentSeq, limit: 100 })
+        const page = await ctx.store.getEvents(projectId, {
+          afterSeq: lastSentSeq,
+          limit: 100,
+          expectedSubject: access,
+        })
         for (const evt of page.events) {
           if (closed) break
           if (evt.seq > lastSentSeq) {
             lastSentSeq = evt.seq
             writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
           }
+        }
+        if (page.lastSeq > lastSentSeq) {
+          lastSentSeq = page.lastSeq
         }
         if (!page.hasMore && !drainRequested) {
           break
@@ -109,11 +141,15 @@ export function openSseStream(
     }
   }
 
+  const onReleaseMode = (mode: unknown) => {
+    manualReleaseActive = mode === 'manual_release'
+  }
   const onNudge = () => {
     void drain()
   }
   const onStudioStatus = (studioStatus: unknown) => {
     if (closed) return
+    if (isCustomerNonOperator && manualReleaseActive) return
     try {
       writeSseFrame(`event: studio_status\ndata: ${JSON.stringify({ projectId, studioStatus })}\n\n`)
     } catch {
@@ -130,20 +166,33 @@ export function openSseStream(
   }
   const onAnnotationEvent = (annotation: unknown) => {
     if (closed) return
-    try {
-      writeSseFrame(`event: annotation_event\ndata: ${JSON.stringify({ projectId, annotation })}\n\n`)
-    } catch {
-      cleanup()
+    if (!isCustomerNonOperator || !manualReleaseActive) {
+      try {
+        writeSseFrame(`event: annotation_event\ndata: ${JSON.stringify({ projectId, annotation })}\n\n`)
+      } catch {
+        cleanup()
+      }
+      return
     }
+    void (async () => {
+      if (closed || (await isWorkingAnnotationForCustomer(annotation))) return
+      try {
+        writeSseFrame(`event: annotation_event\ndata: ${JSON.stringify({ projectId, annotation })}\n\n`)
+      } catch {
+        cleanup()
+      }
+    })()
   }
   const eventChannel = `project:${projectId}`
   const studioChannel = `studio_status:${projectId}`
   const usageChannel = `usage_status:${projectId}`
   const annotationChannel = `annotation:${projectId}`
+  const releaseModeChannel = `release_mode:${projectId}`
   ctx.store.eventsBus.on(eventChannel, onNudge)
   ctx.store.eventsBus.on(studioChannel, onStudioStatus)
   ctx.store.eventsBus.on(usageChannel, onUsageStatus)
   ctx.store.eventsBus.on(annotationChannel, onAnnotationEvent)
+  ctx.store.eventsBus.on(releaseModeChannel, onReleaseMode)
 
   const pollTimer = setInterval(() => {
     void drain()
@@ -179,6 +228,7 @@ export function openSseStream(
     ctx.store.eventsBus.off(studioChannel, onStudioStatus)
     ctx.store.eventsBus.off(usageChannel, onUsageStatus)
     ctx.store.eventsBus.off(annotationChannel, onAnnotationEvent)
+    ctx.store.eventsBus.off(releaseModeChannel, onReleaseMode)
     ctx.activeSseCleanups.delete(cleanup)
     try {
       res.end()

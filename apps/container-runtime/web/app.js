@@ -2697,16 +2697,40 @@ async function commitInlineProjectRename() {
   if (el('workroom-title')) el('workroom-title').textContent = nextTitle
   try {
     const res = await api.renameProject(proj.id, nextTitle)
+    const updatedProj = res?.project || { ...proj, title: nextTitle, updatedAt: new Date().toISOString() }
     if (res?.project) {
       state.activeProject = res.project
     }
-    for (const item of state.projects || []) {
-      if (item && item.id === proj.id) item.title = nextTitle
+    const sortByUpdatedDesc = (a, b) =>
+      Date.parse(b?.updatedAt || b?.createdAt || 0) - Date.parse(a?.updatedAt || a?.createdAt || 0)
+    if (Array.isArray(state.projects)) {
+      let found = false
+      state.projects = state.projects.map((item) => {
+        if (item && item.id === proj.id) {
+          found = true
+          return { ...item, ...updatedProj, title: updatedProj.title || nextTitle }
+        }
+        return item
+      })
+      if (!found && updatedProj.subject === state.me?.subject) {
+        state.projects.unshift(updatedProj)
+      }
+      state.projects.sort(sortByUpdatedDesc)
     }
-    for (const item of state.operatorProjects || []) {
-      if (item && item.id === proj.id) item.title = nextTitle
+    if (Array.isArray(state.operatorProjects) && state.operatorProjects.length > 0) {
+      state.operatorProjects = state.operatorProjects
+        .map((item) =>
+          item && item.id === proj.id
+            ? {
+                ...item,
+                title: updatedProj.title || nextTitle,
+                updatedAt: updatedProj.updatedAt || new Date().toISOString(),
+              }
+            : item,
+        )
+        .sort(sortByUpdatedDesc)
     }
-    if (el('workroom-title')) el('workroom-title').textContent = nextTitle
+    if (el('workroom-title')) el('workroom-title').textContent = updatedProj.title || nextTitle
     renderStorefrontNavCta()
     refreshAccountAndProjectDrawers()
     showToast('项目名称已更新')

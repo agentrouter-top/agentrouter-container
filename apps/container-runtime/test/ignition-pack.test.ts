@@ -319,7 +319,7 @@ describe('Doc Studio Pilot Ignition Pack (manual_release + Operator Inbox + #57 
       const pubJson = (await pubRes.json()) as {
         project: { status: string }
         deliveredFiles: Array<{ id: string; area: string; filename: string }>
-        event: { payload: { kind: string; card?: { type: string } } }
+        event: { payload: { kind: string; card?: { type: string; summary?: string } } }
         textEvent: { payload: { body: string } } | null
       }
       expect(pubJson.project.status).toBe('delivered')
@@ -327,7 +327,8 @@ describe('Doc Studio Pilot Ignition Pack (manual_release + Operator Inbox + #57 
       expect(pubJson.deliveredFiles[0]?.area).toBe('deliverables')
       expect(pubJson.event.payload.kind).toBe('card')
       expect(pubJson.event.payload.card?.type).toBe('deliverable_bundle')
-      expect(pubJson.textEvent?.payload.body).toContain('人工把关与定稿')
+      expect(pubJson.event.payload.card?.summary).toContain('人工把关与定稿')
+      expect(pubJson.textEvent).toBeNull()
 
       // Customer now sees the deliverable (and can download it!), still NEVER sees working/!
       const custAfterPub = (await (
@@ -550,6 +551,221 @@ describe('Doc Studio Pilot Ignition Pack (manual_release + Operator Inbox + #57 
       })
       expect(imp2.status).toBe(200)
       expect(((await imp2.json()) as { deduplicated: boolean }).deduplicated).toBe(true)
+    },
+  )
+
+  it(
+    'seals manual_release working/ leaks across project_events, project_annotations, annotation target probes, and live SSE',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-ignition-seal-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const bridgeToken = 'brg_seal_manual_token'
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: bridgeToken,
+        AUTH_MODE: 'local_account',
+        SESSION_SECRET: 'seal-session-secret',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        DELIVERY_RELEASE_MODE: 'manual_release',
+        OPERATOR_SUBJECTS: 'loc_seal_founder',
+        SSE_POLL_INTERVAL_MS: '50',
+      })
+      cleanups.push(() => runtime.close())
+      const base = runtime.baseUrl
+
+      // Register founder + customer
+      const regFounder = await fetch(`${base}/api/container/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'seal_founder', password: 'Password123!', name: '把关人' }),
+      })
+      expect(regFounder.status).toBe(201)
+      const founderCookie = extractCookie(regFounder)
+
+      const regCust = await fetch(`${base}/api/container/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'seal_customer', password: 'Password123!', name: '客户' }),
+      })
+      expect(regCust.status).toBe(201)
+      const custCookie = extractCookie(regCust)
+
+      // Customer creates manual_release project + opens SSE stream
+      const createRes = await fetch(`${base}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: custCookie },
+        body: JSON.stringify({ title: '绝密投标项目', workflowMode: 'direct' }),
+      })
+      expect(createRes.status).toBe(201)
+      const { project } = (await createRes.json()) as { project: { id: string } }
+
+      const sseAbort = new AbortController()
+      cleanups.push(async () => sseAbort.abort())
+      const sseChunks: string[] = []
+      const sseRes = await fetch(`${base}/api/container/v1/projects/${project.id}/events/stream?afterSeq=0`, {
+        headers: { Cookie: custCookie },
+        signal: sseAbort.signal,
+      })
+      expect(sseRes.status).toBe(200)
+      const sseReader = sseRes.body!.getReader()
+      const sseDecoder = new TextDecoder()
+      const pumpSse = (async () => {
+        try {
+          while (true) {
+            const { value, done } = await sseReader.read()
+            if (done) break
+            if (value) sseChunks.push(sseDecoder.decode(value, { stream: true }))
+          }
+        } catch {
+          // aborted on cleanup
+        }
+      })()
+
+      // 1. Bridge writes a working/ draft with secret filename & summary (emits file_updated)
+      const bridgeWrite = await fetch(`${base}/api/bridge/v1/projects/${project.id}/space/files`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${bridgeToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          area: 'working',
+          path: 'SECRET_INTERNAL_COST_SHEET.md',
+          content: '# 内部底价表\n\nSECRET_MARGIN_42_PERCENT',
+          summary: 'SECRET_INTERNAL_SUMMARY',
+        }),
+      })
+      expect([200, 201]).toContain(bridgeWrite.status)
+      const { file: workingFile } = (await bridgeWrite.json()) as { file: { id: string } }
+
+      // 2. Bridge emits internal pre-release trace event + studio_status
+      await fetch(`${base}/api/bridge/v1/projects/${project.id}/events`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${bridgeToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          payload: {
+            kind: 'team_activity',
+            agentRole: 'bid_analyst',
+            agentLabel: '标书分析',
+            phase: 'working',
+            summary: 'SECRET_TEAM_TRACE_INTERNAL',
+          },
+        }),
+      })
+      await fetch(`${base}/api/bridge/v1/projects/${project.id}/studio-status`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${bridgeToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          state: 'running',
+          currentTaskType: 'draft',
+          currentTaskSummary: 'SECRET_STUDIO_STATUS_SUMMARY',
+          updatedAt: new Date().toISOString(),
+        }),
+      })
+
+      // 3. Operator adds an internal annotation on the hidden working/ file
+      const opAnnRes = await fetch(`${base}/api/container/v1/projects/${project.id}/annotations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: founderCookie },
+        body: JSON.stringify({
+          presetId: 'rewrite',
+          comment: 'SECRET_OPERATOR_NOTE',
+          anchor: {
+            targetKind: 'file',
+            targetId: workingFile.id,
+            locator: { kind: 'text_quote', exact: 'SECRET_MARGIN_42_PERCENT' },
+          },
+        }),
+      })
+      expect(opAnnRes.status).toBe(201)
+      const { annotation: opAnn } = (await opAnnRes.json()) as { annotation: { id: string } }
+
+      // 4. Customer probing POST /annotations or PATCH /annotations/:id targeting working/ MUST get 404!
+      const custProbeCreate = await fetch(`${base}/api/container/v1/projects/${project.id}/annotations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: custCookie },
+        body: JSON.stringify({
+          presetId: 'rewrite',
+          comment: 'probe',
+          anchor: {
+            targetKind: 'file',
+            targetId: workingFile.id,
+            locator: { kind: 'text_quote', exact: 'probe' },
+          },
+        }),
+      })
+      expect(custProbeCreate.status).toBe(404)
+
+      const custProbePatch = await fetch(
+        `${base}/api/container/v1/projects/${project.id}/annotations/${opAnn.id}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Cookie: custCookie },
+          body: JSON.stringify({ status: 'dismissed' }),
+        },
+      )
+      expect(custProbePatch.status).toBe(404)
+
+      // 5. Customer posts a normal message -> SSE should stream THIS customer message and ZERO secret working/ frames!
+      const custMsgRes = await fetch(`${base}/api/container/v1/projects/${project.id}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: custCookie },
+        body: JSON.stringify({ body: 'CUSTOMER_VISIBLE_PING_OK' }),
+      })
+      expect(custMsgRes.status).toBe(201)
+
+      // Wait briefly for SSE to deliver the customer message
+      for (let i = 0; i < 30; i += 1) {
+        if (sseChunks.join('').includes('CUSTOMER_VISIBLE_PING_OK')) break
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      sseAbort.abort()
+      await pumpSse
+
+      const sseText = sseChunks.join('')
+      expect(sseText).toContain('CUSTOMER_VISIBLE_PING_OK')
+      expect(sseText).not.toContain('SECRET_INTERNAL_COST_SHEET')
+      expect(sseText).not.toContain('SECRET_INTERNAL_SUMMARY')
+      expect(sseText).not.toContain('SECRET_MARGIN_42_PERCENT')
+      expect(sseText).not.toContain('SECRET_OPERATOR_NOTE')
+      expect(sseText).not.toContain('SECRET_TEAM_TRACE_INTERNAL')
+      expect(sseText).not.toContain('SECRET_STUDIO_STATUS_SUMMARY')
+      expect(sseText).not.toContain('event: studio_status')
+      expect(sseText).not.toContain('event: annotation_event')
+
+      // 6. Customer REST endpoints (/projects/:id, /events, /annotations) contain ZERO leaked working/ traces!
+      const [custDetailTxt, custEventsTxt, custAnnsTxt] = await Promise.all([
+        fetch(`${base}/api/container/v1/projects/${project.id}`, { headers: { Cookie: custCookie } }).then((r) =>
+          r.text(),
+        ),
+        fetch(`${base}/api/container/v1/projects/${project.id}/events`, { headers: { Cookie: custCookie } }).then((r) =>
+          r.text(),
+        ),
+        fetch(`${base}/api/container/v1/projects/${project.id}/annotations`, { headers: { Cookie: custCookie } }).then(
+          (r) => r.text(),
+        ),
+      ])
+      for (const blob of [custDetailTxt, custEventsTxt, custAnnsTxt]) {
+        expect(blob).not.toContain('SECRET_INTERNAL_COST_SHEET')
+        expect(blob).not.toContain('SECRET_INTERNAL_SUMMARY')
+        expect(blob).not.toContain('SECRET_MARGIN_42_PERCENT')
+        expect(blob).not.toContain('SECRET_OPERATOR_NOTE')
+        expect(blob).not.toContain('SECRET_TEAM_TRACE_INTERNAL')
+      }
+
+      // 7. Operator STILL sees all internal working/ files, events & annotations cleanly!
+      const opDetailTxt = await fetch(`${base}/api/container/v1/projects/${project.id}`, {
+        headers: { Cookie: founderCookie },
+      }).then((r) => r.text())
+      expect(opDetailTxt).toContain('SECRET_INTERNAL_COST_SHEET')
+      expect(opDetailTxt).toContain('SECRET_OPERATOR_NOTE')
     },
   )
 })

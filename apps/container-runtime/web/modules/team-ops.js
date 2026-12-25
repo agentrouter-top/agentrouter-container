@@ -90,8 +90,10 @@ function sanitizeSubagentToolChip(raw) {
 }
 
 const DELIVERABLE_ENUM_LABELS = {
+  primary: '主交付文件',
   primary_deliverable: '主交付文件',
   qa_report: '质量核验报告',
+  supporting: '配套附件',
   supporting_artifact: '配套附件',
   reference_template: '参考模板',
 }

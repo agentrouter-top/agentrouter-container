@@ -382,9 +382,17 @@ export async function tryRouteCustomerProjects(
     }
 
     if (method === 'GET' && rest === '/events/stream') {
-      await store.getProjectOrThrow(projectId, access)
+      const existingProj = await store.getProjectOrThrow(projectId, access)
       const afterSeq = parseCursor(url, req)
-      openSseStream(ctx, projectId, afterSeq, req, res)
+      openSseStream(
+        ctx,
+        projectId,
+        afterSeq,
+        req,
+        res,
+        access,
+        existingProj.deliveryReleaseMode ?? 'auto',
+      )
       return true
     }
 

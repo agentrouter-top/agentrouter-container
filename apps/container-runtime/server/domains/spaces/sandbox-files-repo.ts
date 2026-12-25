@@ -14,19 +14,11 @@ import {
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { mapSandboxFile, mapVaultItem, mapVaultProfile } from '../shared/mappers.ts'
-import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
-
-function shouldHideWorkingArea(
-  project: Project,
-  expectedSubject?: string | ProjectAccessContext,
-): boolean {
-  if (project.deliveryReleaseMode !== 'manual_release') return false
-  if (expectedSubject === undefined) return false
-  if (typeof expectedSubject === 'object' && expectedSubject.isExplicitOperator) {
-    return false
-  }
-  return true
-}
+import {
+  shouldHideWorkingArea,
+  type ProjectAccessContext,
+  type StoreDomainContext,
+} from '../shared/types.ts'
 
 export class SandboxFilesDomain {
   private readonly ctx: StoreDomainContext

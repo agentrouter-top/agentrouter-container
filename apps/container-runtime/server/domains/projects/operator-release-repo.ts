@@ -112,7 +112,9 @@ export class OperatorReleaseDomain {
       return res.rows[0]!
     })
     const enriched = await this.ctx.enrichProjectRows([updatedRow])
-    return { project: enriched[0]! }
+    const updated = enriched[0]!
+    this.ctx.eventsBus.emit(`release_mode:${projectId}`, updated.deliveryReleaseMode ?? 'auto')
+    return { project: updated }
   }
 
   async publishOperatorRelease(
@@ -277,22 +279,8 @@ export class OperatorReleaseDomain {
 
         const actorName = operator.name?.trim() || '专属交付团队'
         const deliveryMessage = body.message?.trim() || ''
-        let textEvent: ProjectEvent | null = null
-        if (deliveryMessage) {
-          const appendedText = await this.ctx.appendEventTx(
-            client,
-            project.id,
-            { role: 'agent', id: operator.subject, name: actorName },
-            {
-              kind: 'text',
-              body: deliveryMessage,
-              format: 'markdown',
-              attachments: [],
-              lane: 'frontdesk',
-            },
-          )
-          textEvent = appendedText.event
-        }
+        // Keep the delivery message cleanly on the deliverable_bundle card so it is not duplicated back-to-back.
+        const textEvent: ProjectEvent | null = null
 
         let nextActiveHoldId = project.activeHoldId
         let settledHoldId: string | undefined
