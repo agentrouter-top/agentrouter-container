@@ -633,6 +633,143 @@ describe('Developer-Customizable Plan Entitlements & Feature-Gate Platform Modul
         body: JSON.stringify({ body: 'Operator swarm run', collaborationMode: 'swarm' }),
       })
       expect(opSwarmRes.status).toBe(201)
+
+      // 10. SECURITY: Suspended org member IMMEDIATELY loses org plan entitlements even with stale user_billing_context!
+      const orgOwner = await registerUser(base, 'org_boss_ent', 'Org Boss')
+      const orgMember = await registerUser(base, 'org_emp_ent', 'Org Employee')
+
+      const orgCreateRes = await fetch(`${base}/api/container/v1/billing/organizations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: orgOwner.cookie },
+        body: JSON.stringify({ name: 'Acme Pro Org', switchContext: true }),
+      })
+      expect(orgCreateRes.status).toBe(201)
+      const { organization } = (await orgCreateRes.json()) as { organization: { id: string } }
+
+      const orgSubRes = await fetch(`${base}/api/container/v1/billing/subscriptions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: orgOwner.cookie },
+        body: JSON.stringify({ planId: 'pro_monthly', billingAccountId: organization.id, simulated: true }),
+      })
+      expect(orgSubRes.status).toBe(201)
+
+      const addMemRes = await fetch(
+        `${base}/api/container/v1/billing/organizations/${organization.id}/members`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: orgOwner.cookie },
+          body: JSON.stringify({ subject: orgMember.subject, role: 'member' }),
+        },
+      )
+      expect(addMemRes.status).toBe(201)
+
+      const switchCtxRes = await fetch(`${base}/api/container/v1/billing/context`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: orgMember.cookie },
+        body: JSON.stringify({ billingAccountId: organization.id }),
+      })
+      expect(switchCtxRes.status).toBe(200)
+
+      // Active org member inherits org's pro_monthly entitlements (swarm allowed)
+      const empProj = (
+        (await (
+          await fetch(`${base}/api/container/v1/projects`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: orgMember.cookie },
+            body: JSON.stringify({ title: 'Org Member Project', workflowMode: 'direct' }),
+          })
+        ).json()) as { project: { id: string } }
+      ).project
+      const activeEmpSwarm = await fetch(`${base}/api/container/v1/projects/${empProj.id}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: orgMember.cookie },
+        body: JSON.stringify({ body: 'Active org member swarm', collaborationMode: 'swarm' }),
+      })
+      expect(activeEmpSwarm.status).toBe(201)
+
+      // Org owner disables member (user_billing_context still points at org!) -> org entitlements revoked immediately!
+      const disableRes = await fetch(
+        `${base}/api/container/v1/billing/organizations/${organization.id}/members/${encodeURIComponent(orgMember.subject)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Cookie: orgOwner.cookie },
+          body: JSON.stringify({ status: 'disabled' }),
+        },
+      )
+      expect(disableRes.status).toBe(200)
+
+      const disabledMe = (await (
+        await fetch(`${base}/api/container/v1/me`, { headers: { Cookie: orgMember.cookie } })
+      ).json()) as { entitlements: { planId: string | null; values: Record<string, unknown> } }
+      expect(disabledMe.entitlements.planId).toBeNull()
+      expect(disabledMe.entitlements.values.collaborationModes).toEqual(['teamwork'])
+      expect(disabledMe.entitlements.values.maxActiveProjects).toBe(1)
+
+      const disabledEmpSwarm = await fetch(`${base}/api/container/v1/projects/${empProj.id}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: orgMember.cookie },
+        body: JSON.stringify({ body: 'Suspended member trying swarm', collaborationMode: 'swarm' }),
+      })
+      expect(disabledEmpSwarm.status).toBe(403)
+      const disabledEmpErr = (await disabledEmpSwarm.json()) as { error: string; requiredPlanId: string }
+      expect(disabledEmpErr.error).toBe('entitlement_required')
+      expect(disabledEmpErr.requiredPlanId).toBe('pro_monthly')
+    },
+  )
+
+  it(
+    'allows default collaborationMode="teamwork" on non-bid-delivery recipes (e.g. finance-copilot-v1) while still blocking "swarm" and honoring explicit developer restrictions',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-ent-nonbid-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_nonbid_test',
+        AUTH_MODE: 'dev_header',
+        CONTAINER_RECIPE: 'finance-copilot-v1',
+        MONTHLY_PLANS_JSON: JSON.stringify(DEVELOPER_PLANS),
+      })
+      cleanups.push(() => runtime.close())
+      const base = runtime.baseUrl
+
+      const proj = (
+        (await (
+          await fetch(`${base}/api/container/v1/projects`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Subject': 'fin_user_1' },
+            body: JSON.stringify({ title: 'Finance Project', workflowMode: 'direct' }),
+          })
+        ).json()) as { project: { id: string } }
+      ).project
+
+      // Default teamwork works out of the box on finance-copilot-v1!
+      const teamworkRes = await fetch(`${base}/api/container/v1/projects/${proj.id}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'fin_user_1' },
+        body: JSON.stringify({ body: 'Standard finance check', collaborationMode: 'teamwork' }),
+      })
+      expect(teamworkRes.status).toBe(201)
+
+      // Non-default swarm is properly blocked with 403 entitlement_required + auto requiredPlanId!
+      const swarmRes = await fetch(`${base}/api/container/v1/projects/${proj.id}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'fin_user_1' },
+        body: JSON.stringify({ body: 'Swarm finance check', collaborationMode: 'swarm' }),
+      })
+      expect(swarmRes.status).toBe(403)
+      expect((await swarmRes.json()) as Record<string, unknown>).toMatchObject({
+        error: 'entitlement_required',
+        featureKey: 'collaborationModes',
+        requestedValue: 'swarm',
+        requiredPlanId: 'pro_monthly',
+      })
     },
   )
 

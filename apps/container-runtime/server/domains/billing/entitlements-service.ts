@@ -48,56 +48,55 @@ interface DeclarativeRecipeEntitlementPreset {
   defaultEntitlements: EntitlementMap
 }
 
+const BASELINE_ENTITLEMENT_DEFINITIONS: readonly EntitlementDefinition[] = [
+  {
+    key: 'maxActiveProjects',
+    kind: 'limit',
+    label: '并行活跃工程数',
+    description: '同一账号同时保持活跃状态的工程上限（0 表示不限）',
+    defaultValue: 0,
+    unit: '个',
+  },
+  {
+    key: 'collaborationModes',
+    kind: 'enum_set',
+    label: 'AI 协作模式',
+    description: '可用的多专才协作编排模式',
+    defaultValue: ['teamwork'],
+    valueLabels: {
+      teamwork: '标准协同',
+      swarm: '专家团作战',
+    },
+  },
+  {
+    key: 'liveTeamBoard',
+    kind: 'boolean',
+    label: '实时团队看板',
+    description: '实时查看专才间交接、质检与协作动态',
+    defaultValue: false,
+  },
+]
+
+const BASELINE_DEFAULT_ENTITLEMENTS: EntitlementMap = {
+  maxActiveProjects: 0,
+  collaborationModes: ['teamwork'],
+  liveTeamBoard: false,
+}
+
 /**
- * Declarative per-recipe baseline entitlement presets.
+ * Optional declarative per-recipe entitlement presets extending baseline defaults.
  * Keeps recipe capabilities strictly as declarative data rather than engine hardcoding.
  * Developers can override any key or add brand-new custom keys via env/plan JSON config.
  */
 const RECIPE_ENTITLEMENT_PRESETS: Readonly<Record<string, DeclarativeRecipeEntitlementPreset>> = {
   'bid-delivery-v1': {
-    definitions: [
-      {
-        key: 'maxActiveProjects',
-        kind: 'limit',
-        label: '并行活跃工程数',
-        description: '同一账号同时保持活跃状态的工程上限（0 表示不限）',
-        defaultValue: 0,
-        unit: '个',
-      },
-      {
-        key: 'collaborationModes',
-        kind: 'enum_set',
-        label: 'AI 协作模式',
-        description: '可用的多专才协作编排模式',
-        defaultValue: ['teamwork'],
-        valueLabels: {
-          teamwork: '标准协同',
-          swarm: '专家团作战',
-        },
-      },
-      {
-        key: 'liveTeamBoard',
-        kind: 'boolean',
-        label: '实时团队看板',
-        description: '实时查看专才间交接、质检与协作动态',
-        defaultValue: false,
-      },
-    ],
+    definitions: [...BASELINE_ENTITLEMENT_DEFINITIONS],
     defaultEntitlements: {
       maxActiveProjects: 0,
       collaborationModes: ['teamwork'],
       liveTeamBoard: false,
     },
   },
-}
-
-const GENERIC_MAX_ACTIVE_PROJECTS_DEF: EntitlementDefinition = {
-  key: 'maxActiveProjects',
-  kind: 'limit',
-  label: '并行活跃工程数',
-  description: '同一账号同时保持活跃状态的工程上限（0 表示不限）',
-  defaultValue: 0,
-  unit: '个',
 }
 
 // Non-enumerable WeakMap keeps `RuntimeEntitlementsConfig` (including private `subjectOverrides`)
@@ -279,26 +278,15 @@ export function buildRuntimeEntitlementsConfig(options: {
   )
 
   const envMaxActiveProjects = Math.max(0, Math.floor(options.maxActiveProjectsPerAccount ?? 0))
-  const hasMaxActiveProjectsAnywhere =
-    envMaxActiveProjects > 0 ||
-    plans.some(
-      (p) =>
-        p.maxActiveProjects !== undefined ||
-        Object.prototype.hasOwnProperty.call(p.entitlements, 'maxActiveProjects'),
-    ) ||
-    Boolean(
-      envDefaultEntitlements &&
-        Object.prototype.hasOwnProperty.call(envDefaultEntitlements, 'maxActiveProjects'),
-    )
 
   const definitions = mergeDefinitions([
+    BASELINE_ENTITLEMENT_DEFINITIONS,
     preset?.definitions,
-    !preset && hasMaxActiveProjectsAnywhere ? [GENERIC_MAX_ACTIVE_PROJECTS_DEF] : undefined,
     defFromRawContainer,
     envDefinitions,
   ])
 
-  const defaultEntitlements: EntitlementMap = {}
+  const defaultEntitlements: EntitlementMap = cloneMap(BASELINE_DEFAULT_ENTITLEMENTS)
   for (const def of definitions) {
     defaultEntitlements[def.key] = cloneValue(def.defaultValue)
   }
@@ -412,14 +400,44 @@ export class EntitlementsService {
     subject: string,
     billingAccountIdOverride?: string | null,
   ): Promise<string | null> {
-    let billingAccountId = billingAccountIdOverride ?? null
+    let billingAccountId: string | null = null
+
+    if (billingAccountIdOverride) {
+      const verifiedOverride = await queryable.query(
+        `SELECT a.id
+         FROM billing_accounts a
+         LEFT JOIN billing_account_members m
+           ON m.billing_account_id = a.id AND m.subject = $2
+         WHERE a.id = $1
+           AND (
+             (a.type = 'personal' AND a.wallet_subject = $2)
+             OR (a.type = 'organization' AND m.status = 'active')
+           )
+         LIMIT 1`,
+        [billingAccountIdOverride, subject],
+      )
+      if (verifiedOverride.rows[0]?.id) {
+        billingAccountId = String(verifiedOverride.rows[0].id)
+      }
+    }
+
     if (!billingAccountId) {
       const ctxRes = await queryable.query(
-        `SELECT active_billing_account_id FROM user_billing_context WHERE subject = $1`,
+        `SELECT a.id
+         FROM user_billing_context u
+         INNER JOIN billing_accounts a ON a.id = u.active_billing_account_id
+         LEFT JOIN billing_account_members m
+           ON m.billing_account_id = a.id AND m.subject = $1
+         WHERE u.subject = $1
+           AND (
+             (a.type = 'personal' AND a.wallet_subject = $1)
+             OR (a.type = 'organization' AND m.status = 'active')
+           )
+         LIMIT 1`,
         [subject],
       )
-      if (ctxRes.rows[0]?.active_billing_account_id) {
-        billingAccountId = String(ctxRes.rows[0].active_billing_account_id)
+      if (ctxRes.rows[0]?.id) {
+        billingAccountId = String(ctxRes.rows[0].id)
       } else {
         const personalRes = await queryable.query(
           `SELECT id FROM billing_accounts WHERE type = 'personal' AND wallet_subject = $1 LIMIT 1`,

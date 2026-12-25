@@ -617,7 +617,9 @@ export async function tryRouteCustomerProjects(
           key: 'collaborationModes',
           requestedValue: requestedCollaborationMode,
         })
-        if (!decision.allowed) {
+        const allowFallbackTeamwork =
+          requestedCollaborationMode === 'teamwork' && decision.reason === 'entitlement_missing'
+        if (!decision.allowed && !allowFallbackTeamwork) {
           sendJson(res, 403, {
             error: 'entitlement_required',
             code: 'entitlement_required',
