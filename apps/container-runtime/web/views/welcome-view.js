@@ -21,6 +21,8 @@ export const WTG_CATEGORIES = [
 ]
 
 export function isDocStudioBlankProjectSupported() {
+  const explicitAllow = state.definition?.metadata?.storefront?.entryModes?.allowBlankProject
+  if (typeof explicitAllow === 'boolean') return explicitAllow
   return (
     state.definition?.canvasPolicy?.storefrontEnabled !== false &&
     state.definition?.canvasPluginId !== 'sheet'
@@ -29,7 +31,7 @@ export function isDocStudioBlankProjectSupported() {
 
 export function createWelcomeView(ctx) {
   function renderWelcomeTemplateGallery() {
-    if (ctx.financeStorefront?.renderWelcomeView()) {
+    if (ctx.financeStorefront?.renderWelcomeView() || ctx.storefront?.renderWelcomeView?.()) {
       el('btn-wtg-new-blank')?.classList.add('hidden')
       return
     }
