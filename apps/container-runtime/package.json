@@ -10,6 +10,7 @@
   },
   "scripts": {
     "start": "node server/index.ts",
+    "build:web": "node scripts/build-web-bundle.mjs",
     "build:vendors": "node scripts/build-web-vendors.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

@@ -2,6 +2,7 @@ node_modules/
 .data/
 ar-work/
 dist/
+apps/container-runtime/web/.dist/
 coverage/
 .env
 .env.*
