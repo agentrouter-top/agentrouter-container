@@ -22,6 +22,7 @@ import {
   mapBackgroundTasksToStudioStatus,
   mapSwarmLivePostToAgentEvent,
   mapSwarmLiveSnapshotToAgentEvent,
+  mapSwarmSnapshotToStudioStatus,
   mapToolCallToShortActionVerb,
   resolveRuntimePrimitive,
   sanitizeHonestTaskName,
@@ -392,6 +393,80 @@ describe('XuZhang V5 Live Telemetry — Deliverable 3: Multi-Primitive Live Shor
       expect(parsedSnap.postCount).toBe(2)
       expect(parsedSnap.overview.totalMilestones).toBe(3)
     }
+
+    // Live SwarmBoardRelay.pollOnce() must emit V5 `taskType: 'swarm_post'` JSON frames onto `postEvent`
+    const liveSwarmPosts = posted.filter(
+      (e) => e.payload.kind === 'team_activity' && e.payload.taskType === 'swarm_post',
+    )
+    expect(liveSwarmPosts).toHaveLength(2)
+    const seq2Wire = liveSwarmPosts.find(
+      (e) => e.payload.kind === 'team_activity' && e.payload.dispatchId === 'swarm_post_2',
+    )
+    expect(seq2Wire).toBeDefined()
+    if (seq2Wire?.payload.kind === 'team_activity') {
+      const parsedPost = JSON.parse(seq2Wire.payload.summary) as {
+        seq: number
+        time: string
+        who: string
+        tag: string
+        docJump?: { fileId?: string; path?: string; section?: string; page?: number }
+      }
+      expect(parsedPost.seq).toBe(2)
+      expect(parsedPost.time).toBe('02:02')
+      expect(parsedPost.who).toBe('norm-auditor')
+      expect(parsedPost.tag).toBe('pass')
+      expect(parsedPost.docJump).toEqual({
+        fileId: 'fil_doc_24',
+        path: '技术方案总稿_v2.4.docx',
+        section: '§4.2',
+        page: 86,
+      })
+    }
+
+    // StudioStatus contract: `waiting` -> `'queued'`, `swarm` coordinator/task -> `swarm|<postCount>`
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]!.specialists?.find((s) => s.role === 'main-drafter')?.state).toBe('queued')
+    expect(statuses[0]!.specialists?.find((s) => s.role === 'norm-auditor')?.state).toBe('working')
+    expect(statuses[0]!.specialists?.find((s) => s.role === 'coordinator')?.taskType).toBe('swarm|2')
+
+    const bgStatus = mapBackgroundTasksToStudioStatus(bgEvent!)
+    UpdateStudioStatusRequestSchema.parse(bgStatus)
+    expect(bgStatus.specialists?.find((s) => s.taskType === 'swarm|2')).toBeDefined()
+
+    const waitingTracker = new BackgroundTasksTracker()
+    waitingTracker.upsert({
+      taskId: 'ag_wait_1',
+      primitive: 'agent',
+      name: 'norm-auditor',
+      model: 'Claude Opus 5.5 (High)',
+      actionVerb: '等待回执中…',
+      state: 'waiting',
+      startedAt: '2026-12-26T02:01:00Z',
+      updatedAt: '2026-12-26T02:02:00Z',
+    })
+    const waitStatus = mapBackgroundTasksToStudioStatus(
+      waitingTracker.buildEventIfChanged('prj_v5_swarm', 'tk_w', '2026-12-26T02:02:00Z', true)!,
+    )
+    UpdateStudioStatusRequestSchema.parse(waitStatus)
+    expect(waitStatus.specialists?.[0]?.state).toBe('queued')
+    expect(waitStatus.specialists?.[0]?.taskType).toBe('agent|Claude Opus 5.5 (High)')
+
+    const directSnapStatus = mapSwarmSnapshotToStudioStatus({
+      swarmId: convId,
+      goalTitle: '南网标书口径与主文档',
+      mode: 'swarm',
+      activeCount: 0,
+      totalCount: 1,
+      rosterSnapshot: [
+        { name: 'norm-auditor', label: 'norm-auditor', role: '核查', model: 'Claude Opus 5.5 (High)', state: 'waiting' },
+      ],
+      threadsSnapshot: [],
+      latestPostSeq: 2,
+      postCount: 2,
+      updatedAt: '2026-12-26T02:02:45Z',
+    })
+    UpdateStudioStatusRequestSchema.parse(directSnapStatus)
+    expect(directSnapStatus.specialists?.[0]?.state).toBe('queued')
 
     const livePostEvent = mapSwarmLivePostToAgentEvent(convId, passPost!, { projectId: 'prj_v5_swarm' })
     PostAgentEventInputSchema.parse(livePostEvent)

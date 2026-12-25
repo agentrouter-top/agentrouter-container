@@ -426,7 +426,9 @@ describe('SwarmBoardRelay — sanitization, incremental tailing & budgets', () =
         (e) =>
           !(
             e.payload.kind === 'team_activity' &&
-            (e.payload.taskType === 'swarm_snapshot' || e.payload.taskType === 'background_tasks')
+            (e.payload.taskType === 'swarm_snapshot' ||
+              e.payload.taskType === 'swarm_post' ||
+              e.payload.taskType === 'background_tasks')
           ),
       )
       .map((e) => e.payload.kind)
@@ -440,6 +442,11 @@ describe('SwarmBoardRelay — sanitization, incremental tailing & budgets', () =
     expect(
       postedEvents.some(
         (e) => e.payload.kind === 'team_activity' && e.payload.taskType === 'swarm_snapshot',
+      ),
+    ).toBe(true)
+    expect(
+      postedEvents.some(
+        (e) => e.payload.kind === 'team_activity' && e.payload.taskType === 'swarm_post',
       ),
     ).toBe(true)
     expect(

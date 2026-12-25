@@ -652,11 +652,13 @@ export function mapCliActionToAgentEvent(
     typeof event.durationMs === 'number' && Number.isFinite(event.durationMs)
       ? String(Math.max(0, Math.round(event.durationMs)))
       : ''
+  const wireVerb = event.processVerb || event.verb
+  const wireTarget = event.processTarget || event.target
   const targetScope = event.processKind
-    ? `${event.processKind}|${event.status}|${event.verb}|${durMsStr}`.slice(0, 256)
-    : `${event.category}|${event.verb}${durMsStr ? `|${durMsStr}` : ''}`.slice(0, 256)
-  const targetSection = event.target.slice(0, 256)
-  const headline = (event.summary || `${event.verb} ${event.target}`).trim()
+    ? `${event.processKind}|${event.status}|${wireVerb}|${durMsStr}`.slice(0, 256)
+    : `${event.category}|${wireVerb}${durMsStr ? `|${durMsStr}` : ''}`.slice(0, 256)
+  const targetSection = wireTarget.slice(0, 256)
+  const headline = (event.summary || `${wireVerb} ${wireTarget}`).trim()
   const fullSummary = (event.detail && !headline.includes(event.detail) ? `${headline}\n${event.detail}` : headline).slice(0, 2000)
   const taskType =
     event.processKind === 'canvas_focus'

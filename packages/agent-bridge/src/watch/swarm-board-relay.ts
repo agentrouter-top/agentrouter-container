@@ -43,6 +43,7 @@ import {
   BackgroundTasksTracker,
   ProcessLifecycleReducer,
   buildSwarmBoardLivePayload,
+  buildSwarmBoardLivePostItem,
   extractSubagentActionHintsFromOutput,
   formatHonestModelDisplayName,
   mapBackgroundTasksToAgentEvent,
@@ -986,12 +987,17 @@ export function mapSwarmSnapshotToStudioStatus(
           ? ('working' as const)
           : member.state === 'done'
             ? ('done' as const)
-            : member.state === 'error'
-              ? ('error' as const)
-              : ('idle' as const),
+            : member.state === 'waiting'
+              ? ('queued' as const)
+              : member.state === 'error'
+                ? ('error' as const)
+                : ('idle' as const),
       dispatchId: (member.lastPostAt ?? snapshot.updatedAt).slice(0, 128),
       waveId,
-      taskType: `${snapshot.mode}|${modelStr}`.slice(0, 64),
+      taskType:
+        snapshot.mode === 'swarm' && member.name === 'coordinator'
+          ? `swarm|${snapshot.postCount ?? snapshot.latestPostSeq ?? 0}`.slice(0, 64)
+          : `${snapshot.mode}|${modelStr}`.slice(0, 64),
       summary: actionVerb.slice(0, 200),
       updatedAt: snapshot.updatedAt,
     }
@@ -1538,6 +1544,34 @@ export class SwarmBoardRelay {
             delivered = true
           } catch (err) {
             this.onLog?.('WARN', 'swarm_board_post_event_failed', {
+              projectId: this.projectId,
+              seq: event.post.seq,
+              error: err instanceof Error ? err.message.slice(0, 160) : String(err),
+            })
+          }
+        }
+        const livePost = buildSwarmBoardLivePostItem(
+          {
+            ...event.post,
+            isStall: this.stallPostSeqs.has(event.post.seq),
+          },
+          { knownFileNames: this.knownFileNames, nowMs: this.now() },
+        )
+        const mappedLivePost = mapSwarmLivePostToAgentEvent(event.swarmId, livePost, {
+          projectId: this.projectId,
+        })
+        const filteredLivePost = filterOutboundTurnEvent(
+          mappedLivePost,
+          this.cliStreamProfile,
+          this.turnBudget,
+          { secrets: this.secrets },
+        )
+        if (filteredLivePost) {
+          try {
+            await this.client.postEvent(this.projectId, filteredLivePost)
+            delivered = true
+          } catch (err) {
+            this.onLog?.('WARN', 'swarm_live_post_event_failed', {
               projectId: this.projectId,
               seq: event.post.seq,
               error: err instanceof Error ? err.message.slice(0, 160) : String(err),
@@ -2434,6 +2468,7 @@ export class LiveTurnActivityRelay {
     const verb = reducedProcess?.verb || tracked.verb
     const target = reducedProcess?.target || tracked.target
     const summary = reducedProcess?.summary || `${verb} ${target}`.trim()
+    const preserveLegacyActionVerb = tracked.processKind === 'read'
 
     const actionEvent: CliActionEvent = {
       kind: 'cli_action',
@@ -2443,8 +2478,10 @@ export class LiveTurnActivityRelay {
       actionId: tracked.actionId,
       category: tracked.category,
       ...(tracked.processKind ? { processKind: tracked.processKind } : {}),
-      verb: tracked.verb,
-      target: tracked.target,
+      ...(reducedProcess?.verb ? { processVerb: reducedProcess.verb } : {}),
+      ...(reducedProcess?.target ? { processTarget: reducedProcess.target } : {}),
+      verb: preserveLegacyActionVerb ? tracked.verb : verb,
+      target: preserveLegacyActionVerb ? tracked.target : target,
       summary,
       ...(tracked.detail ? { detail: tracked.detail } : {}),
       status,

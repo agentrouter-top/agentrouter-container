@@ -2841,7 +2841,7 @@ export class AgentWatchDaemon {
         summary:
           collaborationMode === 'swarm'
             ? '正在唤醒专家团协同中枢…'
-            : '正在唤醒专属顾问…',
+            : '正在唤醒工作引擎…',
         lane,
         budget: turnBudget,
       })

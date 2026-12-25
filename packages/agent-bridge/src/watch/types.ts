@@ -72,6 +72,8 @@ export interface CliActionEvent {
   actionId: string
   category: CliActionCategory
   processKind?: ProcessEventKind
+  processVerb?: string
+  processTarget?: string
   verb: string
   target: string
   summary?: string

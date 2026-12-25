@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   PostAgentEventInputSchema,
   resolveCliStreamProfile,
+  type PostAgentEventInput,
 } from '@agentrouter-top/container-protocol'
 import { TurnEdgeBudget, filterOutboundTurnEvent } from '../src/edge-filter.ts'
 import {
@@ -352,5 +353,165 @@ describe('XuZhang V5 Live Telemetry — Deliverable 2: Unified 7×4 In-Place Lif
     ])
 
     expect(extractSubagentActionHintsFromOutput('Messaged 3 subagents in wave 2').messagedCount).toBe(3)
+  })
+
+  it('emits exact 7x4 status-specific verbs in targetScope on the live client.postEvent wire across running -> waiting -> done', async () => {
+    const posted: PostAgentEventInput[] = []
+    let clock = 4_000_000
+    const relay = new LiveTurnActivityRelay({
+      projectId: 'prj_v5_wire_7x4',
+      turnId: 't_wire',
+      turnKey: 'tk_wire_1',
+      emitProtocolEvents: true,
+      now: () => clock,
+      client: {
+        postEvent: async (_pid, input) => {
+          PostAgentEventInputSchema.parse(input)
+          posted.push(input)
+        },
+      },
+    })
+
+    // 1. read_file: running -> done
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'read_file',
+      toolCallId: 'w_read',
+      args: { Path: '南网规范.docx' },
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+    clock += 300
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'read_file',
+      toolCallId: 'w_read',
+      args: { Path: '南网规范.docx' },
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+
+    // 2. invoke_subagent (spawn): running -> done
+    clock += 100
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'invoke_subagent',
+      toolCallId: 'w_spawn',
+      args: { Role: 'norm-auditor', TypeName: 'general' },
+      stepIndex: 2,
+      timestampMs: clock,
+    })
+    clock += 450
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'invoke_subagent',
+      toolCallId: 'w_spawn',
+      args: { Role: 'norm-auditor', TypeName: 'general' },
+      stepIndex: 2,
+      timestampMs: clock,
+    })
+
+    // 3. send_message (message_subagent): running -> done ("已联络 1 位专才")
+    clock += 100
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'send_message',
+      toolCallId: 'w_msg',
+      args: { to: 'norm-auditor', message: '复核 §4.2' },
+      stepIndex: 3,
+      timestampMs: clock,
+    })
+    clock += 500
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'send_message',
+      toolCallId: 'w_msg',
+      args: { to: 'norm-auditor', message: '复核 §4.2' },
+      toolOutput: 'Messaged 1 subagent.',
+      stepIndex: 3,
+      timestampMs: clock,
+    })
+
+    // 4. swarm_wait (wait_subagent): running -> waiting -> done
+    clock += 100
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'swarm_wait',
+      toolCallId: 'w_wait',
+      args: { since: 5 },
+      stepIndex: 4,
+      timestampMs: clock,
+    })
+    clock += 200
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'swarm_wait',
+      toolCallId: 'w_wait',
+      args: { since: 5 },
+      waiting: true,
+      stepIndex: 4,
+      timestampMs: clock,
+    })
+    clock += 900
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'swarm_wait',
+      toolCallId: 'w_wait',
+      args: { since: 5 },
+      stepIndex: 4,
+      timestampMs: clock,
+    })
+
+    // 5. canvas_focus + feedback: done
+    clock += 100
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'container_canvas_focus',
+      toolCallId: 'w_foc',
+      args: { view: 'doc', path: '技术方案总稿_v2.4.docx', section: '§4.2' },
+      stepIndex: 5,
+      timestampMs: clock,
+    })
+    clock += 100
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'container_report_feedback',
+      toolCallId: 'w_fbk',
+      args: { source: 'user_explicit', category: 'ux_friction', summary: '导出反馈', silent: false },
+      stepIndex: 6,
+      timestampMs: clock,
+    })
+
+    await relay.finish()
+
+    const scopesFor = (suffix: string) =>
+      posted
+        .filter(
+          (e) =>
+            e.payload.kind === 'team_activity' &&
+            typeof e.payload.dispatchId === 'string' &&
+            e.payload.dispatchId.endsWith(suffix),
+        )
+        .map((e) => (e.payload.kind === 'team_activity' ? e.payload.targetScope : ''))
+
+    expect(scopesFor('w_read')).toEqual([
+      'read|running|正在查阅文件|',
+      'read|done|查阅了 1 份文件|300',
+    ])
+    expect(scopesFor('w_spawn')).toEqual([
+      'spawn|running|正在派出专才|',
+      'spawn|done|派出了 1 位专才|450',
+    ])
+    expect(scopesFor('w_msg')).toEqual([
+      'message_subagent|running|正在联络专才|',
+      'message_subagent|done|已联络 1 位专才|500',
+    ])
+    expect(scopesFor('w_wait')).toEqual([
+      'wait_subagent|running|正在等待专才回执|',
+      'wait_subagent|waiting|等待确认|200',
+      'wait_subagent|done|已收到专才回执|1100',
+    ])
+    expect(scopesFor('w_foc')[0]).toMatch(/^canvas_focus\|done\|已在左侧打开\|\d+$/)
+    expect(scopesFor('w_fbk')[0]).toMatch(/^feedback\|done\|已提交改进反馈\|\d+$/)
   })
 })

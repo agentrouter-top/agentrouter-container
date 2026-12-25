@@ -65,6 +65,46 @@ export function extractDocJumpFromText(
   }
 }
 
+export interface BuildSwarmLivePostItemInput {
+  seq: number
+  fromAgent: string
+  fromLabel: string
+  toAgents: readonly string[]
+  toLabels: readonly string[]
+  tag: 'handoff' | 'challenge' | 'fix' | 'verified' | 'done' | 'update'
+  summary: string
+  timestamp: string
+  isStall?: boolean
+}
+
+/** Build a single `SwarmBoardLivePostItem` with HH:MM clock, relative age, tag, preview & docJump. */
+export function buildSwarmBoardLivePostItem(
+  p: BuildSwarmLivePostItemInput,
+  options: { knownFileNames?: ReadonlyMap<string, string>; nowMs?: number } = {},
+): SwarmBoardLivePostItem {
+  const nowMs = options.nowMs ?? Date.now()
+  const mappedTag: SwarmBoardLivePostItem['tag'] = p.isStall
+    ? 'stall'
+    : p.tag === 'verified'
+      ? 'pass'
+      : p.tag === 'update'
+        ? ''
+        : p.tag
+  const mentionPrefix = p.toAgents.length > 0 ? `@${p.toAgents[0]} ` : ''
+  const docJump = extractDocJumpFromText(p.summary, options.knownFileNames)
+  return {
+    seq: p.seq,
+    time: formatCliHHMM(p.timestamp),
+    fullTime: p.timestamp,
+    who: sanitizeHonestTaskName(p.fromAgent, p.fromLabel || p.fromAgent),
+    ago: formatRelativeAgo(p.timestamp, nowMs),
+    tag: mappedTag,
+    preview: truncateChars(`${mentionPrefix}${p.summary}`.trim(), 120),
+    detail: p.summary,
+    ...(docJump ? { docJump } : {}),
+  }
+}
+
 export interface BuildSwarmLivePayloadInput {
   swarmId: string
   title: string
@@ -84,17 +124,7 @@ export interface BuildSwarmLivePayloadInput {
     lastPostAt?: string
   }>
   completedFolded?: readonly string[]
-  posts: ReadonlyArray<{
-    seq: number
-    fromAgent: string
-    fromLabel: string
-    toAgents: readonly string[]
-    toLabels: readonly string[]
-    tag: 'handoff' | 'challenge' | 'fix' | 'verified' | 'done' | 'update'
-    summary: string
-    timestamp: string
-    isStall?: boolean
-  }>
+  posts: ReadonlyArray<BuildSwarmLivePostItemInput>
   knownFileNames?: ReadonlyMap<string, string>
   nowMs?: number
 }
@@ -136,28 +166,9 @@ export function buildSwarmBoardLivePayload(input: BuildSwarmLivePayloadInput): S
     })
   }
 
-  const posts: SwarmBoardLivePostItem[] = input.posts.slice(-30).map((p) => {
-    const mappedTag: SwarmBoardLivePostItem['tag'] = p.isStall
-      ? 'stall'
-      : p.tag === 'verified'
-        ? 'pass'
-        : p.tag === 'update'
-          ? ''
-          : p.tag
-    const mentionPrefix = p.toAgents.length > 0 ? `@${p.toAgents[0]} ` : ''
-    const docJump = extractDocJumpFromText(p.summary, input.knownFileNames)
-    return {
-      seq: p.seq,
-      time: formatCliHHMM(p.timestamp),
-      fullTime: p.timestamp,
-      who: sanitizeHonestTaskName(p.fromAgent, p.fromLabel || p.fromAgent),
-      ago: formatRelativeAgo(p.timestamp, nowMs),
-      tag: mappedTag,
-      preview: truncateChars(`${mentionPrefix}${p.summary}`.trim(), 120),
-      detail: p.summary,
-      ...(docJump ? { docJump } : {}),
-    }
-  })
+  const posts: SwarmBoardLivePostItem[] = input.posts
+    .slice(-30)
+    .map((p) => buildSwarmBoardLivePostItem(p, { knownFileNames: input.knownFileNames, nowMs }))
 
   return {
     swarmId: input.swarmId,

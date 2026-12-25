@@ -20,12 +20,14 @@ import {
 import { formatCliHHMM } from './swarm-live-payload.ts'
 export {
   buildSwarmBoardLivePayload,
+  buildSwarmBoardLivePostItem,
   extractDocJumpFromText,
   formatCliHHMM,
   formatRelativeAgo,
   mapSwarmLivePostToAgentEvent,
   mapSwarmLiveSnapshotToAgentEvent,
   type BuildSwarmLivePayloadInput,
+  type BuildSwarmLivePostItemInput,
 } from './swarm-live-payload.ts'
 import type {
   BackgroundTaskItem,
@@ -497,8 +499,11 @@ export function mapBackgroundTasksToStudioStatus(
     : `turn_${event.turnKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`
 
   const specialists = event.tasks.slice(0, 24).map((task) => {
-    const modelOrClock = task.model ?? ''
-    const encodedTaskType = `${task.primitive}|${modelOrClock}`.slice(0, 64)
+    const modelOrCount =
+      task.primitive === 'swarm' && task.swarm
+        ? String(task.swarm.postCount)
+        : (task.model ?? '')
+    const encodedTaskType = `${task.primitive}|${modelOrCount}`.slice(0, 64)
     return {
       role: task.taskId.slice(0, 64),
       label: task.name.slice(0, 120),
@@ -506,7 +511,7 @@ export function mapBackgroundTasksToStudioStatus(
         task.state === 'running'
           ? ('working' as const)
           : task.state === 'waiting'
-            ? ('reviewing' as const)
+            ? ('queued' as const)
             : ('done' as const),
       dispatchId: task.startedAt.slice(0, 128),
       waveId: safeWaveId,
