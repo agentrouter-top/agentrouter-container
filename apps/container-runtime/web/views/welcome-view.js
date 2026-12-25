@@ -2,7 +2,7 @@
 
 import * as api from '../modules/api.js'
 import { isActiveProjectLimitError } from '../kit/preview-switcher-kit.js'
-import { state, syncChatAndPreviewProject } from '../modules/state.js'
+import { setActiveLeftTab, setActiveSpace, state, syncChatAndPreviewProject } from '../modules/state.js'
 import { selectReturningUserState } from '../modules/storefront.js'
 import {
   STARTER_TEMPLATES,
@@ -241,7 +241,7 @@ export function createWelcomeView(ctx) {
       await ctx.ensureGuestAuthenticated()
       const cleanTitle = String(customTitle || '').trim() || '未命名空白项目'
 
-      const created = await api.createProject({
+      const created = await api.createZeroFileProject({
         title: cleanTitle,
         workflowMode: 'direct',
         intakeData: { entry: 'blank_project' },
@@ -256,6 +256,8 @@ export function createWelcomeView(ctx) {
       ctx.workspaceCanvas?.close()
 
       syncChatAndPreviewProject({ project, files: [], annotations: [], masterDoc: null })
+      setActiveSpace('repo')
+      setActiveLeftTab('brief')
       ctx.seenTimelineProjectId = null
       ctx.seenTimelineEventKeys.clear()
       rememberActiveProjectId(project.id)
@@ -454,8 +456,23 @@ export function createWelcomeView(ctx) {
     } else if (state.me?.deliveryReleaseMode === 'manual_release' && isDocStudioBlankProjectSupported()) {
       await ctx.openDropIntakeView()
     } else {
+      if (state.me?.authenticated && typeof ctx.refreshPersonalSpaceFiles === 'function') {
+        await ctx.refreshPersonalSpaceFiles().catch(() => null)
+      }
       await startFreshConsultationView()
     }
+    ctx.syncV5Shell?.()
+  }
+
+  function renderV5EmptyWorkspace(targetEl = null) {
+    const v5 = ctx.v5Shell || (typeof window !== 'undefined' ? window.__v5Shell : null)
+    if (!v5) return false
+    if (targetEl) {
+      v5.renderEmptyWorkspaceInto(targetEl)
+    } else {
+      v5.sync()
+    }
+    return true
   }
 
   function bindWelcomeListeners() {
@@ -482,8 +499,10 @@ export function createWelcomeView(ctx) {
 
   return {
     renderWelcomeTemplateGallery,
+    renderV5EmptyWorkspace,
     startFreshConsultationView,
     startBlankProject,
+    startZeroFileProject: startBlankProject,
     startProjectFromTemplate,
     startFinanceStarterProject,
     enterWorkroomSmart,

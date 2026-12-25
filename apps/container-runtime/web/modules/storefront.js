@@ -13,6 +13,7 @@ import {
   deriveStageDisplayLabel,
   formatFullTime,
   isProjectClosed,
+  state,
 } from './state.js'
 import { STARTER_TEMPLATES } from './templates.js'
 
@@ -250,7 +251,54 @@ export function createStorefrontController({
   onEnterWorkroom,
   onResumeProject,
   onUseCaseTemplate,
+  onOpenIdentityDialog,
 } = {}) {
+  function openLandingIdentityDialog(mode = 'login') {
+    if (typeof onOpenIdentityDialog === 'function') {
+      onOpenIdentityDialog(mode)
+      return true
+    }
+    const v5Shell = typeof window !== 'undefined' ? window.__v5Shell : null
+    if (v5Shell && typeof v5Shell.openIdentityDialog === 'function') {
+      v5Shell.openIdentityDialog(mode)
+      return true
+    }
+    return false
+  }
+
+  function ensureLandingLoginButton(me = state.me) {
+    if (typeof document === 'undefined') return null
+    const navLinks = document.querySelector('#layer-storefront .sf-nav-links')
+    const workroomBtn = document.getElementById('btn-nav-workroom')
+    if (!navLinks || !workroomBtn) return null
+
+    let loginBtn = document.getElementById('btn-landing-login')
+    if (!loginBtn) {
+      loginBtn = document.createElement('button')
+      loginBtn.id = 'btn-landing-login'
+      loginBtn.type = 'button'
+      loginBtn.className = 'sf-nav-login-btn'
+      loginBtn.textContent = '登录'
+      loginBtn.addEventListener('click', () => {
+        if (!openLandingIdentityDialog('login')) {
+          onEnterWorkroom?.()
+        }
+      })
+      navLinks.insertBefore(loginBtn, workroomBtn)
+    }
+
+    const isSignedInAccount = Boolean(me?.authenticated && !me?.isGuest)
+    loginBtn.classList.toggle('hidden', isSignedInAccount)
+    return loginBtn
+  }
+
+  function handleEnterWorkroomWithAuth() {
+    if (!state.me?.authenticated && openLandingIdentityDialog('login')) {
+      return
+    }
+    onEnterWorkroom?.()
+  }
+
   const engine = createStorefrontEngine({
     manifest: BID_DELIVERY_STOREFRONT_MANIFEST,
     heroStageFactory: (stageEl, opts) =>
@@ -266,18 +314,27 @@ export function createStorefrontController({
     },
     callbacks: {
       onStartProject,
-      onEnterWorkroom,
+      onEnterWorkroom: handleEnterWorkroomWithAuth,
       onResumeProject,
       onUseCaseTemplate,
     },
   })
 
+  ensureLandingLoginButton(state.me)
+
   return {
-    showStorefront: engine.showStorefront,
+    showStorefront: (showOpts) => {
+      ensureLandingLoginButton(state.me)
+      return engine.showStorefront(showOpts)
+    },
     showWorkroom: engine.showWorkroom,
     openCaseModal: engine.openCaseModal,
     closeCaseModal: engine.closeCaseModal,
-    updateReturningUserView: engine.updateReturningUserView,
+    updateReturningUserView: (viewArgs = {}) => {
+      ensureLandingLoginButton(viewArgs?.me || state.me)
+      return engine.updateReturningUserView(viewArgs)
+    },
+    openIdentityDialog: openLandingIdentityDialog,
     renderWelcomeView: engine.renderWelcomeView,
     getViewModel: engine.getViewModel,
     applyDefinition: engine.applyDefinition,

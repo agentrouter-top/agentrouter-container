@@ -471,6 +471,14 @@ export function createDropIntakeView(ctx) {
     })
   }
 
+  async function uploadFilesToPersonalSpace(rawFiles) {
+    const v5 = ctx.v5Shell || (typeof window !== 'undefined' ? window.__v5Shell : null)
+    if (v5 && typeof v5.uploadFilesToPersonalSpace === 'function') {
+      return v5.uploadFilesToPersonalSpace(rawFiles)
+    }
+    return api.uploadPersonalSpaceFiles(rawFiles, { maxFileBytes: getMaxUploadFileBytes() })
+  }
+
   return {
     syncDropIntakeFooterLinks,
     renderDropIntakeFileList,
@@ -479,5 +487,6 @@ export function createDropIntakeView(ctx) {
     openDropIntakeView,
     handleDropIntakeSubmit,
     bindDropIntakeListeners,
+    uploadFilesToPersonalSpace,
   }
 }
