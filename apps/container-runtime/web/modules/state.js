@@ -128,6 +128,7 @@ export function hasActiveMonthlyPass(billing = state.billing) {
 }
 
 export function isProjectQuotaBlocked(project) {
+  if (isManualReleaseProject(project)) return false
   const summary = getUsageSummary(project)
   if (!summary) return false
   return (

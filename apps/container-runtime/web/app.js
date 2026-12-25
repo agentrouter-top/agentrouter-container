@@ -722,9 +722,10 @@ function renderQuotaSurfaces() {
   }
   const activeProj = state.activeProject
   const usageSummary = activeProj ? getUsageSummary(activeProj) : null
+  const suppressQuotaBanner = isManualReleaseProject(activeProj)
   renderQuotaBanner(el('quota-banner'), {
-    project: state.viewMode === 'workroom' ? activeProj : null,
-    usageSummary: state.viewMode === 'workroom' ? usageSummary : null,
+    project: state.viewMode === 'workroom' && !suppressQuotaBanner ? activeProj : null,
+    usageSummary: state.viewMode === 'workroom' && !suppressQuotaBanner ? usageSummary : null,
     definition: state.definition,
     billing: state.billing,
     onOpenUsageDetails: () => openStudioProgressDrawer('project'),
