@@ -4,6 +4,19 @@
 import * as api from '../modules/api.js'
 import { renderInteractiveCard } from '../modules/cards.js'
 import {
+  DEFAULT_WATERFALL_VARIANT,
+  applyWaterfallProgressiveReveal,
+  applyWaterfallVariant,
+  buildWaterfallSpeakerKey,
+  createWaterfallActionGroup,
+  createWaterfallMessageContainer,
+  createWaterfallMetaHeader,
+  createWaterfallOptionStrip,
+  extractInlineActionBeat,
+  isInlineActionEventKind,
+  normalizeWaterfallVariant,
+} from '../kit/elements/waterfall-feed.js'
+import {
   formatBytes,
   formatTime,
   formatYuanShort,
@@ -32,7 +45,36 @@ import {
 import { isAutoVoicePlaceholderBody, renderFormattedText } from './workroom-view.js'
 
 export function createTimelineRenderer(ctx) {
-  function renderTextEventBody(row, evt, role, payload, fileNameMap) {
+  function resolveWaterfallVariant() {
+    return normalizeWaterfallVariant(
+      ctx.waterfallVariant ||
+        state.timelineVariant ||
+        state.definition?.uiPolicy?.timelineVariant ||
+        DEFAULT_WATERFALL_VARIANT,
+    )
+  }
+
+  function triggerWaterfallOption(option) {
+    const promptText = String(option?.prompt || option?.label || option?.text || '').trim()
+    if (!promptText) return
+    ctx.setComposerMode?.('text')
+    const input = el('chat-input')
+    const canSendImmediately =
+      typeof ctx.handleSendTextMessage === 'function' &&
+      !ctx.sendingMessage &&
+      !(input && input.disabled)
+    if (canSendImmediately) {
+      if (input) input.value = promptText
+      void ctx.handleSendTextMessage(promptText)
+      return
+    }
+    if (input) {
+      input.value = promptText
+      if (!input.disabled) input.focus()
+    }
+  }
+
+  function renderTextEventBody(row, evt, role, lane, payload, fileNameMap, { isNewRow = false } = {}) {
     const attachments = payload.attachments || []
     const voiceAtts = attachments.filter(isVoiceAttachment)
     const fileAtts = attachments.filter((a) => !isVoiceAttachment(a))
@@ -56,11 +98,20 @@ export function createTimelineRenderer(ctx) {
       cleanBody = cleanBody.replace(/^已回执[：:]\s*/, '')
     }
 
-    if (!suppressTextBubble || fileAtts.length > 0) {
-      const bubble = document.createElement('div')
-      bubble.className = 'msg-bubble'
+    const rawOptions = Array.isArray(payload.meta?.quickOptions)
+      ? payload.meta.quickOptions
+      : Array.isArray(payload.meta?.options)
+        ? payload.meta.options
+        : []
+
+    if (!suppressTextBubble || fileAtts.length > 0 || (role === 'agent' && rawOptions.length > 0)) {
+      const { bubbleEl, bodyEl } = createWaterfallMessageContainer({
+        role,
+        lane,
+        timeText: formatTime(evt.createdAt),
+      })
       if (!suppressTextBubble && cleanBody) {
-        renderFormattedText(bubble, cleanBody)
+        renderFormattedText(bodyEl, cleanBody)
       }
       if (fileAtts.length > 0 && state.activeProjectId) {
         const attWrap = document.createElement('div')
@@ -83,9 +134,22 @@ export function createTimelineRenderer(ctx) {
           }
           attWrap.appendChild(a)
         }
-        bubble.appendChild(attWrap)
+        bodyEl.appendChild(attWrap)
       }
-      row.appendChild(bubble)
+      if (role === 'agent' && rawOptions.length > 0) {
+        const optionStrip = createWaterfallOptionStrip({
+          items: rawOptions,
+          onSelect: triggerWaterfallOption,
+        })
+        if (optionStrip) bodyEl.appendChild(optionStrip)
+      }
+      if (role === 'agent' && isNewRow) {
+        const reveal = applyWaterfallProgressiveReveal(bodyEl, { isNew: true })
+        if (reveal.animatedCount > 0) {
+          row.classList.add('wf-has-progressive-reveal')
+        }
+      }
+      row.appendChild(bubbleEl)
     }
 
     // Proactive Starter Template Quick-Open Card (prominent 1-tap open on mobile; quiet bar on desktop)
@@ -389,6 +453,9 @@ export function createTimelineRenderer(ctx) {
     const timelineEl = el('timeline')
     ctx.renderComposerRetryBar()
     if (!timelineEl) return
+    const variant = resolveWaterfallVariant()
+    applyWaterfallVariant(timelineEl, variant)
+
     const scrollBox = el('timeline-scroll')
     const wasNearBottom = scrollBox
       ? scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight <= 140
@@ -407,6 +474,8 @@ export function createTimelineRenderer(ctx) {
     for (const f of state.activeFiles || []) {
       if (f?.id && f?.filename) fileNameMap.set(f.id, f.filename)
     }
+
+    const specialistDir = resolveSpecialistDirectory(state.definition, state.studioStatus, state.events)
 
     const respondedCardIds = new Set()
     for (const evt of state.events) {
@@ -440,10 +509,60 @@ export function createTimelineRenderer(ctx) {
       frag.appendChild(ctx.buildConciergeReceiptCard())
     }
 
+    let lastSpeakerKey = null
+    let pendingActionBeats = []
+    let pendingActionHasNew = false
+
+    const flushPendingActionBeats = ({ trailing = false } = {}) => {
+      if (pendingActionBeats.length === 0) return
+      let beatsToRender = pendingActionBeats
+      if (trailing) {
+        const traceEl = el('team-activity-trace')
+        const hasVisibleBottomTrace = Boolean(
+          traceEl && !traceEl.classList.contains('hidden') && traceEl.childNodes.length > 0,
+        )
+        if (hasVisibleBottomTrace) {
+          beatsToRender = pendingActionBeats.filter((b) => !b.isToolActivity)
+        }
+      }
+      if (beatsToRender.length > 0) {
+        const groupEl = createWaterfallActionGroup(beatsToRender, {
+          isNew: pendingActionHasNew,
+          onOpenFile: (fileId) => ctx.openFileInWorkspaceCanvas?.(fileId),
+        })
+        if (groupEl) frag.appendChild(groupEl)
+      }
+      pendingActionBeats = []
+      pendingActionHasNew = false
+    }
+
     for (const evt of state.events) {
       const role = evt.actor?.role || 'system'
       const payload = evt.payload
       const lane = payload?.lane || (role === 'agent' ? 'frontdesk' : role)
+
+      const evtKey =
+        evt.seq != null ? `seq:${evt.seq}` : evt.id ? `id:${evt.id}` : null
+      const isNewRow = Boolean(evtKey && !isInitialProjectRender && !ctx.seenTimelineEventKeys.has(evtKey))
+      if (evtKey) ctx.seenTimelineEventKeys.add(evtKey)
+
+      if (isInlineActionEventKind(payload?.kind)) {
+        const beat = extractInlineActionBeat(evt, {
+          sanitizeText: (raw) =>
+            sanitizeCustomerText(raw, {
+              fileMap: fileNameMap,
+              stripMdExt: true,
+              definition: state.definition,
+            }),
+          resolveRoleLabel: (r) => specialistDir.get(r)?.label || null,
+          fileNameMap,
+        })
+        if (beat) {
+          pendingActionBeats.push({ ...beat, isNew: isNewRow })
+          if (isNewRow) pendingActionHasNew = true
+        }
+        continue
+      }
 
       if (isNonChatEventKind(payload?.kind)) {
         continue
@@ -455,6 +574,8 @@ export function createTimelineRenderer(ctx) {
         if (payload.stageId !== 'project.purged' && payload.stageId !== 'project.completed') {
           continue
         }
+        flushPendingActionBeats({ trailing: false })
+        lastSpeakerKey = null
         const pill = document.createElement('div')
         pill.className = 'milestone-pill'
         pill.dataset.eventSeq = String(evt.seq)
@@ -465,6 +586,8 @@ export function createTimelineRenderer(ctx) {
       }
 
       if (payload.kind === 'card_response') {
+        flushPendingActionBeats({ trailing: false })
+        lastSpeakerKey = null
         const pill = document.createElement('div')
         pill.className = 'card-response-pill'
         pill.dataset.eventSeq = String(evt.seq)
@@ -495,39 +618,45 @@ export function createTimelineRenderer(ctx) {
         continue
       }
 
-      const evtKey =
-        evt.seq != null ? `seq:${evt.seq}` : evt.id ? `id:${evt.id}` : null
-      const isNewRow = Boolean(evtKey && !isInitialProjectRender && !ctx.seenTimelineEventKeys.has(evtKey))
-      if (evtKey) ctx.seenTimelineEventKeys.add(evtKey)
+      const senderLabel =
+        role === 'customer'
+          ? '我'
+          : role === 'agent'
+            ? evt.actor?.agentLabel ||
+              (evt.actor?.agentRole ? specialistDir.get(evt.actor.agentRole)?.label : null) ||
+              (lane === 'worker' ? '协作团队' : '专属顾问')
+            : evt.actor?.name ||
+              (payload.kind === 'signal_received'
+                ? '外部信号接入'
+                : payload.meta?.callbackStatus
+                  ? '执行回执通知'
+                  : '工作室通知')
+
+      const speakerKey = buildWaterfallSpeakerKey({
+        role,
+        lane,
+        actorId: evt.actor?.id,
+        senderName: senderLabel,
+      })
+      const isContinuation = Boolean(speakerKey && speakerKey === lastSpeakerKey)
 
       const row = document.createElement('div')
-      row.className = isNewRow ? `event-row role-${role} lane-${lane} is-new-event` : `event-row role-${role} lane-${lane}`
+      row.className = `event-row role-${role} lane-${lane}${
+        isContinuation ? ' wf-beat-continuation' : ''
+      }${isNewRow ? ' is-new-event' : ''}`
       row.dataset.eventSeq = String(evt.seq)
 
-      const senderRow = document.createElement('div')
-      senderRow.className = 'event-sender-row'
-      const senderName = document.createElement('span')
-      senderName.className = 'event-sender-name'
-      if (role === 'customer') {
-        senderName.textContent = '我'
-      } else if (role === 'agent') {
-        senderName.textContent = lane === 'worker' ? '协作团队' : '专属顾问'
-      } else {
-        senderName.textContent =
-          evt.actor?.name ||
-          (payload.kind === 'signal_received'
-            ? '外部信号接入'
-            : payload.meta?.callbackStatus
-              ? '执行回执通知'
-              : '工作室通知')
-      }
-      const timeSpan = document.createElement('span')
-      timeSpan.textContent = formatTime(evt.createdAt)
-      senderRow.append(senderName, timeSpan)
-      row.appendChild(senderRow)
+      const senderRow = createWaterfallMetaHeader({
+        role,
+        lane,
+        senderName: senderLabel,
+        timeText: formatTime(evt.createdAt),
+        isContinuation,
+      })
+      if (senderRow) row.appendChild(senderRow)
 
       if (payload.kind === 'text') {
-        renderTextEventBody(row, evt, role, payload, fileNameMap)
+        renderTextEventBody(row, evt, role, lane, payload, fileNameMap, { isNewRow })
       } else if (payload.kind === 'annotation') {
         if (!renderAnnotationEventBody(row, payload, fileNameMap)) {
           continue
@@ -570,8 +699,12 @@ export function createTimelineRenderer(ctx) {
         )
       }
 
+      flushPendingActionBeats({ trailing: false })
+      lastSpeakerKey = speakerKey
       frag.appendChild(row)
     }
+
+    flushPendingActionBeats({ trailing: true })
 
     if (
       teamState.coordinatorReceipt &&
@@ -603,7 +736,21 @@ export function createTimelineRenderer(ctx) {
     }
   }
 
+  function setWaterfallVariant(nextVariant) {
+    const resolved = normalizeWaterfallVariant(nextVariant)
+    ctx.waterfallVariant = resolved
+    const timelineEl = el('timeline')
+    if (timelineEl) applyWaterfallVariant(timelineEl, resolved)
+    return resolved
+  }
+
+  function getWaterfallVariant() {
+    return resolveWaterfallVariant()
+  }
+
   return {
     renderTimeline,
+    setWaterfallVariant,
+    getWaterfallVariant,
   }
 }
