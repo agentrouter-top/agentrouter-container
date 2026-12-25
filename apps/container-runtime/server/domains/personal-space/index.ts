@@ -55,3 +55,41 @@ export {
   type ProjectReadmeResponse,
   type ProjectReadmeWriteResponse,
 } from './repo-readme-service.ts'
+
+export {
+  MAX_PREFERENCES_BYTES,
+  PREFERENCES_FILENAME,
+  PREFERENCES_PATH,
+  UpdatePreferencesBodySchema,
+  getOwnerPreferences,
+  getOwnerPreferencesForProject,
+  hasOwnerPreferences,
+  putOwnerPreferences,
+  type PersonalPreferencesDoc,
+} from './preferences-service.ts'
+
+export {
+  CreateShareLinkBodySchema,
+  UnlockShareBodySchema,
+  createProjectShareLink,
+  ensureShareLinksSchema,
+  getPublicShareContent,
+  getPublicShareView,
+  hashSharePasscode,
+  hashShareToken,
+  listProjectShareLinks,
+  lookupShareIdByRawTokenForCookie,
+  revokeProjectShareLink,
+  shareAccessCookieName,
+  signShareAccessToken,
+  unlockPublicShare,
+  verifyShareAccessToken,
+  verifySharePasscode,
+  type CreatedShareLinkResult,
+  type PublicShareMarginNote,
+  type PublicShareViewResponse,
+  type ShareLinkScope,
+  type ShareLinkStatus,
+  type ShareLinkSummary,
+  type ShareUnlockResponse,
+} from './share-links-repo.ts'
