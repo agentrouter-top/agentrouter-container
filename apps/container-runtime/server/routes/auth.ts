@@ -6,6 +6,7 @@ import {
   estimateContainerPricing,
 } from '@agentrouter-top/container-protocol'
 import { isAuthorizedOperator } from '../auth.ts'
+import { resolveEffectiveReleaseMode } from '../config.ts'
 import { HttpError } from '../errors.ts'
 import {
   DevSessionBodySchema,
@@ -96,7 +97,7 @@ export async function tryRoutePublicAuth(
         isGuest,
         isOperator,
         isExplicitOperator,
-        deliveryReleaseMode: config.deliveryReleaseMode,
+        deliveryReleaseMode: resolveEffectiveReleaseMode(config, identity?.subject),
         maxUploadBytes: config.maxUploadBytes,
         maxProjectStorageBytes: config.maxProjectStorageBytes,
         aiAccess,

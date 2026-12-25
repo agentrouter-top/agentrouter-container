@@ -70,5 +70,16 @@ export async function tryRouteOperator(
     return true
   }
 
+  const cloneInputsMatch = pathname.match(
+    /^\/api\/container\/v1\/operator\/projects\/([^/]+)\/clone-inputs$/,
+  )
+  if (method === 'POST' && cloneInputsMatch) {
+    const projectId = decodePathParam(cloneInputsMatch[1]!)
+    const result = await store.cloneProjectInputsForOperator(projectId, await readJsonBody(req))
+    businessSyncReporter.notifyMutation()
+    sendJson(res, 201, result)
+    return true
+  }
+
   throw new HttpError(404, 'not_found', `Operator route not found: ${method} ${pathname}`)
 }

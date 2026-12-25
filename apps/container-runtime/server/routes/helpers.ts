@@ -55,12 +55,24 @@ export const MessageQuoteSchema = z.object({
   spaceScope: SpaceScopeSchema.optional(),
 })
 
+export const PreviewContextMetaSchema = z.object({
+  previewProjectId: z.string().trim().min(1).max(128).optional(),
+  moduleId: z.string().trim().min(1).max(128).optional(),
+  modulePath: z.string().trim().min(1).max(260).optional(),
+  sectionTitle: z.string().trim().min(1).max(300).optional(),
+})
+
 export const PostCustomerMessageBodySchema = z
   .object({
     body: z.string().max(20_000).default(''),
     format: z.enum(['plain', 'markdown']).default('plain'),
     lane: EventLaneSchema.optional(),
     quote: MessageQuoteSchema.optional(),
+    previewProjectId: z.string().trim().min(1).max(128).optional(),
+    moduleId: z.string().trim().min(1).max(128).optional(),
+    modulePath: z.string().trim().min(1).max(260).optional(),
+    sectionTitle: z.string().trim().min(1).max(300).optional(),
+    meta: PreviewContextMetaSchema.optional(),
     stagedAnnotationIds: z.array(z.string().min(1).max(128)).max(100).default([]),
     stagedFileIds: z.array(z.string().min(1).max(128)).max(10_000).default([]),
     attachments: z

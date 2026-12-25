@@ -34,6 +34,7 @@ import {
   type VaultProfile,
   type WorkflowMode,
 } from '@agentrouter-top/container-protocol'
+import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
 import {
   currentBillingPeriodKey,
   type BillingAccountRow,
@@ -311,9 +312,11 @@ export function mapProject(
     title: String(row.title),
     status: row.status as ProjectStatus,
     workflowMode: (row.workflow_mode === 'consult' ? 'consult' : 'direct') as WorkflowMode,
-    deliveryReleaseMode: (row.delivery_release_mode === 'manual_release'
-      ? 'manual_release'
-      : 'auto') as DeliveryReleaseMode,
+    deliveryReleaseMode: resolveProjectEffectiveReleaseMode(
+      row.delivery_release_mode as string | null | undefined,
+      String(row.subject),
+      overlay.autoReleaseSubjects,
+    ),
     paymentStatus: (row.payment_status ?? 'unpaid') as PaymentStatus,
     uploadUnlocked: row.upload_unlocked !== undefined ? Boolean(row.upload_unlocked) : true,
     studioStatus: row.studio_status ? StudioStatusSummarySchema.parse(row.studio_status) : null,
@@ -333,6 +336,7 @@ export function mapProject(
     sessionEpoch: Number(row.session_epoch ?? 1),
     activeHoldId: row.active_hold_id ? String(row.active_hold_id) : null,
     lastEventSeq: Number(row.last_event_seq ?? 0),
+    archivedAt: toIsoOrNull(row.archived_at),
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   }
@@ -344,8 +348,9 @@ export async function enrichProjectRowsQuery(params: {
   policy: UsageQuotaPolicy | null
   billingMode: BillingMode
   balanceOverrides?: Map<string, number>
+  autoReleaseSubjects?: ReadonlySet<string>
 }): Promise<Project[]> {
-  const { rows, queryable, policy, billingMode, balanceOverrides } = params
+  const { rows, queryable, policy, billingMode, balanceOverrides, autoReleaseSubjects } = params
   if (rows.length === 0) return []
   const periodKey = currentBillingPeriodKey()
 
@@ -493,6 +498,7 @@ export async function enrichProjectRowsQuery(params: {
 
     return mapProject(row, policy, {
       ...overlay,
+      ...(autoReleaseSubjects ? { autoReleaseSubjects } : {}),
       ...(liveBalance !== undefined ? { availableBalanceCredits: liveBalance } : {}),
     })
   })

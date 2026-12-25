@@ -444,6 +444,7 @@ export const MonthlyPlanDefinitionSchema = z.object({
   monthlyTokens: z.number().int().positive(),
   waiveOutcomeFee: z.boolean().default(true),
   allowImmediateUpload: z.boolean().default(true),
+  maxActiveProjects: z.number().int().nonnegative().optional(),
   summary: z.string().min(1).max(400),
 })
 export type MonthlyPlanDefinition = z.infer<typeof MonthlyPlanDefinitionSchema>

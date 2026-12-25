@@ -7,6 +7,7 @@ import {
   type ProjectUsageSummary,
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
+import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
 import { HttpError } from '../../errors.ts'
 import { toIsoOrNull } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
@@ -212,7 +213,13 @@ export class UsageGuardsDomain {
   }> {
     // In manual_release concierge mode, zero automatic AI turns fire on customer uploads/messages,
     // so 0-credit invited pilot customers must never be blocked by PAYG/metered execution quota gates.
-    if (String(projRow.delivery_release_mode ?? 'auto') === 'manual_release') {
+    if (
+      resolveProjectEffectiveReleaseMode(
+        projRow.delivery_release_mode as string | null | undefined,
+        String(projRow.subject ?? subject),
+        this.ctx.autoReleaseSubjects,
+      ) === 'manual_release'
+    ) {
       return {
         flatRevisionFeeWaived: false,
         unblockedEvents: [],
