@@ -20,6 +20,38 @@ export type WatchLane = 'frontdesk' | 'worker' | 'single'
 export type WatchWorkspaceMode = 'cloud_mcp' | 'legacy_sync'
 export type CollaborationMode = 'teamwork' | 'swarm'
 
+export type CliActionCategory = 'read' | 'search' | 'write' | 'team' | 'command' | 'analyze'
+export type CliThoughtStatus = 'thinking' | 'done'
+export type CliActionStatus = 'running' | 'done' | 'failed'
+
+export interface CliThoughtEvent {
+  kind: 'cli_thought'
+  projectId?: string
+  turnKey: string
+  thoughtId: string
+  summary: string
+  fullText?: string
+  durationMs: number
+  status: CliThoughtStatus
+  startedAt: string
+  updatedAt: string
+}
+
+export interface CliActionEvent {
+  kind: 'cli_action'
+  projectId?: string
+  turnKey: string
+  actionId: string
+  category: CliActionCategory
+  verb: string
+  target: string
+  detail?: string
+  status: CliActionStatus
+  durationMs?: number
+  startedAt: string
+  updatedAt: string
+}
+
 export function normalizeCollaborationMode(raw: unknown): CollaborationMode {
   if (typeof raw === 'string' && raw.trim().toLowerCase() === 'swarm') {
     return 'swarm'

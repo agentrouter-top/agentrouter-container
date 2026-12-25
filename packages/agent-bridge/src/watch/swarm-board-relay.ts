@@ -16,6 +16,7 @@ import {
   TurnEdgeBudget,
   filterOutboundTurnEvent,
   filterStudioStatusUpdate,
+  redactSecrets,
   resolveCliStreamProfile,
   sanitizeEdgeText,
   utf8JsonBytes,
@@ -25,10 +26,41 @@ import {
   getAgyTranscriptPath,
   isSafeConversationId,
   resolveAgyAppDataDir,
+  unwrapTranscriptArg,
 } from '../subagent-tree.ts'
+import {
+  extractFileHintsFromToolOutput,
+  extractSafeCustomerBasename,
+  mapCliActionToAgentEvent,
+  mapCliThoughtToAgentEvent,
+  sanitizeCliTelemetryField,
+  sanitizeCliThoughtText,
+  translateToolCallToCliAction,
+  type SanitizedCliThought,
+  type TranslatedCliAction,
+} from './cli-stream-telemetry.ts'
 import { sanitizeWatchCustomerSummary } from './prompt-safety.ts'
-import type { StreamJsonStepActivity } from './runner-command.ts'
-import { type CollaborationMode } from './types.ts'
+
+export {
+  extractFileHintsFromToolOutput,
+  extractSafeCustomerBasename,
+  mapCliActionToAgentEvent,
+  mapCliThoughtToAgentEvent,
+  sanitizeCliTelemetryField,
+  sanitizeCliThoughtText,
+  translateToolCallToCliAction,
+  type SanitizedCliThought,
+  type TranslatedCliAction,
+}
+import { parseStreamToolArgs, type StreamJsonStepActivity } from './runner-command.ts'
+import {
+  type CliActionCategory,
+  type CliActionEvent,
+  type CliActionStatus,
+  type CliThoughtEvent,
+  type CliThoughtStatus,
+  type CollaborationMode,
+} from './types.ts'
 
 export type SwarmBoardPostTag =
   | 'handoff'
@@ -119,6 +151,8 @@ export type SwarmBoardRelayEvent =
       staleWarning: boolean
       elapsedMs: number
     }
+  | CliThoughtEvent
+  | CliActionEvent
 
 export interface SwarmBoardTeamEventSink {
   postTeamEvent?: (projectId: string, event: SwarmBoardRelayEvent) => Promise<unknown> | unknown
@@ -1581,6 +1615,7 @@ export function translateToolCallToCustomerLabel(
 export interface LiveTurnActivityRelayOptions {
   projectId: string
   turnId: string
+  turnKey?: string
   client: SwarmBoardTeamEventSink
   agentRole?: string
   agentLabel?: string
@@ -1589,12 +1624,15 @@ export interface LiveTurnActivityRelayOptions {
   cliStreamProfile?: CliStreamProfile | null
   turnBudget?: TurnEdgeBudget
   secrets?: readonly string[]
+  specialists?: readonly Pick<SpecialistRoleProfile, 'id' | 'label'>[]
+  knownFileNames?: ReadonlyMap<string, string>
   appDataDir?: string
   env?: Record<string, string | undefined>
   conversationId?: string | null
   livenessCheckIntervalMs?: number
   staleWarnThresholdMs?: number
   transcriptPollIntervalMs?: number
+  thoughtThrottleMs?: number
   emitProtocolEvents?: boolean
   emitWakeupAsProjectEvent?: boolean
   skipWakeupEmit?: boolean
@@ -1609,19 +1647,49 @@ interface TrackedToolStep {
   done: boolean
 }
 
+interface TrackedCliAction {
+  actionId: string
+  toolName: string
+  category: CliActionCategory
+  verb: string
+  target: string
+  detail?: string
+  stepIndex?: number
+  startedAtMs: number
+  status: CliActionStatus
+  done: boolean
+}
+
+interface ActiveCliThought {
+  thoughtId: string
+  stepIndex?: number
+  rawBuffer: string
+  startedAtMs: number
+  lastEmitAtMs: number
+  lastSummary: string
+  emittedOnce: boolean
+  done: boolean
+}
+
 const DEFAULT_LIVENESS_INTERVAL_MS = 5_000
 const DEFAULT_STALE_WARN_THRESHOLD_MS = 20_000
 const DEFAULT_TRANSCRIPT_POLL_INTERVAL_MS = 1_500
+const DEFAULT_THOUGHT_THROTTLE_MS = 1_200
 const MAX_TOOL_STEPS_PER_TURN = 24
+const MAX_RAW_THOUGHT_BUFFER_CHARS = 16_384
 
 /**
- * Streams live, plain-Chinese tool/step activity pulses during EVERY turn (`teamwork` & `swarm`),
- * combining stdout `stream-json` callbacks, incremental `transcript.jsonl` tailing fallback,
- * completion durations (`✓ 完成 · 0.6s`), and periodic liveness / >20s amber stall warnings.
+ * Streams live Antigravity-CLI-grade telemetry during EVERY turn (`teamwork` & `swarm`):
+ * - `cli_thought`: real sanitized `<thought>` / `thinking` summaries + expandable `fullText` + elapsed `durationMs`
+ * - `cli_action`: concrete categorized tool actions (`read`/`search`/`write`/`team`/`command`/`analyze`) with human targets
+ * - `tool_activity`: backward-compatible live pulses & >20s amber stall warnings
+ * Combines stdout `stream-json` callbacks with incremental `transcript.jsonl` tailing fallback,
+ * enforcing strict security sanitization and `cliStreamProfile` budgets (`L0` suppressed, `L2` default).
  */
 export class LiveTurnActivityRelay {
   readonly projectId: string
   readonly turnId: string
+  readonly turnKey: string
   readonly collaborationMode: CollaborationMode
 
   private readonly client: SwarmBoardTeamEventSink
@@ -1631,11 +1699,14 @@ export class LiveTurnActivityRelay {
   private readonly cliStreamProfile: CliStreamProfile
   private readonly turnBudget: TurnEdgeBudget
   private readonly secrets: readonly string[]
+  private readonly specialists?: readonly Pick<SpecialistRoleProfile, 'id' | 'label'>[]
+  private readonly knownFileNames: Map<string, string>
   private readonly appDataDir?: string
   private readonly env?: Record<string, string | undefined>
   private readonly livenessCheckIntervalMs: number
   private readonly staleWarnThresholdMs: number
   private readonly transcriptPollIntervalMs: number
+  private readonly thoughtThrottleMs: number
   private readonly emitProtocolEvents: boolean
   private readonly emitWakeupAsProjectEvent: boolean
   private readonly skipWakeupEmit: boolean
@@ -1648,8 +1719,14 @@ export class LiveTurnActivityRelay {
   private staleWarnedForCurrentSilence = false
   private stopped = false
   private stepSeq = 0
+  private thoughtSeq = 0
+  private thoughtEmitTick = 0
+  private activeThought: ActiveCliThought | null = null
   private readonly activeSteps = new Map<string, TrackedToolStep>()
+  private readonly activeActions = new Map<string, TrackedCliAction>()
+  private readonly pendingTranscriptActionIds: string[] = []
   private readonly seenTranscriptToolKeys = new Set<string>()
+  private readonly seenTranscriptThoughtDigests = new Map<number, string>()
   private transcriptByteOffset = 0
   private transcriptPartial = ''
   private livenessTimer: ReturnType<typeof setInterval> | null = null
@@ -1660,15 +1737,25 @@ export class LiveTurnActivityRelay {
   constructor(options: LiveTurnActivityRelayOptions) {
     this.projectId = options.projectId
     this.turnId = options.turnId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'turn'
+    this.turnKey =
+      (options.turnKey ?? options.turnId).replace(/[^a-zA-Z0-9_:-]/g, '').slice(0, 80) || this.turnId
     this.client = options.client
     this.agentRole = (options.agentRole ?? 'coordinator').slice(0, 64)
     this.agentLabel = (options.agentLabel ?? '专属顾问').slice(0, 120)
     this.lane = options.lane ?? 'frontdesk'
     this.collaborationMode = options.collaborationMode ?? 'teamwork'
-    this.cliStreamProfile = options.cliStreamProfile ?? resolveCliStreamProfile(null)
+    this.cliStreamProfile = options.cliStreamProfile ?? resolveCliStreamProfile({ tier: 'L2' })
     this.turnBudget =
       options.turnBudget ?? new TurnEdgeBudget(this.cliStreamProfile.maxPayloadBytesPerTurn)
     this.secrets = options.secrets ?? []
+    this.specialists = options.specialists
+    this.knownFileNames = new Map<string, string>()
+    if (options.knownFileNames) {
+      for (const [id, name] of options.knownFileNames.entries()) {
+        const safe = extractSafeCustomerBasename(name)
+        if (id && safe) this.knownFileNames.set(id, safe)
+      }
+    }
     this.appDataDir = options.appDataDir
     this.env = options.env
     this.conversationId = options.conversationId?.trim() || null
@@ -1684,6 +1771,7 @@ export class LiveTurnActivityRelay {
       250,
       options.transcriptPollIntervalMs ?? DEFAULT_TRANSCRIPT_POLL_INTERVAL_MS,
     )
+    this.thoughtThrottleMs = Math.max(0, options.thoughtThrottleMs ?? DEFAULT_THOUGHT_THROTTLE_MS)
     this.emitProtocolEvents =
       options.emitProtocolEvents ??
       (typeof options.client.postEvent === 'function' &&
@@ -1753,6 +1841,195 @@ export class LiveTurnActivityRelay {
     }
   }
 
+  private getThoughtSanitizeLimits(): { includeFullText: boolean; maxFullChars: number } {
+    if (this.cliStreamProfile.tier === 'L1') {
+      return {
+        includeFullText: Boolean(this.cliStreamProfile.includeThinkingSummary),
+        maxFullChars: 600,
+      }
+    }
+    if (this.cliStreamProfile.tier === 'L3') {
+      return { includeFullText: true, maxFullChars: 1_800 }
+    }
+    return { includeFullText: true, maxFullChars: 1_200 }
+  }
+
+  private getActionDetailMaxChars(): number {
+    if (this.cliStreamProfile.tier === 'L1') return 120
+    if (this.cliStreamProfile.tier === 'L3') return 500
+    return 320
+  }
+
+  private buildActionKey(toolCallId?: string): string {
+    return toolCallId
+      ? `tc_${this.turnId}_${toolCallId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
+      : `step_${this.turnId}_${++this.stepSeq}`
+  }
+
+  private handleThinkingActivity(activity: StreamJsonStepActivity, ts: number): void {
+    const incomingFull = activity.thoughtText
+    const incomingDelta = activity.thoughtDelta
+
+    if (!incomingFull && !incomingDelta) {
+      if (activity.thoughtDone && this.activeThought && !this.activeThought.done) {
+        this.finalizeActiveThought(ts)
+      }
+      return
+    }
+
+    const stepChanged =
+      this.activeThought !== null &&
+      activity.stepIndex !== undefined &&
+      this.activeThought.stepIndex !== undefined &&
+      activity.stepIndex !== this.activeThought.stepIndex
+
+    if (!this.activeThought || this.activeThought.done || stepChanged) {
+      if (this.activeThought && !this.activeThought.done) {
+        this.finalizeActiveThought(ts)
+      }
+      this.activeThought = {
+        thoughtId: `th_${this.turnId}_${++this.thoughtSeq}`,
+        stepIndex: activity.stepIndex,
+        rawBuffer: '',
+        startedAtMs: ts,
+        lastEmitAtMs: 0,
+        lastSummary: '',
+        emittedOnce: false,
+        done: false,
+      }
+    }
+
+    const current = this.activeThought
+    if (incomingFull) {
+      current.rawBuffer = incomingFull.slice(0, MAX_RAW_THOUGHT_BUFFER_CHARS)
+    } else if (incomingDelta) {
+      const remaining = MAX_RAW_THOUGHT_BUFFER_CHARS - current.rawBuffer.length
+      if (remaining > 0) {
+        current.rawBuffer += incomingDelta.slice(0, remaining)
+      }
+    }
+
+    if (activity.thoughtDone) {
+      this.finalizeActiveThought(ts)
+      return
+    }
+
+    const limits = this.getThoughtSanitizeLimits()
+    const sanitized = sanitizeCliThoughtText(current.rawBuffer, {
+      secrets: this.secrets,
+      specialists: this.specialists,
+      includeFullText: limits.includeFullText,
+      maxFullChars: limits.maxFullChars,
+    })
+    if (!sanitized.summary) return
+
+    const elapsedSinceEmit = ts - current.lastEmitAtMs
+    const shouldEmit =
+      !current.emittedOnce ||
+      (elapsedSinceEmit >= this.thoughtThrottleMs &&
+        (sanitized.summary !== current.lastSummary ||
+          elapsedSinceEmit >= Math.max(this.thoughtThrottleMs * 2, 2_000)))
+
+    if (!shouldEmit) return
+
+    current.emittedOnce = true
+    current.lastEmitAtMs = ts
+    current.lastSummary = sanitized.summary
+    this.enqueueThoughtEmit(
+      this.buildThoughtEvent(current, sanitized.summary, sanitized.fullText, 'thinking', ts),
+    )
+  }
+
+  private finalizeActiveThought(ts: number): void {
+    const current = this.activeThought
+    if (!current || current.done) return
+    current.done = true
+    const limits = this.getThoughtSanitizeLimits()
+    const sanitized = sanitizeCliThoughtText(current.rawBuffer, {
+      secrets: this.secrets,
+      specialists: this.specialists,
+      includeFullText: limits.includeFullText,
+      maxFullChars: limits.maxFullChars,
+    })
+    if (!sanitized.summary) return
+    current.emittedOnce = true
+    current.lastEmitAtMs = ts
+    current.lastSummary = sanitized.summary
+    this.enqueueThoughtEmit(
+      this.buildThoughtEvent(current, sanitized.summary, sanitized.fullText, 'done', ts),
+    )
+  }
+
+  private buildThoughtEvent(
+    tracked: ActiveCliThought,
+    summary: string,
+    fullText: string | undefined,
+    status: CliThoughtStatus,
+    ts: number,
+  ): CliThoughtEvent {
+    return {
+      kind: 'cli_thought',
+      projectId: this.projectId,
+      turnKey: this.turnKey,
+      thoughtId: tracked.thoughtId,
+      summary,
+      ...(fullText ? { fullText } : {}),
+      durationMs: Math.max(0, ts - tracked.startedAtMs),
+      status,
+      startedAt: new Date(tracked.startedAtMs).toISOString(),
+      updatedAt: new Date(ts).toISOString(),
+    }
+  }
+
+  private buildActionEvent(
+    tracked: TrackedCliAction,
+    status: CliActionStatus,
+    ts: number,
+  ): CliActionEvent {
+    const durationMs =
+      status === 'done' || status === 'failed' ? Math.max(0, ts - tracked.startedAtMs) : undefined
+    return {
+      kind: 'cli_action',
+      projectId: this.projectId,
+      turnKey: this.turnKey,
+      actionId: tracked.actionId,
+      category: tracked.category,
+      verb: tracked.verb,
+      target: tracked.target,
+      ...(tracked.detail ? { detail: tracked.detail } : {}),
+      status,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      startedAt: new Date(tracked.startedAtMs).toISOString(),
+      updatedAt: new Date(ts).toISOString(),
+    }
+  }
+
+  private enrichActionFromOutput(
+    tracked: TrackedCliAction,
+    rawOutput: string | undefined,
+  ): boolean {
+    if (!rawOutput) return false
+    const hints = extractFileHintsFromToolOutput(rawOutput, this.knownFileNames)
+    let changed = false
+    const lowerTool = tracked.toolName.toLowerCase()
+    if (
+      hints.totalFilesCount !== undefined &&
+      lowerTool === 'container_space_list' &&
+      (tracked.target === '项目资料空间' || !/\d+/.test(tracked.target))
+    ) {
+      tracked.target = `${hints.totalFilesCount} 份项目资料`
+      changed = true
+    }
+    if (
+      hints.singleFilename &&
+      (tracked.target === '目标项目文档' || tracked.target === '工程文档模块' || tracked.target === '参考文稿')
+    ) {
+      tracked.target = hints.singleFilename
+      changed = true
+    }
+    return changed
+  }
+
   recordStreamActivity(activity: StreamJsonStepActivity): void {
     if (this.stopped) return
     const ts = this.now()
@@ -1764,52 +2041,148 @@ export class LiveTurnActivityRelay {
     if (wakeup && !wakeup.done && activity.kind !== 'init') {
       wakeup.done = true
       if (this.emitWakeupAsProjectEvent || typeof this.client.postTeamEvent === 'function') {
-        this.enqueueEmit(this.buildStepPayload(wakeup, 'done', ts, false))
+        this.enqueueStepEmit(this.buildStepPayload(wakeup, 'done', ts, false), false)
       }
     }
 
+    if (activity.kind === 'thinking') {
+      this.handleThinkingActivity(activity, ts)
+      return
+    }
+
+    if (activity.kind === 'text_delta') {
+      this.finalizeActiveThought(ts)
+      return
+    }
+
     if (activity.kind === 'tool_start' && activity.toolName) {
+      this.finalizeActiveThought(ts)
       const label = translateToolCallToCustomerLabel(activity.toolName, activity.args)
-      const dedupeKey = activity.toolCallId
-        ? `tc_${this.turnId}_${activity.toolCallId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
-        : `step_${this.turnId}_${++this.stepSeq}`
-      if (this.activeSteps.has(dedupeKey)) return
+      const dedupeKey = this.buildActionKey(activity.toolCallId)
+      if (this.activeSteps.has(dedupeKey) || this.activeActions.has(dedupeKey)) return
       if (this.activeSteps.size >= MAX_TOOL_STEPS_PER_TURN) return
 
-      // Mark any prior running non-wakeup step done when a new sequential tool starts without explicit tool_done
+      // Close prior running non-wakeup steps from earlier stepIndex (keep parallel same-step actions open!)
       for (const prev of this.activeSteps.values()) {
         if (!prev.done && prev.stepKey !== wakeupKey) {
-          prev.done = true
-          this.enqueueEmit(this.buildStepPayload(prev, 'done', ts, false))
+          const prevAction = this.activeActions.get(prev.stepKey)
+          const sameParallelStep =
+            prevAction !== undefined &&
+            prevAction.stepIndex !== undefined &&
+            activity.stepIndex !== undefined &&
+            prevAction.stepIndex === activity.stepIndex
+          if (!sameParallelStep) {
+            prev.done = true
+            this.enqueueStepEmit(this.buildStepPayload(prev, 'done', ts, false), false)
+            if (prevAction && !prevAction.done) {
+              prevAction.done = true
+              prevAction.status = 'done'
+              this.enqueueActionEmit(this.buildActionEvent(prevAction, 'done', ts))
+            }
+          }
         }
       }
 
-      const tracked: TrackedToolStep = {
+      const trackedStep: TrackedToolStep = {
         stepKey: dedupeKey,
         label,
         startedAtMs: ts,
         done: false,
       }
-      this.activeSteps.set(dedupeKey, tracked)
-      this.enqueueEmit(this.buildStepPayload(tracked, 'running', ts, false))
+      this.activeSteps.set(dedupeKey, trackedStep)
+      this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'running', ts, false), false)
+
+      const translated = translateToolCallToCliAction(activity.toolName, activity.args, {
+        knownFileNames: this.knownFileNames,
+        secrets: this.secrets,
+        specialists: this.specialists,
+        maxDetailChars: this.getActionDetailMaxChars(),
+      })
+      const trackedAction: TrackedCliAction = {
+        actionId: dedupeKey,
+        toolName: activity.toolName,
+        category: translated.category,
+        verb: translated.verb,
+        target: translated.target,
+        detail: translated.detail,
+        stepIndex: activity.stepIndex,
+        startedAtMs: ts,
+        status: 'running',
+        done: false,
+      }
+      this.activeActions.set(dedupeKey, trackedAction)
+      this.enqueueActionEmit(this.buildActionEvent(trackedAction, 'running', ts))
       return
     }
 
     if (activity.kind === 'tool_done' && activity.toolName) {
+      this.finalizeActiveThought(ts)
       const targetKey = activity.toolCallId
         ? `tc_${this.turnId}_${activity.toolCallId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
         : null
-      const match = targetKey
+      const matchStep = targetKey
         ? this.activeSteps.get(targetKey)
-        : [...this.activeSteps.values()].reverse().find((s) => !s.done)
-      if (match && !match.done) {
-        match.done = true
-        this.enqueueEmit(this.buildStepPayload(match, 'done', ts, false))
+        : [...this.activeSteps.values()].reverse().find((s) => !s.done && s.stepKey !== wakeupKey)
+      if (matchStep && !matchStep.done) {
+        matchStep.done = true
+        this.enqueueStepEmit(this.buildStepPayload(matchStep, 'done', ts, false), false)
+      }
+
+      const matchAction = targetKey
+        ? this.activeActions.get(targetKey)
+        : [...this.activeActions.values()]
+            .reverse()
+            .find((a) => !a.done && a.toolName === activity.toolName) ??
+          [...this.activeActions.values()].reverse().find((a) => !a.done)
+
+      const finalStatus: CliActionStatus = activity.failed ? 'failed' : 'done'
+
+      if (matchAction && !matchAction.done) {
+        matchAction.done = true
+        matchAction.status = finalStatus
+        this.enrichActionFromOutput(matchAction, activity.toolOutput)
+        this.enqueueActionEmit(this.buildActionEvent(matchAction, finalStatus, ts))
+      } else if (!matchAction && this.activeActions.size < MAX_TOOL_STEPS_PER_TURN) {
+        // Fast completed tool arriving without prior tool_start (e.g. transcript DONE snapshot)
+        const key = targetKey ?? this.buildActionKey()
+        const startedAtMs = Math.max(this.turnStartedAtMs, ts - 400)
+        const label = translateToolCallToCustomerLabel(activity.toolName, activity.args)
+        const trackedStep: TrackedToolStep = {
+          stepKey: key,
+          label,
+          startedAtMs,
+          done: true,
+        }
+        this.activeSteps.set(key, trackedStep)
+        this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'done', ts, false), false)
+
+        const translated = translateToolCallToCliAction(activity.toolName, activity.args, {
+          knownFileNames: this.knownFileNames,
+          secrets: this.secrets,
+          specialists: this.specialists,
+          maxDetailChars: this.getActionDetailMaxChars(),
+        })
+        const trackedAction: TrackedCliAction = {
+          actionId: key,
+          toolName: activity.toolName,
+          category: translated.category,
+          verb: translated.verb,
+          target: translated.target,
+          detail: translated.detail,
+          stepIndex: activity.stepIndex,
+          startedAtMs,
+          status: finalStatus,
+          done: true,
+        }
+        this.enrichActionFromOutput(trackedAction, activity.toolOutput)
+        this.activeActions.set(key, trackedAction)
+        this.enqueueActionEmit(this.buildActionEvent(trackedAction, finalStatus, ts))
       }
       return
     }
 
     if (activity.kind === 'result') {
+      this.finalizeActiveThought(ts)
       this.completeOpenSteps(ts)
     }
   }
@@ -1832,7 +2205,7 @@ export class LiveTurnActivityRelay {
       staleWarning: true,
       elapsedMs: Math.max(0, nowMs - this.turnStartedAtMs),
     }
-    this.enqueueEmit(warnStep)
+    this.enqueueStepEmit(warnStep, true)
     await this.emitChain
     return true
   }
@@ -1891,6 +2264,47 @@ export class LiveTurnActivityRelay {
         continue
       }
       const stepIdx = typeof obj.step_index === 'number' ? obj.step_index : -1
+      const stepType = typeof obj.type === 'string' ? obj.type.toUpperCase() : ''
+      const stepStatus = typeof obj.status === 'string' ? obj.status.toUpperCase() : ''
+      const isDone =
+        stepStatus === 'DONE' || stepStatus === 'COMPLETED' || stepStatus === 'SUCCESS'
+      const isFailed =
+        stepStatus === 'ERROR' ||
+        stepStatus === 'FAILED' ||
+        stepStatus === 'FAILURE' ||
+        obj.is_error === true ||
+        (typeof obj.exit_code === 'number' && obj.exit_code !== 0)
+
+      // 1. Capture real PLANNER_RESPONSE thinking / thought / reasoning content from transcript.jsonl
+      const rawThinking =
+        typeof obj.thinking === 'string'
+          ? obj.thinking
+          : typeof obj.thought === 'string'
+            ? obj.thought
+            : typeof obj.reasoning === 'string'
+              ? obj.reasoning
+              : typeof obj.thinking_summary === 'string'
+                ? obj.thinking_summary
+                : ''
+      if (rawThinking.trim()) {
+        const digestKey = stepIdx >= 0 ? stepIdx : this.thoughtSeq + 10_000
+        const digest = `${rawThinking.length}:${stepStatus}`
+        if (this.seenTranscriptThoughtDigests.get(digestKey) !== digest) {
+          this.seenTranscriptThoughtDigests.set(digestKey, digest)
+          const hasToolCalls = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0
+          this.recordStreamActivity({
+            kind: 'thinking',
+            thoughtText: rawThinking,
+            thoughtDone: isDone || isFailed || hasToolCalls,
+            stepIndex: stepIdx >= 0 ? stepIdx : undefined,
+            state: stepStatus || undefined,
+            timestampMs: nowMs,
+          })
+          detected += 1
+        }
+      }
+
+      // 2. Capture tool_calls with properly unwrapped JSON-quoted transcript args
       const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : []
       for (let i = 0; i < toolCalls.length; i += 1) {
         const tc = toolCalls[i]
@@ -1906,35 +2320,74 @@ export class LiveTurnActivityRelay {
               : `s${stepIdx}_i${i}`
         if (this.seenTranscriptToolKeys.has(tcId)) continue
         this.seenTranscriptToolKeys.add(tcId)
-        const rawArgs = rec.args ?? rec.arguments
-        const args =
-          rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-            ? (rawArgs as Record<string, unknown>)
-            : undefined
+        const args = parseStreamToolArgs(rec.args ?? rec.arguments)
+        // On PLANNER_RESPONSE, tool execution completes when the following GENERIC step arrives;
+        // emit tool_start first when stepType === 'PLANNER_RESPONSE', or tool_done on direct DONE tool rows.
+        const deferUntilGeneric = stepType === 'PLANNER_RESPONSE' && !isFailed
         this.recordStreamActivity({
-          kind: obj.status === 'DONE' ? 'tool_done' : 'tool_start',
+          kind: !deferUntilGeneric && (isDone || isFailed) ? 'tool_done' : 'tool_start',
           toolName: name,
           toolCallId: tcId,
           args,
+          ...(isFailed ? { failed: true } : {}),
           stepIndex: stepIdx >= 0 ? stepIdx : undefined,
+          state: stepStatus || undefined,
           timestampMs: nowMs,
         })
-        if (obj.status === 'DONE') {
-          // Ensure a quick completed tool still appears as a completed step
-          const key = `tc_${this.turnId}_${tcId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
-          if (!this.activeSteps.has(key) && this.activeSteps.size < MAX_TOOL_STEPS_PER_TURN) {
-            const label = translateToolCallToCustomerLabel(name, args)
-            const tracked: TrackedToolStep = {
-              stepKey: key,
-              label,
-              startedAtMs: Math.max(this.turnStartedAtMs, nowMs - 400),
-              done: true,
-            }
-            this.activeSteps.set(key, tracked)
-            this.enqueueEmit(this.buildStepPayload(tracked, 'done', nowMs, false))
-          }
+        const actionKey = `tc_${this.turnId}_${tcId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
+        if (deferUntilGeneric) {
+          this.pendingTranscriptActionIds.push(actionKey)
         }
         detected += 1
+      }
+
+      // 3. Pair GENERIC / TOOL_RESULT transcript rows with pending actions for output hints & failure status
+      if (stepType === 'GENERIC' || stepType === 'TOOL_RESULT') {
+        const rawOut =
+          typeof obj.content === 'string'
+            ? obj.content
+            : typeof obj.text === 'string'
+              ? obj.text
+              : typeof obj.output === 'string'
+                ? obj.output
+                : typeof obj.result === 'string'
+                  ? obj.result
+                  : ''
+        const explicitTcId = unwrapTranscriptArg(
+          obj.tool_call_id ?? obj.toolCallId ?? obj.call_id,
+        )
+        const explicitKey = explicitTcId
+          ? `tc_${this.turnId}_${explicitTcId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
+          : null
+
+        let actionKey: string | undefined
+        if (explicitKey && this.activeActions.has(explicitKey)) {
+          actionKey = explicitKey
+          const idx = this.pendingTranscriptActionIds.indexOf(explicitKey)
+          if (idx >= 0) this.pendingTranscriptActionIds.splice(idx, 1)
+        } else if (this.pendingTranscriptActionIds.length > 0) {
+          actionKey = this.pendingTranscriptActionIds.shift()
+        }
+
+        if (actionKey) {
+          const trackedAction = this.activeActions.get(actionKey)
+          const trackedStep = this.activeSteps.get(actionKey)
+          if (trackedAction) {
+            const enriched = this.enrichActionFromOutput(trackedAction, rawOut)
+            const nextStatus: CliActionStatus = isFailed ? 'failed' : 'done'
+            if (!trackedAction.done || enriched || trackedAction.status !== nextStatus) {
+              trackedAction.done = true
+              trackedAction.status = nextStatus
+              this.enqueueActionEmit(this.buildActionEvent(trackedAction, nextStatus, nowMs))
+            }
+          }
+          if (trackedStep && !trackedStep.done) {
+            trackedStep.done = true
+            this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'done', nowMs, false), false)
+          }
+        } else if (rawOut) {
+          extractFileHintsFromToolOutput(rawOut, this.knownFileNames)
+        }
       }
     }
     return detected
@@ -1953,7 +2406,9 @@ export class LiveTurnActivityRelay {
     if (this.conversationId) {
       await this.pollTranscriptToolCalls().catch(() => {})
     }
-    this.completeOpenSteps(this.now())
+    const ts = this.now()
+    this.finalizeActiveThought(ts)
+    this.completeOpenSteps(ts)
     this.stopped = true
     await this.emitChain.catch(() => {})
   }
@@ -1977,14 +2432,21 @@ export class LiveTurnActivityRelay {
         ) {
           continue
         }
-        this.enqueueEmit(this.buildStepPayload(step, 'done', ts, false))
+        this.enqueueStepEmit(this.buildStepPayload(step, 'done', ts, false), false)
+      }
+    }
+    for (const action of this.activeActions.values()) {
+      if (!action.done) {
+        action.done = true
+        action.status = 'done'
+        this.enqueueActionEmit(this.buildActionEvent(action, 'done', ts))
       }
     }
   }
 
   private enqueueWakeupEmit(step: ToolActivityStep): void {
     if (this.emitWakeupAsProjectEvent || typeof this.client.postTeamEvent === 'function') {
-      this.enqueueEmit(step)
+      this.enqueueStepEmit(step, this.emitWakeupAsProjectEvent)
       return
     }
     if (!this.emitProtocolEvents || typeof this.client.updateStudioStatus !== 'function') {
@@ -2035,13 +2497,98 @@ export class LiveTurnActivityRelay {
     }
   }
 
-  private enqueueEmit(step: ToolActivityStep): void {
+  private enqueueStepEmit(step: ToolActivityStep, emitToProtocol: boolean): void {
     this.emitChain = this.emitChain
-      .then(() => this.emitStep(step))
+      .then(() => this.emitStep(step, emitToProtocol))
       .catch(() => {})
   }
 
-  private async emitStep(step: ToolActivityStep): Promise<void> {
+  private enqueueThoughtEmit(event: CliThoughtEvent): void {
+    this.emitChain = this.emitChain
+      .then(() => this.emitCliThought(event))
+      .catch(() => {})
+  }
+
+  private enqueueActionEmit(event: CliActionEvent): void {
+    this.emitChain = this.emitChain
+      .then(() => this.emitCliAction(event))
+      .catch(() => {})
+  }
+
+  private async emitCliThought(event: CliThoughtEvent): Promise<void> {
+    if (this.cliStreamProfile.tier === 'L0') {
+      this.turnBudget.recordSaved(utf8JsonBytes(event))
+      return
+    }
+
+    if (typeof this.client.postTeamEvent === 'function') {
+      if (!this.turnBudget.tryConsume(event)) return
+      try {
+        await this.client.postTeamEvent(this.projectId, event)
+        this.emittedStepsCount += 1
+      } catch (err) {
+        this.onLog?.('WARN', 'cli_thought_post_team_event_failed', {
+          projectId: this.projectId,
+          error: err instanceof Error ? err.message.slice(0, 120) : String(err),
+        })
+      }
+    }
+
+    if (this.emitProtocolEvents && typeof this.client.postEvent === 'function') {
+      const mapped = mapCliThoughtToAgentEvent(event, {
+        projectId: this.projectId,
+        agentRole: this.agentRole,
+        agentLabel: this.agentLabel,
+        lane: this.lane,
+        emitTick: ++this.thoughtEmitTick,
+      })
+      const filtered = filterOutboundTurnEvent(mapped, this.cliStreamProfile, this.turnBudget, {
+        secrets: this.secrets,
+      })
+      if (filtered) {
+        await this.client.postEvent(this.projectId, filtered).catch(() => {})
+        this.emittedStepsCount += 1
+      }
+    }
+  }
+
+  private async emitCliAction(event: CliActionEvent): Promise<void> {
+    if (this.cliStreamProfile.tier === 'L0') {
+      this.turnBudget.recordSaved(utf8JsonBytes(event))
+      return
+    }
+
+    if (typeof this.client.postTeamEvent === 'function') {
+      if (!this.turnBudget.tryConsume(event)) return
+      try {
+        await this.client.postTeamEvent(this.projectId, event)
+        this.emittedStepsCount += 1
+      } catch (err) {
+        this.onLog?.('WARN', 'cli_action_post_team_event_failed', {
+          projectId: this.projectId,
+          error: err instanceof Error ? err.message.slice(0, 120) : String(err),
+        })
+      }
+    }
+
+    if (this.emitProtocolEvents && typeof this.client.postEvent === 'function') {
+      const mapped = mapCliActionToAgentEvent(event, {
+        projectId: this.projectId,
+        agentRole: this.agentRole,
+        agentLabel: this.agentLabel,
+        lane: this.lane,
+      })
+      const filtered = filterOutboundTurnEvent(mapped, this.cliStreamProfile, this.turnBudget, {
+        secrets: this.secrets,
+      })
+      if (filtered) {
+        await this.client.postEvent(this.projectId, filtered).catch(() => {})
+        this.emittedStepsCount += 1
+      }
+    }
+  }
+
+  private async emitStep(step: ToolActivityStep, emitToProtocol: boolean): Promise<void> {
     if (this.cliStreamProfile.tier === 'L0') {
       this.turnBudget.recordSaved(utf8JsonBytes(step))
       return
@@ -2072,7 +2619,7 @@ export class LiveTurnActivityRelay {
       }
     }
 
-    if (this.emitProtocolEvents && typeof this.client.postEvent === 'function') {
+    if (emitToProtocol && this.emitProtocolEvents && typeof this.client.postEvent === 'function') {
       const durationSuffix =
         step.status === 'done' && typeof step.durationMs === 'number'
           ? ` ✓ 完成 · ${(step.durationMs / 1000).toFixed(1)}s`

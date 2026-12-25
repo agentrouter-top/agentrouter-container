@@ -495,8 +495,21 @@ export class AgentWatchDaemon {
     return resolveCliStreamProfile(
       this.agentProfileCache?.cliStreamProfile ??
         this.containerCache?.agentProfile?.cliStreamProfile ??
-        null,
+        { tier: 'L2' },
     )
+  }
+
+  private buildKnownFileNameMap(syncResult: PromptSyncResult): Map<string, string> {
+    const map = new Map<string, string>()
+    for (const f of [...syncResult.downloaded, ...syncResult.skipped]) {
+      const base = f.remotePath.split(/[/\\]+/).filter(Boolean).pop()
+      if (f.fileId && base) map.set(f.fileId, base)
+    }
+    for (const sf of syncResult.sharedFiles ?? []) {
+      const name = sf.filename || sf.remotePath.split(/[/\\]+/).filter(Boolean).pop()
+      if (sf.fileId && name) map.set(sf.fileId, name)
+    }
+    return map
   }
 
   private getClientTrafficStats(): { bytesIn: number; bytesOut: number } {
@@ -2848,9 +2861,11 @@ export class AgentWatchDaemon {
       attachTurnSwarmRelay(currentConversationId)
 
       const coordinatorLabel = resolveCoordinatorLabel(this.containerCache, this.agentProfileCache)
+      const activityTurnId = `${lane}_${targetSeq}_${startedAt}`
       const activityRelay = new LiveTurnActivityRelay({
         projectId: project.id,
-        turnId: `${lane}_${targetSeq}_${startedAt}`,
+        turnId: activityTurnId,
+        turnKey: `${state.turnCount + 1}:${targetSeq}:${startedAt}`,
         client: this.createSwarmBoardSink(project.id, turnBudget),
         agentRole: 'coordinator',
         agentLabel: coordinatorLabel,
@@ -2859,6 +2874,8 @@ export class AgentWatchDaemon {
         cliStreamProfile: streamProfile,
         turnBudget,
         secrets: this.secretsToRedact,
+        specialists: resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
+        knownFileNames: this.buildKnownFileNameMap(syncResult),
         conversationId: currentConversationId,
         skipWakeupEmit: true,
         onLog: (level, event, fields) => this.log(level, event, fields),
@@ -4304,6 +4321,7 @@ export class AgentWatchDaemon {
       const workerActivityRelay = new LiveTurnActivityRelay({
         projectId: project.id,
         turnId: `wk_${sanitizeSegment(dispatchId)}_${startedAt}`,
+        turnKey: `${(watchState?.workerTurnCount ?? 0) + 1}:${dispatchId}:${dispatch.taskType}:${startedAt}`,
         client: this.createSwarmBoardSink(project.id, turnBudget),
         agentRole: roleKey,
         agentLabel: specialistLabel,
@@ -4312,6 +4330,8 @@ export class AgentWatchDaemon {
         cliStreamProfile: streamProfile,
         turnBudget,
         secrets: this.secretsToRedact,
+        specialists: resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
+        knownFileNames: this.buildKnownFileNameMap(syncResult),
         conversationId: specialistConversationId,
         skipWakeupEmit: isSpecialistJob,
         onLog: (level, event, fields) => this.log(level, event, fields),
