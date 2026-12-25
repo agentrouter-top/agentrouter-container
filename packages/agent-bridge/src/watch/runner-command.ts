@@ -52,6 +52,8 @@ export interface StreamJsonStepActivity {
   args?: Record<string, unknown>
   toolOutput?: string
   failed?: boolean
+  waiting?: boolean
+  model?: string
   thoughtText?: string
   thoughtDelta?: string
   thoughtDone?: boolean
@@ -61,6 +63,7 @@ export interface StreamJsonStepActivity {
 }
 
 const STREAM_DONE_STATES = new Set(['DONE', 'COMPLETED', 'SUCCESS', 'FINISHED'])
+const STREAM_WAITING_STATES = new Set(['WAITING', 'PENDING', 'PAUSED', 'QUEUED', 'AWAITING'])
 const STREAM_FAILED_STATES = new Set(['ERROR', 'FAILED', 'FAILURE', 'CANCELLED', 'CANCELED'])
 
 function unwrapMaybeJsonString(val: unknown): unknown {
@@ -204,10 +207,17 @@ export function extractStepActivitiesFromStreamJsonFrame(
         : undefined
   const upperStepState = stepState?.toUpperCase() ?? ''
   const stepIsDone = STREAM_DONE_STATES.has(upperStepState)
+  const stepIsWaiting = STREAM_WAITING_STATES.has(upperStepState)
   const stepIsFailed =
     STREAM_FAILED_STATES.has(upperStepState) ||
     stepUpdate.is_error === true ||
     (typeof stepUpdate.exit_code === 'number' && stepUpdate.exit_code !== 0)
+  const stepModel =
+    typeof stepUpdate.model === 'string' && stepUpdate.model.trim()
+      ? stepUpdate.model.trim()
+      : typeof parsed.model === 'string' && parsed.model.trim()
+        ? parsed.model.trim()
+        : undefined
 
   const toolCalls = Array.isArray(stepUpdate.tool_calls) ? stepUpdate.tool_calls : []
   const singleTool =
@@ -271,6 +281,7 @@ export function extractStepActivitiesFromStreamJsonFrame(
           ? tc.status
           : stepState
     const tcUpper = tcState?.toUpperCase() ?? ''
+    const tcWaiting = stepIsWaiting || STREAM_WAITING_STATES.has(tcUpper)
     const tcFailed =
       stepIsFailed ||
       STREAM_FAILED_STATES.has(tcUpper) ||
@@ -287,7 +298,9 @@ export function extractStepActivitiesFromStreamJsonFrame(
       toolCallId: tcId,
       args: parseStreamToolArgs(tc.args ?? tc.arguments),
       ...(toolOutput ? { toolOutput } : {}),
+      ...(tcWaiting && !tcDone ? { waiting: true } : {}),
       ...(tcFailed ? { failed: true } : {}),
+      ...(stepModel ? { model: stepModel } : {}),
       stepIndex,
       state: tcState,
       timestampMs: nowMs,
@@ -313,6 +326,7 @@ export function extractStepActivitiesFromStreamJsonFrame(
             ? singleTool.status
             : stepState
       const tcUpper = tcState?.toUpperCase() ?? ''
+      const tcWaiting = stepIsWaiting || STREAM_WAITING_STATES.has(tcUpper)
       const tcFailed =
         stepIsFailed ||
         STREAM_FAILED_STATES.has(tcUpper) ||
@@ -329,7 +343,9 @@ export function extractStepActivitiesFromStreamJsonFrame(
         toolCallId: tcId,
         args: parseStreamToolArgs(singleTool.args ?? singleTool.arguments),
         ...(toolOutput ? { toolOutput } : {}),
+        ...(tcWaiting && !tcDone ? { waiting: true } : {}),
         ...(tcFailed ? { failed: true } : {}),
+        ...(stepModel ? { model: stepModel } : {}),
         stepIndex,
         state: tcState,
         timestampMs: nowMs,

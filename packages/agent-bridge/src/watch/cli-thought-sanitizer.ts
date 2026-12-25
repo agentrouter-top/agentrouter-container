@@ -13,10 +13,12 @@ import { sanitizeWatchCustomerSummary } from './prompt-safety.ts'
 
 export interface SanitizedCliThought {
   summary: string
+  liveExcerpt?: string
   fullText?: string
 }
 
-const DEFAULT_THOUGHT_SUMMARY_MAX_CHARS = 140
+const DEFAULT_THOUGHT_SUMMARY_MAX_CHARS = 160
+const DEFAULT_THOUGHT_EXCERPT_MAX_CHARS = 140
 const DEFAULT_THOUGHT_FULL_MAX_CHARS = 1_200
 
 const SAFE_CUSTOMER_DOC_EXTS = new Set([
@@ -52,14 +54,14 @@ const INLINE_SHELL_RE =
   /`(?:git|npm|npx|node|kubectl|docker|ssh|curl|pwsh|powershell|rm\s+-rf|cd\s+|gh\s+|vitest|tsc)[^`\n]{0,240}`/gi
 
 const EXTRA_SECRET_TOKEN_RES: readonly RegExp[] = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{16,}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
   /\b(?:ar_brg|art|nap|whsec)_[A-Za-z0-9._-]*\b/gi,
   /\bsk-[A-Za-z0-9._-]{4,}\b/gi,
-  /\bBearer\s+[^\s"'`,;)}\]]+/gi,
-  /\b(?:DATABASE_URL|API_KEY|ACCESS_TOKEN|SECRET_KEY|PASSWORD|PRIVATE_KEY|AR_[A-Z0-9_]*(?:TOKEN|SECRET|KEY))\s*[:=]\s*[^\s"'`,;)}\]]+/gi,
+  /\b(?:DATABASE_URL|API_KEY|ACCESS_TOKEN|SECRET_KEY|PASSWORD|PRIVATE_KEY|AR_[A-Z0-9_]*(?:TOKEN|SECRET|KEY))\s*[:=]\s*[A-Za-z0-9._~+/=:@-]+/gi,
 ]
 
 const FORBIDDEN_TELEMETRY_JARGON_RE =
@@ -73,6 +75,62 @@ function truncateCodePoints(text: string, maxChars: number): string {
   if (chars.length <= maxChars) return text
   if (maxChars <= 1) return chars.slice(0, Math.max(0, maxChars)).join('')
   return `${chars.slice(0, maxChars - 1).join('').trimEnd()}…`
+}
+
+/**
+ * Extract the newest active reasoning sentence/clause from already-sanitized thought lines
+ * so long thinking phases dynamically update the live M1 shimmer excerpt instead of staying
+ * frozen on the opening sentence.
+ */
+export function extractLiveThoughtExcerpt(
+  cleanedLines: readonly string[],
+  maxChars = DEFAULT_THOUGHT_EXCERPT_MAX_CHARS,
+): string {
+  if (cleanedLines.length === 0) return ''
+  const limit = Math.max(24, maxChars)
+
+  // Prefer the tailmost substantive clause/sentence (split on CJK/ASCII sentence punctuation)
+  const tailLines = cleanedLines.slice(-4)
+  const clauses: string[] = []
+  for (const line of tailLines) {
+    const parts = line
+      .split(/(?<=[。！？；!?;])\s*|\s*[—–]{2,}\s*/)
+      .map((p) => p.trim())
+      .filter((p) => p.length >= 4 && !/^[^\p{L}\p{N}]+$/u.test(p))
+    if (parts.length > 0) {
+      clauses.push(...parts)
+    } else if (line.length >= 2) {
+      clauses.push(line)
+    }
+  }
+
+  if (clauses.length === 0) {
+    return truncateCodePoints(cleanedLines[cleanedLines.length - 1] ?? '', limit)
+  }
+
+  // Always spotlight the freshest active reasoning clause; only prepend the prior clause if the newest is very short (< 24 chars)
+  let selected = clauses[clauses.length - 1]!
+  const selectedLen = Array.from(selected).length
+  if (selectedLen > limit) {
+    // Keep the freshest tail segment cleanly aligned at a word/punctuation boundary
+    const chars = Array.from(selected)
+    const slice = chars.slice(chars.length - (limit - 1)).join('')
+    const boundaryIdx = slice.search(/[\s，,、：:；;（(《]/)
+    const cleanTail =
+      boundaryIdx > 0 && boundaryIdx < Math.floor(limit / 3)
+        ? slice.slice(boundaryIdx + 1).trimStart()
+        : slice.trimStart()
+    return cleanTail ? `…${cleanTail}` : truncateCodePoints(selected, limit)
+  }
+
+  if (selectedLen < 24 && clauses.length >= 2) {
+    const prev = clauses[clauses.length - 2]!
+    const candidate = `${prev} ${selected}`
+    if (Array.from(candidate).length <= limit) {
+      selected = candidate
+    }
+  }
+  return selected
 }
 
 /**
@@ -297,16 +355,19 @@ export function sanitizeCliThoughtText(
   const singleLine = cleanedLines.join(' ').replace(/\s{2,}/g, ' ').trim()
 
   const maxSummaryChars = Math.max(24, options.maxSummaryChars ?? DEFAULT_THOUGHT_SUMMARY_MAX_CHARS)
+  const maxExcerptChars = Math.min(maxSummaryChars, DEFAULT_THOUGHT_EXCERPT_MAX_CHARS)
   const maxFullChars = Math.max(maxSummaryChars, options.maxFullChars ?? DEFAULT_THOUGHT_FULL_MAX_CHARS)
 
   const summary = truncateCodePoints(singleLine, maxSummaryChars)
   if (!summary) return { summary: '' }
 
+  const liveExcerpt = extractLiveThoughtExcerpt(cleanedLines, maxExcerptChars) || summary
   const includeFullText = options.includeFullText !== false
   const fullText = includeFullText ? truncateCodePoints(fullRaw, maxFullChars) : undefined
 
   return {
     summary,
+    liveExcerpt,
     ...(fullText ? { fullText } : {}),
   }
 }

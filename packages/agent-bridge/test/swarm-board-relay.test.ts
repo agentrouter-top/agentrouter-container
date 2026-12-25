@@ -421,13 +421,32 @@ describe('SwarmBoardRelay — sanitization, incremental tailing & budgets', () =
     })
 
     await relay.pollOnce()
-    expect(postedEvents.map((e) => e.payload.kind)).toEqual([
+    const postKinds = postedEvents
+      .filter(
+        (e) =>
+          !(
+            e.payload.kind === 'team_activity' &&
+            (e.payload.taskType === 'swarm_snapshot' || e.payload.taskType === 'background_tasks')
+          ),
+      )
+      .map((e) => e.payload.kind)
+    expect(postKinds).toEqual([
       'agent_handoff',
       'agent_challenge',
       'agent_challenge',
       'agent_challenge',
       'team_activity',
     ])
+    expect(
+      postedEvents.some(
+        (e) => e.payload.kind === 'team_activity' && e.payload.taskType === 'swarm_snapshot',
+      ),
+    ).toBe(true)
+    expect(
+      postedEvents.some(
+        (e) => e.payload.kind === 'team_activity' && e.payload.taskType === 'background_tasks',
+      ),
+    ).toBe(true)
     expect(studioStatuses).toHaveLength(1)
     expect(studioStatuses[0]!.taskType).toBe('swarm')
     expect(studioStatuses[0]!.specialists?.length).toBeGreaterThanOrEqual(2)
@@ -915,7 +934,7 @@ describe('SwarmBoardRelay — sanitization, incremental tailing & budgets', () =
       (e): e is Extract<SwarmBoardRelayEvent, { kind: 'tool_activity' }> =>
         e.kind === 'tool_activity',
     )
-    expect(toolEvents.some((e) => e.step.label.includes('正在唤醒专属顾问'))).toBe(true)
+    expect(toolEvents.some((e) => e.step.label.includes('正在唤醒工作引擎'))).toBe(true)
     const doneStep = toolEvents.find(
       (e) => e.step.label === '正在盘点项目目录…' && e.step.status === 'done',
     )
@@ -1156,9 +1175,11 @@ describe('SwarmBoardRelay — sanitization, incremental tailing & budgets', () =
     const thoughts = emitted.filter((e): e is CliThoughtEvent => e.kind === 'cli_thought')
     const actions = emitted.filter((e): e is CliActionEvent => e.kind === 'cli_action')
 
-    // Throttling worked: 1 initial 'thinking' + 1 finalized 'done' (rapid mid-delta suppressed)
+    // Throttling worked: 1 initial 'running' + 1 finalized 'done' (rapid mid-delta suppressed)
     expect(thoughts).toHaveLength(2)
-    expect(thoughts[0]!.status).toBe('thinking')
+    expect(thoughts[0]!.status).toBe('running')
+    expect(thoughts[0]!.eventId).toBe(thoughts[0]!.thoughtId)
+    expect(thoughts[1]!.eventId).toBe(thoughts[0]!.eventId)
     expect(thoughts[0]!.turnKey).toBe('1:5:500000')
     expect(thoughts[0]!.summary).toContain('Configuration traces reveal 356 project files')
     expect(thoughts[0]!.summary).toContain('南网2025规范.docx')
@@ -1493,6 +1514,7 @@ rl.on('line', (line) => {
         mapCliThoughtToAgentEvent(
           {
             kind: 'cli_thought',
+            eventId: 'th1',
             turnKey: 'tk1',
             thoughtId: 'th1',
             summary: '核查评分条款',
@@ -1511,9 +1533,11 @@ rl.on('line', (line) => {
         mapCliActionToAgentEvent(
           {
             kind: 'cli_action',
+            eventId: 'act1',
             turnKey: 'tk1',
             actionId: 'act1',
             category: 'read',
+            processKind: 'read',
             verb: '查阅文件',
             target: '南网2025规范.docx',
             detail: '第 1–40 行',

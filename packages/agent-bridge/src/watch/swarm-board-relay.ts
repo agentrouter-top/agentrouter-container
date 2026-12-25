@@ -39,27 +39,67 @@ import {
   type SanitizedCliThought,
   type TranslatedCliAction,
 } from './cli-stream-telemetry.ts'
+import {
+  BackgroundTasksTracker,
+  ProcessLifecycleReducer,
+  buildSwarmBoardLivePayload,
+  extractSubagentActionHintsFromOutput,
+  formatHonestModelDisplayName,
+  mapBackgroundTasksToAgentEvent,
+  mapBackgroundTasksToStudioStatus,
+  mapProcessEventToAgentEvent,
+  mapSwarmLivePostToAgentEvent,
+  mapSwarmLiveSnapshotToAgentEvent,
+  mapToolCallToShortActionVerb,
+  resolveProcessEventKind,
+  resolveRuntimePrimitive,
+  sanitizeHonestTaskName,
+  translateToolCallToProcessLifecycle,
+} from './live-process-telemetry.ts'
 import { sanitizeWatchCustomerSummary } from './prompt-safety.ts'
 
 export {
+  BackgroundTasksTracker,
+  ProcessLifecycleReducer,
+  buildSwarmBoardLivePayload,
   extractFileHintsFromToolOutput,
   extractSafeCustomerBasename,
+  extractSubagentActionHintsFromOutput,
+  formatHonestModelDisplayName,
+  mapBackgroundTasksToAgentEvent,
+  mapBackgroundTasksToStudioStatus,
   mapCliActionToAgentEvent,
   mapCliThoughtToAgentEvent,
+  mapProcessEventToAgentEvent,
+  mapSwarmLivePostToAgentEvent,
+  mapSwarmLiveSnapshotToAgentEvent,
+  mapToolCallToShortActionVerb,
+  resolveProcessEventKind,
+  resolveRuntimePrimitive,
   sanitizeCliTelemetryField,
   sanitizeCliThoughtText,
+  sanitizeHonestTaskName,
   translateToolCallToCliAction,
+  translateToolCallToProcessLifecycle,
   type SanitizedCliThought,
   type TranslatedCliAction,
 }
 import { parseStreamToolArgs, type StreamJsonStepActivity } from './runner-command.ts'
 import {
+  type BackgroundTaskItem,
+  type BackgroundTaskPrimitive,
+  type BackgroundTaskState,
   type CliActionCategory,
   type CliActionEvent,
   type CliActionStatus,
   type CliThoughtEvent,
   type CliThoughtStatus,
   type CollaborationMode,
+  type ProcessEventKind,
+  type ProcessEventStatus,
+  type ProcessLifecycleEvent,
+  type SwarmBoardLivePayload,
+  type WorkerActivityEvent,
 } from './types.ts'
 
 export type SwarmBoardPostTag =
@@ -77,6 +117,8 @@ export interface SwarmRosterMember {
   label: string
   state: SwarmRosterMemberState
   role: string
+  model?: string | null
+  lastPostAt?: string
 }
 
 export interface SwarmThreadProgress {
@@ -110,6 +152,9 @@ export interface SwarmBoardSnapshot {
   rosterSnapshot: SwarmRosterMember[]
   threadsSnapshot: SwarmThreadProgress[]
   latestPostSeq: number
+  postCount?: number
+  completedFolded?: string[]
+  livePayload?: SwarmBoardLivePayload
   updatedAt: string
 }
 
@@ -151,6 +196,12 @@ export type SwarmBoardRelayEvent =
       staleWarning: boolean
       elapsedMs: number
     }
+  | {
+      kind: 'process_event'
+      projectId: string
+      event: ProcessLifecycleEvent
+    }
+  | WorkerActivityEvent
   | CliThoughtEvent
   | CliActionEvent
 
@@ -170,6 +221,9 @@ export interface SwarmBoardRelayOptions {
   turnBudget?: TurnEdgeBudget
   secrets?: readonly string[]
   specialists?: readonly Pick<SpecialistRoleProfile, 'id' | 'label'>[]
+  knownFileNames?: ReadonlyMap<string, string>
+  turnKey?: string
+  coordinatorModel?: string | null
   collaborationMode?: CollaborationMode
   pollIntervalMs?: number
   minEmitIntervalMs?: number
@@ -601,6 +655,13 @@ interface RawMemberEntry {
   desired_state?: string
   wake_mode?: string
   killed?: boolean
+  model?: string
+  model_id?: string
+  model_display_name?: string
+  modelDisplayName?: string
+  last_post_time?: string
+  updated_at?: string
+  started_at?: string
 }
 
 interface RawMembersJson {
@@ -636,6 +697,7 @@ export function parseSwarmRoster(
   planJson: RawPlanJson | null,
   doneAgents: ReadonlySet<string>,
   specialists?: readonly Pick<SpecialistRoleProfile, 'id' | 'label'>[],
+  memberLastPostAt?: ReadonlyMap<string, string>,
 ): SwarmRosterMember[] {
   const membersMap =
     membersJson?.members && typeof membersJson.members === 'object' ? membersJson.members : {}
@@ -675,11 +737,18 @@ export function parseSwarmRoster(
     }
 
     const label = formatSwarmAgentLabel(name, specialists)
+    const rawModel =
+      entry.model_display_name ?? entry.modelDisplayName ?? entry.model ?? entry.model_id ?? null
+    const model = formatHonestModelDisplayName(rawModel)
+    const rawPostTime = memberLastPostAt?.get(lower) ?? entry.last_post_time ?? entry.updated_at
+    const lastPostAt = rawPostTime ? normalizeTimestampIso(rawPostTime, Date.now()) : undefined
     roster.push({
       name,
       label,
       state,
       role: entry.role === 'coordinator' ? 'coordinator' : label,
+      ...(model ? { model } : {}),
+      ...(lastPostAt ? { lastPostAt } : {}),
     })
   }
 
@@ -888,31 +957,45 @@ export function mapSwarmSnapshotToStudioStatus(
   const waveId = `swarm_${safeSwarm}`
   const anyWorking = snapshot.rosterSnapshot.some((m) => m.state === 'working')
   const totalJobs = Math.max(
+    snapshot.livePayload?.overview.totalMilestones ?? 0,
     snapshot.rosterSnapshot.filter((m) => m.name !== 'coordinator').length,
     snapshot.threadsSnapshot.length,
     1,
   )
   const completedJobs = Math.min(
     totalJobs,
-    snapshot.rosterSnapshot.filter((m) => m.name !== 'coordinator' && m.state === 'done').length,
+    snapshot.livePayload?.overview.doneMilestones ??
+      snapshot.rosterSnapshot.filter((m) => m.name !== 'coordinator' && m.state === 'done').length,
   )
 
-  const specialists = snapshot.rosterSnapshot.map((member) => ({
-    role: member.name.slice(0, 64),
-    label: member.label.slice(0, 120),
-    state:
+  const specialists = snapshot.rosterSnapshot.map((member) => {
+    const modelStr = member.model ?? ''
+    const actionVerb =
       member.state === 'working'
-        ? ('working' as const)
+        ? '协同推进中…'
         : member.state === 'done'
-          ? ('done' as const)
-          : member.state === 'error'
-            ? ('error' as const)
-            : ('idle' as const),
-    waveId,
-    taskType: snapshot.mode,
-    summary: member.role.slice(0, 200),
-    updatedAt: snapshot.updatedAt,
-  }))
+          ? '已完成'
+          : member.state === 'waiting'
+            ? '等待回执中…'
+            : member.role.slice(0, 48)
+    return {
+      role: member.name.slice(0, 64),
+      label: sanitizeHonestTaskName(member.label, member.name, { maxChars: 120 }),
+      state:
+        member.state === 'working'
+          ? ('working' as const)
+          : member.state === 'done'
+            ? ('done' as const)
+            : member.state === 'error'
+              ? ('error' as const)
+              : ('idle' as const),
+      dispatchId: (member.lastPostAt ?? snapshot.updatedAt).slice(0, 128),
+      waveId,
+      taskType: `${snapshot.mode}|${modelStr}`.slice(0, 64),
+      summary: actionVerb.slice(0, 200),
+      updatedAt: snapshot.updatedAt,
+    }
+  })
 
   return {
     state: anyWorking ? 'running' : 'idle',
@@ -965,6 +1048,9 @@ export class SwarmBoardRelay {
   private readonly turnBudget: TurnEdgeBudget
   private readonly secrets: readonly string[]
   private readonly specialists?: readonly Pick<SpecialistRoleProfile, 'id' | 'label'>[]
+  private readonly knownFileNames?: ReadonlyMap<string, string>
+  private readonly turnKey: string
+  private readonly coordinatorModel?: string | null
   private readonly pollIntervalMs: number
   private readonly minEmitIntervalMs: number
   private readonly maxPostsPerPoll: number
@@ -978,9 +1064,14 @@ export class SwarmBoardRelay {
   private partialLineBuffer = ''
   private lastSnapshotHash = ''
   private lastEmitAtMs = 0
+  private swarmStartedAtIso: string | null = null
   private pendingPosts: SwarmBoardPost[] = []
+  private readonly recentPosts: SwarmBoardPost[] = []
+  private readonly stallPostSeqs = new Set<number>()
+  private readonly memberLastPostAt = new Map<string, string>()
   private latestSnapshot: SwarmBoardSnapshot | null = null
   private readonly doneAgents = new Set<string>()
+  private readonly bgTracker = new BackgroundTasksTracker()
   private timer: ReturnType<typeof setInterval> | null = null
   private pollInFlight: Promise<SwarmBoardRelayPollResult> | null = null
   private stopped = false
@@ -988,6 +1079,7 @@ export class SwarmBoardRelay {
   private postsEmitted = 0
   private snapshotsEmitted = 0
   private postsSuppressed = 0
+  private protocolSnapshotSeq = 0
 
   constructor(options: SwarmBoardRelayOptions) {
     this.projectId = options.projectId
@@ -1002,6 +1094,9 @@ export class SwarmBoardRelay {
       options.turnBudget ?? new TurnEdgeBudget(this.cliStreamProfile.maxPayloadBytesPerTurn)
     this.secrets = options.secrets ?? []
     this.specialists = options.specialists
+    this.knownFileNames = options.knownFileNames
+    this.turnKey = options.turnKey ?? `swarm:${this.conversationId.slice(0, 32)}`
+    this.coordinatorModel = options.coordinatorModel
     this.collaborationMode = options.collaborationMode ?? 'swarm'
     this.pollIntervalMs = Math.max(200, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
     this.minEmitIntervalMs = Math.max(0, options.minEmitIntervalMs ?? DEFAULT_MIN_EMIT_INTERVAL_MS)
@@ -1177,19 +1272,36 @@ export class SwarmBoardRelay {
       typeof swarmJson?.swarm_id === 'string' && swarmJson.swarm_id.trim()
         ? swarmJson.swarm_id.trim()
         : this.conversationId
+    if (!this.swarmStartedAtIso) {
+      this.swarmStartedAtIso = swarmJson?.created_at
+        ? normalizeTimestampIso(swarmJson.created_at, this.now())
+        : new Date(this.now()).toISOString()
+    }
 
-    // First pass: detect any newly completed agents so roster & threads reflect [done] immediately
+    // First pass: detect any newly completed agents & latest post timestamps so roster reflects them immediately
     for (const entry of boardRead.entries) {
       const seq = typeof entry.seq === 'number' && Number.isInteger(entry.seq) ? entry.seq : 0
       if (seq <= this.lastSeq) continue
       const fromAgent = typeof entry.agent === 'string' ? entry.agent.trim() : ''
       const rawText = typeof entry.text === 'string' ? entry.text : ''
-      if (fromAgent && /(?:^|\s)\[done\]/i.test(rawText)) {
-        this.doneAgents.add(fromAgent.toLowerCase())
+      if (fromAgent) {
+        const lowerAgent = fromAgent.toLowerCase()
+        if (/(?:^|\s)\[done\]/i.test(rawText)) {
+          this.doneAgents.add(lowerAgent)
+        }
+        if (lowerAgent !== 'monitor') {
+          this.memberLastPostAt.set(lowerAgent, normalizeTimestampIso(entry.time, this.now()))
+        }
       }
     }
 
-    const rosterSnapshot = parseSwarmRoster(membersJson, planJson, this.doneAgents, this.specialists)
+    const rosterSnapshot = parseSwarmRoster(
+      membersJson,
+      planJson,
+      this.doneAgents,
+      this.specialists,
+      this.memberLastPostAt,
+    )
     const { goalTitle, goalLine, threads: threadsSnapshot } = parseSwarmThreads(
       planJson,
       rosterSnapshot,
@@ -1213,6 +1325,10 @@ export class SwarmBoardRelay {
         /^@monitor\b/i.test(rawText.trim())
       ) {
         continue
+      }
+
+      if (/\[stall\]/i.test(rawText)) {
+        this.stallPostSeqs.add(seq)
       }
 
       const toAgents = extractSwarmMentions(rawText, fromAgent)
@@ -1242,6 +1358,10 @@ export class SwarmBoardRelay {
         threadsSnapshot,
       }
       this.pendingPosts.push(post)
+      this.recentPosts.push(post)
+      if (this.recentPosts.length > 30) {
+        this.recentPosts.splice(0, this.recentPosts.length - 30)
+      }
       newPostsParsed += 1
     }
 
@@ -1250,6 +1370,30 @@ export class SwarmBoardRelay {
       const dropped = this.pendingPosts.splice(0, this.pendingPosts.length - this.maxPostsPerPoll * 2)
       this.postsSuppressed += dropped.length
     }
+
+    const nowMs = this.now()
+    const nowIso = new Date(nowMs).toISOString()
+    const swarmTitle =
+      (membersJson?.title
+        ? sanitizeSwarmPostText(membersJson.title, {
+            maxChars: 80,
+            secrets: this.secrets,
+            specialists: this.specialists,
+          })
+        : '') || goalTitle
+    const livePayload = buildSwarmBoardLivePayload({
+      swarmId,
+      title: swarmTitle,
+      postCount: this.lastSeq,
+      threads: threadsSnapshot,
+      roster: rosterSnapshot,
+      posts: this.recentPosts.map((p) => ({
+        ...p,
+        isStall: this.stallPostSeqs.has(p.seq),
+      })),
+      knownFileNames: this.knownFileNames,
+      nowMs,
+    })
 
     const activeCount = rosterSnapshot.filter((m) => m.state === 'working').length
     const snapshot: SwarmBoardSnapshot = {
@@ -1262,7 +1406,10 @@ export class SwarmBoardRelay {
       rosterSnapshot,
       threadsSnapshot,
       latestPostSeq: this.lastSeq,
-      updatedAt: new Date(this.now()).toISOString(),
+      postCount: livePayload.postCount,
+      completedFolded: livePayload.completedFolded,
+      livePayload,
+      updatedAt: nowIso,
     }
     this.latestSnapshot = snapshot
 
@@ -1272,12 +1419,13 @@ export class SwarmBoardRelay {
         goalLine: snapshot.goalLine ?? '',
         roster: snapshot.rosterSnapshot,
         threads: snapshot.threadsSnapshot,
+        postCount: livePayload.postCount,
+        completedFolded: livePayload.completedFolded,
       }),
     )
     const snapshotChanged = snapshotDigest !== this.lastSnapshotHash
 
     // Check throttle window (always bypass when forceEmit is requested on flush/stop)
-    const nowMs = this.now()
     const canEmitNow =
       Boolean(options.forceEmit) ||
       this.lastEmitAtMs === 0 ||
@@ -1316,6 +1464,21 @@ export class SwarmBoardRelay {
           snapshotEmitted = true
           this.snapshotsEmitted += 1
           this.lastSnapshotHash = snapshotDigest
+          const coordModel =
+            rosterSnapshot.find((m) => m.name === 'coordinator')?.model ?? this.coordinatorModel
+          this.bgTracker.recordSwarmLivePayload(livePayload, {
+            startedAt: this.swarmStartedAtIso ?? nowIso,
+            updatedAt: nowIso,
+            coordinatorModel: coordModel,
+          })
+          const bgEvent = this.bgTracker.buildEventIfChanged(
+            this.projectId,
+            this.turnKey,
+            nowIso,
+          )
+          if (bgEvent) {
+            await this.emitBoardEvent(bgEvent)
+          }
         }
       }
 
@@ -1381,26 +1544,56 @@ export class SwarmBoardRelay {
             })
           }
         }
-      } else if (
-        event.kind === 'swarm_board_snapshot' &&
-        typeof this.client.updateStudioStatus === 'function'
-      ) {
-        const mappedStatus = mapSwarmSnapshotToStudioStatus(event.snapshot)
-        const filtered = filterStudioStatusUpdate(
-          mappedStatus,
-          this.cliStreamProfile,
-          this.turnBudget,
-          { secrets: this.secrets },
-        )
-        if (filtered) {
-          try {
-            await this.client.updateStudioStatus(this.projectId, filtered)
+      } else if (event.kind === 'swarm_board_snapshot') {
+        if (event.snapshot.livePayload && typeof this.client.postEvent === 'function') {
+          const mappedLiveSnap = mapSwarmLiveSnapshotToAgentEvent(event.snapshot.livePayload, {
+            projectId: this.projectId,
+            emitSeq: ++this.protocolSnapshotSeq,
+          })
+          const filteredSnap = filterOutboundTurnEvent(
+            mappedLiveSnap,
+            this.cliStreamProfile,
+            this.turnBudget,
+            { secrets: this.secrets },
+          )
+          if (filteredSnap) {
+            await this.client.postEvent(this.projectId, filteredSnap).catch(() => {})
             delivered = true
-          } catch (err) {
-            this.onLog?.('WARN', 'swarm_board_studio_status_failed', {
-              projectId: this.projectId,
-              error: err instanceof Error ? err.message.slice(0, 160) : String(err),
-            })
+          }
+        }
+        if (typeof this.client.updateStudioStatus === 'function') {
+          const mappedStatus = mapSwarmSnapshotToStudioStatus(event.snapshot)
+          const filtered = filterStudioStatusUpdate(
+            mappedStatus,
+            this.cliStreamProfile,
+            this.turnBudget,
+            { secrets: this.secrets },
+          )
+          if (filtered) {
+            try {
+              await this.client.updateStudioStatus(this.projectId, filtered)
+              delivered = true
+            } catch (err) {
+              this.onLog?.('WARN', 'swarm_board_studio_status_failed', {
+                projectId: this.projectId,
+                error: err instanceof Error ? err.message.slice(0, 160) : String(err),
+              })
+            }
+          }
+        }
+      } else if (event.kind === 'background_tasks') {
+        if (typeof this.client.postEvent === 'function') {
+          const mappedBg = mapBackgroundTasksToAgentEvent(event, {
+            agentRole: 'coordinator',
+            agentLabel: 'coordinator',
+            lane: 'worker',
+          })
+          const filteredBg = filterOutboundTurnEvent(mappedBg, this.cliStreamProfile, this.turnBudget, {
+            secrets: this.secrets,
+          })
+          if (filteredBg) {
+            await this.client.postEvent(this.projectId, filteredBg).catch(() => {})
+            delivered = true
           }
         }
       }
@@ -1549,6 +1742,44 @@ export async function emitTeamworkSubagentMilestones(
     }
   }
 
+  // Emit honest multi-primitive background_tasks snapshot only when new subagent state was observed
+  if (emitted > 0) {
+    const bgTracker = new BackgroundTasksTracker()
+    bgTracker.recordSubagentTreeSnapshot(options.snapshot, {
+      nowIso,
+      specialists: options.specialists,
+    })
+    const bgEvent = bgTracker.buildEventIfChanged(
+      options.projectId,
+      options.snapshot.rootConversationId.slice(0, 64),
+      nowIso,
+      true,
+    )
+    if (bgEvent) {
+      const bgDedupeKey = `bg:${stableHash(
+        JSON.stringify(bgEvent.tasks.map((t) => [t.taskId, t.primitive, t.state, t.actionVerb])),
+      )}`
+      if (!emittedKeys.has(bgDedupeKey)) {
+        emittedKeys.add(bgDedupeKey)
+        if (typeof options.client.postTeamEvent === 'function') {
+          if (budget.tryConsume(bgEvent)) {
+            await Promise.resolve(options.client.postTeamEvent(options.projectId, bgEvent)).catch(
+              () => {},
+            )
+          }
+        } else if (typeof options.client.updateStudioStatus === 'function') {
+          const mappedStatus = mapBackgroundTasksToStudioStatus(bgEvent)
+          const filteredStatus = filterStudioStatusUpdate(mappedStatus, profile, budget, { secrets })
+          if (filteredStatus) {
+            await options.client.updateStudioStatus(options.projectId, filteredStatus).catch(
+              () => {},
+            )
+          }
+        }
+      }
+    }
+  }
+
   return { emitted, suppressed }
 }
 
@@ -1584,6 +1815,25 @@ export function translateToolCallToCustomerLabel(
   if (raw === 'container_dispatch_specialist') return '已派出后台专才并行处理…'
   if (raw === 'container_get_events') return '正在回顾项目沟通上下文…'
   if (raw === 'container_post_team_event') return '正在同步团队协作进度…'
+  if (raw === 'container_canvas_focus') return '正在定位左侧文档预览…'
+  if (raw === 'container_report_feedback') return '正在提交改进反馈…'
+  if (raw === 'send_message' || raw === 'message_subagent') return '正在联络后台专才…'
+  if (
+    raw === 'swarm_wait' ||
+    raw === 'wait_subagent' ||
+    raw === 'wait_for_subagent' ||
+    raw === 'await_subagent' ||
+    raw === 'container_wait_reply'
+  ) {
+    return '正在等待专才回执…'
+  }
+  if (raw === 'schedule' || raw === 'cron') return '正在执行定时巡检…'
+  if (raw === 'manage_task') {
+    const act = String(args?.Action ?? args?.action ?? '').toLowerCase()
+    if (act === 'send_input') return '正在联络后台专才…'
+    if (act === 'status' || act === 'list') return '正在检查后台任务进度…'
+    return '正在管理后台任务…'
+  }
 
   if (raw === 'read_file' || raw === 'view_file') {
     if (pathHint.includes('.agents/skills') || pathHint.includes('skill.md')) {
@@ -1619,6 +1869,7 @@ export interface LiveTurnActivityRelayOptions {
   client: SwarmBoardTeamEventSink
   agentRole?: string
   agentLabel?: string
+  model?: string | null
   lane?: 'frontdesk' | 'worker'
   collaborationMode?: CollaborationMode
   cliStreamProfile?: CliStreamProfile | null
@@ -1633,6 +1884,7 @@ export interface LiveTurnActivityRelayOptions {
   staleWarnThresholdMs?: number
   transcriptPollIntervalMs?: number
   thoughtThrottleMs?: number
+  thoughtCadenceMs?: number
   emitProtocolEvents?: boolean
   emitWakeupAsProjectEvent?: boolean
   skipWakeupEmit?: boolean
@@ -1651,8 +1903,13 @@ interface TrackedCliAction {
   actionId: string
   toolName: string
   category: CliActionCategory
+  processKind?: ProcessEventKind
+  args?: Record<string, unknown>
+  count?: number
+  silent?: boolean
   verb: string
   target: string
+  summary?: string
   detail?: string
   stepIndex?: number
   startedAtMs: number
@@ -1667,24 +1924,38 @@ interface ActiveCliThought {
   startedAtMs: number
   lastEmitAtMs: number
   lastSummary: string
+  lastExcerpt: string
+  pulseCount: number
+  dirty: boolean
   emittedOnce: boolean
+  done: boolean
+}
+
+interface ChildTranscriptCursor {
+  conversationId: string
+  byteOffset: number
+  partial: string
   done: boolean
 }
 
 const DEFAULT_LIVENESS_INTERVAL_MS = 5_000
 const DEFAULT_STALE_WARN_THRESHOLD_MS = 20_000
 const DEFAULT_TRANSCRIPT_POLL_INTERVAL_MS = 1_500
-const DEFAULT_THOUGHT_THROTTLE_MS = 1_200
+const DEFAULT_THOUGHT_THROTTLE_MS = 2_500
+const MAX_THOUGHT_PULSES_PER_PHASE = 32
 const MAX_TOOL_STEPS_PER_TURN = 24
 const MAX_RAW_THOUGHT_BUFFER_CHARS = 16_384
+const MAX_LIVE_CHILD_TRANSCRIPTS = 8
+const MAX_CHILD_TRANSCRIPT_CHUNK_BYTES = 64 * 1024
 
 /**
  * Streams live Antigravity-CLI-grade telemetry during EVERY turn (`teamwork` & `swarm`):
- * - `cli_thought`: real sanitized `<thought>` / `thinking` summaries + expandable `fullText` + elapsed `durationMs`
- * - `cli_action`: concrete categorized tool actions (`read`/`search`/`write`/`team`/`command`/`analyze`) with human targets
+ * - `cli_thought`: periodic (~2.5s cadence) sanitized live excerpt deltas with stable `eventId` (`running` -> `done`)
+ * - `process_event` & `cli_action`: unified 7×4 in-place lifecycle events (`thought|read|spawn|message_subagent|wait_subagent|canvas_focus|feedback|cron`)
+ * - `background_tasks`: honest multi-primitive (`swarm|teamwork|agent|cron`) live short-action telemetry
  * - `tool_activity`: backward-compatible live pulses & >20s amber stall warnings
- * Combines stdout `stream-json` callbacks with incremental `transcript.jsonl` tailing fallback,
- * enforcing strict security sanitization and `cliStreamProfile` budgets (`L0` suppressed, `L2` default).
+ * Combines stdout `stream-json` callbacks with incremental `transcript.jsonl` (+ active child subagent transcripts)
+ * tailing, enforcing strict security sanitization and `cliStreamProfile` budgets (`L0` suppressed, `L2` default).
  */
 export class LiveTurnActivityRelay {
   readonly projectId: string
@@ -1695,6 +1966,7 @@ export class LiveTurnActivityRelay {
   private readonly client: SwarmBoardTeamEventSink
   private readonly agentRole: string
   private readonly agentLabel: string
+  private readonly defaultModel: string | null
   private readonly lane: 'frontdesk' | 'worker'
   private readonly cliStreamProfile: CliStreamProfile
   private readonly turnBudget: TurnEdgeBudget
@@ -1707,6 +1979,7 @@ export class LiveTurnActivityRelay {
   private readonly staleWarnThresholdMs: number
   private readonly transcriptPollIntervalMs: number
   private readonly thoughtThrottleMs: number
+  private readonly thoughtCadenceMs: number
   private readonly emitProtocolEvents: boolean
   private readonly emitWakeupAsProjectEvent: boolean
   private readonly skipWakeupEmit: boolean
@@ -1721,7 +1994,11 @@ export class LiveTurnActivityRelay {
   private stepSeq = 0
   private thoughtSeq = 0
   private thoughtEmitTick = 0
+  private bgEmitSeq = 0
   private activeThought: ActiveCliThought | null = null
+  private readonly processReducer = new ProcessLifecycleReducer()
+  private readonly bgTracker = new BackgroundTasksTracker()
+  private readonly childTranscriptCursors = new Map<string, ChildTranscriptCursor>()
   private readonly activeSteps = new Map<string, TrackedToolStep>()
   private readonly activeActions = new Map<string, TrackedCliAction>()
   private readonly pendingTranscriptActionIds: string[] = []
@@ -1731,6 +2008,7 @@ export class LiveTurnActivityRelay {
   private transcriptPartial = ''
   private livenessTimer: ReturnType<typeof setInterval> | null = null
   private transcriptTimer: ReturnType<typeof setInterval> | null = null
+  private thoughtPulseTimer: ReturnType<typeof setInterval> | null = null
   private emitChain: Promise<void> = Promise.resolve()
   private emittedStepsCount = 0
 
@@ -1741,7 +2019,12 @@ export class LiveTurnActivityRelay {
       (options.turnKey ?? options.turnId).replace(/[^a-zA-Z0-9_:-]/g, '').slice(0, 80) || this.turnId
     this.client = options.client
     this.agentRole = (options.agentRole ?? 'coordinator').slice(0, 64)
-    this.agentLabel = (options.agentLabel ?? '专属顾问').slice(0, 120)
+    this.agentLabel = sanitizeHonestTaskName(options.agentLabel, this.agentRole, {
+      secrets: options.secrets,
+      specialists: options.specialists,
+      maxChars: 120,
+    })
+    this.defaultModel = formatHonestModelDisplayName(options.model)
     this.lane = options.lane ?? 'frontdesk'
     this.collaborationMode = options.collaborationMode ?? 'teamwork'
     this.cliStreamProfile = options.cliStreamProfile ?? resolveCliStreamProfile({ tier: 'L2' })
@@ -1771,7 +2054,12 @@ export class LiveTurnActivityRelay {
       250,
       options.transcriptPollIntervalMs ?? DEFAULT_TRANSCRIPT_POLL_INTERVAL_MS,
     )
-    this.thoughtThrottleMs = Math.max(0, options.thoughtThrottleMs ?? DEFAULT_THOUGHT_THROTTLE_MS)
+    const explicitThrottle = options.thoughtThrottleMs ?? options.thoughtCadenceMs
+    this.thoughtThrottleMs = Math.max(0, explicitThrottle ?? DEFAULT_THOUGHT_THROTTLE_MS)
+    this.thoughtCadenceMs = Math.max(
+      250,
+      options.thoughtCadenceMs ?? (this.thoughtThrottleMs > 0 ? this.thoughtThrottleMs : DEFAULT_THOUGHT_THROTTLE_MS),
+    )
     this.emitProtocolEvents =
       options.emitProtocolEvents ??
       (typeof options.client.postEvent === 'function' &&
@@ -1792,6 +2080,14 @@ export class LiveTurnActivityRelay {
     return this.emittedStepsCount
   }
 
+  getProcessEvents(): ProcessLifecycleEvent[] {
+    return this.processReducer.list()
+  }
+
+  getBackgroundTasks(): BackgroundTaskItem[] {
+    return this.bgTracker.list()
+  }
+
   setConversationId(convId: string | null | undefined): void {
     const clean = convId?.trim()
     if (!clean || !isSafeConversationId(clean)) return
@@ -1802,6 +2098,17 @@ export class LiveTurnActivityRelay {
     }
   }
 
+  recordSwarmLivePayload(payload: SwarmBoardLivePayload, startedAt?: string): void {
+    if (this.stopped) return
+    const nowIso = new Date(this.now()).toISOString()
+    this.bgTracker.recordSwarmLivePayload(payload, {
+      startedAt,
+      updatedAt: nowIso,
+      coordinatorModel: this.defaultModel,
+    })
+    this.flushBackgroundTasksIfChanged(nowIso)
+  }
+
   start(): void {
     if (this.stopped) return
     const wakeupKey = `step_${this.turnId}_wakeup`
@@ -1809,7 +2116,7 @@ export class LiveTurnActivityRelay {
     const wakeupLabel =
       this.collaborationMode === 'swarm'
         ? '正在唤醒专家团协同中枢…'
-        : '正在唤醒专属顾问…'
+        : '正在唤醒工作引擎…'
     const tracked: TrackedToolStep = {
       stepKey: wakeupKey,
       label: wakeupLabel,
@@ -1819,8 +2126,6 @@ export class LiveTurnActivityRelay {
     this.activeSteps.set(wakeupKey, tracked)
     if (!this.skipWakeupEmit) {
       const wakeupPayload = this.buildStepPayload(tracked, 'running', nowMs, false)
-      // Emit wakeup pulse via postTeamEvent (if present) or live studioStatus (avoiding seq inflation
-      // on project_events unless emitWakeupAsProjectEvent is explicitly requested)
       this.enqueueWakeupEmit(wakeupPayload)
     }
 
@@ -1838,6 +2143,14 @@ export class LiveTurnActivityRelay {
         void this.pollTranscriptToolCalls().catch(() => {})
       }, this.transcriptPollIntervalMs)
       this.transcriptTimer.unref?.()
+    }
+
+    if (!this.thoughtPulseTimer) {
+      this.thoughtPulseTimer = setInterval(() => {
+        if (this.stopped) return
+        this.pulseActiveThought()
+      }, this.thoughtCadenceMs)
+      this.thoughtPulseTimer.unref?.()
     }
   }
 
@@ -1864,6 +2177,49 @@ export class LiveTurnActivityRelay {
     return toolCallId
       ? `tc_${this.turnId}_${toolCallId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
       : `step_${this.turnId}_${++this.stepSeq}`
+  }
+
+  /**
+   * Periodic (~2.5s cadence) active thought heartbeat: emits sanitized live excerpt deltas
+   * with stable `eventId` and `status: 'running'` while a long thinking phase is in flight.
+   * Safe to invoke both from the internal cadence timer and synchronously in fake-clock tests.
+   */
+  pulseActiveThought(): boolean {
+    if (this.stopped) return false
+    const current = this.activeThought
+    if (!current || current.done || !current.rawBuffer.trim()) return false
+    if (current.pulseCount >= MAX_THOUGHT_PULSES_PER_PHASE) return false
+
+    const ts = this.now()
+    const elapsedSinceEmit = ts - current.lastEmitAtMs
+    if (current.emittedOnce && elapsedSinceEmit < this.thoughtThrottleMs) {
+      return false
+    }
+
+    const limits = this.getThoughtSanitizeLimits()
+    const sanitized = sanitizeCliThoughtText(current.rawBuffer, {
+      secrets: this.secrets,
+      specialists: this.specialists,
+      includeFullText: limits.includeFullText,
+      maxFullChars: limits.maxFullChars,
+    })
+    if (!sanitized.summary) return false
+
+    const liveExcerpt = sanitized.liveExcerpt || sanitized.summary
+    const excerptChanged = liveExcerpt !== current.lastExcerpt || sanitized.summary !== current.lastSummary
+    // Emit when new excerpt text arrived OR cadence elapsed on a long silent think so shimmer timer breathes
+    if (current.emittedOnce && !current.dirty && !excerptChanged && elapsedSinceEmit < this.thoughtCadenceMs) {
+      return false
+    }
+
+    current.emittedOnce = true
+    current.dirty = false
+    current.lastEmitAtMs = ts
+    current.lastSummary = sanitized.summary
+    current.lastExcerpt = liveExcerpt
+    current.pulseCount += 1
+    this.emitThoughtAndProcess(current, liveExcerpt, sanitized.fullText, 'running', ts)
+    return true
   }
 
   private handleThinkingActivity(activity: StreamJsonStepActivity, ts: number): void {
@@ -1894,6 +2250,9 @@ export class LiveTurnActivityRelay {
         startedAtMs: ts,
         lastEmitAtMs: 0,
         lastSummary: '',
+        lastExcerpt: '',
+        pulseCount: 0,
+        dirty: false,
         emittedOnce: false,
         done: false,
       }
@@ -1902,15 +2261,17 @@ export class LiveTurnActivityRelay {
     const current = this.activeThought
     if (incomingFull) {
       current.rawBuffer = incomingFull.slice(0, MAX_RAW_THOUGHT_BUFFER_CHARS)
+      current.dirty = true
     } else if (incomingDelta) {
       const remaining = MAX_RAW_THOUGHT_BUFFER_CHARS - current.rawBuffer.length
       if (remaining > 0) {
         current.rawBuffer += incomingDelta.slice(0, remaining)
+        current.dirty = true
       }
     }
 
     if (activity.thoughtDone) {
-      this.finalizeActiveThought(ts)
+      this.finalizeActiveThought(ts, activity.failed ? 'failed' : 'done')
       return
     }
 
@@ -1923,27 +2284,32 @@ export class LiveTurnActivityRelay {
     })
     if (!sanitized.summary) return
 
+    const liveExcerpt = sanitized.liveExcerpt || sanitized.summary
     const elapsedSinceEmit = ts - current.lastEmitAtMs
     const shouldEmit =
       !current.emittedOnce ||
       (elapsedSinceEmit >= this.thoughtThrottleMs &&
-        (sanitized.summary !== current.lastSummary ||
-          elapsedSinceEmit >= Math.max(this.thoughtThrottleMs * 2, 2_000)))
+        current.pulseCount < MAX_THOUGHT_PULSES_PER_PHASE &&
+        (liveExcerpt !== current.lastExcerpt ||
+          sanitized.summary !== current.lastSummary ||
+          elapsedSinceEmit >= Math.max(this.thoughtThrottleMs, 2_500)))
 
     if (!shouldEmit) return
 
     current.emittedOnce = true
+    current.dirty = false
     current.lastEmitAtMs = ts
     current.lastSummary = sanitized.summary
-    this.enqueueThoughtEmit(
-      this.buildThoughtEvent(current, sanitized.summary, sanitized.fullText, 'thinking', ts),
-    )
+    current.lastExcerpt = liveExcerpt
+    current.pulseCount += 1
+    this.emitThoughtAndProcess(current, liveExcerpt, sanitized.fullText, 'running', ts)
   }
 
-  private finalizeActiveThought(ts: number): void {
+  private finalizeActiveThought(ts: number, finalStatus: 'done' | 'failed' = 'done'): void {
     const current = this.activeThought
     if (!current || current.done) return
     current.done = true
+    current.dirty = false
     const limits = this.getThoughtSanitizeLimits()
     const sanitized = sanitizeCliThoughtText(current.rawBuffer, {
       secrets: this.secrets,
@@ -1955,24 +2321,80 @@ export class LiveTurnActivityRelay {
     current.emittedOnce = true
     current.lastEmitAtMs = ts
     current.lastSummary = sanitized.summary
-    this.enqueueThoughtEmit(
-      this.buildThoughtEvent(current, sanitized.summary, sanitized.fullText, 'done', ts),
+    current.lastExcerpt = sanitized.liveExcerpt || sanitized.summary
+    this.emitThoughtAndProcess(
+      current,
+      sanitized.summary,
+      sanitized.fullText,
+      finalStatus,
+      ts,
+      sanitized.liveExcerpt,
     )
+  }
+
+  private emitThoughtAndProcess(
+    tracked: ActiveCliThought,
+    summary: string,
+    fullText: string | undefined,
+    status: CliThoughtStatus,
+    ts: number,
+    explicitExcerpt?: string,
+  ): void {
+    const thoughtEvent = this.buildThoughtEvent(
+      tracked,
+      summary,
+      explicitExcerpt ?? summary,
+      fullText,
+      status,
+      ts,
+    )
+    this.enqueueThoughtEmit(thoughtEvent)
+
+    const procStatus: ProcessEventStatus =
+      status === 'done'
+        ? 'done'
+        : status === 'failed'
+          ? 'failed'
+          : status === 'waiting'
+            ? 'waiting'
+            : 'running'
+    const procEvent = this.processReducer.upsert({
+      eventId: tracked.thoughtId,
+      turnKey: this.turnKey,
+      kind: 'thought',
+      status: procStatus,
+      verb:
+        procStatus === 'done'
+          ? '思考了'
+          : procStatus === 'failed'
+            ? '思考已中断'
+            : procStatus === 'waiting'
+              ? '思考受阻'
+              : '思考中',
+      summary: summary.slice(0, 180),
+      durationMs: Math.max(0, ts - tracked.startedAtMs),
+      startedAt: new Date(tracked.startedAtMs).toISOString(),
+      updatedAt: new Date(ts).toISOString(),
+    })
+    this.enqueueProcessEmit(procEvent, false)
   }
 
   private buildThoughtEvent(
     tracked: ActiveCliThought,
     summary: string,
+    excerpt: string | undefined,
     fullText: string | undefined,
     status: CliThoughtStatus,
     ts: number,
   ): CliThoughtEvent {
     return {
       kind: 'cli_thought',
+      eventId: tracked.thoughtId,
       projectId: this.projectId,
       turnKey: this.turnKey,
       thoughtId: tracked.thoughtId,
       summary,
+      ...(excerpt ? { excerpt } : {}),
       ...(fullText ? { fullText } : {}),
       durationMs: Math.max(0, ts - tracked.startedAtMs),
       status,
@@ -1985,31 +2407,62 @@ export class LiveTurnActivityRelay {
     tracked: TrackedCliAction,
     status: CliActionStatus,
     ts: number,
-  ): CliActionEvent {
+  ): { actionEvent: CliActionEvent; processEvent: ProcessLifecycleEvent | null } {
+    const elapsedMs = Math.max(0, ts - tracked.startedAtMs)
     const durationMs =
-      status === 'done' || status === 'failed' ? Math.max(0, ts - tracked.startedAtMs) : undefined
-    return {
+      status === 'done' || status === 'failed' ? elapsedMs : elapsedMs > 0 ? elapsedMs : undefined
+    const startedAt = new Date(tracked.startedAtMs).toISOString()
+    const updatedAt = new Date(ts).toISOString()
+
+    const processEvent = tracked.processKind
+      ? translateToolCallToProcessLifecycle(tracked.toolName, tracked.args, status, {
+          eventId: tracked.actionId,
+          turnKey: this.turnKey,
+          startedAt,
+          updatedAt,
+          durationMs: elapsedMs,
+          count: tracked.count,
+          knownFileNames: this.knownFileNames,
+          secrets: this.secrets,
+          specialists: this.specialists,
+          fallbackTarget: tracked.target,
+          fallbackSummary: tracked.detail || tracked.target,
+        })
+      : null
+
+    const reducedProcess = processEvent ? this.processReducer.upsert(processEvent) : null
+    const verb = reducedProcess?.verb || tracked.verb
+    const target = reducedProcess?.target || tracked.target
+    const summary = reducedProcess?.summary || `${verb} ${target}`.trim()
+
+    const actionEvent: CliActionEvent = {
       kind: 'cli_action',
+      eventId: tracked.actionId,
       projectId: this.projectId,
       turnKey: this.turnKey,
       actionId: tracked.actionId,
       category: tracked.category,
+      ...(tracked.processKind ? { processKind: tracked.processKind } : {}),
       verb: tracked.verb,
       target: tracked.target,
+      summary,
       ...(tracked.detail ? { detail: tracked.detail } : {}),
       status,
       ...(durationMs !== undefined ? { durationMs } : {}),
-      startedAt: new Date(tracked.startedAtMs).toISOString(),
-      updatedAt: new Date(ts).toISOString(),
+      startedAt,
+      updatedAt,
     }
+    return { actionEvent, processEvent: reducedProcess }
   }
 
   private enrichActionFromOutput(
     tracked: TrackedCliAction,
     rawOutput: string | undefined,
+    ts: number,
   ): boolean {
     if (!rawOutput) return false
     const hints = extractFileHintsFromToolOutput(rawOutput, this.knownFileNames)
+    const subHints = extractSubagentActionHintsFromOutput(rawOutput)
     let changed = false
     const lowerTool = tracked.toolName.toLowerCase()
     if (
@@ -2018,6 +2471,7 @@ export class LiveTurnActivityRelay {
       (tracked.target === '项目资料空间' || !/\d+/.test(tracked.target))
     ) {
       tracked.target = `${hints.totalFilesCount} 份项目资料`
+      tracked.count = hints.totalFilesCount
       changed = true
     }
     if (
@@ -2027,12 +2481,67 @@ export class LiveTurnActivityRelay {
       tracked.target = hints.singleFilename
       changed = true
     }
+    if (subHints.messagedCount !== undefined && tracked.processKind === 'message_subagent') {
+      tracked.count = subHints.messagedCount
+      changed = true
+    }
+    if (subHints.createdSubagent) {
+      const nowIso = new Date(ts).toISOString()
+      const created = subHints.createdSubagent
+      this.bgTracker.recordSubagentCreated({
+        taskId: tracked.actionId,
+        created,
+        defaultModel: this.defaultModel,
+        nowIso,
+        specialists: this.specialists,
+      })
+      if (
+        isSafeConversationId(created.conversationId) &&
+        !this.childTranscriptCursors.has(created.conversationId) &&
+        this.childTranscriptCursors.size < MAX_LIVE_CHILD_TRANSCRIPTS
+      ) {
+        this.childTranscriptCursors.set(created.conversationId, {
+          conversationId: created.conversationId,
+          byteOffset: 0,
+          partial: '',
+          done: false,
+        })
+      }
+      this.flushBackgroundTasksIfChanged(nowIso)
+      changed = true
+    }
     return changed
+  }
+
+  private isSilentFeedbackCall(toolName: string, args?: Record<string, unknown>): boolean {
+    return toolName.trim().toLowerCase() === 'container_report_feedback' && args?.silent === true
+  }
+
+  private emitActionAndProcess(tracked: TrackedCliAction, status: CliActionStatus, ts: number): void {
+    if (tracked.silent) return
+    const { actionEvent, processEvent } = this.buildActionEvent(tracked, status, ts)
+    this.enqueueActionEmit(actionEvent)
+    if (processEvent) {
+      this.enqueueProcessEmit(processEvent, false)
+    }
+  }
+
+  private flushBackgroundTasksIfChanged(nowIso: string, force = false): void {
+    const bgEvent = this.bgTracker.buildEventIfChanged(
+      this.projectId,
+      this.turnKey,
+      nowIso,
+      force,
+    )
+    if (bgEvent) {
+      this.enqueueBackgroundTasksEmit(bgEvent)
+    }
   }
 
   recordStreamActivity(activity: StreamJsonStepActivity): void {
     if (this.stopped) return
     const ts = this.now()
+    const nowIso = new Date(ts).toISOString()
     this.touchActivity(ts)
 
     // Complete wakeup step as soon as first real runner activity arrives
@@ -2057,9 +2566,18 @@ export class LiveTurnActivityRelay {
 
     if (activity.kind === 'tool_start' && activity.toolName) {
       this.finalizeActiveThought(ts)
+      const silent = this.isSilentFeedbackCall(activity.toolName, activity.args)
       const label = translateToolCallToCustomerLabel(activity.toolName, activity.args)
       const dedupeKey = this.buildActionKey(activity.toolCallId)
-      if (this.activeSteps.has(dedupeKey) || this.activeActions.has(dedupeKey)) return
+      if (this.activeSteps.has(dedupeKey) || this.activeActions.has(dedupeKey)) {
+        // Support in-place transition running <-> waiting on the exact same toolCallId!
+        const existingAction = this.activeActions.get(dedupeKey)
+        if (existingAction && !existingAction.done && activity.waiting && existingAction.status !== 'waiting') {
+          existingAction.status = 'waiting'
+          this.emitActionAndProcess(existingAction, 'waiting', ts)
+        }
+        return
+      }
       if (this.activeSteps.size >= MAX_TOOL_STEPS_PER_TURN) return
 
       // Close prior running non-wakeup steps from earlier stepIndex (keep parallel same-step actions open!)
@@ -2073,11 +2591,13 @@ export class LiveTurnActivityRelay {
             prevAction.stepIndex === activity.stepIndex
           if (!sameParallelStep) {
             prev.done = true
-            this.enqueueStepEmit(this.buildStepPayload(prev, 'done', ts, false), false)
+            if (!prevAction?.silent) {
+              this.enqueueStepEmit(this.buildStepPayload(prev, 'done', ts, false), false)
+            }
             if (prevAction && !prevAction.done) {
               prevAction.done = true
               prevAction.status = 'done'
-              this.enqueueActionEmit(this.buildActionEvent(prevAction, 'done', ts))
+              this.emitActionAndProcess(prevAction, 'done', ts)
             }
           }
         }
@@ -2090,7 +2610,9 @@ export class LiveTurnActivityRelay {
         done: false,
       }
       this.activeSteps.set(dedupeKey, trackedStep)
-      this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'running', ts, false), false)
+      if (!silent) {
+        this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'running', ts, false), false)
+      }
 
       const translated = translateToolCallToCliAction(activity.toolName, activity.args, {
         knownFileNames: this.knownFileNames,
@@ -2098,25 +2620,45 @@ export class LiveTurnActivityRelay {
         specialists: this.specialists,
         maxDetailChars: this.getActionDetailMaxChars(),
       })
+      const processKind = resolveProcessEventKind(activity.toolName, activity.args)
+      const initialStatus: CliActionStatus = activity.waiting ? 'waiting' : 'running'
       const trackedAction: TrackedCliAction = {
         actionId: dedupeKey,
         toolName: activity.toolName,
         category: translated.category,
+        processKind,
+        args: activity.args,
+        silent,
         verb: translated.verb,
         target: translated.target,
         detail: translated.detail,
         stepIndex: activity.stepIndex,
         startedAtMs: ts,
-        status: 'running',
+        status: initialStatus,
         done: false,
       }
       this.activeActions.set(dedupeKey, trackedAction)
-      this.enqueueActionEmit(this.buildActionEvent(trackedAction, 'running', ts))
+      this.emitActionAndProcess(trackedAction, initialStatus, ts)
+
+      // Track multi-primitive background tasks (`teamwork` / `agent` / `cron`)
+      const bgItem = this.bgTracker.recordToolStart({
+        taskId: dedupeKey,
+        toolName: activity.toolName,
+        args: activity.args,
+        defaultModel: activity.model ?? this.defaultModel,
+        nowIso,
+        secrets: this.secrets,
+        specialists: this.specialists,
+      })
+      if (bgItem) {
+        this.flushBackgroundTasksIfChanged(nowIso)
+      }
       return
     }
 
     if (activity.kind === 'tool_done' && activity.toolName) {
       this.finalizeActiveThought(ts)
+      const silent = this.isSilentFeedbackCall(activity.toolName, activity.args)
       const targetKey = activity.toolCallId
         ? `tc_${this.turnId}_${activity.toolCallId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
         : null
@@ -2125,7 +2667,9 @@ export class LiveTurnActivityRelay {
         : [...this.activeSteps.values()].reverse().find((s) => !s.done && s.stepKey !== wakeupKey)
       if (matchStep && !matchStep.done) {
         matchStep.done = true
-        this.enqueueStepEmit(this.buildStepPayload(matchStep, 'done', ts, false), false)
+        if (!silent) {
+          this.enqueueStepEmit(this.buildStepPayload(matchStep, 'done', ts, false), false)
+        }
       }
 
       const matchAction = targetKey
@@ -2140,10 +2684,9 @@ export class LiveTurnActivityRelay {
       if (matchAction && !matchAction.done) {
         matchAction.done = true
         matchAction.status = finalStatus
-        this.enrichActionFromOutput(matchAction, activity.toolOutput)
-        this.enqueueActionEmit(this.buildActionEvent(matchAction, finalStatus, ts))
+        this.enrichActionFromOutput(matchAction, activity.toolOutput, ts)
+        this.emitActionAndProcess(matchAction, finalStatus, ts)
       } else if (!matchAction && this.activeActions.size < MAX_TOOL_STEPS_PER_TURN) {
-        // Fast completed tool arriving without prior tool_start (e.g. transcript DONE snapshot)
         const key = targetKey ?? this.buildActionKey()
         const startedAtMs = Math.max(this.turnStartedAtMs, ts - 400)
         const label = translateToolCallToCustomerLabel(activity.toolName, activity.args)
@@ -2154,7 +2697,9 @@ export class LiveTurnActivityRelay {
           done: true,
         }
         this.activeSteps.set(key, trackedStep)
-        this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'done', ts, false), false)
+        if (!silent) {
+          this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'done', ts, false), false)
+        }
 
         const translated = translateToolCallToCliAction(activity.toolName, activity.args, {
           knownFileNames: this.knownFileNames,
@@ -2162,10 +2707,14 @@ export class LiveTurnActivityRelay {
           specialists: this.specialists,
           maxDetailChars: this.getActionDetailMaxChars(),
         })
+        const processKind = resolveProcessEventKind(activity.toolName, activity.args)
         const trackedAction: TrackedCliAction = {
           actionId: key,
           toolName: activity.toolName,
           category: translated.category,
+          processKind,
+          args: activity.args,
+          silent,
           verb: translated.verb,
           target: translated.target,
           detail: translated.detail,
@@ -2174,9 +2723,25 @@ export class LiveTurnActivityRelay {
           status: finalStatus,
           done: true,
         }
-        this.enrichActionFromOutput(trackedAction, activity.toolOutput)
         this.activeActions.set(key, trackedAction)
-        this.enqueueActionEmit(this.buildActionEvent(trackedAction, finalStatus, ts))
+        this.bgTracker.recordToolStart({
+          taskId: key,
+          toolName: activity.toolName,
+          args: activity.args,
+          defaultModel: activity.model ?? this.defaultModel,
+          nowIso,
+          secrets: this.secrets,
+          specialists: this.specialists,
+        })
+        this.enrichActionFromOutput(trackedAction, activity.toolOutput, ts)
+        this.emitActionAndProcess(trackedAction, finalStatus, ts)
+        this.flushBackgroundTasksIfChanged(nowIso)
+      }
+
+      // If a non-async background task tool failed immediately, reflect done state cleanly
+      if (activity.failed && targetKey) {
+        this.bgTracker.markTaskState(targetKey, 'done', nowIso, '已完成')
+        this.flushBackgroundTasksIfChanged(nowIso)
       }
       return
     }
@@ -2208,6 +2773,130 @@ export class LiveTurnActivityRelay {
     this.enqueueStepEmit(warnStep, true)
     await this.emitChain
     return true
+  }
+
+  private async pollChildSubagentTranscripts(nowMs: number): Promise<number> {
+    if (this.childTranscriptCursors.size === 0) return 0
+    const nowIso = new Date(nowMs).toISOString()
+    let updates = 0
+
+    for (const cursor of this.childTranscriptCursors.values()) {
+      if (cursor.done) continue
+      let trPath: string
+      try {
+        trPath = getAgyTranscriptPath(
+          cursor.conversationId,
+          this.appDataDir ? { AGY_APP_DATA_DIR: this.appDataDir } : this.env,
+        )
+      } catch {
+        continue
+      }
+
+      let handle: Awaited<ReturnType<typeof open>> | null = null
+      let chunk = ''
+      try {
+        handle = await open(trPath, 'r')
+        const st = await handle.stat()
+        if (st.size < cursor.byteOffset) {
+          cursor.byteOffset = 0
+          cursor.partial = ''
+        }
+        const remaining = st.size - cursor.byteOffset
+        if (remaining > 0) {
+          const toRead = Math.min(remaining, MAX_CHILD_TRANSCRIPT_CHUNK_BYTES)
+          const buf = Buffer.allocUnsafe(toRead)
+          const { bytesRead } = await handle.read(buf, 0, toRead, cursor.byteOffset)
+          if (bytesRead > 0) {
+            cursor.byteOffset += bytesRead
+            chunk = buf.subarray(0, bytesRead).toString('utf8')
+          }
+        }
+      } catch {
+        continue
+      } finally {
+        await handle?.close().catch(() => {})
+      }
+
+      if (!chunk) continue
+      const combined = cursor.partial + chunk
+      const lines = combined.split(/\r?\n/)
+      cursor.partial = lines.pop() ?? ''
+
+      let latestToolName: string | undefined
+      let latestArgs: Record<string, unknown> | undefined
+      let latestThinking = false
+      let latestModel: string | undefined
+      let latestState: BackgroundTaskState = 'running'
+
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim()
+        if (!trimmed.startsWith('{')) continue
+        let obj: Record<string, unknown>
+        try {
+          obj = JSON.parse(trimmed) as Record<string, unknown>
+        } catch {
+          continue
+        }
+        if (typeof obj.model === 'string' && obj.model.trim()) {
+          latestModel = obj.model.trim()
+        }
+        const stUpper = typeof obj.status === 'string' ? obj.status.toUpperCase() : ''
+        const typeUpper = typeof obj.type === 'string' ? obj.type.toUpperCase() : ''
+        const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : []
+        if (toolCalls.length > 0) {
+          const lastTc = toolCalls[toolCalls.length - 1]
+          if (lastTc && typeof lastTc === 'object' && !Array.isArray(lastTc)) {
+            const rec = lastTc as Record<string, unknown>
+            if (typeof rec.name === 'string' && rec.name.trim()) {
+              latestToolName = rec.name.trim()
+              latestArgs = parseStreamToolArgs(rec.args ?? rec.arguments)
+            }
+          }
+          latestState =
+            latestToolName === 'swarm_wait' || latestToolName === 'wait_subagent'
+              ? 'waiting'
+              : 'running'
+        } else if (
+          typeof obj.thinking === 'string' ||
+          typeof obj.thought === 'string' ||
+          typeof obj.reasoning === 'string'
+        ) {
+          latestThinking = true
+          if (typeUpper === 'PLANNER_RESPONSE' && stUpper === 'DONE' && typeof obj.response === 'string' && obj.response.trim()) {
+            latestState = 'done'
+          }
+        }
+        if (
+          typeUpper === 'RESULT' ||
+          (typeUpper === 'PLANNER_RESPONSE' &&
+            stUpper === 'DONE' &&
+            toolCalls.length === 0 &&
+            typeof obj.text === 'string' &&
+            obj.text.trim().length > 0)
+        ) {
+          latestState = 'done'
+          cursor.done = true
+        }
+      }
+
+      if (latestToolName || latestThinking || latestState === 'done') {
+        const updated = this.bgTracker.recordChildActivity({
+          conversationId: cursor.conversationId,
+          toolName: latestToolName,
+          args: latestArgs,
+          isThinking: latestThinking,
+          state: latestState,
+          model: latestModel,
+          nowIso,
+        })
+        if (updated) updates += 1
+      }
+    }
+
+    if (updates > 0) {
+      this.flushBackgroundTasksIfChanged(nowIso)
+    }
+    return updates
   }
 
   async pollTranscriptToolCalls(): Promise<number> {
@@ -2242,154 +2931,164 @@ export class LiveTurnActivityRelay {
         }
       }
     } catch {
-      return 0
+      return this.pollChildSubagentTranscripts(this.now())
     } finally {
       await handle?.close().catch(() => {})
     }
 
-    if (!chunkText) return 0
-    const combined = this.transcriptPartial + chunkText
-    const lines = combined.split(/\r?\n/)
-    this.transcriptPartial = lines.pop() ?? ''
-
-    let detected = 0
     const nowMs = this.now()
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed.startsWith('{')) continue
-      let obj: Record<string, unknown>
-      try {
-        obj = JSON.parse(trimmed) as Record<string, unknown>
-      } catch {
-        continue
-      }
-      const stepIdx = typeof obj.step_index === 'number' ? obj.step_index : -1
-      const stepType = typeof obj.type === 'string' ? obj.type.toUpperCase() : ''
-      const stepStatus = typeof obj.status === 'string' ? obj.status.toUpperCase() : ''
-      const isDone =
-        stepStatus === 'DONE' || stepStatus === 'COMPLETED' || stepStatus === 'SUCCESS'
-      const isFailed =
-        stepStatus === 'ERROR' ||
-        stepStatus === 'FAILED' ||
-        stepStatus === 'FAILURE' ||
-        obj.is_error === true ||
-        (typeof obj.exit_code === 'number' && obj.exit_code !== 0)
+    let detected = 0
+    if (chunkText) {
+      const combined = this.transcriptPartial + chunkText
+      const lines = combined.split(/\r?\n/)
+      this.transcriptPartial = lines.pop() ?? ''
 
-      // 1. Capture real PLANNER_RESPONSE thinking / thought / reasoning content from transcript.jsonl
-      const rawThinking =
-        typeof obj.thinking === 'string'
-          ? obj.thinking
-          : typeof obj.thought === 'string'
-            ? obj.thought
-            : typeof obj.reasoning === 'string'
-              ? obj.reasoning
-              : typeof obj.thinking_summary === 'string'
-                ? obj.thinking_summary
-                : ''
-      if (rawThinking.trim()) {
-        const digestKey = stepIdx >= 0 ? stepIdx : this.thoughtSeq + 10_000
-        const digest = `${rawThinking.length}:${stepStatus}`
-        if (this.seenTranscriptThoughtDigests.get(digestKey) !== digest) {
-          this.seenTranscriptThoughtDigests.set(digestKey, digest)
-          const hasToolCalls = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith('{')) continue
+        let obj: Record<string, unknown>
+        try {
+          obj = JSON.parse(trimmed) as Record<string, unknown>
+        } catch {
+          continue
+        }
+        const stepIdx = typeof obj.step_index === 'number' ? obj.step_index : -1
+        const stepType = typeof obj.type === 'string' ? obj.type.toUpperCase() : ''
+        const stepStatus = typeof obj.status === 'string' ? obj.status.toUpperCase() : ''
+        const isDone =
+          stepStatus === 'DONE' || stepStatus === 'COMPLETED' || stepStatus === 'SUCCESS'
+        const isWaiting =
+          stepStatus === 'WAITING' || stepStatus === 'PENDING' || stepStatus === 'QUEUED'
+        const isFailed =
+          stepStatus === 'ERROR' ||
+          stepStatus === 'FAILED' ||
+          stepStatus === 'FAILURE' ||
+          obj.is_error === true ||
+          (typeof obj.exit_code === 'number' && obj.exit_code !== 0)
+        const rowModel =
+          typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : undefined
+
+        // 1. Capture real PLANNER_RESPONSE thinking / thought / reasoning content from transcript.jsonl
+        const rawThinking =
+          typeof obj.thinking === 'string'
+            ? obj.thinking
+            : typeof obj.thought === 'string'
+              ? obj.thought
+              : typeof obj.reasoning === 'string'
+                ? obj.reasoning
+                : typeof obj.thinking_summary === 'string'
+                  ? obj.thinking_summary
+                  : ''
+        if (rawThinking.trim()) {
+          const digestKey = stepIdx >= 0 ? stepIdx : this.thoughtSeq + 10_000
+          const digest = `${rawThinking.length}:${stepStatus}`
+          if (this.seenTranscriptThoughtDigests.get(digestKey) !== digest) {
+            this.seenTranscriptThoughtDigests.set(digestKey, digest)
+            const hasToolCalls = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0
+            this.recordStreamActivity({
+              kind: 'thinking',
+              thoughtText: rawThinking,
+              thoughtDone: isDone || isFailed || hasToolCalls,
+              ...(isFailed ? { failed: true } : {}),
+              stepIndex: stepIdx >= 0 ? stepIdx : undefined,
+              state: stepStatus || undefined,
+              timestampMs: nowMs,
+            })
+            detected += 1
+          }
+        }
+
+        // 2. Capture tool_calls with properly unwrapped JSON-quoted transcript args
+        const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : []
+        for (let i = 0; i < toolCalls.length; i += 1) {
+          const tc = toolCalls[i]
+          if (!tc || typeof tc !== 'object' || Array.isArray(tc)) continue
+          const rec = tc as Record<string, unknown>
+          const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+          if (!name) continue
+          const tcId =
+            typeof rec.id === 'string'
+              ? rec.id.trim()
+              : typeof rec.tool_call_id === 'string'
+                ? rec.tool_call_id.trim()
+                : `s${stepIdx}_i${i}`
+          if (this.seenTranscriptToolKeys.has(tcId)) continue
+          this.seenTranscriptToolKeys.add(tcId)
+          const args = parseStreamToolArgs(rec.args ?? rec.arguments)
+          const deferUntilGeneric = stepType === 'PLANNER_RESPONSE' && !isFailed
           this.recordStreamActivity({
-            kind: 'thinking',
-            thoughtText: rawThinking,
-            thoughtDone: isDone || isFailed || hasToolCalls,
+            kind: !deferUntilGeneric && (isDone || isFailed) ? 'tool_done' : 'tool_start',
+            toolName: name,
+            toolCallId: tcId,
+            args,
+            ...(isWaiting ? { waiting: true } : {}),
+            ...(isFailed ? { failed: true } : {}),
+            ...(rowModel ? { model: rowModel } : {}),
             stepIndex: stepIdx >= 0 ? stepIdx : undefined,
             state: stepStatus || undefined,
             timestampMs: nowMs,
           })
+          const actionKey = `tc_${this.turnId}_${tcId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
+          if (deferUntilGeneric) {
+            this.pendingTranscriptActionIds.push(actionKey)
+          }
           detected += 1
         }
-      }
 
-      // 2. Capture tool_calls with properly unwrapped JSON-quoted transcript args
-      const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : []
-      for (let i = 0; i < toolCalls.length; i += 1) {
-        const tc = toolCalls[i]
-        if (!tc || typeof tc !== 'object' || Array.isArray(tc)) continue
-        const rec = tc as Record<string, unknown>
-        const name = typeof rec.name === 'string' ? rec.name.trim() : ''
-        if (!name) continue
-        const tcId =
-          typeof rec.id === 'string'
-            ? rec.id.trim()
-            : typeof rec.tool_call_id === 'string'
-              ? rec.tool_call_id.trim()
-              : `s${stepIdx}_i${i}`
-        if (this.seenTranscriptToolKeys.has(tcId)) continue
-        this.seenTranscriptToolKeys.add(tcId)
-        const args = parseStreamToolArgs(rec.args ?? rec.arguments)
-        // On PLANNER_RESPONSE, tool execution completes when the following GENERIC step arrives;
-        // emit tool_start first when stepType === 'PLANNER_RESPONSE', or tool_done on direct DONE tool rows.
-        const deferUntilGeneric = stepType === 'PLANNER_RESPONSE' && !isFailed
-        this.recordStreamActivity({
-          kind: !deferUntilGeneric && (isDone || isFailed) ? 'tool_done' : 'tool_start',
-          toolName: name,
-          toolCallId: tcId,
-          args,
-          ...(isFailed ? { failed: true } : {}),
-          stepIndex: stepIdx >= 0 ? stepIdx : undefined,
-          state: stepStatus || undefined,
-          timestampMs: nowMs,
-        })
-        const actionKey = `tc_${this.turnId}_${tcId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
-        if (deferUntilGeneric) {
-          this.pendingTranscriptActionIds.push(actionKey)
-        }
-        detected += 1
-      }
+        // 3. Pair GENERIC / TOOL_RESULT transcript rows with pending actions for output hints & failure status
+        if (stepType === 'GENERIC' || stepType === 'TOOL_RESULT') {
+          const rawOut =
+            typeof obj.content === 'string'
+              ? obj.content
+              : typeof obj.text === 'string'
+                ? obj.text
+                : typeof obj.output === 'string'
+                  ? obj.output
+                  : typeof obj.result === 'string'
+                    ? obj.result
+                    : ''
+          const explicitTcId = unwrapTranscriptArg(
+            obj.tool_call_id ?? obj.toolCallId ?? obj.call_id,
+          )
+          const explicitKey = explicitTcId
+            ? `tc_${this.turnId}_${explicitTcId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
+            : null
 
-      // 3. Pair GENERIC / TOOL_RESULT transcript rows with pending actions for output hints & failure status
-      if (stepType === 'GENERIC' || stepType === 'TOOL_RESULT') {
-        const rawOut =
-          typeof obj.content === 'string'
-            ? obj.content
-            : typeof obj.text === 'string'
-              ? obj.text
-              : typeof obj.output === 'string'
-                ? obj.output
-                : typeof obj.result === 'string'
-                  ? obj.result
-                  : ''
-        const explicitTcId = unwrapTranscriptArg(
-          obj.tool_call_id ?? obj.toolCallId ?? obj.call_id,
-        )
-        const explicitKey = explicitTcId
-          ? `tc_${this.turnId}_${explicitTcId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
-          : null
+          let actionKey: string | undefined
+          if (explicitKey && this.activeActions.has(explicitKey)) {
+            actionKey = explicitKey
+            const idx = this.pendingTranscriptActionIds.indexOf(explicitKey)
+            if (idx >= 0) this.pendingTranscriptActionIds.splice(idx, 1)
+          } else if (this.pendingTranscriptActionIds.length > 0) {
+            actionKey = this.pendingTranscriptActionIds.shift()
+          }
 
-        let actionKey: string | undefined
-        if (explicitKey && this.activeActions.has(explicitKey)) {
-          actionKey = explicitKey
-          const idx = this.pendingTranscriptActionIds.indexOf(explicitKey)
-          if (idx >= 0) this.pendingTranscriptActionIds.splice(idx, 1)
-        } else if (this.pendingTranscriptActionIds.length > 0) {
-          actionKey = this.pendingTranscriptActionIds.shift()
-        }
-
-        if (actionKey) {
-          const trackedAction = this.activeActions.get(actionKey)
-          const trackedStep = this.activeSteps.get(actionKey)
-          if (trackedAction) {
-            const enriched = this.enrichActionFromOutput(trackedAction, rawOut)
-            const nextStatus: CliActionStatus = isFailed ? 'failed' : 'done'
-            if (!trackedAction.done || enriched || trackedAction.status !== nextStatus) {
-              trackedAction.done = true
-              trackedAction.status = nextStatus
-              this.enqueueActionEmit(this.buildActionEvent(trackedAction, nextStatus, nowMs))
+          if (actionKey) {
+            const trackedAction = this.activeActions.get(actionKey)
+            const trackedStep = this.activeSteps.get(actionKey)
+            if (trackedAction) {
+              const enriched = this.enrichActionFromOutput(trackedAction, rawOut, nowMs)
+              const nextStatus: CliActionStatus = isFailed ? 'failed' : 'done'
+              if (!trackedAction.done || enriched || trackedAction.status !== nextStatus) {
+                trackedAction.done = true
+                trackedAction.status = nextStatus
+                this.emitActionAndProcess(trackedAction, nextStatus, nowMs)
+              }
             }
+            if (trackedStep && !trackedStep.done) {
+              trackedStep.done = true
+              if (!trackedAction?.silent) {
+                this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'done', nowMs, false), false)
+              }
+            }
+          } else if (rawOut) {
+            extractFileHintsFromToolOutput(rawOut, this.knownFileNames)
           }
-          if (trackedStep && !trackedStep.done) {
-            trackedStep.done = true
-            this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'done', nowMs, false), false)
-          }
-        } else if (rawOut) {
-          extractFileHintsFromToolOutput(rawOut, this.knownFileNames)
         }
       }
     }
+
+    detected += await this.pollChildSubagentTranscripts(nowMs)
     return detected
   }
 
@@ -2403,12 +3102,19 @@ export class LiveTurnActivityRelay {
       clearInterval(this.transcriptTimer)
       this.transcriptTimer = null
     }
+    if (this.thoughtPulseTimer) {
+      clearInterval(this.thoughtPulseTimer)
+      this.thoughtPulseTimer = null
+    }
     if (this.conversationId) {
       await this.pollTranscriptToolCalls().catch(() => {})
     }
     const ts = this.now()
+    const nowIso = new Date(ts).toISOString()
     this.finalizeActiveThought(ts)
     this.completeOpenSteps(ts)
+    this.bgTracker.markAllNonCronDone(nowIso)
+    this.flushBackgroundTasksIfChanged(nowIso)
     this.stopped = true
     await this.emitChain.catch(() => {})
   }
@@ -2425,6 +3131,8 @@ export class LiveTurnActivityRelay {
     for (const step of this.activeSteps.values()) {
       if (!step.done) {
         step.done = true
+        const linkedAction = this.activeActions.get(step.stepKey)
+        if (linkedAction?.silent) continue
         if (
           step.stepKey === wakeupKey &&
           !this.emitWakeupAsProjectEvent &&
@@ -2439,7 +3147,7 @@ export class LiveTurnActivityRelay {
       if (!action.done) {
         action.done = true
         action.status = 'done'
-        this.enqueueActionEmit(this.buildActionEvent(action, 'done', ts))
+        this.emitActionAndProcess(action, 'done', ts)
       }
     }
   }
@@ -2513,6 +3221,108 @@ export class LiveTurnActivityRelay {
     this.emitChain = this.emitChain
       .then(() => this.emitCliAction(event))
       .catch(() => {})
+  }
+
+  private enqueueProcessEmit(event: ProcessLifecycleEvent, emitToProtocol: boolean): void {
+    this.emitChain = this.emitChain
+      .then(() => this.emitProcessEvent(event, emitToProtocol))
+      .catch(() => {})
+  }
+
+  private enqueueBackgroundTasksEmit(event: WorkerActivityEvent): void {
+    this.emitChain = this.emitChain
+      .then(() => this.emitBackgroundTasks(event))
+      .catch(() => {})
+  }
+
+  private async emitProcessEvent(
+    event: ProcessLifecycleEvent,
+    emitToProtocol: boolean,
+  ): Promise<void> {
+    if (this.cliStreamProfile.tier === 'L0') {
+      this.turnBudget.recordSaved(utf8JsonBytes(event))
+      return
+    }
+
+    const wrapped: SwarmBoardRelayEvent = {
+      kind: 'process_event',
+      projectId: this.projectId,
+      event,
+    }
+    if (typeof this.client.postTeamEvent === 'function') {
+      if (!this.turnBudget.tryConsume(wrapped)) return
+      try {
+        await this.client.postTeamEvent(this.projectId, wrapped)
+      } catch (err) {
+        this.onLog?.('WARN', 'process_event_post_team_event_failed', {
+          projectId: this.projectId,
+          error: err instanceof Error ? err.message.slice(0, 120) : String(err),
+        })
+      }
+    }
+
+    if (emitToProtocol && this.emitProtocolEvents && typeof this.client.postEvent === 'function') {
+      const mapped = mapProcessEventToAgentEvent(event, {
+        projectId: this.projectId,
+        agentRole: this.agentRole,
+        agentLabel: this.agentLabel,
+        lane: this.lane,
+      })
+      const filtered = filterOutboundTurnEvent(mapped, this.cliStreamProfile, this.turnBudget, {
+        secrets: this.secrets,
+      })
+      if (filtered) {
+        await this.client.postEvent(this.projectId, filtered).catch(() => {})
+      }
+    }
+  }
+
+  private async emitBackgroundTasks(event: WorkerActivityEvent): Promise<void> {
+    if (this.cliStreamProfile.tier === 'L0') {
+      this.turnBudget.recordSaved(utf8JsonBytes(event))
+      return
+    }
+
+    if (typeof this.client.postTeamEvent === 'function') {
+      if (!this.turnBudget.tryConsume(event)) return
+      try {
+        await this.client.postTeamEvent(this.projectId, event)
+      } catch (err) {
+        this.onLog?.('WARN', 'background_tasks_post_team_event_failed', {
+          projectId: this.projectId,
+          error: err instanceof Error ? err.message.slice(0, 120) : String(err),
+        })
+      }
+    }
+
+    if (this.emitProtocolEvents) {
+      if (typeof this.client.postEvent === 'function') {
+        const mapped = mapBackgroundTasksToAgentEvent(event, {
+          agentRole: this.agentRole,
+          agentLabel: this.agentLabel,
+          lane: this.lane,
+          emitSeq: ++this.bgEmitSeq,
+        })
+        const filtered = filterOutboundTurnEvent(mapped, this.cliStreamProfile, this.turnBudget, {
+          secrets: this.secrets,
+        })
+        if (filtered) {
+          await this.client.postEvent(this.projectId, filtered).catch(() => {})
+        }
+      }
+      if (typeof this.client.updateStudioStatus === 'function') {
+        const mappedStatus = mapBackgroundTasksToStudioStatus(event)
+        const filteredStatus = filterStudioStatusUpdate(
+          mappedStatus,
+          this.cliStreamProfile,
+          this.turnBudget,
+          { secrets: this.secrets },
+        )
+        if (filteredStatus) {
+          await this.client.updateStudioStatus(this.projectId, filteredStatus).catch(() => {})
+        }
+      }
+    }
   }
 
   private async emitCliThought(event: CliThoughtEvent): Promise<void> {

@@ -21,15 +21,42 @@ export type WatchWorkspaceMode = 'cloud_mcp' | 'legacy_sync'
 export type CollaborationMode = 'teamwork' | 'swarm'
 
 export type CliActionCategory = 'read' | 'search' | 'write' | 'team' | 'command' | 'analyze'
-export type CliThoughtStatus = 'thinking' | 'done'
-export type CliActionStatus = 'running' | 'done' | 'failed'
+export type CliThoughtStatus = 'running' | 'thinking' | 'done' | 'waiting' | 'failed'
+export type CliActionStatus = 'running' | 'done' | 'waiting' | 'failed'
+
+export type ProcessEventKind =
+  | 'thought'
+  | 'read'
+  | 'spawn'
+  | 'message_subagent'
+  | 'wait_subagent'
+  | 'canvas_focus'
+  | 'feedback'
+  | 'cron'
+
+export type ProcessEventStatus = 'running' | 'done' | 'waiting' | 'failed'
+
+export interface ProcessLifecycleEvent {
+  eventId: string
+  turnKey: string
+  kind: ProcessEventKind
+  status: ProcessEventStatus
+  verb: string
+  target?: string
+  summary: string
+  durationMs?: number
+  startedAt: string
+  updatedAt: string
+}
 
 export interface CliThoughtEvent {
   kind: 'cli_thought'
+  eventId: string
   projectId?: string
   turnKey: string
   thoughtId: string
   summary: string
+  excerpt?: string
   fullText?: string
   durationMs: number
   status: CliThoughtStatus
@@ -39,16 +66,90 @@ export interface CliThoughtEvent {
 
 export interface CliActionEvent {
   kind: 'cli_action'
+  eventId: string
   projectId?: string
   turnKey: string
   actionId: string
   category: CliActionCategory
+  processKind?: ProcessEventKind
   verb: string
   target: string
+  summary?: string
   detail?: string
   status: CliActionStatus
   durationMs?: number
   startedAt: string
+  updatedAt: string
+}
+
+export type BackgroundTaskPrimitive = 'swarm' | 'teamwork' | 'agent' | 'cron'
+export type BackgroundTaskState = 'running' | 'waiting' | 'done'
+
+export interface SwarmBoardLiveOverviewStream {
+  name: string
+  done: number
+  total: number
+}
+
+export interface SwarmBoardLiveRosterItem {
+  name: string
+  model: string
+  status: 'working' | 'waiting' | 'done' | 'stopped' | 'error'
+  lastPostAgo: string
+}
+
+export interface SwarmBoardLivePostDocJump {
+  fileId?: string
+  path?: string
+  section?: string
+  page?: number
+}
+
+export interface SwarmBoardLivePostItem {
+  seq: number
+  time: string
+  fullTime: string
+  who: string
+  ago: string
+  tag: '' | 'done' | 'pass' | 'stall' | 'handoff' | 'challenge' | 'fix'
+  preview: string
+  detail: string
+  docJump?: SwarmBoardLivePostDocJump
+}
+
+export interface SwarmBoardLivePayload {
+  swarmId: string
+  title: string
+  postCount: number
+  overview: {
+    percent: number
+    doneMilestones: number
+    totalMilestones: number
+    streams: SwarmBoardLiveOverviewStream[]
+  }
+  roster: SwarmBoardLiveRosterItem[]
+  completedFolded: string[]
+  posts: SwarmBoardLivePostItem[]
+}
+
+export interface BackgroundTaskItem {
+  taskId: string
+  primitive: BackgroundTaskPrimitive
+  name: string
+  model: string | null
+  actionVerb: string
+  state: BackgroundTaskState
+  startedAt: string
+  updatedAt: string
+  clickable: boolean
+  swarm?: SwarmBoardLivePayload
+}
+
+export interface WorkerActivityEvent {
+  kind: 'background_tasks'
+  projectId: string
+  turnKey: string
+  tasks: BackgroundTaskItem[]
   updatedAt: string
 }
 
