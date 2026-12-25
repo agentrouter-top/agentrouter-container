@@ -403,4 +403,133 @@ describe('XuZhang V5 Full Integration (FE-1..FE-5 + /share/:token SPA fallback)'
 
     integration.destroy()
   })
+
+  it('guards MutationObserver against WHATWG classList microtask re-entrancy loops on initial load', async () => {
+    const nodes = new Map<string, FakeNode>()
+    let extrasClassMutations = 0
+    let observerCallbackCount = 0
+
+    class TrackingClassList extends FakeClassList {
+      onWrite?: () => void
+      override add(...names: string[]) {
+        super.add(...names)
+        this.onWrite?.()
+      }
+      override remove(...names: string[]) {
+        super.remove(...names)
+        this.onWrite?.()
+      }
+      override toggle(name: string, force?: boolean) {
+        const res = super.toggle(name, force)
+        this.onWrite?.()
+        return res
+      }
+    }
+
+    const reg = (id: string, classes: string[] = []) => {
+      const n = new FakeNode(id, classes)
+      n.classList = new TrackingClassList(classes)
+      nodes.set(id, n)
+      return n
+    }
+
+    const body = reg('body')
+    const app = reg('app')
+    const mounts = reg('v5-workroom-mounts', ['hidden'])
+    const shellRoot = reg('v5-shell-root', ['hidden'])
+    const acctMount = reg('v5-shell-account-popover-mount')
+    const mainViewport = reg('v5-shell-main-viewport')
+    const viewportHost = reg('v5-shell-viewport-host')
+    const toastHost = reg('v5-shell-toast-host')
+    const canvasRoot = reg('v5-canvas-root', ['hidden'])
+    const swarmRoot = reg('v5-swarm-root', ['hidden'])
+    const streamRoot = reg('v5-stream-root', ['hidden'])
+    const extrasMount = reg('v5-extras-viewport-mount', ['hidden'])
+
+    body.appendChild(app)
+    app.appendChild(mounts)
+    mounts.appendChild(shellRoot)
+    shellRoot.appendChild(acctMount)
+    mainViewport.appendChild(viewportHost)
+    mainViewport.appendChild(extrasMount)
+    mainViewport.appendChild(toastHost)
+    mounts.appendChild(canvasRoot)
+    mounts.appendChild(swarmRoot)
+    mounts.appendChild(streamRoot)
+
+    const observers: Array<{
+      target: FakeNode | null
+      cb: (records: Array<{ target: FakeNode; attributeName?: string }>) => void
+      pending: Array<{ target: FakeNode; attributeName?: string }>
+      scheduled: boolean
+    }> = []
+
+    class FakeWhatwgMutationObserver {
+      entry: (typeof observers)[number]
+      constructor(cb: (records: Array<{ target: FakeNode; attributeName?: string }>) => void) {
+        this.entry = { target: null, cb, pending: [], scheduled: false }
+        observers.push(this.entry)
+      }
+      observe(target: FakeNode) {
+        this.entry.target = target
+      }
+      takeRecords() {
+        const out = this.entry.pending.splice(0)
+        return out
+      }
+      disconnect() {
+        this.entry.target = null
+        this.entry.pending = []
+      }
+    }
+
+    ;(extrasMount.classList as TrackingClassList).onWrite = () => {
+      extrasClassMutations += 1
+      for (const obs of observers) {
+        if (obs.target === extrasMount) {
+          obs.pending.push({ target: extrasMount, attributeName: 'class' })
+          if (!obs.scheduled) {
+            obs.scheduled = true
+            queueMicrotask(() => {
+              obs.scheduled = false
+              const recs = obs.pending.splice(0)
+              if (recs.length > 0 && observerCallbackCount < 50) {
+                observerCallbackCount += 1
+                obs.cb(recs)
+              }
+            })
+          }
+        }
+      }
+    }
+
+    vi.stubGlobal('MutationObserver', FakeWhatwgMutationObserver)
+
+    const fakeDoc = {
+      body,
+      getElementById: (id: string) => nodes.get(id) ?? null,
+    }
+    const fakeWin = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }
+
+    const integration = createV5Integration(
+      {
+        v5Shell: { sync: () => {} },
+        v5Extras: { sync: () => {}, getActiveOverlay: () => null },
+      },
+      { doc: fakeDoc, win: fakeWin },
+    )
+    integration.mount()
+    integration.sync()
+    integration.sync()
+
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Zero redundant class writes on already-hidden extrasMount and zero microtask feedback loops!
+    expect(extrasClassMutations).toBe(0)
+    expect(observerCallbackCount).toBe(0)
+    integration.destroy()
+  })
 })

@@ -35,6 +35,22 @@ export function createV5Integration(ctx = {}, opts = {}) {
   let extrasViewportMountEl = null
   let accountPopoverObserver = null
   let extrasOverlayObserver = null
+  let syncingAccountPopover = false
+
+  function setClass(el, cls, want) {
+    if (!el?.classList) return false
+    const has = Boolean(el.classList.contains?.(cls))
+    const next = Boolean(want)
+    if (has === next) return false
+    if (typeof el.classList.toggle === 'function') {
+      el.classList.toggle(cls, next)
+    } else if (next) {
+      el.classList.add?.(cls)
+    } else {
+      el.classList.remove?.(cls)
+    }
+    return true
+  }
 
   function getEl(id) {
     return doc?.getElementById?.(id) || null
@@ -166,15 +182,15 @@ export function createV5Integration(ctx = {}, opts = {}) {
       const extrasMount = extrasViewportMountEl || getEl('v5-extras-viewport-mount')
 
       if (!active) {
-        canvasRoot?.classList?.add?.('hidden')
-        swarmRoot?.classList?.add?.('hidden')
-        streamRoot?.classList?.add?.('hidden')
-        extrasMount?.classList?.add?.('hidden')
+        setClass(canvasRoot, 'hidden', true)
+        setClass(swarmRoot, 'hidden', true)
+        setClass(streamRoot, 'hidden', true)
+        setClass(extrasMount, 'hidden', true)
         return
       }
 
       // Right 40% pure-white stream & bottom dock stays continuously alive across all V5 workroom states
-      streamRoot?.classList?.remove?.('hidden')
+      setClass(streamRoot, 'hidden', false)
       getStream()?.syncFromState?.()
 
       // Re-attach FE-5 topbar share anchor, pinned Preferences rail entry, Account Popover plans link,
@@ -186,16 +202,16 @@ export function createV5Integration(ctx = {}, opts = {}) {
       const activeExtrasOverlay = extras?.getActiveOverlay?.() || null
       if (activeExtrasOverlay) {
         // FE-5 overlay owns Left Center Desk (`plans` | `preferences` | `swarm-gate`)
-        shellViewportHost?.classList?.add?.('is-extras-overlay')
-        shellViewportHost?.classList?.remove?.('is-personal-file-overlay')
-        canvasRoot?.classList?.add?.('hidden')
-        swarmRoot?.classList?.add?.('hidden')
-        extrasMount?.classList?.remove?.('hidden')
+        setClass(shellViewportHost, 'is-extras-overlay', true)
+        setClass(shellViewportHost, 'is-personal-file-overlay', false)
+        setClass(canvasRoot, 'hidden', true)
+        setClass(swarmRoot, 'hidden', true)
+        setClass(extrasMount, 'hidden', false)
         return
       }
 
-      shellViewportHost?.classList?.remove?.('is-extras-overlay')
-      extrasMount?.classList?.add?.('hidden')
+      setClass(shellViewportHost, 'is-extras-overlay', false)
+      setClass(extrasMount, 'hidden', true)
 
       const previewProj = getPreviewProject() || state.activeProject
       const previewProjectId = getPreviewProjectId() || getChatProjectId() || previewProj?.id || null
@@ -210,33 +226,35 @@ export function createV5Integration(ctx = {}, opts = {}) {
         viewportMode !== 'veil'
       ) {
         // Show FE-2 non-word/A4 preview for a clicked Personal Space material
-        shellViewportHost?.classList?.add?.('is-personal-file-overlay')
-        canvasRoot?.classList?.remove?.('hidden')
-        swarmRoot?.classList?.add?.('hidden')
+        setClass(shellViewportHost, 'is-personal-file-overlay', true)
+        setClass(canvasRoot, 'hidden', false)
+        setClass(swarmRoot, 'hidden', true)
         return
       }
 
-      shellViewportHost?.classList?.remove?.('is-personal-file-overlay')
+      setClass(shellViewportHost, 'is-personal-file-overlay', false)
 
       if (!isShellYielded) {
         // FE-1 shell owns Left Center Desk (Empty Workspace, Personal Space overview, Drop Veil, Delivery Close-Out)
-        canvasRoot?.classList?.add?.('hidden')
-        swarmRoot?.classList?.add?.('hidden')
+        setClass(canvasRoot, 'hidden', true)
+        setClass(swarmRoot, 'hidden', true)
         return
       }
 
       // Active Engineering Repo — yield cleanly to FE-3 Swarm Board or FE-2 Canvas
       const tab = state.activeLeftTab || 'brief'
       if (tab === 'swarm') {
-        canvasRoot?.classList?.add?.('hidden')
-        swarmRoot?.classList?.remove?.('hidden')
+        setClass(canvasRoot, 'hidden', true)
+        setClass(swarmRoot, 'hidden', false)
         getSwarm()?.render?.()
       } else {
-        swarmRoot?.classList?.add?.('hidden')
-        canvasRoot?.classList?.remove?.('hidden')
+        setClass(swarmRoot, 'hidden', true)
+        setClass(canvasRoot, 'hidden', false)
         ensureCanvasLoadedForActiveTab(previewProjectId, tab)
       }
     } finally {
+      extrasOverlayObserver?.takeRecords?.()
+      accountPopoverObserver?.takeRecords?.()
       syncing = false
     }
   }
@@ -374,14 +392,25 @@ export function createV5Integration(ctx = {}, opts = {}) {
     const accountMount = getEl('v5-shell-account-popover-mount')
     if (accountMount && !accountPopoverObserver) {
       accountPopoverObserver = new MutationObserver(() => {
-        getExtras()?.sync?.()
+        if (syncingAccountPopover) return
+        syncingAccountPopover = true
+        try {
+          getExtras()?.sync?.()
+        } finally {
+          accountPopoverObserver?.takeRecords?.()
+          syncingAccountPopover = false
+        }
       })
       accountPopoverObserver.observe(accountMount, { childList: true, subtree: true })
     }
 
     const extrasMount = extrasViewportMountEl || getEl('v5-extras-viewport-mount')
     if (extrasMount && !extrasOverlayObserver) {
-      extrasOverlayObserver = new MutationObserver(() => {
+      extrasOverlayObserver = new MutationObserver((records) => {
+        const relevant = Array.isArray(records)
+          ? records.some((r) => !(r.target === extrasMount && r.attributeName === 'class'))
+          : true
+        if (!relevant) return
         syncSurfaceVisibility({ skipShellSync: true, skipExtrasSync: true })
       })
       extrasOverlayObserver.observe(extrasMount, {
