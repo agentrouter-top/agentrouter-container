@@ -7,11 +7,57 @@ import {
   renderVaultContent,
 } from '../modules/account-drawer.js'
 import { renderUnifiedBillingModal } from '../modules/billing-modal.js'
-import { formatYuanShort, isBillingEnabled, state } from '../modules/state.js'
+import {
+  formatYuanShort,
+  getPreviewProjectId,
+  isBillingEnabled,
+  markPreviewProjectUpdated,
+  state,
+} from '../modules/state.js'
 import { el } from './shell-ui.js'
 import { isDocStudioBlankProjectSupported } from './welcome-view.js'
 
 export function createAccountBillingView(ctx) {
+  const knownProjectVersions = new Map()
+
+  function syncProjectListAndFreshness(projectsRes) {
+    const nextList = Array.isArray(projectsRes?.projects) ? projectsRes.projects : []
+    const hadSnapshot = knownProjectVersions.size > 0
+    const activePreviewId = getPreviewProjectId()
+    for (const p of nextList) {
+      if (!p?.id) continue
+      const sig = `${p.updatedAt || ''}:${Number(p.lastEventSeq || 0)}:${p.status || ''}`
+      const prevSig = knownProjectVersions.get(p.id)
+      if (hadSnapshot && prevSig && prevSig !== sig && p.id !== activePreviewId && !p.archivedAt) {
+        markPreviewProjectUpdated(p.id)
+      }
+      knownProjectVersions.set(p.id, sig)
+    }
+    state.projects = nextList
+    if (projectsRes && 'projectQuota' in projectsRes) {
+      state.projectQuota = projectsRes.projectQuota || null
+    }
+  }
+
+  function resetProjectContextState() {
+    knownProjectVersions.clear()
+    state.activeProjectId = null
+    state.activeProject = null
+    state.chatProjectId = null
+    state.chatProject = null
+    state.previewProjectId = null
+    state.previewProject = null
+    state.previewFiles = []
+    state.previewAnnotations = []
+    state.previewMasterDoc = null
+    state.previewShowArchived = false
+    state.previewUpdatedProjectIds = {}
+    state.previewLimitError = null
+    state.projectQuota = null
+    state.events = []
+    state.annotations = []
+  }
+
   function refreshAccountAndProjectDrawers() {
     const sharedCount =
       (state.sharedSpaces?.studioFiles?.length || 0) +
@@ -101,10 +147,7 @@ export function createAccountBillingView(ctx) {
       },
       onLogin: async (payload) => {
         await api.loginLocalAccount(payload.username, payload.password)
-        state.activeProjectId = null
-        state.activeProject = null
-        state.events = []
-        state.annotations = []
+        resetProjectContextState()
         ctx.closeAllDrawers()
         await refreshSessionData()
         if (state.projects.length > 0) {
@@ -116,10 +159,7 @@ export function createAccountBillingView(ctx) {
       },
       onDevSession: async (payload) => {
         await api.createDevSession(payload.subject, payload.name)
-        state.activeProjectId = null
-        state.activeProject = null
-        state.events = []
-        state.annotations = []
+        resetProjectContextState()
         ctx.closeAllDrawers()
         await refreshSessionData()
         if (state.projects.length > 0) {
@@ -130,10 +170,7 @@ export function createAccountBillingView(ctx) {
       },
       onLogout: async () => {
         await api.logout()
-        state.activeProjectId = null
-        state.activeProject = null
-        state.events = []
-        state.annotations = []
+        resetProjectContextState()
         state.projects = []
         state.operatorProjects = []
         state.projectDrawerTab = 'mine'
@@ -222,7 +259,7 @@ export function createAccountBillingView(ctx) {
     ])
     state.credits = creditsRes
     state.billing = billingRes
-    state.projects = projectsRes.projects || []
+    syncProjectListAndFreshness(projectsRes)
     state.operatorProjects = Array.isArray(opProjectsRes?.projects) ? opProjectsRes.projects : []
     state.vaultProfiles = vaultRes.profiles || []
     state.sharedSpaces = {
@@ -245,6 +282,7 @@ export function createAccountBillingView(ctx) {
     ctx.renderTopbarAccountPill()
     ctx.renderStorefrontNavCta()
     refreshAccountAndProjectDrawers()
+    ctx.renderCanvasProjectTabs?.()
     ctx.updateOpenCanvasButton()
     ctx.updateComposerLockAndDisabled()
   }
@@ -311,9 +349,10 @@ export function createAccountBillingView(ctx) {
   async function refreshProjectsOnly() {
     if (!state.me?.authenticated) return
     const res = await api.listProjects()
-    state.projects = res.projects || []
+    syncProjectListAndFreshness(res)
     ctx.renderStorefrontNavCta()
     refreshAccountAndProjectDrawers()
+    ctx.renderCanvasProjectTabs?.()
   }
 
   // Always land at the top of the modal body so the Payer Bar, Monthly Pass Hero and

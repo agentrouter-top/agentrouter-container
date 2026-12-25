@@ -12,7 +12,8 @@ import {
   renderUploadFileList,
   selectResumableDropProjectCandidates,
 } from '../kit/drop-upload-kit.js'
-import { deriveConsultTitleFromText, formatBytes, state } from '../modules/state.js'
+import { deriveConsultTitleFromText, formatBytes, state, syncChatAndPreviewProject } from '../modules/state.js'
+import { isActiveProjectLimitError } from '../kit/preview-switcher-kit.js'
 import { getMaxProjectStorageBytes, getMaxUploadFileBytes } from './project-actions.js'
 import { el } from './shell-ui.js'
 
@@ -243,11 +244,8 @@ export function createDropIntakeView(ctx) {
     if (ctx.workspaceCanvas?.hasUnsavedChanges?.()) {
       await ctx.workspaceCanvas.flushUnsavedDraft()
     }
-    state.activeProjectId = null
-    state.activeProject = null
-    state.activeFiles = []
+    syncChatAndPreviewProject({ project: null, files: [], annotations: [], masterDoc: null })
     state.events = []
-    state.annotations = []
     state.lastSeq = 0
     state.composerPendingFiles = []
     state.awaitingFrontdesk = false
@@ -399,6 +397,9 @@ export function createDropIntakeView(ctx) {
         ctx.showToast(feedback.text, 'ok', 4500)
       }
     } catch (err) {
+      if (isActiveProjectLimitError(err)) {
+        ctx.handleActiveProjectLimitError?.(err)
+      }
       if (errEl) {
         errEl.textContent = err?.message || '提交资料失败，请重试'
         errEl.classList.remove('hidden')

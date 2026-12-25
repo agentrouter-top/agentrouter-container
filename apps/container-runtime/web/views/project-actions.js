@@ -9,15 +9,22 @@ import {
   formatScanFeedback,
 } from '../kit/drop-upload-kit.js'
 import {
+  getChatProjectId,
+  getPreviewFiles,
+  getPreviewProject,
+  getPreviewProjectId,
   getUsageSummary,
   isBillingEnabled,
   isBlankProject,
   isManualReleaseProject,
+  isPreviewDetachedFromChat,
   isProjectClosed,
   isUploadLocked,
   isZeroCostContainer,
   state,
+  syncChatAndPreviewProject,
 } from '../modules/state.js'
+import { isActiveProjectLimitError } from '../kit/preview-switcher-kit.js'
 import { renderStudioProgressDrawer } from '../modules/studio-status.js'
 import { getFileExtension } from '../modules/workspace-canvas.js'
 import {
@@ -182,14 +189,16 @@ export function createProjectActions(ctx) {
   }
 
   function renderCurrentStudioDrawer() {
+    const drawerProject = getPreviewProject() || state.activeProject
+    const drawerFiles = getPreviewFiles()
     renderStudioProgressDrawer(el('studio-drawer-body'), {
       tabsEl: el('studio-drawer-tabs'),
       quotaSectionEl: el('studio-quota-section'),
       activeTab: state.studioDrawerTab,
       activeFileId: state.activeCanvasFileId,
-      project: state.activeProject,
+      project: drawerProject,
       definition: state.definition,
-      files: state.activeFiles,
+      files: drawerFiles,
       uploadingFiles: state.uploadingFiles,
       sharedSpaces: state.sharedSpaces,
       studioStatus: state.studioStatus,
@@ -212,10 +221,35 @@ export function createProjectActions(ctx) {
       onDeleteSharedFile: handleDeleteSharedFile,
     })
     ctx.financeStorefront?.adaptDrawerDom({
-      project: state.activeProject,
+      project: drawerProject,
       studioStatus: state.studioStatus,
-      usageSummary: state.activeProject ? getUsageSummary(state.activeProject) : null,
+      usageSummary: drawerProject ? getUsageSummary(drawerProject) : null,
     })
+  }
+
+  async function refreshPreviewOrActiveProject(projectId, { syncEvents = false } = {}) {
+    if (!projectId) return
+    if (projectId === getChatProjectId()) {
+      await ctx.refreshActiveProjectMeta({ syncEvents })
+      return
+    }
+    const detail = await api.getProjectDetail(projectId)
+    if (getPreviewProjectId() === projectId) {
+      state.previewProject = detail.project
+      state.previewFiles = detail.files || []
+      if (Array.isArray(detail.annotations)) {
+        state.previewAnnotations = detail.annotations
+      }
+      ctx.workspaceCanvas?.setProjectContext({
+        project: state.previewProject,
+        chatProjectId: getChatProjectId(),
+        files: state.previewFiles,
+        annotations: state.previewAnnotations,
+        preserveOpenOnSwitch: true,
+      })
+      renderCurrentStudioDrawer()
+      ctx.updateSpaceTriggerBadges()
+    }
   }
 
   async function handleUploadProjectFiles(pickedFiles, dropMeta = null) {
@@ -237,17 +271,18 @@ export function createProjectActions(ctx) {
       return
     }
 
-    if (state.activeProject && isUploadLocked(state.activeProject)) {
+    const targetProjectObj = getPreviewProject() || state.activeProject
+    if (targetProjectObj && isUploadLocked(targetProjectObj)) {
       ctx.showSpaceUploadNotice('当前处于咨询阶段，确认方案后即可上传文件', { tone: 'warn', autoHideMs: 3600 })
       return
     }
 
-    if (state.activeProject && isProjectClosed(state.activeProject)) {
+    if (targetProjectObj && isProjectClosed(targetProjectObj)) {
       ctx.showSpaceUploadNotice('当前项目已归档或清理，无法继续上传文件', { tone: 'warn', autoHideMs: 3600 })
       return
     }
 
-    let targetProjectId = state.activeProjectId
+    let targetProjectId = getPreviewProjectId()
     let createdQuietly = false
     const batchIds = new Set()
     const maxFileBytes = getMaxUploadFileBytes()
@@ -263,11 +298,8 @@ export function createProjectActions(ctx) {
         const created = await ctx.createOrGetConsultProject(seedName, 'space_drop')
         targetProjectId = created.project.id
         createdQuietly = created.isNewlyCreated
-        state.activeProjectId = targetProjectId
-        state.activeProject = created.project
-        state.activeFiles = []
+        syncChatAndPreviewProject({ project: created.project, files: [], annotations: [], masterDoc: null })
         state.events = []
-        state.annotations = []
         state.lastSeq = 0
         rememberActiveProjectId(targetProjectId)
         ctx.enterWorkroomLayer()
@@ -317,7 +349,7 @@ export function createProjectActions(ctx) {
         },
       })
 
-      await ctx.refreshActiveProjectMeta({ syncEvents: createdQuietly })
+      await refreshPreviewOrActiveProject(targetProjectId, { syncEvents: createdQuietly })
 
       // Immediately drop completed items from this batch once persisted in activeFiles
       state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
@@ -371,6 +403,11 @@ export function createProjectActions(ctx) {
         (u) => u && !batchIds.has(u.localId),
       )
       renderCurrentStudioDrawer()
+      if (isActiveProjectLimitError(err)) {
+        ctx.handleActiveProjectLimitError?.(err)
+        ctx.showSpaceUploadNotice('')
+        return
+      }
       ctx.showSpaceUploadNotice(err?.message || '放入「项目空间」失败，请重试', { tone: 'warn', autoHideMs: 4000 })
     }
   }
@@ -399,9 +436,10 @@ export function createProjectActions(ctx) {
   }
 
   async function handlePromoteProjectFile(file) {
-    if (!state.activeProjectId || !file?.id) return
+    const targetPid = getPreviewProjectId()
+    if (!targetPid || !file?.id) return
     try {
-      const res = await api.promoteProjectFileToShared(state.activeProjectId, file.id)
+      const res = await api.promoteProjectFileToShared(targetPid, file.id)
       await refreshSharedSpaces()
       ctx.showSpaceUploadNotice(
         res.deduplicated
@@ -415,8 +453,8 @@ export function createProjectActions(ctx) {
   }
 
   async function handleDeleteProjectFile(file) {
-    if (!state.activeProjectId || !file?.id) return
-    const projectId = state.activeProjectId
+    const projectId = getPreviewProjectId()
+    if (!projectId || !file?.id) return
     const wasCanvasFile = state.activeCanvasFileId === file.id
     try {
       await api.deleteProjectFile(projectId, file.id)
@@ -427,7 +465,7 @@ export function createProjectActions(ctx) {
         persistStagedFilesToSession()
       }
       ctx.workspaceCanvas?.invalidateBufferCache?.([file.id])
-      await ctx.refreshActiveProjectMeta()
+      await refreshPreviewOrActiveProject(projectId)
       ctx.renderComposerStagedBar()
       if (wasCanvasFile) {
         const nextTarget = ctx.workspaceCanvas?.getDefaultOpenFile()
@@ -447,7 +485,7 @@ export function createProjectActions(ctx) {
     if (!spaceFile?.id) return
     try {
       await ctx.ensureGuestAuthenticated()
-      let targetProjectId = state.activeProjectId
+      let targetProjectId = getPreviewProjectId()
       if (!targetProjectId) {
         const cleanName = String(spaceFile.filename || '').replace(/\.[^.]+$/, '').trim() || '共享资料项目'
         const created = await api.createProject({
@@ -464,9 +502,9 @@ export function createProjectActions(ctx) {
       if (res?.file) {
         stageUploadedFilesForProject(targetProjectId, [res.file])
       }
-      await ctx.refreshActiveProjectMeta()
+      await refreshPreviewOrActiveProject(targetProjectId)
       ctx.renderComposerStagedBar()
-      if (state.events.length === 0 && (isBlankProject(state.activeProject) || isManualReleaseProject(state.activeProject))) {
+      if (!isPreviewDetachedFromChat() && state.events.length === 0 && (isBlankProject(state.activeProject) || isManualReleaseProject(state.activeProject))) {
         ctx.renderTimeline()
       }
       ctx.pulseSpaceTriggerBadges()
@@ -484,6 +522,10 @@ export function createProjectActions(ctx) {
         }
       }
     } catch (err) {
+      if (isActiveProjectLimitError(err)) {
+        ctx.handleActiveProjectLimitError?.(err)
+        return
+      }
       ctx.showToast(err?.message || '引入共享资料失败', 'warn')
     }
   }
@@ -571,11 +613,8 @@ export function createProjectActions(ctx) {
       state.closeSse?.()
       state.closeSse = null
       ctx.workspaceCanvas?.close({ skipFlush: true })
-      state.activeProjectId = null
-      state.activeProject = null
-      state.activeFiles = []
+      syncChatAndPreviewProject({ project: null, files: [], annotations: [], masterDoc: null })
       state.events = []
-      state.annotations = []
       rememberActiveProjectId(null)
       await ctx.refreshSessionData()
       const nextProject = (state.projects || []).find((p) => p && p.id !== purgedId && !p.purgedAt)

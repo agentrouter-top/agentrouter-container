@@ -1,7 +1,8 @@
 // Template-First Welcome Gallery, Blank Project & Starter Template Launch, Storefront CTA & Smart Entry.
 
 import * as api from '../modules/api.js'
-import { state } from '../modules/state.js'
+import { isActiveProjectLimitError } from '../kit/preview-switcher-kit.js'
+import { state, syncChatAndPreviewProject } from '../modules/state.js'
 import { selectReturningUserState } from '../modules/storefront.js'
 import {
   STARTER_TEMPLATES,
@@ -206,11 +207,8 @@ export function createWelcomeView(ctx) {
     if (ctx.workspaceCanvas?.hasUnsavedChanges?.()) {
       await ctx.workspaceCanvas.flushUnsavedDraft()
     }
-    state.activeProjectId = null
-    state.activeProject = null
-    state.activeFiles = []
+    syncChatAndPreviewProject({ project: null, files: [], annotations: [], masterDoc: null })
     state.events = []
-    state.annotations = []
     state.lastSeq = 0
     state.composerPendingFiles = []
     state.awaitingFrontdesk = false
@@ -256,14 +254,11 @@ export function createWelcomeView(ctx) {
       stopActiveVoicePlayback()
       ctx.workspaceCanvas?.close()
 
-      state.activeProjectId = project.id
+      syncChatAndPreviewProject({ project, files: [], annotations: [], masterDoc: null })
       ctx.seenTimelineProjectId = null
       ctx.seenTimelineEventKeys.clear()
       rememberActiveProjectId(project.id)
-      state.activeProject = project
-      state.activeFiles = []
       state.events = []
-      state.annotations = []
       state.lastSeq = project.lastEventSeq || 0
       state.studioStatus = project.studioStatus || null
       state.usageSummary = project.usageSummary || null
@@ -277,13 +272,15 @@ export function createWelcomeView(ctx) {
 
       ctx.workspaceCanvas?.setProjectContext({
         definition: state.definition,
-        project: state.activeProject,
+        project: state.previewProject,
+        chatProjectId: state.chatProjectId,
         isExplicitOperator: Boolean(state.me?.isExplicitOperator),
-        files: state.activeFiles,
+        files: state.previewFiles,
         events: state.events,
         sharedSpaces: state.sharedSpaces,
-        annotations: state.annotations,
+        annotations: state.previewAnnotations,
         annotationPresets: state.definition?.annotationPresets,
+        masterDoc: { available: false },
       })
 
       ctx.enterWorkroomLayer()
@@ -303,6 +300,10 @@ export function createWelcomeView(ctx) {
       // Sync project list & billing asynchronously without blocking instant opening
       void Promise.all([ctx.refreshProjectsOnly(), ctx.refreshCreditsAndSync()]).catch(() => {})
     } catch (err) {
+      if (isActiveProjectLimitError(err)) {
+        ctx.handleActiveProjectLimitError?.(err)
+        return
+      }
       ctx.showToast(err?.message || '新建空白项目失败，请重试', 'warn')
     } finally {
       state.launchingTemplateId = null
@@ -342,12 +343,14 @@ export function createWelcomeView(ctx) {
       state.closeSse = null
       stopActiveVoicePlayback()
 
-      state.activeProjectId = project.id
+      syncChatAndPreviewProject({
+        project,
+        files: starterFile ? [starterFile] : [],
+        annotations: [],
+        masterDoc: null,
+      })
       rememberActiveProjectId(project.id)
-      state.activeProject = project
-      state.activeFiles = starterFile ? [starterFile] : []
       state.events = openingEvent ? [openingEvent] : []
-      state.annotations = []
       state.lastSeq = openingEvent?.seq || project.lastEventSeq || 0
       state.studioStatus = project.studioStatus || null
       state.usageSummary = project.usageSummary || null
@@ -359,13 +362,15 @@ export function createWelcomeView(ctx) {
 
       ctx.workspaceCanvas?.setProjectContext({
         definition: state.definition,
-        project: state.activeProject,
+        project: state.previewProject,
+        chatProjectId: state.chatProjectId,
         isExplicitOperator: Boolean(state.me?.isExplicitOperator),
-        files: state.activeFiles,
+        files: state.previewFiles,
         events: state.events,
         sharedSpaces: state.sharedSpaces,
-        annotations: state.annotations,
+        annotations: state.previewAnnotations,
         annotationPresets: state.definition?.annotationPresets,
+        masterDoc: { available: false },
       })
 
       ctx.enterWorkroomLayer()
@@ -383,6 +388,10 @@ export function createWelcomeView(ctx) {
       // Sync project list & billing asynchronously without blocking instant opening
       void Promise.all([ctx.refreshProjectsOnly(), ctx.refreshCreditsAndSync()]).catch(() => {})
     } catch (err) {
+      if (isActiveProjectLimitError(err)) {
+        ctx.handleActiveProjectLimitError?.(err)
+        return
+      }
       ctx.showToast(err?.message || '展开范本失败，请重试', 'warn')
     } finally {
       state.launchingTemplateId = null
@@ -403,6 +412,10 @@ export function createWelcomeView(ctx) {
       await ctx.openProject(created.project.id)
       void Promise.all([ctx.refreshProjectsOnly(), ctx.refreshCreditsAndSync()]).catch(() => {})
     } catch (err) {
+      if (isActiveProjectLimitError(err)) {
+        ctx.handleActiveProjectLimitError?.(err)
+        return
+      }
       ctx.showToast(err?.message || '载入月度对账样例失败，请重试', 'warn')
     }
   }

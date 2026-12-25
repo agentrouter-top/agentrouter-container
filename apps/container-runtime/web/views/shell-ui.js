@@ -6,6 +6,8 @@ import { renderQuotaBanner, renderQuotaDrawerSection } from '../modules/quota.js
 import {
   computeFrontdeskWaiting,
   formatYuanShort,
+  getPreviewFiles,
+  getPreviewProject,
   getUsageSummary,
   isBillingEnabled,
   isManualReleaseProject,
@@ -302,7 +304,7 @@ export function createShellUi(ctx) {
   }
 
   function updateSpaceTriggerBadges() {
-    const count = state.viewMode === 'workroom' ? countVisibleProjectFiles(state.activeFiles) : 0
+    const count = state.viewMode === 'workroom' ? countVisibleProjectFiles(getPreviewFiles()) : 0
     const countEl = el('topbar-space-count')
     if (countEl) {
       if (count > 0) {
@@ -423,7 +425,7 @@ export function createShellUi(ctx) {
   function updateOpenCanvasButton() {
     const btn = el('btn-open-canvas')
     if (!btn) return
-    const shouldShow = state.viewMode === 'workroom' && Boolean(state.activeProject)
+    const shouldShow = state.viewMode === 'workroom' && Boolean(getPreviewProject() || state.activeProject)
     btn.classList.toggle('hidden', !shouldShow)
     btn.classList.toggle('is-active', Boolean(ctx.workspaceCanvas?.isOpen()))
   }
@@ -558,8 +560,18 @@ export function createShellUi(ctx) {
         ctx.workspaceCanvas.close()
       } else {
         const target = ctx.workspaceCanvas.getDefaultOpenFile()
-        if (target) openFileInWorkspaceCanvas(target)
-        else ctx.openStudioProgressDrawer('project')
+        if (target) {
+          openFileInWorkspaceCanvas(target)
+        } else if (
+          Array.isArray(state.projects) &&
+          state.projects.filter((p) => p && !p.purgedAt && !p.archivedAt).length > 1
+        ) {
+          closeAllDrawers()
+          ctx.workspaceCanvas.openEmptyProjectPreview?.(getPreviewProject() || state.activeProject)
+          ctx.renderCanvasProjectTabs?.()
+        } else {
+          ctx.openStudioProgressDrawer('project')
+        }
       }
     })
 

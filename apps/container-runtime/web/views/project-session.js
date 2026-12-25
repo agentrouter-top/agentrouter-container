@@ -3,15 +3,24 @@
 
 import * as api from '../modules/api.js'
 import {
+  extractProjectLimitInfo,
+  isActiveProjectLimitError,
+} from '../kit/preview-switcher-kit.js'
+import {
+  clearPreviewProjectUpdated,
   computeFrontdeskWaiting,
   deriveConsultTitleFromText,
   deriveStageDisplayLabel,
+  getChatProjectId,
+  getPreviewProjectId,
   isNonChatEventKind,
+  isPreviewDetachedFromChat,
   isProjectClosed,
   isProjectQuotaBlocked,
   isSubstantiveAgentReply,
   isUploadLocked,
   state,
+  syncChatAndPreviewProject,
 } from '../modules/state.js'
 import { renderStudioStrip } from '../modules/studio-status.js'
 import { renderCoordinatorReceiptCard } from '../modules/team-ops.js'
@@ -21,10 +30,173 @@ import { el, rememberActiveProjectId, upsertProjectAnnotation } from './shell-ui
 export function createProjectSession(ctx) {
   let fallbackPollTimer = null
   let fallbackPollInFlight = false
+  let previewSwitchSeq = 0
+
+  async function safeFetchMasterDoc(projectId) {
+    if (!projectId) return { available: false }
+    try {
+      const doc = await api.getProjectMasterDoc(projectId)
+      return doc && doc.available === true ? doc : { available: false }
+    } catch {
+      return { available: false }
+    }
+  }
+
+  function handleActiveProjectLimitError(err) {
+    if (!isActiveProjectLimitError(err)) return false
+    const info = extractProjectLimitInfo(err, state.projectQuota)
+    state.projectQuota = {
+      ...(state.projectQuota || {}),
+      activeCount: info.activeCount,
+      archivedCount: info.archivedCount,
+      maxActiveProjects: info.maxActiveProjects,
+      exempt: false,
+    }
+    state.previewLimitError = info
+    if (state.viewMode === 'workroom') {
+      if (!ctx.workspaceCanvas?.isOpen?.() && typeof window !== 'undefined' && window.innerWidth >= 1024) {
+        const defaultTarget = ctx.workspaceCanvas?.getDefaultOpenFile?.()
+        if (defaultTarget) {
+          void ctx.workspaceCanvas.openFile(defaultTarget)
+        } else {
+          ctx.workspaceCanvas?.openEmptyProjectPreview?.(state.previewProject || state.activeProject)
+        }
+      }
+      ctx.renderCanvasProjectTabs?.()
+    }
+    const summaryText =
+      info.maxActiveProjects > 0
+        ? `活跃工程已达上限（${info.activeCount}/${info.maxActiveProjects}），请归档已完成工程释放名额或升级套餐`
+        : info.message || '活跃工程已达上限，请归档已完成工程释放名额或升级套餐'
+    ctx.showToast(summaryText, 'warn', 5200)
+    return true
+  }
+
+  async function switchPreviewProject(projectId) {
+    if (!projectId) return false
+    const seq = ++previewSwitchSeq
+    if (ctx.workspaceCanvas?.hasUnsavedChanges?.()) {
+      await ctx.workspaceCanvas.flushUnsavedDraft()
+    }
+
+    const [detail, masterDoc] = await Promise.all([
+      api.getProjectDetail(projectId),
+      safeFetchMasterDoc(projectId),
+    ])
+    if (seq !== previewSwitchSeq) return false
+
+    const nextProj = detail.project
+    const nextFiles = Array.isArray(detail.files) ? detail.files : []
+    const nextAnns = Array.isArray(detail.annotations) ? detail.annotations : []
+
+    // Update ONLY preview state — NEVER touch chatProjectId, chatProject, events, lastSeq, SSE, or composer draft!
+    state.previewProjectId = nextProj.id
+    state.previewProject = nextProj
+    state.previewFiles = nextFiles
+    state.previewAnnotations = nextAnns
+    state.previewMasterDoc = masterDoc?.available ? masterDoc : null
+    clearPreviewProjectUpdated(nextProj.id)
+
+    // Keep activeFiles / annotations synced ONLY when preview matches the chat project
+    if (nextProj.id === getChatProjectId()) {
+      state.activeFiles = nextFiles
+      state.annotations = nextAnns
+    }
+
+    await ctx.workspaceCanvas?.switchPreviewProject?.(nextProj, {
+      files: nextFiles,
+      events: Array.isArray(detail.events) ? detail.events : [],
+      annotations: nextAnns,
+      masterDoc: masterDoc?.available ? masterDoc : { available: false },
+      chatProjectId: getChatProjectId(),
+    })
+
+    ctx.renderCanvasProjectTabs?.()
+    ctx.updateOpenCanvasButton()
+    ctx.updateSpaceTriggerBadges()
+    ctx.renderCurrentStudioDrawer()
+    return true
+  }
+
+  async function handleArchiveProject(projectId, projObj = null) {
+    if (!projectId) return false
+    try {
+      await api.archiveProject(projectId)
+      state.previewLimitError = null
+      await ctx.refreshProjectsOnly()
+      const archivedTitle =
+        projObj?.title ||
+        state.projects.find((p) => p?.id === projectId)?.title ||
+        '该工程'
+      ctx.showToast(`已归档「${archivedTitle}」，已释放 1 个活跃工程名额`, 'ok', 3600)
+
+      if (getPreviewProjectId() === projectId) {
+        const nextActive = (state.projects || []).find(
+          (p) => p && !p.purgedAt && !p.archivedAt && p.id !== projectId,
+        )
+        if (nextActive) {
+          await switchPreviewProject(nextActive.id)
+        } else {
+          const updatedProj = (state.projects || []).find((p) => p?.id === projectId) || projObj
+          if (updatedProj) {
+            state.previewProject = updatedProj
+          }
+          ctx.renderCanvasProjectTabs?.()
+        }
+      } else {
+        ctx.renderCanvasProjectTabs?.()
+      }
+      return true
+    } catch (err) {
+      ctx.showToast(err?.message || '归档工程失败，请重试', 'warn')
+      return false
+    }
+  }
+
+  async function handleUnarchiveProject(projectId, projObj = null) {
+    if (!projectId) return false
+    try {
+      await api.unarchiveProject(projectId)
+      state.previewLimitError = null
+      await ctx.refreshProjectsOnly()
+      const restoredTitle =
+        projObj?.title ||
+        state.projects.find((p) => p?.id === projectId)?.title ||
+        '该工程'
+      ctx.showToast(`已恢复「${restoredTitle}」为活跃工程`, 'ok', 3400)
+      await switchPreviewProject(projectId)
+      return true
+    } catch (err) {
+      if (handleActiveProjectLimitError(err)) return false
+      ctx.showToast(err?.message || '恢复工程失败，请重试', 'warn')
+      return false
+    }
+  }
+
+  async function startNewPreviewProjectFromStrip() {
+    try {
+      await ctx.ensureGuestAuthenticated()
+      const created = await api.createProject({
+        title: '未命名工程',
+        workflowMode: 'direct',
+        intakeData: { entry: 'blank_project' },
+      })
+      state.previewLimitError = null
+      await ctx.refreshProjectsOnly()
+      await switchPreviewProject(created.project.id)
+      ctx.showToast('已创建新工程并切换右侧预览（左侧主对话保持不变）', 'ok', 3400)
+      return created.project
+    } catch (err) {
+      if (handleActiveProjectLimitError(err)) return null
+      ctx.showToast(err?.message || '新建工程失败，请重试', 'warn')
+      return null
+    }
+  }
 
   async function createOrGetConsultProject(seedText, entry = 'atelier_consult') {
     await ctx.ensureGuestAuthenticated()
-    if (state.activeProjectId && state.activeProject) {
+    const existingId = getChatProjectId()
+    if (existingId && state.activeProject) {
       return { project: state.activeProject, isNewlyCreated: false }
     }
 
@@ -254,6 +426,9 @@ export function createProjectSession(ctx) {
     stopActiveVoicePlayback()
 
     state.activeProjectId = projectId
+    state.chatProjectId = projectId
+    state.previewProjectId = projectId
+    state.previewLimitError = null
     ctx.seenTimelineProjectId = null
     ctx.seenTimelineEventKeys.clear()
     rememberActiveProjectId(projectId)
@@ -262,11 +437,17 @@ export function createProjectSession(ctx) {
     ctx.renderComposerAttachments()
     ctx.showBanner('')
 
-    const detail = await api.getProjectDetail(projectId)
-    state.activeProject = detail.project
-    state.activeFiles = detail.files || []
+    const [detail, masterDoc] = await Promise.all([
+      api.getProjectDetail(projectId),
+      safeFetchMasterDoc(projectId),
+    ])
+    syncChatAndPreviewProject({
+      project: detail.project,
+      files: detail.files || [],
+      annotations: Array.isArray(detail.annotations) ? detail.annotations : [],
+      masterDoc: masterDoc?.available ? masterDoc : null,
+    })
     state.events = detail.events || []
-    state.annotations = Array.isArray(detail.annotations) ? detail.annotations : []
     state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), 0)
     state.studioStatus = detail.project?.studioStatus || null
     state.usageSummary = detail.project?.usageSummary || null
@@ -276,13 +457,15 @@ export function createProjectSession(ctx) {
 
     ctx.workspaceCanvas?.setProjectContext({
       definition: state.definition,
-      project: state.activeProject,
+      project: state.previewProject,
+      chatProjectId: state.chatProjectId,
       isExplicitOperator: Boolean(state.me?.isExplicitOperator),
-      files: state.activeFiles,
+      files: state.previewFiles,
       events: state.events,
       sharedSpaces: state.sharedSpaces,
-      annotations: state.annotations,
+      annotations: state.previewAnnotations,
       annotationPresets: state.definition?.annotationPresets,
+      masterDoc: state.previewMasterDoc || { available: false },
     })
 
     ctx.enterWorkroomLayer()
@@ -294,7 +477,7 @@ export function createProjectSession(ctx) {
     ctx.refreshAccountAndProjectDrawers()
     connectWorkroomSse(projectId)
 
-    // On desktop, auto-open the latest deliverable / starter template / primary plugin canvas so returning is zero-cliff
+    // On desktop, auto-open linked Master Doc (when available) or latest deliverable / starter template / primary plugin canvas
     if (window.innerWidth >= 1024 && !ctx.workspaceCanvas?.isOpen()) {
       const starterFileId = detail.project?.intakeData?.starterTemplateFileId
       const defaultTarget =
@@ -307,7 +490,8 @@ export function createProjectSession(ctx) {
         state.definition?.canvasPluginId !== 'doc-canvas'
       if (
         defaultTarget &&
-        (starterFileId ||
+        (defaultTarget.isVirtualMasterDoc ||
+          starterFileId ||
           defaultTarget.area === 'deliverables' ||
           primaryFilenames.includes(defaultTarget.filename) ||
           (autoOpenPlugin && (defaultTarget.area === 'inputs' || defaultTarget.isVirtualOpsCanvas)))
@@ -318,16 +502,23 @@ export function createProjectSession(ctx) {
   }
 
   async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
-    if (!state.activeProjectId) return
+    const chatPid = getChatProjectId()
+    if (!chatPid) return
     const prevUnlocked = Boolean(state.activeProject?.uploadUnlocked)
     const prevBlocked = isProjectQuotaBlocked(state.activeProject)
     const wasConsult = state.activeProject?.workflowMode === 'consult'
 
-    const detail = await api.getProjectDetail(state.activeProjectId)
+    const detail = await api.getProjectDetail(chatPid)
+    state.chatProject = detail.project
     state.activeProject = detail.project
     state.activeFiles = detail.files || []
     if (Array.isArray(detail.annotations)) {
       state.annotations = detail.annotations
+    }
+    if (!isPreviewDetachedFromChat()) {
+      state.previewProject = detail.project
+      state.previewFiles = state.activeFiles
+      state.previewAnnotations = state.annotations
     }
     if (detail.project?.studioStatus) {
       state.studioStatus = detail.project.studioStatus
@@ -459,6 +650,11 @@ export function createProjectSession(ctx) {
 
   return {
     createOrGetConsultProject,
+    handleActiveProjectLimitError,
+    switchPreviewProject,
+    handleArchiveProject,
+    handleUnarchiveProject,
+    startNewPreviewProjectFromStrip,
     stopFallbackPolling,
     syncL1InlineStatusInPlace,
     ensureFallbackPolling,

@@ -9,6 +9,7 @@ export const state = {
   selectedOrgId: null,
   orgUsage: null,
   projects: [],
+  projectQuota: null, // { activeCount, archivedCount, maxActiveProjects, exempt }
   operatorProjects: [],
   projectDrawerTab: 'mine', // 'mine' | 'inbox'
   projectDrawerSearch: '',
@@ -16,6 +17,18 @@ export const state = {
   vaultProfiles: [],
   vaultItems: [],
   selectedVaultProfileId: '',
+  // Separation of persistent Chief Agent chat thread vs right-hand Canvas preview project:
+  // activeProjectId stays synced with chatProjectId for legacy chat/composer/SSE callers.
+  chatProjectId: null,
+  chatProject: null,
+  previewProjectId: null,
+  previewProject: null,
+  previewFiles: [],
+  previewAnnotations: [],
+  previewMasterDoc: null,
+  previewShowArchived: false,
+  previewUpdatedProjectIds: {}, // { [projectId]: timestampMs }
+  previewLimitError: null, // { activeCount, archivedCount, maxActiveProjects, message } | null
   activeProjectId: null,
   activeProject: null,
   activeFiles: [],
@@ -34,7 +47,7 @@ export const state = {
   dismissedStagedAnnotationIdsByProject: {}, // { [projectId]: string[] }
   stagedPreviewOpen: false,
   failedMessages: [], // [{ localId, projectId, body, format, attachments, quote, idempotencyKey, errorMessage, retrying, isVoice }]
-  activeQuote: null, // { fileId, filename, sectionTitle, selectedText, spaceScope }
+  activeQuote: null, // { fileId, filename, sectionTitle, selectedText, spaceScope, previewProjectId?, previewProjectTitle?, moduleId? }
   canvasOpen: false,
   activeCanvasFileId: null,
   canvasActivities: [],
@@ -97,6 +110,130 @@ export function formatFullTime(iso) {
 export function isUploadLocked(project) {
   if (!project) return false
   return project.workflowMode === 'consult' && !project.uploadUnlocked
+}
+
+export function isProjectArchived(project) {
+  return Boolean(project && project.archivedAt)
+}
+
+export function getChatProjectId(s = state) {
+  return s?.chatProjectId || s?.activeProjectId || null
+}
+
+export function getChatProject(s = state) {
+  return s?.chatProject || s?.activeProject || null
+}
+
+export function getPreviewProjectId(s = state) {
+  return s?.previewProjectId || s?.activeProjectId || null
+}
+
+export function getPreviewProject(s = state) {
+  if (!s) return null
+  if (s.previewProjectId && s.previewProject && s.previewProject.id === s.previewProjectId) {
+    return s.previewProject
+  }
+  if (s.previewProject && !s.previewProjectId) return s.previewProject
+  if (s.previewProjectId && s.activeProject && s.activeProject.id === s.previewProjectId) {
+    return s.activeProject
+  }
+  return s.previewProject || s.activeProject || null
+}
+
+export function getPreviewFiles(s = state) {
+  if (!s) return []
+  const previewId = getPreviewProjectId(s)
+  const chatId = getChatProjectId(s)
+  if (previewId && chatId && previewId !== chatId) {
+    return Array.isArray(s.previewFiles) ? s.previewFiles : []
+  }
+  if (Array.isArray(s.previewFiles) && s.previewFiles.length > 0) {
+    return s.previewFiles
+  }
+  return Array.isArray(s.activeFiles) ? s.activeFiles : []
+}
+
+export function getPreviewAnnotations(s = state) {
+  if (!s) return []
+  const previewId = getPreviewProjectId(s)
+  const chatId = getChatProjectId(s)
+  if (previewId && chatId && previewId !== chatId) {
+    return Array.isArray(s.previewAnnotations) ? s.previewAnnotations : []
+  }
+  if (Array.isArray(s.previewAnnotations) && s.previewAnnotations.length > 0) {
+    return s.previewAnnotations
+  }
+  return Array.isArray(s.annotations) ? s.annotations : []
+}
+
+export function isPreviewDetachedFromChat(s = state) {
+  const previewId = getPreviewProjectId(s)
+  const chatId = getChatProjectId(s)
+  return Boolean(previewId && chatId && previewId !== chatId)
+}
+
+export function syncChatAndPreviewProject({
+  project = null,
+  files = [],
+  annotations = [],
+  masterDoc = null,
+} = {}) {
+  const pid = project?.id || null
+  state.chatProjectId = pid
+  state.chatProject = project
+  state.activeProjectId = pid
+  state.activeProject = project
+  state.activeFiles = Array.isArray(files) ? files : []
+  state.annotations = Array.isArray(annotations) ? annotations : []
+  state.previewProjectId = pid
+  state.previewProject = project
+  state.previewFiles = Array.isArray(files) ? files : []
+  state.previewAnnotations = Array.isArray(annotations) ? annotations : []
+  state.previewMasterDoc = masterDoc
+  if (pid && state.previewUpdatedProjectIds?.[pid]) {
+    delete state.previewUpdatedProjectIds[pid]
+  }
+}
+
+export function markPreviewProjectUpdated(projectId, timestampMs = Date.now()) {
+  if (!projectId) return
+  if (!state.previewUpdatedProjectIds || typeof state.previewUpdatedProjectIds !== 'object') {
+    state.previewUpdatedProjectIds = {}
+  }
+  if (getPreviewProjectId(state) === projectId) return
+  state.previewUpdatedProjectIds[projectId] = timestampMs
+}
+
+export function clearPreviewProjectUpdated(projectId) {
+  if (!projectId || !state.previewUpdatedProjectIds) return
+  delete state.previewUpdatedProjectIds[projectId]
+}
+
+export function deriveProjectQuotaSummary(projects = state.projects, projectQuota = state.projectQuota) {
+  const list = Array.isArray(projects) ? projects.filter((p) => p && !p.purgedAt) : []
+  const derivedActive = list.filter((p) => !p.archivedAt).length
+  const derivedArchived = list.filter((p) => Boolean(p.archivedAt)).length
+  const activeCount = Number.isFinite(Number(projectQuota?.activeCount))
+    ? Math.max(0, Number(projectQuota.activeCount))
+    : derivedActive
+  const archivedCount = Number.isFinite(Number(projectQuota?.archivedCount))
+    ? Math.max(0, Number(projectQuota.archivedCount))
+    : derivedArchived
+  const maxActiveProjects = Number.isFinite(Number(projectQuota?.maxActiveProjects))
+    ? Math.max(0, Number(projectQuota.maxActiveProjects))
+    : 0
+  const exempt = Boolean(projectQuota?.exempt)
+  const isLimitReached = !exempt && maxActiveProjects > 0 && activeCount >= maxActiveProjects
+  const remainingSlots =
+    exempt || maxActiveProjects <= 0 ? null : Math.max(0, maxActiveProjects - activeCount)
+  return {
+    activeCount,
+    archivedCount,
+    maxActiveProjects,
+    exempt,
+    isLimitReached,
+    remainingSlots,
+  }
 }
 
 export function isProjectClosed(project) {
@@ -279,6 +416,7 @@ export function deriveStageDisplayLabel(definition, project, files = state.activ
 export function deriveProjectStatusLabel(project) {
   if (!project) return ''
   if (project.purgedAt) return '已清理'
+  if (project.archivedAt) return '已归档'
   const nonBilling = !isBillingEnabled(state.definition)
   if (project.status === 'completed') {
     if (project.intakeData?.signalCase?.status === 'recovered_upstream') return '已上游恢复'

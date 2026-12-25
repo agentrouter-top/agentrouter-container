@@ -29,6 +29,68 @@ export function generateIdempotencyKey(prefix = 'req') {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
 }
 
+function extractExtraErrorDetails(data) {
+  if (!data || typeof data !== 'object') return undefined
+  const out = {}
+  for (const [k, v] of Object.entries(data)) {
+    if (k === 'error' || k === 'message') continue
+    out[k] = v
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function buildApiError(status, isJson, data) {
+  const rawErr = isJson && data ? data.error : null
+  const errIsObj = Boolean(rawErr && typeof rawErr === 'object')
+  const code = errIsObj
+    ? rawErr.code || 'http_error'
+    : typeof rawErr === 'string' && rawErr
+      ? rawErr
+      : 'http_error'
+  const message =
+    (errIsObj && rawErr.message) ||
+    (isJson && typeof data?.message === 'string' && data.message) ||
+    `请求失败 (${status})`
+  const details = errIsObj
+    ? rawErr.details ?? extractExtraErrorDetails(data)
+    : isJson
+      ? extractExtraErrorDetails(data)
+      : undefined
+  const err = new Error(message)
+  err.status = status
+  err.code = code
+  err.error = code
+  err.details = details
+  if (details && typeof details === 'object') {
+    if (details.activeCount !== undefined) err.activeCount = details.activeCount
+    if (details.archivedCount !== undefined) err.archivedCount = details.archivedCount
+    if (details.maxActiveProjects !== undefined) err.maxActiveProjects = details.maxActiveProjects
+  }
+  return err
+}
+
+export function parseContentDispositionFilename(headerValue, fallback = 'master-doc.docx') {
+  const raw = String(headerValue || '').trim()
+  if (!raw) return fallback
+  const starMatch = raw.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i)
+  if (starMatch && starMatch[1]) {
+    try {
+      const decoded = decodeURIComponent(starMatch[1].trim().replace(/^["']|["']$/g, ''))
+      const clean = decoded.replace(/[/\\:*?"<>|\r\n]+/g, '_').trim()
+      if (clean) return clean
+    } catch {
+      // fall through to plain filename
+    }
+  }
+  const plainMatch = raw.match(/filename\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^;\r\n]+))/i)
+  const candidate = (plainMatch?.[1] || plainMatch?.[2] || plainMatch?.[3] || '').trim()
+  if (candidate) {
+    const clean = candidate.replace(/[/\\:*?"<>|\r\n]+/g, '_').trim()
+    if (clean) return clean
+  }
+  return fallback
+}
+
 export async function apiFetch(url, options = {}) {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -38,12 +100,7 @@ export async function apiFetch(url, options = {}) {
   const isJson = contentType.includes('application/json')
   const data = isJson ? await res.json() : await res.text()
   if (!res.ok) {
-    const errObj = isJson && data && data.error ? data.error : null
-    const err = new Error(errObj ? errObj.message : `请求失败 (${res.status})`)
-    err.status = res.status
-    err.code = errObj ? errObj.code : 'http_error'
-    err.details = errObj ? errObj.details : undefined
-    throw err
+    throw buildApiError(res.status, isJson, data)
   }
   return data
 }
@@ -289,6 +346,70 @@ export async function renameProject(projectId, title) {
   })
 }
 
+export async function archiveProject(projectId) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/archive`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+}
+
+export async function unarchiveProject(projectId) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/unarchive`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+}
+
+export async function getProjectMasterDoc(projectId, { manifestPath } = {}) {
+  const qs = manifestPath ? `?manifestPath=${encodeURIComponent(manifestPath)}` : ''
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/master-doc${qs}`)
+}
+
+export async function compileProjectMasterDoc(
+  projectId,
+  { manifestPath, saveToDeliverables = false } = {},
+) {
+  const payload = {
+    ...(manifestPath ? { manifestPath } : {}),
+    saveToDeliverables: Boolean(saveToDeliverables),
+  }
+  const res = await fetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/master-doc/compile`,
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  )
+  const contentType = res.headers?.get?.('content-type') || ''
+  const isJson = contentType.includes('application/json')
+  if (!res.ok) {
+    const errData = isJson ? await res.json().catch(() => null) : await res.text().catch(() => '')
+    throw buildApiError(res.status, isJson, errData)
+  }
+  const disposition = res.headers?.get?.('content-disposition') || ''
+  const filename = parseContentDispositionFilename(disposition, 'master-doc.docx')
+  const blob =
+    typeof res.blob === 'function'
+      ? await res.blob()
+      : new Blob([await res.arrayBuffer()], {
+          type:
+            contentType ||
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        })
+  return {
+    blob,
+    filename,
+    contentType:
+      contentType ||
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    size: Number(blob?.size || 0),
+  }
+}
+
 export async function deleteProjectFile(projectId, fileId) {
   return apiFetch(
     `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}`,
@@ -511,6 +632,7 @@ export async function postProjectMessage(
     format = 'plain',
     attachments = [],
     quote = undefined,
+    previewContext = undefined,
     stagedAnnotationIds = undefined,
     stagedFileIds = undefined,
     idempotencyKey,
@@ -518,6 +640,38 @@ export async function postProjectMessage(
 ) {
   const cleanAnns = Array.isArray(stagedAnnotationIds) ? stagedAnnotationIds.filter(Boolean) : []
   const cleanFiles = Array.isArray(stagedFileIds) ? stagedFileIds.filter(Boolean) : []
+  const validQuote =
+    quote &&
+    String(quote.fileId || '').trim() &&
+    String(quote.filename || '').trim() &&
+    String(quote.selectedText || '').trim()
+      ? {
+          fileId: String(quote.fileId).trim(),
+          filename: String(quote.filename).trim(),
+          selectedText: String(quote.selectedText).trim(),
+          ...(String(quote.sectionTitle || '').trim()
+            ? { sectionTitle: String(quote.sectionTitle).trim() }
+            : {}),
+          ...(quote.spaceScope ? { spaceScope: quote.spaceScope } : {}),
+        }
+      : undefined
+  const ctxMeta = {}
+  const ctxSource = previewContext && typeof previewContext === 'object' ? previewContext : null
+  if (ctxSource) {
+    if (String(ctxSource.previewProjectId || '').trim()) {
+      ctxMeta.previewProjectId = String(ctxSource.previewProjectId).trim()
+    }
+    if (String(ctxSource.moduleId || '').trim()) {
+      ctxMeta.moduleId = String(ctxSource.moduleId).trim()
+    }
+    if (String(ctxSource.modulePath || '').trim()) {
+      ctxMeta.modulePath = String(ctxSource.modulePath).trim()
+    }
+    if (String(ctxSource.sectionTitle || '').trim()) {
+      ctxMeta.sectionTitle = String(ctxSource.sectionTitle).trim()
+    }
+  }
+  const hasCtxMeta = Object.keys(ctxMeta).length > 0
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/events`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -525,7 +679,8 @@ export async function postProjectMessage(
       body,
       format,
       attachments,
-      ...(quote ? { quote } : {}),
+      ...(validQuote ? { quote: validQuote } : {}),
+      ...(hasCtxMeta ? { ...ctxMeta, meta: ctxMeta } : {}),
       ...(cleanAnns.length > 0 ? { stagedAnnotationIds: cleanAnns } : {}),
       ...(cleanFiles.length > 0 ? { stagedFileIds: cleanFiles } : {}),
       idempotencyKey: idempotencyKey || generateIdempotencyKey('msg'),

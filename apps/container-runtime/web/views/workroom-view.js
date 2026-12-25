@@ -3,10 +3,17 @@
 import {
   deriveStageDisplayLabel,
   formatBytes,
+  getChatProject,
+  getChatProjectId,
+  getPreviewAnnotations,
+  getPreviewFiles,
+  getPreviewProject,
+  getPreviewProjectId,
   isBillingEnabled,
   isProjectClosed,
   state,
 } from '../modules/state.js'
+import { renderProjectPreviewStrip } from '../kit/preview-switcher-kit.js'
 import { renderStudioStrip } from '../modules/studio-status.js'
 import {
   deriveTeamState,
@@ -211,8 +218,62 @@ export function createWorkroomView(ctx) {
     return teamState
   }
 
+  function renderCanvasProjectTabs() {
+    const stripEl = el('canvas-project-tabs')
+    if (!stripEl) return null
+    const canUpgradePlan = Boolean(
+      ctx.commerceKit?.getCapabilities?.()?.billingEnabled ?? isBillingEnabled(state.definition),
+    )
+    return renderProjectPreviewStrip(stripEl, {
+      projects: state.projects,
+      projectQuota: state.projectQuota,
+      previewProjectId: getPreviewProjectId(),
+      chatProjectId: getChatProjectId(),
+      showArchived: state.previewShowArchived,
+      updatedProjectIds: state.previewUpdatedProjectIds,
+      limitError: state.previewLimitError,
+      canUpgradePlan,
+      visible: state.viewMode === 'workroom',
+      onSelectPreviewProject: (projectId) => {
+        void ctx.switchPreviewProject?.(projectId)
+      },
+      onNewProject: (model) => {
+        if (model?.quota?.isAtLimit) {
+          ctx.handleActiveProjectLimitError?.({
+            code: 'active_project_limit_reached',
+            status: 403,
+            activeCount: model.quota.activeCount,
+            archivedCount: model.quota.archivedCount,
+            maxActiveProjects: model.quota.maxActiveProjects,
+          })
+          return
+        }
+        void ctx.startNewPreviewProjectFromStrip?.()
+      },
+      onArchiveProject: (projectId, projObj) => {
+        void ctx.handleArchiveProject?.(projectId, projObj)
+      },
+      onUnarchiveProject: (projectId, projObj) => {
+        void ctx.handleUnarchiveProject?.(projectId, projObj)
+      },
+      onToggleShowArchived: (nextShow) => {
+        state.previewShowArchived = Boolean(nextShow)
+        renderCanvasProjectTabs()
+      },
+      onUpgradePlan: () => {
+        state.previewLimitError = null
+        renderCanvasProjectTabs()
+        void ctx.openCreditsModal?.('wallet')
+      },
+      onDismissLimitError: () => {
+        state.previewLimitError = null
+        renderCanvasProjectTabs()
+      },
+    })
+  }
+
   function renderWorkroomChrome() {
-    const proj = state.activeProject
+    const proj = getChatProject() || state.activeProject
     if (!proj) return
 
     const titleEl = el('workroom-title')
@@ -253,16 +314,27 @@ export function createWorkroomView(ctx) {
     ctx.renderQuotaSurfaces()
     ctx.updateComposerLockAndDisabled()
 
+    const previewProj = getPreviewProject() || proj
+    const previewFiles = getPreviewFiles()
+    const previewAnns = getPreviewAnnotations()
+    const isDetached = Boolean(
+      getPreviewProjectId() && getChatProjectId() && getPreviewProjectId() !== getChatProjectId(),
+    )
+
     ctx.workspaceCanvas?.setProjectContext({
       definition: state.definition,
-      project: proj,
+      project: previewProj,
+      chatProjectId: getChatProjectId(),
       isExplicitOperator: Boolean(state.me?.isExplicitOperator),
-      files: state.activeFiles,
-      events: state.events,
+      files: previewFiles,
+      events: isDetached ? [] : state.events,
       sharedSpaces: state.sharedSpaces,
-      annotations: state.annotations,
+      annotations: previewAnns,
       annotationPresets: state.definition?.annotationPresets,
+      masterDoc: state.previewMasterDoc !== undefined ? state.previewMasterDoc : undefined,
+      preserveOpenOnSwitch: isDetached,
     })
+    renderCanvasProjectTabs()
     ctx.updateOpenCanvasButton()
     ctx.updateSpaceTriggerBadges()
 
@@ -480,6 +552,7 @@ export function createWorkroomView(ctx) {
   }
 
   return {
+    renderCanvasProjectTabs,
     renderTeamOpsSurfaces,
     renderWorkroomChrome,
     buildBlankProjectEmptyState,

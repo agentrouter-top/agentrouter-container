@@ -17,17 +17,43 @@ import {
 import { el } from './shell-ui.js'
 
 export function buildQuotedMessageBody(userText, quote, { isVoice = false } = {}) {
-  if (!quote || !quote.selectedText) return userText
-  const cleanSnippet = String(quote.selectedText).replace(/\s+/g, ' ').trim()
-  const headerParts = [`文件：${quote.filename}`]
+  if (!quote) return userText
+  const cleanSnippet = String(quote.selectedText || '').replace(/\s+/g, ' ').trim()
+  const hasSectionDiscussion = !cleanSnippet && Boolean(quote.sectionTitle || quote.moduleId)
+  if (!cleanSnippet && !hasSectionDiscussion) return userText
+
+  const isCrossProject = Boolean(
+    quote.previewProjectId &&
+      state.chatProjectId &&
+      quote.previewProjectId !== state.chatProjectId,
+  )
+  const headerParts = []
+  if (isCrossProject && quote.previewProjectTitle) {
+    headerParts.push(`工程：${quote.previewProjectTitle}`)
+  }
+  if (quote.filename) {
+    headerParts.push(`文件：${quote.filename}`)
+  }
   if (quote.sectionTitle) {
     headerParts.push(`章节：${quote.sectionTitle}`)
   }
+  if (quote.moduleId) {
+    headerParts.push(`模块：${quote.moduleId}`)
+  }
   const isSharedQuote = quote.spaceScope === 'shared_customer' || quote.spaceScope === 'shared_studio'
-  const quoteTag = isSharedQuote ? '【引用共享空间】' : '【引用修订】'
-  const quotePrefix = `> ${quoteTag}${headerParts.join('｜')}\n> 原文片段：“${cleanSnippet}”`
+  const quoteTag = hasSectionDiscussion
+    ? '【讨论章节】'
+    : isSharedQuote
+      ? '【引用共享空间】'
+      : '【引用修订】'
+  const quotePrefix = cleanSnippet
+    ? `> ${quoteTag}${headerParts.join('｜')}\n> 原文片段：“${cleanSnippet}”`
+    : `> ${quoteTag}${headerParts.join('｜')}`
   if (isVoice) {
     return `${quotePrefix}\n\n${userText}`
+  }
+  if (hasSectionDiscussion) {
+    return userText ? `${quotePrefix}\n\n${userText}` : quotePrefix
   }
   return userText ? `${quotePrefix}\n\n用户修改意见：${userText}` : quotePrefix
 }
@@ -245,7 +271,7 @@ export function createComposerUi(ctx) {
     if (!bar) return
     bar.replaceChildren()
     const q = state.activeQuote
-    if (!q || !q.selectedText) {
+    if (!q || (!q.selectedText && !q.sectionTitle && !q.moduleId)) {
       bar.classList.add('hidden')
       return
     }
@@ -260,8 +286,18 @@ export function createComposerUi(ctx) {
 
     const badge = document.createElement('span')
     const isSharedQuote = q.spaceScope === 'shared_customer' || q.spaceScope === 'shared_studio'
+    const isCrossProject = Boolean(
+      q.previewProjectId && state.chatProjectId && q.previewProjectId !== state.chatProjectId,
+    )
+    const isSectionDiscuss = !q.selectedText && Boolean(q.sectionTitle || q.moduleId)
     badge.className = `composer-quote-badge${isSharedQuote ? ' is-shared' : ''}`
-    badge.textContent = isSharedQuote ? '引用共享空间' : '引用修订'
+    badge.textContent = isSharedQuote
+      ? '引用共享空间'
+      : isCrossProject
+        ? '跨工程讨论'
+        : isSectionDiscuss
+          ? '讨论章节'
+          : '引用修订'
 
     const source = document.createElement('span')
     source.className = 'composer-quote-source'
@@ -274,15 +310,29 @@ export function createComposerUi(ctx) {
         .toLowerCase()
     const sectionTitle = String(q.sectionTitle || '').trim()
     const showSection = sectionTitle && normalizeQuoteLabel(sectionTitle) !== normalizeQuoteLabel(cleanName)
-    source.textContent = showSection ? `${cleanName} · ${sectionTitle}` : q.filename
+    const sourceParts = []
+    if (isCrossProject && q.previewProjectTitle) {
+      sourceParts.push(q.previewProjectTitle)
+    }
+    if (showSection) {
+      sourceParts.push(cleanName ? `${cleanName} · ${sectionTitle}` : sectionTitle)
+    } else if (sectionTitle || q.filename) {
+      sourceParts.push(sectionTitle || q.filename)
+    }
+    if (q.moduleId) {
+      sourceParts.push(`#${q.moduleId}`)
+    }
+    source.textContent = sourceParts.join(' · ')
     source.title = source.textContent
     metaLine.append(badge, source)
 
-    const excerpt = document.createElement('div')
-    excerpt.className = 'composer-quote-excerpt'
-    excerpt.textContent = `“${q.selectedText}”`
-
-    body.append(metaLine, excerpt)
+    body.append(metaLine)
+    if (q.selectedText) {
+      const excerpt = document.createElement('div')
+      excerpt.className = 'composer-quote-excerpt'
+      excerpt.textContent = `“${q.selectedText}”`
+      body.appendChild(excerpt)
+    }
 
     const dismissBtn = document.createElement('button')
     dismissBtn.type = 'button'
@@ -296,7 +346,7 @@ export function createComposerUi(ctx) {
   }
 
   function setComposerQuote(quote) {
-    if (!quote || !quote.selectedText) {
+    if (!quote || (!quote.selectedText && !quote.sectionTitle && !quote.moduleId)) {
       clearComposerQuote()
       return
     }
@@ -308,8 +358,12 @@ export function createComposerUi(ctx) {
       fileId: quote.fileId || '',
       filename: quote.filename || '交付文档',
       sectionTitle: quote.sectionTitle || '',
-      selectedText: String(quote.selectedText).replace(/\s+/g, ' ').trim(),
+      selectedText: String(quote.selectedText || '').replace(/\s+/g, ' ').trim(),
       spaceScope,
+      ...(quote.previewProjectId ? { previewProjectId: String(quote.previewProjectId) } : {}),
+      ...(quote.previewProjectTitle ? { previewProjectTitle: String(quote.previewProjectTitle) } : {}),
+      ...(quote.moduleId ? { moduleId: String(quote.moduleId) } : {}),
+      ...(quote.modulePath ? { modulePath: String(quote.modulePath) } : {}),
     }
     renderComposerQuoteBar()
     if (state.composerMode === 'text') {

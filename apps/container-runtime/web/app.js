@@ -8,10 +8,13 @@ import { createFinanceStorefrontAdapter } from './modules/finance-storefront.js'
 import {
   computeFrontdeskWaiting,
   getActiveStagedAnnotations,
+  getChatProjectId,
+  getPreviewProjectId,
   isProjectQuotaBlocked,
   isSubstantiveAgentReply,
   state,
 } from './modules/state.js'
+import { isActiveProjectLimitError } from './kit/preview-switcher-kit.js'
 import { createStorefrontController, selectReturningUserState } from './modules/storefront.js'
 import { renderStudioStrip } from './modules/studio-status.js'
 import { renderLiveOpsFeed, renderLiveTeamBar } from './modules/team-ops.js'
@@ -285,7 +288,11 @@ async function handleStorefrontFinanceUpload(pickedFiles) {
     }
     void Promise.all([ctx.refreshProjectsOnly(), ctx.refreshCreditsAndSync()]).catch(() => {})
   } catch (err) {
-    ctx.showToast(err?.message || '上传财务表格失败，请重试', 'warn')
+    if (isActiveProjectLimitError(err)) {
+      ctx.handleActiveProjectLimitError?.(err)
+    } else {
+      ctx.showToast(err?.message || '上传财务表格失败，请重试', 'warn')
+    }
     if (createdProjectId && !hasUploaded) {
       await discardEmptyStorefrontProject(createdProjectId)
     }
@@ -400,11 +407,22 @@ async function init() {
     resizerEl: el('workspace-resizer'),
     paneEl: el('workspace-canvas-pane'),
     canvasRegistry: ctx.canvasRegistry,
+    fetchMasterDoc: (pid, opts) => api.getProjectMasterDoc(pid, opts),
+    compileMasterDoc: (pid, opts) => api.compileProjectMasterDoc(pid, opts),
+    autoCheckMasterDoc: true,
     onQuoteToChat: ctx.setComposerQuote,
+    onMasterDocLoaded: (pid, doc) => {
+      if (getPreviewProjectId() === pid) {
+        state.previewMasterDoc = doc && doc.available === true ? doc : null
+      }
+    },
     onOpenStateChange: (open, file) => {
       state.canvasOpen = open
       state.activeCanvasFileId = file?.id || null
       ctx.updateOpenCanvasButton()
+      if (open) {
+        ctx.renderCanvasProjectTabs?.()
+      }
       if (ctx.isStudioDrawerOpen()) {
         ctx.renderCurrentStudioDrawer()
       }
@@ -434,27 +452,41 @@ async function init() {
       }
     },
     onAnnotationCreated: (res) => {
+      const annProjectId = res?.previewContext?.previewProjectId || res?.annotation?.projectId || getPreviewProjectId()
+      const isChatProject = !annProjectId || annProjectId === getChatProjectId()
       if (res?.annotation) {
-        upsertProjectAnnotation(res.annotation)
+        if (!Array.isArray(state.previewAnnotations)) state.previewAnnotations = []
+        const pIdx = state.previewAnnotations.findIndex((a) => a.id === res.annotation.id)
+        if (pIdx >= 0) state.previewAnnotations[pIdx] = res.annotation
+        else state.previewAnnotations.push(res.annotation)
+        if (isChatProject) {
+          upsertProjectAnnotation(res.annotation)
+        }
       }
-      if (res?.event && !state.events.some((e) => e.seq === res.event.seq)) {
-        state.events.push(res.event)
-        state.events.sort((a, b) => a.seq - b.seq)
-        state.lastSeq = Math.max(state.lastSeq, res.event.seq)
+      if (isChatProject) {
+        if (res?.event && !state.events.some((e) => e.seq === res.event.seq)) {
+          state.events.push(res.event)
+          state.events.sort((a, b) => a.seq - b.seq)
+          state.lastSeq = Math.max(state.lastSeq, res.event.seq)
+        }
+        const stillWaiting = computeFrontdeskWaiting(state.events, false, state.activeProject)
+        state.awaitingFrontdesk = stillWaiting
+        if (!stillWaiting) {
+          state.coordinatorReceiptState = null
+        }
+        ctx.refreshFrontdeskIndicator()
+        renderComposerStagedBar()
+        ctx.renderTimeline()
       }
-      const stillWaiting = computeFrontdeskWaiting(state.events, false, state.activeProject)
-      state.awaitingFrontdesk = stillWaiting
-      if (!stillWaiting) {
-        state.coordinatorReceiptState = null
-      }
-      ctx.refreshFrontdeskIndicator()
-      renderComposerStagedBar()
-      ctx.renderTimeline()
     },
     onDraftSaved: (res) => {
       if (res?.file) {
-        state.activeFiles = state.activeFiles.filter((f) => f.id !== res.file.id)
-        state.activeFiles.push(res.file)
+        state.previewFiles = (state.previewFiles || []).filter((f) => f.id !== res.file.id)
+        state.previewFiles.push(res.file)
+        if (!getPreviewProjectId() || getPreviewProjectId() === getChatProjectId()) {
+          state.activeFiles = state.activeFiles.filter((f) => f.id !== res.file.id)
+          state.activeFiles.push(res.file)
+        }
         ctx.updateSpaceTriggerBadges()
         ctx.renderCurrentStudioDrawer()
       }
@@ -559,6 +591,8 @@ async function init() {
   window.__startFromTemplate = (templateId) => ctx.startProjectFromTemplate(templateId)
   window.__startBlankProject = (title) => ctx.startBlankProject(title)
   window.__openDropIntake = () => ctx.openDropIntakeView()
+  window.__switchPreviewProject = (projectId) => ctx.switchPreviewProject(projectId)
+  window.__archiveProject = (projectId) => ctx.handleArchiveProject(projectId)
   window.__canvasRegistry = ctx.canvasRegistry
   window.__commerceKit = ctx.commerceKit
   window.__registerCanvasPlugin = (descriptor) => ctx.canvasRegistry.registerCanvasPlugin(descriptor)
