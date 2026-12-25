@@ -5335,3 +5335,224 @@ rl.on('line', (line) => {
     expect(finalStatus.lastStatus).toBe('ok')
   })
 })
+
+describe('Doc Studio Pilot Ignition: manual_release zero auto-replies & zero-organize intake prompt', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!()
+    }
+  })
+
+  it('fires strictly 0 AI turns on manual_release projects across creation, uploads, and follow-up messages, then resumes once switched to auto', async () => {
+    const secretToken = 'ar_brg_manual_release_watch'
+    const server = new InMemoryContainerServer({
+      bridgeToken: secretToken,
+      container: BID_DELIVERY_RECIPE_V1,
+      deliveryReleaseMode: 'manual_release',
+    })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-manual-release-watch-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_pilot_customer', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '某市智慧水务投标资料',
+        workflowMode: 'direct',
+        intakeData: { entry: 'concierge_drop' },
+      }),
+    })
+    expect(createRes.status).toBe(201)
+    const { project } = (await createRes.json()) as { project: Project }
+    expect(project.deliveryReleaseMode).toBe('manual_release')
+
+    const capturedTurns: RunnerTurnRequest[] = []
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'agent-manual-guard',
+        workDir,
+        mode: 'dual',
+        runner: 'agy',
+        useSse: false,
+        smartStartupSeed: false,
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        capturedTurns.push(req)
+        return { exitCode: 0, conversationId: `conv_${req.lane}_manual`, durationMs: 10 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    // Poll 1: Brand-new manual_release project -> skipped, 0 AI turns
+    const sweep1 = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep1.skippedManualRelease).toContain(project.id)
+    expect(sweep1.triggered).toEqual([])
+    expect(capturedTurns).toHaveLength(0)
+
+    // Customer uploads files + sends multiple follow-up messages
+    const uploadRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/files`, {
+      method: 'POST',
+      headers: {
+        'X-Subject': 'sub_pilot_customer',
+        'Content-Type': 'application/octet-stream',
+        'X-Sandbox-Path': encodeURIComponent('招标文件原文.txt'),
+        'X-Sandbox-Filename': encodeURIComponent('招标文件原文.txt'),
+        'X-Sandbox-Mime-Type': 'text/plain; charset=utf-8',
+      },
+      body: '智慧水务招标评分标准',
+    })
+    expect(uploadRes.status).toBe(201)
+
+    const msg1Res = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_pilot_customer', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: '已上传全部原始招标资料，帮我出一版技术响应方案。' }),
+    })
+    expect(msg1Res.status).toBe(201)
+
+    const msg2Res = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_pilot_customer', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: '补充说明：商务响应请重点突出近3年同类水务案例。' }),
+    })
+    expect(msg2Res.status).toBe(201)
+
+    // Poll 2 & 3: STILL strictly 0 AI turns while in manual_release!
+    const sweep2 = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep2.skippedManualRelease).toContain(project.id)
+    expect(sweep2.triggered).toEqual([])
+    expect(capturedTurns).toHaveLength(0)
+
+    const sweep3 = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep3.skippedManualRelease).toContain(project.id)
+    expect(capturedTurns).toHaveLength(0)
+
+    // Operator switches project to auto -> Watch resumes cleanly on next poll
+    server.setProjectReleaseMode(project.id, 'auto')
+    const sweep4 = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep4.skippedManualRelease).not.toContain(project.id)
+    expect(sweep4.triggered).toContain(project.id)
+    expect(capturedTurns.length).toBeGreaterThanOrEqual(1)
+    expect(capturedTurns[0]!.lane).toBe('frontdesk')
+    expect(capturedTurns[0]!.promptText).toContain('零整理投料')
+    expect(capturedTurns[0]!.promptText).toContain('container_propose_vault')
+  })
+
+  it('injects zero-organize intake triage & vault capture principles into frontdesk, worker, and watch prompts', () => {
+    const project: Project = {
+      id: 'prj_zero_org_1',
+      containerId: 'bid-delivery-v1',
+      subject: 'sub_zero_org',
+      title: '零整理投料测试',
+      status: 'open',
+      workflowMode: 'direct',
+      deliveryReleaseMode: 'auto',
+      paymentStatus: 'unpaid',
+      uploadUnlocked: true,
+      studioStatus: null,
+      usageSummary: null,
+      currentStageId: 'intake',
+      intakeData: { entry: 'concierge_drop' },
+      mountedVaultProfileId: null,
+      claimedBy: null,
+      leaseExpiresAt: null,
+      activeHoldId: null,
+      lastEventSeq: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+    const syncResult = {
+      projectId: project.id,
+      sandboxDir: '/tmp/sandbox',
+      lastEventSeq: 1,
+      projectMetadataPath: '/tmp/sandbox/.ar-project.json',
+      vaultProfilePath: null,
+      vaultItemsPath: null,
+      downloaded: [
+        {
+          fileId: 'fil_zero_1',
+          area: 'inputs' as const,
+          remotePath: '招标文件.pdf',
+          localPath: '/tmp/sandbox/inputs/招标文件.pdf',
+          sha256: 'a'.repeat(64),
+          bytes: 2048,
+        },
+        {
+          fileId: 'fil_zero_2',
+          area: 'inputs' as const,
+          remotePath: '公司资质汇总.docx',
+          localPath: '/tmp/sandbox/inputs/公司资质汇总.docx',
+          sha256: 'b'.repeat(64),
+          bytes: 4096,
+        },
+      ],
+      skipped: [],
+      vaultItemsCount: 0,
+    }
+
+    const frontdeskPrompt = buildFrontdeskPrompt({
+      container: BID_DELIVERY_RECIPE_V1,
+      project,
+      sandboxDir: '/tmp/sandbox',
+      syncResult,
+      reason: 'customer_events',
+      newCustomerEvents: [],
+      conversationId: null,
+      priorHandledSeq: 0,
+      studioStatus: {
+        state: 'idle',
+        currentTaskType: null,
+        currentTaskSummary: null,
+        startedAt: null,
+        lastCompletedSummary: null,
+        lastCompletedAt: null,
+        lastStatus: null,
+        lastError: null,
+        workerTurnCount: 0,
+        queuedDispatch: false,
+        updatedAt: new Date().toISOString(),
+      },
+      workerRunningNow: false,
+      customInstructions: null,
+    })
+    const workerPrompt = buildWorkerPrompt({
+      container: BID_DELIVERY_RECIPE_V1,
+      project,
+      sandboxDir: '/tmp/sandbox',
+      syncResult,
+      dispatch: {
+        taskType: 'draft',
+        summary: '整理投料并起草方案',
+        requestedAt: new Date().toISOString(),
+      },
+      studioNotes: '',
+      conversationId: null,
+      customInstructions: null,
+    })
+    const watchPrompt = buildWatchPrompt({
+      container: BID_DELIVERY_RECIPE_V1,
+      project,
+      sandboxDir: '/tmp/sandbox',
+      syncResult,
+      reason: 'customer_events',
+      newCustomerEvents: [],
+      conversationId: null,
+      priorHandledSeq: 0,
+      customInstructions: null,
+    })
+
+    for (const p of [frontdeskPrompt, workerPrompt, watchPrompt]) {
+      expect(p).toContain('零整理投料 · 顺手整理')
+      expect(p).toContain('container_propose_vault')
+      expect(p).toContain('missing, outdated, or conflicting')
+    }
+  })
+})

@@ -418,7 +418,25 @@
           </div>
         </div>
         <div id="workroom-head-copy" class="workroom-head-copy hidden">
-          <h2 id="workroom-title" class="workroom-project-title"></h2>
+          <div class="workroom-title-row">
+            <h2 id="workroom-title" class="workroom-project-title"></h2>
+            <input
+              id="workroom-title-input"
+              class="workroom-title-input hidden"
+              type="text"
+              maxlength="200"
+              aria-label="编辑项目名称"
+            />
+            <button
+              id="btn-rename-project"
+              type="button"
+              class="workroom-rename-btn"
+              aria-label="重命名项目"
+              title="重命名项目"
+            >
+              <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M13.8 4.2l2 2-8.4 8.4-2.8.8.8-2.8 8.4-8.4z" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" /></svg>
+            </button>
+          </div>
           <span id="workroom-phase-text" class="workroom-phase-text"></span>
         </div>
       </div>
@@ -446,6 +464,12 @@
       </div>
     </header>
 
+    <!-- Operator Control Bar (strictly visible ONLY when state.me.isExplicitOperator === true) -->
+    <div id="operator-control-bar" class="operator-control-bar hidden" role="region" aria-label="运营交付控制栏"></div>
+
+    <!-- Concierge Manual-Release Status Banner (visible on manual_release projects) -->
+    <div id="concierge-manual-banner" class="concierge-manual-banner hidden" role="status" aria-live="polite"></div>
+
     <!-- Non-blocking Background Studio Status Strip -->
     <div id="studio-status-strip" class="studio-status-strip hidden" aria-live="polite"></div>
 
@@ -462,6 +486,81 @@
     <div id="workspace-split" class="workspace-split">
       <div class="workspace-chat-pane">
         <main class="studio-main">
+      <!-- 0. Zero-Friction Drop Intake (`/?intake=drop` & default landing in manual_release mode) -->
+      <section id="view-drop-intake" class="drop-intake-scroll hidden" aria-labelledby="drop-intake-heading">
+        <div class="drop-intake-shell">
+          <header class="drop-intake-header">
+            <div class="drop-intake-kicker">
+              <span class="wtg-kicker-dot" aria-hidden="true"></span>
+              <span>专属交付团队 · 人工把关打磨</span>
+            </div>
+            <h2 id="drop-intake-heading" class="drop-intake-heading">把项目资料直接拖进来</h2>
+            <p class="drop-intake-subtitle">
+              一次性上传招标文件、需求文档或参考材料，专属交付团队受理后将为您定制打磨成稿，审核定稿后直接推送给您查收。
+            </p>
+            <div id="drop-intake-invite-pill" class="drop-intake-invite-pill hidden">
+              ✓ 邀请码已自动带入，提交资料时将自动生效
+            </div>
+          </header>
+
+          <form id="drop-intake-form" class="drop-intake-card">
+            <div id="drop-intake-zone" class="drop-intake-zone" role="button" tabindex="0" aria-label="拖拽或点击选择项目资料文件">
+              <input id="drop-intake-file-input" type="file" multiple hidden />
+              <div class="drop-intake-zone-icon" aria-hidden="true">
+                <svg class="ui-icon" viewBox="0 0 24 24"><path d="M12 16V7M8.5 10.5L12 7l3.5 3.5M5 15.5v2A2.5 2.5 0 0 0 7.5 20h9a2.5 2.5 0 0 0 2.5-2.5v-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg>
+              </div>
+              <div class="drop-intake-zone-title">拖拽全部资料到这里，或点击选择文件</div>
+              <div class="drop-intake-zone-sub">支持 PDF、Word、Excel、PPT、图片、ZIP、TXT 等任意常见格式，支持多文件批量上传</div>
+              <button id="btn-drop-intake-pick" type="button" class="btn btn-secondary btn-touch drop-intake-pick-btn">
+                选择本地文件
+              </button>
+            </div>
+
+            <div id="drop-intake-file-list" class="drop-intake-file-list hidden" aria-label="已选资料列表"></div>
+
+            <label class="field">
+              <span>补充要求（可选）</span>
+              <textarea
+                id="drop-intake-notes"
+                rows="3"
+                placeholder="随便补充几句要求，不填也能直接交（例如截止时间、重点评分项或特别注意事项）"
+              ></textarea>
+            </label>
+
+            <label class="field">
+              <span>项目名称（可选）</span>
+              <input
+                id="drop-intake-title"
+                type="text"
+                maxlength="200"
+                placeholder="留空将自动按首个文件名生成"
+              />
+            </label>
+
+            <p id="drop-intake-error" class="error-text hidden" role="alert"></p>
+
+            <div class="drop-intake-submit-row">
+              <button id="btn-drop-intake-submit" type="submit" class="btn btn-primary btn-touch full-width" disabled>
+                提交资料，交给专属团队
+              </button>
+              <span id="drop-intake-status" class="muted small"></span>
+            </div>
+          </form>
+
+          <div class="drop-intake-footer-links">
+            <button id="btn-drop-my-projects" type="button" class="wtg-secondary-btn hidden">
+              我的项目
+            </button>
+            <button id="btn-drop-operator-inbox" type="button" class="wtg-secondary-btn hidden">
+              打开客户收件箱
+            </button>
+            <button id="btn-drop-full-workroom" type="button" class="wtg-secondary-btn">
+              切换到完整工作台 ›
+            </button>
+          </div>
+        </div>
+      </section>
+
       <!-- 1. Template-First Live Start Gallery -->
       <section id="view-welcome" class="welcome-scroll">
         <div class="welcome-container welcome-template-gallery">
@@ -805,6 +904,45 @@
           <button id="btn-operator-auth-close" type="button" class="btn btn-ghost btn-touch">关闭</button>
         </div>
         <div id="operator-auth-body" class="studio-modal-body stack"></div>
+      </div>
+    </div>
+
+    <!-- Operator 1-Click Publish Release Modal (strictly for isExplicitOperator) -->
+    <div id="operator-release-modal" class="studio-modal hidden" role="dialog" aria-modal="true" aria-labelledby="operator-release-title">
+      <div class="studio-modal-card">
+        <div class="studio-modal-head">
+          <h3 id="operator-release-title">正式发布交付给客户</h3>
+          <button id="btn-operator-release-close" type="button" class="btn btn-ghost btn-touch">关闭</button>
+        </div>
+        <form id="operator-release-form" class="studio-modal-body stack">
+          <p class="small muted">
+            选择要正式推送给客户的内部草稿文件。确认后将复制为不可变正式交付件，并推送到客户工作台与右侧画布。
+          </p>
+          <div class="field">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span>选择待发布的内部草稿 *</span>
+              <button id="btn-release-upload-working" type="button" class="link-btn">+ 上传内部草稿</button>
+              <input id="operator-working-file-input" type="file" multiple hidden />
+            </div>
+            <div id="operator-release-file-list" class="operator-release-file-list"></div>
+          </div>
+          <label class="field">
+            <span>交付说明（可选，将展示给客户）</span>
+            <textarea
+              id="operator-release-message"
+              rows="3"
+              maxlength="4000"
+              placeholder="例如：专属交付团队已完成全文定制撰写与合规复核，请点击右侧画布查收并确认。"
+            ></textarea>
+          </label>
+          <p id="operator-release-error" class="error-text hidden" role="alert"></p>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button id="btn-operator-release-cancel" type="button" class="btn btn-ghost btn-touch">取消</button>
+            <button id="btn-operator-release-confirm" type="submit" class="btn btn-primary btn-touch">
+              正式交付给客户
+            </button>
+          </div>
+        </form>
       </div>
     </div>
 

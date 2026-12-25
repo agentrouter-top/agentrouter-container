@@ -1146,7 +1146,7 @@ body.recipe-sheet:has(#drawer-account:not(.hidden)) .studio-toast {
   }
 
   .sheet-workbench.has-staged-bar #sheet-table-wrap {
-    padding-bottom: 84px;
+    padding-bottom: 12px;
   }
 
   .sheet-ledger-table tbody td.col-status .sheet-anomaly-list {
@@ -1211,59 +1211,110 @@ body.recipe-sheet:has(#drawer-account:not(.hidden)) .studio-toast {
   }
 
   .sheet-toolbar {
-    padding: 9px 12px;
-    gap: 8px;
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .sheet-toolbar-main {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .sheet-toolbar-title {
+    font-size: 13.5px;
+    line-height: 1.25;
+  }
+
+  .sheet-toolbar-sub {
+    display: none;
   }
 
   .sheet-toolbar-actions {
     width: 100%;
-    gap: 6px;
+    gap: 5px;
+    flex-wrap: nowrap;
+    align-items: center;
   }
 
   .sheet-search-box {
-    flex: 1 1 100%;
+    flex: 1 1 auto;
+    min-width: 0;
   }
 
   .sheet-search-input {
     width: 100%;
+    height: 30px;
+    font-size: 12px;
+  }
+
+  .sheet-toolbar-actions .sheet-btn {
+    height: 30px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    flex-shrink: 0;
   }
 
   .sheet-kpi-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     gap: 6px;
-    padding: 8px 12px;
+    padding: 6px 10px;
+  }
+
+  .sheet-kpi-strip::-webkit-scrollbar {
+    display: none;
   }
 
   .sheet-kpi-card {
-    padding: 7px 10px;
-    gap: 2px;
+    flex: 0 0 auto;
+    min-width: 118px;
+    padding: 5px 9px;
+    gap: 1px;
   }
 
   .sheet-kpi-card:last-child {
-    grid-column: 1 / -1;
-    flex-direction: row;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
+    grid-column: auto;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: flex-start;
+    gap: 1px;
+  }
+
+  .sheet-kpi-label {
+    font-size: 10.5px;
   }
 
   .sheet-kpi-value {
-    font-size: 15.5px;
+    font-size: 14px;
+  }
+
+  .sheet-kpi-sub {
+    font-size: 10px;
   }
 
   .sheet-controls-row {
-    padding: 8px 12px;
-    gap: 8px;
+    padding: 5px 10px;
+    gap: 6px;
   }
 
   .sheet-tabs-bar {
-    flex-wrap: wrap;
-    overflow: visible;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     gap: 5px;
   }
 
+  .sheet-tabs-bar::-webkit-scrollbar {
+    display: none;
+  }
+
   .sheet-tab-btn {
-    height: 28px;
+    flex-shrink: 0;
+    height: 26px;
     padding: 0 8px;
     font-size: 11.5px;
   }

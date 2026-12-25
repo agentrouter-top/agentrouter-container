@@ -16,6 +16,18 @@ import { HttpError } from '../../errors.ts'
 import { mapSandboxFile, mapVaultItem, mapVaultProfile } from '../shared/mappers.ts'
 import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
 
+function shouldHideWorkingArea(
+  project: Project,
+  expectedSubject?: string | ProjectAccessContext,
+): boolean {
+  if (project.deliveryReleaseMode !== 'manual_release') return false
+  if (expectedSubject === undefined) return false
+  if (typeof expectedSubject === 'object' && expectedSubject.isExplicitOperator) {
+    return false
+  }
+  return true
+}
+
 export class SandboxFilesDomain {
   private readonly ctx: StoreDomainContext
 
@@ -156,9 +168,16 @@ export class SandboxFilesDomain {
     projectId: string,
     expectedSubject?: string | ProjectAccessContext,
   ): Promise<SandboxFile[]> {
-    await this.ctx.getProjectOrThrow(projectId, expectedSubject)
+    const project = await this.ctx.getProjectOrThrow(projectId, expectedSubject)
+    const hideWorking = shouldHideWorkingArea(project, expectedSubject)
     const { rows } = await this.ctx.pool.query(
-      `SELECT * FROM sandbox_files WHERE project_id = $1 AND purged_at IS NULL ORDER BY created_at ASC`,
+      hideWorking
+        ? `SELECT * FROM sandbox_files
+           WHERE project_id = $1 AND purged_at IS NULL AND area <> 'working'
+           ORDER BY created_at ASC`
+        : `SELECT * FROM sandbox_files
+           WHERE project_id = $1 AND purged_at IS NULL
+           ORDER BY created_at ASC`,
       [projectId],
     )
     return rows.map(mapSandboxFile)
@@ -169,17 +188,89 @@ export class SandboxFilesDomain {
     fileId: string,
     expectedSubject?: string | ProjectAccessContext,
   ): Promise<{ meta: SandboxFile; bytes: Uint8Array }> {
-    await this.ctx.getProjectOrThrow(projectId, expectedSubject)
+    const project = await this.ctx.getProjectOrThrow(projectId, expectedSubject)
+    const hideWorking = shouldHideWorkingArea(project, expectedSubject)
     const { rows } = await this.ctx.pool.query(
       `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL`,
       [fileId, projectId],
     )
-    if (!rows[0]) {
+    if (!rows[0] || (hideWorking && String(rows[0].area) === 'working')) {
       throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fileId}`)
     }
     const meta = mapSandboxFile(rows[0])
     const bytes = await this.ctx.storage.readStoredFile(rows[0].storage_rel_path as string, meta.sha256)
     return { meta, bytes }
+  }
+
+  async deleteProjectFile(
+    projectId: string,
+    fileId: string,
+    expectedAccess: string | ProjectAccessContext,
+  ): Promise<{ deleted: true; id: string; area: SandboxArea; filename: string }> {
+    const txRes = await withTransaction(this.ctx.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const project = this.ctx.mapProjectRow(projRes.rows[0])
+      this.ctx.requireProjectAccess(project, expectedAccess)
+      if (projRes.rows[0].purged_at) {
+        throw new HttpError(409, 'project_purged', `Project ${project.id} has been purged`)
+      }
+      if (project.status === 'cancelled' || project.status === 'completed') {
+        throw new HttpError(
+          409,
+          'project_closed',
+          `Project ${project.id} is ${project.status} and files can no longer be removed`,
+        )
+      }
+
+      const fileRes = await client.query(
+        `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL FOR UPDATE`,
+        [fileId, project.id],
+      )
+      const row = fileRes.rows[0]
+      const hideWorking = shouldHideWorkingArea(project, expectedAccess)
+      if (!row || (hideWorking && String(row.area) === 'working')) {
+        throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fileId}`)
+      }
+
+      const area = String(row.area) as SandboxArea
+      if (area !== 'inputs' && area !== 'working') {
+        throw new HttpError(
+          403,
+          'immutable_area',
+          `Files in "${area}" are official deliverables and cannot be individually removed`,
+        )
+      }
+
+      await client.query(
+        `UPDATE sandbox_files
+         SET purged_at = NOW(), storage_rel_path = '', updated_at = NOW()
+         WHERE id = $1 AND project_id = $2`,
+        [fileId, project.id],
+      )
+      await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+
+      return {
+        id: String(row.id),
+        area,
+        filename: String(row.filename),
+        storageRelPath: String(row.storage_rel_path || ''),
+      }
+    })
+
+    if (txRes.storageRelPath) {
+      await this.ctx.storage.deleteStoredFile(txRes.storageRelPath).catch(() => {})
+    }
+    return {
+      deleted: true,
+      id: txRes.id,
+      area: txRes.area,
+      filename: txRes.filename,
+    }
   }
 
   async saveWorkingDraftFile(
@@ -249,6 +340,16 @@ export class SandboxFilesDomain {
         const sourceRow = fileRes.rows[0]
         if (!sourceRow) {
           throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fileId}`)
+        }
+        if (shouldHideWorkingArea(project, expectedAccess)) {
+          if (String(sourceRow.area) === 'working') {
+            throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fileId}`)
+          }
+          throw new HttpError(
+            403,
+            'working_area_hidden',
+            '人工把关模式下内部工作草稿仅对交付团队可见，请直接在对话区留言或补充材料。',
+          )
         }
 
         const currentSha256 = String(sourceRow.sha256)

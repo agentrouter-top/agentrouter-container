@@ -132,6 +132,7 @@ describe('M3 Traffic Byte Metering, Subagent Tree Billing & cliStreamProfile Con
         ADMIN_TOKEN: 'adm_tree_1',
         AUTH_MODE: 'dev_header',
         CONTAINER_RECIPE: 'supply-ops-v1',
+        OPERATOR_SUBJECTS: 'op_tree_1',
         SSE_POLL_INTERVAL_MS: '60000',
         TELEMETRY_FLUSH_INTERVAL_MS: '0',
         BUSINESS_SYNC_INTERVAL_MS: '0',

@@ -210,6 +210,7 @@ export interface WatchPollSummary {
   skippedTerminal: string[]
   skippedOtherAgent: string[]
   skippedQuotaBlocked: string[]
+  skippedManualRelease: string[]
   skippedInFlight: string[]
   idle: string[]
 }

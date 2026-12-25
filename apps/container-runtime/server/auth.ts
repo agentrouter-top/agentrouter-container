@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'no
 import type { IncomingMessage } from 'node:http'
 import { promisify } from 'node:util'
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose'
+import type { WorkspaceAccess } from '@agentrouter-top/container-protocol'
 import type { AuthMode, OidcConfig } from './config.ts'
 import { HttpError } from './errors.ts'
 
@@ -38,12 +39,19 @@ export function isAuthorizedOperator(
   identity: CustomerIdentity | null,
   isGuest: boolean,
   operatorSubjects: readonly string[] = [],
+  options?: {
+    workspaceAccess?: WorkspaceAccess
+    authMode?: AuthMode
+  },
 ): boolean {
   if (!identity || isGuest || identity.subject.startsWith('gst_')) {
     return false
   }
   if (operatorSubjects.length > 0) {
     return operatorSubjects.includes(identity.subject)
+  }
+  if (options?.workspaceAccess === 'operator_shared') {
+    return options.authMode === 'oidc' || identity.source === 'oidc_bearer'
   }
   return true
 }

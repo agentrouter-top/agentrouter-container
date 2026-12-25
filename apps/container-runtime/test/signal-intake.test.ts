@@ -300,6 +300,7 @@ describe('Signal Webhook Intake, Coalescing, Operator Access & Outbound Callback
         BRIDGE_TOKEN: 'ar_brg_sig_1',
         AUTH_MODE: 'dev_header',
         CONTAINER_RECIPE: 'supply-ops-v1',
+        OPERATOR_SUBJECTS: 'op_alice',
         SIGNAL_WEBHOOK_SECRET: webhookSecret,
       })
       cleanups.push(() => runtime.close())
@@ -546,14 +547,24 @@ describe('Signal Webhook Intake, Coalescing, Operator Access & Outbound Callback
       })
       expect(guestGet.status).toBe(403)
 
-      // Register bob (not in OPERATOR_SUBJECTS) -> 403
-      const bobReg = await fetch(`${runtime.baseUrl}/api/container/v1/auth/register`, {
+      // Public self-signup is disabled on supply-ops-v1 (frontdoor.config.allowSelfSignup === false)
+      const selfSignupRes = await fetch(`${runtime.baseUrl}/api/container/v1/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'bob', password: 'password123', name: 'Bob' }),
+        body: JSON.stringify({ username: 'random_stranger', password: 'password123', name: 'Stranger' }),
       })
-      expect(bobReg.status).toBe(201)
-      const bobCookie = extractSetCookies(bobReg)
+      expect(selfSignupRes.status).toBe(403)
+      expect(await selfSignupRes.json()).toMatchObject({ error: { code: 'self_signup_disabled' } })
+
+      // Admin-provisioned account bob (not in OPERATOR_SUBJECTS) -> login 200, isOperator=false, projects 403
+      await runtime.store.registerLocalAccount({ username: 'bob', password: 'password123', name: 'Bob' })
+      const bobLogin = await fetch(`${runtime.baseUrl}/api/container/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'bob', password: 'password123' }),
+      })
+      expect(bobLogin.status).toBe(200)
+      const bobCookie = extractSetCookies(bobLogin)
       const bobMe = await (
         await fetch(`${runtime.baseUrl}/api/container/v1/me`, { headers: { Cookie: bobCookie } })
       ).json()
@@ -563,14 +574,15 @@ describe('Signal Webhook Intake, Coalescing, Operator Access & Outbound Callback
           .status,
       ).toBe(403)
 
-      // Register alice (in OPERATOR_SUBJECTS) -> 200
-      const aliceReg = await fetch(`${runtime.baseUrl}/api/container/v1/auth/register`, {
+      // Admin-provisioned account alice (in OPERATOR_SUBJECTS) -> login 200, isOperator=true, projects 200
+      await runtime.store.registerLocalAccount({ username: 'alice', password: 'password123', name: 'Alice' })
+      const aliceLogin = await fetch(`${runtime.baseUrl}/api/container/v1/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'alice', password: 'password123', name: 'Alice' }),
+        body: JSON.stringify({ username: 'alice', password: 'password123' }),
       })
-      expect(aliceReg.status).toBe(201)
-      const aliceCookie = extractSetCookies(aliceReg)
+      expect(aliceLogin.status).toBe(200)
+      const aliceCookie = extractSetCookies(aliceLogin)
       const aliceMe = await (
         await fetch(`${runtime.baseUrl}/api/container/v1/me`, { headers: { Cookie: aliceCookie } })
       ).json()
@@ -578,6 +590,7 @@ describe('Signal Webhook Intake, Coalescing, Operator Access & Outbound Callback
         subject: 'loc_alice',
         isGuest: false,
         isOperator: true,
+        isExplicitOperator: true,
         workspaceAccess: 'operator_shared',
       })
       const aliceList = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
@@ -586,6 +599,38 @@ describe('Signal Webhook Intake, Coalescing, Operator Access & Outbound Callback
       expect(aliceList.status).toBe(200)
       const listJson = (await aliceList.json()) as { projects: Array<{ id: string }> }
       expect(listJson.projects.map((p) => p.id)).toContain(projectId)
+
+      // When OPERATOR_SUBJECTS is unset on operator_shared local_account runtime, even a provisioned user is denied (fail-closed)
+      const dbUnset = await createTestDatabase()
+      cleanups.push(() => dbUnset.close())
+      const unsetRuntime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: dbUnset.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'ar_brg_unset',
+        AUTH_MODE: 'local_account',
+        SESSION_SECRET: 'unset-session-secret',
+        CONTAINER_RECIPE: 'supply-ops-v1',
+        SIGNAL_WEBHOOK_SECRET: webhookSecret,
+      })
+      cleanups.push(() => unsetRuntime.close())
+      await unsetRuntime.store.registerLocalAccount({ username: 'nobody', password: 'password123' })
+      const nobodyLogin = await fetch(`${unsetRuntime.baseUrl}/api/container/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'nobody', password: 'password123' }),
+      })
+      expect(nobodyLogin.status).toBe(200)
+      const nobodyCookie = extractSetCookies(nobodyLogin)
+      const nobodyMe = await (
+        await fetch(`${unsetRuntime.baseUrl}/api/container/v1/me`, { headers: { Cookie: nobodyCookie } })
+      ).json()
+      expect(nobodyMe).toMatchObject({ isOperator: false, isExplicitOperator: false })
+      expect(
+        (await fetch(`${unsetRuntime.baseUrl}/api/container/v1/projects`, { headers: { Cookie: nobodyCookie } }))
+          .status,
+      ).toBe(403)
 
       // Verify subject_only recipe (bid-delivery-v1) remains untouched and allows guest
       const db2 = await createTestDatabase()
@@ -647,6 +692,7 @@ describe('Signal Webhook Intake, Coalescing, Operator Access & Outbound Callback
         BRIDGE_TOKEN: bridgeToken,
         AUTH_MODE: 'dev_header',
         CONTAINER_RECIPE: 'supply-ops-v1',
+        OPERATOR_SUBJECTS: 'loc_ops_lead',
         SIGNAL_WEBHOOK_SECRET: webhookSecret,
       })
       cleanups.push(() => runtime.close())
@@ -869,6 +915,7 @@ describe('Signal Webhook Intake, Coalescing, Operator Access & Outbound Callback
         BRIDGE_TOKEN: 'ar_brg_cb1',
         AUTH_MODE: 'dev_header',
         CONTAINER_RECIPE: 'supply-ops-v1',
+        OPERATOR_SUBJECTS: 'loc_op1',
         SIGNAL_WEBHOOK_SECRET: inboundSecret,
         APPROVAL_CALLBACK_MODE: 'webhook',
         APPROVAL_CALLBACK_URL: mockWebhook.url,
@@ -985,6 +1032,7 @@ describe('Signal Webhook Intake, Coalescing, Operator Access & Outbound Callback
         BRIDGE_TOKEN: 'ar_brg_cb2',
         AUTH_MODE: 'dev_header',
         CONTAINER_RECIPE: 'supply-ops-v1',
+        OPERATOR_SUBJECTS: 'loc_op2',
         SIGNAL_WEBHOOK_SECRET: inboundSecret,
         APPROVAL_CALLBACK_MODE: 'store_operator',
         APPROVAL_CALLBACK_URL: mockStoreOp.url,
@@ -1266,6 +1314,7 @@ describe('Signal Webhook Intake, Coalescing, Operator Access & Outbound Callback
         BRIDGE_TOKEN: 'ar_brg_shd',
         AUTH_MODE: 'dev_header',
         CONTAINER_RECIPE: 'supply-ops-v1',
+        OPERATOR_SUBJECTS: 'loc_op1',
         SIGNAL_WEBHOOK_SECRET: inboundSecret,
         DELEGATION_LEVEL_OVERRIDE: 'shadow',
       })
@@ -1423,6 +1472,7 @@ describe('Signal Webhook Intake, Coalescing, Operator Access & Outbound Callback
         BRIDGE_TOKEN: 'ar_brg_redact',
         AUTH_MODE: 'dev_header',
         CONTAINER_RECIPE: 'supply-ops-v1',
+        OPERATOR_SUBJECTS: 'loc_op1',
         SIGNAL_WEBHOOK_SECRET: inboundSecret,
         APPROVAL_CALLBACK_MODE: 'webhook',
         APPROVAL_CALLBACK_URL: privateCallbackUrl,

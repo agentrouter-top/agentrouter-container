@@ -49,6 +49,7 @@ import {
   type CreditHold,
   type CreditLedgerEntry,
   type DeliverableFileRef,
+  type DeliveryReleaseMode,
   type EventLane,
   type InteractiveCard,
   type PaymentStatus,
@@ -105,6 +106,7 @@ export interface MockContainerServerOptions {
   catalog?: CapabilityCatalog
   bridgeToken?: string
   agentProfile?: Partial<BridgeAgentProfileResponse> | null
+  deliveryReleaseMode?: DeliveryReleaseMode
 }
 
 interface StoredFile {
@@ -177,6 +179,7 @@ export class InMemoryContainerServer {
   readonly container: ContainerDefinition
   readonly catalog: CapabilityCatalog
   readonly bridgeToken: string
+  readonly defaultDeliveryReleaseMode: DeliveryReleaseMode
   private readonly agentProfileOverride: Partial<BridgeAgentProfileResponse> | null
 
   private server: Server | null = null
@@ -202,7 +205,18 @@ export class InMemoryContainerServer {
     this.container = options.container ?? DEFAULT_GENERIC_CONTAINER
     this.catalog = options.catalog ?? PLATFORM_CAPABILITY_CATALOG
     this.bridgeToken = options.bridgeToken ?? 'ar_brg_test_token'
+    this.defaultDeliveryReleaseMode = options.deliveryReleaseMode ?? 'auto'
     this.agentProfileOverride = options.agentProfile ?? null
+  }
+
+  setProjectReleaseMode(projectId: string, mode: DeliveryReleaseMode): Project {
+    const project = this.projects.get(projectId)
+    if (!project) {
+      throw new Error(`Project not found in InMemoryContainerServer: ${projectId}`)
+    }
+    project.deliveryReleaseMode = mode
+    project.updatedAt = nowIso()
+    return project
   }
 
   get baseUrl(): string {
@@ -2188,6 +2202,7 @@ export class InMemoryContainerServer {
         title: body.title,
         status: 'open',
         workflowMode,
+        deliveryReleaseMode: body.deliveryReleaseMode ?? this.defaultDeliveryReleaseMode,
         paymentStatus,
         uploadUnlocked,
         studioStatus: null,

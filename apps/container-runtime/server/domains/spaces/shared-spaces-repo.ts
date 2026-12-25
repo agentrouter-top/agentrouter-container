@@ -2,16 +2,18 @@ import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import {
   BridgePromoteSpaceFileRequestSchema,
+  ImportSharedFileInputSchema,
   PromoteProjectFileRequestSchema,
   SafeRelativePathSchema,
   SharedSpaceScopeSchema,
   type BridgeProjectSpacesResponse,
+  type SandboxFile,
   type SharedSpaceScope,
   type SharedSpacesSnapshot,
   type SpaceFile,
 } from '@agentrouter-top/container-protocol'
 import { HttpError } from '../../errors.ts'
-import { mapSpaceFile } from '../shared/mappers.ts'
+import { mapSandboxFile, mapSpaceFile } from '../shared/mappers.ts'
 import {
   DANGEROUS_SPACE_EXTENSIONS,
   DANGEROUS_SPACE_MIMES,
@@ -340,6 +342,101 @@ export class SharedSpacesDomain {
         maxFileBytes,
       },
     )
+  }
+
+  async importSharedFileToProject(
+    expectedAccess: string | ProjectAccessContext,
+    projectId: string,
+    rawBody: unknown,
+    options: { maxFileBytes?: number } = {},
+  ): Promise<{ file: SandboxFile; deduplicated: boolean }> {
+    const body = ImportSharedFileInputSchema.parse(rawBody)
+    const project = await this.ctx.getProjectOrThrow(projectId, expectedAccess)
+    const actingSubject =
+      typeof expectedAccess === 'string' ? expectedAccess : expectedAccess.subject
+
+    if (project.status === 'cancelled' || project.status === 'completed') {
+      throw new HttpError(
+        409,
+        'project_closed',
+        `Project ${project.id} is ${project.status} and can no longer accept file imports`,
+      )
+    }
+
+    const projPurgedRes = await this.ctx.pool.query(`SELECT purged_at FROM projects WHERE id = $1`, [
+      project.id,
+    ])
+    if (projPurgedRes.rows[0]?.purged_at) {
+      throw new HttpError(
+        409,
+        'project_purged',
+        `Project ${project.id} has been purged and can no longer accept file imports`,
+      )
+    }
+    if (project.workflowMode === 'consult' && !project.uploadUnlocked) {
+      throw new HttpError(
+        403,
+        'upload_locked',
+        '当前处于咨询阶段，请先确认方案后再引入材料。',
+      )
+    }
+
+    const { meta: spaceFile, bytes } = await this.getSpaceFileForCustomer(
+      actingSubject,
+      body.spaceFileId,
+    )
+    const maxBytes = options.maxFileBytes ?? this.ctx.container.bridgePolicy.maxFileBytes
+    if (bytes.byteLength > maxBytes) {
+      throw new HttpError(
+        413,
+        'payload_too_large',
+        `Shared file exceeds maximum allowed project file size (${maxBytes} bytes)`,
+      )
+    }
+
+    const existingRes = await this.ctx.pool.query(
+      `SELECT * FROM sandbox_files
+       WHERE project_id = $1 AND area = 'inputs' AND purged_at IS NULL
+         AND sha256 = $2 AND filename = $3
+       ORDER BY created_at DESC LIMIT 1`,
+      [project.id, spaceFile.sha256, spaceFile.filename],
+    )
+    if (existingRes.rows[0]) {
+      return { file: mapSandboxFile(existingRes.rows[0]), deduplicated: true }
+    }
+
+    const relativePath = SafeRelativePathSchema.parse(spaceFile.filename)
+    const fileId = `fil_${randomUUID().slice(0, 12)}`
+    const stored = await this.ctx.storage.writeProjectFile({
+      subject: project.subject,
+      projectId: project.id,
+      area: 'inputs',
+      fileId,
+      relativePath,
+      data: bytes,
+      expectedSha256: spaceFile.sha256,
+    })
+
+    const { rows } = await this.ctx.pool.query(
+      `INSERT INTO sandbox_files (
+         id, project_id, subject, area, path, filename, mime_type,
+         bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
+       ) VALUES ($1, $2, $3, 'inputs', $4, $5, $6, $7, $8, NULL, 'customer', $9, NOW(), NOW())
+       RETURNING *`,
+      [
+        fileId,
+        project.id,
+        project.subject,
+        relativePath,
+        spaceFile.filename,
+        spaceFile.mimeType,
+        stored.bytes,
+        stored.sha256,
+        stored.storageRelPath,
+      ],
+    )
+    await this.ctx.pool.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+    return { file: mapSandboxFile(rows[0]!), deduplicated: false }
   }
 
   async getProjectSpacesForBridge(projectId: string): Promise<BridgeProjectSpacesResponse> {

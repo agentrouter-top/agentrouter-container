@@ -240,6 +240,7 @@
             "apps/container-runtime/server/domains/handoff/**",
             "apps/container-runtime/server/domains/vault/**",
             "apps/container-runtime/server/routes/projects.ts",
+            "apps/container-runtime/server/routes/operator.ts",
             "apps/container-runtime/server/routes/bridge.ts",
             "apps/container-runtime/server/docx-export.ts",
             "apps/container-runtime/test/runtime.test.ts",
@@ -247,7 +248,8 @@
             "apps/container-runtime/test/docx-export.test.ts",
             "apps/container-runtime/test/m2-features.test.ts",
             "apps/container-runtime/test/flagship-convergence.test.ts",
-            "apps/container-runtime/test/handoff-affinity.test.ts"
+            "apps/container-runtime/test/handoff-affinity.test.ts",
+            "apps/container-runtime/test/ignition-pack.test.ts"
           ],
           "testCmd": "npx vitest run apps/container-runtime/test/runtime.test.ts apps/container-runtime/test/annotations.test.ts apps/container-runtime/test/docx-export.test.ts"
         },

@@ -14,12 +14,38 @@ import {
   state,
 } from './state.js'
 
+function matchesProjectStatusFilter(proj, filterKey, isOpsNonBilling) {
+  if (!filterKey || filterKey === 'all') return true
+  if (isOpsNonBilling) {
+    const sigStatus = proj.intakeData?.signalCase?.status
+    if (filterKey === 'pending') return proj.status === 'open' || proj.status === 'awaiting_customer'
+    if (filterKey === 'approved') return sigStatus === 'mitigated' || proj.status === 'in_progress'
+    if (filterKey === 'completed') return proj.status === 'completed' || proj.status === 'cancelled'
+    return true
+  }
+  if (filterKey === 'delivered') return proj.status === 'delivered'
+  if (filterKey === 'completed') return proj.status === 'completed' || proj.status === 'cancelled'
+  if (filterKey === 'active') {
+    return proj.status !== 'delivered' && proj.status !== 'completed' && proj.status !== 'cancelled'
+  }
+  return true
+}
+
 export function renderProjectSwitcher(containerEl, {
   projects,
+  operatorProjects = [],
   activeProjectId,
+  me = state.me,
+  activeTab = state.projectDrawerTab || 'mine',
+  searchQuery = state.projectDrawerSearch || '',
+  statusFilter = state.projectDrawerStatusFilter || 'all',
   definition = state.definition,
   sharedCount = 0,
   onSelectProject,
+  onSelectDrawerTab,
+  onSearchChange,
+  onStatusFilterChange,
+  onRefreshOperatorInbox,
   onNewConsult,
   onNewBlankProject,
   onOpenQuickUpload,
@@ -35,11 +61,58 @@ export function renderProjectSwitcher(containerEl, {
     definition?.canvasPluginId !== 'sheet' &&
     typeof onNewBlankProject === 'function'
   const intakeEnabled = Boolean(definition?.eventCatalog?.intakeEnabled)
+  const isExplicitOperator = Boolean(me?.isExplicitOperator)
+  const effectiveTab = isExplicitOperator && activeTab === 'inbox' ? 'inbox' : 'mine'
+  const isOpsNonBilling = !isBillingEnabled(definition)
+
+  // Operator-only segmented toggle: 我的项目 | 客户收件箱
+  if (isExplicitOperator && typeof onSelectDrawerTab === 'function') {
+    const modeTabs = document.createElement('div')
+    modeTabs.id = 'operator-drawer-mode-tabs'
+    modeTabs.className = 'segmented-tabs operator-drawer-tabs'
+    modeTabs.setAttribute('role', 'tablist')
+    modeTabs.setAttribute('aria-label', '切换我的项目与客户收件箱')
+
+    const mineTab = document.createElement('button')
+    mineTab.type = 'button'
+    mineTab.id = 'btn-drawer-tab-mine'
+    mineTab.className = `segmented-tab${effectiveTab === 'mine' ? ' active' : ''}`
+    mineTab.setAttribute('role', 'tab')
+    mineTab.setAttribute('aria-selected', String(effectiveTab === 'mine'))
+    mineTab.textContent = projects?.length ? `我的项目 (${projects.length})` : '我的项目'
+    mineTab.addEventListener('click', () => {
+      if (effectiveTab !== 'mine') onSelectDrawerTab('mine')
+    })
+
+    const inboxTab = document.createElement('button')
+    inboxTab.type = 'button'
+    inboxTab.id = 'btn-drawer-tab-inbox'
+    inboxTab.className = `segmented-tab${effectiveTab === 'inbox' ? ' active' : ''}`
+    inboxTab.setAttribute('role', 'tab')
+    inboxTab.setAttribute('aria-selected', String(effectiveTab === 'inbox'))
+    inboxTab.textContent = operatorProjects?.length
+      ? `客户收件箱 (${operatorProjects.length})`
+      : '客户收件箱'
+    inboxTab.addEventListener('click', () => {
+      if (effectiveTab !== 'inbox') onSelectDrawerTab('inbox')
+    })
+
+    modeTabs.append(mineTab, inboxTab)
+    containerEl.appendChild(modeTabs)
+  }
 
   const actions = document.createElement('div')
   actions.className = 'drawer-actions-stack'
 
-  if (storefrontEnabled) {
+  if (effectiveTab === 'inbox') {
+    const refreshInboxBtn = document.createElement('button')
+    refreshInboxBtn.type = 'button'
+    refreshInboxBtn.id = 'btn-refresh-operator-inbox'
+    refreshInboxBtn.className = 'btn btn-secondary btn-touch full-width'
+    refreshInboxBtn.textContent = '刷新客户收件箱'
+    refreshInboxBtn.addEventListener('click', () => onRefreshOperatorInbox?.())
+    actions.appendChild(refreshInboxBtn)
+  } else if (storefrontEnabled) {
     if (supportsBlankQuickCreate) {
       const primaryRow = document.createElement('div')
       primaryRow.className = 'drawer-primary-actions-row'
@@ -91,7 +164,11 @@ export function renderProjectSwitcher(containerEl, {
     actions.appendChild(refreshBtn)
   }
 
-  if (typeof onOpenSharedSpace === 'function' && definition?.spacePolicy?.sharedSpaceEnabled !== false) {
+  if (
+    effectiveTab !== 'inbox' &&
+    typeof onOpenSharedSpace === 'function' &&
+    definition?.spacePolicy?.sharedSpaceEnabled !== false
+  ) {
     const sharedSpaceBtn = document.createElement('button')
     sharedSpaceBtn.type = 'button'
     sharedSpaceBtn.className = 'btn btn-ghost btn-touch full-width drawer-shared-entry-btn'
@@ -104,26 +181,94 @@ export function renderProjectSwitcher(containerEl, {
     containerEl.appendChild(actions)
   }
 
+  const sourceList = effectiveTab === 'inbox' ? operatorProjects || [] : projects || []
+  let localQuery = String(searchQuery || '')
+  let localFilter = String(statusFilter || 'all')
+
   const listWrap = document.createElement('div')
   listWrap.className = 'project-drawer-list'
 
-  if (!projects || projects.length === 0) {
-    const empty = document.createElement('p')
-    empty.className = 'muted small'
-    empty.textContent = intakeEnabled && !storefrontEnabled
-      ? '等待外部告警信号接入，收到信号后将自动生成处理工单。'
-      : '您还没有历史委托，随时可以直接打字或发语音开始咨询。'
-    listWrap.appendChild(empty)
-  } else {
-    for (const proj of projects) {
+  const renderFilteredRows = () => {
+    listWrap.textContent = ''
+    const q = localQuery.trim().toLowerCase()
+    const filtered = sourceList.filter((proj) => {
+      if (!matchesProjectStatusFilter(proj, localFilter, isOpsNonBilling)) return false
+      if (!q) return true
+      const hay = [
+        proj.title,
+        proj.customerDisplayName,
+        proj.customerUsername,
+        proj.subject,
+        deriveProjectStatusLabel(proj),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(q)
+    })
+
+    if (sourceList.length === 0) {
+      const empty = document.createElement('p')
+      empty.className = 'muted small'
+      empty.textContent =
+        effectiveTab === 'inbox'
+          ? '暂无客户提交的项目，客户登录上传材料后将实时出现在此收件箱。'
+          : intakeEnabled && !storefrontEnabled
+            ? '等待外部告警信号接入，收到信号后将自动生成处理工单。'
+            : '您还没有历史委托，随时可以直接打字或发语音开始咨询。'
+      listWrap.appendChild(empty)
+      return
+    }
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('p')
+      empty.className = 'muted small drawer-filter-empty'
+      empty.textContent = '没有符合筛选条件的项目'
+      listWrap.appendChild(empty)
+      return
+    }
+
+    for (const proj of filtered) {
       const btn = document.createElement('button')
       btn.type = 'button'
-      btn.className = `project-drawer-item${proj.id === activeProjectId ? ' is-active' : ''}`
+      btn.className = `project-drawer-item${proj.id === activeProjectId ? ' is-active' : ''}${
+        effectiveTab === 'inbox' ? ' is-operator-inbox-item' : ''
+      }`
+      btn.dataset.projectId = proj.id
       btn.addEventListener('click', () => onSelectProject?.(proj.id))
 
+      const titleRow = document.createElement('div')
+      titleRow.className = 'project-drawer-title-row'
       const title = document.createElement('div')
       title.className = 'project-drawer-title'
       title.textContent = proj.title
+      titleRow.appendChild(title)
+
+      if (effectiveTab === 'inbox') {
+        const modePill = document.createElement('span')
+        const isManual = proj.deliveryReleaseMode === 'manual_release'
+        modePill.className = `operator-mode-pill ${isManual ? 'is-manual' : 'is-auto'}`
+        modePill.textContent = isManual ? '人工把关' : '自动交付'
+        titleRow.appendChild(modePill)
+      }
+
+      btn.appendChild(titleRow)
+
+      if (effectiveTab === 'inbox') {
+        const custLine = document.createElement('div')
+        custLine.className = 'operator-inbox-sub'
+        const who = document.createElement('span')
+        who.className = 'operator-inbox-customer'
+        who.textContent = `客户：${proj.customerDisplayName || proj.subject}`
+        const counts = document.createElement('span')
+        counts.className = 'operator-inbox-counts'
+        const inCnt = Number(proj.inputsCount ?? proj.fileCounts?.inputs ?? 0)
+        const wkCnt = Number(proj.workingCount ?? proj.fileCounts?.working ?? 0)
+        const dvCnt = Number(proj.deliverablesCount ?? proj.fileCounts?.deliverables ?? 0)
+        counts.textContent = `资料 ${inCnt} · 草稿 ${wkCnt} · 成稿 ${dvCnt}`
+        custLine.append(who, counts)
+        btn.appendChild(custLine)
+      }
 
       const meta = document.createElement('div')
       meta.className = 'project-drawer-meta'
@@ -133,10 +278,73 @@ export function renderProjectSwitcher(containerEl, {
       tm.textContent = formatFullTime(proj.updatedAt || proj.createdAt)
       meta.append(st, tm)
 
-      btn.append(title, meta)
+      btn.appendChild(meta)
       listWrap.appendChild(btn)
     }
   }
+
+  // Instant search + status filter pills when >= 5 projects (or >= 3 in Operator Inbox)
+  const showFilterBar = sourceList.length >= 5 || (effectiveTab === 'inbox' && sourceList.length >= 3)
+  if (showFilterBar) {
+    const filterBox = document.createElement('div')
+    filterBox.id = 'drawer-project-filter-bar'
+    filterBox.className = 'drawer-project-filter-bar'
+
+    const searchInput = document.createElement('input')
+    searchInput.id = 'drawer-project-search'
+    searchInput.type = 'search'
+    searchInput.className = 'drawer-project-search-input'
+    searchInput.placeholder =
+      effectiveTab === 'inbox' ? '搜索项目名称或客户…' : '搜索项目名称或状态…'
+    searchInput.value = localQuery
+    searchInput.setAttribute('aria-label', '搜索项目')
+    searchInput.addEventListener('input', (e) => {
+      localQuery = e.target.value
+      onSearchChange?.(localQuery)
+      renderFilteredRows()
+    })
+
+    const filterPills = document.createElement('div')
+    filterPills.className = 'drawer-status-filter-pills'
+    filterPills.setAttribute('role', 'group')
+    filterPills.setAttribute('aria-label', '按状态筛选项目')
+
+    const pills = isOpsNonBilling
+      ? [
+          { key: 'all', label: '全部' },
+          { key: 'pending', label: '待审批' },
+          { key: 'approved', label: '已批准' },
+          { key: 'completed', label: '已归档' },
+        ]
+      : [
+          { key: 'all', label: '全部' },
+          { key: 'active', label: '进行中' },
+          { key: 'delivered', label: '待验收' },
+          { key: 'completed', label: '已完成' },
+        ]
+
+    for (const pill of pills) {
+      const pBtn = document.createElement('button')
+      pBtn.type = 'button'
+      pBtn.className = `drawer-filter-pill${localFilter === pill.key ? ' is-active' : ''}`
+      pBtn.dataset.filterStatus = pill.key
+      pBtn.textContent = pill.label
+      pBtn.addEventListener('click', () => {
+        localFilter = pill.key
+        onStatusFilterChange?.(localFilter)
+        for (const sib of filterPills.querySelectorAll('.drawer-filter-pill')) {
+          sib.classList.toggle('is-active', sib.dataset.filterStatus === localFilter)
+        }
+        renderFilteredRows()
+      })
+      filterPills.appendChild(pBtn)
+    }
+
+    filterBox.append(searchInput, filterPills)
+    containerEl.appendChild(filterBox)
+  }
+
+  renderFilteredRows()
   containerEl.appendChild(listWrap)
 }
 
@@ -255,6 +463,9 @@ export function renderAccountSection(containerEl, {
   const isGuest = Boolean(me?.isGuest)
   const billingEnabled = isBillingEnabled(definition)
   const isOperatorShared = definition?.spacePolicy?.workspaceAccess === 'operator_shared'
+  const frontdoorCfg = definition?.primitives?.find((p) => p.id === 'frontdoor')?.config
+  const allowSelfSignup = frontdoorCfg?.allowSelfSignup !== false
+  const isUnauthorizedOperator = isOperatorShared && authenticated && !isGuest && !me?.isOperator
   const hasGuestProjects = !isOperatorShared && isGuest && (projects?.length || 0) > 0
 
   // Identity status card
@@ -266,6 +477,8 @@ export function renderAccountSection(containerEl, {
     title.textContent = isOperatorShared ? '请先登录操作员账号' : '当前尚未开始咨询会话'
   } else if (isGuest) {
     title.textContent = isOperatorShared ? '受限访客会话（需操作员登录）' : '当前身份：体验账户'
+  } else if (isUnauthorizedOperator) {
+    title.textContent = `未授权账号：${me.name || me.subject}`
   } else {
     title.textContent = `已登录：${me.name || me.subject}`
   }
@@ -281,6 +494,9 @@ export function renderAccountSection(containerEl, {
     desc.textContent = isOperatorShared
       ? '匿名体验会话无权访问运维工作台，请登录正式操作员账号。'
       : '您当前的对话与文件仅保存在本体验会话中，绑定账号后可跨设备永久保存。'
+  } else if (isUnauthorizedOperator) {
+    desc.textContent =
+      '当前账号未列入操作员白名单，无权访问共享运维工单。请退出并切换管理员预置的操作员账号登录。'
   } else {
     desc.textContent = billingEnabled
       ? '您的全部委托记录、企业资料库与账本已关联到当前账号。'
@@ -326,73 +542,15 @@ export function renderAccountSection(containerEl, {
   containerEl.appendChild(statusCard)
 
   // Local Account Bind / Login Panel
-  if (authMode === 'local_account' && (!authenticated || isGuest)) {
+  if (authMode === 'local_account' && (!authenticated || isGuest || isUnauthorizedOperator)) {
     const authBox = document.createElement('section')
     authBox.className = 'drawer-section'
 
-    const tabs = document.createElement('div')
-    tabs.className = 'segmented-tabs'
-
-    const defaultToLogin = isOperatorShared
-
-    const tabBind = document.createElement('button')
-    tabBind.type = 'button'
-    tabBind.className = `segmented-tab${defaultToLogin ? '' : ' active'}`
-    tabBind.textContent = !isOperatorShared && isGuest ? '绑定账号保存记录' : isOperatorShared ? '注册操作员账号' : '注册新账号'
-
-    const tabLogin = document.createElement('button')
-    tabLogin.type = 'button'
-    tabLogin.className = `segmented-tab${defaultToLogin ? ' active' : ''}`
-    tabLogin.textContent = '登录已有账号'
-
-    if (defaultToLogin) {
-      tabs.append(tabLogin, tabBind)
-    } else {
-      tabs.append(tabBind, tabLogin)
-    }
-    authBox.appendChild(tabs)
-
+    const defaultToLogin = isOperatorShared || !allowSelfSignup
     const errEl = document.createElement('p')
     errEl.className = 'error-text hidden'
 
-    // Bind / Register Form
-    const bindForm = document.createElement('form')
-    bindForm.className = `stack-sm${defaultToLogin ? ' hidden' : ''}`
-    bindForm.innerHTML = `
-      <label class="field">
-        <span>设置用户名 *</span>
-        <input name="username" type="text" required minlength="2" maxlength="64" autocomplete="username" placeholder="例如：zhangsan_corp" />
-      </label>
-      <label class="field">
-        <span>${isOperatorShared ? '操作员显示名称（可选）' : '称呼或公司名称（可选）'}</span>
-        <input name="name" type="text" maxlength="128" autocomplete="name" placeholder="${isOperatorShared ? '例如：值班运维工程师' : '例如：张先生 / 星辰科技'}" />
-      </label>
-      <label class="field">
-        <span>设置密码 *</span>
-        <input name="password" type="password" required minlength="6" autocomplete="new-password" placeholder="至少 6 位" />
-      </label>
-      <button type="submit" class="btn btn-primary btn-touch full-width">
-        ${!isOperatorShared && isGuest ? '绑定账号并保留当前记录' : '创建账号'}
-      </button>
-    `
-    bindForm.addEventListener('submit', async (e) => {
-      e.preventDefault()
-      errEl.classList.add('hidden')
-      const fd = new FormData(bindForm)
-      try {
-        await onBindRegister({
-          username: String(fd.get('username') || '').trim(),
-          name: String(fd.get('name') || '').trim() || undefined,
-          password: String(fd.get('password') || ''),
-          bindGuest: !isOperatorShared && isGuest,
-        })
-      } catch (err) {
-        errEl.textContent = err.message
-        errEl.classList.remove('hidden')
-      }
-    })
-
-    // Login Form (with explicit warning if active unbound guest project exists)
+    // Login Form (always available)
     const loginForm = document.createElement('form')
     loginForm.className = `stack-sm${defaultToLogin ? '' : ' hidden'}`
 
@@ -436,23 +594,87 @@ export function renderAccountSection(containerEl, {
       }
     })
 
-    tabBind.addEventListener('click', () => {
-      tabBind.classList.add('active')
-      tabLogin.classList.remove('active')
-      bindForm.classList.remove('hidden')
-      loginForm.classList.add('hidden')
-      errEl.classList.add('hidden')
-    })
+    if (allowSelfSignup) {
+      const tabs = document.createElement('div')
+      tabs.className = 'segmented-tabs'
 
-    tabLogin.addEventListener('click', () => {
-      tabLogin.classList.add('active')
-      tabBind.classList.remove('active')
-      loginForm.classList.remove('hidden')
-      bindForm.classList.add('hidden')
-      errEl.classList.add('hidden')
-    })
+      const tabBind = document.createElement('button')
+      tabBind.type = 'button'
+      tabBind.className = `segmented-tab${defaultToLogin ? '' : ' active'}`
+      tabBind.textContent = !isOperatorShared && isGuest ? '绑定账号保存记录' : isOperatorShared ? '注册操作员账号' : '注册新账号'
 
-    authBox.append(bindForm, loginForm, errEl)
+      const tabLogin = document.createElement('button')
+      tabLogin.type = 'button'
+      tabLogin.className = `segmented-tab${defaultToLogin ? ' active' : ''}`
+      tabLogin.textContent = '登录已有账号'
+
+      if (defaultToLogin) {
+        tabs.append(tabLogin, tabBind)
+      } else {
+        tabs.append(tabBind, tabLogin)
+      }
+      authBox.appendChild(tabs)
+
+      const bindForm = document.createElement('form')
+      bindForm.className = `stack-sm${defaultToLogin ? ' hidden' : ''}`
+      bindForm.innerHTML = `
+        <label class="field">
+          <span>设置用户名 *</span>
+          <input name="username" type="text" required minlength="2" maxlength="64" autocomplete="username" placeholder="例如：zhangsan_corp" />
+        </label>
+        <label class="field">
+          <span>${isOperatorShared ? '操作员显示名称（可选）' : '称呼或公司名称（可选）'}</span>
+          <input name="name" type="text" maxlength="128" autocomplete="name" placeholder="${isOperatorShared ? '例如：值班运维工程师' : '例如：张先生 / 星辰科技'}" />
+        </label>
+        <label class="field">
+          <span>设置密码 *</span>
+          <input name="password" type="password" required minlength="6" autocomplete="new-password" placeholder="至少 6 位" />
+        </label>
+        <button type="submit" class="btn btn-primary btn-touch full-width">
+          ${!isOperatorShared && isGuest ? '绑定账号并保留当前记录' : '创建账号'}
+        </button>
+      `
+      bindForm.addEventListener('submit', async (e) => {
+        e.preventDefault()
+        errEl.classList.add('hidden')
+        const fd = new FormData(bindForm)
+        try {
+          await onBindRegister({
+            username: String(fd.get('username') || '').trim(),
+            name: String(fd.get('name') || '').trim() || undefined,
+            password: String(fd.get('password') || ''),
+            bindGuest: !isOperatorShared && isGuest,
+          })
+        } catch (err) {
+          errEl.textContent = err.message
+          errEl.classList.remove('hidden')
+        }
+      })
+
+      tabBind.addEventListener('click', () => {
+        tabBind.classList.add('active')
+        tabLogin.classList.remove('active')
+        bindForm.classList.remove('hidden')
+        loginForm.classList.add('hidden')
+        errEl.classList.add('hidden')
+      })
+
+      tabLogin.addEventListener('click', () => {
+        tabLogin.classList.add('active')
+        tabBind.classList.remove('active')
+        loginForm.classList.remove('hidden')
+        bindForm.classList.add('hidden')
+        errEl.classList.add('hidden')
+      })
+
+      authBox.append(bindForm, loginForm, errEl)
+    } else {
+      const loginHeading = document.createElement('p')
+      loginHeading.className = 'muted small'
+      loginHeading.textContent = '仅支持已授权操作员登录（自助注册已关闭）。'
+      authBox.append(loginHeading, loginForm, errEl)
+    }
+
     containerEl.appendChild(authBox)
   } else if (authMode === 'dev_header') {
     const devBox = document.createElement('section')

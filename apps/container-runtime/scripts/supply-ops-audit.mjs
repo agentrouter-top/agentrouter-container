@@ -340,6 +340,7 @@ async function main() {
       BRIDGE_TOKEN: opts.bridgeToken,
       AUTH_MODE: 'local_account',
       CONTAINER_RECIPE: 'supply-ops-v1',
+      OPERATOR_SUBJECTS: 'loc_ops_audit',
       SIGNAL_WEBHOOK_SECRET: opts.signalSecret,
       APPROVAL_CALLBACK_MODE: 'webhook',
       APPROVAL_CALLBACK_URL: callbackUrl,
@@ -347,6 +348,11 @@ async function main() {
       ALLOW_DEV_SIMULATED_PAYMENT: 'false',
       ALLOW_DEV_SELF_TOPUP: 'false',
       SSE_POLL_INTERVAL_MS: '500',
+    })
+    await runtime.store.registerLocalAccount({
+      username: 'ops_audit',
+      password: 'OpsPass1234!',
+      name: '值班运维工程师',
     })
     baseUrl = runtime.baseUrl
     localCleanup = async () => {
@@ -440,22 +446,27 @@ async function main() {
       const guestBlockRes = guestProjRes.status
       record(vp.name, 'Guest session blocked (HTTP 403) on operator_shared workspace', guestBlockRes === 403, `status=${guestBlockRes}`)
 
-      // 3. Authenticate as operator via #operator-auth-modal
-      const opUser = `ops_op_${vp.name.replace(/[^a-z0-9]/gi, '_')}_${Date.now()}`
-      const registerTab = page.locator('#operator-auth-modal .segmented-tab', { hasText: '注册操作员账号' })
-      await registerTab.click()
-      const regForm = page.locator('#operator-auth-modal form').first()
-      await regForm.locator('input[name="username"]').fill(opUser)
-      await regForm.locator('input[name="name"]').fill('值班运维工程师')
-      await regForm.locator('input[name="password"]').fill('OpsPass1234!')
-      await regForm.locator('button[type="submit"]').click()
+      // 3. Verify allowSelfSignup=false is enforced (HTTP 403 + register tab hidden) and log in as provisioned operator
+      const selfRegRes = await fetch(`${baseUrl}/api/container/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: `stranger_${Date.now()}`, password: 'OpsPass1234!' }),
+      })
+      const hasRegisterTab = (await page.locator('#operator-auth-modal .segmented-tab', { hasText: '注册操作员账号' }).count()) > 0
+      const loginForm = page.locator('#operator-auth-modal form').first()
+      await loginForm.locator('input[name="username"]').fill('ops_audit')
+      await loginForm.locator('input[name="password"]').fill('OpsPass1234!')
+      await loginForm.locator('button[type="submit"]').click()
       await page.locator('#operator-auth-modal').waitFor({ state: 'hidden', timeout: 5000 })
       const accountPill = await page.locator('#account-pill-label').textContent()
       record(
         vp.name,
-        'Operator authenticated via modal (no wallet/balance pill)',
-        accountPill?.includes('值班运维工程师') && !accountPill?.includes('¥'),
-        `pill=${accountPill}`,
+        'Self-signup blocked (403 + hidden tab) & operator authenticated via login modal (no wallet/balance pill)',
+        selfRegRes.status === 403 &&
+          hasRegisterTab === false &&
+          accountPill?.includes('值班运维工程师') &&
+          !accountPill?.includes('¥'),
+        `selfReg=${selfRegRes.status}, hasRegTab=${hasRegisterTab}, pill=${accountPill}`,
       )
 
       // 4. Inject coalesced HMAC signals (missing_message_stop x2) + 3 more probe types

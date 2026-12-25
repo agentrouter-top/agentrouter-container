@@ -15,6 +15,7 @@ import type {
   CreditHold,
   CreditLedgerEntry,
   DelegationLevel,
+  DeliveryReleaseMode,
   EventPayload,
   MonthlyPlanDefinition,
   Project,
@@ -47,6 +48,20 @@ export interface ProjectAccessContext {
   subject: string
   isOperator: boolean
   isGuest: boolean
+  isExplicitOperator?: boolean
+}
+
+export interface OperatorProjectSummary extends Project {
+  customerDisplayName: string
+  customerUsername: string | null
+  inputsCount: number
+  workingCount: number
+  deliverablesCount: number
+  fileCounts: {
+    inputs: number
+    working: number
+    deliverables: number
+  }
 }
 
 export interface SignalIntakeResponse {
@@ -117,6 +132,7 @@ export interface StoreDomainContext {
   readonly signalIntakeConfig: SignalIntakeConfig
   readonly approvalCallbackConfig: ApprovalCallbackConfig
   readonly delegationLevelOverride: DelegationLevel | null
+  readonly deliveryReleaseMode: DeliveryReleaseMode
   readonly executorAffinityGraceMs: number
   readonly executorOnlineTtlMs: number
   readonly eventsBus: EventEmitter

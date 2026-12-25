@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
-import { SafeRelativePathSchema } from '@agentrouter-top/container-protocol'
+import { SafeRelativePathSchema, SandboxAreaSchema } from '@agentrouter-top/container-protocol'
 import { HttpError } from '../errors.ts'
 import {
   MAX_VOICE_BYTES,
@@ -76,6 +76,12 @@ export async function tryRouteCustomerProjects(
       return true
     }
 
+    if (method === 'PATCH' && rest === '') {
+      const result = await store.updateProjectTitle(projectId, access, await readJsonBody(req))
+      sendJson(res, 200, result)
+      return true
+    }
+
     if (method === 'GET' && rest === '/annotations') {
       const result = await store.listAnnotations(projectId, parseAnnotationQuery(url), access)
       sendJson(res, 200, result)
@@ -95,12 +101,14 @@ export async function tryRouteCustomerProjects(
 
     if (method === 'POST' && rest === '/annotations/batch') {
       const existingProj = await store.getProjectOrThrow(projectId, access)
+      const isManualRelease = existingProj.deliveryReleaseMode === 'manual_release'
       await accessGate.assertAiTurnAllowed({
         projectId,
         subject,
         clientIp: resolveClientIp(req),
         isGuest,
         isOperator: isExplicitOperator,
+        skipConcurrentTurnLock: isManualRelease,
         studioStatus: existingProj.studioStatus,
       })
       const result = await store.createAnnotationBatch(
@@ -109,7 +117,9 @@ export async function tryRouteCustomerProjects(
         identity.name,
         await readJsonBody(req),
       )
-      accessGate.markTurnInFlight(projectId)
+      if (!isManualRelease) {
+        accessGate.markTurnInFlight(projectId)
+      }
       sendJson(res, 201, result)
       return true
     }
@@ -144,20 +154,37 @@ export async function tryRouteCustomerProjects(
         'input.bin'
       const mimeType = headerStr(req, 'x-sandbox-mime-type') ?? 'application/octet-stream'
       const expectedSha256 = headerStr(req, 'x-sandbox-sha256')
+      const requestedArea = headerStr(req, 'x-sandbox-area')?.trim()
+      const area =
+        isExplicitOperator && requestedArea === 'working'
+          ? SandboxAreaSchema.parse('working')
+          : 'inputs'
 
       const file = await store.uploadFile({
         projectId,
         expectedSubject: access,
-        area: 'inputs',
+        area,
         relativePath: relPath,
         filename,
         mimeType,
-        uploadedBy: 'customer',
+        uploadedBy: isExplicitOperator && area === 'working' ? 'agent' : 'customer',
         data: bytes,
         expectedSha256,
       })
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
       sendJson(res, 201, { file })
+      return true
+    }
+
+    if (method === 'POST' && rest === '/files/import-shared') {
+      const rawBody = await readJsonBody(req)
+      const result = await store.importSharedFileToProject(access, projectId, rawBody, {
+        maxFileBytes: config.maxUploadBytes,
+      })
+      if (!result.deduplicated) {
+        await store.recordProjectTrafficAsync(projectId, { fileBytesIn: result.file.bytes })
+      }
+      sendJson(res, result.deduplicated ? 200 : 201, result)
       return true
     }
 
@@ -267,9 +294,9 @@ export async function tryRouteCustomerProjects(
       return true
     }
 
-    const filePutMatch = rest.match(/^\/files\/([^/]+)$/)
-    if (method === 'PUT' && filePutMatch) {
-      const fileId = decodePathParam(filePutMatch[1]!)
+    const fileIdMatch = rest.match(/^\/files\/([^/]+)$/)
+    if (method === 'PUT' && fileIdMatch) {
+      const fileId = decodePathParam(fileIdMatch[1]!)
       const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
       const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req, jsonLimit)
       const result = await store.saveWorkingDraftFile(
@@ -280,6 +307,13 @@ export async function tryRouteCustomerProjects(
         config.maxUploadBytes,
       )
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'DELETE' && fileIdMatch) {
+      const fileId = decodePathParam(fileIdMatch[1]!)
+      const result = await store.deleteProjectFile(projectId, fileId, access)
       sendJson(res, 200, result)
       return true
     }
@@ -299,12 +333,14 @@ export async function tryRouteCustomerProjects(
     if (method === 'POST' && rest === '/events') {
       const parsed = PostCustomerMessageBodySchema.parse(await readJsonBody(req))
       const existingProj = await store.getProjectOrThrow(projectId, access)
+      const isManualRelease = existingProj.deliveryReleaseMode === 'manual_release'
       await accessGate.assertAiTurnAllowed({
         projectId,
         subject,
         clientIp: resolveClientIp(req),
         isGuest,
         isOperator: isExplicitOperator,
+        skipConcurrentTurnLock: isManualRelease,
         studioStatus: existingProj.studioStatus,
       })
       let finalBody = parsed.body
@@ -338,7 +374,7 @@ export async function tryRouteCustomerProjects(
         stagedFileIds: parsed.stagedFileIds,
         idempotencyKey: parsed.idempotencyKey,
       })
-      if (!result.deduplicated) {
+      if (!result.deduplicated && !isManualRelease) {
         accessGate.markTurnInFlight(projectId)
       }
       sendJson(res, result.deduplicated ? 200 : 201, result)
@@ -369,7 +405,8 @@ export async function tryRouteCustomerProjects(
           subject,
           clientIp: resolveClientIp(req),
           isGuest,
-          isOperator,
+          isOperator: isExplicitOperator || isOperator,
+          skipConcurrentTurnLock: existingProj.deliveryReleaseMode === 'manual_release',
           studioStatus: existingProj.studioStatus,
         })
       }

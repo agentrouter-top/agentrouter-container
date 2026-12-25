@@ -402,6 +402,7 @@ export class AgentWatchDaemon {
     let total = 0
     for (const project of this.knownProjects.values()) {
       if (TERMINAL_PROJECT_STATUSES.has(project.status)) continue
+      if (project.deliveryReleaseMode === 'manual_release') continue
       const sandboxDir = this.resolveProjectSandboxDir(project.id)
       try {
         const queuedFiles = await listPendingQueuedDispatchFilenames(sandboxDir)
@@ -1833,6 +1834,10 @@ export class AgentWatchDaemon {
     const project = this.knownProjects.get(projectId)
     if (!project) return
     if (TERMINAL_PROJECT_STATUSES.has(project.status)) return
+    if (project.deliveryReleaseMode === 'manual_release') {
+      this.log('INFO', 'skip_manual_release', { projectId: project.id, source: 'sse' })
+      return
+    }
     await this.evaluateProjectFrontdesk(project, Date.now(), { fromSse: true })
   }
 
@@ -1850,6 +1855,7 @@ export class AgentWatchDaemon {
       skippedTerminal: [],
       skippedOtherAgent: [],
       skippedQuotaBlocked: [],
+      skippedManualRelease: [],
       skippedInFlight: [],
       idle: [],
     }
@@ -1893,6 +1899,20 @@ export class AgentWatchDaemon {
       if (ownedByOther) {
         this.stopSseSubscription(project.id)
         summary.skippedOtherAgent.push(project.id)
+        continue
+      }
+
+      // Concierge ignition guard: manual_release projects NEVER trigger unsolicited Frontdesk/Worker auto-replies
+      if (project.deliveryReleaseMode === 'manual_release') {
+        this.heartbeats.stop(project.id)
+        this.stopSseSubscription(project.id)
+        this.warmFrontdeskPool.closeProject(project.id)
+        this.log('INFO', 'skip_manual_release', {
+          projectId: project.id,
+          status: project.status,
+          lastEventSeq: project.lastEventSeq,
+        })
+        summary.skippedManualRelease.push(project.id)
         continue
       }
 
@@ -2011,6 +2031,13 @@ export class AgentWatchDaemon {
     | { status: 'in_flight'; sseCursor?: number }
     | { status: 'idle'; sseCursor?: number }
   > {
+    // Concierge ignition guard: never auto-claim or reply on manual_release projects
+    if (project.deliveryReleaseMode === 'manual_release') {
+      this.warmFrontdeskPool.closeProject(project.id)
+      this.log('INFO', 'skip_manual_release', { projectId: project.id, source: 'frontdesk' })
+      return { status: 'idle' }
+    }
+
     // Quota guard #2: never start Frontdesk evaluation on a quota-blocked project
     if (isProjectQuotaBlocked(project)) {
       this.warmFrontdeskPool.closeProject(project.id)
@@ -2967,6 +2994,10 @@ export class AgentWatchDaemon {
   ): Promise<{ promises: Promise<void>[] } | null> {
     return this.withWorkerLaunchLock(async () => {
       if (this.stopping || this.mode !== 'dual') return null
+      if (project.deliveryReleaseMode === 'manual_release') {
+        this.log('INFO', 'skip_manual_release', { projectId: project.id, source: 'worker' })
+        return null
+      }
       if (isProjectQuotaBlocked(project)) return null
       const sandboxDir = this.resolveProjectSandboxDir(project.id)
 
@@ -3744,6 +3775,7 @@ export class AgentWatchDaemon {
               if (
                 other.id === project.id ||
                 other.status === 'draft' ||
+                other.deliveryReleaseMode === 'manual_release' ||
                 TERMINAL_PROJECT_STATUSES.has(other.status)
               ) {
                 continue

@@ -8,6 +8,7 @@ import {
   type BillingMode,
   type ContainerDefinition,
   type DelegationLevel,
+  type DeliveryReleaseMode,
   type MonthlyPlanDefinition,
   type Project,
   type ProjectAnnotation,
@@ -38,6 +39,7 @@ import { AnnotationsDomain } from './domains/projects/annotations-repo.ts'
 import { CardsDomain } from './domains/projects/cards-repo.ts'
 import { EventsDomain } from './domains/projects/events-repo.ts'
 import { ProjectLifecycleDomain } from './domains/projects/lifecycle-checkout-repo.ts'
+import { OperatorReleaseDomain } from './domains/projects/operator-release-repo.ts'
 import { ProjectsDomain } from './domains/projects/projects-repo.ts'
 import { enrichProjectRowsQuery, mapProject } from './domains/shared/mappers.ts'
 import { TrafficDomain } from './domains/shared/traffic-repo.ts'
@@ -68,6 +70,7 @@ export class ContainerStore {
   readonly signalIntakeConfig: SignalIntakeConfig
   readonly approvalCallbackConfig: ApprovalCallbackConfig
   readonly delegationLevelOverride: DelegationLevel | null
+  readonly deliveryReleaseMode: DeliveryReleaseMode
   readonly executorAffinityGraceMs: number
   readonly executorOnlineTtlMs: number
   readonly eventsBus = new EventEmitter()
@@ -85,6 +88,7 @@ export class ContainerStore {
   private readonly vaultDomain: VaultDomain
   private readonly handoffDomain: HandoffDomain
   private readonly projectsDomain: ProjectsDomain
+  private readonly operatorReleaseDomain: OperatorReleaseDomain
   private readonly eventsDomain: EventsDomain
   private readonly cardsDomain: CardsDomain
   private readonly lifecycleDomain: ProjectLifecycleDomain
@@ -105,6 +109,7 @@ export class ContainerStore {
     signalIntake?: SignalIntakeConfig
     approvalCallback?: ApprovalCallbackConfig
     delegationLevelOverride?: DelegationLevel | null
+    deliveryReleaseMode?: DeliveryReleaseMode
     executorAffinityGraceMs?: number
     executorOnlineTtlMs?: number
     onBusinessMutation?: () => void
@@ -130,6 +135,7 @@ export class ContainerStore {
       pollIntervalMs: 2_000,
     }
     this.delegationLevelOverride = options.delegationLevelOverride ?? null
+    this.deliveryReleaseMode = options.deliveryReleaseMode ?? 'auto'
     this.executorAffinityGraceMs = options.executorAffinityGraceMs ?? 4_000
     this.executorOnlineTtlMs = options.executorOnlineTtlMs ?? 90_000
     this.eventsBus.setMaxListeners(200)
@@ -146,6 +152,7 @@ export class ContainerStore {
       signalIntakeConfig: this.signalIntakeConfig,
       approvalCallbackConfig: this.approvalCallbackConfig,
       delegationLevelOverride: this.delegationLevelOverride,
+      deliveryReleaseMode: this.deliveryReleaseMode,
       executorAffinityGraceMs: this.executorAffinityGraceMs,
       executorOnlineTtlMs: this.executorOnlineTtlMs,
       eventsBus: this.eventsBus,
@@ -251,6 +258,7 @@ export class ContainerStore {
     this.vaultDomain = new VaultDomain(ctx)
     this.handoffDomain = new HandoffDomain(ctx)
     this.projectsDomain = new ProjectsDomain(ctx)
+    this.operatorReleaseDomain = new OperatorReleaseDomain(ctx)
     this.eventsDomain = new EventsDomain(ctx)
     this.cardsDomain = new CardsDomain(ctx)
     this.lifecycleDomain = new ProjectLifecycleDomain(ctx)
@@ -293,6 +301,9 @@ export class ContainerStore {
     expectedAccess?: string | ProjectAccessContext,
   ): string {
     if (!expectedAccess) return project.subject
+    if (typeof expectedAccess === 'object' && expectedAccess.isExplicitOperator) {
+      return expectedAccess.subject
+    }
     const workspaceAccess = this.getWorkspaceAccess()
     if (workspaceAccess === 'operator_shared') {
       if (typeof expectedAccess === 'string') {
@@ -545,12 +556,20 @@ export class ContainerStore {
     this.projectsDomain.listProjectsBySubject(...args)
   listProjectsForAccess: ProjectsDomain['listProjectsForAccess'] = (...args) =>
     this.projectsDomain.listProjectsForAccess(...args)
+  listProjectsForOperator: OperatorReleaseDomain['listProjectsForOperator'] = (...args) =>
+    this.operatorReleaseDomain.listProjectsForOperator(...args)
   listProjectsForBridge: ProjectsDomain['listProjectsForBridge'] = (...args) =>
     this.projectsDomain.listProjectsForBridge(...args)
   getProjectOrThrow: ProjectsDomain['getProjectOrThrow'] = (...args) =>
     this.projectsDomain.getProjectOrThrow(...args)
   createProject: ProjectsDomain['createProject'] = (...args) =>
     this.projectsDomain.createProject(...args)
+  updateProjectTitle: ProjectsDomain['updateProjectTitle'] = (...args) =>
+    this.projectsDomain.updateProjectTitle(...args)
+  updateProjectReleaseMode: OperatorReleaseDomain['updateProjectReleaseMode'] = (...args) =>
+    this.operatorReleaseDomain.updateProjectReleaseMode(...args)
+  publishOperatorRelease: OperatorReleaseDomain['publishOperatorRelease'] = (...args) =>
+    this.operatorReleaseDomain.publishOperatorRelease(...args)
   claimProject: ProjectsDomain['claimProject'] = (...args) =>
     this.projectsDomain.claimProject(...args)
   heartbeatProject: ProjectsDomain['heartbeatProject'] = (...args) =>
@@ -598,6 +617,8 @@ export class ContainerStore {
     this.sandboxFilesDomain.listProjectFiles(...args)
   getFileForDownload: SandboxFilesDomain['getFileForDownload'] = (...args) =>
     this.sandboxFilesDomain.getFileForDownload(...args)
+  deleteProjectFile: SandboxFilesDomain['deleteProjectFile'] = (...args) =>
+    this.sandboxFilesDomain.deleteProjectFile(...args)
   saveWorkingDraftFile: SandboxFilesDomain['saveWorkingDraftFile'] = (...args) =>
     this.sandboxFilesDomain.saveWorkingDraftFile(...args)
   getSandboxManifest: SandboxFilesDomain['getSandboxManifest'] = (...args) =>
@@ -627,6 +648,8 @@ export class ContainerStore {
   ) => this.sharedSpacesDomain.promoteProjectFileToSharedSpace(...args)
   promoteProjectFileFromBridge: SharedSpacesDomain['promoteProjectFileFromBridge'] = (...args) =>
     this.sharedSpacesDomain.promoteProjectFileFromBridge(...args)
+  importSharedFileToProject: SharedSpacesDomain['importSharedFileToProject'] = (...args) =>
+    this.sharedSpacesDomain.importSharedFileToProject(...args)
   getProjectSpacesForBridge: SharedSpacesDomain['getProjectSpacesForBridge'] = (...args) =>
     this.sharedSpacesDomain.getProjectSpacesForBridge(...args)
 
