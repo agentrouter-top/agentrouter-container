@@ -4,8 +4,13 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { PGlite } from '@electric-sql/pglite'
+import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { loadRuntimeConfig } from '../server/config.ts'
+import { bootstrapSchema, createDatabasePool } from '../server/db.ts'
 import { HttpError } from '../server/errors.ts'
+import { startContainerRuntime } from '../server/index.ts'
 import { LocalDiskStorage } from '../server/storage/local-provider.ts'
 import { signPresignUploadToken, verifyPresignUploadToken } from '../server/storage/presign-token.ts'
 import { S3CompatObjectStorage } from '../server/storage/s3-provider.ts'
@@ -1036,4 +1041,411 @@ describe('PresignUploadToken HMAC signing & tamper defense', () => {
       expect.objectContaining({ status: 410, code: 'upload_token_expired' }),
     )
   })
+})
+
+async function createIsolatedTestDb(): Promise<{ databaseUrl: string; close: () => Promise<void> }> {
+  const externalUrl = process.env.TEST_DATABASE_URL?.trim()
+  if (externalUrl) {
+    const pool = createDatabasePool(externalUrl)
+    await bootstrapSchema(pool)
+    await pool.query(
+      `TRUNCATE TABLE approval_callbacks, signal_cases, signal_deliveries,
+                      telemetry_outbox, project_usage_reports, project_usage_conversations,
+                      credit_ledger, credit_holds, credit_accounts,
+                      topup_orders, customer_accounts,
+                      vault_items, vault_profiles, sandbox_files,
+                      space_files, project_events, projects, container_config CASCADE`,
+    )
+    await pool.end()
+    return { databaseUrl: externalUrl, close: async () => {} }
+  }
+  const prevPoolMax = process.env.PG_POOL_MAX
+  process.env.PG_POOL_MAX = '1'
+  const pglite = new PGlite()
+  await pglite.waitReady
+  const socketServer = new PGLiteSocketServer({ db: pglite, host: '127.0.0.1', port: 0 })
+  await socketServer.start()
+  const match = socketServer.getServerConn().match(/:(\d+)$/)
+  if (!match) throw new Error('Failed to parse PGLiteSocketServer port')
+  return {
+    databaseUrl: `postgres://postgres@127.0.0.1:${match[1]}/postgres`,
+    close: async () => {
+      await socketServer.stop()
+      await pglite.close()
+      if (prevPoolMax === undefined) delete process.env.PG_POOL_MAX
+      else process.env.PG_POOL_MAX = prevPoolMax
+    },
+  }
+}
+
+describe('RuntimeConfig & Container Runtime presigned direct upload integration', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!().catch(() => {})
+    }
+  })
+
+  it('defaults STORAGE_PROVIDER to local and validates S3 env vars cleanly without leaking secrets', () => {
+    const baseEnv = {
+      DATABASE_URL: 'postgres://postgres@127.0.0.1:5432/postgres',
+      BRIDGE_TOKEN: 'brg_test',
+    }
+    const localCfg = loadRuntimeConfig(baseEnv)
+    expect(localCfg.storage.provider).toBe('local')
+    expect(localCfg.storage.s3).toBeUndefined()
+
+    expect(() => loadRuntimeConfig({ ...baseEnv, STORAGE_PROVIDER: 'gcs' })).toThrow(
+      /Invalid STORAGE_PROVIDER/,
+    )
+    expect(() =>
+      loadRuntimeConfig({
+        ...baseEnv,
+        STORAGE_PROVIDER: 's3',
+        S3_ENDPOINT: 'https://cos.ap-guangzhou.myqcloud.com',
+        S3_SECRET_ACCESS_KEY: 'DO_NOT_LEAK_SECRET_KEY',
+      }),
+    ).toThrow(/S3_REGION.*S3_BUCKET.*S3_ACCESS_KEY_ID/)
+
+    const s3Cfg = loadRuntimeConfig({
+      ...baseEnv,
+      STORAGE_PROVIDER: 's3',
+      S3_ENDPOINT: 'https://cos-internal.ap-guangzhou.tencentcos.cn',
+      S3_PUBLIC_ENDPOINT: 'https://cos.accelerate.myqcloud.com',
+      S3_REGION: 'ap-guangzhou',
+      S3_BUCKET: 'ar-prod-1250000000',
+      S3_ACCESS_KEY_ID: 'AKID_SAMPLE',
+      S3_SECRET_ACCESS_KEY: 'SECRET_SAMPLE',
+      S3_FORCE_PATH_STYLE: 'false',
+      S3_KEY_PREFIX: '/containers/app-1/',
+      S3_PRESIGN_EXPIRES_SECONDS: '600',
+    })
+    expect(s3Cfg.storage.provider).toBe('s3')
+    expect(s3Cfg.storage.s3).toMatchObject({
+      endpoint: 'https://cos-internal.ap-guangzhou.tencentcos.cn',
+      publicEndpoint: 'https://cos.accelerate.myqcloud.com',
+      region: 'ap-guangzhou',
+      bucket: 'ar-prod-1250000000',
+      forcePathStyle: false,
+      keyPrefix: 'containers/app-1',
+      presignExpiresSeconds: 600,
+    })
+  })
+
+  it(
+    'returns 501 direct_upload_not_configured gracefully when STORAGE_PROVIDER=local (default)',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createIsolatedTestDb()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-local-presign-501-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_local_501',
+        AUTH_MODE: 'dev_header',
+      })
+      cleanups.push(() => runtime.close())
+
+      const createRes = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_local' },
+        body: JSON.stringify({ title: 'Local Storage Project' }),
+      })
+      expect(createRes.status).toBe(201)
+      const { project } = (await createRes.json()) as { project: { id: string } }
+
+      const presignRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${project.id}/files/presign`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_local' },
+          body: JSON.stringify({ filename: 'doc.pdf', bytes: 100 }),
+        },
+      )
+      expect(presignRes.status).toBe(501)
+      expect(((await presignRes.json()) as { error: { code: string } }).error.code).toBe(
+        'direct_upload_not_configured',
+      )
+
+      const completeRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${project.id}/files/presign/complete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_local' },
+          body: JSON.stringify({ uploadToken: 'dummy' }),
+        },
+      )
+      expect(completeRes.status).toBe(501)
+
+      // Unauthorized user gets 404/403 (never 501 capability probe)
+      const unauthRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${project.id}/files/presign`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'other_user' },
+          body: JSON.stringify({ filename: 'doc.pdf', bytes: 100 }),
+        },
+      )
+      expect([403, 404]).toContain(unauthRes.status)
+    },
+  )
+
+  it(
+    'runs full S3 presigned direct upload, HEAD verification, server-side CopyObject dedup, cross-project isolation, and atomic storage quota enforcement',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createIsolatedTestDb()
+      cleanups.push(() => db.close())
+      const mockS3 = await startMockS3Server({
+        bucket: 'ar-e2e-1250000000',
+        region: 'ap-guangzhou',
+        accessKeyId: 'AKID_E2E',
+        secretAccessKey: 'SECRET_E2E_DO_NOT_LEAK',
+      })
+      cleanups.push(() => mockS3.close())
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        BRIDGE_TOKEN: 'brg_s3_e2e',
+        AUTH_MODE: 'dev_header',
+        SESSION_SECRET: 's3-e2e-session-secret',
+        STORAGE_PROVIDER: 's3',
+        S3_ENDPOINT: mockS3.url,
+        S3_PUBLIC_ENDPOINT: mockS3.url,
+        S3_REGION: 'ap-guangzhou',
+        S3_BUCKET: 'ar-e2e-1250000000',
+        S3_ACCESS_KEY_ID: 'AKID_E2E',
+        S3_SECRET_ACCESS_KEY: 'SECRET_E2E_DO_NOT_LEAK',
+        S3_FORCE_PATH_STYLE: 'true',
+        S3_KEY_PREFIX: 'containers/e2e',
+        MAX_UPLOAD_BYTES: '1000',
+        MAX_PROJECT_STORAGE_BYTES: '1200',
+      })
+      cleanups.push(() => runtime.close())
+
+      // 1. Health check exercises HeadBucket
+      const healthRes = await fetch(`${runtime.baseUrl}/api/health`)
+      expect(healthRes.status).toBe(200)
+
+      // Create Project A & Project B
+      const projARes = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+        body: JSON.stringify({ title: 'S3 Project A' }),
+      })
+      const { project: projA } = (await projARes.json()) as { project: { id: string } }
+
+      const projBRes = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+        body: JSON.stringify({ title: 'S3 Project B' }),
+      })
+      const { project: projB } = (await projBRes.json()) as { project: { id: string } }
+
+      // 2. Presign -> Direct PUT -> Complete (omitting sha256 so server streams hash cleanly!)
+      const payloadA = Buffer.from('A'.repeat(400), 'utf8')
+      const shaA = sha256Hex(payloadA)
+      const presignA = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/presign`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({
+            filename: '标书原件.pdf',
+            relativePath: '标书目录/标书原件.pdf',
+            mimeType: 'application/pdf',
+            bytes: payloadA.byteLength,
+          }),
+        },
+      )
+      expect(presignA.status).toBe(200)
+      const preA = (await presignA.json()) as {
+        uploadToken: string
+        fileId: string
+        key: string
+        uploadUrl: string
+        headers: Record<string, string>
+      }
+
+      // Completing before uploading to S3 must fail with 404 uploaded_object_not_found
+      const missingRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/presign/complete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({ uploadToken: preA.uploadToken }),
+        },
+      )
+      expect(missingRes.status).toBe(404)
+      expect(((await missingRes.json()) as { error: { code: string } }).error.code).toBe(
+        'uploaded_object_not_found',
+      )
+
+      // Direct browser PUT straight to mock S3 (no container auth headers!)
+      const s3PutRes = await fetch(preA.uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': preA.headers['Content-Type']!,
+          'Content-Length': String(payloadA.byteLength),
+        },
+        body: payloadA,
+      })
+      expect(s3PutRes.status).toBe(200)
+
+      // Replaying Project A's uploadToken against Project B must be rejected with 403!
+      const hijackRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${projB.id}/files/presign/complete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({ uploadToken: preA.uploadToken }),
+        },
+      )
+      expect(hijackRes.status).toBe(403)
+      expect(((await hijackRes.json()) as { error: { code: string } }).error.code).toBe(
+        'token_project_mismatch',
+      )
+
+      // Legitimate complete on Project A -> 201 Created + real SHA-256
+      const completeA = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/presign/complete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({ uploadToken: preA.uploadToken }),
+        },
+      )
+      expect(completeA.status).toBe(201)
+      const compBody = (await completeA.json()) as {
+        file: { id: string; bytes: number; sha256: string }
+        deduplicated: boolean
+      }
+      expect(compBody.deduplicated).toBe(false)
+      expect(compBody.file.id).toBe(preA.fileId)
+      expect(compBody.file.bytes).toBe(400)
+      expect(compBody.file.sha256).toBe(shaA)
+
+      // Idempotent retry on /complete -> 200 deduplicated=true
+      const retryComplete = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/presign/complete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({ uploadToken: preA.uploadToken }),
+        },
+      )
+      expect(retryComplete.status).toBe(200)
+      expect(((await retryComplete.json()) as { deduplicated: boolean }).deduplicated).toBe(true)
+
+      // Download route reads back exact bytes from S3 with SHA-256 verification
+      const dlRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/${compBody.file.id}/download`,
+        { headers: { 'X-Subject': 'cust_a' } },
+      )
+      expect(dlRes.status).toBe(200)
+      expect(Buffer.from(await dlRes.arrayBuffer()).equals(payloadA)).toBe(true)
+
+      // 3. Same-project instant-check triggers server-side CopyObject on S3 (0 download!)
+      const copiesBefore = mockS3.copyCount
+      const instantRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/instant-check`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({
+            items: [
+              {
+                clientKey: 'dup-1',
+                filename: '标书副本.pdf',
+                relativePath: '附件/标书副本.pdf',
+                bytes: 400,
+                sha256: shaA,
+              },
+            ],
+          }),
+        },
+      )
+      expect(instantRes.status).toBe(200)
+      const instantBody = (await instantRes.json()) as {
+        results: Array<{ status: string; file?: { id: string } }>
+      }
+      expect(instantBody.results[0]?.status).toBe('instant_deduped')
+      expect(mockS3.copyCount).toBe(copiesBefore + 1)
+
+      // 4. Atomic project storage quota (used=800 / cap=1200):
+      //    Pre-sign of 500 bytes fails immediately with 413
+      const overQuotaPre = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/presign`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({ filename: 'too-big.bin', bytes: 500 }),
+        },
+      )
+      expect(overQuotaPre.status).toBe(413)
+      expect(((await overQuotaPre.json()) as { error: { code: string } }).error.code).toBe(
+        'project_storage_quota_exceeded',
+      )
+
+      //    Two concurrent 300-byte presigns (each fits under 800+300 <= 1200) ->
+      //    1st completes (used=1100), 2nd fails at /complete with 413 AND deletes orphan S3 object!
+      const buf300 = Buffer.from('B'.repeat(300), 'utf8')
+      const [p1Res, p2Res] = await Promise.all([
+        fetch(`${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/presign`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({ filename: 'race1.bin', bytes: 300, sha256: sha256Hex(buf300) }),
+        }),
+        fetch(`${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/presign`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({ filename: 'race2.bin', bytes: 300, sha256: sha256Hex(buf300) }),
+        }),
+      ])
+      expect(p1Res.status).toBe(200)
+      expect(p2Res.status).toBe(200)
+      const p1 = (await p1Res.json()) as { uploadToken: string; uploadUrl: string; key: string; headers: Record<string, string> }
+      const p2 = (await p2Res.json()) as { uploadToken: string; uploadUrl: string; key: string; headers: Record<string, string> }
+
+      expect(
+        (await fetch(p1.uploadUrl, { method: 'PUT', headers: { 'Content-Type': p1.headers['Content-Type']!, 'Content-Length': '300' }, body: buf300 })).status,
+      ).toBe(200)
+      expect(
+        (await fetch(p2.uploadUrl, { method: 'PUT', headers: { 'Content-Type': p2.headers['Content-Type']!, 'Content-Length': '300' }, body: buf300 })).status,
+      ).toBe(200)
+
+      const c1 = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/presign/complete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({ uploadToken: p1.uploadToken }),
+        },
+      )
+      expect(c1.status).toBe(201)
+
+      const c2 = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${projA.id}/files/presign/complete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'cust_a' },
+          body: JSON.stringify({ uploadToken: p2.uploadToken }),
+        },
+      )
+      expect(c2.status).toBe(413)
+      expect(((await c2.json()) as { error: { code: string } }).error.code).toBe(
+        'project_storage_quota_exceeded',
+      )
+      // Orphan S3 object from rejected race2.bin must have been cleaned up!
+      expect(mockS3.objects.has(`containers/e2e/${p2.key}`)).toBe(false)
+    },
+  )
 })

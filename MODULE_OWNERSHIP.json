@@ -230,10 +230,12 @@
             "apps/container-runtime/server/domains/spaces/**",
             "apps/container-runtime/server/routes/spaces.ts",
             "apps/container-runtime/server/storage.ts",
+            "apps/container-runtime/server/storage/**",
             "apps/container-runtime/server/path-safety.ts",
-            "apps/container-runtime/test/dual-spaces.test.ts"
+            "apps/container-runtime/test/dual-spaces.test.ts",
+            "apps/container-runtime/test/s3-object-storage.test.ts"
           ],
-          "testCmd": "npx vitest run apps/container-runtime/test/dual-spaces.test.ts"
+          "testCmd": "npx vitest run apps/container-runtime/test/dual-spaces.test.ts apps/container-runtime/test/s3-object-storage.test.ts"
         },
         {
           "id": "server-domain-projects",

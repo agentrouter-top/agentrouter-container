@@ -14,6 +14,7 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
+import { signPresignUploadToken, verifyPresignUploadToken } from '../../storage/presign-token.ts'
 import { mapSandboxFile, mapVaultItem, mapVaultProfile } from '../shared/mappers.ts'
 import {
   shouldHideWorkingArea,
@@ -56,6 +57,49 @@ export const InstantCheckFileItemSchema = z.object({
 export const InstantCheckFilesRequestSchema = z.object({
   items: z.array(InstantCheckFileItemSchema).max(500),
 })
+
+const PresignProjectUploadRequestSchema = z.object({
+  filename: z
+    .string()
+    .trim()
+    .min(1)
+    .max(260)
+    .refine(
+      (v) => v !== '.' && v !== '..' && !/[\u0000-\u001f\u007f/\\]/.test(v),
+      'filename must not contain path separators or control characters',
+    ),
+  relativePath: z.string().trim().min(1).max(1024).optional(),
+  mimeType: z.string().trim().min(1).max(200).optional(),
+  bytes: z.number().int().nonnegative(),
+  sha256: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{64}$/i, 'sha256 must be a 64-character hex string')
+    .transform((v) => v.toLowerCase())
+    .optional(),
+  area: z.enum(['inputs', 'working']).optional(),
+})
+
+const CompletePresignedUploadRequestSchema = z.object({
+  uploadToken: z.string().trim().min(1).max(8192),
+  sha256: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{64}$/i, 'sha256 must be a 64-character hex string')
+    .transform((v) => v.toLowerCase())
+    .optional(),
+})
+
+export interface PresignedProjectUploadResponse {
+  uploadToken: string
+  fileId: string
+  key: string
+  uploadUrl: string
+  method: 'PUT'
+  headers: Record<string, string>
+  expiresAt: string
+  expiresInSeconds: number
+}
 
 export type InstantCheckFileResult =
   | { clientKey: string; status: 'already_exists'; file: SandboxFile }
@@ -1125,6 +1169,275 @@ export class SandboxFilesDomain {
     }
 
     return { project, files, vault }
+  }
+
+  async createPresignedProjectUpload(input: {
+    projectId: string
+    expectedSubject?: string | ProjectAccessContext
+    rawBody: unknown
+    sessionSecret: string
+    isExplicitOperator?: boolean
+    maxFileBytes: number
+    maxProjectStorageBytes?: number
+    presignExpiresSeconds?: number
+  }): Promise<PresignedProjectUploadResponse> {
+    // Always verify project access before disclosing direct-upload capability
+    await this.ctx.getProjectOrThrow(input.projectId, input.expectedSubject)
+    if (!this.ctx.storage.supportsPresignedDirectUpload) {
+      throw new HttpError(
+        501,
+        'direct_upload_not_configured',
+        'Presigned direct object upload is not enabled when STORAGE_PROVIDER=local',
+      )
+    }
+
+    const body = PresignProjectUploadRequestSchema.parse(input.rawBody)
+    const relativePath = SafeRelativePathSchema.parse(body.relativePath ?? body.filename)
+    const mimeType = body.mimeType || 'application/octet-stream'
+    const area: SandboxArea =
+      input.isExplicitOperator && body.area === 'working' ? 'working' : 'inputs'
+    const uploadedBy: 'customer' | 'agent' =
+      input.isExplicitOperator && area === 'working' ? 'agent' : 'customer'
+
+    if (body.bytes > input.maxFileBytes) {
+      throw new HttpError(
+        413,
+        'payload_too_large',
+        `Request body exceeds maximum size (${input.maxFileBytes} bytes)`,
+      )
+    }
+
+    const { project } = await this.runUploadPreCheck({
+      projectId: input.projectId,
+      expectedSubject: input.expectedSubject,
+      uploadedBy,
+      maxProjectStorageBytes: input.maxProjectStorageBytes,
+      incomingBytes: body.bytes,
+    })
+
+    const fileId = `fil_${randomUUID().slice(0, 12)}`
+    const presigned = await this.ctx.storage.createPresignedProjectPutUrl({
+      subject: project.subject,
+      projectId: project.id,
+      area,
+      fileId,
+      relativePath,
+      contentType: mimeType,
+      contentLength: body.bytes,
+      expiresInSeconds: input.presignExpiresSeconds,
+    })
+
+    const tokenTtlSeconds = presigned.expiresInSeconds + 300
+    const uploadToken = signPresignUploadToken(
+      {
+        v: 1,
+        projectId: project.id,
+        subject: project.subject,
+        fileId,
+        area,
+        relativePath,
+        filename: body.filename,
+        mimeType,
+        key: presigned.key,
+        expectedBytes: body.bytes,
+        ...(body.sha256 ? { expectedSha256: body.sha256 } : {}),
+        uploadedBy,
+        exp: Math.floor(Date.now() / 1000) + tokenTtlSeconds,
+      },
+      input.sessionSecret,
+    )
+
+    return {
+      uploadToken,
+      fileId,
+      key: presigned.key,
+      uploadUrl: presigned.url,
+      method: 'PUT',
+      headers: presigned.headers,
+      expiresAt: presigned.expiresAt,
+      expiresInSeconds: presigned.expiresInSeconds,
+    }
+  }
+
+  async completePresignedProjectUpload(input: {
+    projectId: string
+    expectedSubject?: string | ProjectAccessContext
+    rawBody: unknown
+    sessionSecret: string
+    maxFileBytes: number
+    maxProjectStorageBytes?: number
+  }): Promise<{ file: SandboxFile; deduplicated: boolean }> {
+    await this.ctx.getProjectOrThrow(input.projectId, input.expectedSubject)
+    if (!this.ctx.storage.supportsPresignedDirectUpload) {
+      throw new HttpError(
+        501,
+        'direct_upload_not_configured',
+        'Presigned direct object upload is not enabled when STORAGE_PROVIDER=local',
+      )
+    }
+
+    const body = CompletePresignedUploadRequestSchema.parse(input.rawBody)
+    const token = verifyPresignUploadToken(body.uploadToken, input.sessionSecret)
+    if (token.projectId !== input.projectId) {
+      throw new HttpError(
+        403,
+        'token_project_mismatch',
+        'Upload token does not match the target project',
+      )
+    }
+
+    const { project } = await this.runUploadPreCheck({
+      projectId: input.projectId,
+      expectedSubject: input.expectedSubject,
+      uploadedBy: token.uploadedBy,
+      maxProjectStorageBytes: 0,
+    })
+    if (token.subject !== project.subject) {
+      throw new HttpError(
+        403,
+        'token_project_mismatch',
+        'Upload token subject does not match the target project owner',
+      )
+    }
+
+    // Idempotent fast-check before hitting object storage if this token was already finalized
+    const preExisting = await this.ctx.pool.query(
+      `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2`,
+      [token.fileId, project.id],
+    )
+    if (preExisting.rows[0]) {
+      if (preExisting.rows[0].purged_at) {
+        throw new HttpError(
+          409,
+          'upload_token_already_used',
+          'Upload token refers to a file that was already deleted',
+        )
+      }
+      return { file: mapSandboxFile(preExisting.rows[0]), deduplicated: true }
+    }
+
+    const head = await this.ctx.storage.headStoredFile(token.key)
+    if (!head) {
+      throw new HttpError(
+        404,
+        'uploaded_object_not_found',
+        'Uploaded object was not found in object storage; please upload the file before completing',
+      )
+    }
+
+    if (head.bytes > input.maxFileBytes) {
+      await this.ctx.storage.deleteStoredFile(token.key).catch(() => {})
+      throw new HttpError(
+        413,
+        'payload_too_large',
+        `Uploaded object exceeds maximum size (${input.maxFileBytes} bytes)`,
+      )
+    }
+
+    if (head.bytes !== token.expectedBytes) {
+      await this.ctx.storage.deleteStoredFile(token.key).catch(() => {})
+      throw new HttpError(
+        409,
+        'uploaded_size_mismatch',
+        `Uploaded object size (${head.bytes} bytes) does not match signed size (${token.expectedBytes} bytes)`,
+      )
+    }
+
+    if (token.expectedSha256 && body.sha256 && token.expectedSha256 !== body.sha256) {
+      await this.ctx.storage.deleteStoredFile(token.key).catch(() => {})
+      throw new HttpError(
+        400,
+        'sha256_mismatch',
+        'Provided SHA-256 does not match the SHA-256 bound to the presigned upload token',
+      )
+    }
+
+    const providedSha256 = body.sha256 ?? token.expectedSha256
+    const headSha256 =
+      head.sha256 && /^[a-f0-9]{64}$/i.test(head.sha256) ? head.sha256.toLowerCase() : undefined
+    if (providedSha256 && headSha256 && providedSha256 !== headSha256) {
+      await this.ctx.storage.deleteStoredFile(token.key).catch(() => {})
+      throw new HttpError(
+        400,
+        'sha256_mismatch',
+        'Uploaded object SHA-256 metadata does not match expected SHA-256',
+      )
+    }
+
+    let finalSha256 = providedSha256 ?? headSha256
+    if (!finalSha256) {
+      const computed = await this.ctx.storage.computeStoredFileSha256(token.key)
+      if (computed.bytes !== head.bytes) {
+        await this.ctx.storage.deleteStoredFile(token.key).catch(() => {})
+        throw new HttpError(
+          409,
+          'uploaded_size_mismatch',
+          'Uploaded object changed while verifying integrity',
+        )
+      }
+      finalSha256 = computed.sha256
+    }
+
+    const maxStorage = Number(input.maxProjectStorageBytes ?? 0)
+    const enforceStorageQuota = Number.isFinite(maxStorage) && maxStorage > 0
+
+    let shouldCleanupObjectOnFailure = true
+    try {
+      return await withTransaction(this.ctx.pool, async (client) => {
+        await client.query(`SELECT id FROM projects WHERE id = $1 FOR UPDATE`, [project.id])
+
+        const existingRes = await client.query(
+          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2`,
+          [token.fileId, project.id],
+        )
+        if (existingRes.rows[0]) {
+          shouldCleanupObjectOnFailure = false
+          if (existingRes.rows[0].purged_at) {
+            throw new HttpError(
+              409,
+              'upload_token_already_used',
+              'Upload token refers to a file that was already deleted',
+            )
+          }
+          return { file: mapSandboxFile(existingRes.rows[0]), deduplicated: true }
+        }
+
+        if (enforceStorageQuota) {
+          const usedBytes = await this.getProjectStorageUsedBytes(client, project.id)
+          if (usedBytes + head.bytes > maxStorage) {
+            throw createProjectStorageQuotaError(usedBytes, maxStorage)
+          }
+        }
+
+        const { rows } = await client.query(
+          `INSERT INTO sandbox_files (
+             id, project_id, subject, area, path, filename, mime_type,
+             bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, NOW(), NOW())
+           RETURNING *`,
+          [
+            token.fileId,
+            project.id,
+            project.subject,
+            token.area,
+            token.relativePath,
+            token.filename,
+            token.mimeType,
+            head.bytes,
+            finalSha256,
+            token.uploadedBy,
+            token.key,
+          ],
+        )
+        await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+        return { file: mapSandboxFile(rows[0]!), deduplicated: false }
+      })
+    } catch (err) {
+      if (shouldCleanupObjectOnFailure) {
+        await this.ctx.storage.deleteStoredFile(token.key).catch(() => {})
+      }
+      throw err
+    }
   }
 
 }

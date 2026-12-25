@@ -27,6 +27,14 @@ import {
 import * as builtInRecipes from '@agentrouter-top/container-protocol/recipes'
 import { loadEpayConfig, type EpayConfig } from './payment.ts'
 import { FINANCE_AGENT_INSTRUCTIONS_MD } from './recipes/finance-copilot.ts'
+import { DEFAULT_S3_PRESIGN_EXPIRES_SECONDS } from './storage/s3-provider.ts'
+import {
+  MAX_PRESIGN_EXPIRES_SECONDS,
+  parseEndpointUrl,
+  sanitizeBucketName,
+  sanitizeKeyPrefix,
+  sanitizeRegion,
+} from './storage/s3-sigv4.ts'
 
 export const DEFAULT_GENERIC_CONTAINER: ContainerDefinition = ContainerDefinitionSchema.parse({
   id: 'generic-workspace-v1',
@@ -121,11 +129,33 @@ export interface AiAccessGateConfig {
 
 export const DEFAULT_MAX_PROJECT_STORAGE_BYTES = 20 * 1024 * 1024 * 1024 // 20 GB
 
+export type StorageProviderKind = 'local' | 's3'
+
+export interface S3StorageRuntimeConfig {
+  endpoint: string
+  publicEndpoint?: string
+  region: string
+  bucket: string
+  accessKeyId: string
+  secretAccessKey: string
+  sessionToken?: string
+  forcePathStyle: boolean
+  keyPrefix?: string
+  presignExpiresSeconds: number
+}
+
+export interface StorageRuntimeConfig {
+  provider: StorageProviderKind
+  localDir: string
+  s3?: S3StorageRuntimeConfig
+}
+
 export interface RuntimeConfig {
   port: number
   host: string
   databaseUrl: string
   storageDir: string
+  storage: StorageRuntimeConfig
   bridgeToken: string
   adminToken?: string
   authMode: AuthMode
@@ -618,6 +648,72 @@ export function loadRuntimeConfig(
   }
 
   const storageDir = path.resolve((env.STORAGE_DIR ?? '/data/sandbox').trim() || '/data/sandbox')
+  const rawStorageProvider = (
+    (env.STORAGE_PROVIDER ?? env.OBJECT_STORAGE_PROVIDER)?.trim().toLowerCase() || 'local'
+  ) as string
+  if (rawStorageProvider !== 'local' && rawStorageProvider !== 's3') {
+    throw new Error(
+      `Invalid STORAGE_PROVIDER "${env.STORAGE_PROVIDER ?? env.OBJECT_STORAGE_PROVIDER}": expected "local" or "s3"`,
+    )
+  }
+  const storageProvider: StorageProviderKind = rawStorageProvider
+  let storageConfig: StorageRuntimeConfig = {
+    provider: 'local',
+    localDir: storageDir,
+  }
+  if (storageProvider === 's3') {
+    const rawEndpoint = env.S3_ENDPOINT?.trim() || ''
+    const rawRegion = env.S3_REGION?.trim() || ''
+    const rawBucket = env.S3_BUCKET?.trim() || ''
+    const accessKeyId = env.S3_ACCESS_KEY_ID?.trim() || ''
+    const secretAccessKey = env.S3_SECRET_ACCESS_KEY?.trim() || ''
+    const missing: string[] = []
+    if (!rawEndpoint) missing.push('S3_ENDPOINT')
+    if (!rawRegion) missing.push('S3_REGION')
+    if (!rawBucket) missing.push('S3_BUCKET')
+    if (!accessKeyId) missing.push('S3_ACCESS_KEY_ID')
+    if (!secretAccessKey) missing.push('S3_SECRET_ACCESS_KEY')
+    if (missing.length > 0) {
+      throw new Error(
+        `STORAGE_PROVIDER="s3" requires environment variables: ${missing.join(', ')}`,
+      )
+    }
+
+    const endpoint = parseEndpointUrl(rawEndpoint).toString().replace(/\/+$/, '')
+    const rawPublicEndpoint = env.S3_PUBLIC_ENDPOINT?.trim() || ''
+    const publicEndpoint = rawPublicEndpoint
+      ? parseEndpointUrl(rawPublicEndpoint).toString().replace(/\/+$/, '')
+      : undefined
+    const region = sanitizeRegion(rawRegion)
+    const bucket = sanitizeBucketName(rawBucket)
+    const forcePathStyle = parseOptionalEnvBoolean(env, 'S3_FORCE_PATH_STYLE') ?? false
+    const keyPrefix = sanitizeKeyPrefix(env.S3_KEY_PREFIX) || undefined
+    const sessionToken = env.S3_SESSION_TOKEN?.trim() || undefined
+    const presignExpiresRaw = parseOptionalEnvInt(env, 'S3_PRESIGN_EXPIRES_SECONDS')
+    const presignExpiresSeconds = presignExpiresRaw ?? DEFAULT_S3_PRESIGN_EXPIRES_SECONDS
+    if (presignExpiresSeconds < 60 || presignExpiresSeconds > MAX_PRESIGN_EXPIRES_SECONDS) {
+      throw new Error(
+        `Invalid S3_PRESIGN_EXPIRES_SECONDS="${presignExpiresSeconds}" (expected integer 60..${MAX_PRESIGN_EXPIRES_SECONDS})`,
+      )
+    }
+
+    storageConfig = {
+      provider: 's3',
+      localDir: storageDir,
+      s3: {
+        endpoint,
+        ...(publicEndpoint ? { publicEndpoint } : {}),
+        region,
+        bucket,
+        accessKeyId,
+        secretAccessKey,
+        ...(sessionToken ? { sessionToken } : {}),
+        forcePathStyle,
+        ...(keyPrefix ? { keyPrefix } : {}),
+        presignExpiresSeconds,
+      },
+    }
+  }
   const bridgeToken = (env.BRIDGE_TOKEN ?? '').trim()
   if (!bridgeToken) {
     throw new Error('Missing required BRIDGE_TOKEN environment variable')
@@ -940,6 +1036,7 @@ export function loadRuntimeConfig(
     host,
     databaseUrl,
     storageDir,
+    storage: storageConfig,
     bridgeToken,
     adminToken,
     authMode,
