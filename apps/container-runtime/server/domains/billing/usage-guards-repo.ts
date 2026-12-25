@@ -210,6 +210,15 @@ export class UsageGuardsDomain {
     unblockedEvents: ProjectEvent[]
     updatedUsageSummary: ProjectUsageSummary | null
   }> {
+    // In manual_release concierge mode, zero automatic AI turns fire on customer uploads/messages,
+    // so 0-credit invited pilot customers must never be blocked by PAYG/metered execution quota gates.
+    if (String(projRow.delivery_release_mode ?? 'auto') === 'manual_release') {
+      return {
+        flatRevisionFeeWaived: false,
+        unblockedEvents: [],
+        updatedUsageSummary: null,
+      }
+    }
     const policy = this.ctx.getUsageQuotaPolicy()
     const billingMode = this.ctx.getBillingMode()
     const projectId = String(projRow.id)

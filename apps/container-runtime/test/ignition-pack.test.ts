@@ -768,4 +768,84 @@ describe('Doc Studio Pilot Ignition Pack (manual_release + Operator Inbox + #57 
       expect(opDetailTxt).toContain('SECRET_OPERATOR_NOTE')
     },
   )
+
+  it(
+    'allows 0-credit invited guest customers to upload files and post follow-up messages under BILLING_MODE=payg when DELIVERY_RELEASE_MODE=manual_release',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-ignition-payg-manual-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_payg_manual',
+        AUTH_MODE: 'local_account',
+        SESSION_SECRET: 'payg-manual-secret',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        DELIVERY_RELEASE_MODE: 'manual_release',
+        OPERATOR_SUBJECTS: 'loc_founder',
+        BILLING_MODE: 'payg',
+        STARTER_GRANT_CREDITS: '2000',
+        USAGE_QUOTA_ENABLED: 'true',
+        USAGE_QUOTA_INCLUDED_TOKENS: '0',
+        USAGE_QUOTA_MIN_CREDITS_TO_CONTINUE: '100',
+        USAGE_QUOTA_OVERAGE_MODE: 'metered_overage',
+        AI_ACCESS_GATE_MODE: 'allowlist_or_invite',
+        AI_INVITE_CODES: 'PILOTPAYG:5',
+      })
+      cleanups.push(() => runtime.close())
+      const base = runtime.baseUrl
+
+      // Mint fresh guest session (0 balance) + redeem invite code
+      const guestRes = await fetch(`${base}/api/container/v1/auth/guest`, { method: 'POST' })
+      expect(guestRes.status).toBe(201)
+      const guestCookie = extractCookie(guestRes)
+
+      const redeemRes = await fetch(`${base}/api/container/v1/auth/redeem-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: guestCookie },
+        body: JSON.stringify({ code: 'PILOTPAYG' }),
+      })
+      expect(redeemRes.status).toBe(200)
+
+      // Create manual_release project, upload file, and post multiple follow-up messages with 0 balance!
+      const createRes = await fetch(`${base}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: guestCookie },
+        body: JSON.stringify({
+          title: 'PAYG 零余额试点投料',
+          workflowMode: 'direct',
+          intakeData: { entry: 'concierge_drop' },
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { project } = (await createRes.json()) as { project: { id: string; deliveryReleaseMode: string } }
+      expect(project.deliveryReleaseMode).toBe('manual_release')
+
+      const upRes = await fetch(`${base}/api/container/v1/projects/${project.id}/files`, {
+        method: 'POST',
+        headers: {
+          Cookie: guestCookie,
+          'Content-Type': 'application/octet-stream',
+          'X-Sandbox-Path': encodeURIComponent('招标需求.txt'),
+          'X-Sandbox-Filename': encodeURIComponent('招标需求.txt'),
+          'X-Sandbox-Mime-Type': 'text/plain',
+        },
+        body: Buffer.from('试点投料内容', 'utf8'),
+      })
+      expect(upRes.status).toBe(201)
+
+      const msgRes = await fetch(`${base}/api/container/v1/projects/${project.id}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: guestCookie },
+        body: JSON.stringify({ body: '请专属团队帮我整理并打磨成稿。' }),
+      })
+      expect(msgRes.status).toBe(201)
+    },
+  )
 })
