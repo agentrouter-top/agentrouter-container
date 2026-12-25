@@ -10,7 +10,7 @@
 > - `polish-18-inline-rating-prompt.html` (`R1` playable zero-pollution `1–5` rating state machine)
 > - `polish-12-agent-call-console.html` (`A3-L1` all-left single-line live-action console)
 >
-> **Supplemental Secondary Views & Edge States**: Non-Word File Previews (PDF, Image/Scan, Excel/CSV, Markdown/Code), Version History & Diff, Delivery Close-Out Sheet, Minimal Account Popover, and Production Edge-States (SSE resilience, C3 Stop/Send orb, partial upload retry, porcelain micro-confirmations, empty search, `1280×800` responsive layout, cross-project notifications) follow these exact same tokens and strict bans, with verified visual layouts in `art-supplemental-file-previews.html`, `art-supplemental-delivery-versions.html`, and `art-supplemental-edge-states.html`.
+> **Supplemental Secondary Views & Edge States**: Non-Word File Previews (PDF, Image/Scan, Excel/CSV, Markdown/Code), Version History & Diff, Delivery Close-Out Sheet, Minimal Account Popover, Production Edge-States (SSE resilience, C3 Stop/Send orb, partial upload retry, porcelain micro-confirmations, empty search, `1280×800` responsive layout, cross-project notifications), Modular Plans, Monthly Tiers & Entitlements (`套餐与额度`, Swarm Calm Gate, Quota Low/Exhausted Guard), and Personal Long-Term Preferences Doc (`偏好与规范.md`) × Read-Only Deliverable Share Links (`/share/:token`) follow these exact same tokens and strict bans, with verified visual layouts in `art-supplemental-file-previews.html`, `art-supplemental-delivery-versions.html`, `art-supplemental-edge-states.html`, `art-supplemental-plans-entitlements.html`, and `art-supplemental-memory-and-share.html`.
 
 ---
 
@@ -348,7 +348,7 @@ Renders inside the Left `60%` viewport as a single elevated `#FFFFFF` porcelain 
 
 ## 7. Strict Bans Checklist (Hard Audit Gate — Zero Exceptions)
 
-Every PR and visual audit MUST verify **ZERO** occurrences of all 14 prohibited anti-patterns:
+Every PR and visual audit MUST verify **ZERO** occurrences of all 15 prohibited anti-patterns:
 
 1. **0 `backdrop-filter`** (`backdrop-filter` / `-webkit-backdrop-filter`) anywhere in CSS or inline styles.
 2. **0 boxes/bubbles in `S2-D`**: No grey/tinted cards, borders, or message bubbles wrapping user prompts, process trace rows, warning/fault rows, or assistant answers.
@@ -364,6 +364,7 @@ Every PR and visual audit MUST verify **ZERO** occurrences of all 14 prohibited 
 12. **0 internal jargon or secret/path leaks**: Never expose `沙箱`, `本单文件`, `中控台`, `container_*`, `prj_*`, `C:\`/`D:\`/`/Users/`, or tokens/keys to customer UI.
 13. **0 native `window.confirm()` / `window.alert()` / `window.prompt()` or center-screen blocking destructive modals**: All destructive or version-restore confirmations use anchored porcelain micro-confirmation popovers (`.confirm-popover`) with zero `backdrop-filter`.
 14. **0 noisy red numeric counter badges on the Topbar notification bell**: Unread cross-project activity is signaled exclusively by a quiet `6px` twilight-indigo (`#5B4D96`) dot.
+15. **0 loud SaaS pricing badges, gold crowns, or blocking quota-exhausted red error modals**: Plans & Entitlements use serene porcelain sheets (`套餐与额度`), a quiet `11px` lock glyph on gated tabs, non-blocking `32px` top whisper strips, and in-place `◐` pause rows on the `S2-D` rail.
 
 ---
 
@@ -471,3 +472,73 @@ Every PR and visual audit MUST verify **ZERO** occurrences of all 14 prohibited 
      - Anchored inside Left `.main-viewport` over the `#F6F5F9` desk (`position: absolute; left: 18px; bottom: 18px; width: 348px; background: #FFFFFF; border: 1px solid rgba(43, 37, 66, 0.13); border-radius: 10px; box-shadow: 0 12px 32px -14px rgba(21, 19, 32, 0.22)` — **ZERO `backdrop-filter`**).
      - Left `7px` `#16805C` emerald dot + kicker (`<Project Name> · 后台完成`) + deliverable summary; right `查看 →` (`#5B4D96`) + `×` dismiss; bottom `2px` `#F2EFF9` track with `#5B4D96` `4000ms` auto-dismiss hairline (pauses on hover).
      - **Zero Focus-Steal Invariant**: Displaying or dismissing `.cross-toast` NEVER shifts keyboard focus, NEVER obscures Left Rail, and NEVER interrupts active user typing inside Right `C3`.
+
+### 8.3 Addendum C — Modular Plans, Monthly Tiers & Entitlements (`套餐与额度`, `@supplemental-designer`)
+
+> **Source Prototype**: `D:\AgentTeam\.artifacts\workroom-design-lab-20261225\art-supplemental-plans-entitlements.html` (verified across 4 `1440×900` PNGs: `supp-08-plans-and-quotas.png`, `supp-09-swarm-entitlement-gate.png`, `supp-10-quota-low-warning.png`, `supp-11-quota-exhausted-pause.png`; 0 `backdrop-filter`, 0 loud SaaS badges, 40%+ whitespace).
+
+- **Modular Drop-In Config Architecture (`EntitlementConfig`)**:
+  - Decouples app-level monthly tiers (`tiers[]`, `billingCycle: 'monthly' | 'annual'`, `currentTierId`) from unified `AgentRouter` shared credits (`usage.sharedBalanceCny`, `autoBalanceFallback`), allowing any future vertical Business Container App to plug in custom tier definitions without modifying layout chrome.
+- **View 1 — Modular Plan & Quota Sheet (`套餐与额度`, `?scene=plans`, reachable from Account Popover `L`)**:
+  - Auto-collapses the Left `212px` Rail so the elevated `#FFFFFF` `.plans-sheet` (`max-width: 786px; border: 1px solid #EAE7F3; border-radius: 12px; box-shadow: 0 16px 40px -28px rgba(21, 19, 32, 0.20); padding: 24px 30px`) breathes inside Left `60%` while the Right `40%` conversation stays live and untouched.
+  - **Header**: Mono kicker (`PLANS & ENTITLEMENTS · AGENTROUTER UNIFIED BILLING`), `20.5px` serif title `套餐与额度`, segmented cycle pill (`.cycle-seg`, `#EFEBF6` track, `24px` buttons: `按月订阅 | 按年订阅 省 17%`), and whisper `← 返回文档` link.
+  - **Current Plan & AgentRouter Shared Credits Ribbon (`.quota-ribbon`)**:
+    - `#FAF9FC`, `1px solid #EAE7F3`, `border-radius: 10px`, `padding: 15px 18px`, `grid-template-columns: 1.25fr 1px 1fr; gap: 18px`.
+    - Left column: active tier + `#F3F0FA` `#3D3073` pill (`专家团已解锁`), mono usage (`used / limit`), `3px` `#EAE7F3` track with `#5B4D96` fill, renewal date + `消耗明细 ↗`.
+    - Right column: `AgentRouter 统一余额` (`17px` mono `¥ 248.60`) + cross-app shared caption + `账单与充值 ↗`.
+  - **Serene 3-Tier Porcelain Grid (`.tier-grid`)**:
+    - `grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px` (`基础版 ¥99/月`, `专业协同版 · Pro ¥299/月` unlocking Swarm 12 并发, `企业尊享版 ¥980/月`; annual equivalents `¥82 / ¥249 / ¥820`).
+    - Active tier card (`.tier-card.is-current`): `border-color: rgba(91, 77, 150, 0.28); background: #FDFCFF; box-shadow: 0 10px 26px -22px rgba(91, 77, 150, 0.36)`.
+    - Price display: `26px` weight `400` mono (`letter-spacing: -0.03em`); feature checklist uses crisp `✓` (`#247A5E` / `#5B4D96`) and muted `—` (`#CBC6D8`). `33px` pill CTAs (`is-outline`, `is-current-btn`, `is-solid` `#151320`).
+  - **Auto-Fallback Switch Footer (`.plans-foot-row`)**:
+    - Top hairline separator, copy `额度用尽时自动使用 AgentRouter 余额续接` + `34×19` `.calm-switch` (`#EAE7F3` off, `#5B4D96` on).
+- **View 2 — Swarm Entitlement Calm Gate (`未开通 Swarm 档位态`, `?scene=swarm-gate`)**:
+  - Subbar `专家白板` tab displays a subtle `11×11` hairline lock glyph (`.tab-lock-glyph`; **zero gold crowns or modal walls**).
+  - Centered `.gate-sheet` (`max-width: 576px; padding: 28px 38px 34px; #FFFFFF; 1px solid #EAE7F3; border-radius: 12px`) inside Left `60%`: `176×56` minimalist hairline Swarm node SVG motif (`#5B4D96` coordinator node connected to 3 worker pills), `21px` serif title `开启专家团多角色并行协同`, 3 hairline capability rows (`96px 1fr`: `并行分工推进` / `白板全程透明` / `数据无损延续`), footer with quiet mono price (`¥ 299 / 月 · 含 25,000 额度`), `继续使用单 Agent 模式`, and `35px` `#151320` CTA pill `升级至专业协同版 →`.
+- **View 3 & 4 — Graceful Quota Low Warning & Exhausted Calm Pause (`?scene=quota-low`, `?scene=quota-exhausted`)**:
+  - **Top-of-Right-Column Whisper Quota Strip (`.quota-whisper-bar`, `height: 32px; padding: 0 18px`)**:
+    - **Low Warning (`<= 10%` remaining)**: `#FCF9F2` fill, `border-bottom: 1px solid rgba(180, 113, 32, 0.26)`, `#8A500E` text, `6px` `#B47120` dot (`本月协同额度剩余 8%（2,000 / 25,000）`), right links `余额续接 · 查看套餐 ×`. Non-blocking to live `S2-D` stream and Left A4 reading.
+    - **Exhausted (`.is-exhausted`)**: `#FDF8F9` fill, `border-bottom: 1px solid rgba(159, 45, 66, 0.24)`, `#9F2D42` text, `6px` `#9F2D42` dot (`本月套餐额度已用尽 · 上下文已完整保留`), right links `余额续接 (¥248.60) · 升级套餐`.
+  - **In-Place `S2-D` Quota Pause Row (`.p-row.is-quota-pause`)**:
+    - Strictly borderless on the `1px #ECEAF4` trace rail (**zero red error card**): `◐` amber half-moon (`#B47120`) + `额度已用尽` (`#8A500E`, weight `650`) + `上下文已完整保留，补充额度或开启余额续接后点击继续。` + inline actions `使用 AgentRouter 余额继续 →` (`#5B4D96`) and `查看套餐与额度`.
+  - **Pure-White Above-`C3` Resume Slot (`.quota-resume-slot`, Twin of `R1` Slot)**:
+    - `padding: 8px 2px 9px; border-top: 1px solid #EFEDF6`: `◐ 当前轮次已于断点静默暂停，未丢失任何已生成内容` + `24px` pill `余额续接并继续` (`#F3F0FA` / `#3D3073`, hover `#5B4D96` / `#FFFFFF`) + quiet `升级套餐`.
+    - Right state chip softens to `已静默暂停` (`#FCF9F2` / `#8A500E`), `C3` pill shifts to `.is-paused-input` (`#FAF9FC` / `#ECEAF4`), send orb mutes to `#DCD8E8`, and `A3-L1` displays amber pause status (`已暂停 · 保留断点` / `等待续接`).
+
+### 8.4 Addendum D — Personal Long-Term Preferences Doc (`偏好与规范.md`) & Read-Only Share Links (`/share/:token`) (`@ux-edge-designer`)
+
+> **Source Prototype**: `D:\AgentTeam\.artifacts\workroom-design-lab-20261225\art-supplemental-memory-and-share.html` (verified across 4 `1440×900` PNGs: `memshare-01-personal-preferences.png`, `memshare-02-share-popover.png`, `memshare-03-public-share-a4.png`, `memshare-04-share-passcode.png`; 0 `backdrop-filter`, 0 `window.confirm()`, 40%+ breathing space, aligned 1:1 with `V5_MODULE_CONTRACTS.md` §7.1).
+
+1. **`#3` Personal Long-Term Preferences Doc (`个人空间 · 偏好与规范.md`, `?scene=prefs`)**:
+   - **Pinned Top Editorial Entry in `个人空间` Rail (`.rail-pinned-prefs`)**:
+     - Sits directly at top of `个人空间` directory tree separated by a `1px` hairline rule above raw material groups: `#FFFFFF` (active `#F5F3FA`), `border: 1px solid rgba(91, 77, 150, 0.20)` (active `0.34`), `border-radius: 8px; padding: 8px 9px 7px`.
+     - Displays document icon + `偏好与规范.md` (`#3D3073` bold) + mono `常驻` micro-pill (`9.2px`, `rgba(91,77,150,0.10)`) + sub-caption `新建项目自动遵循`.
+   - **Minimalist Porcelain Markdown Reader / Editor (`.prefs-sheet`, ZERO complex Settings forms!)**:
+     - Elevated `#FFFFFF` sheet (`max-width: 616px; border: 1px solid rgba(43, 37, 66, 0.085); border-radius: 12px; box-shadow: 0 14px 36px -28px rgba(21, 19, 32, 0.22); padding: 24px 36px 28px`) on `#F6F5F9` desk.
+     - Top breadcrumb bar: `个人空间 / 偏好与规范.md` + emerald saved status (`● 已保存 · 刚刚`, `#16805C`) + right `21px` segmented pill (`排版预览 | 源码编辑`).
+     - Header (`21px` serif `个人偏好与规范` + concise subtitle) + **3 Calm Starter Template Chips** (`26px` hairline `#FAF9FC` pills: `+ 文风与排版规范`, `+ 公司通用介绍`, `+ 合规与审批红线`).
+     - Clean Markdown paper canvas (`min-height: 416px`): typographic preview (`##` muted hash headings + em-dash lists) or borderless plain `<textarea>` (`13.2px`, `line-height: 1.82`), footer `UTF-8 MARKDOWN · X KB / 100 KB | 新建工程仓库时自动写入 README.md 关联说明` wired to `GET/PUT /api/personal-space/preferences`.
+     - Right `40%` stream supports natural conversational updates (`已同步个人偏好与规范`) so users can edit either directly or via chat.
+
+2. **`#4A` Read-Only Share Micro-Popover (`Topbar 分享`, `?scene=share-popover`)**:
+   - **Quiet Topbar Trigger (`.whisper-top-btn`)**: `30px` pill button (`分享` + hairline link icon) placed directly left of `导出` inside active Engineering Repos (hidden in Personal Space and Empty Workspace). Hover/open shifts to `#F5F3FA` / `rgba(91, 77, 150, 0.28)` / `#3D3073`.
+   - **Pure Porcelain `312px` Share Popover (`.share-popover`)**:
+     - `top: calc(100% + 9px); right: -12px; width: 312px; background: #FFFFFF; border: 1px solid rgba(43, 37, 66, 0.14); border-radius: 12px; box-shadow: 0 18px 44px -18px rgba(21, 19, 32, 0.25)` with `9×9` rotated caret (**ZERO `backdrop-filter`**).
+     - Header: `只读分享链接` + mono pill `免登录只读` (`#F5F3FA` / `#5B4D96`).
+     - Form controls:
+       1. Scope segmented toggle (`当前文档` | `项目简报`) + `包含页边溯源批注（Margin Notes）` checkbox (`accent-color: #5B4D96`).
+       2. Expiry 3-way segmented toggle (`24 小时` | `7 天` | `30 天`).
+       3. Optional `4–8 位` passcode input (`height: 31px`, mono `letter-spacing: 0.08em`, placeholder `留空即公开只读浏览`).
+       4. Full-width `34px` `#151320` CTA `复制只读链接` (flips to `#16805C` `✓ 已复制只读链接` on copy; calls `POST /api/projects/:id/shares`).
+     - **Active Links Section (`.sp-active-sec`, `#FCFBFE`)**: Lists active shares (`GET /api/projects/:id/shares`) with optional mono `密码` tag, expiry + view count, and 1-click `复制` / `撤销` (`#8D323E`, calls `DELETE /api/projects/:id/shares/:shareId` immediately with zero `window.confirm()`).
+     - Privacy footer: `仅开放所选文件只读视图，绝不暴露对话与草稿工作区。`
+
+3. **`#4B` Standalone Public Read-Only A4 Viewer (`/share/:token`, `?scene=share-guest&pure=1`)**:
+   - **100% Standalone Guest Shell (`.guest-shell`)**: NO Right `40%` chat column, NO Left navigation rail, NO login/signup bloat!
+   - **Minimal `50px` Branded Header**: `序章` brand mark + document filename & version + quiet `#F5F3FA` pill (`● 只读分享 · 7 天内有效`) on left; right actions ONLY `隐藏边注` hairline pill and `#151320` `下载 .docx` primary pill (`GET /api/shares/:token/content?download=1`).
+   - **Centered Sticky `36px` Zoom Bar (`.guest-zoom-inner`, `max-width: 960px`)**: filename, page/section indicator, and `− / % / + | 适配宽度 | 100%` controls.
+   - **Exact Rigid Fixed-Size `794×1123` Stacked A4 Paper Sheets**: Vertical stack with `22px` gaps + synced `180px` wide Margin Notes column (`.a4-margin-col.is-wide`, toggleable via `隐藏边注`).
+
+4. **`#4C` Passcode-Protected Unlock Card (`/share/:token`, `?scene=share-passcode&pure=1`)**:
+   - Centered `.passcode-card` (`max-width: 392px; padding: 32px 32px 28px; #FFFFFF; border: 1px solid rgba(43, 37, 66, 0.12); border-radius: 14px; box-shadow: 0 22px 52px -26px rgba(21, 19, 32, 0.24)`) floating on `#F6F5F9` desk (70%+ calm whitespace).
+   - Contents: `42×42` `#F5F3FA` lock emblem, mono kicker `READ-ONLY SHARE · PASSCODE`, `19px` serif document title + expiry metadata, hairline divider, `40px` mono passcode input (`letter-spacing: 0.18em`) with eye visibility toggle, inline `#8D323E` error line (**zero red alert box**), `41px` `#151320` submit button `验证并查看文档` (`POST /api/shares/:token/unlock`), and quiet footer `此链接仅开放文档只读预览与下载，无需注册或登录账号。`
