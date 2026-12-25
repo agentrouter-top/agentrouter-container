@@ -169,3 +169,172 @@
   margin-top: 10px;
 }
 
+/* ---- 10. Clean Read-Only Generic Spreadsheet Viewer (Non-Finance Recipes) ---- */
+.sheet-workbench.is-generic-sheet {
+  padding: 0;
+  background: #FAF9FC;
+  color: var(--color-ink);
+}
+
+.sheet-workbench.is-generic-sheet .sheet-toolbar.is-generic {
+  padding: 8px 14px;
+  gap: 8px 12px;
+  background: #FFFFFF;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.sheet-workbench.is-generic-sheet .sheet-toolbar-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--color-ink);
+}
+
+.sheet-workbench.is-generic-sheet .sheet-toolbar-sub {
+  font-size: 11.5px;
+  color: var(--color-ink-muted);
+}
+
+.sheet-workbench.is-generic-sheet .sheet-search-input {
+  width: 196px;
+  height: 30px;
+  font-size: 12px;
+  border-color: var(--line-mid);
+  background: #FAF9FC;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-search-input:focus {
+  border-color: var(--color-indigo);
+  background: #FFFFFF;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-btn {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-color: var(--line-mid);
+  color: var(--color-ink-plum);
+}
+
+.sheet-workbench.is-generic-sheet .sheet-btn:hover:not(:disabled) {
+  border-color: var(--color-indigo);
+  color: var(--color-indigo);
+  background: var(--color-indigo-tint);
+}
+
+.sheet-workbench.is-generic-sheet .sheet-btn.is-primary {
+  border-color: var(--color-indigo);
+  background: var(--color-indigo);
+  color: #FFFFFF;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-btn.is-primary:hover:not(:disabled) {
+  border-color: var(--color-indigo-hover);
+  background: var(--color-indigo-hover);
+  color: #FFFFFF;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-controls-row.is-generic {
+  padding: 5px 14px;
+  gap: 8px;
+  background: #FAF9FC;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.sheet-workbench.is-generic-sheet .sheet-tab-btn {
+  height: 27px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-tab-btn.is-active {
+  background: var(--color-indigo-tint);
+  border-color: rgba(91, 77, 150, 0.28);
+  color: var(--color-indigo);
+}
+
+.sheet-workbench.is-generic-sheet .sheet-tab-btn.is-active .sheet-tab-count {
+  background: rgba(91, 77, 150, 0.14);
+  color: var(--color-indigo);
+}
+
+.sheet-workbench.is-generic-sheet .sheet-generic-banner {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--color-ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-table-scroll.is-generic {
+  background: #FFFFFF;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-ledger-table.kind-readonly {
+  table-layout: auto;
+  width: max-content;
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-ledger-table.kind-readonly thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-mid);
+  border-right: 1px solid var(--line-soft);
+  background: #F4F2FA;
+  color: var(--color-ink);
+  font-size: 12px;
+  font-weight: 650;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-ledger-table.kind-readonly tbody td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-soft);
+  border-right: 1px solid rgba(43, 37, 66, 0.05);
+  color: var(--color-ink-plum);
+  vertical-align: top;
+  min-width: 92px;
+  max-width: 340px;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-ledger-table.kind-readonly th.col-rownum,
+.sheet-workbench.is-generic-sheet .sheet-ledger-table.kind-readonly td.col-rownum {
+  width: 44px;
+  min-width: 44px;
+  max-width: 56px;
+  padding: 8px 8px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-ink-faint);
+  background: #FAF9FC;
+  user-select: none;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-ledger-table.kind-readonly tbody tr:hover td {
+  background: rgba(91, 77, 150, 0.035);
+}
+
+.sheet-workbench.is-generic-sheet .sheet-ledger-table.kind-readonly tbody tr:hover td.col-rownum {
+  background: #F2EFF9;
+}
+
+.sheet-workbench.is-generic-sheet .sheet-status-footer.is-generic {
+  padding: 6px 14px;
+  font-size: 11.5px;
+  background: #FAF9FC;
+  border-top: 1px solid var(--line-soft);
+  color: var(--color-ink-muted);
+}
+

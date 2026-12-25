@@ -4,9 +4,9 @@
 }
 
 .canvas-tabs-row {
-  min-height: 44px;
-  padding: 0 8px 0 10px;
-  gap: 6px;
+  min-height: 40px;
+  padding: 4px 10px;
+  gap: 7px;
 }
 
 .canvas-tools-row {

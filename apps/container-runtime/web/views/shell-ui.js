@@ -422,12 +422,31 @@ export function createShellUi(ctx) {
     })
   }
 
+  function syncWorkroomTopbarVisibility(def = state.definition) {
+    const storefrontEnabled = def?.canvasPolicy?.storefrontEnabled !== false
+    const isWorkroom = state.viewMode === 'workroom'
+    const isReturningLoggedIn = Boolean(state.me?.authenticated && !state.me?.isGuest)
+
+    // Hide noisy `< 案例展厅` in topbar for logged-in returning users inside a workroom
+    // (accessible cleanly from the left drawer `#btn-drawer-back-storefront` instead).
+    const hideBackInTopbar = !storefrontEnabled || (isWorkroom && isReturningLoggedIn)
+    el('btn-back-storefront')?.classList.toggle('hidden', hideBackInTopbar)
+    el('drawer-projects-footer')?.classList.toggle('hidden', !storefrontEnabled)
+
+    // Hide redundant topbar `快捷上传` inside workroom (full-page drag-drop + paperclip + Space drawer already cover upload)
+    const noIntakeFields = Array.isArray(def?.intake?.fields) && def.intake.fields.length === 0
+    const hideQuickUpload = isWorkroom || (!storefrontEnabled && noIntakeFields)
+    el('btn-quick-upload')?.classList.toggle('hidden', hideQuickUpload)
+  }
+
   function updateOpenCanvasButton() {
     const btn = el('btn-open-canvas')
-    if (!btn) return
-    const shouldShow = state.viewMode === 'workroom' && Boolean(getPreviewProject() || state.activeProject)
-    btn.classList.toggle('hidden', !shouldShow)
-    btn.classList.toggle('is-active', Boolean(ctx.workspaceCanvas?.isOpen()))
+    if (btn) {
+      const shouldShow = state.viewMode === 'workroom' && Boolean(getPreviewProject() || state.activeProject)
+      btn.classList.toggle('hidden', !shouldShow)
+      btn.classList.toggle('is-active', Boolean(ctx.workspaceCanvas?.isOpen()))
+    }
+    syncWorkroomTopbarVisibility()
   }
 
   function openFileInWorkspaceCanvas(fileOrId, options = {}) {
@@ -452,10 +471,7 @@ export function createShellUi(ctx) {
       document.body.classList.toggle('recipe-sheet', def?.canvasPluginId === 'sheet')
     }
 
-    el('btn-back-storefront')?.classList.toggle('hidden', !storefrontEnabled)
-    const hideQuickUpload =
-      !storefrontEnabled && Array.isArray(def?.intake?.fields) && def.intake.fields.length === 0
-    el('btn-quick-upload')?.classList.toggle('hidden', hideQuickUpload)
+    syncWorkroomTopbarVisibility(def)
 
     const sfWordmark = document.querySelector('.sf-brand-wordmark')
     if (sfWordmark) {
@@ -550,6 +566,14 @@ export function createShellUi(ctx) {
       openDrawer('drawer-projects')
     })
     el('btn-close-projects')?.addEventListener('click', closeAllDrawers)
+    el('btn-drawer-back-storefront')?.addEventListener('click', () => {
+      closeAllDrawers()
+      if (typeof ctx.returnToStorefrontLayer === 'function') {
+        void ctx.returnToStorefrontLayer()
+      } else {
+        el('btn-back-storefront')?.click()
+      }
+    })
 
     el('btn-studio-drawer')?.addEventListener('click', () => ctx.toggleStudioProgressDrawer('project'))
     el('btn-close-studio')?.addEventListener('click', closeAllDrawers)
@@ -562,15 +586,11 @@ export function createShellUi(ctx) {
         const target = ctx.workspaceCanvas.getDefaultOpenFile()
         if (target) {
           openFileInWorkspaceCanvas(target)
-        } else if (
-          Array.isArray(state.projects) &&
-          state.projects.filter((p) => p && !p.purgedAt && !p.archivedAt).length > 1
-        ) {
+        } else {
+          // Never randomly open raw `inputs/` files as deliverables — show calm editorial empty state
           closeAllDrawers()
           ctx.workspaceCanvas.openEmptyProjectPreview?.(getPreviewProject() || state.activeProject)
           ctx.renderCanvasProjectTabs?.()
-        } else {
-          ctx.openStudioProgressDrawer('project')
         }
       }
     })
@@ -685,6 +705,7 @@ export function createShellUi(ctx) {
     closeAllDrawers,
     openDrawer,
     renderQuotaSurfaces,
+    syncWorkroomTopbarVisibility,
     updateOpenCanvasButton,
     openFileInWorkspaceCanvas,
     applyBranding,

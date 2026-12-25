@@ -14,29 +14,14 @@ export {
   resolveMasterDocModuleForHeading,
 } from './master-doc-renderer.js'
 
-const MAX_TAB_TITLE_LEN = 18
+const MAX_TAB_TITLE_LEN = 16
+export const MAX_VISIBLE_PROJECT_TABS = 4
 
 function makeEl(tag, className, text) {
   const el = document.createElement(tag)
   if (className) el.className = className
   if (text !== undefined && text !== null) el.textContent = String(text)
   return el
-}
-
-function makeSvgIcon(pathD, className = 'ui-icon') {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-  svg.setAttribute('viewBox', '0 0 20 20')
-  svg.setAttribute('aria-hidden', 'true')
-  if (className) svg.setAttribute('class', className)
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
-  path.setAttribute('d', pathD)
-  path.setAttribute('fill', 'none')
-  path.setAttribute('stroke', 'currentColor')
-  path.setAttribute('stroke-width', '1.6')
-  path.setAttribute('stroke-linecap', 'round')
-  path.setAttribute('stroke-linejoin', 'round')
-  svg.appendChild(path)
-  return svg
 }
 
 export function truncateTabTitle(title, maxLen = MAX_TAB_TITLE_LEN) {
@@ -88,6 +73,7 @@ export function selectPreviewProjects({
   chatProjectId = null,
   showArchived = false,
   updatedProjectIds = {},
+  maxVisibleTabs = MAX_VISIBLE_PROJECT_TABS,
 } = {}) {
   const nonPurged = (Array.isArray(projects) ? projects : []).filter((p) => p && p.id && !p.purgedAt)
   const activeRaw = nonPurged.filter((p) => !p.archivedAt)
@@ -119,6 +105,20 @@ export function selectPreviewProjects({
     archivedTabs.find((t) => t.id === previewProjectId) ||
     null
 
+  const cap = Math.max(1, Number(maxVisibleTabs) || MAX_VISIBLE_PROJECT_TABS)
+  let visibleActiveTabs = activeTabs.slice(0, cap)
+  if (
+    activeTabs.length > cap &&
+    currentPreviewItem &&
+    !currentPreviewItem.isArchived &&
+    !visibleActiveTabs.some((t) => t.id === currentPreviewItem.id)
+  ) {
+    visibleActiveTabs = [...activeTabs.slice(0, cap - 1), currentPreviewItem]
+  }
+  const visibleIdSet = new Set(visibleActiveTabs.map((t) => t.id))
+  const overflowActiveTabs = activeTabs.filter((t) => !visibleIdSet.has(t.id))
+  const hasOverflowTabs = overflowActiveTabs.length > 0
+
   const canArchiveCurrent = Boolean(currentPreviewItem && !currentPreviewItem.isArchived)
 
   const archiveCandidates = [...activeTabs].sort((a, b) => {
@@ -133,6 +133,9 @@ export function selectPreviewProjects({
 
   return {
     activeTabs,
+    visibleActiveTabs,
+    overflowActiveTabs,
+    hasOverflowTabs,
     archivedTabs,
     currentPreviewItem,
     canArchiveCurrent,
@@ -197,6 +200,7 @@ export function renderProjectPreviewStrip(
     limitError = null,
     canUpgradePlan = false,
     visible = true,
+    maxVisibleTabs = MAX_VISIBLE_PROJECT_TABS,
     onSelectPreviewProject,
     onNewProject,
     onArchiveProject,
@@ -207,6 +211,10 @@ export function renderProjectPreviewStrip(
   } = {},
 ) {
   if (!containerEl) return null
+  if (typeof containerEl.__previewPopoverCleanup === 'function') {
+    containerEl.__previewPopoverCleanup()
+    containerEl.__previewPopoverCleanup = null
+  }
   const model = selectPreviewProjects({
     projects,
     projectQuota,
@@ -214,9 +222,16 @@ export function renderProjectPreviewStrip(
     chatProjectId,
     showArchived,
     updatedProjectIds,
+    maxVisibleTabs,
   })
 
-  if (!visible || (model.activeTabs.length === 0 && model.archivedTabs.length === 0 && !limitError)) {
+  const hasNothingToSwitch =
+    model.activeTabs.length <= 1 &&
+    model.archivedTabs.length === 0 &&
+    !limitError &&
+    !model.quota.showQuotaPill
+
+  if (!visible || hasNothingToSwitch) {
     containerEl.classList.add('hidden')
     containerEl.replaceChildren()
     return model
@@ -230,7 +245,7 @@ export function renderProjectPreviewStrip(
   rail.setAttribute('role', 'tablist')
   rail.setAttribute('aria-label', '工程预览标签栏')
 
-  for (const item of model.activeTabs) {
+  for (const item of model.visibleActiveTabs) {
     const tab = makeEl(
       'button',
       `preview-project-tab${item.isPreviewActive ? ' is-active' : ''}${
@@ -261,6 +276,135 @@ export function renderProjectPreviewStrip(
     rail.appendChild(tab)
   }
 
+  // Compact `全部 (N) ▾` overflow popover when user has > maxVisibleTabs active projects
+  let overflowWrap = null
+  if (model.hasOverflowTabs) {
+    overflowWrap = makeEl('div', 'preview-overflow-wrap')
+    const allBtn = makeEl('button', 'preview-all-projects-btn', `全部 (${model.activeTabs.length}) ▾`)
+    allBtn.type = 'button'
+    allBtn.id = 'btn-preview-all-projects'
+    allBtn.setAttribute('aria-haspopup', 'menu')
+    allBtn.setAttribute('aria-expanded', 'false')
+    allBtn.title = `查看并切换全部 ${model.activeTabs.length} 个活跃工程`
+
+    const popover = makeEl('div', 'preview-projects-popover hidden')
+    popover.id = 'preview-projects-popover'
+    popover.setAttribute('role', 'menu')
+    popover.setAttribute('aria-label', '全部活跃工程列表')
+
+    let searchFilter = ''
+    const listWrap = makeEl('div', 'preview-popover-list')
+
+    const renderPopoverItems = () => {
+      listWrap.replaceChildren()
+      const q = searchFilter.trim().toLowerCase()
+      const filtered = q
+        ? model.activeTabs.filter(
+            (item) =>
+              item.title.toLowerCase().includes(q) ||
+              item.statusLabel.toLowerCase().includes(q),
+          )
+        : model.activeTabs
+
+      if (filtered.length === 0) {
+        listWrap.appendChild(makeEl('div', 'preview-popover-empty', '未找到匹配工程'))
+        return
+      }
+
+      for (const item of filtered) {
+        const opt = makeEl(
+          'button',
+          `preview-popover-item${item.isPreviewActive ? ' is-active' : ''}${
+            item.hasFreshUpdate ? ' has-update' : ''
+          }`,
+        )
+        opt.type = 'button'
+        opt.setAttribute('role', 'menuitem')
+        opt.dataset.popoverProjectId = item.id
+        opt.title = item.title
+
+        const dot = makeEl('span', `preview-tab-dot${item.hasFreshUpdate ? ' is-updated' : ''}`)
+        dot.setAttribute('aria-hidden', 'true')
+        const nameSpan = makeEl('span', 'preview-popover-name', item.title)
+        opt.append(dot, nameSpan)
+
+        if (item.isChatAnchor) {
+          opt.appendChild(makeEl('span', 'preview-tab-chat-tag', '主对话'))
+        } else if (item.isPreviewActive) {
+          opt.appendChild(makeEl('span', 'preview-popover-check', '当前'))
+        }
+
+        opt.addEventListener('click', () => {
+          closePopover()
+          if (!item.isPreviewActive) {
+            onSelectPreviewProject?.(item.id)
+          }
+        })
+        listWrap.appendChild(opt)
+      }
+    }
+
+    if (model.activeTabs.length >= 8) {
+      const searchInput = document.createElement('input')
+      searchInput.type = 'search'
+      searchInput.id = 'preview-popover-search'
+      searchInput.className = 'preview-popover-search'
+      searchInput.placeholder = `搜索 ${model.activeTabs.length} 个工程…`
+      searchInput.setAttribute('aria-label', '搜索工程')
+      searchInput.addEventListener('input', (e) => {
+        searchFilter = e.target?.value || ''
+        renderPopoverItems()
+      })
+      popover.appendChild(searchInput)
+    }
+
+    renderPopoverItems()
+    popover.appendChild(listWrap)
+
+    const closePopover = () => {
+      popover.classList.add('hidden')
+      allBtn.classList.remove('is-open')
+      allBtn.setAttribute('aria-expanded', 'false')
+    }
+
+    const togglePopover = () => {
+      const willOpen = popover.classList.contains('hidden')
+      popover.classList.toggle('hidden', !willOpen)
+      allBtn.classList.toggle('is-open', willOpen)
+      allBtn.setAttribute('aria-expanded', String(willOpen))
+      if (willOpen) {
+        popover.querySelector?.('#preview-popover-search')?.focus?.()
+      }
+    }
+
+    allBtn.addEventListener('click', (e) => {
+      e.stopPropagation?.()
+      togglePopover()
+    })
+
+    const onDocClick = (e) => {
+      if (popover.classList.contains('hidden')) return
+      if (!overflowWrap.contains?.(e.target)) {
+        closePopover()
+      }
+    }
+    const onDocKey = (e) => {
+      if (e.key === 'Escape' && !popover.classList.contains('hidden')) {
+        closePopover()
+      }
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('click', onDocClick)
+      document.addEventListener('keydown', onDocKey)
+      containerEl.__previewPopoverCleanup = () => {
+        document.removeEventListener('click', onDocClick)
+        document.removeEventListener('keydown', onDocKey)
+      }
+    }
+
+    overflowWrap.append(allBtn, popover)
+  }
+
   const newBtn = makeEl(
     'button',
     `preview-new-project-btn${model.quota.isAtLimit ? ' is-at-limit' : ''}`,
@@ -270,14 +414,11 @@ export function renderProjectPreviewStrip(
   newBtn.title = model.quota.isAtLimit
     ? `已达活跃工程上限（${model.quota.activeCount}/${model.quota.maxActiveProjects}），点击归档释放名额或升级套餐`
     : '新建工程'
-  newBtn.append(
-    makeSvgIcon('M10 4.5v11M4.5 10h11', 'preview-btn-icon'),
-    makeEl('span', '', '+ 新工程'),
-  )
+  // Single crisp `+ 新工程` label (no duplicate SVG `+` icon)
+  newBtn.appendChild(makeEl('span', '', '+ 新工程'))
   newBtn.addEventListener('click', () => {
     onNewProject?.(model)
   })
-  rail.appendChild(newBtn)
 
   const controls = makeEl('div', 'preview-tabs-controls')
 
@@ -295,7 +436,11 @@ export function renderProjectPreviewStrip(
   }
 
   if (model.canArchiveCurrent && typeof onArchiveProject === 'function') {
-    const archiveBtn = makeEl('button', 'preview-ctrl-btn is-archive', '归档释放名额')
+    const archiveBtn = makeEl(
+      'button',
+      'preview-ctrl-btn is-archive',
+      model.quota.isAtLimit ? '归档释放名额' : '归档',
+    )
     archiveBtn.type = 'button'
     archiveBtn.id = 'btn-preview-archive-current'
     archiveBtn.dataset.archiveProjectId = model.currentPreviewItem.id
@@ -314,7 +459,7 @@ export function renderProjectPreviewStrip(
     const toggleBtn = makeEl(
       'button',
       `preview-ctrl-btn is-archived-toggle${model.showArchived ? ' is-active' : ''}`,
-      model.showArchived ? '收起已归档' : archCount > 0 ? `查看已归档 (${archCount})` : '查看已归档',
+      model.showArchived ? '收起归档' : archCount > 0 ? `已归档 (${archCount})` : '已归档',
     )
     toggleBtn.type = 'button'
     toggleBtn.id = 'btn-preview-toggle-archived'
@@ -325,7 +470,9 @@ export function renderProjectPreviewStrip(
     controls.appendChild(toggleBtn)
   }
 
-  mainRow.append(rail, controls)
+  mainRow.append(rail)
+  if (overflowWrap) mainRow.appendChild(overflowWrap)
+  mainRow.append(newBtn, controls)
   containerEl.appendChild(mainRow)
 
   if (model.isDetachedPreview && model.currentPreviewItem) {

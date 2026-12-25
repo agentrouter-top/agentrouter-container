@@ -10,6 +10,7 @@ import {
   getPreviewProject,
   getPreviewProjectId,
   isBillingEnabled,
+  isManualReleaseProject,
   isProjectClosed,
   state,
 } from '../modules/state.js'
@@ -21,7 +22,34 @@ import {
   renderLiveTeamBar,
 } from '../modules/team-ops.js'
 import { isVoiceAttachment } from '../modules/voice-bubble.js'
+import { countVisibleProjectFiles } from '../modules/workspace-canvas.js'
 import { el, getAnnotationList } from './shell-ui.js'
+
+/**
+ * Decide whether the topbar workroom phase pill (`#workroom-phase-text`) should be visible.
+ * Hides confusing idle internal stages like `• 文件接收` / `• 空白就绪` in normal workrooms,
+ * surfacing a clean subtle status only when actively working/generating or in meaningful states.
+ */
+export function shouldDisplayWorkroomPhase({
+  definition = null,
+  project = null,
+  studioStatus = null,
+  awaitingFrontdesk = false,
+} = {}) {
+  if (!project) return false
+  const isActivelyWorking = studioStatus?.state === 'running' || Boolean(awaitingFrontdesk)
+  if (isActivelyWorking) return true
+  if (project.purgedAt || project.status === 'completed' || project.status === 'delivered') {
+    return true
+  }
+  if (!isBillingEnabled(definition) || definition?.canvasPluginId === 'sheet') {
+    return true
+  }
+  if (isManualReleaseProject(project)) {
+    return true
+  }
+  return false
+}
 
 export function appendInlineFormattedTokens(targetEl, line) {
   const tokenRegex = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g
@@ -51,6 +79,46 @@ export function appendInlineFormattedTokens(targetEl, line) {
   }
 }
 
+function splitMarkdownTableRow(line) {
+  const trimmed = String(line || '').trim().replace(/^\|/, '').replace(/\|$/, '')
+  return trimmed.split('|').map((cell) => cell.trim())
+}
+
+function parseMarkdownTableAlignments(sepLine) {
+  const cells = splitMarkdownTableRow(sepLine)
+  if (cells.length === 0) return null
+  const alignments = []
+  for (const cell of cells) {
+    if (!/^:?-{3,}:?$/.test(cell)) return null
+    if (cell.startsWith(':') && cell.endsWith(':')) alignments.push('center')
+    else if (cell.endsWith(':')) alignments.push('right')
+    else alignments.push('left')
+  }
+  return alignments
+}
+
+function isMarkdownTableStart(lines, idx) {
+  if (idx + 1 >= lines.length) return false
+  const head = String(lines[idx] || '').trim()
+  const sep = String(lines[idx + 1] || '').trim()
+  if (!head.includes('|') || !sep.includes('|')) return false
+  return parseMarkdownTableAlignments(sep) !== null
+}
+
+function detectCalloutTone(quoteLines) {
+  const first = String(quoteLines[0] || '').trim()
+  if (/^(?:\[!WARNING\]|\[!CAUTION\]|⚠️|⚠|注意[：:]|风险[：:]|缺口[：:])/i.test(first)) {
+    return 'warn'
+  }
+  if (/^(?:\[!TIP\]|✅|✓|已完成[：:]|通过[：:]|结论[：:])/i.test(first)) {
+    return 'pass'
+  }
+  if (/^(?:\[!IMPORTANT\]|❗|阻断[：:]|高风险[：:]|废标[：:])/i.test(first)) {
+    return 'danger'
+  }
+  return ''
+}
+
 export function renderFormattedText(containerEl, text) {
   if (!containerEl || !text) return
   const lines = String(text).split(/\r?\n/)
@@ -58,22 +126,143 @@ export function renderFormattedText(containerEl, text) {
 
   while (i < lines.length) {
     const line = lines[i]
-    if (/^>\s?/.test(line)) {
-      const quoteBlock = document.createElement('div')
-      quoteBlock.className = 'msg-quote-block'
-      let qIdx = 0
-      while (i < lines.length && /^>\s?/.test(lines[i])) {
-        const qLine = lines[i].replace(/^>\s?/, '')
-        const p = document.createElement('div')
-        p.className =
-          qIdx === 0 && (qLine.includes('【引用修订】') || qLine.includes('【引用共享空间】'))
-            ? 'msg-quote-head'
-            : 'msg-quote-line'
-        appendInlineFormattedTokens(p, qLine)
-        quoteBlock.appendChild(p)
-        qIdx += 1
+    const trimmed = line.trim()
+
+    if (trimmed === '') {
+      i += 1
+      continue
+    }
+
+    // Fenced code / ASCII tree / structured preview blocks (```lang ... ```)
+    const fenceMatch = trimmed.match(/^```([a-zA-Z0-9_+-]*)\s*$/)
+    if (fenceMatch) {
+      const lang = fenceMatch[1] || ''
+      i += 1
+      const codeLines = []
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i])
         i += 1
       }
+      if (i < lines.length && lines[i].trim().startsWith('```')) i += 1
+
+      const block = document.createElement('div')
+      block.className = 'msg-code-block'
+      if (lang) {
+        const langChip = document.createElement('div')
+        langChip.className = 'msg-code-lang'
+        langChip.textContent = lang
+        block.appendChild(langChip)
+      }
+      const pre = document.createElement('pre')
+      pre.className = 'msg-code-pre'
+      const code = document.createElement('code')
+      code.textContent = codeLines.join('\n')
+      pre.appendChild(code)
+      block.appendChild(pre)
+      containerEl.appendChild(block)
+      continue
+    }
+
+    // Markdown GFM Tables
+    if (isMarkdownTableStart(lines, i)) {
+      const headers = splitMarkdownTableRow(lines[i])
+      const alignments = parseMarkdownTableAlignments(lines[i + 1]) || []
+      i += 2
+      const bodyRows = []
+      while (i < lines.length) {
+        const rowLine = lines[i].trim()
+        if (!rowLine || !rowLine.includes('|') || rowLine.startsWith('```')) break
+        bodyRows.push(splitMarkdownTableRow(rowLine))
+        i += 1
+      }
+
+      const colCount = Math.max(
+        headers.length,
+        alignments.length,
+        ...bodyRows.map((r) => r.length),
+      )
+      const wrap = document.createElement('div')
+      wrap.className = 'msg-table-wrap'
+      const table = document.createElement('table')
+      table.className = 'msg-md-table'
+
+      const thead = document.createElement('thead')
+      const headTr = document.createElement('tr')
+      for (let c = 0; c < colCount; c += 1) {
+        const th = document.createElement('th')
+        if (alignments[c] && alignments[c] !== 'left') {
+          th.className = `is-align-${alignments[c]}`
+        }
+        appendInlineFormattedTokens(th, headers[c] ?? '')
+        headTr.appendChild(th)
+      }
+      thead.appendChild(headTr)
+      table.appendChild(thead)
+
+      const tbody = document.createElement('tbody')
+      for (const r of bodyRows) {
+        const tr = document.createElement('tr')
+        for (let c = 0; c < colCount; c += 1) {
+          const td = document.createElement('td')
+          if (alignments[c] && alignments[c] !== 'left') {
+            td.className = `is-align-${alignments[c]}`
+          }
+          appendInlineFormattedTokens(td, r[c] ?? '')
+          tr.appendChild(td)
+        }
+        tbody.appendChild(tr)
+      }
+      table.appendChild(tbody)
+      wrap.appendChild(table)
+      containerEl.appendChild(wrap)
+      continue
+    }
+
+    // Headings (# / ## / ### / ####)
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/)
+    if (headingMatch) {
+      const level = Math.min(4, Math.max(2, headingMatch[1].length + 1))
+      const h = document.createElement('div')
+      h.className = `msg-heading msg-h${level}`
+      appendInlineFormattedTokens(h, headingMatch[2].trim())
+      containerEl.appendChild(h)
+      i += 1
+      continue
+    }
+
+    // Horizontal rules (--- / ***)
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      const hr = document.createElement('hr')
+      hr.className = 'msg-hr'
+      containerEl.appendChild(hr)
+      i += 1
+      continue
+    }
+
+    // Blockquotes & semantic status callouts
+    if (/^>\s?/.test(line)) {
+      const rawQuoteLines = []
+      while (i < lines.length && /^>\s?/.test(lines[i])) {
+        rawQuoteLines.push(lines[i].replace(/^>\s?/, ''))
+        i += 1
+      }
+      const tone = detectCalloutTone(rawQuoteLines)
+      const quoteBlock = document.createElement('div')
+      quoteBlock.className = `msg-quote-block${tone ? ` tone-${tone}` : ''}`
+      rawQuoteLines.forEach((rawQLine, qIdx) => {
+        const cleanQLine =
+          qIdx === 0
+            ? rawQLine.replace(/^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i, '')
+            : rawQLine
+        if (!cleanQLine && qIdx === 0 && rawQuoteLines.length > 1) return
+        const p = document.createElement('div')
+        p.className =
+          qIdx === 0 && (cleanQLine.includes('【引用修订】') || cleanQLine.includes('【引用共享空间】'))
+            ? 'msg-quote-head'
+            : 'msg-quote-line'
+        appendInlineFormattedTokens(p, cleanQLine)
+        quoteBlock.appendChild(p)
+      })
       containerEl.appendChild(quoteBlock)
       if (i < lines.length && lines[i].trim() === '') {
         i += 1
@@ -81,12 +270,12 @@ export function renderFormattedText(containerEl, text) {
       continue
     }
 
-    if (/^\s*[-•]\s+/.test(line)) {
+    if (/^\s*[-•*]\s+/.test(line)) {
       const ul = document.createElement('ul')
       ul.className = 'msg-list'
-      while (i < lines.length && /^\s*[-•]\s+/.test(lines[i])) {
+      while (i < lines.length && /^\s*[-•*]\s+/.test(lines[i])) {
         const li = document.createElement('li')
-        appendInlineFormattedTokens(li, lines[i].replace(/^\s*[-•]\s+/, ''))
+        appendInlineFormattedTokens(li, lines[i].replace(/^\s*[-•*]\s+/, ''))
         ul.appendChild(li)
         i += 1
       }
@@ -109,19 +298,18 @@ export function renderFormattedText(containerEl, text) {
       continue
     }
 
-    if (line.trim() === '') {
-      i += 1
-      continue
-    }
-
     const para = document.createElement('div')
     para.className = 'msg-para'
     let firstInPara = true
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
+      !/^```/.test(lines[i].trim()) &&
+      !/^#{1,4}\s+/.test(lines[i].trim()) &&
+      !/^(?:-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim()) &&
+      !isMarkdownTableStart(lines, i) &&
       !/^>\s?/.test(lines[i]) &&
-      !/^\s*[-•]\s+/.test(lines[i]) &&
+      !/^\s*[-•*]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i])
     ) {
       if (!firstInPara) {
@@ -272,6 +460,28 @@ export function createWorkroomView(ctx) {
     })
   }
 
+  function syncWorkroomPhaseBadge(proj = getChatProject() || state.activeProject) {
+    const phaseEl = el('workroom-phase-text')
+    if (!phaseEl) return
+    const isWorking = state.studioStatus?.state === 'running' || Boolean(state.awaitingFrontdesk)
+    const showPhase = shouldDisplayWorkroomPhase({
+      definition: state.definition,
+      project: proj,
+      studioStatus: state.studioStatus,
+      awaitingFrontdesk: state.awaitingFrontdesk,
+    })
+    if (!showPhase) {
+      phaseEl.textContent = ''
+      phaseEl.classList.add('hidden')
+      phaseEl.classList.remove('is-working')
+      return
+    }
+    const label = deriveStageDisplayLabel(state.definition, proj, state.activeFiles)
+    phaseEl.textContent = isWorking && label === '文件接收' ? '协作处理中' : label
+    phaseEl.classList.remove('hidden')
+    phaseEl.classList.toggle('is-working', isWorking)
+  }
+
   function renderWorkroomChrome() {
     const proj = getChatProject() || state.activeProject
     if (!proj) return
@@ -283,8 +493,8 @@ export function createWorkroomView(ctx) {
       renameBtn.classList.toggle('hidden', Boolean(proj.purgedAt))
     }
 
-    const phaseEl = el('workroom-phase-text')
-    if (phaseEl) phaseEl.textContent = deriveStageDisplayLabel(state.definition, proj, state.activeFiles)
+    syncWorkroomPhaseBadge(proj)
+    ctx.syncWorkroomTopbarVisibility?.()
 
     if (proj.purgedAt) {
       ctx.showBanner('此项目已清理，云端文件已删除。', 'info')
@@ -356,112 +566,93 @@ export function createWorkroomView(ctx) {
   }
 
   function buildBlankProjectEmptyState() {
+    const fileCount = countVisibleProjectFiles(state.activeFiles)
+    const hasFiles = fileCount > 0
+
     const wrap = document.createElement('section')
     wrap.id = 'blank-workroom-empty'
-    wrap.className = 'blank-workroom-empty'
-    wrap.setAttribute('aria-label', '空白项目已就绪')
-
-    const badge = document.createElement('div')
-    badge.className = 'blank-workroom-badge'
-    const dot = document.createElement('span')
-    dot.className = 'blank-workroom-badge-dot'
-    dot.setAttribute('aria-hidden', 'true')
-    const badgeText = document.createElement('span')
-    badgeText.textContent = '空白项目已就绪'
-    badge.append(dot, badgeText)
+    wrap.className = `blank-workroom-empty${hasFiles ? ' has-files' : ''}`
+    wrap.setAttribute('aria-label', hasFiles ? '项目材料已就绪' : '直接开始您的专属项目')
 
     const title = document.createElement('h3')
     title.className = 'blank-workroom-title'
-    title.textContent = '直接开始您的专属项目'
+    title.textContent = hasFiles
+      ? `已收齐 ${fileCount} 份项目材料，随时开始`
+      : '直接开始您的专属项目'
 
     const desc = document.createElement('p')
     desc.className = 'blank-workroom-desc'
-    desc.textContent =
-      '未加载范本，也不会自动发起对话。将参考资料拖入页面任意位置放入「项目空间」，或直接在下方打字与发语音启动协作。'
+    desc.textContent = hasFiles
+      ? '点选下方快捷指令立即启动，或在底部直接输入您的具体要求。'
+      : '将项目资料拖入页面任意位置，或点选下方快捷起点开始对话。'
 
-    wrap.append(badge, title, desc)
+    const prompts = hasFiles
+      ? [
+          {
+            id: 'btn-starter-prompt-1',
+            text: '先 30 秒摸排这批材料并给出推进方案',
+          },
+          {
+            id: 'btn-starter-prompt-2',
+            text: '帮我梳理材料里的核心规范与缺口',
+          },
+        ]
+      : [
+          {
+            id: 'btn-starter-prompt-1',
+            text: '我有一个新项目，先帮我梳理推进思路和所需材料',
+          },
+          {
+            id: 'btn-starter-prompt-2',
+            text: '帮我规划这份方案的核心章节与评分应对重点',
+          },
+        ]
 
-    const fileCount = Array.isArray(state.activeFiles) ? state.activeFiles.length : 0
-    if (fileCount > 0) {
-      const statusNote = document.createElement('div')
-      statusNote.className = 'blank-workroom-file-status'
-      statusNote.textContent = `项目空间已存入 ${fileCount} 份材料 · 发消息或点击下方「一并交给团队」即可启动处理`
-      wrap.appendChild(statusNote)
-    }
-
-    const actions = document.createElement('div')
-    actions.className = 'blank-workroom-actions'
-
-    const makeTile = ({ id, tag, heading, sub, onClick }) => {
-      const btn = document.createElement('button')
-      btn.type = 'button'
-      btn.id = id
-      btn.className = 'blank-workroom-tile'
-      btn.addEventListener('click', onClick)
-
-      const tagEl = document.createElement('span')
-      tagEl.className = 'blank-workroom-tile-tag'
-      tagEl.textContent = tag
-
-      const headEl = document.createElement('span')
-      headEl.className = 'blank-workroom-tile-head'
-      headEl.textContent = heading
-
-      const subEl = document.createElement('span')
-      subEl.className = 'blank-workroom-tile-sub'
-      subEl.textContent = sub
-
-      btn.append(tagEl, headEl, subEl)
-      return btn
-    }
-
-    const spaceFileInput = document.createElement('input')
-    spaceFileInput.type = 'file'
-    spaceFileInput.id = 'blank-space-file-input'
-    spaceFileInput.multiple = true
-    spaceFileInput.hidden = true
-    spaceFileInput.addEventListener('change', (e) => {
-      const picked = Array.from(e.target.files || [])
-      e.target.value = ''
-      if (picked.length > 0) {
-        void ctx.handleUploadProjectFiles(picked)
+    const triggerQuickPrompt = (promptText) => {
+      ctx.setComposerMode?.('text')
+      const input = el('chat-input')
+      const canSendImmediately =
+        typeof ctx.handleSendTextMessage === 'function' &&
+        !ctx.sendingMessage &&
+        !(input && input.disabled)
+      if (canSendImmediately) {
+        if (input) input.value = promptText
+        void ctx.handleSendTextMessage(promptText)
+        return
       }
-    })
-    wrap.appendChild(spaceFileInput)
+      if (input) {
+        input.value = promptText
+        if (!input.disabled) input.focus()
+      }
+    }
 
-    actions.append(
-      makeTile({
-        id: 'btn-blank-empty-upload',
-        tag: '项目空间',
-        heading: '拖入或上传材料',
-        sub: '支持 PDF、Word、Excel、图片等，静默暂存不消耗对话',
-        onClick: () => {
-          spaceFileInput.click()
-        },
-      }),
-      makeTile({
-        id: 'btn-blank-empty-shared',
-        tag: '共享空间',
-        heading: '复用已有资料',
-        sub: '从企业通用资料与历史沉淀中一键引用或查阅',
-        onClick: () => {
-          ctx.openStudioProgressDrawer('shared')
-        },
-      }),
-      makeTile({
-        id: 'btn-blank-empty-chat',
-        tag: '随时开聊',
-        heading: '输入需求或发语音',
-        sub: '发消息后专属顾问与交付团队将立即接手推进',
-        onClick: () => {
-          ctx.setComposerMode('text')
-          const input = el('chat-input')
-          if (input && !input.disabled) input.focus()
-        },
-      }),
-    )
+    const promptsRow = document.createElement('div')
+    promptsRow.className = 'blank-starter-prompts'
+    promptsRow.setAttribute('role', 'group')
+    promptsRow.setAttribute('aria-label', '快捷启动指令')
 
-    wrap.appendChild(actions)
+    for (const item of prompts) {
+      const pill = document.createElement('button')
+      pill.type = 'button'
+      pill.id = item.id
+      pill.className = 'blank-prompt-pill'
+      pill.dataset.quickPrompt = item.text
+
+      const labelSpan = document.createElement('span')
+      labelSpan.className = 'blank-prompt-pill-text'
+      labelSpan.textContent = item.text
+
+      const arrowSpan = document.createElement('span')
+      arrowSpan.className = 'blank-prompt-pill-arrow'
+      arrowSpan.setAttribute('aria-hidden', 'true')
+      arrowSpan.textContent = '→'
+
+      pill.append(labelSpan, arrowSpan)
+      pill.addEventListener('click', () => triggerQuickPrompt(item.text))
+      promptsRow.appendChild(pill)
+    }
+
+    wrap.append(title, desc, promptsRow)
     return wrap
   }
 
@@ -554,6 +745,7 @@ export function createWorkroomView(ctx) {
   return {
     renderCanvasProjectTabs,
     renderTeamOpsSurfaces,
+    syncWorkroomPhaseBadge,
     renderWorkroomChrome,
     buildBlankProjectEmptyState,
     buildConciergeReceiptCard,

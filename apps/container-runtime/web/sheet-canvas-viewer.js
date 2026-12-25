@@ -31,6 +31,16 @@ const STARTER_CSV_FILENAMES = new Set([
 
 const SHEET_EXTENSIONS = new Set(['.xlsx', '.xls', '.csv'])
 
+/**
+ * Finance Reconciliation dashboard (5 KPI cards, anomaly rules, `核对状态`, `标记待核`,
+ * drag-and-drop reconciliation) is strictly scoped to sheet-plugin recipes (`canvasPluginId === 'sheet'`).
+ * All other recipes receive a clean read-only spreadsheet table viewer.
+ */
+export function isFinanceReconciliationMode(ctx) {
+  const pluginId = ctx?.definition?.canvasPluginId
+  return pluginId === 'sheet' || pluginId === 'sheet-canvas'
+}
+
 function isSheetFile(file, ctx) {
   if (!file) return false
   const name = String(file.filename || '').trim().toLowerCase()
@@ -47,7 +57,7 @@ function isSheetFile(file, ctx) {
   ) {
     return true
   }
-  if (ctx?.definition?.canvasPluginId === 'sheet' && ext === '.json') {
+  if (isFinanceReconciliationMode(ctx) && ext === '.json') {
     return true
   }
   return false
@@ -85,11 +95,11 @@ function triggerBytesDownload(bytes, filename, mimeType) {
   setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
-function parseSheetJsonText(rawText, file) {
+function parseSheetJsonText(rawText, file, { keepAllSheets = false } = {}) {
   const parsed = JSON.parse(rawText)
   if (parsed && Array.isArray(parsed.sheets)) {
     return parsed.sheets
-      .filter((s) => s && !shouldSkipSheetName(s.name || s.sheetName || ''))
+      .filter((s) => s && (keepAllSheets || !shouldSkipSheetName(s.name || s.sheetName || '')))
       .map((s, idx) => ({
         fileId: file.id,
         spaceScope: resolveFileSpaceScope(file),
@@ -170,12 +180,13 @@ export async function loadSheetSourcesForContext(ctx) {
 
   const ext = getFileExtension(primary.filename)
   const scope = resolveFileSpaceScope(primary)
+  const financeMode = isFinanceReconciliationMode(ctx)
 
   if (ext === '.xlsx' || ext === '.xls') {
     const buf = await ctx.fetchFileBuffer(primary.id)
     const wb = await parseXlsxBuffer(buf)
     return (wb.sheets || [])
-      .filter((s) => s && !shouldSkipSheetName(s.name))
+      .filter((s) => s && (!financeMode || !shouldSkipSheetName(s.name)))
       .map((s) => ({
         fileId: primary.id,
         spaceScope: scope,
@@ -187,7 +198,22 @@ export async function loadSheetSourcesForContext(ctx) {
 
   if (ext === '.json' || String(primary.filename || '').toLowerCase().endsWith('.sheet.json')) {
     const text = await ctx.fetchFileText(primary.id)
-    return parseSheetJsonText(text, primary)
+    return parseSheetJsonText(text, primary, { keepAllSheets: !financeMode })
+  }
+
+  if (!financeMode) {
+    const buf = await ctx.fetchFileBuffer(primary.id)
+    const rows = parseCsvBuffer(buf)
+    const sheetName = String(primary.filename || '数据表').replace(/\.csv$/i, '')
+    return [
+      {
+        fileId: primary.id,
+        spaceScope: scope,
+        fileName: primary.filename,
+        sheetName,
+        rows,
+      },
+    ]
   }
 
   // CSV path: pair sibling CSVs in same spaceScope & area, never merging deliverables/*.xlsx
@@ -457,15 +483,70 @@ function buildCsvExportForActiveTab(tab, model) {
   return { headers, rows }
 }
 
+/**
+ * Build a clean, lossless generic spreadsheet display model for non-finance recipes.
+ * Preserves all sheets and raw cell values without injecting financial reconciliation columns.
+ */
+export function buildGenericSpreadsheetModel(sources) {
+  const list = Array.isArray(sources) ? sources : []
+  const tabs = list.map((src, idx) => {
+    const rawAll = Array.isArray(src?.rows) ? src.rows : []
+    const nonEmptyRows = rawAll
+      .filter((r) => Array.isArray(r) && r.some((cell) => String(cell ?? '').trim() !== ''))
+      .map((r) => r.map((cell) => (cell === null || cell === undefined ? '' : String(cell))))
+
+    const colCount = nonEmptyRows.reduce((max, r) => Math.max(max, r.length), 0)
+
+    let titleBanner = ''
+    let headerIdx = 0
+    if (nonEmptyRows.length >= 2) {
+      const firstFilled = nonEmptyRows[0].filter((c) => c.trim() !== '')
+      const secondFilled = nonEmptyRows[1].filter((c) => c.trim() !== '')
+      if (firstFilled.length === 1 && secondFilled.length >= 2) {
+        titleBanner = firstFilled[0].trim()
+        headerIdx = 1
+      }
+    }
+
+    const headerSource = nonEmptyRows[headerIdx] || []
+    const effectiveCols = Math.max(colCount, headerSource.length)
+    const headers = Array.from({ length: effectiveCols }, (_, cIdx) => {
+      const label = String(headerSource[cIdx] ?? '').trim()
+      return label || `列 ${cIdx + 1}`
+    })
+
+    const dataSlice = nonEmptyRows.length > headerIdx ? nonEmptyRows.slice(headerIdx + 1) : []
+    const rows = dataSlice.map((r, rIdx) => {
+      const cells = Array.from({ length: effectiveCols }, (_, cIdx) => String(r[cIdx] ?? ''))
+      return {
+        rowIndex: rIdx + 1,
+        cells,
+        searchText: cells.join(' ').toLowerCase(),
+      }
+    })
+
+    return {
+      id: `sheet_${idx}`,
+      name: String(src?.sheetName || `工作表 ${idx + 1}`),
+      titleBanner,
+      headers,
+      rows,
+      rawRows: nonEmptyRows,
+    }
+  })
+
+  return { tabs }
+}
+
 export const sheetCanvasViewer = {
   id: 'sheet-canvas',
   pluginId: 'sheet',
-  label: '财务对账工作表',
+  label: '电子表格工作表',
   priority: 100,
 
   match(file, ctx) {
     if (!isSheetFile(file, ctx)) return false
-    return ctx?.definition?.canvasPluginId === 'sheet' ||
+    return isFinanceReconciliationMode(ctx) ||
       getFileExtension(file?.filename) === '.xlsx' ||
       getFileExtension(file?.filename) === '.xls' ||
       String(file?.filename || '').toLowerCase().endsWith('.sheet.json')
@@ -474,6 +555,7 @@ export const sheetCanvasViewer = {
   async mount(container, ctx) {
     let currentCtx = { ...ctx }
     let destroyed = false
+    let genericModel = { tabs: [] }
     let model = {
       tabs: [],
       bankRows: [],
@@ -497,6 +579,8 @@ export const sheetCanvasViewer = {
         isGenericOnly: false,
       },
     }
+
+    const isFinanceMode = () => isFinanceReconciliationMode(currentCtx)
 
     const viewState = {
       activeTabId: '',
@@ -541,9 +625,10 @@ export const sheetCanvasViewer = {
     function computeSourceSignature(c) {
       const primary = c?.file
       if (!primary) return ''
+      const modeTag = isFinanceReconciliationMode(c) ? 'fin' : 'gen'
       const ext = getFileExtension(primary.filename)
-      if (ext !== '.csv') {
-        return `${primary.id}:${primary.sha256 || primary.updatedAt || ''}`
+      if (ext !== '.csv' || !isFinanceReconciliationMode(c)) {
+        return `${modeTag}:${primary.id}:${primary.sha256 || primary.updatedAt || ''}`
       }
       const scope = resolveFileSpaceScope(primary)
       const pool = getPoolFilesForScope(c, scope)
@@ -551,7 +636,7 @@ export const sheetCanvasViewer = {
         .map((f) => `${f.id}:${f.sha256 || f.updatedAt || ''}`)
         .sort()
         .join('|')
-      return `${primary.id}::${pool}`
+      return `${modeTag}:${primary.id}::${pool}`
     }
 
     function describeLoadError(err) {
@@ -569,20 +654,29 @@ export const sheetCanvasViewer = {
     /** Never rejects: failures surface as a visible, retryable error banner instead of an unhandled rejection. */
     async function loadAndReconcile() {
       const signature = computeSourceSignature(currentCtx)
+      const financeMode = isFinanceMode()
       try {
         const sources = await loadSheetSourcesForContext(currentCtx)
         if (destroyed) return
-        model = buildReconciliationModel(sources)
+        if (financeMode) {
+          model = buildReconciliationModel(sources)
+          genericModel = { tabs: [] }
+        } else {
+          genericModel = buildGenericSpreadsheetModel(sources)
+          model = buildReconciliationModel([])
+        }
         viewState.loadError = ''
       } catch (err) {
         if (destroyed) return
         model = buildReconciliationModel([])
+        genericModel = { tabs: [] }
         viewState.loadError = describeLoadError(err)
         currentCtx.showToast?.(viewState.loadError, 'warn', 4500)
       }
       viewState.loadedSignature = signature
-      if (!model.tabs.some((t) => t.id === viewState.activeTabId)) {
-        viewState.activeTabId = model.tabs[0]?.id || ''
+      const tabs = financeMode ? model.tabs : genericModel.tabs
+      if (!tabs.some((t) => t.id === viewState.activeTabId)) {
+        viewState.activeTabId = tabs[0]?.id || ''
       }
     }
 
@@ -638,15 +732,29 @@ export const sheetCanvasViewer = {
       viewState.exporting = true
       render()
       try {
-        const sheets = buildWorkbookSheetsForExport(model, currentCtx.project?.title || currentCtx.file?.filename)
-        const bytes = await buildXlsxWorkbookBuffer(sheets)
-        const base = String(currentCtx.file?.filename || '对账工作簿').replace(/\.[^.]+$/, '')
-        triggerBytesDownload(
-          bytes,
-          `${base}_对账报告.xlsx`,
-          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        )
-        currentCtx.showToast?.('已导出多表 .xlsx 对账报告', 'info')
+        const base = String(currentCtx.file?.filename || '工作簿').replace(/\.[^.]+$/, '')
+        if (!isFinanceMode()) {
+          const sheets = (genericModel.tabs || []).map((t) => ({
+            name: t.name,
+            rows: t.rawRows || [],
+          }))
+          const bytes = await buildXlsxWorkbookBuffer(sheets.length > 0 ? sheets : [{ name: 'Sheet1', rows: [] }])
+          triggerBytesDownload(
+            bytes,
+            `${base}.xlsx`,
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          )
+          currentCtx.showToast?.('已导出 .xlsx 工作簿', 'info')
+        } else {
+          const sheets = buildWorkbookSheetsForExport(model, currentCtx.project?.title || currentCtx.file?.filename)
+          const bytes = await buildXlsxWorkbookBuffer(sheets)
+          triggerBytesDownload(
+            bytes,
+            `${base}_对账报告.xlsx`,
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          )
+          currentCtx.showToast?.('已导出多表 .xlsx 对账报告', 'info')
+        }
       } catch (err) {
         currentCtx.showToast?.(err?.message || '导出 .xlsx 失败', 'warn')
       } finally {
@@ -657,10 +765,20 @@ export const sheetCanvasViewer = {
 
     function handleExportCsv() {
       try {
+        const base = String(currentCtx.file?.filename || '数据明细').replace(/\.[^.]+$/, '')
+        if (!isFinanceMode()) {
+          const activeTab = genericModel.tabs.find((t) => t.id === viewState.activeTabId) || genericModel.tabs[0]
+          const headers = activeTab?.headers || []
+          const rows = (activeTab?.rows || []).map((r) => r.cells)
+          const bytes = exportRowsToCsvBytes(rows, headers)
+          const tabSuffix = activeTab?.name && genericModel.tabs.length > 1 ? `_${activeTab.name}` : ''
+          triggerBytesDownload(bytes, `${base}${tabSuffix}.csv`, 'text/csv;charset=utf-8')
+          currentCtx.showToast?.('已导出 UTF-8 CSV 表格', 'info')
+          return
+        }
         const activeTab = model.tabs.find((t) => t.id === viewState.activeTabId) || model.tabs[0]
         const { headers, rows } = buildCsvExportForActiveTab(activeTab, model)
         const bytes = exportRowsToCsvBytes(rows, headers)
-        const base = String(currentCtx.file?.filename || '对账明细').replace(/\.[^.]+$/, '')
         const tabSuffix = activeTab?.name ? `_${activeTab.name}` : ''
         triggerBytesDownload(bytes, `${base}${tabSuffix}.csv`, 'text/csv;charset=utf-8')
         currentCtx.showToast?.('已导出 UTF-8 CSV 明细表', 'info')
@@ -1237,9 +1355,252 @@ export const sheetCanvasViewer = {
       return { scroll, visibleCount: sorted.length, totalCount: activeTab?.rows?.length || 0, stagedCount: stagedRowKeys.size }
     }
 
+    function renderGenericSpreadsheet(hadSearchFocus) {
+      root.className = 'sheet-workbench is-generic-sheet'
+      const tabs = genericModel.tabs || []
+      const activeTab = tabs.find((t) => t.id === viewState.activeTabId) || tabs[0] || null
+      const frag = document.createDocumentFragment()
+
+      // 1. Clean Generic Toolbar (ZERO finance KPI jargon, ZERO "上传表格")
+      const toolbar = makeEl('header', 'sheet-toolbar is-generic')
+      toolbar.id = 'sheet-toolbar'
+
+      const titleWrap = makeEl('div', 'sheet-toolbar-title-wrap')
+      const displayTitle = String(currentCtx.file?.filename || '电子表格').replace(/\.(xlsx|xls|csv|sheet\.json|json)$/i, '')
+      titleWrap.appendChild(makeEl('h2', 'sheet-toolbar-title', displayTitle))
+      const rowTotal = activeTab?.rows?.length || 0
+      const colTotal = activeTab?.headers?.length || 0
+      const metaText =
+        tabs.length > 0
+          ? `${tabs.length} 张工作表 · ${rowTotal} 行 × ${colTotal} 列`
+          : '空工作簿'
+      titleWrap.appendChild(makeEl('span', 'sheet-toolbar-sub', metaText))
+
+      const actions = makeEl('div', 'sheet-toolbar-actions')
+
+      const searchBox = makeEl('div', 'sheet-search-box')
+      const searchInput = document.createElement('input')
+      searchInput.type = 'search'
+      searchInput.id = 'sheet-search-input'
+      searchInput.className = 'sheet-search-input'
+      searchInput.placeholder = '搜索表格内容…'
+      searchInput.value = viewState.searchDraft
+      searchInput.addEventListener('input', (e) => {
+        viewState.searchDraft = e.target.value || ''
+        if (viewState.searchTimer) clearTimeout(viewState.searchTimer)
+        const applySearch = () => {
+          viewState.searchTimer = null
+          if (destroyed) return
+          viewState.searchQuery = viewState.searchDraft
+          resetPaging()
+          render()
+          const refocused = root.querySelector('#sheet-search-input')
+          if (refocused) {
+            refocused.focus()
+            const len = refocused.value.length
+            try {
+              refocused.setSelectionRange(len, len)
+            } catch {
+              // ignore
+            }
+          }
+        }
+        const tabRowCount = activeTab?.rows?.length || 0
+        if (tabRowCount <= SEARCH_DEBOUNCE_MIN_ROWS) {
+          applySearch()
+          return
+        }
+        viewState.searchTimer = setTimeout(applySearch, SEARCH_DEBOUNCE_MS)
+      })
+      searchBox.appendChild(searchInput)
+      if (viewState.searchDraft) {
+        const clr = makeEl('button', 'sheet-search-clear', '×')
+        clr.type = 'button'
+        clr.setAttribute('aria-label', '清空搜索')
+        clr.addEventListener('click', () => {
+          if (viewState.searchTimer) clearTimeout(viewState.searchTimer)
+          viewState.searchTimer = null
+          viewState.searchQuery = ''
+          viewState.searchDraft = ''
+          resetPaging()
+          render()
+        })
+        searchBox.appendChild(clr)
+      }
+
+      const exportCsvBtn = makeEl('button', 'sheet-btn', '导出 .csv')
+      exportCsvBtn.type = 'button'
+      exportCsvBtn.id = 'btn-sheet-export-csv'
+      exportCsvBtn.addEventListener('click', handleExportCsv)
+
+      const exportXlsxBtn = makeEl('button', 'sheet-btn is-primary', viewState.exporting ? '生成中…' : '导出 .xlsx')
+      exportXlsxBtn.type = 'button'
+      exportXlsxBtn.id = 'btn-sheet-export-xlsx'
+      exportXlsxBtn.disabled = viewState.exporting
+      exportXlsxBtn.addEventListener('click', () => void handleExportXlsx())
+
+      actions.append(searchBox, exportCsvBtn, exportXlsxBtn)
+      toolbar.append(titleWrap, actions)
+      frag.appendChild(toolbar)
+
+      if (viewState.loadError) {
+        const banner = makeEl('div', 'sheet-table-empty sheet-load-error', viewState.loadError)
+        banner.id = 'sheet-load-error'
+        banner.setAttribute('role', 'alert')
+        banner.style.color = '#b91c1c'
+        const retry = makeEl('button', 'sheet-btn', '重试')
+        retry.type = 'button'
+        retry.id = 'btn-sheet-load-retry'
+        retry.style.marginLeft = '12px'
+        retry.addEventListener('click', () => {
+          void loadAndReconcile().then(() => {
+            if (!destroyed) render()
+          })
+        })
+        banner.appendChild(retry)
+        frag.appendChild(banner)
+        root.replaceChildren(frag)
+        return
+      }
+
+      // 2. Clean Sheet Tabs (ZERO KPI strip, ZERO finance filter pills)
+      if (tabs.length > 0) {
+        const controls = makeEl('div', 'sheet-controls-row is-generic')
+        const tabsBar = makeEl('div', 'sheet-tabs-bar')
+        tabsBar.id = 'sheet-tabs-bar'
+        tabsBar.setAttribute('role', 'tablist')
+        tabsBar.setAttribute('aria-label', '工作表切换')
+
+        for (const tab of tabs) {
+          const isActive = activeTab && tab.id === activeTab.id
+          const btn = makeEl('button', `sheet-tab-btn${isActive ? ' is-active' : ''}`)
+          btn.type = 'button'
+          btn.setAttribute('role', 'tab')
+          btn.setAttribute('aria-selected', String(isActive))
+          btn.dataset.sheetTabId = tab.id
+          btn.appendChild(makeEl('span', '', tab.name))
+          btn.appendChild(makeEl('span', 'sheet-tab-count', String(tab.rows.length)))
+          btn.addEventListener('click', () => {
+            viewState.activeTabId = tab.id
+            resetPaging()
+            render()
+          })
+          tabsBar.appendChild(btn)
+        }
+        controls.appendChild(tabsBar)
+        if (activeTab?.titleBanner) {
+          controls.appendChild(makeEl('span', 'sheet-generic-banner', activeTab.titleBanner))
+        }
+        frag.appendChild(controls)
+      }
+
+      // 3. Clean Read-Only Data Grid
+      const scroll = makeEl('div', 'sheet-table-scroll is-generic')
+      scroll.id = 'sheet-table-wrap'
+
+      const q = String(viewState.searchQuery || '').trim().toLowerCase()
+      const allRows = activeTab?.rows || []
+      const filteredRows = q ? allRows.filter((r) => r.searchText.includes(q)) : allRows
+      const renderedRows =
+        filteredRows.length > viewState.renderLimit
+          ? filteredRows.slice(0, viewState.renderLimit)
+          : filteredRows
+
+      const table = makeEl('table', 'sheet-ledger-table kind-readonly')
+      table.id = 'sheet-ledger-table'
+
+      const headers = activeTab?.headers || []
+      const thead = document.createElement('thead')
+      const headTr = document.createElement('tr')
+      headTr.appendChild(makeEl('th', 'col-rownum', '#'))
+      for (const h of headers) {
+        headTr.appendChild(makeEl('th', 'col-generic-cell', h))
+      }
+      thead.appendChild(headTr)
+      table.appendChild(thead)
+
+      const tbody = document.createElement('tbody')
+      if (filteredRows.length === 0) {
+        const emptyTr = document.createElement('tr')
+        const emptyTd = makeEl(
+          'td',
+          'sheet-table-empty',
+          q ? '当前搜索条件下暂无匹配行' : '当前工作表暂无数据',
+        )
+        emptyTd.colSpan = Math.max(2, headers.length + 1)
+        emptyTr.appendChild(emptyTd)
+        tbody.appendChild(emptyTr)
+      } else {
+        for (const row of renderedRows) {
+          const tr = makeEl('tr', 'sheet-row')
+          tr.dataset.rowIndex = String(row.rowIndex)
+          tr.appendChild(makeEl('td', 'col-rownum', String(row.rowIndex)))
+          for (const cellVal of row.cells) {
+            const td = makeEl('td', 'col-generic-cell', cellVal)
+            if (cellVal.length > 48) td.title = cellVal
+            tr.appendChild(td)
+          }
+          tbody.appendChild(tr)
+        }
+        if (renderedRows.length < filteredRows.length) {
+          const moreTr = document.createElement('tr')
+          const moreTd = makeEl('td', 'sheet-table-empty')
+          moreTd.colSpan = Math.max(2, headers.length + 1)
+          const moreBtn = makeEl(
+            'button',
+            'sheet-btn',
+            `显示更多（已渲染 ${renderedRows.length} / ${filteredRows.length} 行）`,
+          )
+          moreBtn.type = 'button'
+          moreBtn.id = 'btn-sheet-show-more'
+          moreBtn.addEventListener('click', () => {
+            viewState.renderLimit += SHEET_RENDER_PAGE_SIZE
+            render()
+          })
+          moreTd.appendChild(moreBtn)
+          moreTr.appendChild(moreTd)
+          tbody.appendChild(moreTr)
+        }
+      }
+
+      table.appendChild(tbody)
+      scroll.appendChild(table)
+      frag.appendChild(scroll)
+
+      // 4. Clean Generic Footer (ZERO finance reconciliation copy)
+      const footer = makeEl('footer', 'sheet-status-footer is-generic')
+      footer.append(
+        makeEl(
+          'span',
+          '',
+          `当前工作表：${activeTab?.name || '—'} · 显示 ${filteredRows.length} / ${allRows.length} 行${filteredRows.length > viewState.renderLimit ? `（已渲染前 ${viewState.renderLimit} 行）` : ''}`,
+        ),
+        makeEl('span', '', '只读表格预览'),
+      )
+      frag.appendChild(footer)
+
+      root.replaceChildren(frag)
+      if (hadSearchFocus) {
+        const again = root.querySelector('#sheet-search-input')
+        if (again) {
+          again.focus()
+          try {
+            again.setSelectionRange(again.value.length, again.value.length)
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
     function render() {
       if (destroyed) return
       const hadSearchFocus = Boolean(root.querySelector('#sheet-search-input:focus'))
+      if (!isFinanceMode()) {
+        renderGenericSpreadsheet(hadSearchFocus)
+        return
+      }
+      root.className = 'sheet-workbench'
       const openAnnotations = getAllActiveAnnotations(currentCtx)
       const activeTab = model.tabs.find((t) => t.id === viewState.activeTabId) || model.tabs[0] || null
       root.classList.toggle('has-staged-bar', openAnnotations.length > 0)
@@ -1520,13 +1881,15 @@ export const sheetCanvasViewer = {
       }
     }
 
-    // Canvas-level drag-and-drop for CSV / XLSX
+    // Canvas-level drag-and-drop for CSV / XLSX reconciliation (finance recipes only)
     const onDragEnter = (e) => {
+      if (!isFinanceMode()) return
       if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return
       e.preventDefault()
       root.classList.add('is-drag-over')
     }
     const onDragOver = (e) => {
+      if (!isFinanceMode()) return
       if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return
       e.preventDefault()
       root.classList.add('is-drag-over')
@@ -1538,6 +1901,7 @@ export const sheetCanvasViewer = {
     }
     const onDrop = (e) => {
       root.classList.remove('is-drag-over')
+      if (!isFinanceMode()) return
       const dropped = Array.from(e.dataTransfer?.files || [])
       const hasSheet = dropped.some((f) => {
         const ext = getFileExtension(f?.name)

@@ -25,6 +25,7 @@ import {
 import { renderStudioStrip } from '../modules/studio-status.js'
 import { renderCoordinatorReceiptCard } from '../modules/team-ops.js'
 import { stopActiveVoicePlayback } from '../modules/voice-bubble.js'
+import { countVisibleProjectFiles } from '../modules/workspace-canvas.js'
 import { el, rememberActiveProjectId, upsertProjectAnnotation } from './shell-ui.js'
 
 export function createProjectSession(ctx) {
@@ -378,9 +379,13 @@ export function createProjectSession(ctx) {
               startedAt: state.coordinatorReceiptState?.startedAt || new Date().toISOString(),
             }
           }
-          const phaseEl = el('workroom-phase-text')
-          if (phaseEl && state.activeProject) {
-            phaseEl.textContent = deriveStageDisplayLabel(state.definition, state.activeProject, state.activeFiles)
+          if (typeof ctx.syncWorkroomPhaseBadge === 'function') {
+            ctx.syncWorkroomPhaseBadge(state.activeProject)
+          } else {
+            const phaseEl = el('workroom-phase-text')
+            if (phaseEl && state.activeProject) {
+              phaseEl.textContent = deriveStageDisplayLabel(state.definition, state.activeProject, state.activeFiles)
+            }
           }
           renderStudioStrip(el('studio-status-strip'), {
             project: state.activeProject,
@@ -497,6 +502,13 @@ export function createProjectSession(ctx) {
           (autoOpenPlugin && (defaultTarget.area === 'inputs' || defaultTarget.isVirtualOpsCanvas)))
       ) {
         void ctx.openFileInWorkspaceCanvas(defaultTarget)
+      } else if (
+        state.definition?.canvasPluginId !== 'ops-canvas' &&
+        countVisibleProjectFiles(state.activeFiles) > 0
+      ) {
+        // Project already has input files but no deliverable/master-doc yet -> open the Zero-Compute Visual Overview Dashboard
+        ctx.workspaceCanvas?.openEmptyProjectPreview?.(state.previewProject || state.activeProject)
+        ctx.renderCanvasProjectTabs?.()
       }
     }
   }

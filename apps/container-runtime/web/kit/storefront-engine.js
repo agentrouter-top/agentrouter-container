@@ -780,7 +780,8 @@ export function selectStorefrontViewModel({
     brand: norm.brand,
     nav: {
       workroomLabel: isReturning ? norm.ctaActions.navWorkroomReturning : norm.ctaActions.navWorkroomNew,
-      showNewProjectButton: isReturning,
+      // Hero already renders the secondary New Project CTA for returning users; keep topbar single-CTA clean
+      showNewProjectButton: false,
       newProjectLabel: norm.ctaActions.navNewProject,
       anchorLabel: norm.brand.navAnchorLabel,
     },
@@ -1667,9 +1668,14 @@ export function createStorefrontEngine({
         : cta.navWorkroomNew
       navWorkroomBtn.classList?.toggle('is-returning-primary', info.isReturningUser)
     }
+    // Keep topbar clean: hero already displays primary Resume CTA + secondary New Project CTA
     if (navNewBtn) {
-      navNewBtn.classList?.toggle('hidden', !info.isReturningUser)
+      navNewBtn.classList?.add('hidden')
     }
+    const resumeNewBtn = doc.querySelector('#btn-resume-new-project')
+    const resumeWorkspaceBtn = doc.querySelector('#btn-resume-workspace')
+    if (resumeNewBtn) resumeNewBtn.classList?.add('hidden')
+    if (resumeWorkspaceBtn) resumeWorkspaceBtn.classList?.add('hidden')
 
     if (heroPrimaryBtn) {
       if (info.isReturningUser && info.latestProject) {
