@@ -465,8 +465,8 @@ export function normalizeStorefrontManifest(rawManifest = null, definition = nul
   const primaryHeroMode = asNonEmptyString(entryModesRaw.primaryHeroMode, 'new_project')
 
   const normalized = {
-    id: asNonEmptyString(merged.id || def.id, 'default-storefront'),
-    version: asNonEmptyString(merged.version || def.version, '1.0.0'),
+    id: asNonEmptyString(def.id || merged.id, 'default-storefront'),
+    version: asNonEmptyString(def.version || merged.version, '1.0.0'),
     themeVariant: {
       id: asNonEmptyString(merged.themeVariant.id, 'default'),
       accentColor: asNonEmptyString(merged.themeVariant.accentColor || branding.accentColor),

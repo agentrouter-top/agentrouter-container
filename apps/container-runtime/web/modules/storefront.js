@@ -1,6 +1,6 @@
 // Thin recipe preset & backward-compatibility adapter delegating to `web/kit/storefront-engine.js`.
 // Preserves 100% of existing exports (`createStorefrontController`, `selectReturningUserState`, `truncateProjectTitle`)
-// and DOM selectors for `bid-delivery-v1` and default storefront hosts.
+// and DOM selectors for document-canvas storefront hosts.
 
 import {
   createStorefrontEngine,
@@ -18,7 +18,7 @@ import {
 import { STARTER_TEMPLATES } from './templates.js'
 
 export const BID_DELIVERY_STOREFRONT_MANIFEST = {
-  id: 'bid-delivery-v1',
+  id: 'doc-editorial-storefront',
   version: '1.0.0',
   themeVariant: {
     id: 'editorial-indigo',
@@ -141,10 +141,9 @@ export const BID_DELIVERY_STOREFRONT_MANIFEST = {
   },
 }
 
-registerStorefrontPreset('bid-delivery-v1', {
+registerStorefrontPreset('doc-editorial-storefront', {
   priority: 10,
   match: {
-    recipeIds: ['bid-delivery-v1'],
     canvasPluginIds: ['doc-canvas'],
     recipeFamilies: ['document_delivery'],
   },

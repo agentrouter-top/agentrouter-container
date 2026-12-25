@@ -1,4 +1,4 @@
-// Recipe-scoped declarative Storefront & Layer 2 Welcome Preset for `finance-copilot-v1` (`canvasPluginId === 'sheet'`).
+// Capability-scoped declarative Storefront & Layer 2 Welcome Preset for `canvasPluginId === 'sheet'`.
 // Pure declarative manifest + thin compatibility adapter delegating 100% of rendering & state to `web/kit/storefront-engine.js`.
 
 import {
@@ -8,7 +8,7 @@ import {
 } from '../kit/storefront-engine.js'
 
 export const FINANCE_STOREFRONT_MANIFEST = {
-  id: 'finance-copilot-v1',
+  id: 'sheet-reconciliation-storefront',
   version: '1.0.0',
   themeVariant: {
     id: 'ledger-teal',
@@ -258,10 +258,9 @@ export const FINANCE_STOREFRONT_MANIFEST = {
   },
 }
 
-const FINANCE_PRESET_DESCRIPTOR = registerStorefrontPreset('finance-copilot-v1', {
+const FINANCE_PRESET_DESCRIPTOR = registerStorefrontPreset('sheet-reconciliation-storefront', {
   priority: 20,
   match: {
-    recipeIds: ['finance-copilot-v1'],
     canvasPluginIds: ['sheet'],
     recipeFamilies: ['finance_reconciliation'],
   },

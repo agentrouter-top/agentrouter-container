@@ -877,7 +877,8 @@ describe('Wave U2 — Unified Declarative JSON-Driven Storefront Engine', () => 
   it('renders all 3 built-in recipes AND synthetic 4th recipe (legal-contract-v1) purely from declarative JSON with zero engine edits', () => {
     // 1. bid-delivery-v1
     const bidResolved = resolveStorefrontPreset({ definition: BID_DELIVERY_RECIPE_V1 })
-    expect(bidResolved.presetId).toBe('bid-delivery-v1')
+    expect(bidResolved.presetId).toBe('doc-editorial-storefront')
+    expect(bidResolved.manifest.id).toBe('bid-delivery-v1')
     expect(bidResolved.manifest.entryModes.storefrontEnabled).toBe(true)
     expect(bidResolved.manifest.showcaseCards.mode).toBe('gallery')
     expect(bidResolved.manifest.showcaseCards.items.length).toBeGreaterThanOrEqual(6)
@@ -905,7 +906,8 @@ describe('Wave U2 — Unified Declarative JSON-Driven Storefront Engine', () => 
 
     // 2. finance-copilot-v1
     const finResolved = resolveStorefrontPreset({ definition: FINANCE_COPILOT_RECIPE_V1 })
-    expect(finResolved.presetId).toBe('finance-copilot-v1')
+    expect(finResolved.presetId).toBe('sheet-reconciliation-storefront')
+    expect(finResolved.manifest.id).toBe('finance-copilot-v1')
     expect(finResolved.manifest.themeVariant.bodyClass).toBe('recipe-sheet')
     expect(finResolved.manifest.showcaseCards.mode).toBe('matrix')
     expect(finResolved.manifest.entryModes.primaryHeroMode).toBe('starter')
@@ -1256,8 +1258,8 @@ describe('Wave U2 — Unified Declarative JSON-Driven Storefront Engine', () => 
     zone.dispatchEvent({ type: 'drop', dataTransfer: { files: [{ name: 'contract2.pdf' }] } })
     expect(received).toHaveBeenCalledTimes(1)
 
-    // Bid & Finance manifests are exported cleanly as declarative JSON objects
-    expect(BID_DELIVERY_STOREFRONT_MANIFEST.id).toBe('bid-delivery-v1')
-    expect(FINANCE_STOREFRONT_MANIFEST.id).toBe('finance-copilot-v1')
+    // Bid & Finance manifests are exported cleanly as declarative JSON objects (zero hardcoded recipe IDs)
+    expect(BID_DELIVERY_STOREFRONT_MANIFEST.id).toBe('doc-editorial-storefront')
+    expect(FINANCE_STOREFRONT_MANIFEST.id).toBe('sheet-reconciliation-storefront')
   })
 })
