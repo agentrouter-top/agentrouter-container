@@ -12,6 +12,7 @@ import { HttpError } from './errors.ts'
 import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
 import { routeBridge } from './routes/bridge.ts'
+import { tryRouteFeedback } from './routes/feedback.ts'
 import {
   computeIsGuest,
   sendJson,
@@ -19,6 +20,7 @@ import {
   type RouteContext,
 } from './routes/helpers.ts'
 import { tryRouteOperator } from './routes/operator.ts'
+import { tryRoutePersonalSpaceAndAliases } from './routes/personal-space.ts'
 import { tryRouteCustomerProjects } from './routes/projects.ts'
 import { tryRouteAdminTelemetry, tryRoutePublicSignals } from './routes/signals.ts'
 import { tryRouteAdminSpaces, tryRouteCustomerSpacesAndVault } from './routes/spaces.ts'
@@ -95,9 +97,17 @@ export function createContainerRuntimeServer(options: {
         return
       }
 
+      if (await tryRouteFeedback(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
       if (pathname.startsWith('/api/bridge/v1')) {
         auth.requireBridgeAuth(req)
         await routeBridge(ctx, method, pathname, url, req, res)
+        return
+      }
+
+      if (await tryRoutePersonalSpaceAndAliases(ctx, method, pathname, url, req, res)) {
         return
       }
 

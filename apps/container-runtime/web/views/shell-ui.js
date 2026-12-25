@@ -2,6 +2,7 @@
 // URL sync, toasts/banners, drawers, topbar account pill, branding, quota surfaces & timeline focus.
 
 import * as api from '../modules/api.js'
+import { createV5ShellController } from '../features/v5-shell/index.js'
 import { renderQuotaBanner, renderQuotaDrawerSection } from '../modules/quota.js'
 import {
   computeFrontdeskWaiting,
@@ -180,6 +181,15 @@ export function createShellUi(ctx) {
   let lastToastAt = 0
   let spaceNoticeTimer = null
   let topbarSpacePulseTimer = null
+  const v5Shell = createV5ShellController(ctx)
+
+  function syncV5Shell() {
+    v5Shell.sync()
+  }
+
+  function openIdentityDialog(mode = 'login', opts = {}) {
+    v5Shell.openIdentityDialog(mode, opts)
+  }
 
   function openAiGateModal(message = '') {
     const modal = el('ai-gate-modal')
@@ -441,6 +451,7 @@ export function createShellUi(ctx) {
     const noIntakeFields = Array.isArray(def?.intake?.fields) && def.intake.fields.length === 0
     const hideQuickUpload = isWorkroom || (!storefrontEnabled && noIntakeFields)
     el('btn-quick-upload')?.classList.toggle('hidden', hideQuickUpload)
+    syncV5Shell()
   }
 
   function updateOpenCanvasButton() {
@@ -461,7 +472,8 @@ export function createShellUi(ctx) {
 
   function applyBranding(def) {
     const storefrontEnabled = def?.canvasPolicy?.storefrontEnabled !== false
-    const rawTitle = (def?.branding?.title || def?.name || '标书智能交付空间').trim()
+    const rawFromDef = (def?.branding?.title || def?.name || '智能协作交付空间').trim()
+    const rawTitle = rawFromDef.replace(/标书智能交付空间/g, '智能协作交付空间')
     const fullTitle = storefrontEnabled
       ? (rawTitle.startsWith('序章') ? rawTitle : `序章 · ${rawTitle}`)
       : rawTitle
@@ -479,7 +491,7 @@ export function createShellUi(ctx) {
 
     const sfWordmark = document.querySelector('.sf-brand-wordmark')
     if (sfWordmark) {
-      sfWordmark.textContent = rawTitle.replace(/^序章\s*[·|]\s*/, '') || '标书智能交付空间'
+      sfWordmark.textContent = rawTitle.replace(/^序章\s*[·|]\s*/, '') || '智能协作交付空间'
     }
 
     const brandTitle = el('brand-title')
@@ -551,6 +563,7 @@ export function createShellUi(ctx) {
       return
     }
     lbl.textContent = state.me.isGuest ? '体验账户' : state.me.name || '我的账户'
+    syncV5Shell()
   }
 
   function refreshFrontdeskIndicator() {
@@ -565,6 +578,7 @@ export function createShellUi(ctx) {
   }
 
   function bindShellUiListeners() {
+    v5Shell.mount()
     el('btn-projects-drawer')?.addEventListener('click', () => {
       ctx.refreshAccountAndProjectDrawers()
       openDrawer('drawer-projects')
@@ -689,12 +703,14 @@ export function createShellUi(ctx) {
     })
     el('btn-ai-gate-signin')?.addEventListener('click', () => {
       closeAiGateModal()
-      ctx.refreshAccountAndProjectDrawers()
-      openDrawer('drawer-account')
+      openIdentityDialog('login')
     })
   }
 
   return {
+    v5Shell,
+    syncV5Shell,
+    openIdentityDialog,
     timeline,
     openAiGateModal,
     closeAiGateModal,

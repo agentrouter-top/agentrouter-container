@@ -1132,8 +1132,12 @@ export class AgentWatchDaemon {
     collaborationMode: CollaborationMode
     streamProfile: CliStreamProfile
     turnBudget: TurnEdgeBudget
+    forceAttach?: boolean
+    knownFileNames?: ReadonlyMap<string, string>
+    turnKey?: string
+    coordinatorModel?: string | null
   }): SwarmBoardRelay | null {
-    if (params.collaborationMode !== 'swarm') return null
+    if (params.collaborationMode !== 'swarm' && !params.forceAttach) return null
     const cleanConvId = params.conversationId.trim()
     if (!cleanConvId) return null
     const key = `${params.projectId}:${cleanConvId}`
@@ -1149,6 +1153,9 @@ export class AgentWatchDaemon {
         turnBudget: params.turnBudget,
         secrets: this.secretsToRedact,
         specialists: resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
+        ...(params.knownFileNames ? { knownFileNames: params.knownFileNames } : {}),
+        ...(params.turnKey ? { turnKey: params.turnKey } : {}),
+        ...(params.coordinatorModel ? { coordinatorModel: params.coordinatorModel } : {}),
         collaborationMode: 'swarm',
         onLog: (level, event, fields) => this.log(level, event, fields),
       })
@@ -2834,7 +2841,7 @@ export class AgentWatchDaemon {
         summary:
           collaborationMode === 'swarm'
             ? '正在唤醒专家团协同中枢…'
-            : '正在唤醒专属顾问…',
+            : '正在唤醒工作引擎…',
         lane,
         budget: turnBudget,
       })
@@ -2845,14 +2852,21 @@ export class AgentWatchDaemon {
           ? (this.config.frontdeskTimeoutMs ?? Math.min(this.config.runTimeoutMs || DEFAULT_FRONTDESK_TIMEOUT_MS, DEFAULT_FRONTDESK_TIMEOUT_MS))
           : this.config.runTimeoutMs
 
-      const attachTurnSwarmRelay = (convId: string | null | undefined) => {
-        if (collaborationMode !== 'swarm' || !convId) return
+      const knownFiles = this.buildKnownFileNameMap(syncResult)
+      const activityTurnKey = `${state.turnCount + 1}:${targetSeq}:${startedAt}`
+      let activeConvIdForSwarm: string | null = currentConversationId
+      const attachTurnSwarmRelay = (convId: string | null | undefined, forceAttach = false) => {
+        if ((collaborationMode !== 'swarm' && !forceAttach) || !convId) return
         const relay = this.ensureSwarmBoardRelayAttached({
           projectId: project.id,
           conversationId: convId,
           collaborationMode,
           streamProfile,
           turnBudget,
+          forceAttach,
+          knownFileNames: knownFiles,
+          turnKey: activityTurnKey,
+          coordinatorModel: effectiveModel,
         })
         if (relay && !turnSwarmRelays.includes(relay)) {
           turnSwarmRelays.push(relay)
@@ -2865,17 +2879,18 @@ export class AgentWatchDaemon {
       const activityRelay = new LiveTurnActivityRelay({
         projectId: project.id,
         turnId: activityTurnId,
-        turnKey: `${state.turnCount + 1}:${targetSeq}:${startedAt}`,
+        turnKey: activityTurnKey,
         client: this.createSwarmBoardSink(project.id, turnBudget),
         agentRole: 'coordinator',
         agentLabel: coordinatorLabel,
+        model: effectiveModel,
         lane: lane === 'single' ? 'frontdesk' : lane,
         collaborationMode,
         cliStreamProfile: streamProfile,
         turnBudget,
         secrets: this.secretsToRedact,
         specialists: resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
-        knownFileNames: this.buildKnownFileNameMap(syncResult),
+        knownFileNames: knownFiles,
         conversationId: currentConversationId,
         skipWakeupEmit: true,
         onLog: (level, event, fields) => this.log(level, event, fields),
@@ -2906,10 +2921,14 @@ export class AgentWatchDaemon {
           timeoutMs,
           {
             onConversationId: (convId) => {
+              activeConvIdForSwarm = convId
               activityRelay.setConversationId(convId)
               attachTurnSwarmRelay(convId)
             },
             onStepActivity: (activity) => {
+              if (activity.toolName?.toLowerCase() === 'swarm' && activeConvIdForSwarm) {
+                attachTurnSwarmRelay(activeConvIdForSwarm, true)
+              }
               activityRelay.recordStreamActivity(activity)
             },
           },
@@ -4303,14 +4322,21 @@ export class AgentWatchDaemon {
       )
 
       // 5. Execute flagship Background Studio Worker turn
-      const attachWorkerSwarmRelay = (convId: string | null | undefined) => {
-        if (collaborationMode !== 'swarm' || !convId) return
+      const workerKnownFiles = this.buildKnownFileNameMap(syncResult)
+      const workerTurnKey = `${(watchState?.workerTurnCount ?? 0) + 1}:${dispatchId}:${dispatch.taskType}:${startedAt}`
+      let activeWorkerConvId: string | null = specialistConversationId
+      const attachWorkerSwarmRelay = (convId: string | null | undefined, forceAttach = false) => {
+        if ((collaborationMode !== 'swarm' && !forceAttach) || !convId) return
         const relay = this.ensureSwarmBoardRelayAttached({
           projectId: project.id,
           conversationId: convId,
           collaborationMode,
           streamProfile,
           turnBudget,
+          forceAttach,
+          knownFileNames: workerKnownFiles,
+          turnKey: workerTurnKey,
+          coordinatorModel: effectiveModel,
         })
         if (relay && !workerSwarmRelays.includes(relay)) {
           workerSwarmRelays.push(relay)
@@ -4321,17 +4347,18 @@ export class AgentWatchDaemon {
       const workerActivityRelay = new LiveTurnActivityRelay({
         projectId: project.id,
         turnId: `wk_${sanitizeSegment(dispatchId)}_${startedAt}`,
-        turnKey: `${(watchState?.workerTurnCount ?? 0) + 1}:${dispatchId}:${dispatch.taskType}:${startedAt}`,
+        turnKey: workerTurnKey,
         client: this.createSwarmBoardSink(project.id, turnBudget),
         agentRole: roleKey,
         agentLabel: specialistLabel,
+        model: effectiveModel,
         lane: 'worker',
         collaborationMode,
         cliStreamProfile: streamProfile,
         turnBudget,
         secrets: this.secretsToRedact,
         specialists: resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
-        knownFileNames: this.buildKnownFileNameMap(syncResult),
+        knownFileNames: workerKnownFiles,
         conversationId: specialistConversationId,
         skipWakeupEmit: isSpecialistJob,
         onLog: (level, event, fields) => this.log(level, event, fields),
@@ -4363,10 +4390,14 @@ export class AgentWatchDaemon {
           this.config.runTimeoutMs,
           {
             onConversationId: (convId) => {
+              activeWorkerConvId = convId
               workerActivityRelay.setConversationId(convId)
               attachWorkerSwarmRelay(convId)
             },
             onStepActivity: (activity) => {
+              if (activity.toolName?.toLowerCase() === 'swarm' && activeWorkerConvId) {
+                attachWorkerSwarmRelay(activeWorkerConvId, true)
+              }
               workerActivityRelay.recordStreamActivity(activity)
             },
           },

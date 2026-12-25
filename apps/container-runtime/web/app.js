@@ -10,6 +10,7 @@ import {
   getActiveStagedAnnotations,
   getChatProjectId,
   getPreviewProjectId,
+  hydrateQueuedMessages,
   isBillingEnabled,
   isProjectClosed,
   isProjectQuotaBlocked,
@@ -29,6 +30,8 @@ import {
 } from './modules/workspace-canvas.js'
 import { createCanvasRegistry, mountDefaultCanvasPlugins } from './kit/canvas-registry.js'
 import { createCommerceKit, registerCommerceAdapters } from './kit/commerce-kit.js'
+import { bootstrapV5Extras } from './features/v5-extras/index.js'
+import { createV5Integration } from './features/v5-integration.js'
 
 import { createAccountBillingView } from './views/account-billing-view.js'
 import { createComposerController } from './views/composer-controller.js'
@@ -61,6 +64,8 @@ const ctx = {
   teamBoardKit: null,
   workspaceCanvas: null,
   globalDropController: null,
+  v5Integration: null,
+  v5Extras: null,
   sendingMessage: false,
   inlineRenaming: false,
   pendingInviteCode: '',
@@ -234,11 +239,13 @@ function setViewMode(mode) {
   ctx.syncTeamBoardKit?.()
   ctx.updateOpenCanvasButton()
   ctx.updateSpaceTriggerBadges()
+  ctx.v5Integration?.sync()
 }
 
 function enterWorkroomLayer() {
   state.layer = 'workroom'
   ctx.storefront?.showWorkroom()
+  ctx.v5Integration?.sync()
 }
 
 async function returnToStorefrontLayer() {
@@ -253,6 +260,7 @@ async function returnToStorefrontLayer() {
   syncBrowserUrl({ layer: 'storefront', viewMode: state.viewMode, projectId: null })
   renderStorefrontNavCta()
   ctx.storefront?.showStorefront()
+  ctx.v5Integration?.sync()
 }
 
 // ---- Storefront Finance Upload & Quick Upload Entry ------------------------------------------------------
@@ -387,11 +395,27 @@ function bindListeners() {
     }
   }
   document.addEventListener('visibilitychange', syncOnForeground)
-  window.addEventListener('online', syncOnForeground)
+  window.addEventListener('online', () => {
+    ctx.handleNetworkStatusChange?.(true)
+    syncOnForeground()
+  })
+  window.addEventListener('offline', () => {
+    ctx.handleNetworkStatusChange?.(false)
+  })
 }
 
 async function init() {
+  ctx.v5Integration = createV5Integration(ctx)
+  ctx.v5Integration.stitchDomSlots()
+  ctx.v5Extras = bootstrapV5Extras(ctx, {
+    viewportHostEl: ctx.v5Integration.getExtrasViewportMount(),
+  })
+  if (ctx.v5Extras?.isGuestShareRoute?.()) {
+    return
+  }
+
   hydrateStagedFilesFromSession()
+  hydrateQueuedMessages()
   ctx.canvasRegistry = createCanvasRegistry()
   ctx.commerceKit = createCommerceKit({
     getState: () => ({
@@ -597,7 +621,12 @@ async function init() {
     onUseCaseTemplate: (caseItem) => {
       void ctx.startProjectFromTemplate(caseItem)
     },
+    onOpenIdentityDialog: (mode) => {
+      ctx.openIdentityDialog?.(mode)
+    },
   })
+
+  ctx.v5Integration.mount()
 
   ctx.financeStorefront = createFinanceStorefrontAdapter({
     onLoadStarter: ctx.startFinanceStarterProject,
@@ -634,11 +663,13 @@ async function init() {
   window.__startFromTemplate = (templateId) => ctx.startProjectFromTemplate(templateId)
   window.__startBlankProject = (title) => ctx.startBlankProject(title)
   window.__openDropIntake = () => ctx.openDropIntakeView()
-  window.__switchPreviewProject = (projectId) => ctx.switchPreviewProject(projectId)
+  window.__switchPreviewProject = (projectId, opts) => ctx.switchPreviewProject(projectId, opts)
+  window.__switchPreviewSpace = (space, opts) => ctx.switchPreviewSpace(space, opts)
   window.__archiveProject = (projectId) => ctx.handleArchiveProject(projectId)
   window.__canvasRegistry = ctx.canvasRegistry
   window.__commerceKit = ctx.commerceKit
   window.__teamBoardKit = ctx.teamBoardKit
+  window.__v5Integration = ctx.v5Integration
   window.__registerCanvasPlugin = (descriptor) => ctx.canvasRegistry.registerCanvasPlugin(descriptor)
 
   window.addEventListener('hashchange', () => {
@@ -720,6 +751,7 @@ async function init() {
     renderStorefrontNavCta()
     ctx.storefront.showStorefront({ preserveScroll: true })
   }
+  ctx.v5Integration?.sync()
 }
 
 init().catch((err) => {

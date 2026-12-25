@@ -7,9 +7,9 @@
   <meta name="color-scheme" content="light" />
   <meta
     name="description"
-    content="序章 · 标书智能交付空间：最高 12 个专业 Agent 实时协同，在专属独立工作环境中为你完成投标技术方案、咨询报告与合规文书，按成果交付。"
+    content="序章 · 智能协作交付空间：最高 12 个专业 Agent 实时协同，在专属独立工作环境中为你完成投标技术方案、咨询报告与合规文书，按成果交付。"
   />
-  <title>序章 · 标书智能交付空间</title>
+  <title>序章 · 智能协作交付空间</title>
   <link
     rel="icon"
     type="image/svg+xml"
@@ -25,7 +25,7 @@
   <div id="layer-storefront" class="storefront-layer">
     <header class="sf-nav">
       <div class="sf-nav-inner">
-        <a class="sf-brand" href="#layer-storefront" aria-label="序章 · 标书智能交付空间 首页">
+        <a class="sf-brand" href="#layer-storefront" aria-label="序章 · 智能协作交付空间 首页">
           <svg class="sf-brand-mark" viewBox="0 0 28 28" aria-hidden="true">
             <rect width="28" height="28" rx="7" fill="#151320" />
             <path d="M9 7.5h7.6l3.4 3.4v9.6H9z" fill="none" stroke="#C4BCEA" stroke-width="1.3" stroke-linejoin="round" />
@@ -33,7 +33,7 @@
             <path d="M11.6 14.4h5.8M11.6 17.2h3.9" stroke="#F5F3FA" stroke-width="1.3" stroke-linecap="round" />
           </svg>
           <span class="sf-brand-name">序章</span>
-          <span class="sf-brand-wordmark">标书智能交付空间</span>
+          <span class="sf-brand-wordmark">智能协作交付空间</span>
         </a>
 
         <nav class="sf-nav-links" aria-label="主导航">
@@ -72,7 +72,7 @@
           id="hero-teamwork-stage"
           class="h3d-stage"
           role="region"
-          aria-label="序章 · 标书智能交付空间，四位专业 Agent 实时协同"
+          aria-label="序章 · 智能协作交付空间，四位专业 Agent 实时协同"
           data-beat="0"
           data-tone="indigo"
         >
@@ -135,7 +135,7 @@
               <div class="h3d-fallback-mark">序</div>
             </div>
 
-            <strong>专属标书智能交付空间</strong>
+            <strong>专属智能协作交付空间</strong>
             <p>审标拆解、合规复检、专业修订与成稿交付，协同有序。</p>
 
             <div class="h3d-fallback-agents" aria-hidden="true">
@@ -331,7 +331,7 @@
       <div class="sf-footer-inner">
         <div class="sf-footer-sign">
           <span class="sf-footer-brand">序章</span>
-          <span class="sf-footer-note">标书智能交付空间 · 专属独立工作环境 · 按成果交付</span>
+          <span class="sf-footer-note">智能协作交付空间 · 专属独立工作环境 · 按成果交付</span>
         </div>
         <button type="button" class="sf-footer-cta" data-action="start-project">发起新的项目委托 →</button>
       </div>
@@ -809,6 +809,47 @@
         ></div>
         <div id="workspace-canvas-stage" class="workspace-canvas-stage"></div>
       </aside>
+    </div>
+
+    <!-- ===================================================================
+         XuZhang V5 Modular Wave 2 Mount Hooks (hidden until activated)
+         Disjoint mount anchors for FE-1..FE-4 zero-collision UI modules:
+           - v5-shell  (FE-1: Topbar, Dual-Space Rail, IdentityDialog, Popovers)
+           - v5-canvas (FE-2: README.md, Rigid A4, Non-Word Previews, Versions)
+           - v5-swarm  (FE-3: Hybrid Magazine × Paper-CLI Swarm Board)
+           - v5-stream (FE-4: Right 40% S2-D Stream, Heartbeat/T1, Q3/R1, C3, A3-L1)
+         =================================================================== -->
+    <div id="v5-workroom-mounts" class="v5-workroom-mounts hidden" data-v5-mounts="true">
+      <!-- FE-1: v5-shell mount hooks -->
+      <div id="v5-shell-root" class="v5-mount-slot hidden" data-v5-module="v5-shell">
+        <div id="v5-shell-topbar-mount" class="v5-mount-anchor"></div>
+        <div id="v5-shell-rail-mount" class="v5-mount-anchor"></div>
+        <div id="v5-shell-identity-dialog-mount" class="v5-mount-anchor"></div>
+        <div id="v5-shell-account-popover-mount" class="v5-mount-anchor"></div>
+        <div id="v5-shell-notify-popover-mount" class="v5-mount-anchor"></div>
+        <div id="v5-shell-confirm-popover-mount" class="v5-mount-anchor"></div>
+      </div>
+
+      <!-- FE-2: v5-canvas mount hooks -->
+      <div id="v5-canvas-root" class="v5-mount-slot hidden" data-v5-module="v5-canvas">
+        <div id="v5-canvas-subbar-mount" class="v5-mount-anchor"></div>
+        <div id="v5-canvas-viewport-mount" class="v5-mount-anchor"></div>
+        <div id="v5-canvas-toast-mount" class="v5-mount-anchor"></div>
+      </div>
+
+      <!-- FE-3: v5-swarm mount hooks -->
+      <div id="v5-swarm-root" class="v5-mount-slot hidden" data-v5-module="v5-swarm">
+        <div id="v5-swarm-board-mount" class="v5-mount-anchor"></div>
+      </div>
+
+      <!-- FE-4: v5-stream mount hooks -->
+      <div id="v5-stream-root" class="v5-mount-slot hidden" data-v5-module="v5-stream">
+        <div id="v5-sse-whisper-mount" class="v5-mount-anchor"></div>
+        <div id="v5-s2d-stream-mount" class="v5-mount-anchor"></div>
+        <div id="v5-dock-layer2-mount" class="v5-mount-anchor"></div>
+        <div id="v5-c3-composer-mount" class="v5-mount-anchor"></div>
+        <div id="v5-a3-console-mount" class="v5-mount-anchor"></div>
+      </div>
     </div>
 
     <!-- Floating Recording HUD -->

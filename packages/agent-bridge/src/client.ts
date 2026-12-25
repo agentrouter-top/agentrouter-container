@@ -83,6 +83,17 @@ import {
   type UploadSandboxFileResponse,
 } from '@agentrouter-top/container-protocol'
 
+import {
+  BridgeCanvasFocusResponseSchema,
+  BridgeReportFeedbackResponseSchema,
+  CanvasFocusPayloadSchema,
+  type BridgeCanvasFocusResponse,
+  type BridgeReportFeedbackResponse,
+  type CanvasFocusPayload,
+  type ContainerCanvasFocusInput,
+  type ContainerReportFeedbackInput,
+} from './tools-canvas-feedback.ts'
+
 export class BridgeHttpError extends Error {
   readonly status: number
   readonly code: string
@@ -767,6 +778,27 @@ export class AgentBridgeClient {
     )
   }
 
+  async canvasFocus(
+    projectId: string,
+    input: Omit<ContainerCanvasFocusInput, 'projectId'> & { projectId?: string },
+  ): Promise<BridgeCanvasFocusResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/canvas-focus`,
+      BridgeCanvasFocusResponseSchema,
+      { ...input, projectId },
+    )
+  }
+
+  async reportFeedback(
+    input: ContainerReportFeedbackInput,
+  ): Promise<BridgeReportFeedbackResponse> {
+    const endpoint = input.projectId
+      ? `/api/bridge/v1/projects/${encodeURIComponent(input.projectId)}/feedback`
+      : '/api/bridge/v1/feedback'
+    return this.requestJson('POST', endpoint, BridgeReportFeedbackResponseSchema, input)
+  }
+
   /**
    * Consume real-time project events over SSE (`text/event-stream`) starting after `afterSeq`.
    * Resolves cleanly when `signal` aborts or the stream ends.
@@ -781,6 +813,7 @@ export class AgentBridgeClient {
         projectId: string
         studioStatus: StudioStatusSummary
       }) => void | Promise<void>
+      onCanvasFocus?: (focus: CanvasFocusPayload) => void | Promise<void>
     },
   ): Promise<void> {
     const afterSeq = options.afterSeq ?? 0
@@ -825,6 +858,9 @@ export class AgentBridgeClient {
             studioStatus,
           })
         }
+      } else if (currentEvent === 'canvas_focus' && options.onCanvasFocus) {
+        const parsed = CanvasFocusPayloadSchema.parse(JSON.parse(rawData))
+        await options.onCanvasFocus(parsed)
       }
     }
 

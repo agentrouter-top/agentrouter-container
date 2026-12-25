@@ -170,8 +170,8 @@ describe('HTTP ES Module JS bundler, full static gzip & immutable versioned cach
     expect(bundleRes.status).toBe(200)
     expect(bundleRes.headers['content-type']).toBe('application/javascript; charset=utf-8')
     expect(bundleRes.headers['content-encoding']).toBe('gzip')
-    // Bundled + minified + gzipped should stay compact (~340 KB gz vs 2.53 MB raw 66-file waterfall)
-    expect(bundleRes.body.byteLength).toBeLessThan(420 * 1024)
+    // Bundled + minified + gzipped should stay compact (~450 KB gz across all V5 modules vs multi-MB vendor bundles)
+    expect(bundleRes.body.byteLength).toBeLessThan(560 * 1024)
 
     const code = gunzipSync(bundleRes.body).toString('utf8')
 

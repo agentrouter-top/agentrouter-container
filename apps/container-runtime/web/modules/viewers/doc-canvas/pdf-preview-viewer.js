@@ -1,5 +1,13 @@
 // VIEWER C: Strictly Read-Only Native .pdf Preview (`pdfjs-dist`)
+// Upgraded for XuZhang V5: Rigid fixed-ratio stacked pages (794px logical plane scaled via transform),
+// 34px mono page gutter (`P.N`), sticky 36px zoom bar (`− / % / + / 适配宽度 / 100%`), and 1.5s focus pulse.
 
+import {
+  A4_MAX_SCALE,
+  A4_MIN_SCALE,
+  A4_WIDTH_PX,
+  A4_ZOOM_STEP,
+} from '../../state.js'
 import {
   DEFAULT_ANNOTATION_PRESETS,
   getFileExtension,
@@ -34,7 +42,8 @@ export function createPdfJsViewer({ loadPdfJsBundle, formatPinLabel }) {
       ])
 
       let destroyed = false
-      let zoomFactor = 1.0
+      let zoomMode = 'fit'
+      let zoomScale = 0.72
       const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) })
       const pdfDoc = await loadingTask.promise
       if (destroyed) {
@@ -44,13 +53,68 @@ export function createPdfJsViewer({ loadPdfJsBundle, formatPinLabel }) {
 
       const totalPages = pdfDoc.numPages
 
+      const shell = document.createElement('div')
+      shell.className = 'v5-viewer-shell'
+
+      // Sticky 36px V5 PDF Zoom Bar
+      const viewerBar = document.createElement('div')
+      viewerBar.className = 'v5-viewer-bar'
+
+      const vbLeft = document.createElement('div')
+      vbLeft.className = 'v5-vb-left'
+      const fileSpan = document.createElement('span')
+      fileSpan.className = 'v5-vb-file'
+      fileSpan.textContent = ctx.file.filename || 'PDF 原件'
+      const metaSpan = document.createElement('span')
+      metaSpan.className = 'v5-vb-meta'
+      metaSpan.textContent = '· PDF 固定版式'
+      vbLeft.append(fileSpan, metaSpan)
+
+      const vbRight = document.createElement('div')
+      vbRight.className = 'v5-vb-right'
+      const stickyPageInd = document.createElement('span')
+      stickyPageInd.className = 'v5-vb-ind'
+      stickyPageInd.textContent = `第 1 / ${totalPages} 页`
+
+      const v5ZoomCtrl = document.createElement('div')
+      v5ZoomCtrl.className = 'v5-zoom-ctrl'
+      const zMinus = document.createElement('button')
+      zMinus.type = 'button'
+      zMinus.className = 'v5-z-btn'
+      zMinus.title = '缩小'
+      zMinus.textContent = '−'
+      const zPct = document.createElement('span')
+      zPct.className = 'v5-z-pct'
+      zPct.textContent = '72%'
+      const zPlus = document.createElement('button')
+      zPlus.type = 'button'
+      zPlus.className = 'v5-z-btn'
+      zPlus.title = '放大'
+      zPlus.textContent = '+'
+      const zSep = document.createElement('span')
+      zSep.className = 'v5-z-sep'
+      zSep.setAttribute('aria-hidden', 'true')
+      const zFit = document.createElement('button')
+      zFit.type = 'button'
+      zFit.className = 'v5-z-btn is-active'
+      zFit.textContent = '适配宽度'
+      const z100 = document.createElement('button')
+      z100.type = 'button'
+      z100.className = 'v5-z-btn'
+      z100.textContent = '100%'
+
+      v5ZoomCtrl.append(zMinus, zPct, zPlus, zSep, zFit, z100)
+      vbRight.append(stickyPageInd, v5ZoomCtrl)
+      viewerBar.append(vbLeft, vbRight)
+
       const viewport = document.createElement('div')
-      viewport.className = 'doc-paper-viewport is-pdf-viewport'
+      viewport.className = 'doc-paper-viewport is-pdf-viewport v5-pdf-desk'
 
       const pagesWrap = document.createElement('div')
-      pagesWrap.className = 'pdf-pages-stack'
+      pagesWrap.className = 'pdf-pages-stack v5-pdf-stack'
       viewport.appendChild(pagesWrap)
-      container.replaceChildren(viewport)
+      shell.append(viewerBar, viewport)
+      container.replaceChildren(shell)
 
       const presets =
         Array.isArray(ctx.annotationPresets) && ctx.annotationPresets.length > 0
@@ -83,7 +147,7 @@ export function createPdfJsViewer({ loadPdfJsBundle, formatPinLabel }) {
       const zoomOutBtn = makeToolbarBtn({ label: '−', title: '缩小', className: 'canvas-zoom-btn' })
       const zoomLabel = document.createElement('span')
       zoomLabel.className = 'canvas-zoom-label mono'
-      zoomLabel.textContent = '100%'
+      zoomLabel.textContent = '72%'
       const zoomInBtn = makeToolbarBtn({ label: '+', title: '放大', className: 'canvas-zoom-btn' })
       zoomGroup.append(zoomOutBtn, zoomLabel, zoomInBtn)
 
@@ -98,6 +162,34 @@ export function createPdfJsViewer({ loadPdfJsBundle, formatPinLabel }) {
       })
 
       actionsEl.append(pageCounter, zoomGroup, dlPdf)
+
+      const pageEntries = []
+
+      function computePdfFitScale() {
+        const avail = Math.max(320, (viewport.clientWidth || 640) - 96)
+        const raw = Math.floor((avail / A4_WIDTH_PX) * 100) / 100
+        return Math.min(1.0, Math.max(A4_MIN_SCALE, raw))
+      }
+
+      function applyPdfScale() {
+        const sc = zoomMode === 'fit'
+          ? computePdfFitScale()
+          : Math.min(A4_MAX_SCALE, Math.max(A4_MIN_SCALE, zoomScale))
+        zoomScale = sc
+
+        for (const entry of pageEntries) {
+          entry.scaleBox.style.width = `${Math.round(entry.logicalW * sc)}px`
+          entry.scaleBox.style.height = `${Math.round(entry.logicalH * sc)}px`
+          entry.pageFrame.style.transformOrigin = 'top left'
+          entry.pageFrame.style.transform = `scale(${sc})`
+        }
+
+        const pctStr = `${Math.round(sc * 100)}%`
+        zPct.textContent = pctStr
+        zoomLabel.textContent = pctStr
+        zFit.classList.toggle('is-active', zoomMode === 'fit')
+        z100.classList.toggle('is-active', zoomMode === 'manual' && Math.abs(sc - 1.0) < 0.005)
+      }
 
       function renderPdfPageBadges() {
         pagesWrap.querySelectorAll('.readonly-marker-strip').forEach((n) => n.remove())
@@ -160,55 +252,66 @@ export function createPdfJsViewer({ loadPdfJsBundle, formatPinLabel }) {
         }
       }
 
-      let renderPass = 0
-
       async function renderAllPages() {
-        const currentPass = ++renderPass
         pagesWrap.replaceChildren()
-        zoomLabel.textContent = `${Math.round(zoomFactor * 100)}%`
-
-        const availWidth = Math.max(280, viewport.clientWidth - 48)
+        pageEntries.length = 0
         const dpr = Math.min(window.devicePixelRatio || 1, 2)
 
         for (let pageNum = 1; pageNum <= totalPages; pageNum += 1) {
-          if (destroyed || currentPass !== renderPass) return
+          if (destroyed) return
           const page = await pdfDoc.getPage(pageNum)
           const baseViewport = page.getViewport({ scale: 1 })
-          const fitScale = Math.min(1.5, availWidth / baseViewport.width)
-          const cssScale = Math.max(0.5, fitScale * zoomFactor)
-          const displayViewport = page.getViewport({ scale: cssScale })
+          const logicalScale = A4_WIDTH_PX / Math.max(1, baseViewport.width)
+          const logicalViewport = page.getViewport({ scale: logicalScale })
+          const logicalW = Math.round(logicalViewport.width)
+          const logicalH = Math.round(logicalViewport.height)
+
+          const pageWrap = document.createElement('div')
+          pageWrap.className = 'v5-pdf-page-wrap'
+          pageWrap.dataset.pdfWrap = String(pageNum)
+
+          const gutter = document.createElement('div')
+          gutter.className = `v5-pdf-pg-gutter${pageNum === 1 ? ' is-cur' : ''}`
+          gutter.textContent = `P.${pageNum}`
+
+          const scaleBox = document.createElement('div')
+          scaleBox.className = 'v5-pdf-scale-box'
 
           const pageFrame = document.createElement('div')
-          pageFrame.className = 'pdf-page-frame'
+          pageFrame.className = 'pdf-page-frame v5-pdf-page'
           pageFrame.dataset.pdfPage = String(pageNum)
-          pageFrame.style.width = `${Math.floor(displayViewport.width)}px`
-          pageFrame.style.height = `${Math.floor(displayViewport.height)}px`
-          pageFrame.style.setProperty('--scale-factor', String(cssScale))
-          pageFrame.style.setProperty('--total-scale-factor', String(cssScale))
+          pageFrame.style.width = `${logicalW}px`
+          pageFrame.style.height = `${logicalH}px`
+          pageFrame.style.setProperty('--scale-factor', String(logicalScale))
+          pageFrame.style.setProperty('--total-scale-factor', String(logicalScale))
 
           const canvas = document.createElement('canvas')
-          canvas.className = 'pdf-page-canvas'
-          canvas.width = Math.floor(displayViewport.width * dpr)
-          canvas.height = Math.floor(displayViewport.height * dpr)
-          canvas.style.width = `${Math.floor(displayViewport.width)}px`
-          canvas.style.height = `${Math.floor(displayViewport.height)}px`
+          canvas.className = 'pdf-page-canvas v5-pdf-canvas'
+          canvas.width = Math.floor(logicalW * dpr)
+          canvas.height = Math.floor(logicalH * dpr)
+          canvas.style.width = `${logicalW}px`
+          canvas.style.height = `${logicalH}px`
 
           const textLayerDiv = document.createElement('div')
           textLayerDiv.className = 'pdf-text-layer textLayer'
-          textLayerDiv.style.setProperty('--scale-factor', String(cssScale))
-          textLayerDiv.style.setProperty('--total-scale-factor', String(cssScale))
+          textLayerDiv.style.setProperty('--scale-factor', String(logicalScale))
+          textLayerDiv.style.setProperty('--total-scale-factor', String(logicalScale))
 
           pageFrame.append(canvas, textLayerDiv)
-          pagesWrap.appendChild(pageFrame)
+          scaleBox.appendChild(pageFrame)
+          pageWrap.append(gutter, scaleBox)
+          pagesWrap.appendChild(pageWrap)
+          pageEntries.push({ pageNum, logicalW, logicalH, gutter, scaleBox, pageFrame, pageWrap })
+          applyPdfScale()
 
           const renderCtx = canvas.getContext('2d')
           await page.render({
             canvasContext: renderCtx,
-            viewport: displayViewport,
+            viewport: logicalViewport,
             transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
           }).promise
 
-          if (destroyed || currentPass !== renderPass) return
+          if (destroyed) return
 
           try {
             const textContent = await page.getTextContent()
@@ -216,12 +319,12 @@ export function createPdfJsViewer({ loadPdfJsBundle, formatPinLabel }) {
               const textLayer = new pdfjsLib.TextLayer({
                 textContentSource: textContent,
                 container: textLayerDiv,
-                viewport: displayViewport,
+                viewport: logicalViewport,
               })
               await textLayer.render()
             }
           } catch {
-            // If text layer extraction fails on scanned image PDF, canvas still renders crisply
+            // Canvas still renders cleanly on scanned image PDFs
           }
         }
 
@@ -230,33 +333,58 @@ export function createPdfJsViewer({ loadPdfJsBundle, formatPinLabel }) {
 
       await renderAllPages()
 
-      zoomOutBtn.addEventListener('click', () => {
-        zoomFactor = Math.max(0.6, Math.round((zoomFactor - 0.15) * 100) / 100)
-        void renderAllPages()
+      const stepZoomOut = () => {
+        zoomMode = 'manual'
+        zoomScale = Math.max(A4_MIN_SCALE, Math.round((zoomScale - A4_ZOOM_STEP) * 100) / 100)
+        applyPdfScale()
+      }
+      const stepZoomIn = () => {
+        zoomMode = 'manual'
+        zoomScale = Math.min(A4_MAX_SCALE, Math.round((zoomScale + A4_ZOOM_STEP) * 100) / 100)
+        applyPdfScale()
+      }
+
+      zMinus.addEventListener('click', stepZoomOut)
+      zoomOutBtn.addEventListener('click', stepZoomOut)
+      zPlus.addEventListener('click', stepZoomIn)
+      zoomInBtn.addEventListener('click', stepZoomIn)
+      zFit.addEventListener('click', () => {
+        zoomMode = 'fit'
+        applyPdfScale()
+      })
+      z100.addEventListener('click', () => {
+        zoomMode = 'manual'
+        zoomScale = 1.0
+        applyPdfScale()
       })
 
-      zoomInBtn.addEventListener('click', () => {
-        zoomFactor = Math.min(2.0, Math.round((zoomFactor + 0.15) * 100) / 100)
-        void renderAllPages()
-      })
+      const ro = typeof ResizeObserver === 'function'
+        ? new ResizeObserver(() => {
+            if (zoomMode === 'fit') applyPdfScale()
+          })
+        : null
+      ro?.observe(viewport)
 
       const onScroll = () => {
         const vpTop = viewport.getBoundingClientRect().top
-        const frames = pagesWrap.querySelectorAll('.pdf-page-frame')
         let current = 1
-        for (const frame of frames) {
-          const rect = frame.getBoundingClientRect()
+        for (const entry of pageEntries) {
+          const rect = entry.pageWrap.getBoundingClientRect()
           if (rect.top - vpTop <= 140) {
-            current = Number(frame.dataset.pdfPage) || 1
+            current = entry.pageNum
           }
         }
         pageCounter.textContent = `${current} / ${totalPages} 页`
+        stickyPageInd.textContent = `第 ${current} / ${totalPages} 页`
+        for (const entry of pageEntries) {
+          entry.gutter.classList.toggle('is-cur', entry.pageNum === current)
+        }
       }
       viewport.addEventListener('scroll', onScroll, { passive: true })
 
       function getPdfPageNumber(startNode) {
-        const el = startNode.nodeType === Node.ELEMENT_NODE ? startNode : startNode.parentElement
-        const frame = el?.closest('[data-pdf-page]')
+        const elNode = startNode.nodeType === Node.ELEMENT_NODE ? startNode : startNode.parentElement
+        const frame = elNode?.closest('[data-pdf-page]')
         return frame ? Number(frame.dataset.pdfPage) || null : null
       }
 
@@ -323,7 +451,7 @@ export function createPdfJsViewer({ loadPdfJsBundle, formatPinLabel }) {
         }
         if (targetFrame) {
           targetFrame.scrollIntoView({ behavior: 'smooth', block: 'center' })
-          pulseElementFocus(targetFrame, 2000)
+          pulseElementFocus(targetFrame, 1500)
         }
       }
 
@@ -336,7 +464,7 @@ export function createPdfJsViewer({ loadPdfJsBundle, formatPinLabel }) {
         setCanvasActivity() {},
         destroy() {
           destroyed = true
-          renderPass += 1
+          ro?.disconnect()
           viewport.removeEventListener('scroll', onScroll)
           popoverCtrl.destroy()
           statusCardCtrl.destroy()

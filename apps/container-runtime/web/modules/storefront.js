@@ -13,6 +13,7 @@ import {
   deriveStageDisplayLabel,
   formatFullTime,
   isProjectClosed,
+  state,
 } from './state.js'
 import { STARTER_TEMPLATES } from './templates.js'
 
@@ -103,17 +104,17 @@ export const BID_DELIVERY_STOREFRONT_MANIFEST = {
   },
   brand: {
     name: '序章',
-    wordmark: '标书智能交付空间',
-    ariaLabel: '序章 · 标书智能交付空间 首页',
+    wordmark: '智能协作交付空间',
+    ariaLabel: '序章 · 智能协作交付空间 首页',
     navAnchorLabel: '交付案例',
     backLabel: '案例展厅',
   },
   hero: {
     eyebrow: '最高 12 个专业 Agent 实时协同 · 专属独立工作环境 · 按成果交付',
     titleLines: ['让专业的 Agent 团队，', '为你完成文书工作'],
-    stageAriaLabel: '序章 · 标书智能交付空间，四位专业 Agent 实时协同',
+    stageAriaLabel: '序章 · 智能协作交付空间，四位专业 Agent 实时协同',
     stagePill: '专属专业工作环境 · 多 Agent 实时协同',
-    fallbackTitle: '专属标书智能交付空间',
+    fallbackTitle: '专属智能协作交付空间',
     fallbackDescription: '审标拆解、合规复检、专业修订与成稿交付，协同有序。',
     enable3DStage: true,
     beatDurationMs: 4800,
@@ -206,7 +207,7 @@ export const BID_DELIVERY_STOREFRONT_MANIFEST = {
     resumeCardCta: '继续 →',
     resumeFallbackTitle: '最近项目',
     footerBrand: '序章',
-    footerNote: '标书智能交付空间 · 专属独立工作环境 · 按成果交付',
+    footerNote: '智能协作交付空间 · 专属独立工作环境 · 按成果交付',
     footerLegal: '© 2026 序章 · 所有案例均已脱敏处理，仅用于展示交付标准',
     footerCta: '发起新的项目委托 →',
   },
@@ -250,7 +251,54 @@ export function createStorefrontController({
   onEnterWorkroom,
   onResumeProject,
   onUseCaseTemplate,
+  onOpenIdentityDialog,
 } = {}) {
+  function openLandingIdentityDialog(mode = 'login') {
+    if (typeof onOpenIdentityDialog === 'function') {
+      onOpenIdentityDialog(mode)
+      return true
+    }
+    const v5Shell = typeof window !== 'undefined' ? window.__v5Shell : null
+    if (v5Shell && typeof v5Shell.openIdentityDialog === 'function') {
+      v5Shell.openIdentityDialog(mode)
+      return true
+    }
+    return false
+  }
+
+  function ensureLandingLoginButton(me = state.me) {
+    if (typeof document === 'undefined') return null
+    const navLinks = document.querySelector('#layer-storefront .sf-nav-links')
+    const workroomBtn = document.getElementById('btn-nav-workroom')
+    if (!navLinks || !workroomBtn) return null
+
+    let loginBtn = document.getElementById('btn-landing-login')
+    if (!loginBtn) {
+      loginBtn = document.createElement('button')
+      loginBtn.id = 'btn-landing-login'
+      loginBtn.type = 'button'
+      loginBtn.className = 'sf-nav-login-btn'
+      loginBtn.textContent = '登录'
+      loginBtn.addEventListener('click', () => {
+        if (!openLandingIdentityDialog('login')) {
+          onEnterWorkroom?.()
+        }
+      })
+      navLinks.insertBefore(loginBtn, workroomBtn)
+    }
+
+    const isSignedInAccount = Boolean(me?.authenticated && !me?.isGuest)
+    loginBtn.classList.toggle('hidden', isSignedInAccount)
+    return loginBtn
+  }
+
+  function handleEnterWorkroomWithAuth() {
+    if (!state.me?.authenticated && openLandingIdentityDialog('login')) {
+      return
+    }
+    onEnterWorkroom?.()
+  }
+
   const engine = createStorefrontEngine({
     manifest: BID_DELIVERY_STOREFRONT_MANIFEST,
     heroStageFactory: (stageEl, opts) =>
@@ -266,18 +314,27 @@ export function createStorefrontController({
     },
     callbacks: {
       onStartProject,
-      onEnterWorkroom,
+      onEnterWorkroom: handleEnterWorkroomWithAuth,
       onResumeProject,
       onUseCaseTemplate,
     },
   })
 
+  ensureLandingLoginButton(state.me)
+
   return {
-    showStorefront: engine.showStorefront,
+    showStorefront: (showOpts) => {
+      ensureLandingLoginButton(state.me)
+      return engine.showStorefront(showOpts)
+    },
     showWorkroom: engine.showWorkroom,
     openCaseModal: engine.openCaseModal,
     closeCaseModal: engine.closeCaseModal,
-    updateReturningUserView: engine.updateReturningUserView,
+    updateReturningUserView: (viewArgs = {}) => {
+      ensureLandingLoginButton(viewArgs?.me || state.me)
+      return engine.updateReturningUserView(viewArgs)
+    },
+    openIdentityDialog: openLandingIdentityDialog,
     renderWelcomeView: engine.renderWelcomeView,
     getViewModel: engine.getViewModel,
     applyDefinition: engine.applyDefinition,

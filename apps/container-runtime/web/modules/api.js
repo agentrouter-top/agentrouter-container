@@ -7,6 +7,7 @@ import {
   DEFAULT_MAX_FILE_BYTES,
   DEFAULT_UPLOAD_BATCH_SIZE,
   DEFAULT_UPLOAD_CONCURRENCY,
+  isRetryableUploadError,
   resolveProjectUploadMeta,
   uploadFilesInBatches,
 } from './resumable-uploader.js'
@@ -103,6 +104,83 @@ export async function apiFetch(url, options = {}) {
     throw buildApiError(res.status, isJson, data)
   }
   return data
+}
+
+const V5_RETRYABLE_STATUSES = new Set([408, 429, 502, 503, 504])
+const DEFAULT_V5_RETRY_DELAYS_MS = [400, 1200]
+
+function isAbortError(err) {
+  return Boolean(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'))
+}
+
+function createAbortError() {
+  if (typeof DOMException === 'function') {
+    return new DOMException('The operation was aborted.', 'AbortError')
+  }
+  const err = new Error('The operation was aborted.')
+  err.name = 'AbortError'
+  return err
+}
+
+function waitAbortable(ms, signal, sleepFn) {
+  if (signal?.aborted) return Promise.reject(createAbortError())
+  if (typeof sleepFn === 'function') {
+    return Promise.resolve(sleepFn(ms)).then(() => {
+      if (signal?.aborted) throw createAbortError()
+    })
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(createAbortError())
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
+
+export function isRetryableApiError(err) {
+  if (!err || isAbortError(err)) return false
+  const status = Number(err.status)
+  if (Number.isFinite(status) && status > 0) {
+    return V5_RETRYABLE_STATUSES.has(status)
+  }
+  return true
+}
+
+export async function apiFetchWithRetry(url, options = {}) {
+  const {
+    retries = 0,
+    retryDelaysMs = DEFAULT_V5_RETRY_DELAYS_MS,
+    sleepFn = null,
+    signal,
+    ...fetchOptions
+  } = options || {}
+  const maxRetries = Math.max(0, Math.min(Number(retries) || 0, 5))
+  const delays =
+    Array.isArray(retryDelaysMs) && retryDelaysMs.length > 0
+      ? retryDelaysMs
+      : DEFAULT_V5_RETRY_DELAYS_MS
+
+  let attempt = 0
+  while (true) {
+    if (signal?.aborted) {
+      throw createAbortError()
+    }
+    try {
+      return await apiFetch(url, signal ? { ...fetchOptions, signal } : fetchOptions)
+    } catch (err) {
+      if (attempt >= maxRetries || !isRetryableApiError(err)) {
+        throw err
+      }
+      const delayMs = Number(delays[Math.min(attempt, delays.length - 1)]) || 400
+      attempt += 1
+      await waitAbortable(delayMs, signal, sleepFn)
+    }
+  }
 }
 
 export async function getDefinition() {
@@ -975,6 +1053,7 @@ export function connectProjectSse(
     onStudioStatus,
     onUsageStatus,
     onAnnotationEvent,
+    onCanvasFocus,
     onStatusChange,
     onError,
     EventSourceImpl,
@@ -984,6 +1063,7 @@ export function connectProjectSse(
   const ES = EventSourceImpl || globalThis.EventSource
   let currentCursor = Math.max(0, Number(afterSeq) || 0)
   let reconnectAttempt = 0
+  let hadDisconnect = false
   let reconnectTimer = null
   let closed = false
   let es = null
@@ -1016,8 +1096,10 @@ export function connectProjectSse(
 
     instance.onopen = () => {
       if (closed || es !== instance) return
+      const recovered = hadDisconnect
+      hadDisconnect = false
       reconnectAttempt = 0
-      setStatus('connected', { attempt: 0 })
+      setStatus('connected', { attempt: 0, recovered })
     }
 
     instance.addEventListener('project_event', (msg) => {
@@ -1029,7 +1111,9 @@ export function connectProjectSse(
         }
         reconnectAttempt = 0
         if (status !== 'connected') {
-          setStatus('connected', { attempt: 0 })
+          const recovered = hadDisconnect
+          hadDisconnect = false
+          setStatus('connected', { attempt: 0, recovered })
         }
         onEvent?.(evt)
       } catch {
@@ -1067,6 +1151,16 @@ export function connectProjectSse(
       }
     })
 
+    instance.addEventListener('canvas_focus', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        const data = JSON.parse(msg.data)
+        onCanvasFocus?.(data)
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
     instance.onerror = (err) => {
       if (closed || es !== instance) return
       try {
@@ -1077,10 +1171,12 @@ export function connectProjectSse(
       if (es === instance) {
         es = null
       }
+      hadDisconnect = true
       const delayMs = computeReconnectDelayMs(reconnectAttempt, randomFn)
+      const nextRetryAt = Date.now() + delayMs
       reconnectAttempt += 1
-      setStatus('reconnecting', { attempt: reconnectAttempt, delayMs })
-      onError?.(err, { attempt: reconnectAttempt, delayMs, cursor: currentCursor })
+      setStatus('reconnecting', { attempt: reconnectAttempt, delayMs, nextRetryAt })
+      onError?.(err, { attempt: reconnectAttempt, delayMs, nextRetryAt, cursor: currentCursor })
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null
         if (!closed) {
@@ -1127,4 +1223,419 @@ export function connectProjectSse(
     openStream()
   }
   return close
+}
+
+// ============================================================================
+// XuZhang V5 Shared Client API Surface (V5_MODULE_CONTRACTS.md §7)
+// Clean error handling + AbortSignal + opt-in transient retry support.
+// ============================================================================
+
+function pickRetryOpts(opts = {}) {
+  if (!opts || typeof opts !== 'object') return {}
+  return {
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.retries !== undefined ? { retries: opts.retries } : {}),
+    ...(opts.retryDelaysMs ? { retryDelaysMs: opts.retryDelaysMs } : {}),
+    ...(opts.sleepFn ? { sleepFn: opts.sleepFn } : {}),
+  }
+}
+
+function resolvePersonalSpaceUploadMeta(file, opts = {}) {
+  const safeName = sanitizePathSegment(
+    opts.filename || file?.uploadName || file?.name || 'upload.bin',
+    'upload.bin',
+  )
+  const safePrefix = opts.prefix
+    ? String(opts.prefix).replace(/^[/\\]+|[/\\]+$/g, '').replace(/\.\.+/g, '_')
+    : ''
+  const rawRelPath =
+    opts.path ||
+    opts.relativePath ||
+    file?.uploadRelativePath ||
+    file?.relativePath ||
+    file?.webkitRelativePath ||
+    (safePrefix ? `${safePrefix}/${safeName}` : safeName)
+  const relativePath = normalizeRelativePath(
+    safePrefix && !rawRelPath.startsWith(`${safePrefix}/`) && !opts.path && !opts.relativePath
+      ? `${safePrefix}/${rawRelPath}`
+      : rawRelPath,
+    safeName,
+  )
+  return {
+    filename: safeName,
+    relativePath,
+    bytes: Math.max(0, Number(file?.size) || 0),
+    mimeType: file?.type || 'application/octet-stream',
+  }
+}
+
+// ---- Personal Material Space (个人资料空间) ----
+
+export async function listPersonalSpaceFiles(opts = {}) {
+  return apiFetchWithRetry('/api/personal-space/files', pickRetryOpts(opts))
+}
+
+export async function uploadPersonalSpaceFile(file, opts = {}) {
+  const meta = resolvePersonalSpaceUploadMeta(file, opts)
+  const headers = {
+    'Content-Type': 'application/octet-stream',
+    'X-Space-Path': encodeURIComponent(meta.relativePath),
+    'X-Space-Filename': encodeURIComponent(meta.filename),
+    'X-Space-Mime-Type': meta.mimeType,
+  }
+  if (opts.description) {
+    headers['X-Space-Description'] = encodeURIComponent(String(opts.description))
+  }
+  if (Array.isArray(opts.tags) && opts.tags.length > 0) {
+    headers['X-Space-Tags'] = encodeURIComponent(opts.tags.join(','))
+  }
+  return apiFetchWithRetry('/api/personal-space/upload', {
+    method: 'POST',
+    headers,
+    body: file,
+    ...pickRetryOpts(opts),
+  })
+}
+
+export async function uploadPersonalSpaceFiles(
+  files,
+  {
+    prefix = null,
+    description = undefined,
+    tags = undefined,
+    multipart = false,
+    batchSize = DEFAULT_UPLOAD_BATCH_SIZE,
+    concurrency = DEFAULT_UPLOAD_CONCURRENCY,
+    maxBatchBytes = DEFAULT_MAX_BATCH_BYTES,
+    maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+    maxRetries = 2,
+    retryDelaysMs = undefined,
+    sleepFn = undefined,
+    signal = undefined,
+    onFileStatus,
+    onProgress,
+  } = {},
+) {
+  const list = Array.from(files || []).filter(Boolean)
+  if (signal?.aborted) {
+    throw createAbortError()
+  }
+
+  if (multipart && typeof FormData === 'function') {
+    const formData = new FormData()
+    for (const file of list) {
+      const meta = resolvePersonalSpaceUploadMeta(file, { prefix })
+      formData.append('files', file, meta.filename)
+      formData.append('relativePaths', meta.relativePath)
+    }
+    if (description) formData.append('description', String(description))
+    if (Array.isArray(tags) && tags.length > 0) formData.append('tags', tags.join(','))
+    const res = await apiFetchWithRetry('/api/personal-space/upload', {
+      method: 'POST',
+      body: formData,
+      signal,
+      retries: maxRetries,
+      retryDelaysMs,
+      sleepFn,
+    })
+    const uploaded = Array.isArray(res?.uploaded) ? res.uploaded : res?.file ? [res.file] : []
+    const errors = (Array.isArray(res?.errors) ? res.errors : []).map((errItem, idx) => ({
+      id: generateIdempotencyKey('ps_err'),
+      index: idx,
+      path: String(errItem?.path || ''),
+      filename: String(errItem?.path || '').split('/').pop() || '未知文件',
+      bytes: Number(errItem?.bytes || 0),
+      code: String(errItem?.code || 'upload_failed'),
+      message: String(errItem?.message || '上传失败'),
+      retryable: errItem?.code !== 'file_too_large' && errItem?.code !== 'payload_too_large',
+    }))
+    return {
+      file: uploaded[0] || null,
+      uploaded,
+      errors,
+      total: list.length,
+      totalFiles: Number(res?.totalFiles ?? uploaded.length),
+      batches: 1,
+    }
+  }
+
+  const result = await uploadFilesInBatches(
+    list,
+    (file) => {
+      if (signal?.aborted) {
+        return Promise.reject(createAbortError())
+      }
+      return uploadPersonalSpaceFile(file, {
+        prefix,
+        description,
+        tags,
+        signal,
+      })
+    },
+    {
+      batchSize,
+      concurrency,
+      maxBatchBytes,
+      maxFileBytes,
+      maxRetries,
+      retryDelaysMs,
+      ...(sleepFn ? { sleepFn } : {}),
+      generateLocalId: () => generateIdempotencyKey('psup'),
+      resolveFileMetaFn: (file) => resolvePersonalSpaceUploadMeta(file, { prefix }),
+      onFileStatus,
+      onProgress,
+    },
+  )
+
+  const normalizedErrors = (Array.isArray(result.errors) ? result.errors : []).map((item) => {
+    const meta = resolvePersonalSpaceUploadMeta(item.file, { prefix })
+    return {
+      ...item,
+      id: generateIdempotencyKey('ps_err'),
+      filename: meta.filename,
+      path: meta.relativePath,
+      bytes: meta.bytes,
+      code: String(item?.error?.code || (item?.error?.status === 413 ? 'file_too_large' : 'upload_failed')),
+      retryable: isRetryableUploadError(item?.error),
+    }
+  })
+
+  return {
+    ...result,
+    file: result.uploaded[0] || null,
+    errors: normalizedErrors,
+  }
+}
+
+export async function deletePersonalSpaceFile(fileId, opts = {}) {
+  return apiFetchWithRetry(`/api/personal-space/files/${encodeURIComponent(fileId)}`, {
+    method: 'DELETE',
+    ...pickRetryOpts(opts),
+  })
+}
+
+export function buildPersonalSpaceContentUrl(fileId, { download = false } = {}) {
+  const base = `/api/personal-space/files/${encodeURIComponent(fileId)}/content`
+  return download ? `${base}?download=1` : base
+}
+
+export async function fetchPersonalSpaceFileArrayBuffer(fileId, opts = {}) {
+  const res = await fetch(buildPersonalSpaceContentUrl(fileId), {
+    credentials: 'same-origin',
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  })
+  if (!res.ok) {
+    throw buildApiError(res.status, false, `加载个人空间文件失败 (${res.status})`)
+  }
+  return res.arrayBuffer()
+}
+
+export async function fetchPersonalSpaceFileText(fileId, opts = {}) {
+  const buf = await fetchPersonalSpaceFileArrayBuffer(fileId, opts)
+  return new TextDecoder('utf-8').decode(buf)
+}
+
+export async function linkPersonalSpaceFileToProject(projectId, spaceFileId, opts = {}) {
+  return apiFetchWithRetry(`/api/projects/${encodeURIComponent(projectId)}/files/import-shared`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spaceFileId }),
+    ...pickRetryOpts(opts),
+  })
+}
+
+// ---- Engineering Repo README, Versions & Zero-File Creation ----
+
+export async function listEngineeringRepos(opts = {}) {
+  const res = await apiFetchWithRetry('/api/projects', pickRetryOpts(opts))
+  const rawList = Array.isArray(res?.projects) ? res.projects : []
+  const projects = rawList.map((proj) => ({
+    ...proj,
+    fileCount: Number.isFinite(Number(proj?.fileCount)) ? Math.max(0, Number(proj.fileCount)) : 0,
+    hasReadme: Boolean(proj?.hasReadme),
+    latestVersion: typeof proj?.latestVersion === 'string' && proj.latestVersion ? proj.latestVersion : 'v0.1',
+    primaryDocFileId: proj?.primaryDocFileId || null,
+    primaryDocFilename: proj?.primaryDocFilename || null,
+  }))
+  return {
+    ...res,
+    projects,
+  }
+}
+
+export async function createZeroFileProject(
+  {
+    title,
+    description,
+    initialPrompt,
+    workflowMode = 'direct',
+    intakeData = {},
+    mountedVaultProfileId,
+  } = {},
+  opts = {},
+) {
+  const cleanTitle = String(title || '').trim() || '未命名项目'
+  return apiFetchWithRetry('/api/projects', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: cleanTitle,
+      ...(description && String(description).trim()
+        ? { description: String(description).trim() }
+        : {}),
+      ...(initialPrompt && String(initialPrompt).trim()
+        ? { initialPrompt: String(initialPrompt).trim() }
+        : {}),
+      zeroFile: true,
+      workflowMode,
+      intakeData: {
+        entry: 'zero_file',
+        ...(intakeData && typeof intakeData === 'object' ? intakeData : {}),
+      },
+      ...(mountedVaultProfileId ? { mountedVaultProfileId } : {}),
+    }),
+    ...pickRetryOpts(opts),
+  })
+}
+
+export async function getProjectReadme(projectId, opts = {}) {
+  return apiFetchWithRetry(
+    `/api/projects/${encodeURIComponent(projectId)}/readme`,
+    pickRetryOpts(opts),
+  )
+}
+
+export async function updateProjectReadme(projectId, body = {}, opts = {}) {
+  const payload = {
+    markdown: String(body?.markdown ?? ''),
+    ...(body?.version ? { version: String(body.version) } : {}),
+    ...(body?.summary ? { summary: String(body.summary) } : {}),
+    ...(body?.createSnapshot !== undefined
+      ? { createSnapshot: Boolean(body.createSnapshot) }
+      : {}),
+  }
+  return apiFetchWithRetry(`/api/projects/${encodeURIComponent(projectId)}/readme`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    ...pickRetryOpts(opts),
+  })
+}
+
+export async function getProjectVersions(projectId, opts = {}) {
+  return apiFetchWithRetry(
+    `/api/projects/${encodeURIComponent(projectId)}/versions`,
+    pickRetryOpts(opts),
+  )
+}
+
+export async function getProjectVersionDiff(
+  projectId,
+  versionId,
+  compareToOrOpts = undefined,
+  maybeOpts = {},
+) {
+  const isOptsObj = Boolean(compareToOrOpts && typeof compareToOrOpts === 'object')
+  const compareTo = isOptsObj ? compareToOrOpts.compareTo : compareToOrOpts
+  const opts = isOptsObj ? compareToOrOpts : maybeOpts
+  const qs = compareTo ? `?compareTo=${encodeURIComponent(String(compareTo))}` : ''
+  return apiFetchWithRetry(
+    `/api/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/diff${qs}`,
+    pickRetryOpts(opts),
+  )
+}
+
+export async function restoreProjectVersion(projectId, versionId, opts = {}) {
+  return apiFetchWithRetry(
+    `/api/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/restore`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      ...pickRetryOpts(opts),
+    },
+  )
+}
+
+// ---- Feedback & Inline 1-5 Experience Rating ----
+
+export async function submitExperienceRating(
+  { projectId, rating, comment, trigger = 'milestone_idle', idempotencyKey } = {},
+  opts = {},
+) {
+  const numericRating = Number(rating)
+  if (!Number.isInteger(numericRating) || numericRating < 1 || numericRating > 5) {
+    const err = new Error('评分必须为 1 到 5 的整数')
+    err.status = 400
+    err.code = 'invalid_rating'
+    err.error = 'invalid_rating'
+    throw err
+  }
+  const cleanComment = typeof comment === 'string' ? comment.trim() : ''
+  return apiFetchWithRetry('/api/feedback/rating', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...(projectId ? { projectId } : {}),
+      rating: numericRating,
+      ...(cleanComment ? { comment: cleanComment } : {}),
+      ...(trigger ? { trigger } : {}),
+      idempotencyKey: idempotencyKey || generateIdempotencyKey('rate'),
+    }),
+    ...pickRetryOpts(opts),
+  })
+}
+
+export async function submitUserFeedback(
+  {
+    projectId,
+    category = 'ux_friction',
+    severity = 'medium',
+    summary,
+    suggestedFix,
+    context,
+    rating,
+    idempotencyKey,
+  } = {},
+  opts = {},
+) {
+  const cleanSummary = String(summary || '').trim()
+  if (!cleanSummary) {
+    const err = new Error('请填写反馈摘要')
+    err.status = 400
+    err.code = 'invalid_feedback_summary'
+    err.error = 'invalid_feedback_summary'
+    throw err
+  }
+  const body = {
+    ...(projectId ? { projectId } : {}),
+    category,
+    severity,
+    summary: cleanSummary,
+    ...(suggestedFix && String(suggestedFix).trim()
+      ? { suggestedFix: String(suggestedFix).trim() }
+      : {}),
+    ...(context !== undefined ? { context } : {}),
+    ...(rating !== undefined && rating !== null ? { rating: Number(rating) } : {}),
+    idempotencyKey: idempotencyKey || generateIdempotencyKey('fbk'),
+  }
+  return apiFetchWithRetry('/api/feedback', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    ...pickRetryOpts(opts),
+  })
+}
+
+export async function listFeedbackInbox(query = {}, opts = {}) {
+  const qs = new URLSearchParams()
+  const fields = ['limit', 'offset', 'category', 'source', 'severity', 'projectId', 'minRating', 'maxRating']
+  for (const key of fields) {
+    const val = query?.[key]
+    if (val !== undefined && val !== null && val !== '') {
+      qs.set(key, String(val))
+    }
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return apiFetchWithRetry(`/api/feedback${suffix}`, pickRetryOpts(opts))
 }

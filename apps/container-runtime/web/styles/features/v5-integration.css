@@ -1,0 +1,233 @@
+/* ==========================================================================
+   XuZhang (序章) V5 — Unified 60% / 40% Workroom Layout & Slot Composition
+   Connects FE-1 (v5-shell), FE-2 (v5-canvas), FE-3 (v5-swarm), FE-4 (v5-stream),
+   and FE-5 (v5-extras) into one locked full-viewport light porcelain shell.
+   ========================================================================== */
+
+#app.v5-shell-active {
+  height: 100vh;
+  max-height: 100vh;
+  overflow: hidden;
+  background: var(--v5-desk, #F6F5F9);
+}
+
+/* Hide legacy workroom chrome cleanly while V5 shell owns the viewport */
+#app.v5-shell-active > .studio-header,
+#app.v5-shell-active > .studio-topbar,
+#app.v5-shell-active > .studio-banner,
+#app.v5-shell-active > #operator-control-bar,
+#app.v5-shell-active > #concierge-manual-banner,
+#app.v5-shell-active > #studio-status-strip,
+#app.v5-shell-active > #live-team-bar,
+#app.v5-shell-active > #quota-banner,
+#app.v5-shell-active > #workroom-banner,
+#app.v5-shell-active > #workspace-split {
+  display: none !important;
+}
+
+/* Full-Viewport 50px Topbar + Locked 60% Left Canvas / 40% Right Pure-White Stream */
+#v5-workroom-mounts:not(.hidden) {
+  display: grid;
+  grid-template-columns: minmax(0, 60%) minmax(0, 40%);
+  grid-template-rows: auto minmax(0, 1fr);
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--v5-desk, #F6F5F9);
+}
+
+#v5-shell-topbar-mount {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  min-width: 0;
+}
+
+#v5-shell-rail-mount {
+  grid-column: 1;
+  grid-row: 2;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#v5-stream-root:not(.hidden) {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  border-left: 1px solid var(--v5-line-soft, rgba(43, 37, 66, 0.09));
+  background: var(--v5-paper, #FFFFFF);
+}
+
+/* Fixed-position portal hosts reparented onto document.body (IdentityDialog + Popovers) */
+.v5-portal-mount {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  overflow: visible;
+  z-index: 1120;
+}
+
+/* Center Left Viewport Panes (FE-1 Shell / FE-2 Canvas / FE-3 Hybrid Swarm / FE-5 Extras) */
+.v5-shell-viewport-host.is-personal-file-overlay,
+.v5-shell-viewport-host.is-extras-overlay {
+  display: none !important;
+}
+
+#v5-canvas-root.v5-integrated-viewport-pane:not(.hidden),
+#v5-swarm-root.v5-integrated-viewport-pane:not(.hidden),
+#v5-extras-viewport-mount.v5-integrated-viewport-pane:not(.hidden) {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+#v5-canvas-root.v5-integrated-viewport-pane > #v5-canvas-subbar-mount,
+#v5-canvas-root.v5-integrated-viewport-pane .v5-a4-zoom-bar .v5-a4-zb-ver-btn {
+  display: none;
+}
+
+#v5-canvas-root.v5-integrated-viewport-pane > #v5-canvas-viewport-mount,
+#v5-swarm-root.v5-integrated-viewport-pane > #v5-swarm-board-mount {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#v5-canvas-root.v5-integrated-viewport-pane > #v5-canvas-toast-mount {
+  position: absolute;
+  right: 18px;
+  bottom: 18px;
+  z-index: 70;
+  pointer-events: none;
+}
+
+/* Override legacy upload-fields.css global input[type]/textarea specificity on all V5 controls */
+#v5-workroom-mounts input[type="text"].v5-rail-search-input {
+  min-height: 0;
+  height: 27px;
+  padding: 0 24px 0 25px;
+  border: 1px solid var(--v5-line-soft, rgba(43, 37, 66, 0.09));
+  border-radius: 7px;
+  background: var(--v5-paper, #FFFFFF);
+  font-size: 11.4px;
+  line-height: 1.3;
+}
+
+#v5-workroom-mounts textarea.v5-c3-input,
+#v5-workroom-mounts textarea.v5-c3-input:hover,
+#v5-workroom-mounts textarea.v5-c3-input:focus {
+  min-height: 0;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 13px;
+  line-height: 1.46;
+  resize: none;
+  box-shadow: none;
+}
+
+#v5-workroom-mounts textarea.v5x-md-editor-area,
+#v5-workroom-mounts textarea.v5x-md-editor-area:hover,
+#v5-workroom-mounts textarea.v5x-md-editor-area:focus {
+  min-height: 410px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 13.2px;
+  line-height: 1.82;
+  resize: none;
+  box-shadow: none;
+}
+
+#v5-workroom-mounts input[type="text"].v5x-sp-pass-input,
+#v5x-share-popover input[type="text"].v5x-sp-pass-input {
+  min-height: 0;
+  height: 31px;
+  padding: 0 10px;
+  border: 1px solid var(--v5-line-mid, rgba(43, 37, 66, 0.14));
+  border-radius: 7px;
+  background: var(--v5-paper, #FFFFFF);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+#v5-shell-identity-dialog-mount input[type="text"].v5-ar-input,
+#v5-shell-identity-dialog-mount input[type="password"].v5-ar-input {
+  min-height: 0;
+  height: 38px;
+  padding: 0 11px;
+  border: 1px solid var(--v5-line-mid, rgba(43, 37, 66, 0.14));
+  border-radius: 7px;
+  background: var(--v5-paper, #FFFFFF);
+  font-size: 13.4px;
+  line-height: 1.4;
+}
+
+#v5-shell-identity-dialog-mount input[type="text"].v5-ar-input.has-eye,
+#v5-shell-identity-dialog-mount input[type="password"].v5-ar-input.has-eye {
+  padding-right: 38px;
+}
+
+.v5x-share-guest-root input[type="text"].v5x-pc-input,
+.v5x-share-guest-root input[type="password"].v5x-pc-input {
+  min-height: 0;
+  height: 40px;
+  padding: 0 38px 0 13px;
+  border: 1px solid var(--v5-line-mid, rgba(43, 37, 66, 0.14));
+  border-radius: 8px;
+  background: var(--v5-paper, #FFFFFF);
+  font-size: 15px;
+  line-height: 1.4;
+}
+
+@media (max-width: 1340px) {
+  .v5-a4-desk {
+    padding: 14px 12px 36px;
+  }
+  .v5-a4-zoom-bar .v5-a4-zb-tag {
+    display: none;
+  }
+}
+
+.v5-a4-desk::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.v5-a4-desk::-webkit-scrollbar-thumb {
+  background: rgba(43, 37, 66, 0.16);
+  border-radius: 6px;
+}
+
+@media (max-width: 1023px) {
+  #v5-workroom-mounts:not(.hidden) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  #v5-shell-rail-mount {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  #v5-stream-root:not(.hidden) {
+    grid-column: 1;
+    grid-row: 2;
+    border-left: 0;
+  }
+}

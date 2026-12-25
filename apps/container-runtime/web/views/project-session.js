@@ -13,12 +13,19 @@ import {
   deriveStageDisplayLabel,
   getChatProjectId,
   getPreviewProjectId,
+  hydrateStudioSpecialistsIntoV5State,
+  hydrateV5EventIntoState,
+  hydrateV5EventsBatch,
   isNonChatEventKind,
   isPreviewDetachedFromChat,
   isProjectClosed,
   isProjectQuotaBlocked,
   isSubstantiveAgentReply,
   isUploadLocked,
+  markPreviewProjectUpdated,
+  pushCrossProjectNotification,
+  setActiveLeftTab,
+  setActiveSpace,
   state,
   syncChatAndPreviewProject,
 } from '../modules/state.js'
@@ -32,6 +39,34 @@ export function createProjectSession(ctx) {
   let fallbackPollTimer = null
   let fallbackPollInFlight = false
   let previewSwitchSeq = 0
+  let personalSpaceSwitchSeq = 0
+  let sseCountdownTimer = null
+  let sseWasDisconnected = false
+  const lastKnownProjectSnapshots = new Map()
+
+  function dispatchXuZhangEvent(eventName, detail) {
+    if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return false
+    try {
+      const evt =
+        typeof CustomEvent === 'function'
+          ? new CustomEvent(eventName, { detail })
+          : { type: eventName, detail }
+      return window.dispatchEvent(evt)
+    } catch {
+      return false
+    }
+  }
+
+  function clearSseCountdownTimer() {
+    if (sseCountdownTimer) {
+      clearInterval(sseCountdownTimer)
+      sseCountdownTimer = null
+    }
+  }
+
+  function isBrowserOffline() {
+    return typeof navigator !== 'undefined' && navigator.onLine === false
+  }
 
   async function safeFetchMasterDoc(projectId) {
     if (!projectId) return { available: false }
@@ -40,6 +75,166 @@ export function createProjectSession(ctx) {
       return doc && doc.available === true ? doc : { available: false }
     } catch {
       return { available: false }
+    }
+  }
+
+  async function safeFetchProjectReadme(projectId) {
+    if (!projectId) return null
+    try {
+      const readme = await api.getProjectReadme(projectId)
+      return readme && typeof readme.markdown === 'string' ? readme : null
+    } catch {
+      return null
+    }
+  }
+
+  async function refreshPersonalSpaceFiles(opts = {}) {
+    try {
+      const res = await api.listPersonalSpaceFiles(opts)
+      const files = Array.isArray(res?.files) ? res.files : []
+      const groups = Array.isArray(res?.groups) ? res.groups : []
+      const looseFiles = Array.isArray(res?.looseFiles) ? res.looseFiles : []
+      state.personalSpaceFiles = files
+      state.personalSpaceGroups = groups
+      state.personalSpaceLooseFiles = looseFiles
+      state.personalSpaceTotalBytes = Math.max(0, Number(res?.totalBytes || 0) || 0)
+      return res
+    } catch {
+      return null
+    }
+  }
+
+  function emitCrossProjectNotification(notif = {}) {
+    if (!notif?.projectId) return null
+    markPreviewProjectUpdated(notif.projectId)
+    const record = pushCrossProjectNotification(notif)
+    if (!record) return null
+    dispatchXuZhangEvent('xuzhang:cross-project-notify', record)
+    return record
+  }
+
+  function reconcileCrossProjectCompletions(projectsList = state.projects) {
+    const list = Array.isArray(projectsList) ? projectsList : []
+    const visiblePreviewId = state.activeSpace === 'repo' ? getPreviewProjectId() : null
+    for (const proj of list) {
+      if (!proj?.id) continue
+      const prev = lastKnownProjectSnapshots.get(proj.id)
+      const currStudioState = String(proj.studioStatus?.state || 'idle')
+      const currStatus = String(proj.status || 'open')
+      const currUpdatedAt = String(proj.updatedAt || '')
+      const currSeq = Number(proj.lastEventSeq || 0) || 0
+
+      if (prev && proj.id !== visiblePreviewId) {
+        const wasWorking =
+          prev.studioState === 'running' ||
+          prev.status === 'in_progress' ||
+          prev.status === 'claimed'
+        const becameDelivered =
+          (currStatus === 'delivered' || currStatus === 'completed') &&
+          prev.status !== currStatus
+        const finishedRunning = prev.studioState === 'running' && currStudioState === 'idle'
+
+        if (becameDelivered || (wasWorking && finishedRunning)) {
+          const summary =
+            currStatus === 'delivered'
+              ? `《${proj.title || '工程'}》成稿已生成`
+              : currStatus === 'completed'
+                ? `《${proj.title || '工程'}》已完成交付`
+                : `《${proj.title || '工程'}》后台任务已完成`
+          emitCrossProjectNotification({
+            id: `cpn_${proj.id}_${currStatus}_${currSeq || currUpdatedAt || Date.now()}`,
+            projectId: proj.id,
+            projectTitle: proj.title || '后台工程',
+            summary,
+            targetView: proj.primaryDocFileId ? 'doc' : 'brief',
+            targetFileId: proj.primaryDocFileId || null,
+            kind: becameDelivered ? 'delivered' : 'completed',
+          })
+        }
+      }
+
+      lastKnownProjectSnapshots.set(proj.id, {
+        status: currStatus,
+        studioState: currStudioState,
+        updatedAt: currUpdatedAt,
+        lastEventSeq: currSeq,
+      })
+    }
+  }
+
+  function handleCanvasFocusEvent(rawFocus) {
+    if (!rawFocus || typeof rawFocus !== 'object') return null
+    const view = ['brief', 'doc', 'swarm', 'personal'].includes(String(rawFocus.view || ''))
+      ? String(rawFocus.view)
+      : rawFocus.fileId || rawFocus.path
+        ? 'doc'
+        : 'brief'
+    const normalized = {
+      focusId: String(rawFocus.focusId || `foc_${Date.now()}`),
+      projectId: rawFocus.projectId ? String(rawFocus.projectId) : getChatProjectId(),
+      view,
+      fileId: rawFocus.fileId ? String(rawFocus.fileId) : null,
+      area: rawFocus.area ? String(rawFocus.area) : null,
+      path: rawFocus.path ? String(rawFocus.path) : null,
+      basename: rawFocus.basename ? String(rawFocus.basename) : null,
+      section: rawFocus.section ? String(rawFocus.section) : null,
+      page: Number.isFinite(Number(rawFocus.page)) ? Number(rawFocus.page) : null,
+      highlight: rawFocus.highlight ? String(rawFocus.highlight) : null,
+      issuedAt:
+        typeof rawFocus.issuedAt === 'string' && rawFocus.issuedAt
+          ? rawFocus.issuedAt
+          : new Date().toISOString(),
+    }
+
+    // Update ONLY Left Preview Canvas state — NEVER touch right conversation SSE, queue, or draft!
+    state.lastCanvasFocus = normalized
+    if (normalized.view === 'personal') {
+      setActiveSpace('personal')
+    } else {
+      setActiveSpace('repo')
+      setActiveLeftTab(normalized.view)
+    }
+    if (normalized.fileId || normalized.path || normalized.basename) {
+      state.activePreviewFile = {
+        ...(state.activePreviewFile || {}),
+        id: normalized.fileId,
+        path: normalized.path,
+        filename: normalized.basename || (normalized.path ? normalized.path.split('/').pop() : null),
+        area: normalized.area,
+        section: normalized.section,
+        page: normalized.page,
+        highlight: normalized.highlight,
+        space: normalized.view === 'personal' ? 'personal' : 'repo',
+      }
+    }
+
+    dispatchXuZhangEvent('xuzhang:canvas-focus', normalized)
+    return normalized
+  }
+
+  function handleNetworkStatusChange(isOnline) {
+    if (!state.activeProjectId || state.viewMode !== 'workroom') return
+    if (!isOnline) {
+      clearSseCountdownTimer()
+      sseWasDisconnected = true
+      state.sseConnectionState = 'offline'
+      dispatchXuZhangEvent('xuzhang:sse-status', {
+        state: 'offline',
+        status: 'offline',
+        recovered: false,
+        attempt: state.sseReconnectAttempt,
+        delayMs: null,
+        remainingSeconds: null,
+        nextRetryAt: null,
+        projectId: state.activeProjectId,
+        reconnectNow: () => state.closeSse?.reconnectNow?.(),
+      })
+      return
+    }
+    if (state.closeSse?.isClosed?.()) {
+      connectWorkroomSse(state.activeProjectId)
+    } else {
+      state.closeSse?.reconnectNow?.()
     }
   }
 
@@ -73,16 +268,17 @@ export function createProjectSession(ctx) {
     return true
   }
 
-  async function switchPreviewProject(projectId) {
+  async function switchPreviewProject(projectId, opts = {}) {
     if (!projectId) return false
     const seq = ++previewSwitchSeq
     if (ctx.workspaceCanvas?.hasUnsavedChanges?.()) {
       await ctx.workspaceCanvas.flushUnsavedDraft()
     }
 
-    const [detail, masterDoc] = await Promise.all([
+    const [detail, masterDoc, readme] = await Promise.all([
       api.getProjectDetail(projectId),
       safeFetchMasterDoc(projectId),
+      opts.loadReadme === false ? Promise.resolve(null) : safeFetchProjectReadme(projectId),
     ])
     if (seq !== previewSwitchSeq) return false
 
@@ -90,12 +286,19 @@ export function createProjectSession(ctx) {
     const nextFiles = Array.isArray(detail.files) ? detail.files : []
     const nextAnns = Array.isArray(detail.annotations) ? detail.annotations : []
 
-    // Update ONLY preview state — NEVER touch chatProjectId, chatProject, events, lastSeq, SSE, or composer draft!
+    // CRITICAL DECOUPLING INVARIANT:
+    // Update ONLY Left Preview Space/Repo state — NEVER touch chatProjectId, chatProject,
+    // events, lastSeq, SSE stream, queuedMessages, s2dProcessRowsById, or composer draft!
+    setActiveSpace('repo')
     state.previewProjectId = nextProj.id
     state.previewProject = nextProj
     state.previewFiles = nextFiles
     state.previewAnnotations = nextAnns
     state.previewMasterDoc = masterDoc?.available ? masterDoc : null
+    state.activeReadme = readme
+    if (opts.tab) {
+      setActiveLeftTab(opts.tab)
+    }
     clearPreviewProjectUpdated(nextProj.id)
 
     // Keep activeFiles / annotations synced ONLY when preview matches the chat project
@@ -116,6 +319,57 @@ export function createProjectSession(ctx) {
     ctx.updateOpenCanvasButton()
     ctx.updateSpaceTriggerBadges()
     ctx.renderCurrentStudioDrawer()
+    dispatchXuZhangEvent('xuzhang:preview-space-change', {
+      space: 'repo',
+      projectId: nextProj.id,
+      project: nextProj,
+      files: nextFiles,
+      readme: state.activeReadme,
+    })
+    return true
+  }
+
+  async function switchPreviewSpace(space, opts = {}) {
+    if (space !== 'repo' && space !== 'personal') return false
+    if (space === 'personal') {
+      const seq = ++personalSpaceSwitchSeq
+      if (ctx.workspaceCanvas?.hasUnsavedChanges?.()) {
+        await ctx.workspaceCanvas.flushUnsavedDraft()
+      }
+      // CRITICAL DECOUPLING INVARIANT:
+      // Switching Left Preview to Personal Space NEVER drops/resets Right 40% SSE,
+      // chatProjectId, events, queuedMessages, or composer draft!
+      setActiveSpace('personal')
+      if (opts.skipFetch !== true) {
+        await refreshPersonalSpaceFiles({ signal: opts.signal })
+        if (seq !== personalSpaceSwitchSeq) return false
+      }
+      dispatchXuZhangEvent('xuzhang:preview-space-change', {
+        space: 'personal',
+        projectId: getPreviewProjectId(),
+        files: state.personalSpaceFiles,
+        groups: state.personalSpaceGroups,
+        looseFiles: state.personalSpaceLooseFiles,
+      })
+      return true
+    }
+
+    // Switching back to Engineering Repo space
+    const targetProjectId = opts.projectId || getPreviewProjectId() || getChatProjectId()
+    if (targetProjectId && (opts.projectId && opts.projectId !== getPreviewProjectId() || opts.forceReload)) {
+      return switchPreviewProject(targetProjectId, opts)
+    }
+    setActiveSpace('repo')
+    if (opts.tab) {
+      setActiveLeftTab(opts.tab)
+    }
+    dispatchXuZhangEvent('xuzhang:preview-space-change', {
+      space: 'repo',
+      projectId: targetProjectId,
+      project: state.previewProject || state.activeProject,
+      files: state.previewFiles,
+      readme: state.activeReadme,
+    })
     return true
   }
 
@@ -216,6 +470,7 @@ export function createProjectSession(ctx) {
       clearInterval(fallbackPollTimer)
       fallbackPollTimer = null
     }
+    clearSseCountdownTimer()
     fallbackPollInFlight = false
   }
 
@@ -308,12 +563,31 @@ export function createProjectSession(ctx) {
     state.closeSse?.updateCursor?.(state.lastSeq)
 
     const kind = evt.payload?.kind
+    const hydrated = hydrateV5EventIntoState(evt)
+    if (hydrated.changed) {
+      dispatchXuZhangEvent('xuzhang:v5-state-sync', {
+        kind: hydrated.kind,
+        eventId: hydrated.eventId || null,
+        projectId: state.activeProjectId,
+      })
+    }
+
     if (
       isSubstantiveAgentReply(evt) ||
       (evt.actor?.role === 'system' && evt.payload?.meta?.callbackStatus === 'sent')
     ) {
       state.awaitingFrontdesk = false
       state.coordinatorReceiptState = null
+      if (state.activeSpace === 'personal' || isPreviewDetachedFromChat()) {
+        emitCrossProjectNotification({
+          id: `cpn_reply_${state.activeProjectId}_${evt.seq}`,
+          projectId: state.activeProjectId,
+          projectTitle: state.activeProject?.title || '主对话工程',
+          summary: `《${state.activeProject?.title || '主对话工程'}》收到新回复`,
+          targetView: 'brief',
+          kind: 'reply',
+        })
+      }
     } else if (kind === 'coordinator_receipt') {
       state.coordinatorReceiptState = {
         ...evt.payload,
@@ -325,6 +599,17 @@ export function createProjectSession(ctx) {
       void refreshActiveProjectMeta({ syncEvents: true }).then(() => {
         ctx.workspaceCanvas?.notifyFileUpdated?.(evt.payload)
       })
+      if (state.activeSpace === 'personal' || isPreviewDetachedFromChat()) {
+        emitCrossProjectNotification({
+          id: `cpn_file_${state.activeProjectId}_${evt.seq}`,
+          projectId: state.activeProjectId,
+          projectTitle: state.activeProject?.title || '主对话工程',
+          summary: `《${evt.payload.filename || state.activeProject?.title || '文档'}》已更新`,
+          targetView: 'doc',
+          targetFileId: evt.payload.fileId,
+          kind: 'file_updated',
+        })
+      }
     }
 
     return {
@@ -335,21 +620,94 @@ export function createProjectSession(ctx) {
   }
 
   function connectWorkroomSse(projectId) {
+    clearSseCountdownTimer()
+    sseWasDisconnected = false
     state.closeSse?.()
     state.sseStatus = 'connecting'
+    state.sseConnectionState = isBrowserOffline() ? 'offline' : 'connected'
+    state.sseReconnectAttempt = 0
+    state.sseReconnectNextRetryAt = null
     state.closeSse = api.connectProjectSse(projectId, state.lastSeq, {
-      onStatusChange: (nextStatus) => {
+      onStatusChange: (nextStatus, meta = {}) => {
         state.sseStatus = nextStatus
-        ctx.renderTeamOpsSurfaces()
+        if (nextStatus === 'reconnecting') {
+          clearSseCountdownTimer()
+          sseWasDisconnected = true
+          const nextConnState = isBrowserOffline() ? 'offline' : 'reconnecting'
+          state.sseConnectionState = nextConnState
+          state.sseReconnectAttempt = Number(meta.attempt || state.sseReconnectAttempt || 1)
+          const delayMs = Number.isFinite(Number(meta.delayMs)) ? Number(meta.delayMs) : null
+          const nextRetryAt =
+            Number.isFinite(Number(meta.nextRetryAt))
+              ? Number(meta.nextRetryAt)
+              : delayMs !== null
+                ? Date.now() + delayMs
+                : state.sseReconnectNextRetryAt
+          state.sseReconnectNextRetryAt = nextRetryAt
+
+          const computeRemaining = () =>
+            nextRetryAt ? Math.max(0, Math.ceil((nextRetryAt - Date.now()) / 1000)) : null
+
+          const emitReconnecting = () => {
+            dispatchXuZhangEvent('xuzhang:sse-status', {
+              state: state.sseConnectionState,
+              status: nextConnState,
+              recovered: false,
+              attempt: state.sseReconnectAttempt,
+              delayMs,
+              remainingSeconds: computeRemaining(),
+              nextRetryAt,
+              projectId,
+              reconnectNow: () => state.closeSse?.reconnectNow?.(),
+            })
+          }
+          emitReconnecting()
+          if (nextRetryAt && delayMs && delayMs >= 1000) {
+            sseCountdownTimer = setInterval(() => {
+              if (state.sseStatus !== 'reconnecting') {
+                clearSseCountdownTimer()
+                return
+              }
+              emitReconnecting()
+            }, 1000)
+          }
+        } else if (nextStatus === 'connected') {
+          clearSseCountdownTimer()
+          const recovered = Boolean(meta.recovered || sseWasDisconnected)
+          sseWasDisconnected = false
+          state.sseConnectionState = 'connected'
+          state.sseReconnectAttempt = 0
+          state.sseReconnectNextRetryAt = null
+          if (recovered) {
+            state.sseRecoveredAt = Date.now()
+            void runFallbackEventsPoll()
+          }
+          dispatchXuZhangEvent('xuzhang:sse-status', {
+            state: 'connected',
+            status: recovered ? 'recovered' : 'connected',
+            recovered,
+            attempt: 0,
+            delayMs: null,
+            remainingSeconds: 0,
+            nextRetryAt: null,
+            projectId,
+          })
+        } else if (nextStatus === 'closed') {
+          clearSseCountdownTimer()
+        }
+        ctx.renderTeamOpsSurfaces?.()
         ensureFallbackPolling()
       },
       onError: () => {
         ensureFallbackPolling()
       },
+      onCanvasFocus: (focusPayload) => {
+        handleCanvasFocusEvent(focusPayload)
+      },
       onEvent: (evt) => {
         const applied = applyIncomingProjectEvent(evt)
         if (!applied.added) return
-        ctx.renderTeamOpsSurfaces()
+        ctx.renderTeamOpsSurfaces?.()
         ctx.renderTimeline()
         ctx.refreshFrontdeskIndicator()
         ensureFallbackPolling()
@@ -367,9 +725,30 @@ export function createProjectSession(ctx) {
       },
       onStudioStatus: (data) => {
         if (data && data.projectId === state.activeProjectId) {
+          const prevStudioState = state.studioStatus?.state
           state.studioStatus = data.studioStatus || null
           if (state.activeProject) {
             state.activeProject.studioStatus = state.studioStatus
+          }
+          if (hydrateStudioSpecialistsIntoV5State(state.studioStatus)) {
+            dispatchXuZhangEvent('xuzhang:v5-state-sync', {
+              kind: 'studio_status',
+              projectId: data.projectId,
+            })
+          }
+          if (
+            prevStudioState === 'running' &&
+            state.studioStatus?.state === 'idle' &&
+            (state.activeSpace === 'personal' || isPreviewDetachedFromChat())
+          ) {
+            emitCrossProjectNotification({
+              id: `cpn_done_${data.projectId}_${Date.now()}`,
+              projectId: data.projectId,
+              projectTitle: state.activeProject?.title || '主对话工程',
+              summary: `《${state.activeProject?.title || '主对话工程'}》后台生成已完成`,
+              targetView: 'doc',
+              kind: 'completed',
+            })
           }
           if (data.studioStatus?.coordinatorStage && state.awaitingFrontdesk) {
             state.coordinatorReceiptState = {
@@ -397,7 +776,7 @@ export function createProjectSession(ctx) {
             project: state.activeProject,
             studioStatus: state.studioStatus,
           })
-          const teamState = ctx.renderTeamOpsSurfaces()
+          const teamState = ctx.renderTeamOpsSurfaces?.()
           syncL1InlineStatusInPlace(teamState)
           ctx.renderCurrentStudioDrawer()
           ensureFallbackPolling()
@@ -442,9 +821,10 @@ export function createProjectSession(ctx) {
     ctx.renderComposerAttachments()
     ctx.showBanner('')
 
-    const [detail, masterDoc] = await Promise.all([
+    const [detail, masterDoc, readme] = await Promise.all([
       api.getProjectDetail(projectId),
       safeFetchMasterDoc(projectId),
+      safeFetchProjectReadme(projectId),
     ])
     syncChatAndPreviewProject({
       project: detail.project,
@@ -452,10 +832,13 @@ export function createProjectSession(ctx) {
       annotations: Array.isArray(detail.annotations) ? detail.annotations : [],
       masterDoc: masterDoc?.available ? masterDoc : null,
     })
+    setActiveSpace('repo')
+    state.activeReadme = readme
     state.events = detail.events || []
     state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), 0)
     state.studioStatus = detail.project?.studioStatus || null
     state.usageSummary = detail.project?.usageSummary || null
+    hydrateV5EventsBatch(state.events, state.studioStatus)
     state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false, state.activeProject)
     state.coordinatorReceiptState = null
     state.liveOpsExpanded = false
@@ -535,6 +918,7 @@ export function createProjectSession(ctx) {
     }
     if (detail.project?.studioStatus) {
       state.studioStatus = detail.project.studioStatus
+      hydrateStudioSpecialistsIntoV5State(state.studioStatus)
     }
     state.usageSummary = detail.project?.usageSummary || null
     const nowBlocked = isProjectQuotaBlocked(state.activeProject)
@@ -545,6 +929,7 @@ export function createProjectSession(ctx) {
       for (const evt of detail.events) {
         if (!state.events.some((existing) => existing.seq === evt.seq)) {
           state.events.push(evt)
+          hydrateV5EventIntoState(evt)
           added = true
           if (evt.payload?.kind === 'coordinator_receipt') {
             state.coordinatorReceiptState = {
@@ -592,6 +977,7 @@ export function createProjectSession(ctx) {
       ctx.renderTimeline()
     }
     await Promise.all([ctx.refreshCreditsAndSync(), ctx.refreshProjectsOnly()])
+    reconcileCrossProjectCompletions(state.projects)
   }
 
   async function handleRespondCard(cardId, payload) {
@@ -665,6 +1051,12 @@ export function createProjectSession(ctx) {
     createOrGetConsultProject,
     handleActiveProjectLimitError,
     switchPreviewProject,
+    switchPreviewSpace,
+    refreshPersonalSpaceFiles,
+    handleCanvasFocusEvent,
+    handleNetworkStatusChange,
+    emitCrossProjectNotification,
+    reconcileCrossProjectCompletions,
     handleArchiveProject,
     handleUnarchiveProject,
     startNewPreviewProjectFromStrip,

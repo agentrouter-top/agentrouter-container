@@ -8,15 +8,18 @@ import {
 } from '../kit/preview-switcher-kit.js'
 import {
   computeFrontdeskWaiting,
+  enqueueQueuedMessage,
   getActiveStagedAnnotations,
   getActiveStagedFiles,
   getChatProjectId,
   getPreviewProject,
   getPreviewProjectId,
+  getQueuedMessagesForProject,
   isManualReleaseProject,
   isPreviewDetachedFromChat,
   isProjectClosed,
   isProjectQuotaBlocked,
+  removeQueuedMessage,
   state,
 } from '../modules/state.js'
 import { deriveTeamState } from '../modules/team-ops.js'
@@ -39,6 +42,102 @@ function resolveDirectUploadMode() {
 }
 
 export function createComposerController(ctx) {
+  let activeSendAbortController = null
+
+  function isEngineRunningForQueue() {
+    if (ctx.sendingMessage || state.awaitingFrontdesk || state.studioStatus?.state === 'running') {
+      return true
+    }
+    const rows = state.s2dProcessRowsById
+    if (rows && typeof rows === 'object') {
+      for (const row of Object.values(rows)) {
+        if (row && row.status === 'running') return true
+      }
+    }
+    return false
+  }
+
+  function stopCurrentGeneration() {
+    if (activeSendAbortController) {
+      try {
+        activeSendAbortController.abort()
+      } catch {
+        // ignore abort errors
+      }
+      activeSendAbortController = null
+    }
+    ctx.sendingMessage = false
+    state.awaitingFrontdesk = false
+    state.coordinatorReceiptState = null
+    if (state.studioStatus?.state === 'running') {
+      state.studioStatus = {
+        ...state.studioStatus,
+        state: 'idle',
+        updatedAt: new Date().toISOString(),
+      }
+    }
+    if (state.s2dProcessRowsById && typeof state.s2dProcessRowsById === 'object') {
+      const nowIso = new Date().toISOString()
+      for (const row of Object.values(state.s2dProcessRowsById)) {
+        if (row && row.status === 'running') {
+          row.status = 'failed'
+          row.verb = '本轮生成已停止'
+          row.summary = '已由用户中断，可点击重试继续'
+          row.resumable = true
+          row.updatedAt = nowIso
+        }
+      }
+    }
+    ctx.v5Stream?.markStoppedLatch?.()
+    ctx.updateComposerLockAndDisabled?.()
+    ctx.refreshFrontdeskIndicator?.()
+    ctx.v5Stream?.syncFromState?.()
+  }
+
+  async function steerQueuedMessage(itemOrId) {
+    const item =
+      typeof itemOrId === 'string'
+        ? getQueuedMessagesForProject(getChatProjectId(), state.queuedMessages).find(
+            (q) => q.id === itemOrId,
+          )
+        : itemOrId
+    if (!item || !item.body) return null
+    removeQueuedMessage(item.id, undefined, state)
+    ctx.v5Stream?.clearStoppedLatch?.()
+    ctx.v5Stream?.syncFromState?.()
+    return handleSendTextMessage(item.body, {
+      prioritySteer: true,
+      quoteOverride: item.quote || null,
+    })
+  }
+
+  async function drainNextQueuedMessage() {
+    if (isEngineRunningForQueue()) return false
+    const pid = getChatProjectId()
+    const items = getQueuedMessagesForProject(pid, state.queuedMessages)
+    if (items.length === 0) return false
+    const next = items[0]
+    removeQueuedMessage(next.id, undefined, state)
+    ctx.v5Stream?.syncFromState?.()
+    await handleSendTextMessage(next.body, {
+      fromQueue: true,
+      quoteOverride: next.quote || null,
+    })
+    return true
+  }
+
+  async function retryLastInterruptedTurn() {
+    const events = Array.isArray(state.events) ? state.events : []
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const evt = events[i]
+      if (evt?.actor?.role === 'customer' && evt?.payload?.kind === 'text' && evt.payload.body) {
+        ctx.v5Stream?.clearStoppedLatch?.()
+        return handleSendTextMessage(evt.payload.body, { prioritySteer: true })
+      }
+    }
+    return null
+  }
+
   const attachmentUploadController = createDropUploadController({
     uploadFile: (projectId, file, prefix, opts) => api.uploadProjectFile(projectId, file, prefix, opts),
     instantCheck: (projectId, items) => api.instantCheckProjectFiles(projectId, items),
@@ -174,15 +273,28 @@ export function createComposerController(ctx) {
         ctx.showToast('消息已送达，正在同步最新状态…')
       }
     } finally {
+      activeSendAbortController = null
       ctx.sendingMessage = false
       ctx.renderComposerStagedBar()
       ctx.updateComposerLockAndDisabled()
       ctx.refreshFrontdeskIndicator()
       ctx.ensureFallbackPolling()
+      ctx.v5Stream?.syncFromState?.()
     }
   }
 
-  async function handleSendTextMessage(rawText, { forceStagedDispatch = false } = {}) {
+  async function handleSendTextMessage(
+    rawText,
+    { forceStagedDispatch = false, prioritySteer = false, fromQueue = false, quoteOverride = null } = {},
+  ) {
+    // 1. R1 inline 1-5 rating intercept (1-5 enters Step 2 without S2-D pollution; other text vanishes R1 & sends!)
+    if (!fromQueue && !prioritySteer && !forceStagedDispatch && ctx.v5Stream?.interceptComposerSubmit) {
+      const r1 = await ctx.v5Stream.interceptComposerSubmit(rawText)
+      if (r1?.handled) {
+        return r1
+      }
+    }
+
     const body = String(rawText || '').trim()
     const activeStagedAnns = state.activeProjectId
       ? getActiveStagedAnnotations(state.activeProjectId)
@@ -194,21 +306,61 @@ export function createComposerController(ctx) {
     if (!body && state.composerPendingFiles.length === 0 && !(forceStagedDispatch && hasStaged)) {
       return
     }
-    if (ctx.sendingMessage) return
+
+    const activeQuote = quoteOverride
+      ? { ...quoteOverride }
+      : state.activeQuote
+        ? { ...state.activeQuote }
+        : null
+
+    // 2. Real Q3 persistent enqueue when engine is actively running (persisted in localStorage via state.js!)
+    if (
+      !prioritySteer &&
+      !fromQueue &&
+      !forceStagedDispatch &&
+      body &&
+      state.composerPendingFiles.length === 0 &&
+      state.activeProjectId &&
+      isEngineRunningForQueue()
+    ) {
+      const queuedBody = activeQuote ? buildQuotedMessageBody(body, activeQuote) : body
+      const entry = enqueueQueuedMessage(
+        {
+          projectId: getChatProjectId(),
+          body: queuedBody,
+          quote: activeQuote,
+        },
+        undefined,
+        state,
+      )
+      if (el('chat-input')) {
+        el('chat-input').value = ''
+        el('chat-input').style.height = 'auto'
+      }
+      ctx.v5Stream?.c3Composer?.setValue('')
+      ctx.clearComposerQuote?.()
+      ctx.v5Stream?.syncFromState?.()
+      return { queued: true, entry }
+    }
+
+    if (ctx.sendingMessage && !prioritySteer) return
+
+    ctx.v5Stream?.clearStoppedLatch?.()
 
     // Pre-check AI access gate BEFORE creating any project or uploading files (prevents orphan seq:0 zombies)
     const accessOk = await ctx.ensureAiAccessBeforeAction()
     if (!accessOk) return
 
+    activeSendAbortController = typeof AbortController === 'function' ? new AbortController() : null
     ctx.sendingMessage = true
     const sendBtn = el('btn-chat-send')
     if (sendBtn) sendBtn.disabled = true
     ctx.renderComposerStagedBar()
     ctx.refreshFrontdeskIndicator()
+    ctx.v5Stream?.syncFromState?.()
 
     const idempotencyKey = api.generateIdempotencyKey('msg')
     const localId = idempotencyKey
-    const activeQuote = state.activeQuote ? { ...state.activeQuote } : null
     const pending = [...state.composerPendingFiles]
     const stagedAnnotationIds = activeStagedAnns.map((a) => a.id)
     const stagedFileIds = activeStagedFiles.map((f) => f.id)
@@ -481,11 +633,13 @@ export function createComposerController(ctx) {
         ctx.showToast('消息已送达，正在同步最新状态…')
       }
     } finally {
+      activeSendAbortController = null
       ctx.sendingMessage = false
       ctx.renderComposerStagedBar()
       ctx.updateComposerLockAndDisabled()
       ctx.refreshFrontdeskIndicator()
       ctx.ensureFallbackPolling()
+      ctx.v5Stream?.syncFromState?.()
     }
   }
 
@@ -631,11 +785,13 @@ export function createComposerController(ctx) {
         ctx.showToast('语音已送达，正在同步最新状态…')
       }
     } finally {
+      activeSendAbortController = null
       ctx.sendingMessage = false
       ctx.renderComposerStagedBar()
       ctx.updateComposerLockAndDisabled()
       ctx.refreshFrontdeskIndicator()
       ctx.ensureFallbackPolling()
+      ctx.v5Stream?.syncFromState?.()
     }
   }
 
@@ -666,5 +822,9 @@ export function createComposerController(ctx) {
     handleSendTextMessage,
     handleSendVoice,
     initVoiceRecorder,
+    stopCurrentGeneration,
+    steerQueuedMessage,
+    drainNextQueuedMessage,
+    retryLastInterruptedTurn,
   }
 }
