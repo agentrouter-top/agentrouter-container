@@ -3,49 +3,20 @@
 // plus Enterprise Organization per-member cap isolation (`blocked_member_limit`).
 // Keeps deliverable downloads, Canvas preview, DOCX export, Shared Space & acceptance open at all times.
 
-import { formatCompactTokens, formatYuan, formatYuanShort, isProjectClosed, isZeroCostContainer } from './state.js'
+import { formatCompactTokens, formatYuan, isProjectClosed, isZeroCostContainer } from './state.js'
+import {
+  getMonthlyPassRemainingPercent,
+  normalizeQuotaKind,
+  registerCommerceAdapters,
+  resolveUsagePercent,
+  selectQuotaSurfaceState,
+} from '../kit/commerce-kit.js'
 
 function makeEl(tag, className, text) {
   const el = document.createElement(tag)
   if (className) el.className = className
   if (text !== undefined) el.textContent = String(text)
   return el
-}
-
-function normalizeQuotaKind(usage) {
-  if (!usage) return 'none'
-  const raw = String(usage.quotaStatus ?? usage.state ?? usage.status ?? 'normal').toLowerCase()
-  if (
-    usage.blocked === true ||
-    raw === 'blocked_insufficient_credits' ||
-    raw === 'blocked_member_limit' ||
-    raw === 'blocked_hard_cap' ||
-    raw === 'blocked' ||
-    raw === 'exhausted'
-  ) {
-    return 'blocked'
-  }
-  if (raw === 'metered_overage' || raw === 'metered' || raw === 'overage') {
-    return 'metered'
-  }
-  if (raw === 'warning') {
-    return 'warning'
-  }
-  return 'normal'
-}
-
-function resolveUsagePercent(usage) {
-  const candidate = Number(usage?.usagePercent ?? usage?.percentUsed ?? usage?.usedPercent)
-  if (!Number.isFinite(candidate)) return 0
-  return Math.max(0, Math.min(100, Math.round(candidate)))
-}
-
-function getMonthlyPassRemainingPercent(usage) {
-  const total = Number(usage?.monthlyPassTokensTotal || 0)
-  const used = Number(usage?.monthlyPassTokensUsed || 0)
-  if (total <= 0) return 0
-  const rem = Math.max(0, total - used)
-  return Math.max(0, Math.min(100, Math.round((rem / total) * 100)))
 }
 
 export function renderQuotaBanner(
@@ -65,20 +36,17 @@ export function renderQuotaBanner(
   )
   delete bannerEl.dataset.tone
 
-  if (!project || isProjectClosed(project) || !usageSummary) {
-    bannerEl.classList.add('hidden')
-    bannerEl.dataset.state = 'normal'
-    bannerEl.setAttribute('aria-hidden', 'true')
-    bannerEl.replaceChildren()
-    return
-  }
+  const surface = selectQuotaSurfaceState({
+    project: project && !isProjectClosed(project) ? project : null,
+    usageSummary,
+    definition,
+    billing,
+  })
 
-  const kind = normalizeQuotaKind(usageSummary)
-  const cpy = definition?.pricingPolicy?.creditsPerYuan || 100
-
-  // Hide #quota-banner completely during healthy normal / PAYG / Monthly Pass / metered states;
+  // Hide #quota-banner completely when billing is disabled, project is closed/manual_release,
+  // or during healthy normal / PAYG / Monthly Pass / metered states;
   // surface ONLY when quotaStatus is 'warning' (>= 80%) or 'blocked_*'.
-  if (kind !== 'warning' && kind !== 'blocked') {
+  if (!surface.banner.visible) {
     bannerEl.classList.add('hidden')
     bannerEl.dataset.state = 'normal'
     bannerEl.setAttribute('aria-hidden', 'true')
@@ -86,88 +54,47 @@ export function renderQuotaBanner(
     return
   }
 
-  const pct = resolveUsagePercent(usageSummary)
+  const { kind, title: bannerTitle, message: bannerMessage, ctaLabel, ctaAction, ctaTab } = surface.banner
   const inner = makeEl('div', 'quota-banner-inner')
   const text = makeEl('p', 'quota-banner-text')
-  const action = makeEl('button', 'quota-banner-action')
+  const action = makeEl('button', 'quota-banner-action', ctaLabel || '查看用量明细')
   action.type = 'button'
-
-  const payerPrefix =
-    usageSummary.payerType === 'organization' && usageSummary.payerName
-      ? `企业统一账户 · ${usageSummary.payerName} · `
-      : ''
 
   bannerEl.classList.remove('hidden')
   bannerEl.classList.add(`is-${kind}`)
   bannerEl.dataset.state = kind
   bannerEl.setAttribute('aria-hidden', 'false')
 
-  if (kind === 'warning') {
-    const title = makeEl('span', 'quota-banner-title', `项目包含算力已用 ${pct}%`)
-    const modeHint =
-      usageSummary.overageMode === 'metered_overage'
-        ? `${payerPrefix}超出后将自动切换按量计费（每 ${formatCompactTokens(usageSummary.overageUnitTokens)} 算力 ${formatYuan(usageSummary.overageCreditsPerUnit, cpy)}）；成稿下载与验收始终畅通。`
-        : '用完后将暂停自动处理，已生成成稿下载与验收始终畅通。'
-    text.append(title, document.createTextNode(modeHint))
-    action.textContent = '查看用量明细'
-    action.addEventListener('click', () => onOpenUsageDetails?.())
-    inner.append(text, action)
-  } else if (usageSummary.quotaStatus === 'blocked_member_limit') {
-    const title = makeEl('span', 'quota-banner-title', '个人月限额已达上限')
-    const detail =
-      usageSummary.blockReason ||
-      '您本月的个人可用算力已达企业管理员设置的上限，已暂停自动处理（不影响团队其他成员）。成稿下载、预览与导出始终畅通。'
-    text.append(title, document.createTextNode(detail))
-    action.textContent = '查看团队限额'
-    action.addEventListener('click', () => onOpenCredits?.('team'))
-    inner.append(text, action)
-  } else if (usageSummary.quotaStatus === 'blocked_insufficient_credits') {
-    const title = makeEl('span', 'quota-banner-title', '余额不足请充值')
-    const detail =
-      usageSummary.blockReason ||
-      '当前账户余额不足已暂停自动处理，充值或开通月卡后立即自动恢复；成稿下载、预览与验收不受影响。'
-    text.append(title, document.createTextNode(detail))
-    action.textContent = '前往充值 / 开月卡'
-    action.addEventListener('click', () => onOpenCredits?.('wallet'))
-    inner.append(text, action)
-  } else {
-    const title = makeEl('span', 'quota-banner-title', '本项目算力额度已用完')
-    const detail =
-      usageSummary.blockReason ||
-      '已暂停自动处理，您仍可随时查看历史记录并下载已生成的成果文件。'
-    text.append(title, document.createTextNode(detail))
-    action.textContent = '查看用量明细'
-    action.addEventListener('click', () => onOpenUsageDetails?.())
-    inner.append(text, action)
-  }
+  const title = makeEl('span', 'quota-banner-title', bannerTitle)
+  text.append(title, document.createTextNode(bannerMessage))
+  action.addEventListener('click', () => {
+    if (ctaAction === 'open_billing_team' || ctaAction === 'open_billing_wallet') {
+      onOpenCredits?.(ctaTab || 'wallet')
+    } else {
+      onOpenUsageDetails?.()
+    }
+  })
+  inner.append(text, action)
 
   bannerEl.replaceChildren(inner)
 }
 
 export function renderQuotaDrawerSection(
   containerEl,
-  { project, usageSummary, definition, onOpenCredits } = {},
+  { project, usageSummary, definition, billing, onOpenCredits } = {},
 ) {
   if (!containerEl) return
 
   containerEl.classList.remove('is-normal', 'is-warning', 'is-metered', 'is-blocked', 'is-payg')
 
-  const hasPass = Number(usageSummary?.monthlyPassTokensTotal || 0) > 0
-  const hasMetrics =
-    usageSummary &&
-    (Number(usageSummary.effectiveIncludedTokens || 0) > 0 ||
-      Number(usageSummary.billableTokens || 0) > 0 ||
-      hasPass ||
-      usageSummary.billingMode === 'payg' ||
-      usageSummary.quotaStatus !== 'normal')
-
-  if (!project || !hasMetrics) {
+  const surface = selectQuotaSurfaceState({ project, usageSummary, definition, billing })
+  if (!surface.capabilities.billingEnabled || !project || !surface.meter.visible) {
     containerEl.replaceChildren()
     return
   }
 
   const kind = normalizeQuotaKind(usageSummary)
-  const cpy = definition?.pricingPolicy?.creditsPerYuan || 100
+  const cpy = surface.meter.creditsPerYuan
   const zeroCost = isZeroCostContainer(definition)
   const pct = resolveUsagePercent(usageSummary)
   const usedNum = Number(usageSummary.billableTokens || 0)
@@ -309,3 +236,8 @@ export function renderQuotaDrawerSection(
 
   containerEl.replaceChildren(meter)
 }
+
+registerCommerceAdapters({
+  renderQuotaBanner,
+  renderQuotaDrawerSection,
+})

@@ -20,11 +20,9 @@ import {
   attachGlobalSpaceDropController,
   createWorkspaceCanvasController,
   getFileExtension,
-  registerCanvasViewer,
 } from './modules/workspace-canvas.js'
-import { registerDocumentViewers } from './modules/viewers/doc-canvas-viewer.js'
-import { registerOpsViewers } from './modules/viewers/ops-canvas-viewer.js'
-import { registerSheetViewers } from './sheet-canvas-viewer.js'
+import { createCanvasRegistry, mountDefaultCanvasPlugins } from './kit/canvas-registry.js'
+import { createCommerceKit } from './kit/commerce-kit.js'
 
 import { createAccountBillingView } from './views/account-billing-view.js'
 import { createComposerController } from './views/composer-controller.js'
@@ -52,6 +50,8 @@ const ctx = {
   voiceRecorder: null,
   storefront: null,
   financeStorefront: null,
+  canvasRegistry: null,
+  commerceKit: null,
   workspaceCanvas: null,
   globalDropController: null,
   sendingMessage: false,
@@ -379,14 +379,27 @@ function bindListeners() {
 
 async function init() {
   hydrateStagedFilesFromSession()
-  registerDocumentViewers(registerCanvasViewer)
-  registerOpsViewers(registerCanvasViewer)
-  registerSheetViewers(registerCanvasViewer)
+  ctx.canvasRegistry = createCanvasRegistry()
+  ctx.commerceKit = createCommerceKit({
+    getState: () => ({
+      definition: state.definition,
+      me: state.me,
+      billing: state.billing,
+      credits: state.credits,
+      project: state.activeProject,
+      usageSummary: state.usageSummary,
+      orgUsage: state.orgUsage,
+      selectedOrgId: state.selectedOrgId,
+      billingModalTab: state.billingModalTab,
+      projects: state.projects,
+    }),
+  })
   ctx.workspaceCanvas = createWorkspaceCanvasController({
     appEl: el('app'),
     splitEl: el('workspace-split'),
     resizerEl: el('workspace-resizer'),
     paneEl: el('workspace-canvas-pane'),
+    canvasRegistry: ctx.canvasRegistry,
     onQuoteToChat: ctx.setComposerQuote,
     onOpenStateChange: (open, file) => {
       state.canvasOpen = open
@@ -450,6 +463,7 @@ async function init() {
       ctx.timeline.focusEvent(seq)
     },
   })
+  mountDefaultCanvasPlugins(ctx.workspaceCanvas, { registry: ctx.canvasRegistry })
 
   bindListeners()
   ctx.globalDropController = attachGlobalSpaceDropController({
@@ -521,6 +535,7 @@ async function init() {
 
   const defRes = await api.getDefinition()
   state.definition = defRes.limits ? { ...defRes.container, limits: defRes.limits } : defRes.container
+  ctx.commerceKit.setState({ definition: state.definition })
   ctx.applyBranding(state.definition)
   if (state.definition?.canvasPolicy?.storefrontEnabled === false) {
     enterWorkroomLayer()
@@ -544,6 +559,9 @@ async function init() {
   window.__startFromTemplate = (templateId) => ctx.startProjectFromTemplate(templateId)
   window.__startBlankProject = (title) => ctx.startBlankProject(title)
   window.__openDropIntake = () => ctx.openDropIntakeView()
+  window.__canvasRegistry = ctx.canvasRegistry
+  window.__commerceKit = ctx.commerceKit
+  window.__registerCanvasPlugin = (descriptor) => ctx.canvasRegistry.registerCanvasPlugin(descriptor)
 
   window.addEventListener('hashchange', () => {
     if (window.location.hash === '#workroom' && state.layer !== 'workroom') {
