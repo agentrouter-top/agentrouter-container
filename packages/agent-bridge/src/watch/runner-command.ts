@@ -45,8 +45,19 @@ export function parseUsageObject(raw: unknown): RunnerTurnUsage | undefined {
   }
 }
 
+export interface StreamJsonStepActivity {
+  kind: 'init' | 'tool_start' | 'tool_done' | 'thinking' | 'text_delta' | 'result'
+  toolName?: string
+  toolCallId?: string
+  args?: Record<string, unknown>
+  stepIndex?: number
+  state?: string
+  timestampMs: number
+}
+
 export interface StreamJsonTurnAccumulatorOptions {
   onConversationId?: (conversationId: string) => void
+  onStepActivity?: (activity: StreamJsonStepActivity) => void
   maxDeltaChars?: number
   maxStdoutChars?: number
 }
@@ -65,6 +76,7 @@ export interface FinalizedStreamJsonTurn extends ParsedRunnerJsonOutput {
  */
 export class StreamJsonTurnAccumulator {
   private readonly onConversationId?: (conversationId: string) => void
+  private readonly onStepActivity?: (activity: StreamJsonStepActivity) => void
   private readonly maxDeltaChars: number
   private readonly maxStdoutChars: number
 
@@ -83,6 +95,7 @@ export class StreamJsonTurnAccumulator {
 
   constructor(options: StreamJsonTurnAccumulatorOptions = {}) {
     this.onConversationId = options.onConversationId
+    this.onStepActivity = options.onStepActivity
     this.maxDeltaChars = Math.max(4096, options.maxDeltaChars ?? 256 * 1024)
     this.maxStdoutChars = Math.max(4096, options.maxStdoutChars ?? 256 * 1024)
   }
@@ -189,12 +202,26 @@ export class StreamJsonTurnAccumulator {
         parsed.sessionId,
     )
 
+    if (parsed.event === 'init') {
+      this.onStepActivity?.({ kind: 'init', timestampMs: Date.now() })
+      return
+    }
+
     if (parsed.event === 'step_update' && stepUpdate) {
+      const nowMs = Date.now()
+      const stepIndex = typeof stepUpdate.step_index === 'number' ? stepUpdate.step_index : undefined
+      const stepState = typeof stepUpdate.state === 'string' ? stepUpdate.state : typeof stepUpdate.status === 'string' ? stepUpdate.status : undefined
+      const emittedTools = this.emitToolActivitiesFromStep(stepUpdate, stepIndex, stepState, nowMs)
       if (typeof stepUpdate.text_delta === 'string' && stepUpdate.text_delta.length > 0) {
         const remaining = this.maxDeltaChars - this.textDeltaBuffer.length
         if (remaining > 0) {
           this.textDeltaBuffer += stepUpdate.text_delta.slice(0, remaining)
         }
+        if (!emittedTools) {
+          this.onStepActivity?.({ kind: 'text_delta', stepIndex, state: stepState, timestampMs: nowMs })
+        }
+      } else if (!emittedTools) {
+        this.onStepActivity?.({ kind: 'thinking', stepIndex, state: stepState, timestampMs: nowMs })
       }
       const stepUsage = parseUsageObject(stepUpdate.usage)
       if (stepUsage) {
@@ -205,6 +232,7 @@ export class StreamJsonTurnAccumulator {
 
     if (parsed.event === 'result') {
       this.sawResultFrame = true
+      this.onStepActivity?.({ kind: 'result', timestampMs: Date.now() })
       const target = resObj ?? parsed
       this.captureConversationId(
         target.conversation_id ?? target.conversationId ?? parsed.conversation_id,
@@ -229,6 +257,92 @@ export class StreamJsonTurnAccumulator {
         this.usage = resultUsage
       }
     }
+  }
+
+  private emitToolActivitiesFromStep(
+    stepObj: Record<string, unknown>,
+    stepIndex: number | undefined,
+    stepState: string | undefined,
+    nowMs: number,
+  ): boolean {
+    if (!this.onStepActivity) return false
+    const isDone =
+      stepState !== undefined &&
+      ['DONE', 'COMPLETED', 'SUCCESS', 'FINISHED'].includes(stepState.toUpperCase())
+    const kind: 'tool_start' | 'tool_done' = isDone ? 'tool_done' : 'tool_start'
+
+    const parseArgs = (raw: unknown): Record<string, unknown> | undefined => {
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        return raw as Record<string, unknown>
+      }
+      if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(raw)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            return parsed as Record<string, unknown>
+          }
+        } catch {
+          return undefined
+        }
+      }
+      return undefined
+    }
+
+    let emitted = false
+    const toolCalls = Array.isArray(stepObj.tool_calls) ? stepObj.tool_calls : []
+    for (const rawTc of toolCalls) {
+      if (!rawTc || typeof rawTc !== 'object' || Array.isArray(rawTc)) continue
+      const tc = rawTc as Record<string, unknown>
+      const name = typeof tc.name === 'string' ? tc.name.trim() : ''
+      if (!name) continue
+      const tcId =
+        typeof tc.id === 'string'
+          ? tc.id.trim()
+          : typeof tc.tool_call_id === 'string'
+            ? tc.tool_call_id.trim()
+            : undefined
+      this.onStepActivity({
+        kind,
+        toolName: name,
+        toolCallId: tcId,
+        args: parseArgs(tc.args ?? tc.arguments),
+        stepIndex,
+        state: stepState,
+        timestampMs: nowMs,
+      })
+      emitted = true
+    }
+
+    if (!emitted) {
+      const singleTool =
+        (stepObj.tool_call && typeof stepObj.tool_call === 'object' && !Array.isArray(stepObj.tool_call)
+          ? (stepObj.tool_call as Record<string, unknown>)
+          : null) ??
+        (typeof stepObj.tool_name === 'string' || typeof stepObj.toolName === 'string' ? stepObj : null)
+      if (singleTool) {
+        const name = String(singleTool.name ?? singleTool.tool_name ?? singleTool.toolName ?? '').trim()
+        if (name) {
+          const tcId =
+            typeof singleTool.id === 'string'
+              ? singleTool.id.trim()
+              : typeof singleTool.tool_call_id === 'string'
+                ? singleTool.tool_call_id.trim()
+                : undefined
+          this.onStepActivity({
+            kind,
+            toolName: name,
+            toolCallId: tcId,
+            args: parseArgs(singleTool.args ?? singleTool.arguments),
+            stepIndex,
+            state: stepState,
+            timestampMs: nowMs,
+          })
+          emitted = true
+        }
+      }
+    }
+
+    return emitted
   }
 }
 

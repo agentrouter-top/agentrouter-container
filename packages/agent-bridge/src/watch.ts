@@ -73,6 +73,7 @@ import {
   buildRunnerCommand,
   parseRunnerJsonOutput,
   resolveLaneModel,
+  type StreamJsonStepActivity,
 } from './watch/runner-command.ts'
 import {
   claimQueuedStudioDispatches,
@@ -116,6 +117,7 @@ import {
   TERMINAL_PROJECT_STATUSES,
   WATCH_PROMPT_FILENAME,
   WORKER_PROMPT_FILENAME,
+  extractCollaborationModeFromEvents,
   extractStarterTemplateInfo,
   findAssemblerSpecialistProfile,
   findQaSpecialistProfile,
@@ -129,6 +131,7 @@ import {
   resolveCoordinatorLabel,
   resolveTeamSpecialists,
   type AgentWatchDaemonOptions,
+  type CollaborationMode,
   type ProjectWatchState,
   type PromptSyncResult,
   type RunnerTurnRequest,
@@ -143,6 +146,12 @@ import {
   type WatchRunnerExecutor,
   type WatchWorkspaceMode,
 } from './watch/types.ts'
+import {
+  LiveTurnActivityRelay,
+  SwarmBoardRelay,
+  emitTeamworkSubagentMilestones,
+  type SwarmBoardTeamEventSink,
+} from './watch/swarm-board-relay.ts'
 import { isVoiceEventAttachment, prepareVoiceAttachmentsForTurn } from './watch/voice.ts'
 import { AgyWarmFrontdeskPool } from './watch/warm-pool.ts'
 import { ensureCloudWorkspaceAgentsMd } from './watch/workspace-agents-md.ts'
@@ -163,6 +172,7 @@ export * from './watch/voice.ts'
 export * from './watch/handoff.ts'
 export * from './watch/prompt-safety.ts'
 export * from './watch/prompt-builders.ts'
+export * from './watch/swarm-board-relay.ts'
 export * from './watch/workspace-agents-md.ts'
 export * from './watch/workspace-skills.ts'
 
@@ -213,6 +223,8 @@ export class AgentWatchDaemon {
   private workerLaunchQueue: Promise<void> = Promise.resolve()
 
   private readonly activeChildren = new Map<string, ChildProcess>()
+  private readonly activeSwarmRelays = new Map<string, SwarmBoardRelay>()
+  private readonly teamworkMilestoneKeys = new Map<string, Set<string>>()
   private readonly frontdeskRetryState = new Map<string, { failures: number; nextRetryAt: number }>()
   private readonly workerRetryState = new Map<string, { failures: number; nextRetryAt: number }>()
   private readonly stateMutexes = new Map<string, Promise<void>>()
@@ -1069,6 +1081,82 @@ export class AgentWatchDaemon {
     await this.client.updateStudioStatus(projectId, filtered).catch(() => {})
   }
 
+  private createSwarmBoardSink(
+    projectId: string,
+    turnBudget: TurnEdgeBudget,
+  ): SwarmBoardTeamEventSink {
+    const rawClient = this.client as AgentBridgeClient & Partial<SwarmBoardTeamEventSink>
+    return {
+      ...(typeof rawClient.postTeamEvent === 'function'
+        ? {
+            postTeamEvent: (pid, event) => rawClient.postTeamEvent!(pid, event),
+          }
+        : {}),
+      postEvent: async (pid, input) => {
+        if (typeof this.client.postEvent !== 'function') return
+        await this.client.postEvent(pid, input)
+      },
+      updateStudioStatus: async (pid, input) => {
+        if (typeof this.client.updateStudioStatus !== 'function') return
+        await this.client.updateStudioStatus(pid, input)
+      },
+    }
+  }
+
+  private ensureSwarmBoardRelayAttached(params: {
+    projectId: string
+    conversationId: string
+    collaborationMode: CollaborationMode
+    streamProfile: CliStreamProfile
+    turnBudget: TurnEdgeBudget
+  }): SwarmBoardRelay | null {
+    if (params.collaborationMode !== 'swarm') return null
+    const cleanConvId = params.conversationId.trim()
+    if (!cleanConvId) return null
+    const key = `${params.projectId}:${cleanConvId}`
+    const existing = this.activeSwarmRelays.get(key)
+    if (existing) return existing
+
+    try {
+      const relay = new SwarmBoardRelay({
+        projectId: params.projectId,
+        conversationId: cleanConvId,
+        client: this.createSwarmBoardSink(params.projectId, params.turnBudget),
+        cliStreamProfile: params.streamProfile,
+        turnBudget: params.turnBudget,
+        secrets: this.secretsToRedact,
+        specialists: resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
+        collaborationMode: 'swarm',
+        onLog: (level, event, fields) => this.log(level, event, fields),
+      })
+      this.activeSwarmRelays.set(key, relay)
+      relay.start()
+      return relay
+    } catch (err) {
+      this.log('WARN', 'swarm_board_relay_attach_failed', {
+        projectId: params.projectId,
+        conversationId: cleanConvId,
+        error: err instanceof Error ? err.message.slice(0, 160) : String(err),
+      })
+      return null
+    }
+  }
+
+  private async detachSwarmBoardRelaysForTurn(
+    relays: readonly SwarmBoardRelay[],
+    turnBudget: TurnEdgeBudget,
+  ): Promise<void> {
+    const prevSaved = turnBudget.bytesSaved
+    for (const relay of relays) {
+      const key = `${relay.projectId}:${relay.conversationId}`
+      if (this.activeSwarmRelays.get(key) === relay) {
+        this.activeSwarmRelays.delete(key)
+      }
+      await relay.stop().catch(() => {})
+    }
+    this.cumulativeEdgeFilteredBytesSaved += Math.max(0, turnBudget.bytesSaved - prevSaved)
+  }
+
   private async postTeamEventGuarded(
     projectId: string,
     input: Parameters<AgentBridgeClient['postEvent']>[1],
@@ -1545,6 +1633,7 @@ export class AgentWatchDaemon {
     turnBudget?: TurnEdgeBudget
     role?: string
     waveId?: string
+    collaborationMode?: CollaborationMode
   }): Promise<Project | null> {
     const { projectId, lane, conversationId, baselineCursor, result, turnKey, model } = params
     const eventLane = lane === 'single' ? undefined : lane
@@ -1609,6 +1698,33 @@ export class AgentWatchDaemon {
             .postEvent(projectId, { payload: treeEvent })
             .catch(() => {})
         }
+      }
+
+      if (
+        (params.collaborationMode ?? 'teamwork') === 'teamwork' &&
+        treeResult.foundRootFile &&
+        treeResult.treeSnapshot.nodes.length > 1
+      ) {
+        let emittedKeys = this.teamworkMilestoneKeys.get(projectId)
+        if (!emittedKeys) {
+          emittedKeys = new Set<string>()
+          this.teamworkMilestoneKeys.set(projectId, emittedKeys)
+        }
+        const prevMilestoneSaved = turnBudget.bytesSaved
+        await emitTeamworkSubagentMilestones({
+          projectId,
+          snapshot: treeResult.treeSnapshot,
+          client: this.createSwarmBoardSink(projectId, turnBudget),
+          cliStreamProfile: streamProfile,
+          turnBudget,
+          secrets: this.secretsToRedact,
+          specialists: resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
+          emittedKeys,
+        }).catch(() => {})
+        this.cumulativeEdgeFilteredBytesSaved += Math.max(
+          0,
+          turnBudget.bytesSaved - prevMilestoneSaved,
+        )
       }
 
       if (treeResult.foundRootFile && treeResult.conversationSteps.length > 0) {
@@ -2532,6 +2648,8 @@ export class AgentWatchDaemon {
 
     const streamProfile = this.getEffectiveCliStreamProfile()
     const turnBudget = new TurnEdgeBudget(streamProfile.maxPayloadBytesPerTurn)
+    const collaborationMode = extractCollaborationModeFromEvents(newCustomerEvents)
+    const turnSwarmRelays: SwarmBoardRelay[] = []
     this.activeTurnBudgets.set(project.id, turnBudget)
     this.activeTurnBudgets.set(`${project.id}:${lane}`, turnBudget)
 
@@ -2636,6 +2754,7 @@ export class AgentWatchDaemon {
           studioStatus,
           workerRunningNow: workerActiveNow,
           customInstructions,
+          collaborationMode,
           voiceAttachments,
           handoffContext,
         })
@@ -2651,6 +2770,7 @@ export class AgentWatchDaemon {
           conversationId: currentConversationId,
           priorHandledSeq: state.lastHandledSeq,
           customInstructions,
+          collaborationMode,
           voiceAttachments,
           handoffContext,
         })
@@ -2699,28 +2819,79 @@ export class AgentWatchDaemon {
           ? (this.config.frontdeskTimeoutMs ?? Math.min(this.config.runTimeoutMs || DEFAULT_FRONTDESK_TIMEOUT_MS, DEFAULT_FRONTDESK_TIMEOUT_MS))
           : this.config.runTimeoutMs
 
-      const result = await this.invokeRunnerWithTimeout(
-        {
-          project: claimed.project,
-          sandboxDir: syncResult.sandboxDir,
-          turnTempDir: turnTempDir ?? undefined,
-          workspaceMode: this.workspaceMode,
-          promptFile,
-          promptText,
-          conversationId: currentConversationId,
-          reason,
-          lane,
-          model: effectiveModel,
-          isolationProfileId: this.effectiveIsolationProfileId,
-          strictIsolation: this.config.strictIsolation,
-          cliStreamProfile: streamProfile,
-          newCustomerEvents,
-          lastEventSeq: targetSeq,
-        },
-        timeoutMs,
-      )
+      const attachTurnSwarmRelay = (convId: string | null | undefined) => {
+        if (collaborationMode !== 'swarm' || !convId) return
+        const relay = this.ensureSwarmBoardRelayAttached({
+          projectId: project.id,
+          conversationId: convId,
+          collaborationMode,
+          streamProfile,
+          turnBudget,
+        })
+        if (relay && !turnSwarmRelays.includes(relay)) {
+          turnSwarmRelays.push(relay)
+        }
+      }
+      attachTurnSwarmRelay(currentConversationId)
+
+      const coordinatorLabel = resolveCoordinatorLabel(this.containerCache, this.agentProfileCache)
+      const activityRelay = new LiveTurnActivityRelay({
+        projectId: project.id,
+        turnId: `${lane}_${targetSeq}_${startedAt}`,
+        client: this.createSwarmBoardSink(project.id, turnBudget),
+        agentRole: 'coordinator',
+        agentLabel: coordinatorLabel,
+        lane: lane === 'single' ? 'frontdesk' : lane,
+        collaborationMode,
+        cliStreamProfile: streamProfile,
+        turnBudget,
+        secrets: this.secretsToRedact,
+        conversationId: currentConversationId,
+        onLog: (level, event, fields) => this.log(level, event, fields),
+      })
+      activityRelay.start()
+
+      let result: RunnerTurnResult
+      try {
+        result = await this.invokeRunnerWithTimeout(
+          {
+            project: claimed.project,
+            sandboxDir: syncResult.sandboxDir,
+            turnTempDir: turnTempDir ?? undefined,
+            workspaceMode: this.workspaceMode,
+            promptFile,
+            promptText,
+            conversationId: currentConversationId,
+            reason,
+            lane,
+            model: effectiveModel,
+            isolationProfileId: this.effectiveIsolationProfileId,
+            strictIsolation: this.config.strictIsolation,
+            cliStreamProfile: streamProfile,
+            collaborationMode,
+            newCustomerEvents,
+            lastEventSeq: targetSeq,
+          },
+          timeoutMs,
+          {
+            onConversationId: (convId) => {
+              activityRelay.setConversationId(convId)
+              attachTurnSwarmRelay(convId)
+            },
+            onStepActivity: (activity) => {
+              activityRelay.recordStreamActivity(activity)
+            },
+          },
+        )
+        if (result.conversationId) {
+          activityRelay.setConversationId(result.conversationId)
+        }
+      } finally {
+        await activityRelay.finish().catch(() => {})
+      }
 
       const nextConversationId = result.conversationId ?? currentConversationId
+      attachTurnSwarmRelay(nextConversationId)
       const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
 
       // 4b. ALWAYS report usage idempotently (both success AND error/timeout!)
@@ -2737,6 +2908,7 @@ export class AgentWatchDaemon {
           streamProfile,
           turnBudget,
           role: lane === 'frontdesk' ? 'coordinator' : 'agent',
+          collaborationMode,
         })) ??
         this.knownProjects.get(project.id) ??
         claimed.project
@@ -2968,6 +3140,9 @@ export class AgentWatchDaemon {
         error: msg.slice(0, 300),
       })
     } finally {
+      if (turnSwarmRelays.length > 0) {
+        await this.detachSwarmBoardRelaysForTurn(turnSwarmRelays, turnBudget)
+      }
       if (claimedLease) {
         await this.releaseIdleLeaseIfUnused(project.id, turnSandboxDir, {
           ignoreCurrentFrontdesk: true,
@@ -3833,6 +4008,8 @@ export class AgentWatchDaemon {
 
     const streamProfile = this.getEffectiveCliStreamProfile()
     const turnBudget = new TurnEdgeBudget(streamProfile.maxPayloadBytesPerTurn)
+    const collaborationMode: CollaborationMode = dispatch.collaborationMode ?? 'teamwork'
+    const workerSwarmRelays: SwarmBoardRelay[] = []
     this.activeTurnBudgets.set(project.id, turnBudget)
     this.activeTurnBudgets.set(`${project.id}:worker`, turnBudget)
 
@@ -4042,6 +4219,7 @@ export class AgentWatchDaemon {
         studioNotes: notesBefore,
         conversationId: specialistConversationId,
         customInstructions,
+        collaborationMode,
       })
       const safeDispatchId = sanitizeSegment(dispatchId)
       const promptFilename =
@@ -4094,29 +4272,79 @@ export class AgentWatchDaemon {
       )
 
       // 5. Execute flagship Background Studio Worker turn
-      const result = await this.invokeRunnerWithTimeout(
-        {
-          project: claimed.project,
-          sandboxDir: syncResult.sandboxDir,
-          turnTempDir: workerTurnTempDir ?? undefined,
-          workspaceMode: this.workspaceMode,
-          promptFile,
-          promptText,
-          conversationId: specialistConversationId,
-          reason: 'studio_dispatch',
-          lane: 'worker',
-          model: effectiveModel,
-          isolationProfileId: this.effectiveIsolationProfileId,
-          strictIsolation: this.config.strictIsolation,
-          cliStreamProfile: streamProfile,
-          dispatch,
-          newCustomerEvents: [],
-          lastEventSeq: claimed.project.lastEventSeq,
-        },
-        this.config.runTimeoutMs,
-      )
+      const attachWorkerSwarmRelay = (convId: string | null | undefined) => {
+        if (collaborationMode !== 'swarm' || !convId) return
+        const relay = this.ensureSwarmBoardRelayAttached({
+          projectId: project.id,
+          conversationId: convId,
+          collaborationMode,
+          streamProfile,
+          turnBudget,
+        })
+        if (relay && !workerSwarmRelays.includes(relay)) {
+          workerSwarmRelays.push(relay)
+        }
+      }
+      attachWorkerSwarmRelay(specialistConversationId)
+
+      const workerActivityRelay = new LiveTurnActivityRelay({
+        projectId: project.id,
+        turnId: `wk_${sanitizeSegment(dispatchId)}_${startedAt}`,
+        client: this.createSwarmBoardSink(project.id, turnBudget),
+        agentRole: roleKey,
+        agentLabel: specialistLabel,
+        lane: 'worker',
+        collaborationMode,
+        cliStreamProfile: streamProfile,
+        turnBudget,
+        secrets: this.secretsToRedact,
+        conversationId: specialistConversationId,
+        onLog: (level, event, fields) => this.log(level, event, fields),
+      })
+      workerActivityRelay.start()
+
+      let result: RunnerTurnResult
+      try {
+        result = await this.invokeRunnerWithTimeout(
+          {
+            project: claimed.project,
+            sandboxDir: syncResult.sandboxDir,
+            turnTempDir: workerTurnTempDir ?? undefined,
+            workspaceMode: this.workspaceMode,
+            promptFile,
+            promptText,
+            conversationId: specialistConversationId,
+            reason: 'studio_dispatch',
+            lane: 'worker',
+            model: effectiveModel,
+            isolationProfileId: this.effectiveIsolationProfileId,
+            strictIsolation: this.config.strictIsolation,
+            cliStreamProfile: streamProfile,
+            collaborationMode,
+            dispatch,
+            newCustomerEvents: [],
+            lastEventSeq: claimed.project.lastEventSeq,
+          },
+          this.config.runTimeoutMs,
+          {
+            onConversationId: (convId) => {
+              workerActivityRelay.setConversationId(convId)
+              attachWorkerSwarmRelay(convId)
+            },
+            onStepActivity: (activity) => {
+              workerActivityRelay.recordStreamActivity(activity)
+            },
+          },
+        )
+        if (result.conversationId) {
+          workerActivityRelay.setConversationId(result.conversationId)
+        }
+      } finally {
+        await workerActivityRelay.finish().catch(() => {})
+      }
 
       const nextWorkerConversationId = result.conversationId ?? specialistConversationId
+      attachWorkerSwarmRelay(nextWorkerConversationId)
       const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
       const finishedAtIso = new Date().toISOString()
 
@@ -4133,6 +4361,7 @@ export class AgentWatchDaemon {
         turnBudget,
         role: roleKey,
         waveId: safeWave,
+        collaborationMode,
       })
 
       if (ok) {
@@ -4660,6 +4889,9 @@ export class AgentWatchDaemon {
       }
       return false
     } finally {
+      if (workerSwarmRelays.length > 0) {
+        await this.detachSwarmBoardRelaysForTurn(workerSwarmRelays, turnBudget)
+      }
       if (this.activeTurnBudgets.get(project.id) === turnBudget) {
         this.activeTurnBudgets.delete(project.id)
       }
@@ -4700,6 +4932,10 @@ export class AgentWatchDaemon {
   private async invokeRunnerWithTimeout(
     reqWithoutSignal: Omit<RunnerTurnRequest, 'signal'>,
     timeoutMs: number,
+    hooks?: {
+      onConversationId?: (conversationId: string) => void
+      onStepActivity?: (activity: StreamJsonStepActivity) => void
+    },
   ): Promise<RunnerTurnResult> {
     const turnController = new AbortController()
     const parentSignal = this.stopController?.signal
@@ -4724,7 +4960,7 @@ export class AgentWatchDaemon {
 
     let result: RunnerTurnResult
     try {
-      result = await this.executeRunner(req)
+      result = await this.executeRunner(req, hooks)
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle)
     }
@@ -4741,19 +4977,26 @@ export class AgentWatchDaemon {
     return result
   }
 
-  private async executeRunner(req: RunnerTurnRequest): Promise<RunnerTurnResult> {
+  private async executeRunner(
+    req: RunnerTurnRequest,
+    hooks?: {
+      onConversationId?: (conversationId: string) => void
+      onStepActivity?: (activity: StreamJsonStepActivity) => void
+    },
+  ): Promise<RunnerTurnResult> {
     if (this.customRunnerExecutor) {
       return this.customRunnerExecutor(req)
     }
     const useWarmFrontdesk =
       this.config.runner === 'agy' &&
       req.lane === 'frontdesk' &&
+      req.collaborationMode !== 'swarm' &&
       this.config.useServer !== false &&
       !this.config.once
     if (useWarmFrontdesk) {
-      return this.warmFrontdeskPool.runTurn(req)
+      return this.warmFrontdeskPool.runTurn(req, hooks)
     }
-    return this.spawnCliRunner(req)
+    return this.spawnCliRunner(req, hooks)
   }
 
   private recordRetryBackoff(
@@ -4769,13 +5012,22 @@ export class AgentWatchDaemon {
     })
   }
 
-  private spawnCliRunner(req: RunnerTurnRequest): Promise<RunnerTurnResult> {
+  private spawnCliRunner(
+    req: RunnerTurnRequest,
+    hooks?: {
+      onConversationId?: (conversationId: string) => void
+      onStepActivity?: (activity: StreamJsonStepActivity) => void
+    },
+  ): Promise<RunnerTurnResult> {
     const startedAt = Date.now()
     const built = buildRunnerCommand(this.config, req)
     const childKey = `${req.lane ?? 'single'}:${req.project.id}:${req.dispatch?.dispatchId ?? 'default'}`
 
     return new Promise<RunnerTurnResult>((resolve) => {
-      const accumulator = new StreamJsonTurnAccumulator()
+      const accumulator = new StreamJsonTurnAccumulator({
+        onConversationId: hooks?.onConversationId,
+        onStepActivity: hooks?.onStepActivity,
+      })
       const stdoutDecoder = new StringDecoder('utf8')
       let stderr = ''
       let settled = false
@@ -4968,6 +5220,10 @@ export class AgentWatchDaemon {
     this.storeHeartbeat?.stop()
     this.stopAllSseSubscriptions()
     this.clearAllAffinityWakeups()
+    for (const relay of [...this.activeSwarmRelays.values()]) {
+      await relay.stop().catch(() => {})
+    }
+    this.activeSwarmRelays.clear()
     await this.warmFrontdeskPool.closeAllAndWait()
     const running = [
       ...this.frontdeskRunPromises.values(),

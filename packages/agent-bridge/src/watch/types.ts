@@ -18,6 +18,34 @@ export type WatchRunnerKind = 'agy' | 'claude' | 'codex' | 'custom'
 export type WatchMode = 'dual' | 'single'
 export type WatchLane = 'frontdesk' | 'worker' | 'single'
 export type WatchWorkspaceMode = 'cloud_mcp' | 'legacy_sync'
+export type CollaborationMode = 'teamwork' | 'swarm'
+
+export function normalizeCollaborationMode(raw: unknown): CollaborationMode {
+  if (typeof raw === 'string' && raw.trim().toLowerCase() === 'swarm') {
+    return 'swarm'
+  }
+  return 'teamwork'
+}
+
+export function extractCollaborationModeFromEvents(
+  events: readonly ProjectEvent[],
+): CollaborationMode {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const evt = events[i]
+    if (!evt || evt.actor.role !== 'customer') continue
+    const p = evt.payload
+    if (p.kind !== 'text') continue
+    const meta = p.meta && typeof p.meta === 'object' ? (p.meta as Record<string, unknown>) : null
+    if (!meta) continue
+    if (typeof meta.collaborationMode === 'string') {
+      return normalizeCollaborationMode(meta.collaborationMode)
+    }
+    if (typeof meta.collaboration_mode === 'string') {
+      return normalizeCollaborationMode(meta.collaboration_mode)
+    }
+  }
+  return 'teamwork'
+}
 
 export type StudioDispatchTaskType =
   | 'analyze'
@@ -46,6 +74,7 @@ export interface StudioDispatchRequest {
   source?: 'frontdesk' | 'safety_net' | 'coordinator'
   wavePhase?: 'writers' | 'qa' | 'rewrite' | 'assemble'
   challengeRound?: number
+  collaborationMode?: CollaborationMode
 }
 
 export interface StudioWaveManifest {
@@ -185,6 +214,7 @@ export interface RunnerTurnRequest {
   isolationProfileId?: string
   strictIsolation?: boolean
   cliStreamProfile?: CliStreamProfile
+  collaborationMode?: CollaborationMode
   dispatch?: StudioDispatchRequest | null
   newCustomerEvents: ProjectEvent[]
   lastEventSeq: number
