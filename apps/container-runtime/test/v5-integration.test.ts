@@ -170,6 +170,11 @@ describe('XuZhang V5 Full Integration (FE-1..FE-5 + /share/:token SPA fallback)'
 
     const integrationCss = await readFile(path.join(WEB_DIR, 'styles/features/v5-integration.css'), 'utf8')
     expect(integrationCss).not.toContain('backdrop-filter')
+    expect(integrationCss).toContain('#app.v5-shell-active > .studio-topbar')
+    expect(integrationCss).toContain('#app.v5-shell-active > #quota-banner')
+    expect(integrationCss).toContain('#app.v5-shell-active > #workroom-banner')
+    expect(integrationCss).toContain('#v5-workroom-mounts input[type="text"].v5-rail-search-input')
+    expect(integrationCss).toContain('#v5-workroom-mounts textarea.v5-c3-input')
     const integrationJs = await readFile(path.join(WEB_DIR, 'features/v5-integration.js'), 'utf8')
     expect(integrationJs).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|window\.confirm/)
 

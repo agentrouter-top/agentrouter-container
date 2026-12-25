@@ -34,8 +34,10 @@ export function createV5Integration(ctx = {}, opts = {}) {
   let lastRefreshedSubject = null
   let extrasViewportMountEl = null
   let accountPopoverObserver = null
+  let shellAnchorsObserver = null
   let extrasOverlayObserver = null
   let syncingAccountPopover = false
+  let syncingShellAnchors = false
 
   function setClass(el, cls, want) {
     if (!el?.classList) return false
@@ -254,6 +256,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       }
     } finally {
       extrasOverlayObserver?.takeRecords?.()
+      shellAnchorsObserver?.takeRecords?.()
       accountPopoverObserver?.takeRecords?.()
       syncing = false
     }
@@ -404,6 +407,29 @@ export function createV5Integration(ctx = {}, opts = {}) {
       accountPopoverObserver.observe(accountMount, { childList: true, subtree: true })
     }
 
+    // Re-attach FE-5 topbar share anchor, pinned Preferences rail entry & Swarm tab lock
+    // whenever v5-shell internally re-renders its topbar, rail, or subbar (childList ONLY -> zero loops!)
+    const anchorHosts = [
+      getEl('v5-shell-topbar-mount'),
+      getEl('v5-shell-rail-host'),
+      getEl('v5-shell-subbar-host'),
+    ].filter(Boolean)
+    if (anchorHosts.length > 0 && !shellAnchorsObserver) {
+      shellAnchorsObserver = new MutationObserver(() => {
+        if (syncing || syncingShellAnchors) return
+        syncingShellAnchors = true
+        try {
+          getExtras()?.sync?.()
+        } finally {
+          shellAnchorsObserver?.takeRecords?.()
+          syncingShellAnchors = false
+        }
+      })
+      for (const host of anchorHosts) {
+        shellAnchorsObserver.observe(host, { childList: true })
+      }
+    }
+
     const extrasMount = extrasViewportMountEl || getEl('v5-extras-viewport-mount')
     if (extrasMount && !extrasOverlayObserver) {
       extrasOverlayObserver = new MutationObserver((records) => {
@@ -477,6 +503,8 @@ export function createV5Integration(ctx = {}, opts = {}) {
     mounted = false
     accountPopoverObserver?.disconnect?.()
     accountPopoverObserver = null
+    shellAnchorsObserver?.disconnect?.()
+    shellAnchorsObserver = null
     extrasOverlayObserver?.disconnect?.()
     extrasOverlayObserver = null
     if (win && typeof win.removeEventListener === 'function') {

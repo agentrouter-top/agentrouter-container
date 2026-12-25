@@ -13,11 +13,14 @@
 
 /* Hide legacy workroom chrome cleanly while V5 shell owns the viewport */
 #app.v5-shell-active > .studio-header,
+#app.v5-shell-active > .studio-topbar,
 #app.v5-shell-active > .studio-banner,
 #app.v5-shell-active > #operator-control-bar,
 #app.v5-shell-active > #concierge-manual-banner,
 #app.v5-shell-active > #studio-status-strip,
 #app.v5-shell-active > #live-team-bar,
+#app.v5-shell-active > #quota-banner,
+#app.v5-shell-active > #workroom-banner,
 #app.v5-shell-active > #workspace-split {
   display: none !important;
 }
@@ -110,6 +113,87 @@
   bottom: 18px;
   z-index: 70;
   pointer-events: none;
+}
+
+/* Override legacy upload-fields.css global input[type]/textarea specificity on all V5 controls */
+#v5-workroom-mounts input[type="text"].v5-rail-search-input {
+  min-height: 0;
+  height: 27px;
+  padding: 0 24px 0 25px;
+  border: 1px solid var(--v5-line-soft, rgba(43, 37, 66, 0.09));
+  border-radius: 7px;
+  background: var(--v5-paper, #FFFFFF);
+  font-size: 11.4px;
+  line-height: 1.3;
+}
+
+#v5-workroom-mounts textarea.v5-c3-input,
+#v5-workroom-mounts textarea.v5-c3-input:hover,
+#v5-workroom-mounts textarea.v5-c3-input:focus {
+  min-height: 0;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 13px;
+  line-height: 1.46;
+  resize: none;
+  box-shadow: none;
+}
+
+#v5-workroom-mounts textarea.v5x-md-editor-area,
+#v5-workroom-mounts textarea.v5x-md-editor-area:hover,
+#v5-workroom-mounts textarea.v5x-md-editor-area:focus {
+  min-height: 410px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 13.2px;
+  line-height: 1.82;
+  resize: none;
+  box-shadow: none;
+}
+
+#v5-workroom-mounts input[type="text"].v5x-sp-pass-input,
+#v5x-share-popover input[type="text"].v5x-sp-pass-input {
+  min-height: 0;
+  height: 31px;
+  padding: 0 10px;
+  border: 1px solid var(--v5-line-mid, rgba(43, 37, 66, 0.14));
+  border-radius: 7px;
+  background: var(--v5-paper, #FFFFFF);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+#v5-shell-identity-dialog-mount input[type="text"].v5-ar-input,
+#v5-shell-identity-dialog-mount input[type="password"].v5-ar-input {
+  min-height: 0;
+  height: 38px;
+  padding: 0 11px;
+  border: 1px solid var(--v5-line-mid, rgba(43, 37, 66, 0.14));
+  border-radius: 7px;
+  background: var(--v5-paper, #FFFFFF);
+  font-size: 13.4px;
+  line-height: 1.4;
+}
+
+#v5-shell-identity-dialog-mount input[type="text"].v5-ar-input.has-eye,
+#v5-shell-identity-dialog-mount input[type="password"].v5-ar-input.has-eye {
+  padding-right: 38px;
+}
+
+.v5x-share-guest-root input[type="text"].v5x-pc-input,
+.v5x-share-guest-root input[type="password"].v5x-pc-input {
+  min-height: 0;
+  height: 40px;
+  padding: 0 38px 0 13px;
+  border: 1px solid var(--v5-line-mid, rgba(43, 37, 66, 0.14));
+  border-radius: 8px;
+  background: var(--v5-paper, #FFFFFF);
+  font-size: 15px;
+  line-height: 1.4;
 }
 
 @media (max-width: 1023px) {
