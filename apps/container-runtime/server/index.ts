@@ -7,7 +7,7 @@ import { StoreBusinessSyncReporter } from './business-sync.ts'
 import { loadRuntimeConfig, type RuntimeConfig } from './config.ts'
 import { bootstrapSchema, createDatabasePool } from './db.ts'
 import { createContainerRuntimeServer, type ContainerRuntimeServer } from './http.ts'
-import { SandboxStorage } from './storage.ts'
+import { createSandboxStorage } from './storage.ts'
 import { ContainerStore } from './store.ts'
 import { startApprovalCallbackWorker } from './signals.ts'
 import { startTelemetryWorker } from './telemetry.ts'
@@ -107,7 +107,7 @@ export async function startContainerRuntime(
 ): Promise<RunningContainerRuntime> {
   const config = loadRuntimeConfig(env)
   const pool = createDatabasePool(config.databaseUrl)
-  const storage = new SandboxStorage(config.storageDir)
+  const storage = createSandboxStorage(config.storage)
 
   try {
     await storage.ensureWritable()
@@ -195,8 +195,12 @@ const isDirectMain =
 if (isDirectMain) {
   startContainerRuntime()
     .then((runtime) => {
+      const storageLabel =
+        runtime.config.storage.provider === 's3'
+          ? `s3://${runtime.config.storage.s3?.bucket ?? 'unknown'}`
+          : runtime.config.storageDir
       process.stdout.write(
-        `[container-runtime] listening on ${runtime.baseUrl} (recipe=${runtime.config.container.id}, auth=${runtime.config.authMode}, storage=${runtime.config.storageDir})\n`,
+        `[container-runtime] listening on ${runtime.baseUrl} (recipe=${runtime.config.container.id}, auth=${runtime.config.authMode}, storage=${storageLabel})\n`,
       )
       const shutdown = async (signal: string) => {
         process.stdout.write(`[container-runtime] received ${signal}, shutting down...\n`)

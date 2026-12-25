@@ -194,6 +194,39 @@ export async function tryRouteCustomerProjects(
       return true
     }
 
+    if (method === 'POST' && rest === '/files/presign') {
+      const rawBody = await readJsonBody(req)
+      const result = await store.createPresignedProjectUpload({
+        projectId,
+        expectedSubject: access,
+        rawBody,
+        sessionSecret: config.sessionSecret,
+        isExplicitOperator,
+        maxFileBytes: config.maxUploadBytes,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
+        presignExpiresSeconds: config.storage.s3?.presignExpiresSeconds,
+      })
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'POST' && rest === '/files/presign/complete') {
+      const rawBody = await readJsonBody(req)
+      const result = await store.completePresignedProjectUpload({
+        projectId,
+        expectedSubject: access,
+        rawBody,
+        sessionSecret: config.sessionSecret,
+        maxFileBytes: config.maxUploadBytes,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
+      })
+      if (!result.deduplicated) {
+        await store.recordProjectTrafficAsync(projectId, { fileBytesIn: result.file.bytes })
+      }
+      sendJson(res, result.deduplicated ? 200 : 201, result)
+      return true
+    }
+
     if (method === 'POST' && rest === '/files/import-shared') {
       const rawBody = await readJsonBody(req)
       const result = await store.importSharedFileToProject(access, projectId, rawBody, {

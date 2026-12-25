@@ -617,6 +617,11 @@ export class ContainerStore {
     this.sandboxFilesDomain.uploadFileStream(...args)
   instantCheckProjectFiles: SandboxFilesDomain['instantCheckProjectFiles'] = (...args) =>
     this.sandboxFilesDomain.instantCheckProjectFiles(...args)
+  createPresignedProjectUpload: SandboxFilesDomain['createPresignedProjectUpload'] = (...args) =>
+    this.sandboxFilesDomain.createPresignedProjectUpload(...args)
+  completePresignedProjectUpload: SandboxFilesDomain['completePresignedProjectUpload'] = (
+    ...args
+  ) => this.sandboxFilesDomain.completePresignedProjectUpload(...args)
   listProjectFiles: SandboxFilesDomain['listProjectFiles'] = (...args) =>
     this.sandboxFilesDomain.listProjectFiles(...args)
   getFileForDownload: SandboxFilesDomain['getFileForDownload'] = (...args) =>

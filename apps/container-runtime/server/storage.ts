@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { constants as fsConstants, createWriteStream } from 'node:fs'
-import { access, chmod, copyFile, mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+// Pluggable SandboxStorage facade delegating to LocalDiskStorage (default) or S3CompatObjectStorage.
+// Preserves 100% backward-compatible method signatures while unlocking vendor-neutral
+// COS / OSS / R2 / MinIO / S3 object storage, server-side CopyObject dedup, and presigned uploads.
+
 import path from 'node:path'
 import {
   SafeRelativePathSchema,
@@ -9,6 +10,7 @@ import {
   type SandboxArea,
   type SharedSpaceScope,
 } from '@agentrouter-top/container-protocol'
+import type { StorageRuntimeConfig } from './config.ts'
 import { HttpError } from './errors.ts'
 import {
   resolveContainedPath,
@@ -16,6 +18,20 @@ import {
   sanitizeRelativeSegments,
   sanitizeSegment,
 } from './path-safety.ts'
+import { LocalDiskStorage } from './storage/local-provider.ts'
+import type {
+  AbortMultipartUploadInput,
+  CompleteMultipartUploadInput,
+  CompleteMultipartUploadResult,
+  InitMultipartUploadResult,
+  ObjectHeadResult,
+  ObjectStorageKind,
+  ObjectStorageProvider,
+  PresignedUrlOptions,
+  PresignedUrlResult,
+  SignMultipartPartInput,
+} from './storage/provider.ts'
+import { S3CompatObjectStorage } from './storage/s3-provider.ts'
 
 export interface StoredFileResult {
   storageRelPath: string
@@ -23,57 +39,109 @@ export interface StoredFileResult {
   sha256: string
 }
 
+export function createObjectStorageProvider(config: StorageRuntimeConfig): ObjectStorageProvider {
+  if (config.provider === 's3') {
+    if (!config.s3) {
+      throw new Error('STORAGE_PROVIDER="s3" requires S3 storage configuration')
+    }
+    return new S3CompatObjectStorage({
+      endpoint: config.s3.endpoint,
+      publicEndpoint: config.s3.publicEndpoint,
+      region: config.s3.region,
+      bucket: config.s3.bucket,
+      accessKeyId: config.s3.accessKeyId,
+      secretAccessKey: config.s3.secretAccessKey,
+      sessionToken: config.s3.sessionToken,
+      forcePathStyle: config.s3.forcePathStyle,
+      keyPrefix: config.s3.keyPrefix,
+      defaultPresignExpiresSeconds: config.s3.presignExpiresSeconds,
+    })
+  }
+  return new LocalDiskStorage(config.localDir)
+}
+
+export function createSandboxStorage(config: StorageRuntimeConfig): SandboxStorage {
+  const provider = createObjectStorageProvider(config)
+  return new SandboxStorage(provider, config.localDir)
+}
+
 export class SandboxStorage {
   readonly baseDir: string
+  readonly provider: ObjectStorageProvider
+  readonly kind: ObjectStorageKind
+  readonly supportsPresignedDirectUpload: boolean
 
-  constructor(baseDir: string) {
-    this.baseDir = path.resolve(baseDir)
+  constructor(providerOrBaseDir: string | ObjectStorageProvider, fallbackBaseDir?: string) {
+    if (typeof providerOrBaseDir === 'string') {
+      const local = new LocalDiskStorage(providerOrBaseDir)
+      this.provider = local
+      this.baseDir = local.baseDir
+    } else {
+      this.provider = providerOrBaseDir
+      this.baseDir =
+        providerOrBaseDir instanceof LocalDiskStorage
+          ? providerOrBaseDir.baseDir
+          : path.resolve(fallbackBaseDir ?? '/data/sandbox')
+    }
+    this.kind = this.provider.kind
+    this.supportsPresignedDirectUpload = this.provider.supportsPresignedDirectUpload
   }
 
   async checkAccessible(): Promise<void> {
-    await access(this.baseDir, fsConstants.R_OK | fsConstants.W_OK)
+    await this.provider.checkAccessible()
   }
 
   async ensureWritable(): Promise<void> {
-    await mkdir(this.baseDir, { recursive: true })
-    try {
-      await access(this.baseDir, fsConstants.R_OK | fsConstants.W_OK)
-    } catch {
-      try {
-        await chmod(this.baseDir, 0o775)
-      } catch {
-        // best-effort chmod; fall through to access check and diagnostic
-      }
-      try {
-        await access(this.baseDir, fsConstants.R_OK | fsConstants.W_OK)
-      } catch (err) {
-        throw this.permissionDiagnosticError(err)
-      }
-    }
-
-    const probeFile = path.join(this.baseDir, `.health-probe-${process.pid}-${randomUUID().slice(0, 8)}`)
-    try {
-      await writeFile(probeFile, 'ok', 'utf8')
-      await unlink(probeFile)
-    } catch (err) {
-      throw this.permissionDiagnosticError(err)
-    }
-  }
-
-  private permissionDiagnosticError(err: unknown): Error {
-    const code = (err as NodeJS.ErrnoException)?.code ?? 'UNKNOWN'
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 'n/a'
-    const gid = typeof process.getgid === 'function' ? process.getgid() : 'n/a'
-    return new Error(
-      `Storage directory "${this.baseDir}" is not writable (code=${code}, uid=${uid}, gid=${gid}). ` +
-        `Ensure the mounted PVC directory allows read/write access for container USER node (uid=1000, fsGroup=1000).`,
-    )
+    await this.provider.ensureReady()
   }
 
   getProjectRootDir(subject: string, projectId: string): string {
     const safeSubject = safeEntitySegment(subject, 'tenant')
     const safeProject = safeEntitySegment(projectId, 'project')
     return resolveContainedPath(this.baseDir, 'tenants', safeSubject, 'projects', safeProject)
+  }
+
+  buildProjectPrefix(subject: string, projectId: string): string {
+    const safeSubject = safeEntitySegment(subject, 'tenant')
+    const safeProject = safeEntitySegment(projectId, 'project')
+    return `tenants/${safeSubject}/projects/${safeProject}`
+  }
+
+  buildProjectFileKey(input: {
+    subject: string
+    projectId: string
+    area: SandboxArea
+    fileId: string
+    relativePath: string
+  }): string {
+    const area = SandboxAreaSchema.parse(input.area)
+    const validatedRel = SafeRelativePathSchema.parse(input.relativePath)
+    const prefix = this.buildProjectPrefix(input.subject, input.projectId)
+    const safeFileId = sanitizeSegment(input.fileId)
+    const relSegments = sanitizeRelativeSegments(validatedRel)
+    return `${prefix}/${area}/${safeFileId}/${relSegments.join('/')}`
+  }
+
+  private buildSpaceFileKey(input: {
+    scope: SharedSpaceScope
+    ownerSubject: string | null
+    fileId: string
+    filename: string
+  }): string {
+    const scope = SharedSpaceScopeSchema.parse(input.scope)
+    const safeFileId = sanitizeSegment(input.fileId)
+    const safeFilename = sanitizeSegment(input.filename)
+    const storedFilename = sanitizeSegment(`${safeFileId}_${safeFilename}`)
+
+    if (scope === 'shared_studio') {
+      return `spaces/studio/${storedFilename}`
+    }
+    const owner = input.ownerSubject?.trim()
+    if (!owner) {
+      throw new HttpError(400, 'invalid_subject', 'ownerSubject is required for shared_customer files')
+    }
+    const safeSubject = safeEntitySegment(owner, 'tenant')
+    return `spaces/customers/${safeSubject}/${storedFilename}`
   }
 
   async writeProjectFile(input: {
@@ -84,29 +152,25 @@ export class SandboxStorage {
     relativePath: string
     data: Uint8Array
     expectedSha256?: string
+    contentType?: string
   }): Promise<StoredFileResult> {
-    const area = SandboxAreaSchema.parse(input.area)
-    const validatedRel = SafeRelativePathSchema.parse(input.relativePath)
-    const sha256 = createHash('sha256').update(input.data).digest('hex')
-
-    if (input.expectedSha256 && input.expectedSha256.toLowerCase() !== sha256) {
-      throw new HttpError(400, 'sha256_mismatch', 'Uploaded payload SHA-256 does not match X-Sandbox-Sha256 header')
-    }
-
-    const projectRoot = this.getProjectRootDir(input.subject, input.projectId)
-    const areaRoot = resolveContainedPath(projectRoot, area)
-    const safeFileId = sanitizeSegment(input.fileId)
-    const relSegments = sanitizeRelativeSegments(validatedRel)
-    const absPath = resolveContainedPath(areaRoot, safeFileId, ...relSegments)
-
-    await mkdir(path.dirname(absPath), { recursive: true })
-    await writeFile(absPath, input.data)
-
-    const storageRelPath = path.relative(this.baseDir, absPath).split(path.sep).join('/')
+    const key = this.buildProjectFileKey({
+      subject: input.subject,
+      projectId: input.projectId,
+      area: input.area,
+      fileId: input.fileId,
+      relativePath: input.relativePath,
+    })
+    const stored = await this.provider.putFile({
+      key,
+      data: input.data,
+      contentType: input.contentType,
+      expectedSha256: input.expectedSha256,
+    })
     return {
-      storageRelPath,
-      bytes: input.data.byteLength,
-      sha256,
+      storageRelPath: stored.key,
+      bytes: stored.bytes,
+      sha256: stored.sha256,
     }
   }
 
@@ -121,134 +185,28 @@ export class SandboxStorage {
     maxRemainingProjectBytes?: number
     createQuotaError?: (writtenBytes: number) => Error
     expectedSha256?: string
+    contentType?: string
   }): Promise<StoredFileResult> {
-    const area = SandboxAreaSchema.parse(input.area)
-    const validatedRel = SafeRelativePathSchema.parse(input.relativePath)
-
-    const projectRoot = this.getProjectRootDir(input.subject, input.projectId)
-    const areaRoot = resolveContainedPath(projectRoot, area)
-    const safeFileId = sanitizeSegment(input.fileId)
-    const relSegments = sanitizeRelativeSegments(validatedRel)
-    const absPath = resolveContainedPath(areaRoot, safeFileId, ...relSegments)
-    const tempPath = `${absPath}.part-${randomUUID().slice(0, 8)}`
-
-    await mkdir(path.dirname(absPath), { recursive: true })
-
-    const hash = createHash('sha256')
-    let totalBytes = 0
-    let writeStreamError: Error | null = null
-    const ws = createWriteStream(tempPath)
-    ws.on('error', (err) => {
-      writeStreamError = err
+    const key = this.buildProjectFileKey({
+      subject: input.subject,
+      projectId: input.projectId,
+      area: input.area,
+      fileId: input.fileId,
+      relativePath: input.relativePath,
     })
-
-    const waitForDrain = () =>
-      new Promise<void>((resolve, reject) => {
-        if (writeStreamError) {
-          reject(writeStreamError)
-          return
-        }
-        const onDrain = () => {
-          cleanup()
-          resolve()
-        }
-        const onErr = (err: Error) => {
-          cleanup()
-          reject(err)
-        }
-        const cleanup = () => {
-          ws.off('drain', onDrain)
-          ws.off('error', onErr)
-        }
-        ws.once('drain', onDrain)
-        ws.once('error', onErr)
-      })
-
-    try {
-      for await (const chunk of input.stream) {
-        if (writeStreamError) throw writeStreamError
-        const buf =
-          typeof chunk === 'string'
-            ? Buffer.from(chunk)
-            : Buffer.isBuffer(chunk)
-              ? chunk
-              : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
-        totalBytes += buf.byteLength
-        if (totalBytes > input.maxBytes) {
-          throw new HttpError(
-            413,
-            'payload_too_large',
-            `Request body exceeds maximum size (${input.maxBytes} bytes)`,
-          )
-        }
-        if (
-          input.maxRemainingProjectBytes !== undefined &&
-          totalBytes > input.maxRemainingProjectBytes
-        ) {
-          throw input.createQuotaError
-            ? input.createQuotaError(totalBytes)
-            : new HttpError(413, 'project_storage_quota_exceeded', '项目存储空间已达到上限')
-        }
-        if (buf.byteLength > 0) {
-          hash.update(buf)
-          if (!ws.write(buf)) {
-            await waitForDrain()
-          }
-        }
-      }
-
-      if (writeStreamError) throw writeStreamError
-      await new Promise<void>((resolve, reject) => {
-        if (writeStreamError) {
-          reject(writeStreamError)
-          return
-        }
-        const onFinish = () => {
-          cleanup()
-          resolve()
-        }
-        const onErr = (err: Error) => {
-          cleanup()
-          reject(err)
-        }
-        const cleanup = () => {
-          ws.off('finish', onFinish)
-          ws.off('error', onErr)
-        }
-        ws.once('finish', onFinish)
-        ws.once('error', onErr)
-        ws.end()
-      })
-
-      const sha256 = hash.digest('hex')
-      if (input.expectedSha256 && input.expectedSha256.toLowerCase() !== sha256) {
-        throw new HttpError(
-          400,
-          'sha256_mismatch',
-          'Uploaded payload SHA-256 does not match X-Sandbox-Sha256 header',
-        )
-      }
-
-      await rename(tempPath, absPath)
-      const storageRelPath = path.relative(this.baseDir, absPath).split(path.sep).join('/')
-      return {
-        storageRelPath,
-        bytes: totalBytes,
-        sha256,
-      }
-    } catch (err) {
-      if (!ws.closed) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 200)
-          ws.once('close', () => {
-            clearTimeout(timer)
-            resolve()
-          })
-          ws.destroy()
-        })
-      }
-      await rm(tempPath, { force: true }).catch(() => {})
-      throw err
+    const stored = await this.provider.putFileFromStream({
+      key,
+      stream: input.stream,
+      contentType: input.contentType,
+      maxBytes: input.maxBytes,
+      maxRemainingBytes: input.maxRemainingProjectBytes,
+      createQuotaError: input.createQuotaError,
+      expectedSha256: input.expectedSha256,
+    })
+    return {
+      storageRelPath: stored.key,
+      bytes: stored.bytes,
+      sha256: stored.sha256,
     }
   }
 
@@ -265,81 +223,71 @@ export class SandboxStorage {
     if (!input.sourceStorageRelPath || !input.sourceStorageRelPath.trim()) {
       return null
     }
-    const area = SandboxAreaSchema.parse(input.area)
-    const validatedRel = SafeRelativePathSchema.parse(input.relativePath)
-    const projectRoot = this.getProjectRootDir(input.subject, input.projectId)
-
-    let srcAbsPath: string
+    const projectPrefix = `${this.buildProjectPrefix(input.subject, input.projectId)}/`
+    let normalizedSourceKey: string
     try {
-      const srcSegments = sanitizeRelativeSegments(input.sourceStorageRelPath)
-      srcAbsPath = resolveContainedPath(this.baseDir, ...srcSegments)
+      normalizedSourceKey = sanitizeRelativeSegments(input.sourceStorageRelPath).join('/')
     } catch {
       return null
     }
 
     // Strict project containment defense-in-depth: source blob MUST live inside THIS project's root
-    const projectPrefix = projectRoot.endsWith(path.sep) ? projectRoot : `${projectRoot}${path.sep}`
-    if (!srcAbsPath.startsWith(projectPrefix)) {
+    if (!normalizedSourceKey.startsWith(projectPrefix)) {
       return null
     }
 
-    let srcStat
+    let head: ObjectHeadResult | null
     try {
-      srcStat = await stat(srcAbsPath)
+      head = await this.provider.headFile(normalizedSourceKey)
     } catch {
       return null
     }
-    if (!srcStat.isFile() || srcStat.size !== input.expectedBytes) {
+    if (!head || head.bytes !== input.expectedBytes) {
       return null
     }
 
-    const areaRoot = resolveContainedPath(projectRoot, area)
-    const safeFileId = sanitizeSegment(input.fileId)
-    const relSegments = sanitizeRelativeSegments(validatedRel)
-    const destAbsPath = resolveContainedPath(areaRoot, safeFileId, ...relSegments)
-    if (destAbsPath === srcAbsPath) {
+    const destKey = this.buildProjectFileKey({
+      subject: input.subject,
+      projectId: input.projectId,
+      area: input.area,
+      fileId: input.fileId,
+      relativePath: input.relativePath,
+    })
+    if (destKey === normalizedSourceKey) {
       return null
     }
 
-    const tempPath = `${destAbsPath}.copy-${randomUUID().slice(0, 8)}`
-    await mkdir(path.dirname(destAbsPath), { recursive: true })
     try {
-      await copyFile(srcAbsPath, tempPath)
-      const destStat = await stat(tempPath)
-      if (!destStat.isFile() || destStat.size !== input.expectedBytes) {
-        await rm(tempPath, { force: true }).catch(() => {})
+      const copied = await this.provider.copyFile({
+        sourceKey: normalizedSourceKey,
+        destinationKey: destKey,
+      })
+      if (copied.bytes !== undefined && copied.bytes !== input.expectedBytes) {
+        await this.provider.deleteFile(copied.key).catch(() => {})
         return null
       }
-      await rename(tempPath, destAbsPath)
-      const storageRelPath = path.relative(this.baseDir, destAbsPath).split(path.sep).join('/')
       return {
-        storageRelPath,
+        storageRelPath: copied.key,
         bytes: input.expectedBytes,
         sha256: input.expectedSourceSha256.toLowerCase(),
       }
     } catch {
-      await rm(tempPath, { force: true }).catch(() => {})
+      await this.provider.deleteFile(destKey).catch(() => {})
       return null
     }
   }
 
   async readStoredFile(storageRelPath: string, expectedSha256?: string): Promise<Uint8Array> {
-    const segments = sanitizeRelativeSegments(storageRelPath)
-    const absPath = resolveContainedPath(this.baseDir, ...segments)
-    let buf: Buffer
-    try {
-      buf = await readFile(absPath)
-    } catch {
-      throw new HttpError(404, 'file_content_missing', 'Stored file payload is unavailable on disk')
-    }
-    const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
-    if (expectedSha256) {
-      const actual = createHash('sha256').update(bytes).digest('hex')
-      if (actual !== expectedSha256) {
-        throw new HttpError(500, 'file_integrity_error', 'Stored file SHA-256 verification failed')
-      }
-    }
-    return bytes
+    return this.provider.getFile(storageRelPath, expectedSha256)
+  }
+
+  async headStoredFile(storageRelPath: string): Promise<ObjectHeadResult | null> {
+    if (!storageRelPath) return null
+    return this.provider.headFile(storageRelPath)
+  }
+
+  async computeStoredFileSha256(storageRelPath: string): Promise<{ bytes: number; sha256: string }> {
+    return this.provider.computeFileSha256(storageRelPath)
   }
 
   async writeSpaceFile(input: {
@@ -349,50 +297,103 @@ export class SandboxStorage {
     filename: string
     data: Uint8Array
     expectedSha256?: string
+    contentType?: string
   }): Promise<StoredFileResult> {
-    const scope = SharedSpaceScopeSchema.parse(input.scope)
-    const sha256 = createHash('sha256').update(input.data).digest('hex')
-
-    if (input.expectedSha256 && input.expectedSha256.toLowerCase() !== sha256) {
-      throw new HttpError(400, 'sha256_mismatch', 'Uploaded payload SHA-256 does not match expected SHA-256 header')
-    }
-
-    const safeFileId = sanitizeSegment(input.fileId)
-    const safeFilename = sanitizeSegment(input.filename)
-    const storedFilename = sanitizeSegment(`${safeFileId}_${safeFilename}`)
-
-    let absPath: string
-    if (scope === 'shared_studio') {
-      absPath = resolveContainedPath(this.baseDir, 'spaces', 'studio', storedFilename)
-    } else {
-      const owner = input.ownerSubject?.trim()
-      if (!owner) {
-        throw new HttpError(400, 'invalid_subject', 'ownerSubject is required for shared_customer files')
-      }
-      const safeSubject = safeEntitySegment(owner, 'tenant')
-      absPath = resolveContainedPath(this.baseDir, 'spaces', 'customers', safeSubject, storedFilename)
-    }
-
-    await mkdir(path.dirname(absPath), { recursive: true })
-    await writeFile(absPath, input.data)
-
-    const storageRelPath = path.relative(this.baseDir, absPath).split(path.sep).join('/')
+    const key = this.buildSpaceFileKey({
+      scope: input.scope,
+      ownerSubject: input.ownerSubject,
+      fileId: input.fileId,
+      filename: input.filename,
+    })
+    const stored = await this.provider.putFile({
+      key,
+      data: input.data,
+      contentType: input.contentType,
+      expectedSha256: input.expectedSha256,
+    })
     return {
-      storageRelPath,
-      bytes: input.data.byteLength,
-      sha256,
+      storageRelPath: stored.key,
+      bytes: stored.bytes,
+      sha256: stored.sha256,
     }
   }
 
   async deleteStoredFile(storageRelPath: string): Promise<void> {
     if (!storageRelPath) return
-    const segments = sanitizeRelativeSegments(storageRelPath)
-    const absPath = resolveContainedPath(this.baseDir, ...segments)
-    await rm(absPath, { force: true })
+    await this.provider.deleteFile(storageRelPath)
   }
 
   async deleteProjectFiles(subject: string, projectId: string): Promise<void> {
-    const projectRoot = this.getProjectRootDir(subject, projectId)
-    await rm(projectRoot, { recursive: true, force: true })
+    const prefix = this.buildProjectPrefix(subject, projectId)
+    await this.provider.deletePrefix(prefix)
+  }
+
+  // ---- Presigned Direct Upload & Multipart Pass-Throughs (S3/COS/OSS/R2) ----
+
+  async createPresignedProjectPutUrl(input: {
+    subject: string
+    projectId: string
+    area: SandboxArea
+    fileId: string
+    relativePath: string
+    contentType?: string
+    contentLength?: number
+    expiresInSeconds?: number
+  }): Promise<PresignedUrlResult> {
+    const key = this.buildProjectFileKey({
+      subject: input.subject,
+      projectId: input.projectId,
+      area: input.area,
+      fileId: input.fileId,
+      relativePath: input.relativePath,
+    })
+    return this.provider.createPresignedPutUrl({
+      key,
+      contentType: input.contentType,
+      contentLength: input.contentLength,
+      expiresInSeconds: input.expiresInSeconds,
+    })
+  }
+
+  async createPresignedStoredFileGetUrl(
+    storageRelPath: string,
+    options: Omit<PresignedUrlOptions, 'key'> = {},
+  ): Promise<PresignedUrlResult> {
+    return this.provider.createPresignedGetUrl({
+      ...options,
+      key: storageRelPath,
+    })
+  }
+
+  async initMultipartProjectUpload(input: {
+    subject: string
+    projectId: string
+    area: SandboxArea
+    fileId: string
+    relativePath: string
+    contentType?: string
+  }): Promise<InitMultipartUploadResult> {
+    const key = this.buildProjectFileKey({
+      subject: input.subject,
+      projectId: input.projectId,
+      area: input.area,
+      fileId: input.fileId,
+      relativePath: input.relativePath,
+    })
+    return this.provider.initMultipartUpload({ key, contentType: input.contentType })
+  }
+
+  async signMultipartPart(input: SignMultipartPartInput): Promise<PresignedUrlResult> {
+    return this.provider.signMultipartPart(input)
+  }
+
+  async completeMultipartUpload(
+    input: CompleteMultipartUploadInput,
+  ): Promise<CompleteMultipartUploadResult> {
+    return this.provider.completeMultipartUpload(input)
+  }
+
+  async abortMultipartUpload(input: AbortMultipartUploadInput): Promise<void> {
+    return this.provider.abortMultipartUpload(input)
   }
 }
