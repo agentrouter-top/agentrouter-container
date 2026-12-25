@@ -8,15 +8,23 @@
 import {
   buildFileDownloadUrl,
   buildFileExportUrl,
+  compileProjectMasterDoc as apiCompileProjectMasterDoc,
   createAnnotation as apiCreateAnnotation,
   fetchFileArrayBuffer,
   fetchSharedFileArrayBuffer,
+  getProjectMasterDoc as apiGetProjectMasterDoc,
   saveDraftFile as apiSaveDraftFile,
   sharedFileContentUrl,
   sharedFileExportUrl,
   updateAnnotation as apiUpdateAnnotation,
 } from './api.js'
 import { formatBytes } from './state.js'
+import {
+  buildMasterDocDisplayModel,
+  buildPreviewContextPayload,
+  mountLinkedMasterDocView,
+  resolveMasterDocModuleForHeading,
+} from '../kit/preview-switcher-kit.js'
 
 export const DEFAULT_ANNOTATION_PRESETS = [
   { id: 'revise', label: '需修订', intent: 'revise', tone: 'accent', requiresComment: false },
@@ -749,6 +757,9 @@ export function createWorkspaceCanvasController({
   resizerEl,
   paneEl,
   canvasRegistry = null,
+  fetchMasterDoc = null,
+  compileMasterDoc = null,
+  autoCheckMasterDoc = false,
   onQuoteToChat,
   onOpenStateChange,
   onShowToast,
@@ -761,14 +772,18 @@ export function createWorkspaceCanvasController({
   onQuotaBlocked,
   onSubmitStaged,
   onClearStaged,
+  onMasterDocLoaded,
 } = {}) {
   let definition = null
   let project = null
+  let chatProjectId = null
   let files = []
   let events = []
   let annotations = []
   let annotationPresets = [...DEFAULT_ANNOTATION_PRESETS]
   let sharedSpaces = { studioFiles: [], customerFiles: [] }
+  let activeMasterDoc = null
+  let masterDocProbeToken = 0
   let activeCanvasRegistry = null
   const localViewers = []
   let catalog = {
@@ -777,6 +792,11 @@ export function createWorkspaceCanvasController({
     bundleMap: new Map(),
     visibleFiles: [],
     projectVisible: [],
+  }
+
+  function resolveStageEl() {
+    if (!paneEl) return null
+    return paneEl.querySelector?.('#workspace-canvas-stage') || paneEl
   }
 
   function registerViewer(viewerDef) {
@@ -876,6 +896,71 @@ export function createWorkspaceCanvasController({
   }
 
   const VIRTUAL_OPS_FILE_ID = '__ops_live_canvas__'
+  const VIRTUAL_MASTER_DOC_ID = '__master_doc_canvas__'
+
+  function isMasterDocAvailable(doc = activeMasterDoc) {
+    return Boolean(doc && doc.available === true && typeof doc.markdown === 'string')
+  }
+
+  function buildVirtualMasterDocFile(doc = activeMasterDoc) {
+    const model = buildMasterDocDisplayModel(doc)
+    const cleanTitle = String(model.title || project?.title || '主文档总稿').trim() || '主文档总稿'
+    return {
+      id: VIRTUAL_MASTER_DOC_ID,
+      filename: cleanTitle.endsWith('.md') ? cleanTitle : `${cleanTitle}.md`,
+      displayTitle: cleanTitle,
+      area: 'deliverables',
+      mimeType: 'text/markdown',
+      bytes: model.markdown.length,
+      version: model.version || null,
+      spaceScope: 'project',
+      scope: 'project',
+      isVirtualMasterDoc: true,
+      masterDoc: doc,
+    }
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    if (typeof document === 'undefined' || !blob) return false
+    const createUrl = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+      ? URL.createObjectURL
+      : null
+    if (!createUrl) return false
+    const url = createUrl(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename || 'master-doc.docx'
+    a.style.display = 'none'
+    document.body?.appendChild?.(a)
+    a.click()
+    a.remove()
+    if (typeof URL.revokeObjectURL === 'function') {
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url)
+        } catch {
+          // ignore
+        }
+      }, 1500)
+    }
+    return true
+  }
+
+  function resolveAnnotationTargetIdForMasterDoc(modulePath = '') {
+    if (modulePath && Array.isArray(files)) {
+      const normPath = String(modulePath).replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()
+      const matched = files.find((f) => {
+        const fp = String(f?.path || f?.filename || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()
+        return fp === normPath || fp.endsWith(`/${normPath}`) || (normPath && normPath.endsWith(`/${fp}`))
+      })
+      if (matched?.id) return matched.id
+    }
+    const deliv = (files || []).find((f) => f?.area === 'deliverables' && f.id)
+    if (deliv?.id) return deliv.id
+    const anyFile = (files || []).find((f) => f?.id)
+    if (anyFile?.id) return anyFile.id
+    return activeMasterDoc?.docId || VIRTUAL_MASTER_DOC_ID
+  }
 
   function findPrimaryPluginArtifact() {
     const primaryNames = Array.isArray(definition?.canvasPolicy?.primaryArtifactFilenames)
@@ -1137,9 +1222,12 @@ export function createWorkspaceCanvasController({
     activeBodyHost = null
     fileTabsResizeObserver?.disconnect()
     fileTabsResizeObserver = null
+    const stageEl = resolveStageEl()
     if (paneEl) {
       paneEl.classList.remove('is-diff-active')
-      paneEl.replaceChildren()
+    }
+    if (stageEl) {
+      stageEl.replaceChildren()
     }
     syncOpenClasses()
     return true
@@ -1200,6 +1288,9 @@ export function createWorkspaceCanvasController({
   }
 
   function findKnownFileById(fileId) {
+    if (fileId === VIRTUAL_MASTER_DOC_ID) {
+      return isMasterDocAvailable() ? buildVirtualMasterDocFile() : null
+    }
     if (fileId === VIRTUAL_OPS_FILE_ID) {
       const realPrimary = findPrimaryPluginArtifact()
       if (realPrimary) return realPrimary
@@ -1219,6 +1310,12 @@ export function createWorkspaceCanvasController({
     if (!fileOrId) return null
     if (typeof fileOrId === 'string') {
       return findKnownFileById(fileOrId)
+    }
+    if (fileOrId.isVirtualMasterDoc || fileOrId.id === VIRTUAL_MASTER_DOC_ID) {
+      if (fileOrId.masterDoc && fileOrId.masterDoc.available === true) {
+        return buildVirtualMasterDocFile(fileOrId.masterDoc)
+      }
+      return isMasterDocAvailable() ? buildVirtualMasterDocFile() : null
     }
     if (fileOrId.isVirtualOpsCanvas || fileOrId.id === VIRTUAL_OPS_FILE_ID) {
       return findKnownFileById(VIRTUAL_OPS_FILE_ID) || buildVirtualOpsCanvasFile()
@@ -1374,6 +1471,25 @@ export function createWorkspaceCanvasController({
             },
           ]
 
+      if (isMasterDocAvailable()) {
+        const mFile = buildVirtualMasterDocFile()
+        if (!tabGroups.some((g) => g.versions.some((v) => v.file.id === VIRTUAL_MASTER_DOC_ID))) {
+          tabGroups = [
+            {
+              groupKey: VIRTUAL_MASTER_DOC_ID,
+              label: mFile.displayTitle || mFile.filename,
+              shortLabel: mFile.displayTitle || stripVersionFromBasename(mFile.filename),
+              area: 'deliverables',
+              spaceScope: 'project',
+              isVirtualMasterDoc: true,
+              latest: { file: mFile },
+              versions: [{ file: mFile, versionLabel: mFile.version || '主文档' }],
+            },
+            ...tabGroups,
+          ]
+        }
+      }
+
       if (hasLiveOpsSignalContext() && !findPrimaryPluginArtifact()) {
         const vFile = buildVirtualOpsCanvasFile()
         if (!tabGroups.some((g) => g.versions.some((v) => v.file.id === VIRTUAL_OPS_FILE_ID))) {
@@ -1438,7 +1554,12 @@ export function createWorkspaceCanvasController({
 
         tab.append(dot, lbl)
 
-        if (gScope === 'shared_customer') {
+        if (g.isVirtualMasterDoc || g.latest?.file?.isVirtualMasterDoc) {
+          const mBadge = document.createElement('span')
+          mBadge.className = 'canvas-tab-space-pill is-master-doc'
+          mBadge.textContent = '主文档'
+          tab.appendChild(mBadge)
+        } else if (gScope === 'shared_customer') {
           const sBadge = document.createElement('span')
           sBadge.className = 'canvas-tab-space-pill is-shared-customer'
           sBadge.textContent = '共享'
@@ -1560,8 +1681,9 @@ export function createWorkspaceCanvasController({
   }
 
   function renderPaneShell(targetFile) {
-    if (!paneEl) return null
-    paneEl.replaceChildren()
+    const stageEl = resolveStageEl()
+    if (!paneEl || !stageEl) return null
+    stageEl.replaceChildren()
     paneEl.classList.toggle('is-diff-active', isDiffModeActive)
 
     const headerInfo = buildHeaderShell(targetFile, null)
@@ -1576,7 +1698,7 @@ export function createWorkspaceCanvasController({
 
     activeHeaderEl = headerInfo.header
     activeBodyHost = bodyHost
-    paneEl.append(headerInfo.header, workspaceShell)
+    stageEl.append(headerInfo.header, workspaceShell)
 
     return {
       bodyHost,
@@ -1814,16 +1936,64 @@ export function createWorkspaceCanvasController({
       showToast: (msg, tone) => onShowToast?.(msg, tone),
       createAnnotation: async ({ anchor, presetId, comment, metadata }) => {
         if (!project) throw new Error('请先进入项目再添加批注')
+        const sectionTitle =
+          metadata?.sectionTitle || anchor?.locator?.sectionTitle || ''
+        const resolvedMod =
+          !metadata?.moduleId && isMasterDocAvailable()
+            ? resolveMasterDocModuleForHeading({
+                sourceMap: activeMasterDoc?.sourceMap,
+                sectionTitle,
+              })
+            : null
+        const moduleId =
+          metadata?.moduleId ||
+          anchor?.locator?.custom?.moduleId ||
+          resolvedMod?.moduleId ||
+          undefined
+        const modulePath =
+          metadata?.modulePath ||
+          anchor?.locator?.custom?.modulePath ||
+          resolvedMod?.path ||
+          undefined
+        const previewCtx = buildPreviewContextPayload({
+          previewProjectId: project.id,
+          previewProjectTitle: project.title,
+          moduleId,
+          modulePath,
+          sectionTitle,
+          fileId: anchor?.targetId || target.id,
+          filename: target.filename,
+          chatProjectId,
+        })
+        const enrichedMetadata = {
+          ...(metadata || {}),
+          ...previewCtx,
+        }
+        const enrichedAnchor = anchor
+          ? {
+              ...anchor,
+              locator: {
+                ...(anchor.locator || {}),
+                ...(sectionTitle ? { sectionTitle } : {}),
+                custom: {
+                  ...(anchor.locator?.custom || {}),
+                  previewProjectId: project.id,
+                  ...(moduleId ? { moduleId } : {}),
+                  ...(modulePath ? { modulePath } : {}),
+                },
+              },
+            }
+          : anchor
         const res = await apiCreateAnnotation(project.id, {
-          anchor,
+          anchor: enrichedAnchor,
           presetId,
           comment,
-          metadata,
+          metadata: enrichedMetadata,
         })
         if (res?.annotation) {
           upsertAnnotation(res.annotation)
         }
-        onAnnotationCreated?.(res)
+        onAnnotationCreated?.({ ...res, previewContext: previewCtx })
         return res
       },
       updateAnnotation: async (annotationId, patch) => {
@@ -1867,13 +2037,26 @@ export function createWorkspaceCanvasController({
       onAnnotationClick: (annotation) => {
         onFocusTimelineEvent?.(annotation?.resolutionSeq || annotation?.eventSeq, annotation)
       },
-      quoteToChat: ({ fileId, filename, sectionTitle, selectedText }) => {
+      quoteToChat: ({ fileId, filename, sectionTitle, selectedText, moduleId, modulePath }) => {
+        const resolvedMod =
+          !moduleId && isMasterDocAvailable()
+            ? resolveMasterDocModuleForHeading({
+                sourceMap: activeMasterDoc?.sourceMap,
+                sectionTitle,
+              })
+            : null
+        const finalModuleId = moduleId || resolvedMod?.moduleId || undefined
+        const finalModulePath = modulePath || resolvedMod?.path || undefined
         onQuoteToChat?.({
           fileId: fileId || target.id,
           filename: filename || target.filename,
           sectionTitle: sectionTitle || '',
           selectedText: String(selectedText || '').trim(),
           spaceScope: targetScope,
+          previewProjectId: project?.id || null,
+          previewProjectTitle: project?.title || '',
+          ...(finalModuleId ? { moduleId: finalModuleId } : {}),
+          ...(finalModulePath ? { modulePath: finalModulePath } : {}),
         })
         if (window.innerWidth < 1024) {
           void close()
@@ -1882,9 +2065,79 @@ export function createWorkspaceCanvasController({
     }
 
     try {
-      const mountResult = matchedViewer
-        ? await matchedViewer.mount(shell.bodyHost, ctx)
-        : mountFallbackViewer(shell.bodyHost, ctx)
+      let mountResult
+      if (target.isVirtualMasterDoc && isMasterDocAvailable(target.masterDoc || activeMasterDoc)) {
+        const docPayload = target.masterDoc || activeMasterDoc
+        mountResult = mountLinkedMasterDocView(shell.bodyHost, {
+          project,
+          masterDoc: docPayload,
+          toolbarActionsEl: shell.actionsSlot,
+          annotations,
+          annotationPresets,
+          onShowToast: (msg, tone) => onShowToast?.(msg, tone),
+          onCompileDocx: async ({ projectId: pid, manifestPath }) => {
+            const targetPid = pid || project?.id
+            if (!targetPid) throw new Error('请先选择工程')
+            const compileFn =
+              typeof compileMasterDoc === 'function'
+                ? compileMasterDoc
+                : apiCompileProjectMasterDoc
+            const compiled = await compileFn(targetPid, { manifestPath })
+            triggerBlobDownload(compiled.blob, compiled.filename)
+            onShowToast?.(`已编译并导出 Word：${compiled.filename}`, 'ok', 3400)
+            return compiled
+          },
+          onDiscussSection: ({ previewProjectId, previewProjectTitle, moduleId, path: modPath, sectionTitle, filename }) => {
+            onQuoteToChat?.({
+              fileId: resolveAnnotationTargetIdForMasterDoc(modPath),
+              filename: filename || target.filename,
+              sectionTitle: sectionTitle || '',
+              selectedText: '',
+              spaceScope: 'project',
+              previewProjectId: previewProjectId || project?.id || null,
+              previewProjectTitle: previewProjectTitle || project?.title || '',
+              ...(moduleId ? { moduleId } : {}),
+              ...(modPath ? { modulePath: modPath } : {}),
+            })
+            if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+              void close()
+            }
+          },
+          onAnnotateSection: async ({ preset, moduleId, sectionTitle, path: modPath, exact }) => {
+            const targetId = resolveAnnotationTargetIdForMasterDoc(modPath)
+            const res = await ctx.createAnnotation({
+              anchor: {
+                targetKind: 'file',
+                targetId,
+                ...(docPayload.version ? { version: docPayload.version } : {}),
+                locator: {
+                  kind: 'text_quote',
+                  exact: exact || sectionTitle || docPayload.title || '章节标记',
+                  sectionTitle: sectionTitle || '',
+                  custom: {
+                    previewProjectId: project?.id || null,
+                    ...(moduleId ? { moduleId } : {}),
+                    ...(modPath ? { modulePath: modPath } : {}),
+                  },
+                },
+              },
+              presetId: preset?.id || 'revise',
+              metadata: {
+                previewProjectId: project?.id || null,
+                ...(moduleId ? { moduleId } : {}),
+                ...(modPath ? { modulePath: modPath } : {}),
+                sectionTitle: sectionTitle || '',
+              },
+            })
+            onShowToast?.(`已标记「${sectionTitle || preset?.label || '章节'}」并附带工程定位`)
+            return res
+          },
+        })
+      } else {
+        mountResult = matchedViewer
+          ? await matchedViewer.mount(shell.bodyHost, ctx)
+          : mountFallbackViewer(shell.bodyHost, ctx)
+      }
 
       if (token !== openToken) {
         if (mountResult && typeof mountResult.destroy === 'function') {
@@ -1945,7 +2198,9 @@ export function createWorkspaceCanvasController({
     annotations = Array.isArray(nextAnnotations) ? [...nextAnnotations] : []
     if (isOpen && activeFile && activeViewerHandle?.setAnnotations) {
       activeViewerHandle.setAnnotations(
-        prefersAllAnnotationsForRecipe() ? annotations : getAnnotationsForFile(activeFile),
+        activeFile.isVirtualMasterDoc || prefersAllAnnotationsForRecipe()
+          ? annotations
+          : getAnnotationsForFile(activeFile),
       )
     }
   }
@@ -1960,23 +2215,144 @@ export function createWorkspaceCanvasController({
     }
     if (isOpen && activeFile && activeViewerHandle?.setAnnotations) {
       activeViewerHandle.setAnnotations(
-        prefersAllAnnotationsForRecipe() ? annotations : getAnnotationsForFile(activeFile),
+        activeFile.isVirtualMasterDoc || prefersAllAnnotationsForRecipe()
+          ? annotations
+          : getAnnotationsForFile(activeFile),
       )
     }
+  }
+
+  async function loadMasterDoc(projectId, { autoOpen = false, manifestPath } = {}) {
+    const pid = projectId || project?.id
+    if (!pid) return null
+    const fetchFn =
+      typeof fetchMasterDoc === 'function'
+        ? fetchMasterDoc
+        : typeof globalThis.fetch === 'function'
+          ? apiGetProjectMasterDoc
+          : null
+    if (!fetchFn) return null
+    const probeSeq = ++masterDocProbeToken
+    try {
+      const doc = await fetchFn(pid, manifestPath ? { manifestPath } : undefined)
+      if (probeSeq !== masterDocProbeToken || project?.id !== pid) {
+        return doc || null
+      }
+      activeMasterDoc = doc && doc.available === true ? doc : null
+      onMasterDocLoaded?.(pid, doc || { available: false })
+      if (isMasterDocAvailable(activeMasterDoc)) {
+        if (autoOpen || (!activeFile && isOpen)) {
+          await openFile(buildVirtualMasterDocFile(activeMasterDoc))
+        } else if (isOpen && activeHeaderEl && activeFile) {
+          refreshHeaderInPlace(activeFile)
+        }
+      }
+      return doc || { available: false }
+    } catch {
+      // Fail-soft when /master-doc returns 404 or is unavailable
+      if (probeSeq === masterDocProbeToken && project?.id === pid) {
+        activeMasterDoc = null
+      }
+      return { available: false }
+    }
+  }
+
+  function openEmptyProjectPreview(targetProject = project) {
+    openToken += 1
+    unmountActiveViewer()
+    clearUpdateBanner()
+    isDiffModeActive = false
+    activeFile = null
+    isOpen = true
+    syncOpenClasses()
+
+    const shell = renderPaneShell(null)
+    if (!shell) return false
+
+    const card = document.createElement('div')
+    card.className = 'canvas-fallback-card'
+
+    const badge = document.createElement('div')
+    badge.className = 'canvas-fallback-badge'
+    badge.textContent = targetProject?.archivedAt ? '已归档工程' : '工程预览'
+
+    const title = document.createElement('h3')
+    title.className = 'canvas-fallback-title'
+    title.textContent = targetProject?.title || '未命名工程'
+
+    const meta = document.createElement('p')
+    meta.className = 'canvas-fallback-meta'
+    meta.textContent =
+      '当前工程暂无可预览的主文档或文件，您可以打开项目空间上传资料，或在上方标签栏切换预览其他工程。'
+
+    const openSpaceBtn = document.createElement('button')
+    openSpaceBtn.type = 'button'
+    openSpaceBtn.className = 'btn btn-secondary btn-touch'
+    openSpaceBtn.textContent = '打开项目空间'
+    openSpaceBtn.addEventListener('click', () => {
+      onOpenSpaceDrawer?.('project')
+    })
+
+    card.append(badge, title, meta, openSpaceBtn)
+    shell.bodyHost.replaceChildren(card)
+    return true
+  }
+
+  async function switchPreviewProject(
+    nextProject,
+    { files: nextFiles, events: nextEvents, annotations: nextAnnotations, masterDoc: nextMasterDoc, chatProjectId: nextChatId } = {},
+  ) {
+    const resolvedProject =
+      typeof nextProject === 'string' ? { id: nextProject, title: nextProject } : nextProject
+    if (!resolvedProject?.id) return false
+
+    if (activeViewerHandle?.hasUnsavedChanges?.()) {
+      await flushUnsavedDraft()
+    }
+
+    setProjectContext({
+      project: resolvedProject,
+      ...(nextChatId !== undefined ? { chatProjectId: nextChatId } : {}),
+      files: nextFiles ?? [],
+      events: nextEvents ?? [],
+      annotations: nextAnnotations ?? [],
+      masterDoc: nextMasterDoc !== undefined ? nextMasterDoc : null,
+      preserveOpenOnSwitch: true,
+    })
+
+    let resolvedMaster = nextMasterDoc !== undefined ? nextMasterDoc : null
+    if (nextMasterDoc === undefined) {
+      resolvedMaster = await loadMasterDoc(resolvedProject.id, { autoOpen: false })
+    }
+
+    if (isMasterDocAvailable(resolvedMaster)) {
+      return openFile(buildVirtualMasterDocFile(resolvedMaster))
+    }
+    const fallbackFile = getDefaultOpenFile()
+    if (fallbackFile) {
+      return openFile(fallbackFile)
+    }
+    return openEmptyProjectPreview(resolvedProject)
   }
 
   function setProjectContext({
     definition: nextDefinition,
     project: nextProject,
+    chatProjectId: nextChatProjectId,
     isExplicitOperator: nextIsExplicitOperator,
     files: nextFiles = [],
     events: nextEvents = [],
     sharedSpaces: nextSharedSpaces,
     annotations: nextAnnotations,
     annotationPresets: nextPresets,
+    masterDoc: nextMasterDoc,
+    preserveOpenOnSwitch = false,
   }) {
     const prevProjectId = project?.id || null
     const nextProjectId = nextProject?.id || null
+    if (nextChatProjectId !== undefined) {
+      chatProjectId = nextChatProjectId || null
+    }
     if (nextIsExplicitOperator !== undefined) {
       isExplicitOperator = Boolean(nextIsExplicitOperator)
     }
@@ -2001,6 +2377,11 @@ export function createWorkspaceCanvasController({
     } else if (prevProjectId !== nextProjectId) {
       annotations = []
     }
+    if (nextMasterDoc !== undefined) {
+      activeMasterDoc = nextMasterDoc && nextMasterDoc.available === true ? nextMasterDoc : null
+    } else if (prevProjectId !== nextProjectId) {
+      activeMasterDoc = null
+    }
     if (nextSharedSpaces) {
       sharedSpaces = {
         studioFiles: Array.isArray(nextSharedSpaces.studioFiles) ? nextSharedSpaces.studioFiles : [],
@@ -2014,8 +2395,16 @@ export function createWorkspaceCanvasController({
       for (const key of [...bufferCache.keys()]) {
         if (key.startsWith('project:')) bufferCache.delete(key)
       }
-      if (isOpen && activeFile && !isSharedSpaceScope(resolveFileSpaceScope(activeFile))) {
+      if (
+        !preserveOpenOnSwitch &&
+        isOpen &&
+        activeFile &&
+        !isSharedSpaceScope(resolveFileSpaceScope(activeFile))
+      ) {
         close()
+      }
+      if (nextProjectId && nextMasterDoc === undefined && (autoCheckMasterDoc || typeof fetchMasterDoc === 'function')) {
+        void loadMasterDoc(nextProjectId, { autoOpen: false })
       }
       return
     }
@@ -2025,6 +2414,16 @@ export function createWorkspaceCanvasController({
     }
 
     if (isOpen && activeFile) {
+      if (activeFile.isVirtualMasterDoc) {
+        if (!isMasterDocAvailable()) {
+          const fallback = getDefaultOpenFile()
+          if (fallback) void openFile(fallback)
+          else close()
+        } else if (activeViewerHandle?.setAnnotations && Array.isArray(nextAnnotations)) {
+          activeViewerHandle.setAnnotations(annotations)
+        }
+        return
+      }
       if (activeFile.isVirtualOpsCanvas) {
         const realPrimary = findPrimaryPluginArtifact()
         if (realPrimary) {
@@ -2085,6 +2484,13 @@ export function createWorkspaceCanvasController({
   }
 
   function getDefaultOpenFile() {
+    if (
+      isMasterDocAvailable() &&
+      definition?.canvasPluginId !== 'ops-canvas' &&
+      definition?.canvasPluginId !== 'sheet'
+    ) {
+      return buildVirtualMasterDocFile()
+    }
     const primaryArtifact = findPrimaryPluginArtifact()
     if (primaryArtifact && isFilePreviewableForController(primaryArtifact)) {
       return primaryArtifact
@@ -2210,13 +2616,14 @@ export function createWorkspaceCanvasController({
     actions.append(diffBtn, switchBtn, closeBtn)
     banner.append(msg, actions)
     activeUpdateBannerEl = banner
+    const stageEl = resolveStageEl() || paneEl
     const shellNode = activeBodyHost?.parentNode
-    if (shellNode && shellNode.parentNode === paneEl) {
-      paneEl.insertBefore(banner, shellNode)
-    } else if (activeBodyHost && activeBodyHost.parentNode === paneEl) {
-      paneEl.insertBefore(banner, activeBodyHost)
+    if (shellNode && shellNode.parentNode === stageEl) {
+      stageEl.insertBefore(banner, shellNode)
+    } else if (activeBodyHost && activeBodyHost.parentNode === stageEl) {
+      stageEl.insertBefore(banner, activeBodyHost)
     } else {
-      paneEl.appendChild(banner)
+      stageEl.appendChild(banner)
     }
   }
 
@@ -2232,6 +2639,16 @@ export function createWorkspaceCanvasController({
     setCanvasActivity,
     notifyFileUpdated,
     invalidateBufferCache,
+    loadMasterDoc,
+    getMasterDoc: () => activeMasterDoc,
+    openMasterDoc: (docOverride) => {
+      const doc = docOverride || activeMasterDoc
+      if (!isMasterDocAvailable(doc)) return Promise.resolve(false)
+      if (docOverride) activeMasterDoc = docOverride
+      return openFile(buildVirtualMasterDocFile(doc))
+    },
+    switchPreviewProject,
+    openEmptyProjectPreview,
     registerViewer,
     unregisterViewer,
     listViewers,
@@ -2251,6 +2668,7 @@ export function createWorkspaceCanvasController({
     hasUnsavedChanges,
     isOpen: () => isOpen,
     getActiveFile: () => activeFile,
+    getPreviewProject: () => project,
     getActiveViewerHandle: () => activeViewerHandle,
     getPreviewableFiles,
     getDefaultOpenFile,

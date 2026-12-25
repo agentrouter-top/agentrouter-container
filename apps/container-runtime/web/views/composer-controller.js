@@ -3,10 +3,18 @@
 import * as api from '../modules/api.js'
 import { createDropUploadController } from '../kit/drop-upload-kit.js'
 import {
+  buildPreviewContextPayload,
+  isActiveProjectLimitError,
+} from '../kit/preview-switcher-kit.js'
+import {
   computeFrontdeskWaiting,
   getActiveStagedAnnotations,
   getActiveStagedFiles,
+  getChatProjectId,
+  getPreviewProject,
+  getPreviewProjectId,
   isManualReleaseProject,
+  isPreviewDetachedFromChat,
   isProjectClosed,
   isProjectQuotaBlocked,
   state,
@@ -123,6 +131,7 @@ export function createComposerController(ctx) {
           format: entry.format || 'plain',
           attachments,
           quote: entry.quote || undefined,
+          previewContext: entry.previewContext || undefined,
           idempotencyKey: entry.idempotencyKey,
         })
       } catch (sendErr) {
@@ -216,11 +225,25 @@ export function createComposerController(ctx) {
     const finalBody = activeQuote ? buildQuotedMessageBody(baseBody, activeQuote) : baseBody
     const format = activeQuote ? 'markdown' : 'plain'
 
-    let targetProjectId = state.activeProjectId || null
+    let targetProjectId = getChatProjectId()
     let isNewlyCreated = false
     const uploadedAttachments = []
     let remainingPending = [...pending]
     const sendStartedAt = state.coordinatorReceiptState?.startedAt || new Date().toISOString()
+
+    const previewContext =
+      activeQuote?.previewProjectId || activeQuote?.moduleId || activeQuote?.sectionTitle || isPreviewDetachedFromChat()
+        ? buildPreviewContextPayload({
+            previewProjectId: activeQuote?.previewProjectId || getPreviewProjectId(),
+            previewProjectTitle: activeQuote?.previewProjectTitle || getPreviewProject()?.title || '',
+            moduleId: activeQuote?.moduleId || null,
+            modulePath: activeQuote?.modulePath || '',
+            sectionTitle: activeQuote?.sectionTitle || '',
+            fileId: activeQuote?.fileId || null,
+            filename: activeQuote?.filename || '',
+            chatProjectId: targetProjectId,
+          })
+        : undefined
 
     if (targetProjectId && !isManualReleaseProject(state.activeProject)) {
       state.awaitingFrontdesk = true
@@ -271,6 +294,7 @@ export function createComposerController(ctx) {
           format,
           attachments: uploadedAttachments,
           quote: activeQuote || undefined,
+          previewContext,
           stagedAnnotationIds,
           stagedFileIds,
           idempotencyKey,
@@ -280,6 +304,16 @@ export function createComposerController(ctx) {
       } catch (sendErr) {
         state.awaitingFrontdesk = false
         state.coordinatorReceiptState = null
+        if (isActiveProjectLimitError(sendErr)) {
+          if (el('chat-input') && body) {
+            el('chat-input').value = body
+          }
+          if (activeQuote) {
+            ctx.setComposerQuote(activeQuote)
+          }
+          ctx.handleActiveProjectLimitError?.(sendErr)
+          return
+        }
         if (isQuotaGateError(sendErr)) {
           if (el('chat-input') && body) {
             el('chat-input').value = body
@@ -383,6 +417,7 @@ export function createComposerController(ctx) {
           attachments: uploadedAttachments,
           pendingFiles: remainingPending,
           quote: activeQuote,
+          previewContext,
           idempotencyKey,
           isVoice: false,
           errorMessage: sendErr?.message || '发送失败，请重试',
@@ -443,10 +478,23 @@ export function createComposerController(ctx) {
       : `[语音消息 ${sec}"]`
     const format = activeQuote ? 'markdown' : 'plain'
 
-    let targetProjectId = state.activeProjectId || null
+    let targetProjectId = getChatProjectId()
     let isNewlyCreated = false
     const uploadedAttachments = []
     const sendStartedAt = state.coordinatorReceiptState?.startedAt || new Date().toISOString()
+    const previewContext =
+      activeQuote?.previewProjectId || activeQuote?.moduleId || activeQuote?.sectionTitle || isPreviewDetachedFromChat()
+        ? buildPreviewContextPayload({
+            previewProjectId: activeQuote?.previewProjectId || getPreviewProjectId(),
+            previewProjectTitle: activeQuote?.previewProjectTitle || getPreviewProject()?.title || '',
+            moduleId: activeQuote?.moduleId || null,
+            modulePath: activeQuote?.modulePath || '',
+            sectionTitle: activeQuote?.sectionTitle || '',
+            fileId: activeQuote?.fileId || null,
+            filename: activeQuote?.filename || '',
+            chatProjectId: targetProjectId,
+          })
+        : undefined
 
     try {
       let res = null
@@ -472,10 +520,16 @@ export function createComposerController(ctx) {
           body: voiceBody,
           format,
           quote: activeQuote || undefined,
+          previewContext,
           attachments: uploadedAttachments,
           idempotencyKey,
         })
       } catch (sendErr) {
+        if (isActiveProjectLimitError(sendErr)) {
+          if (activeQuote) ctx.setComposerQuote(activeQuote)
+          ctx.handleActiveProjectLimitError?.(sendErr)
+          return
+        }
         if (isQuotaGateError(sendErr)) {
           if (activeQuote) ctx.setComposerQuote(activeQuote)
           if (targetProjectId && isNewlyCreated && !state.activeProjectId) {
@@ -512,6 +566,7 @@ export function createComposerController(ctx) {
           voiceMimeType: mimeType,
           durationMs,
           quote: activeQuote,
+          previewContext,
           idempotencyKey,
           isVoice: true,
           errorMessage: sendErr?.message || '语音发送失败，请重试',

@@ -6,6 +6,7 @@ import * as api from '../modules/api.js'
 import { describeSelectedFiles, renderQuickUploadView } from '../modules/account-drawer.js'
 import { createDropUploadController } from '../kit/drop-upload-kit.js'
 import { isManualReleaseProject, state } from '../modules/state.js'
+import { isActiveProjectLimitError } from '../kit/preview-switcher-kit.js'
 import { getMaxProjectStorageBytes, getMaxUploadFileBytes } from './project-actions.js'
 import { el } from './shell-ui.js'
 
@@ -164,6 +165,9 @@ export function createQuickUploadView(ctx) {
         ctx.showToast(uploadRes.feedback.text)
       }
     } catch (err) {
+      if (isActiveProjectLimitError(err)) {
+        ctx.handleActiveProjectLimitError?.(err)
+      }
       if (errEl) {
         errEl.textContent = err.message
         errEl.classList.remove('hidden')
