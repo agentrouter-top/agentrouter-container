@@ -4,6 +4,7 @@
 //   POST /api(/container/v1)/shares/:token/unlock, GET|HEAD /api(/container/v1)/shares/:token/content,
 //   GET|HEAD /api(/container/v1)/shares/:token/export?format=docx
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import path from 'node:path'
 import { parseCookies } from '../auth.ts'
 import {
   createProjectShareLink,
@@ -15,6 +16,7 @@ import {
   shareAccessCookieName,
   unlockPublicShare,
 } from '../domains/personal-space/share-links-repo.ts'
+import { DANGEROUS_SPACE_EXTENSIONS, DANGEROUS_SPACE_MIMES } from '../domains/shared/types.ts'
 import { HttpError } from '../errors.ts'
 import {
   decodePathParam,
@@ -27,6 +29,30 @@ import {
   type CustomerRouteIdentity,
   type RouteContext,
 } from './helpers.ts'
+
+const EXTRA_SCRIPTABLE_EXTENSIONS = new Set(['.xml', '.xsl', '.xslt', '.mhtml', '.mht', '.swf'])
+const EXTRA_SCRIPTABLE_MIMES = new Set([
+  'text/xml',
+  'application/xml',
+  'application/xslt+xml',
+  'text/xsl',
+  'application/x-shockwave-flash',
+])
+
+function isActiveOrScriptableContent(filename: string, mimeType: string): boolean {
+  const ext = path.posix.extname(String(filename || '').trim().toLowerCase())
+  if (ext && (DANGEROUS_SPACE_EXTENSIONS.has(ext) || EXTRA_SCRIPTABLE_EXTENSIONS.has(ext))) {
+    return true
+  }
+  const baseMime = String(mimeType || '')
+    .split(';')[0]
+    ?.trim()
+    .toLowerCase() ?? ''
+  if (baseMime && (DANGEROUS_SPACE_MIMES.has(baseMime) || EXTRA_SCRIPTABLE_MIMES.has(baseMime))) {
+    return true
+  }
+  return false
+}
 
 async function extractShareAccessToken(
   ctx: RouteContext,
@@ -157,10 +183,16 @@ export async function tryRoutePublicShares(
       sessionSecret: config.sessionSecret,
     })
 
+    const isActiveContent = isActiveOrScriptableContent(content.filename, content.mimeType)
     const effectiveUrl = new URL(url.toString())
-    if (effectiveUrl.searchParams.get('download') !== '1') {
+    if (isActiveContent) {
+      effectiveUrl.searchParams.delete('inline')
+      effectiveUrl.searchParams.set('download', '1')
+    } else if (effectiveUrl.searchParams.get('download') !== '1') {
       effectiveUrl.searchParams.set('inline', '1')
     }
+
+    res.setHeader('Content-Security-Policy', 'sandbox')
     res.setHeader('Cache-Control', 'private, no-store')
     await serveByteStreamWithRange(
       req,
@@ -169,7 +201,7 @@ export async function tryRoutePublicShares(
       effectiveUrl,
       {
         filename: content.filename,
-        mimeType: content.mimeType,
+        mimeType: isActiveContent ? 'application/octet-stream' : content.mimeType,
         sha256: content.sha256,
       },
       content.bytes,
@@ -189,6 +221,7 @@ export async function tryRoutePublicShares(
       accessToken,
       sessionSecret: config.sessionSecret,
     })
+    res.setHeader('Cache-Control', 'private, no-store')
     await serveDocxExportResponse(
       res,
       method,

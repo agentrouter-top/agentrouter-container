@@ -386,9 +386,11 @@ describe('Personal Preferences Doc (`偏好与规范.md`) & Read-Only Share Link
       expect(pubView.marginNotes[0]!.comment).toContain('1.22')
       expect(pubView.marginNotes[0]!.createdBy).toBeUndefined()
 
-      // Public content streaming (inline, nosniff, Range 206, ?download=1, DOCX export)
+      // Public content streaming (inline, CSP sandbox, nosniff, private no-store, Range 206, ?download=1, DOCX export)
       const pubContentRes = await fetch(`${base}/api/shares/${docShare.token}/content`)
       expect(pubContentRes.status).toBe(200)
+      expect(pubContentRes.headers.get('content-security-policy')).toBe('sandbox')
+      expect(pubContentRes.headers.get('cache-control')).toContain('no-store')
       expect(pubContentRes.headers.get('x-content-type-options')).toBe('nosniff')
       expect(pubContentRes.headers.get('content-disposition')).toContain('inline')
       expect(await pubContentRes.text()).toBe(docMarkdown)
@@ -404,9 +406,74 @@ describe('Personal Preferences Doc (`偏好与规范.md`) & Read-Only Share Link
 
       const pubDocxRes = await fetch(`${base}/api/shares/${docShare.token}/export?format=docx`)
       expect(pubDocxRes.status).toBe(200)
+      expect(pubDocxRes.headers.get('cache-control')).toContain('no-store')
       const docxBytes = Buffer.from(await pubDocxRes.arrayBuffer())
       expect(docxBytes[0]).toBe(0x50)
       expect(docxBytes[1]).toBe(0x4b)
+
+      // 2b. Stored-XSS defense on active/scriptable deliverables (.html, .svg, .xml):
+      //     MUST ALWAYS return CSP: sandbox, Content-Disposition: attachment (even with ?inline=1!),
+      //     and neutralized Content-Type: application/octet-stream (NEVER text/html or image/svg+xml)
+      for (const activeCase of [
+        { name: 'evil.html', mime: 'text/html; charset=utf-8', body: '<script>alert(1)</script>' },
+        { name: 'evil.svg', mime: 'image/svg+xml', body: '<svg onload="alert(1)"/>' },
+        { name: 'payload.xml', mime: 'application/xml', body: '<?xml version="1.0"?><x/>' },
+      ]) {
+        const upActiveRes = await fetch(`${base}/api/bridge/v1/projects/${project.id}/sandbox/files`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${bridgeToken}`,
+            'Content-Type': activeCase.mime,
+            'X-Sandbox-Area': 'deliverables',
+            'X-Sandbox-Path': encodeURIComponent(activeCase.name),
+            'X-Sandbox-Filename': encodeURIComponent(activeCase.name),
+            'X-Sandbox-Mime-Type': activeCase.mime,
+          },
+          body: Buffer.from(activeCase.body, 'utf8'),
+        })
+        expect(upActiveRes.status).toBe(201)
+        const { file: activeFile } = (await upActiveRes.json()) as { file: { id: string } }
+        const activeShareRes = await fetch(`${base}/api/projects/${project.id}/shares`, {
+          method: 'POST',
+          headers: { ...hdrA, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scope: 'doc', fileId: activeFile.id }),
+        })
+        expect(activeShareRes.status).toBe(201)
+        const { token: activeTok } = (await activeShareRes.json()) as { token: string }
+        const fetchedActive = await fetch(`${base}/api/shares/${activeTok}/content?inline=1`)
+        expect(fetchedActive.status).toBe(200)
+        expect(fetchedActive.headers.get('content-security-policy')).toBe('sandbox')
+        expect(fetchedActive.headers.get('x-content-type-options')).toBe('nosniff')
+        expect(fetchedActive.headers.get('cache-control')).toBe('private, no-store')
+        expect(fetchedActive.headers.get('content-disposition')).toContain('attachment')
+        expect(fetchedActive.headers.get('content-type')).toBe('application/octet-stream')
+      }
+
+      // Verify native .docx /export also carries private, no-store Cache-Control
+      const upNativeDocxRes = await fetch(`${base}/api/bridge/v1/projects/${project.id}/sandbox/files`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bridgeToken}`,
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'X-Sandbox-Area': 'deliverables',
+          'X-Sandbox-Path': encodeURIComponent('native.docx'),
+          'X-Sandbox-Filename': encodeURIComponent('native.docx'),
+          'X-Sandbox-Mime-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        },
+        body: docxBytes,
+      })
+      expect(upNativeDocxRes.status).toBe(201)
+      const { file: nativeDocxFile } = (await upNativeDocxRes.json()) as { file: { id: string } }
+      const nativeShareRes = await fetch(`${base}/api/projects/${project.id}/shares`, {
+        method: 'POST',
+        headers: { ...hdrA, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'doc', fileId: nativeDocxFile.id }),
+      })
+      expect(nativeShareRes.status).toBe(201)
+      const { token: nativeTok } = (await nativeShareRes.json()) as { token: string }
+      const nativeExportRes = await fetch(`${base}/api/shares/${nativeTok}/export?format=docx`)
+      expect(nativeExportRes.status).toBe(200)
+      expect(nativeExportRes.headers.get('cache-control')).toBe('private, no-store')
 
       // 3. Passcode-protected README share + unlock + rate limit + cookie access + instant revoke
       const createPassShareRes = await fetch(`${base}/api/container/v1/projects/${project.id}/shares`, {
