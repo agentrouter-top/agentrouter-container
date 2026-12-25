@@ -459,7 +459,10 @@ export function staticMimeType(filePath: string): string {
     case '.wasm':
       return 'application/wasm'
     case '.json':
+    case '.map':
       return 'application/json; charset=utf-8'
+    case '.txt':
+      return 'text/plain; charset=utf-8'
     case '.svg':
       return 'image/svg+xml'
     case '.webp':

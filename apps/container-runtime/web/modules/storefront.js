@@ -8,7 +8,6 @@ import {
   selectReturningUserState as selectReturningUserStateCore,
   truncateProjectTitle as truncateProjectTitleCore,
 } from '../kit/storefront-engine.js'
-import { createHero3DStudio } from './hero-3d-studio.js'
 import {
   deriveProjectStatusLabel,
   deriveStageDisplayLabel,
@@ -16,6 +15,83 @@ import {
   isProjectClosed,
 } from './state.js'
 import { STARTER_TEMPLATES } from './templates.js'
+
+function createLazyHero3DController(stageEl, opts) {
+  let instance = null
+  let loadPromise = null
+  let destroyed = false
+  let paused = true
+  let pendingBeat = null
+
+  function ensureLoaded() {
+    if (destroyed || instance || loadPromise) return loadPromise
+    loadPromise = import('./hero-3d-studio.js')
+      .then((mod) => {
+        if (destroyed) return null
+        const factory = mod?.createHero3DStudio || mod?.default
+        if (typeof factory !== 'function') return null
+        instance = factory(stageEl, opts)
+        if (pendingBeat !== null) {
+          instance?.setBeat?.(pendingBeat.index, pendingBeat.opts)
+          pendingBeat = null
+        }
+        if (paused) {
+          instance?.pause?.()
+        } else {
+          instance?.resume?.()
+        }
+        return instance
+      })
+      .catch((err) => {
+        loadPromise = null
+        console.warn('3D studio lazy load failed:', err)
+        return null
+      })
+    return loadPromise
+  }
+
+  return {
+    setBeat(index, beatOpts) {
+      if (instance) instance.setBeat?.(index, beatOpts)
+      else pendingBeat = { index, opts: beatOpts }
+    },
+    getBeat: () => instance?.getBeat?.() ?? 0,
+    pause() {
+      paused = true
+      instance?.pause?.()
+    },
+    resume() {
+      if (destroyed) return
+      paused = false
+      if (instance) {
+        instance.resume?.()
+      } else {
+        void ensureLoaded()
+      }
+    },
+    resize() {
+      instance?.resize?.()
+    },
+    destroy() {
+      destroyed = true
+      paused = true
+      instance?.destroy?.()
+      instance = null
+    },
+    setDebugPose(...args) {
+      instance?.setDebugPose?.(...args)
+    },
+    getState: () =>
+      instance?.getState?.() ?? {
+        beat: 0,
+        localT: 0,
+        paused,
+        webglOk: false,
+        rendererInfo: null,
+        bubbles: [],
+      },
+  }
+}
 
 export const BID_DELIVERY_STOREFRONT_MANIFEST = {
   id: 'doc-editorial-storefront',
@@ -179,7 +255,7 @@ export function createStorefrontController({
     manifest: BID_DELIVERY_STOREFRONT_MANIFEST,
     heroStageFactory: (stageEl, opts) =>
       typeof HTMLElement !== 'undefined' && stageEl instanceof HTMLElement
-        ? createHero3DStudio(stageEl, opts)
+        ? createLazyHero3DController(stageEl, opts)
         : null,
     bindShellEvents: true,
     formatters: {

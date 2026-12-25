@@ -215,7 +215,7 @@ describe('container-runtime persistent PostgreSQL + real Agent Bridge MCP E2E', 
 
       const htmlRes = await fetch(`${baseUrl}/`)
       expect(htmlRes.status).toBe(200)
-      expect(await htmlRes.text()).toContain('/app.js')
+      expect(await htmlRes.text()).toMatch(/\/app(?:\.bundle)?\.js/)
 
       // 2. Signed cookie session sign-in (dev_header pilot flow)
       const signInRes = await fetch(`${baseUrl}/api/container/v1/auth/session`, {
