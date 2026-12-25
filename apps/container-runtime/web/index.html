@@ -504,16 +504,23 @@
           </header>
 
           <form id="drop-intake-form" class="drop-intake-card">
-            <div id="drop-intake-zone" class="drop-intake-zone" role="button" tabindex="0" aria-label="拖拽或点击选择项目资料文件">
-              <input id="drop-intake-file-input" type="file" multiple hidden />
+            <div id="drop-intake-zone" class="drop-intake-zone" role="button" tabindex="0" aria-label="拖拽或点击选择项目资料文件或文件夹">
+              <input id="drop-intake-file-input" type="file" multiple class="sr-only" />
+              <input id="drop-intake-folder-input" type="file" webkitdirectory directory multiple class="sr-only" />
               <div class="drop-intake-zone-icon" aria-hidden="true">
                 <svg class="ui-icon" viewBox="0 0 24 24"><path d="M12 16V7M8.5 10.5L12 7l3.5 3.5M5 15.5v2A2.5 2.5 0 0 0 7.5 20h9a2.5 2.5 0 0 0 2.5-2.5v-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg>
               </div>
-              <div class="drop-intake-zone-title">拖拽全部资料到这里，或点击选择文件</div>
-              <div class="drop-intake-zone-sub">支持 PDF、Word、Excel、PPT、图片、ZIP、TXT 等任意常见格式，支持多文件批量上传</div>
-              <button id="btn-drop-intake-pick" type="button" class="btn btn-secondary btn-touch drop-intake-pick-btn">
-                选择本地文件
-              </button>
+              <div class="drop-intake-zone-title">拖拽文件或整个文件夹到这里，或点击选择</div>
+              <div class="drop-intake-zone-sub">支持拖拽文件或整个文件夹（自动读取子目录，PDF、Word、Excel、PPT、图片、ZIP 等）</div>
+              <div class="drop-intake-pick-actions">
+                <button id="btn-drop-intake-pick" type="button" class="btn btn-secondary btn-touch drop-intake-pick-btn">
+                  选择文件
+                </button>
+                <button id="btn-drop-intake-pick-folder" type="button" class="btn btn-secondary btn-touch drop-intake-pick-btn">
+                  选择文件夹
+                </button>
+              </div>
+              <div id="drop-intake-scan-status" class="drop-intake-scan-status hidden" role="status" aria-live="polite"></div>
             </div>
 
             <div id="drop-intake-file-list" class="drop-intake-file-list hidden" aria-label="已选资料列表"></div>

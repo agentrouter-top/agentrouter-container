@@ -4,6 +4,12 @@
 
 import * as api from './modules/api.js'
 import {
+  DEFAULT_MAX_FILE_BYTES,
+  extractFilesFromDataTransfer,
+  extractFilesFromInputFileList,
+  formatUploadFailureSummary,
+} from './modules/folder-drop.js'
+import {
   describeSelectedFiles,
   renderAccountSection,
   renderProjectSwitcher,
@@ -95,6 +101,8 @@ let seenTimelineProjectId = null
 const seenTimelineEventKeys = new Set()
 let dropIntakeFiles = []
 let dropIntakeSubmitting = false
+let dropIntakeScanning = false
+let dropIntakeScanNoticeTimer = null
 let pendingInviteCode = ''
 let inlineRenaming = false
 const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
@@ -2932,9 +2940,29 @@ function formatUploadBatchLabel(names = []) {
   return `${clean[0]} 等 ${clean.length} 个文件`
 }
 
-async function handleUploadProjectFiles(pickedFiles) {
+function getMaxUploadFileBytes() {
+  const configured = Number(state.definition?.bridgePolicy?.maxFileBytes)
+  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_MAX_FILE_BYTES
+}
+
+async function handleUploadProjectFiles(pickedFiles, dropMeta = null) {
+  if (Array.isArray(dropMeta?.warnings) && dropMeta.warnings.length > 0) {
+    showToast(dropMeta.warnings.join('；'), 'warn', 5500)
+  }
+
   const list = Array.from(pickedFiles || []).filter(Boolean)
-  if (list.length === 0) return
+  if (list.length === 0) {
+    if (dropMeta?.skippedJunkCount > 0) {
+      showSpaceUploadNotice('文件夹中仅包含系统临时文件，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
+    } else if (dropMeta?.folderCount > 0) {
+      showSpaceUploadNotice('拖入的文件夹为空，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
+    } else if (dropMeta?.warnings?.length > 0) {
+      showSpaceUploadNotice(dropMeta.warnings[0], { tone: 'warn', autoHideMs: 4200 })
+    } else {
+      showSpaceUploadNotice('')
+    }
+    return
+  }
 
   if (state.activeProject && isUploadLocked(state.activeProject)) {
     showSpaceUploadNotice('当前处于咨询阶段，确认方案后即可上传文件', { tone: 'warn', autoHideMs: 3600 })
@@ -2949,12 +2977,16 @@ async function handleUploadProjectFiles(pickedFiles) {
   let targetProjectId = state.activeProjectId
   let createdQuietly = false
   const batchIds = new Set()
-  const batchLabel = formatUploadBatchLabel(list.map((f) => f.name))
-  showSpaceUploadNotice(`正在放入「项目空间」：${batchLabel}…`, { tone: 'uploading', autoHideMs: 0 })
+  const maxFileBytes = getMaxUploadFileBytes()
+  const batchLabel = formatUploadBatchLabel(list.map((f) => f.uploadName || f.name))
+  showSpaceUploadNotice(
+    list.length > 1 ? `正在上传 0 / ${list.length} 份资料…` : `正在放入「项目空间」：${batchLabel}…`,
+    { tone: 'uploading', autoHideMs: 0 },
+  )
 
   try {
     if (!targetProjectId) {
-      const seedName = list[0]?.name?.replace(/\.[^.]+$/, '') || '新项目资料'
+      const seedName = (list[0]?.uploadName || list[0]?.name || '').replace(/\.[^.]+$/, '') || '新项目资料'
       const created = await createOrGetConsultProject(seedName, 'space_drop')
       targetProjectId = created.project.id
       createdQuietly = created.isNewlyCreated
@@ -2984,17 +3016,26 @@ async function handleUploadProjectFiles(pickedFiles) {
 
     const result = await api.uploadProjectFiles(targetProjectId, list, {
       prefix: null,
-      onFileStatus: ({ localId, file, status, error }) => {
+      maxFileBytes,
+      onFileStatus: ({ localId, file, status, error, message }) => {
         batchIds.add(localId)
         activeUploads.set(localId, {
           localId,
-          name: file.name,
+          name: file.uploadName || file.name,
           bytes: file.size,
           status,
           area: 'inputs',
-          errorMessage: error?.message || '',
+          errorMessage: message || error?.message || '',
         })
         syncUploadingUi()
+      },
+      onProgress: ({ completed, total }) => {
+        if (total > 1) {
+          showSpaceUploadNotice(`正在上传 ${completed} / ${total} 份资料…`, {
+            tone: 'uploading',
+            autoHideMs: 0,
+          })
+        }
       },
     })
 
@@ -3008,14 +3049,14 @@ async function handleUploadProjectFiles(pickedFiles) {
     updateSpaceTriggerBadges()
 
     if (result.errors.length > 0 && result.uploaded.length === 0) {
-      const firstErr = result.errors[0]?.error
-      showSpaceUploadNotice(firstErr?.message || '文件上传失败，请重试', { tone: 'warn', autoHideMs: 4000 })
+      const summary = result.summary || formatUploadFailureSummary(result.uploaded, result.errors, maxFileBytes)
+      showSpaceUploadNotice(summary || '文件上传失败，请重试', { tone: 'warn', autoHideMs: 5200 })
     } else if (result.errors.length > 0) {
+      stageUploadedFilesForProject(targetProjectId, result.uploaded)
+      renderComposerStagedBar()
       pulseSpaceTriggerBadges()
-      showSpaceUploadNotice(
-        `已放入「项目空间」${result.uploaded.length} 个文件，${result.errors.length} 个失败`,
-        { tone: 'warn', autoHideMs: 4200 },
-      )
+      const summary = result.summary || formatUploadFailureSummary(result.uploaded, result.errors, maxFileBytes)
+      showSpaceUploadNotice(summary, { tone: 'warn', autoHideMs: 5600 })
     } else if (result.uploaded.length > 0) {
       stageUploadedFilesForProject(targetProjectId, result.uploaded)
       renderComposerStagedBar()
@@ -3168,18 +3209,49 @@ async function handleImportSharedFileToProject(spaceFile) {
   }
 }
 
-async function handleUploadSharedFiles(pickedFiles) {
+async function handleUploadSharedFiles(pickedFiles, dropMeta = null) {
+  if (Array.isArray(dropMeta?.warnings) && dropMeta.warnings.length > 0) {
+    showToast(dropMeta.warnings.join('；'), 'warn', 5500)
+  }
+
   const list = Array.from(pickedFiles || []).filter(Boolean)
-  if (list.length === 0) return
-  const batchLabel = formatUploadBatchLabel(list.map((f) => f.name))
-  showSpaceUploadNotice(`正在放入「共享空间」：${batchLabel}…`, { tone: 'uploading', autoHideMs: 0 })
+  if (list.length === 0) {
+    if (dropMeta?.skippedJunkCount > 0) {
+      showSpaceUploadNotice('文件夹中仅包含系统临时文件，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
+    } else if (dropMeta?.folderCount > 0) {
+      showSpaceUploadNotice('拖入的文件夹为空，未发现可上传资料', { tone: 'warn', autoHideMs: 3800 })
+    } else {
+      showSpaceUploadNotice('')
+    }
+    return
+  }
+
+  const maxFileBytes = getMaxUploadFileBytes()
+  const batchLabel = formatUploadBatchLabel(list.map((f) => f.uploadName || f.name))
+  showSpaceUploadNotice(
+    list.length > 1 ? `正在上传 0 / ${list.length} 份资料到「共享空间」…` : `正在放入「共享空间」：${batchLabel}…`,
+    { tone: 'uploading', autoHideMs: 0 },
+  )
   try {
     await ensureGuestAuthenticated()
-    for (let i = 0; i < list.length; i += 1) {
-      await api.uploadSharedFile(list[i])
-    }
+    const result = await api.uploadSharedFiles(list, {
+      maxFileBytes,
+      onProgress: ({ completed, total }) => {
+        if (total > 1) {
+          showSpaceUploadNotice(`正在上传 ${completed} / ${total} 份资料到「共享空间」…`, {
+            tone: 'uploading',
+            autoHideMs: 0,
+          })
+        }
+      },
+    })
     await refreshSharedSpaces()
-    showSpaceUploadNotice(`已放入「共享空间」：${batchLabel}`, { tone: 'ok', autoHideMs: 3400 })
+    if (result.errors.length > 0) {
+      const summary = result.summary || formatUploadFailureSummary(result.uploaded, result.errors, maxFileBytes)
+      showSpaceUploadNotice(summary, { tone: 'warn', autoHideMs: 5200 })
+    } else {
+      showSpaceUploadNotice(`已放入「共享空间」：${batchLabel}`, { tone: 'ok', autoHideMs: 3400 })
+    }
   } catch (err) {
     showSpaceUploadNotice(err.message || '上传共享空间失败', { tone: 'warn', autoHideMs: 4000 })
   }
@@ -4829,6 +4901,31 @@ async function handleQuickUploadSubmit(evt) {
   }
 }
 
+function setDropIntakeScanStatus(text, { autoClearMs = 0 } = {}) {
+  const statusEl = el('drop-intake-scan-status')
+  if (dropIntakeScanNoticeTimer) {
+    clearTimeout(dropIntakeScanNoticeTimer)
+    dropIntakeScanNoticeTimer = null
+  }
+  if (!statusEl) return
+  if (!text) {
+    statusEl.textContent = ''
+    statusEl.classList.add('hidden')
+    return
+  }
+  statusEl.textContent = text
+  statusEl.classList.remove('hidden')
+  if (autoClearMs > 0) {
+    dropIntakeScanNoticeTimer = setTimeout(() => {
+      dropIntakeScanNoticeTimer = null
+      if (!dropIntakeScanning) {
+        statusEl.textContent = ''
+        statusEl.classList.add('hidden')
+      }
+    }, autoClearMs)
+  }
+}
+
 function renderDropIntakeFileList() {
   const listEl = el('drop-intake-file-list')
   if (!listEl) return
@@ -4838,7 +4935,31 @@ function renderDropIntakeFileList() {
     return
   }
   listEl.classList.remove('hidden')
+
+  const totalBytes = dropIntakeFiles.reduce((sum, f) => sum + (Number(f?.size) || 0), 0)
+  const head = document.createElement('div')
+  head.className = 'drop-intake-list-head'
+  const summarySpan = document.createElement('span')
+  summarySpan.textContent = `已选 ${dropIntakeFiles.length} 份资料 · 共 ${formatBytes(totalBytes)}`
+  const clearBtn = document.createElement('button')
+  clearBtn.type = 'button'
+  clearBtn.className = 'link-btn'
+  clearBtn.textContent = '清空'
+  clearBtn.addEventListener('click', () => {
+    dropIntakeFiles = []
+    renderDropIntakeFileList()
+    syncDropIntakeSubmitState()
+  })
+  head.append(summarySpan, clearBtn)
+  listEl.appendChild(head)
+
   dropIntakeFiles.forEach((f, idx) => {
+    const displayName = f.uploadName || f.name
+    const displayPath = f.displayPath || f.relativePath || ''
+    const folderPrefix = displayPath.includes('/')
+      ? displayPath.slice(0, displayPath.lastIndexOf('/'))
+      : ''
+
     const row = document.createElement('div')
     row.className = 'drop-intake-file-row'
 
@@ -4846,17 +4967,28 @@ function renderDropIntakeFileList() {
     info.className = 'drop-intake-file-info'
     const nameEl = document.createElement('span')
     nameEl.className = 'drop-intake-file-name'
-    nameEl.textContent = f.name
+    nameEl.textContent = displayName
+    if (displayPath) nameEl.title = displayPath
+    info.appendChild(nameEl)
+
+    if (folderPrefix) {
+      const pathEl = document.createElement('span')
+      pathEl.className = 'drop-intake-file-path'
+      pathEl.textContent = folderPrefix
+      pathEl.title = displayPath
+      info.appendChild(pathEl)
+    }
+
     const sizeEl = document.createElement('span')
     sizeEl.className = 'drop-intake-file-size'
     sizeEl.textContent = formatBytes(f.size)
-    info.append(nameEl, sizeEl)
+    info.appendChild(sizeEl)
 
     const rmBtn = document.createElement('button')
     rmBtn.type = 'button'
     rmBtn.className = 'drop-intake-file-remove'
-    rmBtn.setAttribute('aria-label', `移除 ${f.name}`)
-    rmBtn.title = `移除 ${f.name}`
+    rmBtn.setAttribute('aria-label', `移除 ${displayName}`)
+    rmBtn.title = `移除 ${displayName}`
     rmBtn.textContent = '×'
     rmBtn.addEventListener('click', () => {
       dropIntakeFiles.splice(idx, 1)
@@ -4871,27 +5003,63 @@ function renderDropIntakeFileList() {
 
 function addDropIntakeFiles(fileList) {
   const incoming = Array.from(fileList || []).filter(Boolean)
-  if (incoming.length === 0) return
+  if (incoming.length === 0) return 0
+  let added = 0
   for (const f of incoming) {
-    const dup = dropIntakeFiles.some(
-      (existing) => existing.name === f.name && existing.size === f.size && existing.lastModified === f.lastModified,
-    )
-    if (!dup) dropIntakeFiles.push(f)
+    const incomingIdentity = f.displayPath || f.relativePath || f.originalName || f.name
+    const dup = dropIntakeFiles.some((existing) => {
+      const existingIdentity =
+        existing.displayPath || existing.relativePath || existing.originalName || existing.name
+      return (
+        existingIdentity === incomingIdentity &&
+        existing.size === f.size &&
+        existing.lastModified === f.lastModified
+      )
+    })
+    if (!dup) {
+      dropIntakeFiles.push(f)
+      added += 1
+    }
   }
   renderDropIntakeFileList()
   syncDropIntakeSubmitState()
+  return added
+}
+
+function applyDropIntakeExtraction(extracted) {
+  if (!extracted) return
+  if (Array.isArray(extracted.warnings) && extracted.warnings.length > 0) {
+    showToast(extracted.warnings.join('；'), 'warn', 5500)
+  }
+  if (!Array.isArray(extracted.files) || extracted.files.length === 0) {
+    if (extracted.skippedJunkCount > 0) {
+      showToast('文件夹中仅包含系统临时文件，未发现可上传资料', 'warn', 4200)
+    } else if (extracted.folderCount > 0) {
+      showToast('所选文件夹为空，未发现可上传资料', 'warn', 4200)
+    }
+    setDropIntakeScanStatus('')
+    return
+  }
+  const added = addDropIntakeFiles(extracted.files)
+  if (extracted.folderCount > 0 || extracted.skippedJunkCount > 0) {
+    const skippedNote =
+      extracted.skippedJunkCount > 0 ? `（已自动忽略 ${extracted.skippedJunkCount} 个系统临时文件）` : ''
+    setDropIntakeScanStatus(`已读取 ${added} 份资料${skippedNote}`, { autoClearMs: 4200 })
+  } else {
+    setDropIntakeScanStatus('')
+  }
 }
 
 function syncDropIntakeSubmitState() {
   const btn = el('btn-drop-intake-submit')
   if (!btn) return
   const notes = el('drop-intake-notes')?.value?.trim() || ''
-  btn.disabled = dropIntakeSubmitting || (dropIntakeFiles.length === 0 && !notes)
+  btn.disabled = dropIntakeSubmitting || dropIntakeScanning || (dropIntakeFiles.length === 0 && !notes)
 }
 
 async function handleDropIntakeSubmit(evt) {
   evt.preventDefault()
-  if (dropIntakeSubmitting) return
+  if (dropIntakeSubmitting || dropIntakeScanning) return
   const notes = el('drop-intake-notes')?.value?.trim() || ''
   const customTitle = el('drop-intake-title')?.value?.trim() || ''
   const errEl = el('drop-intake-error')
@@ -4910,7 +5078,8 @@ async function handleDropIntakeSubmit(evt) {
 
   try {
     await ensureGuestAuthenticated()
-    const firstFileStem = dropIntakeFiles[0]?.name?.replace(/\.[^.]+$/, '').trim() || ''
+    const firstFileName = dropIntakeFiles[0]?.uploadName || dropIntakeFiles[0]?.name || ''
+    const firstFileStem = firstFileName.replace(/\.[^.]+$/, '').trim()
     const title =
       customTitle ||
       firstFileStem ||
@@ -4922,21 +5091,36 @@ async function handleDropIntakeSubmit(evt) {
       intakeData: { entry: 'concierge_drop' },
     })
     const project = created.project
+    const maxFileBytes = getMaxUploadFileBytes()
 
-    const uploadedAttachments = []
-    for (let i = 0; i < dropIntakeFiles.length; i += 1) {
-      const f = dropIntakeFiles[i]
+    let uploadRes = { uploaded: [], errors: [], summary: '' }
+    if (dropIntakeFiles.length > 0) {
       if (statusEl) {
-        statusEl.textContent = `正在上传第 ${i + 1} / ${dropIntakeFiles.length} 份资料：${f.name}…`
+        statusEl.textContent = `正在上传 0 / ${dropIntakeFiles.length} 份资料…`
       }
-      const up = await api.uploadProjectFile(project.id, f, null)
-      uploadedAttachments.push({
-        fileId: up.file.id,
-        filename: up.file.filename,
-        mimeType: up.file.mimeType,
-        bytes: up.file.bytes,
-        kind: 'file',
+      uploadRes = await api.uploadProjectFiles(project.id, dropIntakeFiles, {
+        prefix: null,
+        maxFileBytes,
+        onProgress: ({ completed, total }) => {
+          if (statusEl) {
+            statusEl.textContent = `正在上传 ${completed} / ${total} 份资料…`
+          }
+        },
       })
+    }
+
+    if (uploadRes.errors.length > 0 && uploadRes.uploaded.length === 0 && !notes) {
+      try {
+        await api.purgeProject(project.id)
+      } catch {
+        // best-effort cleanup of empty project
+      }
+      if (errEl) {
+        errEl.textContent =
+          uploadRes.summary || formatUploadFailureSummary(uploadRes.uploaded, uploadRes.errors, maxFileBytes)
+        errEl.classList.remove('hidden')
+      }
+      return
     }
 
     if (notes) {
@@ -4948,20 +5132,29 @@ async function handleDropIntakeSubmit(evt) {
       })
     }
 
-    const totalUploaded = uploadedAttachments.length
+    const totalUploaded = uploadRes.uploaded.length
     dropIntakeFiles = []
     el('drop-intake-form')?.reset()
     renderDropIntakeFileList()
+    setDropIntakeScanStatus('')
 
     await refreshSessionData()
     await openProject(project.id)
-    showToast(
-      totalUploaded > 0
-        ? `已收到全部 ${totalUploaded} 份资料，专属团队正在为您整理打磨`
-        : '需求已受理，专属团队正在为您整理打磨',
-      'ok',
-      4200,
-    )
+    if (uploadRes.errors.length > 0) {
+      showToast(
+        uploadRes.summary || formatUploadFailureSummary(uploadRes.uploaded, uploadRes.errors, maxFileBytes),
+        'warn',
+        6000,
+      )
+    } else {
+      showToast(
+        totalUploaded > 0
+          ? `已收到全部 ${totalUploaded} 份资料，专属团队正在为您整理打磨`
+          : '需求已受理，专属团队正在为您整理打磨',
+        'ok',
+        4200,
+      )
+    }
   } catch (err) {
     if (errEl) {
       errEl.textContent = err?.message || '提交资料失败，请重试'
@@ -5337,18 +5530,47 @@ function bindListeners() {
   })
   el('operator-release-form')?.addEventListener('submit', (e) => void handleOperatorSubmitRelease(e))
 
-  // Zero-Friction Drop Intake bindings
+  // Zero-Friction Drop Intake bindings (supports files + recursive folders)
+  const dropSectionEl = el('view-drop-intake')
   const dropZoneEl = el('drop-intake-zone')
   const dropFileInput = el('drop-intake-file-input')
+  const dropFolderInput = el('drop-intake-folder-input')
+
+  const handleDropIntakeDataTransfer = (dataTransfer) => {
+    const existingNames = dropIntakeFiles.map((f) => f.uploadName || f.name)
+    // Snapshot DataTransfer synchronously BEFORE awaiting folder traversal
+    const extractionPromise = extractFilesFromDataTransfer(dataTransfer, { existingNames })
+    dropIntakeScanning = true
+    syncDropIntakeSubmitState()
+    setDropIntakeScanStatus('正在读取文件夹内容…')
+    void extractionPromise
+      .then((extracted) => {
+        applyDropIntakeExtraction(extracted)
+      })
+      .catch(() => {
+        setDropIntakeScanStatus('')
+        showToast('读取文件夹内容失败，请重试或点击「选择文件夹」', 'warn', 4500)
+      })
+      .finally(() => {
+        dropIntakeScanning = false
+        syncDropIntakeSubmitState()
+      })
+  }
+
   el('btn-drop-intake-pick')?.addEventListener('click', (e) => {
     e.stopPropagation()
     dropFileInput?.click()
   })
+  el('btn-drop-intake-pick-folder')?.addEventListener('click', (e) => {
+    e.stopPropagation()
+    dropFolderInput?.click()
+  })
   dropZoneEl?.addEventListener('click', (e) => {
-    if (e.target === el('btn-drop-intake-pick')) return
+    if (e.target?.closest?.('button')) return
     dropFileInput?.click()
   })
   dropZoneEl?.addEventListener('keydown', (e) => {
+    if (e.target?.closest?.('button')) return
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
       dropFileInput?.click()
@@ -5374,10 +5596,35 @@ function bindListeners() {
     dropZoneEl.classList.remove('is-drag-over')
     e.preventDefault()
     e.stopPropagation()
-    addDropIntakeFiles(e.dataTransfer?.files)
+    handleDropIntakeDataTransfer(e.dataTransfer)
+  })
+  // Prevent accidental browser navigation when dropping near the dropzone on /?intake=drop
+  dropSectionEl?.addEventListener('dragover', (e) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+    dropZoneEl?.classList.add('is-drag-over')
+  })
+  dropSectionEl?.addEventListener('dragleave', (e) => {
+    if (!dropSectionEl.contains(e.relatedTarget)) {
+      dropZoneEl?.classList.remove('is-drag-over')
+    }
+  })
+  dropSectionEl?.addEventListener('drop', (e) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+    dropZoneEl?.classList.remove('is-drag-over')
+    e.preventDefault()
+    e.stopPropagation()
+    handleDropIntakeDataTransfer(e.dataTransfer)
   })
   dropFileInput?.addEventListener('change', (e) => {
-    addDropIntakeFiles(e.target.files)
+    const existingNames = dropIntakeFiles.map((f) => f.uploadName || f.name)
+    applyDropIntakeExtraction(extractFilesFromInputFileList(e.target.files, { existingNames }))
+    e.target.value = ''
+  })
+  dropFolderInput?.addEventListener('change', (e) => {
+    const existingNames = dropIntakeFiles.map((f) => f.uploadName || f.name)
+    applyDropIntakeExtraction(extractFilesFromInputFileList(e.target.files, { existingNames }))
     e.target.value = ''
   })
   el('drop-intake-notes')?.addEventListener('input', syncDropIntakeSubmitState)
@@ -5883,6 +6130,10 @@ async function init() {
         return 'shared_customer'
       }
       return 'project'
+    },
+    extractFiles: (dt) => extractFilesFromDataTransfer(dt),
+    onScanStart: () => {
+      showSpaceUploadNotice('正在读取文件夹内容…', { tone: 'uploading', autoHideMs: 0 })
     },
     onDropProjectFiles: handleUploadProjectFiles,
     onDropSharedFiles: handleUploadSharedFiles,
