@@ -705,6 +705,39 @@ describe('Space Folder Explorer, Multi-Format Previewers, Diff Normalization & T
       // Promote-to-shared works cleanly
       rows[0]!.querySelector('.is-promote')?.click()
       expect(promoted).toEqual(['f_deliv'])
+
+      // Paginated large project (>100 files): initially caps rendered DOM rows at 60 + "加载更多"
+      const manyFiles = Array.from({ length: 150 }, (_, idx) => ({
+        id: `f_bulk_${idx + 1}`,
+        area: 'inputs',
+        filename: `资料-${String(idx + 1).padStart(3, '0')}.pdf`,
+        mimeType: 'application/pdf',
+        bytes: 4096,
+      }))
+      renderStudioProgressDrawer(bodyEl, {
+        tabsEl,
+        activeTab: 'project',
+        project: { id: 'prj_bulk_150', status: 'in_progress', workflowMode: 'direct' },
+        definition: { stages: [] },
+        files: manyFiles,
+        sharedSpaces: { studioFiles: [], customerFiles: [] },
+        maxProjectStorageBytes: 20 * 1024 * 1024 * 1024,
+        onUploadProjectFiles: async () => {},
+      })
+      expect(bodyEl.querySelectorAll('.drawer-finder-row')).toHaveLength(60)
+      const loadMore1 = bodyEl.querySelector('.drawer-finder-load-more')
+      expect(loadMore1?.textContent).toContain('加载更多')
+      expect(loadMore1?.textContent).toContain('90')
+      expect(bodyEl.querySelector('.space-storage-usage')?.textContent).toContain('20 GB')
+
+      loadMore1?.click()
+      expect(bodyEl.querySelectorAll('.drawer-finder-row')).toHaveLength(120)
+      const loadMore2 = bodyEl.querySelector('.drawer-finder-load-more')
+      expect(loadMore2?.textContent).toContain('30')
+
+      loadMore2?.click()
+      expect(bodyEl.querySelectorAll('.drawer-finder-row')).toHaveLength(150)
+      expect(bodyEl.querySelector('.drawer-finder-load-more')).toBeNull()
     } finally {
       restoreDom()
     }

@@ -31,7 +31,7 @@ import { createComposerController } from './views/composer-controller.js'
 import { createComposerUi } from './views/composer-ui.js'
 import { createDropIntakeView } from './views/drop-intake-view.js'
 import { createOperatorInbox } from './views/operator-inbox.js'
-import { createProjectActions } from './views/project-actions.js'
+import { createProjectActions, getMaxUploadFileBytes } from './views/project-actions.js'
 import { createProjectSession } from './views/project-session.js'
 import {
   clearStagedFilesForProject,
@@ -262,7 +262,10 @@ async function handleStorefrontFinanceUpload(pickedFiles) {
       intakeData: { entry: 'finance_upload' },
     })
     createdProjectId = created.project.id
-    const uploadRes = await api.uploadProjectFiles(created.project.id, list, { prefix: null })
+    const uploadRes = await api.uploadProjectFiles(created.project.id, list, {
+      prefix: null,
+      maxFileBytes: getMaxUploadFileBytes(),
+    })
     if (!uploadRes?.uploaded?.length) {
       ctx.showToast(uploadRes?.errors?.[0]?.error?.message || '上传财务表格失败，请重试', 'warn')
       await discardEmptyStorefrontProject(createdProjectId)
@@ -472,7 +475,15 @@ async function init() {
       }
       return 'project'
     },
-    extractFiles: (dt) => extractFilesFromDataTransfer(dt),
+    extractFiles: (dt) =>
+      extractFilesFromDataTransfer(dt, {
+        onProgress: ({ foundCount }) => {
+          ctx.showSpaceUploadNotice(
+            foundCount > 0 ? `正在读取文件夹内容… 已发现 ${foundCount} 份资料` : '正在读取文件夹内容…',
+            { tone: 'uploading', autoHideMs: 0 },
+          )
+        },
+      }),
     onScanStart: () => {
       ctx.showSpaceUploadNotice('正在读取文件夹内容…', { tone: 'uploading', autoHideMs: 0 })
     },
@@ -509,7 +520,7 @@ async function init() {
   ctx.setComposerMode('text')
 
   const defRes = await api.getDefinition()
-  state.definition = defRes.container
+  state.definition = defRes.limits ? { ...defRes.container, limits: defRes.limits } : defRes.container
   ctx.applyBranding(state.definition)
   if (state.definition?.canvasPolicy?.storefrontEnabled === false) {
     enterWorkroomLayer()

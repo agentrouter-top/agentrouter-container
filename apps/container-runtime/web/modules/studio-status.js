@@ -21,6 +21,83 @@ import {
   isInternalAgentFile,
 } from './workspace-canvas.js'
 
+const DRAWER_FOLDER_PAGE_SIZE = 60
+const DRAWER_MAX_PENDING_UPLOAD_ROWS = 20
+const drawerFolderVisibleLimits = new Map()
+
+function formatDrawerLimitMb(bytes) {
+  const safe = Number(bytes)
+  const effective = Number.isFinite(safe) && safe > 0 ? safe : 104_857_600
+  return `${Math.max(1, Math.round(effective / (1024 * 1024)))} MB`
+}
+
+function appendPaginatedDrawerFiles(stack, { pageKey, files, renderRow }) {
+  const total = files.length
+  if (total === 0) return
+
+  let visibleLimit = DRAWER_FOLDER_PAGE_SIZE
+  if (total > DRAWER_FOLDER_PAGE_SIZE) {
+    const saved = drawerFolderVisibleLimits.get(pageKey)
+    if (Number.isFinite(saved) && saved >= DRAWER_FOLDER_PAGE_SIZE) {
+      visibleLimit = Math.min(saved, total)
+    } else {
+      drawerFolderVisibleLimits.delete(pageKey)
+    }
+  } else {
+    drawerFolderVisibleLimits.delete(pageKey)
+    visibleLimit = total
+  }
+
+  let renderedCount = 0
+  const appendSlice = (start, end) => {
+    const stop = Math.min(end, total)
+    for (let i = start; i < stop; i += 1) {
+      stack.appendChild(renderRow(files[i]))
+    }
+    renderedCount = stop
+  }
+
+  appendSlice(0, visibleLimit)
+
+  if (renderedCount < total) {
+    const loadMoreBtn = document.createElement('button')
+    loadMoreBtn.type = 'button'
+    loadMoreBtn.className = 'drawer-finder-load-more'
+    const syncBtnLabel = () => {
+      const remaining = total - renderedCount
+      loadMoreBtn.textContent = `加载更多（剩余 ${remaining} 份）`
+    }
+    syncBtnLabel()
+    loadMoreBtn.addEventListener('click', () => {
+      const nextEnd = Math.min(renderedCount + DRAWER_FOLDER_PAGE_SIZE, total)
+      drawerFolderVisibleLimits.set(pageKey, nextEnd)
+      // Remove button before appending new rows, then re-append if more remain
+      loadMoreBtn.remove()
+      appendSlice(renderedCount, nextEnd)
+      if (renderedCount < total) {
+        syncBtnLabel()
+        stack.appendChild(loadMoreBtn)
+      }
+    })
+    stack.appendChild(loadMoreBtn)
+  }
+}
+
+function appendCappedPendingUploads(stack, uploads) {
+  const list = Array.isArray(uploads) ? uploads : []
+  if (list.length === 0) return
+  const visible = list.slice(0, DRAWER_MAX_PENDING_UPLOAD_ROWS)
+  for (const u of visible) {
+    stack.appendChild(buildPendingUploadRow(u))
+  }
+  if (list.length > visible.length) {
+    const more = document.createElement('div')
+    more.className = 'drawer-finder-meta'
+    more.textContent = `另有 ${list.length - visible.length} 份资料正在队列中…`
+    stack.appendChild(more)
+  }
+}
+
 function createDrawerSvg(pathD) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
   svg.setAttribute('viewBox', '0 0 20 20')
@@ -462,6 +539,7 @@ function renderSharedSpacesPanel(
   {
     sharedSection,
     activeFileId = null,
+    maxUploadBytes = 104_857_600,
     onUploadSharedFiles,
     onDeleteSharedFile,
     onImportSharedFile,
@@ -541,7 +619,7 @@ function renderSharedSpacesPanel(
 
   const helper = document.createElement('p')
   helper.className = 'space-helper-copy'
-  helper.textContent = '支持拖拽到此处或点击「+ 上传」（单文件 ≤ 50 MB）；仅您本人跨项目可见，协作团队自动读取。'
+  helper.textContent = `支持拖拽到此处或点击「+ 上传」（单文件 ≤ ${formatDrawerLimitMb(maxUploadBytes)}）；仅您本人跨项目可见，协作团队自动读取。`
   customerSection.appendChild(helper)
 
   if (customerFolder.files.length === 0 && customerFolder.uploads.length === 0) {
@@ -561,13 +639,13 @@ function renderSharedSpacesPanel(
     })
     const list = document.createElement('div')
     list.className = 'drawer-finder-list'
-    for (const u of customerFolder.uploads) {
-      list.appendChild(buildPendingUploadRow(u))
-    }
-    for (const f of customerFolder.files) {
-      const canPreview = typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
-      list.appendChild(
-        buildDrawerFileRow({
+    appendCappedPendingUploads(list, customerFolder.uploads)
+    appendPaginatedDrawerFiles(list, {
+      pageKey: 'shared:shared_customer',
+      files: customerFolder.files,
+      renderRow: (f) => {
+        const canPreview = typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
+        return buildDrawerFileRow({
           file: { ...f, spaceScope: 'shared_customer' },
           scope: 'shared_customer',
           downloadUrl: sharedFileContentUrl(f.id, false),
@@ -580,9 +658,9 @@ function renderSharedSpacesPanel(
           onOpen: (target) => onOpenFileInCanvas?.({ ...target, spaceScope: 'shared_customer' }),
           onImport: onImportSharedFile,
           onDelete: onDeleteSharedFile,
-        }),
-      )
-    }
+        })
+      },
+    })
     folderBox.appendChild(list)
     customerSection.appendChild(folderBox)
   }
@@ -610,10 +688,12 @@ function renderSharedSpacesPanel(
     const folderBox = buildFinderFolderBlock(studioFolder, { count: studioFolder.files.length })
     const studioList = document.createElement('div')
     studioList.className = 'drawer-finder-list'
-    for (const f of studioFolder.files) {
-      const canPreview = typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
-      studioList.appendChild(
-        buildDrawerFileRow({
+    appendPaginatedDrawerFiles(studioList, {
+      pageKey: 'shared:shared_studio',
+      files: studioFolder.files,
+      renderRow: (f) => {
+        const canPreview = typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
+        return buildDrawerFileRow({
           file: { ...f, spaceScope: 'shared_studio' },
           scope: 'shared_studio',
           downloadUrl: sharedFileContentUrl(f.id, false),
@@ -624,9 +704,9 @@ function renderSharedSpacesPanel(
           canDelete: false,
           onOpen: (target) => onOpenFileInCanvas?.({ ...target, spaceScope: 'shared_studio' }),
           onImport: onImportSharedFile,
-        }),
-      )
-    }
+        })
+      },
+    })
     folderBox.appendChild(studioList)
     studioSection.appendChild(folderBox)
     containerEl.appendChild(studioSection)
@@ -646,6 +726,8 @@ export function renderStudioProgressDrawer(
     uploadingFiles = [],
     sharedSpaces = { studioFiles: [], customerFiles: [] },
     studioStatus,
+    maxUploadBytes = null,
+    maxProjectStorageBytes = null,
     onSelectTab,
     onPurge,
     onOpenFileInCanvas,
@@ -679,10 +761,21 @@ export function renderStudioProgressDrawer(
   if (!containerEl) return
   containerEl.textContent = ''
 
+  const resolvedMaxUploadBytes =
+    Number(maxUploadBytes) ||
+    Number(definition?.limits?.maxUploadBytes) ||
+    Number(definition?.bridgePolicy?.maxFileBytes) ||
+    104_857_600
+  const resolvedMaxProjectStorageBytes =
+    maxProjectStorageBytes !== null && maxProjectStorageBytes !== undefined
+      ? Number(maxProjectStorageBytes)
+      : Number(definition?.limits?.maxProjectStorageBytes || 0)
+
   if (activeTab === 'shared') {
     renderSharedSpacesPanel(containerEl, {
       sharedSection: sections.shared,
       activeFileId,
+      maxUploadBytes: resolvedMaxUploadBytes,
       onUploadSharedFiles,
       onDeleteSharedFile,
       onImportSharedFile,
@@ -718,9 +811,22 @@ export function renderStudioProgressDrawer(
 
   const filesHead = document.createElement('div')
   filesHead.className = 'space-section-head'
+  const filesTitleGroup = document.createElement('div')
+  filesTitleGroup.className = 'space-section-title-group'
   const filesTitle = document.createElement('h4')
   filesTitle.textContent = '项目空间文件'
-  filesHead.appendChild(filesTitle)
+  filesTitleGroup.appendChild(filesTitle)
+  if (resolvedMaxProjectStorageBytes > 0 && visibleProjectFiles.length > 0) {
+    const usedBytes = (Array.isArray(files) ? files : []).reduce(
+      (sum, f) => sum + (Number(f?.bytes ?? f?.sizeBytes) || 0),
+      0,
+    )
+    const usagePill = document.createElement('span')
+    usagePill.className = 'space-storage-usage'
+    usagePill.textContent = `${formatBytes(usedBytes)} / ${formatBytes(resolvedMaxProjectStorageBytes)}`
+    filesTitleGroup.appendChild(usagePill)
+  }
+  filesHead.appendChild(filesTitleGroup)
 
   if (!project.purgedAt && !isProjectClosed(project) && typeof onUploadProjectFiles === 'function') {
     const projFileInput = document.createElement('input')
@@ -770,21 +876,21 @@ export function renderStudioProgressDrawer(
     const stack = document.createElement('div')
     stack.className = 'drawer-finder-list'
 
-    for (const u of folder.uploads) {
-      stack.appendChild(buildPendingUploadRow(u))
-    }
+    appendCappedPendingUploads(stack, folder.uploads)
 
-    for (const f of folder.files) {
-      const canPreview = typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
-      const canPromote = typeof onPromoteProjectFile === 'function' && !project.purgedAt
-      const canDelete =
-        typeof onDeleteProjectFile === 'function' &&
-        !project.purgedAt &&
-        !isProjectClosed(project) &&
-        (f.area === 'inputs' || f.area === 'working')
+    appendPaginatedDrawerFiles(stack, {
+      pageKey: `project:${project.id}:${folder.id}`,
+      files: folder.files,
+      renderRow: (f) => {
+        const canPreview = typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
+        const canPromote = typeof onPromoteProjectFile === 'function' && !project.purgedAt
+        const canDelete =
+          typeof onDeleteProjectFile === 'function' &&
+          !project.purgedAt &&
+          !isProjectClosed(project) &&
+          (f.area === 'inputs' || f.area === 'working')
 
-      stack.appendChild(
-        buildDrawerFileRow({
+        return buildDrawerFileRow({
           file: { ...f, spaceScope: 'project' },
           scope: 'project',
           downloadUrl: buildFileDownloadUrl(project.id, f.id),
@@ -796,9 +902,9 @@ export function renderStudioProgressDrawer(
           onOpen: (target) => onOpenFileInCanvas?.({ ...target, spaceScope: 'project' }),
           onPromote: onPromoteProjectFile,
           onDelete: onDeleteProjectFile,
-        }),
-      )
-    }
+        })
+      },
+    })
 
     folderBox.appendChild(stack)
     foldersWrap.appendChild(folderBox)

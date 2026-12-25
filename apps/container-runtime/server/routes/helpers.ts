@@ -62,7 +62,7 @@ export const PostCustomerMessageBodySchema = z
     lane: EventLaneSchema.optional(),
     quote: MessageQuoteSchema.optional(),
     stagedAnnotationIds: z.array(z.string().min(1).max(128)).max(100).default([]),
-    stagedFileIds: z.array(z.string().min(1).max(128)).max(100).default([]),
+    stagedFileIds: z.array(z.string().min(1).max(128)).max(10_000).default([]),
     attachments: z
       .array(
         z.object({
@@ -244,7 +244,7 @@ export async function readRawBody(req: IncomingMessage, maxBytes: number): Promi
     }
     chunks.push(buf)
   }
-  const combined = Buffer.concat(chunks)
+  const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)
   return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength)
 }
 

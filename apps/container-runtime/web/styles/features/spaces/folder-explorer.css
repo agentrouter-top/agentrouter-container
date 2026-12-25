@@ -365,6 +365,34 @@
   cursor: not-allowed;
 }
 
+.drawer-finder-load-more {
+  appearance: none;
+  margin-top: 4px;
+  padding: 6px 12px;
+  border: 1px dashed var(--line-soft);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--color-indigo);
+  font-size: 12px;
+  font-weight: 550;
+  text-align: center;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.drawer-finder-load-more:hover {
+  background: var(--color-indigo-tint);
+  border-color: rgba(91, 77, 150, 0.34);
+}
+
+.space-storage-usage {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--color-ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
 .space-file-type-tag {
   display: inline-flex;
   align-items: center;

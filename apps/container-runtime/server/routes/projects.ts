@@ -144,7 +144,6 @@ export async function tryRouteCustomerProjects(
     }
 
     if (method === 'POST' && rest === '/files') {
-      const bytes = await readRawBody(req, config.maxUploadBytes)
       const relPath = SafeRelativePathSchema.parse(
         decodeHeaderValue(headerStr(req, 'x-sandbox-path') ?? '') || 'input.bin',
       )
@@ -159,8 +158,11 @@ export async function tryRouteCustomerProjects(
         isExplicitOperator && requestedArea === 'working'
           ? SandboxAreaSchema.parse('working')
           : 'inputs'
+      const rawContentLength = headerStr(req, 'content-length')?.trim()
+      const parsedLength = rawContentLength !== undefined && rawContentLength !== '' ? Number(rawContentLength) : NaN
+      const declaredBytes = Number.isFinite(parsedLength) && parsedLength >= 0 ? parsedLength : undefined
 
-      const file = await store.uploadFile({
+      const file = await store.uploadFileStream({
         projectId,
         expectedSubject: access,
         area,
@@ -168,10 +170,13 @@ export async function tryRouteCustomerProjects(
         filename,
         mimeType,
         uploadedBy: isExplicitOperator && area === 'working' ? 'agent' : 'customer',
-        data: bytes,
+        stream: req,
+        maxFileBytes: config.maxUploadBytes,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
+        declaredBytes,
         expectedSha256,
       })
-      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: file.bytes })
       sendJson(res, 201, { file })
       return true
     }
@@ -180,6 +185,7 @@ export async function tryRouteCustomerProjects(
       const rawBody = await readJsonBody(req)
       const result = await store.importSharedFileToProject(access, projectId, rawBody, {
         maxFileBytes: config.maxUploadBytes,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
       })
       if (!result.deduplicated) {
         await store.recordProjectTrafficAsync(projectId, { fileBytesIn: result.file.bytes })
@@ -223,6 +229,7 @@ export async function tryRouteCustomerProjects(
         data: bytes,
         expectedSha256,
         allowLockedConsultUpload: true,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
       })
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
       sendJson(res, 201, { file })

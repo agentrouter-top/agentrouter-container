@@ -20,6 +20,31 @@ import {
   type StoreDomainContext,
 } from '../shared/types.ts'
 
+function formatStorageQuotaLabel(bytes: number): string {
+  const n = Math.max(0, Number(bytes || 0))
+  if (n >= 1024 * 1024 * 1024) {
+    const gb = n / (1024 * 1024 * 1024)
+    return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(2)} GB`
+  }
+  if (n >= 1024 * 1024) {
+    const mb = n / (1024 * 1024)
+    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`
+  }
+  if (n >= 1024) {
+    return `${(n / 1024).toFixed(1)} KB`
+  }
+  return `${n} B`
+}
+
+export function createProjectStorageQuotaError(usedBytes: number, maxProjectStorageBytes: number): HttpError {
+  return new HttpError(
+    413,
+    'project_storage_quota_exceeded',
+    `项目存储空间已达到上限（当前已用 ${formatStorageQuotaLabel(usedBytes)} / 额度 ${formatStorageQuotaLabel(maxProjectStorageBytes)}），请清理不需要的文件后重试`,
+    { usedBytes, maxProjectStorageBytes },
+  )
+}
+
 export class SandboxFilesDomain {
   private readonly ctx: StoreDomainContext
 
@@ -27,24 +52,36 @@ export class SandboxFilesDomain {
     this.ctx = ctx
   }
 
-  async uploadFile(input: {
+  private async getProjectStorageUsedBytes(
+    queryable: { query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }> },
+    projectId: string,
+  ): Promise<number> {
+    const res = await queryable.query(
+      `SELECT COALESCE(SUM(bytes), 0)::BIGINT AS total_bytes
+       FROM sandbox_files
+       WHERE project_id = $1 AND purged_at IS NULL`,
+      [projectId],
+    )
+    return Number(res.rows[0]?.total_bytes ?? 0)
+  }
+
+  private async runUploadPreCheck(input: {
     projectId: string
     expectedSubject?: string | ProjectAccessContext
-    area: SandboxArea
-    relativePath: string
-    filename: string
-    mimeType: string
-    version?: string
     uploadedBy: 'customer' | 'agent'
-    data: Uint8Array
-    expectedSha256?: string
     allowLockedConsultUpload?: boolean
-  }): Promise<SandboxFile> {
-    let project: Project
-    let quotaUnblockedEvents: ProjectEvent[] = []
-    let quotaUpdatedSummary: ProjectUsageSummary | null = null
+    maxProjectStorageBytes?: number
+    incomingBytes?: number
+  }): Promise<{ project: Project; usedBytes: number }> {
+    const maxStorage = Number(input.maxProjectStorageBytes ?? 0)
+    const enforceStorageQuota = Number.isFinite(maxStorage) && maxStorage > 0
 
     if (input.uploadedBy === 'customer') {
+      let project: Project
+      let usedBytes = 0
+      let quotaUnblockedEvents: ProjectEvent[] = []
+      let quotaUpdatedSummary: ProjectUsageSummary | null = null
+
       try {
         const preCheck = await withTransaction(this.ctx.pool, async (client) => {
           const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
@@ -90,13 +127,23 @@ export class SandboxFilesDomain {
             projRes.rows[0],
             proj.subject,
           )
+          let currentUsedBytes = 0
+          if (enforceStorageQuota) {
+            currentUsedBytes = await this.getProjectStorageUsedBytes(client, proj.id)
+            const incoming = input.incomingBytes !== undefined ? Math.max(0, input.incomingBytes) : 0
+            if (currentUsedBytes >= maxStorage || (input.incomingBytes !== undefined && currentUsedBytes + incoming > maxStorage)) {
+              throw createProjectStorageQuotaError(currentUsedBytes, maxStorage)
+            }
+          }
           return {
             project: proj,
+            usedBytes: currentUsedBytes,
             unblockedEvents: quotaCheck.unblockedEvents,
             updatedUsageSummary: quotaCheck.updatedUsageSummary,
           }
         })
         project = preCheck.project
+        usedBytes = preCheck.usedBytes
         quotaUnblockedEvents = preCheck.unblockedEvents
         quotaUpdatedSummary = preCheck.updatedUsageSummary
       } catch (err) {
@@ -113,14 +160,49 @@ export class SandboxFilesDomain {
       if (quotaUpdatedSummary) {
         this.ctx.notifyUsageStatus(project.id, quotaUpdatedSummary)
       }
-    } else {
-      const projRes = await this.ctx.pool.query(`SELECT * FROM projects WHERE id = $1`, [input.projectId])
-      if (!projRes.rows[0]) {
-        throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
-      }
-      project = this.ctx.mapProjectRow(projRes.rows[0])
-      this.ctx.requireProjectAccess(project, input.expectedSubject)
+      return { project, usedBytes }
     }
+
+    const projRes = await this.ctx.pool.query(`SELECT * FROM projects WHERE id = $1`, [input.projectId])
+    if (!projRes.rows[0]) {
+      throw new HttpError(404, 'project_not_found', `Project not found: ${input.projectId}`)
+    }
+    const project = this.ctx.mapProjectRow(projRes.rows[0])
+    this.ctx.requireProjectAccess(project, input.expectedSubject)
+    let usedBytes = 0
+    if (enforceStorageQuota) {
+      usedBytes = await this.getProjectStorageUsedBytes(this.ctx.pool, project.id)
+      const incoming = input.incomingBytes !== undefined ? Math.max(0, input.incomingBytes) : 0
+      if (usedBytes >= maxStorage || (input.incomingBytes !== undefined && usedBytes + incoming > maxStorage)) {
+        throw createProjectStorageQuotaError(usedBytes, maxStorage)
+      }
+    }
+    return { project, usedBytes }
+  }
+
+  async uploadFile(input: {
+    projectId: string
+    expectedSubject?: string | ProjectAccessContext
+    area: SandboxArea
+    relativePath: string
+    filename: string
+    mimeType: string
+    version?: string
+    uploadedBy: 'customer' | 'agent'
+    data: Uint8Array
+    expectedSha256?: string
+    allowLockedConsultUpload?: boolean
+    maxProjectStorageBytes?: number
+  }): Promise<SandboxFile> {
+    const { project } = await this.runUploadPreCheck({
+      projectId: input.projectId,
+      expectedSubject: input.expectedSubject,
+      uploadedBy: input.uploadedBy,
+      allowLockedConsultUpload: input.allowLockedConsultUpload,
+      maxProjectStorageBytes: input.maxProjectStorageBytes,
+      incomingBytes: input.data.byteLength,
+    })
+
     const fileId = `fil_${randomUUID().slice(0, 12)}`
     const stored = await this.ctx.storage.writeProjectFile({
       subject: project.subject,
@@ -132,28 +214,182 @@ export class SandboxFilesDomain {
       expectedSha256: input.expectedSha256,
     })
 
-    const { rows } = await this.ctx.pool.query(
-      `INSERT INTO sandbox_files (
-         id, project_id, subject, area, path, filename, mime_type,
-         bytes, sha256, version, uploaded_by, storage_rel_path, created_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
-       RETURNING *`,
-      [
-        fileId,
-        project.id,
-        project.subject,
-        input.area,
-        input.relativePath,
-        input.filename,
-        input.mimeType,
-        stored.bytes,
-        stored.sha256,
-        input.version ?? null,
-        input.uploadedBy,
-        stored.storageRelPath,
-      ],
-    )
-    return mapSandboxFile(rows[0]!)
+    const maxStorage = Number(input.maxProjectStorageBytes ?? 0)
+    const enforceStorageQuota = Number.isFinite(maxStorage) && maxStorage > 0
+
+    try {
+      if (enforceStorageQuota) {
+        return await withTransaction(this.ctx.pool, async (client) => {
+          await client.query(`SELECT id FROM projects WHERE id = $1 FOR UPDATE`, [project.id])
+          const usedBytes = await this.getProjectStorageUsedBytes(client, project.id)
+          if (usedBytes + stored.bytes > maxStorage) {
+            throw createProjectStorageQuotaError(usedBytes, maxStorage)
+          }
+          const { rows } = await client.query(
+            `INSERT INTO sandbox_files (
+               id, project_id, subject, area, path, filename, mime_type,
+               bytes, sha256, version, uploaded_by, storage_rel_path, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+             RETURNING *`,
+            [
+              fileId,
+              project.id,
+              project.subject,
+              input.area,
+              input.relativePath,
+              input.filename,
+              input.mimeType,
+              stored.bytes,
+              stored.sha256,
+              input.version ?? null,
+              input.uploadedBy,
+              stored.storageRelPath,
+            ],
+          )
+          return mapSandboxFile(rows[0]!)
+        })
+      }
+
+      const { rows } = await this.ctx.pool.query(
+        `INSERT INTO sandbox_files (
+           id, project_id, subject, area, path, filename, mime_type,
+           bytes, sha256, version, uploaded_by, storage_rel_path, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+         RETURNING *`,
+        [
+          fileId,
+          project.id,
+          project.subject,
+          input.area,
+          input.relativePath,
+          input.filename,
+          input.mimeType,
+          stored.bytes,
+          stored.sha256,
+          input.version ?? null,
+          input.uploadedBy,
+          stored.storageRelPath,
+        ],
+      )
+      return mapSandboxFile(rows[0]!)
+    } catch (err) {
+      await this.ctx.storage.deleteStoredFile(stored.storageRelPath).catch(() => {})
+      throw err
+    }
+  }
+
+  async uploadFileStream(input: {
+    projectId: string
+    expectedSubject?: string | ProjectAccessContext
+    area: SandboxArea
+    relativePath: string
+    filename: string
+    mimeType: string
+    version?: string
+    uploadedBy: 'customer' | 'agent'
+    stream: AsyncIterable<Buffer | Uint8Array | string>
+    maxFileBytes: number
+    maxProjectStorageBytes?: number
+    declaredBytes?: number
+    expectedSha256?: string
+    allowLockedConsultUpload?: boolean
+  }): Promise<SandboxFile> {
+    if (input.declaredBytes !== undefined && input.declaredBytes > input.maxFileBytes) {
+      throw new HttpError(
+        413,
+        'payload_too_large',
+        `Request body exceeds maximum size (${input.maxFileBytes} bytes)`,
+      )
+    }
+
+    const maxStorage = Number(input.maxProjectStorageBytes ?? 0)
+    const enforceStorageQuota = Number.isFinite(maxStorage) && maxStorage > 0
+
+    const { project, usedBytes } = await this.runUploadPreCheck({
+      projectId: input.projectId,
+      expectedSubject: input.expectedSubject,
+      uploadedBy: input.uploadedBy,
+      allowLockedConsultUpload: input.allowLockedConsultUpload,
+      maxProjectStorageBytes: enforceStorageQuota ? maxStorage : 0,
+      incomingBytes: input.declaredBytes,
+    })
+
+    const fileId = `fil_${randomUUID().slice(0, 12)}`
+    const remainingBytes = enforceStorageQuota ? Math.max(0, maxStorage - usedBytes) : undefined
+    const stored = await this.ctx.storage.writeProjectFileFromStream({
+      subject: project.subject,
+      projectId: project.id,
+      area: input.area,
+      fileId,
+      relativePath: input.relativePath,
+      stream: input.stream,
+      maxBytes: input.maxFileBytes,
+      maxRemainingProjectBytes: remainingBytes,
+      createQuotaError: enforceStorageQuota
+        ? () => createProjectStorageQuotaError(usedBytes, maxStorage)
+        : undefined,
+      expectedSha256: input.expectedSha256,
+    })
+
+    try {
+      if (enforceStorageQuota) {
+        return await withTransaction(this.ctx.pool, async (client) => {
+          await client.query(`SELECT id FROM projects WHERE id = $1 FOR UPDATE`, [project.id])
+          const currentUsed = await this.getProjectStorageUsedBytes(client, project.id)
+          if (currentUsed + stored.bytes > maxStorage) {
+            throw createProjectStorageQuotaError(currentUsed, maxStorage)
+          }
+          const { rows } = await client.query(
+            `INSERT INTO sandbox_files (
+               id, project_id, subject, area, path, filename, mime_type,
+               bytes, sha256, version, uploaded_by, storage_rel_path, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+             RETURNING *`,
+            [
+              fileId,
+              project.id,
+              project.subject,
+              input.area,
+              input.relativePath,
+              input.filename,
+              input.mimeType,
+              stored.bytes,
+              stored.sha256,
+              input.version ?? null,
+              input.uploadedBy,
+              stored.storageRelPath,
+            ],
+          )
+          return mapSandboxFile(rows[0]!)
+        })
+      }
+
+      const { rows } = await this.ctx.pool.query(
+        `INSERT INTO sandbox_files (
+           id, project_id, subject, area, path, filename, mime_type,
+           bytes, sha256, version, uploaded_by, storage_rel_path, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+         RETURNING *`,
+        [
+          fileId,
+          project.id,
+          project.subject,
+          input.area,
+          input.relativePath,
+          input.filename,
+          input.mimeType,
+          stored.bytes,
+          stored.sha256,
+          input.version ?? null,
+          input.uploadedBy,
+          stored.storageRelPath,
+        ],
+      )
+      return mapSandboxFile(rows[0]!)
+    } catch (err) {
+      await this.ctx.storage.deleteStoredFile(stored.storageRelPath).catch(() => {})
+      throw err
+    }
   }
 
   async listProjectFiles(

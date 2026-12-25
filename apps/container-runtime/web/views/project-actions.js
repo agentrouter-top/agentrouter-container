@@ -3,6 +3,7 @@
 import * as api from '../modules/api.js'
 import {
   DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_PROJECT_STORAGE_BYTES,
   formatUploadFailureSummary,
 } from '../modules/folder-drop.js'
 import {
@@ -27,8 +28,27 @@ import {
 import { isDocStudioBlankProjectSupported } from './welcome-view.js'
 
 export function getMaxUploadFileBytes() {
+  const fromMe = Number(state.me?.maxUploadBytes)
+  if (Number.isFinite(fromMe) && fromMe > 0) return fromMe
+  const fromDefLimits = Number(state.definition?.limits?.maxUploadBytes)
+  if (Number.isFinite(fromDefLimits) && fromDefLimits > 0) return fromDefLimits
   const configured = Number(state.definition?.bridgePolicy?.maxFileBytes)
   return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_MAX_FILE_BYTES
+}
+
+export function getMaxProjectStorageBytes() {
+  if (state.me?.maxProjectStorageBytes !== undefined && state.me?.maxProjectStorageBytes !== null) {
+    const fromMe = Number(state.me.maxProjectStorageBytes)
+    if (Number.isFinite(fromMe) && fromMe >= 0) return fromMe
+  }
+  if (
+    state.definition?.limits?.maxProjectStorageBytes !== undefined &&
+    state.definition?.limits?.maxProjectStorageBytes !== null
+  ) {
+    const fromDef = Number(state.definition.limits.maxProjectStorageBytes)
+    if (Number.isFinite(fromDef) && fromDef >= 0) return fromDef
+  }
+  return DEFAULT_MAX_PROJECT_STORAGE_BYTES
 }
 
 export function createProjectActions(ctx) {
@@ -147,6 +167,8 @@ export function createProjectActions(ctx) {
       uploadingFiles: state.uploadingFiles,
       sharedSpaces: state.sharedSpaces,
       studioStatus: state.studioStatus,
+      maxUploadBytes: getMaxUploadFileBytes(),
+      maxProjectStorageBytes: getMaxProjectStorageBytes(),
       onSelectTab: (nextTab) => {
         state.studioDrawerTab = nextTab === 'shared' ? 'shared' : 'project'
         renderCurrentStudioDrawer()
@@ -205,7 +227,7 @@ export function createProjectActions(ctx) {
     const maxFileBytes = getMaxUploadFileBytes()
     const batchLabel = formatUploadBatchLabel(list.map((f) => f.uploadName || f.name))
     ctx.showSpaceUploadNotice(
-      list.length > 1 ? `正在上传 0 / ${list.length} 份资料…` : `正在放入「项目空间」：${batchLabel}…`,
+      list.length > 1 ? `正在上传 0 / ${list.length} 份资料 (0%)…` : `正在放入「项目空间」：${batchLabel}…`,
       { tone: 'uploading', autoHideMs: 0 },
     )
 
@@ -231,12 +253,29 @@ export function createProjectActions(ctx) {
       }
 
       const activeUploads = new Map()
-      const syncUploadingUi = () => {
+      let drawerSyncTimer = null
+      let lastDrawerSyncAt = 0
+      const flushUploadingUi = () => {
+        if (drawerSyncTimer) {
+          clearTimeout(drawerSyncTimer)
+          drawerSyncTimer = null
+        }
+        lastDrawerSyncAt = Date.now()
         const others = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
           (u) => u && !batchIds.has(u.localId),
         )
         state.uploadingFiles = [...others, ...Array.from(activeUploads.values())]
-        renderCurrentStudioDrawer()
+        if (ctx.isStudioDrawerOpen()) {
+          renderCurrentStudioDrawer()
+        }
+      }
+      const syncUploadingUi = () => {
+        const now = Date.now()
+        if (now - lastDrawerSyncAt >= 180) {
+          flushUploadingUi()
+        } else if (!drawerSyncTimer) {
+          drawerSyncTimer = setTimeout(flushUploadingUi, 180)
+        }
       }
 
       const result = await api.uploadProjectFiles(targetProjectId, list, {
@@ -254,15 +293,24 @@ export function createProjectActions(ctx) {
           })
           syncUploadingUi()
         },
-        onProgress: ({ completed, total }) => {
+        onProgress: ({ completed, total, percent }) => {
           if (total > 1) {
-            ctx.showSpaceUploadNotice(`正在上传 ${completed} / ${total} 份资料…`, {
+            const pct = Number.isFinite(percent)
+              ? percent
+              : total > 0
+                ? Math.round((completed / total) * 100)
+                : 100
+            ctx.showSpaceUploadNotice(`正在上传 ${completed} / ${total} 份资料 (${pct}%)…`, {
               tone: 'uploading',
               autoHideMs: 0,
             })
           }
         },
       })
+      if (drawerSyncTimer) {
+        clearTimeout(drawerSyncTimer)
+        drawerSyncTimer = null
+      }
 
       await ctx.refreshActiveProjectMeta({ syncEvents: createdQuietly })
 
@@ -454,16 +502,23 @@ export function createProjectActions(ctx) {
     const maxFileBytes = getMaxUploadFileBytes()
     const batchLabel = formatUploadBatchLabel(list.map((f) => f.uploadName || f.name))
     ctx.showSpaceUploadNotice(
-      list.length > 1 ? `正在上传 0 / ${list.length} 份资料到「共享空间」…` : `正在放入「共享空间」：${batchLabel}…`,
+      list.length > 1
+        ? `正在上传 0 / ${list.length} 份资料 (0%) 到「共享空间」…`
+        : `正在放入「共享空间」：${batchLabel}…`,
       { tone: 'uploading', autoHideMs: 0 },
     )
     try {
       await ctx.ensureGuestAuthenticated()
       const result = await api.uploadSharedFiles(list, {
         maxFileBytes,
-        onProgress: ({ completed, total }) => {
+        onProgress: ({ completed, total, percent }) => {
           if (total > 1) {
-            ctx.showSpaceUploadNotice(`正在上传 ${completed} / ${total} 份资料到「共享空间」…`, {
+            const pct = Number.isFinite(percent)
+              ? percent
+              : total > 0
+                ? Math.round((completed / total) * 100)
+                : 100
+            ctx.showSpaceUploadNotice(`正在上传 ${completed} / ${total} 份资料 (${pct}%) 到「共享空间」…`, {
               tone: 'uploading',
               autoHideMs: 0,
             })

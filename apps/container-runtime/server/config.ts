@@ -119,6 +119,8 @@ export interface AiAccessGateConfig {
   globalDailyTokenCap: number
 }
 
+export const DEFAULT_MAX_PROJECT_STORAGE_BYTES = 20 * 1024 * 1024 * 1024 // 20 GB
+
 export interface RuntimeConfig {
   port: number
   host: string
@@ -140,6 +142,7 @@ export interface RuntimeConfig {
   catalog: CapabilityCatalog
   webDir: string
   maxUploadBytes: number
+  maxProjectStorageBytes: number
   ssePollIntervalMs: number
   sseKeepaliveIntervalMs: number
   storeTelemetryUrl: string | null
@@ -700,6 +703,17 @@ export function loadRuntimeConfig(
       : env.NODE_ENV === 'production'
 
   const maxUploadBytes = Number(env.MAX_UPLOAD_BYTES ?? String(container.bridgePolicy.maxFileBytes))
+  const rawMaxProjectStorageBytes = env.MAX_PROJECT_STORAGE_BYTES?.trim()
+  let maxProjectStorageBytes = DEFAULT_MAX_PROJECT_STORAGE_BYTES
+  if (rawMaxProjectStorageBytes !== undefined && rawMaxProjectStorageBytes.length > 0) {
+    const parsedStorageCap = Number(rawMaxProjectStorageBytes)
+    if (!Number.isFinite(parsedStorageCap) || parsedStorageCap < 0) {
+      throw new Error(
+        `Invalid MAX_PROJECT_STORAGE_BYTES "${rawMaxProjectStorageBytes}": expected a non-negative integer (0 = unlimited)`,
+      )
+    }
+    maxProjectStorageBytes = Math.floor(parsedStorageCap)
+  }
   const webDir = path.resolve(import.meta.dirname, '../web')
 
   const storeTelemetryUrl = env.STORE_TELEMETRY_URL?.trim().replace(/\/+$/, '') || null
@@ -941,7 +955,8 @@ export function loadRuntimeConfig(
     container,
     catalog: PLATFORM_CAPABILITY_CATALOG,
     webDir,
-    maxUploadBytes: Number.isFinite(maxUploadBytes) && maxUploadBytes > 0 ? maxUploadBytes : 52_428_800,
+    maxUploadBytes: Number.isFinite(maxUploadBytes) && maxUploadBytes > 0 ? maxUploadBytes : 104_857_600,
+    maxProjectStorageBytes,
     ssePollIntervalMs: Math.max(100, Number(env.SSE_POLL_INTERVAL_MS ?? '1000')),
     sseKeepaliveIntervalMs: Math.max(1000, Number(env.SSE_KEEPALIVE_INTERVAL_MS ?? '15000')),
     storeTelemetryUrl,

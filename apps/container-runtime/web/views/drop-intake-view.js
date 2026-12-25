@@ -8,11 +8,14 @@ import {
   formatUploadFailureSummary,
 } from '../modules/folder-drop.js'
 import { deriveConsultTitleFromText, formatBytes, state } from '../modules/state.js'
-import { getMaxUploadFileBytes } from './project-actions.js'
+import { getMaxProjectStorageBytes, getMaxUploadFileBytes } from './project-actions.js'
 import { el } from './shell-ui.js'
+
+const DROP_INTAKE_PREVIEW_LIMIT = 50
 
 export function createDropIntakeView(ctx) {
   let dropIntakeFiles = []
+  let dropIntakeListExpanded = false
   let dropIntakeSubmitting = false
   let dropIntakeScanning = false
   let dropIntakeScanNoticeTimer = null
@@ -63,29 +66,62 @@ export function createDropIntakeView(ctx) {
     if (!listEl) return
     listEl.replaceChildren()
     if (dropIntakeFiles.length === 0) {
+      dropIntakeListExpanded = false
       listEl.classList.add('hidden')
       return
     }
     listEl.classList.remove('hidden')
+    if (dropIntakeFiles.length <= DROP_INTAKE_PREVIEW_LIMIT) {
+      dropIntakeListExpanded = false
+    }
 
-    const totalBytes = dropIntakeFiles.reduce((sum, f) => sum + (Number(f?.size) || 0), 0)
+    let totalBytes = 0
+    const folderSet = new Set()
+    for (const f of dropIntakeFiles) {
+      totalBytes += Number(f?.size) || 0
+      const p = f?.displayPath || f?.relativePath || ''
+      const slashIdx = p.lastIndexOf('/')
+      if (slashIdx > 0) {
+        folderSet.add(p.slice(0, slashIdx))
+      }
+    }
+    const maxProjectStorageBytes = getMaxProjectStorageBytes()
+    const overProjectQuota = maxProjectStorageBytes > 0 && totalBytes > maxProjectStorageBytes
+
     const head = document.createElement('div')
     head.className = 'drop-intake-list-head'
     const summarySpan = document.createElement('span')
-    summarySpan.textContent = `已选 ${dropIntakeFiles.length} 份资料 · 共 ${formatBytes(totalBytes)}`
+    const folderPart = folderSet.size > 0 ? `（${folderSet.size} 个文件夹）` : ''
+    const quotaPart =
+      maxProjectStorageBytes > 0 ? ` / ${formatBytes(maxProjectStorageBytes)} 额度` : ''
+    summarySpan.textContent = `已选 ${dropIntakeFiles.length} 份资料${folderPart} · 共 ${formatBytes(totalBytes)}${quotaPart}`
     const clearBtn = document.createElement('button')
     clearBtn.type = 'button'
     clearBtn.className = 'link-btn'
     clearBtn.textContent = '清空'
     clearBtn.addEventListener('click', () => {
       dropIntakeFiles = []
+      dropIntakeListExpanded = false
       renderDropIntakeFileList()
       syncDropIntakeSubmitState()
     })
     head.append(summarySpan, clearBtn)
     listEl.appendChild(head)
 
-    dropIntakeFiles.forEach((f, idx) => {
+    if (overProjectQuota) {
+      const warnEl = document.createElement('div')
+      warnEl.className = 'drop-intake-quota-warn'
+      warnEl.textContent = `当前已选资料总大小（${formatBytes(totalBytes)}）超过单项目 ${formatBytes(maxProjectStorageBytes)} 额度，请移除部分大文件后再提交`
+      listEl.appendChild(warnEl)
+    }
+
+    const visibleCount = dropIntakeListExpanded
+      ? dropIntakeFiles.length
+      : Math.min(dropIntakeFiles.length, DROP_INTAKE_PREVIEW_LIMIT)
+    const frag = document.createDocumentFragment()
+
+    for (let idx = 0; idx < visibleCount; idx += 1) {
+      const f = dropIntakeFiles[idx]
       const displayName = f.uploadName || f.name
       const displayPath = f.displayPath || f.relativePath || ''
       const folderPrefix = displayPath.includes('/')
@@ -129,26 +165,41 @@ export function createDropIntakeView(ctx) {
       })
 
       row.append(info, rmBtn)
-      listEl.appendChild(row)
-    })
+      frag.appendChild(row)
+    }
+
+    listEl.appendChild(frag)
+
+    if (dropIntakeFiles.length > DROP_INTAKE_PREVIEW_LIMIT) {
+      const remaining = dropIntakeFiles.length - DROP_INTAKE_PREVIEW_LIMIT
+      const toggleBtn = document.createElement('button')
+      toggleBtn.type = 'button'
+      toggleBtn.id = 'btn-drop-intake-toggle-list'
+      toggleBtn.className = 'drop-intake-expand-btn'
+      toggleBtn.textContent = dropIntakeListExpanded ? '收起列表' : `展开查看其余 ${remaining} 份`
+      toggleBtn.addEventListener('click', () => {
+        dropIntakeListExpanded = !dropIntakeListExpanded
+        renderDropIntakeFileList()
+      })
+      listEl.appendChild(toggleBtn)
+    }
   }
 
   function addDropIntakeFiles(fileList) {
     const incoming = Array.from(fileList || []).filter(Boolean)
     if (incoming.length === 0) return 0
+    const existingKeys = new Set()
+    for (const existing of dropIntakeFiles) {
+      const existingIdentity =
+        existing.displayPath || existing.relativePath || existing.originalName || existing.name
+      existingKeys.add(`${existingIdentity}\0${existing.size}\0${existing.lastModified}`)
+    }
     let added = 0
     for (const f of incoming) {
       const incomingIdentity = f.displayPath || f.relativePath || f.originalName || f.name
-      const dup = dropIntakeFiles.some((existing) => {
-        const existingIdentity =
-          existing.displayPath || existing.relativePath || existing.originalName || existing.name
-        return (
-          existingIdentity === incomingIdentity &&
-          existing.size === f.size &&
-          existing.lastModified === f.lastModified
-        )
-      })
-      if (!dup) {
+      const key = `${incomingIdentity}\0${f.size}\0${f.lastModified}`
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key)
         dropIntakeFiles.push(f)
         added += 1
       }
@@ -228,6 +279,16 @@ export function createDropIntakeView(ctx) {
     errEl?.classList.add('hidden')
     if (dropIntakeFiles.length === 0 && !notes) return
 
+    const maxProjectStorageBytes = getMaxProjectStorageBytes()
+    const selectedTotalBytes = dropIntakeFiles.reduce((sum, f) => sum + (Number(f?.size) || 0), 0)
+    if (maxProjectStorageBytes > 0 && selectedTotalBytes > maxProjectStorageBytes) {
+      if (errEl) {
+        errEl.textContent = `所选资料总大小（${formatBytes(selectedTotalBytes)}）超过单项目 ${formatBytes(maxProjectStorageBytes)} 额度，请移除部分大文件后重试`
+        errEl.classList.remove('hidden')
+      }
+      return
+    }
+
     const accessOk = await ctx.ensureAiAccessBeforeAction()
     if (!accessOk) return
 
@@ -255,14 +316,19 @@ export function createDropIntakeView(ctx) {
       let uploadRes = { uploaded: [], errors: [], summary: '' }
       if (dropIntakeFiles.length > 0) {
         if (statusEl) {
-          statusEl.textContent = `正在上传 0 / ${dropIntakeFiles.length} 份资料…`
+          statusEl.textContent = `正在上传 0 / ${dropIntakeFiles.length} 份资料 (0%)…`
         }
         uploadRes = await api.uploadProjectFiles(project.id, dropIntakeFiles, {
           prefix: null,
           maxFileBytes,
-          onProgress: ({ completed, total }) => {
+          onProgress: ({ completed, total, percent }) => {
             if (statusEl) {
-              statusEl.textContent = `正在上传 ${completed} / ${total} 份资料…`
+              const pct = Number.isFinite(percent)
+                ? percent
+                : total > 0
+                  ? Math.round((completed / total) * 100)
+                  : 100
+              statusEl.textContent = `正在上传 ${completed} / ${total} 份资料 (${pct}%)…`
             }
           },
         })
@@ -293,6 +359,7 @@ export function createDropIntakeView(ctx) {
 
       const totalUploaded = uploadRes.uploaded.length
       dropIntakeFiles = []
+      dropIntakeListExpanded = false
       el('drop-intake-form')?.reset()
       renderDropIntakeFileList()
       setDropIntakeScanStatus('')
@@ -333,10 +400,21 @@ export function createDropIntakeView(ctx) {
     const dropFileInput = el('drop-intake-file-input')
     const dropFolderInput = el('drop-intake-folder-input')
 
+    const onScanProgress = ({ foundCount }) => {
+      if (foundCount > 0) {
+        setDropIntakeScanStatus(`正在读取文件夹内容… 已发现 ${foundCount} 份资料`)
+      } else {
+        setDropIntakeScanStatus('正在读取文件夹内容…')
+      }
+    }
+
     const handleDropIntakeDataTransfer = (dataTransfer) => {
       const existingNames = dropIntakeFiles.map((f) => f.uploadName || f.name)
       // Snapshot DataTransfer synchronously BEFORE awaiting folder traversal
-      const extractionPromise = extractFilesFromDataTransfer(dataTransfer, { existingNames })
+      const extractionPromise = extractFilesFromDataTransfer(dataTransfer, {
+        existingNames,
+        onProgress: onScanProgress,
+      })
       dropIntakeScanning = true
       syncDropIntakeSubmitState()
       setDropIntakeScanStatus('正在读取文件夹内容…')
@@ -416,12 +494,16 @@ export function createDropIntakeView(ctx) {
     })
     dropFileInput?.addEventListener('change', (e) => {
       const existingNames = dropIntakeFiles.map((f) => f.uploadName || f.name)
-      applyDropIntakeExtraction(extractFilesFromInputFileList(e.target.files, { existingNames }))
+      applyDropIntakeExtraction(
+        extractFilesFromInputFileList(e.target.files, { existingNames, onProgress: onScanProgress }),
+      )
       e.target.value = ''
     })
     dropFolderInput?.addEventListener('change', (e) => {
       const existingNames = dropIntakeFiles.map((f) => f.uploadName || f.name)
-      applyDropIntakeExtraction(extractFilesFromInputFileList(e.target.files, { existingNames }))
+      applyDropIntakeExtraction(
+        extractFilesFromInputFileList(e.target.files, { existingNames, onProgress: onScanProgress }),
+      )
       e.target.value = ''
     })
     el('drop-intake-notes')?.addEventListener('input', syncDropIntakeSubmitState)
