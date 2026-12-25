@@ -152,6 +152,7 @@ const SCHEMA_STATEMENTS: string[] = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `ALTER TABLE sandbox_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
+  `ALTER TABLE sandbox_files ADD COLUMN IF NOT EXISTS original_relative_path TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_sandbox_files_project ON sandbox_files (project_id, created_at ASC)`,
 
   `CREATE TABLE IF NOT EXISTS project_annotations (

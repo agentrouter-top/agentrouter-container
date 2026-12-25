@@ -12,6 +12,7 @@ import {
   ABP_PROTOCOL_VERSION,
   BridgeAgentProfileResponseSchema,
   BridgePromoteSpaceFileRequestSchema,
+  BridgeSpaceOrganizeRequestSchema,
   ClaimProjectRequestSchema,
   ContainerDefinitionSchema,
   CreateAnnotationBatchRequestSchema,
@@ -1232,6 +1233,177 @@ export class InMemoryContainerServer {
         bytes: stored.bytes,
       })
       sendJson(res, 201, { spaceFile, deduplicated: false })
+      return
+    }
+
+    if (method === 'POST' && rest === '/space/organize') {
+      const body = BridgeSpaceOrganizeRequestSchema.parse(await readJsonBody(req))
+      if (project.status === 'cancelled' || project.status === 'completed') {
+        throw new HttpFailure(409, 'project_closed', `Project ${project.id} is ${project.status}`)
+      }
+      const seenIds = new Set<string>()
+      for (const op of body.operations) {
+        if (seenIds.has(op.fileId)) {
+          throw new HttpFailure(400, 'duplicate_file_id', `Duplicate fileId "${op.fileId}"`)
+        }
+        seenIds.add(op.fileId)
+      }
+
+      const projectFiles = [...this.files.values()].filter((f) => f.meta.projectId === project.id)
+      const byId = new Map(projectFiles.map((f) => [f.meta.id, f]))
+      const movingIds = new Set<string>()
+      const planned: Array<{
+        stored: StoredFile
+        previousPath: string
+        previousFilename: string
+        newPath: string
+        newFilename: string
+        changed: boolean
+        preservedOriginalPath: string | null
+      }> = []
+
+      for (const op of body.operations) {
+        const stored = byId.get(op.fileId)
+        if (!stored) {
+          throw new HttpFailure(404, 'file_not_found', `Sandbox file not found: ${op.fileId}`)
+        }
+        const rawFolder = String(op.targetFolder ?? '').trim()
+        if (
+          /[\u0000-\u001f\u007f\\]/.test(rawFolder) ||
+          rawFolder.startsWith('/') ||
+          /^[A-Za-z]:/.test(rawFolder) ||
+          rawFolder.includes('//')
+        ) {
+          throw new HttpFailure(400, 'invalid_target_path', `Invalid targetFolder "${rawFolder}"`)
+        }
+        const cleanFolder = rawFolder.replace(/\/+$/, '')
+        if (cleanFolder) {
+          for (const seg of cleanFolder.split('/')) {
+            if (!seg || seg === '.' || seg === '..' || seg.startsWith('.ar-')) {
+              throw new HttpFailure(400, 'invalid_target_path', `Invalid folder segment "${seg}"`)
+            }
+          }
+        }
+        const finalFilename =
+          op.targetFilename !== undefined ? op.targetFilename.trim() : stored.meta.filename
+        if (
+          !finalFilename ||
+          finalFilename.length > 200 ||
+          finalFilename === '.' ||
+          finalFilename === '..' ||
+          finalFilename.includes('/') ||
+          /[\u0000-\u001f\u007f\\]/.test(finalFilename) ||
+          finalFilename.startsWith('.ar-')
+        ) {
+          throw new HttpFailure(400, 'invalid_target_path', `Invalid targetFilename "${finalFilename}"`)
+        }
+        const newPath = cleanFolder ? `${cleanFolder}/${finalFilename}` : finalFilename
+        if (
+          newPath.startsWith('working/specialists/') ||
+          newPath.startsWith('specialists/') ||
+          newPath.startsWith('.ar-') ||
+          newPath.includes('/.ar-') ||
+          !SafeRelativePathSchema.safeParse(newPath).success
+        ) {
+          throw new HttpFailure(400, 'invalid_target_path', `Invalid target path "${newPath}"`)
+        }
+
+        const changed = newPath !== stored.meta.path || finalFilename !== stored.meta.filename
+        const preservedOriginalPath = changed
+          ? (stored.meta.originalRelativePath ?? stored.meta.path)
+          : (stored.meta.originalRelativePath ?? null)
+        movingIds.add(op.fileId)
+        planned.push({
+          stored,
+          previousPath: stored.meta.path,
+          previousFilename: stored.meta.filename,
+          newPath,
+          newFilename: finalFilename,
+          changed,
+          preservedOriginalPath,
+        })
+      }
+
+      const occupied = new Map<string, string>()
+      for (const f of projectFiles) {
+        if (movingIds.has(f.meta.id)) continue
+        occupied.set(`${f.meta.area}:${f.meta.path.toLowerCase()}`, f.meta.id)
+      }
+      for (const p of planned) {
+        const key = `${p.stored.meta.area}:${p.newPath.toLowerCase()}`
+        const conflict = occupied.get(key)
+        if (conflict && conflict !== p.stored.meta.id) {
+          throw new HttpFailure(409, 'path_collision', `Target path "${p.newPath}" collides with ${conflict}`)
+        }
+        occupied.set(key, p.stored.meta.id)
+      }
+
+      let movedCount = 0
+      let unchangedCount = 0
+      const results = planned.map((p) => {
+        if (p.changed) {
+          movedCount += 1
+          p.stored.meta = {
+            ...p.stored.meta,
+            path: p.newPath,
+            filename: p.newFilename,
+            ...(p.preservedOriginalPath ? { originalRelativePath: p.preservedOriginalPath } : {}),
+          }
+        } else {
+          unchangedCount += 1
+        }
+        return {
+          fileId: p.stored.meta.id,
+          area: p.stored.meta.area,
+          previousPath: p.previousPath,
+          newPath: p.newPath,
+          originalRelativePath: p.preservedOriginalPath,
+          previousFilename: p.previousFilename,
+          newFilename: p.newFilename,
+          changed: p.changed,
+          file: p.stored.meta,
+        }
+      })
+
+      const summary =
+        body.summary?.trim() ||
+        (movedCount > 0 ? `已整理 ${movedCount} 份项目文件至结构化目录` : null)
+      let event: ProjectEvent | null = null
+      if (movedCount > 0 && body.emitEvent !== false) {
+        const first = results.find((r) => r.changed)
+        if (first) {
+          const agentId = headerStr(req, 'x-agent-id')?.trim() || project.claimedBy || 'agent'
+          event = this.appendEvent(
+            project,
+            {
+              role: 'agent',
+              id: agentId,
+              ...(body.agentRole ? { agentRole: body.agentRole } : {}),
+              ...(body.agentLabel ? { agentLabel: body.agentLabel } : {}),
+              ...(body.waveId ? { waveId: body.waveId } : {}),
+            },
+            {
+              kind: 'file_updated',
+              fileId: first.fileId,
+              filename: first.newFilename,
+              area: first.area,
+              ...(body.agentRole ? { agentRole: body.agentRole } : {}),
+              ...(body.agentLabel ? { agentLabel: body.agentLabel } : {}),
+              ...(summary ? { summary } : {}),
+              ...(body.waveId ? { waveId: body.waveId } : {}),
+            },
+          ).event
+        }
+      }
+
+      sendJson(res, 200, {
+        projectId: project.id,
+        movedCount,
+        unchangedCount,
+        results,
+        summary,
+        event,
+      })
       return
     }
 

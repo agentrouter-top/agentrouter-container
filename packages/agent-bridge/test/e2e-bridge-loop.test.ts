@@ -200,6 +200,7 @@ describe('agent-bridge full E2E Business Container loop', () => {
       'container_space_read',
       'container_space_write',
       'container_space_patch',
+      'container_space_organize',
       'container_space_fetch_local',
       'container_get_events',
       'container_wait_reply',

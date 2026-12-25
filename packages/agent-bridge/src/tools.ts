@@ -1,4 +1,4 @@
-// The 22 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
+// The 23 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
 // (Antigravity, Claude Code, Codex, Cursor, OpenClaw).
 // Strictly generic Product 1 primitives — Cloud-First direct space access + works with ANY Business Container consumer app.
 import { randomUUID } from 'node:crypto'
@@ -11,6 +11,7 @@ import {
   AgentChallengeEventBodySchema,
   AgentHandoffEventBodySchema,
   ArtifactAnchorSchema,
+  BridgeSpaceOrganizeOperationSchema,
   BridgeSpacePatchEditSchema,
   CanvasActivityEventBodySchema,
   CardContributorSchema,
@@ -28,6 +29,7 @@ import {
   resolveCliStreamProfile,
   validateContainerManifest,
   type CliStreamProfile,
+  type EventAttachment,
   type PostAgentEventInput,
 } from '@agentrouter-top/container-protocol'
 import { BridgeHttpError, type AgentBridgeClient } from './client.ts'
@@ -189,7 +191,117 @@ async function writeFileAtomicSimple(destPath: string, bytes: Uint8Array): Promi
   await renameFileWithRetry(tmpPath, destPath)
 }
 
-export const BRIDGE_MCP_TOOL_COUNT = 22
+const DownloadLinkInputSchema = z.object({
+  fileId: z.string().trim().min(1).max(128),
+  filename: z.string().trim().min(1).max(260).optional(),
+  label: z.string().trim().min(1).max(200).optional(),
+  scope: z.enum(['project', 'shared_customer', 'shared_studio']).optional(),
+  exportFormat: z.enum(['docx']).optional(),
+})
+
+type DownloadLinkInput = z.infer<typeof DownloadLinkInputSchema>
+
+interface ResolvedCustomerDownloadLink {
+  fileId: string
+  filename: string
+  label: string
+  url: string
+  mimeType: string
+  bytes: number
+  scope: 'project' | 'shared_customer' | 'shared_studio'
+}
+
+function buildCustomerFileDownloadUrl(
+  projectId: string,
+  fileId: string,
+  scope: 'project' | 'shared_customer' | 'shared_studio',
+  exportFormat?: 'docx',
+): string {
+  if (scope === 'shared_customer' || scope === 'shared_studio') {
+    return exportFormat === 'docx'
+      ? `/api/container/v1/spaces/shared/files/${encodeURIComponent(fileId)}/export?format=docx`
+      : `/api/container/v1/spaces/shared/files/${encodeURIComponent(fileId)}/content`
+  }
+  return exportFormat === 'docx'
+    ? `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/export?format=docx`
+    : `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/download`
+}
+
+async function resolveCustomerDownloadLinks(
+  client: AgentBridgeClient,
+  projectId: string,
+  inputs: readonly DownloadLinkInput[],
+): Promise<{ links: ResolvedCustomerDownloadLink[]; attachments: EventAttachment[] }> {
+  if (inputs.length === 0) {
+    return { links: [], attachments: [] }
+  }
+
+  const metaById = new Map<
+    string,
+    { filename: string; mimeType: string; bytes: number; scope: 'project' | 'shared_customer' | 'shared_studio' }
+  >()
+  try {
+    const spaces = await client.getProjectSpaces(projectId)
+    for (const f of spaces.projectFiles) {
+      metaById.set(f.id, { filename: f.filename, mimeType: f.mimeType, bytes: f.bytes, scope: 'project' })
+    }
+    for (const f of spaces.sharedCustomer) {
+      metaById.set(f.id, { filename: f.filename, mimeType: f.mimeType, bytes: f.sizeBytes, scope: 'shared_customer' })
+    }
+    for (const f of spaces.sharedStudio) {
+      metaById.set(f.id, { filename: f.filename, mimeType: f.mimeType, bytes: f.sizeBytes, scope: 'shared_studio' })
+    }
+  } catch {
+    try {
+      const sb = await client.getSandbox(projectId)
+      for (const f of sb.files) {
+        metaById.set(f.id, { filename: f.filename, mimeType: f.mimeType, bytes: f.bytes, scope: 'project' })
+      }
+    } catch {
+      // Non-fatal: still construct clean direct download URLs from caller arguments
+    }
+  }
+
+  const links: ResolvedCustomerDownloadLink[] = []
+  const attachments: EventAttachment[] = []
+  const seenAttachmentIds = new Set<string>()
+
+  for (const item of inputs) {
+    const meta = metaById.get(item.fileId)
+    const scope = item.scope ?? meta?.scope ?? 'project'
+    const filename = item.filename ?? meta?.filename ?? item.fileId
+    const mimeType = meta?.mimeType ?? inferMimeType(filename)
+    const bytes = meta?.bytes ?? 0
+    const url = buildCustomerFileDownloadUrl(projectId, item.fileId, scope, item.exportFormat)
+    const defaultLabel = item.exportFormat === 'docx' ? `下载 Word：${filename}` : `下载：${filename}`
+    const label = item.label ?? defaultLabel
+
+    links.push({
+      fileId: item.fileId,
+      filename,
+      label,
+      url,
+      mimeType,
+      bytes,
+      scope,
+    })
+
+    if (scope === 'project' && !seenAttachmentIds.has(item.fileId)) {
+      seenAttachmentIds.add(item.fileId)
+      attachments.push({
+        fileId: item.fileId,
+        filename,
+        mimeType,
+        bytes,
+        kind: 'file',
+      })
+    }
+  }
+
+  return { links, attachments }
+}
+
+export const BRIDGE_MCP_TOOL_COUNT = 23
 
 export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[] {
   const rawStrict = process.env.AR_WATCH_STRICT_ISOLATION?.trim().toLowerCase()
@@ -367,6 +479,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           area: string
           folder: string
           path: string
+          originalRelativePath?: string | null
           filename: string
           mimeType: string
           bytes: number
@@ -407,6 +520,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             area: f.area,
             folder: folderOf(f.path),
             path: f.path,
+            originalRelativePath: f.originalRelativePath ?? null,
             filename: f.filename,
             mimeType: f.mimeType,
             bytes: f.bytes,
@@ -802,6 +916,41 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
     ),
 
     defineTool(
+      'container_space_organize',
+      'Non-destructively organize messy or unsorted files within a project into clean structured folders (e.g. 01-规范指引/, 02-核心设计/, 99-重复与归档/) by batch-updating relative paths and optional filenames. Preserves physical blobs untouched and records originalRelativePath on first move so zero user data is ever lost or deleted.',
+      z.object({
+        projectId: z.string().min(1),
+        operations: z.array(BridgeSpaceOrganizeOperationSchema).min(1).max(200),
+        summary: z.string().trim().max(1000).optional(),
+        agentRole: z.string().trim().min(1).max(64).optional(),
+        agentLabel: z.string().trim().min(1).max(120).optional(),
+        waveId: z.string().trim().min(1).max(128).optional(),
+        emitEvent: z.boolean().default(true),
+      }),
+      async (args) => {
+        const { budget } = await getProfileAndBudget()
+        const cleanSummary =
+          args.summary !== undefined
+            ? sanitizeEdgeText(args.summary, { maxChars: 1000 }) || undefined
+            : undefined
+        if (args.summary && cleanSummary !== args.summary) {
+          const saved =
+            Buffer.byteLength(args.summary, 'utf8') -
+            Buffer.byteLength(cleanSummary ?? '', 'utf8')
+          budget.recordSaved(saved)
+        }
+        return ctx.client.organizeProjectFiles(args.projectId, {
+          operations: args.operations,
+          summary: cleanSummary,
+          agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
+          agentLabel: args.agentLabel,
+          waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
+          emitEvent: args.emitEvent,
+        })
+      },
+    ),
+
+    defineTool(
       'container_space_fetch_local',
       'Selective local fetch for binary documents (DOCX, XLSX, PDF, images, media): supports single fileId OR batch fileIds (1–25 files fetched concurrently at concurrency 4), backed by a bounded content-addressed SHA-256 disk cache and copied safely into the disposable per-turn temp folder. Prefer container_space_read for text/Markdown/JSON/CSV.',
       z
@@ -1036,12 +1185,13 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
     defineTool(
       'container_post_message',
-      'Send a proactive text message or workflow milestone update into the customer project timeline.',
+      'Send a proactive text message or workflow milestone update into the customer project timeline. Pass optional downloadLinks (fileId + optional label/exportFormat) to attach crisp direct download links for project or shared files directly in chat.',
       z.object({
         projectId: z.string().min(1),
         kind: z.enum(['text', 'milestone']).default('text'),
         body: z.string().min(1).optional(),
         format: z.enum(['plain', 'markdown']).default('markdown'),
+        downloadLinks: z.array(DownloadLinkInputSchema).max(20).optional(),
         stageId: z.string().min(1).optional(),
         label: z.string().min(1).optional(),
         status: MilestoneStatusSchema.optional(),
@@ -1088,42 +1238,112 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         if (!args.body) {
           throw new Error('Text messages require a non-empty body.')
         }
+
+        const resolvedDownloads =
+          args.downloadLinks && args.downloadLinks.length > 0
+            ? await resolveCustomerDownloadLinks(ctx.client, args.projectId, args.downloadLinks)
+            : { links: [], attachments: [] }
+
+        let finalBody = args.body
+        let finalFormat = args.format
+        if (resolvedDownloads.links.length > 0) {
+          const missingLines = resolvedDownloads.links
+            .filter((l) => !finalBody.includes(l.url))
+            .map((l) => `- [${l.label}](${l.url})`)
+          if (missingLines.length > 0) {
+            finalBody = `${finalBody.trimEnd()}\n\n${missingLines.join('\n')}`
+          }
+          finalFormat = 'markdown'
+        }
+
         const eventInput: PostAgentEventInput = {
           idempotencyKey: args.idempotencyKey,
           payload: {
             kind: 'text',
-            body: args.body,
-            format: args.format,
-            attachments: [],
+            body: finalBody,
+            format: finalFormat,
+            attachments: resolvedDownloads.attachments,
             ...(lane ? { lane } : {}),
+            ...(resolvedDownloads.links.length > 0
+              ? { meta: { downloadLinks: resolvedDownloads.links } }
+              : {}),
           },
         }
         const filtered = filterOutboundTurnEvent(eventInput, profile, budget)
-        return ctx.client.postEvent(args.projectId, filtered ?? eventInput)
+        const posted = await ctx.client.postEvent(args.projectId, filtered ?? eventInput)
+        return resolvedDownloads.links.length > 0
+          ? { ...posted, downloadLinks: resolvedDownloads.links }
+          : posted
       },
     ),
 
     defineTool(
       'container_post_card',
-      'Post one of the 5 structured interactive cards (analysis_report, clarification_form, approval_gate, deliverable_bundle, vault_proposal) directly into the customer timeline.',
+      'Post one of the 5 structured interactive cards (analysis_report, clarification_form, approval_gate, deliverable_bundle, vault_proposal) directly into the customer timeline, with optional crisp direct download links for referenced files.',
       z.object({
         projectId: z.string().min(1),
         cardId: z.string().min(1).optional(),
         card: InteractiveCardSchema,
+        downloadLinks: z.array(DownloadLinkInputSchema).max(20).optional(),
         idempotencyKey: z.string().min(1).max(128).optional(),
       }),
       async (args) => {
         const { profile, budget } = await getProfileAndBudget()
+        let resolvedLinks: ResolvedCustomerDownloadLink[] = []
+        let cardPayload = args.card
+
+        if (args.downloadLinks && args.downloadLinks.length > 0) {
+          const resolved = await resolveCustomerDownloadLinks(
+            ctx.client,
+            args.projectId,
+            args.downloadLinks,
+          )
+          resolvedLinks = resolved.links
+          if (cardPayload.type === 'analysis_report' && resolvedLinks.length > 0) {
+            const hasDownloadSec = cardPayload.sections.some((s) => s.id === 'download_links')
+            if (!hasDownloadSec) {
+              cardPayload = {
+                ...cardPayload,
+                sections: [
+                  ...cardPayload.sections,
+                  {
+                    id: 'download_links',
+                    heading: '文件下载链接',
+                    bullets: resolvedLinks.map((l) => `[${l.label}](${l.url})`),
+                    items: resolvedLinks.map((l) => ({
+                      key: l.filename,
+                      value: l.url,
+                      status: 'ok' as const,
+                      note: l.label,
+                    })),
+                  },
+                ],
+              }
+            }
+          }
+        } else if (cardPayload.type === 'deliverable_bundle' && cardPayload.files.length > 0) {
+          resolvedLinks = cardPayload.files.map((f) => ({
+            fileId: f.fileId,
+            filename: f.filename,
+            label: `下载：${f.filename}`,
+            url: buildCustomerFileDownloadUrl(args.projectId, f.fileId, 'project'),
+            mimeType: f.mimeType,
+            bytes: f.bytes,
+            scope: 'project',
+          }))
+        }
+
         const eventInput: PostAgentEventInput = {
           idempotencyKey: args.idempotencyKey,
           payload: {
             kind: 'card',
             cardId: args.cardId,
-            card: args.card,
+            card: cardPayload,
           },
         }
         const filtered = filterOutboundTurnEvent(eventInput, profile, budget)
-        return ctx.client.postEvent(args.projectId, filtered ?? eventInput)
+        const posted = await ctx.client.postEvent(args.projectId, filtered ?? eventInput)
+        return resolvedLinks.length > 0 ? { ...posted, downloadLinks: resolvedLinks } : posted
       },
     ),
 

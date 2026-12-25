@@ -142,6 +142,7 @@ export function renderCloudWorkspaceAgentsMd(
     '   - Build your organized engineering index, analysis notes, and working drafts directly in Cloud `working/` via `container_space_write` and `container_space_patch`.',
     '   - Propose reusable company assets (credentials, certifications, profiles, templates) via `container_propose_vault`.',
     '   - Publish final versioned deliverables via `container_publish_deliverables`.',
+    '6. **Proactive File Space Hygiene & Chat Download Links**: Whenever the user drops a messy or flat batch of files (or asks to tidy up the workspace), proactively organize them non-destructively into clean structured folders (e.g. `01-规范指引/`, `02-核心设计/`, `99-重复与归档/`) via `container_space_organize` without ever deleting originals; whenever the user asks to download a file or deliverable, send direct clickable download links straight in chat via `container_post_message` (`downloadLinks`).',
     CLOUD_WORKSPACE_AGENTS_END_MARKER,
   )
 

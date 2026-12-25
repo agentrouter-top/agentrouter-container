@@ -539,7 +539,7 @@ describe('Space Folder Explorer, Multi-Format Previewers, Diff Normalization & T
 
       const spaceBtn = paneEl.querySelector('#btn-canvas-space-tree')
       expect(spaceBtn).toBeTruthy()
-      expect(spaceBtn?.textContent).toContain('项目空间')
+      expect(spaceBtn?.textContent).toContain('文件空间')
       const countBadge = spaceBtn?.querySelector('.canvas-space-count')
       expect(countBadge?.classList.contains('hidden')).toBe(true)
       expect(countBadge?.textContent).toBe('')
@@ -641,103 +641,100 @@ describe('Space Folder Explorer, Multi-Format Previewers, Diff Normalization & T
     }
   })
 
-  it('renders Finder-like Slide-Over Space Drawer with 1-click preview, 1-click Download on every file, promote & quiet + 上传 without (0) noise', () => {
+  it('renders unified AgentTeam-style File Space Tree in drawer with zero shared-space tab split, collapsible folders, hover overflow download, 1-click preview & pagination', () => {
     const restoreDom = installMiniDom()
     try {
       const tabsEl = new MiniElement('div')
       const bodyEl = new MiniElement('div')
       const previewed: string[] = []
-      const promoted: string[] = []
 
-      // Empty project: zero "(0)" count badges on tabs
+      // Empty project: legacy shared-space tabs hidden, zero "(0)" noise
       renderStudioProgressDrawer(bodyEl, {
         tabsEl,
-        activeTab: 'project',
-        project: { id: 'prj_empty', status: 'in_progress', workflowMode: 'direct' },
+        project: { id: 'prj_empty', title: '空白项目', status: 'in_progress', workflowMode: 'direct' },
         definition: { stages: [] },
         files: [],
         sharedSpaces: { studioFiles: [], customerFiles: [] },
-        onUploadProjectFiles: async () => {},
       })
+      expect(tabsEl.classList.contains('hidden')).toBe(true)
       expect(tabsEl.querySelectorAll('.space-tab-count')).toHaveLength(0)
       expect(tabsEl.textContent).not.toContain('(0)')
-      expect(bodyEl.querySelector('#btn-upload-project-space')?.textContent).toBe('+ 上传')
 
-      // Populated project: Finder folders + 1-click preview + 1-click download + promote
+      // Populated project + shared files: unified root folders (project + 通用资料与模板), ZERO always-on download buttons!
       renderStudioProgressDrawer(bodyEl, {
         tabsEl,
-        activeTab: 'project',
         activeFileId: 'f_deliv',
-        project: { id: 'prj_1', status: 'in_progress', workflowMode: 'direct' },
+        project: { id: 'prj_1', title: '南网寻源方案', status: 'in_progress', workflowMode: 'direct' },
         definition: { stages: [] },
         files: [
-          { id: 'f_deliv', area: 'deliverables', filename: '技术方案.md', version: 'v1.0', mimeType: 'text/markdown', bytes: 4096 },
-          { id: 'f_input', area: 'inputs', filename: '招标文件.pdf', mimeType: 'application/pdf', bytes: 8192 },
-          { id: 'f_ar', area: 'working', filename: '.ar-hidden.md', path: '.ar-hidden.md', mimeType: 'text/markdown', bytes: 100 },
+          { id: 'f_deliv', area: 'deliverables', path: 'v1.0/技术方案.md', filename: '技术方案.md', version: 'v1.0', mimeType: 'text/markdown', bytes: 4096 },
+          { id: 'f_input', area: 'inputs', path: '招标文件.pdf', filename: '招标文件.pdf', mimeType: 'application/pdf', bytes: 8192 },
+          { id: 'f_ar', area: 'working', path: '.ar-hidden.md', filename: '.ar-hidden.md', mimeType: 'text/markdown', bytes: 100 },
         ],
         sharedSpaces: {
-          customerFiles: [{ id: 'sf_1', filename: '资质清单.csv', mimeType: 'text/csv', bytes: 512 }],
+          customerFiles: [{ id: 'sf_1', path: '资质清单.csv', filename: '资质清单.csv', mimeType: 'text/csv', sizeBytes: 512 }],
           studioFiles: [],
         },
         onOpenFileInCanvas: (f: { id: string }) => previewed.push(f.id),
-        onPromoteProjectFile: async (f: { id: string }) => {
-          promoted.push(f.id)
-        },
-        onUploadProjectFiles: async () => {},
       })
 
-      const folderLabels = bodyEl.querySelectorAll('.drawer-folder-label').map((n) => n.textContent)
-      expect(folderLabels).toEqual(['交付成稿', '上传资料'])
-      const rows = bodyEl.querySelectorAll('.drawer-finder-row')
-      expect(rows).toHaveLength(2)
-      expect(rows[0]!.classList.contains('is-active')).toBe(true)
+      const rootNames = bodyEl.querySelectorAll('.fst-root-name').map((n) => n.textContent)
+      expect(rootNames).toEqual(['南网寻源方案', '通用资料与模板'])
 
-      // Every file has a 1-click Download link with `download` attribute
-      const downloads = bodyEl.querySelectorAll('.is-download')
+      // `交付成稿` is auto-expanded when it is the single top-level folder; expand nested `v1.0` folder
+      const folderRows = bodyEl.querySelectorAll('.fst-folder-row')
+      expect(folderRows.map((f) => f.querySelector('.fst-folder-name')?.textContent)).toContain('交付成稿')
+      const nestedV1 = folderRows.find((f) => f.querySelector('.fst-folder-name')?.textContent === 'v1.0')
+      expect(nestedV1).toBeTruthy()
+      nestedV1!.click()
+
+      const rows = bodyEl.querySelectorAll('.fst-file-row')
+      expect(rows).toHaveLength(2)
+      expect(rows.some((r) => r.dataset.fileId === 'f_deliv' && r.classList.contains('is-active'))).toBe(true)
+
+      // Download links live strictly inside hidden hover `⋯` overflow menus (ZERO permanent always-on download buttons!)
+      const overflowMenus = bodyEl.querySelectorAll('.fst-overflow-menu')
+      expect(overflowMenus).toHaveLength(2)
+      expect(overflowMenus.every((m) => m.classList.contains('hidden'))).toBe(true)
+      const downloads = overflowMenus.flatMap((m) => m.querySelectorAll('.is-download'))
       expect(downloads).toHaveLength(2)
-      expect(downloads[0]!.getAttribute('download')).toBe('技术方案.md')
-      expect(downloads[1]!.getAttribute('download')).toBe('招标文件.pdf')
 
       // 1-click preview loads file into Canvas
-      rows[1]!.querySelector('.drawer-finder-main')?.click()
+      const inputRow = rows.find((r) => r.dataset.fileId === 'f_input')!
+      inputRow.querySelector('.fst-file-main')?.click()
       expect(previewed).toEqual(['f_input'])
 
-      // Promote-to-shared works cleanly
-      rows[0]!.querySelector('.is-promote')?.click()
-      expect(promoted).toEqual(['f_deliv'])
-
-      // Paginated large project (>100 files): initially caps rendered DOM rows at 60 + "加载更多"
+      // Paginated large project (>100 root files): caps rendered DOM rows at 60 + "展开其余"
       const manyFiles = Array.from({ length: 150 }, (_, idx) => ({
         id: `f_bulk_${idx + 1}`,
         area: 'inputs',
+        path: `资料-${String(idx + 1).padStart(3, '0')}.pdf`,
         filename: `资料-${String(idx + 1).padStart(3, '0')}.pdf`,
         mimeType: 'application/pdf',
         bytes: 4096,
       }))
       renderStudioProgressDrawer(bodyEl, {
         tabsEl,
-        activeTab: 'project',
-        project: { id: 'prj_bulk_150', status: 'in_progress', workflowMode: 'direct' },
+        project: { id: 'prj_bulk_150', title: '150份大工程', status: 'in_progress', workflowMode: 'direct' },
         definition: { stages: [] },
         files: manyFiles,
         sharedSpaces: { studioFiles: [], customerFiles: [] },
         maxProjectStorageBytes: 20 * 1024 * 1024 * 1024,
-        onUploadProjectFiles: async () => {},
       })
-      expect(bodyEl.querySelectorAll('.drawer-finder-row')).toHaveLength(60)
-      const loadMore1 = bodyEl.querySelector('.drawer-finder-load-more')
-      expect(loadMore1?.textContent).toContain('加载更多')
+      expect(bodyEl.querySelectorAll('.fst-file-row')).toHaveLength(60)
+      const loadMore1 = bodyEl.querySelector('.fst-load-more')
+      expect(loadMore1?.textContent).toContain('展开其余')
       expect(loadMore1?.textContent).toContain('90')
       expect(bodyEl.querySelector('.space-storage-usage')?.textContent).toContain('20 GB')
 
       loadMore1?.click()
-      expect(bodyEl.querySelectorAll('.drawer-finder-row')).toHaveLength(120)
-      const loadMore2 = bodyEl.querySelector('.drawer-finder-load-more')
+      expect(bodyEl.querySelectorAll('.fst-file-row')).toHaveLength(120)
+      const loadMore2 = bodyEl.querySelector('.fst-load-more')
       expect(loadMore2?.textContent).toContain('30')
 
       loadMore2?.click()
-      expect(bodyEl.querySelectorAll('.drawer-finder-row')).toHaveLength(150)
-      expect(bodyEl.querySelector('.drawer-finder-load-more')).toBeNull()
+      expect(bodyEl.querySelectorAll('.fst-file-row')).toHaveLength(150)
+      expect(bodyEl.querySelector('.fst-load-more')).toBeNull()
     } finally {
       restoreDom()
     }

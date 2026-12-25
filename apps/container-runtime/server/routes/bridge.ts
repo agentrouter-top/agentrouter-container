@@ -235,6 +235,15 @@ export async function routeBridge(
       return
     }
 
+    if (method === 'POST' && rest === '/space/organize') {
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
+      const result = await store.organizeProjectFiles(projectId, agentId, rawBody)
+      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
+      sendJson(res, 200, result)
+      return
+    }
+
     const spaceTextPatchMatch = rest.match(/^\/space\/files\/([^/]+)$/)
     if (method === 'PATCH' && spaceTextPatchMatch) {
       const fileId = decodePathParam(spaceTextPatchMatch[1]!)

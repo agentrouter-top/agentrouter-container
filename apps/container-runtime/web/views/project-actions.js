@@ -85,6 +85,24 @@ export function createProjectActions(ctx) {
     maxFileBytes: getMaxUploadFileBytes,
   })
 
+  let cachedWorkspaceTree = null
+
+  async function refreshWorkspaceTree() {
+    if (!state.me?.authenticated) {
+      cachedWorkspaceTree = null
+      return null
+    }
+    try {
+      cachedWorkspaceTree = await api.getWorkspaceTree()
+    } catch {
+      // Keep previous cached tree or local fallback cleanly
+    }
+    if (ctx.isStudioDrawerOpen?.()) {
+      renderCurrentStudioDrawer()
+    }
+    return cachedWorkspaceTree
+  }
+
   function cancelInlineProjectRename() {
     ctx.inlineRenaming = false
     el('workroom-title')?.classList.remove('hidden')
@@ -194,31 +212,41 @@ export function createProjectActions(ctx) {
     renderStudioProgressDrawer(el('studio-drawer-body'), {
       tabsEl: el('studio-drawer-tabs'),
       quotaSectionEl: el('studio-quota-section'),
-      activeTab: state.studioDrawerTab,
       activeFileId: state.activeCanvasFileId,
       project: drawerProject,
+      projects: state.projects || [],
+      workspaceTree: cachedWorkspaceTree,
       definition: state.definition,
       files: drawerFiles,
       uploadingFiles: state.uploadingFiles,
       sharedSpaces: state.sharedSpaces,
       studioStatus: state.studioStatus,
-      maxUploadBytes: getMaxUploadFileBytes(),
       maxProjectStorageBytes: getMaxProjectStorageBytes(),
-      onSelectTab: (nextTab) => {
-        state.studioDrawerTab = nextTab === 'shared' ? 'shared' : 'project'
-        renderCurrentStudioDrawer()
-        if (state.studioDrawerTab === 'shared' && state.me?.authenticated) {
-          void refreshSharedSpaces()
+      onPurge: handlePurgeActiveProject,
+      onOpenFileInCanvas: async (file, root) => {
+        const targetPid =
+          file?.spaceScope === 'project'
+            ? (file.projectId || root?.projectId || null)
+            : null
+        if (targetPid && targetPid !== getPreviewProjectId() && typeof ctx.switchPreviewProject === 'function') {
+          await ctx.switchPreviewProject(targetPid)
+        }
+        await ctx.openFileInWorkspaceCanvas?.(file)
+      },
+      onAskAgentForDownload: (file) => {
+        if (!file?.filename) return
+        ctx.closeAllDrawers?.()
+        const promptText = `请给我「${file.filename}」的直接下载链接`
+        if (typeof ctx.handleSendTextMessage === 'function' && state.activeProjectId) {
+          void ctx.handleSendTextMessage(promptText)
+        } else {
+          const input = el('chat-input')
+          if (input) {
+            input.value = promptText
+            input.focus?.()
+          }
         }
       },
-      onPurge: handlePurgeActiveProject,
-      onOpenFileInCanvas: ctx.openFileInWorkspaceCanvas,
-      onPromoteProjectFile: handlePromoteProjectFile,
-      onDeleteProjectFile: handleDeleteProjectFile,
-      onImportSharedFile: handleImportSharedFileToProject,
-      onUploadProjectFiles: handleUploadProjectFiles,
-      onUploadSharedFiles: handleUploadSharedFiles,
-      onDeleteSharedFile: handleDeleteSharedFile,
     })
     ctx.financeStorefront?.adaptDrawerDom({
       project: drawerProject,
@@ -350,6 +378,7 @@ export function createProjectActions(ctx) {
       })
 
       await refreshPreviewOrActiveProject(targetProjectId, { syncEvents: createdQuietly })
+      void refreshWorkspaceTree()
 
       // Immediately drop completed items from this batch once persisted in activeFiles
       state.uploadingFiles = (Array.isArray(state.uploadingFiles) ? state.uploadingFiles : []).filter(
@@ -415,15 +444,13 @@ export function createProjectActions(ctx) {
   function openStudioProgressDrawer(tab = null) {
     if (tab === 'project' || tab === 'shared') {
       state.studioDrawerTab = tab
-    } else if (!state.activeProject) {
-      state.studioDrawerTab = 'shared'
     }
     ctx.showSpaceUploadNotice('')
     ctx.renderQuotaSurfaces()
     renderCurrentStudioDrawer()
     ctx.openDrawer('drawer-studio')
     if (state.me?.authenticated) {
-      void refreshSharedSpaces()
+      void Promise.all([refreshWorkspaceTree(), refreshSharedSpaces()])
     }
   }
 
@@ -653,6 +680,7 @@ export function createProjectActions(ctx) {
     startInlineProjectRename,
     commitInlineProjectRename,
     refreshSharedSpaces,
+    refreshWorkspaceTree,
     renderCurrentStudioDrawer,
     handleUploadProjectFiles,
     openStudioProgressDrawer,

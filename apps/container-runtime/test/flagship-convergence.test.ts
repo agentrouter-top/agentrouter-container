@@ -233,7 +233,7 @@ describe('Flagship 4-Part Convergence: Cloud-First MCP, Staged CLI, Access Gate 
       const heartbeats = new HeartbeatManager(client)
       const tools = createBridgeTools({ client, heartbeats, workDir })
       expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
-      expect(BRIDGE_MCP_TOOL_COUNT).toBe(22)
+      expect(BRIDGE_MCP_TOOL_COUNT).toBe(23)
       const byName = new Map(tools.map((t) => [t.name, t]))
 
       // 1. container_space_list
