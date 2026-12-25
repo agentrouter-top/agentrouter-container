@@ -281,3 +281,61 @@ export async function copyTextToClipboard(text) {
   }
   return false
 }
+
+const NON_TEXT_BINARY_EXT_RE =
+  /\.(?:xlsx|xls|xlsm|ods|zip|rar|7z|tar|gz|pdf|doc|rtf|odt|ppt|pptx|png|jpe?g|webp|gif|bmp|tif|tiff|heic|mp3|wav|m4a|aac|ogg|mp4|webm|exe|bin|dmg)$/i
+
+function getLowerFileExt(file) {
+  const name = String(file?.filename || getBasename(file?.path || '')).trim().toLowerCase()
+  const idx = name.lastIndexOf('.')
+  return idx >= 0 ? name.slice(idx) : ''
+}
+
+export function isOoxmlDocx(file) {
+  return getLowerFileExt(file) === '.docx'
+}
+
+export function isNonTextBinaryFile(file) {
+  if (!file || typeof file !== 'object') return false
+  if (isOoxmlDocx(file)) return false
+  const ext = getLowerFileExt(file)
+  if (NON_TEXT_BINARY_EXT_RE.test(ext)) return true
+  const kind = detectPreviewKind(file)
+  return kind === 'spreadsheet' || kind === 'pdf' || kind === 'image' || kind === 'binary'
+}
+
+function primaryDocFormatRank(file) {
+  if (!file || typeof file !== 'object') return -1
+  const name = String(file.filename || getBasename(file.path || '')).trim()
+  if (!name || /^readme\.md$/i.test(name)) return -1
+  if (String(file.mimeType || '').toLowerCase().startsWith('audio/')) return -1
+  if (isNonTextBinaryFile(file)) return -1
+  const ext = getLowerFileExt(file)
+  if (ext === '.docx') return 0
+  if (ext === '.md' || ext === '.markdown') return 1
+  if (ext === '.txt') return 2
+  return -1
+}
+
+export function selectPrimaryRigidA4Doc(files, primaryDocFileId = null) {
+  const list = Array.isArray(files) ? files : []
+  const areaRank = { deliverables: 0, working: 1, inputs: 2 }
+
+  if (primaryDocFileId) {
+    const hit = list.find((f) => f && f.id === primaryDocFileId)
+    if (hit && primaryDocFormatRank(hit) >= 0) return hit
+  }
+
+  const eligible = list.filter((f) => primaryDocFormatRank(f) >= 0)
+  if (eligible.length === 0) return null
+
+  eligible.sort((a, b) => {
+    const areaA = Object.prototype.hasOwnProperty.call(areaRank, a.area) ? areaRank[a.area] : 3
+    const areaB = Object.prototype.hasOwnProperty.call(areaRank, b.area) ? areaRank[b.area] : 3
+    if (areaA !== areaB) return areaA - areaB
+    const fmtDiff = primaryDocFormatRank(a) - primaryDocFormatRank(b)
+    if (fmtDiff !== 0) return fmtDiff
+    return String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  })
+  return eligible[0] || null
+}

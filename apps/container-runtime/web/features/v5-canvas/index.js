@@ -20,6 +20,9 @@ import {
   findBestMatchingFile,
   formatFileSize,
   getBasename,
+  isNonTextBinaryFile,
+  isOoxmlDocx,
+  selectPrimaryRigidA4Doc,
 } from './dom-utils.js'
 import { mountReadmeBriefing, formatReadmeSubbarMeta } from './readme-briefing.js'
 import { mountRigidA4Viewer } from './a4-paper-viewer.js'
@@ -158,17 +161,8 @@ export function createV5CanvasController({
   }
 
   function resolvePrimaryDocFile(files = resolveRepoFiles()) {
-    const list = Array.isArray(files) ? files : []
     const proj = resolveProjectObj()
-    if (proj?.primaryDocFileId) {
-      const hit = list.find((f) => f.id === proj.primaryDocFileId)
-      if (hit) return hit
-    }
-    const delivDoc = list.find(
-      (f) => f.area === 'deliverables' && !/^readme\.md$/i.test(String(f.filename || '')),
-    )
-    if (delivDoc) return delivDoc
-    return list.find((f) => !/^readme\.md$/i.test(String(f.filename || ''))) || null
+    return selectPrimaryRigidA4Doc(files, proj?.primaryDocFileId || null)
   }
 
   function buildFileAccessors(file, space = 'repo', projectId = resolveProjectId()) {
@@ -273,6 +267,11 @@ export function createV5CanvasController({
       targetFile = resolvePrimaryDocFile(repoFiles)
     }
 
+    // Binary safety guard: NEVER fetchText() or render binary/spreadsheet/PDF/image files onto A4 sheets
+    if (markdownOverride === null && targetFile && isNonTextBinaryFile(targetFile)) {
+      return openFile(targetFile, { space: 'repo', projectId: pid, page, section, highlight })
+    }
+
     unmountActive()
     activeView = 'doc'
     activeFile = targetFile
@@ -285,14 +284,14 @@ export function createV5CanvasController({
     if (!markdown && targetFile?.id && pid) {
       const kind = detectPreviewKind(targetFile)
       const access = buildFileAccessors(targetFile, 'repo', pid)
-      if (kind === 'a4_doc') {
+      if (isOoxmlDocx(targetFile)) {
         try {
           docxBuffer = await access.fetchBuffer()
         } catch {
           docxBuffer = null
         }
         if (destroyed || seq !== openSeq) return null
-      } else {
+      } else if (kind === 'markdown' || kind === 'code') {
         try {
           markdown = await access.fetchText()
         } catch {
@@ -302,12 +301,38 @@ export function createV5CanvasController({
       }
     }
 
-    // Fallback to linked Master Doc markdown or README markdown if file is virtual/unfetched
+    // Calm porcelain empty state when a project has 0 eligible .docx/.md/.txt main docs yet
     if (!markdown && !docxBuffer) {
       if (state.previewMasterDoc?.markdown) {
         markdown = String(state.previewMasterDoc.markdown)
-      } else if (state.activeReadme?.markdown) {
-        markdown = String(state.activeReadme.markdown)
+      } else if (!targetFile) {
+        const emptyCard = el(
+          'div',
+          { className: 'v5-editorial-desk' },
+          el(
+            'div',
+            { className: 'v5-md-sheet v5-canvas-empty' },
+            el('h3', { className: 'v5-canvas-empty-title', text: '尚未生成主文档成稿' }),
+            el('p', {
+              className: 'v5-canvas-empty-sub',
+              text: '当前工程仓库尚无 Word（.docx）或 Markdown 主文档成稿。可向右侧主对话交代目标启动起草，或先在左侧目录查看已有参考附件。',
+            }),
+            el('button', {
+              type: 'button',
+              className: 'v5-hairline-btn',
+              text: '返回项目简报',
+              on: { click: () => void openBrief(pid) },
+            }),
+          ),
+        )
+        viewportEl.replaceChildren(emptyCard)
+        activeHandle = { el: emptyCard, destroy() {} }
+        renderSubbarMeta('主文档 · 待起草', {
+          showVersionsBtn: Boolean(pid),
+          versionLabel: proj?.latestVersion || state.activeReadme?.version || 'v0.1',
+        })
+        notifyTabChange()
+        return activeHandle
       } else {
         markdown = `# ${proj?.title || '主文档'}\n\n暂无可预览的主文档内容，可向右侧主对话发送需求启动起草。`
       }
@@ -375,7 +400,7 @@ export function createV5CanvasController({
     if (resolvedSpace === 'repo' && isReadme) {
       return openBrief(pid, { section })
     }
-    if (resolvedSpace === 'repo' && kind === 'a4_doc') {
+    if (resolvedSpace === 'repo' && isOoxmlDocx(targetFile)) {
       return openRigidA4Doc(targetFile, { projectId: pid, page, section, highlight })
     }
 
@@ -582,7 +607,7 @@ export function createV5CanvasController({
 
     if (matched) {
       const kind = detectPreviewKind(matched)
-      if (kind === 'a4_doc' || (kind === 'markdown' && !/^readme\.md$/i.test(matched.filename))) {
+      if (isOoxmlDocx(matched) || (kind === 'markdown' && !/^readme\.md$/i.test(matched.filename))) {
         await openRigidA4Doc(matched, {
           projectId: pid,
           page: focusPayload.page,

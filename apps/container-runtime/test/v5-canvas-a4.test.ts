@@ -792,4 +792,106 @@ describe('XuZhang V5 FE-2 Canvas: Universal README, Rigid A4 (794×1123), SSE Ca
       }
     }
   })
+
+  it('7. prioritizes OOXML .docx > .md > .txt (deliverables > working > inputs) and never dumps binary .xlsx/.pdf/.doc bytes onto A4 sheets', async () => {
+    const env = installTestEnv(1440)
+    try {
+      const rootEl = new MiniElement('div')
+      const subbarEl = new MiniElement('div')
+      const viewportEl = new MiniElement('div')
+      const toastEl = new MiniElement('div')
+
+      const xlsxBytes = await buildXlsxWorkbookBuffer([
+        {
+          name: '报价明细',
+          rows: [
+            ['序号', '设备名称', '单价'],
+            ['1', '核心交换机', '128000'],
+          ],
+        },
+      ])
+      const xlsxAb = xlsxBytes.buffer.slice(xlsxBytes.byteOffset, xlsxBytes.byteOffset + xlsxBytes.byteLength)
+
+      const fetchTextSpy = vi.fn(async () => 'PK\x03\x04BINARY_SHOULD_NEVER_BE_READ_AS_TEXT')
+      const fetchBufferSpy = vi.fn(async (_pid: string, fid: string) =>
+        fid === 'fil_xlsx' ? xlsxAb : new Uint8Array([80, 75, 3, 4]).buffer,
+      )
+
+      const ctrl = createV5CanvasController({
+        rootEl,
+        subbarEl,
+        viewportEl,
+        toastEl,
+        apiClient: {
+          getProjectReadme: async () => ({
+            projectId: 'prj_mixed',
+            title: '混合附件项目',
+            markdown: '# 混合附件项目',
+            source: 'generated',
+            version: 'v0.1',
+          }),
+          fetchFileText: fetchTextSpy,
+          fetchFileArrayBuffer: fetchBufferSpy,
+          buildFileDownloadUrl: (_pid: string, fid: string) => `/dl/${fid}`,
+        },
+      })
+
+      // (a) `.xlsx` appears BEFORE `.docx` (and legacy `.doc` / `.pdf`) -> strictly picks OOXML `.docx`
+      syncChatAndPreviewProject({
+        project: { id: 'prj_mixed', title: '混合附件项目', primaryDocFileId: 'fil_xlsx', latestVersion: 'v0.2' },
+        files: [
+          { id: 'fil_readme', area: 'deliverables', filename: 'README.md', createdAt: '2026-12-25T00:00:00Z' },
+          { id: 'fil_xlsx', area: 'inputs', filename: '附录E：报价表（2025版）.xlsx', createdAt: '2026-12-25T01:00:00Z' },
+          { id: 'fil_legacy_doc', area: 'inputs', filename: '旧版招标模板.doc', createdAt: '2026-12-25T01:05:00Z' },
+          { id: 'fil_pdf', area: 'inputs', filename: '资质扫描件.pdf', createdAt: '2026-12-25T01:10:00Z' },
+          { id: 'fil_docx', area: 'inputs', filename: '技术方案参考模板.docx', createdAt: '2026-12-25T01:15:00Z' },
+        ],
+        annotations: [],
+      })
+
+      await ctrl.openRigidA4Doc(null, { projectId: 'prj_mixed' })
+      expect(ctrl.getState().view).toBe('doc')
+      expect(ctrl.getState().file?.id).toBe('fil_docx')
+      expect(fetchBufferSpy).toHaveBeenCalledWith('prj_mixed', 'fil_docx')
+      expect(fetchTextSpy).not.toHaveBeenCalled()
+
+      // (b) Project with ONLY `.xlsx` / `.pdf` / `.doc` / `README.md` -> calm empty state, zero fetchText()
+      fetchBufferSpy.mockClear()
+      fetchTextSpy.mockClear()
+      syncChatAndPreviewProject({
+        project: { id: 'prj_only_bin', title: '纯附件项目', primaryDocFileId: 'fil_xlsx', latestVersion: 'v0.1' },
+        files: [
+          { id: 'fil_readme', area: 'deliverables', filename: 'README.md', createdAt: '2026-12-25T00:00:00Z' },
+          { id: 'fil_xlsx', area: 'inputs', filename: '附录E：报价表（2025版）.xlsx', createdAt: '2026-12-25T01:00:00Z' },
+          { id: 'fil_pdf', area: 'inputs', filename: '招标公告.pdf', createdAt: '2026-12-25T01:10:00Z' },
+          { id: 'fil_old_doc', area: 'inputs', filename: '旧版Word97.doc', createdAt: '2026-12-25T01:15:00Z' },
+        ],
+        annotations: [],
+      })
+
+      await ctrl.openRigidA4Doc(null, { projectId: 'prj_only_bin' })
+      expect(ctrl.getState().view).toBe('doc')
+      expect(ctrl.getState().file).toBeNull()
+      expect(fetchTextSpy).not.toHaveBeenCalled()
+      expect(fetchBufferSpy).not.toHaveBeenCalled()
+      expect(viewportEl.textContent).toContain('尚未生成主文档成稿')
+      expect(viewportEl.textContent).not.toContain('PK')
+
+      // (c) Explicitly passing `.xlsx` to `openRigidA4Doc` delegates safely to spreadsheet preview, zero fetchText()
+      fetchBufferSpy.mockClear()
+      fetchTextSpy.mockClear()
+      await ctrl.openRigidA4Doc(
+        { id: 'fil_xlsx', area: 'inputs', filename: '附录E：报价表（2025版）.xlsx', bytes: xlsxBytes.byteLength },
+        { projectId: 'prj_only_bin' },
+      )
+      expect(fetchTextSpy).not.toHaveBeenCalled()
+      expect(ctrl.getState().view).toBe('file')
+      expect(viewportEl.querySelector('.v5-sheet-table')).toBeTruthy()
+      expect(viewportEl.textContent).toContain('核心交换机')
+
+      ctrl.destroy()
+    } finally {
+      env.restore()
+    }
+  })
 })
