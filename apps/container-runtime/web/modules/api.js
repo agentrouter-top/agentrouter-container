@@ -1,15 +1,15 @@
 // HTTP & SSE transport module for Warm Service Studio (Website 2).
 // Strictly decoupled behind /api/container/v1/* endpoints.
 
+import { normalizeRelativePath, sanitizePathSegment } from './folder-drop.js'
 import {
   DEFAULT_MAX_BATCH_BYTES,
   DEFAULT_MAX_FILE_BYTES,
   DEFAULT_UPLOAD_BATCH_SIZE,
   DEFAULT_UPLOAD_CONCURRENCY,
-  normalizeRelativePath,
-  sanitizePathSegment,
+  resolveProjectUploadMeta,
   uploadFilesInBatches,
-} from './folder-drop.js'
+} from './resumable-uploader.js'
 
 export function isSafeRedirectUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl) return false
@@ -341,33 +341,34 @@ export async function listProjectFiles(projectId) {
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/files`)
 }
 
-export async function uploadProjectFile(projectId, file, prefix = null, options = {}) {
-  const safeName = sanitizePathSegment(
-    options.filename || file?.uploadName || file?.name || 'upload.bin',
-    'upload.bin',
+export async function instantCheckProjectFiles(projectId, items) {
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/instant-check`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: Array.isArray(items) ? items : [] }),
+    },
   )
-  const safePrefix = prefix
-    ? String(prefix).replace(/^[/\\]+|[/\\]+$/g, '').replace(/\.\.+/g, '_')
-    : ''
-  const rawRelPath =
-    options.relativePath ||
-    file?.uploadRelativePath ||
-    file?.relativePath ||
-    (safePrefix ? `${safePrefix}/${safeName}` : safeName)
-  const relPath = normalizeRelativePath(
-    safePrefix && !rawRelPath.startsWith(`${safePrefix}/`) && !options.relativePath
-      ? `${safePrefix}/${rawRelPath}`
-      : rawRelPath,
-    safeName,
+}
+
+export async function uploadProjectFile(projectId, file, prefix = null, options = {}) {
+  const { filename: safeName, relativePath: relPath, mimeType } = resolveProjectUploadMeta(
+    file,
+    prefix,
+    options,
   )
   const headers = {
     'Content-Type': 'application/octet-stream',
     'X-Sandbox-Path': encodeURIComponent(relPath),
     'X-Sandbox-Filename': encodeURIComponent(safeName),
-    'X-Sandbox-Mime-Type': file.type || 'application/octet-stream',
+    'X-Sandbox-Mime-Type': mimeType,
   }
   if (options.area) {
     headers['X-Sandbox-Area'] = String(options.area)
+  }
+  if (options.sha256) {
+    headers['X-Sandbox-Sha256'] = String(options.sha256)
   }
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/files`, {
     method: 'POST',
@@ -386,19 +387,22 @@ export async function uploadProjectFiles(
     concurrency = DEFAULT_UPLOAD_CONCURRENCY,
     maxBatchBytes = DEFAULT_MAX_BATCH_BYTES,
     maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+    enableInstantCheck = true,
     onFileStatus,
     onProgress,
   } = {},
 ) {
   return uploadFilesInBatches(
     files,
-    (file) => uploadProjectFile(projectId, file, prefix),
+    (file, ctx) => uploadProjectFile(projectId, file, prefix, ctx?.sha256 ? { sha256: ctx.sha256 } : {}),
     {
       batchSize,
       concurrency,
       maxBatchBytes,
       maxFileBytes,
       generateLocalId: () => generateIdempotencyKey('up'),
+      resolveFileMetaFn: (file) => resolveProjectUploadMeta(file, prefix),
+      instantCheckFn: enableInstantCheck ? (items) => instantCheckProjectFiles(projectId, items) : null,
       onFileStatus,
       onProgress,
     },

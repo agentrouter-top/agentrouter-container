@@ -504,6 +504,21 @@
           </header>
 
           <form id="drop-intake-form" class="drop-intake-card">
+            <div id="drop-intake-resume-strip" class="drop-intake-resume-strip hidden" role="region" aria-label="继续补传到近期项目">
+              <div class="drop-intake-resume-main">
+                <label class="drop-intake-resume-toggle">
+                  <input id="drop-intake-resume-checkbox" type="checkbox" checked />
+                  <span class="drop-intake-resume-copy">
+                    <span id="drop-intake-resume-title" class="drop-intake-resume-title"></span>
+                    <span id="drop-intake-resume-meta" class="drop-intake-resume-meta"></span>
+                  </span>
+                </label>
+                <button id="btn-drop-intake-switch-new" type="button" class="drop-intake-resume-switch">
+                  新建独立项目
+                </button>
+              </div>
+            </div>
+
             <div id="drop-intake-zone" class="drop-intake-zone" role="button" tabindex="0" aria-label="拖拽或点击选择项目资料文件或文件夹">
               <input id="drop-intake-file-input" type="file" multiple class="sr-only" />
               <input id="drop-intake-folder-input" type="file" webkitdirectory directory multiple class="sr-only" />
@@ -534,7 +549,7 @@
               ></textarea>
             </label>
 
-            <label class="field">
+            <label id="drop-intake-title-field" class="field">
               <span>项目名称（可选）</span>
               <input
                 id="drop-intake-title"

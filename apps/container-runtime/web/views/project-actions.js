@@ -4,8 +4,10 @@ import * as api from '../modules/api.js'
 import {
   DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_PROJECT_STORAGE_BYTES,
+  formatUploadCompletionSummary,
   formatUploadFailureSummary,
-} from '../modules/folder-drop.js'
+  formatUploadProgressText,
+} from '../modules/resumable-uploader.js'
 import {
   getUsageSummary,
   isBillingEnabled,
@@ -293,14 +295,9 @@ export function createProjectActions(ctx) {
           })
           syncUploadingUi()
         },
-        onProgress: ({ completed, total, percent }) => {
-          if (total > 1) {
-            const pct = Number.isFinite(percent)
-              ? percent
-              : total > 0
-                ? Math.round((completed / total) * 100)
-                : 100
-            ctx.showSpaceUploadNotice(`正在上传 ${completed} / ${total} 份资料 (${pct}%)…`, {
+        onProgress: (progress) => {
+          if (progress.total > 1 || progress.skippedExistingCount > 0 || progress.instantDedupedCount > 0) {
+            ctx.showSpaceUploadNotice(formatUploadProgressText(progress), {
               tone: 'uploading',
               autoHideMs: 0,
             })
@@ -322,13 +319,13 @@ export function createProjectActions(ctx) {
       ctx.updateSpaceTriggerBadges()
 
       if (result.errors.length > 0 && result.uploaded.length === 0) {
-        const summary = result.summary || formatUploadFailureSummary(result.uploaded, result.errors, maxFileBytes)
+        const summary = formatUploadCompletionSummary(result, { maxFileBytes })
         ctx.showSpaceUploadNotice(summary || '文件上传失败，请重试', { tone: 'warn', autoHideMs: 5200 })
       } else if (result.errors.length > 0) {
         stageUploadedFilesForProject(targetProjectId, result.uploaded)
         ctx.renderComposerStagedBar()
         ctx.pulseSpaceTriggerBadges()
-        const summary = result.summary || formatUploadFailureSummary(result.uploaded, result.errors, maxFileBytes)
+        const summary = formatUploadCompletionSummary(result, { maxFileBytes })
         ctx.showSpaceUploadNotice(summary, { tone: 'warn', autoHideMs: 5600 })
       } else if (result.uploaded.length > 0) {
         stageUploadedFilesForProject(targetProjectId, result.uploaded)
@@ -337,11 +334,13 @@ export function createProjectActions(ctx) {
           ctx.renderTimeline()
         }
         ctx.pulseSpaceTriggerBadges()
+        const hasInstant =
+          Number(result.skippedExistingCount || 0) > 0 || Number(result.instantDedupedCount || 0) > 0
         const uploadedLabel = formatUploadBatchLabel(result.uploaded.map((f) => f.filename))
-        ctx.showSpaceUploadNotice(
-          `已放入「项目空间」：${uploadedLabel}（已暂存，发消息或点「一并交给团队」后处理）`,
-          { tone: 'ok', autoHideMs: 3800 },
-        )
+        const noticeText = hasInstant
+          ? formatUploadCompletionSummary(result, { maxFileBytes, resumed: true })
+          : `已放入「项目空间」：${uploadedLabel}（已暂存，发消息或点「一并交给团队」后处理）`
+        ctx.showSpaceUploadNotice(noticeText, { tone: 'ok', autoHideMs: 4200 })
         if (state.definition?.canvasPluginId === 'sheet') {
           const uploadedSheet = result.uploaded.find((f) =>
             ['.xlsx', '.xls', '.csv'].includes(getFileExtension(f?.filename)),
@@ -511,17 +510,15 @@ export function createProjectActions(ctx) {
       await ctx.ensureGuestAuthenticated()
       const result = await api.uploadSharedFiles(list, {
         maxFileBytes,
-        onProgress: ({ completed, total, percent }) => {
-          if (total > 1) {
-            const pct = Number.isFinite(percent)
-              ? percent
-              : total > 0
-                ? Math.round((completed / total) * 100)
-                : 100
-            ctx.showSpaceUploadNotice(`正在上传 ${completed} / ${total} 份资料 (${pct}%) 到「共享空间」…`, {
-              tone: 'uploading',
-              autoHideMs: 0,
-            })
+        onProgress: (progress) => {
+          if (progress.total > 1) {
+            ctx.showSpaceUploadNotice(
+              formatUploadProgressText(progress, { targetSuffix: ' 到「共享空间」' }),
+              {
+                tone: 'uploading',
+                autoHideMs: 0,
+              },
+            )
           }
         },
       })

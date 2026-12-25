@@ -2,7 +2,13 @@
 
 import * as api from '../modules/api.js'
 import { describeSelectedFiles, renderQuickUploadView } from '../modules/account-drawer.js'
+import {
+  formatUploadCompletionSummary,
+  formatUploadFailureSummary,
+  formatUploadProgressText,
+} from '../modules/resumable-uploader.js'
 import { state } from '../modules/state.js'
+import { getMaxUploadFileBytes } from './project-actions.js'
 import { el } from './shell-ui.js'
 
 export function createQuickUploadView(ctx) {
@@ -81,9 +87,27 @@ export function createQuickUploadView(ctx) {
       })
       const project = created.project
 
-      for (let i = 0; i < pickedFiles.length; i += 1) {
-        if (statusEl) statusEl.textContent = `正在上传文件 ${i + 1} / ${pickedFiles.length}…`
-        await api.uploadProjectFile(project.id, pickedFiles[i], null)
+      const maxFileBytes = getMaxUploadFileBytes()
+      const uploadRes = await api.uploadProjectFiles(project.id, pickedFiles, {
+        prefix: null,
+        maxFileBytes,
+        onProgress: (progress) => {
+          if (statusEl) statusEl.textContent = formatUploadProgressText(progress)
+        },
+      })
+
+      if (uploadRes.errors.length > 0 && uploadRes.uploaded.length === 0) {
+        try {
+          await api.purgeProject(project.id)
+        } catch {
+          // best-effort cleanup of empty project
+        }
+        if (errEl) {
+          errEl.textContent =
+            uploadRes.summary || formatUploadFailureSummary(uploadRes.uploaded, uploadRes.errors, maxFileBytes)
+          errEl.classList.remove('hidden')
+        }
+        return
       }
 
       if (notes) {
@@ -101,7 +125,16 @@ export function createQuickUploadView(ctx) {
 
       await ctx.refreshSessionData()
       await ctx.openProject(project.id)
-      ctx.showToast('材料已上传，工作室已为您启动交付')
+      if (uploadRes.errors.length > 0) {
+        ctx.showToast(formatUploadCompletionSummary(uploadRes, { maxFileBytes }), 'warn', 6000)
+      } else {
+        ctx.showToast(
+          formatUploadCompletionSummary(uploadRes, {
+            maxFileBytes,
+            allSuccessDefault: '材料已上传，工作室已为您启动交付',
+          }),
+        )
+      }
     } catch (err) {
       if (errEl) {
         errEl.textContent = err.message

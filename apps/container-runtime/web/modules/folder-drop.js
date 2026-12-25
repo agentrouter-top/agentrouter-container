@@ -1,30 +1,13 @@
 // Reusable recursive Folder Drag-and-Drop, <input webkitdirectory>, junk-file filtering,
-// duplicate-basename disambiguation, and chunked batch upload helper.
-// Works identically in modern browsers (Chrome/Edge/Safari/Firefox) and Node Vitest unit tests.
+// path normalization, and duplicate-basename disambiguation.
+// Streaming concurrent upload, instant resume, and SHA-256 dedup live in ./resumable-uploader.js
+// (re-exported below for 100% backward compatibility).
 
 export const DEFAULT_MAX_DEPTH = 24
 export const DEFAULT_MAX_FILES = 10_000
-export const DEFAULT_UPLOAD_BATCH_SIZE = 8
-export const DEFAULT_UPLOAD_CONCURRENCY = 4
-export const DEFAULT_MAX_BATCH_BYTES = 40 * 1024 * 1024
-export const DEFAULT_MAX_FILE_BYTES = 104_857_600 // 100 MB (server may allow up to 200 MB via MAX_UPLOAD_BYTES)
-export const DEFAULT_MAX_PROJECT_STORAGE_BYTES = 20 * 1024 * 1024 * 1024 // 20 GB per project
-export const DEFAULT_LARGE_FILE_THRESHOLD_BYTES = 20 * 1024 * 1024 // 20 MB: upload >20 MB files sequentially to stay OOM-safe
-export const DEFAULT_UPLOAD_MAX_RETRIES = 2
-export const DEFAULT_UPLOAD_RETRY_DELAYS_MS = [600, 1800]
 export const DEFAULT_SCAN_PROGRESS_INTERVAL_MS = 150
 export const MAX_SAFE_RELATIVE_PATH_LENGTH = 256
 const MAX_SEGMENT_LENGTH = 120
-const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 502, 503, 504])
-const NON_RETRYABLE_ERROR_CODES = new Set([
-  'file_too_large',
-  'payload_too_large',
-  'project_storage_quota_exceeded',
-  'upload_locked',
-  'project_purged',
-  'project_closed',
-  'validation_error',
-])
 
 const WINDOWS_RESERVED_NAMES = new Set([
   'CON',
@@ -662,270 +645,32 @@ export function extractFilesFromInputFileList(fileList, options = {}) {
   }
 }
 
-export function partitionUploadBatches(
-  files,
-  { batchSize = DEFAULT_UPLOAD_BATCH_SIZE, maxBatchBytes = DEFAULT_MAX_BATCH_BYTES } = {},
-) {
-  const list = Array.from(files || []).filter(Boolean)
-  const safeBatchSize = Math.max(1, Number(batchSize) || DEFAULT_UPLOAD_BATCH_SIZE)
-  const safeMaxBatchBytes = Math.max(1, Number(maxBatchBytes) || DEFAULT_MAX_BATCH_BYTES)
-  const batches = []
-  let current = []
-  let currentBytes = 0
-
-  for (let index = 0; index < list.length; index += 1) {
-    const file = list[index]
-    const fileBytes = Math.max(0, Number(file.size) || 0)
-    const exceedsCount = current.length >= safeBatchSize
-    const exceedsBytes = current.length > 0 && currentBytes + fileBytes > safeMaxBatchBytes
-
-    if (exceedsCount || exceedsBytes) {
-      batches.push(current)
-      current = []
-      currentBytes = 0
-    }
-    current.push({ file, index })
-    currentBytes += fileBytes
-  }
-  if (current.length > 0) {
-    batches.push(current)
-  }
-  return batches
-}
-
-function formatLimitMb(bytes) {
-  const mb = Math.max(1, Math.round(bytes / (1024 * 1024)))
-  return `${mb} MB`
-}
-
-export function isRetryableUploadError(error) {
-  if (!error) return false
-  if (error.name === 'AbortError') return false
-  if (error.code && NON_RETRYABLE_ERROR_CODES.has(String(error.code))) return false
-  const status = Number(error.status)
-  if (Number.isFinite(status) && status > 0) {
-    return RETRYABLE_HTTP_STATUSES.has(status)
-  }
-  // Network / connection drops without an HTTP status code are transient and safe to retry
-  return true
-}
-
-export function normalizeUploadErrorMessage(error, maxFileBytes = DEFAULT_MAX_FILE_BYTES) {
-  if (!error) return '上传失败'
-  if (error.code === 'project_storage_quota_exceeded') {
-    return String(error.message || '').trim() || '项目存储空间已达到额度上限，请清理部分文件后重试'
-  }
-  if (error.code === 'file_too_large' || error.status === 413 || error.code === 'payload_too_large') {
-    return `单文件超过上限（最大 ${formatLimitMb(maxFileBytes)}）`
-  }
-  const msg = String(error.message || '').trim()
-  if (!msg) return '上传失败'
-  if (/exceeds maximum size|payload too large/i.test(msg)) {
-    return `单文件超过上限（最大 ${formatLimitMb(maxFileBytes)}）`
-  }
-  if (/failed to fetch|networkerror|network request failed|load failed/i.test(msg)) {
-    return '网络连接中断，自动重试后仍失败'
-  }
-  return msg
-}
-
-export function formatUploadFailureSummary(uploaded = [], errors = [], maxFileBytes = DEFAULT_MAX_FILE_BYTES) {
-  const okCount = Array.isArray(uploaded) ? uploaded.length : 0
-  const errList = Array.isArray(errors) ? errors : []
-  if (errList.length === 0) return ''
-
-  const samples = errList.slice(0, 3).map((item) => {
-    const name = item?.file?.uploadName || item?.file?.name || '未知文件'
-    const reason = item?.message || normalizeUploadErrorMessage(item?.error, maxFileBytes)
-    return `${name}（${reason}）`
-  })
-  const tail = errList.length > 3 ? ` 等 ${errList.length} 份` : ''
-
-  if (okCount === 0) {
-    return `上传失败（${errList.length} 份资料未能上传）：${samples.join('、')}${tail}`
-  }
-  return `已成功上传 ${okCount} / ${okCount + errList.length} 份资料，${errList.length} 份失败：${samples.join('、')}${tail}`
-}
-
-export async function uploadFilesInBatches(
-  files,
-  uploadOneFn,
-  {
-    batchSize = DEFAULT_UPLOAD_BATCH_SIZE,
-    concurrency = DEFAULT_UPLOAD_CONCURRENCY,
-    maxBatchBytes = DEFAULT_MAX_BATCH_BYTES,
-    maxFileBytes = DEFAULT_MAX_FILE_BYTES,
-    largeFileThresholdBytes = DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
-    maxRetries = DEFAULT_UPLOAD_MAX_RETRIES,
-    retryDelaysMs = DEFAULT_UPLOAD_RETRY_DELAYS_MS,
-    sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    generateLocalId,
-    onFileStatus,
-    onProgress,
-  } = {},
-) {
-  const list = Array.from(files || []).filter(Boolean)
-  const total = list.length
-  const batches = partitionUploadBatches(list, { batchSize, maxBatchBytes })
-  const safeConcurrency = Math.max(1, Math.min(Number(concurrency) || DEFAULT_UPLOAD_CONCURRENCY, 8))
-  const safeMaxRetries = Math.max(0, Math.min(Number(maxRetries ?? DEFAULT_UPLOAD_MAX_RETRIES) || 0, 5))
-  const safeLargeThreshold =
-    Number.isFinite(Number(largeFileThresholdBytes)) && Number(largeFileThresholdBytes) > 0
-      ? Number(largeFileThresholdBytes)
-      : DEFAULT_LARGE_FILE_THRESHOLD_BYTES
-  const delays =
-    Array.isArray(retryDelaysMs) && retryDelaysMs.length > 0
-      ? retryDelaysMs
-      : DEFAULT_UPLOAD_RETRY_DELAYS_MS
-  const uploadedSlots = new Array(total).fill(null)
-  const errorSlots = new Array(total).fill(null)
-  let completed = 0
-  let uploadedCount = 0
-  let failedCount = 0
-
-  const makeId = (index) =>
-    typeof generateLocalId === 'function'
-      ? generateLocalId(index)
-      : `up_${Date.now()}_${index}_${Math.random().toString(36).slice(2, 7)}`
-
-  const emitProgress = (batchIndex, currentFile) => {
-    const percent = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 100
-    onProgress?.({
-      completed,
-      total,
-      percent,
-      uploaded: uploadedCount,
-      uploadedCount,
-      failed: failedCount,
-      failedCount,
-      batchIndex,
-      batchCount: batches.length,
-      currentFile,
-    })
-  }
-
-  const uploadSingleEntry = async (entry, batchIndex) => {
-    const { file, index } = entry
-    const localId = makeId(index)
-
-    onFileStatus?.({
-      localId,
-      file,
-      index,
-      total,
-      batchIndex,
-      batchCount: batches.length,
-      status: 'uploading',
-    })
-
-    try {
-      if (maxFileBytes > 0 && Number(file.size) > maxFileBytes) {
-        const sizeErr = new Error(`单文件超过上限（最大 ${formatLimitMb(maxFileBytes)}）`)
-        sizeErr.status = 413
-        sizeErr.code = 'file_too_large'
-        throw sizeErr
-      }
-
-      let attempt = 0
-      let res
-      while (true) {
-        try {
-          res = await uploadOneFn(file, {
-            index,
-            total,
-            batchIndex,
-            batchCount: batches.length,
-            attempt,
-          })
-          break
-        } catch (err) {
-          if (attempt >= safeMaxRetries || !isRetryableUploadError(err)) {
-            throw err
-          }
-          const delayMs = Number(delays[Math.min(attempt, delays.length - 1)]) || 600
-          attempt += 1
-          if (delayMs > 0) {
-            await sleepFn(delayMs)
-          }
-        }
-      }
-
-      const uploadedFile = res && typeof res === 'object' && 'file' in res ? res.file : res
-      uploadedSlots[index] = uploadedFile
-      uploadedCount += 1
-      completed += 1
-
-      onFileStatus?.({
-        localId,
-        file,
-        index,
-        total,
-        batchIndex,
-        batchCount: batches.length,
-        status: 'done',
-        uploadedFile,
-      })
-      emitProgress(batchIndex, file)
-    } catch (err) {
-      const message = normalizeUploadErrorMessage(err, maxFileBytes)
-      errorSlots[index] = { file, index, error: err, message }
-      failedCount += 1
-      completed += 1
-
-      onFileStatus?.({
-        localId,
-        file,
-        index,
-        total,
-        batchIndex,
-        batchCount: batches.length,
-        status: 'error',
-        error: err,
-        message,
-      })
-      emitProgress(batchIndex, file)
-    }
-  }
-
-  for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
-    const batch = batches[batchIndex]
-    const smallEntries = []
-    const largeEntries = []
-    for (const entry of batch) {
-      const fileBytes = Math.max(0, Number(entry.file?.size) || 0)
-      if (fileBytes > safeLargeThreshold) {
-        largeEntries.push(entry)
-      } else {
-        smallEntries.push(entry)
-      }
-    }
-
-    if (smallEntries.length > 0) {
-      let cursor = 0
-      const runWorker = async () => {
-        while (cursor < smallEntries.length) {
-          const entry = smallEntries[cursor]
-          cursor += 1
-          await uploadSingleEntry(entry, batchIndex)
-        }
-      }
-      const workerCount = Math.min(safeConcurrency, smallEntries.length)
-      await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
-    }
-
-    // Anti-OOM safeguard: upload large files (>20 MB) strictly sequentially (concurrency = 1)
-    for (const entry of largeEntries) {
-      await uploadSingleEntry(entry, batchIndex)
-    }
-  }
-
-  const uploaded = uploadedSlots.filter((item) => item !== null)
-  const errors = errorSlots.filter((item) => item !== null)
-  return {
-    uploaded,
-    errors,
-    batches: batches.length,
-    total,
-    summary: formatUploadFailureSummary(uploaded, errors, maxFileBytes),
-  }
-}
+// Re-export upload, adaptive concurrency, instant resume & SHA-256 dedup primitives
+// from ./resumable-uploader.js for 100% backward compatibility with existing callers/tests.
+export {
+  DEFAULT_GIANT_FILE_CONCURRENCY,
+  DEFAULT_GIANT_FILE_THRESHOLD_BYTES,
+  DEFAULT_HASH_MAX_BYTES,
+  DEFAULT_HASH_MIN_BYTES,
+  DEFAULT_INSTANT_CHECK_BATCH_SIZE,
+  DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
+  DEFAULT_MAX_BATCH_BYTES,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_PROJECT_STORAGE_BYTES,
+  DEFAULT_RESUME_WINDOW_MS,
+  DEFAULT_UPLOAD_BATCH_SIZE,
+  DEFAULT_UPLOAD_CONCURRENCY,
+  DEFAULT_UPLOAD_MAX_RETRIES,
+  DEFAULT_UPLOAD_RETRY_DELAYS_MS,
+  computeFileSha256,
+  findResumableDropProject,
+  formatUploadCompletionSummary,
+  formatUploadFailureSummary,
+  formatUploadProgressText,
+  isRetryableUploadError,
+  normalizeUploadErrorMessage,
+  partitionUploadBatches,
+  resolveProjectUploadMeta,
+  selectResumableDropProjectCandidates,
+  uploadFilesInBatches,
+} from './resumable-uploader.js'

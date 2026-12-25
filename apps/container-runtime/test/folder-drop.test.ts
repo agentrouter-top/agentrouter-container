@@ -1,18 +1,25 @@
 import { describe, expect, it } from 'vitest'
 import { SafeRelativePathSchema } from '@agentrouter-top/container-protocol'
 import {
+  DEFAULT_GIANT_FILE_CONCURRENCY,
+  DEFAULT_GIANT_FILE_THRESHOLD_BYTES,
   DEFAULT_MAX_DEPTH,
   DEFAULT_MAX_FILES,
   DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_PROJECT_STORAGE_BYTES,
+  computeFileSha256,
   extractFilesFromDataTransfer,
   extractFilesFromInputFileList,
+  findResumableDropProject,
+  formatUploadCompletionSummary,
   formatUploadFailureSummary,
+  formatUploadProgressText,
   isJunkPath,
   isRetryableUploadError,
   normalizeRelativePath,
   normalizeUploadErrorMessage,
   partitionUploadBatches,
+  selectResumableDropProjectCandidates,
   uploadFilesInBatches,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/modules/folder-drop.js'
@@ -392,7 +399,9 @@ describe('folder-drop helper (recursive traversal, junk filtering, disambiguatio
     expect(formatUploadFailureSummary([], res.errors)).toContain('上传失败（2 份资料未能上传）')
   })
 
-  it('retries transient 503 and network errors cleanly, never retries 413/4xx, accepts 100 MB files, and serializes >20 MB uploads for OOM safety', async () => {
+  it('retries transient 503 and network errors cleanly, never retries 413/4xx, runs 30 MB files at 4-way concurrency, and caps >100 MB giants at 2-way concurrency', async () => {
+    expect(DEFAULT_GIANT_FILE_THRESHOLD_BYTES).toBe(100 * 1024 * 1024)
+    expect(DEFAULT_GIANT_FILE_CONCURRENCY).toBe(2)
     expect(isRetryableUploadError({ status: 408 })).toBe(true)
     expect(isRetryableUploadError({ status: 429 })).toBe(true)
     expect(isRetryableUploadError({ status: 502 })).toBe(true)
@@ -494,28 +503,266 @@ describe('folder-drop helper (recursive traversal, junk filtering, disambiguatio
       failedCount: 1,
     })
 
-    // Anti-OOM check: >20 MB files MUST upload strictly sequentially (concurrency = 1) even inside one batch
-    let largeInFlight = 0
-    let maxLargeInFlight = 0
-    const largeFiles = [1, 2, 3, 4].map((i) => ({ name: `video-${i}.mp4`, size: 30 * 1024 * 1024 }))
-    const largeRes = await uploadFilesInBatches(
-      largeFiles,
+    // Streaming backend unlocks 4-way concurrency for >20 MB..<=100 MB files (no longer serialized to 1!)
+    let mediumInFlight = 0
+    let maxMediumInFlight = 0
+    const mediumLargeFiles = [1, 2, 3, 4].map((i) => ({ name: `video-${i}.mp4`, size: 30 * 1024 * 1024 }))
+    const mediumRes = await uploadFilesInBatches(
+      mediumLargeFiles,
       async (file: { name: string; size: number }) => {
-        largeInFlight += 1
-        if (largeInFlight > maxLargeInFlight) maxLargeInFlight = largeInFlight
-        await new Promise((r) => setTimeout(r, 8))
-        largeInFlight -= 1
+        mediumInFlight += 1
+        if (mediumInFlight > maxMediumInFlight) maxMediumInFlight = mediumInFlight
+        await new Promise((r) => setTimeout(r, 12))
+        mediumInFlight -= 1
         return { file: { id: `fil_${file.name}`, filename: file.name, bytes: file.size } }
       },
       {
         batchSize: 8,
         concurrency: 4,
-        maxBatchBytes: 200 * 1024 * 1024,
         maxFileBytes: 209_715_200,
       },
     )
-    expect(largeRes.uploaded).toHaveLength(4)
-    expect(maxLargeInFlight).toBe(1)
+    expect(mediumRes.uploaded).toHaveLength(4)
+    expect(maxMediumInFlight).toBe(4)
+
+    // Anti-OOM safeguard for 1Gi pod: giant >100 MB files clamp cleanly to concurrency = 2
+    let giantInFlight = 0
+    let maxGiantInFlight = 0
+    const giantFiles = [1, 2, 3, 4].map((i) => ({ name: `archive-${i}.zip`, size: 120 * 1024 * 1024 }))
+    const giantRes = await uploadFilesInBatches(
+      giantFiles,
+      async (file: { name: string; size: number }) => {
+        giantInFlight += 1
+        if (giantInFlight > maxGiantInFlight) maxGiantInFlight = giantInFlight
+        await new Promise((r) => setTimeout(r, 12))
+        giantInFlight -= 1
+        return { file: { id: `fil_${file.name}`, filename: file.name, bytes: file.size } }
+      },
+      {
+        batchSize: 8,
+        concurrency: 4,
+        maxFileBytes: 209_715_200,
+      },
+    )
+    expect(giantRes.uploaded).toHaveLength(4)
+    expect(maxGiantInFlight).toBe(2)
+  })
+
+  it('performs Pass 1 instant resume skip (chunked <=500), Pass 2 bounded SHA-256 in-batch & server dedup, >64MB hash skip, and graceful no-subtle fallback', async () => {
+    // 1. Pass 1: 520 files -> chunked into [500, 20]; 356 already exist -> 0 re-uploads for those 356
+    const resumeFiles = Array.from({ length: 520 }, (_, i) => ({
+      name: `file-${String(i + 1).padStart(4, '0')}.pdf`,
+      relativePath: `pkg/file-${String(i + 1).padStart(4, '0')}.pdf`,
+      size: 2048 + i,
+    }))
+    const checkBatchSizes: number[] = []
+    const uploadedNames: string[] = []
+    const progressTexts: string[] = []
+
+    const resumeRes = await uploadFilesInBatches(
+      resumeFiles,
+      async (file: { name: string; size: number }) => {
+        uploadedNames.push(file.name)
+        return { file: { id: `fil_new_${file.name}`, filename: file.name, bytes: file.size } }
+      },
+      {
+        concurrency: 4,
+        instantCheckFn: async (items: Array<{ clientKey: string; filename: string; bytes: number }>) => {
+          checkBatchSizes.push(items.length)
+          return {
+            results: items.map((item) => {
+              const idx = Number(item.clientKey)
+              if (idx < 356) {
+                return {
+                  clientKey: item.clientKey,
+                  status: 'already_exists',
+                  file: { id: `fil_exist_${idx}`, filename: item.filename, bytes: item.bytes },
+                }
+              }
+              return { clientKey: item.clientKey, status: 'upload_required' }
+            }),
+          }
+        },
+        onProgress: (p: unknown) => {
+          progressTexts.push(formatUploadProgressText(p))
+        },
+      },
+    )
+
+    expect(checkBatchSizes).toEqual([500, 20])
+    expect(resumeRes.skippedExistingCount).toBe(356)
+    expect(resumeRes.instantDedupedCount).toBe(0)
+    expect(resumeRes.uploadedNewCount).toBe(164)
+    expect(resumeRes.uploaded).toHaveLength(520)
+    expect(uploadedNames).toHaveLength(164)
+    expect(progressTexts.some((t) => t.includes('已秒跳过 356 份已传文件') && t.includes('正在上传剩余 164 份'))).toBe(true)
+    expect(formatUploadCompletionSummary(resumeRes, { resumed: true })).toContain('已秒跳过 356 份')
+    expect(formatUploadCompletionSummary(resumeRes, { resumed: true })).toContain('新上传 164 份')
+
+    // 2. Pass 2: In-batch duplicate SHA-256 uploads ONCE and instant-dedups the second copy!
+    const dupContent = 'DUPLICATE_ARCHIVE_PAYLOAD_'.repeat(128) // ~3.3 KB
+    const dupA = mockFile('dirA__deerflow.zip', dupContent, 'application/zip')
+    Object.defineProperty(dupA, 'uploadRelativePath', { value: 'pkg/dirA/deerflow.zip', configurable: true })
+    const dupB = mockFile('dirB__deerflow.zip', dupContent, 'application/zip')
+    Object.defineProperty(dupB, 'uploadRelativePath', { value: 'pkg/dirB/deerflow.zip', configurable: true })
+
+    // Also include a >64 MB mock file whose arrayBuffer() MUST NOT be called (browser RAM protection)
+    let hugeArrayBufferCalled = false
+    const hugeMock = {
+      name: 'giant-70mb.bin',
+      size: 70 * 1024 * 1024,
+      arrayBuffer: async () => {
+        hugeArrayBufferCalled = true
+        return new ArrayBuffer(0)
+      },
+    }
+
+    const serverFilesBySha = new Map<string, { id: string; filename: string; bytes: number; sha256: string }>()
+    const streamedUploads: string[] = []
+    const dedupRes = await uploadFilesInBatches(
+      [dupA, dupB, hugeMock],
+      async (file: { name: string; size: number }, ctx: { sha256?: string }) => {
+        streamedUploads.push(file.name)
+        const stored = {
+          id: `fil_up_${streamedUploads.length}`,
+          filename: file.name,
+          bytes: file.size,
+          sha256: ctx?.sha256 || '',
+        }
+        if (ctx?.sha256) {
+          serverFilesBySha.set(`${ctx.sha256}:${file.size}`, stored)
+        }
+        return { file: stored }
+      },
+      {
+        hashMinBytes: 1024, // lower threshold in unit test to avoid allocating 2MB test buffers
+        hashMaxBytes: 64 * 1024 * 1024,
+        maxFileBytes: 104_857_600,
+        instantCheckFn: async (
+          items: Array<{ clientKey: string; filename: string; bytes: number; sha256?: string }>,
+        ) => ({
+          results: items.map((item) => {
+            if (item.sha256 && serverFilesBySha.has(`${item.sha256}:${item.bytes}`)) {
+              return {
+                clientKey: item.clientKey,
+                status: 'instant_deduped',
+                file: {
+                  id: `fil_dedup_${item.clientKey}`,
+                  filename: item.filename,
+                  bytes: item.bytes,
+                  sha256: item.sha256,
+                },
+              }
+            }
+            return { clientKey: item.clientKey, status: 'upload_required' }
+          }),
+        }),
+      },
+    )
+
+    expect(hugeArrayBufferCalled).toBe(false)
+    expect(streamedUploads).toEqual(['dirA__deerflow.zip', 'giant-70mb.bin'])
+    expect(dedupRes.uploaded).toHaveLength(3)
+    expect(dedupRes.uploadedNewCount).toBe(2)
+    expect(dedupRes.instantDedupedCount).toBe(1)
+    expect(dedupRes.skippedExistingCount).toBe(0)
+    expect(dedupRes.completionSummary).toContain('秒传复用 1 份')
+
+    // 3. Graceful fallback when crypto.subtle is unavailable (insecure HTTP context)
+    expect(await computeFileSha256(dupA, null)).toBeNull()
+    const noSubtleUploads: string[] = []
+    const noSubtleRes = await uploadFilesInBatches(
+      [dupA, dupB],
+      async (file: { name: string; size: number }) => {
+        noSubtleUploads.push(file.name)
+        return { file: { id: `fil_fb_${file.name}`, filename: file.name, bytes: file.size } }
+      },
+      {
+        hashMinBytes: 1024,
+        cryptoSubtle: null,
+        instantCheckFn: async (items: Array<{ clientKey: string }>) => ({
+          results: items.map((item) => ({ clientKey: item.clientKey, status: 'upload_required' })),
+        }),
+      },
+    )
+    expect(noSubtleRes.errors).toHaveLength(0)
+    expect(noSubtleUploads).toEqual(['dirA__deerflow.zip', 'dirB__deerflow.zip'])
+  })
+
+  it('selects returning-user resumable drop project cleanly within 48h window (recipe-agnostic)', async () => {
+    const now = Date.parse('2026-12-25T12:00:00Z')
+    const projects = [
+      // Too old (>48h)
+      {
+        id: 'prj_old',
+        title: '三天前项目',
+        status: 'open',
+        deliveryReleaseMode: 'manual_release',
+        updatedAt: '2026-12-22T10:00:00Z',
+        createdAt: '2026-12-22T10:00:00Z',
+      },
+      // Auto mode (excluded by default requireManualRelease=true)
+      {
+        id: 'prj_auto',
+        title: '自动交付项目',
+        status: 'open',
+        deliveryReleaseMode: 'auto',
+        updatedAt: '2026-12-25T11:30:00Z',
+        createdAt: '2026-12-25T11:30:00Z',
+      },
+      // Completed (excluded)
+      {
+        id: 'prj_done',
+        title: '已完成项目',
+        status: 'completed',
+        deliveryReleaseMode: 'manual_release',
+        updatedAt: '2026-12-25T11:40:00Z',
+        createdAt: '2026-12-25T11:40:00Z',
+      },
+      // Most recent open manual_release, but 0 files -> skipped in favor of next with >=1 file
+      {
+        id: 'prj_empty',
+        title: '空白项目',
+        status: 'open',
+        deliveryReleaseMode: 'manual_release',
+        updatedAt: '2026-12-25T11:50:00Z',
+        createdAt: '2026-12-25T11:50:00Z',
+      },
+      // Recent open manual_release with 356 uploaded input files (any recipe!)
+      {
+        id: 'prj_pilot_resume',
+        title: '政企投标资料包',
+        status: 'open',
+        deliveryReleaseMode: 'manual_release',
+        updatedAt: '2026-12-25T10:00:00Z',
+        createdAt: '2026-12-25T09:00:00Z',
+      },
+    ]
+
+    const candidates = selectResumableDropProjectCandidates(projects, { nowMs: now })
+    expect(candidates.map((p: { id: string }) => p.id)).toEqual(['prj_empty', 'prj_pilot_resume'])
+
+    const found = await findResumableDropProject({
+      projects,
+      nowMs: now,
+      listFilesFn: async (projectId: string) => {
+        if (projectId === 'prj_empty') return { files: [] }
+        if (projectId === 'prj_pilot_resume') {
+          return {
+            files: [
+              { id: 'f1', area: 'inputs', filename: 'a.pdf', bytes: 500_000 },
+              { id: 'f2', area: 'inputs', filename: 'b.zip', bytes: 1_500_000 },
+              { id: 'f3', area: 'deliverables', filename: 'out.md', bytes: 4000 },
+            ],
+          }
+        }
+        return { files: [] }
+      },
+    })
+    expect(found).not.toBeNull()
+    expect(found?.project.id).toBe('prj_pilot_resume')
+    expect(found?.existingFileCount).toBe(2)
+    expect(found?.existingTotalBytes).toBe(2_000_000)
   })
 
   it('wires async folder extraction cleanly inside attachGlobalSpaceDropController', async () => {

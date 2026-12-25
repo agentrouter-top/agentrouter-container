@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -984,6 +985,262 @@ describe('Doc Studio Pilot Ignition Pack (manual_release + Operator Inbox + #57 
         }),
       })
       expect(msgBulkRes.status).toBe(201)
+    },
+  )
+
+  it(
+    'supports same-project instant-check (already_exists resume skip, instant_deduped independent blob copy + quota enforcement) with strict zero cross-project/tenant/working oracle',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-instant-check-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_instant_test',
+        AUTH_MODE: 'dev_header',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        DELIVERY_RELEASE_MODE: 'manual_release',
+        OPERATOR_SUBJECTS: 'op_founder',
+        MAX_PROJECT_STORAGE_BYTES: '1500', // tight quota: fits two 600B copies (1200B), blocks third (1800B > 1500B)
+      })
+      cleanups.push(() => runtime.close())
+      const base = runtime.baseUrl
+      const hdrA = { 'X-Subject': 'cust_alpha' }
+      const hdrB = { 'X-Subject': 'cust_beta' }
+      const hdrOp = { 'X-Subject': 'op_founder' }
+
+      // Create Project A1 & Project A2 (same customer), Project B1 (other customer), and a locked consult project
+      const createProj = async (headers: Record<string, string>, title: string, workflowMode = 'direct') =>
+        (
+          (await (
+            await fetch(`${base}/api/container/v1/projects`, {
+              method: 'POST',
+              headers: { ...headers, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ title, workflowMode }),
+            })
+          ).json()) as { project: { id: string } }
+        ).project
+
+      const projA1 = await createProj(hdrA, '项目A1')
+      const projA2 = await createProj(hdrA, '项目A2')
+      const projB1 = await createProj(hdrB, '项目B1')
+      const projLocked = await createProj(hdrA, '未解锁咨询项目', 'consult')
+
+      const payload = Buffer.alloc(600, 0x41) // 600 bytes of 'A'
+      const payloadSha = createHash('sha256').update(payload).digest('hex')
+
+      // Upload Copy A into Project A1 inputs/
+      const upA = await fetch(`${base}/api/container/v1/projects/${projA1.id}/files`, {
+        method: 'POST',
+        headers: {
+          ...hdrA,
+          'Content-Type': 'application/octet-stream',
+          'X-Sandbox-Path': encodeURIComponent('pkg/folder1/deerflow.zip'),
+          'X-Sandbox-Filename': encodeURIComponent('folder1__deerflow.zip'),
+          'X-Sandbox-Mime-Type': 'application/zip',
+          'X-Sandbox-Sha256': payloadSha,
+        },
+        body: payload,
+      })
+      expect(upA.status).toBe(201)
+      const { file: fileA } = (await upA.json()) as { file: { id: string; sha256: string; bytes: number } }
+      expect(fileA.sha256).toBe(payloadSha)
+
+      // Operator uploads an internal working/ file to Project A1 -> MUST NEVER be discoverable via instant-check!
+      const secretPayload = Buffer.from('SECRET_WORKING_CONTENT_ONLY', 'utf8')
+      const secretSha = createHash('sha256').update(secretPayload).digest('hex')
+      const upWork = await fetch(`${base}/api/container/v1/projects/${projA1.id}/files`, {
+        method: 'POST',
+        headers: {
+          ...hdrOp,
+          'Content-Type': 'application/octet-stream',
+          'X-Sandbox-Area': 'working',
+          'X-Sandbox-Path': encodeURIComponent('internal-draft.txt'),
+          'X-Sandbox-Filename': encodeURIComponent('internal-draft.txt'),
+          'X-Sandbox-Mime-Type': 'text/plain',
+        },
+        body: secretPayload,
+      })
+      expect(upWork.status).toBe(201)
+
+      // 1. Case A (already_exists) + Case B (instant_deduped) + Case C (upload_required) + quota_exceeded + working/ isolation
+      const checkA1 = await fetch(`${base}/api/container/v1/projects/${projA1.id}/files/instant-check`, {
+        method: 'POST',
+        headers: { ...hdrA, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [
+            // Exact resume skip (same path + bytes)
+            {
+              clientKey: 'resume_exact',
+              filename: 'folder1__deerflow.zip',
+              relativePath: 'pkg/folder1/deerflow.zip',
+              bytes: 600,
+            },
+            // Same filename/path but modified bytes -> upload_required
+            {
+              clientKey: 'modified_bytes',
+              filename: 'folder1__deerflow.zip',
+              relativePath: 'pkg/folder1/deerflow.zip',
+              bytes: 601,
+            },
+            // Different subfolder + matching sha256 & bytes -> instant_deduped (600 + 600 = 1200 <= 1500)
+            {
+              clientKey: 'dedup_copy_b',
+              filename: 'folder2__deerflow.zip',
+              relativePath: 'pkg/folder2/deerflow.zip',
+              bytes: 600,
+              sha256: payloadSha,
+              mimeType: 'application/zip',
+            },
+            // Third copy pushes over 1500 B quota (1200 + 600 = 1800 > 1500) -> quota_exceeded!
+            {
+              clientKey: 'dedup_copy_c_over_quota',
+              filename: 'folder3__deerflow.zip',
+              relativePath: 'pkg/folder3/deerflow.zip',
+              bytes: 600,
+              sha256: payloadSha,
+            },
+            // Probing hidden working/ file hash MUST return upload_required (never leaks working/)
+            {
+              clientKey: 'probe_working',
+              filename: 'probe.txt',
+              relativePath: 'probe.txt',
+              bytes: secretPayload.byteLength,
+              sha256: secretSha,
+            },
+          ],
+        }),
+      })
+      expect(checkA1.status).toBe(200)
+      const checkA1Json = (await checkA1.json()) as {
+        results: Array<{
+          clientKey: string
+          status: string
+          file?: { id: string; filename: string; path: string; sha256: string; bytes: number }
+          error?: string
+        }>
+      }
+      const byKey = new Map(checkA1Json.results.map((r) => [r.clientKey, r]))
+      expect(byKey.get('resume_exact')?.status).toBe('already_exists')
+      expect(byKey.get('resume_exact')?.file?.id).toBe(fileA.id)
+      expect(byKey.get('modified_bytes')?.status).toBe('upload_required')
+      expect(byKey.get('dedup_copy_b')?.status).toBe('instant_deduped')
+      expect(byKey.get('dedup_copy_b')?.file?.id).toBeTruthy()
+      expect(byKey.get('dedup_copy_b')?.file?.id).not.toBe(fileA.id)
+      expect(byKey.get('dedup_copy_b')?.file?.path).toBe('pkg/folder2/deerflow.zip')
+      expect(byKey.get('dedup_copy_c_over_quota')?.status).toBe('quota_exceeded')
+      expect(byKey.get('dedup_copy_c_over_quota')?.error).toContain('项目存储空间已达到上限')
+      expect(byKey.get('probe_working')?.status).toBe('upload_required')
+
+      const fileBId = byKey.get('dedup_copy_b')!.file!.id
+
+      // 2. Dedicated blob isolation: deleting Copy A MUST keep Copy B 100% downloadable & SHA-256 verified!
+      const delA = await fetch(`${base}/api/container/v1/projects/${projA1.id}/files/${fileA.id}`, {
+        method: 'DELETE',
+        headers: hdrA,
+      })
+      expect(delA.status).toBe(200)
+
+      const dlB = await fetch(`${base}/api/container/v1/projects/${projA1.id}/files/${fileBId}/download`, {
+        headers: hdrA,
+      })
+      expect(dlB.status).toBe(200)
+      const dlBBytes = Buffer.from(await dlB.arrayBuffer())
+      expect(dlBBytes.equals(payload)).toBe(true)
+
+      // 3. Strict cross-project & cross-tenant isolation (ZERO SHA-256 existence oracle!)
+      const checkA2 = await fetch(`${base}/api/container/v1/projects/${projA2.id}/files/instant-check`, {
+        method: 'POST',
+        headers: { ...hdrA, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [
+            {
+              clientKey: 'same_user_other_proj',
+              filename: 'folder2__deerflow.zip',
+              relativePath: 'pkg/folder2/deerflow.zip',
+              bytes: 600,
+              sha256: payloadSha,
+            },
+          ],
+        }),
+      })
+      expect(checkA2.status).toBe(200)
+      const checkA2Json = (await checkA2.json()) as { results: Array<{ status: string }> }
+      expect(checkA2Json.results[0]?.status).toBe('upload_required')
+
+      const checkB1 = await fetch(`${base}/api/container/v1/projects/${projB1.id}/files/instant-check`, {
+        method: 'POST',
+        headers: { ...hdrB, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [
+            {
+              clientKey: 'other_tenant_proj',
+              filename: 'steal.zip',
+              relativePath: 'steal.zip',
+              bytes: 600,
+              sha256: payloadSha,
+            },
+          ],
+        }),
+      })
+      expect(checkB1.status).toBe(200)
+      const checkB1Json = (await checkB1.json()) as { results: Array<{ status: string }> }
+      expect(checkB1Json.results[0]?.status).toBe('upload_required')
+
+      // Unauthorized cross-tenant call against Project A1 -> 403 forbidden
+      const crossAccess = await fetch(`${base}/api/container/v1/projects/${projA1.id}/files/instant-check`, {
+        method: 'POST',
+        headers: { ...hdrB, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [{ clientKey: 'x', filename: 'a.zip', bytes: 600, sha256: payloadSha }],
+        }),
+      })
+      expect(crossAccess.status).toBe(403)
+
+      // 4. Guards: locked consult project -> 403 upload_locked; purged project -> 409 project_purged; >500 items -> 400
+      const lockedRes = await fetch(`${base}/api/container/v1/projects/${projLocked.id}/files/instant-check`, {
+        method: 'POST',
+        headers: { ...hdrA, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [{ clientKey: 'k', filename: 'a.pdf', bytes: 10 }],
+        }),
+      })
+      expect(lockedRes.status).toBe(403)
+      expect(((await lockedRes.json()) as { error: { code: string } }).error.code).toBe('upload_locked')
+
+      const tooManyItems = Array.from({ length: 501 }, (_, i) => ({
+        clientKey: `k_${i}`,
+        filename: `f_${i}.txt`,
+        bytes: 10,
+      }))
+      const overLimitRes = await fetch(`${base}/api/container/v1/projects/${projA1.id}/files/instant-check`, {
+        method: 'POST',
+        headers: { ...hdrA, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: tooManyItems }),
+      })
+      expect(overLimitRes.status).toBe(400)
+
+      expect(
+        (await fetch(`${base}/api/container/v1/projects/${projA2.id}/purge`, {
+          method: 'DELETE',
+          headers: hdrA,
+        })).status,
+      ).toBe(200)
+      const purgedCheck = await fetch(`${base}/api/container/v1/projects/${projA2.id}/files/instant-check`, {
+        method: 'POST',
+        headers: { ...hdrA, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [{ clientKey: 'p', filename: 'a.pdf', bytes: 10 }],
+        }),
+      })
+      expect(purgedCheck.status).toBe(409)
+      expect(((await purgedCheck.json()) as { error: { code: string } }).error.code).toBe('project_purged')
     },
   )
 })

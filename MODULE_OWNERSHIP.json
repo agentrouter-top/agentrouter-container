@@ -190,6 +190,7 @@
             "apps/container-runtime/web/app.js",
             "apps/container-runtime/web/modules/api.js",
             "apps/container-runtime/web/modules/folder-drop.js",
+            "apps/container-runtime/web/modules/resumable-uploader.js",
             "apps/container-runtime/web/modules/state.js",
             "apps/container-runtime/web/features/shell/**",
             "apps/container-runtime/test/folder-drop.test.ts",
