@@ -508,6 +508,53 @@ export function listFeedbackInbox(query)                              // GET    
 Additive SSE event listener wired in `web/views/project-session.js`:
 - `event: canvas_focus` → dispatches `CustomEvent('xuzhang:canvas-focus', { detail: focusPayload })` consumed by **FE-2** (`ui-canvas-readme-a4`) and **FE-3** (`ui-swarm-hybrid-board`) to seamlessly switch space/tab/file/section/page/highlight without resetting the right conversation stream.
 
+### 7.1 Additive Phase-B Contracts (Entitlements Config, `#3` Preferences Doc, `#4` Read-Only Share Links)
+
+1. **Modular Plans & Entitlements (`EntitlementConfig`, Addendum C)**:
+   - Frontend plan & quota views (`套餐与额度`, Swarm Calm Gate, Quota Low/Exhausted Guard) MUST consume a modular, app-configurable `EntitlementConfig` object (never hardcoded vertical copy):
+     ```ts
+     export interface EntitlementTierDef {
+       id: string;
+       name: string;
+       badge: string;
+       desc: string;
+       monthlyPrice: number;
+       annualPrice: number;
+       swarmEnabled?: boolean;
+       highlight?: boolean;
+       entitlements: Array<{ text: string; ok: boolean; accent?: boolean }>;
+     }
+
+     export interface EntitlementConfig {
+       appName: string;
+       billingHost: 'AgentRouter';
+       currentTierId: string;
+       billingCycle: 'monthly' | 'annual';
+       autoBalanceFallback: boolean;
+       usage: { used: number; limit: number; renewDate: string; sharedBalanceCny: string };
+       tiers: EntitlementTierDef[];
+     }
+     ```
+   - CustomEvents: `xuzhang:open-plans` (focuses `套餐与额度` sheet in Left `60%` and collapses Left Rail), `xuzhang:quota-status` (`{ state: 'ok' | 'low' | 'exhausted', used, limit, remainingPct, sharedBalanceCny, autoBalanceFallback }`).
+
+2. **`#3` Personal Preferences Doc (`偏好与规范.md`)**:
+   - Backed cleanly on the owner's `space_files` (`scope = 'shared_customer'`, `owner_subject = <subject>`, filename `偏好与规范.md`, UTF-8 size cap `<= 100 KB`).
+   - Dual-mounted at `/api/personal-space/preferences` and `/api/container/v1/personal-space/preferences` (Customer Auth):
+     - `GET` → `200 { exists: boolean, filename: '偏好与规范.md', content: string, updatedAt: string | null, bytes: number }`
+     - `PUT` (`{ content: string }`) → `200 { exists: true, filename: '偏好与规范.md', content: string, updatedAt: string, bytes: number }` (`413` if `> 100 KB`).
+   - `POST /api/projects` returns `hasPreferences: boolean` and appends a subtle reference note (`已关联个人偏好与规范.md`) into starter `README.md` when present.
+
+3. **`#4` Read-Only Deliverable Share Links (`/share/:token`)**:
+   - Self-bootstrapping DDL `ensureShareLinksSchema(pool)` (`CREATE TABLE IF NOT EXISTS project_share_links`, cached in `WeakMap`): stores ONLY `token_hash` (SHA-256 of 256-bit URL-safe token; raw token NEVER persisted) and `passcode_hash` (per-link random salt + `crypto.scryptSync`), plus `id`, `project_id`, `owner_subject`, `file_id`, `scope` (`'doc' | 'readme'`), `title`, `include_margin_notes`, `expires_at`, `revoked_at`, `view_count`, `created_at`.
+   - Owner endpoints (Customer Auth, dual-mounted at `/api/projects/:id/shares*` and `/api/container/v1/projects/:id/shares*`):
+     - `POST` (`{ scope, fileId?, title?, includeMarginNotes?, expiresInHours, passcode? }`) → `201 { share: ShareLinkMeta, shareUrl: '/share/<rawToken>' }` (raw token returned ONCE).
+     - `GET` → `200 { shares: ShareLinkMeta[] }` (metadata only, zero raw tokens/hashes).
+     - `DELETE /:shareId` → `200 { revoked: true, shareId }` (instant revocation).
+   - Public read-only endpoints (NO customer session required; strictly read-only; ZERO leak of chat/events/`working/` files/other repos; `working/` suppressed under `manual_release`):
+     - `GET /api/shares/:token` → `200 { title, scope, requiresPasscode, unlocked, expiresAt, includeMarginNotes, document?, readme?, marginNotes?, downloadUrl? }` (`404` unknown/revoked, `410` expired).
+     - `POST /api/shares/:token/unlock` (`{ passcode }`) → constant-time `timingSafeEqual` check (`403` wrong passcode, per-IP/token rate limit), issues short-lived signed `shareAccessToken` / `HttpOnly; SameSite=Lax` cookie.
+     - `GET /api/shares/:token/content` → streams shared deliverable (`X-Content-Type-Options: nosniff`, `Content-Disposition: inline` or `attachment` on `?download=1`).
+
 ---
 
 ## 8. Verification & Security Acceptance Checklist
