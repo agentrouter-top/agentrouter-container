@@ -19,6 +19,14 @@
 import { decodeCliActivity, sanitizeActivityText } from './elements/cli-activity-stream.js'
 import * as DefaultCommerceKit from './commerce-kit.js'
 import {
+  createV5SwarmHybridBoard,
+  deriveHybridSwarmModel,
+  extractDocReferences,
+  mountV5SwarmHybridBoard,
+  renderV5SwarmHybridBoard,
+  tokenizeSwarmText,
+} from '../features/v5-swarm/index.js'
+import {
   tickLiveActivityElapsed,
   DEFAULT_STALE_WARN_MS,
   formatActivityDuration,
@@ -28,9 +36,15 @@ import {
 
 export {
   DEFAULT_STALE_WARN_MS,
+  createV5SwarmHybridBoard,
+  deriveHybridSwarmModel,
+  extractDocReferences,
   formatActivityDuration,
+  mountV5SwarmHybridBoard,
   normalizeActivityTraceInput,
   renderLiveActivityTrace,
+  renderV5SwarmHybridBoard,
+  tokenizeSwarmText,
 }
 
 const MAX_BOARD_POSTS = 80
@@ -1185,11 +1199,14 @@ export function createTeamBoardKit({
   drawerHostEl = null,
   activityTraceEl = null,
   modePillEl = null,
+  hybridMountEl = null,
+  hybridRootEl = null,
   commerceKit = null,
   openBillingModal = null,
   staleThresholdMs = DEFAULT_STALE_WARN_MS,
   onModeChange,
   onEntitlementBlocked,
+  onJumpDoc = null,
 } = {}) {
   let isDrawerOpen = false
   let isActivityExpanded = false
@@ -1206,6 +1223,21 @@ export function createTeamBoardKit({
   let modePillDisabled = false
   let lastModel = deriveTeamBoardModel()
   let livenessTickTimer = null
+
+  const hasDomLookup =
+    typeof document !== 'undefined' && typeof document.getElementById === 'function'
+  const resolvedHybridMount =
+    hybridMountEl || (hasDomLookup ? document.getElementById('v5-swarm-board-mount') : null)
+  const resolvedHybridRoot =
+    hybridRootEl || (hasDomLookup ? document.getElementById('v5-swarm-root') : null)
+  const hybridBoard = resolvedHybridMount
+    ? mountV5SwarmHybridBoard({
+        mountEl: resolvedHybridMount,
+        rootEl: resolvedHybridRoot,
+        onJumpDoc,
+        forceNew: Boolean(hybridMountEl),
+      })
+    : null
 
   const stopLivenessTick = () => {
     if (livenessTickTimer) {
@@ -1301,6 +1333,10 @@ export function createTeamBoardKit({
       }
     }
 
+    if (hybridBoard) {
+      hybridBoard.sync({ teamBoardModel: lastModel })
+    }
+
     return lastModel
   }
 
@@ -1378,6 +1414,7 @@ export function createTeamBoardKit({
     isDrawerOpen = false
     isActivityExpanded = false
     activeFilter = 'all'
+    hybridBoard?.reset?.()
     return renderAll()
   }
 
@@ -1387,6 +1424,7 @@ export function createTeamBoardKit({
       globalThis.removeEventListener('keydown', handleKeyDown)
     }
     isDrawerOpen = false
+    hybridBoard?.destroy?.()
     tickerEl?.replaceChildren()
     tickerEl?.classList.add('hidden')
     drawerHostEl?.replaceChildren()
@@ -1406,6 +1444,7 @@ export function createTeamBoardKit({
     getCollaborationMode: () => selectedMode,
     setCollaborationMode,
     getModel: () => lastModel,
+    getHybridBoard: () => hybridBoard,
     isDrawerOpen: () => isDrawerOpen,
     reset,
     destroy,
