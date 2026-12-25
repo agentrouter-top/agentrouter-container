@@ -11,6 +11,7 @@ import {
   sanitizeCliThoughtText,
   type SanitizedCliThought,
 } from './cli-thought-sanitizer.ts'
+import { sanitizeHonestTaskName } from './live-process-telemetry.ts'
 import type {
   CliActionCategory,
   CliActionEvent,
@@ -321,6 +322,69 @@ export function translateToolCallToCliAction(
     return finalize('read', '回顾上下文', '项目沟通历史记录')
   }
 
+  if (raw === 'container_canvas_focus') {
+    const view = readArgStr(args, ['view']) || 'doc'
+    const doc = resolveSafeFileTarget(args, options.knownFileNames, fieldOpts)
+    const section = readArgStr(args, ['section'])
+    const page = readArgNum(args, ['page'])
+    const viewFallback =
+      view === 'brief'
+        ? '项目简报'
+        : view === 'swarm'
+          ? '专家白板'
+          : view === 'personal'
+            ? '个人资料空间'
+            : '左侧文档画布'
+    const detail = [section, page ? `P.${page}` : ''].filter(Boolean).join(' ')
+    return finalize('read', '定位左侧预览', doc || viewFallback, detail || undefined)
+  }
+
+  if (raw === 'container_report_feedback') {
+    return finalize('analyze', '提交改进反馈', '产品体验改进反馈 (不含项目原文)')
+  }
+
+  if (raw === 'send_message' || raw === 'message_subagent') {
+    const rawRecipient = readArgStr(args, ['to', 'recipient', 'agent', 'target', 'name', 'role'])
+    const rawText = readArgStr(args, ['text', 'message', 'content', 'summary'])
+    const mentionMatch = !rawRecipient ? rawText.match(/@([a-zA-Z0-9_\-\u4e00-\u9fff]{1,32})/) : null
+    const targetName = sanitizeHonestTaskName(
+      rawRecipient || mentionMatch?.[1] || '',
+      '1 位专才',
+      fieldOpts,
+    )
+    const cleanNote = rawText.replace(/^(?:@[a-zA-Z0-9_\-\u4e00-\u9fff]+\s*)+/, '').trim()
+    return finalize('team', '联络专才', targetName, cleanNote || undefined)
+  }
+
+  if (
+    raw === 'swarm_wait' ||
+    raw === 'wait_subagent' ||
+    raw === 'wait_for_subagent' ||
+    raw === 'await_subagent' ||
+    raw === 'container_wait_reply'
+  ) {
+    return finalize('team', '等待回执', '等待专才处理回执')
+  }
+
+  if (raw === 'schedule' || raw === 'cron') {
+    const expr = readArgStr(args, ['CronExpression', 'cronExpression', 'cron'])
+    const dur = readArgNum(args, ['DurationSeconds', 'durationSeconds'])
+    const promptHint = readArgStr(args, ['Prompt', 'prompt', 'name'])
+    const target = promptHint || (expr ? `定时巡检 (${expr})` : dur ? `定时任务 (${dur}s)` : '定时巡检任务')
+    return finalize('command', '定时巡检', target, expr || undefined)
+  }
+
+  if (raw === 'manage_task') {
+    const action = readArgStr(args, ['Action', 'action']).toLowerCase()
+    if (action === 'send_input') {
+      return finalize('team', '联络专才', '向后台任务发送补充指令', readArgStr(args, ['Input', 'input']))
+    }
+    if (action === 'status' || action === 'list') {
+      return finalize('team', '等待回执', '检查后台任务运行状态')
+    }
+    return finalize('command', '管理后台任务', action === 'kill' ? '终止后台任务' : '更新后台任务')
+  }
+
   if (raw === 'container_dispatch_specialist' || raw === 'invoke_subagent' || raw === 'teamwork') {
     const rawRole = readArgStr(args, ['specialistRole', 'Role', 'role', 'name'])
     const friendlyRole = rawRole ? resolveFriendlyRole(rawRole, options.specialists) : ''
@@ -520,27 +584,43 @@ export function mapCliThoughtToAgentEvent(
   },
 ): PostAgentEventInput {
   const durationMs = Math.max(0, Math.round(event.durationMs))
+  const isActive = event.status === 'running' || event.status === 'thinking'
   const tickSuffix =
-    event.status === 'done' ? 'done' : `t${ctx.emitTick ?? Math.floor(durationMs / 1000)}`
+    event.status === 'done'
+      ? 'done'
+      : event.status === 'failed'
+        ? 'failed'
+        : event.status === 'waiting'
+          ? 'waiting'
+          : `t${ctx.emitTick ?? Math.floor(durationMs / 1000)}`
   const safeTurn = event.turnKey.slice(0, 128)
-  const safeThought = event.thoughtId.slice(0, 128)
-  const safePreview = event.summary.slice(0, 256)
+  const safeThought = (event.eventId || event.thoughtId).slice(0, 128)
+  const rawPreview = isActive && event.excerpt ? event.excerpt : event.summary
+  const safePreview = rawPreview.slice(0, 160)
   const safeBody = (event.fullText || event.summary).slice(0, 2000)
+  const safeLabel = sanitizeHonestTaskName(ctx.agentLabel, ctx.agentRole).slice(0, 120)
 
   return {
     idempotencyKey: `ct:${ctx.projectId}:${safeThought}:${tickSuffix}`.slice(0, 128),
     actor: {
-      name: ctx.agentLabel.slice(0, 120),
+      name: safeLabel,
       agentRole: ctx.agentRole.slice(0, 64),
-      agentLabel: ctx.agentLabel.slice(0, 120),
+      agentLabel: safeLabel,
       waveId: safeTurn,
       dispatchId: safeThought,
     },
     payload: {
       kind: 'team_activity',
       agentRole: ctx.agentRole.slice(0, 64),
-      agentLabel: ctx.agentLabel.slice(0, 120),
-      status: event.status === 'done' ? 'done' : 'working',
+      agentLabel: safeLabel,
+      status:
+        event.status === 'done'
+          ? 'done'
+          : event.status === 'failed'
+            ? 'error'
+            : event.status === 'waiting'
+              ? 'reviewing'
+              : 'working',
       waveId: safeTurn,
       dispatchId: safeThought,
       taskType: 'cli_thought',
@@ -555,7 +635,7 @@ export function mapCliThoughtToAgentEvent(
 
 /**
  * Map a structured `CliActionEvent` into a 100% protocol-schema-valid `PostAgentEventInput`
- * (`payload.kind === 'team_activity'`, `taskType === 'cli_action'`).
+ * (`payload.kind === 'team_activity'`, `taskType === 'cli_action' | 'canvas_focus' | 'feedback'`).
  */
 export function mapCliActionToAgentEvent(
   event: CliActionEvent,
@@ -567,38 +647,51 @@ export function mapCliActionToAgentEvent(
   },
 ): PostAgentEventInput {
   const safeTurn = event.turnKey.slice(0, 128)
-  const safeAction = event.actionId.slice(0, 128)
-  const durPart =
+  const safeAction = (event.eventId || event.actionId).slice(0, 128)
+  const durMsStr =
     typeof event.durationMs === 'number' && Number.isFinite(event.durationMs)
-      ? `|${Math.max(0, Math.round(event.durationMs))}`
+      ? String(Math.max(0, Math.round(event.durationMs)))
       : ''
-  const targetScope = `${event.category}|${event.verb}${durPart}`.slice(0, 256)
-  const targetSection = event.target.slice(0, 256)
-  const headline = `${event.verb} ${event.target}`.trim()
-  const fullSummary = (event.detail ? `${headline}\n${event.detail}` : headline).slice(0, 2000)
+  const wireVerb = event.processVerb || event.verb
+  const wireTarget = event.processTarget || event.target
+  const targetScope = event.processKind
+    ? `${event.processKind}|${event.status}|${wireVerb}|${durMsStr}`.slice(0, 256)
+    : `${event.category}|${wireVerb}${durMsStr ? `|${durMsStr}` : ''}`.slice(0, 256)
+  const targetSection = wireTarget.slice(0, 256)
+  const headline = (event.summary || `${wireVerb} ${wireTarget}`).trim()
+  const fullSummary = (event.detail && !headline.includes(event.detail) ? `${headline}\n${event.detail}` : headline).slice(0, 2000)
+  const taskType =
+    event.processKind === 'canvas_focus'
+      ? 'canvas_focus'
+      : event.processKind === 'feedback'
+        ? 'feedback'
+        : 'cli_action'
+  const safeLabel = sanitizeHonestTaskName(ctx.agentLabel, ctx.agentRole).slice(0, 120)
 
   return {
     idempotencyKey: `ca:${ctx.projectId}:${safeAction}:${event.status}`.slice(0, 128),
     actor: {
-      name: ctx.agentLabel.slice(0, 120),
+      name: safeLabel,
       agentRole: ctx.agentRole.slice(0, 64),
-      agentLabel: ctx.agentLabel.slice(0, 120),
+      agentLabel: safeLabel,
       waveId: safeTurn,
       dispatchId: safeAction,
     },
     payload: {
       kind: 'team_activity',
       agentRole: ctx.agentRole.slice(0, 64),
-      agentLabel: ctx.agentLabel.slice(0, 120),
+      agentLabel: safeLabel,
       status:
         event.status === 'done'
           ? 'done'
           : event.status === 'failed'
             ? 'error'
-            : 'working',
+            : event.status === 'waiting'
+              ? 'reviewing'
+              : 'working',
       waveId: safeTurn,
       dispatchId: safeAction,
-      taskType: 'cli_action',
+      taskType,
       targetScope,
       targetSection,
       summary: fullSummary,
