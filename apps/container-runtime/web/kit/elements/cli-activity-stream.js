@@ -2,6 +2,8 @@
 const RESTRICTED_JARGON_RE =
   /\u53ef\u9009\u6267\u884c\u6c99\u7bb1|\u6267\u884c\u6c99\u7bb1|\u6c99\u7bb1|\u672c\u5355\u6587\u4ef6|\u5e94\u7528\u9879\u76ee|\u4e2d\u63a7\u53f0|\u5e94\u7528\u5b58\u50a8\u8d44\u6e90/g
 
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
 export function sanitizeActivityText(raw) {
   if (raw === null || raw === undefined) return ''
   let text = String(raw)
@@ -147,4 +149,441 @@ export function createCliDisclosure(items, doc) {
   if (preview) summary.appendChild(element('span', 'cli-preview', `(${preview})`))
   row.append(summary, body)
   return row
+}
+
+// ============================================================================
+// XuZhang V5 S2-D Non-Expandable 7×4 In-Place Lifecycle Process Rows
+// Strictly keyed by `eventId`; ZERO <details>/<summary>, ZERO click-to-expand.
+// ============================================================================
+
+export const V5_PROCESS_KINDS = Object.freeze([
+  'thought',
+  'read',
+  'spawn',
+  'message_subagent',
+  'wait_subagent',
+  'canvas_focus',
+  'feedback',
+  'cron',
+])
+
+export const V5_PROCESS_STATUSES = Object.freeze(['running', 'done', 'waiting', 'failed'])
+
+const V5_KIND_SET = new Set(V5_PROCESS_KINDS)
+const V5_STATUS_SET = new Set(V5_PROCESS_STATUSES)
+
+const V5_VERB_MATRIX = Object.freeze({
+  thought: Object.freeze({ running: '正在思考', done: '思考了', waiting: '思考受阻', failed: '思考已中断' }),
+  read: Object.freeze({ running: '正在查阅文件', done: '查阅了文件', waiting: '等待文件就绪', failed: '跳过异常文件' }),
+  spawn: Object.freeze({ running: '正在派出专才', done: '派出了专才', waiting: '专才排队中', failed: '专才启动失败' }),
+  message_subagent: Object.freeze({ running: '正在联络专才', done: '已联络专才', waiting: '等待专才读取', failed: '联络专才超时' }),
+  wait_subagent: Object.freeze({ running: '正在等待回执', done: '已收到回执', waiting: '等待确认', failed: '回执异常' }),
+  canvas_focus: Object.freeze({ running: '正在定位左侧预览', done: '已在左侧打开', waiting: '目标文档同步中', failed: '左侧定位失败' }),
+  feedback: Object.freeze({ running: '正在提交改进反馈', done: '已提交改进反馈', waiting: '等待反馈确认', failed: '反馈提交失败' }),
+  cron: Object.freeze({ running: '正在执行定时巡检', done: '定时巡检通过', waiting: '巡检检出临期项', failed: '本次巡检已跳过' }),
+})
+
+export function defaultV5ProcessVerb(kind, status) {
+  const k = V5_KIND_SET.has(kind) ? kind : 'read'
+  const s = V5_STATUS_SET.has(status) ? status : 'running'
+  return V5_VERB_MATRIX[k][s]
+}
+
+export function formatProcessTimerTenths(ms) {
+  const n = Number(ms)
+  if (!Number.isFinite(n) || n < 0) return '0.0s'
+  return `${(n / 1000).toFixed(1)}s`
+}
+
+function normalizeKind(rawKind, fallbackTaskType = '') {
+  const k = String(rawKind || '').trim().toLowerCase()
+  if (V5_KIND_SET.has(k)) return k
+  if (k === 'cli_thought') return 'thought'
+  if (k === 'team') return 'spawn'
+  if (k === 'search' || k === 'write' || k === 'command' || k === 'analyze') return 'read'
+  const fb = String(fallbackTaskType || '').trim().toLowerCase()
+  if (fb === 'cli_thought') return 'thought'
+  if (fb === 'canvas_focus') return 'canvas_focus'
+  if (fb === 'feedback') return 'feedback'
+  return 'read'
+}
+
+function normalizeStatus(rawStatus) {
+  const s = String(rawStatus || '').trim().toLowerCase()
+  if (s === 'done' || s === 'completed' || s === 'verified') return 'done'
+  if (s === 'failed' || s === 'error' || s === 'rejected') return 'failed'
+  if (s === 'waiting' || s === 'reviewing' || s === 'queued' || s === 'warn') return 'waiting'
+  return 'running'
+}
+
+function parseOptionalMs(raw) {
+  if (raw === null || raw === undefined || raw === '') return null
+  const cleaned = typeof raw === 'string' ? raw.replace(/^ms:/i, '').trim() : raw
+  if (cleaned === '') return null
+  const n = Number(cleaned)
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null
+}
+
+function extractCanvasFocusMeta(target, summary, scopeTail) {
+  let page = null
+  const pMatch = String(scopeTail || '').match(/^p(\d+)$/i)
+  if (pMatch) {
+    const pNum = Number(pMatch[1])
+    if (Number.isInteger(pNum) && pNum > 0) page = pNum
+  }
+  const bookMatch = String(summary || '').match(/《([^》]+)》\s*(.*)$/)
+  const basename = sanitizeActivityText(target || bookMatch?.[1] || '')
+  const trailingSection = sanitizeActivityText(bookMatch?.[2] || '')
+  let view = 'doc'
+  if (!basename) {
+    if (/专家白板|白板/.test(summary)) view = 'swarm'
+    else if (/个人资料|个人空间/.test(summary)) view = 'personal'
+    else if (/项目简报|简报/.test(summary)) view = 'brief'
+  } else if (/^readme\.md$/i.test(basename)) {
+    view = 'brief'
+  }
+  return { basename, section: trailingSection || null, page, view }
+}
+
+/**
+ * Decode either an already-normalized `state.s2dProcessRowsById` record or a raw wire/SSE
+ * `team_activity` / `cli_thought` / `process_event` / `canvas_focus` / `feedback` frame
+ * into the canonical 7×4 S2-D process row model.
+ */
+export function decodeV5ProcessEvent(frame, sanitize = sanitizeActivityText) {
+  if (!frame || typeof frame !== 'object') return null
+  const clean = (v) => sanitizeActivityText(sanitize(v || ''))
+
+  // Fast path: already normalized state.s2dProcessRowsById entry
+  if (frame.eventId && V5_KIND_SET.has(frame.kind) && V5_STATUS_SET.has(frame.status)) {
+    const kind = frame.kind
+    const status = frame.status
+    const verb = clean(frame.verb) || defaultV5ProcessVerb(kind, status)
+    const target = clean(frame.target || '')
+    const summary = clean(frame.summary || frame.fullText || '')
+    const canvasMeta = kind === 'canvas_focus' ? extractCanvasFocusMeta(target, summary, '') : null
+    return {
+      eventId: String(frame.eventId),
+      turnKey: String(frame.turnKey || ''),
+      kind,
+      status,
+      verb,
+      target,
+      summary,
+      durationMs: parseOptionalMs(frame.durationMs),
+      startedAt: String(frame.startedAt || frame.updatedAt || ''),
+      updatedAt: String(frame.updatedAt || frame.startedAt || ''),
+      targetFileId: frame.targetFileId || null,
+      section: frame.section || canvasMeta?.section || null,
+      page: frame.page ?? canvasMeta?.page ?? null,
+      canvasView: frame.canvasView || canvasMeta?.view || null,
+      basename: frame.basename || canvasMeta?.basename || target || null,
+      resumable: Boolean(frame.resumable),
+      retryLocalId: frame.retryLocalId || null,
+      seq: Number.isFinite(Number(frame.seq)) ? Number(frame.seq) : 0,
+    }
+  }
+
+  const p = frame.payload && typeof frame.payload === 'object' ? frame.payload : frame
+  const envelopeKind = String(p.kind || '')
+  const isTeamActivity = envelopeKind === 'team_activity'
+  const effectiveKind = isTeamActivity ? String(p.taskType || '') : envelopeKind
+
+  const supported =
+    effectiveKind === 'cli_thought' ||
+    effectiveKind === 'process_event' ||
+    effectiveKind === 'cli_action' ||
+    effectiveKind === 'canvas_focus' ||
+    effectiveKind === 'feedback'
+  if (!supported) return null
+
+  const seq = Number.isFinite(Number(frame.seq)) ? Number(frame.seq) : 0
+  const eventId = String(
+    p.dispatchId || p.eventId || p.thoughtId || p.actionId || frame.id || `pe_${seq || Date.now()}`,
+  )
+  const createdAt = String(frame.createdAt || p.updatedAt || p.timestamp || p.startedAt || '')
+  const parts = String(p.targetScope || '').split('|')
+  const has4Part = parts.length >= 4 && V5_STATUS_SET.has(parts[1])
+
+  let kind
+  let status
+  let verb
+  let durationMs = null
+  let scopeTail = ''
+
+  if (effectiveKind === 'cli_thought') {
+    kind = 'thought'
+    status = has4Part ? parts[1] : normalizeStatus(p.status)
+    verb = (has4Part && clean(parts[2])) || defaultV5ProcessVerb('thought', status)
+    durationMs = has4Part
+      ? parseOptionalMs(parts[3])
+      : parseOptionalMs(p.durationMs ?? p.targetScope)
+  } else if (has4Part) {
+    kind = normalizeKind(parts[0], effectiveKind)
+    status = parts[1]
+    verb = clean(parts[2]) || defaultV5ProcessVerb(kind, status)
+    scopeTail = parts[3]
+    durationMs = parseOptionalMs(parts[3])
+  } else if (!isTeamActivity && effectiveKind === 'process_event') {
+    kind = normalizeKind(p.processKind, effectiveKind)
+    status = normalizeStatus(p.status)
+    verb = clean(p.verb) || defaultV5ProcessVerb(kind, status)
+    durationMs = parseOptionalMs(p.durationMs)
+  } else {
+    kind = normalizeKind(parts[0] || p.category, effectiveKind)
+    status = normalizeStatus(p.status)
+    verb = clean(parts[1] || p.verb) || defaultV5ProcessVerb(kind, status)
+    scopeTail = parts[2] || ''
+    durationMs = parseOptionalMs(parts[2] ?? p.durationMs)
+  }
+
+  const target = clean(isTeamActivity ? p.targetSection : p.target || p.targetSection)
+  const summary =
+    kind === 'thought'
+      ? clean(isTeamActivity ? p.targetSection || p.summary : p.summary || p.fullText)
+      : clean(p.summary || target)
+  const startedAt =
+    p.startedAt ||
+    (durationMs !== null && Number.isFinite(Date.parse(createdAt))
+      ? new Date(Date.parse(createdAt) - durationMs).toISOString()
+      : createdAt)
+  const canvasMeta = kind === 'canvas_focus' ? extractCanvasFocusMeta(target, summary, scopeTail) : null
+
+  return {
+    eventId,
+    turnKey: String(p.waveId || p.turnKey || ''),
+    kind,
+    status,
+    verb,
+    target,
+    summary,
+    durationMs,
+    startedAt,
+    updatedAt: createdAt,
+    targetFileId: p.targetFileId || null,
+    section: p.section || canvasMeta?.section || null,
+    page: p.page ?? canvasMeta?.page ?? null,
+    canvasView: p.view || canvasMeta?.view || null,
+    basename: canvasMeta?.basename || target || null,
+    resumable: Boolean(p.resumable || (status === 'failed' && kind === 'thought')),
+    retryLocalId: p.retryLocalId || null,
+    seq,
+  }
+}
+
+function buildSpinArcGlyph(doc) {
+  const svg = doc.createElementNS(SVG_NS, 'svg')
+  svg.setAttribute('class', 'v5-spin-svg')
+  svg.setAttribute('viewBox', '0 0 16 16')
+  svg.setAttribute('aria-hidden', 'true')
+  const bg = doc.createElementNS(SVG_NS, 'circle')
+  bg.setAttribute('cx', '8')
+  bg.setAttribute('cy', '8')
+  bg.setAttribute('r', '5.5')
+  bg.setAttribute('fill', 'none')
+  bg.setAttribute('stroke', 'rgba(91,77,150,0.20)')
+  bg.setAttribute('stroke-width', '1.7')
+  const arc = doc.createElementNS(SVG_NS, 'path')
+  arc.setAttribute('d', 'M8 2.5A5.5 5.5 0 0 1 13.5 8')
+  arc.setAttribute('fill', 'none')
+  arc.setAttribute('stroke', '#5B4D96')
+  arc.setAttribute('stroke-width', '1.7')
+  arc.setAttribute('stroke-linecap', 'round')
+  svg.appendChild(bg)
+  svg.appendChild(arc)
+  return svg
+}
+
+function buildProcessGlyph(doc, kind, status) {
+  const wrap = doc.createElement('span')
+  wrap.className = 'v5-p-glyph'
+  wrap.setAttribute('aria-hidden', 'true')
+  if (status === 'running') {
+    wrap.appendChild(buildSpinArcGlyph(doc))
+    return wrap
+  }
+  if (status === 'waiting') {
+    const half = doc.createElement('span')
+    half.className = 'v5-g-half'
+    wrap.appendChild(half)
+    return wrap
+  }
+  if (status === 'failed') {
+    const cross = doc.createElement('span')
+    cross.className = 'v5-g-cross'
+    cross.textContent = '✕'
+    wrap.appendChild(cross)
+    return wrap
+  }
+  const settled = doc.createElement('span')
+  settled.className = kind === 'thought' ? 'v5-g-ring' : 'v5-g-dot'
+  wrap.appendChild(settled)
+  return wrap
+}
+
+function statusClassName(status) {
+  if (status === 'running') return 'st-active'
+  if (status === 'waiting') return 'st-warn'
+  if (status === 'failed') return 'st-fault'
+  return 'st-done'
+}
+
+function stripLeadingVerbFromContext(verb, summary) {
+  const s = String(summary || '').trim()
+  const v = String(verb || '').trim()
+  if (!s) return ''
+  if (v && s === v) return ''
+  if (v && s.startsWith(v)) {
+    const rest = s.slice(v.length).replace(/^[\s·:：-]+/, '').trim()
+    return rest
+  }
+  return s
+}
+
+/**
+ * Patch an existing S2-D process row element strictly IN-PLACE (preserves DOM node identity).
+ * Never emits <details> or <summary>; never expands on click.
+ */
+export function patchS2dProcessRow(
+  rowEl,
+  rawRow,
+  { doc, nowMs = Date.now(), onCanvasFocus = null, onRetry = null, onDiscard = null } = {},
+) {
+  const d = doc || (typeof document !== 'undefined' ? document : null)
+  const row = decodeV5ProcessEvent(rawRow)
+  if (!d || !rowEl || !row) return rowEl
+
+  rowEl.className = `v5-p-row ${statusClassName(row.status)}`
+  rowEl.dataset.eventId = row.eventId
+  rowEl.dataset.processKind = row.kind
+  rowEl.dataset.processStatus = row.status
+  if (row.startedAt) rowEl.dataset.startedAt = row.startedAt
+  if (row.seq) rowEl.dataset.eventSeq = String(row.seq)
+
+  const glyphEl = buildProcessGlyph(d, row.kind, row.status)
+  const lineEl = d.createElement('span')
+  lineEl.className = 'v5-p-line'
+
+  const verbEl = d.createElement('span')
+  verbEl.className = 'v5-p-verb'
+  verbEl.textContent = row.verb
+  lineEl.appendChild(verbEl)
+
+  // Live 0.1s timer for running rows, or final duration for settled thoughts/actions
+  if (row.status === 'running') {
+    const startedMs = row.startedAt && Number.isFinite(Date.parse(row.startedAt))
+      ? Date.parse(row.startedAt)
+      : null
+    const elapsedMs =
+      startedMs !== null ? Math.max(0, nowMs - startedMs) : row.durationMs ?? 0
+    const durEl = d.createElement('span')
+    durEl.className = 'v5-p-dur'
+    durEl.dataset.liveTimer = 'true'
+    durEl.textContent = formatProcessTimerTenths(elapsedMs)
+    lineEl.appendChild(durEl)
+  } else if (row.status === 'done' && row.durationMs !== null && row.kind === 'thought') {
+    const durEl = d.createElement('span')
+    durEl.className = 'v5-p-dur'
+    durEl.textContent = formatProcessTimerTenths(row.durationMs)
+    lineEl.appendChild(durEl)
+  }
+
+  // Inline retry action on failed/interrupted resumable rows (ZERO red error box!)
+  if (row.status === 'failed' && row.resumable && typeof onRetry === 'function') {
+    const sep = d.createElement('span')
+    sep.className = 'v5-p-retry-sep'
+    sep.textContent = '·'
+    const retryBtn = d.createElement('button')
+    retryBtn.type = 'button'
+    retryBtn.className = 'v5-p-retry-link'
+    retryBtn.dataset.retryEventId = row.eventId
+    retryBtn.textContent = '点击重试'
+    retryBtn.addEventListener('click', () => onRetry(row))
+    lineEl.append(sep, retryBtn)
+    if (row.retryLocalId && typeof onDiscard === 'function') {
+      const sep2 = d.createElement('span')
+      sep2.className = 'v5-p-retry-sep'
+      sep2.textContent = '·'
+      const discardBtn = d.createElement('button')
+      discardBtn.type = 'button'
+      discardBtn.className = 'v5-p-discard-link'
+      discardBtn.textContent = '放弃'
+      discardBtn.addEventListener('click', () => onDiscard(row))
+      lineEl.append(sep2, discardBtn)
+    }
+  }
+
+  // Settled canvas_focus row renders clickable 《filename》 focus trigger cleanly
+  if (row.kind === 'canvas_focus' && row.status === 'done') {
+    const docLabel = row.basename
+      ? `《${row.basename}》`
+      : row.canvasView === 'swarm'
+        ? '专家白板'
+        : row.canvasView === 'personal'
+          ? '个人资料空间'
+          : '项目简报'
+    const docBtn = d.createElement('button')
+    docBtn.type = 'button'
+    docBtn.className = 'v5-p-doc-link'
+    docBtn.dataset.canvasFocusEventId = row.eventId
+    docBtn.textContent = docLabel
+    docBtn.addEventListener('click', () => {
+      onCanvasFocus?.({
+        focusId: row.eventId,
+        view: row.canvasView || (row.basename ? 'doc' : 'brief'),
+        fileId: row.targetFileId || null,
+        path: row.basename || null,
+        basename: row.basename || null,
+        section: row.section || null,
+        page: row.page ?? null,
+      })
+    })
+    lineEl.appendChild(docBtn)
+    if (row.section) {
+      const secEl = d.createElement('span')
+      secEl.className = 'v5-p-ctx'
+      secEl.textContent = row.section
+      lineEl.appendChild(secEl)
+    } else if (row.page) {
+      const pgEl = d.createElement('span')
+      pgEl.className = 'v5-p-ctx'
+      pgEl.textContent = `P.${row.page}`
+      lineEl.appendChild(pgEl)
+    }
+  } else {
+    const ctxText = stripLeadingVerbFromContext(row.verb, row.summary || row.target)
+    if (ctxText) {
+      const formattedCtx = /^\(.*\)$/.test(ctxText) ? ctxText : `(${ctxText})`
+      if (row.status === 'running') {
+        const shimmerBox = d.createElement('span')
+        shimmerBox.className = 'v5-shimmer-box'
+        const txtSpan = d.createElement('span')
+        txtSpan.className = 'v5-shimmer-txt'
+        txtSpan.textContent = formattedCtx
+        const sheen = d.createElement('span')
+        sheen.className = 'v5-shimmer-sheen'
+        sheen.setAttribute('aria-hidden', 'true')
+        shimmerBox.append(txtSpan, sheen)
+        lineEl.appendChild(shimmerBox)
+      } else {
+        const ctxEl = d.createElement('span')
+        ctxEl.className = 'v5-p-ctx'
+        ctxEl.textContent = formattedCtx
+        lineEl.appendChild(ctxEl)
+      }
+    }
+  }
+
+  rowEl.replaceChildren(glyphEl, lineEl)
+  return rowEl
+}
+
+/**
+ * Create a new S2-D non-expandable process row (`<div class="v5-p-row">`).
+ */
+export function createS2dProcessRow(rawRow, opts = {}) {
+  const d = opts.doc || (typeof document !== 'undefined' ? document : null)
+  if (!d) return null
+  const rowEl = d.createElement('div')
+  return patchS2dProcessRow(rowEl, rawRow, { ...opts, doc: d })
 }

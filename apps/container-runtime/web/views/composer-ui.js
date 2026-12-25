@@ -14,6 +14,7 @@ import {
   isZeroCostContainer,
   state,
 } from '../modules/state.js'
+import { mountV5StreamDock } from '../features/v5-stream/index.js'
 import { el } from './shell-ui.js'
 
 export function buildQuotedMessageBody(userText, quote, { isVoice = false } = {}) {
@@ -130,6 +131,7 @@ export function createComposerUi(ctx) {
     if (el('btn-hold-talk')) el('btn-hold-talk').disabled = composerDisabled || ctx.sendingMessage
     if (el('composer-file-input')) el('composer-file-input').disabled = composerDisabled
     ctx.syncTeamBoardKit?.({ disableModePill: composerDisabled })
+    ctx.v5Stream?.syncFromState?.()
   }
 
   function renderComposerStagedBarContent({ createClearButton }) {
@@ -405,6 +407,7 @@ export function createComposerUi(ctx) {
       chip.appendChild(rm)
       strip.appendChild(chip)
     })
+    ctx.v5Stream?.syncFromState?.()
   }
 
   function getFailedMessagesForCurrentView() {
@@ -486,6 +489,7 @@ export function createComposerUi(ctx) {
     for (const entry of items) {
       bar.appendChild(buildFailedMessageCard(entry, { compact: true }))
     }
+    ctx.v5Stream?.syncFromState?.()
   }
 
   function recordFailedMessage(entry) {
@@ -570,6 +574,9 @@ export function createComposerUi(ctx) {
       e.preventDefault()
       void ctx.handleSendTextMessage(el('chat-input')?.value || '')
     })
+
+    // Mount FE-4 V5 Right-40% Stream & Bottom Dock hooks when present in DOM
+    mountV5StreamDock(ctx)
   }
 
   return {
