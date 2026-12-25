@@ -1,4 +1,4 @@
-// The 23 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
+// The 25 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
 // (Antigravity, Claude Code, Codex, Cursor, OpenClaw).
 // Strictly generic Product 1 primitives — Cloud-First direct space access + works with ANY Business Container consumer app.
 import { randomUUID } from 'node:crypto'
@@ -54,6 +54,25 @@ import {
   syncProjectSandbox,
   writeProjectCursor,
 } from './sandbox.ts'
+import { createCanvasFeedbackTools } from './tools-canvas-feedback.ts'
+
+export {
+  BridgeCanvasFocusResponseSchema,
+  BridgeReportFeedbackResponseSchema,
+  CanvasFocusPayloadSchema,
+  CanvasFocusViewSchema,
+  ContainerCanvasFocusInputSchema,
+  ContainerReportFeedbackInputSchema,
+  FeedbackRecordSchema,
+  createCanvasFeedbackTools,
+  type BridgeCanvasFocusResponse,
+  type BridgeReportFeedbackResponse,
+  type CanvasFocusPayload,
+  type CanvasFocusView,
+  type ContainerCanvasFocusInput,
+  type ContainerReportFeedbackInput,
+  type FeedbackRecord,
+} from './tools-canvas-feedback.ts'
 
 export interface BridgeToolContext {
   client: AgentBridgeClient
@@ -301,7 +320,7 @@ async function resolveCustomerDownloadLinks(
   return { links, attachments }
 }
 
-export const BRIDGE_MCP_TOOL_COUNT = 23
+export const BRIDGE_MCP_TOOL_COUNT = 25
 
 export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[] {
   const rawStrict = process.env.AR_WATCH_STRICT_ISOLATION?.trim().toLowerCase()
@@ -1705,5 +1724,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         return ctx.client.postEvent(args.projectId, filtered)
       },
     ),
+
+    ...createCanvasFeedbackTools(ctx),
   ]
 }

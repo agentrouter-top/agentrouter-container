@@ -12,6 +12,7 @@ import { HttpError } from './errors.ts'
 import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
 import { routeBridge } from './routes/bridge.ts'
+import { tryRouteFeedback } from './routes/feedback.ts'
 import {
   computeIsGuest,
   sendJson,
@@ -92,6 +93,10 @@ export function createContainerRuntimeServer(options: {
 
       if (method === 'POST' && pathname === '/api/auth/redeem-invite') {
         await handleRedeemInvite(ctx, req, res)
+        return
+      }
+
+      if (await tryRouteFeedback(ctx, method, pathname, url, req, res)) {
         return
       }
 
