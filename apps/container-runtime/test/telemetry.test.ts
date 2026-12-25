@@ -964,4 +964,193 @@ describe('Container Runtime Telemetry Outbox, Summary & Push Reporting', () => {
       ).toBe(true)
     },
   )
+
+  it(
+    'POST /projects/:id/intake-notify enforces project auth, emits idempotent fire-and-forget intake_submitted telemetry, and rate-limits spam',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-intake-notify-storage-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const mockStore = await startMockStoreServer()
+      cleanups.push(() => mockStore.close())
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_intake_secret',
+        ADMIN_TOKEN: 'adm_intake_secret',
+        AUTH_MODE: 'local_account',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        DELIVERY_RELEASE_MODE: 'manual_release',
+        STORE_TELEMETRY_URL: mockStore.baseUrl,
+        STORE_TELEMETRY_TOKEN: 'art_intake_token_1234',
+        STORE_PROJECT_ID: 'pj-intake-live',
+        TELEMETRY_FLUSH_INTERVAL_MS: '0',
+      })
+      cleanups.push(() => runtime.close())
+
+      // Create two distinct customer sessions via local_account registration
+      const sessionA = await fetch(`${runtime.baseUrl}/api/container/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'intake_alice', password: 'password123', name: 'Alice' }),
+      })
+      expect(sessionA.status).toBe(201)
+      const cookieA = sessionA.headers.get('set-cookie')?.split(';')[0] ?? ''
+
+      const sessionB = await fetch(`${runtime.baseUrl}/api/container/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'intake_bob', password: 'password123', name: 'Bob' }),
+      })
+      expect(sessionB.status).toBe(201)
+      const cookieB = sessionB.headers.get('set-cookie')?.split(';')[0] ?? ''
+
+      // Create a manual_release project owned by customer A
+      const createProjRes = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+        body: JSON.stringify({ title: 'Tender Drop Alpha' }),
+      })
+      expect(createProjRes.status).toBe(201)
+      const { project } = (await createProjRes.json()) as { project: { id: string; subject: string } }
+
+      // 1. Unauthenticated caller -> 401
+      const unauthRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${encodeURIComponent(project.id)}/intake-notify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ batchId: 'batch-unauth', fileCount: 2, totalBytes: 100 }),
+        },
+      )
+      expect(unauthRes.status).toBe(401)
+
+      // 2. Cross-tenant caller (customer B) -> 403/404
+      const crossTenantRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${encodeURIComponent(project.id)}/intake-notify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookieB },
+          body: JSON.stringify({ batchId: 'batch-cross', fileCount: 2, totalBytes: 100 }),
+        },
+      )
+      expect([403, 404]).toContain(crossTenantRes.status)
+
+      // 3. Valid intake-notify emits intake_submitted and fires background flush to Mock Store
+      mockStore.requests.length = 0
+      const okRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${encodeURIComponent(project.id)}/intake-notify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+          body: JSON.stringify({
+            batchId: 'batch-drop-001',
+            fileCount: 7,
+            totalBytes: 12_345_678,
+            entry: 'concierge_drop',
+          }),
+        },
+      )
+      expect(okRes.status).toBe(202)
+      expect(await okRes.json()).toEqual({
+        accepted: true,
+        deduplicated: false,
+        batchId: 'batch-drop-001',
+      })
+
+      // Wait briefly for fire-and-forget flush to hit Mock Store
+      for (let i = 0; i < 40; i += 1) {
+        if (mockStore.requests.some((r) => r.body.events.some((e) => e.eventType === 'intake_submitted'))) {
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      const intakeEvents = mockStore.requests
+        .flatMap((r) => r.body.events)
+        .filter((e) => e.eventType === 'intake_submitted')
+      expect(intakeEvents).toHaveLength(1)
+      expect(intakeEvents[0]!.externalOrderId).toBe(project.id)
+      expect(intakeEvents[0]!.customerRef).toBe(project.subject)
+      expect(intakeEvents[0]!.dimensions).toMatchObject({
+        batchId: 'batch-drop-001',
+        externalProjectId: project.id,
+        title: 'Tender Drop Alpha',
+        fileCount: 7,
+        totalBytes: 12_345_678,
+        releaseMode: 'manual_release',
+        entry: 'concierge_drop',
+      })
+
+      // 4. Retry with same batchId -> 202 deduplicated: true, zero extra telemetry_outbox rows
+      const dupRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${encodeURIComponent(project.id)}/intake-notify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+          body: JSON.stringify({
+            batchId: 'batch-drop-001',
+            fileCount: 7,
+            totalBytes: 12_345_678,
+          }),
+        },
+      )
+      expect(dupRes.status).toBe(202)
+      expect(await dupRes.json()).toEqual({
+        accepted: true,
+        deduplicated: true,
+        batchId: 'batch-drop-001',
+      })
+
+      const outboxCnt = await runtime.store.pool.query(
+        `SELECT COUNT(*)::int AS cnt FROM telemetry_outbox WHERE event_type = 'intake_submitted'`,
+      )
+      expect(Number(outboxCnt.rows[0]?.cnt ?? 0)).toBe(1)
+
+      // 5. Store outage does NOT block POST /intake-notify (still returns 202 immediately)
+      mockStore.setMode('fail503')
+      const outageRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${encodeURIComponent(project.id)}/intake-notify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+          body: JSON.stringify({
+            batchId: 'batch-drop-002',
+            fileCount: 1,
+            totalBytes: 512,
+          }),
+        },
+      )
+      expect(outageRes.status).toBe(202)
+
+      // 6. Rate limiting: exceed 5 requests/minute for same (projectId, subject) -> 429
+      // Already sent 3 requests for this project; send 2 more (4, 5) then 6th must return 429
+      for (const id of ['batch-drop-003', 'batch-drop-004']) {
+        const r = await fetch(
+          `${runtime.baseUrl}/api/container/v1/projects/${encodeURIComponent(project.id)}/intake-notify`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+            body: JSON.stringify({ batchId: id, fileCount: 1, totalBytes: 64 }),
+          },
+        )
+        const rBody = await r.text()
+        expect(r.status, rBody).toBe(202)
+      }
+      const limitedRes = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${encodeURIComponent(project.id)}/intake-notify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+          body: JSON.stringify({ batchId: 'batch-drop-005', fileCount: 1, totalBytes: 64 }),
+        },
+      )
+      expect(limitedRes.status).toBe(429)
+    },
+  )
 })

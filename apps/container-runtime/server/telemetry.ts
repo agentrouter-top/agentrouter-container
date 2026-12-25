@@ -12,6 +12,7 @@ export type TelemetryEventType =
   | 'outcome.settled'
   | 'usage.reported'
   | 'topup.paid'
+  | 'intake_submitted'
   | 'custom'
 
 export interface TelemetryEventInput {
@@ -765,6 +766,83 @@ export async function flushTelemetryOutbox(
     deduplicated: totalDeduplicated,
     remaining: Number(remRes.rows[0]?.cnt ?? 0),
   }
+}
+
+export interface IntakeSubmittedTelemetryInput {
+  projectId: string
+  title: string
+  customerSubject: string
+  batchId: string
+  fileCount: number
+  totalBytes: number
+  releaseMode: string
+  entry: string
+  submittedAt?: Date | string
+}
+
+const intakeFlushPending = new WeakSet<Pool>()
+
+export async function emitIntakeSubmittedTelemetry(
+  pool: Pool,
+  config: Pick<
+    RuntimeConfig,
+    | 'storeTelemetryUrl'
+    | 'storeTelemetryToken'
+    | 'storeProjectId'
+    | 'containerAppId'
+    | 'container'
+    | 'executionMode'
+  >,
+  input: IntakeSubmittedTelemetryInput,
+  options?: { fetchImpl?: typeof fetch },
+): Promise<{ inserted: boolean }> {
+  const occurredAtIso = toIsoString(input.submittedAt ?? new Date())
+  const idempotencyKey = `intake_submitted:${input.projectId}:${input.batchId}`
+  const result = await enqueueTelemetryEvent(pool, {
+    idempotencyKey,
+    occurredAt: occurredAtIso,
+    eventType: 'intake_submitted',
+    externalOrderId: input.projectId,
+    customerRef: input.customerSubject,
+    status: 'submitted',
+    dimensions: {
+      batchId: input.batchId,
+      externalProjectId: input.projectId,
+      title: input.title,
+      fileCount: toNonNegInt(input.fileCount, 0),
+      totalBytes: toNonNegInt(input.totalBytes, 0),
+      releaseMode: input.releaseMode,
+      entry: input.entry,
+      submittedAt: occurredAtIso,
+      recipe: config.container.id,
+      executionMode: config.executionMode,
+    },
+  })
+
+  if (result.inserted && isTelemetryConfigured(config) && !intakeFlushPending.has(pool)) {
+    intakeFlushPending.add(pool)
+    const timer = setTimeout(() => {
+      const poolState = pool as Pool & { ending?: boolean; ended?: boolean }
+      if (poolState.ending || poolState.ended) {
+        intakeFlushPending.delete(pool)
+        return
+      }
+      void flushTelemetryOutbox(pool, config, {
+        batchSize: 10,
+        timeoutMs: 5_000,
+        ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      })
+        .catch(() => {
+          // Fire-and-forget: row stays in telemetry_outbox for background retry
+        })
+        .finally(() => {
+          intakeFlushPending.delete(pool)
+        })
+    }, 50)
+    timer.unref?.()
+  }
+
+  return result
 }
 
 export function startTelemetryWorker(
