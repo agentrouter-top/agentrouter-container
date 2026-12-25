@@ -1,0 +1,535 @@
+// Personal Material Space Memo, Global Solid #F5F3FA Drag-and-Drop Veil,
+// Partial-Batch Failure Retry Strip (`edge-02a-upload-retry-popover.png`),
+// Anchored 246px Porcelain Delete Confirmation Popover & Calm Zero-Match Search Canvas (`edge-02b-empty-search.png`).
+// Pure solid porcelain surfaces, anchored micro-popovers, safe DOM builders only, zero hardcoded demo strings.
+
+import * as api from '../../modules/api.js'
+import { extractFilesFromDataTransfer } from '../../modules/folder-drop.js'
+import { formatBytes, state } from '../../modules/state.js'
+import {
+  clearEl,
+  createFolderDropGlyphSvg,
+  createSearchSvg,
+  createTrashMiniSvg,
+  formatRelativeTimeZh,
+  h,
+  resolveDoc,
+  resolveWin,
+} from './dom-utils.js'
+import { renderEmptyWorkspaceSheet } from './empty-workspace-view.js'
+import { filterPersonalSpaceData } from './space-filter.js'
+
+export function createPersonalSpaceViewController({
+  viewportMountEl = null,
+  doc = null,
+  win = null,
+  personalApi = api,
+  onStartZeroFile = null,
+  onSelectFile = null,
+  onSwitchSpace = null,
+  onSearchChange = null,
+  onOpenConfirmPopover = null,
+  onDataChanged = null,
+  onShowToast = null,
+  getMaxFileBytes = null,
+} = {}) {
+  let dragVeilActive = false
+  let dragDepth = 0
+  let draggedHintCount = 0
+  let uploadingInProgress = false
+  let lastBatchTotal = 0
+  let lastBatchSucceeded = 0
+  let resolvedBannerVisible = false
+  let resolvedTimer = null
+  let activeFolderFilter = null
+
+  const getDoc = () => resolveDoc(doc)
+  const getWin = () => resolveWin(win)
+
+  function setC3DragHint(active) {
+    const d = getDoc()
+    const dock = d?.getElementById?.('v5-c3-composer-mount') || d?.getElementById?.('composer-dock')
+    dock?.classList?.toggle?.('is-drag-target', Boolean(active))
+  }
+
+  async function refreshPersonalSpaceFromApi() {
+    try {
+      const res = await personalApi.listPersonalSpaceFiles()
+      state.personalSpaceFiles = Array.isArray(res?.files) ? res.files : []
+      state.personalSpaceGroups = Array.isArray(res?.groups) ? res.groups : []
+      state.personalSpaceLooseFiles = Array.isArray(res?.looseFiles) ? res.looseFiles : []
+      state.personalSpaceTotalBytes = Math.max(0, Number(res?.totalBytes || 0) || 0)
+      return res
+    } catch {
+      return null
+    }
+  }
+
+  function showResolvedBanner() {
+    resolvedBannerVisible = true
+    if (resolvedTimer) clearTimeout(resolvedTimer)
+    resolvedTimer = setTimeout(() => {
+      resolvedBannerVisible = false
+      onDataChanged?.()
+    }, 3200)
+  }
+
+  async function uploadFiles(rawFiles, { isRetry = false, preserveErrors = null } = {}) {
+    const list = Array.from(rawFiles || []).filter(Boolean)
+    if (list.length === 0) return { uploaded: [], errors: [] }
+
+    uploadingInProgress = true
+    resolvedBannerVisible = false
+    if (!isRetry) {
+      lastBatchTotal = list.length
+      lastBatchSucceeded = 0
+    }
+    onDataChanged?.()
+
+    try {
+      const maxFileBytes = typeof getMaxFileBytes === 'function' ? getMaxFileBytes() : undefined
+      const result = await personalApi.uploadPersonalSpaceFiles(list, {
+        ...(maxFileBytes ? { maxFileBytes } : {}),
+        maxRetries: 1,
+      })
+
+      const uploadedCount = Array.isArray(result?.uploaded) ? result.uploaded.length : 0
+      const newErrors = Array.isArray(result?.errors) ? result.errors : []
+
+      if (isRetry) {
+        lastBatchSucceeded += uploadedCount
+        const preserved = Array.isArray(preserveErrors) ? preserveErrors : []
+        state.personalSpaceUploadErrors = [...newErrors, ...preserved]
+      } else {
+        lastBatchTotal = list.length
+        lastBatchSucceeded = uploadedCount
+        const existing = Array.isArray(state.personalSpaceUploadErrors) ? state.personalSpaceUploadErrors : []
+        state.personalSpaceUploadErrors = [...newErrors, ...existing].slice(0, 50)
+      }
+
+      if (state.personalSpaceUploadErrors.length === 0 && uploadedCount > 0 && isRetry) showResolvedBanner()
+      await refreshPersonalSpaceFromApi()
+
+      if (newErrors.length > 0) {
+        onShowToast?.(
+          uploadedCount > 0
+            ? `${list.length} 份中 ${uploadedCount} 份已入库，${newErrors.length} 份上传失败`
+            : `${newErrors.length} 份文件上传失败，可点击重试`,
+          'warn',
+          4200,
+        )
+      } else if (uploadedCount > 0) {
+        onShowToast?.(`已将 ${uploadedCount} 份原件放入个人资料空间`, 'ok', 3200)
+      }
+      return result
+    } catch (err) {
+      onShowToast?.(err?.message || '上传至个人资料空间失败，请重试', 'warn', 4200)
+      return { uploaded: [], errors: [] }
+    } finally {
+      uploadingInProgress = false
+      onDataChanged?.()
+    }
+  }
+
+  async function retryUploadError(errorId = null) {
+    const errors = Array.isArray(state.personalSpaceUploadErrors) ? state.personalSpaceUploadErrors : []
+    const targets = errorId
+      ? errors.filter((e) => e && e.id === errorId && e.retryable !== false && e.file)
+      : errors.filter((e) => e && e.retryable !== false && e.file)
+
+    if (targets.length === 0) {
+      onShowToast?.('没有可自动重试的文件，请移除超限项后重新选取', 'info', 2800)
+      return { uploaded: [], errors }
+    }
+
+    const targetIds = new Set(targets.map((t) => t.id))
+    const untouched = errors.filter((e) => e && !targetIds.has(e.id))
+    const res = await uploadFiles(targets.map((t) => t.file), {
+      isRetry: true,
+      preserveErrors: untouched,
+    })
+    return res
+  }
+
+  function removeUploadError(errorId = null) {
+    if (!errorId) {
+      state.personalSpaceUploadErrors = []
+      resolvedBannerVisible = false
+    } else {
+      state.personalSpaceUploadErrors = (state.personalSpaceUploadErrors || []).filter((e) => e && e.id !== errorId)
+      if (state.personalSpaceUploadErrors.length === 0) showResolvedBanner()
+    }
+    onDataChanged?.()
+  }
+
+  async function handleDeletePersonalFile(file) {
+    if (!file?.id) return
+    await personalApi.deletePersonalSpaceFile(file.id)
+    state.personalSpaceFiles = (state.personalSpaceFiles || []).filter((f) => f && f.id !== file.id)
+    await refreshPersonalSpaceFromApi()
+    onShowToast?.(`已将「${file.filename || '文件'}」移出个人资料空间`, 'ok', 2800)
+    onDataChanged?.()
+  }
+
+  function triggerFilePicker({ directory = false } = {}) {
+    const d = getDoc()
+    if (!d) return
+    const input = h('input', {
+      type: 'file',
+      multiple: true,
+      class: 'v5-sr-only',
+      ...(directory ? { webkitdirectory: '', directory: '' } : {}),
+      on: {
+        change: (e) => {
+          const picked = Array.from(e.target?.files || [])
+          input.remove?.()
+          if (picked.length > 0) void uploadFiles(picked)
+        },
+      },
+    }, [], d)
+    d.body?.appendChild?.(input)
+    input.click?.()
+  }
+
+  function renderDropVeil(targetEl = viewportMountEl) {
+    const d = getDoc()
+    if (!d || !targetEl) return
+    clearEl(targetEl)
+    const countSuffix = draggedHintCount > 0 ? `（${draggedHintCount} 份）` : ''
+    targetEl.appendChild(
+      h('div', { id: 'v5-personal-drop-veil', class: 'v5-drop-veil', role: 'region', 'aria-label': '拖拽导入至个人资料空间' }, [
+        h('div', { class: 'v5-drop-frame' }, [
+          createFolderDropGlyphSvg('v5-drop-veil-glyph', d),
+          h('h1', { class: 'v5-drop-title', text: `松手导入至个人资料空间${countSuffix}` }, [], d),
+          h('p', {
+            class: 'v5-drop-sub',
+            text: '跨项目永久保存 · 无需先建项目；如需作为当前轮附件，可直接拖放至右侧主对话输入框',
+          }, [], d),
+        ], d),
+      ], d),
+    )
+  }
+
+  function renderEmptyWorkspace(targetEl = viewportMountEl) {
+    if (dragVeilActive) {
+      renderDropVeil(targetEl)
+      return
+    }
+    renderEmptyWorkspaceSheet(targetEl, {
+      doc,
+      uploading: uploadingInProgress,
+      onPickFiles: () => triggerFilePicker({ directory: false }),
+      onPickFolder: () => triggerFilePicker({ directory: true }),
+      onStartZeroFile,
+    })
+  }
+
+  function renderUploadFaultStrip(d) {
+    const errors = Array.isArray(state.personalSpaceUploadErrors) ? state.personalSpaceUploadErrors : []
+    if (errors.length === 0 && !resolvedBannerVisible) return null
+
+    if (errors.length === 0 && resolvedBannerVisible) {
+      return h('div', { id: 'v5-upload-fault-strip', class: 'v5-upload-fault-strip is-resolved', role: 'status' }, [
+        h('div', { class: 'v5-uf-head' }, [
+          h('span', { class: 'v5-uf-summary', text: '✓ 上传异常项已全部处理完成' }, [], d),
+          h('button', { type: 'button', class: 'v5-uf-dismiss', text: '收起', on: { click: () => removeUploadError(null) } }, [], d),
+        ], d),
+      ], d)
+    }
+
+    const totalForBanner = Math.max(lastBatchTotal, lastBatchSucceeded + errors.length)
+    const retryableCount = errors.filter((e) => e && e.retryable !== false && e.file).length
+    const headActs = []
+    if (retryableCount > 0) {
+      headActs.push(h('button', {
+        id: 'v5-btn-upload-retry-all',
+        type: 'button',
+        class: 'v5-uf-retry-all',
+        disabled: uploadingInProgress,
+        text: uploadingInProgress ? '正在重试…' : '全部重试',
+        on: { click: () => void retryUploadError(null) },
+      }, [], d))
+    }
+    headActs.push(h('button', {
+      id: 'v5-btn-upload-dismiss-all',
+      type: 'button',
+      class: 'v5-uf-dismiss',
+      text: '忽略',
+      on: { click: () => removeUploadError(null) },
+    }, [], d))
+
+    const rows = errors.map((errItem) => {
+      const canRetry = errItem.retryable !== false && Boolean(errItem.file)
+      const reasonText = errItem.code === 'file_too_large'
+        ? '超过单文件上限 (50 MB)'
+        : errItem.message || errItem.error?.message || '网络中断'
+      const actionBtn = canRetry
+        ? h('button', { type: 'button', class: 'v5-uf-link', disabled: uploadingInProgress, text: '重试', on: { click: () => void retryUploadError(errItem.id) } }, [], d)
+        : h('button', { type: 'button', class: 'v5-uf-link is-muted', text: '移除', on: { click: () => removeUploadError(errItem.id) } }, [], d)
+
+      return h('div', { class: 'v5-uf-row', dataset: { errorId: errItem.id } }, [
+        h('div', { class: 'v5-uf-file-l' }, [
+          h('span', { class: 'v5-uf-fname', text: errItem.filename || errItem.path || '未命名文件' }, [], d),
+          errItem.bytes > 0 ? h('span', { class: 'v5-uf-size', text: formatBytes(errItem.bytes) }, [], d) : null,
+        ], d),
+        h('div', { class: 'v5-uf-file-r' }, [
+          h('span', { class: 'v5-uf-reason', text: reasonText }, [], d),
+          actionBtn,
+        ], d),
+      ], d)
+    })
+
+    return h('div', { id: 'v5-upload-fault-strip', class: 'v5-upload-fault-strip', role: 'alert' }, [
+      h('div', { class: 'v5-uf-head' }, [
+        h('span', { class: 'v5-uf-summary' }, [
+          h('span', { class: 'v5-uf-cross', 'aria-hidden': 'true', text: '✕' }, [], d),
+          h('span', { text: `${totalForBanner} 份中 ${lastBatchSucceeded} 份已入库 · ${errors.length} 份失败` }, [], d),
+        ], d),
+        h('div', { class: 'v5-uf-head-acts' }, headActs, d),
+      ], d),
+      h('div', { class: 'v5-uf-list' }, rows, d),
+    ], d)
+  }
+
+  function makeDeleteButton(d, file) {
+    const btn = h('button', {
+      type: 'button',
+      class: 'v5-dg-del-btn',
+      dataset: { deletePersonalFileId: file.id },
+      'aria-label': `删除 ${file.filename || '文件'}`,
+      on: {
+        click: (e) => {
+          e.stopPropagation?.()
+          onOpenConfirmPopover?.({
+            anchorEl: btn,
+            title: '移出个人资料空间？',
+            description: `仅删除「${file.filename || '该文件'}」原件副本；已引用到工程仓库的快照与溯源记录不受影响。`,
+            confirmLabel: '确认删除',
+            cancelLabel: '取消',
+            tone: 'danger',
+            align: 'right',
+            onConfirm: () => handleDeletePersonalFile(file),
+          })
+        },
+      },
+    }, [createTrashMiniSvg(d), h('span', { text: '删除' }, [], d)], d)
+    return btn
+  }
+
+  function renderPersonalSpace(targetEl = viewportMountEl) {
+    const d = getDoc()
+    if (!d || !targetEl) return
+    clearEl(targetEl)
+    if (dragVeilActive) {
+      renderDropVeil(targetEl)
+      return
+    }
+
+    const rawQuery = String(state.railSearchQuery || '').trim()
+    const filtered = filterPersonalSpaceData(rawQuery)
+    const uploadErrors = Array.isArray(state.personalSpaceUploadErrors) ? state.personalSpaceUploadErrors : []
+
+    if (filtered.totalCount === 0 && uploadErrors.length === 0 && !rawQuery) {
+      renderEmptyWorkspace(targetEl)
+      return
+    }
+
+    const metaParts = [`${filtered.totalCount} 份原始资料`]
+    if (state.personalSpaceTotalBytes > 0) metaParts.push(formatBytes(state.personalSpaceTotalBytes))
+    if (uploadErrors.length > 0) metaParts.push(`${uploadErrors.length} 份待处理`)
+    metaParts.push(rawQuery ? `当前命中 ${filtered.matchedCount} 项` : '跨项目通用')
+
+    const memoChildren = [
+      h('div', { class: 'v5-pool-head-row' }, [
+        h('h1', { class: 'v5-memo-h1', text: '个人资料空间' }, [], d),
+        h('button', {
+          id: 'v5-btn-personal-add-more',
+          type: 'button',
+          class: 'v5-whisper-act',
+          text: uploadingInProgress ? '正在导入…' : '+ 拖入更多原件',
+          on: { click: () => triggerFilePicker({ directory: false }) },
+        }, [], d),
+      ], d),
+      h('p', { class: 'v5-memo-meta', text: metaParts.join(' · ') }, [], d),
+    ]
+
+    if (rawQuery) {
+      memoChildren.push(h('div', { class: 'v5-search-chip-row' }, [
+        h('span', { class: 'v5-search-filter-pill' }, [
+          h('span', { text: `检索：${rawQuery}` }, [], d),
+          h('button', { type: 'button', class: 'v5-search-filter-x', 'aria-label': '清空关键词', text: '×', on: { click: () => onSearchChange?.('') } }, [], d),
+        ], d),
+      ], d))
+    }
+
+    const faultStrip = renderUploadFaultStrip(d)
+    if (faultStrip) memoChildren.push(faultStrip)
+
+    if (rawQuery && filtered.matchedCount === 0) {
+      memoChildren.push(h('div', { id: 'v5-empty-search-canvas', class: 'v5-empty-search-canvas' }, [
+        createSearchSvg('v5-es-glyph', d),
+        h('h2', { class: 'v5-es-title', text: `没有匹配「${rawQuery}」的原件` }, [], d),
+        h('p', {
+          class: 'v5-es-sub',
+          text: `个人空间当前收录 ${filtered.totalCount} 份原件，均未包含该关键词。可以尝试更简短的词根、切换到工程仓库检索，或直接拖入新文件。`,
+        }, [], d),
+        h('div', { class: 'v5-es-actions' }, [
+          h('button', { type: 'button', class: 'v5-es-link', text: '清空关键词', on: { click: () => onSearchChange?.('') } }, [], d),
+          h('span', { class: 'v5-es-dot', 'aria-hidden': 'true', text: '·' }, [], d),
+          h('button', { type: 'button', class: 'v5-es-link', text: '在工程仓库中检索 →', on: { click: () => onSwitchSpace?.('repo') } }, [], d),
+          h('span', { class: 'v5-es-dot', 'aria-hidden': 'true', text: '·' }, [], d),
+          h('button', { type: 'button', class: 'v5-es-link is-muted', text: '拖入相关原件', on: { click: () => triggerFilePicker({ directory: false }) } }, [], d),
+        ], d),
+      ], d))
+    } else {
+      const visibleGroups = activeFolderFilter
+        ? filtered.groups.filter((g) => g.folder === activeFolderFilter)
+        : filtered.groups
+      const visibleLoose = activeFolderFilter ? [] : filtered.looseFiles
+      const rowEls = []
+
+      for (const grp of visibleGroups) {
+        const files = Array.isArray(grp.files) ? grp.files : []
+        rowEls.push(h('div', { class: 'v5-drop-group-row', dataset: { folderGroup: grp.folder } }, [
+          h('div', { class: 'v5-dg-top' }, [
+            h('span', { class: 'v5-dg-name', text: `${grp.folder}/` }, [], d),
+            h('div', { class: 'v5-dg-right' }, [
+              h('span', {
+                class: 'v5-dg-meta',
+                text: [`${grp.fileCount || files.length} 份`, grp.totalBytes ? formatBytes(grp.totalBytes) : '', formatRelativeTimeZh(grp.latestAt)].filter(Boolean).join(' · '),
+              }, [], d),
+            ], d),
+          ], d),
+          h('div', { class: 'v5-dg-files' }, files.map((file) => h('div', { class: 'v5-dg-file-item', dataset: { fileId: file.id } }, [
+            h('button', { type: 'button', class: 'v5-dg-file-link', text: file.filename || file.path || file.id, on: { click: () => onSelectFile?.(file, 'personal') } }, [], d),
+            h('div', { class: 'v5-dg-right' }, [
+              file.bytes ? h('span', { class: 'v5-dg-meta', text: formatBytes(file.bytes) }, [], d) : null,
+              makeDeleteButton(d, file),
+            ], d),
+          ], d)), d),
+        ], d))
+      }
+
+      for (const file of visibleLoose) {
+        rowEls.push(h('div', { class: 'v5-drop-group-row', dataset: { fileId: file.id } }, [
+          h('div', { class: 'v5-dg-top' }, [
+            h('button', { type: 'button', class: 'v5-dg-name-btn', text: file.filename || file.path || file.id, on: { click: () => onSelectFile?.(file, 'personal') } }, [], d),
+            h('div', { class: 'v5-dg-right' }, [
+              h('span', { class: 'v5-dg-meta', text: [file.bytes ? formatBytes(file.bytes) : '', formatRelativeTimeZh(file.createdAt)].filter(Boolean).join(' · ') }, [], d),
+              makeDeleteButton(d, file),
+            ], d),
+          ], d),
+          file.description ? h('p', { class: 'v5-dg-desc', text: file.description }, [], d) : null,
+        ], d))
+      }
+
+      if (rowEls.length > 0) memoChildren.push(h('div', { class: 'v5-drop-groups' }, rowEls, d))
+      memoChildren.push(h('p', { class: 'v5-pool-footnote', text: '原始资料长驻个人空间；向右侧交代项目目标时，Agent 会自动按需引用并建立独立工程仓库。' }, [], d))
+    }
+
+    targetEl.appendChild(h('div', { class: 'v5-editorial-desk' }, [
+      h('article', { id: 'v5-personal-space-memo', class: 'v5-porcelain-memo' }, memoChildren, d),
+    ], d))
+  }
+
+  // ---- Global Solid #F5F3FA Drag-and-Drop Veil ----
+  const hasFileTransfer = (e) => Boolean(e?.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files'))
+  const isDropTargetingRightComposer = (target) =>
+    Boolean(target?.closest?.('#composer-dock') || target?.closest?.('#v5-c3-composer-mount') || target?.closest?.('.v5-c3-pill'))
+
+  function handleDragEnter(e) {
+    if (state.layer !== 'workroom' || !hasFileTransfer(e) || isDropTargetingRightComposer(e.target)) return
+    e.preventDefault?.()
+    dragDepth += 1
+    draggedHintCount = Number(e.dataTransfer?.items?.length || e.dataTransfer?.files?.length || 0)
+    if (!dragVeilActive) {
+      dragVeilActive = true
+      setC3DragHint(true)
+      onDataChanged?.()
+    }
+  }
+
+  function handleDragOver(e) {
+    if (!dragVeilActive || isDropTargetingRightComposer(e.target)) return
+    e.preventDefault?.()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  }
+
+  function handleDragLeave(e) {
+    if (!dragVeilActive) return
+    dragDepth = Math.max(0, dragDepth - 1)
+    if (dragDepth === 0 || e.relatedTarget === null) {
+      dragDepth = 0
+      dragVeilActive = false
+      draggedHintCount = 0
+      setC3DragHint(false)
+      onDataChanged?.()
+    }
+  }
+
+  async function handleDrop(e) {
+    if (!dragVeilActive) return
+    dragDepth = 0
+    dragVeilActive = false
+    draggedHintCount = 0
+    setC3DragHint(false)
+    if (isDropTargetingRightComposer(e.target)) {
+      onDataChanged?.()
+      return
+    }
+    e.preventDefault?.()
+    e.stopPropagation?.()
+    try {
+      const extracted = await extractFilesFromDataTransfer(e.dataTransfer)
+      const files = Array.isArray(extracted?.files) ? extracted.files : Array.from(e.dataTransfer?.files || [])
+      if (files.length > 0) {
+        onSwitchSpace?.('personal', { skipFetch: true })
+        await uploadFiles(files)
+      } else {
+        onDataChanged?.()
+      }
+    } catch {
+      onDataChanged?.()
+    }
+  }
+
+  function bindDropVeil() {
+    const w = getWin()
+    w?.addEventListener?.('dragenter', handleDragEnter)
+    w?.addEventListener?.('dragover', handleDragOver)
+    w?.addEventListener?.('dragleave', handleDragLeave)
+    w?.addEventListener?.('drop', handleDrop)
+  }
+
+  function unbindDropVeil() {
+    const w = getWin()
+    w?.removeEventListener?.('dragenter', handleDragEnter)
+    w?.removeEventListener?.('dragover', handleDragOver)
+    w?.removeEventListener?.('dragleave', handleDragLeave)
+    w?.removeEventListener?.('drop', handleDrop)
+    if (resolvedTimer) clearTimeout(resolvedTimer)
+    setC3DragHint(false)
+  }
+
+  return {
+    bindDropVeil,
+    unbindDropVeil,
+    refreshPersonalSpaceFromApi,
+    uploadFiles,
+    retryUploadError,
+    removeUploadError,
+    triggerFilePicker,
+    renderEmptyWorkspace,
+    renderPersonalSpace,
+    renderDropVeil,
+    setActiveFolderFilter: (folder) => { activeFolderFilter = folder || null },
+    isDragVeilActive: () => dragVeilActive,
+    setDragVeilForTest: (active, count = 0) => {
+      dragVeilActive = Boolean(active)
+      draggedHintCount = count
+      setC3DragHint(dragVeilActive)
+      onDataChanged?.()
+    },
+    destroy: () => unbindDropVeil(),
+  }
+}

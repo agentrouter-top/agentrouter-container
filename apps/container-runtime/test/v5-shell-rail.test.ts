@@ -1,0 +1,1007 @@
+import { readdir, readFile } from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { BID_DELIVERY_RECIPE_V1 } from '@agentrouter-top/container-protocol'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { createV5ShellController } from '../web/features/v5-shell/index.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { createStorefrontController } from '../web/modules/storefront.js'
+import {
+  enqueueQueuedMessage,
+  pushCrossProjectNotification,
+  resetV5TurnTelemetryState,
+  state,
+  syncChatAndPreviewProject,
+// @ts-expect-error Untyped browser ESM module tested in Node
+} from '../web/modules/state.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const WEB_DIR = path.resolve(__dirname, '..', 'web')
+
+// ---- Lightweight Zero-Dependency DOM Harness (supports SVG, events, focus, dataset, selectors) ----
+
+class MiniTextNode {
+  nodeType = 3
+  textContent: string
+  parentNode: MiniElement | null = null
+  constructor(text: string) {
+    this.textContent = String(text)
+  }
+}
+
+class MiniClassList {
+  private set = new Set<string>()
+  syncFromString(str: string) {
+    this.set = new Set(String(str || '').split(/\s+/).filter(Boolean))
+  }
+  add(...tokens: string[]) {
+    for (const t of tokens) if (t) this.set.add(t)
+  }
+  remove(...tokens: string[]) {
+    for (const t of tokens) this.set.delete(t)
+  }
+  toggle(token: string, force?: boolean) {
+    const has = this.set.has(token)
+    const next = force !== undefined ? Boolean(force) : !has
+    if (next) this.set.add(token)
+    else this.set.delete(token)
+    return next
+  }
+  contains(token: string) {
+    return this.set.has(token)
+  }
+  toString() {
+    return Array.from(this.set).join(' ')
+  }
+}
+
+class MiniElement {
+  nodeType = 1
+  tagName: string
+  id = ''
+  type = ''
+  value = ''
+  name = ''
+  placeholder = ''
+  href = ''
+  download = ''
+  title = ''
+  autocomplete = ''
+  disabled = false
+  checked = false
+  hidden = false
+  multiple = false
+  focused = false
+  attributes = new Map<string, string>()
+  dataset: Record<string, string> = {}
+  style: Record<string, string> = {}
+  childNodes: Array<MiniElement | MiniTextNode> = []
+  parentNode: MiniElement | null = null
+  classList = new MiniClassList()
+  private listeners = new Map<string, Array<{ fn: (e: unknown) => void; capture: boolean }>>()
+  private _text = ''
+  private ownerDoc: MiniDocument | null
+
+  constructor(tagName = 'DIV', ownerDoc: MiniDocument | null = null) {
+    this.tagName = tagName.toUpperCase()
+    this.ownerDoc = ownerDoc
+  }
+
+  get className() {
+    return this.classList.toString()
+  }
+  set className(val: string) {
+    this.classList.syncFromString(val)
+  }
+  get textContent(): string {
+    if (this.childNodes.length === 0) return this._text
+    return this.childNodes.map((c) => c.textContent).join('')
+  }
+  set textContent(val: string) {
+    this._text = String(val ?? '')
+    this.childNodes = []
+  }
+  setAttribute(name: string, val: string) {
+    const s = String(val)
+    this.attributes.set(name, s)
+    if (name === 'id') this.id = s
+    if (name === 'class') this.classList.syncFromString(s)
+    if (name === 'type') this.type = s
+    if (name.startsWith('data-')) {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase())
+      this.dataset[camel] = s
+    }
+  }
+  getAttribute(name: string) {
+    if (name === 'id') return this.id || null
+    if (name === 'class') return this.className || null
+    return this.attributes.get(name) ?? null
+  }
+  appendChild<T extends MiniElement | MiniTextNode>(node: T): T {
+    if (node.parentNode) {
+      const idx = node.parentNode.childNodes.indexOf(node)
+      if (idx >= 0) node.parentNode.childNodes.splice(idx, 1)
+    }
+    node.parentNode = this
+    this.childNodes.push(node)
+    return node
+  }
+  insertBefore<T extends MiniElement | MiniTextNode>(node: T, ref: MiniElement | MiniTextNode | null): T {
+    if (!ref) return this.appendChild(node)
+    const idx = this.childNodes.indexOf(ref)
+    if (idx < 0) return this.appendChild(node)
+    node.parentNode = this
+    this.childNodes.splice(idx, 0, node)
+    return node
+  }
+  append(...nodes: Array<MiniElement | MiniTextNode | string>) {
+    for (const n of nodes) {
+      this.appendChild(typeof n === 'string' ? new MiniTextNode(n) : n)
+    }
+  }
+  replaceChildren(...nodes: Array<MiniElement | MiniTextNode | string>) {
+    this.childNodes = []
+    this._text = ''
+    this.append(...nodes)
+  }
+  remove() {
+    if (!this.parentNode) return
+    const idx = this.parentNode.childNodes.indexOf(this)
+    if (idx >= 0) this.parentNode.childNodes.splice(idx, 1)
+    this.parentNode = null
+  }
+  contains(target: unknown): boolean {
+    if (target === this) return true
+    for (const c of this.childNodes) {
+      if (c === target) return true
+      if (c instanceof MiniElement && c.contains(target)) return true
+    }
+    return false
+  }
+  closest(sel: string): MiniElement | null {
+    let cur: MiniElement | null = this
+    while (cur) {
+      if (cur.matchesSimpleSelector(sel)) return cur
+      cur = cur.parentNode
+    }
+    return null
+  }
+  focus() {
+    this.focused = true
+    if (this.ownerDoc) this.ownerDoc.activeElement = this
+  }
+  setSelectionRange() {}
+  scrollIntoView() {}
+  getBoundingClientRect() {
+    return { top: 200, bottom: 224, left: 320, right: 360, width: 40, height: 24 }
+  }
+  addEventListener(type: string, fn: (e: unknown) => void, options?: boolean | { capture?: boolean }) {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture)
+    const arr = this.listeners.get(type) ?? []
+    arr.push({ fn, capture })
+    this.listeners.set(type, arr)
+  }
+  removeEventListener(type: string, fn: (e: unknown) => void, options?: boolean | { capture?: boolean }) {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture)
+    const arr = this.listeners.get(type)
+    if (!arr) return
+    this.listeners.set(type, arr.filter((l) => l.fn !== fn || l.capture !== capture))
+  }
+  dispatchEvent(evtOrType: string | Record<string, unknown>, payload: Record<string, unknown> = {}) {
+    const type = typeof evtOrType === 'string' ? evtOrType : String(evtOrType.type)
+    const evt: Record<string, unknown> =
+      typeof evtOrType === 'string'
+        ? { type, target: this, preventDefault() {}, stopPropagation() {}, ...payload }
+        : { preventDefault() {}, stopPropagation() {}, target: this, ...evtOrType }
+    for (const entry of (this.listeners.get(type) ?? []).slice()) {
+      entry.fn(evt)
+    }
+    return true
+  }
+  click() {
+    if (this.disabled) return
+    this.dispatchEvent('click')
+  }
+  matchesSimpleSelector(simple: string): boolean {
+    const trimmed = simple.trim()
+    if (!trimmed) return false
+    const attrMatch = trimmed.match(/^\[([^=\]]+)="([^"]*)"\]$/)
+    if (attrMatch) {
+      const attrName = attrMatch[1]!
+      const attrVal = attrMatch[2]!
+      if (attrName.startsWith('data-')) {
+        const camel = attrName.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())
+        return this.dataset[camel] === attrVal || this.getAttribute(attrName) === attrVal
+      }
+      return this.getAttribute(attrName) === attrVal
+    }
+    const parts = trimmed.match(/([#.][A-Za-z0-9_-]+|\[[^\]]+\]|[A-Za-z][A-Za-z0-9_-]*)/g) ?? []
+    if (parts.length === 0) return false
+    for (const part of parts) {
+      if (part.startsWith('#')) {
+        if (this.id !== part.slice(1)) return false
+      } else if (part.startsWith('.')) {
+        if (!this.classList.contains(part.slice(1))) return false
+      } else if (part.startsWith('[')) {
+        if (!this.matchesSimpleSelector(part)) return false
+      } else {
+        if (this.tagName.toLowerCase() !== part.toLowerCase()) return false
+      }
+    }
+    return true
+  }
+  querySelectorAll(selector: string): MiniElement[] {
+    const chain = selector.trim().split(/\s+/).filter(Boolean)
+    if (chain.length === 0) return []
+    const findAllMatching = (root: MiniElement, simple: string): MiniElement[] => {
+      const found: MiniElement[] = []
+      const walk = (node: MiniElement) => {
+        for (const child of node.childNodes) {
+          if (child instanceof MiniElement) {
+            if (child.matchesSimpleSelector(simple)) found.push(child)
+            walk(child)
+          }
+        }
+      }
+      walk(root)
+      return found
+    }
+    let currentRoots: MiniElement[] = [this]
+    for (const step of chain) {
+      const next = new Set<MiniElement>()
+      for (const root of currentRoots) {
+        for (const match of findAllMatching(root, step)) next.add(match)
+      }
+      currentRoots = Array.from(next)
+    }
+    return currentRoots
+  }
+  querySelector(selector: string): MiniElement | null {
+    return this.querySelectorAll(selector)[0] ?? null
+  }
+}
+
+interface MiniDocument {
+  body: MiniElement
+  documentElement: MiniElement
+  activeElement: MiniElement | null
+  createElement: (tag: string) => MiniElement
+  createElementNS: (_ns: string, tag: string) => MiniElement
+  createTextNode: (txt: string) => MiniTextNode
+  getElementById: (id: string) => MiniElement | null
+  querySelector: (sel: string) => MiniElement | null
+  querySelectorAll: (sel: string) => MiniElement[]
+  addEventListener: (type: string, fn: (e: unknown) => void, opts?: boolean | { capture?: boolean }) => void
+  removeEventListener: (type: string, fn: (e: unknown) => void, opts?: boolean | { capture?: boolean }) => void
+  dispatchEvent: (evt: Record<string, unknown>) => boolean
+}
+
+function createV5TestEnv() {
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+
+  const docListeners = new Map<string, Array<(e: unknown) => void>>()
+  const winListeners = new Map<string, Array<(e: unknown) => void>>()
+
+  const doc: MiniDocument = {
+    body: null as unknown as MiniElement,
+    documentElement: null as unknown as MiniElement,
+    activeElement: null,
+    createElement(tag: string) {
+      return new MiniElement(tag, doc)
+    },
+    createElementNS(_ns: string, tag: string) {
+      return new MiniElement(tag, doc)
+    },
+    createTextNode(txt: string) {
+      return new MiniTextNode(txt)
+    },
+    getElementById(id: string) {
+      return doc.body.querySelector(`#${id}`)
+    },
+    querySelector(sel: string) {
+      return doc.body.querySelector(sel)
+    },
+    querySelectorAll(sel: string) {
+      return doc.body.querySelectorAll(sel)
+    },
+    addEventListener(type: string, fn: (e: unknown) => void) {
+      const arr = docListeners.get(type) ?? []
+      arr.push(fn)
+      docListeners.set(type, arr)
+    },
+    removeEventListener(type: string, fn: (e: unknown) => void) {
+      const arr = docListeners.get(type) ?? []
+      docListeners.set(type, arr.filter((x) => x !== fn))
+    },
+    dispatchEvent(evt: Record<string, unknown>) {
+      for (const fn of (docListeners.get(String(evt.type)) ?? []).slice()) fn(evt)
+      return true
+    },
+  }
+
+  doc.body = new MiniElement('body', doc)
+  doc.documentElement = new MiniElement('html', doc)
+
+  // Mount full V5 shell DOM anchors matching index.html
+  const appEl = doc.createElement('div')
+  appEl.id = 'app'
+  const mountsEl = doc.createElement('div')
+  mountsEl.id = 'v5-workroom-mounts'
+  mountsEl.classList.add('hidden')
+  const shellRoot = doc.createElement('div')
+  shellRoot.id = 'v5-shell-root'
+  shellRoot.classList.add('hidden')
+  for (const id of [
+    'v5-shell-topbar-mount',
+    'v5-shell-rail-mount',
+    'v5-shell-identity-dialog-mount',
+    'v5-shell-account-popover-mount',
+    'v5-shell-notify-popover-mount',
+    'v5-shell-confirm-popover-mount',
+  ]) {
+    const anchor = doc.createElement('div')
+    anchor.id = id
+    shellRoot.appendChild(anchor)
+  }
+  const c3Dock = doc.createElement('div')
+  c3Dock.id = 'v5-c3-composer-mount'
+  const c3Input = doc.createElement('input')
+  c3Input.id = 'v5-c3-input'
+  c3Dock.appendChild(c3Input)
+
+  mountsEl.appendChild(shellRoot)
+  appEl.append(mountsEl, c3Dock)
+  doc.body.appendChild(appEl)
+
+  const dispatchedEvents: Array<{ type: string; detail: unknown }> = []
+  const win: {
+    innerWidth: number
+    innerHeight: number
+    location: { href: string; pathname: string; search: string; hash: string }
+    addEventListener: (type: string, fn: (e: unknown) => void) => void
+    removeEventListener: (type: string, fn: (e: unknown) => void) => void
+    dispatchEvent: (evt: { type: string; detail?: unknown }) => boolean
+    open: ReturnType<typeof vi.fn>
+    confirm?: ReturnType<typeof vi.fn>
+    __switchPreviewSpace?: ReturnType<typeof vi.fn>
+    __switchPreviewProject?: ReturnType<typeof vi.fn>
+    [key: string]: unknown
+  } = {
+    innerWidth: 1440,
+    innerHeight: 900,
+    location: { href: 'http://localhost:3000/', pathname: '/', search: '', hash: '' },
+    addEventListener(type: string, fn: (e: unknown) => void) {
+      const arr = winListeners.get(type) ?? []
+      arr.push(fn)
+      winListeners.set(type, arr)
+    },
+    removeEventListener(type: string, fn: (e: unknown) => void) {
+      const arr = winListeners.get(type) ?? []
+      winListeners.set(type, arr.filter((x) => x !== fn))
+    },
+    dispatchEvent(evt: { type: string; detail?: unknown }) {
+      dispatchedEvents.push({ type: evt.type, detail: evt.detail })
+      for (const fn of (winListeners.get(evt.type) ?? []).slice()) fn(evt)
+      return true
+    },
+    open: vi.fn(),
+  }
+
+  ;(globalThis as unknown as { document: unknown }).document = doc
+  ;(globalThis as unknown as { window: unknown }).window = win
+
+  return {
+    doc,
+    win,
+    c3Dock,
+    c3Input,
+    dispatchedEvents,
+    restore() {
+      ;(globalThis as unknown as { document: unknown }).document = prevDoc
+      ;(globalThis as unknown as { window: unknown }).window = prevWin
+    },
+  }
+}
+
+function resetState() {
+  syncChatAndPreviewProject({ project: null, files: [], annotations: [], masterDoc: null })
+  resetV5TurnTelemetryState()
+  state.definition = BID_DELIVERY_RECIPE_V1
+  state.me = {
+    authenticated: true,
+    isGuest: false,
+    subject: 'loc_usr_1',
+    username: 'lin@example.com',
+    name: 'Lin Chen',
+    authMode: 'local_account',
+    entitlements: { collaborationModes: ['teamwork', 'swarm'] },
+  }
+  state.billing = {
+    creditsPerYuan: 100,
+    activeAccount: {
+      type: 'personal',
+      name: 'Lin Chen',
+      balanceCredits: 24860,
+      activeSubscription: {
+        planLabel: '专业协同版 · Pro',
+        monthlyTokensIncluded: 25000,
+        monthlyTokensRemaining: 6580,
+        currentPeriodEnd: '2027-01-01T00:00:00Z',
+      },
+    },
+  }
+  state.credits = null
+  state.projects = []
+  state.events = []
+  state.queuedMessages = []
+  state.activeSpace = 'repo'
+  state.activeLeftTab = 'brief'
+  state.personalSpaceFiles = []
+  state.personalSpaceGroups = []
+  state.personalSpaceLooseFiles = []
+  state.personalSpaceTotalBytes = 0
+  state.personalSpaceUploadErrors = []
+  state.railCollapsed = false
+  state.railSearchQuery = ''
+  state.activeReadme = null
+  state.activePreviewFile = null
+  state.crossProjectNotifications = []
+  state.previewUpdatedProjectIds = {}
+  state.studioStatus = { state: 'idle' }
+  state.inlineRatingState = 'hidden'
+  state.inlineRatingScore = null
+  state.inlineRatingTrigger = null
+  state.layer = 'workroom'
+  state.viewMode = 'workroom'
+}
+
+describe('XuZhang V5 FE-1 Shell, IdentityDialog, Dual-Space Rail, Personal Space & Delivery Close-Out', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+    resetState()
+  })
+
+  it('1. Landing Page + Authentic AgentRouter IdentityDialog wires login, password eye toggle, live login<->register switch, and real container auth APIs', async () => {
+    const env = createV5TestEnv()
+    resetState()
+    state.layer = 'storefront'
+    state.me = { authenticated: false, isGuest: false, authMode: 'local_account' }
+
+    // Add landing nav DOM nodes
+    const sfLayer = env.doc.createElement('div')
+    sfLayer.id = 'layer-storefront'
+    const navLinks = env.doc.createElement('nav')
+    navLinks.className = 'sf-nav-links'
+    const workroomBtn = env.doc.createElement('button')
+    workroomBtn.id = 'btn-nav-workroom'
+    workroomBtn.textContent = '进入工作台'
+    navLinks.appendChild(workroomBtn)
+    sfLayer.appendChild(navLinks)
+    env.doc.body.appendChild(sfLayer)
+
+    const loginLocalAccount = vi.fn(async (username: string, password: string) => ({
+      authenticated: true,
+      subject: 'loc_1',
+      username,
+      name: 'Alice Wu',
+      passwordLen: password.length,
+    }))
+    const registerLocalAccount = vi.fn(async (payload: Record<string, unknown>) => ({
+      authenticated: true,
+      subject: 'loc_2',
+      ...payload,
+    }))
+    const refreshSessionData = vi.fn(async () => {
+      state.me = { authenticated: true, isGuest: false, subject: 'loc_1', name: 'Alice Wu', authMode: 'local_account' }
+    })
+    const enterWorkroomSmart = vi.fn(async () => {
+      state.layer = 'workroom'
+      state.viewMode = 'workroom'
+    })
+
+    try {
+      const shell = createV5ShellController(
+        { refreshSessionData, enterWorkroomSmart },
+        {
+          doc: env.doc,
+          win: env.win,
+          api: {
+            loginLocalAccount,
+            registerLocalAccount,
+            listEngineeringRepos: vi.fn(async () => ({ projects: [] })),
+            listPersonalSpaceFiles: vi.fn(async () => ({ files: [], groups: [], looseFiles: [], totalBytes: 0 })),
+          },
+        },
+      )
+      shell.mount()
+
+      const storefront = createStorefrontController({
+        onEnterWorkroom: enterWorkroomSmart,
+      })
+      const loginBtn = env.doc.getElementById('btn-landing-login')
+      expect(loginBtn).toBeTruthy()
+      expect(loginBtn?.textContent).toBe('登录')
+
+      // Click `登录` -> opens crisp 420px AgentRouter IdentityDialog
+      loginBtn?.click()
+      expect(shell.isIdentityDialogOpen()).toBe(true)
+      expect(env.doc.getElementById('v5-ar-dialog-title')?.textContent).toBe('登录 AgentRouter')
+
+      // Password eye visibility toggle
+      const passInput = env.doc.getElementById('v5-ar-in-pass')!
+      expect(passInput.type).toBe('password')
+      env.doc.getElementById('v5-ar-toggle-pass')?.click()
+      expect(passInput.type).toBe('text')
+
+      // Live toggle: `首次使用？创建账号` <-> `已有账号？直接登录`
+      env.doc.getElementById('v5-ar-mode-switch')?.click()
+      expect(env.doc.getElementById('v5-ar-dialog-title')?.textContent).toBe('创建 AgentRouter 账号')
+      expect(env.doc.getElementById('v5-ar-f-confirm')).toBeTruthy()
+      expect(env.doc.getElementById('v5-ar-mode-switch')?.textContent).toBe('已有账号？直接登录')
+
+      // Switch back to login and submit real auth API
+      env.doc.getElementById('v5-ar-mode-switch')?.click()
+      const userIn = env.doc.getElementById('v5-ar-in-user')!
+      userIn.value = 'alice@company.com'
+      userIn.dispatchEvent('input')
+      const passIn = env.doc.getElementById('v5-ar-in-pass')!
+      passIn.value = 'SecurePass2026'
+      passIn.dispatchEvent('input')
+
+      env.doc.getElementById('v5-ar-auth-form')?.dispatchEvent('submit')
+      await vi.waitFor(() => expect(loginLocalAccount).toHaveBeenCalledWith('alice@company.com', 'SecurePass2026'))
+      await vi.waitFor(() => expect(enterWorkroomSmart).toHaveBeenCalledTimes(1))
+      expect(shell.isIdentityDialogOpen()).toBe(false)
+
+      // Test register mode API wiring too
+      shell.openIdentityDialog('register')
+      const regUser = env.doc.getElementById('v5-ar-in-user')!
+      regUser.value = 'bob@company.com'
+      regUser.dispatchEvent('input')
+      const regName = env.doc.getElementById('v5-ar-in-name')!
+      regName.value = 'Bob Li'
+      regName.dispatchEvent('input')
+      const regPass = env.doc.getElementById('v5-ar-in-pass')!
+      regPass.value = 'StrongPass123'
+      regPass.dispatchEvent('input')
+      const regConfirm = env.doc.getElementById('v5-ar-in-confirm')!
+      regConfirm.value = 'StrongPass123'
+      regConfirm.dispatchEvent('input')
+      env.doc.getElementById('v5-ar-auth-form')?.dispatchEvent('submit')
+      await vi.waitFor(() =>
+        expect(registerLocalAccount).toHaveBeenCalledWith(
+          expect.objectContaining({
+            username: 'bob@company.com',
+            password: 'StrongPass123',
+            name: 'Bob Li',
+          }),
+        ),
+      )
+
+      storefront.destroy()
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('2. Pure 50px Topbar hides project actions in Empty/Personal Space, shows them in Active Repo, and powers Whisper Bell + 4s Toast + Account Popover', async () => {
+    vi.useFakeTimers()
+    const env = createV5TestEnv()
+    resetState()
+
+    const logoutSpy = vi.fn(async () => ({ authenticated: false }))
+    const switchPreviewProjectSpy = vi.fn(async () => true)
+    const returnToStorefrontSpy = vi.fn(async () => {})
+
+    try {
+      const shell = createV5ShellController(
+        {
+          switchPreviewProject: switchPreviewProjectSpy,
+          returnToStorefrontLayer: returnToStorefrontSpy,
+        },
+        {
+          doc: env.doc,
+          win: env.win,
+          api: { logout: logoutSpy },
+        },
+      )
+      shell.mount()
+
+      // Empty Workspace: strictly hides `导出` and `交付终稿`, zero topbar rating button
+      expect(env.doc.getElementById('v5-btn-export')).toBeNull()
+      expect(env.doc.getElementById('v5-btn-deliver')).toBeNull()
+      expect(env.doc.getElementById('v5-top-ctx-name')?.textContent).toBe('个人工作台')
+      expect(env.doc.getElementById('v5-topbar')?.textContent).not.toContain('评分')
+
+      // Active Engineering Repo: shows `导出` and `交付终稿`
+      const repoA = { id: 'prj_alpha', title: '算力规划方案', latestVersion: 'v0.3', status: 'in_progress' }
+      state.projects = [repoA]
+      syncChatAndPreviewProject({ project: repoA, files: [] })
+      shell.sync()
+      expect(env.doc.getElementById('v5-btn-export')?.textContent).toBe('导出')
+      expect(env.doc.getElementById('v5-btn-deliver')?.textContent).toBe('交付终稿')
+      expect(env.doc.getElementById('v5-top-ctx-name')?.textContent).toBe('算力规划方案')
+      expect(env.doc.getElementById('v5-top-ctx-ver')?.textContent).toBe('v0.3')
+
+      // Switch to Personal Space: hides `导出` and `交付终稿` cleanly again!
+      state.activeSpace = 'personal'
+      shell.sync()
+      expect(env.doc.getElementById('v5-btn-export')).toBeNull()
+      expect(env.doc.getElementById('v5-btn-deliver')).toBeNull()
+
+      // Whisper Cross-Project Notification Bell + 4s auto-dismiss Toast (zero focus steal from C3!)
+      env.c3Input.focus()
+      expect(env.doc.activeElement).toBe(env.c3Input)
+      const notif = pushCrossProjectNotification({
+        id: 'cpn_1',
+        projectId: 'prj_beta',
+        projectTitle: '储能并网方案',
+        summary: '《储能并网方案》初稿已生成',
+        targetView: 'doc',
+      })
+      env.win.dispatchEvent({ type: 'xuzhang:cross-project-notify', detail: notif })
+
+      // Focus stays strictly on C3 input!
+      expect(env.doc.activeElement).toBe(env.c3Input)
+      // Bell shows quiet twilight dot (NOT hidden) and ZERO numeric counter text!
+      const dot = env.doc.getElementById('v5-notify-dot')
+      expect(dot?.classList.contains('is-hidden')).toBe(false)
+      expect(env.doc.getElementById('v5-btn-notify-bell')?.textContent).toBe('')
+      // Bottom-left porcelain toast appeared
+      expect(env.doc.getElementById('v5-cross-toast')?.textContent).toContain('储能并网方案')
+
+      // Toast auto-dismisses cleanly after 4000ms
+      vi.advanceTimersByTime(4050)
+      expect(env.doc.getElementById('v5-cross-toast')).toBeNull()
+
+      // Open 328px Notification Popover & click `全部已读`
+      env.doc.getElementById('v5-btn-notify-bell')?.click()
+      expect(env.doc.getElementById('v5-notify-popover')?.textContent).toContain('跨项目动态')
+      env.doc.getElementById('v5-btn-notify-mark-all')?.click()
+      expect(env.doc.getElementById('v5-notify-dot')?.classList.contains('is-hidden')).toBe(true)
+
+      // Open 288px Account Popover (`L` monogram) -> real identity, plan/Swarm, quota bar, real Sign Out
+      const monogramBtn = env.doc.getElementById('v5-btn-account-monogram')!
+      expect(monogramBtn.textContent).toBe('L')
+      monogramBtn.click()
+      const acctPop = env.doc.getElementById('v5-acct-popover')!
+      expect(acctPop.textContent).toContain('Lin Chen')
+      expect(acctPop.textContent).toContain('专业协同版 · Pro')
+      expect(acctPop.textContent).toContain('专家团协同已开启')
+      expect(acctPop.textContent).toContain('1.8万 / 2.5万')
+
+      env.doc.getElementById('v5-acct-btn-signout')?.click()
+      await vi.waitFor(() => expect(logoutSpy).toHaveBeenCalledTimes(1))
+      expect(state.me.authenticated).toBe(false)
+
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('3. Decoupled Dual-Space Rail & Subbar switch Repo <-> Personal Space cleanly WITHOUT resetting Right 40% SSE/chat, including when collapsed & under zero-match search', async () => {
+    const env = createV5TestEnv()
+    resetState()
+
+    const repoA = { id: 'prj_a', title: '工程仓库 A', latestVersion: 'v0.2' }
+    const repoB = { id: 'prj_b', title: '工程仓库 B', latestVersion: 'v0.1' }
+    state.projects = [repoA, repoB]
+    syncChatAndPreviewProject({
+      project: repoA,
+      files: [
+        { id: 'f_1', area: 'deliverables', path: '05 交付成稿/方案主稿.docx', filename: '方案主稿.docx' },
+        { id: 'f_2', area: 'inputs', path: '01 参考材料/规范书.pdf', filename: '规范书.pdf' },
+      ],
+    })
+    state.events = [{ seq: 1, actor: { role: 'customer' }, payload: { kind: 'text', body: '主对话保持活跃' } }]
+    const closeSseSpy = vi.fn()
+    state.closeSse = closeSseSpy
+    enqueueQueuedMessage({ id: 'q_stay', projectId: 'prj_a', body: '排队消息不丢失' })
+
+    state.personalSpaceFiles = [
+      { id: 'spf_1', folder: '公司通用资质', filename: '社保回执.pdf', path: '公司通用资质/社保回执.pdf', bytes: 2048 },
+    ]
+    state.personalSpaceGroups = [
+      { folder: '公司通用资质', fileCount: 1, totalBytes: 2048, files: state.personalSpaceFiles },
+    ]
+
+    const switchSpaceSpy = vi.fn(async (sp: string) => {
+      state.activeSpace = sp
+      return true
+    })
+    const switchProjectSpy = vi.fn(async (pid: string) => {
+      state.activeSpace = 'repo'
+      state.previewProjectId = pid
+      state.previewProject = state.projects.find((p: { id: string }) => p.id === pid)
+      return true
+    })
+    env.win.__switchPreviewSpace = switchSpaceSpy
+    env.win.__switchPreviewProject = switchProjectSpy
+
+    try {
+      const shell = createV5ShellController({}, { doc: env.doc, win: env.win })
+      shell.mount()
+
+      // Top-of-rail segmented switcher counts
+      expect(env.doc.getElementById('v5-rail-tab-repo')?.textContent).toContain('工程仓库2')
+      expect(env.doc.getElementById('v5-rail-tab-personal')?.textContent).toContain('个人空间1')
+
+      // Collapse rail -> whisper borderless subbar switcher STILL switches to Personal Space cleanly!
+      env.doc.getElementById('v5-btn-toggle-rail')?.click()
+      expect(state.railCollapsed).toBe(true)
+      expect(env.doc.getElementById('v5-space-rail')?.classList.contains('is-collapsed')).toBe(true)
+
+      env.doc.getElementById('v5-subbar-space-personal')?.click()
+      await vi.waitFor(() => expect(switchSpaceSpy).toHaveBeenCalledWith('personal', {}))
+      expect(closeSseSpy).not.toHaveBeenCalled()
+      expect(state.events).toHaveLength(1)
+      expect(state.queuedMessages).toHaveLength(1)
+
+      // Expand rail & test serene zero-match search in Personal Space
+      shell.toggleRail(false)
+      const searchInput = env.doc.getElementById('v5-rail-search-input')!
+      searchInput.value = '不存在的关键词XYZ'
+      searchInput.dispatchEvent('input')
+      expect(env.doc.getElementById('v5-rail-empty-search')?.textContent).toContain('未找到「不存在的关键词XYZ」')
+      expect(env.doc.getElementById('v5-empty-search-canvas')?.textContent).toContain('没有匹配「不存在的关键词XYZ」的原件')
+
+      // Clear search and switch preview to Repo B -> Right 40% SSE STILL untouched!
+      env.doc.getElementById('v5-rail-search-clear')?.click()
+      expect(state.railSearchQuery).toBe('')
+      env.doc.getElementById('v5-rail-tab-repo')?.click()
+      await vi.waitFor(() => expect(state.activeSpace).toBe('repo'))
+      const repoBBtn = env.doc.querySelector('[data-repo-id="prj_b"]')
+      repoBBtn?.click()
+      await vi.waitFor(() => expect(switchProjectSpy).toHaveBeenCalledWith('prj_b', {}))
+      expect(closeSseSpy).not.toHaveBeenCalled()
+      expect(state.chatProjectId).toBe('prj_a')
+      expect(state.previewProjectId).toBe('prj_b')
+
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('4. Empty Workspace SVG Motif + Zero-File Direct Start + Solid Drop Veil + Partial Upload Retry + Anchored 246px Delete Popover (ZERO window.confirm)', async () => {
+    const env = createV5TestEnv()
+    resetState()
+
+    const confirmSpy = vi.fn()
+    env.win.confirm = confirmSpy
+
+    const createZeroFileProject = vi.fn(async () => ({
+      project: { id: 'prj_zero_1', title: '未命名项目', latestVersion: 'v0.1', status: 'open' },
+    }))
+    let retryAttempt = 0
+    const retryableFile = new File(['ok'], 'audit-scan.pdf', { type: 'application/pdf' })
+    const uploadPersonalSpaceFiles = vi.fn(async (files: File[]) => {
+      retryAttempt += 1
+      if (retryAttempt === 1) {
+        return {
+          uploaded: [{ id: 'spf_ok_1', filename: 'good.pdf', bytes: 100 }],
+          errors: [
+            {
+              id: 'err_big',
+              filename: 'huge.zip',
+              bytes: 68_400_000,
+              code: 'file_too_large',
+              message: '超过单文件上限 (50 MB)',
+              retryable: false,
+            },
+            {
+              id: 'err_net',
+              filename: 'audit-scan.pdf',
+              bytes: 14_200_000,
+              code: 'network_error',
+              message: '网络中断',
+              retryable: true,
+              file: retryableFile,
+            },
+          ],
+        }
+      }
+      return {
+        uploaded: files.map((f, i) => ({ id: `spf_retried_${i}`, filename: f.name, bytes: f.size })),
+        errors: [],
+      }
+    })
+    const listPersonalSpaceFiles = vi.fn(async () => ({
+      totalFiles: 1,
+      totalBytes: 1024,
+      groups: [],
+      looseFiles: [{ id: 'spf_ok_1', filename: 'good.pdf', path: 'good.pdf', bytes: 1024 }],
+      files: [{ id: 'spf_ok_1', filename: 'good.pdf', path: 'good.pdf', bytes: 1024 }],
+    }))
+    const deletePersonalSpaceFile = vi.fn(async (id: string) => ({ deleted: true, id }))
+
+    try {
+      const shell = createV5ShellController(
+        { showToast: vi.fn() },
+        {
+          doc: env.doc,
+          win: env.win,
+          api: {
+            createZeroFileProject,
+            uploadPersonalSpaceFiles,
+            listPersonalSpaceFiles,
+            deletePersonalSpaceFile,
+          },
+        },
+      )
+      shell.mount()
+
+      // Empty Workspace renders bespoke 4-icon fanning file-cluster SVG motif + 5 hairline format items + zero-file path
+      const emptySheet = env.doc.getElementById('v5-empty-workspace-sheet')!
+      expect(emptySheet).toBeTruthy()
+      expect(emptySheet.querySelector('.v5-cold-motif')).toBeTruthy()
+      expect(emptySheet.querySelectorAll('.v5-cold-fmt')).toHaveLength(5)
+      expect(emptySheet.textContent).toContain('把个人资料一股脑全拖进来')
+      expect(emptySheet.textContent).toContain('手头暂时没有资料？')
+
+      // Solid #F5F3FA Drop Veil + C3 dual hint
+      shell.setDragVeilForTest(true, 12)
+      expect(env.doc.getElementById('v5-personal-drop-veil')?.textContent).toContain('松手导入至个人资料空间（12 份）')
+      expect(env.c3Dock.classList.contains('is-drag-target')).toBe(true)
+      shell.setDragVeilForTest(false)
+      expect(env.c3Dock.classList.contains('is-drag-target')).toBe(false)
+
+      // Partial-batch upload -> retry strip `[全部重试]` + synchronized rail fail cue
+      state.activeSpace = 'personal'
+      await shell.uploadFilesToPersonalSpace([
+        new File(['a'], 'good.pdf'),
+        new File(['b'], 'huge.zip'),
+        retryableFile,
+      ])
+      expect(env.doc.getElementById('v5-upload-fault-strip')?.textContent).toContain('2 份失败')
+      expect(env.doc.getElementById('v5-rail-fail-cue')?.textContent).toContain('2 份上传未完成')
+
+      // Click `全部重试` -> retries retryable network failure cleanly while preserving non-retryable huge.zip
+      env.doc.getElementById('v5-btn-upload-retry-all')?.click()
+      await vi.waitFor(() => {
+        expect(uploadPersonalSpaceFiles).toHaveBeenCalledTimes(2)
+        expect(state.personalSpaceUploadErrors).toHaveLength(1)
+      })
+      expect(state.personalSpaceUploadErrors[0]?.filename).toBe('huge.zip')
+
+      // Delete file -> opens anchored 246px porcelain confirm popover (ZERO window.confirm!)
+      const delBtn = env.doc.querySelector('[data-delete-personal-file-id="spf_ok_1"]')
+      expect(delBtn).toBeTruthy()
+      delBtn?.click()
+      expect(confirmSpy).not.toHaveBeenCalled()
+      const confirmPop = env.doc.getElementById('v5-active-confirm-popover')
+      expect(confirmPop?.textContent).toContain('移出个人资料空间？')
+      confirmPop?.querySelector('.v5-cp-confirm-danger')?.click()
+      await vi.waitFor(() => expect(deletePersonalSpaceFile).toHaveBeenCalledWith('spf_ok_1'))
+
+      // Equal zero-file direct start triggers real `createZeroFileProject` and focuses C3!
+      state.activeSpace = 'repo'
+      syncChatAndPreviewProject({ project: null, files: [] })
+      shell.sync()
+      env.doc.getElementById('v5-btn-zero-file-start')?.click()
+      await vi.waitFor(() => expect(createZeroFileProject).toHaveBeenCalledTimes(1))
+      expect(env.c3Input.focused).toBe(true)
+
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('5. Delivery Close-Out Sheet renders real checklist & export links and fires xuzhang:trigger-inline-rating for FE-4 R1', async () => {
+    const env = createV5TestEnv()
+    resetState()
+
+    const proj = { id: 'prj_del_1', title: '年度合规报告', latestVersion: 'v1.2', status: 'in_progress' }
+    state.projects = [proj]
+    syncChatAndPreviewProject({
+      project: proj,
+      files: [
+        { id: 'fil_d1', area: 'deliverables', filename: '合规报告_v1.2.md', bytes: 42_000, version: 'v1.2' },
+        { id: 'fil_i1', area: 'inputs', filename: '审计规范.pdf', bytes: 120_000 },
+      ],
+      annotations: [],
+    })
+    state.activeReadme = { projectId: 'prj_del_1', version: 'v1.2', markdown: '# 年度合规报告\n' }
+
+    try {
+      const shell = createV5ShellController({ showToast: vi.fn() }, { doc: env.doc, win: env.win })
+      shell.mount()
+
+      // Click topbar `交付终稿`
+      env.doc.getElementById('v5-btn-deliver')?.click()
+      const sheet = env.doc.getElementById('v5-delivery-closeout-sheet')!
+      expect(sheet).toBeTruthy()
+      expect(sheet.textContent).toContain('终稿交付确认单')
+      expect(sheet.textContent).toContain('年度合规报告')
+      expect(sheet.textContent).toContain('合规报告_v1.2.md')
+
+      // Real export/download hrefs (zero fake stubs)
+      const links = sheet.querySelectorAll('a.v5-del-dl-btn')
+      expect(links.some((a) => a.href.includes('/export?format=docx'))).toBe(true)
+      expect(links.some((a) => a.href.includes('/files/fil_d1/download'))).toBe(true)
+
+      // Fired `xuzhang:trigger-inline-rating` with `trigger: 'delivery_closeout'`
+      expect(
+        env.dispatchedEvents.some(
+          (e) =>
+            e.type === 'xuzhang:trigger-inline-rating' &&
+            (e.detail as { trigger?: string })?.trigger === 'delivery_closeout',
+        ),
+      ).toBe(true)
+
+      // Confirm close-out transitions status to `已归档终稿` and fires confirmed trigger
+      env.doc.getElementById('v5-del-confirm-btn')?.click()
+      await vi.waitFor(() =>
+        expect(env.doc.getElementById('v5-delivery-closeout-sheet')?.textContent).toContain('已归档终稿 v1.2'),
+      )
+      expect(
+        env.dispatchedEvents.some(
+          (e) =>
+            e.type === 'xuzhang:trigger-inline-rating' &&
+            (e.detail as { trigger?: string; confirmed?: boolean })?.trigger === 'delivery_closeout' &&
+            (e.detail as { confirmed?: boolean })?.confirmed === true,
+        ),
+      ).toBe(true)
+
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('6. Enforces strict security & design bans across ALL FE-1 source files (0 innerHTML XSS, 0 backdrop-filter, 0 window.confirm, 0 hardcoded demos, 0 forbidden jargon)', async () => {
+    const shellDir = path.join(WEB_DIR, 'features', 'v5-shell')
+    const shellFiles = (await readdir(shellDir)).map((f) => path.join('features', 'v5-shell', f))
+    const ownedJsFiles = [
+      ...shellFiles,
+      'modules/storefront.js',
+      'views/welcome-view.js',
+      'views/drop-intake-view.js',
+      'views/shell-ui.js',
+    ]
+
+    for (const rel of ownedJsFiles) {
+      const src = await readFile(path.join(WEB_DIR, rel), 'utf8')
+      expect(src, `${rel} must not use innerHTML`).not.toMatch(/\.innerHTML\s*=/)
+      expect(src, `${rel} must not use outerHTML`).not.toMatch(/\.outerHTML\s*=/)
+      expect(src, `${rel} must not use insertAdjacentHTML`).not.toMatch(/insertAdjacentHTML/)
+      expect(src, `${rel} must not use window.confirm/alert/prompt`).not.toMatch(/\bwindow\.(?:confirm|alert|prompt)\s*\(/)
+      expect(src, `${rel} must not use backdrop-filter`).not.toMatch(/backdrop-filter/i)
+    }
+
+    // FE-1 v5-shell modules must have ZERO hardcoded demo strings
+    for (const rel of shellFiles) {
+      const src = await readFile(path.join(WEB_DIR, rel), 'utf8')
+      for (const demo of ['南网广东', '林致远', '评分覆盖 98.4%', '已核 356 份', '佛山历史业绩']) {
+        expect(src, `${rel} must not contain hardcoded demo "${demo}"`).not.toContain(demo)
+      }
+    }
+
+    const css = await readFile(path.join(WEB_DIR, 'styles', 'features', 'v5-shell', 'index.css'), 'utf8')
+    expect(css).not.toMatch(/backdrop-filter/i)
+    expect(css).toContain('@media (max-width: 1340px)')
+
+    // Live XSS injection test: malicious payload stays inert literal textContent
+    const env = createV5TestEnv()
+    resetState()
+    const xssTitle = '<img src=x onerror=alert(1)>'
+    state.projects = [{ id: 'prj_xss', title: xssTitle, latestVersion: 'v0.1' }]
+    syncChatAndPreviewProject({ project: state.projects[0], files: [] })
+    try {
+      const shell = createV5ShellController({}, { doc: env.doc, win: env.win })
+      shell.mount()
+      expect(env.doc.getElementById('v5-top-ctx-name')?.textContent).toBe(xssTitle)
+      expect(env.doc.querySelectorAll('img')).toHaveLength(0)
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+})
