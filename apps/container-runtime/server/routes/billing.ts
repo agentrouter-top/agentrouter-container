@@ -10,6 +10,7 @@ import {
 import {
   DevSimulatedCheckoutBodySchema,
   GrantCreditsBodySchema,
+  computeIsGuest,
   decodePathParam,
   readJsonBody,
   resolveRequestBaseUrl,
@@ -27,6 +28,32 @@ export async function tryRoutePreAuthBilling(
   res: ServerResponse,
 ): Promise<boolean> {
   const { config, store, auth } = ctx
+    if (method === 'GET' && pathname === '/api/container/v1/billing/plans') {
+      const identity = await auth.resolveCustomerIdentity(req)
+      const isGuest = await computeIsGuest(ctx, identity)
+      const isExplicitOperator = Boolean(
+        identity &&
+          !isGuest &&
+          !identity.subject.startsWith('gst_') &&
+          config.operatorSubjects.includes(identity.subject),
+      )
+      const entitlements = await store.resolveAccountEntitlements({
+        subject: identity?.subject ?? null,
+        isGuest,
+        isExplicitOperator,
+      })
+      sendJson(res, 200, {
+        billingMode: config.container.pricingPolicy?.billingMode ?? 'outcome_hybrid',
+        currency: config.container.pricingPolicy?.currency ?? 'CNY',
+        creditsPerYuan: config.container.pricingPolicy?.creditsPerYuan ?? 100,
+        plans: store.getEntitlementPlans(),
+        entitlementDefinitions: store.getEntitlementDefinitions(),
+        defaultEntitlements: store.getDefaultEntitlements(),
+        entitlements,
+      })
+      return true
+    }
+
     if (method === 'GET' && pathname === '/api/container/v1/payments/epay/notify') {
       if (!config.epay) {
         throw new HttpError(503, 'epay_not_configured', 'Epay gateway is not configured')
@@ -155,8 +182,17 @@ export async function tryRouteCustomerBilling(
 
     if (method === 'GET' && pathname === '/api/container/v1/billing/summary') {
       const summary = await store.getBillingSummary(subject, identity.name)
+      const entitlements = await store.resolveAccountEntitlements({
+        subject,
+        isGuest: customer.isGuest,
+        isExplicitOperator: customer.isExplicitOperator,
+        billingAccountId: summary.activeAccount.id,
+      })
       sendJson(res, 200, {
         ...summary,
+        monthlyPlans: store.getEntitlementPlans(),
+        entitlementDefinitions: store.getEntitlementDefinitions(),
+        entitlements,
         topupConfig: {
           epayEnabled: Boolean(config.epay),
           allowDevSelfTopup: auth.authMode === 'dev_header' && config.allowDevSelfTopup,

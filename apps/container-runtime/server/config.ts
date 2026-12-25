@@ -25,6 +25,14 @@ import {
   type UsageQuotaPolicy,
 } from '@agentrouter-top/container-protocol'
 import * as builtInRecipes from '@agentrouter-top/container-protocol/recipes'
+import {
+  attachRuntimeEntitlementsConfig,
+  buildRuntimeEntitlementsConfig,
+  extractRawPlanEntitlementOverlays,
+  getAttachedRuntimeEntitlementsConfig,
+  type RawMonthlyPlanOverlay,
+  type RuntimeEntitlementsConfig,
+} from './domains/billing/entitlements-service.ts'
 import { loadEpayConfig, type EpayConfig } from './payment.ts'
 import { FINANCE_AGENT_INSTRUCTIONS_MD } from './recipes/finance-copilot.ts'
 import { DEFAULT_S3_PRESIGN_EXPIRES_SECONDS } from './storage/s3-provider.ts'
@@ -188,6 +196,7 @@ export interface RuntimeConfig {
   operatorSubjects: string[]
   autoReleaseSubjects: Set<string>
   maxActiveProjectsPerAccount: number
+  entitlements: RuntimeEntitlementsConfig
   delegationLevelOverride: DelegationLevel | null
   deliveryReleaseMode: DeliveryReleaseMode
   aiAccessGate: AiAccessGateConfig
@@ -271,6 +280,7 @@ function parseOptionalEnvInt(
 function applyBillingAndQuotaEnvOverrides(
   definition: ContainerDefinition,
   env: Record<string, string | undefined>,
+  planOverlaysById?: Map<string, RawMonthlyPlanOverlay>,
 ): ContainerDefinition {
   const quotaKeys = [
     'USAGE_QUOTA_ENABLED',
@@ -336,7 +346,14 @@ function applyBillingAndQuotaEnvOverrides(
         `Invalid MONTHLY_PLANS_JSON: ${err instanceof Error ? err.message : String(err)}`,
       )
     }
-    nextPricingPolicy.monthlyPlans = z.array(MonthlyPlanDefinitionSchema).parse(parsedJson)
+    const { plansForSchema, overlaysByPlanId } = extractRawPlanEntitlementOverlays(parsedJson)
+    nextPricingPolicy.monthlyPlans = z.array(MonthlyPlanDefinitionSchema).parse(plansForSchema)
+    if (planOverlaysById) {
+      planOverlaysById.clear()
+      for (const [planId, overlay] of overlaysByPlanId.entries()) {
+        planOverlaysById.set(planId, overlay)
+      }
+    }
   }
 
   if (hasQuotaOverride) {
@@ -411,6 +428,9 @@ export function loadContainerDefinition(
 ): ContainerDefinition {
   let definition: ContainerDefinition
   const recipeId = env.CONTAINER_RECIPE?.trim()
+  const planOverlaysById = new Map<string, RawMonthlyPlanOverlay>()
+  let rawDefinitionEntitlementDefinitions: unknown = undefined
+  let rawDefinitionDefaultEntitlements: unknown = undefined
 
   if (env.CONTAINER_DEFINITION_JSON && env.CONTAINER_DEFINITION_JSON.trim().length > 0) {
     let raw: unknown
@@ -420,6 +440,34 @@ export function loadContainerDefinition(
       throw new Error(
         `Invalid CONTAINER_DEFINITION_JSON: ${err instanceof Error ? err.message : String(err)}`,
       )
+    }
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const rawObj = raw as Record<string, unknown>
+      const rawPricing =
+        rawObj.pricingPolicy && typeof rawObj.pricingPolicy === 'object' && !Array.isArray(rawObj.pricingPolicy)
+          ? (rawObj.pricingPolicy as Record<string, unknown>)
+          : null
+      if (rawPricing) {
+        if (rawPricing.entitlementDefinitions !== undefined) {
+          rawDefinitionEntitlementDefinitions = rawPricing.entitlementDefinitions
+        }
+        if (rawPricing.defaultEntitlements !== undefined) {
+          rawDefinitionDefaultEntitlements = rawPricing.defaultEntitlements
+        }
+        if (Array.isArray(rawPricing.monthlyPlans)) {
+          const extracted = extractRawPlanEntitlementOverlays(rawPricing.monthlyPlans)
+          for (const [planId, overlay] of extracted.overlaysByPlanId.entries()) {
+            planOverlaysById.set(planId, overlay)
+          }
+          raw = {
+            ...rawObj,
+            pricingPolicy: {
+              ...rawPricing,
+              monthlyPlans: extracted.plansForSchema,
+            },
+          }
+        }
+      }
     }
     definition = ContainerDefinitionSchema.parse(raw)
     if (definition.agentProfile === undefined) {
@@ -443,12 +491,29 @@ export function loadContainerDefinition(
     definition = found
   }
 
-  definition = applyBillingAndQuotaEnvOverrides(definition, env)
+  definition = applyBillingAndQuotaEnvOverrides(definition, env, planOverlaysById)
 
   const validation = validateContainerManifest(definition, catalog)
   if (!validation.valid) {
     throw new Error(`Invalid ContainerDefinition "${definition.id}": ${validation.errors.join('; ')}`)
   }
+
+  const maxActiveProjectsRaw = parseOptionalEnvInt(env, 'MAX_ACTIVE_PROJECTS_PER_ACCOUNT')
+  if (maxActiveProjectsRaw !== undefined && maxActiveProjectsRaw < 0) {
+    throw new Error(
+      `Invalid MAX_ACTIVE_PROJECTS_PER_ACCOUNT="${maxActiveProjectsRaw}" (must be >= 0)`,
+    )
+  }
+  const entitlementsConfig = buildRuntimeEntitlementsConfig({
+    container: definition,
+    env,
+    planOverlaysById,
+    rawDefinitionEntitlementDefinitions,
+    rawDefinitionDefaultEntitlements,
+    maxActiveProjectsPerAccount: maxActiveProjectsRaw ?? 0,
+  })
+  attachRuntimeEntitlementsConfig(definition, entitlementsConfig)
+
   return definition
 }
 
@@ -978,6 +1043,13 @@ export function loadRuntimeConfig(
     )
   }
   const maxActiveProjectsPerAccount = maxActiveProjectsRaw ?? 0
+  const entitlements =
+    getAttachedRuntimeEntitlementsConfig(container) ??
+    buildRuntimeEntitlementsConfig({
+      container,
+      env,
+      maxActiveProjectsPerAccount,
+    })
 
   const rawDelegationOverride = env.DELEGATION_LEVEL_OVERRIDE?.trim()
   const delegationLevelOverride = rawDelegationOverride
@@ -1120,6 +1192,7 @@ export function loadRuntimeConfig(
     operatorSubjects,
     autoReleaseSubjects,
     maxActiveProjectsPerAccount,
+    entitlements,
     delegationLevelOverride,
     deliveryReleaseMode,
     aiAccessGate,

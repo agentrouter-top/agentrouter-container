@@ -16,6 +16,7 @@ import {
   formatDiscreetAccountHandle,
   formatFriendlyMemberName,
   formatPlanCards,
+  formatPlanEntitlementBadges,
   isOpaqueAccountId,
   registerCommerceAdapters,
   resolveCommerceCapabilities,
@@ -70,6 +71,8 @@ export function renderUnifiedBillingModal({
   definition,
   selectedOrgId,
   orgUsage,
+  highlightPlanId = null,
+  unlockContext = null,
   onSelectTab,
   onSwitchContext,
   onSubscribePlan,
@@ -132,6 +135,8 @@ export function renderUnifiedBillingModal({
       cpy,
       topupCfg,
       allowSimulated,
+      highlightPlanId: highlightPlanId || unlockContext?.requiredPlanId || null,
+      unlockContext,
       onSwitchContext,
       onSubscribePlan,
       onQuickTopUp,
@@ -172,6 +177,8 @@ function renderWalletAndPassTab(
     cpy,
     topupCfg,
     allowSimulated,
+    highlightPlanId = null,
+    unlockContext = null,
     onSwitchContext,
     onSubscribePlan,
     onQuickTopUp,
@@ -183,6 +190,11 @@ function renderWalletAndPassTab(
   const wallet = billing?.activeWallet || credits?.account || { balanceCredits: 0, heldCredits: 0 }
   const ledger = billing?.activeLedger || credits?.ledger || []
   const plans = Array.isArray(billing?.monthlyPlans) ? billing.monthlyPlans : []
+  const entitlementDefinitions = Array.isArray(billing?.entitlementDefinitions)
+    ? billing.entitlementDefinitions
+    : Array.isArray(definition?.entitlementDefinitions)
+      ? definition.entitlementDefinitions
+      : []
   const sub = activeAccount?.activeSubscription || null
   const isOrg = activeAccount?.type === 'organization'
   const canManageActive = !isOrg || activeAccount?.role === 'owner' || activeAccount?.role === 'admin'
@@ -190,6 +202,49 @@ function renderWalletAndPassTab(
     isZeroCostContainer(definition) &&
     billing?.billingMode !== 'payg' &&
     !isPaygContainer(definition)
+
+  // 0. Contextual Entitlement Unlock Banner (when triggered by requireEntitlement)
+  if (unlockContext && (unlockContext.message || unlockContext.featureLabel || unlockContext.featureKey)) {
+    const unlockBanner = makeEl('section', 'billing-unlock-banner')
+    unlockBanner.setAttribute('role', 'status')
+    if (unlockContext.featureKey) {
+      unlockBanner.dataset.featureKey = String(unlockContext.featureKey)
+    }
+    if (unlockContext.requiredPlanId) {
+      unlockBanner.dataset.requiredPlanId = String(unlockContext.requiredPlanId)
+    }
+    unlockBanner.style.padding = '12px 16px'
+    unlockBanner.style.borderRadius = 'var(--radius-md, 12px)'
+    unlockBanner.style.background = 'var(--color-indigo-tint, rgba(91, 77, 150, 0.09))'
+    unlockBanner.style.border = '1px solid rgba(91, 77, 150, 0.28)'
+    unlockBanner.style.display = 'flex'
+    unlockBanner.style.flexDirection = 'column'
+    unlockBanner.style.gap = '4px'
+
+    const bannerHead = makeEl('div', 'billing-unlock-banner-head')
+    bannerHead.style.display = 'flex'
+    bannerHead.style.alignItems = 'center'
+    bannerHead.style.gap = '8px'
+    bannerHead.append(
+      makeEl('span', 'billing-pass-pill', '升级解锁'),
+      makeEl(
+        'strong',
+        'billing-unlock-banner-title',
+        unlockContext.requestedValueLabel || unlockContext.featureLabel || unlockContext.featureKey,
+      ),
+    )
+    const bannerMsg = makeEl(
+      'p',
+      'billing-unlock-banner-msg small',
+      unlockContext.message ||
+        (unlockContext.requiredPlanName
+          ? `升级至「${unlockContext.requiredPlanName}」即可立即解锁该能力。`
+          : '升级适用月卡方案即可解锁该能力。'),
+    )
+    bannerMsg.style.margin = '0'
+    unlockBanner.append(bannerHead, bannerMsg)
+    container.appendChild(unlockBanner)
+  }
 
   // 1. Active Payer Card & Switcher
   const payerCard = makeEl('section', 'billing-payer-bar')
@@ -313,6 +368,8 @@ function renderWalletAndPassTab(
     canManageActive,
     allowSimulated,
     currency: caps?.currency || 'CNY',
+    entitlementDefinitions,
+    highlightPlanId,
   })
   if (planCards.length > 0) {
     const planSection = makeEl('section', 'billing-section')
@@ -325,16 +382,55 @@ function renderWalletAndPassTab(
 
     const planGrid = makeEl('div', 'billing-plan-grid')
     for (const plan of planCards) {
-      const card = makeEl('article', `billing-plan-card${plan.isCurrent ? ' is-current' : ''}`)
+      const card = makeEl(
+        'article',
+        `billing-plan-card${plan.isCurrent ? ' is-current' : ''}${plan.isHighlighted ? ' is-highlighted' : ''}`,
+      )
+      card.dataset.planId = plan.id
+      if (plan.isHighlighted) {
+        card.dataset.highlighted = 'true'
+        card.style.borderColor = 'var(--color-indigo, #5b4d96)'
+        card.style.boxShadow = '0 0 0 2px rgba(91, 77, 150, 0.22)'
+      }
       const top = makeEl('div', 'billing-plan-top')
       const titleEl = makeEl('div', 'billing-plan-title', plan.label)
-      if (plan.isCurrent) titleEl.appendChild(makeEl('span', 'billing-plan-current', '使用中'))
+      if (plan.isCurrent) {
+        titleEl.appendChild(makeEl('span', 'billing-plan-current', '使用中'))
+      } else if (plan.isHighlighted) {
+        const recPill = makeEl('span', 'billing-pass-pill billing-plan-recommended', '推荐升级')
+        recPill.style.marginLeft = '6px'
+        titleEl.appendChild(recPill)
+      }
       top.append(
         titleEl,
         makeEl('div', 'billing-plan-price', plan.priceFormatted),
       )
       const quota = makeEl('div', 'billing-plan-quota', plan.quotaLabel)
       const desc = makeEl('p', 'billing-plan-summary', plan.summary)
+
+      let badgesWrap = null
+      if (Array.isArray(plan.entitlementBadges) && plan.entitlementBadges.length > 0) {
+        badgesWrap = makeEl('div', 'billing-plan-entitlements')
+        badgesWrap.style.display = 'flex'
+        badgesWrap.style.flexWrap = 'wrap'
+        badgesWrap.style.gap = '6px'
+        for (const badge of plan.entitlementBadges) {
+          const pill = makeEl(
+            'span',
+            `billing-entitlement-badge is-${badge.tone || 'included'}`,
+            badge.text,
+          )
+          pill.dataset.entitlementKey = badge.key
+          pill.style.display = 'inline-flex'
+          pill.style.alignItems = 'center'
+          pill.style.padding = '2px 8px'
+          pill.style.borderRadius = '999px'
+          pill.style.fontSize = '11.5px'
+          pill.style.background = 'var(--color-surface, #fff)'
+          pill.style.border = '1px solid var(--line-soft, rgba(43, 37, 66, 0.12))'
+          badgesWrap.appendChild(pill)
+        }
+      }
 
       const btn = makeEl(
         'button',
@@ -357,7 +453,11 @@ function renderWalletAndPassTab(
         }
       })
 
-      card.append(top, quota, desc, btn)
+      if (badgesWrap) {
+        card.append(top, quota, badgesWrap, desc, btn)
+      } else {
+        card.append(top, quota, desc, btn)
+      }
       planGrid.appendChild(card)
     }
     planSection.appendChild(planGrid)
@@ -993,17 +1093,24 @@ function renderTransparentPricingTab(container, { billing, definition, cpy }) {
   container.appendChild(wfCard)
 
   if (plans.length > 0) {
+    const entitlementDefs = Array.isArray(billing?.entitlementDefinitions)
+      ? billing.entitlementDefinitions
+      : Array.isArray(definition?.entitlementDefinitions)
+        ? definition.entitlementDefinitions
+        : []
     const planTable = makeEl('section', 'drawer-studio-card')
     planTable.appendChild(makeEl('h4', '', '可选月卡方案一览'))
     const ul = makeEl('div', 'stack-sm mt-3')
     for (const p of plans) {
       const item = makeEl('div', 'billing-pricing-row')
+      const badges = formatPlanEntitlementBadges(p, entitlementDefs)
+      const badgeSummary = badges.length > 0 ? ` · ${badges.map((b) => b.text).join(' · ')}` : ''
       item.append(
         makeEl('strong', '', `${p.label} · ${formatYuanShort(p.priceCredits, cpy)}/月`),
         makeEl(
           'span',
           'muted small',
-          `每月含 ${formatCompactTokens(p.monthlyTokens)} 计费算力 · ${p.summary}`,
+          `每月含 ${formatCompactTokens(p.monthlyTokens)} 计费算力${badgeSummary} · ${p.summary}`,
         ),
       )
       ul.appendChild(item)

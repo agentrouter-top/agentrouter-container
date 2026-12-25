@@ -13,6 +13,7 @@ const OPAQUE_ID_RE = /^[a-z]{2,6}_[a-f0-9]{10,}$/i
 
 const registeredAdapters = {
   renderBillingModal: null,
+  openBillingModal: null,
   renderQuotaBanner: null,
   renderQuotaDrawerSection: null,
   renderAccountSection: null,
@@ -226,6 +227,652 @@ export function selectBillingTabs(capabilities) {
   return tabs
 }
 
+const FORBIDDEN_ENTITLEMENT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isSafeEntitlementKey(key) {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_ENTITLEMENT_KEYS.has(key)
+}
+
+function normalizeDefinitionsCatalog(catalog) {
+  const list = []
+  const byKey = new Map()
+  if (Array.isArray(catalog)) {
+    for (const def of catalog) {
+      if (def && isSafeEntitlementKey(def.key)) {
+        list.push(def)
+        byKey.set(def.key, def)
+      }
+    }
+  } else if (catalog && typeof catalog === 'object') {
+    if (Array.isArray(catalog.definitions)) {
+      return normalizeDefinitionsCatalog(catalog.definitions)
+    }
+    if (Array.isArray(catalog.entitlementDefinitions)) {
+      return normalizeDefinitionsCatalog(catalog.entitlementDefinitions)
+    }
+    for (const [key, def] of Object.entries(catalog)) {
+      if (!isSafeEntitlementKey(key) || !def || typeof def !== 'object') continue
+      const normalized = { key, ...def }
+      list.push(normalized)
+      byKey.set(key, normalized)
+    }
+  }
+  return { list, byKey }
+}
+
+function normalizePlanEntitlementMap(plan) {
+  const out = {}
+  if (plan?.entitlements && typeof plan.entitlements === 'object' && !Array.isArray(plan.entitlements)) {
+    for (const [k, v] of Object.entries(plan.entitlements)) {
+      if (!isSafeEntitlementKey(k)) continue
+      out[k] = Array.isArray(v) ? [...v] : v
+    }
+  }
+  if (
+    out.maxActiveProjects === undefined &&
+    typeof plan?.maxActiveProjects === 'number' &&
+    Number.isFinite(plan.maxActiveProjects) &&
+    plan.maxActiveProjects >= 0
+  ) {
+    out.maxActiveProjects = Math.floor(plan.maxActiveProjects)
+  }
+  return out
+}
+
+function sortPlansByTierOrder(plans) {
+  if (!Array.isArray(plans)) return []
+  return plans
+    .filter((p) => p && typeof p === 'object' && p.id)
+    .map((plan, index) => ({ plan, index }))
+    .sort((a, b) => {
+      const tierA = typeof a.plan.tierOrder === 'number' ? a.plan.tierOrder : null
+      const tierB = typeof b.plan.tierOrder === 'number' ? b.plan.tierOrder : null
+      if (tierA !== null && tierB !== null && tierA !== tierB) return tierA - tierB
+      const priceA = Number.isFinite(Number(a.plan.priceCredits))
+        ? Number(a.plan.priceCredits)
+        : Number.MAX_SAFE_INTEGER
+      const priceB = Number.isFinite(Number(b.plan.priceCredits))
+        ? Number(b.plan.priceCredits)
+        : Number.MAX_SAFE_INTEGER
+      if (priceA !== priceB) return priceA - priceB
+      const tokA = Number.isFinite(Number(a.plan.monthlyTokens))
+        ? Number(a.plan.monthlyTokens)
+        : Number.MAX_SAFE_INTEGER
+      const tokB = Number.isFinite(Number(b.plan.monthlyTokens))
+        ? Number(b.plan.monthlyTokens)
+        : Number.MAX_SAFE_INTEGER
+      if (tokA !== tokB) return tokA - tokB
+      return a.index - b.index
+    })
+    .map((entry) => entry.plan)
+}
+
+function evaluateSingleEntitlementValue(currentValue, { requestedValue, currentUsage, kind }) {
+  if (
+    kind === 'limit' ||
+    typeof currentValue === 'number' ||
+    (currentValue === undefined && (currentUsage !== undefined || typeof requestedValue === 'number'))
+  ) {
+    const reqVal =
+      requestedValue !== undefined
+        ? requestedValue
+        : currentUsage !== undefined
+          ? Math.max(1, Math.floor(Number(currentUsage)) + 1)
+          : 1
+    if (typeof currentValue !== 'number' || !Number.isFinite(currentValue) || currentValue < 0) {
+      return { allowed: false, reason: 'entitlement_missing', requiredValue: reqVal }
+    }
+    if (currentValue === 0) {
+      return { allowed: true, reason: 'allowed', requiredValue: reqVal }
+    }
+    if (currentUsage !== undefined && Number.isFinite(Number(currentUsage))) {
+      const usage = Math.max(0, Math.floor(Number(currentUsage)))
+      return usage < currentValue
+        ? { allowed: true, reason: 'allowed', requiredValue: usage + 1 }
+        : { allowed: false, reason: 'limit_reached', requiredValue: usage + 1 }
+    }
+    if (typeof requestedValue === 'number' && Number.isFinite(requestedValue)) {
+      return requestedValue <= currentValue
+        ? { allowed: true, reason: 'allowed', requiredValue: requestedValue }
+        : { allowed: false, reason: 'limit_reached', requiredValue: requestedValue }
+    }
+    return {
+      allowed: currentValue > 0,
+      reason: currentValue > 0 ? 'allowed' : 'limit_reached',
+      requiredValue: reqVal,
+    }
+  }
+
+  if (kind === 'enum_set' || Array.isArray(currentValue)) {
+    if (!Array.isArray(currentValue)) {
+      return { allowed: false, reason: 'entitlement_missing', requiredValue: requestedValue }
+    }
+    if (requestedValue !== undefined) {
+      if (Array.isArray(requestedValue)) {
+        const allOk = requestedValue.every((item) => currentValue.includes(item))
+        return {
+          allowed: allOk,
+          reason: allOk ? 'allowed' : 'value_not_included',
+          requiredValue: requestedValue,
+        }
+      }
+      const target = String(requestedValue)
+      const ok = currentValue.includes(target)
+      return {
+        allowed: ok,
+        reason: ok ? 'allowed' : 'value_not_included',
+        requiredValue: target,
+      }
+    }
+    return {
+      allowed: currentValue.length > 0,
+      reason: currentValue.length > 0 ? 'allowed' : 'value_not_included',
+      requiredValue: requestedValue,
+    }
+  }
+
+  if (kind === 'boolean' || typeof currentValue === 'boolean') {
+    const expected = typeof requestedValue === 'boolean' ? requestedValue : true
+    if (typeof currentValue !== 'boolean') {
+      return {
+        allowed: expected === false,
+        reason: expected === false ? 'allowed' : 'entitlement_missing',
+        requiredValue: expected,
+      }
+    }
+    return {
+      allowed: currentValue === expected,
+      reason: currentValue === expected ? 'allowed' : 'feature_disabled',
+      requiredValue: expected,
+    }
+  }
+
+  if (typeof currentValue === 'string') {
+    if (requestedValue !== undefined) {
+      const target = String(requestedValue)
+      return {
+        allowed: currentValue === target,
+        reason: currentValue === target ? 'allowed' : 'value_mismatch',
+        requiredValue: target,
+      }
+    }
+    return {
+      allowed: currentValue.trim().length > 0,
+      reason: currentValue.trim().length > 0 ? 'allowed' : 'value_mismatch',
+      requiredValue: requestedValue,
+    }
+  }
+
+  if (requestedValue === false) {
+    return { allowed: true, reason: 'allowed', requiredValue: false }
+  }
+  return {
+    allowed: false,
+    reason: 'entitlement_missing',
+    requiredValue: requestedValue !== undefined ? requestedValue : true,
+  }
+}
+
+function extractEntitlementRuntimeContext(state = {}) {
+  const s = state && typeof state === 'object' ? state : {}
+  const resolved = s.entitlements || s.me?.entitlements || s.billing?.entitlements || null
+  const plans = Array.isArray(s.plans)
+    ? s.plans
+    : Array.isArray(s.billing?.monthlyPlans)
+      ? s.billing.monthlyPlans
+      : Array.isArray(s.definition?.pricingPolicy?.monthlyPlans)
+        ? s.definition.pricingPolicy.monthlyPlans
+        : []
+  const rawDefs =
+    s.entitlementDefinitions ||
+    s.billing?.entitlementDefinitions ||
+    s.me?.entitlementDefinitions ||
+    s.catalog ||
+    []
+  const { list: definitions, byKey: defByKey } = normalizeDefinitionsCatalog(rawDefs)
+  const defaultEntitlements =
+    s.defaultEntitlements && typeof s.defaultEntitlements === 'object'
+      ? s.defaultEntitlements
+      : {}
+
+  const isOperator = Boolean(
+    resolved?.isOperator ??
+      (s.me?.isExplicitOperator && !s.me?.isGuest && !String(s.me?.subject || '').startsWith('gst_')),
+  )
+
+  let values = {}
+  if (resolved?.values && typeof resolved.values === 'object') {
+    values = resolved.values
+  } else {
+    for (const def of definitions) {
+      values[def.key] = Array.isArray(def.defaultValue) ? [...def.defaultValue] : def.defaultValue
+    }
+    for (const [k, v] of Object.entries(defaultEntitlements)) {
+      if (isSafeEntitlementKey(k)) {
+        values[k] = Array.isArray(v) ? [...v] : v
+      }
+    }
+    const activePlanId =
+      s.activePlanId ||
+      s.billing?.activeAccount?.activeSubscription?.planId ||
+      null
+    if (activePlanId) {
+      const matched = plans.find((p) => p && p.id === activePlanId)
+      if (matched) {
+        Object.assign(values, normalizePlanEntitlementMap(matched))
+      }
+    }
+  }
+
+  const upgradeTargets =
+    resolved?.upgradeTargets || resolved?.upgradePathByFeature || {}
+
+  return {
+    resolved,
+    plans,
+    definitions,
+    defByKey,
+    defaultEntitlements,
+    values,
+    upgradeTargets,
+    isOperator,
+  }
+}
+
+function findUnlockingPlanInCatalog(plans, key, { requestedValue, currentUsage, kind, defaultEntitlements }) {
+  const sorted = sortPlansByTierOrder(plans)
+  const fallbackVal =
+    defaultEntitlements && Object.prototype.hasOwnProperty.call(defaultEntitlements, key)
+      ? defaultEntitlements[key]
+      : undefined
+  for (const plan of sorted) {
+    const planEnt = normalizePlanEntitlementMap(plan)
+    const candidateVal = Object.prototype.hasOwnProperty.call(planEnt, key)
+      ? planEnt[key]
+      : fallbackVal
+    const check = evaluateSingleEntitlementValue(candidateVal, {
+      requestedValue,
+      currentUsage,
+      kind,
+    })
+    if (check.allowed && candidateVal !== undefined) {
+      return {
+        planId: String(plan.id),
+        planName: String(plan.label || plan.id),
+        value: candidateVal,
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Pure, declarative entitlement decision evaluator driven 100% by resolved server entitlements,
+ * plan catalogs, and developer-declared `entitlementDefinitions`.
+ */
+export function getEntitlementDecision(state, key, opts = {}) {
+  const normalizedOpts =
+    opts !== null && typeof opts === 'object' && !Array.isArray(opts)
+      ? opts
+      : opts !== undefined
+        ? { requestedValue: opts }
+        : {}
+
+  const requestedValue =
+    normalizedOpts.requestedValue !== undefined
+      ? normalizedOpts.requestedValue
+      : normalizedOpts.value
+  const currentUsage = normalizedOpts.currentUsage
+  const ctx = extractEntitlementRuntimeContext(state)
+  const def = ctx.defByKey.get(key) || null
+  const featureLabel = def?.label || String(key || '')
+  const requestedValueLabel =
+    typeof requestedValue === 'string'
+      ? (def?.valueLabels?.[requestedValue] || requestedValue)
+      : null
+  const currentValue =
+    isSafeEntitlementKey(key) && Object.prototype.hasOwnProperty.call(ctx.values, key)
+      ? ctx.values[key]
+      : undefined
+
+  if (ctx.isOperator) {
+    return {
+      allowed: true,
+      reason: 'operator_exempt',
+      key: String(key || ''),
+      currentValue,
+      requiredValue: requestedValue !== undefined ? requestedValue : true,
+      requiredPlanId: null,
+      requiredPlanName: null,
+      upgradeSuggested: false,
+      featureLabel,
+      requestedValueLabel,
+      message: '',
+      definition: def,
+    }
+  }
+
+  const check = evaluateSingleEntitlementValue(currentValue, {
+    requestedValue,
+    currentUsage,
+    kind: def?.kind,
+  })
+
+  if (check.allowed) {
+    return {
+      allowed: true,
+      reason: 'allowed',
+      key: String(key || ''),
+      currentValue,
+      requiredValue: check.requiredValue,
+      requiredPlanId: null,
+      requiredPlanName: null,
+      upgradeSuggested: false,
+      featureLabel,
+      requestedValueLabel,
+      message: '',
+      definition: def,
+    }
+  }
+
+  let requiredPlanId = null
+  let requiredPlanName = null
+
+  if (ctx.plans.length > 0) {
+    const found = findUnlockingPlanInCatalog(ctx.plans, key, {
+      requestedValue,
+      currentUsage,
+      kind: def?.kind,
+      defaultEntitlements: ctx.defaultEntitlements,
+    })
+    if (found) {
+      requiredPlanId = found.planId
+      requiredPlanName = found.planName
+    }
+  }
+
+  if (!requiredPlanId && isSafeEntitlementKey(key)) {
+    const target = Object.prototype.hasOwnProperty.call(ctx.upgradeTargets, key)
+      ? ctx.upgradeTargets[key]
+      : null
+    if (target) {
+      if (
+        typeof requestedValue === 'string' &&
+        target.byValue &&
+        Object.prototype.hasOwnProperty.call(target.byValue, requestedValue)
+      ) {
+        requiredPlanId = target.byValue[requestedValue].planId
+        requiredPlanName = target.byValue[requestedValue].planName
+      } else if (
+        currentUsage !== undefined &&
+        typeof target.value === 'number' &&
+        target.value > 0 &&
+        Number(currentUsage) >= target.value
+      ) {
+        requiredPlanId = null
+        requiredPlanName = null
+      } else {
+        requiredPlanId = target.planId || null
+        requiredPlanName = target.planName || null
+      }
+    }
+  }
+
+  const subjectPhrase = requestedValueLabel
+    ? `「${requestedValueLabel}」（${featureLabel}）`
+    : `「${featureLabel}」`
+  let message = ''
+  if (check.reason === 'limit_reached') {
+    const cap = typeof currentValue === 'number' ? currentValue : 0
+    const unit = def?.unit || ''
+    message = requiredPlanName
+      ? `${featureLabel}已达当前套餐上限（${cap}${unit}），升级至「${requiredPlanName}」即可解锁更高额度。`
+      : `${featureLabel}已达当前套餐上限（${cap}${unit}）。`
+  } else {
+    message = requiredPlanName
+      ? `当前套餐暂未包含${subjectPhrase}，升级至「${requiredPlanName}」即可立即解锁。`
+      : `当前套餐暂未包含${subjectPhrase}，暂无法使用该能力。`
+  }
+
+  return {
+    allowed: false,
+    reason: check.reason,
+    key: String(key || ''),
+    currentValue,
+    requiredValue: check.requiredValue,
+    requiredPlanId,
+    requiredPlanName,
+    upgradeSuggested: Boolean(requiredPlanId),
+    featureLabel,
+    requestedValueLabel,
+    message,
+    definition: def,
+  }
+}
+
+/**
+ * Boolean convenience check over `getEntitlementDecision(state, key, value)`.
+ */
+export function hasEntitlement(state, key, value = undefined) {
+  return Boolean(getEntitlementDecision(state, key, value).allowed)
+}
+
+/**
+ * Declarative entitlement guard for any interactive action or UI control.
+ * When allowed -> invokes `onAllowed(decision)`.
+ * When blocked -> invokes `onBlocked(decision, unlockContext)` AND opens the billing modal
+ * focused on the exact `requiredPlanId` with a contextual unlock banner.
+ */
+export function requireEntitlement(state, key, opts = {}, handlers = {}) {
+  const normalizedOpts =
+    opts !== null && typeof opts === 'object' && !Array.isArray(opts)
+      ? opts
+      : opts !== undefined
+        ? { requestedValue: opts }
+        : {}
+  const mergedHandlers = {
+    onAllowed: handlers?.onAllowed ?? normalizedOpts.onAllowed,
+    onBlocked: handlers?.onBlocked ?? normalizedOpts.onBlocked,
+    openBillingModal: handlers?.openBillingModal ?? normalizedOpts.openBillingModal,
+    autoOpenModal:
+      handlers?.autoOpenModal !== undefined
+        ? handlers.autoOpenModal
+        : normalizedOpts.autoOpenModal !== false,
+    tabsEl: handlers?.tabsEl ?? normalizedOpts.tabsEl ?? null,
+    bodyEl: handlers?.bodyEl ?? normalizedOpts.bodyEl ?? null,
+    modalEl: handlers?.modalEl ?? normalizedOpts.modalEl ?? null,
+    modalProps: handlers?.modalProps ?? normalizedOpts.modalProps ?? null,
+  }
+
+  const decision = getEntitlementDecision(state, key, normalizedOpts)
+  if (decision.allowed) {
+    mergedHandlers.onAllowed?.(decision)
+    return { allowed: true, decision, unlockContext: null }
+  }
+
+  const unlockContext = {
+    featureKey: decision.key,
+    featureLabel: decision.featureLabel,
+    requestedValue: decision.requiredValue,
+    requestedValueLabel: decision.requestedValueLabel,
+    reason: decision.reason,
+    requiredPlanId: decision.requiredPlanId,
+    requiredPlanName: decision.requiredPlanName,
+    message: decision.message,
+    decision,
+  }
+
+  mergedHandlers.onBlocked?.(decision, unlockContext)
+
+  if (mergedHandlers.autoOpenModal) {
+    const openFn = mergedHandlers.openBillingModal || registeredAdapters.openBillingModal
+    if (typeof openFn === 'function') {
+      openFn({
+        tab: 'wallet',
+        highlightPlanId: decision.requiredPlanId,
+        unlockContext,
+        decision,
+      })
+    } else if (typeof document !== 'undefined') {
+      const modalEl = mergedHandlers.modalEl || document.getElementById?.('credits-modal') || null
+      const tabsEl = mergedHandlers.tabsEl || document.getElementById?.('credits-modal-tabs') || null
+      const bodyEl = mergedHandlers.bodyEl || document.getElementById?.('credits-modal-body') || null
+      if (modalEl?.classList?.remove) {
+        modalEl.classList.remove('hidden')
+      }
+      if (tabsEl && bodyEl && typeof registeredAdapters.renderBillingModal === 'function') {
+        registeredAdapters.renderBillingModal({
+          tabsEl,
+          bodyEl,
+          activeTab: 'wallet',
+          billing: state?.billing || null,
+          credits: state?.credits || null,
+          definition: state?.definition || null,
+          selectedOrgId: state?.selectedOrgId || null,
+          orgUsage: state?.orgUsage || null,
+          highlightPlanId: decision.requiredPlanId,
+          unlockContext,
+          ...(mergedHandlers.modalProps || {}),
+        })
+      }
+    }
+  }
+
+  return { allowed: false, decision, unlockContext }
+}
+
+/**
+ * Pure declarative formatter that turns any plan's `entitlements` + `featureHighlights`
+ * and optional `catalog` (`EntitlementDefinition[]`) into crisp UI badge descriptors.
+ */
+export function formatPlanEntitlementBadges(plan, catalog = [], options = {}) {
+  if (!plan || typeof plan !== 'object') return []
+  const includeDisabled = Boolean(options?.includeDisabled)
+  const { list: defList, byKey: defByKey } = normalizeDefinitionsCatalog(catalog)
+  const entMap = normalizePlanEntitlementMap(plan)
+
+  const orderedKeys = []
+  const seenKeys = new Set()
+  for (const def of defList) {
+    if (Object.prototype.hasOwnProperty.call(entMap, def.key)) {
+      orderedKeys.push(def.key)
+      seenKeys.add(def.key)
+    }
+  }
+  for (const key of Object.keys(entMap)) {
+    if (!seenKeys.has(key)) {
+      orderedKeys.push(key)
+      seenKeys.add(key)
+    }
+  }
+
+  const badges = []
+  const seenTexts = new Set()
+
+  for (const key of orderedKeys) {
+    const value = entMap[key]
+    const def = defByKey.get(key) || null
+    const label = def?.label || key
+
+    if (typeof value === 'boolean') {
+      if (!value && !includeDisabled) continue
+      const text = value ? label : `${label}: 未包含`
+      if (!seenTexts.has(text)) {
+        seenTexts.add(text)
+        badges.push({
+          key,
+          kind: 'boolean',
+          label,
+          valueText: value ? '已包含' : '未包含',
+          text,
+          tone: value ? 'included' : 'muted',
+          unlocked: value,
+          isHighlight: false,
+        })
+      }
+      continue
+    }
+
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      const unit = def?.unit || ''
+      const valueText = value === 0 ? '不限' : `${value}${unit}`
+      const text = `${label}: ${valueText}`
+      if (!seenTexts.has(text)) {
+        seenTexts.add(text)
+        badges.push({
+          key,
+          kind: 'limit',
+          label,
+          valueText,
+          text,
+          tone: value === 0 ? 'unlimited' : 'limit',
+          unlocked: true,
+          isHighlight: false,
+        })
+      }
+      continue
+    }
+
+    if (Array.isArray(value)) {
+      if (value.length === 0 && !includeDisabled) continue
+      const mapped = value.map((item) => def?.valueLabels?.[item] || String(item))
+      const valueText = mapped.join(' / ')
+      const text = valueText ? `${label}: ${valueText}` : `${label}: 未包含`
+      if (!seenTexts.has(text)) {
+        seenTexts.add(text)
+        badges.push({
+          key,
+          kind: 'enum_set',
+          label,
+          valueText,
+          text,
+          tone: value.length > 0 ? 'included' : 'muted',
+          unlocked: value.length > 0,
+          isHighlight: false,
+        })
+      }
+      continue
+    }
+
+    if (typeof value === 'string' && value.trim()) {
+      const valueText = def?.valueLabels?.[value] || value.trim()
+      const text = `${label}: ${valueText}`
+      if (!seenTexts.has(text)) {
+        seenTexts.add(text)
+        badges.push({
+          key,
+          kind: 'string',
+          label,
+          valueText,
+          text,
+          tone: 'included',
+          unlocked: true,
+          isHighlight: false,
+        })
+      }
+    }
+  }
+
+  const highlights = Array.isArray(plan.featureHighlights) ? plan.featureHighlights : []
+  highlights.forEach((rawText, idx) => {
+    const text = String(rawText || '').trim()
+    if (!text || seenTexts.has(text)) return
+    seenTexts.add(text)
+    badges.push({
+      key: `highlight:${idx}`,
+      kind: 'highlight',
+      label: text,
+      valueText: '',
+      text,
+      tone: 'highlight',
+      unlocked: true,
+      isHighlight: true,
+    })
+  })
+
+  return badges
+}
+
 /**
  * Pure headless formatter for monthly / recurring plan cards from server catalog.
  */
@@ -237,6 +884,8 @@ export function formatPlanCards({
   allowSimulated = false,
   currency = 'CNY',
   periodLabel = '月',
+  entitlementDefinitions = [],
+  highlightPlanId = null,
 } = {}) {
   if (!Array.isArray(plans) || plans.length === 0) return []
   const cpy = Number(creditsPerYuan || 100) || 100
@@ -245,6 +894,7 @@ export function formatPlanCards({
     .filter((p) => p && p.id)
     .map((plan) => {
       const isCurrent = Boolean(activeSubscription && activeSubscription.planId === plan.id)
+      const isHighlighted = Boolean(highlightPlanId && String(plan.id) === String(highlightPlanId))
       const priceCredits = Number(plan.priceCredits || 0)
       const monthlyTokens = Number(plan.monthlyTokens || 0)
       const priceShort = formatYuanShort(priceCredits, cpy)
@@ -273,7 +923,11 @@ export function formatPlanCards({
         quotaLabel,
         waiveOutcomeFee: Boolean(plan.waiveOutcomeFee),
         allowImmediateUpload: Boolean(plan.allowImmediateUpload),
+        entitlements: normalizePlanEntitlementMap(plan),
+        featureHighlights: Array.isArray(plan.featureHighlights) ? [...plan.featureHighlights] : [],
+        entitlementBadges: formatPlanEntitlementBadges(plan, entitlementDefinitions),
         isCurrent,
+        isHighlighted,
         disabled: !canManageActive,
         ctaLabel,
         ctaVariant: isCurrent ? 'secondary' : 'primary',
@@ -782,16 +1436,35 @@ export function renderCommercePlanGrid(
 
   const grid = makeEl('div', 'billing-plan-grid')
   for (const plan of planCards) {
-    const card = makeEl('article', `billing-plan-card${plan.isCurrent ? ' is-current' : ''}`)
+    const card = makeEl(
+      'article',
+      `billing-plan-card${plan.isCurrent ? ' is-current' : ''}${plan.isHighlighted ? ' is-highlighted' : ''}`,
+    )
+    card.dataset.planId = plan.id
+    if (plan.isHighlighted) {
+      card.dataset.highlighted = 'true'
+    }
     const top = makeEl('div', 'billing-plan-top')
     const titleEl = makeEl('div', 'billing-plan-title', plan.label)
     if (plan.isCurrent) {
       titleEl.appendChild(makeEl('span', 'billing-plan-current', '使用中'))
+    } else if (plan.isHighlighted) {
+      titleEl.appendChild(makeEl('span', 'billing-plan-recommended', '推荐升级'))
     }
     top.append(titleEl, makeEl('div', 'billing-plan-price', plan.priceFormatted))
 
     const quota = makeEl('div', 'billing-plan-quota', plan.quotaLabel)
     const desc = makeEl('p', 'billing-plan-summary', plan.summary)
+
+    let badgesWrap = null
+    if (Array.isArray(plan.entitlementBadges) && plan.entitlementBadges.length > 0) {
+      badgesWrap = makeEl('div', 'billing-plan-entitlements')
+      for (const badge of plan.entitlementBadges) {
+        const pill = makeEl('span', `billing-entitlement-badge is-${badge.tone || 'included'}`, badge.text)
+        pill.dataset.entitlementKey = badge.key
+        badgesWrap.appendChild(pill)
+      }
+    }
 
     const btn = makeEl(
       'button',
@@ -811,7 +1484,11 @@ export function renderCommercePlanGrid(
       }
     })
 
-    card.append(top, quota, desc, btn)
+    if (badgesWrap) {
+      card.append(top, quota, badgesWrap, desc, btn)
+    } else {
+      card.append(top, quota, desc, btn)
+    }
     grid.appendChild(card)
   }
   containerEl.appendChild(grid)
@@ -983,6 +1660,31 @@ export function createCommerceKit({
       canManageActive,
       allowSimulated: overrides.allowSimulated ?? caps.allowSimulatedTopUp,
       currency: caps.currency,
+      entitlementDefinitions:
+        overrides.entitlementDefinitions ??
+        s.entitlementDefinitions ??
+        s.billing?.entitlementDefinitions ??
+        s.me?.entitlementDefinitions ??
+        [],
+      highlightPlanId: overrides.highlightPlanId ?? null,
+    })
+  }
+
+  function hasEntitlementForState(key, value = undefined, overrides = {}) {
+    const s = { ...readState(), ...overrides }
+    return hasEntitlement(s, key, value)
+  }
+
+  function getEntitlementDecisionForState(key, opts = {}, overrides = {}) {
+    const s = { ...readState(), ...overrides }
+    return getEntitlementDecision(s, key, opts)
+  }
+
+  function requireEntitlementForState(key, opts = {}, handlers = {}, overrides = {}) {
+    const s = { ...readState(), ...overrides }
+    return requireEntitlement(s, key, opts, {
+      openBillingModal: resolveAdapter('openBillingModal'),
+      ...handlers,
     })
   }
 
@@ -1188,6 +1890,10 @@ export function createCommerceKit({
     subscribe,
     getCapabilities,
     getEntitlementState,
+    hasEntitlement: hasEntitlementForState,
+    getEntitlementDecision: getEntitlementDecisionForState,
+    requireEntitlement: requireEntitlementForState,
+    formatPlanEntitlementBadges,
     getBillingTabs,
     getPlanCards,
     getQuotaState,

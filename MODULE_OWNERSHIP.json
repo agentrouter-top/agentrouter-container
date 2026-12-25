@@ -226,11 +226,12 @@
             "apps/container-runtime/server/domains/billing/**",
             "apps/container-runtime/server/routes/billing.ts",
             "apps/container-runtime/server/payment.ts",
+            "apps/container-runtime/test/entitlements-module.test.ts",
             "apps/container-runtime/test/unified-billing.test.ts",
             "apps/container-runtime/test/usage-quota.test.ts",
             "apps/container-runtime/test/traffic-tree-billing.test.ts"
           ],
-          "testCmd": "npx vitest run apps/container-runtime/test/unified-billing.test.ts apps/container-runtime/test/usage-quota.test.ts"
+          "testCmd": "npx vitest run apps/container-runtime/test/entitlements-module.test.ts apps/container-runtime/test/unified-billing.test.ts apps/container-runtime/test/usage-quota.test.ts"
         },
         {
           "id": "server-domain-spaces",
@@ -340,13 +341,14 @@
         },
         {
           "id": "protocol-contracts",
-          "title": "Container Protocol Contracts (actors, annotations, bridge, cards, catalog)",
+          "title": "Container Protocol Contracts (actors, annotations, bridge, cards, catalog, entitlements)",
           "paths": [
             "packages/container-protocol/src/actors.ts",
             "packages/container-protocol/src/annotations.ts",
             "packages/container-protocol/src/bridge.ts",
             "packages/container-protocol/src/cards.ts",
             "packages/container-protocol/src/catalog.ts",
+            "packages/container-protocol/src/entitlements.ts",
             "packages/container-protocol/tsconfig.json",
             "packages/container-protocol/test/**"
           ],
