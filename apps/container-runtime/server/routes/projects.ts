@@ -3,6 +3,17 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
 import { z } from 'zod'
 import { SafeRelativePathSchema, SandboxAreaSchema } from '@agentrouter-top/container-protocol'
+import {
+  buildStarterReadmeMarkdown,
+  countOwnerPersonalSpaceFiles,
+  diffProjectRepoVersion,
+  enrichProjectsForList,
+  getProjectReadme,
+  listProjectRepoVersions,
+  restoreProjectRepoVersion,
+  withPreviewKind,
+  writeProjectReadme,
+} from '../domains/personal-space/index.ts'
 import { HttpError } from '../errors.ts'
 import { emitIntakeSubmittedTelemetry } from '../telemetry.ts'
 import {
@@ -111,31 +122,133 @@ export async function tryRouteCustomerProjects(
   url: URL,
   req: IncomingMessage,
   res: ServerResponse,
+  routeOptions: { isV5AliasRoute?: boolean } = {},
 ): Promise<boolean> {
   const { config, store, accessGate } = ctx
   const { identity, subject, isGuest, isOperator, isExplicitOperator, access } = customer
     if (method === 'GET' && pathname === '/api/container/v1/projects') {
-      const [projects, projectQuota] = await Promise.all([
-        store.listProjectsForAccess(access),
-        store.getProjectQuotaForAccess(access),
-      ])
+      const rawProjects = await store.listProjectsForAccess(access)
+      const projectQuota = await store.getProjectQuotaForAccess(access)
+      const projects = await enrichProjectsForList(store, rawProjects, access)
       sendJson(res, 200, { projects, projectQuota })
       return true
     }
 
     if (method === 'POST' && pathname === '/api/container/v1/projects') {
       try {
-        const created = await store.createProject(access, await readJsonBody(req), identity.name)
+        const rawBody = await readJsonBody(req)
+        const rawObj =
+          rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+            ? (rawBody as Record<string, unknown>)
+            : null
+
+        const description =
+          typeof rawObj?.description === 'string' && rawObj.description.trim()
+            ? rawObj.description.trim().slice(0, 4000)
+            : undefined
+        const initialPrompt =
+          typeof rawObj?.initialPrompt === 'string' && rawObj.initialPrompt.trim()
+            ? rawObj.initialPrompt.trim().slice(0, 4000)
+            : undefined
+        const zeroFile = rawObj?.zeroFile === true
+        const explicitInitReadme =
+          typeof rawObj?.initReadme === 'boolean' ? rawObj.initReadme : undefined
+
+        let createPayload: unknown = rawBody
+        if (rawObj && (description !== undefined || initialPrompt !== undefined || zeroFile)) {
+          const baseIntake =
+            rawObj.intakeData &&
+            typeof rawObj.intakeData === 'object' &&
+            !Array.isArray(rawObj.intakeData)
+              ? (rawObj.intakeData as Record<string, unknown>)
+              : {}
+          createPayload = {
+            ...rawObj,
+            intakeData: {
+              ...baseIntake,
+              ...(description !== undefined && baseIntake.description === undefined
+                ? { description }
+                : {}),
+              ...(initialPrompt !== undefined && baseIntake.initialPrompt === undefined
+                ? { initialPrompt }
+                : {}),
+              ...(zeroFile && baseIntake.zeroFile === undefined ? { zeroFile: true } : {}),
+            },
+          }
+        }
+
+        const created = await store.createProject(access, createPayload, identity.name)
+
+        const hasStarterTemplate = Boolean(rawObj?.starterTemplate)
+        const intakeEntry =
+          created.project.intakeData && typeof created.project.intakeData.entry === 'string'
+            ? created.project.intakeData.entry
+            : undefined
+        const isLegacyBlankOrFinance =
+          intakeEntry === 'finance_starter' || intakeEntry === 'blank_project'
+
+        const shouldInitReadme =
+          explicitInitReadme === false
+            ? false
+            : hasStarterTemplate || isLegacyBlankOrFinance
+              ? false
+              : Boolean(
+                  routeOptions.isV5AliasRoute ||
+                    explicitInitReadme === true ||
+                    zeroFile ||
+                    description !== undefined ||
+                    initialPrompt !== undefined,
+                )
+
+        let readmeMeta: { fileId: string; version: string; updatedAt: string } | null = null
+        if (shouldInitReadme) {
+          const personalFileCount = await countOwnerPersonalSpaceFiles(store, subject)
+          const starterMarkdown = buildStarterReadmeMarkdown({
+            title: created.project.title,
+            description,
+            initialPrompt,
+            personalFileCount,
+            zeroFile: zeroFile || personalFileCount === 0,
+          })
+          const written = await writeProjectReadme(store, {
+            projectId: created.project.id,
+            expectedAccess: access,
+            rawBody: {
+              markdown: starterMarkdown,
+              version: 'v0.1',
+              summary:
+                zeroFile || personalFileCount === 0
+                  ? '零参考件直接立项，初始化工程仓库与 README.md'
+                  : '初始化工程仓库与项目简报 README.md',
+              createSnapshot: true,
+            },
+            createdBy: 'system',
+          })
+          readmeMeta = {
+            fileId: written.fileId,
+            version: written.version,
+            updatedAt: written.updatedAt,
+          }
+        }
+
+        const responseProject = readmeMeta
+          ? ((await enrichProjectsForList(store, [created.project], access))[0] ?? created.project)
+          : created.project
+
         sendJson(
           res,
           201,
           created.starterFile
             ? {
-                project: created.project,
+                project: responseProject,
                 starterFile: created.starterFile,
                 openingEvent: created.openingEvent,
+                ...(readmeMeta ? { readme: readmeMeta } : {}),
               }
-            : { project: created.project },
+            : {
+                project: responseProject,
+                ...(readmeMeta ? { readme: readmeMeta } : {}),
+              },
         )
       } catch (err) {
         if (err instanceof HttpError && err.code === 'active_project_limit_reached') {
@@ -156,7 +269,7 @@ export async function tryRouteCustomerProjects(
 
     if (method === 'GET' && rest === '') {
       const project = await store.getProjectOrThrow(projectId, access)
-      const files = await store.listProjectFiles(projectId, access)
+      const files = (await store.listProjectFiles(projectId, access)).map(withPreviewKind)
       const eventsPage = await store.getEvents(projectId, {
         afterSeq: 0,
         limit: 200,
@@ -164,6 +277,66 @@ export async function tryRouteCustomerProjects(
       })
       const { annotations } = await store.listAnnotations(projectId, {}, access)
       sendJson(res, 200, { project, files, events: eventsPage.events, annotations })
+      return true
+    }
+
+    if (method === 'GET' && rest === '/readme') {
+      const result = await getProjectReadme(store, projectId, access)
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'PUT' && rest === '/readme') {
+      const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 4 * 1024 * 1024))
+      const rawBody = await readJsonBody(req, jsonLimit)
+      const result = await writeProjectReadme(store, {
+        projectId,
+        expectedAccess: access,
+        rawBody,
+        createdBy: 'customer',
+      })
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'GET' && rest === '/versions') {
+      const result = await listProjectRepoVersions(store, projectId, access)
+      sendJson(res, 200, result)
+      return true
+    }
+
+    const versionDiffMatch = rest.match(/^\/versions\/([^/]+)\/diff$/)
+    if (method === 'GET' && versionDiffMatch) {
+      const versionId = decodePathParam(versionDiffMatch[1]!)
+      const compareTo = url.searchParams.get('compareTo')
+      const result = await diffProjectRepoVersion(store, projectId, versionId, compareTo, access)
+      sendJson(res, 200, result)
+      return true
+    }
+
+    const versionRestoreMatch = rest.match(/^\/versions\/([^/]+)\/restore$/)
+    if (method === 'POST' && versionRestoreMatch) {
+      const versionId = decodePathParam(versionRestoreMatch[1]!)
+      const result = await restoreProjectRepoVersion(store, projectId, versionId, access, {
+        writeReadme: async (opts) => {
+          const written = await writeProjectReadme(store, {
+            projectId: opts.projectId,
+            expectedAccess: opts.expectedAccess,
+            rawBody: {
+              markdown: opts.markdown,
+              summary: opts.summary,
+              createSnapshot: true,
+            },
+            createdBy: opts.createdBy,
+          })
+          return {
+            fileId: written.fileId,
+            version: written.version,
+            snapshot: written.snapshot,
+          }
+        },
+      })
+      sendJson(res, 201, result)
       return true
     }
 
@@ -298,7 +471,7 @@ export async function tryRouteCustomerProjects(
     }
 
     if (method === 'GET' && rest === '/files') {
-      const files = await store.listProjectFiles(projectId, access)
+      const files = (await store.listProjectFiles(projectId, access)).map(withPreviewKind)
       sendJson(res, 200, { files })
       return true
     }

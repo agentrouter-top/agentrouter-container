@@ -20,6 +20,7 @@ import {
   type RouteContext,
 } from './routes/helpers.ts'
 import { tryRouteOperator } from './routes/operator.ts'
+import { tryRoutePersonalSpaceAndAliases } from './routes/personal-space.ts'
 import { tryRouteCustomerProjects } from './routes/projects.ts'
 import { tryRouteAdminTelemetry, tryRoutePublicSignals } from './routes/signals.ts'
 import { tryRouteAdminSpaces, tryRouteCustomerSpacesAndVault } from './routes/spaces.ts'
@@ -103,6 +104,10 @@ export function createContainerRuntimeServer(options: {
       if (pathname.startsWith('/api/bridge/v1')) {
         auth.requireBridgeAuth(req)
         await routeBridge(ctx, method, pathname, url, req, res)
+        return
+      }
+
+      if (await tryRoutePersonalSpaceAndAliases(ctx, method, pathname, url, req, res)) {
         return
       }
 
