@@ -184,6 +184,15 @@
           "testCmd": "npx vitest run apps/container-runtime/test/unified-billing.test.ts apps/container-runtime/test/usage-quota.test.ts"
         },
         {
+          "id": "web-app-kit",
+          "title": "Reusable Recipe-Agnostic App UI Kit (Drop Upload, Storefront Engine, Commerce & Canvas Registry)",
+          "paths": [
+            "apps/container-runtime/web/kit/**",
+            "apps/container-runtime/test/uikit-*.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/uikit-*.test.ts"
+        },
+        {
           "id": "web-app-shell",
           "title": "Web App Shell, Shared Client State & API Client",
           "paths": [

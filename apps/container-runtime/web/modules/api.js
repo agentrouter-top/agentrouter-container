@@ -352,6 +352,89 @@ export async function instantCheckProjectFiles(projectId, items) {
   )
 }
 
+export async function presignProjectFile(projectId, fileOrMeta, prefix = null, options = {}) {
+  const isPlainMeta =
+    Boolean(fileOrMeta) &&
+    typeof fileOrMeta === 'object' &&
+    !('size' in fileOrMeta) &&
+    ('filename' in fileOrMeta || 'bytes' in fileOrMeta)
+  const mergedOptions = isPlainMeta
+    ? {
+        filename: fileOrMeta.filename,
+        relativePath: fileOrMeta.relativePath,
+        sha256: fileOrMeta.sha256,
+        area: fileOrMeta.area,
+        ...options,
+      }
+    : options
+  const meta = resolveProjectUploadMeta(
+    isPlainMeta
+      ? {
+          name: mergedOptions.filename,
+          size: fileOrMeta.bytes,
+          type: fileOrMeta.mimeType,
+        }
+      : fileOrMeta,
+    prefix,
+    mergedOptions,
+  )
+  const payload = {
+    filename: meta.filename,
+    relativePath: meta.relativePath,
+    mimeType: meta.mimeType,
+    bytes: meta.bytes,
+    ...(mergedOptions.sha256 ? { sha256: String(mergedOptions.sha256).toLowerCase() } : {}),
+    ...(mergedOptions.area ? { area: String(mergedOptions.area) } : {}),
+  }
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/files/presign`, {
+    method: 'POST',
+    ...(mergedOptions.signal ? { signal: mergedOptions.signal } : {}),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function completePresignedProjectFile(
+  projectId,
+  { uploadToken, sha256 } = {},
+  options = {},
+) {
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/presign/complete`,
+    {
+      method: 'POST',
+      ...(options.signal ? { signal: options.signal } : {}),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        uploadToken: String(uploadToken || ''),
+        ...(sha256 ? { sha256: String(sha256).toLowerCase() } : {}),
+      }),
+    },
+  )
+}
+
+const VALID_INTAKE_NOTIFY_ENTRIES = new Set(['concierge_drop', 'drop', 'workspace'])
+
+export async function notifyProjectIntake(
+  projectId,
+  { batchId, fileCount = 0, totalBytes = 0, entry = 'concierge_drop' } = {},
+) {
+  const safeBatchId = String(batchId || '').trim() || generateIdempotencyKey('intake')
+  const safeFileCount = Math.max(0, Math.min(100_000, Math.floor(Number(fileCount) || 0)))
+  const safeTotalBytes = Math.max(0, Math.floor(Number(totalBytes) || 0))
+  const safeEntry = VALID_INTAKE_NOTIFY_ENTRIES.has(entry) ? entry : 'concierge_drop'
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/intake-notify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      batchId: safeBatchId,
+      fileCount: safeFileCount,
+      totalBytes: safeTotalBytes,
+      entry: safeEntry,
+    }),
+  })
+}
+
 export async function uploadProjectFile(projectId, file, prefix = null, options = {}) {
   const { filename: safeName, relativePath: relPath, mimeType } = resolveProjectUploadMeta(
     file,
