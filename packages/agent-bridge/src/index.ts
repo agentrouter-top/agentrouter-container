@@ -1,6 +1,7 @@
 export * from './client.ts'
 export * from './path-safety.ts'
 export * from './sandbox.ts'
+export * from './fetch-cache.ts'
 export * from './heartbeat.ts'
 export * from './store-heartbeat.ts'
 export * from './edge-filter.ts'
