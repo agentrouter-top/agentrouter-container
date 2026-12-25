@@ -537,4 +537,122 @@ describe('XuZhang V5 Full Integration (FE-1..FE-5 + /share/:token SPA fallback)'
     expect(observerCallbackCount).toBe(0)
     integration.destroy()
   })
+
+  it('prevents openRigidA4Doc re-mount loops on canvas-tab-change and collapses rail on xuzhang:rail-toggle', () => {
+    const nodes = new Map<string, FakeNode>()
+    const reg = (id: string, classes: string[] = []) => {
+      const n = new FakeNode(id, classes)
+      nodes.set(id, n)
+      return n
+    }
+
+    const body = reg('body')
+    const app = reg('app', ['v5-shell-active'])
+    const mounts = reg('v5-workroom-mounts')
+    const shellRoot = reg('v5-shell-root')
+    const canvasBody = reg('v5-shell-canvas-body')
+    const spaceRail = reg('v5-space-rail')
+    const mainViewport = reg('v5-shell-main-viewport')
+    const viewportHost = reg('v5-shell-viewport-host', ['is-yielded'])
+    viewportHost.dataset.v5ViewportMode = 'yield'
+    const toastHost = reg('v5-shell-toast-host')
+    const canvasRoot = reg('v5-canvas-root')
+    const swarmRoot = reg('v5-swarm-root', ['hidden'])
+    const streamRoot = reg('v5-stream-root')
+
+    body.appendChild(app)
+    app.appendChild(mounts)
+    mounts.appendChild(shellRoot)
+    mainViewport.appendChild(viewportHost)
+    mainViewport.appendChild(toastHost)
+    mounts.appendChild(canvasRoot)
+    mounts.appendChild(swarmRoot)
+    mounts.appendChild(streamRoot)
+
+    const fakeDoc = {
+      body,
+      getElementById: (id: string) => nodes.get(id) ?? null,
+      createElement: () => new FakeNode('v5-extras-viewport-mount'),
+    }
+
+    const listeners = new Map<string, Set<(e: unknown) => void>>()
+    const fakeWin = {
+      addEventListener: (type: string, fn: (e: unknown) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type)!.add(fn)
+      },
+      removeEventListener: (type: string, fn: (e: unknown) => void) => {
+        listeners.get(type)?.delete(fn)
+      },
+      dispatchEvent: (evt: { type: string; detail?: unknown }) => {
+        for (const fn of listeners.get(evt.type) ?? []) fn(evt)
+        return true
+      },
+    }
+
+    let resolvedDocFile: { id: string } | null = null
+    let shellSyncCount = 0
+    const openRigidA4Doc = vi.fn(() => {
+      resolvedDocFile = { id: 'fil_primary_1' }
+      fakeWin.dispatchEvent({
+        type: 'xuzhang:canvas-tab-change',
+        detail: { tab: 'doc', projectId: 'prj_doc_1', file: resolvedDocFile },
+      })
+    })
+
+    state.layer = 'workroom'
+    state.activeSpace = 'repo'
+    state.activeLeftTab = 'doc'
+    state.activePreviewFile = null
+    syncChatAndPreviewProject({
+      project: { id: 'prj_doc_1', title: 'Doc Loop Regression' },
+      files: [],
+      annotations: [],
+      masterDoc: null,
+    })
+
+    const integration = createV5Integration(
+      {
+        v5Shell: {
+          sync: () => {
+            shellSyncCount += 1
+            canvasBody.classList.toggle('is-tree-collapsed', Boolean(state.railCollapsed))
+            spaceRail.classList.toggle('is-collapsed', Boolean(state.railCollapsed))
+          },
+        },
+        v5Extras: { sync: () => {}, getActiveOverlay: () => null },
+        workspaceCanvas: {
+          getV5Canvas: () => ({
+            openBrief: vi.fn(),
+            openRigidA4Doc,
+            openVersions: vi.fn(),
+            getState: () => ({ view: 'doc', file: resolvedDocFile }),
+          }),
+        },
+        v5Stream: { syncFromState: vi.fn() },
+      },
+      { doc: fakeDoc, win: fakeWin },
+    )
+
+    integration.mount()
+    // Calling sync repeatedly with state.activePreviewFile === null must NOT re-invoke openRigidA4Doc!
+    integration.sync()
+    integration.sync()
+    expect(openRigidA4Doc).toHaveBeenCalledTimes(1)
+
+    // xuzhang:rail-toggle from FE-5 Plans immediately collapses & restores the rail via shell.sync()
+    const beforeSyncs = shellSyncCount
+    fakeWin.dispatchEvent({ type: 'xuzhang:rail-toggle', detail: { collapsed: true } })
+    expect(state.railCollapsed).toBe(true)
+    expect(canvasBody.classList.contains('is-tree-collapsed')).toBe(true)
+    expect(spaceRail.classList.contains('is-collapsed')).toBe(true)
+    expect(shellSyncCount).toBeGreaterThan(beforeSyncs)
+
+    fakeWin.dispatchEvent({ type: 'xuzhang:rail-toggle', detail: { collapsed: false } })
+    expect(state.railCollapsed).toBe(false)
+    expect(canvasBody.classList.contains('is-tree-collapsed')).toBe(false)
+    expect(spaceRail.classList.contains('is-collapsed')).toBe(false)
+
+    integration.destroy()
+  })
 })

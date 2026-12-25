@@ -38,6 +38,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
   let extrasOverlayObserver = null
   let syncingAccountPopover = false
   let syncingShellAnchors = false
+  let lastObservedExtrasOverlay = null
 
   function setClass(el, cls, want) {
     if (!el?.classList) return false
@@ -140,15 +141,30 @@ export function createV5Integration(ctx = {}, opts = {}) {
   function ensureCanvasLoadedForActiveTab(projectId, tab) {
     const canvas = getCanvas()
     if (!canvas || !projectId) return
-    const activeFileId = state.activePreviewFile?.id || ''
-    const desiredKey = `${projectId}:${tab}:${tab === 'doc' ? activeFileId : ''}`
+    const currentCanvasState = canvas.getState?.()
+    const effectiveFileId =
+      tab === 'doc'
+        ? state.activePreviewFile?.id || currentCanvasState?.file?.id || ''
+        : ''
+    const desiredKey = `${projectId}:${tab}:${effectiveFileId}`
     if (lastCanvasLoadKey === desiredKey) return
 
-    const currentCanvasState = canvas.getState?.()
     if (
       tab === 'brief' &&
       currentCanvasState?.view === 'brief' &&
       lastCanvasLoadKey.startsWith(`${projectId}:brief:`)
+    ) {
+      lastCanvasLoadKey = desiredKey
+      return
+    }
+
+    if (
+      tab === 'doc' &&
+      currentCanvasState?.view === 'doc' &&
+      ((!state.activePreviewFile?.id && Boolean(currentCanvasState?.file?.id)) ||
+        (Boolean(state.activePreviewFile?.id) &&
+          currentCanvasState?.file?.id === state.activePreviewFile.id)) &&
+      lastCanvasLoadKey.startsWith(`${projectId}:doc:`)
     ) {
       lastCanvasLoadKey = desiredKey
       return
@@ -164,7 +180,11 @@ export function createV5Integration(ctx = {}, opts = {}) {
     }
   }
 
-  function syncSurfaceVisibility({ skipShellSync = false, skipExtrasSync = false } = {}) {
+  function syncSurfaceVisibility({
+    skipShellSync = false,
+    skipExtrasSync = false,
+    skipCanvasLoad = false,
+  } = {}) {
     if (syncing) return
     syncing = true
     try {
@@ -252,7 +272,9 @@ export function createV5Integration(ctx = {}, opts = {}) {
       } else {
         setClass(swarmRoot, 'hidden', true)
         setClass(canvasRoot, 'hidden', false)
-        ensureCanvasLoadedForActiveTab(previewProjectId, tab)
+        if (!skipCanvasLoad) {
+          ensureCanvasLoadedForActiveTab(previewProjectId, tab)
+        }
       }
     } finally {
       extrasOverlayObserver?.takeRecords?.()
@@ -348,7 +370,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       const fid = detail.file?.id || ''
       lastCanvasLoadKey = `${pid}:${detail.tab}:${detail.tab === 'doc' ? fid : ''}`
     }
-    syncSurfaceVisibility({ skipShellSync: true })
+    syncSurfaceVisibility({ skipShellSync: true, skipCanvasLoad: true })
   }
 
   function handleVersionRestored() {
@@ -357,11 +379,23 @@ export function createV5Integration(ctx = {}, opts = {}) {
   }
 
   function handleStateSync() {
-    syncSurfaceVisibility({ skipShellSync: true })
+    syncSurfaceVisibility({ skipShellSync: true, skipCanvasLoad: true })
+  }
+
+  function handleRailToggle(evt) {
+    if (evt?.detail && typeof evt.detail.collapsed === 'boolean') {
+      state.railCollapsed = evt.detail.collapsed
+    }
+    setClass(getEl('v5-shell-canvas-body'), 'is-tree-collapsed', Boolean(state.railCollapsed))
+    setClass(getEl('v5-space-rail'), 'is-collapsed', Boolean(state.railCollapsed))
+    if (!syncing) {
+      syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: false, skipCanvasLoad: true })
+    }
   }
 
   function handleExtrasOverlayTrigger() {
-    syncSurfaceVisibility({ skipShellSync: true, skipExtrasSync: true })
+    lastObservedExtrasOverlay = getExtras()?.getActiveOverlay?.() || null
+    syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: true, skipCanvasLoad: true })
   }
 
   function wrapExtrasOverlayMethods() {
@@ -437,7 +471,14 @@ export function createV5Integration(ctx = {}, opts = {}) {
           ? records.some((r) => !(r.target === extrasMount && r.attributeName === 'class'))
           : true
         if (!relevant) return
-        syncSurfaceVisibility({ skipShellSync: true, skipExtrasSync: true })
+        const nextOverlay = getExtras()?.getActiveOverlay?.() || null
+        const overlayChanged = nextOverlay !== lastObservedExtrasOverlay
+        lastObservedExtrasOverlay = nextOverlay
+        syncSurfaceVisibility({
+          skipShellSync: !overlayChanged,
+          skipExtrasSync: true,
+          skipCanvasLoad: true,
+        })
       })
       extrasOverlayObserver.observe(extrasMount, {
         childList: true,
@@ -464,6 +505,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       win.addEventListener('xuzhang:canvas-tab-change', handleCanvasTabChange)
       win.addEventListener('xuzhang:version-restored', handleVersionRestored)
       win.addEventListener('xuzhang:v5-state-sync', handleStateSync)
+      win.addEventListener('xuzhang:rail-toggle', handleRailToggle)
       win.addEventListener('xuzhang:open-plans', handleExtrasOverlayTrigger)
       win.addEventListener('xuzhang:open-preferences', handleExtrasOverlayTrigger)
     }
@@ -516,6 +558,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       win.removeEventListener('xuzhang:canvas-tab-change', handleCanvasTabChange)
       win.removeEventListener('xuzhang:version-restored', handleVersionRestored)
       win.removeEventListener('xuzhang:v5-state-sync', handleStateSync)
+      win.removeEventListener('xuzhang:rail-toggle', handleRailToggle)
       win.removeEventListener('xuzhang:open-plans', handleExtrasOverlayTrigger)
       win.removeEventListener('xuzhang:open-preferences', handleExtrasOverlayTrigger)
     }

@@ -317,7 +317,20 @@ export function mountRigidA4Viewer(
   function applyScale() {
     if (destroyed) return
     const totalNotes = activeAnnotations.filter((a) => a && a.status !== 'dismissed').length
-    const deskW = deskEl.clientWidth || (typeof window !== 'undefined' ? Math.round(window.innerWidth * 0.6) - (isRailCollapsed ? 0 : 212) : 652)
+    const measuredClientW = Number(deskEl.clientWidth || 0)
+    const measuredOffsetW = Number(deskEl.offsetWidth || 0)
+    // Only apply pre-scrollbar reserve in real browser layout (offsetWidth > 0) before the OS
+    // vertical scrollbar has reduced clientWidth; once rendered, clientWidth is exact.
+    const scrollbarReserve =
+      measuredOffsetW > 0 && measuredClientW > 0 && measuredOffsetW - measuredClientW < 4 && deskEl.scrollHeight > deskEl.clientHeight
+        ? 16
+        : 0
+    const deskW =
+      measuredClientW > 0
+        ? Math.max(360, measuredClientW - scrollbarReserve)
+        : typeof window !== 'undefined'
+          ? Math.round(window.innerWidth * 0.6) - (isRailCollapsed ? 0 : 212)
+          : 652
     const layout = computeResponsiveA4Layout({
       deskWidthPx: deskW,
       windowWidthPx: typeof window !== 'undefined' ? window.innerWidth : 1440,
@@ -468,6 +481,11 @@ export function mountRigidA4Viewer(
   }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('resize', onWindowResize)
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      if (!destroyed && zoomMode === 'fit') applyScale()
+    })
   }
 
   function focusTarget({ page = null, section = null, highlight = null } = {}) {

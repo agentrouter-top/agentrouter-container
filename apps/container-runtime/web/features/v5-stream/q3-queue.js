@@ -27,9 +27,19 @@ export function createQ3Queue({
   mountEl.appendChild(slot)
 
   let currentItems = []
+  let lastRenderSignature = null
 
   function render(items = [], { visible = true } = {}) {
     currentItems = Array.isArray(items) ? items.filter((it) => it && it.body) : []
+    const signature =
+      !visible || currentItems.length === 0
+        ? '__empty__'
+        : currentItems.map((it) => `${String(it.id)}\u0000${String(it.body)}`).join('\u0001')
+    if (signature === lastRenderSignature) {
+      return
+    }
+    lastRenderSignature = signature
+
     slot.replaceChildren()
     if (!visible || currentItems.length === 0) {
       slot.classList.add('is-empty')
@@ -100,6 +110,9 @@ export function createQ3Queue({
     el: slot,
     render,
     getCount: () => currentItems.length,
-    destroy: () => slot.replaceChildren(),
+    destroy: () => {
+      lastRenderSignature = null
+      slot.replaceChildren()
+    },
   }
 }
