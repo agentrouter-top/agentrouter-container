@@ -44,6 +44,7 @@ import {
   resolveAnnotationPresetTone,
 } from './shell-ui.js'
 import { isAutoVoicePlaceholderBody, renderFormattedText } from './workroom-view.js'
+import { mountV5StreamDock } from '../features/v5-stream/index.js'
 
 export function createTimelineRenderer(ctx) {
   function resolveWaterfallVariant() {
@@ -450,10 +451,18 @@ export function createTimelineRenderer(ctx) {
     row.appendChild(sigCard)
   }
 
+  function syncV5StreamSurface() {
+    const v5 = ctx.v5Stream || mountV5StreamDock(ctx)
+    v5?.syncFromState?.()
+  }
+
   function renderTimeline() {
     const timelineEl = el('timeline')
     ctx.renderComposerRetryBar()
-    if (!timelineEl) return
+    if (!timelineEl) {
+      syncV5StreamSurface()
+      return
+    }
     const variant = resolveWaterfallVariant()
     applyWaterfallVariant(timelineEl, variant)
 
@@ -501,6 +510,7 @@ export function createTimelineRenderer(ctx) {
         frag.appendChild(empty)
       }
       timelineEl.replaceChildren(frag)
+      syncV5StreamSurface()
       return
     }
 
@@ -746,6 +756,8 @@ export function createTimelineRenderer(ctx) {
         scrollBox.scrollTop = scrollBox.scrollHeight
       }
     }
+
+    syncV5StreamSurface()
   }
 
   function setWaterfallVariant(nextVariant) {
