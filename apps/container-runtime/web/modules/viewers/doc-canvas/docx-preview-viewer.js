@@ -1,5 +1,15 @@
 // VIEWER B: Strictly Read-Only Native .docx Preview (`docx-preview` + `jszip`)
+// Upgraded for XuZhang V5: locked Rigid A4 (794×1123) proportional scaling via CSS transform
+// inside exact outer scale-boxes + sticky 36px zoom bar (`− / % / + / 适配宽度 / 100%`) + 0 reflow.
 
+import {
+  A4_HEIGHT_PX,
+  A4_MAX_SCALE,
+  A4_MIN_SCALE,
+  A4_WIDTH_PX,
+  A4_ZOOM_STEP,
+  computeA4FitScale,
+} from '../../state.js'
 import {
   DEFAULT_ANNOTATION_PRESETS,
   getFileExtension,
@@ -35,11 +45,66 @@ export function createDocxPreviewViewer({ loadDocxPreviewBundle, formatPinLabel 
         ctx.fetchFileBuffer(ctx.file.id),
       ])
 
+      let zoomMode = 'fit'
+      let zoomScale = 0.72
+
+      const shell = document.createElement('div')
+      shell.className = 'v5-a4-shell'
+
+      const zoomBar = document.createElement('div')
+      zoomBar.className = 'v5-a4-zoom-bar'
+      const zbLeft = document.createElement('div')
+      zbLeft.className = 'v5-a4-zb-l'
+      const zbFile = document.createElement('span')
+      zbFile.className = 'v5-a4-zb-file'
+      zbFile.textContent = ctx.file.filename || 'Word 文档'
+      const zbTag = document.createElement('span')
+      zbTag.className = 'v5-a4-zb-tag'
+      zbTag.textContent = '· A4 固定版式'
+      zbLeft.append(zbFile, zbTag)
+
+      const zbRight = document.createElement('div')
+      zbRight.className = 'v5-a4-zb-r'
+      const pageInd = document.createElement('span')
+      pageInd.className = 'v5-a4-page-ind'
+      pageInd.textContent = '第 1 / 1 页'
+
+      const zoomCtrl = document.createElement('div')
+      zoomCtrl.className = 'v5-a4-zoom-ctrl'
+      const btnMinus = document.createElement('button')
+      btnMinus.type = 'button'
+      btnMinus.className = 'v5-z-btn'
+      btnMinus.title = '缩小'
+      btnMinus.textContent = '−'
+      const pctEl = document.createElement('span')
+      pctEl.className = 'v5-z-pct'
+      pctEl.textContent = '72%'
+      const btnPlus = document.createElement('button')
+      btnPlus.type = 'button'
+      btnPlus.className = 'v5-z-btn'
+      btnPlus.title = '放大'
+      btnPlus.textContent = '+'
+      const sep = document.createElement('span')
+      sep.className = 'v5-z-sep'
+      sep.setAttribute('aria-hidden', 'true')
+      const btnFit = document.createElement('button')
+      btnFit.type = 'button'
+      btnFit.className = 'v5-z-btn is-active'
+      btnFit.textContent = '适配宽度'
+      const btn100 = document.createElement('button')
+      btn100.type = 'button'
+      btn100.className = 'v5-z-btn'
+      btn100.textContent = '100%'
+
+      zoomCtrl.append(btnMinus, pctEl, btnPlus, sep, btnFit, btn100)
+      zbRight.append(pageInd, zoomCtrl)
+      zoomBar.append(zbLeft, zbRight)
+
       const viewport = document.createElement('div')
-      viewport.className = 'doc-paper-viewport is-docx-viewport'
+      viewport.className = 'doc-paper-viewport is-docx-viewport v5-a4-desk'
 
       const stage = document.createElement('div')
-      stage.className = 'docx-preview-stage'
+      stage.className = 'docx-preview-stage v5-a4-stack'
 
       const styleHost = document.createElement('div')
       styleHost.className = 'docx-preview-styles'
@@ -48,7 +113,8 @@ export function createDocxPreviewViewer({ loadDocxPreviewBundle, formatPinLabel 
 
       stage.append(styleHost, bodyHost)
       viewport.appendChild(stage)
-      container.replaceChildren(viewport)
+      shell.append(zoomBar, viewport)
+      container.replaceChildren(shell)
 
       await renderAsync(arrayBuffer, bodyHost, styleHost, {
         className: 'ar-docx',
@@ -143,28 +209,83 @@ export function createDocxPreviewViewer({ loadDocxPreviewBundle, formatPinLabel 
         }
       }
 
+      // Wrap each rendered section.ar-docx in a locked rigid A4 outer box so scaling NEVER reflows text
+      const sectionWrappers = []
+      const rawSections = Array.from(bodyHost.querySelectorAll('section.ar-docx'))
+      rawSections.forEach((sec, idx) => {
+        const box = document.createElement('div')
+        box.className = 'v5-a4-scale-box is-docx-box'
+        box.dataset.docxPage = String(idx + 1)
+        sec.parentNode?.insertBefore(box, sec)
+        box.appendChild(sec)
+        sectionWrappers.push({ box, sec, pageNum: idx + 1 })
+      })
+
+      const totalPages = Math.max(1, sectionWrappers.length)
+      pageInd.textContent = `第 1 / ${totalPages} 页`
+
       function fitDocxScale() {
-        const sections = bodyHost.querySelectorAll('section.ar-docx')
-        const availWidth = Math.max(280, viewport.clientWidth - 40)
-        sections.forEach((sec) => {
-          sec.style.transform = ''
-          sec.style.marginBottom = ''
-          const naturalW = sec.offsetWidth
-          if (naturalW > availWidth && naturalW > 0) {
-            const scale = availWidth / naturalW
-            sec.style.transformOrigin = 'top center'
-            sec.style.transform = `scale(${scale.toFixed(4)})`
-            const naturalH = sec.offsetHeight
-            const collapse = Math.max(0, naturalH * (1 - scale))
-            sec.style.marginBottom = `${Math.round(18 - collapse)}px`
-          }
-        })
+        const deskW = viewport.clientWidth || 680
+        const computed = computeA4FitScale(deskW, false)
+        const scale = zoomMode === 'fit' ? computed : Math.min(A4_MAX_SCALE, Math.max(A4_MIN_SCALE, zoomScale))
+        zoomScale = scale
+
+        for (const { box, sec } of sectionWrappers) {
+          const naturalW = sec.offsetWidth > 0 ? sec.offsetWidth : A4_WIDTH_PX
+          const naturalH = sec.offsetHeight > 0 ? sec.offsetHeight : A4_HEIGHT_PX
+          const pageW = Math.max(A4_WIDTH_PX, naturalW)
+          const pageH = Math.max(A4_HEIGHT_PX, naturalH)
+          const effectiveScale = (A4_WIDTH_PX / pageW) * scale
+          box.style.width = `${Math.round(pageW * effectiveScale)}px`
+          box.style.height = `${Math.round(pageH * effectiveScale)}px`
+          sec.style.position = 'absolute'
+          sec.style.top = '0'
+          sec.style.left = '0'
+          sec.style.margin = '0'
+          sec.style.transformOrigin = 'top left'
+          sec.style.transform = `scale(${effectiveScale.toFixed(4)})`
+        }
+
+        pctEl.textContent = `${Math.round(scale * 100)}%`
+        btnFit.classList.toggle('is-active', zoomMode === 'fit')
+        btn100.classList.toggle('is-active', zoomMode === 'manual' && Math.abs(scale - 1.0) < 0.005)
       }
+
+      btnMinus.addEventListener('click', () => {
+        zoomMode = 'manual'
+        zoomScale = Math.max(A4_MIN_SCALE, Math.round((zoomScale - A4_ZOOM_STEP) * 100) / 100)
+        fitDocxScale()
+      })
+      btnPlus.addEventListener('click', () => {
+        zoomMode = 'manual'
+        zoomScale = Math.min(A4_MAX_SCALE, Math.round((zoomScale + A4_ZOOM_STEP) * 100) / 100)
+        fitDocxScale()
+      })
+      btnFit.addEventListener('click', () => {
+        zoomMode = 'fit'
+        fitDocxScale()
+      })
+      btn100.addEventListener('click', () => {
+        zoomMode = 'manual'
+        zoomScale = 1.0
+        fitDocxScale()
+      })
+
+      const onScroll = () => {
+        const vpTop = viewport.getBoundingClientRect ? viewport.getBoundingClientRect().top : 0
+        let cur = 1
+        for (const { box, pageNum } of sectionWrappers) {
+          const rect = box.getBoundingClientRect ? box.getBoundingClientRect() : { top: 9999 }
+          if (rect.top - vpTop <= 140) cur = pageNum
+        }
+        pageInd.textContent = `第 ${cur} / ${totalPages} 页`
+      }
+      viewport.addEventListener('scroll', onScroll, { passive: true })
 
       renderDocxSectionBadges()
       fitDocxScale()
-      const ro = new ResizeObserver(() => fitDocxScale())
-      ro.observe(viewport)
+      const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => fitDocxScale()) : null
+      ro?.observe(viewport)
 
       const actionsEl = ctx.toolbarActionsEl
       actionsEl.replaceChildren()
@@ -195,8 +316,8 @@ export function createDocxPreviewViewer({ loadDocxPreviewBundle, formatPinLabel 
       actionsEl.append(dlWord, printBtn)
 
       function getDocxPageNumber(startNode, rootEl) {
-        const el = startNode.nodeType === Node.ELEMENT_NODE ? startNode : startNode.parentElement
-        const sec = el?.closest('section.ar-docx')
+        const elNode = startNode.nodeType === Node.ELEMENT_NODE ? startNode : startNode.parentElement
+        const sec = elNode?.closest('section.ar-docx')
         if (!sec) return null
         const idx = Array.from(rootEl.querySelectorAll('section.ar-docx')).indexOf(sec)
         return idx >= 0 ? idx + 1 : null
@@ -259,7 +380,7 @@ export function createDocxPreviewViewer({ loadDocxPreviewBundle, formatPinLabel 
           const needle = normalizeSearchPhrase(loc.exact)
           const candidates = Array.from(bodyHost.querySelectorAll('p, li, td, th, h1, h2, h3, h4, span'))
           targetEl =
-            candidates.find((el) => normalizeSearchPhrase(el.textContent).includes(needle)) || null
+            candidates.find((n) => normalizeSearchPhrase(n.textContent).includes(needle)) || null
         }
         if (!targetEl && typeof loc.page === 'number' && sections[loc.page - 1]) {
           targetEl = sections[loc.page - 1]
@@ -271,7 +392,7 @@ export function createDocxPreviewViewer({ loadDocxPreviewBundle, formatPinLabel 
         }
         if (targetEl) {
           targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
-          pulseElementFocus(targetEl, 2000)
+          pulseElementFocus(targetEl, 1500)
         }
       }
 
@@ -283,7 +404,8 @@ export function createDocxPreviewViewer({ loadDocxPreviewBundle, formatPinLabel 
         },
         setCanvasActivity() {},
         destroy() {
-          ro.disconnect()
+          ro?.disconnect()
+          viewport.removeEventListener('scroll', onScroll)
           popoverCtrl.destroy()
           statusCardCtrl.destroy()
         },
