@@ -1,3 +1,6 @@
+import { createHmac } from 'node:crypto'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -17,6 +20,11 @@ import {
   sanitizeFeedbackContext,
   sanitizeFeedbackText,
 } from '../server/domains/feedback/feedback-sanitizer.ts'
+import {
+  computeFeedbackSignalPriority,
+  dispatchFeedbackCreatedSignal,
+  signFeedbackSignalPayload,
+} from '../server/domains/feedback/feedback-signal-emitter.ts'
 import { startContainerRuntime } from '../server/index.ts'
 
 interface TestDatabase {
@@ -944,6 +952,290 @@ describe('XuZhang V5 Modules #19 & #20 — Canvas Focus SSE, MCP Tools & Feedbac
         expect(blob).not.toContain('secret@test.io')
         expect(blob).not.toContain('super_secret_token')
       }
+    },
+  )
+})
+
+describe('Feedback Signal Emitter (#17 Signal Bus) & Incremental `since` Cursor', () => {
+  const cleanups: Array<() => void | Promise<void>> = []
+
+  afterEach(async () => {
+    delete process.env.FEEDBACK_SIGNAL_WEBHOOK_URL
+    delete process.env.FEEDBACK_SIGNAL_SECRET
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  it('classifies immediate vs digest priority and delivers HMAC-SHA256 signed signal payloads without leaking secrets on failure or timeout', async () => {
+    expect(computeFeedbackSignalPriority({ rating: 1, severity: 'low' })).toBe('immediate')
+    expect(computeFeedbackSignalPriority({ rating: 3, severity: 'medium' })).toBe('immediate')
+    expect(computeFeedbackSignalPriority({ rating: 4, severity: 'low' })).toBe('digest')
+    expect(computeFeedbackSignalPriority({ rating: 5, severity: 'low' })).toBe('digest')
+    expect(computeFeedbackSignalPriority({ rating: 5, severity: 'high' })).toBe('immediate')
+    expect(computeFeedbackSignalPriority({ rating: null, severity: 'blocker' })).toBe('immediate')
+    expect(computeFeedbackSignalPriority({ rating: null, severity: 'high' })).toBe('immediate')
+    expect(computeFeedbackSignalPriority({ rating: null, severity: 'medium' })).toBe('digest')
+    expect(computeFeedbackSignalPriority({ rating: null, severity: 'low' })).toBe('digest')
+
+    const received: Array<{
+      headers: Record<string, string | string[] | undefined>
+      rawBody: string
+      json: Record<string, unknown>
+    }> = []
+    let mode: 'ok' | 'fail500' | 'hang' = 'ok'
+
+    const webhookServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (mode === 'hang') {
+        // Intentionally never respond so AbortController timeout triggers
+        return
+      }
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        const rawBody = Buffer.concat(chunks).toString('utf8')
+        received.push({
+          headers: req.headers,
+          rawBody,
+          json: rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {},
+        })
+        if (mode === 'fail500') {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'upstream_down' }))
+          return
+        }
+        res.writeHead(202, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ accepted: true }))
+      })
+    })
+    await new Promise<void>((resolve) => webhookServer.listen(0, '127.0.0.1', () => resolve()))
+    cleanups.push(() => new Promise<void>((resolve) => webhookServer.close(() => resolve())))
+    const port = (webhookServer.address() as AddressInfo).port
+    const webhookUrl = `http://127.0.0.1:${port}/hooks/feedback?api_key=should_not_log`
+    const secret = 'whsec_feedback_super_secret_987654'
+
+    const sampleFeedback = {
+      id: 'fbk_sigtest00001',
+      projectId: 'prj_sig_01',
+      subject: 'cust_alice',
+      actorRole: 'customer' as const,
+      source: 'rating_inline' as const,
+      category: 'ux_friction' as const,
+      severity: 'high' as const,
+      rating: 2,
+      trigger: 'milestone_idle',
+      summary: '体验评分 2/5',
+      suggestedFix: null,
+      comment: '翻页略慢',
+      context: {},
+      untrustedTelemetry: true as const,
+      scrubApplied: false,
+      createdAt: '2026-12-26T02:50:00.000Z',
+    }
+
+    // 1. Signed immediate delivery
+    const logs: string[] = []
+    const okRes = await dispatchFeedbackCreatedSignal(sampleFeedback, {
+      webhookUrl,
+      secret,
+      logger: (m) => logs.push(m),
+    })
+    expect(okRes).toEqual({ dispatched: true, ok: true, status: 202, priority: 'immediate' })
+    expect(received).toHaveLength(1)
+    expect(received[0]!.json).toEqual({
+      eventType: 'platform.feedback.created',
+      priority: 'immediate',
+      feedback: sampleFeedback,
+    })
+    const expectedSig = `sha256=${createHmac('sha256', secret).update(received[0]!.rawBody, 'utf8').digest('hex')}`
+    expect(received[0]!.headers['x-agentrouter-signature']).toBe(expectedSig)
+    expect(signFeedbackSignalPayload(received[0]!.rawBody, secret)).toBe(expectedSig)
+
+    // 2. Digest priority without secret omits signature header
+    const digestRes = await dispatchFeedbackCreatedSignal(
+      { ...sampleFeedback, id: 'fbk_sigtest00002', rating: 5, category: 'praise', severity: 'low' },
+      { webhookUrl, secret: '', logger: (m) => logs.push(m) },
+    )
+    expect(digestRes).toEqual({ dispatched: true, ok: true, status: 202, priority: 'digest' })
+    expect(received).toHaveLength(2)
+    expect(received[1]!.json.priority).toBe('digest')
+    expect(received[1]!.headers['x-agentrouter-signature']).toBeUndefined()
+
+    // 3. HTTP 500 failure logs safely without secret or URL query leakage
+    mode = 'fail500'
+    const failRes = await dispatchFeedbackCreatedSignal(sampleFeedback, {
+      webhookUrl,
+      secret,
+      logger: (m) => logs.push(m),
+    })
+    expect(failRes).toEqual({
+      dispatched: true,
+      ok: false,
+      status: 500,
+      priority: 'immediate',
+      reason: 'http_500',
+    })
+
+    // 4. Timeout isolation (aborts cleanly, never throws, zero secret logging)
+    mode = 'hang'
+    const timeoutRes = await dispatchFeedbackCreatedSignal(sampleFeedback, {
+      webhookUrl,
+      secret,
+      timeoutMs: 120,
+      logger: (m) => logs.push(m),
+    })
+    expect(timeoutRes).toEqual({
+      dispatched: true,
+      ok: false,
+      priority: 'immediate',
+      reason: 'timeout',
+    })
+    expect(logs.length).toBeGreaterThanOrEqual(2)
+    for (const line of logs) {
+      expect(line).not.toContain(secret)
+      expect(line).not.toContain('should_not_log')
+    }
+  })
+
+  it(
+    'fires non-blocking webhook on real HTTP 201 (isolated from webhook failures/dedup) and supports incremental `GET /api/feedback?since=<ISO>` cursor',
+    { timeout: 25_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-v5-sig-storage-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const capturedSignals: Array<{
+        sig: string | undefined
+        body: { eventType: string; priority: string; feedback: { id: string; rating: number | null } }
+      }> = []
+      let webhookMode: 'ok' | 'fail500' = 'ok'
+
+      const hookServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+        const chunks: Buffer[] = []
+        req.on('data', (c: Buffer) => chunks.push(c))
+        req.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8')
+          capturedSignals.push({
+            sig: typeof req.headers['x-agentrouter-signature'] === 'string'
+              ? req.headers['x-agentrouter-signature']
+              : undefined,
+            body: JSON.parse(raw) as {
+              eventType: string
+              priority: string
+              feedback: { id: string; rating: number | null }
+            },
+          })
+          res.writeHead(webhookMode === 'fail500' ? 500 : 200)
+          res.end()
+        })
+      })
+      await new Promise<void>((resolve) => hookServer.listen(0, '127.0.0.1', () => resolve()))
+      cleanups.push(() => new Promise<void>((resolve) => hookServer.close(() => resolve())))
+      const hookPort = (hookServer.address() as AddressInfo).port
+      const hookSecret = 'whsec_live_test_secret_abc'
+      process.env.FEEDBACK_SIGNAL_WEBHOOK_URL = `http://127.0.0.1:${hookPort}/signal`
+      process.env.FEEDBACK_SIGNAL_SECRET = hookSecret
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'ar_brg_v5_sig_secret',
+        ADMIN_TOKEN: 'ar_adm_v5_sig_secret',
+        AUTH_MODE: 'dev_header',
+        OPERATOR_SUBJECTS: 'op_founder_01',
+        SESSION_SECRET: 'test-session-secret-v5-sig-0123456789',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+      })
+      cleanups.push(() => runtime.close())
+      const baseUrl = runtime.baseUrl
+
+      const custHeaders = { 'X-Subject': 'cust_sig_user', 'Content-Type': 'application/json' }
+      const adminHeaders = { 'X-Admin-Token': 'ar_adm_v5_sig_secret' }
+
+      // 1. First rating (5 -> digest) with idempotencyKey
+      const r1Res = await fetch(`${baseUrl}/api/feedback/rating`, {
+        method: 'POST',
+        headers: custHeaders,
+        body: JSON.stringify({ rating: 5, comment: '体验很好', idempotencyKey: 'sig-idem-1' }),
+      })
+      expect(r1Res.status).toBe(201)
+      const r1 = (await r1Res.json()) as { feedback: { id: string; createdAt: string } }
+
+      // Replay with same idempotencyKey -> 200 deduplicated, MUST NOT emit second webhook
+      const r1Dup = await fetch(`${baseUrl}/api/feedback/rating`, {
+        method: 'POST',
+        headers: custHeaders,
+        body: JSON.stringify({ rating: 5, comment: '体验很好', idempotencyKey: 'sig-idem-1' }),
+      })
+      expect(r1Dup.status).toBe(200)
+
+      // Ensure distinct millisecond timestamp for second feedback row
+      await new Promise((r) => setTimeout(r, 25))
+
+      // 2. Second rating (2 -> immediate) even while webhook returns 500 -> HTTP response is still 201!
+      webhookMode = 'fail500'
+      const r2Res = await fetch(`${baseUrl}/api/feedback/rating`, {
+        method: 'POST',
+        headers: custHeaders,
+        body: JSON.stringify({ rating: 2, comment: '卡顿了一次' }),
+      })
+      expect(r2Res.status).toBe(201)
+      const r2 = (await r2Res.json()) as { feedback: { id: string; createdAt: string } }
+
+      // Wait briefly for fire-and-forget webhook calls to land
+      const deadline = Date.now() + 2000
+      while (capturedSignals.length < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      expect(capturedSignals).toHaveLength(2)
+      expect(capturedSignals[0]!.body).toMatchObject({
+        eventType: 'platform.feedback.created',
+        priority: 'digest',
+        feedback: { id: r1.feedback.id, rating: 5 },
+      })
+      expect(capturedSignals[0]!.sig).toMatch(/^sha256=[a-f0-9]{64}$/)
+      expect(capturedSignals[1]!.body).toMatchObject({
+        eventType: 'platform.feedback.created',
+        priority: 'immediate',
+        feedback: { id: r2.feedback.id, rating: 2 },
+      })
+
+      // 3. `GET /api/feedback?since=<ISO>` incremental cursor polling (zero duplicates!)
+      const badSince = await fetch(`${baseUrl}/api/feedback?since=not-a-timestamp`, {
+        headers: adminHeaders,
+      })
+      expect(badSince.status).toBe(400)
+
+      const afterFirstRes = await fetch(
+        `${baseUrl}/api/feedback?since=${encodeURIComponent(r1.feedback.createdAt)}`,
+        { headers: adminHeaders },
+      )
+      expect(afterFirstRes.status).toBe(200)
+      const afterFirst = (await afterFirstRes.json()) as {
+        summary: { totalCount: number; ratingCount: number; averageRating: number | null }
+        items: Array<{ id: string }>
+      }
+      expect(afterFirst.summary.totalCount).toBe(1)
+      expect(afterFirst.items.map((i) => i.id)).toEqual([r2.feedback.id])
+
+      const afterSecondRes = await fetch(
+        `${baseUrl}/api/feedback?since=${encodeURIComponent(r2.feedback.createdAt)}`,
+        { headers: adminHeaders },
+      )
+      expect(afterSecondRes.status).toBe(200)
+      const afterSecond = (await afterSecondRes.json()) as {
+        summary: { totalCount: number; averageRating: number | null }
+        items: Array<{ id: string }>
+      }
+      expect(afterSecond.summary.totalCount).toBe(0)
+      expect(afterSecond.summary.averageRating).toBeNull()
+      expect(afterSecond.items).toEqual([])
     },
   )
 })

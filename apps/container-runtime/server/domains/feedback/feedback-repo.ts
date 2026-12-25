@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { HttpError } from '../../errors.ts'
 import { toIso } from '../shared/mappers.ts'
 import { sanitizeFeedbackContext, sanitizeFeedbackText } from './feedback-sanitizer.ts'
+import { emitFeedbackCreatedSignalFireAndForget } from './feedback-signal-emitter.ts'
 
 export const FeedbackActorRoleSchema = z.enum(['customer', 'agent', 'operator', 'system'])
 export type FeedbackActorRole = z.infer<typeof FeedbackActorRoleSchema>
@@ -101,6 +102,7 @@ export interface FeedbackInboxQuery {
   projectId?: string
   minRating?: number
   maxRating?: number
+  since?: string
 }
 
 export interface FeedbackInboxResponse {
@@ -249,7 +251,7 @@ async function insertSanitizedFeedback(
        ) VALUES (
          $1, $2, $3, $4, $5, $6, $7,
          $8, $9, $10, $11, $12,
-         $13::jsonb, TRUE, $14, $15, NOW()
+         $13::jsonb, TRUE, $14, $15, date_trunc('milliseconds', NOW())
        )
        RETURNING *`,
       [
@@ -270,7 +272,9 @@ async function insertSanitizedFeedback(
         idemKey,
       ],
     )
-    return { feedback: mapFeedbackRow(rows[0]!), deduplicated: false }
+    const feedback = mapFeedbackRow(rows[0]!)
+    emitFeedbackCreatedSignalFireAndForget(feedback)
+    return { feedback, deduplicated: false }
   } catch (err) {
     const pgCode = (err as { code?: string })?.code
     if (idemKey && pgCode === '23505') {
@@ -464,6 +468,16 @@ export function parseFeedbackInboxQuery(url: URL): FeedbackInboxQuery {
     throw new HttpError(400, 'invalid_query', 'minRating cannot exceed maxRating')
   }
 
+  const rawSince = url.searchParams.get('since')?.trim()
+  if (rawSince) {
+    const isoRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/
+    const parsedMs = Date.parse(rawSince)
+    if (!isoRe.test(rawSince) || Number.isNaN(parsedMs)) {
+      throw new HttpError(400, 'invalid_query', 'since must be a valid ISO-8601 timestamp')
+    }
+    query.since = new Date(parsedMs).toISOString()
+  }
+
   return query
 }
 
@@ -489,6 +503,7 @@ export async function listFeedbackInbox(
   if (query.projectId) conditions.push(`project_id = ${pushParam(query.projectId)}`)
   if (query.minRating !== undefined) conditions.push(`rating >= ${pushParam(query.minRating)}`)
   if (query.maxRating !== undefined) conditions.push(`rating <= ${pushParam(query.maxRating)}`)
+  if (query.since) conditions.push(`created_at > ${pushParam(query.since)}::timestamptz`)
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
 
