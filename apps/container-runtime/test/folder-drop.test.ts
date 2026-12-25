@@ -3,11 +3,15 @@ import { SafeRelativePathSchema } from '@agentrouter-top/container-protocol'
 import {
   DEFAULT_MAX_DEPTH,
   DEFAULT_MAX_FILES,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_PROJECT_STORAGE_BYTES,
   extractFilesFromDataTransfer,
   extractFilesFromInputFileList,
   formatUploadFailureSummary,
   isJunkPath,
+  isRetryableUploadError,
   normalizeRelativePath,
+  normalizeUploadErrorMessage,
   partitionUploadBatches,
   uploadFilesInBatches,
 // @ts-expect-error Untyped browser ESM module tested in Node
@@ -220,21 +224,53 @@ describe('folder-drop helper (recursive traversal, junk filtering, disambiguatio
     expect(dangerous.endsWith('.pdf')).toBe(true)
   })
 
-  it('enforces maxFiles (default 200) and maxDepth (default 12) safety guards with Chinese warnings', async () => {
-    expect(DEFAULT_MAX_FILES).toBe(200)
-    expect(DEFAULT_MAX_DEPTH).toBe(12)
+  it('extracts all 500 files across nested folders without 200-file truncation, fires onProgress, and supports unlimited maxFiles', async () => {
+    expect(DEFAULT_MAX_FILES).toBe(10_000)
+    expect(DEFAULT_MAX_DEPTH).toBe(24)
+    expect(DEFAULT_MAX_FILE_BYTES).toBe(104_857_600)
+    expect(DEFAULT_MAX_PROJECT_STORAGE_BYTES).toBe(20 * 1024 * 1024 * 1024)
 
-    const manyFiles = Array.from({ length: 215 }, (_, i) =>
-      makeFileEntry(`doc-${String(i + 1).padStart(3, '0')}.txt`, 'x'),
+    // 10 nested folders x 50 files = 500 files + 2 junk files
+    const subdirs: MockFsEntry[] = Array.from({ length: 10 }, (_, d) =>
+      makeDirEntry(`分册-${String(d + 1).padStart(2, '0')}`, [
+        ...Array.from({ length: 50 }, (_, i) =>
+          makeFileEntry(`doc-${String(d * 50 + i + 1).padStart(3, '0')}.pdf`, 'x', 'application/pdf'),
+        ),
+        ...(d === 0 ? [makeFileEntry('.DS_Store', 'junk'), makeFileEntry('~$temp.docx', 'junk')] : []),
+      ]),
     )
-    const bigRes = await extractFilesFromDataTransfer(makeEntryDataTransfer([makeDirEntry('超大目录', manyFiles)]))
-    const bigWarnings = bigRes.warnings as string[]
-    expect(bigRes.files).toHaveLength(200)
-    expect(bigRes.truncated).toBe(true)
-    expect(bigWarnings.some((w: string) => w.includes('200'))).toBe(true)
+    const root = makeDirEntry('超大投标资料库', subdirs)
+    const progressEvents: Array<{ foundCount: number; skippedJunkCount: number }> = []
 
+    const bigRes = await extractFilesFromDataTransfer(makeEntryDataTransfer([root]), {
+      onProgress: (info: { foundCount: number; skippedJunkCount: number }) => {
+        progressEvents.push(info)
+      },
+    })
+
+    expect(bigRes.files).toHaveLength(500)
+    expect(bigRes.truncated).toBe(false)
+    expect(bigRes.skippedJunkCount).toBe(2)
+    expect(bigRes.warnings).toEqual([])
+    expect(progressEvents.length).toBeGreaterThanOrEqual(1)
+    expect(progressEvents[progressEvents.length - 1]?.foundCount).toBe(500)
+    expect(progressEvents[progressEvents.length - 1]?.skippedJunkCount).toBe(2)
+
+    // Explicit maxFiles: 0 or Infinity means unlimited; explicit numeric cap still enforces cleanly
+    const unlimitedRes = await extractFilesFromDataTransfer(makeEntryDataTransfer([root]), { maxFiles: 0 })
+    expect(unlimitedRes.files).toHaveLength(500)
+    expect(unlimitedRes.truncated).toBe(false)
+    expect(unlimitedRes.maxFiles).toBe(Infinity)
+
+    const cappedRes = await extractFilesFromDataTransfer(makeEntryDataTransfer([root]), { maxFiles: 120 })
+    const cappedWarnings = cappedRes.warnings as string[]
+    expect(cappedRes.files).toHaveLength(120)
+    expect(cappedRes.truncated).toBe(true)
+    expect(cappedWarnings.some((w: string) => w.includes('120'))).toBe(true)
+
+    // Depth guard now defaults to 24
     let deepNode: MockFsEntry = makeFileEntry('too-deep.txt', 'deep')
-    for (let d = 14; d >= 1; d -= 1) {
+    for (let d = 26; d >= 1; d -= 1) {
       deepNode = makeDirEntry(`L${d}`, [deepNode, makeFileEntry(`at-L${d}.txt`, `lvl-${d}`)])
     }
     const deepRoot = makeDirEntry('L0', [deepNode])
@@ -242,9 +278,9 @@ describe('folder-drop helper (recursive traversal, junk filtering, disambiguatio
     const deepFiles = deepRes.files as PreparedFile[]
     const deepWarnings = deepRes.warnings as string[]
     expect(deepRes.depthTruncated).toBe(true)
-    expect(deepWarnings.some((w: string) => w.includes('12'))).toBe(true)
+    expect(deepWarnings.some((w: string) => w.includes('24'))).toBe(true)
     expect(deepFiles.some((f: PreparedFile) => f.name === 'too-deep.txt')).toBe(false)
-    expect(deepFiles.some((f: PreparedFile) => f.name === 'at-L1.txt')).toBe(true)
+    expect(deepFiles.some((f: PreparedFile) => f.name === 'at-L24.txt')).toBe(true)
   })
 
   it('gracefully falls back to dataTransfer.files when webkitGetAsEntry is absent and strips 0-byte directory stubs', async () => {
@@ -354,6 +390,132 @@ describe('folder-drop helper (recursive traversal, junk filtering, disambiguatio
     expect(res.summary).toContain('50 MB')
     expect(res.summary).toContain('损坏附件.zip')
     expect(formatUploadFailureSummary([], res.errors)).toContain('上传失败（2 份资料未能上传）')
+  })
+
+  it('retries transient 503 and network errors cleanly, never retries 413/4xx, accepts 100 MB files, and serializes >20 MB uploads for OOM safety', async () => {
+    expect(isRetryableUploadError({ status: 408 })).toBe(true)
+    expect(isRetryableUploadError({ status: 429 })).toBe(true)
+    expect(isRetryableUploadError({ status: 502 })).toBe(true)
+    expect(isRetryableUploadError({ status: 503 })).toBe(true)
+    expect(isRetryableUploadError({ status: 504 })).toBe(true)
+    expect(isRetryableUploadError(new TypeError('Failed to fetch'))).toBe(true)
+    expect(isRetryableUploadError({ status: 400 })).toBe(false)
+    expect(isRetryableUploadError({ status: 401 })).toBe(false)
+    expect(isRetryableUploadError({ status: 403 })).toBe(false)
+    expect(isRetryableUploadError({ status: 413 })).toBe(false)
+    expect(isRetryableUploadError({ status: 413, code: 'project_storage_quota_exceeded' })).toBe(false)
+    expect(
+      normalizeUploadErrorMessage({
+        status: 413,
+        code: 'project_storage_quota_exceeded',
+        message: '项目存储空间已达到上限（20 GB）',
+      }),
+    ).toContain('20 GB')
+
+    const attempts = new Map<string, number>()
+    const sleepDelays: number[] = []
+    const richProgress: Array<{
+      completed: number
+      total: number
+      percent: number
+      uploadedCount: number
+      failedCount: number
+    }> = []
+
+    const testFiles = [
+      { name: 'flaky-503.pdf', size: 1024 },
+      { name: 'flaky-net.pdf', size: 2048 },
+      { name: 'server-413.pdf', size: 4096 },
+      { name: 'exact-100mb.zip', size: 100 * 1024 * 1024 },
+    ]
+
+    const res = await uploadFilesInBatches(
+      testFiles,
+      async (file: { name: string; size: number }) => {
+        const count = (attempts.get(file.name) ?? 0) + 1
+        attempts.set(file.name, count)
+        if (file.name === 'flaky-503.pdf' && count === 1) {
+          const err = new Error('Service Unavailable') as Error & { status?: number }
+          err.status = 503
+          throw err
+        }
+        if (file.name === 'flaky-net.pdf' && count <= 2) {
+          throw new TypeError('Failed to fetch')
+        }
+        if (file.name === 'server-413.pdf') {
+          const err = new Error('Payload Too Large') as Error & { status?: number }
+          err.status = 413
+          throw err
+        }
+        return { file: { id: `fil_${file.name}`, filename: file.name, bytes: file.size } }
+      },
+      {
+        maxFileBytes: 104_857_600,
+        sleepFn: async (ms: number) => {
+          sleepDelays.push(ms)
+        },
+        onProgress: (p: {
+          completed: number
+          total: number
+          percent: number
+          uploadedCount: number
+          failedCount: number
+        }) => {
+          richProgress.push({
+            completed: p.completed,
+            total: p.total,
+            percent: p.percent,
+            uploadedCount: p.uploadedCount,
+            failedCount: p.failedCount,
+          })
+        },
+      },
+    )
+
+    expect(attempts.get('flaky-503.pdf')).toBe(2)
+    expect(attempts.get('flaky-net.pdf')).toBe(3)
+    expect(attempts.get('server-413.pdf')).toBe(1) // NEVER retried
+    expect(attempts.get('exact-100mb.zip')).toBe(1) // 100 MB accepted cleanly
+    expect(sleepDelays).toContain(600)
+    expect(sleepDelays).toContain(1800)
+    expect(res.uploaded.map((u: { filename: string }) => u.filename)).toEqual([
+      'flaky-503.pdf',
+      'flaky-net.pdf',
+      'exact-100mb.zip',
+    ])
+    expect(res.errors).toHaveLength(1)
+    expect(res.errors[0]?.file.name).toBe('server-413.pdf')
+    expect(res.summary).toContain('已成功上传 3 / 4 份资料')
+    expect(richProgress[richProgress.length - 1]).toEqual({
+      completed: 4,
+      total: 4,
+      percent: 100,
+      uploadedCount: 3,
+      failedCount: 1,
+    })
+
+    // Anti-OOM check: >20 MB files MUST upload strictly sequentially (concurrency = 1) even inside one batch
+    let largeInFlight = 0
+    let maxLargeInFlight = 0
+    const largeFiles = [1, 2, 3, 4].map((i) => ({ name: `video-${i}.mp4`, size: 30 * 1024 * 1024 }))
+    const largeRes = await uploadFilesInBatches(
+      largeFiles,
+      async (file: { name: string; size: number }) => {
+        largeInFlight += 1
+        if (largeInFlight > maxLargeInFlight) maxLargeInFlight = largeInFlight
+        await new Promise((r) => setTimeout(r, 8))
+        largeInFlight -= 1
+        return { file: { id: `fil_${file.name}`, filename: file.name, bytes: file.size } }
+      },
+      {
+        batchSize: 8,
+        concurrency: 4,
+        maxBatchBytes: 200 * 1024 * 1024,
+        maxFileBytes: 209_715_200,
+      },
+    )
+    expect(largeRes.uploaded).toHaveLength(4)
+    expect(maxLargeInFlight).toBe(1)
   })
 
   it('wires async folder extraction cleanly inside attachGlobalSpaceDropController', async () => {

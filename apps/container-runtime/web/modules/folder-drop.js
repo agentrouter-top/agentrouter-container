@@ -2,14 +2,29 @@
 // duplicate-basename disambiguation, and chunked batch upload helper.
 // Works identically in modern browsers (Chrome/Edge/Safari/Firefox) and Node Vitest unit tests.
 
-export const DEFAULT_MAX_DEPTH = 12
-export const DEFAULT_MAX_FILES = 200
+export const DEFAULT_MAX_DEPTH = 24
+export const DEFAULT_MAX_FILES = 10_000
 export const DEFAULT_UPLOAD_BATCH_SIZE = 8
 export const DEFAULT_UPLOAD_CONCURRENCY = 4
 export const DEFAULT_MAX_BATCH_BYTES = 40 * 1024 * 1024
-export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024
+export const DEFAULT_MAX_FILE_BYTES = 104_857_600 // 100 MB (server may allow up to 200 MB via MAX_UPLOAD_BYTES)
+export const DEFAULT_MAX_PROJECT_STORAGE_BYTES = 20 * 1024 * 1024 * 1024 // 20 GB per project
+export const DEFAULT_LARGE_FILE_THRESHOLD_BYTES = 20 * 1024 * 1024 // 20 MB: upload >20 MB files sequentially to stay OOM-safe
+export const DEFAULT_UPLOAD_MAX_RETRIES = 2
+export const DEFAULT_UPLOAD_RETRY_DELAYS_MS = [600, 1800]
+export const DEFAULT_SCAN_PROGRESS_INTERVAL_MS = 150
 export const MAX_SAFE_RELATIVE_PATH_LENGTH = 256
 const MAX_SEGMENT_LENGTH = 120
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 502, 503, 504])
+const NON_RETRYABLE_ERROR_CODES = new Set([
+  'file_too_large',
+  'payload_too_large',
+  'project_storage_quota_exceeded',
+  'upload_locked',
+  'project_purged',
+  'project_closed',
+  'validation_error',
+])
 
 const WINDOWS_RESERVED_NAMES = new Set([
   'CON',
@@ -375,9 +390,64 @@ function snapshotDataTransfer(dataTransfer) {
   return { entries, itemFiles, fallbackFiles, hasItems, hasAnyEntry }
 }
 
+function resolveMaxFiles(rawMaxFiles) {
+  if (rawMaxFiles === undefined || rawMaxFiles === null || rawMaxFiles === '') {
+    return DEFAULT_MAX_FILES
+  }
+  if (rawMaxFiles === Infinity) {
+    return Infinity
+  }
+  const n = Number(rawMaxFiles)
+  if (n === 0 || n === Infinity) {
+    return Infinity
+  }
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_MAX_FILES
+}
+
+function createScanProgressEmitter(callback, intervalMs = DEFAULT_SCAN_PROGRESS_INTERVAL_MS) {
+  if (typeof callback !== 'function') {
+    return { emit() {}, flush() {} }
+  }
+  const safeInterval =
+    Number.isFinite(Number(intervalMs)) && Number(intervalMs) >= 0
+      ? Number(intervalMs)
+      : DEFAULT_SCAN_PROGRESS_INTERVAL_MS
+  let lastEmitAt = 0
+  let lastFound = -1
+  let lastSkipped = -1
+
+  const dispatch = (foundCount, skippedJunkCount, folderCount) => {
+    lastEmitAt = Date.now()
+    lastFound = foundCount
+    lastSkipped = skippedJunkCount
+    try {
+      callback({ foundCount, skippedJunkCount, folderCount })
+    } catch {
+      // Never abort folder scanning on UI callback errors
+    }
+  }
+
+  return {
+    emit(foundCount, skippedJunkCount, folderCount) {
+      const now = Date.now()
+      if (lastEmitAt === 0 || now - lastEmitAt >= safeInterval) {
+        dispatch(foundCount, skippedJunkCount, folderCount)
+      }
+    },
+    flush(foundCount, skippedJunkCount, folderCount) {
+      if (
+        (foundCount > 0 || skippedJunkCount > 0) &&
+        (foundCount !== lastFound || skippedJunkCount !== lastSkipped)
+      ) {
+        dispatch(foundCount, skippedJunkCount, folderCount)
+      }
+    },
+  }
+}
+
 function buildWarnings({ truncated, maxFiles, depthTruncated, maxDepth, skippedErrorCount }) {
   const warnings = []
-  if (truncated) {
+  if (truncated && Number.isFinite(maxFiles)) {
     warnings.push(`文件数量超过单次上限（${maxFiles} 份），已自动保留前 ${maxFiles} 份，其余资料请分批拖入`)
   }
   if (depthTruncated) {
@@ -391,8 +461,15 @@ function buildWarnings({ truncated, maxFiles, depthTruncated, maxDepth, skippedE
 
 export async function extractFilesFromDataTransfer(dataTransfer, options = {}) {
   const maxDepth = Math.max(1, Number(options.maxDepth) || DEFAULT_MAX_DEPTH)
-  const maxFiles = Math.max(1, Number(options.maxFiles) || DEFAULT_MAX_FILES)
+  const maxFiles = resolveMaxFiles(options.maxFiles)
   const existingNames = Array.isArray(options.existingNames) ? options.existingNames : []
+  const progressCb =
+    typeof options.onProgress === 'function'
+      ? options.onProgress
+      : typeof options.onScanProgress === 'function'
+        ? options.onScanProgress
+        : null
+  const progress = createScanProgressEmitter(progressCb, options.progressIntervalMs)
 
   // CRITICAL: Synchronously snapshot DataTransfer items/entries/files BEFORE any await,
   // because browsers clear DataTransfer once the drop event handler returns.
@@ -410,6 +487,7 @@ export async function extractFilesFromDataTransfer(dataTransfer, options = {}) {
     const relPath = rawRelPath || file.webkitRelativePath || file.name || ''
     if (isJunkPath(relPath) || isJunkFileName(file.name)) {
       skippedJunkCount += 1
+      progress.emit(collected.length, skippedJunkCount, folderCount)
       return
     }
     if (collected.length >= maxFiles) {
@@ -417,6 +495,7 @@ export async function extractFilesFromDataTransfer(dataTransfer, options = {}) {
       return
     }
     collected.push({ file, relativePath: relPath })
+    progress.emit(collected.length, skippedJunkCount, folderCount)
   }
 
   async function walkEntry(entry, parentPath, depth) {
@@ -432,6 +511,7 @@ export async function extractFilesFromDataTransfer(dataTransfer, options = {}) {
     if (entry.isDirectory) {
       if (isJunkDirectoryName(entryName) || isJunkPath(nextPath)) {
         skippedJunkCount += 1
+        progress.emit(collected.length, skippedJunkCount, folderCount)
         return
       }
       if (depth > maxDepth) {
@@ -459,6 +539,7 @@ export async function extractFilesFromDataTransfer(dataTransfer, options = {}) {
     if (entry.isFile) {
       if (isJunkFileName(entryName) || isJunkPath(nextPath)) {
         skippedJunkCount += 1
+        progress.emit(collected.length, skippedJunkCount, folderCount)
         return
       }
       if (collected.length >= maxFiles) {
@@ -496,6 +577,8 @@ export async function extractFilesFromDataTransfer(dataTransfer, options = {}) {
     }
   }
 
+  progress.flush(collected.length, skippedJunkCount, folderCount)
+
   const files = disambiguateFiles(collected, { existingNames })
   const warnings = buildWarnings({ truncated, maxFiles, depthTruncated, maxDepth, skippedErrorCount })
 
@@ -514,8 +597,15 @@ export async function extractFilesFromDataTransfer(dataTransfer, options = {}) {
 
 export function extractFilesFromInputFileList(fileList, options = {}) {
   const maxDepth = Math.max(1, Number(options.maxDepth) || DEFAULT_MAX_DEPTH)
-  const maxFiles = Math.max(1, Number(options.maxFiles) || DEFAULT_MAX_FILES)
+  const maxFiles = resolveMaxFiles(options.maxFiles)
   const existingNames = Array.isArray(options.existingNames) ? options.existingNames : []
+  const progressCb =
+    typeof options.onProgress === 'function'
+      ? options.onProgress
+      : typeof options.onScanProgress === 'function'
+        ? options.onScanProgress
+        : null
+  const progress = createScanProgressEmitter(progressCb, options.progressIntervalMs)
 
   const rawFiles = Array.from(fileList || []).filter(Boolean)
   const collected = []
@@ -528,6 +618,7 @@ export function extractFilesFromInputFileList(fileList, options = {}) {
     const rawRelPath = String(file.webkitRelativePath || file.relativePath || file.name || '').replace(/\\/g, '/')
     if (isJunkPath(rawRelPath) || isJunkFileName(file.name)) {
       skippedJunkCount += 1
+      progress.emit(collected.length, skippedJunkCount, folderRoots.size)
       continue
     }
     const segments = rawRelPath.split('/').filter((s) => s && s !== '.' && s !== '..')
@@ -544,7 +635,10 @@ export function extractFilesFromInputFileList(fileList, options = {}) {
       continue
     }
     collected.push({ file, relativePath: rawRelPath })
+    progress.emit(collected.length, skippedJunkCount, folderRoots.size)
   }
+
+  progress.flush(collected.length, skippedJunkCount, folderRoots.size)
 
   const files = disambiguateFiles(collected, { existingNames })
   const warnings = buildWarnings({
@@ -604,8 +698,23 @@ function formatLimitMb(bytes) {
   return `${mb} MB`
 }
 
+export function isRetryableUploadError(error) {
+  if (!error) return false
+  if (error.name === 'AbortError') return false
+  if (error.code && NON_RETRYABLE_ERROR_CODES.has(String(error.code))) return false
+  const status = Number(error.status)
+  if (Number.isFinite(status) && status > 0) {
+    return RETRYABLE_HTTP_STATUSES.has(status)
+  }
+  // Network / connection drops without an HTTP status code are transient and safe to retry
+  return true
+}
+
 export function normalizeUploadErrorMessage(error, maxFileBytes = DEFAULT_MAX_FILE_BYTES) {
   if (!error) return '上传失败'
+  if (error.code === 'project_storage_quota_exceeded') {
+    return String(error.message || '').trim() || '项目存储空间已达到额度上限，请清理部分文件后重试'
+  }
   if (error.code === 'file_too_large' || error.status === 413 || error.code === 'payload_too_large') {
     return `单文件超过上限（最大 ${formatLimitMb(maxFileBytes)}）`
   }
@@ -613,6 +722,9 @@ export function normalizeUploadErrorMessage(error, maxFileBytes = DEFAULT_MAX_FI
   if (!msg) return '上传失败'
   if (/exceeds maximum size|payload too large/i.test(msg)) {
     return `单文件超过上限（最大 ${formatLimitMb(maxFileBytes)}）`
+  }
+  if (/failed to fetch|networkerror|network request failed|load failed/i.test(msg)) {
+    return '网络连接中断，自动重试后仍失败'
   }
   return msg
 }
@@ -643,6 +755,10 @@ export async function uploadFilesInBatches(
     concurrency = DEFAULT_UPLOAD_CONCURRENCY,
     maxBatchBytes = DEFAULT_MAX_BATCH_BYTES,
     maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+    largeFileThresholdBytes = DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
+    maxRetries = DEFAULT_UPLOAD_MAX_RETRIES,
+    retryDelaysMs = DEFAULT_UPLOAD_RETRY_DELAYS_MS,
+    sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     generateLocalId,
     onFileStatus,
     onProgress,
@@ -652,6 +768,15 @@ export async function uploadFilesInBatches(
   const total = list.length
   const batches = partitionUploadBatches(list, { batchSize, maxBatchBytes })
   const safeConcurrency = Math.max(1, Math.min(Number(concurrency) || DEFAULT_UPLOAD_CONCURRENCY, 8))
+  const safeMaxRetries = Math.max(0, Math.min(Number(maxRetries ?? DEFAULT_UPLOAD_MAX_RETRIES) || 0, 5))
+  const safeLargeThreshold =
+    Number.isFinite(Number(largeFileThresholdBytes)) && Number(largeFileThresholdBytes) > 0
+      ? Number(largeFileThresholdBytes)
+      : DEFAULT_LARGE_FILE_THRESHOLD_BYTES
+  const delays =
+    Array.isArray(retryDelaysMs) && retryDelaysMs.length > 0
+      ? retryDelaysMs
+      : DEFAULT_UPLOAD_RETRY_DELAYS_MS
   const uploadedSlots = new Array(total).fill(null)
   const errorSlots = new Array(total).fill(null)
   let completed = 0
@@ -663,92 +788,135 @@ export async function uploadFilesInBatches(
       ? generateLocalId(index)
       : `up_${Date.now()}_${index}_${Math.random().toString(36).slice(2, 7)}`
 
+  const emitProgress = (batchIndex, currentFile) => {
+    const percent = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 100
+    onProgress?.({
+      completed,
+      total,
+      percent,
+      uploaded: uploadedCount,
+      uploadedCount,
+      failed: failedCount,
+      failedCount,
+      batchIndex,
+      batchCount: batches.length,
+      currentFile,
+    })
+  }
+
+  const uploadSingleEntry = async (entry, batchIndex) => {
+    const { file, index } = entry
+    const localId = makeId(index)
+
+    onFileStatus?.({
+      localId,
+      file,
+      index,
+      total,
+      batchIndex,
+      batchCount: batches.length,
+      status: 'uploading',
+    })
+
+    try {
+      if (maxFileBytes > 0 && Number(file.size) > maxFileBytes) {
+        const sizeErr = new Error(`单文件超过上限（最大 ${formatLimitMb(maxFileBytes)}）`)
+        sizeErr.status = 413
+        sizeErr.code = 'file_too_large'
+        throw sizeErr
+      }
+
+      let attempt = 0
+      let res
+      while (true) {
+        try {
+          res = await uploadOneFn(file, {
+            index,
+            total,
+            batchIndex,
+            batchCount: batches.length,
+            attempt,
+          })
+          break
+        } catch (err) {
+          if (attempt >= safeMaxRetries || !isRetryableUploadError(err)) {
+            throw err
+          }
+          const delayMs = Number(delays[Math.min(attempt, delays.length - 1)]) || 600
+          attempt += 1
+          if (delayMs > 0) {
+            await sleepFn(delayMs)
+          }
+        }
+      }
+
+      const uploadedFile = res && typeof res === 'object' && 'file' in res ? res.file : res
+      uploadedSlots[index] = uploadedFile
+      uploadedCount += 1
+      completed += 1
+
+      onFileStatus?.({
+        localId,
+        file,
+        index,
+        total,
+        batchIndex,
+        batchCount: batches.length,
+        status: 'done',
+        uploadedFile,
+      })
+      emitProgress(batchIndex, file)
+    } catch (err) {
+      const message = normalizeUploadErrorMessage(err, maxFileBytes)
+      errorSlots[index] = { file, index, error: err, message }
+      failedCount += 1
+      completed += 1
+
+      onFileStatus?.({
+        localId,
+        file,
+        index,
+        total,
+        batchIndex,
+        batchCount: batches.length,
+        status: 'error',
+        error: err,
+        message,
+      })
+      emitProgress(batchIndex, file)
+    }
+  }
+
   for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
     const batch = batches[batchIndex]
-    let cursor = 0
-
-    const runWorker = async () => {
-      while (cursor < batch.length) {
-        const entry = batch[cursor]
-        cursor += 1
-        const { file, index } = entry
-        const localId = makeId(index)
-
-        onFileStatus?.({
-          localId,
-          file,
-          index,
-          total,
-          batchIndex,
-          batchCount: batches.length,
-          status: 'uploading',
-        })
-
-        try {
-          if (maxFileBytes > 0 && Number(file.size) > maxFileBytes) {
-            const sizeErr = new Error(`单文件超过上限（最大 ${formatLimitMb(maxFileBytes)}）`)
-            sizeErr.status = 413
-            sizeErr.code = 'file_too_large'
-            throw sizeErr
-          }
-
-          const res = await uploadOneFn(file, { index, total, batchIndex, batchCount: batches.length })
-          const uploadedFile = res && typeof res === 'object' && 'file' in res ? res.file : res
-          uploadedSlots[index] = uploadedFile
-          uploadedCount += 1
-          completed += 1
-
-          onFileStatus?.({
-            localId,
-            file,
-            index,
-            total,
-            batchIndex,
-            batchCount: batches.length,
-            status: 'done',
-            uploadedFile,
-          })
-          onProgress?.({
-            completed,
-            uploaded: uploadedCount,
-            failed: failedCount,
-            total,
-            batchIndex,
-            batchCount: batches.length,
-            currentFile: file,
-          })
-        } catch (err) {
-          const message = normalizeUploadErrorMessage(err, maxFileBytes)
-          errorSlots[index] = { file, index, error: err, message }
-          failedCount += 1
-          completed += 1
-
-          onFileStatus?.({
-            localId,
-            file,
-            index,
-            total,
-            batchIndex,
-            batchCount: batches.length,
-            status: 'error',
-            error: err,
-            message,
-          })
-          onProgress?.({
-            completed,
-            uploaded: uploadedCount,
-            failed: failedCount,
-            total,
-            batchIndex,
-            batchCount: batches.length,
-            currentFile: file,
-          })
-        }
+    const smallEntries = []
+    const largeEntries = []
+    for (const entry of batch) {
+      const fileBytes = Math.max(0, Number(entry.file?.size) || 0)
+      if (fileBytes > safeLargeThreshold) {
+        largeEntries.push(entry)
+      } else {
+        smallEntries.push(entry)
       }
     }
 
-    const workerCount = Math.min(safeConcurrency, batch.length)
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+    if (smallEntries.length > 0) {
+      let cursor = 0
+      const runWorker = async () => {
+        while (cursor < smallEntries.length) {
+          const entry = smallEntries[cursor]
+          cursor += 1
+          await uploadSingleEntry(entry, batchIndex)
+        }
+      }
+      const workerCount = Math.min(safeConcurrency, smallEntries.length)
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+    }
+
+    // Anti-OOM safeguard: upload large files (>20 MB) strictly sequentially (concurrency = 1)
+    for (const entry of largeEntries) {
+      await uploadSingleEntry(entry, batchIndex)
+    }
   }
 
   const uploaded = uploadedSlots.filter((item) => item !== null)

@@ -12,8 +12,10 @@ import {
   type SharedSpacesSnapshot,
   type SpaceFile,
 } from '@agentrouter-top/container-protocol'
+import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { mapSandboxFile, mapSpaceFile } from '../shared/mappers.ts'
+import { createProjectStorageQuotaError } from './sandbox-files-repo.ts'
 import {
   DANGEROUS_SPACE_EXTENSIONS,
   DANGEROUS_SPACE_MIMES,
@@ -348,7 +350,7 @@ export class SharedSpacesDomain {
     expectedAccess: string | ProjectAccessContext,
     projectId: string,
     rawBody: unknown,
-    options: { maxFileBytes?: number } = {},
+    options: { maxFileBytes?: number; maxProjectStorageBytes?: number } = {},
   ): Promise<{ file: SandboxFile; deduplicated: boolean }> {
     const body = ImportSharedFileInputSchema.parse(rawBody)
     const project = await this.ctx.getProjectOrThrow(projectId, expectedAccess)
@@ -405,6 +407,21 @@ export class SharedSpacesDomain {
       return { file: mapSandboxFile(existingRes.rows[0]), deduplicated: true }
     }
 
+    const maxProjectStorage = Number(options.maxProjectStorageBytes ?? 0)
+    const enforceStorageQuota = Number.isFinite(maxProjectStorage) && maxProjectStorage > 0
+    if (enforceStorageQuota) {
+      const usageRes = await this.ctx.pool.query(
+        `SELECT COALESCE(SUM(bytes), 0)::BIGINT AS total_bytes
+         FROM sandbox_files
+         WHERE project_id = $1 AND purged_at IS NULL`,
+        [project.id],
+      )
+      const usedBytes = Number(usageRes.rows[0]?.total_bytes ?? 0)
+      if (usedBytes + bytes.byteLength > maxProjectStorage) {
+        throw createProjectStorageQuotaError(usedBytes, maxProjectStorage)
+      }
+    }
+
     const relativePath = SafeRelativePathSchema.parse(spaceFile.filename)
     const fileId = `fil_${randomUUID().slice(0, 12)}`
     const stored = await this.ctx.storage.writeProjectFile({
@@ -417,26 +434,47 @@ export class SharedSpacesDomain {
       expectedSha256: spaceFile.sha256,
     })
 
-    const { rows } = await this.ctx.pool.query(
-      `INSERT INTO sandbox_files (
-         id, project_id, subject, area, path, filename, mime_type,
-         bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
-       ) VALUES ($1, $2, $3, 'inputs', $4, $5, $6, $7, $8, NULL, 'customer', $9, NOW(), NOW())
-       RETURNING *`,
-      [
-        fileId,
-        project.id,
-        project.subject,
-        relativePath,
-        spaceFile.filename,
-        spaceFile.mimeType,
-        stored.bytes,
-        stored.sha256,
-        stored.storageRelPath,
-      ],
-    )
-    await this.ctx.pool.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
-    return { file: mapSandboxFile(rows[0]!), deduplicated: false }
+    try {
+      const inserted = await withTransaction(this.ctx.pool, async (client) => {
+        await client.query(`SELECT id FROM projects WHERE id = $1 FOR UPDATE`, [project.id])
+        if (enforceStorageQuota) {
+          const usageRes = await client.query(
+            `SELECT COALESCE(SUM(bytes), 0)::BIGINT AS total_bytes
+             FROM sandbox_files
+             WHERE project_id = $1 AND purged_at IS NULL`,
+            [project.id],
+          )
+          const usedBytes = Number(usageRes.rows[0]?.total_bytes ?? 0)
+          if (usedBytes + stored.bytes > maxProjectStorage) {
+            throw createProjectStorageQuotaError(usedBytes, maxProjectStorage)
+          }
+        }
+        const { rows } = await client.query(
+          `INSERT INTO sandbox_files (
+             id, project_id, subject, area, path, filename, mime_type,
+             bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
+           ) VALUES ($1, $2, $3, 'inputs', $4, $5, $6, $7, $8, NULL, 'customer', $9, NOW(), NOW())
+           RETURNING *`,
+          [
+            fileId,
+            project.id,
+            project.subject,
+            relativePath,
+            spaceFile.filename,
+            spaceFile.mimeType,
+            stored.bytes,
+            stored.sha256,
+            stored.storageRelPath,
+          ],
+        )
+        await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+        return mapSandboxFile(rows[0]!)
+      })
+      return { file: inserted, deduplicated: false }
+    } catch (err) {
+      await this.ctx.storage.deleteStoredFile(stored.storageRelPath).catch(() => {})
+      throw err
+    }
   }
 
   async getProjectSpacesForBridge(projectId: string): Promise<BridgeProjectSpacesResponse> {

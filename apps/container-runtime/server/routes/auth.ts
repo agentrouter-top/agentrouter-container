@@ -52,6 +52,10 @@ export async function tryRoutePublicAuth(
         container: config.container,
         catalog: config.catalog,
         pricingEstimate: estimateContainerPricing(config.container, config.catalog),
+        limits: {
+          maxUploadBytes: config.maxUploadBytes,
+          maxProjectStorageBytes: config.maxProjectStorageBytes,
+        },
       })
       return true
     }
@@ -93,6 +97,8 @@ export async function tryRoutePublicAuth(
         isOperator,
         isExplicitOperator,
         deliveryReleaseMode: config.deliveryReleaseMode,
+        maxUploadBytes: config.maxUploadBytes,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
         aiAccess,
         workspaceAccess,
         authMode: auth.authMode,

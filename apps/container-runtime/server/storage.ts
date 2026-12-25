@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants as fsConstants } from 'node:fs'
-import { access, chmod, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { constants as fsConstants, createWriteStream } from 'node:fs'
+import { access, chmod, mkdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   SafeRelativePathSchema,
@@ -107,6 +107,148 @@ export class SandboxStorage {
       storageRelPath,
       bytes: input.data.byteLength,
       sha256,
+    }
+  }
+
+  async writeProjectFileFromStream(input: {
+    subject: string
+    projectId: string
+    area: SandboxArea
+    fileId: string
+    relativePath: string
+    stream: AsyncIterable<Buffer | Uint8Array | string>
+    maxBytes: number
+    maxRemainingProjectBytes?: number
+    createQuotaError?: (writtenBytes: number) => Error
+    expectedSha256?: string
+  }): Promise<StoredFileResult> {
+    const area = SandboxAreaSchema.parse(input.area)
+    const validatedRel = SafeRelativePathSchema.parse(input.relativePath)
+
+    const projectRoot = this.getProjectRootDir(input.subject, input.projectId)
+    const areaRoot = resolveContainedPath(projectRoot, area)
+    const safeFileId = sanitizeSegment(input.fileId)
+    const relSegments = sanitizeRelativeSegments(validatedRel)
+    const absPath = resolveContainedPath(areaRoot, safeFileId, ...relSegments)
+    const tempPath = `${absPath}.part-${randomUUID().slice(0, 8)}`
+
+    await mkdir(path.dirname(absPath), { recursive: true })
+
+    const hash = createHash('sha256')
+    let totalBytes = 0
+    let writeStreamError: Error | null = null
+    const ws = createWriteStream(tempPath)
+    ws.on('error', (err) => {
+      writeStreamError = err
+    })
+
+    const waitForDrain = () =>
+      new Promise<void>((resolve, reject) => {
+        if (writeStreamError) {
+          reject(writeStreamError)
+          return
+        }
+        const onDrain = () => {
+          cleanup()
+          resolve()
+        }
+        const onErr = (err: Error) => {
+          cleanup()
+          reject(err)
+        }
+        const cleanup = () => {
+          ws.off('drain', onDrain)
+          ws.off('error', onErr)
+        }
+        ws.once('drain', onDrain)
+        ws.once('error', onErr)
+      })
+
+    try {
+      for await (const chunk of input.stream) {
+        if (writeStreamError) throw writeStreamError
+        const buf =
+          typeof chunk === 'string'
+            ? Buffer.from(chunk)
+            : Buffer.isBuffer(chunk)
+              ? chunk
+              : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+        totalBytes += buf.byteLength
+        if (totalBytes > input.maxBytes) {
+          throw new HttpError(
+            413,
+            'payload_too_large',
+            `Request body exceeds maximum size (${input.maxBytes} bytes)`,
+          )
+        }
+        if (
+          input.maxRemainingProjectBytes !== undefined &&
+          totalBytes > input.maxRemainingProjectBytes
+        ) {
+          throw input.createQuotaError
+            ? input.createQuotaError(totalBytes)
+            : new HttpError(413, 'project_storage_quota_exceeded', '项目存储空间已达到上限')
+        }
+        if (buf.byteLength > 0) {
+          hash.update(buf)
+          if (!ws.write(buf)) {
+            await waitForDrain()
+          }
+        }
+      }
+
+      if (writeStreamError) throw writeStreamError
+      await new Promise<void>((resolve, reject) => {
+        if (writeStreamError) {
+          reject(writeStreamError)
+          return
+        }
+        const onFinish = () => {
+          cleanup()
+          resolve()
+        }
+        const onErr = (err: Error) => {
+          cleanup()
+          reject(err)
+        }
+        const cleanup = () => {
+          ws.off('finish', onFinish)
+          ws.off('error', onErr)
+        }
+        ws.once('finish', onFinish)
+        ws.once('error', onErr)
+        ws.end()
+      })
+
+      const sha256 = hash.digest('hex')
+      if (input.expectedSha256 && input.expectedSha256.toLowerCase() !== sha256) {
+        throw new HttpError(
+          400,
+          'sha256_mismatch',
+          'Uploaded payload SHA-256 does not match X-Sandbox-Sha256 header',
+        )
+      }
+
+      await rename(tempPath, absPath)
+      const storageRelPath = path.relative(this.baseDir, absPath).split(path.sep).join('/')
+      return {
+        storageRelPath,
+        bytes: totalBytes,
+        sha256,
+      }
+    } catch (err) {
+      if (!ws.closed) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 200)
+          ws.once('close', () => {
+            clearTimeout(timer)
+            resolve()
+          })
+          ws.destroy()
+        })
+      }
+      await rm(tempPath, { force: true }).catch(() => {})
+      throw err
     }
   }
 

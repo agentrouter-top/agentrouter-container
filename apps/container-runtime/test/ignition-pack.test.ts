@@ -848,4 +848,142 @@ describe('Doc Studio Pilot Ignition Pack (manual_release + Operator Inbox + #57 
       expect(msgRes.status).toBe(201)
     },
   )
+
+  it(
+    'exposes maxUploadBytes & maxProjectStorageBytes on /me + /definition and enforces project storage quota via streaming upload without losing prior files',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-ignition-quota-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_quota_test',
+        AUTH_MODE: 'dev_header',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        MAX_UPLOAD_BYTES: '209715200', // 200 MB
+        MAX_PROJECT_STORAGE_BYTES: '1024', // tight 1 KB quota for fast test
+      })
+      cleanups.push(() => runtime.close())
+      const base = runtime.baseUrl
+      const hdr = { 'X-Subject': 'cust_quota' }
+
+      const me = (await (await fetch(`${base}/api/container/v1/me`, { headers: hdr })).json()) as {
+        maxUploadBytes: number
+        maxProjectStorageBytes: number
+      }
+      expect(me.maxUploadBytes).toBe(209_715_200)
+      expect(me.maxProjectStorageBytes).toBe(1024)
+
+      const def = (await (await fetch(`${base}/api/container/v1/definition`)).json()) as {
+        limits: { maxUploadBytes: number; maxProjectStorageBytes: number }
+      }
+      expect(def.limits.maxUploadBytes).toBe(209_715_200)
+      expect(def.limits.maxProjectStorageBytes).toBe(1024)
+
+      const { project } = (await (
+        await fetch(`${base}/api/container/v1/projects`, {
+          method: 'POST',
+          headers: { ...hdr, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: '20GB 额度测试项目', workflowMode: 'direct' }),
+        })
+      ).json()) as { project: { id: string } }
+
+      // Upload 700 B -> succeeds
+      const up1 = await fetch(`${base}/api/container/v1/projects/${project.id}/files`, {
+        method: 'POST',
+        headers: {
+          ...hdr,
+          'Content-Type': 'application/octet-stream',
+          'X-Sandbox-Path': encodeURIComponent('part1.bin'),
+          'X-Sandbox-Filename': encodeURIComponent('part1.bin'),
+        },
+        body: Buffer.alloc(700, 0x61),
+      })
+      expect(up1.status).toBe(201)
+      const { file: file1 } = (await up1.json()) as { file: { id: string; bytes: number } }
+      expect(file1.bytes).toBe(700)
+
+      // Upload 500 B -> exceeds 1024 B quota -> 413 project_storage_quota_exceeded with friendly Chinese error!
+      const up2 = await fetch(`${base}/api/container/v1/projects/${project.id}/files`, {
+        method: 'POST',
+        headers: {
+          ...hdr,
+          'Content-Type': 'application/octet-stream',
+          'X-Sandbox-Path': encodeURIComponent('part2.bin'),
+          'X-Sandbox-Filename': encodeURIComponent('part2.bin'),
+        },
+        body: Buffer.alloc(500, 0x62),
+      })
+      expect(up2.status).toBe(413)
+      const up2Err = (await up2.json()) as { error: { code: string; message: string } }
+      expect(up2Err.error.code).toBe('project_storage_quota_exceeded')
+      expect(up2Err.error.message).toContain('项目存储空间已达到上限')
+
+      // Prior file is still intact; deleting it reclaims quota so new upload succeeds!
+      const listBefore = (await (
+        await fetch(`${base}/api/container/v1/projects/${project.id}/files`, { headers: hdr })
+      ).json()) as { files: Array<{ id: string }> }
+      expect(listBefore.files.map((f) => f.id)).toEqual([file1.id])
+
+      expect(
+        (await fetch(`${base}/api/container/v1/projects/${project.id}/files/${file1.id}`, {
+          method: 'DELETE',
+          headers: hdr,
+        })).status,
+      ).toBe(200)
+
+      const up3 = await fetch(`${base}/api/container/v1/projects/${project.id}/files`, {
+        method: 'POST',
+        headers: {
+          ...hdr,
+          'Content-Type': 'application/octet-stream',
+          'X-Sandbox-Path': encodeURIComponent('part2.bin'),
+          'X-Sandbox-Filename': encodeURIComponent('part2.bin'),
+        },
+        body: Buffer.alloc(500, 0x62),
+      })
+      expect(up3.status).toBe(201)
+
+      // Shared-space import also enforces MAX_PROJECT_STORAGE_BYTES (500 + 600 > 1024 -> 413)
+      const upShared = await fetch(`${base}/api/container/v1/spaces/shared/files`, {
+        method: 'POST',
+        headers: {
+          ...hdr,
+          'Content-Type': 'application/octet-stream',
+          'X-Space-Path': encodeURIComponent('shared-big.txt'),
+          'X-Space-Filename': encodeURIComponent('shared-big.txt'),
+          'X-Space-Mime-Type': 'text/plain',
+        },
+        body: Buffer.alloc(600, 0x63),
+      })
+      expect(upShared.status).toBe(201)
+      const { file: sharedBig } = (await upShared.json()) as { file: { id: string } }
+      const impOver = await fetch(`${base}/api/container/v1/projects/${project.id}/files/import-shared`, {
+        method: 'POST',
+        headers: { ...hdr, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spaceFileId: sharedBig.id }),
+      })
+      expect(impOver.status).toBe(413)
+      const impOverErr = (await impOver.json()) as { error: { code: string } }
+      expect(impOverErr.error.code).toBe('project_storage_quota_exceeded')
+
+      // POST /events accepts >100 stagedFileIds (up to 10,000) without ZodError
+      const manyStagedIds = Array.from({ length: 150 }, (_, i) => `fil_bulk_${i + 1}`)
+      const msgBulkRes = await fetch(`${base}/api/container/v1/projects/${project.id}/events`, {
+        method: 'POST',
+        headers: { ...hdr, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          body: '请处理我刚拖入的 150 份资料',
+          stagedFileIds: manyStagedIds,
+        }),
+      })
+      expect(msgBulkRes.status).toBe(201)
+    },
+  )
 })

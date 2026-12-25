@@ -613,6 +613,8 @@ export class ContainerStore {
 
   uploadFile: SandboxFilesDomain['uploadFile'] = (...args) =>
     this.sandboxFilesDomain.uploadFile(...args)
+  uploadFileStream: SandboxFilesDomain['uploadFileStream'] = (...args) =>
+    this.sandboxFilesDomain.uploadFileStream(...args)
   listProjectFiles: SandboxFilesDomain['listProjectFiles'] = (...args) =>
     this.sandboxFilesDomain.listProjectFiles(...args)
   getFileForDownload: SandboxFilesDomain['getFileForDownload'] = (...args) =>

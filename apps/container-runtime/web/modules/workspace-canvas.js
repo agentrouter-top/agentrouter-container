@@ -468,7 +468,7 @@ export function attachGlobalSpaceDropController({
     }
     if (subEl) {
       subEl.textContent = isShared
-        ? '支持拖拽文件或整个文件夹（自动读取子目录，单文件 ≤ 50 MB）'
+        ? '支持拖拽文件或整个文件夹（自动读取子目录，后台分批同步）'
         : '支持拖拽任意资料文件或整个文件夹，后台自动同步且不打断当前工作'
     }
   }
