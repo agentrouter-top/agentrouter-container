@@ -24,8 +24,10 @@ import {
   getActiveStagedFiles,
   getUsageSummary,
   hasActiveMonthlyPass,
+  hasPostStarterDeliverables,
   isBillingEnabled,
   isBlankProject,
+  isManualReleaseProject,
   isNonChatEventKind,
   isPaygContainer,
   isProjectClosed,
@@ -91,6 +93,10 @@ let spaceNoticeTimer = null
 let topbarSpacePulseTimer = null
 let seenTimelineProjectId = null
 const seenTimelineEventKeys = new Set()
+let dropIntakeFiles = []
+let dropIntakeSubmitting = false
+let pendingInviteCode = ''
+let inlineRenaming = false
 const LAST_PROJECT_STORAGE_KEY = 'ar_last_active_project_id'
 const STAGED_FILES_STORAGE_KEY = 'ar_staged_files_v1'
 
@@ -365,8 +371,57 @@ function openAiGateModal(message = '') {
   modal.classList.remove('hidden')
   const codeInput = el('ai-gate-code-input')
   if (codeInput) {
-    codeInput.value = ''
+    codeInput.value = pendingInviteCode || ''
     setTimeout(() => codeInput.focus(), 40)
+  }
+}
+
+async function ensureAiAccessBeforeAction() {
+  if (!state.me?.aiAccess || state.me.aiAccess.allowed !== false) {
+    return true
+  }
+  if (pendingInviteCode) {
+    try {
+      await ensureGuestAuthenticated()
+      const res = await api.redeemInviteCode(pendingInviteCode)
+      if (state.me && res?.aiAccess) {
+        state.me.aiAccess = res.aiAccess
+      }
+      pendingInviteCode = ''
+      stripInviteQueryParam()
+      el('drop-intake-invite-pill')?.classList.add('hidden')
+      if (state.me?.aiAccess?.allowed !== false) {
+        showToast('邀请码已自动生效，权限已解锁', 'ok', 3400)
+        return true
+      }
+    } catch (err) {
+      openAiGateModal(err?.message || 'URL 中的邀请码无效或已过期，请核对后重试')
+      const errEl = el('ai-gate-error')
+      if (errEl && err?.message) {
+        errEl.textContent = err.message
+        errEl.classList.remove('hidden')
+      }
+      return false
+    }
+  }
+  openAiGateModal(
+    state.me?.isGuest
+      ? '当前工作空间仅向已登录授权账号或受邀用户开放协作，请先登录账号或输入邀请码。'
+      : '当前账号尚未开通协作权限，请输入邀请码或完成账户充值后继续使用。',
+  )
+  return false
+}
+
+function stripInviteQueryParam() {
+  if (typeof window === 'undefined' || !window.history?.replaceState) return
+  try {
+    const url = new URL(window.location.href)
+    if (url.searchParams.has('invite')) {
+      url.searchParams.delete('invite')
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -459,17 +514,25 @@ function syncBrowserUrl({
       if (viewMode === 'workroom' && projectId) {
         url.searchParams.set('project', projectId)
         url.searchParams.delete('view')
+        url.searchParams.delete('intake')
+      } else if (viewMode === 'drop-intake') {
+        url.searchParams.delete('project')
+        url.searchParams.delete('view')
+        url.searchParams.set('intake', 'drop')
       } else if (viewMode === 'welcome') {
         url.searchParams.delete('project')
+        url.searchParams.delete('intake')
         url.searchParams.set('view', 'new')
       } else {
         url.searchParams.delete('project')
+        url.searchParams.delete('intake')
         url.searchParams.set('view', 'workroom')
       }
       if (url.hash === '#workroom') url.hash = ''
     } else {
       url.searchParams.delete('project')
       url.searchParams.delete('view')
+      url.searchParams.delete('intake')
       if (url.hash === '#workroom') url.hash = ''
     }
     const next = `${url.pathname}${url.search}${url.hash}`
@@ -696,7 +759,8 @@ function updateComposerLockAndDisabled() {
   const purged = Boolean(proj?.purgedAt)
   const closed = inWorkroom && isProjectClosed(proj)
   const quotaBlocked = inWorkroom && isProjectQuotaBlocked(proj)
-  const operatorBlocked = isOperatorShared && (!state.me?.authenticated || Boolean(state.me?.isGuest))
+  const operatorBlocked =
+    isOperatorShared && (!state.me?.authenticated || Boolean(state.me?.isGuest) || !state.me?.isOperator)
   const composerDisabled = purged || closed || quotaBlocked || operatorBlocked
   const immediateUploadWelcome = isPaygContainer(state.definition) || hasActiveMonthlyPass(state.billing)
   const locked = inWelcome ? !immediateUploadWelcome : isUploadLocked(proj)
@@ -743,6 +807,7 @@ function setViewMode(mode) {
   el('app')?.classList.toggle('is-workroom-active', isWorkroom)
   el('workroom-head-copy')?.classList.toggle('hidden', !isWorkroom)
   el('btn-studio-drawer')?.classList.toggle('hidden', !isWorkroom)
+  el('view-drop-intake')?.classList.toggle('hidden', mode !== 'drop-intake')
   el('view-welcome')?.classList.toggle('hidden', mode !== 'welcome')
   el('view-workroom')?.classList.toggle('hidden', !isWorkroom)
   el('view-quick-upload')?.classList.toggle('hidden', mode !== 'quick-upload')
@@ -752,7 +817,7 @@ function setViewMode(mode) {
     stopActiveVoicePlayback()
     stopFallbackPolling()
     globalDropController?.hide?.()
-    workspaceCanvas?.close()
+    workspaceCanvas?.close({ skipFlush: true })
     clearComposerQuote()
     state.closeSse?.()
     state.closeSse = null
@@ -760,6 +825,8 @@ function setViewMode(mode) {
     state.studioStatus = null
     state.usageSummary = null
     state.coordinatorReceiptState = null
+    el('operator-control-bar')?.classList.add('hidden')
+    el('concierge-manual-banner')?.classList.add('hidden')
     renderStudioStrip(el('studio-status-strip'), {
       project: null,
       definition: state.definition,
@@ -781,10 +848,13 @@ function enterWorkroomLayer() {
   storefront?.showWorkroom()
 }
 
-function returnToStorefrontLayer() {
+async function returnToStorefrontLayer() {
+  if (workspaceCanvas?.hasUnsavedChanges?.()) {
+    await workspaceCanvas.flushUnsavedDraft()
+  }
   closeAllDrawers()
   globalDropController?.hide?.()
-  workspaceCanvas?.close()
+  workspaceCanvas?.close({ skipFlush: true })
   stopActiveVoicePlayback()
   state.layer = 'storefront'
   syncBrowserUrl({ layer: 'storefront', viewMode: state.viewMode, projectId: null })
@@ -1006,10 +1076,13 @@ function renderTopbarAccountPill() {
 }
 
 function refreshFrontdeskIndicator() {
-  const waiting = computeFrontdeskWaiting(state.events, sendingMessage) || state.awaitingFrontdesk
+  const waiting =
+    computeFrontdeskWaiting(state.events, sendingMessage, state.activeProject) ||
+    (!isManualReleaseProject(state.activeProject) && state.awaitingFrontdesk)
   renderFrontdeskStatus(el('frontdesk-status-pill'), {
     awaitingFrontdesk: waiting,
     project: state.activeProject,
+    defaultManualMode: state.me?.deliveryReleaseMode === 'manual_release',
   })
 }
 
@@ -1039,22 +1112,82 @@ function renderComposerAttachments() {
   })
 }
 
+function syncDropIntakeFooterLinks() {
+  const myBtn = el('btn-drop-my-projects')
+  if (myBtn) {
+    const cnt = Array.isArray(state.projects) ? state.projects.length : 0
+    myBtn.classList.toggle('hidden', cnt === 0)
+    myBtn.textContent = cnt > 0 ? `我的项目 (${cnt})` : '我的项目'
+  }
+  const inboxBtn = el('btn-drop-operator-inbox')
+  if (inboxBtn) {
+    const isOp = Boolean(state.me?.isExplicitOperator)
+    const cnt = Array.isArray(state.operatorProjects) ? state.operatorProjects.length : 0
+    inboxBtn.classList.toggle('hidden', !isOp)
+    inboxBtn.textContent = cnt > 0 ? `打开客户收件箱 (${cnt})` : '打开客户收件箱'
+  }
+}
+
+async function refreshOperatorInbox() {
+  if (!state.me?.isExplicitOperator) {
+    state.operatorProjects = []
+    return []
+  }
+  try {
+    const res = await api.listOperatorProjects(150)
+    state.operatorProjects = Array.isArray(res?.projects) ? res.projects : []
+  } catch {
+    state.operatorProjects = []
+  }
+  syncDropIntakeFooterLinks()
+  refreshAccountAndProjectDrawers()
+  return state.operatorProjects
+}
+
 function refreshAccountAndProjectDrawers() {
   const sharedCount =
     (state.sharedSpaces?.studioFiles?.length || 0) +
     (state.sharedSpaces?.customerFiles?.length || 0)
+  syncDropIntakeFooterLinks()
   renderProjectSwitcher(el('projects-drawer-body'), {
     projects: state.projects,
+    operatorProjects: state.operatorProjects,
     activeProjectId: state.activeProjectId,
+    me: state.me,
+    activeTab: state.projectDrawerTab,
+    searchQuery: state.projectDrawerSearch,
+    statusFilter: state.projectDrawerStatusFilter,
     definition: state.definition,
     sharedCount,
     onSelectProject: (projectId) => {
       closeAllDrawers()
       void openProject(projectId)
     },
+    onSelectDrawerTab: (nextTab) => {
+      state.projectDrawerTab = nextTab === 'inbox' ? 'inbox' : 'mine'
+      state.projectDrawerSearch = ''
+      state.projectDrawerStatusFilter = 'all'
+      refreshAccountAndProjectDrawers()
+      if (state.projectDrawerTab === 'inbox') {
+        void refreshOperatorInbox()
+      }
+    },
+    onSearchChange: (q) => {
+      state.projectDrawerSearch = q
+    },
+    onStatusFilterChange: (f) => {
+      state.projectDrawerStatusFilter = f
+    },
+    onRefreshOperatorInbox: () => {
+      void refreshOperatorInbox().then(() => showToast('客户收件箱已刷新'))
+    },
     onNewConsult: () => {
       closeAllDrawers()
-      startFreshConsultationView()
+      if (state.me?.deliveryReleaseMode === 'manual_release' && isDocStudioBlankProjectSupported()) {
+        void openDropIntakeView()
+      } else {
+        void startFreshConsultationView()
+      }
     },
     onNewBlankProject: () => {
       closeAllDrawers()
@@ -1134,6 +1267,8 @@ function refreshAccountAndProjectDrawers() {
       state.events = []
       state.annotations = []
       state.projects = []
+      state.operatorProjects = []
+      state.projectDrawerTab = 'mine'
       state.credits = null
       state.billing = null
       state.orgUsage = null
@@ -1215,7 +1350,8 @@ function renderWelcomeTemplateGallery() {
     if (emptyCopy && state.definition?.branding?.welcomeCopy) {
       emptyCopy.textContent = state.definition.branding.welcomeCopy
     }
-    const needsOperatorLogin = isOperatorShared && (!state.me?.authenticated || Boolean(state.me?.isGuest))
+    const needsOperatorLogin =
+      isOperatorShared && (!state.me?.authenticated || Boolean(state.me?.isGuest) || !state.me?.isOperator)
     el('btn-ops-open-login')?.classList.toggle('hidden', !needsOperatorLogin)
     el('btn-ops-refresh-queue')?.classList.toggle('hidden', needsOperatorLogin)
     return
@@ -1366,7 +1502,37 @@ function renderWelcomeTemplateGallery() {
   }
 }
 
-function startFreshConsultationView() {
+async function openDropIntakeView() {
+  if (workspaceCanvas?.hasUnsavedChanges?.()) {
+    await workspaceCanvas.flushUnsavedDraft()
+  }
+  state.activeProjectId = null
+  state.activeProject = null
+  state.activeFiles = []
+  state.events = []
+  state.annotations = []
+  state.lastSeq = 0
+  state.composerPendingFiles = []
+  state.awaitingFrontdesk = false
+  state.usageSummary = null
+  state.launchingTemplateId = null
+  renderComposerAttachments()
+  showBanner('')
+  enterWorkroomLayer()
+  setViewMode('drop-intake')
+  syncBrowserUrl({ layer: 'workroom', viewMode: 'drop-intake', projectId: null })
+  el('drop-intake-invite-pill')?.classList.toggle('hidden', !pendingInviteCode)
+  renderDropIntakeFileList()
+  syncDropIntakeSubmitState()
+  syncDropIntakeFooterLinks()
+  refreshFrontdeskIndicator()
+  refreshAccountAndProjectDrawers()
+}
+
+async function startFreshConsultationView() {
+  if (workspaceCanvas?.hasUnsavedChanges?.()) {
+    await workspaceCanvas.flushUnsavedDraft()
+  }
   state.activeProjectId = null
   state.activeProject = null
   state.activeFiles = []
@@ -1390,6 +1556,9 @@ function startFreshConsultationView() {
 
 async function startBlankProject(customTitle = '') {
   if (state.launchingTemplateId) return
+  if (workspaceCanvas?.hasUnsavedChanges?.()) {
+    await workspaceCanvas.flushUnsavedDraft()
+  }
 
   state.launchingTemplateId = '__blank__'
   if (state.viewMode === 'welcome') {
@@ -1436,6 +1605,7 @@ async function startBlankProject(customTitle = '') {
     workspaceCanvas?.setProjectContext({
       definition: state.definition,
       project: state.activeProject,
+      isExplicitOperator: Boolean(state.me?.isExplicitOperator),
       files: state.activeFiles,
       events: state.events,
       sharedSpaces: state.sharedSpaces,
@@ -1473,6 +1643,9 @@ async function startProjectFromTemplate(templateOrId) {
   const tpl =
     typeof templateOrId === 'string' ? getStarterTemplateById(templateOrId) : templateOrId
   if (!tpl || state.launchingTemplateId) return
+  if (workspaceCanvas?.hasUnsavedChanges?.()) {
+    await workspaceCanvas.flushUnsavedDraft()
+  }
 
   state.launchingTemplateId = tpl.id
   renderWelcomeTemplateGallery()
@@ -1514,6 +1687,7 @@ async function startProjectFromTemplate(templateOrId) {
     workspaceCanvas?.setProjectContext({
       definition: state.definition,
       project: state.activeProject,
+      isExplicitOperator: Boolean(state.me?.isExplicitOperator),
       files: state.activeFiles,
       events: state.events,
       sharedSpaces: state.sharedSpaces,
@@ -1658,12 +1832,13 @@ async function refreshSessionData() {
   state.me = await api.getMe()
   const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
   const billingEnabled = isBillingEnabled(state.definition)
-  if (!state.me.authenticated || (isOperatorShared && state.me.isGuest)) {
+  if (!state.me.authenticated || (isOperatorShared && (state.me.isGuest || !state.me.isOperator))) {
     state.credits = null
     state.billing = null
     state.orgUsage = null
     state.selectedOrgId = null
     state.projects = []
+    state.operatorProjects = []
     state.vaultProfiles = []
     state.vaultItems = []
     state.sharedSpaces = { studioFiles: [], customerFiles: [] }
@@ -1678,7 +1853,7 @@ async function refreshSessionData() {
   const vaultEnabled = Boolean(
     state.definition?.vaultSchema || state.definition?.intake?.vaultMount?.enabled,
   )
-  const [creditsRes, billingRes, projectsRes, vaultRes, spacesRes] = await Promise.all([
+  const [creditsRes, billingRes, projectsRes, vaultRes, spacesRes, opProjectsRes] = await Promise.all([
     billingEnabled ? api.getCredits() : Promise.resolve(null),
     billingEnabled ? api.getBillingSummary().catch(() => null) : Promise.resolve(null),
     api.listProjects(),
@@ -1686,10 +1861,14 @@ async function refreshSessionData() {
     state.definition?.spacePolicy?.sharedSpaceEnabled !== false
       ? api.getSharedSpaces().catch(() => ({ studioFiles: [], customerFiles: [] }))
       : Promise.resolve({ studioFiles: [], customerFiles: [] }),
+    state.me?.isExplicitOperator
+      ? api.listOperatorProjects(150).catch(() => ({ projects: [] }))
+      : Promise.resolve({ projects: [] }),
   ])
   state.credits = creditsRes
   state.billing = billingRes
   state.projects = projectsRes.projects || []
+  state.operatorProjects = Array.isArray(opProjectsRes?.projects) ? opProjectsRes.projects : []
   state.vaultProfiles = vaultRes.profiles || []
   state.sharedSpaces = {
     studioFiles: Array.isArray(spacesRes?.studioFiles) ? spacesRes.studioFiles : [],
@@ -1963,6 +2142,10 @@ function connectWorkroomSse(projectId) {
 }
 
 async function openProject(projectId) {
+  if (workspaceCanvas?.hasUnsavedChanges?.()) {
+    await workspaceCanvas.flushUnsavedDraft()
+  }
+  cancelInlineProjectRename()
   state.closeSse?.()
   state.closeSse = null
   stopActiveVoicePlayback()
@@ -1984,13 +2167,14 @@ async function openProject(projectId) {
   state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), 0)
   state.studioStatus = detail.project?.studioStatus || null
   state.usageSummary = detail.project?.usageSummary || null
-  state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false)
+  state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false, state.activeProject)
   state.coordinatorReceiptState = null
   state.liveOpsExpanded = false
 
   workspaceCanvas?.setProjectContext({
     definition: state.definition,
     project: state.activeProject,
+    isExplicitOperator: Boolean(state.me?.isExplicitOperator),
     files: state.activeFiles,
     events: state.events,
     sharedSpaces: state.sharedSpaces,
@@ -2076,7 +2260,7 @@ async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
       state.closeSse?.updateCursor?.(state.lastSeq)
       renderTimeline()
     }
-    state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, sendingMessage)
+    state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, sendingMessage, state.activeProject)
     if (!state.awaitingFrontdesk) {
       state.coordinatorReceiptState = null
     }
@@ -2147,12 +2331,426 @@ async function refreshProjectsOnly() {
   refreshAccountAndProjectDrawers()
 }
 
+function renderConciergeManualBanner() {
+  const bannerEl = el('concierge-manual-banner')
+  if (!bannerEl) return
+  const proj = state.activeProject
+  if (
+    state.viewMode !== 'workroom' ||
+    !proj ||
+    !isManualReleaseProject(proj) ||
+    isProjectClosed(proj)
+  ) {
+    bannerEl.classList.add('hidden')
+    bannerEl.replaceChildren()
+    return
+  }
+
+  const hasOfficialDeliverable =
+    proj.status === 'delivered' || hasPostStarterDeliverables(state.activeFiles, proj)
+  let hasFollowUpAfterDeliverable = false
+  if (hasOfficialDeliverable) {
+    let lastDeliverableSeq = 0
+    let lastCustomerSeq = 0
+    for (const evt of state.events || []) {
+      if (evt?.payload?.kind === 'card' && evt.payload.card?.type === 'deliverable_bundle') {
+        lastDeliverableSeq = Math.max(lastDeliverableSeq, Number(evt.seq || 0))
+      }
+      if (evt?.actor?.role === 'customer' && evt.payload?.kind === 'text') {
+        lastCustomerSeq = Math.max(lastCustomerSeq, Number(evt.seq || 0))
+      }
+    }
+    hasFollowUpAfterDeliverable = lastCustomerSeq > lastDeliverableSeq
+  }
+
+  const showPendingCopy = !hasOfficialDeliverable || hasFollowUpAfterDeliverable
+  const inputCount = (state.activeFiles || []).filter(
+    (f) => f && f.area === 'inputs' && !String(f.mimeType || '').startsWith('audio/'),
+  ).length
+
+  bannerEl.replaceChildren()
+  const inner = document.createElement('div')
+  inner.className = 'concierge-manual-inner'
+
+  const dot = document.createElement('span')
+  dot.className = 'concierge-manual-dot'
+  dot.setAttribute('aria-hidden', 'true')
+
+  const copy = document.createElement('div')
+  copy.className = 'concierge-manual-copy'
+  if (showPendingCopy) {
+    const strong = document.createElement('strong')
+    strong.textContent =
+      inputCount > 0 && !hasOfficialDeliverable
+        ? `已收到全部 ${inputCount} 份资料 · 已受理 · 专属交付团队正在定制打磨`
+        : '已受理 · 专属交付团队正在定制打磨'
+    copy.append(
+      strong,
+      document.createTextNode(' — 您可随时补充材料或留言，成稿审核完成后将第一时间推送至右侧画布'),
+    )
+  } else {
+    const strong = document.createElement('strong')
+    strong.textContent = '正式成稿已推送至右侧画布'
+    copy.append(
+      strong,
+      document.createTextNode(' — 请查收并确认验收；如需微调可随时继续补充材料或留言'),
+    )
+  }
+
+  inner.append(dot, copy)
+  bannerEl.appendChild(inner)
+  bannerEl.classList.remove('hidden')
+}
+
+function renderOperatorControlBar() {
+  const barEl = el('operator-control-bar')
+  if (!barEl) return
+  const proj = state.activeProject
+  if (
+    !state.me?.isExplicitOperator ||
+    state.viewMode !== 'workroom' ||
+    !proj ||
+    proj.purgedAt
+  ) {
+    barEl.classList.add('hidden')
+    barEl.replaceChildren()
+    return
+  }
+
+  const isManual = isManualReleaseProject(proj)
+  const inboxEntry = (state.operatorProjects || []).find((p) => p.id === proj.id)
+  const customerName = inboxEntry?.customerDisplayName || proj.subject
+  const workingCount = (state.activeFiles || []).filter(
+    (f) =>
+      f &&
+      f.area === 'working' &&
+      !String(f.filename || '').startsWith('.ar-') &&
+      !String(f.path || '').startsWith('specialists/'),
+  ).length
+
+  barEl.replaceChildren()
+  const inner = document.createElement('div')
+  inner.className = 'operator-control-inner'
+
+  const left = document.createElement('div')
+  left.className = 'operator-control-left'
+
+  const eyebrow = document.createElement('span')
+  eyebrow.className = 'operator-bar-eyebrow'
+  eyebrow.textContent = '运营把关台'
+
+  const modePill = document.createElement('span')
+  modePill.id = 'operator-release-mode-badge'
+  modePill.className = `operator-mode-pill ${isManual ? 'is-manual' : 'is-auto'}`
+  modePill.textContent = isManual ? '人工把关' : '自动交付'
+
+  left.append(eyebrow, modePill)
+
+  if (proj.subject && proj.subject !== state.me.subject) {
+    const cust = document.createElement('span')
+    cust.className = 'operator-bar-customer'
+    cust.textContent = `客户：${customerName}`
+    cust.title = `${customerName} (${proj.subject})`
+    left.appendChild(cust)
+  }
+
+  const actions = document.createElement('div')
+  actions.className = 'operator-control-actions'
+
+  const toggleBtn = document.createElement('button')
+  toggleBtn.type = 'button'
+  toggleBtn.id = 'btn-operator-toggle-mode'
+  toggleBtn.className = 'operator-bar-btn'
+  toggleBtn.textContent = isManual ? '切换为自动交付' : '切换为人工把关'
+  toggleBtn.addEventListener('click', () => {
+    void handleOperatorToggleReleaseMode(toggleBtn)
+  })
+
+  const uploadWorkingBtn = document.createElement('button')
+  uploadWorkingBtn.type = 'button'
+  uploadWorkingBtn.id = 'btn-operator-upload-working'
+  uploadWorkingBtn.className = 'operator-bar-btn'
+  uploadWorkingBtn.textContent = '+ 上传内部草稿'
+  uploadWorkingBtn.addEventListener('click', () => {
+    el('operator-working-file-input')?.click()
+  })
+
+  const publishBtn = document.createElement('button')
+  publishBtn.type = 'button'
+  publishBtn.id = 'btn-operator-publish-release'
+  publishBtn.className = 'operator-bar-btn is-primary'
+  publishBtn.textContent = workingCount > 0 ? `正式发布交付 (${workingCount})` : '正式发布交付'
+  publishBtn.addEventListener('click', () => {
+    openOperatorReleaseModal()
+  })
+
+  actions.append(toggleBtn, uploadWorkingBtn, publishBtn)
+  inner.append(left, actions)
+  barEl.appendChild(inner)
+  barEl.classList.remove('hidden')
+}
+
+async function handleOperatorToggleReleaseMode(triggerBtn = null) {
+  if (!state.activeProjectId || !state.activeProject || !state.me?.isExplicitOperator) return
+  const nextMode = isManualReleaseProject(state.activeProject) ? 'auto' : 'manual_release'
+  if (triggerBtn) triggerBtn.disabled = true
+  try {
+    const res = await api.updateProjectReleaseMode(state.activeProjectId, nextMode)
+    if (res?.project) {
+      state.activeProject = res.project
+    }
+    renderWorkroomChrome()
+    void refreshOperatorInbox()
+    showToast(
+      nextMode === 'manual_release'
+        ? '已切换为「人工把关」模式（暂停 AI 自动回复，客户不可见内部草稿）'
+        : '已切换为「自动交付」模式',
+      'ok',
+      3600,
+    )
+  } catch (err) {
+    showToast(err?.message || '切换交付模式失败', 'warn')
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false
+  }
+}
+
+function getOperatorWorkingFiles() {
+  return (state.activeFiles || []).filter(
+    (f) =>
+      f &&
+      f.area === 'working' &&
+      !String(f.filename || '').startsWith('.ar-') &&
+      !String(f.path || '').startsWith('specialists/') &&
+      !String(f.path || '').startsWith('working/specialists/'),
+  )
+}
+
+function renderOperatorReleaseFileOptions() {
+  const listEl = el('operator-release-file-list')
+  if (!listEl) return
+  listEl.replaceChildren()
+  const workingFiles = getOperatorWorkingFiles()
+  const confirmBtn = el('btn-operator-release-confirm')
+
+  if (workingFiles.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'operator-release-empty'
+    empty.textContent = '当前项目内部草稿区暂无文件，请先点击上方「+ 上传内部草稿」或在右侧画布保存草稿。'
+    listEl.appendChild(empty)
+    if (confirmBtn) confirmBtn.disabled = true
+    return
+  }
+
+  if (confirmBtn) confirmBtn.disabled = false
+  const ordered = [...workingFiles].reverse()
+  ordered.forEach((f, idx) => {
+    const row = document.createElement('label')
+    row.className = 'operator-release-file-option'
+
+    const cb = document.createElement('input')
+    cb.type = 'checkbox'
+    cb.name = 'workingFileId'
+    cb.value = f.id
+    cb.checked = idx === 0
+
+    const meta = document.createElement('span')
+    meta.className = 'operator-release-file-meta'
+    const nameEl = document.createElement('span')
+    nameEl.className = 'operator-release-file-name'
+    nameEl.textContent = f.filename
+    const subEl = document.createElement('span')
+    subEl.className = 'operator-release-file-sub'
+    subEl.textContent = `${f.path} · ${formatBytes(f.bytes)}`
+    meta.append(nameEl, subEl)
+
+    row.append(cb, meta)
+    listEl.appendChild(row)
+  })
+}
+
+function openOperatorReleaseModal() {
+  if (!state.me?.isExplicitOperator || !state.activeProjectId) return
+  const modal = el('operator-release-modal')
+  if (!modal) return
+  const errEl = el('operator-release-error')
+  if (errEl) {
+    errEl.textContent = ''
+    errEl.classList.add('hidden')
+  }
+  const msgEl = el('operator-release-message')
+  if (msgEl && !msgEl.value.trim()) {
+    msgEl.value = ''
+  }
+  renderOperatorReleaseFileOptions()
+  modal.classList.remove('hidden')
+}
+
+function closeOperatorReleaseModal() {
+  el('operator-release-modal')?.classList.add('hidden')
+}
+
+async function handleOperatorUploadWorkingFiles(pickedFiles) {
+  const list = Array.from(pickedFiles || []).filter(Boolean)
+  if (!state.activeProjectId || !state.me?.isExplicitOperator || list.length === 0) return
+  try {
+    for (const file of list) {
+      await api.uploadProjectFile(state.activeProjectId, file, null, { area: 'working' })
+    }
+    await refreshActiveProjectMeta()
+    renderOperatorReleaseFileOptions()
+    void refreshOperatorInbox()
+    showToast(`已上传 ${list.length} 份内部草稿（客户不可见）`, 'ok', 3200)
+  } catch (err) {
+    showToast(err?.message || '上传内部草稿失败', 'warn')
+  }
+}
+
+async function handleOperatorSubmitRelease(evt) {
+  evt.preventDefault()
+  if (!state.activeProjectId || !state.me?.isExplicitOperator) return
+  const errEl = el('operator-release-error')
+  const confirmBtn = el('btn-operator-release-confirm')
+  errEl?.classList.add('hidden')
+
+  const checkedIds = Array.from(
+    document.querySelectorAll('#operator-release-file-list input[name="workingFileId"]:checked'),
+  )
+    .map((input) => input.value)
+    .filter(Boolean)
+
+  if (checkedIds.length === 0) {
+    if (errEl) {
+      errEl.textContent = '请至少勾选一份内部草稿文件再发布交付。'
+      errEl.classList.remove('hidden')
+    }
+    return
+  }
+
+  const message = el('operator-release-message')?.value?.trim() || ''
+  if (confirmBtn) {
+    confirmBtn.disabled = true
+    confirmBtn.textContent = '正在发布…'
+  }
+  try {
+    const res = await api.publishOperatorRelease(state.activeProjectId, {
+      workingFileIds: checkedIds,
+      ...(message ? { message } : {}),
+    })
+    closeOperatorReleaseModal()
+    if (el('operator-release-message')) el('operator-release-message').value = ''
+    await refreshActiveProjectMeta({ syncEvents: true })
+    void refreshOperatorInbox()
+    const firstDelivered = Array.isArray(res?.deliveredFiles) ? res.deliveredFiles[0] : null
+    if (firstDelivered && window.innerWidth >= 1024) {
+      void openFileInWorkspaceCanvas(firstDelivered)
+    }
+    showToast(`已正式发布 ${res?.deliveredFiles?.length || checkedIds.length} 份交付成稿给客户`, 'ok', 3800)
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err?.message || '正式发布交付失败，请重试'
+      errEl.classList.remove('hidden')
+    }
+  } finally {
+    if (confirmBtn) {
+      confirmBtn.disabled = false
+      confirmBtn.textContent = '正式交付给客户'
+    }
+  }
+}
+
+// ---- Inline Project Rename (`PATCH /api/container/v1/projects/:id`) ----
+
+function cancelInlineProjectRename() {
+  inlineRenaming = false
+  el('workroom-title')?.classList.remove('hidden')
+  el('workroom-title-input')?.classList.add('hidden')
+  el('btn-rename-project')?.classList.remove('hidden')
+}
+
+function startInlineProjectRename() {
+  const proj = state.activeProject
+  if (!proj || proj.purgedAt || inlineRenaming) return
+  const titleEl = el('workroom-title')
+  const inputEl = el('workroom-title-input')
+  const btnEl = el('btn-rename-project')
+  if (!titleEl || !inputEl) return
+  inlineRenaming = true
+  inputEl.value = proj.title || ''
+  titleEl.classList.add('hidden')
+  btnEl?.classList.add('hidden')
+  inputEl.classList.remove('hidden')
+  inputEl.focus()
+  inputEl.select()
+}
+
+async function commitInlineProjectRename() {
+  if (!inlineRenaming) return
+  const proj = state.activeProject
+  const inputEl = el('workroom-title-input')
+  const nextTitle = String(inputEl?.value || '').trim()
+  cancelInlineProjectRename()
+  if (!proj || !nextTitle || nextTitle === proj.title) return
+
+  const prevTitle = proj.title
+  proj.title = nextTitle
+  if (el('workroom-title')) el('workroom-title').textContent = nextTitle
+  try {
+    const res = await api.renameProject(proj.id, nextTitle)
+    const updatedProj = res?.project || { ...proj, title: nextTitle, updatedAt: new Date().toISOString() }
+    if (res?.project) {
+      state.activeProject = res.project
+    }
+    const sortByUpdatedDesc = (a, b) =>
+      Date.parse(b?.updatedAt || b?.createdAt || 0) - Date.parse(a?.updatedAt || a?.createdAt || 0)
+    if (Array.isArray(state.projects)) {
+      let found = false
+      state.projects = state.projects.map((item) => {
+        if (item && item.id === proj.id) {
+          found = true
+          return { ...item, ...updatedProj, title: updatedProj.title || nextTitle }
+        }
+        return item
+      })
+      if (!found && updatedProj.subject === state.me?.subject) {
+        state.projects.unshift(updatedProj)
+      }
+      state.projects.sort(sortByUpdatedDesc)
+    }
+    if (Array.isArray(state.operatorProjects) && state.operatorProjects.length > 0) {
+      state.operatorProjects = state.operatorProjects
+        .map((item) =>
+          item && item.id === proj.id
+            ? {
+                ...item,
+                title: updatedProj.title || nextTitle,
+                updatedAt: updatedProj.updatedAt || new Date().toISOString(),
+              }
+            : item,
+        )
+        .sort(sortByUpdatedDesc)
+    }
+    if (el('workroom-title')) el('workroom-title').textContent = updatedProj.title || nextTitle
+    renderStorefrontNavCta()
+    refreshAccountAndProjectDrawers()
+    showToast('项目名称已更新')
+  } catch (err) {
+    proj.title = prevTitle
+    if (el('workroom-title')) el('workroom-title').textContent = prevTitle
+    showToast(err?.message || '重命名失败，请重试', 'warn')
+  }
+}
+
 function renderWorkroomChrome() {
   const proj = state.activeProject
   if (!proj) return
 
   const titleEl = el('workroom-title')
-  if (titleEl) titleEl.textContent = proj.title
+  if (titleEl && !inlineRenaming) titleEl.textContent = proj.title
+  const renameBtn = el('btn-rename-project')
+  if (renameBtn && !inlineRenaming) {
+    renameBtn.classList.toggle('hidden', Boolean(proj.purgedAt))
+  }
 
   const phaseEl = el('workroom-phase-text')
   if (phaseEl) phaseEl.textContent = deriveStageDisplayLabel(state.definition, proj, state.activeFiles)
@@ -2179,6 +2777,8 @@ function renderWorkroomChrome() {
     }
   }
 
+  renderOperatorControlBar()
+  renderConciergeManualBanner()
   refreshFrontdeskIndicator()
   renderQuotaSurfaces()
   updateComposerLockAndDisabled()
@@ -2186,6 +2786,7 @@ function renderWorkroomChrome() {
   workspaceCanvas?.setProjectContext({
     definition: state.definition,
     project: proj,
+    isExplicitOperator: Boolean(state.me?.isExplicitOperator),
     files: state.activeFiles,
     events: state.events,
     sharedSpaces: state.sharedSpaces,
@@ -2310,6 +2911,8 @@ function renderCurrentStudioDrawer() {
     onPurge: handlePurgeActiveProject,
     onOpenFileInCanvas: openFileInWorkspaceCanvas,
     onPromoteProjectFile: handlePromoteProjectFile,
+    onDeleteProjectFile: handleDeleteProjectFile,
+    onImportSharedFile: handleImportSharedFileToProject,
     onUploadProjectFiles: handleUploadProjectFiles,
     onUploadSharedFiles: handleUploadSharedFiles,
     onDeleteSharedFile: handleDeleteSharedFile,
@@ -2487,6 +3090,80 @@ async function handlePromoteProjectFile(file) {
     )
   } catch (err) {
     showSpaceUploadNotice(err.message || '存入共享空间失败', { tone: 'warn', autoHideMs: 3800 })
+  }
+}
+
+async function handleDeleteProjectFile(file) {
+  if (!state.activeProjectId || !file?.id) return
+  const projectId = state.activeProjectId
+  const wasCanvasFile = state.activeCanvasFileId === file.id
+  try {
+    await api.deleteProjectFile(projectId, file.id)
+    if (Array.isArray(state.stagedFilesByProject[projectId])) {
+      state.stagedFilesByProject[projectId] = state.stagedFilesByProject[projectId].filter(
+        (item) => item && item.id !== file.id,
+      )
+      persistStagedFilesToSession()
+    }
+    workspaceCanvas?.invalidateBufferCache?.([file.id])
+    await refreshActiveProjectMeta()
+    renderComposerStagedBar()
+    if (wasCanvasFile) {
+      const nextTarget = workspaceCanvas?.getDefaultOpenFile()
+      if (nextTarget) {
+        void openFileInWorkspaceCanvas(nextTarget)
+      } else {
+        workspaceCanvas?.close({ skipFlush: true })
+      }
+    }
+    showToast(`已从项目空间移除「${file.filename}」`)
+  } catch (err) {
+    showToast(err?.message || '移除项目文件失败', 'warn')
+  }
+}
+
+async function handleImportSharedFileToProject(spaceFile) {
+  if (!spaceFile?.id) return
+  try {
+    await ensureGuestAuthenticated()
+    let targetProjectId = state.activeProjectId
+    if (!targetProjectId) {
+      const cleanName = String(spaceFile.filename || '').replace(/\.[^.]+$/, '').trim() || '共享资料项目'
+      const created = await api.createProject({
+        title: cleanName,
+        workflowMode: 'direct',
+        intakeData: { entry: 'blank_project' },
+      })
+      targetProjectId = created.project.id
+      await openProject(targetProjectId)
+      void refreshProjectsOnly().catch(() => {})
+    }
+
+    const res = await api.importSharedFileToProject(targetProjectId, spaceFile.id)
+    if (res?.file) {
+      stageUploadedFilesForProject(targetProjectId, [res.file])
+    }
+    await refreshActiveProjectMeta()
+    renderComposerStagedBar()
+    if (state.events.length === 0 && (isBlankProject(state.activeProject) || isManualReleaseProject(state.activeProject))) {
+      renderTimeline()
+    }
+    pulseSpaceTriggerBadges()
+    showToast(
+      res?.deduplicated
+        ? `项目空间中已有「${spaceFile.filename}」`
+        : `已将「${spaceFile.filename}」引入当前项目`,
+      'ok',
+      3400,
+    )
+    if (state.definition?.canvasPluginId === 'sheet' && res?.file) {
+      const ext = getFileExtension(res.file.filename)
+      if (['.xlsx', '.xls', '.csv'].includes(ext) && (window.innerWidth >= 1024 || workspaceCanvas?.isOpen())) {
+        void openFileInWorkspaceCanvas(res.file)
+      }
+    }
+  } catch (err) {
+    showToast(err?.message || '引入共享资料失败', 'warn')
   }
 }
 
@@ -2830,6 +3507,92 @@ function buildBlankProjectEmptyState() {
   return wrap
 }
 
+function buildConciergeReceiptCard() {
+  const card = document.createElement('section')
+  card.id = 'concierge-receipt-card'
+  card.className = 'concierge-receipt-card'
+  card.setAttribute('aria-label', '项目资料已受理')
+
+  const inputFiles = (state.activeFiles || []).filter(
+    (f) => f && f.area === 'inputs' && !String(f.mimeType || '').startsWith('audio/'),
+  )
+
+  const badge = document.createElement('div')
+  badge.className = 'concierge-receipt-badge'
+  const dot = document.createElement('span')
+  dot.className = 'blank-workroom-badge-dot'
+  dot.setAttribute('aria-hidden', 'true')
+  const badgeText = document.createElement('span')
+  badgeText.textContent = '人工把关 · 专属团队已受理'
+  badge.append(dot, badgeText)
+
+  const title = document.createElement('h3')
+  title.className = 'concierge-receipt-title'
+  title.textContent =
+    inputFiles.length > 0
+      ? `已收到全部 ${inputFiles.length} 份资料 · 专属团队正在为您整理打磨`
+      : '项目已受理 · 专属交付团队已就位'
+
+  const desc = document.createElement('p')
+  desc.className = 'concierge-receipt-desc'
+  desc.textContent =
+    '您无需等待自动回复，可随时继续拖入补充文件或在下方留言。成稿经专属团队人工把关审核定稿后，将第一时间推送至右侧画布供您查收与导出 Word。'
+
+  card.append(badge, title, desc)
+
+  if (inputFiles.length > 0) {
+    const list = document.createElement('div')
+    list.className = 'concierge-receipt-files'
+    for (const f of inputFiles) {
+      const row = document.createElement('div')
+      row.className = 'concierge-receipt-file-item'
+      const name = document.createElement('span')
+      name.className = 'concierge-receipt-file-name'
+      name.textContent = f.filename
+      const size = document.createElement('span')
+      size.className = 'concierge-receipt-file-size'
+      size.textContent = formatBytes(f.bytes)
+      row.append(name, size)
+      list.appendChild(row)
+    }
+    card.appendChild(list)
+  }
+
+  const actions = document.createElement('div')
+  actions.className = 'concierge-receipt-actions'
+
+  const extraInput = document.createElement('input')
+  extraInput.type = 'file'
+  extraInput.multiple = true
+  extraInput.hidden = true
+  extraInput.addEventListener('change', (e) => {
+    const picked = Array.from(e.target.files || [])
+    e.target.value = ''
+    if (picked.length > 0) void handleUploadProjectFiles(picked)
+  })
+  card.appendChild(extraInput)
+
+  const addFileBtn = document.createElement('button')
+  addFileBtn.type = 'button'
+  addFileBtn.className = 'btn btn-secondary btn-touch'
+  addFileBtn.textContent = '+ 继续补充材料'
+  addFileBtn.addEventListener('click', () => extraInput.click())
+
+  const focusChatBtn = document.createElement('button')
+  focusChatBtn.type = 'button'
+  focusChatBtn.className = 'btn btn-ghost btn-touch'
+  focusChatBtn.textContent = '给团队补充留言'
+  focusChatBtn.addEventListener('click', () => {
+    setComposerMode('text')
+    const input = el('chat-input')
+    if (input && !input.disabled) input.focus()
+  })
+
+  actions.append(addFileBtn, focusChatBtn)
+  card.appendChild(actions)
+  return card
+}
+
 function renderTimeline() {
   const timeline = el('timeline')
   renderComposerRetryBar()
@@ -2861,9 +3624,13 @@ function renderTimeline() {
   }
 
   const frag = document.createDocumentFragment()
+  const isManualProject = isManualReleaseProject(state.activeProject)
+  const hasPublishedDeliverable = (state.activeFiles || []).some((f) => f && f.area === 'deliverables')
 
   if (state.events.length === 0 && !teamState.coordinatorReceipt && failedForTimeline.length === 0) {
-    if (isBlankProject(state.activeProject)) {
+    if (isManualProject) {
+      frag.appendChild(buildConciergeReceiptCard())
+    } else if (isBlankProject(state.activeProject)) {
       frag.appendChild(buildBlankProjectEmptyState())
     } else {
       const empty = document.createElement('div')
@@ -2873,6 +3640,12 @@ function renderTimeline() {
     }
     timeline.replaceChildren(frag)
     return
+  }
+
+  // In manual_release mode before official delivery, show the serene receipt card at the top of the timeline
+  // even when the customer also included a note or follow-up messages.
+  if (isManualProject && !hasPublishedDeliverable && !state.activeProject?.purgedAt) {
+    frag.appendChild(buildConciergeReceiptCard())
   }
 
   for (const evt of state.events) {
@@ -3338,7 +4111,11 @@ function renderTimeline() {
     frag.appendChild(row)
   }
 
-  if (teamState.coordinatorReceipt && !isProjectClosed(state.activeProject)) {
+  if (
+    teamState.coordinatorReceipt &&
+    !isProjectClosed(state.activeProject) &&
+    !isManualReleaseProject(state.activeProject)
+  ) {
     const receiptCard = renderCoordinatorReceiptCard({
       receipt: teamState.coordinatorReceipt,
       onJumpToFile: (fileId) => openFileInWorkspaceCanvas(fileId),
@@ -3481,7 +4258,7 @@ async function retryFailedMessage(localId) {
         if (res?.event) {
           applyIncomingProjectEvent(res.event)
         }
-        const stillWaiting = computeFrontdeskWaiting(state.events, false)
+        const stillWaiting = computeFrontdeskWaiting(state.events, false, state.activeProject)
         state.awaitingFrontdesk = stillWaiting
         state.coordinatorReceiptState = stillWaiting
           ? {
@@ -3521,6 +4298,10 @@ async function handleSendTextMessage(rawText, { forceStagedDispatch = false } = 
   }
   if (sendingMessage) return
 
+  // Pre-check AI access gate BEFORE creating any project or uploading files (prevents orphan seq:0 zombies)
+  const accessOk = await ensureAiAccessBeforeAction()
+  if (!accessOk) return
+
   sendingMessage = true
   const sendBtn = el('btn-chat-send')
   if (sendBtn) sendBtn.disabled = true
@@ -3553,7 +4334,7 @@ async function handleSendTextMessage(rawText, { forceStagedDispatch = false } = 
   let remainingPending = [...pending]
   const sendStartedAt = state.coordinatorReceiptState?.startedAt || new Date().toISOString()
 
-  if (targetProjectId) {
+  if (targetProjectId && !isManualReleaseProject(state.activeProject)) {
     state.awaitingFrontdesk = true
     state.coordinatorReceiptState = {
       stage: 'received',
@@ -3619,9 +4400,30 @@ async function handleSendTextMessage(rawText, { forceStagedDispatch = false } = 
         if (el('chat-input') && body) {
           el('chat-input').value = body
         }
+        if (activeQuote) {
+          setComposerQuote(activeQuote)
+        }
         if (pending.length > 0 && remainingPending.length > 0) {
           state.composerPendingFiles = remainingPending
           renderComposerAttachments()
+        }
+        if (targetProjectId) {
+          if (isNewlyCreated && !state.activeProjectId) {
+            state.activeProjectId = targetProjectId
+            rememberActiveProjectId(targetProjectId)
+          }
+          if (uploadedAttachments.length > 0) {
+            stageUploadedFilesForProject(
+              targetProjectId,
+              uploadedAttachments.map((a) => ({
+                id: a.fileId,
+                filename: a.filename,
+                bytes: a.bytes,
+                area: 'inputs',
+              })),
+            )
+            renderComposerStagedBar()
+          }
         }
         showToast(sendErr.message || '当前额度已受限，暂无法发送新消息', 'warn', 4500)
         if (targetProjectId) {
@@ -3648,6 +4450,32 @@ async function handleSendTextMessage(rawText, { forceStagedDispatch = false } = 
       if (isAiGateOrCircuitBreakerError(sendErr)) {
         if (el('chat-input') && body) {
           el('chat-input').value = body
+        }
+        if (activeQuote) {
+          setComposerQuote(activeQuote)
+        }
+        if (remainingPending.length > 0) {
+          state.composerPendingFiles = remainingPending
+          renderComposerAttachments()
+        }
+        if (targetProjectId) {
+          if (isNewlyCreated && !state.activeProjectId) {
+            state.activeProjectId = targetProjectId
+            rememberActiveProjectId(targetProjectId)
+          }
+          if (uploadedAttachments.length > 0) {
+            stageUploadedFilesForProject(
+              targetProjectId,
+              uploadedAttachments.map((a) => ({
+                id: a.fileId,
+                filename: a.filename,
+                bytes: a.bytes,
+                area: 'inputs',
+              })),
+            )
+            await refreshActiveProjectMeta().catch(() => {})
+            renderComposerStagedBar()
+          }
         }
         if (sendErr.code === 'AI_ACCESS_REQUIRES_INVITE') {
           openAiGateModal(sendErr.message)
@@ -3689,7 +4517,7 @@ async function handleSendTextMessage(rawText, { forceStagedDispatch = false } = 
         if (res?.event) {
           applyIncomingProjectEvent(res.event)
         }
-        const stillWaiting = computeFrontdeskWaiting(state.events, false)
+        const stillWaiting = computeFrontdeskWaiting(state.events, false, state.activeProject)
         state.awaitingFrontdesk = stillWaiting
         state.coordinatorReceiptState = stillWaiting
           ? {
@@ -3716,6 +4544,8 @@ async function handleSendTextMessage(rawText, { forceStagedDispatch = false } = 
 
 async function handleSendVoice({ blob, mimeType, durationMs }) {
   if (sendingMessage) return
+  const accessOk = await ensureAiAccessBeforeAction()
+  if (!accessOk) return
   sendingMessage = true
   updateComposerLockAndDisabled()
   refreshFrontdeskIndicator()
@@ -3762,8 +4592,12 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
         idempotencyKey,
       })
     } catch (sendErr) {
-      clearComposerQuote()
       if (isQuotaGateError(sendErr)) {
+        if (activeQuote) setComposerQuote(activeQuote)
+        if (targetProjectId && isNewlyCreated && !state.activeProjectId) {
+          state.activeProjectId = targetProjectId
+          rememberActiveProjectId(targetProjectId)
+        }
         showToast(sendErr.message || '当前额度已受限，暂无法发送语音消息', 'warn', 4500)
         if (targetProjectId) {
           await refreshActiveProjectMeta({ syncEvents: true }).catch(() => {})
@@ -3771,6 +4605,11 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
         return
       }
       if (isAiGateOrCircuitBreakerError(sendErr)) {
+        if (activeQuote) setComposerQuote(activeQuote)
+        if (targetProjectId && isNewlyCreated && !state.activeProjectId) {
+          state.activeProjectId = targetProjectId
+          rememberActiveProjectId(targetProjectId)
+        }
         if (sendErr.code === 'AI_ACCESS_REQUIRES_INVITE') {
           openAiGateModal(sendErr.message)
         } else {
@@ -3778,6 +4617,7 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
         }
         return
       }
+      clearComposerQuote()
       recordFailedMessage({
         localId,
         projectId: targetProjectId,
@@ -3806,7 +4646,7 @@ async function handleSendVoice({ blob, mimeType, durationMs }) {
         if (res?.event) {
           applyIncomingProjectEvent(res.event)
         }
-        const stillWaiting = computeFrontdeskWaiting(state.events, false)
+        const stillWaiting = computeFrontdeskWaiting(state.events, false, state.activeProject)
         state.awaitingFrontdesk = stillWaiting
         state.coordinatorReceiptState = stillWaiting
           ? {
@@ -3988,6 +4828,151 @@ async function handleQuickUploadSubmit(evt) {
   }
 }
 
+function renderDropIntakeFileList() {
+  const listEl = el('drop-intake-file-list')
+  if (!listEl) return
+  listEl.replaceChildren()
+  if (dropIntakeFiles.length === 0) {
+    listEl.classList.add('hidden')
+    return
+  }
+  listEl.classList.remove('hidden')
+  dropIntakeFiles.forEach((f, idx) => {
+    const row = document.createElement('div')
+    row.className = 'drop-intake-file-row'
+
+    const info = document.createElement('div')
+    info.className = 'drop-intake-file-info'
+    const nameEl = document.createElement('span')
+    nameEl.className = 'drop-intake-file-name'
+    nameEl.textContent = f.name
+    const sizeEl = document.createElement('span')
+    sizeEl.className = 'drop-intake-file-size'
+    sizeEl.textContent = formatBytes(f.size)
+    info.append(nameEl, sizeEl)
+
+    const rmBtn = document.createElement('button')
+    rmBtn.type = 'button'
+    rmBtn.className = 'drop-intake-file-remove'
+    rmBtn.setAttribute('aria-label', `移除 ${f.name}`)
+    rmBtn.title = `移除 ${f.name}`
+    rmBtn.textContent = '×'
+    rmBtn.addEventListener('click', () => {
+      dropIntakeFiles.splice(idx, 1)
+      renderDropIntakeFileList()
+      syncDropIntakeSubmitState()
+    })
+
+    row.append(info, rmBtn)
+    listEl.appendChild(row)
+  })
+}
+
+function addDropIntakeFiles(fileList) {
+  const incoming = Array.from(fileList || []).filter(Boolean)
+  if (incoming.length === 0) return
+  for (const f of incoming) {
+    const dup = dropIntakeFiles.some(
+      (existing) => existing.name === f.name && existing.size === f.size && existing.lastModified === f.lastModified,
+    )
+    if (!dup) dropIntakeFiles.push(f)
+  }
+  renderDropIntakeFileList()
+  syncDropIntakeSubmitState()
+}
+
+function syncDropIntakeSubmitState() {
+  const btn = el('btn-drop-intake-submit')
+  if (!btn) return
+  const notes = el('drop-intake-notes')?.value?.trim() || ''
+  btn.disabled = dropIntakeSubmitting || (dropIntakeFiles.length === 0 && !notes)
+}
+
+async function handleDropIntakeSubmit(evt) {
+  evt.preventDefault()
+  if (dropIntakeSubmitting) return
+  const notes = el('drop-intake-notes')?.value?.trim() || ''
+  const customTitle = el('drop-intake-title')?.value?.trim() || ''
+  const errEl = el('drop-intake-error')
+  const statusEl = el('drop-intake-status')
+  const submitBtn = el('btn-drop-intake-submit')
+
+  errEl?.classList.add('hidden')
+  if (dropIntakeFiles.length === 0 && !notes) return
+
+  const accessOk = await ensureAiAccessBeforeAction()
+  if (!accessOk) return
+
+  dropIntakeSubmitting = true
+  syncDropIntakeSubmitState()
+  if (statusEl) statusEl.textContent = '正在准备专属交付空间…'
+
+  try {
+    await ensureGuestAuthenticated()
+    const firstFileStem = dropIntakeFiles[0]?.name?.replace(/\.[^.]+$/, '').trim() || ''
+    const title =
+      customTitle ||
+      firstFileStem ||
+      (notes ? deriveConsultTitleFromText(notes) : `项目资料交付 ${new Date().toISOString().slice(0, 10)}`)
+
+    const created = await api.createProject({
+      title,
+      workflowMode: 'direct',
+      intakeData: { entry: 'concierge_drop' },
+    })
+    const project = created.project
+
+    const uploadedAttachments = []
+    for (let i = 0; i < dropIntakeFiles.length; i += 1) {
+      const f = dropIntakeFiles[i]
+      if (statusEl) {
+        statusEl.textContent = `正在上传第 ${i + 1} / ${dropIntakeFiles.length} 份资料：${f.name}…`
+      }
+      const up = await api.uploadProjectFile(project.id, f, null)
+      uploadedAttachments.push({
+        fileId: up.file.id,
+        filename: up.file.filename,
+        mimeType: up.file.mimeType,
+        bytes: up.file.bytes,
+        kind: 'file',
+      })
+    }
+
+    if (notes) {
+      if (statusEl) statusEl.textContent = '正在提交补充要求…'
+      await api.postProjectMessage(project.id, {
+        body: notes,
+        format: 'plain',
+        attachments: [],
+      })
+    }
+
+    const totalUploaded = uploadedAttachments.length
+    dropIntakeFiles = []
+    el('drop-intake-form')?.reset()
+    renderDropIntakeFileList()
+
+    await refreshSessionData()
+    await openProject(project.id)
+    showToast(
+      totalUploaded > 0
+        ? `已收到全部 ${totalUploaded} 份资料，专属团队正在为您整理打磨`
+        : '需求已受理，专属团队正在为您整理打磨',
+      'ok',
+      4200,
+    )
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err?.message || '提交资料失败，请重试'
+      errEl.classList.remove('hidden')
+    }
+  } finally {
+    dropIntakeSubmitting = false
+    if (statusEl) statusEl.textContent = ''
+    if (submitBtn) syncDropIntakeSubmitState()
+  }
+}
+
 async function handlePurgeActiveProject() {
   if (!state.activeProjectId) return
   const billingEnabled = isBillingEnabled(state.definition)
@@ -4000,11 +4985,28 @@ async function handlePurgeActiveProject() {
   if (!window.confirm(confirmMsg)) {
     return
   }
+  const purgedId = state.activeProjectId
   try {
-    await api.purgeProject(state.activeProjectId)
+    await api.purgeProject(purgedId)
     closeAllDrawers()
-    await openProject(state.activeProjectId)
+    state.closeSse?.()
+    state.closeSse = null
+    workspaceCanvas?.close({ skipFlush: true })
+    state.activeProjectId = null
+    state.activeProject = null
+    state.activeFiles = []
+    state.events = []
+    state.annotations = []
+    rememberActiveProjectId(null)
     await refreshSessionData()
+    const nextProject = (state.projects || []).find((p) => p && p.id !== purgedId && !p.purgedAt)
+    if (nextProject) {
+      await openProject(nextProject.id)
+    } else if (state.me?.deliveryReleaseMode === 'manual_release' && isDocStudioBlankProjectSupported()) {
+      await openDropIntakeView()
+    } else {
+      await startFreshConsultationView()
+    }
     showToast('项目与云端文件已安全清理')
   } catch (err) {
     showToast(err.message, 'warn')
@@ -4023,26 +5025,38 @@ function openOperatorAuthModal() {
     billing: state.billing,
     onBindRegister: async (payload) => {
       await api.registerLocalAccount(payload)
-      modal.classList.add('hidden')
       await refreshSessionData()
+      if (state.definition?.spacePolicy?.workspaceAccess === 'operator_shared' && !state.me?.isOperator) {
+        openOperatorAuthModal()
+        throw new Error('当前账号未列入操作员白名单，请切换已授权的操作员账号登录')
+      }
+      modal.classList.add('hidden')
       await enterWorkroomSmart()
       showToast('操作员账号已注册并登录')
     },
     onLogin: async (payload) => {
       await api.loginLocalAccount(payload.username, payload.password)
-      modal.classList.add('hidden')
       state.activeProjectId = null
       state.activeProject = null
       state.events = []
       state.annotations = []
       await refreshSessionData()
+      if (state.definition?.spacePolicy?.workspaceAccess === 'operator_shared' && !state.me?.isOperator) {
+        openOperatorAuthModal()
+        throw new Error('当前账号未列入操作员白名单，请切换已授权的操作员账号登录')
+      }
+      modal.classList.add('hidden')
       await enterWorkroomSmart()
       showToast('操作员已登录')
     },
     onDevSession: async (payload) => {
       await api.createDevSession(payload.subject, payload.name)
-      modal.classList.add('hidden')
       await refreshSessionData()
+      if (state.definition?.spacePolicy?.workspaceAccess === 'operator_shared' && !state.me?.isOperator) {
+        openOperatorAuthModal()
+        throw new Error('当前账号未列入操作员白名单，请切换已授权的操作员账号登录')
+      }
+      modal.classList.add('hidden')
       await enterWorkroomSmart()
     },
     onLogout: async () => {
@@ -4286,7 +5300,110 @@ async function checkReturningTopupOrder() {
 // ---- Listeners & Boot ------------------------------------------------------------------------------------
 
 function bindListeners() {
-  el('btn-back-storefront')?.addEventListener('click', returnToStorefrontLayer)
+  el('btn-back-storefront')?.addEventListener('click', () => {
+    void returnToStorefrontLayer()
+  })
+
+  // Inline project rename bindings
+  el('btn-rename-project')?.addEventListener('click', () => startInlineProjectRename())
+  el('workroom-title')?.addEventListener('dblclick', () => startInlineProjectRename())
+  el('workroom-title-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      void commitInlineProjectRename()
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      cancelInlineProjectRename()
+    }
+  })
+  el('workroom-title-input')?.addEventListener('blur', () => {
+    void commitInlineProjectRename()
+  })
+
+  // Operator Release Modal & Working Draft Upload bindings
+  el('btn-operator-release-close')?.addEventListener('click', closeOperatorReleaseModal)
+  el('btn-operator-release-cancel')?.addEventListener('click', closeOperatorReleaseModal)
+  el('operator-release-modal')?.addEventListener('click', (e) => {
+    if (e.target === el('operator-release-modal')) closeOperatorReleaseModal()
+  })
+  el('btn-release-upload-working')?.addEventListener('click', () => {
+    el('operator-working-file-input')?.click()
+  })
+  el('operator-working-file-input')?.addEventListener('change', (e) => {
+    const picked = Array.from(e.target.files || [])
+    e.target.value = ''
+    if (picked.length > 0) void handleOperatorUploadWorkingFiles(picked)
+  })
+  el('operator-release-form')?.addEventListener('submit', (e) => void handleOperatorSubmitRelease(e))
+
+  // Zero-Friction Drop Intake bindings
+  const dropZoneEl = el('drop-intake-zone')
+  const dropFileInput = el('drop-intake-file-input')
+  el('btn-drop-intake-pick')?.addEventListener('click', (e) => {
+    e.stopPropagation()
+    dropFileInput?.click()
+  })
+  dropZoneEl?.addEventListener('click', (e) => {
+    if (e.target === el('btn-drop-intake-pick')) return
+    dropFileInput?.click()
+  })
+  dropZoneEl?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      dropFileInput?.click()
+    }
+  })
+  dropZoneEl?.addEventListener('dragenter', (e) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+    e.preventDefault()
+    dropZoneEl.classList.add('is-drag-over')
+  })
+  dropZoneEl?.addEventListener('dragover', (e) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+    dropZoneEl.classList.add('is-drag-over')
+  })
+  dropZoneEl?.addEventListener('dragleave', (e) => {
+    if (!dropZoneEl.contains(e.relatedTarget)) {
+      dropZoneEl.classList.remove('is-drag-over')
+    }
+  })
+  dropZoneEl?.addEventListener('drop', (e) => {
+    dropZoneEl.classList.remove('is-drag-over')
+    e.preventDefault()
+    e.stopPropagation()
+    addDropIntakeFiles(e.dataTransfer?.files)
+  })
+  dropFileInput?.addEventListener('change', (e) => {
+    addDropIntakeFiles(e.target.files)
+    e.target.value = ''
+  })
+  el('drop-intake-notes')?.addEventListener('input', syncDropIntakeSubmitState)
+  el('drop-intake-form')?.addEventListener('submit', (e) => void handleDropIntakeSubmit(e))
+  el('btn-drop-my-projects')?.addEventListener('click', () => {
+    state.projectDrawerTab = 'mine'
+    refreshAccountAndProjectDrawers()
+    openDrawer('drawer-projects')
+  })
+  el('btn-drop-operator-inbox')?.addEventListener('click', () => {
+    state.projectDrawerTab = 'inbox'
+    refreshAccountAndProjectDrawers()
+    openDrawer('drawer-projects')
+    void refreshOperatorInbox()
+  })
+  el('btn-drop-full-workroom')?.addEventListener('click', () => {
+    void startFreshConsultationView()
+  })
+
+  // Guard unsaved Tiptap edits on browser refresh / tab close
+  window.addEventListener('beforeunload', (e) => {
+    if (workspaceCanvas?.hasUnsavedChanges?.()) {
+      void workspaceCanvas.flushUnsavedDraft()
+      e.preventDefault()
+      e.returnValue = ''
+    }
+  })
 
   el('btn-projects-drawer')?.addEventListener('click', () => {
     refreshAccountAndProjectDrawers()
@@ -4318,6 +5435,12 @@ function bindListeners() {
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return
     if (document.getElementById('export-guard-dialog')) return
+    const opReleaseModal = el('operator-release-modal')
+    if (opReleaseModal && !opReleaseModal.classList.contains('hidden')) {
+      closeOperatorReleaseModal()
+      e.preventDefault()
+      return
+    }
     const aiGateModal = el('ai-gate-modal')
     if (aiGateModal && !aiGateModal.classList.contains('hidden')) {
       closeAiGateModal()
@@ -4599,6 +5722,9 @@ function bindListeners() {
       if (state.me && res?.aiAccess) {
         state.me.aiAccess = res.aiAccess
       }
+      pendingInviteCode = ''
+      stripInviteQueryParam()
+      el('drop-intake-invite-pill')?.classList.add('hidden')
       closeAiGateModal()
       await refreshSessionData()
       showToast('邀请码已生效，AI 协同权限已解锁，现在可以发送消息', 'ok', 4200)
@@ -4624,7 +5750,7 @@ function bindListeners() {
 
 async function enterWorkroomSmart() {
   const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
-  if (isOperatorShared && (!state.me?.authenticated || state.me?.isGuest)) {
+  if (isOperatorShared && (!state.me?.authenticated || state.me?.isGuest || !state.me?.isOperator)) {
     if (state.me?.authMode === 'oidc') {
       if (api.isSafeRedirectUrl(state.me.oidcLoginUrl)) {
         el('oidc-login-link')?.setAttribute('href', state.me.oidcLoginUrl)
@@ -4633,7 +5759,7 @@ async function enterWorkroomSmart() {
       setViewMode('oidc-gate')
       return
     }
-    startFreshConsultationView()
+    await startFreshConsultationView()
     openOperatorAuthModal()
     return
   }
@@ -4652,8 +5778,10 @@ async function enterWorkroomSmart() {
   })
   if (returning.isReturningUser && returning.latestProject) {
     await openProject(returning.latestProject.id)
+  } else if (state.me?.deliveryReleaseMode === 'manual_release' && isDocStudioBlankProjectSupported()) {
+    await openDropIntakeView()
   } else {
-    startFreshConsultationView()
+    await startFreshConsultationView()
   }
 }
 
@@ -4709,7 +5837,7 @@ async function init() {
         state.events.sort((a, b) => a.seq - b.seq)
         state.lastSeq = Math.max(state.lastSeq, res.event.seq)
       }
-      const stillWaiting = computeFrontdeskWaiting(state.events, false)
+      const stillWaiting = computeFrontdeskWaiting(state.events, false, state.activeProject)
       state.awaitingFrontdesk = stillWaiting
       if (!stillWaiting) {
         state.coordinatorReceiptState = null
@@ -4811,6 +5939,7 @@ async function init() {
   window.__openBillingModal = (tab) => openCreditsModal(tab || 'wallet')
   window.__startFromTemplate = (templateId) => startProjectFromTemplate(templateId)
   window.__startBlankProject = (title) => startBlankProject(title)
+  window.__openDropIntake = () => openDropIntakeView()
 
   window.addEventListener('hashchange', () => {
     if (window.location.hash === '#workroom' && state.layer !== 'workroom') {
@@ -4819,12 +5948,33 @@ async function init() {
   })
 
   const params = new URLSearchParams(window.location.search)
+  const urlInvite = params.get('invite')?.trim() || ''
+  if (urlInvite) {
+    pendingInviteCode = urlInvite
+    if (state.me?.authenticated && state.me?.aiAccess?.allowed === false) {
+      try {
+        const redeemed = await api.redeemInviteCode(urlInvite)
+        if (redeemed?.aiAccess) state.me.aiAccess = redeemed.aiAccess
+        pendingInviteCode = ''
+        stripInviteQueryParam()
+        showToast('邀请码已自动生效', 'ok', 3200)
+      } catch {
+        // Keep pendingInviteCode pre-filled for the user to inspect/retry in modal
+      }
+    }
+  }
+
   const requestedProjectId = params.get('project')?.trim() || ''
+  const requestedIntake = params.get('intake')?.trim() || ''
   const storefrontEnabled = state.definition?.canvasPolicy?.storefrontEnabled !== false
   const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
+  const isManualDropDefault =
+    storefrontEnabled &&
+    isDocStudioBlankProjectSupported() &&
+    state.me?.deliveryReleaseMode === 'manual_release'
 
   if (!storefrontEnabled) {
-    if (isOperatorShared && (!state.me?.authenticated || state.me?.isGuest)) {
+    if (isOperatorShared && (!state.me?.authenticated || state.me?.isGuest || !state.me?.isOperator)) {
       await enterWorkroomSmart()
     } else if (requestedProjectId && state.me?.authenticated) {
       try {
@@ -4835,6 +5985,8 @@ async function init() {
     } else {
       await enterWorkroomSmart()
     }
+  } else if (requestedIntake === 'drop') {
+    await openDropIntakeView()
   } else if (requestedProjectId) {
     if (!state.me?.authenticated && state.me?.authMode === 'oidc') {
       if (api.isSafeRedirectUrl(state.me.oidcLoginUrl)) {
@@ -4853,7 +6005,7 @@ async function init() {
       await enterWorkroomSmart()
     }
   } else if (params.get('view') === 'new') {
-    startFreshConsultationView()
+    await startFreshConsultationView()
   } else if (
     params.get('view') === 'workroom' ||
     params.get('topupOrder') ||
@@ -4861,6 +6013,8 @@ async function init() {
   ) {
     await enterWorkroomSmart()
     await checkReturningTopupOrder()
+  } else if (isManualDropDefault) {
+    await openDropIntakeView()
   } else {
     state.layer = 'storefront'
     renderStorefrontNavCta()

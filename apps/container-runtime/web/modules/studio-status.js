@@ -7,6 +7,7 @@ import {
   deriveStageList,
   formatBytes,
   getStudioStatus,
+  isManualReleaseProject,
   isPaygContainer,
   isProjectClosed,
   isUploadLocked,
@@ -44,11 +45,11 @@ const TASK_LABELS = {
 }
 
 const TASK_CUSTOMER_SUMMARIES = {
-  analyze: '正在深度梳理您上传的材料与需求要点（后台异步推进，可随时继续对话）',
-  draft: '正在为您撰写与完善交付初稿（后台异步制作中，可随时留言）',
-  revise: '正在按您的新反馈进行专项优化与修订',
+  analyze: '正在深度梳理您上传的材料与需求要点（本轮处理完成后可继续补充）',
+  draft: '正在为您撰写与完善交付初稿（本轮制作完成后即可继续补充修改意见）',
+  revise: '正在按您的新反馈进行专项优化与修订（完成后即可继续沟通）',
   deliver: '正在整理封装正式交付成稿，请稍候',
-  default: '工作室正在后台加紧制作中，您可随时在下方继续沟通',
+  default: '工作室正在加紧制作中，本轮完成后即可继续沟通补充',
 }
 
 function formatStudioSummary(studio) {
@@ -68,7 +69,10 @@ function formatStudioSummary(studio) {
   return raw.replace(/\s*\(?\bprj_[a-zA-Z0-9_-]+\)?/gi, '').trim()
 }
 
-export function renderFrontdeskStatus(pillEl, { awaitingFrontdesk = false, project = null } = {}) {
+export function renderFrontdeskStatus(
+  pillEl,
+  { awaitingFrontdesk = false, project = null, defaultManualMode = false } = {},
+) {
   if (!pillEl) return
   pillEl.textContent = ''
   const closed = isProjectClosed(project)
@@ -83,6 +87,10 @@ export function renderFrontdeskStatus(pillEl, { awaitingFrontdesk = false, proje
     label.textContent = '项目文件已清理'
   } else if (project?.status === 'completed') {
     label.textContent = '项目已验收归档 · 顾问在线'
+  } else if (isManualReleaseProject(project)) {
+    label.textContent = '专属交付团队已受理 · 随时可补充材料与留言'
+  } else if (!project && defaultManualMode) {
+    label.textContent = '专属交付团队 · 人工把关'
   } else if (awaitingFrontdesk) {
     label.textContent = '顾问正在聆听并准备回复…'
   } else {
@@ -140,6 +148,8 @@ export function renderStudioStrip(stripEl, { project, definition, studioStatus, 
     primaryLine.textContent = '项目文件已销毁清理'
   } else if (project.status === 'completed') {
     primaryLine.textContent = '全部交付阶段已完成'
+  } else if (isManualReleaseProject(project)) {
+    primaryLine.textContent = `当前阶段：${stageLabel}`
   } else if (locked) {
     primaryLine.textContent = zeroCost
       ? `当前阶段：${stageLabel}（确认方案后解锁上传）`
@@ -231,9 +241,12 @@ function buildDrawerFileRow({
   isActive = false,
   canPreview = false,
   canPromote = false,
+  canImport = false,
   canDelete = false,
+  deleteTitle = '移除此文件',
   onOpen,
   onPromote,
+  onImport,
   onDelete,
 }) {
   const row = document.createElement('div')
@@ -336,12 +349,34 @@ function buildDrawerFileRow({
     actions.appendChild(promoteBtn)
   }
 
+  if (canImport && typeof onImport === 'function') {
+    const importBtn = document.createElement('button')
+    importBtn.type = 'button'
+    importBtn.className = 'drawer-finder-action is-import'
+    importBtn.textContent = '引入项目'
+    importBtn.title = '将该共享资料引入当前项目（若未打开项目将自动新建空白项目）'
+    importBtn.addEventListener('click', async () => {
+      importBtn.disabled = true
+      const prevText = importBtn.textContent
+      importBtn.textContent = '引入中…'
+      try {
+        await onImport(file)
+      } finally {
+        if (importBtn.isConnected) {
+          importBtn.disabled = false
+          importBtn.textContent = prevText
+        }
+      }
+    })
+    actions.appendChild(importBtn)
+  }
+
   if (canDelete && typeof onDelete === 'function') {
     const delBtn = document.createElement('button')
     delBtn.type = 'button'
     delBtn.className = 'drawer-finder-action is-danger'
     delBtn.textContent = '移除'
-    delBtn.title = '从我的共享空间移除此文件'
+    delBtn.title = deleteTitle
     delBtn.addEventListener('click', async () => {
       delBtn.disabled = true
       const prevText = delBtn.textContent
@@ -429,6 +464,7 @@ function renderSharedSpacesPanel(
     activeFileId = null,
     onUploadSharedFiles,
     onDeleteSharedFile,
+    onImportSharedFile,
     onOpenFileInCanvas,
   },
 ) {
@@ -538,8 +574,11 @@ function renderSharedSpacesPanel(
           isActive: Boolean(activeFileId && activeFileId === f.id),
           canPreview,
           canPromote: false,
+          canImport: typeof onImportSharedFile === 'function',
           canDelete: true,
+          deleteTitle: '从我的共享空间移除此文件',
           onOpen: (target) => onOpenFileInCanvas?.({ ...target, spaceScope: 'shared_customer' }),
+          onImport: onImportSharedFile,
           onDelete: onDeleteSharedFile,
         }),
       )
@@ -581,8 +620,10 @@ function renderSharedSpacesPanel(
           isActive: Boolean(activeFileId && activeFileId === f.id),
           canPreview,
           canPromote: false,
+          canImport: typeof onImportSharedFile === 'function',
           canDelete: false,
           onOpen: (target) => onOpenFileInCanvas?.({ ...target, spaceScope: 'shared_studio' }),
+          onImport: onImportSharedFile,
         }),
       )
     }
@@ -609,6 +650,8 @@ export function renderStudioProgressDrawer(
     onPurge,
     onOpenFileInCanvas,
     onPromoteProjectFile,
+    onDeleteProjectFile,
+    onImportSharedFile,
     onUploadProjectFiles,
     onUploadSharedFiles,
     onDeleteSharedFile,
@@ -642,6 +685,7 @@ export function renderStudioProgressDrawer(
       activeFileId,
       onUploadSharedFiles,
       onDeleteSharedFile,
+      onImportSharedFile,
       onOpenFileInCanvas,
     })
     return
@@ -733,6 +777,11 @@ export function renderStudioProgressDrawer(
     for (const f of folder.files) {
       const canPreview = typeof onOpenFileInCanvas === 'function' && isCanvasPreviewableFile(f)
       const canPromote = typeof onPromoteProjectFile === 'function' && !project.purgedAt
+      const canDelete =
+        typeof onDeleteProjectFile === 'function' &&
+        !project.purgedAt &&
+        !isProjectClosed(project) &&
+        (f.area === 'inputs' || f.area === 'working')
 
       stack.appendChild(
         buildDrawerFileRow({
@@ -742,9 +791,11 @@ export function renderStudioProgressDrawer(
           isActive: Boolean(activeFileId && activeFileId === f.id),
           canPreview,
           canPromote,
-          canDelete: false,
+          canDelete,
+          deleteTitle: '从项目空间移除此文件',
           onOpen: (target) => onOpenFileInCanvas?.({ ...target, spaceScope: 'project' }),
           onPromote: onPromoteProjectFile,
+          onDelete: onDeleteProjectFile,
         }),
       )
     }

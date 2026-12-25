@@ -64,9 +64,15 @@ export const BID_DELIVERY_RECIPE_V1: ContainerDefinition = ContainerDefinitionSc
         id: 'bid_analyst',
         label: '审标拆解员',
         shortRole: '审标',
-        description: '解析招标文件评分权重、废标红线与资质缺口，输出结构化拆解矩阵。',
+        description:
+          '优先执行「零整理投料 · 顺手整理」：自动归类杂乱原始资料并标注缺失/冲突项，解析招标文件评分权重与废标红线，同时识别可沉淀的企业资质与业绩。',
         tone: 'indigo',
-        responsibilities: ['评分点拆解', '废标条款排查', '资质与业绩缺口识别'],
+        responsibilities: [
+          '零整理投料自动归类与清单梳理',
+          '缺失与冲突材料识别',
+          '评分点拆解与废标条款排查',
+          '可复用企业资质与业绩提炼',
+        ],
         canChallenge: false,
       },
       {
@@ -204,7 +210,11 @@ export const BID_DELIVERY_RECIPE_V1: ContainerDefinition = ContainerDefinitionSc
     },
   },
   stages: [
-    { id: 'intake', label: '文件接收', description: '接收招标文件并挂载企业资质库' },
+    {
+      id: 'intake',
+      label: '文件接收与整理',
+      description: '接收客户零整理投料文件，自动归类建立资料清单并排查缺失/冲突项',
+    },
     { id: 'analysis', label: '标书拆解', description: '识别废标条款、评分权重与资质缺口' },
     { id: 'clarification', label: '信息澄清', description: '收集补充报价策略与缺失材料' },
     { id: 'outline_approval', label: '大纲与积分确认', description: '确认目录大纲与积分预冻结' },

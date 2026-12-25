@@ -17,7 +17,12 @@ import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { enqueueTelemetryEvent } from '../../telemetry.ts'
 import { mapCreditHold, mapProjectEvent, mapSandboxFile } from '../shared/mappers.ts'
-import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
+import {
+  MANUAL_RELEASE_HIDDEN_EVENT_KINDS,
+  shouldHideWorkingArea,
+  type ProjectAccessContext,
+  type StoreDomainContext,
+} from '../shared/types.ts'
 
 export class EventsDomain {
   private readonly ctx: StoreDomainContext
@@ -39,7 +44,7 @@ export class EventsDomain {
     lastSeq: number
     hasMore: boolean
   }> {
-    await this.ctx.getProjectOrThrow(projectId, options.expectedSubject)
+    const project = await this.ctx.getProjectOrThrow(projectId, options.expectedSubject)
     const afterSeq = Math.max(0, Math.floor(options.afterSeq ?? 0))
     const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 100)))
 
@@ -52,8 +57,54 @@ export class EventsDomain {
     )
     const hasMore = rows.length > limit
     const pageRows = hasMore ? rows.slice(0, limit) : rows
-    const events = pageRows.map(mapProjectEvent)
+    let events = pageRows.map(mapProjectEvent)
+    // Advance cursor across all scanned rows (including hidden internal rows) so SSE never loops
     const lastSeq = events.length > 0 ? events[events.length - 1]!.seq : afterSeq
+
+    if (shouldHideWorkingArea(project, options.expectedSubject) && events.length > 0) {
+      const workingFilesRes = await this.ctx.pool.query(
+        `SELECT id FROM sandbox_files WHERE project_id = $1 AND area = 'working'`,
+        [projectId],
+      )
+      const workingFileIds = new Set(workingFilesRes.rows.map((r) => String(r.id)))
+
+      let workingAnnotationIds = new Set<string>()
+      if (workingFileIds.size > 0) {
+        const workingAnnRes = await this.ctx.pool.query(
+          `SELECT id FROM project_annotations
+           WHERE project_id = $1 AND target_kind = 'file' AND target_id = ANY($2::text[])`,
+          [projectId, [...workingFileIds]],
+        )
+        workingAnnotationIds = new Set(workingAnnRes.rows.map((r) => String(r.id)))
+      }
+
+      events = events.filter((evt) => {
+        const payload = evt.payload
+        if (MANUAL_RELEASE_HIDDEN_EVENT_KINDS.has(payload.kind)) {
+          return false
+        }
+        if (payload.kind === 'file_updated') {
+          const payloadArea = (payload as Record<string, unknown>).area
+          if (payloadArea === 'working' || workingFileIds.has(payload.fileId)) {
+            return false
+          }
+        }
+        if (payload.kind === 'annotation') {
+          if (
+            workingAnnotationIds.has(payload.annotationId) ||
+            (payload.anchor.targetKind === 'file' && workingFileIds.has(payload.anchor.targetId))
+          ) {
+            return false
+          }
+        }
+        if (payload.kind === 'annotation_batch' || payload.kind === 'annotation_resolution') {
+          if (payload.annotationIds.some((id) => workingAnnotationIds.has(id))) {
+            return false
+          }
+        }
+        return true
+      })
+    }
 
     return { projectId, events, lastSeq, hasMore }
   }
@@ -202,11 +253,16 @@ export class EventsDomain {
           subject,
         )
 
+        const hideWorking = shouldHideWorkingArea(project, expectedAccess)
+
         if (attachments.length > 0) {
           const fileIds = attachments.map((att) => att.fileId)
           const fileCheck = await client.query(
-            `SELECT id FROM sandbox_files
-             WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
+            hideWorking
+              ? `SELECT id FROM sandbox_files
+                 WHERE project_id = $1 AND purged_at IS NULL AND area <> 'working' AND id = ANY($2::text[])`
+              : `SELECT id FROM sandbox_files
+                 WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
             [project.id, fileIds],
           )
           const foundIds = new Set(fileCheck.rows.map((r) => String(r.id)))
@@ -219,7 +275,11 @@ export class EventsDomain {
         const metaObj: Record<string, unknown> = {}
         if (stagedAnnotationIds.length > 0) {
           const annCheck = await client.query(
-            `SELECT id FROM project_annotations WHERE project_id = $1 AND id = ANY($2::text[])`,
+            hideWorking
+              ? `SELECT id FROM project_annotations
+                 WHERE project_id = $1 AND id = ANY($2::text[])
+                   AND NOT (target_kind = 'file' AND target_id IN (SELECT id FROM sandbox_files WHERE project_id = $1 AND area = 'working'))`
+              : `SELECT id FROM project_annotations WHERE project_id = $1 AND id = ANY($2::text[])`,
             [project.id, stagedAnnotationIds],
           )
           const validAnnIds = annCheck.rows.map((r) => String(r.id))
@@ -229,8 +289,11 @@ export class EventsDomain {
         }
         if (stagedFileIds.length > 0) {
           const sfCheck = await client.query(
-            `SELECT id, filename, area, path FROM sandbox_files
-             WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
+            hideWorking
+              ? `SELECT id, filename, area, path FROM sandbox_files
+                 WHERE project_id = $1 AND purged_at IS NULL AND area <> 'working' AND id = ANY($2::text[])`
+              : `SELECT id, filename, area, path FROM sandbox_files
+                 WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
             [project.id, stagedFileIds],
           )
           const validFileIds = sfCheck.rows.map((r) => String(r.id))

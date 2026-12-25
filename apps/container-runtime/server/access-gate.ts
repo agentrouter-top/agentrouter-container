@@ -40,6 +40,7 @@ export interface TurnGateCheckInput {
   clientIp: string
   isGuest: boolean
   isOperator: boolean
+  skipConcurrentTurnLock?: boolean
   studioStatus?: {
     state?: string
     coordinatorStage?: string | null
@@ -483,8 +484,9 @@ export class AiAccessGateService {
       )
     }
 
-    // Tier 1a: Per-project concurrency lock (max 1 active in-flight turn per project)
+    // Tier 1a: Per-project concurrency lock (max 1 active in-flight turn per project; skipped in manual_release mode)
     if (
+      !input.skipConcurrentTurnLock &&
       this.config.concurrentTurnLockEnabled &&
       this.isProjectTurnInFlight(input.projectId, input.studioStatus, nowMs)
     ) {

@@ -48,6 +48,10 @@ export const PAYMENT_STATUSES = ['unpaid', 'held', 'paid', 'waived'] as const
 export const PaymentStatusSchema = z.enum(PAYMENT_STATUSES)
 export type PaymentStatus = z.infer<typeof PaymentStatusSchema>
 
+export const DELIVERY_RELEASE_MODES = ['auto', 'manual_release'] as const
+export const DeliveryReleaseModeSchema = z.enum(DELIVERY_RELEASE_MODES)
+export type DeliveryReleaseMode = z.infer<typeof DeliveryReleaseModeSchema>
+
 export const StudioSpecialistRuntimeStatusSchema = z.object({
   role: z.string().min(1).max(64),
   label: z.string().min(1).max(120),
@@ -618,6 +622,7 @@ export const ProjectSchema = z.object({
   title: z.string().min(1),
   status: ProjectStatusSchema,
   workflowMode: WorkflowModeSchema.default('direct'),
+  deliveryReleaseMode: DeliveryReleaseModeSchema.optional(),
   paymentStatus: PaymentStatusSchema.default('unpaid'),
   uploadUnlocked: z.boolean().default(true),
   studioStatus: StudioStatusSummarySchema.nullable().default(null),
@@ -652,11 +657,41 @@ export type StarterTemplateSeed = z.infer<typeof StarterTemplateSeedSchema>
 export const CreateProjectInputSchema = z.object({
   title: z.string().trim().min(1).max(200),
   workflowMode: WorkflowModeSchema.default('direct'),
+  deliveryReleaseMode: DeliveryReleaseModeSchema.optional(),
   intakeData: z.record(z.string(), z.unknown()).default({}),
   mountedVaultProfileId: z.string().min(1).nullable().optional(),
   starterTemplate: StarterTemplateSeedSchema.optional(),
 })
 export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>
+
+export const UpdateProjectInputSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+})
+export type UpdateProjectInput = z.infer<typeof UpdateProjectInputSchema>
+
+export const UpdateReleaseModeInputSchema = z.object({
+  deliveryReleaseMode: DeliveryReleaseModeSchema,
+})
+export type UpdateReleaseModeInput = z.infer<typeof UpdateReleaseModeInputSchema>
+
+export const PublishReleaseInputSchema = z
+  .object({
+    workingFileIds: z.array(z.string().trim().min(1).max(128)).max(50).optional(),
+    workingPaths: z.array(z.string().trim().min(1).max(256)).max(50).optional(),
+    message: z.string().trim().max(4000).optional(),
+    version: z.string().trim().min(1).max(32).optional(),
+    title: z.string().trim().min(1).max(200).optional(),
+  })
+  .refine(
+    (v) => (v.workingFileIds?.length ?? 0) > 0 || (v.workingPaths?.length ?? 0) > 0,
+    { message: 'At least one workingFileId or workingPath is required' },
+  )
+export type PublishReleaseInput = z.infer<typeof PublishReleaseInputSchema>
+
+export const ImportSharedFileInputSchema = z.object({
+  spaceFileId: z.string().trim().min(1).max(128),
+})
+export type ImportSharedFileInput = z.infer<typeof ImportSharedFileInputSchema>
 
 // ---- Sandbox Files ---------------------------------------------------------------------------------------
 

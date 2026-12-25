@@ -783,6 +783,7 @@ export function createWorkspaceCanvasController({
   let activeMountCleanup = null
   let activeViewerHandle = null
   let activeCtx = null
+  let isExplicitOperator = false
   let activeHeaderEl = null
   let activeUpdateBannerEl = null
   let activeBodyHost = null
@@ -969,8 +970,20 @@ export function createWorkspaceCanvasController({
     onOpenStateChange?.(isOpen, activeFile)
   }
 
-  function close() {
-    if (!isOpen && !activeFile) return
+  async function flushUnsavedDraft() {
+    if (!activeViewerHandle) return true
+    if (typeof activeViewerHandle.flushPendingDraft === 'function') {
+      return Boolean(await activeViewerHandle.flushPendingDraft())
+    }
+    return true
+  }
+
+  function hasUnsavedChanges() {
+    return Boolean(activeViewerHandle?.hasUnsavedChanges?.())
+  }
+
+  function finishCloseSync() {
+    if (!isOpen && !activeFile) return true
     openToken += 1
     unmountActiveViewer()
     clearUpdateBanner()
@@ -990,6 +1003,28 @@ export function createWorkspaceCanvasController({
       paneEl.replaceChildren()
     }
     syncOpenClasses()
+    return true
+  }
+
+  function close({ skipFlush = false } = {}) {
+    if (!isOpen && !activeFile) return true
+    if (
+      !skipFlush &&
+      activeViewerHandle?.hasUnsavedChanges?.() &&
+      typeof activeViewerHandle?.flushPendingDraft === 'function'
+    ) {
+      return flushUnsavedDraft().then((saved) => {
+        if (
+          !saved &&
+          typeof window !== 'undefined' &&
+          !window.confirm('自动保存草稿失败，关闭画布将丢失未保存修改，确定继续吗？')
+        ) {
+          return false
+        }
+        return finishCloseSync()
+      })
+    }
+    return finishCloseSync()
   }
 
   function invalidateBufferCache(fileIds = []) {
@@ -1146,7 +1181,9 @@ export function createWorkspaceCanvasController({
       createIconSvg('M12 5l-5 5 5 5'),
       document.createTextNode('返回对话'),
     )
-    mobileBackBtn.addEventListener('click', () => close())
+    mobileBackBtn.addEventListener('click', () => {
+      void close()
+    })
     tabsRow.appendChild(mobileBackBtn)
 
     const spaceToggleBtn = document.createElement('button')
@@ -1300,7 +1337,9 @@ export function createWorkspaceCanvasController({
     closeBtn.setAttribute('aria-label', '关闭成果画布')
     closeBtn.title = '关闭画布'
     closeBtn.appendChild(createIconSvg('M5.5 5.5l9 9M14.5 5.5l-9 9'))
-    closeBtn.addEventListener('click', () => close())
+    closeBtn.addEventListener('click', () => {
+      void close()
+    })
 
     tabsRow.append(tabsStrip, closeBtn)
     header.appendChild(tabsRow)
@@ -1467,13 +1506,15 @@ export function createWorkspaceCanvasController({
   }
 
   async function openFile(fileOrId, options = {}) {
-    if (
-      options.confirmIfDirty &&
-      activeViewerHandle?.hasUnsavedChanges?.() &&
-      typeof window !== 'undefined' &&
-      !window.confirm('当前文档有未保存的草稿修改，切换版本或文件将丢失未保存改动，确定继续吗？')
-    ) {
-      return false
+    if (options.confirmIfDirty && activeViewerHandle?.hasUnsavedChanges?.()) {
+      const saved = await flushUnsavedDraft()
+      if (
+        !saved &&
+        typeof window !== 'undefined' &&
+        !window.confirm('自动保存草稿失败，切换版本或文件将丢失未保存改动，确定继续吗？')
+      ) {
+        return false
+      }
     }
 
     const target = resolveFileByIdOrObj(fileOrId)
@@ -1536,6 +1577,7 @@ export function createWorkspaceCanvasController({
     const ctx = {
       definition,
       project,
+      isExplicitOperator,
       file: target,
       spaceScope: targetScope,
       files,
@@ -1644,7 +1686,7 @@ export function createWorkspaceCanvasController({
           spaceScope: targetScope,
         })
         if (window.innerWidth < 1024) {
-          close()
+          void close()
         }
       },
     }
@@ -1736,6 +1778,7 @@ export function createWorkspaceCanvasController({
   function setProjectContext({
     definition: nextDefinition,
     project: nextProject,
+    isExplicitOperator: nextIsExplicitOperator,
     files: nextFiles = [],
     events: nextEvents = [],
     sharedSpaces: nextSharedSpaces,
@@ -1744,6 +1787,9 @@ export function createWorkspaceCanvasController({
   }) {
     const prevProjectId = project?.id || null
     const nextProjectId = nextProject?.id || null
+    if (nextIsExplicitOperator !== undefined) {
+      isExplicitOperator = Boolean(nextIsExplicitOperator)
+    }
     if (nextDefinition !== undefined) {
       definition = nextDefinition || null
       if (!hasCustomChatPct && definition?.canvasPluginId === 'sheet') {
@@ -1992,6 +2038,8 @@ export function createWorkspaceCanvasController({
     openSpaceExplorer,
     openAndFocus,
     close,
+    flushUnsavedDraft,
+    hasUnsavedChanges,
     isOpen: () => isOpen,
     getActiveFile: () => activeFile,
     getActiveViewerHandle: () => activeViewerHandle,

@@ -122,6 +122,7 @@ export async function startContainerRuntime(
       signalIntake: config.signalIntake,
       approvalCallback: config.approvalCallback,
       delegationLevelOverride: config.delegationLevelOverride,
+      deliveryReleaseMode: config.deliveryReleaseMode,
       executorAffinityGraceMs: config.executorAffinityGraceMs,
       executorOnlineTtlMs: config.executorOnlineTtlMs,
     })

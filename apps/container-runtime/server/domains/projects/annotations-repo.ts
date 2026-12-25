@@ -14,7 +14,11 @@ import {
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { mapProjectAnnotation, mapProjectEvent } from '../shared/mappers.ts'
-import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
+import {
+  shouldHideWorkingArea,
+  type ProjectAccessContext,
+  type StoreDomainContext,
+} from '../shared/types.ts'
 
 export class AnnotationsDomain {
   private readonly ctx: StoreDomainContext
@@ -28,10 +32,14 @@ export class AnnotationsDomain {
     projectId: string,
     subject: string,
     anchor: ArtifactAnchor,
+    hideWorking = false,
   ): Promise<void> {
     if (anchor.targetKind === 'file') {
       const { rows } = await client.query(
-        `SELECT id FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL`,
+        hideWorking
+          ? `SELECT id FROM sandbox_files
+             WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND area <> 'working'`
+          : `SELECT id FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL`,
         [anchor.targetId, projectId],
       )
       if (!rows[0]) {
@@ -74,11 +82,16 @@ export class AnnotationsDomain {
     rawQuery: unknown,
     expectedSubject?: string | ProjectAccessContext,
   ): Promise<{ projectId: string; annotations: ProjectAnnotation[] }> {
-    await this.ctx.getProjectOrThrow(projectId, expectedSubject)
+    const project = await this.ctx.getProjectOrThrow(projectId, expectedSubject)
     const query = ListAnnotationsQuerySchema.parse(rawQuery)
 
     const conditions = ['project_id = $1']
     const params: unknown[] = [projectId]
+    if (shouldHideWorkingArea(project, expectedSubject)) {
+      conditions.push(
+        `NOT (target_kind = 'file' AND target_id IN (SELECT id FROM sandbox_files WHERE project_id = $1 AND area = 'working'))`,
+      )
+    }
     if (query.targetId) {
       params.push(query.targetId)
       conditions.push(`target_id = $${params.length}`)
@@ -169,7 +182,13 @@ export class AnnotationsDomain {
           subject,
         )
 
-        await this.verifyAnnotationTargetTx(client, project.id, actingSubject, body.anchor)
+        await this.verifyAnnotationTargetTx(
+          client,
+          project.id,
+          actingSubject,
+          body.anchor,
+          shouldHideWorkingArea(project, expectedAccess),
+        )
 
         const annotationId = `ann_${randomUUID().slice(0, 12)}`
         const { event } = await this.ctx.appendEventTx(
@@ -325,11 +344,18 @@ export class AnnotationsDomain {
           subject,
         )
 
+        const hideWorking = shouldHideWorkingArea(project, expectedAccess)
         const checkedTargets = new Set<string>()
         for (const entry of prepared) {
           const key = `${entry.item.anchor.targetKind}:${entry.item.anchor.targetId}`
           if (!checkedTargets.has(key)) {
-            await this.verifyAnnotationTargetTx(client, project.id, actingSubject, entry.item.anchor)
+            await this.verifyAnnotationTargetTx(
+              client,
+              project.id,
+              actingSubject,
+              entry.item.anchor,
+              hideWorking,
+            )
             checkedTargets.add(key)
           }
         }
@@ -479,6 +505,18 @@ export class AnnotationsDomain {
       const existing = existingRes.rows[0]
       if (!existing) {
         throw new HttpError(404, 'annotation_not_found', `Annotation not found: ${annotationId}`)
+      }
+      if (
+        shouldHideWorkingArea(project, expectedAccess) &&
+        String(existing.target_kind) === 'file'
+      ) {
+        const targetFileRes = await client.query(
+          `SELECT area FROM sandbox_files WHERE id = $1 AND project_id = $2`,
+          [String(existing.target_id), projectId],
+        )
+        if (targetFileRes.rows[0] && String(targetFileRes.rows[0].area) === 'working') {
+          throw new HttpError(404, 'annotation_not_found', `Annotation not found: ${annotationId}`)
+        }
       }
 
       const nextComment =

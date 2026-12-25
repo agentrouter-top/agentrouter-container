@@ -9,6 +9,7 @@ import {
   CliStreamTierSchema,
   ContainerDefinitionSchema,
   DelegationLevelSchema,
+  DeliveryReleaseModeSchema,
   MonthlyPlanDefinitionSchema,
   PLATFORM_CAPABILITY_CATALOG,
   UsageQuotaPolicySchema,
@@ -20,6 +21,7 @@ import {
   type CliStreamProfileInput,
   type ContainerDefinition,
   type DelegationLevel,
+  type DeliveryReleaseMode,
   type UsageQuotaPolicy,
 } from '@agentrouter-top/container-protocol'
 import * as builtInRecipes from '@agentrouter-top/container-protocol/recipes'
@@ -152,6 +154,7 @@ export interface RuntimeConfig {
   approvalCallback: ApprovalCallbackConfig
   operatorSubjects: string[]
   delegationLevelOverride: DelegationLevel | null
+  deliveryReleaseMode: DeliveryReleaseMode
   aiAccessGate: AiAccessGateConfig
   executorAffinityGraceMs: number
   executorOnlineTtlMs: number
@@ -820,6 +823,15 @@ export function loadRuntimeConfig(
     ? DelegationLevelSchema.parse(rawDelegationOverride)
     : null
 
+  const rawDeliveryReleaseMode = env.DELIVERY_RELEASE_MODE?.trim() || 'auto'
+  const parsedDeliveryReleaseMode = DeliveryReleaseModeSchema.safeParse(rawDeliveryReleaseMode)
+  if (!parsedDeliveryReleaseMode.success) {
+    throw new Error(
+      `Invalid DELIVERY_RELEASE_MODE "${rawDeliveryReleaseMode}": expected "auto" or "manual_release"`,
+    )
+  }
+  const deliveryReleaseMode: DeliveryReleaseMode = parsedDeliveryReleaseMode.data
+
   let businessSyncIntervalMs = 60_000
   const rawBusinessSyncInterval = env.BUSINESS_SYNC_INTERVAL_MS?.trim()
   if (rawBusinessSyncInterval !== undefined && rawBusinessSyncInterval.length > 0) {
@@ -944,6 +956,7 @@ export function loadRuntimeConfig(
     approvalCallback,
     operatorSubjects,
     delegationLevelOverride,
+    deliveryReleaseMode,
     aiAccessGate,
     executorAffinityGraceMs,
     executorOnlineTtlMs,

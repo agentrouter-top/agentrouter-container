@@ -2303,6 +2303,9 @@ const tiptapMarkdownViewer = {
     })
 
     const isSharedReadOnly = isSharedSpaceScope(ctx.spaceScope)
+    const isReadOnly =
+      isSharedReadOnly ||
+      Boolean(ctx.project?.deliveryReleaseMode === 'manual_release' && !ctx.isExplicitOperator)
     const editor = new Editor({
       element: editorHost,
       extensions: [
@@ -2317,12 +2320,16 @@ const tiptapMarkdownViewer = {
         ...pluginExtensions,
       ],
       content: safeHtml,
-      editable: !isSharedReadOnly,
+      editable: !isReadOnly,
     })
 
     let baselineMarkdown = serializeEditorHtmlToGfm(editor.getHTML(), bundle)
     let hasUnsavedChanges = false
     let savingDraft = false
+    let autoSaveTimer = null
+    let saveInFlightPromise = null
+    let destroyed = false
+    const AUTO_SAVE_DEBOUNCE_MS = 1500
 
     function setSelectedPlaceholderSlot(slotKey) {
       if (!placeholderKey || !editor?.view) return
@@ -2404,7 +2411,7 @@ const tiptapMarkdownViewer = {
     }
 
     const onEditorKeyDown = (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && !isSharedReadOnly) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && !isReadOnly) {
         e.preventDefault()
         void handleSaveDraft()
         return
@@ -2863,46 +2870,98 @@ const tiptapMarkdownViewer = {
       }
     }
 
-    async function handleSaveDraft() {
-      if (isSharedReadOnly || savingDraft || typeof ctx.saveDraftFile !== 'function') return
+    async function handleSaveDraft({ silent = false } = {}) {
+      if (isReadOnly || typeof ctx.saveDraftFile !== 'function') {
+        return { ok: true, skipped: true }
+      }
+      if (autoSaveTimer) {
+        clearTimeout(autoSaveTimer)
+        autoSaveTimer = null
+      }
+      if (saveInFlightPromise) {
+        return saveInFlightPromise
+      }
       const serializedMd = serializeEditorHtmlToGfm(editor.getHTML(), bundle)
+      if (!hasUnsavedChanges && serializedMd === baselineMarkdown) {
+        return { ok: true, skipped: true }
+      }
       savingDraft = true
       syncDraftSaveUi()
-      try {
-        const res = await ctx.saveDraftFile({
-          fileId: ctx.file.id,
-          content: serializedMd,
-          expectedSha256: currentFileSha256 || undefined,
-        })
-        rawText = serializedMd
-        baselineMarkdown = serializedMd
-        currentFileSha256 = res.file.sha256 || ''
-        hasUnsavedChanges = false
-        updatePaperMeta(serializedMd)
-        if (exportWordLink) {
-          exportWordLink.href = ctx.getDocxExportUrl(ctx.file.id)
+      const runSave = (async () => {
+        try {
+          const res = await ctx.saveDraftFile({
+            fileId: ctx.file.id,
+            content: serializedMd,
+            expectedSha256: currentFileSha256 || undefined,
+          })
+          rawText = serializedMd
+          baselineMarkdown = serializedMd
+          currentFileSha256 = res.file.sha256 || ''
+          const latestMd = destroyed ? serializedMd : serializeEditorHtmlToGfm(editor.getHTML(), bundle)
+          hasUnsavedChanges = latestMd !== baselineMarkdown
+          updatePaperMeta(latestMd)
+          if (exportWordLink) {
+            exportWordLink.href = ctx.getDocxExportUrl(ctx.file.id)
+          }
+          if (downloadLink) {
+            downloadLink.href = ctx.getDownloadUrl(ctx.file.id)
+          }
+          ensureDiffButton()
+          if (diffBtn && ctx.previousVersionLabel) {
+            diffBtn.querySelector('span').textContent = diffMode
+              ? '退出对比'
+              : `对比 ${ctx.previousVersionLabel}`
+          }
+          if (!silent) {
+            ctx.showToast?.(
+              res.forkedFromArea ? '已保存为工作草稿（保留原版本用于对比）' : '草稿已保存',
+            )
+          }
+          return { ok: true, file: res.file }
+        } catch (err) {
+          ctx.showToast?.(err?.message || '保存草稿失败，请重试', 'warn')
+          return { ok: false, error: err }
+        } finally {
+          savingDraft = false
+          saveInFlightPromise = null
+          syncDraftSaveUi()
+          if (!destroyed && hasUnsavedChanges && !autoSaveTimer) {
+            autoSaveTimer = setTimeout(() => {
+              autoSaveTimer = null
+              if (!destroyed && hasUnsavedChanges) {
+                void handleSaveDraft({ silent: true })
+              }
+            }, AUTO_SAVE_DEBOUNCE_MS)
+          }
         }
-        if (downloadLink) {
-          downloadLink.href = ctx.getDownloadUrl(ctx.file.id)
-        }
-        ensureDiffButton()
-        if (diffBtn && ctx.previousVersionLabel) {
-          diffBtn.querySelector('span').textContent = diffMode
-            ? '退出对比'
-            : `对比 ${ctx.previousVersionLabel}`
-        }
-        ctx.showToast?.(
-          res.forkedFromArea ? '已保存为工作草稿（保留原版本用于对比）' : '草稿已保存',
-        )
-      } catch (err) {
-        ctx.showToast?.(err?.message || '保存草稿失败，请重试', 'warn')
-      } finally {
-        savingDraft = false
-        syncDraftSaveUi()
-      }
+      })()
+      saveInFlightPromise = runSave
+      return runSave
     }
 
-    if (!isSharedReadOnly && typeof ctx.saveDraftFile === 'function') {
+    async function flushPendingDraft() {
+      if (isReadOnly || typeof ctx.saveDraftFile !== 'function') return true
+      if (autoSaveTimer) {
+        clearTimeout(autoSaveTimer)
+        autoSaveTimer = null
+      }
+      if (saveInFlightPromise) {
+        const first = await saveInFlightPromise
+        if (!first?.ok) return false
+      }
+      const liveMd = destroyed ? rawText : serializeEditorHtmlToGfm(editor.getHTML(), bundle)
+      hasUnsavedChanges = liveMd !== baselineMarkdown
+      if (!hasUnsavedChanges) return true
+      const res = await handleSaveDraft({ silent: true })
+      if (!res?.ok) return false
+      if (hasUnsavedChanges && !destroyed) {
+        const second = await handleSaveDraft({ silent: true })
+        return Boolean(second?.ok)
+      }
+      return true
+    }
+
+    if (!isReadOnly && typeof ctx.saveDraftFile === 'function') {
       draftStatusBadge = document.createElement('span')
       draftStatusBadge.id = 'canvas-draft-status'
       draftStatusBadge.className = 'canvas-draft-status is-saved'
@@ -2921,11 +2980,20 @@ const tiptapMarkdownViewer = {
 
     editor.on('update', () => {
       rebuildToc()
-      if (!isSharedReadOnly) {
+      if (!isReadOnly) {
         const nextMd = serializeEditorHtmlToGfm(editor.getHTML(), bundle)
         hasUnsavedChanges = nextMd !== baselineMarkdown
         updatePaperMeta(nextMd)
         syncDraftSaveUi()
+        if (hasUnsavedChanges && typeof ctx.saveDraftFile === 'function') {
+          if (autoSaveTimer) clearTimeout(autoSaveTimer)
+          autoSaveTimer = setTimeout(() => {
+            autoSaveTimer = null
+            if (!destroyed && hasUnsavedChanges) {
+              void handleSaveDraft({ silent: true })
+            }
+          }, AUTO_SAVE_DEBOUNCE_MS)
+        }
       }
     })
 
@@ -3036,23 +3104,41 @@ const tiptapMarkdownViewer = {
     exportWordLink.addEventListener('click', (e) => {
       popoverCtrl.hide()
       statusCardCtrl.hide()
-      const liveMd = isSharedReadOnly ? rawText : serializeEditorHtmlToGfm(editor.getHTML(), bundle)
+      const liveMd = isReadOnly ? rawText : serializeEditorHtmlToGfm(editor.getHTML(), bundle)
       const livePlaceholders = (liveMd.match(PLACEHOLDER_REGEX) || []).filter(isRealPlaceholderToken).length
+      const needsFlush = !isReadOnly && (hasUnsavedChanges || savingDraft)
+      if (!needsFlush && livePlaceholders === 0) {
+        return
+      }
+      e.preventDefault()
+      const triggerExportDownload = async () => {
+        if (!isReadOnly && (hasUnsavedChanges || savingDraft)) {
+          const ok = await flushPendingDraft()
+          if (!ok) {
+            ctx.showToast?.('保存最新修改失败，暂未导出 Word，请重试', 'warn')
+            return
+          }
+        }
+        const nextUrl = ctx.getDocxExportUrl(ctx.file.id)
+        exportWordLink.href = nextUrl
+        const a = document.createElement('a')
+        a.href = nextUrl
+        a.download = ''
+        a.style.display = 'none'
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+      }
       if (livePlaceholders > 0) {
-        e.preventDefault()
         showPreExportGuardDialog({
           placeholderCount: livePlaceholders,
           filename: ctx.file.filename,
           onConfirm: () => {
-            const a = document.createElement('a')
-            a.href = ctx.getDocxExportUrl(ctx.file.id)
-            a.download = ''
-            a.style.display = 'none'
-            document.body.appendChild(a)
-            a.click()
-            a.remove()
+            void triggerExportDownload()
           },
         })
+      } else {
+        void triggerExportDownload()
       }
     })
     actionsEl.appendChild(exportWordLink)
@@ -3084,9 +3170,28 @@ const tiptapMarkdownViewer = {
       title: '下载原始文件',
       download: true,
     })
-    downloadLink.addEventListener('click', () => {
+    downloadLink.addEventListener('click', (e) => {
       popoverCtrl.hide()
       statusCardCtrl.hide()
+      if (!isReadOnly && (hasUnsavedChanges || savingDraft)) {
+        e.preventDefault()
+        void (async () => {
+          const ok = await flushPendingDraft()
+          if (!ok) {
+            ctx.showToast?.('保存最新修改失败，暂未下载，请重试', 'warn')
+            return
+          }
+          const nextUrl = ctx.getDownloadUrl(ctx.file.id)
+          downloadLink.href = nextUrl
+          const a = document.createElement('a')
+          a.href = nextUrl
+          a.download = ''
+          a.style.display = 'none'
+          document.body.appendChild(a)
+          a.click()
+          a.remove()
+        })()
+      }
     })
     actionsEl.appendChild(downloadLink)
 
@@ -3254,8 +3359,14 @@ const tiptapMarkdownViewer = {
       setAnnotations,
       setCanvasActivity,
       setDiffMode,
-      hasUnsavedChanges: () => hasUnsavedChanges,
+      hasUnsavedChanges: () => hasUnsavedChanges || savingDraft,
+      flushPendingDraft,
       destroy() {
+        destroyed = true
+        if (autoSaveTimer) {
+          clearTimeout(autoSaveTimer)
+          autoSaveTimer = null
+        }
         if (rafScroll) cancelAnimationFrame(rafScroll)
         if (focusPulseTimer) clearTimeout(focusPulseTimer)
         if (headingPulseTimer) clearTimeout(headingPulseTimer)

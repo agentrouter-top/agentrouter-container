@@ -15,6 +15,7 @@ import type {
   CreditHold,
   CreditLedgerEntry,
   DelegationLevel,
+  DeliveryReleaseMode,
   EventPayload,
   MonthlyPlanDefinition,
   Project,
@@ -47,6 +48,41 @@ export interface ProjectAccessContext {
   subject: string
   isOperator: boolean
   isGuest: boolean
+  isExplicitOperator?: boolean
+}
+
+export const MANUAL_RELEASE_HIDDEN_EVENT_KINDS = new Set<string>([
+  'team_activity',
+  'agent_challenge',
+  'agent_handoff',
+  'canvas_activity',
+  'subagent_tree',
+  'coordinator_receipt',
+])
+
+export function shouldHideWorkingArea(
+  project: Pick<Project, 'deliveryReleaseMode'>,
+  expectedSubject?: string | ProjectAccessContext,
+): boolean {
+  if (project.deliveryReleaseMode !== 'manual_release') return false
+  if (expectedSubject === undefined) return false
+  if (typeof expectedSubject === 'object' && expectedSubject.isExplicitOperator) {
+    return false
+  }
+  return true
+}
+
+export interface OperatorProjectSummary extends Project {
+  customerDisplayName: string
+  customerUsername: string | null
+  inputsCount: number
+  workingCount: number
+  deliverablesCount: number
+  fileCounts: {
+    inputs: number
+    working: number
+    deliverables: number
+  }
 }
 
 export interface SignalIntakeResponse {
@@ -117,6 +153,7 @@ export interface StoreDomainContext {
   readonly signalIntakeConfig: SignalIntakeConfig
   readonly approvalCallbackConfig: ApprovalCallbackConfig
   readonly delegationLevelOverride: DelegationLevel | null
+  readonly deliveryReleaseMode: DeliveryReleaseMode
   readonly executorAffinityGraceMs: number
   readonly executorOnlineTtlMs: number
   readonly eventsBus: EventEmitter

@@ -35,6 +35,31 @@ import {
   isVoiceEventAttachment,
 } from './voice.ts'
 
+function appendZeroOrganizeIntakeSection(
+  lines: string[],
+  project: Pick<Project, 'intakeData'>,
+  syncResult: PromptSyncResult,
+  lane: WatchLane,
+): void {
+  const isConciergeDrop = project.intakeData?.entry === 'concierge_drop'
+  const hasRawInputs = hasNonVoiceInputFiles(syncResult)
+  if (!isConciergeDrop && !hasRawInputs) return
+
+  lines.push('')
+  lines.push('## Zero-Organize Drop Intake Discipline (「零整理投料 · 顺手整理」 — Step 1)')
+  lines.push(
+    '- Customers are encouraged to drop raw, unorganized files directly into `inputs/` without pre-sorting or renaming them.',
+  )
+  lines.push(
+    '- **Step 1 (Automatic Triage & Inventory)**: While fulfilling the primary deliverable, FIRST scan and organize all raw files under `inputs/` — produce a crisp categorized inventory (e.g. RFP/tender requirements, scoring criteria, company credentials, reference drafts, annexes) and explicitly flag any missing, outdated, or conflicting materials without asking the customer to reorganize their files.',
+  )
+  lines.push(
+    lane === 'frontdesk'
+      ? '- **Step 2 (Proactive Reusable Asset Capture)**: Note any reusable company assets discovered (business licenses, ISO/industry certifications, past case studies, key personnel CVs) so the fulfillment team proposes saving them into the customer reusable vault / `共享空间` via `container_propose_vault`.'
+      : '- **Step 2 (Proactive Reusable Asset Capture)**: Whenever raw `inputs/` contain reusable company assets (business licenses, ISO/industry certifications, case studies, credentials, key personnel CVs), proactively call `container_propose_vault` (or `container_space_promote` for reusable documents) to propose archiving them to the customer `共享空间`/vault for future projects.',
+  )
+}
+
 function appendStarterTemplatePromptSection(
   lines: string[],
   project: Pick<Project, 'intakeData'>,
@@ -239,6 +264,7 @@ export function buildWatchPrompt(input: {
 
   appendWorkspaceSpaceMapSection(lines, input.syncResult)
   appendStarterTemplatePromptSection(lines, input.project, 'single')
+  appendZeroOrganizeIntakeSection(lines, input.project, input.syncResult, 'single')
 
   if (!isResuming && input.container) {
     appendContainerContextLines(lines, input.container)
@@ -362,6 +388,7 @@ export function buildFrontdeskPrompt(input: {
 
   appendWorkspaceSpaceMapSection(lines, input.syncResult)
   appendStarterTemplatePromptSection(lines, input.project, 'frontdesk')
+  appendZeroOrganizeIntakeSection(lines, input.project, input.syncResult, 'frontdesk')
 
   lines.push('')
   lines.push('## Active Specialist Team Roster')
@@ -534,6 +561,7 @@ export function buildWorkerPrompt(input: {
 
   appendWorkspaceSpaceMapSection(lines, input.syncResult)
   appendStarterTemplatePromptSection(lines, input.project, 'worker')
+  appendZeroOrganizeIntakeSection(lines, input.project, input.syncResult, 'worker')
 
   lines.push('')
   lines.push('## Dispatched Studio Assignment')

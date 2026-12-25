@@ -9,6 +9,10 @@ export const state = {
   selectedOrgId: null,
   orgUsage: null,
   projects: [],
+  operatorProjects: [],
+  projectDrawerTab: 'mine', // 'mine' | 'inbox'
+  projectDrawerSearch: '',
+  projectDrawerStatusFilter: 'all', // 'all' | 'active' | 'delivered' | 'completed'
   vaultProfiles: [],
   vaultItems: [],
   selectedVaultProfileId: '',
@@ -181,6 +185,10 @@ export function isBlankProject(project) {
   return Boolean(project && project.intakeData?.entry === 'blank_project')
 }
 
+export function isManualReleaseProject(project) {
+  return Boolean(project && project.deliveryReleaseMode === 'manual_release')
+}
+
 export function hasDeliverableFiles(files = state.activeFiles) {
   return Array.isArray(files) && files.some((f) => f && f.area === 'deliverables')
 }
@@ -226,6 +234,13 @@ export function deriveStageDisplayLabel(definition, project, files = state.activ
   }
   if (project.status === 'delivered') return '成稿待验收'
   if (project.status === 'awaiting_customer') return '待确认'
+  if (isManualReleaseProject(project)) {
+    const targetFiles = project.id && project.id === state.activeProjectId ? files : []
+    if (hasPostStarterDeliverables(targetFiles, project)) {
+      return '成稿待验收'
+    }
+    return '已受理 · 团队打磨中'
+  }
 
   const studio = getStudioStatus(project)
   const stages = deriveStageList(definition, project)
@@ -287,6 +302,7 @@ export function deriveProjectStatusLabel(project) {
   if (project.workflowMode === 'consult' && project.uploadUnlocked) return '待传材料'
   if (project.status === 'delivered') return '待验收'
   if (project.status === 'awaiting_customer') return '待确认'
+  if (isManualReleaseProject(project)) return '已受理'
   if (isBlankProject(project) && Number(project.lastEventSeq || 0) === 0 && project.status === 'open') {
     return '空白就绪'
   }
@@ -313,8 +329,9 @@ export function isSubstantiveAgentReply(evt) {
   return kind === 'text' || kind === 'card' || kind === 'annotation_resolution'
 }
 
-export function computeFrontdeskWaiting(events, pendingSending) {
+export function computeFrontdeskWaiting(events, pendingSending, project = null) {
   if (pendingSending) return true
+  if (isManualReleaseProject(project)) return false
   if (!events || events.length === 0) return false
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const evt = events[i]

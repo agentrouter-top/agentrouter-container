@@ -271,6 +271,58 @@ export async function getProjectDetail(projectId) {
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}`)
 }
 
+export async function renameProject(projectId, title) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  })
+}
+
+export async function deleteProjectFile(projectId, fileId) {
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export async function importSharedFileToProject(projectId, spaceFileId) {
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/import-shared`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceFileId }),
+    },
+  )
+}
+
+export async function listOperatorProjects(limit = 100) {
+  return apiFetch(`/api/container/v1/operator/projects?limit=${encodeURIComponent(limit)}`)
+}
+
+export async function updateProjectReleaseMode(projectId, deliveryReleaseMode) {
+  return apiFetch(
+    `/api/container/v1/operator/projects/${encodeURIComponent(projectId)}/release-mode`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deliveryReleaseMode }),
+    },
+  )
+}
+
+export async function publishOperatorRelease(projectId, payload) {
+  return apiFetch(
+    `/api/container/v1/operator/projects/${encodeURIComponent(projectId)}/publish-release`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
 export async function getProjectUsage(projectId) {
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/usage`)
 }
@@ -285,15 +337,19 @@ export async function uploadProjectFile(projectId, file, prefix = null, options 
     ? String(prefix).replace(/^[/\\]+|[/\\]+$/g, '').replace(/\.\.+/g, '_')
     : ''
   const relPath = options.relativePath || (safePrefix ? `${safePrefix}/${safeName}` : safeName)
+  const headers = {
+    'Content-Type': 'application/octet-stream',
+    'X-Sandbox-Path': encodeURIComponent(relPath),
+    'X-Sandbox-Filename': encodeURIComponent(safeName),
+    'X-Sandbox-Mime-Type': file.type || 'application/octet-stream',
+  }
+  if (options.area) {
+    headers['X-Sandbox-Area'] = String(options.area)
+  }
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/files`, {
     method: 'POST',
     ...(options.signal ? { signal: options.signal } : {}),
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'X-Sandbox-Path': encodeURIComponent(relPath),
-      'X-Sandbox-Filename': encodeURIComponent(safeName),
-      'X-Sandbox-Mime-Type': file.type || 'application/octet-stream',
-    },
+    headers,
     body: file,
   })
 }

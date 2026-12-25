@@ -15,6 +15,7 @@ import {
   type CreditAccount,
   type CreditHold,
   type CreditLedgerEntry,
+  type DeliveryReleaseMode,
   type EventPayload,
   type InteractiveCard,
   type PaymentStatus,
@@ -310,6 +311,9 @@ export function mapProject(
     title: String(row.title),
     status: row.status as ProjectStatus,
     workflowMode: (row.workflow_mode === 'consult' ? 'consult' : 'direct') as WorkflowMode,
+    deliveryReleaseMode: (row.delivery_release_mode === 'manual_release'
+      ? 'manual_release'
+      : 'auto') as DeliveryReleaseMode,
     paymentStatus: (row.payment_status ?? 'unpaid') as PaymentStatus,
     uploadUnlocked: row.upload_unlocked !== undefined ? Boolean(row.upload_unlocked) : true,
     studioStatus: row.studio_status ? StudioStatusSummarySchema.parse(row.studio_status) : null,

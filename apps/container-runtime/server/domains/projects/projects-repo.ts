@@ -4,6 +4,8 @@ import {
   CreateProjectInputSchema,
   HeartbeatRequestSchema,
   ReleaseProjectRequestSchema,
+  UpdateProjectInputSchema,
+  type DeliveryReleaseMode,
   type PaymentStatus,
   type Project,
   type ProjectEvent,
@@ -39,10 +41,40 @@ export class ProjectsDomain {
 
   async listProjectsBySubject(subject: string): Promise<Project[]> {
     const { rows } = await this.ctx.pool.query(
-      `SELECT * FROM projects WHERE subject = $1 ORDER BY created_at DESC`,
+      `SELECT * FROM projects
+       WHERE subject = $1 AND purged_at IS NULL
+       ORDER BY updated_at DESC, created_at DESC`,
       [subject],
     )
     return this.ctx.enrichProjectRows(rows)
+  }
+
+  async updateProjectTitle(
+    projectId: string,
+    expectedAccess: string | ProjectAccessContext,
+    rawBody: unknown,
+  ): Promise<{ project: Project }> {
+    const body = UpdateProjectInputSchema.parse(rawBody)
+    const updatedRow = await withTransaction(this.ctx.pool, async (client) => {
+      const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        projectId,
+      ])
+      if (!projRes.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const existing = this.ctx.mapProjectRow(projRes.rows[0])
+      this.ctx.requireProjectAccess(existing, expectedAccess)
+      if (projRes.rows[0].purged_at) {
+        throw new HttpError(409, 'project_purged', `Project ${existing.id} has been purged`)
+      }
+      const res = await client.query(
+        `UPDATE projects SET title = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
+        [projectId, body.title],
+      )
+      return res.rows[0]!
+    })
+    const enriched = await this.ctx.enrichProjectRows([updatedRow])
+    return { project: enriched[0]! }
   }
 
   async listProjectsForAccess(access: ProjectAccessContext): Promise<Project[]> {
@@ -242,17 +274,24 @@ export class ProjectsDomain {
                 }
               : body.intakeData
 
+        const isExplicitOp =
+          typeof subjectOrAccess === 'object' && Boolean(subjectOrAccess.isExplicitOperator)
+        const deliveryReleaseMode: DeliveryReleaseMode =
+          isExplicitOp && body.deliveryReleaseMode
+            ? body.deliveryReleaseMode
+            : this.ctx.deliveryReleaseMode
+
         const { rows } = await client.query(
           `INSERT INTO projects (
              id, container_id, subject, billing_account_id, title, status, workflow_mode,
-             payment_status, upload_unlocked, studio_status, quota_status,
+             delivery_release_mode, payment_status, upload_unlocked, studio_status, quota_status,
              usage_monthly_pass_tokens, current_stage_id, intake_data,
              mounted_vault_profile_id, last_event_seq, created_at, updated_at
            ) VALUES (
              $1, $2, $3, $4, $5, 'open', $6,
-             $7, $8, NULL, $9,
-             0, $10, $11::jsonb,
-             $12, 0, NOW(), NOW()
+             $7, $8, $9, NULL, $10,
+             0, $11, $12::jsonb,
+             $13, 0, NOW(), NOW()
            )
            RETURNING *`,
           [
@@ -262,6 +301,7 @@ export class ProjectsDomain {
             billingAccount.id,
             body.title,
             workflowMode,
+            deliveryReleaseMode,
             paymentStatus,
             uploadUnlocked,
             initialQuotaStatus,

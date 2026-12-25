@@ -61,19 +61,19 @@ function attachDropzoneHandlers(zoneEl, inputEl, onFiles) {
   })
   zoneEl.addEventListener('drop', (e) => {
     zoneEl.classList.remove('is-drag-over')
-    const picked = filterSheetFiles(e.dataTransfer?.files)
-    if (picked.length === 0) return
+    const rawFiles = Array.from(e.dataTransfer?.files || [])
+    if (rawFiles.length === 0) return
     e.preventDefault()
     e.stopPropagation()
-    void onFiles?.(picked)
+    void onFiles?.(rawFiles)
   })
 
   if (inputEl) {
     inputEl.addEventListener('change', (e) => {
-      const picked = filterSheetFiles(e.target.files)
+      const rawFiles = Array.from(e.target.files || [])
       e.target.value = ''
-      if (picked.length > 0) {
-        void onFiles?.(picked)
+      if (rawFiles.length > 0) {
+        void onFiles?.(rawFiles)
       }
     })
   }
@@ -103,10 +103,15 @@ export function createFinanceStorefrontAdapter({
   }
 
   async function triggerFilesUpload(files) {
-    const valid = filterSheetFiles(files)
+    const allFiles = Array.from(files || []).filter(Boolean)
+    if (allFiles.length === 0) return
+    const valid = filterSheetFiles(allFiles)
     if (valid.length === 0) {
-      onShowToast?.('请上传 .csv、.xlsx 或 .xls 格式的流水或报销表格', 'warn')
+      onShowToast?.('仅支持 .csv、.xlsx 或 .xls 格式的流水或报销表格', 'warn')
       return
+    }
+    if (valid.length < allFiles.length) {
+      onShowToast?.('已自动忽略非表格文件，仅上传 .csv / .xlsx / .xls 表格', 'warn')
     }
     await onUploadFiles?.(valid)
   }

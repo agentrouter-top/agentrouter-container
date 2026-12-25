@@ -20,6 +20,7 @@ import {
   type CustomerRouteIdentity,
   type RouteContext,
 } from './routes/helpers.ts'
+import { tryRouteOperator } from './routes/operator.ts'
 import { tryRouteCustomerProjects } from './routes/projects.ts'
 import { tryRouteAdminTelemetry, tryRoutePublicSignals } from './routes/signals.ts'
 import { tryRouteAdminSpaces, tryRouteCustomerSpacesAndVault } from './routes/spaces.ts'
@@ -181,17 +182,23 @@ export function createContainerRuntimeServer(options: {
     const identity = await auth.requireCustomerIdentity(req)
     const subject = identity.subject
     const isGuest = await computeIsGuest(ctx, identity)
-    const isOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects)
-    const isExplicitOperator = Boolean(!isGuest && config.operatorSubjects.includes(subject))
+    const isOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects, {
+      workspaceAccess: store.getWorkspaceAccess(),
+      authMode: auth.authMode,
+    })
+    const isExplicitOperator = Boolean(
+      !isGuest && !subject.startsWith('gst_') && config.operatorSubjects.includes(subject),
+    )
     const customer: CustomerRouteIdentity = {
       identity,
       subject,
       isGuest,
       isOperator,
       isExplicitOperator,
-      access: { subject, isOperator, isGuest },
+      access: { subject, isOperator, isGuest, isExplicitOperator },
     }
 
+    if (await tryRouteOperator(ctx, customer, method, pathname, url, req, res)) return
     if (await tryRouteCustomerBilling(ctx, customer, method, pathname, url, req, res)) return
     if (await tryRouteCustomerSpacesAndVault(ctx, customer, method, pathname, url, req, res)) return
     if (await tryRouteCustomerProjects(ctx, customer, method, pathname, url, req, res)) return

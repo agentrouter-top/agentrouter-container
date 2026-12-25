@@ -25,11 +25,10 @@ export async function handleRedeemInvite(
   const { config, auth, accessGate } = ctx
     const identity = await auth.requireCustomerIdentity(req)
     const isGuest = await computeIsGuest(ctx, identity)
-    const isOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects)
     const body = RedeemInviteBodySchema.parse(await readJsonBody(req))
     const redeemed = await accessGate.redeemInviteCode(identity.subject, body.code)
     const isExplicitOperator = Boolean(
-      identity && !isGuest && config.operatorSubjects.includes(identity.subject),
+      identity && !isGuest && !identity.subject.startsWith('gst_') && config.operatorSubjects.includes(identity.subject),
     )
     const aiAccess = await accessGate.evaluateAccess({
       subject: identity.subject,
@@ -70,9 +69,16 @@ export async function tryRoutePublicAuth(
     if (method === 'GET' && pathname === '/api/container/v1/me') {
       const identity = await auth.resolveCustomerIdentity(req)
       const isGuest = await computeIsGuest(ctx, identity)
-      const isOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects)
+      const workspaceAccess = store.getWorkspaceAccess()
+      const isOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects, {
+        workspaceAccess,
+        authMode: auth.authMode,
+      })
       const isExplicitOperator = Boolean(
-        identity && !isGuest && config.operatorSubjects.includes(identity.subject),
+        identity &&
+          !isGuest &&
+          !identity.subject.startsWith('gst_') &&
+          config.operatorSubjects.includes(identity.subject),
       )
       const aiAccess = await accessGate.evaluateAccess({
         subject: identity?.subject ?? null,
@@ -85,8 +91,10 @@ export async function tryRoutePublicAuth(
         name: identity?.name ?? null,
         isGuest,
         isOperator,
+        isExplicitOperator,
+        deliveryReleaseMode: config.deliveryReleaseMode,
         aiAccess,
-        workspaceAccess: store.getWorkspaceAccess(),
+        workspaceAccess,
         authMode: auth.authMode,
         oidcLoginUrl: auth.getOidcLoginUrl(),
       })
@@ -166,6 +174,14 @@ export async function tryRoutePublicAuth(
           403,
           'local_account_disabled',
           'Local account registration is only enabled when AUTH_MODE=local_account',
+        )
+      }
+      const frontdoorPrimitive = config.container.primitives.find((p) => p.id === 'frontdoor')
+      if (frontdoorPrimitive?.config?.allowSelfSignup === false) {
+        throw new HttpError(
+          403,
+          'self_signup_disabled',
+          '当前工作台未开放自助注册，请使用已授权的操作员账号登录',
         )
       }
       const existing = await auth.resolveCustomerIdentity(req)
