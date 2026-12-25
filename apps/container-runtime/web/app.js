@@ -10,6 +10,7 @@ import {
   getActiveStagedAnnotations,
   getChatProjectId,
   getPreviewProjectId,
+  hydrateQueuedMessages,
   isBillingEnabled,
   isProjectClosed,
   isProjectQuotaBlocked,
@@ -387,11 +388,18 @@ function bindListeners() {
     }
   }
   document.addEventListener('visibilitychange', syncOnForeground)
-  window.addEventListener('online', syncOnForeground)
+  window.addEventListener('online', () => {
+    ctx.handleNetworkStatusChange?.(true)
+    syncOnForeground()
+  })
+  window.addEventListener('offline', () => {
+    ctx.handleNetworkStatusChange?.(false)
+  })
 }
 
 async function init() {
   hydrateStagedFilesFromSession()
+  hydrateQueuedMessages()
   ctx.canvasRegistry = createCanvasRegistry()
   ctx.commerceKit = createCommerceKit({
     getState: () => ({
@@ -634,7 +642,8 @@ async function init() {
   window.__startFromTemplate = (templateId) => ctx.startProjectFromTemplate(templateId)
   window.__startBlankProject = (title) => ctx.startBlankProject(title)
   window.__openDropIntake = () => ctx.openDropIntakeView()
-  window.__switchPreviewProject = (projectId) => ctx.switchPreviewProject(projectId)
+  window.__switchPreviewProject = (projectId, opts) => ctx.switchPreviewProject(projectId, opts)
+  window.__switchPreviewSpace = (space, opts) => ctx.switchPreviewSpace(space, opts)
   window.__archiveProject = (projectId) => ctx.handleArchiveProject(projectId)
   window.__canvasRegistry = ctx.canvasRegistry
   window.__commerceKit = ctx.commerceKit

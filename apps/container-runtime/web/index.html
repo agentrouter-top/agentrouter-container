@@ -811,6 +811,47 @@
       </aside>
     </div>
 
+    <!-- ===================================================================
+         XuZhang V5 Modular Wave 2 Mount Hooks (hidden until activated)
+         Disjoint mount anchors for FE-1..FE-4 zero-collision UI modules:
+           - v5-shell  (FE-1: Topbar, Dual-Space Rail, IdentityDialog, Popovers)
+           - v5-canvas (FE-2: README.md, Rigid A4, Non-Word Previews, Versions)
+           - v5-swarm  (FE-3: Hybrid Magazine × Paper-CLI Swarm Board)
+           - v5-stream (FE-4: Right 40% S2-D Stream, Heartbeat/T1, Q3/R1, C3, A3-L1)
+         =================================================================== -->
+    <div id="v5-workroom-mounts" class="v5-workroom-mounts hidden" data-v5-mounts="true">
+      <!-- FE-1: v5-shell mount hooks -->
+      <div id="v5-shell-root" class="v5-mount-slot hidden" data-v5-module="v5-shell">
+        <div id="v5-shell-topbar-mount" class="v5-mount-anchor"></div>
+        <div id="v5-shell-rail-mount" class="v5-mount-anchor"></div>
+        <div id="v5-shell-identity-dialog-mount" class="v5-mount-anchor"></div>
+        <div id="v5-shell-account-popover-mount" class="v5-mount-anchor"></div>
+        <div id="v5-shell-notify-popover-mount" class="v5-mount-anchor"></div>
+        <div id="v5-shell-confirm-popover-mount" class="v5-mount-anchor"></div>
+      </div>
+
+      <!-- FE-2: v5-canvas mount hooks -->
+      <div id="v5-canvas-root" class="v5-mount-slot hidden" data-v5-module="v5-canvas">
+        <div id="v5-canvas-subbar-mount" class="v5-mount-anchor"></div>
+        <div id="v5-canvas-viewport-mount" class="v5-mount-anchor"></div>
+        <div id="v5-canvas-toast-mount" class="v5-mount-anchor"></div>
+      </div>
+
+      <!-- FE-3: v5-swarm mount hooks -->
+      <div id="v5-swarm-root" class="v5-mount-slot hidden" data-v5-module="v5-swarm">
+        <div id="v5-swarm-board-mount" class="v5-mount-anchor"></div>
+      </div>
+
+      <!-- FE-4: v5-stream mount hooks -->
+      <div id="v5-stream-root" class="v5-mount-slot hidden" data-v5-module="v5-stream">
+        <div id="v5-sse-whisper-mount" class="v5-mount-anchor"></div>
+        <div id="v5-s2d-stream-mount" class="v5-mount-anchor"></div>
+        <div id="v5-dock-layer2-mount" class="v5-mount-anchor"></div>
+        <div id="v5-c3-composer-mount" class="v5-mount-anchor"></div>
+        <div id="v5-a3-console-mount" class="v5-mount-anchor"></div>
+      </div>
+    </div>
+
     <!-- Floating Recording HUD -->
     <div id="voice-hud" class="voice-hud hidden" role="status" aria-live="assertive">
       <div id="voice-hud-bars" class="voice-hud-bars" aria-hidden="true">

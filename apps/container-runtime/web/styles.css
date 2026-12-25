@@ -66,3 +66,10 @@
 @import './styles/features/workroom/waterfall-feed.css';
 @import './styles/features/workroom/file-space-tree.css';
 @import './styles/features/workroom/astra-design-system.css';
+/* Wave 2 XuZhang V5 feature module imports (append-only; each Wave 2 worker appends 1 line below):
+ * - FE-1 v5-shell:  styles/features/v5-shell/index.css
+ * - FE-2 v5-canvas: styles/features/v5-canvas/index.css
+ * - FE-3 v5-swarm:  styles/features/v5-swarm/index.css
+ * - FE-4 v5-stream: styles/features/v5-stream/index.css
+ */
+
