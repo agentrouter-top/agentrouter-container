@@ -118,6 +118,17 @@ export async function tryRouteCustomerSpacesAndVault(
       }
     }
 
+    // ---- Unified AgentTeam-Style Workspace File Space Tree ------------------------------------------------
+
+    if (method === 'GET' && pathname === '/api/container/v1/workspace/tree') {
+      const includeArchived =
+        url.searchParams.get('includeArchived') === '1' ||
+        url.searchParams.get('includeArchived') === 'true'
+      const tree = await store.getUnifiedWorkspaceTree(customer.access, { includeArchived })
+      sendJson(res, 200, tree)
+      return true
+    }
+
     // ---- Customer Dual-Layer Shared Spaces Routes ---------------------------------------------------------
 
     if (method === 'GET' && pathname === '/api/container/v1/spaces/shared') {

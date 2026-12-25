@@ -8,6 +8,7 @@ import {
   BridgeErrorResponseSchema,
   BridgeExecutorHeartbeatResponseSchema,
   BridgeProjectSpacesResponseSchema,
+  BridgeSpaceOrganizeResponseSchema,
   BridgeSpacePatchTextResponseSchema,
   BridgeSpaceReadTextResponseSchema,
   BridgeSpaceWriteTextResponseSchema,
@@ -40,6 +41,8 @@ import {
   type BridgeExecutorStatus,
   type BridgePromoteSpaceFileRequest,
   type BridgeProjectSpacesResponse,
+  type BridgeSpaceOrganizeRequest,
+  type BridgeSpaceOrganizeResponse,
   type BridgeSpacePatchTextRequest,
   type BridgeSpacePatchTextResponse,
   type BridgeSpaceReadTextResponse,
@@ -585,6 +588,18 @@ export class AgentBridgeClient {
       'PATCH',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/space/files/${encodeURIComponent(fileId)}`,
       BridgeSpacePatchTextResponseSchema,
+      input,
+    )
+  }
+
+  async organizeProjectFiles(
+    projectId: string,
+    input: BridgeSpaceOrganizeRequest,
+  ): Promise<BridgeSpaceOrganizeResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/space/organize`,
+      BridgeSpaceOrganizeResponseSchema,
       input,
     )
   }

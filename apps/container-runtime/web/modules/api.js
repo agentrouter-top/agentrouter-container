@@ -769,7 +769,12 @@ export async function fetchFileText(projectId, fileId) {
   return new TextDecoder('utf-8').decode(buf)
 }
 
-// ---- Dual-Layer Shared Spaces API ----
+// ---- Unified Workspace File Space Tree & Shared Spaces API ----
+
+export async function getWorkspaceTree({ includeArchived = false } = {}) {
+  const qs = includeArchived ? '?includeArchived=1' : ''
+  return apiFetch(`/api/container/v1/workspace/tree${qs}`)
+}
 
 export async function getSharedSpaces() {
   return apiFetch('/api/container/v1/spaces/shared')

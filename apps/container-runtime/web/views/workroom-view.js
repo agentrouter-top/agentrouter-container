@@ -51,8 +51,20 @@ export function shouldDisplayWorkroomPhase({
   return false
 }
 
+function isSafeInlineHref(rawHref) {
+  const href = String(rawHref || '').trim()
+  if (!href) return false
+  if (href.startsWith('/api/container/v1/')) return true
+  try {
+    const parsed = new URL(href)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
 export function appendInlineFormattedTokens(targetEl, line) {
-  const tokenRegex = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g
+  const tokenRegex = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\((?:\/api\/container\/v1\/[^\s)\n]+|https?:\/\/[^\s)\n]+)\))/g
   let lastIndex = 0
   let match
   tokenRegex.lastIndex = 0
@@ -69,6 +81,22 @@ export function appendInlineFormattedTokens(targetEl, line) {
       const code = document.createElement('code')
       code.textContent = token.slice(1, -1)
       targetEl.appendChild(code)
+    } else if (token.startsWith('[') && token.endsWith(')')) {
+      const linkMatch = token.match(/^\[([^\]\n]+)\]\(([^\s)\n]+)\)$/)
+      if (linkMatch && isSafeInlineHref(linkMatch[2])) {
+        const a = document.createElement('a')
+        a.className = 'msg-inline-link'
+        a.href = linkMatch[2]
+        a.target = '_blank'
+        a.rel = 'noopener noreferrer'
+        if (linkMatch[2].startsWith('/api/container/v1/')) {
+          a.setAttribute('download', '')
+        }
+        a.textContent = linkMatch[1]
+        targetEl.appendChild(a)
+      } else {
+        targetEl.appendChild(document.createTextNode(token))
+      }
     } else {
       targetEl.appendChild(document.createTextNode(token))
     }

@@ -29,8 +29,9 @@ import {
   buildProjectOverviewModel,
   createProjectPanorama,
 } from '../kit/elements/project-panorama.js'
+import { createFileSpaceTree } from '../kit/elements/file-space-tree.js'
 
-export { buildProjectOverviewModel }
+export { buildProjectOverviewModel, createFileSpaceTree }
 
 export const DEFAULT_ANNOTATION_PRESETS = [
   { id: 'revise', label: '需修订', intent: 'revise', tone: 'accent', requiresComment: false },
@@ -1013,6 +1014,7 @@ export function createWorkspaceCanvasController({
   let activeFile = null
   let openFileIds = []
   let activeMountCleanup = null
+  let activeOverflowCleanup = null
   let activeViewerHandle = null
   let activeCtx = null
   let isExplicitOperator = false
@@ -1113,6 +1115,14 @@ export function createWorkspaceCanvasController({
   }
 
   function unmountActiveViewer() {
+    if (typeof activeOverflowCleanup === 'function') {
+      try {
+        activeOverflowCleanup()
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    activeOverflowCleanup = null
     if (typeof activeMountCleanup === 'function') {
       try {
         activeMountCleanup()
@@ -1123,6 +1133,130 @@ export function createWorkspaceCanvasController({
     activeMountCleanup = null
     activeViewerHandle = null
     activeCtx = null
+  }
+
+  function collapseDownloadChromeToOverflowMenu(actionsSlot, targetFile, ctx) {
+    if (typeof activeOverflowCleanup === 'function') {
+      try {
+        activeOverflowCleanup()
+      } catch {
+        // ignore
+      }
+      activeOverflowCleanup = null
+    }
+    if (!actionsSlot || !targetFile || targetFile.isVirtualOpsCanvas || targetFile.isVirtualMasterDoc) {
+      return
+    }
+    actionsSlot.querySelector?.('.canvas-overflow-wrap')?.remove?.()
+
+    const RAW_DOWNLOAD_IDS = new Set([
+      'btn-canvas-download',
+      'btn-canvas-download-docx',
+      'btn-canvas-download-pdf',
+    ])
+    const RAW_DOWNLOAD_LABELS = new Set(['下载原文件', '下载 Word', '下载 PDF'])
+
+    const children = Array.from(actionsSlot.childNodes || []).filter((n) => n && n.nodeType === 1)
+    const tuckedItems = []
+    for (const node of children) {
+      if (node.id === 'btn-canvas-export-docx') continue
+      const text = String(node.textContent || '').trim()
+      const isRawDl =
+        RAW_DOWNLOAD_IDS.has(node.id) ||
+        (node.tagName === 'A' &&
+          (node.getAttribute?.('download') !== null || RAW_DOWNLOAD_LABELS.has(text)) &&
+          RAW_DOWNLOAD_LABELS.has(text))
+      if (isRawDl) {
+        node.remove?.()
+        node.className = 'canvas-overflow-item is-download'
+        node.setAttribute?.('role', 'menuitem')
+        if (node.dataset) node.dataset.inOverflow = 'true'
+        tuckedItems.push(node)
+      }
+    }
+
+    if (tuckedItems.length === 0 && typeof ctx?.getDownloadUrl === 'function') {
+      const fallbackDl = document.createElement('a')
+      fallbackDl.id = 'btn-canvas-download'
+      fallbackDl.className = 'canvas-overflow-item is-download'
+      fallbackDl.setAttribute('role', 'menuitem')
+      fallbackDl.dataset.inOverflow = 'true'
+      fallbackDl.href = ctx.getDownloadUrl(targetFile.id)
+      fallbackDl.target = '_blank'
+      fallbackDl.rel = 'noopener'
+      fallbackDl.setAttribute('download', targetFile.filename || '')
+      fallbackDl.textContent = '下载原文件'
+      tuckedItems.push(fallbackDl)
+    }
+
+    if (tuckedItems.length === 0) return
+
+    const wrap = document.createElement('div')
+    wrap.className = 'canvas-overflow-wrap'
+
+    const triggerBtn = document.createElement('button')
+    triggerBtn.type = 'button'
+    triggerBtn.id = 'btn-canvas-more'
+    triggerBtn.className = 'canvas-overflow-trigger'
+    triggerBtn.setAttribute('aria-label', '更多文件操作')
+    triggerBtn.setAttribute('aria-haspopup', 'menu')
+    triggerBtn.setAttribute('aria-expanded', 'false')
+    triggerBtn.title = '更多操作'
+    triggerBtn.appendChild(
+      createIconSvg('M5 10a1 1 0 1 1 0 .01M10 10a1 1 0 1 1 0 .01M15 10a1 1 0 1 1 0 .01'),
+    )
+
+    const menu = document.createElement('div')
+    menu.id = 'canvas-overflow-menu'
+    menu.className = 'canvas-overflow-menu hidden'
+    menu.setAttribute('role', 'menu')
+    menu.setAttribute('aria-hidden', 'true')
+
+    const closeMenu = () => {
+      menu.classList.add('hidden')
+      menu.setAttribute('aria-hidden', 'true')
+      triggerBtn.setAttribute('aria-expanded', 'false')
+      wrap.classList.remove('is-open')
+    }
+
+    for (const item of tuckedItems) {
+      item.addEventListener?.('click', () => closeMenu())
+      menu.appendChild(item)
+    }
+
+    triggerBtn.addEventListener('click', (e) => {
+      e?.stopPropagation?.()
+      const willOpen = menu.classList.contains('hidden')
+      if (willOpen) {
+        menu.classList.remove('hidden')
+        menu.setAttribute('aria-hidden', 'false')
+        triggerBtn.setAttribute('aria-expanded', 'true')
+        wrap.classList.add('is-open')
+      } else {
+        closeMenu()
+      }
+    })
+
+    const onDocClick = (e) => {
+      if (menu.classList.contains('hidden')) return
+      const target = e?.target
+      if (target && (wrap.contains?.(target) || target === triggerBtn || target === menu)) return
+      closeMenu()
+    }
+    const onDocKeyDown = (e) => {
+      if (e?.key === 'Escape' && !menu.classList.contains('hidden')) {
+        closeMenu()
+      }
+    }
+    document.addEventListener?.('click', onDocClick)
+    document.addEventListener?.('keydown', onDocKeyDown)
+    activeOverflowCleanup = () => {
+      document.removeEventListener?.('click', onDocClick)
+      document.removeEventListener?.('keydown', onDocKeyDown)
+    }
+
+    wrap.append(triggerBtn, menu)
+    actionsSlot.appendChild(wrap)
   }
 
   function clearUpdateBanner() {
@@ -1436,14 +1570,14 @@ export function createWorkspaceCanvasController({
     spaceToggleBtn.type = 'button'
     spaceToggleBtn.id = 'btn-canvas-space-tree'
     spaceToggleBtn.className = `canvas-space-tree-btn${spaceDrawerOpen ? ' is-active' : ''}`
-    spaceToggleBtn.title = '查看或下载项目空间与共享空间文件'
-    spaceToggleBtn.setAttribute('aria-label', '项目空间')
+    spaceToggleBtn.title = '打开统一文件空间目录树'
+    spaceToggleBtn.setAttribute('aria-label', '文件空间')
     spaceToggleBtn.setAttribute('aria-controls', 'drawer-studio')
     spaceToggleBtn.setAttribute('aria-expanded', String(spaceDrawerOpen))
 
     const spaceLabel = document.createElement('span')
     spaceLabel.className = 'canvas-space-label'
-    spaceLabel.textContent = '项目空间'
+    spaceLabel.textContent = '文件空间'
 
     const visibleCount = countVisibleProjectFiles(files)
     const countBadge = document.createElement('span')
@@ -2163,6 +2297,7 @@ export function createWorkspaceCanvasController({
 
       activeViewerHandle = mountResult && typeof mountResult === 'object' ? mountResult : null
       activeCtx = ctx
+      collapseDownloadChromeToOverflowMenu(shell.actionsSlot, target, ctx)
       if (mountResult && typeof mountResult.destroy === 'function') {
         activeMountCleanup = mountResult.destroy
       } else if (typeof mountResult === 'function') {
@@ -2491,8 +2626,71 @@ export function createWorkspaceCanvasController({
     // Upload status lives cleanly in the Slide-Over Space Drawer and transient notice pill.
   }
 
-  function openSpaceExplorer() {
+  function openSpaceExplorer(options = {}) {
+    if (options && options.inline === true) {
+      return openFileSpaceView(options)
+    }
     onOpenSpaceDrawer?.('project')
+    return Promise.resolve(true)
+  }
+
+  function openFileSpaceView({
+    workspaceTree = null,
+    projects = [],
+    uploadingFiles = [],
+    onSelectFile = null,
+    onAskAgentForDownload = null,
+  } = {}) {
+    openToken += 1
+    unmountActiveViewer()
+    clearUpdateBanner()
+    isDiffModeActive = false
+    activeFile = null
+    isOpen = true
+    syncOpenClasses()
+
+    const shell = renderPaneShell(null)
+    if (!shell) return Promise.resolve(false)
+
+    const host = document.createElement('div')
+    host.className = 'canvas-inline-space-host'
+    const treeHandle = createFileSpaceTree({
+      title: '文件空间',
+      workspaceTree,
+      projects,
+      activeProject: project,
+      files,
+      sharedSpaces,
+      uploadingFiles,
+      activeFileId: null,
+      isPreviewable: isFilePreviewableForController,
+      getDownloadUrl: (file, root) => {
+        const scope = resolveFileSpaceScope(file)
+        if (isSharedSpaceScope(scope)) return sharedFileContentUrl(file.id, false)
+        const pid = file.projectId || root?.projectId || project?.id
+        return pid ? buildFileDownloadUrl(pid, file.id) : '#'
+      },
+      onSelectFile: (file, root) => {
+        if (typeof onSelectFile === 'function') {
+          onSelectFile(file, root)
+        } else {
+          void openFile(file)
+        }
+      },
+      onAskAgentForDownload: (file, root) => {
+        if (typeof onAskAgentForDownload === 'function') {
+          onAskAgentForDownload(file, root)
+        } else {
+          dispatchQuickPromptToChat(`请给我「${file.filename}」的直接下载链接`)
+        }
+      },
+    })
+    if (treeHandle?.el) {
+      host.appendChild(treeHandle.el)
+      activeMountCleanup = () => treeHandle.destroy()
+      activeViewerHandle = treeHandle
+    }
+    shell.bodyHost.replaceChildren(host)
     return Promise.resolve(true)
   }
 
@@ -2696,6 +2894,7 @@ export function createWorkspaceCanvasController({
     getCanvasRegistry: () => activeCanvasRegistry,
     openFile,
     openSpaceExplorer,
+    openFileSpaceView,
     openAndFocus,
     close,
     flushUnsavedDraft,

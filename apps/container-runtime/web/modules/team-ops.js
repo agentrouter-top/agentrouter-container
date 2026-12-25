@@ -163,6 +163,18 @@ export function sanitizeCustomerText(raw, options = {}) {
   const stripMdExt = options.stripMdExt !== false
   const roleMap = buildRoleLabelMap(options)
 
+  // Preserve safe Markdown link href targets (`/api/container/v1/...` and `https?://...`)
+  // so internal IDs inside clickable Agent download URLs (`fil_...`, `prj_...`) stay intact
+  // while visible link labels and prose are still strictly sanitized.
+  const preservedLinkUrls = []
+  text = text.replace(
+    /\]\(((?:\/api\/container\/v1\/|https?:\/\/)[^\s)]+)\)/g,
+    (_m, url) => {
+      const idx = preservedLinkUrls.push(url) - 1
+      return `](@@ARLINK${idx}@@)`
+    },
+  )
+
   // Strip internal Safety-net prompt leaks
   text = text.replace(
     /Safety-net[^:\n：]*[:：]?\s*(?:customer requested revisions\/analysis on existing project artifacts\s*[—–-]\s*)?/gi,
@@ -251,6 +263,10 @@ export function sanitizeCustomerText(raw, options = {}) {
     })
     .join('\n')
   text = text.replace(/\n{3,}/g, '\n\n').trim()
+
+  if (preservedLinkUrls.length > 0) {
+    text = text.replace(/@@ARLINK(\d+)@@/g, (_m, idxStr) => preservedLinkUrls[Number(idxStr)] ?? '')
+  }
 
   return text
 }

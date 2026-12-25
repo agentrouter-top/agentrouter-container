@@ -602,6 +602,9 @@ export function mapSandboxFile(row: Record<string, unknown>): SandboxFile {
     subject: String(row.subject),
     area: row.area as SandboxArea,
     path: String(row.path),
+    ...(row.original_relative_path
+      ? { originalRelativePath: String(row.original_relative_path) }
+      : {}),
     filename: String(row.filename),
     mimeType: String(row.mime_type),
     bytes: Number(row.bytes),

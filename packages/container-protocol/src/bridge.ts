@@ -645,6 +645,91 @@ export const BridgeSpacePatchTextResponseSchema = z.object({
 })
 export type BridgeSpacePatchTextResponse = z.infer<typeof BridgeSpacePatchTextResponseSchema>
 
+// ---- 9b. Non-Destructive Space Organize & Unified Workspace Tree -----------------------------------------
+
+export const BridgeSpaceOrganizeOperationSchema = z.object({
+  fileId: z.string().trim().min(1).max(128),
+  targetFolder: z.string().trim().max(220).default(''),
+  targetFilename: z.string().trim().min(1).max(200).optional(),
+})
+export type BridgeSpaceOrganizeOperation = z.input<typeof BridgeSpaceOrganizeOperationSchema>
+
+export const BridgeSpaceOrganizeRequestSchema = z.object({
+  operations: z.array(BridgeSpaceOrganizeOperationSchema).min(1).max(200),
+  summary: z.string().trim().max(1000).optional(),
+  agentRole: z.string().trim().min(1).max(64).optional(),
+  agentLabel: z.string().trim().min(1).max(120).optional(),
+  waveId: z.string().trim().min(1).max(128).optional(),
+  emitEvent: z.boolean().default(true),
+})
+export type BridgeSpaceOrganizeRequest = z.input<typeof BridgeSpaceOrganizeRequestSchema>
+
+export const BridgeSpaceOrganizeResultItemSchema = z.object({
+  fileId: z.string().min(1),
+  area: SandboxAreaSchema,
+  previousPath: z.string().min(1),
+  newPath: z.string().min(1),
+  originalRelativePath: z.string().min(1).nullable(),
+  previousFilename: z.string().min(1),
+  newFilename: z.string().min(1),
+  changed: z.boolean(),
+  file: SandboxFileSchema,
+})
+export type BridgeSpaceOrganizeResultItem = z.infer<typeof BridgeSpaceOrganizeResultItemSchema>
+
+export const BridgeSpaceOrganizeResponseSchema = z.object({
+  projectId: z.string().min(1),
+  movedCount: z.number().int().nonnegative(),
+  unchangedCount: z.number().int().nonnegative(),
+  results: z.array(BridgeSpaceOrganizeResultItemSchema),
+  summary: z.string().nullable().default(null),
+  event: ProjectEventSchema.nullable().default(null),
+})
+export type BridgeSpaceOrganizeResponse = z.infer<typeof BridgeSpaceOrganizeResponseSchema>
+
+export const WorkspaceTreeFileItemSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1).nullable(),
+  spaceScope: z.enum(['project', 'shared_customer', 'shared_studio']),
+  area: z.enum(['inputs', 'working', 'deliverables', 'shared_customer', 'shared_studio']),
+  path: z.string().min(1),
+  originalRelativePath: z.string().min(1).nullable().optional(),
+  filename: z.string().min(1),
+  mimeType: z.string().min(1),
+  bytes: z.number().int().nonnegative(),
+  sha256: z.string().min(1),
+  version: z.string().nullable().optional(),
+  uploadedBy: z.string().min(1),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime().optional(),
+  downloadUrl: z.string().min(1),
+})
+export type WorkspaceTreeFileItem = z.infer<typeof WorkspaceTreeFileItemSchema>
+
+export const WorkspaceTreeRootNodeSchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(['project', 'shared']),
+  name: z.string().min(1),
+  slug: z.string().min(1).optional(),
+  projectId: z.string().min(1).nullable(),
+  status: ProjectStatusSchema.optional(),
+  archivedAt: z.string().datetime().nullable().optional(),
+  fileCount: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative(),
+  updatedAt: z.string().datetime(),
+  files: z.array(WorkspaceTreeFileItemSchema),
+})
+export type WorkspaceTreeRootNode = z.infer<typeof WorkspaceTreeRootNodeSchema>
+
+export const WorkspaceTreeResponseSchema = z.object({
+  rootName: z.string().min(1),
+  totalProjects: z.number().int().nonnegative(),
+  totalFiles: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative(),
+  roots: z.array(WorkspaceTreeRootNodeSchema),
+})
+export type WorkspaceTreeResponse = z.infer<typeof WorkspaceTreeResponseSchema>
+
 // ---- 10. Two-Layer Conversation Memory (Soft Executor Affinity + Cloud Rolling Handoff Memory) -----------
 
 export const BridgeExecutorStatusSchema = z.enum(['online', 'draining', 'offline'])

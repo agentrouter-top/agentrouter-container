@@ -725,6 +725,25 @@ export class ContainerStore {
     this.sandboxFilesDomain.deleteProjectFile(...args)
   saveWorkingDraftFile: SandboxFilesDomain['saveWorkingDraftFile'] = (...args) =>
     this.sandboxFilesDomain.saveWorkingDraftFile(...args)
+  organizeProjectFiles: SandboxFilesDomain['organizeProjectFiles'] = (...args) =>
+    this.sandboxFilesDomain.organizeProjectFiles(...args)
+  getUnifiedWorkspaceTree = async (
+    expectedAccess: string | ProjectAccessContext,
+    options: { includeArchived?: boolean } = {},
+  ) => {
+    const subject = typeof expectedAccess === 'string' ? expectedAccess : expectedAccess.subject
+    const projects =
+      typeof expectedAccess === 'string'
+        ? await this.projectsDomain.listProjectsBySubject(expectedAccess)
+        : await this.projectsDomain.listProjectsForAccess(expectedAccess)
+    const sharedSpaces = await this.sharedSpacesDomain.listSharedSpaces(subject)
+    return this.sandboxFilesDomain.buildUnifiedWorkspaceTree({
+      projects,
+      sharedSpaces,
+      expectedAccess,
+      includeArchived: options.includeArchived,
+    })
+  }
   getSandboxManifest: SandboxFilesDomain['getSandboxManifest'] = (...args) =>
     this.sandboxFilesDomain.getSandboxManifest(...args)
 

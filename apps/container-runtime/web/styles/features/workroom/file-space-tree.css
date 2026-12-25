@@ -1,0 +1,688 @@
+/* ==========================================================================
+   Unified Modular File Space Tree (`web/kit/elements/file-space-tree.js`)
+   & Quiet Canvas Header Overflow Menu (Zero Always-On Download Chrome)
+   ========================================================================== */
+
+.fst-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  color: var(--color-ink);
+}
+
+/* ---- Compact Header ---- */
+.fst-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fst-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.fst-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--color-ink);
+  letter-spacing: 0.01em;
+}
+
+.fst-summary-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--color-ink-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.fst-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.fst-icon-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink-muted);
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.fst-icon-btn:hover {
+  background: rgba(91, 77, 150, 0.08);
+  border-color: rgba(91, 77, 150, 0.18);
+  color: var(--color-indigo);
+}
+
+.fst-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+/* ---- Minimal Search Input ---- */
+.fst-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.fst-search-icon {
+  position: absolute;
+  left: 10px;
+  width: 14px;
+  height: 14px;
+  color: var(--color-ink-faint);
+  pointer-events: none;
+}
+
+.fst-search-input {
+  width: 100%;
+  height: 33px;
+  padding: 0 30px 0 31px;
+  border: 1px solid rgba(43, 37, 66, 0.1);
+  border-radius: 9px;
+  background: var(--color-surface-porcelain);
+  color: var(--color-ink);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+.fst-search-input::placeholder {
+  color: var(--color-ink-faint);
+}
+
+.fst-search-input:focus {
+  border-color: rgba(91, 77, 150, 0.42);
+  background: #FFFFFF;
+  box-shadow: 0 0 0 3px rgba(91, 77, 150, 0.08);
+}
+
+.fst-search-clear {
+  position: absolute;
+  right: 6px;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-ink-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.fst-search-clear:hover {
+  background: rgba(43, 37, 66, 0.07);
+  color: var(--color-ink);
+}
+
+.fst-hint-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--color-ink-faint);
+}
+
+.fst-hint-text {
+  min-width: 0;
+}
+
+.fst-storage-pill {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--color-ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.fst-search-status {
+  padding: 2px 4px 4px;
+  font-size: 11px;
+  color: var(--color-indigo);
+  font-weight: 550;
+}
+
+/* ---- Unified AgentTeam-Style Tree ---- */
+.fst-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fst-root-node {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid rgba(43, 37, 66, 0.075);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.86);
+  overflow: visible;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.fst-root-node.is-active-project {
+  border-color: rgba(91, 77, 150, 0.22);
+  background: #FFFFFF;
+  box-shadow: 0 1px 2px rgba(21, 19, 32, 0.03), 0 8px 20px -18px rgba(91, 77, 150, 0.35);
+}
+
+.fst-root-node.kind-shared {
+  background: rgba(248, 250, 252, 0.88);
+  border-color: rgba(58, 111, 146, 0.14);
+}
+
+.fst-root-row {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.fst-root-row:hover {
+  background: rgba(91, 77, 150, 0.045);
+}
+
+.fst-chevron {
+  width: 13px;
+  height: 13px;
+  color: var(--color-ink-faint);
+  transition: transform 0.16s ease, color 0.16s ease;
+}
+
+.fst-root-row.is-expanded .fst-chevron,
+.fst-folder-row.is-expanded .fst-chevron {
+  transform: rotate(90deg);
+  color: var(--color-indigo);
+}
+
+.fst-root-glyph {
+  width: 16px;
+  height: 16px;
+  color: var(--color-indigo);
+}
+
+.fst-root-node.kind-shared .fst-root-glyph {
+  color: var(--color-glacier);
+}
+
+.fst-root-label-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fst-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-indigo);
+  flex-shrink: 0;
+}
+
+.fst-root-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 680;
+  color: var(--color-ink);
+}
+
+.fst-root-children {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 6px 8px;
+  border-top: 1px solid rgba(43, 37, 66, 0.055);
+}
+
+/* ---- Nested Collapsible Folders ---- */
+.fst-branch {
+  display: flex;
+  flex-direction: column;
+}
+
+.fst-folder-row {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5.5px 8px;
+  padding-left: calc(6px + var(--fst-depth, 1) * 14px);
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink-plum);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.fst-folder-row:hover {
+  background: rgba(91, 77, 150, 0.055);
+  color: var(--color-ink);
+}
+
+.fst-folder-glyph {
+  width: 14px;
+  height: 14px;
+  color: rgba(91, 77, 150, 0.8);
+}
+
+.fst-folder-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.fst-folder-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+/* Subtle proportional volume visual cue */
+.fst-proportion-track {
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(43, 37, 66, 0.075);
+  overflow: hidden;
+}
+
+.fst-proportion-track.is-root-track {
+  width: 38px;
+}
+
+.fst-proportion-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(91, 77, 150, 0.65) 0%, rgba(61, 122, 138, 0.72) 100%);
+}
+
+.fst-stat-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--color-ink-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.fst-stat-pill.is-root-pill {
+  padding: 1.5px 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(43, 37, 66, 0.05);
+  color: var(--color-ink-muted);
+}
+
+.fst-children {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* ---- File Rows (Zero Always-On Download Buttons!) ---- */
+.fst-file-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: calc(10px + var(--fst-depth, 1) * 14px);
+  padding-right: 4px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.fst-file-row::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--fst-depth, 1) * 14px + 1px);
+  top: 3px;
+  bottom: 3px;
+  width: 1px;
+  background: rgba(43, 37, 66, 0.07);
+  pointer-events: none;
+}
+
+.fst-file-row:hover {
+  background: rgba(91, 77, 150, 0.048);
+}
+
+.fst-file-row.is-active {
+  background: var(--color-indigo-tint);
+  border-color: rgba(91, 77, 150, 0.22);
+}
+
+.fst-file-main {
+  appearance: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5.5px 2px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fst-type-tag {
+  min-width: 28px;
+  height: 18px;
+  font-size: 9px;
+}
+
+.fst-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 530;
+  color: var(--color-ink);
+}
+
+.fst-file-row.is-active .fst-file-name {
+  font-weight: 650;
+  color: var(--color-indigo);
+}
+
+.fst-file-ver {
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  background: rgba(91, 77, 150, 0.09);
+  color: var(--color-indigo);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.fst-file-size {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--color-ink-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.fst-upload-status {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--color-indigo);
+  padding-right: 6px;
+}
+
+/* ---- Whisper-Quiet Hover-Only `⋯` Overflow Menu ---- */
+.fst-overflow-wrap {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.fst-overflow-trigger {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-ink-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.fst-file-row:hover .fst-overflow-trigger,
+.fst-file-row:focus-within .fst-overflow-trigger,
+.fst-file-row.is-menu-open .fst-overflow-trigger {
+  opacity: 1;
+}
+
+.fst-overflow-trigger:hover,
+.fst-file-row.is-menu-open .fst-overflow-trigger {
+  background: rgba(91, 77, 150, 0.1);
+  color: var(--color-indigo);
+}
+
+.fst-overflow-menu,
+.canvas-overflow-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 40;
+  min-width: 154px;
+  padding: 5px;
+  border: 1px solid rgba(43, 37, 66, 0.12);
+  border-radius: 10px;
+  background: #FFFFFF;
+  box-shadow: 0 12px 28px -12px rgba(21, 19, 32, 0.28), 0 2px 6px rgba(21, 19, 32, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fst-overflow-menu.hidden,
+.canvas-overflow-menu.hidden {
+  display: none;
+}
+
+.fst-overflow-item,
+.canvas-overflow-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6.5px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: 12px;
+  font-weight: 530;
+  text-decoration: none;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.fst-overflow-item:hover,
+.canvas-overflow-item:hover {
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+}
+
+.fst-overflow-item .ui-icon,
+.canvas-overflow-item .ui-icon {
+  width: 14px;
+  height: 14px;
+  opacity: 0.82;
+}
+
+/* ---- Canvas Header Quiet `⋯` Overflow Trigger (Replaces Always-On Download Bar) ---- */
+.canvas-overflow-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.canvas-overflow-trigger {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-ink-muted);
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.canvas-overflow-trigger:hover,
+.canvas-overflow-wrap.is-open .canvas-overflow-trigger {
+  background: var(--color-indigo-tint);
+  border-color: rgba(91, 77, 150, 0.22);
+  color: var(--color-indigo);
+}
+
+.canvas-overflow-trigger .ui-icon {
+  width: 15px;
+  height: 15px;
+}
+
+/* ---- Canvas Inline Space View Host ---- */
+.canvas-inline-space-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px 24px;
+  background: linear-gradient(180deg, rgba(248, 247, 252, 0.92) 0%, rgba(245, 244, 249, 0.72) 100%);
+}
+
+/* ---- Pagination & Empty States ---- */
+.fst-load-more {
+  appearance: none;
+  align-self: flex-start;
+  margin: 4px 0 2px calc(10px + var(--fst-depth, 1) * 14px);
+  padding: 4px 10px;
+  border: 1px dashed rgba(91, 77, 150, 0.28);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--color-indigo);
+  font-size: 11.5px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.fst-load-more:hover {
+  background: var(--color-indigo-tint);
+  border-color: var(--color-indigo);
+}
+
+.fst-empty-inline {
+  padding: 8px 12px 6px 26px;
+  font-size: 11.5px;
+  color: var(--color-ink-faint);
+}
+
+.fst-empty-card {
+  padding: 18px 16px;
+  border: 1px dashed rgba(43, 37, 66, 0.14);
+  border-radius: 12px;
+  background: rgba(250, 249, 252, 0.85);
+  text-align: center;
+}
+
+.fst-empty-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--color-ink);
+  margin-bottom: 4px;
+}
+
+.fst-empty-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-ink-muted);
+}
+
+.fst-title.hidden {
+  display: none;
+}
+
+.fst-header.is-compact-header {
+  padding-top: 0;
+}
+
+/* ---- Direct Agent Download Links in Chat Stream ---- */
+.msg-inline-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--color-indigo);
+  font-weight: 560;
+  text-decoration: underline;
+  text-decoration-color: rgba(91, 77, 150, 0.34);
+  text-underline-offset: 3px;
+  transition: color 0.15s ease, text-decoration-color 0.15s ease;
+}
+
+.msg-inline-link:hover {
+  color: var(--color-indigo-strong, #43367a);
+  text-decoration-color: currentColor;
+}
+
+@media (hover: none) {
+  .fst-overflow-trigger {
+    opacity: 0.72;
+  }
+}

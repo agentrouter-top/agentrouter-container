@@ -257,7 +257,9 @@ describe('Wave P4 — Reusable Borderless CLI Waterfall Stream Element', () => {
     }
 
     // CSS manifest & hygiene checks
-    expect(manifestCss.trimEnd().endsWith("@import './styles/features/workroom/waterfall-feed.css';")).toBe(true)
+    const wfImportIdx = manifestCss.indexOf("@import './styles/features/workroom/waterfall-feed.css';")
+    const tbImportIdx = manifestCss.indexOf("@import './styles/features/workroom/team-board.css';")
+    expect(wfImportIdx).toBeGreaterThan(tbImportIdx)
     expect(wfCss.split('\n').length).toBeLessThanOrEqual(801)
     expect(wfCss.endsWith('\n')).toBe(true)
     const bare = wfCss.replace(/\/\*[\s\S]*?\*\//g, '')
