@@ -110,5 +110,109 @@
   --icon-doc: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.4' stroke-linejoin='round'%3E%3Cpath d='M5 2.75h6.5L15 6.25v11H5z'/%3E%3Cpath d='M11.5 2.75v3.5H15M7.5 10.5h5M7.5 13.25h3.5' stroke-linecap='round'/%3E%3C/svg%3E");
   --icon-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5l3 3 6-7'/%3E%3C/svg%3E");
   --icon-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 8h9.5M8.5 4l4 4-4 4'/%3E%3C/svg%3E");
+
+  /* ========================================================================
+     XuZhang (序章) V5 Locked Design Tokens — Misty Alabaster × Twilight Indigo
+     Light porcelain only; ZERO blur / translucent glass surfaces.
+     ======================================================================== */
+
+  /* V5 Surface & Background Palette */
+  --v5-desk: #F6F5F9;
+  --v5-rail: #FAF9FC;
+  --v5-surface: #FAF9FC;
+  --v5-paper: #FFFFFF;
+  --v5-bg-seg: #EFEBF6;
+  --v5-bg-c3-pill: #F5F4F9;
+  --v5-bg-c3-border: #E7E4F1;
+  --v5-bg-a3-tok: #F4F2FA;
+  --v5-bg-hover-row: #F7F5FC;
+  --v5-bg-active-row: #F3F0FA;
+  --v5-bg-drop-band: #FAF9FD;
+  --v5-bg-drop-veil: #F5F3FA;
+  --v5-bg-callout-amber: #FDF9F1;
+  --v5-bg-callout-amber-focus: #FBF0D9;
+  --v5-bg-margin-amber: #FFFDF8;
+  --v5-bg-ar-reason: #F6F4FB;
+  --v5-bg-monogram: #EFEBF7;
+  --v5-scrim-modal: rgba(21, 19, 32, 0.22);
+
+  /* V5 Ink & Typography Hierarchy */
+  --v5-ink: #151320;
+  --v5-ink-body: #2A253D;
+  --v5-ink-sec: #56506E;
+  --v5-ink-muted: #76718B;
+  --v5-ink-faint: #9893AA;
+  --v5-ink-time: #ADA8BC;
+  --v5-user-prompt-ink: #2D235C;
+
+  /* V5 Brand & Semantic Accents */
+  --v5-indigo: #5B4D96;
+  --v5-indigo-hover: #4C3F84;
+  --v5-indigo-deep: #3D3073;
+  --v5-indigo-soft: #F5F3FA;
+  --v5-indigo-line: rgba(91, 77, 150, 0.28);
+  --v5-emerald: #15803D;
+  --v5-emerald-deep: #16805C;
+  --v5-emerald-bright: #16A34A;
+  --v5-emerald-soft: #F2FAF6;
+  --v5-pine: #247A5E;
+  --v5-glacier: #2E788A;
+  --v5-amber: #B47120;
+  --v5-amber-deep: #8A500E;
+  --v5-amber-whisper: #FCF9F2;
+  --v5-amber-line: rgba(180, 113, 32, 0.20);
+  --v5-fault: #B84A58;
+  --v5-fault-ink: #8D323E;
+  --v5-fault-ctx: #8E7579;
+  --v5-fault-whisper: #FDF8F9;
+  --v5-fault-line: rgba(184, 74, 88, 0.20);
+  --v5-link-blue: #2563A8;
+  --v5-mention-violet: #6741B8;
+  --v5-q3-dash: #ACA2D6;
+  --v5-q3-mark: #A59BCE;
+  --v5-q3-text: #3D3854;
+  --v5-diff-del-bg: #FDF1F3;
+  --v5-diff-del-ink: #9F2D42;
+  --v5-diff-del-bar: #C6556A;
+  --v5-diff-add-bg: #ECF9F1;
+  --v5-diff-add-ink: #12613A;
+  --v5-diff-add-bar: #2A9261;
+
+  /* V5 Hairlines, Dividers & Elevation */
+  --v5-hairline: #ECEAF4;
+  --v5-divider: #F1EFF7;
+  --v5-line-hair: rgba(43, 37, 66, 0.068);
+  --v5-line-soft: rgba(43, 37, 66, 0.105);
+  --v5-line-mid: rgba(43, 37, 66, 0.155);
+  --v5-line-cli: #EAE7F3;
+  --v5-line-whisper: #EFEDF6;
+  --v5-line-subbar-right: #EFEBF5;
+  --v5-shadow-sheet: 0 14px 36px -28px rgba(21, 19, 32, 0.22);
+  --v5-shadow-a4: 0 1px 3px rgba(21, 19, 32, 0.08), 0 14px 32px -22px rgba(21, 19, 32, 0.28);
+  --v5-shadow-swarm: 0 3px 14px rgba(21, 19, 32, 0.038);
+  --v5-shadow-dialog: 0 24px 56px -24px rgba(21, 19, 32, 0.34);
+  --v5-shadow-popover: 0 14px 34px -14px rgba(21, 19, 32, 0.24);
+  --v5-shadow-toast: 0 12px 32px -14px rgba(21, 19, 32, 0.22);
+
+  /* V5 Locked Spatial Dimensions & Typography */
+  --v5-a4-w: 794px;
+  --v5-a4-h: 1123px;
+  --v5-a4-margin-w: 146px;
+  --v5-a4-margin-w-compact: 140px;
+  --v5-rail-w: 212px;
+  --v5-rail-w-compact: 196px;
+  --v5-topbar-h: 50px;
+  --v5-topbar-h-compact: 48px;
+  --v5-subbar-h: 38px;
+  --v5-subbar-h-compact: 36px;
+  --v5-zoombar-h: 36px;
+  --v5-zoombar-h-compact: 34px;
+  --v5-stream-px: 24px;
+  --v5-stream-px-compact: 18px;
+  --v5-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --v5-font-sans: "MiSans", "Inter", "SF Pro Display", "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --v5-font-serif: "Palatino Linotype", "Palatino", Georgia, "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif;
+  --v5-font-mono: "Cascadia Mono", "IBM Plex Mono", "SFMono-Regular", "Consolas", "MiSans", "Microsoft YaHei UI", monospace;
 }
+
 

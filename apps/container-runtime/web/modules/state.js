@@ -65,6 +65,42 @@ export const state = {
   layer: 'storefront', // 'storefront' | 'workroom'
   viewMode: 'welcome', // 'welcome' | 'workroom' | 'quick-upload' | 'oidc-gate'
   toastTimer: null,
+
+  // ---- XuZhang V5 Shared Foundation State (additive, zero breakage to existing keys) ----
+  // Dual-space navigation state
+  activeSpace: 'repo', // 'repo' | 'personal'
+  personalSpaceFiles: [],
+  personalSpaceGroups: [],
+  personalSpaceLooseFiles: [],
+  personalSpaceTotalBytes: 0,
+  personalSpaceUploadErrors: [],
+  railCollapsed: false,
+  railSearchQuery: '',
+
+  // Left 60% canvas & preview state
+  activeLeftTab: 'brief', // 'brief' | 'doc' | 'swarm' | 'file' | 'versions' | 'delivery'
+  activeReadme: null,
+  a4ZoomMode: 'fit', // 'fit' | 'manual' | '100'
+  a4ZoomScale: 1.0,
+  marginNotesVisible: true,
+  activePreviewFile: null,
+  activeVersionDiff: null,
+  lastCanvasFocus: null,
+
+  // Right 40% persistent single-conversation stream & dock state
+  s2dProcessRowsById: {},
+  s2dProcessRowOrder: [],
+  queuedMessages: [],
+  inlineRatingState: 'hidden', // 'hidden' | 'ask' | 'followup' | 'thanks'
+  inlineRatingScore: null, // 1 | 2 | 3 | 4 | 5 | null
+  inlineRatingTrigger: null, // 'milestone_idle' | 'delivery_closeout' | 'manual' | null
+  sseConnectionState: 'connected', // 'connected' | 'reconnecting' | 'offline'
+  sseReconnectAttempt: 0,
+  sseReconnectNextRetryAt: null,
+  sseRecoveredAt: null,
+  backgroundTasks: [], // Array<{ taskId, primitive: 'swarm'|'teamwork'|'agent'|'cron', name, model, actionVerb, state, startedAt, updatedAt, clickable, swarm? }>
+  swarmBoardState: null,
+  crossProjectNotifications: [],
 }
 
 export function formatYuan(credits, creditsPerYuan = 100) {
@@ -459,6 +495,11 @@ export const NON_CHAT_EVENT_KINDS = new Set([
   'tool_activity',
   'cli_thought',
   'cli_action',
+  'process_event',
+  'canvas_focus',
+  'background_tasks',
+  'swarm_board_snapshot',
+  'swarm_board_post',
   'agent_handoff',
   'agent_challenge',
   'canvas_activity',
@@ -650,3 +691,821 @@ export function computeNextRevisionInfo(
 
   return { remainingFree, nextFeeCredits, creditsPerYuan: cpy, flatRevisionFeeWaived: false }
 }
+
+// ============================================================================
+// XuZhang V5 Shared State Helpers, localStorage Queue Persistence & Hydration
+// ============================================================================
+
+export const V5_QUEUED_MESSAGES_STORAGE_KEY = 'xuzhang_v5_queued_messages_v1'
+export const V5_VALID_SPACES = new Set(['repo', 'personal'])
+export const V5_VALID_LEFT_TABS = new Set(['brief', 'doc', 'swarm', 'file', 'versions', 'delivery'])
+export const V5_VALID_RATING_STATES = new Set(['hidden', 'ask', 'followup', 'thanks'])
+export const V5_VALID_SSE_STATES = new Set(['connected', 'reconnecting', 'offline'])
+export const V5_VALID_PRIMITIVES = new Set(['swarm', 'teamwork', 'agent', 'cron'])
+export const V5_VALID_PROCESS_KINDS = new Set([
+  'thought',
+  'read',
+  'spawn',
+  'message_subagent',
+  'wait_subagent',
+  'canvas_focus',
+  'feedback',
+  'cron',
+])
+export const V5_VALID_PROCESS_STATUSES = new Set(['running', 'done', 'waiting', 'failed'])
+
+export const A4_WIDTH_PX = 794
+export const A4_HEIGHT_PX = 1123
+export const A4_MIN_SCALE = 0.45
+export const A4_MAX_SCALE = 1.25
+export const A4_ZOOM_STEP = 0.1
+export const A4_MARGIN_COL_WIDTH = 146
+export const A4_ROW_GAP = 14
+export const A4_DESK_PAD_X = 28
+
+export function computeA4FitScale(viewportWidthPx, hasMarginNotes = true) {
+  const vw = Math.max(0, Number(viewportWidthPx) || 0)
+  const reserved = hasMarginNotes
+    ? A4_MARGIN_COL_WIDTH + A4_ROW_GAP + A4_DESK_PAD_X
+    : A4_DESK_PAD_X
+  const availForPaper = Math.max(360, vw - reserved)
+  const raw = Math.floor((availForPaper / A4_WIDTH_PX) * 100) / 100
+  return Math.min(1.0, Math.max(A4_MIN_SCALE, raw))
+}
+
+function resolveBrowserStorage(storageOverride) {
+  if (storageOverride !== undefined) return storageOverride
+  try {
+    return typeof globalThis !== 'undefined' && globalThis.localStorage
+      ? globalThis.localStorage
+      : null
+  } catch {
+    return null
+  }
+}
+
+function sanitizeQueuedMessageEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const body = String(raw.body ?? '').trim()
+  if (!body) return null
+  const id =
+    String(raw.id || '').trim() ||
+    `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  const projectId = raw.projectId ? String(raw.projectId).trim() : null
+  const createdAt =
+    typeof raw.createdAt === 'string' && raw.createdAt
+      ? raw.createdAt
+      : new Date().toISOString()
+  const attachments = Array.isArray(raw.attachments)
+    ? raw.attachments
+        .filter((a) => a && typeof a === 'object')
+        .map((a) => ({
+          ...(a.id ? { id: String(a.id) } : {}),
+          ...(a.filename ? { filename: String(a.filename) } : {}),
+          ...(a.bytes !== undefined ? { bytes: Math.max(0, Number(a.bytes) || 0) } : {}),
+        }))
+    : []
+  const quote =
+    raw.quote && typeof raw.quote === 'object'
+      ? {
+          ...(raw.quote.fileId ? { fileId: String(raw.quote.fileId) } : {}),
+          ...(raw.quote.filename ? { filename: String(raw.quote.filename) } : {}),
+          ...(raw.quote.sectionTitle ? { sectionTitle: String(raw.quote.sectionTitle) } : {}),
+          ...(raw.quote.selectedText ? { selectedText: String(raw.quote.selectedText) } : {}),
+          ...(raw.quote.spaceScope ? { spaceScope: String(raw.quote.spaceScope) } : {}),
+        }
+      : null
+  return {
+    id,
+    projectId,
+    body,
+    attachments,
+    quote,
+    createdAt,
+  }
+}
+
+export function loadQueuedMessages(projectId = null, storageOverride = undefined) {
+  const storage = resolveBrowserStorage(storageOverride)
+  if (!storage || typeof storage.getItem !== 'function') return []
+  try {
+    const raw = storage.getItem(V5_QUEUED_MESSAGES_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const items = parsed.map(sanitizeQueuedMessageEntry).filter(Boolean).slice(0, 50)
+    if (projectId) {
+      return items.filter((item) => !item.projectId || item.projectId === projectId)
+    }
+    return items
+  } catch {
+    return []
+  }
+}
+
+export function persistQueuedMessages(messages = state.queuedMessages, storageOverride = undefined) {
+  const storage = resolveBrowserStorage(storageOverride)
+  const clean = (Array.isArray(messages) ? messages : [])
+    .map(sanitizeQueuedMessageEntry)
+    .filter(Boolean)
+    .slice(0, 50)
+  if (!storage || typeof storage.setItem !== 'function') return clean
+  try {
+    if (clean.length === 0 && typeof storage.removeItem === 'function') {
+      storage.removeItem(V5_QUEUED_MESSAGES_STORAGE_KEY)
+    } else {
+      storage.setItem(V5_QUEUED_MESSAGES_STORAGE_KEY, JSON.stringify(clean))
+    }
+  } catch {
+    // Ignore private-mode / quota errors gracefully
+  }
+  return clean
+}
+
+export function hydrateQueuedMessages(storageOverride = undefined, s = state) {
+  const loaded = loadQueuedMessages(null, storageOverride)
+  s.queuedMessages = loaded
+  return loaded
+}
+
+export function getQueuedMessagesForProject(
+  projectId = getChatProjectId(state),
+  list = state.queuedMessages,
+) {
+  const items = Array.isArray(list) ? list : []
+  if (!projectId) return items
+  return items.filter((item) => !item?.projectId || item.projectId === projectId)
+}
+
+export function enqueueQueuedMessage(entry, storageOverride = undefined, s = state) {
+  const normalized = sanitizeQueuedMessageEntry({
+    projectId: getChatProjectId(s),
+    ...entry,
+  })
+  if (!normalized) return null
+  const current = Array.isArray(s.queuedMessages) ? s.queuedMessages : []
+  const next = [...current.filter((item) => item.id !== normalized.id), normalized].slice(-50)
+  s.queuedMessages = persistQueuedMessages(next, storageOverride)
+  return normalized
+}
+
+export function updateQueuedMessage(id, patch = {}, storageOverride = undefined, s = state) {
+  if (!id || !Array.isArray(s.queuedMessages)) return null
+  let updated = null
+  const next = []
+  for (const item of s.queuedMessages) {
+    if (item && item.id === id) {
+      const candidate = sanitizeQueuedMessageEntry({ ...item, ...patch, id: item.id })
+      if (candidate) {
+        updated = candidate
+        next.push(candidate)
+      }
+    } else if (item) {
+      next.push(item)
+    }
+  }
+  s.queuedMessages = persistQueuedMessages(next, storageOverride)
+  return updated
+}
+
+export function removeQueuedMessage(id, storageOverride = undefined, s = state) {
+  if (!id || !Array.isArray(s.queuedMessages)) return null
+  let removed = null
+  const next = []
+  for (const item of s.queuedMessages) {
+    if (item && item.id === id) {
+      removed = item
+    } else if (item) {
+      next.push(item)
+    }
+  }
+  s.queuedMessages = persistQueuedMessages(next, storageOverride)
+  return removed
+}
+
+export function clearQueuedMessages(projectId = null, storageOverride = undefined, s = state) {
+  const current = Array.isArray(s.queuedMessages) ? s.queuedMessages : []
+  const next = projectId
+    ? current.filter((item) => item && item.projectId && item.projectId !== projectId)
+    : []
+  s.queuedMessages = persistQueuedMessages(next, storageOverride)
+  return s.queuedMessages
+}
+
+export function setActiveSpace(space, s = state) {
+  if (!V5_VALID_SPACES.has(space)) return s.activeSpace
+  s.activeSpace = space
+  return s.activeSpace
+}
+
+export function setActiveLeftTab(tab, s = state) {
+  if (!V5_VALID_LEFT_TABS.has(tab)) return s.activeLeftTab
+  s.activeLeftTab = tab
+  return s.activeLeftTab
+}
+
+export function setInlineRatingState(nextState, { score, trigger } = {}, s = state) {
+  if (!V5_VALID_RATING_STATES.has(nextState)) return s.inlineRatingState
+  s.inlineRatingState = nextState
+  if (score !== undefined) {
+    const n = Number(score)
+    s.inlineRatingScore = Number.isInteger(n) && n >= 1 && n <= 5 ? n : null
+  } else if (nextState === 'hidden' || nextState === 'ask') {
+    s.inlineRatingScore = null
+  }
+  if (trigger !== undefined) {
+    s.inlineRatingTrigger = trigger || null
+  } else if (nextState === 'hidden') {
+    s.inlineRatingTrigger = null
+  }
+  return s.inlineRatingState
+}
+
+export function pushCrossProjectNotification(notif, s = state) {
+  if (!notif || typeof notif !== 'object' || !notif.projectId) return null
+  if (!Array.isArray(s.crossProjectNotifications)) {
+    s.crossProjectNotifications = []
+  }
+  const item = {
+    id:
+      String(notif.id || '').trim() ||
+      `cpn_${notif.projectId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    projectId: String(notif.projectId),
+    projectTitle: String(notif.projectTitle || '后台工程'),
+    summary: String(notif.summary || '后台任务已完成'),
+    targetView: notif.targetView ? String(notif.targetView) : 'brief',
+    targetFileId: notif.targetFileId ? String(notif.targetFileId) : null,
+    kind: notif.kind ? String(notif.kind) : 'completed',
+    createdAt:
+      typeof notif.createdAt === 'string' && notif.createdAt
+        ? notif.createdAt
+        : new Date().toISOString(),
+    read: Boolean(notif.read),
+  }
+  const filtered = s.crossProjectNotifications.filter((n) => n && n.id !== item.id)
+  s.crossProjectNotifications = [item, ...filtered].slice(0, 40)
+  return item
+}
+
+export function markCrossProjectNotificationRead(id, s = state) {
+  if (!id || !Array.isArray(s.crossProjectNotifications)) return
+  for (const item of s.crossProjectNotifications) {
+    if (item && item.id === id) item.read = true
+  }
+}
+
+export function markAllCrossProjectNotificationsRead(s = state) {
+  if (!Array.isArray(s.crossProjectNotifications)) return
+  for (const item of s.crossProjectNotifications) {
+    if (item) item.read = true
+  }
+}
+
+// ---- Normalized V5 Telemetry Hydration (`team_activity` & `StudioStatusSummary.specialists`) ----
+
+// Unicode-escaped internal jargon scrub so V5 normalized state never carries restricted customer terms.
+const V5_RESTRICTED_JARGON_RE =
+  /\u53ef\u9009\u6267\u884c\u6c99\u7bb1|\u6267\u884c\u6c99\u7bb1|\u6c99\u7bb1|\u672c\u5355\u6587\u4ef6|\u5e94\u7528\u9879\u76ee|\u4e2d\u63a7\u53f0|\u5e94\u7528\u5b58\u50a8\u8d44\u6e90/g
+
+function sanitizeV5InlineText(raw, maxLen = 220) {
+  if (raw === null || raw === undefined) return ''
+  let text = String(raw)
+  if (!text.trim()) return ''
+  text = text.replace(/<think\b[^>]*>[\s\S]*?(?:<\/think>|$)/gi, ' ')
+  text = text.replace(/<thought\b[^>]*>[\s\S]*?(?:<\/thought>|$)/gi, ' ')
+  text = text.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, '')
+  text = text.replace(/\b(?:ar_brg|art|nap|whsec|ghp|gho|github_pat)_[A-Za-z0-9._-]+\b/g, '')
+  text = text.replace(/\bsk-[A-Za-z0-9._-]{8,}\b/g, '')
+  text = text.replace(/file:\/\/\/[^\s)\]>，。；！？"']+/gi, '')
+  text = text.replace(/[A-Za-z]:[/\\][^\s)\]>，。；！？"']+/g, '')
+  text = text.replace(
+    /(?:^|(?<=[\s(（"'“《]))\/(?:Users|home|tmp|var|etc|opt|app|private|root)\/[^\s)\]>，。；！？"']+/gi,
+    '',
+  )
+  text = text.replace(/\bcontainer_[a-z_]+\b/gi, '')
+  text = text.replace(V5_RESTRICTED_JARGON_RE, '')
+  text = text.replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim()
+  if (maxLen > 0 && text.length > maxLen) {
+    text = `${text.slice(0, Math.max(4, maxLen - 1)).trimEnd()}…`
+  }
+  return text
+}
+
+function tryParseJsonObject(raw) {
+  if (raw && typeof raw === 'object') return raw
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+}
+
+function parseOptionalDurationMs(raw) {
+  if (raw === null || raw === undefined || raw === '') return null
+  const cleaned = typeof raw === 'string' ? raw.replace(/^ms:/i, '').trim() : raw
+  if (cleaned === '') return null
+  const n = Number(cleaned)
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null
+}
+
+function normalizeV5ProcessKind(rawKind, fallbackTaskType = '') {
+  const k = String(rawKind || '').trim().toLowerCase()
+  if (V5_VALID_PROCESS_KINDS.has(k)) return k
+  if (k === 'cli_thought') return 'thought'
+  if (k === 'search' || k === 'write' || k === 'command' || k === 'analyze') return 'read'
+  if (k === 'team') return 'spawn'
+  const fb = String(fallbackTaskType || '').trim().toLowerCase()
+  if (fb === 'cli_thought') return 'thought'
+  if (fb === 'canvas_focus') return 'canvas_focus'
+  if (fb === 'feedback') return 'feedback'
+  return 'read'
+}
+
+function normalizeV5ProcessStatus(rawStatus) {
+  const s = String(rawStatus || '').trim().toLowerCase()
+  if (s === 'done' || s === 'completed' || s === 'verified') return 'done'
+  if (s === 'failed' || s === 'error' || s === 'rejected') return 'failed'
+  if (s === 'waiting' || s === 'reviewing' || s === 'queued' || s === 'warn') return 'waiting'
+  return 'running'
+}
+
+function defaultV5ProcessVerb(kind, status) {
+  const table = {
+    thought: { running: '正在思考', done: '思考了', waiting: '思考受阻', failed: '思考已中断' },
+    read: { running: '正在查阅文件', done: '查阅了文件', waiting: '等待文件就绪', failed: '查阅文件异常' },
+    spawn: { running: '正在派出专才', done: '派出了专才', waiting: '专才排队中', failed: '专才启动失败' },
+    message_subagent: { running: '正在联络专才', done: '已联络专才', waiting: '等待专才读取', failed: '联络专才超时' },
+    wait_subagent: { running: '正在等待回执', done: '已收到回执', waiting: '等待确认', failed: '回执异常' },
+    canvas_focus: { running: '正在定位左侧预览', done: '已在左侧打开', waiting: '目标文档同步中', failed: '左侧定位失败' },
+    feedback: { running: '正在提交改进反馈', done: '已提交改进反馈', waiting: '等待反馈确认', failed: '反馈提交失败' },
+    cron: { running: '正在执行定时巡检', done: '定时巡检通过', waiting: '巡检检出待处理项', failed: '本次巡检已跳过' },
+  }
+  return table[kind]?.[status] || (status === 'done' ? '已完成' : '正在处理')
+}
+
+function upsertS2dProcessRow(row, s = state) {
+  if (!row || !row.eventId) return null
+  if (!s.s2dProcessRowsById || typeof s.s2dProcessRowsById !== 'object') {
+    s.s2dProcessRowsById = {}
+  }
+  if (!Array.isArray(s.s2dProcessRowOrder)) {
+    s.s2dProcessRowOrder = []
+  }
+  const existing = s.s2dProcessRowsById[row.eventId]
+  const merged = {
+    eventId: row.eventId,
+    turnKey: row.turnKey || existing?.turnKey || '',
+    kind: row.kind || existing?.kind || 'read',
+    status: row.status || existing?.status || 'running',
+    verb: row.verb || existing?.verb || defaultV5ProcessVerb(row.kind || 'read', row.status || 'running'),
+    target: row.target !== undefined ? row.target : existing?.target || '',
+    summary: row.summary || existing?.summary || '',
+    fullText: row.fullText || existing?.fullText || row.summary || '',
+    durationMs: row.durationMs !== null && row.durationMs !== undefined ? row.durationMs : existing?.durationMs ?? null,
+    targetFileId: row.targetFileId || existing?.targetFileId || null,
+    startedAt: existing?.startedAt || row.startedAt || row.updatedAt || '',
+    updatedAt: row.updatedAt || existing?.updatedAt || '',
+    seq: Number.isFinite(Number(row.seq)) ? Number(row.seq) : existing?.seq ?? 0,
+  }
+  s.s2dProcessRowsById[row.eventId] = merged
+  if (!s.s2dProcessRowOrder.includes(row.eventId)) {
+    s.s2dProcessRowOrder.push(row.eventId)
+  }
+  return merged
+}
+
+function normalizeBackgroundTaskPrimitive(rawPrimitive) {
+  const p = String(rawPrimitive || '').trim().toLowerCase()
+  if (V5_VALID_PRIMITIVES.has(p)) return p
+  if (p.includes('swarm')) return 'swarm'
+  if (p.includes('cron') || p.includes('schedule')) return 'cron'
+  if (p.includes('team')) return 'teamwork'
+  return 'agent'
+}
+
+function normalizeBackgroundTaskState(rawState) {
+  const st = String(rawState || '').trim().toLowerCase()
+  if (st === 'done' || st === 'completed' || st === 'verified') return 'done'
+  if (st === 'waiting' || st === 'queued' || st === 'idle') return 'waiting'
+  return 'running'
+}
+
+function defaultActionVerbForTaskState(taskState) {
+  if (taskState === 'done') return '已完成'
+  if (taskState === 'waiting') return '等待回执中…'
+  return '处理推进中…'
+}
+
+function normalizeSwarmPost(raw, fallbackSeq = 0, fallbackIso = '') {
+  if (!raw || typeof raw !== 'object') return null
+  const seq = Number.isFinite(Number(raw.seq)) ? Number(raw.seq) : fallbackSeq
+  const who = sanitizeV5InlineText(raw.who || raw.fromAgent || raw.agent || raw.agentLabel || 'member', 48)
+  const detail = sanitizeV5InlineText(raw.detail || raw.summary || raw.body || raw.text || '', 600)
+  const preview = sanitizeV5InlineText(raw.preview || detail, 140)
+  if (!preview && !detail) return null
+  const fullTime = String(raw.fullTime || raw.timestamp || fallbackIso || '')
+  let time = String(raw.time || '')
+  if (!time && fullTime && Number.isFinite(Date.parse(fullTime))) {
+    const d = new Date(fullTime)
+    time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  }
+  const rawTag = String(raw.tag || '').trim().toLowerCase()
+  const tag = ['done', 'pass', 'stall', 'handoff', 'challenge', 'fix'].includes(rawTag) ? rawTag : ''
+  return {
+    seq,
+    time,
+    fullTime,
+    who,
+    ago: String(raw.ago || ''),
+    tag,
+    preview,
+    detail: detail || preview,
+    ...(raw.docJump && typeof raw.docJump === 'object' ? { docJump: raw.docJump } : {}),
+  }
+}
+
+export function mergeSwarmBoardSnapshot(snapshot, s = state) {
+  if (!snapshot || typeof snapshot !== 'object') return s.swarmBoardState
+  const prev = s.swarmBoardState && typeof s.swarmBoardState === 'object' ? s.swarmBoardState : null
+  const incomingPosts = Array.isArray(snapshot.posts)
+    ? snapshot.posts.map((p, idx) => normalizeSwarmPost(p, idx + 1, snapshot.updatedAt)).filter(Boolean)
+    : null
+  const mergedPostsMap = new Map()
+  for (const p of prev?.posts || []) {
+    if (p) mergedPostsMap.set(p.seq, p)
+  }
+  if (incomingPosts) {
+    for (const p of incomingPosts) {
+      mergedPostsMap.set(p.seq, p)
+    }
+  }
+  const posts = Array.from(mergedPostsMap.values())
+    .sort((a, b) => a.seq - b.seq)
+    .slice(-200)
+
+  const rawRoster = Array.isArray(snapshot.roster)
+    ? snapshot.roster
+    : Array.isArray(snapshot.rosterSnapshot)
+      ? snapshot.rosterSnapshot
+      : null
+  const roster = rawRoster
+    ? rawRoster
+        .filter((m) => m && typeof m === 'object' && (m.name || m.role))
+        .map((m) => ({
+          name: sanitizeV5InlineText(m.name || m.role, 48),
+          model: sanitizeV5InlineText(m.model || '', 48),
+          status: ['working', 'waiting', 'done', 'stopped', 'error'].includes(
+            String(m.status || m.state || '').toLowerCase(),
+          )
+            ? String(m.status || m.state).toLowerCase()
+            : 'waiting',
+          lastPostAgo: sanitizeV5InlineText(m.lastPostAgo || '', 24),
+        }))
+    : prev?.roster || []
+
+  const rawOverview = snapshot.overview && typeof snapshot.overview === 'object' ? snapshot.overview : null
+  const overview = rawOverview
+    ? {
+        percent: Number.isFinite(Number(rawOverview.percent))
+          ? Math.max(0, Math.min(100, Math.round(Number(rawOverview.percent))))
+          : prev?.overview?.percent ?? 0,
+        doneMilestones: Number.isFinite(Number(rawOverview.doneMilestones))
+          ? Math.max(0, Number(rawOverview.doneMilestones))
+          : prev?.overview?.doneMilestones ?? 0,
+        totalMilestones: Number.isFinite(Number(rawOverview.totalMilestones))
+          ? Math.max(0, Number(rawOverview.totalMilestones))
+          : prev?.overview?.totalMilestones ?? 0,
+        streams: Array.isArray(rawOverview.streams)
+          ? rawOverview.streams.map((st) => ({
+              name: sanitizeV5InlineText(st?.name || st?.title || '', 48),
+              done: Math.max(0, Number(st?.done ?? st?.completedTasks ?? 0) || 0),
+              total: Math.max(0, Number(st?.total ?? st?.totalTasks ?? 0) || 0),
+            }))
+          : prev?.overview?.streams || [],
+      }
+    : prev?.overview || { percent: 0, doneMilestones: 0, totalMilestones: 0, streams: [] }
+
+  const postCount = Math.max(
+    Number(snapshot.postCount || 0) || 0,
+    posts.length,
+    prev?.postCount || 0,
+  )
+
+  s.swarmBoardState = {
+    swarmId: String(snapshot.swarmId || prev?.swarmId || 'swarm_active'),
+    title: sanitizeV5InlineText(snapshot.title || snapshot.goalTitle || prev?.title || '', 96),
+    postCount,
+    overview,
+    roster,
+    completedFolded: Array.isArray(snapshot.completedFolded)
+      ? snapshot.completedFolded.map((n) => sanitizeV5InlineText(n, 48)).filter(Boolean)
+      : prev?.completedFolded || [],
+    posts,
+    updatedAt: String(snapshot.updatedAt || prev?.updatedAt || new Date().toISOString()),
+  }
+  return s.swarmBoardState
+}
+
+export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = state) {
+  if (!Array.isArray(rawTasks)) return s.backgroundTasks
+  const existingById = new Map(
+    (Array.isArray(s.backgroundTasks) ? s.backgroundTasks : [])
+      .filter((t) => t && t.taskId)
+      .map((t) => [t.taskId, t]),
+  )
+  const orderedIds = replace
+    ? []
+    : (Array.isArray(s.backgroundTasks) ? s.backgroundTasks : [])
+        .map((t) => t?.taskId)
+        .filter(Boolean)
+  const nextById = replace ? new Map() : new Map(existingById)
+
+  for (let idx = 0; idx < rawTasks.length; idx += 1) {
+    const raw = rawTasks[idx]
+    if (!raw || typeof raw !== 'object') continue
+    const taskId = String(raw.taskId || raw.role || raw.id || `task_${idx}`).trim()
+    if (!taskId) continue
+    const prev = existingById.get(taskId)
+    const primitive = normalizeBackgroundTaskPrimitive(raw.primitive)
+    const taskState = normalizeBackgroundTaskState(raw.state)
+    const name = sanitizeV5InlineText(raw.name || raw.label || prev?.name || taskId, 80)
+    const model =
+      raw.model !== undefined
+        ? raw.model === null || raw.model === ''
+          ? null
+          : sanitizeV5InlineText(raw.model, 48)
+        : prev?.model ?? null
+    const actionVerb =
+      sanitizeV5InlineText(raw.actionVerb || raw.summary || '', 40) ||
+      prev?.actionVerb ||
+      defaultActionVerbForTaskState(taskState)
+    const swarmPayload = raw.swarm && typeof raw.swarm === 'object' ? raw.swarm : prev?.swarm
+    if (swarmPayload) {
+      mergeSwarmBoardSnapshot(swarmPayload, s)
+    }
+    const normalized = {
+      taskId,
+      primitive,
+      name,
+      model,
+      actionVerb,
+      state: taskState,
+      startedAt: String(raw.startedAt || prev?.startedAt || raw.updatedAt || ''),
+      updatedAt: String(raw.updatedAt || prev?.updatedAt || ''),
+      clickable: primitive === 'swarm',
+      ...(raw.postCount !== undefined ? { postCount: Math.max(0, Number(raw.postCount) || 0) } : prev?.postCount !== undefined ? { postCount: prev.postCount } : {}),
+      ...(swarmPayload ? { swarm: swarmPayload } : {}),
+    }
+    nextById.set(taskId, normalized)
+    if (!orderedIds.includes(taskId)) {
+      orderedIds.push(taskId)
+    }
+  }
+
+  s.backgroundTasks = orderedIds.map((id) => nextById.get(id)).filter(Boolean)
+  return s.backgroundTasks
+}
+
+export function hydrateStudioSpecialistsIntoV5State(studioStatus, s = state) {
+  const list = Array.isArray(studioStatus?.specialists) ? studioStatus.specialists : []
+  if (list.length === 0) return false
+  const normalizedTasks = []
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const spec = list[idx]
+    if (!spec || typeof spec !== 'object') continue
+    if (spec.state === 'idle' && !spec.taskType && !spec.summary) continue
+    const rawTaskType = String(spec.taskType || '')
+    const pipeIdx = rawTaskType.indexOf('|')
+    const rawPrimitive = pipeIdx >= 0 ? rawTaskType.slice(0, pipeIdx) : rawTaskType
+    const rawModel = pipeIdx >= 0 ? rawTaskType.slice(pipeIdx + 1).trim() : ''
+    const primitive = normalizeBackgroundTaskPrimitive(rawPrimitive)
+    const taskState = normalizeBackgroundTaskState(spec.state)
+    const startedAtCandidate = String(spec.dispatchId || '').trim()
+    const startedAt =
+      startedAtCandidate && Number.isFinite(Date.parse(startedAtCandidate))
+        ? startedAtCandidate
+        : String(spec.updatedAt || studioStatus?.updatedAt || '')
+    const postCount =
+      primitive === 'swarm' && /^\d+$/.test(rawModel) ? Number(rawModel) : undefined
+    if (postCount !== undefined && s.swarmBoardState) {
+      s.swarmBoardState.postCount = Math.max(s.swarmBoardState.postCount || 0, postCount)
+    }
+    normalizedTasks.push({
+      taskId: String(spec.role || `spec_${idx}`),
+      primitive,
+      name: String(spec.label || spec.role || primitive),
+      model: rawModel || null,
+      actionVerb: spec.summary || defaultActionVerbForTaskState(taskState),
+      state: taskState,
+      startedAt,
+      updatedAt: String(spec.updatedAt || studioStatus?.updatedAt || ''),
+      ...(postCount !== undefined ? { postCount } : {}),
+    })
+  }
+  if (normalizedTasks.length === 0) return false
+  upsertBackgroundTasks(normalizedTasks, { replace: false }, s)
+  return true
+}
+
+export function hydrateV5EventIntoState(evt, s = state) {
+  if (!evt || typeof evt !== 'object') return { changed: false, kind: null }
+  const p = evt.payload && typeof evt.payload === 'object' ? evt.payload : evt
+  const envelopeKind = String(p?.kind || '')
+  const isTeamActivity = envelopeKind === 'team_activity'
+  const effectiveKind = isTeamActivity ? String(p.taskType || '') : envelopeKind
+  const createdAt = String(evt.createdAt || p.updatedAt || p.timestamp || '')
+  const seq = Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : 0
+
+  if (effectiveKind === 'cli_thought') {
+    const eventId = String(
+      p.dispatchId || p.eventId || p.thoughtId || evt.id || `th_${seq || Date.now()}`,
+    )
+    const parts = String(p.targetScope || '').split('|')
+    const has4Part = parts.length >= 4 && V5_VALID_PROCESS_STATUSES.has(parts[1])
+    const status = has4Part ? parts[1] : normalizeV5ProcessStatus(p.status)
+    const durationMs = has4Part
+      ? parseOptionalDurationMs(parts[3])
+      : parseOptionalDurationMs(p.durationMs ?? p.targetScope)
+    const verb = (has4Part && parts[2]) || defaultV5ProcessVerb('thought', status)
+    const summary = sanitizeV5InlineText(isTeamActivity ? p.targetSection || p.summary : p.summary, 180)
+    const fullText = sanitizeV5InlineText(isTeamActivity ? p.summary || p.targetSection : p.fullText || p.summary, 600)
+    const startedAt =
+      p.startedAt ||
+      (durationMs !== null && Number.isFinite(Date.parse(createdAt))
+        ? new Date(Date.parse(createdAt) - durationMs).toISOString()
+        : createdAt)
+    upsertS2dProcessRow(
+      {
+        eventId,
+        turnKey: String(p.waveId || p.turnKey || ''),
+        kind: 'thought',
+        status,
+        verb,
+        target: '',
+        summary: summary || fullText,
+        fullText: fullText || summary,
+        durationMs,
+        startedAt,
+        updatedAt: createdAt,
+        seq,
+      },
+      s,
+    )
+    return { changed: true, kind: 'process_event', eventId }
+  }
+
+  if (
+    effectiveKind === 'process_event' ||
+    effectiveKind === 'cli_action' ||
+    effectiveKind === 'canvas_focus' ||
+    effectiveKind === 'feedback'
+  ) {
+    const eventId = String(
+      p.dispatchId || p.eventId || p.actionId || evt.id || `pe_${seq || Date.now()}`,
+    )
+    const parts = String(p.targetScope || '').split('|')
+    const has4Part = parts.length >= 4 && V5_VALID_PROCESS_STATUSES.has(parts[1])
+    let processKind
+    let status
+    let verb
+    let durationMs = null
+
+    if (has4Part) {
+      processKind = normalizeV5ProcessKind(parts[0], effectiveKind)
+      status = parts[1]
+      verb = sanitizeV5InlineText(parts[2], 60) || defaultV5ProcessVerb(processKind, status)
+      durationMs = parseOptionalDurationMs(parts[3])
+    } else if (!isTeamActivity && effectiveKind === 'process_event') {
+      processKind = normalizeV5ProcessKind(p.processKind, effectiveKind)
+      status = normalizeV5ProcessStatus(p.status)
+      verb = sanitizeV5InlineText(p.verb, 60) || defaultV5ProcessVerb(processKind, status)
+      durationMs = parseOptionalDurationMs(p.durationMs)
+    } else {
+      processKind = normalizeV5ProcessKind(parts[0] || p.category, effectiveKind)
+      status = normalizeV5ProcessStatus(p.status)
+      verb = sanitizeV5InlineText(parts[1] || p.verb, 60) || defaultV5ProcessVerb(processKind, status)
+      durationMs = parseOptionalDurationMs(parts[2] ?? p.durationMs)
+    }
+
+    const target = sanitizeV5InlineText(isTeamActivity ? p.targetSection : p.target || p.targetSection, 120)
+    const summary = sanitizeV5InlineText(p.summary || target, 200)
+    upsertS2dProcessRow(
+      {
+        eventId,
+        turnKey: String(p.waveId || p.turnKey || ''),
+        kind: processKind,
+        status,
+        verb,
+        target,
+        summary,
+        fullText: summary,
+        durationMs,
+        targetFileId: p.targetFileId || null,
+        startedAt: p.startedAt || createdAt,
+        updatedAt: createdAt,
+        seq,
+      },
+      s,
+    )
+    return { changed: true, kind: 'process_event', eventId }
+  }
+
+  if (effectiveKind === 'background_tasks') {
+    const parsed = tryParseJsonObject(p.summary)
+    const tasks = Array.isArray(p.tasks)
+      ? p.tasks
+      : Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.tasks)
+          ? parsed.tasks
+          : null
+    if (tasks) {
+      upsertBackgroundTasks(tasks, { replace: false }, s)
+      return { changed: true, kind: 'background_tasks' }
+    }
+    return { changed: false, kind: null }
+  }
+
+  if (effectiveKind === 'swarm_snapshot' || effectiveKind === 'swarm_board_snapshot') {
+    const rawSnap =
+      (p.snapshot && typeof p.snapshot === 'object' ? p.snapshot : null) ||
+      tryParseJsonObject(p.summary) ||
+      (p.overview || p.roster || p.posts ? p : null)
+    if (rawSnap && typeof rawSnap === 'object') {
+      mergeSwarmBoardSnapshot(
+        {
+          ...rawSnap,
+          updatedAt: rawSnap.updatedAt || createdAt,
+        },
+        s,
+      )
+      return { changed: true, kind: 'swarm_board' }
+    }
+    return { changed: false, kind: null }
+  }
+
+  if (effectiveKind === 'swarm_post' || effectiveKind === 'swarm_board_post') {
+    const parsed = tryParseJsonObject(p.summary)
+    const rawPost =
+      (p.post && typeof p.post === 'object' ? p.post : null) ||
+      (parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null) ||
+      (p.summary
+        ? {
+            seq: seq || (s.swarmBoardState?.posts?.length || 0) + 1,
+            who: p.agentLabel || p.agentRole || 'member',
+            detail: p.summary,
+            preview: p.summary,
+            tag: p.status === 'done' ? 'done' : '',
+            timestamp: createdAt,
+          }
+        : null)
+    const post = normalizeSwarmPost(rawPost, seq, createdAt)
+    if (post) {
+      mergeSwarmBoardSnapshot(
+        {
+          ...(rawPost?.swarmId ? { swarmId: rawPost.swarmId } : {}),
+          ...(rawPost?.title ? { title: rawPost.title } : {}),
+          ...(rawPost?.overview ? { overview: rawPost.overview } : {}),
+          ...(Array.isArray(rawPost?.roster) ? { roster: rawPost.roster } : {}),
+          posts: [post],
+          updatedAt: createdAt,
+        },
+        s,
+      )
+      return { changed: true, kind: 'swarm_board' }
+    }
+    return { changed: false, kind: null }
+  }
+
+  return { changed: false, kind: null }
+}
+
+export function resetV5TurnTelemetryState(s = state) {
+  s.s2dProcessRowsById = {}
+  s.s2dProcessRowOrder = []
+  s.backgroundTasks = []
+  s.swarmBoardState = null
+  s.lastCanvasFocus = null
+}
+
+export function hydrateV5EventsBatch(events = [], studioStatus = null, s = state) {
+  resetV5TurnTelemetryState(s)
+  for (const evt of Array.isArray(events) ? events : []) {
+    hydrateV5EventIntoState(evt, s)
+  }
+  if (studioStatus) {
+    hydrateStudioSpecialistsIntoV5State(studioStatus, s)
+  }
+  return {
+    s2dProcessRowsById: s.s2dProcessRowsById,
+    s2dProcessRowOrder: s.s2dProcessRowOrder,
+    backgroundTasks: s.backgroundTasks,
+    swarmBoardState: s.swarmBoardState,
+  }
+}
+
+// Hydrate persisted queued messages safely on initial module evaluation (no-op in Node without localStorage)
+hydrateQueuedMessages()
