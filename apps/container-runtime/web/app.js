@@ -25,6 +25,7 @@ import {
   getUsageSummary,
   hasActiveMonthlyPass,
   isBillingEnabled,
+  isBlankProject,
   isNonChatEventKind,
   isPaygContainer,
   isProjectClosed,
@@ -1055,6 +1056,10 @@ function refreshAccountAndProjectDrawers() {
       closeAllDrawers()
       startFreshConsultationView()
     },
+    onNewBlankProject: () => {
+      closeAllDrawers()
+      void startBlankProject()
+    },
     onOpenQuickUpload: () => {
       closeAllDrawers()
       openQuickUploadView()
@@ -1183,8 +1188,16 @@ const WTG_CATEGORIES = [
   { key: 'industry', label: '工程与制造' },
 ]
 
+function isDocStudioBlankProjectSupported() {
+  return (
+    state.definition?.canvasPolicy?.storefrontEnabled !== false &&
+    state.definition?.canvasPluginId !== 'sheet'
+  )
+}
+
 function renderWelcomeTemplateGallery() {
   if (financeStorefront?.renderWelcomeView()) {
+    el('btn-wtg-new-blank')?.classList.add('hidden')
     return
   }
   const templateGalleryEl = document.querySelector('#view-welcome .welcome-template-gallery')
@@ -1195,6 +1208,7 @@ function renderWelcomeTemplateGallery() {
   if (!storefrontEnabled) {
     templateGalleryEl?.classList.add('hidden')
     el('wtg-filters')?.classList.add('hidden')
+    el('btn-wtg-new-blank')?.classList.add('hidden')
     el('wtg-grid')?.classList.add('hidden')
     emptyQueueEl?.classList.remove('hidden')
     const emptyCopy = el('ops-empty-copy')
@@ -1211,6 +1225,21 @@ function renderWelcomeTemplateGallery() {
   el('wtg-filters')?.classList.remove('hidden')
   el('wtg-grid')?.classList.remove('hidden')
   emptyQueueEl?.classList.add('hidden')
+
+  const blankSupported = isDocStudioBlankProjectSupported()
+  const isCreatingBlank = state.launchingTemplateId === '__blank__'
+  const isBusy = Boolean(state.launchingTemplateId)
+
+  const headerBlankBtn = el('btn-wtg-new-blank')
+  if (headerBlankBtn) {
+    headerBlankBtn.classList.toggle('hidden', !blankSupported)
+    headerBlankBtn.disabled = isBusy
+    headerBlankBtn.classList.toggle('is-launching', isCreatingBlank)
+    const labelSpan = headerBlankBtn.querySelector('span:last-child')
+    if (labelSpan) {
+      labelSpan.textContent = isCreatingBlank ? '正在创建空白项目…' : '新建空白项目'
+    }
+  }
 
   const filtersEl = el('wtg-filters')
   const gridEl = el('wtg-grid')
@@ -1242,9 +1271,55 @@ function renderWelcomeTemplateGallery() {
       : STARTER_TEMPLATES.filter((t) => t.categoryKey === activeCategory)
 
   gridEl.replaceChildren()
+
+  if (blankSupported) {
+    const blankCard = document.createElement('button')
+    blankCard.type = 'button'
+    blankCard.id = 'btn-wtg-card-blank'
+    blankCard.className = `wtg-card wtg-card-blank${isCreatingBlank ? ' is-launching' : ''}`
+    blankCard.setAttribute('role', 'listitem')
+    blankCard.dataset.entry = 'blank_project'
+    blankCard.disabled = isBusy
+
+    const topRow = document.createElement('div')
+    topRow.className = 'wtg-card-top'
+
+    const badge = document.createElement('span')
+    badge.className = 'wtg-card-category is-blank'
+    badge.textContent = '从零开始'
+
+    const plusMark = document.createElement('span')
+    plusMark.className = 'wtg-blank-plus-mark'
+    plusMark.setAttribute('aria-hidden', 'true')
+    plusMark.textContent = '+'
+
+    topRow.append(badge, plusMark)
+
+    const title = document.createElement('h3')
+    title.className = 'wtg-card-title'
+    title.textContent = '新建空白项目'
+
+    const hint = document.createElement('p')
+    hint.className = 'wtg-card-hint'
+    hint.textContent = '不套范本，立即进入专属工作台，支持拖入资料、调用共享空间或直接语音文字起步。'
+
+    const footRow = document.createElement('div')
+    footRow.className = 'wtg-card-foot'
+
+    const cta = document.createElement('span')
+    cta.className = 'wtg-card-cta is-blank'
+    cta.textContent = isCreatingBlank ? '正在创建空白项目…' : '立即创建空白项目 →'
+
+    footRow.appendChild(cta)
+    blankCard.append(topRow, title, hint, footRow)
+    blankCard.addEventListener('click', () => {
+      void startBlankProject()
+    })
+    gridEl.appendChild(blankCard)
+  }
+
   for (const tpl of items) {
     const isLaunching = state.launchingTemplateId === tpl.id
-    const isBusy = Boolean(state.launchingTemplateId)
     const placeholderCount = countTemplatePlaceholders(tpl.contentMarkdown)
 
     const card = document.createElement('button')
@@ -1311,6 +1386,87 @@ function startFreshConsultationView() {
   renderWelcomeTemplateGallery()
   refreshFrontdeskIndicator()
   refreshAccountAndProjectDrawers()
+}
+
+async function startBlankProject(customTitle = '') {
+  if (state.launchingTemplateId) return
+
+  state.launchingTemplateId = '__blank__'
+  if (state.viewMode === 'welcome') {
+    renderWelcomeTemplateGallery()
+  }
+
+  try {
+    await ensureGuestAuthenticated()
+    const cleanTitle = String(customTitle || '').trim() || '未命名空白项目'
+
+    const created = await api.createProject({
+      title: cleanTitle,
+      workflowMode: 'direct',
+      intakeData: { entry: 'blank_project' },
+    })
+
+    const project = created.project
+
+    closeAllDrawers()
+    state.closeSse?.()
+    state.closeSse = null
+    stopActiveVoicePlayback()
+    workspaceCanvas?.close()
+
+    state.activeProjectId = project.id
+    seenTimelineProjectId = null
+    seenTimelineEventKeys.clear()
+    rememberActiveProjectId(project.id)
+    state.activeProject = project
+    state.activeFiles = []
+    state.events = []
+    state.annotations = []
+    state.lastSeq = project.lastEventSeq || 0
+    state.studioStatus = project.studioStatus || null
+    state.usageSummary = project.usageSummary || null
+    state.awaitingFrontdesk = false
+    state.coordinatorReceiptState = null
+    state.liveOpsExpanded = false
+    state.composerPendingFiles = []
+    clearComposerQuote()
+    renderComposerAttachments()
+    showBanner('')
+
+    workspaceCanvas?.setProjectContext({
+      definition: state.definition,
+      project: state.activeProject,
+      files: state.activeFiles,
+      events: state.events,
+      sharedSpaces: state.sharedSpaces,
+      annotations: state.annotations,
+      annotationPresets: state.definition?.annotationPresets,
+    })
+
+    enterWorkroomLayer()
+    setViewMode('workroom')
+    syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId: project.id })
+    renderWorkroomChrome()
+    renderComposerStagedBar()
+    renderTimeline()
+    connectWorkroomSse(project.id)
+
+    setComposerMode('text')
+    const input = el('chat-input')
+    if (input && !input.disabled) {
+      input.focus()
+    }
+
+    // Sync project list & billing asynchronously without blocking instant opening
+    void Promise.all([refreshProjectsOnly(), refreshCreditsAndSync()]).catch(() => {})
+  } catch (err) {
+    showToast(err?.message || '新建空白项目失败，请重试', 'warn')
+  } finally {
+    state.launchingTemplateId = null
+    if (state.viewMode === 'welcome') {
+      renderWelcomeTemplateGallery()
+    }
+  }
 }
 
 async function startProjectFromTemplate(templateOrId) {
@@ -2259,6 +2415,9 @@ async function handleUploadProjectFiles(pickedFiles) {
     } else if (result.uploaded.length > 0) {
       stageUploadedFilesForProject(targetProjectId, result.uploaded)
       renderComposerStagedBar()
+      if (state.events.length === 0 && isBlankProject(state.activeProject)) {
+        renderTimeline()
+      }
       pulseSpaceTriggerBadges()
       const uploadedLabel = formatUploadBatchLabel(result.uploaded.map((f) => f.filename))
       showSpaceUploadNotice(
@@ -2561,6 +2720,116 @@ function renderComposerRetryBar() {
   }
 }
 
+function buildBlankProjectEmptyState() {
+  const wrap = document.createElement('section')
+  wrap.id = 'blank-workroom-empty'
+  wrap.className = 'blank-workroom-empty'
+  wrap.setAttribute('aria-label', '空白项目已就绪')
+
+  const badge = document.createElement('div')
+  badge.className = 'blank-workroom-badge'
+  const dot = document.createElement('span')
+  dot.className = 'blank-workroom-badge-dot'
+  dot.setAttribute('aria-hidden', 'true')
+  const badgeText = document.createElement('span')
+  badgeText.textContent = '空白项目已就绪'
+  badge.append(dot, badgeText)
+
+  const title = document.createElement('h3')
+  title.className = 'blank-workroom-title'
+  title.textContent = '直接开始您的专属项目'
+
+  const desc = document.createElement('p')
+  desc.className = 'blank-workroom-desc'
+  desc.textContent =
+    '未加载范本，也不会自动发起对话。将参考资料拖入页面任意位置放入「项目空间」，或直接在下方打字与发语音启动协作。'
+
+  wrap.append(badge, title, desc)
+
+  const fileCount = Array.isArray(state.activeFiles) ? state.activeFiles.length : 0
+  if (fileCount > 0) {
+    const statusNote = document.createElement('div')
+    statusNote.className = 'blank-workroom-file-status'
+    statusNote.textContent = `项目空间已存入 ${fileCount} 份材料 · 发消息或点击下方「一并交给团队」即可启动处理`
+    wrap.appendChild(statusNote)
+  }
+
+  const actions = document.createElement('div')
+  actions.className = 'blank-workroom-actions'
+
+  const makeTile = ({ id, tag, heading, sub, onClick }) => {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.id = id
+    btn.className = 'blank-workroom-tile'
+    btn.addEventListener('click', onClick)
+
+    const tagEl = document.createElement('span')
+    tagEl.className = 'blank-workroom-tile-tag'
+    tagEl.textContent = tag
+
+    const headEl = document.createElement('span')
+    headEl.className = 'blank-workroom-tile-head'
+    headEl.textContent = heading
+
+    const subEl = document.createElement('span')
+    subEl.className = 'blank-workroom-tile-sub'
+    subEl.textContent = sub
+
+    btn.append(tagEl, headEl, subEl)
+    return btn
+  }
+
+  const spaceFileInput = document.createElement('input')
+  spaceFileInput.type = 'file'
+  spaceFileInput.id = 'blank-space-file-input'
+  spaceFileInput.multiple = true
+  spaceFileInput.hidden = true
+  spaceFileInput.addEventListener('change', (e) => {
+    const picked = Array.from(e.target.files || [])
+    e.target.value = ''
+    if (picked.length > 0) {
+      void handleUploadProjectFiles(picked)
+    }
+  })
+  wrap.appendChild(spaceFileInput)
+
+  actions.append(
+    makeTile({
+      id: 'btn-blank-empty-upload',
+      tag: '项目空间',
+      heading: '拖入或上传材料',
+      sub: '支持 PDF、Word、Excel、图片等，静默暂存不消耗对话',
+      onClick: () => {
+        spaceFileInput.click()
+      },
+    }),
+    makeTile({
+      id: 'btn-blank-empty-shared',
+      tag: '共享空间',
+      heading: '复用已有资料',
+      sub: '从企业通用资料与历史沉淀中一键引用或查阅',
+      onClick: () => {
+        openStudioProgressDrawer('shared')
+      },
+    }),
+    makeTile({
+      id: 'btn-blank-empty-chat',
+      tag: '随时开聊',
+      heading: '输入需求或发语音',
+      sub: '发消息后专属顾问与交付团队将立即接手推进',
+      onClick: () => {
+        setComposerMode('text')
+        const input = el('chat-input')
+        if (input && !input.disabled) input.focus()
+      },
+    }),
+  )
+
+  wrap.appendChild(actions)
+  return wrap
+}
+
 function renderTimeline() {
   const timeline = el('timeline')
   renderComposerRetryBar()
@@ -2594,10 +2863,14 @@ function renderTimeline() {
   const frag = document.createDocumentFragment()
 
   if (state.events.length === 0 && !teamState.coordinatorReceipt && failedForTimeline.length === 0) {
-    const empty = document.createElement('div')
-    empty.className = 'milestone-pill'
-    empty.textContent = '已进入专属交付空间，顾问正在为您查看需求…'
-    frag.appendChild(empty)
+    if (isBlankProject(state.activeProject)) {
+      frag.appendChild(buildBlankProjectEmptyState())
+    } else {
+      const empty = document.createElement('div')
+      empty.className = 'milestone-pill'
+      empty.textContent = '已进入专属交付空间，顾问正在为您查看需求…'
+      frag.appendChild(empty)
+    }
     timeline.replaceChildren(frag)
     return
   }
@@ -4078,13 +4351,20 @@ function bindListeners() {
   el('btn-welcome-shared-space')?.addEventListener('click', () => {
     openStudioProgressDrawer('shared')
   })
+  el('btn-wtg-new-blank')?.addEventListener('click', () => {
+    void startBlankProject()
+  })
   el('btn-welcome-blank')?.addEventListener('click', () => {
-    setComposerMode('text')
-    const input = el('chat-input')
-    if (input && !input.disabled) {
-      input.focus()
+    if (financeStorefront?.isActive()) {
+      setComposerMode('text')
+      const input = el('chat-input')
+      if (input && !input.disabled) {
+        input.focus()
+      }
+      showToast('直接在下方输入对账说明或拖入表格，即可从零开始', 'info', 3400)
+      return
     }
-    showToast('直接在下方输入需求、切换语音或上传材料，即可从零开始定制', 'info', 3400)
+    void startBlankProject()
   })
   el('btn-quick-back')?.addEventListener('click', () => {
     if (
@@ -4530,6 +4810,7 @@ async function init() {
   window.__refreshSharedSpaces = () => refreshSharedSpaces()
   window.__openBillingModal = (tab) => openCreditsModal(tab || 'wallet')
   window.__startFromTemplate = (templateId) => startProjectFromTemplate(templateId)
+  window.__startBlankProject = (title) => startBlankProject(title)
 
   window.addEventListener('hashchange', () => {
     if (window.location.hash === '#workroom' && state.layer !== 'workroom') {

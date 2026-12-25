@@ -533,6 +533,13 @@ export interface StarterTemplateContextInfo {
   relativeSandboxPath: string
 }
 
+export function isBlankProjectEntry(
+  project: Pick<Project, 'intakeData'>,
+): boolean {
+  const intake = project.intakeData
+  return Boolean(intake && typeof intake === 'object' && intake.entry === 'blank_project')
+}
+
 export function extractStarterTemplateInfo(
   project: Pick<Project, 'intakeData'>,
 ): StarterTemplateContextInfo | null {

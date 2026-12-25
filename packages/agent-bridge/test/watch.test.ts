@@ -42,6 +42,7 @@ import {
   getAgyTranscriptPath,
   hasNonVoiceInputFiles,
   isActionableIntakeEvent,
+  isBlankProjectEntry,
   isExplicitArtifactEditOrAnalysisDirective,
   parseRunnerJsonOutput,
   parseStudioDispatchContent,
@@ -3446,6 +3447,102 @@ describe('agent-bridge usage metering, transcript extraction, dirty retry & quot
       versionLabel: 'v0.1',
       relativeSandboxPath: 'deliverables/v0.1/智慧园区运维技术标_范本.md',
     })
+  })
+
+  it('triggers 0 unsolicited AI turns on blank_project creation (even after silent file uploads) until the customer sends their first explicit message', async () => {
+    const secretToken = 'ar_brg_blank_watch_secret'
+    const server = new InMemoryContainerServer({ bridgeToken: secretToken })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-watch-blank-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    // Create a blank direct project with NO starterTemplate
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_blank_user', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '未命名空白项目',
+        workflowMode: 'direct',
+        intakeData: { entry: 'blank_project' },
+      }),
+    })
+    expect(createRes.status).toBe(201)
+    const created = (await createRes.json()) as {
+      project: Project
+      starterFile?: unknown
+    }
+    const { project } = created
+    expect(project.uploadUnlocked).toBe(true)
+    expect(project.lastEventSeq).toBe(0)
+    expect(created.starterFile).toBeUndefined()
+    expect(isBlankProjectEntry(project)).toBe(true)
+
+    const capturedTurns: RunnerTurnRequest[] = []
+
+    const daemon = new AgentWatchDaemon({
+      config: makeBaseWatchConfig({
+        url: baseUrl,
+        token: secretToken,
+        agentId: 'agent-blank-watch',
+        workDir,
+        mode: 'dual',
+        runner: 'agy',
+        useSse: false,
+        smartStartupSeed: false,
+      }),
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        capturedTurns.push(req)
+        return { exitCode: 0, conversationId: `conv_${req.lane}_blank`, durationMs: 10 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    // Poll 1: Brand-new blank project -> seeded idle, STRICTLY 0 AI turns!
+    const sweep1 = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep1.seededIdle).toEqual([project.id])
+    expect(sweep1.triggered).toEqual([])
+    expect(capturedTurns).toHaveLength(0)
+
+    // Silent file upload into project inputs (before customer sends any message) -> STILL 0 AI turns!
+    const uploadRes = await fetch(
+      `${baseUrl}/api/container/v1/projects/${project.id}/files`,
+      {
+        method: 'POST',
+        headers: {
+          'X-Subject': 'sub_blank_user',
+          'Content-Type': 'application/octet-stream',
+          'X-Sandbox-Path': encodeURIComponent('招标需求说明.txt'),
+          'X-Sandbox-Filename': encodeURIComponent('招标需求说明.txt'),
+          'X-Sandbox-Mime-Type': 'text/plain; charset=utf-8',
+        },
+        body: '测试招标需求说明内容',
+      },
+    )
+    expect(uploadRes.status).toBe(201)
+
+    const sweep2 = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep2.triggered).toEqual([])
+    expect(capturedTurns).toHaveLength(0)
+
+    // Customer sends first explicit chat message -> NOW triggers Frontdesk cleanly!
+    const msgRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_blank_user', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        body: '我已上传招标需求说明，请先帮我梳理核心评分项和章节目录。',
+      }),
+    })
+    expect(msgRes.status).toBe(201)
+
+    const sweep3 = await daemon.pollOnce({ waitForRuns: true })
+    expect(sweep3.triggered).toEqual([project.id])
+    expect(capturedTurns.length).toBeGreaterThanOrEqual(1)
+    expect(capturedTurns[0]!.lane).toBe('frontdesk')
+    expect(capturedTurns[0]!.reason).toBe('customer_events')
+    expect(capturedTurns[0]!.promptText).toContain('梳理核心评分项和章节目录')
   })
 })
 

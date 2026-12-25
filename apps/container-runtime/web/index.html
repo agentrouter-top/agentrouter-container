@@ -468,20 +468,26 @@
           <header class="wtg-header">
             <div class="wtg-kicker">
               <span class="wtg-kicker-dot" aria-hidden="true"></span>
-              <span>从真实范本开始 · 零断层定制</span>
+              <span>从真实范本或空白项目开始 · 零断层定制</span>
             </div>
-            <h2 class="wtg-heading">挑一个最接近的真实范本，立刻开改</h2>
+            <h2 class="wtg-heading">挑一个真实范本，或新建空白项目</h2>
             <p id="welcome-copy" class="wtg-subtitle">
-              点选后右侧立即展开完整可用范本，专属顾问直接引导您补齐信息并逐章替换为您的正式方案。
+              点选范本右侧立即展开完整底稿；也可以新建空白项目，直接拖入资料、发语音或输入需求从零开始。
             </p>
-            <nav id="wtg-filters" class="wtg-filters" aria-label="范本分类"></nav>
+            <div class="wtg-toolbar">
+              <nav id="wtg-filters" class="wtg-filters" aria-label="范本分类"></nav>
+              <button id="btn-wtg-new-blank" type="button" class="wtg-new-blank-btn hidden">
+                <span class="wtg-new-blank-plus" aria-hidden="true">+</span>
+                <span>新建空白项目</span>
+              </button>
+            </div>
           </header>
 
-          <div id="wtg-grid" class="wtg-grid" role="list" aria-label="可用真实范本列表"></div>
+          <div id="wtg-grid" class="wtg-grid" role="list" aria-label="新建项目与可用真实范本列表"></div>
 
           <div class="wtg-secondary-bar">
             <button id="btn-welcome-blank" type="button" class="wtg-secondary-btn">
-              不套范本，直接发语音 / 传文件从零开始
+              不套范本，新建空白项目从零开始
             </button>
             <span class="wtg-secondary-sep" aria-hidden="true">·</span>
             <button id="btn-welcome-shared-space" type="button" class="wtg-secondary-btn">

@@ -259,6 +259,68 @@ describe('Template-First Atomic Project Creation & Version Diff Readiness', () =
       expect(plainJson.project).toBeTruthy()
       expect('starterFile' in plainJson).toBe(false)
       expect('openingEvent' in plainJson).toBe(false)
+
+      // 7. Verify Blank Project creation (workflowMode='direct', entry='blank_project', no starterTemplate)
+      // has uploadUnlocked=true, starterFile=null/absent, lastEventSeq=0, and allows immediate silent file upload with 0 events
+      const blankRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+        body: JSON.stringify({
+          title: '未命名空白项目',
+          workflowMode: 'direct',
+          intakeData: { entry: 'blank_project' },
+        }),
+      })
+      expect(blankRes.status).toBe(201)
+      const blankJson = (await blankRes.json()) as {
+        project: {
+          id: string
+          title: string
+          workflowMode: string
+          uploadUnlocked: boolean
+          lastEventSeq: number
+          intakeData: Record<string, unknown>
+        }
+        starterFile?: unknown
+        openingEvent?: unknown
+      }
+      expect(blankJson.project.title).toBe('未命名空白项目')
+      expect(blankJson.project.workflowMode).toBe('direct')
+      expect(blankJson.project.uploadUnlocked).toBe(true)
+      expect(blankJson.project.lastEventSeq).toBe(0)
+      expect(blankJson.project.intakeData).toMatchObject({ entry: 'blank_project' })
+      expect(blankJson.starterFile ?? null).toBeNull()
+      expect(blankJson.openingEvent ?? null).toBeNull()
+
+      const blankUploadRes = await fetch(
+        `${baseUrl}/api/container/v1/projects/${blankJson.project.id}/files`,
+        {
+          method: 'POST',
+          headers: {
+            'X-Subject': subject,
+            'Content-Type': 'application/octet-stream',
+            'X-Sandbox-Path': encodeURIComponent('空白项目资料.txt'),
+            'X-Sandbox-Filename': encodeURIComponent('空白项目资料.txt'),
+            'X-Sandbox-Mime-Type': 'text/plain; charset=utf-8',
+          },
+          body: '用于验证空白项目上传就绪',
+        },
+      )
+      expect(blankUploadRes.status).toBe(201)
+
+      const blankDetailRes = await fetch(
+        `${baseUrl}/api/container/v1/projects/${blankJson.project.id}`,
+        { headers: { 'X-Subject': subject } },
+      )
+      expect(blankDetailRes.status).toBe(200)
+      const blankDetail = (await blankDetailRes.json()) as {
+        files: Array<{ filename: string; area: string }>
+        events: unknown[]
+      }
+      expect(blankDetail.files).toHaveLength(1)
+      expect(blankDetail.files[0]!.area).toBe('inputs')
+      expect(blankDetail.files[0]!.filename).toBe('空白项目资料.txt')
+      expect(blankDetail.events).toHaveLength(0)
     },
   )
 })

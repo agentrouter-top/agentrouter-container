@@ -288,26 +288,56 @@ async function main() {
         `X=${closedX}, backdrop=${closedBackdrop}, Esc=${closedEsc}`,
       )
 
-      // Hero start -> Welcome gallery -> filters -> quick upload <-> back -> storefront
+      // Hero start -> Welcome gallery -> first-class Blank Project card above the fold -> filters -> quick upload <-> back -> storefront
       await page.locator('#btn-hero-start').click()
       await page.locator('#view-welcome').waitFor({ state: 'visible', timeout: 4000 })
-      const wtgAll = await page.locator('#wtg-grid .wtg-card').count()
+      if (opts.screenshotDir) {
+        await page.screenshot({ path: path.join(opts.screenshotDir, `welcome-blank-${vp.name}.png`) })
+      }
+      const wtgAllTemplates = await page.locator('#wtg-grid .wtg-card[data-template-id]').count()
+      const blankAboveFoldAll = await page.evaluate((vpHeight) => {
+        const firstCard = document.querySelector('#wtg-grid .wtg-card')
+        const blankCard = document.querySelector('#btn-wtg-card-blank')
+        const headerBtn = document.querySelector('#btn-wtg-new-blank')
+        const cardRect = blankCard?.getBoundingClientRect()
+        const headerRect = headerBtn?.getBoundingClientRect()
+        return {
+          isFirstSlot: firstCard === blankCard,
+          cardVisibleAboveFold: Boolean(
+            cardRect && cardRect.width > 0 && cardRect.height > 0 && cardRect.top >= 0 && cardRect.bottom <= vpHeight,
+          ),
+          headerBtnVisibleAboveFold: Boolean(
+            headerRect && headerRect.width > 0 && headerRect.height > 0 && headerRect.top >= 0 && headerRect.bottom <= vpHeight,
+          ),
+          cardTop: Math.round(cardRect?.top ?? -1),
+          cardBottom: Math.round(cardRect?.bottom ?? -1),
+        }
+      }, vp.height)
       await page.locator('#wtg-filters .wtg-filter-pill[data-wtg-category="gov"]').click()
-      const wtgGov = await page.locator('#wtg-grid .wtg-card').count()
+      const wtgGovTemplates = await page.locator('#wtg-grid .wtg-card[data-template-id]').count()
+      const blankPresentInGov = await page.locator('#wtg-grid .wtg-card').first().evaluate((node) => node.id === 'btn-wtg-card-blank')
       await page.locator('#wtg-filters .wtg-filter-pill[data-wtg-category="all"]').click()
-      await page.locator('#btn-welcome-blank').click()
-      const chatFocused = await page.evaluate(() => document.activeElement?.id === 'chat-input')
       await page.locator('#btn-welcome-quick-upload').click()
       const quickVis = await page.locator('#view-quick-upload').isVisible()
       await page.locator('#btn-quick-back').click()
       const backWelcome = await page.locator('#view-welcome').isVisible()
       await page.locator('#btn-back-storefront').click()
       const backSf = await page.locator('#layer-storefront').isVisible()
+      const headerOk = vp.width > 720 ? blankAboveFoldAll.headerBtnVisibleAboveFold : true
       record(
         vp.name,
-        'Welcome Gallery & Navigation: filters, blank focus, quick-upload back, storefront back',
-        wtgAll === 8 && wtgGov > 0 && wtgGov < 8 && chatFocused && quickVis && backWelcome && backSf,
-        `all=${wtgAll}, gov=${wtgGov}, focus=${chatFocused}, quick=${quickVis}, back=${backWelcome}, sf=${backSf}`,
+        'Welcome Gallery & Navigation: Blank Project first-slot above fold across filters, quick-upload back, storefront back',
+        wtgAllTemplates === 8 &&
+          wtgGovTemplates > 0 &&
+          wtgGovTemplates < 8 &&
+          blankAboveFoldAll.isFirstSlot &&
+          blankAboveFoldAll.cardVisibleAboveFold &&
+          headerOk &&
+          blankPresentInGov &&
+          quickVis &&
+          backWelcome &&
+          backSf,
+        `templates=${wtgAllTemplates}, gov=${wtgGovTemplates}, firstSlot=${blankAboveFoldAll.isFirstSlot}, aboveFold=${blankAboveFoldAll.cardVisibleAboveFold} (${blankAboveFoldAll.cardTop}-${blankAboveFoldAll.cardBottom}px/${vp.height}px), headerOk=${headerOk}, inGov=${blankPresentInGov}`,
       )
 
       // ================================================================
@@ -1060,7 +1090,7 @@ async function main() {
       await page.locator('#layer-storefront').waitFor({ state: 'visible', timeout: 4000 })
       await page.locator('#btn-nav-new-project').click()
       await page.locator('#view-welcome').waitFor({ state: 'visible', timeout: 4000 })
-      await page.locator('#wtg-grid .wtg-card').nth(1).click()
+      await page.locator('#wtg-grid .wtg-card[data-template-id]').nth(1).click()
       await page.locator('#view-workroom').waitFor({ state: 'visible', timeout: 10000 })
       await page.waitForTimeout(700)
       const secondProjectId = new URL(page.url()).searchParams.get('project')
@@ -1084,6 +1114,130 @@ async function main() {
           projItemCount >= 2 &&
           switchedBackId === firstCardId,
         `proj1=${firstCardId}, proj2=${secondProjectId}, switched=${switchedBackId}, count=${projItemCount}`,
+      )
+
+      // ================================================================
+      // 11. FIRST-CLASS BLANK PROJECT WORKFLOW (0 AI TURNS, RELOAD, UPLOAD, DRAWER QUICK CREATE)
+      // ================================================================
+      if (vp.width < 1024 && (await page.locator('#workspace-canvas-pane').isVisible())) {
+        await page.locator('#btn-canvas-mobile-back').click()
+        await page.waitForTimeout(200)
+      }
+      await page.locator('#btn-projects-drawer').click()
+      await page.locator('#drawer-projects').waitFor({ state: 'visible', timeout: 3000 })
+      await page.locator('#btn-drawer-new-project').click()
+      await page.locator('#view-welcome').waitFor({ state: 'visible', timeout: 4000 })
+
+      // Click first-class Blank Project card (#btn-wtg-card-blank)
+      await page.locator('#btn-wtg-card-blank').click()
+      await page.locator('#view-workroom').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('#blank-workroom-empty').waitFor({ state: 'visible', timeout: 6000 })
+      await page.waitForTimeout(400)
+      if (opts.screenshotDir) {
+        await page.screenshot({ path: path.join(opts.screenshotDir, `blank-workroom-${vp.name}.png`) })
+      }
+
+      const blankProjectId = new URL(page.url()).searchParams.get('project')
+      const blankInitialSnap = await page.evaluate(() => {
+        const emptyEl = document.querySelector('#blank-workroom-empty')
+        const emptyText = emptyEl?.textContent || ''
+        return {
+          emptyVisible: Boolean(emptyEl && emptyEl.offsetParent !== null),
+          agentBubbles: document.querySelectorAll('#timeline .event-row.role-agent').length,
+          canvasHidden: document.querySelector('#workspace-canvas-pane')?.classList.contains('hidden') ?? true,
+          attachVisible: !document.querySelector('#lbl-composer-attach')?.classList.contains('hidden'),
+          chatFocused: document.activeElement?.id === 'chat-input',
+          hasForbiddenLeak: ['沙箱', '本单文件', 'fil_'].some((term) => emptyText.includes(term)),
+        }
+      })
+
+      // Reload and verify ?project=<blankId> persists cleanly with 0 agent bubbles
+      await page.reload({ waitUntil: 'networkidle' })
+      await page.locator('#view-workroom').waitFor({ state: 'visible', timeout: 8000 })
+      await page.locator('#blank-workroom-empty').waitFor({ state: 'visible', timeout: 6000 })
+      const blankIdAfterReload = new URL(page.url()).searchParams.get('project')
+      const agentBubblesAfterReload = await page.locator('#timeline .event-row.role-agent').count()
+
+      // Immediately upload a file into Project Space on the blank project (still 0 agent bubbles!)
+      await page.locator('#blank-space-file-input').setInputFiles({
+        name: '空白项目测试需求.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('空白项目测试上传内容', 'utf8'),
+      })
+      await page.locator('#composer-staged-bar').waitFor({ state: 'visible', timeout: 8000 })
+      await page.waitForTimeout(300)
+      const blankAfterUploadSnap = await page.evaluate(() => ({
+        stagedText: document.querySelector('#composer-staged-bar')?.textContent || '',
+        fileStatusText: document.querySelector('.blank-workroom-file-status')?.textContent || '',
+        agentBubbles: document.querySelectorAll('#timeline .event-row.role-agent').length,
+      }))
+
+      record(
+        vp.name,
+        'Blank Project: 1-click create, reload persistence, 0 AI turns, clean empty workroom & immediate upload',
+        Boolean(blankProjectId) &&
+          blankProjectId !== firstCardId &&
+          blankIdAfterReload === blankProjectId &&
+          blankInitialSnap.emptyVisible &&
+          blankInitialSnap.agentBubbles === 0 &&
+          blankInitialSnap.canvasHidden &&
+          blankInitialSnap.attachVisible &&
+          blankInitialSnap.chatFocused &&
+          !blankInitialSnap.hasForbiddenLeak &&
+          agentBubblesAfterReload === 0 &&
+          blankAfterUploadSnap.stagedText.includes('1 份新资料') &&
+          blankAfterUploadSnap.fileStatusText.includes('1 份材料') &&
+          blankAfterUploadSnap.agentBubbles === 0,
+        JSON.stringify({
+          blankProjectId,
+          blankIdAfterReload,
+          blankInitialSnap,
+          agentBubblesAfterReload,
+          stagedChip: blankAfterUploadSnap.stagedText.trim(),
+          fileStatus: blankAfterUploadSnap.fileStatusText.trim(),
+          uploadAgentBubbles: blankAfterUploadSnap.agentBubbles,
+        }),
+      )
+
+      // Verify footer #btn-welcome-blank also creates a real blank project (not a dead toast!)
+      await page.locator('#btn-projects-drawer').click()
+      await page.locator('#drawer-projects').waitFor({ state: 'visible', timeout: 3000 })
+      await page.locator('#btn-drawer-new-project').click()
+      await page.locator('#view-welcome').waitFor({ state: 'visible', timeout: 4000 })
+      await page.locator('#btn-welcome-blank').click()
+      await page.locator('#view-workroom').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('#blank-workroom-empty').waitFor({ state: 'visible', timeout: 6000 })
+      const footerBlankId = new URL(page.url()).searchParams.get('project')
+
+      // Verify Project Drawer quick "+ 空白项目" (#btn-drawer-new-blank) creates a blank project in 1 click
+      await page.locator('#btn-projects-drawer').click()
+      await page.locator('#drawer-projects').waitFor({ state: 'visible', timeout: 3000 })
+      await page.waitForTimeout(380)
+      if (opts.screenshotDir) {
+        await page.screenshot({ path: path.join(opts.screenshotDir, `drawer-blank-${vp.name}.png`) })
+      }
+      await page.locator('#btn-drawer-new-blank').click()
+      await page.locator('#view-workroom').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('#blank-workroom-empty').waitFor({ state: 'visible', timeout: 6000 })
+      await page.waitForTimeout(300)
+      const drawerBlankId = new URL(page.url()).searchParams.get('project')
+      const drawerBlankSnap = await page.evaluate(() => ({
+        drawerHidden: document.querySelector('#drawer-projects')?.classList.contains('hidden') ?? false,
+        emptyVisible: Boolean(document.querySelector('#blank-workroom-empty')?.offsetParent !== null),
+        agentBubbles: document.querySelectorAll('#timeline .event-row.role-agent').length,
+      }))
+
+      record(
+        vp.name,
+        'Blank Project: #btn-welcome-blank footer & #btn-drawer-new-blank quick create',
+        Boolean(footerBlankId) &&
+          footerBlankId !== blankProjectId &&
+          Boolean(drawerBlankId) &&
+          drawerBlankId !== footerBlankId &&
+          drawerBlankSnap.drawerHidden &&
+          drawerBlankSnap.emptyVisible &&
+          drawerBlankSnap.agentBubbles === 0,
+        `footerBlankId=${footerBlankId}, drawerBlankId=${drawerBlankId}, snap=${JSON.stringify(drawerBlankSnap)}`,
       )
 
       record(vp.name, 'Zero console/page errors during entire audit', pageErrors.length === 0, pageErrors.join(' ; '))
