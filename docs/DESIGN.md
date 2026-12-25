@@ -367,15 +367,52 @@ Every PR and visual audit MUST verify **ZERO** occurrences of all 12 prohibited 
 
 ## 8. Supplemental Views & Production Edge-State Addenda (Design QA Gate)
 
-`@supplemental-designer` and `@ux-edge-designer` jointly act as **Visual & Design QA Gatekeepers** on all Wave 2 frontend builds before merge. All secondary and edge-state surfaces inherit Sections 1–7 verbatim (0 `backdrop-filter`, 0 native `window.confirm()`, 0 Obsidian panels, 40%+ porcelain whitespace):
+`@supplemental-designer` and `@ux-edge-designer` jointly act as **Visual & Design QA Gatekeepers** on all Wave 2 frontend builds before merge. All secondary and edge-state surfaces inherit Sections 1–7 verbatim (0 `backdrop-filter`, 0 native `window.confirm()`, 0 Obsidian panels, 40%+ porcelain whitespace).
 
-- **Addendum A — Supplemental File Previews & Delivery / Account Surfaces** (`art-supplemental-file-previews.html`, `art-supplemental-delivery-versions.html` by `@supplemental-designer`):
-  - Non-Word Previews inside Left `60%` Canvas: PDF (fixed-ratio stacked sheets + sticky zoom bar), Image/Scan (porcelain desk + zoom/rotate/fit), Excel/CSV (serene hairline grid + bottom sheet tabs), Markdown/Code reader.
-  - Version History & Diff (non-modal timeline + red/green textual diff + safe non-destructive 1-click restore), Delivery Close-Out Sheet (checklist + export links → transitions cleanly to `R1` inline `1–5` rating), Minimal Account Popover (anchored to Topbar `L` monogram).
-- **Addendum B — Production Edge-States & Resilience UX** (`art-supplemental-edge-states.html` by `@ux-edge-designer`):
-  - SSE disconnect whisper bar (`SSE 连接中断 · 正在重连 (2s)…`), in-place `C3` Stop (`■`) vs Send/Queue (`↑`) orb swap with zero layout jump, inline `S2-D` retry row (`✕ 本轮生成中断 · 点击重试`).
-  - Partial batch upload failure + per-file retry in Personal Space, anchored porcelain micro-confirmations (replacing native `window.confirm()`), calm zero-match search state.
-  - `1280×800` compact laptop responsive geometry (`196px` rail / auto-fit A4 / unclipped `A3-L1` & `Q3`).
-  - Async cross-project background notification whisper dot + 4s auto-dismiss porcelain toast.
+### 8.1 Addendum A — Non-Word File Previews, Version History, Delivery Close-Out & Account Popover (Verified @ `1440×900`)
 
-*(Detailed pixel measurements from Addendum A and Addendum B will be appended here as soon as both designers publish their verified PNGs.)*
+> **Source Prototypes**: `art-supplemental-file-previews.html` (`?view=pdf|image|sheet|markdown|code`) & `art-supplemental-delivery-versions.html` (`?view=versions|delivery|account`).
+
+1. **Shared `36px` Sticky Viewer Sub-Toolbar (`.viewer-bar`)**:
+   - Sibling to the A4 zoom bar: `height: 36px; padding: 0 16px; background: #FAF9FC; border-bottom: 1px solid var(--line-hair)`.
+   - Left: bold filename (`font-weight: 630; color: #151320`) + faint mono metadata (`10.3px`).
+   - Right: live indicator + `#EFEBF6` `border-radius: 7px` zoom/mode pill container (`z-btn` `21px` height).
+2. **PDF Preview (`previewKind: "pdf"`)**:
+   - Rigid virtualized fixed-ratio stacked `794×1123` pages (identical `transform: scale(s)` engine to A4 Doc, `gap: 22px`, `padding: 20px 20px 44px`).
+   - Left `34px` mono page-number gutter (`P.19`, active page `#5B4D96` bold); sticky `36px` zoom bar (`− / % / + / 适配宽度`) + scroll page indicator.
+3. **Image / Scan Preview (`previewKind: "image"`)**:
+   - Centered elevated `#FFFFFF` porcelain mat (`border: 1px solid #EAE7F3; border-radius: 10px; padding: 14px; box-shadow: 0 2px 6px rgba(21,19,32,0.04), 0 20px 44px -26px rgba(21,19,32,0.24)`) on `#F6F5F9` desk (`padding: 26px 28px 30px`).
+   - Quiet `36px` toolbar: `− / % / + | 适配 | ↻ 旋转` (`90deg` CSS transform; ZERO bloated photo-editor chrome).
+   - Whisper 1-line OCR caption below mat (`6px` `#247A5E` dot + collapsible `#FFFFFF` OCR text drawer).
+   - When opened from `个人空间`, Topbar strictly hides project `导出` / `交付终稿` buttons.
+4. **Excel / CSV Sheet Preview (`previewKind: "spreadsheet"`)**:
+   - Zero green Excel-clone chrome! Single elevated `#FFFFFF` `.sheet-card` (`border: 1px solid #EAE7F3; border-radius: 10px`) inside `18px 20px 20px` `#F6F5F9` desk.
+   - Dual sticky header rows: `24px` mono column letters (`A`–`G`, `#FAF9FC`, active column `#5B4D96` on `#F5F2FB`) + `34px` column headers (`#F8F7FC`, bottom `1.5px solid rgba(43,37,66,0.14)`).
+   - `30px` mono row-number gutter (`#FAF9FC`), `36px` tabular-num data rows (`border: 1px solid rgba(43,37,66,0.055)`), Twilight Indigo focus cell (`#F6F3FC`, `inset 0 0 0 1.5px #5B4D96`, `#3D3073`), amber callout cell (`#FFFDF8` / `#8A500E`), total row (`#FAF9FC`, top `1.5px`).
+   - `38px` bottom sheet-tab bar (`#FAF9FC`, active tab `#FFFFFF` with `border-top: 2px solid #5B4D96`) + right-aligned mono selection summary (`SUM` / `COUNT`).
+5. **Markdown & Code Reader (`previewKind: "markdown" | "code"`)**:
+   - `604px` `#FFFFFF` `.md-porcelain` / `.code-full-sheet` (`border-radius: 12px; padding: 26px 36px 30px`) on `#F6F5F9` desk.
+   - Light porcelain code card (`.code-card`: `#FAF9FC` `31px` header with filename + ghost `复制` button, `#FFFFFF` body in `Cascadia Mono` `11.6px`, `38px` line-number gutter `#B4AFC4`, restrained light syntax tokens: keywords `#5B4D96`, strings `#1E7458`, numbers `#2E788A`, comments `#8F8AA3` italic).
+6. **Non-Modal Version History & Diff (`版本记录`)**:
+   - Triggered by clicking Topbar version tag (`v0.3`), doc subbar version chip, or `README.md` version link — auto-collapses repo tree rail and splits Left `60%` into:
+     - Left `240px` timeline rail (`#FAF9FC`): vertical `1px` `#EAE7F3` spine, `7px` status dots (`#15803D` current, `#5B4D96` selected, hollow `#9893AA` past), mono version code + `+N/-M` diff stats (`#15803D` / `#9F2D42`).
+     - Right diff stage (`#F6F5F9`): `42px` sticky diff bar (`v2.3 → v2.4`, `内联对比 | 逐行对比` switch, `恢复此版本` hairline pill) + `576px` porcelain diff sheet.
+     - Diff tokens: deletions `#FDF1F3` / `#9F2D42` strikethrough (`2px` `#C6556A` left bar in line mode); additions `#ECF9F1` / `#12613A` bold (`2px` `#2A9261` left bar in line mode).
+     - **Safe Non-Modal Inline 1-Click Restore Bar**: Clicking `恢复此版本` reveals an inline `#FFFFFF` strip (`border-left: 3px solid #5B4D96`) directly above the diff sheet (`确认恢复为 v2.5`, explicitly retaining `v2.4` immutably; ZERO `window.confirm()`!).
+7. **Delivery Close-Out Sheet (`交付终稿` → `R1` Inline Rating Transition)**:
+   - Clicking Topbar `交付终稿` opens a calm `594px` `#FFFFFF` `终稿交付确认单` inside Left `60%` (zero full-screen celebration confetti or blocking modal!).
+   - Structure: green dot kicker (`交付就绪`) + `返回主文档` link, `21px` serif title, hairline-separated pre-delivery checklist (`✓` `#15803D` checks + `6.5px` `#B47120` amber pending notice), direct export file rows (`.docx` / `.pdf` / `.zip` with whisper `#5B4D96` download action), footer with `确认交付并归档` `#151320` pill.
+   - Confirming delivery transitions session state to `已交付` (`#ECF9F1` / `#15803D` pill) and automatically reveals the founder-locked **`R1` inline `1–5` rating prompt above `C3`** (posting to `POST /api/feedback/rating` with `trigger: "delivery_closeout"`).
+8. **Minimal Account Popover (Topbar `L` Monogram)**:
+   - Fixed solid `#FFFFFF` popover (`top: 56px; right: 18px; width: 288px; border: 1px solid rgba(43,37,66,0.14); border-radius: 12px; box-shadow: 0 6px 16px -6px rgba(21,19,32,0.08), 0 22px 48px -20px rgba(21,19,32,0.24)` — **ZERO `backdrop-filter`**).
+   - Active `L` trigger receives `#FFFFFF` fill + `#5B4D96` border + `0 0 0 3px rgba(91,77,150,0.14)` ring.
+   - Sections separated by `1px solid #EFEBF5`:
+     1. Identity header (`36px` monogram, display name, mono email, `5.5px` `#15803D` bound AgentRouter status dot).
+     2. Plan & Swarm entitlement row (plan name + calm `#F3F0FA` `#3D3073` pill e.g. `专家团协同已开启`, zero spammy upsell banners).
+     3. Quota section (`3px` hairline `#EFEDF6` bar with `#5B4D96` fill + mono usage readout + quiet billing link).
+     4. Menu list (`32px` hover `#F5F3FA` rows + separator + `退出登录` hovering `#FDF1F3` / `#9F2D42`).
+
+### 8.2 Addendum B — Production Edge-States & Resilience UX (`@ux-edge-designer`)
+
+> **Source Prototype**: `art-supplemental-edge-states.html` (pending `@ux-edge-designer` verification @ `1440×900` & `1280×800`).
+- Covers: SSE disconnect whisper bar, in-place `C3` Stop (`■`) vs Send/Queue (`↑`) orb swap, inline `S2-D` retry row, Personal Space partial batch upload retry, anchored porcelain micro-confirmations (zero `window.confirm()`), zero-match search state, `1280×800` compact laptop proportions, and async cross-project background toast. *(Exact pixel measurements will be appended upon `@ux-edge-designer` `[done]`.)*
