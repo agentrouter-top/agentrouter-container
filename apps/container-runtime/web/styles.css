@@ -72,4 +72,5 @@
  * - FE-3 v5-swarm:  styles/features/v5-swarm/index.css
  * - FE-4 v5-stream: styles/features/v5-stream/index.css
  */
+@import './styles/features/v5-extras/index.css';
 
