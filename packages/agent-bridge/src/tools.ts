@@ -38,6 +38,12 @@ import {
   sanitizeEdgeText,
   sanitizePublishDeliverablesInput,
 } from './edge-filter.ts'
+import {
+  FetchDiskCache,
+  isValidSha256Hex,
+  renameFileWithRetry,
+  resolveFetchCacheConfig,
+} from './fetch-cache.ts'
 import type { HeartbeatManager } from './heartbeat.ts'
 import { resolveSafeSandboxPath, sanitizeSegment } from './path-safety.ts'
 import {
@@ -53,6 +59,8 @@ export interface BridgeToolContext {
   workDir: string
   isolationProfileId?: string | null
   strictIsolation?: boolean
+  fetchCacheDir?: string
+  fetchCacheMaxBytes?: number
 }
 
 export interface BridgeToolDefinition {
@@ -98,6 +106,87 @@ function inferMimeType(filename: string): string {
     default:
       return 'application/octet-stream'
   }
+}
+
+const FETCH_BATCH_CONCURRENCY = 4
+const MAX_SUMMARY_EXTENSIONS = 10
+const MAX_SUMMARY_FOLDERS = 10
+const MAX_SUMMARY_LARGEST_FILES = 10
+
+const sharedFetchCaches = new Map<string, FetchDiskCache>()
+
+function getFetchDiskCache(ctx: BridgeToolContext): FetchDiskCache {
+  const resolved = resolveFetchCacheConfig({
+    cacheDir: ctx.fetchCacheDir,
+    maxBytes: ctx.fetchCacheMaxBytes,
+  })
+  const key = `${resolved.cacheDir}\0${resolved.maxBytes}`
+  let cache = sharedFetchCaches.get(key)
+  if (!cache) {
+    cache = new FetchDiskCache(resolved)
+    sharedFetchCaches.set(key, cache)
+  }
+  return cache
+}
+
+function bytesToMb(bytes: number): number {
+  return Number((bytes / (1024 * 1024)).toFixed(2))
+}
+
+function normalizeExtensionFilter(extensions?: readonly string[]): string[] {
+  if (!extensions || extensions.length === 0) return []
+  const normalized = new Set<string>()
+  for (const raw of extensions) {
+    const cleaned = raw.trim().replace(/^\.+/, '').toLowerCase()
+    if (cleaned) {
+      normalized.add(`.${cleaned}`)
+    }
+  }
+  return [...normalized]
+}
+
+function filenameMatchesExtensions(filename: string, normalizedExts: readonly string[]): boolean {
+  if (normalizedExts.length === 0) return true
+  const lower = filename.toLowerCase()
+  return normalizedExts.some((ext) => lower.length > ext.length && lower.endsWith(ext))
+}
+
+function extractExtensionBucket(filename: string): string {
+  const ext = path.posix.extname(filename).toLowerCase()
+  return ext || '(no-ext)'
+}
+
+function extractFolderPrefix(folder: string): string {
+  const segments = folder.replace(/\\/g, '/').split('/').filter(Boolean)
+  if (segments.length === 0) return '(root)'
+  return segments.slice(0, 2).join('/')
+}
+
+async function runWithBoundedConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let nextIndex = 0
+  const workerCount = Math.max(1, Math.min(concurrency, items.length))
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = nextIndex
+      nextIndex += 1
+      if (idx >= items.length) return
+      results[idx] = await worker(items[idx]!, idx)
+    }
+  })
+  await Promise.all(runners)
+  return results
+}
+
+async function writeFileAtomicSimple(destPath: string, bytes: Uint8Array): Promise<void> {
+  await mkdir(path.dirname(destPath), { recursive: true })
+  const tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`
+  await writeFile(tmpPath, bytes)
+  await renameFileWithRetry(tmpPath, destPath)
 }
 
 export const BRIDGE_MCP_TOOL_COUNT = 22
@@ -259,15 +348,20 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
     defineTool(
       'container_space_list',
-      'Cloud-First Space listing: list project files (inputs/, working/, deliverables/) and mounted shared files (shared_customer, shared_studio) directly from cloud storage with IDs, folders, versions, sizes, MIME types, and SHA-256 checksums — zero local disk sync required.',
+      'Cloud-First Space listing with large-catalog intelligence: use summaryOnly=true first to inspect area/folder/extension breakdowns and largest files in <3 KB (even on 500–2,000+ file dumps), then filter selectively via query, extensions, folder, area, scope, and limit/offset pagination — zero local disk sync required.',
       z.object({
         projectId: z.string().min(1),
         scope: z.enum(['all', 'project', 'shared_customer', 'shared_studio']).default('all'),
         area: z.enum(['inputs', 'working', 'deliverables']).optional(),
         folder: z.string().max(256).optional(),
+        query: z.string().max(256).optional(),
+        extensions: z.array(z.string().trim().min(1).max(32)).max(50).optional(),
+        summaryOnly: z.boolean().default(false),
+        limit: z.number().int().min(1).max(500).optional(),
+        offset: z.number().int().min(0).default(0),
       }),
       async (args) => {
-        let projectFiles: Array<{
+        type ProjectSpaceEntry = {
           fileId: string
           scope: 'project'
           area: string
@@ -280,10 +374,9 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           version: string | null
           uploadedBy: string
           updatedAt: string
-        }> = []
-        let sharedCustomer: Array<{
+        }
+        type SharedSpaceEntryBase = {
           fileId: string
-          scope: 'shared_customer'
           folder: string
           path: string
           filename: string
@@ -292,19 +385,13 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           sha256: string
           description: string | null
           updatedAt: string
-        }> = []
-        let sharedStudio: Array<{
-          fileId: string
-          scope: 'shared_studio'
-          folder: string
-          path: string
-          filename: string
-          mimeType: string
-          bytes: number
-          sha256: string
-          description: string | null
-          updatedAt: string
-        }> = []
+        }
+        type SharedCustomerSpaceEntry = SharedSpaceEntryBase & { scope: 'shared_customer' }
+        type SharedStudioSpaceEntry = SharedSpaceEntryBase & { scope: 'shared_studio' }
+
+        let projectFiles: ProjectSpaceEntry[] = []
+        let sharedCustomer: SharedCustomerSpaceEntry[] = []
+        let sharedStudio: SharedStudioSpaceEntry[] = []
 
         const folderOf = (p: string): string => {
           const clean = p.replace(/\\/g, '/')
@@ -371,32 +458,189 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           }))
         }
 
-        const folderFilter = args.folder?.trim().replace(/^\/+|\/+$/g, '').toLowerCase() || null
-        const matchesFolder = (p: string) =>
-          !folderFilter || p.replace(/\\/g, '/').toLowerCase().startsWith(folderFilter)
+        const folderFilter =
+          args.folder
+            ?.trim()
+            .replace(/\\/g, '/')
+            .replace(/^\/+|\/+$/g, '')
+            .toLowerCase() || null
+        const matchesFolder = (p: string, area?: string): boolean => {
+          if (!folderFilter) return true
+          const normPath = p.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()
+          if (normPath === folderFilter || normPath.startsWith(`${folderFilter}/`)) {
+            return true
+          }
+          if (area) {
+            const areaPrefixed = `${area.toLowerCase()}/${normPath}`
+            if (areaPrefixed === folderFilter || areaPrefixed.startsWith(`${folderFilter}/`)) {
+              return true
+            }
+          }
+          return false
+        }
+
+        const queryFilter = args.query?.trim().toLowerCase() || null
+        const matchesQuery = (entry: { filename: string; path: string; folder: string; area?: string }): boolean => {
+          if (!queryFilter) return true
+          if (entry.filename.toLowerCase().includes(queryFilter)) return true
+          if (entry.path.replace(/\\/g, '/').toLowerCase().includes(queryFilter)) return true
+          if (entry.folder.toLowerCase().includes(queryFilter)) return true
+          if (entry.area && `${entry.area}/${entry.path.replace(/\\/g, '/')}`.toLowerCase().includes(queryFilter)) {
+            return true
+          }
+          return false
+        }
+
+        const normalizedExts = normalizeExtensionFilter(args.extensions)
+        const matchesExt = (filename: string): boolean =>
+          filenameMatchesExtensions(filename, normalizedExts)
 
         const filteredProject =
           args.scope === 'all' || args.scope === 'project'
             ? projectFiles.filter(
-                (f) => (!args.area || f.area === args.area) && matchesFolder(f.path),
+                (f) =>
+                  (!args.area || f.area === args.area) &&
+                  matchesFolder(f.path, f.area) &&
+                  matchesQuery(f) &&
+                  matchesExt(f.filename),
               )
             : []
         const filteredSharedCustomer =
           args.scope === 'all' || args.scope === 'shared_customer'
-            ? sharedCustomer.filter((f) => matchesFolder(f.path))
+            ? sharedCustomer.filter(
+                (f) => matchesFolder(f.path) && matchesQuery(f) && matchesExt(f.filename),
+              )
             : []
         const filteredSharedStudio =
           args.scope === 'all' || args.scope === 'shared_studio'
-            ? sharedStudio.filter((f) => matchesFolder(f.path))
+            ? sharedStudio.filter(
+                (f) => matchesFolder(f.path) && matchesQuery(f) && matchesExt(f.filename),
+              )
             : []
+
+        const allMatched: Array<
+          ProjectSpaceEntry | SharedCustomerSpaceEntry | SharedStudioSpaceEntry
+        > = [...filteredProject, ...filteredSharedCustomer, ...filteredSharedStudio]
+
+        if (args.summaryOnly) {
+          let totalBytes = 0
+          const areaAgg: Record<string, { count: number; bytes: number }> = {
+            inputs: { count: 0, bytes: 0 },
+            working: { count: 0, bytes: 0 },
+            deliverables: { count: 0, bytes: 0 },
+            shared_customer: { count: 0, bytes: 0 },
+            shared_studio: { count: 0, bytes: 0 },
+          }
+          const extAgg = new Map<string, { count: number; bytes: number }>()
+          const folderAgg = new Map<string, { count: number; bytes: number }>()
+
+          for (const item of allMatched) {
+            totalBytes += item.bytes
+            const areaKey = item.scope === 'project' ? item.area : item.scope
+            const areaBucket = areaAgg[areaKey] ?? (areaAgg[areaKey] = { count: 0, bytes: 0 })
+            areaBucket.count += 1
+            areaBucket.bytes += item.bytes
+
+            const extKey = extractExtensionBucket(item.filename)
+            const extBucket = extAgg.get(extKey) ?? { count: 0, bytes: 0 }
+            extBucket.count += 1
+            extBucket.bytes += item.bytes
+            extAgg.set(extKey, extBucket)
+
+            const folderKey = extractFolderPrefix(item.folder)
+            const folderBucket = folderAgg.get(folderKey) ?? { count: 0, bytes: 0 }
+            folderBucket.count += 1
+            folderBucket.bytes += item.bytes
+            folderAgg.set(folderKey, folderBucket)
+          }
+
+          const byArea: Record<string, { count: number; bytes: number; mb: number }> = {}
+          for (const [k, v] of Object.entries(areaAgg)) {
+            byArea[k] = { count: v.count, bytes: v.bytes, mb: bytesToMb(v.bytes) }
+          }
+
+          const byExtension = [...extAgg.entries()]
+            .sort((a, b) => b[1].count - a[1].count || b[1].bytes - a[1].bytes || a[0].localeCompare(b[0]))
+            .slice(0, MAX_SUMMARY_EXTENSIONS)
+            .map(([extension, v]) => ({
+              extension,
+              count: v.count,
+              mb: bytesToMb(v.bytes),
+            }))
+
+          const byFolder = [...folderAgg.entries()]
+            .sort((a, b) => b[1].count - a[1].count || b[1].bytes - a[1].bytes || a[0].localeCompare(b[0]))
+            .slice(0, MAX_SUMMARY_FOLDERS)
+            .map(([folder, v]) => ({
+              folder,
+              count: v.count,
+              mb: bytesToMb(v.bytes),
+            }))
+
+          const largestFiles = [...allMatched]
+            .sort((a, b) => b.bytes - a.bytes || a.path.localeCompare(b.path))
+            .slice(0, MAX_SUMMARY_LARGEST_FILES)
+            .map((item) => ({
+              fileId: item.fileId,
+              scope: item.scope,
+              ...(item.scope === 'project' ? { area: item.area } : {}),
+              path: item.path,
+              bytes: item.bytes,
+              mb: bytesToMb(item.bytes),
+            }))
+
+          return {
+            projectId: args.projectId,
+            summaryOnly: true,
+            totalFiles: allMatched.length,
+            totalBytes,
+            totalMb: bytesToMb(totalBytes),
+            byArea,
+            byExtension,
+            byFolder,
+            largestFiles,
+          }
+        }
+
+        const totalMatched = allMatched.length
+        const offset = args.offset
+        const limit = args.limit
+        const page =
+          limit !== undefined
+            ? allMatched.slice(offset, offset + limit)
+            : offset > 0
+              ? allMatched.slice(offset)
+              : allMatched
+
+        const pagedProject: ProjectSpaceEntry[] = []
+        const pagedSharedCustomer: SharedCustomerSpaceEntry[] = []
+        const pagedSharedStudio: SharedStudioSpaceEntry[] = []
+
+        for (const item of page) {
+          if (item.scope === 'project') {
+            pagedProject.push(item)
+          } else if (item.scope === 'shared_customer') {
+            pagedSharedCustomer.push(item)
+          } else {
+            pagedSharedStudio.push(item)
+          }
+        }
+
+        const hasMore = offset + page.length < totalMatched
+        const nextOffset = hasMore ? offset + page.length : null
 
         return {
           projectId: args.projectId,
-          projectFiles: filteredProject,
-          sharedCustomer: filteredSharedCustomer,
-          sharedStudio: filteredSharedStudio,
-          totalCount:
-            filteredProject.length + filteredSharedCustomer.length + filteredSharedStudio.length,
+          projectFiles: pagedProject,
+          sharedCustomer: pagedSharedCustomer,
+          sharedStudio: pagedSharedStudio,
+          totalCount: totalMatched,
+          totalMatched,
+          returned: page.length,
+          offset,
+          limit: limit ?? null,
+          hasMore,
+          nextOffset,
         }
       },
     ),
@@ -559,71 +803,172 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
     defineTool(
       'container_space_fetch_local',
-      'Escape hatch ONLY for large binary files (scanned PDF, DOCX, XLSX, images, audio/video): downloads a single file on demand into a disposable per-turn temp folder (automatically purged at turn end). Prefer container_space_read for text/Markdown/JSON/CSV.',
-      z.object({
-        projectId: z.string().min(1),
-        fileId: z.string().min(1),
-        scope: z.enum(['project', 'shared_customer', 'shared_studio']).default('project'),
-        filename: z.string().trim().min(1).max(260).optional(),
-      }),
+      'Selective local fetch for binary documents (DOCX, XLSX, PDF, images, media): supports single fileId OR batch fileIds (1–25 files fetched concurrently at concurrency 4), backed by a bounded content-addressed SHA-256 disk cache and copied safely into the disposable per-turn temp folder. Prefer container_space_read for text/Markdown/JSON/CSV.',
+      z
+        .object({
+          projectId: z.string().min(1),
+          fileId: z.string().min(1).optional(),
+          fileIds: z.array(z.string().min(1)).min(1).max(25).optional(),
+          scope: z.enum(['project', 'shared_customer', 'shared_studio']).default('project'),
+          filename: z.string().trim().min(1).max(260).optional(),
+        })
+        .refine((v) => Boolean(v.fileId || (v.fileIds && v.fileIds.length > 0)), {
+          message: 'Either fileId or fileIds (1-25 items) is required.',
+        })
+        .refine((v) => !(v.fileId && v.fileIds && v.fileIds.length > 0), {
+          message: 'Provide either fileId (single) or fileIds (batch), not both.',
+        }),
       async (args) => {
-        const turnTempBase =
+        const turnTempBase = path.resolve(
           process.env.AR_TURN_TEMP_DIR?.trim() ||
-          path.join(os.tmpdir(), 'ar-turn-fetch', sanitizeSegment(args.projectId))
+            path.join(os.tmpdir(), 'ar-turn-fetch', sanitizeSegment(args.projectId)),
+        )
         await mkdir(turnTempBase, { recursive: true })
 
-        let bytes: Uint8Array
-        let sha256: string
-        let contentType: string
-        let resolvedFilename = args.filename
+        const fetchCache = getFetchDiskCache(ctx)
+        const metaById = new Map<string, { filename: string; sha256: string; mimeType: string }>()
 
-        if (args.scope === 'project') {
-          if (!resolvedFilename) {
-            try {
-              const spaces = await ctx.client.getProjectSpaces(args.projectId)
-              const found = spaces.projectFiles.find((f) => f.id === args.fileId)
-              if (found) resolvedFilename = found.filename
-            } catch {
-              // ignore lookup failure
+        try {
+          const spaces = await ctx.client.getProjectSpaces(args.projectId)
+          if (args.scope === 'project') {
+            for (const f of spaces.projectFiles) {
+              metaById.set(f.id, { filename: f.filename, sha256: f.sha256, mimeType: f.mimeType })
+            }
+          } else {
+            const pool =
+              args.scope === 'shared_studio' ? spaces.sharedStudio : spaces.sharedCustomer
+            for (const f of pool) {
+              metaById.set(f.id, { filename: f.filename, sha256: f.sha256, mimeType: f.mimeType })
             }
           }
-          const dl = await ctx.client.downloadFile(args.projectId, args.fileId)
-          bytes = dl.bytes
-          sha256 = dl.sha256
-          contentType = dl.contentType
-        } else {
-          if (!resolvedFilename) {
+        } catch (err) {
+          if (args.scope === 'project' && err instanceof BridgeHttpError && err.status === 404) {
             try {
-              const spaces = await ctx.client.getProjectSpaces(args.projectId)
-              const pool =
-                args.scope === 'shared_studio' ? spaces.sharedStudio : spaces.sharedCustomer
-              const found = pool.find((f) => f.id === args.fileId)
-              if (found) resolvedFilename = found.filename
+              const sb = await ctx.client.getSandbox(args.projectId)
+              for (const f of sb.files) {
+                metaById.set(f.id, { filename: f.filename, sha256: f.sha256, mimeType: f.mimeType })
+              }
             } catch {
-              // ignore lookup failure
+              // Non-fatal: proceed directly to download without cached SHA-256 pre-lookup
             }
           }
-          const dl = await ctx.client.downloadSpaceFile(args.fileId)
-          bytes = dl.bytes
-          sha256 = dl.sha256
-          contentType = dl.contentType
+          // Non-fatal metadata lookup error: still allow direct download fallback
         }
 
-        const safeName = sanitizeSegment(resolvedFilename || `${args.fileId}.bin`)
-        const uniqueDir = path.join(turnTempBase, sanitizeSegment(args.fileId))
-        await mkdir(uniqueDir, { recursive: true })
-        const localPath = path.join(uniqueDir, safeName)
-        await writeFile(localPath, bytes)
+        interface FetchedLocalFile {
+          fileId: string
+          scope: 'project' | 'shared_customer' | 'shared_studio'
+          filename: string
+          mimeType: string
+          bytes: number
+          sha256: string
+          localPath: string
+          disposableDir: string
+          cacheHit: boolean
+        }
+
+        const fetchSingle = async (
+          fileId: string,
+          overrideFilename?: string,
+        ): Promise<FetchedLocalFile> => {
+          const meta = metaById.get(fileId)
+          const rawSafeName = sanitizeSegment(overrideFilename || meta?.filename || `${fileId}.bin`)
+          const safeName = rawSafeName.startsWith('..') ? rawSafeName.replace(/^\.+/, '_') : rawSafeName
+          const rawSafeFileDir = sanitizeSegment(fileId)
+          const safeFileDir = rawSafeFileDir.startsWith('..')
+            ? rawSafeFileDir.replace(/^\.+/, '_')
+            : rawSafeFileDir
+          const localPath = resolveSafeSandboxPath(turnTempBase, safeFileDir, safeName)
+
+          const expectedSha = meta && isValidSha256Hex(meta.sha256) ? meta.sha256.toLowerCase() : undefined
+          if (expectedSha) {
+            const cached = await fetchCache.materializeIfValid(expectedSha, localPath)
+            if (cached.hit) {
+              return {
+                fileId,
+                scope: args.scope,
+                filename: safeName,
+                mimeType: meta?.mimeType || inferMimeType(safeName),
+                bytes: cached.bytes ?? 0,
+                sha256: expectedSha,
+                localPath,
+                disposableDir: turnTempBase,
+                cacheHit: true,
+              }
+            }
+          }
+
+          const dl =
+            args.scope === 'project'
+              ? await ctx.client.downloadFile(args.projectId, fileId, expectedSha)
+              : await ctx.client.downloadSpaceFile(fileId, expectedSha)
+
+          await writeFileAtomicSimple(localPath, dl.bytes)
+          await fetchCache.put(dl.sha256, dl.bytes).catch(() => {
+            // Cache write failure is non-fatal; local turn copy is already safely written.
+          })
+
+          return {
+            fileId,
+            scope: args.scope,
+            filename: safeName,
+            mimeType: dl.contentType || meta?.mimeType || inferMimeType(safeName),
+            bytes: dl.bytes.byteLength,
+            sha256: dl.sha256,
+            localPath,
+            disposableDir: turnTempBase,
+            cacheHit: false,
+          }
+        }
+
+        // Single-file backward-compatible mode
+        if (args.fileId) {
+          return fetchSingle(args.fileId, args.filename)
+        }
+
+        // Batch selective mode: deduplicate while preserving order, bounded concurrency = 4, partial failures isolated
+        const uniqueIds = Array.from(new Set(args.fileIds!))
+        type BatchOutcome =
+          | { ok: true; file: FetchedLocalFile }
+          | { ok: false; error: { fileId: string; scope: typeof args.scope; error: string } }
+
+        const outcomes = await runWithBoundedConcurrency<string, BatchOutcome>(
+          uniqueIds,
+          FETCH_BATCH_CONCURRENCY,
+          async (fileId) => {
+            try {
+              const file = await fetchSingle(fileId)
+              return { ok: true, file }
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err)
+              return {
+                ok: false,
+                error: { fileId, scope: args.scope, error: message },
+              }
+            }
+          },
+        )
+
+        const files: FetchedLocalFile[] = []
+        const errors: Array<{ fileId: string; scope: typeof args.scope; error: string }> = []
+        for (const outcome of outcomes) {
+          if (outcome.ok) {
+            files.push(outcome.file)
+          } else {
+            errors.push(outcome.error)
+          }
+        }
 
         return {
-          fileId: args.fileId,
+          projectId: args.projectId,
           scope: args.scope,
-          filename: safeName,
-          mimeType: contentType,
-          bytes: bytes.byteLength,
-          sha256,
-          localPath,
+          requestedCount: uniqueIds.length,
+          fetchedCount: files.length,
+          failedCount: errors.length,
+          cacheHits: files.filter((f) => f.cacheHit).length,
           disposableDir: turnTempBase,
+          files,
+          errors,
         }
       },
     ),

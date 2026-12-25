@@ -169,10 +169,15 @@ export function appendWorkspaceSpaceMapSection(
 
   if (inputsFiles.length > 0) {
     lines.push(
-      `- \`inputs/\` (项目资料，共 ${inputsFiles.length} 个文件${isCloudMode ? ' — use container_space_read / container_space_fetch_local' : ''})`,
+      `- \`inputs/\` (项目资料，共 ${inputsFiles.length} 个文件${isCloudMode ? ' — use container_space_list(summaryOnly: true) / container_space_read / container_space_fetch_local' : ''})`,
     )
     for (const f of inputsFiles.slice(0, 40)) {
       lines.push(fmtProjFile('inputs', f))
+    }
+    if (isCloudMode && inputsFiles.length > 40) {
+      lines.push(
+        `  - ... (${inputsFiles.length - 40} more files omitted — call \`container_space_list({ projectId, summaryOnly: true })\` or filter with \`query\` / \`extensions\` / \`folder\`)`,
+      )
     }
   } else {
     lines.push('- `inputs/` (项目资料，当前暂无文件)')
@@ -212,7 +217,7 @@ export function appendWorkspaceSpaceMapSection(
 
   if (isCloudMode) {
     lines.push(
-      '- Cloud-First MCP Access: use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` directly on cloud files; use `container_space_fetch_local` ONLY for large binary or media files.',
+      '- Cloud-First MCP Access (see workspace `AGENTS.md`): start with `container_space_list({ projectId, summaryOnly: true })` on large catalogs, filter via `query`/`extensions`/`folder`, read text via `container_space_read`, edit via `container_space_write`/`container_space_patch`, and use `container_space_fetch_local` (batch `fileIds` + SHA-256 cache) ONLY for binary/media files.',
     )
   } else {
     lines.push(
