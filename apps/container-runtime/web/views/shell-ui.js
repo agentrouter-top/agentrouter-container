@@ -426,6 +426,10 @@ export function createShellUi(ctx) {
     const storefrontEnabled = def?.canvasPolicy?.storefrontEnabled !== false
     const isWorkroom = state.viewMode === 'workroom'
     const isReturningLoggedIn = Boolean(state.me?.authenticated && !state.me?.isGuest)
+    if (typeof document !== 'undefined' && document.body?.classList) {
+      document.body.classList.toggle('is-operator-mode', Boolean(state.me?.isExplicitOperator))
+      document.body.classList.toggle('is-single-conversation', isWorkroom)
+    }
 
     // Hide noisy `< 案例展厅` in topbar for logged-in returning users inside a workroom
     // (accessible cleanly from the left drawer `#btn-drawer-back-storefront` instead).

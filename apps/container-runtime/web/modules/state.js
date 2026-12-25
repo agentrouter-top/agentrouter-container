@@ -456,6 +456,9 @@ export function deriveProjectStatusLabel(project) {
 export const NON_CHAT_EVENT_KINDS = new Set([
   'coordinator_receipt',
   'team_activity',
+  'tool_activity',
+  'cli_thought',
+  'cli_action',
   'agent_handoff',
   'agent_challenge',
   'canvas_activity',

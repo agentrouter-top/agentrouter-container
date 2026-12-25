@@ -16,8 +16,10 @@
 //   - createTeamBoardKit
 //   - sanitizeTeamBoardText
 
+import { decodeCliActivity, sanitizeActivityText } from './elements/cli-activity-stream.js'
 import * as DefaultCommerceKit from './commerce-kit.js'
 import {
+  tickLiveActivityElapsed,
   DEFAULT_STALE_WARN_MS,
   formatActivityDuration,
   normalizeActivityTraceInput,
@@ -35,10 +37,6 @@ const MAX_BOARD_POSTS = 80
 const MAX_ACTIVITY_STEPS = 24
 const MAX_TICKER_PREVIEW_CHARS = 54
 const MAX_SUMMARY_CHARS = 320
-
-// Unicode-escaped internal jargon patterns so customer UI bundles never carry literal restricted terms.
-const RESTRICTED_JARGON_RE =
-  /\u53ef\u9009\u6267\u884c\u6c99\u7bb1|\u6267\u884c\u6c99\u7bb1|\u6c99\u7bb1|\u672c\u5355\u6587\u4ef6|\u5e94\u7528\u9879\u76ee|\u4e2d\u63a7\u53f0|\u5e94\u7528\u5b58\u50a8\u8d44\u6e90/g
 
 export const TEAM_BOARD_TAG_META = Object.freeze({
   handoff: Object.freeze({ label: '交接', tone: 'handoff' }),
@@ -103,26 +101,7 @@ function truncateChars(text, maxChars) {
 }
 
 export function sanitizeTeamBoardText(raw, maxChars = MAX_SUMMARY_CHARS) {
-  if (raw === null || raw === undefined) return ''
-  let text = String(raw)
-  if (!text.trim()) return ''
-
-  text = text.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, ' ')
-  text = text.replace(/<thought\b[^>]*>[\s\S]*?<\/thought>/gi, ' ')
-  text = text.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, '')
-  text = text.replace(/\b(?:ar_brg|art|nap|whsec|ghp|gho|github_pat)_[A-Za-z0-9._-]+\b/g, '')
-  text = text.replace(/\bsk-[A-Za-z0-9._-]{8,}\b/g, '')
-  text = text.replace(/file:\/\/\/[^\s)\]>，。；！？"']+/gi, '')
-  text = text.replace(/[A-Za-z]:[/\\][^\s)\]>，。；！？"']+/g, '')
-  text = text.replace(
-    /(?:^|(?<=[\s(（"'“《]))\/(?:Users|home|tmp|var|etc|opt|app|private|root)\/[^\s)\]>，。；！？"']+/gi,
-    '',
-  )
-  text = text.replace(/\bworking\/specialists\/[^\s)\]>，。；！？"']*/gi, '')
-  text = text.replace(/\bcontainer_[a-z_]+\b/gi, '')
-  text = text.replace(RESTRICTED_JARGON_RE, '')
-  text = text.replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim()
-
+  const text = sanitizeActivityText(raw)
   if (!text) return ''
   return truncateChars(text, maxChars)
 }
@@ -327,6 +306,7 @@ export function deriveTeamBoardModel({
     if (!step || !step.stepKey || !step.label) return
     const existing = activityStepsByKey.get(step.stepKey)
     const merged = {
+      ...step,
       stepKey: step.stepKey,
       label: sanitizeTeamBoardText(step.label, 120) || '正在推进专项处理步骤…',
       status: step.status || 'running',
@@ -340,6 +320,7 @@ export function deriveTeamBoardModel({
       staleWarning: Boolean(step.staleWarning),
     }
     activityStepsByKey.set(step.stepKey, merged)
+    touchActivityTs(merged.startedAt)
     touchActivityTs(merged.lastActivityAt || merged.completedAt || merged.startedAt)
     if (merged.staleWarning || merged.status === 'warn') {
       latestStaleWarning = true
@@ -377,6 +358,17 @@ export function deriveTeamBoardModel({
     fallbackSeq += 1
     const seq = Number.isFinite(Number(rawFrame.seq)) ? Number(rawFrame.seq) : fallbackSeq
     const createdAt = String(rawFrame.createdAt || payload.timestamp || payload.updatedAt || '')
+
+    const cli = decodeCliActivity(rawFrame)
+    if (cli) {
+      const status = cli.status === 'thinking' ? 'running' : cli.status
+      upsertActivityStep({
+        ...cli, status,
+        completedAt: status === 'running' ? '' : cli.updatedAt,
+        lastActivityAt: cli.updatedAt,
+      })
+      return
+    }
 
     if (kind === 'tool_activity') {
       if (payload.collaborationMode === 'swarm' || rawFrame.collaborationMode === 'swarm') {
@@ -529,7 +521,7 @@ export function deriveTeamBoardModel({
         const cleanLabel = durMatch ? rawSummary.slice(0, durMatch.index).trim() : rawSummary
         const status = isWarn ? 'warn' : payload.status === 'done' ? 'done' : 'running'
         upsertActivityStep({
-          stepKey: String(payload.dispatchId || rawFrame.id || `ta_${seq}`),
+          stepKey: isWarn ? 'stale_warning' : String(payload.dispatchId || rawFrame.id || `ta_${seq}`),
           label: cleanLabel || rawSummary,
           status,
           startedAt: createdAt,
@@ -694,7 +686,7 @@ export function deriveTeamBoardModel({
     mode,
     active,
     hasActivity,
-    isVisible: hasActivity,
+    isVisible: hasActivity && (posts.length > 0 || roster.length > 0),
     goalTitle: goalTitle || (mode === 'swarm' ? '专家团实时协同作战' : '团队实时协同进展'),
     goalLine,
     roster,
@@ -702,6 +694,9 @@ export function deriveTeamBoardModel({
     posts,
     latestPost,
     activitySteps,
+    cliThoughts: activitySteps.filter((s) => s.kind === 'cli_thought')
+      .map((s) => ({ ...s, status: s.status === 'running' ? 'thinking' : s.status })),
+    cliActions: activitySteps.filter((s) => s.kind === 'cli_action'),
     nonWarnActivitySteps,
     completedActivitySteps,
     hasRunningActivityStep,
@@ -840,7 +835,7 @@ function renderPostCard(post) {
 
 /**
  * Render Slide-Over Live Team Board Drawer (`#team-board-drawer-host`).
- * Strictly createElement + textContent ONLY (ZERO innerHTML).
+ * Strictly createElement + textContent ONLY.
  */
 export function renderTeamBoardDrawer(
   hostEl,
@@ -1226,19 +1221,7 @@ export function createTeamBoardKit({
     }
     if (livenessTickTimer) return
     livenessTickTimer = setInterval(() => {
-      if (!lastModel.active && !lastModel.hasRunningActivityStep) {
-        stopLivenessTick()
-        return
-      }
-      renderLiveActivityTrace(activityTraceEl, lastModel, {
-        expanded: isActivityExpanded,
-        nowMs: Date.now(),
-        staleThresholdMs,
-        onToggleExpand: (next) => {
-          isActivityExpanded = Boolean(next)
-          renderAll()
-        },
-      })
+      tickLiveActivityElapsed(activityTraceEl, { nowMs: Date.now(), staleThresholdMs })
     }, 1000)
     livenessTickTimer.unref?.()
   }

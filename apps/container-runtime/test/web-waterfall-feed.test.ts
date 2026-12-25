@@ -30,6 +30,8 @@ import {
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/kit/elements/waterfall-feed.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
+import { buildProjectOverviewModel } from '../web/kit/elements/project-panorama.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
 import { createTimelineRenderer } from '../web/views/timeline-renderer.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { renderFormattedText } from '../web/views/workroom-view.js'
@@ -270,6 +272,80 @@ describe('Wave P4 — Reusable Borderless CLI Waterfall Stream Element', () => {
       expect(depth).toBeGreaterThanOrEqual(0)
     }
     expect(depth).toBe(0)
+  })
+
+  it('coalesces direct and SSE updates into safe native thought and category disclosures', () => {
+    const env = installMiniEnv()
+    try {
+      const thought = {
+        kind: 'cli_thought', turnKey: 'turn', thoughtId: 't', status: 'thinking', summary: '正在核对',
+      }
+      const reads = ['目录', '草稿', '说明', '清单'].map((target, i) => ({
+        kind: 'cli_action', turnKey: 'turn', actionId: String(i), category: 'read',
+        verb: '查阅', target, status: 'done', durationMs: 400,
+      }))
+      const wire = { kind: 'team_activity', waveId: 'turn', status: 'done' }
+      const feed: MiniElement = createWaterfallFeed({ items: [
+        thought,
+        { payload: { ...wire, taskType: 'cli_thought', dispatchId: 't', targetScope: 'ms:65000',
+          targetSection: '已核对版本', summary: '保留最新版 <think>private</think> /home/demo/private' } },
+        ...reads,
+        { payload: { ...wire, taskType: 'cli_action', dispatchId: '3', targetScope: 'read|查阅|1200',
+          targetSection: '清单', summary: '查阅 清单\n核对 <img src=x> Bearer fake-token C:\\Users\\demo\\private' } },
+        { ...reads[0], category: 'search', actionId: 's', verb: '搜索' },
+        { ...reads[0], actionId: 'last' },
+      ] })
+      const rows = feed.queryByClass('cli-disclosure')
+      expect(rows.map((row) => row.className)).toEqual([
+        'cli-disclosure cli-thought', 'cli-disclosure cli-read',
+        'cli-disclosure cli-search', 'cli-disclosure cli-read',
+      ])
+      for (const row of rows) {
+        expect(row.tagName).toBe('DETAILS')
+        expect(row.children[0]?.tagName).toBe('SUMMARY')
+      }
+      expect(rows[0]!.children[0]?.textContent).toContain('思考了 1m 5s')
+      expect(rows[0]!.queryByClass('cli-detail')[0]?.textContent).toBe('保留最新版')
+      expect(rows[1]!.children[0]?.textContent).toMatch(/●\s*查阅 4 份文件\s*\(\+1 · 草稿 · 说明 · 清单\)/)
+      expect(rows[1]!.queryByClass('cli-item')).toHaveLength(4)
+      expect(rows[1]!.queryByClass('cli-duration')[3]?.textContent).toBe('1.2s')
+      expect(rows[1]!.queryByClass('cli-item-detail')[0]?.textContent).toBe('核对 <img src=x>')
+      expect(feed.findAll((node) => node.tagName === 'IMG')).toHaveLength(0)
+      expect(feed.textContent).not.toMatch(/private|Bearer|fake-token|Users|\/home/)
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('suppresses only default frontdesk headers in the CLI variant', async () => {
+    const env = installMiniEnv()
+    try {
+      const feed: MiniElement = createWaterfallFeed({ items: [
+        { text: '一' }, { text: '二', senderName: '专属顾问' },
+        { text: '三', senderName: '协调员' }, { text: '四', lane: 'worker' },
+      ] })
+      expect(feed.queryByClass('wf-beat-header')).toHaveLength(4)
+      const defaults = feed.queryByClass('is-frontdesk-default')
+      expect(defaults).toHaveLength(2)
+      expect(defaults[1]?.classList.contains('is-continuation')).toBe(true)
+      const css = await readFile(path.join(WEB_DIR, 'styles/features/workroom/waterfall-feed.css'), 'utf8')
+      expect(css).toMatch(/\.wf-variant-cli-waterfall \.event-sender-row\.is-frontdesk-default\s*\{\s*display:\s*none/)
+      applyWaterfallVariant(feed, 'editorial-cards')
+      expect(feed.classList.contains('wf-variant-cli-waterfall')).toBe(false)
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('reuses the overview across ticks and invalidates an in-place change in the middle', () => {
+    const files = Array.from({ length: 356 }, (_, i) => ({ id: String(i), filename: i + '.pdf', bytes: 10 }))
+    const first = buildProjectOverviewModel(files)
+    expect(buildProjectOverviewModel(files)).toBe(first)
+    files[172]!.bytes = 110
+    const next = buildProjectOverviewModel(files)
+    expect(next.totalBytes).toBe(3660)
+    expect(next.notableFiles[0].id).toBe('172')
+    expect(buildProjectOverviewModel(files)).toBe(next)
   })
 
   it('renders standalone switchable Waterfall Feed (cli-waterfall & editorial-cards), groups consecutive beats, interleaves action beats, and prevents XSS', () => {

@@ -358,6 +358,33 @@ export function isAutoVoicePlaceholderBody(body, attachments) {
 }
 
 export function createWorkroomView(ctx) {
+  let lastCanvasTabsSig = ''
+  let lastCanvasContextSig = ''
+  let lastStudioDrawerSig = ''
+  let lastCanvasTabsResult = null
+
+  function computeFilesFastSignature(list) {
+    if (!Array.isArray(list) || list.length === 0) return '0'
+    const first = list[0]
+    const last = list[list.length - 1]
+    const mid = list[list.length >> 1]
+    return `${list.length}:${first?.id || ''}:${first?.sha256 || ''}:${first?.path || ''}:${mid?.id || ''}:${mid?.bytes ?? ''}:${last?.id || ''}:${last?.sha256 || ''}:${last?.path || ''}:${last?.version || ''}`
+  }
+
+  function computeCanvasTabsSignature(canUpgradePlan) {
+    const projs = Array.isArray(state.projects) ? state.projects : []
+    const projPart = projs
+      .map((p) => `${p?.id || ''}:${p?.title || ''}:${p?.status || ''}:${p?.archivedAt || ''}:${p?.purgedAt || ''}`)
+      .join('|')
+    const q = state.projectQuota
+    const quotaPart = q ? `${q.activeCount}:${q.archivedCount}:${q.maxActiveProjects}:${q.exempt ? 1 : 0}` : ''
+    const updatedPart = Object.keys(state.previewUpdatedProjectIds || {}).sort().join(',')
+    const errPart = state.previewLimitError
+      ? `${state.previewLimitError.activeCount || ''}:${state.previewLimitError.maxActiveProjects || ''}:${state.previewLimitError.message || ''}`
+      : ''
+    return `${state.viewMode}:${getPreviewProjectId() || ''}:${getChatProjectId() || ''}:${state.previewShowArchived ? 1 : 0}:${canUpgradePlan ? 1 : 0}:${quotaPart}:${updatedPart}:${errPart}:${projPart}`
+  }
+
   function renderTeamOpsSurfaces() {
     if (!state.activeProject || state.viewMode !== 'workroom') {
       renderLiveTeamBar(el('live-team-bar'), { specialists: [] })
@@ -436,13 +463,18 @@ export function createWorkroomView(ctx) {
     return teamState
   }
 
-  function renderCanvasProjectTabs() {
+  function renderCanvasProjectTabs({ force = false } = {}) {
     const stripEl = el('canvas-project-tabs')
     if (!stripEl) return null
     const canUpgradePlan = Boolean(
       ctx.commerceKit?.getCapabilities?.()?.billingEnabled ?? isBillingEnabled(state.definition),
     )
-    return renderProjectPreviewStrip(stripEl, {
+    const nextSig = computeCanvasTabsSignature(canUpgradePlan)
+    if (!force && nextSig === lastCanvasTabsSig && stripEl.childNodes.length > 0) {
+      return lastCanvasTabsResult
+    }
+    lastCanvasTabsSig = nextSig
+    lastCanvasTabsResult = renderProjectPreviewStrip(stripEl, {
       projects: state.projects,
       projectQuota: state.projectQuota,
       previewProjectId: getPreviewProjectId(),
@@ -476,18 +508,19 @@ export function createWorkroomView(ctx) {
       },
       onToggleShowArchived: (nextShow) => {
         state.previewShowArchived = Boolean(nextShow)
-        renderCanvasProjectTabs()
+        renderCanvasProjectTabs({ force: true })
       },
       onUpgradePlan: () => {
         state.previewLimitError = null
-        renderCanvasProjectTabs()
+        renderCanvasProjectTabs({ force: true })
         void ctx.openCreditsModal?.('wallet')
       },
       onDismissLimitError: () => {
         state.previewLimitError = null
-        renderCanvasProjectTabs()
+        renderCanvasProjectTabs({ force: true })
       },
     })
+    return lastCanvasTabsResult
   }
 
   function syncWorkroomPhaseBadge(proj = getChatProject() || state.activeProject) {
@@ -561,19 +594,39 @@ export function createWorkroomView(ctx) {
       getPreviewProjectId() && getChatProjectId() && getPreviewProjectId() !== getChatProjectId(),
     )
 
-    ctx.workspaceCanvas?.setProjectContext({
-      definition: state.definition,
-      project: previewProj,
-      chatProjectId: getChatProjectId(),
-      isExplicitOperator: Boolean(state.me?.isExplicitOperator),
-      files: previewFiles,
-      events: isDetached ? [] : state.events,
-      sharedSpaces: state.sharedSpaces,
-      annotations: previewAnns,
-      annotationPresets: state.definition?.annotationPresets,
-      masterDoc: state.previewMasterDoc !== undefined ? state.previewMasterDoc : undefined,
-      preserveOpenOnSwitch: isDetached,
-    })
+    const canvasCtxSig = [
+      state.definition?.id || '',
+      previewProj?.id || '',
+      previewProj?.updatedAt || '',
+      previewProj?.archivedAt || '',
+      previewProj?.status || '',
+      getChatProjectId() || '',
+      isDetached ? 1 : 0,
+      state.me?.isExplicitOperator ? 1 : 0,
+      computeFilesFastSignature(previewFiles),
+      isDetached ? 0 : `${(state.events || []).length}:${state.events?.[state.events.length - 1]?.seq || 0}`,
+      `${(previewAnns || []).length}:${previewAnns?.[previewAnns.length - 1]?.status || ''}`,
+      `${state.sharedSpaces?.customerFiles?.length || 0}:${state.sharedSpaces?.studioFiles?.length || 0}`,
+      state.previewMasterDoc?.docId || (state.previewMasterDoc === null ? 'null' : 'undef'),
+      state.previewMasterDoc?.version || '',
+    ].join('|')
+
+    if (canvasCtxSig !== lastCanvasContextSig) {
+      lastCanvasContextSig = canvasCtxSig
+      ctx.workspaceCanvas?.setProjectContext({
+        definition: state.definition,
+        project: previewProj,
+        chatProjectId: getChatProjectId(),
+        isExplicitOperator: Boolean(state.me?.isExplicitOperator),
+        files: previewFiles,
+        events: isDetached ? [] : state.events,
+        sharedSpaces: state.sharedSpaces,
+        annotations: previewAnns,
+        annotationPresets: state.definition?.annotationPresets,
+        masterDoc: state.previewMasterDoc !== undefined ? state.previewMasterDoc : undefined,
+        preserveOpenOnSwitch: isDetached,
+      })
+    }
     renderCanvasProjectTabs()
     ctx.updateOpenCanvasButton()
     ctx.updateSpaceTriggerBadges()
@@ -590,7 +643,23 @@ export function createWorkroomView(ctx) {
     })
 
     const teamState = renderTeamOpsSurfaces()
-    ctx.renderCurrentStudioDrawer()
+    const drawerIsOpen =
+      typeof ctx.isStudioDrawerOpen === 'function' ? ctx.isStudioDrawerOpen() : true
+    if (drawerIsOpen) {
+      const drawerSig = [
+        previewProj?.id || '',
+        previewProj?.status || '',
+        computeFilesFastSignature(previewFiles),
+        (state.uploadingFiles || []).length,
+        state.studioStatus?.state || '',
+        state.studioStatus?.updatedAt || '',
+        state.activeCanvasFileId || '',
+      ].join('|')
+      if (drawerSig !== lastStudioDrawerSig) {
+        lastStudioDrawerSig = drawerSig
+        ctx.renderCurrentStudioDrawer()
+      }
+    }
     ctx.ensureFallbackPolling()
     return teamState
   }

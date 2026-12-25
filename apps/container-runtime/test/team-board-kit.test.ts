@@ -14,6 +14,10 @@ import {
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/kit/team-board-kit.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
+import { deriveTeamState } from '../web/modules/team-ops.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { tickLiveActivityElapsed } from '../web/kit/elements/activity-trace.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
 import { createCommerceKit } from '../web/kit/commerce-kit.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -68,7 +72,10 @@ class MiniElement {
   parentNode: MiniElement | null = null
   classList = new MiniClassList()
   private listeners = new Map<string, Array<(e: unknown) => void>>()
-  private _text = ''
+
+  get firstChild(): MiniElement | MiniTextNode | null {
+    return this.childNodes[0] ?? null
+  }
 
   constructor(tagName = 'DIV') {
     this.tagName = tagName.toUpperCase()
@@ -80,12 +87,11 @@ class MiniElement {
     this.classList.syncFromString(val)
   }
   get textContent(): string {
-    if (this.childNodes.length === 0) return this._text
     return this.childNodes.map((c) => c.textContent).join('')
   }
   set textContent(val: string) {
-    this._text = String(val ?? '')
     this.childNodes = []
+    if (val) this.appendChild(new MiniTextNode(val))
   }
   setAttribute(name: string, val: string) {
     this.attributes.set(name, String(val))
@@ -108,7 +114,6 @@ class MiniElement {
   }
   replaceChildren(...nodes: Array<MiniElement | MiniTextNode | string>) {
     this.childNodes = []
-    this._text = ''
     this.append(...nodes)
   }
   addEventListener(type: string, fn: (e: unknown) => void) {
@@ -518,6 +523,84 @@ describe('Team Board Kit (web/kit/team-board-kit.js + team-board.css)', () => {
 
     unlockedSwarmBtn.click()
     expect(onChangeMode).toHaveBeenCalledWith('swarm')
+  })
+
+  it('routes CLI and tool frames away from the specialist directory and team history', () => {
+    const events = ['cli_thought', 'cli_action', 'tool_activity'].map((taskType, seq) => ({
+      seq: seq + 1, actor: { role: 'agent', agentRole: 'coordinator' },
+      payload: { kind: 'team_activity', taskType, agentRole: 'coordinator', status: 'working', summary: '核对' },
+    }))
+    const team = deriveTeamState({ events, studioStatus: { state: 'running', taskType: 'cli_action' } })
+    expect(team.specialists).toEqual([])
+    expect(team.opsFeed).toEqual([])
+    expect(team.teamworkPhase).toBe('idle')
+    expect(deriveTeamBoardModel({ events }).isVisible).toBe(false)
+    const actual = deriveTeamState({ events: [...events, {
+      seq: 4, payload: { kind: 'team_activity', agentRole: 'writer', status: 'working', summary: '起草' },
+    }] })
+    expect(actual.activeSpecialists).toMatchObject([{ role: 'writer' }])
+    expect(actual.opsFeed).toHaveLength(1)
+  })
+
+  it('keeps one running caption across direct and encoded frames without repeating the target', () => {
+    const target = '安全整改核查清单.xlsx'
+    const action = {
+      kind: 'cli_action', actionId: 'a', turnKey: 'turn', status: 'running', category: 'analyze',
+      verb: '正在分析安全整改表…', target,
+    }
+    const model = deriveTeamBoardModel({ events: [
+      { kind: 'cli_thought', thoughtId: 't', turnKey: 'turn', summary: '核对', fullText: '核对版本', status: 'done' },
+      action,
+      { createdAt: '2026-12-25T10:00:16Z', payload: {
+        kind: 'team_activity', taskType: 'cli_action', waveId: 'turn', dispatchId: 'a',
+        targetScope: 'analyze|正在分析安全整改表…|16000', targetSection: target, status: 'working',
+      } },
+    ] })
+    expect(model.posts).toEqual([])
+    expect(model.cliThoughts).toMatchObject([{ fullText: '核对版本', status: 'done' }])
+    expect(model.cliActions).toMatchObject([{
+      label: '正在分析安全整改表 · 安全整改核查清单.xlsx…', durationMs: 16000, status: 'running',
+    }])
+    for (const verb of ['分析', '正在分析' + target + '...']) {
+      const direct = deriveTeamBoardModel({ events: [{ ...action, verb }] })
+      expect(direct.cliActions[0].label).toBe('正在分析' + target + '…')
+    }
+  })
+
+  it('ticks the original Text node and changes the headline only at 20s of silence', () => {
+    installMiniDom()
+    const host = new MiniElement()
+    const start = Date.parse('2026-12-25T10:00:00Z')
+    const events = [{
+      kind: 'cli_action', turnKey: 'turn', actionId: 'a', category: 'read', verb: '查阅',
+      target: '目录', status: 'running', startedAt: new Date(start).toISOString(),
+      updatedAt: new Date(start + 5000).toISOString(),
+    }]
+    vi.useFakeTimers()
+    vi.setSystemTime(start + 5000)
+    const kit = createTeamBoardKit({ activityTraceEl: host })
+    kit.sync({ events })
+    const elapsed = host.queryByClass('cli-elapsed-sec')[0]!.firstChild
+    const headline = host.queryByClass('tb-activity-headline')[0]!.firstChild
+    const nodes = host.findAll(() => true).flatMap((node) => node.childNodes)
+    const replace = vi.spyOn(host, 'replaceChildren')
+    try {
+      vi.advanceTimersByTime(19000)
+      expect(elapsed?.textContent).toBe('24s')
+      expect(headline?.textContent).toBe('正在查阅目录…')
+      expect(host.queryByClass('is-stalled')).toHaveLength(0)
+      tickLiveActivityElapsed(host, { nowMs: start + 25000 })
+      expect(host.queryByClass('is-stalled')).toHaveLength(1)
+      expect(headline?.textContent).toContain('响应偏慢')
+      expect(elapsed?.textContent).toBe('25s')
+      expect(replace).not.toHaveBeenCalled()
+      const current = host.findAll(() => true).flatMap((node) => node.childNodes)
+      expect(current).toHaveLength(nodes.length)
+      nodes.forEach((node, index) => expect(current[index]).toBe(node))
+    } finally {
+      kit.destroy()
+      vi.useRealTimers()
+    }
   })
 
   it('renders inline CLI-transparency Live Activity Trace with rolling steps, amber >20s stall warning, and auto-collapse', () => {

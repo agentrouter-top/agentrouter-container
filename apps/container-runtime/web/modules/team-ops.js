@@ -288,6 +288,13 @@ function resolveCalmTone(rawTone, state, canChallenge) {
   return rawTone || 'neutral'
 }
 
+// A bridge frame describes a step in the conversation, not a specialist assignment.
+const inlineTasks = new Set(['cli_thought', 'cli_action', 'tool_activity'])
+
+function isTeamRun(studioStatus) {
+  return studioStatus?.state === 'running' && !inlineTasks.has(studioStatus.taskType)
+}
+
 export function resolveSpecialistDirectory(definition, studioStatus, events = []) {
   const configured = Array.isArray(definition?.agentProfile?.specialists)
     ? definition.agentProfile.specialists
@@ -338,6 +345,7 @@ export function resolveSpecialistDirectory(definition, studioStatus, events = []
   for (const evt of events || []) {
     const p = evt?.payload
     if (!p) continue
+    if (inlineTasks.has(p.kind === 'team_activity' ? p.taskType : p.kind)) continue
     if (evt.actor?.agentRole) {
       ensureEntry(evt.actor.agentRole, evt.actor.agentLabel)
     }
@@ -414,6 +422,7 @@ export function deriveTeamState({
     if (p.kind === 'coordinator_receipt') {
       latestReceiptEvent = evt
     } else if (p.kind === 'team_activity') {
+      if (inlineTasks.has(p.taskType)) continue
       const entry = runtimeByRole.get(p.agentRole) || {
         id: p.agentRole,
         role: p.agentRole,
@@ -740,7 +749,7 @@ export function deriveTeamState({
         }
       : null
 
-  const isRunning = studioStatus?.state === 'running' || activeSpecialists.length > 0
+  const isRunning = isTeamRun(studioStatus) || activeSpecialists.length > 0
   const hasHistory =
     opsFeed.length > 0 ||
     specialists.some((s) => s.state === 'done') ||
@@ -911,7 +920,7 @@ export function renderLiveTeamBar(
     ['queued', 'working', 'reviewing', 'rejected', 'revising'].includes(s.state),
   )
   const doneSpecialists = (specialists || []).filter((s) => s.state === 'done')
-  const isActive = studioStatus?.state === 'running' || activeSpecialists.length > 0
+  const isActive = isTeamRun(studioStatus) || activeSpecialists.length > 0
   const effectiveOpsCount = Number(opsCount || opsFeed?.length || 0)
   const hasSubagentTree = Boolean(
     subagentTree && Array.isArray(subagentTree.nodes) && subagentTree.nodes.length > 0,

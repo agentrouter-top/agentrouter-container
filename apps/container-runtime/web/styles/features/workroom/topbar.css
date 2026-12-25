@@ -24,9 +24,8 @@
   min-width: 0;
   min-height: 64px;
   padding: 10px 20px;
-  background: var(--glass-nav);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
-  backdrop-filter: blur(18px) saturate(140%);
+  background: #FFFFFF;
+  contain: layout style;
   border-bottom: 1px solid var(--line-soft);
   flex-shrink: 0;
 }

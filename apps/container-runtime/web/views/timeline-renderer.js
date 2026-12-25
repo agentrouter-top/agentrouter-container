@@ -8,6 +8,7 @@ import {
   applyWaterfallProgressiveReveal,
   applyWaterfallVariant,
   buildWaterfallSpeakerKey,
+  coalesceInlineActionBeats,
   createWaterfallActionGroup,
   createWaterfallMessageContainer,
   createWaterfallMetaHeader,
@@ -515,14 +516,17 @@ export function createTimelineRenderer(ctx) {
 
     const flushPendingActionBeats = ({ trailing = false } = {}) => {
       if (pendingActionBeats.length === 0) return
-      let beatsToRender = pendingActionBeats
+      let beatsToRender = coalesceInlineActionBeats(pendingActionBeats)
       if (trailing) {
         const traceEl = el('team-activity-trace')
         const hasVisibleBottomTrace = Boolean(
           traceEl && !traceEl.classList.contains('hidden') && traceEl.childNodes.length > 0,
         )
         if (hasVisibleBottomTrace) {
-          beatsToRender = pendingActionBeats.filter((b) => !b.isToolActivity)
+          beatsToRender = beatsToRender.filter((beat) =>
+            !((beat.isToolActivity || beat.kind === 'cli_action') && beat.status === 'running') &&
+            !(beat.isToolActivity && beat.status === 'warn'),
+          )
         }
       }
       if (beatsToRender.length > 0) {
@@ -538,7 +542,7 @@ export function createTimelineRenderer(ctx) {
 
     for (const evt of state.events) {
       const role = evt.actor?.role || 'system'
-      const payload = evt.payload
+      const payload = evt.payload || evt
       const lane = payload?.lane || (role === 'agent' ? 'frontdesk' : role)
 
       const evtKey =
@@ -724,7 +728,15 @@ export function createTimelineRenderer(ctx) {
       frag.appendChild(ctx.buildFailedMessageCard(failed))
     }
 
-    // Single synchronous DOM swap -> zero blank-timeline flash!
+    if (!isInitialProjectRender) {
+      const open = new Set(Array.from(timelineEl.querySelectorAll?.('.cli-disclosure[open]') || [],
+        (row) => row.dataset.activityKey))
+      if (open.size) {
+        for (const row of frag.querySelectorAll('.cli-disclosure')) {
+          if (open.has(row.dataset.activityKey)) row.open = true
+        }
+      }
+    }
     timelineEl.replaceChildren(frag)
 
     if (scrollBox) {

@@ -1026,6 +1026,8 @@ export function createWorkspaceCanvasController({
   let isDiffModeActive = false
   let canvasActivities = []
   let openToken = 0
+  let lastPanoramaSig = ''
+  let lastProjectContextSig = ''
   let hasCustomChatPct = false
   try {
     const savedRaw = localStorage.getItem(WIDTH_STORAGE_KEY)
@@ -1363,6 +1365,7 @@ export function createWorkspaceCanvasController({
     openFileIds = []
     activeHeaderEl = null
     activeBodyHost = null
+    lastPanoramaSig = ''
     fileTabsResizeObserver?.disconnect()
     fileTabsResizeObserver = null
     const stageEl = resolveStageEl()
@@ -1929,6 +1932,7 @@ export function createWorkspaceCanvasController({
 
     const token = ++openToken
     unmountActiveViewer()
+    lastPanoramaSig = ''
     isDiffModeActive = Boolean(options.diff)
     activeFile = target
     if (target.id && !openFileIds.includes(target.id)) {
@@ -2436,7 +2440,27 @@ export function createWorkspaceCanvasController({
     return true
   }
 
+  function computeCanvasFilesSig(list) {
+    if (!Array.isArray(list) || list.length === 0) return '0'
+    const first = list[0]
+    const last = list[list.length - 1]
+    const mid = list[list.length >> 1]
+    return `${list.length}:${first?.id || ''}:${first?.path || ''}:${first?.bytes ?? ''}:${mid?.id || ''}:${last?.id || ''}:${last?.path || ''}:${last?.bytes ?? ''}:${last?.sha256 || ''}`
+  }
+
   function openEmptyProjectPreview(targetProject = project) {
+    const nextSig = `${targetProject?.id || ''}:${targetProject?.archivedAt || ''}:${computeCanvasFilesSig(files)}`
+    if (
+      isOpen &&
+      !activeFile &&
+      lastPanoramaSig === nextSig &&
+      activeBodyHost &&
+      activeBodyHost.querySelector?.('#canvas-empty-state')
+    ) {
+      syncHeaderSpaceTrigger()
+      return true
+    }
+
     openToken += 1
     unmountActiveViewer()
     clearUpdateBanner()
@@ -2460,6 +2484,7 @@ export function createWorkspaceCanvasController({
     })
     if (panorama) {
       shell.bodyHost.replaceChildren(panorama)
+      lastPanoramaSig = nextSig
     }
     return true
   }
@@ -2516,6 +2541,30 @@ export function createWorkspaceCanvasController({
   }) {
     const prevProjectId = project?.id || null
     const nextProjectId = nextProject?.id || null
+    const nextContextSig = [
+      nextDefinition !== undefined ? nextDefinition?.id || '' : definition?.id || '',
+      nextProjectId || '',
+      nextProject?.updatedAt || '',
+      nextProject?.archivedAt || '',
+      nextProject?.status || '',
+      nextChatProjectId !== undefined ? nextChatProjectId || '' : chatProjectId || '',
+      nextIsExplicitOperator !== undefined ? (nextIsExplicitOperator ? 1 : 0) : (isExplicitOperator ? 1 : 0),
+      computeCanvasFilesSig(nextFiles),
+      `${Array.isArray(nextEvents) ? nextEvents.length : 0}:${nextEvents?.[nextEvents.length - 1]?.seq || 0}`,
+      Array.isArray(nextAnnotations)
+        ? `${nextAnnotations.length}:${nextAnnotations[nextAnnotations.length - 1]?.status || ''}`
+        : 'keep',
+      nextSharedSpaces
+        ? `${nextSharedSpaces.customerFiles?.length || 0}:${nextSharedSpaces.studioFiles?.length || 0}`
+        : 'keep',
+      nextMasterDoc !== undefined
+        ? `${nextMasterDoc?.available ? 1 : 0}:${nextMasterDoc?.docId || ''}:${nextMasterDoc?.version || ''}`
+        : 'keep',
+    ].join('|')
+    if (prevProjectId && prevProjectId === nextProjectId && nextContextSig === lastProjectContextSig) {
+      return
+    }
+    lastProjectContextSig = nextContextSig
     if (nextChatProjectId !== undefined) {
       chatProjectId = nextChatProjectId || null
     }
@@ -2644,6 +2693,7 @@ export function createWorkspaceCanvasController({
     openToken += 1
     unmountActiveViewer()
     clearUpdateBanner()
+    lastPanoramaSig = ''
     isDiffModeActive = false
     activeFile = null
     isOpen = true
