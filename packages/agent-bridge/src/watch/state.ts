@@ -281,6 +281,18 @@ export function parseStudioDispatchContent(raw: string): StudioDispatchRequest |
       typeof parsed.targetScope === 'string' && parsed.targetScope.trim()
         ? parsed.targetScope.trim()
         : undefined
+    const previewProjectId =
+      typeof parsed.previewProjectId === 'string' && parsed.previewProjectId.trim()
+        ? parsed.previewProjectId.trim()
+        : undefined
+    const moduleId =
+      typeof parsed.moduleId === 'string' && parsed.moduleId.trim()
+        ? parsed.moduleId.trim()
+        : undefined
+    const sectionTitle =
+      typeof parsed.sectionTitle === 'string' && parsed.sectionTitle.trim()
+        ? parsed.sectionTitle.trim()
+        : undefined
     const annotationIds = Array.isArray(parsed.annotationIds)
       ? parsed.annotationIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
       : undefined
@@ -304,6 +316,9 @@ export function parseStudioDispatchContent(raw: string): StudioDispatchRequest |
       ...(specialistRole ? { specialistRole } : {}),
       ...(workItemId ? { workItemId } : {}),
       ...(targetScope ? { targetScope } : {}),
+      ...(previewProjectId ? { previewProjectId } : {}),
+      ...(moduleId ? { moduleId } : {}),
+      ...(sectionTitle ? { sectionTitle } : {}),
       ...(annotationIds && annotationIds.length > 0 ? { annotationIds } : {}),
       ...(wavePhase ? { wavePhase } : {}),
       ...(challengeRound !== undefined ? { challengeRound } : {}),

@@ -36,6 +36,9 @@ export interface StudioDispatchRequest {
   specialistRole?: string
   workItemId?: string
   targetScope?: string
+  previewProjectId?: string
+  moduleId?: string
+  sectionTitle?: string
   annotationIds?: string[]
   summary: string
   requestedAt: string

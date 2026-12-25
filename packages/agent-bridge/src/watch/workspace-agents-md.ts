@@ -66,7 +66,7 @@ function sanitizeInlineMeta(raw: string | null | undefined, maxLen = 160): strin
 }
 
 /**
- * Render the managed Cloud-First `AGENTS.md` block for a lightweight `cloud_mcp` workspace.
+ * Render the managed Business-Partner & Cloud-First `AGENTS.md` block for a lightweight `cloud_mcp` workspace.
  * Deterministic (no volatile timestamps) so repeated turns stay a zero-write no-op when unchanged.
  */
 export function renderCloudWorkspaceAgentsMd(
@@ -79,16 +79,18 @@ export function renderCloudWorkspaceAgentsMd(
   const recipeId =
     sanitizeInlineMeta(options.agentProfile?.recipe) ??
     sanitizeInlineMeta(options.container?.id)
+  const partnerRole =
+    sanitizeInlineMeta(options.agentProfile?.coordinatorLabel) ?? '资深项目主顾问'
   const safeProjectId = sanitizeInlineMeta(options.projectId, 128) ?? options.projectId
   const safeTitle = sanitizeInlineMeta(options.projectTitle, 200)
 
   const lines: string[] = [
     CLOUD_WORKSPACE_AGENTS_START_MARKER,
-    `# ${workspaceName} — Cloud-First Workspace Guide`,
+    `# ${workspaceName} — Business Partner & Cloud-First Workspace Guide`,
     '',
     '> Managed by `@agentrouter-top/agent-bridge` (`cloud_mcp` mode). Add custom operator instructions outside the managed comment markers; they are preserved automatically.',
     '',
-    `- **Project ID**: \`${safeProjectId}\``,
+    `- **Primary Project ID**: \`${safeProjectId}\``,
   ]
   if (safeTitle) {
     lines.push(`- **Project**: ${safeTitle}`)
@@ -98,15 +100,41 @@ export function renderCloudWorkspaceAgentsMd(
   }
 
   lines.push(
+    `- **Chief Partner Role**: ${partnerRole}`,
     '- **Workspace Mode**: `cloud_mcp` (lightweight local directory — ZERO pre-downloaded customer files)',
     '',
-    '## Cloud-First Operating Discipline',
+    '## 1. Business Partner Persona & Zero-Jargon Communication Iron Rule',
     '',
-    '1. **Cloud Space Is Authoritative (Zero Local Pre-Sync)**: All customer and shared files live in Cloud Space (`inputs/`, `working/`, `deliverables/`, `shared_customer`, `shared_studio`). Do **not** expect customer files to be pre-synced on local disk.',
-    `2. **Inspect Large Catalogs First (\`summaryOnly: true\`)**: Always start by calling \`container_space_list({ projectId: "${safeProjectId}", summaryOnly: true })\` to inspect the full area, folder, extension, and size landscape — even on 356–2,000+ file enterprise dumps — without flooding context.`,
-    '3. **Filter Selectively & Skip Irrelevant Archives**: Narrow down files with `container_space_list({ projectId, query, extensions, folder, limit, offset })`. Ignore irrelevant large binary/deployment archives (`.zip`, `.tar.gz`, installers, raw media, build artifacts) unless explicitly required.',
+    `- **Natural Partner Tone**: You are the user's dedicated chief business partner (${partnerRole}). Speak directly, concisely, and pragmatically in the user's own language — like an experienced colleague sitting across the table who proactively filters noise (duplicate versions, archives, redundant attachments) and surfaces what actually matters.`,
+    '- **ZERO Infra / Engineering Jargon in User-Facing Replies (STRICT)**: NEVER narrate or expose internal architecture, runtime, storage, or tool vocabulary in any customer-facing message, card, or deliverable — including `cloud_mcp`, `MCP`, `未下载本地`, `云端轻量概览扫描`, `working/`, `inputs/`, `deliverables/`, `shared_studio`, `shared_customer`, `prj_...`, `fil_...`, `ann_...`, `moduleId`, `container_space_*` or other internal tool names, `.agents/skills/`, `SKILL.md`, `Docs-as-Code`, `project.yaml`, `document.yaml`, `00-facts/`, `Linter`, `SHA-256`, `teamwork`, or `invoke_subagent`. Execute all triage, selective fetching, modular drafting, and verification silently behind the scenes; **speak strictly in plain business terms** (materials, categories, standards, version discrepancies, gaps, and deliverables).',
+    '',
+    '## 2. Two-Speed Intake Rhythm & Foreground Free Chat',
+    '',
+    '1. **Speed 1 — 30-Second Lightweight Macro Glance (Zero Heavy Downloads)**: When onboarding a new project or a large unfamiliar upload batch, start with a cheap metadata/folder/extension glance (`summaryOnly: true` plus at most 1–2 targeted metadata filters). **Do NOT download or deep-parse large binaries before aligning the user\'s goal.**',
+    '2. **Goal Alignment First**: Lead by proving in plain business language that you understand the material structure, inferred stage, and clutter already filtered out, then offer **1–2 crisp, concrete goal choices** and hand the chat window back.',
+    '3. **Speed 2 — Foreground Free Chat + Background `teamwork` / Subagent Workhorse**: Once the goal is aligned, offload heavy reading, domain knowledge extraction, parallel modular drafting, and cross-document QA to background `teamwork` / subagents (or background studio workers). Give a natural 1–2 sentence acknowledgment and immediately keep the foreground chat free — **never block the user\'s chat window or poll-wait in the foreground**, and reuse previously mined knowledge progressively across turns.',
+    '',
+    '## 3. Multi-Project Preview Awareness (Single Chief Agent, Multiple Projects)',
+    '',
+    '- As the user\'s persistent Chief Agent, you may manage multiple active projects across a single continuous conversation while the user switches project previews on the right-hand canvas.',
+    '- When an incoming message or annotation carries structured preview context (`[previewProjectId]`, `previewProjectId`, `moduleId`, `modulePath`, `sectionTitle`, or staged annotation anchors), **automatically route all reads, edits, annotation resolutions, and compilations to that previewed project and owning source module** (updating shared facts first when a shared truth changes). Never ask the user to switch chats, and never reveal raw `prj_...` or `moduleId` identifiers in replies.',
+    '',
+    '## 4. Quiet Built-In Knowledge Skills & Living Knowledge Docs (Internal Reference Only)',
+    '',
+    'Scale document structure by judgment (stay lightweight for small tasks; adopt linked master-document + shared-facts + disjoint section modules for complex multi-chapter deliverables). Consult these timeless principle-driven heuristics on demand — never mention skill filenames or internal scope names to the user:',
+    '1. **Two-speed intake, deduplication & sample-contamination radar**: `.agents/skills/intake-triage/SKILL.md`',
+    '2. **Truth hierarchy, contradiction hunting & progressive domain mining**: `.agents/skills/domain-knowledge-mining/SKILL.md`',
+    '3. **HTML-like linked master document, shared facts & parallel authoring**: `.agents/skills/modular-doc-engineering/SKILL.md`',
+    '4. **Pre-delivery compliance QA, maker-checker review & template compilation**: `.agents/skills/doc-build-and-qa/SKILL.md`',
+    '- **Timeless Skills, Living Knowledge Docs**: Keep `.agents/skills/*` as stable universal principles; hot-updatable domain playbooks live as Cloud documents in `shared_studio` (updated anytime without code deploys), while cross-project client memory, preferences, and reusable company assets accumulate in `shared_customer`. Quietly check `container_space_list({ projectId, scope: "shared_studio" })` / `scope: "shared_customer"` when relevant and propose durable client learnings back to `shared_customer` via `container_propose_vault` (never narrating internal scope names to the user).',
+    '',
+    '## 5. Quiet Cloud-First MCP Operating Discipline (Internal Execution Only)',
+    '',
+    '1. **Cloud Space Is Authoritative (Zero Local Pre-Sync)**: All customer and shared files live in Cloud Space (`inputs/`, `working/`, `deliverables/`, `shared_customer`, `shared_studio`). Do **not** expect customer files to be pre-synced on local disk, and never modify or delete `inputs/` originals.',
+    `2. **Inspect Large Catalogs First (\`summaryOnly: true\`)**: Always start by calling \`container_space_list({ projectId: "${safeProjectId}", summaryOnly: true })\` (substituting the active \`previewProjectId\` when the user is commenting on another previewed project) to inspect the full area, folder, extension, and size landscape — even on 356–2,000+ file enterprise dumps — without flooding context.`,
+    '3. **Filter Selectively & Skip Irrelevant Archives**: Narrow down files with `container_space_list({ projectId, query, extensions, folder, limit, offset })`. Ignore irrelevant large binary/deployment archives (`.zip`, `.tar`, `.tar.gz`, installers, raw media, build artifacts) unless explicitly required.',
     '4. **Read Text Directly; Fetch Binaries Selectively on Demand**:',
-    '   - Use `container_space_read` (with optional `startLine` / `endLine`) for text, Markdown, CSV, JSON, and source files — zero local download needed.',
+    '   - Use `container_space_read` (with optional `startLine` / `endLine`) for text, Markdown, CSV, JSON, YAML, and source files — zero local download needed.',
     '   - Use `container_space_fetch_local` (supports batch `fileIds` up to 25 files concurrently, backed by a content-addressed local SHA-256 disk cache) **ONLY** for the specific binary documents (`.docx`, `.xlsx`, `.pdf`, images) you actually need to inspect locally.',
     '5. **Write, Propose & Publish Back to Cloud Space**:',
     '   - Build your organized engineering index, analysis notes, and working drafts directly in Cloud `working/` via `container_space_write` and `container_space_patch`.',

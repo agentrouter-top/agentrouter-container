@@ -9,7 +9,12 @@ import type {
 import { sanitizeSegment } from '../path-safety.ts'
 import type { SyncStateFileEntry } from '../sandbox.ts'
 import { formatCloudHandoffContextSection } from './handoff.ts'
-import { appendContainerContextLines, formatEventForPrompt } from './prompt-safety.ts'
+import {
+  appendContainerContextLines,
+  extractPreviewContextsFromEvent,
+  formatEventForPrompt,
+  type StructuredPreviewContext,
+} from './prompt-safety.ts'
 import {
   QA_VERDICT_FILE_PREFIX,
   READ_FILE_AUDIO_EXTENSIONS,
@@ -226,6 +231,84 @@ export function appendWorkspaceSpaceMapSection(
   }
 }
 
+export function extractPreviewContextFromEvents(
+  events: readonly ProjectEvent[],
+): StructuredPreviewContext[] {
+  const deduped: StructuredPreviewContext[] = []
+  const seen = new Set<string>()
+  for (const evt of events) {
+    for (const ctx of extractPreviewContextsFromEvent(evt)) {
+      const key = [
+        ctx.previewProjectId ?? '',
+        ctx.moduleId ?? '',
+        ctx.modulePath ?? '',
+        ctx.sectionTitle ?? '',
+        ctx.annotationId ?? '',
+      ].join('|')
+      if (seen.has(key)) continue
+      seen.add(key)
+      deduped.push(ctx)
+    }
+  }
+  return deduped
+}
+
+export function appendPreviewContextSection(
+  lines: string[],
+  chatProjectId: string,
+  newCustomerEvents: readonly ProjectEvent[],
+): void {
+  const contexts = extractPreviewContextFromEvents(newCustomerEvents)
+  if (contexts.length === 0) return
+
+  const latest = contexts[contexts.length - 1]!
+  const activePreviewProjectId =
+    [...contexts].reverse().find((c) => c.previewProjectId)?.previewProjectId ?? null
+  const activePreviewTitle =
+    [...contexts].reverse().find((c) => c.previewProjectTitle)?.previewProjectTitle ?? null
+
+  lines.push('')
+  lines.push('## Active Preview Context (Multi-Project Canvas Routing — Internal Only)')
+  if (activePreviewProjectId) {
+    const titleSuffix = activePreviewTitle ? ` (${activePreviewTitle})` : ''
+    if (activePreviewProjectId !== chatProjectId) {
+      lines.push(
+        `- **Active Preview Project**: \`${activePreviewProjectId}\`${titleSuffix} (differs from persistent chat thread project \`${chatProjectId}\` — target Cloud Space reads, edits, annotation lookups, and master-doc operations to \`projectId: "${activePreviewProjectId}"\`!)`,
+      )
+    } else {
+      lines.push(
+        `- **Active Preview Project**: \`${activePreviewProjectId}\`${titleSuffix} (matches active chat project)`,
+      )
+    }
+  }
+
+  const moduleAnchorParts: string[] = []
+  if (latest.moduleId) moduleAnchorParts.push(`\`moduleId=${latest.moduleId}\``)
+  if (latest.sectionTitle) moduleAnchorParts.push(`section=${JSON.stringify(latest.sectionTitle)}`)
+  if (latest.modulePath) moduleAnchorParts.push(`path=\`${latest.modulePath}\``)
+  if (moduleAnchorParts.length > 0) {
+    lines.push(`- **Active Module Anchor**: ${moduleAnchorParts.join(' · ')}`)
+  }
+
+  if (contexts.length > 1) {
+    lines.push('- **All Referenced Preview Anchors in This Turn**:')
+    for (const ctx of contexts) {
+      const itemParts: string[] = []
+      if (ctx.eventSeq !== undefined) itemParts.push(`event=#${ctx.eventSeq}`)
+      if (ctx.previewProjectId) itemParts.push(`previewProjectId=\`${ctx.previewProjectId}\``)
+      if (ctx.moduleId) itemParts.push(`moduleId=\`${ctx.moduleId}\``)
+      if (ctx.sectionTitle) itemParts.push(`section=${JSON.stringify(ctx.sectionTitle)}`)
+      if (ctx.modulePath) itemParts.push(`path=\`${ctx.modulePath}\``)
+      if (ctx.annotationId) itemParts.push(`annotationId=\`${ctx.annotationId}\``)
+      lines.push(`  - ${itemParts.join(', ')}`)
+    }
+  }
+
+  lines.push(
+    '- **Routing & Zero-Jargon Rule**: Automatically honor the preview project and owning module anchor when inspecting files, updating shared facts/source modules, or resolving annotations — never ask the user to switch chats, and NEVER expose raw `prj_...`, `moduleId`, or internal paths in user-facing replies.',
+  )
+}
+
 export function buildWatchPrompt(input: {
   container: ContainerDefinition | null
   project: Project
@@ -293,6 +376,8 @@ export function buildWatchPrompt(input: {
     )
   }
 
+  appendPreviewContextSection(lines, input.project.id, input.newCustomerEvents)
+
   if (input.newCustomerEvents.length > 0) {
     lines.push('')
     lines.push('## New Customer Events Since Last Handled Cursor')
@@ -321,7 +406,7 @@ export function buildWatchPrompt(input: {
     '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, and `container_get_events`.',
   )
   lines.push(
-    '- **3 Core Boundaries**: (1) Speak in a natural, direct customer tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes, raw file/annotation IDs, or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
+    '- **3 Core Boundaries**: (1) Speak in a natural, direct business-partner tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes (`inputs/`, `working/`, `deliverables/`), raw `prj_`/`fil_`/`ann_` or `moduleId` identifiers, internal tool/architecture terms (`cloud_mcp`, `MCP`, `未下载本地`), or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
   )
   lines.push(
     '- **Single-Turn Exit**: Complete this turn and exit immediately — do NOT call `container_wait_reply`.',
@@ -451,6 +536,8 @@ export function buildFrontdeskPrompt(input: {
     )
   }
 
+  appendPreviewContextSection(lines, input.project.id, input.newCustomerEvents)
+
   if (input.newCustomerEvents.length > 0) {
     lines.push('')
     lines.push('## New Customer Events')
@@ -517,7 +604,7 @@ export function buildFrontdeskPrompt(input: {
     `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`). You decide natively whether to answer/edit directly OR spawn background specialists via \`container_dispatch_specialist\` (or fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
   )
   lines.push(
-    `- **3 Crisp Boundaries**: (1) Natural, candid customer tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes, raw \`fil_\`/\`ann_\`/\`wave_\` IDs, or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
+    `- **3 Crisp Boundaries**: (1) Natural, candid business-partner tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes (\`inputs/\`, \`working/\`, \`deliverables/\`), raw \`prj_\`/\`fil_\`/\`ann_\`/\`wave_\` or \`moduleId\` IDs, internal infra/tool jargon (\`cloud_mcp\`, \`MCP\`, \`未下载本地\`), or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
   )
 
   return `${lines.join('\n')}\n`
@@ -585,6 +672,14 @@ export function buildWorkerPrompt(input: {
   }
   if (input.dispatch.targetScope) {
     lines.push(`- Assigned Disjoint Target Scope: \`${input.dispatch.targetScope}\``)
+  }
+  if (input.dispatch.previewProjectId) {
+    lines.push(`- Target Preview Project ID: \`${input.dispatch.previewProjectId}\``)
+  }
+  if (input.dispatch.moduleId) {
+    lines.push(
+      `- Target Module Anchor: \`${input.dispatch.moduleId}\`${input.dispatch.sectionTitle ? ` (${input.dispatch.sectionTitle})` : ''}`,
+    )
   }
   if (input.dispatch.annotationIds && input.dispatch.annotationIds.length > 0) {
     lines.push(`- Target Annotation IDs: ${input.dispatch.annotationIds.join(', ')}`)
