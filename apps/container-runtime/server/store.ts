@@ -1,5 +1,6 @@
 // Thin backward-compatible ContainerStore facade composing cohesive domain repositories under `./domains/*`.
 // Zero callers or tests break; all domain logic is cleanly isolated into <=750-line modules.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
 import type { Pool, PoolClient } from 'pg'
 import {
@@ -9,6 +10,7 @@ import {
   type ContainerDefinition,
   type DelegationLevel,
   type DeliveryReleaseMode,
+  type EventPayload,
   type MonthlyPlanDefinition,
   type Project,
   type ProjectAnnotation,
@@ -28,6 +30,10 @@ import { HttpError } from './errors.ts'
 import type { SandboxStorage } from './storage.ts'
 import { LocalAuthDomain } from './domains/auth/local-auth-repo.ts'
 import { BillingAccountsDomain } from './domains/billing/accounts-repo.ts'
+import {
+  EntitlementsService,
+  type RuntimeEntitlementsConfig,
+} from './domains/billing/entitlements-service.ts'
 import { OrgSubscriptionsDomain } from './domains/billing/org-subscriptions-repo.ts'
 import { UsageGuardsDomain } from './domains/billing/usage-guards-repo.ts'
 import { UsageReconcileDomain } from './domains/billing/usage-reconcile-repo.ts'
@@ -85,7 +91,9 @@ export class ContainerStore {
   private readonly walletDomain: WalletDomain
   private readonly walletHoldsDomain: WalletHoldsDomain
   private readonly accountsDomain: BillingAccountsDomain
+  private readonly entitlementsService: EntitlementsService
   private readonly orgSubsDomain: OrgSubscriptionsDomain
+  private readonly pendingCustomerMessageMeta = new AsyncLocalStorage<Record<string, unknown>>()
   private readonly usageGuardsDomain: UsageGuardsDomain
   private readonly usageReportDomain: UsageReportDomain
   private readonly usageReconcileDomain: UsageReconcileDomain
@@ -117,6 +125,7 @@ export class ContainerStore {
     deliveryReleaseMode?: DeliveryReleaseMode
     autoReleaseSubjects?: ReadonlySet<string> | readonly string[]
     maxActiveProjectsPerAccount?: number
+    entitlementsConfig?: RuntimeEntitlementsConfig | null
     operatorSubjects?: readonly string[]
     executorAffinityGraceMs?: number
     executorOnlineTtlMs?: number
@@ -272,6 +281,13 @@ export class ContainerStore {
     this.walletDomain = new WalletDomain(ctx)
     this.walletHoldsDomain = new WalletHoldsDomain(ctx)
     this.accountsDomain = new BillingAccountsDomain(ctx)
+    this.entitlementsService = new EntitlementsService({
+      pool: this.pool,
+      container: this.container,
+      entitlementsConfig: options.entitlementsConfig,
+      operatorSubjects: this.operatorSubjects,
+      maxActiveProjectsPerAccount: this.maxActiveProjectsPerAccount,
+    })
     this.orgSubsDomain = new OrgSubscriptionsDomain(ctx)
     this.usageGuardsDomain = new UsageGuardsDomain(ctx)
     this.usageReportDomain = new UsageReportDomain(ctx)
@@ -281,6 +297,18 @@ export class ContainerStore {
     this.projectsDomain = new ProjectsDomain(ctx)
     this.operatorReleaseDomain = new OperatorReleaseDomain(ctx)
     this.eventsDomain = new EventsDomain(ctx)
+    const origAppendEventTx = this.eventsDomain.appendEventTx.bind(this.eventsDomain)
+    this.eventsDomain.appendEventTx = (client, projectId, actor, payload, idempotencyKey) => {
+      const extraMeta = this.pendingCustomerMessageMeta.getStore()
+      if (extraMeta && actor.role === 'customer' && payload.kind === 'text') {
+        const mergedPayload: EventPayload = {
+          ...payload,
+          meta: { ...(payload.meta ?? {}), ...extraMeta },
+        }
+        return origAppendEventTx(client, projectId, actor, mergedPayload, idempotencyKey)
+      }
+      return origAppendEventTx(client, projectId, actor, payload, idempotencyKey)
+    }
     this.cardsDomain = new CardsDomain(ctx)
     this.lifecycleDomain = new ProjectLifecycleDomain(ctx)
     this.annotationsDomain = new AnnotationsDomain(ctx)
@@ -535,6 +563,21 @@ export class ContainerStore {
   subscribeToMonthlyPlan: OrgSubscriptionsDomain['subscribeToMonthlyPlan'] = (...args) =>
     this.orgSubsDomain.subscribeToMonthlyPlan(...args)
 
+  // ---- Generic Plan Entitlements & Feature-Gate Facade --------------------------------------------------
+
+  getEntitlementPlans: EntitlementsService['getPublicPlans'] = (...args) =>
+    this.entitlementsService.getPublicPlans(...args)
+  getEntitlementDefinitions: EntitlementsService['getDefinitions'] = (...args) =>
+    this.entitlementsService.getDefinitions(...args)
+  getDefaultEntitlements: EntitlementsService['getDefaultEntitlements'] = (...args) =>
+    this.entitlementsService.getDefaultEntitlements(...args)
+  resolveAccountEntitlements: EntitlementsService['resolveForSubject'] = (...args) =>
+    this.entitlementsService.resolveForSubject(...args)
+  evaluateAccountEntitlement: EntitlementsService['evaluateForSubject'] = (...args) =>
+    this.entitlementsService.evaluateForSubject(...args)
+  formatEntitlementBlockedMessage: EntitlementsService['formatBlockedMessage'] = (...args) =>
+    this.entitlementsService.formatBlockedMessage(...args)
+
   reportProjectUsage: UsageReportDomain['reportProjectUsage'] = (...args) =>
     this.usageReportDomain.reportProjectUsage(...args)
   reconcileBlockedProjectsForSubject: UsageReconcileDomain['reconcileBlockedProjectsForSubject'] = (
@@ -610,8 +653,28 @@ export class ContainerStore {
     this.projectsDomain.releaseProject(...args)
 
   getEvents: EventsDomain['getEvents'] = (...args) => this.eventsDomain.getEvents(...args)
-  postCustomerMessage: EventsDomain['postCustomerMessage'] = (...args) =>
-    this.eventsDomain.postCustomerMessage(...args)
+  postCustomerMessage: EventsDomain['postCustomerMessage'] = (
+    projectId,
+    expectedAccess,
+    actorName,
+    input,
+  ) => {
+    const extraMeta: Record<string, unknown> = {}
+    if (input.meta) {
+      const reserved = new Set(['previewProjectId', 'moduleId', 'modulePath', 'sectionTitle'])
+      for (const [k, v] of Object.entries(input.meta)) {
+        if (!reserved.has(k) && v !== undefined) {
+          extraMeta[k] = v
+        }
+      }
+    }
+    if (Object.keys(extraMeta).length > 0) {
+      return this.pendingCustomerMessageMeta.run(extraMeta, () =>
+        this.eventsDomain.postCustomerMessage(projectId, expectedAccess, actorName, input),
+      )
+    }
+    return this.eventsDomain.postCustomerMessage(projectId, expectedAccess, actorName, input)
+  }
   postAgentEvent: EventsDomain['postAgentEvent'] = (...args) =>
     this.eventsDomain.postAgentEvent(...args)
   publishDeliverables: EventsDomain['publishDeliverables'] = (...args) =>

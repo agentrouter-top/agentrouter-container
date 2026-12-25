@@ -90,6 +90,11 @@ export async function tryRoutePublicAuth(
         isGuest,
         isOperator: isExplicitOperator,
       })
+      const entitlements = await store.resolveAccountEntitlements({
+        subject: identity?.subject ?? null,
+        isGuest,
+        isExplicitOperator,
+      })
       sendJson(res, 200, {
         authenticated: Boolean(identity),
         subject: identity?.subject ?? null,
@@ -101,6 +106,8 @@ export async function tryRoutePublicAuth(
         maxUploadBytes: config.maxUploadBytes,
         maxProjectStorageBytes: config.maxProjectStorageBytes,
         aiAccess,
+        entitlements,
+        entitlementDefinitions: store.getEntitlementDefinitions(),
         workspaceAccess,
         authMode: auth.authMode,
         oidcLoginUrl: auth.getOidcLoginUrl(),

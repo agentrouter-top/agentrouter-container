@@ -19,6 +19,7 @@ import {
 import { resolveEffectiveReleaseMode } from '../../config.ts'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
+import { EntitlementsService } from '../billing/entitlements-service.ts'
 import {
   FINANCE_STARTER_DATASET,
   prepareFinanceStarterFiles,
@@ -37,9 +38,16 @@ import {
 
 export class ProjectsDomain {
   private readonly ctx: StoreDomainContext
+  private readonly entitlementsService: EntitlementsService
 
   constructor(ctx: StoreDomainContext) {
     this.ctx = ctx
+    this.entitlementsService = new EntitlementsService({
+      pool: ctx.pool,
+      container: ctx.container,
+      operatorSubjects: ctx.operatorSubjects,
+      maxActiveProjectsPerAccount: ctx.maxActiveProjectsPerAccount,
+    })
   }
 
   async listProjectsBySubject(subject: string): Promise<Project[]> {
@@ -115,12 +123,20 @@ export class ProjectsDomain {
     return false
   }
 
-  private async computeSubjectProjectQuota(
+  private async computeSubjectProjectQuotaWithEntitlement(
     queryable: Pool | PoolClient,
     subject: string,
     isExplicitOperator: boolean,
     billingAccountIdOverride?: string | null,
-  ): Promise<ProjectQuotaSummary> {
+  ): Promise<{
+    quota: ProjectQuotaSummary
+    allowed: boolean
+    currentPlanId: string | null
+    currentPlanName: string | null
+    requiredPlanId: string | null
+    requiredPlanName: string | null
+    upgradeSuggested: boolean
+  }> {
     const countsRes = await queryable.query(
       `SELECT
          COALESCE(SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END), 0)::int AS active_count,
@@ -132,47 +148,67 @@ export class ProjectsDomain {
     const activeCount = Number(countsRes.rows[0]?.active_count ?? 0)
     const archivedCount = Number(countsRes.rows[0]?.archived_count ?? 0)
 
+    const { resolved, decision } = await this.entitlementsService.evaluateForSubject({
+      subject,
+      isGuest: subject.startsWith('gst_'),
+      isExplicitOperator,
+      billingAccountId: billingAccountIdOverride,
+      queryable,
+      key: 'maxActiveProjects',
+      currentUsage: activeCount,
+    })
+
+    const rawLimit = resolved.values.maxActiveProjects
+    const resolvedLimit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit >= 0
+        ? Math.floor(rawLimit)
+        : 0
+
+    // Backward-compatible floor: if the plan itself did NOT set maxActiveProjects to 0 (unlimited)
+    // and MAX_ACTIVE_PROJECTS_PER_ACCOUNT was configured higher than a legacy finite plan limit,
+    // honor the higher finite cap unless overridden by subjectOverrides or explicit unlimited (0).
     const envLimit = Math.max(0, Math.floor(this.ctx.maxActiveProjectsPerAccount))
-    let billingAccountId = billingAccountIdOverride ?? null
-    if (!billingAccountId) {
-      const ctxRes = await queryable.query(
-        `SELECT active_billing_account_id FROM user_billing_context WHERE subject = $1`,
-        [subject],
-      )
-      if (ctxRes.rows[0]?.active_billing_account_id) {
-        billingAccountId = String(ctxRes.rows[0].active_billing_account_id)
-      } else {
-        const personalRes = await queryable.query(
-          `SELECT id FROM billing_accounts WHERE type = 'personal' AND wallet_subject = $1 LIMIT 1`,
-          [subject],
-        )
-        if (personalRes.rows[0]?.id) {
-          billingAccountId = String(personalRes.rows[0].id)
-        }
-      }
-    }
+    const limitSource = resolved.sources.maxActiveProjects
+    const maxActiveProjects =
+      resolvedLimit === 0
+        ? 0
+        : limitSource === 'subject_override' || limitSource === 'env_override'
+          ? resolvedLimit
+          : Math.max(envLimit, resolvedLimit)
 
-    let planLimit = 0
-    if (billingAccountId) {
-      const activeSub = await this.ctx.getActiveSubscriptionTx(queryable, billingAccountId, false)
-      const matchedPlan = activeSub ? this.ctx.findMonthlyPlan(activeSub.planId) : null
-      if (
-        matchedPlan?.maxActiveProjects !== undefined &&
-        Number.isFinite(matchedPlan.maxActiveProjects) &&
-        matchedPlan.maxActiveProjects > 0
-      ) {
-        planLimit = Math.floor(matchedPlan.maxActiveProjects)
-      }
-    }
-
-    const maxActiveProjects = Math.max(envLimit, planLimit)
     const exempt = this.isQuotaExempt(subject, isExplicitOperator)
+    const allowed =
+      exempt || maxActiveProjects === 0 || (decision.allowed && activeCount < maxActiveProjects)
+
     return {
-      activeCount,
-      archivedCount,
-      maxActiveProjects,
-      exempt,
+      quota: {
+        activeCount,
+        archivedCount,
+        maxActiveProjects,
+        exempt,
+      },
+      allowed,
+      currentPlanId: resolved.planId,
+      currentPlanName: resolved.planName,
+      requiredPlanId: decision.requiredPlanId,
+      requiredPlanName: decision.requiredPlanName,
+      upgradeSuggested: !allowed && decision.upgradeSuggested,
     }
+  }
+
+  private async computeSubjectProjectQuota(
+    queryable: Pool | PoolClient,
+    subject: string,
+    isExplicitOperator: boolean,
+    billingAccountIdOverride?: string | null,
+  ): Promise<ProjectQuotaSummary> {
+    const result = await this.computeSubjectProjectQuotaWithEntitlement(
+      queryable,
+      subject,
+      isExplicitOperator,
+      billingAccountIdOverride,
+    )
+    return result.quota
   }
 
   async getProjectQuotaForAccess(access: ProjectAccessContext): Promise<ProjectQuotaSummary> {
@@ -244,16 +280,13 @@ export class ProjectsDomain {
         await client.query(`SELECT id FROM billing_accounts WHERE id = $1 FOR UPDATE`, [
           personalAcc.id,
         ])
-        const quotaBefore = await this.computeSubjectProjectQuota(
+        const quotaEval = await this.computeSubjectProjectQuotaWithEntitlement(
           client,
           existing.subject,
           isExplicitOp,
         )
-        if (
-          !quotaBefore.exempt &&
-          quotaBefore.maxActiveProjects > 0 &&
-          quotaBefore.activeCount >= quotaBefore.maxActiveProjects
-        ) {
+        const quotaBefore = quotaEval.quota
+        if (!quotaEval.allowed) {
           throw new HttpError(
             403,
             'active_project_limit_reached',
@@ -262,6 +295,12 @@ export class ProjectsDomain {
               activeCount: quotaBefore.activeCount,
               archivedCount: quotaBefore.archivedCount,
               maxActiveProjects: quotaBefore.maxActiveProjects,
+              featureKey: 'maxActiveProjects',
+              currentPlanId: quotaEval.currentPlanId,
+              currentPlanName: quotaEval.currentPlanName,
+              requiredPlanId: quotaEval.requiredPlanId,
+              requiredPlanName: quotaEval.requiredPlanName,
+              upgradeSuggested: quotaEval.upgradeSuggested,
             },
           )
         }
@@ -387,17 +426,14 @@ export class ProjectsDomain {
         await client.query(`SELECT id FROM billing_accounts WHERE id = $1 FOR UPDATE`, [
           billingAccount.id,
         ])
-        const quota = await this.computeSubjectProjectQuota(
+        const quotaEval = await this.computeSubjectProjectQuotaWithEntitlement(
           client,
           subject,
           isExplicitOp,
           billingAccount.id,
         )
-        if (
-          !quota.exempt &&
-          quota.maxActiveProjects > 0 &&
-          quota.activeCount >= quota.maxActiveProjects
-        ) {
+        const quota = quotaEval.quota
+        if (!quotaEval.allowed) {
           throw new HttpError(
             403,
             'active_project_limit_reached',
@@ -406,6 +442,12 @@ export class ProjectsDomain {
               activeCount: quota.activeCount,
               archivedCount: quota.archivedCount,
               maxActiveProjects: quota.maxActiveProjects,
+              featureKey: 'maxActiveProjects',
+              currentPlanId: quotaEval.currentPlanId,
+              currentPlanName: quotaEval.currentPlanName,
+              requiredPlanId: quotaEval.requiredPlanId,
+              requiredPlanName: quotaEval.requiredPlanName,
+              upgradeSuggested: quotaEval.upgradeSuggested,
             },
           )
         }

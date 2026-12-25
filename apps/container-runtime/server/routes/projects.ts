@@ -27,6 +27,13 @@ import {
   type RouteContext,
 } from './helpers.ts'
 
+const CollaborationModeParamSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[a-zA-Z0-9._-]+$/, 'collaborationMode must be a safe identifier')
+
 const IntakeNotifyBodySchema = z.object({
   batchId: z
     .string()
@@ -77,6 +84,22 @@ function sendActiveProjectLimitError(res: ServerResponse, err: HttpError): void 
     activeCount: Number(err.details?.activeCount ?? 0),
     archivedCount: Number(err.details?.archivedCount ?? 0),
     maxActiveProjects: Number(err.details?.maxActiveProjects ?? 0),
+    ...(err.details?.featureKey ? { featureKey: String(err.details.featureKey) } : {}),
+    ...(err.details?.currentPlanId !== undefined
+      ? { currentPlanId: err.details.currentPlanId }
+      : {}),
+    ...(err.details?.currentPlanName !== undefined
+      ? { currentPlanName: err.details.currentPlanName }
+      : {}),
+    ...(err.details?.requiredPlanId !== undefined
+      ? { requiredPlanId: err.details.requiredPlanId }
+      : {}),
+    ...(err.details?.requiredPlanName !== undefined
+      ? { requiredPlanName: err.details.requiredPlanName }
+      : {}),
+    ...(err.details?.upgradeSuggested !== undefined
+      ? { upgradeSuggested: Boolean(err.details.upgradeSuggested) }
+      : {}),
   })
 }
 
@@ -566,8 +589,51 @@ export async function tryRouteCustomerProjects(
     }
 
     if (method === 'POST' && rest === '/events') {
-      const parsed = PostCustomerMessageBodySchema.parse(await readJsonBody(req))
+      const rawBody = await readJsonBody(req)
+      const parsed = PostCustomerMessageBodySchema.parse(rawBody)
+      const rawObj =
+        rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+          ? (rawBody as Record<string, unknown>)
+          : null
+      const rawMetaObj =
+        rawObj?.meta && typeof rawObj.meta === 'object' && !Array.isArray(rawObj.meta)
+          ? (rawObj.meta as Record<string, unknown>)
+          : null
+      const rawCollabMode =
+        rawObj?.collaborationMode !== undefined
+          ? rawObj.collaborationMode
+          : rawMetaObj?.collaborationMode
+      const requestedCollaborationMode =
+        rawCollabMode !== undefined && rawCollabMode !== null && rawCollabMode !== ''
+          ? CollaborationModeParamSchema.parse(rawCollabMode)
+          : undefined
+
       const existingProj = await store.getProjectOrThrow(projectId, access)
+      if (requestedCollaborationMode) {
+        const { resolved, decision } = await store.evaluateAccountEntitlement({
+          subject,
+          isGuest,
+          isExplicitOperator,
+          key: 'collaborationModes',
+          requestedValue: requestedCollaborationMode,
+        })
+        if (!decision.allowed) {
+          sendJson(res, 403, {
+            error: 'entitlement_required',
+            code: 'entitlement_required',
+            featureKey: 'collaborationModes',
+            requestedValue: requestedCollaborationMode,
+            currentPlanId: resolved.planId,
+            currentPlanName: resolved.planName,
+            requiredPlanId: decision.requiredPlanId,
+            requiredPlanName: decision.requiredPlanName,
+            upgradeSuggested: decision.upgradeSuggested,
+            message: store.formatEntitlementBlockedMessage(decision),
+          })
+          return true
+        }
+      }
+
       const isManualRelease = existingProj.deliveryReleaseMode === 'manual_release'
       await accessGate.assertAiTurnAllowed({
         projectId,
@@ -609,6 +675,7 @@ export async function tryRouteCustomerProjects(
       if (moduleId) previewContextMeta.moduleId = moduleId
       if (modulePath) previewContextMeta.modulePath = modulePath
       if (sectionTitle) previewContextMeta.sectionTitle = sectionTitle
+      if (requestedCollaborationMode) previewContextMeta.collaborationMode = requestedCollaborationMode
 
       const result = await store.postCustomerMessage(projectId, access, identity.name, {
         body: finalBody,
