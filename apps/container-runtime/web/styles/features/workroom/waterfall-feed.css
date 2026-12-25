@@ -1,0 +1,748 @@
+/* ==========================================================================
+   Atomic Element: Borderless CLI Waterfall Stream (`web/kit/elements/waterfall-feed.js`)
+   Supports switchable variants on the same DOM:
+     - `[data-waterfall-variant="cli-waterfall"]` (default): Borderless, shadowless
+       multi-beat AI stream + crisp `›` CLI prompt anchors + interleaved inline action
+       beats + hairline tables + progressive live reveal.
+     - `[data-waterfall-variant="editorial-cards"]`: Classic white-card & dark-plum
+       bubble presentation preserved 100% intact.
+   ========================================================================== */
+
+/* ---- 0. Shared Progressive Reveal Keyframe ---- */
+@keyframes wfBeatReveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.wf-feed .wf-reveal-block {
+  animation: wfBeatReveal 0.24s var(--ease-out) var(--wf-beat-delay, 0ms) both;
+}
+
+.wf-feed .event-row.wf-has-progressive-reveal.is-new-event {
+  animation: none;
+}
+
+/* Editorial-cards variant hides CLI-only adornments */
+.wf-variant-editorial-cards .wf-prompt-chevron,
+.wf-variant-editorial-cards .wf-prompt-time,
+.wf-variant-editorial-cards .wf-role-glyph,
+.wf-variant-editorial-cards .wf-meta-dot {
+  display: none;
+}
+
+.wf-variant-editorial-cards .wf-prompt-body {
+  display: contents;
+}
+
+/* ---- 1. CLI Waterfall Layout Rhythm ---- */
+.timeline.wf-variant-cli-waterfall,
+.wf-feed.wf-variant-cli-waterfall {
+  gap: 14px;
+}
+
+.wf-variant-cli-waterfall .event-row {
+  align-items: flex-start;
+  width: 100%;
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer {
+  align-items: flex-start;
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer:not(:first-child) {
+  margin-top: 8px;
+}
+
+/* Consecutive multi-beat continuation from same speaker: tight seamless flow */
+.wf-variant-cli-waterfall .event-row.wf-beat-continuation {
+  margin-top: -4px;
+}
+
+.wf-variant-cli-waterfall .event-row.wf-beat-continuation > .event-sender-row {
+  display: none;
+}
+
+/* ---- 2. Crisp CLI User Prompt Anchor (`›` left accent, zero bulky bubble) ---- */
+.wf-variant-cli-waterfall .event-row.role-customer > .event-sender-row {
+  display: none;
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer .msg-bubble,
+.wf-variant-cli-waterfall .event-row.role-customer .msg-bubble.wf-user-prompt {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  max-width: 100%;
+  padding: 9px 13px 9px 11px;
+  border: 1px solid rgba(91, 77, 150, 0.13);
+  border-left: 2.5px solid var(--color-indigo);
+  border-radius: 3px 10px 10px 3px;
+  background: rgba(91, 77, 150, 0.068);
+  box-shadow: none;
+  color: var(--color-ink);
+  font-size: 14.25px;
+  font-weight: 520;
+  line-height: 1.62;
+  white-space: normal;
+}
+
+.wf-variant-cli-waterfall .wf-prompt-chevron {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.42;
+  color: var(--color-indigo);
+  user-select: none;
+}
+
+.wf-variant-cli-waterfall .wf-prompt-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.wf-variant-cli-waterfall .wf-prompt-time {
+  flex-shrink: 0;
+  margin-left: 6px;
+  padding-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 450;
+  line-height: 1.6;
+  color: var(--color-ink-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Ensure crisp dark-on-light contrast inside light CLI prompt anchors */
+.wf-variant-cli-waterfall .event-row.role-customer .msg-bubble strong {
+  color: var(--color-ink);
+  font-weight: 680;
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer .msg-bubble code {
+  background: rgba(91, 77, 150, 0.12);
+  border: 1px solid rgba(91, 77, 150, 0.14);
+  color: #3E3175;
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  font-weight: 550;
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer .msg-bubble a {
+  color: var(--color-indigo);
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer .msg-quote-block {
+  margin: 0 0 7px;
+  padding: 7px 11px;
+  border: 0;
+  border-left: 2px solid var(--color-indigo);
+  border-radius: 0 7px 7px 0;
+  background: rgba(255, 255, 255, 0.72);
+  box-shadow: none;
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer .msg-quote-head {
+  border-bottom-color: rgba(91, 77, 150, 0.18);
+  color: var(--color-indigo);
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer .msg-quote-head::before {
+  color: var(--color-indigo);
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer .msg-quote-line {
+  color: var(--color-ink-muted);
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer .msg-file-link {
+  border-color: rgba(91, 77, 150, 0.18);
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--color-glacier);
+}
+
+.wf-variant-cli-waterfall .event-row.role-customer .msg-file-link:hover {
+  border-color: var(--color-indigo);
+  background: #FFFFFF;
+  color: var(--color-indigo);
+}
+
+/* Harmonized customer voice pill in CLI waterfall */
+.wf-variant-cli-waterfall .voice-bubble-wrap.role-customer {
+  align-items: flex-start;
+}
+
+.wf-variant-cli-waterfall .voice-bubble.role-customer {
+  border: 1px solid rgba(91, 77, 150, 0.22);
+  border-left: 2.5px solid var(--color-indigo);
+  border-radius: 4px 14px 14px 4px;
+  background: rgba(91, 77, 150, 0.08);
+  box-shadow: none;
+  color: var(--color-ink-plum);
+}
+
+.wf-variant-cli-waterfall .voice-bubble.role-customer .voice-wave {
+  color: var(--color-indigo);
+}
+
+/* ---- 3. Tiny Understated Inline Role/Beat Header (Only on Speaker Change) ---- */
+.wf-variant-cli-waterfall .event-sender-row.wf-beat-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 2px 0 5px 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--color-ink-faint);
+}
+
+.wf-variant-cli-waterfall .wf-role-glyph {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--color-indigo);
+  flex-shrink: 0;
+}
+
+.wf-variant-cli-waterfall .event-row.lane-worker .wf-role-glyph {
+  color: var(--color-glacier);
+}
+
+.wf-variant-cli-waterfall .event-row.role-system .wf-role-glyph {
+  color: var(--color-ink-faint);
+}
+
+.wf-variant-cli-waterfall .event-sender-name {
+  font-weight: 640;
+  color: var(--color-ink-plum);
+  letter-spacing: 0.01em;
+}
+
+.wf-variant-cli-waterfall .wf-meta-dot {
+  opacity: 0.58;
+}
+
+.wf-variant-cli-waterfall .wf-beat-time {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-ink-faint);
+}
+
+/* ---- 4. COMPLETELY BORDERLESS & SHADOWLESS Agent Stream ---- */
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble,
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble.wf-agent-stream {
+  width: 100%;
+  max-width: 100%;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--color-ink-plum);
+  font-size: 14.5px;
+  line-height: 1.76;
+  white-space: normal;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent.lane-worker .msg-bubble {
+  padding-left: 12px;
+  border-left: 2px solid rgba(61, 122, 138, 0.28);
+  background: transparent;
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 0;
+}
+
+/* System notes: understated left-accent flat strip (zero bulky box) */
+.wf-variant-cli-waterfall .event-row.role-system .msg-bubble {
+  width: 100%;
+  max-width: 100%;
+  padding: 6px 12px;
+  border: 0;
+  border-left: 2px solid rgba(43, 37, 66, 0.18);
+  border-radius: 0 8px 8px 0;
+  background: rgba(43, 37, 66, 0.032);
+  box-shadow: none;
+  color: var(--color-ink-muted);
+  font-size: 13px;
+  line-height: 1.62;
+  white-space: normal;
+}
+
+/* ---- 5. Sharp CLI Editorial Typography inside Borderless Stream ---- */
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble .msg-para {
+  margin: 0;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble .msg-para + .msg-para,
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble .msg-para + .msg-list,
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble .msg-list + .msg-para {
+  margin-top: 8px;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble strong {
+  font-weight: 660;
+  color: var(--color-ink);
+}
+
+/* Crisp inline pill tags for code / counts / statuses */
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble code {
+  padding: 1px 5.5px;
+  border-radius: 5px;
+  border: 1px solid rgba(91, 77, 150, 0.12);
+  background: rgba(91, 77, 150, 0.075);
+  color: #463980;
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  font-weight: 560;
+  white-space: nowrap;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble .msg-list {
+  margin: 7px 0;
+  padding-left: 19px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble .msg-list li {
+  line-height: 1.68;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble .msg-list li::marker {
+  color: rgba(91, 77, 150, 0.65);
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-heading {
+  margin: 12px 0 6px;
+  color: var(--color-ink);
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-heading:first-child {
+  margin-top: 0;
+}
+
+/* Borderless-outer compact hairline tables (ZERO heavy card box around tables!) */
+.wf-variant-cli-waterfall .msg-table-wrap {
+  margin: 11px 0;
+  overflow-x: auto;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.wf-variant-cli-waterfall .msg-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  border-top: 1px solid rgba(43, 37, 66, 0.16);
+  border-bottom: 1px solid rgba(43, 37, 66, 0.14);
+  font-size: 12.75px;
+  line-height: 1.52;
+  font-variant-numeric: tabular-nums;
+}
+
+.wf-variant-cli-waterfall .msg-md-table thead th {
+  padding: 6px 10px;
+  background: rgba(91, 77, 150, 0.038);
+  border-bottom: 1px solid rgba(43, 37, 66, 0.13);
+  border-right: 0;
+  color: var(--color-ink-muted);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.wf-variant-cli-waterfall .msg-md-table tbody td {
+  padding: 6.5px 10px;
+  background: transparent;
+  border-bottom: 1px solid rgba(43, 37, 66, 0.068);
+  border-right: 0;
+  color: var(--color-ink-plum);
+}
+
+.wf-variant-cli-waterfall .msg-md-table tbody tr:nth-child(even) td {
+  background: rgba(43, 37, 66, 0.018);
+}
+
+.wf-variant-cli-waterfall .msg-md-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* Flat left-accent tree / code blocks */
+.wf-variant-cli-waterfall .msg-code-block {
+  margin: 10px 0;
+  border: 0;
+  border-left: 2px solid rgba(91, 77, 150, 0.3);
+  border-radius: 0 8px 8px 0;
+  background: rgba(43, 37, 66, 0.036);
+}
+
+.wf-variant-cli-waterfall .msg-code-lang {
+  padding: 3px 11px;
+  border-bottom: 1px solid rgba(43, 37, 66, 0.065);
+  background: transparent;
+  font-size: 10px;
+  color: var(--color-ink-faint);
+}
+
+.wf-variant-cli-waterfall .msg-code-pre {
+  padding: 9px 12px;
+  font-size: 12px;
+  line-height: 1.58;
+  color: var(--color-ink);
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-bubble .msg-code-pre code {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  font-weight: 450;
+  white-space: pre;
+}
+
+/* Understated left-accent callouts */
+.wf-variant-cli-waterfall .event-row.role-agent .msg-quote-block {
+  margin: 9px 0;
+  padding: 7px 12px;
+  border: 0;
+  border-left: 2.5px solid var(--color-indigo);
+  border-radius: 0 8px 8px 0;
+  background: rgba(91, 77, 150, 0.048);
+  font-size: 13px;
+  line-height: 1.62;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-quote-block.tone-warn {
+  border-left-color: #C77D26;
+  background: rgba(247, 238, 221, 0.62);
+  color: #6B4212;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-quote-block.tone-pass {
+  border-left-color: #2B7A62;
+  background: rgba(229, 241, 236, 0.64);
+  color: #1B5442;
+}
+
+.wf-variant-cli-waterfall .event-row.role-agent .msg-quote-block.tone-danger {
+  border-left-color: #B94A5C;
+  background: rgba(246, 232, 236, 0.68);
+  color: #7A2334;
+}
+
+/* ---- 6. Interleaved Inline Action Beats ---- */
+.wf-action-group {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0 0 2px 3px;
+  padding: 2px 0 2px 11px;
+  border-left: 1.5px solid rgba(91, 77, 150, 0.18);
+}
+
+.wf-action-beat {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-ink-muted);
+}
+
+.wf-action-beat.is-new-beat {
+  animation: wfBeatReveal 0.2s var(--ease-out) both;
+}
+
+.wf-action-icon {
+  width: 13px;
+  flex-shrink: 0;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.wf-action-icon.is-tone-done {
+  color: var(--status-pass);
+  font-weight: 700;
+}
+
+.wf-action-icon.is-tone-running {
+  color: var(--color-indigo);
+  animation: dotBreath 1.4s var(--ease-soft) infinite;
+}
+
+.wf-action-icon.is-tone-handoff {
+  color: var(--color-indigo);
+}
+
+.wf-action-icon.is-tone-challenge,
+.wf-action-icon.is-tone-warn {
+  color: var(--status-review);
+  font-weight: 700;
+}
+
+.wf-action-icon.is-tone-file {
+  color: var(--color-glacier);
+  font-weight: 700;
+}
+
+.wf-action-label {
+  flex-shrink: 0;
+  max-width: 100%;
+  font-weight: 540;
+  color: var(--color-ink-muted);
+}
+
+.wf-action-beat.is-tone-running .wf-action-label,
+.wf-action-beat.is-tone-handoff .wf-action-label {
+  color: var(--color-ink-plum);
+}
+
+.wf-action-beat.is-tone-warn .wf-action-label {
+  color: var(--status-review);
+}
+
+.wf-action-sep {
+  color: var(--color-ink-faint);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.wf-action-detail {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--color-ink-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-action-meta {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-ink-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.wf-action-jump {
+  appearance: none;
+  flex-shrink: 0;
+  margin-left: 4px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--color-indigo);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wf-action-jump:hover {
+  text-decoration: underline;
+}
+
+.wf-action-collapsed {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wf-action-overflow-btn {
+  appearance: none;
+  align-self: flex-start;
+  padding: 1px 0 3px;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink-faint);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color 0.16s ease;
+}
+
+.wf-action-overflow-btn:hover {
+  color: var(--color-indigo);
+}
+
+/* ---- 7. Lightweight Clickable Option Pills & Harmonized Cards ---- */
+.wf-option-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.wf-option-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 1 1 210px;
+  gap: 8px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 1px solid rgba(91, 77, 150, 0.22);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--color-ink-plum);
+  font-size: 13px;
+  font-weight: 560;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    color 0.18s ease,
+    transform 0.16s var(--ease-out),
+    box-shadow 0.18s ease;
+}
+
+.wf-option-pill:hover:not(:disabled),
+.wf-option-pill:focus-visible {
+  outline: none;
+  border-color: var(--color-indigo);
+  background: #FFFFFF;
+  color: var(--color-indigo);
+  transform: translateY(-1px);
+  box-shadow: 0 0 0 3px rgba(91, 77, 150, 0.07), 0 8px 18px -14px rgba(91, 77, 150, 0.48);
+}
+
+.wf-option-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--color-indigo-tint);
+  color: var(--color-indigo);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.wf-option-copy {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  gap: 1px;
+  min-width: 0;
+}
+
+.wf-option-label {
+  font-weight: 600;
+  color: inherit;
+}
+
+.wf-option-desc {
+  font-size: 11.5px;
+  font-weight: 450;
+  color: var(--color-ink-muted);
+}
+
+.wf-option-arrow {
+  flex-shrink: 0;
+  color: var(--color-indigo);
+  font-size: 13px;
+  font-weight: 650;
+  transition: transform 0.16s ease;
+}
+
+.wf-option-pill:hover:not(:disabled) .wf-option-arrow {
+  transform: translateX(2px);
+}
+
+/* Lighter, stream-native studio cards & card response pills in CLI waterfall */
+.wf-variant-cli-waterfall .studio-card {
+  padding: 17px 20px 19px;
+  border-radius: 14px;
+  border-color: rgba(43, 37, 66, 0.1);
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 1px 2px rgba(21, 19, 32, 0.03), 0 10px 22px -18px rgba(43, 37, 66, 0.24);
+}
+
+.wf-variant-cli-waterfall .card-response-pill {
+  align-self: flex-start;
+  padding: 5px 11px 5px 10px;
+  border-radius: 9px;
+  font-size: 12.5px;
+}
+
+.wf-variant-cli-waterfall .milestone-pill {
+  align-self: flex-start;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+  text-align: left;
+}
+
+.wf-variant-cli-waterfall .milestone-pill::before {
+  display: none;
+}
+
+/* Split-pane & responsive adjustments */
+@media (min-width: 1024px) {
+  .workspace-split.is-canvas-open .wf-variant-cli-waterfall .msg-bubble {
+    max-width: 100%;
+  }
+
+  .workspace-split.is-canvas-open .wf-variant-cli-waterfall .studio-card {
+    padding: 16px 18px 18px;
+  }
+}
+
+@media (max-width: 600px) {
+  .timeline.wf-variant-cli-waterfall,
+  .wf-feed.wf-variant-cli-waterfall {
+    gap: 12px;
+  }
+
+  .wf-variant-cli-waterfall .event-row.role-customer .msg-bubble,
+  .wf-variant-cli-waterfall .event-row.role-customer .msg-bubble.wf-user-prompt {
+    padding: 8px 11px 8px 10px;
+    font-size: 14px;
+  }
+
+  .wf-variant-cli-waterfall .event-row.role-agent .msg-bubble {
+    font-size: 14.25px;
+    line-height: 1.72;
+  }
+
+  .wf-option-pill {
+    width: 100%;
+    justify-content: space-between;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wf-feed .wf-reveal-block,
+  .wf-feed .wf-action-beat.is-new-beat,
+  .wf-feed .event-row.is-new-event,
+  .wf-action-icon.is-tone-running {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+}

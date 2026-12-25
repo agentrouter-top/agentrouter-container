@@ -433,6 +433,9 @@ export function buildWatchPrompt(input: {
     '- **3 Core Boundaries**: (1) Speak in a natural, direct business-partner tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes (`inputs/`, `working/`, `deliverables/`), raw `prj_`/`fil_`/`ann_` or `moduleId` identifiers, internal tool/architecture terms (`cloud_mcp`, `MCP`, `未下载本地`), or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
   )
   lines.push(
+    '- **Multi-Beat Waterfall Updates**: Stream short, natural multi-beat updates via `container_post_message` as findings or milestones emerge (concise triage beat first, then crisp conclusion + clickable `container_post_card` options) instead of holding back one giant 800-word wall of text at the end.',
+  )
+  lines.push(
     '- **Single-Turn Exit**: Complete this turn and exit immediately — do NOT call `container_wait_reply`.',
   )
 
@@ -630,6 +633,9 @@ export function buildFrontdeskPrompt(input: {
   )
   lines.push(
     `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`), actively using \`container_post_card\` clickable option buttons for goal alignment / decisions and writing structured visual summaries or modular master-docs to the Canvas rather than plain text walls alone. You decide natively whether to answer/edit directly OR spawn background specialists via \`container_dispatch_specialist\` (or fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
+  )
+  lines.push(
+    '- **Multi-Beat Waterfall Updates**: Post short, natural multi-beat updates into the waterfall as concrete findings emerge (concise triage beat first, then crisp conclusion + clickable option card) instead of holding back one giant 800-word wall of text at the end.',
   )
   lines.push(
     `- **3 Crisp Boundaries**: (1) Natural, candid business-partner tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes (\`inputs/\`, \`working/\`, \`deliverables/\`), raw \`prj_\`/\`fil_\`/\`ann_\`/\`wave_\` or \`moduleId\` IDs, internal infra/tool jargon (\`cloud_mcp\`, \`MCP\`, \`未下载本地\`), or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
