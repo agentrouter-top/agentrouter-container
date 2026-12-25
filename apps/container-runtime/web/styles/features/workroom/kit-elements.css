@@ -1,0 +1,466 @@
+/* ==========================================================================
+   Atomic Design-System Elements (`web/kit/elements/**`)
+   Reusable KPI Strip, Stacked Format Bar, Horizontal Bar List, Action Cards,
+   Workflow Steps & Zero-Compute Visual Project Panorama Dashboard
+   ========================================================================== */
+
+/* ---- Shared Atomic Panel Primitives ---- */
+.kit-panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kit-panel-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--color-ink);
+  letter-spacing: 0.01em;
+}
+
+.kit-panel-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-ink-faint);
+  white-space: nowrap;
+}
+
+/* ---- 1. KPI Strip (`kpi-strip.js`) ---- */
+.kit-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.kit-kpi-strip[data-columns="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.kit-kpi-strip[data-columns="4"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.kit-kpi-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: #FAF9FC;
+  border: 1px solid rgba(43, 37, 66, 0.06);
+  min-width: 0;
+}
+
+.kit-kpi-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-ink-muted);
+}
+
+.kit-kpi-value {
+  font-size: 16.5px;
+  font-weight: 750;
+  line-height: 1.22;
+  color: var(--color-ink);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.kit-kpi-tile.is-accent .kit-kpi-value { color: var(--color-indigo); }
+.kit-kpi-tile.is-pass .kit-kpi-value { color: var(--status-pass); }
+.kit-kpi-tile.is-warn .kit-kpi-value { color: var(--status-review); }
+.kit-kpi-tile.is-danger .kit-kpi-value { color: var(--status-reject); }
+
+.kit-kpi-sub {
+  font-size: 11px;
+  color: var(--color-ink-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- 2. Color-Coded Proportional Stacked Bar (`stacked-bar.js`) ---- */
+.kit-stacked-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kit-stacked-bar {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  gap: 2px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(43, 37, 66, 0.06);
+}
+
+.kit-stacked-seg {
+  display: block;
+  height: 100%;
+  min-width: 4px;
+  transition: opacity 0.16s ease;
+}
+
+.kit-stacked-seg:first-child { border-radius: 999px 0 0 999px; }
+.kit-stacked-seg:last-child { border-radius: 0 999px 999px 0; }
+.kit-stacked-seg:only-child { border-radius: 999px; }
+
+.seg-word { background: #5B4D96; }
+.seg-excel { background: #0F766E; }
+.seg-pdf { background: #C2415A; }
+.seg-text { background: #3D7A8A; }
+.seg-image { background: #7C5DC7; }
+.seg-archive { background: #C77D26; }
+.seg-other { background: #8A859C; }
+
+.kit-stacked-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.kit-stacked-legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--color-ink-plum);
+  font-variant-numeric: tabular-nums;
+}
+
+.kit-stacked-legend-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+/* ---- 3. Horizontal Proportional Bar List (`bar-list.js`) ---- */
+.kit-bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kit-bar-row {
+  appearance: none;
+  width: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.kit-bar-row.is-clickable {
+  cursor: pointer;
+}
+
+.kit-bar-row-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.kit-bar-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--color-ink-plum);
+}
+
+.kit-bar-row.is-muted .kit-bar-label {
+  color: var(--color-ink-muted);
+  font-weight: 500;
+}
+
+.kit-bar-stat {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-ink-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.kit-bar-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(43, 37, 66, 0.07);
+  overflow: hidden;
+}
+
+.kit-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #5B4D96 0%, #3D7A8A 100%);
+}
+
+.kit-bar-row.is-muted .kit-bar-fill {
+  background: #A7A2B8;
+}
+
+/* ---- 4. Clickable Action Cards (`action-cards.js`) ---- */
+.kit-action-cards-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kit-action-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.kit-action-card {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid rgba(91, 77, 150, 0.18);
+  border-radius: 12px;
+  background: linear-gradient(160deg, #FFFFFF 0%, rgba(244, 241, 251, 0.82) 100%);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
+}
+
+.kit-action-card:hover:not(:disabled) {
+  border-color: var(--color-indigo);
+  background: #FFFFFF;
+  transform: translateY(-1px);
+  box-shadow: 0 0 0 3px rgba(91, 77, 150, 0.08), 0 12px 22px -18px rgba(91, 77, 150, 0.45);
+}
+
+.kit-action-tag {
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--color-indigo);
+  letter-spacing: 0.03em;
+}
+
+.kit-action-heading {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.38;
+  color: var(--color-ink);
+}
+
+.kit-action-desc {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-ink-muted);
+}
+
+.kit-action-cta {
+  margin-top: auto;
+  padding-top: 4px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--color-indigo);
+}
+
+/* ---- 5. Visual Workflow Steps (`workflow-steps.js`) ---- */
+.kit-workflow-steps {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.9);
+  width: 100%;
+}
+
+.kit-wf-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8.5px;
+  border-radius: 9px;
+  background: var(--color-surface);
+  border: 1px solid rgba(43, 37, 66, 0.07);
+}
+
+.kit-wf-step.is-active {
+  border-color: rgba(91, 77, 150, 0.32);
+  background: var(--color-indigo-tint);
+}
+
+.kit-wf-no {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--color-indigo);
+}
+
+.kit-wf-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--color-ink-plum);
+  white-space: nowrap;
+}
+
+.kit-wf-arrow {
+  color: var(--color-ink-faint);
+  font-size: 11.5px;
+}
+
+/* ---- 6. Project Overview Panorama Layout (`project-panorama.js`) ---- */
+.canvas-empty-editorial.is-zero-files {
+  max-width: 660px;
+}
+
+.canvas-overview-dashboard {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: linear-gradient(180deg, rgba(248, 247, 252, 0.9) 0%, rgba(245, 244, 249, 0.72) 100%);
+}
+
+.overview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.overview-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.overview-head-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--color-ink-muted);
+}
+
+.overview-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 14px;
+  border: 1px solid rgba(43, 37, 66, 0.08);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 1px 2px rgba(21, 19, 32, 0.03), 0 8px 20px -18px rgba(43, 37, 66, 0.22);
+}
+
+.overview-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.overview-notable-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.overview-file-row {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: #FAF9FC;
+  text-align: left;
+  color: inherit;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.overview-file-row.is-clickable {
+  cursor: pointer;
+}
+
+.overview-file-row.is-clickable:hover {
+  border-color: rgba(91, 77, 150, 0.28);
+  background: #FFFFFF;
+}
+
+.overview-file-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.overview-file-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overview-file-meta {
+  font-size: 11px;
+  color: var(--color-ink-faint);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overview-archive-pill {
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(199, 125, 38, 0.13);
+  color: #8A5416;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.overview-preview-hint {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-indigo);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .kit-kpi-strip,
+  .kit-kpi-strip[data-columns="2"],
+  .kit-kpi-strip[data-columns="4"],
+  .overview-two-col,
+  .kit-action-cards-grid {
+    grid-template-columns: 1fr;
+  }
+}

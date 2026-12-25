@@ -25,6 +25,12 @@ import {
   mountLinkedMasterDocView,
   resolveMasterDocModuleForHeading,
 } from '../kit/preview-switcher-kit.js'
+import {
+  buildProjectOverviewModel,
+  createProjectPanorama,
+} from '../kit/elements/project-panorama.js'
+
+export { buildProjectOverviewModel }
 
 export const DEFAULT_ANNOTATION_PRESETS = [
   { id: 'revise', label: '需修订', intent: 'revise', tone: 'accent', requiresComment: false },
@@ -773,6 +779,7 @@ export function createWorkspaceCanvasController({
   onSubmitStaged,
   onClearStaged,
   onMasterDocLoaded,
+  onQuickPrompt,
 } = {}) {
   let definition = null
   let project = null
@@ -1004,6 +1011,7 @@ export function createWorkspaceCanvasController({
 
   let isOpen = false
   let activeFile = null
+  let openFileIds = []
   let activeMountCleanup = null
   let activeViewerHandle = null
   let activeCtx = null
@@ -1218,6 +1226,7 @@ export function createWorkspaceCanvasController({
     isOpen = false
     isDiffModeActive = false
     activeFile = null
+    openFileIds = []
     activeHeaderEl = null
     activeBodyHost = null
     fileTabsResizeObserver?.disconnect()
@@ -1405,9 +1414,10 @@ export function createWorkspaceCanvasController({
     const header = document.createElement('div')
     header.className = 'canvas-topbar'
 
-    // Row 1 (<= 48px): Mobile back + Space Explorer toggle + File switcher tabs + Close button
+    // Unified single Canvas bar (<= 40px): Mobile back + Space Drawer pill + active file title
+    // (or open-file tabs ONLY when >= 2 files are actively open side-by-side) + viewer actions + Close.
     const tabsRow = document.createElement('div')
-    tabsRow.className = 'canvas-tabs-row'
+    tabsRow.className = 'canvas-tabs-row is-unified-canvas-bar'
 
     const mobileBackBtn = document.createElement('button')
     mobileBackBtn.type = 'button'
@@ -1450,32 +1460,21 @@ export function createWorkspaceCanvasController({
     })
     tabsRow.appendChild(spaceToggleBtn)
 
-    const tabsStrip = document.createElement('div')
-    tabsStrip.className = 'canvas-file-tabs'
-    tabsStrip.setAttribute('role', 'tablist')
-    tabsStrip.setAttribute('aria-label', '项目空间与共享空间文件切换')
-    tabsStrip.addEventListener('scroll', () => syncFileTabsOverflow(tabsStrip), { passive: true })
-
+    let tabsStrip = null
     if (targetFile) {
-      let tabGroups = catalog.groups.length > 0
-        ? [...catalog.groups]
-        : [
-            {
-              groupKey: targetFile.id,
-              label: targetFile.filename,
-              shortLabel: stripVersionFromBasename(targetFile.filename),
-              area: targetFile.area || 'deliverables',
-              spaceScope: targetScope,
-              latest: { file: targetFile },
-              versions: [{ file: targetFile, versionLabel: currentVersionLabel }],
-            },
-          ]
+      // Collect only actively opened files for the horizontal tab strip (hidden unless >= 2 open)
+      const openGroups = []
+      const seenGroupKeys = new Set()
+      const orderedIds = openFileIds.includes(targetFile.id)
+        ? openFileIds
+        : [...openFileIds, targetFile.id]
 
-      if (isMasterDocAvailable()) {
-        const mFile = buildVirtualMasterDocFile()
-        if (!tabGroups.some((g) => g.versions.some((v) => v.file.id === VIRTUAL_MASTER_DOC_ID))) {
-          tabGroups = [
-            {
+      for (const fid of orderedIds) {
+        if (fid === VIRTUAL_MASTER_DOC_ID && isMasterDocAvailable()) {
+          if (!seenGroupKeys.has(VIRTUAL_MASTER_DOC_ID)) {
+            seenGroupKeys.add(VIRTUAL_MASTER_DOC_ID)
+            const mFile = buildVirtualMasterDocFile()
+            openGroups.push({
               groupKey: VIRTUAL_MASTER_DOC_ID,
               label: mFile.displayTitle || mFile.filename,
               shortLabel: mFile.displayTitle || stripVersionFromBasename(mFile.filename),
@@ -1484,17 +1483,15 @@ export function createWorkspaceCanvasController({
               isVirtualMasterDoc: true,
               latest: { file: mFile },
               versions: [{ file: mFile, versionLabel: mFile.version || '主文档' }],
-            },
-            ...tabGroups,
-          ]
+            })
+          }
+          continue
         }
-      }
-
-      if (hasLiveOpsSignalContext() && !findPrimaryPluginArtifact()) {
-        const vFile = buildVirtualOpsCanvasFile()
-        if (!tabGroups.some((g) => g.versions.some((v) => v.file.id === VIRTUAL_OPS_FILE_ID))) {
-          tabGroups = [
-            {
+        if (fid === VIRTUAL_OPS_FILE_ID && hasLiveOpsSignalContext() && !findPrimaryPluginArtifact()) {
+          if (!seenGroupKeys.has(VIRTUAL_OPS_FILE_ID)) {
+            seenGroupKeys.add(VIRTUAL_OPS_FILE_ID)
+            const vFile = buildVirtualOpsCanvasFile()
+            openGroups.push({
               groupKey: VIRTUAL_OPS_FILE_ID,
               label: vFile.filename,
               shortLabel: stripVersionFromBasename(vFile.filename),
@@ -1502,132 +1499,120 @@ export function createWorkspaceCanvasController({
               spaceScope: 'project',
               latest: { file: vFile },
               versions: [{ file: vFile, versionLabel: '实时视图' }],
-            },
-            ...tabGroups,
-          ]
+            })
+          }
+          continue
+        }
+        const g = catalog.fileIdToGroup.get(fid)
+        if (g) {
+          if (!seenGroupKeys.has(g.groupKey)) {
+            seenGroupKeys.add(g.groupKey)
+            openGroups.push(g)
+          }
+          continue
+        }
+        const known = fid === targetFile.id ? targetFile : findKnownFileById(fid)
+        if (known && !seenGroupKeys.has(known.id)) {
+          seenGroupKeys.add(known.id)
+          const kScope = resolveFileSpaceScope(known)
+          openGroups.push({
+            groupKey: known.id,
+            label: known.filename,
+            shortLabel: stripVersionFromBasename(known.filename),
+            area: known.area || kScope,
+            spaceScope: kScope,
+            latest: { file: known },
+            versions: [{ file: known, versionLabel: fid === targetFile.id ? currentVersionLabel : null }],
+          })
         }
       }
 
-      const hasTargetGroup = tabGroups.some((g) => g.versions.some((v) => v.file.id === targetFile.id))
-      const renderedGroups = hasTargetGroup
-        ? tabGroups
-        : [
-            ...tabGroups,
-            {
-              groupKey: targetFile.id,
-              label: targetFile.filename,
-              shortLabel: stripVersionFromBasename(targetFile.filename),
-              area: targetFile.area || targetScope,
-              spaceScope: targetScope,
-              latest: { file: targetFile },
-              versions: [{ file: targetFile, versionLabel: currentVersionLabel }],
-            },
-          ]
+      if (openGroups.length >= 2) {
+        tabsStrip = document.createElement('div')
+        tabsStrip.className = 'canvas-file-tabs'
+        tabsStrip.setAttribute('role', 'tablist')
+        tabsStrip.setAttribute('aria-label', '已打开文件切换')
+        tabsStrip.addEventListener('scroll', () => syncFileTabsOverflow(tabsStrip), { passive: true })
 
-      for (const g of renderedGroups) {
-        const isSelected = g.versions.some((v) => v.file.id === targetFile.id)
-        const gScope = g.spaceScope || resolveFileSpaceScope(g.latest.file)
-        const tab = document.createElement('button')
-        tab.type = 'button'
-        tab.className = `canvas-file-tab${isSelected ? ' is-active' : ''}${
-          gScope === 'shared_customer'
-            ? ' is-shared-customer'
-            : gScope === 'shared_studio'
-              ? ' is-shared-studio'
-              : g.area === 'deliverables'
-                ? ' is-deliverable'
-                : ''
-        }`
-        tab.setAttribute('role', 'tab')
-        tab.setAttribute('aria-selected', String(isSelected))
-        tab.title = g.latest.file.filename
-        tab.dataset.fileId = isSelected ? targetFile.id : g.latest.file.id
-        tab.dataset.spaceScope = gScope
+        for (const g of openGroups) {
+          const isSelected = g.versions.some((v) => v.file.id === targetFile.id)
+          const gScope = g.spaceScope || resolveFileSpaceScope(g.latest.file)
+          const tab = document.createElement('button')
+          tab.type = 'button'
+          tab.className = `canvas-file-tab${isSelected ? ' is-active' : ''}${
+            gScope === 'shared_customer'
+              ? ' is-shared-customer'
+              : gScope === 'shared_studio'
+                ? ' is-shared-studio'
+                : g.area === 'deliverables'
+                  ? ' is-deliverable'
+                  : ''
+          }`
+          tab.setAttribute('role', 'tab')
+          tab.setAttribute('aria-selected', String(isSelected))
+          tab.title = g.latest.file.filename
+          tab.dataset.fileId = isSelected ? targetFile.id : g.latest.file.id
+          tab.dataset.spaceScope = gScope
 
-        const dot = document.createElement('span')
-        dot.className = 'canvas-tab-dot'
-        dot.setAttribute('aria-hidden', 'true')
+          const dot = document.createElement('span')
+          dot.className = 'canvas-tab-dot'
+          dot.setAttribute('aria-hidden', 'true')
 
-        const lbl = document.createElement('span')
-        lbl.className = 'canvas-tab-label'
-        lbl.textContent = g.latest.file.filename.replace(/\.(?:md|markdown)$/i, '')
+          const lbl = document.createElement('span')
+          lbl.className = 'canvas-tab-label'
+          lbl.textContent = g.latest.file.filename.replace(/\.(?:md|markdown)$/i, '')
 
-        tab.append(dot, lbl)
+          tab.append(dot, lbl)
 
-        if (g.isVirtualMasterDoc || g.latest?.file?.isVirtualMasterDoc) {
+          if (g.isVirtualMasterDoc || g.latest?.file?.isVirtualMasterDoc) {
+            const mBadge = document.createElement('span')
+            mBadge.className = 'canvas-tab-space-pill is-master-doc'
+            mBadge.textContent = '主文档'
+            tab.appendChild(mBadge)
+          } else if (gScope === 'shared_customer') {
+            const sBadge = document.createElement('span')
+            sBadge.className = 'canvas-tab-space-pill is-shared-customer'
+            sBadge.textContent = '共享'
+            tab.appendChild(sBadge)
+          } else if (gScope === 'shared_studio') {
+            const sBadge = document.createElement('span')
+            sBadge.className = 'canvas-tab-space-pill is-shared-studio'
+            sBadge.textContent = '参考'
+            tab.appendChild(sBadge)
+          }
+
+          tab.addEventListener('click', () => {
+            if (!isSelected) {
+              void openFile(g.latest.file, { confirmIfDirty: true })
+            }
+          })
+          tabsStrip.appendChild(tab)
+        }
+        tabsRow.appendChild(tabsStrip)
+      } else {
+        // Single active file: clean compact title + optional shared/version badge (zero open-file tab strip)
+        const currentMeta = document.createElement('div')
+        currentMeta.className = 'canvas-current-file-meta'
+
+        if (isSharedTarget) {
+          const spaceBadge = document.createElement('span')
+          spaceBadge.className = `canvas-space-badge scope-${targetScope}`
+          spaceBadge.textContent = targetScope === 'shared_customer' ? '共享空间' : '工作室参考'
+          currentMeta.appendChild(spaceBadge)
+        } else if (targetFile.isVirtualMasterDoc) {
           const mBadge = document.createElement('span')
           mBadge.className = 'canvas-tab-space-pill is-master-doc'
           mBadge.textContent = '主文档'
-          tab.appendChild(mBadge)
-        } else if (gScope === 'shared_customer') {
-          const sBadge = document.createElement('span')
-          sBadge.className = 'canvas-tab-space-pill is-shared-customer'
-          sBadge.textContent = '共享'
-          tab.appendChild(sBadge)
-        } else if (gScope === 'shared_studio') {
-          const sBadge = document.createElement('span')
-          sBadge.className = 'canvas-tab-space-pill is-shared-studio'
-          sBadge.textContent = '参考'
-          tab.appendChild(sBadge)
-        } else if (g.versions.length > 1 && !isSelected) {
-          const badge = document.createElement('span')
-          badge.className = 'canvas-tab-ver-count'
-          badge.textContent = `${g.versions.length}版`
-          tab.appendChild(badge)
+          currentMeta.appendChild(mBadge)
         }
 
-        tab.addEventListener('click', () => {
-          if (!isSelected) {
-            void openFile(g.latest.file, { confirmIfDirty: true })
-          }
-        })
-        tabsStrip.appendChild(tab)
-      }
-    } else {
-      const explorerTitle = document.createElement('span')
-      explorerTitle.className = 'canvas-explorer-heading'
-      explorerTitle.textContent = '项目空间与共享空间'
-      tabsStrip.appendChild(explorerTitle)
-    }
+        const titleEl = document.createElement('span')
+        titleEl.className = 'canvas-current-file-name'
+        titleEl.textContent = (targetFile.displayTitle || targetFile.filename || '').replace(/\.(?:md|markdown)$/i, '')
+        titleEl.title = targetFile.filename || ''
+        currentMeta.appendChild(titleEl)
 
-    const closeBtn = document.createElement('button')
-    closeBtn.type = 'button'
-    closeBtn.id = 'btn-canvas-close'
-    closeBtn.className = 'canvas-close-btn'
-    closeBtn.setAttribute('aria-label', '关闭成果画布')
-    closeBtn.title = '关闭画布'
-    closeBtn.appendChild(createIconSvg('M5.5 5.5l9 9M14.5 5.5l-9 9'))
-    closeBtn.addEventListener('click', () => {
-      void close()
-    })
-
-    tabsRow.append(tabsStrip, closeBtn)
-    header.appendChild(tabsRow)
-
-    // Row 2 (<= 36px): Slim sub-bar with Space badge + version switcher + viewer actions
-    const toolsRow = document.createElement('div')
-    toolsRow.className = 'canvas-tools-row'
-
-    const metaSide = document.createElement('div')
-    metaSide.className = 'canvas-doc-meta'
-
-    if (targetFile) {
-      const hideRedundantProjectPill =
-        definition?.canvasPluginId === 'ops-canvas' &&
-        !isSharedTarget &&
-        (targetFile.isVirtualOpsCanvas ||
-          targetFile.filename === 'ops-decision.json' ||
-          targetFile.filename.endsWith('.ops.json'))
-      if (!hideRedundantProjectPill) {
-        const spaceBadge = document.createElement('span')
-        spaceBadge.className = `canvas-space-badge scope-${targetScope}`
-        spaceBadge.textContent =
-          targetScope === 'shared_customer'
-            ? '共享空间'
-            : targetScope === 'shared_studio'
-              ? '工作室参考'
-              : '项目空间'
-        metaSide.appendChild(spaceBadge)
+        tabsRow.appendChild(currentMeta)
       }
 
       if (!isSharedTarget && versions.length > 1) {
@@ -1648,13 +1633,18 @@ export function createWorkspaceCanvasController({
           })
           verSwitcher.appendChild(vBtn)
         }
-        metaSide.appendChild(verSwitcher)
+        tabsRow.appendChild(verSwitcher)
       } else if (currentVersionLabel) {
         const verBadge = document.createElement('span')
         verBadge.className = 'canvas-single-ver'
         verBadge.textContent = currentVersionLabel
-        metaSide.appendChild(verBadge)
+        tabsRow.appendChild(verBadge)
       }
+    } else {
+      const explorerTitle = document.createElement('span')
+      explorerTitle.className = 'canvas-explorer-heading'
+      explorerTitle.textContent = '成果画布'
+      tabsRow.appendChild(explorerTitle)
     }
 
     const actionsSlot = existingActionsSlot || document.createElement('div')
@@ -1662,13 +1652,27 @@ export function createWorkspaceCanvasController({
       actionsSlot.className = 'canvas-viewer-actions'
       actionsSlot.id = 'canvas-viewer-actions'
     }
-
-    toolsRow.append(metaSide, actionsSlot)
     if (targetFile) {
-      header.appendChild(toolsRow)
+      tabsRow.appendChild(actionsSlot)
     }
 
-    revealActiveFileTab(tabsStrip)
+    const closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.id = 'btn-canvas-close'
+    closeBtn.className = 'canvas-close-btn'
+    closeBtn.setAttribute('aria-label', '关闭成果画布')
+    closeBtn.title = '关闭画布'
+    closeBtn.appendChild(createIconSvg('M5.5 5.5l9 9M14.5 5.5l-9 9'))
+    closeBtn.addEventListener('click', () => {
+      void close()
+    })
+
+    tabsRow.appendChild(closeBtn)
+    header.appendChild(tabsRow)
+
+    if (tabsStrip) {
+      revealActiveFileTab(tabsStrip)
+    }
 
     return {
       header,
@@ -1793,6 +1797,17 @@ export function createWorkspaceCanvasController({
     unmountActiveViewer()
     isDiffModeActive = Boolean(options.diff)
     activeFile = target
+    if (target.id && !openFileIds.includes(target.id)) {
+      const targetGroup = catalog.fileIdToGroup.get(target.id)
+      const sameGroupIdx = targetGroup
+        ? openFileIds.findIndex((id) => catalog.fileIdToGroup.get(id)?.groupKey === targetGroup.groupKey)
+        : -1
+      if (sameGroupIdx >= 0) {
+        openFileIds[sameGroupIdx] = target.id
+      } else {
+        openFileIds = [...openFileIds.slice(-7), target.id]
+      }
+    }
     isOpen = true
     syncOpenClasses()
 
@@ -2257,6 +2272,35 @@ export function createWorkspaceCanvasController({
     }
   }
 
+  function dispatchQuickPromptToChat(promptText) {
+    const clean = String(promptText || '').trim()
+    if (!clean) return false
+    if (typeof onQuickPrompt === 'function') {
+      onQuickPrompt(clean)
+      return true
+    }
+    if (typeof document === 'undefined') return false
+    const input = document.getElementById('chat-input')
+    if (!input) return false
+    if (input.disabled) {
+      onShowToast?.('当前输入框暂不可用', 'warn')
+      return false
+    }
+    input.value = clean
+    const form = document.getElementById('chat-form')
+    if (form && typeof form.requestSubmit === 'function') {
+      form.requestSubmit()
+      return true
+    }
+    const sendBtn = document.getElementById('btn-chat-send')
+    if (sendBtn && !sendBtn.disabled) {
+      sendBtn.click()
+      return true
+    }
+    input.focus?.()
+    return true
+  }
+
   function openEmptyProjectPreview(targetProject = project) {
     openToken += 1
     unmountActiveViewer()
@@ -2269,32 +2313,19 @@ export function createWorkspaceCanvasController({
     const shell = renderPaneShell(null)
     if (!shell) return false
 
-    const card = document.createElement('div')
-    card.className = 'canvas-fallback-card'
-
-    const badge = document.createElement('div')
-    badge.className = 'canvas-fallback-badge'
-    badge.textContent = targetProject?.archivedAt ? '已归档工程' : '工程预览'
-
-    const title = document.createElement('h3')
-    title.className = 'canvas-fallback-title'
-    title.textContent = targetProject?.title || '未命名工程'
-
-    const meta = document.createElement('p')
-    meta.className = 'canvas-fallback-meta'
-    meta.textContent =
-      '当前工程暂无可预览的主文档或文件，您可以打开项目空间上传资料，或在上方标签栏切换预览其他工程。'
-
-    const openSpaceBtn = document.createElement('button')
-    openSpaceBtn.type = 'button'
-    openSpaceBtn.className = 'btn btn-secondary btn-touch'
-    openSpaceBtn.textContent = '打开项目空间'
-    openSpaceBtn.addEventListener('click', () => {
-      onOpenSpaceDrawer?.('project')
+    const panorama = createProjectPanorama({
+      project: targetProject,
+      files,
+      isPreviewable: isFilePreviewableForController,
+      onOpenSpace: (tab) => onOpenSpaceDrawer?.(tab),
+      onOpenFile: (file) => {
+        void openFile(file)
+      },
+      onQuickPrompt: dispatchQuickPromptToChat,
     })
-
-    card.append(badge, title, meta, openSpaceBtn)
-    shell.bodyHost.replaceChildren(card)
+    if (panorama) {
+      shell.bodyHost.replaceChildren(panorama)
+    }
     return true
   }
 
@@ -2391,6 +2422,7 @@ export function createWorkspaceCanvasController({
     catalog = buildFileCatalog(files, events, sharedSpaces)
 
     if (prevProjectId !== nextProjectId) {
+      openFileIds = []
       // Preserve shared space cache entries across project switches; clear project-scoped entries
       for (const key of [...bufferCache.keys()]) {
         if (key.startsWith('project:')) bufferCache.delete(key)
@@ -2398,8 +2430,7 @@ export function createWorkspaceCanvasController({
       if (
         !preserveOpenOnSwitch &&
         isOpen &&
-        activeFile &&
-        !isSharedSpaceScope(resolveFileSpaceScope(activeFile))
+        (!activeFile || !isSharedSpaceScope(resolveFileSpaceScope(activeFile)))
       ) {
         close()
       }
@@ -2484,10 +2515,12 @@ export function createWorkspaceCanvasController({
   }
 
   function getDefaultOpenFile() {
+    const isSheetRecipe =
+      definition?.canvasPluginId === 'sheet' || definition?.canvasPluginId === 'sheet-canvas'
     if (
       isMasterDocAvailable() &&
       definition?.canvasPluginId !== 'ops-canvas' &&
-      definition?.canvasPluginId !== 'sheet'
+      !isSheetRecipe
     ) {
       return buildVirtualMasterDocFile()
     }
@@ -2499,13 +2532,16 @@ export function createWorkspaceCanvasController({
     const preferredExts =
       activePlugin?.primaryExtensions?.length > 0 && definition?.canvasPluginId !== 'ops-canvas'
         ? activePlugin.primaryExtensions
-        : definition?.canvasPluginId === 'sheet'
+        : isSheetRecipe
           ? ['.xlsx', '.xls', '.csv', '.sheet.json']
           : []
     if (preferredExts.length > 0) {
-      const projectGroups = catalog.groups.filter((g) => g.spaceScope === 'project')
+      // Non-sheet recipes (e.g. Doc Studio) NEVER auto-open raw `inputs/` files as deliverables
+      const eligibleGroups = catalog.groups.filter(
+        (g) => g.spaceScope === 'project' && (isSheetRecipe || g.area === 'deliverables'),
+      )
       for (const ext of preferredExts) {
-        const hit = projectGroups.find((g) => {
+        const hit = eligibleGroups.find((g) => {
           const fname = String(g.latest?.file?.filename || '').toLowerCase()
           const matchesExt = ext.indexOf('.', 1) > 0 ? fname.endsWith(ext) : getFileExtension(fname) === ext
           return matchesExt && isFilePreviewableForController(g.latest.file)
@@ -2513,7 +2549,6 @@ export function createWorkspaceCanvasController({
         if (hit) return hit.latest.file
       }
     }
-    const previewable = getPreviewableFiles()
     const deliverable = catalog.groups.find(
       (g) => g.spaceScope === 'project' && g.area === 'deliverables' && isFilePreviewableForController(g.latest.file),
     )
@@ -2521,8 +2556,7 @@ export function createWorkspaceCanvasController({
     if (hasLiveOpsSignalContext()) {
       return buildVirtualOpsCanvasFile()
     }
-    if (previewable.length === 0) return null
-    return catalog.groups.find((g) => isFilePreviewableForController(g.latest.file))?.latest?.file || previewable[0]
+    return null
   }
 
   function setCanvasActivity(nextActivities = []) {

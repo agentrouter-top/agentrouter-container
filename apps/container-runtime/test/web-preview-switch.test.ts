@@ -945,6 +945,9 @@ describe('Stream 3: Multi-Project Preview Switcher, Linked Master Doc & Quota/Ar
       upgradeBtn?.click()
       expect(upgraded).toBe(1)
 
+      expect(container.querySelector('#btn-preview-new-project')?.textContent.trim()).toBe('+ 新工程')
+      expect(container.querySelector('#btn-preview-new-project')?.querySelectorAll('svg')).toHaveLength(0)
+
       // Archive current button & archived shelf restore button
       container.querySelector('#btn-preview-archive-current')?.click()
       expect(archivedIds).toEqual(['p1', 'p2'])

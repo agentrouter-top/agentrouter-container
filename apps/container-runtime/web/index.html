@@ -206,10 +206,10 @@
             <h2 id="sf-resume-title" class="sf-resume-title">继续上次工作</h2>
           </div>
           <div class="sf-resume-head-actions">
-            <button id="btn-resume-new-project" type="button" class="sf-resume-new-btn" data-action="start-project">
+            <button id="btn-resume-new-project" type="button" class="sf-resume-new-btn hidden" data-action="start-project">
               + 新建项目
             </button>
-            <button id="btn-resume-workspace" type="button" class="sf-resume-all-btn" data-action="enter-workroom">
+            <button id="btn-resume-workspace" type="button" class="sf-resume-all-btn hidden" data-action="enter-workroom">
               进入工作台 →
             </button>
           </div>
@@ -829,8 +829,8 @@
         <div class="global-drop-icon" aria-hidden="true">
           <svg class="ui-icon" viewBox="0 0 24 24"><path d="M4 7.5A2 2 0 0 1 6 5.5h3.6l1.7 2H18a2 2 0 0 1 2 2v7A2 2 0 0 1 18 18.5H6a2 2 0 0 1-2-2v-9z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" /><path d="M12 15V10.5M9.5 12.8 12 10.3l2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
         </div>
-        <div id="global-drop-title" class="global-drop-title">松开即可放入「项目空间」· 暂存待发送</div>
-        <div id="global-drop-sub" class="global-drop-sub">静默存入云端工作区，发消息或点击「一并交给团队」后处理</div>
+        <div id="global-drop-title" class="global-drop-title">松开即可放入「项目空间」</div>
+        <div id="global-drop-sub" class="global-drop-sub">支持拖拽任意资料文件或整个文件夹，后台自动同步且不打断当前工作</div>
       </div>
     </div>
 
@@ -850,6 +850,12 @@
         <button id="btn-close-projects" type="button" class="btn btn-ghost btn-touch">关闭</button>
       </div>
       <div id="projects-drawer-body" class="studio-drawer-body"></div>
+      <div id="drawer-projects-footer" class="studio-drawer-footer">
+        <button id="btn-drawer-back-storefront" type="button" class="drawer-storefront-link">
+          <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M11.5 5L6.5 10l5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          <span>返回案例展厅</span>
+        </button>
+      </div>
     </aside>
 
     <!-- Slide-over Drawer: Dual-Layer Spaces (项目空间 | 共享空间) & Studio Progress (Right) -->

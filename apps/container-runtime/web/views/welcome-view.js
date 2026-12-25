@@ -67,9 +67,10 @@ export function createWelcomeView(ctx) {
     const isCreatingBlank = state.launchingTemplateId === '__blank__'
     const isBusy = Boolean(state.launchingTemplateId)
 
+    // Keep header toolbar clean: `#btn-wtg-card-blank` is already featured in slot #1 of `#wtg-grid`
     const headerBlankBtn = el('btn-wtg-new-blank')
     if (headerBlankBtn) {
-      headerBlankBtn.classList.toggle('hidden', !blankSupported)
+      headerBlankBtn.classList.add('hidden')
       headerBlankBtn.disabled = isBusy
       headerBlankBtn.classList.toggle('is-launching', isCreatingBlank)
       const labelSpan = headerBlankBtn.querySelector('span:last-child')

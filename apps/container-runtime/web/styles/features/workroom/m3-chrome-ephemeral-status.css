@@ -19,8 +19,51 @@
 }
 
 .studio-topbar {
-  min-height: 52px;
-  padding: 6px 16px;
+  min-height: 46px;
+  padding: 5px 16px;
+}
+
+.studio-shell.is-workroom-active #btn-quick-upload {
+  display: none;
+}
+
+.workroom-head-copy .workroom-phase-text.is-working {
+  color: var(--color-indigo);
+}
+
+.workroom-head-copy .workroom-phase-text.is-working::before {
+  animation: dotBreath 1.4s var(--ease-soft) infinite;
+}
+
+.studio-drawer-footer {
+  flex-shrink: 0;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line-soft);
+  background: rgba(250, 249, 252, 0.92);
+}
+
+.drawer-storefront-link {
+  appearance: none;
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-ink-muted);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: color 0.18s ease, background-color 0.18s ease, border-color 0.18s ease;
+}
+
+.drawer-storefront-link:hover {
+  color: var(--color-indigo);
+  background: rgba(91, 77, 150, 0.06);
+  border-color: rgba(91, 77, 150, 0.14);
 }
 
 .workroom-head-copy {
