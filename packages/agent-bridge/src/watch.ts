@@ -2818,7 +2818,10 @@ export class AgentWatchDaemon {
         project: claimed.project,
         stage: 'triaging',
         replyToSeq: targetSeq,
-        summary: '正在查看需求并安排协作',
+        summary:
+          collaborationMode === 'swarm'
+            ? '正在唤醒专家团协同中枢…'
+            : '正在唤醒专属顾问…',
         lane,
         budget: turnBudget,
       })
@@ -2857,6 +2860,7 @@ export class AgentWatchDaemon {
         turnBudget,
         secrets: this.secretsToRedact,
         conversationId: currentConversationId,
+        skipWakeupEmit: true,
         onLog: (level, event, fields) => this.log(level, event, fields),
       })
       activityRelay.start()
