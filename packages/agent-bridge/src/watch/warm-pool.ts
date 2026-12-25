@@ -2,9 +2,9 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { redactSecrets } from '../edge-filter.ts'
 import {
-  StreamJsonTurnAccumulator,
   buildAgyWarmFrontdeskCommand,
   buildInlinePromptArg,
+  extractStepActivitiesFromStreamJsonFrame,
   parseUsageObject,
   resolveLaneModel,
   type StreamJsonStepActivity,
@@ -246,78 +246,23 @@ export class AgyWarmFrontdeskPool {
         session.activeTurn?.onConversationId?.(trimmedConv)
       }
     }
-    if (parsed.event === 'init') {
-      session.activeTurn?.onStepActivity?.({ kind: 'init', timestampMs: Date.now() })
-      return
-    }
-    if (parsed.event === 'step_update' && stepUpdateObj && session.activeTurn?.onStepActivity) {
-      const nowMs = Date.now()
-      const stepIndex = typeof stepUpdateObj.step_index === 'number' ? stepUpdateObj.step_index : undefined
-      const stepState =
-        typeof stepUpdateObj.state === 'string'
-          ? stepUpdateObj.state
-          : typeof stepUpdateObj.status === 'string'
-            ? stepUpdateObj.status
-            : undefined
-      const isDone =
-        stepState !== undefined &&
-        ['DONE', 'COMPLETED', 'SUCCESS', 'FINISHED'].includes(stepState.toUpperCase())
-      const toolCalls = Array.isArray(stepUpdateObj.tool_calls) ? stepUpdateObj.tool_calls : []
-      let emittedTool = false
-      for (const rawTc of toolCalls) {
-        if (!rawTc || typeof rawTc !== 'object' || Array.isArray(rawTc)) continue
-        const tc = rawTc as Record<string, unknown>
-        const name = typeof tc.name === 'string' ? tc.name.trim() : ''
-        if (!name) continue
-        const rawArgs = tc.args ?? tc.arguments
-        const args =
-          rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-            ? (rawArgs as Record<string, unknown>)
-            : undefined
-        session.activeTurn.onStepActivity({
-          kind: isDone ? 'tool_done' : 'tool_start',
-          toolName: name,
-          toolCallId:
-            typeof tc.id === 'string'
-              ? tc.id
-              : typeof tc.tool_call_id === 'string'
-                ? tc.tool_call_id
-                : undefined,
-          args,
-          stepIndex,
-          state: stepState,
-          timestampMs: nowMs,
-        })
-        emittedTool = true
-      }
-      if (!emittedTool) {
-        const singleName = String(
-          stepUpdateObj.tool_name ??
-            stepUpdateObj.toolName ??
-            ((stepUpdateObj.tool_call as Record<string, unknown> | undefined)?.name ?? ''),
-        ).trim()
-        if (singleName) {
-          session.activeTurn.onStepActivity({
-            kind: isDone ? 'tool_done' : 'tool_start',
-            toolName: singleName,
-            stepIndex,
-            state: stepState,
-            timestampMs: nowMs,
-          })
-          emittedTool = true
+    if (
+      parsed.event === 'init' ||
+      parsed.event === 'step_update' ||
+      parsed.event === 'thinking' ||
+      parsed.event === 'thought' ||
+      parsed.event === 'reasoning'
+    ) {
+      if (session.activeTurn?.onStepActivity) {
+        const nowMs = Date.now()
+        for (const act of extractStepActivitiesFromStreamJsonFrame(parsed, nowMs)) {
+          session.activeTurn.onStepActivity(act)
         }
-      }
-      if (!emittedTool) {
-        session.activeTurn.onStepActivity({
-          kind: typeof stepUpdateObj.text_delta === 'string' && stepUpdateObj.text_delta ? 'text_delta' : 'thinking',
-          stepIndex,
-          state: stepState,
-          timestampMs: nowMs,
-        })
       }
       return
     }
     if (parsed.event !== 'result') return
+    session.activeTurn?.onStepActivity?.({ kind: 'result', timestampMs: Date.now() })
 
     const resObj =
       parsed.result && typeof parsed.result === 'object' && !Array.isArray(parsed.result)
