@@ -1,6 +1,16 @@
 // HTTP & SSE transport module for Warm Service Studio (Website 2).
 // Strictly decoupled behind /api/container/v1/* endpoints.
 
+import {
+  DEFAULT_MAX_BATCH_BYTES,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_UPLOAD_BATCH_SIZE,
+  DEFAULT_UPLOAD_CONCURRENCY,
+  normalizeRelativePath,
+  sanitizePathSegment,
+  uploadFilesInBatches,
+} from './folder-drop.js'
+
 export function isSafeRedirectUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl) return false
   if (rawUrl.startsWith('/') && !rawUrl.startsWith('//')) return true
@@ -332,11 +342,24 @@ export async function listProjectFiles(projectId) {
 }
 
 export async function uploadProjectFile(projectId, file, prefix = null, options = {}) {
-  const safeName = (file.name || 'upload.bin').replace(/[\\/]+/g, '_')
+  const safeName = sanitizePathSegment(
+    options.filename || file?.uploadName || file?.name || 'upload.bin',
+    'upload.bin',
+  )
   const safePrefix = prefix
     ? String(prefix).replace(/^[/\\]+|[/\\]+$/g, '').replace(/\.\.+/g, '_')
     : ''
-  const relPath = options.relativePath || (safePrefix ? `${safePrefix}/${safeName}` : safeName)
+  const rawRelPath =
+    options.relativePath ||
+    file?.uploadRelativePath ||
+    file?.relativePath ||
+    (safePrefix ? `${safePrefix}/${safeName}` : safeName)
+  const relPath = normalizeRelativePath(
+    safePrefix && !rawRelPath.startsWith(`${safePrefix}/`) && !options.relativePath
+      ? `${safePrefix}/${rawRelPath}`
+      : rawRelPath,
+    safeName,
+  )
   const headers = {
     'Content-Type': 'application/octet-stream',
     'X-Sandbox-Path': encodeURIComponent(relPath),
@@ -354,24 +377,32 @@ export async function uploadProjectFile(projectId, file, prefix = null, options 
   })
 }
 
-export async function uploadProjectFiles(projectId, files, { prefix = null, onFileStatus } = {}) {
-  const list = Array.from(files || []).filter(Boolean)
-  const uploaded = []
-  const errors = []
-  for (let i = 0; i < list.length; i += 1) {
-    const file = list[i]
-    const localId = generateIdempotencyKey('up')
-    onFileStatus?.({ localId, file, index: i, total: list.length, status: 'uploading' })
-    try {
-      const res = await uploadProjectFile(projectId, file, prefix)
-      uploaded.push(res.file)
-      onFileStatus?.({ localId, file, index: i, total: list.length, status: 'done', uploadedFile: res.file })
-    } catch (err) {
-      errors.push({ file, error: err })
-      onFileStatus?.({ localId, file, index: i, total: list.length, status: 'error', error: err })
-    }
-  }
-  return { uploaded, errors }
+export async function uploadProjectFiles(
+  projectId,
+  files,
+  {
+    prefix = null,
+    batchSize = DEFAULT_UPLOAD_BATCH_SIZE,
+    concurrency = DEFAULT_UPLOAD_CONCURRENCY,
+    maxBatchBytes = DEFAULT_MAX_BATCH_BYTES,
+    maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+    onFileStatus,
+    onProgress,
+  } = {},
+) {
+  return uploadFilesInBatches(
+    files,
+    (file) => uploadProjectFile(projectId, file, prefix),
+    {
+      batchSize,
+      concurrency,
+      maxBatchBytes,
+      maxFileBytes,
+      generateLocalId: () => generateIdempotencyKey('up'),
+      onFileStatus,
+      onProgress,
+    },
+  )
 }
 
 export async function uploadVoiceBlob(projectId, blob, mimeType) {
@@ -494,11 +525,19 @@ export async function getSharedSpaces() {
 }
 
 export async function uploadSharedFile(file, opts = {}) {
-  const safeName = (file.name || 'shared-file.bin').replace(/[\\/]+/g, '_')
+  const safeName = sanitizePathSegment(
+    opts.filename || file?.uploadName || file?.name || 'shared-file.bin',
+    'shared-file.bin',
+  )
   const safePrefix = opts.prefix
     ? String(opts.prefix).replace(/^[/\\]+|[/\\]+$/g, '').replace(/\.\.+/g, '_')
     : ''
-  const relPath = opts.path || (safePrefix ? `${safePrefix}/${safeName}` : safeName)
+  const rawRelPath =
+    opts.path ||
+    file?.uploadRelativePath ||
+    file?.relativePath ||
+    (safePrefix ? `${safePrefix}/${safeName}` : safeName)
+  const relPath = normalizeRelativePath(rawRelPath, safeName)
   const headers = {
     'Content-Type': 'application/octet-stream',
     'X-Space-Path': encodeURIComponent(relPath),
@@ -516,6 +555,33 @@ export async function uploadSharedFile(file, opts = {}) {
     headers,
     body: file,
   })
+}
+
+export async function uploadSharedFiles(
+  files,
+  {
+    prefix = null,
+    batchSize = DEFAULT_UPLOAD_BATCH_SIZE,
+    concurrency = DEFAULT_UPLOAD_CONCURRENCY,
+    maxBatchBytes = DEFAULT_MAX_BATCH_BYTES,
+    maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+    onFileStatus,
+    onProgress,
+  } = {},
+) {
+  return uploadFilesInBatches(
+    files,
+    (file) => uploadSharedFile(file, { prefix }),
+    {
+      batchSize,
+      concurrency,
+      maxBatchBytes,
+      maxFileBytes,
+      generateLocalId: () => generateIdempotencyKey('shup'),
+      onFileStatus,
+      onProgress,
+    },
+  )
 }
 
 export async function deleteSharedFile(fileId) {

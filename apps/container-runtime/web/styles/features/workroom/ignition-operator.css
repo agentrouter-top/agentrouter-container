@@ -424,14 +424,51 @@
   color: var(--color-ink-muted);
 }
 
-.drop-intake-pick-btn {
+.drop-intake-pick-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 2px;
+}
+
+.drop-intake-pick-btn {
+  margin-top: 0;
+}
+
+.drop-intake-scan-status {
+  margin-top: 2px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--color-indigo);
 }
 
 .drop-intake-file-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  max-height: 232px;
+  overflow-y: auto;
+}
+
+.drop-intake-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 4px;
+  font-size: 12px;
+  color: var(--color-ink-muted);
+}
+
+.drop-intake-file-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--color-ink-faint);
 }
 
 .drop-intake-file-row {

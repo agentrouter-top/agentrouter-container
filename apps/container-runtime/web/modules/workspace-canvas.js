@@ -440,6 +440,8 @@ export function attachGlobalSpaceDropController({
   subEl = null,
   isEnabled = () => true,
   resolveDropScope = () => 'project',
+  extractFiles = null,
+  onScanStart = null,
   onDropProjectFiles,
   onDropSharedFiles,
 } = {}) {
@@ -466,8 +468,8 @@ export function attachGlobalSpaceDropController({
     }
     if (subEl) {
       subEl.textContent = isShared
-        ? '支持 PDF、Word、表格、图片等跨项目通用资料（单文件 ≤ 50 MB）'
-        : '支持拖拽任意资料文件，后台自动同步且不打断当前工作'
+        ? '支持拖拽文件或整个文件夹（自动读取子目录，单文件 ≤ 50 MB）'
+        : '支持拖拽任意资料文件或整个文件夹，后台自动同步且不打断当前工作'
     }
   }
 
@@ -513,11 +515,38 @@ export function attachGlobalSpaceDropController({
     }
   }
 
+  const deliverExtracted = (scope, extracted) => {
+    const isRich = extracted && !Array.isArray(extracted) && Array.isArray(extracted.files)
+    const files = isRich ? extracted.files : Array.from(extracted || [])
+    const meta = isRich ? extracted : null
+    if (files.length === 0 && !meta) return
+    if (scope === 'shared_customer') {
+      void onDropSharedFiles?.(files, meta)
+    } else {
+      void onDropProjectFiles?.(files, meta)
+    }
+  }
+
   const onDrop = (e) => {
     if (!isEnabled() || !hasFiles(e)) return
     e.preventDefault()
     e.stopPropagation()
     const scope = resolveDropScope(e) === 'shared_customer' ? 'shared_customer' : 'project'
+    if (typeof extractFiles === 'function') {
+      // Must call extractFiles synchronously inside drop event before DataTransfer clears.
+      const maybePromise = extractFiles(e.dataTransfer, { scope })
+      hide()
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        onScanStart?.({ scope })
+        void maybePromise.then(
+          (result) => deliverExtracted(scope, result),
+          () => deliverExtracted(scope, { files: [], skippedJunkCount: 0, skippedErrorCount: 1, warnings: ['读取文件夹内容失败，请重试'] }),
+        )
+      } else {
+        deliverExtracted(scope, maybePromise)
+      }
+      return
+    }
     const dropped = Array.from(e.dataTransfer?.files || [])
     hide()
     if (dropped.length === 0) return
