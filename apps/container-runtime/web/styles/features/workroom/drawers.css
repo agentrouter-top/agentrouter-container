@@ -71,6 +71,29 @@
   margin-bottom: 20px;
 }
 
+.drawer-primary-actions-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.drawer-primary-actions-row .btn {
+  width: 100%;
+  padding-left: 10px;
+  padding-right: 10px;
+  white-space: nowrap;
+}
+
+.drawer-new-blank-btn {
+  border-color: rgba(91, 77, 150, 0.34);
+  color: var(--color-indigo);
+}
+
+.drawer-new-blank-btn:hover {
+  border-color: var(--color-indigo);
+  background: var(--color-indigo-tint);
+}
+
 .project-drawer-list {
   display: flex;
   flex-direction: column;

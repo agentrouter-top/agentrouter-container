@@ -123,6 +123,7 @@ import {
   hasDeliverableOrWorkingArtifacts,
   hasNonVoiceInputFiles,
   isActionableIntakeEvent,
+  isBlankProjectEntry,
   isQaLoopActive,
   isSubstantiveAgentEvent,
   resolveCoordinatorLabel,
@@ -2108,6 +2109,43 @@ export class AgentWatchDaemon {
           return { status: 'triggered', promise, sseCursor: targetSeq }
         }
 
+        // Blank-project entry guard: creating a blank project opens an empty drag-and-drop workroom
+        // and MUST trigger 0 unsolicited AI turns until the customer explicitly sends a chat/voice
+        // message, card response, or submits staged files/annotations.
+        if (isBlankProjectEntry(project) && latestAgentSeq === 0) {
+          const initialCustomerEvents = allEvents.filter(isActionableIntakeEvent)
+          if (initialCustomerEvents.length === 0) {
+            const maxSeq = allEvents.reduce((max, e) => (e.seq > max ? e.seq : max), 0)
+            const seededBlankState: ProjectWatchState = {
+              version: 1,
+              projectId: project.id,
+              runner: this.config.runner,
+              conversationId: null,
+              frontdeskConversationId: null,
+              workerConversationId: null,
+              specialistConversations: {},
+              lastHandledSeq: maxSeq,
+              initialized: true,
+              lastRunAt: null,
+              lastRunStatus: null,
+              lastError: null,
+              turnCount: 0,
+              workerTurnCount: 0,
+              lastWorkerRunAt: null,
+              lastWorkerStatus: null,
+              lastWorkerError: null,
+              transcriptCursors: {},
+            }
+            await writeWatchStateAtomic(this.config.workDir, seededBlankState, sandboxOpts)
+            this.log('INFO', 'blank_project_seeded_idle', {
+              projectId: project.id,
+              status: project.status,
+              lastHandledSeq: maxSeq,
+            })
+            return { status: 'seeded_idle', sseCursor: maxSeq }
+          }
+        }
+
         // Brand-new consult project race guard: wait briefly for the customer's first text/voice
         // message (which arrives right after POST /projects) instead of firing a blank greeting.
         if (
@@ -2176,6 +2214,9 @@ export class AgentWatchDaemon {
         }
         const allEvents = await fetchAllEventsAfter(this.client, project.id, state.lastHandledSeq)
         const customerEvents = allEvents.filter(isActionableIntakeEvent)
+        if (isBlankProjectEntry(project) && customerEvents.length === 0) {
+          return { status: 'idle', sseCursor: state.lastHandledSeq }
+        }
         const targetSeq =
           customerEvents.length > 0
             ? customerEvents[customerEvents.length - 1]!.seq

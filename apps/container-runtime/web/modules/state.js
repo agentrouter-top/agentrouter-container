@@ -177,6 +177,10 @@ export function deriveStageList(definition, project) {
   ]
 }
 
+export function isBlankProject(project) {
+  return Boolean(project && project.intakeData?.entry === 'blank_project')
+}
+
 export function hasDeliverableFiles(files = state.activeFiles) {
   return Array.isArray(files) && files.some((f) => f && f.area === 'deliverables')
 }
@@ -243,6 +247,9 @@ export function deriveStageDisplayLabel(definition, project, files = state.activ
     ) {
       return project.workflowMode === 'consult' ? '需求沟通' : '待完善'
     }
+    if (isBlankProject(project) && Number(project.lastEventSeq || 0) === 0 && targetFiles.length === 0) {
+      return '空白就绪'
+    }
   }
 
   const matched = stages.find((s) => s.id === project.currentStageId)
@@ -280,6 +287,9 @@ export function deriveProjectStatusLabel(project) {
   if (project.workflowMode === 'consult' && project.uploadUnlocked) return '待传材料'
   if (project.status === 'delivered') return '待验收'
   if (project.status === 'awaiting_customer') return '待确认'
+  if (isBlankProject(project) && Number(project.lastEventSeq || 0) === 0 && project.status === 'open') {
+    return '空白就绪'
+  }
   return '进行中'
 }
 

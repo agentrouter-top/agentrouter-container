@@ -21,6 +21,7 @@ export function renderProjectSwitcher(containerEl, {
   sharedCount = 0,
   onSelectProject,
   onNewConsult,
+  onNewBlankProject,
   onOpenQuickUpload,
   onOpenSharedSpace,
   onRefreshProjects,
@@ -29,25 +30,58 @@ export function renderProjectSwitcher(containerEl, {
   containerEl.textContent = ''
 
   const storefrontEnabled = definition?.canvasPolicy?.storefrontEnabled !== false
+  const supportsBlankQuickCreate =
+    storefrontEnabled &&
+    definition?.canvasPluginId !== 'sheet' &&
+    typeof onNewBlankProject === 'function'
   const intakeEnabled = Boolean(definition?.eventCatalog?.intakeEnabled)
 
   const actions = document.createElement('div')
   actions.className = 'drawer-actions-stack'
 
   if (storefrontEnabled) {
-    const newConsultBtn = document.createElement('button')
-    newConsultBtn.type = 'button'
-    newConsultBtn.className = 'btn btn-primary btn-touch full-width'
-    newConsultBtn.textContent = '+ 开始新的顾问咨询'
-    newConsultBtn.addEventListener('click', () => onNewConsult?.())
+    if (supportsBlankQuickCreate) {
+      const primaryRow = document.createElement('div')
+      primaryRow.className = 'drawer-primary-actions-row'
 
-    const quickUploadBtn = document.createElement('button')
-    quickUploadBtn.type = 'button'
-    quickUploadBtn.className = 'btn btn-secondary btn-touch full-width'
-    quickUploadBtn.textContent = '老客户快捷上传材料'
-    quickUploadBtn.addEventListener('click', () => onOpenQuickUpload?.())
+      const newProjectBtn = document.createElement('button')
+      newProjectBtn.type = 'button'
+      newProjectBtn.id = 'btn-drawer-new-project'
+      newProjectBtn.className = 'btn btn-primary btn-touch'
+      newProjectBtn.textContent = '+ 新建项目'
+      newProjectBtn.addEventListener('click', () => onNewConsult?.())
 
-    actions.append(newConsultBtn, quickUploadBtn)
+      const newBlankBtn = document.createElement('button')
+      newBlankBtn.type = 'button'
+      newBlankBtn.id = 'btn-drawer-new-blank'
+      newBlankBtn.className = 'btn btn-secondary btn-touch drawer-new-blank-btn'
+      newBlankBtn.textContent = '+ 空白项目'
+      newBlankBtn.addEventListener('click', () => onNewBlankProject?.())
+
+      primaryRow.append(newProjectBtn, newBlankBtn)
+
+      const quickUploadBtn = document.createElement('button')
+      quickUploadBtn.type = 'button'
+      quickUploadBtn.className = 'btn btn-ghost btn-touch full-width'
+      quickUploadBtn.textContent = '老客户快捷上传材料'
+      quickUploadBtn.addEventListener('click', () => onOpenQuickUpload?.())
+
+      actions.append(primaryRow, quickUploadBtn)
+    } else {
+      const newConsultBtn = document.createElement('button')
+      newConsultBtn.type = 'button'
+      newConsultBtn.className = 'btn btn-primary btn-touch full-width'
+      newConsultBtn.textContent = '+ 开始新的顾问咨询'
+      newConsultBtn.addEventListener('click', () => onNewConsult?.())
+
+      const quickUploadBtn = document.createElement('button')
+      quickUploadBtn.type = 'button'
+      quickUploadBtn.className = 'btn btn-secondary btn-touch full-width'
+      quickUploadBtn.textContent = '老客户快捷上传材料'
+      quickUploadBtn.addEventListener('click', () => onOpenQuickUpload?.())
+
+      actions.append(newConsultBtn, quickUploadBtn)
+    }
   } else if (typeof onRefreshProjects === 'function') {
     const refreshBtn = document.createElement('button')
     refreshBtn.type = 'button'
