@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
+import { z } from 'zod'
 import { SafeRelativePathSchema, SandboxAreaSchema } from '@agentrouter-top/container-protocol'
 import { HttpError } from '../errors.ts'
+import { emitIntakeSubmittedTelemetry } from '../telemetry.ts'
 import {
   MAX_VOICE_BYTES,
   PostCustomerMessageBodySchema,
@@ -23,6 +25,48 @@ import {
   type CustomerRouteIdentity,
   type RouteContext,
 } from './helpers.ts'
+
+const IntakeNotifyBodySchema = z.object({
+  batchId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/, 'batchId must be a safe ASCII identifier'),
+  fileCount: z.number().int().min(0).max(100_000).optional().default(0),
+  totalBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional().default(0),
+  entry: z.enum(['concierge_drop', 'drop', 'workspace']).optional().default('concierge_drop'),
+})
+
+const INTAKE_NOTIFY_WINDOW_MS = 60_000
+const INTAKE_NOTIFY_MAX_PER_WINDOW = 5
+const INTAKE_NOTIFY_MAX_KEYS = 2_000
+const intakeNotifyTimestamps = new Map<string, number[]>()
+
+function consumeIntakeNotifyRateLimit(key: string, nowMs = Date.now()): boolean {
+  const cutoff = nowMs - INTAKE_NOTIFY_WINDOW_MS
+  const existing = intakeNotifyTimestamps.get(key)
+  const recent = existing ? existing.filter((ts) => ts > cutoff) : []
+  if (recent.length >= INTAKE_NOTIFY_MAX_PER_WINDOW) {
+    intakeNotifyTimestamps.set(key, recent)
+    return false
+  }
+  if (!existing && intakeNotifyTimestamps.size >= INTAKE_NOTIFY_MAX_KEYS) {
+    for (const [k, list] of intakeNotifyTimestamps) {
+      if (list.every((ts) => ts <= cutoff)) {
+        intakeNotifyTimestamps.delete(k)
+      }
+      if (intakeNotifyTimestamps.size < INTAKE_NOTIFY_MAX_KEYS) break
+    }
+    if (intakeNotifyTimestamps.size >= INTAKE_NOTIFY_MAX_KEYS) {
+      const oldestKey = intakeNotifyTimestamps.keys().next().value
+      if (oldestKey !== undefined) intakeNotifyTimestamps.delete(oldestKey)
+    }
+  }
+  recent.push(nowMs)
+  intakeNotifyTimestamps.set(key, recent)
+  return true
+}
 
 export async function tryRouteCustomerProjects(
   ctx: RouteContext,
@@ -224,6 +268,51 @@ export async function tryRouteCustomerProjects(
         await store.recordProjectTrafficAsync(projectId, { fileBytesIn: result.file.bytes })
       }
       sendJson(res, result.deduplicated ? 200 : 201, result)
+      return true
+    }
+
+    if (method === 'POST' && rest === '/intake-notify') {
+      const existingProj = await store.getProjectOrThrow(projectId, access)
+      const parsed = IntakeNotifyBodySchema.parse(await readJsonBody(req))
+      const releaseMode = existingProj.deliveryReleaseMode ?? 'auto'
+      if (releaseMode !== 'manual_release' && parsed.entry !== 'concierge_drop') {
+        sendJson(res, 200, {
+          accepted: false,
+          skipped: true,
+          reason: 'not_intake_release_mode',
+          batchId: parsed.batchId,
+        })
+        return true
+      }
+      const rateKey = `${projectId}:${subject}`
+      if (!consumeIntakeNotifyRateLimit(rateKey)) {
+        throw new HttpError(
+          429,
+          'rate_limited',
+          'Too many intake notifications for this project; please wait a moment',
+        )
+      }
+      let inserted = false
+      try {
+        const resEmit = await emitIntakeSubmittedTelemetry(store.pool, config, {
+          projectId,
+          title: existingProj.title,
+          customerSubject: existingProj.subject,
+          batchId: parsed.batchId,
+          fileCount: parsed.fileCount,
+          totalBytes: parsed.totalBytes,
+          releaseMode,
+          entry: parsed.entry,
+        })
+        inserted = resEmit.inserted
+      } catch {
+        // Never fail or block customer intake if telemetry outbox encounters a transient error
+      }
+      sendJson(res, 202, {
+        accepted: true,
+        deduplicated: !inserted,
+        batchId: parsed.batchId,
+      })
       return true
     }
 
