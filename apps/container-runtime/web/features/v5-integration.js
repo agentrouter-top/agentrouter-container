@@ -1,0 +1,496 @@
+// XuZhang V5 Integration Orchestrator (`web/features/v5-integration.js`).
+// Stitches all 5 disjoint Wave 2 UI modules into one cohesive 60% / 40% porcelain workroom:
+//   - FE-1 `v5-shell`  (Pure 50px Topbar, Dual-Space Rail, IdentityDialog, Popovers, Empty/Personal/Delivery)
+//   - FE-2 `v5-canvas` (Universal README.md, Rigid 794x1123 A4, Non-Word Viewers, Version History & Diff)
+//   - FE-3 `v5-swarm`  (Left 60% Hybrid Magazine x Paper-CLI Swarm Board)
+//   - FE-4 `v5-stream` (Right 40% Pure-White S2-D Stream, Heartbeat/T1, Q3/R1, C3 Pill, A3-L1 Console)
+//   - FE-5 `v5-extras` (Plans & Quotas, Swarm Calm Gate, Quota Guards, Preferences Doc, Share Popover & Guest A4)
+// Uses pure DOM element composition only (zero raw HTML string injection or native blocking dialogs).
+
+import {
+  getChatProjectId,
+  getPreviewProject,
+  getPreviewProjectId,
+  setActiveLeftTab,
+  setActiveSpace,
+  state,
+} from '../modules/state.js'
+
+const PORTAL_MOUNT_IDS = [
+  'v5-shell-identity-dialog-mount',
+  'v5-shell-account-popover-mount',
+  'v5-shell-notify-popover-mount',
+  'v5-shell-confirm-popover-mount',
+]
+
+export function createV5Integration(ctx = {}, opts = {}) {
+  const doc = opts.doc || (typeof document !== 'undefined' ? document : null)
+  const win = opts.win || (typeof window !== 'undefined' ? window : null)
+
+  let mounted = false
+  let syncing = false
+  let personalFilePreviewActive = false
+  let lastCanvasLoadKey = ''
+  let lastRefreshedSubject = null
+  let extrasViewportMountEl = null
+  let accountPopoverObserver = null
+  let extrasOverlayObserver = null
+
+  function getEl(id) {
+    return doc?.getElementById?.(id) || null
+  }
+
+  function getShell() {
+    return ctx.v5Shell || win?.__v5Shell || null
+  }
+
+  function getCanvas() {
+    return ctx.workspaceCanvas?.getV5Canvas?.() || win?.__v5Canvas || null
+  }
+
+  function getSwarm() {
+    return ctx.teamBoardKit?.getHybridBoard?.() || win?.__v5Swarm || null
+  }
+
+  function getStream() {
+    return ctx.v5Stream || win?.__v5Stream || null
+  }
+
+  function getExtras() {
+    return ctx.v5Extras || win?.__v5Extras || null
+  }
+
+  function isV5ShellActive() {
+    const appEl = getEl('app')
+    return Boolean(
+      state.layer === 'workroom' &&
+        appEl &&
+        appEl.classList?.contains?.('v5-shell-active'),
+    )
+  }
+
+  /**
+   * 1. Move fixed-position dialog & popover mount anchors directly onto `document.body` so
+   *    `IdentityDialog` works seamlessly over `#layer-storefront` (when `#app` is hidden) and
+   *    popovers never interfere with the `#v5-workroom-mounts` 60/40 CSS Grid.
+   * 2. Move `#v5-canvas-root`, `#v5-swarm-root`, and dedicated `#v5-extras-viewport-mount`
+   *    directly inside `#v5-shell-main-viewport` (before `#v5-shell-toast-host`) so Left 60%
+   *    cleanly switches between Shell views, Canvas views, Hybrid Swarm Board, and FE-5 overlays.
+   */
+  function stitchDomSlots() {
+    if (!doc) return false
+    const body = doc.body
+    if (body && typeof body.appendChild === 'function') {
+      for (const id of PORTAL_MOUNT_IDS) {
+        const node = getEl(id)
+        if (node && node.parentNode !== body) {
+          node.classList?.add?.('v5-portal-mount')
+          body.appendChild(node)
+        }
+      }
+    }
+
+    const mainViewport = getEl('v5-shell-main-viewport')
+    if (mainViewport && typeof mainViewport.insertBefore === 'function') {
+      const toastHost = getEl('v5-shell-toast-host')
+      const canvasRoot = getEl('v5-canvas-root')
+      const swarmRoot = getEl('v5-swarm-root')
+      if (canvasRoot && canvasRoot.parentNode !== mainViewport) {
+        canvasRoot.classList?.add?.('v5-integrated-viewport-pane')
+        mainViewport.insertBefore(canvasRoot, toastHost || null)
+      }
+      if (swarmRoot && swarmRoot.parentNode !== mainViewport) {
+        swarmRoot.classList?.add?.('v5-integrated-viewport-pane')
+        mainViewport.insertBefore(swarmRoot, toastHost || null)
+      }
+      if (!extrasViewportMountEl || extrasViewportMountEl.parentNode !== mainViewport) {
+        extrasViewportMountEl = getEl('v5-extras-viewport-mount')
+        if (!extrasViewportMountEl && typeof doc.createElement === 'function') {
+          extrasViewportMountEl = doc.createElement('div')
+          extrasViewportMountEl.id = 'v5-extras-viewport-mount'
+          extrasViewportMountEl.className = 'v5-mount-slot v5-integrated-viewport-pane hidden'
+        }
+        if (extrasViewportMountEl && extrasViewportMountEl.parentNode !== mainViewport) {
+          extrasViewportMountEl.classList?.add?.('v5-integrated-viewport-pane')
+          mainViewport.insertBefore(extrasViewportMountEl, toastHost || null)
+        }
+      }
+    }
+    return true
+  }
+
+  function ensureCanvasLoadedForActiveTab(projectId, tab) {
+    const canvas = getCanvas()
+    if (!canvas || !projectId) return
+    const activeFileId = state.activePreviewFile?.id || ''
+    const desiredKey = `${projectId}:${tab}:${tab === 'doc' ? activeFileId : ''}`
+    if (lastCanvasLoadKey === desiredKey) return
+
+    const currentCanvasState = canvas.getState?.()
+    if (
+      tab === 'brief' &&
+      currentCanvasState?.view === 'brief' &&
+      lastCanvasLoadKey.startsWith(`${projectId}:brief:`)
+    ) {
+      lastCanvasLoadKey = desiredKey
+      return
+    }
+
+    lastCanvasLoadKey = desiredKey
+    if (tab === 'versions') {
+      void canvas.openVersions?.(projectId)
+    } else if (tab === 'doc') {
+      void canvas.openRigidA4Doc?.(state.activePreviewFile || null, { projectId })
+    } else {
+      void canvas.openBrief?.(projectId)
+    }
+  }
+
+  function syncSurfaceVisibility({ skipShellSync = false, skipExtrasSync = false } = {}) {
+    if (syncing) return
+    syncing = true
+    try {
+      stitchDomSlots()
+
+      const shell = getShell()
+      if (!skipShellSync) {
+        shell?.sync?.()
+      }
+
+      const extras = getExtras()
+      const active = isV5ShellActive()
+      const shellViewportHost = getEl('v5-shell-viewport-host')
+      const canvasRoot = getEl('v5-canvas-root')
+      const swarmRoot = getEl('v5-swarm-root')
+      const streamRoot = getEl('v5-stream-root')
+      const extrasMount = extrasViewportMountEl || getEl('v5-extras-viewport-mount')
+
+      if (!active) {
+        canvasRoot?.classList?.add?.('hidden')
+        swarmRoot?.classList?.add?.('hidden')
+        streamRoot?.classList?.add?.('hidden')
+        extrasMount?.classList?.add?.('hidden')
+        return
+      }
+
+      // Right 40% pure-white stream & bottom dock stays continuously alive across all V5 workroom states
+      streamRoot?.classList?.remove?.('hidden')
+      getStream()?.syncFromState?.()
+
+      // Re-attach FE-5 topbar share anchor, pinned Preferences rail entry, Account Popover plans link,
+      // Swarm tab lock & Quota Guard hosts right after shell DOM sync!
+      if (!skipExtrasSync) {
+        extras?.sync?.()
+      }
+
+      const activeExtrasOverlay = extras?.getActiveOverlay?.() || null
+      if (activeExtrasOverlay) {
+        // FE-5 overlay owns Left Center Desk (`plans` | `preferences` | `swarm-gate`)
+        shellViewportHost?.classList?.add?.('is-extras-overlay')
+        shellViewportHost?.classList?.remove?.('is-personal-file-overlay')
+        canvasRoot?.classList?.add?.('hidden')
+        swarmRoot?.classList?.add?.('hidden')
+        extrasMount?.classList?.remove?.('hidden')
+        return
+      }
+
+      shellViewportHost?.classList?.remove?.('is-extras-overlay')
+      extrasMount?.classList?.add?.('hidden')
+
+      const previewProj = getPreviewProject() || state.activeProject
+      const previewProjectId = getPreviewProjectId() || getChatProjectId() || previewProj?.id || null
+      const viewportMode = shellViewportHost?.dataset?.v5ViewportMode || ''
+      const isShellYielded =
+        viewportMode === 'yield' ||
+        Boolean(shellViewportHost?.classList?.contains?.('is-yielded'))
+
+      if (
+        state.activeSpace === 'personal' &&
+        personalFilePreviewActive &&
+        viewportMode !== 'veil'
+      ) {
+        // Show FE-2 non-word/A4 preview for a clicked Personal Space material
+        shellViewportHost?.classList?.add?.('is-personal-file-overlay')
+        canvasRoot?.classList?.remove?.('hidden')
+        swarmRoot?.classList?.add?.('hidden')
+        return
+      }
+
+      shellViewportHost?.classList?.remove?.('is-personal-file-overlay')
+
+      if (!isShellYielded) {
+        // FE-1 shell owns Left Center Desk (Empty Workspace, Personal Space overview, Drop Veil, Delivery Close-Out)
+        canvasRoot?.classList?.add?.('hidden')
+        swarmRoot?.classList?.add?.('hidden')
+        return
+      }
+
+      // Active Engineering Repo — yield cleanly to FE-3 Swarm Board or FE-2 Canvas
+      const tab = state.activeLeftTab || 'brief'
+      if (tab === 'swarm') {
+        canvasRoot?.classList?.add?.('hidden')
+        swarmRoot?.classList?.remove?.('hidden')
+        getSwarm()?.render?.()
+      } else {
+        swarmRoot?.classList?.add?.('hidden')
+        canvasRoot?.classList?.remove?.('hidden')
+        ensureCanvasLoadedForActiveTab(previewProjectId, tab)
+      }
+    } finally {
+      syncing = false
+    }
+  }
+
+  function closeBlockingExtrasOverlay() {
+    const extras = getExtras()
+    const active = extras?.getActiveOverlay?.() || null
+    if (active === 'plans') {
+      extras.closePlans?.()
+    } else if (active === 'preferences') {
+      extras.closePreferences?.()
+    }
+  }
+
+  function maybeHydratePersonalSpace() {
+    if (!state.me?.authenticated) {
+      lastRefreshedSubject = null
+      return
+    }
+    const subj = state.me.subject || '__auth__'
+    if (lastRefreshedSubject === subj) return
+    lastRefreshedSubject = subj
+    const shell = getShell()
+    if (typeof shell?.refreshReposAndPersonalSpace === 'function') {
+      void shell.refreshReposAndPersonalSpace().then(() => {
+        syncSurfaceVisibility()
+      })
+    }
+  }
+
+  function handleCanvasFocus(evt) {
+    const detail = evt?.detail
+    if (!detail || typeof detail !== 'object') return
+    closeBlockingExtrasOverlay()
+    const view = String(detail.view || '').trim().toLowerCase()
+    if (view === 'personal') {
+      const hasFileTarget = Boolean(detail.fileId || detail.path || detail.basename)
+      personalFilePreviewActive = hasFileTarget
+      setActiveSpace('personal')
+    } else if (view === 'swarm' || view === 'brief' || view === 'doc') {
+      personalFilePreviewActive = false
+      setActiveSpace('repo')
+      setActiveLeftTab(view)
+      const pid = detail.projectId || getPreviewProjectId() || getChatProjectId() || ''
+      if (view === 'brief' || view === 'doc') {
+        lastCanvasLoadKey = `${pid}:${view}:${view === 'doc' ? detail.fileId || '' : ''}`
+      }
+    }
+    syncSurfaceVisibility()
+  }
+
+  function handlePreviewSpaceChange(evt) {
+    const detail = evt?.detail || {}
+    closeBlockingExtrasOverlay()
+    if (detail.space === 'personal') {
+      setActiveSpace('personal')
+      personalFilePreviewActive = false
+      state.activePreviewFile = null
+    } else if (detail.space === 'repo') {
+      setActiveSpace('repo')
+      personalFilePreviewActive = false
+      lastCanvasLoadKey = ''
+    }
+    syncSurfaceVisibility()
+  }
+
+  function handleLeftTabOrVersions(evt) {
+    const detail = evt?.detail || {}
+    closeBlockingExtrasOverlay()
+    personalFilePreviewActive = false
+    if (evt?.type === 'xuzhang:open-versions') {
+      setActiveLeftTab('versions')
+      lastCanvasLoadKey = ''
+    } else if (detail.tab) {
+      lastCanvasLoadKey = ''
+    }
+    syncSurfaceVisibility()
+  }
+
+  function handleCanvasTabChange(evt) {
+    const detail = evt?.detail || {}
+    if (detail.tab === 'file' && state.activeSpace === 'personal') {
+      personalFilePreviewActive = true
+    } else if (detail.tab === 'personal') {
+      personalFilePreviewActive = false
+    } else if (detail.tab === 'brief' || detail.tab === 'doc' || detail.tab === 'versions') {
+      const pid = detail.projectId || getPreviewProjectId() || getChatProjectId() || ''
+      const fid = detail.file?.id || ''
+      lastCanvasLoadKey = `${pid}:${detail.tab}:${detail.tab === 'doc' ? fid : ''}`
+    }
+    syncSurfaceVisibility({ skipShellSync: true })
+  }
+
+  function handleVersionRestored() {
+    lastCanvasLoadKey = ''
+    syncSurfaceVisibility()
+  }
+
+  function handleStateSync() {
+    syncSurfaceVisibility({ skipShellSync: true })
+  }
+
+  function handleExtrasOverlayTrigger() {
+    syncSurfaceVisibility({ skipShellSync: true, skipExtrasSync: true })
+  }
+
+  function wrapExtrasOverlayMethods() {
+    const extras = getExtras()
+    if (!extras || extras.__v5IntegrationWrapped) return
+    extras.__v5IntegrationWrapped = true
+
+    for (const method of ['openPlans', 'closePlans', 'closePreferences', 'openSwarmGate']) {
+      if (typeof extras[method] === 'function') {
+        const orig = extras[method].bind(extras)
+        extras[method] = (...args) => {
+          const out = orig(...args)
+          syncSurfaceVisibility({ skipShellSync: method === 'openSwarmGate', skipExtrasSync: true })
+          return out
+        }
+      }
+    }
+    if (typeof extras.openPreferences === 'function') {
+      const origOpenPrefs = extras.openPreferences.bind(extras)
+      extras.openPreferences = async (...args) => {
+        const out = await origOpenPrefs(...args)
+        syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: true })
+        return out
+      }
+    }
+  }
+
+  function bindObservers() {
+    if (typeof MutationObserver !== 'function') return
+
+    const accountMount = getEl('v5-shell-account-popover-mount')
+    if (accountMount && !accountPopoverObserver) {
+      accountPopoverObserver = new MutationObserver(() => {
+        getExtras()?.sync?.()
+      })
+      accountPopoverObserver.observe(accountMount, { childList: true, subtree: true })
+    }
+
+    const extrasMount = extrasViewportMountEl || getEl('v5-extras-viewport-mount')
+    if (extrasMount && !extrasOverlayObserver) {
+      extrasOverlayObserver = new MutationObserver(() => {
+        syncSurfaceVisibility({ skipShellSync: true, skipExtrasSync: true })
+      })
+      extrasOverlayObserver.observe(extrasMount, {
+        childList: true,
+        attributes: true,
+        subtree: true,
+        attributeFilter: ['class'],
+      })
+    }
+  }
+
+  function mount() {
+    if (mounted) return controller
+    mounted = true
+    stitchDomSlots()
+    wrapExtrasOverlayMethods()
+    bindObservers()
+
+    if (win && typeof win.addEventListener === 'function') {
+      win.addEventListener('xuzhang:canvas-focus', handleCanvasFocus)
+      win.addEventListener('xuzhang:preview-space-change', handlePreviewSpaceChange)
+      win.addEventListener('xuzhang:left-tab-change', handleLeftTabOrVersions)
+      win.addEventListener('xuzhang:switch-left-tab', handleLeftTabOrVersions)
+      win.addEventListener('xuzhang:open-versions', handleLeftTabOrVersions)
+      win.addEventListener('xuzhang:canvas-tab-change', handleCanvasTabChange)
+      win.addEventListener('xuzhang:version-restored', handleVersionRestored)
+      win.addEventListener('xuzhang:v5-state-sync', handleStateSync)
+      win.addEventListener('xuzhang:open-plans', handleExtrasOverlayTrigger)
+      win.addEventListener('xuzhang:open-preferences', handleExtrasOverlayTrigger)
+    }
+
+    // Wrap ctx.openProject & ctx.renderWorkroomChrome non-destructively so project opens
+    // immediately hydrate Left 60% README/A4 + Right 40% S2-D stream + FE-5 Topbar Share.
+    if (typeof ctx.openProject === 'function' && !ctx.__v5WrappedOpenProject) {
+      const origOpenProject = ctx.openProject
+      ctx.__v5WrappedOpenProject = true
+      ctx.openProject = async (...args) => {
+        closeBlockingExtrasOverlay()
+        personalFilePreviewActive = false
+        lastCanvasLoadKey = ''
+        const res = await origOpenProject(...args)
+        maybeHydratePersonalSpace()
+        syncSurfaceVisibility()
+        return res
+      }
+    }
+
+    if (typeof ctx.renderWorkroomChrome === 'function' && !ctx.__v5WrappedWorkroomChrome) {
+      const origRenderWorkroomChrome = ctx.renderWorkroomChrome
+      ctx.__v5WrappedWorkroomChrome = true
+      ctx.renderWorkroomChrome = (...args) => {
+        const res = origRenderWorkroomChrome(...args)
+        syncSurfaceVisibility()
+        return res
+      }
+    }
+
+    syncSurfaceVisibility()
+    return controller
+  }
+
+  function destroy() {
+    if (!mounted) return
+    mounted = false
+    accountPopoverObserver?.disconnect?.()
+    accountPopoverObserver = null
+    extrasOverlayObserver?.disconnect?.()
+    extrasOverlayObserver = null
+    if (win && typeof win.removeEventListener === 'function') {
+      win.removeEventListener('xuzhang:canvas-focus', handleCanvasFocus)
+      win.removeEventListener('xuzhang:preview-space-change', handlePreviewSpaceChange)
+      win.removeEventListener('xuzhang:left-tab-change', handleLeftTabOrVersions)
+      win.removeEventListener('xuzhang:switch-left-tab', handleLeftTabOrVersions)
+      win.removeEventListener('xuzhang:open-versions', handleLeftTabOrVersions)
+      win.removeEventListener('xuzhang:canvas-tab-change', handleCanvasTabChange)
+      win.removeEventListener('xuzhang:version-restored', handleVersionRestored)
+      win.removeEventListener('xuzhang:v5-state-sync', handleStateSync)
+      win.removeEventListener('xuzhang:open-plans', handleExtrasOverlayTrigger)
+      win.removeEventListener('xuzhang:open-preferences', handleExtrasOverlayTrigger)
+    }
+  }
+
+  const controller = {
+    mount,
+    destroy,
+    sync: () => {
+      maybeHydratePersonalSpace()
+      syncSurfaceVisibility()
+    },
+    stitchDomSlots,
+    getExtrasViewportMount: () => extrasViewportMountEl || getEl('v5-extras-viewport-mount'),
+    isPersonalFilePreviewActive: () => personalFilePreviewActive,
+    clearPersonalFilePreview: () => {
+      personalFilePreviewActive = false
+      state.activePreviewFile = null
+      syncSurfaceVisibility()
+    },
+    getModuleHandles: () => ({
+      shell: getShell(),
+      canvas: getCanvas(),
+      swarm: getSwarm(),
+      stream: getStream(),
+      extras: getExtras(),
+    }),
+  }
+
+  if (win && opts.exposeGlobal !== false) {
+    win.__v5Integration = controller
+  }
+
+  return controller
+}

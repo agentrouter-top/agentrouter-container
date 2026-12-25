@@ -730,7 +730,8 @@ export async function serveStaticWeb(
     resolvedFilePath = realTarget
   } catch (err) {
     if (err instanceof HttpError) throw err
-    if (!path.extname(cleanRel)) {
+    const isSpaShareRoute = cleanRel === 'share' || cleanRel.startsWith('share/')
+    if (!path.extname(cleanRel) || isSpaShareRoute) {
       targetPath = path.join(resolvedWebDir, 'index.html')
       fileStat = await stat(targetPath)
       resolvedFilePath = await realpath(targetPath).catch(() => targetPath)
