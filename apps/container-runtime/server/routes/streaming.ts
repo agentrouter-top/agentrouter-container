@@ -190,15 +190,32 @@ export function openSseStream(
       }
     })()
   }
+  const onCanvasFocus = (focusPayload: unknown) => {
+    if (closed) return
+    if (isCustomerNonOperator && manualReleaseActive) {
+      const rec =
+        focusPayload && typeof focusPayload === 'object'
+          ? (focusPayload as Record<string, unknown>)
+          : null
+      if (rec?.area === 'working') return
+    }
+    try {
+      writeSseFrame(`event: canvas_focus\ndata: ${JSON.stringify(focusPayload)}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
   const eventChannel = `project:${projectId}`
   const studioChannel = `studio_status:${projectId}`
   const usageChannel = `usage_status:${projectId}`
   const annotationChannel = `annotation:${projectId}`
+  const canvasFocusChannel = `canvas_focus:${projectId}`
   const releaseModeChannel = `release_mode:${projectId}`
   ctx.store.eventsBus.on(eventChannel, onNudge)
   ctx.store.eventsBus.on(studioChannel, onStudioStatus)
   ctx.store.eventsBus.on(usageChannel, onUsageStatus)
   ctx.store.eventsBus.on(annotationChannel, onAnnotationEvent)
+  ctx.store.eventsBus.on(canvasFocusChannel, onCanvasFocus)
   ctx.store.eventsBus.on(releaseModeChannel, onReleaseMode)
 
   const pollTimer = setInterval(() => {
@@ -235,6 +252,7 @@ export function openSseStream(
     ctx.store.eventsBus.off(studioChannel, onStudioStatus)
     ctx.store.eventsBus.off(usageChannel, onUsageStatus)
     ctx.store.eventsBus.off(annotationChannel, onAnnotationEvent)
+    ctx.store.eventsBus.off(canvasFocusChannel, onCanvasFocus)
     ctx.store.eventsBus.off(releaseModeChannel, onReleaseMode)
     ctx.activeSseCleanups.delete(cleanup)
     try {
