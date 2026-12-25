@@ -13,6 +13,37 @@ import {
   isZeroCostContainer,
   state,
 } from './state.js'
+import {
+  registerCommerceAdapters,
+  resolveCommerceCapabilities,
+  selectAccountSummary,
+} from '../kit/commerce-kit.js'
+
+function createLabeledInputField({
+  label,
+  name,
+  type = 'text',
+  required = false,
+  minLength,
+  maxLength,
+  autocomplete,
+  placeholder,
+}) {
+  const wrap = document.createElement('label')
+  wrap.className = 'field'
+  const span = document.createElement('span')
+  span.textContent = label
+  const input = document.createElement('input')
+  input.name = name
+  input.type = type
+  if (required) input.required = true
+  if (minLength !== undefined) input.minLength = minLength
+  if (maxLength !== undefined) input.maxLength = maxLength
+  if (autocomplete) input.autocomplete = autocomplete
+  if (placeholder) input.placeholder = placeholder
+  wrap.append(span, input)
+  return wrap
+}
 
 function matchesProjectStatusFilter(proj, filterKey, isOpsNonBilling) {
   if (!filterKey || filterKey === 'all') return true
@@ -458,15 +489,16 @@ export function renderAccountSection(containerEl, {
   if (!containerEl) return
   containerEl.textContent = ''
 
-  const authMode = me?.authMode || 'local_account'
-  const authenticated = Boolean(me?.authenticated)
-  const isGuest = Boolean(me?.isGuest)
-  const billingEnabled = isBillingEnabled(definition)
-  const isOperatorShared = definition?.spacePolicy?.workspaceAccess === 'operator_shared'
-  const frontdoorCfg = definition?.primitives?.find((p) => p.id === 'frontdoor')?.config
-  const allowSelfSignup = frontdoorCfg?.allowSelfSignup !== false
-  const isUnauthorizedOperator = isOperatorShared && authenticated && !isGuest && !me?.isOperator
-  const hasGuestProjects = !isOperatorShared && isGuest && (projects?.length || 0) > 0
+  const caps = resolveCommerceCapabilities(definition, { billing, me })
+  const summary = selectAccountSummary({ me, definition, billing, credits, projects, capabilities: caps })
+  const authMode = caps.authMode
+  const authenticated = summary.authenticated
+  const isGuest = summary.isGuest
+  const billingEnabled = caps.billingEnabled
+  const isOperatorShared = caps.isOperatorShared
+  const allowSelfSignup = caps.allowSelfSignup
+  const isUnauthorizedOperator = summary.isUnauthorizedOperator
+  const hasGuestProjects = summary.hasGuestProjects
 
   // Identity status card
   const statusCard = document.createElement('div')
@@ -504,12 +536,10 @@ export function renderAccountSection(containerEl, {
   }
   statusCard.appendChild(desc)
 
-  if (billingEnabled && authenticated && (billing?.activeAccount || credits?.account)) {
-    const activeAcc = billing?.activeAccount
-    const cpy = billing?.creditsPerYuan || credits?.account?.creditsPerYuan || 100
-    const balanceCredits = activeAcc
-      ? Number(activeAcc.balanceCredits || 0)
-      : Number(credits?.account?.balanceCredits || 0)
+  if (summary.showWalletRow) {
+    const activeAcc = summary.activeAccount
+    const cpy = summary.creditsPerYuan
+    const balanceCredits = summary.balanceCredits
     const activeSub = activeAcc?.activeSubscription
     const walletRow = document.createElement('div')
     walletRow.className = 'drawer-wallet-row'
@@ -564,19 +594,29 @@ export function renderAccountSection(containerEl, {
 
     const loginFields = document.createElement('div')
     loginFields.className = 'stack-sm'
-    loginFields.innerHTML = `
-      <label class="field">
-        <span>用户名 *</span>
-        <input name="username" type="text" required autocomplete="username" placeholder="输入已有用户名" />
-      </label>
-      <label class="field">
-        <span>密码 *</span>
-        <input name="password" type="password" required autocomplete="current-password" placeholder="输入密码" />
-      </label>
-      <button type="submit" class="btn btn-primary btn-touch full-width">
-        ${hasGuestProjects ? '确认切换并登录已有账号' : '登录账号'}
-      </button>
-    `
+    const loginSubmitBtn = document.createElement('button')
+    loginSubmitBtn.type = 'submit'
+    loginSubmitBtn.className = 'btn btn-primary btn-touch full-width'
+    loginSubmitBtn.textContent = hasGuestProjects ? '确认切换并登录已有账号' : '登录账号'
+    loginFields.append(
+      createLabeledInputField({
+        label: '用户名 *',
+        name: 'username',
+        type: 'text',
+        required: true,
+        autocomplete: 'username',
+        placeholder: '输入已有用户名',
+      }),
+      createLabeledInputField({
+        label: '密码 *',
+        name: 'password',
+        type: 'password',
+        required: true,
+        autocomplete: 'current-password',
+        placeholder: '输入密码',
+      }),
+      loginSubmitBtn,
+    )
     loginForm.appendChild(loginFields)
 
     loginForm.addEventListener('submit', async (e) => {
@@ -617,23 +657,40 @@ export function renderAccountSection(containerEl, {
 
       const bindForm = document.createElement('form')
       bindForm.className = `stack-sm${defaultToLogin ? ' hidden' : ''}`
-      bindForm.innerHTML = `
-        <label class="field">
-          <span>设置用户名 *</span>
-          <input name="username" type="text" required minlength="2" maxlength="64" autocomplete="username" placeholder="例如：zhangsan_corp" />
-        </label>
-        <label class="field">
-          <span>${isOperatorShared ? '操作员显示名称（可选）' : '称呼或公司名称（可选）'}</span>
-          <input name="name" type="text" maxlength="128" autocomplete="name" placeholder="${isOperatorShared ? '例如：值班运维工程师' : '例如：张先生 / 星辰科技'}" />
-        </label>
-        <label class="field">
-          <span>设置密码 *</span>
-          <input name="password" type="password" required minlength="6" autocomplete="new-password" placeholder="至少 6 位" />
-        </label>
-        <button type="submit" class="btn btn-primary btn-touch full-width">
-          ${!isOperatorShared && isGuest ? '绑定账号并保留当前记录' : '创建账号'}
-        </button>
-      `
+      const bindSubmitBtn = document.createElement('button')
+      bindSubmitBtn.type = 'submit'
+      bindSubmitBtn.className = 'btn btn-primary btn-touch full-width'
+      bindSubmitBtn.textContent = !isOperatorShared && isGuest ? '绑定账号并保留当前记录' : '创建账号'
+      bindForm.append(
+        createLabeledInputField({
+          label: '设置用户名 *',
+          name: 'username',
+          type: 'text',
+          required: true,
+          minLength: 2,
+          maxLength: 64,
+          autocomplete: 'username',
+          placeholder: '例如：zhangsan_corp',
+        }),
+        createLabeledInputField({
+          label: isOperatorShared ? '操作员显示名称（可选）' : '称呼或公司名称（可选）',
+          name: 'name',
+          type: 'text',
+          maxLength: 128,
+          autocomplete: 'name',
+          placeholder: isOperatorShared ? '例如：值班操作员' : '例如：张先生 / 星辰科技',
+        }),
+        createLabeledInputField({
+          label: '设置密码 *',
+          name: 'password',
+          type: 'password',
+          required: true,
+          minLength: 6,
+          autocomplete: 'new-password',
+          placeholder: '至少 6 位',
+        }),
+        bindSubmitBtn,
+      )
       bindForm.addEventListener('submit', async (e) => {
         e.preventDefault()
         errEl.classList.add('hidden')
@@ -741,7 +798,8 @@ export function renderCreditsModalContent({
   devTopupSectionEl,
   ledgerListEl,
 }) {
-  if (!isBillingEnabled(definition)) {
+  const caps = resolveCommerceCapabilities(definition)
+  if (!caps.billingEnabled) {
     if (balanceCardsEl) balanceCardsEl.textContent = ''
     if (feeScheduleEl) {
       feeScheduleEl.textContent = ''
@@ -954,3 +1012,10 @@ export function describeSelectedFiles(files) {
     .map((f) => `${f.name} (${formatBytes(f.size)})`)
     .join('、')
 }
+
+registerCommerceAdapters({
+  renderAccountSection,
+  renderProjectSwitcher,
+  renderCreditsModalContent,
+  renderVaultContent,
+})

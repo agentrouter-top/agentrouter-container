@@ -5,6 +5,7 @@
 // 100% domain-agnostic: reads specialist definitions exclusively from `definition?.agentProfile?.specialists`.
 
 import { formatCompactTokens, formatTime, isPaygContainer, state } from './state.js'
+import { registerCommerceAdapters, selectTeamTelemetryPolicy } from '../kit/commerce-kit.js'
 
 export const COORDINATOR_STAGES = [
   { id: 'received', label: '正在接收需求' },
@@ -361,11 +362,9 @@ export function deriveTeamState({
     })
   }
 
-  const cliStreamProfile = definition?.agentProfile?.cliStreamProfile || null
-  const cliStreamTier = cliStreamProfile?.tier ?? 'L1'
-  const allowSubagentTree =
-    (cliStreamTier === 'L2' || cliStreamTier === 'L3') &&
-    cliStreamProfile?.includeSubagentTree !== false
+  const telemetryPolicy = selectTeamTelemetryPolicy({ definition })
+  const cliStreamTier = telemetryPolicy.tier
+  const allowSubagentTree = telemetryPolicy.allowSubagentTree
 
   const opsFeed = []
   const canvasActivityByAgent = new Map()
@@ -701,7 +700,7 @@ export function deriveTeamState({
       'received'
     : null
 
-  const coordinatorLabel = definition?.agentProfile?.coordinatorLabel || '专属顾问'
+  const coordinatorLabel = telemetryPolicy.coordinatorLabel
   const coordinatorReceipt =
     showReceiptCard && liveStage
       ? {
@@ -1253,3 +1252,10 @@ export function renderLiveOpsFeed(
 
   feedEl.appendChild(list)
 }
+
+registerCommerceAdapters({
+  deriveTeamState,
+  renderCoordinatorReceiptCard,
+  renderLiveTeamBar,
+  renderLiveOpsFeed,
+})

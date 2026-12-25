@@ -60,6 +60,17 @@ export function registerCanvasViewer(viewerDef) {
   registeredViewers.sort((a, b) => (b.priority || 0) - (a.priority || 0))
 }
 
+export function unregisterCanvasViewer(viewerId) {
+  const idx = registeredViewers.findIndex((v) => v.id === viewerId)
+  if (idx < 0) return false
+  registeredViewers.splice(idx, 1)
+  return true
+}
+
+export function listRegisteredCanvasViewers() {
+  return [...registeredViewers]
+}
+
 export function getFileExtension(filename) {
   const name = String(filename || '').trim().toLowerCase()
   const dot = name.lastIndexOf('.')
@@ -737,6 +748,7 @@ export function createWorkspaceCanvasController({
   splitEl,
   resizerEl,
   paneEl,
+  canvasRegistry = null,
   onQuoteToChat,
   onOpenStateChange,
   onShowToast,
@@ -757,12 +769,110 @@ export function createWorkspaceCanvasController({
   let annotations = []
   let annotationPresets = [...DEFAULT_ANNOTATION_PRESETS]
   let sharedSpaces = { studioFiles: [], customerFiles: [] }
+  let activeCanvasRegistry = null
+  const localViewers = []
   let catalog = {
     groups: [],
     fileIdToGroup: new Map(),
     bundleMap: new Map(),
     visibleFiles: [],
     projectVisible: [],
+  }
+
+  function registerViewer(viewerDef) {
+    if (!viewerDef || !viewerDef.id || typeof viewerDef.match !== 'function' || typeof viewerDef.mount !== 'function') {
+      throw new Error('Invalid canvas viewer definition')
+    }
+    const idx = localViewers.findIndex((v) => v.id === viewerDef.id)
+    if (idx >= 0) localViewers[idx] = viewerDef
+    else localViewers.push(viewerDef)
+    localViewers.sort((a, b) => (b.priority || 0) - (a.priority || 0))
+  }
+
+  function unregisterViewer(viewerId) {
+    const idx = localViewers.findIndex((v) => v.id === viewerId)
+    if (idx < 0) return false
+    localViewers.splice(idx, 1)
+    return true
+  }
+
+  function listViewers() {
+    const byId = new Map()
+    for (const v of registeredViewers) {
+      byId.set(v.id, v)
+    }
+    for (const v of localViewers) {
+      byId.set(v.id, v)
+    }
+    return Array.from(byId.values()).sort((a, b) => (b.priority || 0) - (a.priority || 0))
+  }
+
+  function getActivePluginDescriptor() {
+    if (!activeCanvasRegistry || !definition?.canvasPluginId) return null
+    return activeCanvasRegistry.getPlugin?.(definition.canvasPluginId) || null
+  }
+
+  function prefersAllAnnotationsForRecipe() {
+    const plugin = getActivePluginDescriptor()
+    if (plugin) return Boolean(plugin.prefersAllAnnotations)
+    return definition?.canvasPluginId === 'sheet'
+  }
+
+  function deriveMatchCapabilities() {
+    const list = Array.isArray(definition?.primitives) ? definition.primitives : []
+    const enabled = {}
+    for (const p of list) {
+      if (p?.id) enabled[p.id] = p.enabled !== false
+    }
+    return {
+      primitives: enabled,
+      canvasPluginId: definition?.canvasPluginId || null,
+      workspaceAccess: definition?.spacePolicy?.workspaceAccess || 'subject_only',
+    }
+  }
+
+  function isFilePreviewableForController(file) {
+    if (!file) return false
+    const ext = getFileExtension(file.filename)
+    const mime = String(file.mimeType || '').toLowerCase()
+    if (ext === '.svg' || mime === 'image/svg+xml') return false
+    if (mime.startsWith('audio/')) return false
+    if (isCanvasPreviewableFile(file)) return true
+    const matchCtx = {
+      definition,
+      recipe: definition,
+      project,
+      files,
+      events,
+      sharedSpaces,
+      annotations,
+      annotationPresets,
+      capabilities: deriveMatchCapabilities(),
+    }
+    if (activeCanvasRegistry) {
+      try {
+        if (
+          activeCanvasRegistry.resolveCanvasPlugin({
+            file,
+            recipe: definition,
+            definition,
+            capabilities: matchCtx.capabilities,
+            context: matchCtx,
+          })
+        ) {
+          return true
+        }
+      } catch {
+        // fall through to viewer list
+      }
+    }
+    return localViewers.some((v) => {
+      try {
+        return Boolean(v.match(file, matchCtx))
+      } catch {
+        return false
+      }
+    })
   }
 
   const VIRTUAL_OPS_FILE_ID = '__ops_live_canvas__'
@@ -1569,38 +1679,89 @@ export function createWorkspaceCanvasController({
 
     const loading = document.createElement('div')
     loading.className = 'canvas-loading-state'
-    loading.innerHTML = '<span class="canvas-spinner" aria-hidden="true"></span><span>正在加载文档画布…</span>'
+    const spinner = document.createElement('span')
+    spinner.className = 'canvas-spinner'
+    spinner.setAttribute('aria-hidden', 'true')
+    const loadingText = document.createElement('span')
+    loadingText.textContent = '正在加载成果画布…'
+    loading.append(spinner, loadingText)
     shell.bodyHost.replaceChildren(loading)
 
     const matchCtx = {
       definition,
+      recipe: definition,
       project,
       files,
       events,
       sharedSpaces,
       annotations,
       annotationPresets,
+      capabilities: deriveMatchCapabilities(),
     }
-    const matchedViewer =
-      registeredViewers.find((v) => {
-        try {
-          return Boolean(
-            v.pluginId &&
-              definition?.canvasPluginId &&
-              v.pluginId === definition.canvasPluginId &&
-              v.match(target, matchCtx),
-          )
-        } catch {
-          return false
-        }
-      }) ||
-      registeredViewers.find((v) => {
-        try {
-          return Boolean(v.match(target, matchCtx))
-        } catch {
-          return false
-        }
+    const mergedViewers = listViewers()
+
+    let matchedViewer = null
+    if (activeCanvasRegistry) {
+      const matchedPlugin = activeCanvasRegistry.resolveCanvasPlugin({
+        file: target,
+        recipe: definition,
+        definition,
+        capabilities: matchCtx.capabilities,
+        context: matchCtx,
       })
+      if (matchedPlugin) {
+        const pluginAliases = new Set([matchedPlugin.id, ...(matchedPlugin.aliases || [])])
+        const pluginViewerIdSet = new Set(
+          activeCanvasRegistry.getPluginViewerIds?.(matchedPlugin.id) || matchedPlugin.viewerIds || [],
+        )
+        matchedViewer =
+          mergedViewers.find((v) => {
+            const belongs =
+              (v.pluginId && pluginAliases.has(v.pluginId)) || pluginViewerIdSet.has(v.id)
+            if (!belongs) return false
+            try {
+              return Boolean(v.match(target, matchCtx))
+            } catch {
+              return false
+            }
+          }) ||
+          (typeof matchedPlugin.mount === 'function'
+            ? {
+                id: matchedPlugin.id,
+                pluginId: matchedPlugin.id,
+                priority: matchedPlugin.priority,
+                mount: matchedPlugin.mount,
+              }
+            : null)
+      }
+    }
+
+    if (!matchedViewer) {
+      const preferredPlugin = getActivePluginDescriptor()
+      const preferredIds = new Set(
+        [definition?.canvasPluginId, preferredPlugin?.id, ...(preferredPlugin?.aliases || [])].filter(Boolean),
+      )
+      matchedViewer =
+        mergedViewers.find((v) => {
+          try {
+            return Boolean(
+              v.pluginId &&
+                preferredIds.size > 0 &&
+                preferredIds.has(v.pluginId) &&
+                v.match(target, matchCtx),
+            )
+          } catch {
+            return false
+          }
+        }) ||
+        mergedViewers.find((v) => {
+          try {
+            return Boolean(v.match(target, matchCtx))
+          } catch {
+            return false
+          }
+        })
+    }
 
     clearUpdateBanner()
     const ctx = {
@@ -1784,7 +1945,7 @@ export function createWorkspaceCanvasController({
     annotations = Array.isArray(nextAnnotations) ? [...nextAnnotations] : []
     if (isOpen && activeFile && activeViewerHandle?.setAnnotations) {
       activeViewerHandle.setAnnotations(
-        definition?.canvasPluginId === 'sheet' ? annotations : getAnnotationsForFile(activeFile),
+        prefersAllAnnotationsForRecipe() ? annotations : getAnnotationsForFile(activeFile),
       )
     }
   }
@@ -1799,7 +1960,7 @@ export function createWorkspaceCanvasController({
     }
     if (isOpen && activeFile && activeViewerHandle?.setAnnotations) {
       activeViewerHandle.setAnnotations(
-        definition?.canvasPluginId === 'sheet' ? annotations : getAnnotationsForFile(activeFile),
+        prefersAllAnnotationsForRecipe() ? annotations : getAnnotationsForFile(activeFile),
       )
     }
   }
@@ -1821,8 +1982,12 @@ export function createWorkspaceCanvasController({
     }
     if (nextDefinition !== undefined) {
       definition = nextDefinition || null
-      if (!hasCustomChatPct && definition?.canvasPluginId === 'sheet') {
-        applyChatWidth(31)
+      const activePlugin = getActivePluginDescriptor()
+      const preferredWidth =
+        activePlugin?.defaultChatWidthPct ??
+        (definition?.canvasPluginId === 'sheet' ? 31 : null)
+      if (!hasCustomChatPct && preferredWidth !== null) {
+        applyChatWidth(preferredWidth)
       }
     }
     project = nextProject || null
@@ -1886,7 +2051,7 @@ export function createWorkspaceCanvasController({
         })
       } else if (activeViewerHandle?.setAnnotations && Array.isArray(nextAnnotations)) {
         activeViewerHandle.setAnnotations(
-          definition?.canvasPluginId === 'sheet' ? annotations : resolvedAnnotations,
+          prefersAllAnnotationsForRecipe() ? annotations : resolvedAnnotations,
         )
       }
     }
@@ -1916,38 +2081,42 @@ export function createWorkspaceCanvasController({
   }
 
   function getPreviewableFiles() {
-    return catalog.visibleFiles.filter(isCanvasPreviewableFile)
+    return catalog.visibleFiles.filter(isFilePreviewableForController)
   }
 
   function getDefaultOpenFile() {
     const primaryArtifact = findPrimaryPluginArtifact()
-    if (primaryArtifact && isCanvasPreviewableFile(primaryArtifact)) {
+    if (primaryArtifact && isFilePreviewableForController(primaryArtifact)) {
       return primaryArtifact
     }
-    if (definition?.canvasPluginId === 'sheet') {
-      const sheetPriority = ['.xlsx', '.xls', '.csv', '.sheet.json']
+    const activePlugin = getActivePluginDescriptor()
+    const preferredExts =
+      activePlugin?.primaryExtensions?.length > 0 && definition?.canvasPluginId !== 'ops-canvas'
+        ? activePlugin.primaryExtensions
+        : definition?.canvasPluginId === 'sheet'
+          ? ['.xlsx', '.xls', '.csv', '.sheet.json']
+          : []
+    if (preferredExts.length > 0) {
       const projectGroups = catalog.groups.filter((g) => g.spaceScope === 'project')
-      for (const ext of sheetPriority) {
+      for (const ext of preferredExts) {
         const hit = projectGroups.find((g) => {
           const fname = String(g.latest?.file?.filename || '').toLowerCase()
-          return (
-            (ext === '.sheet.json' ? fname.endsWith('.sheet.json') : getFileExtension(fname) === ext) &&
-            isCanvasPreviewableFile(g.latest.file)
-          )
+          const matchesExt = ext.indexOf('.', 1) > 0 ? fname.endsWith(ext) : getFileExtension(fname) === ext
+          return matchesExt && isFilePreviewableForController(g.latest.file)
         })
         if (hit) return hit.latest.file
       }
     }
     const previewable = getPreviewableFiles()
     const deliverable = catalog.groups.find(
-      (g) => g.spaceScope === 'project' && g.area === 'deliverables' && isCanvasPreviewableFile(g.latest.file),
+      (g) => g.spaceScope === 'project' && g.area === 'deliverables' && isFilePreviewableForController(g.latest.file),
     )
     if (deliverable) return deliverable.latest.file
     if (hasLiveOpsSignalContext()) {
       return buildVirtualOpsCanvasFile()
     }
     if (previewable.length === 0) return null
-    return catalog.groups.find((g) => isCanvasPreviewableFile(g.latest.file))?.latest?.file || previewable[0]
+    return catalog.groups.find((g) => isFilePreviewableForController(g.latest.file))?.latest?.file || previewable[0]
   }
 
   function setCanvasActivity(nextActivities = []) {
@@ -2051,7 +2220,7 @@ export function createWorkspaceCanvasController({
     }
   }
 
-  return {
+  const controllerApi = {
     setProjectContext,
     setSharedSpaces,
     setUploadingFiles,
@@ -2063,6 +2232,17 @@ export function createWorkspaceCanvasController({
     setCanvasActivity,
     notifyFileUpdated,
     invalidateBufferCache,
+    registerViewer,
+    unregisterViewer,
+    listViewers,
+    setCanvasRegistry(nextRegistry, { skipMount = false } = {}) {
+      activeCanvasRegistry = nextRegistry || null
+      if (activeCanvasRegistry && !skipMount) {
+        activeCanvasRegistry.attachWorkspaceCanvas?.(controllerApi)
+      }
+      return activeCanvasRegistry
+    },
+    getCanvasRegistry: () => activeCanvasRegistry,
     openFile,
     openSpaceExplorer,
     openAndFocus,
@@ -2075,4 +2255,10 @@ export function createWorkspaceCanvasController({
     getPreviewableFiles,
     getDefaultOpenFile,
   }
+
+  if (canvasRegistry) {
+    controllerApi.setCanvasRegistry(canvasRegistry)
+  }
+
+  return controllerApi
 }

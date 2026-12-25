@@ -12,6 +12,16 @@ import {
   isPaygContainer,
   isZeroCostContainer,
 } from './state.js'
+import {
+  formatDiscreetAccountHandle,
+  formatFriendlyMemberName,
+  formatPlanCards,
+  isOpaqueAccountId,
+  registerCommerceAdapters,
+  resolveCommerceCapabilities,
+  selectBillingTabs,
+  selectTeamSeatsSummary,
+} from '../kit/commerce-kit.js'
 
 function makeEl(tag, className, text) {
   const el = document.createElement(tag)
@@ -30,24 +40,12 @@ function formatDateShort(iso) {
   }
 }
 
-// Opaque machine identifiers (e.g. gst_e167fe4884a94304) are never shown raw to customers.
-const OPAQUE_ID_RE = /^[a-z]{2,6}_[a-f0-9]{10,}$/i
-
-function isOpaqueAccountId(value) {
-  return OPAQUE_ID_RE.test(String(value || ''))
-}
-
 function friendlyMemberName(member) {
-  if (member?.displayName) return member.displayName
-  const id = String(member?.subject || '')
-  if (!isOpaqueAccountId(id)) return id || '团队成员'
-  return id.startsWith('gst_') ? '体验成员' : '团队成员'
+  return formatFriendlyMemberName(member)
 }
 
 function discreetAccountHandle(id) {
-  const raw = String(id || '')
-  if (!raw) return ''
-  return isOpaqueAccountId(raw) ? `账号尾号 ${raw.slice(-4)}` : raw
+  return formatDiscreetAccountHandle(id)
 }
 
 function renderMetricTiles(gridEl, tiles) {
@@ -85,23 +83,30 @@ export function renderUnifiedBillingModal({
 }) {
   if (!tabsEl || !bodyEl) return
 
-  // Render 3 crisp tabs
+  const caps = resolveCommerceCapabilities(definition, { billing })
+  const tabDefs = selectBillingTabs(caps)
+
+  // Cleanly hide all billing/compute chrome when billing_credits is disabled.
+  if (!caps.billingEnabled || tabDefs.length === 0) {
+    tabsEl.replaceChildren()
+    bodyEl.replaceChildren()
+    return
+  }
+
+  const effectiveTab = tabDefs.some((t) => t.id === activeTab) ? activeTab : tabDefs[0].id
+
+  // Render capability-driven tabs
   tabsEl.replaceChildren()
-  const tabDefs = [
-    { id: 'wallet', label: '余额与月卡' },
-    { id: 'team', label: '企业团队与限额' },
-    { id: 'pricing', label: '透明计费说明' },
-  ]
   for (const t of tabDefs) {
     const btn = makeEl(
       'button',
-      `segmented-tab${activeTab === t.id ? ' active' : ''}`,
+      `segmented-tab${effectiveTab === t.id ? ' active' : ''}`,
       t.label,
     )
     btn.type = 'button'
     btn.dataset.billingTab = t.id
     btn.setAttribute('role', 'tab')
-    btn.setAttribute('aria-selected', activeTab === t.id ? 'true' : 'false')
+    btn.setAttribute('aria-selected', effectiveTab === t.id ? 'true' : 'false')
     btn.setAttribute('aria-controls', bodyEl.id || 'credits-modal-body')
     btn.addEventListener('click', () => onSelectTab?.(t.id))
     tabsEl.appendChild(btn)
@@ -114,15 +119,16 @@ export function renderUnifiedBillingModal({
     return
   }
 
-  const cpy = billing?.creditsPerYuan || definition?.pricingPolicy?.creditsPerYuan || 100
+  const cpy = caps.creditsPerYuan
   const topupCfg = billing?.topupConfig || credits?.topupConfig || {}
   const allowSimulated = Boolean(topupCfg.allowDevSimulatedPayment || topupCfg.allowDevSelfTopup)
 
-  if (activeTab === 'wallet') {
+  if (effectiveTab === 'wallet') {
     renderWalletAndPassTab(bodyEl, {
       billing,
       credits,
       definition,
+      caps,
       cpy,
       topupCfg,
       allowSimulated,
@@ -131,9 +137,10 @@ export function renderUnifiedBillingModal({
       onQuickTopUp,
       onEpayTopUp,
     })
-  } else if (activeTab === 'team') {
+  } else if (effectiveTab === 'team') {
     renderTeamAndQuotaTab(bodyEl, {
       billing,
+      caps,
       cpy,
       selectedOrgId,
       orgUsage,
@@ -161,6 +168,7 @@ function renderWalletAndPassTab(
     billing,
     credits,
     definition,
+    caps,
     cpy,
     topupCfg,
     allowSimulated,
@@ -297,8 +305,16 @@ function renderWalletAndPassTab(
   renderMetricTiles(metricsGrid, tiles)
   container.appendChild(metricsGrid)
 
-  // 4. Available Monthly Plans
-  if (plans.length > 0) {
+  // 4. Available Monthly Plans (formatted via Commerce Kit)
+  const planCards = formatPlanCards({
+    plans,
+    activeSubscription: sub,
+    creditsPerYuan: cpy,
+    canManageActive,
+    allowSimulated,
+    currency: caps?.currency || 'CNY',
+  })
+  if (planCards.length > 0) {
     const planSection = makeEl('section', 'billing-section')
     const sectionHead = makeEl('div', 'billing-section-head')
     sectionHead.append(
@@ -308,38 +324,25 @@ function renderWalletAndPassTab(
     planSection.appendChild(sectionHead)
 
     const planGrid = makeEl('div', 'billing-plan-grid')
-    for (const plan of plans) {
-      const isCurrent = sub && sub.planId === plan.id
-      const card = makeEl('article', `billing-plan-card${isCurrent ? ' is-current' : ''}`)
+    for (const plan of planCards) {
+      const card = makeEl('article', `billing-plan-card${plan.isCurrent ? ' is-current' : ''}`)
       const top = makeEl('div', 'billing-plan-top')
       const titleEl = makeEl('div', 'billing-plan-title', plan.label)
-      if (isCurrent) titleEl.appendChild(makeEl('span', 'billing-plan-current', '使用中'))
+      if (plan.isCurrent) titleEl.appendChild(makeEl('span', 'billing-plan-current', '使用中'))
       top.append(
         titleEl,
-        makeEl('div', 'billing-plan-price', `${formatYuanShort(plan.priceCredits, cpy)} / 月`),
+        makeEl('div', 'billing-plan-price', plan.priceFormatted),
       )
-      const quota = makeEl(
-        'div',
-        'billing-plan-quota',
-        `含 ${formatCompactTokens(plan.monthlyTokens)} 计费算力`,
-      )
+      const quota = makeEl('div', 'billing-plan-quota', plan.quotaLabel)
       const desc = makeEl('p', 'billing-plan-summary', plan.summary)
 
       const btn = makeEl(
         'button',
-        `btn ${isCurrent ? 'btn-secondary' : 'btn-primary'} btn-touch full-width`,
-        !canManageActive
-          ? '仅企业管理员可开通'
-          : isCurrent
-            ? allowSimulated
-              ? '一键续费叠加（模拟支付）'
-              : '余额续费叠加'
-            : allowSimulated
-              ? '一键开通（体验模拟）'
-              : '余额立即开通',
+        `btn ${plan.ctaVariant === 'secondary' ? 'btn-secondary' : 'btn-primary'} btn-touch full-width`,
+        plan.ctaLabel,
       )
       btn.type = 'button'
-      btn.disabled = !canManageActive
+      btn.disabled = plan.disabled
       btn.dataset.planId = plan.id
       btn.addEventListener('click', async () => {
         btn.disabled = true
@@ -350,7 +353,7 @@ function renderWalletAndPassTab(
             simulated: allowSimulated,
           })
         } finally {
-          btn.disabled = !canManageActive
+          btn.disabled = plan.disabled
         }
       })
 
@@ -419,7 +422,15 @@ function renderWalletAndPassTab(
       const typeLabel = makeEl('label', 'field')
       typeLabel.appendChild(makeEl('span', '', '支付方式'))
       const typeSel = document.createElement('select')
-      typeSel.innerHTML = '<option value="wxpay">微信支付</option><option value="alipay">支付宝</option>'
+      for (const [val, label] of [
+        ['wxpay', '微信支付'],
+        ['alipay', '支付宝'],
+      ]) {
+        const opt = document.createElement('option')
+        opt.value = val
+        opt.textContent = label
+        typeSel.appendChild(opt)
+      }
       typeLabel.appendChild(typeSel)
 
       const errEl = makeEl('p', 'error-text hidden')
@@ -497,6 +508,7 @@ function renderTeamAndQuotaTab(
   container,
   {
     billing,
+    caps,
     cpy,
     selectedOrgId,
     orgUsage,
@@ -510,9 +522,13 @@ function renderTeamAndQuotaTab(
     onSelectTab,
   },
 ) {
-  const accounts = Array.isArray(billing?.accounts) ? billing.accounts : []
-  const orgs = accounts.filter((a) => a.type === 'organization')
-  const activeAccountId = billing?.activeAccount?.id || null
+  const teamSummary = selectTeamSeatsSummary({
+    billing,
+    orgUsage,
+    selectedOrgId,
+    capabilities: caps,
+  })
+  const orgs = teamSummary.organizations
 
   if (orgs.length === 0) {
     const emptyCard = makeEl('section', 'drawer-studio-card billing-org-create-card')
@@ -561,12 +577,9 @@ function renderTeamAndQuotaTab(
     return
   }
 
-  const currentOrg =
-    orgs.find((o) => o.id === selectedOrgId) ||
-    orgs.find((o) => o.id === activeAccountId) ||
-    orgs[0]
-  const isAdmin = currentOrg.role === 'owner' || currentOrg.role === 'admin'
-  const isCurrentActive = currentOrg.id === activeAccountId
+  const currentOrg = teamSummary.currentOrg
+  const isAdmin = teamSummary.isAdmin
+  const isCurrentActive = teamSummary.isCurrentActive
 
   // Org Header & Selector
   const orgHeader = makeEl('section', 'billing-payer-bar')
@@ -809,8 +822,15 @@ function renderTeamAndQuotaTab(
     modeField.appendChild(makeEl('span', '', '额度模式'))
     const modeSel = document.createElement('select')
     modeSel.id = 'org-add-member-mode'
-    modeSel.innerHTML =
-      '<option value="shared">全员共用（不设个人上限）</option><option value="capped">设月度限额（超限仅暂停本人）</option>'
+    for (const [val, label] of [
+      ['shared', '全员共用（不设个人上限）'],
+      ['capped', '设月度限额（超限仅暂停本人）'],
+    ]) {
+      const opt = document.createElement('option')
+      opt.value = val
+      opt.textContent = label
+      modeSel.appendChild(opt)
+    }
     modeField.appendChild(modeSel)
 
     const limitField = makeEl('label', 'field hidden')
@@ -918,15 +938,36 @@ function renderTransparentPricingTab(container, { billing, definition, cpy }) {
   const steps = makeEl('ol', 'billing-waterfall-list')
 
   const s1 = document.createElement('li')
-  s1.innerHTML = `<strong>第一层 · 月卡算力池优先</strong><span>若个人或企业账户已开通月卡，优先从当月算力池抵扣，钱包扣费 ¥0.00，且免单次基础费与修订费。</span>`
+  s1.append(
+    makeEl('strong', '', '第一层 · 月卡算力池优先'),
+    makeEl(
+      'span',
+      '',
+      '若个人或企业账户已开通月卡，优先从当月算力池抵扣，钱包扣费 ¥0.00，且免单次基础费与修订费。',
+    ),
+  )
   steps.appendChild(s1)
 
   const included = Number(quota?.includedTokensPerProject || 0)
   const s2 = document.createElement('li')
   if (included > 0) {
-    s2.innerHTML = `<strong>第二层 · 项目包含算力（${formatCompactTokens(included)}）</strong><span>单项目内置 ${included.toLocaleString('zh-CN')} 计费算力${fees && Number(fees.initialDraftCredits || 0) > 0 ? `（基础参考价 ${formatYuanShort(fees.initialDraftCredits, cpy)}）` : ''}，未用完前不额外按量扣费。</span>`
+    s2.append(
+      makeEl('strong', '', `第二层 · 项目包含算力（${formatCompactTokens(included)}）`),
+      makeEl(
+        'span',
+        '',
+        `单项目内置 ${included.toLocaleString('zh-CN')} 计费算力${fees && Number(fees.initialDraftCredits || 0) > 0 ? `（基础参考价 ${formatYuanShort(fees.initialDraftCredits, cpy)}）` : ''}，未用完前不额外按量扣费。`,
+      ),
+    )
   } else {
-    s2.innerHTML = `<strong>第二层 · 按量直计（0 预付门槛）</strong><span>当前空间已设为纯按量起步，无单次基础费门槛，从第 1 算力单位起精准按需计费。</span>`
+    s2.append(
+      makeEl('strong', '', '第二层 · 按量直计（0 预付门槛）'),
+      makeEl(
+        'span',
+        '',
+        '当前空间已设为纯按量起步，无单次基础费门槛，从第 1 算力单位起精准按需计费。',
+      ),
+    )
   }
   steps.appendChild(s2)
 
@@ -934,7 +975,18 @@ function renderTransparentPricingTab(container, { billing, definition, cpy }) {
   const unitCred = Number(quota?.overageCreditsPerUnit || 100)
   const cachePct = Math.round((Number(quota?.cacheReadWeightBps ?? 1000) / 10_000) * 100)
   const s3 = document.createElement('li')
-  s3.innerHTML = `<strong>第三层 · 统一钱包按量续跑（${formatYuan(unitCred, cpy)} / ${formatCompactTokens(unitTok)}算力）</strong><span>月卡用尽或未开月卡时自动无缝衔接个人/企业统一钱包，缓存命中仅按 ${cachePct}% 折算；余额不足自动暂停不扣负，充值或开通月卡立即自动恢复。</span>`
+  s3.append(
+    makeEl(
+      'strong',
+      '',
+      `第三层 · 统一钱包按量续跑（${formatYuan(unitCred, cpy)} / ${formatCompactTokens(unitTok)}算力）`,
+    ),
+    makeEl(
+      'span',
+      '',
+      `月卡用尽或未开月卡时自动无缝衔接个人/企业统一钱包，缓存命中仅按 ${cachePct}% 折算；余额不足自动暂停不扣负，充值或开通月卡立即自动恢复。`,
+    ),
+  )
   steps.appendChild(s3)
 
   wfCard.appendChild(steps)
@@ -966,8 +1018,12 @@ function renderTransparentPricingTab(container, { billing, definition, cpy }) {
     makeEl(
       'p',
       'small',
-      '无论余额是否充足或个人限额是否已满，您的项目空间成稿下载、文档画布在线预览、Word (.docx) 导出、共享空间资料查阅以及成果验收均 100% 保持畅通。',
+      '无论余额是否充足或个人限额是否已满，您的项目空间成稿下载、成果画布在线预览、文件导出、共享空间资料查阅以及成果验收均 100% 保持畅通。',
     ),
   )
   container.appendChild(safetyCard)
 }
+
+registerCommerceAdapters({
+  renderBillingModal: renderUnifiedBillingModal,
+})
