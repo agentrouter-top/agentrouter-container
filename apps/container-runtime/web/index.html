@@ -642,10 +642,12 @@
 
       <!-- 2. Live Consultation & Delivery Timeline -->
       <section id="view-workroom" class="workroom hidden">
+        <div id="team-board-ticker" class="team-board-ticker hidden" role="region" aria-label="实时团队协同动态"></div>
         <div id="live-ops-feed" class="live-ops-feed hidden" aria-live="polite"></div>
 
         <div id="timeline-scroll" class="timeline-scroll">
           <div id="timeline" class="timeline"></div>
+          <div id="team-activity-trace" class="team-activity-trace-host hidden" role="status" aria-live="polite"></div>
         </div>
       </section>
 
@@ -754,6 +756,8 @@
             <input id="composer-file-input" type="file" multiple hidden />
           </label>
 
+          <div id="composer-collab-mode-host" class="composer-collab-mode-host hidden"></div>
+
           <!-- Text Input Mode -->
           <div id="composer-text-wrap" class="composer-text-wrap">
             <textarea
@@ -842,6 +846,9 @@
 
     <!-- Drawer Backdrop -->
     <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+
+    <!-- Slide-Over Live Team Post Board Drawer -->
+    <div id="team-board-drawer-host" class="team-board-drawer-host hidden"></div>
 
     <!-- Slide-over Drawer: Projects & Consultation Switcher (Left) -->
     <aside id="drawer-projects" class="studio-drawer drawer-left hidden" aria-label="委托记录">

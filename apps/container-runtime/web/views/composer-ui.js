@@ -129,6 +129,7 @@ export function createComposerUi(ctx) {
     if (el('btn-composer-mode')) el('btn-composer-mode').disabled = composerDisabled
     if (el('btn-hold-talk')) el('btn-hold-talk').disabled = composerDisabled || ctx.sendingMessage
     if (el('composer-file-input')) el('composer-file-input').disabled = composerDisabled
+    ctx.syncTeamBoardKit?.({ disableModePill: composerDisabled })
   }
 
   function renderComposerStagedBarContent({ createClearButton }) {

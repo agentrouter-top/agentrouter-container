@@ -6,6 +6,8 @@ export const state = {
   credits: null,
   billing: null,
   billingModalTab: 'wallet', // 'wallet' | 'team' | 'pricing'
+  billingHighlightPlanId: null,
+  billingUnlockContext: null,
   selectedOrgId: null,
   orgUsage: null,
   projects: [],
@@ -52,6 +54,7 @@ export const state = {
   activeCanvasFileId: null,
   canvasActivities: [],
   composerMode: 'text', // 'text' | 'voice'
+  collaborationMode: 'teamwork', // 'teamwork' | 'swarm'
   awaitingFrontdesk: false,
   coordinatorReceiptState: null, // { stage, summary, specialistCount, waveId, replyToSeq, startedAt, updatedAt }
   liveOpsExpanded: false,

@@ -334,6 +334,7 @@ export function createWorkroomView(ctx) {
     if (!state.activeProject || state.viewMode !== 'workroom') {
       renderLiveTeamBar(el('live-team-bar'), { specialists: [] })
       renderLiveOpsFeed(el('live-ops-feed'), { opsFeed: [], subagentTree: null })
+      ctx.syncTeamBoardKit?.()
       return {
         specialists: [],
         activeSpecialists: [],
@@ -402,6 +403,7 @@ export function createWorkroomView(ctx) {
     })
 
     ctx.workspaceCanvas?.setCanvasActivity?.(teamState.canvasActivities)
+    ctx.syncTeamBoardKit?.()
 
     return teamState
   }

@@ -132,6 +132,7 @@ export function createComposerController(ctx) {
           attachments,
           quote: entry.quote || undefined,
           previewContext: entry.previewContext || undefined,
+          collaborationMode: entry.collaborationMode || state.collaborationMode || 'teamwork',
           idempotencyKey: entry.idempotencyKey,
         })
       } catch (sendErr) {
@@ -289,6 +290,8 @@ export function createComposerController(ctx) {
         ctx.renderComposerAttachments()
         ctx.clearComposerQuote()
 
+        const activeCollaborationMode =
+          ctx.teamBoardKit?.getCollaborationMode?.() || state.collaborationMode || 'teamwork'
         res = await api.postProjectMessage(project.id, {
           body: finalBody,
           format,
@@ -297,6 +300,7 @@ export function createComposerController(ctx) {
           previewContext,
           stagedAnnotationIds,
           stagedFileIds,
+          collaborationMode: activeCollaborationMode,
           idempotencyKey,
         })
         clearStagedFilesForProject(project.id)
@@ -304,6 +308,29 @@ export function createComposerController(ctx) {
       } catch (sendErr) {
         state.awaitingFrontdesk = false
         state.coordinatorReceiptState = null
+        if (sendErr?.code === 'entitlement_required' || sendErr?.error === 'entitlement_required') {
+          if (el('chat-input') && body) {
+            el('chat-input').value = body
+          }
+          if (activeQuote) {
+            ctx.setComposerQuote(activeQuote)
+          }
+          state.collaborationMode = 'teamwork'
+          ctx.teamBoardKit?.setCollaborationMode?.('teamwork')
+          const reqPlanId = sendErr?.requiredPlanId || sendErr?.details?.requiredPlanId || null
+          const reqPlanName = sendErr?.requiredPlanName || sendErr?.details?.requiredPlanName || null
+          ctx.openCreditsModal?.('wallet', {
+            highlightPlanId: reqPlanId,
+            unlockContext: {
+              featureKey: sendErr?.featureKey || 'collaborationModes',
+              requestedValue: sendErr?.requestedValue || 'swarm',
+              requiredPlanId: reqPlanId,
+              requiredPlanName: reqPlanName,
+              message: sendErr?.message || '升级套餐后即可解锁专家团作战模式',
+            },
+          })
+          return
+        }
         if (isActiveProjectLimitError(sendErr)) {
           if (el('chat-input') && body) {
             el('chat-input').value = body
@@ -418,6 +445,7 @@ export function createComposerController(ctx) {
           pendingFiles: remainingPending,
           quote: activeQuote,
           previewContext,
+          collaborationMode: state.collaborationMode || 'teamwork',
           idempotencyKey,
           isVoice: false,
           errorMessage: sendErr?.message || '发送失败，请重试',
@@ -567,6 +595,7 @@ export function createComposerController(ctx) {
           durationMs,
           quote: activeQuote,
           previewContext,
+          collaborationMode: state.collaborationMode || 'teamwork',
           idempotencyKey,
           isVoice: true,
           errorMessage: sendErr?.message || '语音发送失败，请重试',

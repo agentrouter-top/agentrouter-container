@@ -7,6 +7,7 @@ import {
   buildInlinePromptArg,
   parseUsageObject,
   resolveLaneModel,
+  type StreamJsonStepActivity,
 } from './runner-command.ts'
 import {
   DEFAULT_FRONTDESK_WARM_TTL_MS,
@@ -33,6 +34,8 @@ interface WarmFrontdeskSession {
     startedAt: number
     resolve: (result: RunnerTurnResult) => void
     cleanup: () => void
+    onConversationId?: (conversationId: string) => void
+    onStepActivity?: (activity: StreamJsonStepActivity) => void
   } | null
 }
 
@@ -71,7 +74,13 @@ export class AgyWarmFrontdeskPool {
     return [...this.sessions.keys()]
   }
 
-  async runTurn(req: RunnerTurnRequest): Promise<RunnerTurnResult> {
+  async runTurn(
+    req: RunnerTurnRequest,
+    hooks?: {
+      onConversationId?: (conversationId: string) => void
+      onStepActivity?: (activity: StreamJsonStepActivity) => void
+    },
+  ): Promise<RunnerTurnResult> {
     const effectiveModel = resolveLaneModel(this.config, req)
     const effectiveProfile = req.isolationProfileId ?? this.config.isolationProfileId
     const effectiveStrict = Boolean(req.strictIsolation ?? this.config.strictIsolation)
@@ -89,7 +98,7 @@ export class AgyWarmFrontdeskPool {
       Boolean(existing.child.stdin?.writable)
 
     if (canReuse && existing) {
-      const res = await this.dispatchToSession(existing, req, true)
+      const res = await this.dispatchToSession(existing, req, true, hooks)
       if (!res.needsRetry) {
         return res.result
       }
@@ -100,7 +109,7 @@ export class AgyWarmFrontdeskPool {
     }
 
     const fresh = this.spawnSession(req, effectiveModel)
-    const res = await this.dispatchToSession(fresh, req, false)
+    const res = await this.dispatchToSession(fresh, req, false, hooks)
     return res.result
   }
 
@@ -231,7 +240,82 @@ export class AgyWarmFrontdeskPool {
     const rawEarlyConvId =
       parsed.conversation_id ?? stepUpdateObj?.conversation_id ?? stepUpdateObj?.conversationId
     if (typeof rawEarlyConvId === 'string' && rawEarlyConvId.trim()) {
-      session.conversationId = rawEarlyConvId.trim()
+      const trimmedConv = rawEarlyConvId.trim()
+      if (session.conversationId !== trimmedConv) {
+        session.conversationId = trimmedConv
+        session.activeTurn?.onConversationId?.(trimmedConv)
+      }
+    }
+    if (parsed.event === 'init') {
+      session.activeTurn?.onStepActivity?.({ kind: 'init', timestampMs: Date.now() })
+      return
+    }
+    if (parsed.event === 'step_update' && stepUpdateObj && session.activeTurn?.onStepActivity) {
+      const nowMs = Date.now()
+      const stepIndex = typeof stepUpdateObj.step_index === 'number' ? stepUpdateObj.step_index : undefined
+      const stepState =
+        typeof stepUpdateObj.state === 'string'
+          ? stepUpdateObj.state
+          : typeof stepUpdateObj.status === 'string'
+            ? stepUpdateObj.status
+            : undefined
+      const isDone =
+        stepState !== undefined &&
+        ['DONE', 'COMPLETED', 'SUCCESS', 'FINISHED'].includes(stepState.toUpperCase())
+      const toolCalls = Array.isArray(stepUpdateObj.tool_calls) ? stepUpdateObj.tool_calls : []
+      let emittedTool = false
+      for (const rawTc of toolCalls) {
+        if (!rawTc || typeof rawTc !== 'object' || Array.isArray(rawTc)) continue
+        const tc = rawTc as Record<string, unknown>
+        const name = typeof tc.name === 'string' ? tc.name.trim() : ''
+        if (!name) continue
+        const rawArgs = tc.args ?? tc.arguments
+        const args =
+          rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+            ? (rawArgs as Record<string, unknown>)
+            : undefined
+        session.activeTurn.onStepActivity({
+          kind: isDone ? 'tool_done' : 'tool_start',
+          toolName: name,
+          toolCallId:
+            typeof tc.id === 'string'
+              ? tc.id
+              : typeof tc.tool_call_id === 'string'
+                ? tc.tool_call_id
+                : undefined,
+          args,
+          stepIndex,
+          state: stepState,
+          timestampMs: nowMs,
+        })
+        emittedTool = true
+      }
+      if (!emittedTool) {
+        const singleName = String(
+          stepUpdateObj.tool_name ??
+            stepUpdateObj.toolName ??
+            ((stepUpdateObj.tool_call as Record<string, unknown> | undefined)?.name ?? ''),
+        ).trim()
+        if (singleName) {
+          session.activeTurn.onStepActivity({
+            kind: isDone ? 'tool_done' : 'tool_start',
+            toolName: singleName,
+            stepIndex,
+            state: stepState,
+            timestampMs: nowMs,
+          })
+          emittedTool = true
+        }
+      }
+      if (!emittedTool) {
+        session.activeTurn.onStepActivity({
+          kind: typeof stepUpdateObj.text_delta === 'string' && stepUpdateObj.text_delta ? 'text_delta' : 'thinking',
+          stepIndex,
+          state: stepState,
+          timestampMs: nowMs,
+        })
+      }
+      return
     }
     if (parsed.event !== 'result') return
 
@@ -279,6 +363,10 @@ export class AgyWarmFrontdeskPool {
     session: WarmFrontdeskSession,
     req: RunnerTurnRequest,
     wasReused: boolean,
+    hooks?: {
+      onConversationId?: (conversationId: string) => void
+      onStepActivity?: (activity: StreamJsonStepActivity) => void
+    },
   ): Promise<{ result: RunnerTurnResult; needsRetry: boolean }> {
     const startedAt = Date.now()
     if (session.idleTimer) {
@@ -321,6 +409,8 @@ export class AgyWarmFrontdeskPool {
 
       session.activeTurn = {
         startedAt,
+        onConversationId: hooks?.onConversationId,
+        onStepActivity: hooks?.onStepActivity,
         cleanup: () => {
           if (killTimer) clearTimeout(killTimer)
           req.signal.removeEventListener('abort', onAbort)
@@ -331,6 +421,9 @@ export class AgyWarmFrontdeskPool {
             wasReused && result.exitCode !== 0 && session.closed && result.durationMs < 2_000
           finish(result, shouldRetry)
         },
+      }
+      if (session.conversationId) {
+        hooks?.onConversationId?.(session.conversationId)
       }
 
       const promptContent = buildInlinePromptArg(req, MAX_STREAM_INLINE_PROMPT_CHARS)

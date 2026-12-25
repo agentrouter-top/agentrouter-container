@@ -21,12 +21,14 @@ import {
   STUDIO_DISPATCH_FILENAME,
   STUDIO_NOTES_FILENAME,
   TRANSCODE_AUDIO_EXTENSIONS,
+  extractCollaborationModeFromEvents,
   extractStarterTemplateInfo,
   hasEditableProjectArtifacts,
   hasNonVoiceInputFiles,
   isQaLoopActive,
   resolveCoordinatorLabel,
   resolveTeamSpecialists,
+  type CollaborationMode,
   type PromptSyncResult,
   type StudioDispatchRequest,
   type StudioStatusFile,
@@ -309,6 +311,24 @@ export function appendPreviewContextSection(
   )
 }
 
+export function appendCollaborationModeSection(
+  lines: string[],
+  collaborationMode: CollaborationMode | undefined,
+): void {
+  if (collaborationMode !== 'swarm') return
+  lines.push('')
+  lines.push('## Collaboration Mode: Swarm Expert Panel (专家团作战 · /swarm)')
+  lines.push(
+    '- The customer explicitly selected **Swarm Expert Panel (`/swarm`)** mode for this turn (entitlement verified server-side).',
+  )
+  lines.push(
+    '- Orchestrate complex, multi-part work using native `/swarm` multi-expert coordination: spawn role-focused specialists (`swarm` tool), maintain a clear `plan.json` goal/threads breakdown, and coordinate via concise shared message board posts (`post_message` with explicit `@<role>` handoffs, peer challenge/review rounds, fix confirmations, and `[done]` completion posts).',
+  )
+  lines.push(
+    '- **Live Customer Board Visibility**: Sanitized summaries of your swarm board posts are streamed live to the customer\'s Live Team Post Board so they feel continuous momentum during complex runs. Lead every post with clear business progress and concrete findings; NEVER include secrets, credentials, local OS paths, raw shell commands, or internal tool jargon.',
+  )
+}
+
 export function buildWatchPrompt(input: {
   container: ContainerDefinition | null
   project: Project
@@ -319,11 +339,14 @@ export function buildWatchPrompt(input: {
   conversationId: string | null
   priorHandledSeq: number
   customInstructions: string | null
+  collaborationMode?: CollaborationMode
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
+  const effectiveCollaborationMode =
+    input.collaborationMode ?? extractCollaborationModeFromEvents(input.newCustomerEvents)
   const voiceAttachments =
     input.voiceAttachments ??
     collectFallbackVoiceAttachments(input.sandboxDir, input.syncResult, input.newCustomerEvents)
@@ -393,6 +416,7 @@ export function buildWatchPrompt(input: {
   }
 
   appendVoicePromptSection(lines, voiceAttachments, false)
+  appendCollaborationModeSection(lines, effectiveCollaborationMode)
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
     lines.push('')
@@ -433,11 +457,14 @@ export function buildFrontdeskPrompt(input: {
   studioStatus: StudioStatusFile
   workerRunningNow: boolean
   customInstructions: string | null
+  collaborationMode?: CollaborationMode
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
+  const effectiveCollaborationMode =
+    input.collaborationMode ?? extractCollaborationModeFromEvents(input.newCustomerEvents)
   const dispatchPath = path.join(input.sandboxDir, STUDIO_DISPATCH_FILENAME)
   const notesPath = path.join(input.sandboxDir, STUDIO_NOTES_FILENAME)
   const effectiveStudioRunning = input.workerRunningNow || input.studioStatus.state === 'running'
@@ -563,6 +590,7 @@ export function buildFrontdeskPrompt(input: {
   }
 
   appendVoicePromptSection(lines, voiceAttachments, true)
+  appendCollaborationModeSection(lines, effectiveCollaborationMode)
 
   const billingMode = input.container?.pricingPolicy?.billingMode ?? 'outcome_hybrid'
   const hasActiveMonthlyPass = Boolean(
@@ -601,7 +629,7 @@ export function buildFrontdeskPrompt(input: {
       : `- **Workspace & MCP Tools**: Inspect files via \`container_space_list\` / \`container_space_read\` (or local sandbox \`read_file\`), edit via \`container_space_write\` / \`container_space_patch\`, and handle staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`.`,
   )
   lines.push(
-    `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`). You decide natively whether to answer/edit directly OR spawn background specialists via \`container_dispatch_specialist\` (or fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
+    `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`), actively using \`container_post_card\` clickable option buttons for goal alignment / decisions and writing structured visual summaries or modular master-docs to the Canvas rather than plain text walls alone. You decide natively whether to answer/edit directly OR spawn background specialists via \`container_dispatch_specialist\` (or fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
   )
   lines.push(
     `- **3 Crisp Boundaries**: (1) Natural, candid business-partner tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes (\`inputs/\`, \`working/\`, \`deliverables/\`), raw \`prj_\`/\`fil_\`/\`ann_\`/\`wave_\` or \`moduleId\` IDs, internal infra/tool jargon (\`cloud_mcp\`, \`MCP\`, \`未下载本地\`), or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
@@ -625,9 +653,12 @@ export function buildWorkerPrompt(input: {
   studioNotes: string
   conversationId: string | null
   customInstructions: string | null
+  collaborationMode?: CollaborationMode
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
+  const effectiveCollaborationMode =
+    input.collaborationMode ?? input.dispatch.collaborationMode ?? 'teamwork'
   const notesPath = path.join(input.sandboxDir, STUDIO_NOTES_FILENAME)
 
   lines.push('# Background Studio Worker Turn (Lane 2 — Asynchronous Heavy Fulfillment)')
@@ -710,6 +741,8 @@ export function buildWorkerPrompt(input: {
     lines.push(JSON.stringify(input.project.intakeData, null, 2))
     lines.push('```')
   }
+
+  appendCollaborationModeSection(lines, effectiveCollaborationMode)
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
     lines.push('')
