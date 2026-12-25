@@ -30,8 +30,9 @@ import {
   createProjectPanorama,
 } from '../kit/elements/project-panorama.js'
 import { createFileSpaceTree } from '../kit/elements/file-space-tree.js'
+import { initV5CanvasRuntime } from '../features/v5-canvas/index.js'
 
-export { buildProjectOverviewModel, createFileSpaceTree }
+export { buildProjectOverviewModel, createFileSpaceTree, initV5CanvasRuntime }
 
 export const DEFAULT_ANNOTATION_PRESETS = [
   { id: 'revise', label: '需修订', intent: 'revise', tone: 'accent', requiresComment: false },
@@ -2909,6 +2910,11 @@ export function createWorkspaceCanvasController({
     }
   }
 
+  const v5CanvasRuntime =
+    typeof document !== 'undefined' && document.getElementById('v5-canvas-root')
+      ? initV5CanvasRuntime({ onShowToast })
+      : null
+
   const controllerApi = {
     setProjectContext,
     setSharedSpaces,
@@ -2942,6 +2948,11 @@ export function createWorkspaceCanvasController({
       return activeCanvasRegistry
     },
     getCanvasRegistry: () => activeCanvasRegistry,
+    getV5Canvas: () => v5CanvasRuntime,
+    openV5Brief: (projectId, opts) => v5CanvasRuntime?.openBrief?.(projectId, opts) ?? null,
+    openV5Doc: (fileOrId, opts) => v5CanvasRuntime?.openRigidA4Doc?.(fileOrId, opts) ?? null,
+    openV5Versions: (projectId, opts) => v5CanvasRuntime?.openVersions?.(projectId, opts) ?? null,
+    handleCanvasFocus: (focusPayload) => v5CanvasRuntime?.handleCanvasFocus?.(focusPayload) ?? false,
     openFile,
     openSpaceExplorer,
     openFileSpaceView,

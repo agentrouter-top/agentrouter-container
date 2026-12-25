@@ -1,0 +1,283 @@
+// Safe DOM, SVG, Path, Time & File-Classification Helpers for XuZhang V5 Canvas.
+// Strictly constructs DOM via createElement / createElementNS / textContent — ZERO HTML-string sinks.
+
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
+const A4_DOC_EXTS = new Set(['.docx', '.doc', '.rtf', '.odt'])
+const PDF_EXTS = new Set(['.pdf'])
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.heic'])
+const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff'])
+const SPREADSHEET_EXTS = new Set(['.xlsx', '.xls', '.csv', '.tsv', '.ods'])
+const MARKDOWN_EXTS = new Set(['.md', '.markdown'])
+const CODE_EXTS = new Set([
+  '.txt', '.json', '.jsonl', '.yaml', '.yml', '.xml', '.sql',
+  '.ts', '.tsx', '.js', '.mjs', '.cjs', '.jsx', '.py', '.go',
+  '.rs', '.css', '.sh', '.log', '.ini', '.toml', '.env',
+])
+
+export function el(tag, attrs = null, ...children) {
+  const node = document.createElement(tag)
+  if (attrs && typeof attrs === 'object') {
+    for (const [key, val] of Object.entries(attrs)) {
+      if (val === undefined || val === null || val === false) continue
+      if (key === 'className' || key === 'class') {
+        node.className = String(val)
+      } else if (key === 'text') {
+        node.textContent = String(val)
+      } else if (key === 'dataset' && typeof val === 'object') {
+        for (const [dk, dv] of Object.entries(val)) {
+          if (dv !== undefined && dv !== null) {
+            node.dataset[dk] = String(dv)
+          }
+        }
+      } else if (key === 'style' && typeof val === 'object') {
+        for (const [sk, sv] of Object.entries(val)) {
+          if (sv !== undefined && sv !== null) {
+            node.style[sk] = String(sv)
+          }
+        }
+      } else if (key === 'on' && typeof val === 'object') {
+        for (const [evName, handler] of Object.entries(val)) {
+          if (typeof handler === 'function') {
+            node.addEventListener(evName, handler)
+          }
+        }
+      } else if (key === 'disabled' || key === 'checked' || key === 'selected' || key === 'hidden') {
+        node[key] = Boolean(val)
+      } else if (key === 'type' || key === 'id' || key === 'title' || key === 'href' || key === 'target' || key === 'rel' || key === 'alt' || key === 'src') {
+        node[key] = String(val)
+        if (key === 'id' || key === 'href' || key === 'rel' || key === 'target' || key === 'title') {
+          node.setAttribute(key, String(val))
+        }
+      } else {
+        node.setAttribute(key, val === true ? '' : String(val))
+      }
+    }
+  }
+  for (const child of children.flat()) {
+    if (child === undefined || child === null || child === false) continue
+    if (typeof child === 'string' || typeof child === 'number') {
+      node.appendChild(document.createTextNode(String(child)))
+    } else {
+      node.appendChild(child)
+    }
+  }
+  return node
+}
+
+export function svgEl(viewBox, shapes = [], attrs = {}) {
+  const svg = document.createElementNS(SVG_NS, 'svg')
+  svg.setAttribute('viewBox', viewBox)
+  svg.setAttribute('fill', attrs.fill || 'none')
+  svg.setAttribute('stroke', attrs.stroke || 'currentColor')
+  svg.setAttribute('stroke-width', String(attrs.strokeWidth || 1.5))
+  svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('aria-hidden', 'true')
+  if (attrs.className) svg.classList.add(...String(attrs.className).split(/\s+/).filter(Boolean))
+  if (attrs.width) svg.setAttribute('width', String(attrs.width))
+  if (attrs.height) svg.setAttribute('height', String(attrs.height))
+
+  for (const item of shapes) {
+    if (!item || !item.tag) continue
+    const shape = document.createElementNS(SVG_NS, item.tag)
+    for (const [k, v] of Object.entries(item)) {
+      if (k === 'tag' || v === undefined || v === null) continue
+      shape.setAttribute(k, String(v))
+    }
+    svg.appendChild(shape)
+  }
+  return svg
+}
+
+export function getExt(filename) {
+  const name = String(filename || '').trim().toLowerCase()
+  const dot = name.lastIndexOf('.')
+  return dot > 0 ? name.slice(dot) : ''
+}
+
+export function getBasename(rawPath) {
+  const clean = String(rawPath || '').replace(/\\/g, '/').trim()
+  if (!clean) return ''
+  const parts = clean.split('/').filter(Boolean)
+  return parts.length > 0 ? parts[parts.length - 1] : clean
+}
+
+export function normalizeRelPath(rawPath) {
+  return String(rawPath || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/\/{2,}/g, '/')
+    .trim()
+}
+
+export function isSafeRelativeRepoPath(rawPath) {
+  const s = String(rawPath || '').trim()
+  if (!s || s.length > 300) return false
+  if (s.includes('\0') || s.includes('\\')) return false
+  if (/^[a-zA-Z]:/.test(s)) return false
+  if (/^(?:javascript|vbscript|data|file):/i.test(s)) return false
+  if (/^\/(?:Users|home|tmp|var|etc|opt|private|root)\//i.test(s)) return false
+  const parts = s.replace(/^\/+/, '').split('/')
+  if (parts.some((p) => p === '..' || p === '.')) return false
+  return true
+}
+
+export function isSafeExternalUrl(rawUrl) {
+  const s = String(rawUrl || '').trim()
+  if (!s) return false
+  try {
+    const parsed = new URL(s)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+export function detectPreviewKind(file) {
+  if (!file) return 'binary'
+  const explicit = String(file.previewKind || '').trim().toLowerCase()
+  const ext = getExt(file.filename || file.path)
+  const mime = String(file.mimeType || '').toLowerCase()
+
+  // Strict security block: never preview SVG inline as an image
+  if (ext === '.svg' || mime === 'image/svg+xml') return 'binary'
+  if (mime.startsWith('audio/')) return 'binary'
+
+  if (
+    explicit === 'a4_doc' ||
+    explicit === 'pdf' ||
+    explicit === 'image' ||
+    explicit === 'spreadsheet' ||
+    explicit === 'markdown' ||
+    explicit === 'code' ||
+    explicit === 'binary'
+  ) {
+    return explicit
+  }
+
+  if (A4_DOC_EXTS.has(ext) || mime.includes('wordprocessingml')) return 'a4_doc'
+  if (PDF_EXTS.has(ext) || mime === 'application/pdf') return 'pdf'
+  if (IMAGE_EXTS.has(ext) || IMAGE_MIMES.has(mime)) return 'image'
+  if (
+    SPREADSHEET_EXTS.has(ext) ||
+    mime === 'text/csv' ||
+    mime.includes('spreadsheetml') ||
+    mime === 'application/vnd.ms-excel'
+  ) {
+    return 'spreadsheet'
+  }
+  if (MARKDOWN_EXTS.has(ext) || mime === 'text/markdown' || mime === 'text/x-markdown') {
+    return 'markdown'
+  }
+  if (CODE_EXTS.has(ext) || mime === 'application/json' || mime.startsWith('text/')) {
+    return 'code'
+  }
+  return 'binary'
+}
+
+export function formatFileSize(bytes) {
+  const n = Math.max(0, Number(bytes) || 0)
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function formatRelativeTimeZh(isoString) {
+  if (!isoString) return '刚刚'
+  const ts = Date.parse(String(isoString))
+  if (!Number.isFinite(ts)) return String(isoString)
+  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000))
+  if (diffSec < 45) return '刚刚'
+  if (diffSec < 3600) return `${Math.max(1, Math.floor(diffSec / 60))} 分钟前`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`
+  const d = new Date(ts)
+  const mm = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mi = String(d.getMinutes()).padStart(2, '0')
+  return `${mm}-${dd} ${hh}:${mi}`
+}
+
+export function flashFocusPulse(targetEl, durationMs = 1500) {
+  if (!targetEl || !targetEl.classList) return null
+  targetEl.classList.remove('is-v5-focus-pulse')
+  if (typeof targetEl.offsetWidth === 'number') {
+    void targetEl.offsetWidth
+  }
+  targetEl.classList.add('is-v5-focus-pulse')
+  return setTimeout(() => {
+    targetEl.classList?.remove('is-v5-focus-pulse')
+  }, durationMs)
+}
+
+export function findBestMatchingFile(files = [], { fileId = null, path = null, basename = null } = {}) {
+  const list = Array.isArray(files) ? files.filter(Boolean) : []
+  if (list.length === 0) return null
+
+  if (fileId) {
+    const exactId = list.find((f) => f.id === fileId || f.fileId === fileId)
+    if (exactId) return exactId
+  }
+
+  const normPath = normalizeRelPath(path).toLowerCase()
+  const normBase = String(basename || getBasename(path) || '').trim().toLowerCase()
+
+  if (normPath) {
+    const exactPath = list.find((f) => normalizeRelPath(f.path || f.filename).toLowerCase() === normPath)
+    if (exactPath) return exactPath
+
+    const suffixPath = list.find((f) => {
+      const fp = normalizeRelPath(f.path || f.filename).toLowerCase()
+      return fp.endsWith(`/${normPath}`) || normPath.endsWith(`/${fp}`)
+    })
+    if (suffixPath) return suffixPath
+  }
+
+  if (normBase) {
+    const exactBase = list.find((f) => String(f.filename || getBasename(f.path)).trim().toLowerCase() === normBase)
+    if (exactBase) return exactBase
+
+    const stripExt = (s) => s.replace(/\.[^.]+$/, '')
+    const stemNeedle = stripExt(normBase)
+    if (stemNeedle.length >= 2) {
+      const stemHit = list.find((f) => {
+        const fname = String(f.filename || getBasename(f.path)).trim().toLowerCase()
+        return stripExt(fname) === stemNeedle || fname.includes(stemNeedle)
+      })
+      if (stemHit) return stemHit
+    }
+  }
+
+  return null
+}
+
+export function normalizeTextForMatch(text) {
+  return String(text || '')
+    .replace(/^[§#]+\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+export function extractSectionCode(text) {
+  const s = String(text || '').trim()
+  const secMatch = s.match(/(?:§\s*)?(\d+(?:\.\d+)+)/)
+  if (secMatch) return `§${secMatch[1]}`
+  const chapMatch = s.match(/(第\s*[0-9一二三四五六七八九十百]+\s*[章节篇])/)
+  if (chapMatch) return chapMatch[1].replace(/\s+/g, '')
+  return ''
+}
+
+export async function copyTextToClipboard(text) {
+  const str = String(text ?? '')
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(str)
+      return true
+    }
+  } catch {
+    // fallback below
+  }
+  return false
+}

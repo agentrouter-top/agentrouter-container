@@ -1,4 +1,6 @@
-// Lightweight Read-Only CSV & JSON Data Preview Viewer (.csv / .json)
+// Lightweight Read-Only CSV, JSON & Plaintext Data Preview Viewer (.csv / .json)
+// XuZhang V5: Serene hairline porcelain sheet grid (with Twilight Indigo cell focus)
+// and elevated porcelain code reader with copy action. ZERO green Excel chrome, ZERO innerHTML XSS.
 
 import { formatBytes } from '../state.js'
 import { getFileExtension } from '../workspace-canvas.js'
@@ -80,13 +82,13 @@ export const textDataPreviewViewer = {
     const isJson = ext === '.json' || String(ctx.file.mimeType || '').toLowerCase().includes('json')
 
     const viewport = document.createElement('div')
-    viewport.className = 'doc-paper-viewport is-data-viewport'
+    viewport.className = 'doc-paper-viewport is-data-viewport v5-reader-desk'
 
     const sheet = document.createElement('div')
-    sheet.className = 'doc-paper-sheet is-data-sheet'
+    sheet.className = 'doc-paper-sheet is-data-sheet v5-sheet-card'
 
     const meta = document.createElement('div')
-    meta.className = 'doc-paper-meta'
+    meta.className = 'doc-paper-meta v5-code-card-head'
 
     if (isJson) {
       let formatted = rawText
@@ -98,15 +100,37 @@ export const textDataPreviewViewer = {
       } catch {
         formatted = rawText
       }
-      meta.textContent = `JSON 数据文件 · ${formatBytes(ctx.file.bytes)}${parseOk ? '' : '（纯文本视图）'}`
+      const metaSpan = document.createElement('span')
+      metaSpan.textContent = `JSON 数据文件 · ${formatBytes(ctx.file.bytes)}${parseOk ? '' : '（纯文本视图）'}`
+      const copyBtn = document.createElement('button')
+      copyBtn.type = 'button'
+      copyBtn.className = 'v5-code-copy-btn'
+      copyBtn.textContent = '复制全文'
+      copyBtn.addEventListener('click', () => {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(formatted).then(() => {
+            copyBtn.textContent = '已复制'
+            setTimeout(() => {
+              copyBtn.textContent = '复制全文'
+            }, 1500)
+          })
+        }
+      })
+      meta.append(metaSpan, copyBtn)
+
       const pre = document.createElement('pre')
-      pre.className = 'data-json-pre'
+      pre.className = 'data-json-pre v5-code-pre is-full'
       pre.textContent = formatted
       sheet.append(meta, pre)
     } else {
       const rows = parseCsvRows(rawText, MAX_CSV_ROWS)
       const colCount = rows.reduce((max, r) => Math.max(max, r.length), 0)
-      meta.textContent = `CSV 表格 · ${rows.length} 行 × ${colCount} 列 · ${formatBytes(ctx.file.bytes)}`
+      const metaSpan = document.createElement('span')
+      metaSpan.textContent = `CSV 表格 · ${rows.length} 行 × ${colCount} 列 · ${formatBytes(ctx.file.bytes)}`
+      const focusStatus = document.createElement('span')
+      focusStatus.className = 'v5-mono'
+      focusStatus.textContent = ''
+      meta.append(metaSpan, focusStatus)
       sheet.appendChild(meta)
 
       if (rows.length === 0) {
@@ -116,12 +140,13 @@ export const textDataPreviewViewer = {
         sheet.appendChild(empty)
       } else {
         const tableWrap = document.createElement('div')
-        tableWrap.className = 'data-csv-table-wrap'
+        tableWrap.className = 'data-csv-table-wrap v5-sheet-scroll'
         const table = document.createElement('table')
-        table.className = 'data-csv-table'
+        table.className = 'data-csv-table v5-sheet-table'
 
         const thead = document.createElement('thead')
         const headTr = document.createElement('tr')
+        headTr.className = 'v5-sheet-col-headers'
         const headerRow = rows[0] || []
         for (let c = 0; c < colCount; c += 1) {
           const th = document.createElement('th')
@@ -132,12 +157,21 @@ export const textDataPreviewViewer = {
         table.appendChild(thead)
 
         const tbody = document.createElement('tbody')
+        let activeTd = null
         for (let r = 1; r < rows.length; r += 1) {
           const tr = document.createElement('tr')
           const row = rows[r]
           for (let c = 0; c < colCount; c += 1) {
             const td = document.createElement('td')
-            td.textContent = row[c] ?? ''
+            const val = row[c] ?? ''
+            td.textContent = val
+            td.addEventListener('click', () => {
+              activeTd?.classList.remove('is-cell-sel')
+              activeTd = td
+              td.classList.add('is-cell-sel')
+              const colLetter = String.fromCharCode(65 + (c % 26))
+              focusStatus.textContent = `${colLetter}${r + 1}${val ? ` · ${val.slice(0, 20)}` : ''}`
+            })
             tr.appendChild(td)
           }
           tbody.appendChild(tr)
