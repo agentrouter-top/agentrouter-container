@@ -472,7 +472,8 @@ export function createShellUi(ctx) {
 
   function applyBranding(def) {
     const storefrontEnabled = def?.canvasPolicy?.storefrontEnabled !== false
-    const rawTitle = (def?.branding?.title || def?.name || '标书智能交付空间').trim()
+    const rawFromDef = (def?.branding?.title || def?.name || '智能协作交付空间').trim()
+    const rawTitle = rawFromDef.replace(/标书智能交付空间/g, '智能协作交付空间')
     const fullTitle = storefrontEnabled
       ? (rawTitle.startsWith('序章') ? rawTitle : `序章 · ${rawTitle}`)
       : rawTitle
@@ -490,7 +491,7 @@ export function createShellUi(ctx) {
 
     const sfWordmark = document.querySelector('.sf-brand-wordmark')
     if (sfWordmark) {
-      sfWordmark.textContent = rawTitle.replace(/^序章\s*[·|]\s*/, '') || '标书智能交付空间'
+      sfWordmark.textContent = rawTitle.replace(/^序章\s*[·|]\s*/, '') || '智能协作交付空间'
     }
 
     const brandTitle = el('brand-title')

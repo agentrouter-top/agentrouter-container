@@ -12,6 +12,8 @@ import { WEB_DIR } from './helpers/read-web-css.ts'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { createV5Integration } from '../web/features/v5-integration.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
+import { paginateTextForA4 } from '../web/features/v5-extras/share-guest-view.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
 import { setActiveLeftTab, setActiveSpace, state, syncChatAndPreviewProject } from '../web/modules/state.js'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -654,5 +656,93 @@ describe('XuZhang V5 Full Integration (FE-1..FE-5 + /share/:token SPA fallback)'
     expect(spaceRail.classList.contains('is-collapsed')).toBe(false)
 
     integration.destroy()
+  })
+
+  it('re-attaches FE-5 pinned preferences anchor after shell.sync() on openPreferences & keeps guest A4 headings with next block', async () => {
+    const callOrder: string[] = []
+    const nodes = new Map<string, FakeNode>()
+    const reg = (id: string, classes: string[] = []) => {
+      const n = new FakeNode(id, classes)
+      nodes.set(id, n)
+      return n
+    }
+    const body = reg('body')
+    const app = reg('app', ['v5-shell-active'])
+    const mounts = reg('v5-workroom-mounts')
+    const shellRoot = reg('v5-shell-root')
+    const mainViewport = reg('v5-shell-main-viewport')
+    const viewportHost = reg('v5-shell-viewport-host')
+    const toastHost = reg('v5-shell-toast-host')
+    const canvasRoot = reg('v5-canvas-root', ['hidden'])
+    const swarmRoot = reg('v5-swarm-root', ['hidden'])
+    const streamRoot = reg('v5-stream-root')
+    body.appendChild(app)
+    app.appendChild(mounts)
+    mounts.appendChild(shellRoot)
+    mainViewport.appendChild(viewportHost)
+    mainViewport.appendChild(toastHost)
+    mounts.appendChild(canvasRoot)
+    mounts.appendChild(swarmRoot)
+    mounts.appendChild(streamRoot)
+
+    let overlay: string | null = null
+    const fakeExtras = {
+      sync: () => {
+        callOrder.push('extras.sync')
+      },
+      getActiveOverlay: () => overlay,
+      openPreferences: async () => {
+        overlay = 'preferences'
+        callOrder.push('openPreferences')
+      },
+    }
+
+    state.layer = 'workroom'
+    state.activeSpace = 'personal'
+    const integration = createV5Integration(
+      {
+        v5Shell: {
+          sync: () => {
+            callOrder.push('shell.sync')
+          },
+        },
+        v5Extras: fakeExtras,
+        v5Stream: { syncFromState: () => {} },
+      },
+      {
+        doc: {
+          body,
+          getElementById: (id: string) => nodes.get(id) ?? null,
+          createElement: () => new FakeNode('v5-extras-viewport-mount'),
+        },
+        win: { addEventListener: () => {}, removeEventListener: () => {} },
+      },
+    )
+
+    integration.mount()
+    callOrder.length = 0
+    await fakeExtras.openPreferences()
+    expect(callOrder).toEqual(['openPreferences', 'shell.sync', 'extras.sync'])
+    integration.destroy()
+
+    // Guest A4 keep-with-next pagination: never orphan a heading at the bottom of page 1
+    const sampleDoc = [
+      '# 一、总体方案概述',
+      '本方案提供全栈企业级高可用保障体系。'.repeat(18),
+      '## 二、核心指标矩阵',
+      '| 维度 | 指标 | 响应 |\n| --- | --- | --- |\n| 可用性 | 99.99% | 7x24 |\n| 故障恢复 | <=15分钟 | 本地驻场 |\n| 安全合规 | 等保三级 | 定期演练 |',
+      '## 三、信息安全保障与等保三级响应承诺',
+      '全部交付资产实行最小权限隔离与全链路审计。'.repeat(16),
+    ].join('\n\n')
+
+    const pages = paginateTextForA4(sampleDoc)
+    expect(pages.length).toBeGreaterThanOrEqual(2)
+    for (const pg of pages) {
+      const blocks = pg.split(/\n{2,}/)
+      expect(blocks[blocks.length - 1]).not.toMatch(/^#{1,4}\s+/)
+    }
+    const sec3Page = pages.find((pg: string) => pg.includes('## 三、信息安全保障与等保三级响应承诺'))
+    expect(sec3Page).toBeTruthy()
+    expect(sec3Page).toContain('全部交付资产实行最小权限隔离与全链路审计。')
   })
 })

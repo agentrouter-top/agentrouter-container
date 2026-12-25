@@ -484,16 +484,6 @@ export function createDualSpaceRailController({
       ? renderPersonalListBody(d, rawQuery)
       : renderRepoListBody(d, repos, rawQuery)
 
-    const footBtn = h('button', {
-      id: 'v5-rail-foot-switch',
-      type: 'button',
-      class: 'v5-rail-foot-btn',
-      on: { click: () => onSwitchSpace?.(isPersonal ? 'repo' : 'personal') },
-    }, [
-      h('span', { text: isPersonal ? `返回工程仓库 (${repos.length})` : `前往个人空间 (${personalCount})` }, [], d),
-      h('span', { class: 'v5-rail-foot-arrow', 'aria-hidden': 'true', text: '→' }, [], d),
-    ], d)
-
     railMountEl.appendChild(h('aside', {
       id: 'v5-space-rail',
       class: `v5-space-rail${state.railCollapsed ? ' is-collapsed' : ''}`,
@@ -501,7 +491,6 @@ export function createDualSpaceRailController({
     }, [
       switcherWrap,
       h('div', { id: 'v5-rail-body', class: 'v5-rail-body' }, bodyChildren, d),
-      h('div', { class: 'v5-rail-foot-switch' }, [footBtn], d),
     ], d))
 
     if (hadFocus && typeof searchInput.focus === 'function') {

@@ -217,7 +217,8 @@ export function createV5Integration(ctx = {}, opts = {}) {
 
       // Re-attach FE-5 topbar share anchor, pinned Preferences rail entry, Account Popover plans link,
       // Swarm tab lock & Quota Guard hosts right after shell DOM sync!
-      if (!skipExtrasSync) {
+      // Whenever `shell.sync()` ran (`!skipShellSync`), always re-sync FE-5 anchors under our `syncing` guard.
+      if (!skipExtrasSync || !skipShellSync) {
         extras?.sync?.()
       }
 
@@ -417,7 +418,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       const origOpenPrefs = extras.openPreferences.bind(extras)
       extras.openPreferences = async (...args) => {
         const out = await origOpenPrefs(...args)
-        syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: true })
+        syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: false, skipCanvasLoad: true })
         return out
       }
     }

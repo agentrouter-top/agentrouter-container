@@ -48,22 +48,55 @@ export function extractShareTokenFromLocation(pathname = '') {
   }
 }
 
-export function paginateTextForA4(rawText, charsPerPage = 1650) {
+function isStandaloneHeadingBlock(block) {
+  const trimmed = String(block || '').trim()
+  if (!trimmed || trimmed.includes('\n')) return false
+  return /^#{1,4}\s+\S/.test(trimmed)
+}
+
+function estimateA4BlockWeight(block) {
+  const raw = String(block || '').trim()
+  if (!raw) return 0
+  const lines = raw.split('\n')
+  if (isStandaloneHeadingBlock(raw)) {
+    return raw.length + 120
+  }
+  const hasTablePipe = lines.length >= 2 && lines.filter((l) => l.includes('|')).length >= 2
+  if (hasTablePipe) {
+    return Math.round(lines.length * 95 + raw.length * 0.5)
+  }
+  const listLines = lines.filter((l) => /^\s*(?:[-*+]|\d+[.)])\s+/.test(l)).length
+  if (listLines > 0) {
+    return Math.round(listLines * 65 + raw.length * 0.75)
+  }
+  return raw.length + 55
+}
+
+export function paginateTextForA4(rawText, charsPerPage = 1150) {
   const text = String(rawText || '').replace(/\r\n/g, '\n').trim()
   if (!text) return ['']
   const blocks = text.split(/\n{2,}/).filter((b) => b.trim().length > 0)
   const pages = []
   let current = []
-  let currentLen = 0
+  let currentWeight = 0
+
   for (const block of blocks) {
-    const bLen = block.length + 40
-    if (current.length > 0 && currentLen + bLen > charsPerPage) {
-      pages.push(current.join('\n\n'))
-      current = [block]
-      currentLen = bLen
+    const bWeight = estimateA4BlockWeight(block)
+    if (current.length > 0 && currentWeight + bWeight > charsPerPage) {
+      // Keep-with-next: never leave a standalone heading orphaned at the bottom of an A4 sheet
+      if (current.length >= 2 && isStandaloneHeadingBlock(current[current.length - 1])) {
+        const orphanHeading = current.pop()
+        pages.push(current.join('\n\n'))
+        current = [orphanHeading, block]
+        currentWeight = estimateA4BlockWeight(orphanHeading) + bWeight
+      } else {
+        pages.push(current.join('\n\n'))
+        current = [block]
+        currentWeight = bWeight
+      }
     } else {
       current.push(block)
-      currentLen += bLen
+      currentWeight += bWeight
     }
   }
   if (current.length > 0) pages.push(current.join('\n\n'))

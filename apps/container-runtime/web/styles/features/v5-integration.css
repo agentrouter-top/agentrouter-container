@@ -93,7 +93,8 @@
   position: relative;
 }
 
-#v5-canvas-root.v5-integrated-viewport-pane > #v5-canvas-subbar-mount {
+#v5-canvas-root.v5-integrated-viewport-pane > #v5-canvas-subbar-mount,
+#v5-canvas-root.v5-integrated-viewport-pane .v5-a4-zoom-bar .v5-a4-zb-ver-btn {
   display: none;
 }
 
@@ -199,6 +200,9 @@
 @media (max-width: 1340px) {
   .v5-a4-desk {
     padding: 14px 12px 36px;
+  }
+  .v5-a4-zoom-bar .v5-a4-zb-tag {
+    display: none;
   }
 }
 
