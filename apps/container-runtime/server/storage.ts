@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, createWriteStream } from 'node:fs'
-import { access, chmod, mkdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { access, chmod, copyFile, mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   SafeRelativePathSchema,
@@ -249,6 +249,77 @@ export class SandboxStorage {
       }
       await rm(tempPath, { force: true }).catch(() => {})
       throw err
+    }
+  }
+
+  async copyProjectFileBlob(input: {
+    sourceStorageRelPath: string
+    expectedSourceSha256: string
+    expectedBytes: number
+    subject: string
+    projectId: string
+    area: SandboxArea
+    fileId: string
+    relativePath: string
+  }): Promise<StoredFileResult | null> {
+    if (!input.sourceStorageRelPath || !input.sourceStorageRelPath.trim()) {
+      return null
+    }
+    const area = SandboxAreaSchema.parse(input.area)
+    const validatedRel = SafeRelativePathSchema.parse(input.relativePath)
+    const projectRoot = this.getProjectRootDir(input.subject, input.projectId)
+
+    let srcAbsPath: string
+    try {
+      const srcSegments = sanitizeRelativeSegments(input.sourceStorageRelPath)
+      srcAbsPath = resolveContainedPath(this.baseDir, ...srcSegments)
+    } catch {
+      return null
+    }
+
+    // Strict project containment defense-in-depth: source blob MUST live inside THIS project's root
+    const projectPrefix = projectRoot.endsWith(path.sep) ? projectRoot : `${projectRoot}${path.sep}`
+    if (!srcAbsPath.startsWith(projectPrefix)) {
+      return null
+    }
+
+    let srcStat
+    try {
+      srcStat = await stat(srcAbsPath)
+    } catch {
+      return null
+    }
+    if (!srcStat.isFile() || srcStat.size !== input.expectedBytes) {
+      return null
+    }
+
+    const areaRoot = resolveContainedPath(projectRoot, area)
+    const safeFileId = sanitizeSegment(input.fileId)
+    const relSegments = sanitizeRelativeSegments(validatedRel)
+    const destAbsPath = resolveContainedPath(areaRoot, safeFileId, ...relSegments)
+    if (destAbsPath === srcAbsPath) {
+      return null
+    }
+
+    const tempPath = `${destAbsPath}.copy-${randomUUID().slice(0, 8)}`
+    await mkdir(path.dirname(destAbsPath), { recursive: true })
+    try {
+      await copyFile(srcAbsPath, tempPath)
+      const destStat = await stat(tempPath)
+      if (!destStat.isFile() || destStat.size !== input.expectedBytes) {
+        await rm(tempPath, { force: true }).catch(() => {})
+        return null
+      }
+      await rename(tempPath, destAbsPath)
+      const storageRelPath = path.relative(this.baseDir, destAbsPath).split(path.sep).join('/')
+      return {
+        storageRelPath,
+        bytes: input.expectedBytes,
+        sha256: input.expectedSourceSha256.toLowerCase(),
+      }
+    } catch {
+      await rm(tempPath, { force: true }).catch(() => {})
+      return null
     }
   }
 

@@ -5,8 +5,14 @@ import * as api from '../modules/api.js'
 import {
   extractFilesFromDataTransfer,
   extractFilesFromInputFileList,
-  formatUploadFailureSummary,
 } from '../modules/folder-drop.js'
+import {
+  findResumableDropProject,
+  formatUploadCompletionSummary,
+  formatUploadFailureSummary,
+  formatUploadProgressText,
+  selectResumableDropProjectCandidates,
+} from '../modules/resumable-uploader.js'
 import { deriveConsultTitleFromText, formatBytes, state } from '../modules/state.js'
 import { getMaxProjectStorageBytes, getMaxUploadFileBytes } from './project-actions.js'
 import { el } from './shell-ui.js'
@@ -19,6 +25,93 @@ export function createDropIntakeView(ctx) {
   let dropIntakeSubmitting = false
   let dropIntakeScanning = false
   let dropIntakeScanNoticeTimer = null
+  let resumeCandidate = null
+  let resumeModeEnabled = true
+  let resumeProbeSeq = 0
+  let lastProbedProjectsKey = ''
+
+  function renderDropIntakeResumeStrip() {
+    const stripEl = el('drop-intake-resume-strip')
+    const checkboxEl = el('drop-intake-resume-checkbox')
+    const titleEl = el('drop-intake-resume-title')
+    const metaEl = el('drop-intake-resume-meta')
+    const switchBtn = el('btn-drop-intake-switch-new')
+    const titleFieldEl = el('drop-intake-title-field')
+    const submitBtn = el('btn-drop-intake-submit')
+
+    if (!resumeCandidate?.project?.id) {
+      stripEl?.classList.add('hidden')
+      titleFieldEl?.classList.remove('hidden')
+      if (submitBtn) submitBtn.textContent = '提交资料，交给专属团队'
+      return
+    }
+
+    stripEl?.classList.remove('hidden')
+    stripEl?.classList.toggle('is-new-project', !resumeModeEnabled)
+    if (checkboxEl) checkboxEl.checked = resumeModeEnabled
+
+    const projectTitle = resumeCandidate.project.title || '未命名项目'
+    const count = resumeCandidate.existingFileCount
+    const sizeLabel = formatBytes(resumeCandidate.existingTotalBytes)
+
+    if (resumeModeEnabled) {
+      if (titleEl) titleEl.textContent = `继续补传到《${projectTitle}》`
+      if (metaEl) {
+        metaEl.textContent = `已收 ${count} 份（${sizeLabel}），重拖原文件夹自动跳过已传文件`
+      }
+      if (switchBtn) switchBtn.textContent = '新建独立项目'
+      titleFieldEl?.classList.add('hidden')
+      if (submitBtn) submitBtn.textContent = '继续补传资料到该项目'
+    } else {
+      if (titleEl) titleEl.textContent = `本次将新建独立项目（不合并到《${projectTitle}》）`
+      if (metaEl) {
+        metaEl.textContent = `原项目已收 ${count} 份（${sizeLabel}），勾选左侧或点右侧可随时恢复补传`
+      }
+      if (switchBtn) switchBtn.textContent = '恢复补传'
+      titleFieldEl?.classList.remove('hidden')
+      if (submitBtn) submitBtn.textContent = '提交资料，交给专属团队'
+    }
+  }
+
+  async function refreshDropIntakeResumeCandidate({ force = false } = {}) {
+    if (!state.me?.authenticated || !Array.isArray(state.projects) || state.projects.length === 0) {
+      resumeCandidate = null
+      lastProbedProjectsKey = ''
+      renderDropIntakeResumeStrip()
+      return
+    }
+    const candidates = selectResumableDropProjectCandidates(state.projects)
+    if (candidates.length === 0) {
+      resumeCandidate = null
+      lastProbedProjectsKey = ''
+      renderDropIntakeResumeStrip()
+      return
+    }
+    const key = candidates
+      .slice(0, 3)
+      .map((p) => `${p.id}:${p.updatedAt || p.createdAt || ''}`)
+      .join('|')
+    if (!force && key === lastProbedProjectsKey) {
+      renderDropIntakeResumeStrip()
+      return
+    }
+    lastProbedProjectsKey = key
+    const seq = ++resumeProbeSeq
+    const found = await findResumableDropProject({
+      projects: state.projects,
+      listFilesFn: (projectId) => api.listProjectFiles(projectId),
+    })
+    if (seq !== resumeProbeSeq) return
+    if (found) {
+      if (!resumeCandidate || resumeCandidate.project.id !== found.project.id) {
+        resumeModeEnabled = true
+      }
+      resumeCandidate = found
+    } else {
+      resumeCandidate = null
+    }
+    renderDropIntakeResumeStrip()
+  }
 
   function syncDropIntakeFooterLinks() {
     const myBtn = el('btn-drop-my-projects')
@@ -33,6 +126,9 @@ export function createDropIntakeView(ctx) {
       const cnt = Array.isArray(state.operatorProjects) ? state.operatorProjects.length : 0
       inboxBtn.classList.toggle('hidden', !isOp)
       inboxBtn.textContent = cnt > 0 ? `打开客户收件箱 (${cnt})` : '打开客户收件箱'
+    }
+    if (state.viewMode === 'drop-intake') {
+      void refreshDropIntakeResumeCandidate()
     }
   }
 
@@ -263,6 +359,7 @@ export function createDropIntakeView(ctx) {
     renderDropIntakeFileList()
     syncDropIntakeSubmitState()
     syncDropIntakeFooterLinks()
+    void refreshDropIntakeResumeCandidate({ force: true })
     ctx.refreshFrontdeskIndicator()
     ctx.refreshAccountAndProjectDrawers()
   }
@@ -292,53 +389,70 @@ export function createDropIntakeView(ctx) {
     const accessOk = await ctx.ensureAiAccessBeforeAction()
     if (!accessOk) return
 
+    const isResuming = Boolean(resumeModeEnabled && resumeCandidate?.project?.id)
+
     dropIntakeSubmitting = true
     syncDropIntakeSubmitState()
-    if (statusEl) statusEl.textContent = '正在准备专属交付空间…'
+    if (statusEl) {
+      statusEl.textContent = isResuming ? '正在核对项目已传文件…' : '正在准备专属交付空间…'
+    }
 
     try {
       await ctx.ensureGuestAuthenticated()
-      const firstFileName = dropIntakeFiles[0]?.uploadName || dropIntakeFiles[0]?.name || ''
-      const firstFileStem = firstFileName.replace(/\.[^.]+$/, '').trim()
-      const title =
-        customTitle ||
-        firstFileStem ||
-        (notes ? deriveConsultTitleFromText(notes) : `项目资料交付 ${new Date().toISOString().slice(0, 10)}`)
+      let project
+      if (isResuming) {
+        project = resumeCandidate.project
+      } else {
+        const firstFileName = dropIntakeFiles[0]?.uploadName || dropIntakeFiles[0]?.name || ''
+        const firstFileStem = firstFileName.replace(/\.[^.]+$/, '').trim()
+        const title =
+          customTitle ||
+          firstFileStem ||
+          (notes ? deriveConsultTitleFromText(notes) : `项目资料交付 ${new Date().toISOString().slice(0, 10)}`)
 
-      const created = await api.createProject({
-        title,
-        workflowMode: 'direct',
-        intakeData: { entry: 'concierge_drop' },
-      })
-      const project = created.project
+        const created = await api.createProject({
+          title,
+          workflowMode: 'direct',
+          intakeData: { entry: 'concierge_drop' },
+        })
+        project = created.project
+      }
+
       const maxFileBytes = getMaxUploadFileBytes()
 
-      let uploadRes = { uploaded: [], errors: [], summary: '' }
+      let uploadRes = {
+        uploaded: [],
+        errors: [],
+        skippedExistingCount: 0,
+        instantDedupedCount: 0,
+        uploadedNewCount: 0,
+        summary: '',
+        completionSummary: '',
+      }
       if (dropIntakeFiles.length > 0) {
         if (statusEl) {
-          statusEl.textContent = `正在上传 0 / ${dropIntakeFiles.length} 份资料 (0%)…`
+          statusEl.textContent = isResuming
+            ? `正在核对已传文件 (${dropIntakeFiles.length} 份)…`
+            : `正在上传 0 / ${dropIntakeFiles.length} 份资料 (0%)…`
         }
         uploadRes = await api.uploadProjectFiles(project.id, dropIntakeFiles, {
           prefix: null,
           maxFileBytes,
-          onProgress: ({ completed, total, percent }) => {
+          onProgress: (progress) => {
             if (statusEl) {
-              const pct = Number.isFinite(percent)
-                ? percent
-                : total > 0
-                  ? Math.round((completed / total) * 100)
-                  : 100
-              statusEl.textContent = `正在上传 ${completed} / ${total} 份资料 (${pct}%)…`
+              statusEl.textContent = formatUploadProgressText(progress)
             }
           },
         })
       }
 
       if (uploadRes.errors.length > 0 && uploadRes.uploaded.length === 0 && !notes) {
-        try {
-          await api.purgeProject(project.id)
-        } catch {
-          // best-effort cleanup of empty project
+        if (!isResuming) {
+          try {
+            await api.purgeProject(project.id)
+          } catch {
+            // best-effort cleanup of empty newly-created project only
+          }
         }
         if (errEl) {
           errEl.textContent =
@@ -357,29 +471,23 @@ export function createDropIntakeView(ctx) {
         })
       }
 
-      const totalUploaded = uploadRes.uploaded.length
       dropIntakeFiles = []
       dropIntakeListExpanded = false
+      lastProbedProjectsKey = ''
       el('drop-intake-form')?.reset()
       renderDropIntakeFileList()
       setDropIntakeScanStatus('')
 
       await ctx.refreshSessionData()
       await ctx.openProject(project.id)
+      const completionMsg = formatUploadCompletionSummary(uploadRes, {
+        maxFileBytes,
+        resumed: isResuming,
+      })
       if (uploadRes.errors.length > 0) {
-        ctx.showToast(
-          uploadRes.summary || formatUploadFailureSummary(uploadRes.uploaded, uploadRes.errors, maxFileBytes),
-          'warn',
-          6000,
-        )
+        ctx.showToast(completionMsg, 'warn', 6000)
       } else {
-        ctx.showToast(
-          totalUploaded > 0
-            ? `已收到全部 ${totalUploaded} 份资料，专属团队正在为您整理打磨`
-            : '需求已受理，专属团队正在为您整理打磨',
-          'ok',
-          4200,
-        )
+        ctx.showToast(completionMsg, 'ok', 4500)
       }
     } catch (err) {
       if (errEl) {
@@ -505,6 +613,14 @@ export function createDropIntakeView(ctx) {
         extractFilesFromInputFileList(e.target.files, { existingNames, onProgress: onScanProgress }),
       )
       e.target.value = ''
+    })
+    el('drop-intake-resume-checkbox')?.addEventListener('change', (e) => {
+      resumeModeEnabled = Boolean(e.target.checked)
+      renderDropIntakeResumeStrip()
+    })
+    el('btn-drop-intake-switch-new')?.addEventListener('click', () => {
+      resumeModeEnabled = !resumeModeEnabled
+      renderDropIntakeResumeStrip()
     })
     el('drop-intake-notes')?.addEventListener('input', syncDropIntakeSubmitState)
     el('drop-intake-form')?.addEventListener('submit', (e) => void handleDropIntakeSubmit(e))

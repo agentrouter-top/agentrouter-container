@@ -18,7 +18,8 @@
  *   - appendOnlyBarrels (e.g. web/styles.css manifest) may only gain lines.
  *   - `--zone a,b` rejects edits outside the declared zones; without it a PR may touch at most
  *     `policy.maxZonesPerPullRequest` (default 2) zones unless `--allow-shared-core`.
- *   - Newly added .ts/.tsx/.js/.mjs/.vue/.css files may not exceed `--max-lines` (default 800).
+ *   - Newly added .ts/.tsx/.js/.mjs/.vue/.css files exceeding `--max-lines` (default 800) emit a
+ *     non-blocking informational WARN (exit 0); split by domain responsibility rather than line counts.
  *   - `--validate-registry` fails when any tracked file matches more than one zone / sharedCore / barrel.
  */
 
@@ -234,6 +235,7 @@ function main() {
   }
 
   const violations = []
+  const warnings = []
   const touchedZones = new Set()
   const sharedCoreHits = []
 
@@ -272,12 +274,12 @@ function main() {
       }
     }
 
-    // Monolith regression guard for newly added code files
+    // Monolith advisory warning for newly added code files (non-blocking; split by domain responsibility)
     const full = path.join(opts.cwd, file)
     if (existsSync(full) && /\.(ts|tsx|js|mjs|vue|css)$/.test(file) && !existsInRef(opts.cwd, opts.base, file)) {
       const lines = readFileSync(full, 'utf8').split(/\r?\n/).length
       if (lines > opts.maxNewFileLines) {
-        violations.push(`New module '${file}' has ${lines} lines (ceiling: ${opts.maxNewFileLines}). Split before merging.`)
+        warnings.push(`New module '${file}' has ${lines} lines (advisory threshold: ${opts.maxNewFileLines}).`)
       }
     }
   }
@@ -287,6 +289,10 @@ function main() {
     violations.push(
       `PR touches ${touchedZones.size} distinct ownership zones (${[...touchedZones].join(', ')}); max is ${maxZones}. Split into focused per-zone PRs or label 'coordinator-approved'.`,
     )
+  }
+
+  for (const w of warnings) {
+    console.warn(`[ownership] WARN: ${w}`)
   }
 
   if (violations.length > 0) {

@@ -1,0 +1,104 @@
+/* ==========================================================================
+   Returning-User Smart Folder Resume Strip on `#view-drop-intake`
+   ========================================================================== */
+
+.drop-intake-resume-strip {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(91, 77, 150, 0.08) 0%, rgba(246, 245, 250, 0.92) 100%);
+  border: 1px solid rgba(91, 77, 150, 0.24);
+  transition: background-color 0.18s ease, border-color 0.18s ease;
+}
+
+.drop-intake-resume-strip.is-new-project {
+  background: rgba(246, 245, 249, 0.72);
+  border-color: var(--line-soft);
+}
+
+.drop-intake-resume-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.drop-intake-resume-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+
+.drop-intake-resume-toggle input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--color-indigo);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.drop-intake-resume-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.drop-intake-resume-title {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--color-ink);
+  word-break: break-word;
+}
+
+.drop-intake-resume-strip.is-new-project .drop-intake-resume-title {
+  color: var(--color-ink-muted);
+  font-weight: 600;
+}
+
+.drop-intake-resume-meta {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-ink-muted);
+}
+
+.drop-intake-resume-switch {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(91, 77, 150, 0.26);
+  background: var(--color-surface-porcelain);
+  color: var(--color-indigo);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.drop-intake-resume-switch:hover {
+  background: var(--color-indigo);
+  border-color: var(--color-indigo);
+  color: #FFFFFF;
+}
+
+@media (max-width: 720px) {
+  .drop-intake-resume-main {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .drop-intake-resume-switch {
+    align-self: flex-end;
+  }
+}

@@ -181,6 +181,19 @@ export async function tryRouteCustomerProjects(
       return true
     }
 
+    if (method === 'POST' && rest === '/files/instant-check') {
+      const rawBody = await readJsonBody(req)
+      const result = await store.instantCheckProjectFiles({
+        projectId,
+        expectedSubject: access,
+        rawBody,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
+        maxFileBytes: config.maxUploadBytes,
+      })
+      sendJson(res, 200, result)
+      return true
+    }
+
     if (method === 'POST' && rest === '/files/import-shared') {
       const rawBody = await readJsonBody(req)
       const result = await store.importSharedFileToProject(access, projectId, rawBody, {
