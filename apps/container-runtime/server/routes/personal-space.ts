@@ -3,9 +3,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAuthorizedOperator } from '../auth.ts'
 import {
+  MAX_PREFERENCES_BYTES,
   deletePersonalSpaceFile,
+  getOwnerPreferences,
   getPersonalSpaceFileContent,
   listPersonalSpaceFiles,
+  putOwnerPreferences,
   uploadPersonalSpaceItems,
   writeProjectReadme,
   type PersonalSpaceUploadItemInput,
@@ -25,6 +28,7 @@ import {
   type RouteContext,
 } from './helpers.ts'
 import { tryRouteCustomerProjects } from './projects.ts'
+import { tryRoutePublicShares } from './shares.ts'
 
 async function resolveCustomerIdentityForRoute(
   ctx: RouteContext,
@@ -228,10 +232,28 @@ export async function tryRoutePersonalSpaceAndAliases(
 ): Promise<boolean> {
   const { config, store, auth } = ctx
 
+  // 0. Public read-only share routes (`/api/shares/:token*` & `/api/container/v1/shares/:token*`, NO customer auth required)
+  if (await tryRoutePublicShares(ctx, method, pathname, url, req, res)) {
+    return true
+  }
+
   // 1. Personal Material Space (both top-level `/api/personal-space/*` & canonical `/api/container/v1/personal-space/*`)
   const psSubpath = matchPersonalSpaceSubpath(pathname)
   if (psSubpath !== null) {
     const customer = await resolveCustomerIdentityForRoute(ctx, req)
+
+    if (method === 'GET' && psSubpath === '/preferences') {
+      const prefs = await getOwnerPreferences(store, customer.subject)
+      sendJson(res, 200, prefs)
+      return true
+    }
+
+    if (method === 'PUT' && psSubpath === '/preferences') {
+      const rawBody = await readJsonBody(req, MAX_PREFERENCES_BYTES + 64 * 1024)
+      const prefs = await putOwnerPreferences(store, customer.subject, rawBody)
+      sendJson(res, 200, prefs)
+      return true
+    }
 
     if (method === 'GET' && psSubpath === '/files') {
       const listing = await listPersonalSpaceFiles(store, customer.subject)

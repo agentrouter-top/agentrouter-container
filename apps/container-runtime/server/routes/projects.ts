@@ -9,12 +9,14 @@ import {
   diffProjectRepoVersion,
   enrichProjectsForList,
   getProjectReadme,
+  hasOwnerPreferences,
   listProjectRepoVersions,
   restoreProjectRepoVersion,
   withPreviewKind,
   writeProjectReadme,
 } from '../domains/personal-space/index.ts'
 import { HttpError } from '../errors.ts'
+import { tryRouteProjectShares } from './shares.ts'
 import { emitIntakeSubmittedTelemetry } from '../telemetry.ts'
 import {
   MAX_VOICE_BYTES,
@@ -201,14 +203,17 @@ export async function tryRouteCustomerProjects(
                 )
 
         let readmeMeta: { fileId: string; version: string; updatedAt: string } | null = null
+        let ownerHasPreferences = false
         if (shouldInitReadme) {
           const personalFileCount = await countOwnerPersonalSpaceFiles(store, subject)
+          ownerHasPreferences = await hasOwnerPreferences(store, subject)
           const starterMarkdown = buildStarterReadmeMarkdown({
             title: created.project.title,
             description,
             initialPrompt,
             personalFileCount,
             zeroFile: zeroFile || personalFileCount === 0,
+            hasPreferences: ownerHasPreferences,
           })
           const written = await writeProjectReadme(store, {
             projectId: created.project.id,
@@ -243,11 +248,11 @@ export async function tryRouteCustomerProjects(
                 project: responseProject,
                 starterFile: created.starterFile,
                 openingEvent: created.openingEvent,
-                ...(readmeMeta ? { readme: readmeMeta } : {}),
+                ...(readmeMeta ? { readme: readmeMeta, hasPreferences: ownerHasPreferences } : {}),
               }
             : {
                 project: responseProject,
-                ...(readmeMeta ? { readme: readmeMeta } : {}),
+                ...(readmeMeta ? { readme: readmeMeta, hasPreferences: ownerHasPreferences } : {}),
               },
         )
       } catch (err) {
@@ -302,6 +307,10 @@ export async function tryRouteCustomerProjects(
     if (method === 'GET' && rest === '/versions') {
       const result = await listProjectRepoVersions(store, projectId, access)
       sendJson(res, 200, result)
+      return true
+    }
+
+    if (await tryRouteProjectShares(ctx, customer, projectId, rest, method, req, res)) {
       return true
     }
 

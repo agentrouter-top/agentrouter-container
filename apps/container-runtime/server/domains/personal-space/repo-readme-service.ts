@@ -161,6 +161,7 @@ export function buildStarterReadmeMarkdown(input: {
   initialPrompt?: string
   personalFileCount: number
   zeroFile?: boolean
+  hasPreferences?: boolean
 }): string {
   const cleanTitle = input.title.trim() || '新建工程仓库'
   const goalText = (input.description || input.initialPrompt || '').trim()
@@ -183,6 +184,13 @@ export function buildStarterReadmeMarkdown(input: {
   } else {
     lines.push(
       `> **资料来源：**个人资料空间已有 ${input.personalFileCount} 份参考原件，可随时按需引入本工程仓库。`,
+      '',
+    )
+  }
+
+  if (input.hasPreferences) {
+    lines.push(
+      '> **个人规范：**已关联个人偏好与规范.md（Agent 起草与修订将自动遵循）。',
       '',
     )
   }

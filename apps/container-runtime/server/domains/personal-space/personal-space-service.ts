@@ -63,6 +63,7 @@ export interface PersonalSpaceListing {
   ownerSubject: string
   totalFiles: number
   totalBytes: number
+  hasPreferences: boolean
   groups: PersonalSpaceFolderGroup[]
   looseFiles: PersonalSpaceFileItem[]
   files: PersonalSpaceFileItem[]
@@ -345,11 +346,13 @@ export async function listPersonalSpaceFiles(
 
   const groups = [...groupMap.values()].sort((a, b) => b.latestAt.localeCompare(a.latestAt))
   const tree = buildPersonalSpaceTree(files)
+  const hasPreferences = files.some((f) => f.path === '偏好与规范.md' && f.bytes > 0)
 
   return {
     ownerSubject,
     totalFiles: files.length,
     totalBytes,
+    hasPreferences,
     groups,
     looseFiles,
     files,
