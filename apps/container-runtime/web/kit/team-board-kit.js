@@ -16,6 +16,7 @@
 //   - createTeamBoardKit
 //   - sanitizeTeamBoardText
 
+import * as DefaultCommerceKit from './commerce-kit.js'
 import {
   DEFAULT_STALE_WARN_MS,
   formatActivityDuration,
@@ -1026,16 +1027,22 @@ export function renderTeamBoardDrawer(
 }
 
 function resolveSwarmEntitlementDecision(state, commerceKit) {
-  if (commerceKit && typeof commerceKit.getEntitlementDecision === 'function') {
-    const decision = commerceKit.getEntitlementDecision(state, 'collaborationModes', {
-      requestedValue: 'swarm',
-    })
+  const kit = commerceKit || DefaultCommerceKit
+  const isKitInstance = Boolean(kit && typeof kit.getState === 'function')
+  if (kit && typeof kit.getEntitlementDecision === 'function') {
+    const decision = isKitInstance
+      ? kit.getEntitlementDecision('collaborationModes', { requestedValue: 'swarm' })
+      : kit.getEntitlementDecision(state, 'collaborationModes', { requestedValue: 'swarm' })
     if (decision && typeof decision === 'object') {
       return decision
     }
   }
-  if (commerceKit && typeof commerceKit.hasEntitlement === 'function') {
-    const allowed = Boolean(commerceKit.hasEntitlement(state, 'collaborationModes', 'swarm'))
+  if (kit && typeof kit.hasEntitlement === 'function') {
+    const allowed = Boolean(
+      isKitInstance
+        ? kit.hasEntitlement('collaborationModes', 'swarm')
+        : kit.hasEntitlement(state, 'collaborationModes', 'swarm'),
+    )
     return {
       allowed,
       key: 'collaborationModes',
@@ -1074,6 +1081,7 @@ export function renderCollaborationModePill(
     selectedMode = 'teamwork',
     disabled = false,
     visible = true,
+    openBillingModal = null,
     onChangeMode,
     onEntitlementBlocked,
   } = {},
@@ -1144,26 +1152,28 @@ export function renderCollaborationModePill(
 
   swarmBtn.addEventListener('click', () => {
     if (disabled) return
-    if (commerceKit && typeof commerceKit.requireEntitlement === 'function') {
-      commerceKit.requireEntitlement(
-        state,
-        'collaborationModes',
-        { requestedValue: 'swarm' },
-        {
-          onAllowed: () => {
-            onChangeMode?.('swarm')
-          },
-          onBlocked: (blockedDecision) => {
-            onEntitlementBlocked?.(blockedDecision || decision)
-          },
+    const kit = commerceKit || DefaultCommerceKit
+    if (kit && typeof kit.requireEntitlement === 'function') {
+      const handlers = {
+        onAllowed: () => {
+          onChangeMode?.('swarm')
         },
-      )
+        onBlocked: (blockedDecision, unlockContext) => {
+          onEntitlementBlocked?.(blockedDecision || decision, unlockContext || null)
+        },
+        ...(typeof openBillingModal === 'function' ? { openBillingModal } : {}),
+      }
+      if (typeof kit.getState === 'function') {
+        kit.requireEntitlement('collaborationModes', { requestedValue: 'swarm' }, handlers)
+      } else {
+        kit.requireEntitlement(state, 'collaborationModes', { requestedValue: 'swarm' }, handlers)
+      }
       return
     }
     if (swarmAllowed) {
       onChangeMode?.('swarm')
     } else {
-      onEntitlementBlocked?.(decision)
+      onEntitlementBlocked?.(decision, null)
     }
   })
 
@@ -1181,6 +1191,7 @@ export function createTeamBoardKit({
   activityTraceEl = null,
   modePillEl = null,
   commerceKit = null,
+  openBillingModal = null,
   staleThresholdMs = DEFAULT_STALE_WARN_MS,
   onModeChange,
   onEntitlementBlocked,
@@ -1294,11 +1305,12 @@ export function createTeamBoardKit({
         selectedMode,
         disabled: modePillDisabled,
         visible: modePillVisible,
+        openBillingModal,
         onChangeMode: (nextMode) => {
           setCollaborationMode(nextMode)
         },
-        onEntitlementBlocked: (decision) => {
-          onEntitlementBlocked?.(decision)
+        onEntitlementBlocked: (decision, unlockContext) => {
+          onEntitlementBlocked?.(decision, unlockContext)
         },
       })
       if (selectedMode === 'swarm' && !res.swarmAllowed) {

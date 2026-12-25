@@ -459,6 +459,7 @@ export function createProjectSession(ctx) {
     state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false, state.activeProject)
     state.coordinatorReceiptState = null
     state.liveOpsExpanded = false
+    ctx.teamBoardKit?.reset?.()
 
     ctx.workspaceCanvas?.setProjectContext({
       definition: state.definition,

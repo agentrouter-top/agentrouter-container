@@ -1098,7 +1098,17 @@ export class AgentWatchDaemon {
       },
       updateStudioStatus: async (pid, input) => {
         if (typeof this.client.updateStudioStatus !== 'function') return
-        await this.client.updateStudioStatus(pid, input)
+        if (input.specialists && input.specialists.length > 0) {
+          await this.client.updateStudioStatus(pid, input)
+          return
+        }
+        await this.emitStructuredStudioStatus(pid, {
+          state: input.state,
+          taskType: input.taskType,
+          summary: input.summary,
+          startedAt: input.startedAt,
+          budget: turnBudget,
+        })
       },
     }
   }
@@ -4299,6 +4309,7 @@ export class AgentWatchDaemon {
         turnBudget,
         secrets: this.secretsToRedact,
         conversationId: specialistConversationId,
+        skipWakeupEmit: isSpecialistJob,
         onLog: (level, event, fields) => this.log(level, event, fields),
       })
       workerActivityRelay.start()

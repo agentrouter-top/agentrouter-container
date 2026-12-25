@@ -10,11 +10,14 @@ import {
   getActiveStagedAnnotations,
   getChatProjectId,
   getPreviewProjectId,
+  isBillingEnabled,
+  isProjectClosed,
   isProjectQuotaBlocked,
   isSubstantiveAgentReply,
   state,
 } from './modules/state.js'
 import { isActiveProjectLimitError } from './kit/preview-switcher-kit.js'
+import { createTeamBoardKit } from './kit/team-board-kit.js'
 import { createStorefrontController, selectReturningUserState } from './modules/storefront.js'
 import { renderStudioStrip } from './modules/studio-status.js'
 import { renderLiveOpsFeed, renderLiveTeamBar } from './modules/team-ops.js'
@@ -25,7 +28,7 @@ import {
   getFileExtension,
 } from './modules/workspace-canvas.js'
 import { createCanvasRegistry, mountDefaultCanvasPlugins } from './kit/canvas-registry.js'
-import { createCommerceKit } from './kit/commerce-kit.js'
+import { createCommerceKit, registerCommerceAdapters } from './kit/commerce-kit.js'
 
 import { createAccountBillingView } from './views/account-billing-view.js'
 import { createComposerController } from './views/composer-controller.js'
@@ -55,6 +58,7 @@ const ctx = {
   financeStorefront: null,
   canvasRegistry: null,
   commerceKit: null,
+  teamBoardKit: null,
   workspaceCanvas: null,
   globalDropController: null,
   sendingMessage: false,
@@ -221,11 +225,13 @@ function setViewMode(mode) {
     })
     renderLiveTeamBar(el('live-team-bar'), { specialists: [] })
     renderLiveOpsFeed(el('live-ops-feed'), { opsFeed: [], subagentTree: null })
+    ctx.teamBoardKit?.reset?.()
   }
   ctx.renderComposerRetryBar()
   renderComposerStagedBar()
   ctx.renderQuotaSurfaces()
   ctx.updateComposerLockAndDisabled()
+  ctx.syncTeamBoardKit?.()
   ctx.updateOpenCanvasButton()
   ctx.updateSpaceTriggerBadges()
 }
@@ -401,6 +407,43 @@ async function init() {
       projects: state.projects,
     }),
   })
+  const openBillingForEntitlement = ({ tab, highlightPlanId, unlockContext } = {}) => {
+    void ctx.openCreditsModal(tab || 'wallet', {
+      highlightPlanId: highlightPlanId ?? null,
+      unlockContext: unlockContext ?? null,
+    })
+  }
+  registerCommerceAdapters({
+    openBillingModal: openBillingForEntitlement,
+  })
+  ctx.teamBoardKit = createTeamBoardKit({
+    tickerEl: el('team-board-ticker'),
+    drawerHostEl: el('team-board-drawer-host'),
+    activityTraceEl: el('team-activity-trace'),
+    modePillEl: el('composer-collab-mode-host'),
+    commerceKit: ctx.commerceKit,
+    openBillingModal: openBillingForEntitlement,
+    onModeChange: (nextMode) => {
+      state.collaborationMode = nextMode
+    },
+  })
+  ctx.syncTeamBoardKit = (opts = {}) => {
+    if (!ctx.teamBoardKit) return null
+    const inWorkroom = state.viewMode === 'workroom' && Boolean(state.activeProject)
+    const closed = inWorkroom && (Boolean(state.activeProject?.purgedAt) || isProjectClosed(state.activeProject))
+    const swarmAllowed = Boolean(ctx.commerceKit?.hasEntitlement?.('collaborationModes', 'swarm'))
+    const billingOn = isBillingEnabled(state.definition)
+    const showModePill = inWorkroom && !closed && (swarmAllowed || billingOn)
+    return ctx.teamBoardKit.sync({
+      events: inWorkroom ? state.events : [],
+      studioStatus: inWorkroom ? state.studioStatus : null,
+      definition: state.definition,
+      state: ctx.commerceKit?.getState?.() || state,
+      commerceKit: ctx.commerceKit,
+      showModePill,
+      disableModePill: Boolean(opts.disableModePill ?? closed),
+    })
+  }
   ctx.workspaceCanvas = createWorkspaceCanvasController({
     appEl: el('app'),
     splitEl: el('workspace-split'),
@@ -595,6 +638,7 @@ async function init() {
   window.__archiveProject = (projectId) => ctx.handleArchiveProject(projectId)
   window.__canvasRegistry = ctx.canvasRegistry
   window.__commerceKit = ctx.commerceKit
+  window.__teamBoardKit = ctx.teamBoardKit
   window.__registerCanvasPlugin = (descriptor) => ctx.canvasRegistry.registerCanvasPlugin(descriptor)
 
   window.addEventListener('hashchange', () => {

@@ -13,6 +13,8 @@ import {
   sanitizeTeamBoardText,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/kit/team-board-kit.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { createCommerceKit } from '../web/kit/commerce-kit.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const WEB_DIR = path.resolve(__dirname, '..', 'web')
@@ -484,7 +486,7 @@ describe('Team Board Kit (web/kit/team-board-kit.js + team-board.css)', () => {
       }),
     )
     expect(onChangeMode).not.toHaveBeenCalled()
-    expect(onEntitlementBlocked).toHaveBeenCalledWith(lockedDecision)
+    expect(onEntitlementBlocked).toHaveBeenCalledWith(lockedDecision, null)
 
     // 2. Unlocked scenario: CommerceKit allows 'swarm'
     const unlockedDecision = {
@@ -623,5 +625,107 @@ describe('Team Board Kit (web/kit/team-board-kit.js + team-board.css)', () => {
     expect(expanded).toBe(true)
     renderLiveActivityTrace(traceEl, doneModel, { expanded })
     expect(traceEl.queryByClass('tb-activity-step-row')).toHaveLength(2)
+  })
+
+  it('integrates live with real CommerceKit.requireEntitlement and keeps index.html mount hosts hidden when idle', async () => {
+    installMiniDom()
+    const indexHtml = await readFile(path.join(WEB_DIR, 'index.html'), 'utf8')
+    expect(indexHtml).toContain('id="team-board-ticker" class="team-board-ticker hidden"')
+    expect(indexHtml).toContain('id="team-activity-trace" class="team-activity-trace-host hidden"')
+    expect(indexHtml).toContain('id="composer-collab-mode-host" class="composer-collab-mode-host hidden"')
+    expect(indexHtml).toContain('id="team-board-drawer-host" class="team-board-drawer-host hidden"')
+
+    const plans = [
+      {
+        id: 'starter_custom',
+        label: '入门档',
+        priceCredits: 9900,
+        monthlyTokens: 1_000_000,
+        entitlements: { collaborationModes: ['teamwork'], liveTeamBoard: false },
+      },
+      {
+        id: 'studio_custom_plus',
+        label: '协同进阶档',
+        priceCredits: 29900,
+        monthlyTokens: 5_000_000,
+        entitlements: { collaborationModes: ['teamwork', 'swarm'], liveTeamBoard: true },
+      },
+    ]
+
+    const appState: {
+      me: {
+        authenticated: boolean
+        isOperator: boolean
+        entitlements: {
+          planId: string
+          planName: string
+          values: Record<string, unknown>
+          upgradePathByFeature: Record<string, { planId: string; planName: string }>
+        }
+      }
+      billing: { monthlyPlans: typeof plans }
+    } = {
+      me: {
+        authenticated: true,
+        isOperator: false,
+        entitlements: {
+          planId: 'starter_custom',
+          planName: '入门档',
+          values: { collaborationModes: ['teamwork'], liveTeamBoard: false },
+          upgradePathByFeature: {
+            collaborationModes: { planId: 'studio_custom_plus', planName: '协同进阶档' },
+          },
+        },
+      },
+      billing: { monthlyPlans: plans },
+    }
+
+    const commerceKit = createCommerceKit({ getState: () => appState })
+    const openBillingModal = vi.fn()
+    const onModeChange = vi.fn()
+    const pillHost = new MiniElement('DIV')
+
+    const kit = createTeamBoardKit({
+      modePillEl: pillHost,
+      commerceKit,
+      openBillingModal,
+      onModeChange,
+    })
+
+    kit.sync({ state: appState, commerceKit, showModePill: true })
+    const swarmBtn = pillHost.queryById('btn-collab-mode-swarm')!
+    expect(swarmBtn.dataset.locked).toBe('true')
+    expect(swarmBtn.title).toContain('协同进阶档')
+
+    // Clicking locked Swarm invokes real CommerceKit.requireEntitlement -> opens billing modal on exact requiredPlanId!
+    swarmBtn.click()
+    expect(onModeChange).not.toHaveBeenCalled()
+    expect(openBillingModal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tab: 'wallet',
+        highlightPlanId: 'studio_custom_plus',
+        unlockContext: expect.objectContaining({
+          featureKey: 'collaborationModes',
+          requestedValue: 'swarm',
+          requiredPlanId: 'studio_custom_plus',
+        }),
+      }),
+    )
+
+    // After user upgrades to studio_custom_plus -> unlocked immediately!
+    appState.me.entitlements = {
+      planId: 'studio_custom_plus',
+      planName: '协同进阶档',
+      values: { collaborationModes: ['teamwork', 'swarm'], liveTeamBoard: true },
+      upgradePathByFeature: {},
+    }
+    kit.sync({ state: appState, commerceKit, showModePill: true })
+    const unlockedBtn = pillHost.queryById('btn-collab-mode-swarm')!
+    expect(unlockedBtn.dataset.locked).toBe('false')
+    unlockedBtn.click()
+    expect(onModeChange).toHaveBeenCalledWith('swarm')
+    expect(kit.getCollaborationMode()).toBe('swarm')
+
+    kit.destroy()
   })
 })

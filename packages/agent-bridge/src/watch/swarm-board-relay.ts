@@ -1597,6 +1597,7 @@ export interface LiveTurnActivityRelayOptions {
   transcriptPollIntervalMs?: number
   emitProtocolEvents?: boolean
   emitWakeupAsProjectEvent?: boolean
+  skipWakeupEmit?: boolean
   now?: () => number
   onLog?: SwarmBoardRelayOptions['onLog']
 }
@@ -1637,6 +1638,7 @@ export class LiveTurnActivityRelay {
   private readonly transcriptPollIntervalMs: number
   private readonly emitProtocolEvents: boolean
   private readonly emitWakeupAsProjectEvent: boolean
+  private readonly skipWakeupEmit: boolean
   private readonly now: () => number
   private readonly onLog?: SwarmBoardRelayOptions['onLog']
 
@@ -1687,6 +1689,7 @@ export class LiveTurnActivityRelay {
       (typeof options.client.postEvent === 'function' &&
         typeof options.client.postTeamEvent !== 'function')
     this.emitWakeupAsProjectEvent = options.emitWakeupAsProjectEvent ?? false
+    this.skipWakeupEmit = options.skipWakeupEmit ?? false
     this.now = options.now ?? (() => Date.now())
     this.onLog = options.onLog
     this.turnStartedAtMs = this.now()
@@ -1726,10 +1729,12 @@ export class LiveTurnActivityRelay {
       done: false,
     }
     this.activeSteps.set(wakeupKey, tracked)
-    const wakeupPayload = this.buildStepPayload(tracked, 'running', nowMs, false)
-    // Emit wakeup pulse via postTeamEvent (if present) or live studioStatus (avoiding seq inflation
-    // on project_events unless emitWakeupAsProjectEvent is explicitly requested)
-    this.enqueueWakeupEmit(wakeupPayload)
+    if (!this.skipWakeupEmit) {
+      const wakeupPayload = this.buildStepPayload(tracked, 'running', nowMs, false)
+      // Emit wakeup pulse via postTeamEvent (if present) or live studioStatus (avoiding seq inflation
+      // on project_events unless emitWakeupAsProjectEvent is explicitly requested)
+      this.enqueueWakeupEmit(wakeupPayload)
+    }
 
     if (!this.livenessTimer) {
       this.livenessTimer = setInterval(() => {

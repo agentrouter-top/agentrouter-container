@@ -635,6 +635,7 @@ export async function postProjectMessage(
     previewContext = undefined,
     stagedAnnotationIds = undefined,
     stagedFileIds = undefined,
+    collaborationMode = undefined,
     idempotencyKey,
   },
 ) {
@@ -671,6 +672,13 @@ export async function postProjectMessage(
       ctxMeta.sectionTitle = String(ctxSource.sectionTitle).trim()
     }
   }
+  const cleanCollabMode =
+    typeof collaborationMode === 'string' && collaborationMode.trim()
+      ? collaborationMode.trim()
+      : undefined
+  if (cleanCollabMode) {
+    ctxMeta.collaborationMode = cleanCollabMode
+  }
   const hasCtxMeta = Object.keys(ctxMeta).length > 0
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/events`, {
     method: 'POST',
@@ -680,6 +688,7 @@ export async function postProjectMessage(
       format,
       attachments,
       ...(validQuote ? { quote: validQuote } : {}),
+      ...(cleanCollabMode ? { collaborationMode: cleanCollabMode } : {}),
       ...(hasCtxMeta ? { ...ctxMeta, meta: ctxMeta } : {}),
       ...(cleanAnns.length > 0 ? { stagedAnnotationIds: cleanAnns } : {}),
       ...(cleanFiles.length > 0 ? { stagedFileIds: cleanFiles } : {}),

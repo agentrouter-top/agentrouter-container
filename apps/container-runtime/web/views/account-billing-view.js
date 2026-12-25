@@ -341,6 +341,7 @@ export function createAccountBillingView(ctx) {
     refreshAccountAndProjectDrawers()
     ctx.renderQuotaSurfaces()
     ctx.updateComposerLockAndDisabled()
+    ctx.syncTeamBoardKit?.()
     if (!el('credits-modal')?.classList.contains('hidden')) {
       renderCreditsModal()
     }
@@ -374,6 +375,8 @@ export function createAccountBillingView(ctx) {
       definition: state.definition,
       selectedOrgId: state.selectedOrgId,
       orgUsage: state.orgUsage,
+      highlightPlanId: state.billingHighlightPlanId,
+      unlockContext: state.billingUnlockContext,
       onSelectTab: async (nextTab) => {
         const tabChanged = state.billingModalTab !== nextTab
         state.billingModalTab = nextTab
@@ -491,12 +494,15 @@ export function createAccountBillingView(ctx) {
     })
   }
 
-  async function openCreditsModal(initialTab = 'wallet') {
+  async function openCreditsModal(initialTab = 'wallet', opts = {}) {
     if (!isBillingEnabled(state.definition)) {
       return
     }
+    const normalizedOpts = opts && typeof opts === 'object' ? opts : {}
     state.billingModalTab =
       initialTab === 'team' || initialTab === 'pricing' ? initialTab : 'wallet'
+    state.billingHighlightPlanId = normalizedOpts.highlightPlanId ?? null
+    state.billingUnlockContext = normalizedOpts.unlockContext ?? null
     el('credits-modal')?.classList.remove('hidden')
     resetCreditsModalScroll()
     if (!state.me?.authenticated && state.me?.authMode !== 'oidc') {
