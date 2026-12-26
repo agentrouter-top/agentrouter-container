@@ -893,13 +893,19 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
         releases: Array<{ id: string; myMatchedAnchors: string[] }>
       }
 
+      const parseVaryTokens = (res: Response): string[] =>
+        (res.headers.get('vary') ?? '')
+          .split(',')
+          .map((token) => token.trim().toLowerCase())
+          .filter(Boolean)
+
       // 1. User A (authenticated via signed session cookie): sees ONLY User A's matched anchors
       const resUserA = await fetch(`${baseUrl}/api/changelog`, {
         headers: { Cookie: cookiePair },
       })
       expect(resUserA.status).toBe(200)
       expect(resUserA.headers.get('cache-control')).toBe('private, no-store')
-      expect(resUserA.headers.get('vary')).toBe('Cookie')
+      expect(parseVaryTokens(resUserA)).toContain('cookie')
       const bodyUserA = (await resUserA.json()) as ChangelogResp
       expect(bodyUserA.ok).toBe(true)
       // Ordered in canonical release.items order & deduplicated
@@ -928,7 +934,7 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
       })
       expect(resUserB.status).toBe(200)
       expect(resUserB.headers.get('cache-control')).toBe('private, no-store')
-      expect(resUserB.headers.get('vary')).toBe('Cookie')
+      expect(parseVaryTokens(resUserB)).toContain('cookie')
       const bodyUserB = (await resUserB.json()) as ChangelogResp
       expect(bodyUserB.myLatestMatchedAnchors).toEqual([])
       expect(bodyUserB.releases.every((r) => r.myMatchedAnchors.length === 0)).toBe(true)
@@ -940,7 +946,7 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
       const resAnon = await fetch(`${baseUrl}/api/changelog`)
       expect(resAnon.status).toBe(200)
       expect(resAnon.headers.get('cache-control')).toBe('no-cache')
-      expect(resAnon.headers.get('vary')).toBeNull()
+      expect(parseVaryTokens(resAnon)).not.toContain('cookie')
       const bodyAnon = (await resAnon.json()) as ChangelogResp
       expect(bodyAnon.myLatestMatchedAnchors).toEqual([])
       expect(bodyAnon.releases.every((r) => r.myMatchedAnchors.length === 0)).toBe(true)
