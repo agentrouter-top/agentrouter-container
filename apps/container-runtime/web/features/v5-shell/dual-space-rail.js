@@ -13,20 +13,32 @@ import {
 import {
   clearEl,
   createArchiveMiniSvg,
-  createDocMiniSvg,
   createSearchSvg,
   createSidebarToggleSvg,
+  createTreeChevronSvg,
+  createTreeFileSvg,
+  createTreeFolderSvg,
   h,
   resolveDoc,
 } from './dom-utils.js'
 import {
+  buildPersonalFolderTreeNodes,
   filterPersonalSpaceData,
+  filterRepoTreeNodes,
   getActiveEngineeringRepos,
   groupRepoFilesForTree,
   normalizeSearchQuery,
 } from './space-filter.js'
 
-export { filterPersonalSpaceData, groupRepoFilesForTree }
+export { buildPersonalFolderTreeNodes, filterPersonalSpaceData, filterRepoTreeNodes, groupRepoFilesForTree }
+
+const TREE_LEAF_PAGE_LIMIT = 60
+
+function subtreeContainsFile(folderNode, targetFileId) {
+  if (!targetFileId || !folderNode) return false
+  if ((folderNode.files || []).some((f) => f && f.id === targetFileId)) return true
+  return (folderNode.folders || []).some((sub) => subtreeContainsFile(sub, targetFileId))
+}
 
 export function createDualSpaceRailController({
   subbarMountEl = null,
@@ -45,7 +57,9 @@ export function createDualSpaceRailController({
   onSearchChange = null,
   onOpenConfirmPopover = null,
 } = {}) {
-  const expandedFolders = new Set(['交付成稿'])
+  const repoFolderToggleState = new Map()
+  const personalFolderToggleState = new Map()
+  const expandedOverflowFolders = new Set()
   let activePersonalFolder = null
 
   const getDoc = () => resolveDoc(doc)
@@ -267,62 +281,139 @@ export function createDualSpaceRailController({
         const treeChildren = [
           h('button', {
             type: 'button',
-            class: `v5-tree-item-btn${state.activeLeftTab === 'brief' ? ' is-active' : ''}`,
+            class: `v5-tree-item-btn v5-tree-leaf-btn is-readme${state.activeLeftTab === 'brief' ? ' is-active' : ''}`,
+            role: 'treeitem',
             dataset: { treeNode: 'readme' },
+            title: '项目简报 · README.md',
             on: { click: () => onSelectLeftTab?.('brief') },
           }, [
             h('span', { class: 'v5-tree-item-l' }, [
-              createDocMiniSvg(d),
+              h('span', { class: 'v5-tree-leaf-spacer', 'aria-hidden': 'true' }, [], d),
+              createTreeFileSvg('README.md', d),
               h('span', { class: 'v5-tree-fname mono', text: 'README.md' }, [], d),
             ], d),
           ], d),
         ]
 
-        for (const grp of groupRepoFilesForTree(previewFiles)) {
-          const matchingFiles = q
-            ? grp.files.filter((f) => `${f.filename || ''} ${f.path || ''}`.toLowerCase().includes(q) || grp.name.toLowerCase().includes(q))
-            : grp.files
-          if (q && matchingFiles.length === 0) continue
+        const repoKeyPrefix = `${repo.id}::`
+        const rawTreeGroups = groupRepoFilesForTree(previewFiles)
+        const visibleGroups = q ? filterRepoTreeNodes(rawTreeGroups, q) : rawTreeGroups
 
-          const isExpanded = Boolean(q) || expandedFolders.has(grp.name) || grp.isDeliverable
-          treeChildren.push(
-            h('button', {
-              type: 'button',
-              class: 'v5-tree-item-btn',
-              dataset: { folder: grp.name },
-              on: {
-                click: () => {
-                  if (expandedFolders.has(grp.name)) expandedFolders.delete(grp.name)
-                  else expandedFolders.add(grp.name)
-                  renderRail()
-                },
+        const isRepoFolderExpanded = (folderNode) => {
+          if (q) return true
+          const stateKey = `${repoKeyPrefix}${folderNode.path}`
+          if (repoFolderToggleState.has(stateKey)) {
+            return Boolean(repoFolderToggleState.get(stateKey))
+          }
+          if (folderNode.isDeliverable) return true
+          if (activeFileId && subtreeContainsFile(folderNode, activeFileId)) return true
+          return false
+        }
+
+        const renderRepoFolderBranch = (folderNode, depth = 0) => {
+          const stateKey = `${repoKeyPrefix}${folderNode.path}`
+          const isExpanded = isRepoFolderExpanded(folderNode)
+          const folderBtn = h('button', {
+            type: 'button',
+            class: `v5-tree-item-btn v5-tree-folder-btn${depth > 0 ? ' is-subfolder' : ''}${isExpanded ? ' is-expanded' : ''}`,
+            'aria-expanded': String(isExpanded),
+            dataset: { folder: folderNode.path, folderName: folderNode.name, depth: String(depth) },
+            title: folderNode.path,
+            on: {
+              click: (e) => {
+                e.stopPropagation?.()
+                repoFolderToggleState.set(stateKey, !isExpanded)
+                renderRail()
               },
-            }, [
-              h('span', { class: 'v5-tree-item-l' }, [
-                h('span', { class: `v5-tree-caret${isExpanded ? ' is-open' : ''}`, 'aria-hidden': 'true', text: isExpanded ? '▾' : '▸' }, [], d),
-                h('span', { class: 'v5-tree-fname', text: grp.name }, [], d),
+            },
+          }, [
+            h('span', { class: 'v5-tree-item-l' }, [
+              h('span', { class: `v5-tree-caret${isExpanded ? ' is-open' : ''}`, 'aria-hidden': 'true' }, [
+                createTreeChevronSvg(d),
               ], d),
-              h('span', { class: 'v5-tree-fnum', text: String(matchingFiles.length) }, [], d),
+              createTreeFolderSvg(isExpanded, d),
+              h('span', { class: 'v5-tree-fname v5-tree-folder-name', text: folderNode.name }, [], d),
             ], d),
-          )
+            h('span', { class: 'v5-tree-fnum', text: String(folderNode.totalFileCount) }, [], d),
+          ], d)
+
+          const branchChildren = [folderBtn]
 
           if (isExpanded) {
-            for (const f of matchingFiles.slice(0, 30)) {
+            const nestedEls = []
+            for (const subFolder of folderNode.folders || []) {
+              nestedEls.push(renderRepoFolderBranch(subFolder, depth + 1))
+            }
+
+            const files = folderNode.files || []
+            const showAll = expandedOverflowFolders.has(stateKey)
+            const visibleFiles = showAll ? files : files.slice(0, TREE_LEAF_PAGE_LIMIT)
+
+            for (const f of visibleFiles) {
+              const displayName = f.filename || String(f.path || '').split('/').pop() || f.id
               const isFileActive = state.activeLeftTab === 'doc' && activeFileId && activeFileId === f.id
-              treeChildren.push(
+              nestedEls.push(
                 h('button', {
                   type: 'button',
-                  class: `v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
-                  dataset: { fileId: f.id },
-                  title: f.filename || f.path || '',
-                  text: f.filename || f.path || f.id,
-                  on: { click: () => onSelectFile?.(f, 'repo') },
+                  class: `v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
+                  role: 'treeitem',
+                  dataset: { fileId: f.id, depth: String(depth + 1) },
+                  title: f.path || displayName,
+                  on: {
+                    click: (e) => {
+                      e.stopPropagation?.()
+                      onSelectFile?.(f, 'repo')
+                    },
+                  },
+                }, [
+                  h('span', { class: 'v5-tree-item-l' }, [
+                    createTreeFileSvg(displayName, d),
+                    h('span', { class: 'v5-tree-fname', text: displayName }, [], d),
+                  ], d),
+                ], d),
+              )
+            }
+
+            if (!showAll && files.length > TREE_LEAF_PAGE_LIMIT) {
+              const remain = files.length - TREE_LEAF_PAGE_LIMIT
+              nestedEls.push(
+                h('button', {
+                  type: 'button',
+                  class: 'v5-tree-more-btn',
+                  text: `+ 展开其余 ${remain} 份文件`,
+                  on: {
+                    click: (e) => {
+                      e.stopPropagation?.()
+                      expandedOverflowFolders.add(stateKey)
+                      renderRail()
+                    },
+                  },
                 }, [], d),
               )
             }
+
+            branchChildren.push(
+              h('div', {
+                class: 'v5-tree-children',
+                role: 'group',
+                dataset: { folderChildren: folderNode.path, depth: String(depth + 1) },
+              }, nestedEls, d),
+            )
           }
+
+          return h('div', {
+            class: `v5-tree-branch${isExpanded ? ' is-expanded' : ''}`,
+            role: 'treeitem',
+            'aria-expanded': String(isExpanded),
+            dataset: { folderBranch: folderNode.path, depth: String(depth) },
+          }, branchChildren, d)
         }
-        wrapChildren.push(h('div', { class: 'v5-repo-tree' }, treeChildren, d))
+
+        for (const grp of visibleGroups) {
+          treeChildren.push(renderRepoFolderBranch(grp, 0))
+        }
+
+        wrapChildren.push(h('div', { class: 'v5-repo-tree', role: 'tree', 'aria-label': '工程仓库目录树' }, treeChildren, d))
       }
 
       return h('div', { class: 'v5-repo-item-wrap' }, wrapChildren, d)
@@ -371,6 +462,9 @@ export function createDualSpaceRailController({
       return children
     }
 
+    const activePersonalFileId =
+      state.activePreviewFile?.space === 'personal' ? state.activePreviewFile?.id || null : null
+
     const listItems = [
       h('button', {
         type: 'button',
@@ -382,39 +476,140 @@ export function createDualSpaceRailController({
       ], d),
     ]
 
-    for (const grp of filtered.groups) {
-      const isSelected = activePersonalFolder === grp.folder
-      listItems.push(
-        h('button', {
-          type: 'button',
-          class: `v5-personal-mini-item${isSelected ? ' is-top' : ''}`,
-          dataset: { personalFolder: grp.folder },
-          on: {
-            click: () => {
-              activePersonalFolder = isSelected ? null : grp.folder
+    const personalTreeRoots = buildPersonalFolderTreeNodes(filtered.groups)
+
+    const isPersonalFolderExpanded = (folderNode, depth = 0) => {
+      if (q) return true
+      if (personalFolderToggleState.has(folderNode.path)) {
+        return Boolean(personalFolderToggleState.get(folderNode.path))
+      }
+      if (depth === 0 && activePersonalFolder && folderNode.folderKey === activePersonalFolder) return true
+      if (activePersonalFileId && subtreeContainsFile(folderNode, activePersonalFileId)) return true
+      return false
+    }
+
+    const renderPersonalFolderBranch = (folderNode, depth = 0) => {
+      const isExpanded = isPersonalFolderExpanded(folderNode, depth)
+      const isSelected = depth === 0 && activePersonalFolder === folderNode.folderKey
+
+      const folderBtn = h('button', {
+        type: 'button',
+        class: `v5-tree-item-btn v5-tree-folder-btn${depth > 0 ? ' is-subfolder' : ''}${isExpanded ? ' is-expanded' : ''}${isSelected ? ' is-selected' : ''}`,
+        'aria-expanded': String(isExpanded),
+        dataset: {
+          ...(depth === 0 ? { personalFolder: folderNode.folderKey } : {}),
+          folder: folderNode.path,
+          folderName: folderNode.name,
+          depth: String(depth),
+        },
+        title: folderNode.path,
+        on: {
+          click: (e) => {
+            e.stopPropagation?.()
+            const nextExpanded = !isExpanded
+            personalFolderToggleState.set(folderNode.path, nextExpanded)
+            if (depth === 0) {
+              activePersonalFolder = nextExpanded ? folderNode.folderKey : null
               renderRail()
               onSelectPersonalFolder?.(activePersonalFolder)
-            },
+            } else {
+              renderRail()
+            }
           },
-        }, [
-          h('span', { class: 'v5-personal-mini-name', text: `${grp.folder}/` }, [], d),
-          h('span', { class: 'v5-personal-mini-cnt', text: String(grp.fileCount || grp.files?.length || 0) }, [], d),
+        },
+      }, [
+        h('span', { class: 'v5-tree-item-l' }, [
+          h('span', { class: `v5-tree-caret${isExpanded ? ' is-open' : ''}`, 'aria-hidden': 'true' }, [
+            createTreeChevronSvg(d),
+          ], d),
+          createTreeFolderSvg(isExpanded, d),
+          h('span', { class: 'v5-tree-fname v5-tree-folder-name', text: folderNode.name }, [], d),
         ], d),
+        h('span', { class: 'v5-tree-fnum', text: String(folderNode.totalFileCount) }, [], d),
+      ], d)
+
+      const branchChildren = [folderBtn]
+
+      if (isExpanded && ((folderNode.folders?.length || 0) > 0 || (folderNode.files?.length || 0) > 0)) {
+        const nestedEls = []
+        for (const sub of folderNode.folders || []) {
+          nestedEls.push(renderPersonalFolderBranch(sub, depth + 1))
+        }
+        for (const file of (folderNode.files || []).slice(0, TREE_LEAF_PAGE_LIMIT)) {
+          const displayName = file.filename || String(file.path || '').split('/').pop() || file.id
+          const isFileActive = Boolean(activePersonalFileId && activePersonalFileId === file.id)
+          nestedEls.push(
+            h('button', {
+              type: 'button',
+              class: `v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
+              role: 'treeitem',
+              dataset: { personalFileId: file.id, fileId: file.id, depth: String(depth + 1) },
+              title: file.path || displayName,
+              on: {
+                click: (e) => {
+                  e.stopPropagation?.()
+                  onSelectFile?.(file, 'personal')
+                },
+              },
+            }, [
+              h('span', { class: 'v5-tree-item-l' }, [
+                createTreeFileSvg(displayName, d),
+                h('span', { class: 'v5-tree-fname', text: displayName }, [], d),
+              ], d),
+            ], d),
+          )
+        }
+
+        branchChildren.push(
+          h('div', {
+            class: 'v5-tree-children',
+            role: 'group',
+            dataset: { folderChildren: folderNode.path, depth: String(depth + 1) },
+          }, nestedEls, d),
+        )
+      }
+
+      return h('div', {
+        class: `v5-tree-branch${isExpanded ? ' is-expanded' : ''}`,
+        role: 'treeitem',
+        'aria-expanded': String(isExpanded),
+        dataset: { folderBranch: folderNode.path, depth: String(depth) },
+      }, branchChildren, d)
+    }
+
+    if (personalTreeRoots.length > 0) {
+      listItems.push(
+        h('div', { class: 'v5-personal-tree', role: 'tree', 'aria-label': '个人空间目录树' },
+          personalTreeRoots.map((rootNode) => renderPersonalFolderBranch(rootNode, 0)),
+          d,
+        ),
       )
     }
 
-    for (const file of filtered.looseFiles) {
-      listItems.push(
-        h('button', {
+    if (filtered.looseFiles.length > 0) {
+      const looseEls = filtered.looseFiles.map((file) => {
+        const displayName = file.filename || String(file.path || '').split('/').pop() || file.id
+        const isFileActive = Boolean(activePersonalFileId && activePersonalFileId === file.id)
+        return h('button', {
           type: 'button',
-          class: 'v5-personal-mini-item',
-          dataset: { personalFileId: file.id },
-          on: { click: () => onSelectFile?.(file, 'personal') },
+          class: `v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
+          role: 'treeitem',
+          dataset: { personalFileId: file.id, fileId: file.id },
+          title: file.path || displayName,
+          on: {
+            click: (e) => {
+              e.stopPropagation?.()
+              onSelectFile?.(file, 'personal')
+            },
+          },
         }, [
-          h('span', { class: 'v5-personal-mini-name', text: file.filename || file.path || file.id }, [], d),
-          h('span', { class: 'v5-personal-mini-cnt', text: '1' }, [], d),
-        ], d),
-      )
+          h('span', { class: 'v5-tree-item-l' }, [
+            createTreeFileSvg(displayName, d),
+            h('span', { class: 'v5-tree-fname', text: displayName }, [], d),
+          ], d),
+        ], d)
+      })
+      listItems.push(h('div', { class: 'v5-personal-loose-section' }, looseEls, d))
     }
 
     children.push(h('div', { class: 'v5-personal-mini-list' }, listItems, d))
@@ -426,6 +621,8 @@ export function createDualSpaceRailController({
     if (!d || !railMountEl) return
     const prevInput = d.getElementById?.('v5-rail-search-input')
     const hadFocus = Boolean(prevInput && d.activeElement && d.activeElement === prevInput)
+    const prevRailBody = d.getElementById?.('v5-rail-body')
+    const prevScrollTop = typeof prevRailBody?.scrollTop === 'number' ? prevRailBody.scrollTop : 0
     clearEl(railMountEl)
 
     const repos = getActiveEngineeringRepos()
@@ -484,14 +681,19 @@ export function createDualSpaceRailController({
       ? renderPersonalListBody(d, rawQuery)
       : renderRepoListBody(d, repos, rawQuery)
 
+    const railBodyEl = h('div', { id: 'v5-rail-body', class: 'v5-rail-body' }, bodyChildren, d)
     railMountEl.appendChild(h('aside', {
       id: 'v5-space-rail',
       class: `v5-space-rail${state.railCollapsed ? ' is-collapsed' : ''}`,
       'aria-label': '双空间目录树',
     }, [
       switcherWrap,
-      h('div', { id: 'v5-rail-body', class: 'v5-rail-body' }, bodyChildren, d),
+      railBodyEl,
     ], d))
+
+    if (prevScrollTop > 0 && railBodyEl) {
+      railBodyEl.scrollTop = prevScrollTop
+    }
 
     if (hadFocus && typeof searchInput.focus === 'function') {
       searchInput.focus()

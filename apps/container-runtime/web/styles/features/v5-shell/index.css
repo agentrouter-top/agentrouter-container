@@ -304,7 +304,7 @@
 .v5-rail-search-clear { position: absolute; right: 4px; appearance: none; border: 0; background: transparent; width: 19px; height: 19px; border-radius: 5px; color: var(--v5-ink-faint); cursor: pointer; }
 .v5-rail-search-clear:hover { background: var(--v5-indigo-soft); color: var(--v5-indigo-deep); }
 
-.v5-rail-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 10px 12px; }
+.v5-rail-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 10px 8px 14px; }
 .v5-rail-empty-caption { padding: 6px 6px 10px; font-size: 11.5px; line-height: 1.7; color: var(--v5-ink-faint); }
 .v5-rail-empty-hint { appearance: none; border: 0; background: transparent; padding: 3px 6px; font-size: 11.5px; font-weight: 560; color: var(--v5-indigo); cursor: pointer; text-align: left; }
 .v5-rail-empty-hint:hover { text-decoration: underline; text-underline-offset: 3px; }
@@ -316,9 +316,9 @@
 .v5-repo-btn {
   appearance: none; border: 0; background: transparent; flex: 1; min-width: 0; text-align: left;
   display: flex; align-items: center; gap: 6.5px; padding: 6.5px 6px 6.5px 8px;
-  font-size: 11.8px; font-weight: 560; color: var(--v5-ink-sec); cursor: pointer;
+  font-size: 12px; font-weight: 580; color: var(--v5-ink-sec); cursor: pointer;
 }
-.v5-repo-row-box.is-active .v5-repo-btn { color: var(--v5-indigo-deep); font-weight: 650; }
+.v5-repo-row-box.is-active .v5-repo-btn { color: var(--v5-indigo-deep); font-weight: 660; }
 .v5-repo-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
 .v5-repo-dot.is-filled { background: var(--v5-indigo); }
 .v5-repo-dot.is-updated { background: var(--v5-emerald-deep); }
@@ -332,37 +332,93 @@
 .v5-repo-act-btn:hover { background: rgba(91, 77, 150, 0.12); color: var(--v5-indigo-deep); }
 .v5-repo-act-btn svg { width: 12px; height: 12px; }
 
-.v5-repo-tree { padding: 4px 0 6px 10px; display: flex; flex-direction: column; gap: 1.5px; }
+/* ---- Directory Tree Hierarchy (Engineering Repo & Personal Space) ---- */
+.v5-repo-tree, .v5-personal-tree { padding: 5px 0 6px 4px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.v5-tree-branch { display: flex; flex-direction: column; min-width: 0; }
 .v5-tree-item-btn {
-  appearance: none; border: 0; background: transparent; width: 100%; text-align: left;
-  display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 7px;
-  border-radius: 6px; font-size: 11.3px; color: var(--v5-ink-muted); cursor: pointer;
+  position: relative; appearance: none; border: 0; background: transparent; width: 100%; min-width: 0; text-align: left;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; border-radius: 6px; cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
 }
-.v5-tree-item-btn:hover { background: rgba(91, 77, 150, 0.055); color: var(--v5-ink); }
-.v5-tree-item-btn.is-active { background: rgba(91, 77, 150, 0.10); color: var(--v5-indigo-deep); font-weight: 620; }
-.v5-tree-item-l { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
-.v5-tree-caret { font-size: 8.5px; color: var(--v5-ink-faint); }
-.v5-tree-caret.is-open { color: var(--v5-indigo); }
-.v5-tree-fname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.v5-tree-fnum { font-family: var(--v5-font-mono); font-variant-numeric: tabular-nums; font-size: 9.8px; color: var(--v5-ink-faint); }
-.v5-tree-sub-file {
-  appearance: none; border: 0; background: transparent; width: calc(100% - 12px); margin-left: 12px; text-align: left;
-  padding: 3.5px 7px; border-radius: 5px; font-size: 11px; color: var(--v5-ink-muted); cursor: pointer;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.v5-tree-sub-file:hover { background: rgba(91, 77, 150, 0.055); color: var(--v5-ink); }
-.v5-tree-sub-file.is-active { background: rgba(91, 77, 150, 0.11); color: var(--v5-indigo-deep); font-weight: 620; }
 
-.v5-personal-mini-list { display: flex; flex-direction: column; gap: 3px; }
-.v5-personal-mini-item {
-  appearance: none; border: 0; background: transparent; width: 100%; text-align: left;
-  display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;
-  border-radius: 6px; font-size: 11.5px; color: var(--v5-ink-sec); cursor: pointer;
+/* Structural Folder Row: stronger ink, 620 weight, chevron + duotone indigo folder + tabular counter */
+.v5-tree-folder-btn { padding: 5px 6px 5px 4px; font-size: 12.2px; font-weight: 620; line-height: 1.35; color: #231E38; }
+.v5-tree-folder-btn:hover { background: #F3F0FA; color: #19142B; }
+.v5-tree-folder-btn.is-selected { background: #EFEBF9; color: var(--v5-indigo-deep); }
+.v5-tree-folder-btn.is-subfolder { font-size: 12px; font-weight: 600; color: #2C2645; }
+
+.v5-tree-item-l { display: inline-flex; align-items: center; gap: 5px; min-width: 0; flex: 1; }
+.v5-tree-caret {
+  width: 14px; height: 14px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
+  color: #7D7696; transition: color 120ms ease;
 }
-.v5-personal-mini-item:hover { background: rgba(91, 77, 150, 0.055); }
-.v5-personal-mini-item.is-top { background: var(--v5-indigo-soft); color: var(--v5-indigo-deep); font-weight: 620; }
-.v5-personal-mini-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.v5-personal-mini-cnt { font-family: var(--v5-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--v5-ink-faint); }
+.v5-tree-chevron-svg { width: 10px; height: 10px; display: block; transform: rotate(0deg); transition: transform 120ms var(--v5-ease); }
+.v5-tree-caret.is-open { color: var(--v5-indigo); }
+.v5-tree-caret.is-open .v5-tree-chevron-svg { transform: rotate(90deg); }
+.v5-tree-folder-ico { width: 14px; height: 14px; flex-shrink: 0; display: block; }
+.v5-tree-file-ico { width: 13px; height: 13px; flex-shrink: 0; display: block; color: #8A849F; transition: color 120ms ease; }
+.v5-tree-leaf-spacer { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; }
+
+.v5-tree-fname { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.v5-tree-fname.mono { font-family: var(--v5-font-mono); font-size: 11.4px; }
+.v5-tree-fnum {
+  flex-shrink: 0; font-family: var(--v5-font-mono); font-variant-numeric: tabular-nums;
+  font-size: 10px; font-weight: 540; line-height: 1.25; color: #8F89A3;
+  background: rgba(91, 77, 150, 0.065); border-radius: 999px; padding: 1.5px 6px;
+}
+.v5-tree-folder-btn:hover .v5-tree-fnum, .v5-tree-folder-btn.is-expanded .v5-tree-fnum { color: #6B5E9E; background: rgba(91, 77, 150, 0.10); }
+
+/* Continuous 1px Vertical Hierarchy Guide Lines (aligned to parent folder chevron center) */
+.v5-tree-children {
+  margin: 1px 0 3px 10px; padding-left: 7px; border-left: 1px solid rgba(91, 77, 150, 0.14);
+  display: flex; flex-direction: column; gap: 1.5px; min-width: 0; transition: border-color 120ms ease;
+}
+.v5-tree-branch:hover > .v5-tree-children { border-left-color: rgba(91, 77, 150, 0.25); }
+
+/* Leaf File Row: quieter body ink, lighter weight, distinct outline file icon */
+.v5-tree-leaf-btn, .v5-tree-sub-file {
+  position: relative; appearance: none; border: 0; background: transparent; width: 100%; min-width: 0; text-align: left;
+  display: flex; align-items: center; justify-content: space-between; gap: 5px; padding: 4.5px 7px 4.5px 6px;
+  border-radius: 5px; font-size: 11.8px; font-weight: 450; line-height: 1.35; color: #4E4964; cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.v5-tree-leaf-btn.is-readme { padding-left: 4px; margin-bottom: 2px; }
+.v5-tree-leaf-btn:hover, .v5-tree-sub-file:hover { background: #F4F1FA; color: #231E38; }
+.v5-tree-leaf-btn:hover .v5-tree-file-ico, .v5-tree-sub-file:hover .v5-tree-file-ico { color: #685D94; }
+.v5-tree-leaf-btn.is-active, .v5-tree-sub-file.is-active { background: #EFEBF9; color: #3D3073; font-weight: 600; }
+.v5-tree-leaf-btn.is-active::before, .v5-tree-sub-file.is-active::before {
+  content: ""; position: absolute; left: 0; top: 4px; bottom: 4px; width: 2px; border-radius: 2px; background: var(--v5-indigo);
+}
+.v5-tree-leaf-btn.is-active .v5-tree-file-ico, .v5-tree-sub-file.is-active .v5-tree-file-ico { color: var(--v5-indigo); }
+
+.v5-tree-more-btn {
+  appearance: none; border: 0; background: transparent; width: 100%; text-align: left; padding: 3.5px 6px;
+  border-radius: 5px; font-size: 11px; font-weight: 520; color: var(--v5-indigo); cursor: pointer;
+}
+.v5-tree-more-btn:hover { background: #F3F0FA; color: var(--v5-indigo-deep); }
+
+.v5-personal-mini-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.v5-personal-mini-item {
+  position: relative; appearance: none; border: 0; background: transparent; width: 100%; min-width: 0; text-align: left;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;
+  border-radius: 6px; font-size: 12px; font-weight: 560; color: var(--v5-ink-sec); cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.v5-personal-mini-item:hover { background: #F3F0FA; color: #231E38; }
+.v5-personal-mini-item.is-top { background: #EFEBF9; color: var(--v5-indigo-deep); font-weight: 630; }
+.v5-personal-mini-item.is-top::before {
+  content: ""; position: absolute; left: 0; top: 5px; bottom: 5px; width: 2px; border-radius: 2px; background: var(--v5-indigo);
+}
+.v5-personal-mini-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
+.v5-personal-mini-cnt {
+  flex-shrink: 0; font-family: var(--v5-font-mono); font-variant-numeric: tabular-nums; font-size: 10px;
+  color: #8F89A3; background: rgba(91, 77, 150, 0.065); border-radius: 999px; padding: 1.5px 6px;
+}
+.v5-personal-mini-item.is-top .v5-personal-mini-cnt { color: var(--v5-indigo); background: rgba(91, 77, 150, 0.12); }
+.v5-personal-loose-section {
+  margin-top: 4px; padding-top: 5px; border-top: 1px solid var(--v5-line-hair);
+  display: flex; flex-direction: column; gap: 1.5px; min-width: 0;
+}
 
 .v5-rail-fail-cue {
   appearance: none; border: 1px solid var(--v5-fault-line); background: var(--v5-fault-whisper); width: 100%;
@@ -603,6 +659,13 @@
   .v5-topbar { height: var(--v5-topbar-h-compact); flex-basis: var(--v5-topbar-h-compact); padding: 0 14px; }
   .v5-pane-ribbon { height: var(--v5-subbar-h-compact); flex-basis: var(--v5-subbar-h-compact); padding: 0 12px; }
   .v5-space-rail { flex-basis: var(--v5-rail-w-compact); width: var(--v5-rail-w-compact); }
+  .v5-rail-body { padding: 8px 6px 12px; }
+  .v5-repo-tree, .v5-personal-tree { padding-left: 3px; }
+  .v5-tree-folder-btn { font-size: 11.8px; padding: 4.5px 5px 4.5px 3px; }
+  .v5-tree-folder-btn.is-subfolder { font-size: 11.6px; }
+  .v5-tree-children { margin-left: 9px; padding-left: 6px; }
+  .v5-tree-leaf-btn, .v5-tree-sub-file { font-size: 11.4px; padding: 4px 5px; }
+  .v5-tree-fnum { font-size: 9.6px; padding: 1px 5px; }
   .v5-canvas-tabs { gap: 10px; }
   .v5-canvas-tab { font-size: 11.6px; }
   .v5-tree-toggle { padding: 0 7px; font-size: 10.6px; }
