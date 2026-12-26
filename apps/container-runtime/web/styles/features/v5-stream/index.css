@@ -316,21 +316,6 @@
 .v5-g-cross { font-family: var(--v5-font-mono, var(--font-mono)); font-size: 10.8px; font-weight: 700; line-height: 1; color: var(--v5-fault, #B84A58); }
 .v5-p-row.st-fault .v5-p-verb { color: var(--v5-fault-ink, #8D323E); font-weight: 600; flex-shrink: 0; }
 .v5-p-row.st-fault .v5-p-ctx { color: var(--v5-fault-ctx, #8E7579); font-size: 11.2px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.v5-p-retry-sep { color: #C6B9BC; flex-shrink: 0; }
-.v5-p-retry-link {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  padding: 0 2px;
-  font-size: 11.4px;
-  font-weight: 620;
-  color: var(--v5-indigo, #5B4D96);
-  cursor: pointer;
-  flex-shrink: 0;
-}
-.v5-p-retry-link:hover { color: var(--v5-indigo-deep, #3D3073); text-decoration: underline; text-underline-offset: 3px; }
-.v5-p-discard-link { appearance: none; border: 0; background: transparent; padding: 0 2px; font-size: 11.2px; color: var(--v5-ink-faint, #9893AA); cursor: pointer; flex-shrink: 0; }
-.v5-p-discard-link:hover { color: var(--v5-fault-ink, #8D323E); }
 
 /* Open Pure-White Editorial Markdown Response */
 .v5-open-ans { font-size: 12.6px; line-height: 1.56; color: var(--v5-ink, #151320); background: transparent; border: 0; box-shadow: none; padding: 0; }

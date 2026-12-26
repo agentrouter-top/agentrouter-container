@@ -550,8 +550,6 @@ export function createS2dStream({
   mountEl,
   doc,
   onCanvasFocus = null,
-  onRetryRow = null,
-  onDiscardFailed = null,
   sanitizeAgentText = (raw) => sanitizeActivityText(raw),
   nowFn = () => Date.now(),
 } = {}) {
@@ -706,8 +704,6 @@ export function createS2dStream({
       doc: d,
       nowMs: nowFn(),
       onCanvasFocus,
-      onRetry: onRetryRow,
-      onDiscard: onDiscardFailed,
     }
 
     const existing = processNodesById.get(decoded.eventId)
@@ -985,7 +981,7 @@ export function createS2dStream({
       attachProcessRow(decoded)
     }
 
-    // 3. Failed outbound messages -> borderless inline fault row on trailing 1px rail with `点击重试`
+    // 3. Failed outbound messages -> borderless inline fault row on trailing 1px rail
     for (const failed of Array.isArray(failedMessages) ? failedMessages : []) {
       if (!failed || !failed.localId) continue
       const fid = `failed_${failed.localId}`
@@ -994,9 +990,7 @@ export function createS2dStream({
         kind: 'thought',
         status: 'failed',
         verb: failed.retrying ? '正在重新发送' : '消息发送失败',
-        summary: failed.errorMessage || failed.body || '网络波动，可点击重试',
-        resumable: !failed.retrying,
-        retryLocalId: failed.localId,
+        summary: failed.errorMessage || failed.body || '网络波动，发送未成功',
       })
       if (decoded) {
         attachProcessRow(decoded, { forceTail: true })
@@ -1015,8 +1009,6 @@ export function createS2dStream({
       doc: d,
       nowMs: nowFn(),
       onCanvasFocus,
-      onRetry: onRetryRow,
-      onDiscard: onDiscardFailed,
     }
 
     const desiredStreamChildren = []

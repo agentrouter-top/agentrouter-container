@@ -628,7 +628,7 @@ function stripLeadingVerbFromContext(verb, summary) {
 export function patchS2dProcessRow(
   rowEl,
   rawRow,
-  { doc, nowMs = Date.now(), onCanvasFocus = null, onRetry = null, onDiscard = null } = {},
+  { doc, nowMs = Date.now(), onCanvasFocus = null } = {},
 ) {
   const d = doc || (typeof document !== 'undefined' ? document : null)
   const row = decodeV5ProcessEvent(rawRow)
@@ -694,31 +694,6 @@ export function patchS2dProcessRow(
       durEl.className = 'v5-p-dur'
       durEl.textContent = durText
       lineEl.appendChild(durEl)
-    }
-  }
-
-  // Inline retry action on failed/interrupted resumable rows (ZERO red error box!)
-  if (row.status === 'failed' && row.resumable && typeof onRetry === 'function') {
-    const sep = d.createElement('span')
-    sep.className = 'v5-p-retry-sep'
-    sep.textContent = '·'
-    const retryBtn = d.createElement('button')
-    retryBtn.type = 'button'
-    retryBtn.className = 'v5-p-retry-link'
-    retryBtn.dataset.retryEventId = row.eventId
-    retryBtn.textContent = '点击重试'
-    retryBtn.addEventListener('click', () => onRetry(row))
-    lineEl.append(sep, retryBtn)
-    if (row.retryLocalId && typeof onDiscard === 'function') {
-      const sep2 = d.createElement('span')
-      sep2.className = 'v5-p-retry-sep'
-      sep2.textContent = '·'
-      const discardBtn = d.createElement('button')
-      discardBtn.type = 'button'
-      discardBtn.className = 'v5-p-discard-link'
-      discardBtn.textContent = '放弃'
-      discardBtn.addEventListener('click', () => onDiscard(row))
-      lineEl.append(sep2, discardBtn)
     }
   }
 

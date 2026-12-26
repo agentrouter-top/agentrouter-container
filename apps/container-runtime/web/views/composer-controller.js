@@ -82,8 +82,7 @@ export function createComposerController(ctx) {
         if (row && row.status === 'running') {
           row.status = 'failed'
           row.verb = '本轮生成已停止'
-          row.summary = '已由用户中断，可点击重试继续'
-          row.resumable = true
+          row.summary = '已由用户停止'
           row.updatedAt = nowIso
         }
       }

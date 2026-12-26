@@ -641,11 +641,11 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
         page: 86,
       })
 
-      // Clicking inline `点击重试` on resumable fault row triggers retry callback
-      const retryBtn = env.streamMount.queryByClass('v5-p-retry-link')[0]!
-      expect(retryBtn.textContent).toBe('点击重试')
-      retryBtn.click()
-      expect(retriedRows).toHaveLength(1)
+      // Failed process rows remain serene non-interactive status lines (ZERO `点击重试` / `.v5-p-retry-link` buttons)
+      expect(env.streamMount.queryByClass('v5-p-retry-link')).toHaveLength(0)
+      expect(env.streamMount.queryByClass('v5-p-discard-link')).toHaveLength(0)
+      expect(env.streamMount.textContent).not.toContain('点击重试')
+      expect(retriedRows).toHaveLength(0)
 
       // Editorial Markdown: open hairline table, 2px amber left-bar callout, ZERO injected <script>
       expect(env.streamMount.queryByClass('v5-open-table')).toHaveLength(1)
@@ -918,11 +918,14 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(env.dispatched.some((d) => d.type === 'xuzhang:stream-stop')).toBe(true)
       expect(dock.c3Composer!.getOrbMode()).toBe('send')
       expect(dock.heartbeat!.isRunning()).toBe(false)
-      // Running process row patched IN-PLACE to crimson interrupted fault with `点击重试`
+      // Running process row patched IN-PLACE to crimson stopped fault (ZERO `点击重试` button)
       const row = dock.s2dStream!.getProcessRowElement('th_live')!
       expect(row.classList.contains('st-fault')).toBe(true)
       expect(row.textContent).toContain('本轮生成已停止')
-      expect(row.queryByClass('v5-p-retry-link')).toHaveLength(1)
+      expect(row.textContent).toContain('已由用户停止')
+      expect(row.textContent).not.toContain('点击重试')
+      expect(row.queryByClass('v5-p-retry-link')).toHaveLength(0)
+      expect(row.queryByClass('v5-p-discard-link')).toHaveLength(0)
 
       dock.destroy()
     } finally {
@@ -1440,7 +1443,7 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
     }
   })
 
-  it('11. preserves running, failed (点击重试), and canvas_focus (《...》) rows unelided & in-place mutable by eventId, and formats durations cleanly', () => {
+  it('11. preserves running, failed (pure status line, zero 点击重试), and canvas_focus (《...》) rows unelided & in-place mutable by eventId, and formats durations cleanly', () => {
     // Duration formatting matrix
     expect(formatProcessDuration(null, { live: false })).toBe('')
     expect(formatProcessDuration(0, { live: false })).toBe('')
@@ -1512,7 +1515,11 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(focEl).toBeTruthy()
       expect(focEl.textContent).toContain('《技术方案总稿_v2.4.docx》')
       expect(failEl).toBeTruthy()
-      expect(failEl.textContent).toContain('点击重试')
+      expect(failEl.classList.contains('st-fault')).toBe(true)
+      expect(failEl.textContent).toContain('执行校验失败')
+      expect(failEl.textContent).not.toContain('点击重试')
+      expect(failEl.queryByClass('v5-p-retry-link')).toHaveLength(0)
+      expect(failEl.queryByClass('v5-p-discard-link')).toHaveLength(0)
       expect(runElBefore).toBeTruthy()
       expect(runElBefore.classList.contains('st-active')).toBe(true)
 
