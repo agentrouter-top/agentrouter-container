@@ -296,6 +296,7 @@ export async function routeBridge(
     if (method === 'PATCH' && spaceTextPatchMatch) {
       const fileId = decodePathParam(spaceTextPatchMatch[1]!)
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const agentLane = headerStr(req, 'x-agent-lane')?.trim() || undefined
       const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
       const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req, jsonLimit)
       const result = await store.patchCloudSpaceTextFile(
@@ -304,6 +305,7 @@ export async function routeBridge(
         agentId,
         rawBody,
         config.maxUploadBytes,
+        agentLane,
       )
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
       sendJson(res, 200, result)

@@ -358,7 +358,7 @@ export function createPlansViewController({
     const remainingPct = config.usage.limit > 0 ? Math.round((remaining / config.usage.limit) * 1000) / 10 : 0
     const lqState = config.laneQuota?.enabled ? config.laneQuota.workerQuotaState : null
     dispatchWindowEvent('xuzhang:quota-status', {
-      state: remaining <= 0 ? 'exhausted' : lqState === 'reserve_only' ? 'reserve_only' : remainingPct <= 10 ? 'low' : 'ok',
+      state: lqState === 'reserve_only' ? 'reserve_only' : remaining <= 0 ? 'exhausted' : remainingPct <= 10 ? 'low' : 'ok',
       used: config.usage.used, limit: config.usage.limit, remaining, remainingPct,
       sharedBalanceCny: config.usage.sharedBalanceCny,
       autoBalanceFallback: config.autoBalanceFallback,
@@ -608,19 +608,20 @@ export function createPlansViewController({
 
     const bodyChildren = []
     const isReserveOnly = Boolean(config.laneQuota?.enabled && config.laneQuota.workerQuotaState === 'reserve_only')
-    if (isZero || isReserveOnly || isLow) {
+    const showZeroBanner = isZero && !isReserveOnly
+    if (showZeroBanner || isReserveOnly || isLow) {
       const reserveMsg = config.laneQuota?.policyMeta?.messages?.workerReserveProtected
-      bodyChildren.push(h('div', { id: 'v5x-bm-quota-alert', class: `v5x-bm-alert${isZero ? ' is-zero' : ' is-low'}`, role: 'status' }, [
+      bodyChildren.push(h('div', { id: 'v5x-bm-quota-alert', class: `v5x-bm-alert${showZeroBanner ? ' is-zero' : ' is-low'}`, role: 'status' }, [
         h('span', {}, [
-          h('strong', { text: isZero ? '本月套餐额度已用尽（0%）' : isReserveOnly ? '主顾问保底保护生效' : `剩余额度偏低（${remainPct}%）` }, [], d),
-          isZero
+          h('strong', { text: showZeroBanner ? '本月套餐额度已用尽（0%）' : isReserveOnly ? '主顾问保底保护生效' : `剩余额度偏低（${remainPct}%）` }, [], d),
+          showZeroBanner
             ? '：历史文件与导出不受影响，可开启余额续接或前往充值。'
             : isReserveOnly
               ? `：${reserveMsg}`
               : `：当前共享余额 ¥${config.usage.sharedBalanceCny}，建议对长对话使用 /compact 压缩上下文。`,
         ], d),
         h('button', {
-          type: 'button', class: `v5x-alert-btn${isZero ? ' is-primary' : ' is-amber'}`,
+          type: 'button', class: `v5x-alert-btn${showZeroBanner ? ' is-primary' : ' is-amber'}`,
           text: '账单与充值', on: { click: () => onOpenBillingPortal?.({ tab: 'wallet' }) },
         }, [], d),
       ], d))

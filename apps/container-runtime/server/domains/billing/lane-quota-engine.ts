@@ -1,6 +1,7 @@
 // Server-side Multi-Lane Quota Engine & Dual-Pool Settlement Helpers.
 // Re-exports the pure deterministic protocol evaluator (`evaluateLaneQuota`) and provides
 // zero-drift Layer 1 Pass + Layer 3 Wallet settlement, per-lane attribution, and snapshot builders.
+import type { PoolClient } from 'pg'
 import {
   DEFAULT_LANE_QUOTA_MESSAGES,
   DEFAULT_LANE_QUOTA_POLICY,
@@ -20,6 +21,9 @@ import {
   type UsageOverageMode,
   type UsageQuotaPolicy,
 } from '@agentrouter-top/container-protocol'
+
+import { HttpError } from '../../errors.ts'
+import type { StoreDomainContext } from '../shared/types.ts'
 
 export {
   DEFAULT_LANE_QUOTA_MESSAGES,
@@ -74,16 +78,16 @@ export function parseUsageByLane(
       }
     }
   }
-  if (fallbackRow) {
+  if (fallbackRow && Object.keys(out).length === 0) {
     const fdTok = nonNegInt(fallbackRow.usage_frontdesk_billable_tokens)
     const wkTok = nonNegInt(fallbackRow.usage_worker_billable_tokens)
     const fdCr = nonNegInt(fallbackRow.usage_frontdesk_credits_charged)
     const wkCr = nonNegInt(fallbackRow.usage_worker_credits_charged)
     const wkArr = nonNegInt(fallbackRow.worker_arrears_credits)
-    if (!out.frontdesk && (fdTok > 0 || fdCr > 0)) {
+    if (fdTok > 0 || fdCr > 0) {
       out.frontdesk = { billableTokens: fdTok, creditsCharged: fdCr, arrearsCredits: 0 }
     }
-    if (!out.worker && (wkTok > 0 || wkCr > 0 || wkArr > 0)) {
+    if (wkTok > 0 || wkCr > 0 || wkArr > 0) {
       out.worker = { billableTokens: wkTok, creditsCharged: wkCr, arrearsCredits: wkArr }
     }
   }
@@ -200,30 +204,40 @@ export function computeDualPoolUsageSettlement(
     }
   }
 
+  const prevOverageTokens = Math.max(0, prevNonPass - input.effectiveIncluded)
+  const prevTargetUnits =
+    prevOverageTokens > 0 ? Math.ceil(prevOverageTokens / input.overageUnitTokens) : 0
+  const prevTotalDueCredits = prevTargetUnits * input.overageCreditsPerUnit
+  const priorProtectedUnpaid = Math.max(0, prevTotalDueCredits - prevCharged - prevWorkerArrears)
+
   const overageTokens = Math.max(0, nextNonPassBillable - input.effectiveIncluded)
   const targetUnits = overageTokens > 0 ? Math.ceil(overageTokens / input.overageUnitTokens) : 0
   const totalDueCredits = targetUnits * input.overageCreditsPerUnit
 
-  // Only charge newly accrued due above previously settled credits + previously isolated worker arrears
+  // Preserve prior protected unpaid debt separately so an in-flight worker turn can never
+  // launder prior Frontdesk debt into worker_arrears_credits!
   const deltaDueTotal = Math.max(0, totalDueCredits - prevCharged - prevWorkerArrears)
+  const carriedProtectedUnpaid = Math.min(deltaDueTotal, priorProtectedUnpaid)
+  const turnNewDue = Math.max(0, deltaDueTotal - carriedProtectedUnpaid)
 
-  let protectedDue = 0
+  let turnProtectedDue = 0
   let gatedDue = 0
-  if (deltaDueTotal > 0) {
+  if (turnNewDue > 0) {
     if (gatedNonPass === 0 && deltaGated === 0) {
-      protectedDue = deltaDueTotal
+      turnProtectedDue = turnNewDue
     } else if (protNonPass === 0 && deltaProt === 0) {
-      gatedDue = deltaDueTotal
+      gatedDue = turnNewDue
     } else {
       const denom = protNonPass + gatedNonPass
       if (denom <= 0) {
-        protectedDue = deltaDueTotal
+        turnProtectedDue = turnNewDue
       } else {
-        protectedDue = Number((BigInt(deltaDueTotal) * BigInt(protNonPass)) / BigInt(denom))
-        gatedDue = deltaDueTotal - protectedDue
+        turnProtectedDue = Number((BigInt(turnNewDue) * BigInt(protNonPass)) / BigInt(denom))
+        gatedDue = turnNewDue - turnProtectedDue
       }
     }
   }
+  const protectedDue = carriedProtectedUnpaid + turnProtectedDue
 
   // Protected portion draws from full wallet balance
   const protectedChargeNow = Math.min(balanceBefore, protectedDue)
@@ -258,6 +272,41 @@ export function computeDualPoolUsageSettlement(
     nextWorkerArrears,
     balanceAfter: balanceBefore - totalChargeNow,
   }
+}
+
+/**
+ * Settles `amountCredits` of isolated worker arrears across the lanes in `usageByLane`
+ * that actually carry `arrearsCredits > 0` (avoiding phantom `'worker'` keys on custom 3-lane apps).
+ */
+export function settleArrearsAcrossLanes(
+  current: Record<string, LaneUsageMetrics>,
+  amountCredits: number,
+  fallbackLane: string,
+): Record<string, LaneUsageMetrics> {
+  let remaining = nonNegInt(amountCredits)
+  if (remaining <= 0) return current
+  const deltas: Record<string, { creditsCharged?: number; arrearsDelta?: number }> = {}
+  const debtorLanes = Object.keys(current)
+    .filter((k) => nonNegInt(current[k]?.arrearsCredits) > 0)
+    .sort()
+  for (const laneKey of debtorLanes) {
+    if (remaining <= 0) break
+    const owed = nonNegInt(current[laneKey]?.arrearsCredits)
+    const take = Math.min(remaining, owed)
+    if (take > 0) {
+      deltas[laneKey] = { creditsCharged: take, arrearsDelta: -take }
+      remaining -= take
+    }
+  }
+  if (remaining > 0) {
+    const fb = fallbackLane.trim() || 'worker'
+    const prev = deltas[fb]
+    deltas[fb] = {
+      creditsCharged: (prev?.creditsCharged ?? 0) + remaining,
+      arrearsDelta: (prev?.arrearsDelta ?? 0) - remaining,
+    }
+  }
+  return applyLaneUsageDeltas(current, deltas)
 }
 
 export function attachLaneQuotaToUsageSummary(params: {
@@ -399,4 +448,73 @@ export function buildAccountBillingLaneQuota(params: {
     params.lanePolicy,
     params.laneSource,
   )
+}
+
+/**
+ * Server-side anti-bypass write-size guard for protected/unleased writes when gated lanes are paused.
+ * Exempts ONLY root `README.md` (`sub/README.md` remains capped). Allows in-flight gated workers
+ * strictly when the project holds an active non-expired `worker_dispatch_leases` row.
+ */
+export async function assertReserveBulkWriteAllowedTx(
+  ctx: StoreDomainContext,
+  client: PoolClient,
+  projRow: Record<string, unknown>,
+  targetPath: string,
+  byteLength: number,
+  agentLane?: string,
+): Promise<void> {
+  if (targetPath.replace(/\\/g, '/').toLowerCase() === 'readme.md') return
+  const billingCtx = await ctx.resolveProjectBillingContextTx(client, projRow, {
+    lockSubscription: false,
+  })
+  const { policy: lanePolicy, source: laneSource } = ctx.resolveLaneQuotaPolicy(
+    billingCtx.account.laneQuotaOverride,
+  )
+  if (
+    !lanePolicy.enabled ||
+    lanePolicy.protectedLaneMaxWriteBytesWhenGated <= 0 ||
+    byteLength <= lanePolicy.protectedLaneMaxWriteBytesWhenGated
+  ) {
+    return
+  }
+  const cleanLane = agentLane?.trim()
+  const effectiveLane =
+    !cleanLane || cleanLane === 'single'
+      ? (lanePolicy.protectedLanes[0] ?? 'frontdesk')
+      : cleanLane
+  const balRes = await client.query(
+    `SELECT balance_credits FROM credit_accounts WHERE subject = $1`,
+    [billingCtx.walletSubject],
+  )
+  const availBal = balRes.rows[0] ? Number(balRes.rows[0].balance_credits ?? 0) : 0
+  const leasesMap = await ctx.getActiveLeaseTotalsByWalletTx(client, [billingCtx.walletSubject])
+  const overlay = ctx.buildBillingOverlayFromContext(billingCtx, {
+    availableBalanceCredits: availBal,
+  })
+  const liveProject = ctx.mapProjectRow(projRow, availBal, {
+    ...overlay,
+    laneQuotaPolicy: lanePolicy,
+    laneQuotaSource: laneSource,
+    activeLeases: leasesMap.get(billingCtx.walletSubject),
+  })
+  const wqState = liveProject.usageSummary?.laneQuota?.workerQuotaState
+  if (wqState !== 'reserve_only' && wqState !== 'exhausted') return
+
+  if (classifyLane(effectiveLane, lanePolicy) === 'gated') {
+    const activeLeaseRes = await client.query(
+      `SELECT 1 FROM worker_dispatch_leases
+       WHERE project_id = $1 AND status = 'active' AND expires_at > NOW()
+       LIMIT 1`,
+      [String(projRow.id)],
+    )
+    if (activeLeaseRes.rows.length > 0) return
+  }
+
+  const msgs = resolveLaneQuotaMessages(lanePolicy)
+  throw new HttpError(402, 'frontdesk_reserve_bulk_write_guard', msgs.workerReserveProtected, {
+    maxBytes: lanePolicy.protectedLaneMaxWriteBytesWhenGated,
+    actualBytes: byteLength,
+    workerQuotaState: wqState,
+    recommendedCustomerMessage: msgs.workerReserveProtected,
+  })
 }

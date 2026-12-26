@@ -368,7 +368,7 @@ export type ConversationUsageSteps = z.infer<typeof ConversationUsageStepsSchema
 export const ReportProjectUsageRequestSchema = z
   .object({
     idempotencyKey: z.string().min(1).max(160),
-    lane: EventLaneSchema.optional(),
+    lane: z.string().trim().min(1).max(64).optional(),
     runner: z.string().min(1).max(64).optional(),
     model: z.string().min(1).max(128).optional(),
     conversationId: z.string().min(1).max(160).optional(),
@@ -424,7 +424,7 @@ export type GrantProjectQuotaResponse = z.infer<typeof GrantProjectQuotaResponse
 
 export const ProjectUsageHistoryItemSchema = z.object({
   id: z.string().min(1),
-  lane: EventLaneSchema.nullable().default(null),
+  lane: z.string().trim().min(1).max(64).nullable().default(null),
   inputTokens: z.number().int().nonnegative(),
   cacheReadTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),

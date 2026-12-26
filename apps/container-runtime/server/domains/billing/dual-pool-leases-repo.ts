@@ -137,18 +137,19 @@ export class DualPoolLeasesDomain {
     subject: string,
     billingAccountId: string,
     lanes: readonly string[],
+    defaultProtectedLane: string,
   ): Promise<Record<string, number>> {
     if (lanes.length === 0) return {}
     const dayStart = utcDayStartIso()
     const { rows } = await client.query(
-      `SELECT COALESCE(lane, 'frontdesk') AS lane,
+      `SELECT COALESCE(lane, $5) AS lane,
               COALESCE(SUM(billable_tokens), 0)::bigint AS used
        FROM project_usage_reports
        WHERE (billing_account_id = $1 OR (billing_account_id IS NULL AND subject = $2))
          AND created_at >= $3::timestamptz
-         AND COALESCE(lane, 'frontdesk') = ANY($4::text[])
-       GROUP BY COALESCE(lane, 'frontdesk')`,
-      [billingAccountId, subject, dayStart, [...lanes]],
+         AND COALESCE(lane, $5) = ANY($4::text[])
+       GROUP BY COALESCE(lane, $5)`,
+      [billingAccountId, subject, dayStart, [...lanes], defaultProtectedLane],
     )
     const map: Record<string, number> = {}
     for (const r of rows) {
@@ -282,9 +283,16 @@ export class DualPoolLeasesDomain {
       })
 
       const dailyCapLanes = Object.keys(lanePolicy.perLaneFairUseDailyCaps ?? {})
+      const defaultProtectedLane = lanePolicy.protectedLanes[0] ?? 'frontdesk'
       const perLaneDailyTokensUsed =
         dailyCapLanes.length > 0
-          ? await this.queryPerLaneDailyTokensTx(client, subject, billingCtx.account.id, dailyCapLanes)
+          ? await this.queryPerLaneDailyTokensTx(
+              client,
+              subject,
+              billingCtx.account.id,
+              dailyCapLanes,
+              defaultProtectedLane,
+            )
           : undefined
 
       let dailyAccountTokenCap: number | undefined
@@ -403,35 +411,40 @@ export class DualPoolLeasesDomain {
       let reservedTokens = 0
 
       if (isGatedEnabled) {
-        if (decision.laneAvailablePassTokens > 0) {
-          if (leaseTotals.activePassLeases >= 1 && decision.laneAvailablePassTokens < estTokens) {
-            return denyWith('frontdesk_reserve_protected', messages.workerReserveProtected)
-          }
+        // True waterfall: Layer 1 (Monthly Pass) -> Layer 2 (Project Included) -> Layer 3 (Wallet) -> Unmetered Pilot
+        const minTokenCap = Math.max(1, estTokens)
+        const canTakePass =
+          decision.laneAvailablePassTokens > 0 &&
+          (leaseTotals.activePassLeases === 0 || decision.laneAvailablePassTokens >= minTokenCap)
+        const canTakeIncluded =
+          decision.laneAvailableIncludedTokens > 0 &&
+          (leaseTotals.activeIncludedLeases === 0 ||
+            decision.laneAvailableIncludedTokens >= minTokenCap)
+        const availCredits = decision.laneAvailableCredits
+        const canTakeWallet =
+          evaluated.overageMode === 'metered_overage' &&
+          availCredits >= minCreditsToContinue &&
+          (leaseTotals.activeWalletLeases === 0
+            ? minCreditsToContinue > 0 || availCredits > 0
+            : availCredits >= Math.max(minCreditsToContinue, estCredits))
+
+        if (canTakePass) {
           poolSource = 'monthly_pass'
           reservedTokens = Math.min(decision.laneAvailablePassTokens, estTokens)
-        } else if (decision.laneAvailableIncludedTokens > 0) {
-          if (leaseTotals.activeIncludedLeases >= 1 && decision.laneAvailableIncludedTokens < estTokens) {
-            return denyWith('frontdesk_reserve_protected', messages.workerReserveProtected)
-          }
+        } else if (canTakeIncluded) {
           poolSource = 'project_included'
           reservedTokens = Math.min(decision.laneAvailableIncludedTokens, estTokens)
-        } else if (evaluated.overageMode === 'metered_overage') {
-          const availCredits = decision.laneAvailableCredits
-          if (leaseTotals.activeWalletLeases === 0) {
-            if (availCredits < minCreditsToContinue) {
-              return denyWith('frontdesk_reserve_protected', messages.workerReserveProtected)
-            }
-            poolSource = 'wallet'
-            reservedCredits = Math.min(availCredits, estCredits)
-          } else {
-            if (availCredits < estCredits) {
-              return denyWith('frontdesk_reserve_protected', messages.workerReserveProtected)
-            }
-            poolSource = 'wallet'
-            reservedCredits = estCredits
-          }
-        } else {
+        } else if (canTakeWallet) {
+          poolSource = 'wallet'
+          reservedCredits =
+            leaseTotals.activeWalletLeases === 0
+              ? Math.min(availCredits, estCredits)
+              : estCredits
+        } else if (evaluated.overageMode === 'warn_only' || evaluated.overageMode === null) {
           poolSource = 'free_pilot'
+        } else {
+          // hard_stop or metered_overage with every funding pool saturated by active leases
+          return denyWith('frontdesk_reserve_protected', messages.workerReserveProtected)
         }
       }
 

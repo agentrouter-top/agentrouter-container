@@ -15,6 +15,7 @@ import {
   applyLaneUsageDeltas,
   computeWalletTargetReserveCredits,
   parseUsageByLane,
+  settleArrearsAcrossLanes,
 } from './lane-quota-engine.ts'
 
 export class UsageGuardsDomain {
@@ -500,8 +501,9 @@ export class UsageGuardsDomain {
             nextCreditsCharged += protectedUnpaid
             nextFdCredits += protectedUnpaid
             nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+            const primaryProtLane = lanePolicy.protectedLanes[0] ?? 'frontdesk'
             nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, {
-              frontdesk: { creditsCharged: protectedUnpaid },
+              [primaryProtLane]: { creditsCharged: protectedUnpaid },
             })
           }
 
@@ -533,9 +535,11 @@ export class UsageGuardsDomain {
             nextWkCredits += workerArrearsCharge
             nextWorkerArrears -= workerArrearsCharge
             nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
-            nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, {
-              worker: { creditsCharged: workerArrearsCharge, arrearsDelta: -workerArrearsCharge },
-            })
+            nextUsageByLane = settleArrearsAcrossLanes(
+              nextUsageByLane,
+              workerArrearsCharge,
+              lanePolicy.gatedLanes[0] ?? 'worker',
+            )
           }
 
           const totalInlineCharged = protectedUnpaid + workerArrearsCharge

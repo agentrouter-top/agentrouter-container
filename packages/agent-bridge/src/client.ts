@@ -681,11 +681,14 @@ export class AgentBridgeClient {
     fileId: string,
     input: BridgeSpacePatchTextRequest,
   ): Promise<BridgeSpacePatchTextResponse> {
+    const watchLane = process.env.AR_WATCH_LANE?.trim()
     return this.requestJson(
       'PATCH',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/space/files/${encodeURIComponent(fileId)}`,
       BridgeSpacePatchTextResponseSchema,
       input,
+      undefined,
+      watchLane ? { 'X-Agent-Lane': watchLane } : undefined,
     )
   }
 

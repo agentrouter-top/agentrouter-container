@@ -2,7 +2,6 @@ import {
   GrantProjectQuotaRequestSchema,
   evaluateUsageQuotaState,
   isProjectQuotaBlocked,
-  type EventLane,
   type Project,
   type ProjectEvent,
   type ProjectQuotaStatus,
@@ -19,6 +18,7 @@ import {
   attachLaneQuotaToUsageSummary,
   computeWalletTargetReserveCredits,
   parseUsageByLane,
+  settleArrearsAcrossLanes,
 } from './lane-quota-engine.ts'
 
 export class UsageReconcileDomain {
@@ -197,8 +197,9 @@ export class UsageReconcileDomain {
           nextCreditsCharged += protChargeNow
           nextFdCredits += protChargeNow
           nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+          const primaryProtLane = lanePolicy.protectedLanes[0] ?? 'frontdesk'
           nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, {
-            frontdesk: { creditsCharged: protChargeNow },
+            [primaryProtLane]: { creditsCharged: protChargeNow },
           })
         }
 
@@ -228,9 +229,11 @@ export class UsageReconcileDomain {
           nextWkCredits += workerArrearsCharge
           nextWorkerArrears -= workerArrearsCharge
           nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
-          nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, {
-            worker: { creditsCharged: workerArrearsCharge, arrearsDelta: -workerArrearsCharge },
-          })
+          nextUsageByLane = settleArrearsAcrossLanes(
+            nextUsageByLane,
+            workerArrearsCharge,
+            lanePolicy.gatedLanes[0] ?? 'worker',
+          )
         }
 
         const chargeNow = protChargeNow + workerArrearsCharge
@@ -765,9 +768,7 @@ export class UsageReconcileDomain {
     )
     const history: ProjectUsageHistoryItem[] = histRes.rows.map((r) => ({
       id: String(r.id),
-      lane: (r.lane === 'frontdesk' || r.lane === 'worker' || r.lane === 'system'
-        ? r.lane
-        : null) as EventLane | null,
+      lane: typeof r.lane === 'string' && r.lane.trim() ? r.lane.trim() : null,
       inputTokens: Number(r.input_tokens ?? 0),
       cacheReadTokens: Number(r.cache_read_tokens ?? 0),
       outputTokens: Number(r.output_tokens ?? 0),

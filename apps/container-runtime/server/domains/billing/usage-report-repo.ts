@@ -87,45 +87,63 @@ export class UsageReportDomain {
           if (ledRes.rows[0]) existingLedger = mapCreditLedgerEntry(ledRes.rows[0])
         }
         let availBalance: number | undefined
-        if (policy?.overageMode === 'metered_overage') {
+        if (policy?.overageMode === 'metered_overage' || lanePolicy.enabled) {
           const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
           availBalance = acc.balanceCredits
         }
+        const leasesMap = await this.ctx.getActiveLeaseTotalsByWalletTx(client, [
+          billingCtx.walletSubject,
+        ])
+        const activeLeases = leasesMap.get(billingCtx.walletSubject) ?? EMPTY_ACTIVE_LEASE_TOTALS
         const overlay = this.ctx.buildBillingOverlayFromContext(billingCtx, {
           availableBalanceCredits: availBalance,
         })
-        const existingProject = this.ctx.mapProjectRow(projRow, availBalance, overlay)
+        const existingProject = this.ctx.mapProjectRow(projRow, availBalance, {
+          ...overlay,
+          laneQuotaPolicy: lanePolicy,
+          laneQuotaSource: laneSource,
+          activeLeases,
+        })
         const existingSummary =
           existingProject.usageSummary ??
-          evaluateUsageQuotaState({
-            policy,
-            billingMode,
-            payerType: billingCtx.account.type,
-            payerAccountId: billingCtx.account.id,
-            payerName: billingCtx.account.name,
-            inputTokens: Number(projRow.usage_input_tokens ?? 0),
-            cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
-            outputTokens: Number(projRow.usage_output_tokens ?? 0),
-            billableTokens: Number(projRow.usage_billable_tokens ?? 0),
-            turnCount: Number(projRow.usage_turn_count ?? 0),
-            bonusTokens: Number(projRow.bonus_tokens ?? 0),
-            monthlyTokensCharged: Number(projRow.usage_monthly_pass_tokens ?? 0),
-            monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
-            monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
-            monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
-            ...(billingCtx.account.type === 'organization'
-              ? {
-                  memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
-                  memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
-                }
-              : {}),
-            overageUnitsBilled: Number(projRow.overage_units_billed ?? 0),
-            overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
+          attachLaneQuotaToUsageSummary({
+            summary: evaluateUsageQuotaState({
+              policy,
+              billingMode,
+              payerType: billingCtx.account.type,
+              payerAccountId: billingCtx.account.id,
+              payerName: billingCtx.account.name,
+              inputTokens: Number(projRow.usage_input_tokens ?? 0),
+              cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+              outputTokens: Number(projRow.usage_output_tokens ?? 0),
+              billableTokens: Number(projRow.usage_billable_tokens ?? 0),
+              turnCount: Number(projRow.usage_turn_count ?? 0),
+              bonusTokens: Number(projRow.bonus_tokens ?? 0),
+              monthlyTokensCharged: Number(projRow.usage_monthly_pass_tokens ?? 0),
+              monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
+              monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
+              monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+              ...(billingCtx.account.type === 'organization'
+                ? {
+                    memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+                    memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+                  }
+                : {}),
+              overageUnitsBilled: Number(projRow.overage_units_billed ?? 0),
+              overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
+              workerArrearsCredits: Number(projRow.worker_arrears_credits ?? 0),
+              availableBalanceCredits: availBalance,
+              persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
+              subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+              trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
+              trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
+            }),
+            usageQuotaPolicy: policy,
+            lanePolicy,
+            lanePolicySource: laneSource,
             availableBalanceCredits: availBalance,
-            persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
-            subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
-            trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
-            trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
+            projRow,
+            leases: activeLeases,
           })
         return {
           project: existingProject,
@@ -209,7 +227,7 @@ export class UsageReportDomain {
 
       // Attribute tokens across protected vs gated lanes (subagent steps inside a Frontdesk turn
       // attribute to the primary gated lane so inline subagents can never breach the protected floor!)
-      const effectiveLane = body.lane ?? 'frontdesk'
+      const effectiveLane = body.lane?.trim() || lanePolicy.protectedLanes[0] || 'frontdesk'
       const primaryGatedLane = lanePolicy.gatedLanes[0] ?? 'worker'
       const effectiveLaneClass = classifyLane(effectiveLane, lanePolicy)
       let deltaProtectedBillable = 0

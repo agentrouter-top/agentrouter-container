@@ -236,6 +236,70 @@ describe('Dual-Pool U1 Modal UI, Truthful ¥100.00 Balance, Lane Split & Non-Blo
     expect(resumeHost.childNodes).toHaveLength(0)
   })
 
+  it('P1-4 regression: plans-view emits reserve_only (NOT exhausted) & calm amber alert when Monthly Pass is 0% while wallet floor is active', () => {
+    const doc = createMiniDoc()
+    const dispatched: Array<{ type: string; detail: Record<string, unknown> }> = []
+    const win = {
+      CustomEvent: class {
+        type: string
+        detail: unknown
+        constructor(t: string, o?: { detail?: unknown }) {
+          this.type = t
+          this.detail = o?.detail
+        }
+      },
+      dispatchEvent: (ev: { type: string; detail: Record<string, unknown> }) => {
+        dispatched.push(ev)
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }
+    const host = new MiniEl('DIV')
+    const cfg = hydrateEntitlementConfigFromApi({
+      billing: {
+        creditsPerYuan: 100,
+        activeAccount: {
+          balanceCredits: 800,
+          activeSubscription: { monthlyTokensTotal: 100_000, monthlyTokensUsed: 100_000 },
+        },
+        laneQuota: {
+          enabled: true,
+          totalBalanceCredits: 800,
+          protectedFloorCredits: 800,
+          workerSpendableCredits: 0,
+          workerQuotaState: 'reserve_only',
+          policyMeta: {
+            messages: { workerReserveProtected: '专才推进已暂停，主顾问对话持续可用。' },
+          },
+        },
+      },
+    })
+    expect(cfg.usage.used).toBe(100_000)
+    expect(cfg.usage.limit).toBe(100_000)
+
+    const ctrl = createPlansViewController({ initialConfig: cfg, doc, win })
+    ctrl.render(host)
+    ctrl.setConfig({})
+
+    const lastStatus = dispatched.filter((e) => e.type === 'xuzhang:quota-status').at(-1)
+    expect(lastStatus?.detail?.state).toBe('reserve_only')
+    const findById = (node: MiniEl, id: string): MiniEl | null => {
+      if (node.id === id) return node
+      for (const ch of node.childNodes) {
+        if (ch instanceof MiniEl) {
+          const hit = findById(ch, id)
+          if (hit) return hit
+        }
+      }
+      return null
+    }
+    const alertEl = findById(host, 'v5x-bm-quota-alert')
+    expect(alertEl).not.toBeNull()
+    expect(alertEl!.classList.contains('is-low')).toBe(true)
+    expect(alertEl!.classList.contains('is-zero')).toBe(false)
+    expect(alertEl!.textContent).toContain('主顾问保底保护生效')
+  })
+
   it('enforces <= 800 lines, 0 backdrop-filter, 0 innerHTML and 0 window.confirm across dual-pool UI files', async () => {
     const meterSrc = await readFile(path.join(WEB_DIR, 'features', 'v5-extras', 'dual-pool-meter.js'), 'utf8')
     const plansSrc = await readFile(path.join(WEB_DIR, 'features', 'v5-extras', 'plans-view.js'), 'utf8')

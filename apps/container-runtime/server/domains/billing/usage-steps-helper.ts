@@ -1,7 +1,6 @@
 import type { PoolClient } from 'pg'
 import {
   computeBillableTokens,
-  type EventLane,
   type ModelUsageBreakdown,
   type UsageQuotaPolicy,
   type UsageReportStep,
@@ -19,7 +18,7 @@ export interface ConversationStepInput {
 
 export interface UsageStepComputationInput {
   projectId: string
-  lane?: EventLane
+  lane?: string
   model?: string
   conversationId?: string
   inputTokens?: number
