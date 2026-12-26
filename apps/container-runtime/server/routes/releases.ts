@@ -24,13 +24,16 @@ const BRIDGE_RELEASE_ITEM_RE = /^\/api\/bridge\/v1\/releases\/([^/]+)$/
 /**
  * Public read-only changelog endpoint (`GET /api/changelog`).
  * Zero authentication required; never exposes customer names or private IDs.
+ * When a valid authenticated session is present, privately attaches that user's own
+ * `myMatchedAnchors` / `myLatestMatchedAnchors` with `Cache-Control: private, no-store`
+ * and `Vary: Cookie` so caches never leak personal badges across users.
  */
 export async function tryRouteChangelogApi(
   ctx: RouteContext,
   method: string,
   pathname: string,
   url: URL,
-  _req: IncomingMessage,
+  req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
   if (pathname !== '/api/changelog') {
@@ -41,8 +44,17 @@ export async function tryRouteChangelogApi(
   }
 
   const query = parsePublicChangelogQuery(url)
-  const payload = await listPublicChangelog(ctx.store.pool, query)
-  sendJson(res, 200, payload, { 'Cache-Control': 'no-cache' })
+  const identity =
+    typeof ctx.auth?.resolveCustomerIdentity === 'function'
+      ? await ctx.auth.resolveCustomerIdentity(req).catch(() => null)
+      : null
+  const payload = await listPublicChangelog(ctx.store.pool, query, {
+    subject: identity?.subject ?? null,
+  })
+  const headers: Record<string, string> = identity
+    ? { 'Cache-Control': 'private, no-store', Vary: 'Cookie' }
+    : { 'Cache-Control': 'no-cache' }
+  sendJson(res, 200, payload, headers)
   return true
 }
 

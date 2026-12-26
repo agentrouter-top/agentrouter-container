@@ -111,6 +111,10 @@ export interface PublicPlatformRelease {
   items: ReleaseItem[]
 }
 
+export interface PublicChangelogRelease extends PublicPlatformRelease {
+  myMatchedAnchors: string[]
+}
+
 export interface PlatformReleaseRecord extends PublicPlatformRelease {
   status: ReleaseStatus
   createdAt: string
@@ -463,4 +467,63 @@ export async function hydrateReleaseRefBlocksWithLoader(
       richBlocks: nextBlocks as ThreadRichBlock[],
     }
   })
+}
+
+/**
+ * Privately queries `signal_release_links` strictly for a single authenticated `subject`
+ * and returns deduplicated matched `anchorId`s per release in canonical item order.
+ * Never returns subject, signalId, feedbackId, or threadId metadata.
+ */
+export async function attachPersonalMatchedAnchors(
+  pool: Pool,
+  subject: string | null,
+  selected: readonly PublicPlatformRelease[],
+  newestPublished: PublicPlatformRelease | null,
+): Promise<{ releases: PublicChangelogRelease[]; myLatestMatchedAnchors: string[] }> {
+  const cleanSubject = typeof subject === 'string' && subject.trim() ? subject.trim() : null
+  if (!cleanSubject) {
+    return {
+      releases: selected.map((rel) => ({ ...rel, myMatchedAnchors: [] })),
+      myLatestMatchedAnchors: [],
+    }
+  }
+
+  const releaseIdsToCheck = new Set<string>(selected.map((rel) => rel.id))
+  if (newestPublished) releaseIdsToCheck.add(newestPublished.id)
+
+  const matchedByRelease = new Map<string, Set<string>>()
+  if (releaseIdsToCheck.size > 0) {
+    const linkRes = await pool.query(
+      `SELECT release_id, anchor_ids_json
+       FROM signal_release_links
+       WHERE subject = $1
+         AND release_id = ANY($2::text[])`,
+      [cleanSubject, [...releaseIdsToCheck]],
+    )
+    for (const row of linkRes.rows) {
+      const relId = String(row.release_id)
+      const rawAnchors = Array.isArray(row.anchor_ids_json) ? row.anchor_ids_json : []
+      let set = matchedByRelease.get(relId)
+      if (!set) {
+        set = new Set<string>()
+        matchedByRelease.set(relId, set)
+      }
+      for (const a of rawAnchors) {
+        if (typeof a === 'string' && a.trim()) {
+          set.add(a.trim().replace(/^#/, ''))
+        }
+      }
+    }
+  }
+
+  const orderMatches = (rel: PublicPlatformRelease): string[] => {
+    const matchedSet = matchedByRelease.get(rel.id)
+    if (!matchedSet || matchedSet.size === 0) return []
+    return rel.items.filter((it) => matchedSet.has(it.anchorId)).map((it) => it.anchorId)
+  }
+
+  return {
+    releases: selected.map((rel) => ({ ...rel, myMatchedAnchors: orderMatches(rel) })),
+    myLatestMatchedAnchors: newestPublished ? orderMatches(newestPublished) : [],
+  }
 }

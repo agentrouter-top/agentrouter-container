@@ -819,4 +819,143 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
       expect(pubAfter.releases.some((r) => r.id === 'rel_20261226_pr84_draft')).toBe(true)
     },
   )
+
+  it(
+    'attaches private per-user myMatchedAnchors & myLatestMatchedAnchors on GET /api/changelog with private no-store + Vary: Cookie and zero cross-user PII leaks',
+    { timeout: 20_000 },
+    async () => {
+      const { baseUrl, bridgeAuth } = await startTestRuntime()
+
+      // Publish a newest release (PR #85) with signals linked ONLY to User A (`cust_user_a`)
+      // and link an older Day-1 release (PR #81) to User A as well, while User B (`cust_user_b`) has ZERO links.
+      const pubNewest = await fetch(`${baseUrl}/api/bridge/v1/releases`, {
+        method: 'POST',
+        headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'rel_20261226_pr85',
+          versionTag: 'v2026.12.26 · 22:15',
+          title: '更新日志个性化反馈标记上线',
+          summary: '支持为提交过建议的用户静默高亮对应已上线条目。',
+          publishedAt: '2026-12-26T14:15:00.000Z',
+          prNumber: 85,
+          items: [
+            {
+              anchorId: 'rel-85-badge',
+              category: 'feature',
+              title: '更新提醒支持个人反馈命中提示',
+              summary: '仅对反馈提交者本人展示已上线标记。',
+            },
+            {
+              anchorId: 'rel-85-typography',
+              category: 'improvement',
+              title: '采用 54px 无框左分类列排版',
+              summary: '单栏阅读更清爽。',
+            },
+            {
+              anchorId: 'rel-85-fix',
+              category: 'fix',
+              title: '修复长列表滚轮回弹',
+              summary: '滚动更平稳。',
+            },
+          ],
+          linkedSignals: [
+            {
+              signalId: 'sig_usera_1',
+              feedbackId: 'fbk_usera_1',
+              subject: 'cust_user_a',
+              anchorIds: ['rel-85-typography', 'rel-85-badge'],
+            },
+            {
+              signalId: 'sig_usera_2',
+              feedbackId: 'fbk_usera_2',
+              subject: 'cust_user_a',
+              anchorIds: ['rel-85-badge'],
+            },
+          ],
+        }),
+      })
+      expect(pubNewest.status).toBe(201)
+
+      // Mint a real signed session cookie for User A to verify Cookie-based session resolution too
+      const sessRes = await fetch(`${baseUrl}/api/container/v1/auth/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subject: 'cust_user_a', name: 'SecretCustomerNameA' }),
+      })
+      expect(sessRes.status).toBe(200)
+      const setCookie = sessRes.headers.get('set-cookie') ?? ''
+      const cookiePair = setCookie.split(';')[0] ?? ''
+      expect(cookiePair).toContain('ar_session=')
+
+      type ChangelogResp = {
+        ok: boolean
+        myLatestMatchedAnchors: string[]
+        releases: Array<{ id: string; myMatchedAnchors: string[] }>
+      }
+
+      // 1. User A (authenticated via signed session cookie): sees ONLY User A's matched anchors
+      const resUserA = await fetch(`${baseUrl}/api/changelog`, {
+        headers: { Cookie: cookiePair },
+      })
+      expect(resUserA.status).toBe(200)
+      expect(resUserA.headers.get('cache-control')).toBe('private, no-store')
+      expect(resUserA.headers.get('vary')).toBe('Cookie')
+      const bodyUserA = (await resUserA.json()) as ChangelogResp
+      expect(bodyUserA.ok).toBe(true)
+      // Ordered in canonical release.items order & deduplicated
+      expect(bodyUserA.myLatestMatchedAnchors).toEqual(['rel-85-badge', 'rel-85-typography'])
+      const rel85A = bodyUserA.releases.find((r) => r.id === 'rel_20261226_pr85')!
+      expect(rel85A.myMatchedAnchors).toEqual(['rel-85-badge', 'rel-85-typography'])
+      const rel82A = bodyUserA.releases.find((r) => r.id === 'rel_20261226_pr82')!
+      expect(rel82A.myMatchedAnchors).toEqual([])
+
+      // Zero PII or internal IDs leak into User A's response
+      const rawUserA = JSON.stringify(bodyUserA)
+      for (const forbidden of [
+        'cust_user_a',
+        'SecretCustomerNameA',
+        'sig_usera_1',
+        'sig_usera_2',
+        'fbk_usera_1',
+        'fbk_usera_2',
+      ]) {
+        expect(rawUserA).not.toContain(forbidden)
+      }
+
+      // 2. User B (authenticated via X-Subject): sees [] everywhere, NEVER User A's badges
+      const resUserB = await fetch(`${baseUrl}/api/changelog`, {
+        headers: { 'X-Subject': 'cust_user_b', 'X-Subject-Name': 'SecretCustomerNameB' },
+      })
+      expect(resUserB.status).toBe(200)
+      expect(resUserB.headers.get('cache-control')).toBe('private, no-store')
+      expect(resUserB.headers.get('vary')).toBe('Cookie')
+      const bodyUserB = (await resUserB.json()) as ChangelogResp
+      expect(bodyUserB.myLatestMatchedAnchors).toEqual([])
+      expect(bodyUserB.releases.every((r) => r.myMatchedAnchors.length === 0)).toBe(true)
+      expect(JSON.stringify(bodyUserB)).not.toContain('cust_user_a')
+      expect(JSON.stringify(bodyUserB)).not.toContain('cust_user_b')
+      expect(JSON.stringify(bodyUserB)).not.toContain('SecretCustomerName')
+
+      // 3. Anonymous caller: HTTP 200, public cache header (`no-cache`), [] everywhere
+      const resAnon = await fetch(`${baseUrl}/api/changelog`)
+      expect(resAnon.status).toBe(200)
+      expect(resAnon.headers.get('cache-control')).toBe('no-cache')
+      expect(resAnon.headers.get('vary')).toBeNull()
+      const bodyAnon = (await resAnon.json()) as ChangelogResp
+      expect(bodyAnon.myLatestMatchedAnchors).toEqual([])
+      expect(bodyAnon.releases.every((r) => r.myMatchedAnchors.length === 0)).toBe(true)
+      expect(JSON.stringify(bodyAnon)).not.toMatch(/\b(?:cust|gst|prj|fbk|sig|thr)_[A-Za-z0-9]/i)
+
+      // 4. Category filter preserves top-level myLatestMatchedAnchors for User A while filtering per-release myMatchedAnchors to matching items
+      const resUserAFix = await fetch(`${baseUrl}/api/changelog?category=feature`, {
+        headers: { Cookie: cookiePair },
+      })
+      expect(resUserAFix.status).toBe(200)
+      expect(resUserAFix.headers.get('cache-control')).toBe('private, no-store')
+      const bodyUserAFix = (await resUserAFix.json()) as ChangelogResp
+      expect(bodyUserAFix.myLatestMatchedAnchors).toEqual(['rel-85-badge', 'rel-85-typography'])
+      expect(bodyUserAFix.releases[0]?.id).toBe('rel_20261226_pr85')
+      expect(bodyUserAFix.releases[0]?.myMatchedAnchors).toEqual(['rel-85-badge'])
+    },
+  )
 })

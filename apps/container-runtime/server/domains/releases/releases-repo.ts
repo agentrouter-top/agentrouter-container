@@ -23,6 +23,7 @@ import {
 import {
   CreatePlatformReleaseRequestSchema,
   PatchPlatformReleaseRequestSchema,
+  attachPersonalMatchedAnchors,
   buildReleaseNotificationBlocks,
   generateReleaseId,
   hydrateReleaseRefBlocksWithLoader,
@@ -33,6 +34,7 @@ import {
   type CoalescedNotificationReceipt,
   type PlatformReleaseRecord,
   type PublicChangelogQuery,
+  type PublicChangelogRelease,
   type PublicPlatformRelease,
   type ReleaseStatus,
   type SignalReleaseLinkRecord,
@@ -49,6 +51,7 @@ export {
   type CoalescedNotificationReceipt,
   type PlatformReleaseRecord,
   type PublicChangelogQuery,
+  type PublicChangelogRelease,
   type PublicPlatformRelease,
   type ReleaseActionGateRichBlock,
   type ReleaseRefRichBlock,
@@ -127,7 +130,12 @@ export function ensureReleasesSchema(pool: Pool): Promise<void> {
 export async function listPublicChangelog(
   pool: Pool,
   query: PublicChangelogQuery = {},
-): Promise<{ ok: true; releases: PublicPlatformRelease[] }> {
+  options: { subject?: string | null } = {},
+): Promise<{
+  ok: true
+  releases: PublicChangelogRelease[]
+  myLatestMatchedAnchors: string[]
+}> {
   await ensureReleasesSchema(pool)
 
   const limit = Math.max(1, Math.min(200, Math.floor(query.limit ?? 50)))
@@ -144,19 +152,34 @@ export async function listPublicChangelog(
   )
 
   const mapped = rows.map((row) => toPublicRelease(mapReleaseRow(row)))
-  if (!filterCat) {
-    return { ok: true, releases: mapped.slice(0, limit) }
-  }
+  const newestPublished = mapped[0] ?? null
 
-  const filtered: PublicPlatformRelease[] = []
-  for (const rel of mapped) {
-    const matchingItems = rel.items.filter((it) => it.category === filterCat)
-    if (matchingItems.length > 0) {
-      filtered.push({ ...rel, items: matchingItems })
-      if (filtered.length >= limit) break
+  let selected: PublicPlatformRelease[]
+  if (!filterCat) {
+    selected = mapped.slice(0, limit)
+  } else {
+    selected = []
+    for (const rel of mapped) {
+      const matchingItems = rel.items.filter((it) => it.category === filterCat)
+      if (matchingItems.length > 0) {
+        selected.push({ ...rel, items: matchingItems })
+        if (selected.length >= limit) break
+      }
     }
   }
-  return { ok: true, releases: filtered }
+
+  const { releases, myLatestMatchedAnchors } = await attachPersonalMatchedAnchors(
+    pool,
+    options.subject ?? null,
+    selected,
+    newestPublished,
+  )
+
+  return {
+    ok: true,
+    releases,
+    myLatestMatchedAnchors,
+  }
 }
 
 export async function listBridgeReleases(
