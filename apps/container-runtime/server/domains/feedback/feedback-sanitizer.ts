@@ -49,11 +49,11 @@ const SECRET_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
   { label: 'github_pat', re: /\bgithub_pat_[A-Za-z0-9_]{16,}\b/g },
   { label: 'slack_token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
   { label: 'aws_key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
-  { label: 'platform_token', re: /\b(?:ar_brg|ar_adm|art|nap|whsec)_[A-Za-z0-9._-]{4,}\b/gi },
+  { label: 'platform_token', re: /\b(?:ar_brg|ar_adm|ar_op|art|nap|whsec)_[A-Za-z0-9._-]{4,}\b/gi },
   { label: 'delegation_token', re: /\bard1\.[A-Za-z0-9._-]{12,}\b/g },
   {
     label: 'env_secret',
-    re: /\b(?:DATABASE_URL|API_KEY|X-API-KEY|X-ADMIN-TOKEN|X-BRIDGE-TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET_KEY|SESSION_SECRET|BRIDGE_TOKEN|ADMIN_TOKEN|WEBHOOK_SECRET|PASSWORD|PASSWD|PRIVATE_KEY|AUTHORIZATION|COOKIE|TOKEN|SECRET|AR_[A-Z0-9_]*(?:TOKEN|SECRET|KEY))\s*[:=]\s*[^\s"'`,;)}\]]+/gi,
+    re: /\b(?:DATABASE_URL|API_KEY|X-API-KEY|X-ADMIN-TOKEN|X-OPERATOR-TOKEN|X-BRIDGE-TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET_KEY|SESSION_SECRET|BRIDGE_TOKEN|OPERATOR_TOKEN|ADMIN_TOKEN|WEBHOOK_SECRET|PASSWORD|PASSWD|PRIVATE_KEY|AUTHORIZATION|COOKIE|TOKEN|SECRET|AR_[A-Z0-9_]*(?:TOKEN|SECRET|KEY))\s*[:=]\s*[^\s"'`,;)}\]]+/gi,
   },
 ]
 

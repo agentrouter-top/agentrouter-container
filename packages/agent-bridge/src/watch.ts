@@ -6577,6 +6577,9 @@ export class AgentWatchDaemon {
           maxConcurrent:
             this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
           status: 'draining',
+          pid: this.processPid,
+          runner: this.config.runner,
+          bridgeVersion: '0.1.0',
         })
         .catch(() => {})
     }
@@ -6808,6 +6811,9 @@ export class AgentWatchDaemon {
             maxConcurrent:
               this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
             status: 'online',
+            pid: this.processPid,
+            runner: this.config.runner,
+            bridgeVersion: '0.1.0',
           })
           .catch(() => {})
       }
@@ -6915,6 +6921,9 @@ export class AgentWatchDaemon {
           maxConcurrent:
             this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
           status: 'offline',
+          pid: this.processPid,
+          runner: this.config.runner,
+          bridgeVersion: '0.1.0',
         })
         .catch(() => {})
     }

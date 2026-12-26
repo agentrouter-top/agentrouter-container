@@ -1,0 +1,319 @@
+// Dedicated Operator Control Plane v1 HTTP Client (`/api/operator/v1/*`).
+// SECURITY INVARIANT: Strictly uses AR_OPERATOR_TOKEN (or AR_ADMIN_TOKEN / --operator-token).
+// NEVER reads or accepts AR_BRIDGE_TOKEN!
+import os from 'node:os'
+import {
+  OPERATOR_CONTROL_PLANE_SCHEMA_VERSION,
+  OPERATOR_PROTOCOL_VERSION_HEADER,
+  OperatorAuditListResponseSchema,
+  OperatorErrorResponseSchema,
+  OperatorFleetLiveResponseSchema,
+  OperatorGrantCreditsResponseSchema,
+  OperatorPatchProjectControlResponseSchema,
+  OperatorPatchUserOverridesResponseSchema,
+  OperatorUserPulseResponseSchema,
+  type OperatorAuditAction,
+  type OperatorAuditListResponse,
+  type OperatorAuditTargetType,
+  type OperatorFleetLiveResponse,
+  type OperatorGrantCreditsRequest,
+  type OperatorGrantCreditsResponse,
+  type OperatorPatchProjectControlRequest,
+  type OperatorPatchProjectControlResponse,
+  type OperatorPatchUserOverridesRequest,
+  type OperatorPatchUserOverridesResponse,
+  type OperatorUserPulseResponse,
+} from '@agentrouter-top/container-protocol'
+
+export class OperatorHttpError extends Error {
+  readonly status: number
+  readonly code: string
+  readonly details?: Record<string, unknown>
+
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(`Operator Control Plane HTTP ${status} [${code}]: ${message}`)
+    this.name = 'OperatorHttpError'
+    this.status = status
+    this.code = code
+    this.details = details
+  }
+}
+
+export interface OperatorClientOptions {
+  baseUrl: string
+  operatorToken: string
+  actor?: string
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+}
+
+export interface OperatorUserPulseQuery {
+  projectLimit?: number
+  includeArchived?: boolean
+  gateWindowHours?: number
+  signalLimit?: number
+  deliverableLimit?: number
+}
+
+export interface OperatorFleetLiveQuery {
+  activeWindowMinutes?: number
+  windowMinutes?: number
+}
+
+export interface OperatorAuditQuery {
+  limit?: number
+  beforeSeq?: number
+  offset?: number
+  actor?: string
+  action?: OperatorAuditAction
+  targetType?: OperatorAuditTargetType
+  targetId?: string
+  since?: string
+  until?: string
+}
+
+const SAFE_ACTOR_RE = /^[A-Za-z0-9._:@-]{1,64}$/
+
+export function sanitizeOperatorActor(raw: string | undefined): string {
+  const candidate = (raw ?? '').trim().replace(/[^A-Za-z0-9._:@-]/g, '-').slice(0, 64)
+  if (candidate && SAFE_ACTOR_RE.test(candidate)) {
+    return candidate
+  }
+  return 'operator-cli'
+}
+
+export function resolveOperatorClientConfig(
+  overrides: {
+    url?: string
+    operatorToken?: string
+    actor?: string
+  } = {},
+  env: Record<string, string | undefined> = process.env,
+): { baseUrl: string; operatorToken: string; actor: string } {
+  const baseUrl = (overrides.url ?? env.AR_OPERATOR_URL ?? env.AR_BRIDGE_URL ?? '').trim()
+  if (!baseUrl) {
+    throw new Error(
+      'Missing target URL: set AR_OPERATOR_URL (or AR_BRIDGE_URL / --url <url>).',
+    )
+  }
+
+  // STRICT ISOLATION: NEVER read AR_BRIDGE_TOKEN!
+  const operatorToken = (
+    overrides.operatorToken ??
+    env.AR_OPERATOR_TOKEN ??
+    env.AR_ADMIN_TOKEN ??
+    ''
+  ).trim()
+
+  if (!operatorToken) {
+    throw new Error(
+      'Operator commands require AR_OPERATOR_TOKEN (or --operator-token / AR_ADMIN_TOKEN); AR_BRIDGE_TOKEN is strictly rejected.',
+    )
+  }
+
+  const bridgeToken = (env.AR_BRIDGE_TOKEN ?? '').trim()
+  if (bridgeToken && operatorToken === bridgeToken) {
+    throw new Error(
+      'Operator token must not equal AR_BRIDGE_TOKEN; AR_BRIDGE_TOKEN is strictly rejected on Operator Control Plane endpoints.',
+    )
+  }
+
+  let defaultUser = 'operator-cli'
+  try {
+    defaultUser = os.userInfo().username || 'operator-cli'
+  } catch {
+    defaultUser = 'operator-cli'
+  }
+  const actor = sanitizeOperatorActor(overrides.actor ?? env.AR_OPERATOR_ACTOR ?? defaultUser)
+
+  return {
+    baseUrl: baseUrl.replace(/\/+$/, ''),
+    operatorToken,
+    actor,
+  }
+}
+
+export class OperatorControlPlaneClient {
+  private readonly baseUrl: string
+  private readonly operatorToken: string
+  private readonly actor: string
+  private readonly fetchImpl: typeof fetch
+  private readonly timeoutMs: number
+
+  constructor(options: OperatorClientOptions) {
+    if (!options.baseUrl.trim()) {
+      throw new Error('OperatorControlPlaneClient requires a non-empty baseUrl')
+    }
+    if (!options.operatorToken.trim()) {
+      throw new Error(
+        'OperatorControlPlaneClient requires a non-empty operatorToken (AR_BRIDGE_TOKEN is strictly forbidden)',
+      )
+    }
+    this.baseUrl = options.baseUrl.trim().replace(/\/+$/, '')
+    this.operatorToken = options.operatorToken.trim()
+    this.actor = sanitizeOperatorActor(options.actor)
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch
+    this.timeoutMs = Math.max(1_000, options.timeoutMs ?? 30_000)
+  }
+
+  private async requestJson<T>(
+    method: 'GET' | 'POST' | 'PATCH',
+    endpointPath: string,
+    schema: { parse: (input: unknown) => T },
+    body?: unknown,
+  ): Promise<T> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    timer.unref?.()
+
+    try {
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        Authorization: `Bearer ${this.operatorToken}`,
+        'X-Operator-Actor': this.actor,
+        [OPERATOR_PROTOCOL_VERSION_HEADER]: OPERATOR_CONTROL_PLANE_SCHEMA_VERSION,
+      }
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json; charset=utf-8'
+      }
+
+      const res = await this.fetchImpl(`${this.baseUrl}${endpointPath}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+      })
+
+      const text = await res.text()
+      let json: unknown = undefined
+      if (text) {
+        try {
+          json = JSON.parse(text)
+        } catch {
+          json = undefined
+        }
+      }
+
+      if (!res.ok) {
+        const parsedErr = OperatorErrorResponseSchema.safeParse(json)
+        if (parsedErr.success) {
+          throw new OperatorHttpError(
+            res.status,
+            parsedErr.data.error.code,
+            parsedErr.data.error.message,
+            parsedErr.data.error.details,
+          )
+        }
+        const fallbackErr =
+          json && typeof json === 'object' && 'error' in json
+            ? (json as { error?: { code?: string; message?: string; details?: Record<string, unknown> } }).error
+            : undefined
+        throw new OperatorHttpError(
+          res.status,
+          fallbackErr?.code ?? `http_${res.status}`,
+          fallbackErr?.message ?? (text.slice(0, 300) || res.statusText || 'Request failed'),
+          fallbackErr?.details,
+        )
+      }
+
+      return schema.parse(json)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async getUserPulse(
+    subject: string,
+    query: OperatorUserPulseQuery = {},
+  ): Promise<OperatorUserPulseResponse> {
+    const params = new URLSearchParams()
+    if (query.projectLimit !== undefined) params.set('projectLimit', String(query.projectLimit))
+    if (query.includeArchived !== undefined) {
+      params.set('includeArchived', String(query.includeArchived))
+    }
+    if (query.gateWindowHours !== undefined) {
+      params.set('gateWindowHours', String(query.gateWindowHours))
+    }
+    if (query.signalLimit !== undefined) params.set('signalLimit', String(query.signalLimit))
+    if (query.deliverableLimit !== undefined) {
+      params.set('deliverableLimit', String(query.deliverableLimit))
+    }
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/operator/v1/users/${encodeURIComponent(subject)}/pulse${qs ? `?${qs}` : ''}`,
+      OperatorUserPulseResponseSchema,
+    )
+  }
+
+  async getFleetLive(query: OperatorFleetLiveQuery = {}): Promise<OperatorFleetLiveResponse> {
+    const params = new URLSearchParams()
+    if (query.activeWindowMinutes !== undefined) {
+      params.set('activeWindowMinutes', String(query.activeWindowMinutes))
+    }
+    if (query.windowMinutes !== undefined) {
+      params.set('windowMinutes', String(query.windowMinutes))
+    }
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/operator/v1/fleet/live${qs ? `?${qs}` : ''}`,
+      OperatorFleetLiveResponseSchema,
+    )
+  }
+
+  async listAuditLogs(query: OperatorAuditQuery = {}): Promise<OperatorAuditListResponse> {
+    const params = new URLSearchParams()
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    if (query.beforeSeq !== undefined) params.set('beforeSeq', String(query.beforeSeq))
+    if (query.offset !== undefined) params.set('offset', String(query.offset))
+    if (query.actor) params.set('actor', query.actor)
+    if (query.action) params.set('action', query.action)
+    if (query.targetType) params.set('targetType', query.targetType)
+    if (query.targetId) params.set('targetId', query.targetId)
+    if (query.since) params.set('since', query.since)
+    if (query.until) params.set('until', query.until)
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/operator/v1/audit${qs ? `?${qs}` : ''}`,
+      OperatorAuditListResponseSchema,
+    )
+  }
+
+  async grantOrAdjustCredits(
+    subject: string,
+    body: OperatorGrantCreditsRequest,
+  ): Promise<OperatorGrantCreditsResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/operator/v1/users/${encodeURIComponent(subject)}/credits/grant`,
+      OperatorGrantCreditsResponseSchema,
+      body,
+    )
+  }
+
+  async patchUserOverrides(
+    subject: string,
+    body: OperatorPatchUserOverridesRequest,
+  ): Promise<OperatorPatchUserOverridesResponse> {
+    return this.requestJson(
+      'PATCH',
+      `/api/operator/v1/users/${encodeURIComponent(subject)}/overrides`,
+      OperatorPatchUserOverridesResponseSchema,
+      body,
+    )
+  }
+
+  async controlProject(
+    projectId: string,
+    body: OperatorPatchProjectControlRequest,
+  ): Promise<OperatorPatchProjectControlResponse> {
+    return this.requestJson(
+      'PATCH',
+      `/api/operator/v1/projects/${encodeURIComponent(projectId)}/control`,
+      OperatorPatchProjectControlResponseSchema,
+      body,
+    )
+  }
+}

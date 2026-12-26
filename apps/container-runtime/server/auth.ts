@@ -35,6 +35,15 @@ export interface CustomerIdentity {
   source: 'dev_header' | 'session_cookie' | 'oidc_bearer'
 }
 
+export interface OperatorPrincipal {
+  actor: string
+  actorKind: 'operator_token' | 'operator_session'
+  subject: string | null
+  name: string | null
+}
+
+const SAFE_OPERATOR_ACTOR_RE = /^[A-Za-z0-9._:@-]{1,64}$/
+
 export function isAuthorizedOperator(
   identity: CustomerIdentity | null,
   isGuest: boolean,
@@ -149,6 +158,7 @@ export class AuthService {
   readonly authMode: AuthMode
   readonly oidc?: OidcConfig
   private readonly bridgeToken: string
+  private readonly operatorToken?: string
   private readonly adminToken?: string
   private readonly sessionSecret: string
   private readonly cookieSecure: boolean
@@ -158,14 +168,26 @@ export class AuthService {
   constructor(options: {
     authMode: AuthMode
     bridgeToken: string
+    operatorToken?: string
     adminToken?: string
     sessionSecret: string
     cookieSecure: boolean
     oidc?: OidcConfig
     customJwks?: JWTVerifyGetKey
   }) {
+    if (options.operatorToken && timingSafeTokenMatch(options.operatorToken, options.bridgeToken)) {
+      throw new Error(
+        'SECURITY VIOLATION: OPERATOR_TOKEN must not equal BRIDGE_TOKEN (hard privilege separation required)',
+      )
+    }
+    if (options.adminToken && timingSafeTokenMatch(options.adminToken, options.bridgeToken)) {
+      throw new Error(
+        'SECURITY VIOLATION: ADMIN_TOKEN must not equal BRIDGE_TOKEN (hard privilege separation required)',
+      )
+    }
     this.authMode = options.authMode
     this.bridgeToken = options.bridgeToken
+    this.operatorToken = options.operatorToken
     this.adminToken = options.adminToken
     this.sessionSecret = options.sessionSecret
     this.cookieSecure = options.cookieSecure
@@ -203,6 +225,127 @@ export class AuthService {
   requireAdminOrBridgeAuth(req: IncomingMessage): void {
     if (!this.isAdminOrBridgeRequest(req)) {
       throw new HttpError(401, 'unauthorized', 'Admin or Bridge token required')
+    }
+  }
+
+  isExplicitOperatorTokenRequest(req: IncomingMessage): {
+    matched: boolean
+    isBridgeToken: boolean
+    hadExplicitTokenHeader: boolean
+    actorLabel: string
+  } {
+    const bearer = extractBearerToken(req)
+    const opHeader = headerStr(req, 'x-operator-token')?.trim() || null
+    const admHeader = headerStr(req, 'x-admin-token')?.trim() || null
+    const candidates = [bearer, opHeader, admHeader].filter((v): v is string => Boolean(v))
+
+    const rawActor = headerStr(req, 'x-operator-actor')?.trim() ?? ''
+    const actorLabel = SAFE_OPERATOR_ACTOR_RE.test(rawActor) ? rawActor : 'operator_token'
+    const hadExplicitTokenHeader =
+      req.headers['x-operator-token'] !== undefined ||
+      req.headers['x-admin-token'] !== undefined
+
+    for (const candidate of candidates) {
+      if (timingSafeTokenMatch(candidate, this.bridgeToken)) {
+        return {
+          matched: false,
+          isBridgeToken: true,
+          hadExplicitTokenHeader,
+          actorLabel,
+        }
+      }
+    }
+
+    for (const candidate of candidates) {
+      if (
+        (this.operatorToken && timingSafeTokenMatch(candidate, this.operatorToken)) ||
+        (this.adminToken && timingSafeTokenMatch(candidate, this.adminToken))
+      ) {
+        return {
+          matched: true,
+          isBridgeToken: false,
+          hadExplicitTokenHeader,
+          actorLabel,
+        }
+      }
+    }
+
+    return {
+      matched: false,
+      isBridgeToken: false,
+      hadExplicitTokenHeader,
+      actorLabel,
+    }
+  }
+
+  async resolveOperatorPrincipal(
+    req: IncomingMessage,
+    options: {
+      operatorSubjects: readonly string[]
+      computeIsGuest: (identity: CustomerIdentity) => Promise<boolean>
+    },
+  ): Promise<OperatorPrincipal> {
+    const tokenEval = this.isExplicitOperatorTokenRequest(req)
+
+    if (tokenEval.isBridgeToken) {
+      throw new HttpError(
+        403,
+        'operator_forbidden',
+        'Bridge tokens are forbidden on Operator Control Plane endpoints',
+      )
+    }
+
+    if (tokenEval.matched) {
+      return {
+        actor: `token:${tokenEval.actorLabel}`,
+        actorKind: 'operator_token',
+        subject: null,
+        name: tokenEval.actorLabel,
+      }
+    }
+
+    if (tokenEval.hadExplicitTokenHeader) {
+      throw new HttpError(401, 'operator_unauthorized', 'Invalid operator token')
+    }
+
+    if (this.authMode !== 'oidc' && req.headers.authorization !== undefined) {
+      throw new HttpError(401, 'operator_unauthorized', 'Invalid operator token')
+    }
+
+    let identity: CustomerIdentity | null
+    try {
+      identity = await this.resolveCustomerIdentity(req)
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 401) {
+        throw new HttpError(401, 'operator_unauthorized', err.message)
+      }
+      throw err
+    }
+
+    if (!identity) {
+      throw new HttpError(401, 'operator_unauthorized', 'Operator authentication required')
+    }
+
+    const isGuest = await options.computeIsGuest(identity)
+    // CRITICAL: NEVER call `isAuthorizedOperator()`, which opens up when OPERATOR_SUBJECTS is empty!
+    const isExplicitOperator =
+      !isGuest &&
+      !identity.subject.startsWith('gst_') &&
+      options.operatorSubjects.includes(identity.subject)
+
+    if (!isExplicitOperator) {
+      throw new HttpError(
+        403,
+        'operator_forbidden',
+        'Explicit operator authorization required (OPERATOR_SUBJECTS or OPERATOR_TOKEN)',
+      )
+    }
+
+    return {
+      actor: `op:${identity.subject}`,
+      actorKind: 'operator_session',
+      subject: identity.subject,
+      name: identity.name,
     }
   }
 

@@ -266,7 +266,7 @@ export class AgentBridgeClient {
       Authorization: `Bearer ${this.token}`,
       'X-Agent-Id': this.agentId,
       'X-ABP-Version': ABP_PROTOCOL_VERSION,
-      ...(execId ? { 'X-Executor-Id': execId } : {}),
+      ...(execId ? { 'X-Executor-Id': execId, 'X-Executor-Pid': String(process.pid) } : {}),
       ...(load
         ? {
             'X-Executor-Active-Runs': String(Math.max(0, Math.trunc(load.activeRuns))),
@@ -494,11 +494,16 @@ export class AgentBridgeClient {
     input: BridgeExecutorHeartbeatRequest,
   ): Promise<BridgeExecutorHeartbeatResponse | null> {
     try {
+      const payload: BridgeExecutorHeartbeatRequest = {
+        ...input,
+        pid: input.pid ?? process.pid,
+        bridgeVersion: input.bridgeVersion ?? '0.1.0',
+      }
       return await this.requestJson(
         'POST',
         '/api/bridge/v1/executors/heartbeat',
         BridgeExecutorHeartbeatResponseSchema,
-        input,
+        payload,
       )
     } catch (err) {
       if (err instanceof BridgeHttpError && err.status === 404) {

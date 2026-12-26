@@ -17,6 +17,10 @@ import {
   type WorkflowMode,
 } from '@agentrouter-top/container-protocol'
 import { resolveEffectiveReleaseMode } from '../../config.ts'
+import {
+  loadSubjectAutoReleaseOverride,
+  resolveSubjectEffectiveReleaseModeWithOverride,
+} from '../operator/operator-overrides-query.ts'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { EntitlementsService } from '../billing/entitlements-service.ts'
@@ -560,13 +564,13 @@ export class ProjectsDomain {
                 }
               : body.intakeData
 
-        const defaultReleaseMode = resolveEffectiveReleaseMode(
-          {
-            deliveryReleaseMode: this.ctx.deliveryReleaseMode,
-            autoReleaseSubjects: this.ctx.autoReleaseSubjects,
-          },
+        const dbAutoRelease = await loadSubjectAutoReleaseOverride(client, subject)
+        const defaultReleaseMode = resolveSubjectEffectiveReleaseModeWithOverride({
+          dbAutoRelease,
+          globalDeliveryReleaseMode: this.ctx.deliveryReleaseMode,
+          autoReleaseSubjects: this.ctx.autoReleaseSubjects,
           subject,
-        )
+        })
         const deliveryReleaseMode: DeliveryReleaseMode =
           isExplicitOp && body.deliveryReleaseMode
             ? body.deliveryReleaseMode

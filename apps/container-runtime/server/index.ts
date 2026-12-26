@@ -137,11 +137,20 @@ export async function startContainerRuntime(
       executorOnlineTtlMs: config.executorOnlineTtlMs,
     })
 
-    const accessGate = new AiAccessGateService(pool, config.aiAccessGate, {
-      container: config.container,
-      executionMode: config.executionMode,
-      containerAppId: config.containerAppId,
-    })
+    const accessGate = new AiAccessGateService(
+      pool,
+      config.aiAccessGate,
+      {
+        container: config.container,
+        executionMode: config.executionMode,
+        containerAppId: config.containerAppId,
+      },
+      {
+        retentionDays: config.accessGateEventsRetentionDays,
+        maxRows: config.accessGateEventsMaxRows,
+        coalesceMs: config.accessGateEventCoalesceMs,
+      },
+    )
 
     const businessSyncReporter = new StoreBusinessSyncReporter(pool, config)
     store.setBusinessMutationHook(() => businessSyncReporter.notifyMutation())
@@ -155,6 +164,7 @@ export async function startContainerRuntime(
     const auth = new AuthService({
       authMode: config.authMode,
       bridgeToken: config.bridgeToken,
+      operatorToken: config.operatorToken,
       adminToken: config.adminToken,
       sessionSecret: config.sessionSecret,
       cookieSecure: config.cookieSecure,
@@ -187,6 +197,7 @@ export async function startContainerRuntime(
         if (closed) return
         closed = true
         server.beginDrain()
+        accessGate.stop()
         trashReaper.stop()
         approvalCallbackWorker.stop()
         businessSyncReporter.stop()

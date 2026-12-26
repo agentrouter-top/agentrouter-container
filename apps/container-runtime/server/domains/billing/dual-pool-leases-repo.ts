@@ -39,6 +39,7 @@ export interface DailyCapForLaneInfo {
 export type DailyCapForLaneEvaluator = (
   subject: string,
   projectId: string,
+  queryable?: Pool | PoolClient,
 ) => Promise<DailyCapForLaneInfo>
 
 function utcDayStartIso(now = new Date()): string {
@@ -298,7 +299,7 @@ export class DualPoolLeasesDomain {
       let dailyAccountTokenCap: number | undefined
       let dailyAccountTokensUsed: number | undefined
       if (opts?.dailyCapEvaluator) {
-        const capInfo = await opts.dailyCapEvaluator(subject, projectId)
+        const capInfo = await opts.dailyCapEvaluator(subject, projectId, client)
         if (!capInfo.isPrivileged && capInfo.effectiveCap > 0) {
           dailyAccountTokenCap = capInfo.effectiveCap
           dailyAccountTokensUsed = capInfo.used

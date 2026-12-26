@@ -217,16 +217,28 @@ export class HandoffDomain {
     const body = BridgeExecutorHeartbeatRequestSchema.parse(rawBody)
     const { rows } = await this.ctx.pool.query(
       `INSERT INTO bridge_executors (
-         executor_id, last_seen_at, active_runs, max_concurrent, status, updated_at
-       ) VALUES ($1, NOW(), $2, $3, $4, NOW())
+         executor_id, last_seen_at, active_runs, max_concurrent, status,
+         pid, runner, bridge_version, updated_at
+       ) VALUES ($1, NOW(), $2, $3, $4, $5, $6, $7, NOW())
        ON CONFLICT (executor_id) DO UPDATE SET
          last_seen_at = NOW(),
          active_runs = EXCLUDED.active_runs,
          max_concurrent = EXCLUDED.max_concurrent,
          status = EXCLUDED.status,
+         pid = COALESCE(EXCLUDED.pid, bridge_executors.pid),
+         runner = COALESCE(EXCLUDED.runner, bridge_executors.runner),
+         bridge_version = COALESCE(EXCLUDED.bridge_version, bridge_executors.bridge_version),
          updated_at = NOW()
-       RETURNING executor_id, status, active_runs, max_concurrent, last_seen_at`,
-      [body.executorId, body.activeRuns, body.maxConcurrent, body.status],
+       RETURNING executor_id, status, active_runs, max_concurrent, pid, runner, bridge_version, last_seen_at`,
+      [
+        body.executorId,
+        body.activeRuns,
+        body.maxConcurrent,
+        body.status,
+        body.pid ?? null,
+        body.runner ?? null,
+        body.bridgeVersion ?? null,
+      ],
     )
     const row = rows[0]!
     return {
@@ -234,6 +246,9 @@ export class HandoffDomain {
       status: row.status as BridgeExecutorHeartbeatResponse['status'],
       activeRuns: Number(row.active_runs ?? 0),
       maxConcurrent: Math.max(1, Number(row.max_concurrent ?? 3)),
+      pid: row.pid !== null && row.pid !== undefined ? Number(row.pid) : null,
+      runner: row.runner ? String(row.runner) : null,
+      bridgeVersion: row.bridge_version ? String(row.bridge_version) : null,
       lastSeenAt: toIso(row.last_seen_at),
     }
   }
@@ -241,22 +256,26 @@ export class HandoffDomain {
   async recordPassiveExecutorPresence(input: ExecutorPresenceInput): Promise<void> {
     const id = input.executorId.trim().slice(0, 128)
     if (!id) return
+    const pid =
+      input.pid !== undefined && Number.isInteger(input.pid) && input.pid > 0 ? input.pid : null
     try {
       await this.ctx.pool.query(
         `INSERT INTO bridge_executors (
-           executor_id, last_seen_at, active_runs, max_concurrent, status, updated_at
-         ) VALUES ($1, NOW(), COALESCE($2, 0), COALESCE($3, 3), COALESCE($4, 'online'), NOW())
+           executor_id, last_seen_at, active_runs, max_concurrent, status, pid, updated_at
+         ) VALUES ($1, NOW(), COALESCE($2, 0), COALESCE($3, 3), COALESCE($4, 'online'), $5, NOW())
          ON CONFLICT (executor_id) DO UPDATE SET
            last_seen_at = NOW(),
            active_runs = COALESCE($2, bridge_executors.active_runs),
            max_concurrent = COALESCE($3, bridge_executors.max_concurrent),
            status = COALESCE($4, CASE WHEN bridge_executors.status = 'offline' THEN 'online' ELSE bridge_executors.status END),
+           pid = COALESCE($5, bridge_executors.pid),
            updated_at = NOW()`,
         [
           id,
           input.activeRuns !== undefined ? Math.max(0, Math.trunc(input.activeRuns)) : null,
           input.maxConcurrent !== undefined ? Math.max(1, Math.trunc(input.maxConcurrent)) : null,
           input.status ?? null,
+          pid,
         ],
       )
     } catch {
@@ -267,21 +286,25 @@ export class HandoffDomain {
   async recordExecutorPresenceTx(client: PoolClient, input: ExecutorPresenceInput): Promise<void> {
     const id = input.executorId.trim().slice(0, 128)
     if (!id) return
+    const pid =
+      input.pid !== undefined && Number.isInteger(input.pid) && input.pid > 0 ? input.pid : null
     await client.query(
       `INSERT INTO bridge_executors (
-         executor_id, last_seen_at, active_runs, max_concurrent, status, updated_at
-       ) VALUES ($1, NOW(), COALESCE($2, 0), COALESCE($3, 3), COALESCE($4, 'online'), NOW())
+         executor_id, last_seen_at, active_runs, max_concurrent, status, pid, updated_at
+       ) VALUES ($1, NOW(), COALESCE($2, 0), COALESCE($3, 3), COALESCE($4, 'online'), $5, NOW())
        ON CONFLICT (executor_id) DO UPDATE SET
          last_seen_at = NOW(),
          active_runs = COALESCE($2, bridge_executors.active_runs),
          max_concurrent = COALESCE($3, bridge_executors.max_concurrent),
          status = COALESCE($4, CASE WHEN bridge_executors.status = 'offline' THEN 'online' ELSE bridge_executors.status END),
+         pid = COALESCE($5, bridge_executors.pid),
          updated_at = NOW()`,
       [
         id,
         input.activeRuns !== undefined ? Math.max(0, Math.trunc(input.activeRuns)) : null,
         input.maxConcurrent !== undefined ? Math.max(1, Math.trunc(input.maxConcurrent)) : null,
         input.status ?? null,
+        pid,
       ],
     )
   }

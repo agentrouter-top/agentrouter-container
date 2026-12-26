@@ -40,6 +40,7 @@ import { UsageReportDomain } from './domains/billing/usage-report-repo.ts'
 import { WalletHoldsDomain } from './domains/billing/wallet-holds-repo.ts'
 import { WalletDomain } from './domains/billing/wallet-repo.ts'
 import { HandoffDomain } from './domains/handoff/handoff-repo.ts'
+import { OperatorControlPlaneFacade } from './domains/operator/index.ts'
 import { AnnotationsDomain } from './domains/projects/annotations-repo.ts'
 import { CardsDomain } from './domains/projects/cards-repo.ts'
 import { EventsDomain } from './domains/projects/events-repo.ts'
@@ -116,6 +117,7 @@ export class ContainerStore {
   readonly treeCrud: TreeCrudDomain
   readonly treeTrash: TreeTrashDomain
   readonly externalRefs: ExternalRefsDomain
+  readonly operator: OperatorControlPlaneFacade
   private readonly signalsIntakeDomain: SignalsIntakeDomain
   private readonly approvalCallbacksDomain: ApprovalCallbacksDomain
 
@@ -332,6 +334,7 @@ export class ContainerStore {
     this.treeCrud = new TreeCrudDomain(ctx)
     this.treeTrash = new TreeTrashDomain(ctx)
     this.externalRefs = new ExternalRefsDomain(ctx)
+    this.operator = new OperatorControlPlaneFacade(ctx, this.entitlementsService)
     this.signalsIntakeDomain = new SignalsIntakeDomain(ctx)
     this.approvalCallbacksDomain = new ApprovalCallbacksDomain(ctx)
   }

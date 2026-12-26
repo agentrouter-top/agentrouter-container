@@ -170,6 +170,7 @@ export interface RuntimeConfig {
   storageDir: string
   storage: StorageRuntimeConfig
   bridgeToken: string
+  operatorToken?: string
   adminToken?: string
   authMode: AuthMode
   allowDevSelfTopup: boolean
@@ -218,6 +219,9 @@ export interface RuntimeConfig {
   delegationLevelOverride: DelegationLevel | null
   deliveryReleaseMode: DeliveryReleaseMode
   aiAccessGate: AiAccessGateConfig
+  accessGateEventsRetentionDays: number
+  accessGateEventsMaxRows: number
+  accessGateEventCoalesceMs: number
   executorAffinityGraceMs: number
   executorOnlineTtlMs: number
 }
@@ -838,7 +842,18 @@ export function loadRuntimeConfig(
     throw new Error('Missing required BRIDGE_TOKEN environment variable')
   }
 
+  const operatorToken = env.OPERATOR_TOKEN?.trim() || undefined
   const adminToken = env.ADMIN_TOKEN?.trim() || undefined
+  if (operatorToken && operatorToken === bridgeToken) {
+    throw new Error(
+      'SECURITY VIOLATION: OPERATOR_TOKEN must not equal BRIDGE_TOKEN (hard privilege separation required)',
+    )
+  }
+  if (adminToken && adminToken === bridgeToken) {
+    throw new Error(
+      'SECURITY VIOLATION: ADMIN_TOKEN must not equal BRIDGE_TOKEN (hard privilege separation required)',
+    )
+  }
   const allowDevSelfTopup = env.ALLOW_DEV_SELF_TOPUP === 'true'
   const publicBaseUrl =
     (env.PUBLIC_BASE_URL ?? env.PUBLIC_ORIGIN)?.trim()?.replace(/\/+$/, '') || undefined
@@ -1163,6 +1178,30 @@ export function loadRuntimeConfig(
     globalDailyTokenCap: parseNonNegCap('GLOBAL_DAILY_TOKEN_CAP', 0),
   }
 
+  const rawGateRetentionDays = parseOptionalEnvInt(env, 'ACCESS_GATE_EVENTS_RETENTION_DAYS')
+  const accessGateEventsRetentionDays = rawGateRetentionDays ?? 7
+  if (accessGateEventsRetentionDays < 1 || accessGateEventsRetentionDays > 30) {
+    throw new Error(
+      `Invalid ACCESS_GATE_EVENTS_RETENTION_DAYS="${accessGateEventsRetentionDays}" (expected integer 1..30)`,
+    )
+  }
+
+  const rawGateMaxRows = parseOptionalEnvInt(env, 'ACCESS_GATE_EVENTS_MAX_ROWS')
+  const accessGateEventsMaxRows = rawGateMaxRows ?? 50_000
+  if (accessGateEventsMaxRows < 1000 || accessGateEventsMaxRows > 500_000) {
+    throw new Error(
+      `Invalid ACCESS_GATE_EVENTS_MAX_ROWS="${accessGateEventsMaxRows}" (expected integer 1000..500000)`,
+    )
+  }
+
+  const rawGateCoalesceMs = parseOptionalEnvInt(env, 'ACCESS_GATE_EVENT_COALESCE_MS')
+  const accessGateEventCoalesceMs = rawGateCoalesceMs ?? 5_000
+  if (accessGateEventCoalesceMs < 0 || accessGateEventCoalesceMs > 60_000) {
+    throw new Error(
+      `Invalid ACCESS_GATE_EVENT_COALESCE_MS="${accessGateEventCoalesceMs}" (expected integer 0..60000)`,
+    )
+  }
+
   const executorAffinityGraceMs = parseNonNegCap('AR_EXECUTOR_AFFINITY_GRACE_MS', 4_000)
   if (executorAffinityGraceMs > 60_000) {
     throw new Error(
@@ -1265,6 +1304,7 @@ export function loadRuntimeConfig(
     storageDir,
     storage: storageConfig,
     bridgeToken,
+    operatorToken,
     adminToken,
     authMode,
     allowDevSelfTopup,
@@ -1313,6 +1353,9 @@ export function loadRuntimeConfig(
     delegationLevelOverride,
     deliveryReleaseMode,
     aiAccessGate,
+    accessGateEventsRetentionDays,
+    accessGateEventsMaxRows,
+    accessGateEventCoalesceMs,
     executorAffinityGraceMs,
     executorOnlineTtlMs,
   }

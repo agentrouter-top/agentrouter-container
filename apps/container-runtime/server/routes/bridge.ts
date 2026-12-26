@@ -122,6 +122,7 @@ export async function routeBridge(
           executorId: execMeta.executorId,
           activeRuns: execMeta.activeRuns,
           maxConcurrent: execMeta.maxConcurrent,
+          pid: execMeta.pid,
         })
       }
       const statusParam = url.searchParams.get('status')
@@ -524,12 +525,13 @@ export async function routeBridge(
     if (method === 'POST' && rest === '/worker-leases/acquire') {
       const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
       const result = await store.acquireWorkerDispatchLease(projectId, rawBody, {
-        dailyCapEvaluator: (subj, pid) =>
+        dailyCapEvaluator: (subj, pid, client) =>
           accessGate.evaluateDailyCapForLane(
             subj,
             pid,
             subj.startsWith('gst_'),
             config.operatorSubjects.includes(subj),
+            client,
           ),
       })
       await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
