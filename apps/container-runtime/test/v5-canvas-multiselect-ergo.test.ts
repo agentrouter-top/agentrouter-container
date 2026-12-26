@@ -344,9 +344,11 @@ describe('PR #92 · XuZhang V5 Spreadsheet Multi-Cell Selection & Cross-Viewer C
       const xlsx = await buildXlsxWorkbookBuffer([{ name: '报价表', rows, merges: ['A1:D1'] }])
       const host = new MiniElement('div', env.envRef)
       env.body.appendChild(host)
+      const r1Toasts: string[] = []
       const handle = await mountV5SpreadsheetViewer(host, {
         file: { id: 'f_sheet', filename: '报价表.xlsx' },
         fetchBuffer: async () => toArrayBuffer(xlsx),
+        onShowToast: (m: string) => r1Toasts.push(m),
       })
 
       // Pointer drag B3 -> D5
@@ -380,10 +382,15 @@ describe('PR #92 · XuZhang V5 Spreadsheet Multi-Cell Selection & Cross-Viewer C
       d5.dispatchEvent({ type: 'click', shiftKey: true })
       expect(handle.getDetailBarState().cellRef).toBe('C2:D5')
 
-      // Ctrl/Cmd+Click disjoint multi-range
+      // Ctrl/Cmd+Click disjoint multi-range + copy toast reports exact total cell count (not last-range dims)
       b3.click()
       d5.dispatchEvent({ type: 'click', ctrlKey: true })
       expect(handle.getDetailBarState().cellRef).toBe('B3, D5')
+      const scrollWrapEl = host.querySelector('.v5-sheet-scroll')!
+      scrollWrapEl.dispatchEvent({ type: 'keydown', key: 'c', ctrlKey: true })
+      await new Promise((r) => setTimeout(r, 15))
+      expect(env.copiedTexts[env.copiedTexts.length - 1]).toBe('调度引擎\n64,000')
+      expect(r1Toasts[r1Toasts.length - 1]).toContain('共 2 个单元格')
 
       // Column-letter click, Row-number click, Corner select-all
       host.querySelector('.v5-sheet-col-letters th[data-col-idx="2"]')?.click()
@@ -701,11 +708,12 @@ describe('PR #92 · XuZhang V5 Spreadsheet Multi-Cell Selection & Cross-Viewer C
       const allText = await pdfHandle.getFullTextAsync()
       for (let p = 1; p <= 15; p += 1) expect(allText).toContain(`PAGE_${p}_BODY`)
 
-      // Ctrl+Wheel zoom on PDF
+      // Ctrl+Wheel zoom on PDF & destroy mid-getFullTextAsync returns ''
       const pdfBefore = pdfHandle.getScale()
       pdfDesk.dispatchEvent({ type: 'wheel', ctrlKey: true, deltaY: -120 })
       expect(pdfHandle.getScale()).toBeGreaterThan(pdfBefore)
       pdfHandle.destroy()
+      expect(await pdfHandle.getFullTextAsync()).toBe('')
 
       // Ctrl+Wheel zoom on A4
       const a4Host = new MiniElement('div', env.envRef)
@@ -764,6 +772,9 @@ describe('PR #92 · XuZhang V5 Spreadsheet Multi-Cell Selection & Cross-Viewer C
     expect(css).toContain('#F4F1FC')
     expect(css).toContain('#4A429A')
     expect(css).toContain('.is-range-sel')
+    expect(css).toContain('.is-freeze-col1 tbody td[data-cell-col="0"].is-range-sel')
+    expect(css).toMatch(/\.v5-code-card-head\s*\{[^}]*user-select:\s*none/)
+    expect(css).toMatch(/\.v5-code-copy-btn\s*\{[^}]*user-select:\s*none/)
     expect(css).toContain('.v5-a4-code-copy-btn')
     expect(css).toContain('.v5-md-table-copy-btn')
   })

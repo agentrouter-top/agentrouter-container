@@ -295,7 +295,7 @@ export async function mountV5PdfViewer(
       const deskRect = typeof desk.getBoundingClientRect === 'function' ? desk.getBoundingClientRect() : null
       const wrapRect = typeof entry.wrapEl.getBoundingClientRect === 'function' ? entry.wrapEl.getBoundingClientRect() : null
       if (deskRect && wrapRect && deskRect.height > 0 && (wrapRect.height > 0 || wrapRect.bottom !== wrapRect.top)) {
-        isAboveViewport = wrapRect.bottom <= deskRect.top + 40 || (entry.pageNum < currentPageNum && wrapRect.top < deskRect.top)
+        isAboveViewport = wrapRect.bottom <= deskRect.top + 40 || wrapRect.top < deskRect.top
       } else {
         isAboveViewport = Number(entry.wrapEl.offsetTop || 0) + oldH <= curScrollTop + 40
       }
@@ -586,6 +586,7 @@ export async function mountV5PdfViewer(
         }
       }
     }
+    if (destroyed) return ''
     return pageEntries.map((e) => e.pageText).filter(Boolean).join('\n\n')
   }
 

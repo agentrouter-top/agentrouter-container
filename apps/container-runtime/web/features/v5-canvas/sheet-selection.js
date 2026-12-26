@@ -393,16 +393,17 @@ export function createSheetSelectionController({
     return true
   }
 
+  function formatCopyToast(payload) {
+    if (!payload.isMulti) return `已复制 ${payload.rangeRef} 单元格内容`
+    if (payload.ranges.length > 1) return `已复制 ${payload.rangeRef}（共 ${payload.cellCount} 个单元格）`
+    return `已复制 ${payload.rangeRef}（${payload.rowCount}×${payload.colCount} 单元格）`
+  }
+
   async function copySelection() {
     const payload = getSelectionPayload()
     if (!payload) return false
     const ok = await copyTextToClipboard(payload.text)
-    if (ok) {
-      onShowToast?.(
-        payload.isMulti ? `已复制 ${payload.rangeRef}（${payload.rowCount}×${payload.colCount} 单元格）` : `已复制 ${payload.rangeRef} 单元格内容`,
-        'ok',
-      )
-    }
+    if (ok) onShowToast?.(formatCopyToast(payload), 'ok')
     return ok
   }
 
@@ -420,6 +421,48 @@ export function createSheetSelectionController({
     if (rowNode) return { kind: 'row', r: Number(rowNode.dataset.rowHeader) }
     const cornerNode = closestAttrNode(hit, (n) => n.dataset?.sheetSelectAll === '1')
     return cornerNode ? { kind: 'all' } : null
+  }
+
+  function resolveClampedDragHit(fallbackTarget, clientX, clientY) {
+    if (typeof scrollWrap.getBoundingClientRect !== 'function' || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+      return resolveHit(fallbackTarget, clientX, clientY)
+    }
+    const box = scrollWrap.getBoundingClientRect()
+    if (!(box.width > 0 && box.height > 0)) return resolveHit(fallbackTarget, clientX, clientY)
+    const letterTr = table.querySelector?.('thead tr.v5-sheet-col-letters')
+    const letterH = Number(letterTr?.getBoundingClientRect?.().height || letterTr?.offsetHeight || 24)
+    const cornerEl = letterTr?.querySelector?.('.v5-row-corner')
+    const rowNumW = Number(cornerEl?.getBoundingClientRect?.().width || cornerEl?.offsetWidth || 44)
+    const sbRight = Math.max(18, (Number(scrollWrap.offsetWidth) || 0) - (Number(scrollWrap.clientWidth) || 0) + 4)
+    const sbBottom = Math.max(18, (Number(scrollWrap.offsetHeight) || 0) - (Number(scrollWrap.clientHeight) || 0) + 4)
+    let stickyTopH = letterH
+    const curScrollTop = Number(scrollWrap.scrollTop || 0)
+    if (curScrollTop > 0) {
+      for (const hTr of table.querySelectorAll?.('thead tr.v5-sheet-col-headers') || []) {
+        stickyTopH += Number(hTr.getBoundingClientRect?.().height || hTr.offsetHeight || 34)
+      }
+    } else {
+      for (const bTr of table.querySelectorAll?.('thead tr.v5-sheet-banner-row') || []) {
+        stickyTopH += Number(bTr.getBoundingClientRect?.().height || bTr.offsetHeight || 0)
+      }
+    }
+    const freezeExtraW = table.classList?.contains('is-freeze-col1') && Number(scrollWrap.scrollLeft || 0) > 0
+      ? Number(letterThs[0]?.getBoundingClientRect?.().width || 0)
+      : 0
+    const clampVal = (v, lo, hi) => (lo <= hi ? Math.max(lo, Math.min(hi, v)) : lo)
+    let px = clientX
+    let py = clientY
+    if (dragMode === 'col') {
+      px = clampVal(clientX, box.left + rowNumW + freezeExtraW + 4, box.right - sbRight)
+      py = box.top + Math.min(12, Math.max(4, letterH / 2))
+    } else if (dragMode === 'row') {
+      px = box.left + Math.min(20, Math.max(6, rowNumW / 2))
+      py = clampVal(clientY, box.top + stickyTopH + 4, box.bottom - sbBottom)
+    } else {
+      px = clampVal(clientX, box.left + rowNumW + freezeExtraW + 4, box.right - sbRight)
+      py = clampVal(clientY, box.top + stickyTopH + 4, box.bottom - sbBottom)
+    }
+    return resolveHit(null, px, py) || resolveHit(fallbackTarget, clientX, clientY)
   }
 
   function extendDragToHit(hit) {
@@ -446,12 +489,14 @@ export function createSheetSelectionController({
     const box = scrollWrap.getBoundingClientRect()
     if (!(box.width > 0 && box.height > 0)) return
     const { x, y } = lastPointerPos
-    const speed = (d) => Math.round(EDGE_SCROLL_MIN_PX + (1 - Math.max(0, d) / EDGE_SCROLL_ZONE_PX) * (EDGE_SCROLL_MAX_PX - EDGE_SCROLL_MIN_PX))
-    const dy = y < box.top + EDGE_SCROLL_ZONE_PX ? -speed(y - box.top) : y > box.bottom - EDGE_SCROLL_ZONE_PX ? speed(box.bottom - y) : 0
-    const dx = x < box.left + EDGE_SCROLL_ZONE_PX ? -speed(x - box.left) : x > box.right - EDGE_SCROLL_ZONE_PX ? speed(box.right - x) : 0
+    const leftZone = Math.max(EDGE_SCROLL_ZONE_PX, 44)
+    const topZone = Math.max(EDGE_SCROLL_ZONE_PX, 36)
+    const speed = (d, zone = EDGE_SCROLL_ZONE_PX) => Math.round(EDGE_SCROLL_MIN_PX + (1 - Math.max(0, d) / zone) * (EDGE_SCROLL_MAX_PX - EDGE_SCROLL_MIN_PX))
+    const dy = y < box.top + topZone ? -speed(y - box.top, topZone) : y > box.bottom - EDGE_SCROLL_ZONE_PX ? speed(box.bottom - y) : 0
+    const dx = x < box.left + leftZone ? -speed(x - box.left, leftZone) : x > box.right - EDGE_SCROLL_ZONE_PX ? speed(box.right - x) : 0
     if (dx !== 0 || dy !== 0) {
       scrollWrap.scrollLeft += dx; scrollWrap.scrollTop += dy
-      extendDragToHit(resolveHit(null, x, y))
+      extendDragToHit(resolveClampedDragHit(null, x, y))
       if (typeof requestAnimationFrame === 'function') autoScrollRaf = requestAnimationFrame(stepEdgeAutoScroll)
     }
   }
@@ -492,7 +537,13 @@ export function createSheetSelectionController({
     const onMove = (me) => {
       if (!dragging) return
       lastPointerPos = { x: Number(me?.clientX) || 0, y: Number(me?.clientY) || 0 }
-      extendDragToHit(resolveHit(me?.target, me?.clientX, me?.clientY))
+      const rawHit = resolveHit(me?.target, me?.clientX, me?.clientY)
+      const hitMatchesMode = rawHit && (
+        (dragMode === 'cell' && rawHit.kind === 'cell') ||
+        (dragMode === 'col' && (rawHit.kind === 'col' || rawHit.kind === 'cell')) ||
+        (dragMode === 'row' && (rawHit.kind === 'row' || rawHit.kind === 'cell'))
+      )
+      extendDragToHit(hitMatchesMode ? rawHit : resolveClampedDragHit(me?.target, me?.clientX, me?.clientY))
       if (autoScrollRaf === null && typeof requestAnimationFrame === 'function') autoScrollRaf = requestAnimationFrame(stepEdgeAutoScroll)
     }
     const onUp = () => stopDrag()
@@ -599,10 +650,7 @@ export function createSheetSelectionController({
     const now = Date.now()
     if (now - lastCopyEventTs > 150) {
       lastCopyEventTs = now
-      onShowToast?.(
-        payload.isMulti ? `已复制 ${payload.rangeRef}（${payload.rowCount}×${payload.colCount} 单元格）` : `已复制 ${payload.rangeRef} 单元格内容`,
-        'ok',
-      )
+      onShowToast?.(formatCopyToast(payload), 'ok')
     }
   }
 
