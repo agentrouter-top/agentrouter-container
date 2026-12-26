@@ -17,13 +17,23 @@ export {
   serveDocxExportResponse,
 } from './streaming.ts'
 
+export interface SseCleanupOptions {
+  immediate?: boolean
+  restarting?: boolean
+  retryMs?: number
+  reason?: string
+}
+
+export type SseCleanupFn = (options?: boolean | SseCleanupOptions) => void
+
 export interface RouteContext {
   config: RuntimeConfig
   store: ContainerStore
   auth: AuthService
   accessGate: AiAccessGateService
   businessSyncReporter: StoreBusinessSyncReporter
-  activeSseCleanups: Set<(immediate?: boolean) => void>
+  activeSseCleanups: Set<SseCleanupFn>
+  getBuildHash: () => string
 }
 
 export interface CustomerRouteIdentity {

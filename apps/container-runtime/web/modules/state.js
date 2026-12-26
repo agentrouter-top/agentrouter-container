@@ -99,6 +99,8 @@ export const state = {
   sseReconnectAttempt: 0,
   sseReconnectNextRetryAt: null,
   sseRecoveredAt: null,
+  runtimeBuildHash: null,
+  availableUpdateBuildHash: null,
   backgroundTasks: [], // Array<{ taskId, primitive: 'swarm'|'teamwork'|'agent'|'cron', name, model, actionVerb, state, startedAt, updatedAt, clickable, swarm? }>
   swarmBoardState: null,
   crossProjectNotifications: [],

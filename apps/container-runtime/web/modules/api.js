@@ -1054,6 +1054,8 @@ export function connectProjectSse(
     onUsageStatus,
     onAnnotationEvent,
     onCanvasFocus,
+    onServerHello,
+    onServerRestarting,
     onStatusChange,
     onError,
     EventSourceImpl,
@@ -1063,18 +1065,25 @@ export function connectProjectSse(
   const ES = EventSourceImpl || globalThis.EventSource
   let currentCursor = Math.max(0, Number(afterSeq) || 0)
   let reconnectAttempt = 0
+  let gracefulRestartRetriesLeft = 0
   let hadDisconnect = false
   let reconnectTimer = null
   let closed = false
   let es = null
   let status = 'connecting'
 
+  function computeJitterMs(maxMs = 150) {
+    const rawRand = typeof randomFn === 'function' ? Number(randomFn()) : Math.random()
+    const r = Number.isFinite(rawRand) ? Math.min(1, Math.max(0, rawRand)) : 0.5
+    return Math.round(r * maxMs)
+  }
+
   function setStatus(nextStatus, meta = {}) {
     status = nextStatus
     onStatusChange?.(nextStatus, { cursor: currentCursor, ...meta })
   }
 
-  function openStream() {
+  function openStream({ silent = false } = {}) {
     if (closed || !ES) return
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
@@ -1090,7 +1099,9 @@ export function connectProjectSse(
     }
 
     const url = `/api/container/v1/projects/${encodeURIComponent(projectId)}/events/stream?cursor=${currentCursor}&afterSeq=${currentCursor}`
-    setStatus(reconnectAttempt > 0 ? 'reconnecting' : 'connecting', { attempt: reconnectAttempt })
+    if (!silent) {
+      setStatus(reconnectAttempt > 0 ? 'reconnecting' : 'connecting', { attempt: reconnectAttempt })
+    }
     const instance = new ES(url)
     es = instance
 
@@ -1099,8 +1110,55 @@ export function connectProjectSse(
       const recovered = hadDisconnect
       hadDisconnect = false
       reconnectAttempt = 0
+      gracefulRestartRetriesLeft = 0
       setStatus('connected', { attempt: 0, recovered })
     }
+
+    instance.addEventListener('server_hello', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        const data = JSON.parse(msg.data)
+        gracefulRestartRetriesLeft = 0
+        onServerHello?.(data)
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
+    instance.addEventListener('server_restarting', (msg) => {
+      if (closed || es !== instance) return
+      let data = {}
+      try {
+        data = JSON.parse(msg.data) || {}
+      } catch {
+        data = {}
+      }
+      onServerRestarting?.(data)
+      const rawRetry = Number(data?.retryMs)
+      const baseRetryMs = Number.isFinite(rawRetry)
+        ? Math.min(2000, Math.max(150, Math.round(rawRetry)))
+        : 300
+      const delayMs = baseRetryMs + computeJitterMs(150)
+      gracefulRestartRetriesLeft = 3
+      try {
+        instance.close()
+      } catch {
+        // ignore
+      }
+      if (es === instance) {
+        es = null
+      }
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer)
+      }
+      // Zero-flash silent handover: do NOT set hadDisconnect=true or emit 'reconnecting' yet
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null
+        if (!closed) {
+          openStream({ silent: true })
+        }
+      }, delayMs)
+    })
 
     instance.addEventListener('project_event', (msg) => {
       if (closed || es !== instance) return
@@ -1110,6 +1168,7 @@ export function connectProjectSse(
           currentCursor = evt.seq
         }
         reconnectAttempt = 0
+        gracefulRestartRetriesLeft = 0
         if (status !== 'connected') {
           const recovered = hadDisconnect
           hadDisconnect = false
@@ -1171,6 +1230,16 @@ export function connectProjectSse(
       if (es === instance) {
         es = null
       }
+      if (gracefulRestartRetriesLeft > 0) {
+        gracefulRestartRetriesLeft -= 1
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          if (!closed) {
+            openStream({ silent: true })
+          }
+        }, 400)
+        return
+      }
       hadDisconnect = true
       const delayMs = computeReconnectDelayMs(reconnectAttempt, randomFn)
       const nextRetryAt = Date.now() + delayMs
@@ -1190,6 +1259,7 @@ export function connectProjectSse(
 
   const close = () => {
     closed = true
+    gracefulRestartRetriesLeft = 0
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
@@ -1219,6 +1289,7 @@ export function connectProjectSse(
       clearTimeout(reconnectTimer)
       reconnectTimer = null
     }
+    gracefulRestartRetriesLeft = 0
     reconnectAttempt = 0
     openStream()
   }

@@ -2,12 +2,14 @@
 // and hardened static Web UI serving (`./domains/shared/static-web.ts`).
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { setTimeout as delay } from 'node:timers/promises'
 import { ZodError } from 'zod'
 import { AiAccessGateService } from './access-gate.ts'
 import { isAuthorizedOperator, type AuthService } from './auth.ts'
 import { StoreBusinessSyncReporter } from './business-sync.ts'
 import type { RuntimeConfig } from './config.ts'
-import { serveStaticWeb } from './domains/shared/static-web.ts'
+import { sha256Hex24 } from './domains/shared/css-bundler.ts'
+import { resolveRuntimeBuildHash, serveStaticWeb } from './domains/shared/static-web.ts'
 import { HttpError } from './errors.ts'
 import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
@@ -18,6 +20,7 @@ import {
   sendJson,
   type CustomerRouteIdentity,
   type RouteContext,
+  type SseCleanupFn,
 } from './routes/helpers.ts'
 import { tryRouteOperator } from './routes/operator.ts'
 import { tryRoutePersonalSpaceAndAliases } from './routes/personal-space.ts'
@@ -26,11 +29,20 @@ import { tryRouteAdminTelemetry, tryRoutePublicSignals } from './routes/signals.
 import { tryRouteAdminSpaces, tryRouteCustomerSpacesAndVault } from './routes/spaces.ts'
 import type { ContainerStore } from './store.ts'
 
+export interface GracefulStopOptions {
+  reason?: string
+  preStopDelayMs?: number
+  maxDrainMs?: number
+}
+
 export interface ContainerRuntimeServer {
   readonly server: Server
   readonly baseUrl: () => string
+  readonly getBuildHash: () => string
+  readonly isDraining: () => boolean
+  beginDrain: () => void
   start: () => Promise<string>
-  stop: () => Promise<void>
+  stop: (options?: GracefulStopOptions) => Promise<void>
 }
 
 export function createContainerRuntimeServer(options: {
@@ -50,8 +62,12 @@ export function createContainerRuntimeServer(options: {
     })
   const businessSyncReporter =
     options.businessSyncReporter ?? new StoreBusinessSyncReporter(store.pool, config)
-  const activeSseCleanups = new Set<(immediate?: boolean) => void>()
+  const activeSseCleanups = new Set<SseCleanupFn>()
   let boundUrl: string | null = null
+  let draining = false
+  let stopPromise: Promise<void> | null = null
+  const fallbackVersion = config.container?.version ?? '0.0.0'
+  let buildHash = sha256Hex24(Buffer.from(`||${fallbackVersion}`, 'utf8')).slice(0, 16)
 
   const ctx: RouteContext = {
     config,
@@ -60,6 +76,7 @@ export function createContainerRuntimeServer(options: {
     accessGate,
     businessSyncReporter,
     activeSseCleanups,
+    getBuildHash: () => buildHash,
   }
 
   const server = createServer((req, res) => {
@@ -72,6 +89,60 @@ export function createContainerRuntimeServer(options: {
       const method = (req.method ?? 'GET').toUpperCase()
       const pathname = url.pathname
 
+      if (method === 'GET' && pathname === '/api/live') {
+        sendJson(res, 200, {
+          ok: true,
+          live: true,
+          buildHash,
+          timestamp: new Date().toISOString(),
+        })
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/ready') {
+        if (draining) {
+          sendJson(res, 503, {
+            ok: false,
+            ready: false,
+            draining: true,
+            buildHash,
+            timestamp: new Date().toISOString(),
+          })
+          return
+        }
+        try {
+          if (typeof store.checkHealth === 'function') {
+            await store.checkHealth()
+          }
+          if (draining) {
+            sendJson(res, 503, {
+              ok: false,
+              ready: false,
+              draining: true,
+              buildHash,
+              timestamp: new Date().toISOString(),
+            })
+            return
+          }
+          sendJson(res, 200, {
+            ok: true,
+            ready: true,
+            buildHash,
+            timestamp: new Date().toISOString(),
+          })
+        } catch (err) {
+          sendJson(res, 503, {
+            ok: false,
+            ready: false,
+            draining,
+            buildHash,
+            error: err instanceof Error ? err.message : String(err),
+            timestamp: new Date().toISOString(),
+          })
+        }
+        return
+      }
+
       if (method === 'GET' && pathname === '/api/health') {
         try {
           await store.checkHealth()
@@ -80,12 +151,16 @@ export function createContainerRuntimeServer(options: {
             recipe: config.container.id,
             version: config.container.version,
             authMode: config.authMode,
+            buildHash,
+            draining,
             timestamp: new Date().toISOString(),
           })
         } catch (err) {
           sendJson(res, 503, {
             ok: false,
             recipe: config.container.id,
+            buildHash,
+            draining,
             error: err instanceof Error ? err.message : String(err),
           })
         }
@@ -228,8 +303,16 @@ export function createContainerRuntimeServer(options: {
       if (!boundUrl) throw new Error('Server is not started yet')
       return boundUrl
     },
+    getBuildHash: () => buildHash,
+    isDraining: () => draining,
+    beginDrain: () => {
+      draining = true
+    },
     start: async () => {
       if (boundUrl) return boundUrl
+      draining = false
+      stopPromise = null
+      buildHash = await resolveRuntimeBuildHash(config.webDir ?? '', fallbackVersion)
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject)
         server.listen(config.port, config.host, () => resolve())
@@ -240,14 +323,64 @@ export function createContainerRuntimeServer(options: {
       boundUrl = `http://${displayHost}:${addr.port}`
       return boundUrl
     },
-    stop: async () => {
-      for (const cleanup of [...activeSseCleanups]) {
-        cleanup(true)
-      }
-      activeSseCleanups.clear()
-      if (!boundUrl) return
-      boundUrl = null
-      await new Promise<void>((resolve) => server.close(() => resolve()))
+    stop: async (stopOptions?: GracefulStopOptions) => {
+      draining = true
+      if (stopPromise) return stopPromise
+
+      const reason =
+        typeof stopOptions?.reason === 'string' && stopOptions.reason.trim()
+          ? stopOptions.reason.trim()
+          : 'rolling_update'
+      const rawPreStop = stopOptions?.preStopDelayMs ?? config.shutdownPrestopDelayMs ?? 0
+      const preStopDelayMs =
+        typeof rawPreStop === 'number' && Number.isFinite(rawPreStop) && rawPreStop > 0
+          ? Math.floor(rawPreStop)
+          : 0
+      const rawMaxDrain = stopOptions?.maxDrainMs ?? config.shutdownMaxDrainMs ?? 15_000
+      const maxDrainMs =
+        typeof rawMaxDrain === 'number' && Number.isFinite(rawMaxDrain) && rawMaxDrain >= 0
+          ? Math.floor(rawMaxDrain)
+          : 15_000
+
+      stopPromise = (async () => {
+        if (boundUrl && preStopDelayMs > 0) {
+          await delay(preStopDelayMs)
+        }
+
+        for (const cleanup of [...activeSseCleanups]) {
+          cleanup({ immediate: true, restarting: true, retryMs: 300, reason })
+        }
+        activeSseCleanups.clear()
+
+        if (!boundUrl) return
+        boundUrl = null
+
+        await new Promise<void>((resolve) => {
+          let settled = false
+          const finish = () => {
+            if (settled) return
+            settled = true
+            if (drainTimer) clearTimeout(drainTimer)
+            resolve()
+          }
+          const drainTimer =
+            maxDrainMs > 0
+              ? setTimeout(() => {
+                  server.closeAllConnections?.()
+                  finish()
+                }, maxDrainMs)
+              : null
+          drainTimer?.unref?.()
+
+          server.close(() => finish())
+          server.closeIdleConnections?.()
+          if (maxDrainMs === 0) {
+            server.closeAllConnections?.()
+          }
+        })
+      })()
+
+      return stopPromise
     },
   }
 }

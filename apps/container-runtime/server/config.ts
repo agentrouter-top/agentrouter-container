@@ -183,6 +183,8 @@ export interface RuntimeConfig {
   maxProjectStorageBytes: number
   ssePollIntervalMs: number
   sseKeepaliveIntervalMs: number
+  shutdownPrestopDelayMs: number
+  shutdownMaxDrainMs: number
   storeTelemetryUrl: string | null
   storeTelemetryToken: string | null
   storeProjectId: string | null
@@ -1154,6 +1156,13 @@ export function loadRuntimeConfig(
     parseNonNegCap('AR_EXECUTOR_ONLINE_TTL_MS', 90_000),
   )
 
+  const defaultShutdownPrestopDelayMs = env.NODE_ENV === 'production' ? 5_000 : 0
+  const shutdownPrestopDelayMs = parseNonNegCap(
+    'SHUTDOWN_PRESTOP_DELAY_MS',
+    defaultShutdownPrestopDelayMs,
+  )
+  const shutdownMaxDrainMs = parseNonNegCap('SHUTDOWN_MAX_DRAIN_MS', 15_000)
+
   return {
     port,
     host,
@@ -1179,6 +1188,8 @@ export function loadRuntimeConfig(
     maxProjectStorageBytes,
     ssePollIntervalMs: Math.max(100, Number(env.SSE_POLL_INTERVAL_MS ?? '1000')),
     sseKeepaliveIntervalMs: Math.max(1000, Number(env.SSE_KEEPALIVE_INTERVAL_MS ?? '15000')),
+    shutdownPrestopDelayMs,
+    shutdownMaxDrainMs,
     storeTelemetryUrl,
     storeTelemetryToken,
     storeProjectId,
