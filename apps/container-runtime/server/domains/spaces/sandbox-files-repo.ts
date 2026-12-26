@@ -7,6 +7,7 @@ import {
   type BridgeExternalRefFileDescriptor,
   type BridgeSpaceOrganizeResponse,
   type BridgeSpaceOrganizeResultItem,
+  type DirectoryIndex,
   type ProjectEvent,
   type ProjectUsageSummary,
   type SandboxArea,
@@ -42,6 +43,7 @@ import {
   normalizePathWithoutAreaPrefix,
   resolveEffectiveBucket,
 } from './tree-taxonomy.ts'
+import { buildProjectDirectoryIndex } from './dir-index-builder.ts'
 
 function formatStorageQuotaLabel(bytes: number): string {
   const n = Math.max(0, Number(bytes || 0))
@@ -1273,13 +1275,20 @@ export class SandboxFilesDomain {
     files: SandboxFileDescriptor[]
     vault: { profile: VaultProfile; items: VaultItem[] } | null
     externalRefs?: BridgeExternalRefFileDescriptor[]
+    directoryIndex?: DirectoryIndex
   }> {
     const project = await this.ctx.getProjectOrThrow(projectId)
-    const files = (await this.listProjectFiles(projectId)).map((meta) => ({
+    const projectFiles = await this.listProjectFiles(projectId)
+    const files = projectFiles.map((meta) => ({
       ...meta,
       downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(project.id)}/sandbox/files/${encodeURIComponent(meta.id)}/content`,
     }))
     const externalRefs = (await this.ctx.listBridgeExternalRefDescriptors?.(project.id)) ?? []
+    const directoryIndex = buildProjectDirectoryIndex({
+      projectId: project.id,
+      files: projectFiles,
+      hideWorking: false,
+    })
 
     let vault: { profile: VaultProfile; items: VaultItem[] } | null = null
     if (project.mountedVaultProfileId) {
@@ -1297,7 +1306,7 @@ export class SandboxFilesDomain {
       }
     }
 
-    return { project, files, vault, externalRefs }
+    return { project, files, vault, externalRefs, directoryIndex }
   }
 
   async createPresignedProjectUpload(input: {

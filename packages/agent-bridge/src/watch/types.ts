@@ -5,6 +5,7 @@ import {
   type BridgeAgentProfileResponse,
   type CliStreamProfile,
   type ContainerDefinition,
+  type DirectoryIndex,
   type Project,
   type ProjectEvent,
   type SpecialistRoleProfile,
@@ -339,6 +340,7 @@ export interface ProjectWatchState {
   lastWorkerError: string | null
   transcriptCursors: Record<string, number>
   uploadHintState?: UploadSoftHintState
+  lastIndexedFilesSignature?: string | null
 }
 
 export interface RunnerTurnUsage {
@@ -709,6 +711,7 @@ export type PromptSyncResult = Omit<
     >
   > & {
     cloudMode?: boolean
+    directoryIndex?: DirectoryIndex | null
   }
 
 export interface StarterTemplateContextInfo {

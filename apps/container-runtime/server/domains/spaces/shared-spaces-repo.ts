@@ -15,6 +15,7 @@ import {
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { mapSandboxFile, mapSpaceFile } from '../shared/mappers.ts'
+import { buildProjectDirectoryIndex } from './dir-index-builder.ts'
 import { createProjectStorageQuotaError } from './sandbox-files-repo.ts'
 import {
   DANGEROUS_SPACE_EXTENSIONS,
@@ -482,6 +483,16 @@ export class SharedSpacesDomain {
     const shared = await this.listSharedSpaces(project.subject)
     const projectFiles = await this.ctx.listProjectFiles(projectId)
     const externalRefs = (await this.ctx.listBridgeExternalRefDescriptors?.(project.id)) ?? []
+    const directoryIndex = buildProjectDirectoryIndex({
+      projectId: project.id,
+      files: projectFiles,
+      hideWorking: false,
+      sharedCounts: {
+        sharedCustomer: shared.customerFiles.length,
+        sharedStudio: shared.studioFiles.length,
+        externalRefs: externalRefs.length,
+      },
+    })
     return {
       projectId: project.id,
       ownerSubject: project.subject,
@@ -489,6 +500,7 @@ export class SharedSpacesDomain {
       sharedCustomer: shared.customerFiles,
       projectFiles,
       externalRefs,
+      directoryIndex,
     }
   }
 

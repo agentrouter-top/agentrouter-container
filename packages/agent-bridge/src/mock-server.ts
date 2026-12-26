@@ -39,6 +39,8 @@ import {
   UpdateAnnotationRequestSchema,
   UpdateStudioStatusRequestSchema,
   UpsertVaultItemInputSchema,
+  assembleDirectoryIndex,
+  buildDirectoryIndexSignaturePayload,
   computeBillableTokens,
   evaluateUsageQuotaState,
   isProjectQuotaBlocked,
@@ -51,8 +53,11 @@ import {
   type CreditLedgerEntry,
   type DeliverableFileRef,
   type DeliveryReleaseMode,
+  type DirectoryIndex,
   type EventLane,
+  type IndexableProjectFile,
   type InteractiveCard,
+  type LifecycleBucket,
   type PaymentStatus,
   type Project,
   type ProjectAnnotation,
@@ -1158,12 +1163,13 @@ export class InMemoryContainerServer {
     }
 
     if (method === 'GET' && rest === '/sandbox') {
-      const projectFiles = [...this.files.values()]
+      const rawProjectFiles = [...this.files.values()]
         .filter(f => f.meta.projectId === project.id)
-        .map(f => ({
-          ...f.meta,
-          downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(project.id)}/sandbox/files/${encodeURIComponent(f.meta.id)}/content`,
-        }))
+        .map(f => f.meta)
+      const projectFiles = rawProjectFiles.map(meta => ({
+        ...meta,
+        downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(project.id)}/sandbox/files/${encodeURIComponent(meta.id)}/content`,
+      }))
 
       let vault: { profile: VaultProfile; items: VaultItem[] } | null = null
       if (project.mountedVaultProfileId) {
@@ -1174,7 +1180,8 @@ export class InMemoryContainerServer {
         }
       }
 
-      sendJson(res, 200, { project, files: projectFiles, vault })
+      const directoryIndex = buildMockDirectoryIndex(rawProjectFiles)
+      sendJson(res, 200, { project, files: projectFiles, vault, directoryIndex })
       return
     }
 
@@ -1188,12 +1195,18 @@ export class InMemoryContainerServer {
       const projectFiles = [...this.files.values()]
         .filter((f) => f.meta.projectId === project.id)
         .map((f) => f.meta)
+      const directoryIndex = buildMockDirectoryIndex(projectFiles, {
+        sharedCustomer: sharedCustomer.length,
+        sharedStudio: sharedStudio.length,
+        externalRefs: 0,
+      })
       sendJson(res, 200, {
         projectId: project.id,
         ownerSubject: project.subject,
         sharedStudio,
         sharedCustomer,
         projectFiles,
+        directoryIndex,
       })
       return
     }
@@ -2863,4 +2876,57 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
     'Content-Length': String(body.byteLength),
   })
   res.end(body)
+}
+
+const MOCK_INTERNAL_PROCESS_DIRS = new Set([
+  '00-facts', '01-governance', '01-specs', '02-domain', '02-modules', '03-reviews',
+  '04-build', 'doc-engineering', 'specialists', 'working-drafts', 'triage', 'scratch', 'tmp', 'logs',
+])
+const MOCK_CN_BUCKETS: Record<string, LifecycleBucket> = {
+  输入材料: 'input',
+  过程性材料: 'process',
+  输出材料: 'output',
+  最终材料: 'final',
+}
+const MOCK_FINAL_DIRS = new Set(['正式交付', '终稿', '最终版', '签审版', 'final', 'final-delivery'])
+const MOCK_FINAL_FILE_RE = /(?:终稿|终版|定稿|签审版|盖章版|正式版|FINAL)/i
+
+function classifyMockBucket(file: IndexableProjectFile): LifecycleBucket | 'pinned_readme' | 'hidden' {
+  const mime = String(file.mimeType ?? '').trim().toLowerCase()
+  const name = String(file.filename ?? '').trim()
+  const clean = String(file.path ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/^(?:inputs|working|deliverables)\//i, '')
+    .replace(/\/+$/, '')
+  if (mime.startsWith('audio/') || name.startsWith('.ar-') || /^voice\//i.test(clean) || clean.split('/').some((s) => s.startsWith('.ar-'))) {
+    return 'hidden'
+  }
+  if (clean.toLowerCase() === 'readme.md' || (name.toLowerCase() === 'readme.md' && !clean.includes('/'))) {
+    return 'pinned_readme'
+  }
+  if (file.lifecycleBucket) return file.lifecycleBucket
+  const seg0 = clean.split('/').filter(Boolean)[0] ?? ''
+  if (seg0 && seg0 in MOCK_CN_BUCKETS) return MOCK_CN_BUCKETS[seg0]!
+  if (MOCK_INTERNAL_PROCESS_DIRS.has(seg0.toLowerCase())) return 'process'
+  if (file.area === 'deliverables') {
+    return MOCK_FINAL_DIRS.has(seg0) || MOCK_FINAL_DIRS.has(seg0.toLowerCase()) || MOCK_FINAL_FILE_RE.test(name)
+      ? 'final'
+      : 'output'
+  }
+  return file.area === 'working' ? 'process' : 'input'
+}
+
+function buildMockDirectoryIndex(
+  files: readonly IndexableProjectFile[],
+  sharedCounts?: DirectoryIndex['sharedCounts'],
+): DirectoryIndex {
+  const payload = buildDirectoryIndexSignaturePayload(files)
+  const filesSignature = createHash('sha256').update(payload).digest('hex').slice(0, 24)
+  return assembleDirectoryIndex({
+    files,
+    filesSignature,
+    classifyBucket: classifyMockBucket,
+    sharedCounts,
+  })
 }

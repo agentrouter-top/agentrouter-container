@@ -48,18 +48,9 @@ function parseUploadHintState(raw: unknown): UploadSoftHintState | undefined {
     typeof rec.lastHintedSeq === 'number' && Number.isInteger(rec.lastHintedSeq) && rec.lastHintedSeq >= 0
       ? rec.lastHintedSeq
       : 0
-  const lastHintedAt =
-    typeof rec.lastHintedAt === 'string' && rec.lastHintedAt.trim().length > 0
-      ? rec.lastHintedAt.trim()
-      : null
-  const lastHintFingerprint =
-    typeof rec.lastHintFingerprint === 'string' && rec.lastHintFingerprint.trim().length > 0
-      ? rec.lastHintFingerprint.trim()
-      : null
-  const seenWatermarkAt =
-    typeof rec.seenWatermarkAt === 'string' && rec.seenWatermarkAt.trim().length > 0
-      ? rec.seenWatermarkAt.trim()
-      : null
+  const lastHintedAt = typeof rec.lastHintedAt === 'string' && rec.lastHintedAt.trim() ? rec.lastHintedAt.trim() : null
+  const lastHintFingerprint = typeof rec.lastHintFingerprint === 'string' && rec.lastHintFingerprint.trim() ? rec.lastHintFingerprint.trim() : null
+  const seenWatermarkAt = typeof rec.seenWatermarkAt === 'string' && rec.seenWatermarkAt.trim() ? rec.seenWatermarkAt.trim() : null
   const seenOverflowed = rec.seenOverflowed === true
   return {
     seenInputFileIds: boundedSeen,
@@ -183,6 +174,10 @@ export async function readWatchState(
     }
 
     const uploadHintState = parseUploadHintState(parsed.uploadHintState)
+    const lastIndexedFilesSignature =
+      typeof parsed.lastIndexedFilesSignature === 'string' && parsed.lastIndexedFilesSignature.trim()
+        ? parsed.lastIndexedFilesSignature.trim()
+        : null
 
     return {
       version: 1,
@@ -207,6 +202,7 @@ export async function readWatchState(
       lastWorkerError: typeof parsed.lastWorkerError === 'string' ? parsed.lastWorkerError : null,
       transcriptCursors,
       ...(uploadHintState ? { uploadHintState } : {}),
+      ...(lastIndexedFilesSignature ? { lastIndexedFilesSignature } : {}),
     }
   } catch {
     return null
@@ -288,10 +284,12 @@ export function mergeProjectWatchStates(
   const keepExistingWorker = existingWorkerMs > incomingWorkerMs
 
   const resetConv = Boolean(options?.resetConversation)
-  const mergedUploadHint = mergeUploadHintStates(
-    existing.uploadHintState,
-    incoming.uploadHintState,
-  )
+  const mergedUploadHint = mergeUploadHintStates(existing.uploadHintState, incoming.uploadHintState)
+  const mergedIndexedSig = resetConv
+    ? (incoming.lastIndexedFilesSignature ?? null)
+    : (keepExistingRun ? existing.lastIndexedFilesSignature : incoming.lastIndexedFilesSignature) ??
+      (keepExistingRun ? incoming.lastIndexedFilesSignature : existing.lastIndexedFilesSignature) ??
+      null
 
   return {
     version: 1,
@@ -315,6 +313,7 @@ export function mergeProjectWatchStates(
     lastWorkerError: keepExistingWorker ? existing.lastWorkerError : incoming.lastWorkerError,
     transcriptCursors: mergedCursors,
     ...(mergedUploadHint ? { uploadHintState: mergedUploadHint } : {}),
+    ...(mergedIndexedSig ? { lastIndexedFilesSignature: mergedIndexedSig } : {}),
   }
 }
 

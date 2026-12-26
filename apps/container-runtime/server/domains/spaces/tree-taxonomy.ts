@@ -3,7 +3,7 @@
 import {
   LIFECYCLE_BUCKETS,
   type LifecycleBucket,
-} from './tree-crud-schemas.ts'
+} from '@agentrouter-top/container-protocol'
 
 const VALID_BUCKET_SET = new Set<string>(LIFECYCLE_BUCKETS)
 
@@ -64,11 +64,18 @@ export type ProjectFileClassification = LifecycleBucket | 'pinned_readme' | 'hid
 
 /** Normalizes separators and strips leading slashes plus legacy area prefixes (`inputs/`, `working/`, `deliverables/`). */
 export function normalizePathWithoutAreaPrefix(rawPath: string): string {
-  return String(rawPath ?? '')
-    .replace(/\\/g, '/')
-    .replace(/^\/+/, '')
-    .replace(/^(?:inputs|working|deliverables)\//i, '')
-    .replace(/\/+$/, '')
+  const s = String(rawPath ?? '')
+  if (!s) return ''
+  let out = s.includes('\\') ? s.replace(/\\/g, '/') : s
+  if (out.charCodeAt(0) === 47) out = out.replace(/^\/+/, '')
+  const c0 = out.charCodeAt(0)
+  if (c0 === 105 || c0 === 73 || c0 === 119 || c0 === 87 || c0 === 100 || c0 === 68) {
+    out = out.replace(/^(?:inputs|working|deliverables)\//i, '')
+  }
+  if (out.length > 0 && out.charCodeAt(out.length - 1) === 47) {
+    out = out.replace(/\/+$/, '')
+  }
+  return out
 }
 
 /** Checks whether a file must be hidden from the customer left-rail tree (CONTRACT.md §2.3 step 1). */
@@ -77,25 +84,39 @@ export function isHiddenProjectFile(file: {
   path: string
   mimeType?: string | null
 }): boolean {
-  const mime = String(file.mimeType ?? '')
-    .trim()
-    .toLowerCase()
-  if (mime.startsWith('audio/')) return true
+  const rawMime = file.mimeType
+  if (rawMime) {
+    const c0 = rawMime.charCodeAt(0)
+    if ((c0 === 97 || c0 === 65) && rawMime.trim().toLowerCase().startsWith('audio/')) return true
+    if (c0 <= 32 && rawMime.trim().toLowerCase().startsWith('audio/')) return true
+  }
 
-  const cleanName = String(file.filename ?? '').trim()
-  if (cleanName.startsWith('.ar-')) return true
+  const rawName = String(file.filename ?? '')
+  if (rawName.startsWith('.ar-') || (rawName.charCodeAt(0) <= 32 && rawName.trim().startsWith('.ar-'))) {
+    return true
+  }
 
   const cleanPath = normalizePathWithoutAreaPrefix(file.path)
   if (!cleanPath) return false
-  if (/^voice\//i.test(cleanPath)) return true
+  const p0 = cleanPath.charCodeAt(0)
+  if ((p0 === 118 || p0 === 86) && /^voice\//i.test(cleanPath)) return true
 
-  const segments = cleanPath.split('/')
-  return segments.some((seg) => seg.startsWith('.ar-'))
+  if (!cleanPath.includes('.ar-')) return false
+  return cleanPath.split('/').some((seg) => seg.startsWith('.ar-'))
 }
 
 /** Checks whether a file is the pinned root `README.md` project brief (CONTRACT.md §2.3 step 1). */
 export function isPinnedReadmeFile(file: { filename: string; path: string }): boolean {
-  const cleanName = String(file.filename ?? '').trim().toLowerCase()
+  const name = String(file.filename ?? '').trim()
+  const lastChar = name.charCodeAt(name.length - 1)
+  // Fast exit: 99%+ of files are not README.md (must end with 'd'/'D' and have length 9)
+  if (name.length !== 9 || (lastChar !== 100 && lastChar !== 68)) {
+    const rawPath = String(file.path ?? '')
+    if (!rawPath.endsWith('md') && !rawPath.endsWith('MD') && !rawPath.endsWith('Md') && !rawPath.endsWith('mD')) {
+      return false
+    }
+  }
+  const cleanName = name.toLowerCase()
   const rawLower = String(file.path ?? '')
     .replace(/\\/g, '/')
     .replace(/^\/+/, '')
@@ -131,19 +152,26 @@ export function classifyProjectFileBucket(file: ClassifiableProjectFile): Projec
   }
 
   const cleanPath = normalizePathWithoutAreaPrefix(file.path)
-  const segments = cleanPath ? cleanPath.split('/').filter(Boolean) : []
-  const seg0 = segments[0] ?? ''
-  const seg0Lower = seg0.toLowerCase()
+  let seg0 = ''
+  if (cleanPath) {
+    const slashIdx = cleanPath.indexOf('/')
+    seg0 = slashIdx === -1 ? cleanPath : cleanPath.slice(0, slashIdx)
+  }
 
-  if (seg0 && seg0 in CHINESE_BUCKET_PREFIX_MAP) {
+  if (seg0 && seg0.charCodeAt(0) >= 0x4e00 && seg0 in CHINESE_BUCKET_PREFIX_MAP) {
     return CHINESE_BUCKET_PREFIX_MAP[seg0]!
   }
 
+  const seg0Lower = seg0 ? seg0.toLowerCase() : ''
   if (seg0Lower && seg0Lower in INTERNAL_PROCESS_DIR_LABELS) {
     return 'process'
   }
 
-  const area = String(file.area ?? '').trim().toLowerCase()
+  const rawArea = file.area
+  const area =
+    rawArea === 'inputs' || rawArea === 'working' || rawArea === 'deliverables'
+      ? rawArea
+      : String(rawArea ?? '').trim().toLowerCase()
   if (area === 'deliverables') {
     if (
       FINAL_ROOT_SEGMENTS.has(seg0) ||

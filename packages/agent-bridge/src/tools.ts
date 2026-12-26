@@ -15,6 +15,7 @@ import {
   BridgeSpacePatchEditSchema,
   CanvasActivityEventBodySchema,
   CardContributorSchema,
+  DIR_INDEX_LIMITS,
   DeliverableMatrixSchema,
   FileUpdatedEventBodySchema,
   InteractiveCardSchema,
@@ -25,11 +26,14 @@ import {
   TRIAGE_DECISIONS,
   TeamActivityEventBodySchema,
   VaultProposalItemSchema,
+  buildCompactDirectoryIndexSummary,
+  escapeUntrustedIndexLabel,
   estimateContainerPricing,
   resolveCliStreamProfile,
   validateContainerManifest,
   type BridgeExternalRefFileDescriptor,
   type CliStreamProfile,
+  type DirectoryIndex,
   type EventAttachment,
   type PostAgentEventInput,
 } from '@agentrouter-top/container-protocol'
@@ -504,6 +508,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         query: z.string().max(256).optional(),
         extensions: z.array(z.string().trim().min(1).max(32)).max(50).optional(),
         summaryOnly: z.boolean().default(false),
+        includeDirectoryIndexDetail: z.boolean().default(false),
         limit: z.number().int().min(1).max(500).optional(),
         offset: z.number().int().min(0).default(0),
       }),
@@ -558,6 +563,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         let sharedCustomer: SharedCustomerSpaceEntry[] = []
         let sharedStudio: SharedStudioSpaceEntry[] = []
         let externalRefs: ExternalRefSpaceEntry[] = []
+        let rawDirectoryIndex: DirectoryIndex | null = null
 
         const folderOf = (p: string): string => {
           const clean = p.replace(/\\/g, '/')
@@ -629,6 +635,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             updatedAt: f.updatedAt,
           }))
           externalRefs = (spaces.externalRefs ?? []).map(mapExternalRefEntry)
+          rawDirectoryIndex = spaces.directoryIndex ?? null
         } catch (err) {
           if (!(err instanceof BridgeHttpError && err.status === 404)) throw err
           const sb = await ctx.client.getSandbox(args.projectId)
@@ -647,6 +654,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             updatedAt: f.createdAt,
           }))
           externalRefs = (sb.externalRefs ?? []).map(mapExternalRefEntry)
+          rawDirectoryIndex = sb.directoryIndex ?? null
         }
 
         const folderFilter =
@@ -793,7 +801,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
               mb: bytesToMb(item.bytes),
             }))
 
-          return {
+          const baseSummary: Record<string, unknown> = {
             projectId: args.projectId,
             summaryOnly: true,
             totalFiles: allMatched.length,
@@ -804,6 +812,70 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             byFolder,
             largestFiles,
           }
+
+          const isUnfilteredProjectSummary =
+            (args.scope === 'all' || args.scope === 'project') &&
+            !args.area &&
+            !args.folder &&
+            !args.query &&
+            normalizedExts.length === 0
+
+          if (isUnfilteredProjectSummary && rawDirectoryIndex) {
+            if (args.includeDirectoryIndexDetail) {
+              return {
+                ...baseSummary,
+                directoryIndex: rawDirectoryIndex,
+              }
+            }
+
+            const MAX_SUMMARY_BYTES = DIR_INDEX_LIMITS.SUMMARY_ONLY_MAX_BYTES
+            for (const topCap of [3, 1, 0]) {
+              const candidate = {
+                ...baseSummary,
+                directoryIndex: buildCompactDirectoryIndexSummary(rawDirectoryIndex, topCap),
+              }
+              if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') < MAX_SUMMARY_BYTES) {
+                return candidate
+              }
+            }
+
+            // Extreme CJK long-path / dot-in-title stress fallback: trim verbose extension, folder & path
+            // labels while preserving exact numeric counts + `directoryIndex` strictly < 3 KB UTF-8.
+            const trimmedExtensions = byExtension.map((e) => ({
+              ...e,
+              extension: escapeUntrustedIndexLabel(e.extension, 16),
+            }))
+            const trimmedFolders = byFolder.map((f) => ({
+              ...f,
+              folder: escapeUntrustedIndexLabel(f.folder, 24),
+            }))
+            const trimmedLargest = largestFiles.map((item) => ({
+              ...item,
+              path: escapeUntrustedIndexLabel(item.path, 28),
+            }))
+            const compactDirIndex = buildCompactDirectoryIndexSummary(rawDirectoryIndex, 0)
+            for (const [extCap, listCap] of [
+              [10, 10],
+              [10, 6],
+              [6, 3],
+              [3, 1],
+              [3, 0],
+              [0, 0],
+            ] as const) {
+              const compactCandidate = {
+                ...baseSummary,
+                byExtension: trimmedExtensions.slice(0, extCap),
+                byFolder: trimmedFolders.slice(0, listCap),
+                largestFiles: trimmedLargest.slice(0, listCap),
+                directoryIndex: compactDirIndex,
+              }
+              if (Buffer.byteLength(JSON.stringify(compactCandidate), 'utf8') < MAX_SUMMARY_BYTES) {
+                return compactCandidate
+              }
+            }
+          }
+
+          return baseSummary
         }
 
         const totalMatched = allMatched.length

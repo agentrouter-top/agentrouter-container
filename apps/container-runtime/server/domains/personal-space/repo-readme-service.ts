@@ -2,12 +2,19 @@
 // Universal & domain-agnostic — ZERO hardcoded bidding-only metrics; 100% manual_release & pilot-safe.
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import type { Project, SandboxArea, SandboxFile } from '@agentrouter-top/container-protocol'
+import type { DirectoryIndex, Project, SandboxArea, SandboxFile } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import type { ContainerStore } from '../../store.ts'
 import { mapSandboxFile, toIso } from '../shared/mappers.ts'
 import { shouldHideWorkingArea, type ProjectAccessContext } from '../shared/types.ts'
+import {
+  README_DIR_INDEX_END,
+  README_DIR_INDEX_START,
+  buildProjectDirectoryIndex,
+  refreshMarkedReadmeDirectoryIndex,
+  renderReadmeDirectoryIndexBlock,
+} from '../spaces/dir-index-builder.ts'
 import { classifyPreviewKind } from './preview-classifier.ts'
 import {
   computeNextVersionLabel,
@@ -204,6 +211,12 @@ export function buildStarterReadmeMarkdown(input: {
     `| 启动方式 | ${isZeroFile ? '零资料直接立项' : '标准立项建仓'} |`,
     '| 初始版本 | `v0.1` |',
     '',
+    README_DIR_INDEX_START,
+    '## 资料目录索引（自动统计）',
+    '',
+    '当前仓库暂未收录项目资料文件，上传参考资料或生成工作文档后将在此自动汇总客观统计。',
+    README_DIR_INDEX_END,
+    '',
     '## 仓库文档',
     '',
     '- 尚无正式文档，请在右侧主对话中交代目标或从「个人空间」引入参考资料。',
@@ -221,30 +234,18 @@ export function buildGeneratedFallbackReadme(input: {
   project: Project
   visibleFiles: SandboxFile[]
   versions: RepoVersionItem[]
+  hideWorking?: boolean
+  directoryIndex?: DirectoryIndex
 }): string {
   const { project, visibleFiles, versions } = input
   const totalBytes = visibleFiles.reduce((sum, f) => sum + Number(f.bytes || 0), 0)
-
-  const dirCounts = new Map<string, { count: number; bytes: number }>()
-  for (const file of visibleFiles) {
-    const slashIdx = file.path.indexOf('/')
-    const groupName =
-      slashIdx > 0
-        ? file.path.slice(0, slashIdx)
-        : file.area === 'deliverables'
-          ? '交付成果'
-          : file.area === 'working'
-            ? '工作文档'
-            : '输入资料'
-    const entry = dirCounts.get(groupName) ?? { count: 0, bytes: 0 }
-    entry.count += 1
-    entry.bytes += Number(file.bytes || 0)
-    dirCounts.set(groupName, entry)
-  }
-
-  const sortedDirs = [...dirCounts.entries()]
-    .sort((a, b) => b[1].count - a[1].count)
-    .slice(0, 8)
+  const directoryIndex =
+    input.directoryIndex ??
+    buildProjectDirectoryIndex({
+      projectId: project.id,
+      files: visibleFiles,
+      hideWorking: Boolean(input.hideWorking),
+    })
 
   const docFiles = [...visibleFiles]
     .filter((f) => f.filename.toLowerCase() !== 'readme.md')
@@ -260,19 +261,8 @@ export function buildGeneratedFallbackReadme(input: {
     '',
     `当前工程仓库共收录 **${visibleFiles.length} 份文件**（合计 ${formatBytesHuman(totalBytes)}），状态为「${formatProjectStatusLabel(project.status)}」。`,
     '',
-    '## 仓库概览',
-    '',
-    '| 目录 / 分组 | 文件数量 | 体积 |',
-    '| --- | --- | --- |',
+    renderReadmeDirectoryIndexBlock(directoryIndex),
   ]
-
-  if (sortedDirs.length > 0) {
-    for (const [dirName, info] of sortedDirs) {
-      lines.push(`| ${escapeMdCell(dirName)} | ${info.count} 份 | ${formatBytesHuman(info.bytes)} |`)
-    }
-  } else {
-    lines.push('| 仓库根目录 | 0 份 | 0 B |')
-  }
 
   lines.push('', '## 仓库文档', '')
   if (docFiles.length > 0) {
@@ -309,6 +299,12 @@ export async function getProjectReadme(
   await ensureWorkspaceVersionsSchema(store.pool)
 
   const visibleFiles = await store.listProjectFiles(project.id, expectedAccess)
+  const hideWorking = shouldHideWorkingArea(project, expectedAccess)
+  const directoryIndex = buildProjectDirectoryIndex({
+    projectId: project.id,
+    files: visibleFiles,
+    hideWorking,
+  })
   const versionInfo = await listProjectRepoVersions(store, project.id, expectedAccess)
 
   const totalBytes = visibleFiles.reduce((sum, f) => sum + Number(f.bytes || 0), 0)
@@ -316,7 +312,8 @@ export async function getProjectReadme(
 
   if (readmeFile) {
     const { bytes } = await store.getFileForDownload(project.id, readmeFile.id, expectedAccess)
-    const markdown = Buffer.from(bytes).toString('utf8')
+    const rawMarkdown = Buffer.from(bytes).toString('utf8')
+    const markdown = refreshMarkedReadmeDirectoryIndex(rawMarkdown, directoryIndex)
     const latestReadmeVer =
       versionInfo.versions.find((v) => v.path.toLowerCase() === 'readme.md')?.version ??
       readmeFile.version ??
@@ -351,6 +348,8 @@ export async function getProjectReadme(
     project,
     visibleFiles,
     versions: versionInfo.versions,
+    hideWorking,
+    directoryIndex,
   })
 
   return {

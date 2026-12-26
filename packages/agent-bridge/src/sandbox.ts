@@ -9,6 +9,7 @@ import path from 'node:path'
 import type {
   BridgeExternalRefFileDescriptor,
   BridgeProjectSpacesResponse,
+  DirectoryIndex,
   LifecycleBucket,
   SandboxFileDescriptor,
   SharedSpaceScope,
@@ -97,6 +98,7 @@ export interface SyncSandboxResult {
   prunedExternalFiles?: SyncStateExternalFileEntry[]
   vaultItemsCount: number
   lastEventSeq: number
+  directoryIndex?: DirectoryIndex | null
 }
 
 const SYNC_STATE_FILENAME = '.ar-sync-state.json'
@@ -786,6 +788,7 @@ export async function syncProjectSandbox(
       prunedExternalFiles,
       vaultItemsCount,
       lastEventSeq: state.lastEventSeq,
+      directoryIndex: spaces?.directoryIndex ?? manifest.directoryIndex ?? null,
     }
   })
 }
