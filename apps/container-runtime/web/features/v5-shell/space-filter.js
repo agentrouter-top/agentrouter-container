@@ -1,6 +1,11 @@
-// Pure domain helpers for Dual-Space filtering & repository file grouping (`v5-shell`).
+// Pure domain helpers for Dual-Space filtering & multi-level repository directory trees (`v5-shell`).
 
 import { state } from '../../modules/state.js'
+
+const NATURAL_COLLATOR =
+  typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+    ? new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+    : { compare: (a, b) => String(a || '').localeCompare(String(b || '')) }
 
 export function normalizeSearchQuery(q) {
   return String(q || '').trim().toLowerCase()
@@ -12,40 +17,191 @@ export function getActiveEngineeringRepos(projects = state.projects) {
   )
 }
 
+function resolveRepoDirSegments(file, rawPath) {
+  const cleanRel = rawPath.replace(/^\/+/, '').replace(/^(?:inputs|deliverables|working)\//i, '')
+  const parts = cleanRel.split('/').filter(Boolean)
+  if (parts.length > 1) {
+    const dirParts = parts.slice(0, -1)
+    if (file.area === 'working' && dirParts[0] === 'working-drafts') {
+      return ['工作草稿', ...dirParts.slice(1)]
+    }
+    if (
+      file.area === 'deliverables' &&
+      (/^v\d+(?:\.\d+)*$/i.test(dirParts[0]) || dirParts[0] === 'deliverables')
+    ) {
+      return ['交付成稿', ...dirParts]
+    }
+    return dirParts
+  }
+  if (file.area === 'deliverables') return ['交付成稿']
+  if (file.area === 'working') return ['工作草稿']
+  return ['项目原件']
+}
+
+function finalizeTreeFolder(node, isTopLevel = false) {
+  node.folders.sort((a, b) => {
+    if (isTopLevel && a.isDeliverable !== b.isDeliverable) return a.isDeliverable ? -1 : 1
+    return NATURAL_COLLATOR.compare(a.name, b.name)
+  })
+  node.files.sort((a, b) =>
+    NATURAL_COLLATOR.compare(a.filename || a.path || '', b.filename || b.path || ''),
+  )
+
+  let total = node.files.length
+  for (const child of node.folders) {
+    finalizeTreeFolder(child, false)
+    total += child.totalFileCount
+  }
+  node.totalFileCount = total
+  return node
+}
+
 export function groupRepoFilesForTree(files = []) {
-  const groups = new Map()
+  const root = {
+    name: '',
+    path: '',
+    isDeliverable: false,
+    folders: [],
+    files: [],
+    totalFileCount: 0,
+  }
+  const folderMap = new Map()
+
   for (const file of Array.isArray(files) ? files : []) {
     if (!file || !file.id) continue
-    const rawPath = String(file.path || file.filename || '').replace(/\\/g, '/')
+    const rawPath = String(file.path || file.filename || '').replace(/\\/g, '/').trim()
     const fname = String(file.filename || rawPath.split('/').pop() || '').trim()
     if (!fname || fname.toLowerCase() === 'readme.md') continue
-    const cleanRel = rawPath.replace(/^(?:inputs|deliverables|working)\//i, '')
-    const parts = cleanRel.split('/').filter(Boolean)
-    let folderName
-    if (parts.length > 1) {
-      folderName = parts[0]
-    } else if (file.area === 'deliverables') {
-      folderName = '交付成稿'
-    } else if (file.area === 'working') {
-      folderName = '工作草稿'
-    } else {
-      folderName = '项目原件'
+
+    const dirSegments = resolveRepoDirSegments(file, rawPath)
+    let parent = root
+    let accPath = ''
+    for (let i = 0; i < dirSegments.length; i += 1) {
+      const seg = dirSegments[i]
+      accPath = accPath ? `${accPath}/${seg}` : seg
+      let folderNode = folderMap.get(accPath)
+      if (!folderNode) {
+        folderNode = {
+          name: seg,
+          path: accPath,
+          isDeliverable: i === 0 && (file.area === 'deliverables' || seg === '正式交付' || seg === '交付成稿'),
+          folders: [],
+          files: [],
+          totalFileCount: 0,
+        }
+        folderMap.set(accPath, folderNode)
+        parent.folders.push(folderNode)
+      }
+      if (i === 0 && file.area === 'deliverables') {
+        folderNode.isDeliverable = true
+      }
+      parent = folderNode
     }
-    if (!groups.has(folderName)) {
-      groups.set(folderName, {
-        name: folderName,
-        isDeliverable: file.area === 'deliverables',
-        files: [],
-      })
-    }
-    const g = groups.get(folderName)
-    if (file.area === 'deliverables') g.isDeliverable = true
-    g.files.push(file)
+    parent.files.push(file)
   }
-  return Array.from(groups.values()).sort((a, b) => {
-    if (a.isDeliverable !== b.isDeliverable) return a.isDeliverable ? 1 : -1
-    return a.name.localeCompare(b.name, 'zh-CN')
-  })
+
+  finalizeTreeFolder(root, true)
+  return root.folders
+}
+
+export function filterRepoTreeNodes(nodes = [], rawQuery = '') {
+  const q = normalizeSearchQuery(rawQuery)
+  if (!q) return Array.isArray(nodes) ? nodes : []
+
+  function prune(node, ancestorMatched) {
+    const selfMatched =
+      ancestorMatched ||
+      String(node.name || '').toLowerCase().includes(q) ||
+      String(node.path || '').toLowerCase().includes(q)
+
+    const matchedFiles = selfMatched
+      ? [...(node.files || [])]
+      : (node.files || []).filter((f) =>
+          `${f?.filename || ''} ${f?.path || ''}`.toLowerCase().includes(q),
+        )
+
+    const matchedFolders = []
+    for (const child of node.folders || []) {
+      const next = prune(child, selfMatched)
+      if (next) matchedFolders.push(next)
+    }
+
+    if (!selfMatched && matchedFiles.length === 0 && matchedFolders.length === 0) {
+      return null
+    }
+
+    const totalFileCount =
+      matchedFiles.length + matchedFolders.reduce((sum, sub) => sum + sub.totalFileCount, 0)
+
+    return {
+      ...node,
+      folders: matchedFolders,
+      files: matchedFiles,
+      totalFileCount,
+    }
+  }
+
+  const out = []
+  for (const node of Array.isArray(nodes) ? nodes : []) {
+    const pruned = prune(node, false)
+    if (pruned) out.push(pruned)
+  }
+  return out
+}
+
+export function buildPersonalFolderTreeNodes(groups = []) {
+  const roots = []
+  for (const grp of Array.isArray(groups) ? groups : []) {
+    if (!grp || !grp.folder) continue
+    const rootFolderName = String(grp.folder).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    const rootNode = {
+      name: rootFolderName,
+      path: rootFolderName,
+      folderKey: grp.folder,
+      folders: [],
+      files: [],
+      totalFileCount: 0,
+    }
+    const subMap = new Map()
+    const files = Array.isArray(grp.files) ? grp.files : []
+
+    for (const file of files) {
+      if (!file) continue
+      const rawPath = String(file.path || file.filename || '').replace(/\\/g, '/').replace(/^\/+/, '')
+      const prefix = `${rootFolderName}/`
+      const rel = rawPath.startsWith(prefix) ? rawPath.slice(prefix.length) : rawPath
+      const parts = rel.split('/').filter(Boolean)
+      const subDirs = parts.length > 1 ? parts.slice(0, -1) : []
+
+      let parent = rootNode
+      let accPath = rootFolderName
+      for (const seg of subDirs) {
+        accPath = `${accPath}/${seg}`
+        let sub = subMap.get(accPath)
+        if (!sub) {
+          sub = {
+            name: seg,
+            path: accPath,
+            folderKey: grp.folder,
+            folders: [],
+            files: [],
+            totalFileCount: 0,
+          }
+          subMap.set(accPath, sub)
+          parent.folders.push(sub)
+        }
+        parent = sub
+      }
+      parent.files.push(file)
+    }
+
+    finalizeTreeFolder(rootNode, false)
+    if (files.length === 0 && Number(grp.fileCount) > 0) {
+      rootNode.totalFileCount = Number(grp.fileCount)
+    }
+    roots.push(rootNode)
+  }
+  return roots
 }
 
 export function filterPersonalSpaceData(query, s = state) {

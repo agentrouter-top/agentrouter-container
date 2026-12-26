@@ -74,6 +74,7 @@ class MiniElement {
   hidden = false
   multiple = false
   focused = false
+  scrollTop = 0
   attributes = new Map<string, string>()
   dataset: Record<string, string> = {}
   style: Record<string, string> = {}
@@ -999,6 +1000,136 @@ describe('XuZhang V5 FE-1 Shell, IdentityDialog, Dual-Space Rail, Personal Space
       shell.mount()
       expect(env.doc.getElementById('v5-top-ctx-name')?.textContent).toBe(xssTitle)
       expect(env.doc.querySelectorAll('img')).toHaveLength(0)
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('7. Renders unmistakable folder vs leaf file hierarchy with chevron, duotone folder SVG, recursive guide-line containers, scroll-safe toggle, and Personal Space consistency (fbk_dc7e39cf8be5)', async () => {
+    const env = createV5TestEnv()
+    resetState()
+
+    const openFileSpy = vi.fn()
+    const repo = { id: 'prj_tree_1', title: '智算中心投标方案', latestVersion: 'v2.4', status: 'in_progress' }
+    state.projects = [repo]
+    syncChatAndPreviewProject({
+      project: repo,
+      files: [
+        { id: 'f_readme', area: 'working', path: 'README.md', filename: 'README.md' },
+        { id: 'f_deliv_1', area: 'deliverables', path: '正式交付/技术方案总稿_v2.4.docx', filename: '技术方案总稿_v2.4.docx' },
+        { id: 'f_draft_1', area: 'working', path: '工作草稿/目录结构与清点/00-项目资料目录全景.md', filename: '00-项目资料目录全景.md' },
+        { id: 'f_draft_2', area: 'working', path: '工作草稿/目录结构与清点/01-章节映射表.xlsx', filename: '01-章节映射表.xlsx' },
+        { id: 'f_ref_1', area: 'inputs', path: '参考资料/管控指引/规范.pdf', filename: '规范.pdf' },
+        { id: 'f_ref_2', area: 'inputs', path: '参考资料/评分细则.xlsx', filename: '评分细则.xlsx' },
+      ],
+    })
+    state.personalSpaceFiles = [
+      { id: 'ps_1', folder: '公司通用资质', path: '公司通用资质/2026年/ISO认证.pdf', filename: 'ISO认证.pdf', bytes: 4096 },
+      { id: 'ps_2', folder: '公司通用资质', path: '公司通用资质/营业执照.pdf', filename: '营业执照.pdf', bytes: 2048 },
+      { id: 'ps_loose', folder: '', path: '报价速查表.xlsx', filename: '报价速查表.xlsx', bytes: 1024 },
+    ]
+    state.personalSpaceGroups = [
+      {
+        folder: '公司通用资质',
+        fileCount: 2,
+        totalBytes: 6144,
+        files: [state.personalSpaceFiles[0], state.personalSpaceFiles[1]],
+      },
+    ]
+    state.personalSpaceLooseFiles = [state.personalSpaceFiles[2]]
+
+    try {
+      const shell = createV5ShellController(
+        { openFileInWorkspaceCanvas: openFileSpy },
+        { doc: env.doc, win: env.win },
+      )
+      shell.mount()
+
+      // 1. Pinned README.md is rendered as a distinct leaf item (file icon, no folder icon/chevron)
+      const readmeBtn = env.doc.querySelector('[data-tree-node="readme"]')!
+      expect(readmeBtn).toBeTruthy()
+      expect(readmeBtn.classList.contains('v5-tree-leaf-btn')).toBe(true)
+      expect(readmeBtn.querySelector('.v5-tree-file-ico')).toBeTruthy()
+      expect(readmeBtn.querySelector('.v5-tree-folder-ico')).toBeNull()
+      expect(readmeBtn.querySelector('.v5-tree-chevron-svg')).toBeNull()
+
+      // 2. Deliverable top-level folder (`正式交付`) defaults expanded with chevron + duotone folder SVG + guide-line children container
+      const delivFolderBtn = env.doc.querySelector('[data-folder="正式交付"]')!
+      expect(delivFolderBtn).toBeTruthy()
+      expect(delivFolderBtn.classList.contains('v5-tree-folder-btn')).toBe(true)
+      expect(delivFolderBtn.getAttribute('aria-expanded')).toBe('true')
+      expect(delivFolderBtn.querySelector('.v5-tree-chevron-svg')).toBeTruthy()
+      expect(delivFolderBtn.querySelector('.v5-tree-folder-ico')).toBeTruthy()
+      expect(delivFolderBtn.querySelector('.v5-tree-fnum')?.textContent).toBe('1')
+      const delivChildren = env.doc.querySelector('[data-folder-children="正式交付"]')!
+      expect(delivChildren).toBeTruthy()
+      expect(delivChildren.classList.contains('v5-tree-children')).toBe(true)
+
+      // Deliverable folder CAN be collapsed smoothly by clicking (fixing stuck-open deliverable bug)
+      const railBodyBefore = env.doc.getElementById('v5-rail-body')!
+      railBodyBefore.scrollTop = 128
+      delivFolderBtn.click()
+      expect(env.doc.querySelector('[data-folder="正式交付"]')?.getAttribute('aria-expanded')).toBe('false')
+      expect(env.doc.querySelector('[data-folder-children="正式交付"]')).toBeNull()
+      expect(openFileSpy).not.toHaveBeenCalled()
+      expect(env.doc.getElementById('v5-rail-body')?.scrollTop).toBe(128)
+
+      // 3. Multi-level nested folder (`工作草稿` -> `目录结构与清点` -> leaf files)
+      const draftFolderBtn = env.doc.querySelector('[data-folder="工作草稿"]')!
+      expect(draftFolderBtn.getAttribute('aria-expanded')).toBe('false')
+      expect(draftFolderBtn.querySelector('.v5-tree-fnum')?.textContent).toBe('2')
+
+      // Expand `工作草稿` -> reveals nested subfolder `目录结构与清点` inside `.v5-tree-children`
+      draftFolderBtn.click()
+      expect(env.doc.querySelector('[data-folder="工作草稿"]')?.getAttribute('aria-expanded')).toBe('true')
+      const draftSubBtn = env.doc.querySelector('[data-folder="工作草稿/目录结构与清点"]')!
+      expect(draftSubBtn).toBeTruthy()
+      expect(draftSubBtn.classList.contains('v5-tree-folder-btn')).toBe(true)
+      expect(draftSubBtn.classList.contains('is-subfolder')).toBe(true)
+      expect(draftSubBtn.querySelector('.v5-tree-folder-ico')).toBeTruthy()
+      expect(draftSubBtn.querySelector('.v5-tree-chevron-svg')).toBeTruthy()
+
+      // Expand subfolder `目录结构与清点` -> reveals nested `.v5-tree-children` with leaf files
+      draftSubBtn.click()
+      const nestedChildren = env.doc.querySelector('[data-folder-children="工作草稿/目录结构与清点"]')!
+      expect(nestedChildren).toBeTruthy()
+      const leafBtn = env.doc.querySelector('[data-file-id="f_draft_1"]')!
+      expect(leafBtn).toBeTruthy()
+      expect(leafBtn.classList.contains('v5-tree-leaf-btn')).toBe(true)
+      expect(leafBtn.querySelector('.v5-tree-file-ico')).toBeTruthy()
+      expect(leafBtn.querySelector('.v5-tree-folder-ico')).toBeNull()
+      expect(openFileSpy).not.toHaveBeenCalled()
+
+      // Clicking leaf file selects & activates it cleanly
+      leafBtn.click()
+      expect(openFileSpy).toHaveBeenCalledTimes(1)
+      expect(env.doc.querySelector('[data-file-id="f_draft_1"]')?.classList.contains('is-active')).toBe(true)
+
+      // 4. Personal Space uses the exact same crisp folder/file hierarchy & nested guide lines
+      state.activeSpace = 'personal'
+      shell.sync()
+      const psFolderBtn = env.doc.querySelector('[data-personal-folder="公司通用资质"]')!
+      expect(psFolderBtn).toBeTruthy()
+      expect(psFolderBtn.classList.contains('v5-tree-folder-btn')).toBe(true)
+      expect(psFolderBtn.querySelector('.v5-tree-chevron-svg')).toBeTruthy()
+      expect(psFolderBtn.querySelector('.v5-tree-folder-ico')).toBeTruthy()
+      expect(psFolderBtn.getAttribute('aria-expanded')).toBe('false')
+
+      // Expand Personal Space folder -> shows nested subfolder `2026年` + direct leaf `营业执照.pdf` inside `.v5-tree-children`
+      psFolderBtn.click()
+      expect(env.doc.querySelector('[data-personal-folder="公司通用资质"]')?.getAttribute('aria-expanded')).toBe('true')
+      expect(env.doc.querySelector('[data-folder-children="公司通用资质"]')).toBeTruthy()
+      expect(env.doc.querySelector('[data-folder="公司通用资质/2026年"]')?.classList.contains('v5-tree-folder-btn')).toBe(true)
+      const psLeaf = env.doc.querySelector('[data-personal-file-id="ps_2"]')!
+      expect(psLeaf.classList.contains('v5-tree-leaf-btn')).toBe(true)
+      expect(psLeaf.querySelector('.v5-tree-file-ico')).toBeTruthy()
+
+      // Loose personal file is rendered as a distinct leaf file
+      const psLooseLeaf = env.doc.querySelector('[data-personal-file-id="ps_loose"]')!
+      expect(psLooseLeaf.classList.contains('v5-tree-leaf-btn')).toBe(true)
+      expect(psLooseLeaf.querySelector('.v5-tree-file-ico')).toBeTruthy()
+
       shell.destroy()
     } finally {
       env.restore()

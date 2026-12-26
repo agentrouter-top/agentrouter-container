@@ -264,6 +264,179 @@ export function createDocMiniSvg(docOverride = null) {
   )
 }
 
+export function createTreeChevronSvg(docOverride = null) {
+  return svgEl(
+    'svg',
+    {
+      class: 'v5-tree-chevron-svg',
+      width: '10',
+      height: '10',
+      viewBox: '0 0 12 12',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.6',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    },
+    [svgEl('path', { d: 'M4.25 2.5L7.75 6L4.25 9.5' }, [], docOverride)],
+    docOverride,
+  )
+}
+
+export function createTreeFolderSvg(expanded = false, docOverride = null) {
+  const cls = `v5-tree-folder-ico${expanded ? ' is-open' : ''}`
+  if (expanded) {
+    return svgEl(
+      'svg',
+      {
+        class: cls,
+        width: '14',
+        height: '14',
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        'aria-hidden': 'true',
+      },
+      [
+        svgEl(
+          'path',
+          {
+            d: 'M1.75 4.25A1.5 1.5 0 0 1 3.25 2.75h2.85c.44 0 .86.2 1.15.54l.72.86h4.53a1.5 1.5 0 0 1 1.5 1.5v1.15H3.1c-.62 0-1.15.42-1.35 1.02V4.25z',
+            fill: '#E4DEF6',
+            stroke: '#5B4D96',
+            'stroke-width': '1.2',
+            'stroke-linejoin': 'round',
+          },
+          [],
+          docOverride,
+        ),
+        svgEl(
+          'path',
+          {
+            d: 'M1.8 7.55a1.25 1.25 0 0 1 1.23-1.05h10.42a1.1 1.1 0 0 1 1.08 1.34l-.92 4.22a1.45 1.45 0 0 1-1.42 1.14H3.18a1.38 1.38 0 0 1-1.38-1.38V7.55z',
+            fill: '#EDE9F8',
+            stroke: '#5B4D96',
+            'stroke-width': '1.25',
+            'stroke-linejoin': 'round',
+          },
+          [],
+          docOverride,
+        ),
+      ],
+      docOverride,
+    )
+  }
+
+  return svgEl(
+    'svg',
+    {
+      class: cls,
+      width: '14',
+      height: '14',
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      'aria-hidden': 'true',
+    },
+    [
+      svgEl(
+        'path',
+        {
+          d: 'M1.75 4.25A1.5 1.5 0 0 1 3.25 2.75h2.85c.44 0 .86.2 1.15.54l.72.86h4.78a1.5 1.5 0 0 1 1.5 1.5v6.05a1.5 1.5 0 0 1-1.5 1.5h-9.5a1.5 1.5 0 0 1-1.5-1.5V4.25z',
+          fill: '#EDE9F8',
+          stroke: '#5B4D96',
+          'stroke-width': '1.25',
+          'stroke-linejoin': 'round',
+        },
+        [],
+        docOverride,
+      ),
+      svgEl(
+        'path',
+        {
+          d: 'M2.15 6.05h11.7',
+          stroke: '#5B4D96',
+          'stroke-opacity': '0.24',
+          'stroke-width': '1',
+        },
+        [],
+        docOverride,
+      ),
+    ],
+    docOverride,
+  )
+}
+
+export function createTreeFileSvg(filename = '', docOverride = null) {
+  const name = String(filename || '').trim().toLowerCase()
+  const dot = name.lastIndexOf('.')
+  const ext = dot > 0 ? name.slice(dot) : ''
+
+  if (ext === '.xlsx' || ext === '.xls' || ext === '.csv') {
+    return svgEl(
+      'svg',
+      {
+        class: 'v5-tree-file-ico is-sheet',
+        width: '13',
+        height: '13',
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': '1.3',
+        'stroke-linejoin': 'round',
+        'aria-hidden': 'true',
+      },
+      [
+        svgEl('rect', { x: '2.75', y: '2.5', width: '10.5', height: '11', rx: '1.5' }, [], docOverride),
+        svgEl('path', { d: 'M2.75 6.1h10.5M2.75 9.7h10.5M6.8 6.1v7.4' }, [], docOverride),
+      ],
+      docOverride,
+    )
+  }
+
+  if (ext === '.pdf') {
+    return svgEl(
+      'svg',
+      {
+        class: 'v5-tree-file-ico is-pdf',
+        width: '13',
+        height: '13',
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': '1.3',
+        'stroke-linejoin': 'round',
+        'aria-hidden': 'true',
+      },
+      [
+        svgEl('path', { d: 'M3.75 2.25h5.35l3.15 3.15v8.35H3.75V2.25z' }, [], docOverride),
+        svgEl('path', { d: 'M9.1 2.25V5.4h3.15', 'stroke-linecap': 'round' }, [], docOverride),
+        svgEl('path', { d: 'M5.75 8.85h4.5M5.75 11.2h2.75', 'stroke-linecap': 'round' }, [], docOverride),
+      ],
+      docOverride,
+    )
+  }
+
+  return svgEl(
+    'svg',
+    {
+      class: 'v5-tree-file-ico',
+      width: '13',
+      height: '13',
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.3',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    },
+    [
+      svgEl('path', { d: 'M3.75 2.25h5.35l3.15 3.15v8.35H3.75V2.25z' }, [], docOverride),
+      svgEl('path', { d: 'M9.1 2.25V5.4h3.15M5.75 8.65h4.5M5.75 11.1h2.9', 'stroke-linecap': 'round' }, [], docOverride),
+    ],
+    docOverride,
+  )
+}
+
 export function createArchiveMiniSvg(docOverride = null) {
   return svgEl(
     'svg',
