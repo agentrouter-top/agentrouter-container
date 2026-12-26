@@ -35,21 +35,49 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+function buildSecretsToScrub(apiKey: string, baseUrl: string, endpoint: string): string[] {
+  const tokens = new Set<string>()
+  const add = (val: string | undefined | null) => {
+    const t = typeof val === 'string' ? val.trim() : ''
+    if (t.length >= 3) tokens.add(t)
+  }
+  add(apiKey)
+  add(baseUrl)
+  add(endpoint)
+  for (const candidate of [baseUrl, endpoint]) {
+    try {
+      const parsed = new URL(candidate)
+      add(parsed.origin)
+      add(parsed.host)
+      add(parsed.hostname)
+    } catch {
+      // ignore non-URL candidates
+    }
+  }
+  return [...tokens].sort((a, b) => b.length - a.length)
+}
+
 /**
- * Scrub any API keys, Bearer tokens, or sensitive credentials before surfacing or logging errors.
+ * Scrub any API keys, Bearer tokens, upstream origins/hosts, or sensitive URLs before logging/surfacing errors.
  */
 export function sanitizeAsrErrorText(raw: string, secrets: readonly string[] = []): string {
   let out = String(raw ?? '')
-  for (const secret of secrets) {
-    const trimmed = secret.trim()
-    if (!trimmed) continue
-    out = out.replace(new RegExp(escapeRegExp(trimmed), 'g'), '[REDACTED]')
+  const ordered = [...new Set(secrets.map((s) => s.trim()).filter(Boolean))].sort(
+    (a, b) => b.length - a.length,
+  )
+  for (const trimmed of ordered) {
+    out = out.replace(new RegExp(escapeRegExp(trimmed), 'gi'), '[REDACTED]')
+    const jsonEscaped = trimmed.replace(/\//g, '\\/')
+    if (jsonEscaped !== trimmed) {
+      out = out.replace(new RegExp(escapeRegExp(jsonEscaped), 'gi'), '[REDACTED]')
+    }
     const encoded = encodeURIComponent(trimmed)
     if (encoded && encoded !== trimmed) {
-      out = out.replace(new RegExp(escapeRegExp(encoded), 'g'), '[REDACTED]')
+      out = out.replace(new RegExp(escapeRegExp(encoded), 'gi'), '[REDACTED]')
     }
   }
   out = out
+    .replace(/\bhttps?:\\?\/\\?\/[^\s"'<>)}\]]+/gi, '[REDACTED_URL]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/\bsk-[A-Za-z0-9._-]{4,}/gi, '[REDACTED]')
     .replace(/\bauthorization\s*[:=]\s*[^\r\n,;}]+/gi, 'authorization=[REDACTED]')
@@ -150,7 +178,7 @@ export async function transcribeAudioWithProvider(
     ? AbortSignal.any([input.signal, timeoutSignal])
     : timeoutSignal
   const fetchFn = input.fetchImpl ?? globalThis.fetch
-  const secretsToScrub = [apiKey, input.baseUrl]
+  const secretsToScrub = buildSecretsToScrub(apiKey, input.baseUrl, endpoint)
 
   let response: Response
   try {
@@ -169,9 +197,9 @@ export async function transcribeAudioWithProvider(
       })
     }
     const rawMsg = err instanceof Error ? err.message : String(err)
-    const safeReason = sanitizeAsrErrorText(rawMsg, secretsToScrub)
+    void sanitizeAsrErrorText(rawMsg, secretsToScrub)
     throw new HttpError(502, 'asr_upstream_unreachable', '语音转写服务暂不可用，请稍后重试', {
-      reason: safeReason || 'network_error',
+      reason: 'network_error',
     })
   }
 
@@ -188,7 +216,7 @@ export async function transcribeAudioWithProvider(
   }
 
   if (!response.ok) {
-    const safeSnippet = sanitizeAsrErrorText(rawText, secretsToScrub)
+    void sanitizeAsrErrorText(rawText, secretsToScrub)
     if (response.status === 429) {
       throw new HttpError(
         503,
@@ -199,7 +227,6 @@ export async function transcribeAudioWithProvider(
     }
     throw new HttpError(502, 'asr_upstream_error', '语音转写服务返回异常，请稍后重试', {
       upstreamStatus: response.status,
-      ...(safeSnippet ? { upstreamDetail: safeSnippet } : {}),
     })
   }
 

@@ -629,4 +629,97 @@ describe('PR #95 · V5 Composer Microphone Button & Voice Dictation Controller',
 
     composer.destroy()
   })
+
+  it('prevents async MediaRecorder.onstop race on project switch and guards tone/disabled transitions mid-transcription (P1-2)', async () => {
+    vi.useFakeTimers()
+    const env = createVoiceTestEnv()
+
+    class AsyncStopMediaRecorder {
+      static isTypeSupported = (mime: string) => mime.startsWith('audio/webm')
+      state: 'inactive' | 'recording' = 'inactive'
+      mimeType: string
+      ondataavailable: ((evt: { data: Blob }) => void) | null = null
+      onstop: (() => void) | null = null
+      onerror: ((evt: unknown) => void) | null = null
+      constructor(_stream: unknown, opts?: { mimeType?: string }) {
+        this.mimeType = opts?.mimeType || 'audio/webm'
+      }
+      start() {
+        this.state = 'recording'
+      }
+      stop() {
+        if (this.state === 'inactive') return
+        this.state = 'inactive'
+        // Real Chromium/Edge fires ondataavailable + onstop asynchronously
+        setTimeout(() => {
+          this.ondataavailable?.({ data: new Blob([new Uint8Array(640).fill(7)], { type: this.mimeType }) })
+          this.onstop?.()
+        }, 40)
+      }
+    }
+    env.win.MediaRecorder = AsyncStopMediaRecorder as unknown as typeof env.win.MediaRecorder
+    vi.stubGlobal('MediaRecorder', AsyncStopMediaRecorder)
+
+    state.activeProjectId = 'prj_A'
+    state.chatProjectId = 'prj_A'
+    state.activeProject = { id: 'prj_A', title: 'Project A', status: 'in_progress' }
+    state.me = { authenticated: true, voiceTranscribeEnabled: true }
+
+    const transcribeSpy = vi.fn().mockResolvedValue({ text: '来自A项目的语音' })
+    const dock = createV5StreamDock({
+      doc: env.doc,
+      win: env.win,
+      storageOverride: env.storage,
+      transcribeVoice: transcribeSpy,
+    })!
+
+    const voiceBtn = dock.c3Composer!.voiceBtnEl
+
+    // 1. Record on Project A -> click Stop -> immediately switch to Project B BEFORE async onstop fires
+    voiceBtn.click()
+    await flushMicrotasks()
+    vi.advanceTimersByTime(1200)
+    voiceBtn.click() // stop() schedules async onstop in 40ms
+
+    state.activeProjectId = 'prj_B'
+    state.chatProjectId = 'prj_B'
+    state.activeProject = { id: 'prj_B', title: 'Project B', status: 'in_progress' }
+    dock.syncFromState()
+
+    // Now async onstop fires 40ms later: MUST NOT transcribe, MUST NOT lock Project B into transcribing!
+    vi.advanceTimersByTime(60)
+    await flushMicrotasks()
+
+    expect(transcribeSpy).not.toHaveBeenCalled()
+    expect(dock.c3Composer!.voiceDictation.getState()).toBe('idle')
+    expect(voiceBtn.dataset.voiceState).toBe('idle')
+    expect(voiceBtn.disabled).toBe(false)
+    expect(dock.c3Composer!.getValue()).toBe('')
+    expect(env.tracks[0]!.stop).toHaveBeenCalledTimes(1)
+
+    // 2. Switching C3 tone to 'feedback' mid-transcription aborts & NEVER mutates inputEl
+    let resolveLate!: (v: { text: string }) => void
+    transcribeSpy.mockImplementationOnce(
+      () =>
+        new Promise<{ text: string }>((resolve) => {
+          resolveLate = resolve
+        }),
+    )
+    voiceBtn.click()
+    await flushMicrotasks()
+    vi.advanceTimersByTime(1000)
+    voiceBtn.click()
+    vi.advanceTimersByTime(50)
+    await flushMicrotasks()
+    expect(dock.c3Composer!.voiceDictation.getState()).toBe('transcribing')
+
+    dock.c3Composer!.setTone('feedback', { bannerText: '反馈模式' })
+    expect(dock.c3Composer!.voiceDictation.getState()).toBe('idle')
+
+    resolveLate({ text: '过期转写内容' })
+    await flushMicrotasks()
+    expect(dock.c3Composer!.getValue()).toBe('')
+
+    dock.destroy()
+  })
 })

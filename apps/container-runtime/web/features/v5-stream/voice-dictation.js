@@ -328,8 +328,8 @@ export function createVoiceDictationController({
     const visible = canDisplayButton()
     const disabledNow = Boolean(isDisabled())
 
-    if ((!visible || disabledNow) && mode === 'recording') {
-      cancelRecording({ silent: true })
+    if ((!visible || disabledNow) && mode !== 'idle') {
+      cancelActive()
       return
     }
 
@@ -376,6 +376,10 @@ export function createVoiceDictationController({
   }
 
   async function submitTranscription(blob, mimeType, durationMs, projectId) {
+    if (destroyed || !isEnabled() || isDisabled() || getProjectId() !== projectId) {
+      if (mode !== 'idle') setMode('idle')
+      return
+    }
     const seq = (activeTranscribeSeq += 1)
     if (activeAbortController) {
       try {
@@ -402,7 +406,13 @@ export function createVoiceDictationController({
         signal: controller?.signal,
       })
 
-      if (destroyed || seq !== activeTranscribeSeq || getProjectId() !== projectId) {
+      if (
+        destroyed ||
+        seq !== activeTranscribeSeq ||
+        getProjectId() !== projectId ||
+        !isEnabled() ||
+        isDisabled()
+      ) {
         return
       }
       const text = typeof res?.text === 'string' ? res.text.trim() : ''
@@ -486,8 +496,10 @@ export function createVoiceDictationController({
     hideToast()
     captureInputSelection()
 
+    const sessionGen = activeTranscribeSeq
     const session = {
       projectId,
+      gen: sessionGen,
       initializing: true,
       finished: false,
       cancelled: false,
@@ -506,8 +518,17 @@ export function createVoiceDictationController({
       session.stream = stream
       session.initializing = false
 
-      if (destroyed || session.finished || session.cancelled) {
+      if (
+        destroyed ||
+        session.finished ||
+        session.cancelled ||
+        session.gen !== activeTranscribeSeq ||
+        getProjectId() !== session.projectId ||
+        !isEnabled() ||
+        isDisabled()
+      ) {
         stopMediaStreamTracks(session)
+        if (mode === 'recording') setMode('idle')
         return
       }
 
@@ -552,7 +573,14 @@ export function createVoiceDictationController({
           stopMediaStreamTracks(session)
         }
 
-        if (destroyed || session.cancelled) {
+        if (
+          destroyed ||
+          session.cancelled ||
+          session.gen !== activeTranscribeSeq ||
+          getProjectId() !== session.projectId ||
+          !isEnabled() ||
+          isDisabled()
+        ) {
           if (mode === 'recording') setMode('idle')
           return
         }
@@ -619,9 +647,11 @@ export function createVoiceDictationController({
   }
 
   function cancelActive() {
+    // Unconditionally bump generation so any pending async MediaRecorder.onstop or getUserMedia
+    // from a prior project/tone can never launch transcription or mutate the new context.
+    activeTranscribeSeq += 1
     cancelRecording({ silent: true })
     if (activeAbortController) {
-      activeTranscribeSeq += 1
       try {
         activeAbortController.abort()
       } catch {

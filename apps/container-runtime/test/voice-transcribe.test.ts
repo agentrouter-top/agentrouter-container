@@ -249,10 +249,20 @@ describe('PR #95 · MOSS Voice-to-Text ASR Substrate & Metered Input-Compute Bil
     expect(res2.completionTokens).toBe(15)
     expect(res2.totalTokens).toBe(105)
 
-    // 3. Key scrubbing in upstream 500 error body & sanitizeAsrErrorText
+    // 3. Key, origin, host & JSON-escaped URL scrubbing in upstream errors & network errors (P1-1)
+    const mockOrigin = new URL(mockAsr.baseUrl).origin
+    const mockHost = new URL(mockAsr.baseUrl).host
+    const jsonEscapedBase = mockAsr.baseUrl.replace(/\//g, '\\/')
     mockAsr.setHandler((_req, res) => {
-      res.writeHead(500, { 'Content-Type': 'text/plain' })
-      res.end(`upstream failed for Authorization: Bearer ${secretKey} api_key=${secretKey}`)
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          error: '401 Unauthorized',
+          auth: `Authorization: Bearer ${secretKey}`,
+          origin: `${mockOrigin}/audio`,
+          escaped: jsonEscapedBase,
+        }),
+      )
     })
     await expect(
       transcribeAudioWithProvider({
@@ -268,17 +278,50 @@ describe('PR #95 · MOSS Voice-to-Text ASR Substrate & Metered Input-Compute Bil
       const serialized = JSON.stringify({ message: err.message, details: err.details })
       expect(err.status).toBe(502)
       expect(err.code).toBe('asr_upstream_error')
+      expect(err.details).toEqual({ upstreamStatus: 401 })
       expect(serialized).not.toContain(secretKey)
       expect(serialized).not.toContain('sk-mock-secret')
+      expect(serialized).not.toContain(mockOrigin)
+      expect(serialized).not.toContain(mockHost)
+      expect(serialized).not.toContain(jsonEscapedBase)
       return true
     })
 
-    const scrubbed = sanitizeAsrErrorText(`Bearer ${secretKey} failed at ${mockAsr.baseUrl}`, [
-      secretKey,
-      mockAsr.baseUrl,
-    ])
+    // Network error with internal hostname MUST NOT leak hostname/port/key in 502 details
+    await expect(
+      transcribeAudioWithProvider({
+        baseUrl: 'https://secret-asr-internal-999.invalid:8443/v1',
+        apiKey: secretKey,
+        model: 'moss-transcribe-diarize-flash-2026-09-02',
+        audioBytes: new Uint8Array(512).fill(1),
+        mimeType: 'audio/webm',
+        filename: 'neterr.webm',
+        timeoutMs: 5000,
+        fetchImpl: async () => {
+          throw new Error(
+            `connect ECONNREFUSED secret-asr-internal-999.invalid:8443 with Bearer ${secretKey}`,
+          )
+        },
+      }),
+    ).rejects.toSatisfy((err: { status: number; code: string; message: string; details?: unknown }) => {
+      const serialized = JSON.stringify({ message: err.message, details: err.details })
+      expect(err.status).toBe(502)
+      expect(err.code).toBe('asr_upstream_unreachable')
+      expect(err.details).toEqual({ reason: 'network_error' })
+      expect(serialized).not.toContain('secret-asr-internal-999.invalid')
+      expect(serialized).not.toContain('8443')
+      expect(serialized).not.toContain(secretKey)
+      return true
+    })
+
+    const scrubbed = sanitizeAsrErrorText(
+      `Bearer ${secretKey} failed at ${mockOrigin}/audio and ${jsonEscapedBase}`,
+      [secretKey, mockAsr.baseUrl, mockOrigin, mockHost],
+    )
     expect(scrubbed).not.toContain(secretKey)
-    expect(scrubbed).not.toContain(mockAsr.baseUrl)
+    expect(scrubbed).not.toContain(mockOrigin)
+    expect(scrubbed).not.toContain(mockHost)
+    expect(scrubbed).not.toContain(jsonEscapedBase)
 
     // 4. Upstream timeout -> 504 asr_timeout
     mockAsr.setHandler(async (_req, res) => {
@@ -567,13 +610,22 @@ describe('PR #95 · MOSS Voice-to-Text ASR Substrate & Metered Input-Compute Bil
       expect(closedRes.status).toBe(409)
       expect(mockAsr.captures.length).toBe(callsBeforeGuards)
 
-      // 8. Upstream error echoing secret key -> 502 with scrubbed response
+      // 8. Upstream error echoing secret key, origin & JSON-escaped URL -> 502 with scrubbed response
       await runtime.store.pool.query(`UPDATE projects SET status = 'in_progress' WHERE id = $1`, [
         project.id,
       ])
+      const httpMockOrigin = new URL(mockAsr.baseUrl).origin
+      const httpEscapedBase = mockAsr.baseUrl.replace(/\//g, '\\/')
       mockAsr.setHandler((_req, res) => {
-        res.writeHead(500, { 'Content-Type': 'text/plain' })
-        res.end(`fatal provider error key=${secretKey}`)
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            error: '401 Unauthorized',
+            auth: `Bearer ${secretKey}`,
+            origin: `${httpMockOrigin}/audio`,
+            escaped: httpEscapedBase,
+          }),
+        )
       })
       const errRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/voice/transcribe`, {
         method: 'POST',
@@ -583,6 +635,11 @@ describe('PR #95 · MOSS Voice-to-Text ASR Substrate & Metered Input-Compute Bil
       expect(errRes.status).toBe(502)
       const errText = await errRes.text()
       expect(errText).not.toContain(secretKey)
+      expect(errText).not.toContain(httpMockOrigin)
+      expect(errText).not.toContain(httpEscapedBase)
+      expect(JSON.parse(errText)).toMatchObject({
+        error: { code: 'asr_upstream_error', details: { upstreamStatus: 401 } },
+      })
     },
   )
 
