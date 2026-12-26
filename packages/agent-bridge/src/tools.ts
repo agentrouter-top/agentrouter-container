@@ -28,6 +28,7 @@ import {
   estimateContainerPricing,
   resolveCliStreamProfile,
   validateContainerManifest,
+  type BridgeExternalRefFileDescriptor,
   type CliStreamProfile,
   type EventAttachment,
   type PostAgentEventInput,
@@ -210,6 +211,19 @@ async function writeFileAtomicSimple(destPath: string, bytes: Uint8Array): Promi
   const tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`
   await writeFile(tmpPath, bytes)
   await renameFileWithRetry(tmpPath, destPath)
+}
+
+function rethrowIfReadOnlyExternalRef(err: unknown): never {
+  if (err instanceof BridgeHttpError && err.status === 403 && err.code === 'readonly_external_ref') {
+    throw new BridgeHttpError(
+      403,
+      'readonly_external_ref',
+      '外部引用文件为只读挂载，禁止修改源文件；如需改动请先读取内容并复制到当前工程目录（via container_space_write）。 ' +
+        '(Read-only external reference [403 readonly_external_ref]: cannot modify mounted source files in place; copy into the active project if edits are needed.)',
+      err.details,
+    )
+  }
+  throw err
 }
 
 const DownloadLinkInputSchema = z.object({
@@ -481,10 +495,10 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
     defineTool(
       'container_space_list',
-      'Cloud-First Space listing with large-catalog intelligence: use summaryOnly=true first to inspect area/folder/extension breakdowns and largest files in <3 KB (even on 500–2,000+ file dumps), then filter selectively via query, extensions, folder, area, scope, and limit/offset pagination — zero local disk sync required.',
+      'Cloud-First Space listing with large-catalog intelligence: use summaryOnly=true first to inspect area/folder/extension breakdowns and largest files in <3 KB (even on 500–2,000+ file dumps), then filter selectively via query, extensions, folder, area, scope (including read-only external_ref mounts), and limit/offset pagination — zero local disk sync required.',
       z.object({
         projectId: z.string().min(1),
-        scope: z.enum(['all', 'project', 'shared_customer', 'shared_studio']).default('all'),
+        scope: z.enum(['all', 'project', 'shared_customer', 'shared_studio', 'external_ref']).default('all'),
         area: z.enum(['inputs', 'working', 'deliverables']).optional(),
         folder: z.string().max(256).optional(),
         query: z.string().max(256).optional(),
@@ -522,15 +536,55 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         }
         type SharedCustomerSpaceEntry = SharedSpaceEntryBase & { scope: 'shared_customer' }
         type SharedStudioSpaceEntry = SharedSpaceEntryBase & { scope: 'shared_studio' }
+        type ExternalRefSpaceEntry = {
+          fileId: string
+          refId: string
+          scope: 'external_ref'
+          readOnly: true
+          sourceKind: 'personal_space' | 'project'
+          sourceProjectId: string | null
+          mountName: string
+          mountRelPath: string
+          folder: string
+          path: string
+          filename: string
+          mimeType: string
+          bytes: number
+          sha256: string
+          downloadPath: string
+        }
 
         let projectFiles: ProjectSpaceEntry[] = []
         let sharedCustomer: SharedCustomerSpaceEntry[] = []
         let sharedStudio: SharedStudioSpaceEntry[] = []
+        let externalRefs: ExternalRefSpaceEntry[] = []
 
         const folderOf = (p: string): string => {
           const clean = p.replace(/\\/g, '/')
           const idx = clean.lastIndexOf('/')
           return idx > 0 ? clean.slice(0, idx) : ''
+        }
+
+        const mapExternalRefEntry = (ref: BridgeExternalRefFileDescriptor): ExternalRefSpaceEntry => {
+          const cleanRel = ref.mountRelPath.replace(/\\/g, '/')
+          const displayPath = `external/${ref.mountName}/${cleanRel}`
+          return {
+            fileId: ref.sourceFileId,
+            refId: ref.refId,
+            scope: 'external_ref',
+            readOnly: true,
+            sourceKind: ref.sourceKind,
+            sourceProjectId: ref.sourceProjectId ?? null,
+            mountName: ref.mountName,
+            mountRelPath: cleanRel,
+            folder: folderOf(displayPath),
+            path: displayPath,
+            filename: ref.filename,
+            mimeType: ref.mimeType,
+            bytes: ref.bytes,
+            sha256: ref.sha256,
+            downloadPath: ref.downloadPath,
+          }
         }
 
         try {
@@ -574,6 +628,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             description: f.description ?? null,
             updatedAt: f.updatedAt,
           }))
+          externalRefs = (spaces.externalRefs ?? []).map(mapExternalRefEntry)
         } catch (err) {
           if (!(err instanceof BridgeHttpError && err.status === 404)) throw err
           const sb = await ctx.client.getSandbox(args.projectId)
@@ -591,6 +646,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             uploadedBy: f.uploadedBy,
             updatedAt: f.createdAt,
           }))
+          externalRefs = (sb.externalRefs ?? []).map(mapExternalRefEntry)
         }
 
         const folderFilter =
@@ -652,10 +708,21 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
                 (f) => matchesFolder(f.path) && matchesQuery(f) && matchesExt(f.filename),
               )
             : []
+        const filteredExternalRefs =
+          args.scope === 'all' || args.scope === 'external_ref'
+            ? externalRefs.filter(
+                (f) =>
+                  (matchesFolder(f.path) ||
+                    matchesFolder(f.mountRelPath) ||
+                    matchesFolder(`${f.mountName}/${f.mountRelPath}`)) &&
+                  matchesQuery(f) &&
+                  matchesExt(f.filename),
+              )
+            : []
 
         const allMatched: Array<
-          ProjectSpaceEntry | SharedCustomerSpaceEntry | SharedStudioSpaceEntry
-        > = [...filteredProject, ...filteredSharedCustomer, ...filteredSharedStudio]
+          ProjectSpaceEntry | SharedCustomerSpaceEntry | SharedStudioSpaceEntry | ExternalRefSpaceEntry
+        > = [...filteredProject, ...filteredSharedCustomer, ...filteredSharedStudio, ...filteredExternalRefs]
 
         if (args.summaryOnly) {
           let totalBytes = 0
@@ -665,6 +732,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             deliverables: { count: 0, bytes: 0 },
             shared_customer: { count: 0, bytes: 0 },
             shared_studio: { count: 0, bytes: 0 },
+            ...(filteredExternalRefs.length > 0 ? { external_ref: { count: 0, bytes: 0 } } : {}),
           }
           const extAgg = new Map<string, { count: number; bytes: number }>()
           const folderAgg = new Map<string, { count: number; bytes: number }>()
@@ -719,6 +787,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
               fileId: item.fileId,
               scope: item.scope,
               ...(item.scope === 'project' ? { area: item.area } : {}),
+              ...(item.scope === 'external_ref' ? { readOnly: true as const, refId: item.refId } : {}),
               path: item.path,
               bytes: item.bytes,
               mb: bytesToMb(item.bytes),
@@ -750,14 +819,17 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         const pagedProject: ProjectSpaceEntry[] = []
         const pagedSharedCustomer: SharedCustomerSpaceEntry[] = []
         const pagedSharedStudio: SharedStudioSpaceEntry[] = []
+        const pagedExternalRefs: ExternalRefSpaceEntry[] = []
 
         for (const item of page) {
           if (item.scope === 'project') {
             pagedProject.push(item)
           } else if (item.scope === 'shared_customer') {
             pagedSharedCustomer.push(item)
-          } else {
+          } else if (item.scope === 'shared_studio') {
             pagedSharedStudio.push(item)
+          } else {
+            pagedExternalRefs.push(item)
           }
         }
 
@@ -769,6 +841,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           projectFiles: pagedProject,
           sharedCustomer: pagedSharedCustomer,
           sharedStudio: pagedSharedStudio,
+          externalRefs: pagedExternalRefs,
           totalCount: totalMatched,
           totalMatched,
           returned: page.length,
@@ -875,20 +948,24 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             Buffer.byteLength(cleanSummary ?? '', 'utf8')
           budget.recordSaved(saved)
         }
-        return ctx.client.writeSpaceFileText(args.projectId, {
-          area: args.area,
-          path: args.path,
-          filename: args.filename,
-          content: args.content,
-          mimeType: args.mimeType,
-          version: args.version,
-          expectedSha256: args.expectedSha256,
-          summary: cleanSummary,
-          agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
-          agentLabel: args.agentLabel,
-          waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
-          emitFileUpdatedEvent: args.emitFileUpdatedEvent,
-        })
+        try {
+          return await ctx.client.writeSpaceFileText(args.projectId, {
+            area: args.area,
+            path: args.path,
+            filename: args.filename,
+            content: args.content,
+            mimeType: args.mimeType,
+            version: args.version,
+            expectedSha256: args.expectedSha256,
+            summary: cleanSummary,
+            agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
+            agentLabel: args.agentLabel,
+            waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
+            emitFileUpdatedEvent: args.emitFileUpdatedEvent,
+          })
+        } catch (err) {
+          rethrowIfReadOnlyExternalRef(err)
+        }
       },
     ),
 
@@ -921,18 +998,22 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             Buffer.byteLength(cleanSummary ?? '', 'utf8')
           budget.recordSaved(saved)
         }
-        return ctx.client.patchSpaceFileText(args.projectId, args.fileId, {
-          edits: args.edits,
-          expectedSha256: args.expectedSha256,
-          createWorkingCopy: args.createWorkingCopy,
-          targetPath: args.targetPath,
-          version: args.version,
-          summary: cleanSummary,
-          agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
-          agentLabel: args.agentLabel,
-          waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
-          emitFileUpdatedEvent: args.emitFileUpdatedEvent,
-        })
+        try {
+          return await ctx.client.patchSpaceFileText(args.projectId, args.fileId, {
+            edits: args.edits,
+            expectedSha256: args.expectedSha256,
+            createWorkingCopy: args.createWorkingCopy,
+            targetPath: args.targetPath,
+            version: args.version,
+            summary: cleanSummary,
+            agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
+            agentLabel: args.agentLabel,
+            waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
+            emitFileUpdatedEvent: args.emitFileUpdatedEvent,
+          })
+        } catch (err) {
+          rethrowIfReadOnlyExternalRef(err)
+        }
       },
     ),
 
@@ -960,26 +1041,30 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             Buffer.byteLength(cleanSummary ?? '', 'utf8')
           budget.recordSaved(saved)
         }
-        return ctx.client.organizeProjectFiles(args.projectId, {
-          operations: args.operations,
-          summary: cleanSummary,
-          agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
-          agentLabel: args.agentLabel,
-          waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
-          emitEvent: args.emitEvent,
-        })
+        try {
+          return await ctx.client.organizeProjectFiles(args.projectId, {
+            operations: args.operations,
+            summary: cleanSummary,
+            agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
+            agentLabel: args.agentLabel,
+            waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
+            emitEvent: args.emitEvent,
+          })
+        } catch (err) {
+          rethrowIfReadOnlyExternalRef(err)
+        }
       },
     ),
 
     defineTool(
       'container_space_fetch_local',
-      'Selective local fetch for binary documents (DOCX, XLSX, PDF, images, media): supports single fileId OR batch fileIds (1–25 files fetched concurrently at concurrency 4), backed by a bounded content-addressed SHA-256 disk cache and copied safely into the disposable per-turn temp folder. Prefer container_space_read for text/Markdown/JSON/CSV.',
+      'Selective local fetch for binary documents (DOCX, XLSX, PDF, images, media): supports single fileId OR batch fileIds (1–25 files fetched concurrently at concurrency 4), including read-only external_ref mounts (explicit scope or auto-detected by fileId), backed by a bounded content-addressed SHA-256 disk cache deduplicated across projects and copied safely into the disposable per-turn temp folder. Prefer container_space_read for text/Markdown/JSON/CSV.',
       z
         .object({
           projectId: z.string().min(1),
           fileId: z.string().min(1).optional(),
           fileIds: z.array(z.string().min(1)).min(1).max(25).optional(),
-          scope: z.enum(['project', 'shared_customer', 'shared_studio']).default('project'),
+          scope: z.enum(['project', 'shared_customer', 'shared_studio', 'external_ref']).default('project'),
           filename: z.string().trim().min(1).max(260).optional(),
         })
         .refine((v) => Boolean(v.fileId || (v.fileIds && v.fileIds.length > 0)), {
@@ -997,12 +1082,24 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
         const fetchCache = getFetchDiskCache(ctx)
         const metaById = new Map<string, { filename: string; sha256: string; mimeType: string }>()
+        const externalRefByFileId = new Map<string, BridgeExternalRefFileDescriptor>()
 
         try {
           const spaces = await ctx.client.getProjectSpaces(args.projectId)
           if (args.scope === 'project') {
             for (const f of spaces.projectFiles) {
               metaById.set(f.id, { filename: f.filename, sha256: f.sha256, mimeType: f.mimeType })
+            }
+            for (const ref of spaces.externalRefs ?? []) {
+              if (!externalRefByFileId.has(ref.sourceFileId)) {
+                externalRefByFileId.set(ref.sourceFileId, ref)
+              }
+            }
+          } else if (args.scope === 'external_ref') {
+            for (const ref of spaces.externalRefs ?? []) {
+              if (!externalRefByFileId.has(ref.sourceFileId)) {
+                externalRefByFileId.set(ref.sourceFileId, ref)
+              }
             }
           } else {
             const pool =
@@ -1012,11 +1109,22 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             }
           }
         } catch (err) {
-          if (args.scope === 'project' && err instanceof BridgeHttpError && err.status === 404) {
+          if (
+            (args.scope === 'project' || args.scope === 'external_ref') &&
+            err instanceof BridgeHttpError &&
+            err.status === 404
+          ) {
             try {
               const sb = await ctx.client.getSandbox(args.projectId)
-              for (const f of sb.files) {
-                metaById.set(f.id, { filename: f.filename, sha256: f.sha256, mimeType: f.mimeType })
+              if (args.scope === 'project') {
+                for (const f of sb.files) {
+                  metaById.set(f.id, { filename: f.filename, sha256: f.sha256, mimeType: f.mimeType })
+                }
+              }
+              for (const ref of sb.externalRefs ?? []) {
+                if (!externalRefByFileId.has(ref.sourceFileId)) {
+                  externalRefByFileId.set(ref.sourceFileId, ref)
+                }
               }
             } catch {
               // Non-fatal: proceed directly to download without cached SHA-256 pre-lookup
@@ -1027,7 +1135,9 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
         interface FetchedLocalFile {
           fileId: string
-          scope: 'project' | 'shared_customer' | 'shared_studio'
+          scope: 'project' | 'shared_customer' | 'shared_studio' | 'external_ref'
+          readOnly?: true
+          refId?: string
           filename: string
           mimeType: string
           bytes: number
@@ -1041,7 +1151,32 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           fileId: string,
           overrideFilename?: string,
         ): Promise<FetchedLocalFile> => {
-          const meta = metaById.get(fileId)
+          let effectiveScope: 'project' | 'shared_customer' | 'shared_studio' | 'external_ref' =
+            args.scope
+          let extRef: BridgeExternalRefFileDescriptor | undefined
+
+          if (args.scope === 'external_ref') {
+            extRef = externalRefByFileId.get(fileId)
+            if (!extRef) {
+              throw new BridgeHttpError(
+                404,
+                'external_ref_not_found',
+                `Mounted external reference file not found in project ${args.projectId}: ${fileId}`,
+              )
+            }
+          } else if (
+            args.scope === 'project' &&
+            !metaById.has(fileId) &&
+            externalRefByFileId.has(fileId)
+          ) {
+            effectiveScope = 'external_ref'
+            extRef = externalRefByFileId.get(fileId)
+          }
+
+          const meta =
+            effectiveScope === 'external_ref' && extRef
+              ? { filename: extRef.filename, sha256: extRef.sha256, mimeType: extRef.mimeType }
+              : metaById.get(fileId)
           const rawSafeName = sanitizeSegment(overrideFilename || meta?.filename || `${fileId}.bin`)
           const safeName = rawSafeName.startsWith('..') ? rawSafeName.replace(/^\.+/, '_') : rawSafeName
           const rawSafeFileDir = sanitizeSegment(fileId)
@@ -1056,7 +1191,10 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             if (cached.hit) {
               return {
                 fileId,
-                scope: args.scope,
+                scope: effectiveScope,
+                ...(effectiveScope === 'external_ref' && extRef
+                  ? { readOnly: true as const, refId: extRef.refId }
+                  : {}),
                 filename: safeName,
                 mimeType: meta?.mimeType || inferMimeType(safeName),
                 bytes: cached.bytes ?? 0,
@@ -1069,9 +1207,16 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           }
 
           const dl =
-            args.scope === 'project'
-              ? await ctx.client.downloadFile(args.projectId, fileId, expectedSha)
-              : await ctx.client.downloadSpaceFile(fileId, expectedSha)
+            effectiveScope === 'external_ref' && extRef
+              ? await ctx.client.downloadExternalRefFile(
+                  args.projectId,
+                  extRef.refId,
+                  extRef.sourceFileId,
+                  expectedSha,
+                )
+              : effectiveScope === 'project'
+                ? await ctx.client.downloadFile(args.projectId, fileId, expectedSha)
+                : await ctx.client.downloadSpaceFile(fileId, expectedSha)
 
           await writeFileAtomicSimple(localPath, dl.bytes)
           await fetchCache.put(dl.sha256, dl.bytes).catch(() => {
@@ -1080,7 +1225,10 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
           return {
             fileId,
-            scope: args.scope,
+            scope: effectiveScope,
+            ...(effectiveScope === 'external_ref' && extRef
+              ? { readOnly: true as const, refId: extRef.refId }
+              : {}),
             filename: safeName,
             mimeType: dl.contentType || meta?.mimeType || inferMimeType(safeName),
             bytes: dl.bytes.byteLength,

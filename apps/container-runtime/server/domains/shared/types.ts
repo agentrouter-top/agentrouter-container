@@ -9,6 +9,7 @@ import type {
   BillingMemberStatus,
   BillingMode,
   BillingSubscription,
+  BridgeExternalRefFileDescriptor,
   CardResponseAction,
   ContainerDefinition,
   CreditAccount,
@@ -368,6 +369,26 @@ export interface StoreDomainContext {
     latestSeq: number,
     executorId?: string | null,
   ): Promise<void>
+  listBridgeExternalRefDescriptors?(projectId: string): Promise<BridgeExternalRefFileDescriptor[]>
+  findMountedExternalRefFileById?(
+    projectId: string,
+    fileId: string,
+  ): Promise<{
+    refId: string
+    mountName: string
+    file: {
+      id: string
+      filename: string
+      path: string
+      relPathInMount: string
+      mimeType: string
+      bytes: number
+      sha256: string
+      storageRelPath: string
+      sourceKind: 'personal_space' | 'project'
+      sourceProjectId: string | null
+    }
+  } | null>
 }
 
 export const AI_TRIGGERING_CARD_ACTIONS = new Set<CardResponseAction>([

@@ -660,6 +660,49 @@ export function deriveUserMonogram(me) {
   return ch
 }
 
+export function createTreeActionSvg(name, size = 13, docOverride = null) {
+  const paths = {
+    upload: ['M8 10.5V2.8', 'M5.2 5.6L8 2.8l2.8 2.8', 'M2.5 10.5v2.2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2.2'],
+    'folder-plus': ['M2 4.3A1.3 1.3 0 0 1 3.3 3h2.8l1.2 1.4h5.4A1.3 1.3 0 0 1 14 5.7v6a1.3 1.3 0 0 1-1.3 1.3H3.3A1.3 1.3 0 0 1 2 11.7V4.3z', 'M8 6.8v4', 'M6 8.8h4'],
+    'collapse-all': ['M4.5 6.5L8 3.5l3.5 3', 'M4.5 12.5L8 9.5l3.5 3'],
+    more: ['M3.5 8a1 1 0 1 0 2 0 1 1 0 0 0-2 0', 'M7 8a1 1 0 1 0 2 0 1 1 0 0 0-2 0', 'M10.5 8a1 1 0 1 0 2 0 1 1 0 0 0-2 0'],
+    edit: ['M10.8 2.6l2.6 2.6-7.6 7.6-3.2.7.7-3.2 7.5-7.7z', 'M9.2 4.2l2.6 2.6'],
+    move: ['M2.5 5.2A1.2 1.2 0 0 1 3.7 4h2.5l1.2 1.3h4.9a1.2 1.2 0 0 1 1.2 1.2v5.3A1.2 1.2 0 0 1 12.3 13H3.7a1.2 1.2 0 0 1-1.2-1.2V5.2z', 'M6.5 9h3.5', 'M8.5 7.2L10.3 9l-1.8 1.8'],
+    trash: ['M2.8 4.4h10.4', 'M6 2.6h4', 'M4.2 4.4l.7 8.4a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.7-8.4'],
+    restore: ['M3.2 7.2A5 5 0 1 1 4.4 11.4', 'M3.2 3.8v3.4h3.4'],
+    replace: ['M3 6.2A5 5 0 0 1 12.2 4.6', 'M12.5 2.5v2.6H9.9', 'M13 9.8a5 5 0 0 1-9.2 1.6', 'M3.5 13.5v-2.6h2.6'],
+    history: ['M8 4.5V8l2.5 1.6', 'M3.1 7.6a5 5 0 1 1 .9 3.6', 'M2.5 4.8v3h3'],
+    copy: ['M5.8 5.8h7.4v7.4H5.8z', 'M3.2 10.2V3.2h7'],
+    alert: ['M8 2.4L14 13H2L8 2.4z', 'M8 6.4v3.1', 'M8 11.3h.01'],
+    check: ['M3.2 8.4l3 3 6.6-6.8'],
+    'link-ref': ['M6.6 9.4l2.8-2.8', 'M9 4.4l1.3-1.3a2.4 2.4 0 0 1 3.4 3.4L12.4 7.8', 'M7 11.6l-1.3 1.3a2.4 2.4 0 0 1-3.4-3.4l1.3-1.3'],
+    lock: ['M4.2 7.5h7.6a1.1 1.1 0 0 1 1.1 1.1v4.2a1.1 1.1 0 0 1-1.1 1.1H4.2a1.1 1.1 0 0 1-1.1-1.1V8.6a1.1 1.1 0 0 1 1.1-1.1z', 'M5.5 7.5V5.4a2.5 2.5 0 0 1 5 0v2.1'],
+    'split-proj': ['M2.8 4.2h4.4v7.6H2.8z', 'M9.2 8h4', 'M11.3 5.8L13.5 8l-2.2 2.2'],
+    'promote-lib': ['M8 10.2V3', 'M5.2 5.8L8 3l2.8 2.8', 'M3 12.8h10'],
+    plus: ['M8 3.2v9.6', 'M3.2 8h9.6'],
+    'list-check': ['M3 5l1.3 1.3L6.8 3.8', 'M8.5 5h4.8', 'M3 10.5l1.3 1.3 2.5-2.5', 'M8.5 10.5h4.8'],
+    x: ['M4.2 4.2l7.6 7.6', 'M11.8 4.2l-7.6 7.6'],
+  }
+  const dList = paths[name] || paths.more
+  return svgEl(
+    'svg',
+    {
+      class: `v5-tree-act-ico is-${name}`,
+      width: String(size),
+      height: String(size),
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.45',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    },
+    dList.map((d) => svgEl('path', { d }, [], docOverride)),
+    docOverride,
+  )
+}
+
 export function formatRelativeTimeZh(iso, nowMs = Date.now()) {
   if (!iso) return ''
   const ts = Date.parse(iso)

@@ -7,7 +7,14 @@ import {
   type BillingMode,
   type UsageQuotaPolicy,
 } from './catalog.ts'
-import { CoordinatorReceiptStageSchema } from './events.ts'
+import {
+  CoordinatorReceiptStageSchema,
+  LIFECYCLE_BUCKETS,
+  LifecycleBucketSchema,
+  type LifecycleBucket,
+} from './events.ts'
+
+export { LIFECYCLE_BUCKETS, LifecycleBucketSchema, type LifecycleBucket }
 
 export const CREDITS_PER_YUAN = 100 as const
 
@@ -755,6 +762,7 @@ export const SandboxFileSchema = z.object({
   projectId: z.string().min(1),
   subject: z.string().min(1),
   area: SandboxAreaSchema,
+  lifecycleBucket: LifecycleBucketSchema.nullable().optional(),
   path: SafeRelativePathSchema,
   originalRelativePath: SafeRelativePathSchema.nullable().optional(),
   filename: z.string().min(1),
@@ -762,8 +770,11 @@ export const SandboxFileSchema = z.object({
   bytes: z.number().int().nonnegative(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   version: z.string().min(1).optional(),
+  versionNum: z.number().int().positive().optional(),
+  versionCount: z.number().int().positive().optional(),
   uploadedBy: z.enum(['customer', 'agent']),
   createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime().optional(),
 })
 export type SandboxFile = z.infer<typeof SandboxFileSchema>
 

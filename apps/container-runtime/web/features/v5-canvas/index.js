@@ -9,7 +9,7 @@
 import * as api from '../../modules/api.js'
 import { getChatProjectId, getPreviewProjectId, setActiveLeftTab, setActiveSpace, state } from '../../modules/state.js'
 import {
-  PREFETCH_MAX_FILE_BYTES, buildDataCacheKey, buildFileAccessors, buildNewTabPreviewUrl, buildReturnWorkroomUrl,
+  PREFETCH_MAX_FILE_BYTES, attachCanvasExternalRefBanner, attachCanvasReplaceRefreshBanner, buildDataCacheKey, buildFileAccessors, buildNewTabPreviewUrl, buildReturnWorkroomUrl,
   buildSlotKey, createCanvasDataCache, createCanvasSkeletonEl, createHoverPrefetchCoordinator, createKeepAliveViewerPool,
   dispatchSafeWindowEvent, isAbortError, mountCanvasWindowActions, parseStandaloneParams, syncCanvasFullscreenDom,
 } from './cache.js'
@@ -155,6 +155,12 @@ export function createV5CanvasController({
     })
   }
 
+  function showReplaceRefreshBanner(fileId, versionNum = 2, filename = '') {
+    const slot = keepAlivePool.getActiveSlot()
+    if (!slot?.el || !fileId || activeFile?.id !== fileId) return
+    attachCanvasReplaceRefreshBanner(slot.el, { fileId, versionNum, filename: filename || activeFile?.filename || '' })
+  }
+
   function commitMountedSlot({
     slotKey, slotEl, handle, view, leftTab = null, file = null, pid = '', space = 'repo', previewKind = '',
     metaStr, showVersionsBtn = false, versionLabel = '', fallbackTitle = '', page = null, section = null, highlight = null, seq,
@@ -163,6 +169,7 @@ export function createV5CanvasController({
     activeHandle = handle
     renderSubbarMeta(metaStr, { showVersionsBtn, versionLabel })
     mountUniversalWindowActions(slotEl, { fallbackTitle: fallbackTitle || file?.filename || '文档预览' })
+    if (file?.isExternalRef) attachCanvasExternalRefBanner(slotEl, file)
     const entry = {
       key: slotKey, el: slotEl, handle, view, leftTab, file, fileId: file?.id || '', projectId: pid || '', space,
       previewKind, downloadUrl: activeDownloadUrl, subbarMeta: metaStr, showVersionsBtn, versionLabel,
@@ -421,7 +428,7 @@ export function createV5CanvasController({
   // ---- 3. Universal File Opener (Routes A4 / PDF / Image / Sheet / Markdown / Code) ----
   async function openFile(fileOrRef, { space = null, projectId = null, page = null, section = null, highlight = null } = {}) {
     if (destroyed || !viewportEl) return null
-    const resolvedSpace = space || (state.activeSpace === 'personal' ? 'personal' : 'repo')
+    const resolvedSpace = fileOrRef?.isExternalRef ? 'external_ref' : (space || (state.activeSpace === 'personal' ? 'personal' : 'repo'))
     const pid = resolveProjectId(projectId)
     if (resolvedSpace === 'repo' && pid) keepAlivePool.evictOtherRepoProjects(pid)
     const pool = resolvedSpace === 'personal' ? resolvePersonalFiles() : resolveRepoFiles()
@@ -433,7 +440,7 @@ export function createV5CanvasController({
 
     const kind = detectPreviewKind(targetFile)
     if (resolvedSpace === 'repo' && /^readme\.md$/i.test(String(targetFile.filename || getBasename(targetFile.path)))) return openBrief(pid, { section, force: true })
-    if (isGotenbergDocxEligible(targetFile)) return openRigidA4Doc(targetFile, { space: resolvedSpace, projectId: pid, page, section, highlight })
+    if (resolvedSpace !== 'external_ref' && isGotenbergDocxEligible(targetFile)) return openRigidA4Doc(targetFile, { space: resolvedSpace, projectId: pid, page, section, highlight })
 
     const slotKey = buildSlotKey({ space: resolvedSpace, projectId: pid, file: targetFile, view: 'file' })
     const restored = restoreParkedSlot(slotKey, { page, section, highlight })
@@ -442,8 +449,8 @@ export function createV5CanvasController({
     const bypassCache = keepAlivePool.getActiveKey() === slotKey
     const { seq, signal } = beginOpenTransition()
     activeView = 'file'; activeFile = targetFile
-    state.activePreviewFile = { id: targetFile.id, path: targetFile.path || targetFile.filename, filename: targetFile.filename, previewKind: kind, space: resolvedSpace }
-    if (resolvedSpace === 'repo') { setActiveSpace('repo'); setActiveLeftTab('file') } else setActiveSpace('personal')
+    state.activePreviewFile = { id: targetFile.id, path: targetFile.path || targetFile.filename, filename: targetFile.filename, previewKind: kind, space: resolvedSpace, ...(targetFile.isExternalRef ? { isExternalRef: true, refId: targetFile.refId } : {}) }
+    if (resolvedSpace === 'repo' || resolvedSpace === 'external_ref') { setActiveSpace('repo'); setActiveLeftTab('file') } else setActiveSpace('personal')
 
     const access = buildFileAccessors(apiClient, targetFile, resolvedSpace, pid)
     const pdfLoaderOpt = typeof loadPdfJs === 'function' ? { loadPdfJs } : {}
@@ -576,9 +583,37 @@ export function createV5CanvasController({
     return false
   }
 
-  const invalidateFiles = (fileIds = []) => {
-    const ids = (Array.isArray(fileIds) ? fileIds : [fileIds]).filter(Boolean)
-    return ids.length > 0 ? keepAlivePool.invalidateFiles(ids) + dataCache.invalidateFiles(ids) : 0
+  const recentlyRefreshedByFileId = new Map()
+  const isRecentlyRefreshed = (fileId, incomingVer = 0) => {
+    const rec = recentlyRefreshedByFileId.get(String(fileId || ''))
+    return Boolean(rec && Date.now() - rec.atMs <= 6000 && (!incomingVer || Number(rec.versionNum || 0) >= Number(incomingVer)))
+  }
+
+  function reopenActiveFileInPlace(fileId, { projectId = null, versionNum = 0, filename = '', showBanner = false, fileObj = null } = {}) {
+    if (destroyed || !fileId || activeFile?.id !== fileId) return
+    const wasView = activeView
+    const pid = projectId || resolveProjectId()
+    const refreshed = fileObj || resolveRepoFiles().find((f) => f && f.id === fileId) || { ...activeFile, ...(versionNum ? { versionNum } : {}) }
+    const nextVer = Number(versionNum || refreshed?.versionNum || 2)
+    recentlyRefreshedByFileId.set(String(fileId), { versionNum: nextVer, atMs: Date.now() })
+    keepAlivePool.invalidateFiles([fileId]); dataCache.invalidateFiles([fileId])
+    const p = wasView === 'doc' ? openRigidA4Doc(refreshed, { space: 'repo', projectId: pid }) : openFile(refreshed, { space: 'repo', projectId: pid })
+    void p.then(() => { if (!destroyed && showBanner && activeFile?.id === fileId) showReplaceRefreshBanner(fileId, nextVer, filename || refreshed?.filename || '') })
+  }
+
+  const invalidateFiles = (fileIds = [], { forceDestroyActive = false } = {}) => {
+    const ids = (Array.isArray(fileIds) ? fileIds : [fileIds]).filter(Boolean).map(String)
+    if (ids.length === 0) return 0
+    const activeFid = String(keepAlivePool.getActiveSlot()?.fileId || '')
+    let removed = 0; const evictIds = []
+    for (const id of ids) {
+      if (!forceDestroyActive && isRecentlyRefreshed(id)) continue
+      if (!forceDestroyActive && id === activeFid && activeFile?.id === id) {
+        removed += dataCache.invalidateFiles([id]); reopenActiveFileInPlace(id, { projectId: resolveProjectId() }); continue
+      }
+      evictIds.push(id)
+    }
+    return evictIds.length > 0 ? removed + keepAlivePool.invalidateFiles(evictIds) + dataCache.invalidateFiles(evictIds) : removed
   }
   const invalidateProject = (projectId = null) => {
     const pid = projectId || resolveProjectId()
@@ -645,11 +680,26 @@ export function createV5CanvasController({
   const winBindings = [
     ['xuzhang:canvas-focus', (e) => { void handleCanvasFocus(e?.detail) }],
     ['xuzhang:canvas-prefetch', (e) => { if (e?.detail?.file) prefetchFile(e.detail.file, { space: e.detail.space || 'repo', projectId: e.detail.projectId || null }) }],
+    ['xuzhang:v5-file-replaced', (e) => {
+      const d = e?.detail || {}; if (!d.fileId) return
+      if (activeFile?.id === d.fileId) {
+        reopenActiveFileInPlace(d.fileId, { projectId: d.projectId || resolveProjectId(), versionNum: Number(d.versionNum || d.file?.versionNum || 2), filename: d.filename || d.file?.filename || activeFile.filename, showBanner: true, fileObj: d.file || null })
+      } else invalidateFiles([d.fileId], { forceDestroyActive: true })
+    }],
     ['xuzhang:v5-state-sync', (e) => {
       const d = e?.detail || {}
       if (d.kind === 'file_updated') {
-        const ids = [d.fileId, d.previousFileId].filter(Boolean)
-        if (ids.length > 0) invalidateFiles(ids); else if (d.projectId) invalidateProject(d.projectId)
+        const ids = [d.fileId, d.previousFileId].filter(Boolean).map(String)
+        const targetId = d.fileId ? String(d.fileId) : ''
+        const incomingVer = Number(d.versionNum || 0)
+        const unrefreshed = ids.filter((id) => !isRecentlyRefreshed(id, id === targetId ? incomingVer : 0))
+        if (targetId && activeFile?.id === targetId && (d.operation === 'replaced' || d.operation === 'rolled_back')) {
+          const otherIds = unrefreshed.filter((id) => id !== targetId)
+          if (otherIds.length > 0) invalidateFiles(otherIds)
+          if (unrefreshed.includes(targetId)) reopenActiveFileInPlace(targetId, { projectId: d.projectId || resolveProjectId(), versionNum: incomingVer || 2, filename: d.filename || activeFile.filename, showBanner: true })
+          else showReplaceRefreshBanner(targetId, incomingVer || 2, d.filename || activeFile.filename)
+        } else if (unrefreshed.length > 0) invalidateFiles(unrefreshed)
+        else if (ids.length === 0 && d.projectId) invalidateProject(d.projectId)
       }
       if (isStandaloneMode && !standaloneAutoOpened) void tryOpenStandaloneTarget()
     }],

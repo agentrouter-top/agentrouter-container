@@ -399,6 +399,7 @@ export class MasterDocCompilerDomain {
        FROM sandbox_files
        WHERE project_id = $1
          AND purged_at IS NULL
+         AND deleted_at IS NULL
          AND area = ANY($2::text[])
        ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC`,
       [projectId, allowedAreas],

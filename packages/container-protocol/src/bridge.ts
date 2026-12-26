@@ -40,6 +40,12 @@ import {
   VaultProfileSchema,
 } from './domain.ts'
 import { CoordinatorReceiptStageSchema, EventLaneSchema, ProjectEventSchema } from './events.ts'
+import {
+  BridgeExternalRefFileDescriptorSchema,
+  type BridgeExternalRefFileDescriptor,
+} from './tree-crud.ts'
+
+export { BridgeExternalRefFileDescriptorSchema, type BridgeExternalRefFileDescriptor }
 
 export const ABP_PROTOCOL_VERSION = 'abp/1.0' as const
 
@@ -166,6 +172,7 @@ export const SandboxManifestResponseSchema = z.object({
       items: z.array(VaultItemSchema),
     })
     .nullable(),
+  externalRefs: z.array(BridgeExternalRefFileDescriptorSchema).optional(),
 })
 export type SandboxManifestResponse = z.infer<typeof SandboxManifestResponseSchema>
 
@@ -192,6 +199,7 @@ export const BridgeProjectSpacesResponseSchema = z.object({
   sharedStudio: z.array(SpaceFileSchema),
   sharedCustomer: z.array(SpaceFileSchema),
   projectFiles: z.array(SandboxFileSchema),
+  externalRefs: z.array(BridgeExternalRefFileDescriptorSchema).optional(),
 })
 export type BridgeProjectSpacesResponse = z.infer<typeof BridgeProjectSpacesResponseSchema>
 
@@ -575,7 +583,8 @@ export type SaveDraftFileResponse = z.infer<typeof SaveDraftFileResponseSchema>
 
 export const BridgeSpaceReadTextResponseSchema = z.object({
   fileId: z.string().min(1),
-  scope: z.enum(['project', 'shared_customer', 'shared_studio']),
+  scope: z.enum(['project', 'shared_customer', 'shared_studio', 'external_ref']),
+  readOnly: z.boolean().optional(),
   area: SandboxAreaSchema.nullable().default(null),
   path: z.string().min(1),
   filename: z.string().min(1),

@@ -508,8 +508,15 @@ export function attachGlobalSpaceDropController({
     }
   }
 
+  const isV5RailTarget = (e) =>
+    Boolean(e?.target?.closest?.('#v5-space-rail, #v5-shell-rail-host'))
+
   const onDragEnter = (e) => {
-    if (!isEnabled() || !hasFiles(e)) return
+    if (!isEnabled() || isV5RailTarget(e)) {
+      hide()
+      return
+    }
+    if (!hasFiles(e)) return
     e.preventDefault()
     dragDepth += 1
     const scope = resolveDropScope(e) === 'shared_customer' ? 'shared_customer' : 'project'
@@ -518,7 +525,11 @@ export function attachGlobalSpaceDropController({
   }
 
   const onDragOver = (e) => {
-    if (!isEnabled() || !hasFiles(e)) return
+    if (!isEnabled() || isV5RailTarget(e)) {
+      hide()
+      return
+    }
+    if (!hasFiles(e)) return
     e.preventDefault()
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
     const scope = resolveDropScope(e) === 'shared_customer' ? 'shared_customer' : 'project'

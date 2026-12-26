@@ -446,7 +446,13 @@ export class ProjectLifecycleDomain {
       // Delete all project annotations on purge
       await client.query(`DELETE FROM project_annotations WHERE project_id = $1`, [project.id])
 
-      // Mark all file rows as purged and scrub metadata
+      // Mark all file rows, folders, versions, and external refs as purged/removed
+      await client.query(`DELETE FROM sandbox_file_versions WHERE project_id = $1`, [project.id])
+      await client.query(`DELETE FROM project_external_refs WHERE project_id = $1`, [project.id])
+      await client.query(
+        `UPDATE project_folders SET purged_at = NOW(), updated_at = NOW() WHERE project_id = $1 AND purged_at IS NULL`,
+        [project.id],
+      )
       await client.query(
         `UPDATE sandbox_files
          SET purged_at = NOW(), filename = '[REDACTED]', path = 'redacted', storage_rel_path = ''

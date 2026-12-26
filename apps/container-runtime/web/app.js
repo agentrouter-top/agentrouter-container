@@ -658,6 +658,7 @@ async function init() {
     isEnabled: () => {
       if (state.layer !== 'workroom') return false
       if (state.viewMode !== 'workroom' && state.viewMode !== 'welcome') return false
+      if (document.getElementById('app')?.classList?.contains('v5-shell-active')) return false
       const creditsModal = el('credits-modal')
       if (creditsModal && !creditsModal.classList.contains('hidden')) return false
       if (document.getElementById('export-guard-dialog')) return false

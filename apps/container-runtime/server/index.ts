@@ -15,12 +15,14 @@ import { createSandboxStorage } from './storage.ts'
 import { ContainerStore } from './store.ts'
 import { startApprovalCallbackWorker } from './signals.ts'
 import { startTelemetryWorker } from './telemetry.ts'
+import { startTrashReaperWorker, type TrashReaperWorker } from './domains/spaces/trash-reaper.ts'
 
 export interface RunningContainerRuntime {
   config: RuntimeConfig
   store: ContainerStore
   accessGate: AiAccessGateService
   businessSyncReporter: StoreBusinessSyncReporter
+  trashReaper: TrashReaperWorker
   server: ContainerRuntimeServer
   baseUrl: string
   close: (options?: GracefulStopOptions) => Promise<void>
@@ -169,6 +171,7 @@ export async function startContainerRuntime(
     const telemetryWorker = startTelemetryWorker(pool, config)
     businessSyncReporter.start()
     const approvalCallbackWorker = startApprovalCallbackWorker(pool, config, store)
+    const trashReaper = startTrashReaperWorker(pool, storage, env)
 
     let closed = false
     return {
@@ -176,12 +179,14 @@ export async function startContainerRuntime(
       store,
       accessGate,
       businessSyncReporter,
+      trashReaper,
       server,
       baseUrl,
       close: async (stopOptions?: GracefulStopOptions) => {
         if (closed) return
         closed = true
         server.beginDrain()
+        trashReaper.stop()
         approvalCallbackWorker.stop()
         businessSyncReporter.stop()
         telemetryWorker.stop()

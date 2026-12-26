@@ -60,9 +60,12 @@ import type {
 import { ApprovalCallbacksDomain } from './domains/signals/approval-callbacks-repo.ts'
 import { SignalsIntakeDomain } from './domains/signals/signals-intake-repo.ts'
 import { CloudTextDomain } from './domains/spaces/cloud-text-repo.ts'
+import { ExternalRefsDomain } from './domains/spaces/external-refs-repo.ts'
 import { MasterDocCompilerDomain } from './domains/spaces/master-doc-compiler.ts'
 import { SandboxFilesDomain } from './domains/spaces/sandbox-files-repo.ts'
 import { SharedSpacesDomain } from './domains/spaces/shared-spaces-repo.ts'
+import { TreeCrudDomain } from './domains/spaces/tree-crud-repo.ts'
+import { TreeTrashDomain } from './domains/spaces/tree-trash-repo.ts'
 import { VaultDomain } from './domains/vault/vault-repo.ts'
 
 export type { CreditStatusResult, ProjectAccessContext, SignalIntakeResponse }
@@ -109,6 +112,9 @@ export class ContainerStore {
   private readonly cloudTextDomain: CloudTextDomain
   private readonly masterDocDomain: MasterDocCompilerDomain
   private readonly sharedSpacesDomain: SharedSpacesDomain
+  readonly treeCrud: TreeCrudDomain
+  readonly treeTrash: TreeTrashDomain
+  readonly externalRefs: ExternalRefsDomain
   private readonly signalsIntakeDomain: SignalsIntakeDomain
   private readonly approvalCallbacksDomain: ApprovalCallbacksDomain
 
@@ -269,12 +275,11 @@ export class ContainerStore {
       evaluateSoftAffinityTx: (client, project, claimingExecutorId) =>
         this.handoffDomain.evaluateSoftAffinityTx(client, project, claimingExecutorId),
       refreshDeterministicHandoffSummaryTx: (client, projectId, latestSeq, executorId) =>
-        this.handoffDomain.refreshDeterministicHandoffSummaryTx(
-          client,
-          projectId,
-          latestSeq,
-          executorId,
-        ),
+        this.handoffDomain.refreshDeterministicHandoffSummaryTx(client, projectId, latestSeq, executorId),
+      listBridgeExternalRefDescriptors: (projectId) =>
+        this.externalRefs.listBridgeExternalRefDescriptors(projectId),
+      findMountedExternalRefFileById: (projectId, fileId) =>
+        this.externalRefs.findMountedExternalRefFileById(projectId, fileId),
     }
 
     this.authDomain = new LocalAuthDomain(ctx)
@@ -316,6 +321,9 @@ export class ContainerStore {
     this.cloudTextDomain = new CloudTextDomain(ctx)
     this.masterDocDomain = new MasterDocCompilerDomain(ctx)
     this.sharedSpacesDomain = new SharedSpacesDomain(ctx)
+    this.treeCrud = new TreeCrudDomain(ctx)
+    this.treeTrash = new TreeTrashDomain(ctx)
+    this.externalRefs = new ExternalRefsDomain(ctx)
     this.signalsIntakeDomain = new SignalsIntakeDomain(ctx)
     this.approvalCallbacksDomain = new ApprovalCallbacksDomain(ctx)
   }
@@ -527,41 +535,23 @@ export class ContainerStore {
     this.authDomain.loginLocalAccount(...args)
 
   // ---- Billing, Credits, Orgs, Subscriptions & Usage Quota Facade ---------------------------------------
-
-  getCreditStatus: WalletDomain['getCreditStatus'] = (...args) =>
-    this.walletDomain.getCreditStatus(...args)
+  getCreditStatus: WalletDomain['getCreditStatus'] = (...args) => this.walletDomain.getCreditStatus(...args)
   grantCredits: WalletDomain['grantCredits'] = (...args) => this.walletDomain.grantCredits(...args)
   topUpCredits: WalletDomain['topUpCredits'] = (...args) => this.walletDomain.topUpCredits(...args)
-  createTopUpOrder: WalletDomain['createTopUpOrder'] = (...args) =>
-    this.walletDomain.createTopUpOrder(...args)
-  getTopUpOrder: WalletDomain['getTopUpOrder'] = (...args) =>
-    this.walletDomain.getTopUpOrder(...args)
-  completeEpayTopUpOrder: WalletDomain['completeEpayTopUpOrder'] = (...args) =>
-    this.walletDomain.completeEpayTopUpOrder(...args)
-
-  ensurePersonalBillingAccount: BillingAccountsDomain['ensurePersonalBillingAccount'] = (...args) =>
-    this.accountsDomain.ensurePersonalBillingAccount(...args)
-  getBillingSummary: BillingAccountsDomain['getBillingSummary'] = (...args) =>
-    this.accountsDomain.getBillingSummary(...args)
-  resolveTopUpWalletSubject: BillingAccountsDomain['resolveTopUpWalletSubject'] = (...args) =>
-    this.accountsDomain.resolveTopUpWalletSubject(...args)
-  createOrganization: BillingAccountsDomain['createOrganization'] = (...args) =>
-    this.accountsDomain.createOrganization(...args)
-  switchBillingContext: BillingAccountsDomain['switchBillingContext'] = (...args) =>
-    this.accountsDomain.switchBillingContext(...args)
-
-  listOrganizationMembers: OrgSubscriptionsDomain['listOrganizationMembers'] = (...args) =>
-    this.orgSubsDomain.listOrganizationMembers(...args)
-  addOrganizationMember: OrgSubscriptionsDomain['addOrganizationMember'] = (...args) =>
-    this.orgSubsDomain.addOrganizationMember(...args)
-  updateOrganizationMember: OrgSubscriptionsDomain['updateOrganizationMember'] = (...args) =>
-    this.orgSubsDomain.updateOrganizationMember(...args)
-  getOrganizationUsage: OrgSubscriptionsDomain['getOrganizationUsage'] = (...args) =>
-    this.orgSubsDomain.getOrganizationUsage(...args)
-  topUpOrganization: OrgSubscriptionsDomain['topUpOrganization'] = (...args) =>
-    this.orgSubsDomain.topUpOrganization(...args)
-  subscribeToMonthlyPlan: OrgSubscriptionsDomain['subscribeToMonthlyPlan'] = (...args) =>
-    this.orgSubsDomain.subscribeToMonthlyPlan(...args)
+  createTopUpOrder: WalletDomain['createTopUpOrder'] = (...args) => this.walletDomain.createTopUpOrder(...args)
+  getTopUpOrder: WalletDomain['getTopUpOrder'] = (...args) => this.walletDomain.getTopUpOrder(...args)
+  completeEpayTopUpOrder: WalletDomain['completeEpayTopUpOrder'] = (...args) => this.walletDomain.completeEpayTopUpOrder(...args)
+  ensurePersonalBillingAccount: BillingAccountsDomain['ensurePersonalBillingAccount'] = (...args) => this.accountsDomain.ensurePersonalBillingAccount(...args)
+  getBillingSummary: BillingAccountsDomain['getBillingSummary'] = (...args) => this.accountsDomain.getBillingSummary(...args)
+  resolveTopUpWalletSubject: BillingAccountsDomain['resolveTopUpWalletSubject'] = (...args) => this.accountsDomain.resolveTopUpWalletSubject(...args)
+  createOrganization: BillingAccountsDomain['createOrganization'] = (...args) => this.accountsDomain.createOrganization(...args)
+  switchBillingContext: BillingAccountsDomain['switchBillingContext'] = (...args) => this.accountsDomain.switchBillingContext(...args)
+  listOrganizationMembers: OrgSubscriptionsDomain['listOrganizationMembers'] = (...args) => this.orgSubsDomain.listOrganizationMembers(...args)
+  addOrganizationMember: OrgSubscriptionsDomain['addOrganizationMember'] = (...args) => this.orgSubsDomain.addOrganizationMember(...args)
+  updateOrganizationMember: OrgSubscriptionsDomain['updateOrganizationMember'] = (...args) => this.orgSubsDomain.updateOrganizationMember(...args)
+  getOrganizationUsage: OrgSubscriptionsDomain['getOrganizationUsage'] = (...args) => this.orgSubsDomain.getOrganizationUsage(...args)
+  topUpOrganization: OrgSubscriptionsDomain['topUpOrganization'] = (...args) => this.orgSubsDomain.topUpOrganization(...args)
+  subscribeToMonthlyPlan: OrgSubscriptionsDomain['subscribeToMonthlyPlan'] = (...args) => this.orgSubsDomain.subscribeToMonthlyPlan(...args)
 
   // ---- Generic Plan Entitlements & Feature-Gate Facade --------------------------------------------------
 

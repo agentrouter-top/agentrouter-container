@@ -11,6 +11,7 @@ import {
   isProjectQuotaBlocked,
   resolveCliStreamProfile,
   type BridgeAgentProfileResponse,
+  type BridgeExternalRefFileDescriptor,
   type CliStreamProfile,
   type ContainerDefinition,
   type CoordinatorReceiptStage,
@@ -36,6 +37,7 @@ import {
   getProjectSandboxDir,
   syncProjectSandbox,
   type SandboxDirOptions,
+  type SyncStateExternalFileEntry,
   type SyncStateFileEntry,
 } from './sandbox.ts'
 import {
@@ -598,6 +600,14 @@ export class AgentWatchDaemon {
     for (const sf of syncResult.sharedFiles ?? []) {
       const name = sf.filename || sf.remotePath.split(/[/\\]+/).filter(Boolean).pop()
       if (sf.fileId && name) map.set(sf.fileId, name)
+    }
+    for (const ef of syncResult.externalFiles ?? []) {
+      const name = ef.filename || ef.mountRelPath.split(/[/\\]+/).filter(Boolean).pop()
+      if (ef.sourceFileId && name) map.set(ef.sourceFileId, name)
+    }
+    for (const er of syncResult.externalRefs ?? []) {
+      const name = er.filename || er.mountRelPath.split(/[/\\]+/).filter(Boolean).pop()
+      if (er.sourceFileId && name && !map.has(er.sourceFileId)) map.set(er.sourceFileId, name)
     }
     return map
   }
@@ -3124,6 +3134,7 @@ export class AgentWatchDaemon {
     }> = []
     let sharedStudioCount = 0
     let sharedCustomerCount = 0
+    let externalRefs: BridgeExternalRefFileDescriptor[] = []
     let vaultItemsCount = 0
     let lastEventSeq = 0
 
@@ -3131,6 +3142,7 @@ export class AgentWatchDaemon {
       const spaces = await this.client.getProjectSpaces(projectId)
       sharedStudioCount = spaces.sharedStudio.length
       sharedCustomerCount = spaces.sharedCustomer.length
+      externalRefs = spaces.externalRefs ?? []
       projectFiles = spaces.projectFiles.map((f) => ({
         fileId: f.id,
         area: f.area,
@@ -3169,6 +3181,7 @@ export class AgentWatchDaemon {
       const manifest = await this.client.getSandbox(projectId)
       vaultItemsCount = manifest.vault?.items.length ?? 0
       lastEventSeq = manifest.project.lastEventSeq
+      externalRefs = manifest.externalRefs ?? []
       projectFiles = manifest.files.map((f) => ({
         fileId: f.id,
         area: f.area,
@@ -3221,6 +3234,21 @@ export class AgentWatchDaemon {
 
     const voiceIdSet = new Set(downloadedVoice.map((v) => v.fileId))
     const remainingSkipped = projectFiles.filter((f) => !voiceIdSet.has(f.fileId))
+    const externalFiles: SyncStateExternalFileEntry[] = externalRefs.map((ref) => ({
+      refId: ref.refId,
+      sourceKind: ref.sourceKind,
+      sourceProjectId: ref.sourceProjectId ?? null,
+      sourceFileId: ref.sourceFileId,
+      mountName: ref.mountName,
+      mountRelPath: ref.mountRelPath,
+      filename: ref.filename,
+      mimeType: ref.mimeType,
+      localPath: `cloud://external/${ref.refId}/${ref.mountRelPath}`,
+      sha256: ref.sha256,
+      bytes: ref.bytes,
+      readOnly: true,
+      downloadPath: ref.downloadPath,
+    }))
 
     const syncResult: PromptSyncResult = {
       projectId,
@@ -3236,6 +3264,12 @@ export class AgentWatchDaemon {
       sharedDownloaded: [],
       sharedSkipped: sharedFiles,
       prunedSharedFiles: [],
+      externalRefs,
+      externalFiles,
+      externalDownloaded: [],
+      externalSkipped: externalFiles,
+      externalMoved: [],
+      prunedExternalFiles: [],
       vaultItemsCount,
       lastEventSeq,
       cloudMode: true,

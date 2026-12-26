@@ -530,10 +530,27 @@ export function createProjectSession(ctx) {
     // CRITICAL DECOUPLING INVARIANT:
     // Update ONLY Left Preview Space/Repo state — NEVER touch chatProjectId, chatProject,
     // events, lastSeq, SSE stream, queuedMessages, s2dProcessRowsById, or composer draft!
+    const prevPreviewId = state.previewProjectId
     setActiveSpace('repo')
     state.previewProjectId = nextProj.id
     state.previewProject = nextProj
     state.previewFiles = nextFiles
+    if (prevPreviewId !== nextProj.id) {
+      state.activePreviewFile = null
+      state.activeCanvasFileId = null
+      if (state.treeSelectedIds instanceof Set) state.treeSelectedIds.clear()
+      state.treeSelectionAnchorId = null
+      state.treeEditingNodeKey = null
+    }
+    if (Array.isArray(detail.folders)) state.previewFolders = detail.folders
+    else if (prevPreviewId !== nextProj.id) state.previewFolders = []
+    if (Array.isArray(detail.externalRefs)) state.previewExternalRefs = detail.externalRefs
+    else if (prevPreviewId !== nextProj.id) state.previewExternalRefs = []
+    if (detail.trashCount !== undefined) {
+      state.previewTrashCount = Math.max(0, Number(detail.trashCount) || 0)
+    } else if (prevPreviewId !== nextProj.id) {
+      state.previewTrashCount = 0
+    }
     state.previewAnnotations = nextAnns
     state.previewMasterDoc = masterDoc?.available ? masterDoc : null
     state.activeReadme = readme
@@ -1211,6 +1228,9 @@ export function createProjectSession(ctx) {
     syncChatAndPreviewProject({
       project: detail.project,
       files: detail.files || [],
+      folders: Array.isArray(detail.folders) ? detail.folders : undefined,
+      externalRefs: Array.isArray(detail.externalRefs) ? detail.externalRefs : undefined,
+      trashCount: detail.trashCount !== undefined ? detail.trashCount : undefined,
       annotations: Array.isArray(detail.annotations) ? detail.annotations : [],
       masterDoc: masterDoc?.available ? masterDoc : null,
     })

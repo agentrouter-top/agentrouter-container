@@ -1077,7 +1077,12 @@ describe('XuZhang V5 FE-1 Shell, IdentityDialog, Dual-Space Rail, Personal Space
       expect(openFileSpy).not.toHaveBeenCalled()
       expect(env.doc.getElementById('v5-rail-body')?.scrollTop).toBe(128)
 
-      // 3. Multi-level nested folder (`工作草稿` -> `目录结构与清点` -> leaf files)
+      // 3. Multi-level nested folder inside `过程性材料` (collapsed by default -> expand to reveal `工作草稿` -> `目录结构与清点` -> leaf files)
+      const processBucketBtn = env.doc.querySelector('[data-folder="过程性材料"]')!
+      expect(processBucketBtn).toBeTruthy()
+      expect(processBucketBtn.getAttribute('aria-expanded')).toBe('false')
+      processBucketBtn.click()
+      expect(env.doc.querySelector('[data-folder="过程性材料"]')?.getAttribute('aria-expanded')).toBe('true')
       const draftFolderBtn = env.doc.querySelector('[data-folder="工作草稿"]')!
       expect(draftFolderBtn.getAttribute('aria-expanded')).toBe('false')
       expect(draftFolderBtn.querySelector('.v5-tree-fnum')?.textContent).toBe('2')
@@ -1280,8 +1285,9 @@ describe('XuZhang V5 FE-1 Shell, IdentityDialog, Dual-Space Rail, Personal Space
       expect(railResizer.classList.contains('is-rail-resizer')).toBe(true)
       expect(mainResizer.classList.contains('is-main-resizer')).toBe(true)
 
-      // Drag Resizer 1 (Left Rail <-> Center Canvas): clamps cleanly to [168, 420]
-      railResizer.dispatchEvent('pointerdown', { button: 0, pointerId: 1, clientX: 212 })
+      // Drag Resizer 1 (Left Rail <-> Center Canvas): default 280px, clamps cleanly to [168, 420]
+      expect(railResizer.getAttribute('aria-valuenow')).toBe('280')
+      railResizer.dispatchEvent('pointerdown', { button: 0, pointerId: 1, clientX: 280 })
       railResizer.dispatchEvent('pointermove', { pointerId: 1, clientX: 332 })
       railResizer.dispatchEvent('pointerup', { pointerId: 1, clientX: 332 })
       expect(canvasBody.style['--v5-rail-w']).toBe('332px')
@@ -1328,11 +1334,12 @@ describe('XuZhang V5 FE-1 Shell, IdentityDialog, Dual-Space Rail, Personal Space
       expect(mountsEl.style['--v5-rail-w']).toBe('168px')
       expect(mountsEl.style['--v5-right-col-pct']).toBe('30%')
 
-      // Double-click resets both resizers cleanly to default (212px/196px & 60%/40%)
+      // Double-click resets both resizers cleanly to default (280px/240px & 60%/40%)
       env.doc.getElementById('v5-rail-resizer')?.dispatchEvent('dblclick')
       env.doc.getElementById('v5-main-resizer')?.dispatchEvent('dblclick')
       expect(mountsEl.style['--v5-rail-w']).toBeUndefined()
       expect(mountsEl.style['--v5-right-col-pct']).toBeUndefined()
+      expect(env.doc.getElementById('v5-rail-resizer')?.getAttribute('aria-valuenow')).toBe('280')
       expect(JSON.parse(storageMap.get('xuzhang_v5_layout_widths_v1') || '{}')).toEqual({
         railWidthPx: null,
         rightColPct: null,

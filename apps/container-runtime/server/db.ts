@@ -1,5 +1,6 @@
 import { Pool, type PoolClient } from 'pg'
 import { seedDay1ReleasesWithQueryable, seededReleasePools } from './domains/releases/releases-seed.ts'
+import { TREE_CRUD_SCHEMA_STATEMENTS } from './domains/spaces/tree-crud-schemas.ts'
 
 export function createDatabasePool(databaseUrl: string): Pool {
   const envMax = Number(process.env.PG_POOL_MAX)
@@ -155,6 +156,7 @@ const SCHEMA_STATEMENTS: string[] = [
   `ALTER TABLE sandbox_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
   `ALTER TABLE sandbox_files ADD COLUMN IF NOT EXISTS original_relative_path TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_sandbox_files_project ON sandbox_files (project_id, created_at ASC)`,
+  ...TREE_CRUD_SCHEMA_STATEMENTS,
 
   `CREATE TABLE IF NOT EXISTS project_annotations (
     id TEXT PRIMARY KEY,

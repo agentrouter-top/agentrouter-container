@@ -4,6 +4,7 @@ import {
   BridgeSpaceOrganizeRequestSchema,
   SafeRelativePathSchema,
   SaveDraftFileRequestSchema,
+  type BridgeExternalRefFileDescriptor,
   type BridgeSpaceOrganizeResponse,
   type BridgeSpaceOrganizeResultItem,
   type ProjectEvent,
@@ -28,6 +29,19 @@ import {
   type ProjectAccessContext,
   type StoreDomainContext,
 } from '../shared/types.ts'
+import {
+  LifecycleBucketSchema,
+  bucketToDefaultArea,
+  generateUniqueSiblingName,
+  joinRelativePath,
+  splitParentAndName,
+  type LifecycleBucket,
+} from './tree-crud-schemas.ts'
+import {
+  isPinnedReadmeFile,
+  normalizePathWithoutAreaPrefix,
+  resolveEffectiveBucket,
+} from './tree-taxonomy.ts'
 
 function formatStorageQuotaLabel(bytes: number): string {
   const n = Math.max(0, Number(bytes || 0))
@@ -84,7 +98,10 @@ const PresignProjectUploadRequestSchema = z.object({
     .regex(/^[a-f0-9]{64}$/i, 'sha256 must be a 64-character hex string')
     .transform((v) => v.toLowerCase())
     .optional(),
-  area: z.enum(['inputs', 'working']).optional(),
+  area: z.enum(['inputs', 'working', 'deliverables']).optional(),
+  lifecycleBucket: LifecycleBucketSchema.optional(),
+  collisionMode: z.enum(['ask', 'replace', 'copy']).optional(),
+  replaceFileId: z.string().trim().min(1).max(128).optional(),
 })
 
 const CompletePresignedUploadRequestSchema = z.object({
@@ -264,7 +281,7 @@ export class SandboxFilesDomain {
     const res = await queryable.query(
       `SELECT COALESCE(SUM(bytes), 0)::BIGINT AS total_bytes
        FROM sandbox_files
-       WHERE project_id = $1 AND purged_at IS NULL`,
+       WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL`,
       [projectId],
     )
     return Number(res.rows[0]?.total_bytes ?? 0)
@@ -393,6 +410,7 @@ export class SandboxFilesDomain {
     filename: string
     mimeType: string
     version?: string
+    lifecycleBucket?: LifecycleBucket | null
     uploadedBy: 'customer' | 'agent'
     data: Uint8Array
     expectedSha256?: string
@@ -432,15 +450,16 @@ export class SandboxFilesDomain {
           }
           const { rows } = await client.query(
             `INSERT INTO sandbox_files (
-               id, project_id, subject, area, path, filename, mime_type,
+               id, project_id, subject, area, lifecycle_bucket, path, filename, mime_type,
                bytes, sha256, version, uploaded_by, storage_rel_path, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
              RETURNING *`,
             [
               fileId,
               project.id,
               project.subject,
               input.area,
+              input.lifecycleBucket ?? null,
               input.relativePath,
               input.filename,
               input.mimeType,
@@ -457,15 +476,16 @@ export class SandboxFilesDomain {
 
       const { rows } = await this.ctx.pool.query(
         `INSERT INTO sandbox_files (
-           id, project_id, subject, area, path, filename, mime_type,
+           id, project_id, subject, area, lifecycle_bucket, path, filename, mime_type,
            bytes, sha256, version, uploaded_by, storage_rel_path, created_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
          RETURNING *`,
         [
           fileId,
           project.id,
           project.subject,
           input.area,
+          input.lifecycleBucket ?? null,
           input.relativePath,
           input.filename,
           input.mimeType,
@@ -491,6 +511,7 @@ export class SandboxFilesDomain {
     filename: string
     mimeType: string
     version?: string
+    lifecycleBucket?: LifecycleBucket | null
     uploadedBy: 'customer' | 'agent'
     stream: AsyncIterable<Buffer | Uint8Array | string>
     maxFileBytes: number
@@ -546,15 +567,16 @@ export class SandboxFilesDomain {
           }
           const { rows } = await client.query(
             `INSERT INTO sandbox_files (
-               id, project_id, subject, area, path, filename, mime_type,
+               id, project_id, subject, area, lifecycle_bucket, path, filename, mime_type,
                bytes, sha256, version, uploaded_by, storage_rel_path, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
              RETURNING *`,
             [
               fileId,
               project.id,
               project.subject,
               input.area,
+              input.lifecycleBucket ?? null,
               input.relativePath,
               input.filename,
               input.mimeType,
@@ -571,15 +593,16 @@ export class SandboxFilesDomain {
 
       const { rows } = await this.ctx.pool.query(
         `INSERT INTO sandbox_files (
-           id, project_id, subject, area, path, filename, mime_type,
+           id, project_id, subject, area, lifecycle_bucket, path, filename, mime_type,
            bytes, sha256, version, uploaded_by, storage_rel_path, created_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
          RETURNING *`,
         [
           fileId,
           project.id,
           project.subject,
           input.area,
+          input.lifecycleBucket ?? null,
           input.relativePath,
           input.filename,
           input.mimeType,
@@ -629,7 +652,7 @@ export class SandboxFilesDomain {
     const activeRes = await this.ctx.pool.query(
       `SELECT *
        FROM sandbox_files
-       WHERE project_id = $1 AND area = 'inputs' AND purged_at IS NULL
+       WHERE project_id = $1 AND area = 'inputs' AND purged_at IS NULL AND deleted_at IS NULL
        ORDER BY created_at ASC`,
       [project.id],
     )
@@ -778,7 +801,7 @@ export class SandboxFilesDomain {
               const raceRes = await client.query(
                 `SELECT *
                  FROM sandbox_files
-                 WHERE project_id = $1 AND area = 'inputs' AND purged_at IS NULL AND bytes = $2
+                 WHERE project_id = $1 AND area = 'inputs' AND purged_at IS NULL AND deleted_at IS NULL AND bytes = $2
                    AND (path = $3 OR filename = $4)`,
                 [project.id, item.bytes, item.effectiveRelativePath, item.filename],
               )
@@ -878,10 +901,10 @@ export class SandboxFilesDomain {
     const { rows } = await this.ctx.pool.query(
       hideWorking
         ? `SELECT * FROM sandbox_files
-           WHERE project_id = $1 AND purged_at IS NULL AND area <> 'working'
+           WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL AND area <> 'working'
            ORDER BY created_at ASC`
         : `SELECT * FROM sandbox_files
-           WHERE project_id = $1 AND purged_at IS NULL
+           WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL
            ORDER BY created_at ASC`,
       [projectId],
     )
@@ -896,7 +919,7 @@ export class SandboxFilesDomain {
     const project = await this.ctx.getProjectOrThrow(projectId, expectedSubject)
     const hideWorking = shouldHideWorkingArea(project, expectedSubject)
     const { rows } = await this.ctx.pool.query(
-      `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL`,
+      `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL`,
       [fileId, projectId],
     )
     if (!rows[0] || (hideWorking && String(rows[0].area) === 'working')) {
@@ -933,7 +956,7 @@ export class SandboxFilesDomain {
       }
 
       const fileRes = await client.query(
-        `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL FOR UPDATE`,
+        `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL FOR UPDATE`,
         [fileId, project.id],
       )
       const row = fileRes.rows[0]
@@ -1039,7 +1062,7 @@ export class SandboxFilesDomain {
         )
 
         const fileRes = await client.query(
-          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL FOR UPDATE`,
+          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL FOR UPDATE`,
           [fileId, project.id],
         )
         const sourceRow = fileRes.rows[0]
@@ -1088,7 +1111,7 @@ export class SandboxFilesDomain {
 
           const existingDraftRes = await client.query(
             `SELECT * FROM sandbox_files
-             WHERE project_id = $1 AND area = 'working' AND path = $2 AND purged_at IS NULL
+             WHERE project_id = $1 AND area = 'working' AND path = $2 AND purged_at IS NULL AND deleted_at IS NULL
              ORDER BY created_at DESC
              LIMIT 1
              FOR UPDATE`,
@@ -1249,12 +1272,14 @@ export class SandboxFilesDomain {
     project: Project
     files: SandboxFileDescriptor[]
     vault: { profile: VaultProfile; items: VaultItem[] } | null
+    externalRefs?: BridgeExternalRefFileDescriptor[]
   }> {
     const project = await this.ctx.getProjectOrThrow(projectId)
     const files = (await this.listProjectFiles(projectId)).map((meta) => ({
       ...meta,
       downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(project.id)}/sandbox/files/${encodeURIComponent(meta.id)}/content`,
     }))
+    const externalRefs = (await this.ctx.listBridgeExternalRefDescriptors?.(project.id)) ?? []
 
     let vault: { profile: VaultProfile; items: VaultItem[] } | null = null
     if (project.mountedVaultProfileId) {
@@ -1272,7 +1297,7 @@ export class SandboxFilesDomain {
       }
     }
 
-    return { project, files, vault }
+    return { project, files, vault, externalRefs }
   }
 
   async createPresignedProjectUpload(input: {
@@ -1296,10 +1321,15 @@ export class SandboxFilesDomain {
     }
 
     const body = PresignProjectUploadRequestSchema.parse(input.rawBody)
-    const relativePath = SafeRelativePathSchema.parse(body.relativePath ?? body.filename)
+    let relativePath = SafeRelativePathSchema.parse(body.relativePath ?? body.filename)
+    let effectiveFilename = body.filename
     const mimeType = body.mimeType || 'application/octet-stream'
-    const area: SandboxArea =
-      input.isExplicitOperator && body.area === 'working' ? 'working' : 'inputs'
+    const lifecycleBucket = body.lifecycleBucket
+    const area: SandboxArea = lifecycleBucket
+      ? bucketToDefaultArea(lifecycleBucket)
+      : input.isExplicitOperator && body.area === 'working'
+        ? 'working'
+        : 'inputs'
     const uploadedBy: 'customer' | 'agent' =
       input.isExplicitOperator && area === 'working' ? 'agent' : 'customer'
 
@@ -1319,12 +1349,105 @@ export class SandboxFilesDomain {
       incomingBytes: body.bytes,
     })
 
+    const hideWorking = shouldHideWorkingArea(project, input.expectedSubject)
+    if (hideWorking && lifecycleBucket === 'process') {
+      throw new HttpError(403, 'forbidden_bucket', '当前项目模式下不可上传至过程性材料目录')
+    }
+    if (isPinnedReadmeFile({ filename: effectiveFilename, path: relativePath })) {
+      throw new HttpError(
+        400,
+        'cannot_replace_readme',
+        '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+      )
+    }
+
+    let replaceFileId = body.replaceFileId
+    if (body.collisionMode || replaceFileId) {
+      const effBucket =
+        lifecycleBucket ??
+        resolveEffectiveBucket({ area, path: relativePath, filename: effectiveFilename, mimeType })
+      const normTarget = normalizePathWithoutAreaPrefix(relativePath)
+      const activeRes = await this.ctx.pool.query(
+        hideWorking
+          ? `SELECT * FROM sandbox_files
+             WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL AND area <> 'working'
+             ORDER BY created_at DESC`
+          : `SELECT * FROM sandbox_files
+             WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL
+             ORDER BY created_at DESC`,
+        [project.id],
+      )
+      if (replaceFileId) {
+        const targetRow = activeRes.rows.find((r) => String(r.id) === replaceFileId)
+        if (!targetRow) {
+          throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${replaceFileId}`)
+        }
+        if (isPinnedReadmeFile({ filename: String(targetRow.filename), path: String(targetRow.path) })) {
+          throw new HttpError(
+            400,
+            'cannot_replace_readme',
+            '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+          )
+        }
+      }
+      const colliding = activeRes.rows.find((r) => {
+        const rb = resolveEffectiveBucket({
+          area: String(r.area),
+          path: String(r.path),
+          filename: String(r.filename),
+          mimeType: String(r.mime_type),
+          lifecycleBucket: r.lifecycle_bucket ? String(r.lifecycle_bucket) : null,
+        })
+        return (!effBucket || rb === effBucket) && normalizePathWithoutAreaPrefix(String(r.path)).toLowerCase() === normTarget.toLowerCase()
+      })
+      if (colliding && isPinnedReadmeFile({ filename: String(colliding.filename), path: String(colliding.path) })) {
+        throw new HttpError(
+          400,
+          'cannot_replace_readme',
+          '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+        )
+      }
+      if (colliding && body.collisionMode === 'ask') {
+        throw new HttpError(409, 'filename_collision', '目标目录已存在同名文件', {
+          existingFile: {
+            id: String(colliding.id),
+            filename: String(colliding.filename),
+            version: colliding.version ? String(colliding.version) : `v${Number(colliding.version_num ?? 1)}`,
+            versionNum: Number(colliding.version_num ?? 1),
+            bytes: Number(colliding.bytes ?? 0),
+            updatedAt: toIso(colliding.updated_at ?? colliding.created_at),
+          },
+        })
+      }
+      if (colliding && body.collisionMode === 'replace' && !replaceFileId) {
+        replaceFileId = String(colliding.id)
+      }
+      if (colliding && body.collisionMode === 'copy') {
+        const { parentDir, name } = splitParentAndName(normTarget)
+        const sibs = new Set<string>()
+        for (const r of activeRes.rows) {
+          const rb = resolveEffectiveBucket({
+            area: String(r.area),
+            path: String(r.path),
+            filename: String(r.filename),
+            mimeType: String(r.mime_type),
+            lifecycleBucket: r.lifecycle_bucket ? String(r.lifecycle_bucket) : null,
+          })
+          if (effBucket && rb !== effBucket) continue
+          const p = splitParentAndName(normalizePathWithoutAreaPrefix(String(r.path)))
+          if (p.parentDir.toLowerCase() === parentDir.toLowerCase()) sibs.add(p.name.toLowerCase())
+        }
+        effectiveFilename = generateUniqueSiblingName(name, sibs, 'copy', false)
+        relativePath = joinRelativePath(parentDir, effectiveFilename)
+      }
+    }
+
     const fileId = `fil_${randomUUID().slice(0, 12)}`
     const presigned = await this.ctx.storage.createPresignedProjectPutUrl({
       subject: project.subject,
       projectId: project.id,
       area,
-      fileId,
+      fileId: replaceFileId ? `${replaceFileId}_presign_${randomUUID().slice(0, 8)}` : fileId,
       relativePath,
       contentType: mimeType,
       contentLength: body.bytes,
@@ -1340,11 +1463,13 @@ export class SandboxFilesDomain {
         fileId,
         area,
         relativePath,
-        filename: body.filename,
+        filename: effectiveFilename,
         mimeType,
         key: presigned.key,
         expectedBytes: body.bytes,
         ...(body.sha256 ? { expectedSha256: body.sha256 } : {}),
+        ...(lifecycleBucket ? { lifecycleBucket } : {}),
+        ...(replaceFileId ? { replaceFileId } : {}),
         uploadedBy,
         exp: Math.floor(Date.now() / 1000) + tokenTtlSeconds,
       },
@@ -1513,17 +1638,74 @@ export class SandboxFilesDomain {
           }
         }
 
+        if (token.replaceFileId) {
+          const hideWorkingComplete = shouldHideWorkingArea(project, input.expectedSubject)
+          const curRes = await client.query(
+            `SELECT * FROM sandbox_files
+             WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL
+             FOR UPDATE`,
+            [token.replaceFileId, project.id],
+          )
+          const cur = curRes.rows[0]
+          if (!cur || (hideWorkingComplete && String(cur.area) === 'working')) {
+            throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${token.replaceFileId}`)
+          }
+          if (isPinnedReadmeFile({ filename: String(cur.filename), path: String(cur.path) })) {
+            throw new HttpError(
+              400,
+              'cannot_replace_readme',
+              '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+            )
+          }
+          const curVerNum = Number(cur.version_num ?? 1)
+          const nextVerNum = curVerNum + 1
+          await client.query(
+            `INSERT INTO sandbox_file_versions (
+               id, file_id, project_id, version_num, version_label,
+               filename, path, mime_type, bytes, sha256, storage_rel_path,
+               created_by, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             ON CONFLICT (file_id, version_num) DO NOTHING`,
+            [
+              `sfv_${randomUUID().slice(0, 12)}`,
+              String(cur.id),
+              project.id,
+              curVerNum,
+              cur.version ? String(cur.version) : `v${curVerNum}`,
+              String(cur.filename),
+              String(cur.path),
+              String(cur.mime_type),
+              Number(cur.bytes ?? 0),
+              String(cur.sha256),
+              String(cur.storage_rel_path),
+              String(cur.uploaded_by ?? 'customer'),
+              cur.updated_at ?? cur.created_at ?? new Date(),
+            ],
+          )
+          const updRes = await client.query(
+            `UPDATE sandbox_files
+             SET mime_type = $3, bytes = $4, sha256 = $5, storage_rel_path = $6,
+                 version = $7, version_num = $8, updated_at = NOW()
+             WHERE id = $1 AND project_id = $2
+             RETURNING *`,
+            [token.replaceFileId, project.id, token.mimeType, head.bytes, finalSha256, token.key, `v${nextVerNum}`, nextVerNum],
+          )
+          await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+          return { file: mapSandboxFile(updRes.rows[0]!), deduplicated: false }
+        }
+
         const { rows } = await client.query(
           `INSERT INTO sandbox_files (
-             id, project_id, subject, area, path, filename, mime_type,
+             id, project_id, subject, area, lifecycle_bucket, path, filename, mime_type,
              bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, NOW(), NOW())
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, $11, $12, NOW(), NOW())
            RETURNING *`,
           [
             token.fileId,
             project.id,
             project.subject,
             token.area,
+            token.lifecycleBucket ?? null,
             token.relativePath,
             token.filename,
             token.mimeType,
@@ -1588,7 +1770,7 @@ export class SandboxFilesDomain {
 
       const activeRes = await client.query(
         `SELECT * FROM sandbox_files
-         WHERE project_id = $1 AND purged_at IS NULL
+         WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL
          FOR UPDATE`,
         [project.id],
       )
@@ -1619,6 +1801,7 @@ export class SandboxFilesDomain {
             404,
             'file_not_found',
             `Sandbox file not found in project ${project.id}: ${op.fileId}`,
+            { missingFileId: op.fileId },
           )
         }
         const area = String(row.area) as SandboxArea
@@ -1770,6 +1953,25 @@ export class SandboxFilesDomain {
         summary: summaryText,
         event: emittedEvent,
       }
+    }).catch(async (err: unknown) => {
+      if (
+        err instanceof HttpError &&
+        err.code === 'file_not_found' &&
+        typeof err.details?.missingFileId === 'string'
+      ) {
+        const mounted = await this.ctx.findMountedExternalRefFileById?.(
+          projectId,
+          err.details.missingFileId,
+        )
+        if (mounted) {
+          throw new HttpError(
+            403,
+            'readonly_external_ref',
+            '外部引用文件为只读挂载，禁止修改源文件；如需改动请先复制到当前工程内',
+          )
+        }
+      }
+      throw err
     })
 
     if (txResult.event) {
@@ -1802,7 +2004,7 @@ export class SandboxFilesDomain {
       const projectById = new Map(eligibleProjects.map((p) => [p.id, p]))
       const { rows } = await this.ctx.pool.query(
         `SELECT * FROM sandbox_files
-         WHERE project_id = ANY($1::text[]) AND purged_at IS NULL
+         WHERE project_id = ANY($1::text[]) AND purged_at IS NULL AND deleted_at IS NULL
          ORDER BY path ASC, created_at ASC`,
         [projectIds],
       )

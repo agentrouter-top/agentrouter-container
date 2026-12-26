@@ -26,6 +26,7 @@ import { createV5LayoutResizersController } from './layout-resizers.js'
 import { createPersonalSpaceViewController } from './personal-space-view.js'
 import { createRailHoverTooltipController } from './rail-tooltip.js'
 import { createTopbarPopoversController } from './topbar-popovers.js'
+import { createTreeCrudController } from './tree-crud-controller.js'
 
 const TELEMETRY_ONLY_SYNC_KINDS = new Set([
   'turn_trace',
@@ -224,6 +225,10 @@ export function createV5ShellController(ctx = {}, opts = {}) {
   async function switchRepoPreview(projectId, switchOpts = {}) {
     if (!projectId) return false
     const w = getWin()
+    if (projectId !== getPreviewProjectId()) {
+      state.activePreviewFile = null
+      state.activeCanvasFileId = null
+    }
     // If no chat project is open yet, open as initial project; otherwise strictly decouple Left Preview!
     if (!getChatProjectId() && typeof ctx.openProject === 'function') {
       await ctx.openProject(projectId)
@@ -295,14 +300,19 @@ export function createV5ShellController(ctx = {}, opts = {}) {
       space,
     }
     const projectId = getPreviewProjectId() || getChatProjectId()
-    if (space === 'repo') {
+    if (space === 'repo' || space === 'external_ref') {
       setActiveLeftTab('doc')
     }
     dualSpaceRail.setActiveItem({
-      tab: space === 'repo' ? 'doc' : state.activeLeftTab,
+      tab: space === 'repo' || space === 'external_ref' ? 'doc' : state.activeLeftTab,
       fileId: file.id || null,
       space,
     })
+    if (space === 'external_ref') {
+      dispatchShellEvent('xuzhang:open-file', { file, space: 'external_ref', projectId })
+      if (!mounted) sync()
+      return
+    }
     dispatchShellEvent('xuzhang:canvas-focus', {
       view: space === 'personal' ? 'personal' : 'doc',
       projectId,
@@ -452,11 +462,30 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     getMaxFileBytes: () => state.me?.maxUploadBytes || state.definition?.limits?.maxUploadBytes,
   })
 
-  // 5. Dual-Space Left Rail & Subbar
-  const dualSpaceRail = createDualSpaceRailController({
+  // 5. File-Tree CRUD Orchestrator + Dual-Space Left Rail & Subbar
+  let dualSpaceRail = null
+  const treeCrud = createTreeCrudController({
+    doc: docOverride,
+    win: winOverride,
+    apiClient: shellApi,
+    onSync: () => sync(),
+    onShowToast: (msg, tone, ms) => ctx.showToast?.(msg, tone, ms),
+    onRefreshReposAndPersonal: (rOpts) => refreshReposAndPersonalSpace(rOpts),
+    onExpandFolderKey: (nodeKey) => dualSpaceRail?.expandFolderKey?.(nodeKey),
+    onOpenExternalRefCanvas: (extFile) => selectFilePreview(extFile, 'external_ref'),
+    onInvalidateCanvasFiles: (ids) => {
+      const v5Canvas = ctx.workspaceCanvas?.getV5Canvas?.() || getWin()?.__v5Canvas || null
+      v5Canvas?.invalidateFiles?.(ids)
+    },
+    onSwitchRepoPreview: (pid) => switchRepoPreview(pid),
+  })
+
+  dualSpaceRail = createDualSpaceRailController({
     subbarMountEl: subbarHostEl,
     railMountEl: railHostEl,
     doc: docOverride,
+    win: winOverride,
+    treeCrud,
     onToggleRail: (collapsed) => {
       state.railCollapsed = Boolean(collapsed)
       const d = getDoc()
@@ -614,6 +643,9 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     canvasBodyEl?.classList?.toggle?.('is-tree-collapsed', Boolean(state.railCollapsed))
 
     topbarPopovers.sync()
+    if (state.activeSpace === 'repo' && getPreviewProjectId()) {
+      treeCrud.maybeHydrateProjectTree(getPreviewProjectId())
+    }
     dualSpaceRail.sync()
     layoutResizers.sync()
     railTooltip.hide()
@@ -621,6 +653,18 @@ export function createV5ShellController(ctx = {}, opts = {}) {
   }
 
   function handleWindowSyncEvent(evt) {
+    if (evt?.type === 'xuzhang:external-ref-action') {
+      const { action, ref } = evt.detail || {}
+      if (action === 'source-info' && ref) treeCrud.openSourceInfoModal(ref)
+      else if (action === 'unmount' && ref) void treeCrud.unmountExternalRef(ref)
+      return
+    }
+    if (evt?.type === 'xuzhang:open-file-versions') {
+      const fid = evt?.detail?.fileId
+      const target = (state.previewFiles || []).find((f) => f && f.id === fid)
+      if (target) treeCrud.openFileVersions(target)
+      return
+    }
     if (evt?.type === 'xuzhang:v5-state-sync') {
       const kind = evt?.detail?.kind
       if (kind && TELEMETRY_ONLY_SYNC_KINDS.has(kind)) {
@@ -631,6 +675,13 @@ export function createV5ShellController(ctx = {}, opts = {}) {
         dualSpaceRail.renderSubbar()
         return
       }
+      if (kind === 'file_updated') {
+        void treeCrud.refreshTreeData(evt?.detail?.projectId || null)
+        return
+      }
+    }
+    if (evt?.type === 'xuzhang:preview-space-change' && evt?.detail?.space === 'repo' && evt?.detail?.projectId) {
+      treeCrud.maybeHydrateProjectTree(evt.detail.projectId)
     }
     sync()
   }
@@ -646,6 +697,8 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     w?.addEventListener?.('xuzhang:preview-space-change', handleWindowSyncEvent)
     w?.addEventListener?.('xuzhang:canvas-focus', handleWindowSyncEvent)
     w?.addEventListener?.('xuzhang:v5-state-sync', handleWindowSyncEvent)
+    w?.addEventListener?.('xuzhang:external-ref-action', handleWindowSyncEvent)
+    w?.addEventListener?.('xuzhang:open-file-versions', handleWindowSyncEvent)
     sync()
     return controller
   }
@@ -657,8 +710,11 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     w?.removeEventListener?.('xuzhang:preview-space-change', handleWindowSyncEvent)
     w?.removeEventListener?.('xuzhang:canvas-focus', handleWindowSyncEvent)
     w?.removeEventListener?.('xuzhang:v5-state-sync', handleWindowSyncEvent)
+    w?.removeEventListener?.('xuzhang:external-ref-action', handleWindowSyncEvent)
+    w?.removeEventListener?.('xuzhang:open-file-versions', handleWindowSyncEvent)
     topbarPopovers.destroy()
     dualSpaceRail.destroy?.()
+    treeCrud.destroy?.()
     personalSpaceView.destroy()
     identityDialog.destroy()
     confirmPopover.destroy()
@@ -718,6 +774,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     confirmPopover,
     topbarPopovers,
     dualSpaceRail,
+    treeCrud,
     personalSpaceView,
     deliveryCloseout,
     layoutResizers,

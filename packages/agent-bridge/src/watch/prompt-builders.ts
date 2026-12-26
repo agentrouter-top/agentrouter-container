@@ -141,13 +141,59 @@ export function appendWorkspaceSpaceMapSection(
   lines: string[],
   syncResult: Pick<
     PromptSyncResult,
-    'downloaded' | 'skipped' | 'sharedStudioCount' | 'sharedCustomerCount' | 'sharedFiles' | 'cloudMode'
+    | 'downloaded'
+    | 'skipped'
+    | 'sharedStudioCount'
+    | 'sharedCustomerCount'
+    | 'sharedFiles'
+    | 'externalRefs'
+    | 'externalFiles'
+    | 'cloudMode'
   >,
 ): void {
   const studioCount = syncResult.sharedStudioCount ?? 0
   const customerCount = syncResult.sharedCustomerCount ?? 0
   const sharedList = syncResult.sharedFiles ?? []
   const isCloudMode = Boolean(syncResult.cloudMode)
+
+  const localPathByExternalKey = new Map<string, string>()
+  for (const ef of syncResult.externalFiles ?? []) {
+    localPathByExternalKey.set(`${ef.refId}:${ef.sourceFileId}`, ef.localPath)
+  }
+  const externalList: Array<{
+    refId: string
+    sourceKind: 'personal_space' | 'project'
+    sourceProjectId: string | null
+    sourceFileId: string
+    mountName: string
+    mountRelPath: string
+    filename: string
+    bytes: number
+    localPath?: string
+  }> =
+    syncResult.externalRefs && syncResult.externalRefs.length > 0
+      ? syncResult.externalRefs.map((ref) => ({
+          refId: ref.refId,
+          sourceKind: ref.sourceKind,
+          sourceProjectId: ref.sourceProjectId ?? null,
+          sourceFileId: ref.sourceFileId,
+          mountName: ref.mountName,
+          mountRelPath: ref.mountRelPath,
+          filename: ref.filename,
+          bytes: ref.bytes,
+          localPath: localPathByExternalKey.get(`${ref.refId}:${ref.sourceFileId}`),
+        }))
+      : (syncResult.externalFiles ?? []).map((ef) => ({
+          refId: ef.refId,
+          sourceKind: ef.sourceKind,
+          sourceProjectId: ef.sourceProjectId ?? null,
+          sourceFileId: ef.sourceFileId,
+          mountName: ef.mountName,
+          mountRelPath: ef.mountRelPath,
+          filename: ef.filename,
+          bytes: ef.bytes,
+          localPath: ef.localPath,
+        }))
 
   const seenKeys = new Set<string>()
   const projectFiles: SyncStateFileEntry[] = []
@@ -163,7 +209,8 @@ export function appendWorkspaceSpaceMapSection(
     studioCount === 0 &&
     customerCount === 0 &&
     sharedList.length === 0 &&
-    projectFiles.length === 0
+    projectFiles.length === 0 &&
+    externalList.length === 0
   ) {
     return
   }
@@ -230,6 +277,61 @@ export function appendWorkspaceSpaceMapSection(
         `  - \`shared/customer/${f.remotePath}\` (${isCloudMode ? `fileId=\`${f.fileId}\`, ` : ''}${f.bytes} bytes${f.description ? ` · ${f.description}` : ''})`,
       )
     }
+  }
+
+  if (externalList.length > 0) {
+    lines.push('')
+    lines.push('### External Read-Only References (外部引用 · 只读，禁止修改源文件)')
+    const grouped = new Map<
+      string,
+      {
+        refId: string
+        mountName: string
+        sourceKind: 'personal_space' | 'project'
+        items: typeof externalList
+      }
+    >()
+    for (const item of externalList) {
+      let group = grouped.get(item.refId)
+      if (!group) {
+        group = {
+          refId: item.refId,
+          mountName: item.mountName,
+          sourceKind: item.sourceKind,
+          items: [],
+        }
+        grouped.set(item.refId, group)
+      }
+      group.items.push(item)
+    }
+
+    const MAX_EXTERNAL_FILES_IN_PROMPT = 25
+    let renderedExternalCount = 0
+    for (const group of grouped.values()) {
+      const sourceLabel = group.sourceKind === 'personal_space' ? '个人空间' : '其他工程'
+      lines.push(
+        `- \`external/${group.mountName}/\` (来源：${sourceLabel}，只读挂载，共 ${group.items.length} 个文件)`,
+      )
+      for (const item of group.items) {
+        if (renderedExternalCount >= MAX_EXTERNAL_FILES_IN_PROMPT) break
+        renderedExternalCount += 1
+        const cleanRel = item.mountRelPath.replace(/\\/g, '/')
+        const handle =
+          isCloudMode || !item.localPath
+            ? `fileId=\`${item.sourceFileId}\`, ${item.bytes} bytes, readOnly=true`
+            : `fileId=\`${item.sourceFileId}\`, ${item.bytes} bytes, readOnly=true, localPath=\`${item.localPath}\``
+        lines.push(`  - \`external/${group.mountName}/${cleanRel}\` (${handle})`)
+      }
+      if (renderedExternalCount >= MAX_EXTERNAL_FILES_IN_PROMPT && externalList.length > renderedExternalCount) {
+        lines.push(
+          `  - ... (${externalList.length - renderedExternalCount} more read-only external files omitted — call \`container_space_list({ projectId, scope: "external_ref" })\`)`,
+        )
+        break
+      }
+    }
+    lines.push(
+      '- Read-only policy: external references can be read via `container_space_read` or `container_space_fetch_local` (`scope: "external_ref"`), NEVER modified in place; copy/write into the active project via `container_space_write` if edits are needed.',
+    )
   }
 
   if (isCloudMode) {

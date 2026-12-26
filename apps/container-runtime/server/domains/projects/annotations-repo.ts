@@ -38,8 +38,9 @@ export class AnnotationsDomain {
       const { rows } = await client.query(
         hideWorking
           ? `SELECT id FROM sandbox_files
-             WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND area <> 'working'`
-          : `SELECT id FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL`,
+             WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL AND area <> 'working'`
+          : `SELECT id FROM sandbox_files
+             WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL`,
         [anchor.targetId, projectId],
       )
       if (!rows[0]) {

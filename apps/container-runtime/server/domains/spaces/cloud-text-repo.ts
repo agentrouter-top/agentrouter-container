@@ -94,7 +94,7 @@ export class CloudTextDomain {
   ): Promise<BridgeSpaceReadTextResponse> {
     const project = await this.ctx.getProjectOrThrow(projectId)
 
-    let scope: 'project' | 'shared_customer' | 'shared_studio' = 'project'
+    let scope: 'project' | 'shared_customer' | 'shared_studio' | 'external_ref' = 'project'
     let area: SandboxArea | null = null
     let relPath = ''
     let filename = ''
@@ -103,9 +103,11 @@ export class CloudTextDomain {
     let sha256 = ''
     let version: string | null = null
     let storageRelPath = ''
+    let readOnly = false
 
     const projFileRes = await this.ctx.pool.query(
-      `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL`,
+      `SELECT * FROM sandbox_files
+       WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL`,
       [fileId, project.id],
     )
     if (projFileRes.rows[0]) {
@@ -127,17 +129,30 @@ export class CloudTextDomain {
         [fileId, project.subject],
       )
       const sRow = spaceFileRes.rows[0]
-      if (!sRow) {
-        throw new HttpError(404, 'file_not_found', `Cloud space file not found: ${fileId}`)
+      if (sRow) {
+        scope = String(sRow.scope) as 'shared_customer' | 'shared_studio'
+        area = null
+        relPath = String(sRow.path)
+        filename = String(sRow.filename)
+        mimeType = String(sRow.mime_type)
+        bytesCount = Number(sRow.size_bytes)
+        sha256 = String(sRow.sha256)
+        storageRelPath = String(sRow.storage_rel_path)
+      } else {
+        const mounted = await this.ctx.findMountedExternalRefFileById?.(project.id, fileId)
+        if (!mounted) {
+          throw new HttpError(404, 'file_not_found', `Cloud space file not found: ${fileId}`)
+        }
+        scope = 'external_ref'
+        area = null
+        relPath = `external/${mounted.mountName}/${mounted.file.relPathInMount}`
+        filename = mounted.file.filename
+        mimeType = mounted.file.mimeType
+        bytesCount = mounted.file.bytes
+        sha256 = mounted.file.sha256
+        storageRelPath = mounted.file.storageRelPath
+        readOnly = true
       }
-      scope = String(sRow.scope) as 'shared_customer' | 'shared_studio'
-      area = null
-      relPath = String(sRow.path)
-      filename = String(sRow.filename)
-      mimeType = String(sRow.mime_type)
-      bytesCount = Number(sRow.size_bytes)
-      sha256 = String(sRow.sha256)
-      storageRelPath = String(sRow.storage_rel_path)
     }
 
     if (!this.isTextReadableFile(filename, mimeType)) {
@@ -165,7 +180,8 @@ export class CloudTextDomain {
 
     return {
       fileId,
-      scope,
+      scope: scope as BridgeSpaceReadTextResponse['scope'],
+      ...(readOnly ? { readOnly: true } : {}),
       area,
       path: relPath,
       filename,
@@ -228,7 +244,7 @@ export class CloudTextDomain {
 
         const existingRes = await client.query(
           `SELECT * FROM sandbox_files
-           WHERE project_id = $1 AND area = $2 AND path = $3 AND purged_at IS NULL
+           WHERE project_id = $1 AND area = $2 AND path = $3 AND purged_at IS NULL AND deleted_at IS NULL
            ORDER BY created_at DESC
            LIMIT 1
            FOR UPDATE`,
@@ -430,7 +446,9 @@ export class CloudTextDomain {
         }
 
         const fileRes = await client.query(
-          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL FOR UPDATE`,
+          `SELECT * FROM sandbox_files
+           WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL
+           FOR UPDATE`,
           [fileId, project.id],
         )
         const sourceRow = fileRes.rows[0]
@@ -516,7 +534,7 @@ export class CloudTextDomain {
 
           const existingDraftRes = await client.query(
             `SELECT * FROM sandbox_files
-             WHERE project_id = $1 AND area = 'working' AND path = $2 AND purged_at IS NULL
+             WHERE project_id = $1 AND area = 'working' AND path = $2 AND purged_at IS NULL AND deleted_at IS NULL
              ORDER BY created_at DESC
              LIMIT 1
              FOR UPDATE`,
@@ -656,6 +674,16 @@ export class CloudTextDomain {
     } catch (err) {
       for (const relPath of writtenPaths) {
         await this.ctx.storage.deleteStoredFile(relPath).catch(() => {})
+      }
+      if (err instanceof HttpError && err.code === 'file_not_found') {
+        const mounted = await this.ctx.findMountedExternalRefFileById?.(projectId, fileId)
+        if (mounted) {
+          throw new HttpError(
+            403,
+            'readonly_external_ref',
+            '外部引用文件为只读挂载，禁止修改源文件；如需改动请先复制到当前工程内',
+          )
+        }
       }
       throw err
     }
