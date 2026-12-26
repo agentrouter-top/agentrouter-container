@@ -34,7 +34,7 @@ function appendQueryParam(rawUrl, key, val) {
 
 export function createArtifactGuestShareViewController({
   token = '', hostEl = null, initialData = null, initialError = null,
-  doc = null, win = null, fetchImpl = null, loadPdfJs = null,
+  doc = null, win = null, fetchImpl = null, loadPdfJs = null, loadDocxPreview = null,
 } = {}) {
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -70,8 +70,11 @@ export function createArtifactGuestShareViewController({
     const withTok = appendQueryParam(base, 'accessToken', accessToken)
     return download ? appendQueryParam(withTok, 'download', '1') : withTok
   }
-  const resolveArtifactPreviewPdfUrl = (art) =>
-    art ? appendQueryParam(art.previewPdfUrl || buildPublicArtifactPreviewPdfUrl(token, art.artifactId, { accessToken }), 'accessToken', accessToken) : ''
+  const resolveArtifactPreviewPdfUrl = (art) => {
+    if (!art) return ''
+    if (Object.prototype.hasOwnProperty.call(art, 'previewPdfUrl') && !art.previewPdfUrl) return ''
+    return appendQueryParam(art.previewPdfUrl || buildPublicArtifactPreviewPdfUrl(token, art.artifactId, { accessToken }), 'accessToken', accessToken)
+  }
   const resolveArtifactHtmlPreviewUrl = (art) =>
     art ? appendQueryParam(art.htmlPreviewUrl || buildPublicArtifactHtmlPreviewUrl(token, art.artifactId, { accessToken }), 'accessToken', accessToken) : ''
   const resolvePackZipUrl = () =>
@@ -142,6 +145,73 @@ export function createArtifactGuestShareViewController({
       } else if (err?.status === 410 || err?.status === 404) applyErrorState(err)
       else passcodeError = err?.message || '验证失败，请重试。'
       render()
+    }
+  }
+
+  async function renderGuestDocxFallback(d, stageHost, art, seq) {
+    const GUEST_A4_WIDTH = 794
+    const GUEST_A4_HEIGHT = 1123
+    try {
+      const contentUrl = resolveArtifactContentUrl(art, { download: false })
+      const res = await fetchPublicArtifactBuffer(contentUrl, { accessToken, fetchImpl })
+      if (destroyed || seq !== previewLoadSeq || !res?.buffer) return false
+      const loader =
+        typeof loadDocxPreview === 'function'
+          ? loadDocxPreview
+          : () => import('../../vendor/docx-preview-bundle.min.js')
+      const mod = await loader()
+      const renderAsync = mod?.renderAsync || mod?.default?.renderAsync
+      if (typeof renderAsync !== 'function' || destroyed || seq !== previewLoadSeq) return false
+
+      const stagingHost = h('div', { class: 'v5x-docx-staging' }, [], d)
+      const styleHost = h('div', { class: 'v5x-docx-styles' }, [], d)
+      await renderAsync(res.buffer, stagingHost, styleHost, {
+        className: 'ar-docx', inWrapper: true, ignoreWidth: false, ignoreHeight: false, breakPages: true, useBase64URL: true,
+      })
+      if (destroyed || seq !== previewLoadSeq) return false
+
+      let sections = Array.from(stagingHost.querySelectorAll?.('section.ar-docx') || [])
+      if (sections.length === 0) {
+        sections = Array.from(stagingHost.children || stagingHost.childNodes || []).filter((n) => n?.nodeType === 1)
+      }
+      if (sections.length === 0) return false
+
+      const stackEl = h('div', { class: 'v5x-a4-stack' }, [styleHost], d)
+      const deskEl = h('div', { id: 'v5x-guest-a4-desk', class: 'v5x-guest-a4-desk' }, [stackEl], d)
+      const availW = Math.max(480, (stageHost.clientWidth || 1000) - 64)
+      const zoomScale = Math.min(0.82, Math.max(0.54, availW / GUEST_A4_WIDTH))
+
+      sections.forEach((secEl, idx) => {
+        const naturalW = Math.max(GUEST_A4_WIDTH, Math.ceil(Number(secEl.scrollWidth || secEl.offsetWidth) || GUEST_A4_WIDTH))
+        const naturalH = Math.max(GUEST_A4_HEIGHT, Math.ceil(Number(secEl.scrollHeight || secEl.offsetHeight) || GUEST_A4_HEIGHT))
+        const effScale = (GUEST_A4_WIDTH / naturalW) * zoomScale
+        secEl.classList?.add?.('v5-docx-section-inner')
+        const pageArticle = h('article', {
+          class: 'v5x-a4-page is-docx-page',
+          dataset: { pageNumber: String(idx + 1) },
+          style: {
+            padding: '0',
+            width: `${naturalW}px`,
+            height: `${naturalH}px`,
+            minHeight: `${GUEST_A4_HEIGHT}px`,
+            transformOrigin: 'top left',
+            transform: `scale(${effScale})`,
+          },
+        }, [secEl], d)
+        const scaleBox = h('div', {
+          class: 'v5x-a4-scale-box',
+          dataset: { logicalWidth: String(naturalW), logicalHeight: String(naturalH) },
+          style: { width: `${Math.round(naturalW * effScale)}px`, height: `${Math.round(naturalH * effScale)}px` },
+        }, [pageArticle], d)
+        stackEl.appendChild(h('div', { class: 'v5x-a4-row' }, [scaleBox], d))
+      })
+
+      clearEl(stageHost)
+      stageHost.appendChild(deskEl)
+      activeViewerHandle = { destroy() { clearEl(stageHost) } }
+      return true
+    } catch {
+      return false
     }
   }
 
@@ -260,6 +330,11 @@ export function createArtifactGuestShareViewController({
         if (destroyed || seq !== previewLoadSeq) { handle?.destroy?.(); return }
         if (handle && handle.getPageCount() > 0 && !handle.isFallback?.()) { activeViewerHandle = handle; return }
         handle?.destroy?.()
+      }
+      if (kind === 'a4_doc' && /\.docx$/i.test(String(art.filename || ''))) {
+        const renderedDocx = await renderGuestDocxFallback(d, stageHost, art, seq)
+        if (destroyed || seq !== previewLoadSeq) return
+        if (renderedDocx) return
       }
       clearEl(stageHost)
       stageHost.appendChild(renderFallbackCard(d, art, canDownload ? '当前文档支持下载完整原件查看与打印。' : '当前文档在线版式转换暂未就绪，请联系分享人确认权限。'))

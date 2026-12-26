@@ -632,4 +632,95 @@ describe('XuZhang V5 Track Blue-4: HTML Draft Sandbox Viewer & Public Guest Arti
       }),
     ).toBe('binary')
   })
+
+  it('Round-1 UX regressions: renders guest .docx via docx-preview when previewPdfUrl is null (0 HTTP 503s, allowDownload=false) and reloads HTML draft to latest v2 URL', async () => {
+    // 1. Public guest .docx without Gotenberg (`previewPdfUrl: null`) & `allowDownload: false`
+    const env = createMiniEnv('/share/docx_tok')
+    const host = env.doc.createElement('div')
+    env.body.appendChild(host)
+    const fetchedUrls: string[] = []
+    const docxCtrl = createArtifactGuestShareViewController({
+      token: 'docx_tok',
+      hostEl: host,
+      doc: env.doc,
+      win: env.win,
+      fetchImpl: vi.fn(async (url: string) => {
+        fetchedUrls.push(url)
+        if (url === '/api/public/v1/shares/docx_tok') {
+          return makeJsonResponse(200, {
+            shareKind: 'artifact',
+            scope: 'single_artifact',
+            title: '标书正文.docx',
+            versionMode: 'live_head',
+            allowDownload: false,
+            requiresPasscode: false,
+            unlocked: true,
+            expiresAt: null,
+            packDownloadUrl: null,
+            artifacts: [
+              {
+                artifactId: 'art_docx_1',
+                kind: 'official',
+                kindLabel: '正式正件',
+                title: '标书正文.docx',
+                summary: '',
+                filename: '标书正文.docx',
+                mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                previewKind: 'a4_doc',
+                bytes: 4096,
+                sha256: 'a'.repeat(64),
+                versionNum: 1,
+                versionLabel: 'v1',
+                updatedAt: '2026-12-27T00:00:00.000Z',
+                contentUrl: '/api/public/v1/shares/docx_tok/artifacts/art_docx_1/content',
+                previewPdfUrl: null,
+                htmlPreviewUrl: null,
+              },
+            ],
+          })
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['content-type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document']]),
+          arrayBuffer: async () => new Uint8Array([0x50, 0x4b, 0x03, 0x04]).buffer,
+        }
+      }),
+      loadDocxPreview: async () => ({
+        renderAsync: async (_buf: ArrayBuffer, stagingHost: MiniElement) => {
+          const sec = env.doc.createElement('section')
+          sec.className = 'ar-docx'
+          sec.textContent = 'DOCX_GUEST_RENDERED_BODY'
+          stagingHost.appendChild(sec)
+        },
+      }),
+    })
+    await docxCtrl.mount(host)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(fetchedUrls.some((u) => u.includes('/preview-pdf'))).toBe(false)
+    expect(fetchedUrls).toContain('/api/public/v1/shares/docx_tok/artifacts/art_docx_1/content')
+    expect(host.querySelector('.v5x-a4-page.is-docx-page')).not.toBeNull()
+    expect(host.textContent).toContain('DOCX_GUEST_RENDERED_BODY')
+    docxCtrl.destroy()
+
+    // 2. HTML draft reloadDraft resolves latest version URL dynamically (v1 -> v2)
+    let latestVer = 1
+    const envHtml = createMiniEnv('/')
+    const stage = envHtml.doc.createElement('div')
+    envHtml.body.appendChild(stage)
+    const viewer = mountHtmlDraftViewer(stage, {
+      artifactId: 'art_html_1',
+      projectId: 'prj_1',
+      previewUrl: '/api/container/v1/projects/prj_1/artifacts/art_html_1/html-preview?bridge=1&versionNum=1',
+      resolvePreviewUrl: () =>
+        `/api/container/v1/projects/prj_1/artifacts/art_html_1/html-preview?bridge=1&versionNum=${latestVer}`,
+      doc: envHtml.doc,
+      win: envHtml.win,
+    })
+    expect(String(viewer.getIframe()?.src || '')).toContain('versionNum=1')
+    latestVer = 2
+    viewer.reload()
+    expect(String(viewer.getIframe()?.src || '')).toContain('versionNum=2')
+    viewer.destroy()
+  })
 })

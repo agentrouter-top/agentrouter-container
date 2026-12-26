@@ -701,4 +701,81 @@ describe('Artifact Substrate Red-Team Security Matrix (RT-01, RT-02, RT-04, RT-0
     const legacyPublic = await fetch(`${hOps.baseUrl}/api/shares/${legacyToken}`)
     expect(legacyPublic.status).toBe(200)
   })
+
+  it('Round-1 Red-Team Regressions: seals /external-refs download XSS, manual_release working hijack & 409 active file conflict', async () => {
+    const h = await createSecurityHarness({ DELIVERY_RELEASE_MODE: 'manual_release' })
+    cleanups.push(h.cleanup)
+
+    const custHeaders = { 'Content-Type': 'application/json', 'X-Subject': 'usr_r1' }
+    const bridgeHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${h.bridgeToken}`, 'X-Agent-Id': 'agent_r1' }
+
+    const pA = ((await (await fetch(`${h.baseUrl}/api/container/v1/projects`, { method: 'POST', headers: custHeaders, body: JSON.stringify({ title: 'P-A', deliveryReleaseMode: 'manual_release' }) })).json()) as { project: { id: string } }).project.id
+    const pB = ((await (await fetch(`${h.baseUrl}/api/container/v1/projects`, { method: 'POST', headers: custHeaders, body: JSON.stringify({ title: 'P-B' }) })).json()) as { project: { id: string } }).project.id
+
+    // 1. P0 RT-02: /external-refs/:refId/download?inline=1 MUST neutralize active HTML/SVG
+    const hostileHtml = await uploadBridgeFile(h.baseUrl, h.bridgeToken, pA, {
+      relPath: '设计稿/hostile.html',
+      mimeType: 'text/html; charset=utf-8',
+      content: '<html><body><script>alert(document.cookie)</script></body></html>',
+    })
+    const refRes = await fetch(`${h.baseUrl}/api/container/v1/projects/${pB}/external-refs`, {
+      method: 'POST',
+      headers: custHeaders,
+      body: JSON.stringify({
+        sourceKind: 'project',
+        sourceProjectId: pA,
+        targetType: 'file',
+        sourceFileId: hostileHtml.file.id,
+      }),
+    })
+    expect(refRes.status).toBe(201)
+    const refJson = (await refRes.json()) as { ref?: { id: string }; externalRef?: { id: string } }
+    const refId = (refJson.ref ?? refJson.externalRef)!.id
+    const extDl = await fetch(`${h.baseUrl}/api/container/v1/projects/${pB}/external-refs/${refId}/download?inline=1`, {
+      headers: { 'X-Subject': 'usr_r1' },
+    })
+    expect(extDl.status).toBe(200)
+    expect(extDl.headers.get('content-disposition')).toContain('attachment')
+    expect(extDl.headers.get('content-type')).toBe('application/octet-stream')
+    expect(extDl.headers.get('content-security-policy')).toBe('sandbox')
+
+    // 2. P1 RT-06: manual_release hidden working artifact cannot be hijacked or leaked via POST /artifacts { artifactId, fileId }
+    const workFile = await uploadBridgeFile(h.baseUrl, h.bridgeToken, pA, {
+      area: 'working',
+      relPath: 'secret-work.html',
+      mimeType: 'text/html; charset=utf-8',
+      content: '<h1>secret working draft</h1>',
+    })
+    const workArtRes = await fetch(`${h.baseUrl}/api/bridge/v1/projects/${pA}/artifacts/upsert`, {
+      method: 'POST',
+      headers: bridgeHeaders,
+      body: JSON.stringify({ fileId: workFile.file.id, kind: 'design_draft', title: 'SECRET_WORKING_TITLE', summary: 'SECRET_WORKING_SUMMARY' }),
+    })
+    expect(workArtRes.status).toBe(201)
+    const workArtId = ((await workArtRes.json()) as { artifact: { id: string } }).artifact.id
+
+    const hijackRes = await fetch(`${h.baseUrl}/api/container/v1/projects/${pA}/artifacts`, {
+      method: 'POST',
+      headers: custHeaders,
+      body: JSON.stringify({ artifactId: workArtId, fileId: hostileHtml.file.id }),
+    })
+    const hijackText = await hijackRes.text()
+    expect(hijackRes.status).toBe(404)
+    expect(hijackText).not.toContain('SECRET_WORKING_TITLE')
+    expect(hijackText).not.toContain('SECRET_WORKING_SUMMARY')
+
+    // 3. P1: Reassigning active artifactId to a fileId that already has an active artifact returns 409 (not 500!)
+    const f2 = await uploadBridgeFile(h.baseUrl, h.bridgeToken, pA, { relPath: 'second.md', mimeType: 'text/markdown', content: '# two' })
+    const art1 = ((await (await fetch(`${h.baseUrl}/api/container/v1/projects/${pA}/artifacts`, { method: 'POST', headers: custHeaders, body: JSON.stringify({ fileId: hostileHtml.file.id }) })).json()) as { artifact: { id: string } }).artifact
+    await fetch(`${h.baseUrl}/api/container/v1/projects/${pA}/artifacts`, { method: 'POST', headers: custHeaders, body: JSON.stringify({ fileId: f2.file.id }) })
+
+    const conflictRes = await fetch(`${h.baseUrl}/api/container/v1/projects/${pA}/artifacts`, {
+      method: 'POST',
+      headers: custHeaders,
+      body: JSON.stringify({ artifactId: art1.id, fileId: f2.file.id }),
+    })
+    expect(conflictRes.status).toBe(409)
+    const conflictJson = (await conflictRes.json()) as { error: { code: string } }
+    expect(conflictJson.error.code).toBe('artifact_file_conflict')
+  })
 })

@@ -500,7 +500,7 @@ export class ArtifactSharesDomain {
 
   async getPublicShareView(
     rawToken: string,
-    options: { accessToken?: string | null; sessionSecret: string },
+    options: { accessToken?: string | null; sessionSecret: string; gotenbergEnabled?: boolean },
   ): Promise<PublicArtifactShareView> {
     return getPublicShareViewQuery(this.ctx, this.artifacts, rawToken, options)
   }

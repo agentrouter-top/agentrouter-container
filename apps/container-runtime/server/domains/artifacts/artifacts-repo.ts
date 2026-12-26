@@ -35,6 +35,7 @@ import {
   notifyArtifactsArchivedForFilesQuery,
   notifyArtifactsForFilesQuery,
   resolveArtifactRevisionBytesQuery,
+  resolveAuthenticatedHtmlPreviewQuery,
   resolvePackEntriesForCustomerQuery,
   syncArtifactsOnFilesRenamedOrMovedQuery,
   touchArtifactsForFileVersionQuery,
@@ -178,13 +179,18 @@ export class ArtifactsDomain {
       let existingArtifactRow: Record<string, unknown> | null = null
       if (body.artifactId) {
         const res = await client.query(
-          `SELECT * FROM project_artifacts WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+          `SELECT pa.*, sf.area AS file_area
+           FROM project_artifacts pa
+           INNER JOIN sandbox_files sf ON sf.id = pa.file_id AND sf.project_id = pa.project_id
+           WHERE pa.id = $1 AND pa.project_id = $2
+           FOR UPDATE OF pa`,
           [body.artifactId, project.id],
         )
-        if (!res.rows[0]) {
+        const existing = res.rows[0]
+        if (!existing || (hideWorking && String(existing.file_area) === 'working')) {
           throw new HttpError(404, 'artifact_not_found', `Artifact not found: ${body.artifactId}`)
         }
-        existingArtifactRow = res.rows[0]
+        existingArtifactRow = existing
       }
 
       const targetFileId = body.fileId ?? (existingArtifactRow ? String(existingArtifactRow.file_id) : '')
@@ -243,6 +249,24 @@ export class ArtifactsDomain {
 
       if (existingArtifactRow) {
         artifactId = String(existingArtifactRow.id)
+        if (
+          String(existingArtifactRow.status) === 'active' &&
+          targetFileId !== String(existingArtifactRow.file_id)
+        ) {
+          const conflictRes = await client.query(
+            `SELECT id FROM project_artifacts
+             WHERE project_id = $1 AND file_id = $2 AND status = 'active' AND id <> $3
+             LIMIT 1`,
+            [project.id, targetFileId, artifactId],
+          )
+          if (conflictRes.rows[0]) {
+            throw new HttpError(
+              409,
+              'artifact_file_conflict',
+              `Target file ${targetFileId} is already bound to active artifact ${String(conflictRes.rows[0].id)}`,
+            )
+          }
+        }
         const nextKind = body.kind ?? String(existingArtifactRow.kind)
         const nextTitle = body.title ?? String(existingArtifactRow.title)
         const nextSummary = body.summary ?? String(existingArtifactRow.summary ?? '')
@@ -742,51 +766,15 @@ export class ArtifactsDomain {
     artifactId: string,
     expectedAccess: string | ProjectAccessContext,
     options: { versionNum?: number | null } = {},
-  ): Promise<{
-    revision: ResolvedArtifactRevision
-    config: ArtifactSubstrateConfig
-  }> {
-    const project = await this.ctx.getProjectOrThrow(projectId, expectedAccess)
-    const hideWorking = shouldHideWorkingArea(project, expectedAccess)
-    const config = this.getConfig()
-    if (!config.htmlSandboxPolicy.enabled) {
-      throw new HttpError(403, 'html_sandbox_disabled', '当前应用未启用 HTML 交互稿预览')
-    }
-
-    const artifact = await this.getArtifactViewById(project.id, artifactId, hideWorking)
-    if (!artifact || artifact.fileState !== 'available') {
-      throw new HttpError(404, 'artifact_not_found', `Artifact not found: ${artifactId}`)
-    }
-
-    const targetVersionNum =
-      options.versionNum ??
-      (artifact.pinMode === 'pinned_version' ? artifact.pinnedVersionNum : null)
-
-    const revision = await this.resolveArtifactRevisionBytes({
-      projectId: project.id,
-      fileId: artifact.fileId,
-      requestedVersionNum: targetVersionNum,
-      forPublicShare: false,
-      hideWorking,
-    })
-    return { revision, config }
+  ): Promise<{ revision: ResolvedArtifactRevision; config: ArtifactSubstrateConfig }> {
+    return resolveAuthenticatedHtmlPreviewQuery(this.ctx, this.getConfig(), projectId, artifactId, expectedAccess, options)
   }
 
   async resolvePackEntriesForCustomer(
     projectId: string,
     rawKind: string | null | undefined,
     expectedAccess: string | ProjectAccessContext,
-  ): Promise<{
-    downloadFilename: string
-    entries: ZipPackSourceEntry[]
-    limits: ZipPackPolicyLimits
-  }> {
-    return resolvePackEntriesForCustomerQuery(
-      this.ctx,
-      this.getConfig(),
-      projectId,
-      rawKind,
-      expectedAccess,
-    )
+  ): Promise<{ downloadFilename: string; entries: ZipPackSourceEntry[]; limits: ZipPackPolicyLimits }> {
+    return resolvePackEntriesForCustomerQuery(this.ctx, this.getConfig(), projectId, rawKind, expectedAccess)
   }
 }

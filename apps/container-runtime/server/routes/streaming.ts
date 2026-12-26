@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { promisify } from 'node:util'
 import { gzip as zlibGzip } from 'node:zlib'
 import { resolveProjectEffectiveReleaseMode } from '../config.ts'
+import { isActiveOrScriptableDownload } from '../domains/artifacts/html-sandbox.ts'
 import { mergeAutoReleaseSubjectsFromOverrides } from '../domains/operator/operator-overrides-query.ts'
 import {
   buildExportDocxFilename,
@@ -500,13 +501,21 @@ export async function serveByteStreamWithRange(
   const total = bytes.byteLength
   const sha256 = String(meta.sha256 || '').trim()
   const etag = sha256 ? `"${sha256}"` : ''
-  const forceDownload = url.searchParams.get('download') === '1'
-  const forceInline = url.searchParams.get('inline') === '1'
+  // Central defense-in-depth: active/scriptable files (.html/.htm/.xhtml/.svg/.xml)
+  // MUST NEVER render inline on download endpoints (/files, /external-refs, /personal-space, /shares).
+  const isScriptable = isActiveOrScriptableDownload(meta.filename, meta.mimeType)
+  const effectiveMimeType = isScriptable ? 'application/octet-stream' : meta.mimeType
+  const forceDownload = isScriptable || url.searchParams.get('download') === '1'
+  const forceInline = !isScriptable && url.searchParams.get('inline') === '1'
   const useInline =
-    !forceDownload && (forceInline || meta.mimeType.toLowerCase().startsWith('audio/'))
+    !forceDownload && (forceInline || effectiveMimeType.toLowerCase().startsWith('audio/'))
   const disposition = useInline
     ? contentDispositionInline(meta.filename)
     : contentDisposition(meta.filename)
+  const sandboxCspHeader: Record<string, string> =
+    isScriptable && !res.getHeader('Content-Security-Policy')
+      ? { 'Content-Security-Policy': 'sandbox' }
+      : {}
 
   const rangeHeader = readHeader(req, 'range')?.trim()
   if (rangeHeader) {
@@ -561,12 +570,13 @@ export async function serveByteStreamWithRange(
     const outBytes = method === 'HEAD' ? 0 : slice.byteLength
     if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
     res.writeHead(206, {
-      'Content-Type': meta.mimeType,
+      'Content-Type': effectiveMimeType,
       'Content-Length': String(slice.byteLength),
       'Content-Range': `bytes ${start}-${clampedEnd}/${total}`,
       'Accept-Ranges': 'bytes',
       'X-Content-Sha256': meta.sha256,
       ...(etag ? { ETag: etag } : {}),
+      ...sandboxCspHeader,
       'X-Content-Type-Options': 'nosniff',
       'Content-Disposition': disposition,
     })
@@ -574,7 +584,7 @@ export async function serveByteStreamWithRange(
     return outBytes
   }
 
-  const compressible = isCompressibleDownloadMime(meta.mimeType)
+  const compressible = isCompressibleDownloadMime(effectiveMimeType)
   const presetCacheControl = res.getHeader('Cache-Control')
   const hasPresetNoStore =
     presetCacheControl !== undefined &&
@@ -616,13 +626,14 @@ export async function serveByteStreamWithRange(
   const outBytes = method === 'HEAD' ? 0 : payloadBuf.byteLength
   if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
   res.writeHead(200, {
-    'Content-Type': meta.mimeType,
+    'Content-Type': effectiveMimeType,
     'Content-Length': String(payloadBuf.byteLength),
     'Accept-Ranges': 'bytes',
     'Cache-Control': effectiveCacheControl,
     ...(etag && !hasPresetNoStore ? { ETag: etag } : {}),
     ...(gzipped ? { 'Content-Encoding': 'gzip' } : {}),
     ...(compressible ? { Vary: 'Accept-Encoding' } : {}),
+    ...sandboxCspHeader,
     'X-Content-Sha256': meta.sha256,
     'X-Content-Type-Options': 'nosniff',
     'Content-Disposition': disposition,

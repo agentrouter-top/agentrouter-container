@@ -392,7 +392,7 @@ export async function getPublicShareViewQuery(
   ctx: StoreDomainContext,
   artifacts: ArtifactsDomain,
   rawToken: string,
-  options: { accessToken?: string | null; sessionSecret: string },
+  options: { accessToken?: string | null; sessionSecret: string; gotenbergEnabled?: boolean },
 ): Promise<PublicArtifactShareView> {
   const share = await resolveActivePublicShareByToken(ctx, rawToken)
   const requiresPasscode = Boolean(share.passcodeHash)
@@ -426,7 +426,10 @@ export async function getPublicShareViewQuery(
     const previewKind = classifyArtifactPreviewKind(e.filename, e.mimeType)
     const encAid = encodeURIComponent(e.artifactId)
     const isHtml = previewKind === 'html_draft'
-    const isOfficePdf = !isHtml && isGotenbergConvertibleFile(e.filename, e.mimeType)
+    const isOfficePdf =
+      !isHtml &&
+      options.gotenbergEnabled !== false &&
+      isGotenbergConvertibleFile(e.filename, e.mimeType)
     return {
       artifactId: e.artifactId,
       kind: e.kind,

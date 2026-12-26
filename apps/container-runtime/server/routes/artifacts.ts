@@ -576,6 +576,7 @@ export async function tryRoutePublicArtifactShares(
     const view = await ctx.store.artifactShares.getPublicShareView(rawToken, {
       accessToken,
       sessionSecret: ctx.config.sessionSecret,
+      gotenbergEnabled: Boolean(ctx.config.officePreviewGotenbergUrl),
     })
     sendJson(res, 200, view, { ...PUBLIC_SHARE_SECURITY_HEADERS })
     return true

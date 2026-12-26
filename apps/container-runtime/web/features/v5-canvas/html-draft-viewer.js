@@ -125,6 +125,7 @@ export function mountHtmlDraftViewer(
     artifactId = '',
     projectId = '',
     previewUrl = '',
+    resolvePreviewUrl = null,
     downloadUrl = '',
     versionLabel = '',
     readOnly = false,
@@ -262,7 +263,8 @@ export function mountHtmlDraftViewer(
       lastChoiceAtMs = 0
     }
     statusSpan.textContent = '正在重新加载设计稿…'
-    const nextUrl = appendCacheBustParam(previewUrl, reloadSeq)
+    const baseUrl = (typeof resolvePreviewUrl === 'function' ? resolvePreviewUrl() : '') || previewUrl
+    const nextUrl = appendCacheBustParam(baseUrl, reloadSeq)
     const nextFrame = buildSandboxedIframe(nextUrl)
     if (iframeEl) {
       try {

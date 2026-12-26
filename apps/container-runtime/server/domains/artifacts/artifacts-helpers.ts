@@ -536,3 +536,45 @@ export async function notifyArtifactsArchivedForFilesQuery(
     })
   }
 }
+
+export async function resolveAuthenticatedHtmlPreviewQuery(
+  ctx: StoreDomainContext,
+  config: ArtifactSubstrateConfig,
+  projectId: string,
+  artifactId: string,
+  expectedAccess: string | ProjectAccessContext,
+  options: { versionNum?: number | null } = {},
+): Promise<{
+  revision: ResolvedArtifactRevision
+  config: ArtifactSubstrateConfig
+}> {
+  const project = await ctx.getProjectOrThrow(projectId, expectedAccess)
+  const hideWorking = shouldHideWorkingArea(project, expectedAccess)
+  if (!config.htmlSandboxPolicy.enabled) {
+    throw new HttpError(403, 'html_sandbox_disabled', '当前应用未启用 HTML 交互稿预览')
+  }
+
+  const { rows } = await ctx.pool.query(
+    `${ARTIFACT_VIEW_SELECT_SQL}
+     WHERE pa.project_id = $1 AND pa.id = $2
+     LIMIT 1`,
+    [project.id, artifactId],
+  )
+  const artifact = rows[0] ? buildArtifactViewFromJoinedRow(rows[0], hideWorking) : null
+  if (!artifact || artifact.fileState !== 'available') {
+    throw new HttpError(404, 'artifact_not_found', `Artifact not found: ${artifactId}`)
+  }
+
+  const targetVersionNum =
+    options.versionNum ??
+    (artifact.pinMode === 'pinned_version' ? artifact.pinnedVersionNum : null)
+
+  const revision = await resolveArtifactRevisionBytesQuery(ctx, {
+    projectId: project.id,
+    fileId: artifact.fileId,
+    requestedVersionNum: targetVersionNum,
+    forPublicShare: false,
+    hideWorking,
+  })
+  return { revision, config }
+}
