@@ -1393,4 +1393,63 @@ describe('XuZhang V5 FE-1 Shell, IdentityDialog, Dual-Space Rail, Personal Space
       env.restore()
     }
   })
+
+  it('11. Enforces BP-2 Misty Alabaster backplane containment: Left Rail sits beside Center Porcelain Island, subbar lives strictly inside Center Island, and zero duplicate space switchers appear when rail is expanded (fbk_899b1a4f8752)', async () => {
+    const env = createV5TestEnv()
+    resetState()
+
+    const repo = { id: 'prj_bp2', title: '华南智算中心投标方案', latestVersion: 'v2.4', status: 'in_progress' }
+    state.projects = [repo]
+    syncChatAndPreviewProject({ project: repo, files: [] })
+
+    try {
+      const shell = createV5ShellController({}, { doc: env.doc, win: env.win })
+      shell.mount()
+
+      const canvasBody = env.doc.getElementById('v5-shell-canvas-body')!
+      const railHost = env.doc.getElementById('v5-shell-rail-host')!
+      const railResizer = env.doc.getElementById('v5-rail-resizer')!
+      const centerIsland = env.doc.getElementById('v5-shell-center-island')!
+      const subbarHost = env.doc.getElementById('v5-shell-subbar-host')!
+      const mainViewport = env.doc.getElementById('v5-shell-main-viewport')!
+
+      // Flaw 2 & 3: Left Directory Rail + Rail Resizer + Center Porcelain Island are siblings in #v5-shell-canvas-body
+      expect(railHost.parentNode).toBe(canvasBody)
+      expect(railResizer.parentNode).toBe(canvasBody)
+      expect(centerIsland.parentNode).toBe(canvasBody)
+      expect(canvasBody.childNodes.indexOf(railHost)).toBeLessThan(canvasBody.childNodes.indexOf(railResizer))
+      expect(canvasBody.childNodes.indexOf(railResizer)).toBeLessThan(canvasBody.childNodes.indexOf(centerIsland))
+
+      // Subbar lives STRICTLY INSIDE #v5-shell-center-island (never straddling above Left Rail!)
+      expect(subbarHost.parentNode).toBe(centerIsland)
+      expect(mainViewport.parentNode).toBe(centerIsland)
+      expect(centerIsland.childNodes.indexOf(subbarHost)).toBeLessThan(centerIsland.childNodes.indexOf(mainViewport))
+
+      // Flaw 1: Single space switcher when rail is expanded -> NO duplicate #v5-subbar-space-pill!
+      expect(env.doc.getElementById('v5-rail-tab-repo')).toBeTruthy()
+      expect(env.doc.getElementById('v5-rail-tab-personal')).toBeTruthy()
+      expect(env.doc.getElementById('v5-subbar-space-pill')).toBeNull()
+
+      // When rail collapses -> compact subbar space pill appears cleanly inside Center Island header
+      shell.toggleRail(true)
+      expect(env.doc.getElementById('v5-subbar-space-pill')).toBeTruthy()
+      expect(env.doc.getElementById('v5-subbar-space-pill')?.closest('#v5-shell-center-island')).toBe(centerIsland)
+
+      // Expanding rail removes the duplicate subbar space pill again
+      shell.toggleRail(false)
+      expect(env.doc.getElementById('v5-subbar-space-pill')).toBeNull()
+
+      // Verify BP-2 CSS tokens & floating island architecture (ZERO backdrop-filter)
+      const integrationCss = await readFile(path.join(WEB_DIR, 'styles', 'features', 'v5-integration.css'), 'utf8')
+      expect(integrationCss).toContain('#EFEFF5')
+      expect(integrationCss).toContain('.v5-center-island')
+      expect(integrationCss).toContain('--v5-island-radius: 12px')
+      expect(integrationCss).toContain('--v5-island-head-h: 40px')
+      expect(integrationCss).not.toMatch(/backdrop-filter/i)
+
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
 })

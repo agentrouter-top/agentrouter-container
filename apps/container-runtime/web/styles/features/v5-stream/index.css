@@ -19,6 +19,63 @@
 }
 .v5-stream-root.hidden { display: none; }
 
+/* ---- 0. BP-2 Floating Porcelain Conversation Island Header (40px, Aligned with Center Island) ---- */
+.v5-stream-island-head {
+  flex: 0 0 var(--v5-island-head-h, 40px);
+  height: var(--v5-island-head-h, 40px);
+  padding: 0 var(--v5-stream-px, 24px);
+  background: var(--v5-paper, #FFFFFF);
+  border-bottom: 1px solid var(--v5-line-hair, rgba(43, 37, 66, 0.068));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.v5-stream-head-l { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.v5-stream-head-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--v5-emerald-deep, #16805C);
+  flex-shrink: 0;
+  transition: background-color 0.18s ease;
+}
+.v5-stream-head-dot.is-running {
+  background: var(--v5-indigo, #5B4D96);
+  animation: v5SsePulse 1.6s ease-in-out infinite;
+}
+.v5-stream-head-dot.is-reconnecting {
+  background: var(--v5-amber, #B47120);
+  animation: v5SsePulse 1.4s ease-in-out infinite;
+}
+.v5-stream-head-title { font-size: 12.2px; font-weight: 640; color: var(--v5-ink, #151320); white-space: nowrap; }
+.v5-stream-head-sep { font-size: 11.5px; color: var(--v5-ink-faint, #9893AA); user-select: none; }
+.v5-stream-head-sub { font-size: 11.4px; font-weight: 500; color: var(--v5-ink-muted, #76718B); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.v5-stream-head-r { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.v5-stream-head-meta {
+  font-family: var(--v5-font-mono, var(--font-mono));
+  font-variant-numeric: tabular-nums;
+  font-size: 10.6px;
+  color: var(--v5-ink-faint, #9893AA);
+  white-space: nowrap;
+}
+.v5-stream-head-pill {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.6px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--v5-indigo-deep, #3D3073);
+  background: var(--v5-indigo-soft, #F5F3FA);
+}
+.v5-stream-head-pill.is-pending { color: var(--v5-indigo-deep, #3D3073); background: #EFEBF8; }
+.v5-stream-head-pill.is-warn { color: var(--v5-amber-deep, #8A500E); background: var(--v5-amber-whisper, #FCF9F2); }
+.v5-stream-head-pill.is-hidden { display: none; }
+
 /* ---- 1. Whisper SSE Reconnect Strip (Top of Right Column, Non-Blocking) ---- */
 .v5-sse-whisper-host { flex: 0 0 auto; background: var(--v5-paper, #FFFFFF); }
 .v5-sse-whisper {
@@ -658,6 +715,11 @@
 
 /* ---- 1280x800 Compact Laptop Responsive Spec (<= 1340px) ---- */
 @media (max-width: 1340px) {
+  .v5-stream-island-head {
+    flex-basis: var(--v5-island-head-h, 38px);
+    height: var(--v5-island-head-h, 38px);
+    padding: 0 var(--v5-stream-px-compact, 18px);
+  }
   .v5-sse-whisper,
   .v5-update-whisper { padding: 0 var(--v5-stream-px-compact, 18px); }
   .v5-s2d-stream { padding: 11px var(--v5-stream-px-compact, 18px) clamp(100px, 22vh, 180px); }

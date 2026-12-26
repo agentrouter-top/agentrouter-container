@@ -349,7 +349,8 @@ export function createV5LayoutResizersController({
     if (!d) return false
 
     const body = getCanvasBodyEl()
-    const mainViewport = d.getElementById?.('v5-shell-main-viewport')
+    const centerAnchor =
+      d.getElementById?.('v5-shell-center-island') || d.getElementById?.('v5-shell-main-viewport')
     if (body) {
       if (!railResizerEl) {
         railResizerEl = d.getElementById?.('v5-rail-resizer') || null
@@ -382,8 +383,8 @@ export function createV5LayoutResizersController({
         )
       }
       if (railResizerEl && railResizerEl.parentNode !== body) {
-        if (mainViewport && mainViewport.parentNode === body && typeof body.insertBefore === 'function') {
-          body.insertBefore(railResizerEl, mainViewport)
+        if (centerAnchor && centerAnchor.parentNode === body && typeof body.insertBefore === 'function') {
+          body.insertBefore(railResizerEl, centerAnchor)
         } else {
           body.appendChild(railResizerEl)
         }

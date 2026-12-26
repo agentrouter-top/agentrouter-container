@@ -97,34 +97,38 @@ export function createDualSpaceRailController({
       h('span', { id: 'v5-rail-toggle-label', text: isCollapsed ? '展开导航栏' : '收起导航栏' }, [], d),
     ], d)
 
-    const spacePill = h('div', {
-      id: 'v5-subbar-space-pill',
-      class: 'v5-subbar-space-pill',
-      role: 'tablist',
-      'aria-label': '工程仓库与个人空间切换',
-    }, [
-      h('button', {
-        id: 'v5-subbar-space-repo',
-        type: 'button',
-        class: `v5-subbar-sp-btn${!isPersonal ? ' is-active' : ''}`,
-        role: 'tab',
-        'aria-selected': String(!isPersonal),
-        dataset: { spaceMode: 'repo' },
-        text: '工程仓库',
-        on: { click: () => onSwitchSpace?.('repo') },
-      }, [], d),
-      h('span', { class: 'v5-subbar-sp-slash', 'aria-hidden': 'true', text: '/' }, [], d),
-      h('button', {
-        id: 'v5-subbar-space-personal',
-        type: 'button',
-        class: `v5-subbar-sp-btn${isPersonal ? ' is-active' : ''}`,
-        role: 'tab',
-        'aria-selected': String(isPersonal),
-        dataset: { spaceMode: 'personal' },
-        text: '个人空间',
-        on: { click: () => onSwitchSpace?.('personal') },
-      }, [], d),
-    ], d)
+    // Flaw 1 fix (BP-2): Keep SINGLE space switcher at top of expanded Left Directory Rail;
+    // render the compact subbar space pill ONLY when Left Rail is collapsed!
+    const spacePill = isCollapsed
+      ? h('div', {
+          id: 'v5-subbar-space-pill',
+          class: 'v5-subbar-space-pill',
+          role: 'tablist',
+          'aria-label': '工程仓库与个人空间切换',
+        }, [
+          h('button', {
+            id: 'v5-subbar-space-repo',
+            type: 'button',
+            class: `v5-subbar-sp-btn${!isPersonal ? ' is-active' : ''}`,
+            role: 'tab',
+            'aria-selected': String(!isPersonal),
+            dataset: { spaceMode: 'repo' },
+            text: '工程仓库',
+            on: { click: () => onSwitchSpace?.('repo') },
+          }, [], d),
+          h('span', { class: 'v5-subbar-sp-slash', 'aria-hidden': 'true', text: '/' }, [], d),
+          h('button', {
+            id: 'v5-subbar-space-personal',
+            type: 'button',
+            class: `v5-subbar-sp-btn${isPersonal ? ' is-active' : ''}`,
+            role: 'tab',
+            'aria-selected': String(isPersonal),
+            dataset: { spaceMode: 'personal' },
+            text: '个人空间',
+            on: { click: () => onSwitchSpace?.('personal') },
+          }, [], d),
+        ], d)
+      : null
 
     let viewSlot
     let rightSlotContent = []

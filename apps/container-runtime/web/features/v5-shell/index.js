@@ -101,7 +101,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
 
   const mounts = resolveShellMounts()
 
-  // Prepare Left Subbar + Rail + Center Viewport + Toast Host inside `#v5-shell-rail-mount`
+  // Prepare Recessed Left Rail + Center Floating Porcelain Island (Subbar + Viewport + Toast Host) inside `#v5-shell-rail-mount`
   function ensureLeftChromeStructure() {
     const d = getDoc()
     const railAnchor = mounts.railMountEl
@@ -119,20 +119,31 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     )
     toastHostEl = h('div', { id: 'v5-shell-toast-host', class: 'v5-shell-toast-host' }, [], d)
 
+    const centerIsland = h(
+      'section',
+      {
+        id: 'v5-shell-center-island',
+        class: 'v5-center-island',
+        'aria-label': '项目文档与工作画布',
+      },
+      [
+        subbarHostEl,
+        h('div', { id: 'v5-shell-main-viewport', class: 'v5-main-viewport' }, [viewportHostEl, toastHostEl], d),
+      ],
+      d,
+    )
+
     const bodyRow = h(
       'div',
       { id: 'v5-shell-canvas-body', class: 'v5-canvas-body' },
-      [
-        railHostEl,
-        h('div', { id: 'v5-shell-main-viewport', class: 'v5-main-viewport' }, [viewportHostEl, toastHostEl], d),
-      ],
+      [railHostEl, centerIsland],
       d,
     )
 
     leftChromeEl = h(
       'div',
       { id: 'v5-shell-left-chrome', class: 'v5-shell-left-chrome' },
-      [subbarHostEl, bodyRow],
+      [bodyRow],
       d,
     )
 
