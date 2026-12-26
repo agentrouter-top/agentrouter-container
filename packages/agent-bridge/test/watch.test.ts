@@ -5794,7 +5794,7 @@ describe('Frontdesk Lane 1 Zero-Arbitrary-Wall-Clock-Kill & Activity-Resettable 
     cleanups.push(() => server.stop())
 
     const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-fd-real-stall-'))
-    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
 
     // Mock warm `agy` stream-json CLI script supporting both streaming mode and silent-hang mode
     const mockScript = path.join(workDir, 'mock-warm-agy.mjs')
@@ -5810,21 +5810,23 @@ rl.on('line', (line) => {
     return;
   }
   let count = 0;
-  const iv = setInterval(() => {
+  const emitStep = () => {
     count += 1;
     process.stdout.write(JSON.stringify({
       event: 'step_update',
       conversation_id: 'conv_stream_alive',
       step_update: { step_index: count, thinking_delta: 'working step ' + count }
     }) + '\\n');
-    if (count >= 7) {
+    if (count >= 12) {
       clearInterval(iv);
       process.stdout.write(JSON.stringify({
         event: 'result',
-        result: { conversation_id: 'conv_stream_alive', status: 'SUCCESS', response: 'Done after 7 frames.' }
+        result: { conversation_id: 'conv_stream_alive', status: 'SUCCESS', response: 'Done after 12 frames.' }
       }) + '\\n');
     }
-  }, 60);
+  };
+  emitStep();
+  const iv = setInterval(emitStep, 90);
 });
 `,
       'utf8',
@@ -5843,7 +5845,7 @@ rl.on('line', (line) => {
       })
     }
 
-    // Case A: Streaming child emits frames every 60ms for ~420ms (> 2x idleStallMs=220ms) -> succeeds!
+    // Case A: Streaming child emits frames every 90ms for ~1000ms (> 2x idleStallMs=450ms) -> succeeds!
     process.env.MOCK_FD_MODE = 'stream'
     cleanups.push(() => {
       delete process.env.MOCK_FD_MODE
@@ -5876,7 +5878,7 @@ rl.on('line', (line) => {
         maxConcurrentRuns: 2,
         runTimeoutMs: 30_000,
         frontdeskTimeoutMs: 0,
-        frontdeskIdleStallMs: 220,
+        frontdeskIdleStallMs: 450,
         agySkipPermissions: true,
         agyNoServer: true,
         useSse: false,
