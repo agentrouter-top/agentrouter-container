@@ -39,6 +39,7 @@ import {
 
 const EXPECTED_SKILL_NAMES = [
   'intake-triage',
+  'design-before-drafting',
   'domain-knowledge-mining',
   'modular-doc-engineering',
   'doc-build-and-qa',
@@ -168,15 +169,15 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
     }
   })
 
-  it('provisions all 4 concise, industry-agnostic, non-script Knowledge Skills idempotently with valid YAML frontmatter and custom preservation', async () => {
+  it('provisions all 5 concise, industry-agnostic, non-script Knowledge Skills idempotently with valid YAML frontmatter and custom preservation', async () => {
     const sandboxDir = await makeTempDir('ar-ws-skills-')
 
     expect(BUILT_IN_CLOUD_SKILLS.map((s) => s.name)).toEqual([...EXPECTED_SKILL_NAMES])
 
-    // 1. Fresh provisioning creates all 4 skills
+    // 1. Fresh provisioning creates all 5 skills
     const first = await ensureCloudWorkspaceSkills({ sandboxDir })
-    expect(first.createdCount).toBe(4)
-    expect(first.writtenCount).toBe(4)
+    expect(first.createdCount).toBe(5)
+    expect(first.writtenCount).toBe(5)
     expect(first.preservedCustomCount).toBe(0)
     expect(first.skills.map((s) => s.name)).toEqual([...EXPECTED_SKILL_NAMES])
 
@@ -194,8 +195,8 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
       expect(content).toContain(CLOUD_WORKSPACE_SKILL_START_MARKER)
       expect(content).toContain(CLOUD_WORKSPACE_SKILL_END_MARKER)
 
-      // Concise principle-driven length (~38-44 lines, no rigid code/script fences)
-      expect(lineCount).toBeGreaterThanOrEqual(38)
+      // Concise principle-driven length (25-44 lines, no rigid code/script fences)
+      expect(lineCount).toBeGreaterThanOrEqual(25)
       expect(lineCount).toBeLessThanOrEqual(44)
       expect(content).not.toContain('```bash')
       expect(content).not.toContain('```python')
@@ -206,6 +207,26 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
         expect(content).not.toMatch(forbidden)
       }
     }
+
+    // 5th thin skill `design-before-drafting` encodes the founder-locked 4-stage mindset & anti-premature-adversarial rule
+    const designSkillContent = await readFile(
+      path.join(sandboxDir, '.agents', 'skills', 'design-before-drafting', CLOUD_WORKSPACE_SKILL_FILENAME),
+      'utf8',
+    )
+    expect(designSkillContent).toContain('搭骨架 → 填肉 → 画皮 → 换位拆台')
+    expect(designSkillContent).toContain('working/design/')
+    expect(designSkillContent).toContain('area: "deliverables", path: "README.md"')
+    expect(designSkillContent).toContain('Never run premature adversarial critique')
+    expect(designSkillContent).toContain('Independent pre-delivery 换位拆台 gate')
+    expect(designSkillContent).toContain('evidence-backed defects')
+    expect(designSkillContent).not.toMatch(/must give 3 options/i)
+
+    // intake-triage clarifies non-destructive container_space_organize compatibility
+    const intakeSkillContent = await readFile(
+      path.join(sandboxDir, '.agents', 'skills', 'intake-triage', CLOUD_WORKSPACE_SKILL_FILENAME),
+      'utf8',
+    )
+    expect(intakeSkillContent).toContain('container_space_organize')
 
     // Living Cloud Knowledge Docs reminders present in domain-knowledge-mining & modular-doc-engineering
     const miningContent = await readFile(
@@ -262,8 +283,8 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
       'utf8',
     )
     const merged = await ensureCloudWorkspaceSkills({ sandboxDir: customDir })
-    expect(merged.createdCount).toBe(3)
-    expect(merged.writtenCount).toBe(4)
+    expect(merged.createdCount).toBe(4)
+    expect(merged.writtenCount).toBe(5)
     expect(merged.preservedCustomCount).toBe(1)
     const mergedText = await readFile(customSkillPath, 'utf8')
     expect(mergedText.match(/^---$/gm)?.length).toBe(2) // exactly ONE frontmatter fence pair
@@ -279,7 +300,7 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
       ensureCloudWorkspaceSkills({ sandboxDir: concurrentDir }),
     ])
     const totalCreated = concurrentResults.reduce((acc, r) => acc + r.createdCount, 0)
-    expect(totalCreated).toBe(4)
+    expect(totalCreated).toBe(5)
     for (const name of EXPECTED_SKILL_NAMES) {
       const content = await readFile(
         path.join(concurrentDir, '.agents', 'skills', name, CLOUD_WORKSPACE_SKILL_FILENAME),
@@ -309,6 +330,7 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
       '`cloud_mcp`',
       '`MCP`',
       '`未下载本地`',
+      '`<workspace_hint>`',
       '`working/`',
       '`inputs/`',
       '`prj_...`',
@@ -319,11 +341,13 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
       expect(rendered).toContain(bannedJargonInstruction)
     }
 
-    // Two-Speed Intake Rhythm & Foreground Free Chat + Background teamwork
-    expect(rendered).toContain('Two-Speed Intake Rhythm')
-    expect(rendered).toContain('30-Second Lightweight Macro Glance')
-    expect(rendered).toContain('1–2 crisp, concrete goal choices')
-    expect(rendered).toContain('Foreground Free Chat + Background `teamwork` / Subagent Workhorse')
+    // Proactive Document Engineering Mindset (4-stage 搭骨架 → 填肉 → 画皮 → 换位拆台 + anti-premature-adversarial rule)
+    expect(rendered).toContain('Chief Dispatcher, Proactive Engineering Order & Design-Before-Drafting')
+    expect(rendered).toContain('Out-of-the-Box Engineering Order')
+    expect(rendered).toContain('搭骨架 → 填肉 → 画皮 → 换位拆台')
+    expect(rendered).toContain('Anti-Premature-Adversarial Rule')
+    expect(rendered).toContain('area: "deliverables", path: "README.md"')
+    expect(rendered).toContain('Respect Situational Soft Hints')
 
     // Multi-Project Preview Awareness
     expect(rendered).toContain('Multi-Project Preview Awareness')
@@ -417,7 +441,7 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
     const cloudSummary = await cloudDaemon.pollOnce({ waitForRuns: true })
     expect(cloudSummary.triggered).toEqual([project.id])
     expect(await readFile(path.join(capturedCloudSandbox, CLOUD_WORKSPACE_AGENTS_MD_FILENAME), 'utf8')).toContain(
-      'Two-Speed Intake Rhythm',
+      'Chief Dispatcher, Proactive Engineering Order & Design-Before-Drafting',
     )
     for (const skillName of EXPECTED_SKILL_NAMES) {
       const skillFile = path.join(
@@ -640,6 +664,48 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
     })
     expect(workerPrompt).toContain('Target Preview Project ID: `prj_preview_target_99`')
     expect(workerPrompt).toContain('Target Module Anchor: `mod-03-architecture` (系统架构与部署)')
+
+    // 5b. Worker QA phase aligns with evidence-backed independent 换位拆台 posture (zero nitpick loops)
+    const qaWorkerPrompt = buildWorkerPrompt({
+      container: AGNOSTIC_RECIPE,
+      project,
+      sandboxDir,
+      syncResult,
+      dispatch: {
+        taskType: 'custom',
+        waveId: 'wave_qa_01',
+        wavePhase: 'qa',
+        specialistRole: 'reviewer',
+        summary: 'Final pre-delivery independent review',
+        requestedAt: '2026-12-25T10:07:00.000Z',
+      },
+      studioNotes: '',
+      conversationId: null,
+      customInstructions: null,
+    })
+    expect(qaWorkerPrompt).toContain('Independent Pre-Delivery QA (「换位拆台」)')
+    expect(qaWorkerPrompt).toContain('evidence-backed defects')
+    expect(qaWorkerPrompt).toContain('zero nitpick loops')
+
+    // 5c. Frontdesk new_project prompt avoids blind heavy-dispatch and enforces 4-stage mindset
+    const newProjectFrontdesk = buildFrontdeskPrompt({
+      container: AGNOSTIC_RECIPE,
+      project,
+      sandboxDir,
+      syncResult,
+      reason: 'new_project',
+      newCustomerEvents: [],
+      conversationId: null,
+      priorHandledSeq: 0,
+      studioStatus: makeIdleStudioStatus(),
+      workerRunningNow: false,
+      customInstructions: null,
+    })
+    expect(newProjectFrontdesk).toContain('搭骨架 → 填肉 → 画皮 → 换位拆台')
+    expect(newProjectFrontdesk).toContain('never introduce adversarial critique early')
+    expect(newProjectFrontdesk).toContain('`<workspace_hint>`')
+    expect(newProjectFrontdesk).not.toContain('800-word')
+    expect(newProjectFrontdesk).not.toContain('Step 1 (Automatic Triage & Inventory)')
 
     // 6. Customer summary sanitizer strips leaked infra terms (`cloud_mcp`, `未下载本地`, `prj_...`)
     const sanitized = sanitizeWatchCustomerSummary(

@@ -484,6 +484,17 @@ export class AgyWarmFrontdeskPool {
     forceTimer.unref()
   }
 
+  closeIdleSessions(keepProjectIds?: ReadonlySet<string>): number {
+    let closed = 0
+    for (const [projectId, session] of [...this.sessions.entries()]) {
+      if (session.activeTurn) continue
+      if (keepProjectIds?.has(projectId)) continue
+      this.terminateSession(session)
+      closed += 1
+    }
+    return closed
+  }
+
   closeProject(projectId: string): void {
     const session = this.sessions.get(projectId)
     if (!session) return

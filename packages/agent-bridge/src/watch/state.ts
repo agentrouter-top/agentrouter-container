@@ -21,8 +21,80 @@ import {
   type StudioDispatchRequest,
   type StudioDispatchTaskType,
   type StudioStatusFile,
+  type UploadSoftHintState,
   type WatchRunnerKind,
 } from './types.ts'
+
+const MAX_PERSISTED_SEEN_INPUT_IDS = 500
+
+function parseUploadHintState(raw: unknown): UploadSoftHintState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  if (!Array.isArray(rec.seenInputFileIds)) return undefined
+  const seenInputFileIds: string[] = []
+  const seenSet = new Set<string>()
+  for (const item of rec.seenInputFileIds) {
+    if (typeof item === 'string' && item.trim().length > 0 && !seenSet.has(item.trim())) {
+      const id = item.trim()
+      seenSet.add(id)
+      seenInputFileIds.push(id)
+    }
+  }
+  const boundedSeen =
+    seenInputFileIds.length > MAX_PERSISTED_SEEN_INPUT_IDS
+      ? seenInputFileIds.slice(seenInputFileIds.length - MAX_PERSISTED_SEEN_INPUT_IDS)
+      : seenInputFileIds
+  const lastHintedSeq =
+    typeof rec.lastHintedSeq === 'number' && Number.isInteger(rec.lastHintedSeq) && rec.lastHintedSeq >= 0
+      ? rec.lastHintedSeq
+      : 0
+  const lastHintedAt =
+    typeof rec.lastHintedAt === 'string' && rec.lastHintedAt.trim().length > 0
+      ? rec.lastHintedAt.trim()
+      : null
+  const lastHintFingerprint =
+    typeof rec.lastHintFingerprint === 'string' && rec.lastHintFingerprint.trim().length > 0
+      ? rec.lastHintFingerprint.trim()
+      : null
+  return {
+    seenInputFileIds: boundedSeen,
+    lastHintedSeq,
+    lastHintedAt,
+    lastHintFingerprint,
+  }
+}
+
+function mergeUploadHintStates(
+  existing: UploadSoftHintState | undefined,
+  incoming: UploadSoftHintState | undefined,
+): UploadSoftHintState | undefined {
+  if (!existing && !incoming) return undefined
+  if (!existing) return incoming
+  if (!incoming) return existing
+  const seen: string[] = []
+  const seenSet = new Set<string>()
+  for (const id of [...existing.seenInputFileIds, ...incoming.seenInputFileIds]) {
+    if (id && !seenSet.has(id)) {
+      seenSet.add(id)
+      seen.push(id)
+    }
+  }
+  const boundedSeen =
+    seen.length > MAX_PERSISTED_SEEN_INPUT_IDS
+      ? seen.slice(seen.length - MAX_PERSISTED_SEEN_INPUT_IDS)
+      : seen
+  const existingHintMs = parseIsoTimestampMs(existing.lastHintedAt)
+  const incomingHintMs = parseIsoTimestampMs(incoming.lastHintedAt)
+  const keepExistingHint = existingHintMs > incomingHintMs
+  return {
+    seenInputFileIds: boundedSeen,
+    lastHintedSeq: Math.max(existing.lastHintedSeq, incoming.lastHintedSeq),
+    lastHintedAt: keepExistingHint ? existing.lastHintedAt : incoming.lastHintedAt,
+    lastHintFingerprint: keepExistingHint
+      ? existing.lastHintFingerprint
+      : incoming.lastHintFingerprint,
+  }
+}
 
 export async function readWatchState(
   workDir: string,
@@ -91,6 +163,8 @@ export async function readWatchState(
       specialistConversations.default = workerConversationId
     }
 
+    const uploadHintState = parseUploadHintState(parsed.uploadHintState)
+
     return {
       version: 1,
       projectId,
@@ -113,6 +187,7 @@ export async function readWatchState(
       lastWorkerStatus,
       lastWorkerError: typeof parsed.lastWorkerError === 'string' ? parsed.lastWorkerError : null,
       transcriptCursors,
+      ...(uploadHintState ? { uploadHintState } : {}),
     }
   } catch {
     return null
@@ -194,6 +269,10 @@ export function mergeProjectWatchStates(
   const keepExistingWorker = existingWorkerMs > incomingWorkerMs
 
   const resetConv = Boolean(options?.resetConversation)
+  const mergedUploadHint = mergeUploadHintStates(
+    existing.uploadHintState,
+    incoming.uploadHintState,
+  )
 
   return {
     version: 1,
@@ -216,6 +295,7 @@ export function mergeProjectWatchStates(
     lastWorkerStatus: keepExistingWorker ? existing.lastWorkerStatus : incoming.lastWorkerStatus,
     lastWorkerError: keepExistingWorker ? existing.lastWorkerError : incoming.lastWorkerError,
     transcriptCursors: mergedCursors,
+    ...(mergedUploadHint ? { uploadHintState: mergedUploadHint } : {}),
   }
 }
 

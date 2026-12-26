@@ -75,9 +75,14 @@ import {
 import {
   DEFAULT_DRAIN_MAX_WAIT_MS,
   DRAIN_POLL_INTERVAL_MS,
+  cleanupStaleOwnDrainMarkers,
   clearDrainMarker,
+  consumePromoteGate,
+  getDotDrainMarkerPath,
   getDrainMarkerPath,
+  hasOtherLiveWatchOwner,
   isPerPidDrainMarkerPath,
+  isProcessAlive,
   listActiveDrainingProjects,
   readMatchingDrainMarker,
   writeDrainMarker,
@@ -198,6 +203,11 @@ import {
 } from './watch/slash-isolation.ts'
 import { ensureCloudWorkspaceAgentsMd } from './watch/workspace-agents-md.ts'
 import { ensureCloudWorkspaceSkills } from './watch/workspace-skills.ts'
+import {
+  buildNextUploadSoftHintState,
+  detectUploadSoftHint,
+  type UploadSoftHintResult,
+} from './watch/upload-soft-hint.ts'
 
 export {
   extractAgyTranscriptSteps,
@@ -220,6 +230,7 @@ export * from './watch/slash-isolation.ts'
 export * from './watch/swarm-board-relay.ts'
 export * from './watch/workspace-agents-md.ts'
 export * from './watch/workspace-skills.ts'
+export * from './watch/upload-soft-hint.ts'
 
 interface ProjectTeamRuntimeState {
   waveId: string | null
@@ -310,6 +321,7 @@ export class AgentWatchDaemon {
   private pollSleepController: AbortController | null = null
   private stopping = false
   private draining = false
+  private standbyNotPromoted = false
   private drainPromise: Promise<void> | null = null
   private shutdownCleanupPromise: Promise<void> | null = null
   private drainPollTimer: ReturnType<typeof setInterval> | null = null
@@ -318,6 +330,8 @@ export class AgentWatchDaemon {
   private startedAtMs = Date.now()
   private readonly processPid: number
   private readonly drainPollIntervalMs: number
+  private readonly isProcessAliveFn: (pid: number) => boolean
+  private peerDrainingCache: { fetchedAt: number; projectIds: Set<string> } | null = null
   private sseEnabled = false
   private logQueue: Promise<void> = Promise.resolve()
   private logDirReady = false
@@ -407,6 +421,7 @@ export class AgentWatchDaemon {
       25,
       options.drainPollIntervalMs ?? DRAIN_POLL_INTERVAL_MS,
     )
+    this.isProcessAliveFn = options.isProcessAliveFn ?? isProcessAlive
     this.onLog = options.onLog
 
     if (options.storeHeartbeatReporter) {
@@ -431,7 +446,8 @@ export class AgentWatchDaemon {
             defaultDisplayName: os.hostname() || options.config.agentId,
             fetchImpl: this.fetchImpl,
             secretsToRedact: this.secretsToRedact,
-            onLog: (level, event, fields) => this.log(level, event, fields),
+            onLog: (level, event, fields) =>
+              this.log(level, event, { ...fields, pid: this.processPid }),
           })
         : null
     }
@@ -545,6 +561,7 @@ export class AgentWatchDaemon {
       lastLatencyMs: this.lastBridgeLatencyMs,
       lastError: this.getEffectiveExecutorError(),
       meta: {
+        pid: this.processPid,
         bridgeVersion: STORE_HEARTBEAT_BRIDGE_VERSION,
         mode: this.mode,
         agentId: this.config.agentId,
@@ -936,7 +953,7 @@ export class AgentWatchDaemon {
             await mkdir(path.dirname(targetPath), { recursive: true })
             const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`
             await writeFile(tmpPath, verified.markdown, 'utf8')
-            await rename(tmpPath, targetPath)
+            await renameWithRetry(tmpPath, targetPath)
             this.profileInstructionsFile = targetPath
             this.profileInstructionsText = verified.markdown
             this.log('INFO', 'agent_profile_bundle_synced', {
@@ -1007,6 +1024,7 @@ export class AgentWatchDaemon {
   }
 
   private async ensureOwnedLeaseFresh(project: Project): Promise<void> {
+    if (this.stopping || this.draining) return
     const isOwnedByUs =
       project.claimedBy === this.client.agentId &&
       (!project.preferredExecutorId || project.preferredExecutorId === this.executorId)
@@ -1021,6 +1039,7 @@ export class AgentWatchDaemon {
       this.frontdeskActiveRuns.has(project.id) ||
       this.getProjectActiveWorkerCount(project.id) > 0 ||
       (await hasPendingDispatchFile(sandboxDir).catch(() => false))
+    if (this.stopping || this.draining) return
     if (!hasLocalActiveWork) {
       // Idle between turns: never hold an exclusive hard lease forever; release silently while
       // preserving soft executor affinity (`preferred_executor_id`) so failover works immediately.
@@ -2167,6 +2186,20 @@ export class AgentWatchDaemon {
     }
   }
 
+  private async isProjectDrainingOnPeer(projectId: string): Promise<boolean> {
+    const now = Date.now()
+    if (!this.peerDrainingCache || now - this.peerDrainingCache.fetchedAt > 250) {
+      const projectIds = await listActiveDrainingProjects(
+        this.config.workDir,
+        this.processPid,
+        this.isProcessAliveFn,
+        now,
+      )
+      this.peerDrainingCache = { fetchedAt: now, projectIds }
+    }
+    return this.peerDrainingCache.projectIds.has(projectId)
+  }
+
   /**
    * Non-interrupting ingestion state machine for incoming `platform.agent_reply` signals.
    * Enqueues durably into `<sandboxDir>/.ar-platform-reply-inbox.json` (deduped by `reply_sig:<msgId>`),
@@ -2274,6 +2307,20 @@ export class AgentWatchDaemon {
       return { status: 'enqueued_wakeup', dedupeKey: item.dedupeKey }
     }
 
+    if (this.stopping || this.draining) {
+      return { status: 'stopping', dedupeKey: item.dedupeKey }
+    }
+
+    if (await this.isProjectDrainingOnPeer(item.projectId)) {
+      this.log('INFO', 'platform_reply_deferred_draining_peer', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        threadId: item.threadId,
+        dedupeKey: item.dedupeKey,
+      })
+      return { status: 'deferred_draining_peer', dedupeKey: item.dedupeKey }
+    }
+
     if (
       this.frontdeskActiveRuns.has(item.projectId) ||
       this.frontdeskEvaluating.has(item.projectId)
@@ -2299,17 +2346,6 @@ export class AgentWatchDaemon {
     return { status: 'wakeup_scheduled', dedupeKey: item.dedupeKey }
   }
 
-  private closeIdleSseSubscriptions(): void {
-    for (const [projectId] of [...this.sseSubscriptions.entries()]) {
-      const isActive =
-        this.frontdeskActiveRuns.has(projectId) ||
-        this.getProjectActiveWorkerCount(projectId) > 0
-      if (!isActive) {
-        this.stopSseSubscription(projectId)
-      }
-    }
-  }
-
   private async runSseSubscriptionLoop(
     projectId: string,
     initialCursor: number,
@@ -2323,7 +2359,7 @@ export class AgentWatchDaemon {
 
     this.log('INFO', 'sse_subscribe', { projectId, cursor })
 
-    while (!signal.aborted && !this.stopping) {
+    while (!signal.aborted && !this.stopping && !this.draining) {
       const connectedAt = Date.now()
       try {
         await this.client.streamEvents(projectId, {
@@ -2350,7 +2386,7 @@ export class AgentWatchDaemon {
           },
         })
       } catch (err) {
-        if (signal.aborted || this.stopping) break
+        if (signal.aborted || this.stopping || this.draining) break
         const msg = redactSecrets(
           err instanceof Error ? err.message : String(err),
           this.secretsToRedact,
@@ -2366,7 +2402,7 @@ export class AgentWatchDaemon {
         })
       }
 
-      if (signal.aborted || this.stopping) break
+      if (signal.aborted || this.stopping || this.draining) break
 
       if (Date.now() - connectedAt > 5_000) {
         backoffMs = this.sseBaseReconnectMs
@@ -2390,6 +2426,7 @@ export class AgentWatchDaemon {
 
   private async handleSseWakeup(projectId: string): Promise<void> {
     if (this.stopping || this.draining) return
+    if (await this.isProjectDrainingOnPeer(projectId)) return
     const project = this.knownProjects.get(projectId)
     if (!project) return
     if (TERMINAL_PROJECT_STATUSES.has(project.status)) return
@@ -2441,12 +2478,15 @@ export class AgentWatchDaemon {
       return summary
     }
 
+    const nowMs = Date.now()
     const drainingOtherProjects = await listActiveDrainingProjects(
       this.config.workDir,
       this.processPid,
+      this.isProcessAliveFn,
+      nowMs,
     )
+    this.peerDrainingCache = { fetchedAt: nowMs, projectIds: drainingOtherProjects }
 
-    const nowMs = Date.now()
     const activeWatchableIds = new Set<string>()
     const launchedFrontdesk: Promise<void>[] = []
     const launchedWorkers: Promise<void>[] = []
@@ -2530,11 +2570,14 @@ export class AgentWatchDaemon {
 
       // Reconcile stale remote `studioStatus: 'running'` if no local worker job is active and no pending dispatch exists
       if (
+        !this.stopping &&
+        !this.draining &&
         project.studioStatus?.state === 'running' &&
         this.getProjectActiveWorkerCount(project.id) === 0
       ) {
         const sandboxDir = this.resolveProjectSandboxDir(project.id)
         if (!(await hasPendingDispatchFile(sandboxDir))) {
+          if (this.stopping || this.draining) break
           await this.client
             .updateStudioStatus(project.id, {
               state: 'idle',
@@ -2543,8 +2586,9 @@ export class AgentWatchDaemon {
               startedAt: null,
             })
             .catch(() => {})
+          if (this.stopping || this.draining) break
           const localStatus = await readStudioStatus(sandboxDir)
-          if (localStatus.state === 'running') {
+          if (localStatus.state === 'running' && !this.stopping && !this.draining) {
             await writeStudioStatusAtomic(sandboxDir, {
               ...localStatus,
               state: 'idle',
@@ -2694,6 +2738,9 @@ export class AgentWatchDaemon {
             lastWorkerError: null,
             transcriptCursors: {},
           }
+          if (this.stopping || this.draining) {
+            return { status: 'idle', sseCursor: latestAgentSeq }
+          }
           await writeWatchStateAtomic(this.config.workDir, seededState, sandboxOpts)
 
           if (unansweredCustomerEvents.length === 0) {
@@ -2781,6 +2828,9 @@ export class AgentWatchDaemon {
               lastWorkerStatus: null,
               lastWorkerError: null,
               transcriptCursors: {},
+            }
+            if (this.stopping || this.draining) {
+              return { status: 'idle', sseCursor: maxSeq }
             }
             await writeWatchStateAtomic(this.config.workDir, seededBlankState, sandboxOpts)
             this.log('INFO', 'blank_project_seeded_idle', {
@@ -2939,6 +2989,9 @@ export class AgentWatchDaemon {
           state.lastHandledSeq,
         )
         if (maxDeltaSeq > state.lastHandledSeq) {
+          if (this.stopping || this.draining) {
+            return { status: 'idle', sseCursor: state.lastHandledSeq }
+          }
           await this.updateWatchStateAtomic(project.id, (cur) => ({
             ...cur,
             lastHandledSeq: Math.max(cur.lastHandledSeq, maxDeltaSeq),
@@ -3085,6 +3138,9 @@ export class AgentWatchDaemon {
         localPath: `cloud://${projectId}/${f.area}/${f.path}`,
         sha256: f.sha256,
         bytes: f.bytes,
+        uploadedBy: f.uploadedBy,
+        createdAt: f.createdAt,
+        originalRelativePath: f.originalRelativePath ?? null,
       }))
       sharedFiles = [
         ...spaces.sharedStudio.map((f) => ({
@@ -3120,6 +3176,9 @@ export class AgentWatchDaemon {
         localPath: `cloud://${projectId}/${f.area}/${f.path}`,
         sha256: f.sha256,
         bytes: f.bytes,
+        uploadedBy: f.uploadedBy,
+        createdAt: f.createdAt,
+        originalRelativePath: f.originalRelativePath ?? null,
       }))
     }
 
@@ -3550,6 +3609,28 @@ export class AgentWatchDaemon {
       let promptText: string
       let promptFile: string
       const workerActiveNow = this.getProjectActiveWorkerCount(project.id) > 0
+      const shouldEvaluateUploadSoftHint =
+        !compactSeedPromptText &&
+        slashBatch.controlCommand?.command !== 'clear' &&
+        reason !== 'platform_reply' &&
+        !(claimed.project.workflowMode === 'consult' && !claimed.project.uploadUnlocked)
+      const uploadSoftHint: UploadSoftHintResult | null = shouldEvaluateUploadSoftHint
+        ? detectUploadSoftHint({
+            syncResult,
+            watchState: state,
+            newCustomerEvents,
+          })
+        : null
+      if (uploadSoftHint?.triggered) {
+        this.log('INFO', 'upload_soft_hint_attached', {
+          projectId: project.id,
+          lane,
+          flatNewCount: uploadSoftHint.flatNewCount,
+          newUploadCount: uploadSoftHint.newCustomerUploadCount,
+          messyClusterCount: uploadSoftHint.messyClusterCount,
+          hasCanonicalReadme: uploadSoftHint.hasCanonicalReadme,
+        })
+      }
 
       if (compactSeedPromptText) {
         promptText = compactSeedPromptText
@@ -3582,6 +3663,7 @@ export class AgentWatchDaemon {
           voiceAttachments,
           handoffContext,
           platformReplies: injectedPlatformReplies,
+          uploadSoftHint,
         })
         promptFile = path.join(syncResult.sandboxDir, FRONTDESK_PROMPT_FILENAME)
       } else {
@@ -3605,6 +3687,7 @@ export class AgentWatchDaemon {
           voiceAttachments,
           handoffContext,
           platformReplies: injectedPlatformReplies,
+          uploadSoftHint,
         })
         promptFile = path.join(syncResult.sandboxDir, WATCH_PROMPT_FILENAME)
       }
@@ -3841,19 +3924,30 @@ export class AgentWatchDaemon {
 
         const updatedState = await this.updateWatchStateAtomic(
           project.id,
-          (cur) => ({
-            ...cur,
-            runner: this.config.runner,
-            conversationId: nextConversationId,
-            frontdeskConversationId:
-              lane === 'frontdesk' ? nextConversationId : cur.frontdeskConversationId,
-            lastHandledSeq: Math.max(cur.lastHandledSeq, safeHandledSeq),
-            initialized: true,
-            lastRunAt: new Date().toISOString(),
-            lastRunStatus: 'ok',
-            lastError: null,
-            turnCount: cur.turnCount + 1,
-          }),
+          (cur) => {
+            const nextHandledSeq = Math.max(cur.lastHandledSeq, safeHandledSeq)
+            const nextUploadHintState = uploadSoftHint
+              ? buildNextUploadSoftHintState({
+                  priorState: cur.uploadHintState,
+                  hintResult: uploadSoftHint,
+                  targetSeq: nextHandledSeq,
+                })
+              : cur.uploadHintState
+            return {
+              ...cur,
+              runner: this.config.runner,
+              conversationId: nextConversationId,
+              frontdeskConversationId:
+                lane === 'frontdesk' ? nextConversationId : cur.frontdeskConversationId,
+              lastHandledSeq: nextHandledSeq,
+              initialized: true,
+              lastRunAt: new Date().toISOString(),
+              lastRunStatus: 'ok',
+              lastError: null,
+              turnCount: cur.turnCount + 1,
+              ...(nextUploadHintState ? { uploadHintState: nextUploadHintState } : {}),
+            }
+          },
           state,
           compactSeedPromptText || slashBatch.controlCommand?.command === 'clear'
             ? { resetConversation: true }
@@ -4133,11 +4227,13 @@ export class AgentWatchDaemon {
         return null
       }
       if (isProjectQuotaBlocked(project)) return null
+      if (await this.isProjectDrainingOnPeer(project.id)) return null
       const sandboxDir = this.resolveProjectSandboxDir(project.id)
 
       if (!(await hasPendingDispatchFile(sandboxDir))) {
         return null
       }
+      if (this.stopping || this.draining) return null
 
       const retry = this.workerRetryState.get(project.id)
       if (retry && nowMs < retry.nextRetryAt) {
@@ -6252,19 +6348,39 @@ export class AgentWatchDaemon {
 
     this.stopDrainMarkerPoller()
     this.sseEnabled = false
-    this.stopPlatformReplySseSubscription()
-    this.clearAllAffinityWakeups()
+    this.stopAllSseSubscriptions()
     this.frontdeskPendingRecheck.clear()
-    this.closeIdleSseSubscriptions()
     this.storeHeartbeat?.stop()
+    this.warmFrontdeskPool.closeIdleSessions(new Set(this.frontdeskActiveRuns))
 
     // Wake any sleeping poll loop WITHOUT aborting stopController (so in-flight runners keep running!)
     this.pollSleepController?.abort()
 
+    // Drain barrier: wait briefly (up to 2s) for in-flight frontdeskEvaluating / workerLaunchQueue
+    // critical sections to settle before capturing the authoritative activeProjectIds snapshot.
+    await this.workerLaunchQueue.catch(() => {})
+    const evalBarrierDeadline = Date.now() + 2_000
+    while (this.frontdeskEvaluating.size > 0 && Date.now() < evalBarrierDeadline) {
+      await sleep(20)
+    }
+
+    // Immediately stop lease heartbeats for any project not in activeProjectIds
+    const initialActiveSet = new Set(this.getActiveRuns())
+    for (const lease of this.heartbeats.list()) {
+      if (!initialActiveSet.has(lease.projectId)) {
+        this.heartbeats.stop(lease.projectId)
+      }
+    }
+
+    const frontdeskActive = this.frontdeskActiveRuns.size
+    const workerActive = this.getTotalActiveWorkerJobs()
     this.log('INFO', 'watch_draining', {
+      pid: this.processPid,
       reason,
-      frontdeskActive: this.frontdeskActiveRuns.size,
-      workerActive: this.getTotalActiveWorkerJobs(),
+      frontdeskActive,
+      workerActive,
+      activeFrontdesk: frontdeskActive,
+      activeWorkers: workerActive,
       maxWaitMs,
     })
 
@@ -6306,18 +6422,25 @@ export class AgentWatchDaemon {
         sleep(Math.min(250, remainingMs)),
       ])
       if (!this.stopping) {
-        this.closeIdleSseSubscriptions()
+        this.warmFrontdeskPool.closeIdleSessions(new Set(this.frontdeskActiveRuns))
+        const stillActive = new Set(this.getActiveRuns())
+        for (const lease of this.heartbeats.list()) {
+          if (!stillActive.has(lease.projectId)) {
+            this.heartbeats.stop(lease.projectId)
+          }
+        }
         if (this.frontdeskRunPromises.size > 0 || this.workerRunPromises.size > 0) {
           await this.syncDrainingMarkerSnapshot(reason, maxWaitMs)
         }
       }
     }
 
-    // Clear per-PID drain marker cleanly (never deletes global `watch-drain.json`)
+    // Clear per-PID drain markers cleanly (both canonical JSON and dotfile alias; never deletes global `watch-drain.json`)
     if (this.activeDrainMarkerPath) {
       await clearDrainMarker(this.activeDrainMarkerPath)
     }
     await clearDrainMarker(getDrainMarkerPath(this.config.workDir, this.processPid))
+    await clearDrainMarker(getDotDrainMarkerPath(this.config.workDir, this.processPid))
 
     if (this.stopping) {
       await this.waitForShutdownCleanup()
@@ -6326,6 +6449,7 @@ export class AgentWatchDaemon {
 
     if (timedOut && (this.frontdeskRunPromises.size > 0 || this.workerRunPromises.size > 0)) {
       this.log('WARN', 'watch_drain_timeout', {
+        pid: this.processPid,
         reason,
         maxWaitMs,
         elapsedMs: Date.now() - startedDrainAt,
@@ -6341,9 +6465,12 @@ export class AgentWatchDaemon {
       await Promise.allSettled([...this.pendingHandoffUpdates])
     }
 
+    const drainedMs = Date.now() - startedDrainAt
     this.log('INFO', 'watch_drained', {
+      pid: this.processPid,
       reason,
-      elapsedMs: Date.now() - startedDrainAt,
+      elapsedMs: drainedMs,
+      drainedMs,
     })
 
     this.stopping = true
@@ -6353,6 +6480,7 @@ export class AgentWatchDaemon {
   async start(): Promise<void> {
     this.stopping = false
     this.draining = false
+    this.standbyNotPromoted = false
     this.drainPromise = null
     this.shutdownCleanupPromise = null
     this.activeDrainMarkerPath = null
@@ -6362,19 +6490,34 @@ export class AgentWatchDaemon {
     this.sseEnabled = !this.config.once && (this.config.useSse ?? true)
 
     await mkdir(this.config.workDir, { recursive: true })
+    const staleMarkers = await cleanupStaleOwnDrainMarkers(
+      this.config.workDir,
+      this.processPid,
+      this.startedAtMs,
+    )
+    for (const markerPath of staleMarkers) {
+      this.log('WARN', 'watch_stale_drain_marker_removed', {
+        pid: this.processPid,
+        markerPath,
+      })
+    }
+
     await this.ensureAgentProfileSynced()
     await this.ensureCatalogLoaded()
     if (this.storeHeartbeatMissingEnv.length > 0) {
       this.log('WARN', 'store_heartbeat_disabled', {
+        pid: this.processPid,
         missing: this.storeHeartbeatMissingEnv.join(','),
       })
     }
     this.log('INFO', 'watch_started', {
+      pid: this.processPid,
       url: this.config.url,
       agentId: this.config.agentId,
       workDir: this.config.workDir,
       mode: this.mode,
       runner: this.config.runner,
+      standby: Boolean(this.config.standbyGatePath),
       model: this.config.model ?? 'default',
       frontdeskModel:
         this.mode === 'dual'
@@ -6411,10 +6554,71 @@ export class AgentWatchDaemon {
         if (this.ownsHeartbeats) {
           this.heartbeats.stopAll()
         }
-        this.log('INFO', 'watch_once_complete', {})
+        this.log('INFO', 'watch_once_complete', { pid: this.processPid })
         await this.flushLogs()
       }
       return
+    }
+
+    // Two-Phase Standby-First Blue/Green Gate:
+    // Verify Bridge auth + Store Control Plane heartbeat WITHOUT opening SSEs, polling projects,
+    // claiming leases, or mutating any shared files until swapper writes watch-promote.<nonce>.json.
+    if (this.config.standbyGatePath) {
+      const gatePath = this.config.standbyGatePath
+      const standbyTimeoutMs = Math.max(50, this.config.standbyTimeoutMs ?? 60_000)
+      const standbyStartedAt = Date.now()
+      this.standbyNotPromoted = true
+
+      // Propagate Bridge auth/reachability errors loudly so swapper rolls back with 0ms Blue impact
+      await this.client.listProjects({ limit: 1 })
+      const storeHeartbeatOk = this.storeHeartbeat
+        ? await this.storeHeartbeat.sendNow('standby_boot')
+        : 'disabled'
+
+      this.log('INFO', 'watch_standby_ready', {
+        pid: this.processPid,
+        bridgeOk: true,
+        storeHeartbeatOk,
+        gate: gatePath,
+      })
+      await this.flushLogs()
+
+      const standbyDeadline = standbyStartedAt + standbyTimeoutMs
+      let promoted = false
+      while (!this.stopping && !this.draining) {
+        if (await consumePromoteGate(gatePath, this.processPid)) {
+          promoted = true
+          break
+        }
+        const remainingMs = standbyDeadline - Date.now()
+        if (remainingMs <= 0) {
+          break
+        }
+        await sleep(Math.min(100, remainingMs), this.stopController.signal)
+      }
+
+      if (this.stopping) {
+        await this.waitForShutdownCleanup()
+        return
+      }
+
+      if (!promoted) {
+        this.log('WARN', 'watch_standby_timeout', {
+          pid: this.processPid,
+          standbyMs: Date.now() - standbyStartedAt,
+          timeoutMs: standbyTimeoutMs,
+        })
+        this.stopping = true
+        await this.waitForShutdownCleanup()
+        return
+      }
+
+      this.standbyNotPromoted = false
+      this.log('INFO', 'watch_promoted', {
+        pid: this.processPid,
+        standbyMs: Date.now() - standbyStartedAt,
+      })
+      await this.flushLogs()
     }
 
     this.storeHeartbeat?.start()
@@ -6498,7 +6702,19 @@ export class AgentWatchDaemon {
           .catch(() => {})
       }
     }
-    if (typeof this.client.sendExecutorHeartbeat === 'function') {
+    const peerActive =
+      (this.draining || this.standbyNotPromoted) &&
+      (await hasOtherLiveWatchOwner(
+        this.config.workDir,
+        this.processPid,
+        this.isProcessAliveFn,
+      ))
+    if (peerActive) {
+      this.log('INFO', 'watch_offline_heartbeat_skipped_peer_active', {
+        pid: this.processPid,
+        executorId: this.executorId,
+      })
+    } else if (typeof this.client.sendExecutorHeartbeat === 'function') {
       await this.client
         .sendExecutorHeartbeat({
           executorId: this.executorId,
@@ -6512,7 +6728,7 @@ export class AgentWatchDaemon {
     if (this.ownsHeartbeats) {
       this.heartbeats.stopAll()
     }
-    this.log('INFO', 'watch_stopped', {})
+    this.log('INFO', 'watch_stopped', { pid: this.processPid })
     await this.flushLogs()
   }
 
@@ -6526,6 +6742,7 @@ export class AgentWatchDaemon {
     this.stopDrainMarkerPoller()
     this.storeHeartbeat?.stop()
     this.log('INFO', 'watch_stopping', {
+      pid: this.processPid,
       frontdeskActive: this.frontdeskActiveRuns.size,
       workerActive: this.getTotalActiveWorkerJobs(),
       sseActive: this.sseSubscriptions.size,

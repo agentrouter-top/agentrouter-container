@@ -16,6 +16,9 @@ export interface SyncStateFileEntry {
   localPath: string
   sha256: string
   bytes: number
+  uploadedBy?: 'customer' | 'agent'
+  createdAt?: string
+  originalRelativePath?: string | null
 }
 
 export interface SyncStateSharedFileEntry {
@@ -247,7 +250,14 @@ export async function syncProjectSandbox(
       prev.localPath === destPath &&
       (await localFileExists(destPath))
     ) {
-      skipped.push(prev)
+      const refreshed: SyncStateFileEntry = {
+        ...prev,
+        uploadedBy: file.uploadedBy,
+        createdAt: file.createdAt,
+        originalRelativePath: file.originalRelativePath ?? null,
+      }
+      state.files[file.id] = refreshed
+      skipped.push(refreshed)
       continue
     }
 
@@ -262,6 +272,9 @@ export async function syncProjectSandbox(
       localPath: destPath,
       sha256: file.sha256,
       bytes: bytes.byteLength,
+      uploadedBy: file.uploadedBy,
+      createdAt: file.createdAt,
+      originalRelativePath: file.originalRelativePath ?? null,
     }
     state.files[file.id] = entry
     downloaded.push(entry)
