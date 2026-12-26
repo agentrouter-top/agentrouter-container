@@ -15,6 +15,7 @@ import {
   type CliStreamProfile,
   type ContainerDefinition,
   type CoordinatorReceiptStage,
+  type DirectoryIndex,
   type HandoffContextResponse,
   type Project,
   type ProjectEvent,
@@ -3135,6 +3136,7 @@ export class AgentWatchDaemon {
     let sharedStudioCount = 0
     let sharedCustomerCount = 0
     let externalRefs: BridgeExternalRefFileDescriptor[] = []
+    let directoryIndex: DirectoryIndex | null = null
     let vaultItemsCount = 0
     let lastEventSeq = 0
 
@@ -3143,6 +3145,7 @@ export class AgentWatchDaemon {
       sharedStudioCount = spaces.sharedStudio.length
       sharedCustomerCount = spaces.sharedCustomer.length
       externalRefs = spaces.externalRefs ?? []
+      directoryIndex = spaces.directoryIndex ?? null
       projectFiles = spaces.projectFiles.map((f) => ({
         fileId: f.id,
         area: f.area,
@@ -3182,6 +3185,7 @@ export class AgentWatchDaemon {
       vaultItemsCount = manifest.vault?.items.length ?? 0
       lastEventSeq = manifest.project.lastEventSeq
       externalRefs = manifest.externalRefs ?? []
+      directoryIndex = manifest.directoryIndex ?? null
       projectFiles = manifest.files.map((f) => ({
         fileId: f.id,
         area: f.area,
@@ -3273,6 +3277,7 @@ export class AgentWatchDaemon {
       vaultItemsCount,
       lastEventSeq,
       cloudMode: true,
+      directoryIndex,
     }
     return { syncResult, turnTempDir }
   }
@@ -3450,6 +3455,7 @@ export class AgentWatchDaemon {
             ...cur,
             conversationId: null,
             frontdeskConversationId: null,
+            lastIndexedFilesSignature: null,
             lastHandledSeq: Math.max(cur.lastHandledSeq, targetSeq),
             initialized: true,
             lastRunAt: new Date().toISOString(),
@@ -3648,6 +3654,28 @@ export class AgentWatchDaemon {
         slashBatch.controlCommand?.command !== 'clear' &&
         reason !== 'platform_reply' &&
         !(claimed.project.workflowMode === 'consult' && !claimed.project.uploadUnlocked)
+      const candidateDirectoryIndex = syncResult.directoryIndex ?? null
+      const isResumingSession = Boolean(currentConversationId)
+      const shouldAttachDirectoryIndex =
+        shouldEvaluateUploadSoftHint &&
+        candidateDirectoryIndex !== null &&
+        candidateDirectoryIndex.totalFiles > 0 &&
+        (!isResumingSession ||
+          candidateDirectoryIndex.filesSignature !== (state.lastIndexedFilesSignature ?? null))
+      const directoryIndexForPrompt: DirectoryIndex | null = shouldAttachDirectoryIndex
+        ? candidateDirectoryIndex
+        : null
+      if (directoryIndexForPrompt) {
+        this.log('INFO', 'directory_index_attached', {
+          projectId: project.id,
+          lane,
+          totalFiles: directoryIndexForPrompt.totalFiles,
+          filesSignature: directoryIndexForPrompt.filesSignature,
+          exactDuplicateGroups: directoryIndexForPrompt.exactDuplicates.groupCount,
+          versionClusters: directoryIndexForPrompt.versionClusters.clusterCount,
+          flaggedCount: directoryIndexForPrompt.flaggedNonDocOrLarge.totalFlaggedCount,
+        })
+      }
       const uploadSoftHint: UploadSoftHintResult | null = shouldEvaluateUploadSoftHint
         ? detectUploadSoftHint({
             syncResult,
@@ -3698,6 +3726,7 @@ export class AgentWatchDaemon {
           handoffContext,
           platformReplies: injectedPlatformReplies,
           uploadSoftHint,
+          directoryIndex: directoryIndexForPrompt,
         })
         promptFile = path.join(syncResult.sandboxDir, FRONTDESK_PROMPT_FILENAME)
       } else {
@@ -3722,6 +3751,7 @@ export class AgentWatchDaemon {
           handoffContext,
           platformReplies: injectedPlatformReplies,
           uploadSoftHint,
+          directoryIndex: directoryIndexForPrompt,
         })
         promptFile = path.join(syncResult.sandboxDir, WATCH_PROMPT_FILENAME)
       }
@@ -3967,6 +3997,11 @@ export class AgentWatchDaemon {
                   targetSeq: nextHandledSeq,
                 })
               : cur.uploadHintState
+            const nextIndexedFilesSignature = directoryIndexForPrompt
+              ? directoryIndexForPrompt.filesSignature
+              : compactSeedPromptText || slashBatch.controlCommand?.command === 'clear'
+                ? null
+                : (cur.lastIndexedFilesSignature ?? null)
             return {
               ...cur,
               runner: this.config.runner,
@@ -3980,6 +4015,7 @@ export class AgentWatchDaemon {
               lastError: null,
               turnCount: cur.turnCount + 1,
               ...(nextUploadHintState ? { uploadHintState: nextUploadHintState } : {}),
+              lastIndexedFilesSignature: nextIndexedFilesSignature,
             }
           },
           state,

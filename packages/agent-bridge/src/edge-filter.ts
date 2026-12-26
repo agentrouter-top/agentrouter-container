@@ -86,7 +86,7 @@ export function sanitizeEdgeText(
   if (!raw) return ''
   let text = String(raw)
 
-  // 1. Iteratively strip nested <think>, <thought>, and <workspace_hint> blocks from innermost out
+  // 1. Iteratively strip nested <think>, <thought>, <workspace_hint>, and <directory_index> blocks from innermost out
   let prevText: string
   do {
     prevText = text
@@ -96,10 +96,14 @@ export function sanitizeEdgeText(
       /<workspace_hint\b[^>]*>(?:(?!<\/?workspace_hint\b)[\s\S])*?<\/workspace_hint\s*>/gi,
       ' ',
     )
+    text = text.replace(
+      /<directory_index\b[^>]*>(?:(?!<\/?directory_index\b)[\s\S])*?<\/directory_index\s*>/gi,
+      ' ',
+    )
   } while (text !== prevText)
   // Strip any remaining unclosed opening block or stray closing/opening tags
-  text = text.replace(/<(?:think|thought|workspace_hint)\b[^>]*>[\s\S]*$/gi, ' ')
-  text = text.replace(/<\/?(?:think|thought|workspace_hint)\b[^>]*>/gi, ' ')
+  text = text.replace(/<(?:think|thought|workspace_hint|directory_index)\b[^>]*>[\s\S]*$/gi, ' ')
+  text = text.replace(/<\/?(?:think|thought|workspace_hint|directory_index)\b[^>]*>/gi, ' ')
 
   // 2. Redact secrets & tokens
   text = redactSecrets(text, options.secrets)

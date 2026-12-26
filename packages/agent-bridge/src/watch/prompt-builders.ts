@@ -1,10 +1,12 @@
 import path from 'node:path'
-import type {
-  BridgeAgentProfileResponse,
-  ContainerDefinition,
-  HandoffContextResponse,
-  Project,
-  ProjectEvent,
+import {
+  formatDirectoryIndexPromptBlock,
+  type BridgeAgentProfileResponse,
+  type ContainerDefinition,
+  type DirectoryIndex,
+  type HandoffContextResponse,
+  type Project,
+  type ProjectEvent,
 } from '@agentrouter-top/container-protocol'
 import { sanitizeSegment } from '../path-safety.ts'
 import type { SyncStateFileEntry } from '../sandbox.ts'
@@ -150,6 +152,7 @@ export function appendWorkspaceSpaceMapSection(
     | 'externalFiles'
     | 'cloudMode'
   >,
+  options?: { hasDirectoryIndex?: boolean },
 ): void {
   const studioCount = syncResult.sharedStudioCount ?? 0
   const customerCount = syncResult.sharedCustomerCount ?? 0
@@ -240,7 +243,9 @@ export function appendWorkspaceSpaceMapSection(
     }
     if (isCloudMode && inputsFiles.length > 40) {
       lines.push(
-        `  - ... (${inputsFiles.length - 40} more files omitted — call \`container_space_list({ projectId, summaryOnly: true })\` or filter with \`query\` / \`extensions\` / \`folder\`)`,
+        options?.hasDirectoryIndex
+          ? `  - ... (${inputsFiles.length - 40} more files omitted — full macro breakdown is already in \`<directory_index>\` below; filter directly with \`container_space_list({ projectId, query, extensions, folder })\`)`
+          : `  - ... (${inputsFiles.length - 40} more files omitted — call \`container_space_list({ projectId, summaryOnly: true })\` or filter with \`query\` / \`extensions\` / \`folder\`)`,
       )
     }
   } else {
@@ -457,6 +462,7 @@ export function buildWatchPrompt(input: {
   handoffContext?: HandoffContextResponse | null
   platformReplies?: PendingPlatformReplyItem[]
   uploadSoftHint?: UploadSoftHintResult | null
+  directoryIndex?: DirectoryIndex | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -503,7 +509,14 @@ export function buildWatchPrompt(input: {
     }
   }
 
-  appendWorkspaceSpaceMapSection(lines, input.syncResult)
+  const watchDirectoryIndexBlock = formatDirectoryIndexPromptBlock(input.directoryIndex)
+  appendWorkspaceSpaceMapSection(lines, input.syncResult, {
+    hasDirectoryIndex: Boolean(watchDirectoryIndexBlock),
+  })
+  if (watchDirectoryIndexBlock) {
+    lines.push('')
+    lines.push(watchDirectoryIndexBlock)
+  }
   appendStarterTemplatePromptSection(lines, input.project, 'single')
   appendZeroOrganizeIntakeSection(lines, input.project, input.syncResult, 'single')
 
@@ -579,7 +592,7 @@ export function buildWatchPrompt(input: {
     '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, `container_get_events`, `container_read_platform_thread`, and `container_reply_platform_thread`.',
   )
   lines.push(
-    '- **3 Core Boundaries**: (1) Speak in a natural, direct business-partner tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes (`inputs/`, `working/`, `deliverables/`), raw `prj_`/`fil_`/`ann_` or `moduleId` identifiers, internal tool/architecture terms (`cloud_mcp`, `MCP`, `未下载本地`, `<workspace_hint>`), or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
+    '- **3 Core Boundaries**: (1) Speak in a natural, direct business-partner tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes (`inputs/`, `working/`, `deliverables/`), raw `prj_`/`fil_`/`ann_` or `moduleId` identifiers, internal tool/architecture terms (`cloud_mcp`, `MCP`, `未下载本地`, `<workspace_hint>`, `<directory_index>`), or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
   )
   lines.push(
     '- **Multi-Beat Waterfall Updates**: Stream concise, natural multi-beat updates via `container_post_message` as concrete findings or milestones emerge (pair crisp takeaways with clickable `container_post_card` options when a decision helps) instead of holding everything for one opaque monologue.',
@@ -615,6 +628,7 @@ export function buildFrontdeskPrompt(input: {
   handoffContext?: HandoffContextResponse | null
   platformReplies?: PendingPlatformReplyItem[]
   uploadSoftHint?: UploadSoftHintResult | null
+  directoryIndex?: DirectoryIndex | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -673,7 +687,14 @@ export function buildFrontdeskPrompt(input: {
     }
   }
 
-  appendWorkspaceSpaceMapSection(lines, input.syncResult)
+  const frontdeskDirectoryIndexBlock = formatDirectoryIndexPromptBlock(input.directoryIndex)
+  appendWorkspaceSpaceMapSection(lines, input.syncResult, {
+    hasDirectoryIndex: Boolean(frontdeskDirectoryIndexBlock),
+  })
+  if (frontdeskDirectoryIndexBlock) {
+    lines.push('')
+    lines.push(frontdeskDirectoryIndexBlock)
+  }
   appendStarterTemplatePromptSection(lines, input.project, 'frontdesk')
   appendZeroOrganizeIntakeSection(lines, input.project, input.syncResult, 'frontdesk')
 
@@ -824,7 +845,7 @@ export function buildFrontdeskPrompt(input: {
     '- **Multi-Beat Waterfall Updates**: Stream concise, natural multi-beat updates as concrete findings or milestones emerge (pair crisp takeaways with clickable option cards when a decision helps) instead of holding everything for one opaque monologue.',
   )
   lines.push(
-    `- **3 Crisp Boundaries**: (1) Natural, candid business-partner tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes (\`inputs/\`, \`working/\`, \`deliverables/\`), raw \`prj_\`/\`fil_\`/\`ann_\`/\`wave_\` or \`moduleId\` IDs, internal infra/tool jargon (\`cloud_mcp\`, \`MCP\`, \`未下载本地\`, \`<workspace_hint>\`), or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
+    `- **3 Crisp Boundaries**: (1) Natural, candid business-partner tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes (\`inputs/\`, \`working/\`, \`deliverables/\`), raw \`prj_\`/\`fil_\`/\`ann_\`/\`wave_\` or \`moduleId\` IDs, internal infra/tool jargon (\`cloud_mcp\`, \`MCP\`, \`未下载本地\`, \`<workspace_hint>\`, \`<directory_index>\`), or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
   )
 
   return `${lines.join('\n')}\n`

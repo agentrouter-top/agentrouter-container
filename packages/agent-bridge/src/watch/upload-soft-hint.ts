@@ -5,7 +5,10 @@
 // prompt injection via malicious filenames).
 import { createHash } from 'node:crypto'
 import path from 'node:path'
-import type { ProjectEvent } from '@agentrouter-top/container-protocol'
+import {
+  normalizeVersionStem as parseCanonicalVersionStem,
+  type ProjectEvent,
+} from '@agentrouter-top/container-protocol'
 import type { SyncStateFileEntry } from '../sandbox.ts'
 import {
   READ_FILE_AUDIO_EXTENSIONS,
@@ -27,21 +30,6 @@ const GENERIC_DUMP_FOLDER_RE =
 const OS_JUNK_BASENAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini'])
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i
-
-// Trailing bracketed or separated version / copy / date / finality tags stripped iteratively.
-const TRAILING_BRACKETED_TAG_RE =
-  /[_\-\s.·—]*(?:\(|（|\[|【)\s*(?:v\d+(?:\.\d+){0,2}[a-z]?|\d+|copy(?:\s*\d+)?|dup(?:\s*\d+)?|backup\d*|bak\d*|old|new|draft\d*|final\d*|revised|rev\d*|副本\d*|备份\d*|复制\d*|草稿\d*|初稿|修改稿\d*|修订稿\d*|定稿|终稿|最终版|最新版|审定版|盖章版|确认版|20\d{2}[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:0[1-9]|[12]\d|3[01])|\d{6,8})\s*(?:\)|）|\]|】)$/i
-
-const TRAILING_VERSION_TAG_RE = /(?<![a-z])[_\-\s.·—]*v\d+(?:\.\d+){0,2}[a-z]?$/i
-
-const TRAILING_CJK_FINALITY_TAG_RE =
-  /[_\-\s.·—]*(?:副本\d*|备份\d*|复制\d*|草稿\d*|初稿|修改稿\d*|修订稿\d*|定稿|终稿|最终版|最新版|审定版|盖章版|确认版)$/
-
-const TRAILING_ASCII_COPY_TAG_RE =
-  /(?:[_\-\s.·—]+|(?<=[\u4e00-\u9fff]))(?:copy(?:\s*\d+)?|dup(?:\s*\d+)?|backup\d*|bak\d*|old|new|draft\d*|final\d*|revised|rev\d*)$/i
-
-const TRAILING_DATE_TAG_RE =
-  /(?<!\d)[_\-\s.·—]*(?:20\d{2}[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:0[1-9]|[12]\d|3[01])|\d{6,8})$/
 
 export interface UploadSoftHintResult {
   triggered: boolean
@@ -98,42 +86,12 @@ function isFlatOrGenericDumpPath(remotePath: string): boolean {
   return false
 }
 
-function analyzeVersionStem(basename: string): {
-  stem: string
-  ext: string
-  hadVersionMarker: boolean
-} {
-  const trimmed = basename.trim()
-  const ext = path.posix.extname(trimmed).toLowerCase()
-  let working = (ext ? trimmed.slice(0, -ext.length) : trimmed).toLowerCase()
-  let stripped = false
-
-  for (let i = 0; i < 12; i += 1) {
-    const before = working
-    working = working
-      .replace(TRAILING_BRACKETED_TAG_RE, '')
-      .replace(TRAILING_VERSION_TAG_RE, '')
-      .replace(TRAILING_CJK_FINALITY_TAG_RE, '')
-      .replace(TRAILING_ASCII_COPY_TAG_RE, '')
-      .replace(TRAILING_DATE_TAG_RE, '')
-      .trim()
-    if (working === before) break
-    stripped = true
-  }
-
-  const stem = working
-    .replace(/[\s_\-—·.()（）【】[\]]+/g, ' ')
-    .trim()
-
-  return { stem, ext, hadVersionMarker: stripped }
-}
-
 /**
- * Normalize a filename by iteratively stripping trailing/bracketed version, copy, date,
- * and finality markers (e.g. `方案_v2_终稿(1).docx` -> `方案`).
+ * Normalize a filename using the canonical `normalizeVersionStem()` shared across
+ * `directory-index.ts` and `upload-soft-hint.ts` (e.g. `方案_v2_终稿(1).docx` -> `方案`).
  */
 export function normalizeVersionStem(basename: string): string {
-  return analyzeVersionStem(basename).stem
+  return parseCanonicalVersionStem(basename).stem
 }
 
 function extractEventReferencedFileIds(events: readonly ProjectEvent[] | undefined): Set<string> {
@@ -214,7 +172,8 @@ function computeMessyClusters(
     const rel = normalizeRemotePath(f.remotePath)
     const base = path.posix.basename(rel)
     const dir = path.posix.dirname(rel)
-    const { stem, ext, hadVersionMarker } = analyzeVersionStem(base)
+    const { stem, extension: ext, strippedTags } = parseCanonicalVersionStem(base)
+    const hadVersionMarker = strippedTags.length > 0
     if (stem.length < 2) continue
     const key = `${stem}|${ext}`
     const list = byStemExt.get(key) ?? []

@@ -44,8 +44,11 @@ import {
   BridgeExternalRefFileDescriptorSchema,
   type BridgeExternalRefFileDescriptor,
 } from './tree-crud.ts'
+import { DirectoryIndexSchema } from './directory-index.ts'
 
 export { BridgeExternalRefFileDescriptorSchema, type BridgeExternalRefFileDescriptor }
+export * from './directory-index.ts'
+export * from './directory-index-assembler.ts'
 
 export const ABP_PROTOCOL_VERSION = 'abp/1.0' as const
 
@@ -173,6 +176,7 @@ export const SandboxManifestResponseSchema = z.object({
     })
     .nullable(),
   externalRefs: z.array(BridgeExternalRefFileDescriptorSchema).optional(),
+  directoryIndex: DirectoryIndexSchema.optional(),
 })
 export type SandboxManifestResponse = z.infer<typeof SandboxManifestResponseSchema>
 
@@ -200,6 +204,7 @@ export const BridgeProjectSpacesResponseSchema = z.object({
   sharedCustomer: z.array(SpaceFileSchema),
   projectFiles: z.array(SandboxFileSchema),
   externalRefs: z.array(BridgeExternalRefFileDescriptorSchema).optional(),
+  directoryIndex: DirectoryIndexSchema.optional(),
 })
 export type BridgeProjectSpacesResponse = z.infer<typeof BridgeProjectSpacesResponseSchema>
 
