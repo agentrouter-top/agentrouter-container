@@ -14,6 +14,7 @@ import {
   isProjectClosed,
   state,
 } from '../modules/state.js'
+import { appendGfmInlineTokens, lexGfmBlocks } from '../kit/markdown-gfm.js'
 import { renderProjectPreviewStrip } from '../kit/preview-switcher-kit.js'
 import { renderStudioStrip } from '../modules/studio-status.js'
 import {
@@ -64,73 +65,23 @@ function isSafeInlineHref(rawHref) {
 }
 
 export function appendInlineFormattedTokens(targetEl, line) {
-  const tokenRegex = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\((?:\/api\/container\/v1\/[^\s)\n]+|https?:\/\/[^\s)\n]+)\))/g
-  let lastIndex = 0
-  let match
-  tokenRegex.lastIndex = 0
-  while ((match = tokenRegex.exec(line)) !== null) {
-    if (match.index > lastIndex) {
-      targetEl.appendChild(document.createTextNode(line.slice(lastIndex, match.index)))
-    }
-    const token = match[0]
-    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
-      const strong = document.createElement('strong')
-      strong.textContent = token.slice(2, -2)
-      targetEl.appendChild(strong)
-    } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
-      const code = document.createElement('code')
-      code.textContent = token.slice(1, -1)
-      targetEl.appendChild(code)
-    } else if (token.startsWith('[') && token.endsWith(')')) {
-      const linkMatch = token.match(/^\[([^\]\n]+)\]\(([^\s)\n]+)\)$/)
-      if (linkMatch && isSafeInlineHref(linkMatch[2])) {
+  appendGfmInlineTokens(targetEl, line, {
+    renderLink({ href, text: label, raw }) {
+      if (isSafeInlineHref(href)) {
         const a = document.createElement('a')
         a.className = 'msg-inline-link'
-        a.href = linkMatch[2]
+        a.href = href
         a.target = '_blank'
         a.rel = 'noopener noreferrer'
-        if (linkMatch[2].startsWith('/api/container/v1/')) {
+        if (href.startsWith('/api/container/v1/')) {
           a.setAttribute('download', '')
         }
-        a.textContent = linkMatch[1]
-        targetEl.appendChild(a)
-      } else {
-        targetEl.appendChild(document.createTextNode(token))
+        a.textContent = label
+        return a
       }
-    } else {
-      targetEl.appendChild(document.createTextNode(token))
-    }
-    lastIndex = match.index + token.length
-  }
-  if (lastIndex < line.length) {
-    targetEl.appendChild(document.createTextNode(line.slice(lastIndex)))
-  }
-}
-
-function splitMarkdownTableRow(line) {
-  const trimmed = String(line || '').trim().replace(/^\|/, '').replace(/\|$/, '')
-  return trimmed.split('|').map((cell) => cell.trim())
-}
-
-function parseMarkdownTableAlignments(sepLine) {
-  const cells = splitMarkdownTableRow(sepLine)
-  if (cells.length === 0) return null
-  const alignments = []
-  for (const cell of cells) {
-    if (!/^:?-{3,}:?$/.test(cell)) return null
-    if (cell.startsWith(':') && cell.endsWith(':')) alignments.push('center')
-    else if (cell.endsWith(':')) alignments.push('right')
-    else alignments.push('left')
-  }
-  return alignments
-}
-
-function isMarkdownTableStart(lines, idx) {
-  if (idx + 1 >= lines.length) return false
-  const head = String(lines[idx] || '').trim()
-  const sep = String(lines[idx + 1] || '').trim()
-  if (!head.includes('|') || !sep.includes('|')) return false
-  return parseMarkdownTableAlignments(sep) !== null
+      return document.createTextNode(raw)
+    },
+  })
 }
 
 function detectCalloutTone(quoteLines) {
@@ -149,32 +100,13 @@ function detectCalloutTone(quoteLines) {
 
 export function renderFormattedText(containerEl, text) {
   if (!containerEl || !text) return
-  const lines = String(text).split(/\r?\n/)
-  let i = 0
+  const blocks = lexGfmBlocks(text, { preserveLines: true })
 
-  while (i < lines.length) {
-    const line = lines[i]
-    const trimmed = line.trim()
-
-    if (trimmed === '') {
-      i += 1
-      continue
-    }
-
-    // Fenced code / ASCII tree / structured preview blocks (```lang ... ```)
-    const fenceMatch = trimmed.match(/^```([a-zA-Z0-9_+-]*)\s*$/)
-    if (fenceMatch) {
-      const lang = fenceMatch[1] || ''
-      i += 1
-      const codeLines = []
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        codeLines.push(lines[i])
-        i += 1
-      }
-      if (i < lines.length && lines[i].trim().startsWith('```')) i += 1
-
+  for (const b of blocks) {
+    if (b.type === 'code') {
       const block = document.createElement('div')
       block.className = 'msg-code-block'
+      const lang = b.rawLang ? b.lang : ''
       if (lang) {
         const langChip = document.createElement('div')
         langChip.className = 'msg-code-lang'
@@ -184,30 +116,19 @@ export function renderFormattedText(containerEl, text) {
       const pre = document.createElement('pre')
       pre.className = 'msg-code-pre'
       const code = document.createElement('code')
-      code.textContent = codeLines.join('\n')
+      code.textContent = (b.lines || []).join('\n')
       pre.appendChild(code)
       block.appendChild(pre)
       containerEl.appendChild(block)
       continue
     }
 
-    // Markdown GFM Tables
-    if (isMarkdownTableStart(lines, i)) {
-      const headers = splitMarkdownTableRow(lines[i])
-      const alignments = parseMarkdownTableAlignments(lines[i + 1]) || []
-      i += 2
-      const bodyRows = []
-      while (i < lines.length) {
-        const rowLine = lines[i].trim()
-        if (!rowLine || !rowLine.includes('|') || rowLine.startsWith('```')) break
-        bodyRows.push(splitMarkdownTableRow(rowLine))
-        i += 1
-      }
-
+    if (b.type === 'table') {
+      const alignments = b.aligns || []
       const colCount = Math.max(
-        headers.length,
+        b.headers.length,
         alignments.length,
-        ...bodyRows.map((r) => r.length),
+        ...(b.rows || []).map((r) => r.length),
       )
       const wrap = document.createElement('div')
       wrap.className = 'msg-table-wrap'
@@ -218,23 +139,19 @@ export function renderFormattedText(containerEl, text) {
       const headTr = document.createElement('tr')
       for (let c = 0; c < colCount; c += 1) {
         const th = document.createElement('th')
-        if (alignments[c] && alignments[c] !== 'left') {
-          th.className = `is-align-${alignments[c]}`
-        }
-        appendInlineFormattedTokens(th, headers[c] ?? '')
+        if (alignments[c] && alignments[c] !== 'left') th.className = `is-align-${alignments[c]}`
+        appendInlineFormattedTokens(th, b.headers[c] ?? '')
         headTr.appendChild(th)
       }
       thead.appendChild(headTr)
       table.appendChild(thead)
 
       const tbody = document.createElement('tbody')
-      for (const r of bodyRows) {
+      for (const r of b.rows || []) {
         const tr = document.createElement('tr')
         for (let c = 0; c < colCount; c += 1) {
           const td = document.createElement('td')
-          if (alignments[c] && alignments[c] !== 'left') {
-            td.className = `is-align-${alignments[c]}`
-          }
+          if (alignments[c] && alignments[c] !== 'left') td.className = `is-align-${alignments[c]}`
           appendInlineFormattedTokens(td, r[c] ?? '')
           tr.appendChild(td)
         }
@@ -246,34 +163,24 @@ export function renderFormattedText(containerEl, text) {
       continue
     }
 
-    // Headings (# / ## / ### / ####)
-    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/)
-    if (headingMatch) {
-      const level = Math.min(4, Math.max(2, headingMatch[1].length + 1))
+    if (b.type === 'heading') {
+      const level = Math.min(4, Math.max(2, (b.depth || b.level || 1) + 1))
       const h = document.createElement('div')
       h.className = `msg-heading msg-h${level}`
-      appendInlineFormattedTokens(h, headingMatch[2].trim())
+      appendInlineFormattedTokens(h, b.text)
       containerEl.appendChild(h)
-      i += 1
       continue
     }
 
-    // Horizontal rules (--- / ***)
-    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+    if (b.type === 'hr') {
       const hr = document.createElement('hr')
       hr.className = 'msg-hr'
       containerEl.appendChild(hr)
-      i += 1
       continue
     }
 
-    // Blockquotes & semantic status callouts
-    if (/^>\s?/.test(line)) {
-      const rawQuoteLines = []
-      while (i < lines.length && /^>\s?/.test(lines[i])) {
-        rawQuoteLines.push(lines[i].replace(/^>\s?/, ''))
-        i += 1
-      }
+    if (b.type === 'blockquote') {
+      const rawQuoteLines = Array.isArray(b.lines) && b.lines.length > 0 ? b.lines : [b.text]
       const tone = detectCalloutTone(rawQuoteLines)
       const quoteBlock = document.createElement('div')
       quoteBlock.className = `msg-quote-block${tone ? ` tone-${tone}` : ''}`
@@ -292,62 +199,34 @@ export function renderFormattedText(containerEl, text) {
         quoteBlock.appendChild(p)
       })
       containerEl.appendChild(quoteBlock)
-      if (i < lines.length && lines[i].trim() === '') {
-        i += 1
-      }
       continue
     }
 
-    if (/^\s*[-•*]\s+/.test(line)) {
-      const ul = document.createElement('ul')
-      ul.className = 'msg-list'
-      while (i < lines.length && /^\s*[-•*]\s+/.test(lines[i])) {
+    if (b.type === 'list') {
+      const listEl = document.createElement(b.ordered ? 'ol' : 'ul')
+      listEl.className = b.ordered ? 'msg-list is-ordered' : 'msg-list'
+      if (b.ordered && Number(b.start) > 1) listEl.setAttribute('start', String(b.start))
+      ;(b.items || []).forEach((item, idx) => {
         const li = document.createElement('li')
-        appendInlineFormattedTokens(li, lines[i].replace(/^\s*[-•*]\s+/, ''))
-        ul.appendChild(li)
-        i += 1
-      }
-      containerEl.appendChild(ul)
-      if (i < lines.length && lines[i].trim() === '') i += 1
+        const depth = Math.max(0, Number(b.depths?.[idx]) || 0)
+        if (depth > 0) li.style.marginLeft = `${depth * 18}px`
+        appendInlineFormattedTokens(li, item)
+        listEl.appendChild(li)
+      })
+      containerEl.appendChild(listEl)
       continue
     }
 
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const ol = document.createElement('ol')
-      ol.className = 'msg-list is-ordered'
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        const li = document.createElement('li')
-        appendInlineFormattedTokens(li, lines[i].replace(/^\s*\d+\.\s+/, ''))
-        ol.appendChild(li)
-        i += 1
-      }
-      containerEl.appendChild(ol)
-      if (i < lines.length && lines[i].trim() === '') i += 1
-      continue
+    if (b.type === 'paragraph') {
+      const para = document.createElement('div')
+      para.className = 'msg-para'
+      const pLines = Array.isArray(b.lines) && b.lines.length > 0 ? b.lines : [b.text]
+      pLines.forEach((ln, idx) => {
+        if (idx > 0) para.appendChild(document.createElement('br'))
+        appendInlineFormattedTokens(para, ln)
+      })
+      containerEl.appendChild(para)
     }
-
-    const para = document.createElement('div')
-    para.className = 'msg-para'
-    let firstInPara = true
-    while (
-      i < lines.length &&
-      lines[i].trim() !== '' &&
-      !/^```/.test(lines[i].trim()) &&
-      !/^#{1,4}\s+/.test(lines[i].trim()) &&
-      !/^(?:-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim()) &&
-      !isMarkdownTableStart(lines, i) &&
-      !/^>\s?/.test(lines[i]) &&
-      !/^\s*[-•*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
-    ) {
-      if (!firstInPara) {
-        para.appendChild(document.createElement('br'))
-      }
-      appendInlineFormattedTokens(para, lines[i])
-      firstInPara = false
-      i += 1
-    }
-    containerEl.appendChild(para)
   }
 }
 

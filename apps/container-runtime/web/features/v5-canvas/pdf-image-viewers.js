@@ -12,7 +12,7 @@ import {
   A4_ZOOM_STEP,
   state,
 } from '../../modules/state.js'
-import { A4_COMPACT_BREAKPOINT_PX, normalizeMarginNotes } from './a4-pagination.js'
+import { A4_COMPACT_BREAKPOINT_PX, normalizeMarginNotes } from './a4-paper-viewer.js'
 import {
   PDF_LANDSCAPE_MAX_WIDTH_PX,
   PDF_VIRTUAL_WINDOW_RADIUS,

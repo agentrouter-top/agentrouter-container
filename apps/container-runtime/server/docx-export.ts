@@ -4,6 +4,7 @@
 // chapter pagination, styled GFM tables, and running page numbers for Word, WPS, and LibreOffice.
 
 import path from 'node:path'
+import { Lexer, marked, type Token, type Tokens } from 'marked'
 import {
   AlignmentType,
   BorderStyle,
@@ -144,20 +145,12 @@ function formatIsoDate(date: Date): string {
   return `${y}-${m}-${d}`
 }
 
-function parseInlineRuns(
-  text: string,
-  baseStyle: Partial<IRunOptions> = {},
-): TextRun[] {
-  const runs: TextRun[] = []
-  if (!text) return runs
-
-  const tokenRe =
-    /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\n]+)\))|(\*\*\*[^*\n]+?\*\*\*)|(\*\*[^*\n]+?\*\*)|(__[^_\n]+?__)|(~~[^~\n]+?~~)|(\*[^*\n]+?\*)|(_[^_\n]+?_)/g
-
-  let lastIndex = 0
-  let match: RegExpExecArray | null
-
-  const pushPlain = (str: string) => {
+function pushInlineTokensToRuns(
+  tokens: Token[],
+  runs: TextRun[],
+  baseStyle: Partial<IRunOptions>,
+): void {
+  const pushPlain = (str: string, styleOverride: Partial<IRunOptions> = {}) => {
     if (!str) return
     runs.push(
       new TextRun({
@@ -166,138 +159,128 @@ function parseInlineRuns(
         size: 21, // 10.5pt
         color: COLORS.plum,
         ...baseStyle,
+        ...styleOverride,
       }),
     )
   }
 
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      pushPlain(text.slice(lastIndex, match.index))
-    }
-
-    if (match[1]) {
-      const code = match[1].slice(1, -1)
-      runs.push(
-        new TextRun({
-          text: code,
-          font: FONT_CODE,
-          size: 19,
-          color: COLORS.indigo,
-          shading: {
-            type: ShadingType.CLEAR,
-            fill: COLORS.codeBg,
-          },
-          ...baseStyle,
-        }),
-      )
-    } else if (match[2]) {
-      const label = match[3] ?? ''
-      runs.push(
-        new TextRun({
-          text: label,
-          font: FONT_BODY,
-          size: 21,
+  for (const token of tokens) {
+    switch (token.type) {
+      case 'codespan': {
+        const t = token as Tokens.Codespan
+        runs.push(
+          new TextRun({
+            text: t.text,
+            font: FONT_CODE,
+            size: 19,
+            color: COLORS.indigo,
+            shading: {
+              type: ShadingType.CLEAR,
+              fill: COLORS.codeBg,
+            },
+            ...baseStyle,
+          }),
+        )
+        break
+      }
+      case 'link': {
+        const t = token as Tokens.Link
+        const linkStyle: Partial<IRunOptions> = {
           color: COLORS.indigo,
           underline: { type: UnderlineType.SINGLE, color: COLORS.indigo },
           ...baseStyle,
-        }),
-      )
-    } else if (match[5]) {
-      runs.push(
-        new TextRun({
-          text: match[5].slice(3, -3),
-          font: FONT_BODY,
-          size: 21,
-          color: COLORS.ink,
-          bold: true,
-          italics: true,
-          ...baseStyle,
-        }),
-      )
-    } else if (match[6] || match[7]) {
-      const raw = match[6] ?? match[7]!
-      runs.push(
-        new TextRun({
-          text: raw.slice(2, -2),
-          font: FONT_BODY,
-          size: 21,
-          color: COLORS.ink,
-          bold: true,
-          ...baseStyle,
-        }),
-      )
-    } else if (match[8]) {
-      runs.push(
-        new TextRun({
-          text: match[8].slice(2, -2),
-          font: FONT_BODY,
-          size: 21,
-          color: COLORS.muted,
-          strike: true,
-          ...baseStyle,
-        }),
-      )
-    } else if (match[9] || match[10]) {
-      const raw = match[9] ?? match[10]!
-      runs.push(
-        new TextRun({
-          text: raw.slice(1, -1),
-          font: FONT_BODY,
-          size: 21,
-          color: COLORS.plum,
-          italics: true,
-          ...baseStyle,
-        }),
-      )
+        }
+        if (Array.isArray(t.tokens) && t.tokens.length > 0) {
+          pushInlineTokensToRuns(t.tokens, runs, linkStyle)
+        } else {
+          pushPlain(t.text || t.href, linkStyle)
+        }
+        break
+      }
+      case 'strong': {
+        const t = token as Tokens.Strong
+        const boldStyle: Partial<IRunOptions> = { color: COLORS.ink, ...baseStyle, bold: true }
+        if (Array.isArray(t.tokens) && t.tokens.length > 0) {
+          pushInlineTokensToRuns(t.tokens, runs, boldStyle)
+        } else {
+          pushPlain(t.text, boldStyle)
+        }
+        break
+      }
+      case 'em': {
+        const t = token as Tokens.Em
+        const emStyle: Partial<IRunOptions> = { ...baseStyle, italics: true }
+        if (Array.isArray(t.tokens) && t.tokens.length > 0) {
+          pushInlineTokensToRuns(t.tokens, runs, emStyle)
+        } else {
+          pushPlain(t.text, emStyle)
+        }
+        break
+      }
+      case 'del': {
+        const t = token as Tokens.Del
+        const delStyle: Partial<IRunOptions> = { color: COLORS.muted, ...baseStyle, strike: true }
+        if (Array.isArray(t.tokens) && t.tokens.length > 0) {
+          pushInlineTokensToRuns(t.tokens, runs, delStyle)
+        } else {
+          pushPlain(t.text, delStyle)
+        }
+        break
+      }
+      case 'br': {
+        runs.push(new TextRun({ break: 1 }))
+        break
+      }
+      case 'escape': {
+        const t = token as Tokens.Escape
+        pushPlain(t.text)
+        break
+      }
+      case 'image': {
+        const t = token as Tokens.Image
+        pushPlain(`[${t.text || '图片'}]`)
+        break
+      }
+      case 'html': {
+        const t = token as Tokens.HTML
+        pushPlain(t.raw || t.text)
+        break
+      }
+      case 'text': {
+        const t = token as Tokens.Text
+        if (Array.isArray(t.tokens) && t.tokens.length > 0) {
+          pushInlineTokensToRuns(t.tokens, runs, baseStyle)
+        } else {
+          pushPlain(t.text)
+        }
+        break
+      }
+      default: {
+        const raw = 'raw' in token && typeof token.raw === 'string' ? token.raw : ''
+        if (raw) pushPlain(raw)
+        break
+      }
     }
-
-    lastIndex = match.index + match[0].length
   }
+}
 
-  if (lastIndex < text.length) {
-    pushPlain(text.slice(lastIndex))
-  }
-
+function parseInlineRuns(
+  text: string,
+  baseStyle: Partial<IRunOptions> = {},
+): TextRun[] {
+  const runs: TextRun[] = []
+  if (!text) return runs
+  const inlineTokens = Lexer.lexInline(text, { gfm: true, breaks: false })
+  pushInlineTokensToRuns(inlineTokens, runs, baseStyle)
   return runs
 }
 
-function splitTableRow(line: string): string[] {
-  let trimmed = line.trim()
-  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1)
-  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1)
-  const cells: string[] = []
-  let current = ''
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i]!
-    if (ch === '\\' && trimmed[i + 1] === '|') {
-      current += '|'
-      i += 1
-    } else if (ch === '|') {
-      cells.push(current.trim())
-      current = ''
-    } else {
-      current += ch
-    }
-  }
-  cells.push(current.trim())
-  return cells
-}
-
-function isTableSeparatorLine(line: string): boolean {
-  const trimmed = line.trim()
-  if (!trimmed.includes('-')) return false
-  const cells = splitTableRow(trimmed)
-  if (cells.length === 0) return false
-  return cells.every((c) => /^:?-{2,}:?$/.test(c.trim()))
-}
-
-function parseTableAlignments(line: string): Array<(typeof AlignmentType)[keyof typeof AlignmentType]> {
-  return splitTableRow(line).map((cell) => {
-    const t = cell.trim()
-    if (t.startsWith(':') && t.endsWith(':')) return AlignmentType.CENTER
-    if (t.endsWith(':')) return AlignmentType.RIGHT
-    return AlignmentType.LEFT
-  })
+function mapMarkedAlign(
+  align: 'center' | 'left' | 'right' | null,
+): (typeof AlignmentType)[keyof typeof AlignmentType] {
+  if (align === 'center') return AlignmentType.CENTER
+  if (align === 'right') return AlignmentType.RIGHT
+  return AlignmentType.LEFT
 }
 
 function visualTextLength(raw: string): number {
@@ -580,31 +563,30 @@ function parseCoverContent(rawCoverBlock: string): CoverMetadata {
     fields.push({ label, value })
   }
 
-  const lines = rawCoverBlock.split(/\r?\n/)
-  for (const rawLine of lines) {
-    const line = rawLine.trim()
-    if (!line) continue
-    if (/^\|/.test(line)) {
-      if (isTableSeparatorLine(line)) continue
-      const cells = splitTableRow(line)
-      if (cells.length >= 2) {
-        pushPair(cells[0]!, cells[1]!)
+  const tokens = marked.lexer(rawCoverBlock, { gfm: true, breaks: false })
+  const handleKvText = (text: string) => {
+    for (const ln of text.split('\n')) {
+      const cleaned = ln.trim()
+      if (!cleaned) continue
+      const kv = cleaned.match(/^(?:[-*+]\s+)?(?:\*\*|__)?([^：:*_\n]{2,32})(?:\*\*|__)?\s*[：:]\s*(.+)$/)
+      if (kv?.[1] && kv?.[2]) pushPair(kv[1], kv[2])
+    }
+  }
+  for (const token of tokens) {
+    if (token.type === 'heading') {
+      const h = token as Tokens.Heading
+      if (h.depth === 1) title = stripInlineMarkdown(h.text).trim()
+      else if (h.depth === 2) subtitle = stripInlineMarkdown(h.text).trim()
+    } else if (token.type === 'table') {
+      const t = token as Tokens.Table
+      if (t.header.length >= 2) pushPair(t.header[0]?.text ?? '', t.header[1]?.text ?? '')
+      for (const row of t.rows) {
+        if (row.length >= 2) pushPair(row[0]?.text ?? '', row[1]?.text ?? '')
       }
-      continue
-    }
-    const h1 = line.match(/^#\s+(.+)$/)
-    if (h1?.[1]) {
-      title = stripInlineMarkdown(h1[1]).trim()
-      continue
-    }
-    const h2 = line.match(/^##\s+(.+)$/)
-    if (h2?.[1]) {
-      subtitle = stripInlineMarkdown(h2[1]).trim()
-      continue
-    }
-    const kv = line.match(/^(?:[-*+]\s+)?(?:\*\*|__)?([^：:*_\n]{2,32})(?:\*\*|__)?\s*[：:]\s*(.+)$/)
-    if (kv?.[1] && kv?.[2]) {
-      pushPair(kv[1], kv[2])
+    } else if (token.type === 'list') {
+      for (const item of (token as Tokens.List).items) handleKvText(item.text)
+    } else if (token.type === 'paragraph' || token.type === 'text') {
+      handleKvText('text' in token && typeof token.text === 'string' ? token.text : '')
     }
   }
 
@@ -926,288 +908,277 @@ export async function markdownToDocxBuffer(options: MarkdownDocxOptions): Promis
     return pb
   }
 
-  const lines = bodySource.split('\n')
-  let idx = 0
+  // Split body source on explicit pagebreak markers outside code fences, then lex each chunk with `marked.lexer(..., { gfm: true })`.
+  const bodyChunks: string[] = []
+  {
+    const rawLines = bodySource.split('\n')
+    let curChunk: string[] = []
+    let inFence = false
+    let fenceChar = ''
+    let fenceLen = 0
+    for (const rawLine of rawLines) {
+      const trimmed = rawLine.trim()
+      if (!inFence) {
+        const mOpen = trimmed.match(/^(`{3,}|~{3,})/)
+        if (mOpen && !(mOpen[1]![0] === '`' && trimmed.slice(mOpen[1]!.length).includes('`'))) {
+          inFence = true
+          fenceChar = mOpen[1]![0]!
+          fenceLen = mOpen[1]!.length
+          curChunk.push(rawLine)
+          continue
+        }
+        if (isPageBreakMarker(trimmed)) {
+          bodyChunks.push(curChunk.join('\n'))
+          curChunk = []
+          continue
+        }
+      } else if (trimmed.startsWith(fenceChar)) {
+        let count = 0
+        while (count < trimmed.length && trimmed[count] === fenceChar) count += 1
+        if (count >= fenceLen && trimmed.slice(count).trim() === '') {
+          inFence = false
+          fenceChar = ''
+          fenceLen = 0
+        }
+      }
+      curChunk.push(rawLine)
+    }
+    bodyChunks.push(curChunk.join('\n'))
+  }
+
   let inTocSection = false
 
-  while (idx < lines.length) {
-    const line = lines[idx]!
-    const trimmed = line.trim()
+  const emitDocxListToken = (listToken: Tokens.List, depth: number): void => {
+    const level = Math.min(2, Math.max(0, depth))
+    const startNum = listToken.ordered ? Math.max(1, Number(listToken.start) || 1) : 1
 
-    if (!trimmed) {
-      idx += 1
-      continue
-    }
+    listToken.items.forEach((item, itemIdx) => {
+      const childTokens = Array.isArray(item.tokens) ? item.tokens : []
+      const textParts: string[] = []
+      const subLists: Tokens.List[] = []
 
-    // Explicit pagebreak marker
-    if (isPageBreakMarker(trimmed)) {
-      pendingPageBreak = true
-      inTocSection = false
-      idx += 1
-      continue
-    }
-
-    // Strip standalone HTML comments cleanly
-    if (/^<!--[\s\S]*?-->$/.test(trimmed)) {
-      idx += 1
-      continue
-    }
-
-    // Fenced code block ```...```
-    if (/^```/.test(trimmed)) {
-      const codeLines: string[] = []
-      idx += 1
-      while (idx < lines.length && !/^```/.test(lines[idx]!.trim())) {
-        codeLines.push(lines[idx]!)
-        idx += 1
+      for (const ct of childTokens) {
+        if (ct.type === 'list') {
+          subLists.push(ct as Tokens.List)
+        } else if (ct.type === 'space') {
+          continue
+        } else if ('text' in ct && typeof ct.text === 'string' && ct.text.trim()) {
+          textParts.push(ct.text.replace(/\n+/g, ' ').trim())
+        }
       }
-      if (idx < lines.length) idx += 1
 
-      if (codeLines.length > 0) {
-        const codeRuns: TextRun[] = []
-        codeLines.forEach((cl, lineNo) => {
-          if (lineNo > 0) {
-            codeRuns.push(new TextRun({ break: 1 }))
-          }
-          codeRuns.push(
-            new TextRun({
-              text: cl || ' ',
-              font: FONT_CODE,
-              size: 18,
-              color: COLORS.plum,
+      let itemText = textParts.join(' ').trim() || String(item.text || '').split('\n')[0]?.trim() || ''
+      if (item.task) {
+        itemText = itemText.replace(/^\[[ xX]\]\s+/, '')
+      }
+
+      if (itemText) {
+        const pb = consumePageBreak()
+        if (inTocSection) {
+          children.push(buildTocEntryParagraph(itemText, pb))
+        } else {
+          const marker = listToken.ordered
+            ? `${startNum + itemIdx}. `
+            : item.task
+              ? item.checked
+                ? '☑  '
+                : '☐  '
+              : '•  '
+          children.push(
+            new Paragraph({
+              ...(pb ? { pageBreakBefore: true } : {}),
+              spacing: { before: 40, after: 70, line: 340 },
+              indent: {
+                left: (listToken.ordered ? 400 : 360) + level * 280,
+                hanging: listToken.ordered ? 260 : 220,
+              },
+              children: [
+                new TextRun({
+                  text: marker,
+                  font: FONT_BODY,
+                  size: 21,
+                  color: COLORS.indigo,
+                  bold: true,
+                }),
+                ...parseInlineRuns(itemText),
+              ],
             }),
           )
+        }
+      }
+
+      for (const sub of subLists) {
+        emitDocxListToken(sub, depth + 1)
+      }
+    })
+  }
+
+  for (let chunkIdx = 0; chunkIdx < bodyChunks.length; chunkIdx += 1) {
+    if (chunkIdx > 0) {
+      pendingPageBreak = true
+      inTocSection = false
+    }
+    const chunkText = bodyChunks[chunkIdx] ?? ''
+    if (!chunkText.trim()) continue
+
+    const tokens = marked.lexer(chunkText, { gfm: true, breaks: false })
+
+    for (const token of tokens) {
+      if (!token || token.type === 'space' || token.type === 'def') continue
+
+      if (token.type === 'html') {
+        const raw = String((token as Tokens.HTML).raw || '').trim()
+        if (!raw || raw.startsWith('<!--')) continue
+        const pb = consumePageBreak()
+        children.push(
+          new Paragraph({
+            ...(pb ? { pageBreakBefore: true } : {}),
+            spacing: { before: 60, after: 140, line: 360 },
+            children: parseInlineRuns(raw),
+          }),
+        )
+        continue
+      }
+
+      if (token.type === 'code') {
+        const codeText = String((token as Tokens.Code).text ?? '')
+        const codeLines = codeText ? codeText.split('\n') : []
+        if (codeLines.length > 0) {
+          const codeRuns: TextRun[] = []
+          codeLines.forEach((cl, lineNo) => {
+            if (lineNo > 0) codeRuns.push(new TextRun({ break: 1 }))
+            codeRuns.push(
+              new TextRun({
+                text: cl || ' ',
+                font: FONT_CODE,
+                size: 18,
+                color: COLORS.plum,
+              }),
+            )
+          })
+          const pb = consumePageBreak()
+          children.push(
+            new Paragraph({
+              ...(pb ? { pageBreakBefore: true } : {}),
+              spacing: { before: 120, after: 140, line: 270 },
+              indent: { left: 220, right: 220 },
+              shading: { type: ShadingType.CLEAR, fill: COLORS.quoteBg },
+              border: {
+                top: { style: BorderStyle.SINGLE, size: 4, color: COLORS.borderSoft, space: 6 },
+                bottom: { style: BorderStyle.SINGLE, size: 4, color: COLORS.borderSoft, space: 6 },
+                left: { style: BorderStyle.SINGLE, size: 4, color: COLORS.borderSoft, space: 8 },
+                right: { style: BorderStyle.SINGLE, size: 4, color: COLORS.borderSoft, space: 8 },
+              },
+              children: codeRuns,
+            }),
+          )
+        }
+        continue
+      }
+
+      if (token.type === 'hr') {
+        const pb = consumePageBreak()
+        children.push(
+          new Paragraph({
+            ...(pb ? { pageBreakBefore: true } : {}),
+            spacing: { before: 140, after: 140 },
+            border: {
+              bottom: { style: BorderStyle.SINGLE, size: 6, color: COLORS.border, space: 1 },
+            },
+            children: [],
+          }),
+        )
+        continue
+      }
+
+      if (token.type === 'heading') {
+        const hTok = token as Tokens.Heading
+        const level = Math.min(4, Math.max(1, hTok.depth || 1)) as 1 | 2 | 3 | 4
+        const headingText = String(hTok.text || '').trim()
+        const cleanHeading = stripInlineMarkdown(headingText).trim()
+        if (level === 1 && !skippedMatchingTopH1 && cleanHeading === title) {
+          skippedMatchingTopH1 = true
+          continue
+        }
+        skippedMatchingTopH1 = true
+
+        if (level <= 2 && isTocHeading(cleanHeading)) {
+          inTocSection = true
+        } else if (level === 1 || (level === 2 && !/附表|附件/.test(cleanHeading))) {
+          inTocSection = false
+        }
+
+        const pb = consumePageBreak()
+        children.push(buildHeadingParagraph(level, headingText, pb))
+        continue
+      }
+
+      if (token.type === 'table') {
+        const tTok = token as Tokens.Table
+        if (consumePageBreak()) {
+          children.push(new Paragraph({ pageBreakBefore: true, spacing: { before: 0, after: 0 }, children: [] }))
+        }
+        const headerCells = tTok.header.map((c) => String(c?.text ?? '').trim())
+        const alignments = tTok.align.map((a) => mapMarkedAlign(a))
+        const bodyRows = tTok.rows.map((row) => row.map((c) => String(c?.text ?? '').trim()))
+        children.push(buildDocxTable(headerCells, bodyRows, alignments))
+        children.push(new Paragraph({ spacing: { before: 0, after: 120 }, children: [] }))
+        continue
+      }
+
+      if (token.type === 'blockquote') {
+        const bqTok = token as Tokens.Blockquote
+        const quoteLines = String(bqTok.text || '')
+          .split('\n')
+          .map((ql) => ql.replace(/^>\s?/, '').trim())
+          .filter(Boolean)
+        const runs: TextRun[] = []
+        quoteLines.forEach((ql, lineNo) => {
+          if (lineNo > 0) runs.push(new TextRun({ break: 1 }))
+          runs.push(...parseInlineRuns(ql, { size: 20, color: COLORS.muted }))
         })
         const pb = consumePageBreak()
         children.push(
           new Paragraph({
             ...(pb ? { pageBreakBefore: true } : {}),
-            spacing: { before: 120, after: 140, line: 270 },
-            indent: { left: 220, right: 220 },
+            spacing: { before: 100, after: 120, line: 320 },
+            indent: { left: 320, right: 180 },
             shading: { type: ShadingType.CLEAR, fill: COLORS.quoteBg },
             border: {
-              top: { style: BorderStyle.SINGLE, size: 4, color: COLORS.borderSoft, space: 6 },
-              bottom: { style: BorderStyle.SINGLE, size: 4, color: COLORS.borderSoft, space: 6 },
-              left: { style: BorderStyle.SINGLE, size: 4, color: COLORS.borderSoft, space: 8 },
-              right: { style: BorderStyle.SINGLE, size: 4, color: COLORS.borderSoft, space: 8 },
+              left: { style: BorderStyle.SINGLE, size: 18, color: COLORS.indigo, space: 10 },
             },
-            children: codeRuns,
+            children: runs,
           }),
         )
-      }
-      continue
-    }
-
-    // Horizontal rule
-    if (/^([-*_])\1{2,}\s*$/.test(trimmed)) {
-      const pb = consumePageBreak()
-      children.push(
-        new Paragraph({
-          ...(pb ? { pageBreakBefore: true } : {}),
-          spacing: { before: 140, after: 140 },
-          border: {
-            bottom: { style: BorderStyle.SINGLE, size: 6, color: COLORS.border, space: 1 },
-          },
-          children: [],
-        }),
-      )
-      idx += 1
-      continue
-    }
-
-    // Headings (# .. ####)
-    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/)
-    if (headingMatch) {
-      const level = headingMatch[1]!.length as 1 | 2 | 3 | 4
-      const headingText = headingMatch[2]!.trim()
-      const cleanHeading = stripInlineMarkdown(headingText).trim()
-      if (
-        level === 1 &&
-        !skippedMatchingTopH1 &&
-        cleanHeading === title
-      ) {
-        skippedMatchingTopH1 = true
-        idx += 1
         continue
       }
-      skippedMatchingTopH1 = true
 
-      if (level <= 2 && isTocHeading(cleanHeading)) {
-        inTocSection = true
-      } else if (level === 1 || (level === 2 && !/附表|附件/.test(cleanHeading))) {
-        inTocSection = false
+      if (token.type === 'list') {
+        emitDocxListToken(token as Tokens.List, 0)
+        continue
       }
 
-      const pb = consumePageBreak()
-      children.push(buildHeadingParagraph(level, headingText, pb))
-      idx += 1
-      continue
-    }
-
-    // Styled explicit Markdown TOC entries (never empty Word TOC field)
-    if (inTocSection && !line.includes('|')) {
-      const pb = consumePageBreak()
-      children.push(buildTocEntryParagraph(line, pb))
-      idx += 1
-      continue
-    }
-
-    // GFM Table: header row + separator row
-    if (
-      line.includes('|') &&
-      idx + 1 < lines.length &&
-      isTableSeparatorLine(lines[idx + 1]!)
-    ) {
-      if (consumePageBreak()) {
-        children.push(new Paragraph({ pageBreakBefore: true, spacing: { before: 0, after: 0 }, children: [] }))
-      }
-      const headerCells = splitTableRow(line)
-      const alignments = parseTableAlignments(lines[idx + 1]!)
-      idx += 2
-      const bodyRows: string[][] = []
-      while (idx < lines.length) {
-        const rowLine = lines[idx]!
-        if (!rowLine.trim() || !rowLine.includes('|')) break
-        bodyRows.push(splitTableRow(rowLine))
-        idx += 1
-      }
-      children.push(buildDocxTable(headerCells, bodyRows, alignments))
-      children.push(new Paragraph({ spacing: { before: 0, after: 120 }, children: [] }))
-      continue
-    }
-
-    // Blockquote (> ...)
-    if (/^>\s?/.test(trimmed)) {
-      const quoteLines: string[] = []
-      while (idx < lines.length && /^>\s?/.test(lines[idx]!.trim())) {
-        quoteLines.push(lines[idx]!.trim().replace(/^>\s?/, ''))
-        idx += 1
-      }
-      const runs: TextRun[] = []
-      quoteLines.forEach((ql, lineNo) => {
-        if (lineNo > 0) {
-          runs.push(new TextRun({ break: 1 }))
+      if (token.type === 'paragraph' || token.type === 'text') {
+        const rawText = String(('text' in token ? token.text : token.raw) || '')
+        const pLines = rawText.split('\n').map((l) => l.trim()).filter(Boolean)
+        if (pLines.length === 0) continue
+        if (inTocSection) {
+          for (const tl of pLines) {
+            const pb = consumePageBreak()
+            children.push(buildTocEntryParagraph(tl, pb))
+          }
+        } else {
+          const pb = consumePageBreak()
+          children.push(
+            new Paragraph({
+              ...(pb ? { pageBreakBefore: true } : {}),
+              spacing: { before: 60, after: 140, line: 360 },
+              children: parseInlineRuns(pLines.join(' ')),
+            }),
+          )
         }
-        runs.push(
-          ...parseInlineRuns(ql, {
-            size: 20,
-            color: COLORS.muted,
-          }),
-        )
-      })
-      const pb = consumePageBreak()
-      children.push(
-        new Paragraph({
-          ...(pb ? { pageBreakBefore: true } : {}),
-          spacing: { before: 100, after: 120, line: 320 },
-          indent: { left: 320, right: 180 },
-          shading: { type: ShadingType.CLEAR, fill: COLORS.quoteBg },
-          border: {
-            left: { style: BorderStyle.SINGLE, size: 18, color: COLORS.indigo, space: 10 },
-          },
-          children: runs,
-        }),
-      )
-      continue
-    }
-
-    // Bullet list (- / * / +) including checkboxes
-    const bulletMatch = line.match(/^(\s*)[-*+]\s+(.+)$/)
-    if (bulletMatch) {
-      const indentSpaces = bulletMatch[1]!.length
-      const level = Math.min(2, Math.floor(indentSpaces / 2))
-      let itemText = bulletMatch[2]!.trim()
-      let marker = '•  '
-      if (/^\[x\]\s+/i.test(itemText)) {
-        marker = '☑  '
-        itemText = itemText.replace(/^\[x\]\s+/i, '')
-      } else if (/^\[\s\]\s+/.test(itemText)) {
-        marker = '☐  '
-        itemText = itemText.replace(/^\[\s\]\s+/, '')
       }
-      const pb = consumePageBreak()
-      children.push(
-        new Paragraph({
-          ...(pb ? { pageBreakBefore: true } : {}),
-          spacing: { before: 40, after: 70, line: 340 },
-          indent: { left: 360 + level * 280, hanging: 220 },
-          children: [
-            new TextRun({
-              text: marker,
-              font: FONT_BODY,
-              size: 21,
-              color: COLORS.indigo,
-              bold: true,
-            }),
-            ...parseInlineRuns(itemText),
-          ],
-        }),
-      )
-      idx += 1
-      continue
     }
-
-    // Ordered list (1. / 2. / ...)
-    const orderedMatch = line.match(/^(\s*)(\d+)[.)]\s+(.+)$/)
-    if (orderedMatch) {
-      const indentSpaces = orderedMatch[1]!.length
-      const level = Math.min(2, Math.floor(indentSpaces / 2))
-      const numLabel = `${orderedMatch[2]!}. `
-      const itemText = orderedMatch[3]!.trim()
-      const pb = consumePageBreak()
-      children.push(
-        new Paragraph({
-          ...(pb ? { pageBreakBefore: true } : {}),
-          spacing: { before: 40, after: 70, line: 340 },
-          indent: { left: 400 + level * 280, hanging: 260 },
-          children: [
-            new TextRun({
-              text: numLabel,
-              font: FONT_BODY,
-              size: 21,
-              color: COLORS.indigo,
-              bold: true,
-            }),
-            ...parseInlineRuns(itemText),
-          ],
-        }),
-      )
-      idx += 1
-      continue
-    }
-
-    // Regular paragraph (merge consecutive non-special lines)
-    const paraLines: string[] = [trimmed]
-    idx += 1
-    while (idx < lines.length) {
-      const next = lines[idx]!
-      const nextTrimmed = next.trim()
-      if (
-        !nextTrimmed ||
-        isPageBreakMarker(nextTrimmed) ||
-        /^<!--[\s\S]*?-->$/.test(nextTrimmed) ||
-        /^#{1,4}\s+/.test(next) ||
-        /^```/.test(nextTrimmed) ||
-        /^>\s?/.test(nextTrimmed) ||
-        /^([-*_])\1{2,}\s*$/.test(nextTrimmed) ||
-        /^(\s*)[-*+]\s+/.test(next) ||
-        /^(\s*)\d+[.)]\s+/.test(next) ||
-        (next.includes('|') && idx + 1 < lines.length && isTableSeparatorLine(lines[idx + 1]!))
-      ) {
-        break
-      }
-      paraLines.push(nextTrimmed)
-      idx += 1
-    }
-
-    const pb = consumePageBreak()
-    children.push(
-      new Paragraph({
-        ...(pb ? { pageBreakBefore: true } : {}),
-        spacing: { before: 60, after: 140, line: 360 },
-        children: parseInlineRuns(paraLines.join(' ')),
-      }),
-    )
   }
 
   if (pendingPageBreak) {

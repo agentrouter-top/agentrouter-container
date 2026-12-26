@@ -3,6 +3,8 @@
 // collapsible Section TOC, per-section "在对话中讨论此章节" context tagging, and 1-click Word compile.
 // Strictly createElement + textContent ONLY (ZERO innerHTML).
 
+import { appendGfmInlineTokens, lexGfmBlocks } from './markdown-gfm.js'
+
 function makeEl(tag, className, text) {
   const el = document.createElement(tag)
   if (className) el.className = className
@@ -182,133 +184,67 @@ export function buildMasterDocDisplayModel(masterDoc) {
 }
 
 /**
- * Strictly XSS-safe inline Markdown renderer (createElement + textContent ONLY; ZERO innerHTML).
+ * Strictly XSS-safe inline Markdown renderer powered by `marked` GFM Lexer (ZERO innerHTML).
  */
 export function appendSafeInlineMarkdown(targetEl, text) {
-  const line = String(text || '')
-  const tokenRe = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\*[^*\n]+\*)/g
-  let lastIdx = 0
-  let match
-  tokenRe.lastIndex = 0
-  while ((match = tokenRe.exec(line)) !== null) {
-    if (match.index > lastIdx) {
-      targetEl.appendChild(document.createTextNode(line.slice(lastIdx, match.index)))
-    }
-    const token = match[0]
-    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
-      targetEl.appendChild(makeEl('strong', '', token.slice(2, -2)))
-    } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
-      targetEl.appendChild(makeEl('code', 'master-doc-inline-code', token.slice(1, -1)))
-    } else if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
-      targetEl.appendChild(makeEl('em', '', token.slice(1, -1)))
-    } else {
-      targetEl.appendChild(document.createTextNode(token))
-    }
-    lastIdx = match.index + token.length
-  }
-  if (lastIdx < line.length) {
-    targetEl.appendChild(document.createTextNode(line.slice(lastIdx)))
-  }
-}
-
-function splitMarkdownTableRow(line) {
-  const trimmed = String(line || '').trim().replace(/^\|/, '').replace(/\|$/, '')
-  return trimmed.split('|').map((cell) => cell.trim())
-}
-
-function isTableSeparatorLine(line) {
-  const trimmed = String(line || '').trim()
-  return /^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed) && trimmed.includes('-')
+  appendGfmInlineTokens(targetEl, text, { codeClass: 'master-doc-inline-code' })
 }
 
 /**
- * Strictly XSS-safe block Markdown-to-DOM renderer (ZERO innerHTML).
+ * Strictly XSS-safe block Markdown-to-DOM renderer powered by `marked.lexer` (ZERO innerHTML).
  */
 export function renderSafeMarkdownBlocks(containerEl, markdownText) {
-  const lines = String(markdownText || '').split(/\r?\n/)
-  let i = 0
+  const blocks = lexGfmBlocks(markdownText, { preserveLines: true })
 
-  while (i < lines.length) {
-    const rawLine = lines[i]
-    const trimmed = rawLine.trim()
-
-    if (!trimmed) {
-      i += 1
-      continue
-    }
-
-    // Skip standalone HTML comments (e.g. `<!-- master-doc:section moduleId="..." path="..." -->` anchors)
-    if (trimmed.startsWith('<!--')) {
-      if (trimmed.includes('-->')) {
-        i += 1
-        continue
-      }
-      i += 1
-      while (i < lines.length && !lines[i].includes('-->')) {
-        i += 1
-      }
-      if (i < lines.length) i += 1
-      continue
-    }
-
-    if (trimmed.startsWith('```')) {
-      const codeLines = []
-      i += 1
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        codeLines.push(lines[i])
-        i += 1
-      }
-      if (i < lines.length) i += 1
+  for (const block of blocks) {
+    if (block.type === 'code') {
       const pre = makeEl('pre', 'master-doc-code-block')
-      pre.appendChild(makeEl('code', '', codeLines.join('\n')))
+      pre.appendChild(makeEl('code', '', (block.lines || []).join('\n')))
       containerEl.appendChild(pre)
       continue
     }
 
-    if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+    if (block.type === 'hr') {
       containerEl.appendChild(makeEl('hr', 'master-doc-hr'))
-      i += 1
       continue
     }
 
-    const headingMatch = rawLine.match(/^(#{1,4})\s+(.+)$/)
-    if (headingMatch) {
-      const level = Math.min(4, Math.max(1, headingMatch[1].length))
+    if (block.type === 'heading') {
+      const level = Math.min(4, Math.max(1, block.level || 1))
       const h = makeEl(`h${level}`, `master-doc-h${level}`)
-      appendSafeInlineMarkdown(h, headingMatch[2].trim())
+      appendSafeInlineMarkdown(h, block.text)
       containerEl.appendChild(h)
-      i += 1
       continue
     }
 
-    if (
-      rawLine.includes('|') &&
-      i + 1 < lines.length &&
-      isTableSeparatorLine(lines[i + 1])
-    ) {
+    if (block.type === 'table') {
       const tableWrap = makeEl('div', 'master-doc-table-wrap')
       const table = makeEl('table', 'master-doc-table')
+      const colCount = Math.max(
+        block.headers.length,
+        ...(block.rows || []).map((r) => r.length),
+      )
       const thead = makeEl('thead')
       const headerTr = makeEl('tr')
-      for (const cellText of splitMarkdownTableRow(rawLine)) {
+      for (let c = 0; c < colCount; c += 1) {
         const th = makeEl('th')
-        appendSafeInlineMarkdown(th, cellText)
+        if (block.aligns?.[c] && block.aligns[c] !== 'left') th.style.textAlign = block.aligns[c]
+        appendSafeInlineMarkdown(th, block.headers[c] ?? '')
         headerTr.appendChild(th)
       }
       thead.appendChild(headerTr)
       table.appendChild(thead)
 
       const tbody = makeEl('tbody')
-      i += 2
-      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+      for (const row of block.rows || []) {
         const tr = makeEl('tr')
-        for (const cellText of splitMarkdownTableRow(lines[i])) {
+        for (let c = 0; c < colCount; c += 1) {
           const td = makeEl('td')
-          appendSafeInlineMarkdown(td, cellText)
+          if (block.aligns?.[c] && block.aligns[c] !== 'left') td.style.textAlign = block.aligns[c]
+          appendSafeInlineMarkdown(td, row[c] ?? '')
           tr.appendChild(td)
         }
         tbody.appendChild(tr)
-        i += 1
       }
       table.appendChild(tbody)
       tableWrap.appendChild(table)
@@ -316,61 +252,41 @@ export function renderSafeMarkdownBlocks(containerEl, markdownText) {
       continue
     }
 
-    if (/^>\s?/.test(trimmed)) {
+    if (block.type === 'blockquote') {
       const bq = makeEl('blockquote', 'master-doc-blockquote')
-      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+      const qLines = Array.isArray(block.lines) && block.lines.length > 0 ? block.lines : [block.text]
+      for (const ql of qLines) {
         const p = makeEl('p')
-        appendSafeInlineMarkdown(p, lines[i].trim().replace(/^>\s?/, ''))
+        appendSafeInlineMarkdown(p, ql)
         bq.appendChild(p)
-        i += 1
       }
       containerEl.appendChild(bq)
       continue
     }
 
-    if (/^\s*[-*•]\s+/.test(rawLine)) {
-      const ul = makeEl('ul', 'master-doc-list')
-      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+    if (block.type === 'list') {
+      const listEl = makeEl(block.ordered ? 'ol' : 'ul', block.ordered ? 'master-doc-list is-ordered' : 'master-doc-list')
+      if (block.ordered && Number(block.start) > 1) listEl.setAttribute('start', String(block.start))
+      ;(block.items || []).forEach((item, idx) => {
         const li = makeEl('li')
-        appendSafeInlineMarkdown(li, lines[i].replace(/^\s*[-*•]\s+/, ''))
-        ul.appendChild(li)
-        i += 1
-      }
-      containerEl.appendChild(ul)
+        const depth = Math.max(0, Number(block.depths?.[idx]) || 0)
+        if (depth > 0) li.style.marginLeft = `${depth * 18}px`
+        appendSafeInlineMarkdown(li, item)
+        listEl.appendChild(li)
+      })
+      containerEl.appendChild(listEl)
       continue
     }
 
-    if (/^\s*\d+[.)]\s+/.test(rawLine)) {
-      const ol = makeEl('ol', 'master-doc-list is-ordered')
-      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
-        const li = makeEl('li')
-        appendSafeInlineMarkdown(li, lines[i].replace(/^\s*\d+[.)]\s+/, ''))
-        ol.appendChild(li)
-        i += 1
-      }
-      containerEl.appendChild(ol)
-      continue
+    if (block.type === 'paragraph') {
+      const para = makeEl('p', 'master-doc-p')
+      const pLines = Array.isArray(block.lines) && block.lines.length > 0 ? block.lines : [block.text]
+      pLines.forEach((ln, idx) => {
+        if (idx > 0) para.appendChild(document.createElement('br'))
+        appendSafeInlineMarkdown(para, ln)
+      })
+      containerEl.appendChild(para)
     }
-
-    const para = makeEl('p', 'master-doc-p')
-    let first = true
-    while (
-      i < lines.length &&
-      lines[i].trim() !== '' &&
-      !lines[i].trim().startsWith('<!--') &&
-      !/^#{1,4}\s+/.test(lines[i]) &&
-      !lines[i].trim().startsWith('```') &&
-      !/^>\s?/.test(lines[i].trim()) &&
-      !/^\s*[-*•]\s+/.test(lines[i]) &&
-      !/^\s*\d+[.)]\s+/.test(lines[i]) &&
-      !/^(?:---+|\*\*\*+|___+)$/.test(lines[i].trim())
-    ) {
-      if (!first) para.appendChild(document.createElement('br'))
-      appendSafeInlineMarkdown(para, lines[i])
-      first = false
-      i += 1
-    }
-    containerEl.appendChild(para)
   }
 }
 
