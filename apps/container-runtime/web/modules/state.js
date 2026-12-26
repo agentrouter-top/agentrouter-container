@@ -90,6 +90,7 @@ export const state = {
   // Right 40% persistent single-conversation stream & dock state
   s2dProcessRowsById: {},
   s2dProcessRowOrder: [],
+  s2dTurnTracesById: {},
   queuedMessages: [],
   inlineRatingState: 'hidden', // 'hidden' | 'ask' | 'followup' | 'thanks'
   inlineRatingScore: null, // 1 | 2 | 3 | 4 | 5 | null
@@ -705,6 +706,8 @@ export const V5_VALID_PRIMITIVES = new Set(['swarm', 'teamwork', 'agent', 'cron'
 export const V5_VALID_PROCESS_KINDS = new Set([
   'thought',
   'read',
+  'write',
+  'tool',
   'spawn',
   'message_subagent',
   'wait_subagent',
@@ -1011,11 +1014,28 @@ function parseOptionalDurationMs(raw) {
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null
 }
 
+function sanitizeV5ThoughtExcerpt(raw, maxLen = 140) {
+  if (raw === null || raw === undefined) return ''
+  let text = String(raw)
+  if (!text.trim()) return ''
+  text = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/^\s*(?:[-•*]|\d+\.)\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+  return sanitizeV5InlineText(text, maxLen)
+}
+
 function normalizeV5ProcessKind(rawKind, fallbackTaskType = '') {
   const k = String(rawKind || '').trim().toLowerCase()
   if (V5_VALID_PROCESS_KINDS.has(k)) return k
   if (k === 'cli_thought') return 'thought'
-  if (k === 'search' || k === 'write' || k === 'command' || k === 'analyze') return 'read'
+  if (k === 'write' || k === 'edit') return 'write'
+  if (k === 'command' || k === 'analyze' || k === 'tool') return 'tool'
+  if (k === 'read' || k === 'search') return 'read'
   if (k === 'team') return 'spawn'
   const fb = String(fallbackTaskType || '').trim().toLowerCase()
   if (fb === 'cli_thought') return 'thought'
@@ -1036,6 +1056,8 @@ function defaultV5ProcessVerb(kind, status) {
   const table = {
     thought: { running: '正在思考', done: '思考了', waiting: '思考受阻', failed: '思考已中断' },
     read: { running: '正在查阅文件', done: '查阅了文件', waiting: '等待文件就绪', failed: '查阅文件异常' },
+    write: { running: '正在修订文档', done: '修订了文件', waiting: '等待文档落盘', failed: '修订文档失败' },
+    tool: { running: '正在执行操作', done: '执行了操作', waiting: '等待操作完成', failed: '执行操作异常' },
     spawn: { running: '正在派出专才', done: '派出了专才', waiting: '专才排队中', failed: '专才启动失败' },
     message_subagent: { running: '正在联络专才', done: '已联络专才', waiting: '等待专才读取', failed: '联络专才超时' },
     wait_subagent: { running: '正在等待回执', done: '已收到回执', waiting: '等待确认', failed: '回执异常' },
@@ -1319,6 +1341,81 @@ export function hydrateV5EventIntoState(evt, s = state) {
   const createdAt = String(evt.createdAt || p.updatedAt || p.timestamp || '')
   const seq = Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : 0
 
+  if (effectiveKind === 'turn_trace') {
+    const traceId = String(p.dispatchId || p.traceId || evt.id || `trace_${seq || Date.now()}`)
+    const parsed =
+      (Array.isArray(p.rows) ? p : null) ||
+      tryParseJsonObject(p.summary) ||
+      null
+    if (!parsed || !Array.isArray(parsed.rows)) {
+      return { changed: false, kind: null }
+    }
+    const turnKey = String(parsed.turnKey || p.waveId || p.turnKey || '')
+    const normalizedRows = []
+    for (let i = 0; i < parsed.rows.length; i += 1) {
+      const r = parsed.rows[i]
+      if (!r || typeof r !== 'object') continue
+      if (r.elided === true || r.kind === 'elided') {
+        const sum = sanitizeV5InlineText(r.summary || '', 180)
+        normalizedRows.push({
+          eventId: String(r.id || r.eventId || `elided_${traceId}_${i}`),
+          turnKey,
+          kind: 'elided',
+          status: 'elided',
+          elided: true,
+          elidedCount: Number.isFinite(Number(r.elidedCount)) ? Number(r.elidedCount) : 0,
+          verb: '',
+          target: '',
+          summary: sum,
+          elidedText: sum.replace(/^…\s*/, ''),
+          durationMs: null,
+          startedAt: '',
+          updatedAt: createdAt,
+          seq,
+        })
+        continue
+      }
+      const kind = normalizeV5ProcessKind(r.kind)
+      const status = normalizeV5ProcessStatus(r.status)
+      const verb = sanitizeV5InlineText(r.verb, 60) || defaultV5ProcessVerb(kind, status)
+      const target = sanitizeV5InlineText(r.target || '', 120)
+      const summary =
+        kind === 'thought'
+          ? sanitizeV5ThoughtExcerpt(r.summary || target, 140)
+          : sanitizeV5InlineText(r.summary || target, 180)
+      normalizedRows.push({
+        eventId: String(r.id || r.eventId || `${traceId}_${i}`),
+        turnKey,
+        kind,
+        status,
+        verb,
+        target,
+        summary,
+        durationMs: parseOptionalDurationMs(r.durationMs),
+        startedAt: String(r.startedAt || createdAt),
+        updatedAt: String(r.updatedAt || createdAt),
+        targetFileId: r.targetFileId || null,
+        basename: r.basename ? sanitizeV5InlineText(r.basename, 120) : null,
+        section: r.section ? sanitizeV5InlineText(r.section, 60) : null,
+        page: Number.isInteger(Number(r.page)) && Number(r.page) > 0 ? Number(r.page) : null,
+        canvasView: r.canvasView ? String(r.canvasView) : null,
+        resumable: Boolean(r.resumable),
+        seq,
+      })
+    }
+    if (!s.s2dTurnTracesById || typeof s.s2dTurnTracesById !== 'object') {
+      s.s2dTurnTracesById = {}
+    }
+    s.s2dTurnTracesById[traceId] = {
+      traceId,
+      turnKey,
+      rows: normalizedRows,
+      updatedAt: createdAt,
+      seq,
+    }
+    return { changed: true, kind: 'turn_trace', traceId }
+  }
+
   if (effectiveKind === 'cli_thought') {
     const eventId = String(
       p.dispatchId || p.eventId || p.thoughtId || evt.id || `th_${seq || Date.now()}`,
@@ -1330,7 +1427,7 @@ export function hydrateV5EventIntoState(evt, s = state) {
       ? parseOptionalDurationMs(parts[3])
       : parseOptionalDurationMs(p.durationMs ?? p.targetScope)
     const verb = (has4Part && parts[2]) || defaultV5ProcessVerb('thought', status)
-    const summary = sanitizeV5InlineText(isTeamActivity ? p.targetSection || p.summary : p.summary, 180)
+    const summary = sanitizeV5ThoughtExcerpt(isTeamActivity ? p.targetSection || p.summary : p.summary || p.fullText, 140)
     const fullText = sanitizeV5InlineText(isTeamActivity ? p.summary || p.targetSection : p.fullText || p.summary, 600)
     const startedAt =
       p.startedAt ||
@@ -1486,6 +1583,7 @@ export function hydrateV5EventIntoState(evt, s = state) {
 export function resetV5TurnTelemetryState(s = state) {
   s.s2dProcessRowsById = {}
   s.s2dProcessRowOrder = []
+  s.s2dTurnTracesById = {}
   s.backgroundTasks = []
   s.swarmBoardState = null
   s.lastCanvasFocus = null
@@ -1502,6 +1600,7 @@ export function hydrateV5EventsBatch(events = [], studioStatus = null, s = state
   return {
     s2dProcessRowsById: s.s2dProcessRowsById,
     s2dProcessRowOrder: s.s2dProcessRowOrder,
+    s2dTurnTracesById: s.s2dTurnTracesById,
     backgroundTasks: s.backgroundTasks,
     swarmBoardState: s.swarmBoardState,
   }

@@ -4,6 +4,7 @@
 // local filesystem paths, credentials/tokens, shell commands, and internal jargon, and emits
 // throttled, bounded structured Post cards + roster/thread snapshots respecting `cliStreamProfile` byte budgets.
 import { createHash } from 'node:crypto'
+import { statSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
@@ -52,21 +53,40 @@ import {
   mapSwarmLivePostToAgentEvent,
   mapSwarmLiveSnapshotToAgentEvent,
   mapToolCallToShortActionVerb,
+  normalizeCliToolName,
   resolveProcessEventKind,
   resolveRuntimePrimitive,
   sanitizeHonestTaskName,
   translateToolCallToProcessLifecycle,
 } from './live-process-telemetry.ts'
 import { sanitizeWatchCustomerSummary } from './prompt-safety.ts'
+import {
+  TurnTraceCompactor,
+  classifyTurnTraceKind,
+  compactTurnTraceRows,
+  isSuppressedTraceTool,
+  mapTurnTraceToAgentEvent,
+  sanitizeSingleLineThoughtExcerpt,
+  serializeTurnTracePayload,
+  type TurnTraceDisplayRow,
+  type TurnTraceRowKind,
+  type TurnTraceRowStatus,
+  type TurnTraceSourceEntry,
+  type TurnTraceWirePayload,
+} from './turn-trace-compactor.ts'
 
 export {
   BackgroundTasksTracker,
   ProcessLifecycleReducer,
+  TurnTraceCompactor,
   buildSwarmBoardLivePayload,
+  classifyTurnTraceKind,
+  compactTurnTraceRows,
   extractFileHintsFromToolOutput,
   extractSafeCustomerBasename,
   extractSubagentActionHintsFromOutput,
   formatHonestModelDisplayName,
+  isSuppressedTraceTool,
   mapBackgroundTasksToAgentEvent,
   mapBackgroundTasksToStudioStatus,
   mapCliActionToAgentEvent,
@@ -75,15 +95,24 @@ export {
   mapSwarmLivePostToAgentEvent,
   mapSwarmLiveSnapshotToAgentEvent,
   mapToolCallToShortActionVerb,
+  mapTurnTraceToAgentEvent,
+  normalizeCliToolName,
   resolveProcessEventKind,
   resolveRuntimePrimitive,
   sanitizeCliTelemetryField,
   sanitizeCliThoughtText,
   sanitizeHonestTaskName,
+  sanitizeSingleLineThoughtExcerpt,
+  serializeTurnTracePayload,
   translateToolCallToCliAction,
   translateToolCallToProcessLifecycle,
   type SanitizedCliThought,
   type TranslatedCliAction,
+  type TurnTraceDisplayRow,
+  type TurnTraceRowKind,
+  type TurnTraceRowStatus,
+  type TurnTraceSourceEntry,
+  type TurnTraceWirePayload,
 }
 import { parseStreamToolArgs, type StreamJsonStepActivity } from './runner-command.ts'
 import {
@@ -201,6 +230,12 @@ export type SwarmBoardRelayEvent =
       kind: 'process_event'
       projectId: string
       event: ProcessLifecycleEvent
+    }
+  | {
+      kind: 'turn_trace'
+      projectId: string
+      turnId: string
+      payload: TurnTraceWirePayload
     }
   | WorkerActivityEvent
   | CliThoughtEvent
@@ -1825,7 +1860,7 @@ export function translateToolCallToCustomerLabel(
   toolName: string | null | undefined,
   args?: Record<string, unknown>,
 ): string {
-  const raw = String(toolName ?? '').trim().toLowerCase()
+  const raw = normalizeCliToolName(toolName)
   if (!raw) return '正在推进专项处理步骤…'
 
   const pathHint = String(args?.Path ?? args?.path ?? args?.file ?? '').toLowerCase()
@@ -1914,6 +1949,9 @@ export interface LiveTurnActivityRelayOptions {
   appDataDir?: string
   env?: Record<string, string | undefined>
   conversationId?: string | null
+  resumeTranscriptFromEnd?: boolean
+  traceEmitMode?: 'folded' | 'legacy'
+  traceThrottleMs?: number
   livenessCheckIntervalMs?: number
   staleWarnThresholdMs?: number
   transcriptPollIntervalMs?: number
@@ -1976,8 +2014,10 @@ const DEFAULT_LIVENESS_INTERVAL_MS = 5_000
 const DEFAULT_STALE_WARN_THRESHOLD_MS = 20_000
 const DEFAULT_TRANSCRIPT_POLL_INTERVAL_MS = 1_500
 const DEFAULT_THOUGHT_THROTTLE_MS = 2_500
+const DEFAULT_TRACE_THROTTLE_MS = 1_500
 const MAX_THOUGHT_PULSES_PER_PHASE = 32
 const MAX_TOOL_STEPS_PER_TURN = 24
+const MAX_FOLDED_TOOL_STEPS_PER_TURN = 256
 const MAX_RAW_THOUGHT_BUFFER_CHARS = 16_384
 const MAX_LIVE_CHILD_TRANSCRIPTS = 8
 const MAX_CHILD_TRANSCRIPT_CHUNK_BYTES = 64 * 1024
@@ -2014,6 +2054,8 @@ export class LiveTurnActivityRelay {
   private readonly transcriptPollIntervalMs: number
   private readonly thoughtThrottleMs: number
   private readonly thoughtCadenceMs: number
+  private readonly traceEmitMode: 'folded' | 'legacy'
+  private readonly traceThrottleMs: number
   private readonly emitProtocolEvents: boolean
   private readonly emitWakeupAsProjectEvent: boolean
   private readonly skipWakeupEmit: boolean
@@ -2029,8 +2071,12 @@ export class LiveTurnActivityRelay {
   private thoughtSeq = 0
   private thoughtEmitTick = 0
   private bgEmitSeq = 0
+  private traceEmitSeq = 0
+  private lastTraceEmitAtMs = 0
+  private tracePendingTimer: ReturnType<typeof setTimeout> | null = null
   private activeThought: ActiveCliThought | null = null
   private readonly processReducer = new ProcessLifecycleReducer()
+  private readonly traceCompactor: TurnTraceCompactor
   private readonly bgTracker = new BackgroundTasksTracker()
   private readonly childTranscriptCursors = new Map<string, ChildTranscriptCursor>()
   private readonly activeSteps = new Map<string, TrackedToolStep>()
@@ -2076,6 +2122,24 @@ export class LiveTurnActivityRelay {
     this.appDataDir = options.appDataDir
     this.env = options.env
     this.conversationId = options.conversationId?.trim() || null
+    if (
+      options.resumeTranscriptFromEnd &&
+      this.conversationId &&
+      isSafeConversationId(this.conversationId)
+    ) {
+      try {
+        const trPath = getAgyTranscriptPath(
+          this.conversationId,
+          this.appDataDir ? { AGY_APP_DATA_DIR: this.appDataDir } : this.env,
+        )
+        const st = statSync(trPath)
+        if (st.isFile() && st.size > 0) {
+          this.transcriptByteOffset = st.size
+        }
+      } catch {
+        this.transcriptByteOffset = 0
+      }
+    }
     this.livenessCheckIntervalMs = Math.max(
       250,
       options.livenessCheckIntervalMs ?? DEFAULT_LIVENESS_INTERVAL_MS,
@@ -2094,6 +2158,9 @@ export class LiveTurnActivityRelay {
       250,
       options.thoughtCadenceMs ?? (this.thoughtThrottleMs > 0 ? this.thoughtThrottleMs : DEFAULT_THOUGHT_THROTTLE_MS),
     )
+    this.traceEmitMode = options.traceEmitMode ?? 'legacy'
+    this.traceThrottleMs = Math.max(0, options.traceThrottleMs ?? DEFAULT_TRACE_THROTTLE_MS)
+    this.traceCompactor = new TurnTraceCompactor(this.turnKey)
     this.emitProtocolEvents =
       options.emitProtocolEvents ??
       (typeof options.client.postEvent === 'function' &&
@@ -2116,6 +2183,10 @@ export class LiveTurnActivityRelay {
 
   getProcessEvents(): ProcessLifecycleEvent[] {
     return this.processReducer.list()
+  }
+
+  getFoldedTraceRows(): TurnTraceDisplayRow[] {
+    return this.traceCompactor.getRows()
   }
 
   getBackgroundTasks(): BackgroundTaskItem[] {
@@ -2382,7 +2453,6 @@ export class LiveTurnActivityRelay {
       status,
       ts,
     )
-    this.enqueueThoughtEmit(thoughtEvent)
 
     const procStatus: ProcessEventStatus =
       status === 'done'
@@ -2404,12 +2474,36 @@ export class LiveTurnActivityRelay {
             ? '思考已中断'
             : procStatus === 'waiting'
               ? '思考受阻'
-              : '思考中',
+              : '正在思考',
       summary: summary.slice(0, 180),
       durationMs: Math.max(0, ts - tracked.startedAtMs),
       startedAt: new Date(tracked.startedAtMs).toISOString(),
       updatedAt: new Date(ts).toISOString(),
     })
+
+    const singleLineExcerpt = sanitizeSingleLineThoughtExcerpt(
+      explicitExcerpt ?? summary,
+      140,
+      this.secrets,
+    )
+    this.traceCompactor.upsert({
+      id: tracked.thoughtId,
+      kind: 'thought',
+      status: procStatus,
+      verb: procEvent.verb,
+      summary: singleLineExcerpt || summary.slice(0, 140),
+      durationMs: Math.max(0, ts - tracked.startedAtMs),
+      startedAt: new Date(tracked.startedAtMs).toISOString(),
+      updatedAt: new Date(ts).toISOString(),
+      ...(procStatus === 'failed' ? { resumable: true } : {}),
+    })
+
+    if (this.traceEmitMode === 'folded') {
+      this.scheduleTurnTraceFlush(procStatus !== 'running')
+      return
+    }
+
+    this.enqueueThoughtEmit(thoughtEvent)
     this.enqueueProcessEmit(procEvent, false)
   }
 
@@ -2501,7 +2595,7 @@ export class LiveTurnActivityRelay {
     const hints = extractFileHintsFromToolOutput(rawOutput, this.knownFileNames)
     const subHints = extractSubagentActionHintsFromOutput(rawOutput)
     let changed = false
-    const lowerTool = tracked.toolName.toLowerCase()
+    const lowerTool = normalizeCliToolName(tracked.toolName)
     if (
       hints.totalFilesCount !== undefined &&
       lowerTool === 'container_space_list' &&
@@ -2551,16 +2645,99 @@ export class LiveTurnActivityRelay {
   }
 
   private isSilentFeedbackCall(toolName: string, args?: Record<string, unknown>): boolean {
-    return toolName.trim().toLowerCase() === 'container_report_feedback' && args?.silent === true
+    return isSuppressedTraceTool(toolName, args)
   }
 
   private emitActionAndProcess(tracked: TrackedCliAction, status: CliActionStatus, ts: number): void {
     if (tracked.silent) return
     const { actionEvent, processEvent } = this.buildActionEvent(tracked, status, ts)
+    const traceKind = classifyTurnTraceKind(tracked.toolName, tracked.args, tracked.category)
+    const elapsedMs = Math.max(0, ts - tracked.startedAtMs)
+
+    const traceEntry: TurnTraceSourceEntry = {
+      id: tracked.actionId,
+      kind: traceKind,
+      status,
+      verb: processEvent?.verb || tracked.verb,
+      target: processEvent?.target || tracked.target,
+      summary: processEvent?.summary || actionEvent.summary || tracked.target || tracked.verb,
+      durationMs: elapsedMs,
+      startedAt: new Date(tracked.startedAtMs).toISOString(),
+      updatedAt: new Date(ts).toISOString(),
+      ...(status === 'failed' ? { resumable: true } : {}),
+    }
+
+    if (traceKind === 'canvas_focus' && tracked.args) {
+      const view = typeof tracked.args.view === 'string' ? tracked.args.view.trim() : ''
+      const section = typeof tracked.args.section === 'string' ? tracked.args.section.trim() : ''
+      const page = typeof tracked.args.page === 'number' && Number.isInteger(tracked.args.page) ? tracked.args.page : undefined
+      const fileId = typeof tracked.args.fileId === 'string' ? tracked.args.fileId.trim() : ''
+      const rawDoc = String(tracked.args.path ?? tracked.args.filename ?? tracked.target ?? '').trim()
+      const base = extractSafeCustomerBasename(rawDoc) || (view ? '' : tracked.target)
+      if (fileId) traceEntry.targetFileId = fileId
+      if (base) traceEntry.basename = base
+      if (section) traceEntry.section = section
+      if (page !== undefined) traceEntry.page = page
+      if (view) traceEntry.canvasView = view
+    }
+
+    this.traceCompactor.upsert(traceEntry)
+
+    if (this.traceEmitMode === 'folded') {
+      const immediate =
+        status === 'failed' ||
+        status === 'waiting' ||
+        traceKind === 'canvas_focus' ||
+        traceKind === 'feedback'
+      this.scheduleTurnTraceFlush(immediate)
+      return
+    }
+
     this.enqueueActionEmit(actionEvent)
     if (processEvent) {
       this.enqueueProcessEmit(processEvent, false)
     }
+  }
+
+  private scheduleTurnTraceFlush(immediate: boolean): void {
+    if (this.stopped || this.traceEmitMode !== 'folded') return
+    const payload = this.traceCompactor.buildWirePayload()
+    if (!this.traceCompactor.hasChangesSinceLastEmit(payload)) return
+
+    const nowMs = this.now()
+    if (
+      immediate ||
+      this.traceThrottleMs <= 0 ||
+      this.lastTraceEmitAtMs === 0 ||
+      nowMs - this.lastTraceEmitAtMs >= this.traceThrottleMs
+    ) {
+      this.flushTurnTrace(false)
+      return
+    }
+
+    if (!this.tracePendingTimer) {
+      const waitMs = Math.max(50, this.traceThrottleMs - (nowMs - this.lastTraceEmitAtMs))
+      this.tracePendingTimer = setTimeout(() => {
+        this.tracePendingTimer = null
+        if (!this.stopped) {
+          this.flushTurnTrace(false)
+        }
+      }, waitMs)
+      this.tracePendingTimer.unref?.()
+    }
+  }
+
+  private flushTurnTrace(final: boolean): void {
+    if (this.tracePendingTimer) {
+      clearTimeout(this.tracePendingTimer)
+      this.tracePendingTimer = null
+    }
+    const payload = this.traceCompactor.buildWirePayload()
+    if (payload.rows.length === 0) return
+    if (!final && !this.traceCompactor.hasChangesSinceLastEmit(payload)) return
+    this.traceCompactor.markEmitted(payload)
+    this.lastTraceEmitAtMs = this.now()
+    this.enqueueTurnTraceEmit(payload, final)
   }
 
   private flushBackgroundTasksIfChanged(nowIso: string, force = false): void {
@@ -2586,7 +2763,10 @@ export class LiveTurnActivityRelay {
     const wakeup = this.activeSteps.get(wakeupKey)
     if (wakeup && !wakeup.done && activity.kind !== 'init') {
       wakeup.done = true
-      if (this.emitWakeupAsProjectEvent || typeof this.client.postTeamEvent === 'function') {
+      if (
+        this.traceEmitMode !== 'folded' &&
+        (this.emitWakeupAsProjectEvent || typeof this.client.postTeamEvent === 'function')
+      ) {
         this.enqueueStepEmit(this.buildStepPayload(wakeup, 'done', ts, false), false)
       }
     }
@@ -2615,7 +2795,9 @@ export class LiveTurnActivityRelay {
         }
         return
       }
-      if (this.activeSteps.size >= MAX_TOOL_STEPS_PER_TURN) return
+      const maxToolSteps =
+        this.traceEmitMode === 'folded' ? MAX_FOLDED_TOOL_STEPS_PER_TURN : MAX_TOOL_STEPS_PER_TURN
+      if (this.activeSteps.size >= maxToolSteps) return
 
       // Close prior running non-wakeup steps from earlier stepIndex (keep parallel same-step actions open!)
       for (const prev of this.activeSteps.values()) {
@@ -2628,7 +2810,7 @@ export class LiveTurnActivityRelay {
             prevAction.stepIndex === activity.stepIndex
           if (!sameParallelStep) {
             prev.done = true
-            if (!prevAction?.silent) {
+            if (!prevAction?.silent && this.traceEmitMode !== 'folded') {
               this.enqueueStepEmit(this.buildStepPayload(prev, 'done', ts, false), false)
             }
             if (prevAction && !prevAction.done) {
@@ -2647,7 +2829,7 @@ export class LiveTurnActivityRelay {
         done: false,
       }
       this.activeSteps.set(dedupeKey, trackedStep)
-      if (!silent) {
+      if (!silent && this.traceEmitMode !== 'folded') {
         this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'running', ts, false), false)
       }
 
@@ -2704,7 +2886,7 @@ export class LiveTurnActivityRelay {
         : [...this.activeSteps.values()].reverse().find((s) => !s.done && s.stepKey !== wakeupKey)
       if (matchStep && !matchStep.done) {
         matchStep.done = true
-        if (!silent) {
+        if (!silent && this.traceEmitMode !== 'folded') {
           this.enqueueStepEmit(this.buildStepPayload(matchStep, 'done', ts, false), false)
         }
       }
@@ -2718,12 +2900,14 @@ export class LiveTurnActivityRelay {
 
       const finalStatus: CliActionStatus = activity.failed ? 'failed' : 'done'
 
+      const maxToolSteps =
+        this.traceEmitMode === 'folded' ? MAX_FOLDED_TOOL_STEPS_PER_TURN : MAX_TOOL_STEPS_PER_TURN
       if (matchAction && !matchAction.done) {
         matchAction.done = true
         matchAction.status = finalStatus
         this.enrichActionFromOutput(matchAction, activity.toolOutput, ts)
         this.emitActionAndProcess(matchAction, finalStatus, ts)
-      } else if (!matchAction && this.activeActions.size < MAX_TOOL_STEPS_PER_TURN) {
+      } else if (!matchAction && this.activeActions.size < maxToolSteps) {
         const key = targetKey ?? this.buildActionKey()
         const startedAtMs = Math.max(this.turnStartedAtMs, ts - 400)
         const label = translateToolCallToCustomerLabel(activity.toolName, activity.args)
@@ -2734,7 +2918,7 @@ export class LiveTurnActivityRelay {
           done: true,
         }
         this.activeSteps.set(key, trackedStep)
-        if (!silent) {
+        if (!silent && this.traceEmitMode !== 'folded') {
           this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'done', ts, false), false)
         }
 
@@ -2889,8 +3073,9 @@ export class LiveTurnActivityRelay {
               latestArgs = parseStreamToolArgs(rec.args ?? rec.arguments)
             }
           }
+          const normalizedChildTool = normalizeCliToolName(latestToolName)
           latestState =
-            latestToolName === 'swarm_wait' || latestToolName === 'wait_subagent'
+            normalizedChildTool === 'swarm_wait' || normalizedChildTool === 'wait_subagent'
               ? 'waiting'
               : 'running'
         } else if (
@@ -3114,7 +3299,7 @@ export class LiveTurnActivityRelay {
             }
             if (trackedStep && !trackedStep.done) {
               trackedStep.done = true
-              if (!trackedAction?.silent) {
+              if (!trackedAction?.silent && this.traceEmitMode !== 'folded') {
                 this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'done', nowMs, false), false)
               }
             }
@@ -3143,6 +3328,10 @@ export class LiveTurnActivityRelay {
       clearInterval(this.thoughtPulseTimer)
       this.thoughtPulseTimer = null
     }
+    if (this.tracePendingTimer) {
+      clearTimeout(this.tracePendingTimer)
+      this.tracePendingTimer = null
+    }
     if (this.conversationId) {
       await this.pollTranscriptToolCalls().catch(() => {})
     }
@@ -3150,6 +3339,9 @@ export class LiveTurnActivityRelay {
     const nowIso = new Date(ts).toISOString()
     this.finalizeActiveThought(ts)
     this.completeOpenSteps(ts)
+    if (this.traceEmitMode === 'folded') {
+      this.flushTurnTrace(true)
+    }
     this.bgTracker.markAllNonCronDone(nowIso)
     this.flushBackgroundTasksIfChanged(nowIso)
     this.stopped = true
@@ -3177,7 +3369,9 @@ export class LiveTurnActivityRelay {
         ) {
           continue
         }
-        this.enqueueStepEmit(this.buildStepPayload(step, 'done', ts, false), false)
+        if (this.traceEmitMode !== 'folded') {
+          this.enqueueStepEmit(this.buildStepPayload(step, 'done', ts, false), false)
+        }
       }
     }
     for (const action of this.activeActions.values()) {
@@ -3270,6 +3464,57 @@ export class LiveTurnActivityRelay {
     this.emitChain = this.emitChain
       .then(() => this.emitBackgroundTasks(event))
       .catch(() => {})
+  }
+
+  private enqueueTurnTraceEmit(payload: TurnTraceWirePayload, final: boolean): void {
+    this.emitChain = this.emitChain
+      .then(() => this.emitTurnTrace(payload, final))
+      .catch(() => {})
+  }
+
+  private async emitTurnTrace(payload: TurnTraceWirePayload, final: boolean): Promise<void> {
+    if (this.cliStreamProfile.tier === 'L0') {
+      this.turnBudget.recordSaved(utf8JsonBytes(payload))
+      return
+    }
+
+    const wrapped: SwarmBoardRelayEvent = {
+      kind: 'turn_trace',
+      projectId: this.projectId,
+      turnId: this.turnId,
+      payload,
+    }
+    if (typeof this.client.postTeamEvent === 'function') {
+      if (!this.turnBudget.tryConsume(wrapped)) return
+      try {
+        await this.client.postTeamEvent(this.projectId, wrapped)
+        this.emittedStepsCount += 1
+      } catch (err) {
+        this.onLog?.('WARN', 'turn_trace_post_team_event_failed', {
+          projectId: this.projectId,
+          error: err instanceof Error ? err.message.slice(0, 120) : String(err),
+        })
+      }
+    }
+
+    if (this.emitProtocolEvents && typeof this.client.postEvent === 'function') {
+      const mapped = mapTurnTraceToAgentEvent(payload, {
+        projectId: this.projectId,
+        turnId: this.turnId,
+        agentRole: this.agentRole,
+        agentLabel: this.agentLabel,
+        lane: this.lane,
+        emitSeq: ++this.traceEmitSeq,
+        final,
+      })
+      const filtered = filterOutboundTurnEvent(mapped, this.cliStreamProfile, this.turnBudget, {
+        secrets: this.secrets,
+      })
+      if (filtered) {
+        await this.client.postEvent(this.projectId, filtered).catch(() => {})
+        this.emittedStepsCount += 1
+      }
+    }
   }
 
   private async emitProcessEvent(

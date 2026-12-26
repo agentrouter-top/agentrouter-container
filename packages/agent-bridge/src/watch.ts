@@ -2892,6 +2892,8 @@ export class AgentWatchDaemon {
         specialists: resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
         knownFileNames: knownFiles,
         conversationId: currentConversationId,
+        resumeTranscriptFromEnd: Boolean(currentConversationId),
+        traceEmitMode: 'folded',
         skipWakeupEmit: true,
         onLog: (level, event, fields) => this.log(level, event, fields),
       })
@@ -4360,6 +4362,8 @@ export class AgentWatchDaemon {
         specialists: resolveTeamSpecialists(this.containerCache, this.agentProfileCache),
         knownFileNames: workerKnownFiles,
         conversationId: specialistConversationId,
+        resumeTranscriptFromEnd: Boolean(specialistConversationId),
+        traceEmitMode: 'folded',
         skipWakeupEmit: isSpecialistJob,
         onLog: (level, event, fields) => this.log(level, event, fields),
       })

@@ -1,3 +1,6 @@
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   PostAgentEventInputSchema,
@@ -5,20 +8,31 @@ import {
   type PostAgentEventInput,
 } from '@agentrouter-top/container-protocol'
 import { TurnEdgeBudget, filterOutboundTurnEvent } from '../src/edge-filter.ts'
+import { getAgyTranscriptPath } from '../src/subagent-tree.ts'
 import {
   LiveTurnActivityRelay,
   ProcessLifecycleReducer,
   StreamJsonTurnAccumulator,
+  TurnTraceCompactor,
+  compactTurnTraceRows,
   extractSubagentActionHintsFromOutput,
   mapCliThoughtToAgentEvent,
   mapProcessEventToAgentEvent,
+  mapToolCallToShortActionVerb,
+  mapTurnTraceToAgentEvent,
+  normalizeCliToolName,
   resolveProcessEventKind,
+  resolveRuntimePrimitive,
   sanitizeCliThoughtText,
+  serializeTurnTracePayload,
+  translateToolCallToCliAction,
   translateToolCallToProcessLifecycle,
+  type CliActionEvent,
   type CliThoughtEvent,
   type ProcessEventKind,
   type ProcessEventStatus,
   type SwarmBoardRelayEvent,
+  type TurnTraceSourceEntry,
 } from '../src/watch.ts'
 
 describe('XuZhang V5 Live Telemetry — Deliverable 1: Periodic cli_thought Snippet Streaming', () => {
@@ -513,5 +527,407 @@ describe('XuZhang V5 Live Telemetry — Deliverable 2: Unified 7×4 In-Place Lif
     ])
     expect(scopesFor('w_foc')[0]).toMatch(/^canvas_focus\|done\|已在左侧打开\|\d+$/)
     expect(scopesFor('w_fbk')[0]).toMatch(/^feedback\|done\|已提交改进反馈\|\d+$/)
+  })
+
+  it('fast-forwards transcriptByteOffset to EOF when resumeTranscriptFromEnd is true so prior turns never replay', async () => {
+    const appDataDir = await mkdtemp(path.join(os.tmpdir(), 'ar-resume-tr-'))
+    try {
+      const convId = 'conv-resumed-fastfwd-01'
+      const trPath = getAgyTranscriptPath(convId, { AGY_APP_DATA_DIR: appDataDir })
+      await mkdir(path.dirname(trPath), { recursive: true })
+
+      // Historical Turn 1 already written to transcript.jsonl before Turn 2 begins
+      await writeFile(
+        trPath,
+        [
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            thinking: '历史第一轮的旧思考，绝不能在第二轮重放',
+            tool_calls: [
+              {
+                id: 'old_tc_1',
+                name: 'read_file',
+                args: { Path: '"old-turn-1.docx"' },
+              },
+            ],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'GENERIC',
+            status: 'DONE',
+            tool_call_id: 'old_tc_1',
+            content: '{"filename":"old-turn-1.docx"}',
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      )
+
+      const emitted: SwarmBoardRelayEvent[] = []
+      let clock = 5_000_000
+      const relay = new LiveTurnActivityRelay({
+        projectId: 'prj_resume_test',
+        turnId: 'turn_2',
+        turnKey: 'tk_turn_2',
+        conversationId: convId,
+        resumeTranscriptFromEnd: true,
+        appDataDir,
+        now: () => clock,
+        client: {
+          postTeamEvent: (_pid, evt) => {
+            emitted.push(evt)
+          },
+        },
+      })
+
+      // First poll before Turn 2 writes anything -> ZERO historical Turn 1 replay!
+      expect(await relay.pollTranscriptToolCalls()).toBe(0)
+      expect(emitted).toHaveLength(0)
+
+      // Now Turn 2 appends a new thinking + prefixed MCP read tool call
+      clock += 1_500
+      await appendFile(
+        trPath,
+        [
+          JSON.stringify({
+            step_index: 10,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            thinking: '第二轮全新核验任务：阅读最新补遗文档',
+            tool_calls: [
+              {
+                id: 'new_tc_2',
+                name: 'mcp_agentrouter-container_container_space_read',
+                args: { path: '"新补遗_v2.docx"' },
+              },
+            ],
+          }),
+          JSON.stringify({
+            step_index: 11,
+            type: 'GENERIC',
+            status: 'DONE',
+            tool_call_id: 'new_tc_2',
+            content: '{"filename":"新补遗_v2.docx"}',
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      )
+
+      const detected = await relay.pollTranscriptToolCalls()
+      expect(detected).toBeGreaterThanOrEqual(2)
+      await relay.finish()
+
+      const serialized = JSON.stringify(emitted)
+      expect(serialized).not.toContain('历史第一轮的旧思考')
+      expect(serialized).not.toContain('old-turn-1.docx')
+
+      const thoughts = emitted.filter((e): e is CliThoughtEvent => e.kind === 'cli_thought')
+      expect(thoughts.some((t) => t.summary.includes('第二轮全新核验任务'))).toBe(true)
+
+      const actions = emitted.filter((e): e is CliActionEvent => e.kind === 'cli_action')
+      expect(
+        actions.some((a) => a.category === 'read' && a.verb === '查阅文件' && a.target === '新补遗_v2.docx'),
+      ).toBe(true)
+    } finally {
+      await rm(appDataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('normalizes MCP & API tool name prefixes and suppresses pure reply/bookkeeping wrappers from emitting noisy trace rows', async () => {
+    expect(normalizeCliToolName('mcp_agentrouter-container_container_space_read')).toBe('container_space_read')
+    expect(normalizeCliToolName('mcp_agentrouter-container_container_post_message')).toBe('container_post_message')
+    expect(normalizeCliToolName('default_api:read_file')).toBe('read_file')
+    expect(normalizeCliToolName('functions.send_message')).toBe('send_message')
+    expect(normalizeCliToolName('mcp_stitch_get_screen')).toBe('get_screen')
+
+    // Prefixed MCP tools resolve to rich kinds & verbs (NOT generic `analyze|专项分析`)
+    const readAction = translateToolCallToCliAction(
+      'mcp_agentrouter-container_container_space_read',
+      { path: '需求清单.docx' },
+    )
+    expect(readAction).toMatchObject({ category: 'read', verb: '查阅文件', target: '需求清单.docx' })
+    expect(resolveProcessEventKind('mcp_agentrouter-container_container_space_read')).toBe('read')
+    expect(mapToolCallToShortActionVerb('mcp_agentrouter-container_container_space_read')).toBe('查阅文件中…')
+    expect(resolveProcessEventKind('default_api:container_canvas_focus')).toBe('canvas_focus')
+    expect(resolveRuntimePrimitive('default_api:swarm')).toBe('swarm')
+
+    // Reply/checklist wrappers (`container_post_message`, `container_post_card`, `update_steps`) emit ZERO trace rows!
+    const emitted: SwarmBoardRelayEvent[] = []
+    let clock = 6_000_000
+    const relay = new LiveTurnActivityRelay({
+      projectId: 'prj_suppress_wrappers',
+      turnId: 't_wrap',
+      turnKey: 'tk_wrap',
+      now: () => clock,
+      client: {
+        postTeamEvent: (_pid, evt) => {
+          emitted.push(evt)
+        },
+      },
+    })
+
+    for (const [idx, toolName] of [
+      'mcp_agentrouter-container_container_post_message',
+      'container_post_message',
+      'mcp_agentrouter-container_container_post_card',
+      'default_api:update_steps',
+    ].entries()) {
+      relay.recordStreamActivity({
+        kind: 'tool_start',
+        toolName,
+        toolCallId: `wrap_${idx}`,
+        args: { body: '测试回复' },
+        stepIndex: idx + 1,
+        timestampMs: clock,
+      })
+      clock += 100
+      relay.recordStreamActivity({
+        kind: 'tool_done',
+        toolName,
+        toolCallId: `wrap_${idx}`,
+        args: { body: '测试回复' },
+        stepIndex: idx + 1,
+        timestampMs: clock,
+      })
+    }
+
+    // Real work actions (canvas_focus + space_read) MUST still be emitted cleanly!
+    clock += 100
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'mcp_agentrouter-container_container_space_read',
+      toolCallId: 'real_read',
+      args: { path: '招标补遗.pdf' },
+      stepIndex: 10,
+      timestampMs: clock,
+    })
+    clock += 100
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'mcp_agentrouter-container_container_canvas_focus',
+      toolCallId: 'real_focus',
+      args: { view: 'doc', path: '招标补遗.pdf', page: 3 },
+      stepIndex: 11,
+      timestampMs: clock,
+    })
+
+    await relay.finish()
+
+    const actions = emitted.filter((e): e is CliActionEvent => e.kind === 'cli_action')
+    expect(actions).toHaveLength(2)
+    expect(actions.map((a) => a.verb)).toEqual(['查阅文件', '已在左侧打开'])
+    expect(JSON.stringify(emitted)).not.toContain('专项分析')
+    expect(JSON.stringify(emitted)).not.toContain('整理回复')
+    expect(JSON.stringify(emitted)).not.toContain('生成卡片')
+  })
+})
+
+describe('XuZhang V5 Live Telemetry — Deliverable 3: Daemon TurnTraceCompactor & Folded turn_trace Wire Mode', () => {
+  it('folds a 64-action Antigravity turn in the daemon to <= 6 rows with exact middle-elision and <= 1900B Zod-valid wire JSON', () => {
+    const entries: TurnTraceSourceEntry[] = [
+      { id: 'th_1', kind: 'thought', status: 'done', verb: '思考了', summary: '第一步：盘点全库文件', durationMs: 120_000 },
+      { id: 'rd_1', kind: 'read', status: 'done', verb: '查阅了文件', target: '招标文件总册.pdf', summary: '招标文件总册.pdf' },
+      { id: 'rd_2', kind: 'read', status: 'done', verb: '查阅了文件', target: '第1号补遗.pdf', summary: '第1号补遗.pdf' },
+      { id: 'rd_3', kind: 'read', status: 'done', verb: '查阅了文件', target: '评分细则表.xlsx', summary: '评分细则表.xlsx' },
+      { id: 'rd_4', kind: 'read', status: 'done', verb: '查阅了文件', target: '评分细则表.xlsx', summary: '评分细则表.xlsx' },
+      { id: 'rd_5', kind: 'read', status: 'done', verb: '查阅了文件', target: '社保台账.xlsx', summary: '社保台账.xlsx' },
+      { id: 'rd_6', kind: 'read', status: 'done', verb: '查阅了文件', target: '历史业绩汇总.docx', summary: '历史业绩汇总.docx' },
+      { id: 'sp_1', kind: 'spawn', status: 'done', verb: '派出了专才', target: 'norm-auditor', summary: 'norm-auditor' },
+      { id: 'sp_2', kind: 'spawn', status: 'done', verb: '派出了专才', target: 'tech-writer', summary: 'tech-writer' },
+      { id: 'sp_3', kind: 'spawn', status: 'done', verb: '派出了专才', target: 'price-checker', summary: 'price-checker' },
+      { id: 'th_2', kind: 'thought', status: 'done', verb: '思考了', summary: '核验驻场与到场时限', durationMs: 96_000 },
+    ]
+    for (let i = 0; i < 12; i += 1) {
+      entries.push({ id: `m_r_${i}`, kind: 'read', status: 'done', verb: '查阅文件', target: `参考文稿_${(i % 4) + 1}.docx` })
+    }
+    for (let i = 0; i < 10; i += 1) {
+      entries.push({ id: `m_w_${i}`, kind: 'write', status: 'done', verb: '修订文档', target: `第${(i % 3) + 1}章.docx` })
+    }
+    entries.push({ id: 'th_3', kind: 'thought', status: 'done', verb: '思考了', summary: '核对页码锚点', durationMs: 84_000 })
+    for (let i = 0; i < 8; i += 1) {
+      entries.push({ id: `m_t_${i}`, kind: 'tool', status: 'done', verb: '执行校验', target: '交叉校验内容一致性' })
+    }
+    for (let i = 0; i < 6; i += 1) {
+      entries.push({ id: `m_m_${i}`, kind: 'message_subagent', status: 'done', verb: '已联络专才', target: `writer-${(i % 2) + 1}` })
+    }
+    for (let i = 0; i < 6; i += 1) {
+      entries.push({ id: `m_wt_${i}`, kind: 'wait_subagent', status: 'done', verb: '已收到回执', target: `writer-${(i % 2) + 1}` })
+    }
+    entries.push({ id: 'th_4', kind: 'thought', status: 'done', verb: '思考了', summary: '全部偏离项已闭环，准备汇总回复', durationMs: 84_000 })
+    for (let i = 0; i < 4; i += 1) {
+      entries.push({ id: `t_w_${i}`, kind: 'write', status: 'done', verb: '修订文档', target: '技术方案总稿_v2.5.docx' })
+    }
+    for (let i = 0; i < 5; i += 1) {
+      entries.push({ id: `t_t_${i}`, kind: 'tool', status: 'done', verb: '执行校验', target: i < 3 ? '导出交付校核' : '生成修订清单' })
+    }
+    expect(entries).toHaveLength(64)
+
+    const compactor = new TurnTraceCompactor('wave_daemon_64')
+    for (const e of entries) compactor.upsert(e)
+    const payload = compactor.buildWirePayload()
+    expect(payload.rows).toHaveLength(6)
+    expect(payload.rows[0]).toMatchObject({
+      kind: 'thought',
+      verb: '思考了',
+      durationMs: 384_000,
+      summary: '全部偏离项已闭环，准备汇总回复',
+    })
+    expect(payload.rows[1]).toMatchObject({ kind: 'read', verb: '查阅了 6 份文件' })
+    expect(payload.rows[1]!.summary).toContain('评分细则表.xlsx ×2')
+    expect(payload.rows[2]).toMatchObject({ kind: 'spawn', verb: '派出了 3 位专才' })
+    expect(payload.rows[3]).toMatchObject({
+      kind: 'elided',
+      elided: true,
+      elidedCount: 42,
+      summary: '… 省略中间 42 项操作（12 次查阅、10 次修订、12 次协作、8 项操作）…',
+    })
+    expect(payload.rows[4]).toMatchObject({ kind: 'write', verb: '修订了 4 份文件', summary: '技术方案总稿_v2.5.docx ×4' })
+    expect(payload.rows[5]).toMatchObject({ kind: 'tool', verb: '执行了 5 项操作', summary: '导出交付校核 ×3, 生成修订清单 ×2' })
+
+    const serialized = serializeTurnTracePayload(payload, 1900)
+    expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(1900)
+
+    // Verify full wire mapping + Zod schema + L2 edge-filter JSON round-trip integrity!
+    const wireEvt = mapTurnTraceToAgentEvent(payload, {
+      projectId: 'prj_64_wire',
+      turnId: 't_64',
+      agentRole: 'coordinator',
+      agentLabel: 'coordinator',
+      lane: 'frontdesk',
+      emitSeq: 1,
+      final: true,
+    })
+    PostAgentEventInputSchema.parse(wireEvt)
+    const budget = new TurnEdgeBudget(65_536)
+    const filtered = filterOutboundTurnEvent(wireEvt, resolveCliStreamProfile({ tier: 'L2' }), budget)
+    expect(filtered).not.toBeNull()
+    expect(filtered!.payload.kind).toBe('team_activity')
+    if (filtered!.payload.kind === 'team_activity') {
+      expect(filtered!.payload.taskType).toBe('turn_trace')
+      expect(filtered!.payload.dispatchId).toBe('trace_t_64')
+      const reparsed = JSON.parse(filtered!.payload.summary) as { v: number; turnKey: string; rows: unknown[] }
+      expect(reparsed.v).toBe(1)
+      expect(reparsed.turnKey).toBe('wave_daemon_64')
+      expect(reparsed.rows).toHaveLength(6)
+    }
+
+    // Verify compactTurnTraceRows preserves pinned running/failed/canvas_focus rows
+    const mixedRows = compactTurnTraceRows([
+      ...entries.slice(0, 18),
+      { id: 'foc_pin', kind: 'canvas_focus', status: 'done', verb: '已在左侧打开', basename: '总稿.docx', summary: '已在左侧打开 《总稿.docx》' },
+      ...entries.slice(18, 30),
+      { id: 'run_pin', kind: 'thought', status: 'running', verb: '正在思考', summary: '最终核验中' },
+    ])
+    expect(mixedRows.some((r) => r.id === 'foc_pin' && r.kind === 'canvas_focus')).toBe(true)
+    expect(mixedRows.some((r) => r.id === 'run_pin' && r.status === 'running')).toBe(true)
+  })
+
+  it('in traceEmitMode: folded compresses 60 raw actions from 120+ wire POSTs down to compact turn_trace snapshots only', async () => {
+    const posted: PostAgentEventInput[] = []
+    let clock = 7_000_000
+    const relay = new LiveTurnActivityRelay({
+      projectId: 'prj_folded_wire',
+      turnId: 't_folded_60',
+      turnKey: 'tk_folded_60',
+      emitProtocolEvents: true,
+      traceEmitMode: 'folded',
+      traceThrottleMs: 1_500,
+      now: () => clock,
+      client: {
+        postEvent: async (_pid, input) => {
+          PostAgentEventInputSchema.parse(input)
+          posted.push(input)
+        },
+      },
+    })
+
+    // Opening thought (5s)
+    relay.recordStreamActivity({
+      kind: 'thinking',
+      thoughtDelta: '盘点全库 60 项材料并交叉校核条款',
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+    clock += 5_000
+
+    // Rapid burst of 60 mixed actions (reads, writes, tools, suppressed wrappers) within 4 seconds
+    for (let i = 0; i < 60; i += 1) {
+      clock += 60
+      const toolName =
+        i % 15 === 0
+          ? 'mcp_agentrouter-container_container_post_message'
+          : i % 10 === 0
+            ? 'default_api:update_steps'
+            : i < 20
+              ? 'mcp_agentrouter-container_container_space_read'
+              : i < 40
+                ? 'mcp_agentrouter-container_container_space_patch'
+                : 'run_command'
+      const args =
+        toolName.includes('space_read')
+          ? { path: `资料_${(i % 5) + 1}.pdf` }
+          : toolName.includes('space_patch')
+            ? { path: `方案_第${(i % 3) + 1}章.docx` }
+            : toolName === 'run_command'
+              ? { CommandLine: 'python verify.py' }
+              : { body: 'wrapper' }
+      relay.recordStreamActivity({
+        kind: 'tool_start',
+        toolName,
+        toolCallId: `act_${i}`,
+        args,
+        stepIndex: i + 2,
+        timestampMs: clock,
+      })
+      clock += 40
+      relay.recordStreamActivity({
+        kind: 'tool_done',
+        toolName,
+        toolCallId: `act_${i}`,
+        args,
+        stepIndex: i + 2,
+        timestampMs: clock,
+      })
+    }
+
+    // Final canvas_focus before reply
+    clock += 100
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'mcp_agentrouter-container_container_canvas_focus',
+      toolCallId: 'foc_final',
+      args: { view: 'doc', path: '方案_第1章.docx', section: '§4.2', page: 12 },
+      stepIndex: 70,
+      timestampMs: clock,
+    })
+
+    await relay.finish()
+
+    // ZERO raw `cli_thought` / `cli_action` / `process_event` POSTs — ONLY compact `turn_trace`!
+    expect(posted.length).toBeGreaterThanOrEqual(2)
+    expect(posted.length).toBeLessThanOrEqual(10)
+    for (const evt of posted) {
+      expect(evt.payload.kind).toBe('team_activity')
+      if (evt.payload.kind === 'team_activity') {
+        expect(evt.payload.taskType).toBe('turn_trace')
+        expect(evt.payload.dispatchId).toBe('trace_t_folded_60')
+        expect(Buffer.byteLength(evt.payload.summary, 'utf8')).toBeLessThanOrEqual(1900)
+      }
+    }
+
+    const finalPayload = posted.at(-1)!.payload
+    expect(finalPayload.kind).toBe('team_activity')
+    if (finalPayload.kind === 'team_activity') {
+      const parsed = JSON.parse(finalPayload.summary) as {
+        v: number
+        rows: Array<{ kind: string; verb: string; summary?: string; basename?: string }>
+      }
+      expect(parsed.v).toBe(1)
+      expect(parsed.rows.length).toBeLessThanOrEqual(6)
+      expect(parsed.rows.some((r) => r.kind === 'canvas_focus' && r.basename === '方案_第1章.docx')).toBe(true)
+      expect(finalPayload.summary).not.toContain('整理回复')
+      expect(finalPayload.summary).not.toContain('专项分析')
+    }
   })
 })

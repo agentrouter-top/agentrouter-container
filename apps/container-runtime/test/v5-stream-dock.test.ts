@@ -17,10 +17,13 @@ import {
   V5_PROCESS_KINDS,
   V5_PROCESS_STATUSES,
   decodeV5ProcessEvent,
+  formatProcessDuration,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/kit/elements/cli-activity-stream.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { createV5StreamDock, mountV5StreamDock } from '../web/features/v5-stream/index.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { compactS2dProcessRows } from '../web/features/v5-stream/s2d-stream.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { BRAILLE_FRAMES, DEFAULT_WORKFLOW_TIPS } from '../web/features/v5-stream/heartbeat-tips.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
@@ -608,8 +611,10 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       )
       dock.syncFromState()
 
-      // Verify all 8 kinds rendered, ZERO <details>/<summary>, ZERO fake file cards
-      expect(V5_PROCESS_KINDS).toHaveLength(8)
+      // Verify all 10 kinds registered, ZERO <details>/<summary>, ZERO fake file cards
+      expect(V5_PROCESS_KINDS).toHaveLength(10)
+      expect(V5_PROCESS_KINDS).toContain('write')
+      expect(V5_PROCESS_KINDS).toContain('tool')
       expect(V5_PROCESS_STATUSES).toHaveLength(4)
       expect(env.streamMount.querySelectorAll('details')).toHaveLength(0)
       expect(env.streamMount.querySelectorAll('summary')).toHaveLength(0)
@@ -1065,6 +1070,624 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       await (ctx.steerQueuedMessage as (id: string) => Promise<unknown>)(state.queuedMessages[0].id)
       expect(postedBodies).toEqual(['运行中追加任务'])
       expect(dock.q3Queue!.getCount()).toBe(0)
+
+      dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('9. compacts a 64-action Antigravity-style turn to <= 6 crisp single-line rows with 6m 24s thought consolidation and quiet middle elision', () => {
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_antigravity_64'
+      state.chatProjectId = 'prj_antigravity_64'
+      state.activeProject = { id: 'prj_antigravity_64', title: '大型技术标核验', status: 'in_progress' }
+
+      const turnKey = 'wave_ag_64'
+      const rawRows: Array<Record<string, unknown>> = [
+        // 4 scattered thoughts summing to exactly 384_000ms = 6m 24s
+        { eventId: 'th_1', turnKey, kind: 'thought', status: 'done', verb: '思考了', summary: '第一步：盘点全库招标文件与补遗', durationMs: 120_000 },
+        // Head block 1: 6 consecutive reads (4 unique + repeats)
+        { eventId: 'rd_1', turnKey, kind: 'read', status: 'done', verb: '查阅了文件', target: '招标文件总册.pdf', summary: '招标文件总册.pdf' },
+        { eventId: 'rd_2', turnKey, kind: 'read', status: 'done', verb: '查阅了文件', target: '第1号补遗.pdf', summary: '第1号补遗.pdf' },
+        { eventId: 'rd_3', turnKey, kind: 'read', status: 'done', verb: '查阅了文件', target: '评分细则表.xlsx', summary: '评分细则表.xlsx' },
+        { eventId: 'rd_4', turnKey, kind: 'read', status: 'done', verb: '查阅了文件', target: '评分细则表.xlsx', summary: '评分细则表.xlsx' },
+        { eventId: 'rd_5', turnKey, kind: 'read', status: 'done', verb: '查阅了文件', target: '社保台账.xlsx', summary: '社保台账.xlsx' },
+        { eventId: 'rd_6', turnKey, kind: 'read', status: 'done', verb: '查阅了文件', target: '历史业绩汇总.docx', summary: '历史业绩汇总.docx' },
+        // Head block 2: 3 consecutive spawns
+        { eventId: 'sp_1', turnKey, kind: 'spawn', status: 'done', verb: '派出了专才', target: 'norm-auditor', summary: 'norm-auditor' },
+        { eventId: 'sp_2', turnKey, kind: 'spawn', status: 'done', verb: '派出了专才', target: 'tech-writer', summary: 'tech-writer' },
+        { eventId: 'sp_3', turnKey, kind: 'spawn', status: 'done', verb: '派出了专才', target: 'price-checker', summary: 'price-checker' },
+        // Scattered thought #2
+        { eventId: 'th_2', turnKey, kind: 'thought', status: 'done', verb: '思考了', summary: '交叉比对驻场人数与到场时限条款', durationMs: 96_000 },
+      ]
+
+      // Middle: 46 mixed settled actions across reads, writes, tools, message_subagent, wait_subagent
+      for (let i = 0; i < 12; i += 1) {
+        rawRows.push({
+          eventId: `mid_rd_${i}`,
+          turnKey,
+          kind: 'read',
+          status: 'done',
+          verb: '查阅了文件',
+          target: `参考文稿_${(i % 4) + 1}.docx`,
+          summary: `参考文稿_${(i % 4) + 1}.docx`,
+        })
+      }
+      for (let i = 0; i < 10; i += 1) {
+        rawRows.push({
+          eventId: `mid_wr_${i}`,
+          turnKey,
+          kind: 'write',
+          status: 'done',
+          verb: '修订文档',
+          target: `第${(i % 3) + 1}章方案.docx`,
+          summary: `第${(i % 3) + 1}章方案.docx`,
+        })
+      }
+      rawRows.push({
+        eventId: 'th_3',
+        turnKey,
+        kind: 'thought',
+        status: 'done',
+        verb: '思考了',
+        summary: '校验全部表格页码锚点一致性',
+        durationMs: 84_000,
+      })
+      for (let i = 0; i < 8; i += 1) {
+        rawRows.push({
+          eventId: `mid_tl_${i}`,
+          turnKey,
+          kind: 'tool',
+          status: 'done',
+          verb: '执行校验',
+          target: i < 5 ? '交叉校验内容一致性' : '统计与核对表格数据',
+          summary: i < 5 ? '交叉校验内容一致性' : '统计与核对表格数据',
+        })
+      }
+      for (let i = 0; i < 6; i += 1) {
+        rawRows.push({
+          eventId: `mid_msg_${i}`,
+          turnKey,
+          kind: 'message_subagent',
+          status: 'done',
+          verb: '已联络专才',
+          target: `writer-${(i % 2) + 1}`,
+          summary: `writer-${(i % 2) + 1}`,
+        })
+      }
+      for (let i = 0; i < 6; i += 1) {
+        rawRows.push({
+          eventId: `mid_wt_${i}`,
+          turnKey,
+          kind: 'wait_subagent',
+          status: 'done',
+          verb: '已收到回执',
+          target: `writer-${(i % 2) + 1}`,
+          summary: `writer-${(i % 2) + 1}`,
+        })
+      }
+
+      // Scattered thought #4 (latest summary kept!)
+      rawRows.push({
+        eventId: 'th_4',
+        turnKey,
+        kind: 'thought',
+        status: 'done',
+        verb: '思考了',
+        summary: '全部偏离项已闭环，准备汇总最终回复',
+        durationMs: 84_000,
+      })
+
+      // Tail block 1: 4 writes + Tail block 2: 5 tools (total rawRows = 64!)
+      for (let i = 0; i < 4; i += 1) {
+        rawRows.push({
+          eventId: `tail_wr_${i}`,
+          turnKey,
+          kind: 'write',
+          status: 'done',
+          verb: '修订文档',
+          target: '技术方案总稿_v2.5.docx',
+          summary: '技术方案总稿_v2.5.docx',
+        })
+      }
+      for (let i = 0; i < 5; i += 1) {
+        rawRows.push({
+          eventId: `tail_tl_${i}`,
+          turnKey,
+          kind: 'tool',
+          status: 'done',
+          verb: '执行校验',
+          target: i < 3 ? '导出交付校核' : '生成修订对照清单',
+          summary: i < 3 ? '导出交付校核' : '生成修订对照清单',
+        })
+      }
+      expect(rawRows).toHaveLength(64)
+
+      const compacted = compactS2dProcessRows(rawRows)
+      expect(compacted.length).toBeLessThanOrEqual(6)
+      expect(compacted).toHaveLength(6)
+
+      // Opening consolidated thought: 120s + 96s + 84s + 84s = 384s = 6m 24s
+      expect(compacted[0]).toMatchObject({
+        kind: 'thought',
+        verb: '思考了',
+        durationMs: 384_000,
+        summary: '全部偏离项已闭环，准备汇总最终回复',
+      })
+      // Head reads: 6 reads -> 3 unique + , +2 (评分细则表.xlsx ×2)
+      expect(compacted[1]).toMatchObject({
+        kind: 'read',
+        verb: '查阅了 6 份文件',
+      })
+      expect(compacted[1].summary).toContain('评分细则表.xlsx ×2')
+      expect(compacted[1].summary).toContain('+2')
+      // Head spawns
+      expect(compacted[2]).toMatchObject({
+        kind: 'spawn',
+        verb: '派出了 3 位专才',
+      })
+      // Middle elision row: 12 reads + 10 writes + 8 tools + 6 msg + 6 wait = 42 actions
+      expect(compacted[3]).toMatchObject({
+        elided: true,
+        kind: 'elided',
+        elidedCount: 42,
+      })
+      expect(compacted[3].summary).toBe('… 省略中间 42 项操作（12 次查阅、10 次修订、12 次协作、8 项操作）…')
+      // Tail writes & tools
+      expect(compacted[4]).toMatchObject({
+        kind: 'write',
+        verb: '修订了 4 份文件',
+        summary: '技术方案总稿_v2.5.docx ×4',
+      })
+      expect(compacted[5]).toMatchObject({
+        kind: 'tool',
+        verb: '执行了 5 项操作',
+        summary: '导出交付校核 ×3, 生成修订对照清单 ×2',
+      })
+
+      // Render into real S2-D DOM and verify formatting & strict zero-expander invariants
+      state.events = [
+        {
+          seq: 1,
+          createdAt: '2026-12-26T04:00:00.000Z',
+          actor: { role: 'customer' },
+          payload: { kind: 'text', body: '全面核验 64 项标书指标并输出终稿' },
+        },
+      ]
+      for (const r of rawRows) {
+        state.s2dProcessRowsById[String(r.eventId)] = r
+        state.s2dProcessRowOrder.push(String(r.eventId))
+      }
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+      const renderedRows = env.streamMount.queryByClass('v5-p-row')
+      expect(renderedRows).toHaveLength(6)
+      expect(env.streamMount.querySelectorAll('details')).toHaveLength(0)
+      expect(env.streamMount.querySelectorAll('summary')).toHaveLength(0)
+      expect(renderedRows[0]!.textContent).toContain('思考了')
+      expect(renderedRows[0]!.textContent).toContain('6m 24s')
+      expect(renderedRows[0]!.textContent).not.toContain('384.0s')
+
+      const elidedDom = env.streamMount.queryByClass('st-elided')
+      expect(elidedDom).toHaveLength(1)
+      expect(elidedDom[0]!.textContent).toBe('… 省略中间 42 项操作（12 次查阅、10 次修订、12 次协作、8 项操作）…')
+      expect(elidedDom[0]!.querySelectorAll('button')).toHaveLength(0)
+
+      dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('10. replays prj_a63fff7d-bd1 (seq=1364..1402) into <= 5 crisp lines ABOVE agent reply with ZERO stray post-reply rail and ZERO 0.0s labels', () => {
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_a63fff7d-bd1'
+      state.chatProjectId = 'prj_a63fff7d-bd1'
+      state.activeProject = { id: 'prj_a63fff7d-bd1', title: 'Live Dev 复现工程', status: 'in_progress' }
+
+      const wave = 'turn_1364_live'
+      const events: Array<Record<string, unknown>> = [
+        {
+          seq: 1364,
+          createdAt: '2026-12-26T03:40:00.000Z',
+          actor: { role: 'customer' },
+          payload: { kind: 'text', body: '请核对现场截图并给出修改建议' },
+        },
+        // Historical 0ms thoughts + multi-paragraph markdown thought
+        {
+          seq: 1365,
+          createdAt: '2026-12-26T03:40:01.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'cli_thought',
+            waveId: wave,
+            dispatchId: 'th_1365',
+            status: 'done',
+            targetScope: 'ms:0',
+            targetSection: '**第一步**\n1. 盘点全部截图\n2. 核对布局问题',
+            summary: '第一段很长的内部推理\n\n第二段不应该完整渲染到单行里',
+          },
+        },
+        // 4 reads of screenshots
+        ...['dev-live-02.png', 'dev-live-03.png', 'dev-live-04.png', 'dev-live-05.png'].map((img, i) => ({
+          seq: 1366 + i,
+          createdAt: '2026-12-26T03:40:05.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'cli_action',
+            waveId: wave,
+            dispatchId: `rd_img_${i}`,
+            status: 'done',
+            targetScope: 'read|查阅文件|120',
+            targetSection: img,
+            summary: `查阅文件 ${img}`,
+          },
+        })),
+        // Another 0ms thought + 4 repeated reads of 参考文稿
+        {
+          seq: 1370,
+          createdAt: '2026-12-26T03:40:08.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'cli_thought',
+            waveId: wave,
+            dispatchId: 'th_1370',
+            status: 'done',
+            targetScope: 'ms:0',
+            targetSection: '比对文档与截图中的字段一致性',
+            summary: '比对文档与截图中的字段一致性',
+          },
+        },
+        ...Array.from({ length: 4 }, (_, i) => ({
+          seq: 1371 + i,
+          createdAt: '2026-12-26T03:40:10.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'cli_action',
+            waveId: wave,
+            dispatchId: `rd_ref_${i}`,
+            status: 'done',
+            targetScope: 'read|查阅文件|80',
+            targetSection: '参考文稿',
+            summary: '查阅文件 参考文稿',
+          },
+        })),
+        // Mixed tools before reply
+        ...Array.from({ length: 4 }, (_, i) => ({
+          seq: 1375 + i,
+          createdAt: '2026-12-26T03:40:15.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'cli_action',
+            waveId: wave,
+            dispatchId: `tl_pre_${i}`,
+            status: 'done',
+            targetScope: 'analyze|专项分析|0',
+            targetSection: '推进当前处理步骤',
+            summary: '专项分析 推进当前处理步骤',
+          },
+        })),
+        // Agent final reply at seq=1391
+        {
+          seq: 1391,
+          createdAt: '2026-12-26T03:40:25.000Z',
+          actor: { role: 'agent' },
+          payload: { kind: 'text', body: '已核对完 4 张现场截图，建议收紧右侧过程流折叠密度。' },
+        },
+        // Post-reply same-turn settled teardown events (seq=1393..1400) with SAME waveId!
+        ...Array.from({ length: 6 }, (_, i) => ({
+          seq: 1393 + i,
+          createdAt: '2026-12-26T03:40:26.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'cli_action',
+            waveId: wave,
+            dispatchId: `tl_post_${i}`,
+            status: 'done',
+            targetScope: 'analyze|专项分析|0',
+            targetSection: '推进当前处理步骤',
+            summary: '专项分析 推进当前处理步骤',
+          },
+        })),
+      ]
+
+      state.events = events
+      for (const evt of events) {
+        hydrateV5EventIntoState(evt)
+      }
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+      const streamChildren = dock.s2dStream!.el.children
+
+      // Strictly: [userTurn, ONE rail, agentAnswer] -> ZERO stray rail underneath the agent reply!
+      expect(streamChildren).toHaveLength(3)
+      expect(streamChildren[0]!.classList.contains('v5-s2d-user')).toBe(true)
+      expect(streamChildren[1]!.classList.contains('v5-s2d-rail-wrap')).toBe(true)
+      expect(streamChildren[2]!.classList.contains('v5-open-ans')).toBe(true)
+
+      const rails = env.streamMount.queryByClass('v5-s2d-rail-wrap')
+      expect(rails).toHaveLength(1)
+
+      const rows = rails[0]!.queryByClass('v5-p-row')
+      expect(rows.length).toBeLessThanOrEqual(5)
+      // Consolidated 0ms thoughts + 8 coalesced reads + 10 coalesced tools = 3 crisp lines!
+      expect(rows).toHaveLength(3)
+
+      // ZERO ugly `0.0s` labels anywhere in the rail!
+      expect(rails[0]!.textContent).not.toContain('0.0s')
+      // Thought row is single-line sanitized (no newlines, no markdown `**`, no multi-paragraph dump)
+      expect(rows[0]!.textContent).not.toContain('\n')
+      expect(rows[0]!.textContent).not.toContain('**')
+      expect(rows[0]!.textContent).toContain('比对文档与截图中的字段一致性')
+      // Reads show Antigravity-style concise targets (`dev-live-02.png, dev-live-03.png, dev-live-04.png, +2`)
+      expect(rows[1]!.textContent).toContain('查阅了 8 份文件')
+      expect(rows[1]!.textContent).toContain('dev-live-02.png, dev-live-03.png, dev-live-04.png, +2')
+      // Tools preserve distinct `tool` kind (`执行了 10 项操作`)
+      expect(rows[2]!.textContent).toContain('执行了 10 项操作')
+
+      dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('11. preserves running, failed (点击重试), and canvas_focus (《...》) rows unelided & in-place mutable by eventId, and formats durations cleanly', () => {
+    // Duration formatting matrix
+    expect(formatProcessDuration(null, { live: false })).toBe('')
+    expect(formatProcessDuration(0, { live: false })).toBe('')
+    expect(formatProcessDuration(99, { live: false })).toBe('')
+    expect(formatProcessDuration(100, { live: false })).toBe('0.1s')
+    expect(formatProcessDuration(32_000, { live: false })).toBe('32.0s')
+    expect(formatProcessDuration(384_000, { live: false })).toBe('6m 24s')
+    expect(formatProcessDuration(12_340, { live: true })).toBe('12.3s')
+    expect(formatProcessDuration(72_000, { live: true })).toBe('1m 12s')
+
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_pinned'
+      state.chatProjectId = 'prj_pinned'
+      state.activeProject = { id: 'prj_pinned', title: '固定行保护测试', status: 'in_progress' }
+
+      const rows: Array<Record<string, unknown>> = [
+        { eventId: 'p_th', turnKey: 'tk1', kind: 'thought', status: 'done', verb: '思考了', summary: '启动多阶段核查', durationMs: 12_000 },
+        { eventId: 'p_r1', turnKey: 'tk1', kind: 'read', status: 'done', verb: '查阅了文件', target: 'A.pdf', summary: 'A.pdf' },
+        { eventId: 'p_w1', turnKey: 'tk1', kind: 'write', status: 'done', verb: '修订文档', target: 'B.docx', summary: 'B.docx' },
+        // Middle foldable rows
+        { eventId: 'p_t1', turnKey: 'tk1', kind: 'tool', status: 'done', verb: '执行校验', target: '校验1', summary: '校验1' },
+        { eventId: 'p_r2', turnKey: 'tk1', kind: 'read', status: 'done', verb: '查阅了文件', target: 'C.pdf', summary: 'C.pdf' },
+        // Pinned canvas_focus in middle -> MUST NOT be elided!
+        {
+          eventId: 'p_foc',
+          turnKey: 'tk1',
+          kind: 'canvas_focus',
+          status: 'done',
+          verb: '已在左侧打开',
+          target: '技术方案总稿_v2.4.docx',
+          summary: '已在左侧打开 《技术方案总稿_v2.4.docx》 §4.2',
+        },
+        // Pinned failed resumable row in middle -> MUST NOT be elided!
+        {
+          eventId: 'p_fail',
+          turnKey: 'tk1',
+          kind: 'tool',
+          status: 'failed',
+          verb: '执行校验失败',
+          summary: '表格解析超时',
+          resumable: true,
+        },
+        // More foldable rows + active running row at end
+        { eventId: 'p_w2', turnKey: 'tk1', kind: 'write', status: 'done', verb: '修订文档', target: 'D.docx', summary: 'D.docx' },
+        { eventId: 'p_r3', turnKey: 'tk1', kind: 'read', status: 'done', verb: '查阅了文件', target: 'E.pdf', summary: 'E.pdf' },
+        {
+          eventId: 'p_run',
+          turnKey: 'tk1',
+          kind: 'thought',
+          status: 'running',
+          verb: '正在思考',
+          summary: '正在校验最终条款',
+          startedAt: new Date(Date.now() - 2500).toISOString(),
+        },
+      ]
+
+      for (const r of rows) {
+        state.s2dProcessRowsById[String(r.eventId)] = r
+        state.s2dProcessRowOrder.push(String(r.eventId))
+      }
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+
+      // All 3 pinned rows are present and reachable via getProcessRowElement
+      const focEl = dock.s2dStream!.getProcessRowElement('p_foc')!
+      const failEl = dock.s2dStream!.getProcessRowElement('p_fail')!
+      const runElBefore = dock.s2dStream!.getProcessRowElement('p_run')!
+      expect(focEl).toBeTruthy()
+      expect(focEl.textContent).toContain('《技术方案总稿_v2.4.docx》')
+      expect(failEl).toBeTruthy()
+      expect(failEl.textContent).toContain('点击重试')
+      expect(runElBefore).toBeTruthy()
+      expect(runElBefore.classList.contains('st-active')).toBe(true)
+
+      // Patch `p_run` in-place while still running -> exact same DOM node identity!
+      state.s2dProcessRowsById.p_run = {
+        ...state.s2dProcessRowsById.p_run,
+        summary: '正在输出最终核验结论',
+      }
+      dock.syncFromState()
+      const runElAfter = dock.s2dStream!.getProcessRowElement('p_run')!
+      expect(runElAfter).toBe(runElBefore)
+      expect(runElAfter.textContent).toContain('正在输出最终核验结论')
+
+      dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('12. renders daemon-folded turn_trace snapshots purely (driving Heartbeat + Stop orb while live, strict in-place DOM identity, clickable canvas_focus, zero stray post-reply rail)', () => {
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_turn_trace_primary'
+      state.chatProjectId = 'prj_turn_trace_primary'
+      state.activeProject = { id: 'prj_turn_trace_primary', title: '守护进程折叠主路径测试', status: 'in_progress' }
+
+      const nowIso = new Date().toISOString()
+      const liveTraceEvt = {
+        seq: 201,
+        createdAt: nowIso,
+        actor: { role: 'agent' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          dispatchId: 'trace_live_1',
+          waveId: 'tk_live_1',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_live_1',
+            rows: [
+              { id: 'th_1', kind: 'thought', status: 'running', verb: '正在思考', summary: '核验驻场人数与到场时限', startedAt: nowIso },
+              { id: 'rd_1', kind: 'read', status: 'done', verb: '查阅了 4 份文件', summary: '招标总册.pdf, 补遗#1.pdf, 评分表.xlsx, +1' },
+            ],
+          }),
+        },
+      }
+
+      state.events = [
+        {
+          seq: 200,
+          createdAt: nowIso,
+          actor: { role: 'customer' },
+          payload: { kind: 'text', body: '请核验全部标书条款并定位修订稿' },
+        },
+        liveTraceEvt,
+      ]
+      hydrateV5EventIntoState(liveTraceEvt)
+
+      const stopSpy = vi.fn()
+      const dock = createV5StreamDock({
+        doc: env.doc,
+        win: env.win,
+        storageOverride: env.storage,
+        onStopGeneration: stopSpy,
+      })!
+
+      // Live running row inside `turn_trace` drives Braille Heartbeat & Stop orb!
+      expect(dock.heartbeat!.isRunning()).toBe(true)
+      expect(dock.heartbeat!.el.textContent).toContain('核验驻场人数与到场时限')
+      expect(dock.c3Composer!.getOrbMode()).toBe('stop')
+
+      const thElBefore = dock.s2dStream!.getProcessRowElement('th_1')!
+      expect(thElBefore).toBeTruthy()
+      expect(thElBefore.classList.contains('st-active')).toBe(true)
+
+      // Update SAME `trace_live_1` to final 6-row daemon-folded snapshot + agent reply
+      const finalTraceEvt = {
+        seq: 203,
+        createdAt: nowIso,
+        actor: { role: 'agent' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          dispatchId: 'trace_live_1',
+          waveId: 'tk_live_1',
+          status: 'done',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_live_1',
+            rows: [
+              { id: 'th_1', kind: 'thought', status: 'done', verb: '思考了', summary: '全部偏离项已闭环', durationMs: 384_000 },
+              { id: 'rd_1', kind: 'read', status: 'done', verb: '查阅了 6 份文件', summary: '招标总册.pdf, 补遗#1.pdf, 评分表.xlsx ×2, +2' },
+              { id: 'sp_1', kind: 'spawn', status: 'done', verb: '派出了 3 位专才', summary: 'norm-auditor, tech-writer, price-checker' },
+              { id: 'elided_1', kind: 'elided', status: 'elided', elided: true, elidedCount: 42, verb: '', summary: '… 省略中间 42 项操作（12 次查阅、10 次修订、12 次协作、8 项操作）…' },
+              { id: 'wr_1', kind: 'write', status: 'done', verb: '修订了 4 份文件', summary: '技术方案总稿_v2.5.docx ×4' },
+              { id: 'foc_1', kind: 'canvas_focus', status: 'done', verb: '已在左侧打开', basename: '技术方案总稿_v2.5.docx', section: '§4.2', page: 86, summary: '已在左侧打开 《技术方案总稿_v2.5.docx》 §4.2' },
+            ],
+          }),
+        },
+      }
+      state.events.push(
+        {
+          seq: 202,
+          createdAt: nowIso,
+          actor: { role: 'agent' },
+          payload: { kind: 'text', body: '已完成全库核验并修订 §4.2，左侧已自动定位。' },
+        },
+        finalTraceEvt,
+      )
+      hydrateV5EventIntoState(finalTraceEvt)
+      dock.syncFromState()
+
+      // Strictly ONE rail BEFORE agent reply (ZERO stray rail underneath reply!)
+      const streamKids = dock.s2dStream!.el.children
+      expect(streamKids).toHaveLength(3)
+      expect(streamKids[0]!.classList.contains('v5-s2d-user')).toBe(true)
+      expect(streamKids[1]!.classList.contains('v5-s2d-rail-wrap')).toBe(true)
+      expect(streamKids[2]!.classList.contains('v5-open-ans')).toBe(true)
+
+      // Strict in-place DOM node identity preserved across live -> settled turn_trace update!
+      expect(dock.s2dStream!.getProcessRowElement('th_1')).toBe(thElBefore)
+      expect(thElBefore.classList.contains('st-done')).toBe(true)
+      expect(thElBefore.textContent).toContain('6m 24s')
+
+      const rows = streamKids[1]!.queryByClass('v5-p-row')
+      expect(rows).toHaveLength(6)
+      expect(streamKids[1]!.queryByClass('st-elided')[0]!.textContent).toBe(
+        '… 省略中间 42 项操作（12 次查阅、10 次修订、12 次协作、8 项操作）…',
+      )
+      expect(env.streamMount.querySelectorAll('details')).toHaveLength(0)
+
+      // Heartbeat settles to idle
+      expect(dock.heartbeat!.isRunning()).toBe(false)
+
+      // Clicking canvas_focus inside turn_trace dispatches xuzhang:canvas-focus cleanly
+      const docBtn = streamKids[1]!.queryByClass('v5-p-doc-link')[0]!
+      expect(docBtn.textContent).toBe('《技术方案总稿_v2.5.docx》')
+      docBtn.click()
+      expect(
+        env.dispatched.some(
+          (d) =>
+            d.type === 'xuzhang:canvas-focus' &&
+            (d.detail as { basename?: string }).basename === '技术方案总稿_v2.5.docx',
+        ),
+      ).toBe(true)
+
+      // Test Stop button patching a running turn_trace row in-place
+      const live2 = {
+        seq: 210,
+        createdAt: nowIso,
+        actor: { role: 'agent' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          dispatchId: 'trace_live_2',
+          waveId: 'tk_live_2',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_live_2',
+            rows: [{ id: 'th_stop', kind: 'thought', status: 'running', verb: '正在思考', summary: '深度推演中', startedAt: nowIso }],
+          }),
+        },
+      }
+      state.events.push(live2)
+      hydrateV5EventIntoState(live2)
+      dock.syncFromState()
+      const stopRowBefore = dock.s2dStream!.getProcessRowElement('th_stop')!
+      expect(dock.c3Composer!.getOrbMode()).toBe('stop')
+      dock.c3Composer!.orbEl.click()
+      expect(stopSpy).toHaveBeenCalledTimes(1)
+      expect(dock.s2dStream!.getProcessRowElement('th_stop')).toBe(stopRowBefore)
+      expect(stopRowBefore.classList.contains('st-fault')).toBe(true)
+      expect(stopRowBefore.textContent).toContain('本轮生成已停止')
 
       dock.destroy()
     } finally {

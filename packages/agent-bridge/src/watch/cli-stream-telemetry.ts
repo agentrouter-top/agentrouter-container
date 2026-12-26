@@ -11,7 +11,7 @@ import {
   sanitizeCliThoughtText,
   type SanitizedCliThought,
 } from './cli-thought-sanitizer.ts'
-import { sanitizeHonestTaskName } from './live-process-telemetry.ts'
+import { normalizeCliToolName, sanitizeHonestTaskName } from './live-process-telemetry.ts'
 import type {
   CliActionCategory,
   CliActionEvent,
@@ -20,6 +20,7 @@ import type {
 
 export {
   extractSafeCustomerBasename,
+  normalizeCliToolName,
   sanitizeCliTelemetryField,
   sanitizeCliThoughtText,
   type SanitizedCliThought,
@@ -173,7 +174,7 @@ export function translateToolCallToCliAction(
     maxDetailChars?: number
   } = {},
 ): TranslatedCliAction {
-  const raw = String(toolName ?? '').trim().toLowerCase()
+  const raw = normalizeCliToolName(toolName)
   const maxDetailChars = options.maxDetailChars ?? DEFAULT_ACTION_DETAIL_MAX_CHARS
   const fieldOpts = { secrets: options.secrets, specialists: options.specialists }
 

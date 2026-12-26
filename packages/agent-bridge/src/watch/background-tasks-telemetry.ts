@@ -14,6 +14,7 @@ import {
   formatCronCadenceLabel,
   formatHonestModelDisplayName,
   mapToolCallToShortActionVerb,
+  normalizeCliToolName,
   resolveRuntimePrimitive,
   sanitizeHonestTaskName,
 } from './live-process-telemetry.ts'
@@ -103,7 +104,7 @@ export class BackgroundTasksTracker {
     secrets?: readonly string[]
     specialists?: readonly Pick<SpecialistRoleProfile, 'id' | 'label'>[]
   }): BackgroundTaskItem | null {
-    const raw = params.toolName.trim().toLowerCase()
+    const raw = normalizeCliToolName(params.toolName)
     const fieldOpts = { secrets: params.secrets, specialists: params.specialists }
 
     if (raw === 'invoke_subagent' || raw === 'teamwork' || raw === 'container_dispatch_specialist') {

@@ -159,6 +159,8 @@ export function createCliDisclosure(items, doc) {
 export const V5_PROCESS_KINDS = Object.freeze([
   'thought',
   'read',
+  'write',
+  'tool',
   'spawn',
   'message_subagent',
   'wait_subagent',
@@ -175,6 +177,8 @@ const V5_STATUS_SET = new Set(V5_PROCESS_STATUSES)
 const V5_VERB_MATRIX = Object.freeze({
   thought: Object.freeze({ running: '正在思考', done: '思考了', waiting: '思考受阻', failed: '思考已中断' }),
   read: Object.freeze({ running: '正在查阅文件', done: '查阅了文件', waiting: '等待文件就绪', failed: '跳过异常文件' }),
+  write: Object.freeze({ running: '正在修订文档', done: '修订了文件', waiting: '等待文档落盘', failed: '修订文档失败' }),
+  tool: Object.freeze({ running: '正在执行操作', done: '执行了操作', waiting: '等待操作完成', failed: '执行操作异常' }),
   spawn: Object.freeze({ running: '正在派出专才', done: '派出了专才', waiting: '专才排队中', failed: '专才启动失败' }),
   message_subagent: Object.freeze({ running: '正在联络专才', done: '已联络专才', waiting: '等待专才读取', failed: '联络专才超时' }),
   wait_subagent: Object.freeze({ running: '正在等待回执', done: '已收到回执', waiting: '等待确认', failed: '回执异常' }),
@@ -189,18 +193,57 @@ export function defaultV5ProcessVerb(kind, status) {
   return V5_VERB_MATRIX[k][s]
 }
 
-export function formatProcessTimerTenths(ms) {
+export function formatProcessDuration(ms, { live = false } = {}) {
+  if (ms === null || ms === undefined || ms === '') {
+    return live ? '0.0s' : ''
+  }
   const n = Number(ms)
-  if (!Number.isFinite(n) || n < 0) return '0.0s'
-  return `${(n / 1000).toFixed(1)}s`
+  if (!Number.isFinite(n) || n < 0) {
+    return live ? '0.0s' : ''
+  }
+  if (!live && n < 100) {
+    return ''
+  }
+  if (n < 60_000) {
+    return `${(n / 1000).toFixed(1)}s`
+  }
+  const totalSec = Math.floor(n / 1000)
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  return `${mins}m ${secs}s`
+}
+
+export function formatProcessTimerTenths(ms) {
+  return formatProcessDuration(ms, { live: true })
+}
+
+function sanitizeThoughtExcerpt(raw, sanitize = sanitizeActivityText, maxChars = 140) {
+  if (raw === null || raw === undefined) return ''
+  let text = String(raw)
+  if (!text.trim()) return ''
+  text = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/^\s*(?:[-•*]|\d+\.)\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+  const cleaned = sanitizeActivityText(sanitize(text))
+  if (!cleaned) return ''
+  const chars = Array.from(cleaned)
+  if (chars.length <= maxChars) return cleaned
+  return `${chars.slice(0, Math.max(4, maxChars - 1)).join('').trimEnd()}…`
 }
 
 function normalizeKind(rawKind, fallbackTaskType = '') {
   const k = String(rawKind || '').trim().toLowerCase()
   if (V5_KIND_SET.has(k)) return k
   if (k === 'cli_thought') return 'thought'
+  if (k === 'write' || k === 'edit') return 'write'
+  if (k === 'command' || k === 'analyze' || k === 'tool') return 'tool'
+  if (k === 'read' || k === 'search') return 'read'
   if (k === 'team') return 'spawn'
-  if (k === 'search' || k === 'write' || k === 'command' || k === 'analyze') return 'read'
   const fb = String(fallbackTaskType || '').trim().toLowerCase()
   if (fb === 'cli_thought') return 'thought'
   if (fb === 'canvas_focus') return 'canvas_focus'
@@ -246,6 +289,112 @@ function extractCanvasFocusMeta(target, summary, scopeTail) {
 }
 
 /**
+ * Decode a canonical daemon-folded `turn_trace` event (`team_activity` with `taskType === 'turn_trace'`
+ * or already-normalized `state.s2dTurnTracesById` entry) into display-ready S2-D process rows.
+ */
+export function decodeV5TurnTraceEvent(frame, sanitize = sanitizeActivityText) {
+  if (!frame || typeof frame !== 'object') return null
+
+  // Fast path: already normalized state.s2dTurnTracesById entry
+  if (frame.traceId && Array.isArray(frame.rows)) {
+    const rows = frame.rows
+      .map((r, i) =>
+        decodeV5ProcessEvent(
+          {
+            ...r,
+            eventId: r?.eventId || r?.id || `${frame.traceId}_${i}`,
+            turnKey: r?.turnKey || frame.turnKey || '',
+          },
+          sanitize,
+        ),
+      )
+      .filter(Boolean)
+    return {
+      traceId: String(frame.traceId),
+      turnKey: String(frame.turnKey || ''),
+      rows,
+      updatedAt: String(frame.updatedAt || ''),
+      seq: Number.isFinite(Number(frame.seq)) ? Number(frame.seq) : 0,
+    }
+  }
+
+  const p = frame.payload && typeof frame.payload === 'object' ? frame.payload : frame
+  const envelopeKind = String(p.kind || '')
+  const effectiveKind = envelopeKind === 'team_activity' ? String(p.taskType || '') : envelopeKind
+  if (effectiveKind !== 'turn_trace') return null
+
+  let parsed = Array.isArray(p.rows) ? p : null
+  if (!parsed && typeof p.summary === 'string') {
+    try {
+      const cand = JSON.parse(p.summary)
+      if (cand && typeof cand === 'object' && Array.isArray(cand.rows)) {
+        parsed = cand
+      }
+    } catch {
+      return null
+    }
+  }
+  if (!parsed || !Array.isArray(parsed.rows)) return null
+
+  const seq = Number.isFinite(Number(frame.seq)) ? Number(frame.seq) : 0
+  const traceId = String(p.dispatchId || p.traceId || frame.id || `trace_${seq || Date.now()}`)
+  const turnKey = String(parsed.turnKey || p.waveId || p.turnKey || '')
+  const createdAt = String(frame.createdAt || p.updatedAt || '')
+
+  const rows = parsed.rows
+    .map((r, i) => {
+      if (!r || typeof r !== 'object') return null
+      if (r.elided === true || r.kind === 'elided') {
+        return decodeV5ProcessEvent(
+          {
+            eventId: String(r.id || r.eventId || `elided_${traceId}_${i}`),
+            turnKey,
+            kind: 'elided',
+            status: 'elided',
+            elided: true,
+            elidedCount: r.elidedCount,
+            summary: r.summary,
+          },
+          sanitize,
+        )
+      }
+      const kind = normalizeKind(r.kind)
+      const status = normalizeStatus(r.status)
+      return decodeV5ProcessEvent(
+        {
+          eventId: String(r.id || r.eventId || `${traceId}_${i}`),
+          turnKey,
+          kind,
+          status,
+          verb: r.verb,
+          target: r.target || '',
+          summary: r.summary || r.target || '',
+          durationMs: r.durationMs ?? null,
+          startedAt: r.startedAt || createdAt,
+          updatedAt: r.updatedAt || createdAt,
+          targetFileId: r.targetFileId || null,
+          basename: r.basename || null,
+          section: r.section || null,
+          page: r.page ?? null,
+          canvasView: r.canvasView || null,
+          resumable: Boolean(r.resumable),
+          seq,
+        },
+        sanitize,
+      )
+    })
+    .filter(Boolean)
+
+  return {
+    traceId,
+    turnKey,
+    rows,
+    updatedAt: createdAt,
+    seq,
+  }
+}
+
+/**
  * Decode either an already-normalized `state.s2dProcessRowsById` record or a raw wire/SSE
  * `team_activity` / `cli_thought` / `process_event` / `canvas_focus` / `feedback` frame
  * into the canonical 7×4 S2-D process row model.
@@ -254,13 +403,45 @@ export function decodeV5ProcessEvent(frame, sanitize = sanitizeActivityText) {
   if (!frame || typeof frame !== 'object') return null
   const clean = (v) => sanitizeActivityText(sanitize(v || ''))
 
+  // Fast path: synthetic Antigravity middle-elision row
+  if (frame.elided === true || frame.kind === 'elided') {
+    const summaryText = clean(frame.summary || '')
+    const elidedText = clean(frame.elidedText || summaryText.replace(/^…\s*/, ''))
+    return {
+      eventId: String(frame.eventId || 'elided_row'),
+      turnKey: String(frame.turnKey || ''),
+      kind: 'elided',
+      status: 'elided',
+      elided: true,
+      elidedCount: Number.isFinite(Number(frame.elidedCount)) ? Number(frame.elidedCount) : 0,
+      verb: '',
+      target: '',
+      summary: summaryText || (elidedText ? `… ${elidedText}` : '…'),
+      elidedText: elidedText || summaryText.replace(/^…\s*/, ''),
+      durationMs: null,
+      startedAt: '',
+      updatedAt: '',
+      targetFileId: null,
+      section: null,
+      page: null,
+      canvasView: null,
+      basename: null,
+      resumable: false,
+      retryLocalId: null,
+      seq: 0,
+    }
+  }
+
   // Fast path: already normalized state.s2dProcessRowsById entry
   if (frame.eventId && V5_KIND_SET.has(frame.kind) && V5_STATUS_SET.has(frame.status)) {
     const kind = frame.kind
     const status = frame.status
     const verb = clean(frame.verb) || defaultV5ProcessVerb(kind, status)
     const target = clean(frame.target || '')
-    const summary = clean(frame.summary || frame.fullText || '')
+    const summary =
+      kind === 'thought'
+        ? sanitizeThoughtExcerpt(frame.summary || frame.target || frame.fullText || '', sanitize, 140)
+        : clean(frame.summary || frame.fullText || '')
     const canvasMeta = kind === 'canvas_focus' ? extractCanvasFocusMeta(target, summary, '') : null
     return {
       eventId: String(frame.eventId),
@@ -340,7 +521,7 @@ export function decodeV5ProcessEvent(frame, sanitize = sanitizeActivityText) {
   const target = clean(isTeamActivity ? p.targetSection : p.target || p.targetSection)
   const summary =
     kind === 'thought'
-      ? clean(isTeamActivity ? p.targetSection || p.summary : p.summary || p.fullText)
+      ? sanitizeThoughtExcerpt(isTeamActivity ? p.targetSection || p.summary : p.summary || p.fullText, sanitize, 140)
       : clean(p.summary || target)
   const startedAt =
     p.startedAt ||
@@ -453,6 +634,31 @@ export function patchS2dProcessRow(
   const row = decodeV5ProcessEvent(rawRow)
   if (!d || !rowEl || !row) return rowEl
 
+  // Quiet Antigravity middle-elision row (ZERO click-to-expand, ZERO <details>/<summary>)
+  if (row.elided || row.kind === 'elided') {
+    rowEl.className = 'v5-p-row st-elided'
+    rowEl.dataset.eventId = row.eventId
+    rowEl.dataset.processKind = 'elided'
+    rowEl.dataset.processStatus = 'elided'
+    if (row.elidedCount) rowEl.dataset.elidedCount = String(row.elidedCount)
+    const glyphWrap = d.createElement('span')
+    glyphWrap.className = 'v5-p-glyph'
+    glyphWrap.setAttribute('aria-hidden', 'true')
+    const elideGlyph = d.createElement('span')
+    elideGlyph.className = 'v5-g-elide'
+    elideGlyph.textContent = '… '
+    glyphWrap.appendChild(elideGlyph)
+
+    const lineEl = d.createElement('span')
+    lineEl.className = 'v5-p-line'
+    const txtEl = d.createElement('span')
+    txtEl.className = 'v5-p-elided-txt'
+    txtEl.textContent = row.elidedText || String(row.summary || '').replace(/^…\s*/, '')
+    lineEl.appendChild(txtEl)
+    rowEl.replaceChildren(glyphWrap, lineEl)
+    return rowEl
+  }
+
   rowEl.className = `v5-p-row ${statusClassName(row.status)}`
   rowEl.dataset.eventId = row.eventId
   rowEl.dataset.processKind = row.kind
@@ -469,7 +675,7 @@ export function patchS2dProcessRow(
   verbEl.textContent = row.verb
   lineEl.appendChild(verbEl)
 
-  // Live 0.1s timer for running rows, or final duration for settled thoughts/actions
+  // Live 0.1s timer for running rows, or Antigravity formatted duration for settled thoughts (never 0.0s!)
   if (row.status === 'running') {
     const startedMs = row.startedAt && Number.isFinite(Date.parse(row.startedAt))
       ? Date.parse(row.startedAt)
@@ -479,13 +685,16 @@ export function patchS2dProcessRow(
     const durEl = d.createElement('span')
     durEl.className = 'v5-p-dur'
     durEl.dataset.liveTimer = 'true'
-    durEl.textContent = formatProcessTimerTenths(elapsedMs)
+    durEl.textContent = formatProcessDuration(elapsedMs, { live: true })
     lineEl.appendChild(durEl)
-  } else if (row.status === 'done' && row.durationMs !== null && row.kind === 'thought') {
-    const durEl = d.createElement('span')
-    durEl.className = 'v5-p-dur'
-    durEl.textContent = formatProcessTimerTenths(row.durationMs)
-    lineEl.appendChild(durEl)
+  } else if (row.status === 'done' && row.kind === 'thought') {
+    const durText = formatProcessDuration(row.durationMs, { live: false })
+    if (durText) {
+      const durEl = d.createElement('span')
+      durEl.className = 'v5-p-dur'
+      durEl.textContent = durText
+      lineEl.appendChild(durEl)
+    }
   }
 
   // Inline retry action on failed/interrupted resumable rows (ZERO red error box!)
