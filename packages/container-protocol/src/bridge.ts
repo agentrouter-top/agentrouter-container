@@ -763,6 +763,9 @@ export const BridgeExecutorHeartbeatRequestSchema = z.object({
   activeRuns: z.number().int().nonnegative().max(1000).default(0),
   maxConcurrent: z.number().int().positive().max(1000).default(3),
   status: BridgeExecutorStatusSchema.default('online'),
+  pid: z.number().int().positive().max(4_194_304).optional(),
+  runner: z.string().trim().min(1).max(32).optional(),
+  bridgeVersion: z.string().trim().min(1).max(32).optional(),
 })
 export type BridgeExecutorHeartbeatRequest = z.input<typeof BridgeExecutorHeartbeatRequestSchema>
 
@@ -771,6 +774,9 @@ export const BridgeExecutorHeartbeatResponseSchema = z.object({
   status: BridgeExecutorStatusSchema,
   activeRuns: z.number().int().nonnegative(),
   maxConcurrent: z.number().int().positive(),
+  pid: z.number().int().positive().nullable().optional(),
+  runner: z.string().nullable().optional(),
+  bridgeVersion: z.string().nullable().optional(),
   lastSeenAt: z.string().datetime(),
 })
 export type BridgeExecutorHeartbeatResponse = z.infer<typeof BridgeExecutorHeartbeatResponseSchema>

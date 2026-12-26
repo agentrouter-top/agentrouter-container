@@ -25,6 +25,7 @@ import {
   type SseCleanupFn,
 } from './routes/helpers.ts'
 import { tryRouteOperator } from './routes/operator.ts'
+import { tryRouteOperatorControlPlane } from './routes/operator-control-plane.ts'
 import { tryRoutePersonalSpaceAndAliases } from './routes/personal-space.ts'
 import { tryRouteCustomerProjects } from './routes/projects.ts'
 import { tryRouteBridgeReleases, tryRouteChangelogApi } from './routes/releases.ts'
@@ -60,14 +61,24 @@ export function createContainerRuntimeServer(options: {
   registerSignalEventsBus(store.pool, store.eventsBus)
   const accessGate =
     options.accessGate ??
-    new AiAccessGateService(store.pool, config.aiAccessGate, {
-      container: config.container,
-      executionMode: config.executionMode,
-      containerAppId: config.containerAppId,
-    })
+    new AiAccessGateService(
+      store.pool,
+      config.aiAccessGate,
+      {
+        container: config.container,
+        executionMode: config.executionMode,
+        containerAppId: config.containerAppId,
+      },
+      {
+        retentionDays: config.accessGateEventsRetentionDays,
+        maxRows: config.accessGateEventsMaxRows,
+        coalesceMs: config.accessGateEventCoalesceMs,
+      },
+    )
   const businessSyncReporter =
     options.businessSyncReporter ?? new StoreBusinessSyncReporter(store.pool, config)
   const activeSseCleanups = new Set<SseCleanupFn>()
+  const startedAtMs = Date.now()
   let boundUrl: string | null = null
   let draining = false
   let stopPromise: Promise<void> | null = null
@@ -82,6 +93,8 @@ export function createContainerRuntimeServer(options: {
     businessSyncReporter,
     activeSseCleanups,
     getBuildHash: () => buildHash,
+    isDraining: () => draining,
+    getUptimeSeconds: () => Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
   }
 
   const server = createServer((req, res) => {
@@ -207,6 +220,10 @@ export function createContainerRuntimeServer(options: {
         return
       }
 
+      if (await tryRouteOperatorControlPlane(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
       if (pathname.startsWith('/api/container/v1')) {
         await routeCustomer(method, pathname, url, req, res)
         return
@@ -257,6 +274,9 @@ export function createContainerRuntimeServer(options: {
         return
       }
       if (err instanceof HttpError) {
+        if (err.status >= 500) {
+          accessGate.recordHttp5xx?.()
+        }
         const extraHeaders: Record<string, string> = {}
         const retryAfter = err.details?.retryAfterSeconds
         if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) {
@@ -282,6 +302,7 @@ export function createContainerRuntimeServer(options: {
         return
       }
       const message = err instanceof Error ? err.message : String(err)
+      accessGate.recordHttp5xx?.()
       sendJson(res, 500, {
         error: { code: 'internal_error', message },
       })

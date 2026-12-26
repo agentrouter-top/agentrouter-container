@@ -15,6 +15,7 @@ import {
   type WorkerLeasePoolSource,
 } from '@agentrouter-top/container-protocol'
 import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
+import { mergeAutoReleaseSubjectsFromOverrides } from '../operator/operator-overrides-query.ts'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { toIso, toIsoOrNull } from '../shared/mappers.ts'
@@ -39,6 +40,7 @@ export interface DailyCapForLaneInfo {
 export type DailyCapForLaneEvaluator = (
   subject: string,
   projectId: string,
+  queryable?: Pool | PoolClient,
 ) => Promise<DailyCapForLaneInfo>
 
 function utcDayStartIso(now = new Date()): string {
@@ -207,12 +209,17 @@ export class DualPoolLeasesDomain {
         [billingCtx.walletSubject],
       )
 
-      // Manual release guard
+      // Manual release guard (honoring hot tenant_operator_overrides.auto_release via open tx client)
+      const effectiveAutoReleaseSubjects = await mergeAutoReleaseSubjectsFromOverrides(
+        client,
+        [subject],
+        this.ctx.autoReleaseSubjects,
+      )
       if (
         resolveProjectEffectiveReleaseMode(
           projRow.delivery_release_mode as string | null | undefined,
           subject,
-          this.ctx.autoReleaseSubjects,
+          effectiveAutoReleaseSubjects,
         ) === 'manual_release'
       ) {
         return {
@@ -298,7 +305,7 @@ export class DualPoolLeasesDomain {
       let dailyAccountTokenCap: number | undefined
       let dailyAccountTokensUsed: number | undefined
       if (opts?.dailyCapEvaluator) {
-        const capInfo = await opts.dailyCapEvaluator(subject, projectId)
+        const capInfo = await opts.dailyCapEvaluator(subject, projectId, client)
         if (!capInfo.isPrivileged && capInfo.effectiveCap > 0) {
           dailyAccountTokenCap = capInfo.effectiveCap
           dailyAccountTokensUsed = capInfo.used

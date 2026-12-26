@@ -357,6 +357,15 @@ export async function tryRouteCustomerProjects(
         )
       } catch (err) {
         if (err instanceof HttpError && err.code === 'active_project_limit_reached') {
+          await accessGate.recordExternalGateBlock({
+            code: 'active_project_limit_reached',
+            status: 403,
+            subjectId: subject,
+            scope: 'active_projects',
+            current: Number(err.details?.activeCount ?? 0),
+            limit: Number(err.details?.maxActiveProjects ?? 0),
+            reason: 'create_project_limit',
+          })
           sendActiveProjectLimitError(res, err)
           return true
         }
@@ -495,6 +504,16 @@ export async function tryRouteCustomerProjects(
         sendJson(res, 200, result)
       } catch (err) {
         if (err instanceof HttpError && err.code === 'active_project_limit_reached') {
+          await accessGate.recordExternalGateBlock({
+            code: 'active_project_limit_reached',
+            status: 403,
+            subjectId: subject,
+            projectId,
+            scope: 'active_projects',
+            current: Number(err.details?.activeCount ?? 0),
+            limit: Number(err.details?.maxActiveProjects ?? 0),
+            reason: 'unarchive_project_limit',
+          })
           sendActiveProjectLimitError(res, err)
           return true
         }
@@ -1030,6 +1049,14 @@ export async function tryRouteCustomerProjects(
         const allowFallbackTeamwork =
           requestedCollaborationMode === 'teamwork' && decision.reason === 'entitlement_missing'
         if (!decision.allowed && !allowFallbackTeamwork) {
+          await accessGate.recordExternalGateBlock({
+            code: 'entitlement_required',
+            status: 403,
+            subjectId: subject,
+            projectId,
+            scope: 'entitlement',
+            reason: decision.reason,
+          })
           sendJson(res, 403, {
             error: 'entitlement_required',
             code: 'entitlement_required',

@@ -7,6 +7,10 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { isAuthorizedOperator } from '../auth.ts'
 import { resolveEffectiveReleaseMode } from '../config.ts'
+import {
+  loadSubjectAutoReleaseOverride,
+  resolveSubjectEffectiveReleaseModeWithOverride,
+} from '../domains/operator/operator-overrides-query.ts'
 import { HttpError } from '../errors.ts'
 import {
   DevSessionBodySchema,
@@ -95,6 +99,17 @@ export async function tryRoutePublicAuth(
         isGuest,
         isExplicitOperator,
       })
+      const dbAutoRelease = identity?.subject
+        ? await loadSubjectAutoReleaseOverride(store.pool, identity.subject)
+        : null
+      const effectiveDeliveryReleaseMode = identity?.subject
+        ? resolveSubjectEffectiveReleaseModeWithOverride({
+            dbAutoRelease,
+            globalDeliveryReleaseMode: config.deliveryReleaseMode,
+            autoReleaseSubjects: config.autoReleaseSubjects,
+            subject: identity.subject,
+          })
+        : resolveEffectiveReleaseMode(config, identity?.subject)
       sendJson(res, 200, {
         authenticated: Boolean(identity),
         subject: identity?.subject ?? null,
@@ -102,7 +117,7 @@ export async function tryRoutePublicAuth(
         isGuest,
         isOperator,
         isExplicitOperator,
-        deliveryReleaseMode: resolveEffectiveReleaseMode(config, identity?.subject),
+        deliveryReleaseMode: effectiveDeliveryReleaseMode,
         maxUploadBytes: config.maxUploadBytes,
         maxProjectStorageBytes: config.maxProjectStorageBytes,
         voiceTranscribeEnabled: config.asrEnabled,

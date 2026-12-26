@@ -8,6 +8,7 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
+import { mergeAutoReleaseSubjectsFromOverrides } from '../operator/operator-overrides-query.ts'
 import { HttpError } from '../../errors.ts'
 import { toIsoOrNull } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
@@ -220,11 +221,17 @@ export class UsageGuardsDomain {
   }> {
     // In manual_release concierge mode, zero automatic AI turns fire on customer uploads/messages,
     // so 0-credit invited pilot customers must never be blocked by PAYG/metered execution quota gates.
+    const ownerSubject = String(projRow.subject ?? subject)
+    const effectiveAutoReleaseSubjects = await mergeAutoReleaseSubjectsFromOverrides(
+      client,
+      [ownerSubject],
+      this.ctx.autoReleaseSubjects,
+    )
     if (
       resolveProjectEffectiveReleaseMode(
         projRow.delivery_release_mode as string | null | undefined,
-        String(projRow.subject ?? subject),
-        this.ctx.autoReleaseSubjects,
+        ownerSubject,
+        effectiveAutoReleaseSubjects,
       ) === 'manual_release'
     ) {
       return {

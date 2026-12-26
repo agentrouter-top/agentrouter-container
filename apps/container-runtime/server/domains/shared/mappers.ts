@@ -35,6 +35,7 @@ import {
   type WorkflowMode,
 } from '@agentrouter-top/container-protocol'
 import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
+import { mergeAutoReleaseSubjectsFromOverrides } from '../operator/operator-overrides-query.ts'
 import {
   attachLaneQuotaToUsageSummary,
   type WalletActiveLeaseTotals,
@@ -488,6 +489,11 @@ export async function enrichProjectRowsQuery(params: {
     walletSubjects.size > 0 && loadActiveLeasesByWallet
       ? await loadActiveLeasesByWallet(queryable, [...walletSubjects])
       : new Map<string, WalletActiveLeaseTotals>()
+  const effectiveAutoReleaseSubjects = await mergeAutoReleaseSubjectsFromOverrides(
+    queryable,
+    rows.map((r) => String(r.subject)),
+    autoReleaseSubjects,
+  )
 
   return rows.map((row) => {
     const subject = String(row.subject)
@@ -528,7 +534,7 @@ export async function enrichProjectRowsQuery(params: {
       laneQuotaPolicy: resolvedLane.policy,
       laneQuotaSource: resolvedLane.source,
       activeLeases: activeLeasesByWallet.get(walletSubject),
-      ...(autoReleaseSubjects ? { autoReleaseSubjects } : {}),
+      ...(effectiveAutoReleaseSubjects ? { autoReleaseSubjects: effectiveAutoReleaseSubjects } : {}),
       ...(liveBalance !== undefined ? { availableBalanceCredits: liveBalance } : {}),
     })
   })

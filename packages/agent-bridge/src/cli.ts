@@ -14,6 +14,14 @@ import { AgentBridgeClient } from './client.ts'
 import { HeartbeatManager } from './heartbeat.ts'
 import { McpStdioServer } from './mcp-server.ts'
 import {
+  executeOperatorCli,
+  isOperatorCliSubcommand,
+  parseOperatorCliArgs,
+  type ParsedOperatorCliCommand,
+} from './operator-cli.ts'
+import { OperatorControlPlaneClient } from './operator-client.ts'
+import { createOperatorMcpServer } from './operator-mcp.ts'
+import {
   AgentSignalSidecar,
   DEFAULT_SIDECAR_AGENTAPI_MODEL,
   DEFAULT_WAIT_COALESCE_MS,
@@ -89,6 +97,7 @@ export type ParsedCliArgs =
   | { mode: 'signal-wait'; config: SignalWaitConfig }
   | { mode: 'signal-ack'; config: SignalAckConfig }
   | { mode: 'signal-reply'; config: SignalReplyConfig }
+  | ParsedOperatorCliCommand
   | { mode: 'help' }
   | { mode: 'version' }
 
@@ -103,6 +112,13 @@ Subcommands:
   signal-wait                          0-token blocking waiter for unread platform signals (spool or SSE)
   signal-ack <signalId>                Acknowledge or resolve a platform signal (POST /api/bridge/v1/signals/:id/ack)
   signal-reply <signalId>              Reply to a platform signal & deliver <platform_ops_reply> to Project Frontdesk
+  op-pulse <subject>                   Operator v1: single-call tenant pulse (AR_OPERATOR_TOKEN required)
+  op-fleet                             Operator v1: single-call live fleet health, executors & errors
+  op-audit                             Operator v1: reverse-chronological immutable audit ledger
+  op-grant <subject>                   Operator v1: audited credit grant/debit (--credits, --reason)
+  op-override <subject>                Operator v1: hot-tune tenant caps/laneQuotaOverride (--reason)
+  op-control <projectId>               Operator v1: release-mode / lifecycle / stale-lease recovery (alias: op-project-control)
+  op-mcp                               Operator v1: isolated Operator MCP stdio server (NEVER uses AR_BRIDGE_TOKEN)
 
 Core environment variables (or CLI flags):
   AR_BRIDGE_URL   / --url <url>        Base URL of the Business Container (required)
@@ -243,6 +259,13 @@ export function parseCliArgs(
   argv: string[],
   env: Record<string, string | undefined> = process.env,
 ): ParsedCliArgs {
+  if (isOperatorCliSubcommand(argv[0])) {
+    const rest = argv.slice(1)
+    if (rest.includes('--help') || rest.includes('-h')) return { mode: 'help' }
+    if (rest.includes('--version') || rest.includes('-v')) return { mode: 'version' }
+    return parseOperatorCliArgs(argv[0], rest, env)
+  }
+
   let subcommand: 'mcp' | 'watch' | 'sidecar' | 'signal-wait' | 'signal-ack' | 'signal-reply' =
     'mcp'
   let startIdx = 0
@@ -1100,6 +1123,35 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
     return
   }
 
+  if (parsed.mode === 'op-mcp') {
+    const opClient = new OperatorControlPlaneClient({
+      baseUrl: parsed.connection.baseUrl,
+      operatorToken: parsed.connection.operatorToken,
+      actor: parsed.connection.actor,
+    })
+    const opServer = createOperatorMcpServer({ client: opClient })
+    const shutdown = () => {
+      process.exit(0)
+    }
+    process.once('SIGINT', shutdown)
+    process.once('SIGTERM', shutdown)
+    await opServer.start()
+    return
+  }
+
+  if (
+    parsed.mode === 'op-pulse' ||
+    parsed.mode === 'op-fleet' ||
+    parsed.mode === 'op-audit' ||
+    parsed.mode === 'op-grant' ||
+    parsed.mode === 'op-override' ||
+    parsed.mode === 'op-control'
+  ) {
+    const result = await executeOperatorCli(parsed)
+    process.stdout.write(`${result.output}\n`)
+    return
+  }
+
   if (parsed.mode === 'watch') {
     const daemon = new AgentWatchDaemon({ config: parsed.config })
     let hardStopping = false
@@ -1171,13 +1223,32 @@ const isDirectMain =
 if (isDirectMain) {
   runBridgeCli().catch(async (err) => {
     const raw = err instanceof Error ? err.message : String(err)
+    const cliArgs = process.argv.slice(2)
+    const argvSecrets: string[] = []
+    for (let i = 0; i < cliArgs.length; i += 1) {
+      const a = cliArgs[i]!
+      if (a === '--token' || a === '--operator-token' || a === '--store-telemetry-token') {
+        const next = cliArgs[i + 1]
+        if (next) argvSecrets.push(next)
+      } else if (
+        a.startsWith('--token=') ||
+        a.startsWith('--operator-token=') ||
+        a.startsWith('--store-telemetry-token=')
+      ) {
+        const val = a.slice(a.indexOf('=') + 1)
+        if (val) argvSecrets.push(val)
+      }
+    }
     const safe = redactSecrets(
       raw,
-      [process.env.AR_BRIDGE_TOKEN ?? '', process.env.AR_STORE_TELEMETRY_TOKEN ?? ''].filter(
-        Boolean,
-      ),
+      [
+        process.env.AR_BRIDGE_TOKEN ?? '',
+        process.env.AR_OPERATOR_TOKEN ?? '',
+        process.env.AR_ADMIN_TOKEN ?? '',
+        process.env.AR_STORE_TELEMETRY_TOKEN ?? '',
+        ...argvSecrets,
+      ].filter(Boolean),
     )
-    const cliArgs = process.argv.slice(2)
     if (cliArgs[0] === 'watch') {
       const logFileEnv = process.env.AR_WATCH_LOG_FILE?.trim()
       const workDirEnv = process.env.AR_WORK_DIR?.trim()

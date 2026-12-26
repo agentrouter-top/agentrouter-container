@@ -142,6 +142,7 @@ export interface ExecutorPresenceInput {
   activeRuns?: number
   maxConcurrent?: number
   status?: 'online' | 'draining' | 'offline'
+  pid?: number
 }
 
 export interface SoftAffinityCheckResult {

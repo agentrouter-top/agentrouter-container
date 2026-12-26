@@ -37,6 +37,8 @@ export interface RouteContext {
   businessSyncReporter: StoreBusinessSyncReporter
   activeSseCleanups: Set<SseCleanupFn>
   getBuildHash: () => string
+  isDraining?: () => boolean
+  getUptimeSeconds?: () => number
 }
 
 export interface CustomerRouteIdentity {
@@ -177,17 +179,21 @@ export function extractExecutorHeaders(req: IncomingMessage): {
   executorId?: string
   activeRuns?: number
   maxConcurrent?: number
+  pid?: number
 } {
   const executorId =
     headerStr(req, 'x-executor-id')?.trim() || headerStr(req, 'x-agent-id')?.trim() || undefined
   const activeRaw = headerStr(req, 'x-executor-active-runs')?.trim()
   const maxRaw = headerStr(req, 'x-executor-max-concurrent')?.trim()
+  const pidRaw = headerStr(req, 'x-executor-pid')?.trim()
   const activeNum = activeRaw !== undefined && activeRaw !== '' ? Number(activeRaw) : NaN
   const maxNum = maxRaw !== undefined && maxRaw !== '' ? Number(maxRaw) : NaN
+  const pidNum = pidRaw !== undefined && pidRaw !== '' ? Number(pidRaw) : NaN
   return {
     ...(executorId ? { executorId } : {}),
     ...(Number.isInteger(activeNum) && activeNum >= 0 ? { activeRuns: activeNum } : {}),
     ...(Number.isInteger(maxNum) && maxNum > 0 ? { maxConcurrent: maxNum } : {}),
+    ...(Number.isInteger(pidNum) && pidNum > 0 && pidNum <= 4_194_304 ? { pid: pidNum } : {}),
   }
 }
 

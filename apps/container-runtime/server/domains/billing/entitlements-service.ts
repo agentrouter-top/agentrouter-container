@@ -480,7 +480,29 @@ export class EntitlementsService {
     const activePlanId = input.subject
       ? await this.findActivePlanId(queryable, input.subject, input.billingAccountId)
       : null
-    const subjectOverrides = this.getSubjectOverride(input.subject)
+    let subjectOverrides = this.getSubjectOverride(input.subject)
+
+    // Tier 1 hot override from `tenant_operator_overrides.max_active_projects` (zero pod restart)
+    if (input.subject) {
+      try {
+        const ovRes = await queryable.query(
+          `SELECT max_active_projects FROM tenant_operator_overrides WHERE subject = $1`,
+          [input.subject],
+        )
+        const rawMax = ovRes.rows[0]?.max_active_projects
+        if (rawMax !== null && rawMax !== undefined) {
+          const parsedMax = Number(rawMax)
+          if (Number.isInteger(parsedMax) && parsedMax >= 0) {
+            subjectOverrides = {
+              ...(subjectOverrides ?? {}),
+              maxActiveProjects: parsedMax,
+            }
+          }
+        }
+      } catch {
+        // Fail-open on minimal mock queryables without tenant_operator_overrides
+      }
+    }
 
     const resolved = resolveAccountEntitlements({
       plans: this.config.plans,

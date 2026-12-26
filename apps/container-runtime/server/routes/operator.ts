@@ -47,7 +47,17 @@ export async function tryRouteOperator(
   )
   if (method === 'PATCH' && releaseModeMatch) {
     const projectId = decodePathParam(releaseModeMatch[1]!)
-    const result = await store.updateProjectReleaseMode(projectId, await readJsonBody(req))
+    const result = await store.operator.updateLegacyReleaseModeWithAudit({
+      projectId,
+      rawBody: await readJsonBody(req),
+      operatorSubject: customer.subject,
+      accessGate: ctx.accessGate,
+      envCtx: {
+        containerId: ctx.config.container.id,
+        appId: ctx.config.containerAppId,
+      },
+    })
+    businessSyncReporter.notifyMutation()
     sendJson(res, 200, result)
     return true
   }
