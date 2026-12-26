@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <title>AgentRouter Signals</title>
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="28" y1="28" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <circle cx="64" cy="64" r="42" stroke="url(#pulse)" stroke-width="4" stroke-opacity="0.3" stroke-dasharray="10 8"/>
+  <circle cx="64" cy="64" r="29" stroke="url(#pulse)" stroke-width="5" stroke-opacity="0.65"/>
+  <circle cx="64" cy="64" r="14" fill="url(#pulse)"/>
+  <circle cx="64" cy="64" r="5" fill="#F8FAFC"/>
+  <circle cx="94" cy="36" r="7" fill="#34D399"/>
+  <circle cx="94" cy="36" r="11" stroke="#34D399" stroke-width="2.5" stroke-opacity="0.45"/>
+</svg>

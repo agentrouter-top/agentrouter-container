@@ -430,7 +430,7 @@ describe('XuZhang V5 Modules #19 & #20 — Canvas Focus SSE, MCP Tools & Feedbac
       )
       cleanups.push(() => custSse.close())
 
-      // Wire real AgentBridgeClient + McpStdioServer with all 25 MCP tools
+      // Wire real AgentBridgeClient + McpStdioServer with all 26 MCP tools
       const bridgeClient = new AgentBridgeClient({
         baseUrl,
         token: 'ar_brg_v5_cf_secret',
@@ -442,7 +442,7 @@ describe('XuZhang V5 Modules #19 & #20 — Canvas Focus SSE, MCP Tools & Feedbac
         workDir,
       })
       expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
-      expect(BRIDGE_MCP_TOOL_COUNT).toBe(25)
+      expect(BRIDGE_MCP_TOOL_COUNT).toBe(26)
 
       const mcp = createMcpHarness(tools)
       cleanups.push(() => mcp.close())

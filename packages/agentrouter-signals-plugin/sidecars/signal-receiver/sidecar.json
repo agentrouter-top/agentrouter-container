@@ -1,0 +1,80 @@
+{
+  "display_name": "AgentRouter Signal Receiver",
+  "description": "Persistent SSE receiver for AgentRouter platform_signals: writes durable local spool and dispatches urgent signals via native agentapi.",
+  "command": "node",
+  "args": ["run-sidecar.mjs"],
+  "restart_policy": "always",
+  "env": {
+    "AR_BRIDGE_URL": "${bridge_url}",
+    "AR_BRIDGE_TOKEN": "${bridge_token}",
+    "AR_SIGNAL_TOPICS": "${signal_topics}",
+    "AR_SIGNAL_TARGET_CONV_ID": "${target_conversation_id}",
+    "AR_SIGNAL_SINK": "${sink_mode}",
+    "AR_SIGNAL_AGENTAPI_MODEL": "${agentapi_model}",
+    "AR_BRIDGE_CLI_PATH": "${bridge_cli_path}"
+  },
+  "arguments": [
+    {
+      "key": "bridge_url",
+      "description": "Base URL of the AgentRouter Business Container (e.g. https://container.example.com)",
+      "string_arg": {
+        "default_value": "https://container.example.com",
+        "placeholder": "https://your-container.example.com"
+      }
+    },
+    {
+      "key": "bridge_token",
+      "description": "Scoped Bridge or Admin Bearer token for /api/bridge/v1/signals",
+      "string_arg": {
+        "default_value": "configure-me",
+        "placeholder": "ar_brg_..."
+      }
+    },
+    {
+      "key": "signal_topics",
+      "description": "Comma-separated signal topics to subscribe to (or * for all topics)",
+      "string_arg": {
+        "default_value": "user.feedback,platform.thread_message,owner.iteration_request,ops.supply_alert",
+        "placeholder": "user.feedback,platform.thread_message,owner.iteration_request,ops.supply_alert"
+      }
+    },
+    {
+      "key": "target_conversation_id",
+      "description": "Existing Antigravity conversation ID for agentapi send-message, or 'new' to open a new conversation",
+      "string_arg": {
+        "default_value": "new",
+        "placeholder": "new"
+      }
+    },
+    {
+      "key": "sink_mode",
+      "description": "Dispatch mode: 'agentapi' (spool + agentapi wakeup) or 'spool' (local spool only)",
+      "string_arg": {
+        "default_value": "agentapi",
+        "placeholder": "agentapi"
+      }
+    },
+    {
+      "key": "agentapi_model",
+      "description": "Model tier for agentapi new-conversation (flash_lite, flash, pro)",
+      "string_arg": {
+        "default_value": "flash",
+        "placeholder": "flash"
+      }
+    },
+    {
+      "key": "bridge_cli_path",
+      "description": "Path to agent-bridge cli.ts or 'auto' to auto-resolve",
+      "string_arg": {
+        "default_value": "auto",
+        "placeholder": "auto"
+      }
+    }
+  ],
+  "agent_permissions": {
+    "access_grants": [
+      "command(agentrouter-bridge signal-ack)",
+      "command(agentrouter-bridge signal-wait)"
+    ]
+  }
+}

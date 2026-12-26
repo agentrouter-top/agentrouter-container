@@ -740,6 +740,18 @@ export function buildRunnerEnv(
   } else {
     delete env.AR_WATCH_ISOLATION_PROFILE
   }
+
+  // Dual-Role Gentle Time-Awareness Guard role wiring (CONTRACT.md Section 3.4)
+  if (req.lane === 'frontdesk') {
+    env.AR_COORD_ROLE = 'frontdesk'
+    env.AR_COORD_GUARD_ENABLED = '1'
+    env.AR_FRONTDESK_SOLO_LIMIT_SEC = process.env.AR_FRONTDESK_SOLO_LIMIT_SEC || '60'
+    env.AR_FRONTDESK_SOLO_COOLDOWN_SEC = process.env.AR_FRONTDESK_SOLO_COOLDOWN_SEC || '180'
+    delete env.AR_SWARM_ROLE
+  } else if (req.lane === 'worker') {
+    env.AR_COORD_ROLE = 'worker'
+    env.AR_SWARM_ROLE = 'worker'
+  }
   return env
 }
 
