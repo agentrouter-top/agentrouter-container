@@ -51,6 +51,11 @@ import {
   getAgyTranscriptPath,
   resolveAgyAppDataDir,
 } from './subagent-tree.ts'
+import {
+  DEFAULT_FRONTDESK_SOLO_COOLDOWN_SEC,
+  DEFAULT_FRONTDESK_SOLO_LIMIT_SEC,
+  writeCoordRoleMarker,
+} from './sidecar/coord-discipline.ts'
 import { BRIDGE_MCP_TOOL_COUNT } from './tools.ts'
 import { fetchVerifiedBundleInstructions } from './watch/bundle-ssrf.ts'
 import {
@@ -112,6 +117,7 @@ import {
 import {
   CONSULT_INITIAL_MESSAGE_GRACE_MS,
   DEFAULT_FRONTDESK_AGY_MODEL,
+  DEFAULT_FRONTDESK_IDLE_STALL_MS,
   DEFAULT_FRONTDESK_TIMEOUT_MS,
   DEFAULT_MAX_CHALLENGE_ROUNDS,
   DEFAULT_MAX_CONCURRENT_WORKERS,
@@ -2942,11 +2948,34 @@ export class AgentWatchDaemon {
         budget: turnBudget,
       })
 
-      // 4. Invoke AI CLI runner (using warm stream-json pool for `agy` Frontdesk when enabled)
+      // 4. Invoke AI CLI runner (using warm stream-json pool for `agy` Frontdesk when enabled).
+      // Zero arbitrary wall-clock kill on active Frontdesk turns (`DEFAULT_FRONTDESK_TIMEOUT_MS = 0`);
+      // protect against truly frozen/deadlocked processes with activity-resettable `idleStallMs` (300s default).
       const timeoutMs =
         lane === 'frontdesk'
-          ? (this.config.frontdeskTimeoutMs ?? Math.min(this.config.runTimeoutMs || DEFAULT_FRONTDESK_TIMEOUT_MS, DEFAULT_FRONTDESK_TIMEOUT_MS))
+          ? (this.config.frontdeskTimeoutMs ?? DEFAULT_FRONTDESK_TIMEOUT_MS)
           : this.config.runTimeoutMs
+      const idleStallMs =
+        lane === 'frontdesk'
+          ? (this.config.frontdeskIdleStallMs ?? DEFAULT_FRONTDESK_IDLE_STALL_MS)
+          : 0
+
+      if (lane === 'frontdesk') {
+        const rawLimit = Number(process.env.AR_FRONTDESK_SOLO_LIMIT_SEC)
+        const rawCooldown = Number(process.env.AR_FRONTDESK_SOLO_COOLDOWN_SEC)
+        await writeCoordRoleMarker(syncResult.sandboxDir, {
+          role: 'frontdesk',
+          projectId: project.id,
+          limitSec:
+            Number.isFinite(rawLimit) && rawLimit > 0
+              ? Math.floor(rawLimit)
+              : DEFAULT_FRONTDESK_SOLO_LIMIT_SEC,
+          cooldownSec:
+            Number.isFinite(rawCooldown) && rawCooldown > 0
+              ? Math.floor(rawCooldown)
+              : DEFAULT_FRONTDESK_SOLO_COOLDOWN_SEC,
+        }).catch(() => {})
+      }
 
       const knownFiles = this.buildKnownFileNameMap(syncResult)
       const activityTurnKey = `${state.turnCount + 1}:${targetSeq}:${startedAt}`
@@ -3030,6 +3059,7 @@ export class AgentWatchDaemon {
               activityRelay.recordStreamActivity(activity)
             },
           },
+          idleStallMs,
         )
         if (result.conversationId) {
           activityRelay.setConversationId(result.conversationId)
@@ -4423,6 +4453,13 @@ export class AgentWatchDaemon {
         specialistConversationId,
       )
 
+      if (!this.frontdeskActiveRuns.has(project.id)) {
+        await writeCoordRoleMarker(syncResult.sandboxDir, {
+          role: 'worker',
+          projectId: project.id,
+        }).catch(() => {})
+      }
+
       // 5. Execute flagship Background Studio Worker turn
       const workerKnownFiles = this.buildKnownFileNameMap(syncResult)
       const workerTurnKey = `${(watchState?.workerTurnCount ?? 0) + 1}:${dispatchId}:${dispatch.taskType}:${startedAt}`
@@ -5105,7 +5142,9 @@ export class AgentWatchDaemon {
     hooks?: {
       onConversationId?: (conversationId: string) => void
       onStepActivity?: (activity: StreamJsonStepActivity) => void
+      onActivity?: () => void
     },
+    idleStallMs = 0,
   ): Promise<RunnerTurnResult> {
     const turnController = new AbortController()
     const parentSignal = this.stopController?.signal
@@ -5114,28 +5153,73 @@ export class AgentWatchDaemon {
       : turnController.signal
 
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null
+    let idleStallHandle: ReturnType<typeof setTimeout> | null = null
     let didTimeout = false
+    let didIdleStall = false
     if (timeoutMs > 0) {
       timeoutHandle = setTimeout(() => {
         didTimeout = true
-        turnController.abort()
+        turnController.abort(new Error(`Runner timed out after ${timeoutMs}ms`))
       }, timeoutMs)
       timeoutHandle.unref()
+    }
+
+    const resetIdleStallTimer = () => {
+      if (idleStallHandle) {
+        clearTimeout(idleStallHandle)
+        idleStallHandle = null
+      }
+      if (idleStallMs > 0 && !turnController.signal.aborted) {
+        idleStallHandle = setTimeout(() => {
+          didIdleStall = true
+          turnController.abort(new Error(`Frontdesk stalled with zero output for ${idleStallMs}ms`))
+        }, idleStallMs)
+        idleStallHandle.unref()
+      }
+    }
+
+    resetIdleStallTimer()
+
+    const handleActivity = () => {
+      resetIdleStallTimer()
+      hooks?.onActivity?.()
+    }
+
+    const wrappedHooks = {
+      onConversationId: (convId: string) => {
+        handleActivity()
+        hooks?.onConversationId?.(convId)
+      },
+      onStepActivity: (activity: StreamJsonStepActivity) => {
+        handleActivity()
+        hooks?.onStepActivity?.(activity)
+      },
+      onActivity: handleActivity,
     }
 
     const req: RunnerTurnRequest = {
       ...reqWithoutSignal,
       signal: combinedSignal,
+      onActivity: handleActivity,
     }
 
     let result: RunnerTurnResult
     try {
-      result = await this.executeRunner(req, hooks)
+      result = await this.executeRunner(req, wrappedHooks)
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle)
+      if (idleStallHandle) clearTimeout(idleStallHandle)
     }
 
-    if (didTimeout && !result.timedOut) {
+    if (didIdleStall) {
+      const stallMsg = `Frontdesk stalled with zero output for ${idleStallMs}ms`
+      result = {
+        ...result,
+        timedOut: true,
+        exitCode: result.exitCode === 0 ? 124 : result.exitCode,
+        errorMessage: stallMsg,
+      }
+    } else if (didTimeout && !result.timedOut) {
       result = {
         ...result,
         timedOut: true,
@@ -5152,6 +5236,7 @@ export class AgentWatchDaemon {
     hooks?: {
       onConversationId?: (conversationId: string) => void
       onStepActivity?: (activity: StreamJsonStepActivity) => void
+      onActivity?: () => void
     },
   ): Promise<RunnerTurnResult> {
     if (this.customRunnerExecutor) {
@@ -5187,6 +5272,7 @@ export class AgentWatchDaemon {
     hooks?: {
       onConversationId?: (conversationId: string) => void
       onStepActivity?: (activity: StreamJsonStepActivity) => void
+      onActivity?: () => void
     },
   ): Promise<RunnerTurnResult> {
     const startedAt = Date.now()
@@ -5247,11 +5333,13 @@ export class AgentWatchDaemon {
       }
 
       child.stdout?.on('data', (chunk: Buffer) => {
+        hooks?.onActivity?.()
         const decoded = stdoutDecoder.write(chunk)
         if (decoded) accumulator.feed(decoded)
       })
 
       child.stderr?.on('data', (chunk: Buffer) => {
+        hooks?.onActivity?.()
         if (stderr.length < 200_000) {
           stderr += chunk.toString('utf8')
         }
@@ -5277,7 +5365,13 @@ export class AgentWatchDaemon {
 
         let errorMessage: string | undefined
         if (timedOutOrAborted) {
-          errorMessage = 'Runner aborted or timed out'
+          const reasonMsg =
+            req.signal.reason instanceof Error && req.signal.reason.message
+              ? req.signal.reason.message
+              : typeof req.signal.reason === 'string' && req.signal.reason.trim()
+                ? req.signal.reason.trim()
+                : undefined
+          errorMessage = reasonMsg || 'Runner aborted or timed out'
         } else if (code !== 0) {
           errorMessage =
             parsed.errorText ||

@@ -4,7 +4,7 @@ import { createServer, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ABP_PROTOCOL_VERSION,
   PLATFORM_CAPABILITY_CATALOG,
@@ -21,10 +21,13 @@ import { HeartbeatManager } from '../src/heartbeat.ts'
 import { InMemoryContainerServer } from '../src/mock-server.ts'
 import { getProjectSandboxDir } from '../src/sandbox.ts'
 import { createBridgeTools } from '../src/tools.ts'
+import { readCoordRoleMarker } from '../src/sidecar/coord-discipline.ts'
 import {
   AgentWatchDaemon,
   AgyWarmFrontdeskPool,
   DEFAULT_FRONTDESK_AGY_MODEL,
+  DEFAULT_FRONTDESK_IDLE_STALL_MS,
+  DEFAULT_FRONTDESK_TIMEOUT_MS,
   DEFAULT_WORKER_AGY_MODEL,
   STUDIO_DISPATCH_FILENAME,
   STUDIO_NOTES_FILENAME,
@@ -5554,5 +5557,393 @@ describe('Doc Studio Pilot Ignition: manual_release zero auto-replies & zero-org
       expect(p).toContain('container_propose_vault')
       expect(p).toContain('missing, outdated, or conflicting')
     }
+  })
+})
+
+describe('Frontdesk Lane 1 Zero-Arbitrary-Wall-Clock-Kill & Activity-Resettable Idle Stall Detector', () => {
+  const cleanups: Array<() => Promise<void> | void> = []
+
+  afterEach(async () => {
+    vi.useRealTimers()
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  it('defaults frontdeskTimeoutMs to 0 (disabled) and frontdeskIdleStallMs to 300_000, honors overrides, and wires AR_COORD_ROLE env per lane', () => {
+    expect(DEFAULT_FRONTDESK_TIMEOUT_MS).toBe(0)
+    expect(DEFAULT_FRONTDESK_IDLE_STALL_MS).toBe(300_000)
+
+    const defaults = parseCliArgs(['watch'], {
+      AR_BRIDGE_URL: 'https://example.test',
+      AR_BRIDGE_TOKEN: 'ar_brg_fd_defaults',
+    })
+    expect(defaults.mode).toBe('watch')
+    if (defaults.mode === 'watch') {
+      expect(defaults.config.frontdeskTimeoutMs).toBe(0)
+      expect(defaults.config.frontdeskIdleStallMs).toBe(300_000)
+    }
+
+    const overridden = parseCliArgs(
+      ['watch', '--frontdesk-timeout-ms', '240000', '--frontdesk-idle-stall-ms', '90000'],
+      {
+        AR_BRIDGE_URL: 'https://example.test',
+        AR_BRIDGE_TOKEN: 'ar_brg_fd_override',
+      },
+    )
+    expect(overridden.mode).toBe('watch')
+    if (overridden.mode === 'watch') {
+      expect(overridden.config.frontdeskTimeoutMs).toBe(240_000)
+      expect(overridden.config.frontdeskIdleStallMs).toBe(90_000)
+    }
+
+    const baseConfig: WatchConfig = {
+      url: 'https://example.test',
+      token: 'ar_brg_role_env',
+      agentId: 'role-agent',
+      workDir: os.tmpdir(),
+      runner: 'agy',
+      mode: 'dual',
+      pollIntervalMs: 3_000,
+      leaseTtlSeconds: 300,
+      once: false,
+      maxConcurrentRuns: 3,
+      runTimeoutMs: 1_800_000,
+      frontdeskTimeoutMs: 0,
+      frontdeskIdleStallMs: 300_000,
+      agySkipPermissions: true,
+      agyNoServer: false,
+      smartStartupSeed: false,
+    }
+    const project: Project = {
+      id: 'prj_role_env',
+      containerId: 'bid-delivery-v1',
+      subject: 'sub_role_env',
+      title: 'Role Env Project',
+      status: 'open',
+      workflowMode: 'direct',
+      deliveryReleaseMode: 'auto',
+      paymentStatus: 'unpaid',
+      uploadUnlocked: true,
+      studioStatus: null,
+      usageSummary: null,
+      currentStageId: 'intake',
+      intakeData: {},
+      mountedVaultProfileId: null,
+      claimedBy: null,
+      leaseExpiresAt: null,
+      activeHoldId: null,
+      lastEventSeq: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+    const baseReq: RunnerTurnRequest = {
+      project,
+      sandboxDir: os.tmpdir(),
+      promptFile: path.join(os.tmpdir(), 'prompt.md'),
+      promptText: 'hi',
+      conversationId: null,
+      reason: 'customer_events',
+      newCustomerEvents: [],
+      lastEventSeq: 1,
+      signal: new AbortController().signal,
+    }
+
+    const fdCmd = buildAgyWarmFrontdeskCommand(baseConfig, { ...baseReq, lane: 'frontdesk' })
+    expect(fdCmd.env.AR_COORD_ROLE).toBe('frontdesk')
+    expect(fdCmd.env.AR_COORD_GUARD_ENABLED).toBe('1')
+    expect(fdCmd.env.AR_FRONTDESK_SOLO_LIMIT_SEC).toBe('60')
+    expect(fdCmd.env.AR_FRONTDESK_SOLO_COOLDOWN_SEC).toBe('180')
+    expect(fdCmd.env.AR_SWARM_ROLE).toBeUndefined()
+
+    const workerCmd = buildRunnerCommand(baseConfig, { ...baseReq, lane: 'worker' })
+    expect(workerCmd.env.AR_COORD_ROLE).toBe('worker')
+    expect(workerCmd.env.AR_SWARM_ROLE).toBe('worker')
+  })
+
+  it('keeps an actively streaming Frontdesk turn alive past 180s and 600s with zero arbitrary wall-clock kill and writes .ar-coord-role.json', async () => {
+    const server = new InMemoryContainerServer({ bridgeToken: 'ar_brg_long_fd_600s' })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_long_fd', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Long Streaming Frontdesk Test',
+        summary: 'Verify turn survives >180s and >600s when streaming',
+      }),
+    })
+    expect(createRes.status).toBe(201)
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/messages`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_long_fd', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: '请深度分析需求并持续输出进展' }),
+    })
+
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-fd-long-600s-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    let observedMarker: Awaited<ReturnType<typeof readCoordRoleMarker>> = null
+    let runnerAbortedDuring660s = false
+    let activityPulseCount = 0
+    let turnStartedResolve!: () => void
+    const turnStarted = new Promise<void>((resolve) => {
+      turnStartedResolve = resolve
+    })
+
+    const daemon = new AgentWatchDaemon({
+      config: {
+        url: baseUrl,
+        token: 'ar_brg_long_fd_600s',
+        agentId: 'fd-long-agent',
+        workDir,
+        runner: 'agy',
+        mode: 'dual',
+        pollIntervalMs: 5_000,
+        leaseTtlSeconds: 300,
+        once: true,
+        maxConcurrentRuns: 2,
+        runTimeoutMs: 1_800_000,
+        frontdeskTimeoutMs: DEFAULT_FRONTDESK_TIMEOUT_MS,
+        frontdeskIdleStallMs: DEFAULT_FRONTDESK_IDLE_STALL_MS,
+        agySkipPermissions: true,
+        agyNoServer: true,
+        useSse: false,
+        useServer: false,
+        smartStartupSeed: false,
+        emitCoordinatorReceipts: false,
+      },
+      runnerExecutor: async (req) => {
+        observedMarker = await readCoordRoleMarker(req.sandboxDir)
+        turnStartedResolve()
+        // Simulate 11 streaming pulses spaced 60s apart = 660s total (>180s AND >600s!)
+        for (let i = 0; i < 11; i += 1) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 60_000)
+            req.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t)
+                runnerAbortedDuring660s = true
+                resolve()
+              },
+              { once: true },
+            )
+          })
+          if (req.signal.aborted) {
+            runnerAbortedDuring660s = true
+            return {
+              exitCode: 124,
+              conversationId: 'conv_aborted',
+              durationMs: 660_000,
+              timedOut: true,
+              errorMessage: 'unexpectedly aborted',
+            }
+          }
+          req.onActivity?.()
+          activityPulseCount += 1
+        }
+        return {
+          exitCode: 0,
+          conversationId: 'conv_long_ok',
+          durationMs: 660_000,
+          responseText: '660s streaming turn completed cleanly.',
+        }
+      },
+    })
+
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    })
+
+    const pollPromise = daemon.pollOnce()
+    await turnStarted
+
+    // Advance virtual time in 60s steps to 660s (>180s and >600s)
+    for (let step = 0; step < 11; step += 1) {
+      await vi.advanceTimersByTimeAsync(60_000)
+    }
+
+    vi.useRealTimers()
+    await pollPromise
+    await daemon.waitForIdle()
+    await daemon.stop()
+
+    expect(observedMarker).toEqual({
+      version: 1,
+      role: 'frontdesk',
+      projectId: project.id,
+      limitSec: 60,
+      cooldownSec: 180,
+    })
+    expect(runnerAbortedDuring660s).toBe(false)
+    expect(activityPulseCount).toBe(11)
+
+    const state = await readWatchState(workDir, project.id)
+    expect(state?.lastRunStatus).toBe('ok')
+    expect(state?.frontdeskConversationId).toBe('conv_long_ok')
+  })
+
+  it('keeps real warm Frontdesk child alive across multiple idleStallMs intervals while streaming frames, and aborts cleanly on true silent stall', async () => {
+    const server = new InMemoryContainerServer({ bridgeToken: 'ar_brg_real_stall' })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-fd-real-stall-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    // Mock warm `agy` stream-json CLI script supporting both streaming mode and silent-hang mode
+    const mockScript = path.join(workDir, 'mock-warm-agy.mjs')
+    await writeFile(
+      mockScript,
+      `import readline from 'node:readline';
+const mode = process.env.MOCK_FD_MODE || 'stream';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  if (mode === 'hang') {
+    // True silent deadlock: emit ZERO stdout/stderr forever
+    return;
+  }
+  let count = 0;
+  const iv = setInterval(() => {
+    count += 1;
+    process.stdout.write(JSON.stringify({
+      event: 'step_update',
+      conversation_id: 'conv_stream_alive',
+      step_update: { step_index: count, thinking_delta: 'working step ' + count }
+    }) + '\\n');
+    if (count >= 7) {
+      clearInterval(iv);
+      process.stdout.write(JSON.stringify({
+        event: 'result',
+        result: { conversation_id: 'conv_stream_alive', status: 'SUCCESS', response: 'Done after 7 frames.' }
+      }) + '\\n');
+    }
+  }, 60);
+});
+`,
+      'utf8',
+    )
+
+    const wrapperPath =
+      process.platform === 'win32'
+        ? path.join(workDir, 'mock-warm-agy.cmd')
+        : path.join(workDir, 'mock-warm-agy.sh')
+    if (process.platform === 'win32') {
+      await writeFile(wrapperPath, `@echo off\r\n"${process.execPath}" "${mockScript}"\r\n`, 'utf8')
+    } else {
+      await writeFile(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${mockScript}"\n`, {
+        encoding: 'utf8',
+        mode: 0o755,
+      })
+    }
+
+    // Case A: Streaming child emits frames every 60ms for ~420ms (> 2x idleStallMs=220ms) -> succeeds!
+    process.env.MOCK_FD_MODE = 'stream'
+    cleanups.push(() => {
+      delete process.env.MOCK_FD_MODE
+    })
+    const createStreamRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_stream_fd', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Streaming Warm Project', summary: 'Stream ok' }),
+    })
+    expect(createStreamRes.status).toBe(201)
+    const { project: projStream } = (await createStreamRes.json()) as { project: { id: string } }
+    await fetch(`${baseUrl}/api/container/v1/projects/${projStream.id}/messages`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_stream_fd', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: '请流式输出进度' }),
+    })
+
+    const daemonStream = new AgentWatchDaemon({
+      config: {
+        url: baseUrl,
+        token: 'ar_brg_real_stall',
+        agentId: 'fd-stream-real',
+        workDir,
+        runner: 'agy',
+        agyBin: wrapperPath,
+        mode: 'dual',
+        pollIntervalMs: 5_000,
+        leaseTtlSeconds: 300,
+        once: false,
+        maxConcurrentRuns: 2,
+        runTimeoutMs: 30_000,
+        frontdeskTimeoutMs: 0,
+        frontdeskIdleStallMs: 220,
+        agySkipPermissions: true,
+        agyNoServer: true,
+        useSse: false,
+        useServer: true,
+        smartStartupSeed: false,
+        emitCoordinatorReceipts: false,
+      },
+    })
+    cleanups.push(() => daemonStream.stop())
+
+    await daemonStream.pollOnce()
+    await daemonStream.waitForIdle()
+
+    const streamState = await readWatchState(workDir, projStream.id)
+    expect(streamState?.lastRunStatus).toBe('ok')
+    expect(streamState?.frontdeskConversationId).toBe('conv_stream_alive')
+    const streamMarker = await readCoordRoleMarker(getProjectSandboxDir(workDir, projStream.id))
+    expect(streamMarker?.role).toBe('frontdesk')
+    await daemonStream.stop()
+
+    // Case B: Silent hung child outputs ZERO bytes -> aborts cleanly after idleStallMs (250ms)
+    process.env.MOCK_FD_MODE = 'hang'
+    const createHangRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_hang_fd', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Hung Warm Project', summary: 'Zero output stall' }),
+    })
+    expect(createHangRes.status).toBe(201)
+    const { project: projHang } = (await createHangRes.json()) as { project: { id: string } }
+    await fetch(`${baseUrl}/api/container/v1/projects/${projHang.id}/messages`, {
+      method: 'POST',
+      headers: { 'X-Subject': 'sub_hang_fd', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: '这条会模拟进程彻底假死' }),
+    })
+
+    const daemonHang = new AgentWatchDaemon({
+      config: {
+        url: baseUrl,
+        token: 'ar_brg_real_stall',
+        agentId: 'fd-hang-real',
+        workDir,
+        runner: 'agy',
+        agyBin: wrapperPath,
+        mode: 'dual',
+        pollIntervalMs: 5_000,
+        leaseTtlSeconds: 300,
+        once: false,
+        maxConcurrentRuns: 2,
+        runTimeoutMs: 30_000,
+        frontdeskTimeoutMs: 0,
+        frontdeskIdleStallMs: 250,
+        agySkipPermissions: true,
+        agyNoServer: true,
+        useSse: false,
+        useServer: true,
+        smartStartupSeed: false,
+        emitCoordinatorReceipts: false,
+      },
+    })
+    cleanups.push(() => daemonHang.stop())
+
+    await daemonHang.pollOnce()
+    await daemonHang.waitForIdle()
+
+    const hangState = await readWatchState(workDir, projHang.id)
+    expect(hangState?.lastRunStatus).toBe('error')
+    expect(hangState?.lastError).toContain('Frontdesk stalled with zero output for 250ms')
+    await daemonHang.stop()
   })
 })

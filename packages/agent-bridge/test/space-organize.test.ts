@@ -136,7 +136,7 @@ describe('Agent Bridge MCP — container_space_organize & Direct Download Links'
       workDir,
     })
     expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(25)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(26)
 
     const mcp = createMcpHarness(tools)
     cleanups.push(() => mcp.close())

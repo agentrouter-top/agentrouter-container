@@ -1,6 +1,7 @@
 // Typed HTTPS + SSE client for the Agent Bridge Protocol (ABP v1).
 // Uses Node 24 native fetch + crypto — zero external HTTP/SSE dependencies.
 import { createHash } from 'node:crypto'
+import { z } from 'zod'
 import {
   ABP_PROTOCOL_VERSION,
   BridgeAgentProfileResponseSchema,
@@ -93,6 +94,18 @@ import {
   type ContainerCanvasFocusInput,
   type ContainerReportFeedbackInput,
 } from './tools-canvas-feedback.ts'
+import {
+  AckPlatformSignalResponseSchema,
+  EmitPlatformSignalResponseSchema,
+  ListPlatformSignalsResponseSchema,
+  PlatformSignalSchema,
+  type AckPlatformSignalRequest,
+  type AckPlatformSignalResponse,
+  type EmitPlatformSignalRequest,
+  type EmitPlatformSignalResponse,
+  type ListPlatformSignalsResponse,
+  type PlatformSignal,
+} from './tools-signals.ts'
 
 export class BridgeHttpError extends Error {
   readonly status: number
@@ -797,6 +810,188 @@ export class AgentBridgeClient {
       ? `/api/bridge/v1/projects/${encodeURIComponent(input.projectId)}/feedback`
       : '/api/bridge/v1/feedback'
     return this.requestJson('POST', endpoint, BridgeReportFeedbackResponseSchema, input)
+  }
+
+  async listSignals(
+    query: {
+      afterSeq?: number
+      topics?: string[]
+      status?: string[]
+      severity?: string[]
+      projectId?: string
+      limit?: number
+    } = {},
+  ): Promise<ListPlatformSignalsResponse> {
+    const params = new URLSearchParams()
+    if (query.afterSeq !== undefined) params.set('afterSeq', String(query.afterSeq))
+    if (query.topics && query.topics.length > 0) params.set('topics', query.topics.join(','))
+    if (query.status && query.status.length > 0) params.set('status', query.status.join(','))
+    if (query.severity && query.severity.length > 0) params.set('severity', query.severity.join(','))
+    if (query.projectId) params.set('projectId', query.projectId)
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/signals${qs ? `?${qs}` : ''}`,
+      ListPlatformSignalsResponseSchema,
+    )
+  }
+
+  async emitSignal(input: EmitPlatformSignalRequest): Promise<EmitPlatformSignalResponse> {
+    return this.requestJson(
+      'POST',
+      '/api/bridge/v1/signals',
+      EmitPlatformSignalResponseSchema,
+      input,
+    )
+  }
+
+  async ackSignal(
+    signalId: string,
+    input: AckPlatformSignalRequest = {},
+  ): Promise<AckPlatformSignalResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/signals/${encodeURIComponent(signalId)}/ack`,
+      AckPlatformSignalResponseSchema,
+      input,
+    )
+  }
+
+  async streamSignals(options: {
+    afterSeq?: number
+    topics?: string[]
+    status?: string[]
+    severity?: string[]
+    projectId?: string
+    signal?: AbortSignal
+    onSignal: (signal: PlatformSignal) => void | Promise<void>
+    onSignalUpdated?: (signal: PlatformSignal) => void | Promise<void>
+    onServerHello?: (info: Record<string, unknown>) => void | Promise<void>
+    onServerRestarting?: (info: { reason: string; retryMs: number }) => void | Promise<void>
+  }): Promise<void> {
+    const afterSeq = Math.max(0, Math.floor(options.afterSeq ?? 0))
+    const params = new URLSearchParams()
+    params.set('afterSeq', String(afterSeq))
+    params.set('cursor', String(afterSeq))
+    if (options.topics && options.topics.length > 0) {
+      params.set('topics', options.topics.join(','))
+    }
+    if (options.status && options.status.length > 0) {
+      params.set('status', options.status.join(','))
+    }
+    if (options.severity && options.severity.length > 0) {
+      params.set('severity', options.severity.join(','))
+    }
+    if (options.projectId) {
+      params.set('projectId', options.projectId)
+    }
+
+    const url = `${this.baseUrl}/api/bridge/v1/signals/stream?${params.toString()}`
+    const response = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: this.headers({
+        Accept: 'text/event-stream',
+        'Last-Event-ID': String(afterSeq),
+      }),
+      signal: options.signal,
+    })
+    if (!response.ok) {
+      await this.throwHttpError(response)
+    }
+    if (!response.body) {
+      return
+    }
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let eventName = 'message'
+    let dataLines: string[] = []
+
+    const flushFrame = async () => {
+      if (dataLines.length === 0) {
+        eventName = 'message'
+        return
+      }
+      const rawData = dataLines.join('\n')
+      const currentEvent = eventName
+      eventName = 'message'
+      dataLines = []
+
+      if (currentEvent === 'platform_signal' || currentEvent === 'message') {
+        const parsed = PlatformSignalSchema.parse(JSON.parse(rawData))
+        await options.onSignal(parsed)
+      } else if (currentEvent === 'platform_signal_updated' && options.onSignalUpdated) {
+        const parsed = PlatformSignalSchema.parse(JSON.parse(rawData))
+        await options.onSignalUpdated(parsed)
+      } else if (currentEvent === 'server_hello' && options.onServerHello) {
+        const parsed = JSON.parse(rawData) as Record<string, unknown>
+        await options.onServerHello(parsed)
+      } else if (currentEvent === 'server_restarting' && options.onServerRestarting) {
+        let reason = 'restarting'
+        let retryMs = 300
+        try {
+          const parsed = JSON.parse(rawData) as { reason?: unknown; retryMs?: unknown }
+          if (typeof parsed.reason === 'string' && parsed.reason.trim()) {
+            reason = parsed.reason.trim()
+          }
+          if (typeof parsed.retryMs === 'number' && Number.isFinite(parsed.retryMs) && parsed.retryMs > 0) {
+            retryMs = Math.floor(parsed.retryMs)
+          }
+        } catch {
+          // Use safe defaults
+        }
+        await options.onServerRestarting({ reason, retryMs })
+      }
+    }
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) {
+          this.recordTraffic(null, value.byteLength, 0)
+        }
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split(/\r?\n/)
+        buffer = lines.pop() ?? ''
+
+        for (const line of lines) {
+          if (line === '') {
+            await flushFrame()
+          } else if (line.startsWith(':')) {
+            // SSE keepalive comment
+          } else if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim()
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart())
+          }
+        }
+      }
+      await flushFrame()
+    } finally {
+      reader.releaseLock()
+    }
+  }
+
+  async postThreadMessage(
+    threadId: string,
+    input: {
+      body?: string
+      richBlocks?: unknown[]
+      authorRole?: 'operator' | 'platform_agent'
+      authorName?: string
+      threadStatus?: string
+      idempotencyKey?: string
+    },
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson(
+      'POST',
+      `/api/container/v1/threads/${encodeURIComponent(threadId)}/messages`,
+      z.record(z.string(), z.unknown()),
+      input,
+    )
   }
 
   /**
