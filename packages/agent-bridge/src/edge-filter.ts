@@ -101,9 +101,10 @@ export function sanitizeEdgeText(
       ' ',
     )
   } while (text !== prevText)
-  // Strip any remaining unclosed opening block or stray closing/opening tags
+  // Strip any remaining unclosed opening block, stray closing/opening tags, or truncated tag without `>`
   text = text.replace(/<(?:think|thought|workspace_hint|directory_index)\b[^>]*>[\s\S]*$/gi, ' ')
   text = text.replace(/<\/?(?:think|thought|workspace_hint|directory_index)\b[^>]*>/gi, ' ')
+  text = text.replace(/<\/?(?:think|thought|workspace_hint|directory_index)\b[^>]*$/gi, ' ')
 
   // 2. Redact secrets & tokens
   text = redactSecrets(text, options.secrets)

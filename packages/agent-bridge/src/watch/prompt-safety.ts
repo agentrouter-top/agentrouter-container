@@ -121,6 +121,7 @@ export function sanitizeWatchCustomerSummary(
   } while (text !== prevHintText)
   text = text.replace(/<(?:workspace_hint|directory_index)\b[^>]*>[\s\S]*$/gi, ' ')
   text = text.replace(/<\/?(?:workspace_hint|directory_index)\b[^>]*>/gi, ' ')
+  text = text.replace(/<\/?(?:workspace_hint|directory_index)\b[^>]*$/gi, ' ')
   text = text.trim()
   if (!text) return ''
 

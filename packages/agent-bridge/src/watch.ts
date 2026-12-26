@@ -3540,6 +3540,7 @@ export class AgentWatchDaemon {
             ...cur,
             conversationId: null,
             frontdeskConversationId: null,
+            lastIndexedFilesSignature: null,
             initialized: true,
           }),
           state,
@@ -4176,11 +4177,13 @@ export class AgentWatchDaemon {
             conversationId: nextConversationId,
             frontdeskConversationId:
               lane === 'frontdesk' ? nextConversationId : cur.frontdeskConversationId,
+            ...(compactSeedPromptText ? { lastIndexedFilesSignature: null } : {}),
             lastRunAt: new Date().toISOString(),
             lastRunStatus: 'error',
             lastError: errorText.slice(0, 500),
           }),
           state,
+          compactSeedPromptText ? { resetConversation: true } : undefined,
         )
         this.recordRetryBackoff(this.frontdeskRetryState, project.id)
 

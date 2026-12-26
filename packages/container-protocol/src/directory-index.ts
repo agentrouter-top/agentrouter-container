@@ -260,19 +260,40 @@ const PLAIN_TEXT_EXTS = new Set([
   '.xml', '.html', '.htm', '.css', '.js', '.mjs', '.ts', '.tsx', '.py', '.sql', '.toml', '.ini',
 ])
 
+const HAS_LONE_SURROGATE_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+const LONE_SURROGATE_G_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
+
+function stripLoneSurrogates(raw: string): string {
+  return HAS_LONE_SURROGATE_RE.test(raw) ? raw.replace(LONE_SURROGATE_G_RE, '') : raw
+}
+
+function sliceUtf16Safe(raw: string, maxCodeUnits: number): string {
+  if (raw.length <= maxCodeUnits) return raw
+  let end = Math.max(0, maxCodeUnits)
+  if (end > 0) {
+    const code = raw.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1
+    }
+  }
+  return raw.slice(0, end)
+}
+
 /** Extracts compound-aware lowercase extension (e.g. `.tar.gz`, `.docx`) or `(no-ext)`. */
 export function extractNormalizedExtension(filename: string): string {
-  const clean = String(filename ?? '').trim()
+  const clean = stripLoneSurrogates(String(filename ?? '').trim())
   if (!clean) return '(no-ext)'
-  const lower = clean.toLowerCase()
+  const tailLower = clean.slice(-8).toLowerCase()
   for (const compound of COMPOUND_ARCHIVE_EXTENSIONS) {
-    if (lower.length > compound.length && lower.endsWith(compound)) {
+    if (clean.length > compound.length && tailLower.endsWith(compound)) {
       return compound
     }
   }
-  const dot = lower.lastIndexOf('.')
-  if (dot <= 0 || dot === lower.length - 1) return '(no-ext)'
-  const ext = lower.slice(dot)
+  const dot = clean.lastIndexOf('.')
+  if (dot <= 0 || dot === clean.length - 1) return '(no-ext)'
+  const ext = clean.slice(dot).toLowerCase()
   if (ext.includes('/') || ext.includes('\\')) return '(no-ext)'
   return ext
 }
@@ -342,10 +363,11 @@ const NEEDS_NFKC_RE = /[^\x00-\x7F\u4E00-\u9FFF]/
  * `DirectoryIndex` version clustering and `upload-soft-hint.ts`.
  */
 export function normalizeVersionStem(basename: string): NormalizedVersionStem {
-  const clamped = String(basename ?? '').trim().slice(0, 260)
-  const extension = extractNormalizedExtension(clamped)
-  const rawBase =
-    extension === '(no-ext)' ? clamped : clamped.slice(0, clamped.length - extension.length)
+  const trimmed = stripLoneSurrogates(String(basename ?? '').trim())
+  const extension = extractNormalizedExtension(trimmed)
+  const rawBaseFull =
+    extension === '(no-ext)' ? trimmed : trimmed.slice(0, trimmed.length - extension.length)
+  const rawBase = sliceUtf16Safe(rawBaseFull, 260)
 
   const normalized = NEEDS_NFKC_RE.test(rawBase) ? rawBase.normalize('NFKC') : rawBase
   let working = normalized.toLowerCase().trim()
@@ -429,14 +451,15 @@ export function normalizeVersionStem(basename: string): NormalizedVersionStem {
 // ---- Prompt-Injection-Proof Label Escaping & Bounded Formatting ------------------------------------------
 
 const UNSAFE_CONTROL_AND_BIDI_RE =
-  /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2066-\u2069\uFEFF]+/g
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]+/g
 
 /**
  * Neutralizes untrusted customer-controlled filenames/folder names before interpolation:
- * mathematically eliminates `<`, `>`, newlines, BiDi overrides, control chars, backticks, pipes, quotes.
+ * mathematically eliminates `<`, `>`, newlines, BiDi overrides, zero-width/control chars,
+ * lone UTF-16 surrogates, backticks, pipes, and quotes.
  */
 export function escapeUntrustedIndexLabel(raw: string, maxCodePoints = 36): string {
-  const cleaned = String(raw ?? '')
+  const cleaned = stripLoneSurrogates(String(raw ?? ''))
     .replace(UNSAFE_CONTROL_AND_BIDI_RE, ' ')
     .replace(/</g, '‹')
     .replace(/>/g, '›')
@@ -477,7 +500,7 @@ function buildGreedyItemLine(
   maxLineChars: number,
   tailFormatter?: (omittedCount: number) => string,
 ): string {
-  if (prefix.length >= maxLineChars) return prefix.slice(0, maxLineChars)
+  if (prefix.length >= maxLineChars) return sliceUtf16Safe(prefix, maxLineChars)
   if (items.length === 0) return prefix
   let line = prefix
   let included = 0
@@ -653,7 +676,7 @@ export function formatDirectoryIndexPromptBlock(
   let output = `${lines.join('\n')}${CLOSING}`
   if (output.length > MAX_CHARS) {
     const allowedBodyLen = Math.max(0, MAX_CHARS - CLOSING.length)
-    output = `${lines.join('\n').slice(0, allowedBodyLen).trimEnd()}${CLOSING}`
+    output = `${sliceUtf16Safe(lines.join('\n'), allowedBodyLen).trimEnd()}${CLOSING}`
   }
   return output
 }

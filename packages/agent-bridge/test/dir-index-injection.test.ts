@@ -279,6 +279,107 @@ describe('Directory Index Bridge Injection, Smart Gating, < 3 KB summaryOnly & R
     const wsClose = '前文。<directory_index schema="v1">hidden</directory_index >保留后文！'
     expect(sanitizeEdgeText(wsClose)).toBe('前文。 保留后文！')
     expect(sanitizeWatchCustomerSummary(wsClose)).toBe('前文。 保留后文！')
+
+    // Round 1 P1-3 regression: truncated unclosed opening/closing tag without `>` must be stripped
+    const truncatedOpen = 'Safe <directory_index schema="v1" sig="abc'
+    expect(sanitizeEdgeText(truncatedOpen)).toBe('Safe')
+    expect(sanitizeWatchCustomerSummary(truncatedOpen)).toBe('Safe')
+    expect(sanitizeEdgeText('Safe </directory_index')).toBe('Safe')
+    expect(sanitizeWatchCustomerSummary('Safe </directory_index')).toBe('Safe')
+  })
+
+  it('clears lastIndexedFilesSignature even when /compact seed turn fails mid-turn with a partial conversationId (Round 1 P1-4)', async () => {
+    const server = new InMemoryContainerServer({ bridgeToken: 'ar_brg_compact_p14' })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const subject = 'sub_compact_p14'
+    const { project } = (await (
+      await fetch(`${baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+        body: JSON.stringify({ title: 'Compact Mid-Turn Failure Project' }),
+      })
+    ).json()) as { project: { id: string } }
+
+    await uploadProjectFile(baseUrl, project.id, subject, '01-规范/doc.txt', 'hello')
+
+    const workDir = await makeTempDir('ar-compact-p14-')
+    const prompts: string[] = []
+    let turnNum = 0
+    const daemon = new AgentWatchDaemon({
+      config: {
+        url: baseUrl,
+        token: 'ar_brg_compact_p14',
+        agentId: 'agent-p14',
+        workDir,
+        runner: 'custom',
+        mode: 'dual',
+        workspaceMode: 'cloud_mcp',
+        pollIntervalMs: 1_000,
+        leaseTtlSeconds: 120,
+        once: true,
+        maxConcurrentRuns: 1,
+        maxConcurrentFrontdesk: 1,
+        maxConcurrentWorkers: 1,
+        runTimeoutMs: 30_000,
+        frontdeskTimeoutMs: 30_000,
+        agySkipPermissions: true,
+        agyNoServer: true,
+        useServer: false,
+        useSse: false,
+        smartStartupSeed: false,
+        emitCoordinatorReceipts: false,
+        logFile: '',
+      },
+      baseRetryMs: 1,
+      logToStdout: false,
+      runnerExecutor: async (req) => {
+        turnNum += 1
+        prompts.push(req.promptText)
+        if (turnNum === 1) {
+          return { exitCode: 0, conversationId: 'conv_initial', durationMs: 5 }
+        }
+        if (turnNum === 2) {
+          // Simulate /compact seed turn failing mid-turn AFTER emitting a new partial conversationId
+          return {
+            exitCode: 1,
+            conversationId: 'conv_compact_partial_fail',
+            durationMs: 5,
+            errorMessage: 'mid-compact crash',
+          }
+        }
+        return { exitCode: 0, conversationId: req.conversationId ?? 'conv_recovered', durationMs: 5 }
+      },
+    })
+    cleanups.push(() => daemon.stop())
+
+    // Turn 1: initial turn commits lastIndexedFilesSignature
+    await daemon.pollOnce({ waitForRuns: true })
+    expect(prompts[0]).toContain('<directory_index schema="v1"')
+    expect((await readWatchState(workDir, project.id))?.lastIndexedFilesSignature).toMatch(/^[a-f0-9]{24}$/)
+
+    // Turn 2: /compact fails mid-turn with partial new conversationId -> signature MUST be cleared!
+    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+      body: JSON.stringify({ body: '/compact' }),
+    })
+    await daemon.pollOnce({ waitForRuns: true })
+    const stateAfterFailedCompact = await readWatchState(workDir, project.id)
+    expect(stateAfterFailedCompact?.frontdeskConversationId).toBe('conv_compact_partial_fail')
+    expect(stateAfterFailedCompact?.lastIndexedFilesSignature ?? null).toBeNull()
+
+    // Turn 3: next regular message on the new session MUST receive <directory_index> even though files didn't change!
+    await new Promise((r) => setTimeout(r, 15))
+    await daemon.pollOnce({ waitForRuns: true }) // retries /compact cleanly
+    await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': subject },
+      body: JSON.stringify({ body: '继续分析文件' }),
+    })
+    await daemon.pollOnce({ waitForRuns: true })
+    expect(prompts[prompts.length - 1]).toContain('<directory_index schema="v1"')
   })
 
   it('neutralizes adversarial prompt-injection filenames end-to-end in AgentWatchDaemon prompt (RT-1)', async () => {
@@ -449,5 +550,59 @@ describe('Directory Index Bridge Injection, Smart Gating, < 3 KB summaryOnly & R
     expect(detailed.directoryIndex.exactDuplicates.groups).toHaveLength(25)
     expect(detailed.directoryIndex.versionClusters.clusters).toHaveLength(25)
     expect(detailed.directoryIndex.flaggedNonDocOrLarge.topItems).toHaveLength(20)
+
+    // Round 1 P1-2 regression: 100 files across 10 long Chinese dot-in-title filenames MUST stay < 3,072 bytes & keep directoryIndex!
+    const dotTitleFiles: SandboxFile[] = Array.from({ length: 100 }, (_, i) => {
+      const idx = i % 10
+      const name = `${idx}.关于南方电网广东广州供电局2026年度智能配网自动化终端设备采购招标项目技术规范补充说明汇总清单及实施细则正式通知书甲乙丙丁戊己庚辛壬癸_${idx}`
+      return {
+        id: `fil_dot_${String(i).padStart(3, '0')}`,
+        projectId: 'prj_dot_title',
+        subject: 'sub_dot',
+        area: 'inputs',
+        path: `${longCjkDir}/${name}`,
+        filename: name,
+        mimeType: 'application/octet-stream',
+        bytes: 64_000 + i,
+        sha256: sha(`dot_${i}`),
+        uploadedBy: 'customer',
+        createdAt: '2026-12-25T08:00:00.000Z',
+        updatedAt: '2026-12-25T08:00:00.000Z',
+      }
+    })
+    const dotSig = createHash('sha256')
+      .update(buildDirectoryIndexSignaturePayload(dotTitleFiles))
+      .digest('hex')
+      .slice(0, 24)
+    const dotDirIdx = assembleDirectoryIndex({
+      files: dotTitleFiles,
+      filesSignature: dotSig,
+      classifyBucket: () => 'input',
+    })
+    const dotClient = {
+      getProjectSpaces: async (): Promise<BridgeProjectSpacesResponse> => ({
+        projectId: 'prj_dot_title',
+        ownerSubject: 'sub_dot',
+        sharedStudio: [],
+        sharedCustomer: [],
+        projectFiles: dotTitleFiles,
+        externalRefs: [],
+        directoryIndex: dotDirIdx,
+      }),
+    } as unknown as AgentBridgeClient
+    const dotTools = createBridgeTools({
+      client: dotClient,
+      heartbeats: new HeartbeatManager(dotClient),
+      workDir,
+    })
+    const dotSummary = (await dotTools
+      .find((t) => t.name === 'container_space_list')!
+      .execute({ projectId: 'prj_dot_title', summaryOnly: true })) as Record<string, unknown>
+    expect(Buffer.byteLength(JSON.stringify(dotSummary), 'utf8')).toBeLessThan(
+      DIR_INDEX_LIMITS.SUMMARY_ONLY_MAX_BYTES,
+    )
+    expect((dotSummary.directoryIndex as { filesSignature: string } | undefined)?.filesSignature).toBe(
+      dotSig,
+    )
   })
 })

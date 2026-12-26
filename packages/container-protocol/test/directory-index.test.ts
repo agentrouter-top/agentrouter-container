@@ -203,6 +203,46 @@ describe('DirectoryIndex Protocol Schemas, Stem Normalization & Prompt-Injection
     expect(Array.from(emojiLabel).length).toBeLessThanOrEqual(10)
     expect(emojiLabel).not.toContain('\uFFFD')
 
+    // Round 1 P1-1 regression: surrogate boundary clamping, >260-char extension preservation, U+2060/U+00AD & lone surrogate stripping
+    const loneSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+    const boundaryEmoji = normalizeVersionStem(`${'a'.repeat(259)}🚀`)
+    expect(loneSurrogateRe.test(boundaryEmoji.stem)).toBe(false)
+    expect(boundaryEmoji.stem.length).toBe(259)
+
+    const longExtEmojiFile = makeIndexableFile({
+      id: 'fil_surr_1',
+      path: `${'a'.repeat(250)}.${'x'.repeat(8)}🚀`,
+      filename: `${'a'.repeat(250)}.${'x'.repeat(8)}🚀`,
+      sha256: '5'.repeat(64),
+    })
+    const longExeFile = makeIndexableFile({
+      id: 'fil_long_exe',
+      path: `${'a'.repeat(260)}_installer.exe`,
+      filename: `${'a'.repeat(260)}_installer.exe`,
+      bytes: 1024,
+      sha256: '6'.repeat(64),
+    })
+    const zwFile = makeIndexableFile({
+      id: 'fil_zw',
+      path: `dir/name\u2060\u00AD\uD83Dmid.pdf`,
+      filename: `name\u2060\u00AD\uD83Dmid.pdf`,
+      sha256: '7'.repeat(64),
+    })
+    const p1Idx = assembleDirectoryIndex({
+      files: [longExtEmojiFile, longExeFile, zwFile],
+      filesSignature: '1234567890abcdef12345678',
+      classifyBucket: () => 'input',
+    })
+    expect(p1Idx.flaggedNonDocOrLarge.countsByReason.installer_or_executable).toBe(1)
+    const p1Block = formatDirectoryIndexPromptBlock(p1Idx)!
+    expect(loneSurrogateRe.test(p1Block)).toBe(false)
+    expect(p1Block).not.toContain('\u2060')
+    expect(p1Block).not.toContain('\u00AD')
+    expect(escapeUntrustedIndexLabel('a\u2060b\u00ADc\uD83Dd\uDE80e')).toBe('a b cde')
+    // Repeated lone-surrogate stripping must have zero regex lastIndex drift
+    expect(escapeUntrustedIndexLabel('\uD83Dfirst')).toBe('first')
+    expect(escapeUntrustedIndexLabel('\uD83Dsecond')).toBe('second')
+
     // Objectivity check: zero subjective business verdicts (RT-6)
     for (const forbidden of ['核心标书', '建议采用', '已废弃', '必须跳过']) {
       expect(block).not.toContain(forbidden)

@@ -839,7 +839,12 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
               }
             }
 
-            // Extreme CJK long-path stress fallback: trim verbose display paths while keeping all exact counts < 3 KB
+            // Extreme CJK long-path / dot-in-title stress fallback: trim verbose extension, folder & path
+            // labels while preserving exact numeric counts + `directoryIndex` strictly < 3 KB UTF-8.
+            const trimmedExtensions = byExtension.map((e) => ({
+              ...e,
+              extension: escapeUntrustedIndexLabel(e.extension, 16),
+            }))
             const trimmedFolders = byFolder.map((f) => ({
               ...f,
               folder: escapeUntrustedIndexLabel(f.folder, 24),
@@ -848,12 +853,21 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
               ...item,
               path: escapeUntrustedIndexLabel(item.path, 28),
             }))
-            for (const listCap of [10, 6, 3, 1]) {
+            const compactDirIndex = buildCompactDirectoryIndexSummary(rawDirectoryIndex, 0)
+            for (const [extCap, listCap] of [
+              [10, 10],
+              [10, 6],
+              [6, 3],
+              [3, 1],
+              [3, 0],
+              [0, 0],
+            ] as const) {
               const compactCandidate = {
                 ...baseSummary,
+                byExtension: trimmedExtensions.slice(0, extCap),
                 byFolder: trimmedFolders.slice(0, listCap),
                 largestFiles: trimmedLargest.slice(0, listCap),
-                directoryIndex: buildCompactDirectoryIndexSummary(rawDirectoryIndex, 0),
+                directoryIndex: compactDirIndex,
               }
               if (Buffer.byteLength(JSON.stringify(compactCandidate), 'utf8') < MAX_SUMMARY_BYTES) {
                 return compactCandidate
