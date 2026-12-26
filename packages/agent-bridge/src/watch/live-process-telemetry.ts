@@ -169,6 +169,23 @@ export function sanitizeHonestTaskName(
 }
 
 /**
+ * Normalize raw CLI / MCP tool names by stripping namespace prefixes such as
+ * `default_api:`, `functions.`, and `mcp_<serverName>_` before matching.
+ */
+export function normalizeCliToolName(toolName: string | null | undefined): string {
+  let raw = String(toolName ?? '').trim().toLowerCase()
+  if (!raw) return ''
+  let prev = ''
+  while (raw !== prev) {
+    prev = raw
+    raw = raw.replace(/^(?:default_api:|functions\.)/i, '')
+    raw = raw.replace(/^mcp_[a-z0-9_-]+_(?=container_)/i, '')
+    raw = raw.replace(/^mcp_[a-z0-9-]+_/i, '')
+  }
+  return raw.trim()
+}
+
+/**
  * Derive a concise 4–7 char reassuring live runtime action verb for the A3-L1 console.
  */
 export function mapToolCallToShortActionVerb(
@@ -180,7 +197,7 @@ export function mapToolCallToShortActionVerb(
   if (state === 'waiting') return '等待回执中…'
   if (state === 'thinking') return '思考推演中…'
 
-  const raw = String(toolName ?? '').trim().toLowerCase()
+  const raw = normalizeCliToolName(toolName)
   if (!raw) return '思考推演中…'
 
   if (raw === 'send_message' || raw === 'message_subagent' || raw === 'post_message') {
@@ -263,7 +280,7 @@ export function resolveRuntimePrimitive(
   args?: Record<string, unknown>,
   fallback: BackgroundTaskPrimitive = 'agent',
 ): BackgroundTaskPrimitive {
-  const raw = String(toolName ?? '').trim().toLowerCase()
+  const raw = normalizeCliToolName(toolName)
   if (raw === 'swarm' || raw === 'post_message' || raw === 'read_board' || raw === 'swarm_wait') {
     return 'swarm'
   }
@@ -284,7 +301,7 @@ export function resolveProcessEventKind(
   toolName: string | null | undefined,
   args?: Record<string, unknown>,
 ): ProcessEventKind | undefined {
-  const raw = String(toolName ?? '').trim().toLowerCase()
+  const raw = normalizeCliToolName(toolName)
   if (!raw) return undefined
 
   if (raw === 'container_canvas_focus') return 'canvas_focus'

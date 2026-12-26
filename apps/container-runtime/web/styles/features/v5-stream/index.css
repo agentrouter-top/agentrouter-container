@@ -179,6 +179,7 @@
 }
 .v5-p-glyph { width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .v5-p-line { display: flex; align-items: baseline; gap: 5px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.v5-p-ctx { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .v5-spin-svg { width: 12px; height: 12px; display: block; animation: v5SpinArc 1.15s linear infinite; will-change: transform; }
 @keyframes v5SpinArc { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
@@ -209,7 +210,19 @@
 .v5-g-dot { width: 5px; height: 5px; border-radius: 50%; background: #9A96A8; display: inline-block; }
 .v5-p-row.st-done .v5-p-verb { color: #524E63; font-weight: 560; flex-shrink: 0; }
 .v5-p-row.st-done .v5-p-dur { font-family: var(--v5-font-mono, var(--font-mono)); font-variant-numeric: tabular-nums; font-size: 10.8px; font-weight: 600; color: #524E63; flex-shrink: 0; }
-.v5-p-row.st-done .v5-p-ctx { color: #848094; font-size: 11.2px; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.v5-p-row.st-done .v5-p-ctx { color: #848094; font-size: 11.2px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.v5-g-elide { font-family: var(--v5-font-mono, var(--font-mono)); font-size: 11px; line-height: 1; color: #9690A8; }
+.v5-p-row.st-elided { font-size: 11px; color: #9690A8; font-variant-numeric: tabular-nums; }
+.v5-p-row.st-elided .v5-p-elided-txt {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #9690A8;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
 .v5-p-doc-link {
   appearance: none;
   border: 0;
@@ -236,11 +249,11 @@
   display: inline-block;
 }
 .v5-p-row.st-warn .v5-p-verb { color: #824D10; font-weight: 600; flex-shrink: 0; }
-.v5-p-row.st-warn .v5-p-ctx { color: #8A7A65; font-size: 11.2px; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.v5-p-row.st-warn .v5-p-ctx { color: #8A7A65; font-size: 11.2px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 
 .v5-g-cross { font-family: var(--v5-font-mono, var(--font-mono)); font-size: 10.8px; font-weight: 700; line-height: 1; color: var(--v5-fault, #B84A58); }
 .v5-p-row.st-fault .v5-p-verb { color: var(--v5-fault-ink, #8D323E); font-weight: 600; flex-shrink: 0; }
-.v5-p-row.st-fault .v5-p-ctx { color: var(--v5-fault-ctx, #8E7579); font-size: 11.2px; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.v5-p-row.st-fault .v5-p-ctx { color: var(--v5-fault-ctx, #8E7579); font-size: 11.2px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .v5-p-retry-sep { color: #C6B9BC; flex-shrink: 0; }
 .v5-p-retry-link {
   appearance: none;

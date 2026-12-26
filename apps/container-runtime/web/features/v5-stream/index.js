@@ -28,7 +28,20 @@ import { createR1InlineRating } from './r1-inline-rating.js'
 import { createS2dStream } from './s2d-stream.js'
 import { createSseWhisperBar } from './sse-whisper-bar.js'
 
-function hasRunningProcessRow(rowsById) {
+function collectRunningTraceRows(turnTracesById) {
+  const out = []
+  if (!turnTracesById || typeof turnTracesById !== 'object') return out
+  for (const trace of Object.values(turnTracesById)) {
+    if (!trace || !Array.isArray(trace.rows)) continue
+    for (const row of trace.rows) {
+      if (row && row.status === 'running') out.push(row)
+    }
+  }
+  return out
+}
+
+function hasRunningProcessRow(rowsById, turnTracesById) {
+  if (collectRunningTraceRows(turnTracesById).length > 0) return true
   if (!rowsById || typeof rowsById !== 'object') return false
   for (const row of Object.values(rowsById)) {
     if (row && row.status === 'running') return true
@@ -37,6 +50,13 @@ function hasRunningProcessRow(rowsById) {
 }
 
 function deriveHeartbeatMessage(s = state) {
+  const runningTraceRows = collectRunningTraceRows(s.s2dTurnTracesById)
+  if (runningTraceRows.length > 0) {
+    const row = runningTraceRows[runningTraceRows.length - 1]
+    const ctx = row.summary || row.target || ''
+    if (ctx) return `${row.verb || '正在处理'} · ${ctx}`
+    if (row.verb) return `${row.verb}…`
+  }
   const order = Array.isArray(s.s2dProcessRowOrder) ? s.s2dProcessRowOrder : []
   for (let i = order.length - 1; i >= 0; i -= 1) {
     const row = s.s2dProcessRowsById?.[order[i]]
@@ -53,6 +73,10 @@ function deriveHeartbeatMessage(s = state) {
 }
 
 function deriveHeartbeatStartTime(s = state) {
+  const runningTraceRows = collectRunningTraceRows(s.s2dTurnTracesById)
+  for (const row of runningTraceRows) {
+    if (row.startedAt) return row.startedAt
+  }
   const order = Array.isArray(s.s2dProcessRowOrder) ? s.s2dProcessRowOrder : []
   for (let i = 0; i < order.length; i += 1) {
     const row = s.s2dProcessRowsById?.[order[i]]
@@ -164,7 +188,7 @@ export function createV5StreamDock({
       getIsSending() ||
         state.awaitingFrontdesk ||
         state.studioStatus?.state === 'running' ||
-        hasRunningProcessRow(state.s2dProcessRowsById),
+        hasRunningProcessRow(state.s2dProcessRowsById, state.s2dTurnTracesById),
     )
   }
 
@@ -329,6 +353,20 @@ export function createV5StreamDock({
     const nowIso = new Date(nowFn()).toISOString()
 
     // Patch any currently running S2-D process row(s) IN-PLACE to crimson interrupted fault with `点击重试`
+    if (state.s2dTurnTracesById && typeof state.s2dTurnTracesById === 'object') {
+      for (const trace of Object.values(state.s2dTurnTracesById)) {
+        if (!trace || !Array.isArray(trace.rows)) continue
+        for (const row of trace.rows) {
+          if (row && row.status === 'running') {
+            row.status = 'failed'
+            row.verb = '本轮生成已停止'
+            row.summary = '已由用户中断，可点击重试继续'
+            row.resumable = true
+            row.updatedAt = nowIso
+          }
+        }
+      }
+    }
     if (state.s2dProcessRowsById && typeof state.s2dProcessRowsById === 'object') {
       for (const row of Object.values(state.s2dProcessRowsById)) {
         if (row && row.status === 'running') {
@@ -419,12 +457,13 @@ export function createV5StreamDock({
     const running = isEngineRunning()
     const queued = getQueuedMessagesForProject(pid, state.queuedMessages)
 
-    // Sync S2-D pure-white stream (in-place process rows keyed by eventId)
+    // Sync S2-D pure-white stream (pre-folded `turn_trace` primary + legacy in-place process rows)
     s2dStream?.sync({
       projectId: pid,
       events: state.events,
       processRowsById: state.s2dProcessRowsById,
       processRowOrder: state.s2dProcessRowOrder,
+      turnTracesById: state.s2dTurnTracesById,
       failedMessages: getFailedMessages(),
     })
 
