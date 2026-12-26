@@ -283,9 +283,10 @@
             "apps/container-runtime/server/business-sync.ts",
             "apps/container-runtime/test/telemetry.test.ts",
             "apps/container-runtime/test/signal-bus.test.ts",
-            "apps/container-runtime/test/mcp-canvas-feedback.test.ts"
+            "apps/container-runtime/test/mcp-canvas-feedback.test.ts",
+            "apps/container-runtime/test/a2a-signal-reply.test.ts"
           ],
-          "testCmd": "npx vitest run apps/container-runtime/test/telemetry.test.ts apps/container-runtime/test/signal-intake.test.ts apps/container-runtime/test/signal-bus.test.ts apps/container-runtime/test/mcp-canvas-feedback.test.ts"
+          "testCmd": "npx vitest run apps/container-runtime/test/telemetry.test.ts apps/container-runtime/test/signal-intake.test.ts apps/container-runtime/test/signal-bus.test.ts apps/container-runtime/test/mcp-canvas-feedback.test.ts apps/container-runtime/test/a2a-signal-reply.test.ts"
         },
         {
           "id": "server-facades",

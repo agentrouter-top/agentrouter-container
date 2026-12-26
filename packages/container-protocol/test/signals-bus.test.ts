@@ -9,6 +9,9 @@ import {
   EmitPlatformSignalResponseSchema,
   ITERATION_DISPATCH_STAGES,
   ListPlatformSignalsResponseSchema,
+  MAX_A2A_AUTO_HOPS,
+  PLATFORM_MESSAGE_AUDIENCES,
+  PLATFORM_NOTIFY_CUSTOMER_POLICIES,
   PLATFORM_SIGNAL_ACTOR_ROLES,
   PLATFORM_SIGNAL_SEVERITIES,
   PLATFORM_SIGNAL_SOURCES,
@@ -16,12 +19,21 @@ import {
   PLATFORM_THREAD_AUTHOR_ROLES,
   PLATFORM_THREAD_KINDS,
   PLATFORM_THREAD_STATUSES,
+  PlatformDeliveryPolicySchema,
+  PlatformMessageAudienceSchema,
+  PlatformNotifyCustomerPolicySchema,
   PlatformSignalSchema,
   PlatformSignalSeveritySchema,
   PlatformSignalTopicSchema,
   PlatformThreadMessageSchema,
   PlatformThreadSchema,
   PostPlatformThreadMessageRequestSchema,
+  ProjectPlatformThreadDetailResponseSchema,
+  ProjectPlatformThreadsListResponseSchema,
+  ReplyPlatformSignalRequestSchema,
+  ReplyPlatformSignalResponseSchema,
+  ReplyProjectPlatformThreadRequestSchema,
+  ReplyProjectPlatformThreadResponseSchema,
   STATUS_TIMELINE_STATES,
   SafeRichImageUrlSchema,
   SafeRichJumpHrefSchema,
@@ -57,6 +69,7 @@ describe('container-protocol signals-bus schemas', () => {
     expect(CANONICAL_PLATFORM_SIGNAL_TOPICS).toEqual([
       'user.feedback',
       'platform.thread_message',
+      'platform.agent_reply',
       'owner.iteration_request',
       'ops.supply_alert',
       'project.lifecycle',
@@ -86,6 +99,7 @@ describe('container-protocol signals-bus schemas', () => {
     expect(PLATFORM_SIGNAL_SEVERITIES).toEqual(['critical', 'high', 'medium', 'low', 'info'])
     expect(PLATFORM_SIGNAL_STATUSES).toEqual(['pending', 'acked', 'resolved'])
     expect(PLATFORM_SIGNAL_SOURCES).toContain('rating_inline')
+    expect(PLATFORM_SIGNAL_SOURCES).toContain('bridge_cli')
     expect(PLATFORM_SIGNAL_ACTOR_ROLES).toContain('platform_agent')
 
     const validSignal = PlatformSignalSchema.parse({
@@ -343,7 +357,13 @@ describe('container-protocol signals-bus schemas', () => {
 
     expect(PLATFORM_THREAD_KINDS).toHaveLength(6)
     expect(PLATFORM_THREAD_STATUSES).toHaveLength(5)
-    expect(PLATFORM_THREAD_AUTHOR_ROLES).toHaveLength(4)
+    expect(PLATFORM_THREAD_AUTHOR_ROLES).toEqual([
+      'user',
+      'project_agent',
+      'platform_agent',
+      'operator',
+      'system',
+    ])
   })
 
   it('validates Signal & Thread API request/response DTO defaults and refinements', () => {
@@ -398,5 +418,166 @@ describe('container-protocol signals-bus schemas', () => {
     expect(
       ListPlatformSignalsResponseSchema.parse({ signals: [sig], lastSeq: 7 }).hasMore,
     ).toBe(false)
+  })
+
+  it('validates A2A bidirectional reply schemas, audience defaults, and MAX_A2A_AUTO_HOPS ceiling', () => {
+    expect(MAX_A2A_AUTO_HOPS).toBe(3)
+    expect(PLATFORM_MESSAGE_AUDIENCES).toEqual(['all', 'user_visible', 'agent_only'])
+    expect(PLATFORM_NOTIFY_CUSTOMER_POLICIES).toEqual([
+      'when_idle',
+      'next_turn',
+      'internal_only',
+    ])
+    expect(PlatformMessageAudienceSchema.parse('agent_only')).toBe('agent_only')
+    expect(PlatformNotifyCustomerPolicySchema.parse('when_idle')).toBe('when_idle')
+
+    const defaultPolicy = PlatformDeliveryPolicySchema.parse({})
+    expect(defaultPolicy).toEqual({
+      notifyCustomer: 'next_turn',
+      expectAgentReply: false,
+      hopCount: 0,
+      maxAutoHops: 3,
+    })
+    expect(PlatformDeliveryPolicySchema.safeParse({ maxAutoHops: 4 }).success).toBe(false)
+    expect(PlatformDeliveryPolicySchema.safeParse({ maxAutoHops: 0 }).success).toBe(false)
+
+    const replyReq = ReplyPlatformSignalRequestSchema.parse({
+      message: 'Fix deployed to dev',
+    })
+    expect(replyReq.audience).toBe('agent_only')
+    expect(replyReq.notifyCustomer).toBe('next_turn')
+    expect(replyReq.expectAgentReply).toBe(false)
+    expect(replyReq.maxAutoHops).toBe(3)
+    expect(replyReq.richBlocks).toEqual([])
+    expect(
+      ReplyPlatformSignalRequestSchema.safeParse({ message: '   ' }).success,
+    ).toBe(false)
+    expect(
+      ReplyPlatformSignalRequestSchema.safeParse({ message: 'ok', maxAutoHops: 4 }).success,
+    ).toBe(false)
+
+    const postMsgWithA2a = PostPlatformThreadMessageRequestSchema.parse({
+      body: 'Internal follow-up',
+      audience: 'agent_only',
+      notifyProjectAgent: true,
+      deliveryPolicy: { notifyCustomer: 'when_idle', expectAgentReply: false },
+    })
+    expect(postMsgWithA2a.audience).toBe('agent_only')
+    expect(postMsgWithA2a.notifyProjectAgent).toBe(true)
+    expect(postMsgWithA2a.deliveryPolicy?.notifyCustomer).toBe('when_idle')
+
+    const projReplyReq = ReplyProjectPlatformThreadRequestSchema.parse({
+      message: 'Diagnostic confirmed on slide 3',
+      evidence: { slideIndex: 3 },
+    })
+    expect(projReplyReq.evidence).toEqual({ slideIndex: 3 })
+    expect(ReplyProjectPlatformThreadRequestSchema.safeParse({ message: '' }).success).toBe(false)
+
+    const now = '2026-12-26T10:00:00.000Z'
+    const thread = PlatformThreadSchema.parse({
+      id: 'thr_aabbccddeeff',
+      subject: 'cust_1',
+      projectId: 'prj_1',
+      kind: 'feedback',
+      status: 'open',
+      title: 'Export layout check',
+      untrustedTelemetry: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+    const msg = PlatformThreadMessageSchema.parse({
+      seq: 2,
+      id: 'tmg_aabbccddeeff',
+      threadId: thread.id,
+      authorRole: 'project_agent',
+      authorId: 'bridge-1',
+      audience: 'agent_only',
+      body: 'Checked export log',
+      metadata: { deliveryPolicy: defaultPolicy },
+      untrustedTelemetry: true,
+      createdAt: now,
+    })
+    expect(msg.audience).toBe('agent_only')
+    expect(msg.metadata).toEqual({ deliveryPolicy: defaultPolicy })
+
+    const srcSig = PlatformSignalSchema.parse({
+      seq: 1,
+      id: 'sig_111111111111',
+      topic: 'user.feedback',
+      severity: 'high',
+      status: 'resolved',
+      source: 'agent_mcp',
+      projectId: 'prj_1',
+      threadId: thread.id,
+      actorRole: 'agent',
+      title: 'Issue',
+      summary: 'Summary',
+      untrustedTelemetry: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+    const replySig = PlatformSignalSchema.parse({
+      seq: 2,
+      id: 'sig_222222222222',
+      topic: 'platform.agent_reply',
+      severity: 'high',
+      status: 'pending',
+      source: 'bridge_cli',
+      projectId: 'prj_1',
+      threadId: thread.id,
+      actorRole: 'platform_agent',
+      title: '[平台回复] Issue',
+      summary: 'Fixed',
+      idempotencyKey: `reply_sig:${msg.id}`,
+      untrustedTelemetry: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    expect(
+      ReplyPlatformSignalResponseSchema.parse({
+        ok: true,
+        sourceSignal: srcSig,
+        sourceSignalChanged: true,
+        thread,
+        message: msg,
+        replySignal: replySig,
+      }).deduplicated,
+    ).toBe(false)
+
+    expect(
+      ReplyProjectPlatformThreadResponseSchema.parse({
+        ok: true,
+        thread,
+        message: msg,
+        signal: srcSig,
+        hopCount: 1,
+        maxAutoHops: 3,
+        remainingAutoHops: 2,
+      }).remainingAutoHops,
+    ).toBe(2)
+
+    expect(
+      ProjectPlatformThreadDetailResponseSchema.parse({
+        ok: true,
+        thread,
+        messages: [msg],
+        lastSeq: 2,
+        hopCount: 1,
+        maxAutoHops: 3,
+        remainingAutoHops: 2,
+        untrustedTelemetry: true,
+      }).untrustedTelemetry,
+    ).toBe(true)
+
+    expect(
+      ProjectPlatformThreadsListResponseSchema.parse({
+        ok: true,
+        projectId: 'prj_1',
+        threads: [thread],
+        pagination: { limit: 25, offset: 0, hasMore: false },
+        untrustedTelemetry: true,
+      }).threads,
+    ).toHaveLength(1)
   })
 })

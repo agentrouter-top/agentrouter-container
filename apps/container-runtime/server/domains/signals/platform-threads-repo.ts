@@ -11,6 +11,7 @@ import {
   type CreatePlatformThreadResponse,
   type ListPlatformThreadMessagesResponse,
   type ListPlatformThreadsResponse,
+  type PlatformMessageAudience,
   type PlatformSignal,
   type PlatformThreadAuthorRole,
   type PlatformThreadMessage,
@@ -30,9 +31,15 @@ import {
   sanitizeSignalPayload,
 } from './platform-signals-repo.ts'
 import {
+  CUSTOMER_VISIBLE_THREAD_SQL,
   INTERNAL_IDEM_META_KEY,
+  assertCustomerCanReadThread,
+  buildAgentReplySignalInput,
+  buildEffectiveDeliveryPolicy,
   mapPlatformThreadMessageRow,
   mapPlatformThreadRow,
+  mergeThreadA2AMetadata,
+  readThreadA2AState,
   sanitizeThreadRichBlocks,
   summarizeRichBlocks,
   type GetPlatformThreadMessagesQuery,
@@ -91,6 +98,7 @@ export async function listPlatformThreads(
   let viewingPlatformInbox = false
   if (!isPrivileged) {
     conditions.push(`subject = ${pushParam(caller.subject)}`)
+    conditions.push(CUSTOMER_VISIBLE_THREAD_SQL)
   } else if (query.subject) {
     conditions.push(`subject = ${pushParam(query.subject)}`)
     viewingPlatformInbox = caller.isAdminOrBridge || query.subject !== caller.subject
@@ -126,15 +134,10 @@ export async function listPlatformThreads(
 
   const hasMore = rowsRes.rows.length > limit
   const pageRows = hasMore ? rowsRes.rows.slice(0, limit) : rowsRes.rows
-
   return {
     threads: pageRows.map(mapPlatformThreadRow),
     unreadTotal: Number(unreadRes.rows[0]?.unread_total ?? 0),
-    pagination: {
-      limit,
-      offset,
-      hasMore,
-    },
+    pagination: { limit, offset, hasMore },
   }
 }
 
@@ -159,6 +162,7 @@ export async function createPlatformThread(
     parsed.kind === 'outreach' ||
     parsed.authorRole === 'operator' ||
     parsed.authorRole === 'platform_agent' ||
+    parsed.authorRole === 'project_agent' ||
     parsed.authorRole === 'system'
   if (requiresOperator && !isPrivileged) {
     throw new HttpError(
@@ -415,14 +419,7 @@ export async function createPlatformThread(
   if (txResult.signal && !txResult.deduplicated) {
     emitPlatformSignalLive(pool, txResult.signal, options.eventsBus)
   }
-
-  return {
-    ok: true,
-    thread: txResult.thread,
-    message: txResult.message,
-    signal: txResult.signal,
-    deduplicated: txResult.deduplicated,
-  }
+  return { ok: true, ...txResult }
 }
 
 // ---- Get Thread Messages --------------------------------------------------------------------------------
@@ -446,8 +443,8 @@ export async function getPlatformThreadMessages(
 
   const threadSubject = String(threadRow.subject)
   const isPrivileged = caller.isExplicitOperator || caller.isAdminOrBridge
-  if (!isPrivileged && threadSubject !== caller.subject) {
-    throw new HttpError(403, 'forbidden', 'You do not have access to this thread')
+  if (!isPrivileged) {
+    await assertCustomerCanReadThread(pool, threadRow, caller.subject)
   }
 
   if (query.markRead) {
@@ -472,7 +469,7 @@ export async function getPlatformThreadMessages(
   const msgRes = await pool.query(
     `SELECT *
      FROM platform_thread_messages
-     WHERE thread_id = $1 AND seq > $2
+     WHERE thread_id = $1 AND seq > $2 ${isPrivileged ? '' : "AND audience <> 'agent_only'"}
      ORDER BY seq ASC
      LIMIT $3`,
     [threadId, afterSeq, limit + 1],
@@ -507,18 +504,22 @@ export async function postPlatformThreadMessage(
   const parsed = PostPlatformThreadMessageRequestSchema.parse(options.rawBody)
   const isPrivileged = caller.isExplicitOperator || caller.isAdminOrBridge
 
-  // Strict RBAC guard for non-operator customers (CONTRACT.md §2.3)
+  // Strict RBAC guard for non-operator customers (CONTRACT.md §2.1 & §4)
   if (!isPrivileged) {
     if (
       parsed.requestIteration === true ||
+      parsed.notifyProjectAgent === true ||
+      parsed.audience === 'agent_only' ||
+      parsed.deliveryPolicy !== undefined ||
       parsed.authorRole === 'operator' ||
       parsed.authorRole === 'platform_agent' ||
+      parsed.authorRole === 'project_agent' ||
       parsed.authorRole === 'system'
     ) {
       throw new HttpError(
         403,
         'operator_forbidden',
-        'Explicit operator or Admin/Bridge authorization is required for operator/platform replies or iteration requests',
+        'Explicit operator or Admin/Bridge authorization is required for operator/platform replies, agent_only audience, project-agent notifications, or iteration requests',
       )
     }
   }
@@ -528,6 +529,9 @@ export async function postPlatformThreadMessage(
   const effectiveAuthorRole: PlatformThreadAuthorRole = !isPrivileged
     ? 'user'
     : (parsed.authorRole ?? (caller.isAdminOrBridge ? 'platform_agent' : 'operator'))
+  const effectiveAudience: PlatformMessageAudience = !isPrivileged
+    ? (parsed.audience === 'user_visible' ? 'user_visible' : 'all')
+    : (parsed.audience ?? 'all')
 
   const authorNameRes = parsed.authorName
     ? sanitizeFeedbackText(parsed.authorName, { maxChars: 128 })
@@ -592,14 +596,73 @@ export async function postPlatformThreadMessage(
     const isOperatorIterationRequest =
       effectiveAuthorRole === 'operator' &&
       (thread.kind === 'iteration_request' || parsed.requestIteration === true)
+    const shouldNotifyProjectAgent =
+      isPrivileged &&
+      parsed.notifyProjectAgent === true &&
+      (effectiveAuthorRole === 'operator' || effectiveAuthorRole === 'platform_agent')
 
+    let nextStatus: PlatformThreadStatus = thread.status
+    if (isPrivileged && parsed.threadStatus) {
+      nextStatus = parsed.threadStatus
+    } else if (effectiveAuthorRole === 'user' || isOperatorIterationRequest) {
+      nextStatus = 'awaiting_platform'
+    } else if (effectiveAuthorRole === 'operator' || effectiveAuthorRole === 'platform_agent') {
+      nextStatus =
+        effectiveAudience === 'agent_only'
+          ? (thread.status === 'awaiting_platform' ? 'open' : thread.status)
+          : 'awaiting_user'
+    }
+
+    const a2aState = readThreadA2AState(threadRow.metadata_json)
+    let nextThreadMetaJson: Record<string, unknown> | null = null
+    let messageMetadata: Record<string, unknown> = {}
     let emittedSignal: PlatformSignal | null = null
-    const shouldEmit =
+
+    if (shouldNotifyProjectAgent) {
+      const deliveryPolicy = buildEffectiveDeliveryPolicy(
+        {
+          notifyCustomer: parsed.deliveryPolicy?.notifyCustomer,
+          expectAgentReply: parsed.deliveryPolicy?.expectAgentReply,
+          maxAutoHops: parsed.deliveryPolicy?.maxAutoHops ?? a2aState.maxAutoHops,
+        },
+        a2aState.hopCount,
+      )
+      messageMetadata = { deliveryPolicy }
+      nextThreadMetaJson = mergeThreadA2AMetadata(threadRow.metadata_json, {
+        hopCount: a2aState.hopCount,
+        maxAutoHops: deliveryPolicy.maxAutoHops,
+      })
+      const signalSummary =
+        safeBody || summarizeRichBlocks(richBlocksRes.richBlocks) || thread.title
+      const sigRes = await insertPlatformSignalTx(
+        client,
+        buildAgentReplySignalInput({
+          severity: thread.priority,
+          source: caller.isAdminOrBridge ? 'bridge_cli' : 'owner_ui',
+          projectId: thread.projectId,
+          threadId: thread.id,
+          subject: thread.subject,
+          authorRole: effectiveAuthorRole === 'operator' ? 'operator' : 'platform_agent',
+          actorId: caller.subject,
+          authorName: safeAuthorName,
+          title: thread.title,
+          summary: signalSummary,
+          bodyCharLength: Array.from(safeBody).length,
+          messageId,
+          replyToSignalId: null,
+          audience: effectiveAudience,
+          threadStatus: nextStatus,
+          sourceSignalStatus: null,
+          deliveryPolicy,
+          preScrubbed: msgScrubbed,
+        }),
+      )
+      emittedSignal = sigRes.signal
+    } else if (
       effectiveAuthorRole === 'user' ||
       isOperatorIterationRequest ||
       parsed.emitSignal === true
-
-    if (shouldEmit) {
+    ) {
       const topic = isOperatorIterationRequest
         ? 'owner.iteration_request'
         : 'platform.thread_message'
@@ -649,11 +712,11 @@ export async function postPlatformThreadMessage(
 
     const msgIns = await client.query(
       `INSERT INTO platform_thread_messages (
-         id, thread_id, author_role, author_id, author_name, body,
-         rich_blocks_json, signal_id, untrusted_telemetry, scrub_applied, idempotency_key, created_at
+         id, thread_id, author_role, author_id, author_name, audience, body,
+         rich_blocks_json, metadata_json, signal_id, untrusted_telemetry, scrub_applied, idempotency_key, created_at
        ) VALUES (
-         $1, $2, $3, $4, $5, $6,
-         $7::jsonb, $8, TRUE, $9, $10, date_trunc('milliseconds', NOW())
+         $1, $2, $3, $4, $5, $6, $7,
+         $8::jsonb, $9::jsonb, $10, TRUE, $11, $12, date_trunc('milliseconds', NOW())
        )
        RETURNING *`,
       [
@@ -662,8 +725,10 @@ export async function postPlatformThreadMessage(
         effectiveAuthorRole,
         caller.subject,
         safeAuthorName,
+        effectiveAudience,
         safeBody,
         JSON.stringify(richBlocksRes.richBlocks),
+        JSON.stringify(messageMetadata),
         emittedSignal?.id ?? null,
         msgScrubbed,
         idemKey,
@@ -671,21 +736,14 @@ export async function postPlatformThreadMessage(
     )
     const message = mapPlatformThreadMessageRow(msgIns.rows[0]!)
 
-    let nextStatus: PlatformThreadStatus = thread.status
-    if (isPrivileged && parsed.threadStatus) {
-      nextStatus = parsed.threadStatus
-    } else if (effectiveAuthorRole === 'user' || isOperatorIterationRequest) {
-      nextStatus = 'awaiting_platform'
-    } else if (effectiveAuthorRole === 'operator' || effectiveAuthorRole === 'platform_agent') {
-      nextStatus = 'awaiting_user'
-    }
-
     const userUnreadInc =
-      effectiveAuthorRole === 'operator' && !isOperatorIterationRequest
-        ? 1
-        : effectiveAuthorRole === 'platform_agent'
+      effectiveAudience === 'agent_only'
+        ? 0
+        : effectiveAuthorRole === 'operator' && !isOperatorIterationRequest
           ? 1
-          : 0
+          : effectiveAuthorRole === 'platform_agent'
+            ? 1
+            : 0
     const platformUnreadInc =
       effectiveAuthorRole === 'user' || isOperatorIterationRequest ? 1 : 0
 
@@ -696,6 +754,7 @@ export async function postPlatformThreadMessage(
            unread_by_platform_count = unread_by_platform_count + $4,
            last_message_seq = $5,
            last_message_at = $6::timestamptz,
+           metadata_json = COALESCE($7::jsonb, metadata_json),
            updated_at = date_trunc('milliseconds', NOW())
        WHERE id = $1
        RETURNING *`,
@@ -706,6 +765,7 @@ export async function postPlatformThreadMessage(
         platformUnreadInc,
         message.seq,
         message.createdAt,
+        nextThreadMetaJson ? JSON.stringify(nextThreadMetaJson) : null,
       ],
     )
 
@@ -720,12 +780,5 @@ export async function postPlatformThreadMessage(
   if (txResult.signal && !txResult.deduplicated) {
     emitPlatformSignalLive(pool, txResult.signal, options.eventsBus)
   }
-
-  return {
-    ok: true,
-    thread: txResult.thread,
-    message: txResult.message,
-    signal: txResult.signal,
-    deduplicated: txResult.deduplicated,
-  }
+  return { ok: true, ...txResult }
 }
