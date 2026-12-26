@@ -135,7 +135,7 @@ function deriveHeartbeatMessage(s = state, activeStats = deriveActiveTurnStats(s
   if (s.studioStatus?.currentTaskSummary) {
     return String(s.studioStatus.currentTaskSummary)
   }
-  return '正在梳理上下文与需求…'
+  return '正在思考…'
 }
 
 function deriveHeartbeatStartTime(s = state) {

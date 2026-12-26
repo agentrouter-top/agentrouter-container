@@ -18,8 +18,15 @@ import {
 import { formatBytes, formatTime } from '../../modules/state.js'
 import { isVoiceAttachment } from '../../modules/voice-bubble.js'
 import { createAttachmentIconSvg, createEl, getDocument } from './dom-svg.js'
+import {
+  createInitialQaState,
+  extractQaStepperSpec,
+  renderQaStepperElement,
+  resolveQaConfirmedLabel,
+} from './qa-stepper.js'
 
 export { formatSettledTurnCompactSummary }
+export { extractQaStepperSpec }
 
 const CIRCLED_NUMS = Object.freeze(['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'])
 const DECISION_LABEL_ZH = Object.freeze({
@@ -95,7 +102,7 @@ export function extractQuickOptionsSpec(evt, sanitize = sanitizeActivityText) {
     .map((item, idx) => normalizeQuickOptionItem(item, idx, sanitize))
     .filter(Boolean)
   if (items.length === 0) return null
-  const title = sanitize(meta.decisionTitle || meta.quickOptionsTitle || '').trim() || '下一步建议'
+  const title = sanitize(meta.decisionTitle || meta.quickOptionsTitle || '').trim() || '快捷回复'
   const hint = sanitize(meta.decisionHint || '').trim() || '点选一项即可继续推进'
   return {
     source: 'quickOptions',
@@ -107,13 +114,37 @@ export function extractQuickOptionsSpec(evt, sanitize = sanitizeActivityText) {
   }
 }
 
-export function extractCardDecisionSpec(evt, sanitize = sanitizeActivityText) {
+function resolveCardSemanticHeader(cardType) {
+  switch (String(cardType || '').trim()) {
+    case 'proposal':
+    case 'approval_gate':
+      return '方案确认'
+    case 'deliverable_bundle':
+      return '成稿验收'
+    case 'vault_proposal':
+      return '存入企业资料库'
+    case 'revision_quote':
+      return '修订报价确认'
+    case 'analysis_report':
+      return '分析摘要'
+    default:
+      return '待确认事项'
+  }
+}
+
+export function extractCardDecisionSpec(evt, sanitize = sanitizeActivityText, fallbackIdx = 0) {
   const payload = evt?.payload && typeof evt.payload === 'object' ? evt.payload : evt
   if (!payload || payload.kind !== 'card') return null
+
+  const qaSpec = extractQaStepperSpec(evt, sanitize, fallbackIdx)
+  if (qaSpec) return qaSpec
+
   const card = payload.card && typeof payload.card === 'object' ? payload.card : {}
-  const cardId = String(payload.cardId || evt?.id || `card_${evt?.seq || 0}`)
+  const cardId = String(payload.cardId || evt?.id || `card_${evt?.seq ?? fallbackIdx}`)
   const cardType = String(card.type || '').trim()
-  const title = sanitize(card.title || '').trim() || '下一步建议'
+  const semanticHeader = resolveCardSemanticHeader(cardType)
+  const rawTitle = sanitize(card.title || '').trim()
+  const title = rawTitle || semanticHeader
   const rawDesc = sanitize(card.summary || card.description || '').trim()
   const desc = rawDesc && rawDesc !== title ? rawDesc : ''
   const items = []
@@ -333,6 +364,7 @@ export function extractCardDecisionSpec(evt, sanitize = sanitizeActivityText) {
     source: 'card',
     cardId,
     cardType,
+    semanticHeader,
     status: String(payload.status || 'open'),
     title,
     hint: '点选一项即可继续推进',
@@ -364,10 +396,10 @@ const COLD_WELCOME_COPY =
 
 export const LIVE_ANCHOR_PHASE_MS = 4500
 export const LIVE_ANCHOR_PHASES = Object.freeze([
-  '正在梳理上下文与需求…',
-  '正在推演分析与执行路径…',
-  '正在核对项目资料与脉络…',
-  '正在整理阶段性结论…',
+  '正在思考…',
+  '正在组织思路…',
+  '正在准备回复…',
+  '正在处理请求…',
 ])
 
 function isSafeHref(rawHref) {
@@ -804,9 +836,21 @@ export function compactS2dProcessRows(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return []
 
   const normalized = []
+  const seenEventIds = new Set()
+  const seenFeedbackSeqs = new Set()
+  const seenFeedbackSigs = new Set()
   for (const raw of rows) {
     const decoded = decodeV5ProcessEvent(raw)
     if (!decoded || !decoded.eventId || decoded.elided || decoded.kind === 'elided') continue
+    if (seenEventIds.has(decoded.eventId)) continue
+    if (decoded.kind === 'feedback') {
+      const fSeq = Number(decoded.seq) || 0
+      const fSig = `${decoded.verb || ''}|${decoded.summary || ''}`
+      if ((fSeq > 0 && seenFeedbackSeqs.has(fSeq)) || seenFeedbackSigs.has(fSig)) continue
+      if (fSeq > 0) seenFeedbackSeqs.add(fSeq)
+      seenFeedbackSigs.add(fSig)
+    }
+    seenEventIds.add(decoded.eventId)
     normalized.push(wrapCompactItem(decoded))
   }
   if (normalized.length === 0) return []
@@ -1009,7 +1053,9 @@ export function createS2dStream({
   const agentNodesByKey = new Map() // key -> HTMLElement (.v5-open-ans)
   const railNodesByKey = new Map() // railKey -> HTMLElement (.v5-s2d-rail-wrap)
   const turnNodesByKey = new Map() // turnKey -> HTMLElement (.v5-s2d-turn)
-  const decisionNodesByKey = new Map() // decKey -> HTMLElement (.v5-decision-strip | .v5-decision-confirmed)
+  const decisionNodesByKey = new Map() // decKey -> HTMLElement (.v5-decision-strip | .v5-qa-stepper | .v5-decision-confirmed)
+  const qaStateByCardId = new Map() // cardId -> { currentIdx, answers, submitting, errorText }
+  const seenOpenCardIds = new Set() // cardId already revealed in viewport
   const collapseTimersByRailKey = new Map() // railKey -> timeoutId
   const localRespondedCards = new Map() // cardId -> chosenLabel
   const localSelectedQuickOpts = new Map() // decKey -> chosenLabel
@@ -1203,7 +1249,7 @@ export function createS2dStream({
 
   function scrollToBottomIfNear() {
     const nearBottom =
-      mountEl.scrollHeight - mountEl.scrollTop - mountEl.clientHeight <= 140 ||
+      mountEl.scrollHeight - mountEl.scrollTop - mountEl.clientHeight <= 260 ||
       mountEl.scrollHeight <= mountEl.clientHeight
     if (nearBottom && Number.isFinite(mountEl.scrollHeight)) {
       mountEl.scrollTop = mountEl.scrollHeight
@@ -1221,6 +1267,7 @@ export function createS2dStream({
   }
 
   function clearColdPlaceholder() {
+    streamEl.classList.remove('is-cold')
     const cold = streamEl.querySelector?.('.v5-s2d-cold')
     if (cold && cold.parentNode) {
       cold.parentNode.removeChild(cold)
@@ -1228,6 +1275,7 @@ export function createS2dStream({
   }
 
   function renderColdState() {
+    streamEl.classList.add('is-cold')
     streamEl.replaceChildren(createEl(d, 'div', 'v5-s2d-cold', COLD_WELCOME_COPY))
     activeRailEl = null
     hasAnyContent = false
@@ -1340,8 +1388,73 @@ export function createS2dStream({
   function renderDecisionElement(seg, { isResponded, confirmedLabel }) {
     const spec = seg.spec
     const key = seg.key
+
+    if (spec.kind === 'qa_stepper') {
+      let stepState = qaStateByCardId.get(spec.cardId)
+      if (!stepState) {
+        stepState = createInitialQaState(spec)
+        qaStateByCardId.set(spec.cardId, stepState)
+      }
+      const existing = decisionNodesByKey.get(key) || null
+      const rerenderSelf = () => {
+        const localChosen = localRespondedCards.get(spec.cardId) || ''
+        const nowResponded = Boolean(isResponded || localChosen || spec.status !== 'open')
+        const nowLabel = nowResponded ? localChosen || confirmedLabel : ''
+        renderQaStepperElement({
+          doc: d,
+          existingEl: decisionNodesByKey.get(key) || existing,
+          spec,
+          stepState,
+          isResponded: nowResponded,
+          confirmedLabel: nowLabel,
+          onSubmitPayload: handleQaSubmit,
+          onRerender: rerenderSelf,
+        })
+      }
+      const handleQaSubmit = (cardId, payload, nextConfirmed) => {
+        if (pendingCardSubmissions.has(cardId)) return Promise.resolve()
+        pendingCardSubmissions.add(cardId)
+        return Promise.resolve(onRespondCard?.(cardId, payload))
+          .then(() => {
+            localRespondedCards.set(cardId, nextConfirmed)
+            stepState.submitting = false
+            renderQaStepperElement({
+              doc: d,
+              existingEl: decisionNodesByKey.get(key),
+              spec,
+              stepState,
+              isResponded: true,
+              confirmedLabel: nextConfirmed,
+              onSubmitPayload: handleQaSubmit,
+              onRerender: rerenderSelf,
+            })
+          })
+          .finally(() => {
+            pendingCardSubmissions.delete(cardId)
+          })
+      }
+      const qaEl = renderQaStepperElement({
+        doc: d,
+        existingEl: existing,
+        spec,
+        stepState,
+        isResponded,
+        confirmedLabel,
+        onSubmitPayload: handleQaSubmit,
+        onRerender: rerenderSelf,
+      })
+      decisionNodesByKey.set(key, qaEl)
+      return qaEl
+    }
+
     const desiredState = isResponded ? 'confirmed' : 'open'
-    const stateSig = `${desiredState}:${confirmedLabel || ''}:${spec.items.length}:${spec.title}`
+    const headerLabel =
+      spec.semanticHeader &&
+      spec.semanticHeader !== spec.title &&
+      !spec.title.includes(spec.semanticHeader)
+        ? `${spec.semanticHeader} · ${spec.title}`
+        : spec.title
+    const stateSig = `${desiredState}:${confirmedLabel || ''}:${spec.items.length}:${headerLabel}`
     const existing = decisionNodesByKey.get(key)
     if (existing && existing.dataset.decisionSig === stateSig) {
       return existing
@@ -1365,7 +1478,7 @@ export function createS2dStream({
     wrap.className = 'v5-decision-strip'
     const eyebrow = createEl(d, 'div', 'v5-dec-eyebrow')
     eyebrow.append(
-      createEl(d, 'span', 'v5-dec-title', spec.title),
+      createEl(d, 'span', 'v5-dec-title', headerLabel),
       createEl(d, 'span', 'v5-dec-hint', spec.hint),
     )
 
@@ -1474,6 +1587,8 @@ export function createS2dStream({
     railNodesByKey.clear()
     turnNodesByKey.clear()
     decisionNodesByKey.clear()
+    qaStateByCardId.clear()
+    seenOpenCardIds.clear()
     localRespondedCards.clear()
     localSelectedQuickOpts.clear()
     pendingCardSubmissions.clear()
@@ -1508,11 +1623,19 @@ export function createS2dStream({
       reset(projectId)
     }
 
+    // Measure scroll proximity BEFORE DOM mutation so tall newly arriving cards/answers auto-scroll cleanly!
+    const wasNearBottom =
+      mountEl.scrollHeight - mountEl.scrollTop - mountEl.clientHeight <= 260 ||
+      mountEl.scrollHeight <= mountEl.clientHeight
+
     const evList = Array.isArray(events) ? events : []
     const segments = []
+    const turnBounds = [{ startSegIdx: 0, startSeq: 0, turnKeys: new Set() }]
+    let activeTurnBoundIdx = 0
     let currentTurnStartIdx = 0
     let railCounter = 0
     const processRefById = new Map() // eventId -> { railSeg, rowIdx }
+    const attachedProcessEventIds = new Set() // Strict per-turn assignment guard: NEVER dump historical rows into latest turn!
     const traceRailById = new Map() // traceId -> railSeg
     const turnKeysWithTrace = new Set()
     const seenMsgKeys = new Set()
@@ -1525,15 +1648,42 @@ export function createS2dStream({
       }
     }
 
-    const createRailSeg = (turnKey = '', { preFolded = false, traceId = null } = {}) => {
+    const getTurnSliceRange = (boundIdx = activeTurnBoundIdx) => {
+      const safeIdx = Math.max(0, Math.min(turnBounds.length - 1, boundIdx))
+      const start = turnBounds[safeIdx].startSegIdx
+      const end =
+        safeIdx + 1 < turnBounds.length ? turnBounds[safeIdx + 1].startSegIdx : segments.length
+      return { start, end, boundIdx: safeIdx }
+    }
+
+    const insertSegmentInTurn = (seg, insertIdx, ownerBoundIdx) => {
+      segments.splice(insertIdx, 0, seg)
+      for (let b = ownerBoundIdx + 1; b < turnBounds.length; b += 1) {
+        turnBounds[b].startSegIdx += 1
+      }
+      currentTurnStartIdx = turnBounds[activeTurnBoundIdx].startSegIdx
+    }
+
+    const removeSegmentAt = (removeIdx) => {
+      segments.splice(removeIdx, 1)
+      for (let b = 1; b < turnBounds.length; b += 1) {
+        if (turnBounds[b].startSegIdx > removeIdx) {
+          turnBounds[b].startSegIdx -= 1
+        }
+      }
+      currentTurnStartIdx = turnBounds[activeTurnBoundIdx].startSegIdx
+    }
+
+    const createRailSeg = (turnKey = '', { preFolded = false, traceId = null, boundIdx = activeTurnBoundIdx } = {}) => {
       railCounter += 1
+      const ownerStart = turnBounds[boundIdx]?.startSegIdx ?? currentTurnStartIdx
       return {
         type: 'rail',
         key: traceId
           ? `trace:${traceId}`
           : turnKey
-            ? `rail:${currentTurnStartIdx}:${turnKey}`
-            : `rail:${currentTurnStartIdx}:${railCounter}`,
+            ? `rail:${boundIdx}:${ownerStart}:${turnKey}`
+            : `rail:${boundIdx}:${ownerStart}:${railCounter}`,
         turnKey: turnKey || '',
         preFolded,
         traceId,
@@ -1543,30 +1693,78 @@ export function createS2dStream({
       }
     }
 
-    const findRailInCurrentTurn = () => {
-      for (let i = segments.length - 1; i >= currentTurnStartIdx; i -= 1) {
-        if (segments[i].type === 'rail') return segments[i]
+    const findRailInTurnSlice = (start, end) => {
+      for (let i = end - 1; i >= start; i -= 1) {
+        if (segments[i]?.type === 'rail') return segments[i]
       }
       return null
     }
 
-    const findTraceRailInCurrentTurn = () => {
-      for (let i = segments.length - 1; i >= currentTurnStartIdx; i -= 1) {
-        if (segments[i].type === 'rail' && segments[i].preFolded) return segments[i]
+    const findTraceRailInTurnSlice = (start, end) => {
+      for (let i = end - 1; i >= start; i -= 1) {
+        if (segments[i]?.type === 'rail' && segments[i].preFolded) return segments[i]
       }
       return null
     }
 
-    const findFirstAgentInCurrentTurnIdx = () => {
-      for (let i = currentTurnStartIdx; i < segments.length; i += 1) {
-        if (segments[i].type === 'agent') return i
+    const findFirstAgentInTurnSliceIdx = (start, end) => {
+      for (let i = start; i < end; i += 1) {
+        if (segments[i]?.type === 'agent') return i
       }
       return -1
     }
 
-    const attachTurnTrace = (decodedTrace) => {
+    const turnSliceHasMatchingFeedback = (start, end, decodedRow) => {
+      if (!decodedRow || decodedRow.kind !== 'feedback') return false
+      const targetSeq = Number(decodedRow.seq) || 0
+      const targetId = decodedRow.eventId
+      for (let i = start; i < end; i += 1) {
+        const seg = segments[i]
+        if (!seg || seg.type !== 'rail') continue
+        for (const r of [...(seg.rows || []), ...(seg.standaloneRows || [])]) {
+          if (!r || r.kind !== 'feedback') continue
+          if (r.eventId === targetId) return true
+          if (targetSeq > 0 && Number(r.seq) === targetSeq) return true
+        }
+      }
+      return false
+    }
+
+    const resolveTargetBoundIdxForReconcile = (decoded) => {
+      if (decoded?.turnKey) {
+        for (let b = 0; b < turnBounds.length; b += 1) {
+          if (turnBounds[b].turnKeys.has(decoded.turnKey)) return b
+        }
+      }
+      const rowSeq = Number(decoded?.seq) || 0
+      if (rowSeq > 0) {
+        let matched = -1
+        let firstCustomerStartSeq = Infinity
+        for (let b = 0; b < turnBounds.length; b += 1) {
+          const sSeq = turnBounds[b].startSeq
+          if (sSeq > 0) {
+            if (sSeq < firstCustomerStartSeq) firstCustomerStartSeq = sSeq
+            if (sSeq <= rowSeq) matched = b
+          }
+        }
+        if (matched >= 0) return matched
+        if (Number.isFinite(firstCustomerStartSeq) && rowSeq < firstCustomerStartSeq) {
+          return 0
+        }
+      }
+      return turnBounds.length - 1
+    }
+
+    const attachTurnTrace = (decodedTrace, targetBoundIdx = activeTurnBoundIdx) => {
       if (!decodedTrace || !decodedTrace.traceId || decodedTrace.rows.length === 0) return
-      if (decodedTrace.turnKey) turnKeysWithTrace.add(decodedTrace.turnKey)
+      const { start, end, boundIdx } = getTurnSliceRange(targetBoundIdx)
+      if (decodedTrace.turnKey) {
+        turnKeysWithTrace.add(decodedTrace.turnKey)
+        turnBounds[boundIdx].turnKeys.add(decodedTrace.turnKey)
+      }
+      for (const r of decodedTrace.rows) {
+        if (r?.eventId) attachedProcessEventIds.add(r.eventId)
+      }
 
       const existingRail = traceRailById.get(decodedTrace.traceId)
       if (existingRail) {
@@ -1577,60 +1775,77 @@ export function createS2dStream({
         return
       }
 
-      const lastSeg = segments[segments.length - 1]
       const railSeg = createRailSeg(decodedTrace.turnKey, {
         preFolded: true,
         traceId: decodedTrace.traceId,
+        boundIdx,
       })
       railSeg.rows = decodedTrace.rows
       railSeg.stats = decodedTrace.stats || null
       traceRailById.set(decodedTrace.traceId, railSeg)
 
-      // Absorb any earlier standalone `feedback` / `canvas_focus` rows in the same turn so
-      // they stay in ONE unified rail above the live anchor (and deduplicate cleanly!).
-      for (let i = segments.length - 1; i >= currentTurnStartIdx; i -= 1) {
+      // Absorb any earlier standalone `feedback` / `canvas_focus` rows strictly within THIS turn
+      // so they stay in ONE unified rail above the live anchor (and never bleed across turns!).
+      let sliceEnd = end
+      for (let i = sliceEnd - 1; i >= start; i -= 1) {
         const prev = segments[i]
-        if (prev.type !== 'rail' || prev.preFolded) continue
+        if (!prev || prev.type !== 'rail' || prev.preFolded) continue
         const kept = []
         for (const r of prev.rows) {
           if (r && (r.kind === 'feedback' || r.kind === 'canvas_focus')) {
-            railSeg.standaloneRows.push(r)
-          } else {
+            attachedProcessEventIds.add(r.eventId)
+            processRefById.delete(r.eventId)
+            if (!railSeg.standaloneRows.some((x) => x && x.eventId === r.eventId)) {
+              railSeg.standaloneRows.push(r)
+            }
+          } else if (r) {
             kept.push(r)
           }
         }
         prev.rows = kept
         if (prev.rows.length === 0) {
-          segments.splice(i, 1)
+          removeSegmentAt(i)
+          sliceEnd -= 1
         }
       }
 
       // If final settled turn_trace arrives after an agent answer in the same turn, place BEFORE the reply!
       const allSettled = decodedTrace.rows.every((r) => r.status !== 'running')
-      if (lastSeg && lastSeg.type === 'agent' && allSettled) {
-        const firstAgentIdx = findFirstAgentInCurrentTurnIdx()
-        if (firstAgentIdx >= 0) {
-          segments.splice(firstAgentIdx, 0, railSeg)
-          return
-        }
+      const firstAgentIdx = findFirstAgentInTurnSliceIdx(start, sliceEnd)
+      if (firstAgentIdx >= 0 && allSettled) {
+        insertSegmentInTurn(railSeg, firstAgentIdx, boundIdx)
+        return
       }
-      segments.push(railSeg)
+      insertSegmentInTurn(railSeg, sliceEnd, boundIdx)
     }
 
-    const attachProcessRow = (decodedRow, { forceTail = false } = {}) => {
+    const attachProcessRow = (
+      decodedRow,
+      { forceTail = false, targetBoundIdx = activeTurnBoundIdx } = {},
+    ) => {
       if (!decodedRow || !decodedRow.eventId) return
+      const { start, end, boundIdx } = getTurnSliceRange(targetBoundIdx)
+      if (!forceTail) {
+        attachedProcessEventIds.add(decodedRow.eventId)
+        if (decodedRow.turnKey) turnBounds[boundIdx].turnKeys.add(decodedRow.turnKey)
+      }
 
       // Standalone server-emitted `feedback` / `canvas_focus` arriving while a `turn_trace`
-      // rail exists in the current turn MUST merge into that SAME rail (above the live anchor)
+      // rail exists in the target turn MUST merge into that SAME turn's rail (above the live anchor)
       // and deduplicate against matching trace rows rather than creating a stray rail below!
       if (
         !forceTail &&
         (decodedRow.kind === 'feedback' || decodedRow.kind === 'canvas_focus')
       ) {
-        const traceRail = findTraceRailInCurrentTurn()
+        const traceRail = findTraceRailInTurnSlice(start, end)
         if (traceRail) {
           const existingIdx = traceRail.standaloneRows.findIndex(
-            (r) => r && r.eventId === decodedRow.eventId,
+            (r) =>
+              r &&
+              (r.eventId === decodedRow.eventId ||
+                (decodedRow.kind === 'feedback' &&
+                  Number(decodedRow.seq) > 0 &&
+                  Number(r.seq) === Number(decodedRow.seq))),
           )
           if (existingIdx >= 0) {
             traceRail.standaloneRows[existingIdx] = decodedRow
@@ -1653,11 +1868,15 @@ export function createS2dStream({
         return
       }
 
-      const lastSeg = segments[segments.length - 1]
+      if (!forceTail && turnSliceHasMatchingFeedback(start, end, decodedRow)) {
+        return
+      }
+
       if (forceTail) {
+        const lastSeg = segments[segments.length - 1]
         let tailRail = lastSeg && lastSeg.type === 'rail' && !lastSeg.preFolded ? lastSeg : null
         if (!tailRail) {
-          tailRail = createRailSeg(decodedRow.turnKey)
+          tailRail = createRailSeg(decodedRow.turnKey, { boundIdx: turnBounds.length - 1 })
           segments.push(tailRail)
         }
         const rowIdx = tailRail.rows.length
@@ -1666,17 +1885,18 @@ export function createS2dStream({
         return
       }
 
-      if (lastSeg && lastSeg.type === 'rail' && !lastSeg.preFolded) {
-        if (!lastSeg.turnKey && decodedRow.turnKey) lastSeg.turnKey = decodedRow.turnKey
-        const rowIdx = lastSeg.rows.length
-        lastSeg.rows.push(decodedRow)
-        processRefById.set(decodedRow.eventId, { railSeg: lastSeg, rowIdx })
+      const lastInTurn = end > start ? segments[end - 1] : null
+      if (lastInTurn && lastInTurn.type === 'rail' && !lastInTurn.preFolded) {
+        if (!lastInTurn.turnKey && decodedRow.turnKey) lastInTurn.turnKey = decodedRow.turnKey
+        const rowIdx = lastInTurn.rows.length
+        lastInTurn.rows.push(decodedRow)
+        processRefById.set(decodedRow.eventId, { railSeg: lastInTurn, rowIdx })
         return
       }
 
       // Legacy DB fallback: attach post-reply same-turn settled rows into the rail BEFORE the agent reply!
-      if (lastSeg && lastSeg.type === 'agent') {
-        const prevRail = findRailInCurrentTurn()
+      if (lastInTurn && lastInTurn.type === 'agent') {
+        const prevRail = findRailInTurnSlice(start, end)
         const sameTurnKey = Boolean(
           prevRail &&
             !prevRail.preFolded &&
@@ -1698,10 +1918,10 @@ export function createS2dStream({
           return
         }
         if (!prevRail && decodedRow.status === 'done') {
-          const firstAgentIdx = findFirstAgentInCurrentTurnIdx()
+          const firstAgentIdx = findFirstAgentInTurnSliceIdx(start, end)
           if (firstAgentIdx >= 0) {
-            const preReplyRail = createRailSeg(decodedRow.turnKey)
-            segments.splice(firstAgentIdx, 0, preReplyRail)
+            const preReplyRail = createRailSeg(decodedRow.turnKey, { boundIdx })
+            insertSegmentInTurn(preReplyRail, firstAgentIdx, boundIdx)
             const rowIdx = preReplyRail.rows.length
             preReplyRail.rows.push(decodedRow)
             processRefById.set(decodedRow.eventId, { railSeg: preReplyRail, rowIdx })
@@ -1710,8 +1930,8 @@ export function createS2dStream({
         }
       }
 
-      const nextRail = createRailSeg(decodedRow.turnKey)
-      segments.push(nextRail)
+      const nextRail = createRailSeg(decodedRow.turnKey, { boundIdx })
+      insertSegmentInTurn(nextRail, end, boundIdx)
       const rowIdx = nextRail.rows.length
       nextRail.rows.push(decodedRow)
       processRefById.set(decodedRow.eventId, { railSeg: nextRail, rowIdx })
@@ -1729,16 +1949,16 @@ export function createS2dStream({
       if (decodedTrace) {
         const latestTrace = turnTracesById?.[decodedTrace.traceId]
         const resolved = decodeV5TurnTraceEvent(latestTrace || decodedTrace) || decodedTrace
-        attachTurnTrace(resolved)
+        attachTurnTrace(resolved, activeTurnBoundIdx)
         continue
       }
 
-      // 1b. Legacy DB fallback: raw `cli_thought` / `cli_action` / `process_event`
+      // 1b. Legacy DB fallback: raw `cli_thought` / `cli_action` / `process_event` / `feedback` / `canvas_focus`
       const decodedProc = decodeV5ProcessEvent(evt)
       if (decodedProc) {
         const latestStateRow = processRowsById?.[decodedProc.eventId]
         const resolved = decodeV5ProcessEvent(latestStateRow || decodedProc) || decodedProc
-        attachProcessRow(resolved)
+        attachProcessRow(resolved, { targetBoundIdx: activeTurnBoundIdx })
         continue
       }
 
@@ -1759,7 +1979,7 @@ export function createS2dStream({
       if (seenMsgKeys.has(key)) continue
 
       if (payload.kind === 'card') {
-        const spec = extractCardDecisionSpec(evt, sanitizeAgentText)
+        const spec = extractCardDecisionSpec(evt, sanitizeAgentText, idx)
         if (spec) {
           seenMsgKeys.add(key)
           segments.push({ type: 'decision', key: `card:${spec.cardId}`, evt, spec })
@@ -1771,6 +1991,12 @@ export function createS2dStream({
         if (role === 'customer') {
           seenMsgKeys.add(key)
           currentTurnStartIdx = segments.length
+          turnBounds.push({
+            startSegIdx: segments.length,
+            startSeq: Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : 0,
+            turnKeys: new Set(),
+          })
+          activeTurnBoundIdx = turnBounds.length - 1
           segments.push({ type: 'user', key, evt })
         } else if (role === 'agent') {
           const rawBody = String(payload.body || '').trim()
@@ -1791,10 +2017,14 @@ export function createS2dStream({
     for (const trace of Object.values(turnTracesById || {})) {
       if (!trace || !trace.traceId || traceRailById.has(trace.traceId)) continue
       const decoded = decodeV5TurnTraceEvent(trace)
-      if (decoded) attachTurnTrace(decoded)
+      if (!decoded) continue
+      const targetBoundIdx = resolveTargetBoundIdxForReconcile(decoded)
+      attachTurnTrace(decoded, targetBoundIdx)
     }
 
     // 2b. Reconcile any legacy process rows present in `state.s2dProcessRowsById` not yet attached from events
+    // STRICT PER-TURN ISOLATION: skip every eventId already assigned in Step 1, and route any remaining
+    // historical row strictly to the turn matching its `turnKey` or `seq` (NEVER dump onto the latest turn!).
     const order =
       Array.isArray(processRowOrder) && processRowOrder.length > 0
         ? processRowOrder
@@ -1803,8 +2033,10 @@ export function createS2dStream({
       const row = processRowsById?.[id]
       if (!row) continue
       const decoded = decodeV5ProcessEvent(row)
-      if (!decoded) continue
-      attachProcessRow(decoded)
+      if (!decoded || !decoded.eventId) continue
+      if (attachedProcessEventIds.has(decoded.eventId)) continue
+      const targetBoundIdx = resolveTargetBoundIdxForReconcile(decoded)
+      attachProcessRow(decoded, { targetBoundIdx })
     }
 
     // 3. Failed outbound messages -> borderless inline fault row on trailing 1px rail
@@ -1854,6 +2086,7 @@ export function createS2dStream({
     }
 
     hasAnyContent = true
+    streamEl.classList.remove('is-cold')
     const nowMs = nowFn()
     const rowOpts = {
       doc: d,
@@ -1938,6 +2171,7 @@ export function createS2dStream({
     const activeRailKeys = new Set()
     const activeTurnKeys = new Set()
     const activeDecisionKeys = new Set()
+    let hasNewOpenCard = false
     let lastRailEl = null
     const latestTurnIdx = turns.length - 1
 
@@ -1980,8 +2214,14 @@ export function createS2dStream({
             const resp = cardResponsesByCardId.get(spec.cardId) || null
             const localChosen = localRespondedCards.get(spec.cardId) || ''
             const isResponded = Boolean(resp || localChosen || spec.status !== 'open')
+            if (!isResponded && !seenOpenCardIds.has(spec.cardId)) {
+              seenOpenCardIds.add(spec.cardId)
+              hasNewOpenCard = true
+            }
             const confirmedLabel = isResponded
-              ? resolveConfirmedDecisionLabel(spec, resp, localChosen)
+              ? spec.kind === 'qa_stepper'
+                ? resolveQaConfirmedLabel(spec, resp, localChosen)
+                : resolveConfirmedDecisionLabel(spec, resp, localChosen)
               : ''
             const decEl = renderDecisionElement(seg, { isResponded, confirmedLabel })
             activeDecisionKeys.add(seg.key)
@@ -2142,7 +2382,9 @@ export function createS2dStream({
     activeRailEl = lastRailEl
 
     ensureLiveTimer()
-    scrollToBottomIfNear()
+    if ((wasNearBottom || hasNewOpenCard) && Number.isFinite(mountEl.scrollHeight)) {
+      mountEl.scrollTop = mountEl.scrollHeight
+    }
   }
 
   function destroy() {
@@ -2155,6 +2397,8 @@ export function createS2dStream({
     railNodesByKey.clear()
     turnNodesByKey.clear()
     decisionNodesByKey.clear()
+    qaStateByCardId.clear()
+    seenOpenCardIds.clear()
     localRespondedCards.clear()
     localSelectedQuickOpts.clear()
     pendingCardSubmissions.clear()

@@ -3,7 +3,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { BID_DELIVERY_RECIPE_V1 } from '@agentrouter-top/container-protocol'
+import { BID_DELIVERY_RECIPE_V1, CardResponseInputSchema } from '@agentrouter-top/container-protocol'
 import { readResolvedWebCss, WEB_DIR } from './helpers/read-web-css.ts'
 import {
   V5_QUEUED_MESSAGES_STORAGE_KEY,
@@ -42,6 +42,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const FE4_JS_FILES = [
   'features/v5-stream/dom-svg.js',
   'features/v5-stream/sse-whisper-bar.js',
+  'features/v5-stream/qa-stepper.js',
   'features/v5-stream/s2d-stream.js',
   'features/v5-stream/heartbeat-tips.js',
   'features/v5-stream/q3-queue.js',
@@ -1784,7 +1785,8 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(anchorEl0.textContent).toContain(LIVE_ANCHOR_PHASES[0])
       expect(anchorEl0.querySelector('[data-live-timer="true"]')?.textContent).toBe('0.0s')
       expect(dock.heartbeat!.isRunning()).toBe(true)
-      expect(dock.heartbeat!.el.textContent).toContain('正在梳理上下文与需求…')
+      expect(dock.heartbeat!.el.textContent).toContain('正在思考…')
+      expect(dock.heartbeat!.el.textContent).not.toContain('正在核对项目资料与脉络')
 
       // Advance 4.6s during total backend silence -> timer ticks continuously & calm phase rotates locally!
       vi.advanceTimersByTime(4600)
@@ -2374,16 +2376,23 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(confirmedStrips[0]!.textContent).toContain('✓')
       expect(confirmedStrips[0]!.textContent).toContain('已确认：确认按三层目录结构推进')
 
-      // Open cards (clarify, deliverable, vault) + quickOptions render F1 decision strips!
-      const openStrips = env.streamMount.queryByClass('v5-decision-strip')
-      expect(openStrips).toHaveLength(4)
-      expect(openStrips[0]!.textContent).toContain('下一步建议')
-      expect(openStrips[0]!.textContent).toContain('点选一项即可继续推进')
-      expect(openStrips[0]!.textContent).toContain('①')
-      expect(openStrips[0]!.textContent).toContain('锁定 14 条否决项')
+      // clarification_form renders authentic Antigravity `问题 1 / 1` Q&A stepper (NEVER `下一步建议`!)
+      const qaSteppers = env.streamMount.queryByClass('v5-qa-stepper')
+      expect(qaSteppers).toHaveLength(1)
+      expect(qaSteppers[0]!.textContent).toContain('问题 1 / 1')
+      expect(qaSteppers[0]!.textContent).not.toContain('下一步建议')
+      expect(qaSteppers[0]!.textContent).toContain('①')
+      expect(qaSteppers[0]!.textContent).toContain('锁定 14 条否决项')
 
-      // Clicking clarification option #1 invokes onRespondCard and collapses in-place!
-      openStrips[0]!.queryByClass('v5-dec-item')[0]!.click()
+      // Open non-question cards (deliverable, vault) + quickOptions render F1 decision strips with honest semantic headers!
+      const openStrips = env.streamMount.queryByClass('v5-decision-strip')
+      expect(openStrips).toHaveLength(3)
+      expect(openStrips[0]!.textContent).toContain('成稿验收')
+      expect(openStrips[1]!.textContent).toContain('存入企业资料库')
+      expect(openStrips[2]!.textContent).toContain('快捷回复')
+
+      // Clicking 1-question single-select option #1 invokes onRespondCard and collapses in-place!
+      qaSteppers[0]!.queryByClass('v5-qa-opt')[0]!.click()
       await Promise.resolve()
       expect(cardCalls[0]).toEqual({
         cardId: 'crd_clarify_1',
@@ -2391,12 +2400,12 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       })
 
       // Clicking deliverable accept invokes { action: 'accept' }
-      openStrips[1]!.queryByClass('v5-dec-item')[0]!.click()
+      openStrips[0]!.queryByClass('v5-dec-item')[0]!.click()
       await Promise.resolve()
       expect(cardCalls[1]).toEqual({ cardId: 'crd_deliv_3', payload: { action: 'accept' } })
 
       // Clicking vault commit invokes { action: 'commit_vault', approvedItemIds: ['vp_1'] }
-      openStrips[2]!.queryByClass('v5-dec-item')[0]!.click()
+      openStrips[1]!.queryByClass('v5-dec-item')[0]!.click()
       await Promise.resolve()
       expect(cardCalls[2]).toEqual({
         cardId: 'crd_vault_4',
@@ -2404,7 +2413,7 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       })
 
       // Clicking quickOption invokes onSendMessage with promptText and collapses strip!
-      openStrips[3]!.queryByClass('v5-dec-item')[0]!.click()
+      openStrips[2]!.queryByClass('v5-dec-item')[0]!.click()
       await Promise.resolve()
       expect(sentMsgs).toHaveLength(1)
       expect(sentMsgs[0]!.body).toBe('请帮我先清理并隔离 29 份重复扫描件')
@@ -2535,6 +2544,368 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(pickedFiles).toHaveLength(1)
 
       dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('18. enforces strict per-turn isolation for feedback/process events (zero cross-turn x3 stacking) and domain-neutral honest live anchor phases (fbk_4876e8fde725)', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T16:00:00.000Z'))
+    const env = installV5DomEnv()
+    try {
+      // Honest domain-neutral live anchor phases: ZERO fabricated file-reading claims!
+      expect(LIVE_ANCHOR_PHASES).toEqual([
+        '正在思考…',
+        '正在组织思路…',
+        '正在准备回复…',
+        '正在处理请求…',
+      ])
+      for (const phrase of LIVE_ANCHOR_PHASES) {
+        expect(phrase).not.toContain('正在核对项目资料与脉络')
+        expect(phrase).not.toContain('正在推演分析与执行路径')
+      }
+
+      state.activeProjectId = 'prj_fbk_isolation'
+      state.chatProjectId = 'prj_fbk_isolation'
+      state.activeProject = { id: 'prj_fbk_isolation', title: '跨轮次隔离回归', status: 'in_progress' }
+      state.awaitingFrontdesk = true
+
+      const makeTrace = (seq: number, traceId: string, turnKey: string, thoughtId: string) => ({
+        seq,
+        createdAt: '2026-12-26T16:00:01.000Z',
+        actor: { role: 'agent' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          dispatchId: traceId,
+          waveId: turnKey,
+          status: 'done',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey,
+            stats: { total: 1, read: 0, command: 0, search: 0, write: 0, collab: 0, other: 1 },
+            rows: [
+              { id: thoughtId, kind: 'thought', status: 'done', verb: '思考了', durationMs: 3000 },
+            ],
+          }),
+        },
+      })
+      const makeFeedback = (seq: number, eventId: string) => ({
+        seq,
+        createdAt: '2026-12-26T16:00:02.000Z',
+        actor: { role: 'agent' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'feedback',
+          dispatchId: eventId,
+          status: 'done',
+          targetScope: 'feedback|done|已提交改进反馈|0',
+          targetSection: '产品改进反馈',
+          summary: '已提交改进反馈 (不含项目原文)',
+        },
+      })
+
+      const tr1 = makeTrace(2, 'tr_iso_1', 'tk_iso_1', 'th_iso_1')
+      const fbk1 = makeFeedback(3, 'fbk_turn_1')
+      const tr2 = makeTrace(6, 'tr_iso_2', 'tk_iso_2', 'th_iso_2')
+      const fbk2 = makeFeedback(7, 'fbk_turn_2')
+      const fbk3 = makeFeedback(10, 'fbk_turn_3')
+      // Duplicate identical feedback within Turn 3 (same seq/eventId replay)
+      const fbk3Dup = makeFeedback(10, 'fbk_turn_3_dup')
+
+      state.events = [
+        // Turn 1
+        { seq: 1, createdAt: '2026-12-26T15:58:00.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '第 1 轮反馈：按钮不好找' } },
+        tr1,
+        fbk1,
+        { seq: 4, createdAt: '2026-12-26T15:58:05.000Z', actor: { role: 'agent' }, payload: { kind: 'text', body: '已记录第 1 条反馈。' } },
+        // Turn 2
+        { seq: 5, createdAt: '2026-12-26T15:59:00.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '第 2 轮反馈：加载文案不真实' } },
+        tr2,
+        fbk2,
+        { seq: 8, createdAt: '2026-12-26T15:59:05.000Z', actor: { role: 'agent' }, payload: { kind: 'text', body: '已记录第 2 条反馈。' } },
+        // Turn 3 (currently running & expanded!)
+        { seq: 9, createdAt: '2026-12-26T16:00:00.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '第 3 轮反馈：卡片没弹窗' } },
+        fbk3,
+        fbk3Dup,
+      ]
+      for (const e of [tr1, fbk1, tr2, fbk2, fbk3, fbk3Dup]) {
+        hydrateV5EventIntoState(e)
+      }
+      // Also inject a historical seq-only process row in s2dProcessRowsById belonging to Turn 1 (seq 3)
+      // to verify Step 2b routes by seq and NEVER dumps historical entries into Turn 3!
+      state.s2dProcessRowsById['hist_only_fbk_t1'] = {
+        eventId: 'hist_only_fbk_t1',
+        kind: 'feedback',
+        status: 'done',
+        verb: '已提交改进反馈',
+        summary: '已提交改进反馈 (不含项目原文)',
+        seq: 3,
+      }
+      state.s2dProcessRowOrder.push('hist_only_fbk_t1')
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+
+      const turns = env.streamMount.queryByClass('v5-s2d-turn')
+      expect(turns).toHaveLength(3)
+
+      // Turn 3 is expanded and live -> MUST contain strictly ONE feedback row (ZERO x3 cross-turn stacking!)
+      const turn3Rows = turns[2]!.queryByClass('v5-p-row')
+      const turn3FeedbackRows = turn3Rows.filter((r) => r.dataset.processKind === 'feedback')
+      expect(turn3FeedbackRows).toHaveLength(1)
+      expect(turn3FeedbackRows[0]!.dataset.eventId).toBe('fbk_turn_3')
+
+      // Live anchor on Turn 3 uses neutral phase copy (never fabricated file-reading claims)
+      const anchor = dock.s2dStream!.getLiveAnchorElement()!
+      expect(anchor.textContent).toContain('正在思考…')
+      expect(anchor.textContent).not.toContain('正在核对项目资料与脉络')
+
+      // Verify Turn 1 and Turn 2 each remained isolated (compact summary with 1 step, never leaked into Turn 3)
+      expect(turns[0]!.queryByClass('v5-s2d-rail-wrap')).toHaveLength(1)
+      expect(turns[1]!.queryByClass('v5-s2d-rail-wrap')).toHaveLength(1)
+      expect(turns[2]!.queryByClass('v5-s2d-rail-wrap')).toHaveLength(1)
+
+      dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('19. renders Antigravity-style 问题 1 / N Q&A Stepper for multi-question clarification_form, supports multiple open cards, submits Zod-valid payload, and auto-scrolls on live SSE card arrival (fbk_b10a9c4e805d)', async () => {
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_qa_stepper'
+      state.chatProjectId = 'prj_qa_stepper'
+      state.activeProject = { id: 'prj_qa_stepper', title: '互动表单步进器测试', status: 'awaiting_customer' }
+
+      const submittedCards: Array<{ cardId: string; payload: Record<string, unknown> }> = []
+      const dock = createV5StreamDock({
+        doc: env.doc,
+        win: env.win,
+        storageOverride: env.storage,
+        onRespondCard: async (cardId: string, payload: Record<string, unknown>) => {
+          submittedCards.push({ cardId, payload })
+        },
+      })!
+
+      // Simulate user near bottom of stream BEFORE live SSE cards arrive (cold state has .is-cold)
+      expect(dock.s2dStream!.el.classList.contains('is-cold')).toBe(true)
+      env.streamMount.clientHeight = 500
+      env.streamMount.scrollHeight = 800
+      env.streamMount.scrollTop = 300
+
+      // Push TWO open clarification_form cards + one approval_gate + one revision_quote
+      state.events = [
+        { seq: 1, createdAt: '2026-12-26T16:10:00.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '帮我规划华南智算中心投标方案' } },
+        {
+          seq: 2,
+          createdAt: '2026-12-26T16:10:03.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'card',
+            cardId: 'crd_qa_multi_1',
+            status: 'open',
+            card: {
+              type: 'clarification_form',
+              title: '请确认投标方案关键参数',
+              description: '回答以下 3 个问题后即可启动大纲生成',
+              submitLabel: 'Submit',
+              fields: [
+                {
+                  id: 'priority_dim',
+                  label: '本次优先突破哪类评分维度？',
+                  type: 'select',
+                  required: true,
+                  helpText: '单选，可在下方补充特殊要求',
+                  options: [
+                    { value: 'tech_depth', label: '技术方案深度', description: '占比 60%，重点强化架构与实景案例' },
+                    { value: 'commercial_edge', label: '商务报价优势', description: '占比 30%，优化成本结构' },
+                  ],
+                },
+                {
+                  id: 'focus_modules',
+                  label: '需要重点补强的章节模块有哪些？',
+                  type: 'multiselect',
+                  required: true,
+                  options: [
+                    { value: 'liquid_cooling', label: '液冷散热方案', description: 'PUE <= 1.15' },
+                    { value: 'sla_ops', label: '驻场运维 SLA', description: '7x24 小时响应' },
+                    { value: 'security_audit', label: '等保三级合规' },
+                  ],
+                },
+                {
+                  id: 'deadline_note',
+                  label: '期望初稿交付时间与特别说明',
+                  type: 'text',
+                  required: true,
+                  placeholder: '例如：本周五 18:00 前输出初稿',
+                },
+              ],
+            },
+          },
+        },
+        {
+          seq: 3,
+          createdAt: '2026-12-26T16:10:04.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'card',
+            cardId: 'crd_qa_second_2',
+            status: 'open',
+            card: {
+              type: 'clarification_form',
+              title: '下一步建议', // Even if server sends generic title, stepper NEVER displays `下一步建议`!
+              fields: [
+                {
+                  id: 'need_quote_sheet',
+                  label: '是否同步生成 Excel 报价测算表？',
+                  type: 'boolean',
+                  required: false,
+                },
+              ],
+            },
+          },
+        },
+        {
+          seq: 4,
+          createdAt: '2026-12-26T16:10:05.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'card',
+            cardId: 'crd_gate_sem',
+            status: 'open',
+            card: {
+              type: 'approval_gate',
+              title: '目录架构提案',
+              summary: '按三层结构归档',
+              scopeItems: [{ label: '建立工程目录' }],
+            },
+          },
+        },
+      ]
+
+      // Simulate scrollHeight growing significantly after live SSE cards mount -> auto-scroll must reveal!
+      env.streamMount.scrollHeight = 1450
+      dock.syncFromState()
+      expect(env.streamMount.scrollTop).toBe(1450)
+
+      // BOTH open clarification_form cards render cleanly without hiding or swallowing either!
+      const steppers = env.streamMount.queryByClass('v5-qa-stepper')
+      expect(steppers).toHaveLength(2)
+
+      const stepper1 = steppers[0]!
+      const stepper2 = steppers[1]!
+
+      // Stepper 2 NEVER displays `下一步建议`, falls back to calm title + `问题 1 / 1`
+      expect(stepper2.textContent).toContain('问题 1 / 1')
+      expect(stepper2.textContent).toContain('Agent 需要确认以下问题')
+      expect(stepper2.textContent).not.toContain('下一步建议')
+
+      // Non-question approval_gate displays honest semantic header `方案确认`
+      const decisionStrips = env.streamMount.queryByClass('v5-decision-strip')
+      expect(decisionStrips).toHaveLength(1)
+      expect(decisionStrips[0]!.textContent).toContain('方案确认')
+
+      // Step 1 of 3 (single-select): verify badge, title, question, options, optional other input, no prev btn
+      expect(stepper1.queryByClass('v5-qa-badge')[0]!.textContent).toBe('问题 1 / 3')
+      expect(stepper1.textContent).toContain('请确认投标方案关键参数')
+      expect(stepper1.textContent).toContain('本次优先突破哪类评分维度？')
+      expect(stepper1.textContent).not.toContain('下一步建议')
+      expect(stepper1.querySelector('[data-qa-action="prev"]')).toBeNull()
+      expect(stepper1.querySelector('[data-qa-custom-input="true"]')).toBeTruthy()
+
+      // Select option ① (`tech_depth`) + optional note, then advance via `下一题 →`
+      stepper1.queryByClass('v5-qa-opt')[0]!.click()
+      expect(stepper1.queryByClass('v5-qa-opt')[0]!.classList.contains('is-selected')).toBe(true)
+      const q1Custom = stepper1.querySelector('[data-qa-custom-input="true"]')!
+      q1Custom.value = '优先展示液冷案例'
+      q1Custom.dispatch('input')
+      stepper1.querySelector('[data-qa-action="next"]')!.click()
+
+      // Step 2 of 3 (multi-select): verify `问题 2 / 3`, `[← 上一题]`, multi-select toggles + custom input
+      expect(stepper1.queryByClass('v5-qa-badge')[0]!.textContent).toBe('问题 2 / 3')
+      expect(stepper1.textContent).toContain('需要重点补强的章节模块有哪些？')
+      expect(stepper1.querySelector('[data-qa-action="prev"]')).toBeTruthy()
+
+      // Toggle option ① & ②, plus add custom module in `其他 / 补充说明`
+      stepper1.queryByClass('v5-qa-opt')[0]!.click()
+      stepper1.queryByClass('v5-qa-opt')[1]!.click()
+      const q2Custom = stepper1.querySelector('[data-qa-custom-input="true"]')!
+      q2Custom.value = '碳足迹测算附表'
+      q2Custom.dispatch('input')
+
+      // Test navigating back via `[← 上一题]` preserves Step 1 selection, then forward to Step 3!
+      stepper1.querySelector('[data-qa-action="prev"]')!.click()
+      expect(stepper1.queryByClass('v5-qa-badge')[0]!.textContent).toBe('问题 1 / 3')
+      expect(stepper1.queryByClass('v5-qa-opt')[0]!.classList.contains('is-selected')).toBe(true)
+      stepper1.querySelector('[data-qa-action="next"]')!.click()
+      stepper1.querySelector('[data-qa-action="next"]')!.click()
+
+      // Step 3 of 3 (text input + final obsidian `[提交回答]`)
+      expect(stepper1.queryByClass('v5-qa-badge')[0]!.textContent).toBe('问题 3 / 3')
+      expect(stepper1.textContent).toContain('期望初稿交付时间与特别说明')
+      const submitBtn = stepper1.querySelector('[data-qa-action="submit"]')!
+      expect(submitBtn.textContent).toBe('提交回答')
+
+      const q3Input = stepper1.querySelector('[data-qa-custom-input="true"]')!
+      q3Input.value = '本周五 18:00 前交付'
+      q3Input.dispatch('input')
+      submitBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // Verify exact submission payload AND strict Zod schema validity!
+      expect(submittedCards).toHaveLength(1)
+      expect(submittedCards[0]!.cardId).toBe('crd_qa_multi_1')
+      const parsed = CardResponseInputSchema.parse(submittedCards[0]!.payload)
+      expect(parsed).toMatchObject({
+        action: 'submit',
+        values: {
+          priority_dim: 'tech_depth',
+          focus_modules: ['liquid_cooling', 'sla_ops', '碳足迹测算附表'],
+          deadline_note: '本周五 18:00 前交付',
+        },
+      })
+      expect(parsed.comment).toContain('技术方案深度（补充：优先展示液冷案例）')
+      expect(parsed.comment).toContain('液冷散热方案、驻场运维 SLA、碳足迹测算附表')
+      expect(parsed.comment).toContain('本周五 18:00 前交付')
+
+      // Card 1 collapses to `✓ 已确认` while Card 2 remains open & interactive!
+      expect(env.streamMount.queryByClass('v5-decision-confirmed')).toHaveLength(1)
+      expect(env.streamMount.queryByClass('v5-qa-stepper')).toHaveLength(1)
+
+      dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('20. suppresses duplicate right-column .v5-update-whisper when V5 Topbar owns #v5-topbar-update-slot (U1-A), while keeping standalone fallback working', () => {
+    const env = installV5DomEnv()
+    try {
+      // Case A: Standalone (no #v5-topbar-update-slot) -> renders `.v5-update-whisper`
+      const dockStandalone = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+      env.win.dispatchEvent({
+        type: 'xuzhang:app-update-available',
+        detail: { currentBuildHash: 'aaa111', latestBuildHash: 'bbb222' },
+      })
+      expect(dockStandalone.sseBar!.getUpdateState().visible).toBe(true)
+      dockStandalone.destroy()
+
+      // Case B: V5 Topbar owns #v5-topbar-update-slot -> suppresses duplicate right-column update bar!
+      const topbarSlot = env.doc.createElement('div')
+      topbarSlot.id = 'v5-topbar-update-slot'
+      env.body.appendChild(topbarSlot)
+
+      const dockWithTopbar = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+      env.win.dispatchEvent({
+        type: 'xuzhang:app-update-available',
+        detail: { currentBuildHash: 'aaa111', latestBuildHash: 'ccc333' },
+      })
+      expect(dockWithTopbar.sseBar!.getUpdateState().visible).toBe(false)
+      dockWithTopbar.destroy()
     } finally {
       env.restore()
     }

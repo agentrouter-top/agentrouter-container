@@ -175,6 +175,7 @@ export function createSseWhisperBar({
   }
 
   function showUpdateAvailable(detail = {}) {
+    if (d?.getElementById?.('v5-topbar-update-slot')) return
     if (!detail || typeof detail !== 'object') return
     const latestHash =
       typeof detail.latestBuildHash === 'string' && detail.latestBuildHash.trim()
