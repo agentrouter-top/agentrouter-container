@@ -42,6 +42,7 @@ export function createTopbarPopoversController({
   onOpenAccountDrawer = null,
   onSignOut = null,
   onShowToast = null,
+  onReloadForUpdate = null,
 } = {}) {
   let accountOpen = false
   let notifyOpen = false
@@ -50,6 +51,9 @@ export function createTopbarPopoversController({
   let toastPaused = false
   let toastRemainingMs = CROSS_TOAST_DURATION_MS
   let toastStartedAt = 0
+  let availableUpdateHash = null
+  let dismissedUpdateHash = null
+  let lastAnimatedUpdateHash = null
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -137,6 +141,112 @@ export function createTopbarPopoversController({
     } else {
       onShowToast?.('当前工程暂无可导出成稿，请先生成交付文档', 'info', 2800)
     }
+  }
+
+  function resolveEffectiveUpdateHash() {
+    const fromState =
+      typeof state.availableUpdateBuildHash === 'string' && state.availableUpdateBuildHash.trim()
+        ? state.availableUpdateBuildHash.trim()
+        : null
+    return availableUpdateHash || fromState
+  }
+
+  function renderUpdateSlot(slotEl) {
+    const d = getDoc()
+    const target = slotEl || d?.getElementById?.('v5-topbar-update-slot')
+    if (!d || !target) return
+    clearEl(target)
+
+    const hash = resolveEffectiveUpdateHash()
+    if (!hash || hash === dismissedUpdateHash) {
+      target.dataset.updateState = 'hidden'
+      delete target.dataset.latestBuildHash
+      return
+    }
+
+    const shouldAnimate = lastAnimatedUpdateHash !== hash
+    lastAnimatedUpdateHash = hash
+    target.dataset.updateState = 'available'
+    target.dataset.latestBuildHash = hash
+
+    const stage = h(
+      'div',
+      {
+        id: 'v5-u1-update-stage',
+        class: `v5-u1-stage${shouldAnimate ? ' is-entering' : ''}`,
+        role: 'status',
+        'aria-live': 'polite',
+        dataset: { u1Variant: 'A', latestBuildHash: hash },
+      },
+      [
+        h('div', { class: 'v5-u1-pill-a', dataset: { u1Body: 'A' } }, [
+          h('span', { class: 'v5-u1-a-dot', 'aria-hidden': 'true' }, [], d),
+          h('span', { class: 'v5-u1-a-label', text: '发现新版本' }, [], d),
+          h('button', {
+            id: 'v5-u1-update-btn',
+            type: 'button',
+            class: 'v5-u1-a-btn',
+            text: '更新',
+            on: {
+              click: (e) => {
+                e?.stopPropagation?.()
+                if (typeof onReloadForUpdate === 'function') {
+                  onReloadForUpdate({ latestBuildHash: hash })
+                } else {
+                  getWin()?.location?.reload?.()
+                }
+              },
+            },
+          }, [], d),
+          h('button', {
+            id: 'v5-u1-dismiss-btn',
+            type: 'button',
+            class: 'v5-u1-a-close',
+            'aria-label': '稍后提醒',
+            title: '稍后提醒',
+            text: '×',
+            on: {
+              click: (e) => {
+                e?.stopPropagation?.()
+                dismissUpdate()
+              },
+            },
+          }, [], d),
+        ], d),
+        h('div', { class: 'v5-u1-tooltip', role: 'tooltip' }, [
+          h('span', { class: 'v5-u1-tooltip-dot', 'aria-hidden': 'true' }, [], d),
+          h('span', { text: '草稿与排队消息均完整保留' }, [], d),
+          h('span', { class: 'v5-u1-tooltip-muted', text: '· 0.2 秒无损切换' }, [], d),
+        ], d),
+      ],
+      d,
+    )
+    target.appendChild(stage)
+  }
+
+  function showUpdateAvailable(detail = {}) {
+    if (!detail || typeof detail !== 'object') return
+    const latestHash =
+      typeof detail.latestBuildHash === 'string' && detail.latestBuildHash.trim()
+        ? detail.latestBuildHash.trim()
+        : typeof detail.buildHash === 'string' && detail.buildHash.trim()
+          ? detail.buildHash.trim()
+          : ''
+    if (!latestHash) return
+    availableUpdateHash = latestHash
+    renderUpdateSlot()
+  }
+
+  function dismissUpdate() {
+    const hash = resolveEffectiveUpdateHash()
+    if (hash) {
+      dismissedUpdateHash = hash
+    }
+    renderUpdateSlot()
+  }
+
+  function handleAppUpdateEvent(evt) {
+    showUpdateAvailable(evt?.detail || {})
   }
 
   function renderTopbar() {
@@ -258,9 +368,18 @@ export function createTopbarPopoversController({
       },
     }, [], d)
 
+    const updateSlot = h(
+      'div',
+      { id: 'v5-topbar-update-slot', class: 'v5-top-center', dataset: { updateState: 'hidden' } },
+      [],
+      d,
+    )
+    renderUpdateSlot(updateSlot)
+
     rightChildren.push(h('div', { class: 'v5-notify-anchor' }, [bellBtn], d), acctBtn)
     host.appendChild(h('header', { id: 'v5-topbar', class: 'v5-topbar', role: 'banner' }, [
       leftSlot,
+      updateSlot,
       h('div', { class: 'v5-top-right' }, rightChildren, d),
     ], d))
   }
@@ -465,12 +584,14 @@ export function createTopbarPopoversController({
     getDoc()?.addEventListener?.('keydown', handleGlobalKeydown)
     getDoc()?.addEventListener?.('click', handleGlobalClick)
     getWin()?.addEventListener?.('xuzhang:cross-project-notify', handleCrossNotifyEvent)
+    getWin()?.addEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
   }
 
   function unbind() {
     getDoc()?.removeEventListener?.('keydown', handleGlobalKeydown)
     getDoc()?.removeEventListener?.('click', handleGlobalClick)
     getWin()?.removeEventListener?.('xuzhang:cross-project-notify', handleCrossNotifyEvent)
+    getWin()?.removeEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
     clearToastTimer()
   }
 
@@ -489,6 +610,16 @@ export function createTopbarPopoversController({
     closePopovers,
     showCrossProjectToast,
     dismissCrossToast,
+    showUpdateAvailable,
+    dismissUpdate,
+    getUpdateState: () => {
+      const hash = resolveEffectiveUpdateHash()
+      return {
+        visible: Boolean(hash && hash !== dismissedUpdateHash),
+        latestBuildHash: hash,
+        dismissedBuildHash: dismissedUpdateHash,
+      }
+    },
     isAccountOpen: () => accountOpen,
     isNotifyOpen: () => notifyOpen,
     destroy: () => { unbind(); closePopovers(); dismissCrossToast() },

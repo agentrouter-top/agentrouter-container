@@ -135,6 +135,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
         }
       }
     }
+    getShell()?.layoutResizers?.sync?.()
     return true
   }
 
