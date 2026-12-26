@@ -1,0 +1,21 @@
+{
+  "name": "agentrouter-signals",
+  "displayName": "AgentRouter Signals",
+  "version": "1.0.0",
+  "description": "Universal real-time signal receiver sidecar, PreInvocation unread-signal injector, and gentle dual-role time-awareness guard for AgentRouter.",
+  "author": {
+    "name": "AgentRouter",
+    "url": "https://agentrouter.top"
+  },
+  "homepage": "https://github.com/agentrouter-top/agentrouter-container",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/agentrouter-top/agentrouter-container"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check unread platform signals and triage pending user feedback",
+    "Start a 0-token background signal-wait listener for incoming signals",
+    "Inspect recent bidirectional user-platform threads and draft a reply"
+  ]
+}
