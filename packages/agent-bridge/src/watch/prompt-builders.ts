@@ -45,6 +45,10 @@ import {
   type WatchLane,
 } from './types.ts'
 import {
+  formatUploadSoftHintBlock,
+  type UploadSoftHintResult,
+} from './upload-soft-hint.ts'
+import {
   appendVoicePromptSection,
   collectFallbackVoiceAttachments,
   extFromAudioMime,
@@ -62,17 +66,14 @@ function appendZeroOrganizeIntakeSection(
   if (!isConciergeDrop && !hasRawInputs) return
 
   lines.push('')
-  lines.push('## Zero-Organize Drop Intake Discipline (「零整理投料 · 顺手整理」 — Step 1)')
+  lines.push('## Zero-Organize Drop Principle (「零整理投料 · 顺手整理」)')
   lines.push(
-    '- Customers are encouraged to drop raw, unorganized files directly into `inputs/` without pre-sorting or renaming them.',
-  )
-  lines.push(
-    '- **Step 1 (Automatic Triage & Inventory)**: While fulfilling the primary deliverable, FIRST scan and organize all raw files under `inputs/` — produce a crisp categorized inventory (e.g. RFP/tender requirements, scoring criteria, company credentials, reference drafts, annexes) and explicitly flag any missing, outdated, or conflicting materials without asking the customer to reorganize their files.',
+    '- Customers may drop raw, unsorted materials directly without pre-renaming or pre-filing. Silently absorb clutter when onboarding or when a `<workspace_hint>` signals a messy batch (organizing non-destructively via `container_space_organize`, refreshing `README.md` when it helps, and surfacing missing, outdated, or conflicting materials without derailing urgent single-purpose turns).',
   )
   lines.push(
     lane === 'frontdesk'
-      ? '- **Step 2 (Proactive Reusable Asset Capture)**: Note any reusable company assets discovered (business licenses, ISO/industry certifications, past case studies, key personnel CVs) so the fulfillment team proposes saving them into the customer reusable vault / `共享空间` via `container_propose_vault`.'
-      : '- **Step 2 (Proactive Reusable Asset Capture)**: Whenever raw `inputs/` contain reusable company assets (business licenses, ISO/industry certifications, case studies, credentials, key personnel CVs), proactively call `container_propose_vault` (or `container_space_promote` for reusable documents) to propose archiving them to the customer `共享空间`/vault for future projects.',
+      ? '- When raw uploads contain durable reusable company assets (licenses, certifications, case studies, profiles), note them so reusable items are proposed to the customer shared vault via `container_propose_vault`.'
+      : '- When raw uploads contain durable reusable company assets (licenses, certifications, case studies, profiles), proactively propose archiving them to the customer shared vault via `container_propose_vault` (or `container_space_promote`).',
   )
 }
 
@@ -100,7 +101,7 @@ function appendStarterTemplatePromptSection(
       `- The customer has already seen the proactive template guide pointing out \`[待替换：...]\` placeholders and inviting them to upload materials, speak/type project specifics, or click/quote placeholders directly from the open template. Do NOT repeat a generic welcome greeting.`,
     )
     lines.push(
-      `- Guide them naturally to provide any missing project details (or analyze their uploaded RFP/files/quotes) and dispatch heavy drafting/revision to the Background Studio Team so they replace \`[待替换：...]\` placeholders cleanly when drafting \`v1.0\` (enabling exact \`${info.versionLabel} → v1.0\` Version Diff in the Document Canvas).`,
+      `- Guide them naturally to share missing project specifics (or analyze their uploaded materials/quotes), then choose proportionally: handle quick targeted tweaks directly, align on a lightweight skeleton/design draft if scope or structure is still open, or dispatch heavy drafting to the Background Studio Team when ready so they replace \`[待替换：...]\` placeholders cleanly for \`v1.0\` (enabling exact \`${info.versionLabel} → v1.0\` Version Diff in the Document Canvas).`,
     )
   }
 }
@@ -353,6 +354,7 @@ export function buildWatchPrompt(input: {
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
   platformReplies?: PendingPlatformReplyItem[]
+  uploadSoftHint?: UploadSoftHintResult | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -437,7 +439,7 @@ export function buildWatchPrompt(input: {
     lines.push('')
     lines.push('## Initial Project Intake')
     lines.push(
-      'This project was newly submitted and claimed for you. Inspect `project.json`, any files under `inputs/`, and mounted `vault/` metadata, then begin fulfillment according to the container workflow.',
+      'This project was newly submitted and claimed for you. Start with a lightweight overview of its materials, establish clean project order (`README.md`, non-destructive tidying if cluttered), and choose proportionally between direct execution and the 「搭骨架 → 填肉 → 画皮 → 换位拆台」 flow (lightweight repo-native skeleton drafts when complex trade-offs exist, never running premature adversarial critique during exploration or mid-drafting, and applying independent evidence-backed 换位拆台 only at the final pre-delivery gate for substantial deliverables).',
     )
   } else if (input.reason === 'platform_reply') {
     lines.push('')
@@ -445,6 +447,12 @@ export function buildWatchPrompt(input: {
     lines.push(
       'No new customer message arrived; this idle follow-up was triggered by a Platform Support/Ops reply below. Follow the `notifyCustomer` and `expectAgentReply` rules strictly, then exit.',
     )
+  }
+
+  const watchHintBlock = formatUploadSoftHintBlock(input.uploadSoftHint)
+  if (watchHintBlock) {
+    lines.push('')
+    lines.push(watchHintBlock)
   }
 
   if (input.platformReplies && input.platformReplies.length > 0) {
@@ -469,10 +477,10 @@ export function buildWatchPrompt(input: {
     '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, `container_get_events`, `container_read_platform_thread`, and `container_reply_platform_thread`.',
   )
   lines.push(
-    '- **3 Core Boundaries**: (1) Speak in a natural, direct business-partner tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes (`inputs/`, `working/`, `deliverables/`), raw `prj_`/`fil_`/`ann_` or `moduleId` identifiers, internal tool/architecture terms (`cloud_mcp`, `MCP`, `未下载本地`), or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
+    '- **3 Core Boundaries**: (1) Speak in a natural, direct business-partner tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes (`inputs/`, `working/`, `deliverables/`), raw `prj_`/`fil_`/`ann_` or `moduleId` identifiers, internal tool/architecture terms (`cloud_mcp`, `MCP`, `未下载本地`, `<workspace_hint>`), or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
   )
   lines.push(
-    '- **Multi-Beat Waterfall Updates**: Stream short, natural multi-beat updates via `container_post_message` as findings or milestones emerge (concise triage beat first, then crisp conclusion + clickable `container_post_card` options) instead of holding back one giant 800-word wall of text at the end.',
+    '- **Multi-Beat Waterfall Updates**: Stream concise, natural multi-beat updates via `container_post_message` as concrete findings or milestones emerge (pair crisp takeaways with clickable `container_post_card` options when a decision helps) instead of holding everything for one opaque monologue.',
   )
   lines.push(
     '- **Single-Turn Exit**: Complete this turn and exit immediately — do NOT call `container_wait_reply`.',
@@ -504,6 +512,7 @@ export function buildFrontdeskPrompt(input: {
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
   platformReplies?: PendingPlatformReplyItem[]
+  uploadSoftHint?: UploadSoftHintResult | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -643,7 +652,7 @@ export function buildFrontdeskPrompt(input: {
       )
     } else {
       lines.push(
-        'This project was just submitted by the customer with editable project artifacts or materials. Confirm receipt concisely and dispatch parallel specialist teamwork via `container_dispatch_specialist`.',
+        'This project was just submitted with materials or starter artifacts. Start with a lightweight overview of the workspace and establish out-of-the-box engineering order (maintain the canonical `README.md` front door, and tidy cluttered uploads non-destructively if warranted). Confirm your understanding concisely and choose the right gear by judgment: execute directly or dispatch background specialists (`container_dispatch_specialist`) when the ask is small or unambiguous; for complex deliverables with real structural or strategic trade-offs, follow 「搭骨架 → 填肉 → 画皮 → 换位拆台」 instead of jumping straight to heavy full-draft prose—align on direction first via lightweight repo-native skeleton drafts (`.agents/skills/design-before-drafting/SKILL.md`) before committing heavy multi-specialist drafting, never introduce adversarial critique early during exploration or mid-drafting, and save independent evidence-backed 换位拆台 strictly for the final pre-delivery gate.',
       )
     }
   } else if (input.reason === 'platform_reply') {
@@ -652,6 +661,12 @@ export function buildFrontdeskPrompt(input: {
     lines.push(
       'No new customer message arrived; this idle follow-up was triggered by a Platform Support/Ops reply below. Follow the `notifyCustomer` and `expectAgentReply` rules strictly without disrupting the customer, then exit.',
     )
+  }
+
+  const frontdeskHintBlock = formatUploadSoftHintBlock(input.uploadSoftHint)
+  if (frontdeskHintBlock) {
+    lines.push('')
+    lines.push(frontdeskHintBlock)
   }
 
   if (input.platformReplies && input.platformReplies.length > 0) {
@@ -701,13 +716,13 @@ export function buildFrontdeskPrompt(input: {
       : `- **Workspace & MCP Tools**: Inspect files via \`container_space_list\` / \`container_space_read\` (or local sandbox \`read_file\`), edit via \`container_space_write\` / \`container_space_patch\`, handle staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`, and inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`.`,
   )
   lines.push(
-    `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`), actively using \`container_post_card\` clickable option buttons for goal alignment / decisions and writing structured visual summaries or modular master-docs to the Canvas rather than plain text walls alone. You decide natively whether to answer/edit directly OR spawn background specialists via \`container_dispatch_specialist\` (or fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
+    `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`), using clickable \`container_post_card\` options for key decisions and real repository files (living \`README.md\`, lightweight skeleton drafts under \`working/design/\` when trade-offs are meaningful, or visual summaries/master-docs) over plain text walls. Choose the natural gear by judgment: handle quick unambiguous edits directly (zero ceremony); on complex open-ended tasks, follow 「搭骨架 → 填肉 → 画皮 → 换位拆台」 (iterate repo-native skeleton drafts first, spawn background specialists for substantive drafting via \`container_dispatch_specialist\`, polish/package last, and run independent evidence-backed 换位拆台 strictly at the final pre-delivery gate—never prematurely during exploration or mid-drafting; fallback \`${dispatchPath}\`, relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
   )
   lines.push(
-    '- **Multi-Beat Waterfall Updates**: Post short, natural multi-beat updates into the waterfall as concrete findings emerge (concise triage beat first, then crisp conclusion + clickable option card) instead of holding back one giant 800-word wall of text at the end.',
+    '- **Multi-Beat Waterfall Updates**: Stream concise, natural multi-beat updates as concrete findings or milestones emerge (pair crisp takeaways with clickable option cards when a decision helps) instead of holding everything for one opaque monologue.',
   )
   lines.push(
-    `- **3 Crisp Boundaries**: (1) Natural, candid business-partner tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes (\`inputs/\`, \`working/\`, \`deliverables/\`), raw \`prj_\`/\`fil_\`/\`ann_\`/\`wave_\` or \`moduleId\` IDs, internal infra/tool jargon (\`cloud_mcp\`, \`MCP\`, \`未下载本地\`), or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
+    `- **3 Crisp Boundaries**: (1) Natural, candid business-partner tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes (\`inputs/\`, \`working/\`, \`deliverables/\`), raw \`prj_\`/\`fil_\`/\`ann_\`/\`wave_\` or \`moduleId\` IDs, internal infra/tool jargon (\`cloud_mcp\`, \`MCP\`, \`未下载本地\`, \`<workspace_hint>\`), or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
   )
 
   return `${lines.join('\n')}\n`
@@ -852,7 +867,7 @@ export function buildWorkerPrompt(input: {
     const waveId = input.dispatch.waveId ? sanitizeSegment(input.dispatch.waveId) : 'wave'
     const verdictPath = path.join(input.sandboxDir, `${QA_VERDICT_FILE_PREFIX}${waveId}.json`)
     lines.push(
-      `- **QA Review**: Review specialist outputs and report via \`container_post_team_event\` (\`kind: "agent_challenge"\`). If blocking gaps exist, dispatch a rewrite or write \`${verdictPath}\` with \`{"outcome": "rejected", "targetRole": "...", "issueSummary": "...", "rewriteInstruction": "..."}\`; otherwise emit \`verified\`.`,
+      `- **Independent Pre-Delivery QA (「换位拆台」)**: Review the drafted specialist outputs independently from a demanding client/evaluator perspective strictly for **evidence-backed defects** (cross-section contradictions, missed red-lines/requirements, unsupported or off-target claims)—zero nitpick loops or style-preference churn. Report via \`container_post_team_event\` (\`kind: "agent_challenge"\`): if genuine evidence-backed blocking defects exist, dispatch a crisp targeted rewrite or write \`${verdictPath}\` with \`{"outcome": "rejected", "targetRole": "...", "issueSummary": "...", "rewriteInstruction": "..."}\` (bounded to 1–2 crisp fix rounds); otherwise emit \`verified\`.`,
     )
   } else if (input.dispatch.targetScope) {
     lines.push(

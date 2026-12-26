@@ -1,5 +1,5 @@
 // Managed built-in principle-driven Knowledge Skills seeder for lightweight `cloud_mcp` workspaces.
-// Seeds 4 industry-agnostic, non-script heuristics skills under `<sandboxDir>/.agents/skills/*/SKILL.md`
+// Seeds 5 industry-agnostic, non-script heuristics skills under `<sandboxDir>/.agents/skills/*/SKILL.md`
 // with valid YAML frontmatter, managed comment markers preserving custom operator additions verbatim,
 // per-path mutex locking, Windows-safe atomic renames, and zero-write no-op idempotency.
 import { randomUUID } from 'node:crypto'
@@ -104,8 +104,45 @@ export const BUILT_IN_CLOUD_SKILLS: readonly BuiltInCloudSkill[] = Object.freeze
       '',
       '## 4. Guardrails & Anti-Patterns',
       '',
-      '- Treat `inputs/` as strictly immutable; never bulk-sync large raw catalogs onto local disk or leak binaries into the workspace root.',
+      '- Never alter original file contents or delete `inputs/` originals (non-destructive folder organization via `container_space_organize` is safe); never bulk-sync large raw catalogs onto local disk or leak binaries into the workspace root.',
       '- Keep all triage mechanics (`summaryOnly`, `sha256`, file IDs, bucket names) silent in user conversation—report only crisp business findings and next choices.',
+    ].join('\n'),
+  }),
+  Object.freeze({
+    name: 'design-before-drafting',
+    description:
+      'Use when shaping a complex or open-ended deliverable with meaningful trade-offs before committing heavy background drafting. Guides the "搭骨架 → 填肉 → 画皮 → 换位拆台" progression via repo-native skeleton drafts, iterative alignment, living README stewardship, strict final-gate independent critique, and knowing when to skip straight to execution.',
+    descriptionLines: Object.freeze([
+      'Use when shaping a complex or open-ended deliverable with meaningful trade-offs',
+      'before committing heavy background drafting. Guides the "搭骨架 → 填肉 → 画皮 → 换位拆台"',
+      'progression via repo-native skeleton drafts, iterative alignment, living README',
+      'stewardship, strict final-gate critique, and knowing when to skip straight to execution.',
+    ]),
+    body: [
+      '# Design Before Drafting — Principles & Taste',
+      '',
+      '> **Core Mindset — 「搭骨架 → 填肉 → 画皮 → 换位拆台」**: Never jump straight to "直接画皮" (pouring out dozens of polished pages before the skeleton and framing are aligned). Cheap alignment on the skeleton beats painful throwaway rework; keep momentum clean and reserve independent adversarial critique strictly for the final pre-delivery gate.',
+      '',
+      '## 1. Judge When to Build the Skeleton First (Never Perform Ceremony)',
+      '',
+      '- **Build the skeleton first when trade-offs are real**: For substantial or open-ended deliverables where framing, architecture, or strategic emphasis could credibly diverge, align on lightweight skeleton drafts *before* launching heavy specialist drafting.',
+      '- **Skip straight to execution when the skeleton is already settled**: For quick typo fixes, small localized edits, routine updates, or requests with an explicit locked structure, execute directly without inventing options or ceremony for show.',
+      '',
+      '## 2. 搭骨架 — Make Design Drafts First-Class Project Artifacts',
+      '',
+      '- **Live in the repository, never buried in chat walls**: Write lightweight skeleton drafts as real Markdown files in a clean subfolder (such as `working/design/`)—outlines, core framing and assumptions, table headers with sample rows, or storyboards—paired with a brief comparison guide surfacing genuine trade-offs and your candid recommendation.',
+      '- **Let the problem set the option count**: Sometimes one sharp skeleton to validate is right; sometimes two or more genuinely distinct directions clarify a real fork. Never pad with filler choices to hit an arbitrary quota.',
+      '- **Pair workspace drafts with crisp foreground interaction**: Highlight key decision points concisely in chat (with clickable `container_post_card` choices when helpful) so the user can inspect real drafts side-by-side and iterate cheaply.',
+      '',
+      '## 3. 填肉 → 画皮 → 换位拆台 (Strict Gate Discipline)',
+      '',
+      '- **Fill the meat, then polish**: Iterate the skeleton lightly until direction is confirmed; hand the agreed skeleton to background specialists (`teamwork` / studio workers) for substantive evidence, calculations, and cross-document consistency (**填肉**), then apply layout polish and packaging (**画皮**).',
+      '- **Never run premature adversarial critique**: NEVER introduce "换位拆台" early during **搭骨架** exploration or mid-**填肉** drafting where it slows creative momentum.',
+      '- **Independent pre-delivery 换位拆台 gate**: Strictly at the final pre-delivery gate for substantial deliverables, have an independent role (not involved in drafting) scrutinize from a demanding client/evaluator perspective strictly for evidence-backed defects—contradictions, missed red-lines, or off-target claims—bounded to 1–2 crisp fix rounds (zero nitpick loops; skip on minor edits).',
+      '',
+      '## 4. Keep a Living `README.md` Front Door',
+      '',
+      '- **Make the project self-explanatory out of the box**: Maintain the canonical `README.md` (`area: "deliverables", path: "README.md"`) as a concise map of the agreed goal, current stage, organized folders, active design drafts or deliverables, and open decisions—written purely in plain business language with zero internal tool or orchestration jargon.',
     ].join('\n'),
   }),
   Object.freeze({

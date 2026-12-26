@@ -106,6 +106,20 @@ export function sanitizeWatchCustomerSummary(
   let text = String(raw).trim()
   if (!text) return ''
 
+  // Strip any leaked <workspace_hint>...</workspace_hint> blocks (nested, unclosed, or stray tags)
+  let prevHintText: string
+  do {
+    prevHintText = text
+    text = text.replace(
+      /<workspace_hint\b[^>]*>(?:(?!<\/?workspace_hint\b)[\s\S])*?<\/workspace_hint\s*>/gi,
+      ' ',
+    )
+  } while (text !== prevHintText)
+  text = text.replace(/<workspace_hint\b[^>]*>[\s\S]*$/gi, ' ')
+  text = text.replace(/<\/?workspace_hint\b[^>]*>/gi, ' ')
+  text = text.trim()
+  if (!text) return ''
+
   // Strip duplicate leading [Role] / [QA Round N Rewrite] tags and internal taskType prefixes
   text = text.replace(/^\[(?:QA\s+Round\s+\d+\s+Rewrite|[^\]]{1,40})\]\s*/i, '')
   text = text.replace(/^(?:analyze|draft|revise|propose_vault|assemble|custom)\s*[:：]\s*/i, '')

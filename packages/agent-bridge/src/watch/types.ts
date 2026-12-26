@@ -306,6 +306,17 @@ export interface WatchConfig {
   executorNodeId?: string
   executorDisplayName?: string
   storeHeartbeatIntervalMs?: number
+  standbyGatePath?: string
+  standbyTimeoutMs?: number
+}
+
+export interface UploadSoftHintState {
+  seenInputFileIds: string[]
+  seenWatermarkAt?: string | null
+  seenOverflowed?: boolean
+  lastHintedSeq: number
+  lastHintedAt: string | null
+  lastHintFingerprint: string | null
 }
 
 export interface ProjectWatchState {
@@ -327,6 +338,7 @@ export interface ProjectWatchState {
   lastWorkerStatus: 'idle' | 'running' | 'ok' | 'error' | null
   lastWorkerError: string | null
   transcriptCursors: Record<string, number>
+  uploadHintState?: UploadSoftHintState
 }
 
 export interface RunnerTurnUsage {
@@ -398,6 +410,7 @@ export interface AgentWatchDaemonOptions {
   sseBaseReconnectMs?: number
   processPid?: number
   drainPollIntervalMs?: number
+  isProcessAliveFn?: (pid: number) => boolean
   onLog?: (line: string) => void
 }
 

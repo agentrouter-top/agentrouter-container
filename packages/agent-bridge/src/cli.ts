@@ -6,7 +6,7 @@
 // Usage:
 //   AR_BRIDGE_URL=https://your-container.example.com AR_BRIDGE_TOKEN=ar_brg_xxx node packages/agent-bridge/src/cli.ts
 //   AR_BRIDGE_URL=https://your-container.example.com AR_BRIDGE_TOKEN=ar_brg_xxx node packages/agent-bridge/src/cli.ts watch
-import { readFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -186,6 +186,10 @@ Watch mode environment variables (or CLI flags):
   AR_WATCH_FRONTDESK_WARM_TTL_MS <ms>  Idle eviction TTL for warm frontdesk sessions (default: 900000)
   AR_WATCH_ONCE=1 / --once             Run a single poll pass and exit cleanly
   AR_WATCH_NO_SEED=1 / --no-seed       Disable smart startup seeding of pre-existing projects
+  AR_WATCH_STANDBY_GATE / --standby-gate <path>
+                                       Passive standby promotion gate file for Blue/Green zero-downtime swap
+  AR_WATCH_STANDBY_TIMEOUT_MS / --standby-timeout-ms <ms>
+                                       Max wait for standby promotion gate before self-exit (default: 60000)
   --no-sse                             Disable outbound SSE subscriptions (poll-only fallback)
 
 Optional Store Project Control Plane executor heartbeat (fail-open, active only when all 3 required vars are set):
@@ -394,6 +398,16 @@ export function parseCliArgs(
         'AR_STORE_HEARTBEAT_INTERVAL_MS',
       )
     : undefined
+  let standbyGatePath = env.AR_WATCH_STANDBY_GATE?.trim()
+    ? path.resolve(env.AR_WATCH_STANDBY_GATE.trim())
+    : undefined
+  let standbyTimeoutMs = env.AR_WATCH_STANDBY_TIMEOUT_MS
+    ? parseIntArg(
+        env.AR_WATCH_STANDBY_TIMEOUT_MS,
+        60_000,
+        'AR_WATCH_STANDBY_TIMEOUT_MS',
+      )
+    : undefined
 
   let drain = false
   let drainPid: number | 'all' | undefined
@@ -598,6 +612,11 @@ export function parseCliArgs(
         30_000,
         '--store-heartbeat-interval-ms',
       )
+    } else if (arg === '--standby-gate' && argv[i + 1]) {
+      const rawGate = argv[++i]!.trim()
+      standbyGatePath = rawGate ? path.resolve(rawGate) : undefined
+    } else if (arg === '--standby-timeout-ms' && argv[i + 1]) {
+      standbyTimeoutMs = parseIntArg(argv[++i], 60_000, '--standby-timeout-ms')
     } else if (
       (subcommand === 'signal-ack' || subcommand === 'signal-reply') &&
       arg &&
@@ -918,6 +937,10 @@ export function parseCliArgs(
         executorNodeId,
         executorDisplayName,
         storeHeartbeatIntervalMs,
+        ...(standbyGatePath ? { standbyGatePath } : {}),
+        ...(standbyTimeoutMs !== undefined
+          ? { standbyTimeoutMs: Math.max(50, standbyTimeoutMs) }
+          : {}),
       },
     }
   }
@@ -1079,16 +1102,29 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
 
   if (parsed.mode === 'watch') {
     const daemon = new AgentWatchDaemon({ config: parsed.config })
-    let shuttingDown = false
-    const handleSignal = () => {
-      if (shuttingDown) return
-      shuttingDown = true
+    let hardStopping = false
+    const handleHardStop = () => {
+      if (hardStopping) return
+      hardStopping = true
       void daemon.stop().finally(() => {
         process.exit(0)
       })
     }
-    process.once('SIGINT', handleSignal)
-    process.once('SIGTERM', handleSignal)
+    const handleGracefulDrain = (reason: string) => {
+      if (hardStopping) return
+      if (daemon.isDraining()) {
+        handleHardStop()
+        return
+      }
+      void daemon.drain({ reason }).finally(() => {
+        process.exit(0)
+      })
+    }
+    process.on('SIGINT', handleHardStop)
+    process.on('SIGTERM', () => handleGracefulDrain('sigterm'))
+    if (process.platform !== 'win32') {
+      process.on('SIGUSR2', () => handleGracefulDrain('sigusr2'))
+    }
     await daemon.start()
     return
   }
@@ -1133,7 +1169,7 @@ const isDirectMain =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
 
 if (isDirectMain) {
-  runBridgeCli().catch((err) => {
+  runBridgeCli().catch(async (err) => {
     const raw = err instanceof Error ? err.message : String(err)
     const safe = redactSecrets(
       raw,
@@ -1141,6 +1177,22 @@ if (isDirectMain) {
         Boolean,
       ),
     )
+    const cliArgs = process.argv.slice(2)
+    if (cliArgs[0] === 'watch') {
+      const logFileEnv = process.env.AR_WATCH_LOG_FILE?.trim()
+      const workDirEnv = process.env.AR_WORK_DIR?.trim()
+      const logPath =
+        logFileEnv || (workDirEnv ? path.join(path.resolve(workDirEnv), 'watch.log') : null)
+      if (logPath) {
+        try {
+          await mkdir(path.dirname(logPath), { recursive: true })
+          const line = `[${new Date().toISOString()}] [ERROR] watch_fatal pid=${process.pid} error=${JSON.stringify(safe.replace(/\s+/g, ' ').trim().slice(0, 500))}\n`
+          await appendFile(logPath, line, 'utf8')
+        } catch {
+          // Best-effort fatal log append
+        }
+      }
+    }
     process.stderr.write(`[agent-bridge] fatal: ${safe}\n`)
     process.exit(1)
   })
