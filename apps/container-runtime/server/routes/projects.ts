@@ -373,8 +373,16 @@ export async function tryRouteCustomerProjects(
 
     if (method === 'GET' && rest === '') {
       const project = await store.getProjectOrThrow(projectId, access)
+      const hideWorking = shouldHideWorkingArea(project, access)
       const files = (await store.treeCrud.listProjectFilesWithTreeMeta(projectId, access)).map(
         withPreviewKind,
+      )
+      const folders = await store.treeCrud.listProjectFolders(projectId, access)
+      const externalRefs = await store.externalRefs.listExternalRefs(projectId, access)
+      const { trashCount } = await store.treeTrash.getTrashSummaryCounts(
+        projectId,
+        hideWorking,
+        resolveTrashRetentionDays(process.env),
       )
       const hydration = await store.getHydrationEvents(projectId, {
         limit: 250,
@@ -384,6 +392,9 @@ export async function tryRouteCustomerProjects(
       sendJson(res, 200, {
         project,
         files,
+        folders,
+        externalRefs,
+        trashCount,
         events: hydration.events,
         annotations,
         lastEventSeq: hydration.lastEventSeq,

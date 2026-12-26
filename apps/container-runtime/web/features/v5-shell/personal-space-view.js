@@ -480,13 +480,21 @@ export function createPersonalSpaceViewController({
     Boolean(getPreviewProjectId()) &&
     Boolean(target?.closest?.('#v5-shell-rail-host') || target?.closest?.('#v5-space-rail'))
 
+  function clearDragVeil() {
+    if (!dragVeilActive && dragDepth === 0) return
+    dragDepth = 0
+    dragVeilActive = false
+    draggedHintCount = 0
+    setC3DragHint(false)
+    onDataChanged?.()
+  }
+
   function handleDragEnter(e) {
-    if (
-      state.layer !== 'workroom' ||
-      !hasFileTransfer(e) ||
-      isDropTargetingRightComposer(e.target) ||
-      isDropTargetingActiveRepoRail(e.target)
-    ) return
+    if (isDropTargetingRightComposer(e.target) || isDropTargetingActiveRepoRail(e.target)) {
+      clearDragVeil()
+      return
+    }
+    if (state.layer !== 'workroom' || !hasFileTransfer(e)) return
     e.preventDefault?.()
     dragDepth += 1
     draggedHintCount = Number(e.dataTransfer?.items?.length || e.dataTransfer?.files?.length || 0)
@@ -498,20 +506,27 @@ export function createPersonalSpaceViewController({
   }
 
   function handleDragOver(e) {
-    if (!dragVeilActive || isDropTargetingRightComposer(e.target)) return
+    if (isDropTargetingRightComposer(e.target) || isDropTargetingActiveRepoRail(e.target)) {
+      clearDragVeil()
+      return
+    }
+    if (!dragVeilActive) return
     e.preventDefault?.()
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  }
+
+  function handleCaptureDragOrDrop(e) {
+    if (!dragVeilActive) return
+    if (isDropTargetingActiveRepoRail(e.target) || isDropTargetingRightComposer(e.target)) {
+      clearDragVeil()
+    }
   }
 
   function handleDragLeave(e) {
     if (!dragVeilActive) return
     dragDepth = Math.max(0, dragDepth - 1)
     if (dragDepth === 0 || e.relatedTarget === null) {
-      dragDepth = 0
-      dragVeilActive = false
-      draggedHintCount = 0
-      setC3DragHint(false)
-      onDataChanged?.()
+      clearDragVeil()
     }
   }
 
@@ -521,7 +536,7 @@ export function createPersonalSpaceViewController({
     dragVeilActive = false
     draggedHintCount = 0
     setC3DragHint(false)
-    if (isDropTargetingRightComposer(e.target)) {
+    if (isDropTargetingRightComposer(e.target) || isDropTargetingActiveRepoRail(e.target)) {
       onDataChanged?.()
       return
     }
@@ -544,17 +559,23 @@ export function createPersonalSpaceViewController({
   function bindDropVeil() {
     const w = getWin()
     w?.addEventListener?.('dragenter', handleDragEnter)
+    w?.addEventListener?.('dragover', handleCaptureDragOrDrop, true)
     w?.addEventListener?.('dragover', handleDragOver)
     w?.addEventListener?.('dragleave', handleDragLeave)
+    w?.addEventListener?.('drop', handleCaptureDragOrDrop, true)
     w?.addEventListener?.('drop', handleDrop)
+    w?.addEventListener?.('dragend', clearDragVeil)
   }
 
   function unbindDropVeil() {
     const w = getWin()
     w?.removeEventListener?.('dragenter', handleDragEnter)
+    w?.removeEventListener?.('dragover', handleCaptureDragOrDrop, true)
     w?.removeEventListener?.('dragover', handleDragOver)
     w?.removeEventListener?.('dragleave', handleDragLeave)
+    w?.removeEventListener?.('drop', handleCaptureDragOrDrop, true)
     w?.removeEventListener?.('drop', handleDrop)
+    w?.removeEventListener?.('dragend', clearDragVeil)
     if (resolvedTimer) clearTimeout(resolvedTimer)
     setC3DragHint(false)
   }

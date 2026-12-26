@@ -260,6 +260,8 @@ export function syncChatAndPreviewProject({
     state.previewTrashCount = 0
   }
   if (projectChanged || !pid) {
+    state.activePreviewFile = null
+    state.activeCanvasFileId = null
     if (state.treeSelectedIds instanceof Set) state.treeSelectedIds.clear()
     else state.treeSelectedIds = new Set()
     state.treeSelectionAnchorId = null

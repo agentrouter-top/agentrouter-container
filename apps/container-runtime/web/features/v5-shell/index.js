@@ -225,6 +225,10 @@ export function createV5ShellController(ctx = {}, opts = {}) {
   async function switchRepoPreview(projectId, switchOpts = {}) {
     if (!projectId) return false
     const w = getWin()
+    if (projectId !== getPreviewProjectId()) {
+      state.activePreviewFile = null
+      state.activeCanvasFileId = null
+    }
     // If no chat project is open yet, open as initial project; otherwise strictly decouple Left Preview!
     if (!getChatProjectId() && typeof ctx.openProject === 'function') {
       await ctx.openProject(projectId)
@@ -639,6 +643,9 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     canvasBodyEl?.classList?.toggle?.('is-tree-collapsed', Boolean(state.railCollapsed))
 
     topbarPopovers.sync()
+    if (state.activeSpace === 'repo' && getPreviewProjectId()) {
+      treeCrud.maybeHydrateProjectTree(getPreviewProjectId())
+    }
     dualSpaceRail.sync()
     layoutResizers.sync()
     railTooltip.hide()

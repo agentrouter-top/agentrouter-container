@@ -8,6 +8,8 @@ import { BID_DELIVERY_RECIPE_V1 } from '@agentrouter-top/container-protocol'
 import { createV5CanvasController } from '../web/features/v5-canvas/index.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { createV5ShellController } from '../web/features/v5-shell/index.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { computeFilesFastSignature } from '../web/features/v5-shell/space-filter.js'
 import {
   buildFourBucketRepoTree,
   classifyProjectFileBucket,
@@ -1188,5 +1190,125 @@ describe('PR #89 Left-Sidebar File-Tree CRUD Overhaul (T1 + D1 + 4-Bucket + 720x
     const v5ShellFiles = await readdir(path.join(WEB_DIR, 'features/v5-shell'))
     expect(v5ShellFiles).toContain('tree-taxonomy.js')
     expect(v5ShellFiles).toContain('trash-modal.js')
+  })
+
+  it('9. Round 1 UX Red-Team regressions: O(N) rail signature, in-place dwell auto-expand (0 detach), rename blur guard, and canvas replace/SSE race resilience', async () => {
+    // A. P0-4: O(N) computeFilesFastSignature catches mutations at ANY non-sampled index (index 2 of 6)
+    const mkList = (bucketAt2: string, verAt2: number) =>
+      Array.from({ length: 6 }, (_, i) => ({
+        id: `f_${i}`,
+        filename: `doc_${i}.md`,
+        path: `doc_${i}.md`,
+        area: 'inputs',
+        lifecycleBucket: i === 2 ? bucketAt2 : 'input',
+        versionNum: i === 2 ? verAt2 : 1,
+      }))
+    const sigBefore = computeFilesFastSignature(mkList('input', 1), [], [], 0)
+    const sigAfterMove = computeFilesFastSignature(mkList('output', 1), [], [], 0)
+    const sigAfterVer = computeFilesFastSignature(mkList('input', 3), [], [], 0)
+    expect(sigAfterMove).not.toBe(sigBefore)
+    expect(sigAfterVer).not.toBe(sigBefore)
+
+    // B. P0-3: Replace (`xuzhang:v5-file-replaced`) followed immediately by SSE `file_updated` + `invalidateFiles` keeps v2 & Pine Green banner alive
+    const env = createCrudTestEnv()
+    seedProjectState()
+    try {
+      let fetchCount = 0
+      const targetFile = {
+        id: 'fil_rep_race',
+        area: 'inputs',
+        path: '重复测试.md',
+        filename: '重复测试.md',
+        mimeType: 'text/markdown',
+        bytes: 16,
+        versionNum: 1,
+        sha256: 'sha_v1',
+      }
+      state.previewFiles = [targetFile]
+      const canvas = createV5CanvasController({
+        rootEl: env.canvasRoot,
+        subbarEl: env.canvasSubbar,
+        viewportEl: env.canvasViewport,
+        toastEl: env.canvasToast,
+        apiClient: {
+          fetchFileText: vi.fn(async () => {
+            fetchCount += 1
+            return fetchCount === 1 ? '# Version One' : '# Version Two Fresh'
+          }),
+          fetchFileArrayBuffer: vi.fn(async () => new TextEncoder().encode('# Version Two Fresh').buffer),
+          buildFileDownloadUrl: () => '/api/container/v1/projects/prj_crud_1/files/fil_rep_race/download',
+        },
+      })
+
+      await canvas.openFile(targetFile, { space: 'repo', projectId: 'prj_crud_1' })
+      expect(env.canvasViewport.textContent).toContain('Version One')
+
+      const v2File = { ...targetFile, versionNum: 2, sha256: 'sha_v2' }
+      state.previewFiles = [v2File]
+      env.win.dispatchEvent({
+        type: 'xuzhang:v5-file-replaced',
+        detail: { projectId: 'prj_crud_1', fileId: 'fil_rep_race', filename: '重复测试.md', versionNum: 2, file: v2File, operation: 'replaced' },
+      })
+      await vi.waitFor(() => expect(env.canvasViewport.textContent).toContain('Version Two Fresh'))
+      expect(env.canvasViewport.querySelector('[data-testid="canvas-refresh-toast"]')).toBeTruthy()
+
+      // Simulate 300ms later SSE file_updated calling BOTH invalidateFiles AND xuzhang:v5-state-sync
+      canvas.invalidateFiles(['fil_rep_race'])
+      env.win.dispatchEvent({
+        type: 'xuzhang:v5-state-sync',
+        detail: { kind: 'file_updated', projectId: 'prj_crud_1', fileId: 'fil_rep_race', filename: '重复测试.md', versionNum: 2, operation: 'replaced' },
+      })
+      expect(env.canvasViewport.textContent).toContain('Version Two Fresh')
+      expect(env.canvasViewport.querySelector('[data-testid="canvas-refresh-toast"]')).toBeTruthy()
+
+      // C. P1-5 & P1-6: Inline rename input survives async background sync(), and external-ref folder expands on click
+      state.previewExternalRefs = [
+        {
+          id: 'xref_folder_1',
+          sourceKind: 'personal_space',
+          targetType: 'folder',
+          displayName: '共享方案',
+          sourcePath: '共享方案',
+          fileCount: 1,
+          stale: false,
+        },
+      ]
+      const listExternalRefFiles = vi.fn(async () => ({
+        files: [{ id: 'spf_child_1', filename: '子方案.md', path: '共享方案/子方案.md', mimeType: 'text/markdown', bytes: 100 }],
+      }))
+      const shell = createV5ShellController(
+        { showToast: vi.fn(), workspaceCanvas: { getV5Canvas: () => canvas } },
+        {
+          doc: env.doc,
+          win: env.win,
+          api: {
+            listProjectFiles: vi.fn(async () => ({ files: state.previewFiles, folders: [], externalRefs: state.previewExternalRefs, trashCount: 0 })),
+            listExternalRefFiles,
+          },
+        },
+      )
+      shell.mount()
+
+      // Start inline rename -> trigger background sync() -> exact same <input> node stays connected
+      shell.treeCrud.startInlineRename('file:fil_rep_race')
+      const inpBefore = env.doc.querySelector('[data-testid="rename-input-fil_rep_race"]')
+      expect(inpBefore).toBeTruthy()
+      shell.sync()
+      const inpAfter = env.doc.querySelector('[data-testid="rename-input-fil_rep_race"]')
+      expect(inpAfter).toBe(inpBefore)
+      shell.treeCrud.cancelInlineRename()
+
+      // Expand mounted external-ref folder -> renders loaded child row cleanly
+      const refRow = env.doc.querySelector('[data-testid="ext-ref-row-xref_folder_1"]')
+      expect(refRow).toBeTruthy()
+      refRow!.click()
+      await vi.waitFor(() => expect(listExternalRefFiles).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() => expect(env.doc.querySelector('[data-ext-ref-child-id="spf_child_1"]')).toBeTruthy())
+
+      shell.destroy()
+      canvas.destroy()
+    } finally {
+      env.restore()
+    }
   })
 })

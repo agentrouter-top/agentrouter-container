@@ -583,9 +583,37 @@ export function createV5CanvasController({
     return false
   }
 
-  const invalidateFiles = (fileIds = []) => {
-    const ids = (Array.isArray(fileIds) ? fileIds : [fileIds]).filter(Boolean)
-    return ids.length > 0 ? keepAlivePool.invalidateFiles(ids) + dataCache.invalidateFiles(ids) : 0
+  const recentlyRefreshedByFileId = new Map()
+  const isRecentlyRefreshed = (fileId, incomingVer = 0) => {
+    const rec = recentlyRefreshedByFileId.get(String(fileId || ''))
+    return Boolean(rec && Date.now() - rec.atMs <= 6000 && (!incomingVer || Number(rec.versionNum || 0) >= Number(incomingVer)))
+  }
+
+  function reopenActiveFileInPlace(fileId, { projectId = null, versionNum = 0, filename = '', showBanner = false, fileObj = null } = {}) {
+    if (destroyed || !fileId || activeFile?.id !== fileId) return
+    const wasView = activeView
+    const pid = projectId || resolveProjectId()
+    const refreshed = fileObj || resolveRepoFiles().find((f) => f && f.id === fileId) || { ...activeFile, ...(versionNum ? { versionNum } : {}) }
+    const nextVer = Number(versionNum || refreshed?.versionNum || 2)
+    recentlyRefreshedByFileId.set(String(fileId), { versionNum: nextVer, atMs: Date.now() })
+    keepAlivePool.invalidateFiles([fileId]); dataCache.invalidateFiles([fileId])
+    const p = wasView === 'doc' ? openRigidA4Doc(refreshed, { space: 'repo', projectId: pid }) : openFile(refreshed, { space: 'repo', projectId: pid })
+    void p.then(() => { if (!destroyed && showBanner && activeFile?.id === fileId) showReplaceRefreshBanner(fileId, nextVer, filename || refreshed?.filename || '') })
+  }
+
+  const invalidateFiles = (fileIds = [], { forceDestroyActive = false } = {}) => {
+    const ids = (Array.isArray(fileIds) ? fileIds : [fileIds]).filter(Boolean).map(String)
+    if (ids.length === 0) return 0
+    const activeFid = String(keepAlivePool.getActiveSlot()?.fileId || '')
+    let removed = 0; const evictIds = []
+    for (const id of ids) {
+      if (!forceDestroyActive && isRecentlyRefreshed(id)) continue
+      if (!forceDestroyActive && id === activeFid && activeFile?.id === id) {
+        removed += dataCache.invalidateFiles([id]); reopenActiveFileInPlace(id, { projectId: resolveProjectId() }); continue
+      }
+      evictIds.push(id)
+    }
+    return evictIds.length > 0 ? removed + keepAlivePool.invalidateFiles(evictIds) + dataCache.invalidateFiles(evictIds) : removed
   }
   const invalidateProject = (projectId = null) => {
     const pid = projectId || resolveProjectId()
@@ -653,24 +681,25 @@ export function createV5CanvasController({
     ['xuzhang:canvas-focus', (e) => { void handleCanvasFocus(e?.detail) }],
     ['xuzhang:canvas-prefetch', (e) => { if (e?.detail?.file) prefetchFile(e.detail.file, { space: e.detail.space || 'repo', projectId: e.detail.projectId || null }) }],
     ['xuzhang:v5-file-replaced', (e) => {
-      const d = e?.detail || {}
-      if (!d.fileId) return
-      invalidateFiles([d.fileId])
+      const d = e?.detail || {}; if (!d.fileId) return
       if (activeFile?.id === d.fileId) {
-        const refreshed = resolveRepoFiles().find((f) => f && f.id === d.fileId) || { ...activeFile, versionNum: d.versionNum }
-        void openFile(refreshed, { space: 'repo', projectId: d.projectId || resolveProjectId() }).then(() => {
-          showReplaceRefreshBanner(d.fileId, Number(d.versionNum || refreshed.versionNum || 2), d.filename || refreshed.filename)
-        })
-      }
+        reopenActiveFileInPlace(d.fileId, { projectId: d.projectId || resolveProjectId(), versionNum: Number(d.versionNum || d.file?.versionNum || 2), filename: d.filename || d.file?.filename || activeFile.filename, showBanner: true, fileObj: d.file || null })
+      } else invalidateFiles([d.fileId], { forceDestroyActive: true })
     }],
     ['xuzhang:v5-state-sync', (e) => {
       const d = e?.detail || {}
       if (d.kind === 'file_updated') {
-        const ids = [d.fileId, d.previousFileId].filter(Boolean)
-        if (ids.length > 0) invalidateFiles(ids); else if (d.projectId) invalidateProject(d.projectId)
-        if (d.fileId && activeFile?.id === d.fileId && (d.operation === 'replaced' || d.operation === 'rolled_back')) {
-          showReplaceRefreshBanner(d.fileId, Number(d.versionNum || 2), d.filename || activeFile.filename)
-        }
+        const ids = [d.fileId, d.previousFileId].filter(Boolean).map(String)
+        const targetId = d.fileId ? String(d.fileId) : ''
+        const incomingVer = Number(d.versionNum || 0)
+        const unrefreshed = ids.filter((id) => !isRecentlyRefreshed(id, id === targetId ? incomingVer : 0))
+        if (targetId && activeFile?.id === targetId && (d.operation === 'replaced' || d.operation === 'rolled_back')) {
+          const otherIds = unrefreshed.filter((id) => id !== targetId)
+          if (otherIds.length > 0) invalidateFiles(otherIds)
+          if (unrefreshed.includes(targetId)) reopenActiveFileInPlace(targetId, { projectId: d.projectId || resolveProjectId(), versionNum: incomingVer || 2, filename: d.filename || activeFile.filename, showBanner: true })
+          else showReplaceRefreshBanner(targetId, incomingVer || 2, d.filename || activeFile.filename)
+        } else if (unrefreshed.length > 0) invalidateFiles(unrefreshed)
+        else if (ids.length === 0 && d.projectId) invalidateProject(d.projectId)
       }
       if (isStandaloneMode && !standaloneAutoOpened) void tryOpenStandaloneTarget()
     }],

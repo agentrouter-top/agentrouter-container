@@ -72,7 +72,7 @@ export function createInlineRenameInput({
         if (e.key === 'Enter') { e.preventDefault?.(); void tryCommit() }
         else if (e.key === 'Escape') { e.preventDefault?.(); settled = true; onCancel?.() }
       },
-      blur: () => { if (!settled && !submitting) void tryCommit() },
+      blur: () => { if (!settled && !submitting && input.isConnected !== false) void tryCommit() },
     },
   }, [], d)
 

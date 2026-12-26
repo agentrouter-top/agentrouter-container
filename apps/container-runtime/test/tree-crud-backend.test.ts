@@ -923,5 +923,20 @@ describe('PR #89 Backend: 4-Bucket Taxonomy, Tree CRUD, Replace/Versions & 7-Day
       }),
     })
     expect(undoProc.status).toBe(403)
+
+    // P0-2 UX Hydration + manual_release guardrail: GET /projects/:id includes folders, externalRefs, trashCount with 0 hidden working leakage
+    const detailRes = await fetch(`${base}/api/container/v1/projects/${project.id}`, { headers: hdr })
+    expect(detailRes.status).toBe(200)
+    const detailJson = (await detailRes.json()) as {
+      files: Array<{ area: string }>
+      folders: Array<{ area: string }>
+      externalRefs: unknown[]
+      trashCount: number
+    }
+    expect(Array.isArray(detailJson.folders)).toBe(true)
+    expect(Array.isArray(detailJson.externalRefs)).toBe(true)
+    expect(typeof detailJson.trashCount).toBe('number')
+    expect(detailJson.files.some((f) => f.area === 'working')).toBe(false)
+    expect(detailJson.folders.some((fl) => fl.area === 'working')).toBe(false)
   })
 })

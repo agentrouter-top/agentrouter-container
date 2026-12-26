@@ -207,7 +207,15 @@ export function createV5Integration(ctx = {}, opts = {}) {
     if (tab === 'versions') {
       void canvas.openVersions?.(projectId)
     } else if (tab === 'doc') {
-      void canvas.openRigidA4Doc?.(state.activePreviewFile || null, { projectId })
+      const targetPreviewFile =
+        state.activePreviewFile?.id &&
+        (state.previewFiles || []).some((f) => f && f.id === state.activePreviewFile.id)
+          ? state.activePreviewFile
+          : null
+      if (!targetPreviewFile && state.activePreviewFile && state.activeSpace === 'repo' && !state.activePreviewFile.isExternalRef) {
+        state.activePreviewFile = null
+      }
+      void canvas.openRigidA4Doc?.(targetPreviewFile, { projectId })
     } else {
       void canvas.openBrief?.(projectId)
     }

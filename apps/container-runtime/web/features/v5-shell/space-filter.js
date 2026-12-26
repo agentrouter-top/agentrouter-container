@@ -41,31 +41,56 @@ let cachedTreeFoldersRef = null
 let cachedTreeFilesSig = ''
 let cachedTreeResult = null
 
+function fnvMixStr(hash, str) {
+  const s = String(str ?? '')
+  for (let i = 0; i < s.length; i += 1) {
+    hash ^= s.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  hash ^= 124
+  return Math.imul(hash, 16777619)
+}
+
 export function computeFilesFastSignature(files = [], folders = null, externalRefs = null, trashCount = null) {
   const fileList = Array.isArray(files) ? files : []
-  let fileSig = '0'
-  if (fileList.length > 0) {
-    const len = fileList.length
-    const first = fileList[0]
-    const mid = fileList[len >> 1]
-    const last = fileList[len - 1]
-    fileSig = `${len}:${first?.id || ''}:${first?.path || first?.filename || ''}:${first?.lifecycleBucket || ''}:${first?.versionNum || first?.version || ''}:${mid?.id || ''}:${mid?.path || mid?.filename || ''}:${mid?.lifecycleBucket || ''}:${last?.id || ''}:${last?.path || last?.filename || ''}:${last?.lifecycleBucket || ''}:${last?.versionNum || last?.version || ''}`
+  let fileHash = 2166136261
+  for (let i = 0; i < fileList.length; i += 1) {
+    const f = fileList[i]
+    if (!f) continue
+    fileHash = fnvMixStr(fileHash, f.id)
+    fileHash = fnvMixStr(fileHash, f.path || f.filename)
+    fileHash = fnvMixStr(fileHash, f.filename)
+    fileHash = fnvMixStr(fileHash, f.area)
+    fileHash = fnvMixStr(fileHash, f.lifecycleBucket)
+    fileHash = fnvMixStr(fileHash, f.versionNum ?? f.version)
+    fileHash = fnvMixStr(fileHash, f.sha256)
+    fileHash = fnvMixStr(fileHash, f.updatedAt)
   }
+  const fileSig = `${fileList.length}:${fileHash >>> 0}`
   if (folders === null && externalRefs === null && trashCount === null) {
     return fileSig
   }
   const fldList = Array.isArray(folders) ? folders : []
-  const fldSig =
-    fldList.length === 0
-      ? '0'
-      : `${fldList.length}:${fldList[0]?.id || fldList[0]?.path || ''}:${fldList[fldList.length - 1]?.id || fldList[fldList.length - 1]?.path || ''}`
+  let fldHash = 2166136261
+  for (let i = 0; i < fldList.length; i += 1) {
+    const fl = fldList[i]
+    if (!fl) continue
+    fldHash = fnvMixStr(fldHash, fl.id)
+    fldHash = fnvMixStr(fldHash, fl.lifecycleBucket)
+    fldHash = fnvMixStr(fldHash, fl.path)
+  }
   const refList = Array.isArray(externalRefs) ? externalRefs : []
-  const refSig =
-    refList.length === 0
-      ? '0'
-      : `${refList.length}:${refList[0]?.id || ''}:${refList[refList.length - 1]?.id || ''}:${refList[refList.length - 1]?.stale ? 1 : 0}`
+  let refHash = 2166136261
+  for (let i = 0; i < refList.length; i += 1) {
+    const r = refList[i]
+    if (!r) continue
+    refHash = fnvMixStr(refHash, r.id)
+    refHash = fnvMixStr(refHash, r.displayName)
+    refHash = fnvMixStr(refHash, r.fileCount)
+    refHash = fnvMixStr(refHash, r.stale ? 1 : 0)
+  }
   const trSig = trashCount === null || trashCount === undefined ? '' : `|t:${Number(trashCount) || 0}`
-  return `${fileSig}|f:${fldSig}|r:${refSig}${trSig}`
+  return `${fileSig}|f:${fldList.length}:${fldHash >>> 0}|r:${refList.length}:${refHash >>> 0}${trSig}`
 }
 
 export function groupRepoFilesForTreeCached(files = [], folders = state.previewFolders) {

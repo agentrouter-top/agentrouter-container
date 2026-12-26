@@ -155,11 +155,10 @@ export function createTreeCrudController({
         ...(versionNote ? { versionNote } : {}),
       })
       const updatedFile = res?.file || { ...fileObj, versionNum: (Number(fileObj.versionNum || 1) || 1) + 1 }
-      onInvalidateCanvasFiles?.([fileObj.id])
       await refreshTreeData(pid)
       dispatchWinEvent('xuzhang:v5-file-replaced', {
         projectId: pid, fileId: updatedFile.id || fileObj.id, filename: updatedFile.filename || fileObj.filename,
-        versionNum: Number(updatedFile.versionNum || 2), operation: 'replaced',
+        versionNum: Number(updatedFile.versionNum || 2), file: updatedFile, operation: 'replaced',
       })
       onShowToast?.(`已原地替换「${updatedFile.filename || fileObj.filename}」至 v${updatedFile.versionNum || 2}`, 'ok', 3200)
       return res
@@ -230,10 +229,12 @@ export function createTreeCrudController({
       onRollback: async (target, versionRow) => {
         try {
           const res = await apiClient.rollbackFileVersion(pid, target.id, versionRow.id)
-          onInvalidateCanvasFiles?.([target.id])
           await refreshTreeData(pid)
           const nextVer = Number(res?.newVersionNum || res?.file?.versionNum || 2)
-          dispatchWinEvent('xuzhang:v5-file-replaced', { projectId: pid, fileId: target.id, filename: target.filename, versionNum: nextVer, operation: 'rolled_back' })
+          dispatchWinEvent('xuzhang:v5-file-replaced', {
+            projectId: pid, fileId: target.id, filename: target.filename,
+            versionNum: nextVer, file: res?.file || null, operation: 'rolled_back',
+          })
           onShowToast?.(`已回滚至 ${versionRow.versionLabel || `v${versionRow.versionNum}`}（生成 v${nextVer}）`, 'ok', 3200)
         } catch (err) { onShowToast?.(err?.message || '版本回滚失败', 'warn', 3600) }
       },

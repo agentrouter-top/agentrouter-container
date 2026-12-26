@@ -868,6 +868,7 @@ export function buildFileExportUrl(projectId, fileId, format = 'docx') {
 export async function fetchFileArrayBuffer(projectId, fileId, opts = {}) {
   const res = await fetch(buildFileDownloadUrl(projectId, fileId), {
     credentials: 'same-origin',
+    cache: 'no-cache',
     ...(opts?.signal ? { signal: opts.signal } : {}),
   })
   if (!res.ok) {
@@ -879,6 +880,7 @@ export async function fetchFileArrayBuffer(projectId, fileId, opts = {}) {
 export async function fetchFilePreviewPdfArrayBuffer(projectId, fileId, opts = {}) {
   const res = await fetch(buildFilePreviewPdfUrl(projectId, fileId), {
     credentials: 'same-origin',
+    cache: 'no-cache',
     ...(opts?.signal ? { signal: opts.signal } : {}),
   })
   if (!res.ok) {
