@@ -541,7 +541,7 @@ describe('Milestone M2: local_account auth, outcome ledger, release handoff, cat
       expect(acceptP2Body.creditHold.status).toBe('settled')
       expect(acceptP2Body.creditHold.amountCredits).toBe(2000)
 
-      // Accept project 1 -> completed -> subsequent card response returns 409 project_closed
+      // Accept project 1 -> settles hold cleanly while keeping the continuous engineering repo open!
       const acceptP1 = await fetch(
         `${baseUrl}/api/container/v1/projects/${project.id}/cards/${card4Id}/respond`,
         {
@@ -551,19 +551,19 @@ describe('Milestone M2: local_account auth, outcome ledger, release handoff, cat
         },
       )
       expect(acceptP1.status).toBe(200)
+      const projAfterAccept = await runtime.store.getProjectOrThrow(project.id)
+      expect(['in_progress', 'delivered']).toContain(projAfterAccept.status)
 
-      const afterClosedRes = await fetch(
+      // Continuous repo remains open for follow-up card responses after accepting a deliverable
+      const afterAcceptRes = await fetch(
         `${baseUrl}/api/container/v1/projects/${project.id}/cards/crd_extra_after_accept/respond`,
         {
           method: 'POST',
           headers: { 'X-Subject': subject, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'submit', values: { note: 'too late' } }),
+          body: JSON.stringify({ action: 'submit', values: { note: 'follow-up ok' } }),
         },
       )
-      expect(afterClosedRes.status).toBe(409)
-      expect(((await afterClosedRes.json()) as { error: { code: string } }).error.code).toBe(
-        'project_closed',
-      )
+      expect(afterAcceptRes.status).toBe(200)
 
       const creditsFinal = await runtime.store.getCreditStatus(subject)
       expect(creditsFinal.account.balanceCredits).toBe(5_000) // 12,000 - 5,000 - 2,000
@@ -935,7 +935,8 @@ describe('Milestone M2: local_account auth, outcome ledger, release handoff, cat
       agentId: 'closed-guard-agent',
     })
 
-    // 1. Completed project -> 409 project_closed for POST /files and POST /events
+    // 1. Accepting a deliverable keeps the repo open (`delivered`); historical `completed` repos
+    //    auto-reopen to `in_progress` on POST /events, while `cancelled` returns 409 project_closed.
     const pClosedRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
       method: 'POST',
       headers: { 'X-Subject': subject, 'Content-Type': 'application/json' },
@@ -968,6 +969,29 @@ describe('Milestone M2: local_account auth, outcome ledger, release handoff, cat
       },
     )
     expect(acceptRes.status).toBe(200)
+    const afterAcceptProj = await runtime.store.getProjectOrThrow(closedProj.id)
+    expect(afterAcceptProj.status).toBe('delivered')
+
+    // Simulate a legacy historical `completed` repo: POST /events auto-reopens it cleanly to `in_progress`!
+    await runtime.store.pool.query(`UPDATE projects SET status = 'completed' WHERE id = $1`, [
+      closedProj.id,
+    ])
+    const reopenMsgRes = await fetch(
+      `${baseUrl}/api/container/v1/projects/${closedProj.id}/events`,
+      {
+        method: 'POST',
+        headers: { 'X-Subject': subject, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: '继续补充下一版材料' }),
+      },
+    )
+    expect(reopenMsgRes.status).toBe(201)
+    const reopenedProj = await runtime.store.getProjectOrThrow(closedProj.id)
+    expect(reopenedProj.status).toBe('in_progress')
+
+    // Hard-cancelled project -> 409 project_closed for POST /files and POST /events
+    await runtime.store.pool.query(`UPDATE projects SET status = 'cancelled' WHERE id = $1`, [
+      closedProj.id,
+    ])
 
     const closedUploadRes = await fetch(`${baseUrl}/api/container/v1/projects/${closedProj.id}/files`, {
       method: 'POST',

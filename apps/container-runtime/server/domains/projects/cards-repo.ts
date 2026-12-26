@@ -389,7 +389,9 @@ export class CardsDomain {
             }
             nextActiveHoldId = null
           }
-          nextStatus = 'completed'
+          // Continuous engineering repo lifecycle: accepting a deliverable settles holds cleanly
+          // while NEVER locking the repo into a terminal `completed` dead-end!
+          nextStatus = project.status === 'delivered' ? 'delivered' : 'in_progress'
           const closedSc = await client.query(
             `UPDATE signal_cases
              SET status = 'resolved', updated_at = NOW()

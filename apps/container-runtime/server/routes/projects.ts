@@ -47,6 +47,95 @@ const CollaborationModeParamSchema = z
   .max(64)
   .regex(/^[a-zA-Z0-9._-]+$/, 'collaborationMode must be a safe identifier')
 
+export const SERVER_ALLOWED_SLASH_COMMANDS = Object.freeze([
+  'swarm',
+  'plan',
+  'review',
+  'brief',
+  'compact',
+  'clear',
+] as const)
+
+export type ServerSlashCommand = (typeof SERVER_ALLOWED_SLASH_COMMANDS)[number]
+
+const SERVER_ALLOWED_SLASH_SET = new Set<string>(SERVER_ALLOWED_SLASH_COMMANDS)
+const LEADING_SLASH_CMD_RE = /^(\s*)(\/[a-zA-Z][a-zA-Z0-9_:-]{0,31})(?=$|\s)([\s\S]*)$/
+
+export const SLASH_COMMAND_BLOCKED_MESSAGE =
+  '该系统指令由平台统一托管，已安全拦截，不会发送至底层执行器'
+
+export function parseServerLeadingSlashCommand(body: string): {
+  kind: 'allowed' | 'blocked'
+  command: string
+  rawToken: string
+  rest: string
+} | null {
+  const match = String(body ?? '').match(LEADING_SLASH_CMD_RE)
+  if (!match) return null
+  const rawToken = match[2] ?? ''
+  const command = rawToken.slice(1).toLowerCase()
+  const rest = (match[3] ?? '').trim()
+  return {
+    kind: SERVER_ALLOWED_SLASH_SET.has(command) ? 'allowed' : 'blocked',
+    command,
+    rawToken,
+    rest,
+  }
+}
+
+export function validateCustomerMessageSlashCommand(
+  body: string,
+  rawSlashCommand?: unknown,
+):
+  | { ok: true; slashCommand: ServerSlashCommand | null }
+  | { ok: false; command: string; message: string } {
+  const normalizedRaw =
+    typeof rawSlashCommand === 'string' && rawSlashCommand.trim()
+      ? rawSlashCommand.trim().replace(/^\/+/, '').toLowerCase()
+      : null
+
+  if (normalizedRaw !== null && !SERVER_ALLOWED_SLASH_SET.has(normalizedRaw)) {
+    return {
+      ok: false,
+      command: `/${normalizedRaw}`,
+      message: SLASH_COMMAND_BLOCKED_MESSAGE,
+    }
+  }
+
+  const parsed = parseServerLeadingSlashCommand(body)
+  if (parsed?.kind === 'blocked') {
+    return {
+      ok: false,
+      command: parsed.rawToken.toLowerCase(),
+      message: SLASH_COMMAND_BLOCKED_MESSAGE,
+    }
+  }
+  if (parsed?.kind === 'allowed') {
+    if (normalizedRaw && normalizedRaw !== parsed.command) {
+      return {
+        ok: false,
+        command: `/${normalizedRaw}`,
+        message: SLASH_COMMAND_BLOCKED_MESSAGE,
+      }
+    }
+    return { ok: true, slashCommand: parsed.command as ServerSlashCommand }
+  }
+  if (normalizedRaw) {
+    return { ok: true, slashCommand: normalizedRaw as ServerSlashCommand }
+  }
+  return { ok: true, slashCommand: null }
+}
+
+const LowRatingFollowupBodySchema = z.object({
+  rating: z.number().int().min(1).max(3),
+  ratingEventId: z.string().trim().min(1).max(128).optional(),
+})
+
+export function buildLowRatingFollowupText(rating: number): string {
+  const clamped = Math.max(1, Math.min(3, Math.round(rating)))
+  return `看到你刚给了 ${clamped}/5 分，方便直接告诉我哪里不够顺手吗？截个图丢给我也行，我帮你整理反馈给平台团队。`
+}
+
 const IntakeNotifyBodySchema = z.object({
   batchId: z
     .string()
@@ -770,7 +859,7 @@ export async function tryRouteCustomerProjects(
       return true
     }
 
-    if (method === 'POST' && rest === '/events') {
+    if (method === 'POST' && (rest === '/events' || rest === '/messages')) {
       const rawBody = await readJsonBody(req)
       const parsed = PostCustomerMessageBodySchema.parse(rawBody)
       const rawObj =
@@ -781,6 +870,20 @@ export async function tryRouteCustomerProjects(
         rawObj?.meta && typeof rawObj.meta === 'object' && !Array.isArray(rawObj.meta)
           ? (rawObj.meta as Record<string, unknown>)
           : null
+      const rawSlashCmd =
+        rawObj?.slashCommand !== undefined ? rawObj.slashCommand : rawMetaObj?.slashCommand
+      const slashValidation = validateCustomerMessageSlashCommand(parsed.body, rawSlashCmd)
+      if (!slashValidation.ok) {
+        sendJson(res, 400, {
+          error: 'slash_command_not_allowed',
+          code: 'slash_command_not_allowed',
+          command: slashValidation.command,
+          allowedCommands: SERVER_ALLOWED_SLASH_COMMANDS.map((c) => `/${c}`),
+          message: slashValidation.message,
+        })
+        return true
+      }
+
       const rawCollabMode =
         rawObj?.collaborationMode !== undefined
           ? rawObj.collaborationMode
@@ -860,6 +963,9 @@ export async function tryRouteCustomerProjects(
       if (modulePath) previewContextMeta.modulePath = modulePath
       if (sectionTitle) previewContextMeta.sectionTitle = sectionTitle
       if (requestedCollaborationMode) previewContextMeta.collaborationMode = requestedCollaborationMode
+      if (slashValidation.slashCommand) {
+        previewContextMeta.slashCommand = slashValidation.slashCommand
+      }
 
       const result = await store.postCustomerMessage(projectId, access, identity.name, {
         body: finalBody,
@@ -875,6 +981,50 @@ export async function tryRouteCustomerProjects(
         accessGate.markTurnInFlight(projectId)
       }
       sendJson(res, result.deduplicated ? 200 : 201, result)
+      return true
+    }
+
+    if (method === 'POST' && rest === '/rating-followup') {
+      const existingProj = await store.getProjectOrThrow(projectId, access)
+      const parsedFollowup = LowRatingFollowupBodySchema.parse(await readJsonBody(req))
+      if (
+        existingProj.deliveryReleaseMode === 'manual_release' ||
+        existingProj.status === 'cancelled' ||
+        existingProj.studioStatus?.state === 'running'
+      ) {
+        sendJson(res, 200, {
+          ok: true,
+          skipped: true,
+          reason:
+            existingProj.deliveryReleaseMode === 'manual_release'
+              ? 'manual_release'
+              : existingProj.studioStatus?.state === 'running'
+                ? 'frontdesk_busy'
+                : 'project_closed',
+        })
+        return true
+      }
+      const ratingKey = parsedFollowup.ratingEventId ?? `${projectId}_${parsedFollowup.rating}`
+      const posted = await store.postAgentEvent(projectId, existingProj.claimedBy ?? 'frontdesk', {
+        idempotencyKey: `rating_followup_${ratingKey}`.slice(0, 128),
+        payload: {
+          kind: 'text',
+          body: buildLowRatingFollowupText(parsedFollowup.rating),
+          format: 'plain',
+          attachments: [],
+          meta: {
+            kind: 'rating_inline_followup',
+            rating: parsedFollowup.rating,
+            ratingEventId: ratingKey,
+          },
+        },
+      })
+      sendJson(res, posted.deduplicated ? 200 : 201, {
+        ok: true,
+        skipped: false,
+        deduplicated: posted.deduplicated,
+        event: posted.event,
+      })
       return true
     }
 

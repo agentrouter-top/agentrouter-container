@@ -12,6 +12,7 @@ import {
   type StudioDispatchRequest,
   type StudioDispatchTaskType,
 } from './types.ts'
+import { sanitizeCustomerBodyForWatchPrompt } from './slash-isolation.ts'
 
 export function isExplicitArtifactEditOrAnalysisDirective(text: string): boolean {
   const trimmed = text.trim()
@@ -451,7 +452,9 @@ export function formatEventForPrompt(event: ProjectEvent): string {
         `\n  StagedFileIds (${stagedFiles.length}): ${JSON.stringify(stagedFiles)} — inspect via container_space_read (or container_space_fetch_local for binaries)`,
       )
     }
-    return `${header} [text]\n  ${p.body.replace(/\r?\n/g, '\n  ')}${attachNote}${stagedNoteParts.join('')}`
+    const safeBody =
+      event.actor.role === 'customer' ? sanitizeCustomerBodyForWatchPrompt(p.body) : p.body
+    return `${header} [text]\n  ${safeBody.replace(/\r?\n/g, '\n  ')}${attachNote}${stagedNoteParts.join('')}`
   }
   if (p.kind === 'card_response') {
     const parts: string[] = [

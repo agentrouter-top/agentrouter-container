@@ -1,10 +1,11 @@
-// Component #5: R1 Real Playable Inline 1–5 Experience Rating Above C3
-// (`art-swarm-hybrid-r1.png`, `polish-18-inline-rating-prompt.html`).
+// Component #5: R1 1-Step Inline 1–5 Experience Rating Above C3.
 // Zero-box pure #FFFFFF + 1px #EFEDF6 top hairline.
-// NEVER overlaps active Heartbeat or Q3.
-// - Typing 1–5 + Enter (or clicking 1–5) transitions in-place to Step 2 comment capture (zero S2-D pollution!)
-// - Empty Enter / Esc / 跳过 submits { rating }; comment + Enter submits { rating, comment } -> 2.6s thanks -> 0px
-// - Typing ANYTHING ELSE + Enter instantly collapses R1 to 0px and sends the real work message to S2-D!
+// NEVER overlaps active Heartbeat or Q3, and NEVER hijacks the main project C3 composer!
+// - Clicking 1–5 OR typing exact 1–5 + Enter immediately submits `{ rating }`,
+//   shows a calm 1.5s `感谢你的反馈 (X/5)` whisper, and collapses cleanly to 0px.
+// - Typing ANYTHING ELSE + Enter instantly collapses R1 to 0px and sends the real work message!
+// - For low scores (`<= 3`), triggers a strictly non-intrusive, once-per-rating follow-up hook
+//   so an idle Frontdesk Agent can gently ask what felt off (never interrupting active runs or `manual_release`).
 
 import * as api from '../../modules/api.js'
 import { getChatProjectId, setInlineRatingState, state } from '../../modules/state.js'
@@ -18,7 +19,7 @@ export const R1_RATING_LABELS = Object.freeze({
   5: '极佳',
 })
 
-export const R1_THANKS_COLLAPSE_MS = 2600
+export const R1_THANKS_COLLAPSE_MS = 1500
 
 export function createR1InlineRating({
   mountEl,
@@ -26,8 +27,9 @@ export function createR1InlineRating({
   win = typeof window !== 'undefined' ? window : null,
   submitRating = (payload) => api.submitExperienceRating(payload),
   getProjectId = () => getChatProjectId(state),
+  canNotifyFrontdeskOnLowRating = () => true,
+  onLowRatingSubmitted = null,
   onComposerHintChange = null,
-  onFocusComposer = null,
   onClearComposer = null,
   thanksCollapseMs = R1_THANKS_COLLAPSE_MS,
 } = {}) {
@@ -40,15 +42,16 @@ export function createR1InlineRating({
   slot.dataset.ratingPhase = 'hidden'
   mountEl.appendChild(slot)
 
-  let phase = 'hidden' // 'hidden' | 'ask' | 'followup' | 'thanks'
+  let phase = 'hidden' // 'hidden' | 'ask' | 'thanks' (STRICTLY 1-step — ZERO C3 hijack!)
   let score = null
-  let hasNote = false
   let activeTrigger = null
   let pendingTrigger = null
   let engineIdle = true
   let queueEmpty = true
   let collapseTimer = null
   let submitting = false
+  let ratingSeq = 0
+  const notifiedLowRatingKeys = new Set()
   let lastRenderSig = null
 
   function clearCollapseTimer() {
@@ -61,30 +64,32 @@ export function createR1InlineRating({
   function notifyComposerHint() {
     const visible = engineIdle && queueEmpty && phase !== 'hidden'
     if (!visible) {
-      onComposerHintChange?.({ active: false, phase: 'hidden', placeholder: null, followup: false })
+      onComposerHintChange?.({
+        active: false,
+        phase: 'hidden',
+        score: null,
+        tone: 'project',
+        placeholder: null,
+        followup: false,
+      })
       return
     }
     if (phase === 'ask') {
       onComposerHintChange?.({
         active: true,
         phase: 'ask',
+        score: null,
+        tone: 'project',
         placeholder: '直接输入 1–5 评分，或继续输入你的下一步任务…',
         followup: false,
-      })
-      return
-    }
-    if (phase === 'followup') {
-      onComposerHintChange?.({
-        active: true,
-        phase: 'followup',
-        placeholder: '输入改进建议，或直接空回车跳过…',
-        followup: true,
       })
       return
     }
     onComposerHintChange?.({
       active: true,
       phase: 'thanks',
+      score,
+      tone: 'project',
       placeholder: null,
       followup: false,
     })
@@ -97,7 +102,7 @@ export function createR1InlineRating({
   function render() {
     const canShow = engineIdle && queueEmpty && phase !== 'hidden'
     const effectivePhase = canShow ? phase : 'hidden'
-    const nextSig = `${effectivePhase}|${canShow ? (score ?? '') : ''}|${canShow && hasNote ? '1' : '0'}`
+    const nextSig = `${effectivePhase}|${canShow ? (score ?? '') : ''}`
     if (nextSig === lastRenderSig) return
     lastRenderSig = nextSig
 
@@ -117,7 +122,7 @@ export function createR1InlineRating({
       const q = createEl(d, 'span', 'v5-r1-q')
       const star = createEl(d, 'span', 'v5-r1-star', '☆')
       star.setAttribute('aria-hidden', 'true')
-      const qText = createEl(d, 'span', '', '本次体验如何？直接输入 1–5 评分')
+      const qText = createEl(d, 'span', '', '本次体验如何？点选或输入 1–5 评分')
       q.append(star, qText)
       const cue = createEl(d, 'span', 'v5-r1-cue', '输入其他内容即忽略')
       top.append(q, cue)
@@ -136,7 +141,7 @@ export function createR1InlineRating({
         const lblSpan = createEl(d, 'span', '', R1_RATING_LABELS[n])
         btn.append(numStrong, lblSpan)
         btn.addEventListener('click', () => {
-          pickScore(n)
+          void pickScore(n, { fromComposerInput: false })
         })
         scale.appendChild(btn)
       }
@@ -147,43 +152,11 @@ export function createR1InlineRating({
       return
     }
 
-    if (phase === 'followup') {
-      const row = createEl(d, 'div', 'v5-r1-fu-row')
-      const text = createEl(d, 'span', 'v5-r1-fu-text')
-      const isLow = Number(score) <= 3
-      const badge = createEl(
-        d,
-        'span',
-        isLow ? 'v5-r1-low-badge' : 'v5-r1-ok-badge',
-        `✓ 已记 ${score} 分`,
-      )
-      const promptCopy = isLow
-        ? ' · 哪一块最不顺手？直接输入改进建议并回车（空回车 / Esc 跳过）'
-        : ' · 有什么建议或最满意的地方？直接输入并回车（空回车 / Esc 跳过）'
-      text.append(badge, d.createTextNode(promptCopy))
-
-      const skipBtn = createEl(d, 'button', 'v5-r1-skip', '跳过')
-      skipBtn.type = 'button'
-      skipBtn.dataset.r1Skip = 'true'
-      skipBtn.addEventListener('click', () => {
-        void finishRating('')
-      })
-
-      row.append(text, skipBtn)
-      box.appendChild(row)
-      slot.appendChild(box)
-      notifyComposerHint()
-      return
-    }
-
     if (phase === 'thanks') {
       const row = createEl(d, 'div', 'v5-r1-thanks-row')
-      const msg = hasNote
-        ? `✓ 感谢反馈与建议（${score} 分），已直达产品团队`
-        : `✓ 感谢反馈（${score} 分），已直达产品团队`
       row.append(
-        createEl(d, 'span', '', msg),
-        createEl(d, 'span', 'v5-r1-thanks-sub', '2.6s 后自动收起'),
+        createEl(d, 'span', '', `✓ 感谢你的反馈 (${score}/5)`),
+        createEl(d, 'span', 'v5-r1-thanks-sub', '已记录'),
       )
       box.appendChild(row)
       slot.appendChild(box)
@@ -196,7 +169,6 @@ export function createR1InlineRating({
     pendingTrigger = null
     phase = 'hidden'
     score = null
-    hasNote = false
     activeTrigger = null
     syncGlobalState()
     render()
@@ -213,65 +185,85 @@ export function createR1InlineRating({
     activeTrigger = trig
     phase = 'ask'
     score = null
-    hasNote = false
     syncGlobalState()
     render()
     return true
   }
 
-  function pickScore(pickedScore) {
+  /**
+   * 1-Step immediate rating submission:
+   * - Never enters a Step-2 composer hijack state!
+   * - Immediately submits `{ projectId, rating, trigger }`, shows calm 1.5s whisper, then collapses to 0px.
+   * - For low scores (`<= 3`), triggers the non-intrusive Agent follow-up hook once when eligible.
+   */
+  async function pickScore(pickedScore, { fromComposerInput = false } = {}) {
     const n = Number(pickedScore)
-    if (!Number.isInteger(n) || n < 1 || n > 5) return false
-    clearCollapseTimer()
-    phase = 'followup'
-    score = n
-    hasNote = false
-    syncGlobalState()
-    onClearComposer?.()
-    render()
-    onFocusComposer?.()
-    return true
-  }
-
-  async function finishRating(commentText = '') {
-    if (submitting || !score) return false
+    if (submitting || !Number.isInteger(n) || n < 1 || n > 5) return false
     submitting = true
     clearCollapseTimer()
-    const cleanComment = String(commentText || '').trim()
-    const payload = {
-      ...(getProjectId?.() ? { projectId: getProjectId() } : {}),
-      rating: score,
-      ...(cleanComment ? { comment: cleanComment } : {}),
-      trigger: activeTrigger || 'milestone_idle',
-    }
-    hasNote = Boolean(cleanComment)
+
+    const pid = getProjectId?.() || null
+    const triggerName = activeTrigger || 'milestone_idle'
+    ratingSeq += 1
+    const ratingEventId = `r1_${pid || 'global'}_${ratingSeq}_${Date.now()}`
+    const isLowRating = n <= 3
+    const allowLowFollowup = isLowRating && Boolean(canNotifyFrontdeskOnLowRating?.())
+
+    score = n
     phase = 'thanks'
     syncGlobalState()
-    onClearComposer?.()
+    if (fromComposerInput) {
+      onClearComposer?.()
+    }
     render()
 
+    const payload = {
+      ...(pid ? { projectId: pid } : {}),
+      rating: n,
+      trigger: triggerName,
+      ...(allowLowFollowup ? { notifyFrontdeskOnLowRating: true } : {}),
+    }
+
+    let submitRes = null
     try {
-      await submitRating(payload)
+      submitRes = await submitRating(payload)
     } catch {
       // Best-effort rating submission: never block or interrupt customer workflow
     } finally {
       submitting = false
     }
 
+    const dedupeKey = String(submitRes?.feedback?.id || ratingEventId)
+    if (allowLowFollowup && !notifiedLowRatingKeys.has(dedupeKey)) {
+      notifiedLowRatingKeys.add(dedupeKey)
+      try {
+        onLowRatingSubmitted?.({
+          rating: n,
+          projectId: pid,
+          trigger: triggerName,
+          ratingEventId: dedupeKey,
+        })
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const collapseMs = Math.max(
+      0,
+      Number.isFinite(Number(thanksCollapseMs)) ? Number(thanksCollapseMs) : R1_THANKS_COLLAPSE_MS,
+    )
     collapseTimer = setTimeout(() => {
       collapseTimer = null
       dismiss()
-    }, Math.max(0, Number(thanksCollapseMs) || R1_THANKS_COLLAPSE_MS))
+    }, collapseMs)
     return true
   }
 
   /**
-   * Intercepts C3 Enter / Submit when R1 is visible:
-   * - Phase 1 (`ask`):
-   *   - Exact `1`..`5` -> transitions to Phase 2 (`followup`), returns `{ handled: true }` (zero S2-D pollution!)
-   *   - Anything else non-empty -> instantly vanishes R1 to `0px`, returns `{ handled: false, dismissed: true }`
-   * - Phase 2 (`followup`):
-   *   - Empty or comment text -> submits rating via `submitExperienceRating`, returns `{ handled: true }`
+   * Intercepts C3 Enter / Submit ONLY when R1 is actively showing `ask`:
+   * - Exact `1`..`5` -> immediately submits 1-step rating -> 1.5s thanks whisper -> 0px (zero S2-D pollution!)
+   * - Anything else non-empty -> instantly vanishes R1 to `0px`, returns `{ handled: false, dismissed: true }`
+   * - During `thanks` phase -> dismisses whisper immediately and NEVER blocks or swallows normal chat!
    */
   async function interceptComposerSubmit(rawText) {
     const visible = engineIdle && queueEmpty && phase !== 'hidden'
@@ -280,8 +272,9 @@ export function createR1InlineRating({
     const trimmed = String(rawText || '').trim()
     if (phase === 'ask') {
       if (/^[1-5]$/.test(trimmed)) {
-        pickScore(Number(trimmed))
-        return { handled: true, dismissed: false, phase: 'followup', rating: Number(trimmed) }
+        const picked = Number(trimmed)
+        await pickScore(picked, { fromComposerInput: true })
+        return { handled: true, dismissed: false, phase: 'thanks', rating: picked }
       }
       if (!trimmed) {
         return { handled: false, dismissed: false }
@@ -290,31 +283,19 @@ export function createR1InlineRating({
       return { handled: false, dismissed: true }
     }
 
-    if (phase === 'followup') {
-      await finishRating(trimmed)
-      return { handled: true, dismissed: false, phase: 'thanks', rating: score, comment: trimmed }
+    if (phase === 'thanks' && trimmed) {
+      dismiss()
+      return { handled: false, dismissed: true }
     }
 
     return { handled: false, dismissed: false }
   }
 
-  /**
-   * Handle Escape key when R1 is active:
-   * - Phase 1 (`ask`): silently dismiss to 0px.
-   * - Phase 2 (`followup`): submit rating without comment -> thanks -> 2.6s collapse.
-   */
   function handleEscape() {
     const visible = engineIdle && queueEmpty && phase !== 'hidden'
     if (!visible) return false
-    if (phase === 'ask') {
-      dismiss()
-      return true
-    }
-    if (phase === 'followup') {
-      void finishRating('')
-      return true
-    }
-    return false
+    dismiss()
+    return true
   }
 
   function syncVisibilityContext({ isRunning = false, queuedCount = 0 } = {}) {
@@ -361,7 +342,6 @@ export function createR1InlineRating({
     trigger,
     dismiss,
     pickScore,
-    finishRating,
     interceptComposerSubmit,
     handleEscape,
     syncVisibilityContext,
