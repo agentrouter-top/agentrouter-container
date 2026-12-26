@@ -52,13 +52,17 @@ export interface UploadSoftHintResult {
   hasCanonicalReadme: boolean
   triggeringFileIds: string[]
   eligibleInputFileIds: string[]
+  maxEligibleCreatedAt?: string | null
   fingerprint: string | null
   observationSummary: string | null
 }
 
 export interface DetectUploadSoftHintInput {
   syncResult: Pick<PromptSyncResult, 'downloaded' | 'skipped'>
-  watchState: Pick<ProjectWatchState, 'initialized' | 'turnCount' | 'lastRunAt' | 'uploadHintState'>
+  watchState: Pick<
+    ProjectWatchState,
+    'initialized' | 'turnCount' | 'lastRunAt' | 'uploadHintState'
+  > & { lastHandledSeq?: number }
   newCustomerEvents?: readonly ProjectEvent[]
   nowMs?: number
 }
@@ -344,22 +348,65 @@ export function detectUploadSoftHint(input: DetectUploadSoftHintInput): UploadSo
     return true
   })
 
-  const eligibleInputFileIds = eligibleInputs.map((f) => f.fileId)
+  // Sort oldest-first by createdAt so tail-slicing seenInputFileIds to MAX_SEEN_INPUT_FILE_IDS
+  // always retains the newest 500 IDs and evicts only older files protected by seenWatermarkAt.
+  const orderedEligibleInputs = [...eligibleInputs].sort((a, b) => {
+    const am = a.createdAt ? Date.parse(a.createdAt) : Number.NaN
+    const bm = b.createdAt ? Date.parse(b.createdAt) : Number.NaN
+    if (Number.isFinite(am) && Number.isFinite(bm) && am !== bm) return am - bm
+    return 0
+  })
+
+  const eligibleInputFileIds = orderedEligibleInputs.map((f) => f.fileId)
+  let maxEligibleCreatedMs = Number.NaN
+  for (const f of orderedEligibleInputs) {
+    if (!f.createdAt) continue
+    const ms = Date.parse(f.createdAt)
+    if (Number.isFinite(ms) && (!Number.isFinite(maxEligibleCreatedMs) || ms > maxEligibleCreatedMs)) {
+      maxEligibleCreatedMs = ms
+    }
+  }
+  const maxEligibleCreatedAt = Number.isFinite(maxEligibleCreatedMs)
+    ? new Date(maxEligibleCreatedMs).toISOString()
+    : null
+
   const priorHintState = input.watchState.uploadHintState
   const seenSet = new Set(priorHintState?.seenInputFileIds ?? [])
   const eventReferencedIds = extractEventReferencedFileIds(input.newCustomerEvents)
 
   let newCustomerUploads: SyncStateFileEntry[]
   if (priorHintState) {
-    // Normal steady-state turn
-    newCustomerUploads = eligibleInputs.filter((f) => !seenSet.has(f.fileId))
-  } else if (!input.watchState.initialized || input.watchState.turnCount === 0) {
-    // Cold / first turn
-    newCustomerUploads = eligibleInputs
+    // Normal steady-state turn.
+    // When seenInputFileIds hit the 500-entry cap (seenOverflowed), gate unseen IDs against
+    // seenWatermarkAt (or lastRunAt) so evicted older files NEVER resurrect as newly uploaded!
+    const capped =
+      Boolean(priorHintState.seenOverflowed) ||
+      priorHintState.seenInputFileIds.length >= MAX_SEEN_INPUT_FILE_IDS
+    const wmRaw = priorHintState.seenWatermarkAt ?? input.watchState.lastRunAt ?? null
+    const watermarkMs = wmRaw ? Date.parse(wmRaw) : Number.NaN
+
+    newCustomerUploads = orderedEligibleInputs.filter((f) => {
+      if (seenSet.has(f.fileId)) return false
+      if (!capped) return true
+      if (eventReferencedIds.has(f.fileId)) return true
+      if (Number.isFinite(watermarkMs) && f.createdAt) {
+        const createdMs = Date.parse(f.createdAt)
+        if (Number.isFinite(createdMs)) {
+          return createdMs > watermarkMs
+        }
+      }
+      return false
+    })
+  } else if (
+    !input.watchState.initialized ||
+    (input.watchState.turnCount === 0 && (input.watchState.lastHandledSeq ?? 0) === 0)
+  ) {
+    // True cold / first turn (excludes startup_seeded_idle where initialized=true, turnCount=0, lastHandledSeq>0)
+    newCustomerUploads = orderedEligibleInputs
   } else {
-    // Legacy state migration: DO NOT retroactively fire on old historical files!
+    // Legacy state migration or startup_seeded_idle: DO NOT retroactively fire on old historical files!
     const lastRunMs = input.watchState.lastRunAt ? Date.parse(input.watchState.lastRunAt) : Number.NaN
-    newCustomerUploads = eligibleInputs.filter((f) => {
+    newCustomerUploads = orderedEligibleInputs.filter((f) => {
       if (eventReferencedIds.has(f.fileId)) return true
       if (Number.isFinite(lastRunMs) && f.createdAt) {
         const createdMs = Date.parse(f.createdAt)
@@ -373,7 +420,7 @@ export function detectUploadSoftHint(input: DetectUploadSoftHintInput): UploadSo
   const flatNewFiles = newCustomerUploads.filter((f) => isFlatOrGenericDumpPath(f.remotePath))
   const flatNewCount = flatNewFiles.length
   const { clusterCount: messyClusterCount, clusterFileIds } = computeMessyClusters(
-    eligibleInputs,
+    orderedEligibleInputs,
     newUploadIdSet,
   )
 
@@ -392,6 +439,7 @@ export function detectUploadSoftHint(input: DetectUploadSoftHintInput): UploadSo
       hasCanonicalReadme,
       triggeringFileIds: [],
       eligibleInputFileIds,
+      maxEligibleCreatedAt,
       fingerprint: null,
       observationSummary: null,
     }
@@ -418,18 +466,25 @@ export function detectUploadSoftHint(input: DetectUploadSoftHintInput): UploadSo
       hasCanonicalReadme,
       triggeringFileIds,
       eligibleInputFileIds,
+      maxEligibleCreatedAt,
       fingerprint,
       observationSummary: null,
     }
   }
 
-  // Suppression 2: 5-minute cooldown debounce (bypassed only by a brand-new messy bulk wave)
+  // Suppression 2: 5-minute cooldown debounce (bypassed ONLY by a genuinely fresh bulk wave
+  // computed strictly within newly arrived files — dripped files pairing with old seen files
+  // NEVER bypass cooldown!)
   if (priorHintState?.lastHintedAt) {
     const lastHintedMs = Date.parse(priorHintState.lastHintedAt)
     if (Number.isFinite(lastHintedMs) && nowMs - lastHintedMs < UPLOAD_SOFT_HINT_COOLDOWN_MS) {
+      const freshOnlyClusters = computeMessyClusters(
+        newCustomerUploads,
+        newUploadIdSet,
+      ).clusterCount
       const isGenuineFreshBulkWave =
         flatNewCount >= FLAT_UPLOAD_HINT_THRESHOLD ||
-        messyClusterCount >= CLUSTER_UPLOAD_HINT_THRESHOLD
+        freshOnlyClusters >= CLUSTER_UPLOAD_HINT_THRESHOLD
       if (!isGenuineFreshBulkWave) {
         return {
           triggered: false,
@@ -440,6 +495,7 @@ export function detectUploadSoftHint(input: DetectUploadSoftHintInput): UploadSo
           hasCanonicalReadme,
           triggeringFileIds,
           eligibleInputFileIds,
+          maxEligibleCreatedAt,
           fingerprint,
           observationSummary: null,
         }
@@ -464,6 +520,7 @@ export function detectUploadSoftHint(input: DetectUploadSoftHintInput): UploadSo
     hasCanonicalReadme,
     triggeringFileIds,
     eligibleInputFileIds,
+    maxEligibleCreatedAt,
     fingerprint,
     observationSummary,
   }
@@ -512,14 +569,35 @@ export function buildNextUploadSoftHintState(params: {
     }
   }
 
+  const overflowed =
+    Boolean(priorState?.seenOverflowed) || mergedSeen.length > MAX_SEEN_INPUT_FILE_IDS
   const boundedSeen =
     mergedSeen.length > MAX_SEEN_INPUT_FILE_IDS
       ? mergedSeen.slice(mergedSeen.length - MAX_SEEN_INPUT_FILE_IDS)
       : mergedSeen
 
+  // Prefer server-clock `maxEligibleCreatedAt` (same clock domain as `f.createdAt`) and fall back
+  // to `nowIso` only when files lack `createdAt`, preventing host/server clock skew false negatives.
+  const candidateWatermarks = [
+    priorState?.seenWatermarkAt ?? null,
+    hintResult.maxEligibleCreatedAt ??
+      (hintResult.eligibleInputFileIds.length > 0 ? nowIso : null),
+  ]
+  let maxWmMs = Number.NaN
+  for (const iso of candidateWatermarks) {
+    if (!iso) continue
+    const ms = Date.parse(iso)
+    if (Number.isFinite(ms) && (!Number.isFinite(maxWmMs) || ms > maxWmMs)) {
+      maxWmMs = ms
+    }
+  }
+  const seenWatermarkAt = Number.isFinite(maxWmMs) ? new Date(maxWmMs).toISOString() : null
+
   if (hintResult.triggered) {
     return {
       seenInputFileIds: boundedSeen,
+      ...(seenWatermarkAt ? { seenWatermarkAt } : {}),
+      ...(overflowed ? { seenOverflowed: true } : {}),
       lastHintedSeq: Math.max(priorState?.lastHintedSeq ?? 0, targetSeq),
       lastHintedAt: nowIso,
       lastHintFingerprint: hintResult.fingerprint,
@@ -528,6 +606,8 @@ export function buildNextUploadSoftHintState(params: {
 
   return {
     seenInputFileIds: boundedSeen,
+    ...(seenWatermarkAt ? { seenWatermarkAt } : {}),
+    ...(overflowed ? { seenOverflowed: true } : {}),
     lastHintedSeq: priorState?.lastHintedSeq ?? 0,
     lastHintedAt: priorState?.lastHintedAt ?? null,
     lastHintFingerprint: priorState?.lastHintFingerprint ?? null,

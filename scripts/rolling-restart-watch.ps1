@@ -12,7 +12,7 @@ param(
     [switch]$UseStartScript,
     [string]$Reason = 'rolling_restart',
     [int]$MaxDrainWaitMs = 1200000,
-    [int]$AckWaitMs = 1500,
+    [int]$AckWaitMs = 3000,
     [int]$BootVerifyTimeoutSec = 15,
     [switch]$WaitForDrain,
     [int]$WaitTimeoutSec = 1200,

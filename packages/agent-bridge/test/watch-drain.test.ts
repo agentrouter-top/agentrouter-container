@@ -750,6 +750,24 @@ describe('Watch Daemon Zero-Drop Drain-then-Swap (Pillar 3)', () => {
       return fetch(url, init)
     }
 
+    const greenClient = new AgentBridgeClient({
+      baseUrl,
+      token: 'ar_brg_standby_happy',
+      agentId: 'watch-green-standby',
+      executorId: 'HOST-BG-01',
+    })
+    const greenExecutorStatuses: Array<string | undefined> = []
+    greenClient.sendExecutorHeartbeat = async (input) => {
+      greenExecutorStatuses.push(input.status)
+      return {
+        executorId: input.executorId,
+        status: input.status ?? 'online',
+        activeRuns: input.activeRuns ?? 0,
+        maxConcurrent: input.maxConcurrent ?? 4,
+        lastSeenAt: new Date().toISOString(),
+      }
+    }
+
     const greenDaemon = new AgentWatchDaemon({
       config: {
         ...makeWatchConfig({
@@ -766,6 +784,7 @@ describe('Watch Daemon Zero-Drop Drain-then-Swap (Pillar 3)', () => {
         storeTelemetryToken: 'art_standby_secret_tok',
         executorNodeId: 'HOST-BG-01',
       },
+      client: greenClient,
       fetchImpl: mockFetch,
       processPid: greenPid,
       logToStdout: false,
@@ -797,19 +816,21 @@ describe('Watch Daemon Zero-Drop Drain-then-Swap (Pillar 3)', () => {
       3_000,
     )
 
-    // While gated: ZERO polls executed, ZERO SSE streams, ZERO claims!
+    // While gated: ZERO polls executed, ZERO SSE streams, ZERO claims, ZERO online heartbeats!
     await sleep(180)
     expect(executed).toEqual([])
     expect(greenDaemon.getActiveSseProjects()).toEqual([])
     expect(greenDaemon.isPlatformReplySseActive()).toBe(false)
     expect(storeHeartbeatHits).toBe(1)
+    expect(greenExecutorStatuses).toEqual([])
 
-    // Promote Green via atomic gate file
+    // Promote Green via atomic gate file -> immediately sends status='online' (P1-4 fix!) and serves pending project
     await writePromoteGate(gatePath, greenPid)
 
     await waitForCondition(
       () =>
         logs.some((l) => l.includes('watch_promoted') && l.includes(`pid=${greenPid}`)) &&
+        greenExecutorStatuses.includes('online') &&
         executed.includes(project.id),
       3_000,
     )

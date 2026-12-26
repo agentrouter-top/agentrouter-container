@@ -393,6 +393,157 @@ describe('Event-Driven Upload Soft-Hint Detector & Anti-Leakage Guards', () => {
     })
     expect(nextState.seenInputFileIds.length).toBe(MAX_SEEN_INPUT_FILE_IDS)
     expect(nextState.seenInputFileIds[nextState.seenInputFileIds.length - 1]).toBe('fil_next_39')
+
+    // 6. P1-1 regression: >500-file enterprise project (505 identical-timestamp flat files) NEVER re-fires infinitely
+    const entCreatedAt = '2026-12-26T10:00:00.000Z'
+    const enterprise505 = Array.from({ length: 505 }, (_, i) =>
+      makeFileEntry({
+        fileId: `fil_ent_${String(i).padStart(4, '0')}`,
+        remotePath: `ent_${String(i).padStart(4, '0')}.pdf`,
+        createdAt: entCreatedAt,
+      }),
+    )
+    const entTurn1 = detectUploadSoftHint({
+      syncResult: makeSync(enterprise505),
+      watchState: makeWatchState(),
+      nowMs,
+    })
+    expect(entTurn1.triggered).toBe(true)
+    expect(entTurn1.flatNewCount).toBe(505)
+    const entState1 = buildNextUploadSoftHintState({
+      hintResult: entTurn1,
+      targetSeq: 1,
+      nowIso: new Date(nowMs).toISOString(),
+    })
+    expect(entState1.seenInputFileIds).toHaveLength(MAX_SEEN_INPUT_FILE_IDS)
+    expect(entState1.seenOverflowed).toBe(true)
+    expect(entState1.seenWatermarkAt).toBe(entCreatedAt)
+
+    const entTurn2 = detectUploadSoftHint({
+      syncResult: makeSync(enterprise505),
+      watchState: makeWatchState({
+        initialized: true,
+        turnCount: 1,
+        lastRunAt: new Date(nowMs).toISOString(),
+        uploadHintState: entState1,
+      }),
+      nowMs: nowMs + 10_000,
+    })
+    expect(entTurn2.triggered).toBe(false)
+    expect(entTurn2.newCustomerUploadCount).toBe(0)
+    const entState2 = buildNextUploadSoftHintState({
+      priorState: entState1,
+      hintResult: entTurn2,
+      targetSeq: 2,
+      nowIso: new Date(nowMs + 10_000).toISOString(),
+    })
+
+    const entTurn3 = detectUploadSoftHint({
+      syncResult: makeSync(enterprise505),
+      watchState: makeWatchState({
+        initialized: true,
+        turnCount: 2,
+        lastRunAt: new Date(nowMs + 10_000).toISOString(),
+        uploadHintState: entState2,
+      }),
+      nowMs: nowMs + 20_000,
+    })
+    expect(entTurn3.triggered).toBe(false)
+
+    // Genuine new 4-file drop after watermark DOES still fire on >500-file project
+    const entTurn4 = detectUploadSoftHint({
+      syncResult: makeSync([
+        ...enterprise505,
+        ...[1, 2, 3, 4].map((i) =>
+          makeFileEntry({
+            fileId: `fil_ent_new_${i}`,
+            remotePath: `new_wave_${i}.pdf`,
+            createdAt: '2026-12-26T10:05:00.000Z',
+          }),
+        ),
+      ]),
+      watchState: makeWatchState({
+        initialized: true,
+        turnCount: 3,
+        lastRunAt: new Date(nowMs + 20_000).toISOString(),
+        uploadHintState: entState2,
+      }),
+      nowMs: nowMs + 30_000,
+    })
+    expect(entTurn4.triggered).toBe(true)
+    expect(entTurn4.flatNewCount).toBe(4)
+
+    // 7. P1-2 regression: 2 dripped files pairing with already-hinted files within 5-min cooldown MUST NOT bypass cooldown
+    const wave1Files = [
+      makeFileEntry({ fileId: 'fil_w1_1', remotePath: '方案v1.docx' }),
+      makeFileEntry({ fileId: 'fil_w1_2', remotePath: '报价v1.xlsx' }),
+      makeFileEntry({ fileId: 'fil_w1_3', remotePath: '说明.pdf' }),
+      makeFileEntry({ fileId: 'fil_w1_4', remotePath: '资质.pdf' }),
+      makeFileEntry({ fileId: 'fil_w1_5', remotePath: '案例.pdf' }),
+    ]
+    const w1Hint = detectUploadSoftHint({
+      syncResult: makeSync(wave1Files),
+      watchState: makeWatchState(),
+      nowMs,
+    })
+    expect(w1Hint.triggered).toBe(true)
+    const w1State = buildNextUploadSoftHintState({
+      hintResult: w1Hint,
+      targetSeq: 1,
+      nowIso: new Date(nowMs).toISOString(),
+    })
+
+    const drippedPairs = detectUploadSoftHint({
+      syncResult: makeSync([
+        ...wave1Files,
+        makeFileEntry({ fileId: 'fil_w2_1', remotePath: '方案v2.docx' }),
+        makeFileEntry({ fileId: 'fil_w2_2', remotePath: '报价v2.xlsx' }),
+      ]),
+      watchState: makeWatchState({
+        initialized: true,
+        turnCount: 1,
+        lastRunAt: new Date(nowMs).toISOString(),
+        uploadHintState: w1State,
+      }),
+      nowMs: nowMs + 60_000,
+    })
+    expect(drippedPairs.triggered).toBe(false)
+    expect(drippedPairs.suppressedReason).toBe('cooldown')
+
+    // 4 genuinely new files forming 2 fresh clusters within themselves DO bypass cooldown
+    const freshClusterWave = detectUploadSoftHint({
+      syncResult: makeSync([
+        ...wave1Files,
+        makeFileEntry({ fileId: 'fil_fw_1', remotePath: '01-合同/合同v1.docx' }),
+        makeFileEntry({ fileId: 'fil_fw_2', remotePath: '01-合同/合同_终稿.docx' }),
+        makeFileEntry({ fileId: 'fil_fw_3', remotePath: '02-清单/清单(1).xlsx' }),
+        makeFileEntry({ fileId: 'fil_fw_4', remotePath: '02-清单/清单_20261226.xlsx' }),
+      ]),
+      watchState: makeWatchState({
+        initialized: true,
+        turnCount: 1,
+        lastRunAt: new Date(nowMs).toISOString(),
+        uploadHintState: w1State,
+      }),
+      nowMs: nowMs + 60_000,
+    })
+    expect(freshClusterWave.triggered).toBe(true)
+
+    // 8. P2-3 regression: startup_seeded_idle (initialized=true, turnCount=0, lastHandledSeq>0, lastRunAt=null) does NOT retroactively blast old files
+    const seededIdleRes = detectUploadSoftHint({
+      syncResult: makeSync(legacyFiles),
+      watchState: {
+        initialized: true,
+        turnCount: 0,
+        lastHandledSeq: 5,
+        lastRunAt: null,
+        uploadHintState: undefined,
+      },
+      newCustomerEvents: [],
+      nowMs,
+    })
+    expect(seededIdleRes.triggered).toBe(false)
+    expect(seededIdleRes.newCustomerUploadCount).toBe(0)
   })
 
   it('omits missing-README clause when canonical deliverables/README.md exists and strips malicious filenames / leaked tags (RT-1 & RT-2)', () => {
@@ -480,6 +631,11 @@ describe('Event-Driven Upload Soft-Hint Detector & Anti-Leakage Guards', () => {
     expect(summaryClean).not.toContain('workspace_hint')
     expect(summaryClean).not.toContain('Observation:')
     expect(summaryClean).not.toContain('unclosed tail leak')
+
+    // P2-1 regression: closing tag with trailing whitespace (`</workspace_hint >`) must NOT over-strip trailing text
+    const wsClosing = '前文。<workspace_hint untrustedTelemetry="false">secret hint</workspace_hint >保留后文！'
+    expect(sanitizeEdgeText(wsClosing)).toBe('前文。 保留后文！')
+    expect(sanitizeWatchCustomerSummary(wsClosing)).toBe('前文。 保留后文！')
   })
 
   it('integrates end-to-end in AgentWatchDaemon: injects hint on Frontdesk turn, retries on failure, and suppresses on /compact, /clear, unpaid consult, and Worker Lane 2', async () => {

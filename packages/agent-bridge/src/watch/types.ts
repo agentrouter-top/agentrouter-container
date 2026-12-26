@@ -312,6 +312,8 @@ export interface WatchConfig {
 
 export interface UploadSoftHintState {
   seenInputFileIds: string[]
+  seenWatermarkAt?: string | null
+  seenOverflowed?: boolean
   lastHintedSeq: number
   lastHintedAt: string | null
   lastHintFingerprint: string | null

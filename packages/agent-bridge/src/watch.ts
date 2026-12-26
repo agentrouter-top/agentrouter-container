@@ -6618,6 +6618,19 @@ export class AgentWatchDaemon {
         pid: this.processPid,
         standbyMs: Date.now() - standbyStartedAt,
       })
+      // Immediately flip shared executor status from Blue's 'draining' back to 'online'
+      // so soft-affinity protection resumes immediately even while promoted Green is idle.
+      if (typeof this.client.sendExecutorHeartbeat === 'function') {
+        await this.client
+          .sendExecutorHeartbeat({
+            executorId: this.executorId,
+            activeRuns: 0,
+            maxConcurrent:
+              this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
+            status: 'online',
+          })
+          .catch(() => {})
+      }
       await this.flushLogs()
     }
 

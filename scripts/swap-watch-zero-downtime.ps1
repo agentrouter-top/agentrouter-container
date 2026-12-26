@@ -17,7 +17,7 @@ param(
     [string]$WorkDir = '',
     [string]$Reason = 'blue_green_swap',
     [int]$BootVerifyTimeoutSec = 15,
-    [int]$AckWaitMs = 1500,
+    [int]$AckWaitMs = 3000,
     [int]$MaxDrainWaitMs = 1200000,
     [switch]$WaitForDrain,
     [int]$WaitTimeoutSec = 1200,
@@ -178,14 +178,26 @@ function Get-CommandLineWorkDir {
     return ''
 }
 
+function Get-CommandLineEnvFile {
+    param([string]$CommandLine)
+    if (-not $CommandLine) { return '' }
+    $m = [regex]::Match($CommandLine, '--env-file=(?:"([^"]+)"|([^\s]+))')
+    if ($m.Success) {
+        $raw = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+        return Get-NormalizedFullPath -RawPath $raw
+    }
+    return ''
+}
+
 function Find-BlueWatchPids {
     param(
         [Parameter(Mandatory)][string]$TargetWorkDir,
         [Parameter(Mandatory)][string]$PidFilePath,
-        [string]$EnvDefaultWorkDir
+        [string]$TargetEnvFile = ''
     )
     $normTarget = Get-NormalizedFullPath -RawPath $TargetWorkDir
-    $normEnvDefault = Get-NormalizedFullPath -RawPath $EnvDefaultWorkDir
+    $normTargetEnvFile = Get-NormalizedFullPath -RawPath $TargetEnvFile
+    $legacyProdWorkDir = Get-NormalizedFullPath -RawPath 'D:\AgentTeam\ar-work'
     $pidMeta = Read-WatchPidMetadata -PidFilePath $PidFilePath
     $recordedPid = $null
     if ($pidMeta -and $pidMeta.PSObject.Properties['nodePid'] -and $pidMeta.nodePid) {
@@ -212,9 +224,18 @@ function Find-BlueWatchPids {
                 if ($cmdWorkDir.Equals($normTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
                     $matchesTarget = $true
                 }
-            } elseif ($normEnvDefault -and $normTarget.Equals($normEnvDefault, [System.StringComparison]::OrdinalIgnoreCase)) {
-                # Legacy Watch launched without --work-dir belongs to the default env workDir
-                $matchesTarget = $true
+            } else {
+                # No --work-dir on command line: avoid false-matching unrelated Watch daemons on other WorkDirs!
+                # Only match if `--env-file` matches our exact $EnvFile, OR (no --env-file at all) when
+                # targeting the canonical legacy default `D:\AgentTeam\ar-work`.
+                $cmdEnvFile = Get-CommandLineEnvFile -CommandLine $cmd
+                if ($cmdEnvFile) {
+                    if ($normTargetEnvFile -and $cmdEnvFile.Equals($normTargetEnvFile, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $matchesTarget = $true
+                    }
+                } elseif ($normTarget.Equals($legacyProdWorkDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $matchesTarget = $true
+                }
             }
         }
 
@@ -375,12 +396,6 @@ foreach ($k in $bridgeEnvMap.Keys) { $envMap[$k] = $bridgeEnvMap[$k] }
 $storeEnvMap = Read-DotEnvToMap -Path $StoreHeartbeatEnvFile
 foreach ($k in $storeEnvMap.Keys) { $envMap[$k] = $storeEnvMap[$k] }
 
-$envDefaultWorkDir = if ($envMap.ContainsKey('AR_WORK_DIR') -and $envMap['AR_WORK_DIR']) {
-    Get-NormalizedFullPath -RawPath $envMap['AR_WORK_DIR']
-} else {
-    'D:\AgentTeam\ar-work'
-}
-
 $initialWorkDir = if ($WorkDir) {
     Get-NormalizedFullPath -RawPath $WorkDir
 } elseif ($envMap.ContainsKey('AR_WORK_DIR') -and $envMap['AR_WORK_DIR']) {
@@ -422,7 +437,7 @@ $hasStoreTelemetryToken = ($envMap.ContainsKey('AR_STORE_TELEMETRY_TOKEN') -and 
 $storeHeartbeatConfigured = ([bool]$storeApiUrl -and [bool]$storeProjectId -and $hasStoreTelemetryToken)
 $expectStoreHeartbeat = ($storeHeartbeatConfigured -and (-not $AllowMissingStoreHeartbeat))
 
-$bluePids = [int[]]@(Find-BlueWatchPids -TargetWorkDir $resolvedWorkDir -PidFilePath $pidFile -EnvDefaultWorkDir $envDefaultWorkDir | Where-Object { $_ -is [int] -and $_ -gt 0 })
+$bluePids = [int[]]@(Find-BlueWatchPids -TargetWorkDir $resolvedWorkDir -PidFilePath $pidFile -TargetEnvFile $EnvFile | Where-Object { $_ -is [int] -and $_ -gt 0 })
 
 # Fast CLI syntax/runtime preflight before spawning anything
 if (-not $nodeExe -or -not (Test-Path -LiteralPath $nodeExe)) {

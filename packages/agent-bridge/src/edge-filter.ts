@@ -90,10 +90,10 @@ export function sanitizeEdgeText(
   let prevText: string
   do {
     prevText = text
-    text = text.replace(/<think\b[^>]*>(?:(?!<\/?think\b)[\s\S])*?<\/think>/gi, ' ')
-    text = text.replace(/<thought\b[^>]*>(?:(?!<\/?thought\b)[\s\S])*?<\/thought>/gi, ' ')
+    text = text.replace(/<think\b[^>]*>(?:(?!<\/?think\b)[\s\S])*?<\/think\s*>/gi, ' ')
+    text = text.replace(/<thought\b[^>]*>(?:(?!<\/?thought\b)[\s\S])*?<\/thought\s*>/gi, ' ')
     text = text.replace(
-      /<workspace_hint\b[^>]*>(?:(?!<\/?workspace_hint\b)[\s\S])*?<\/workspace_hint>/gi,
+      /<workspace_hint\b[^>]*>(?:(?!<\/?workspace_hint\b)[\s\S])*?<\/workspace_hint\s*>/gi,
       ' ',
     )
   } while (text !== prevText)

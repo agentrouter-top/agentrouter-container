@@ -56,8 +56,15 @@ function parseUploadHintState(raw: unknown): UploadSoftHintState | undefined {
     typeof rec.lastHintFingerprint === 'string' && rec.lastHintFingerprint.trim().length > 0
       ? rec.lastHintFingerprint.trim()
       : null
+  const seenWatermarkAt =
+    typeof rec.seenWatermarkAt === 'string' && rec.seenWatermarkAt.trim().length > 0
+      ? rec.seenWatermarkAt.trim()
+      : null
+  const seenOverflowed = rec.seenOverflowed === true
   return {
     seenInputFileIds: boundedSeen,
+    ...(seenWatermarkAt !== null ? { seenWatermarkAt } : {}),
+    ...(seenOverflowed ? { seenOverflowed: true } : {}),
     lastHintedSeq,
     lastHintedAt,
     lastHintFingerprint,
@@ -79,15 +86,27 @@ function mergeUploadHintStates(
       seen.push(id)
     }
   }
+  const overflowed =
+    Boolean(existing.seenOverflowed) ||
+    Boolean(incoming.seenOverflowed) ||
+    seen.length > MAX_PERSISTED_SEEN_INPUT_IDS
   const boundedSeen =
     seen.length > MAX_PERSISTED_SEEN_INPUT_IDS
       ? seen.slice(seen.length - MAX_PERSISTED_SEEN_INPUT_IDS)
       : seen
+  const existingWmMs = parseIsoTimestampMs(existing.seenWatermarkAt)
+  const incomingWmMs = parseIsoTimestampMs(incoming.seenWatermarkAt)
+  const mergedWatermarkAt =
+    existingWmMs >= incomingWmMs
+      ? (existing.seenWatermarkAt ?? incoming.seenWatermarkAt ?? null)
+      : (incoming.seenWatermarkAt ?? existing.seenWatermarkAt ?? null)
   const existingHintMs = parseIsoTimestampMs(existing.lastHintedAt)
   const incomingHintMs = parseIsoTimestampMs(incoming.lastHintedAt)
   const keepExistingHint = existingHintMs > incomingHintMs
   return {
     seenInputFileIds: boundedSeen,
+    ...(mergedWatermarkAt !== null ? { seenWatermarkAt: mergedWatermarkAt } : {}),
+    ...(overflowed ? { seenOverflowed: true } : {}),
     lastHintedSeq: Math.max(existing.lastHintedSeq, incoming.lastHintedSeq),
     lastHintedAt: keepExistingHint ? existing.lastHintedAt : incoming.lastHintedAt,
     lastHintFingerprint: keepExistingHint

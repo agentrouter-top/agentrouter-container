@@ -111,7 +111,7 @@ export function sanitizeWatchCustomerSummary(
   do {
     prevHintText = text
     text = text.replace(
-      /<workspace_hint\b[^>]*>(?:(?!<\/?workspace_hint\b)[\s\S])*?<\/workspace_hint>/gi,
+      /<workspace_hint\b[^>]*>(?:(?!<\/?workspace_hint\b)[\s\S])*?<\/workspace_hint\s*>/gi,
       ' ',
     )
   } while (text !== prevHintText)
