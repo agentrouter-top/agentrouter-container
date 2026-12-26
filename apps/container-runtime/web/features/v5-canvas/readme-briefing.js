@@ -118,10 +118,19 @@ export function parseMarkdownBlocks(markdown) {
   return lexGfmBlocks(markdown)
 }
 
+function serializeMdTableToTsv(headers = [], rows = []) {
+  const quote = (v) => {
+    const s = String(v ?? '').replace(/\*\*([^*\n]+)\*\*/g, '$1').replace(/`([^`\n]+)`/g, '$1').trim()
+    return /[\t\n\r"]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+  }
+  const allRows = [headers, ...(Array.isArray(rows) ? rows : [])]
+  return allRows.map((r) => headers.map((_, i) => quote(r?.[i] ?? '')).join('\t')).join('\n')
+}
+
 export function renderUniversalMarkdown(
   hostEl,
   markdown,
-  { files = [], onOpenInternalLink = null, onOpenVersions = null, onCopyCode = null } = {},
+  { files = [], onOpenInternalLink = null, onOpenVersions = null, onCopyCode = null, onCopyTable = null } = {},
 ) {
   const frag = document.createDocumentFragment()
   const blocks = parseMarkdownBlocks(markdown)
@@ -158,6 +167,22 @@ export function renderUniversalMarkdown(
 
     if (block.type === 'table') {
       const tableWrap = el('div', { className: 'v5-md-table-wrap' })
+      const tableTsv = serializeMdTableToTsv(block.headers, block.rows)
+      const copyTableBtn = el('button', {
+        type: 'button',
+        className: 'v5-md-table-copy-btn',
+        text: '复制表格',
+        title: '以制表符分隔格式 (TSV) 复制此表格，可直接粘贴至 Excel / WPS',
+        dataset: { mdAction: 'copy-table' },
+        on: {
+          click: async () => {
+            const ok = await copyTextToClipboard(tableTsv)
+            copyTableBtn.textContent = ok ? '已复制' : '复制表格'
+            onCopyTable?.(tableTsv, ok)
+            if (ok) setTimeout(() => { copyTableBtn.textContent = '复制表格' }, 1600)
+          },
+        },
+      })
       const table = el('table', { className: 'v5-md-table' })
       const thead = el('thead')
       const headTr = el('tr')
@@ -182,7 +207,7 @@ export function renderUniversalMarkdown(
         tbody.appendChild(tr)
       }
       table.appendChild(tbody)
-      tableWrap.appendChild(table)
+      tableWrap.append(el('div', { className: 'v5-md-table-bar' }, copyTableBtn), table)
       frag.appendChild(tableWrap)
       continue
     }
@@ -326,7 +351,7 @@ export function mountReadmeBriefing(
   let currentReadme = initialReadme && typeof initialReadme.markdown === 'string' ? initialReadme : null
   let currentFiles = Array.isArray(files) ? [...files] : []
 
-  const desk = el('div', { className: 'v5-editorial-desk', dataset: { v5View: 'brief' } })
+  const desk = el('div', { className: 'v5-editorial-desk', dataset: { v5View: 'brief' }, tabindex: '-1' })
   const sheet = el('article', { className: 'v5-md-sheet', 'aria-label': '项目简报 README.md' })
 
   const crumbLeft = el('span', null, el('strong', { text: 'README.md' }))
@@ -368,25 +393,18 @@ export function mountReadmeBriefing(
     currentReadme = readmeData
     crumbRight.textContent = formatReadmeSyncLabel(readmeData)
     const md = String(readmeData?.markdown || '').trim()
+    const mdOpts = {
+      files: currentFiles,
+      onOpenInternalLink,
+      onOpenVersions,
+      onCopyCode: (_txt, ok) => { if (ok) onShowToast?.('已复制代码片段') },
+      onCopyTable: (_txt, ok) => { if (ok) onShowToast?.('已复制表格 (TSV)', 'ok') },
+    }
     if (!md) {
       const fallbackMd = `# ${projectTitle || readmeData?.title || '未命名工程'}\n\n> **资料来源：**零参考件起草（可随时切换至「个人空间」补充参考资料）。\n`
-      renderUniversalMarkdown(body, fallbackMd, {
-        files: currentFiles,
-        onOpenInternalLink,
-        onOpenVersions,
-        onCopyCode: (_txt, ok) => {
-          if (ok) onShowToast?.('已复制代码片段')
-        },
-      })
+      renderUniversalMarkdown(body, fallbackMd, mdOpts)
     } else {
-      renderUniversalMarkdown(body, md, {
-        files: currentFiles,
-        onOpenInternalLink,
-        onOpenVersions,
-        onCopyCode: (_txt, ok) => {
-          if (ok) onShowToast?.('已复制代码片段')
-        },
-      })
+      renderUniversalMarkdown(body, md, mdOpts)
     }
     onLoaded?.(readmeData, formatReadmeSubbarMeta(readmeData))
   }
@@ -462,6 +480,7 @@ export function mountReadmeBriefing(
       if (currentReadme) renderReadmeData(currentReadme)
     },
     getReadme: () => currentReadme,
+    getFullText: () => String(currentReadme?.markdown || ''),
     getSubbarMeta: () => formatReadmeSubbarMeta(currentReadme),
     focusSection(sectionQuery) {
       if (!sectionQuery) return false

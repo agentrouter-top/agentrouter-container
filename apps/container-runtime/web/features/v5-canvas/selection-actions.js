@@ -113,14 +113,26 @@ function extractNearestSectionTitle(node, readableHost) {
   return text.slice(0, 300)
 }
 
-function clampPosition(left, top, boxW, boxH) {
+function positionFloatingBox(host, node, anchorX, anchorY, { preferAbove = false, gap = 8, fallbackW = 240, fallbackH = 40 } = {}) {
   const vw = typeof window !== 'undefined' && Number(window.innerWidth) > 0 ? window.innerWidth : 1440
   const vh = typeof window !== 'undefined' && Number(window.innerHeight) > 0 ? window.innerHeight : 900
   const pad = 10
-  return {
-    left: Math.max(pad, Math.min(vw - boxW - pad, Math.round(left))),
-    top: Math.max(pad, Math.min(vh - boxH - pad, Math.round(top))),
-  }
+  node.style.visibility = 'hidden'
+  node.style.left = '0px'
+  node.style.top = '0px'
+  host.appendChild(node)
+  const rect = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null
+  const boxW = rect && Number(rect.width) > 0 ? Math.ceil(rect.width) : fallbackW
+  const boxH = rect && Number(rect.height) > 0 ? Math.ceil(rect.height) : fallbackH
+  const left = Math.max(pad, Math.min(vw - boxW - pad, Math.round(anchorX)))
+  let top = preferAbove ? Math.round(anchorY - boxH - gap) : Math.round(anchorY)
+  if (preferAbove && top < pad) top = Math.round(anchorY + gap)
+  else if (!preferAbove && top + boxH > vh - pad) top = Math.round(anchorY - boxH - gap)
+  top = Math.max(pad, Math.min(Math.max(pad, vh - boxH - pad), top))
+  node.style.left = `${left}px`
+  node.style.top = `${top}px`
+  node.style.visibility = ''
+  return { left, top, width: boxW, height: boxH }
 }
 
 export function extractDocumentFullText(containerEl, activeHandle) {
@@ -214,6 +226,7 @@ export function attachV5SelectionActions(
     const anchorNode = sel.anchorNode || (sel.rangeCount > 0 ? sel.getRangeAt(0)?.startContainer : null)
     if (!anchorNode || !isNodeInside(containerEl, anchorNode)) return null
     if (isEditableElement(anchorNode)) return null
+    if (hasAncestorWithClass(anchorNode, ['v5-sheet-card'])) return null
     const readableHost = hasAncestorWithClass(anchorNode, READABLE_ROOT_CLASSES)
     if (!readableHost) return null
 
@@ -274,7 +287,12 @@ export function attachV5SelectionActions(
     let selectedPresetId = presets[0]?.id || 'revise'
 
     const snippet = snap.selectedText.length > 96 ? `${snap.selectedText.slice(0, 96)}…` : snap.selectedText
-    const chipsWrap = el('div', { className: 'v5-sel-preset-row', role: 'radiogroup', 'aria-label': '选择批注类型' })
+    const chipsWrap = el('div', {
+      className: 'v5-sel-preset-row',
+      role: 'radiogroup',
+      'aria-label': '选择批注类型',
+      on: { mousedown: (e) => e.preventDefault?.() },
+    })
     const chipButtons = []
 
     for (const preset of presets) {
@@ -364,18 +382,18 @@ export function attachV5SelectionActions(
         void handleSave()
       } else if (e.key === 'Escape') {
         e.preventDefault?.()
+        e.stopPropagation?.()
+        e.stopImmediatePropagation?.()
         dismissAnnotPopover()
       }
     })
 
-    const pos = clampPosition(anchorPos.left, anchorPos.top, 316, 178)
     annotPopoverEl = el(
       'div',
       {
         className: 'v5-sel-annot-popover',
         role: 'dialog',
         'aria-label': '添加划词批注标记',
-        style: { left: `${pos.left}px`, top: `${pos.top}px` },
       },
       el('div', { className: 'v5-sel-annot-head' }, el('span', { className: 'v5-sel-annot-k', text: '添加批注标记' }), snap.page ? el('span', { className: 'v5-sel-annot-pg', text: `P.${snap.page}` }) : null),
       el('div', { className: 'v5-sel-annot-quote', text: `“${snippet}”` }),
@@ -384,8 +402,8 @@ export function attachV5SelectionActions(
       el('div', { className: 'v5-sel-annot-foot' }, cancelBtn, saveBtn),
     )
 
-    getOverlayHost().appendChild(annotPopoverEl)
-    commentInput.focus?.()
+    positionFloatingBox(getOverlayHost(), annotPopoverEl, anchorPos.left, anchorPos.top, { fallbackW: 316, fallbackH: 220 })
+    if (presets[0]?.requiresComment) commentInput.focus?.()
   }
 
   function showSelectionToolbar(snap) {
@@ -397,8 +415,7 @@ export function attachV5SelectionActions(
 
     const toolbarWidth = canAnnotate ? 244 : 164
     const centerX = (Number(snap.rect.left) || 0) + (Number(snap.rect.width) || 0) / 2
-    const anchorTop = (Number(snap.rect.top) || 0) - 44
-    const pos = clampPosition(centerX - toolbarWidth / 2, anchorTop < 12 ? (Number(snap.rect.bottom) || 40) + 8 : anchorTop, toolbarWidth, 38)
+    let toolbarPos = { left: centerX - toolbarWidth / 2, top: Number(snap.rect.top) || 40 }
 
     const copyBtn = el('button', {
       type: 'button',
@@ -429,7 +446,7 @@ export function attachV5SelectionActions(
           dataset: { selAction: 'annotate' },
           on: {
             click: () => {
-              openAnnotationComposer(snap, { left: pos.left, top: pos.top + 42 })
+              openAnnotationComposer(snap, { left: toolbarPos.left, top: toolbarPos.top + 42 })
             },
           },
         })
@@ -441,7 +458,7 @@ export function attachV5SelectionActions(
         className: 'v5-sel-toolbar',
         role: 'toolbar',
         'aria-label': '划词操作栏',
-        style: { left: `${pos.left}px`, top: `${pos.top}px` },
+        on: { mousedown: (e) => e.preventDefault?.() },
       },
       copyBtn,
       el('span', { className: 'v5-sel-sep', 'aria-hidden': 'true' }),
@@ -450,126 +467,115 @@ export function attachV5SelectionActions(
       annotateBtn,
     )
 
-    getOverlayHost().appendChild(toolbarEl)
+    toolbarPos = positionFloatingBox(getOverlayHost(), toolbarEl, centerX - toolbarWidth / 2, Number(snap.rect.top) || 40, {
+      preferAbove: true,
+      gap: 8,
+      fallbackW: toolbarWidth,
+      fallbackH: 38,
+    })
   }
 
-  function showContextMenu(clientX, clientY) {
+  function showContextMenu(clientX, clientY, targetEl = null) {
     dismissToolbar()
     dismissContextMenu()
 
     const ctx = getContext?.() || {}
-    const snap = readSelectionSnapshot()
+    const isSheetTarget = Boolean(hasAncestorWithClass(targetEl, ['v5-sheet-card']))
+    const sheetSel = isSheetTarget ? ctx.activeHandle?.getSelectionPayload?.() || null : null
+    const snap = isSheetTarget ? null : readSelectionSnapshot()
     if (snap) activeSelection = snap
     const canAnnotate = resolveCanAnnotate(ctx)
     const filename = String(ctx.file?.filename || (ctx.view === 'brief' ? 'README.md' : '')).trim()
-    const fullText = extractDocumentFullText(containerEl, ctx.activeHandle)
+    const hasAsyncFullText = typeof ctx.activeHandle?.getFullTextAsync === 'function'
+    const syncFullText = isSheetTarget ? '' : extractDocumentFullText(containerEl, ctx.activeHandle)
     const downloadUrl = ctx.downloadUrl && ctx.downloadUrl !== '#' ? ctx.downloadUrl : ''
 
+    const makeItem = (text, action, onClick, extraCls = '') => el('button', {
+      type: 'button',
+      className: `v5-ctx-item${extraCls ? ` ${extraCls}` : ''}`,
+      text,
+      dataset: { ctxAction: action },
+      on: { click: onClick },
+    })
+
     const items = []
-    if (snap?.selectedText) {
+    if (isSheetTarget) {
+      if (sheetSel?.rangeRef) {
+        const sheetSnap = {
+          selectedText: sheetSel.quoteText || sheetSel.text,
+          page: null,
+          sectionTitle: sheetSel.sheetName ? `${sheetSel.sheetName} · ${sheetSel.rangeRef}` : sheetSel.rangeRef,
+          rect: sheetSel.rect,
+        }
+        items.push(
+          makeItem(
+            sheetSel.isMulti ? `复制选中区域 (${sheetSel.rangeRef})` : `复制单元格 (${sheetSel.rangeRef})`,
+            'copy-selection',
+            async () => { await triggerCopy(sheetSel.text, `已复制 ${sheetSel.rangeRef}`); dismissContextMenu() },
+          ),
+          makeItem('引用选中区域到对话', 'quote-selection', () => triggerQuote(sheetSnap), 'is-accent'),
+        )
+        if (canAnnotate) {
+          items.push(makeItem('添加标记', 'annotate-selection', () => { dismissContextMenu(); openAnnotationComposer(sheetSnap, { left: clientX, top: clientY }) }, 'is-mark'))
+        }
+        items.push(el('div', { className: 'v5-ctx-sep', role: 'separator' }))
+      }
+      if (typeof ctx.activeHandle?.getFullText === 'function') {
+        items.push(makeItem('复制整表 (TSV)', 'copy-fulltext', async () => {
+          await triggerCopy(String(ctx.activeHandle.getFullText() || ''), '已复制整表内容 (TSV)')
+          dismissContextMenu()
+        }))
+      }
+    } else if (snap?.selectedText) {
       items.push(
-        el('button', {
-          type: 'button',
-          className: 'v5-ctx-item',
-          text: '复制选中文字',
-          dataset: { ctxAction: 'copy-selection' },
-          on: {
-            click: async () => {
-              await triggerCopy(snap.selectedText, '已复制选中内容')
-              dismissContextMenu()
-            },
-          },
-        }),
-        el('button', {
-          type: 'button',
-          className: 'v5-ctx-item is-accent',
-          text: '引用到对话',
-          dataset: { ctxAction: 'quote-selection' },
-          on: { click: () => triggerQuote(snap) },
-        }),
+        makeItem('复制选中文字', 'copy-selection', async () => { await triggerCopy(snap.selectedText, '已复制选中内容'); dismissContextMenu() }),
+        makeItem('引用到对话', 'quote-selection', () => triggerQuote(snap), 'is-accent'),
       )
       if (canAnnotate) {
-        items.push(
-          el('button', {
-            type: 'button',
-            className: 'v5-ctx-item is-mark',
-            text: '添加批注标记',
-            dataset: { ctxAction: 'annotate-selection' },
-            on: {
-              click: () => {
-                dismissContextMenu()
-                openAnnotationComposer(snap, { left: clientX, top: clientY })
-              },
-            },
-          }),
-        )
+        items.push(makeItem('添加批注标记', 'annotate-selection', () => { dismissContextMenu(); openAnnotationComposer(snap, { left: clientX, top: clientY }) }, 'is-mark'))
       }
       items.push(el('div', { className: 'v5-ctx-sep', role: 'separator' }))
     }
 
     if (filename) {
-      items.push(
-        el('button', {
-          type: 'button',
-          className: 'v5-ctx-item',
-          text: '复制文件名',
-          dataset: { ctxAction: 'copy-filename' },
-          on: {
-            click: async () => {
-              await triggerCopy(filename, '已复制文件名')
-              dismissContextMenu()
-            },
-          },
-        }),
-      )
+      items.push(makeItem('复制文件名', 'copy-filename', async () => { await triggerCopy(filename, '已复制文件名'); dismissContextMenu() }))
     }
 
-    if (fullText) {
-      items.push(
-        el('button', {
-          type: 'button',
-          className: 'v5-ctx-item',
-          text: '复制全文',
-          dataset: { ctxAction: 'copy-fulltext' },
-          on: {
-            click: async () => {
-              await triggerCopy(fullText, '已复制全文内容')
-              dismissContextMenu()
-            },
-          },
-        }),
-      )
+    if (!isSheetTarget && (hasAsyncFullText || syncFullText)) {
+      items.push(makeItem('复制全文', 'copy-fulltext', async () => {
+        dismissContextMenu()
+        const textToCopy = hasAsyncFullText
+          ? String((await ctx.activeHandle.getFullTextAsync()) || syncFullText).trim()
+          : syncFullText
+        if (textToCopy) await triggerCopy(textToCopy, '已复制全文内容')
+      }))
     }
 
     if (downloadUrl) {
-      items.push(
-        el('a', {
-          className: 'v5-ctx-item v5-ctx-link',
-          href: downloadUrl,
-          target: '_blank',
-          rel: 'noopener noreferrer',
-          download: '',
-          text: '下载原文件',
-          dataset: { ctxAction: 'download' },
-          on: { click: () => dismissContextMenu() },
-        }),
-      )
+      items.push(el('a', {
+        className: 'v5-ctx-item v5-ctx-link',
+        href: downloadUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        download: '',
+        text: '下载原文件',
+        dataset: { ctxAction: 'download' },
+        on: { click: () => dismissContextMenu() },
+      }))
     }
 
     if (items.length === 0) return
 
-    const pos = clampPosition(clientX, clientY, 184, items.length * 34 + 14)
     ctxMenuEl = el(
       'div',
       {
         className: 'v5-ctx-menu',
         role: 'menu',
         'aria-label': '文档快捷菜单',
-        style: { left: `${pos.left}px`, top: `${pos.top}px` },
       },
       ...items,
     )
-    getOverlayHost().appendChild(ctxMenuEl)
+    positionFloatingBox(getOverlayHost(), ctxMenuEl, clientX, clientY, { fallbackW: 196, fallbackH: items.length * 34 + 14 })
   }
 
   function handleSelectionCheck(e) {
@@ -594,7 +600,7 @@ export function attachV5SelectionActions(
     const insideReadable = hasAncestorWithClass(target, READABLE_ROOT_CLASSES)
     if (!insideReadable) return
     e.preventDefault?.()
-    showContextMenu(Number(e.clientX) || 260, Number(e.clientY) || 180)
+    showContextMenu(Number(e.clientX) || 260, Number(e.clientY) || 180, target)
   }
 
   function handleGlobalMouseDown(e) {
@@ -609,10 +615,14 @@ export function attachV5SelectionActions(
   }
 
   function handleGlobalKeyDown(e) {
-    if (destroyed) return
-    if (e?.key === 'Escape') {
-      dismissAll()
-    }
+    if (destroyed || e?.key !== 'Escape') return
+    if (!annotPopoverEl && !ctxMenuEl && !toolbarEl) return
+    if (annotPopoverEl) dismissAnnotPopover()
+    else if (ctxMenuEl) dismissContextMenu()
+    else if (toolbarEl) dismissToolbar()
+    e.preventDefault?.()
+    e.stopPropagation?.()
+    e.stopImmediatePropagation?.()
   }
 
   function handleScrollCapture(e) {
@@ -631,7 +641,7 @@ export function attachV5SelectionActions(
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('mousedown', handleGlobalMouseDown)
-    document.addEventListener('keydown', handleGlobalKeyDown)
+    document.addEventListener('keydown', handleGlobalKeyDown, true)
   }
 
   return {
@@ -647,7 +657,7 @@ export function attachV5SelectionActions(
       containerEl.removeEventListener('scroll', handleScrollCapture, true)
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('mousedown', handleGlobalMouseDown)
-        document.removeEventListener('keydown', handleGlobalKeyDown)
+        document.removeEventListener('keydown', handleGlobalKeyDown, true)
       }
     },
   }

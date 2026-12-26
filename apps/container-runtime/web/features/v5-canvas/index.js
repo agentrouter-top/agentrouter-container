@@ -132,12 +132,28 @@ export function createV5CanvasController({
     rootEl, scopeEl: scopeEl || keepAlivePool.getActiveSlot()?.el || viewportEl, isFullscreen, isStandaloneMode,
   })
 
+  function focusActiveViewerDesk(scopeEl) {
+    const scope = scopeEl || keepAlivePool.getActiveSlot()?.el || viewportEl
+    const fsBtn = scope?.querySelector?.('[data-canvas-action="toggle-fullscreen"]')
+    fsBtn?.blur?.()
+    if (typeof document !== 'undefined' && document.activeElement?.dataset?.canvasAction === 'toggle-fullscreen') {
+      document.activeElement.blur?.()
+    }
+    const desk = scope?.querySelector?.('.v5-sheet-scroll, .v5-pdf-desk, .v5-a4-desk, .v5-reader-desk, .v5-editorial-desk, .v5-img-desk, .v5-ver-diff-scroll')
+    if (desk) {
+      if (desk.getAttribute?.('tabindex') === null) desk.setAttribute?.('tabindex', '-1')
+      desk.focus?.({ preventScroll: true })
+    }
+  }
+
   function setFullscreen(next) {
     const target = Boolean(next); const changed = isFullscreen !== target
+    selectionActions?.dismiss?.()
     isFullscreen = target; syncFullscreenDom()
     const curSlot = keepAlivePool.getActiveSlot()
     if (curSlot) curSlot.lastFullscreen = isFullscreen
     if (changed) {
+      focusActiveViewerDesk(curSlot?.el)
       activeHandle?.applyScale?.()
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { if (!destroyed) activeHandle?.applyScale?.() })
       dispatchSafeWindowEvent('xuzhang:canvas-fullscreen-change', { fullscreen: isFullscreen, standalone: isStandaloneMode })
@@ -496,6 +512,13 @@ export function createV5CanvasController({
           sheets: Array.isArray(preloadedSheets) ? preloadedSheets : null,
           onSheetsParsed: (parsed) => dataCache.set(primaryCacheKey, parsed, { fileId: targetFile.id, projectId: pid || '' }),
           downloadUrl: access.downloadUrl, onShowToast: emitToast,
+          onQuoteSelection: (quote) => {
+            const payload = { ...quote, spaceScope: resolvedSpace === 'personal' ? 'shared_customer' : 'project' }
+            state.activeQuote = payload
+            dispatchSafeWindowEvent('xuzhang:quote-to-chat', payload)
+            if (typeof document !== 'undefined') (document.getElementById('v5-c3-input') || document.getElementById('chat-input'))?.focus?.()
+            emitToast('已引用至对话框', 'ok')
+          },
         })
         metaStr = `表格预览 · ${Math.max(1, handle?.getSheetCount?.() || 1)} 张工作表`
       } else if (kind === 'markdown' || kind === 'code') {
@@ -672,8 +695,10 @@ export function createV5CanvasController({
   }
 
   const onEscapeKeyDown = (e) => {
-    if (!e || e === lastHandledKeyEvt || e.key !== 'Escape' || !isFullscreen || isStandaloneMode) return
-    if (typeof document !== 'undefined' && document.body?.querySelector?.('.v5-sel-annot-popover, .v5-ctx-menu')) return
+    if (!e || e === lastHandledKeyEvt || e.key !== 'Escape' || e.defaultPrevented) return
+    if (typeof document !== 'undefined' && document.body?.querySelector?.('.v5-sel-annot-popover, .v5-ctx-menu, .v5-sel-toolbar')) return
+    if (activeHandle?.handleEscape?.()) { lastHandledKeyEvt = e; e.preventDefault?.(); return }
+    if (!isFullscreen || isStandaloneMode) return
     lastHandledKeyEvt = e; e.preventDefault?.(); setFullscreen(false)
   }
 
