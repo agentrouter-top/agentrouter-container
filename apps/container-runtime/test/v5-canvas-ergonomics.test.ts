@@ -116,8 +116,14 @@ class MiniElement {
     const arr = this.listeners.get(type) ?? []; const i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1)
   }
   dispatchEvent(evt: { type: string; target?: unknown; [k: string]: unknown }) {
-    const eventObj = { preventDefault() {}, stopPropagation() {}, target: this, ...evt }
-    for (const fn of [...(this.listeners.get(evt.type) ?? [])]) fn(eventObj)
+    let stopped = false
+    const eventObj = { preventDefault() {}, stopPropagation() { stopped = true }, target: this, ...evt }
+    let cur: MiniElement | null = this
+    while (cur && !stopped) {
+      for (const fn of [...(cur.listeners.get(evt.type) ?? [])]) fn(eventObj)
+      if (evt.type !== 'click') break
+      cur = cur.parentNode
+    }
     return true
   }
   click() { this.dispatchEvent({ type: 'click', target: this }) }

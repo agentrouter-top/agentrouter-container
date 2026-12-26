@@ -277,3 +277,55 @@ export function filterPersonalSpaceData(query, s = state) {
     totalCount: flatFiles.length,
   }
 }
+
+export function resolveRailQuotaU1Snapshot() {
+  const activeAcc = state.billing?.activeAccount || null
+  const cpy = Number(state.billing?.creditsPerYuan || state.credits?.account?.creditsPerYuan || 100) || 100
+  const sub = activeAcc?.activeSubscription || null
+  const balanceCredits = activeAcc?.balanceCredits ?? state.credits?.account?.balanceCredits
+  const snap = state.v5QuotaStatus || null
+
+  let remainPct = null
+  if (sub && Number(sub.monthlyTokensTotal || 0) > 0) {
+    const total = Number(sub.monthlyTokensTotal)
+    const used = Math.max(0, Number(sub.monthlyTokensUsed || 0))
+    remainPct = Math.max(0, Math.min(100, Math.round(((total - used) / total) * 100)))
+  } else if (sub && Number(sub.monthlyTokensIncluded || 0) > 0) {
+    const total = Number(sub.monthlyTokensIncluded)
+    const remaining = Math.max(0, Number(sub.monthlyTokensRemaining ?? total))
+    remainPct = Math.max(0, Math.min(100, Math.round((remaining / total) * 100)))
+  } else if (snap && Number.isFinite(Number(snap.remainingPct))) {
+    remainPct = Math.max(0, Math.min(100, Math.round(Number(snap.remainingPct))))
+  } else {
+    const usage = state.usageSummary || state.activeProject?.usageSummary || null
+    const total = Number(usage?.monthlyPassTokensTotal || usage?.hardCapTokens || usage?.effectiveIncludedTokens || 0)
+    if (total > 0) {
+      const used = Math.max(0, Number(usage?.monthlyPassTokensUsed ?? usage?.billableTokens ?? 0))
+      remainPct = Math.max(0, Math.min(100, Math.round(((total - used) / total) * 100)))
+    }
+  }
+
+  const balanceCny =
+    balanceCredits !== undefined && balanceCredits !== null
+      ? `¥${(Math.max(0, Number(balanceCredits)) / cpy).toFixed(2)}`
+      : snap?.sharedBalanceCny !== undefined && snap?.sharedBalanceCny !== null
+        ? `¥${Math.max(0, Number(snap.sharedBalanceCny) || 0).toFixed(2)}`
+        : null
+
+  const isZero =
+    snap?.state === 'exhausted' ||
+    remainPct === 0 ||
+    (remainPct === null && balanceCredits !== undefined && Number(balanceCredits) <= 0)
+  const isLow = !isZero && (snap?.state === 'low' || (remainPct !== null && remainPct <= 10))
+  const fillPct = remainPct !== null ? remainPct : Number(balanceCredits || 0) > 0 ? 100 : 0
+  const valText =
+    balanceCny && remainPct !== null
+      ? `${balanceCny} · ${remainPct}%`
+      : balanceCny
+        ? balanceCny
+        : remainPct !== null
+          ? `${remainPct}%`
+          : '查看明细'
+  const tone = isZero ? 'zero' : isLow ? 'low' : 'ok'
+  return { label: '剩余额度', valText, fillPct, remainPct, tone }
+}

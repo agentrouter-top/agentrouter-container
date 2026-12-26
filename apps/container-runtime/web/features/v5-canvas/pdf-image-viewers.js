@@ -148,7 +148,19 @@ export async function mountV5PdfViewer(
   )
 
   const desk = el('div', { className: 'v5-pdf-desk' })
-  const stack = el('div', { className: 'v5-pdf-stack' })
+  const stack = el(
+    'div',
+    { className: 'v5-pdf-stack' },
+    el(
+      'div',
+      { className: 'v5-skel-page-card', role: 'status', dataset: { v5PdfLoading: '1' } },
+      el('div', { className: 'v5-skel-title' }),
+      el('div', { className: 'v5-skel-line is-w92' }),
+      el('div', { className: 'v5-skel-line is-w84' }),
+      el('div', { className: 'v5-skel-line is-w76' }),
+      el('div', { className: 'v5-skel-block' }),
+    ),
+  )
   desk.appendChild(stack)
   shell.append(bar, desk)
   container.replaceChildren(shell)
@@ -257,9 +269,12 @@ export async function mountV5PdfViewer(
     notesToggleBtn.textContent = `边注 · ${totalNotes}`
   }
 
-  function evictDistantPages(centerPageNum) {
+  function evictDistantPages(centerPageNum, radiusOverride = null) {
+    const radius = Number.isInteger(Number(radiusOverride)) && Number(radiusOverride) >= 1
+      ? Number(radiusOverride)
+      : evictRadius
     for (const pageNum of [...renderedPages]) {
-      if (Math.abs(pageNum - centerPageNum) <= evictRadius || renderingPages.has(pageNum)) continue
+      if (Math.abs(pageNum - centerPageNum) <= radius || renderingPages.has(pageNum)) continue
       const entry = pageEntries[pageNum - 1]
       if (!entry) continue
       const canvas = entry.pageEl.querySelector?.('canvas.v5-pdf-canvas')
@@ -470,6 +485,7 @@ export async function mountV5PdfViewer(
       return { destroy() {} }
     }
 
+    stack.replaceChildren()
     const clampedInit = Math.min(Math.max(1, initialPage), numPages)
     for (let p = 1; p <= numPages; p += 1) {
       const gutterEl = el('div', { className: `v5-pdf-pg-gutter${p === clampedInit ? ' is-cur' : ''}`, text: `P.${p}` })
@@ -500,6 +516,9 @@ export async function mountV5PdfViewer(
     applyScale({ force: true })
     renderNearbyPages(clampedInit)
   } catch (err) {
+    if (destroyed || err?.name === 'AbortError' || err?.code === 20) {
+      return { destroy() {} }
+    }
     fallbackActive = true
     if (!destroyed) {
       indEl.textContent = '原件下载回退'

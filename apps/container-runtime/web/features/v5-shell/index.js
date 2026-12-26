@@ -259,17 +259,32 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     return true
   }
 
+  function isV5ShellActiveNow() {
+    if (!isV5ShellEligibleRecipe(state.definition)) return false
+    const d = getDoc()
+    if (d?.getElementById?.('app')?.classList?.contains?.('v5-shell-active')) return true
+    return state.layer === 'workroom'
+  }
+
   function selectLeftTab(nextTab) {
     setActiveLeftTab(nextTab)
     const projectId = getPreviewProjectId() || getChatProjectId()
-    dispatchShellEvent('xuzhang:left-tab-change', { tab: nextTab, projectId })
-    dispatchShellEvent('xuzhang:switch-left-tab', { tab: nextTab, projectId })
+    dualSpaceRail.setActiveItem({
+      tab: nextTab,
+      fileId: nextTab === 'doc' ? state.activePreviewFile?.id || null : null,
+      space: 'repo',
+    })
     if (nextTab === 'brief' || nextTab === 'doc' || nextTab === 'swarm') {
-      dispatchShellEvent('xuzhang:canvas-focus', {
-        view: nextTab,
-        projectId,
-      })
+      dispatchShellEvent('xuzhang:canvas-focus', { view: nextTab, projectId })
+      if (!mounted) sync()
+      return
     }
+    if (nextTab === 'versions') {
+      dispatchShellEvent('xuzhang:open-versions', { projectId })
+      sync()
+      return
+    }
+    dispatchShellEvent('xuzhang:left-tab-change', { tab: nextTab, projectId })
     sync()
   }
 
@@ -283,6 +298,11 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     if (space === 'repo') {
       setActiveLeftTab('doc')
     }
+    dualSpaceRail.setActiveItem({
+      tab: space === 'repo' ? 'doc' : state.activeLeftTab,
+      fileId: file.id || null,
+      space,
+    })
     dispatchShellEvent('xuzhang:canvas-focus', {
       view: space === 'personal' ? 'personal' : 'doc',
       projectId,
@@ -292,10 +312,10 @@ export function createV5ShellController(ctx = {}, opts = {}) {
       area: file.area || null,
       previewKind: file.previewKind || null,
     })
-    if (space === 'repo' && typeof ctx.openFileInWorkspaceCanvas === 'function') {
+    if (space === 'repo' && !isV5ShellActiveNow() && typeof ctx.openFileInWorkspaceCanvas === 'function') {
       ctx.openFileInWorkspaceCanvas(file)
     }
-    sync()
+    if (!mounted) sync()
   }
 
   async function startZeroFileProject(customTitle = '') {
@@ -470,6 +490,16 @@ export function createV5ShellController(ctx = {}, opts = {}) {
       sync()
     },
     onOpenConfirmPopover: (popOpts) => confirmPopover.open(popOpts),
+    onHoverPrefetch: (file, space) => {
+      if (!file?.id) return
+      const projectId = getPreviewProjectId() || getChatProjectId()
+      const v5Canvas = ctx.workspaceCanvas?.getV5Canvas?.() || getWin()?.__v5Canvas || null
+      if (typeof v5Canvas?.prefetchFile === 'function') {
+        v5Canvas.prefetchFile(file, { space, projectId })
+      } else {
+        dispatchShellEvent('xuzhang:canvas-prefetch', { file, space, projectId })
+      }
+    },
   })
 
   // 6. Pure 50px Topbar + Notification Bell/Popover/4s Toast + Account Popover
@@ -483,8 +513,6 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     commerceKit: ctx.commerceKit,
     onReturnStorefront: () => void ctx.returnToStorefrontLayer?.(),
     onOpenVersions: () => {
-      const projectId = getPreviewProjectId() || getChatProjectId()
-      dispatchShellEvent('xuzhang:open-versions', { projectId })
       selectLeftTab('versions')
     },
     onToggleDelivery: () => {
@@ -624,6 +652,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     w?.removeEventListener?.('xuzhang:canvas-focus', handleWindowSyncEvent)
     w?.removeEventListener?.('xuzhang:v5-state-sync', handleWindowSyncEvent)
     topbarPopovers.destroy()
+    dualSpaceRail.destroy?.()
     personalSpaceView.destroy()
     identityDialog.destroy()
     confirmPopover.destroy()

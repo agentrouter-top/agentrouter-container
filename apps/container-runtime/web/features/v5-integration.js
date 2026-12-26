@@ -362,10 +362,10 @@ export function createV5Integration(ctx = {}, opts = {}) {
       setActiveLeftTab(view)
       const pid = detail.projectId || getPreviewProjectId() || getChatProjectId() || ''
       if (view === 'brief' || view === 'doc') {
-        lastCanvasLoadKey = `${pid}:${view}:${view === 'doc' ? detail.fileId || '' : ''}`
+        lastCanvasLoadKey = `${pid}:${view}:${view === 'doc' ? detail.fileId || state.activePreviewFile?.id || '' : ''}`
       }
     }
-    syncSurfaceVisibility({ skipStreamSync: true })
+    syncSurfaceVisibility({ skipCanvasLoad: true, skipStreamSync: true })
   }
 
   function handlePreviewSpaceChange(evt) {
@@ -387,10 +387,19 @@ export function createV5Integration(ctx = {}, opts = {}) {
     const detail = evt?.detail || {}
     closeBlockingExtrasOverlay()
     personalFilePreviewActive = false
+    const pid = detail.projectId || getPreviewProjectId() || getChatProjectId() || ''
     if (evt?.type === 'xuzhang:open-versions') {
       setActiveLeftTab('versions')
-      lastCanvasLoadKey = ''
-    } else if (detail.tab) {
+      lastCanvasLoadKey = `${pid}:versions:`
+      syncSurfaceVisibility({ skipCanvasLoad: true, skipStreamSync: true })
+      return
+    }
+    if (evt?.type === 'xuzhang:switch-left-tab' && detail.tab) {
+      lastCanvasLoadKey = `${pid}:${detail.tab}:${detail.tab === 'doc' ? state.activePreviewFile?.id || '' : ''}`
+      syncSurfaceVisibility({ skipCanvasLoad: true, skipStreamSync: true })
+      return
+    }
+    if (detail.tab) {
       lastCanvasLoadKey = ''
     }
     syncSurfaceVisibility({ skipStreamSync: true })

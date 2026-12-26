@@ -795,16 +795,22 @@ export function createProjectSession(ctx) {
 
     const kind = evt.payload?.kind
     const hydrated = hydrateV5EventIntoState(evt)
+    const fileUpdateExtra =
+      kind === 'file_updated'
+        ? { fileId: evt.payload?.fileId || null, previousFileId: evt.payload?.previousFileId || null }
+        : {}
     if (hydrated.changed) {
       scheduleV5StateSync({
         kind: hydrated.kind,
         eventId: hydrated.eventId || null,
         projectId: state.activeProjectId,
+        ...fileUpdateExtra,
       })
     } else {
       scheduleV5StateSync({
         kind: kind || 'event',
         projectId: state.activeProjectId,
+        ...fileUpdateExtra,
       })
     }
 
@@ -1133,8 +1139,8 @@ export function createProjectSession(ctx) {
     ctx.refreshAccountAndProjectDrawers()
     connectWorkroomSse(projectId)
 
-    // On desktop, auto-open linked Master Doc (when available) or latest deliverable / starter template / primary plugin canvas
-    if (window.innerWidth >= 1024 && !ctx.workspaceCanvas?.isOpen()) {
+    // On desktop (legacy V4 / non-V5 recipes only), auto-open linked Master Doc or latest deliverable
+    if (!isV5ShellActiveNow() && window.innerWidth >= 1024 && !ctx.workspaceCanvas?.isOpen()) {
       const starterFileId = detail.project?.intakeData?.starterTemplateFileId
       const defaultTarget =
         ctx.workspaceCanvas?.getDefaultOpenFile() ||

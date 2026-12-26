@@ -57,7 +57,7 @@ export function columnIndexToExcelLetter(index) {
 
 export async function mountV5SpreadsheetViewer(
   container,
-  { file, fetchBuffer, fetchText, sheets: preloadedSheets = null, downloadUrl = '#', onShowToast = null } = {},
+  { file, fetchBuffer, fetchText, sheets: preloadedSheets = null, onSheetsParsed = null, downloadUrl = '#', onShowToast = null } = {},
 ) {
   let destroyed = false
   let sheets = Array.isArray(preloadedSheets)
@@ -104,6 +104,7 @@ export async function mountV5SpreadsheetViewer(
         }
         const wb = await parseXlsxBuffer(buf, { formatNumbers: true })
         sheets = (wb?.sheets || []).map((s, idx) => normalizeSheetModel(s, idx))
+        if (sheets.length > 0) onSheetsParsed?.(sheets)
       } else {
         const rawInput = typeof fetchBuffer === 'function'
           ? await fetchBuffer()
@@ -111,6 +112,7 @@ export async function mountV5SpreadsheetViewer(
         const raw = await parseCsvBufferAsync(rawInput, { delimiter: ext === '.tsv' ? '\t' : ',' })
         const baseName = String(file?.filename || '数据表').replace(/\.[^.]+$/, '')
         sheets = [normalizeSheetModel({ name: baseName || '数据表', rows: raw, merges: [] }, 0)]
+        if (sheets.length > 0) onSheetsParsed?.(sheets)
       }
     } catch (err) {
       parseError = err?.message || '表格解析失败'
@@ -180,6 +182,7 @@ export async function mountV5SpreadsheetViewer(
   container.replaceChildren(shell)
 
   let activeBodyRows = []
+  let activeSelectCellFn = null
 
   function renderActiveSheet() {
     if (destroyed) return
@@ -380,61 +383,67 @@ export async function mountV5SpreadsheetViewer(
     const rowEls = []
     const bodyEndGlobalRow = struct.bodyStart + shownBodyRows.length - 1
     const bodyMerge = buildSectionMergeMap(merges, struct.bodyStart, bodyEndGlobalRow, visibleCols)
+    const colStatsCache = new Map()
+    let activeColTh = null
+    let activeRowTr = null
+    let activeCellTd = null
 
-    function updateSelectionSummary(rowIdx, colIdx) {
+    function getColumnNumericStats(colIdx) {
+      if (colStatsCache.has(colIdx)) return colStatsCache.get(colIdx)
+      let colSum = 0; let colNumCount = 0
+      for (const r of allBodyRows) {
+        const n = parseNumericCell(r?.[colIdx])
+        if (n !== null) { colSum += n; colNumCount += 1 }
+      }
+      const stats = { colSum, colNumCount }
+      colStatsCache.set(colIdx, stats)
+      return stats
+    }
+
+    function updateSelectionSummary(rowIdx, colIdx, clickedTd = null) {
       selectedCell = { row: rowIdx, col: colIdx }
-      letterThs.forEach((th, idx) => th.classList.toggle('is-col-active', idx === colIdx))
-      rowEls.forEach((tr, rI) => {
-        tr.classList.toggle('is-row-sel', rI === rowIdx)
-        Array.from(tr.querySelectorAll('td[data-cell-col]')).forEach((td) => {
-          td.classList.toggle(
-            'is-cell-sel',
-            Number(td.dataset.cellRow) === rowIdx && Number(td.dataset.cellCol) === colIdx,
-          )
-        })
-      })
+      const nextColTh = letterThs[colIdx] || null
+      if (activeColTh !== nextColTh) { activeColTh?.classList?.remove?.('is-col-active'); nextColTh?.classList?.add?.('is-col-active'); activeColTh = nextColTh }
+      const nextRowTr = rowEls[rowIdx] || null
+      if (activeRowTr !== nextRowTr) { activeRowTr?.classList?.remove?.('is-row-sel'); nextRowTr?.classList?.add?.('is-row-sel'); activeRowTr = nextRowTr }
+      const nextCellTd = clickedTd || (nextRowTr ? nextRowTr.querySelector?.(`td[data-cell-row="${rowIdx}"][data-cell-col="${colIdx}"]`) : null)
+      if (activeCellTd !== nextCellTd) { activeCellTd?.classList?.remove?.('is-cell-sel'); nextCellTd?.classList?.add?.('is-cell-sel'); activeCellTd = nextCellTd }
 
-      const excelRowNum = struct.bodyStart + rowIdx + 1
-      const cellRef = `${columnIndexToExcelLetter(colIdx)}${excelRowNum}`
+      const cellRef = `${columnIndexToExcelLetter(colIdx)}${struct.bodyStart + rowIdx + 1}`
       const rawCellVal = String(allBodyRows[rowIdx]?.[colIdx] ?? '')
       const cellVal = rawCellVal.trim()
       detailBar.update({ cellRef, text: rawCellVal })
-      let colSum = 0
-      let colNumCount = 0
-      for (const r of allBodyRows) {
-        const n = parseNumericCell(r?.[colIdx])
-        if (n !== null) {
-          colSum += n
-          colNumCount += 1
-        }
-      }
+      const { colSum, colNumCount } = getColumnNumericStats(colIdx)
       const parts = [`已选 ${cellRef}`]
       if (cellVal) parts.push(cellVal.length > 24 ? `${cellVal.slice(0, 24)}…` : cellVal)
       if (colNumCount > 0) {
-        const fmtSum = Number.isInteger(colSum)
-          ? colSum.toLocaleString('zh-CN')
-          : colSum.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+        const fmtSum = Number.isInteger(colSum) ? colSum.toLocaleString('zh-CN') : colSum.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
         parts.push(`COUNT ${colNumCount}`, `SUM ${fmtSum}`)
       } else {
         parts.push(`COUNT ${allBodyRows.length}`)
       }
       tabsRight.replaceChildren(el('span', { text: parts.join(' · ') }))
     }
+    activeSelectCellFn = updateSelectionSummary
+
+    // 1 single delegated tbody click listener (replaces 1,176+ per-cell listeners!)
+    tbody.addEventListener('click', (e) => {
+      for (let cur = e?.target || null; cur && cur !== tbody; cur = cur.parentNode || null) {
+        if (cur.tagName === 'TD' && cur.dataset?.cellCol !== undefined && cur.dataset?.cellRow !== undefined) {
+          updateSelectionSummary(Number(cur.dataset.cellRow), Number(cur.dataset.cellCol), cur)
+          return
+        }
+      }
+    })
 
     const setRowHeight = (rIdx, nextH, trNode) => {
       const clamped = Math.round(clampNumber(nextH, SHEET_ROW_MIN_PX, SHEET_ROW_MAX_PX))
       savedRowMap.set(rIdx, clamped)
-      if (trNode) {
-        trNode.style.height = `${clamped}px`
-        trNode.classList.add('has-custom-height')
-      }
+      if (trNode) { trNode.style.height = `${clamped}px`; trNode.classList.add('has-custom-height') }
     }
     const resetRowHeight = (rIdx, trNode) => {
       savedRowMap.delete(rIdx)
-      if (trNode) {
-        trNode.style.height = 'auto'
-        trNode.classList.remove('has-custom-height')
-      }
+      if (trNode) { trNode.style.height = 'auto'; trNode.classList.remove('has-custom-height') }
     }
 
     const bodyFrag = document.createDocumentFragment()
@@ -442,11 +451,13 @@ export async function mountV5SpreadsheetViewer(
       const globalRow = struct.bodyStart + rIdx
       const row = shownBodyRows[rIdx]
       const savedH = savedRowMap.get(rIdx)
+      const isRowSel = rIdx === selectedCell.row
       const tr = el('tr', {
-        className: `${rIdx === selectedCell.row ? 'is-row-sel' : ''}${savedH ? ' has-custom-height' : ''}`.trim(),
+        className: `${isRowSel ? 'is-row-sel' : ''}${savedH ? ' has-custom-height' : ''}`.trim(),
         dataset: { sheetRow: String(rIdx) },
         ...(savedH ? { style: { height: `${savedH}px` } } : {}),
       })
+      if (isRowSel) activeRowTr = tr
       const rowNumTd = el('td', { className: 'v5-row-num' }, String(globalRow + 1))
       attachRowResizeHandle({
         rowNumTd,
@@ -466,21 +477,24 @@ export async function mountV5SpreadsheetViewer(
         const textVal = String(row?.[c] ?? '')
         const cls = []
         if (numericCols.has(c) && (!span || span.colspan === 1)) cls.push('is-num')
-        if (rIdx === selectedCell.row && c === selectedCell.col) cls.push('is-cell-sel')
+        const isCellSel = isRowSel && c === selectedCell.col
+        if (isCellSel) cls.push('is-cell-sel')
         const attrs = {
           className: cls.join(' '),
           text: textVal,
           title: textVal,
           dataset: { cellRow: String(rIdx), cellCol: String(c) },
-          on: { click: () => updateSelectionSummary(rIdx, c) },
         }
         if (span && span.rowspan > 1) attrs.rowspan = String(span.rowspan)
         if (span && span.colspan > 1) attrs.colspan = String(span.colspan)
-        tr.appendChild(el('td', attrs))
+        const td = el('td', attrs)
+        if (isCellSel) activeCellTd = td
+        tr.appendChild(td)
       }
       rowEls.push(tr)
       bodyFrag.appendChild(tr)
     }
+    activeColTh = letterThs[selectedCell.col] || null
 
     tbody.appendChild(bodyFrag)
     table.appendChild(tbody)
@@ -579,7 +593,7 @@ export async function mountV5SpreadsheetViewer(
         }
       }
       if (hit) {
-        hit.click()
+        activeSelectCellFn?.(Number(hit.dataset.cellRow), Number(hit.dataset.cellCol), hit)
         hit.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
         flashFocusPulse(hit, 1500)
         return true

@@ -146,8 +146,13 @@ class MiniElement {
     this.listeners.set(type, arr)
   }
   click() {
-    const evt = { preventDefault() {}, stopPropagation() {}, target: this }
-    for (const fn of [...(this.listeners.get('click') ?? [])]) fn(evt)
+    let stopped = false
+    const evt = { preventDefault() {}, stopPropagation() { stopped = true }, target: this }
+    let cur: MiniElement | null = this
+    while (cur && !stopped) {
+      for (const fn of [...(cur.listeners.get('click') ?? [])]) fn(evt)
+      cur = cur.parentNode
+    }
   }
   private matchesCompoundSelector(sel: string): boolean {
     let rest = sel.trim()
