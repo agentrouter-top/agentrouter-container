@@ -743,6 +743,7 @@ export function createProjectSession(ctx) {
 
   function shouldPollFallback() {
     if (!state.activeProjectId || state.viewMode !== 'workroom') return false
+    if (state.sseCatchingUp) return false
     if (isProjectClosed(state.activeProject)) return false
     return Boolean(
       state.awaitingFrontdesk ||
@@ -752,7 +753,14 @@ export function createProjectSession(ctx) {
   }
 
   async function runFallbackEventsPoll() {
-    if (fallbackPollInFlight || !state.activeProjectId || state.viewMode !== 'workroom') return
+    if (
+      fallbackPollInFlight ||
+      state.sseCatchingUp ||
+      !state.activeProjectId ||
+      state.viewMode !== 'workroom'
+    ) {
+      return
+    }
     fallbackPollInFlight = true
     try {
       const res = await api.getProjectEvents(state.activeProjectId, state.lastSeq)
@@ -963,7 +971,6 @@ export function createProjectSession(ctx) {
             state.sseRecoveredAt = Date.now()
             resetCatchupState({ clearFlag: false })
             state.sseCatchingUp = true
-            void runFallbackEventsPoll()
           }
           dispatchXuZhangEvent('xuzhang:sse-status', {
             state: 'connected',
@@ -986,6 +993,10 @@ export function createProjectSession(ctx) {
       },
       onError: () => {
         ensureFallbackPolling()
+      },
+      onServerRestarting: () => {
+        resetCatchupState({ clearFlag: false })
+        state.sseCatchingUp = true
       },
       onServerHello: (data) => {
         const nextHash = typeof data?.buildHash === 'string' ? data.buildHash.trim() : ''

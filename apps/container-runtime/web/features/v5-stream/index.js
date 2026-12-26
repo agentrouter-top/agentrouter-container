@@ -1138,19 +1138,22 @@ export function createV5StreamDock({
 
     syncIslandHeader({ running, queuedCount: queued.length, manualReleaseWaiting })
 
-    // Sync S2-D pure-white stream (pre-folded `turn_trace` primary + always-alive pure-animation anchor)
-    s2dStream?.sync({
-      projectId: pid,
-      events: state.events,
-      processRowsById: state.s2dProcessRowsById,
-      processRowOrder: state.s2dProcessRowOrder,
-      turnTracesById: state.s2dTurnTracesById,
-      failedMessages: getFailedMessages(),
-      isRunning: running,
-      turnStartedAt: activeTurnStartedAtIso,
-      activeStats,
-      activeHeadline: heartbeatMessage,
-    })
+    // Sync S2-D pure-white stream (hold steady during SSE catch-up so replayed historical working
+    // trace rows never flash 6h live timers before `sse_synced` settles the final tail state)
+    if (!state.sseCatchingUp) {
+      s2dStream?.sync({
+        projectId: pid,
+        events: state.events,
+        processRowsById: state.s2dProcessRowsById,
+        processRowOrder: state.s2dProcessRowOrder,
+        turnTracesById: state.s2dTurnTracesById,
+        failedMessages: getFailedMessages(),
+        isRunning: running,
+        turnStartedAt: activeTurnStartedAtIso,
+        activeStats,
+        activeHeadline: heartbeatMessage,
+      })
+    }
 
     // Sync Layer 2a: Heartbeat + T1 Rotating Tips (running ONLY -> collapses to 0px when settled)
     heartbeat?.update({

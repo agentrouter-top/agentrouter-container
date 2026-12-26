@@ -1236,17 +1236,28 @@ function deriveWorkerVerbFromTraceRows(rows, taskState) {
   }
 }
 
+// Strict ISO-8601 prefix guard so V8's loose Date.parse("wave-2" | "dispatch-1" | "task-1")
+// can NEVER misparse hyphenated semantic IDs as year-2001 dates!
+const STRICT_ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/
+
+function parseIsoTimestampMs(raw) {
+  if (typeof raw !== 'string') return NaN
+  const trimmed = raw.trim()
+  if (!trimmed || !STRICT_ISO_TIMESTAMP_RE.test(trimmed)) return NaN
+  return Date.parse(trimmed)
+}
+
 function pickNewerIso(a, b) {
-  const ma = a && Number.isFinite(Date.parse(a)) ? Date.parse(a) : -1
-  const mb = b && Number.isFinite(Date.parse(b)) ? Date.parse(b) : -1
-  if (mb > ma) return b
-  if (ma >= 0) return a
+  const ma = parseIsoTimestampMs(a)
+  const mb = parseIsoTimestampMs(b)
+  if (Number.isFinite(mb) && (!Number.isFinite(ma) || mb > ma)) return b
+  if (Number.isFinite(ma)) return a
   return b || a || ''
 }
 
 function pickEarlierIso(a, b) {
-  const ma = a && Number.isFinite(Date.parse(a)) ? Date.parse(a) : Infinity
-  const mb = b && Number.isFinite(Date.parse(b)) ? Date.parse(b) : Infinity
+  const ma = parseIsoTimestampMs(a)
+  const mb = parseIsoTimestampMs(b)
   if (Number.isFinite(ma) && Number.isFinite(mb)) return ma <= mb ? a : b
   if (Number.isFinite(ma)) return a
   if (Number.isFinite(mb)) return b
@@ -1435,16 +1446,12 @@ export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = st
       const incomingModel =
         raw.model && raw.model !== '' ? sanitizeV5InlineText(raw.model, 48) : null
       const stubStartIso = String(raw.startedAt || '')
-      const dedupeStartMs =
-        dedupeMatch.startedAt && Number.isFinite(Date.parse(dedupeMatch.startedAt))
-          ? Date.parse(dedupeMatch.startedAt)
-          : -1
-      const stubStartMs =
-        stubStartIso && Number.isFinite(Date.parse(stubStartIso)) ? Date.parse(stubStartIso) : -1
+      const dedupeStartMs = parseIsoTimestampMs(dedupeMatch.startedAt)
+      const stubStartMs = parseIsoTimestampMs(stubStartIso)
       const stubBelongsToSameWave =
         dedupeMatch.state !== 'done' &&
-        stubStartMs >= 0 &&
-        (dedupeStartMs < 0 ||
+        Number.isFinite(stubStartMs) &&
+        (!Number.isFinite(dedupeStartMs) ||
           (stubStartMs <= dedupeStartMs && dedupeStartMs - stubStartMs <= SAME_WAVE_STUB_MAX_SKEW_MS))
       const patched = {
         ...dedupeMatch,
@@ -1484,9 +1491,9 @@ export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = st
 
     const rawUpdatedAt = String(raw.updatedAt || '')
     const prevUpdatedAt = String(prev?.updatedAt || '')
-    const prevMs = prevUpdatedAt && Number.isFinite(Date.parse(prevUpdatedAt)) ? Date.parse(prevUpdatedAt) : -1
-    const incMs = rawUpdatedAt && Number.isFinite(Date.parse(rawUpdatedAt)) ? Date.parse(rawUpdatedAt) : -1
-    const prevIsNewer = prevMs >= 0 && incMs >= 0 && prevMs > incMs
+    const prevMs = parseIsoTimestampMs(prevUpdatedAt)
+    const incMs = parseIsoTimestampMs(rawUpdatedAt)
+    const prevIsNewer = Number.isFinite(prevMs) && Number.isFinite(incMs) && prevMs > incMs
 
     const prevDispatchId = String(prev?.dispatchId || '').trim()
     const incomingDispatchId = String(raw.dispatchId || '').trim()
@@ -1569,10 +1576,12 @@ export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = st
       startedAt = rawStartedAt
     } else if (matchIsStub && !incomingIsStub && prev?.startedAt) {
       // Only inherit stub's startedAt if it belongs to the same recent wave (never a stale morning stub)
-      const prevStartMs = Number.isFinite(Date.parse(prev.startedAt)) ? Date.parse(prev.startedAt) : -1
-      const rawStartMs = rawStartedAt && Number.isFinite(Date.parse(rawStartedAt)) ? Date.parse(rawStartedAt) : -1
+      const prevStartMs = parseIsoTimestampMs(prev.startedAt)
+      const rawStartMs = parseIsoTimestampMs(rawStartedAt)
       startedAt =
-        prevStartMs >= 0 && rawStartMs >= 0 && rawStartMs - prevStartMs > SAME_WAVE_STUB_MAX_SKEW_MS
+        Number.isFinite(prevStartMs) &&
+        Number.isFinite(rawStartMs) &&
+        rawStartMs - prevStartMs > SAME_WAVE_STUB_MAX_SKEW_MS
           ? rawStartedAt
           : pickEarlierIso(prev.startedAt, rawStartedAt)
     } else {
@@ -1629,9 +1638,7 @@ export function hydrateStudioSpecialistsIntoV5State(studioStatus, s = state) {
     const primitive = normalizeBackgroundTaskPrimitive(rawPrimitive)
     const taskState = normalizeBackgroundTaskState(spec.state)
     const startedAtCandidate = String(spec.dispatchId || '').trim()
-    const isIsoDispatchId = Boolean(
-      startedAtCandidate && Number.isFinite(Date.parse(startedAtCandidate)),
-    )
+    const isIsoDispatchId = Number.isFinite(parseIsoTimestampMs(startedAtCandidate))
     const startedAt = isIsoDispatchId
       ? startedAtCandidate
       : String(spec.updatedAt || studioStatus?.updatedAt || '')

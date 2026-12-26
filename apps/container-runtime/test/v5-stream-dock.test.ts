@@ -3663,7 +3663,8 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(env.consoleMount.queryByClass('v5-fn-clk')[0]?.textContent).toBe('2m00s')
       expect(env.consoleMount.querySelector('[data-clock-start]')).toBeNull()
 
-      // 4. sseCatchingUp guard: while catching up behind tail, unreplied historical turn MUST NOT start false 6h running timers!
+      // 4. sseCatchingUp guard: while catching up behind tail, unreplied historical turn + 6h working trace
+      // MUST NOT start false 6h running timers in heartbeat OR live `.v5-p-dur[data-live-timer="true"]` inside `.v5-s2d-stream`!
       state.sseCatchingUp = true
       state.events = [
         {
@@ -3672,26 +3673,148 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
           actor: { role: 'customer' },
           payload: { kind: 'text', body: '6小时前的历史提问' },
         },
+        {
+          seq: 201,
+          createdAt: '2026-12-26T09:00:05.000Z',
+          actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'turn_trace',
+            lane: 'frontdesk',
+            dispatchId: 'trace_frontdesk_6h_catchup',
+            status: 'working',
+            summary: JSON.stringify({
+              v: 1,
+              turnKey: 'turn_6h_catchup',
+              stats: { total: 1, read: 1, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+              rows: [
+                {
+                  id: 'bl_6h_r1',
+                  kind: 'read',
+                  status: 'running',
+                  verb: '正在查阅文件',
+                  summary: '历史招标文件.pdf',
+                  startedAt: '2026-12-26T09:00:00.000Z',
+                },
+              ],
+            }),
+          },
+        },
       ]
+      hydrateV5EventIntoState(state.events[1])
       state.awaitingFrontdesk = true
       dock.syncFromState()
 
       expect(dock.isEngineRunning()).toBe(false)
       expect(dock.heartbeat!.isRunning()).toBe(false)
       expect(dock.heartbeat!.el.classList.contains('is-collapsed')).toBe(true)
+      // S2-D stream MUST hold steady during catch-up: ZERO running bl_6h_r1 row or 360m live timer!
+      expect(env.streamMount.querySelector('[data-event-id="bl_6h_r1"]')).toBeNull()
+      expect(env.streamMount.querySelector('[data-live-timer="true"]')).toBeNull()
+      expect(env.streamMount.textContent).not.toContain('360m')
 
-      // Final reply arrives during catch-up, then sse_synced clears sseCatchingUp -> stays cleanly idle!
-      state.events.push({
+      // Final settled trace & reply arrive during catch-up, then sse_synced clears sseCatchingUp -> renders settled cleanly!
+      const settled6hTrace = {
+        seq: 204,
+        createdAt: '2026-12-26T09:00:40.000Z',
+        actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'frontdesk',
+          dispatchId: 'trace_frontdesk_6h_catchup',
+          status: 'done',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'turn_6h_catchup',
+            stats: { total: 1, read: 1, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+            rows: [
+              {
+                id: 'bl_6h_r1',
+                kind: 'read',
+                status: 'done',
+                verb: '查阅了文件',
+                summary: '历史招标文件.pdf',
+                startedAt: '2026-12-26T09:00:00.000Z',
+              },
+            ],
+          }),
+        },
+      }
+      state.events.push(settled6hTrace, {
         seq: 205,
         createdAt: '2026-12-26T09:01:00.000Z',
         actor: { role: 'agent' },
         payload: { kind: 'text', body: '早已答复完毕' },
       })
+      hydrateV5EventIntoState(settled6hTrace)
       state.awaitingFrontdesk = false
       state.sseCatchingUp = false
       dock.syncFromState()
       expect(dock.isEngineRunning()).toBe(false)
       expect(dock.heartbeat!.isRunning()).toBe(false)
+      expect(env.streamMount.querySelector('[data-live-timer="true"]')).toBeNull()
+      expect(env.streamMount.textContent).toContain('早已答复完毕')
+      expect(env.streamMount.textContent).not.toContain('360m')
+
+      // 5. V8 Date.parse("wave-2" | "dispatch-1" | "task-1") trap: hyphenated semantic dispatchIds MUST NOT
+      // be parsed as year-2001 dates (~25.9y / 13,622,376m!) and MUST preserve semantic dispatchId!
+      resetV5TurnTelemetryState()
+      vi.setSystemTime(new Date('2026-12-26T15:00:45.000Z'))
+      hydrateStudioSpecialistsIntoV5State({
+        state: 'running',
+        updatedAt: '2026-12-26T15:00:00.000Z',
+        specialists: [
+          {
+            role: 'tech_writer',
+            label: '技术主笔',
+            state: 'working',
+            dispatchId: 'wave-2',
+            taskType: 'draft',
+            summary: '撰写第5章',
+            updatedAt: '2026-12-26T15:00:00.000Z',
+          },
+          {
+            role: 'bid_analyst',
+            label: '审标拆解员',
+            state: 'working',
+            dispatchId: 'dispatch-1',
+            taskType: 'analyze',
+            summary: '拆解标书',
+            updatedAt: '2026-12-26T15:00:15.000Z',
+          },
+          {
+            role: 'compliance_qa',
+            label: '合规质检',
+            state: 'working',
+            dispatchId: 'task-1',
+            taskType: 'qa',
+            summary: '条款复核',
+            updatedAt: '2026-12-26T15:00:30.000Z',
+          },
+        ],
+      })
+      dock.syncFromState()
+
+      const tasksById = new Map(
+        (state.backgroundTasks as Array<{ taskId: string; dispatchId?: string; startedAt: string }>).map(
+          (t) => [t.taskId, t],
+        ),
+      )
+      expect(tasksById.get('tech_writer')).toMatchObject({
+        dispatchId: 'wave-2',
+        startedAt: '2026-12-26T15:00:00.000Z',
+      })
+      expect(tasksById.get('bid_analyst')).toMatchObject({
+        dispatchId: 'dispatch-1',
+        startedAt: '2026-12-26T15:00:15.000Z',
+      })
+      expect(tasksById.get('compliance_qa')).toMatchObject({
+        dispatchId: 'task-1',
+        startedAt: '2026-12-26T15:00:30.000Z',
+      })
+      const wave2Clocks = env.consoleMount.queryByClass('v5-fn-clk').map((el) => el.textContent)
+      expect(wave2Clocks).toEqual(['45s', '30s', '15s'])
 
       dock.destroy()
     } finally {

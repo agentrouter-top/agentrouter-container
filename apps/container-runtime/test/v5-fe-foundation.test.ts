@@ -1098,9 +1098,10 @@ describe('XuZhang V5 Frontend Shared Contract Foundation', () => {
       instances[0]!.emit('sse_synced', { projectId: 'prj_tail', lastSeq: 1500 })
       expect(state.sseCatchingUp).toBe(false)
 
-      // 3. Simulate network drop -> reconnect behind tail -> catch-up suppresses metaRefresh & cross-project toasts until sse_synced!
+      // 3. Simulate network drop -> reconnect behind tail -> catch-up suppresses metaRefresh, fallback poll & cross-project toasts until sse_synced!
       setActiveSpace('personal')
       const refreshesBeforeDrop = detailRefreshCount
+      const fallbackPollsBeforeDrop = fetchCalls.filter((c) => c.url.includes('/events?')).length
       dispatched.length = 0
       state.crossProjectNotifications = []
 
@@ -1110,8 +1111,9 @@ describe('XuZhang V5 Frontend Shared Contract Foundation', () => {
       const reconnectedEs = instances.at(-1)!
       reconnectedEs.onopen?.()
 
-      // Recovered connection enters sseCatchingUp=true until sse_synced arrives
+      // Recovered connection enters sseCatchingUp=true and does NOT fire a racing limit=100 fallback poll!
       expect(state.sseCatchingUp).toBe(true)
+      expect(fetchCalls.filter((c) => c.url.includes('/events?')).length).toBe(fallbackPollsBeforeDrop)
 
       // Emit missed historical events during catch-up (unreplied customer -> file_updated -> agent reply)
       reconnectedEs.emit('project_event', {
@@ -1133,9 +1135,10 @@ describe('XuZhang V5 Frontend Shared Contract Foundation', () => {
         payload: { kind: 'text', body: '离线期间已完成修订' },
       })
 
-      // Advance well past 450ms debounce while STILL catching up -> ZERO meta refresh & ZERO cross-project toasts!
+      // Advance well past 450ms debounce while STILL catching up -> ZERO meta refresh, ZERO fallback poll & ZERO cross-project toasts!
       await vi.advanceTimersByTimeAsync(1200)
       expect(detailRefreshCount).toBe(refreshesBeforeDrop)
+      expect(fetchCalls.filter((c) => c.url.includes('/events?')).length).toBe(fallbackPollsBeforeDrop)
       expect(dispatched.filter((d) => d.type === 'xuzhang:cross-project-notify')).toHaveLength(0)
       expect(state.crossProjectNotifications).toHaveLength(0)
 
@@ -1147,6 +1150,16 @@ describe('XuZhang V5 Frontend Shared Contract Foundation', () => {
 
       await vi.advanceTimersByTimeAsync(600)
       expect(detailRefreshCount).toBe(refreshesBeforeDrop + 1)
+
+      // 4. Graceful server_restarting handover also enters sseCatchingUp until new Pod emits sse_synced!
+      reconnectedEs.emit('server_restarting', { reason: 'rolling_update', retryMs: 200 })
+      expect(state.sseCatchingUp).toBe(true)
+      await vi.advanceTimersByTimeAsync(500)
+      const handoverEs = instances.at(-1)!
+      handoverEs.onopen?.()
+      expect(state.sseCatchingUp).toBe(true)
+      handoverEs.emit('sse_synced', { projectId: 'prj_tail', lastSeq: 1503 })
+      expect(state.sseCatchingUp).toBe(false)
 
       state.closeSse?.()
       session.stopFallbackPolling({ cancelCoalescers: true })
