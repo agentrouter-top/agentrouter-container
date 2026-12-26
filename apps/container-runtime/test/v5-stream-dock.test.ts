@@ -7,7 +7,9 @@ import { BID_DELIVERY_RECIPE_V1, CardResponseInputSchema } from '@agentrouter-to
 import { readResolvedWebCss, WEB_DIR } from './helpers/read-web-css.ts'
 import {
   V5_QUEUED_MESSAGES_STORAGE_KEY,
+  hydrateStudioSpecialistsIntoV5State,
   hydrateV5EventIntoState,
+  hydrateV5EventsBatch,
   resetV5TurnTelemetryState,
   state,
   syncChatAndPreviewProject,
@@ -2951,6 +2953,310 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       // Destroy removes injected header cleanly
       dock.destroy()
       expect(env.doc.getElementById('v5-stream-island-head')).toBeNull()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('22. isolates worker turn_trace from Main S2-D, unlocks Frontdesk while workers run in A3-L1, deduplicates/sanitizes specialists, freezes done clocks, and clamps stale 56m timers (real prj_a63fff7d-bd1 replay fixture)', () => {
+    vi.useFakeTimers()
+    // Simulated wall clock: 08:26:37Z (2m after customer turn at 08:24:37Z, 57m after prior turn at 07:29:21Z)
+    vi.setSystemTime(new Date('2026-12-26T08:26:37.000Z'))
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_real_replay'
+      state.chatProjectId = 'prj_real_replay'
+      state.activeProject = { id: 'prj_real_replay', title: '供应链寻源项目（356份资料）', status: 'in_progress' }
+
+      const longAnalystBrief =
+        '对供应链寻源项目全量 356 份资料执行完整去重与版本链梳理（跳过部署包/压缩包），重点对照《5-初验》22 份模板核查《04初验阶段-第2次提交》54 份材料的齐套性、未更新冻结副本与缺项，输出结构化体检清单至 01-初验与终验齐套体检清单。'
+      const longWriterBrief =
+        '基于项目最新正式提交基线（设计第5次、出厂测试仿真V1.4、初验第2次、终验第1次），梳理项目统一核心事实口径及终验阶段待补齐材料清单与编制优先级，输出至 03-项目核心口径与终验补齐路线图，为后续正式交付件编制打好底稿。'
+
+      state.events = [
+        // Prior turn 56+ minutes earlier (`07:29Z`)
+        {
+          seq: 1533,
+          createdAt: '2026-12-26T07:29:21.000Z',
+          actor: { role: 'customer' },
+          payload: { kind: 'text', body: '上一轮：核对初验模板' },
+        },
+        {
+          seq: 1542,
+          createdAt: '2026-12-26T07:29:49.000Z',
+          actor: { role: 'agent' },
+          payload: { kind: 'text', body: '上一轮已完成回复。' },
+        },
+        // Current turn (`08:24:37Z`): "你开一下swarm，我看一下效果"
+        {
+          seq: 1569,
+          createdAt: '2026-12-26T08:24:37.569Z',
+          actor: { role: 'customer' },
+          payload: { kind: 'text', body: '你开一下swarm，我看一下效果' },
+        },
+        // Frontdesk dispatches 3 specialists (`tc_frontdesk_*` initially running)
+        {
+          seq: 1582,
+          createdAt: '2026-12-26T08:25:19.798Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'background_tasks',
+            lane: 'frontdesk',
+            dispatchId: 'bg_17:1569',
+            summary: JSON.stringify({
+              tasks: [
+                { taskId: 'tc_frontdesk_1569_i1', primitive: 'agent', name: '审标拆解员', model: 'Gemini Neon (High)', actionVerb: '协同核验中…', state: 'running', startedAt: '2026-12-26T08:25:16.901Z', updatedAt: '2026-12-26T08:25:16.901Z', clickable: false },
+                { taskId: 'tc_frontdesk_1569_i2', primitive: 'agent', name: '合规质检', model: 'Gemini Neon (High)', actionVerb: '协同核验中…', state: 'running', startedAt: '2026-12-26T08:25:16.902Z', updatedAt: '2026-12-26T08:25:16.902Z', clickable: false },
+                { taskId: 'tc_frontdesk_1569_i3', primitive: 'agent', name: '技术主笔', model: 'Gemini Neon (High)', actionVerb: '协同核验中…', state: 'running', startedAt: '2026-12-26T08:25:16.913Z', updatedAt: '2026-12-26T08:25:16.913Z', clickable: false },
+              ],
+            }),
+          },
+        },
+        // Worker #1 trace arrives BEFORE coordinator answer (previously caused stacked 2nd collapsed line!)
+        {
+          seq: 1587,
+          createdAt: '2026-12-26T08:25:32.300Z',
+          actor: { role: 'agent', agentRole: 'tech_writer', agentLabel: '技术主笔' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'turn_trace',
+            lane: 'worker',
+            agentRole: 'tech_writer',
+            agentLabel: '技术主笔',
+            dispatchId: 'trace_wk_dsp_20261226_writer_01_1798273518675',
+            waveId: 'wave_20261226_01',
+            status: 'working',
+            summary: JSON.stringify({
+              v: 1,
+              turnKey: 'wk_writer_01',
+              stats: { total: 36, read: 20, command: 4, search: 6, write: 4, collab: 0, other: 2 },
+              rows: [
+                { id: 'w_r1', kind: 'read', status: 'done', verb: '查阅了 20 份文件', summary: '参考文稿 ×20' },
+                { id: 'w_r2', kind: 'read', status: 'running', verb: '正在查阅文件', summary: '目标项目文档', startedAt: '2026-12-26T08:25:32.000Z' },
+              ],
+            }),
+          },
+        },
+        // Coordinator's finished Frontdesk reply (`seq=1593`)
+        {
+          seq: 1593,
+          createdAt: '2026-12-26T08:25:33.573Z',
+          actor: { role: 'agent' },
+          payload: { kind: 'text', body: '已经启动多专才并行协作组，三路同时开工，你可以继续在主对话发消息。' },
+        },
+        // Final Frontdesk turn_trace (25 steps, done)
+        {
+          seq: 1597,
+          createdAt: '2026-12-26T08:25:34.969Z',
+          actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'turn_trace',
+            lane: 'frontdesk',
+            agentRole: 'coordinator',
+            agentLabel: '交付统筹',
+            dispatchId: 'trace_frontdesk_1569_1798273478100',
+            waveId: '17:1569:1798273478100',
+            status: 'done',
+            summary: JSON.stringify({
+              v: 1,
+              turnKey: '17:1569:1798273478100',
+              stats: { total: 25, read: 9, command: 0, search: 0, write: 1, collab: 6, other: 9 },
+              rows: [
+                { id: 'fd_th', kind: 'thought', status: 'done', verb: '思考了', durationMs: 14_000 },
+                { id: 'fd_rd', kind: 'read', status: 'done', verb: '查阅了 9 份文件', summary: '总览目录.md' },
+                { id: 'fd_msg', kind: 'message_subagent', status: 'done', verb: '已联络 3 位专才', summary: '审标拆解员 · 合规质检 · 技术主笔' },
+              ],
+            }),
+          },
+        },
+        // Frontdesk dispatch tool calls return (`tc_frontdesk_*` prematurely mark `done` at 08:25:42Z!)
+        {
+          seq: 1601,
+          createdAt: '2026-12-26T08:25:42.961Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'background_tasks',
+            lane: 'frontdesk',
+            dispatchId: 'bg_17:1569',
+            summary: JSON.stringify({
+              tasks: [
+                { taskId: 'tc_frontdesk_1569_i1', primitive: 'agent', name: '审标拆解员', model: 'Gemini Neon (High)', actionVerb: '已完成', state: 'done', startedAt: '2026-12-26T08:25:16.901Z', updatedAt: '2026-12-26T08:25:42.094Z', clickable: false },
+                { taskId: 'tc_frontdesk_1569_i2', primitive: 'agent', name: '合规质检', model: 'Gemini Neon (High)', actionVerb: '已完成', state: 'done', startedAt: '2026-12-26T08:25:16.902Z', updatedAt: '2026-12-26T08:25:42.094Z', clickable: false },
+                { taskId: 'tc_frontdesk_1569_i3', primitive: 'agent', name: '技术主笔', model: 'Gemini Neon (High)', actionVerb: '已完成', state: 'done', startedAt: '2026-12-26T08:25:16.913Z', updatedAt: '2026-12-26T08:25:42.094Z', clickable: false },
+              ],
+            }),
+          },
+        },
+        // Worker #2 trace arrives AFTER coordinator answer (previously caused giant expanded rail BELOW reply!)
+        {
+          seq: 1657,
+          createdAt: '2026-12-26T08:26:30.000Z',
+          actor: { role: 'agent', agentRole: 'bid_analyst', agentLabel: '审标拆解员' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'turn_trace',
+            lane: 'worker',
+            agentRole: 'bid_analyst',
+            agentLabel: '审标拆解员',
+            dispatchId: 'trace_wk_dsp_20261226_analyst_01_1798273518675',
+            waveId: 'wave_20261226_01',
+            status: 'working',
+            summary: JSON.stringify({
+              v: 1,
+              turnKey: 'wk_analyst_01',
+              stats: { total: 44, read: 24, command: 8, search: 2, write: 6, collab: 2, other: 2 },
+              rows: [
+                { id: 'a_th', kind: 'thought', status: 'done', verb: '思考了', durationMs: 9_000 },
+                { id: 'a_wr', kind: 'write', status: 'running', verb: '正在修订文稿', summary: '01-初验与终验齐套体检清单.md', startedAt: '2026-12-26T08:26:28.000Z' },
+              ],
+            }),
+          },
+        },
+      ]
+
+      state.studioStatus = {
+        state: 'running',
+        taskType: 'analyze',
+        startedAt: '2026-12-26T07:29:30.000Z', // Stale 57m timestamp!
+        updatedAt: '2026-12-26T08:25:44.988Z',
+        specialists: [
+          {
+            role: 'bid_analyst',
+            label: '审标拆解员',
+            state: 'working',
+            dispatchId: 'dsp_20261226_analyst_01',
+            taskType: 'analyze',
+            summary: longAnalystBrief,
+            updatedAt: '2026-12-26T08:25:18.675Z',
+          },
+          { role: 'compliance_qa', label: '合规质检', state: 'idle' },
+          {
+            role: 'tech_writer',
+            label: '技术主笔',
+            state: 'working',
+            dispatchId: 'dsp_20261226_writer_01',
+            taskType: 'draft',
+            summary: longWriterBrief,
+            updatedAt: '2026-12-26T08:25:18.675Z',
+          },
+          { role: 'delivery_lead', label: '交付统筹', state: 'idle' },
+        ],
+      }
+
+      hydrateV5EventsBatch(state.events, state.studioStatus)
+      state.awaitingFrontdesk = false
+
+      // 1. Verify lane tagging on s2dTurnTracesById
+      expect(state.s2dTurnTracesById['trace_frontdesk_1569_1798273478100']?.lane).toBe('frontdesk')
+      expect(state.s2dTurnTracesById['trace_wk_dsp_20261226_writer_01_1798273518675']?.lane).toBe('worker')
+      expect(state.s2dTurnTracesById['trace_wk_dsp_20261226_analyst_01_1798273518675']?.lane).toBe('worker')
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+
+      // 2. Main S2-D stream on the "你开一下swarm" turn:
+      //    ONLY ONE collapsed line (`完成 25 步`) ABOVE the coordinator's answer and ZERO rows below!
+      const turns = env.streamMount.queryByClass('v5-s2d-turn')
+      expect(turns).toHaveLength(2)
+      const latestTurn = turns[1]!
+      const railsInLatestTurn = latestTurn.queryByClass('v5-s2d-rail-wrap')
+      expect(railsInLatestTurn).toHaveLength(1)
+      expect(railsInLatestTurn[0]!.dataset.railState).toBe('settled-compact')
+      expect(railsInLatestTurn[0]!.textContent).toContain('完成 25 步')
+      expect(railsInLatestTurn[0]!.textContent).not.toContain('36 步')
+      expect(railsInLatestTurn[0]!.textContent).not.toContain('44 步')
+
+      // Strictly confirm rail sits BEFORE the answer and nothing follows the answer
+      const latestChildren = latestTurn.children
+      const railIdx = latestChildren.findIndex((c) => c.classList.contains('v5-s2d-rail-wrap'))
+      const ansIdx = latestChildren.findIndex((c) => c.classList.contains('v5-open-ans'))
+      expect(railIdx).toBeGreaterThan(0)
+      expect(ansIdx).toBeGreaterThan(railIdx)
+      expect(latestChildren.slice(ansIdx + 1)).toHaveLength(0)
+
+      // 3. Frontdesk MUST be idle while background workers run in A3-L1!
+      expect(dock.isEngineRunning()).toBe(false)
+      expect(dock.heartbeat!.isRunning()).toBe(false)
+      expect(dock.heartbeat!.el.classList.contains('is-collapsed')).toBe(true)
+      expect(dock.c3Composer!.getOrbMode()).toBe('send')
+
+      // 4. A3-L1 Console: deduplicated specialists, short <= 18 char actionVerbs, ZERO 150-char prompts!
+      expect(state.backgroundTasks).toHaveLength(3)
+      const names = state.backgroundTasks.map((t: { name: string }) => t.name)
+      expect(new Set(names).size).toBe(3)
+      expect(names).toEqual(['审标拆解员', '合规质检', '技术主笔'])
+
+      const byName = new Map(
+        state.backgroundTasks.map((t: { name: string; state: string; actionVerb: string; model: string | null; stepCount?: number }) => [
+          t.name,
+          t,
+        ]),
+      )
+      expect(byName.get('审标拆解员')).toMatchObject({
+        state: 'running',
+        model: 'Gemini Neon (High)',
+        actionVerb: '撰写修订中…',
+        stepCount: 44,
+      })
+      expect(byName.get('技术主笔')).toMatchObject({
+        state: 'running',
+        model: 'Gemini Neon (High)',
+        actionVerb: '查阅文件中…',
+        stepCount: 36,
+      })
+      expect(byName.get('合规质检')).toMatchObject({
+        state: 'done',
+        model: 'Gemini Neon (High)',
+        actionVerb: '已完成',
+      })
+
+      for (const t of state.backgroundTasks as Array<{ actionVerb: string }>) {
+        expect(Array.from(t.actionVerb).length).toBeLessThanOrEqual(18)
+        expect(t.actionVerb).not.toContain('356')
+        expect(t.actionVerb).not.toContain('去重')
+      }
+
+      // 5. Finished `done` task clock MUST stay frozen at `updatedAt - startedAt` (`25s`) even 10 minutes later!
+      const qaRowBefore = env.consoleMount.queryByClass('v5-fn-row-static').find((r) => r.textContent.includes('合规质检'))!
+      expect(qaRowBefore.queryByClass('v5-fn-clk')[0]?.textContent).toBe('25s')
+      expect(qaRowBefore.querySelector('[data-clock-start]')).toBeNull()
+      vi.advanceTimersByTime(10 * 60_000)
+      dock.syncFromState()
+      const qaRowAfter10m = env.consoleMount.queryByClass('v5-fn-row-static').find((r) => r.textContent.includes('合规质检'))!
+      expect(qaRowAfter10m.queryByClass('v5-fn-clk')[0]?.textContent).toBe('25s')
+
+      // 6. Fresh Frontdesk turn with stale 56m-old coordinatorReceiptState / studioStatus timestamps -> timer starts at 0s (NEVER 56m)!
+      const freshTurnNowIso = new Date().toISOString()
+      state.events.push({
+        seq: 1700,
+        createdAt: freshTurnNowIso,
+        actor: { role: 'customer' },
+        payload: { kind: 'text', body: '顺便帮我看下终验模板缺口' },
+      })
+      state.awaitingFrontdesk = true
+      state.coordinatorReceiptState = {
+        stage: 'thinking',
+        active: true,
+        startedAt: '2026-12-26T07:29:22.000Z', // Stale timestamp from 67 minutes ago!
+      }
+      dock.syncFromState()
+
+      expect(dock.isEngineRunning()).toBe(true)
+      expect(dock.heartbeat!.isRunning()).toBe(true)
+      const secText = dock.heartbeat!.el.queryByClass('v5-hb-sec')[0]?.textContent || ''
+      expect(secText).toMatch(/^[0-2]s$/)
+      expect(secText).not.toContain('m')
+
+      // Re-hydrating studioStatus with 150-char summary again must still never leak prompt text or create duplicates
+      hydrateStudioSpecialistsIntoV5State(state.studioStatus)
+      expect(state.backgroundTasks).toHaveLength(3)
+      for (const t of state.backgroundTasks as Array<{ actionVerb: string }>) {
+        expect(Array.from(t.actionVerb).length).toBeLessThanOrEqual(18)
+      }
+
+      dock.destroy()
     } finally {
       env.restore()
     }

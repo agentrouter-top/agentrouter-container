@@ -1945,10 +1945,18 @@ export function createS2dStream({
       const role = evt.actor?.role || 'system'
 
       // 1a. Primary path: daemon-folded `turn_trace` snapshot (pure display!)
+      // STRICT ISOLATION: background worker traces (`lane: 'worker'` / `trace_wk_*`) belong
+      // exclusively to the bottom A3-L1 console and MUST NEVER render inside Main Frontdesk S2-D!
       const decodedTrace = decodeV5TurnTraceEvent(evt)
       if (decodedTrace) {
+        if (decodedTrace.lane === 'worker' || /^trace_wk_/i.test(decodedTrace.traceId)) {
+          continue
+        }
         const latestTrace = turnTracesById?.[decodedTrace.traceId]
         const resolved = decodeV5TurnTraceEvent(latestTrace || decodedTrace) || decodedTrace
+        if (resolved.lane === 'worker' || /^trace_wk_/i.test(resolved.traceId)) {
+          continue
+        }
         attachTurnTrace(resolved, activeTurnBoundIdx)
         continue
       }
@@ -1956,8 +1964,14 @@ export function createS2dStream({
       // 1b. Legacy DB fallback: raw `cli_thought` / `cli_action` / `process_event` / `feedback` / `canvas_focus`
       const decodedProc = decodeV5ProcessEvent(evt)
       if (decodedProc) {
+        if (decodedProc.lane === 'worker' || /^(?:trace_wk_|wk_)/i.test(decodedProc.eventId)) {
+          continue
+        }
         const latestStateRow = processRowsById?.[decodedProc.eventId]
         const resolved = decodeV5ProcessEvent(latestStateRow || decodedProc) || decodedProc
+        if (resolved.lane === 'worker' || /^(?:trace_wk_|wk_)/i.test(resolved.eventId)) {
+          continue
+        }
         attachProcessRow(resolved, { targetBoundIdx: activeTurnBoundIdx })
         continue
       }
@@ -2016,8 +2030,9 @@ export function createS2dStream({
     // 2a. Reconcile any daemon-folded `turn_trace` present in `state.s2dTurnTracesById` not yet attached from events
     for (const trace of Object.values(turnTracesById || {})) {
       if (!trace || !trace.traceId || traceRailById.has(trace.traceId)) continue
+      if (trace.lane === 'worker' || /^trace_wk_/i.test(String(trace.traceId))) continue
       const decoded = decodeV5TurnTraceEvent(trace)
-      if (!decoded) continue
+      if (!decoded || decoded.lane === 'worker' || /^trace_wk_/i.test(decoded.traceId)) continue
       const targetBoundIdx = resolveTargetBoundIdxForReconcile(decoded)
       attachTurnTrace(decoded, targetBoundIdx)
     }
@@ -2032,8 +2047,10 @@ export function createS2dStream({
     for (const id of order) {
       const row = processRowsById?.[id]
       if (!row) continue
+      if (row.lane === 'worker' || /^(?:trace_wk_|wk_)/i.test(String(row.eventId || id))) continue
       const decoded = decodeV5ProcessEvent(row)
       if (!decoded || !decoded.eventId) continue
+      if (decoded.lane === 'worker' || /^(?:trace_wk_|wk_)/i.test(decoded.eventId)) continue
       if (attachedProcessEventIds.has(decoded.eventId)) continue
       const targetBoundIdx = resolveTargetBoundIdxForReconcile(decoded)
       attachProcessRow(decoded, { targetBoundIdx })

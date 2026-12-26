@@ -32,11 +32,23 @@ import { createR1InlineRating } from './r1-inline-rating.js'
 import { createS2dStream } from './s2d-stream.js'
 import { createSseWhisperBar } from './sse-whisper-bar.js'
 
+function isWorkerTrace(trace) {
+  if (!trace || typeof trace !== 'object') return false
+  if (String(trace.lane || '').trim().toLowerCase() === 'worker') return true
+  return /^trace_wk_/i.test(String(trace.traceId || ''))
+}
+
+function isWorkerProcessRow(row) {
+  if (!row || typeof row !== 'object') return false
+  if (String(row.lane || '').trim().toLowerCase() === 'worker') return true
+  return /^(?:trace_wk_|wk_)/i.test(String(row.eventId || row.id || ''))
+}
+
 function collectRunningTraceRows(turnTracesById) {
   const out = []
   if (!turnTracesById || typeof turnTracesById !== 'object') return out
   for (const trace of Object.values(turnTracesById)) {
-    if (!trace || !Array.isArray(trace.rows)) continue
+    if (!trace || isWorkerTrace(trace) || !Array.isArray(trace.rows)) continue
     for (const row of trace.rows) {
       if (row && row.status === 'running') out.push(row)
     }
@@ -48,18 +60,92 @@ function hasRunningProcessRow(rowsById, turnTracesById) {
   if (collectRunningTraceRows(turnTracesById).length > 0) return true
   if (!rowsById || typeof rowsById !== 'object') return false
   for (const row of Object.values(rowsById)) {
-    if (row && row.status === 'running') return true
+    if (row && !isWorkerProcessRow(row) && row.status === 'running') return true
   }
   return false
+}
+
+function hasActiveBackgroundWorkers(s = state) {
+  const specs = Array.isArray(s?.studioStatus?.specialists) ? s.studioStatus.specialists : []
+  if (
+    specs.some(
+      (sp) =>
+        sp &&
+        (sp.state === 'working' ||
+          sp.state === 'running' ||
+          sp.state === 'queued' ||
+          sp.state === 'reviewing'),
+    )
+  ) {
+    return true
+  }
+  const bgTasks = Array.isArray(s?.backgroundTasks) ? s.backgroundTasks : []
+  if (
+    bgTasks.some(
+      (t) => t && t.primitive !== 'cron' && (t.state === 'running' || t.state === 'waiting'),
+    )
+  ) {
+    return true
+  }
+  const traces = s?.s2dTurnTracesById
+  if (traces && typeof traces === 'object') {
+    for (const tr of Object.values(traces)) {
+      if (
+        tr &&
+        isWorkerTrace(tr) &&
+        Array.isArray(tr.rows) &&
+        tr.rows.some((r) => r && r.status === 'running')
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function findLatestCustomerTurn(events) {
+  if (!Array.isArray(events)) {
+    return { seq: -1, createdAt: null, ms: null, repliedByFrontdesk: false }
+  }
+  let sawAgentTextReply = false
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const evt = events[i]
+    if (!evt || typeof evt !== 'object') continue
+    const kind = evt.payload?.kind
+    if (evt.actor?.role === 'agent' && (kind === 'text' || kind === 'annotation_resolution')) {
+      sawAgentTextReply = true
+    } else if (evt.actor?.role === 'customer' && kind === 'text') {
+      const createdAt =
+        typeof evt.createdAt === 'string' && evt.createdAt.trim() ? evt.createdAt.trim() : null
+      const ms = createdAt && Number.isFinite(Date.parse(createdAt)) ? Date.parse(createdAt) : null
+      return {
+        seq: Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : i,
+        createdAt,
+        ms,
+        repliedByFrontdesk: sawAgentTextReply,
+      }
+    }
+  }
+  return { seq: -1, createdAt: null, ms: null, repliedByFrontdesk: false }
+}
+
+function isStudioStatusFrontdeskRunning(s = state) {
+  if (s?.studioStatus?.state !== 'running') return false
+  const latestTurn = findLatestCustomerTurn(s.events)
+  // Once Frontdesk has already posted its reply to the latest customer message and is not awaiting,
+  // `studioStatus.state === 'running'` only reflects background worker execution (A3-L1).
+  if (latestTurn.repliedByFrontdesk && !s.awaitingFrontdesk) return false
+  if (hasActiveBackgroundWorkers(s) && !s.awaitingFrontdesk) return false
+  return true
 }
 
 function deriveActiveTurnStats(s = state) {
   const traces = s?.s2dTurnTracesById
   if (!traces || typeof traces !== 'object') return null
-  const list = Object.values(traces).filter(Boolean)
+  const list = Object.values(traces).filter((t) => Boolean(t && !isWorkerTrace(t)))
   if (list.length === 0) return null
 
-  // 1. Prefer any trace that explicitly has a running row (latest by seq)
+  // 1. Prefer any Frontdesk trace that explicitly has a running row (latest by seq)
   const runningTraces = list.filter(
     (t) => Array.isArray(t.rows) && t.rows.some((r) => r && r.status === 'running'),
   )
@@ -69,7 +155,7 @@ function deriveActiveTurnStats(s = state) {
     return normalizeTurnTraceStats(latestRunning?.stats)
   }
 
-  // 2. Otherwise match the trace belonging to the current in-flight turn (after latest customer msg)
+  // 2. Otherwise match the Frontdesk trace belonging to the current in-flight turn (after latest customer msg)
   const events = Array.isArray(s.events) ? s.events : []
   let lastCustomerSeq = -1
   let lastAgentTextSeq = -1
@@ -110,7 +196,7 @@ function deriveHeartbeatMessage(s = state, activeStats = deriveActiveTurnStats(s
   const order = Array.isArray(s.s2dProcessRowOrder) ? s.s2dProcessRowOrder : []
   for (let i = order.length - 1; i >= 0; i -= 1) {
     const row = s.s2dProcessRowsById?.[order[i]]
-    if (row && row.status === 'running') {
+    if (row && !isWorkerProcessRow(row) && row.status === 'running') {
       latestRunningLegacy = row
       break
     }
@@ -132,36 +218,34 @@ function deriveHeartbeatMessage(s = state, activeStats = deriveActiveTurnStats(s
     if (ctx) return `${activeRow.verb || '正在处理'} · ${ctx}`
     if (activeRow.verb) return `${activeRow.verb}…`
   }
-  if (s.studioStatus?.currentTaskSummary) {
+  if (isStudioStatusFrontdeskRunning(s) && s.studioStatus?.currentTaskSummary) {
     return String(s.studioStatus.currentTaskSummary)
   }
   return '正在思考…'
 }
 
 function deriveHeartbeatStartTime(s = state) {
+  const latestTurn = findLatestCustomerTurn(s.events)
+  const minValidMs = latestTurn.ms !== null ? latestTurn.ms - 2000 : null
+
   const candidates = []
   const pushValid = (iso) => {
-    if (typeof iso === 'string' && iso.trim() && Number.isFinite(Date.parse(iso))) {
-      candidates.push({ iso: iso.trim(), ms: Date.parse(iso) })
-    }
+    if (typeof iso !== 'string' || !iso.trim()) return
+    const ms = Date.parse(iso.trim())
+    if (!Number.isFinite(ms)) return
+    // Strictly clamp to the latest customer turn so stale timestamps from prior turns
+    // (e.g. 56 minutes earlier!) can NEVER hijack the current turn timer!
+    if (minValidMs !== null && ms < minValidMs) return
+    candidates.push({ iso: iso.trim(), ms })
   }
 
   pushValid(s.coordinatorReceiptState?.startedAt)
-  if (s.studioStatus?.state === 'running') {
+  if (isStudioStatusFrontdeskRunning(s)) {
     pushValid(s.studioStatus?.startedAt)
   }
 
-  // If the latest customer turn has not yet received a substantive agent reply,
-  // its `createdAt` anchors the true continuous turn timer across mid-turn reloads!
-  const events = Array.isArray(s.events) ? s.events : []
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const evt = events[i]
-    if (!evt || typeof evt !== 'object') continue
-    if (evt.payload?.kind === 'text' && evt.actor?.role === 'agent') break
-    if (evt.payload?.kind === 'text' && evt.actor?.role === 'customer') {
-      pushValid(evt.createdAt)
-      break
-    }
+  if (!latestTurn.repliedByFrontdesk && latestTurn.createdAt) {
+    pushValid(latestTurn.createdAt)
   }
 
   if (candidates.length > 0) {
@@ -176,7 +260,7 @@ function deriveHeartbeatStartTime(s = state) {
   const order = Array.isArray(s.s2dProcessRowOrder) ? s.s2dProcessRowOrder : []
   for (let i = 0; i < order.length; i += 1) {
     const row = s.s2dProcessRowsById?.[order[i]]
-    if (row && row.status === 'running') {
+    if (row && !isWorkerProcessRow(row) && row.status === 'running') {
       pushValid(row.startedAt)
     }
   }
@@ -367,6 +451,7 @@ export function createV5StreamDock({
 
   let wasRunning = false
   let activeTurnStartedAtIso = null
+  let lastCustomerTurnSeq = -1
   let userStoppedTurn = false
   let drainingQueue = false
   let lastProjectId = getChatProjectId(state)
@@ -398,14 +483,18 @@ export function createV5StreamDock({
     a3Console?.setSwarmActive(state.activeSpace === 'repo' && state.activeLeftTab === 'swarm')
   }
 
-  function isEngineRunning() {
-    if (userStoppedTurn) return false
+  function isFrontdeskActiveRaw() {
     return Boolean(
       getIsSending() ||
         state.awaitingFrontdesk ||
-        state.studioStatus?.state === 'running' ||
+        isStudioStatusFrontdeskRunning(state) ||
         hasRunningProcessRow(state.s2dProcessRowsById, state.s2dTurnTracesById),
     )
+  }
+
+  function isEngineRunning() {
+    if (userStoppedTurn) return false
+    return isFrontdeskActiveRaw()
   }
 
   function isComposerDisabled() {
@@ -597,10 +686,10 @@ export function createV5StreamDock({
     userStoppedTurn = true
     const nowIso = new Date(nowFn()).toISOString()
 
-    // Patch any currently running S2-D process row(s) IN-PLACE to crimson stopped fault
+    // Patch any currently running Frontdesk S2-D process row(s) IN-PLACE to crimson stopped fault
     if (state.s2dTurnTracesById && typeof state.s2dTurnTracesById === 'object') {
       for (const trace of Object.values(state.s2dTurnTracesById)) {
-        if (!trace || !Array.isArray(trace.rows)) continue
+        if (!trace || isWorkerTrace(trace) || !Array.isArray(trace.rows)) continue
         for (const row of trace.rows) {
           if (row && row.status === 'running') {
             row.status = 'failed'
@@ -613,7 +702,7 @@ export function createV5StreamDock({
     }
     if (state.s2dProcessRowsById && typeof state.s2dProcessRowsById === 'object') {
       for (const row of Object.values(state.s2dProcessRowsById)) {
-        if (row && row.status === 'running') {
+        if (row && !isWorkerProcessRow(row) && row.status === 'running') {
           row.status = 'failed'
           row.verb = '本轮生成已停止'
           row.summary = '已由用户停止'
@@ -701,10 +790,17 @@ export function createV5StreamDock({
       userStoppedTurn = false
       wasRunning = false
       activeTurnStartedAtIso = null
+      lastCustomerTurnSeq = -1
+    }
+
+    const latestCustomer = findLatestCustomerTurn(state.events)
+    if (latestCustomer.seq !== lastCustomerTurnSeq) {
+      lastCustomerTurnSeq = latestCustomer.seq
+      activeTurnStartedAtIso = null
     }
 
     const running = isEngineRunning()
-    if (running && !activeTurnStartedAtIso) {
+    if (running && (!activeTurnStartedAtIso || !wasRunning)) {
       const candidate = deriveHeartbeatStartTime(state)
       activeTurnStartedAtIso =
         candidate && Number.isFinite(Date.parse(candidate))
@@ -795,8 +891,8 @@ export function createV5StreamDock({
 
   // Listen to V5 cross-module events on window
   const handleStateSync = () => {
-    // If fresh running activity arrived after a stop, allow new live state cleanly
-    if (userStoppedTurn && state.studioStatus?.state === 'running') {
+    // If fresh Frontdesk running activity arrived after a stop, allow new live state cleanly
+    if (userStoppedTurn && isFrontdeskActiveRaw()) {
       userStoppedTurn = false
     }
     syncFromState()
