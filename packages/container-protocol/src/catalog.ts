@@ -4,6 +4,7 @@
 // inspects machine-readable credit pricing, and provisions a declarative ContainerDefinition.
 import { z } from 'zod'
 import { AnnotationPresetSchema } from './annotations.ts'
+import { LaneQuotaPolicySchema } from './lane-quota.ts'
 
 export const PRIMITIVE_IDS = [
   'frontdoor',
@@ -463,6 +464,7 @@ export const UsageQuotaPolicySchema = z
     outputWeightBps: z.number().int().min(0).max(100_000).default(10_000),
     waiveFlatRevisionFeeInOverage: z.boolean().default(true),
     hardCapMessage: z.string().max(400).optional(),
+    laneQuota: LaneQuotaPolicySchema.optional(),
   })
   .superRefine((val, ctx) => {
     if (

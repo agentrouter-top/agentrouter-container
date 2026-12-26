@@ -13,6 +13,11 @@ import {
   LifecycleBucketSchema,
   type LifecycleBucket,
 } from './events.ts'
+import {
+  LaneQuotaSummarySchema,
+  LaneUsageMetricsSchema,
+  WorkerQuotaStateSchema,
+} from './lane-quota.ts'
 
 export { LIFECYCLE_BUCKETS, LifecycleBucketSchema, type LifecycleBucket }
 
@@ -179,6 +184,8 @@ export const BillingAccountSummarySchema = z.object({
   role: BillingMemberRoleSchema.default('owner'),
   balanceCredits: z.number().int().nonnegative().default(0),
   heldCredits: z.number().int().nonnegative().default(0),
+  frontdeskReserveCredits: z.number().int().nonnegative().optional(),
+  workerSpendableCredits: z.number().int().nonnegative().optional(),
   activeSubscription: BillingSubscriptionSchema.nullable().default(null),
   memberCount: z.number().int().nonnegative().default(1),
   memberMonthlyTokenLimit: z.number().int().nonnegative().nullable().default(null),
@@ -196,6 +203,8 @@ export const OrganizationUsageBreakdownSchema = z.object({
   totalOverageCreditsCharged: z.number().int().nonnegative().default(0),
   balanceCredits: z.number().int().nonnegative().default(0),
   heldCredits: z.number().int().nonnegative().default(0),
+  frontdeskReserveCredits: z.number().int().nonnegative().optional(),
+  workerSpendableCredits: z.number().int().nonnegative().optional(),
   activeSubscription: BillingSubscriptionSchema.nullable().default(null),
   members: z.array(BillingAccountMemberSchema).default([]),
 })
@@ -255,6 +264,14 @@ export const ProjectUsageSummarySchema = z.object({
   subagentRunsCount: z.number().int().nonnegative().default(0),
   trafficBytesIn: z.number().int().nonnegative().default(0),
   trafficBytesOut: z.number().int().nonnegative().default(0),
+  frontdeskBillableTokens: z.number().int().nonnegative().optional(),
+  workerBillableTokens: z.number().int().nonnegative().optional(),
+  frontdeskCreditsCharged: z.number().int().nonnegative().optional(),
+  workerCreditsCharged: z.number().int().nonnegative().optional(),
+  workerArrearsCredits: z.number().int().nonnegative().optional(),
+  workerQuotaState: WorkerQuotaStateSchema.optional(),
+  usageByLane: z.record(z.string(), LaneUsageMetricsSchema).optional(),
+  laneQuota: LaneQuotaSummarySchema.nullable().optional(),
 })
 export type ProjectUsageSummary = z.infer<typeof ProjectUsageSummarySchema>
 
@@ -310,6 +327,7 @@ export interface EvaluateUsageQuotaInput {
   memberMonthlyTokensUsed?: number
   overageUnitsBilled?: number
   overageCreditsCharged?: number
+  workerArrearsCredits?: number
   availableBalanceCredits?: number
   persistedQuotaStatus?: ProjectQuotaStatus | null
   warnedAt?: string | null
@@ -355,6 +373,7 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
   const memberMonthlyTokensUsed = Math.max(0, Math.floor(input.memberMonthlyTokensUsed ?? 0))
   const overageUnitsBilled = Math.max(0, Math.floor(input.overageUnitsBilled ?? 0))
   const overageCreditsCharged = Math.max(0, Math.floor(input.overageCreditsCharged ?? 0))
+  const workerArrearsCredits = Math.max(0, Math.floor(input.workerArrearsCredits ?? 0))
   const warnedAt = input.warnedAt ?? null
   const overageStartedAt = input.overageStartedAt ?? null
   const blockedAt = input.blockedAt ?? null
@@ -453,7 +472,7 @@ export function evaluateUsageQuotaState(input: EvaluateUsageQuotaInput): Project
   const totalDueCredits = targetOverageUnits * policy.overageCreditsPerUnit
   const unpaidOverageCredits =
     policy.overageMode === 'metered_overage'
-      ? Math.max(0, totalDueCredits - overageCreditsCharged)
+      ? Math.max(0, totalDueCredits - overageCreditsCharged - workerArrearsCredits)
       : 0
   const minCreditsToContinue =
     policy.minCreditsToContinue ??

@@ -10,11 +10,21 @@ import type {
   ContainerDefinition,
   CreditAccount,
   CreditLedgerEntry,
+  LaneQuotaSummary,
+  LaneUsageMetrics,
   MonthlyPlanDefinition,
   UsageQuotaPolicy,
+  WorkerQuotaState,
 } from '@agentrouter-top/container-protocol'
+import { evaluateUsageQuotaState } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
+import {
+  EMPTY_ACTIVE_LEASE_TOTALS,
+  buildAccountBillingLaneQuota,
+  computeWalletTargetReserveCredits,
+  parseUsageByLane,
+} from './lane-quota-engine.ts'
 import {
   mapBillingAccountRow,
   mapBillingSubscription,
@@ -52,6 +62,13 @@ export interface BillingProjectUsageRow {
   outputTokens: number
   billableTokens: number
   chargedCredits: number
+  frontdeskBillableTokens: number
+  workerBillableTokens: number
+  frontdeskCreditsCharged: number
+  workerCreditsCharged: number
+  workerArrearsCredits: number
+  workerQuotaState: WorkerQuotaState
+  usageByLane: Record<string, LaneUsageMetrics>
   updatedAt: string
 }
 
@@ -326,6 +343,16 @@ export class BillingAccountsDomain {
       [account.id, viewerSubject, periodKey],
     )
 
+    const balanceCredits = walletRes.rows[0] ? Number(walletRes.rows[0].balance_credits ?? 0) : 0
+    const { policy: lanePolicy } = this.ctx.resolveLaneQuotaPolicy(account.laneQuotaOverride)
+    const targetReserve = computeWalletTargetReserveCredits(
+      balanceCredits,
+      account.type,
+      lanePolicy,
+    )
+    const frontdeskReserveCredits = Math.min(balanceCredits, targetReserve)
+    const workerSpendableCredits = Math.max(0, balanceCredits - targetReserve)
+
     return {
       id: account.id,
       type: account.type,
@@ -333,8 +360,10 @@ export class BillingAccountsDomain {
       ownerSubject: account.ownerSubject,
       walletSubject: account.walletSubject,
       role: (memRes.rows[0]?.role as BillingMemberRole | undefined) ?? 'owner',
-      balanceCredits: walletRes.rows[0] ? Number(walletRes.rows[0].balance_credits ?? 0) : 0,
+      balanceCredits,
       heldCredits: walletRes.rows[0] ? Number(walletRes.rows[0].held_credits ?? 0) : 0,
+      frontdeskReserveCredits,
+      workerSpendableCredits,
       activeSubscription: sub,
       memberCount: Number(countRes.rows[0]?.cnt ?? 1),
       memberMonthlyTokenLimit:
@@ -348,17 +377,28 @@ export class BillingAccountsDomain {
     }
   }
 
-  async listProjectUsageForSubject(subject: string): Promise<BillingProjectUsageRow[]> {
+  async listProjectUsageForSubject(
+    subject: string,
+    defaultWorkerQuotaState: WorkerQuotaState = 'available',
+  ): Promise<BillingProjectUsageRow[]> {
     const { rows } = await this.ctx.pool.query(
       `SELECT id,
               title,
               status,
+              quota_status,
               usage_turn_count,
               usage_input_tokens,
               usage_cache_read_tokens,
               usage_output_tokens,
               usage_billable_tokens,
               overage_credits_charged,
+              usage_frontdesk_billable_tokens,
+              usage_worker_billable_tokens,
+              usage_frontdesk_credits_charged,
+              usage_worker_credits_charged,
+              usage_by_lane,
+              worker_arrears_credits,
+              worker_quota_paused_at,
               COALESCE(usage_updated_at, updated_at) AS usage_updated_at
        FROM projects
        WHERE subject = $1
@@ -367,18 +407,89 @@ export class BillingAccountsDomain {
        LIMIT 100`,
       [subject],
     )
-    return rows.map((row) => ({
-      projectId: String(row.id),
-      title: String(row.title ?? ''),
-      status: String(row.status ?? 'open'),
-      turnCount: Math.max(0, Number(row.usage_turn_count ?? 0) || 0),
-      inputTokens: Math.max(0, Number(row.usage_input_tokens ?? 0) || 0),
-      cacheReadTokens: Math.max(0, Number(row.usage_cache_read_tokens ?? 0) || 0),
-      outputTokens: Math.max(0, Number(row.usage_output_tokens ?? 0) || 0),
-      billableTokens: Math.max(0, Number(row.usage_billable_tokens ?? 0) || 0),
-      chargedCredits: Math.max(0, Number(row.overage_credits_charged ?? 0) || 0),
-      updatedAt: toIso(row.usage_updated_at),
-    }))
+
+    // Zero-migration historical fallback for legacy projects with billable_tokens > 0 and 0 per-lane cols
+    const legacyIds = rows
+      .filter(
+        (r) =>
+          Number(r.usage_billable_tokens ?? 0) > 0 &&
+          Number(r.usage_frontdesk_billable_tokens ?? 0) === 0 &&
+          Number(r.usage_worker_billable_tokens ?? 0) === 0,
+      )
+      .map((r) => String(r.id))
+    const legacyByProj = new Map<string, Record<string, LaneUsageMetrics>>()
+    if (legacyIds.length > 0) {
+      const fbRes = await this.ctx.pool.query(
+        `SELECT project_id,
+                COALESCE(lane, 'frontdesk') AS lane,
+                COALESCE(SUM(billable_tokens), 0)::bigint AS billable_tokens,
+                COALESCE(SUM(charged_credits), 0)::bigint AS charged_credits
+         FROM project_usage_reports
+         WHERE project_id = ANY($1::text[])
+         GROUP BY project_id, COALESCE(lane, 'frontdesk')`,
+        [legacyIds],
+      )
+      for (const r of fbRes.rows) {
+        const pid = String(r.project_id)
+        const map = legacyByProj.get(pid) ?? {}
+        map[String(r.lane)] = {
+          billableTokens: Math.max(0, Number(r.billable_tokens ?? 0)),
+          creditsCharged: Math.max(0, Number(r.charged_credits ?? 0)),
+          arrearsCredits: 0,
+        }
+        legacyByProj.set(pid, map)
+      }
+    }
+
+    return rows.map((row) => {
+      const projectId = String(row.id)
+      const fallbackLanes = legacyByProj.get(projectId)
+      const usageByLane = fallbackLanes
+        ? fallbackLanes
+        : parseUsageByLane(row.usage_by_lane, row)
+      const fdTok = fallbackLanes
+        ? (fallbackLanes.frontdesk?.billableTokens ?? 0)
+        : Math.max(0, Number(row.usage_frontdesk_billable_tokens ?? 0) || 0)
+      const wkTok = fallbackLanes
+        ? (fallbackLanes.worker?.billableTokens ?? 0)
+        : Math.max(0, Number(row.usage_worker_billable_tokens ?? 0) || 0)
+      const fdCr = fallbackLanes
+        ? (fallbackLanes.frontdesk?.creditsCharged ?? 0)
+        : Math.max(0, Number(row.usage_frontdesk_credits_charged ?? 0) || 0)
+      const wkCr = fallbackLanes
+        ? (fallbackLanes.worker?.creditsCharged ?? 0)
+        : Math.max(0, Number(row.usage_worker_credits_charged ?? 0) || 0)
+      const workerArrearsCredits = Math.max(0, Number(row.worker_arrears_credits ?? 0) || 0)
+      const qStatus = String(row.quota_status ?? 'normal')
+      const projWorkerState: WorkerQuotaState =
+        qStatus === 'blocked_insufficient_credits' ||
+        qStatus === 'blocked_member_limit' ||
+        qStatus === 'blocked_hard_cap'
+          ? 'exhausted'
+          : row.worker_quota_paused_at || workerArrearsCredits > 0
+            ? 'reserve_only'
+            : defaultWorkerQuotaState
+
+      return {
+        projectId,
+        title: String(row.title ?? ''),
+        status: String(row.status ?? 'open'),
+        turnCount: Math.max(0, Number(row.usage_turn_count ?? 0) || 0),
+        inputTokens: Math.max(0, Number(row.usage_input_tokens ?? 0) || 0),
+        cacheReadTokens: Math.max(0, Number(row.usage_cache_read_tokens ?? 0) || 0),
+        outputTokens: Math.max(0, Number(row.usage_output_tokens ?? 0) || 0),
+        billableTokens: Math.max(0, Number(row.usage_billable_tokens ?? 0) || 0),
+        chargedCredits: Math.max(0, Number(row.overage_credits_charged ?? 0) || 0),
+        frontdeskBillableTokens: fdTok,
+        workerBillableTokens: wkTok,
+        frontdeskCreditsCharged: fdCr,
+        workerCreditsCharged: wkCr,
+        workerArrearsCredits,
+        workerQuotaState: projWorkerState,
+        usageByLane,
+        updatedAt: toIso(row.usage_updated_at),
+      }
+    })
   }
 
   async getBillingSummary(
@@ -389,6 +500,11 @@ export class BillingAccountsDomain {
     allowOrganizationBilling: boolean
     creditsPerYuan: 100
     currency: 'CNY'
+    frontdeskReserveCredits: number
+    protectedFrontdeskFloor: number
+    workerSpendableCredits: number
+    workerQuotaState: WorkerQuotaState
+    laneQuota: LaneQuotaSummary
     monthlyPlans: MonthlyPlanDefinition[]
     usageQuotaPolicy: UsageQuotaPolicy | null
     outcomeFees: ContainerDefinition['pricingPolicy'] extends infer P
@@ -427,15 +543,74 @@ export class BillingAccountsDomain {
       (await this.buildBillingAccountSummary(this.ctx.pool, activeCtx.account, subject))
 
     const activeWalletStatus = await this.getCreditStatusForWalletSubject(activeAccount.walletSubject)
-    const projectUsage = await this.listProjectUsageForSubject(subject)
+    const usageQuotaPolicy = this.ctx.getUsageQuotaPolicy()
+    const { policy: lanePolicy, source: laneSource } = this.ctx.resolveLaneQuotaPolicy(
+      activeCtx.account.laneQuotaOverride,
+    )
+    const leasesMap = await this.ctx.getActiveLeaseTotalsByWalletTx(this.ctx.pool, [
+      activeAccount.walletSubject,
+    ])
+    const activeLeases = leasesMap.get(activeAccount.walletSubject) ?? EMPTY_ACTIVE_LEASE_TOTALS
+
+    const evalSummary = evaluateUsageQuotaState({
+      policy: usageQuotaPolicy,
+      billingMode: this.ctx.getBillingMode(),
+      payerType: activeAccount.type,
+      billableTokens: 0,
+      monthlyPassTokensTotal: activeAccount.activeSubscription?.monthlyTokensTotal ?? null,
+      monthlyPassTokensUsed: activeAccount.activeSubscription?.monthlyTokensUsed ?? 0,
+      memberMonthlyTokenLimit: activeAccount.memberMonthlyTokenLimit,
+      memberMonthlyTokensUsed: activeAccount.memberMonthlyTokensUsed,
+      availableBalanceCredits: activeAccount.balanceCredits,
+    })
+    const baseLaneInput = {
+      payerType: activeAccount.type,
+      balanceCredits: activeAccount.balanceCredits,
+      usageQuotaPolicy,
+      evalSummary,
+      activeSubscription: activeAccount.activeSubscription,
+      memberMonthlyTokenLimit: activeAccount.memberMonthlyTokenLimit,
+      memberMonthlyTokensUsed: activeAccount.memberMonthlyTokensUsed,
+      activeLeases,
+      lanePolicy,
+      laneSource,
+    }
+    const initialLaneQuota = buildAccountBillingLaneQuota(baseLaneInput)
+    const projectUsage = await this.listProjectUsageForSubject(
+      subject,
+      initialLaneQuota.workerQuotaState,
+    )
+    const aggPerLane: Record<string, LaneUsageMetrics> = {}
+    let totalWorkerArrears = 0
+    for (const p of projectUsage) {
+      totalWorkerArrears += p.workerArrearsCredits
+      for (const [laneKey, metrics] of Object.entries(p.usageByLane)) {
+        const cur = aggPerLane[laneKey] ?? { billableTokens: 0, creditsCharged: 0, arrearsCredits: 0 }
+        aggPerLane[laneKey] = {
+          billableTokens: cur.billableTokens + metrics.billableTokens,
+          creditsCharged: cur.creditsCharged + metrics.creditsCharged,
+          arrearsCredits: cur.arrearsCredits + metrics.arrearsCredits,
+        }
+      }
+    }
+    const laneQuota = buildAccountBillingLaneQuota({
+      ...baseLaneInput,
+      workerArrearsCredits: totalWorkerArrears,
+      perLaneUsage: aggPerLane,
+    })
 
     return {
       billingMode: this.ctx.getBillingMode(),
       allowOrganizationBilling: this.ctx.container.pricingPolicy?.allowOrganizationBilling ?? true,
       creditsPerYuan: 100,
       currency: 'CNY',
+      frontdeskReserveCredits: laneQuota.targetReserveCredits,
+      protectedFrontdeskFloor: laneQuota.protectedFloorCredits,
+      workerSpendableCredits: laneQuota.workerSpendableCredits,
+      workerQuotaState: laneQuota.workerQuotaState,
+      laneQuota,
       monthlyPlans: this.ctx.getMonthlyPlans(),
-      usageQuotaPolicy: this.ctx.getUsageQuotaPolicy(),
+      usageQuotaPolicy,
       outcomeFees: this.ctx.container.pricingPolicy?.outcomeFees ?? null,
       activeAccount,
       accounts,

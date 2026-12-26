@@ -11,6 +11,11 @@ import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
 import { HttpError } from '../../errors.ts'
 import { toIsoOrNull } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
+import {
+  applyLaneUsageDeltas,
+  computeWalletTargetReserveCredits,
+  parseUsageByLane,
+} from './lane-quota-engine.ts'
 
 export class UsageGuardsDomain {
   private readonly ctx: StoreDomainContext
@@ -58,6 +63,7 @@ export class UsageGuardsDomain {
           : {}),
         overageUnitsBilled: Number(row.overage_units_billed ?? 0),
         overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
+        workerArrearsCredits: Number(row.worker_arrears_credits ?? 0),
         availableBalanceCredits: acc.balanceCredits,
         persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
         warnedAt: toIsoOrNull(row.usage_warned_at),
@@ -452,25 +458,36 @@ export class UsageGuardsDomain {
     ) {
       // Lock Order #3: credit_accounts FOR UPDATE (strictly AFTER projects & billing_subscriptions)
       const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
+      const { policy: lanePolicy } = this.ctx.resolveLaneQuotaPolicy(
+        billingCtx.account.laneQuotaOverride,
+      )
+      const prevWorkerArrears = Number(projRow.worker_arrears_credits ?? 0)
       const overageTokens = Math.max(0, nonPassBillable - effectiveIncluded)
       const targetUnits =
         overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
       const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
-      const unpaidBefore = Math.max(0, totalDueCredits - prevCreditsCharged)
+      // Protected-lane unpaid excludes worker_arrears_credits so Frontdesk stays 100% open across the floor!
+      const protectedUnpaid = Math.max(0, totalDueCredits - prevCreditsCharged - prevWorkerArrears)
       const minCredits = policy.minCreditsToContinue ?? policy.overageCreditsPerUnit
 
       if (prevQuotaStatus === 'blocked_insufficient_credits') {
-        if (acc.balanceCredits >= unpaidBefore + minCredits) {
+        if (acc.balanceCredits >= protectedUnpaid + minCredits) {
           let nextCreditsCharged = prevCreditsCharged
           let nextUnitsBilled = prevUnitsBilled
+          let nextWorkerArrears = prevWorkerArrears
           let remainingBalance = acc.balanceCredits
-          if (unpaidBefore > 0) {
+          let nextFdCredits = Number(projRow.usage_frontdesk_credits_charged ?? 0)
+          let nextWkCredits = Number(projRow.usage_worker_credits_charged ?? 0)
+          let nextUsageByLane = parseUsageByLane(projRow.usage_by_lane, projRow)
+
+          // 1. Settle protected unpaid first from full balance
+          if (protectedUnpaid > 0) {
             const charged = await this.ctx.chargeCreditsTx(client, {
               subject: billingCtx.walletSubject,
               projectId,
-              amountCredits: unpaidBefore,
+              amountCredits: protectedUnpaid,
               reason: `Inline settle overage arrears (${projectId})`,
-              idempotencyKey: `inline-settle:${projectId}:${prevCreditsCharged + unpaidBefore}`,
+              idempotencyKey: `inline-settle:${projectId}:${prevCreditsCharged + protectedUnpaid}`,
               metadata: {
                 overageTokens,
                 targetUnits,
@@ -480,20 +497,59 @@ export class UsageGuardsDomain {
               },
             })
             remainingBalance = charged.account.balanceCredits
-            nextCreditsCharged = prevCreditsCharged + unpaidBefore
+            nextCreditsCharged += protectedUnpaid
+            nextFdCredits += protectedUnpaid
             nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
-            if (billingCtx.account.type === 'organization') {
-              await client.query(
-                `INSERT INTO billing_member_period_usage (
-                   billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
-                 ) VALUES ($1, $2, $3, 0, $4, NOW())
-                 ON CONFLICT (billing_account_id, subject, period_key)
-                 DO UPDATE SET
-                   overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged,
-                   updated_at = NOW()`,
-                [billingCtx.account.id, subject, billingCtx.periodKey, unpaidBefore],
-              )
-            }
+            nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, {
+              frontdesk: { creditsCharged: protectedUnpaid },
+            })
+          }
+
+          // 2. Settle worker arrears strictly above targetReserveCredits (never from protected floor!)
+          const targetReserve = computeWalletTargetReserveCredits(
+            remainingBalance,
+            billingCtx.account.type,
+            lanePolicy,
+          )
+          const workerSpendable = lanePolicy.enabled
+            ? Math.max(0, remainingBalance - targetReserve)
+            : remainingBalance
+          const workerArrearsCharge = Math.min(workerSpendable, nextWorkerArrears)
+          if (workerArrearsCharge > 0) {
+            const charged = await this.ctx.chargeCreditsTx(client, {
+              subject: billingCtx.walletSubject,
+              projectId,
+              amountCredits: workerArrearsCharge,
+              reason: `Inline settle worker arrears (${projectId})`,
+              idempotencyKey: `inline-wk-settle:${projectId}:${nextCreditsCharged + workerArrearsCharge}`,
+              metadata: {
+                workerArrearsCharge,
+                billingAccountId: billingCtx.account.id,
+                actorSubject: subject,
+              },
+            })
+            remainingBalance = charged.account.balanceCredits
+            nextCreditsCharged += workerArrearsCharge
+            nextWkCredits += workerArrearsCharge
+            nextWorkerArrears -= workerArrearsCharge
+            nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+            nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, {
+              worker: { creditsCharged: workerArrearsCharge, arrearsDelta: -workerArrearsCharge },
+            })
+          }
+
+          const totalInlineCharged = protectedUnpaid + workerArrearsCharge
+          if (totalInlineCharged > 0 && billingCtx.account.type === 'organization') {
+            await client.query(
+              `INSERT INTO billing_member_period_usage (
+                 billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
+               ) VALUES ($1, $2, $3, 0, $4, NOW())
+               ON CONFLICT (billing_account_id, subject, period_key)
+               DO UPDATE SET
+                 overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged,
+                 updated_at = NOW()`,
+              [billingCtx.account.id, subject, billingCtx.periodKey, totalInlineCharged],
+            )
           }
 
           const nowIso = new Date().toISOString()
@@ -503,12 +559,26 @@ export class UsageGuardsDomain {
              SET quota_status = $2,
                  overage_credits_charged = $3,
                  overage_units_billed = $4,
+                 usage_frontdesk_credits_charged = $6,
+                 usage_worker_credits_charged = $7,
+                 usage_by_lane = $8::jsonb,
+                 worker_arrears_credits = $9,
                  usage_overage_started_at = COALESCE(usage_overage_started_at, $5),
                  usage_blocked_at = NULL,
                  usage_updated_at = $5,
                  updated_at = NOW()
              WHERE id = $1`,
-            [projectId, nextStatus, nextCreditsCharged, nextUnitsBilled, nowIso],
+            [
+              projectId,
+              nextStatus,
+              nextCreditsCharged,
+              nextUnitsBilled,
+              nowIso,
+              nextFdCredits,
+              nextWkCredits,
+              JSON.stringify(nextUsageByLane),
+              nextWorkerArrears,
+            ],
           )
 
           const { event } = await this.ctx.appendEventTx(
@@ -521,8 +591,8 @@ export class UsageGuardsDomain {
               label: '已恢复按量处理',
               status: 'completed',
               summary:
-                unpaidBefore > 0
-                  ? `已结清待结算超额费用（${unpaidBefore} 积分），项目自动处理已恢复。`
+                totalInlineCharged > 0
+                  ? `已结清待结算超额费用（${totalInlineCharged} 积分），项目自动处理已恢复。`
                   : '账户余额已满足续费条件，项目自动处理已恢复。',
               lane: 'system',
             },
@@ -553,6 +623,7 @@ export class UsageGuardsDomain {
               : {}),
             overageUnitsBilled: nextUnitsBilled,
             overageCreditsCharged: nextCreditsCharged,
+            workerArrearsCredits: nextWorkerArrears,
             availableBalanceCredits: remainingBalance,
             persistedQuotaStatus: nextStatus,
             warnedAt: toIsoOrNull(projRow.usage_warned_at),
@@ -576,8 +647,8 @@ export class UsageGuardsDomain {
           '当前账户余额不足，已暂停自动处理。请充值或开通月卡后继续。',
           {
             quotaStatus: 'blocked_insufficient_credits',
-            requiredCredits: unpaidBefore + minCredits,
-            unpaidOverageCredits: unpaidBefore,
+            requiredCredits: protectedUnpaid + minCredits,
+            unpaidOverageCredits: protectedUnpaid,
             minCreditsToContinue: minCredits,
             availableCredits: acc.balanceCredits,
             billingAccountId: billingCtx.account.id,
@@ -585,16 +656,16 @@ export class UsageGuardsDomain {
         )
       }
 
-      // Cross-project wallet drain or zero-balance PAYG check
-      if (unpaidBefore > 0 || acc.balanceCredits < minCredits) {
+      // Cross-project wallet drain or zero-balance PAYG check (Frontdesk stays open across protected floor!)
+      if (protectedUnpaid > 0 || acc.balanceCredits < minCredits) {
         throw new HttpError(
           402,
           'insufficient_credits_for_overage',
           '当前账户余额不足以继续按量计费，已暂停自动处理。请充值或开通月卡后继续。',
           {
             quotaStatus: 'blocked_insufficient_credits',
-            requiredCredits: unpaidBefore + minCredits,
-            unpaidOverageCredits: unpaidBefore,
+            requiredCredits: protectedUnpaid + minCredits,
+            unpaidOverageCredits: protectedUnpaid,
             minCreditsToContinue: minCredits,
             availableCredits: acc.balanceCredits,
             billingAccountId: billingCtx.account.id,

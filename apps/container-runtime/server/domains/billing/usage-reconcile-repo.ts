@@ -13,6 +13,13 @@ import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { toIso, toIsoOrNull } from '../shared/mappers.ts'
 import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
+import {
+  EMPTY_ACTIVE_LEASE_TOTALS,
+  applyLaneUsageDeltas,
+  attachLaneQuotaToUsageSummary,
+  computeWalletTargetReserveCredits,
+  parseUsageByLane,
+} from './lane-quota-engine.ts'
 
 export class UsageReconcileDomain {
   private readonly ctx: StoreDomainContext
@@ -42,7 +49,9 @@ export class UsageReconcileDomain {
       return this.reconcileBlockedProjectsForBillingAccount(String(rows[0].id))
     }
     return this.reconcileBlockedProjectsByPredicate(
-      `subject = $1 AND billing_account_id IS NULL AND quota_status = 'blocked_insufficient_credits' AND purged_at IS NULL AND status NOT IN ('cancelled', 'completed')`,
+      `subject = $1 AND billing_account_id IS NULL
+       AND (quota_status = 'blocked_insufficient_credits' OR worker_arrears_credits > 0 OR worker_quota_paused_at IS NOT NULL)
+       AND purged_at IS NULL AND status NOT IN ('cancelled', 'completed')`,
       [walletOrPersonalSubject],
     )
   }
@@ -66,7 +75,7 @@ export class UsageReconcileDomain {
     if (accRow.type === 'personal') {
       return this.reconcileBlockedProjectsByPredicate(
         `(billing_account_id = $1 OR (billing_account_id IS NULL AND subject = $2))
-         AND quota_status = 'blocked_insufficient_credits'
+         AND (quota_status = 'blocked_insufficient_credits' OR worker_arrears_credits > 0 OR worker_quota_paused_at IS NOT NULL)
          AND purged_at IS NULL
          AND status NOT IN ('cancelled', 'completed')`,
         [billingAccountId, String(accRow.owner_subject)],
@@ -74,7 +83,7 @@ export class UsageReconcileDomain {
     }
     return this.reconcileBlockedProjectsByPredicate(
       `billing_account_id = $1
-       AND quota_status = 'blocked_insufficient_credits'
+       AND (quota_status = 'blocked_insufficient_credits' OR worker_arrears_credits > 0 OR worker_quota_paused_at IS NOT NULL)
        AND purged_at IS NULL
        AND status NOT IN ('cancelled', 'completed')`,
       [billingAccountId],
@@ -112,14 +121,13 @@ export class UsageReconcileDomain {
     for (const row of candidates.rows) {
       const projectId = String(row.id)
       const outcome = await withTransaction(this.ctx.pool, async (client) => {
-        // Strict lock order: projects -> billing_subscriptions -> credit_accounts
+        // Strict lock order: projects -> billing_subscriptions -> credit_accounts -> worker_dispatch_leases
         const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
           projectId,
         ])
         const projRow = projRes.rows[0]
         if (
           !projRow ||
-          projRow.quota_status !== 'blocked_insufficient_credits' ||
           projRow.purged_at ||
           projRow.status === 'cancelled' ||
           projRow.status === 'completed'
@@ -127,10 +135,20 @@ export class UsageReconcileDomain {
           return null
         }
 
+        const wasBlocked = projRow.quota_status === 'blocked_insufficient_credits'
+        const prevWorkerArrears = Number(projRow.worker_arrears_credits ?? 0)
+        const wasWorkerPaused = Boolean(projRow.worker_quota_paused_at)
+        if (!wasBlocked && prevWorkerArrears === 0 && !wasWorkerPaused) {
+          return null
+        }
+
         const subject = String(projRow.subject)
         const billingCtx = await this.ctx.resolveProjectBillingContextTx(client, projRow, {
           lockSubscription: true,
         })
+        const { policy: lanePolicy, source: laneSource } = this.ctx.resolveLaneQuotaPolicy(
+          billingCtx.account.laneQuotaOverride,
+        )
         const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
         let balance = acc.balanceCredits
 
@@ -146,19 +164,27 @@ export class UsageReconcileDomain {
         const targetUnits =
           overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
         const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
-        const unpaidBefore = Math.max(0, totalDueCredits - prevCreditsCharged)
-        const chargeNow = Math.min(balance, unpaidBefore)
+        const protectedUnpaid = Math.max(
+          0,
+          totalDueCredits - prevCreditsCharged - prevWorkerArrears,
+        )
 
         let nextCreditsCharged = prevCreditsCharged
         let nextUnitsBilled = prevUnitsBilled
+        let nextWorkerArrears = prevWorkerArrears
+        let nextFdCredits = Number(projRow.usage_frontdesk_credits_charged ?? 0)
+        let nextWkCredits = Number(projRow.usage_worker_credits_charged ?? 0)
+        let nextUsageByLane = parseUsageByLane(projRow.usage_by_lane, projRow)
 
-        if (chargeNow > 0) {
+        // Step 1: Settle protected unpaid first (auto-replenishes Frontdesk immediately on small top-ups!)
+        const protChargeNow = Math.min(balance, protectedUnpaid)
+        if (protChargeNow > 0) {
           const charged = await this.ctx.chargeCreditsTx(client, {
             subject: billingCtx.walletSubject,
             projectId,
-            amountCredits: chargeNow,
+            amountCredits: protChargeNow,
             reason: `Auto-settle overage arrears on top-up (${projectId})`,
-            idempotencyKey: `reconcile:${projectId}:${prevCreditsCharged + chargeNow}`,
+            idempotencyKey: `reconcile:${projectId}:${prevCreditsCharged + protChargeNow}`,
             metadata: {
               overageTokens,
               targetUnits,
@@ -168,21 +194,57 @@ export class UsageReconcileDomain {
             },
           })
           balance = charged.account.balanceCredits
-          nextCreditsCharged = prevCreditsCharged + chargeNow
+          nextCreditsCharged += protChargeNow
+          nextFdCredits += protChargeNow
           nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+          nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, {
+            frontdesk: { creditsCharged: protChargeNow },
+          })
+        }
 
-          if (billingCtx.account.type === 'organization') {
-            await client.query(
-              `INSERT INTO billing_member_period_usage (
-                 billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
-               ) VALUES ($1, $2, $3, 0, $4, NOW())
-               ON CONFLICT (billing_account_id, subject, period_key)
-               DO UPDATE SET
-                 overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged,
-                 updated_at = NOW()`,
-              [billingCtx.account.id, subject, billingCtx.periodKey, chargeNow],
-            )
-          }
+        // Step 2: Settle worker arrears strictly above targetReserveCredits (never draining protected floor!)
+        const targetReserve = computeWalletTargetReserveCredits(
+          balance,
+          billingCtx.account.type,
+          lanePolicy,
+        )
+        const workerSpendable = lanePolicy.enabled ? Math.max(0, balance - targetReserve) : balance
+        const workerArrearsCharge = Math.min(workerSpendable, nextWorkerArrears)
+        if (workerArrearsCharge > 0) {
+          const charged = await this.ctx.chargeCreditsTx(client, {
+            subject: billingCtx.walletSubject,
+            projectId,
+            amountCredits: workerArrearsCharge,
+            reason: `Auto-settle worker arrears on top-up (${projectId})`,
+            idempotencyKey: `reconcile-wk:${projectId}:${nextCreditsCharged + workerArrearsCharge}`,
+            metadata: {
+              workerArrearsCharge,
+              billingAccountId: billingCtx.account.id,
+              actorSubject: subject,
+            },
+          })
+          balance = charged.account.balanceCredits
+          nextCreditsCharged += workerArrearsCharge
+          nextWkCredits += workerArrearsCharge
+          nextWorkerArrears -= workerArrearsCharge
+          nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+          nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, {
+            worker: { creditsCharged: workerArrearsCharge, arrearsDelta: -workerArrearsCharge },
+          })
+        }
+
+        const chargeNow = protChargeNow + workerArrearsCharge
+        if (chargeNow > 0 && billingCtx.account.type === 'organization') {
+          await client.query(
+            `INSERT INTO billing_member_period_usage (
+               billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
+             ) VALUES ($1, $2, $3, 0, $4, NOW())
+             ON CONFLICT (billing_account_id, subject, period_key)
+             DO UPDATE SET
+               overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged,
+               updated_at = NOW()`,
+            [billingCtx.account.id, subject, billingCtx.periodKey, chargeNow],
+          )
         }
 
         const nowIso = new Date().toISOString()
@@ -210,8 +272,9 @@ export class UsageReconcileDomain {
             : {}),
           overageUnitsBilled: nextUnitsBilled,
           overageCreditsCharged: nextCreditsCharged,
+          workerArrearsCredits: nextWorkerArrears,
           availableBalanceCredits: balance,
-          persistedQuotaStatus: 'blocked_insufficient_credits',
+          persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
           warnedAt: toIsoOrNull(projRow.usage_warned_at),
           overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
           blockedAt: toIsoOrNull(projRow.usage_blocked_at),
@@ -221,21 +284,53 @@ export class UsageReconcileDomain {
           trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
         })
 
-        const unblocked = !evaluated.blocked
-        let emittedEvent: ProjectEvent | null = null
+        const leaseMap = await this.ctx.getActiveLeaseTotalsByWalletTx(client, [
+          billingCtx.walletSubject,
+        ])
+        const activeLeases = leaseMap.get(billingCtx.walletSubject) ?? EMPTY_ACTIVE_LEASE_TOTALS
+        const evaluatedWithLane = attachLaneQuotaToUsageSummary({
+          summary: {
+            ...evaluated,
+            frontdeskBillableTokens: Number(projRow.usage_frontdesk_billable_tokens ?? 0),
+            workerBillableTokens: Number(projRow.usage_worker_billable_tokens ?? 0),
+            frontdeskCreditsCharged: nextFdCredits,
+            workerCreditsCharged: nextWkCredits,
+            workerArrearsCredits: nextWorkerArrears,
+            usageByLane: nextUsageByLane,
+          },
+          usageQuotaPolicy: policy,
+          lanePolicy,
+          lanePolicySource: laneSource,
+          availableBalanceCredits: balance,
+          leases: activeLeases,
+        })
 
-        if (unblocked) {
+        const unblocked = wasBlocked && !evaluated.blocked
+        const workerResumed =
+          wasWorkerPaused && evaluatedWithLane.laneQuota?.workerQuotaState === 'available'
+        const nextWorkerPausedAt = workerResumed ? null : toIsoOrNull(projRow.worker_quota_paused_at)
+        const emittedEvents: ProjectEvent[] = []
+
+        if (unblocked || workerResumed || chargeNow > 0) {
           const nextOverageStartedAt =
             evaluated.quotaStatus === 'metered_overage'
               ? (toIsoOrNull(projRow.usage_overage_started_at) ?? nowIso)
               : toIsoOrNull(projRow.usage_overage_started_at)
+          const nextBlockedAt = evaluated.blocked
+            ? (toIsoOrNull(projRow.usage_blocked_at) ?? nowIso)
+            : null
           await client.query(
             `UPDATE projects
              SET quota_status = $2,
                  overage_units_billed = $3,
                  overage_credits_charged = $4,
+                 usage_frontdesk_credits_charged = $8,
+                 usage_worker_credits_charged = $9,
+                 usage_by_lane = $10::jsonb,
+                 worker_arrears_credits = $11,
+                 worker_quota_paused_at = $12,
                  usage_overage_started_at = $5,
-                 usage_blocked_at = NULL,
+                 usage_blocked_at = $7,
                  usage_updated_at = $6,
                  updated_at = NOW()
              WHERE id = $1`,
@@ -246,16 +341,20 @@ export class UsageReconcileDomain {
               nextCreditsCharged,
               nextOverageStartedAt,
               nowIso,
+              nextBlockedAt,
+              nextFdCredits,
+              nextWkCredits,
+              JSON.stringify(nextUsageByLane),
+              nextWorkerArrears,
+              nextWorkerPausedAt,
             ],
           )
+
           const hasPass =
             billingCtx.subscription &&
             billingCtx.subscription.monthlyTokensTotal > billingCtx.subscription.monthlyTokensUsed
-          const { event } = await this.ctx.appendEventTx(
-            client,
-            projectId,
-            { role: 'system', id: 'usage-quota' },
-            {
+          if (unblocked) {
+            const { event } = await this.ctx.appendEventTx(client, projectId, { role: 'system', id: 'usage-quota' }, {
               kind: 'milestone',
               stageId: 'quota.unblocked',
               label: hasPass ? '月卡已激活，项目自动处理已恢复' : '充值到账，项目自动处理已恢复',
@@ -267,39 +366,26 @@ export class UsageReconcileDomain {
                     ? '月卡算力已激活，工作室将继续处理您的项目。'
                     : '账户余额已充足，工作室将继续处理您的项目。',
               lane: 'system',
-            },
-          )
-          emittedEvent = event
-          return {
-            projectId,
-            unblocked: true,
-            chargedCredits: chargeNow,
-            usageSummary: {
-              ...evaluated,
-              overageStartedAt: nextOverageStartedAt,
-              blockedAt: null,
-              updatedAt: nowIso,
-            },
-            emittedEvent,
+            })
+            emittedEvents.push(event)
           }
-        }
-
-        if (chargeNow > 0) {
-          await client.query(
-            `UPDATE projects
-             SET overage_units_billed = $2,
-                 overage_credits_charged = $3,
-                 usage_updated_at = $4,
-                 updated_at = NOW()
-             WHERE id = $1`,
-            [projectId, nextUnitsBilled, nextCreditsCharged, nowIso],
-          )
+          if (workerResumed) {
+            const { event } = await this.ctx.appendEventTx(client, projectId, { role: 'system', id: 'usage-quota' }, {
+              kind: 'milestone',
+              stageId: 'quota.worker_resumed',
+              label: '专才后台推进额度已恢复',
+              status: 'completed',
+              summary: '账户可用额度已超过主顾问保护线，后台专才协作将自动继续推进。',
+              lane: 'system',
+            })
+            emittedEvents.push(event)
+          }
           return {
             projectId,
-            unblocked: false,
+            unblocked: unblocked || workerResumed,
             chargedCredits: chargeNow,
-            usageSummary: evaluated,
-            emittedEvent: null,
+            usageSummary: { ...evaluatedWithLane, overageStartedAt: nextOverageStartedAt, blockedAt: nextBlockedAt, updatedAt: nowIso },
+            emittedEvents,
           }
         }
 
@@ -307,8 +393,8 @@ export class UsageReconcileDomain {
       })
 
       if (outcome) {
-        if (outcome.emittedEvent) {
-          this.ctx.notifyProject(outcome.projectId, outcome.emittedEvent)
+        for (const evt of outcome.emittedEvents) {
+          this.ctx.notifyProject(outcome.projectId, evt)
         }
         this.ctx.notifyUsageStatus(outcome.projectId, outcome.usageSummary)
         results.push({

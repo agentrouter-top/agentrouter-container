@@ -36,6 +36,14 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
 import {
+  attachLaneQuotaToUsageSummary,
+  type WalletActiveLeaseTotals,
+} from '../billing/lane-quota-engine.ts'
+import {
+  resolveEffectiveLaneQuotaPolicy,
+  type LaneQuotaPolicyOverride,
+} from '../billing/lane-quota-policy.ts'
+import {
   currentBillingPeriodKey,
   type BillingAccountRow,
   type ProjectBillingOverlay,
@@ -270,7 +278,7 @@ export function mapProject(
     Number(row.bonus_tokens ?? 0) > 0 ||
     (row.quota_status !== undefined && row.quota_status !== null && row.quota_status !== 'normal')
 
-  const usageSummary =
+  const rawSummary =
     usageQuotaPolicy || hasRecordedUsage
       ? evaluateUsageQuotaState({
           policy: usageQuotaPolicy,
@@ -292,6 +300,7 @@ export function mapProject(
           memberMonthlyTokensUsed: overlay.memberMonthlyTokensUsed,
           overageUnitsBilled: Number(row.overage_units_billed ?? 0),
           overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
+          workerArrearsCredits: Number(row.worker_arrears_credits ?? 0),
           availableBalanceCredits: overlay.availableBalanceCredits,
           persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
           warnedAt: toIsoOrNull(row.usage_warned_at),
@@ -303,6 +312,19 @@ export function mapProject(
           trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
         })
       : null
+
+  const usageSummary =
+    rawSummary && overlay.laneQuotaPolicy
+      ? attachLaneQuotaToUsageSummary({
+          summary: rawSummary,
+          usageQuotaPolicy,
+          lanePolicy: overlay.laneQuotaPolicy,
+          lanePolicySource: overlay.laneQuotaSource ?? 'platform_default',
+          availableBalanceCredits: overlay.availableBalanceCredits,
+          projRow: row,
+          leases: overlay.activeLeases,
+        })
+      : rawSummary
 
   return {
     id: String(row.id),
@@ -349,8 +371,13 @@ export async function enrichProjectRowsQuery(params: {
   billingMode: BillingMode
   balanceOverrides?: Map<string, number>
   autoReleaseSubjects?: ReadonlySet<string>
+  laneQuotaEnvOverride?: LaneQuotaPolicyOverride | null
+  loadActiveLeasesByWallet?: (
+    queryable: Pool | PoolClient,
+    walletSubjects: readonly string[],
+  ) => Promise<Map<string, WalletActiveLeaseTotals>>
 }): Promise<Project[]> {
-  const { rows, queryable, policy, billingMode, balanceOverrides, autoReleaseSubjects } = params
+  const { rows, queryable, policy, billingMode, balanceOverrides, autoReleaseSubjects, laneQuotaEnvOverride, loadActiveLeasesByWallet } = params
   if (rows.length === 0) return []
   const periodKey = currentBillingPeriodKey()
 
@@ -441,24 +468,26 @@ export async function enrichProjectRowsQuery(params: {
   }
 
   const walletBalances = new Map<string, number>()
-  if (policy?.overageMode === 'metered_overage') {
-    const walletSubjects = new Set<string>()
-    for (const r of rows) {
-      const acc = r.billing_account_id
-        ? accountsById.get(String(r.billing_account_id))
-        : personalBySubject.get(String(r.subject))
-      walletSubjects.add(acc?.walletSubject ?? String(r.subject))
-    }
-    if (walletSubjects.size > 0) {
-      const balRes = await queryable.query(
-        `SELECT subject, balance_credits FROM credit_accounts WHERE subject = ANY($1::text[])`,
-        [[...walletSubjects]],
-      )
-      for (const row of balRes.rows) {
-        walletBalances.set(String(row.subject), Number(row.balance_credits ?? 0))
-      }
+  const walletSubjects = new Set<string>()
+  for (const r of rows) {
+    const acc = r.billing_account_id
+      ? accountsById.get(String(r.billing_account_id))
+      : personalBySubject.get(String(r.subject))
+    walletSubjects.add(acc?.walletSubject ?? String(r.subject))
+  }
+  if (walletSubjects.size > 0 && (policy?.overageMode === 'metered_overage' || policy?.enabled)) {
+    const balRes = await queryable.query(
+      `SELECT subject, balance_credits FROM credit_accounts WHERE subject = ANY($1::text[])`,
+      [[...walletSubjects]],
+    )
+    for (const row of balRes.rows) {
+      walletBalances.set(String(row.subject), Number(row.balance_credits ?? 0))
     }
   }
+  const activeLeasesByWallet =
+    walletSubjects.size > 0 && loadActiveLeasesByWallet
+      ? await loadActiveLeasesByWallet(queryable, [...walletSubjects])
+      : new Map<string, WalletActiveLeaseTotals>()
 
   return rows.map((row) => {
     const subject = String(row.subject)
@@ -490,14 +519,15 @@ export async function enrichProjectRowsQuery(params: {
     const liveBalance =
       overrideBalance !== undefined
         ? overrideBalance
-        : policy?.overageMode === 'metered_overage' &&
-            (policy.includedTokensPerProject === 0 ||
-              row.quota_status === 'blocked_insufficient_credits')
+        : policy?.overageMode === 'metered_overage'
           ? (walletBalances.get(walletSubject) ?? 0)
           : undefined
-
+    const resolvedLane = resolveEffectiveLaneQuotaPolicy({ usageQuotaPolicy: policy, envOverride: laneQuotaEnvOverride, accountOverride: acc?.laneQuotaOverride })
     return mapProject(row, policy, {
       ...overlay,
+      laneQuotaPolicy: resolvedLane.policy,
+      laneQuotaSource: resolvedLane.source,
+      activeLeases: activeLeasesByWallet.get(walletSubject),
       ...(autoReleaseSubjects ? { autoReleaseSubjects } : {}),
       ...(liveBalance !== undefined ? { availableBalanceCredits: liveBalance } : {}),
     })
@@ -505,14 +535,12 @@ export async function enrichProjectRowsQuery(params: {
 }
 
 export function mapBillingAccountRow(row: Record<string, unknown>): BillingAccountRow {
+  const rawOverride = row.lane_quota_override && typeof row.lane_quota_override === 'object' && !Array.isArray(row.lane_quota_override) ? (row.lane_quota_override as Record<string, unknown>) : null
   return {
-    id: String(row.id),
-    type: row.type as BillingAccountType,
-    name: String(row.name),
-    ownerSubject: String(row.owner_subject),
-    walletSubject: String(row.wallet_subject),
-    createdAt: toIso(row.created_at),
-    updatedAt: toIso(row.updated_at),
+    id: String(row.id), type: row.type as BillingAccountType, name: String(row.name),
+    ownerSubject: String(row.owner_subject), walletSubject: String(row.wallet_subject),
+    ...(rawOverride ? { laneQuotaOverride: rawOverride } : {}),
+    createdAt: toIso(row.created_at), updatedAt: toIso(row.updated_at),
   }
 }
 

@@ -18,6 +18,8 @@ import type {
   DelegationLevel,
   DeliveryReleaseMode,
   EventPayload,
+  LaneQuotaPolicy,
+  LaneQuotaPolicySource,
   MonthlyPlanDefinition,
   Project,
   ProjectAnnotation,
@@ -39,6 +41,8 @@ import type {
 } from '../../config.ts'
 import { HttpError } from '../../errors.ts'
 import type { SandboxStorage } from '../../storage.ts'
+import type { WalletActiveLeaseTotals } from '../billing/lane-quota-engine.ts'
+import type { LaneQuotaPolicyOverride } from '../billing/lane-quota-policy.ts'
 
 export interface CreditStatusResult {
   account: CreditAccount
@@ -98,6 +102,7 @@ export interface BillingAccountRow {
   name: string
   ownerSubject: string
   walletSubject: string
+  laneQuotaOverride?: Record<string, unknown> | null
   createdAt: string
   updatedAt: string
 }
@@ -114,6 +119,10 @@ export interface ProjectBillingOverlay {
   memberMonthlyTokensUsed?: number
   availableBalanceCredits?: number
   autoReleaseSubjects?: ReadonlySet<string>
+  laneQuotaOverride?: unknown
+  laneQuotaPolicy?: LaneQuotaPolicy
+  laneQuotaSource?: LaneQuotaPolicySource
+  activeLeases?: WalletActiveLeaseTotals
 }
 
 export interface ResolvedProjectBillingContext {
@@ -181,6 +190,20 @@ export interface StoreDomainContext {
 
   getAnnotationPresets(): AnnotationPreset[]
   getUsageQuotaPolicy(): UsageQuotaPolicy | null
+  readonly laneQuotaEnvOverride: LaneQuotaPolicyOverride | null
+  resolveLaneQuotaPolicy(accountOverride?: unknown): {
+    policy: LaneQuotaPolicy
+    source: LaneQuotaPolicySource
+  }
+  getActiveLeaseTotalsByWalletTx(
+    queryable: Pool | PoolClient,
+    walletSubjects: readonly string[],
+  ): Promise<Map<string, WalletActiveLeaseTotals>>
+  settleWorkerDispatchLeaseTx(
+    client: PoolClient,
+    projectId: string,
+    dispatchId: string,
+  ): Promise<boolean>
   getBillingMode(): BillingMode
   getMonthlyPlans(): MonthlyPlanDefinition[]
   findMonthlyPlan(planId: string): MonthlyPlanDefinition | null

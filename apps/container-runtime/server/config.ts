@@ -33,6 +33,10 @@ import {
   type RawMonthlyPlanOverlay,
   type RuntimeEntitlementsConfig,
 } from './domains/billing/entitlements-service.ts'
+import {
+  parseLaneQuotaEnvOverrides,
+  type LaneQuotaPolicyOverride,
+} from './domains/billing/lane-quota-policy.ts'
 import { loadEpayConfig, type EpayConfig } from './payment.ts'
 import { FINANCE_AGENT_INSTRUCTIONS_MD } from './recipes/finance-copilot.ts'
 import { DEFAULT_S3_PRESIGN_EXPIRES_SECONDS } from './storage/s3-provider.ts'
@@ -210,6 +214,7 @@ export interface RuntimeConfig {
   autoReleaseSubjects: Set<string>
   maxActiveProjectsPerAccount: number
   entitlements: RuntimeEntitlementsConfig
+  laneQuotaEnvOverride: LaneQuotaPolicyOverride | null
   delegationLevelOverride: DelegationLevel | null
   deliveryReleaseMode: DeliveryReleaseMode
   aiAccessGate: AiAccessGateConfig
@@ -1063,6 +1068,7 @@ export function loadRuntimeConfig(
       env,
       maxActiveProjectsPerAccount,
     })
+  const laneQuotaEnvOverride = parseLaneQuotaEnvOverrides(env)
 
   const rawDelegationOverride = env.DELEGATION_LEVEL_OVERRIDE?.trim()
   const delegationLevelOverride = rawDelegationOverride
@@ -1303,6 +1309,7 @@ export function loadRuntimeConfig(
     autoReleaseSubjects,
     maxActiveProjectsPerAccount,
     entitlements,
+    laneQuotaEnvOverride,
     delegationLevelOverride,
     deliveryReleaseMode,
     aiAccessGate,

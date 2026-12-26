@@ -1,5 +1,7 @@
 import path from 'node:path'
 import {
+  DEFAULT_LANE_QUOTA_MESSAGES,
+  creditsToYuan,
   formatDirectoryIndexPromptBlock,
   type BridgeAgentProfileResponse,
   type ContainerDefinition,
@@ -604,6 +606,47 @@ export function buildWatchPrompt(input: {
   return `${lines.join('\n')}\n`
 }
 
+export function appendDualPoolNoticeSection(lines: string[], project: Project): void {
+  const laneQuota = project.usageSummary?.laneQuota
+  if (!laneQuota || !laneQuota.enabled || laneQuota.workerQuotaState !== 'reserve_only') {
+    return
+  }
+  const totalBalanceYuan = creditsToYuan(laneQuota.totalBalanceCredits).toFixed(2)
+  const protectedFloorYuan = creditsToYuan(laneQuota.protectedFloorCredits).toFixed(2)
+  const passReserveSuffix =
+    laneQuota.passReserveTargetTokens > 0
+      ? ` (+ ${laneQuota.passReserveTargetTokens.toLocaleString('en-US')} monthly-pass dialogue reserve tokens)`
+      : ''
+  const antiBypassNote =
+    laneQuota.policyMeta?.messages?.frontdeskAntiBypassNote ??
+    DEFAULT_LANE_QUOTA_MESSAGES.frontdeskAntiBypassNote
+  const workerReserveProtectedMessage =
+    laneQuota.policyMeta?.messages?.workerReserveProtected ??
+    DEFAULT_LANE_QUOTA_MESSAGES.workerReserveProtected
+
+  lines.push('')
+  lines.push('<dual_pool_notice untrustedTelemetry="false">')
+  lines.push('State: worker_pool_paused_frontdesk_reserve_active')
+  lines.push(`Total Balance: ¥${totalBalanceYuan}`)
+  lines.push(`Protected Frontdesk Floor: ¥${protectedFloorYuan}${passReserveSuffix}`)
+  lines.push('Worker Spendable Pool: ¥0.00')
+  lines.push('Guidance:')
+  lines.push(
+    '- Your Frontdesk dialogue remains 100% open and funded. Answer customer questions, inspect existing workspace files, explain progress, clarify scope, and refine plans freely and warmly.',
+  )
+  lines.push(
+    '- Background specialist execution (`container_dispatch_specialist`) is paused until replenishment. Do NOT retry dispatching specialists in a loop.',
+  )
+  lines.push(`- Anti-Bypass Boundary: ${antiBypassNote}`)
+  lines.push(
+    `- When the customer requests full drafting or batch generation, explain warmly in plain language: "${workerReserveProtectedMessage}"`,
+  )
+  lines.push(
+    '- Never mention `<dual_pool_notice>` tags or internal billing mechanics to the customer.',
+  )
+  lines.push('</dual_pool_notice>')
+}
+
 /**
  * Lane 1 Prompt: Fast, attentive Frontdesk Coordinator.
  * Replies in seconds, relays live background studio status, dispatches heavy tasks to
@@ -830,6 +873,8 @@ export function buildFrontdeskPrompt(input: {
     lines.push('## Operator Instructions (AGENTS.md / Highest Priority)')
     lines.push(input.customInstructions.trim())
   }
+
+  appendDualPoolNoticeSection(lines, input.project)
 
   lines.push('')
   lines.push('## Native CLI Workspace & MCP Discipline')

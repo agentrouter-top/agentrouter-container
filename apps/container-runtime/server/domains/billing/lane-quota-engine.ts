@@ -1,0 +1,402 @@
+// Server-side Multi-Lane Quota Engine & Dual-Pool Settlement Helpers.
+// Re-exports the pure deterministic protocol evaluator (`evaluateLaneQuota`) and provides
+// zero-drift Layer 1 Pass + Layer 3 Wallet settlement, per-lane attribution, and snapshot builders.
+import {
+  DEFAULT_LANE_QUOTA_MESSAGES,
+  DEFAULT_LANE_QUOTA_POLICY,
+  buildLaneQuotaSummary,
+  classifyLane,
+  computeTokenPoolReserveTarget,
+  computeWalletTargetReserveCredits,
+  evaluateLaneQuota,
+  isWorkerQuotaBlocked,
+  resolveLaneQuotaMessages,
+  type BillingAccountType,
+  type LaneQuotaAccountSnapshot,
+  type LaneQuotaPolicy,
+  type LaneQuotaPolicySource,
+  type LaneUsageMetrics,
+  type ProjectUsageSummary,
+  type UsageOverageMode,
+  type UsageQuotaPolicy,
+} from '@agentrouter-top/container-protocol'
+
+export {
+  DEFAULT_LANE_QUOTA_MESSAGES,
+  DEFAULT_LANE_QUOTA_POLICY,
+  buildLaneQuotaSummary,
+  classifyLane,
+  computeTokenPoolReserveTarget,
+  computeWalletTargetReserveCredits,
+  evaluateLaneQuota,
+  isWorkerQuotaBlocked,
+  resolveLaneQuotaMessages,
+}
+
+export interface WalletActiveLeaseTotals {
+  activeWorkerLeases: number
+  activeWalletLeases: number
+  activePassLeases: number
+  activeIncludedLeases: number
+  activeLeasedCredits: number
+  activeLeasedPassTokens: number
+  activeLeasedIncludedTokens: number
+}
+
+export const EMPTY_ACTIVE_LEASE_TOTALS: WalletActiveLeaseTotals = Object.freeze({
+  activeWorkerLeases: 0,
+  activeWalletLeases: 0,
+  activePassLeases: 0,
+  activeIncludedLeases: 0,
+  activeLeasedCredits: 0,
+  activeLeasedPassTokens: 0,
+  activeLeasedIncludedTokens: 0,
+})
+
+function nonNegInt(v: unknown): number {
+  const n = Number(v ?? 0)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+}
+
+export function parseUsageByLane(
+  raw: unknown,
+  fallbackRow?: Record<string, unknown>,
+): Record<string, LaneUsageMetrics> {
+  const out: Record<string, LaneUsageMetrics> = {}
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [lane, val] of Object.entries(raw as Record<string, unknown>)) {
+      if (!lane || !val || typeof val !== 'object') continue
+      const rec = val as Record<string, unknown>
+      out[lane] = {
+        billableTokens: nonNegInt(rec.billableTokens),
+        creditsCharged: nonNegInt(rec.creditsCharged),
+        arrearsCredits: nonNegInt(rec.arrearsCredits),
+      }
+    }
+  }
+  if (fallbackRow) {
+    const fdTok = nonNegInt(fallbackRow.usage_frontdesk_billable_tokens)
+    const wkTok = nonNegInt(fallbackRow.usage_worker_billable_tokens)
+    const fdCr = nonNegInt(fallbackRow.usage_frontdesk_credits_charged)
+    const wkCr = nonNegInt(fallbackRow.usage_worker_credits_charged)
+    const wkArr = nonNegInt(fallbackRow.worker_arrears_credits)
+    if (!out.frontdesk && (fdTok > 0 || fdCr > 0)) {
+      out.frontdesk = { billableTokens: fdTok, creditsCharged: fdCr, arrearsCredits: 0 }
+    }
+    if (!out.worker && (wkTok > 0 || wkCr > 0 || wkArr > 0)) {
+      out.worker = { billableTokens: wkTok, creditsCharged: wkCr, arrearsCredits: wkArr }
+    }
+  }
+  return out
+}
+
+export function applyLaneUsageDeltas(
+  prev: Record<string, LaneUsageMetrics>,
+  deltas: Record<string, { billableTokens?: number; creditsCharged?: number; arrearsDelta?: number }>,
+): Record<string, LaneUsageMetrics> {
+  const next: Record<string, LaneUsageMetrics> = {}
+  for (const [k, v] of Object.entries(prev)) {
+    next[k] = {
+      billableTokens: nonNegInt(v.billableTokens),
+      creditsCharged: nonNegInt(v.creditsCharged),
+      arrearsCredits: nonNegInt(v.arrearsCredits),
+    }
+  }
+  for (const [lane, d] of Object.entries(deltas)) {
+    if (!lane) continue
+    const cur = next[lane] ?? { billableTokens: 0, creditsCharged: 0, arrearsCredits: 0 }
+    next[lane] = {
+      billableTokens: Math.max(0, cur.billableTokens + Math.floor(d.billableTokens ?? 0)),
+      creditsCharged: Math.max(0, cur.creditsCharged + Math.floor(d.creditsCharged ?? 0)),
+      arrearsCredits: Math.max(0, cur.arrearsCredits + Math.floor(d.arrearsDelta ?? 0)),
+    }
+  }
+  return next
+}
+
+export interface DualPoolSettlementInput {
+  deltaProtectedBillable: number
+  deltaGatedBillable: number
+  subTotal: number
+  subRemaining: number
+  balanceBefore: number
+  payerType: BillingAccountType
+  effectiveIncluded: number
+  prevNonPassBillable: number
+  prevCreditsCharged: number
+  prevWorkerArrears: number
+  overageMode: UsageOverageMode | null
+  overageUnitTokens: number
+  overageCreditsPerUnit: number
+  policy: LaneQuotaPolicy
+}
+
+export interface DualPoolSettlementResult {
+  protectedPassAbsorbed: number
+  gatedPassAbsorbed: number
+  totalPassAbsorbed: number
+  nextNonPassBillable: number
+  overageTokens: number
+  targetUnits: number
+  totalDueCredits: number
+  protectedChargeNow: number
+  gatedChargeNow: number
+  totalChargeNow: number
+  newWorkerArrearsDelta: number
+  nextWorkerArrears: number
+  balanceAfter: number
+}
+
+/**
+ * Pure deterministic Dual-Pool settlement calculator for `POST /usage`.
+ * Guarantees:
+ * - Gated lanes NEVER consume Monthly Pass tokens below `passReserveTarget`.
+ * - Gated lanes NEVER deduct Wallet credits below `targetReserveCredits`.
+ * - Any single-worker overrun is isolated into `worker_arrears_credits` (never blocking protected lanes).
+ * - Exact zero-drift identity: `prevCreditsCharged + totalChargeNow + nextWorkerArrears <= totalDueCredits`
+ *   and `protectedChargeNow + gatedChargeNow === totalChargeNow`.
+ */
+export function computeDualPoolUsageSettlement(
+  input: DualPoolSettlementInput,
+): DualPoolSettlementResult {
+  const deltaProt = Math.max(0, Math.floor(input.deltaProtectedBillable))
+  const deltaGated = Math.max(0, Math.floor(input.deltaGatedBillable))
+  const subRemaining = Math.max(0, Math.floor(input.subRemaining))
+  const subTotal = Math.max(0, Math.floor(input.subTotal))
+  const balanceBefore = Math.max(0, Math.floor(input.balanceBefore))
+  const prevNonPass = Math.max(0, Math.floor(input.prevNonPassBillable))
+  const prevCharged = Math.max(0, Math.floor(input.prevCreditsCharged))
+  const prevWorkerArrears = Math.max(0, Math.floor(input.prevWorkerArrears))
+
+  // Layer 1: Monthly Pass absorption with protected pass reserve floor for gated lanes
+  const passReserveTarget = computeTokenPoolReserveTarget(subTotal, input.policy)
+  const protectedPassAbsorbed = Math.min(deltaProt, subRemaining)
+  const subRemAfterProt = subRemaining - protectedPassAbsorbed
+  const gatedPassAllowance = input.policy.enabled
+    ? Math.max(0, subRemAfterProt - passReserveTarget)
+    : subRemAfterProt
+  const gatedPassAbsorbed = Math.min(deltaGated, gatedPassAllowance)
+  const totalPassAbsorbed = protectedPassAbsorbed + gatedPassAbsorbed
+
+  const protNonPass = deltaProt - protectedPassAbsorbed
+  const gatedNonPass = deltaGated - gatedPassAbsorbed
+  const nextNonPassBillable = prevNonPass + protNonPass + gatedNonPass
+
+  if (input.overageMode !== 'metered_overage' || input.overageUnitTokens <= 0 || input.overageCreditsPerUnit <= 0) {
+    return {
+      protectedPassAbsorbed,
+      gatedPassAbsorbed,
+      totalPassAbsorbed,
+      nextNonPassBillable,
+      overageTokens: Math.max(0, nextNonPassBillable - input.effectiveIncluded),
+      targetUnits: 0,
+      totalDueCredits: 0,
+      protectedChargeNow: 0,
+      gatedChargeNow: 0,
+      totalChargeNow: 0,
+      newWorkerArrearsDelta: 0,
+      nextWorkerArrears: prevWorkerArrears,
+      balanceAfter: balanceBefore,
+    }
+  }
+
+  const overageTokens = Math.max(0, nextNonPassBillable - input.effectiveIncluded)
+  const targetUnits = overageTokens > 0 ? Math.ceil(overageTokens / input.overageUnitTokens) : 0
+  const totalDueCredits = targetUnits * input.overageCreditsPerUnit
+
+  // Only charge newly accrued due above previously settled credits + previously isolated worker arrears
+  const deltaDueTotal = Math.max(0, totalDueCredits - prevCharged - prevWorkerArrears)
+
+  let protectedDue = 0
+  let gatedDue = 0
+  if (deltaDueTotal > 0) {
+    if (gatedNonPass === 0 && deltaGated === 0) {
+      protectedDue = deltaDueTotal
+    } else if (protNonPass === 0 && deltaProt === 0) {
+      gatedDue = deltaDueTotal
+    } else {
+      const denom = protNonPass + gatedNonPass
+      if (denom <= 0) {
+        protectedDue = deltaDueTotal
+      } else {
+        protectedDue = Number((BigInt(deltaDueTotal) * BigInt(protNonPass)) / BigInt(denom))
+        gatedDue = deltaDueTotal - protectedDue
+      }
+    }
+  }
+
+  // Protected portion draws from full wallet balance
+  const protectedChargeNow = Math.min(balanceBefore, protectedDue)
+  const balanceAfterProtected = balanceBefore - protectedChargeNow
+
+  // Gated portion draws strictly above targetReserveCredits when dual-pool is enabled
+  const targetReserve = computeWalletTargetReserveCredits(
+    balanceAfterProtected,
+    input.payerType,
+    input.policy,
+  )
+  const gatedSpendable = input.policy.enabled
+    ? Math.max(0, balanceAfterProtected - targetReserve)
+    : balanceAfterProtected
+  const gatedChargeNow = Math.min(gatedSpendable, gatedDue)
+  const newWorkerArrearsDelta = input.policy.enabled ? Math.max(0, gatedDue - gatedChargeNow) : 0
+  const totalChargeNow = protectedChargeNow + gatedChargeNow
+  const nextWorkerArrears = prevWorkerArrears + newWorkerArrearsDelta
+
+  return {
+    protectedPassAbsorbed,
+    gatedPassAbsorbed,
+    totalPassAbsorbed,
+    nextNonPassBillable,
+    overageTokens,
+    targetUnits,
+    totalDueCredits,
+    protectedChargeNow,
+    gatedChargeNow,
+    totalChargeNow,
+    newWorkerArrearsDelta,
+    nextWorkerArrears,
+    balanceAfter: balanceBefore - totalChargeNow,
+  }
+}
+
+export function attachLaneQuotaToUsageSummary(params: {
+  summary: ProjectUsageSummary
+  usageQuotaPolicy: UsageQuotaPolicy | null
+  lanePolicy: LaneQuotaPolicy
+  lanePolicySource: LaneQuotaPolicySource
+  availableBalanceCredits?: number
+  projRow?: Record<string, unknown>
+  leases?: WalletActiveLeaseTotals
+  dailyAccountTokenCap?: number
+  dailyAccountTokensUsed?: number
+  perLaneDailyTokensUsed?: Record<string, number>
+}): ProjectUsageSummary {
+  const { summary, usageQuotaPolicy, lanePolicy, lanePolicySource, projRow, leases } = params
+  const minCreditsToContinue =
+    usageQuotaPolicy?.minCreditsToContinue ??
+    (usageQuotaPolicy?.overageMode === 'metered_overage'
+      ? usageQuotaPolicy.overageCreditsPerUnit
+      : 0)
+  const workerArrearsCredits =
+    projRow !== undefined
+      ? nonNegInt(projRow.worker_arrears_credits)
+      : nonNegInt(summary.workerArrearsCredits)
+  const perLaneUsage =
+    projRow !== undefined
+      ? parseUsageByLane(projRow.usage_by_lane, projRow)
+      : (summary.usageByLane ?? {})
+  const nonPassBillableTokens = Math.max(0, summary.billableTokens - summary.monthlyTokensCharged)
+  const totalBalanceCredits = nonNegInt(params.availableBalanceCredits)
+
+  const snapshot: LaneQuotaAccountSnapshot = {
+    payerType: summary.payerType,
+    totalBalanceCredits,
+    overageMode: summary.overageMode,
+    minCreditsToContinue,
+    projectQuotaBlocked: summary.blocked,
+    projectQuotaStatus: summary.quotaStatus,
+    monthlyPassTokensTotal: summary.monthlyPassTokensTotal,
+    monthlyPassTokensUsed: summary.monthlyPassTokensUsed,
+    effectiveIncludedTokens: summary.effectiveIncludedTokens,
+    nonPassBillableTokens,
+    hardCapTokens: summary.hardCapTokens,
+    billableTokens: summary.billableTokens,
+    memberMonthlyTokenLimit: summary.memberMonthlyTokenLimit,
+    memberMonthlyTokensUsed: summary.memberMonthlyTokensUsed,
+    ...(params.dailyAccountTokenCap !== undefined
+      ? {
+          dailyAccountTokenCap: params.dailyAccountTokenCap,
+          dailyAccountTokensUsed: params.dailyAccountTokensUsed ?? 0,
+        }
+      : {}),
+    activeLeasedCredits: leases?.activeLeasedCredits ?? 0,
+    activeLeasedPassTokens: leases?.activeLeasedPassTokens ?? 0,
+    activeLeasedIncludedTokens: leases?.activeLeasedIncludedTokens ?? 0,
+    activeWorkerLeases: leases?.activeWorkerLeases ?? 0,
+    workerArrearsCredits,
+    ...(params.perLaneDailyTokensUsed ? { perLaneDailyTokensUsed: params.perLaneDailyTokensUsed } : {}),
+    perLaneUsage,
+  }
+
+  const laneQuota = buildLaneQuotaSummary(snapshot, lanePolicy, lanePolicySource)
+  const fdMetrics = perLaneUsage.frontdesk
+  const wkMetrics = perLaneUsage.worker
+
+  return {
+    ...summary,
+    frontdeskBillableTokens:
+      projRow !== undefined
+        ? nonNegInt(projRow.usage_frontdesk_billable_tokens)
+        : (fdMetrics?.billableTokens ?? 0),
+    workerBillableTokens:
+      projRow !== undefined
+        ? nonNegInt(projRow.usage_worker_billable_tokens)
+        : (wkMetrics?.billableTokens ?? 0),
+    frontdeskCreditsCharged:
+      projRow !== undefined
+        ? nonNegInt(projRow.usage_frontdesk_credits_charged)
+        : (fdMetrics?.creditsCharged ?? 0),
+    workerCreditsCharged:
+      projRow !== undefined
+        ? nonNegInt(projRow.usage_worker_credits_charged)
+        : (wkMetrics?.creditsCharged ?? 0),
+    workerArrearsCredits,
+    workerQuotaState: laneQuota.workerQuotaState,
+    usageByLane: laneQuota.perLaneUsage,
+    laneQuota,
+  }
+}
+
+export function buildAccountBillingLaneQuota(params: {
+  payerType: BillingAccountType
+  balanceCredits: number
+  usageQuotaPolicy: UsageQuotaPolicy | null
+  evalSummary: Pick<
+    ProjectUsageSummary,
+    'overageMode' | 'blocked' | 'quotaStatus' | 'effectiveIncludedTokens' | 'hardCapTokens'
+  >
+  activeSubscription: { monthlyTokensTotal: number; monthlyTokensUsed: number } | null
+  memberMonthlyTokenLimit: number | null
+  memberMonthlyTokensUsed: number
+  activeLeases: WalletActiveLeaseTotals
+  workerArrearsCredits?: number
+  perLaneUsage?: Record<string, LaneUsageMetrics>
+  lanePolicy: LaneQuotaPolicy
+  laneSource: LaneQuotaPolicySource
+}) {
+  const { usageQuotaPolicy, evalSummary, activeSubscription, activeLeases } = params
+  const minCredits =
+    usageQuotaPolicy?.minCreditsToContinue ??
+    (usageQuotaPolicy?.overageMode === 'metered_overage'
+      ? usageQuotaPolicy.overageCreditsPerUnit
+      : 0)
+  return buildLaneQuotaSummary(
+    {
+      payerType: params.payerType,
+      totalBalanceCredits: params.balanceCredits,
+      overageMode: evalSummary.overageMode,
+      minCreditsToContinue: minCredits,
+      projectQuotaBlocked: evalSummary.blocked,
+      projectQuotaStatus: evalSummary.quotaStatus,
+      monthlyPassTokensTotal: activeSubscription?.monthlyTokensTotal ?? null,
+      monthlyPassTokensUsed: activeSubscription?.monthlyTokensUsed ?? 0,
+      effectiveIncludedTokens: evalSummary.effectiveIncludedTokens,
+      nonPassBillableTokens: 0,
+      hardCapTokens: evalSummary.hardCapTokens,
+      billableTokens: 0,
+      memberMonthlyTokenLimit: params.memberMonthlyTokenLimit,
+      memberMonthlyTokensUsed: params.memberMonthlyTokensUsed,
+      activeLeasedCredits: activeLeases.activeLeasedCredits,
+      activeLeasedPassTokens: activeLeases.activeLeasedPassTokens,
+      activeLeasedIncludedTokens: activeLeases.activeLeasedIncludedTokens,
+      activeWorkerLeases: activeLeases.activeWorkerLeases,
+      ...(params.workerArrearsCredits !== undefined
+        ? { workerArrearsCredits: params.workerArrearsCredits }
+        : {}),
+      ...(params.perLaneUsage ? { perLaneUsage: params.perLaneUsage } : {}),
+    },
+    params.lanePolicy,
+    params.laneSource,
+  )
+}

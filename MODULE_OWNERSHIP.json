@@ -375,6 +375,7 @@
             "packages/container-protocol/src/cards.ts",
             "packages/container-protocol/src/catalog.ts",
             "packages/container-protocol/src/entitlements.ts",
+            "packages/container-protocol/src/lane-quota.ts",
             "packages/container-protocol/src/signals-bus.ts",
             "packages/container-protocol/tsconfig.json",
             "packages/container-protocol/test/**"

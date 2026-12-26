@@ -16,6 +16,15 @@ import { HttpError } from '../../errors.ts'
 import { enqueueTelemetryEvent } from '../../telemetry.ts'
 import { mapCreditLedgerEntry, toIsoOrNull } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
+import {
+  EMPTY_ACTIVE_LEASE_TOTALS,
+  applyLaneUsageDeltas,
+  attachLaneQuotaToUsageSummary,
+  classifyLane,
+  computeDualPoolUsageSettlement,
+  parseUsageByLane,
+  resolveLaneQuotaMessages,
+} from './lane-quota-engine.ts'
 import { computeAndAdvanceUsageStepDeltasTx } from './usage-steps-helper.ts'
 
 export class UsageReportDomain {
@@ -59,6 +68,9 @@ export class UsageReportDomain {
       const billingCtx = await this.ctx.resolveProjectBillingContextTx(client, projRow, {
         lockSubscription: true,
       })
+      const { policy: lanePolicy, source: laneSource } = this.ctx.resolveLaneQuotaPolicy(
+        billingCtx.account.laneQuotaOverride,
+      )
 
       // Idempotency check on (project_id, idempotency_key)
       const dupRes = await client.query(
@@ -132,6 +144,8 @@ export class UsageReportDomain {
         deltaInput,
         deltaCacheRead,
         deltaOutput,
+        rootBillableTokens,
+        subagentBillableTokens,
         appliedSteps,
         stepFrom,
         stepTo,
@@ -189,6 +203,31 @@ export class UsageReportDomain {
       const prevMonthlyPassTokens = Number(projRow.usage_monthly_pass_tokens ?? 0)
       const prevUnitsBilled = Number(projRow.overage_units_billed ?? 0)
       const prevCreditsCharged = Number(projRow.overage_credits_charged ?? 0)
+      const prevWorkerArrears = Number(projRow.worker_arrears_credits ?? 0)
+      const prevWorkerPausedAt = toIsoOrNull(projRow.worker_quota_paused_at)
+      const prevUsageByLane = parseUsageByLane(projRow.usage_by_lane, projRow)
+
+      // Attribute tokens across protected vs gated lanes (subagent steps inside a Frontdesk turn
+      // attribute to the primary gated lane so inline subagents can never breach the protected floor!)
+      const effectiveLane = body.lane ?? 'frontdesk'
+      const primaryGatedLane = lanePolicy.gatedLanes[0] ?? 'worker'
+      const effectiveLaneClass = classifyLane(effectiveLane, lanePolicy)
+      let deltaProtectedBillable = 0
+      let deltaGatedBillable = 0
+      let protectedLaneKey: string | null = null
+      let gatedLaneKey: string | null = null
+      if (effectiveLaneClass === 'gated') {
+        deltaGatedBillable = deltaBillableTokens
+        gatedLaneKey = effectiveLane
+      } else if (subagentBillableTokens > 0 && lanePolicy.enabled && lanePolicy.gatedLanes.length > 0) {
+        deltaProtectedBillable = rootBillableTokens
+        deltaGatedBillable = subagentBillableTokens
+        protectedLaneKey = effectiveLane
+        gatedLaneKey = primaryGatedLane
+      } else {
+        deltaProtectedBillable = deltaBillableTokens
+        protectedLaneKey = effectiveLane
+      }
 
       // Organization per-member monthly usage attribution
       let nextMemberTokensUsed = billingCtx.memberMonthlyTokensUsed
@@ -207,88 +246,150 @@ export class UsageReportDomain {
         nextMemberTokensUsed = Number(memUpsert.rows[0]?.billable_tokens ?? nextMemberTokensUsed)
       }
 
-      // Layer 1: Active Monthly Pass Pool deduction (0 wallet credits!)
-      let passAbsorbed = 0
+      // Lock Order #3: credit_accounts FOR UPDATE (strictly AFTER projects & billing_subscriptions)
+      const needsWalletLock = policy?.overageMode === 'metered_overage' || lanePolicy.enabled
+      let availableBalanceCredits: number | undefined
+      if (needsWalletLock) {
+        const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
+        availableBalanceCredits = acc.balanceCredits
+      }
+
+      // Lock Order #4: settle matching worker_dispatch_leases row (if metadata.dispatchId provided)
+      const metaDispatchId =
+        typeof body.metadata?.dispatchId === 'string' && body.metadata.dispatchId.trim()
+          ? body.metadata.dispatchId.trim()
+          : null
+      if (metaDispatchId) {
+        await this.ctx.settleWorkerDispatchLeaseTx(client, projectId, metaDispatchId)
+      }
+
+      // Layer 1 Pass + Layer 3 Wallet Dual-Pool Settlement (inviolable protected floor!)
+      const subTotal = billingCtx.subscription?.monthlyTokensTotal ?? 0
+      const subRemaining = billingCtx.subscription
+        ? Math.max(0, subTotal - billingCtx.subscription.monthlyTokensUsed)
+        : 0
+      const prevNonPassBillable = Math.max(
+        0,
+        Number(projRow.usage_billable_tokens ?? 0) - prevMonthlyPassTokens,
+      )
+      const settlement = computeDualPoolUsageSettlement({
+        deltaProtectedBillable,
+        deltaGatedBillable,
+        subTotal,
+        subRemaining,
+        balanceBefore: availableBalanceCredits ?? 0,
+        payerType: billingCtx.account.type,
+        effectiveIncluded: (policy?.includedTokensPerProject ?? 0) + bonusTokens,
+        prevNonPassBillable,
+        prevCreditsCharged,
+        prevWorkerArrears,
+        overageMode: policy?.overageMode ?? null,
+        overageUnitTokens: policy?.overageUnitTokens ?? 0,
+        overageCreditsPerUnit: policy?.overageCreditsPerUnit ?? 0,
+        policy: lanePolicy,
+      })
+
+      const passAbsorbed = settlement.totalPassAbsorbed
       let nextSubTokensUsed = billingCtx.subscription ? billingCtx.subscription.monthlyTokensUsed : 0
-      if (billingCtx.subscription && deltaBillableTokens > 0) {
-        const subRemaining = Math.max(
-          0,
-          billingCtx.subscription.monthlyTokensTotal - billingCtx.subscription.monthlyTokensUsed,
+      if (billingCtx.subscription && passAbsorbed > 0) {
+        await client.query(
+          `UPDATE billing_subscriptions
+           SET monthly_tokens_used = monthly_tokens_used + $2, updated_at = NOW()
+           WHERE id = $1`,
+          [billingCtx.subscription.id, passAbsorbed],
         )
-        passAbsorbed = Math.min(deltaBillableTokens, subRemaining)
-        if (passAbsorbed > 0) {
-          await client.query(
-            `UPDATE billing_subscriptions
-             SET monthly_tokens_used = monthly_tokens_used + $2, updated_at = NOW()
-             WHERE id = $1`,
-            [billingCtx.subscription.id, passAbsorbed],
-          )
-          nextSubTokensUsed += passAbsorbed
-        }
+        nextSubTokensUsed += passAbsorbed
       }
       const nextMonthlyPassTokens = prevMonthlyPassTokens + passAbsorbed
-      const nonPassBillable = Math.max(0, nextBillable - nextMonthlyPassTokens)
+      const nonPassBillable = settlement.nextNonPassBillable
 
       let nextUnitsBilled = prevUnitsBilled
       let nextCreditsCharged = prevCreditsCharged
       let chargedCredits = 0
       let ledgerEntry: CreditLedgerEntry | null = null
-      let availableBalanceCredits: number | undefined
+      const nextWorkerArrears = settlement.nextWorkerArrears
 
-      // Lock Order #3: Layer 2 & Layer 3 -> credit_accounts FOR UPDATE (strictly AFTER projects & billing_subscriptions)
-      if (policy?.overageMode === 'metered_overage') {
-        const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
-        availableBalanceCredits = acc.balanceCredits
-
+      if (policy?.overageMode === 'metered_overage' && settlement.totalChargeNow > 0) {
         const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
-        const overageTokens = Math.max(0, nonPassBillable - effectiveIncluded)
-        const targetUnits =
-          overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
-        const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
-        const unpaidBefore = Math.max(0, totalDueCredits - prevCreditsCharged)
-        const chargeNow = Math.min(availableBalanceCredits, unpaidBefore)
+        const charged = await this.ctx.chargeCreditsTx(client, {
+          subject: billingCtx.walletSubject,
+          projectId,
+          amountCredits: settlement.totalChargeNow,
+          reason:
+            effectiveIncluded === 0
+              ? `按量计费扣费（${settlement.targetUnits} 计量单位，${projectId}）`
+              : `Metered overage charge (${settlement.targetUnits} units, ${projectId})`,
+          idempotencyKey: `usage:${projectId}:${body.idempotencyKey}`,
+          metadata: {
+            overageTokens: settlement.overageTokens,
+            targetUnits: settlement.targetUnits,
+            totalDueCredits: settlement.totalDueCredits,
+            reportIdempotencyKey: body.idempotencyKey,
+            lane: body.lane ?? null,
+            protectedChargeNow: settlement.protectedChargeNow,
+            gatedChargeNow: settlement.gatedChargeNow,
+            workerArrearsDelta: settlement.newWorkerArrearsDelta,
+            billingAccountId: billingCtx.account.id,
+            actorSubject: subject,
+            monthlyPassAbsorbed: passAbsorbed,
+          },
+        })
+        chargedCredits = settlement.totalChargeNow
+        ledgerEntry = charged.entry
+        availableBalanceCredits = charged.account.balanceCredits
+        nextCreditsCharged = prevCreditsCharged + settlement.totalChargeNow
+        nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
 
-        if (chargeNow > 0) {
-          const charged = await this.ctx.chargeCreditsTx(client, {
-            subject: billingCtx.walletSubject,
-            projectId,
-            amountCredits: chargeNow,
-            reason:
-              effectiveIncluded === 0
-                ? `按量计费扣费（${targetUnits} 计量单位，${projectId}）`
-                : `Metered overage charge (${targetUnits} units, ${projectId})`,
-            idempotencyKey: `usage:${projectId}:${body.idempotencyKey}`,
-            metadata: {
-              overageTokens,
-              targetUnits,
-              totalDueCredits,
-              reportIdempotencyKey: body.idempotencyKey,
-              lane: body.lane ?? null,
-              billingAccountId: billingCtx.account.id,
-              actorSubject: subject,
-              monthlyPassAbsorbed: passAbsorbed,
-            },
-          })
-          chargedCredits = chargeNow
-          ledgerEntry = charged.entry
-          availableBalanceCredits = charged.account.balanceCredits
-          nextCreditsCharged = prevCreditsCharged + chargeNow
-          nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
-
-          if (billingCtx.account.type === 'organization') {
-            await client.query(
-              `INSERT INTO billing_member_period_usage (
-                 billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
-               ) VALUES ($1, $2, $3, 0, $4, NOW())
-               ON CONFLICT (billing_account_id, subject, period_key)
-               DO UPDATE SET
-                 overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged,
-                 updated_at = NOW()`,
-              [billingCtx.account.id, subject, billingCtx.periodKey, chargeNow],
-            )
-          }
+        if (billingCtx.account.type === 'organization') {
+          await client.query(
+            `INSERT INTO billing_member_period_usage (
+               billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
+             ) VALUES ($1, $2, $3, 0, $4, NOW())
+             ON CONFLICT (billing_account_id, subject, period_key)
+             DO UPDATE SET
+               overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged,
+               updated_at = NOW()`,
+            [billingCtx.account.id, subject, billingCtx.periodKey, settlement.totalChargeNow],
+          )
         }
       }
+
+      const laneDeltas: Record<
+        string,
+        { billableTokens?: number; creditsCharged?: number; arrearsDelta?: number }
+      > = {}
+      if (protectedLaneKey && (deltaProtectedBillable > 0 || settlement.protectedChargeNow > 0)) {
+        laneDeltas[protectedLaneKey] = {
+          billableTokens: deltaProtectedBillable,
+          creditsCharged: settlement.protectedChargeNow,
+        }
+      }
+      if (
+        gatedLaneKey &&
+        (deltaGatedBillable > 0 ||
+          settlement.gatedChargeNow > 0 ||
+          settlement.newWorkerArrearsDelta > 0)
+      ) {
+        const cur = laneDeltas[gatedLaneKey] ?? {}
+        laneDeltas[gatedLaneKey] = {
+          billableTokens: (cur.billableTokens ?? 0) + deltaGatedBillable,
+          creditsCharged: (cur.creditsCharged ?? 0) + settlement.gatedChargeNow,
+          arrearsDelta: (cur.arrearsDelta ?? 0) + settlement.newWorkerArrearsDelta,
+        }
+      }
+      const nextUsageByLane = applyLaneUsageDeltas(prevUsageByLane, laneDeltas)
+      const nextFrontdeskTokens =
+        Number(projRow.usage_frontdesk_billable_tokens ?? 0) +
+        (protectedLaneKey === 'frontdesk' ? deltaProtectedBillable : 0)
+      const nextWorkerTokens =
+        Number(projRow.usage_worker_billable_tokens ?? 0) +
+        (gatedLaneKey === 'worker' ? deltaGatedBillable : 0)
+      const nextFrontdeskCredits =
+        Number(projRow.usage_frontdesk_credits_charged ?? 0) +
+        (protectedLaneKey === 'frontdesk' ? settlement.protectedChargeNow : 0)
+      const nextWorkerCredits =
+        Number(projRow.usage_worker_credits_charged ?? 0) +
+        (gatedLaneKey === 'worker' ? settlement.gatedChargeNow : 0)
 
       const nowIso = new Date().toISOString()
       const prevWarnedAt = toIsoOrNull(projRow.usage_warned_at)
@@ -319,6 +420,7 @@ export class UsageReportDomain {
           : {}),
         overageUnitsBilled: nextUnitsBilled,
         overageCreditsCharged: nextCreditsCharged,
+        workerArrearsCredits: nextWorkerArrears,
         availableBalanceCredits,
         persistedQuotaStatus: prevQuotaStatus,
         warnedAt: prevWarnedAt,
@@ -439,6 +541,49 @@ export class UsageReportDomain {
         }
       }
 
+      const leaseMap = await this.ctx.getActiveLeaseTotalsByWalletTx(client, [
+        billingCtx.walletSubject,
+      ])
+      const activeLeases = leaseMap.get(billingCtx.walletSubject) ?? EMPTY_ACTIVE_LEASE_TOTALS
+      const evaluatedWithLane = attachLaneQuotaToUsageSummary({
+        summary: {
+          ...evaluated,
+          frontdeskBillableTokens: nextFrontdeskTokens,
+          workerBillableTokens: nextWorkerTokens,
+          frontdeskCreditsCharged: nextFrontdeskCredits,
+          workerCreditsCharged: nextWorkerCredits,
+          workerArrearsCredits: nextWorkerArrears,
+          usageByLane: nextUsageByLane,
+        },
+        usageQuotaPolicy: policy,
+        lanePolicy,
+        lanePolicySource: laneSource,
+        availableBalanceCredits,
+        leases: activeLeases,
+      })
+      const nextWorkerState = evaluatedWithLane.laneQuota?.workerQuotaState ?? 'available'
+      let nextWorkerPausedAt = prevWorkerPausedAt
+      if (lanePolicy.enabled && !prevWorkerPausedAt && nextWorkerState === 'reserve_only') {
+        nextWorkerPausedAt = nowIso
+        const msgs = resolveLaneQuotaMessages(lanePolicy)
+        const { event } = await this.ctx.appendEventTx(
+          client,
+          projectId,
+          { role: 'system', id: 'usage-quota' },
+          {
+            kind: 'milestone',
+            stageId: 'quota.worker_reserve_protected',
+            label: '主顾问保底保护已生效',
+            status: 'in_progress',
+            summary: msgs.workerReserveProtected,
+            lane: 'system',
+          },
+        )
+        emittedEvents.push(event)
+      } else if (nextWorkerState === 'available') {
+        nextWorkerPausedAt = null
+      }
+
       await client.query(
         `UPDATE projects
          SET billing_account_id = COALESCE(billing_account_id, $14),
@@ -456,6 +601,13 @@ export class UsageReportDomain {
              usage_blocked_at = $12,
              usage_updated_at = $13,
              usage_subagent_runs_count = $16,
+             usage_frontdesk_billable_tokens = $17,
+             usage_worker_billable_tokens = $18,
+             usage_frontdesk_credits_charged = $19,
+             usage_worker_credits_charged = $20,
+             usage_by_lane = $21::jsonb,
+             worker_arrears_credits = $22,
+             worker_quota_paused_at = $23,
              updated_at = NOW()
          WHERE id = $1`,
         [
@@ -475,6 +627,13 @@ export class UsageReportDomain {
           billingCtx.account.id,
           nextMonthlyPassTokens,
           nextSubagentRunsCount,
+          nextFrontdeskTokens,
+          nextWorkerTokens,
+          nextFrontdeskCredits,
+          nextWorkerCredits,
+          JSON.stringify(nextUsageByLane),
+          nextWorkerArrears,
+          nextWorkerPausedAt,
         ],
       )
 
@@ -569,9 +728,14 @@ export class UsageReportDomain {
         memberMonthlyTokensUsed: nextMemberTokensUsed,
         availableBalanceCredits,
       })
-      const updatedProject = this.ctx.mapProjectRow(refreshed.rows[0]!, availableBalanceCredits, overlay)
+      const updatedProject = this.ctx.mapProjectRow(refreshed.rows[0]!, availableBalanceCredits, {
+        ...overlay,
+        laneQuotaPolicy: lanePolicy,
+        laneQuotaSource: laneSource,
+        activeLeases,
+      })
       const finalSummary: ProjectUsageSummary = {
-        ...evaluated,
+        ...evaluatedWithLane,
         warnedAt: nextWarnedAt,
         overageStartedAt: nextOverageStartedAt,
         blockedAt: nextBlockedAt,

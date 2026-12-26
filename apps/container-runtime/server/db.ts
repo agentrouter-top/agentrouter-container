@@ -1,5 +1,6 @@
 import { Pool, type PoolClient } from 'pg'
 import { seedDay1ReleasesWithQueryable, seededReleasePools } from './domains/releases/releases-seed.ts'
+import { DUAL_POOL_SCHEMA_STATEMENTS } from './domains/billing/dual-pool-schemas.ts'
 import { TREE_CRUD_SCHEMA_STATEMENTS } from './domains/spaces/tree-crud-schemas.ts'
 
 export function createDatabasePool(databaseUrl: string): Pool {
@@ -682,6 +683,7 @@ const SCHEMA_STATEMENTS: string[] = [
      ON signal_release_links (signal_id)`,
   `CREATE INDEX IF NOT EXISTS idx_signal_release_links_thread
      ON signal_release_links (thread_id) WHERE thread_id IS NOT NULL`,
+  ...DUAL_POOL_SCHEMA_STATEMENTS,
 ]
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {

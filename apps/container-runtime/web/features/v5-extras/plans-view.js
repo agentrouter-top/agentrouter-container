@@ -10,6 +10,14 @@ import {
   subscribeMonthlyTier,
 } from './api-extras.js'
 import { clearEl, dispatchWindowEvent, h, resolveDoc, resolveWin, svgEl } from './dom-utils.js'
+import {
+  buildDualPoolCardNode,
+  buildProjectCsvWithLanes,
+  buildProjectLaneSplitNode,
+  cloneLaneQuota,
+  normalizeLaneQuotaFromApi,
+  normalizeUsageByLane,
+} from './dual-pool-meter.js'
 
 export const DEFAULT_ENTITLEMENT_CONFIG = Object.freeze({
   appName: '序章',
@@ -79,6 +87,13 @@ function normalizeProjectUsageRows(rows) {
       outputTokens: Math.max(0, Number(r.outputTokens ?? 0) || 0),
       billableTokens: Math.max(0, Number(r.billableTokens ?? 0) || 0),
       chargedCredits: Math.max(0, Number(r.chargedCredits ?? 0) || 0),
+      frontdeskBillableTokens: Math.max(0, Number(r.frontdeskBillableTokens ?? 0) || 0),
+      workerBillableTokens: Math.max(0, Number(r.workerBillableTokens ?? 0) || 0),
+      frontdeskCreditsCharged: Math.max(0, Number(r.frontdeskCreditsCharged ?? 0) || 0),
+      workerCreditsCharged: Math.max(0, Number(r.workerCreditsCharged ?? 0) || 0),
+      workerArrearsCredits: Math.max(0, Number(r.workerArrearsCredits ?? 0) || 0),
+      workerQuotaState: String(r.workerQuotaState || 'available'),
+      usageByLane: normalizeUsageByLane(r.usageByLane),
       updatedAt: String(r.updatedAt || ''),
     }))
 }
@@ -99,6 +114,7 @@ export function cloneEntitlementConfig(base = DEFAULT_ENTITLEMENT_CONFIG) {
       sharedBalanceCny: String(base?.usage?.sharedBalanceCny ?? '0.00'),
     },
     projectUsage: normalizeProjectUsageRows(base?.projectUsage),
+    laneQuota: cloneLaneQuota(base?.laneQuota),
     tiers: tiers.map((t) => ({
       ...t, entitlements: Array.isArray(t.entitlements) ? t.entitlements.map((e) => ({ ...e })) : [],
     })),
@@ -125,35 +141,28 @@ function inferTierIdFromPlan(planId, tiers, swarmAllowed) {
 
 function formatCnyFromCredits(credits, creditsPerYuan = 100) {
   const n = Number(credits)
-  if (!Number.isFinite(n)) return '0.00'
-  return Math.max(0, n / (Number(creditsPerYuan) > 0 ? Number(creditsPerYuan) : 100)).toFixed(2)
+  return Number.isFinite(n) ? Math.max(0, n / (Number(creditsPerYuan) > 0 ? Number(creditsPerYuan) : 100)).toFixed(2) : '0.00'
 }
-
 function formatTokensCompact(n) {
   const v = Math.max(0, Number(n || 0))
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`
   if (v >= 10_000) return `${(v / 1_000).toFixed(1)}K`
-  if (v >= 1_000) return `${(v / 1_000).toFixed(2)}K`
-  return v.toLocaleString('en-US')
+  return v >= 1_000 ? `${(v / 1_000).toFixed(2)}K` : v.toLocaleString('en-US')
 }
-
 function formatUpdatedShort(iso) {
   if (!iso) return '—'
   const s = String(iso)
   return s.length >= 16 ? `${s.slice(5, 10)} ${s.slice(11, 16)}` : s.slice(0, 10)
 }
-
 function formatCycleTag(renewDate) {
   if (renewDate && renewDate.length >= 7) return `${renewDate.slice(0, 7)} 计费周期`
   const now = new Date()
   return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')} 计费周期`
 }
-
 function computeCacheHitPct(inputTokens, cacheReadTokens) {
   const denom = Math.max(0, inputTokens) + Math.max(0, cacheReadTokens)
   return denom <= 0 ? 0 : Math.round((Math.max(0, cacheReadTokens) / denom) * 100)
 }
-
 function sanitizeCsvCell(val) {
   const raw = String(val ?? '')
   return `"${(/^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw).replace(/"/g, '""')}"`
@@ -256,6 +265,8 @@ export function hydrateEntitlementConfigFromApi(
   }
 
   if (Array.isArray(billing?.projectUsage)) cfg.projectUsage = normalizeProjectUsageRows(billing.projectUsage)
+  const hydratedLaneQuota = normalizeLaneQuotaFromApi(billing)
+  if (hydratedLaneQuota) cfg.laneQuota = hydratedLaneQuota
 
   const storedFallback = readStoredAutoFallback(storage)
   if (typeof billing?.autoBalanceFallback === 'boolean') cfg.autoBalanceFallback = billing.autoBalanceFallback
@@ -345,12 +356,15 @@ export function createPlansViewController({
     onConfigChange?.(config)
     const remaining = Math.max(0, config.usage.limit - config.usage.used)
     const remainingPct = config.usage.limit > 0 ? Math.round((remaining / config.usage.limit) * 1000) / 10 : 0
+    const lqState = config.laneQuota?.enabled ? config.laneQuota.workerQuotaState : null
     dispatchWindowEvent('xuzhang:quota-status', {
-      state: remaining <= 0 ? 'exhausted' : remainingPct <= 10 ? 'low' : 'ok',
+      state: remaining <= 0 ? 'exhausted' : lqState === 'reserve_only' ? 'reserve_only' : remainingPct <= 10 ? 'low' : 'ok',
       used: config.usage.used, limit: config.usage.limit, remaining, remainingPct,
       sharedBalanceCny: config.usage.sharedBalanceCny,
       autoBalanceFallback: config.autoBalanceFallback,
       currentTierId: config.currentTierId,
+      workerQuotaState: lqState,
+      laneQuota: config.laneQuota,
     }, getWin())
   }
 
@@ -412,13 +426,7 @@ export function createPlansViewController({
 
   function exportProjectCsv(proj) {
     const cpy = config.creditsPerYuan || 100
-    const headers = ['项目ID', '项目名称', '状态', '轮次', '未命中输入Tokens', '缓存命中Tokens', '输出Tokens', '计费Tokens', '已扣积分', '折合人民币(元)', '更新时间']
-    const values = [
-      proj.projectId, proj.title, STATUS_LABELS_ZH[proj.status] || proj.status,
-      proj.turnCount, proj.inputTokens, proj.cacheReadTokens, proj.outputTokens,
-      proj.billableTokens, proj.chargedCredits, formatCnyFromCredits(proj.chargedCredits, cpy), proj.updatedAt,
-    ]
-    const csv = `\uFEFF${headers.map(sanitizeCsvCell).join(',')}\n${values.map(sanitizeCsvCell).join(',')}\n`
+    const csv = buildProjectCsvWithLanes(proj, cpy, STATUS_LABELS_ZH[proj.status] || proj.status, sanitizeCsvCell)
     const d = getDoc()
     if (typeof Blob === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && d?.body) {
       try {
@@ -525,7 +533,10 @@ export function createPlansViewController({
         }, [], d),
       ], d)
 
-      children.push(h('div', { class: 'v5x-ledger-details' }, [detailTable, detailFoot], d))
+      const laneSplitNode = buildProjectLaneSplitNode(d, proj, cpy)
+      children.push(
+        h('div', { class: 'v5x-ledger-details' }, laneSplitNode ? [laneSplitNode, detailTable, detailFoot] : [detailTable, detailFoot], d),
+      )
     }
 
     return h('div', { class: `v5x-ledger-proj${isOpen ? ' is-open' : ''}`, dataset: { projectUsageId: proj.projectId } }, children, d)
@@ -596,13 +607,17 @@ export function createPlansViewController({
     ], d)
 
     const bodyChildren = []
-    if (isZero || isLow) {
+    const isReserveOnly = Boolean(config.laneQuota?.enabled && config.laneQuota.workerQuotaState === 'reserve_only')
+    if (isZero || isReserveOnly || isLow) {
+      const reserveMsg = config.laneQuota?.policyMeta?.messages?.workerReserveProtected
       bodyChildren.push(h('div', { id: 'v5x-bm-quota-alert', class: `v5x-bm-alert${isZero ? ' is-zero' : ' is-low'}`, role: 'status' }, [
         h('span', {}, [
-          h('strong', { text: isZero ? '本月套餐额度已用尽（0%）' : `剩余额度偏低（${remainPct}%）` }, [], d),
+          h('strong', { text: isZero ? '本月套餐额度已用尽（0%）' : isReserveOnly ? '主顾问保底保护生效' : `剩余额度偏低（${remainPct}%）` }, [], d),
           isZero
             ? '：历史文件与导出不受影响，可开启余额续接或前往充值。'
-            : `：当前共享余额 ¥${config.usage.sharedBalanceCny}，建议对长对话使用 /compact 压缩上下文。`,
+            : isReserveOnly
+              ? `：${reserveMsg}`
+              : `：当前共享余额 ¥${config.usage.sharedBalanceCny}，建议对长对话使用 /compact 压缩上下文。`,
         ], d),
         h('button', {
           type: 'button', class: `v5x-alert-btn${isZero ? ' is-primary' : ' is-amber'}`,
@@ -654,6 +669,9 @@ export function createPlansViewController({
         ], d),
       ], d),
     ], d))
+
+    const dualPoolCardNode = buildDualPoolCardNode(d, config)
+    if (dualPoolCardNode) bodyChildren.push(dualPoolCardNode)
 
     const ledgerToolbar = h('div', { class: 'v5x-ledger-toolbar' }, [
       h('div', { class: 'v5x-ledger-title-wrap' }, [

@@ -1078,7 +1078,7 @@ export async function tryRouteCustomerProjects(
           : quotePrefix
         finalFormat = 'markdown'
       }
-      const previewContextMeta: Record<string, string> = {}
+      const previewContextMeta: Record<string, unknown> = {}
       const previewProjectId = parsed.previewProjectId ?? parsed.meta?.previewProjectId
       const moduleId = parsed.moduleId ?? parsed.meta?.moduleId
       const modulePath = parsed.modulePath ?? parsed.meta?.modulePath
@@ -1087,9 +1087,25 @@ export async function tryRouteCustomerProjects(
       if (moduleId) previewContextMeta.moduleId = moduleId
       if (modulePath) previewContextMeta.modulePath = modulePath
       if (sectionTitle) previewContextMeta.sectionTitle = sectionTitle
-      if (requestedCollaborationMode) previewContextMeta.collaborationMode = requestedCollaborationMode
-      if (slashValidation.slashCommand) {
-        previewContextMeta.slashCommand = slashValidation.slashCommand
+
+      const existingWorkerQuotaState =
+        existingProj.usageSummary?.laneQuota?.workerQuotaState ??
+        existingProj.usageSummary?.workerQuotaState ??
+        null
+      const swarmRequested =
+        requestedCollaborationMode === 'swarm' || slashValidation.slashCommand === 'swarm'
+      if (swarmRequested && existingWorkerQuotaState === 'reserve_only') {
+        // Gracefully downgrade `/swarm` to Frontdesk chat in `reserve_only` (NEVER 402-block!)
+        previewContextMeta.collaborationMode = 'single'
+        previewContextMeta.swarmDowngradedByReserve = true
+        previewContextMeta.workerQuotaState = 'reserve_only'
+      } else {
+        if (requestedCollaborationMode) {
+          previewContextMeta.collaborationMode = requestedCollaborationMode
+        }
+        if (slashValidation.slashCommand) {
+          previewContextMeta.slashCommand = slashValidation.slashCommand
+        }
       }
 
       const result = await store.postCustomerMessage(projectId, access, identity.name, {
