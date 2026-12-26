@@ -4,6 +4,7 @@ import {
   BridgeSpaceOrganizeRequestSchema,
   SafeRelativePathSchema,
   SaveDraftFileRequestSchema,
+  type BridgeExternalRefFileDescriptor,
   type BridgeSpaceOrganizeResponse,
   type BridgeSpaceOrganizeResultItem,
   type ProjectEvent,
@@ -1267,7 +1268,7 @@ export class SandboxFilesDomain {
     project: Project
     files: SandboxFileDescriptor[]
     vault: { profile: VaultProfile; items: VaultItem[] } | null
-    externalRefs?: Array<Record<string, unknown>>
+    externalRefs?: BridgeExternalRefFileDescriptor[]
   }> {
     const project = await this.ctx.getProjectOrThrow(projectId)
     const files = (await this.listProjectFiles(projectId)).map((meta) => ({

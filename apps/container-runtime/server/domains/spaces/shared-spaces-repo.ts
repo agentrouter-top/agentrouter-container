@@ -477,9 +477,7 @@ export class SharedSpacesDomain {
     }
   }
 
-  async getProjectSpacesForBridge(projectId: string): Promise<
-    BridgeProjectSpacesResponse & { externalRefs?: Array<Record<string, unknown>> }
-  > {
+  async getProjectSpacesForBridge(projectId: string): Promise<BridgeProjectSpacesResponse> {
     const project = await this.ctx.getProjectOrThrow(projectId)
     const shared = await this.listSharedSpaces(project.subject)
     const projectFiles = await this.ctx.listProjectFiles(projectId)

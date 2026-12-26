@@ -91,7 +91,7 @@ export class CloudTextDomain {
     projectId: string,
     fileId: string,
     options: { startLine?: number; endLine?: number } = {},
-  ): Promise<BridgeSpaceReadTextResponse & { readOnly?: boolean }> {
+  ): Promise<BridgeSpaceReadTextResponse> {
     const project = await this.ctx.getProjectOrThrow(projectId)
 
     let scope: 'project' | 'shared_customer' | 'shared_studio' | 'external_ref' = 'project'

@@ -9,6 +9,7 @@ import type {
   BillingMemberStatus,
   BillingMode,
   BillingSubscription,
+  BridgeExternalRefFileDescriptor,
   CardResponseAction,
   ContainerDefinition,
   CreditAccount,
@@ -368,7 +369,7 @@ export interface StoreDomainContext {
     latestSeq: number,
     executorId?: string | null,
   ): Promise<void>
-  listBridgeExternalRefDescriptors?(projectId: string): Promise<Array<Record<string, unknown>>>
+  listBridgeExternalRefDescriptors?(projectId: string): Promise<BridgeExternalRefFileDescriptor[]>
   findMountedExternalRefFileById?(
     projectId: string,
     fileId: string,
