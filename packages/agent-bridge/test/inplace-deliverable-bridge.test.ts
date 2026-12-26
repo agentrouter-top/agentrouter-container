@@ -51,13 +51,23 @@ describe('PR #96 Bridge: Clean Versionless Deliverable Paths, Hostile Path Rejec
       'bad\0null.docx',
       'line\nbreak.docx',
       `${'a'.repeat(260)}.docx`,
+      'README.md',
+      'readme.md',
+      'deliverables/README.md',
+      'DELIVERABLES/readme.md',
     ]) {
       expect(() => sanitizeDeliverableRelativePath(hostile), `should reject ${JSON.stringify(hostile)}`).toThrow()
     }
 
-    for (const hostileName of ['', '..', '.', 'a/b.md', 'a\\b.md', '.ar-meta.json', 'C:x.md', 'x\0y.md']) {
+    for (const hostileName of ['', '..', '.', 'a/b.md', 'a\\b.md', '.ar-meta.json', 'C:x.md', 'x\0y.md', 'README.md', 'readme.md']) {
       expect(() => sanitizeDeliverableFilename(hostileName), `should reject filename ${JSON.stringify(hostileName)}`).toThrow()
     }
+    // Non-root subfolder README remains permitted when explicitly requested
+    expect(sanitizeDeliverableRelativePath('appendix/README.md')).toEqual({
+      remotePath: 'appendix/README.md',
+      filename: 'README.md',
+    })
+    expect(() => sanitizeDeliverableRelativePath('deliverables/', 'README.md')).toThrow()
   })
 
   it('container_publish_deliverables publishes at clean versionless root/subfolder paths, iterates in place in mock-server, and preserves fileId backward compatibility', async () => {
@@ -132,16 +142,53 @@ describe('PR #96 Bridge: Clean Versionless Deliverable Paths, Hostile Path Rejec
     expect(rootFile.version).toBe('v3.1')
     expect(rootFile.versionNum).toBe(2)
 
-    // Hostile relativePath is rejected BEFORE uploading
-    await expect(
-      publishTool.execute({
-        projectId: project.id,
-        version: 'v4.0',
-        title: 'Bad',
-        summary: 'Bad',
-        files: [{ localPath: localFile, relativePath: '../.ar-secret/evil.docx' }],
-      }),
-    ).rejects.toThrow(/traversal|Reserved|Unsafe/i)
+    // Hostile relativePath & pinned README.md are rejected BEFORE uploading
+    for (const badPath of ['../.ar-secret/evil.docx', 'README.md', 'deliverables/README.md']) {
+      await expect(
+        publishTool.execute({
+          projectId: project.id,
+          version: 'v4.0',
+          title: 'Bad',
+          summary: 'Bad',
+          files: [{ localPath: localFile, relativePath: badPath }],
+        }),
+      ).rejects.toThrow(/traversal|Reserved|Unsafe|Pinned project brief/i)
+    }
+
+    // Mock server rejects overwriting existing README.md and rejects deliverables/README.md unconditionally
+    const readmeInit = await fetch(`${baseUrl}/api/bridge/v1/projects/${project.id}/sandbox/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer brg_pr96_mock',
+        'X-Sandbox-Area': 'deliverables',
+        'X-Sandbox-Path': 'README.md',
+        'X-Sandbox-Filename': 'README.md',
+      },
+      body: Buffer.from('# Initial Brief', 'utf8'),
+    })
+    expect(readmeInit.status).toBe(201)
+    const readmeOverwrite = await fetch(`${baseUrl}/api/bridge/v1/projects/${project.id}/sandbox/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer brg_pr96_mock',
+        'X-Sandbox-Area': 'deliverables',
+        'X-Sandbox-Path': 'README.md',
+        'X-Sandbox-Filename': 'README.md',
+      },
+      body: Buffer.from('# Hijacked', 'utf8'),
+    })
+    expect(readmeOverwrite.status).toBe(400)
+    const readmePrefixed = await fetch(`${baseUrl}/api/bridge/v1/projects/${project.id}/sandbox/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer brg_pr96_mock',
+        'X-Sandbox-Area': 'deliverables',
+        'X-Sandbox-Path': 'deliverables/README.md',
+        'X-Sandbox-Filename': 'README.md',
+      },
+      body: Buffer.from('# Prefixed Hijack', 'utf8'),
+    })
+    expect(readmePrefixed.status).toBe(400)
   })
 
   it('embeds concise in-place deliverable & formal-vs-prep separation mindset in AGENTS.md and design-before-drafting SKILL.md', async () => {

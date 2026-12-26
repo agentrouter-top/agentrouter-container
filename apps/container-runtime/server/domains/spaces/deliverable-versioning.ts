@@ -72,7 +72,8 @@ export async function findActivePinnedReadmeTx(
 ): Promise<Record<string, unknown> | null> {
   const res = await client.query(
     `SELECT * FROM sandbox_files
-     WHERE project_id = $1 AND area = 'deliverables' AND LOWER(path) = 'readme.md'
+     WHERE project_id = $1 AND area = 'deliverables'
+       AND LOWER(path) IN ('readme.md', 'deliverables/readme.md')
        AND purged_at IS NULL AND deleted_at IS NULL
      ORDER BY created_at DESC
      LIMIT 1
@@ -347,6 +348,13 @@ export async function commitUploadedProjectFileTx(
   }
 
   if (input.isAgentDeliverableReadme) {
+    if (input.relativePath.toLowerCase() !== 'readme.md') {
+      throw new HttpError(
+        400,
+        'cannot_replace_readme',
+        '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+      )
+    }
     const existingReadme = await findActivePinnedReadmeTx(client, input.project.id)
     if (existingReadme) {
       throw new HttpError(

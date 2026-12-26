@@ -27,6 +27,7 @@ import {
   lockOpenProjectForWriteTx,
 } from './deliverable-versioning.ts'
 import { createProjectStorageQuotaError } from './sandbox-files-repo.ts'
+import { normalizeSafeUploadRelativePath, validateSafeNodeName } from './tree-crud-schemas.ts'
 import { isPinnedReadmeFile } from './tree-taxonomy.ts'
 
 export class CloudTextDomain {
@@ -163,6 +164,7 @@ export class CloudTextDomain {
     maxProjectStorageBytes?: number,
   ): Promise<BridgeSpaceWriteTextResponse> {
     const body = BridgeSpaceWriteTextRequestSchema.parse(rawBody)
+    const safePath = normalizeSafeUploadRelativePath(body.path)
     const data = Buffer.from(body.content, 'utf8')
     if (data.byteLength > maxFileBytes) {
       throw new HttpError(
@@ -173,7 +175,17 @@ export class CloudTextDomain {
     }
 
     const incomingSha256 = createHash('sha256').update(data).digest('hex')
-    const filename = body.filename || body.path.split('/').pop() || 'document.md'
+    const filename = validateSafeNodeName(
+      body.filename || safePath.split('/').pop() || 'document.md',
+      256,
+    )
+    if (body.area === 'deliverables' && safePath.toLowerCase() === 'deliverables/readme.md') {
+      throw new HttpError(
+        400,
+        'cannot_replace_readme',
+        '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+      )
+    }
     const mimeType = this.inferCloudTextMime(filename, body.mimeType)
     const writtenPaths: string[] = []
 
@@ -189,20 +201,9 @@ export class CloudTextDomain {
 
     try {
       result = await withTransaction(this.ctx.pool, async (client) => {
-        const { project, row: projectRow } = await lockOpenProjectForWriteTx(
-          this.ctx,
-          client,
-          projectId,
-        )
-        await assertReserveBulkWriteAllowedTx(
-          this.ctx,
-          client,
-          projectRow,
-          body.path,
-          data.byteLength,
-          agentLane,
-        )
-        const existingRow = await findActiveFileAtExactPathTx(client, project.id, body.area, body.path)
+        const { project, row: projectRow } = await lockOpenProjectForWriteTx(this.ctx, client, projectId)
+        await assertReserveBulkWriteAllowedTx(this.ctx, client, projectRow, safePath, data.byteLength, agentLane)
+        const existingRow = await findActiveFileAtExactPathTx(client, project.id, body.area, safePath)
 
         if (body.expectedSha256) {
           const actualSha = existingRow ? String(existingRow.sha256) : null
@@ -251,7 +252,7 @@ export class CloudTextDomain {
         if (
           existingRow &&
           body.area === 'deliverables' &&
-          !isPinnedReadmeFile({ filename, path: body.path })
+          !isPinnedReadmeFile({ filename, path: safePath })
         ) {
           const existingId = String(existingRow.id)
           const nextVerHint = Number(existingRow.version_num ?? 1) + 1
@@ -260,7 +261,7 @@ export class CloudTextDomain {
             projectId: project.id,
             area: 'deliverables',
             fileId: `${existingId}_v${nextVerHint}_${randomUUID().slice(0, 8)}`,
-            relativePath: body.path,
+            relativePath: safePath,
             data,
           })
           writtenPaths.push(stored.storageRelPath)
@@ -300,7 +301,7 @@ export class CloudTextDomain {
 
         if (
           existingRow &&
-          (body.area === 'working' || isPinnedReadmeFile({ filename, path: body.path }))
+          (body.area === 'working' || isPinnedReadmeFile({ filename, path: safePath }))
         ) {
           await assertProjectStorageDeltaTx(
             client,
@@ -317,7 +318,7 @@ export class CloudTextDomain {
             projectId: project.id,
             area: body.area,
             fileId: `${existingId}_${randomUUID().slice(0, 8)}`,
-            relativePath: body.path,
+            relativePath: safePath,
             data,
           })
           writtenPaths.push(stored.storageRelPath)
@@ -362,7 +363,7 @@ export class CloudTextDomain {
             projectId: project.id,
             area: body.area,
             fileId: newId,
-            relativePath: body.path,
+            relativePath: safePath,
             data,
           })
           writtenPaths.push(stored.storageRelPath)
@@ -379,7 +380,7 @@ export class CloudTextDomain {
               project.id,
               project.subject,
               body.area,
-              body.path,
+              safePath,
               filename,
               mimeType,
               stored.bytes,
@@ -470,11 +471,7 @@ export class CloudTextDomain {
 
     try {
       result = await withTransaction(this.ctx.pool, async (client) => {
-        const { project, row: projectRow } = await lockOpenProjectForWriteTx(
-          this.ctx,
-          client,
-          projectId,
-        )
+        const { project, row: projectRow } = await lockOpenProjectForWriteTx(this.ctx, client, projectId)
 
         const fileRes = await client.query(
           `SELECT * FROM sandbox_files
@@ -528,18 +525,14 @@ export class CloudTextDomain {
         const nextSha256 = createHash('sha256').update(nextData).digest('hex')
 
         const sourceArea = String(sourceRow.area) as SandboxArea
+        const validatedTargetPath = body.targetPath
+          ? normalizeSafeUploadRelativePath(body.targetPath)
+          : undefined
         const effectiveTargetPath =
           sourceArea === 'deliverables' || sourceArea === 'inputs'
-            ? (body.targetPath ?? `working-drafts/${sourceFilename}`)
+            ? (validatedTargetPath ?? `working-drafts/${sourceFilename}`)
             : String(sourceRow.path)
-        await assertReserveBulkWriteAllowedTx(
-          this.ctx,
-          client,
-          projectRow,
-          effectiveTargetPath,
-          nextData.byteLength,
-          agentLane,
-        )
+        await assertReserveBulkWriteAllowedTx(this.ctx, client, projectRow, effectiveTargetPath, nextData.byteLength, agentLane)
         let file: SandboxFile
         let forkedFromArea: SandboxArea | null = null
         let oldStorageRelPath: string | null = null
@@ -554,9 +547,8 @@ export class CloudTextDomain {
             )
           }
           forkedFromArea = sourceArea
-          const draftPath = SafeRelativePathSchema.parse(
-            body.targetPath ?? `working-drafts/${sourceFilename}`,
-          )
+          const draftPath =
+            validatedTargetPath ?? SafeRelativePathSchema.parse(`working-drafts/${sourceFilename}`)
           const draftVersion = body.version ?? `draft:${String(sourceRow.id)}`
 
           const existingDraftRes = await client.query(

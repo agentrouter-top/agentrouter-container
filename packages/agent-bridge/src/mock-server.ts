@@ -1451,7 +1451,33 @@ export class InMemoryContainerServer {
         throw new HttpFailure(400, 'sha256_mismatch', 'Uploaded payload SHA-256 does not match header')
       }
       const nextVersion = versionHeader ? decodeURIComponent(versionHeader) : undefined
-      const isPinnedReadme = area === 'deliverables' && relPath.toLowerCase() === 'readme.md'
+      const lowerRelPath = relPath.toLowerCase()
+      const isPinnedReadme =
+        area === 'deliverables' &&
+        (lowerRelPath === 'readme.md' || lowerRelPath === 'deliverables/readme.md')
+      if (isPinnedReadme) {
+        if (lowerRelPath !== 'readme.md') {
+          throw new HttpFailure(
+            400,
+            'cannot_replace_readme',
+            'Pinned project brief README.md cannot be overwritten via deliverable upload',
+          )
+        }
+        const existingReadme = [...this.files.values()].find(
+          (f) =>
+            f.meta.projectId === project.id &&
+            f.meta.area === 'deliverables' &&
+            (f.meta.path.toLowerCase() === 'readme.md' ||
+              f.meta.path.toLowerCase() === 'deliverables/readme.md'),
+        )
+        if (existingReadme) {
+          throw new HttpFailure(
+            400,
+            'cannot_replace_readme',
+            'Pinned project brief README.md cannot be overwritten via deliverable upload',
+          )
+        }
+      }
       if (area === 'deliverables' && !isPinnedReadme) {
         const existing = [...this.files.values()].find(
           (f) => f.meta.projectId === project.id && f.meta.area === 'deliverables' && f.meta.path === relPath,

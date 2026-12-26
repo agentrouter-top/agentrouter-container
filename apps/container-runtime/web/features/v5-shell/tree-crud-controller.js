@@ -233,6 +233,10 @@ export function createTreeCrudController({
       onRollback: async (target, versionRow) => {
         try {
           const res = await apiClient.rollbackFileVersion(pid, target.id, versionRow.id)
+          if (res?.unchanged) {
+            onShowToast?.(`文件内容与 ${versionRow.versionLabel || `v${versionRow.versionNum}`} 完全一致，无需回滚`, 'info', 2600)
+            return
+          }
           await refreshTreeData(pid)
           const nextVer = Number(res?.newVersionNum || res?.file?.versionNum || 2)
           dispatchWinEvent('xuzhang:v5-file-replaced', {

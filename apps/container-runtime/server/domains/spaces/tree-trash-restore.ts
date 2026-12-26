@@ -369,6 +369,7 @@ export async function restoreProjectTrash(
     )
 
     const activeSiblingNames = new Map<string, Set<string>>()
+    const activeAreaFileNames = new Map<string, Set<string>>()
     const activeFolderLowerPaths = new Set<string>()
     const recordOccupied = (bucket: LifecycleBucket, relPath: string) => {
       const { parentDir, name } = splitParentAndName(relPath)
@@ -380,6 +381,16 @@ export async function restoreProjectTrash(
       }
       set.add(name.toLowerCase())
     }
+    const recordAreaFileOccupied = (area: string, relPath: string) => {
+      const { parentDir, name } = splitParentAndName(relPath)
+      const key = `${area.toLowerCase()}::${parentDir.toLowerCase()}`
+      let set = activeAreaFileNames.get(key)
+      if (!set) {
+        set = new Set<string>()
+        activeAreaFileNames.set(key, set)
+      }
+      set.add(name.toLowerCase())
+    }
 
     for (const r of activeFoldersRes.rows) {
       const b = String(r.lifecycle_bucket) as LifecycleBucket
@@ -388,15 +399,21 @@ export async function restoreProjectTrash(
       recordOccupied(b, p)
     }
     for (const r of activeFilesRes.rows) {
+      const rawPath = String(r.path)
+      const normPath = normalizePathWithoutAreaPrefix(rawPath)
+      recordAreaFileOccupied(String(r.area), rawPath)
+      if (normPath !== rawPath) {
+        recordAreaFileOccupied(String(r.area), normPath)
+      }
       const b = resolveEffectiveBucket({
         area: String(r.area),
-        path: String(r.path),
+        path: rawPath,
         filename: String(r.filename),
         mimeType: String(r.mime_type),
         lifecycleBucket: r.lifecycle_bucket ? String(r.lifecycle_bucket) : null,
       })
       if (!b) continue
-      recordOccupied(b, normalizePathWithoutAreaPrefix(String(r.path)))
+      recordOccupied(b, normPath)
     }
 
     const renamedItems: Array<{ from: string; to: string }> = []
@@ -468,8 +485,13 @@ export async function restoreProjectTrash(
         }
       }
 
+      const fileArea = String(fRow.area)
       const { parentDir, name } = splitParentAndName(desiredPath)
-      const siblings = activeSiblingNames.get(`${bucket}::${parentDir.toLowerCase()}`) ?? new Set<string>()
+      const bucketSiblings = activeSiblingNames.get(`${bucket}::${parentDir.toLowerCase()}`)
+      const areaSiblings = activeAreaFileNames.get(`${fileArea.toLowerCase()}::${parentDir.toLowerCase()}`)
+      const siblings = new Set<string>()
+      if (bucketSiblings) for (const s of bucketSiblings) siblings.add(s)
+      if (areaSiblings) for (const s of areaSiblings) siblings.add(s)
       const resolvedName = generateUniqueSiblingName(name, siblings, 'restore', false)
       const finalPath = joinRelativePath(parentDir, resolvedName)
 
@@ -493,6 +515,7 @@ export async function restoreProjectTrash(
         [String(fRow.id), project.id, bucket, finalPath, resolvedName],
       )
       recordOccupied(bucket, finalPath)
+      recordAreaFileOccupied(fileArea, finalPath)
       restoredFileIds.push(String(fRow.id))
       if (!firstFileForEvent) firstFileForEvent = { ...fRow, filename: resolvedName }
     }
