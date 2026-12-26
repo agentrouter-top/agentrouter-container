@@ -254,7 +254,9 @@
   color: var(--v5-indigo, #5B4D96);
   flex-shrink: 0;
 }
-.v5-shimmer-box { position: relative; min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #777388; font-size: 11.2px; }
+.v5-shimmer-box { position: relative; min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #777388; font-size: 11.2px; font-variant-numeric: tabular-nums; }
+.v5-p-row.v5-p-live-anchor { min-height: 17px; }
+.v5-p-row.v5-p-live-anchor .v5-shimmer-txt { font-variant-numeric: tabular-nums; }
 .v5-shimmer-sheen {
   position: absolute;
   top: 0;
@@ -351,7 +353,7 @@
 .v5-hb-block.is-collapsed { max-height: 0; opacity: 0; margin-bottom: 0; pointer-events: none; }
 .v5-hb-top { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 7px; }
 .v5-hb-braille { font-family: var(--v5-font-mono, var(--font-mono)); font-size: 13.8px; font-weight: 700; line-height: 1; color: var(--v5-indigo, #5B4D96); text-align: center; user-select: none; }
-.v5-hb-msg { font-size: 12.2px; font-weight: 600; color: var(--v5-ink, #151320); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.v5-hb-msg { font-size: 12.2px; font-weight: 600; color: var(--v5-ink, #151320); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .v5-hb-sec { font-family: var(--v5-font-mono, var(--font-mono)); font-variant-numeric: tabular-nums; font-size: 11.2px; font-weight: 650; color: var(--v5-indigo-deep, #3D3073); }
 .v5-hb-tip-row { position: relative; margin-top: 2px; padding-left: 2px; display: flex; align-items: center; gap: 5px; height: 18px; font-size: 11.4px; color: var(--v5-ink-muted, #76718B); overflow: hidden; }
 .v5-hb-branch { font-family: var(--v5-font-mono, var(--font-mono)); color: var(--v5-amber, #B47120); font-weight: 700; flex-shrink: 0; line-height: 18px; }

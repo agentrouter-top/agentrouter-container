@@ -17,6 +17,8 @@ import type { CliActionCategory } from './types.ts'
 export type TurnTraceRowKind =
   | 'thought'
   | 'read'
+  | 'command'
+  | 'search'
   | 'write'
   | 'tool'
   | 'spawn'
@@ -28,6 +30,16 @@ export type TurnTraceRowKind =
   | 'elided'
 
 export type TurnTraceRowStatus = 'running' | 'done' | 'waiting' | 'failed' | 'elided'
+
+export interface TurnTraceStats {
+  total: number
+  read: number
+  command: number
+  search: number
+  write: number
+  collab: number
+  other: number
+}
 
 export interface TurnTraceSourceEntry {
   id: string
@@ -70,6 +82,7 @@ export interface TurnTraceDisplayRow {
 export interface TurnTraceWirePayload {
   v: 1
   turnKey: string
+  stats?: TurnTraceStats
   rows: TurnTraceDisplayRow[]
 }
 
@@ -77,6 +90,16 @@ const SUPPRESSED_WRAPPER_TOOLS = new Set([
   'container_post_message',
   'container_post_card',
   'update_steps',
+])
+
+const COMMAND_TOOLS = new Set(['run_command', 'bash', 'shell', 'run_workflow'])
+
+const SEARCH_TOOLS = new Set([
+  'container_space_list',
+  'grep_search',
+  'find_by_name',
+  'search_web',
+  'web_search',
 ])
 
 const WRITE_TOOLS = new Set([
@@ -95,6 +118,8 @@ const WRITE_TOOLS = new Set([
 const COALESCABLE_KINDS = new Set<Exclude<TurnTraceRowKind, 'elided'>>([
   'thought',
   'read',
+  'command',
+  'search',
   'write',
   'tool',
   'spawn',
@@ -132,9 +157,9 @@ export function isSuppressedTraceTool(
 }
 
 /**
- * Classify a CLI / MCP tool call into one of the 10 rich canonical trace kinds
- * (`thought`, `read`, `write`, `tool`, `spawn`, `message_subagent`, `wait_subagent`,
- * `canvas_focus`, `feedback`, `cron`), stripping namespace/MCP prefixes first.
+ * Classify a CLI / MCP tool call into one of the 12 rich canonical trace kinds
+ * (`thought`, `read`, `command`, `search`, `write`, `tool`, `spawn`, `message_subagent`,
+ * `wait_subagent`, `canvas_focus`, `feedback`, `cron`), stripping namespace/MCP prefixes first.
  */
 export function classifyTurnTraceKind(
   toolName: string | null | undefined,
@@ -143,12 +168,50 @@ export function classifyTurnTraceKind(
 ): Exclude<TurnTraceRowKind, 'elided'> {
   const unwrapped = unwrapMcpToolCall(toolName, args)
   const normalized = normalizeCliToolName(unwrapped.toolName)
+  if (COMMAND_TOOLS.has(normalized)) return 'command'
+  if (SEARCH_TOOLS.has(normalized)) return 'search'
+  if (WRITE_TOOLS.has(normalized)) return 'write'
   const procKind = resolveProcessEventKind(normalized, unwrapped.args)
   if (procKind) return procKind
-  if (WRITE_TOOLS.has(normalized) || fallbackCategory === 'write') return 'write'
-  if (fallbackCategory === 'read' || fallbackCategory === 'search') return 'read'
+  if (fallbackCategory === 'command') return 'command'
+  if (fallbackCategory === 'search') return 'search'
+  if (fallbackCategory === 'write') return 'write'
+  if (fallbackCategory === 'read') return 'read'
   if (fallbackCategory === 'team') return 'spawn'
   return 'tool'
+}
+
+/**
+ * Compute monotonic multi-dimension effort counters across ALL raw non-thought actions in a turn
+ * (including rows folded into middle-elision).
+ */
+export function computeTurnTraceStats(
+  entries: readonly TurnTraceSourceEntry[],
+): TurnTraceStats {
+  let read = 0
+  let command = 0
+  let search = 0
+  let write = 0
+  let collab = 0
+  let other = 0
+  for (const e of entries) {
+    if (!e || !e.id || e.kind === 'thought') continue
+    if (e.kind === 'read') read += 1
+    else if (e.kind === 'command') command += 1
+    else if (e.kind === 'search') search += 1
+    else if (e.kind === 'write') write += 1
+    else if (
+      e.kind === 'spawn' ||
+      e.kind === 'message_subagent' ||
+      e.kind === 'wait_subagent'
+    ) {
+      collab += 1
+    } else {
+      other += 1
+    }
+  }
+  const total = read + command + search + write + collab + other
+  return { total, read, command, search, write, collab, other }
 }
 
 /**
@@ -323,7 +386,9 @@ function mergeGroup(group: readonly WorkingItem[]): WorkingItem {
   } else {
     groupedCtx = formatConciseTargets(allTargets, 3)
     if (kind === 'read') verb = `查阅了 ${totalRawCount} 份文件`
-    else if (kind === 'write') verb = `修订了 ${totalRawCount} 份文件`
+    else if (kind === 'command') verb = `执行了 ${totalRawCount} 条命令`
+    else if (kind === 'search') verb = `检索了 ${totalRawCount} 次资料`
+    else if (kind === 'write') verb = `修订了 ${totalRawCount} 处文稿`
     else if (kind === 'tool') verb = `执行了 ${totalRawCount} 项操作`
     else if (kind === 'spawn') {
       const roleLike = allTargets.length === 0 || allTargets.some(isRoleLikeLabel)
@@ -431,6 +496,28 @@ export function compactTurnTraceRows(
     }
   }
 
+  // Step 1b: Strict chronological auto-finalize — if an earlier `thought` is still `running`
+  // when ANY subsequent tool/action (`feedback`, `canvas_focus`, `read`, `command`, etc.)
+  // has already started or completed after it, finalize that earlier thought (`status: 'done'`)
+  // so a spinning thought NEVER sits above a completed action inside `turn_trace.rows`.
+  for (let i = 0; i < normalized.length - 1; i += 1) {
+    const cur = normalized[i]!
+    if (cur.kind !== 'thought' || cur.status !== 'running') continue
+    const laterAction = normalized.slice(i + 1).find((later) => later.kind !== 'thought')
+    if (!laterAction) continue
+    cur.status = 'done'
+    if (!cur.verb || cur.verb === '正在思考') {
+      cur.verb = '思考了'
+    }
+    if (cur.durationMs === null && cur.startedAt && laterAction.startedAt) {
+      const sMs = Date.parse(cur.startedAt)
+      const eMs = Date.parse(laterAction.startedAt)
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
+        cur.durationMs = Math.round(eMs - sMs)
+      }
+    }
+  }
+
   // Step 2: Consecutive same-kind coalescing (preserving pinned rows untouched)
   let items = coalesceAdjacent(normalized)
 
@@ -469,6 +556,8 @@ export function compactTurnTraceRows(
           }
         }
         const readCnt = counts.read ?? 0
+        const cmdCnt = counts.command ?? 0
+        const searchCnt = counts.search ?? 0
         const writeCnt = counts.write ?? 0
         const collabCnt =
           (counts.spawn ?? 0) + (counts.message_subagent ?? 0) + (counts.wait_subagent ?? 0)
@@ -476,13 +565,15 @@ export function compactTurnTraceRows(
         const thoughtCnt = counts.thought ?? 0
 
         const parts: string[] = []
-        if (readCnt > 0) parts.push(`${readCnt} 次查阅`)
-        if (writeCnt > 0) parts.push(`${writeCnt} 次修订`)
-        if (collabCnt > 0) parts.push(`${collabCnt} 次协作`)
-        if (toolCnt > 0) parts.push(`${toolCnt} 项操作`)
-        if (thoughtCnt > 0) parts.push(`${thoughtCnt} 次思考`)
+        if (readCnt > 0) parts.push(`查阅 ${readCnt} 份`)
+        if (cmdCnt > 0) parts.push(`命令 ${cmdCnt} 条`)
+        if (searchCnt > 0) parts.push(`检索 ${searchCnt} 次`)
+        if (writeCnt > 0) parts.push(`修订 ${writeCnt} 处`)
+        if (collabCnt > 0) parts.push(`协作 ${collabCnt} 项`)
+        if (toolCnt > 0) parts.push(`操作 ${toolCnt} 项`)
+        if (thoughtCnt > 0) parts.push(`思考 ${thoughtCnt} 次`)
 
-        const summary = `… 省略中间 ${totalRawActions} 项操作（${parts.join('、')}）…`
+        const summary = `… 省略中间 ${totalRawActions} 项操作（${parts.join(' · ')}）…`
         const elidedRow: TurnTraceDisplayRow = {
           id: `elided_${turnKey || head[0]?.id || 'turn'}_${totalRawActions}`,
           kind: 'elided',
@@ -492,17 +583,25 @@ export function compactTurnTraceRows(
           verb: '',
           summary,
         }
-        return [
+        const assembled = [
           ...head.map(toDisplayRow),
           elidedRow,
           ...middlePinned.map(toDisplayRow),
           ...tail.map(toDisplayRow),
         ]
+        return [
+          ...assembled.filter((r) => r.status !== 'running'),
+          ...assembled.filter((r) => r.status === 'running'),
+        ]
       }
     }
   }
 
-  return items.map(toDisplayRow)
+  const display = items.map(toDisplayRow)
+  return [
+    ...display.filter((r) => r.status !== 'running'),
+    ...display.filter((r) => r.status === 'running'),
+  ]
 }
 
 /**
@@ -551,19 +650,26 @@ export class TurnTraceCompactor {
     return compactTurnTraceRows(this.getSourceEntries(), this.turnKey)
   }
 
+  getStats(): TurnTraceStats {
+    return computeTurnTraceStats(this.getSourceEntries())
+  }
+
   buildWirePayload(): TurnTraceWirePayload {
+    const entries = this.getSourceEntries()
     return {
       v: 1,
       turnKey: this.turnKey,
-      rows: this.getRows(),
+      stats: computeTurnTraceStats(entries),
+      rows: compactTurnTraceRows(entries, this.turnKey),
     }
   }
 
   computeDigest(payload: TurnTraceWirePayload = this.buildWirePayload()): string {
     return createHash('sha256')
       .update(
-        JSON.stringify(
-          payload.rows.map((r) => [
+        JSON.stringify({
+          stats: payload.stats ?? null,
+          rows: payload.rows.map((r) => [
             r.id,
             r.kind,
             r.status,
@@ -575,7 +681,7 @@ export class TurnTraceCompactor {
             r.section ?? '',
             r.page ?? null,
           ]),
-        ),
+        }),
       )
       .digest('hex')
       .slice(0, 16)
@@ -605,7 +711,12 @@ export function serializeTurnTracePayload(
   maxBytes = DEFAULT_MAX_WIRE_BYTES,
 ): string {
   const encode = (rows: TurnTraceDisplayRow[]) =>
-    JSON.stringify({ v: 1, turnKey: payload.turnKey, rows })
+    JSON.stringify({
+      v: 1,
+      turnKey: payload.turnKey,
+      ...(payload.stats ? { stats: payload.stats } : {}),
+      rows,
+    })
 
   let json = encode(payload.rows)
   if (Buffer.byteLength(json, 'utf8') <= maxBytes) return json

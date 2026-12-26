@@ -7,6 +7,10 @@
 
 import * as api from '../../modules/api.js'
 import {
+  formatEffortStatsSummary,
+  normalizeTurnTraceStats,
+} from '../../kit/elements/cli-activity-stream.js'
+import {
   enqueueQueuedMessage,
   getChatProjectId,
   getQueuedMessagesForProject,
@@ -49,42 +53,138 @@ function hasRunningProcessRow(rowsById, turnTracesById) {
   return false
 }
 
-function deriveHeartbeatMessage(s = state) {
-  const runningTraceRows = collectRunningTraceRows(s.s2dTurnTracesById)
-  if (runningTraceRows.length > 0) {
-    const row = runningTraceRows[runningTraceRows.length - 1]
-    const ctx = row.summary || row.target || ''
-    if (ctx) return `${row.verb || '正在处理'} · ${ctx}`
-    if (row.verb) return `${row.verb}…`
+function deriveActiveTurnStats(s = state) {
+  const traces = s?.s2dTurnTracesById
+  if (!traces || typeof traces !== 'object') return null
+  const list = Object.values(traces).filter(Boolean)
+  if (list.length === 0) return null
+
+  // 1. Prefer any trace that explicitly has a running row (latest by seq)
+  const runningTraces = list.filter(
+    (t) => Array.isArray(t.rows) && t.rows.some((r) => r && r.status === 'running'),
+  )
+  if (runningTraces.length > 0) {
+    runningTraces.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0))
+    const latestRunning = runningTraces[runningTraces.length - 1]
+    return normalizeTurnTraceStats(latestRunning?.stats)
   }
+
+  // 2. Otherwise match the trace belonging to the current in-flight turn (after latest customer msg)
+  const events = Array.isArray(s.events) ? s.events : []
+  let lastCustomerSeq = -1
+  let lastAgentTextSeq = -1
+  for (const evt of events) {
+    if (!evt || typeof evt !== 'object') continue
+    const seq = Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : 0
+    if (evt.payload?.kind === 'text') {
+      if (evt.actor?.role === 'customer' && seq >= lastCustomerSeq) {
+        lastCustomerSeq = seq
+      } else if (evt.actor?.role === 'agent' && seq >= lastAgentTextSeq) {
+        lastAgentTextSeq = seq
+      }
+    }
+  }
+  if (lastCustomerSeq >= 0 && lastCustomerSeq <= lastAgentTextSeq) {
+    return null
+  }
+  const eligible = list.filter((t) => {
+    const tSeq = Number.isFinite(Number(t.seq)) ? Number(t.seq) : 0
+    if (lastCustomerSeq > 0 && tSeq > 0 && tSeq < lastCustomerSeq) return false
+    return Boolean(t.stats && Number(t.stats.total) > 0)
+  })
+  if (eligible.length === 0) return null
+  eligible.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0))
+  return normalizeTurnTraceStats(eligible[eligible.length - 1]?.stats)
+}
+
+function isGapRunningRow(row) {
+  return Boolean(row && /^gap_/i.test(String(row.eventId || row.id || '')))
+}
+
+function deriveHeartbeatMessage(s = state, activeStats = deriveActiveTurnStats(s)) {
+  const runningTraceRows = collectRunningTraceRows(s.s2dTurnTracesById)
+  const latestRunningTrace =
+    runningTraceRows.length > 0 ? runningTraceRows[runningTraceRows.length - 1] : null
+
+  let latestRunningLegacy = null
   const order = Array.isArray(s.s2dProcessRowOrder) ? s.s2dProcessRowOrder : []
   for (let i = order.length - 1; i >= 0; i -= 1) {
     const row = s.s2dProcessRowsById?.[order[i]]
     if (row && row.status === 'running') {
-      const ctx = row.summary || row.target || ''
-      if (ctx) return `${row.verb || '正在处理'} · ${ctx}`
-      if (row.verb) return `${row.verb}…`
+      latestRunningLegacy = row
+      break
     }
+  }
+
+  const activeRow = latestRunningTrace || latestRunningLegacy
+  const effortSummary = formatEffortStatsSummary(activeStats)
+
+  if (effortSummary) {
+    const prefixVerb =
+      activeRow && !isGapRunningRow(activeRow) && activeRow.verb
+        ? activeRow.verb
+        : '正在推进'
+    return `${prefixVerb} · ${effortSummary}`
+  }
+
+  if (activeRow) {
+    const ctx = activeRow.summary || activeRow.target || ''
+    if (ctx) return `${activeRow.verb || '正在处理'} · ${ctx}`
+    if (activeRow.verb) return `${activeRow.verb}…`
   }
   if (s.studioStatus?.currentTaskSummary) {
     return String(s.studioStatus.currentTaskSummary)
   }
-  return '正在推进当前任务…'
+  return '正在梳理上下文与需求…'
 }
 
 function deriveHeartbeatStartTime(s = state) {
+  const candidates = []
+  const pushValid = (iso) => {
+    if (typeof iso === 'string' && iso.trim() && Number.isFinite(Date.parse(iso))) {
+      candidates.push({ iso: iso.trim(), ms: Date.parse(iso) })
+    }
+  }
+
+  pushValid(s.coordinatorReceiptState?.startedAt)
+  if (s.studioStatus?.state === 'running') {
+    pushValid(s.studioStatus?.startedAt)
+  }
+
+  // If the latest customer turn has not yet received a substantive agent reply,
+  // its `createdAt` anchors the true continuous turn timer across mid-turn reloads!
+  const events = Array.isArray(s.events) ? s.events : []
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const evt = events[i]
+    if (!evt || typeof evt !== 'object') continue
+    if (evt.payload?.kind === 'text' && evt.actor?.role === 'agent') break
+    if (evt.payload?.kind === 'text' && evt.actor?.role === 'customer') {
+      pushValid(evt.createdAt)
+      break
+    }
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => a.ms - b.ms)
+    return candidates[0].iso
+  }
+
   const runningTraceRows = collectRunningTraceRows(s.s2dTurnTracesById)
   for (const row of runningTraceRows) {
-    if (row.startedAt) return row.startedAt
+    pushValid(row.startedAt)
   }
   const order = Array.isArray(s.s2dProcessRowOrder) ? s.s2dProcessRowOrder : []
   for (let i = 0; i < order.length; i += 1) {
     const row = s.s2dProcessRowsById?.[order[i]]
-    if (row && row.status === 'running' && row.startedAt) {
-      return row.startedAt
+    if (row && row.status === 'running') {
+      pushValid(row.startedAt)
     }
   }
-  return s.coordinatorReceiptState?.startedAt || s.studioStatus?.startedAt || null
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => a.ms - b.ms)
+    return candidates[0].iso
+  }
+  return null
 }
 
 function dispatchXuZhangEvent(win, name, detail) {
@@ -149,6 +249,7 @@ export function createV5StreamDock({
   }
 
   let wasRunning = false
+  let activeTurnStartedAtIso = null
   let userStoppedTurn = false
   let drainingQueue = false
   let lastProjectId = getChatProjectId(state)
@@ -449,12 +550,25 @@ export function createV5StreamDock({
       lastProjectId = pid
       userStoppedTurn = false
       wasRunning = false
+      activeTurnStartedAtIso = null
     }
 
     const running = isEngineRunning()
-    const queued = getQueuedMessagesForProject(pid, state.queuedMessages)
+    if (running && !activeTurnStartedAtIso) {
+      const candidate = deriveHeartbeatStartTime(state)
+      activeTurnStartedAtIso =
+        candidate && Number.isFinite(Date.parse(candidate))
+          ? candidate
+          : new Date(nowFn()).toISOString()
+    } else if (!running) {
+      activeTurnStartedAtIso = null
+    }
 
-    // Sync S2-D pure-white stream (pre-folded `turn_trace` primary + legacy in-place process rows)
+    const queued = getQueuedMessagesForProject(pid, state.queuedMessages)
+    const activeStats = running ? deriveActiveTurnStats(state) : null
+    const heartbeatMessage = deriveHeartbeatMessage(state, activeStats)
+
+    // Sync S2-D pure-white stream (pre-folded `turn_trace` primary + always-alive pure-animation anchor)
     s2dStream?.sync({
       projectId: pid,
       events: state.events,
@@ -462,13 +576,17 @@ export function createV5StreamDock({
       processRowOrder: state.s2dProcessRowOrder,
       turnTracesById: state.s2dTurnTracesById,
       failedMessages: getFailedMessages(),
+      isRunning: running,
+      turnStartedAt: activeTurnStartedAtIso,
+      activeStats,
+      activeHeadline: heartbeatMessage,
     })
 
     // Sync Layer 2a: Heartbeat + T1 Rotating Tips (running ONLY -> collapses to 0px when settled)
     heartbeat?.update({
       running,
-      message: deriveHeartbeatMessage(state),
-      startedAt: deriveHeartbeatStartTime(state),
+      message: heartbeatMessage,
+      startedAt: activeTurnStartedAtIso,
     })
 
     // Sync Layer 2b: Q3 Queue

@@ -708,6 +708,8 @@ export const V5_VALID_PRIMITIVES = new Set(['swarm', 'teamwork', 'agent', 'cron'
 export const V5_VALID_PROCESS_KINDS = new Set([
   'thought',
   'read',
+  'command',
+  'search',
   'write',
   'tool',
   'spawn',
@@ -1036,14 +1038,26 @@ function normalizeV5ProcessKind(rawKind, fallbackTaskType = '') {
   if (V5_VALID_PROCESS_KINDS.has(k)) return k
   if (k === 'cli_thought') return 'thought'
   if (k === 'write' || k === 'edit') return 'write'
-  if (k === 'command' || k === 'analyze' || k === 'tool') return 'tool'
-  if (k === 'read' || k === 'search') return 'read'
+  if (k === 'analyze' || k === 'tool') return 'tool'
   if (k === 'team') return 'spawn'
   const fb = String(fallbackTaskType || '').trim().toLowerCase()
   if (fb === 'cli_thought') return 'thought'
   if (fb === 'canvas_focus') return 'canvas_focus'
   if (fb === 'feedback') return 'feedback'
   return 'read'
+}
+
+function normalizeV5TurnTraceStats(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const read = Math.max(0, Math.floor(Number(raw.read) || 0))
+  const command = Math.max(0, Math.floor(Number(raw.command) || 0))
+  const search = Math.max(0, Math.floor(Number(raw.search) || 0))
+  const write = Math.max(0, Math.floor(Number(raw.write) || 0))
+  const collab = Math.max(0, Math.floor(Number(raw.collab) || 0))
+  const other = Math.max(0, Math.floor(Number(raw.other) || 0))
+  const sum = read + command + search + write + collab + other
+  const total = Math.max(sum, Math.floor(Number(raw.total) || 0))
+  return { total, read, command, search, write, collab, other }
 }
 
 function normalizeV5ProcessStatus(rawStatus) {
@@ -1058,7 +1072,9 @@ function defaultV5ProcessVerb(kind, status) {
   const table = {
     thought: { running: '正在思考', done: '思考了', waiting: '思考受阻', failed: '思考已中断' },
     read: { running: '正在查阅文件', done: '查阅了文件', waiting: '等待文件就绪', failed: '查阅文件异常' },
-    write: { running: '正在修订文档', done: '修订了文件', waiting: '等待文档落盘', failed: '修订文档失败' },
+    command: { running: '正在执行命令', done: '执行了命令', waiting: '等待命令完成', failed: '命令执行异常' },
+    search: { running: '正在检索资料', done: '检索了资料', waiting: '等待检索就绪', failed: '检索资料异常' },
+    write: { running: '正在修订文稿', done: '修订了文稿', waiting: '等待文稿落盘', failed: '修订文稿失败' },
     tool: { running: '正在执行操作', done: '执行了操作', waiting: '等待操作完成', failed: '执行操作异常' },
     spawn: { running: '正在派出专才', done: '派出了专才', waiting: '专才排队中', failed: '专才启动失败' },
     message_subagent: { running: '正在联络专才', done: '已联络专才', waiting: '等待专才读取', failed: '联络专才超时' },
@@ -1408,10 +1424,12 @@ export function hydrateV5EventIntoState(evt, s = state) {
     if (!s.s2dTurnTracesById || typeof s.s2dTurnTracesById !== 'object') {
       s.s2dTurnTracesById = {}
     }
+    const stats = normalizeV5TurnTraceStats(parsed.stats || p.stats)
     s.s2dTurnTracesById[traceId] = {
       traceId,
       turnKey,
       rows: normalizedRows,
+      ...(stats ? { stats } : {}),
       updatedAt: createdAt,
       seq,
     }

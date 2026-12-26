@@ -8,7 +8,9 @@ import {
   createS2dProcessRow,
   decodeV5ProcessEvent,
   decodeV5TurnTraceEvent,
+  formatEffortStatsSummary,
   formatProcessDuration,
+  normalizeTurnTraceStats,
   patchS2dProcessRow,
   sanitizeActivityText,
 } from '../../kit/elements/cli-activity-stream.js'
@@ -18,6 +20,14 @@ import { createAttachmentIconSvg, createEl, getDocument } from './dom-svg.js'
 
 const COLD_WELCOME_COPY =
   '你好，可以直接告诉我你想启动什么项目——不需要先传资料；手头有现成文件也可以随时拖进左侧「个人空间」。'
+
+export const LIVE_ANCHOR_PHASE_MS = 4500
+export const LIVE_ANCHOR_PHASES = Object.freeze([
+  '正在梳理上下文与需求…',
+  '正在推演分析与执行路径…',
+  '正在核对项目资料与脉络…',
+  '正在整理阶段性结论…',
+])
 
 function isSafeHref(rawHref) {
   const href = String(rawHref || '').trim()
@@ -251,6 +261,8 @@ export function renderEditorialMarkdown(containerEl, rawText, doc) {
 const COALESCABLE_PROCESS_KINDS = new Set([
   'thought',
   'read',
+  'command',
+  'search',
   'write',
   'tool',
   'spawn',
@@ -373,8 +385,12 @@ function mergeCompactGroup(group) {
     groupedCtx = formatConciseTargetList(allTargets, 3)
     if (kind === 'read') {
       verb = `查阅了 ${totalRawCount} 份文件`
+    } else if (kind === 'command') {
+      verb = `执行了 ${totalRawCount} 条命令`
+    } else if (kind === 'search') {
+      verb = `检索了 ${totalRawCount} 次资料`
     } else if (kind === 'write') {
-      verb = `修订了 ${totalRawCount} 份文件`
+      verb = `修订了 ${totalRawCount} 处文稿`
     } else if (kind === 'tool') {
       verb = `执行了 ${totalRawCount} 项操作`
     } else if (kind === 'spawn') {
@@ -492,6 +508,8 @@ export function compactS2dProcessRows(rows) {
           }
         }
         const readCnt = counts.read || 0
+        const cmdCnt = counts.command || 0
+        const searchCnt = counts.search || 0
         const writeCnt = counts.write || 0
         const collabCnt =
           (counts.spawn || 0) + (counts.message_subagent || 0) + (counts.wait_subagent || 0)
@@ -499,13 +517,15 @@ export function compactS2dProcessRows(rows) {
         const thoughtCnt = counts.thought || 0
 
         const parts = []
-        if (readCnt > 0) parts.push(`${readCnt} 次查阅`)
-        if (writeCnt > 0) parts.push(`${writeCnt} 次修订`)
-        if (collabCnt > 0) parts.push(`${collabCnt} 次协作`)
-        if (toolCnt > 0) parts.push(`${toolCnt} 项操作`)
-        if (thoughtCnt > 0) parts.push(`${thoughtCnt} 次思考`)
+        if (readCnt > 0) parts.push(`查阅 ${readCnt} 份`)
+        if (cmdCnt > 0) parts.push(`命令 ${cmdCnt} 条`)
+        if (searchCnt > 0) parts.push(`检索 ${searchCnt} 次`)
+        if (writeCnt > 0) parts.push(`修订 ${writeCnt} 处`)
+        if (collabCnt > 0) parts.push(`协作 ${collabCnt} 项`)
+        if (toolCnt > 0) parts.push(`操作 ${toolCnt} 项`)
+        if (thoughtCnt > 0) parts.push(`思考 ${thoughtCnt} 次`)
 
-        const elidedText = `省略中间 ${totalRawActions} 项操作（${parts.join('、')}）…`
+        const elidedText = `省略中间 ${totalRawActions} 项操作（${parts.join(' · ')}）…`
         const elidedRow = {
           eventId: `elided_${head[0]?.eventId || 'rail'}_${totalRawActions}`,
           turnKey: head[0]?.turnKey || '',
@@ -541,9 +561,89 @@ function sameChildElements(parent, desired) {
 }
 
 function reconcileChildren(parent, desired) {
-  if (!sameChildElements(parent, desired)) {
+  if (sameChildElements(parent, desired)) return
+  if (typeof parent.insertBefore !== 'function') {
     parent.replaceChildren(...desired)
+    return
   }
+  const desiredSet = new Set(desired)
+  for (const child of Array.from(parent.childNodes)) {
+    if (!desiredSet.has(child)) {
+      parent.removeChild(child)
+    }
+  }
+  for (let i = 0; i < desired.length; i += 1) {
+    const node = desired[i]
+    const cur = parent.childNodes[i] || null
+    if (cur !== node) {
+      parent.insertBefore(node, cur)
+    }
+  }
+}
+
+function parseTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw.trim())
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+function isSyntheticGapEventId(eventId) {
+  return /^gap_/i.test(String(eventId || ''))
+}
+
+function isGenericAnchorContext(ctx) {
+  const s = String(ctx || '').trim()
+  if (!s) return true
+  return (
+    s === '推进当前处理步骤' ||
+    s === '当前项目资料' ||
+    s === '正在整合分析结果并规划下一步…' ||
+    s === '正在推进当前任务…'
+  )
+}
+
+function canvasFocusRowsMatch(a, b) {
+  if (!a || !b || a.kind !== 'canvas_focus' || b.kind !== 'canvas_focus') return false
+  const targetA = String(a.basename || a.targetFileId || a.target || a.canvasView || '')
+    .trim()
+    .toLowerCase()
+  const targetB = String(b.basename || b.targetFileId || b.target || b.canvasView || '')
+    .trim()
+    .toLowerCase()
+  if (!targetA || !targetB || targetA !== targetB) return false
+  const secA = String(a.section || '').trim().toLowerCase()
+  const secB = String(b.section || '').trim().toLowerCase()
+  if (secA && secB && secA !== secB) return false
+  if (a.page != null && b.page != null && Number(a.page) !== Number(b.page)) return false
+  return true
+}
+
+function mergeStandaloneRowsIntoTrace(traceRows, standaloneRows) {
+  if (!Array.isArray(standaloneRows) || standaloneRows.length === 0) {
+    return traceRows
+  }
+  const hasFeedbackInTrace = traceRows.some((r) => r && r.kind === 'feedback')
+  const focusRowsSeen = traceRows.filter((r) => r && r.kind === 'canvas_focus')
+  const seenEventIds = new Set(traceRows.map((r) => r?.eventId).filter(Boolean))
+  const extras = []
+  let addedFeedback = hasFeedbackInTrace
+  for (const row of standaloneRows) {
+    if (!row || !row.eventId || seenEventIds.has(row.eventId)) continue
+    if (row.kind === 'feedback') {
+      if (addedFeedback) continue
+      addedFeedback = true
+    } else if (row.kind === 'canvas_focus') {
+      if (focusRowsSeen.some((existing) => canvasFocusRowsMatch(existing, row))) continue
+      focusRowsSeen.push(row)
+    }
+    seenEventIds.add(row.eventId)
+    extras.push(row)
+  }
+  if (extras.length === 0) return traceRows
+  return [...traceRows, ...extras]
 }
 
 export function createS2dStream({
@@ -570,6 +670,125 @@ export function createS2dStream({
   let hasAnyContent = false
   let currentProjectId = null
   let timerInterval = null
+  // Persistent pure-animation live anchor: created ONCE while running, updated strictly IN-PLACE
+  // so the spinning Twilight Indigo SVG arc & GPU sheen NEVER flicker or reset!
+  let liveAnchor = null
+
+  function createPersistentLiveAnchor(startedAtMs) {
+    const startIso = new Date(startedAtMs).toISOString()
+    const el = createS2dProcessRow(
+      {
+        eventId: '__v5_live_anchor__',
+        kind: 'thought',
+        status: 'running',
+        verb: '正在推进',
+        summary: LIVE_ANCHOR_PHASES[0],
+        startedAt: startIso,
+      },
+      { doc: d, nowMs: nowFn() },
+    )
+    el.classList.add('v5-p-live-anchor')
+    el.dataset.liveAnchor = 'true'
+    const verbEl = el.querySelector('.v5-p-verb')
+    const durEl = el.querySelector('[data-live-timer="true"]')
+    const shimmerTxtEl = el.querySelector('.v5-shimmer-txt')
+    return {
+      el,
+      verbEl,
+      durEl,
+      shimmerTxtEl,
+      startedAtMs,
+      phaseIdx: 0,
+      carriedEventId: null,
+      effortSummary: '',
+      shortContext: '',
+      hasConcreteStep: false,
+    }
+  }
+
+  function composeLiveAnchorShimmerText(anchor) {
+    const phasePhrase = LIVE_ANCHOR_PHASES[anchor.phaseIdx % LIVE_ANCHOR_PHASES.length]
+    if (anchor.effortSummary) {
+      if (anchor.hasConcreteStep && anchor.shortContext) {
+        return `${anchor.effortSummary} · ${anchor.shortContext}`
+      }
+      return `${anchor.effortSummary} · ${phasePhrase}`
+    }
+    if (anchor.hasConcreteStep && anchor.shortContext) {
+      return /^\(.*\)$/.test(anchor.shortContext) ? anchor.shortContext : `(${anchor.shortContext})`
+    }
+    return phasePhrase
+  }
+
+  function updateLiveAnchorInPlace({
+    startedAtMs,
+    activeStep = null,
+    activeStats = null,
+    activeHeadline = '',
+    nowMs = nowFn(),
+  }) {
+    if (!liveAnchor) {
+      liveAnchor = createPersistentLiveAnchor(startedAtMs)
+    } else if (Number.isFinite(startedAtMs)) {
+      liveAnchor.startedAtMs = startedAtMs
+    }
+
+    const startIso = new Date(liveAnchor.startedAtMs).toISOString()
+    liveAnchor.el.dataset.startedAt = startIso
+
+    const isGap = Boolean(activeStep && isSyntheticGapEventId(activeStep.eventId))
+    const hasConcreteStep = Boolean(activeStep && !isGap)
+    liveAnchor.hasConcreteStep = hasConcreteStep
+    liveAnchor.carriedEventId = hasConcreteStep ? activeStep.eventId : null
+    liveAnchor.el.dataset.eventId = hasConcreteStep ? activeStep.eventId : '__v5_live_anchor__'
+    liveAnchor.el.dataset.processKind = hasConcreteStep ? activeStep.kind : 'thought'
+    liveAnchor.el.dataset.processStatus = 'running'
+
+    const verb =
+      hasConcreteStep && activeStep.verb ? activeStep.verb : '正在推进'
+
+    let shortContext = ''
+    if (hasConcreteStep) {
+      const stripped = stripLeadingVerbText(
+        activeStep.verb,
+        activeStep.summary || activeStep.target || '',
+      )
+      if (!isGenericAnchorContext(stripped)) {
+        shortContext = stripped
+      }
+    } else if (!activeStats && activeHeadline && !isGenericAnchorContext(activeHeadline)) {
+      // Optional non-generic headline when no concrete step or stats yet
+      shortContext = ''
+    }
+
+    const effortSummary = formatEffortStatsSummary(activeStats)
+    const elapsedMs = Math.max(0, nowMs - liveAnchor.startedAtMs)
+    const phaseIdx = Math.floor(elapsedMs / LIVE_ANCHOR_PHASE_MS) % LIVE_ANCHOR_PHASES.length
+
+    liveAnchor.effortSummary = effortSummary
+    liveAnchor.shortContext = shortContext
+    liveAnchor.phaseIdx = phaseIdx
+
+    if (liveAnchor.verbEl && liveAnchor.verbEl.textContent !== verb) {
+      liveAnchor.verbEl.textContent = verb
+    }
+    if (liveAnchor.durEl) {
+      liveAnchor.durEl.textContent = formatProcessDuration(elapsedMs, { live: true })
+    }
+    const nextShimmer = composeLiveAnchorShimmerText(liveAnchor)
+    if (liveAnchor.shimmerTxtEl && liveAnchor.shimmerTxtEl.textContent !== nextShimmer) {
+      liveAnchor.shimmerTxtEl.textContent = nextShimmer
+    }
+    return liveAnchor.el
+  }
+
+  function removeLiveAnchor() {
+    if (!liveAnchor) return
+    if (liveAnchor.el.parentNode) {
+      liveAnchor.el.parentNode.removeChild(liveAnchor.el)
+    }
+    liveAnchor = null
+  }
 
   function stopLiveTimer() {
     if (timerInterval) {
@@ -581,6 +800,21 @@ export function createS2dStream({
   function tickRunningTimers() {
     const now = nowFn()
     let anyRunning = false
+    if (liveAnchor) {
+      anyRunning = true
+      const elapsedMs = Math.max(0, now - liveAnchor.startedAtMs)
+      if (liveAnchor.durEl) {
+        liveAnchor.durEl.textContent = formatProcessDuration(elapsedMs, { live: true })
+      }
+      const nextPhaseIdx = Math.floor(elapsedMs / LIVE_ANCHOR_PHASE_MS) % LIVE_ANCHOR_PHASES.length
+      if (nextPhaseIdx !== liveAnchor.phaseIdx) {
+        liveAnchor.phaseIdx = nextPhaseIdx
+        const nextShimmer = composeLiveAnchorShimmerText(liveAnchor)
+        if (liveAnchor.shimmerTxtEl && liveAnchor.shimmerTxtEl.textContent !== nextShimmer) {
+          liveAnchor.shimmerTxtEl.textContent = nextShimmer
+        }
+      }
+    }
     for (const rowEl of processNodesById.values()) {
       if (rowEl.dataset?.processStatus !== 'running') continue
       anyRunning = true
@@ -596,11 +830,13 @@ export function createS2dStream({
   }
 
   function ensureLiveTimer() {
-    let anyRunning = false
-    for (const rowEl of processNodesById.values()) {
-      if (rowEl.dataset?.processStatus === 'running') {
-        anyRunning = true
-        break
+    let anyRunning = Boolean(liveAnchor)
+    if (!anyRunning) {
+      for (const rowEl of processNodesById.values()) {
+        if (rowEl.dataset?.processStatus === 'running') {
+          anyRunning = true
+          break
+        }
       }
     }
     if (anyRunning && !timerInterval) {
@@ -725,6 +961,7 @@ export function createS2dStream({
 
   function reset(projectId = null) {
     stopLiveTimer()
+    removeLiveAnchor()
     currentProjectId = projectId
     processNodesById.clear()
     userNodesByKey.clear()
@@ -739,6 +976,9 @@ export function createS2dStream({
   /**
    * Synchronize the full S2-D stream:
    * - Primary path: renders daemon-folded `turn_trace` snapshots directly (pure display, zero re-folding).
+   * - Pure-animation live anchor: while `isRunning === true`, guarantees EXACTLY ONE smooth animated
+   *   `.v5-p-row.st-active.v5-p-live-anchor` at the bottom of the active rail (0ms instant start,
+   *   continuous turn timer, local phase rotation during silence, live rising effort counter).
    * - Legacy fallback: compacts older persisted raw `cli_thought`/`cli_action` Postgres rows & attaches
    *   post-reply same-turn teardown events into the pre-reply rail.
    * - Strict in-place DOM node identity by `eventId` (zero timer/shimmer churn).
@@ -750,6 +990,10 @@ export function createS2dStream({
     processRowOrder = [],
     turnTracesById = {},
     failedMessages = [],
+    isRunning = false,
+    turnStartedAt = null,
+    activeStats = null,
+    activeHeadline = '',
   } = {}) {
     if (projectId !== currentProjectId) {
       reset(projectId)
@@ -776,13 +1020,22 @@ export function createS2dStream({
         turnKey: turnKey || '',
         preFolded,
         traceId,
+        stats: null,
         rows: [],
+        standaloneRows: [],
       }
     }
 
     const findRailInCurrentTurn = () => {
       for (let i = segments.length - 1; i >= currentTurnStartIdx; i -= 1) {
         if (segments[i].type === 'rail') return segments[i]
+      }
+      return null
+    }
+
+    const findTraceRailInCurrentTurn = () => {
+      for (let i = segments.length - 1; i >= currentTurnStartIdx; i -= 1) {
+        if (segments[i].type === 'rail' && segments[i].preFolded) return segments[i]
       }
       return null
     }
@@ -801,6 +1054,7 @@ export function createS2dStream({
       const existingRail = traceRailById.get(decodedTrace.traceId)
       if (existingRail) {
         existingRail.rows = decodedTrace.rows
+        existingRail.stats = decodedTrace.stats || existingRail.stats || null
         existingRail.preFolded = true
         if (decodedTrace.turnKey) existingRail.turnKey = decodedTrace.turnKey
         return
@@ -812,7 +1066,27 @@ export function createS2dStream({
         traceId: decodedTrace.traceId,
       })
       railSeg.rows = decodedTrace.rows
+      railSeg.stats = decodedTrace.stats || null
       traceRailById.set(decodedTrace.traceId, railSeg)
+
+      // Absorb any earlier standalone `feedback` / `canvas_focus` rows in the same turn so
+      // they stay in ONE unified rail above the live anchor (and deduplicate cleanly!).
+      for (let i = segments.length - 1; i >= currentTurnStartIdx; i -= 1) {
+        const prev = segments[i]
+        if (prev.type !== 'rail' || prev.preFolded) continue
+        const kept = []
+        for (const r of prev.rows) {
+          if (r && (r.kind === 'feedback' || r.kind === 'canvas_focus')) {
+            railSeg.standaloneRows.push(r)
+          } else {
+            kept.push(r)
+          }
+        }
+        prev.rows = kept
+        if (prev.rows.length === 0) {
+          segments.splice(i, 1)
+        }
+      }
 
       // If final settled turn_trace arrives after an agent answer in the same turn, place BEFORE the reply!
       const allSettled = decodedTrace.rows.every((r) => r.status !== 'running')
@@ -828,6 +1102,28 @@ export function createS2dStream({
 
     const attachProcessRow = (decodedRow, { forceTail = false } = {}) => {
       if (!decodedRow || !decodedRow.eventId) return
+
+      // Standalone server-emitted `feedback` / `canvas_focus` arriving while a `turn_trace`
+      // rail exists in the current turn MUST merge into that SAME rail (above the live anchor)
+      // and deduplicate against matching trace rows rather than creating a stray rail below!
+      if (
+        !forceTail &&
+        (decodedRow.kind === 'feedback' || decodedRow.kind === 'canvas_focus')
+      ) {
+        const traceRail = findTraceRailInCurrentTurn()
+        if (traceRail) {
+          const existingIdx = traceRail.standaloneRows.findIndex(
+            (r) => r && r.eventId === decodedRow.eventId,
+          )
+          if (existingIdx >= 0) {
+            traceRail.standaloneRows[existingIdx] = decodedRow
+          } else {
+            traceRail.standaloneRows.push(decodedRow)
+          }
+          return
+        }
+      }
+
       if (!forceTail && decodedRow.turnKey && turnKeysWithTrace.has(decodedRow.turnKey)) {
         return
       }
@@ -997,18 +1293,98 @@ export function createS2dStream({
       }
     }
 
-    if (segments.length === 0) {
+    const runningNow = Boolean(isRunning)
+
+    if (segments.length === 0 && !runningNow) {
+      removeLiveAnchor()
       processNodesById.clear()
       renderColdState()
       stopLiveTimer()
       return
     }
 
+    // Ensure an active trailing rail exists at the end of the stream whenever `isRunning === true`
+    let activeTrailingRailSeg = null
+    if (runningNow) {
+      const lastSeg = segments[segments.length - 1]
+      if (lastSeg && lastSeg.type === 'rail') {
+        activeTrailingRailSeg = lastSeg
+      } else {
+        activeTrailingRailSeg = {
+          type: 'rail',
+          key: `live-anchor-rail:${currentTurnStartIdx}`,
+          turnKey: '',
+          preFolded: true,
+          traceId: null,
+          stats: null,
+          rows: [],
+        }
+        segments.push(activeTrailingRailSeg)
+      }
+    }
+
     hasAnyContent = true
+    const nowMs = nowFn()
     const rowOpts = {
       doc: d,
-      nowMs: nowFn(),
+      nowMs,
       onCanvasFocus,
+    }
+
+    // Prepare display rows per rail first so we can cleanly hand over carried DOM nodes on settle.
+    // Strict Chronological Law: settled/non-running factual rows ALWAYS appear ABOVE any
+    // running/spinning row (and inside the active rail, ALL running rows fold into the single
+    // persistent `.v5-p-live-anchor` at the very bottom!).
+    const preparedRails = new Map()
+    let foldedActiveStep = null
+    let trailingTraceStats = null
+    for (const seg of segments) {
+      if (seg.type !== 'rail') continue
+      const baseDisplayRows = seg.preFolded
+        ? mergeStandaloneRowsIntoTrace(seg.rows, seg.standaloneRows)
+        : compactS2dProcessRows(seg.rows)
+      if (runningNow && seg === activeTrailingRailSeg) {
+        const settledRows = []
+        for (const r of baseDisplayRows) {
+          if (r && r.status === 'running') {
+            foldedActiveStep = r
+          } else if (r) {
+            settledRows.push(r)
+          }
+        }
+        if (seg.stats) trailingTraceStats = seg.stats
+        preparedRails.set(seg, settledRows)
+      } else {
+        const nonRunning = []
+        const running = []
+        for (const r of baseDisplayRows) {
+          if (!r) continue
+          if (r.status === 'running') running.push(r)
+          else nonRunning.push(r)
+        }
+        preparedRails.set(seg, [...nonRunning, ...running])
+      }
+    }
+
+    // On running -> settled transition, preserve DOM node identity if the carried backend eventId
+    // is now rendered as a settled/failed row; otherwise remove the live anchor cleanly!
+    if (!runningNow && liveAnchor) {
+      const carriedId = liveAnchor.carriedEventId
+      let handoffMatch = false
+      if (carriedId && !processNodesById.has(carriedId)) {
+        for (const rows of preparedRails.values()) {
+          if (rows.some((r) => r && r.eventId === carriedId)) {
+            handoffMatch = true
+            break
+          }
+        }
+      }
+      if (handoffMatch && carriedId) {
+        processNodesById.set(carriedId, liveAnchor.el)
+        liveAnchor = null
+      } else {
+        removeLiveAnchor()
+      }
     }
 
     const desiredStreamChildren = []
@@ -1042,8 +1418,9 @@ export function createS2dStream({
         desiredStreamChildren.push(ansEl)
         lastRailEl = null
       } else if (seg.type === 'rail') {
-        const displayRows = seg.preFolded ? seg.rows : compactS2dProcessRows(seg.rows)
-        if (displayRows.length === 0) continue
+        const displayRows = preparedRails.get(seg) || []
+        const isLiveRail = runningNow && seg === activeTrailingRailSeg
+        if (displayRows.length === 0 && !isLiveRail) continue
 
         activeRailKeys.add(seg.key)
         let railEl = railNodesByKey.get(seg.key)
@@ -1063,6 +1440,25 @@ export function createS2dStream({
             if (rowEl) processNodesById.set(cRow.eventId, rowEl)
           }
           if (rowEl) desiredRowEls.push(rowEl)
+        }
+
+        if (isLiveRail) {
+          const explicitStartMs = parseTimestampMs(turnStartedAt)
+          const stepStartMs = parseTimestampMs(foldedActiveStep?.startedAt)
+          const anchorStartMs =
+            explicitStartMs ??
+            liveAnchor?.startedAtMs ??
+            stepStartMs ??
+            nowMs
+          const resolvedStats = normalizeTurnTraceStats(activeStats || trailingTraceStats)
+          const anchorEl = updateLiveAnchorInPlace({
+            startedAtMs: anchorStartMs,
+            activeStep: foldedActiveStep,
+            activeStats: resolvedStats,
+            activeHeadline,
+            nowMs,
+          })
+          desiredRowEls.push(anchorEl)
         }
 
         reconcileChildren(railEl, desiredRowEls)
@@ -1091,6 +1487,7 @@ export function createS2dStream({
 
   function destroy() {
     stopLiveTimer()
+    removeLiveAnchor()
     processNodesById.clear()
     userNodesByKey.clear()
     agentNodesByKey.clear()
@@ -1106,8 +1503,11 @@ export function createS2dStream({
     sync,
     upsertProcessRow,
     reset,
-    getProcessRowElement: (eventId) => processNodesById.get(eventId) || null,
-    getProcessRowCount: () => processNodesById.size,
+    getLiveAnchorElement: () => liveAnchor?.el || null,
+    getProcessRowElement: (eventId) =>
+      processNodesById.get(eventId) ||
+      (liveAnchor && liveAnchor.carriedEventId === eventId ? liveAnchor.el : null),
+    getProcessRowCount: () => processNodesById.size + (liveAnchor ? 1 : 0),
     destroy,
   }
 }
