@@ -483,12 +483,15 @@ export function createV5CanvasController({
 
     let handle = null, metaStr = `${access.spaceLabel} · 原件下载`
     try {
-      if (kind === 'html_draft') {
-        const matchedArt = (state.previewArtifacts || []).find((a) => a && ((artifactId && a.id === artifactId) || a.fileId === targetFile.id)) || null
-        const aid = String(artifactId || targetFile.artifactId || matchedArt?.id || '')
-        const pUrl = pid && aid ? buildArtifactHtmlPreviewUrl(pid, aid, { versionNum: targetFile.versionNum || matchedArt?.effectiveVersionNum || null, bridge: true }) : ''
-        handle = mountHtmlDraftViewer(slotEl, { file: targetFile, artifact: matchedArt, artifactId: aid, projectId: pid || '', previewUrl: pUrl, downloadUrl: access.downloadUrl, onShowToast: emitToast })
+      const matchedArt = kind === 'html_draft' ? (state.previewArtifacts || []).find((a) => a && ((artifactId && a.id === artifactId) || a.fileId === targetFile.id)) || null : null
+      const htmlAid = kind === 'html_draft' ? String(artifactId || targetFile.artifactId || matchedArt?.id || '') : ''
+      if (kind === 'html_draft' && pid && htmlAid) {
+        const pUrl = buildArtifactHtmlPreviewUrl(pid, htmlAid, { versionNum: targetFile.versionNum || matchedArt?.effectiveVersionNum || null, bridge: true })
+        handle = mountHtmlDraftViewer(slotEl, { file: targetFile, artifact: matchedArt, artifactId: htmlAid, projectId: pid, previewUrl: pUrl, downloadUrl: access.downloadUrl, onShowToast: emitToast })
         metaStr = 'HTML 交互设计稿 · 安全隔离预览'
+      } else if (kind === 'html_draft') {
+        handle = await mountV5CodeMarkdownViewer(slotEl, { file: targetFile, fetchText: cachedFetchText, files: pool, spaceLabel: access.spaceLabel })
+        metaStr = `${access.spaceLabel} · HTML 源码`
       } else if (isOfficePdfConvertible(targetFile)) {
         renderSubbarMeta(`${access.spaceLabel} · 正在转换排版预览…`)
         handle = await mountV5PdfViewer(slotEl, {

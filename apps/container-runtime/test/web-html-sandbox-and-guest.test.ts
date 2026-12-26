@@ -615,4 +615,21 @@ describe('XuZhang V5 Track Blue-4: HTML Draft Sandbox Viewer & Public Guest Arti
     expect(legHost.querySelector('#v5x-guest-readme-sheet')).not.toBeNull()
     legCtrl.destroy()
   })
+
+  it('classifies server-tagged .html files (previewKind=code + charset MIME) as html_draft while keeping SVG blocked', () => {
+    expect(
+      detectPreviewKind({
+        filename: '方案A-现代蓝白风格.html',
+        mimeType: 'text/html; charset=utf-8',
+        previewKind: 'code',
+      }),
+    ).toBe('html_draft')
+    expect(
+      detectPreviewKind({
+        filename: 'diagram.svg',
+        mimeType: 'image/svg+xml',
+        previewKind: 'html_draft',
+      }),
+    ).toBe('binary')
+  })
 })

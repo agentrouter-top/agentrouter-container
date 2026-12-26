@@ -166,14 +166,19 @@ export function detectPreviewKind(file) {
   if (!file) return 'binary'
   const explicit = String(file.previewKind || '').trim().toLowerCase()
   const ext = getExt(file.filename || file.path)
-  const mime = String(file.mimeType || '').toLowerCase()
+  const mime = String(file.mimeType || '').split(';')[0].trim().toLowerCase()
 
   // Strict security block: never preview SVG inline as an image
   if (ext === '.svg' || mime === 'image/svg+xml') return 'binary'
   if (mime.startsWith('audio/')) return 'binary'
 
+  // HTML interactive design drafts MUST classify as `html_draft` even when server file
+  // metadata classifies generic text/* files as `code` or `binary`.
+  if (explicit === 'html_draft' || HTML_DRAFT_EXTS.has(ext) || mime === 'text/html') {
+    return 'html_draft'
+  }
+
   if (
-    explicit === 'html_draft' ||
     explicit === 'a4_doc' ||
     explicit === 'pdf' ||
     explicit === 'image' ||
@@ -185,7 +190,6 @@ export function detectPreviewKind(file) {
     return explicit
   }
 
-  if (HTML_DRAFT_EXTS.has(ext) || mime === 'text/html') return 'html_draft'
   if (A4_DOC_EXTS.has(ext) || mime.includes('wordprocessingml')) return 'a4_doc'
   if (PDF_EXTS.has(ext) || mime === 'application/pdf') return 'pdf'
   if (IMAGE_EXTS.has(ext) || IMAGE_MIMES.has(mime)) return 'image'
