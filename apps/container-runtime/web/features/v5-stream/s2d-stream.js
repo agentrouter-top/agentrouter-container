@@ -31,7 +31,6 @@ export { extractQaStepperSpec }
 
 const CIRCLED_NUMS = Object.freeze(['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'])
 const DECISION_LABEL_ZH = Object.freeze({
-  'Accept Deliverables': '确认验收成稿',
   'Request Changes': '提交修改意见',
   'Save Selected to Vault': '写入企业资料库',
   Skip: '暂不保存',
@@ -42,7 +41,7 @@ const DECISION_LABEL_ZH = Object.freeze({
 })
 const RESPONSE_ACTION_LABEL_ZH = Object.freeze({
   approve: '已确认方案',
-  accept: '已验收成稿',
+  accept: '已确认阶段交付',
   commit_vault: '已写入企业资料库',
   dismiss: '已跳过归档',
   request_revision: '已提交调整意见',
@@ -121,7 +120,7 @@ function resolveCardSemanticHeader(cardType) {
     case 'approval_gate':
       return '方案确认'
     case 'deliverable_bundle':
-      return '成稿验收'
+      return '阶段交付'
     case 'vault_proposal':
       return '存入企业资料库'
     case 'revision_quote':
@@ -190,6 +189,7 @@ export function extractCardDecisionSpec(evt, sanitize = sanitizeActivityText, fa
             : 'request_revision'
           : 'submit'
       const act = String(raw.action || defaultAction)
+      if (cardType === 'deliverable_bundle' && act === 'accept') return
       const actionPayload =
         raw.payload && typeof raw.payload === 'object'
           ? raw.payload
@@ -310,19 +310,12 @@ export function extractCardDecisionSpec(evt, sanitize = sanitizeActivityText, fa
       ? `${card.version}${fileCount > 0 ? ` · ${fileCount} 份交付` : ''}`
       : fileCount > 0
         ? `共 ${fileCount} 份交付`
-        : '验收当前版本'
-    pushOption({
-      id: 'accept',
-      label: localizeDecisionLabel(card.acceptLabel) || '确认验收成稿',
-      hint: verHint,
-      lead: true,
-      actionPayload: { action: 'accept' },
-    })
+        : '继续修订打磨'
     pushOption({
       id: 'request_changes',
       label: localizeDecisionLabel(card.requestChangesLabel) || '提交修改意见',
-      hint: '继续修订打磨',
-      lead: false,
+      hint: verHint,
+      lead: true,
       actionPayload: { action: 'request_changes' },
     })
   } else if (cardType === 'vault_proposal') {

@@ -30,12 +30,49 @@ import { createEl, getDocument } from './dom-svg.js'
 import { createHeartbeatTips } from './heartbeat-tips.js'
 import { createQ3Queue } from './q3-queue.js'
 import { createR1InlineRating } from './r1-inline-rating.js'
+import { createRegionCaptureController } from './region-capture.js'
 import { createS2dStream } from './s2d-stream.js'
 import { createSlashPalette, parseLeadingSlashCommand } from './slash-palette.js'
 import { createSseWhisperBar } from './sse-whisper-bar.js'
 
 export const MANUAL_RELEASE_WAIT_TEXT =
   '项目处于人工放行托管模式，消息已安全送达，等待团队放行后开始处理'
+
+export const R1_AUTO_COOLDOWN_MS = 86_400_000
+export const R1_COOLDOWN_STORAGE_KEY = 'xuzhang.v5.r1AutoCooldownAt.v1'
+export const RATED_MILESTONE_STORAGE_KEY = 'xuzhang.v5.ratedMilestones.v1'
+
+export function resolveDeliveryMilestoneKey(projectId, project, events) {
+  const pid = String(projectId || project?.id || '')
+  const list = Array.isArray(events) ? events : []
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const evt = list[i]
+    if (!evt || typeof evt !== 'object') continue
+    const payload = evt.payload && typeof evt.payload === 'object' ? evt.payload : null
+    if (!payload) continue
+    const cardType = String(payload.card?.type || '').trim()
+    const isDeliverableBundle = payload.kind === 'card' && cardType === 'deliverable_bundle'
+    const isDeliverableMilestone =
+      payload.kind === 'deliverable' ||
+      payload.milestone === 'deliverable' ||
+      Boolean(payload.deliverableId) ||
+      cardType === 'deliverable'
+    if (isDeliverableBundle || isDeliverableMilestone) {
+      const stableId = String(
+        payload.cardId ||
+          evt.id ||
+          payload.deliverableId ||
+          payload.milestoneId ||
+          (evt.seq != null ? `seq_${evt.seq}` : ''),
+      ).trim()
+      if (stableId) {
+        return `${pid}:deliverable:${stableId}`
+      }
+    }
+  }
+  const status = String(project?.status || '').trim()
+  return status ? `${pid}:status:${status}` : ''
+}
 
 function isWorkerTrace(trace) {
   if (!trace || typeof trace !== 'object') return false
@@ -523,7 +560,7 @@ export function createV5StreamDock({
     a3Console?.setSwarmActive(state.activeSpace === 'repo' && state.activeLeftTab === 'swarm')
   }
 
-  const RATED_MILESTONE_STORAGE_KEY = 'xuzhang.v5.ratedMilestones.v1'
+  let lastR1CooldownAtMs = 0
 
   function resolveStorage() {
     if (storageOverride !== undefined) return storageOverride
@@ -531,6 +568,38 @@ export function createV5StreamDock({
       return typeof localStorage !== 'undefined' ? localStorage : null
     } catch {
       return null
+    }
+  }
+
+  function isR1GlobalCooldownActive() {
+    const now = Number(nowFn())
+    if (!Number.isFinite(now)) return false
+    let lastAt = lastR1CooldownAtMs
+    const store = resolveStorage()
+    if (store && typeof store.getItem === 'function') {
+      try {
+        const raw = store.getItem(R1_COOLDOWN_STORAGE_KEY)
+        const parsed = raw ? Number(raw) : 0
+        if (Number.isFinite(parsed) && parsed > lastAt) {
+          lastAt = parsed
+        }
+      } catch {
+        // ignore storage read errors
+      }
+    }
+    return lastAt > 0 && now - lastAt < R1_AUTO_COOLDOWN_MS
+  }
+
+  function recordR1GlobalCooldown() {
+    const now = Number(nowFn())
+    if (!Number.isFinite(now)) return
+    lastR1CooldownAtMs = now
+    const store = resolveStorage()
+    if (!store || typeof store.setItem !== 'function') return
+    try {
+      store.setItem(R1_COOLDOWN_STORAGE_KEY, String(now))
+    } catch {
+      // ignore storage write errors
     }
   }
 
@@ -722,6 +791,12 @@ export function createV5StreamDock({
           dispatchXuZhangEvent(win, 'xuzhang:low-rating-followup', detail)
           onLowRatingSubmitted?.(detail)
         },
+        onRatingSubmitted: () => {
+          recordR1GlobalCooldown()
+        },
+        onDismissed: () => {
+          recordR1GlobalCooldown()
+        },
         ...(thanksCollapseMs !== undefined ? { thanksCollapseMs } : {}),
         onComposerHintChange: (hint) => {
           activeRatingHint = hint
@@ -866,7 +941,45 @@ export function createV5StreamDock({
     syncFromState()
   }
 
-  const c3Composer = composerMount
+  let c3Composer = null
+
+  const regionCapture = composerMount
+    ? createRegionCaptureController({
+        doc: d,
+        win,
+        onCapturedFile: (file, meta) => {
+          if (!file) return
+          if (typeof file === 'object' && meta && typeof meta === 'object') {
+            try {
+              if (meta.previewUrl && !file.previewUrl) file.previewUrl = meta.previewUrl
+              if (Number(meta.width) > 0 && !file.width) file.width = meta.width
+              if (Number(meta.height) > 0 && !file.height) file.height = meta.height
+            } catch {
+              // ignore non-extensible File instances
+            }
+          }
+          if (typeof onFilesPicked === 'function') {
+            onFilesPicked([file], meta)
+          } else {
+            if (!Array.isArray(state.composerPendingFiles)) state.composerPendingFiles = []
+            state.composerPendingFiles.push(file)
+          }
+          syncFromState()
+          c3Composer?.focus()
+        },
+      })
+    : null
+
+  const resolvedCaptureClick =
+    onCaptureClick === false
+      ? null
+      : typeof onCaptureClick === 'function'
+        ? onCaptureClick
+        : regionCapture
+          ? () => regionCapture.open()
+          : null
+
+  c3Composer = composerMount
     ? createC3Composer({
         mountEl: composerMount,
         doc: d,
@@ -877,7 +990,7 @@ export function createV5StreamDock({
           slashPalette?.syncFromText(val, { enabled: c3Composer?.getTone() === 'project' })
         },
         onEscape: () => Boolean(r1Rating?.handleEscape()),
-        onCaptureClick,
+        onCaptureClick: resolvedCaptureClick,
         onFilesPicked: (picked) => {
           onFilesPicked?.(picked)
           syncFromState()
@@ -1098,8 +1211,8 @@ export function createV5StreamDock({
         r1Rating?.getPhase() === 'hidden' &&
         (state.activeProject?.status === 'delivered' || state.activeProject?.status === 'completed')
       ) {
-        const milestoneKey = `${pid || ''}:${state.activeProject.status}:${state.lastSeq || 0}`
-        if (!hasRatedMilestone(milestoneKey)) {
+        const milestoneKey = resolveDeliveryMilestoneKey(pid, state.activeProject, state.events)
+        if (milestoneKey && !hasRatedMilestone(milestoneKey) && !isR1GlobalCooldownActive()) {
           rememberRatedMilestone(milestoneKey)
           r1Rating?.trigger({ trigger: 'milestone_idle' })
         }
@@ -1183,6 +1296,7 @@ export function createV5StreamDock({
     heartbeat?.destroy()
     q3Queue?.destroy()
     r1Rating?.destroy()
+    regionCapture?.destroy()
     slashPalette?.destroy()
     c3Composer?.destroy()
     a3Console?.destroy()
@@ -1195,6 +1309,7 @@ export function createV5StreamDock({
     manualReleaseWhisperEl,
     q3Queue,
     r1Rating,
+    regionCapture,
     slashPalette,
     c3Composer,
     a3Console,

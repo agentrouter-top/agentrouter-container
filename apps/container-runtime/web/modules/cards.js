@@ -45,7 +45,6 @@ export function resolveDeliverablePlaceholderCount(card, file = null) {
 }
 
 const CARD_LABEL_ZH = {
-  'Accept Deliverables': '确认验收成稿',
   'Request Changes': '提交修改意见',
   'Save Selected to Vault': '写入企业资料库',
   Skip: '暂不保存',
@@ -1159,18 +1158,13 @@ function renderDeliverableBundle(
   const errEl = document.createElement('p')
   errEl.className = 'error-text hidden'
 
-  const acceptBtn = document.createElement('button')
-  acceptBtn.type = 'button'
-  acceptBtn.className = 'btn btn-primary btn-touch'
-  acceptBtn.textContent = localizeLabel(card.acceptLabel) || '确认验收成稿'
-
   const reviseToggleBtn = document.createElement('button')
   reviseToggleBtn.type = 'button'
   reviseToggleBtn.className = 'btn btn-secondary btn-touch'
   reviseToggleBtn.textContent = localizeLabel(card.requestChangesLabel) || '提出修改意见'
   if (quotaBlocked) {
     reviseToggleBtn.disabled = true
-    reviseToggleBtn.title = '额度暂停期间暂无法发起新修改，但可随时下载与验收成稿'
+    reviseToggleBtn.title = '额度暂停期间暂无法发起新修改，但可随时下载当前交付文件'
   }
 
   const revPanel = document.createElement('form')
@@ -1229,20 +1223,6 @@ function renderDeliverableBundle(
 
   revPanel.append(commentField, fileField, revActions, revErr)
 
-  acceptBtn.addEventListener('click', async () => {
-    acceptBtn.disabled = true
-    reviseToggleBtn.disabled = true
-    errEl.classList.add('hidden')
-    try {
-      await onRespondCard(cardId, { action: 'accept' })
-    } catch (err) {
-      errEl.textContent = err.message
-      errEl.classList.remove('hidden')
-      acceptBtn.disabled = false
-      reviseToggleBtn.disabled = false
-    }
-  })
-
   reviseToggleBtn.addEventListener('click', () => {
     revPanel.classList.toggle('hidden')
     if (!revPanel.classList.contains('hidden')) {
@@ -1264,7 +1244,6 @@ function renderDeliverableBundle(
       return
     }
     submitRevBtn.disabled = true
-    acceptBtn.disabled = true
     revErr.classList.add('hidden')
     try {
       const attachmentFileIds = []
@@ -1294,11 +1273,10 @@ function renderDeliverableBundle(
       }
       revErr.classList.remove('hidden')
       submitRevBtn.disabled = false
-      acceptBtn.disabled = false
     }
   })
 
-  actions.append(acceptBtn, reviseToggleBtn)
+  actions.append(reviseToggleBtn)
   box.append(actions, errEl, revPanel)
 }
 

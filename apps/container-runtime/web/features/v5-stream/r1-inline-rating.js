@@ -29,6 +29,8 @@ export function createR1InlineRating({
   getProjectId = () => getChatProjectId(state),
   canNotifyFrontdeskOnLowRating = () => true,
   onLowRatingSubmitted = null,
+  onRatingSubmitted = null,
+  onDismissed = null,
   onComposerHintChange = null,
   onClearComposer = null,
   thanksCollapseMs = R1_THANKS_COLLAPSE_MS,
@@ -164,7 +166,9 @@ export function createR1InlineRating({
     }
   }
 
-  function dismiss() {
+  function dismiss({ reason = 'dismiss' } = {}) {
+    const wasAsk = phase === 'ask'
+    const prevTrigger = activeTrigger
     clearCollapseTimer()
     pendingTrigger = null
     phase = 'hidden'
@@ -172,6 +176,13 @@ export function createR1InlineRating({
     activeTrigger = null
     syncGlobalState()
     render()
+    if (wasAsk) {
+      try {
+        onDismissed?.({ reason, trigger: prevTrigger })
+      } catch {
+        // Non-fatal
+      }
+    }
   }
 
   function trigger(detail = {}) {
@@ -216,6 +227,11 @@ export function createR1InlineRating({
       onClearComposer?.()
     }
     render()
+    try {
+      onRatingSubmitted?.({ rating: n, projectId: pid, trigger: triggerName })
+    } catch {
+      // Non-fatal
+    }
 
     const payload = {
       ...(pid ? { projectId: pid } : {}),
@@ -279,12 +295,12 @@ export function createR1InlineRating({
       if (!trimmed) {
         return { handled: false, dismissed: false }
       }
-      dismiss()
+      dismiss({ reason: 'ignored_message' })
       return { handled: false, dismissed: true }
     }
 
     if (phase === 'thanks' && trimmed) {
-      dismiss()
+      dismiss({ reason: 'thanks_interrupted' })
       return { handled: false, dismissed: true }
     }
 
@@ -294,7 +310,7 @@ export function createR1InlineRating({
   function handleEscape() {
     const visible = engineIdle && queueEmpty && phase !== 'hidden'
     if (!visible) return false
-    dismiss()
+    dismiss({ reason: 'escape' })
     return true
   }
 

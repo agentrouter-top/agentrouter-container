@@ -2391,10 +2391,11 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(qaSteppers[0]!.textContent).toContain('①')
       expect(qaSteppers[0]!.textContent).toContain('锁定 14 条否决项')
 
-      // Open non-question cards (deliverable, vault) + quickOptions render F1 decision strips with honest semantic headers!
+      // Open non-question cards (deliverable snapshot, vault) + quickOptions render F1 decision strips with honest semantic headers!
       const openStrips = env.streamMount.queryByClass('v5-decision-strip')
       expect(openStrips).toHaveLength(3)
-      expect(openStrips[0]!.textContent).toContain('成稿验收')
+      expect(openStrips[0]!.textContent).toContain('阶段交付')
+      expect(openStrips[0]!.textContent).not.toContain('确认验收成稿')
       expect(openStrips[1]!.textContent).toContain('存入企业资料库')
       expect(openStrips[2]!.textContent).toContain('快捷回复')
 
@@ -2406,10 +2407,10 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
         payload: { action: 'submit', values: { next_step: 'redlines' }, comment: '深度拆解管控规范与合规红线' },
       })
 
-      // Clicking deliverable accept invokes { action: 'accept' }
+      // Deliverable bundle keeps clean follow-up revision only (destructive accept button removed!)
       openStrips[0]!.queryByClass('v5-dec-item')[0]!.click()
       await Promise.resolve()
-      expect(cardCalls[1]).toEqual({ cardId: 'crd_deliv_3', payload: { action: 'accept' } })
+      expect(cardCalls[1]).toEqual({ cardId: 'crd_deliv_3', payload: { action: 'request_changes' } })
 
       // Clicking vault commit invokes { action: 'commit_vault', approvedItemIds: ['vp_1'] }
       openStrips[1]!.queryByClass('v5-dec-item')[0]!.click()

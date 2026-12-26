@@ -29,8 +29,14 @@ import {
 } from '../web/features/v5-stream/slash-palette.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { createC3Composer, DEFAULT_C3_PLACEHOLDER } from '../web/features/v5-stream/c3-composer.js'
+import {
+  createV5StreamDock,
+  MANUAL_RELEASE_WAIT_TEXT,
+  R1_AUTO_COOLDOWN_MS,
+  R1_COOLDOWN_STORAGE_KEY,
+  resolveDeliveryMilestoneKey,
 // @ts-expect-error Untyped browser ESM module tested in Node
-import { createV5StreamDock, MANUAL_RELEASE_WAIT_TEXT } from '../web/features/v5-stream/index.js'
+} from '../web/features/v5-stream/index.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { createComposerController } from '../web/views/composer-controller.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
@@ -760,6 +766,119 @@ describe('V5 S-D Slash Palette, 3-Layer Isolation, C3 3-Tone States, C1 Chips, m
     dock2.syncFromState()
     expect(dock2.r1Rating!.getPhase()).toBe('hidden')
     dock2.destroy()
+  })
+
+  it('R1 24h global cooldown across projects, delivery-bundle ID dedupe (ignoring volatile lastSeq), manual /feedback bypass & C1 region-capture wiring', async () => {
+    const env = createMiniDomEnv()
+    let now = 1_760_000_000_000
+    const nowFn = () => now
+    const sentMessages: string[] = []
+    const ratingPayloads: Array<Record<string, unknown>> = []
+
+    // 1. resolveDeliveryMilestoneKey uses stable deliverable_bundle cardId (NOT volatile state.lastSeq!)
+    const eventsWithBundle = [
+      { seq: 10, payload: { kind: 'card', cardId: 'crd_deliv_v1', card: { type: 'deliverable_bundle' } } },
+      { seq: 15, payload: { kind: 'text', body: '后续追问' } },
+    ]
+    expect(resolveDeliveryMilestoneKey('prj_a', { id: 'prj_a', status: 'delivered' }, eventsWithBundle)).toBe(
+      'prj_a:deliverable:crd_deliv_v1',
+    )
+    expect(resolveDeliveryMilestoneKey('prj_a', { id: 'prj_a', status: 'delivered' }, [])).toBe(
+      'prj_a:status:delivered',
+    )
+
+    // 2. First delivery bundle settles -> triggers R1; ignoring by typing a normal message records 24h global cooldown!
+    state.activeProjectId = 'prj_a'
+    state.chatProjectId = 'prj_a'
+    state.activeProject = { id: 'prj_a', title: '项目 A', status: 'delivered' }
+    state.events = [...eventsWithBundle]
+    state.lastSeq = 15
+    state.studioStatus = { state: 'running' }
+
+    const dock = createV5StreamDock({
+      doc: env.doc,
+      win: env.win,
+      storageOverride: env.storage,
+      nowFn,
+      onSendMessage: async (text: string) => {
+        sentMessages.push(text)
+      },
+      submitRating: async (payload: Record<string, unknown>) => {
+        ratingPayloads.push(payload)
+        return { ok: true, feedback: { id: 'fb_1' } }
+      },
+    })!
+
+    // C1 region-capture button is wired & visible by default in V5StreamDock!
+    expect(dock.regionCapture).toBeTruthy()
+    expect(dock.c3Composer!.captureBtnEl.classList.contains('hidden')).toBe(false)
+    dock.c3Composer!.captureBtnEl.click()
+    expect(dock.regionCapture!.isOpen()).toBe(true)
+    dock.regionCapture!.close()
+    expect(dock.regionCapture!.isOpen()).toBe(false)
+
+    // Settle into idle -> auto-triggers R1 for crd_deliv_v1
+    state.studioStatus = { state: 'idle' }
+    dock.syncFromState()
+    expect(dock.r1Rating!.getPhase()).toBe('ask')
+
+    // User ignores auto-prompt by sending a normal work message -> R1 vanishes + 24h global cooldown recorded!
+    await dock.handleComposerSubmit('把第三章的报价表再润色一版')
+    expect(dock.r1Rating!.getPhase()).toBe('hidden')
+    expect(sentMessages).toEqual(['把第三章的报价表再润色一版'])
+    expect(env.storage.getItem(R1_COOLDOWN_STORAGE_KEY)).toBe(String(now))
+
+    // 3. Even switching to another project (`prj_b`) with a brand new deliverable_bundle within 24h MUST stay quiet!
+    now += R1_AUTO_COOLDOWN_MS - 60_000
+    state.activeProjectId = 'prj_b'
+    state.chatProjectId = 'prj_b'
+    state.activeProject = { id: 'prj_b', title: '项目 B', status: 'delivered' }
+    state.events = [{ seq: 3, payload: { kind: 'card', cardId: 'crd_deliv_b1', card: { type: 'deliverable_bundle' } } }]
+    state.lastSeq = 3
+    state.studioStatus = { state: 'running' }
+    dock.syncFromState()
+    state.studioStatus = { state: 'idle' }
+    dock.syncFromState()
+    expect(dock.r1Rating!.getPhase()).toBe('hidden')
+
+    // 4. Manual `/feedback` ALWAYS bypasses the 24h auto-prompt cooldown!
+    const manualRes = await dock.handleComposerSubmit('/feedback')
+    expect(manualRes).toMatchObject({ handled: true, localAction: 'feedback' })
+    expect(dock.r1Rating!.getPhase()).toBe('ask')
+
+    // Submitting rating refreshes the 24h global cooldown timestamp
+    now += 10_000
+    await dock.handleComposerSubmit('5')
+    expect(ratingPayloads).toHaveLength(1)
+    expect(env.storage.getItem(R1_COOLDOWN_STORAGE_KEY)).toBe(String(now))
+    dock.r1Rating!.dismiss()
+
+    // 5. After 24h elapses: same bundle (`prj_a:deliverable:crd_deliv_v1`) even with bumped `state.lastSeq` does NOT re-trigger!
+    now += R1_AUTO_COOLDOWN_MS + 1000
+    state.activeProjectId = 'prj_a'
+    state.chatProjectId = 'prj_a'
+    state.activeProject = { id: 'prj_a', title: '项目 A', status: 'delivered' }
+    state.events = [...eventsWithBundle, { seq: 99, payload: { kind: 'text', body: '更多对话' } }]
+    state.lastSeq = 99
+    state.studioStatus = { state: 'running' }
+    dock.syncFromState()
+    state.studioStatus = { state: 'idle' }
+    dock.syncFromState()
+    expect(dock.r1Rating!.getPhase()).toBe('hidden')
+
+    // 6. After 24h elapses AND a NEW deliverable_bundle (`crd_deliv_v2`) arrives -> auto-triggers cleanly!
+    state.events = [
+      ...state.events,
+      { seq: 105, payload: { kind: 'card', cardId: 'crd_deliv_v2', card: { type: 'deliverable_bundle' } } },
+    ]
+    state.lastSeq = 105
+    state.studioStatus = { state: 'running' }
+    dock.syncFromState()
+    state.studioStatus = { state: 'idle' }
+    dock.syncFromState()
+    expect(dock.r1Rating!.getPhase()).toBe('ask')
+
+    dock.destroy()
   })
 
   it('Layer 2 server validation (POST /messages & /events), rating-followup endpoint, and completed repo auto-reopen', async () => {
