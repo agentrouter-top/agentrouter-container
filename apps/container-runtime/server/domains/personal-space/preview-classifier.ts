@@ -13,7 +13,7 @@ export const PREVIEW_KINDS = [
 
 export type PreviewKind = (typeof PREVIEW_KINDS)[number]
 
-const A4_DOC_EXTENSIONS = new Set(['.docx', '.doc', '.rtf', '.odt'])
+const A4_DOC_EXTENSIONS = new Set(['.docx', '.doc', '.rtf', '.odt', '.wps'])
 const IMAGE_EXTENSIONS = new Set([
   '.png',
   '.jpg',
@@ -26,8 +26,41 @@ const IMAGE_EXTENSIONS = new Set([
   '.heic',
   '.avif',
 ])
-const SPREADSHEET_EXTENSIONS = new Set(['.xlsx', '.xls', '.csv', '.tsv', '.ods'])
+const SPREADSHEET_EXTENSIONS = new Set(['.xlsx', '.xls', '.csv', '.tsv', '.ods', '.et'])
 const MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown'])
+export const GOTENBERG_CONVERTIBLE_EXTENSIONS = new Set([
+  '.doc',
+  '.docx',
+  '.rtf',
+  '.odt',
+  '.wps',
+  '.ppt',
+  '.pptx',
+  '.odp',
+  '.dps',
+  '.xls',
+  '.xlsx',
+  '.ods',
+  '.et',
+])
+
+const GOTENBERG_CONVERTIBLE_MIMES = new Set([
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/rtf',
+  'text/rtf',
+  'application/vnd.oasis.opendocument.text',
+  'application/kswps',
+  'application/vnd.ms-works',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.oasis.opendocument.presentation',
+  'application/ksdps',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.oasis.opendocument.spreadsheet',
+  'application/kset',
+])
 const CODE_EXTENSIONS = new Set([
   '.txt',
   '.json',
@@ -112,11 +145,26 @@ export function classifyPreviewKind(filename: string, mimeType?: string | null):
   return 'binary'
 }
 
+export function isGotenbergConvertibleFile(filename: string, mimeType?: string | null): boolean {
+  const cleanName = String(filename || '').trim().toLowerCase()
+  const ext = cleanName ? path.posix.extname(cleanName) : ''
+  if (ext && GOTENBERG_CONVERTIBLE_EXTENSIONS.has(ext)) {
+    return true
+  }
+  const baseMime =
+    String(mimeType || '')
+      .split(';')[0]
+      ?.trim()
+      .toLowerCase() ?? ''
+  return Boolean(baseMime && GOTENBERG_CONVERTIBLE_MIMES.has(baseMime))
+}
+
 export function withPreviewKind<T extends { filename: string; mimeType: string }>(
   file: T,
-): T & { previewKind: PreviewKind } {
+): T & { previewKind: PreviewKind; previewConvertible: boolean } {
   return {
     ...file,
     previewKind: classifyPreviewKind(file.filename, file.mimeType),
+    previewConvertible: isGotenbergConvertibleFile(file.filename, file.mimeType),
   }
 }

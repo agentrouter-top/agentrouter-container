@@ -34,6 +34,69 @@ function defaultLoadPdfJs() {
   return pdfJsPromise
 }
 
+function multiplyTransformMatrix(m1, m2) {
+  return [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ]
+}
+
+async function buildSelectablePdfTextLayer(page, logicalVp, pdfjsLib) {
+  if (!page || typeof page.getTextContent !== 'function') return null
+  try {
+    const textContent = await page.getTextContent()
+    const items = Array.isArray(textContent?.items) ? textContent.items : []
+    const layer = el('div', {
+      className: 'v5-pdf-text-layer',
+      style: {
+        width: `${Math.round(logicalVp.width || A4_WIDTH_PX)}px`,
+        height: `${Math.round(logicalVp.height || A4_HEIGHT_PX)}px`,
+      },
+    })
+    const vpTransform = Array.isArray(logicalVp.transform) && logicalVp.transform.length === 6
+      ? logicalVp.transform
+      : [logicalVp.scale || 1, 0, 0, -(logicalVp.scale || 1), 0, logicalVp.height || A4_HEIGHT_PX]
+    const combine = typeof pdfjsLib?.Util?.transform === 'function'
+      ? pdfjsLib.Util.transform
+      : multiplyTransformMatrix
+
+    for (const item of items) {
+      const str = typeof item?.str === 'string' ? item.str : ''
+      if (!str) continue
+      const itemTx = Array.isArray(item.transform) && item.transform.length === 6
+        ? item.transform
+        : [12, 0, 0, 12, 0, 0]
+      const tx = combine(vpTransform, itemTx)
+      const fontHeight = Math.max(8, Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12)
+      const angle = Math.atan2(tx[1], tx[0])
+      const left = Number.isFinite(tx[4]) ? tx[4] : 0
+      const top = Number.isFinite(tx[5]) ? tx[5] - fontHeight : 0
+      const spanStyle = {
+        left: `${left.toFixed(2)}px`,
+        top: `${top.toFixed(2)}px`,
+        fontSize: `${fontHeight.toFixed(2)}px`,
+        lineHeight: '1',
+      }
+      if (Math.abs(angle) > 0.005) {
+        spanStyle.transform = `rotate(${angle.toFixed(4)}rad)`
+        spanStyle.transformOrigin = 'left bottom'
+      }
+      const span = el('span', { className: 'v5-pdf-text-span', text: str, style: spanStyle })
+      layer.appendChild(span)
+      if (item.hasEOL) {
+        layer.appendChild(document.createTextNode('\n'))
+      }
+    }
+    return layer
+  } catch {
+    return null
+  }
+}
+
 export async function mountV5PdfViewer(
   container,
   {
@@ -43,18 +106,21 @@ export async function mountV5PdfViewer(
     loadPdfJs = defaultLoadPdfJs,
     initialPage = 1,
     metaLabel = 'PDF 固定版式',
+    loadingLabel = '正在加载 PDF…',
+    fallbackHint = '',
   } = {},
 ) {
   let destroyed = false
   let zoomMode = 'fit'
   let zoomScale = 0.65
   let pdfDoc = null
+  let pdfJsRef = null
   let focusTimer = null
   const renderedPages = new Set()
   const renderingPages = new Set()
 
   const shell = el('div', { className: 'v5-viewer-shell', dataset: { v5Viewer: 'pdf' } })
-  const indEl = el('span', { className: 'v5-vb-ind', text: '正在加载 PDF…' })
+  const indEl = el('span', { className: 'v5-vb-ind', text: loadingLabel })
   const btnMinus = el('button', { type: 'button', className: 'v5-z-btn', text: '−', title: '缩小', dataset: { zoomAction: 'minus' } })
   const pctEl = el('span', { className: 'v5-z-pct', text: '65%' })
   const btnPlus = el('button', { type: 'button', className: 'v5-z-btn', text: '+', title: '放大', dataset: { zoomAction: 'plus' } })
@@ -151,8 +217,9 @@ export async function mountV5PdfViewer(
           transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
         }).promise
       }
+      const textLayer = await buildSelectablePdfTextLayer(page, logicalVp, pdfJsRef)
       if (destroyed) return
-      entry.pageEl.replaceChildren(canvas)
+      entry.pageEl.replaceChildren(...(textLayer ? [canvas, textLayer] : [canvas]))
       renderedPages.add(entry.pageNum)
       applyScale()
     } catch {
@@ -223,6 +290,7 @@ export async function mountV5PdfViewer(
     if (!pdfjsLib || typeof pdfjsLib.getDocument !== 'function' || !buffer) {
       throw new Error('PDF 渲染引擎暂不可用')
     }
+    pdfJsRef = pdfjsLib
 
     pdfDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise
     if (destroyed) {
@@ -235,7 +303,7 @@ export async function mountV5PdfViewer(
       const gutterEl = el('div', { className: `v5-pdf-pg-gutter${p === initialPage ? ' is-cur' : ''}`, text: `P.${p}` })
       const pageEl = el(
         'article',
-        { className: 'v5-pdf-page', dataset: { pdfPage: String(p) } },
+        { className: 'v5-pdf-page', dataset: { pdfPage: String(p), pageNumber: String(p) } },
         el('div', { className: 'v5-pdf-page-placeholder', text: `第 ${p} 页 · 正在载入…` }),
       )
       const scaleBox = el('div', { className: 'v5-pdf-scale-box' }, pageEl)
@@ -250,14 +318,14 @@ export async function mountV5PdfViewer(
     renderNearbyPages(clampedInit)
   } catch (err) {
     if (!destroyed) {
-      indEl.textContent = 'PDF 预览回退'
+      indEl.textContent = '原件下载回退'
       stack.replaceChildren(
         el(
           'div',
           { className: 'v5-fallback-porcelain' },
           el('h3', { className: 'v5-fallback-title', text: file?.filename || 'PDF 文档' }),
-          el('p', { className: 'v5-fallback-sub', text: err?.message || '当前环境无法直接解析此 PDF 文件，可下载原件查看。' }),
-          el('a', { className: 'v5-hairline-btn', href: downloadUrl, target: '_blank', rel: 'noopener noreferrer', download: '', text: '下载 PDF 原件' }),
+          el('p', { className: 'v5-fallback-sub', text: err?.message || fallbackHint || '当前环境无法直接解析此文档，可下载原件查看。' }),
+          el('a', { className: 'v5-hairline-btn', href: downloadUrl, target: '_blank', rel: 'noopener noreferrer', download: '', text: '下载原文件' }),
         ),
       )
     }

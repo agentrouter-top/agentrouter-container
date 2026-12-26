@@ -3,11 +3,31 @@
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
-const A4_DOC_EXTS = new Set(['.docx', '.doc', '.rtf', '.odt'])
+const A4_DOC_EXTS = new Set(['.docx', '.doc', '.rtf', '.odt', '.wps'])
+const OFFICE_PDF_CONVERTIBLE_EXTS = new Set([
+  '.doc', '.wps', '.rtf', '.odt',
+  '.ppt', '.pptx', '.odp', '.dps',
+  '.xls', '.et', '.ods',
+])
+const OFFICE_PDF_CONVERTIBLE_MIMES = new Set([
+  'application/msword',
+  'application/rtf',
+  'text/rtf',
+  'application/vnd.oasis.opendocument.text',
+  'application/kswps',
+  'application/vnd.ms-works',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.oasis.opendocument.presentation',
+  'application/ksdps',
+  'application/vnd.ms-excel',
+  'application/vnd.oasis.opendocument.spreadsheet',
+  'application/kset',
+])
 const PDF_EXTS = new Set(['.pdf'])
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.heic'])
 const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff'])
-const SPREADSHEET_EXTS = new Set(['.xlsx', '.xls', '.csv', '.tsv', '.ods'])
+const SPREADSHEET_EXTS = new Set(['.xlsx', '.xls', '.csv', '.tsv', '.ods', '.et'])
 const MARKDOWN_EXTS = new Set(['.md', '.markdown'])
 const CODE_EXTS = new Set([
   '.txt', '.json', '.jsonl', '.yaml', '.yml', '.xml', '.sql',
@@ -279,11 +299,28 @@ export async function copyTextToClipboard(text) {
   } catch {
     // fallback below
   }
+  try {
+    if (typeof document !== 'undefined' && document.body && typeof document.execCommand === 'function') {
+      const ta = document.createElement('textarea')
+      ta.value = str
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      ta.style.pointerEvents = 'none'
+      document.body.appendChild(ta)
+      ta.select?.()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      if (ok) return true
+    }
+  } catch {
+    // ignore fallback failure
+  }
   return false
 }
 
 const NON_TEXT_BINARY_EXT_RE =
-  /\.(?:xlsx|xls|xlsm|ods|zip|rar|7z|tar|gz|pdf|doc|rtf|odt|ppt|pptx|png|jpe?g|webp|gif|bmp|tif|tiff|heic|mp3|wav|m4a|aac|ogg|mp4|webm|exe|bin|dmg)$/i
+  /\.(?:xlsx|xls|xlsm|ods|et|zip|rar|7z|tar|gz|pdf|doc|wps|rtf|odt|ppt|pptx|odp|dps|png|jpe?g|webp|gif|bmp|tif|tiff|heic|mp3|wav|m4a|aac|ogg|mp4|webm|exe|bin|dmg)$/i
 
 function getLowerFileExt(file) {
   const name = String(file?.filename || getBasename(file?.path || '')).trim().toLowerCase()
@@ -293,6 +330,16 @@ function getLowerFileExt(file) {
 
 export function isOoxmlDocx(file) {
   return getLowerFileExt(file) === '.docx'
+}
+
+export function isOfficePdfConvertible(file) {
+  if (!file || typeof file !== 'object') return false
+  if (isOoxmlDocx(file)) return false
+  const ext = getLowerFileExt(file)
+  if (ext === '.xlsx' || ext === '.csv' || ext === '.tsv') return false
+  if (OFFICE_PDF_CONVERTIBLE_EXTS.has(ext)) return true
+  const mime = String(file.mimeType || '').split(';')[0]?.trim().toLowerCase() || ''
+  return Boolean(mime && OFFICE_PDF_CONVERTIBLE_MIMES.has(mime))
 }
 
 export function isNonTextBinaryFile(file) {
@@ -338,4 +385,50 @@ export function selectPrimaryRigidA4Doc(files, primaryDocFileId = null) {
     return String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
   })
   return eligible[0] || null
+}
+
+export function buildEmptyA4Card(onBackToBrief) {
+  return el(
+    'div',
+    { className: 'v5-editorial-desk' },
+    el(
+      'div',
+      { className: 'v5-md-sheet v5-canvas-empty' },
+      el('h3', { className: 'v5-canvas-empty-title', text: '尚未生成主文档成稿' }),
+      el('p', {
+        className: 'v5-canvas-empty-sub',
+        text: '当前工程仓库尚无 Word（.docx）或 Markdown 主文档成稿。可向右侧主对话交代目标启动起草，或先在左侧目录查看已有参考附件。',
+      }),
+      el('button', {
+        type: 'button',
+        className: 'v5-hairline-btn',
+        text: '返回项目简报',
+        on: { click: () => onBackToBrief?.() },
+      }),
+    ),
+  )
+}
+
+export function buildBinaryFallbackCard(targetFile, downloadUrl) {
+  return el(
+    'div',
+    { className: 'v5-reader-desk' },
+    el(
+      'div',
+      { className: 'v5-fallback-porcelain' },
+      el('h3', { className: 'v5-fallback-title', text: targetFile?.filename || '未知文件' }),
+      el('p', {
+        className: 'v5-fallback-sub',
+        text: `${formatFileSize(targetFile?.bytes)} · 该格式暂不支持在线预览，请下载原件查看。`,
+      }),
+      el('a', {
+        className: 'v5-hairline-btn',
+        href: downloadUrl || '#',
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        download: '',
+        text: '下载原文件',
+      }),
+    ),
+  )
 }

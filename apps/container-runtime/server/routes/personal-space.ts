@@ -24,6 +24,7 @@ import {
   readRawBody,
   sendJson,
   serveByteStreamWithRange,
+  serveOfficePreviewPdfResponse,
   type CustomerRouteIdentity,
   type RouteContext,
 } from './helpers.ts'
@@ -296,6 +297,24 @@ export async function tryRoutePersonalSpaceAndAliases(
       return true
     }
 
+    const previewPdfMatch = psSubpath.match(/^\/files\/([^/]+)\/preview-pdf$/)
+    if ((method === 'GET' || method === 'HEAD') && previewPdfMatch) {
+      const fileId = decodePathParam(previewPdfMatch[1]!)
+      const { meta, bytes } = await getPersonalSpaceFileContent(store, customer.subject, fileId)
+      await serveOfficePreviewPdfResponse(
+        res,
+        method,
+        config,
+        {
+          filename: meta.filename,
+          mimeType: meta.mimeType,
+          sha256: meta.sha256,
+        },
+        bytes,
+      )
+      return true
+    }
+
     const deleteMatch = psSubpath.match(/^\/files\/([^/]+)$/)
     if (method === 'DELETE' && deleteMatch) {
       const fileId = decodePathParam(deleteMatch[1]!)
@@ -328,6 +347,30 @@ export async function tryRoutePersonalSpaceAndAliases(
   // 3. Top-level `/api/projects` & `/api/projects/*` aliases -> canonical `tryRouteCustomerProjects`
   if (pathname === '/api/projects' || pathname.startsWith('/api/projects/')) {
     const customer = await resolveCustomerIdentityForRoute(ctx, req)
+    const projectPreviewAliasMatch = pathname.match(
+      /^\/api\/projects\/([^/]+)\/files\/([^/]+)\/preview-pdf$/,
+    )
+    if ((method === 'GET' || method === 'HEAD') && projectPreviewAliasMatch) {
+      const projectId = decodePathParam(projectPreviewAliasMatch[1]!)
+      const fileId = decodePathParam(projectPreviewAliasMatch[2]!)
+      const { meta, bytes } = await store.getFileForDownload(projectId, fileId, customer.access)
+      await serveOfficePreviewPdfResponse(
+        res,
+        method,
+        config,
+        {
+          filename: meta.filename,
+          mimeType: meta.mimeType,
+          sha256: meta.sha256,
+        },
+        bytes,
+        (outBytes) =>
+          outBytes > 0
+            ? store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes })
+            : Promise.resolve(),
+      )
+      return true
+    }
     const canonicalPath = `/api/container/v1${pathname.slice('/api'.length)}`
     const handled = await tryRouteCustomerProjects(
       ctx,

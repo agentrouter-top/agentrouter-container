@@ -6,8 +6,10 @@ import type { AiAccessGateService } from '../access-gate.ts'
 import type { AuthService, CustomerIdentity } from '../auth.ts'
 import type { StoreBusinessSyncReporter } from '../business-sync.ts'
 import type { RuntimeConfig } from '../config.ts'
+import { convertOfficeFileToPdf } from '../domains/preview/office-preview-service.ts'
 import { HttpError } from '../errors.ts'
 import type { ContainerStore, ProjectAccessContext } from '../store.ts'
+import { contentDispositionInline } from './streaming.ts'
 
 export {
   contentDisposition,
@@ -441,6 +443,40 @@ export function sendJson(
   })
   res.end(body)
   return body.byteLength
+}
+
+export async function serveOfficePreviewPdfResponse(
+  res: ServerResponse,
+  method: string,
+  config: RuntimeConfig,
+  meta: { filename: string; mimeType: string; sha256: string },
+  bytes: Uint8Array,
+  onBeforeSend?: (bytesOut: number) => Promise<void>,
+): Promise<number> {
+  const { pdfBytes, cacheStatus, pdfFilename } = await convertOfficeFileToPdf({
+    fileBytes: bytes,
+    filename: meta.filename,
+    mimeType: meta.mimeType,
+    sha256: meta.sha256,
+    cacheDir: config.storageDir,
+    gotenbergUrl: config.officePreviewGotenbergUrl,
+    timeoutMs: config.officePreviewTimeoutMs,
+    maxBytes: config.officePreviewMaxBytes,
+  })
+  const outBytes = method === 'HEAD' ? 0 : pdfBytes.byteLength
+  if (onBeforeSend && outBytes > 0) {
+    await onBeforeSend(outBytes)
+  }
+  res.writeHead(200, {
+    'Content-Type': 'application/pdf',
+    'Content-Length': String(pdfBytes.byteLength),
+    'Cache-Control': 'private, max-age=3600',
+    'Content-Disposition': contentDispositionInline(pdfFilename),
+    'X-Content-Type-Options': 'nosniff',
+    'X-Preview-Cache': cacheStatus,
+  })
+  res.end(method === 'HEAD' ? undefined : Buffer.from(pdfBytes))
+  return outBytes
 }
 
 export function resolveRequestBaseUrl(req: IncomingMessage): string {

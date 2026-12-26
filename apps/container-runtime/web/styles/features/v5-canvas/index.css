@@ -142,8 +142,12 @@
 .v5-pdf-pg-gutter { flex: 0 0 34px; width: 34px; padding-top: 6px; text-align: right; font-family: var(--v5-font-mono); font-size: 10.4px; font-variant-numeric: tabular-nums; color: var(--v5-ink-faint); user-select: none; }
 .v5-pdf-pg-gutter.is-cur { color: var(--v5-indigo); font-weight: 650; }
 .v5-pdf-scale-box { position: relative; flex: 0 0 auto; border-radius: 3px; background: var(--v5-paper); overflow: hidden; box-shadow: var(--v5-shadow-a4); }
-.v5-pdf-page { position: absolute; top: 0; left: 0; width: 794px; height: 1123px; transform-origin: top left; background: var(--v5-paper); border: 1px solid rgba(43, 37, 66, 0.13); }
+.v5-pdf-page { position: absolute; top: 0; left: 0; width: 794px; height: 1123px; transform-origin: top left; background: var(--v5-paper); border: 1px solid rgba(43, 37, 66, 0.13); overflow: hidden; }
 .v5-pdf-canvas { display: block; }
+.v5-pdf-text-layer { position: absolute; inset: 0; overflow: hidden; line-height: 1; user-select: text; -webkit-user-select: text; pointer-events: auto; z-index: 2; }
+.v5-pdf-text-span { position: absolute; white-space: pre; color: transparent; cursor: text; user-select: text; -webkit-user-select: text; }
+.v5-pdf-text-layer ::selection, .v5-a4-page ::selection, .v5-md-sheet ::selection, .v5-md-porcelain ::selection, .v5-code-pre ::selection { background: rgba(91, 77, 150, 0.22); }
+.v5-a4-page, .v5-md-sheet, .v5-md-porcelain, .v5-code-pre, .v5-sheet-table td:not(.v5-row-num) { user-select: text; -webkit-user-select: text; }
 .v5-pdf-page-placeholder, .v5-pdf-page-fallback { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font-family: var(--v5-font-mono); font-size: 13px; color: var(--v5-ink-faint); }
 
 /* Image / Scan Porcelain Mat */
@@ -282,7 +286,48 @@
 .v5-dl-row.is-ctx { color: var(--v5-ink-muted); padding-left: 12px; }
 
 /* ==========================================================================
-   5. COMPACT LAPTOP RESPONSIVE BREAKPOINT (`1280×800`, <= 1340px)
+   5. SOLID-PORCELAIN SELECTION TOOLBAR, INLINE ANNOTATOR & RIGHT-CLICK MENU
+   ========================================================================== */
+.v5-sel-toolbar { position: fixed; z-index: 420; display: inline-flex; align-items: center; gap: 2px; height: 34px; padding: 3px 5px; background: #FFFFFF; border: 1px solid rgba(43, 37, 66, 0.14); border-radius: 9px; box-shadow: 0 2px 6px rgba(21, 19, 32, 0.07), 0 12px 28px -12px rgba(21, 19, 32, 0.24); }
+.v5-sel-btn { appearance: none; border: 0; background: transparent; height: 26px; padding: 0 9px; border-radius: 6px; font-family: var(--v5-font-sans); font-size: 11.6px; font-weight: 560; color: var(--v5-ink-body); cursor: pointer; white-space: nowrap; }
+.v5-sel-btn:hover { background: var(--v5-surface); color: var(--v5-ink); }
+.v5-sel-btn.is-accent { color: var(--v5-indigo-deep); font-weight: 620; }
+.v5-sel-btn.is-accent:hover { background: var(--v5-indigo-soft); }
+.v5-sel-btn.is-mark { color: var(--v5-amber-deep); font-weight: 620; }
+.v5-sel-btn.is-mark:hover { background: var(--v5-bg-margin-amber); }
+.v5-sel-sep { width: 1px; height: 14px; background: rgba(43, 37, 66, 0.12); margin: 0 2px; }
+
+.v5-sel-annot-popover { position: fixed; z-index: 430; width: 316px; background: #FFFFFF; border: 1px solid rgba(43, 37, 66, 0.14); border-radius: 11px; padding: 12px 13px; box-shadow: 0 4px 10px rgba(21, 19, 32, 0.08), 0 20px 42px -18px rgba(21, 19, 32, 0.28); display: flex; flex-direction: column; gap: 9px; }
+.v5-sel-annot-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.v5-sel-annot-k { font-size: 11.8px; font-weight: 650; color: var(--v5-ink); }
+.v5-sel-annot-pg { font-family: var(--v5-font-mono); font-size: 10.4px; color: var(--v5-indigo); background: var(--v5-indigo-soft); padding: 1px 6px; border-radius: 4px; font-weight: 620; }
+.v5-sel-annot-quote { font-size: 11.4px; line-height: 1.5; color: var(--v5-ink-muted); background: var(--v5-surface); border-left: 2px solid var(--v5-indigo); padding: 6px 9px; border-radius: 0 6px 6px 0; max-height: 54px; overflow: hidden; }
+.v5-sel-preset-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.v5-sel-preset-chip { appearance: none; border: 1px solid var(--v5-line-mid); background: #FFFFFF; height: 24px; padding: 0 9px; border-radius: 999px; font-size: 11px; font-weight: 560; color: var(--v5-ink-sec); cursor: pointer; }
+.v5-sel-preset-chip:hover { border-color: var(--v5-indigo-line); color: var(--v5-indigo-deep); }
+.v5-sel-preset-chip.is-selected { background: var(--v5-indigo-soft); border-color: var(--v5-indigo); color: var(--v5-indigo-deep); font-weight: 640; }
+.v5-sel-preset-chip.is-selected.is-tone-warn, .v5-sel-preset-chip.is-selected.is-tone-danger { background: var(--v5-bg-margin-amber); border-color: var(--v5-amber); color: var(--v5-amber-deep); }
+.v5-sel-preset-chip.is-selected.is-tone-success { background: var(--v5-diff-add-bg); border-color: var(--v5-glacier); color: var(--v5-glacier); }
+.v5-sel-annot-popover input.v5-sel-annot-input { width: 100%; height: 34px; min-height: 34px; padding: 0 10px; border: 1px solid var(--v5-line-mid); border-radius: 7px; background: #FFFFFF; color: var(--v5-ink); font-family: var(--v5-font-sans); font-size: 12px; line-height: 1.4; box-sizing: border-box; outline: none; box-shadow: none; }
+.v5-sel-annot-popover input.v5-sel-annot-input:focus { border-color: var(--v5-indigo); box-shadow: 0 0 0 2px rgba(91, 77, 150, 0.14); }
+.v5-sel-annot-foot { display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
+.v5-sel-annot-cancel { appearance: none; border: 0; background: transparent; height: 27px; padding: 0 10px; border-radius: 6px; font-size: 11.4px; color: var(--v5-ink-muted); cursor: pointer; }
+.v5-sel-annot-cancel:hover { background: var(--v5-surface); color: var(--v5-ink); }
+.v5-sel-annot-save { appearance: none; border: 1px solid var(--v5-ink); background: var(--v5-ink); color: #F7F6FC; height: 27px; padding: 0 12px; border-radius: 999px; font-size: 11.4px; font-weight: 600; cursor: pointer; }
+.v5-sel-annot-save:hover { background: var(--v5-indigo-deep); border-color: var(--v5-indigo-deep); }
+.v5-sel-annot-save:disabled { opacity: 0.6; cursor: default; }
+
+.v5-ctx-menu { position: fixed; z-index: 440; min-width: 172px; padding: 5px; background: #FFFFFF; border: 1px solid rgba(43, 37, 66, 0.14); border-radius: 10px; box-shadow: 0 4px 10px rgba(21, 19, 32, 0.08), 0 18px 38px -16px rgba(21, 19, 32, 0.26); display: flex; flex-direction: column; gap: 1px; }
+.v5-ctx-item { appearance: none; border: 0; background: transparent; width: 100%; text-align: left; height: 30px; padding: 0 10px; border-radius: 6px; font-family: var(--v5-font-sans); font-size: 12px; font-weight: 540; color: var(--v5-ink-body); text-decoration: none; display: flex; align-items: center; cursor: pointer; box-sizing: border-box; }
+.v5-ctx-item:hover { background: var(--v5-surface); color: var(--v5-ink); }
+.v5-ctx-item.is-accent { color: var(--v5-indigo-deep); font-weight: 600; }
+.v5-ctx-item.is-accent:hover { background: var(--v5-indigo-soft); }
+.v5-ctx-item.is-mark { color: var(--v5-amber-deep); font-weight: 600; }
+.v5-ctx-item.is-mark:hover { background: var(--v5-bg-margin-amber); }
+.v5-ctx-sep { height: 1px; background: var(--v5-line-hair); margin: 4px 6px; }
+
+/* ==========================================================================
+   6. COMPACT LAPTOP RESPONSIVE BREAKPOINT (`1280×800`, <= 1340px)
    ========================================================================== */
 @media (max-width: 1340px) {
   .v5-a4-zoom-bar, .v5-viewer-bar { flex-basis: var(--v5-zoombar-h-compact); height: var(--v5-zoombar-h-compact); padding: 0 12px; }

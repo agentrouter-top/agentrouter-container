@@ -827,6 +827,10 @@ export function buildFileDownloadUrl(projectId, fileId, { inline = false } = {})
   return inline ? `${base}?inline=1` : base
 }
 
+export function buildFilePreviewPdfUrl(projectId, fileId) {
+  return `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/preview-pdf`
+}
+
 export function buildFileExportUrl(projectId, fileId, format = 'docx') {
   const base = `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/export`
   return `${base}?format=${encodeURIComponent(format)}`
@@ -838,6 +842,20 @@ export async function fetchFileArrayBuffer(projectId, fileId) {
   })
   if (!res.ok) {
     throw new Error(`加载文件失败 (${res.status})`)
+  }
+  return res.arrayBuffer()
+}
+
+export async function fetchFilePreviewPdfArrayBuffer(projectId, fileId, opts = {}) {
+  const res = await fetch(buildFilePreviewPdfUrl(projectId, fileId), {
+    credentials: 'same-origin',
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  })
+  if (!res.ok) {
+    const contentType = res.headers?.get?.('content-type') || ''
+    const isJson = contentType.includes('application/json')
+    const data = isJson ? await res.json().catch(() => null) : await res.text().catch(() => '')
+    throw buildApiError(res.status, isJson, data)
   }
   return res.arrayBuffer()
 }
@@ -1490,6 +1508,10 @@ export function buildPersonalSpaceContentUrl(fileId, { download = false } = {}) 
   return download ? `${base}?download=1` : base
 }
 
+export function buildPersonalSpacePreviewPdfUrl(fileId) {
+  return `/api/personal-space/files/${encodeURIComponent(fileId)}/preview-pdf`
+}
+
 export async function fetchPersonalSpaceFileArrayBuffer(fileId, opts = {}) {
   const res = await fetch(buildPersonalSpaceContentUrl(fileId), {
     credentials: 'same-origin',
@@ -1497,6 +1519,20 @@ export async function fetchPersonalSpaceFileArrayBuffer(fileId, opts = {}) {
   })
   if (!res.ok) {
     throw buildApiError(res.status, false, `加载个人空间文件失败 (${res.status})`)
+  }
+  return res.arrayBuffer()
+}
+
+export async function fetchPersonalSpacePreviewPdfArrayBuffer(fileId, opts = {}) {
+  const res = await fetch(buildPersonalSpacePreviewPdfUrl(fileId), {
+    credentials: 'same-origin',
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  })
+  if (!res.ok) {
+    const contentType = res.headers?.get?.('content-type') || ''
+    const isJson = contentType.includes('application/json')
+    const data = isJson ? await res.json().catch(() => null) : await res.text().catch(() => '')
+    throw buildApiError(res.status, isJson, data)
   }
   return res.arrayBuffer()
 }

@@ -73,8 +73,9 @@ class MiniFragment {
 class MiniElement {
   nodeType = 1
   tagName: string
-  id = ''; type = ''; src = ''; alt = ''; href = ''; target = ''; rel = ''; title = ''
+  id = ''; type = ''; src = ''; alt = ''; href = ''; target = ''; rel = ''; title = ''; value = ''
   disabled = false
+  focused = false
   clientWidth = 680; offsetWidth = 100; width = 0; height = 0; naturalWidth = 0; naturalHeight = 0
   scrolledIntoView = false
   attributes = new Map<string, string>()
@@ -103,12 +104,22 @@ class MiniElement {
       node.childNodes = []
       return node
     }
-    if (node instanceof MiniElement) node.parentNode = this
+    if (node instanceof MiniElement || node instanceof MiniTextNode) {
+      ;(node as MiniElement).parentNode = this
+    }
     this.childNodes.push(node as MiniElement | MiniTextNode)
     return node
   }
   append(...nodes: Array<MiniElement | MiniTextNode | MiniFragment | string>) {
     for (const n of nodes) this.appendChild(typeof n === 'string' ? new MiniTextNode(n) : n)
+  }
+  removeChild(node: MiniElement | MiniTextNode) {
+    const idx = this.childNodes.indexOf(node)
+    if (idx >= 0) this.childNodes.splice(idx, 1)
+    ;(node as MiniElement).parentNode = null
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this)
   }
   replaceChildren(...nodes: Array<MiniElement | MiniTextNode | MiniFragment | string>) {
     this.childNodes = []; this._text = ''; this.append(...nodes)
@@ -119,7 +130,13 @@ class MiniElement {
   removeEventListener(type: string, fn: (e: unknown) => void) {
     const arr = this.listeners.get(type) ?? []; const idx = arr.indexOf(fn); if (idx >= 0) arr.splice(idx, 1)
   }
-  click() { for (const fn of this.listeners.get('click') ?? []) fn({ preventDefault() {}, stopPropagation() {}, target: this }) }
+  dispatchEvent(evt: { type: string; target?: unknown; [k: string]: unknown }) {
+    const eventObj = { preventDefault() {}, stopPropagation() {}, target: this, ...evt }
+    for (const fn of [...(this.listeners.get(evt.type) ?? [])]) fn(eventObj)
+    return true
+  }
+  click() { this.dispatchEvent({ type: 'click', target: this }) }
+  focus() { this.focused = true }
   scrollIntoView() { this.scrolledIntoView = true }
   getBoundingClientRect() { return { top: 0, left: 0, width: this.clientWidth, height: 600 } }
   getContext() { return {} }
@@ -182,11 +199,16 @@ class MiniElement {
 function installTestEnv(initialWidth = 1440) {
   const prevDoc = globalThis.document, prevWin = globalThis.window, prevRO = globalThis.ResizeObserver
   const body = new MiniElement('body')
+  const docListeners = new Map<string, Array<(e: unknown) => void>>()
   const winListeners = new Map<string, Array<(e: unknown) => void>>()
   const dispatched: Array<{ type: string; detail: unknown }> = []
+  let mockSelection: unknown = null
   const winObj = {
     innerWidth: initialWidth,
+    innerHeight: 900,
     devicePixelRatio: 1,
+    getSelection: () => mockSelection,
+    setMockSelection: (sel: unknown) => { mockSelection = sel },
     addEventListener(type: string, fn: (e: unknown) => void) { const a = winListeners.get(type) ?? []; a.push(fn); winListeners.set(type, a) },
     removeEventListener(type: string, fn: (e: unknown) => void) { const a = winListeners.get(type) ?? []; const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1) },
     dispatchEvent(evt: { type: string; detail?: unknown }) {
@@ -202,11 +224,15 @@ function installTestEnv(initialWidth = 1440) {
     createTextNode: (txt: string) => new MiniTextNode(txt),
     createDocumentFragment: () => new MiniFragment(),
     getElementById: (id: string) => body.querySelector(`#${id}`),
+    addEventListener(type: string, fn: (e: unknown) => void) { const a = docListeners.get(type) ?? []; a.push(fn); docListeners.set(type, a) },
+    removeEventListener(type: string, fn: (e: unknown) => void) { const a = docListeners.get(type) ?? []; const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1) },
+    dispatchEvent(evt: { type: string; [k: string]: unknown }) { for (const fn of [...(docListeners.get(evt.type) ?? [])]) fn(evt); return true },
   }
   ;(globalThis as unknown as { window: unknown }).window = winObj
   ;(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class { observe() {} disconnect() {} }
   return {
     win: winObj,
+    body,
     dispatched,
     restore() {
       ;(globalThis as unknown as { document: unknown }).document = prevDoc
@@ -888,6 +914,268 @@ describe('XuZhang V5 FE-2 Canvas: Universal README, Rigid A4 (794×1123), SSE Ca
       expect(ctrl.getState().view).toBe('file')
       expect(viewportEl.querySelector('.v5-sheet-table')).toBeTruthy()
       expect(viewportEl.textContent).toContain('核心交换机')
+
+      ctrl.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('8. routes .doc/.ppt/.pptx/.wps to /preview-pdf (graceful 503 porcelain fallback) and unlocks Personal Space .docx A4 preview', async () => {
+    const env = installTestEnv(1440)
+    try {
+      const rootEl = new MiniElement('div')
+      const subbarEl = new MiniElement('div')
+      const viewportEl = new MiniElement('div')
+      const toastEl = new MiniElement('div')
+
+      const err503 = Object.assign(new Error('文档在线转换服务暂未启用，请下载原件查看'), {
+        status: 503,
+        code: 'preview_converter_unavailable',
+      })
+      const fetchPreviewPdfRepo = vi.fn(async () => { throw err503 })
+      const fetchPreviewPdfPersonal = vi.fn(async () => { throw err503 })
+      const fetchPersonalBuf = vi.fn(async () => new Uint8Array([80, 75, 3, 4]).buffer)
+
+      syncChatAndPreviewProject({
+        project: { id: 'prj_office', title: '通用办公预览项目', latestVersion: 'v0.1' },
+        files: [
+          { id: 'fil_ppt', area: 'inputs', filename: '项目路演.pptx', bytes: 204800 },
+          { id: 'fil_doc', area: 'inputs', filename: '历史合同.doc', bytes: 102400 },
+        ],
+        annotations: [],
+      })
+      state.personalSpaceFiles = [
+        { id: 'psf_docx', filename: '个人资料模板.docx', bytes: 51200 },
+        { id: 'psf_wps', filename: '旧版汇报.wps', bytes: 32000 },
+      ]
+
+      const ctrl = createV5CanvasController({
+        rootEl,
+        subbarEl,
+        viewportEl,
+        toastEl,
+        apiClient: {
+          fetchFilePreviewPdfArrayBuffer: fetchPreviewPdfRepo,
+          fetchPersonalSpacePreviewPdfArrayBuffer: fetchPreviewPdfPersonal,
+          fetchPersonalSpaceFileArrayBuffer: fetchPersonalBuf,
+          buildFileDownloadUrl: (_pid: string, fid: string) => `/dl/${fid}`,
+          buildPersonalSpaceContentUrl: (fid: string) => `/ps/${fid}`,
+        },
+      })
+
+      // (a) Repo `.pptx` routes to fetchFilePreviewPdfArrayBuffer and falls back cleanly on 503
+      await ctrl.openFile({ id: 'fil_ppt', filename: '项目路演.pptx', bytes: 204800 }, { space: 'repo', projectId: 'prj_office' })
+      expect(fetchPreviewPdfRepo).toHaveBeenCalledWith('prj_office', 'fil_ppt')
+      expect(viewportEl.querySelector('.v5-fallback-porcelain')).toBeTruthy()
+      expect(viewportEl.textContent).toContain('文档在线转换服务暂未启用')
+
+      // (b) Personal Space `.wps` routes to fetchPersonalSpacePreviewPdfArrayBuffer
+      await ctrl.openFile({ id: 'psf_wps', filename: '旧版汇报.wps', bytes: 32000 }, { space: 'personal' })
+      expect(fetchPreviewPdfPersonal).toHaveBeenCalledWith('psf_wps')
+      expect(viewportEl.querySelector('.v5-fallback-porcelain')).toBeTruthy()
+
+      // (c) Personal Space `.docx` opens in Rigid A4 viewer using personal space buffer!
+      await ctrl.openFile({ id: 'psf_docx', filename: '个人资料模板.docx', bytes: 51200 }, { space: 'personal' })
+      expect(fetchPersonalBuf).toHaveBeenCalledWith('psf_docx')
+      expect(state.activeSpace).toBe('personal')
+      expect(viewportEl.querySelector('.v5-a4-shell')).toBeTruthy()
+
+      ctrl.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('9. renders a selectable PDF.js Text Layer (.v5-pdf-text-layer + spans) alongside PDF canvas pages', async () => {
+    const env = installTestEnv(1440)
+    try {
+      const pdfHost = new MiniElement('div')
+      const pdfHandle = await mountV5PdfViewer(pdfHost, {
+        file: { id: 'f_pdf_txt', filename: '可划词合同.pdf', bytes: 120_000 },
+        fetchBuffer: async () => new Uint8Array([37, 80, 68, 70]).buffer,
+        loadPdfJs: async () => ({
+          getDocument: () => ({
+            promise: Promise.resolve({
+              numPages: 1,
+              getPage: async () => ({
+                getViewport: ({ scale }: { scale: number }) => ({
+                  scale,
+                  width: 595 * scale,
+                  height: 842 * scale,
+                  transform: [scale, 0, 0, -scale, 0, 842 * scale],
+                }),
+                render: () => ({ promise: Promise.resolve() }),
+                getTextContent: async () => ({
+                  items: [
+                    { str: '第一条 违约责任与响应时效', transform: [12, 0, 0, 12, 72, 740], hasEOL: true },
+                    { str: '15 分钟内完成远程应急接入。', transform: [11, 0, 0, 11, 72, 718], hasEOL: false },
+                  ],
+                }),
+              }),
+              destroy: () => Promise.resolve(),
+            }),
+          }),
+        }),
+      })
+      await new Promise((r) => setTimeout(r, 20))
+
+      const textLayer = pdfHost.querySelector('.v5-pdf-text-layer')
+      expect(textLayer).toBeTruthy()
+      const spans = pdfHost.querySelectorAll('.v5-pdf-text-span')
+      expect(spans).toHaveLength(2)
+      expect(spans[0]?.textContent).toBe('第一条 违约责任与响应时效')
+      expect(spans[1]?.textContent).toBe('15 分钟内完成远程应急接入。')
+      pdfHandle.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('10. powers porcelain Selection Toolbar (copy / quote-to-chat / inline annotation -> live Margin Note) and Right-Click Context Menu without hijacking inputs', async () => {
+    const env = installTestEnv(1440)
+    try {
+      const rootEl = new MiniElement('div')
+      const subbarEl = new MiniElement('div')
+      const viewportEl = new MiniElement('div')
+      const toastEl = new MiniElement('div')
+      const chatInput = new MiniElement('textarea')
+      chatInput.setAttribute('id', 'v5-c3-input')
+      env.body.append(rootEl, viewportEl, chatInput)
+
+      const createdCalls: unknown[] = []
+      syncChatAndPreviewProject({
+        project: { id: 'prj_sel', title: '划词批注测试工程', latestVersion: 'v1.0' },
+        files: [
+          { id: 'fil_a4', area: 'deliverables', filename: '技术方案总稿.md', path: '05 交付成稿/技术方案总稿.md', version: 'v1.0' },
+        ],
+        annotations: [],
+      })
+
+      const ctrl = createV5CanvasController({
+        rootEl,
+        subbarEl,
+        viewportEl,
+        toastEl,
+        apiClient: {
+          fetchFileText: async () => '# 第四章 驻场运维\n\n## 4.2 响应时效承诺\n\n核心故障 15 分钟内完成远程诊断，2 小时内抵达现场处置。',
+          buildFileDownloadUrl: () => '/dl/fil_a4',
+          createAnnotation: async (pid: string, payload: Record<string, unknown>) => {
+            createdCalls.push({ pid, payload })
+            return {
+              annotation: {
+                id: 'ann_live_1',
+                projectId: pid,
+                targetKind: 'file',
+                targetId: 'fil_a4',
+                anchor: payload.anchor,
+                presetId: payload.presetId,
+                presetLabel: '待核实',
+                intent: 'verify',
+                comment: payload.comment || null,
+                status: 'open',
+              },
+            }
+          },
+        },
+      })
+
+      await ctrl.openRigidA4Doc(null, { projectId: 'prj_sel' })
+      const paraEl = viewportEl.querySelector('.v5-a4-p')!
+      expect(paraEl).toBeTruthy()
+      expect(viewportEl.querySelectorAll('.v5-mn-card')).toHaveLength(0)
+
+      // Mock user selecting text inside the A4 paragraph
+      env.win.setMockSelection({
+        isCollapsed: false,
+        anchorNode: paraEl,
+        rangeCount: 1,
+        toString: () => '15 分钟内完成远程诊断',
+        getRangeAt: () => ({
+          startContainer: paraEl,
+          getBoundingClientRect: () => ({ left: 260, top: 240, right: 440, bottom: 262, width: 180, height: 22 }),
+        }),
+      })
+
+      // Trigger mouseup on viewport -> solid porcelain selection toolbar appears!
+      viewportEl.dispatchEvent({ type: 'mouseup', target: paraEl })
+      const toolbar = env.body.querySelector('.v5-sel-toolbar')
+      expect(toolbar).toBeTruthy()
+      expect(toolbar?.querySelectorAll('.v5-sel-btn').map((b) => b.textContent)).toEqual(['复制', '引用到对话', '添加标记'])
+
+      // Click `添加标记` -> opens inline annotation composer, select `verify`, enter comment & save!
+      toolbar?.querySelector('[data-sel-action="annotate"]')?.click()
+      const popover = env.body.querySelector('.v5-sel-annot-popover')
+      expect(popover).toBeTruthy()
+      popover?.querySelector('[data-preset-id="verify"]')?.click()
+      const commentInput = popover?.querySelector('.v5-sel-annot-input')!
+      commentInput.value = '请核对 SLA 违约罚则条款'
+      popover?.querySelector('[data-sel-action="save-annotation"]')?.click()
+      await new Promise((r) => setTimeout(r, 15))
+
+      expect(createdCalls).toHaveLength(1)
+      expect(createdCalls[0]).toMatchObject({
+        pid: 'prj_sel',
+        payload: {
+          presetId: 'verify',
+          comment: '请核对 SLA 违约罚则条款',
+          anchor: {
+            targetKind: 'file',
+            targetId: 'fil_a4',
+            locator: { kind: 'text_quote', exact: '15 分钟内完成远程诊断', page: 1 },
+          },
+        },
+      })
+
+      // Live Margin Note immediately rendered in A4 paper without full reload + event dispatched!
+      const marginCards = viewportEl.querySelectorAll('.v5-mn-card')
+      expect(marginCards).toHaveLength(1)
+      expect(marginCards[0]?.textContent).toContain('请核对 SLA 违约罚则条款')
+      expect(env.dispatched.some((e) => e.type === 'xuzhang:annotations-changed')).toBe(true)
+
+      // Trigger Quote-to-Chat via porcelain right-click context menu!
+      let prevented = false
+      viewportEl.dispatchEvent({
+        type: 'contextmenu',
+        target: paraEl,
+        clientX: 300,
+        clientY: 280,
+        preventDefault: () => { prevented = true },
+      })
+      expect(prevented).toBe(true)
+      const ctxMenu = env.body.querySelector('.v5-ctx-menu')
+      expect(ctxMenu).toBeTruthy()
+      expect(ctxMenu?.querySelectorAll('.v5-ctx-item').map((i) => i.textContent)).toEqual([
+        '复制选中文字',
+        '引用到对话',
+        '添加批注标记',
+        '复制文件名',
+        '复制全文',
+        '下载原文件',
+      ])
+
+      ctxMenu?.querySelector('[data-ctx-action="quote-selection"]')?.click()
+      expect(state.activeQuote).toMatchObject({
+        fileId: 'fil_a4',
+        filename: '技术方案总稿.md',
+        selectedText: '15 分钟内完成远程诊断',
+        spaceScope: 'project',
+      })
+      expect(chatInput.focused).toBe(true)
+      expect(env.dispatched.some((e) => e.type === 'xuzhang:quote-to-chat')).toBe(true)
+
+      // Right-clicking inside an <input> MUST NOT be hijacked!
+      const nativeInput = new MiniElement('input')
+      viewportEl.appendChild(nativeInput)
+      let inputPrevented = false
+      viewportEl.dispatchEvent({
+        type: 'contextmenu',
+        target: nativeInput,
+        clientX: 100,
+        clientY: 100,
+        preventDefault: () => { inputPrevented = true },
+      })
+      expect(inputPrevented).toBe(false)
 
       ctrl.destroy()
     } finally {
