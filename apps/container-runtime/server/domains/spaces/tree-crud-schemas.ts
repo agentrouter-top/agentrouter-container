@@ -355,7 +355,8 @@ export function validateSafeNodeName(raw: string, maxLen = 120): string {
     trimmed.length > maxLen ||
     trimmed === '.' ||
     trimmed === '..' ||
-    trimmed.startsWith('.ar-') ||
+    /^\.ar-/i.test(trimmed) ||
+    /^[A-Za-z]:/.test(trimmed) ||
     /[\u0000-\u001f\u007f/\\]/.test(trimmed)
   ) {
     throw new HttpError(
@@ -422,7 +423,7 @@ export function normalizeSafeUploadRelativePath(raw: string): string {
   const clean = trimmed.replace(/\\/g, '/').replace(/\/+$/, '')
   const segments = clean.split('/')
   for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..' || seg.startsWith('.ar-')) {
+    if (!seg || seg === '.' || seg === '..' || /^\.ar-/i.test(seg)) {
       throw new HttpError(400, 'invalid_path', `Invalid or reserved path segment "${seg}"`)
     }
   }

@@ -1,7 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
   ABP_PROTOCOL_VERSION,
-  SafeRelativePathSchema,
   SandboxAreaSchema,
   type ProjectStatus,
 } from '@agentrouter-top/container-protocol'
@@ -10,6 +9,10 @@ import {
   emitFeedbackTraceEvent,
 } from '../domains/feedback/canvas-focus-service.ts'
 import { createBridgeFeedback } from '../domains/feedback/feedback-repo.ts'
+import {
+  normalizeSafeUploadRelativePath,
+  validateSafeNodeName,
+} from '../domains/spaces/tree-crud-schemas.ts'
 import { HttpError } from '../errors.ts'
 import { getTelemetrySummary } from '../telemetry.ts'
 import {
@@ -277,6 +280,7 @@ export async function routeBridge(
         rawBody,
         config.maxUploadBytes,
         agentLane,
+        config.maxProjectStorageBytes,
       )
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
       sendJson(res, result.created ? 201 : 200, result)
@@ -306,6 +310,7 @@ export async function routeBridge(
         rawBody,
         config.maxUploadBytes,
         agentLane,
+        config.maxProjectStorageBytes,
       )
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
       sendJson(res, 200, result)
@@ -354,17 +359,19 @@ export async function routeBridge(
     if (method === 'POST' && (rest === '/sandbox/files' || rest === '/files')) {
       const bytes = await readRawBody(req, config.maxUploadBytes)
       const area = SandboxAreaSchema.parse(headerStr(req, 'x-sandbox-area') ?? 'deliverables')
-      const relPath = SafeRelativePathSchema.parse(
+      const relPath = normalizeSafeUploadRelativePath(
         decodeHeaderValue(headerStr(req, 'x-sandbox-path') ?? ''),
       )
-      const filename =
+      const rawFilename =
         decodeHeaderValue(headerStr(req, 'x-sandbox-filename') ?? '') ||
         relPath.split('/').pop() ||
         'file'
+      const filename = validateSafeNodeName(rawFilename, 256)
       const mimeType = headerStr(req, 'x-sandbox-mime-type') ?? 'application/octet-stream'
       const versionHeader = headerStr(req, 'x-sandbox-version')
       const expectedSha256 = headerStr(req, 'x-sandbox-sha256')
 
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const meta = await store.uploadFile({
         projectId,
         area,
@@ -373,16 +380,20 @@ export async function routeBridge(
         mimeType,
         version: versionHeader ? decodeHeaderValue(versionHeader) : undefined,
         uploadedBy: 'agent',
+        agentId,
         data: bytes,
         expectedSha256,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
       })
 
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
-      sendJson(res, 201, {
+      const { unchanged, created, ...fileMeta } = meta
+      sendJson(res, unchanged || created === false ? 200 : 201, {
         file: {
-          ...meta,
-          downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/sandbox/files/${encodeURIComponent(meta.id)}/content`,
+          ...fileMeta,
+          downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/sandbox/files/${encodeURIComponent(fileMeta.id)}/content`,
         },
+        ...(unchanged ? { unchanged: true } : {}),
       })
       return
     }

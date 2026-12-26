@@ -154,6 +154,10 @@ export function createTreeCrudController({
         mimeType: incomingFile.type || fileObj.mimeType || 'application/octet-stream',
         ...(versionNote ? { versionNote } : {}),
       })
+      if (res?.unchanged) {
+        onShowToast?.(`「${fileObj.filename || incomingFile.name}」内容未变化，保持当前版本`, 'info', 2600)
+        return res
+      }
       const updatedFile = res?.file || { ...fileObj, versionNum: (Number(fileObj.versionNum || 1) || 1) + 1 }
       await refreshTreeData(pid)
       dispatchWinEvent('xuzhang:v5-file-replaced', {
@@ -229,6 +233,10 @@ export function createTreeCrudController({
       onRollback: async (target, versionRow) => {
         try {
           const res = await apiClient.rollbackFileVersion(pid, target.id, versionRow.id)
+          if (res?.unchanged) {
+            onShowToast?.(`文件内容与 ${versionRow.versionLabel || `v${versionRow.versionNum}`} 完全一致，无需回滚`, 'info', 2600)
+            return
+          }
           await refreshTreeData(pid)
           const nextVer = Number(res?.newVersionNum || res?.file?.versionNum || 2)
           dispatchWinEvent('xuzhang:v5-file-replaced', {

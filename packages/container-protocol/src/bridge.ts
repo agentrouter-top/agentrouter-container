@@ -197,6 +197,7 @@ export type UploadSandboxFileMetadata = z.infer<typeof UploadSandboxFileMetadata
 
 export const UploadSandboxFileResponseSchema = z.object({
   file: SandboxFileDescriptorSchema,
+  unchanged: z.boolean().optional(),
 })
 export type UploadSandboxFileResponse = z.infer<typeof UploadSandboxFileResponseSchema>
 
@@ -586,6 +587,7 @@ export type SaveDraftFileRequest = z.input<typeof SaveDraftFileRequestSchema>
 export const SaveDraftFileResponseSchema = z.object({
   file: SandboxFileSchema,
   forkedFromArea: SandboxAreaSchema.nullable().default(null),
+  unchanged: z.boolean().optional(),
 })
 export type SaveDraftFileResponse = z.infer<typeof SaveDraftFileResponseSchema>
 
@@ -631,6 +633,7 @@ export const BridgeSpaceWriteTextResponseSchema = z.object({
   created: z.boolean().default(false),
   previousFileId: z.string().min(1).nullable().default(null),
   event: ProjectEventSchema.nullable().default(null),
+  unchanged: z.boolean().optional(),
 })
 export type BridgeSpaceWriteTextResponse = z.infer<typeof BridgeSpaceWriteTextResponseSchema>
 
@@ -661,6 +664,7 @@ export const BridgeSpacePatchTextResponseSchema = z.object({
   previousFileId: z.string().min(1).nullable().default(null),
   appliedEdits: z.number().int().nonnegative(),
   event: ProjectEventSchema.nullable().default(null),
+  unchanged: z.boolean().optional(),
 })
 export type BridgeSpacePatchTextResponse = z.infer<typeof BridgeSpacePatchTextResponseSchema>
 

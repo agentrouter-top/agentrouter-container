@@ -95,6 +95,95 @@ export function sanitizeRelativeSegments(rawPath: string): string[] {
   return safeSegments
 }
 
+const MAX_DELIVERABLE_REL_PATH_LEN = 256
+
+/**
+ * Validate and sanitize a single deliverable filename (no path separators, traversal,
+ * null bytes, control chars, drive letters, or reserved `.ar-*` prefix).
+ */
+export function sanitizeDeliverableFilename(
+  rawName: string,
+  options?: { allowPinnedReadmeName?: boolean },
+): string {
+  const trimmed = String(rawName ?? '').trim()
+  if (
+    !trimmed ||
+    trimmed.length > MAX_DELIVERABLE_REL_PATH_LEN ||
+    /[\u0000-\u001f\u007f]/.test(trimmed) ||
+    /^[a-zA-Z]:/.test(trimmed) ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    /^\.ar-/i.test(trimmed)
+  ) {
+    throw new Error(`Unsafe deliverable filename: ${JSON.stringify(rawName)}`)
+  }
+  const safe = sanitizeSegment(trimmed)
+  if (/^\.ar-/i.test(safe)) {
+    throw new Error(`Reserved internal deliverable filename is not allowed: ${JSON.stringify(rawName)}`)
+  }
+  if (!options?.allowPinnedReadmeName && safe.toLowerCase() === 'readme.md') {
+    throw new Error(`Pinned project brief "${safe}" cannot be published as a deliverable`)
+  }
+  return safe
+}
+
+/**
+ * Sanitize an optional clean relative path for deliverables (e.g. `reports/summary.txt`).
+ * Rejects path traversal (`.` / `..`), reserved `.ar-*` segments, null bytes, control characters,
+ * leading slashes, Windows drive letters, and paths exceeding 256 characters.
+ */
+export function sanitizeDeliverableRelativePath(
+  rawPath: string,
+  fallbackFilename?: string,
+): { remotePath: string; filename: string } {
+  const raw = String(rawPath ?? '').trim()
+  if (!raw || raw.length > MAX_DELIVERABLE_REL_PATH_LEN || /[\u0000-\u001f\u007f]/.test(raw)) {
+    throw new Error(`Unsafe deliverable relativePath: ${JSON.stringify(rawPath)}`)
+  }
+  if (/^[a-zA-Z]:/.test(raw) || raw.startsWith('/') || raw.startsWith('\\')) {
+    throw new Error(`Absolute deliverable relativePath is not allowed: ${JSON.stringify(rawPath)}`)
+  }
+  const trailingSlash = raw.endsWith('/') || raw.endsWith('\\')
+  const rawSegments = raw.split(/[\\/]+/).filter(Boolean)
+  if (rawSegments.length === 0) {
+    throw new Error(`Empty deliverable relativePath: ${JSON.stringify(rawPath)}`)
+  }
+  const safeSegments: string[] = []
+  for (const seg of rawSegments) {
+    if (seg === '.' || seg === '..') {
+      throw new Error(`Path traversal segment "${seg}" is not allowed in deliverable path: ${JSON.stringify(rawPath)}`)
+    }
+    if (/^\.ar-/i.test(seg)) {
+      throw new Error(`Reserved internal segment "${seg}" is not allowed in deliverable path: ${JSON.stringify(rawPath)}`)
+    }
+    const clean = sanitizeSegment(seg)
+    if (/^\.ar-/i.test(clean)) {
+      throw new Error(`Reserved internal segment "${clean}" is not allowed in deliverable path: ${JSON.stringify(rawPath)}`)
+    }
+    safeSegments.push(clean)
+  }
+  if (trailingSlash) {
+    if (!fallbackFilename) {
+      throw new Error(`Trailing-slash deliverable path requires a filename: ${JSON.stringify(rawPath)}`)
+    }
+    safeSegments.push(sanitizeDeliverableFilename(fallbackFilename, { allowPinnedReadmeName: true }))
+  }
+  const remotePath = safeSegments.join('/')
+  if (remotePath.length > MAX_DELIVERABLE_REL_PATH_LEN) {
+    throw new Error(
+      `Deliverable relativePath exceeds ${MAX_DELIVERABLE_REL_PATH_LEN} characters: ${remotePath.length}`,
+    )
+  }
+  const lowerRemote = remotePath.toLowerCase()
+  if (lowerRemote === 'readme.md' || lowerRemote === 'deliverables/readme.md') {
+    throw new Error(`Pinned project brief "${remotePath}" cannot be published as a deliverable`)
+  }
+  const filename = safeSegments[safeSegments.length - 1]!
+  return { remotePath, filename }
+}
+
 /**
  * Resolve a safe destination path strictly inside `<projectDir>/<subdir>/...`.
  * Throws if the resolved path would ever escape `<projectDir>/<subdir>`.

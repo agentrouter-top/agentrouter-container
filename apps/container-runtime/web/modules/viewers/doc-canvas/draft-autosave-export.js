@@ -177,7 +177,9 @@ export function createDraftAndToolbarController({
       return saveInFlightPromise
     }
     const serializedMd = serializeEditorHtmlToGfm(editor.getHTML(), bundle)
-    if (!hasUnsavedChanges && serializedMd === baselineMarkdown) {
+    if (serializedMd === baselineMarkdown || serializedMd === rawText) {
+      hasUnsavedChanges = false
+      syncDraftSaveUi()
       return { ok: true, skipped: true }
     }
     savingDraft = true
@@ -202,12 +204,12 @@ export function createDraftAndToolbarController({
             ? '退出对比'
             : `对比 ${ctx.previousVersionLabel}`
         }
-        if (!silent) {
+        if (!silent && !res?.unchanged) {
           ctx.showToast?.(
             res.forkedFromArea ? '已保存为工作草稿（保留原版本用于对比）' : '草稿已保存',
           )
         }
-        return { ok: true, file: res.file }
+        return { ok: true, file: res.file, ...(res?.unchanged ? { unchanged: true } : {}) }
       } catch (err) {
         ctx.showToast?.(err?.message || '保存草稿失败，请重试', 'warn')
         return { ok: false, error: err }
@@ -240,8 +242,11 @@ export function createDraftAndToolbarController({
       if (!first?.ok) return false
     }
     const liveMd = destroyed ? rawText : serializeEditorHtmlToGfm(editor.getHTML(), bundle)
-    hasUnsavedChanges = liveMd !== baselineMarkdown
-    if (!hasUnsavedChanges) return true
+    hasUnsavedChanges = liveMd !== baselineMarkdown && liveMd !== rawText
+    if (!hasUnsavedChanges) {
+      syncDraftSaveUi()
+      return true
+    }
     const res = await handleSaveDraft({ silent: true })
     if (!res?.ok) return false
     if (hasUnsavedChanges && !destroyed) {
@@ -268,14 +273,22 @@ export function createDraftAndToolbarController({
     syncDraftSaveUi()
   }
 
-  editor.on('update', () => {
+  editor.on('update', ({ transaction } = {}) => {
     rebuildToc()
     if (!isReadOnly) {
+      if (transaction && transaction.docChanged === false) return
       const nextMd = serializeEditorHtmlToGfm(editor.getHTML(), bundle)
-      hasUnsavedChanges = nextMd !== baselineMarkdown
+      hasUnsavedChanges = nextMd !== baselineMarkdown && nextMd !== rawText
       updatePaperMeta(nextMd)
       syncDraftSaveUi()
-      if (hasUnsavedChanges && typeof ctx.saveDraftFile === 'function') {
+      if (!hasUnsavedChanges) {
+        if (autoSaveTimer) {
+          clearTimeout(autoSaveTimer)
+          autoSaveTimer = null
+        }
+        return
+      }
+      if (typeof ctx.saveDraftFile === 'function') {
         if (autoSaveTimer) clearTimeout(autoSaveTimer)
         autoSaveTimer = setTimeout(() => {
           autoSaveTimer = null

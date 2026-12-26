@@ -1450,6 +1450,89 @@ export class InMemoryContainerServer {
       if (expectedSha && expectedSha !== sha256) {
         throw new HttpFailure(400, 'sha256_mismatch', 'Uploaded payload SHA-256 does not match header')
       }
+      const nextVersion = versionHeader ? decodeURIComponent(versionHeader) : undefined
+      const lowerRelPath = relPath.toLowerCase()
+      const isPinnedReadme =
+        area === 'deliverables' &&
+        (lowerRelPath === 'readme.md' || lowerRelPath === 'deliverables/readme.md')
+      if (isPinnedReadme) {
+        if (lowerRelPath !== 'readme.md') {
+          throw new HttpFailure(
+            400,
+            'cannot_replace_readme',
+            'Pinned project brief README.md cannot be overwritten via deliverable upload',
+          )
+        }
+        const existingReadme = [...this.files.values()].find(
+          (f) =>
+            f.meta.projectId === project.id &&
+            f.meta.area === 'deliverables' &&
+            (f.meta.path.toLowerCase() === 'readme.md' ||
+              f.meta.path.toLowerCase() === 'deliverables/readme.md'),
+        )
+        if (existingReadme) {
+          throw new HttpFailure(
+            400,
+            'cannot_replace_readme',
+            'Pinned project brief README.md cannot be overwritten via deliverable upload',
+          )
+        }
+      }
+      if (area === 'deliverables' && !isPinnedReadme) {
+        const existing = [...this.files.values()].find(
+          (f) => f.meta.projectId === project.id && f.meta.area === 'deliverables' && f.meta.path === relPath,
+        )
+        if (existing) {
+          if (existing.meta.sha256 === sha256 && existing.meta.filename === filename) {
+            if (nextVersion && nextVersion !== existing.meta.version) {
+              existing.meta = { ...existing.meta, version: nextVersion }
+            }
+            sendJson(res, 200, {
+              file: {
+                ...existing.meta,
+                downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(project.id)}/sandbox/files/${encodeURIComponent(existing.meta.id)}/content`,
+              },
+              unchanged: true,
+            })
+            return
+          }
+          const curVerNum = existing.meta.versionNum ?? 1
+          const nextVerNum = curVerNum + 1
+          const nextVerLabel = nextVersion ?? `v${nextVerNum}`
+          const prevVerLabel = existing.meta.version ?? `v${curVerNum}`
+          existing.meta = {
+            ...existing.meta,
+            filename,
+            mimeType,
+            bytes: bytes.byteLength,
+            sha256,
+            version: nextVerLabel,
+            versionNum: nextVerNum,
+            updatedAt: nowIso(),
+          }
+          existing.bytes = bytes
+          const agentId = headerStr(req, 'x-agent-id')?.trim() || project.claimedBy || 'agent'
+          this.appendEvent(project, { role: 'agent', id: agentId }, {
+            kind: 'file_updated',
+            fileId: existing.meta.id,
+            filename,
+            area: 'deliverables',
+            previousVersion: prevVerLabel,
+            version: nextVerLabel,
+            versionNum: nextVerNum,
+            operation: 'replaced',
+            summary: `已更新交付物 ${filename} 至 ${nextVerLabel}`,
+            affectedFileIds: [existing.meta.id],
+          })
+          sendJson(res, 200, {
+            file: {
+              ...existing.meta,
+              downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(project.id)}/sandbox/files/${encodeURIComponent(existing.meta.id)}/content`,
+            },
+          })
+          return
+        }
+      }
       const meta: SandboxFile = {
         id: `fil_${randomUUID().slice(0, 12)}`,
         projectId: project.id,
@@ -1460,7 +1543,8 @@ export class InMemoryContainerServer {
         mimeType,
         bytes: bytes.byteLength,
         sha256,
-        version: versionHeader ? decodeURIComponent(versionHeader) : undefined,
+        version: nextVersion,
+        versionNum: 1,
         uploadedBy: 'agent',
         createdAt: nowIso(),
       }
