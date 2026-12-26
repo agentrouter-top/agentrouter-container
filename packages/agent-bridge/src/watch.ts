@@ -54,6 +54,17 @@ import {
 import { BRIDGE_MCP_TOOL_COUNT } from './tools.ts'
 import { fetchVerifiedBundleInstructions } from './watch/bundle-ssrf.ts'
 import {
+  DEFAULT_DRAIN_MAX_WAIT_MS,
+  DRAIN_POLL_INTERVAL_MS,
+  clearDrainMarker,
+  getDrainMarkerPath,
+  isPerPidDrainMarkerPath,
+  listActiveDrainingProjects,
+  readMatchingDrainMarker,
+  writeDrainMarker,
+  type DrainMarker,
+} from './watch/drain.ts'
+import {
   buildClientRollingHandoffSummary,
   computeAffinityRetryDelayMs,
   isAffinityGraceConflict,
@@ -90,6 +101,7 @@ import {
   readStudioStatus,
   readWatchState,
   renameWithRetry,
+  saveWatchState,
   sleep,
   writeQueuedSpecialistDispatchAtomic,
   writeStudioDispatchAtomic,
@@ -167,6 +179,7 @@ export * from './watch/types.ts'
 export * from './watch/runner-command.ts'
 export * from './watch/warm-pool.ts'
 export * from './watch/state.ts'
+export * from './watch/drain.ts'
 export * from './watch/bundle-ssrf.ts'
 export * from './watch/voice.ts'
 export * from './watch/handoff.ts'
@@ -256,7 +269,17 @@ export class AgentWatchDaemon {
   private profileInstructionsFile: string | undefined
   private profileInstructionsText: string | null = null
   private stopController: AbortController | null = null
+  private pollSleepController: AbortController | null = null
   private stopping = false
+  private draining = false
+  private drainPromise: Promise<void> | null = null
+  private shutdownCleanupPromise: Promise<void> | null = null
+  private drainPollTimer: ReturnType<typeof setInterval> | null = null
+  private drainCheckInFlight = false
+  private activeDrainMarkerPath: string | null = null
+  private startedAtMs = Date.now()
+  private readonly processPid: number
+  private readonly drainPollIntervalMs: number
   private sseEnabled = false
   private logQueue: Promise<void> = Promise.resolve()
   private logDirReady = false
@@ -309,7 +332,7 @@ export class AgentWatchDaemon {
               : this.frontdeskActiveRuns.size + this.getTotalActiveWorkerJobs(),
           maxConcurrent:
             this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
-          status: this.stopping ? 'offline' : 'online',
+          status: this.stopping ? 'offline' : this.draining ? 'draining' : 'online',
         }),
         this.executorId,
       )
@@ -335,6 +358,16 @@ export class AgentWatchDaemon {
     this.logToStdout = options.logToStdout ?? true
     this.baseRetryMs = options.baseRetryMs ?? 30_000
     this.sseBaseReconnectMs = options.sseBaseReconnectMs ?? 1_000
+    this.processPid =
+      typeof options.processPid === 'number' &&
+      Number.isInteger(options.processPid) &&
+      options.processPid > 0
+        ? options.processPid
+        : process.pid
+    this.drainPollIntervalMs = Math.max(
+      25,
+      options.drainPollIntervalMs ?? DRAIN_POLL_INTERVAL_MS,
+    )
     this.onLog = options.onLog
 
     if (options.storeHeartbeatReporter) {
@@ -480,6 +513,7 @@ export class AgentWatchDaemon {
         workerModel: this.effectiveWorkerModel ?? null,
         maxSpecialistsPerProject: this.maxConcurrentSpecialistsPerProject,
         activeFrontdeskRuns: this.frontdeskActiveRuns.size,
+        draining: this.draining,
         sseSubscriptions: this.sseSubscriptions.size,
         warmFrontdeskSessions: this.warmFrontdeskPool.getWarmProjectIds().length,
         cliStreamTier: streamProfile.tier,
@@ -590,6 +624,10 @@ export class AgentWatchDaemon {
     return this.warmFrontdeskPool.getWarmProjectIds()
   }
 
+  isDraining(): boolean {
+    return this.draining
+  }
+
   async waitForIdle(): Promise<void> {
     while (
       this.frontdeskRunPromises.size > 0 ||
@@ -617,11 +655,11 @@ export class AgentWatchDaemon {
 
   private scheduleAffinityWakeup(projectId: string, delayMs: number): void {
     this.clearAffinityWakeup(projectId)
-    if (this.stopping) return
+    if (this.stopping || this.draining) return
     const clampedDelay = Math.max(50, Math.min(10_000, delayMs))
     const timer = setTimeout(() => {
       this.affinityWakeupTimers.delete(projectId)
-      if (this.stopping) return
+      if (this.stopping || this.draining) return
       // Guard against OS/libuv timer slack firing 1-15ms before Date.now() reaches nextRetryAt,
       // which would otherwise cause evaluateProjectFrontdesk() to silently drop the wakeup.
       const retry = this.frontdeskRetryState.get(projectId)
@@ -661,7 +699,13 @@ export class AgentWatchDaemon {
   ): Promise<void> {
     if (!options.ignoreCurrentFrontdesk && this.frontdeskActiveRuns.has(projectId)) return
     if (this.getProjectActiveWorkerCount(projectId) > 0) return
-    if (!this.stopping && (await hasPendingDispatchFile(sandboxDir).catch(() => false))) return
+    if (
+      !this.stopping &&
+      !this.draining &&
+      (await hasPendingDispatchFile(sandboxDir).catch(() => false))
+    ) {
+      return
+    }
 
     this.heartbeats.stop(projectId)
     const wasHeld = this.heldLeaseProjectIds.delete(projectId)
@@ -1872,7 +1916,7 @@ export class AgentWatchDaemon {
   // ---- Real-Time Outbound SSE Subscriptions (< 1s detection) ---------------------------------------------
 
   private ensureSseSubscription(project: Project, initialCursor: number): void {
-    if (!this.sseEnabled || this.stopping) return
+    if (!this.sseEnabled || this.stopping || this.draining) return
     if (this.sseSubscriptions.has(project.id)) return
 
     const controller = new AbortController()
@@ -1898,6 +1942,17 @@ export class AgentWatchDaemon {
     for (const [projectId, entry] of [...this.sseSubscriptions.entries()]) {
       this.sseSubscriptions.delete(projectId)
       entry.controller.abort()
+    }
+  }
+
+  private closeIdleSseSubscriptions(): void {
+    for (const [projectId] of [...this.sseSubscriptions.entries()]) {
+      const isActive =
+        this.frontdeskActiveRuns.has(projectId) ||
+        this.getProjectActiveWorkerCount(projectId) > 0
+      if (!isActive) {
+        this.stopSseSubscription(projectId)
+      }
     }
   }
 
@@ -1929,7 +1984,7 @@ export class AgentWatchDaemon {
             if (cached && evt.seq > cached.lastEventSeq) {
               cached.lastEventSeq = evt.seq
             }
-            if (isActionableIntakeEvent(evt) && !this.stopping) {
+            if (isActionableIntakeEvent(evt) && !this.stopping && !this.draining) {
               this.log('INFO', 'sse_customer_event', {
                 projectId,
                 seq: evt.seq,
@@ -1980,7 +2035,7 @@ export class AgentWatchDaemon {
   }
 
   private async handleSseWakeup(projectId: string): Promise<void> {
-    if (this.stopping) return
+    if (this.stopping || this.draining) return
     const project = this.knownProjects.get(projectId)
     if (!project) return
     if (TERMINAL_PROJECT_STATUSES.has(project.status)) return
@@ -2010,9 +2065,16 @@ export class AgentWatchDaemon {
       idle: [],
     }
 
+    if (this.stopping || this.draining) {
+      return summary
+    }
+
     await this.ensureAgentProfileSynced()
     await this.ensureCatalogLoaded()
     await this.flushDirtyUsageReports()
+    if (this.stopping || this.draining) {
+      return summary
+    }
     const listStartedAt = Date.now()
     const { projects } = await this.client.listProjects({ limit: 100 })
     this.lastBridgeLatencyMs = Math.max(0, Date.now() - listStartedAt)
@@ -2021,6 +2083,14 @@ export class AgentWatchDaemon {
       this.storeHeartbeat?.notifyTransition('poll_recovered')
     }
     summary.projectsScanned = projects.length
+    if (this.stopping || this.draining) {
+      return summary
+    }
+
+    const drainingOtherProjects = await listActiveDrainingProjects(
+      this.config.workDir,
+      this.processPid,
+    )
 
     const nowMs = Date.now()
     const activeWatchableIds = new Set<string>()
@@ -2028,8 +2098,14 @@ export class AgentWatchDaemon {
     const launchedWorkers: Promise<void>[] = []
 
     for (const project of projects) {
-      if (this.stopping) break
+      if (this.stopping || this.draining) break
       this.knownProjects.set(project.id, project)
+
+      if (drainingOtherProjects.has(project.id)) {
+        this.stopSseSubscription(project.id)
+        summary.skippedInFlight.push(project.id)
+        continue
+      }
 
       if (TERMINAL_PROJECT_STATUSES.has(project.status)) {
         this.heartbeats.stop(project.id)
@@ -2181,6 +2257,11 @@ export class AgentWatchDaemon {
     | { status: 'in_flight'; sseCursor?: number }
     | { status: 'idle'; sseCursor?: number }
   > {
+    // Never claim new turns while draining or stopping
+    if (this.stopping || this.draining) {
+      return { status: 'idle' }
+    }
+
     // Concierge ignition guard: never auto-claim or reply on manual_release projects
     if (project.deliveryReleaseMode === 'manual_release') {
       this.warmFrontdeskPool.closeProject(project.id)
@@ -2268,6 +2349,9 @@ export class AgentWatchDaemon {
             return { status: 'idle', sseCursor: latestAgentSeq }
           }
 
+          if (this.stopping || this.draining) {
+            return { status: 'idle', sseCursor: latestAgentSeq }
+          }
           const targetSeq = unansweredCustomerEvents[unansweredCustomerEvents.length - 1]!.seq
           this.log('INFO', 'startup_seeded_trigger', {
             projectId: project.id,
@@ -2290,7 +2374,10 @@ export class AgentWatchDaemon {
         // and MUST trigger 0 unsolicited AI turns until the customer explicitly sends a chat/voice
         // message, card response, or submits staged files/annotations.
         if (isBlankProjectEntry(project) && latestAgentSeq === 0) {
-          const initialCustomerEvents = allEvents.filter(isActionableIntakeEvent)
+          if (this.stopping || this.draining) {
+          return { status: 'idle', sseCursor: 0 }
+        }
+        const initialCustomerEvents = allEvents.filter(isActionableIntakeEvent)
           if (initialCustomerEvents.length === 0) {
             const maxSeq = allEvents.reduce((max, e) => (e.seq > max ? e.seq : max), 0)
             const seededBlankState: ProjectWatchState = {
@@ -2345,6 +2432,9 @@ export class AgentWatchDaemon {
           return { status: 'idle', sseCursor: 0 }
         }
 
+        if (this.stopping || this.draining) {
+          return { status: 'idle', sseCursor: 0 }
+        }
         const initialCustomerEvents = allEvents.filter(isActionableIntakeEvent)
         const targetSeq =
           initialCustomerEvents.length > 0
@@ -2394,6 +2484,9 @@ export class AgentWatchDaemon {
         if (isBlankProjectEntry(project) && customerEvents.length === 0) {
           return { status: 'idle', sseCursor: state.lastHandledSeq }
         }
+        if (this.stopping || this.draining) {
+          return { status: 'idle', sseCursor: state.lastHandledSeq }
+        }
         const targetSeq =
           customerEvents.length > 0
             ? customerEvents[customerEvents.length - 1]!.seq
@@ -2432,6 +2525,9 @@ export class AgentWatchDaemon {
         return { status: 'idle', sseCursor: maxDeltaSeq }
       }
 
+      if (this.stopping || this.draining) {
+        return { status: 'idle', sseCursor: state.lastHandledSeq }
+      }
       if (this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk) {
         return { status: 'idle', sseCursor: state.lastHandledSeq }
       }
@@ -2469,7 +2565,7 @@ export class AgentWatchDaemon {
         this.storeHeartbeat?.notifyTransition('single_run_finish')
       }
       // If an SSE customer event arrived while this Frontdesk turn was in-flight, re-evaluate immediately!
-      if (this.frontdeskPendingRecheck.delete(project.id) && !this.stopping) {
+      if (this.frontdeskPendingRecheck.delete(project.id) && !this.stopping && !this.draining) {
         void this.handleSseWakeup(project.id)
       }
     })
@@ -2689,7 +2785,7 @@ export class AgentWatchDaemon {
     let pendingHandoffSummary: {
       handoffSummary: string
       handoffSummarySeq: number
-      preferredExecutorId: string
+      preferredExecutorId?: string
     } | null = null
     try {
       // 1. Claim project (or renew lease if already owned by this agent)
@@ -3015,7 +3111,7 @@ export class AgentWatchDaemon {
           pendingHandoffSummary = {
             handoffSummary: summaryText,
             handoffSummarySeq: summarySeq,
-            preferredExecutorId: this.executorId,
+            ...(this.draining || this.stopping ? {} : { preferredExecutorId: this.executorId }),
           }
         }
 
@@ -3198,7 +3294,7 @@ export class AgentWatchDaemon {
       if (claimedLease) {
         await this.releaseIdleLeaseIfUnused(project.id, turnSandboxDir, {
           ignoreCurrentFrontdesk: true,
-          clearAffinity: false,
+          clearAffinity: this.stopping || this.draining,
         })
       }
       if (pendingHandoffSummary && typeof this.client.updateHandoffSummary === 'function') {
@@ -3235,7 +3331,7 @@ export class AgentWatchDaemon {
     nowMs: number,
   ): Promise<{ promises: Promise<void>[] } | null> {
     return this.withWorkerLaunchLock(async () => {
-      if (this.stopping || this.mode !== 'dual') return null
+      if (this.stopping || this.draining || this.mode !== 'dual') return null
       if (project.deliveryReleaseMode === 'manual_release') {
         this.log('INFO', 'skip_manual_release', { projectId: project.id, source: 'worker' })
         return null
@@ -4005,13 +4101,17 @@ export class AgentWatchDaemon {
 
         // Immediately claim & launch any follow-up, QA, rewrite, or assembler dispatch queued while this worker ran
         // BEFORE this runPromise settles so waitForIdle() / --once never observe a race gap.
-        if (!this.stopping) {
+        if (!this.stopping && !this.draining) {
           const latestProject = this.knownProjects.get(project.id) ?? project
           await this.maybeLaunchPendingWorker(latestProject, Date.now())
           // If global worker slots remain available, wake any other known projects waiting on maxConcurrentWorkers
           if (this.getTotalActiveWorkerJobs() < this.maxConcurrentWorkers) {
             for (const other of this.knownProjects.values()) {
-              if (this.stopping || this.getTotalActiveWorkerJobs() >= this.maxConcurrentWorkers) {
+              if (
+                this.stopping ||
+                this.draining ||
+                this.getTotalActiveWorkerJobs() >= this.maxConcurrentWorkers
+              ) {
                 break
               }
               if (
@@ -4029,7 +4129,7 @@ export class AgentWatchDaemon {
 
         // Release idle hard lease silently (preserving soft affinity) once all local work on this project finishes
         await this.releaseIdleLeaseIfUnused(project.id, sandboxDir, {
-          clearAffinity: this.stopping,
+          clearAffinity: this.stopping || this.draining,
         })
       })
     this.workerRunPromises.set(jobKey, runPromise)
@@ -5206,9 +5306,198 @@ export class AgentWatchDaemon {
     })
   }
 
+  private startDrainMarkerPoller(): void {
+    this.stopDrainMarkerPoller()
+    this.drainPollTimer = setInterval(() => {
+      if (this.stopping || this.draining || this.drainCheckInFlight) return
+      this.drainCheckInFlight = true
+      void this.checkDrainMarkerOnce()
+        .then((marker) => {
+          if (marker && !this.stopping && !this.draining) {
+            this.stopDrainMarkerPoller()
+            void this.drain({
+              reason: marker.reason ?? 'drain_marker',
+              maxWaitMs: marker.maxWaitMs,
+              markerPath: marker.markerPath,
+            })
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.drainCheckInFlight = false
+        })
+    }, this.drainPollIntervalMs)
+    this.drainPollTimer.unref?.()
+  }
+
+  private stopDrainMarkerPoller(): void {
+    if (this.drainPollTimer) {
+      clearInterval(this.drainPollTimer)
+      this.drainPollTimer = null
+    }
+  }
+
+  private async checkDrainMarkerOnce(): Promise<DrainMarker | null> {
+    if (this.stopping || this.draining) return null
+    return readMatchingDrainMarker(this.config.workDir, this.processPid, this.startedAtMs)
+  }
+
+  private async syncDrainingMarkerSnapshot(reason: string, maxWaitMs: number): Promise<void> {
+    const activeProjectIds = this.getActiveRuns()
+    const perPidPath = getDrainMarkerPath(this.config.workDir, this.processPid)
+    const shouldWritePerPid =
+      activeProjectIds.length > 0 ||
+      (this.activeDrainMarkerPath !== null && isPerPidDrainMarkerPath(this.activeDrainMarkerPath))
+    if (!shouldWritePerPid) return
+    await writeDrainMarker(this.config.workDir, {
+      targetPid: this.processPid,
+      reason,
+      maxWaitMs,
+      acknowledgedAt: new Date().toISOString(),
+      activeProjectIds,
+    }).catch(() => {})
+    if (!this.activeDrainMarkerPath) {
+      this.activeDrainMarkerPath = perPidPath
+    }
+  }
+
+  async drain(options?: {
+    reason?: string
+    maxWaitMs?: number
+    markerPath?: string
+  }): Promise<void> {
+    if (this.stopping) {
+      await this.waitForShutdownCleanup()
+      return
+    }
+    if (this.drainPromise) {
+      return this.drainPromise
+    }
+    this.draining = true
+    this.drainPromise = this.performDrain(options)
+    return this.drainPromise
+  }
+
+  private async performDrain(options?: {
+    reason?: string
+    maxWaitMs?: number
+    markerPath?: string
+  }): Promise<void> {
+    const startedDrainAt = Date.now()
+    const reason = options?.reason?.trim() || 'manual'
+    const maxWaitMs = Math.max(0, options?.maxWaitMs ?? DEFAULT_DRAIN_MAX_WAIT_MS)
+    if (options?.markerPath) {
+      this.activeDrainMarkerPath = options.markerPath
+    }
+
+    this.stopDrainMarkerPoller()
+    this.sseEnabled = false
+    this.clearAllAffinityWakeups()
+    this.frontdeskPendingRecheck.clear()
+    this.closeIdleSseSubscriptions()
+    this.storeHeartbeat?.stop()
+
+    // Wake any sleeping poll loop WITHOUT aborting stopController (so in-flight runners keep running!)
+    this.pollSleepController?.abort()
+
+    this.log('INFO', 'watch_draining', {
+      reason,
+      frontdeskActive: this.frontdeskActiveRuns.size,
+      workerActive: this.getTotalActiveWorkerJobs(),
+      maxWaitMs,
+    })
+
+    // Publish draining status & active project list immediately so peer/new Watch takes new traffic
+    await this.syncDrainingMarkerSnapshot(reason, maxWaitMs)
+    if (typeof this.client.sendExecutorHeartbeat === 'function') {
+      await this.client
+        .sendExecutorHeartbeat({
+          executorId: this.executorId,
+          activeRuns:
+            this.mode === 'dual'
+              ? this.frontdeskActiveRuns.size
+              : this.frontdeskActiveRuns.size + this.getTotalActiveWorkerJobs(),
+          maxConcurrent:
+            this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
+          status: 'draining',
+        })
+        .catch(() => {})
+    }
+
+    const deadlineMs = startedDrainAt + maxWaitMs
+    let timedOut = false
+
+    while (
+      !this.stopping &&
+      (this.frontdeskRunPromises.size > 0 || this.workerRunPromises.size > 0)
+    ) {
+      const remainingMs = deadlineMs - Date.now()
+      if (remainingMs <= 0) {
+        timedOut = true
+        break
+      }
+      const inFlight = [
+        ...this.frontdeskRunPromises.values(),
+        ...this.workerRunPromises.values(),
+      ]
+      await Promise.race([
+        Promise.allSettled(inFlight),
+        sleep(Math.min(250, remainingMs)),
+      ])
+      if (!this.stopping) {
+        this.closeIdleSseSubscriptions()
+        if (this.frontdeskRunPromises.size > 0 || this.workerRunPromises.size > 0) {
+          await this.syncDrainingMarkerSnapshot(reason, maxWaitMs)
+        }
+      }
+    }
+
+    // Clear per-PID drain marker cleanly (never deletes global `watch-drain.json`)
+    if (this.activeDrainMarkerPath) {
+      await clearDrainMarker(this.activeDrainMarkerPath)
+    }
+    await clearDrainMarker(getDrainMarkerPath(this.config.workDir, this.processPid))
+
+    if (this.stopping) {
+      await this.waitForShutdownCleanup()
+      return
+    }
+
+    if (timedOut && (this.frontdeskRunPromises.size > 0 || this.workerRunPromises.size > 0)) {
+      this.log('WARN', 'watch_drain_timeout', {
+        reason,
+        maxWaitMs,
+        elapsedMs: Date.now() - startedDrainAt,
+        frontdeskActive: this.frontdeskActiveRuns.size,
+        workerActive: this.getTotalActiveWorkerJobs(),
+      })
+      await this.stop()
+      return
+    }
+
+    await this.flushDirtyUsageReports().catch(() => {})
+    if (this.pendingHandoffUpdates.size > 0) {
+      await Promise.allSettled([...this.pendingHandoffUpdates])
+    }
+
+    this.log('INFO', 'watch_drained', {
+      reason,
+      elapsedMs: Date.now() - startedDrainAt,
+    })
+
+    this.stopping = true
+    await this.waitForShutdownCleanup()
+  }
+
   async start(): Promise<void> {
     this.stopping = false
+    this.draining = false
+    this.drainPromise = null
+    this.shutdownCleanupPromise = null
+    this.activeDrainMarkerPath = null
+    this.startedAtMs = Date.now()
     this.stopController = new AbortController()
+    this.pollSleepController = new AbortController()
     this.sseEnabled = !this.config.once && (this.config.useSse ?? true)
 
     await mkdir(this.config.workDir, { recursive: true })
@@ -5268,8 +5557,19 @@ export class AgentWatchDaemon {
     }
 
     this.storeHeartbeat?.start()
+    this.startDrainMarkerPoller()
 
-    while (!this.stopping) {
+    while (!this.stopping && !this.draining) {
+      const marker = await this.checkDrainMarkerOnce()
+      if (marker) {
+        void this.drain({
+          reason: marker.reason ?? 'drain_marker',
+          maxWaitMs: marker.maxWaitMs,
+          markerPath: marker.markerPath,
+        })
+        break
+      }
+
       try {
         await this.pollOnce({ waitForRuns: false })
       } catch (err) {
@@ -5279,14 +5579,31 @@ export class AgentWatchDaemon {
         this.storeHeartbeat?.notifyTransition('poll_error')
       }
 
-      if (this.stopping) break
-      await sleep(this.config.pollIntervalMs, this.stopController.signal)
+      if (this.stopping || this.draining) break
+      const sleepSignal = AbortSignal.any([
+        this.stopController.signal,
+        this.pollSleepController.signal,
+      ])
+      await sleep(this.config.pollIntervalMs, sleepSignal)
     }
 
+    this.stopDrainMarkerPoller()
+    if (this.drainPromise) {
+      await this.drainPromise
+    }
     await this.waitForShutdownCleanup()
   }
 
   private async waitForShutdownCleanup(): Promise<void> {
+    if (this.shutdownCleanupPromise) {
+      return this.shutdownCleanupPromise
+    }
+    this.shutdownCleanupPromise = this.performShutdownCleanup()
+    return this.shutdownCleanupPromise
+  }
+
+  private async performShutdownCleanup(): Promise<void> {
+    this.stopDrainMarkerPoller()
     this.storeHeartbeat?.stop()
     this.stopAllSseSubscriptions()
     this.clearAllAffinityWakeups()
@@ -5335,15 +5652,20 @@ export class AgentWatchDaemon {
   }
 
   async stop(): Promise<void> {
-    if (this.stopping) return
+    if (this.stopping) {
+      await this.waitForShutdownCleanup()
+      return
+    }
     this.stopping = true
     this.sseEnabled = false
+    this.stopDrainMarkerPoller()
     this.storeHeartbeat?.stop()
     this.log('INFO', 'watch_stopping', {
       frontdeskActive: this.frontdeskActiveRuns.size,
       workerActive: this.getTotalActiveWorkerJobs(),
       sseActive: this.sseSubscriptions.size,
     })
+    this.pollSleepController?.abort()
     this.stopController?.abort()
     this.stopAllSseSubscriptions()
     this.warmFrontdeskPool.closeAll()
