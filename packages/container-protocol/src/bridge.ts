@@ -7,6 +7,7 @@ import {
   ProjectAnnotationSchema,
   TRIAGE_DECISIONS,
 } from './annotations.ts'
+import { ArtifactKindSchema, ProjectArtifactViewSchema } from './artifacts.ts'
 import {
   CardContributorSchema,
   CardResponseInputSchema,
@@ -257,6 +258,10 @@ export const PublishDeliverablesRequestSchema = z.object({
         fileId: z.string().min(1),
         role: z.string().optional(),
         description: z.string().optional(),
+        artifactKind: ArtifactKindSchema.optional(),
+        artifactTitle: z.string().trim().min(1).max(200).optional(),
+        artifactSummary: z.string().trim().max(500).optional(),
+        includeInPack: z.boolean().optional(),
       }),
     )
     .min(1),
@@ -275,6 +280,7 @@ export const PublishDeliverablesResponseSchema = z.object({
   deliverables: z.array(DeliverableFileRefSchema),
   settledHold: CreditHoldSchema.nullable().default(null),
   ledgerEntry: CreditLedgerEntrySchema.nullable().default(null),
+  artifacts: z.array(ProjectArtifactViewSchema).optional(),
 })
 export type PublishDeliverablesResponse = z.infer<typeof PublishDeliverablesResponseSchema>
 

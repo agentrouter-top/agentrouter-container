@@ -13,6 +13,7 @@ import { serveChangelogPage } from './domains/releases/changelog-page.ts'
 import { resolveRuntimeBuildHash, serveStaticWeb } from './domains/shared/static-web.ts'
 import { registerSignalEventsBus } from './domains/signals/platform-signals-repo.ts'
 import { HttpError } from './errors.ts'
+import { tryRoutePublicArtifactShares } from './routes/artifacts.ts'
 import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
 import { routeBridge } from './routes/bridge.ts'
@@ -209,6 +210,10 @@ export function createContainerRuntimeServer(options: {
       if (pathname.startsWith('/api/bridge/v1')) {
         auth.requireBridgeAuth(req)
         await routeBridge(ctx, method, pathname, url, req, res)
+        return
+      }
+
+      if (await tryRoutePublicArtifactShares(ctx, method, pathname, url, req, res)) {
         return
       }
 

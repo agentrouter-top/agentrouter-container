@@ -218,6 +218,9 @@ describe('agent-bridge full E2E Business Container loop', () => {
       'container_emit_signal',
       'container_reply_platform_thread',
       'container_read_platform_thread',
+      'container_artifact_upsert',
+      'container_artifact_list',
+      'container_artifact_archive',
     ])
     const waitTool = listedTools.find(t => t.name === 'container_wait_reply')
     expect(waitTool?.description).toContain('request_changes')

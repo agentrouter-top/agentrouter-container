@@ -25,6 +25,8 @@ import {
   validateSafeNodeName,
 } from '../domains/spaces/tree-crud-schemas.ts'
 import { isPinnedReadmeFile } from '../domains/spaces/tree-taxonomy.ts'
+import { isActiveOrScriptableDownload } from '../domains/artifacts/html-sandbox.ts'
+import { tryRouteProjectArtifacts } from './artifacts.ts'
 import { tryRouteProjectShares } from './shares.ts'
 import { tryRouteProjectTreeCrud } from './tree-crud.ts'
 import { tryRouteProjectVoiceTranscribe } from './voice-transcribe.ts'
@@ -399,12 +401,16 @@ export async function tryRouteCustomerProjects(
         expectedSubject: access,
       })
       const { annotations } = await store.listAnnotations(projectId, {}, access)
+      const artifactListing = await store.artifacts.listArtifacts(projectId, {}, access)
       sendJson(res, 200, {
         project,
         files,
         folders,
         externalRefs,
         trashCount,
+        artifacts: artifactListing.artifacts,
+        artifactCounts: artifactListing.counts,
+        artifactConfig: artifactListing.config,
         events: hydration.events,
         annotations,
         lastEventSeq: hydration.lastEventSeq,
@@ -436,6 +442,10 @@ export async function tryRouteCustomerProjects(
     if (method === 'GET' && rest === '/versions') {
       const result = await listProjectRepoVersions(store, projectId, access)
       sendJson(res, 200, result)
+      return true
+    }
+
+    if (await tryRouteProjectArtifacts(ctx, customer, projectId, rest, method, url, req, res)) {
       return true
     }
 
@@ -926,14 +936,22 @@ export async function tryRouteCustomerProjects(
     if ((method === 'GET' || method === 'HEAD') && fileDownloadMatch) {
       const fileId = decodePathParam(fileDownloadMatch[1]!)
       const { meta, bytes } = await store.getFileForDownload(projectId, fileId, access)
+      const isScriptable = isActiveOrScriptableDownload(meta.filename, meta.mimeType)
+      let effectiveUrl = url
+      if (isScriptable) {
+        effectiveUrl = new URL(url.toString())
+        effectiveUrl.searchParams.delete('inline')
+        effectiveUrl.searchParams.set('download', '1')
+        res.setHeader('Content-Security-Policy', 'sandbox')
+      }
       await serveByteStreamWithRange(
         req,
         res,
         method,
-        url,
+        effectiveUrl,
         {
           filename: meta.filename,
-          mimeType: meta.mimeType,
+          mimeType: isScriptable ? 'application/octet-stream' : meta.mimeType,
           sha256: meta.sha256,
         },
         bytes,

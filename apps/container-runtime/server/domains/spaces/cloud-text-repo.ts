@@ -197,6 +197,7 @@ export class CloudTextDomain {
       oldStorageRelPath: string | null
       newStorageRelPath: string
       event: ProjectEvent | null
+      artifactTouched?: boolean
     }
 
     try {
@@ -291,6 +292,7 @@ export class CloudTextDomain {
             oldStorageRelPath: null, // Prior blob preserved for sandbox_file_versions rollback!
             newStorageRelPath: stored.storageRelPath,
             event: upgraded.event,
+            artifactTouched: upgraded.artifactTouched,
           }
         }
 
@@ -433,6 +435,9 @@ export class CloudTextDomain {
     if (result.event) {
       this.ctx.notifyProject(projectId, result.event)
     }
+    if (result.artifactTouched) {
+      await this.ctx.notifyArtifactsForFiles?.(projectId, [result.file.id], 'version_bumped')
+    }
 
     return {
       file: {
@@ -467,6 +472,7 @@ export class CloudTextDomain {
       oldStorageRelPath: string | null
       newStorageRelPath: string
       event: ProjectEvent | null
+      artifactTouched?: boolean
     }
 
     try {

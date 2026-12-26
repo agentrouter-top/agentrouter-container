@@ -567,6 +567,31 @@ export async function safePurgeSandboxFileIds(
     await client.query(`DELETE FROM sandbox_file_versions WHERE file_id = ANY($1::text[])`, [
       matchedIds,
     ])
+    // Sync Artifact Substrate on permanent purge: archive affected artifacts & revoke their single-artifact share links
+    try {
+      await client.query(`SAVEPOINT sp_artifact_purge`)
+      const archivedArts = await client.query(
+        `UPDATE project_artifacts
+         SET status = 'archived', updated_at = NOW()
+         WHERE file_id = ANY($1::text[]) AND status <> 'archived'
+         RETURNING id`,
+        [matchedIds],
+      )
+      const archivedArtIds = archivedArts.rows.map((r) => String(r.id))
+      if (archivedArtIds.length > 0) {
+        await client.query(
+          `UPDATE artifact_share_links
+           SET revoked_at = COALESCE(revoked_at, NOW()), updated_at = NOW()
+           WHERE scope = 'single_artifact' AND artifact_id = ANY($1::text[]) AND revoked_at IS NULL`,
+          [archivedArtIds],
+        )
+      }
+      await client.query(`RELEASE SAVEPOINT sp_artifact_purge`)
+    } catch (artErr) {
+      await client.query(`ROLLBACK TO SAVEPOINT sp_artifact_purge`).catch(() => {})
+      const pgCode = (artErr as { code?: string })?.code
+      if (pgCode !== '42P01') throw artErr
+    }
     await client.query(
       `UPDATE sandbox_files
        SET purged_at = NOW(), storage_rel_path = '', updated_at = NOW()

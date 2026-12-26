@@ -201,15 +201,17 @@ export function sendCompressedResponse(
   headOnly: boolean,
   req: IncomingMessage,
   res: ServerResponse,
+  extraHeaders?: Record<string, string>,
 ): void {
   const useGzip = acceptsGzipEncoding(req)
   const etag = useGzip ? payload.etagGzip : payload.etagRaw
 
-  if (matchesIfNoneMatch(req, etag)) {
+  if (!cacheControl.toLowerCase().includes('no-store') && matchesIfNoneMatch(req, etag)) {
     res.writeHead(304, {
       ETag: etag,
       'Cache-Control': cacheControl,
       Vary: 'Accept-Encoding',
+      ...(extraHeaders ?? {}),
     })
     res.end()
     return
@@ -222,6 +224,7 @@ export function sendCompressedResponse(
     'Cache-Control': cacheControl,
     ETag: etag,
     Vary: 'Accept-Encoding',
+    ...(extraHeaders ?? {}),
   }
   if (useGzip) {
     headers['Content-Encoding'] = 'gzip'
@@ -625,6 +628,7 @@ async function serveIndexHtml(
   headOnly: boolean,
   req: IncomingMessage,
   res: ServerResponse,
+  isShareRoute = false,
 ): Promise<void> {
   const htmlStat = await stat(realHtmlPath)
   if (!htmlStat.isFile()) {
@@ -700,7 +704,17 @@ async function serveIndexHtml(
     indexHtmlCache.set(realHtmlPath, cached)
   }
 
-  // index.html MUST remain `no-cache` so new deployments activate immediately while versioned assets are immutable
+  // index.html MUST remain `no-cache` so new deployments activate immediately while versioned assets are immutable.
+  // Public `/share/*` routes enforce `private, no-store` + `X-Robots-Tag: noindex, nofollow` + `Referrer-Policy: no-referrer`.
+  if (isShareRoute) {
+    sendCompressedResponse(cached, 'text/html; charset=utf-8', 'private, no-store', headOnly, req, res, {
+      Pragma: 'no-cache',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+    })
+    return
+  }
   sendCompressedResponse(cached, 'text/html; charset=utf-8', 'no-cache', headOnly, req, res)
 }
 
@@ -806,6 +820,7 @@ export async function serveStaticWeb(
   let fileStat: Awaited<ReturnType<typeof stat>>
   let resolvedFilePath: string
   let effectiveRel = cleanRel
+  const isSpaShareRoute = cleanRel === 'share' || cleanRel.startsWith('share/')
   try {
     const info = await stat(targetPath)
     if (!info.isFile()) {
@@ -819,7 +834,6 @@ export async function serveStaticWeb(
     resolvedFilePath = realTarget
   } catch (err) {
     if (err instanceof HttpError) throw err
-    const isSpaShareRoute = cleanRel === 'share' || cleanRel.startsWith('share/')
     if (!path.extname(cleanRel) || isSpaShareRoute) {
       targetPath = path.join(resolvedWebDir, 'index.html')
       fileStat = await stat(targetPath)
@@ -832,7 +846,7 @@ export async function serveStaticWeb(
 
   // 4. Rewritten + gzipped `index.html`
   if (effectiveRel === 'index.html') {
-    await serveIndexHtml(realWebDir, resolvedFilePath, headOnly, req, res)
+    await serveIndexHtml(realWebDir, resolvedFilePath, headOnly, req, res, isSpaShareRoute)
     return
   }
 

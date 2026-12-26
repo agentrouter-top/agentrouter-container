@@ -4,6 +4,8 @@ import path from 'node:path'
 import type { Pool, PoolClient } from 'pg'
 import type {
   AnnotationPreset,
+  ArtifactKind,
+  ArtifactSseUpsertedPayload,
   BillingAccountType,
   BillingMemberRole,
   BillingMemberStatus,
@@ -23,6 +25,7 @@ import type {
   MonthlyPlanDefinition,
   Project,
   ProjectAnnotation,
+  ProjectArtifactView,
   ProjectEvent,
   ProjectUsageSummary,
   SandboxArea,
@@ -413,6 +416,42 @@ export interface StoreDomainContext {
       sourceProjectId: string | null
     }
   } | null>
+  syncPublishedDeliverablesTx?(
+    client: PoolClient,
+    input: {
+      projectId: string
+      subject: string
+      files: ReadonlyArray<{
+        fileId: string
+        role?: string
+        description?: string
+        artifactKind?: ArtifactKind
+        artifactTitle?: string
+        artifactSummary?: string
+        includeInPack?: boolean
+      }>
+    },
+  ): Promise<{
+    artifacts: ProjectArtifactView[]
+    ssePayloads: ArtifactSseUpsertedPayload[]
+  }>
+  emitArtifactUpsertedPayloads?(payloads: ReadonlyArray<ArtifactSseUpsertedPayload>): void
+  touchArtifactsForFileVersionTx?(client: PoolClient, projectId: string, fileId: string): Promise<boolean>
+  syncArtifactsOnFilesRenamedOrMovedTx?(
+    client: PoolClient,
+    projectId: string,
+    changes: ReadonlyArray<{ fileId: string; newFilename?: string }>,
+  ): Promise<string[]>
+  notifyArtifactsForFiles?(
+    projectId: string,
+    fileIds: ReadonlyArray<string>,
+    reason: 'version_bumped' | 'updated' | 'restored',
+  ): Promise<void>
+  notifyArtifactsArchivedForFiles?(
+    projectId: string,
+    fileIds: ReadonlyArray<string>,
+    reason: 'trashed' | 'purged',
+  ): Promise<void>
 }
 
 export const AI_TRIGGERING_CARD_ACTIONS = new Set<CardResponseAction>([
@@ -490,6 +529,9 @@ export function inferSpaceMimeType(filename: string, rawMime?: string): string {
     case '.md':
     case '.markdown':
       return 'text/markdown; charset=utf-8'
+    case '.html':
+    case '.htm':
+      return 'text/html; charset=utf-8'
     case '.txt':
       return 'text/plain; charset=utf-8'
     case '.pdf':

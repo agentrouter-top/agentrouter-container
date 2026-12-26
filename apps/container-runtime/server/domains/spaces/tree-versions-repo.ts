@@ -375,6 +375,8 @@ export async function replaceProjectFileStream(
         ],
       )
       await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+      const artifactTouched =
+        (await ctx.touchArtifactsForFileVersionTx?.(client, project.id, input.fileId)) ?? false
 
       const cntRes = await client.query(
         `SELECT COUNT(*)::int AS cnt FROM sandbox_file_versions WHERE file_id = $1`,
@@ -416,6 +418,7 @@ export async function replaceProjectFileStream(
         unchanged: false,
         event: appended.event as ProjectEvent | null,
         cleanupNewBlob: false,
+        artifactTouched,
       }
     })
 
@@ -424,6 +427,9 @@ export async function replaceProjectFileStream(
     }
     if (txRes.event) {
       ctx.notifyProject(project.id, txRes.event)
+    }
+    if ('artifactTouched' in txRes && txRes.artifactTouched) {
+      await ctx.notifyArtifactsForFiles?.(project.id, [input.fileId], 'version_bumped')
     }
     return {
       file: txRes.file,
@@ -673,6 +679,8 @@ export async function rollbackProjectFileVersion(
         ],
       )
       await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+      const artifactTouched =
+        (await ctx.touchArtifactsForFileVersionTx?.(client, project.id, fileId)) ?? false
 
       const cntRes = await client.query(
         `SELECT COUNT(*)::int AS cnt FROM sandbox_file_versions WHERE file_id = $1`,
@@ -714,6 +722,7 @@ export async function rollbackProjectFileVersion(
         unchanged: false,
         event: appended.event as ProjectEvent | null,
         cleanupNewBlob: false,
+        artifactTouched,
       }
     })
 
@@ -722,6 +731,9 @@ export async function rollbackProjectFileVersion(
     }
     if (txRes.event) {
       ctx.notifyProject(project.id, txRes.event)
+    }
+    if ('artifactTouched' in txRes && txRes.artifactTouched) {
+      await ctx.notifyArtifactsForFiles?.(project.id, [fileId], 'version_bumped')
     }
     return {
       file: txRes.file,

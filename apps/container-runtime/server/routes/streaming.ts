@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { promisify } from 'node:util'
 import { gzip as zlibGzip } from 'node:zlib'
 import { resolveProjectEffectiveReleaseMode } from '../config.ts'
+import { isActiveOrScriptableDownload } from '../domains/artifacts/html-sandbox.ts'
 import { mergeAutoReleaseSubjectsFromOverrides } from '../domains/operator/operator-overrides-query.ts'
 import {
   buildExportDocxFilename,
@@ -250,11 +251,70 @@ export function openSseStream(
       cleanup()
     }
   }
+  const onArtifactUpserted = (rawPayload: unknown) => {
+    if (closed) return
+    const rec =
+      rawPayload && typeof rawPayload === 'object' ? (rawPayload as Record<string, unknown>) : null
+    const art =
+      rec?.artifact && typeof rec.artifact === 'object'
+        ? (rec.artifact as Record<string, unknown>)
+        : null
+    if (isCustomerNonOperator && manualReleaseActive) {
+      if (art?.area === 'working') return
+      void (async () => {
+        if (closed) return
+        try {
+          const safeCounts = await ctx.store.artifacts.computeCounts(projectId, true)
+          if (closed) return
+          writeSseFrame(
+            `event: artifact_upserted\ndata: ${JSON.stringify({ ...(rec ?? {}), counts: safeCounts })}\n\n`,
+          )
+        } catch {
+          // ignore transient count error
+        }
+      })()
+      return
+    }
+    try {
+      writeSseFrame(`event: artifact_upserted\ndata: ${JSON.stringify(rawPayload)}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
+  const onArtifactArchived = (rawPayload: unknown) => {
+    if (closed) return
+    const rec =
+      rawPayload && typeof rawPayload === 'object' ? (rawPayload as Record<string, unknown>) : null
+    if (isCustomerNonOperator && manualReleaseActive) {
+      if (rec?.area === 'working') return
+      void (async () => {
+        if (closed) return
+        try {
+          const safeCounts = await ctx.store.artifacts.computeCounts(projectId, true)
+          if (closed) return
+          const { area: _area, ...publicRec } = rec ?? {}
+          writeSseFrame(
+            `event: artifact_archived\ndata: ${JSON.stringify({ ...publicRec, counts: safeCounts })}\n\n`,
+          )
+        } catch {
+          // ignore transient count error
+        }
+      })()
+      return
+    }
+    try {
+      writeSseFrame(`event: artifact_archived\ndata: ${JSON.stringify(rawPayload)}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
   const eventChannel = `project:${projectId}`
   const studioChannel = `studio_status:${projectId}`
   const usageChannel = `usage_status:${projectId}`
   const annotationChannel = `annotation:${projectId}`
   const canvasFocusChannel = `canvas_focus:${projectId}`
+  const artifactUpsertedChannel = `artifact_upserted:${projectId}`
+  const artifactArchivedChannel = `artifact_archived:${projectId}`
   const releaseModeChannel = `release_mode:${projectId}`
   const autoReleaseOverrideChannel = projectOwnerSubject
     ? `auto_release_override:${projectOwnerSubject}`
@@ -264,6 +324,8 @@ export function openSseStream(
   ctx.store.eventsBus.on(usageChannel, onUsageStatus)
   ctx.store.eventsBus.on(annotationChannel, onAnnotationEvent)
   ctx.store.eventsBus.on(canvasFocusChannel, onCanvasFocus)
+  ctx.store.eventsBus.on(artifactUpsertedChannel, onArtifactUpserted)
+  ctx.store.eventsBus.on(artifactArchivedChannel, onArtifactArchived)
   ctx.store.eventsBus.on(releaseModeChannel, onReleaseMode)
   if (autoReleaseOverrideChannel) {
     ctx.store.eventsBus.on(autoReleaseOverrideChannel, onAutoReleaseOverride)
@@ -324,6 +386,8 @@ export function openSseStream(
     ctx.store.eventsBus.off(usageChannel, onUsageStatus)
     ctx.store.eventsBus.off(annotationChannel, onAnnotationEvent)
     ctx.store.eventsBus.off(canvasFocusChannel, onCanvasFocus)
+    ctx.store.eventsBus.off(artifactUpsertedChannel, onArtifactUpserted)
+    ctx.store.eventsBus.off(artifactArchivedChannel, onArtifactArchived)
     ctx.store.eventsBus.off(releaseModeChannel, onReleaseMode)
     if (autoReleaseOverrideChannel) {
       ctx.store.eventsBus.off(autoReleaseOverrideChannel, onAutoReleaseOverride)
@@ -437,13 +501,21 @@ export async function serveByteStreamWithRange(
   const total = bytes.byteLength
   const sha256 = String(meta.sha256 || '').trim()
   const etag = sha256 ? `"${sha256}"` : ''
-  const forceDownload = url.searchParams.get('download') === '1'
-  const forceInline = url.searchParams.get('inline') === '1'
+  // Central defense-in-depth: active/scriptable files (.html/.htm/.xhtml/.svg/.xml)
+  // MUST NEVER render inline on download endpoints (/files, /external-refs, /personal-space, /shares).
+  const isScriptable = isActiveOrScriptableDownload(meta.filename, meta.mimeType)
+  const effectiveMimeType = isScriptable ? 'application/octet-stream' : meta.mimeType
+  const forceDownload = isScriptable || url.searchParams.get('download') === '1'
+  const forceInline = !isScriptable && url.searchParams.get('inline') === '1'
   const useInline =
-    !forceDownload && (forceInline || meta.mimeType.toLowerCase().startsWith('audio/'))
+    !forceDownload && (forceInline || effectiveMimeType.toLowerCase().startsWith('audio/'))
   const disposition = useInline
     ? contentDispositionInline(meta.filename)
     : contentDisposition(meta.filename)
+  const sandboxCspHeader: Record<string, string> =
+    isScriptable && !res.getHeader('Content-Security-Policy')
+      ? { 'Content-Security-Policy': 'sandbox' }
+      : {}
 
   const rangeHeader = readHeader(req, 'range')?.trim()
   if (rangeHeader) {
@@ -498,12 +570,13 @@ export async function serveByteStreamWithRange(
     const outBytes = method === 'HEAD' ? 0 : slice.byteLength
     if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
     res.writeHead(206, {
-      'Content-Type': meta.mimeType,
+      'Content-Type': effectiveMimeType,
       'Content-Length': String(slice.byteLength),
       'Content-Range': `bytes ${start}-${clampedEnd}/${total}`,
       'Accept-Ranges': 'bytes',
       'X-Content-Sha256': meta.sha256,
       ...(etag ? { ETag: etag } : {}),
+      ...sandboxCspHeader,
       'X-Content-Type-Options': 'nosniff',
       'Content-Disposition': disposition,
     })
@@ -511,7 +584,7 @@ export async function serveByteStreamWithRange(
     return outBytes
   }
 
-  const compressible = isCompressibleDownloadMime(meta.mimeType)
+  const compressible = isCompressibleDownloadMime(effectiveMimeType)
   const presetCacheControl = res.getHeader('Cache-Control')
   const hasPresetNoStore =
     presetCacheControl !== undefined &&
@@ -553,13 +626,14 @@ export async function serveByteStreamWithRange(
   const outBytes = method === 'HEAD' ? 0 : payloadBuf.byteLength
   if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
   res.writeHead(200, {
-    'Content-Type': meta.mimeType,
+    'Content-Type': effectiveMimeType,
     'Content-Length': String(payloadBuf.byteLength),
     'Accept-Ranges': 'bytes',
     'Cache-Control': effectiveCacheControl,
     ...(etag && !hasPresetNoStore ? { ETag: etag } : {}),
     ...(gzipped ? { 'Content-Encoding': 'gzip' } : {}),
     ...(compressible ? { Vary: 'Accept-Encoding' } : {}),
+    ...sandboxCspHeader,
     'X-Content-Sha256': meta.sha256,
     'X-Content-Type-Options': 'nosniff',
     'Content-Disposition': disposition,

@@ -15,6 +15,7 @@ import {
   setActiveSpace,
   state,
 } from '../modules/state.js'
+import { bootstrapV5Artifacts } from './v5-artifacts/index.js'
 
 const PORTAL_MOUNT_IDS = [
   'v5-shell-identity-dialog-mount',
@@ -98,6 +99,10 @@ export function createV5Integration(ctx = {}, opts = {}) {
 
   function getExtras() {
     return ctx.v5Extras || win?.__v5Extras || null
+  }
+
+  function getArtifacts() {
+    return ctx.v5Artifacts || win?.__v5Artifacts || null
   }
 
   function isV5ShellActive() {
@@ -265,6 +270,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       // Whenever `shell.sync()` ran (`!skipShellSync`), always re-sync FE-5 anchors under our `syncing` guard.
       if (!skipExtrasSync || !skipShellSync) {
         extras?.sync?.()
+        getArtifacts()?.sync?.()
       }
 
       const activeExtrasOverlay = extras?.getActiveOverlay?.() || null
@@ -599,6 +605,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
         syncingShellAnchors = true
         try {
           getExtras()?.sync?.()
+          getArtifacts()?.sync?.()
         } finally {
           shellAnchorsObserver?.takeRecords?.()
           accountPopoverObserver?.takeRecords?.()
@@ -640,6 +647,9 @@ export function createV5Integration(ctx = {}, opts = {}) {
     if (mounted) return controller
     mounted = true
     stitchDomSlots()
+    if (!ctx.v5Artifacts && !win?.__v5Artifacts) {
+      ctx.v5Artifacts = bootstrapV5Artifacts(ctx, { doc, win })
+    }
     wrapExtrasOverlayMethods()
     bindObservers()
 
@@ -701,6 +711,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
     pendingStateSyncSkipExtras = true
     accountPopoverObserver?.disconnect?.()
     accountPopoverObserver = null
+    getArtifacts()?.destroy?.()
     shellAnchorsObserver?.disconnect?.()
     shellAnchorsObserver = null
     extrasOverlayObserver?.disconnect?.()
@@ -748,6 +759,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       swarm: getSwarm(),
       stream: getStream(),
       extras: getExtras(),
+      artifacts: getArtifacts(),
     }),
   }
 

@@ -234,6 +234,29 @@
           "testCmd": "npx vitest run apps/container-runtime/test/entitlements-module.test.ts apps/container-runtime/test/unified-billing.test.ts apps/container-runtime/test/usage-quota.test.ts"
         },
         {
+          "id": "web-v5-artifacts",
+          "title": "V5 Locked A3-3 Artifact Floating Popover, Share Modal, HTML Draft Sandbox Viewer & Public Share Guest UI",
+          "paths": [
+            "apps/container-runtime/web/features/v5-artifacts/**",
+            "apps/container-runtime/web/features/v5-canvas/html-draft-viewer.js",
+            "apps/container-runtime/web/styles/features/v5-artifacts/**",
+            "apps/container-runtime/test/web-a3-popover.test.ts",
+            "apps/container-runtime/test/web-html-sandbox-and-guest.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/web-a3-popover.test.ts apps/container-runtime/test/web-html-sandbox-and-guest.test.ts"
+        },
+        {
+          "id": "server-domain-artifacts",
+          "title": "Server Multi-App Artifact Substrate (Registry, Lifecycle Sync, Streaming ZIP Pack, HTML Sandbox & Public Read-Only Shares)",
+          "paths": [
+            "apps/container-runtime/server/domains/artifacts/**",
+            "apps/container-runtime/server/routes/artifacts.ts",
+            "apps/container-runtime/test/artifacts-substrate.test.ts",
+            "apps/container-runtime/test/artifacts-shares-security.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/artifacts-substrate.test.ts apps/container-runtime/test/artifacts-shares-security.test.ts"
+        },
+        {
           "id": "server-domain-spaces",
           "title": "Server Project Files, Cloud Space Text/Patch & Shared Spaces",
           "paths": [
@@ -339,6 +362,8 @@
             "packages/agent-bridge/src/mock-server.ts",
             "packages/agent-bridge/src/path-safety.ts",
             "packages/agent-bridge/src/sandbox.ts",
+            "packages/agent-bridge/src/tools-artifacts.ts",
+            "packages/agent-bridge/test/artifacts-tools.test.ts",
             "packages/agent-bridge/test/dual-spaces.test.ts",
             "packages/agent-bridge/test/e2e-bridge-loop.test.ts",
             "packages/agent-bridge/test/path-safety.test.ts"
@@ -371,6 +396,7 @@
           "paths": [
             "packages/container-protocol/src/actors.ts",
             "packages/container-protocol/src/annotations.ts",
+            "packages/container-protocol/src/artifacts.ts",
             "packages/container-protocol/src/bridge.ts",
             "packages/container-protocol/src/cards.ts",
             "packages/container-protocol/src/catalog.ts",

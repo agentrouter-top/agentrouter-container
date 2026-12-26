@@ -89,6 +89,7 @@ export interface DeliverableInPlaceUpgradeResult {
   created: false
   event: ProjectEvent | null
   cleanupNewBlob: boolean
+  artifactTouched?: boolean
 }
 
 export async function applyDeliverableInPlaceVersionTx(
@@ -227,6 +228,8 @@ export async function applyDeliverableInPlaceVersionTx(
     ],
   )
   await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [input.projectId])
+  const artifactTouched =
+    (await ctx.touchArtifactsForFileVersionTx?.(client, input.projectId, existingId)) ?? false
 
   const updatedRow = updRes.rows[0]!
   const cntRes = await client.query(
@@ -277,6 +280,7 @@ export async function applyDeliverableInPlaceVersionTx(
     created: false,
     event,
     cleanupNewBlob: false,
+    artifactTouched,
   }
 }
 
@@ -328,6 +332,7 @@ export async function commitUploadedProjectFileTx(
   created: boolean
   event: ProjectEvent | null
   cleanupNewBlob: boolean
+  artifactTouched?: boolean
 }> {
   const projLock = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
     input.project.id,

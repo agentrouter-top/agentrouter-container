@@ -4,6 +4,7 @@
 // inspects machine-readable credit pricing, and provisions a declarative ContainerDefinition.
 import { z } from 'zod'
 import { AnnotationPresetSchema } from './annotations.ts'
+import { ArtifactSubstrateConfigSchema } from './artifacts.ts'
 import { LaneQuotaPolicySchema } from './lane-quota.ts'
 
 export const PRIMITIVE_IDS = [
@@ -729,6 +730,7 @@ export const ContainerDefinitionSchema = z.object({
   spacePolicy: SpacePolicySchema.optional(),
   canvasPluginId: z.string().min(1).optional(),
   canvasPolicy: CanvasPolicySchema.optional(),
+  artifactSubstrate: ArtifactSubstrateConfigSchema.optional(),
   gatePolicy: GatePolicySchema.optional(),
   agentProfile: AgentTeamProfileSchema.optional(),
   primitives: z.array(PrimitiveSelectionSchema).min(1),

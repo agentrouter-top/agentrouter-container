@@ -8,6 +8,7 @@ export const PDF_LANDSCAPE_MAX_WIDTH_PX = 960
 export const PDF_VIRTUAL_WINDOW_RADIUS = 6
 
 const A4_DOC_EXTS = new Set(['.docx', '.doc', '.docm', '.rtf', '.odt', '.wps'])
+const HTML_DRAFT_EXTS = new Set(['.html', '.htm'])
 const OFFICE_PDF_CONVERTIBLE_EXTS = new Set([
   '.doc', '.docm', '.wps', '.rtf', '.odt',
   '.ppt', '.pptx', '.pptm', '.odp', '.dps',
@@ -165,11 +166,17 @@ export function detectPreviewKind(file) {
   if (!file) return 'binary'
   const explicit = String(file.previewKind || '').trim().toLowerCase()
   const ext = getExt(file.filename || file.path)
-  const mime = String(file.mimeType || '').toLowerCase()
+  const mime = String(file.mimeType || '').split(';')[0].trim().toLowerCase()
 
   // Strict security block: never preview SVG inline as an image
   if (ext === '.svg' || mime === 'image/svg+xml') return 'binary'
   if (mime.startsWith('audio/')) return 'binary'
+
+  // HTML interactive design drafts MUST classify as `html_draft` even when server file
+  // metadata classifies generic text/* files as `code` or `binary`.
+  if (explicit === 'html_draft' || HTML_DRAFT_EXTS.has(ext) || mime === 'text/html') {
+    return 'html_draft'
+  }
 
   if (
     explicit === 'a4_doc' ||
@@ -377,7 +384,7 @@ export function isNonTextBinaryFile(file) {
   const ext = getLowerFileExt(file)
   if (NON_TEXT_BINARY_EXT_RE.test(ext)) return true
   const kind = detectPreviewKind(file)
-  return kind === 'spreadsheet' || kind === 'pdf' || kind === 'image' || kind === 'binary'
+  return kind === 'html_draft' || kind === 'spreadsheet' || kind === 'pdf' || kind === 'image' || kind === 'binary'
 }
 
 function primaryDocFormatRank(file) {

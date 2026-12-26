@@ -538,9 +538,18 @@ export function createProjectSession(ctx) {
     if (prevPreviewId !== nextProj.id) {
       state.activePreviewFile = null
       state.activeCanvasFileId = null
+      state.previewArtifacts = Array.isArray(detail.artifacts) ? detail.artifacts : []
+      state.previewArtifactCounts = detail.artifactCounts || null
+      state.previewArtifactConfig = detail.artifactConfig || null
+      state.artifactFreshDot = false
+      state.a3PopoverOpen = false
       if (state.treeSelectedIds instanceof Set) state.treeSelectedIds.clear()
       state.treeSelectionAnchorId = null
       state.treeEditingNodeKey = null
+    } else if (Array.isArray(detail.artifacts)) {
+      state.previewArtifacts = detail.artifacts
+      if (detail.artifactCounts) state.previewArtifactCounts = detail.artifactCounts
+      if (detail.artifactConfig) state.previewArtifactConfig = detail.artifactConfig
     }
     if (Array.isArray(detail.folders)) state.previewFolders = detail.folders
     else if (prevPreviewId !== nextProj.id) state.previewFolders = []
@@ -1041,6 +1050,34 @@ export function createProjectSession(ctx) {
       onCanvasFocus: (focusPayload) => {
         handleCanvasFocusEvent(focusPayload)
       },
+      onArtifactUpserted: (data) => {
+        if (!data || typeof data !== 'object') return
+        if (data.projectId && data.projectId === getPreviewProjectId()) {
+          if (data.artifact?.id) {
+            const list = Array.isArray(state.previewArtifacts) ? [...state.previewArtifacts] : []
+            const idx = list.findIndex((a) => a && a.id === data.artifact.id)
+            if (idx >= 0) list[idx] = { ...list[idx], ...data.artifact }
+            else list.unshift(data.artifact)
+            state.previewArtifacts = list
+          }
+          if (data.counts) state.previewArtifactCounts = data.counts
+          if (!state.sseCatchingUp && !state.a3PopoverOpen) {
+            state.artifactFreshDot = true
+          }
+        }
+        dispatchXuZhangEvent('xuzhang:artifact-upserted', data)
+      },
+      onArtifactArchived: (data) => {
+        if (!data || typeof data !== 'object') return
+        if (data.projectId && data.projectId === getPreviewProjectId()) {
+          const list = Array.isArray(state.previewArtifacts) ? state.previewArtifacts : []
+          state.previewArtifacts = list.filter(
+            (a) => a && (!data.artifactId || a.id !== data.artifactId) && (!data.fileId || a.fileId !== data.fileId),
+          )
+          if (data.counts) state.previewArtifactCounts = data.counts
+        }
+        dispatchXuZhangEvent('xuzhang:artifact-archived', data)
+      },
       onEvent: (evt) => {
         const applied = applyIncomingProjectEvent(evt)
         if (!applied.added) return
@@ -1242,6 +1279,11 @@ export function createProjectSession(ctx) {
       masterDoc: masterDoc?.available ? masterDoc : null,
     })
     setActiveSpace('repo')
+    if (Array.isArray(detail.artifacts)) {
+      state.previewArtifacts = detail.artifacts
+      state.previewArtifactCounts = detail.artifactCounts || null
+      state.previewArtifactConfig = detail.artifactConfig || null
+    }
     state.activeReadme = readme
     state.events = detail.events || []
     const detailLastEventSeq = Number(detail.lastEventSeq ?? detail.project?.lastEventSeq ?? 0)

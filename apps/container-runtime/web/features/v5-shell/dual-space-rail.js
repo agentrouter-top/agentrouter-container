@@ -17,7 +17,7 @@ import {
 } from './space-filter.js'
 import { createInlineRenameInput } from './tree-context-modals.js'
 import { createTreeDndSelectionController } from './tree-dnd-selection.js'
-import { flattenVisibleSelectableNodeKeys, makeFileNodeKey } from './tree-taxonomy.js'
+import { findAncestorFolderKeysForFile, flattenVisibleSelectableNodeKeys, highlightLocatedTreeLeaf, makeFileNodeKey } from './tree-taxonomy.js'
 
 export {
   buildPersonalFolderTreeNodes, filterPersonalSpaceData, filterRepoTreeNodes,
@@ -58,6 +58,7 @@ export function createDualSpaceRailController({
   let hoverFileId = ''
   let hoverBound = false
   let lastRenderedBuckets = []
+  let locatedTimer = null
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win) || getDoc()?.defaultView || null
@@ -660,14 +661,27 @@ export function createDualSpaceRailController({
     railMountEl.addEventListener('mouseleave', cancelHoverPrefetch)
   }
 
+  function locateFile(fileId) {
+    const targetId = String(fileId || '').trim(), d = getDoc()
+    if (!targetId || !d) return false
+    if (state.activeSpace !== 'repo') { state.activeSpace = 'repo'; onSwitchSpace?.('repo') }
+    if (state.railCollapsed) { state.railCollapsed = false; onToggleRail?.(false) }
+    const buckets = lastRenderedBuckets.length > 0 ? lastRenderedBuckets : groupRepoFilesForTreeCached(getPreviewFiles(), state.previewFolders)
+    for (const key of findAncestorFolderKeysForFile(buckets, targetId) || []) setFolderKeyExpanded(key, true)
+    renderRail({ force: true })
+    locatedTimer?.(); locatedTimer = highlightLocatedTreeLeaf(railMountEl, targetId, d, h)
+    return Boolean(locatedTimer)
+  }
+
   return {
     sync: () => { renderSubbar(); if (!renderRail()) setActiveItem() },
-    renderSubbar, renderRail, setActiveItem,
+    renderSubbar, renderRail, setActiveItem, locateFile,
     expandFolderKey: (nodeKey) => { setFolderKeyExpanded(nodeKey, true); renderRail({ force: true }) },
     dndSelection,
     getActivePersonalFolder: () => activePersonalFolder,
     setActivePersonalFolder: (folder) => { activePersonalFolder = folder || null; railInteractRev += 1; renderRail({ force: true }) },
     destroy: () => {
+      locatedTimer?.(); locatedTimer = null
       cancelHoverPrefetch(); dndSelection.destroy()
       if (hoverBound && railMountEl?.removeEventListener) {
         railMountEl.removeEventListener('mouseover', onRailMouseOver)

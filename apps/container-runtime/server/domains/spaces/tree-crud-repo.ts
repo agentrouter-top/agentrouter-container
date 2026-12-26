@@ -324,6 +324,10 @@ export class TreeCrudDomain {
           [body.fileId, project.id, newName, newPath, effBucket, String(targetRow.path)],
         )
         await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+        const touchedArtifactFileIds =
+          (await this.ctx.syncArtifactsOnFilesRenamedOrMovedTx?.(client, project.id, [
+            { fileId: body.fileId, newFilename: newName },
+          ])) ?? []
 
         const updatedRow = updRes.rows[0]!
         const appended = await this.ctx.appendEventTx(
@@ -353,6 +357,7 @@ export class TreeCrudDomain {
             updatedAt: toIso(updatedRow.updated_at ?? updatedRow.created_at),
           },
           event: appended.event,
+          touchedArtifactFileIds,
         }
       }
 
@@ -485,6 +490,14 @@ export class TreeCrudDomain {
       }
 
       await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+      const touchedArtifactFileIds =
+        affectedFileIds.length > 0
+          ? ((await this.ctx.syncArtifactsOnFilesRenamedOrMovedTx?.(
+              client,
+              project.id,
+              affectedFileIds.map((fileId) => ({ fileId })),
+            )) ?? [])
+          : []
 
       let event: ProjectEvent | null = null
       if (matchingFiles.length > 0) {
@@ -514,11 +527,19 @@ export class TreeCrudDomain {
         newPath: newFolderPath,
         folder: rootFolderResult,
         event,
+        touchedArtifactFileIds,
       }
     })
 
     if (txRes.event) {
       this.ctx.notifyProject(projectId, txRes.event)
+    }
+    if (
+      'touchedArtifactFileIds' in txRes &&
+      txRes.touchedArtifactFileIds &&
+      txRes.touchedArtifactFileIds.length > 0
+    ) {
+      await this.ctx.notifyArtifactsForFiles?.(projectId, txRes.touchedArtifactFileIds, 'updated')
     }
     return {
       kind: txRes.kind,

@@ -445,3 +445,30 @@ export function countSubtreeItems(folderNode) {
   walk(folderNode)
   return { totalCount, fileNames }
 }
+
+export function findAncestorFolderKeysForFile(nodes, targetFileId, trail = []) {
+  for (const node of nodes || []) {
+    const nextTrail = [...trail, node.nodeKey]
+    if ((node.files || []).some((f) => f && f.id === targetFileId)) return nextTrail
+    const hit = findAncestorFolderKeysForFile(node.folders, targetFileId, nextTrail)
+    if (hit) return hit
+  }
+  return null
+}
+
+export function highlightLocatedTreeLeaf(railMountEl, targetFileId, doc, createEl, durationMs = 1800) {
+  const leaves = Array.from(railMountEl?.querySelectorAll?.('[data-file-id]') || [])
+  const targetEl = leaves.find((node) => node?.dataset?.fileId === targetFileId) || null
+  if (!targetEl) return null
+  for (const stale of railMountEl?.querySelectorAll?.('.v5-tree-leaf-btn.is-located') || []) {
+    stale.classList?.remove?.('is-located')
+    stale.querySelector?.('.v5-tree-loc-pill')?.remove?.()
+  }
+  targetEl.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  targetEl.classList?.add?.('is-located')
+  const tail = targetEl.querySelector?.('.v5-tree-tail') || targetEl
+  const pill = createEl('span', { class: 'v5-tree-loc-pill', text: '已定位' }, [], doc)
+  if (tail && pill) tail.insertBefore(pill, tail.firstChild || null)
+  const timer = setTimeout(() => { targetEl.classList?.remove?.('is-located'); pill?.remove?.() }, durationMs)
+  return () => { clearTimeout(timer); targetEl.classList?.remove?.('is-located'); pill?.remove?.() }
+}
