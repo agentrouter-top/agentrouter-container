@@ -212,6 +212,7 @@ export function createV5StreamDock({
   storageOverride = undefined,
   submitRating = (payload) => api.submitExperienceRating(payload),
   onSendMessage = null,
+  onRespondCard = null,
   onSteerQueued = null,
   onStopGeneration = null,
   onFilesPicked = null,
@@ -322,7 +323,7 @@ export function createV5StreamDock({
     })
   }
 
-  // 2. S2-D Pure-White Zero-Box Stream
+  // 2. S2-D Pure-White Zero-Box Stream (F1 Focus Turns + Smooth Settle-Collapse + Porcelain Decision Strip)
   const s2dStream = streamMount
     ? createS2dStream({
         mountEl: streamMount,
@@ -334,6 +335,31 @@ export function createV5StreamDock({
             stripMdExt: true,
           }),
         onCanvasFocus: (focusDetail) => emitCanvasFocus(focusDetail),
+        onRespondCard: async (cardId, payload) => {
+          const res = await onRespondCard?.(cardId, payload)
+          syncFromState()
+          return res
+        },
+        onQuickOptionSelect: async (promptText) => {
+          const text = String(promptText || '').trim()
+          if (!text) return
+          userStoppedTurn = false
+          if (isEngineRunning()) {
+            enqueueQueuedMessage(
+              {
+                projectId: getChatProjectId(state),
+                body: text,
+                quote: null,
+              },
+              storageOverride,
+              state,
+            )
+            syncFromState()
+            return
+          }
+          await onSendMessage?.(text, { quote: null })
+          syncFromState()
+        },
       })
     : null
 
@@ -420,6 +446,7 @@ export function createV5StreamDock({
     if (!trimmed && pendingFiles.length === 0) return { handled: false }
 
     userStoppedTurn = false
+    const activeQuote = state.activeQuote ? { ...state.activeQuote } : null
 
     // 2) Running engine -> Enqueue cleanly into Q3 (persisted in localStorage via state.js!)
     if (isEngineRunning() && trimmed && pendingFiles.length === 0) {
@@ -427,11 +454,12 @@ export function createV5StreamDock({
         {
           projectId: getChatProjectId(state),
           body: trimmed,
-          quote: state.activeQuote || null,
+          quote: activeQuote,
         },
         storageOverride,
         state,
       )
+      state.activeQuote = null
       c3Composer?.setValue('')
       const legacyInput = d.getElementById?.('chat-input')
       if (legacyInput) legacyInput.value = ''
@@ -439,11 +467,12 @@ export function createV5StreamDock({
       return { queued: true, entry }
     }
 
-    // 3) Idle -> dispatch immediately via real send handler
+    // 3) Idle -> dispatch immediately via real send handler (including active quote!)
+    state.activeQuote = null
     c3Composer?.setValue('')
     const legacyInput = d.getElementById?.('chat-input')
     if (legacyInput) legacyInput.value = ''
-    await onSendMessage?.(trimmed)
+    await onSendMessage?.(trimmed, { quote: activeQuote })
     syncFromState()
     return { sent: true }
   }
@@ -504,6 +533,11 @@ export function createV5StreamDock({
         },
         onRemoveFile: (idx, file) => {
           onRemoveFile?.(idx, file)
+          syncFromState()
+        },
+        onClearQuote: () => {
+          state.activeQuote = null
+          dispatchXuZhangEvent(win, 'ar:quote-cleared', {})
           syncFromState()
         },
       })
@@ -611,6 +645,7 @@ export function createV5StreamDock({
       placeholder: activeRatingHint.active ? activeRatingHint.placeholder : null,
       followup: Boolean(activeRatingHint.followup),
       files: state.composerPendingFiles || [],
+      quote: state.activeQuote || null,
     })
 
     // Sync A3-L1 Console
@@ -651,9 +686,36 @@ export function createV5StreamDock({
   const handleCanvasOrSpaceChange = () => {
     a3Console?.setSwarmActive(state.activeSpace === 'repo' && state.activeLeftTab === 'swarm')
   }
+  const handleQuoteToChat = (evt) => {
+    const detail = evt?.detail && typeof evt.detail === 'object' ? evt.detail : null
+    if (!detail || (!detail.selectedText && !detail.filename && !detail.sectionTitle && !detail.moduleId)) {
+      return
+    }
+    state.activeQuote = {
+      fileId: detail.fileId || '',
+      filename: detail.filename || '当前文档',
+      sectionTitle: detail.sectionTitle || '',
+      selectedText: String(detail.selectedText || '').replace(/\s+/g, ' ').trim(),
+      spaceScope:
+        detail.spaceScope === 'shared_customer' || detail.spaceScope === 'shared_studio'
+          ? detail.spaceScope
+          : 'project',
+      ...(detail.previewProjectId ? { previewProjectId: String(detail.previewProjectId) } : {}),
+      ...(detail.previewProjectTitle ? { previewProjectTitle: String(detail.previewProjectTitle) } : {}),
+      ...(detail.moduleId ? { moduleId: String(detail.moduleId) } : {}),
+      ...(detail.modulePath ? { modulePath: String(detail.modulePath) } : {}),
+    }
+    syncFromState()
+    if (streamMount && Number.isFinite(streamMount.scrollHeight)) {
+      const dist = streamMount.scrollHeight - streamMount.scrollTop - streamMount.clientHeight
+      if (dist <= 180) streamMount.scrollTop = streamMount.scrollHeight
+    }
+    c3Composer?.focus()
+  }
   win?.addEventListener?.('xuzhang:v5-state-sync', handleStateSync)
   win?.addEventListener?.('xuzhang:canvas-focus', handleCanvasOrSpaceChange)
   win?.addEventListener?.('xuzhang:preview-space-change', handleCanvasOrSpaceChange)
+  win?.addEventListener?.('xuzhang:quote-to-chat', handleQuoteToChat)
 
   // Hydrate persisted queue on mount and perform initial render
   hydrateQueuedMessages(storageOverride, state)
@@ -663,6 +725,7 @@ export function createV5StreamDock({
     win?.removeEventListener?.('xuzhang:v5-state-sync', handleStateSync)
     win?.removeEventListener?.('xuzhang:canvas-focus', handleCanvasOrSpaceChange)
     win?.removeEventListener?.('xuzhang:preview-space-change', handleCanvasOrSpaceChange)
+    win?.removeEventListener?.('xuzhang:quote-to-chat', handleQuoteToChat)
     sseBar?.destroy()
     s2dStream?.destroy()
     heartbeat?.destroy()
@@ -730,6 +793,7 @@ export function mountV5StreamDock(ctx, opts = {}) {
         ? ctx.getFailedMessagesForCurrentView()
         : [],
     onSendMessage: (body, sendOpts = {}) => ctx.handleSendTextMessage?.(body, sendOpts),
+    onRespondCard: (cardId, payload) => ctx.handleRespondCard?.(cardId, payload),
     onSteerQueued: (item) =>
       ctx.steerQueuedMessage
         ? ctx.steerQueuedMessage(item)

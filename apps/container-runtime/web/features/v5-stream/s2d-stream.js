@@ -10,6 +10,7 @@ import {
   decodeV5TurnTraceEvent,
   formatEffortStatsSummary,
   formatProcessDuration,
+  formatSettledTurnCompactSummary,
   normalizeTurnTraceStats,
   patchS2dProcessRow,
   sanitizeActivityText,
@@ -17,6 +18,346 @@ import {
 import { formatBytes, formatTime } from '../../modules/state.js'
 import { isVoiceAttachment } from '../../modules/voice-bubble.js'
 import { createAttachmentIconSvg, createEl, getDocument } from './dom-svg.js'
+
+export { formatSettledTurnCompactSummary }
+
+const CIRCLED_NUMS = Object.freeze(['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'])
+const DECISION_LABEL_ZH = Object.freeze({
+  'Accept Deliverables': '确认验收成稿',
+  'Request Changes': '提交修改意见',
+  'Save Selected to Vault': '写入企业资料库',
+  Skip: '暂不保存',
+  'Approve & Continue': '确认方案并继续',
+  'Request Revision': '调整方案',
+  Cancel: '暂不执行',
+  Submit: '确认提交',
+})
+const RESPONSE_ACTION_LABEL_ZH = Object.freeze({
+  approve: '已确认方案',
+  accept: '已验收成稿',
+  commit_vault: '已写入企业资料库',
+  dismiss: '已跳过归档',
+  request_revision: '已提交调整意见',
+  request_changes: '已提交修改意见',
+  reject: '已暂缓执行',
+  submit: '已提交选择',
+  acknowledge: '已知悉并继续',
+})
+
+function localizeDecisionLabel(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  return Object.prototype.hasOwnProperty.call(DECISION_LABEL_ZH, s) ? DECISION_LABEL_ZH[s] : s
+}
+
+function normalizeQuickOptionItem(raw, idx, sanitize) {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw === 'string') {
+    const label = sanitize(raw).trim()
+    if (!label) return null
+    return {
+      id: `qo_${idx}`,
+      label,
+      hint: '',
+      lead: idx === 0,
+      promptText: label,
+      actionPayload: null,
+    }
+  }
+  if (typeof raw !== 'object') return null
+  const label = sanitize(
+    raw.label || raw.title || raw.text || raw.name || (raw.value != null ? String(raw.value) : ''),
+  ).trim()
+  if (!label) return null
+  const hint = sanitize(raw.hint || raw.tag || raw.description || raw.subtitle || '').trim()
+  const promptText = String(raw.prompt || raw.promptText || raw.text || raw.value || label).trim()
+  return {
+    id: String(raw.id || raw.value || `qo_${idx}`),
+    label,
+    hint,
+    lead: Boolean(raw.lead || raw.primary || idx === 0),
+    promptText,
+    actionPayload: raw.payload && typeof raw.payload === 'object' ? raw.payload : null,
+  }
+}
+
+export function extractQuickOptionsSpec(evt, sanitize = sanitizeActivityText) {
+  const payload = evt?.payload && typeof evt.payload === 'object' ? evt.payload : evt
+  const meta = payload?.meta && typeof payload.meta === 'object' ? payload.meta : null
+  if (!meta) return null
+  const rawList = Array.isArray(meta.quickOptions)
+    ? meta.quickOptions
+    : Array.isArray(meta.options)
+      ? meta.options
+      : null
+  if (!rawList || rawList.length === 0) return null
+  const items = rawList
+    .map((item, idx) => normalizeQuickOptionItem(item, idx, sanitize))
+    .filter(Boolean)
+  if (items.length === 0) return null
+  const title = sanitize(meta.decisionTitle || meta.quickOptionsTitle || '').trim() || '下一步建议'
+  const hint = sanitize(meta.decisionHint || '').trim() || '点选一项即可继续推进'
+  return {
+    source: 'quickOptions',
+    cardId: null,
+    title,
+    hint,
+    desc: '',
+    items,
+  }
+}
+
+export function extractCardDecisionSpec(evt, sanitize = sanitizeActivityText) {
+  const payload = evt?.payload && typeof evt.payload === 'object' ? evt.payload : evt
+  if (!payload || payload.kind !== 'card') return null
+  const card = payload.card && typeof payload.card === 'object' ? payload.card : {}
+  const cardId = String(payload.cardId || evt?.id || `card_${evt?.seq || 0}`)
+  const cardType = String(card.type || '').trim()
+  const title = sanitize(card.title || '').trim() || '下一步建议'
+  const rawDesc = sanitize(card.summary || card.description || '').trim()
+  const desc = rawDesc && rawDesc !== title ? rawDesc : ''
+  const items = []
+
+  const pushOption = (opt) => {
+    if (!opt || !opt.label) return
+    items.push({
+      id: String(opt.id || `opt_${items.length}`),
+      label: sanitize(opt.label).trim(),
+      hint: sanitize(opt.hint || '').trim(),
+      lead: Boolean(opt.lead),
+      actionPayload: opt.actionPayload || null,
+      promptText: opt.promptText || '',
+    })
+  }
+
+  const rawDirectOptions = Array.isArray(card.options) && card.options.length > 0
+    ? card.options
+    : Array.isArray(card.actions) && card.actions.length > 0
+      ? card.actions
+      : null
+
+  if (rawDirectOptions) {
+    rawDirectOptions.forEach((raw, idx) => {
+      if (typeof raw === 'string') {
+        pushOption({
+          id: `opt_${idx}`,
+          label: raw,
+          lead: idx === 0,
+          actionPayload: { action: 'submit', values: { selection: raw }, comment: raw },
+        })
+        return
+      }
+      if (!raw || typeof raw !== 'object') return
+      const label = localizeDecisionLabel(raw.label || raw.title || raw.text || raw.name || raw.value)
+      if (!label) return
+      const val = raw.value ?? raw.id ?? label
+      const defaultAction =
+        cardType === 'approval_gate' || cardType === 'proposal' || cardType === 'revision_quote'
+          ? idx === 0
+            ? 'approve'
+            : 'request_revision'
+          : 'submit'
+      const act = String(raw.action || defaultAction)
+      const actionPayload =
+        raw.payload && typeof raw.payload === 'object'
+          ? raw.payload
+          : { action: act, values: { selection: val }, comment: label }
+      pushOption({
+        id: raw.id || val || `opt_${idx}`,
+        label,
+        hint: raw.hint || raw.tag || raw.description || raw.subtitle || '',
+        lead: Boolean(raw.lead || raw.primary || idx === 0),
+        actionPayload,
+      })
+    })
+  } else if (Array.isArray(card.questions) && card.questions.length > 0) {
+    const firstQ = card.questions[0]
+    if (firstQ && typeof firstQ === 'object' && Array.isArray(firstQ.options) && firstQ.options.length > 0) {
+      const qId = String(firstQ.id || 'answer')
+      firstQ.options.forEach((raw, idx) => {
+        const label = typeof raw === 'string' ? raw : raw?.label || raw?.title || raw?.value
+        const val = typeof raw === 'string' ? raw : raw?.value ?? raw?.id ?? label
+        if (!label) return
+        pushOption({
+          id: val || `qopt_${idx}`,
+          label,
+          hint: typeof raw === 'object' ? raw.hint || raw.tag || raw.description || '' : '',
+          lead: Boolean((typeof raw === 'object' && (raw.lead || raw.primary)) || idx === 0),
+          actionPayload: { action: 'submit', values: { [qId]: val }, comment: String(label) },
+        })
+      })
+    } else {
+      card.questions.forEach((q, idx) => {
+        const label = typeof q === 'string' ? q : q?.label || q?.title || q?.question
+        const val = typeof q === 'string' ? q : q?.value ?? q?.id ?? label
+        if (!label) return
+        pushOption({
+          id: val || `q_${idx}`,
+          label,
+          hint: typeof q === 'object' ? q.hint || q.tag || q.description || '' : '',
+          lead: idx === 0,
+          actionPayload: { action: 'submit', values: { selection: val }, comment: String(label) },
+        })
+      })
+    }
+  } else if (
+    cardType === 'clarification_form' ||
+    cardType === 'clarification' ||
+    cardType === 'option_list' ||
+    cardType === 'choice'
+  ) {
+    const fields = Array.isArray(card.fields) ? card.fields : []
+    const selectField = fields.find((f) => f && Array.isArray(f.options) && f.options.length > 0)
+    if (selectField) {
+      const fieldId = String(selectField.id || 'selection')
+      selectField.options.forEach((opt, idx) => {
+        const label = typeof opt === 'string' ? opt : opt?.label || opt?.title || opt?.value
+        const val = typeof opt === 'string' ? opt : opt?.value ?? opt?.id ?? label
+        if (!label) return
+        const values = { [fieldId]: selectField.type === 'multiselect' ? [val] : val }
+        pushOption({
+          id: val || `fld_${idx}`,
+          label,
+          hint: typeof opt === 'object' ? opt.description || opt.hint || opt.tag || '' : '',
+          lead: idx === 0,
+          actionPayload: { action: 'submit', values, comment: String(label) },
+        })
+      })
+    } else {
+      pushOption({
+        id: 'submit_default',
+        label: localizeDecisionLabel(card.submitLabel) || '确认并提交',
+        hint: fields[0]?.label || '按建议推进',
+        lead: true,
+        actionPayload: { action: 'submit', values: {} },
+      })
+    }
+  } else if (
+    cardType === 'approval_gate' ||
+    cardType === 'proposal' ||
+    cardType === 'revision_quote'
+  ) {
+    const credits = Number(card.quote?.credits)
+    const approveHint =
+      Number.isFinite(credits) && credits > 0
+        ? `${credits} 积分`
+        : card.scopeItems?.[0]?.label || '推荐推进'
+    pushOption({
+      id: 'approve',
+      label: localizeDecisionLabel(card.approveLabel) || '确认方案并继续',
+      hint: approveHint,
+      lead: true,
+      actionPayload: {
+        action: 'approve',
+        ...(Number.isFinite(credits) && credits >= 0 ? { expectedCredits: credits } : {}),
+      },
+    })
+    const revLabel = localizeDecisionLabel(card.reviseLabel) || '调整方案'
+    pushOption({
+      id: 'request_revision',
+      label: revLabel,
+      hint: '提出修改意见',
+      lead: false,
+      actionPayload: { action: 'request_revision' },
+    })
+    if (card.rejectLabel) {
+      const rejLabel = localizeDecisionLabel(card.rejectLabel)
+      if (rejLabel && rejLabel !== revLabel) {
+        pushOption({
+          id: 'reject',
+          label: rejLabel,
+          hint: '暂缓执行',
+          lead: false,
+          actionPayload: { action: 'reject' },
+        })
+      }
+    }
+  } else if (cardType === 'deliverable_bundle') {
+    const fileCount = Array.isArray(card.files) ? card.files.length : 0
+    const verHint = card.version
+      ? `${card.version}${fileCount > 0 ? ` · ${fileCount} 份交付` : ''}`
+      : fileCount > 0
+        ? `共 ${fileCount} 份交付`
+        : '验收当前版本'
+    pushOption({
+      id: 'accept',
+      label: localizeDecisionLabel(card.acceptLabel) || '确认验收成稿',
+      hint: verHint,
+      lead: true,
+      actionPayload: { action: 'accept' },
+    })
+    pushOption({
+      id: 'request_changes',
+      label: localizeDecisionLabel(card.requestChangesLabel) || '提交修改意见',
+      hint: '继续修订打磨',
+      lead: false,
+      actionPayload: { action: 'request_changes' },
+    })
+  } else if (cardType === 'vault_proposal') {
+    const itemIds = Array.isArray(card.items)
+      ? card.items.map((it) => it?.proposalItemId).filter(Boolean)
+      : []
+    pushOption({
+      id: 'commit_vault',
+      label: localizeDecisionLabel(card.approveAllLabel) || '写入企业资料库',
+      hint: itemIds.length > 0 ? `共 ${itemIds.length} 项资料` : '沉淀复用',
+      lead: true,
+      actionPayload: { action: 'commit_vault', approvedItemIds: itemIds },
+    })
+    pushOption({
+      id: 'dismiss',
+      label: localizeDecisionLabel(card.dismissLabel) || '暂不保存',
+      hint: '跳过归档',
+      lead: false,
+      actionPayload: { action: 'dismiss' },
+    })
+  } else if (cardType === 'analysis_report') {
+    pushOption({
+      id: 'acknowledge',
+      label: sanitize(card.nextStepHint || '').trim() || '已知悉分析结果，继续推进',
+      hint: '确认继续',
+      lead: true,
+      actionPayload: { action: 'acknowledge' },
+    })
+  } else {
+    pushOption({
+      id: 'acknowledge',
+      label: '确认并继续推进',
+      hint: '',
+      lead: true,
+      actionPayload: { action: 'acknowledge' },
+    })
+  }
+
+  return {
+    source: 'card',
+    cardId,
+    cardType,
+    status: String(payload.status || 'open'),
+    title,
+    hint: '点选一项即可继续推进',
+    desc,
+    items,
+  }
+}
+
+function resolveConfirmedDecisionLabel(spec, responsePayload, localChosenLabel) {
+  if (localChosenLabel) return localChosenLabel
+  if (responsePayload && typeof responsePayload === 'object') {
+    if (typeof responsePayload.comment === 'string' && responsePayload.comment.trim()) {
+      return responsePayload.comment.trim()
+    }
+    const act = String(responsePayload.action || '')
+    if (act && spec?.items?.length) {
+      const matched = spec.items.find((it) => it.actionPayload?.action === act)
+      if (matched) return matched.label
+    }
+    if (act && Object.prototype.hasOwnProperty.call(RESPONSE_ACTION_LABEL_ZH, act)) {
+      return RESPONSE_ACTION_LABEL_ZH[act]
+    }
+  }
+  return spec?.title || '已处理'
+}
 
 const COLD_WELCOME_COPY =
   '你好，可以直接告诉我你想启动什么项目——不需要先传资料；手头有现成文件也可以随时拖进左侧「个人空间」。'
@@ -650,6 +991,8 @@ export function createS2dStream({
   mountEl,
   doc,
   onCanvasFocus = null,
+  onRespondCard = null,
+  onQuickOptionSelect = null,
   sanitizeAgentText = (raw) => sanitizeActivityText(raw),
   nowFn = () => Date.now(),
 } = {}) {
@@ -665,7 +1008,12 @@ export function createS2dStream({
   const userNodesByKey = new Map() // key -> HTMLElement (.v5-s2d-user)
   const agentNodesByKey = new Map() // key -> HTMLElement (.v5-open-ans)
   const railNodesByKey = new Map() // railKey -> HTMLElement (.v5-s2d-rail-wrap)
-  const dividerNodesByKey = new Map() // userKey -> HTMLElement (.v5-s2d-divider)
+  const turnNodesByKey = new Map() // turnKey -> HTMLElement (.v5-s2d-turn)
+  const decisionNodesByKey = new Map() // decKey -> HTMLElement (.v5-decision-strip | .v5-decision-confirmed)
+  const collapseTimersByRailKey = new Map() // railKey -> timeoutId
+  const localRespondedCards = new Map() // cardId -> chosenLabel
+  const localSelectedQuickOpts = new Map() // decKey -> chosenLabel
+  const pendingCardSubmissions = new Set() // cardId currently in-flight
   let activeRailEl = null
   let hasAnyContent = false
   let currentProjectId = null
@@ -673,6 +1021,13 @@ export function createS2dStream({
   // Persistent pure-animation live anchor: created ONCE while running, updated strictly IN-PLACE
   // so the spinning Twilight Indigo SVG arc & GPU sheen NEVER flicker or reset!
   let liveAnchor = null
+
+  function clearCollapseTimers() {
+    for (const tid of collapseTimersByRailKey.values()) {
+      clearTimeout(tid)
+    }
+    collapseTimersByRailKey.clear()
+  }
 
   function createPersistentLiveAnchor(startedAtMs) {
     const startIso = new Date(startedAtMs).toISOString()
@@ -883,9 +1238,6 @@ export function createS2dStream({
     const row = createEl(d, 'div', 'v5-s2d-user')
     if (evt.seq != null) row.dataset.eventSeq = String(evt.seq)
 
-    const mark = createEl(d, 'span', 'v5-s2d-mark', '❯')
-    mark.setAttribute('aria-hidden', 'true')
-
     const col = createEl(d, 'div', 'v5-s2d-user-col')
     const txt = createEl(d, 'p', 'v5-s2d-txt', String(payload.body || '').trim())
     col.appendChild(txt)
@@ -917,7 +1269,7 @@ export function createS2dStream({
 
     const timeText = formatTime(evt.createdAt)
     const timeEl = createEl(d, 'span', 'v5-s2d-time', timeText)
-    row.append(mark, col, timeEl)
+    row.append(col, timeEl)
     return row
   }
 
@@ -927,6 +1279,158 @@ export function createS2dStream({
     if (evt.seq != null) ansEl.dataset.eventSeq = String(evt.seq)
     renderEditorialMarkdown(ansEl, cleanBody, d)
     return ansEl
+  }
+
+  function buildSettledCompactChildren(compactSummary, rowOpts) {
+    const out = []
+    if (compactSummary.text || compactSummary.focusRow) {
+      const line = createEl(d, 'div', 'v5-p-settled-line')
+      const ring = createEl(d, 'span', 'v5-g-ring')
+      ring.setAttribute('aria-hidden', 'true')
+      line.appendChild(ring)
+
+      if (compactSummary.text) {
+        line.appendChild(createEl(d, 'span', 'v5-p-settled-txt', compactSummary.text))
+      }
+
+      if (compactSummary.focusRow) {
+        const fRow = compactSummary.focusRow
+        line.appendChild(
+          createEl(d, 'span', 'v5-p-settled-sep', compactSummary.text ? '· 已打开' : '已打开'),
+        )
+        const docLabel = fRow.basename
+          ? `《${fRow.basename}》`
+          : fRow.canvasView === 'swarm'
+            ? '专家白板'
+            : fRow.canvasView === 'personal'
+              ? '个人资料空间'
+              : '项目简报'
+        const docBtn = createEl(d, 'button', 'v5-p-doc-link', docLabel)
+        docBtn.type = 'button'
+        docBtn.dataset.canvasFocusEventId = fRow.eventId
+        docBtn.addEventListener('click', () => {
+          onCanvasFocus?.({
+            focusId: fRow.eventId,
+            view: fRow.canvasView || (fRow.basename ? 'doc' : 'brief'),
+            fileId: fRow.targetFileId || null,
+            path: fRow.basename || null,
+            basename: fRow.basename || null,
+            section: fRow.section || null,
+            page: fRow.page ?? null,
+          })
+        })
+        line.appendChild(docBtn)
+      }
+      out.push(line)
+    }
+
+    for (const fRow of compactSummary.failedRows || []) {
+      let rowEl = processNodesById.get(fRow.eventId)
+      if (rowEl) {
+        patchS2dProcessRow(rowEl, fRow, rowOpts)
+      } else {
+        rowEl = createS2dProcessRow(fRow, rowOpts)
+        if (rowEl) processNodesById.set(fRow.eventId, rowEl)
+      }
+      if (rowEl) out.push(rowEl)
+    }
+    return out
+  }
+
+  function renderDecisionElement(seg, { isResponded, confirmedLabel }) {
+    const spec = seg.spec
+    const key = seg.key
+    const desiredState = isResponded ? 'confirmed' : 'open'
+    const stateSig = `${desiredState}:${confirmedLabel || ''}:${spec.items.length}:${spec.title}`
+    const existing = decisionNodesByKey.get(key)
+    if (existing && existing.dataset.decisionSig === stateSig) {
+      return existing
+    }
+
+    const wrap = existing || createEl(d, 'div', '')
+    wrap.dataset.decisionSig = stateSig
+    wrap.dataset.decisionState = desiredState
+    if (spec.cardId) wrap.dataset.cardId = spec.cardId
+
+    if (isResponded) {
+      wrap.className = 'v5-decision-confirmed'
+      const mark = createEl(d, 'span', 'v5-dec-ok-mark', '✓')
+      mark.setAttribute('aria-hidden', 'true')
+      const txt = createEl(d, 'span', 'v5-dec-ok-txt', `已确认：${confirmedLabel}`)
+      wrap.replaceChildren(mark, txt)
+      decisionNodesByKey.set(key, wrap)
+      return wrap
+    }
+
+    wrap.className = 'v5-decision-strip'
+    const eyebrow = createEl(d, 'div', 'v5-dec-eyebrow')
+    eyebrow.append(
+      createEl(d, 'span', 'v5-dec-title', spec.title),
+      createEl(d, 'span', 'v5-dec-hint', spec.hint),
+    )
+
+    const kids = [eyebrow]
+    if (spec.desc) {
+      kids.push(createEl(d, 'div', 'v5-dec-desc', spec.desc))
+    }
+
+    const listEl = createEl(d, 'div', 'v5-dec-list')
+    spec.items.forEach((item, idx) => {
+      const btn = createEl(d, 'button', `v5-dec-item${item.lead ? ' is-lead' : ''}`)
+      btn.type = 'button'
+      btn.dataset.decisionOptionId = item.id
+      if (spec.cardId) btn.dataset.cardId = spec.cardId
+
+      const main = createEl(d, 'span', 'v5-dec-item-main')
+      const badge = createEl(d, 'span', 'v5-dec-num', CIRCLED_NUMS[idx] || `${idx + 1}.`)
+      badge.setAttribute('aria-hidden', 'true')
+      const lbl = createEl(d, 'span', 'v5-dec-label', item.label)
+      main.append(badge, lbl)
+
+      const right = createEl(d, 'span', 'v5-dec-item-right')
+      if (item.hint) {
+        right.appendChild(createEl(d, 'span', 'v5-dec-tag', item.hint))
+      }
+      const arrow = createEl(d, 'span', 'v5-dec-arrow', '→')
+      arrow.setAttribute('aria-hidden', 'true')
+      right.appendChild(arrow)
+
+      btn.append(main, right)
+      btn.addEventListener('click', () => {
+        if (spec.source === 'card' && spec.cardId) {
+          if (pendingCardSubmissions.has(spec.cardId)) return
+          pendingCardSubmissions.add(spec.cardId)
+          wrap.classList.add('is-submitting')
+          for (const b of listEl.querySelectorAll('button')) b.disabled = true
+          const payload = item.actionPayload || {
+            action: 'submit',
+            values: { selection: item.id },
+            comment: item.label,
+          }
+          Promise.resolve(onRespondCard?.(spec.cardId, payload))
+            .then(() => {
+              localRespondedCards.set(spec.cardId, item.label)
+              renderDecisionElement(seg, { isResponded: true, confirmedLabel: item.label })
+            })
+            .catch(() => {
+              wrap.classList.remove('is-submitting')
+              for (const b of listEl.querySelectorAll('button')) b.disabled = false
+            })
+            .finally(() => {
+              pendingCardSubmissions.delete(spec.cardId)
+            })
+        } else {
+          localSelectedQuickOpts.set(key, item.label)
+          renderDecisionElement(seg, { isResponded: true, confirmedLabel: item.label })
+          void onQuickOptionSelect?.(item.promptText || item.label)
+        }
+      })
+      listEl.appendChild(btn)
+    })
+    kids.push(listEl)
+    wrap.replaceChildren(...kids)
+    decisionNodesByKey.set(key, wrap)
+    return wrap
   }
 
   function upsertProcessRow(rawRow) {
@@ -961,13 +1465,18 @@ export function createS2dStream({
 
   function reset(projectId = null) {
     stopLiveTimer()
+    clearCollapseTimers()
     removeLiveAnchor()
     currentProjectId = projectId
     processNodesById.clear()
     userNodesByKey.clear()
     agentNodesByKey.clear()
     railNodesByKey.clear()
-    dividerNodesByKey.clear()
+    turnNodesByKey.clear()
+    decisionNodesByKey.clear()
+    localRespondedCards.clear()
+    localSelectedQuickOpts.clear()
+    pendingCardSubmissions.clear()
     activeRailEl = null
     hasAnyContent = false
     renderColdState()
@@ -1007,6 +1516,14 @@ export function createS2dStream({
     const traceRailById = new Map() // traceId -> railSeg
     const turnKeysWithTrace = new Set()
     const seenMsgKeys = new Set()
+    const cardResponsesByCardId = new Map() // cardId -> card_response payload
+
+    for (const evt of evList) {
+      const p = evt?.payload
+      if (p && p.kind === 'card_response' && p.cardId) {
+        cardResponsesByCardId.set(String(p.cardId), p)
+      }
+    }
 
     const createRailSeg = (turnKey = '', { preFolded = false, traceId = null } = {}) => {
       railCounter += 1
@@ -1241,6 +1758,15 @@ export function createS2dStream({
       const key = evt.seq != null ? `seq:${evt.seq}` : evt.id ? `id:${evt.id}` : `idx:${idx}`
       if (seenMsgKeys.has(key)) continue
 
+      if (payload.kind === 'card') {
+        const spec = extractCardDecisionSpec(evt, sanitizeAgentText)
+        if (spec) {
+          seenMsgKeys.add(key)
+          segments.push({ type: 'decision', key: `card:${spec.cardId}`, evt, spec })
+        }
+        continue
+      }
+
       if (payload.kind === 'text') {
         if (role === 'customer') {
           seenMsgKeys.add(key)
@@ -1252,6 +1778,10 @@ export function createS2dStream({
           if (cleanBody) {
             seenMsgKeys.add(key)
             segments.push({ type: 'agent', key, evt, cleanBody })
+            const qoSpec = extractQuickOptionsSpec(evt, sanitizeAgentText)
+            if (qoSpec) {
+              segments.push({ type: 'decision', key: `qo:${key}`, evt, spec: qoSpec })
+            }
           }
         }
       }
@@ -1387,87 +1917,204 @@ export function createS2dStream({
       }
     }
 
-    const desiredStreamChildren = []
-    const activeProcessIds = new Set()
-    const activeRailKeys = new Set()
-    let lastRailEl = null
-
+    // Group chronological segments cleanly into F1 `.v5-s2d-turn` containers
+    const turns = []
     for (const seg of segments) {
-      if (seg.type === 'user') {
-        if (desiredStreamChildren.length > 0) {
-          let divEl = dividerNodesByKey.get(seg.key)
-          if (!divEl) {
-            divEl = createEl(d, 'div', 'v5-s2d-divider')
-            dividerNodesByKey.set(seg.key, divEl)
-          }
-          desiredStreamChildren.push(divEl)
-        }
-        let userEl = userNodesByKey.get(seg.key)
-        if (!userEl) {
-          userEl = buildUserTurnElement(seg.evt)
-          userNodesByKey.set(seg.key, userEl)
-        }
-        desiredStreamChildren.push(userEl)
-        lastRailEl = null
-      } else if (seg.type === 'agent') {
-        let ansEl = agentNodesByKey.get(seg.key)
-        if (!ansEl) {
-          ansEl = buildAgentAnswerElement(seg.evt, seg.cleanBody)
-          agentNodesByKey.set(seg.key, ansEl)
-        }
-        desiredStreamChildren.push(ansEl)
-        lastRailEl = null
-      } else if (seg.type === 'rail') {
-        const displayRows = preparedRails.get(seg) || []
-        const isLiveRail = runningNow && seg === activeTrailingRailSeg
-        if (displayRows.length === 0 && !isLiveRail) continue
-
-        activeRailKeys.add(seg.key)
-        let railEl = railNodesByKey.get(seg.key)
-        if (!railEl) {
-          railEl = createEl(d, 'div', 'v5-s2d-rail-wrap')
-          railNodesByKey.set(seg.key, railEl)
-        }
-
-        const desiredRowEls = []
-        for (const cRow of displayRows) {
-          activeProcessIds.add(cRow.eventId)
-          let rowEl = processNodesById.get(cRow.eventId)
-          if (rowEl) {
-            patchS2dProcessRow(rowEl, cRow, rowOpts)
-          } else {
-            rowEl = createS2dProcessRow(cRow, rowOpts)
-            if (rowEl) processNodesById.set(cRow.eventId, rowEl)
-          }
-          if (rowEl) desiredRowEls.push(rowEl)
-        }
-
-        if (isLiveRail) {
-          const explicitStartMs = parseTimestampMs(turnStartedAt)
-          const stepStartMs = parseTimestampMs(foldedActiveStep?.startedAt)
-          const anchorStartMs =
-            explicitStartMs ??
-            liveAnchor?.startedAtMs ??
-            stepStartMs ??
-            nowMs
-          const resolvedStats = normalizeTurnTraceStats(activeStats || trailingTraceStats)
-          const anchorEl = updateLiveAnchorInPlace({
-            startedAtMs: anchorStartMs,
-            activeStep: foldedActiveStep,
-            activeStats: resolvedStats,
-            activeHeadline,
-            nowMs,
-          })
-          desiredRowEls.push(anchorEl)
-        }
-
-        reconcileChildren(railEl, desiredRowEls)
-        desiredStreamChildren.push(railEl)
-        lastRailEl = railEl
+      if (seg.type === 'user' || turns.length === 0) {
+        turns.push({
+          key: seg.type === 'user' ? `turn:${seg.key}` : 'turn:leading',
+          segments: [seg],
+          hasAnswer: seg.type === 'agent',
+        })
+      } else {
+        const curTurn = turns[turns.length - 1]
+        curTurn.segments.push(seg)
+        if (seg.type === 'agent') curTurn.hasAnswer = true
       }
     }
 
-    // Prune stale process row nodes (merged/elided/resolved failed rows)
+    const desiredTurnEls = []
+    const activeProcessIds = new Set()
+    const activeRailKeys = new Set()
+    const activeTurnKeys = new Set()
+    const activeDecisionKeys = new Set()
+    let lastRailEl = null
+    const latestTurnIdx = turns.length - 1
+
+    for (let tIdx = 0; tIdx < turns.length; tIdx += 1) {
+      const turn = turns[tIdx]
+      const isLatestTurn = tIdx === latestTurnIdx
+      activeTurnKeys.add(turn.key)
+
+      let turnEl = turnNodesByKey.get(turn.key)
+      if (!turnEl) {
+        turnEl = createEl(d, 'div', 'v5-s2d-turn')
+        turnNodesByKey.set(turn.key, turnEl)
+      }
+      turnEl.classList.toggle('is-current', isLatestTurn)
+      turnEl.classList.toggle('is-historical', !isLatestTurn)
+      turnEl.dataset.turnState = isLatestTurn ? 'current' : 'historical'
+
+      const desiredTurnChildren = []
+
+      for (const seg of turn.segments) {
+        if (seg.type === 'user') {
+          let userEl = userNodesByKey.get(seg.key)
+          if (!userEl) {
+            userEl = buildUserTurnElement(seg.evt)
+            userNodesByKey.set(seg.key, userEl)
+          }
+          desiredTurnChildren.push(userEl)
+          lastRailEl = null
+        } else if (seg.type === 'agent') {
+          let ansEl = agentNodesByKey.get(seg.key)
+          if (!ansEl) {
+            ansEl = buildAgentAnswerElement(seg.evt, seg.cleanBody)
+            agentNodesByKey.set(seg.key, ansEl)
+          }
+          desiredTurnChildren.push(ansEl)
+          lastRailEl = null
+        } else if (seg.type === 'decision') {
+          const spec = seg.spec
+          if (spec.source === 'card') {
+            const resp = cardResponsesByCardId.get(spec.cardId) || null
+            const localChosen = localRespondedCards.get(spec.cardId) || ''
+            const isResponded = Boolean(resp || localChosen || spec.status !== 'open')
+            const confirmedLabel = isResponded
+              ? resolveConfirmedDecisionLabel(spec, resp, localChosen)
+              : ''
+            const decEl = renderDecisionElement(seg, { isResponded, confirmedLabel })
+            activeDecisionKeys.add(seg.key)
+            desiredTurnChildren.push(decEl)
+          } else {
+            const localChosen = localSelectedQuickOpts.get(seg.key) || ''
+            if (localChosen) {
+              const decEl = renderDecisionElement(seg, {
+                isResponded: true,
+                confirmedLabel: localChosen,
+              })
+              activeDecisionKeys.add(seg.key)
+              desiredTurnChildren.push(decEl)
+            } else if (isLatestTurn) {
+              const decEl = renderDecisionElement(seg, {
+                isResponded: false,
+                confirmedLabel: '',
+              })
+              activeDecisionKeys.add(seg.key)
+              desiredTurnChildren.push(decEl)
+            }
+          }
+        } else if (seg.type === 'rail') {
+          const displayRows = preparedRails.get(seg) || []
+          const isLiveRail = runningNow && seg === activeTrailingRailSeg
+          if (displayRows.length === 0 && !isLiveRail) continue
+
+          activeRailKeys.add(seg.key)
+          let railEl = railNodesByKey.get(seg.key)
+          if (!railEl) {
+            railEl = createEl(d, 'div', 'v5-s2d-rail-wrap')
+            railNodesByKey.set(seg.key, railEl)
+          }
+
+          const shouldCollapse = !isLiveRail && (turn.hasAnswer || !isLatestTurn)
+
+          if (shouldCollapse) {
+            const compact = formatSettledTurnCompactSummary(displayRows, seg.stats)
+            for (const fRow of compact.failedRows) {
+              activeProcessIds.add(fRow.eventId)
+            }
+            const compactChildren = buildSettledCompactChildren(compact, rowOpts)
+            const wasExpanded = railEl.dataset.railState === 'expanded'
+            railEl.dataset.railState = 'settled-compact'
+            railEl.classList.remove('is-expanded')
+            railEl.classList.add('is-settled-compact')
+
+            if (wasExpanded) {
+              const prevTimer = collapseTimersByRailKey.get(seg.key)
+              if (prevTimer) clearTimeout(prevTimer)
+              const fromH = Math.max(
+                44,
+                Number(railEl.scrollHeight) || Math.max(2, railEl.childNodes.length) * 22,
+              )
+              railEl.classList.add('is-collapsing')
+              if (railEl.style) railEl.style.maxHeight = `${fromH}px`
+              reconcileChildren(railEl, compactChildren)
+              const targetH = compact.failedRows.length > 0 ? 54 : 26
+              const shrink = () => {
+                if (railEl.style && railEl.dataset.railState === 'settled-compact') {
+                  railEl.style.maxHeight = `${targetH}px`
+                }
+              }
+              if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(shrink)
+              } else {
+                shrink()
+              }
+              const tid = setTimeout(() => {
+                collapseTimersByRailKey.delete(seg.key)
+                railEl.classList.remove('is-collapsing')
+                if (railEl.style) railEl.style.maxHeight = ''
+              }, 290)
+              collapseTimersByRailKey.set(seg.key, tid)
+            } else {
+              reconcileChildren(railEl, compactChildren)
+            }
+          } else {
+            const prevTimer = collapseTimersByRailKey.get(seg.key)
+            if (prevTimer) {
+              clearTimeout(prevTimer)
+              collapseTimersByRailKey.delete(seg.key)
+            }
+            railEl.dataset.railState = 'expanded'
+            railEl.classList.remove('is-settled-compact', 'is-collapsing')
+            railEl.classList.add('is-expanded')
+            if (railEl.style && railEl.style.maxHeight) railEl.style.maxHeight = ''
+
+            const desiredRowEls = []
+            for (const cRow of displayRows) {
+              activeProcessIds.add(cRow.eventId)
+              let rowEl = processNodesById.get(cRow.eventId)
+              if (rowEl) {
+                patchS2dProcessRow(rowEl, cRow, rowOpts)
+              } else {
+                rowEl = createS2dProcessRow(cRow, rowOpts)
+                if (rowEl) processNodesById.set(cRow.eventId, rowEl)
+              }
+              if (rowEl) desiredRowEls.push(rowEl)
+            }
+
+            if (isLiveRail) {
+              const explicitStartMs = parseTimestampMs(turnStartedAt)
+              const stepStartMs = parseTimestampMs(foldedActiveStep?.startedAt)
+              const anchorStartMs =
+                explicitStartMs ??
+                liveAnchor?.startedAtMs ??
+                stepStartMs ??
+                nowMs
+              const resolvedStats = normalizeTurnTraceStats(activeStats || trailingTraceStats)
+              const anchorEl = updateLiveAnchorInPlace({
+                startedAtMs: anchorStartMs,
+                activeStep: foldedActiveStep,
+                activeStats: resolvedStats,
+                activeHeadline,
+                nowMs,
+              })
+              desiredRowEls.push(anchorEl)
+            }
+
+            reconcileChildren(railEl, desiredRowEls)
+          }
+
+          desiredTurnChildren.push(railEl)
+          lastRailEl = railEl
+        }
+      }
+
+      reconcileChildren(turnEl, desiredTurnChildren)
+      desiredTurnEls.push(turnEl)
+    }
+
+    // Prune stale nodes
     for (const [id, node] of Array.from(processNodesById.entries())) {
       if (!activeProcessIds.has(id)) {
         if (node.parentNode) node.parentNode.removeChild(node)
@@ -1475,10 +2122,23 @@ export function createS2dStream({
       }
     }
     for (const key of Array.from(railNodesByKey.keys())) {
-      if (!activeRailKeys.has(key)) railNodesByKey.delete(key)
+      if (!activeRailKeys.has(key)) {
+        const tid = collapseTimersByRailKey.get(key)
+        if (tid) {
+          clearTimeout(tid)
+          collapseTimersByRailKey.delete(key)
+        }
+        railNodesByKey.delete(key)
+      }
+    }
+    for (const key of Array.from(turnNodesByKey.keys())) {
+      if (!activeTurnKeys.has(key)) turnNodesByKey.delete(key)
+    }
+    for (const key of Array.from(decisionNodesByKey.keys())) {
+      if (!activeDecisionKeys.has(key)) decisionNodesByKey.delete(key)
     }
 
-    reconcileChildren(streamEl, desiredStreamChildren)
+    reconcileChildren(streamEl, desiredTurnEls)
     activeRailEl = lastRailEl
 
     ensureLiveTimer()
@@ -1487,12 +2147,17 @@ export function createS2dStream({
 
   function destroy() {
     stopLiveTimer()
+    clearCollapseTimers()
     removeLiveAnchor()
     processNodesById.clear()
     userNodesByKey.clear()
     agentNodesByKey.clear()
     railNodesByKey.clear()
-    dividerNodesByKey.clear()
+    turnNodesByKey.clear()
+    decisionNodesByKey.clear()
+    localRespondedCards.clear()
+    localSelectedQuickOpts.clear()
+    pendingCardSubmissions.clear()
     mountEl.replaceChildren()
   }
 
