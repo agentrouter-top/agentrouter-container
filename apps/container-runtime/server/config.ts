@@ -185,6 +185,13 @@ export interface RuntimeConfig {
   officePreviewGotenbergUrl: string | null
   officePreviewTimeoutMs: number
   officePreviewMaxBytes: number
+  asrBaseUrl: string
+  asrApiKey: string
+  asrModel: string
+  asrTimeoutMs: number
+  asrMaxBytes: number
+  asrMaxDurationSec: number
+  asrEnabled: boolean
   ssePollIntervalMs: number
   sseKeepaliveIntervalMs: number
   shutdownPrestopDelayMs: number
@@ -1201,6 +1208,50 @@ export function loadRuntimeConfig(
     )
   }
 
+  const rawAsrBaseUrl = env.ASR_BASE_URL?.trim().replace(/\/+$/, '') || ''
+  let asrBaseUrl = ''
+  if (rawAsrBaseUrl) {
+    let parsedAsrUrl: URL
+    try {
+      parsedAsrUrl = new URL(rawAsrBaseUrl)
+    } catch {
+      throw new Error(`Invalid ASR_BASE_URL: "${rawAsrBaseUrl}"`)
+    }
+    if (parsedAsrUrl.protocol !== 'http:' && parsedAsrUrl.protocol !== 'https:') {
+      throw new Error(
+        `Invalid ASR_BASE_URL protocol "${parsedAsrUrl.protocol}" (expected http: or https:)`,
+      )
+    }
+    asrBaseUrl = rawAsrBaseUrl
+  }
+  const asrApiKey = env.ASR_API_KEY?.trim() || ''
+  const asrModel = env.ASR_MODEL?.trim() || 'moss-transcribe-diarize-flash-2026-09-02'
+
+  const rawAsrTimeoutMs = parseOptionalEnvInt(env, 'ASR_TIMEOUT_MS')
+  const asrTimeoutMs = rawAsrTimeoutMs ?? 25_000
+  if (asrTimeoutMs < 100 || asrTimeoutMs > 180_000) {
+    throw new Error(`Invalid ASR_TIMEOUT_MS="${asrTimeoutMs}" (expected integer 100..180000)`)
+  }
+
+  const rawAsrMaxBytes = parseOptionalEnvInt(env, 'ASR_MAX_BYTES')
+  const asrMaxBytes = rawAsrMaxBytes ?? 10 * 1024 * 1024
+  if (asrMaxBytes < 1024 || asrMaxBytes > 100 * 1024 * 1024) {
+    throw new Error(
+      `Invalid ASR_MAX_BYTES="${asrMaxBytes}" (expected integer 1024..${100 * 1024 * 1024})`,
+    )
+  }
+
+  const rawAsrMaxDurationSec = parseOptionalEnvInt(env, 'ASR_MAX_DURATION_SEC')
+  const asrMaxDurationSec = rawAsrMaxDurationSec ?? 120
+  if (asrMaxDurationSec < 1 || asrMaxDurationSec > 3600) {
+    throw new Error(
+      `Invalid ASR_MAX_DURATION_SEC="${asrMaxDurationSec}" (expected integer 1..3600)`,
+    )
+  }
+
+  const asrEnabledFlag = parseOptionalEnvBoolean(env, 'ASR_ENABLED')
+  const asrEnabled = asrEnabledFlag !== false && Boolean(asrBaseUrl && asrApiKey)
+
   return {
     port,
     host,
@@ -1227,6 +1278,13 @@ export function loadRuntimeConfig(
     officePreviewGotenbergUrl,
     officePreviewTimeoutMs,
     officePreviewMaxBytes,
+    asrBaseUrl,
+    asrApiKey,
+    asrModel,
+    asrTimeoutMs,
+    asrMaxBytes,
+    asrMaxDurationSec,
+    asrEnabled,
     ssePollIntervalMs: Math.max(100, Number(env.SSE_POLL_INTERVAL_MS ?? '1000')),
     sseKeepaliveIntervalMs: Math.max(1000, Number(env.SSE_KEEPALIVE_INTERVAL_MS ?? '15000')),
     shutdownPrestopDelayMs,

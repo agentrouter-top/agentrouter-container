@@ -105,6 +105,7 @@ export async function tryRoutePublicAuth(
         deliveryReleaseMode: resolveEffectiveReleaseMode(config, identity?.subject),
         maxUploadBytes: config.maxUploadBytes,
         maxProjectStorageBytes: config.maxProjectStorageBytes,
+        voiceTranscribeEnabled: config.asrEnabled,
         aiAccess,
         entitlements,
         entitlementDefinitions: store.getEntitlementDefinitions(),

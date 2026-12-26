@@ -10,6 +10,7 @@ import {
   getDocument,
 } from './dom-svg.js'
 import { parseLeadingSlashCommand } from './slash-palette.js'
+import { createVoiceDictationController } from './voice-dictation.js'
 
 export const DEFAULT_C3_PLACEHOLDER = '继续补充要求、纠偏，或直接拖入文件…'
 export const RUNNING_C3_PLACEHOLDER = '输入即可转为排队发送，或点击右侧 ■ 停止本轮生成…'
@@ -61,8 +62,13 @@ function normalizeTone(rawTone) {
 export function createC3Composer({
   mountEl,
   doc,
+  win = null,
   tone = 'project',
   toneOptions = null,
+  voiceEnabled = false,
+  getVoiceProjectId = null,
+  onTranscribeVoice = null,
+  onVoiceNotice = null,
   onSubmit = null,
   onStop = null,
   onEscape = null,
@@ -134,20 +140,40 @@ export function createC3Composer({
   const sendArrow = createSendArrowSvg(d)
   orbBtn.append(stopSquare, sendArrow)
 
-  row.append(editorWrap, captureBtn, clipLabel, orbBtn)
-  inner.append(quoteSlot, attStrip, row)
-  pill.append(toneBar, inner)
-  anchor.appendChild(pill)
-  mountEl.replaceChildren(whisperHost, anchor)
-
   let isRunning = false
   let isDisabled = false
+  let isVoiceEnabled = Boolean(voiceEnabled)
   let pendingFiles = []
   let activeQuote = null
   let customPlaceholder = null
   let ratingFollowup = false
   let activeTone = normalizeTone(tone)
   let activeToneOpts = toneOptions && typeof toneOptions === 'object' ? { ...toneOptions } : {}
+
+  const voiceDictation = createVoiceDictationController({
+    doc: d,
+    win,
+    inputEl: input,
+    whisperHostEl: whisperHost,
+    getProjectId: () => getVoiceProjectId?.() || null,
+    isEnabled: () => isVoiceEnabled && activeTone === 'project',
+    isDisabled: () => isDisabled,
+    transcribeAudio: onTranscribeVoice,
+    onTextInserted: (nextValue) => {
+      autoResize()
+      syncHighlightBackdrop()
+      syncOrbAndChrome()
+      onInputChange?.(nextValue)
+    },
+    onNotice: onVoiceNotice,
+  })
+
+  row.append(editorWrap, captureBtn, clipLabel, voiceDictation.el, orbBtn)
+  inner.append(quoteSlot, attStrip, row)
+  pill.append(toneBar, inner)
+  anchor.appendChild(pill)
+  mountEl.replaceChildren(whisperHost, anchor)
+
   let lastQuoteSig = '__none__'
   let hasRenderedFiles = false
   let lastChromeSig = ''
@@ -423,6 +449,7 @@ export function createC3Composer({
     input.placeholder = nextPlaceholder
     renderToneBar()
     syncHighlightBackdrop()
+    voiceDictation.sync()
   }
 
   function setTone(nextTone, opts = {}) {
@@ -613,6 +640,10 @@ export function createC3Composer({
       return
     }
     if (e.key === 'Escape') {
+      if (voiceDictation.handleEscape()) {
+        e.preventDefault?.()
+        return
+      }
       const handled = onEscape?.()
       if (handled) {
         e.preventDefault?.()
@@ -663,6 +694,7 @@ export function createC3Composer({
   function update({
     running = isRunning,
     disabled = isDisabled,
+    voiceEnabled: nextVoiceEnabled = undefined,
     placeholder = undefined,
     followup = ratingFollowup,
     files = undefined,
@@ -672,6 +704,9 @@ export function createC3Composer({
   } = {}) {
     isRunning = Boolean(running)
     isDisabled = Boolean(disabled)
+    if (nextVoiceEnabled !== undefined) {
+      isVoiceEnabled = Boolean(nextVoiceEnabled)
+    }
     ratingFollowup = Boolean(followup)
     if (placeholder !== undefined) {
       customPlaceholder = placeholder || null
@@ -695,6 +730,7 @@ export function createC3Composer({
     } else {
       syncOrbAndChrome()
     }
+    voiceDictation.sync()
   }
 
   function setOnCaptureClick(fn) {
@@ -711,6 +747,8 @@ export function createC3Composer({
     inputEl: input,
     backdropEl: highlightBackdrop,
     captureBtnEl: captureBtn,
+    voiceBtnEl: voiceDictation.btnEl,
+    voiceDictation,
     orbEl: orbBtn,
     update,
     setTone,
@@ -727,6 +765,7 @@ export function createC3Composer({
     openShotLightbox,
     closeShotLightbox,
     destroy: () => {
+      voiceDictation.destroy()
       closeShotLightbox()
       revokeOwnedObjectUrls()
       mountEl.replaceChildren()

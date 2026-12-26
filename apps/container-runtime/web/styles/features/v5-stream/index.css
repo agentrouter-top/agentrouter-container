@@ -479,6 +479,72 @@
 .v5-ghost-capture svg,
 .v5-ghost-clip svg { width: 15px; height: 15px; display: block; }
 
+/* V5 Composer Voice Dictation Control (Solid Porcelain, zero blur, zero layout jump) */
+.v5-voice-ctrl { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; height: 28px; }
+.v5-voice-ctrl.hidden { display: none; }
+.v5-ghost-voice {
+  appearance: none; border: 1px solid transparent; background: transparent;
+  width: 28px; height: 28px; padding: 0; border-radius: 7px; color: #827D96;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  cursor: pointer; flex-shrink: 0; font-family: inherit;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.v5-ghost-voice:hover:not(:disabled) { background: rgba(74, 66, 154, 0.08); color: #3D3682; }
+.v5-ghost-voice:disabled { opacity: 0.45; cursor: default; }
+.v5-ghost-voice svg { width: 15px; height: 15px; display: block; flex-shrink: 0; }
+.v5-ghost-voice .hidden { display: none; }
+.v5-ghost-voice.is-recording {
+  width: auto; height: 28px; padding: 0 9px; border-radius: 999px;
+  background: #FDF3F4; border-color: rgba(184, 74, 88, 0.28); color: #8D323E;
+}
+.v5-ghost-voice.is-recording:hover:not(:disabled) {
+  background: #FAE7E9; border-color: rgba(184, 74, 88, 0.44); color: #74222D;
+}
+.v5-ghost-voice.is-transcribing {
+  width: auto; height: 28px; padding: 0 9px; border-radius: 999px;
+  background: #F4F1FA; border-color: rgba(91, 77, 150, 0.24); color: #3D3073; opacity: 1;
+}
+.v5-voice-rec-dot {
+  width: 6px; height: 6px; border-radius: 50%; background: #C93B4B; flex-shrink: 0;
+  animation: v5VoicePulse 1.3s ease-in-out infinite;
+}
+.v5-voice-spin-dot {
+  width: 6px; height: 6px; border-radius: 50%; background: #5B4D96; flex-shrink: 0;
+  animation: v5VoicePulse 0.95s ease-in-out infinite;
+}
+@keyframes v5VoicePulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.8); } }
+.v5-voice-label {
+  font-family: var(--v5-font-mono, var(--font-mono)); font-variant-numeric: tabular-nums;
+  font-size: 11px; font-weight: 600; white-space: nowrap; line-height: 1;
+}
+.v5-voice-cancel-btn {
+  appearance: none; border: 1px solid #E4E4EE; background: #FAF9FC;
+  height: 28px; padding: 0 8px; border-radius: 999px; font-family: inherit;
+  font-size: 11px; font-weight: 560; color: #626078; cursor: pointer;
+  white-space: nowrap; flex-shrink: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.v5-voice-cancel-btn:hover { background: #FFFFFF; border-color: #CFC9DF; color: #181725; }
+.v5-voice-cancel-btn.hidden { display: none; }
+
+.v5-voice-toast {
+  margin-bottom: 6px; padding: 6px 10px; border-radius: 8px;
+  background: #FAF9FC; border: 1px solid #E4E4EE; border-left: 2.5px solid #B84A58;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 11.4px; line-height: 1.44; color: #4E4A64;
+}
+.v5-voice-toast.is-info { border-left-color: #4A429A; }
+.v5-voice-toast.hidden { display: none; }
+.v5-voice-toast-l { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.v5-voice-toast-dot { width: 5.5px; height: 5.5px; border-radius: 50%; background: #B84A58; flex-shrink: 0; }
+.v5-voice-toast.is-info .v5-voice-toast-dot { background: #4A429A; }
+.v5-voice-toast-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 540; }
+.v5-voice-toast-close {
+  appearance: none; border: 0; background: transparent; padding: 0 3px; border-radius: 4px;
+  font-size: 13px; line-height: 1; color: #928FA6; cursor: pointer; flex-shrink: 0;
+}
+.v5-voice-toast-close:hover { color: #181725; }
+
 .v5-c3-orb {
   appearance: none; border: 1px solid transparent; width: 32px; height: 32px; border-radius: 50%;
   background: #181725; color: #FFFFFF; display: inline-flex; align-items: center; justify-content: center;
@@ -556,6 +622,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .v5-spin-svg, .v5-shimmer-sheen, .v5-sse-pulse, .v5-p-settled-line, .v5-s2d-rail-wrap.is-collapsing .v5-p-settled-line { animation: none; }
+  .v5-spin-svg, .v5-shimmer-sheen, .v5-sse-pulse, .v5-voice-rec-dot, .v5-voice-spin-dot, .v5-p-settled-line, .v5-s2d-rail-wrap.is-collapsing .v5-p-settled-line { animation: none; }
   .v5-tip-slide, .v5-hb-block, .v5-manual-release-whisper, .v5-r1-slot, .v5-sse-whisper, .v5-update-whisper, .v5-s2d-turn, .v5-s2d-rail-wrap.is-collapsing { transition: none; }
 }
