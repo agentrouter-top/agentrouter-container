@@ -10,6 +10,10 @@ import { sanitizeSegment } from '../path-safety.ts'
 import type { SyncStateFileEntry } from '../sandbox.ts'
 import { formatCloudHandoffContextSection } from './handoff.ts'
 import {
+  formatPlatformOpsRepliesPromptSection,
+  type PendingPlatformReplyItem,
+} from './platform-reply-inbox.ts'
+import {
   appendContainerContextLines,
   extractPreviewContextsFromEvent,
   formatEventForPrompt,
@@ -339,7 +343,7 @@ export function buildWatchPrompt(input: {
   project: Project
   sandboxDir: string
   syncResult: PromptSyncResult
-  reason: 'new_project' | 'customer_events'
+  reason: 'new_project' | 'customer_events' | 'platform_reply'
   newCustomerEvents: ProjectEvent[]
   conversationId: string | null
   priorHandledSeq: number
@@ -348,6 +352,7 @@ export function buildWatchPrompt(input: {
   slashDirective?: { command: WatchDirectiveSlashCommand; focusText?: string } | null
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
+  platformReplies?: PendingPlatformReplyItem[]
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -434,6 +439,16 @@ export function buildWatchPrompt(input: {
     lines.push(
       'This project was newly submitted and claimed for you. Inspect `project.json`, any files under `inputs/`, and mounted `vault/` metadata, then begin fulfillment according to the container workflow.',
     )
+  } else if (input.reason === 'platform_reply') {
+    lines.push('')
+    lines.push('## Idle Platform Support Follow-Up')
+    lines.push(
+      'No new customer message arrived; this idle follow-up was triggered by a Platform Support/Ops reply below. Follow the `notifyCustomer` and `expectAgentReply` rules strictly, then exit.',
+    )
+  }
+
+  if (input.platformReplies && input.platformReplies.length > 0) {
+    lines.push(formatPlatformOpsRepliesPromptSection(input.platformReplies, input.project.id))
   }
 
   appendVoicePromptSection(lines, voiceAttachments, false)
@@ -451,7 +466,7 @@ export function buildWatchPrompt(input: {
   lines.push('')
   lines.push('## Native CLI Workspace Discipline')
   lines.push(
-    '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, and `container_get_events`.',
+    '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, `container_get_events`, `container_read_platform_thread`, and `container_reply_platform_thread`.',
   )
   lines.push(
     '- **3 Core Boundaries**: (1) Speak in a natural, direct business-partner tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes (`inputs/`, `working/`, `deliverables/`), raw `prj_`/`fil_`/`ann_` or `moduleId` identifiers, internal tool/architecture terms (`cloud_mcp`, `MCP`, `未下载本地`), or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
@@ -477,7 +492,7 @@ export function buildFrontdeskPrompt(input: {
   project: Project
   sandboxDir: string
   syncResult: PromptSyncResult
-  reason: 'new_project' | 'customer_events'
+  reason: 'new_project' | 'customer_events' | 'platform_reply'
   newCustomerEvents: ProjectEvent[]
   conversationId: string | null
   priorHandledSeq: number
@@ -488,6 +503,7 @@ export function buildFrontdeskPrompt(input: {
   slashDirective?: { command: WatchDirectiveSlashCommand; focusText?: string } | null
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
+  platformReplies?: PendingPlatformReplyItem[]
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -630,6 +646,16 @@ export function buildFrontdeskPrompt(input: {
         'This project was just submitted by the customer with editable project artifacts or materials. Confirm receipt concisely and dispatch parallel specialist teamwork via `container_dispatch_specialist`.',
       )
     }
+  } else if (input.reason === 'platform_reply') {
+    lines.push('')
+    lines.push('## Idle Platform Support Follow-Up')
+    lines.push(
+      'No new customer message arrived; this idle follow-up was triggered by a Platform Support/Ops reply below. Follow the `notifyCustomer` and `expectAgentReply` rules strictly without disrupting the customer, then exit.',
+    )
+  }
+
+  if (input.platformReplies && input.platformReplies.length > 0) {
+    lines.push(formatPlatformOpsRepliesPromptSection(input.platformReplies, input.project.id))
   }
 
   appendVoicePromptSection(lines, voiceAttachments, true)
@@ -671,8 +697,8 @@ export function buildFrontdeskPrompt(input: {
   lines.push('## Native CLI Workspace & MCP Discipline')
   lines.push(
     isCloudMode
-      ? `- **Cloud-First MCP Tools**: Inspect customer/project files directly via \`container_space_list\` and \`container_space_read\` (use \`container_space_fetch_local\` ONLY for large binary or media files); edit drafts via \`container_space_write\` / \`container_space_patch\`; inspect/resolve staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`.`
-      : `- **Workspace & MCP Tools**: Inspect files via \`container_space_list\` / \`container_space_read\` (or local sandbox \`read_file\`), edit via \`container_space_write\` / \`container_space_patch\`, and handle staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`.`,
+      ? `- **Cloud-First MCP Tools**: Inspect customer/project files directly via \`container_space_list\` and \`container_space_read\` (use \`container_space_fetch_local\` ONLY for large binary or media files); edit drafts via \`container_space_write\` / \`container_space_patch\`; inspect/resolve staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`; inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`.`
+      : `- **Workspace & MCP Tools**: Inspect files via \`container_space_list\` / \`container_space_read\` (or local sandbox \`read_file\`), edit via \`container_space_write\` / \`container_space_patch\`, handle staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`, and inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`.`,
   )
   lines.push(
     `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`), actively using \`container_post_card\` clickable option buttons for goal alignment / decisions and writing structured visual summaries or modular master-docs to the Canvas rather than plain text walls alone. You decide natively whether to answer/edit directly OR spawn background specialists via \`container_dispatch_specialist\` (or fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,

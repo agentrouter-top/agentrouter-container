@@ -329,6 +329,10 @@ export function mapToolCallToShortActionVerb(
   }
   if (raw === 'container_canvas_focus') return '定位预览中…'
   if (raw === 'container_report_feedback') return '同步反馈中…'
+  if (raw === 'container_read_platform_thread') return '核对平台支持进度…'
+  if (raw === 'container_reply_platform_thread' || raw === 'container_emit_signal') {
+    return '同步平台支持信息…'
+  }
   if (raw === 'schedule' || raw === 'cron') return '运行中'
   if (raw === 'manage_task') {
     const act = readStr(effectiveArgs, ['Action', 'action']).toLowerCase()

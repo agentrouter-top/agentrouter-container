@@ -358,6 +358,14 @@ export function translateToolCallToCliAction(
     return finalize('analyze', '提交改进反馈', '产品体验改进反馈 (不含项目原文)')
   }
 
+  if (raw === 'container_read_platform_thread') {
+    return finalize('read', '核对平台支持进度', '平台支持进度')
+  }
+
+  if (raw === 'container_reply_platform_thread' || raw === 'container_emit_signal') {
+    return finalize('analyze', '同步平台支持信息', '平台支持信息')
+  }
+
   if (raw === 'send_message' || raw === 'message_subagent') {
     const rawRecipient = readArgStr(args, ['to', 'recipient', 'agent', 'target', 'name', 'role'])
     const rawText = readArgStr(args, ['text', 'message', 'content', 'summary'])

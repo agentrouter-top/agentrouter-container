@@ -32,6 +32,7 @@ import {
   DEFAULT_SIDECAR_STABLE_CONNECTION_MS,
   DEFAULT_SPOOL_MAX_BYTES,
   SIDECAR_LOG_FILENAME,
+  shouldSkipPlatformAgentReplyTopic,
   type SidecarConfig,
   type SinkCommandRunner,
   type SinkDispatchResult,
@@ -199,6 +200,10 @@ export class AgentSignalSidecar {
     acked: boolean
   }> {
     await this.ensureStateLoaded()
+
+    if (shouldSkipPlatformAgentReplyTopic(rawSignal.topic, this.topicSet)) {
+      return { status: 'filtered', acked: false }
+    }
 
     if (this.topicSet && !this.topicSet.has(rawSignal.topic)) {
       return { status: 'filtered', acked: false }

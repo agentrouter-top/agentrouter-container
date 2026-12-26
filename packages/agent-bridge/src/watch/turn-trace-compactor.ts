@@ -89,6 +89,9 @@ export interface TurnTraceWirePayload {
 const SUPPRESSED_WRAPPER_TOOLS = new Set([
   'container_post_message',
   'container_post_card',
+  'container_reply_platform_thread',
+  'container_read_platform_thread',
+  'container_emit_signal',
   'update_steps',
 ])
 

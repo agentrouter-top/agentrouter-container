@@ -4,10 +4,13 @@ import { watch, type FSWatcher } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { AgentBridgeClient } from '../client.ts'
 import {
+  ReplyPlatformSignalRequestSchema,
   collectRuntimeSecrets,
   scrubPlatformSignal,
+  scrubSignalText,
   type AckPlatformSignalResponse,
   type PlatformSignal,
+  type ReplyPlatformSignalResponse,
 } from '../tools-signals.ts'
 import { isProcessAlive } from '../watch/drain.ts'
 import { sleep } from '../watch/state.ts'
@@ -21,7 +24,9 @@ import {
   DEFAULT_WAIT_COALESCE_MS,
   DEFAULT_WAIT_POLL_FALLBACK_MS,
   meetsMinSeverity,
+  shouldSkipPlatformAgentReplyTopic,
   type SignalAckConfig,
+  type SignalReplyConfig,
   type SignalWaitConfig,
   type SignalWaitResult,
 } from './types.ts'
@@ -53,14 +58,18 @@ async function waitForSpoolSignals(
 ): Promise<SignalWaitResult> {
   await mkdir(config.spoolDir, { recursive: true })
   const secrets = collectRuntimeSecrets([config.token])
-  const scan = () =>
-    readSpoolRecords(config.spoolDir, {
+  const scan = async () => {
+    const records = await readSpoolRecords(config.spoolDir, {
       afterSeq: startSeq,
       topics: config.topics,
       minSeverity: config.minSeverity,
       includeLocalHooks: config.includeLocalHooks,
       secrets,
     })
+    return records.filter(
+      (r) => !shouldSkipPlatformAgentReplyTopic(r.signal.topic, config.topics),
+    )
+  }
 
   // Immediate catch-up: return unread signals right away without waiting
   const immediate = await scan()
@@ -313,6 +322,7 @@ async function waitForSseSignals(
           signal: combinedSignal,
           onSignal: (raw) => {
             if (raw.seq <= startSeq) return
+            if (shouldSkipPlatformAgentReplyTopic(raw.topic, topicSet)) return
             if (topicSet && !topicSet.has(raw.topic)) return
             if (!meetsMinSeverity(raw.severity, config.minSeverity)) return
             if (seenIds.has(raw.id)) return
@@ -424,4 +434,41 @@ export async function executeSignalAck(
     actorId: config.actorId ?? config.agentId,
     ...(config.note !== undefined ? { note: config.note } : {}),
   })
+}
+
+export async function executeSignalReply(
+  config: SignalReplyConfig,
+  options: { client?: AgentBridgeClient } = {},
+): Promise<ReplyPlatformSignalResponse> {
+  const client =
+    options.client ??
+    new AgentBridgeClient({
+      baseUrl: config.url,
+      token: config.token,
+      agentId: config.agentId,
+    })
+  const secrets = collectRuntimeSecrets([config.token, client.token])
+  const parsedBody = ReplyPlatformSignalRequestSchema.parse({
+    message: config.message,
+    audience: config.audience,
+    notifyCustomer: config.notifyCustomer,
+    expectAgentReply: config.expectAgentReply,
+    maxAutoHops: config.maxAutoHops,
+    ...(config.status ? { status: config.status } : {}),
+    ...(config.threadStatus ? { threadStatus: config.threadStatus } : {}),
+    actorRole: config.actorRole,
+    actorId: config.actorId ?? config.agentId,
+    ...(config.authorName !== undefined ? { authorName: config.authorName } : {}),
+    ...(config.idempotencyKey !== undefined ? { idempotencyKey: config.idempotencyKey } : {}),
+  })
+  const res = await client.replySignal(config.signalId, parsedBody)
+  return {
+    ...res,
+    sourceSignal: scrubPlatformSignal(res.sourceSignal, secrets),
+    replySignal: scrubPlatformSignal(res.replySignal, secrets),
+    message: {
+      ...res.message,
+      body: scrubSignalText(res.message.body, secrets),
+    },
+  }
 }

@@ -57,6 +57,7 @@ export type ContainerReportFeedbackInput = z.input<typeof ContainerReportFeedbac
 export const FeedbackRecordSchema = z.object({
   id: z.string().min(1),
   projectId: z.string().nullable().default(null),
+  threadId: z.string().nullable().default(null),
   subject: z.string().nullable().default(null),
   actorRole: z.enum(['customer', 'agent', 'operator', 'system']),
   source: z.enum(['user_explicit', 'agent_observed', 'rating_inline']),
