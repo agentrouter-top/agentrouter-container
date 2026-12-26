@@ -18,11 +18,14 @@ import { HttpError } from '../../errors.ts'
 import { enqueueTelemetryEvent } from '../../telemetry.ts'
 import { mapCreditHold, mapProjectEvent, mapSandboxFile } from '../shared/mappers.ts'
 import {
-  MANUAL_RELEASE_HIDDEN_EVENT_KINDS,
   shouldHideWorkingArea,
   type ProjectAccessContext,
   type StoreDomainContext,
 } from '../shared/types.ts'
+import {
+  buildManualReleaseEventFilter,
+  queryCompactedHydrationEvents,
+} from './event-hydration.ts'
 
 export class EventsDomain {
   private readonly ctx: StoreDomainContext
@@ -62,51 +65,29 @@ export class EventsDomain {
     const lastSeq = events.length > 0 ? events[events.length - 1]!.seq : afterSeq
 
     if (shouldHideWorkingArea(project, options.expectedSubject) && events.length > 0) {
-      const workingFilesRes = await this.ctx.pool.query(
-        `SELECT id FROM sandbox_files WHERE project_id = $1 AND area = 'working'`,
-        [projectId],
-      )
-      const workingFileIds = new Set(workingFilesRes.rows.map((r) => String(r.id)))
-
-      let workingAnnotationIds = new Set<string>()
-      if (workingFileIds.size > 0) {
-        const workingAnnRes = await this.ctx.pool.query(
-          `SELECT id FROM project_annotations
-           WHERE project_id = $1 AND target_kind = 'file' AND target_id = ANY($2::text[])`,
-          [projectId, [...workingFileIds]],
-        )
-        workingAnnotationIds = new Set(workingAnnRes.rows.map((r) => String(r.id)))
-      }
-
-      events = events.filter((evt) => {
-        const payload = evt.payload
-        if (MANUAL_RELEASE_HIDDEN_EVENT_KINDS.has(payload.kind)) {
-          return false
-        }
-        if (payload.kind === 'file_updated') {
-          const payloadArea = (payload as Record<string, unknown>).area
-          if (payloadArea === 'working' || workingFileIds.has(payload.fileId)) {
-            return false
-          }
-        }
-        if (payload.kind === 'annotation') {
-          if (
-            workingAnnotationIds.has(payload.annotationId) ||
-            (payload.anchor.targetKind === 'file' && workingFileIds.has(payload.anchor.targetId))
-          ) {
-            return false
-          }
-        }
-        if (payload.kind === 'annotation_batch' || payload.kind === 'annotation_resolution') {
-          if (payload.annotationIds.some((id) => workingAnnotationIds.has(id))) {
-            return false
-          }
-        }
-        return true
-      })
+      const filter = await buildManualReleaseEventFilter(this.ctx.pool, projectId)
+      events = events.filter(filter)
     }
 
     return { projectId, events, lastSeq, hasMore }
+  }
+
+  async getHydrationEvents(
+    projectId: string,
+    options: {
+      limit?: number
+      beforeSeq?: number
+      expectedSubject?: string | ProjectAccessContext
+    } = {},
+  ): Promise<{
+    projectId: string
+    events: ProjectEvent[]
+    lastEventSeq: number
+    hasOlderEvents: boolean
+    oldestLoadedSeq: number | null
+  }> {
+    const project = await this.ctx.getProjectOrThrow(projectId, options.expectedSubject)
+    return queryCompactedHydrationEvents(this.ctx.pool, project, options)
   }
 
   async appendEventTx(

@@ -653,6 +653,8 @@ export class ContainerStore {
     this.projectsDomain.releaseProject(...args)
 
   getEvents: EventsDomain['getEvents'] = (...args) => this.eventsDomain.getEvents(...args)
+  getHydrationEvents: EventsDomain['getHydrationEvents'] = (...args) =>
+    this.eventsDomain.getHydrationEvents(...args)
   postCustomerMessage: EventsDomain['postCustomerMessage'] = (
     projectId,
     expectedAccess,

@@ -473,6 +473,12 @@ function prepareJsonResponseBody(
     'Content-Type': 'application/json; charset=utf-8',
     ...extraHeaders,
   }
+  const hasExplicitCacheControl =
+    hasHeaderCaseInsensitive(extraHeaders, 'cache-control') ||
+    (typeof res.getHeader === 'function' && res.getHeader('Cache-Control') !== undefined)
+  if (!hasExplicitCacheControl) {
+    headers['Cache-Control'] = 'private, no-store'
+  }
   const req = (res as ServerResponse & { req?: IncomingMessage }).req
   const alreadyEncoded = hasHeaderCaseInsensitive(extraHeaders, 'content-encoding')
   const shouldCompress =

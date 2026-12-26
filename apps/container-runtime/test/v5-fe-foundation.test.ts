@@ -970,4 +970,202 @@ describe('XuZhang V5 Frontend Shared Contract Foundation', () => {
       ;(globalThis as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = prevCancelRaf
     }
   })
+
+  it('sends cache: no-store by default in apiFetch, opens SSE at true detail.lastEventSeq (0 historical replay), and guards catch-up until sse_synced arrives', async () => {
+    vi.useFakeTimers()
+    const dispatched: Array<{ type: string; detail: Record<string, unknown> }> = []
+    const fetchCalls: Array<{ url: string; init?: RequestInit }> = []
+    let detailRefreshCount = 0
+
+    const prevWin = globalThis.window
+    const prevES = globalThis.EventSource
+    ;(globalThis as unknown as { window: unknown }).window = {
+      innerWidth: 1440,
+      dispatchEvent: (e: { type: string; detail: Record<string, unknown> }) => {
+        dispatched.push({ type: e.type, detail: e.detail })
+        return true
+      },
+    }
+
+    const instances: Array<{
+      url: string
+      onopen: (() => void) | null
+      onerror: ((err: unknown) => void) | null
+      emit: (name: string, payload: unknown) => void
+      close: () => void
+    }> = []
+    class MockCatchupES {
+      url: string
+      onopen: (() => void) | null = null
+      onerror: ((err: unknown) => void) | null = null
+      private listeners = new Map<string, Array<(msg: { data: string }) => void>>()
+      constructor(url: string) {
+        this.url = url
+        instances.push(this)
+      }
+      addEventListener(name: string, fn: (msg: { data: string }) => void) {
+        const list = this.listeners.get(name) ?? []
+        list.push(fn)
+        this.listeners.set(name, list)
+      }
+      emit(name: string, payload: unknown) {
+        for (const fn of [...(this.listeners.get(name) ?? [])]) {
+          fn({ data: JSON.stringify(payload) })
+        }
+      }
+      close() {}
+    }
+    ;(globalThis as unknown as { EventSource: unknown }).EventSource = MockCatchupES
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        fetchCalls.push({ url, init })
+        if (url === '/api/container/v1/projects/prj_tail') {
+          detailRefreshCount += 1
+          return makeJsonResponse(200, {
+            project: {
+              id: 'prj_tail',
+              title: 'Tail Hydration Project',
+              status: 'in_progress',
+              lastEventSeq: 1500,
+              studioStatus: { state: 'idle' },
+            },
+            files: [],
+            events: [
+              { seq: 1480, createdAt: '2026-12-26T14:50:00.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '最后一轮提问' } },
+              { seq: 1495, createdAt: '2026-12-26T14:51:00.000Z', actor: { role: 'agent' }, payload: { kind: 'text', body: '最后一轮已完成答复' } },
+            ],
+            annotations: [],
+            lastEventSeq: 1500,
+            hasOlderEvents: true,
+            oldestLoadedSeq: 1480,
+          })
+        }
+        if (url.includes('/master-doc')) return makeJsonResponse(200, { available: false })
+        if (url.includes('/readme')) return makeJsonResponse(200, { markdown: '# Brief' })
+        if (url.includes('/events?')) return makeJsonResponse(200, { events: [], lastSeq: 1500, hasMore: false })
+        return makeJsonResponse(200, { ok: true })
+      }),
+    )
+
+    try {
+      // 1. apiFetch defaults to cache: 'no-store' and respects explicit override
+      await api.apiFetch('/api/health')
+      expect(fetchCalls[0]?.init).toMatchObject({ credentials: 'same-origin', cache: 'no-store' })
+      await api.apiFetch('/api/changelog', { cache: 'no-cache' })
+      expect(fetchCalls[1]?.init).toMatchObject({ credentials: 'same-origin', cache: 'no-cache' })
+
+      // 2. openProject initializes state.lastSeq to true detail.lastEventSeq (1500, NOT max(events)=1495!)
+      const session = createProjectSession({
+        seenTimelineProjectId: null,
+        seenTimelineEventKeys: new Set(),
+        cancelInlineProjectRename: vi.fn(),
+        clearComposerQuote: vi.fn(),
+        renderComposerAttachments: vi.fn(),
+        showBanner: vi.fn(),
+        enterWorkroomLayer: vi.fn(),
+        setViewMode: vi.fn(),
+        syncBrowserUrl: vi.fn(),
+        renderWorkroomChrome: vi.fn(),
+        renderComposerStagedBar: vi.fn(),
+        renderTimeline: vi.fn(),
+        refreshAccountAndProjectDrawers: vi.fn(),
+        renderTeamOpsSurfaces: vi.fn(),
+        refreshFrontdeskIndicator: vi.fn(),
+        renderCurrentStudioDrawer: vi.fn(),
+        refreshCreditsAndSync: vi.fn(async () => {}),
+        refreshProjectsOnly: vi.fn(async () => {}),
+        workspaceCanvas: {
+          setProjectContext: vi.fn(),
+          invalidateBufferCache: vi.fn(),
+          notifyFileUpdated: vi.fn(),
+          isOpen: () => true,
+        },
+      })
+
+      await session.openProject('prj_tail')
+      expect(state.lastSeq).toBe(1500)
+      expect(state.hasOlderEvents).toBe(true)
+      expect(state.oldestLoadedSeq).toBe(1480)
+      expect(state.awaitingFrontdesk).toBe(false)
+      expect(state.sseCatchingUp).toBe(false)
+      expect(instances).toHaveLength(1)
+      expect(instances[0]!.url).toContain('cursor=1500&afterSeq=1500')
+
+      // Initial open connected + sse_synced
+      instances[0]!.onopen?.()
+      instances[0]!.emit('sse_synced', { projectId: 'prj_tail', lastSeq: 1500 })
+      expect(state.sseCatchingUp).toBe(false)
+
+      // 3. Simulate network drop -> reconnect behind tail -> catch-up suppresses metaRefresh, fallback poll & cross-project toasts until sse_synced!
+      setActiveSpace('personal')
+      const refreshesBeforeDrop = detailRefreshCount
+      const fallbackPollsBeforeDrop = fetchCalls.filter((c) => c.url.includes('/events?')).length
+      dispatched.length = 0
+      state.crossProjectNotifications = []
+
+      instances[0]!.onerror?.(new Error('network_blip'))
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(instances.length).toBeGreaterThanOrEqual(2)
+      const reconnectedEs = instances.at(-1)!
+      reconnectedEs.onopen?.()
+
+      // Recovered connection enters sseCatchingUp=true and does NOT fire a racing limit=100 fallback poll!
+      expect(state.sseCatchingUp).toBe(true)
+      expect(fetchCalls.filter((c) => c.url.includes('/events?')).length).toBe(fallbackPollsBeforeDrop)
+
+      // Emit missed historical events during catch-up (unreplied customer -> file_updated -> agent reply)
+      reconnectedEs.emit('project_event', {
+        seq: 1501,
+        createdAt: '2026-12-26T14:55:00.000Z',
+        actor: { role: 'customer' },
+        payload: { kind: 'text', body: '离线期间发出的追问' },
+      })
+      reconnectedEs.emit('project_event', {
+        seq: 1502,
+        createdAt: '2026-12-26T14:55:30.000Z',
+        actor: { role: 'agent' },
+        payload: { kind: 'file_updated', fileId: 'fil_new', filename: '01-终稿.md', version: 'v2' },
+      })
+      reconnectedEs.emit('project_event', {
+        seq: 1503,
+        createdAt: '2026-12-26T14:56:00.000Z',
+        actor: { role: 'agent' },
+        payload: { kind: 'text', body: '离线期间已完成修订' },
+      })
+
+      // Advance well past 450ms debounce while STILL catching up -> ZERO meta refresh, ZERO fallback poll & ZERO cross-project toasts!
+      await vi.advanceTimersByTimeAsync(1200)
+      expect(detailRefreshCount).toBe(refreshesBeforeDrop)
+      expect(fetchCalls.filter((c) => c.url.includes('/events?')).length).toBe(fallbackPollsBeforeDrop)
+      expect(dispatched.filter((d) => d.type === 'xuzhang:cross-project-notify')).toHaveLength(0)
+      expect(state.crossProjectNotifications).toHaveLength(0)
+
+      // Now server finishes drain and emits sse_synced -> clears sseCatchingUp & flushes ONE coalesced meta refresh!
+      reconnectedEs.emit('sse_synced', { projectId: 'prj_tail', lastSeq: 1503 })
+      expect(state.sseCatchingUp).toBe(false)
+      expect(state.lastSeq).toBe(1503)
+      expect(state.awaitingFrontdesk).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(600)
+      expect(detailRefreshCount).toBe(refreshesBeforeDrop + 1)
+
+      // 4. Graceful server_restarting handover also enters sseCatchingUp until new Pod emits sse_synced!
+      reconnectedEs.emit('server_restarting', { reason: 'rolling_update', retryMs: 200 })
+      expect(state.sseCatchingUp).toBe(true)
+      await vi.advanceTimersByTimeAsync(500)
+      const handoverEs = instances.at(-1)!
+      handoverEs.onopen?.()
+      expect(state.sseCatchingUp).toBe(true)
+      handoverEs.emit('sse_synced', { projectId: 'prj_tail', lastSeq: 1503 })
+      expect(state.sseCatchingUp).toBe(false)
+
+      state.closeSse?.()
+      session.stopFallbackPolling({ cancelCoalescers: true })
+    } finally {
+      ;(globalThis as unknown as { window: unknown }).window = prevWin
+      ;(globalThis as unknown as { EventSource: unknown }).EventSource = prevES
+    }
+  })
 })

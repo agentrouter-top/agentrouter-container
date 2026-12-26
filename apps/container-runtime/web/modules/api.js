@@ -95,6 +95,7 @@ export function parseContentDispositionFilename(headerValue, fallback = 'master-
 export async function apiFetch(url, options = {}) {
   const res = await fetch(url, {
     credentials: 'same-origin',
+    cache: 'no-store',
     ...options,
   })
   const contentType = res.headers.get('content-type') || ''
@@ -1059,11 +1060,16 @@ export async function saveDraftFile(
   )
 }
 
-export async function getProjectEvents(projectId, afterSeq = 0, limit = 100) {
-  const qs = new URLSearchParams({
-    afterSeq: String(Math.max(0, Number(afterSeq) || 0)),
-    limit: String(Math.max(1, Math.min(200, Number(limit) || 100))),
-  })
+export async function getProjectEvents(projectId, afterSeq = 0, limit = 100, opts = {}) {
+  const qs = new URLSearchParams()
+  const beforeSeq = Number(opts?.beforeSeq)
+  if (Number.isFinite(beforeSeq) && beforeSeq > 0) {
+    qs.set('beforeSeq', String(Math.floor(beforeSeq)))
+    qs.set('limit', String(Math.max(1, Math.min(500, Number(limit) || 100))))
+  } else {
+    qs.set('afterSeq', String(Math.max(0, Number(afterSeq) || 0)))
+    qs.set('limit', String(Math.max(1, Math.min(200, Number(limit) || 100))))
+  }
   return apiFetch(
     `/api/container/v1/projects/${encodeURIComponent(projectId)}/events?${qs.toString()}`,
   )
@@ -1084,6 +1090,7 @@ export function connectProjectSse(
   afterSeq,
   {
     onEvent,
+    onSseSynced,
     onStudioStatus,
     onUsageStatus,
     onAnnotationEvent,
@@ -1212,6 +1219,28 @@ export function connectProjectSse(
       } catch {
         // ignore malformed frames
       }
+    })
+
+    instance.addEventListener('sse_synced', (msg) => {
+      if (closed || es !== instance) return
+      let data = {}
+      try {
+        data = JSON.parse(msg.data) || {}
+      } catch {
+        data = {}
+      }
+      const syncedSeq = Number(data?.lastSeq)
+      if (Number.isFinite(syncedSeq) && syncedSeq > currentCursor) {
+        currentCursor = syncedSeq
+      }
+      reconnectAttempt = 0
+      gracefulRestartRetriesLeft = 0
+      if (status !== 'connected') {
+        const recovered = hadDisconnect
+        hadDisconnect = false
+        setStatus('connected', { attempt: 0, recovered })
+      }
+      onSseSynced?.(data)
     })
 
     instance.addEventListener('studio_status', (msg) => {

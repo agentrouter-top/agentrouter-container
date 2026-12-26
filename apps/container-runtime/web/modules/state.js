@@ -42,8 +42,11 @@ export const state = {
   events: [],
   annotations: [],
   lastSeq: 0,
+  hasOlderEvents: false,
+  oldestLoadedSeq: null,
   closeSse: null,
   sseStatus: 'idle', // 'idle' | 'connecting' | 'connected' | 'reconnecting'
+  sseCatchingUp: false,
   composerPendingFiles: [],
   stagedFilesByProject: {}, // { [projectId]: Array<{ id, filename, bytes, area }> }
   dismissedStagedAnnotationIdsByProject: {}, // { [projectId]: string[] }
@@ -1233,22 +1236,52 @@ function deriveWorkerVerbFromTraceRows(rows, taskState) {
   }
 }
 
+// Strict ISO-8601 prefix guard so V8's loose Date.parse("wave-2" | "dispatch-1" | "task-1")
+// can NEVER misparse hyphenated semantic IDs as year-2001 dates!
+const STRICT_ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/
+
+function parseIsoTimestampMs(raw) {
+  if (typeof raw !== 'string') return NaN
+  const trimmed = raw.trim()
+  if (!trimmed || !STRICT_ISO_TIMESTAMP_RE.test(trimmed)) return NaN
+  return Date.parse(trimmed)
+}
+
 function pickNewerIso(a, b) {
-  const ma = a && Number.isFinite(Date.parse(a)) ? Date.parse(a) : -1
-  const mb = b && Number.isFinite(Date.parse(b)) ? Date.parse(b) : -1
-  if (mb > ma) return b
-  if (ma >= 0) return a
+  const ma = parseIsoTimestampMs(a)
+  const mb = parseIsoTimestampMs(b)
+  if (Number.isFinite(mb) && (!Number.isFinite(ma) || mb > ma)) return b
+  if (Number.isFinite(ma)) return a
   return b || a || ''
 }
 
 function pickEarlierIso(a, b) {
-  const ma = a && Number.isFinite(Date.parse(a)) ? Date.parse(a) : Infinity
-  const mb = b && Number.isFinite(Date.parse(b)) ? Date.parse(b) : Infinity
+  const ma = parseIsoTimestampMs(a)
+  const mb = parseIsoTimestampMs(b)
   if (Number.isFinite(ma) && Number.isFinite(mb)) return ma <= mb ? a : b
   if (Number.isFinite(ma)) return a
   if (Number.isFinite(mb)) return b
   return a || b || ''
 }
+
+function normalizeWaveDispatchKey(rawId) {
+  const trimmed = String(rawId || '').trim()
+  if (!trimmed) return ''
+  return trimmed.replace(/^trace_wk_/i, '').replace(/_\d{10,16}$/, '')
+}
+
+function areSameWaveDispatch(prevDispatchId, incomingDispatchId) {
+  const a = String(prevDispatchId || '').trim()
+  const b = String(incomingDispatchId || '').trim()
+  if (!a || !b) return null
+  if (a === b) return true
+  const normA = normalizeWaveDispatchKey(a)
+  const normB = normalizeWaveDispatchKey(b)
+  if (normA && normB && normA === normB) return true
+  return false
+}
+
+const SAME_WAVE_STUB_MAX_SKEW_MS = 120_000
 
 function normalizeSwarmPost(raw, fallbackSeq = 0, fallbackIso = '') {
   if (!raw || typeof raw !== 'object') return null
@@ -1407,14 +1440,25 @@ export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = st
     const matchIsStub = dedupeMatch ? isDispatchStubTaskId(dedupeMatch.taskId) : false
 
     // Case A: Stale `tc_frontdesk_*` dispatch stub collides with an existing real specialist/worker entry.
-    // Never create a duplicate row and NEVER downgrade an active worker to `done`!
+    // Never create a duplicate row, NEVER downgrade an active worker to `done`, and NEVER pull
+    // an evening wave's `startedAt` back to a stale morning stub!
     if (dedupeMatch && incomingIsStub && !matchIsStub) {
       const incomingModel =
         raw.model && raw.model !== '' ? sanitizeV5InlineText(raw.model, 48) : null
+      const stubStartIso = String(raw.startedAt || '')
+      const dedupeStartMs = parseIsoTimestampMs(dedupeMatch.startedAt)
+      const stubStartMs = parseIsoTimestampMs(stubStartIso)
+      const stubBelongsToSameWave =
+        dedupeMatch.state !== 'done' &&
+        Number.isFinite(stubStartMs) &&
+        (!Number.isFinite(dedupeStartMs) ||
+          (stubStartMs <= dedupeStartMs && dedupeStartMs - stubStartMs <= SAME_WAVE_STUB_MAX_SKEW_MS))
       const patched = {
         ...dedupeMatch,
         model: dedupeMatch.model || incomingModel || null,
-        startedAt: pickEarlierIso(dedupeMatch.startedAt, String(raw.startedAt || '')),
+        startedAt: stubBelongsToSameWave
+          ? pickEarlierIso(dedupeMatch.startedAt, stubStartIso)
+          : dedupeMatch.startedAt,
       }
       nextById.set(dedupeMatch.taskId, patched)
       continue
@@ -1447,11 +1491,24 @@ export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = st
 
     const rawUpdatedAt = String(raw.updatedAt || '')
     const prevUpdatedAt = String(prev?.updatedAt || '')
-    const prevMs = prevUpdatedAt && Number.isFinite(Date.parse(prevUpdatedAt)) ? Date.parse(prevUpdatedAt) : -1
-    const incMs = rawUpdatedAt && Number.isFinite(Date.parse(rawUpdatedAt)) ? Date.parse(rawUpdatedAt) : -1
-    const prevIsNewer = prevMs >= 0 && incMs >= 0 && prevMs > incMs
+    const prevMs = parseIsoTimestampMs(prevUpdatedAt)
+    const incMs = parseIsoTimestampMs(rawUpdatedAt)
+    const prevIsNewer = Number.isFinite(prevMs) && Number.isFinite(incMs) && prevMs > incMs
 
-    // Live working/running specialist ALWAYS supersedes stale `done` stub; also avoid reverting newer `done` with older `running`
+    const prevDispatchId = String(prev?.dispatchId || '').trim()
+    const incomingDispatchId = String(raw.dispatchId || '').trim()
+    const sameDispatch = areSameWaveDispatch(prevDispatchId, incomingDispatchId)
+
+    // Monotonic guard: NEVER let an older event revert a newer `done` task back to `running`/older wave,
+    // and NEVER let an older wave's event overwrite a newer running wave!
+    if (prev && !matchIsStub && prevIsNewer && (prev.state === 'done' || sameDispatch === false)) {
+      if (incomingModel && !prev.model) {
+        nextById.set(canonicalId, { ...prev, model: incomingModel })
+      }
+      continue
+    }
+
+    // Live working/running specialist ALWAYS supersedes stale `done` stub; also avoid reverting newer state with older snapshot
     let resolvedState = taskState
     if (prev && matchIsStub && prev.state === 'done' && taskState !== 'done') {
       resolvedState = taskState
@@ -1463,9 +1520,21 @@ export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = st
       !isDispatchStubTaskId(prev.taskId)
     ) {
       resolvedState = 'running'
-    } else if (prev && prevIsNewer && raw._fromStudioSpecialist && prev.state !== 'done') {
+    } else if (
+      prev &&
+      !matchIsStub &&
+      prevIsNewer &&
+      (raw._fromStudioSpecialist || taskState === 'done')
+    ) {
       resolvedState = prev.state
     }
+
+    const isNewWave = Boolean(
+      prev &&
+        !matchIsStub &&
+        !prevIsNewer &&
+        (sameDispatch === false || (prev.state === 'done' && resolvedState !== 'done')),
+    )
 
     const candidateVerb = sanitizeShortActionVerb(raw.actionVerb || raw.summary || '', {
       state: resolvedState,
@@ -1476,6 +1545,7 @@ export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = st
     // Preserve richer/fresher live worker `turn_trace` actionVerb when an older or generic studioStatus snapshot arrives
     let actionVerb = candidateVerb
     if (
+      !isNewWave &&
       prev &&
       prev.state === resolvedState &&
       resolvedState === 'running' &&
@@ -1492,16 +1562,37 @@ export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = st
       mergeSwarmBoardSnapshot(swarmPayload, s)
     }
 
-    const stepCount =
+    const incomingStepCount =
       Number.isFinite(Number(raw.stepCount)) && Number(raw.stepCount) > 0
         ? Math.floor(Number(raw.stepCount))
-        : prev?.stepCount
+        : undefined
+    const stepCount =
+      incomingStepCount !== undefined ? incomingStepCount : isNewWave ? undefined : prev?.stepCount
 
-    const startedAt = pickEarlierIso(
-      prev?.startedAt || '',
-      String(raw.startedAt || raw.updatedAt || ''),
-    )
-    const updatedAt = pickNewerIso(prevUpdatedAt, rawUpdatedAt)
+    const rawStartedAt = String(raw.startedAt || raw.updatedAt || '')
+    let startedAt
+    if (isNewWave) {
+      // New wave (dispatchId changed or done -> active): reset timer cleanly to the new wave's start!
+      startedAt = rawStartedAt
+    } else if (matchIsStub && !incomingIsStub && prev?.startedAt) {
+      // Only inherit stub's startedAt if it belongs to the same recent wave (never a stale morning stub)
+      const prevStartMs = parseIsoTimestampMs(prev.startedAt)
+      const rawStartMs = parseIsoTimestampMs(rawStartedAt)
+      startedAt =
+        Number.isFinite(prevStartMs) &&
+        Number.isFinite(rawStartMs) &&
+        rawStartMs - prevStartMs > SAME_WAVE_STUB_MAX_SKEW_MS
+          ? rawStartedAt
+          : pickEarlierIso(prev.startedAt, rawStartedAt)
+    } else {
+      startedAt = pickEarlierIso(prev?.startedAt || '', rawStartedAt)
+    }
+    const updatedAt = isNewWave
+      ? rawUpdatedAt || rawStartedAt
+      : pickNewerIso(prevUpdatedAt, rawUpdatedAt)
+    const resolvedDispatchId = isNewWave
+      ? incomingDispatchId
+      : incomingDispatchId || prevDispatchId
 
     const normalized = {
       taskId: canonicalId,
@@ -1513,6 +1604,7 @@ export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = st
       startedAt,
       updatedAt,
       clickable: primitive === 'swarm',
+      ...(resolvedDispatchId ? { dispatchId: resolvedDispatchId } : {}),
       ...(stepCount !== undefined ? { stepCount } : {}),
       ...(raw.postCount !== undefined
         ? { postCount: Math.max(0, Number(raw.postCount) || 0) }
@@ -1546,10 +1638,11 @@ export function hydrateStudioSpecialistsIntoV5State(studioStatus, s = state) {
     const primitive = normalizeBackgroundTaskPrimitive(rawPrimitive)
     const taskState = normalizeBackgroundTaskState(spec.state)
     const startedAtCandidate = String(spec.dispatchId || '').trim()
-    const startedAt =
-      startedAtCandidate && Number.isFinite(Date.parse(startedAtCandidate))
-        ? startedAtCandidate
-        : String(spec.updatedAt || studioStatus?.updatedAt || '')
+    const isIsoDispatchId = Number.isFinite(parseIsoTimestampMs(startedAtCandidate))
+    const startedAt = isIsoDispatchId
+      ? startedAtCandidate
+      : String(spec.updatedAt || studioStatus?.updatedAt || '')
+    const semanticDispatchId = !isIsoDispatchId && startedAtCandidate ? startedAtCandidate : ''
     const postCount =
       primitive === 'swarm' && /^\d+$/.test(rawModel) ? Number(rawModel) : undefined
     if (postCount !== undefined && s.swarmBoardState) {
@@ -1577,6 +1670,7 @@ export function hydrateStudioSpecialistsIntoV5State(studioStatus, s = state) {
       startedAt,
       updatedAt: String(spec.updatedAt || studioStatus?.updatedAt || ''),
       _fromStudioSpecialist: pipeIdx < 0,
+      ...(semanticDispatchId ? { dispatchId: semanticDispatchId } : {}),
       ...(postCount !== undefined ? { postCount } : {}),
     })
   }
@@ -1687,15 +1781,22 @@ export function hydrateV5EventIntoState(evt, s = state) {
             ? 'waiting'
             : 'running'
       const workerVerb = deriveWorkerVerbFromTraceRows(normalizedRows, workerTaskState)
+      let workerStartedAt = createdAt
+      for (const r of normalizedRows) {
+        if (r && !r.elided && r.startedAt) {
+          workerStartedAt = pickEarlierIso(workerStartedAt, r.startedAt)
+        }
+      }
       upsertBackgroundTasks(
         [
           {
             taskId: workerRole || traceId,
+            dispatchId: traceId,
             primitive: 'agent',
             name: workerLabel,
             actionVerb: workerVerb,
             state: workerTaskState,
-            startedAt: createdAt,
+            startedAt: workerStartedAt,
             updatedAt: createdAt,
             ...(stats && stats.total > 0 ? { stepCount: stats.total } : {}),
           },

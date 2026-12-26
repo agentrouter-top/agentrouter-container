@@ -640,6 +640,7 @@ export function createV5StreamDock({
   }
 
   function isFrontdeskActiveRaw() {
+    if (state.sseCatchingUp) return false
     if (isManualReleaseProject(state.activeProject)) return false
     if (isComposerDisabled()) return false
     return Boolean(
@@ -651,7 +652,7 @@ export function createV5StreamDock({
   }
 
   function isEngineRunning() {
-    if (userStoppedTurn) return false
+    if (userStoppedTurn || state.sseCatchingUp) return false
     return isFrontdeskActiveRaw()
   }
 
@@ -1137,19 +1138,22 @@ export function createV5StreamDock({
 
     syncIslandHeader({ running, queuedCount: queued.length, manualReleaseWaiting })
 
-    // Sync S2-D pure-white stream (pre-folded `turn_trace` primary + always-alive pure-animation anchor)
-    s2dStream?.sync({
-      projectId: pid,
-      events: state.events,
-      processRowsById: state.s2dProcessRowsById,
-      processRowOrder: state.s2dProcessRowOrder,
-      turnTracesById: state.s2dTurnTracesById,
-      failedMessages: getFailedMessages(),
-      isRunning: running,
-      turnStartedAt: activeTurnStartedAtIso,
-      activeStats,
-      activeHeadline: heartbeatMessage,
-    })
+    // Sync S2-D pure-white stream (hold steady during SSE catch-up so replayed historical working
+    // trace rows never flash 6h live timers before `sse_synced` settles the final tail state)
+    if (!state.sseCatchingUp) {
+      s2dStream?.sync({
+        projectId: pid,
+        events: state.events,
+        processRowsById: state.s2dProcessRowsById,
+        processRowOrder: state.s2dProcessRowOrder,
+        turnTracesById: state.s2dTurnTracesById,
+        failedMessages: getFailedMessages(),
+        isRunning: running,
+        turnStartedAt: activeTurnStartedAtIso,
+        activeStats,
+        activeHeadline: heartbeatMessage,
+      })
+    }
 
     // Sync Layer 2a: Heartbeat + T1 Rotating Tips (running ONLY -> collapses to 0px when settled)
     heartbeat?.update({
@@ -1191,11 +1195,13 @@ export function createV5StreamDock({
       quote: state.activeQuote || null,
     })
 
-    // Sync A3-L1 Console
-    a3Console?.render(state.backgroundTasks || [], {
-      swarmActive: state.activeSpace === 'repo' && state.activeLeftTab === 'swarm',
-      swarmPostCount: state.swarmBoardState?.postCount || 0,
-    })
+    // Sync A3-L1 Console (hold steady during SSE catch-up to avoid flashing stale running clocks)
+    if (!state.sseCatchingUp) {
+      a3Console?.render(state.backgroundTasks || [], {
+        swarmActive: state.activeSpace === 'repo' && state.activeLeftTab === 'swarm',
+        swarmPostCount: state.swarmBoardState?.postCount || 0,
+      })
+    }
 
     // Detect Running -> Settled Idle transition
     const justSettled = wasRunning && !running

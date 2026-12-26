@@ -851,6 +851,11 @@ describe('P3: Zero 404 Billing Probes, Boot Deduplication & Conditional JSON Gzi
     const server = http.createServer((req, res) => {
       if (req.url === '/large') {
         sendJson(res, 200, largePayload)
+      } else if (req.url === '/custom-cache') {
+        sendJson(res, 200, smallPayload, { 'Cache-Control': 'no-cache' })
+      } else if (req.url === '/preset-cache') {
+        res.setHeader('Cache-Control', 'public, max-age=60')
+        sendJson(res, 200, smallPayload)
       } else {
         sendJson(res, 200, smallPayload)
       }
@@ -891,11 +896,24 @@ describe('P3: Zero 404 Billing Probes, Boot Deduplication & Conditional JSON Gzi
       expect(plainRes.headers.vary).toBe('Accept-Encoding')
       expect(JSON.parse(plainRes.body.toString('utf8'))).toEqual(largePayload)
 
-      // 3. Small payload (< 1024 bytes) even WITH Accept-Encoding: gzip -> uncompressed
+      // 3. Small payload (< 1024 bytes) even WITH Accept-Encoding: gzip -> uncompressed + default private, no-store
       const tinyRes = await rawGet('/small', { 'Accept-Encoding': 'gzip' })
       expect(tinyRes.status).toBe(200)
       expect(tinyRes.headers['content-encoding']).toBeUndefined()
+      expect(tinyRes.headers['cache-control']).toBe('private, no-store')
       expect(JSON.parse(tinyRes.body.toString('utf8'))).toEqual(smallPayload)
+
+      // 4. Large dynamic JSON also defaults to Cache-Control: private, no-store
+      expect(gzRes.headers['cache-control']).toBe('private, no-store')
+
+      // 5. Explicit Cache-Control via extraHeaders or res.setHeader is preserved verbatim (e.g. public /api/changelog)
+      const customCacheRes = await rawGet('/custom-cache')
+      expect(customCacheRes.status).toBe(200)
+      expect(customCacheRes.headers['cache-control']).toBe('no-cache')
+
+      const presetCacheRes = await rawGet('/preset-cache')
+      expect(presetCacheRes.status).toBe(200)
+      expect(presetCacheRes.headers['cache-control']).toBe('public, max-age=60')
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
