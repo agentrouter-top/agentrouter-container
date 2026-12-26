@@ -969,7 +969,7 @@ function isIgnorableByFrontdeskS2d(evt) {
   if (!evt || typeof evt !== 'object') return true
   const payload = evt.payload && typeof evt.payload === 'object' ? evt.payload : evt
   const kind = String(payload.kind || '')
-  if (kind === 'text' || kind === 'card' || kind === 'card_response') return false
+  if (kind === 'text' || kind === 'card' || kind === 'card_response' || kind === 'annotation_batch') return false
   if (kind === 'team_activity') {
     const taskType = String(payload.taskType || '')
     if (!S2D_TEAM_ACTIVITY_TASK_TYPES.has(taskType)) return true
@@ -1115,6 +1115,7 @@ export function createS2dStream({
   const localRespondedCards = new Map() // cardId -> chosenLabel
   const localSelectedQuickOpts = new Map() // decKey -> chosenLabel
   const pendingCardSubmissions = new Set() // cardId currently in-flight
+  const postReplyAnchoredTraceIds = new Set() // traceIds that started post-reply with concrete running work (sticky placement, 0 teleport on settle!)
   let activeRailEl = null
   let hasAnyContent = false
   let currentProjectId = null
@@ -1826,6 +1827,7 @@ export function createS2dStream({
     localRespondedCards.clear()
     localSelectedQuickOpts.clear()
     pendingCardSubmissions.clear()
+    postReplyAnchoredTraceIds.clear()
     activeRailEl = null
     hasAnyContent = false
     renderColdState()
@@ -1925,11 +1927,15 @@ export function createS2dStream({
     const turnKeysWithTrace = new Set()
     const seenMsgKeys = new Set()
     const cardResponsesByCardId = new Map() // cardId -> card_response payload
+    const cardResponseSeqByCardId = new Map() // cardId -> card_response event seq
 
     for (const evt of evList) {
       const p = evt?.payload
       if (p && p.kind === 'card_response' && p.cardId) {
-        cardResponsesByCardId.set(String(p.cardId), p)
+        const cid = String(p.cardId)
+        cardResponsesByCardId.set(cid, p)
+        const respSeq = Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : 0
+        if (respSeq > 0) cardResponseSeqByCardId.set(cid, respSeq)
       }
     }
 
@@ -1992,9 +1998,19 @@ export function createS2dStream({
       return null
     }
 
-    const findFirstAgentInTurnSliceIdx = (start, end) => {
+    const findFirstAgentInTurnSliceIdx = (start, end, traceSeq = 0) => {
       for (let i = start; i < end; i += 1) {
-        if (segments[i]?.type === 'agent') return i
+        const seg = segments[i]
+        if (!seg) continue
+        if (seg.type === 'agent') return i
+        if (seg.type === 'decision' && seg.spec?.source === 'card') {
+          const cid = String(seg.spec.cardId || '')
+          const respSeq = cid ? cardResponseSeqByCardId.get(cid) || 0 : 0
+          const isResponded = Boolean(cid && cardResponsesByCardId.has(cid))
+          if (!isResponded || (traceSeq > 0 && respSeq > 0 && traceSeq <= respSeq)) {
+            return i
+          }
+        }
       }
       return -1
     }
@@ -2040,7 +2056,11 @@ export function createS2dStream({
       return turnBounds.length - 1
     }
 
-    const attachTurnTrace = (decodedTrace, targetBoundIdx = activeTurnBoundIdx) => {
+    const attachTurnTrace = (
+      decodedTrace,
+      targetBoundIdx = activeTurnBoundIdx,
+      { firstEvtHadConcreteRunning = false } = {},
+    ) => {
       if (!decodedTrace || !decodedTrace.traceId || decodedTrace.rows.length === 0) return
       const { start, end, boundIdx } = getTurnSliceRange(targetBoundIdx)
       if (decodedTrace.turnKey) {
@@ -2094,12 +2114,22 @@ export function createS2dStream({
         }
       }
 
-      // If final settled turn_trace arrives after an agent answer in the same turn, place BEFORE the reply!
-      const allSettled = decodedTrace.rows.every((r) => r.status !== 'running')
-      const firstAgentIdx = findFirstAgentInTurnSliceIdx(start, sliceEnd)
-      if (firstAgentIdx >= 0 && allSettled) {
-        insertSegmentInTurn(railSeg, firstAgentIdx, boundIdx)
-        return
+      // If a settled or gap-only turn_trace arrives after an agent answer/card in the same turn,
+      // place BEFORE the reply immediately so pre-reply traces never mount below and teleport above.
+      // Conversely, if a trace first arrived after Beat 1 with a concrete running post-reply tool,
+      // keep it anchored AFTER Beat 1 (before Beat 2) even after it settles (zero below->above teleport!).
+      const noConcreteRunning = decodedTrace.rows.every(
+        (r) => !r || r.status !== 'running' || isSyntheticGapEventId(r.eventId),
+      )
+      const firstAgentIdx = findFirstAgentInTurnSliceIdx(start, sliceEnd, decodedTrace.seq)
+      if (firstAgentIdx >= 0) {
+        if (!noConcreteRunning || firstEvtHadConcreteRunning) {
+          postReplyAnchoredTraceIds.add(decodedTrace.traceId)
+        }
+        if (noConcreteRunning && !postReplyAnchoredTraceIds.has(decodedTrace.traceId)) {
+          insertSegmentInTurn(railSeg, firstAgentIdx, boundIdx)
+          return
+        }
       }
       insertSegmentInTurn(railSeg, sliceEnd, boundIdx)
     }
@@ -2230,6 +2260,23 @@ export function createS2dStream({
       const payloadKind = String(payload.kind || '')
       const role = evt.actor?.role || 'system'
 
+      // Advance customer turn boundaries on `card_response` (`action !== 'accept'`) and `annotation_batch`
+      // so follow-up Turn 2 traces stay strictly after Turn 1's agent text & cards (never teleporting above!).
+      if (
+        role === 'customer' &&
+        ((payloadKind === 'card_response' && payload.action !== 'accept') ||
+          payloadKind === 'annotation_batch')
+      ) {
+        currentTurnStartIdx = segments.length
+        turnBounds.push({
+          startSegIdx: segments.length,
+          startSeq: Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : 0,
+          turnKeys: new Set(),
+        })
+        activeTurnBoundIdx = turnBounds.length - 1
+        continue
+      }
+
       // Skip non-visual telemetry frames early before any JSON.parse / regex decoding
       if (
         payloadKind === 'tool_activity' ||
@@ -2238,7 +2285,8 @@ export function createS2dStream({
         payloadKind === 'swarm_board_post' ||
         payloadKind === 'agent_handoff' ||
         payloadKind === 'agent_challenge' ||
-        payloadKind === 'card_response'
+        payloadKind === 'card_response' ||
+        payloadKind === 'annotation_batch'
       ) {
         continue
       }
@@ -2265,7 +2313,14 @@ export function createS2dStream({
         if (!resolved || resolved.lane === 'worker' || /^trace_wk_/i.test(resolved.traceId)) {
           continue
         }
-        attachTurnTrace(resolved, activeTurnBoundIdx)
+        const firstEvtDecoded = latestTrace ? decodeTurnTraceCached(evt) : resolved
+        const firstEvtHadConcreteRunning = Boolean(
+          firstEvtDecoded &&
+            firstEvtDecoded.rows.some(
+              (r) => r && r.status === 'running' && !isSyntheticGapEventId(r.eventId),
+            ),
+        )
+        attachTurnTrace(resolved, activeTurnBoundIdx, { firstEvtHadConcreteRunning })
         continue
       }
 
@@ -2446,10 +2501,41 @@ export function createS2dStream({
       onCanvasFocus,
     }
 
-    // Prepare display rows per rail first so we can cleanly hand over carried DOM nodes on settle.
+    // Group chronological segments cleanly into F1 `.v5-s2d-turn` containers first so rail
+    // preparation knows whether each rail's turn already has an answer (text OR interactive card).
+    const turns = []
+    const railOwnerTurn = new Map() // seg -> { turn, isLatestTurn }
+    for (const seg of segments) {
+      const isTurnAnswerSeg =
+        seg.type === 'agent' || (seg.type === 'decision' && seg.spec?.source === 'card')
+      if (seg.type === 'user' || turns.length === 0) {
+        turns.push({
+          key: seg.type === 'user' ? `turn:${seg.key}` : 'turn:leading',
+          segments: [seg],
+          hasAnswer: isTurnAnswerSeg,
+        })
+      } else {
+        const curTurn = turns[turns.length - 1]
+        curTurn.segments.push(seg)
+        if (isTurnAnswerSeg) curTurn.hasAnswer = true
+      }
+    }
+    const latestTurnIdx = turns.length - 1
+    for (let tIdx = 0; tIdx < turns.length; tIdx += 1) {
+      const turn = turns[tIdx]
+      const isLatestTurn = tIdx === latestTurnIdx
+      for (const seg of turn.segments) {
+        if (seg.type === 'rail') {
+          railOwnerTurn.set(seg, { turn, isLatestTurn })
+        }
+      }
+    }
+
+    // Prepare display rows per rail so we can cleanly hand over carried DOM nodes on settle.
     // Strict Chronological Law: settled/non-running factual rows ALWAYS appear ABOVE any
-    // running/spinning row (and inside the active rail, ALL running rows fold into the single
-    // persistent `.v5-p-live-anchor` at the very bottom!).
+    // running/spinning row, non-live rails NEVER render spinning rows (`gap_*` dropped, leftover
+    // running rows coerced to `done`), and multi-beat post-reply concrete tool steps carry into
+    // `foldedActiveStep` so the live anchor stays 100% in sync with heartbeat-tips!
     const preparedRails = new Map()
     let foldedActiveStep = null
     let trailingTraceStats = null
@@ -2472,7 +2558,13 @@ export function createS2dStream({
         const settledRows = []
         for (const r of baseDisplayRows) {
           if (r && r.status === 'running') {
-            foldedActiveStep = r
+            if (
+              !foldedActiveStep ||
+              !isSyntheticGapEventId(r.eventId) ||
+              isSyntheticGapEventId(foldedActiveStep.eventId)
+            ) {
+              foldedActiveStep = r
+            }
           } else if (r) {
             settledRows.push(r)
           }
@@ -2480,14 +2572,53 @@ export function createS2dStream({
         if (seg.stats) trailingTraceStats = seg.stats
         preparedRails.set(seg, settledRows)
       } else {
-        const nonRunning = []
-        const running = []
+        const owner = railOwnerTurn.get(seg)
+        const isLatestTurnRail = Boolean(owner?.isLatestTurn)
+        const turnHasAnswer = Boolean(owner?.turn?.hasAnswer)
+        const settledRows = []
         for (const r of baseDisplayRows) {
           if (!r) continue
-          if (r.status === 'running') running.push(r)
-          else nonRunning.push(r)
+          if (isSyntheticGapEventId(r.eventId)) continue
+          if (r.status === 'running') {
+            if (runningNow && isLatestTurnRail && r.kind !== 'thought') {
+              foldedActiveStep = r
+              if (seg.stats) trailingTraceStats = seg.stats
+              continue
+            }
+            if (turnHasAnswer || !runningNow || !isLatestTurnRail) {
+              settledRows.push({ ...r, status: 'done' })
+              continue
+            }
+          }
+          settledRows.push(r)
         }
-        preparedRails.set(seg, [...nonRunning, ...running])
+        preparedRails.set(seg, settledRows)
+      }
+    }
+
+    // Capture pre-settle rendered height of any expanded rail BEFORE `removeLiveAnchor()` mutates
+    // its children, so settle-collapse starts from the exact previous visual height (zero snap!).
+    const measureRailHeight = (el, fallback) => {
+      if (typeof el.getBoundingClientRect === 'function') {
+        const rectH = Math.round(el.getBoundingClientRect().height)
+        if (Number.isFinite(rectH) && rectH > 0) return rectH
+      }
+      const offH = Number(el.offsetHeight)
+      if (Number.isFinite(offH) && offH > 0) return offH
+      const scrH = Number(el.scrollHeight)
+      if (Number.isFinite(scrH) && scrH > 0) return scrH
+      return fallback
+    }
+    const preSettleHeightByRailEl = new Map()
+    for (const rEl of railNodesByKey.values()) {
+      if (rEl && rEl.dataset?.railState === 'expanded') {
+        preSettleHeightByRailEl.set(
+          rEl,
+          measureRailHeight(
+            rEl,
+            Math.max(44, Math.max(2, rEl.childNodes?.length || 0) * 22),
+          ),
+        )
       }
     }
 
@@ -2513,22 +2644,6 @@ export function createS2dStream({
       }
     }
 
-    // Group chronological segments cleanly into F1 `.v5-s2d-turn` containers
-    const turns = []
-    for (const seg of segments) {
-      if (seg.type === 'user' || turns.length === 0) {
-        turns.push({
-          key: seg.type === 'user' ? `turn:${seg.key}` : 'turn:leading',
-          segments: [seg],
-          hasAnswer: seg.type === 'agent',
-        })
-      } else {
-        const curTurn = turns[turns.length - 1]
-        curTurn.segments.push(seg)
-        if (seg.type === 'agent') curTurn.hasAnswer = true
-      }
-    }
-
     const desiredTurnEls = []
     const activeProcessIds = new Set()
     const activeRailKeys = new Set()
@@ -2536,7 +2651,6 @@ export function createS2dStream({
     const activeDecisionKeys = new Set()
     let hasNewOpenCard = false
     let lastRailEl = null
-    const latestTurnIdx = turns.length - 1
 
     for (let tIdx = 0; tIdx < turns.length; tIdx += 1) {
       const turn = turns[tIdx]
@@ -2618,6 +2732,25 @@ export function createS2dStream({
 
           activeRailKeys.add(seg.key)
           let railEl = railNodesByKey.get(seg.key)
+          // Reuse existing `live-anchor-rail:*` DOM element when promoting to `trace:<id>`
+          // within the same turn so `liveAnchor.el` is NEVER reparented (0 animation reset!).
+          if (!railEl && isLiveRail && liveAnchor?.el?.parentNode) {
+            const anchorParent = liveAnchor.el.parentNode
+            for (const [prevKey, prevEl] of railNodesByKey.entries()) {
+              if (
+                prevEl === anchorParent &&
+                prevKey.startsWith('live-anchor-rail:') &&
+                prevEl.parentNode === turnEl &&
+                !activeRailKeys.has(prevKey)
+              ) {
+                railNodesByKey.delete(prevKey)
+                compactedRailCache.delete(prevKey)
+                railNodesByKey.set(seg.key, prevEl)
+                railEl = prevEl
+                break
+              }
+            }
+          }
           if (!railEl) {
             railEl = createEl(d, 'div', 'v5-s2d-rail-wrap')
             railNodesByKey.set(seg.key, railEl)
@@ -2637,6 +2770,14 @@ export function createS2dStream({
               markBeforeDomMutation,
             )
             const wasExpanded = railEl.dataset.railState === 'expanded'
+            const fromH = wasExpanded
+              ? preSettleHeightByRailEl.get(railEl) ||
+                measureRailHeight(
+                  railEl,
+                  Math.max(44, Math.max(2, railEl.childNodes.length) * 22),
+                )
+              : 0
+
             if (railEl.dataset.railState !== 'settled-compact') {
               railEl.dataset.railState = 'settled-compact'
               railEl.classList.remove('is-expanded')
@@ -2646,28 +2787,38 @@ export function createS2dStream({
             if (wasExpanded) {
               const prevTimer = collapseTimersByRailKey.get(seg.key)
               if (prevTimer) clearTimeout(prevTimer)
-              const fromH = Math.max(
-                44,
-                Number(railEl.scrollHeight) || Math.max(2, railEl.childNodes.length) * 22,
-              )
-              railEl.classList.add('is-collapsing')
-              if (railEl.style) railEl.style.maxHeight = `${fromH}px`
               reconcileTracked(railEl, compactChildren)
-              const targetH = compact.failedRows.length > 0 ? 54 : 26
-              const shrink = () => {
-                if (railEl.style && railEl.dataset.railState === 'settled-compact') {
-                  railEl.style.maxHeight = `${targetH}px`
-                }
+              if (railEl.style) {
+                railEl.style.height = ''
+                railEl.style.maxHeight = ''
               }
-              if (typeof requestAnimationFrame === 'function') {
-                requestAnimationFrame(shrink)
-              } else {
-                shrink()
+              const compactH = measureRailHeight(
+                railEl,
+                compact.failedRows.length > 0 ? 54 : 18,
+              )
+              const prefersReducedMotion =
+                typeof globalThis.matchMedia === 'function' &&
+                Boolean(globalThis.matchMedia('(prefers-reduced-motion: reduce)')?.matches)
+              railEl.classList.add('is-collapsing')
+              if (railEl.style && !prefersReducedMotion && fromH > compactH) {
+                railEl.style.overflow = 'hidden'
+                railEl.style.transition = 'none'
+                railEl.style.height = `${fromH}px`
+                // Force synchronous layout so Chromium commits `fromH` as the transition start height!
+                void railEl.offsetHeight
+                railEl.style.transition =
+                  'height 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease'
+                railEl.style.height = `${compactH}px`
               }
               const tid = setTimeout(() => {
                 collapseTimersByRailKey.delete(seg.key)
                 railEl.classList.remove('is-collapsing')
-                if (railEl.style) railEl.style.maxHeight = ''
+                if (railEl.style) {
+                  railEl.style.height = ''
+                  railEl.style.maxHeight = ''
+                  railEl.style.transition = ''
+                  railEl.style.overflow = ''
+                }
               }, 290)
               collapseTimersByRailKey.set(seg.key, tid)
             } else {
@@ -2684,7 +2835,12 @@ export function createS2dStream({
               railEl.dataset.railState = 'expanded'
               railEl.classList.remove('is-settled-compact', 'is-collapsing')
               railEl.classList.add('is-expanded')
-              if (railEl.style && railEl.style.maxHeight) railEl.style.maxHeight = ''
+              if (railEl.style) {
+                railEl.style.height = ''
+                railEl.style.maxHeight = ''
+                railEl.style.transition = ''
+                railEl.style.overflow = ''
+              }
             }
 
             const desiredRowEls = []
@@ -2799,6 +2955,7 @@ export function createS2dStream({
     localRespondedCards.clear()
     localSelectedQuickOpts.clear()
     pendingCardSubmissions.clear()
+    postReplyAnchoredTraceIds.clear()
     mountEl.replaceChildren()
   }
 

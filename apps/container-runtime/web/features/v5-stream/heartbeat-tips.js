@@ -168,7 +168,7 @@ export function createHeartbeatTips({
       isRunning = true
       block.dataset.running = 'true'
       block.classList.remove('is-collapsed')
-    } else if (parsedStart !== null && parsedStart < startedAtMs) {
+    } else if (parsedStart !== null && Math.abs(parsedStart - startedAtMs) >= 1000) {
       startedAtMs = parsedStart
     }
     updateClock()

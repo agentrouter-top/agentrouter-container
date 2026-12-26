@@ -2082,6 +2082,7 @@ export class LiveTurnActivityRelay {
   private inFlightTurn = false
   private replyPosted = false
   private lastEmittedTraceHadGap = false
+  private lastEmittedTraceHadRunning = false
   private stepSeq = 0
   private thoughtSeq = 0
   private thoughtEmitTick = 0
@@ -2826,8 +2827,21 @@ export class LiveTurnActivityRelay {
     if (!final && !this.traceCompactor.hasChangesSinceLastEmit(payload)) return
     this.traceCompactor.markEmitted(payload)
     this.lastEmittedTraceHadGap = payload.rows.some((r) => r.id === `gap_${this.turnId}`)
+    this.lastEmittedTraceHadRunning = payload.rows.some((r) => r.status === 'running')
     this.lastTraceEmitAtMs = this.now()
     this.enqueueTurnTraceEmit(payload, final)
+  }
+
+  private isCustomerReplyTool(normalizedTool: string): boolean {
+    return normalizedTool === 'container_post_message' || normalizedTool === 'container_post_card'
+  }
+
+  private hasPendingRunningTraceState(): boolean {
+    return (
+      this.lastEmittedTraceHadGap ||
+      this.lastEmittedTraceHadRunning ||
+      this.traceCompactor.getRows().some((r) => r.status === 'running')
+    )
   }
 
   private flushBackgroundTasksIfChanged(nowIso: string, force = false): void {
@@ -2870,8 +2884,8 @@ export class LiveTurnActivityRelay {
     if (activity.kind === 'text_delta') {
       this.inFlightTurn = false
       this.finalizeActiveThought(ts)
-      if (this.traceEmitMode === 'folded' && this.lastEmittedTraceHadGap) {
-        this.scheduleTurnTraceFlush(true)
+      if (this.traceEmitMode === 'folded' && this.hasPendingRunningTraceState()) {
+        this.flushTurnTrace(false)
       }
       return
     }
@@ -2881,8 +2895,8 @@ export class LiveTurnActivityRelay {
       const effectiveToolName = unwrapped.toolName
       const effectiveArgs = unwrapped.args
       const normalizedTool = normalizeCliToolName(effectiveToolName)
-      const isReplyWrapper = normalizedTool === 'container_post_message'
-      if (isReplyWrapper) {
+      const isReplyTool = this.isCustomerReplyTool(normalizedTool)
+      if (isReplyTool) {
         this.inFlightTurn = false
       } else {
         this.inFlightTurn = true
@@ -2898,11 +2912,22 @@ export class LiveTurnActivityRelay {
           existingAction.status = 'waiting'
           this.emitActionAndProcess(existingAction, 'waiting', ts)
         }
+        if (isReplyTool && this.traceEmitMode === 'folded' && this.hasPendingRunningTraceState()) {
+          this.flushTurnTrace(false)
+        }
         return
       }
       const maxToolSteps =
         this.traceEmitMode === 'folded' ? MAX_FOLDED_TOOL_STEPS_PER_TURN : MAX_TOOL_STEPS_PER_TURN
-      if (this.activeSteps.size >= maxToolSteps) return
+      if (this.activeSteps.size >= maxToolSteps) {
+        if (isReplyTool) {
+          this.completeOpenSteps(ts)
+          if (this.traceEmitMode === 'folded' && this.hasPendingRunningTraceState()) {
+            this.flushTurnTrace(false)
+          }
+        }
+        return
+      }
 
       // Close prior running non-wakeup steps from earlier stepIndex (keep parallel same-step actions open!)
       for (const prev of this.activeSteps.values()) {
@@ -2964,6 +2989,10 @@ export class LiveTurnActivityRelay {
       this.activeActions.set(dedupeKey, trackedAction)
       this.emitActionAndProcess(trackedAction, initialStatus, ts)
 
+      if (isReplyTool && this.traceEmitMode === 'folded' && this.hasPendingRunningTraceState()) {
+        this.flushTurnTrace(false)
+      }
+
       // Track multi-primitive background tasks (`teamwork` / `agent` / `cron`)
       const bgItem = this.bgTracker.recordToolStart({
         taskId: dedupeKey,
@@ -3001,7 +3030,8 @@ export class LiveTurnActivityRelay {
           : unwrapped.toolName
       const effectiveArgs = unwrapped.args ?? matchAction?.args
       const normalizedTool = normalizeCliToolName(effectiveToolName)
-      const isReplyPosted = normalizedTool === 'container_post_message' && !activity.failed
+      const isReplyTool = this.isCustomerReplyTool(normalizedTool)
+      const isReplyPosted = isReplyTool && !activity.failed
       if (isReplyPosted) {
         this.replyPosted = true
         this.inFlightTurn = false
@@ -3079,8 +3109,12 @@ export class LiveTurnActivityRelay {
         this.flushBackgroundTasksIfChanged(nowIso)
       }
 
-      if (isReplyPosted && this.traceEmitMode === 'folded' && this.lastEmittedTraceHadGap) {
-        this.scheduleTurnTraceFlush(true)
+      if (
+        isReplyPosted &&
+        this.traceEmitMode === 'folded' &&
+        (this.lastEmittedTraceHadGap || this.lastEmittedTraceHadRunning)
+      ) {
+        this.flushTurnTrace(false)
       }
 
       // If a non-async background task tool failed immediately, reflect done state cleanly
@@ -3095,8 +3129,8 @@ export class LiveTurnActivityRelay {
       this.inFlightTurn = false
       this.finalizeActiveThought(ts)
       this.completeOpenSteps(ts)
-      if (this.traceEmitMode === 'folded' && this.lastEmittedTraceHadGap) {
-        this.scheduleTurnTraceFlush(true)
+      if (this.traceEmitMode === 'folded' && this.hasPendingRunningTraceState()) {
+        this.flushTurnTrace(false)
       }
     }
   }
@@ -3425,11 +3459,12 @@ export class LiveTurnActivityRelay {
               const enriched = this.enrichActionFromOutput(trackedAction, rawOut, nowMs)
               const nextStatus: CliActionStatus = isFailed ? 'failed' : 'done'
               if (
-                normalizeCliToolName(trackedAction.toolName) === 'container_post_message' &&
+                this.isCustomerReplyTool(normalizeCliToolName(trackedAction.toolName)) &&
                 !isFailed
               ) {
                 this.replyPosted = true
                 this.inFlightTurn = false
+                this.finalizeActiveThought(nowMs)
               }
               if (!trackedAction.done || enriched || trackedAction.status !== nextStatus) {
                 trackedAction.done = true
@@ -3439,9 +3474,9 @@ export class LiveTurnActivityRelay {
               if (
                 this.replyPosted &&
                 this.traceEmitMode === 'folded' &&
-                this.lastEmittedTraceHadGap
+                (this.lastEmittedTraceHadGap || this.lastEmittedTraceHadRunning)
               ) {
-                this.scheduleTurnTraceFlush(true)
+                this.flushTurnTrace(false)
               }
             }
             if (trackedStep && !trackedStep.done) {
@@ -3633,7 +3668,13 @@ export class LiveTurnActivityRelay {
       payload,
     }
     if (typeof this.client.postTeamEvent === 'function') {
-      if (!this.turnBudget.tryConsume(wrapped)) return
+      const isSettledTrace =
+        final || !payload.rows.some((r) => r.status === 'running' || r.status === 'waiting')
+      if (isSettledTrace) {
+        this.turnBudget.recordAlwaysAllowed(wrapped)
+      } else if (!this.turnBudget.tryConsume(wrapped)) {
+        return
+      }
       try {
         await this.client.postTeamEvent(this.projectId, wrapped)
         this.emittedStepsCount += 1

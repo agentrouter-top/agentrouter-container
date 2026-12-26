@@ -284,6 +284,67 @@ describe('edge-filter: cliStreamProfile L0-L3 sanitization, byte budget & payloa
       exhaustedBudget,
     )
     expect(allowedFinal).not.toBeNull()
+
+    // Settled turn_trace closure (`status: 'done' | 'error'`) MUST bypass TurnEdgeBudget so
+    // heavy turns can NEVER drop final closure and persist a zombie `running` trace in Postgres!
+    const workingTraceEvt: PostAgentEventInput = {
+      payload: {
+        kind: 'team_activity',
+        taskType: 'turn_trace',
+        agentRole: 'coordinator',
+        agentLabel: 'coordinator',
+        status: 'working',
+        dispatchId: 'trace_heavy_1',
+        summary: JSON.stringify({
+          v: 1,
+          turnKey: 'tk_heavy_1',
+          rows: [{ id: 'gap_1', kind: 'thought', status: 'running', verb: '正在思考' }],
+        }),
+      },
+    }
+    const doneTraceEvt: PostAgentEventInput = {
+      payload: {
+        kind: 'team_activity',
+        taskType: 'turn_trace',
+        agentRole: 'coordinator',
+        agentLabel: 'coordinator',
+        status: 'done',
+        dispatchId: 'trace_heavy_1',
+        summary: JSON.stringify({
+          v: 1,
+          turnKey: 'tk_heavy_1',
+          rows: [{ id: 'r1', kind: 'read', status: 'done', verb: '查阅了 1 份文件' }],
+        }),
+      },
+    }
+    const errorTraceEvt: PostAgentEventInput = {
+      payload: {
+        kind: 'team_activity',
+        taskType: 'turn_trace',
+        agentRole: 'coordinator',
+        agentLabel: 'coordinator',
+        status: 'error',
+        dispatchId: 'trace_heavy_1',
+        summary: JSON.stringify({
+          v: 1,
+          turnKey: 'tk_heavy_1',
+          rows: [{ id: 'c1', kind: 'command', status: 'failed', verb: '命令执行异常' }],
+        }),
+      },
+    }
+    expect(
+      filterOutboundTurnEvent(workingTraceEvt, resolveCliStreamProfile({ tier: 'L2' }), exhaustedBudget),
+    ).toBeNull()
+    expect(
+      filterOutboundTurnEvent(doneTraceEvt, resolveCliStreamProfile({ tier: 'L2' }), exhaustedBudget),
+    ).not.toBeNull()
+    expect(
+      filterOutboundTurnEvent(errorTraceEvt, resolveCliStreamProfile({ tier: 'L2' }), exhaustedBudget),
+    ).not.toBeNull()
+    // On L0, turn_trace remains suppressed (since L0 never emits working traces in the first place)
+    expect(
+      filterOutboundTurnEvent(doneTraceEvt, resolveCliStreamProfile({ tier: 'L0' }), exhaustedBudget),
+    ).toBeNull()
   })
 })
 
