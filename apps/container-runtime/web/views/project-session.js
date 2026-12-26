@@ -701,6 +701,22 @@ export function createProjectSession(ctx) {
       onError: () => {
         ensureFallbackPolling()
       },
+      onServerHello: (data) => {
+        const nextHash = typeof data?.buildHash === 'string' ? data.buildHash.trim() : ''
+        if (!nextHash) return
+        if (!state.runtimeBuildHash) {
+          state.runtimeBuildHash = nextHash
+          return
+        }
+        if (state.runtimeBuildHash !== nextHash) {
+          state.availableUpdateBuildHash = nextHash
+          dispatchXuZhangEvent('xuzhang:app-update-available', {
+            currentBuildHash: state.runtimeBuildHash,
+            latestBuildHash: nextHash,
+            projectId,
+          })
+        }
+      },
       onCanvasFocus: (focusPayload) => {
         handleCanvasFocusEvent(focusPayload)
       },

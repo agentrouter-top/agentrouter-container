@@ -78,9 +78,80 @@ const jsBundleInflight = new Map<string, Promise<CachedJsBundleSet | null>>()
 
 const staticAssetCache = new Map<string, CachedStaticAsset>()
 const indexHtmlCache = new Map<string, CachedIndexHtml>()
+const runtimeBuildHashCache = new Map<string, string>()
 
 let esbuildLoadAttempted = false
 let cachedEsbuild: EsbuildLike | null = null
+
+async function tryReadRawFileDigest(realWebDir: string, relPath: string): Promise<string | null> {
+  const candidate = path.join(realWebDir, relPath)
+  if (!isWithinRoot(realWebDir, candidate)) return null
+  try {
+    const realTarget = await realpath(candidate)
+    if (!isWithinRoot(realWebDir, realTarget)) return null
+    const buf = await readFile(realTarget)
+    return sha256Hex24(buf)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Computes a stable 16-char hex digest combining the active JS bundle (or `app.js`),
+ * `styles.css`, and `fallbackVersion`. Uses pre-built `.dist/manifest.json` + raw
+ * SHA-256 reads (zero esbuild/gzip overhead on startup) and is safe even when
+ * `webDir` is missing in minimal unit tests.
+ */
+export async function resolveRuntimeBuildHash(
+  webDir: string,
+  fallbackVersion: string,
+): Promise<string> {
+  const safeVersion =
+    typeof fallbackVersion === 'string' && fallbackVersion.trim()
+      ? fallbackVersion.trim()
+      : '0.0.0'
+  const rawWebDir = typeof webDir === 'string' ? webDir.trim() : ''
+  if (!rawWebDir) {
+    return sha256Hex24(Buffer.from(`||${safeVersion}`, 'utf8')).slice(0, 16)
+  }
+
+  const resolvedWebDir = path.resolve(rawWebDir)
+  const realWebDir = await realpath(resolvedWebDir).catch(() => resolvedWebDir)
+  const cacheKey = `${realWebDir}|${safeVersion}`
+  const cached = runtimeBuildHashCache.get(cacheKey)
+  if (cached) return cached
+
+  let appDigest = jsBundleCache.get(realWebDir)?.bundles.get('app.bundle.js')?.digest ?? ''
+  if (!appDigest) {
+    try {
+      const manifestRaw = await readFile(path.join(realWebDir, '.dist', 'manifest.json'), 'utf8')
+      const parsed = JSON.parse(manifestRaw) as DistManifest
+      const manifestDigest = parsed?.bundles?.['app.bundle.js']?.digest
+      if (typeof manifestDigest === 'string' && manifestDigest.trim()) {
+        appDigest = manifestDigest.trim()
+      }
+    } catch {
+      // fall through to raw file digest
+    }
+  }
+  if (!appDigest) {
+    appDigest =
+      (await tryReadRawFileDigest(realWebDir, path.join('.dist', 'app.bundle.js'))) ??
+      (await tryReadRawFileDigest(realWebDir, 'app.js')) ??
+      ''
+  }
+
+  const stylesDigest = (await tryReadRawFileDigest(realWebDir, 'styles.css')) ?? ''
+
+  const buildHash = sha256Hex24(
+    Buffer.from(`${appDigest}|${stylesDigest}|${safeVersion}`, 'utf8'),
+  ).slice(0, 16)
+  if (runtimeBuildHashCache.size > 32) {
+    runtimeBuildHashCache.clear()
+  }
+  runtimeBuildHashCache.set(cacheKey, buildHash)
+  return buildHash
+}
 
 // ---- HTTP Negotiation & Compressed Response Helpers ----------------------------------------------------
 

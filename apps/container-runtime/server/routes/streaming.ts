@@ -9,7 +9,7 @@ import {
 } from '../docx-export.ts'
 import { HttpError } from '../errors.ts'
 import type { ProjectAccessContext } from '../domains/shared/types.ts'
-import type { RouteContext } from './helpers.ts'
+import type { RouteContext, SseCleanupFn, SseCleanupOptions } from './helpers.ts'
 
 function readHeader(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name.toLowerCase()]
@@ -43,6 +43,8 @@ export function openSseStream(
     Connection: 'keep-alive',
   })
   res.write(`: connected ${projectId}\n\n`)
+  const buildHash = typeof ctx.getBuildHash === 'function' ? ctx.getBuildHash() : ''
+  res.write(`event: server_hello\ndata: ${JSON.stringify({ projectId, buildHash })}\n\n`)
 
   let lastSentSeq = Math.max(0, initialAfterSeq)
   let closed = false
@@ -233,8 +235,28 @@ export function openSseStream(
   }, ctx.config.sseKeepaliveIntervalMs)
   keepaliveTimer.unref?.()
 
-  const cleanup = (immediate = false) => {
+  const cleanup: SseCleanupFn = (options = false) => {
     if (closed) return
+    const opts: SseCleanupOptions =
+      typeof options === 'boolean' ? { immediate: options } : (options ?? {})
+    const immediate = Boolean(opts.immediate || opts.restarting)
+    if (opts.restarting) {
+      const retryMs =
+        typeof opts.retryMs === 'number' && Number.isFinite(opts.retryMs) && opts.retryMs > 0
+          ? Math.round(opts.retryMs)
+          : 300
+      const reason =
+        typeof opts.reason === 'string' && opts.reason.trim()
+          ? opts.reason.trim()
+          : 'rolling_update'
+      try {
+        res.write(
+          `event: server_restarting\ndata: ${JSON.stringify({ reason, retryMs })}\n\n`,
+        )
+      } catch {
+        // ignore broken pipe during graceful shutdown
+      }
+    }
     closed = true
     clearInterval(pollTimer)
     clearInterval(keepaliveTimer)

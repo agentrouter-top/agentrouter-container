@@ -81,6 +81,68 @@
 .v5-sse-retry-btn:hover { text-decoration: underline; text-underline-offset: 3px; }
 .v5-sse-whisper.is-recovered .v5-sse-retry-btn { display: none; }
 
+/* ---- 1b. Non-Intrusive Porcelain Version-Update Whisper (Solid Twilight Indigo) ---- */
+.v5-update-whisper {
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 var(--v5-stream-px, 24px);
+  background: #F6F4FB;
+  border-bottom: 1px solid rgba(91, 77, 150, 0.16);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.4px;
+  color: var(--v5-indigo-deep, #3D3073);
+  overflow: hidden;
+  opacity: 1;
+  transition: height 0.24s var(--v5-ease, cubic-bezier(0.22, 1, 0.36, 1)), opacity 0.2s ease;
+}
+.v5-update-whisper.is-collapsed {
+  height: 0;
+  opacity: 0;
+  border-bottom-width: 0;
+  pointer-events: none;
+}
+.v5-update-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.v5-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--v5-indigo, #5B4D96);
+  flex-shrink: 0;
+}
+.v5-update-msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 540; }
+.v5-update-actions { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.v5-update-reload-btn {
+  appearance: none;
+  border: 1px solid rgba(91, 77, 150, 0.24);
+  background: #FFFFFF;
+  padding: 1px 8px;
+  height: 20px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--v5-indigo-deep, #3D3073);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.v5-update-reload-btn:hover { background: var(--v5-indigo, #5B4D96); border-color: var(--v5-indigo, #5B4D96); color: #FFFFFF; }
+.v5-update-dismiss-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 11.2px;
+  font-weight: 520;
+  color: var(--v5-ink-muted, #76718B);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.v5-update-dismiss-btn:hover { color: var(--v5-ink, #151320); text-decoration: underline; text-underline-offset: 3px; }
+
 /* ---- 2. S2-D Pure-White Zero-Box Stream & 7x4 In-Place Trace Rail ---- */
 .v5-s2d-stream-host { flex: 1; min-height: 0; overflow-y: auto; background: var(--v5-paper, #FFFFFF); }
 .v5-s2d-stream-host::-webkit-scrollbar { width: 4px; }
@@ -634,7 +696,8 @@
 
 /* ---- 1280x800 Compact Laptop Responsive Spec (<= 1340px) ---- */
 @media (max-width: 1340px) {
-  .v5-sse-whisper { padding: 0 var(--v5-stream-px-compact, 18px); }
+  .v5-sse-whisper,
+  .v5-update-whisper { padding: 0 var(--v5-stream-px-compact, 18px); }
   .v5-s2d-stream { padding: 11px var(--v5-stream-px-compact, 18px) 10px; gap: 7px; }
   .v5-dock-layer2-host { padding: 7px var(--v5-stream-px-compact, 18px) 0; }
   .v5-c3-composer-host { padding: 0 var(--v5-stream-px-compact, 18px); }
@@ -658,5 +721,6 @@
   .v5-tip-slide,
   .v5-hb-block,
   .v5-r1-slot,
-  .v5-sse-whisper { transition: none; }
+  .v5-sse-whisper,
+  .v5-update-whisper { transition: none; }
 }

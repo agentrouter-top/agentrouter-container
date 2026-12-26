@@ -120,6 +120,7 @@ export function createV5StreamDock({
   onFilesPicked = null,
   onRemoveFile = null,
   onCanvasFocus = null,
+  onReloadForUpdate = null,
   getIsSending = () => false,
   getFailedMessages = () => [],
   nowFn = () => Date.now(),
@@ -198,16 +199,30 @@ export function createV5StreamDock({
     return Boolean(proj.purgedAt || isProjectClosed(proj) || isProjectQuotaBlocked(proj))
   }
 
-  // 1. Whisper SSE Reconnect Bar
+  // 1. Whisper SSE Reconnect Bar + Porcelain Version-Update Whisper
   const sseBar = sseMount
     ? createSseWhisperBar({
         mountEl: sseMount,
         doc: d,
         win,
         onReconnectNow: () => state.closeSse?.reconnectNow?.(),
+        onReloadForUpdate:
+          typeof onReloadForUpdate === 'function'
+            ? onReloadForUpdate
+            : () => win?.location?.reload?.(),
         ...(recoveredCollapseMs !== undefined ? { recoveredCollapseMs } : {}),
       })
     : null
+  if (
+    sseBar &&
+    state.availableUpdateBuildHash &&
+    state.availableUpdateBuildHash !== state.runtimeBuildHash
+  ) {
+    sseBar.showUpdateAvailable({
+      currentBuildHash: state.runtimeBuildHash,
+      latestBuildHash: state.availableUpdateBuildHash,
+    })
+  }
 
   // 2. S2-D Pure-White Zero-Box Stream
   const s2dStream = streamMount

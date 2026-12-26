@@ -6,7 +6,11 @@ import { AuthService } from './auth.ts'
 import { StoreBusinessSyncReporter } from './business-sync.ts'
 import { loadRuntimeConfig, type RuntimeConfig } from './config.ts'
 import { bootstrapSchema, createDatabasePool } from './db.ts'
-import { createContainerRuntimeServer, type ContainerRuntimeServer } from './http.ts'
+import {
+  createContainerRuntimeServer,
+  type ContainerRuntimeServer,
+  type GracefulStopOptions,
+} from './http.ts'
 import { createSandboxStorage } from './storage.ts'
 import { ContainerStore } from './store.ts'
 import { startApprovalCallbackWorker } from './signals.ts'
@@ -19,7 +23,7 @@ export interface RunningContainerRuntime {
   businessSyncReporter: StoreBusinessSyncReporter
   server: ContainerRuntimeServer
   baseUrl: string
-  close: () => Promise<void>
+  close: (options?: GracefulStopOptions) => Promise<void>
 }
 
 export interface DbRetryOptions {
@@ -174,13 +178,14 @@ export async function startContainerRuntime(
       businessSyncReporter,
       server,
       baseUrl,
-      close: async () => {
+      close: async (stopOptions?: GracefulStopOptions) => {
         if (closed) return
         closed = true
+        server.beginDrain()
         approvalCallbackWorker.stop()
         businessSyncReporter.stop()
         telemetryWorker.stop()
-        await server.stop()
+        await server.stop(stopOptions)
         await store.flushTrafficWrites()
         await pool.end()
       },
@@ -206,9 +211,13 @@ if (isDirectMain) {
         `[container-runtime] listening on ${runtime.baseUrl} (recipe=${runtime.config.container.id}, auth=${runtime.config.authMode}, storage=${storageLabel})\n`,
       )
       const shutdown = async (signal: string) => {
-        process.stdout.write(`[container-runtime] received ${signal}, shutting down...\n`)
+        process.stdout.write(
+          `[container-runtime] received ${signal}, draining (prestop=${runtime.config.shutdownPrestopDelayMs}ms, maxDrain=${runtime.config.shutdownMaxDrainMs}ms)...\n`,
+        )
         try {
-          await runtime.close()
+          await runtime.close({
+            reason: signal === 'SIGTERM' ? 'rolling_update' : signal.toLowerCase(),
+          })
         } finally {
           process.exit(0)
         }
