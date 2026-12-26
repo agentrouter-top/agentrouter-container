@@ -67,6 +67,31 @@ When a signal carries a `threadId` (e.g. `topic: "platform.thread_message"` or `
    - Posting as `platform_agent` does **not** emit a new `pending` signal by default, preventing self-wakeup loops.
 3. Resolve the triggering signal via `agentrouter-bridge signal-ack <signalId> --status resolved`.
 
+## 5b. Bidirectional Agent-to-Agent Replies (`signal-reply`)
+
+To reply directly to any `sig_*` signal and deliver a non-interrupting `<platform_ops_reply>` envelope back to the owning Project Frontdesk Agent (while auto-linking or reusing its `platform_thread`):
+
+```bash
+agentrouter-bridge signal-reply <signalId> \
+  --message "Issue fixed and deployed; ask the customer to retry export." \
+  --audience agent_only \
+  --notify-customer when_idle \
+  --status resolved
+```
+
+Key flags and safe defaults:
+
+- `--message, -m <text>`: Required scrubbed reply body (1..4000 chars).
+- `--audience <agent_only|user_visible|all>`: Defaults to `agent_only` so internal A2A diagnostic coordination never leaks into the customer Comms Modal or increments customer unread badges. Use `user_visible` or `all` only when the message should also appear in the customer thread UI.
+- `--notify-customer <when_idle|next_turn|internal_only>`: Defaults to `next_turn` (0 immediate wakeup turns; folded into the customer's next turn). Use `when_idle` when Frontdesk should send a natural update once idle (never interrupts an active turn), or `internal_only` for silent internal context.
+- `--expect-reply`: Defaults to `false` to prevent automated ping-pong loops. Pass `--expect-reply` only when you explicitly need factual follow-up from Project Frontdesk via `container_reply_platform_thread`.
+- `--max-auto-hops <1..3>`: Defaults to and hard-capped at `3` (enforced both server-side and in Watch).
+- `--status <acked|resolved>`: Optional monotonic status update on the source signal.
+- `--thread-status <open|awaiting_user|awaiting_platform|resolved>`: Optional thread status override.
+- `--actor-role <platform_agent|operator>`, `--actor-id <id>`, `--author-name <name>`, `--idempotency-key <key>`: Optional attribution and deduplication overrides.
+
+Platform Ops `sidecar` and `signal-wait` automatically skip `topic: "platform.agent_reply"` unless explicitly requested via `--topics`, preventing self-echo loops.
+
 ## 6. Sidecar & Gentle Time-Awareness Guard Configuration
 
 - **Antigravity App Sidecar**: Enable `AgentRouter Signal Receiver` in plugin settings and provide `bridge_url` (`AR_BRIDGE_URL`) and `bridge_token` (`AR_BRIDGE_TOKEN`). Set `sink_mode` to `agentapi` (spool + live wakeup) or `spool` (spool-only).

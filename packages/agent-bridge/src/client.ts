@@ -99,12 +99,24 @@ import {
   EmitPlatformSignalResponseSchema,
   ListPlatformSignalsResponseSchema,
   PlatformSignalSchema,
+  ProjectPlatformThreadDetailResponseSchema,
+  ProjectPlatformThreadsListResponseSchema,
+  ReplyPlatformSignalResponseSchema,
+  ReplyProjectPlatformThreadResponseSchema,
   type AckPlatformSignalRequest,
   type AckPlatformSignalResponse,
   type EmitPlatformSignalRequest,
   type EmitPlatformSignalResponse,
   type ListPlatformSignalsResponse,
+  type PlatformDeliveryPolicy,
+  type PlatformMessageAudience,
   type PlatformSignal,
+  type ProjectPlatformThreadDetailResponse,
+  type ProjectPlatformThreadsListResponse,
+  type ReplyPlatformSignalRequest,
+  type ReplyPlatformSignalResponse,
+  type ReplyProjectPlatformThreadRequest,
+  type ReplyProjectPlatformThreadResponse,
 } from './tools-signals.ts'
 
 export class BridgeHttpError extends Error {
@@ -858,6 +870,69 @@ export class AgentBridgeClient {
     )
   }
 
+  async replySignal(
+    signalId: string,
+    input: ReplyPlatformSignalRequest,
+  ): Promise<ReplyPlatformSignalResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/signals/${encodeURIComponent(signalId)}/reply`,
+      ReplyPlatformSignalResponseSchema,
+      input,
+    )
+  }
+
+  async listProjectPlatformThreads(
+    projectId: string,
+    query: {
+      status?: string
+      kind?: string
+      limit?: number
+      offset?: number
+    } = {},
+  ): Promise<ProjectPlatformThreadsListResponse> {
+    const params = new URLSearchParams()
+    if (query.status) params.set('status', query.status)
+    if (query.kind) params.set('kind', query.kind)
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    if (query.offset !== undefined) params.set('offset', String(query.offset))
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/threads${qs ? `?${qs}` : ''}`,
+      ProjectPlatformThreadsListResponseSchema,
+    )
+  }
+
+  async readProjectPlatformThread(
+    projectId: string,
+    threadId: string,
+    query: { afterSeq?: number; limit?: number } = {},
+  ): Promise<ProjectPlatformThreadDetailResponse> {
+    const params = new URLSearchParams()
+    if (query.afterSeq !== undefined) params.set('afterSeq', String(query.afterSeq))
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}${qs ? `?${qs}` : ''}`,
+      ProjectPlatformThreadDetailResponseSchema,
+    )
+  }
+
+  async replyProjectPlatformThread(
+    projectId: string,
+    threadId: string,
+    input: ReplyProjectPlatformThreadRequest,
+  ): Promise<ReplyProjectPlatformThreadResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/reply`,
+      ReplyProjectPlatformThreadResponseSchema,
+      input,
+    )
+  }
+
   async streamSignals(options: {
     afterSeq?: number
     topics?: string[]
@@ -982,7 +1057,12 @@ export class AgentBridgeClient {
       richBlocks?: unknown[]
       authorRole?: 'operator' | 'platform_agent'
       authorName?: string
+      audience?: PlatformMessageAudience
+      notifyProjectAgent?: boolean
+      deliveryPolicy?: Partial<PlatformDeliveryPolicy>
       threadStatus?: string
+      requestIteration?: boolean
+      emitSignal?: boolean
       idempotencyKey?: string
     },
   ): Promise<Record<string, unknown>> {

@@ -1,7 +1,14 @@
-// Pure sanitization, row mapping, and query-parsing helpers for Bidirectional Platform Threads.
+// Pure sanitization, row mapping, A2A hop policy, and query-parsing helpers for Bidirectional Platform Threads.
+import type { Pool } from 'pg'
 import {
+  MAX_A2A_AUTO_HOPS,
   PlatformThreadKindSchema,
   PlatformThreadStatusSchema,
+  type PlatformDeliveryPolicy,
+  type PlatformMessageAudience,
+  type PlatformNotifyCustomerPolicy,
+  type PlatformSignalSeverity,
+  type PlatformSignalSource,
   type PlatformThread,
   type PlatformThreadAuthorRole,
   type PlatformThreadKind,
@@ -13,8 +20,170 @@ import {
 import { HttpError } from '../../errors.ts'
 import { sanitizeFeedbackText } from '../feedback/feedback-sanitizer.ts'
 import { toIso, toIsoOrNull } from '../shared/mappers.ts'
+import type { InsertPlatformSignalTxInput } from './platform-signals-repo.ts'
 
 export const INTERNAL_IDEM_META_KEY = '_idempotencyKey'
+
+// Customer-facing thread list SQL guard: hides internal `agent_only` threads unless at least one
+// customer-visible message (`audience <> 'agent_only'`) exists on the thread.
+export const CUSTOMER_VISIBLE_THREAD_SQL = `NOT (
+  COALESCE(metadata_json->>'visibility', 'all') = 'agent_only'
+  AND NOT EXISTS (
+    SELECT 1 FROM platform_thread_messages m
+    WHERE m.thread_id = platform_threads.id
+      AND m.audience <> 'agent_only'
+  )
+)`
+
+export interface ThreadA2AState {
+  hopCount: number
+  maxAutoHops: number
+  remainingAutoHops: number
+}
+
+export function clampA2AMaxAutoHops(raw: unknown): number {
+  const n =
+    typeof raw === 'number' && Number.isFinite(raw) ? Math.floor(raw) : MAX_A2A_AUTO_HOPS
+  return Math.max(1, Math.min(MAX_A2A_AUTO_HOPS, n))
+}
+
+export function readThreadA2AState(
+  metadata: unknown,
+): ThreadA2AState {
+  const obj =
+    metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+      ? (metadata as Record<string, unknown>)
+      : null
+  const rawA2a =
+    obj?.a2a && typeof obj.a2a === 'object' && !Array.isArray(obj.a2a)
+      ? (obj.a2a as Record<string, unknown>)
+      : null
+  const rawHop = rawA2a?.hopCount
+  const hopCount =
+    typeof rawHop === 'number' && Number.isFinite(rawHop) && rawHop >= 0
+      ? Math.floor(rawHop)
+      : 0
+  const maxAutoHops = clampA2AMaxAutoHops(rawA2a?.maxAutoHops)
+  const remainingAutoHops = Math.max(0, maxAutoHops - hopCount)
+  return { hopCount, maxAutoHops, remainingAutoHops }
+}
+
+export function buildEffectiveDeliveryPolicy(
+  input: {
+    notifyCustomer?: PlatformNotifyCustomerPolicy
+    expectAgentReply?: boolean
+    maxAutoHops?: number
+  },
+  currentHopCount: number,
+): PlatformDeliveryPolicy {
+  const maxAutoHops = clampA2AMaxAutoHops(input.maxAutoHops)
+  const hopCount = Math.max(0, Math.floor(currentHopCount))
+  const expectAgentReply = hopCount >= maxAutoHops ? false : input.expectAgentReply === true
+  return {
+    notifyCustomer: input.notifyCustomer ?? 'next_turn',
+    expectAgentReply,
+    hopCount,
+    maxAutoHops,
+  }
+}
+
+export function mergeThreadA2AMetadata(
+  rawMetadata: unknown,
+  nextA2A: { hopCount: number; maxAutoHops: number },
+): Record<string, unknown> {
+  const base =
+    rawMetadata && typeof rawMetadata === 'object' && !Array.isArray(rawMetadata)
+      ? { ...(rawMetadata as Record<string, unknown>) }
+      : {}
+  const existingA2a =
+    base.a2a && typeof base.a2a === 'object' && !Array.isArray(base.a2a)
+      ? { ...(base.a2a as Record<string, unknown>) }
+      : {}
+  return {
+    ...base,
+    a2a: {
+      ...existingA2a,
+      hopCount: Math.max(0, Math.floor(nextA2A.hopCount)),
+      maxAutoHops: clampA2AMaxAutoHops(nextA2A.maxAutoHops),
+    },
+  }
+}
+
+export async function assertCustomerCanReadThread(
+  querier: Pick<Pool, 'query'>,
+  threadRow: Record<string, unknown>,
+  callerSubject: string,
+): Promise<void> {
+  const rawVisibility =
+    threadRow.metadata_json &&
+    typeof threadRow.metadata_json === 'object' &&
+    !Array.isArray(threadRow.metadata_json)
+      ? String((threadRow.metadata_json as Record<string, unknown>).visibility ?? 'all')
+      : 'all'
+  if (rawVisibility === 'agent_only') {
+    const visibleCheck = await querier.query(
+      `SELECT 1 FROM platform_thread_messages
+       WHERE thread_id = $1 AND audience <> 'agent_only'
+       LIMIT 1`,
+      [String(threadRow.id)],
+    )
+    if (!visibleCheck.rows[0]) {
+      throw new HttpError(404, 'thread_not_found', `Platform thread not found: ${String(threadRow.id)}`)
+    }
+  }
+  if (String(threadRow.subject) !== callerSubject) {
+    throw new HttpError(403, 'forbidden', 'You do not have access to this thread')
+  }
+}
+
+export function buildAgentReplySignalInput(opts: {
+  severity: PlatformSignalSeverity
+  source: PlatformSignalSource
+  projectId: string | null
+  threadId: string
+  subject: string | null
+  authorRole: 'operator' | 'platform_agent'
+  actorId: string
+  authorName: string | null
+  title: string
+  summary: string
+  bodyCharLength: number
+  messageId: string
+  replyToSignalId: string | null
+  audience: PlatformMessageAudience
+  threadStatus: PlatformThreadStatus
+  sourceSignalStatus: string | null
+  deliveryPolicy: PlatformDeliveryPolicy
+  preScrubbed: boolean
+}): InsertPlatformSignalTxInput {
+  return {
+    topic: 'platform.agent_reply',
+    severity: opts.severity,
+    source: opts.source,
+    projectId: opts.projectId,
+    threadId: opts.threadId,
+    subject: opts.subject,
+    actorRole: opts.authorRole,
+    actorId: opts.actorId,
+    title: `[平台回复] ${opts.title}`,
+    summary: opts.summary,
+    payload: {
+      messageId: opts.messageId,
+      threadId: opts.threadId,
+      replyToSignalId: opts.replyToSignalId,
+      projectId: opts.projectId,
+      audience: opts.audience,
+      authorRole: opts.authorRole,
+      authorName: opts.authorName,
+      bodyTruncated: opts.bodyCharLength > 1000,
+      threadStatus: opts.threadStatus,
+      sourceSignalStatus: opts.sourceSignalStatus,
+      deliveryPolicy: opts.deliveryPolicy,
+    },
+    idempotencyKey: `reply_sig:${opts.messageId}`,
+    preScrubbed: opts.preScrubbed,
+  }
+}
 
 // ---- Sanitization for Thread Rich Blocks ----------------------------------------------------------------
 
@@ -288,6 +457,17 @@ export function mapPlatformThreadMessageRow(row: Record<string, unknown>): Platf
   const rawBlocks = Array.isArray(row.rich_blocks_json)
     ? (row.rich_blocks_json as ThreadRichBlock[])
     : []
+  const rawAudience = row.audience ? String(row.audience) : 'all'
+  const audience: PlatformMessageAudience =
+    rawAudience === 'agent_only' || rawAudience === 'user_visible' || rawAudience === 'all'
+      ? rawAudience
+      : 'all'
+  const metadata =
+    row.metadata_json &&
+    typeof row.metadata_json === 'object' &&
+    !Array.isArray(row.metadata_json)
+      ? { ...(row.metadata_json as Record<string, unknown>) }
+      : {}
   return {
     seq: Number(row.seq),
     id: String(row.id),
@@ -296,8 +476,10 @@ export function mapPlatformThreadMessageRow(row: Record<string, unknown>): Platf
     authorId: String(row.author_id),
     authorName:
       row.author_name !== null && row.author_name !== undefined ? String(row.author_name) : null,
+    audience,
     body: String(row.body ?? ''),
     richBlocks: rawBlocks,
+    metadata,
     signalId: row.signal_id ? String(row.signal_id) : null,
     untrustedTelemetry: true,
     scrubApplied: Boolean(row.scrub_applied),

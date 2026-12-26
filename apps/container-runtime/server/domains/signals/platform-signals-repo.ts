@@ -149,6 +149,28 @@ const SIGNAL_BUS_SCHEMA_STATEMENTS: readonly string[] = [
      ON platform_thread_messages (thread_id, seq ASC)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_thread_messages_idem
      ON platform_thread_messages (thread_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
+  `ALTER TABLE platform_thread_messages
+     DROP CONSTRAINT IF EXISTS platform_thread_messages_author_role_check`,
+  `ALTER TABLE platform_thread_messages
+     ADD CONSTRAINT platform_thread_messages_author_role_check
+     CHECK (author_role IN ('user', 'project_agent', 'platform_agent', 'operator', 'system'))`,
+  `ALTER TABLE platform_thread_messages
+     ADD COLUMN IF NOT EXISTS audience TEXT NOT NULL DEFAULT 'all'`,
+  `ALTER TABLE platform_thread_messages
+     DROP CONSTRAINT IF EXISTS platform_thread_messages_audience_check`,
+  `ALTER TABLE platform_thread_messages
+     ADD CONSTRAINT platform_thread_messages_audience_check
+     CHECK (audience IN ('all', 'user_visible', 'agent_only'))`,
+  `ALTER TABLE platform_thread_messages
+     ADD COLUMN IF NOT EXISTS metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_thread_messages_thread_audience_seq
+     ON platform_thread_messages (thread_id, audience, seq ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_threads_feedback_id
+     ON platform_threads ((metadata_json->>'feedbackId'))
+     WHERE (metadata_json->>'feedbackId') IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_threads_source_signal_id
+     ON platform_threads ((metadata_json->>'sourceSignalId'))
+     WHERE (metadata_json->>'sourceSignalId') IS NOT NULL`,
 ]
 
 const bootstrappedSignalPools = new WeakMap<Pool, Promise<void>>()
@@ -331,7 +353,29 @@ export interface InsertPlatformSignalTxInput {
   preScrubbed?: boolean
 }
 
-function cleanOptionalId(raw: string | null | undefined, maxLen: number): string | null {
+export const AGENT_FORBIDDEN_SIGNAL_TOPICS: ReadonlySet<string> = new Set([
+  'platform.agent_reply',
+  'owner.iteration_request',
+])
+
+export function assertAllowedSignalTopicForActor(
+  topic: string,
+  actorRole: PlatformSignalActorRole,
+  source: PlatformSignalSource,
+): void {
+  if (
+    (actorRole === 'agent' || source === 'agent_mcp') &&
+    AGENT_FORBIDDEN_SIGNAL_TOPICS.has(topic)
+  ) {
+    throw new HttpError(
+      403,
+      'forbidden_signal_topic',
+      `Project/MCP agents are not allowed to emit signal topic: ${topic}`,
+    )
+  }
+}
+
+export function cleanOptionalId(raw: string | null | undefined, maxLen: number): string | null {
   if (!raw) return null
   const trimmed = raw.replace(/[\u0000-\u001F\u007F]/g, '').trim()
   if (!trimmed) return null
@@ -448,6 +492,7 @@ export async function emitPlatformSignal(
   options: { eventsBus?: EventEmitter; defaultActorId?: string } = {},
 ): Promise<EmitPlatformSignalResponse> {
   const parsed = EmitPlatformSignalRequestSchema.parse(rawBody)
+  assertAllowedSignalTopicForActor(parsed.topic, parsed.actorRole, parsed.source)
   await ensureSignalBusSchema(pool)
 
   const result = await withTransaction(pool, (client) =>

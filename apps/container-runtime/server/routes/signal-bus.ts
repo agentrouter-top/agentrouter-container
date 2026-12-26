@@ -6,11 +6,17 @@ import type { PlatformSignal } from '@agentrouter-top/container-protocol'
 import { isAuthorizedOperator } from '../auth.ts'
 import {
   ackPlatformSignal,
-  emitPlatformSignal,
   listPlatformSignals,
   parseSignalFilterQuery,
   type ListPlatformSignalsQuery,
 } from '../domains/signals/platform-signals-repo.ts'
+import {
+  emitPlatformSignalWithAutoLink,
+  listProjectPlatformThreads,
+  readProjectPlatformThread,
+  replyProjectPlatformThread,
+  replyToPlatformSignal,
+} from '../domains/signals/a2a-reply-repo.ts'
 import {
   createPlatformThread,
   getPlatformThreadMessages,
@@ -34,6 +40,10 @@ import {
 } from './helpers.ts'
 
 const SIGNAL_ACK_RE = /^\/api\/bridge\/v1\/signals\/([^/]+)\/ack$/
+const SIGNAL_REPLY_RE = /^\/api\/bridge\/v1\/signals\/([^/]+)\/reply$/
+const PROJECT_THREADS_RE = /^\/api\/bridge\/v1\/projects\/([^/]+)\/threads$/
+const PROJECT_THREAD_DETAIL_RE = /^\/api\/bridge\/v1\/projects\/([^/]+)\/threads\/([^/]+)$/
+const PROJECT_THREAD_REPLY_RE = /^\/api\/bridge\/v1\/projects\/([^/]+)\/threads\/([^/]+)\/reply$/
 const THREAD_MESSAGES_RE = /^\/api\/container\/v1\/threads\/([^/]+)\/messages$/
 
 function matchesSignalFilters(signal: PlatformSignal, filters: ListPlatformSignalsQuery): boolean {
@@ -275,8 +285,20 @@ export async function tryRouteBridgeSignals(
   const isCollection = pathname === '/api/bridge/v1/signals'
   const isStream = pathname === '/api/bridge/v1/signals/stream'
   const ackMatch = pathname.match(SIGNAL_ACK_RE)
+  const replyMatch = pathname.match(SIGNAL_REPLY_RE)
+  const projectThreadsMatch = pathname.match(PROJECT_THREADS_RE)
+  const projectThreadDetailMatch = pathname.match(PROJECT_THREAD_DETAIL_RE)
+  const projectThreadReplyMatch = pathname.match(PROJECT_THREAD_REPLY_RE)
 
-  if (!isCollection && !isStream && !ackMatch) {
+  if (
+    !isCollection &&
+    !isStream &&
+    !ackMatch &&
+    !replyMatch &&
+    !projectThreadsMatch &&
+    !projectThreadDetailMatch &&
+    !projectThreadReplyMatch
+  ) {
     return false
   }
 
@@ -292,7 +314,7 @@ export async function tryRouteBridgeSignals(
     if (method === 'POST') {
       const rawBody = await readJsonBody(req)
       const defaultActorId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const result = await emitPlatformSignal(ctx.store.pool, rawBody, {
+      const result = await emitPlatformSignalWithAutoLink(ctx.store.pool, rawBody, {
         eventsBus: ctx.store.eventsBus,
         defaultActorId,
       })
@@ -324,6 +346,60 @@ export async function tryRouteBridgeSignals(
       eventsBus: ctx.store.eventsBus,
     })
     sendJson(res, 200, result)
+    return true
+  }
+
+  if (replyMatch) {
+    if (method !== 'POST') {
+      throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+    }
+    const signalId = decodePathParam(replyMatch[1]!)
+    const rawBody = await readJsonBody(req)
+    const defaultActorId = headerStr(req, 'x-agent-id')?.trim() || undefined
+    const result = await replyToPlatformSignal(ctx.store.pool, signalId, rawBody, {
+      defaultActorId,
+      eventsBus: ctx.store.eventsBus,
+    })
+    sendJson(res, result.deduplicated ? 200 : 201, result)
+    return true
+  }
+
+  if (projectThreadsMatch) {
+    if (method !== 'GET') {
+      throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+    }
+    const projectId = decodePathParam(projectThreadsMatch[1]!)
+    const query = parseListPlatformThreadsQuery(url)
+    const result = await listProjectPlatformThreads(ctx.store.pool, projectId, query)
+    sendJson(res, 200, result)
+    return true
+  }
+
+  if (projectThreadDetailMatch) {
+    if (method !== 'GET') {
+      throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+    }
+    const projectId = decodePathParam(projectThreadDetailMatch[1]!)
+    const threadId = decodePathParam(projectThreadDetailMatch[2]!)
+    const query = parseGetPlatformThreadMessagesQuery(url)
+    const result = await readProjectPlatformThread(ctx.store.pool, projectId, threadId, query)
+    sendJson(res, 200, result)
+    return true
+  }
+
+  if (projectThreadReplyMatch) {
+    if (method !== 'POST') {
+      throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+    }
+    const projectId = decodePathParam(projectThreadReplyMatch[1]!)
+    const threadId = decodePathParam(projectThreadReplyMatch[2]!)
+    const rawBody = await readJsonBody(req)
+    const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+    const result = await replyProjectPlatformThread(ctx.store.pool, projectId, threadId, rawBody, {
+      agentId,
+      eventsBus: ctx.store.eventsBus,
+    })
+    sendJson(res, result.deduplicated ? 200 : 201, result)
     return true
   }
 

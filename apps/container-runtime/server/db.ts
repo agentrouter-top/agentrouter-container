@@ -619,6 +619,28 @@ const SCHEMA_STATEMENTS: string[] = [
      ON platform_thread_messages (thread_id, seq ASC)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_thread_messages_idem
      ON platform_thread_messages (thread_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
+  `ALTER TABLE platform_thread_messages
+     DROP CONSTRAINT IF EXISTS platform_thread_messages_author_role_check`,
+  `ALTER TABLE platform_thread_messages
+     ADD CONSTRAINT platform_thread_messages_author_role_check
+     CHECK (author_role IN ('user', 'project_agent', 'platform_agent', 'operator', 'system'))`,
+  `ALTER TABLE platform_thread_messages
+     ADD COLUMN IF NOT EXISTS audience TEXT NOT NULL DEFAULT 'all'`,
+  `ALTER TABLE platform_thread_messages
+     DROP CONSTRAINT IF EXISTS platform_thread_messages_audience_check`,
+  `ALTER TABLE platform_thread_messages
+     ADD CONSTRAINT platform_thread_messages_audience_check
+     CHECK (audience IN ('all', 'user_visible', 'agent_only'))`,
+  `ALTER TABLE platform_thread_messages
+     ADD COLUMN IF NOT EXISTS metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_thread_messages_thread_audience_seq
+     ON platform_thread_messages (thread_id, audience, seq ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_threads_feedback_id
+     ON platform_threads ((metadata_json->>'feedbackId'))
+     WHERE (metadata_json->>'feedbackId') IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_threads_source_signal_id
+     ON platform_threads ((metadata_json->>'sourceSignalId'))
+     WHERE (metadata_json->>'sourceSignalId') IS NOT NULL`,
 
   `CREATE TABLE IF NOT EXISTS platform_releases (
     id TEXT PRIMARY KEY,

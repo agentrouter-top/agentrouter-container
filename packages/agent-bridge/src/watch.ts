@@ -57,7 +57,21 @@ import {
   writeCoordRoleMarker,
 } from './sidecar/coord-discipline.ts'
 import { BRIDGE_MCP_TOOL_COUNT } from './tools.ts'
+import type { PlatformSignal } from './tools-signals.ts'
 import { fetchVerifiedBundleInstructions } from './watch/bundle-ssrf.ts'
+import {
+  PLATFORM_REPLY_TOPIC,
+  enqueuePlatformReplyAtomic,
+  hasIdleWakeupPlatformReply,
+  markPlatformRepliesConsumedAtomic,
+  parsePlatformReplySignalToInboxItem,
+  platformReplyWantsIdleWakeup,
+  readPendingPlatformReplies,
+  readWatchPlatformReplyCursor,
+  recordPlatformReplyAttemptAtomic,
+  writeWatchPlatformReplyCursorAtomic,
+  type PendingPlatformReplyItem,
+} from './watch/platform-reply-inbox.ts'
 import {
   DEFAULT_DRAIN_MAX_WAIT_MS,
   DRAIN_POLL_INTERVAL_MS,
@@ -199,6 +213,7 @@ export * from './watch/drain.ts'
 export * from './watch/bundle-ssrf.ts'
 export * from './watch/voice.ts'
 export * from './watch/handoff.ts'
+export * from './watch/platform-reply-inbox.ts'
 export * from './watch/prompt-safety.ts'
 export * from './watch/prompt-builders.ts'
 export * from './watch/slash-isolation.ts'
@@ -273,6 +288,12 @@ export class AgentWatchDaemon {
     string,
     { controller: AbortController; promise: Promise<void> }
   >()
+  private platformReplyCursor = 0
+  private platformReplyCursorInitialized = false
+  private platformReplySseSubscription: {
+    controller: AbortController
+    promise: Promise<void>
+  } | null = null
   private readonly secretsToRedact: string[]
 
   private containerCache: ContainerDefinition | null = null
@@ -636,6 +657,14 @@ export class AgentWatchDaemon {
 
   getActiveSseProjects(): string[] {
     return [...this.sseSubscriptions.keys()]
+  }
+
+  isPlatformReplySseActive(): boolean {
+    return this.platformReplySseSubscription !== null
+  }
+
+  getPlatformReplyCursor(): number {
+    return this.platformReplyCursor
   }
 
   getWarmFrontdeskProjects(): string[] {
@@ -1958,10 +1987,316 @@ export class AgentWatchDaemon {
 
   private stopAllSseSubscriptions(): void {
     this.clearAllAffinityWakeups()
+    this.stopPlatformReplySseSubscription()
     for (const [projectId, entry] of [...this.sseSubscriptions.entries()]) {
       this.sseSubscriptions.delete(projectId)
       entry.controller.abort()
     }
+  }
+
+  // ---- Shared Reverse Signal Bus Subscription (`platform.agent_reply`) -----------------------------------
+
+  private async ensurePlatformReplyCursorLoaded(): Promise<void> {
+    if (this.platformReplyCursorInitialized) return
+    const saved = await readWatchPlatformReplyCursor(this.config.workDir)
+    if (saved !== null) {
+      this.platformReplyCursor = saved.lastSeq
+      this.platformReplyCursorInitialized = true
+      return
+    }
+
+    let seedSeq = 0
+    if (
+      this.config.smartStartupSeed &&
+      !this.config.once &&
+      typeof this.client.listSignals === 'function'
+    ) {
+      try {
+        let cursor = 0
+        for (let page = 0; page < 10; page += 1) {
+          const res = await this.client.listSignals({
+            afterSeq: cursor,
+            topics: [PLATFORM_REPLY_TOPIC],
+            limit: 100,
+          })
+          if (res.lastSeq > seedSeq) {
+            seedSeq = res.lastSeq
+          }
+          for (const sig of res.signals) {
+            if (sig.seq > seedSeq) seedSeq = sig.seq
+          }
+          if (!res.hasMore || res.signals.length === 0) break
+          cursor = seedSeq
+        }
+        await writeWatchPlatformReplyCursorAtomic(this.config.workDir, seedSeq)
+      } catch (err) {
+        if (!(err instanceof BridgeHttpError && (err.status === 404 || err.status === 403))) {
+          const msg = err instanceof Error ? err.message : String(err)
+          this.log('WARN', 'platform_reply_seed_failed', { error: msg.slice(0, 200) })
+        }
+      }
+    }
+
+    this.platformReplyCursor = seedSeq
+    this.platformReplyCursorInitialized = true
+  }
+
+  private ensurePlatformReplySseSubscription(): void {
+    if (!this.sseEnabled || this.config.once || this.stopping || this.draining) return
+    if (this.platformReplySseSubscription) return
+    if (typeof this.client.streamSignals !== 'function') return
+
+    const controller = new AbortController()
+    const promise = this.runPlatformReplySseLoop(controller).finally(() => {
+      if (this.platformReplySseSubscription?.controller === controller) {
+        this.platformReplySseSubscription = null
+      }
+    })
+    this.platformReplySseSubscription = { controller, promise }
+  }
+
+  private stopPlatformReplySseSubscription(): void {
+    const entry = this.platformReplySseSubscription
+    if (!entry) return
+    this.platformReplySseSubscription = null
+    entry.controller.abort()
+  }
+
+  private async runPlatformReplySseLoop(controller: AbortController): Promise<void> {
+    await this.ensurePlatformReplyCursorLoaded()
+    let backoffMs = this.sseBaseReconnectMs
+    const signal = this.stopController
+      ? AbortSignal.any([this.stopController.signal, controller.signal])
+      : controller.signal
+
+    this.log('INFO', 'platform_reply_sse_subscribe', { cursor: this.platformReplyCursor })
+
+    while (!signal.aborted && !this.stopping && !this.draining) {
+      const connectedAt = Date.now()
+      let serverRestartRetryMs: number | null = null
+      try {
+        await this.client.streamSignals({
+          afterSeq: this.platformReplyCursor,
+          topics: [PLATFORM_REPLY_TOPIC],
+          signal,
+          onSignal: async (sig) => {
+            backoffMs = this.sseBaseReconnectMs
+            await this.handleIncomingPlatformReplySignal(sig)
+          },
+          onServerRestarting: (info) => {
+            serverRestartRetryMs =
+              typeof info.retryMs === 'number' && info.retryMs > 0 ? info.retryMs : 300
+            this.log('INFO', 'platform_reply_sse_server_restarting', {
+              reason: info.reason,
+              retryMs: serverRestartRetryMs,
+            })
+          },
+        })
+      } catch (err) {
+        if (signal.aborted || this.stopping || this.draining) break
+        const msg = redactSecrets(
+          err instanceof Error ? err.message : String(err),
+          this.secretsToRedact,
+        )
+        if (err instanceof BridgeHttpError && (err.status === 404 || err.status === 403)) {
+          this.log('WARN', 'platform_reply_sse_stop_fatal', {
+            status: err.status,
+            error: msg.slice(0, 200),
+          })
+          break
+        }
+        this.log('WARN', 'platform_reply_sse_reconnect', {
+          backoffMs,
+          error: msg.slice(0, 200),
+        })
+      }
+
+      if (signal.aborted || this.stopping || this.draining) break
+
+      if (Date.now() - connectedAt > 5_000) {
+        backoffMs = this.sseBaseReconnectMs
+      }
+      if (serverRestartRetryMs !== null) {
+        await sleep(serverRestartRetryMs, signal)
+      } else {
+        await sleep(backoffMs, signal)
+        backoffMs = Math.min(MAX_SSE_RECONNECT_MS, backoffMs * 2)
+      }
+    }
+
+    this.log('INFO', 'platform_reply_sse_unsubscribe', { cursor: this.platformReplyCursor })
+  }
+
+  private async pollPlatformRepliesOnce(): Promise<void> {
+    if (this.stopping || this.draining) return
+    if (typeof this.client.listSignals !== 'function') return
+    await this.ensurePlatformReplyCursorLoaded()
+
+    for (let page = 0; page < 10; page += 1) {
+      let res
+      try {
+        res = await this.client.listSignals({
+          afterSeq: this.platformReplyCursor,
+          topics: [PLATFORM_REPLY_TOPIC],
+          limit: 100,
+        })
+      } catch (err) {
+        if (!(err instanceof BridgeHttpError && (err.status === 404 || err.status === 403))) {
+          const msg = redactSecrets(
+            err instanceof Error ? err.message : String(err),
+            this.secretsToRedact,
+          )
+          this.log('WARN', 'platform_reply_poll_failed', { error: msg.slice(0, 200) })
+        }
+        return
+      }
+
+      for (const sig of res.signals) {
+        await this.handleIncomingPlatformReplySignal(sig, { deferSchedule: true })
+      }
+      if (!res.hasMore || res.signals.length === 0) {
+        break
+      }
+    }
+  }
+
+  private async advancePlatformReplyCursor(seq: number): Promise<void> {
+    if (seq > this.platformReplyCursor) {
+      this.platformReplyCursor = seq
+      await writeWatchPlatformReplyCursorAtomic(this.config.workDir, this.platformReplyCursor)
+    }
+  }
+
+  /**
+   * Non-interrupting ingestion state machine for incoming `platform.agent_reply` signals.
+   * Enqueues durably into `<sandboxDir>/.ar-platform-reply-inbox.json` (deduped by `reply_sig:<msgId>`),
+   * enforces Watch-side `maxAutoHops <= 3` clamping, and NEVER aborts an active in-flight Frontdesk turn.
+   */
+  async handleIncomingPlatformReplySignal(
+    signal: PlatformSignal,
+    options: { deferSchedule?: boolean } = {},
+  ): Promise<{ status: string; dedupeKey?: string }> {
+    if (this.stopping || this.draining) {
+      return { status: 'stopping' }
+    }
+
+    const parsed = parsePlatformReplySignalToInboxItem(signal, {
+      secrets: this.secretsToRedact,
+    })
+    if (!parsed) {
+      await this.advancePlatformReplyCursor(signal.seq)
+      return { status: 'ignored' }
+    }
+
+    const { item } = parsed
+    let project = this.knownProjects.get(item.projectId)
+    if (!project && typeof this.client.listProjects === 'function') {
+      try {
+        const refreshed = await this.client.listProjects({ limit: 100 })
+        for (const p of refreshed.projects) {
+          this.knownProjects.set(p.id, p)
+        }
+        project = this.knownProjects.get(item.projectId)
+      } catch {
+        // Non-fatal: fall through to unknown project check
+      }
+    }
+
+    if (!project) {
+      await this.advancePlatformReplyCursor(signal.seq)
+      return { status: 'ignored_unknown_project', dedupeKey: item.dedupeKey }
+    }
+
+    if (TERMINAL_PROJECT_STATUSES.has(project.status)) {
+      await this.advancePlatformReplyCursor(signal.seq)
+      return { status: 'ignored_terminal', dedupeKey: item.dedupeKey }
+    }
+
+    const nowMs = Date.now()
+    const ownedByOther =
+      project.claimedBy !== null &&
+      (project.claimedBy !== this.client.agentId ||
+        (Boolean(project.preferredExecutorId) && project.preferredExecutorId !== this.executorId)) &&
+      !isLeaseExpired(project.leaseExpiresAt, nowMs)
+    if (ownedByOther) {
+      await this.advancePlatformReplyCursor(signal.seq)
+      return { status: 'ignored_other_agent', dedupeKey: item.dedupeKey }
+    }
+
+    if (parsed.hopClamped) {
+      this.log('WARN', 'platform_reply_hop_clamped', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        threadId: item.threadId,
+        hopCount: parsed.rawHopCount,
+        maxAutoHops: item.deliveryPolicy.maxAutoHops,
+      })
+    }
+
+    const sandboxDir = this.resolveProjectSandboxDir(item.projectId)
+    const enqueueRes = await enqueuePlatformReplyAtomic(sandboxDir, item)
+
+    // Persist daemon cursor ONLY after durable per-project inbox write completes
+    await this.advancePlatformReplyCursor(signal.seq)
+
+    if (!enqueueRes.enqueued) {
+      this.log('INFO', 'platform_reply_duplicate_skipped', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        dedupeKey: item.dedupeKey,
+      })
+      return { status: 'duplicate', dedupeKey: item.dedupeKey }
+    }
+
+    const wantsIdleWakeup = platformReplyWantsIdleWakeup(item)
+    if (!wantsIdleWakeup) {
+      this.log('INFO', 'platform_reply_deferred_next_turn', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        threadId: item.threadId,
+        notifyCustomer: item.deliveryPolicy.notifyCustomer,
+        expectAgentReply: item.deliveryPolicy.expectAgentReply,
+      })
+      return { status: 'enqueued_deferred', dedupeKey: item.dedupeKey }
+    }
+
+    if (project.deliveryReleaseMode === 'manual_release' || isProjectQuotaBlocked(project)) {
+      this.log('INFO', 'platform_reply_wakeup_deferred', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        reason:
+          project.deliveryReleaseMode === 'manual_release' ? 'manual_release' : 'quota_blocked',
+      })
+      return { status: 'enqueued_deferred', dedupeKey: item.dedupeKey }
+    }
+
+    if (options.deferSchedule) {
+      return { status: 'enqueued_wakeup', dedupeKey: item.dedupeKey }
+    }
+
+    if (
+      this.frontdeskActiveRuns.has(item.projectId) ||
+      this.frontdeskEvaluating.has(item.projectId)
+    ) {
+      this.frontdeskPendingRecheck.add(item.projectId)
+      this.log('INFO', 'platform_reply_queued_busy', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        threadId: item.threadId,
+        dedupeKey: item.dedupeKey,
+      })
+      return { status: 'queued_busy', dedupeKey: item.dedupeKey }
+    }
+
+    this.log('INFO', 'platform_reply_wakeup_scheduled', {
+      projectId: item.projectId,
+      signalId: item.signalId,
+      threadId: item.threadId,
+      notifyCustomer: item.deliveryPolicy.notifyCustomer,
+      expectAgentReply: item.deliveryPolicy.expectAgentReply,
+    })
+    void this.handleSseWakeup(item.projectId)
+    return { status: 'wakeup_scheduled', dedupeKey: item.dedupeKey }
   }
 
   private closeIdleSseSubscriptions(): void {
@@ -2115,6 +2450,15 @@ export class AgentWatchDaemon {
     const activeWatchableIds = new Set<string>()
     const launchedFrontdesk: Promise<void>[] = []
     const launchedWorkers: Promise<void>[] = []
+
+    for (const project of projects) {
+      this.knownProjects.set(project.id, project)
+    }
+
+    // Poll fallback for `platform.agent_reply` when SSE is disabled or running in `--once` mode
+    if (!this.sseEnabled || this.config.once) {
+      await this.pollPlatformRepliesOnce()
+    }
 
     for (const project of projects) {
       if (this.stopping || this.draining) break
@@ -2361,6 +2705,25 @@ export class AgentWatchDaemon {
             if (project.claimedBy === this.client.agentId) {
               await this.ensureOwnedLeaseFresh(project)
             }
+            const pendingReplies = await readPendingPlatformReplies(
+              this.resolveProjectSandboxDir(project.id),
+            )
+            if (
+              hasIdleWakeupPlatformReply(pendingReplies) &&
+              !this.stopping &&
+              !this.draining &&
+              this.frontdeskActiveRuns.size < this.maxConcurrentFrontdesk
+            ) {
+              const promise = this.launchFrontdeskTurn({
+                project,
+                state: seededState,
+                reason: 'platform_reply',
+                newCustomerEvents: [],
+                targetSeq: latestAgentSeq,
+                platformReplies: pendingReplies,
+              })
+              return { status: 'triggered', promise, sseCursor: latestAgentSeq }
+            }
             return { status: 'seeded_idle', sseCursor: latestAgentSeq }
           }
 
@@ -2425,6 +2788,25 @@ export class AgentWatchDaemon {
               status: project.status,
               lastHandledSeq: maxSeq,
             })
+            const pendingReplies = await readPendingPlatformReplies(
+              this.resolveProjectSandboxDir(project.id),
+            )
+            if (
+              hasIdleWakeupPlatformReply(pendingReplies) &&
+              !this.stopping &&
+              !this.draining &&
+              this.frontdeskActiveRuns.size < this.maxConcurrentFrontdesk
+            ) {
+              const promise = this.launchFrontdeskTurn({
+                project,
+                state: seededBlankState,
+                reason: 'platform_reply',
+                newCustomerEvents: [],
+                targetSeq: maxSeq,
+                platformReplies: pendingReplies,
+              })
+              return { status: 'triggered', promise, sseCursor: maxSeq }
+            }
             return { status: 'seeded_idle', sseCursor: maxSeq }
           }
         }
@@ -2520,8 +2902,29 @@ export class AgentWatchDaemon {
         return { status: 'triggered', promise, sseCursor: targetSeq }
       }
 
-      // Fast idle short-circuit: zero extra HTTP requests when no new events arrived
+      // Fast idle short-circuit: check durable platform reply inbox before skipping HTTP fetch
       if (!options.fromSse && project.lastEventSeq <= state.lastHandledSeq) {
+        const pendingReplies = await readPendingPlatformReplies(
+          this.resolveProjectSandboxDir(project.id),
+        )
+        if (hasIdleWakeupPlatformReply(pendingReplies)) {
+          if (
+            this.stopping ||
+            this.draining ||
+            this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk
+          ) {
+            return { status: 'idle', sseCursor: state.lastHandledSeq }
+          }
+          const promise = this.launchFrontdeskTurn({
+            project,
+            state,
+            reason: 'platform_reply',
+            newCustomerEvents: [],
+            targetSeq: state.lastHandledSeq,
+            platformReplies: pendingReplies,
+          })
+          return { status: 'triggered', promise, sseCursor: state.lastHandledSeq }
+        }
         return { status: 'idle', sseCursor: state.lastHandledSeq }
       }
 
@@ -2540,6 +2943,27 @@ export class AgentWatchDaemon {
             ...cur,
             lastHandledSeq: Math.max(cur.lastHandledSeq, maxDeltaSeq),
           }))
+        }
+        const pendingReplies = await readPendingPlatformReplies(
+          this.resolveProjectSandboxDir(project.id),
+        )
+        if (hasIdleWakeupPlatformReply(pendingReplies)) {
+          if (
+            this.stopping ||
+            this.draining ||
+            this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk
+          ) {
+            return { status: 'idle', sseCursor: maxDeltaSeq }
+          }
+          const promise = this.launchFrontdeskTurn({
+            project,
+            state: { ...state, lastHandledSeq: Math.max(state.lastHandledSeq, maxDeltaSeq) },
+            reason: 'platform_reply',
+            newCustomerEvents: [],
+            targetSeq: Math.max(state.lastHandledSeq, maxDeltaSeq),
+            platformReplies: pendingReplies,
+          })
+          return { status: 'triggered', promise, sseCursor: maxDeltaSeq }
         }
         return { status: 'idle', sseCursor: maxDeltaSeq }
       }
@@ -2568,9 +2992,10 @@ export class AgentWatchDaemon {
   private launchFrontdeskTurn(params: {
     project: Project
     state: ProjectWatchState
-    reason: 'new_project' | 'customer_events'
+    reason: 'new_project' | 'customer_events' | 'platform_reply'
     newCustomerEvents: ProjectEvent[]
     targetSeq: number
+    platformReplies?: PendingPlatformReplyItem[]
   }): Promise<void> {
     const { project } = params
     this.frontdeskActiveRuns.add(project.id)
@@ -2762,9 +3187,10 @@ export class AgentWatchDaemon {
   private async executeFrontdeskOrSingleTurn(params: {
     project: Project
     state: ProjectWatchState
-    reason: 'new_project' | 'customer_events'
+    reason: 'new_project' | 'customer_events' | 'platform_reply'
     newCustomerEvents: ProjectEvent[]
     targetSeq: number
+    platformReplies?: PendingPlatformReplyItem[]
   }): Promise<void> {
     const { project, state, reason, newCustomerEvents, targetSeq } = params
     const startedAt = Date.now()
@@ -2806,6 +3232,9 @@ export class AgentWatchDaemon {
     let turnTempDir: string | null = null
     let claimedLease = false
     let turnSandboxDir = this.resolveProjectSandboxDir(project.id)
+    let injectedPlatformReplies: PendingPlatformReplyItem[] = []
+    let injectedReplyKeys: string[] = []
+    let suppressInternalReplyStage = false
     let pendingHandoffSummary: {
       handoffSummary: string
       handoffSummarySeq: number
@@ -3042,21 +3471,42 @@ export class AgentWatchDaemon {
         })
       }
 
+      const preTurnReplies =
+        params.platformReplies ?? (await readPendingPlatformReplies(turnSandboxDir))
+      suppressInternalReplyStage =
+        reason === 'platform_reply' &&
+        preTurnReplies.length > 0 &&
+        preTurnReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only')
+
       // 1b. Instant <1s Coordinator Receipt strictly AFTER claim + quota pass
-      await this.emitCoordinatorStage({
-        project: claimed.project,
-        stage: 'received',
-        replyToSeq: targetSeq,
-        summary: '已接收请求，正在整理上下文',
-        lane,
-        budget: turnBudget,
-      })
+      if (!suppressInternalReplyStage) {
+        await this.emitCoordinatorStage({
+          project: claimed.project,
+          stage: 'received',
+          replyToSeq: targetSeq,
+          summary: '已接收请求，正在整理上下文',
+          lane,
+          budget: turnBudget,
+        })
+      }
 
       // 2. Prepare Cloud-First workspace manifest (zero full-dir disk sync in cloud_mcp mode!)
       const prepared = await this.prepareTurnWorkspace(project.id, newCustomerEvents)
       const syncResult = prepared.syncResult
       turnSandboxDir = syncResult.sandboxDir
       turnTempDir = prepared.turnTempDir
+
+      // 2a. Snapshot durable pending Platform Support/Ops replies right at turn start (all turn reasons
+      // except bare `/compact` housekeeping, whose compactSeedPromptText bypasses buildFrontdeskPrompt
+      // and must NEVER mark unseen pending replies as consumed).
+      if (!compactSeedPromptText) {
+        injectedPlatformReplies = await readPendingPlatformReplies(syncResult.sandboxDir)
+        injectedReplyKeys = injectedPlatformReplies.map((r) => r.dedupeKey)
+        suppressInternalReplyStage =
+          reason === 'platform_reply' &&
+          injectedPlatformReplies.length > 0 &&
+          injectedPlatformReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only')
+      }
 
       // 2b. Prepare voice attachments (match across downloaded+skipped, transcode .webm/.mp4 -> .mp3)
       const voiceAttachments = await prepareVoiceAttachmentsForTurn({
@@ -3131,6 +3581,7 @@ export class AgentWatchDaemon {
             : null,
           voiceAttachments,
           handoffContext,
+          platformReplies: injectedPlatformReplies,
         })
         promptFile = path.join(syncResult.sandboxDir, FRONTDESK_PROMPT_FILENAME)
       } else {
@@ -3153,6 +3604,7 @@ export class AgentWatchDaemon {
             : null,
           voiceAttachments,
           handoffContext,
+          platformReplies: injectedPlatformReplies,
         })
         promptFile = path.join(syncResult.sandboxDir, WATCH_PROMPT_FILENAME)
       }
@@ -3184,17 +3636,19 @@ export class AgentWatchDaemon {
       )
 
       // 3c. Emit triaging receipt stage right before invoking Frontdesk runner
-      await this.emitCoordinatorStage({
-        project: claimed.project,
-        stage: 'triaging',
-        replyToSeq: targetSeq,
-        summary:
-          collaborationMode === 'swarm'
-            ? '正在唤醒专家团协同中枢…'
-            : '正在唤醒工作引擎…',
-        lane,
-        budget: turnBudget,
-      })
+      if (!suppressInternalReplyStage) {
+        await this.emitCoordinatorStage({
+          project: claimed.project,
+          stage: 'triaging',
+          replyToSeq: targetSeq,
+          summary:
+            collaborationMode === 'swarm'
+              ? '正在唤醒专家团协同中枢…'
+              : '正在唤醒工作引擎…',
+          lane,
+          budget: turnBudget,
+        })
+      }
 
       // 4. Invoke AI CLI runner (using warm stream-json pool for `agy` Frontdesk when enabled).
       // Zero arbitrary wall-clock kill on active Frontdesk turns (`DEFAULT_FRONTDESK_TIMEOUT_MS = 0`);
@@ -3340,6 +3794,10 @@ export class AgentWatchDaemon {
         claimed.project
 
       if (ok) {
+        if (injectedReplyKeys.length > 0) {
+          await markPlatformRepliesConsumedAtomic(syncResult.sandboxDir, injectedReplyKeys)
+        }
+
         let safeHandledSeq = Math.max(state.lastHandledSeq, targetSeq)
         let sawAgentTextReplyAfterTarget = false
         try {
@@ -3483,16 +3941,18 @@ export class AgentWatchDaemon {
           }
 
           if (hasDispatch) {
-            await this.emitCoordinatorStage({
-              project: projectAfterUsage,
-              stage: 'dispatching',
-              replyToSeq: targetSeq,
-              summary: '已分派专才协同处理',
-              specialistCount: dispatchedCount,
-              waveId: dispatchedWaveId,
-              lane,
-            })
-          } else {
+            if (!suppressInternalReplyStage) {
+              await this.emitCoordinatorStage({
+                project: projectAfterUsage,
+                stage: 'dispatching',
+                replyToSeq: targetSeq,
+                summary: '已分派专才协同处理',
+                specialistCount: dispatchedCount,
+                waveId: dispatchedWaveId,
+                lane,
+              })
+            }
+          } else if (!suppressInternalReplyStage) {
             await this.emitCoordinatorStage({
               project: projectAfterUsage,
               stage: 'replying',
@@ -3513,7 +3973,7 @@ export class AgentWatchDaemon {
           } else {
             await this.maybeLaunchPendingWorker(projectAfterUsage, Date.now())
           }
-        } else {
+        } else if (!suppressInternalReplyStage) {
           await this.emitCoordinatorStage({
             project: projectAfterUsage,
             stage: 'replying',
@@ -3523,6 +3983,21 @@ export class AgentWatchDaemon {
           })
         }
       } else {
+        if (injectedReplyKeys.length > 0) {
+          const { dropped } = await recordPlatformReplyAttemptAtomic(
+            syncResult.sandboxDir,
+            injectedReplyKeys,
+          )
+          for (const item of dropped) {
+            this.log('ERROR', 'platform_reply_dropped_max_attempts', {
+              projectId: project.id,
+              signalId: item.signalId,
+              threadId: item.threadId,
+              dedupeKey: item.dedupeKey,
+              attempts: item.attempts,
+            })
+          }
+        }
         const errorText = redactSecrets(
           result.errorMessage ||
             result.stderrSummary ||
@@ -3586,6 +4061,21 @@ export class AgentWatchDaemon {
         err instanceof Error ? err.message : String(err),
         this.secretsToRedact,
       )
+      if (injectedReplyKeys.length > 0) {
+        const { dropped } = await recordPlatformReplyAttemptAtomic(
+          turnSandboxDir,
+          injectedReplyKeys,
+        ).catch(() => ({ dropped: [] as PendingPlatformReplyItem[] }))
+        for (const item of dropped) {
+          this.log('ERROR', 'platform_reply_dropped_max_attempts', {
+            projectId: project.id,
+            signalId: item.signalId,
+            threadId: item.threadId,
+            dedupeKey: item.dedupeKey,
+            attempts: item.attempts,
+          })
+        }
+      }
       this.recordRetryBackoff(this.frontdeskRetryState, project.id)
       this.log('ERROR', 'run_exception', {
         projectId: project.id,
@@ -5762,6 +6252,7 @@ export class AgentWatchDaemon {
 
     this.stopDrainMarkerPoller()
     this.sseEnabled = false
+    this.stopPlatformReplySseSubscription()
     this.clearAllAffinityWakeups()
     this.frontdeskPendingRecheck.clear()
     this.closeIdleSseSubscriptions()
@@ -5928,6 +6419,10 @@ export class AgentWatchDaemon {
 
     this.storeHeartbeat?.start()
     this.startDrainMarkerPoller()
+    if (this.sseEnabled) {
+      await this.ensurePlatformReplyCursorLoaded()
+      this.ensurePlatformReplySseSubscription()
+    }
 
     while (!this.stopping && !this.draining) {
       const marker = await this.checkDrainMarkerOnce()

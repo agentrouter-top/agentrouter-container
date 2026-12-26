@@ -344,7 +344,7 @@ export interface RunnerTurnRequest {
   promptFile: string
   promptText: string
   conversationId: string | null
-  reason: 'new_project' | 'customer_events' | 'studio_dispatch'
+  reason: 'new_project' | 'customer_events' | 'studio_dispatch' | 'platform_reply'
   lane?: WatchLane
   model?: string
   isolationProfileId?: string

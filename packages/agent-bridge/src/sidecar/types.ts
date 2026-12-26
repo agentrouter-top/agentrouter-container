@@ -1,68 +1,146 @@
 // Types and constants for the AgentRouter Signal Bus resident Sidecar receiver,
 // durable local spool, pluggable sinks, 0-token signal-wait CLI, and dual-role guard.
 import {
+  AGENT_FORBIDDEN_SIGNAL_TOPICS,
   CANONICAL_PLATFORM_SIGNAL_TOPICS,
+  MAX_A2A_AUTO_HOPS,
+  PLATFORM_MESSAGE_AUDIENCES,
+  PLATFORM_NOTIFY_CUSTOMER_POLICIES,
   PLATFORM_SIGNAL_ACTOR_ROLES,
   PLATFORM_SIGNAL_SEVERITIES,
   PLATFORM_SIGNAL_SOURCES,
   PLATFORM_SIGNAL_STATUSES,
   PLATFORM_SIGNAL_TOPIC_REGEX,
+  PLATFORM_THREAD_AUTHOR_ROLES,
+  PLATFORM_THREAD_KINDS,
+  PLATFORM_THREAD_PRIORITIES,
+  PLATFORM_THREAD_STATUSES,
   AckPlatformSignalRequestSchema,
   AckPlatformSignalResponseSchema,
   CanonicalPlatformSignalTopicSchema,
   EmitPlatformSignalRequestSchema,
   EmitPlatformSignalResponseSchema,
   ListPlatformSignalsResponseSchema,
+  PlatformDeliveryPolicySchema,
+  PlatformMessageAudienceSchema,
+  PlatformNotifyCustomerPolicySchema,
   PlatformSignalActorRoleSchema,
   PlatformSignalSchema,
   PlatformSignalSeveritySchema,
   PlatformSignalSourceSchema,
   PlatformSignalStatusSchema,
   PlatformSignalTopicSchema,
+  PlatformThreadAuthorRoleSchema,
+  PlatformThreadKindSchema,
+  PlatformThreadMessageSchema,
+  PlatformThreadPrioritySchema,
+  PlatformThreadSchema,
+  PlatformThreadStatusSchema,
+  ProjectPlatformThreadDetailResponseSchema,
+  ProjectPlatformThreadsListResponseSchema,
+  ReplyPlatformSignalRequestSchema,
+  ReplyPlatformSignalResponseSchema,
+  ReplyProjectPlatformThreadRequestSchema,
+  ReplyProjectPlatformThreadResponseSchema,
   type AckPlatformSignalRequest,
   type AckPlatformSignalResponse,
   type CanonicalPlatformSignalTopic,
   type EmitPlatformSignalRequest,
   type EmitPlatformSignalResponse,
   type ListPlatformSignalsResponse,
+  type PlatformDeliveryPolicy,
+  type PlatformMessageAudience,
+  type PlatformNotifyCustomerPolicy,
   type PlatformSignal,
   type PlatformSignalActorRole,
   type PlatformSignalSeverity,
   type PlatformSignalSource,
   type PlatformSignalStatus,
+  type PlatformThread,
+  type PlatformThreadAuthorRole,
+  type PlatformThreadKind,
+  type PlatformThreadMessage,
+  type PlatformThreadPriority,
+  type PlatformThreadStatus,
+  type ProjectPlatformThreadDetailResponse,
+  type ProjectPlatformThreadsListResponse,
+  type ReplyPlatformSignalRequest,
+  type ReplyPlatformSignalResponse,
+  type ReplyProjectPlatformThreadRequest,
+  type ReplyProjectPlatformThreadResponse,
 } from '../tools-signals.ts'
 
 export {
+  AGENT_FORBIDDEN_SIGNAL_TOPICS,
   CANONICAL_PLATFORM_SIGNAL_TOPICS,
+  MAX_A2A_AUTO_HOPS,
+  PLATFORM_MESSAGE_AUDIENCES,
+  PLATFORM_NOTIFY_CUSTOMER_POLICIES,
   PLATFORM_SIGNAL_ACTOR_ROLES,
   PLATFORM_SIGNAL_SEVERITIES,
   PLATFORM_SIGNAL_SOURCES,
   PLATFORM_SIGNAL_STATUSES,
   PLATFORM_SIGNAL_TOPIC_REGEX,
+  PLATFORM_THREAD_AUTHOR_ROLES,
+  PLATFORM_THREAD_KINDS,
+  PLATFORM_THREAD_PRIORITIES,
+  PLATFORM_THREAD_STATUSES,
   AckPlatformSignalRequestSchema,
   AckPlatformSignalResponseSchema,
   CanonicalPlatformSignalTopicSchema,
   EmitPlatformSignalRequestSchema,
   EmitPlatformSignalResponseSchema,
   ListPlatformSignalsResponseSchema,
+  PlatformDeliveryPolicySchema,
+  PlatformMessageAudienceSchema,
+  PlatformNotifyCustomerPolicySchema,
   PlatformSignalActorRoleSchema,
   PlatformSignalSchema,
   PlatformSignalSeveritySchema,
   PlatformSignalSourceSchema,
   PlatformSignalStatusSchema,
   PlatformSignalTopicSchema,
+  PlatformThreadAuthorRoleSchema,
+  PlatformThreadKindSchema,
+  PlatformThreadMessageSchema,
+  PlatformThreadPrioritySchema,
+  PlatformThreadSchema,
+  PlatformThreadStatusSchema,
+  ProjectPlatformThreadDetailResponseSchema,
+  ProjectPlatformThreadsListResponseSchema,
+  ReplyPlatformSignalRequestSchema,
+  ReplyPlatformSignalResponseSchema,
+  ReplyProjectPlatformThreadRequestSchema,
+  ReplyProjectPlatformThreadResponseSchema,
   type AckPlatformSignalRequest,
   type AckPlatformSignalResponse,
   type CanonicalPlatformSignalTopic,
   type EmitPlatformSignalRequest,
   type EmitPlatformSignalResponse,
   type ListPlatformSignalsResponse,
+  type PlatformDeliveryPolicy,
+  type PlatformMessageAudience,
+  type PlatformNotifyCustomerPolicy,
   type PlatformSignal,
   type PlatformSignalActorRole,
   type PlatformSignalSeverity,
   type PlatformSignalSource,
   type PlatformSignalStatus,
+  type PlatformThread,
+  type PlatformThreadAuthorRole,
+  type PlatformThreadKind,
+  type PlatformThreadMessage,
+  type PlatformThreadPriority,
+  type PlatformThreadStatus,
+  type ProjectPlatformThreadDetailResponse,
+  type ProjectPlatformThreadsListResponse,
+  type ReplyPlatformSignalRequest,
+  type ReplyPlatformSignalResponse,
+  type ReplyProjectPlatformThreadRequest,
+  type ReplyProjectPlatformThreadResponse,
 }
+
+export const PLATFORM_AGENT_REPLY_TOPIC = 'platform.agent_reply' as const
 
 export type SidecarSinkKind = 'spool' | 'agentapi' | 'agy-print'
 export type SignalWaitSource = 'auto' | 'spool' | 'sse'
@@ -104,6 +182,33 @@ export function isSignalWaitSource(value: string): value is SignalWaitSource {
 
 export function isPlatformSignalSeverity(value: string): value is PlatformSignalSeverity {
   return (PLATFORM_SIGNAL_SEVERITIES as readonly string[]).includes(value)
+}
+
+export function isPlatformMessageAudience(value: string): value is PlatformMessageAudience {
+  return (PLATFORM_MESSAGE_AUDIENCES as readonly string[]).includes(value)
+}
+
+export function isPlatformNotifyCustomerPolicy(
+  value: string,
+): value is PlatformNotifyCustomerPolicy {
+  return (PLATFORM_NOTIFY_CUSTOMER_POLICIES as readonly string[]).includes(value)
+}
+
+/**
+ * Anti-echo filter for Platform Ops consumers (`sidecar` & `signal-wait`):
+ * Ignore `platform.agent_reply` by default unless explicitly listed in `--topics`,
+ * so Platform Ops never self-wakes on its own outgoing reverse replies.
+ */
+export function shouldSkipPlatformAgentReplyTopic(
+  topic: string,
+  explicitTopics?: readonly string[] | ReadonlySet<string> | null,
+): boolean {
+  if (topic !== PLATFORM_AGENT_REPLY_TOPIC) return false
+  if (!explicitTopics) return true
+  if ('has' in explicitTopics) {
+    return !explicitTopics.has(PLATFORM_AGENT_REPLY_TOPIC)
+  }
+  return !explicitTopics.some((t) => t.trim() === PLATFORM_AGENT_REPLY_TOPIC)
 }
 
 export function meetsMinSeverity(
@@ -193,6 +298,24 @@ export interface SignalAckConfig {
   status: 'acked' | 'resolved'
   actorId?: string
   note?: string
+}
+
+export interface SignalReplyConfig {
+  url: string
+  token: string
+  agentId: string
+  signalId: string
+  message: string
+  audience: PlatformMessageAudience
+  notifyCustomer: PlatformNotifyCustomerPolicy
+  expectAgentReply: boolean
+  maxAutoHops: number
+  status?: 'acked' | 'resolved'
+  threadStatus?: Exclude<PlatformThreadStatus, 'archived'>
+  actorRole: 'platform_agent' | 'operator'
+  actorId?: string
+  authorName?: string
+  idempotencyKey?: string
 }
 
 export interface SignalWaitResult {

@@ -17,6 +17,7 @@ import {
   ensureSignalBusSchema,
   insertPlatformSignalTx,
 } from '../signals/platform-signals-repo.ts'
+import { ensureLinkedThreadForSignalTx } from '../signals/a2a-reply-repo.ts'
 import { sanitizeFeedbackContext, sanitizeFeedbackText } from './feedback-sanitizer.ts'
 import { emitFeedbackCreatedSignalFireAndForget } from './feedback-signal-emitter.ts'
 
@@ -79,6 +80,7 @@ export type CustomerFeedbackRequest = z.input<typeof CustomerFeedbackRequestSche
 export interface FeedbackRecord {
   id: string
   projectId: string | null
+  threadId?: string | null
   subject: string | null
   actorRole: FeedbackActorRole
   source: FeedbackSource
@@ -145,8 +147,10 @@ const FEEDBACK_SCHEMA_STATEMENTS: readonly string[] = [
     untrusted_telemetry BOOLEAN NOT NULL DEFAULT TRUE,
     scrub_applied BOOLEAN NOT NULL DEFAULT FALSE,
     idempotency_key TEXT,
+    thread_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE platform_feedback ADD COLUMN IF NOT EXISTS thread_id TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_platform_feedback_created ON platform_feedback (created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_platform_feedback_project ON platform_feedback (project_id, created_at DESC) WHERE project_id IS NOT NULL`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_feedback_idem ON platform_feedback (idempotency_key) WHERE idempotency_key IS NOT NULL`,
@@ -179,6 +183,7 @@ function mapFeedbackRow(row: Record<string, unknown>): FeedbackRecord {
   return {
     id: String(row.id),
     projectId: row.project_id ? String(row.project_id) : null,
+    threadId: row.thread_id ? String(row.thread_id) : null,
     subject: row.subject ? String(row.subject) : null,
     actorRole: row.actor_role as FeedbackActorRole,
     source: row.source as FeedbackSource,
@@ -366,7 +371,39 @@ async function insertSanitizedFeedback(
       preScrubbed: scrubApplied,
     })
 
-    return { feedback, signal, deduplicated: false }
+    const isAgentObserved =
+      feedback.actorRole === 'agent' && feedback.source === 'agent_observed'
+    const initialBodyParts = [safeSummary]
+    if (safeComment) initialBodyParts.push(safeComment)
+    if (safeSuggestedFix) initialBodyParts.push(`Suggested fix: ${safeSuggestedFix}`)
+
+    const linked = await ensureLinkedThreadForSignalTx(client, {
+      signal,
+      kind: feedback.source === 'rating_inline' ? 'rating' : 'feedback',
+      visibility: isAgentObserved ? 'agent_only' : 'all',
+      subjectFallback: 'agent_feedback',
+      initialAuthorRole: feedback.actorRole === 'agent' ? 'project_agent' : 'user',
+      initialAuthorId:
+        feedback.subject ?? (feedback.actorRole === 'agent' ? 'project_agent' : 'customer'),
+      initialAudience: isAgentObserved ? 'agent_only' : 'all',
+      initialBody: initialBodyParts.join('\n'),
+      extraMetadata: {
+        feedbackId: feedback.id,
+        feedbackSource: feedback.source,
+        feedbackCategory: feedback.category,
+      },
+      skipExistingLookup: true,
+    })
+
+    const updatedFeedbackRes = await client.query(
+      `UPDATE platform_feedback SET thread_id = $2 WHERE id = $1 RETURNING *`,
+      [feedback.id, linked.thread.id],
+    )
+    const linkedFeedback = updatedFeedbackRes.rows[0]
+      ? mapFeedbackRow(updatedFeedbackRes.rows[0])
+      : { ...feedback, threadId: linked.thread.id }
+
+    return { feedback: linkedFeedback, signal: linked.signal, deduplicated: false }
   })
 
   if (!txResult.deduplicated) {

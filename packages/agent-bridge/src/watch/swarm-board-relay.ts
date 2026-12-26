@@ -1894,6 +1894,10 @@ export function translateToolCallToCustomerLabel(
   if (raw === 'container_post_team_event') return '正在同步团队协作进度…'
   if (raw === 'container_canvas_focus') return '正在定位左侧文档预览…'
   if (raw === 'container_report_feedback') return '正在提交改进反馈…'
+  if (raw === 'container_read_platform_thread') return '正在核对平台支持进度…'
+  if (raw === 'container_reply_platform_thread' || raw === 'container_emit_signal') {
+    return '正在同步平台支持信息…'
+  }
   if (raw === 'send_message' || raw === 'message_subagent') return '正在联络后台专才…'
   if (
     raw === 'swarm_wait' ||

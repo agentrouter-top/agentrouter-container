@@ -17,7 +17,11 @@ import {
   AgentSignalSidecar,
   DEFAULT_SIDECAR_AGENTAPI_MODEL,
   DEFAULT_WAIT_COALESCE_MS,
+  MAX_A2A_AUTO_HOPS,
   executeSignalAck,
+  executeSignalReply,
+  isPlatformMessageAudience,
+  isPlatformNotifyCustomerPolicy,
   isPlatformSignalSeverity,
   isSidecarSinkKind,
   isSignalWaitSource,
@@ -27,6 +31,7 @@ import {
   type SidecarConfig,
   type SidecarSinkKind,
   type SignalAckConfig,
+  type SignalReplyConfig,
   type SignalWaitConfig,
   type SignalWaitSource,
 } from './sidecar/index.ts'
@@ -83,6 +88,7 @@ export type ParsedCliArgs =
   | { mode: 'sidecar'; config: SidecarConfig }
   | { mode: 'signal-wait'; config: SignalWaitConfig }
   | { mode: 'signal-ack'; config: SignalAckConfig }
+  | { mode: 'signal-reply'; config: SignalReplyConfig }
   | { mode: 'help' }
   | { mode: 'version' }
 
@@ -96,6 +102,7 @@ Subcommands:
   sidecar                              Run the resident Signal Bus SSE receiver daemon (spool / agentapi / agy-print)
   signal-wait                          0-token blocking waiter for unread platform signals (spool or SSE)
   signal-ack <signalId>                Acknowledge or resolve a platform signal (POST /api/bridge/v1/signals/:id/ack)
+  signal-reply <signalId>              Reply to a platform signal & deliver <platform_ops_reply> to Project Frontdesk
 
 Core environment variables (or CLI flags):
   AR_BRIDGE_URL   / --url <url>        Base URL of the Business Container (required)
@@ -123,8 +130,21 @@ Sidecar & Signal CLI options:
   --source <auto|spool|sse>            Signal source for signal-wait (default: auto)
   --after-seq <n>                      Explicit starting seq for signal-wait
   --coalesce-ms <ms>                   Batch coalesce window for signal-wait (default: ${DEFAULT_WAIT_COALESCE_MS})
-  --status <acked|resolved>            Ack status for signal-ack (default: acked)
+  --status <acked|resolved>            Ack/source signal status for signal-ack / signal-reply
   --note <text>                        Optional note for signal-ack
+  --message, -m <text>                 Reply text for signal-reply (required, 1..4000 chars)
+  --audience <agent_only|user_visible|all>
+                                       Message visibility for signal-reply (default: agent_only)
+  --notify-customer <when_idle|next_turn|internal_only>
+                                       Frontdesk delivery policy for signal-reply (default: next_turn)
+  --expect-reply                       Set deliveryPolicy.expectAgentReply=true (default: false)
+  --max-auto-hops <1..3>               Max A2A auto-reply hops for signal-reply (default: 3, max: 3)
+  --thread-status <open|awaiting_user|awaiting_platform|resolved>
+                                       Optional thread status override for signal-reply
+  --actor-role <platform_agent|operator>
+                                       Author role for signal-reply (default: platform_agent)
+  --author-name <name>                 Optional display author name for signal-reply
+  --idempotency-key <key>              Optional client-side dedup key for signal-reply
 
 Watch mode environment variables (or CLI flags):
   AR_WATCH_MODE   / --mode <dual|single>
@@ -219,7 +239,8 @@ export function parseCliArgs(
   argv: string[],
   env: Record<string, string | undefined> = process.env,
 ): ParsedCliArgs {
-  let subcommand: 'mcp' | 'watch' | 'sidecar' | 'signal-wait' | 'signal-ack' = 'mcp'
+  let subcommand: 'mcp' | 'watch' | 'sidecar' | 'signal-wait' | 'signal-ack' | 'signal-reply' =
+    'mcp'
   let startIdx = 0
 
   if (argv[0] === 'watch') {
@@ -236,6 +257,9 @@ export function parseCliArgs(
     startIdx = 1
   } else if (argv[0] === 'signal-ack') {
     subcommand = 'signal-ack'
+    startIdx = 1
+  } else if (argv[0] === 'signal-reply') {
+    subcommand = 'signal-reply'
     startIdx = 1
   }
 
@@ -272,8 +296,18 @@ export function parseCliArgs(
   let includeLocalHooks = false
   let ackSignalId: string | undefined
   let ackStatusRaw = 'acked'
+  let replyStatusRaw: string | undefined
   let ackActorId: string | undefined
   let ackNote: string | undefined
+  let replyMessage: string | undefined
+  let replyAudienceRaw = 'agent_only'
+  let replyNotifyCustomerRaw = 'next_turn'
+  let replyExpectAgentReply = false
+  let replyMaxAutoHops = MAX_A2A_AUTO_HOPS
+  let replyThreadStatusRaw: string | undefined
+  let replyActorRoleRaw = 'platform_agent'
+  let replyAuthorName: string | undefined
+  let replyIdempotencyKey: string | undefined
 
   let watchModeRaw = env.AR_WATCH_MODE ?? 'dual'
   let workspaceModeRaw = env.AR_WATCH_WORKSPACE_MODE ?? 'cloud_mcp'
@@ -448,13 +482,33 @@ export function parseCliArgs(
       coalesceMs = Math.max(0, parseIntArg(argv[++i], DEFAULT_WAIT_COALESCE_MS, '--coalesce-ms'))
     } else if (arg === '--include-local-hooks') {
       includeLocalHooks = true
-    } else if (arg === '--status' && argv[i + 1]) {
-      ackStatusRaw = argv[++i]!
-    } else if (arg === '--actor-id' && argv[i + 1]) {
+    } else if (arg === '--status' && i + 1 < argv.length) {
+      const nextStatus = argv[++i]!
+      ackStatusRaw = nextStatus
+      replyStatusRaw = nextStatus
+    } else if (arg === '--actor-id' && i + 1 < argv.length) {
       ackActorId = argv[++i]!.trim() || undefined
-    } else if (arg === '--note' && argv[i + 1]) {
+    } else if (arg === '--note' && i + 1 < argv.length) {
       ackNote = argv[++i]!
-    } else if ((arg === '--signal-id' || arg === '--id') && argv[i + 1]) {
+    } else if ((arg === '--message' || arg === '-m') && i + 1 < argv.length) {
+      replyMessage = argv[++i]!
+    } else if (arg === '--audience' && i + 1 < argv.length) {
+      replyAudienceRaw = argv[++i]!
+    } else if (arg === '--notify-customer' && i + 1 < argv.length) {
+      replyNotifyCustomerRaw = argv[++i]!
+    } else if (arg === '--expect-reply') {
+      replyExpectAgentReply = true
+    } else if (arg === '--max-auto-hops' && i + 1 < argv.length) {
+      replyMaxAutoHops = parseIntArg(argv[++i], MAX_A2A_AUTO_HOPS, '--max-auto-hops')
+    } else if (arg === '--thread-status' && i + 1 < argv.length) {
+      replyThreadStatusRaw = argv[++i]!
+    } else if (arg === '--actor-role' && i + 1 < argv.length) {
+      replyActorRoleRaw = argv[++i]!
+    } else if (arg === '--author-name' && i + 1 < argv.length) {
+      replyAuthorName = argv[++i]!
+    } else if (arg === '--idempotency-key' && i + 1 < argv.length) {
+      replyIdempotencyKey = argv[++i]!
+    } else if ((arg === '--signal-id' || arg === '--id') && i + 1 < argv.length) {
       ackSignalId = argv[++i]!.trim() || undefined
     } else if (arg === '--frontdesk-timeout-ms' && argv[i + 1]) {
       frontdeskTimeoutMs = parseIntArg(
@@ -544,7 +598,12 @@ export function parseCliArgs(
         30_000,
         '--store-heartbeat-interval-ms',
       )
-    } else if (subcommand === 'signal-ack' && arg && !arg.startsWith('-') && !ackSignalId) {
+    } else if (
+      (subcommand === 'signal-ack' || subcommand === 'signal-reply') &&
+      arg &&
+      !arg.startsWith('-') &&
+      !ackSignalId
+    ) {
       ackSignalId = arg.trim()
     }
   }
@@ -655,6 +714,98 @@ export function parseCliArgs(
         status,
         actorId: ackActorId,
         note: ackNote,
+      },
+    }
+  }
+
+  if (subcommand === 'signal-reply') {
+    if (!ackSignalId) {
+      throw new Error(
+        'Missing signalId. Usage: agentrouter-bridge signal-reply <signalId> --message "<text>" [--audience agent_only|user_visible|all] [--notify-customer when_idle|next_turn|internal_only]',
+      )
+    }
+    if (!url) {
+      throw new Error('Missing AR_BRIDGE_URL (or --url). Run with --help for usage.')
+    }
+    if (!token) {
+      throw new Error('Missing AR_BRIDGE_TOKEN (or --token). Run with --help for usage.')
+    }
+    const trimmedMessage = (replyMessage ?? '').trim()
+    if (!trimmedMessage) {
+      throw new Error('Missing or empty --message (-m). Reply text (1..4000 chars) is required.')
+    }
+    if (trimmedMessage.length > 4000) {
+      throw new Error('--message exceeds maximum length of 4000 characters.')
+    }
+    const audience = replyAudienceRaw.trim().toLowerCase()
+    if (!isPlatformMessageAudience(audience)) {
+      throw new Error(
+        `Unsupported --audience "${replyAudienceRaw}". Expected one of: agent_only, user_visible, all.`,
+      )
+    }
+    const notifyCustomer = replyNotifyCustomerRaw.trim().toLowerCase()
+    if (!isPlatformNotifyCustomerPolicy(notifyCustomer)) {
+      throw new Error(
+        `Unsupported --notify-customer "${replyNotifyCustomerRaw}". Expected one of: when_idle, next_turn, internal_only.`,
+      )
+    }
+    if (replyMaxAutoHops < 1 || replyMaxAutoHops > MAX_A2A_AUTO_HOPS) {
+      throw new Error(
+        `Invalid --max-auto-hops "${replyMaxAutoHops}". Expected an integer between 1 and ${MAX_A2A_AUTO_HOPS}.`,
+      )
+    }
+    let status: 'acked' | 'resolved' | undefined
+    if (replyStatusRaw !== undefined) {
+      const normalizedStatus = replyStatusRaw.trim().toLowerCase()
+      if (normalizedStatus !== 'acked' && normalizedStatus !== 'resolved') {
+        throw new Error(`Unsupported --status "${replyStatusRaw}". Expected acked or resolved.`)
+      }
+      status = normalizedStatus
+    }
+    let threadStatus: 'open' | 'awaiting_user' | 'awaiting_platform' | 'resolved' | undefined
+    if (replyThreadStatusRaw !== undefined) {
+      const normalizedTs = replyThreadStatusRaw.trim().toLowerCase()
+      if (
+        normalizedTs !== 'open' &&
+        normalizedTs !== 'awaiting_user' &&
+        normalizedTs !== 'awaiting_platform' &&
+        normalizedTs !== 'resolved'
+      ) {
+        throw new Error(
+          `Unsupported --thread-status "${replyThreadStatusRaw}". Expected one of: open, awaiting_user, awaiting_platform, resolved.`,
+        )
+      }
+      threadStatus = normalizedTs
+    }
+    const actorRole = replyActorRoleRaw.trim().toLowerCase()
+    if (actorRole !== 'platform_agent' && actorRole !== 'operator') {
+      throw new Error(
+        `Unsupported --actor-role "${replyActorRoleRaw}". Expected platform_agent or operator.`,
+      )
+    }
+    const normalizedAuthorName = replyAuthorName?.trim() || undefined
+    const normalizedIdempotencyKey = replyIdempotencyKey?.trim() || undefined
+    if (normalizedIdempotencyKey && normalizedIdempotencyKey.length > 128) {
+      throw new Error('--idempotency-key exceeds maximum length of 128 characters.')
+    }
+    return {
+      mode: 'signal-reply',
+      config: {
+        url,
+        token,
+        agentId,
+        signalId: ackSignalId,
+        message: trimmedMessage,
+        audience,
+        notifyCustomer,
+        expectAgentReply: replyExpectAgentReply,
+        maxAutoHops: replyMaxAutoHops,
+        ...(status ? { status } : {}),
+        ...(threadStatus ? { threadStatus } : {}),
+        actorRole,
+        actorId: ackActorId,
+        ...(normalizedAuthorName ? { authorName: normalizedAuthorName } : {}),
+        ...(normalizedIdempotencyKey ? { idempotencyKey: normalizedIdempotencyKey } : {}),
       },
     }
   }
@@ -916,6 +1067,12 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
 
   if (parsed.mode === 'signal-ack') {
     const result = await executeSignalAck(parsed.config)
+    process.stdout.write(`${JSON.stringify(result)}\n`)
+    return
+  }
+
+  if (parsed.mode === 'signal-reply') {
+    const result = await executeSignalReply(parsed.config)
     process.stdout.write(`${JSON.stringify(result)}\n`)
     return
   }

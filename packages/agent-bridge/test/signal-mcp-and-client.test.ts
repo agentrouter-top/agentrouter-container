@@ -347,7 +347,7 @@ describe('Signal Bus v1 MCP Tool (`container_emit_signal`) & AgentBridgeClient S
     })
 
     expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(26)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(28)
 
     const mcp = createMcpHarness(tools)
     cleanups.push(() => mcp.close())

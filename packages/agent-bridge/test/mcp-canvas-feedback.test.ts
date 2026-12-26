@@ -237,7 +237,7 @@ describe('Agent Bridge MCP — container_canvas_focus & container_report_feedbac
     })
 
     expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(26)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(28)
 
     const mcp = createMcpHarness(tools)
     cleanups.push(() => mcp.close())

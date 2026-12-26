@@ -8,6 +8,7 @@ import { z } from 'zod'
 export const CANONICAL_PLATFORM_SIGNAL_TOPICS = [
   'user.feedback',
   'platform.thread_message',
+  'platform.agent_reply',
   'owner.iteration_request',
   'ops.supply_alert',
   'project.lifecycle',
@@ -42,6 +43,7 @@ export const PLATFORM_SIGNAL_SOURCES = [
   'thread_ui',
   'owner_ui',
   'agent_mcp',
+  'bridge_cli',
   'webhook_intake',
   'agy_hook',
   'system',
@@ -156,12 +158,35 @@ export type PlatformThreadStatus = z.infer<typeof PlatformThreadStatusSchema>
 
 export const PLATFORM_THREAD_AUTHOR_ROLES = [
   'user',
+  'project_agent',
   'platform_agent',
   'operator',
   'system',
 ] as const
 export const PlatformThreadAuthorRoleSchema = z.enum(PLATFORM_THREAD_AUTHOR_ROLES)
 export type PlatformThreadAuthorRole = z.infer<typeof PlatformThreadAuthorRoleSchema>
+
+export const PLATFORM_MESSAGE_AUDIENCES = ['all', 'user_visible', 'agent_only'] as const
+export const PlatformMessageAudienceSchema = z.enum(PLATFORM_MESSAGE_AUDIENCES)
+export type PlatformMessageAudience = z.infer<typeof PlatformMessageAudienceSchema>
+
+export const PLATFORM_NOTIFY_CUSTOMER_POLICIES = [
+  'when_idle',
+  'next_turn',
+  'internal_only',
+] as const
+export const PlatformNotifyCustomerPolicySchema = z.enum(PLATFORM_NOTIFY_CUSTOMER_POLICIES)
+export type PlatformNotifyCustomerPolicy = z.infer<typeof PlatformNotifyCustomerPolicySchema>
+
+export const MAX_A2A_AUTO_HOPS = 3
+
+export const PlatformDeliveryPolicySchema = z.object({
+  notifyCustomer: PlatformNotifyCustomerPolicySchema.default('next_turn'),
+  expectAgentReply: z.boolean().default(false),
+  hopCount: z.number().int().nonnegative().max(100).default(0),
+  maxAutoHops: z.number().int().min(1).max(MAX_A2A_AUTO_HOPS).default(MAX_A2A_AUTO_HOPS),
+})
+export type PlatformDeliveryPolicy = z.infer<typeof PlatformDeliveryPolicySchema>
 
 export const PLATFORM_THREAD_PRIORITIES = ['critical', 'high', 'medium', 'low'] as const
 export const PlatformThreadPrioritySchema = z.enum(PLATFORM_THREAD_PRIORITIES)
@@ -379,8 +404,10 @@ export const PlatformThreadMessageSchema = z.object({
   authorRole: PlatformThreadAuthorRoleSchema,
   authorId: z.string().min(1).max(128),
   authorName: z.string().max(128).nullable().default(null),
+  audience: PlatformMessageAudienceSchema.default('all'),
   body: z.string().max(4000),
   richBlocks: z.array(ThreadRichBlockSchema).max(16).default([]),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   signalId: z.string().min(1).max(64).nullable().default(null),
   untrustedTelemetry: z.literal(true),
   scrubApplied: z.boolean().default(false),
@@ -420,6 +447,9 @@ export const PostPlatformThreadMessageRequestSchema = z
     richBlocks: z.array(ThreadRichBlockSchema).max(16).default([]),
     authorRole: PlatformThreadAuthorRoleSchema.optional(),
     authorName: z.string().trim().max(128).optional(),
+    audience: PlatformMessageAudienceSchema.optional(),
+    notifyProjectAgent: z.boolean().optional(),
+    deliveryPolicy: PlatformDeliveryPolicySchema.partial().optional(),
     threadStatus: PlatformThreadStatusSchema.optional(),
     requestIteration: z.boolean().optional(),
     emitSignal: z.boolean().optional(),
@@ -462,4 +492,86 @@ export const ListPlatformThreadMessagesResponseSchema = z.object({
 })
 export type ListPlatformThreadMessagesResponse = z.infer<
   typeof ListPlatformThreadMessagesResponseSchema
+>
+
+// ---- Agent <-> Platform Bidirectional Dialogue (A2A Support & Co-Evolution Channel) ----------------------
+
+export const ReplyPlatformSignalRequestSchema = z.object({
+  message: z.string().trim().min(1).max(4000),
+  richBlocks: z.array(ThreadRichBlockSchema).max(16).default([]),
+  audience: PlatformMessageAudienceSchema.default('agent_only'),
+  notifyCustomer: PlatformNotifyCustomerPolicySchema.default('next_turn'),
+  expectAgentReply: z.boolean().default(false),
+  maxAutoHops: z.number().int().min(1).max(MAX_A2A_AUTO_HOPS).default(MAX_A2A_AUTO_HOPS),
+  status: z.enum(['acked', 'resolved']).optional(),
+  threadStatus: PlatformThreadStatusSchema.optional(),
+  actorRole: z.enum(['operator', 'platform_agent']).optional(),
+  actorId: z.string().trim().min(1).max(128).optional(),
+  authorName: z.string().trim().max(128).optional(),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
+})
+export type ReplyPlatformSignalRequest = z.input<typeof ReplyPlatformSignalRequestSchema>
+
+export const ReplyPlatformSignalResponseSchema = z.object({
+  ok: z.literal(true),
+  sourceSignal: PlatformSignalSchema,
+  sourceSignalChanged: z.boolean(),
+  thread: PlatformThreadSchema,
+  message: PlatformThreadMessageSchema,
+  replySignal: PlatformSignalSchema,
+  deduplicated: z.boolean().default(false),
+})
+export type ReplyPlatformSignalResponse = z.infer<typeof ReplyPlatformSignalResponseSchema>
+
+export const ReplyProjectPlatformThreadRequestSchema = z.object({
+  message: z.string().trim().min(1).max(4000),
+  evidence: z.record(z.string(), z.unknown()).optional(),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
+})
+export type ReplyProjectPlatformThreadRequest = z.input<
+  typeof ReplyProjectPlatformThreadRequestSchema
+>
+
+export const ReplyProjectPlatformThreadResponseSchema = z.object({
+  ok: z.literal(true),
+  thread: PlatformThreadSchema,
+  message: PlatformThreadMessageSchema,
+  signal: PlatformSignalSchema.nullable(),
+  hopCount: z.number().int().nonnegative(),
+  maxAutoHops: z.number().int().min(1).max(MAX_A2A_AUTO_HOPS),
+  remainingAutoHops: z.number().int().nonnegative(),
+  deduplicated: z.boolean().default(false),
+})
+export type ReplyProjectPlatformThreadResponse = z.infer<
+  typeof ReplyProjectPlatformThreadResponseSchema
+>
+
+export const ProjectPlatformThreadDetailResponseSchema = z.object({
+  ok: z.literal(true),
+  thread: PlatformThreadSchema,
+  messages: z.array(PlatformThreadMessageSchema),
+  lastSeq: z.number().int().nonnegative(),
+  hasMore: z.boolean().default(false),
+  hopCount: z.number().int().nonnegative(),
+  maxAutoHops: z.number().int().min(1).max(MAX_A2A_AUTO_HOPS),
+  remainingAutoHops: z.number().int().nonnegative(),
+  untrustedTelemetry: z.literal(true),
+})
+export type ProjectPlatformThreadDetailResponse = z.infer<
+  typeof ProjectPlatformThreadDetailResponseSchema
+>
+
+export const ProjectPlatformThreadsListResponseSchema = z.object({
+  ok: z.literal(true),
+  projectId: z.string().min(1).max(128),
+  threads: z.array(PlatformThreadSchema),
+  pagination: z.object({
+    limit: z.number().int().positive(),
+    offset: z.number().int().nonnegative(),
+    hasMore: z.boolean(),
+  }),
+  untrustedTelemetry: z.literal(true),
+})
+export type ProjectPlatformThreadsListResponse = z.infer<
+  typeof ProjectPlatformThreadsListResponseSchema
 >
