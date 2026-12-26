@@ -15,12 +15,14 @@ import {
   state,
 } from '../../modules/state.js'
 import {
+  buildBinaryFallbackCard,
+  buildEmptyA4Card,
   detectPreviewKind,
   el,
   findBestMatchingFile,
-  formatFileSize,
   getBasename,
   isNonTextBinaryFile,
+  isOfficePdfConvertible,
   isOoxmlDocx,
   selectPrimaryRigidA4Doc,
 } from './dom-utils.js'
@@ -32,6 +34,7 @@ import {
   mountV5PdfViewer,
   mountV5SpreadsheetViewer,
 } from './non-word-viewers.js'
+import { bindV5CanvasSelectionBridge } from './selection-actions.js'
 import { mountVersionHistoryPanel } from './version-history-panel.js'
 
 let docxBundlePromise = null
@@ -70,9 +73,24 @@ export function createV5CanvasController({
   let activeHandle = null
   let activeView = 'brief' // 'brief' | 'doc' | 'file' | 'versions' | 'swarm' | 'personal'
   let activeFile = null
+  let activeDownloadUrl = ''
   let lastSubbarMeta = 'README.md · 自动维护 · v0.1'
   let openSeq = 0
   let toastTimer = null
+
+  const selectionActions = bindV5CanvasSelectionBridge(viewportEl, {
+    apiClient,
+    dispatchEvent: dispatchSafeWindowEvent,
+    onShowToast: emitToast,
+    getContext: () => ({
+      projectId: resolveProjectId(),
+      file: activeFile,
+      space: state.activeSpace,
+      view: activeView,
+      downloadUrl: activeDownloadUrl,
+      activeHandle,
+    }),
+  })
 
   function resolveProjectId(overrideId = null) {
     return overrideId || getPreviewProjectId(state) || getChatProjectId(state) || null
@@ -110,6 +128,7 @@ export function createV5CanvasController({
     if (!msg) return
     if (typeof onShowToast === 'function') {
       onShowToast(msg, tone)
+      return
     }
     if (!toastEl) return
     toastEl.replaceChildren(el('div', { className: `v5-canvas-toast-pill is-${tone}`, text: String(msg) }))
@@ -121,6 +140,8 @@ export function createV5CanvasController({
   }
 
   function unmountActive() {
+    selectionActions?.dismiss?.()
+    activeDownloadUrl = ''
     if (activeHandle && typeof activeHandle.destroy === 'function') {
       try {
         activeHandle.destroy()
@@ -170,6 +191,7 @@ export function createV5CanvasController({
     if (isPersonal) {
       return {
         fetchBuffer: () => apiClient.fetchPersonalSpaceFileArrayBuffer(file.id),
+        fetchPreviewPdfBuffer: () => apiClient.fetchPersonalSpacePreviewPdfArrayBuffer(file.id),
         fetchText: () => apiClient.fetchPersonalSpaceFileText(file.id),
         downloadUrl: apiClient.buildPersonalSpaceContentUrl(file.id, { download: true }),
         spaceLabel: '个人空间',
@@ -177,6 +199,7 @@ export function createV5CanvasController({
     }
     return {
       fetchBuffer: () => apiClient.fetchFileArrayBuffer(projectId, file.id),
+      fetchPreviewPdfBuffer: () => apiClient.fetchFilePreviewPdfArrayBuffer(projectId, file.id),
       fetchText: () => apiClient.fetchFileText(projectId, file.id),
       downloadUrl: apiClient.buildFileDownloadUrl(projectId, file.id),
       spaceLabel: file?.area === 'deliverables' ? '交付成稿' : '工程仓库',
@@ -250,48 +273,53 @@ export function createV5CanvasController({
     return handle
   }
 
-  // ---- 2. Rigid Fixed-Size A4 Stacked Paper Sheets (`主文档`) ----
-  async function openRigidA4Doc(fileOrId = null, { projectId = null, page = null, section = null, highlight = null, markdownOverride = null } = {}) {
+  // ---- 2. Rigid Fixed-Size A4 Stacked Paper Sheets (`主文档` / Personal Space `.docx`) ----
+  async function openRigidA4Doc(
+    fileOrId = null,
+    { space = 'repo', projectId = null, page = null, section = null, highlight = null, markdownOverride = null } = {},
+  ) {
     if (destroyed || !viewportEl) return null
     const seq = ++openSeq
-    const pid = resolveProjectId(projectId)
-    const proj = resolveProjectObj(pid)
-    const repoFiles = resolveRepoFiles()
+    const resolvedSpace = space === 'personal' ? 'personal' : 'repo'
+    const pid = resolvedSpace === 'repo' ? resolveProjectId(projectId) : null
+    const proj = resolvedSpace === 'repo' ? resolveProjectObj(pid) : null
+    const pool = resolvedSpace === 'personal' ? resolvePersonalFiles() : resolveRepoFiles()
 
     let targetFile = null
     if (fileOrId && typeof fileOrId === 'object') {
       targetFile = fileOrId
     } else if (typeof fileOrId === 'string') {
-      targetFile = findBestMatchingFile(repoFiles, { fileId: fileOrId, path: fileOrId, basename: fileOrId })
-    } else {
-      targetFile = resolvePrimaryDocFile(repoFiles)
+      targetFile = findBestMatchingFile(pool, { fileId: fileOrId, path: fileOrId, basename: fileOrId })
+    } else if (resolvedSpace === 'repo') {
+      targetFile = resolvePrimaryDocFile(pool)
     }
 
     // Binary safety guard: NEVER fetchText() or render binary/spreadsheet/PDF/image files onto A4 sheets
     if (markdownOverride === null && targetFile && isNonTextBinaryFile(targetFile)) {
-      return openFile(targetFile, { space: 'repo', projectId: pid, page, section, highlight })
+      return openFile(targetFile, { space: resolvedSpace, projectId: pid, page, section, highlight })
     }
 
     unmountActive()
-    activeView = 'doc'
+    activeView = resolvedSpace === 'personal' ? 'file' : 'doc'
     activeFile = targetFile
-    setActiveSpace('repo')
-    setActiveLeftTab('doc')
+    setActiveSpace(resolvedSpace)
+    if (resolvedSpace === 'repo') setActiveLeftTab('doc')
 
     let markdown = markdownOverride !== null ? String(markdownOverride) : ''
     let docxBuffer = null
 
-    if (!markdown && targetFile?.id && pid) {
+    if (targetFile?.id && (resolvedSpace === 'personal' || pid)) {
       const kind = detectPreviewKind(targetFile)
-      const access = buildFileAccessors(targetFile, 'repo', pid)
-      if (isOoxmlDocx(targetFile)) {
+      const access = buildFileAccessors(targetFile, resolvedSpace, pid)
+      activeDownloadUrl = access.downloadUrl || ''
+      if (!markdown && isOoxmlDocx(targetFile)) {
         try {
           docxBuffer = await access.fetchBuffer()
         } catch {
           docxBuffer = null
         }
         if (destroyed || seq !== openSeq) return null
-      } else if (kind === 'markdown' || kind === 'code') {
+      } else if (!markdown && (kind === 'markdown' || kind === 'code')) {
         try {
           markdown = await access.fetchText()
         } catch {
@@ -306,25 +334,7 @@ export function createV5CanvasController({
       if (state.previewMasterDoc?.markdown) {
         markdown = String(state.previewMasterDoc.markdown)
       } else if (!targetFile) {
-        const emptyCard = el(
-          'div',
-          { className: 'v5-editorial-desk' },
-          el(
-            'div',
-            { className: 'v5-md-sheet v5-canvas-empty' },
-            el('h3', { className: 'v5-canvas-empty-title', text: '尚未生成主文档成稿' }),
-            el('p', {
-              className: 'v5-canvas-empty-sub',
-              text: '当前工程仓库尚无 Word（.docx）或 Markdown 主文档成稿。可向右侧主对话交代目标启动起草，或先在左侧目录查看已有参考附件。',
-            }),
-            el('button', {
-              type: 'button',
-              className: 'v5-hairline-btn',
-              text: '返回项目简报',
-              on: { click: () => void openBrief(pid) },
-            }),
-          ),
-        )
+        const emptyCard = buildEmptyA4Card(() => void openBrief(pid))
         viewportEl.replaceChildren(emptyCard)
         activeHandle = { el: emptyCard, destroy() {} }
         renderSubbarMeta('主文档 · 待起草', {
@@ -338,7 +348,10 @@ export function createV5CanvasController({
       }
     }
 
-    const versionLabel = targetFile?.version || proj?.latestVersion || state.activeReadme?.version || 'v0.1'
+    const versionLabel =
+      resolvedSpace === 'repo'
+        ? targetFile?.version || proj?.latestVersion || state.activeReadme?.version || 'v0.1'
+        : ''
     const handle = mountRigidA4Viewer(viewportEl, {
       filename: targetFile?.filename || proj?.primaryDocFilename || `${proj?.title || '主文档'}.docx`,
       docTitle: proj?.title || targetFile?.filename || '',
@@ -346,15 +359,15 @@ export function createV5CanvasController({
       markdown,
       docxArrayBuffer: docxBuffer,
       loadDocxPreview: lazyLoadDocxPreview,
-      annotations: resolveAnnotationsForFile(targetFile),
+      annotations: resolvedSpace === 'repo' ? resolveAnnotationsForFile(targetFile) : [],
       railCollapsed: Boolean(state.railCollapsed),
-      onOpenVersions: (ver) => void openVersions(pid, { initialVersionCode: ver }),
+      onOpenVersions: resolvedSpace === 'repo' ? (ver) => void openVersions(pid, { initialVersionCode: ver }) : null,
       onScaleChange: ({ pageCount } = {}) => {
         const count = Number(pageCount) || 1
-        renderSubbarMeta(`标准 A4 版式 · 共 ${count} 页`, {
-          showVersionsBtn: Boolean(pid),
-          versionLabel,
-        })
+        renderSubbarMeta(
+          resolvedSpace === 'personal' ? `个人空间 · A4 固定版式 · 共 ${count} 页` : `标准 A4 版式 · 共 ${count} 页`,
+          { showVersionsBtn: Boolean(pid && resolvedSpace === 'repo'), versionLabel },
+        )
       },
     })
 
@@ -364,10 +377,12 @@ export function createV5CanvasController({
     }
 
     activeHandle = handle
-    renderSubbarMeta(`标准 A4 版式 · 共 ${handle.getPageCount()} 页`, {
-      showVersionsBtn: Boolean(pid),
-      versionLabel,
-    })
+    renderSubbarMeta(
+      resolvedSpace === 'personal'
+        ? `个人空间 · A4 固定版式 · 共 ${handle.getPageCount()} 页`
+        : `标准 A4 版式 · 共 ${handle.getPageCount()} 页`,
+      { showVersionsBtn: Boolean(pid && resolvedSpace === 'repo'), versionLabel },
+    )
 
     if (page || section || highlight) {
       handle.focusTarget({ page, section, highlight })
@@ -400,8 +415,8 @@ export function createV5CanvasController({
     if (resolvedSpace === 'repo' && isReadme) {
       return openBrief(pid, { section })
     }
-    if (resolvedSpace === 'repo' && isOoxmlDocx(targetFile)) {
-      return openRigidA4Doc(targetFile, { projectId: pid, page, section, highlight })
+    if (isOoxmlDocx(targetFile)) {
+      return openRigidA4Doc(targetFile, { space: resolvedSpace, projectId: pid, page, section, highlight })
     }
 
     const seq = ++openSeq
@@ -423,9 +438,23 @@ export function createV5CanvasController({
     }
 
     const access = buildFileAccessors(targetFile, resolvedSpace, pid)
+    activeDownloadUrl = access.downloadUrl || ''
     let handle = null
 
-    if (kind === 'pdf') {
+    if (isOfficePdfConvertible(targetFile)) {
+      renderSubbarMeta(`${access.spaceLabel} · 正在转换排版预览…`)
+      handle = await mountV5PdfViewer(viewportEl, {
+        file: targetFile,
+        fetchBuffer: access.fetchPreviewPdfBuffer,
+        downloadUrl: access.downloadUrl,
+        initialPage: Number(page) || 1,
+        metaLabel: `${access.spaceLabel} · 在线版式预览`,
+        loadingLabel: '正在转换排版预览…',
+        fallbackHint: '文档在线转换服务暂未启用，请下载原件查看。',
+      })
+      const pgCount = handle.getPageCount()
+      renderSubbarMeta(pgCount > 0 ? `在线版式预览 · 共 ${pgCount} 页` : `${access.spaceLabel} · 原件下载`)
+    } else if (kind === 'pdf') {
       handle = await mountV5PdfViewer(viewportEl, {
         file: targetFile,
         fetchBuffer: access.fetchBuffer,
@@ -471,27 +500,7 @@ export function createV5CanvasController({
       })
       renderSubbarMeta(kind === 'markdown' ? 'Markdown · 排版阅读' : '源码预览 · 只读')
     } else {
-      const card = el(
-        'div',
-        { className: 'v5-reader-desk' },
-        el(
-          'div',
-          { className: 'v5-fallback-porcelain' },
-          el('h3', { className: 'v5-fallback-title', text: targetFile.filename || '未知文件' }),
-          el('p', {
-            className: 'v5-fallback-sub',
-            text: `${formatFileSize(targetFile.bytes)} · 该格式暂不支持在线预览，请下载原件查看。`,
-          }),
-          el('a', {
-            className: 'v5-hairline-btn',
-            href: access.downloadUrl,
-            target: '_blank',
-            rel: 'noopener noreferrer',
-            download: '',
-            text: '下载原文件',
-          }),
-        ),
-      )
+      const card = buildBinaryFallbackCard(targetFile, access.downloadUrl)
       viewportEl.replaceChildren(card)
       handle = { el: card, destroy() {} }
       renderSubbarMeta(`${access.spaceLabel} · 原件下载`)
@@ -637,70 +646,71 @@ export function createV5CanvasController({
   }
 
   // ---- Window Event Listeners (Decoupled from Right 40% Stream!) ----
-  const onCanvasFocusEvt = (e) => {
-    void handleCanvasFocus(e?.detail)
-  }
-
-  const onPreviewSpaceChangeEvt = (e) => {
-    const detail = e?.detail || {}
-    if (detail.space === 'personal') {
-      setActiveSpace('personal')
-      if (activeView !== 'file') {
-        activeView = 'personal'
-        renderSubbarMeta(`${resolvePersonalFiles().length} 份原件 · 跨项目通用`)
-      }
-      return
-    }
-    if (detail.space === 'repo') {
-      if (activeView === 'brief') {
-        void openBrief(detail.projectId)
-      } else if (activeView === 'versions') {
-        void openVersions(detail.projectId)
-      } else if (activeView === 'doc') {
-        void openRigidA4Doc(null, { projectId: detail.projectId })
-      }
-    }
-  }
-
-  const onRailToggleEvt = (e) => {
-    const collapsed = Boolean(e?.detail?.collapsed ?? state.railCollapsed)
-    state.railCollapsed = collapsed
-    activeHandle?.setRailCollapsed?.(collapsed)
-  }
-
-  const onOpenVersionsEvt = (e) => {
-    void openVersions(e?.detail?.projectId || null, {
-      initialVersionCode: e?.detail?.versionCode || e?.detail?.version || null,
-    })
-  }
-
-  const onOpenFileEvt = (e) => {
-    const detail = e?.detail || {}
-    void openFile(detail.file || detail.fileId || detail.path, {
-      space: detail.space || null,
-      projectId: detail.projectId || null,
-      page: detail.page || null,
-      section: detail.section || null,
-      highlight: detail.highlight || null,
-    })
-  }
-
-  const onSwitchLeftTabEvt = (e) => {
-    const tab = String(e?.detail?.tab || '').trim().toLowerCase()
-    const pid = e?.detail?.projectId || null
-    if (tab === 'brief') void openBrief(pid)
-    else if (tab === 'doc') void openRigidA4Doc(null, { projectId: pid })
-    else if (tab === 'versions') void openVersions(pid)
-    else if (tab === 'swarm') void handleCanvasFocus({ view: 'swarm', projectId: pid })
-  }
+  const winBindings = [
+    ['xuzhang:canvas-focus', (e) => { void handleCanvasFocus(e?.detail) }],
+    [
+      'xuzhang:preview-space-change',
+      (e) => {
+        const detail = e?.detail || {}
+        if (detail.space === 'personal') {
+          setActiveSpace('personal')
+          if (activeView !== 'file') {
+            activeView = 'personal'
+            renderSubbarMeta(`${resolvePersonalFiles().length} 份原件 · 跨项目通用`)
+          }
+          return
+        }
+        if (detail.space === 'repo') {
+          if (activeView === 'brief') void openBrief(detail.projectId)
+          else if (activeView === 'versions') void openVersions(detail.projectId)
+          else if (activeView === 'doc') void openRigidA4Doc(null, { projectId: detail.projectId })
+        }
+      },
+    ],
+    [
+      'xuzhang:rail-toggle',
+      (e) => {
+        const collapsed = Boolean(e?.detail?.collapsed ?? state.railCollapsed)
+        state.railCollapsed = collapsed
+        activeHandle?.setRailCollapsed?.(collapsed)
+      },
+    ],
+    [
+      'xuzhang:open-versions',
+      (e) => {
+        void openVersions(e?.detail?.projectId || null, {
+          initialVersionCode: e?.detail?.versionCode || e?.detail?.version || null,
+        })
+      },
+    ],
+    [
+      'xuzhang:open-file',
+      (e) => {
+        const d = e?.detail || {}
+        void openFile(d.file || d.fileId || d.path, {
+          space: d.space || null,
+          projectId: d.projectId || null,
+          page: d.page || null,
+          section: d.section || null,
+          highlight: d.highlight || null,
+        })
+      },
+    ],
+    [
+      'xuzhang:switch-left-tab',
+      (e) => {
+        const tab = String(e?.detail?.tab || '').trim().toLowerCase()
+        const pid = e?.detail?.projectId || null
+        if (tab === 'brief') void openBrief(pid)
+        else if (tab === 'doc') void openRigidA4Doc(null, { projectId: pid })
+        else if (tab === 'versions') void openVersions(pid)
+        else if (tab === 'swarm') void handleCanvasFocus({ view: 'swarm', projectId: pid })
+      },
+    ],
+  ]
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('xuzhang:canvas-focus', onCanvasFocusEvt)
-    window.addEventListener('xuzhang:preview-space-change', onPreviewSpaceChangeEvt)
-    window.addEventListener('xuzhang:rail-toggle', onRailToggleEvt)
-    window.addEventListener('xuzhang:open-versions', onOpenVersionsEvt)
-    window.addEventListener('xuzhang:open-file', onOpenFileEvt)
-    window.addEventListener('xuzhang:switch-left-tab', onSwitchLeftTabEvt)
+    for (const [evtName, fn] of winBindings) window.addEventListener(evtName, fn)
   }
 
   return {
@@ -715,25 +725,15 @@ export function createV5CanvasController({
       activeHandle?.setRailCollapsed?.(Boolean(collapsed))
     },
     getState() {
-      return {
-        view: activeView,
-        file: activeFile,
-        subbarMeta: lastSubbarMeta,
-        activeHandle,
-        rootEl,
-      }
+      return { view: activeView, file: activeFile, subbarMeta: lastSubbarMeta, activeHandle, rootEl }
     },
     destroy() {
       destroyed = true
       if (toastTimer) clearTimeout(toastTimer)
+      selectionActions?.destroy?.()
       unmountActive()
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('xuzhang:canvas-focus', onCanvasFocusEvt)
-        window.removeEventListener('xuzhang:preview-space-change', onPreviewSpaceChangeEvt)
-        window.removeEventListener('xuzhang:rail-toggle', onRailToggleEvt)
-        window.removeEventListener('xuzhang:open-versions', onOpenVersionsEvt)
-        window.removeEventListener('xuzhang:open-file', onOpenFileEvt)
-        window.removeEventListener('xuzhang:switch-left-tab', onSwitchLeftTabEvt)
+        for (const [evtName, fn] of winBindings) window.removeEventListener(evtName, fn)
       }
     },
   }

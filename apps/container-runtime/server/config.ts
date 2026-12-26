@@ -181,6 +181,9 @@ export interface RuntimeConfig {
   webDir: string
   maxUploadBytes: number
   maxProjectStorageBytes: number
+  officePreviewGotenbergUrl: string | null
+  officePreviewTimeoutMs: number
+  officePreviewMaxBytes: number
   ssePollIntervalMs: number
   sseKeepaliveIntervalMs: number
   shutdownPrestopDelayMs: number
@@ -1163,6 +1166,39 @@ export function loadRuntimeConfig(
   )
   const shutdownMaxDrainMs = parseNonNegCap('SHUTDOWN_MAX_DRAIN_MS', 15_000)
 
+  const rawGotenbergUrl = env.OFFICE_PREVIEW_GOTENBERG_URL?.trim().replace(/\/+$/, '') || null
+  let officePreviewGotenbergUrl: string | null = null
+  if (rawGotenbergUrl) {
+    let parsedGotenberg: URL
+    try {
+      parsedGotenberg = new URL(rawGotenbergUrl)
+    } catch {
+      throw new Error(`Invalid OFFICE_PREVIEW_GOTENBERG_URL: "${rawGotenbergUrl}"`)
+    }
+    if (parsedGotenberg.protocol !== 'http:' && parsedGotenberg.protocol !== 'https:') {
+      throw new Error(
+        `Invalid OFFICE_PREVIEW_GOTENBERG_URL protocol "${parsedGotenberg.protocol}" (expected http: or https:)`,
+      )
+    }
+    officePreviewGotenbergUrl = rawGotenbergUrl
+  }
+
+  const rawPreviewTimeout = parseOptionalEnvInt(env, 'OFFICE_PREVIEW_TIMEOUT_MS')
+  const officePreviewTimeoutMs = rawPreviewTimeout ?? 45_000
+  if (officePreviewTimeoutMs < 1_000 || officePreviewTimeoutMs > 300_000) {
+    throw new Error(
+      `Invalid OFFICE_PREVIEW_TIMEOUT_MS="${officePreviewTimeoutMs}" (expected integer 1000..300000)`,
+    )
+  }
+
+  const rawPreviewMaxBytes = parseOptionalEnvInt(env, 'OFFICE_PREVIEW_MAX_BYTES')
+  const officePreviewMaxBytes = rawPreviewMaxBytes ?? 40 * 1024 * 1024
+  if (officePreviewMaxBytes < 1024) {
+    throw new Error(
+      `Invalid OFFICE_PREVIEW_MAX_BYTES="${officePreviewMaxBytes}" (expected integer >= 1024)`,
+    )
+  }
+
   return {
     port,
     host,
@@ -1186,6 +1222,9 @@ export function loadRuntimeConfig(
     webDir,
     maxUploadBytes: Number.isFinite(maxUploadBytes) && maxUploadBytes > 0 ? maxUploadBytes : 104_857_600,
     maxProjectStorageBytes,
+    officePreviewGotenbergUrl,
+    officePreviewTimeoutMs,
+    officePreviewMaxBytes,
     ssePollIntervalMs: Math.max(100, Number(env.SSE_POLL_INTERVAL_MS ?? '1000')),
     sseKeepaliveIntervalMs: Math.max(1000, Number(env.SSE_KEEPALIVE_INTERVAL_MS ?? '15000')),
     shutdownPrestopDelayMs,

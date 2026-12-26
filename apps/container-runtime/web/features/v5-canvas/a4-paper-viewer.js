@@ -518,12 +518,54 @@ export function mountRigidA4Viewer(
     return true
   }
 
+  function syncMarginNotesDom() {
+    if (destroyed || rowRefs.length === 0) return
+    const pageModels = rowRefs.map((ref) => ({
+      pageNumber: ref.page.pageNumber,
+      blocks:
+        Array.isArray(ref.page.blocks) && ref.page.blocks.length > 0
+          ? ref.page.blocks
+          : [{ text: ref.pageEl?.textContent || '' }],
+    }))
+    const { notesByPage, totalNotes } = normalizeMarginNotes(activeAnnotations, pageModels)
+    let firstNotesShown = false
+
+    for (const ref of rowRefs) {
+      const pageNotes = notesByPage.get(ref.page.pageNumber) || []
+      if (totalNotes > 0) {
+        if (!ref.marginCol) {
+          ref.marginCol = el('aside', {
+            className: 'v5-a4-margin-col',
+            'aria-label': `第 ${ref.page.pageNumber} 页边注`,
+          })
+          ref.rowEl.appendChild(ref.marginCol)
+        }
+        const showKicker = pageNotes.length > 0 && !firstNotesShown
+        if (showKicker) firstNotesShown = true
+        renderMarginCol(ref.marginCol, pageNotes, ref, showKicker)
+      } else if (ref.marginCol) {
+        ref.marginCol.replaceChildren()
+        if (ref.marginCol.parentNode === ref.rowEl) {
+          ref.marginCol.parentNode.removeChild?.(ref.marginCol)
+        }
+        ref.marginCol = null
+      }
+    }
+
+    notesToggleBtn.textContent = `边注 · ${totalNotes}`
+  }
+
   return {
     el: shell,
     getScale: () => zoomScale,
     getZoomMode: () => zoomMode,
     getPageCount: () => rowRefs.length,
     getPageIndicator: () => pageIndEl.textContent,
+    getFullText: () =>
+      rowRefs
+        .map((r) => String(r.pageEl?.querySelector?.('.v5-a4-content')?.textContent || r.pageEl?.textContent || '').trim())
+        .filter(Boolean)
+        .join('\n\n'),
     applyScale,
     setRailCollapsed(collapsed) {
       isRailCollapsed = Boolean(collapsed)
@@ -532,9 +574,20 @@ export function mountRigidA4Viewer(
       if (railTimer) clearTimeout(railTimer)
       railTimer = setTimeout(() => applyScale(), 220)
     },
+    addAnnotation(ann) {
+      if (!ann || typeof ann !== 'object') return false
+      if (ann.id && activeAnnotations.some((existing) => existing?.id === ann.id)) {
+        activeAnnotations = activeAnnotations.map((existing) => (existing?.id === ann.id ? ann : existing))
+      } else {
+        activeAnnotations = [...activeAnnotations, ann]
+      }
+      syncMarginNotesDom()
+      applyScale()
+      return true
+    },
     setAnnotations(nextList) {
       activeAnnotations = Array.isArray(nextList) ? [...nextList] : []
-      buildPagesDom()
+      syncMarginNotesDom()
       applyScale()
     },
     focusTarget,

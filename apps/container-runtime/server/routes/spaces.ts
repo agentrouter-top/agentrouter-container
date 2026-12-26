@@ -7,6 +7,7 @@ import {
   sendJson,
   serveByteStreamWithRange,
   serveDocxExportResponse,
+  serveOfficePreviewPdfResponse,
   type CustomerRouteIdentity,
   type RouteContext,
 } from './helpers.ts'
@@ -156,6 +157,31 @@ export async function tryRouteCustomerSpacesAndVault(
       return true
     }
 
+    const projectPreviewPdfMatch = pathname.match(
+      /^\/api\/container\/v1\/projects\/([^/]+)\/files\/([^/]+)\/preview-pdf$/,
+    )
+    if ((method === 'GET' || method === 'HEAD') && projectPreviewPdfMatch) {
+      const projectId = decodePathParam(projectPreviewPdfMatch[1]!)
+      const fileId = decodePathParam(projectPreviewPdfMatch[2]!)
+      const { meta, bytes } = await store.getFileForDownload(projectId, fileId, customer.access)
+      await serveOfficePreviewPdfResponse(
+        res,
+        method,
+        config,
+        {
+          filename: meta.filename,
+          mimeType: meta.mimeType,
+          sha256: meta.sha256,
+        },
+        bytes,
+        (outBytes) =>
+          outBytes > 0
+            ? store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes })
+            : Promise.resolve(),
+      )
+      return true
+    }
+
     const sharedContentMatch = pathname.match(/^\/api\/container\/v1\/spaces\/shared\/files\/([^/]+)\/content$/)
     if ((method === 'GET' || method === 'HEAD') && sharedContentMatch) {
       const fileId = decodePathParam(sharedContentMatch[1]!)
@@ -165,6 +191,26 @@ export async function tryRouteCustomerSpacesAndVault(
         mimeType: meta.mimeType,
         sha256: meta.sha256,
       }, bytes)
+      return true
+    }
+
+    const sharedPreviewPdfMatch = pathname.match(
+      /^\/api\/container\/v1\/spaces\/shared\/files\/([^/]+)\/preview-pdf$/,
+    )
+    if ((method === 'GET' || method === 'HEAD') && sharedPreviewPdfMatch) {
+      const fileId = decodePathParam(sharedPreviewPdfMatch[1]!)
+      const { meta, bytes } = await store.getSpaceFileForCustomer(subject, fileId)
+      await serveOfficePreviewPdfResponse(
+        res,
+        method,
+        config,
+        {
+          filename: meta.filename,
+          mimeType: meta.mimeType,
+          sha256: meta.sha256,
+        },
+        bytes,
+      )
       return true
     }
 
