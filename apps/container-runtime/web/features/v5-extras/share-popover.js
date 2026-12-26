@@ -45,6 +45,7 @@ export function createSharePopoverController({
   let errorText = ''
   let shares = []
   let loadedProjectId = null
+  let lastRenderSig = ''
   // Raw share URL is returned ONCE on creation; cache per-session by shareId for instant re-copy
   const sessionUrlByShareId = new Map()
   let bound = false
@@ -408,17 +409,37 @@ export function createSharePopoverController({
   function render(targetAnchorEl = anchorHostEl) {
     const d = getDoc()
     if (!d || !targetAnchorEl) return null
+    const hostChanged = anchorHostEl !== targetAnchorEl
     anchorHostEl = targetAnchorEl
     bindGlobalListeners()
-    clearEl(anchorHostEl)
 
     const ctx = getProjectContext() || {}
-    if (!ctx.inRepo || !ctx.projectId) {
+    const visible = Boolean(ctx.inRepo && ctx.projectId)
+    if (!visible) {
       isOpen = false
+      const hideSig = 'hidden'
+      if (!hostChanged && lastRenderSig === hideSig && anchorHostEl.classList?.contains?.('is-hidden') && (!anchorHostEl.childNodes || anchorHostEl.childNodes.length === 0)) {
+        return null
+      }
+      lastRenderSig = hideSig
+      clearEl(anchorHostEl)
       anchorHostEl.classList?.add?.('is-hidden')
       return null
     }
 
+    const closedSig = `closed|${ctx.projectId}`
+    if (
+      !hostChanged &&
+      !isOpen &&
+      lastRenderSig === closedSig &&
+      !anchorHostEl.classList?.contains?.('is-hidden') &&
+      anchorHostEl.querySelector?.('#v5x-btn-share-trigger')
+    ) {
+      return anchorHostEl
+    }
+
+    lastRenderSig = isOpen ? `open|${ctx.projectId}|${scope}|${expiryKey}|${submitting ? 1 : 0}|${loadingShares ? 1 : 0}|${copiedFeedback ? 1 : 0}|${shares.length}|${errorText}` : closedSig
+    clearEl(anchorHostEl)
     anchorHostEl.classList?.remove?.('is-hidden')
     const triggerBtn = h('button', {
       id: 'v5x-btn-share-trigger',

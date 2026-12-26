@@ -23,10 +23,12 @@ import {
 } from './dom-utils.js'
 import {
   buildPersonalFolderTreeNodes,
+  computeFilesFastSignature,
   filterPersonalSpaceData,
   filterRepoTreeNodes,
   getActiveEngineeringRepos,
   groupRepoFilesForTree,
+  groupRepoFilesForTreeCached,
   normalizeSearchQuery,
 } from './space-filter.js'
 
@@ -72,19 +74,34 @@ export function createDualSpaceRailController({
   const personalFolderToggleState = new Map()
   const expandedOverflowFolders = new Set()
   let activePersonalFolder = null
+  let railInteractRev = 0
+  let lastSubbarSig = ''
+  let lastRailSig = ''
 
   const getDoc = () => resolveDoc(doc)
 
-  function renderSubbar() {
+  function renderSubbar({ force = false } = {}) {
     const d = getDoc()
     if (!d || !subbarMountEl) return
-    clearEl(subbarMountEl)
 
     const isPersonal = state.activeSpace === 'personal'
     const previewProj = getPreviewProject()
     const hasRepoActive = !isPersonal && Boolean(previewProj && previewProj.id)
     const isCollapsed = Boolean(state.railCollapsed)
     const swarmPosts = Number(state.swarmBoardState?.postCount || 0) || 0
+    const verLabel = hasRepoActive
+      ? (state.activeReadme?.projectId === previewProj.id && state.activeReadme?.version) ||
+        previewProj.latestVersion ||
+        'v0.1'
+      : ''
+    const personalCount = Array.isArray(state.personalSpaceFiles) ? state.personalSpaceFiles.length : 0
+    const errCount = Array.isArray(state.personalSpaceUploadErrors) ? state.personalSpaceUploadErrors.length : 0
+    const nextSubbarSig = `${isPersonal ? 1 : 0}|${previewProj?.id || ''}|${isCollapsed ? 1 : 0}|${state.activeLeftTab || ''}|${swarmPosts}|${verLabel}|${isPersonal ? String(state.railSearchQuery || '') : ''}|${personalCount}|${errCount}`
+    if (!force && nextSubbarSig === lastSubbarSig && subbarMountEl.childNodes?.length > 0) {
+      return
+    }
+    lastSubbarSig = nextSubbarSig
+    clearEl(subbarMountEl)
 
     const toggleBtn = h('button', {
       id: 'v5-btn-toggle-rail',
@@ -312,7 +329,7 @@ export function createDualSpaceRailController({
         ]
 
         const repoKeyPrefix = `${repo.id}::`
-        const rawTreeGroups = groupRepoFilesForTree(previewFiles)
+        const rawTreeGroups = groupRepoFilesForTreeCached(previewFiles)
         const visibleGroups = q ? filterRepoTreeNodes(rawTreeGroups, q) : rawTreeGroups
 
         const isRepoFolderExpanded = (folderNode) => {
@@ -345,7 +362,8 @@ export function createDualSpaceRailController({
               click: (e) => {
                 e.stopPropagation?.()
                 repoFolderToggleState.set(stateKey, !isExpanded)
-                renderRail()
+                railInteractRev += 1
+                renderRail({ force: true })
               },
             },
           }, [
@@ -408,7 +426,8 @@ export function createDualSpaceRailController({
                     click: (e) => {
                       e.stopPropagation?.()
                       expandedOverflowFolders.add(stateKey)
-                      renderRail()
+                      railInteractRev += 1
+                      renderRail({ force: true })
                     },
                   },
                 }, [], d),
@@ -492,7 +511,7 @@ export function createDualSpaceRailController({
       h('button', {
         type: 'button',
         class: `v5-personal-mini-item${activePersonalFolder === null ? ' is-top' : ''}`,
-        on: { click: () => { activePersonalFolder = null; renderRail(); onSelectPersonalFolder?.(null) } },
+        on: { click: () => { activePersonalFolder = null; railInteractRev += 1; renderRail({ force: true }); onSelectPersonalFolder?.(null) } },
       }, [
         h('span', { class: 'v5-personal-mini-name', text: '全部原始资料' }, [], d),
         h('span', { class: 'v5-personal-mini-cnt', text: String(filtered.matchedCount) }, [], d),
@@ -534,12 +553,13 @@ export function createDualSpaceRailController({
             e.stopPropagation?.()
             const nextExpanded = !isExpanded
             personalFolderToggleState.set(folderNode.path, nextExpanded)
+            railInteractRev += 1
             if (depth === 0) {
               activePersonalFolder = nextExpanded ? folderNode.folderKey : null
-              renderRail()
+              renderRail({ force: true })
               onSelectPersonalFolder?.(activePersonalFolder)
             } else {
-              renderRail()
+              renderRail({ force: true })
             }
           },
         },
@@ -600,7 +620,8 @@ export function createDualSpaceRailController({
                 click: (e) => {
                   e.stopPropagation?.()
                   expandedOverflowFolders.add(personalOverflowKey)
-                  renderRail()
+                  railInteractRev += 1
+                  renderRail({ force: true })
                 },
               },
             }, [], d),
@@ -664,19 +685,28 @@ export function createDualSpaceRailController({
     return children
   }
 
-  function renderRail() {
+  function renderRail({ force = false } = {}) {
     const d = getDoc()
     if (!d || !railMountEl) return
-    const prevInput = d.getElementById?.('v5-rail-search-input')
-    const hadFocus = Boolean(prevInput && d.activeElement && d.activeElement === prevInput)
-    const prevRailBody = d.getElementById?.('v5-rail-body')
-    const prevScrollTop = typeof prevRailBody?.scrollTop === 'number' ? prevRailBody.scrollTop : 0
-    clearEl(railMountEl)
 
     const repos = getActiveEngineeringRepos()
     const personalCount = Array.isArray(state.personalSpaceFiles) ? state.personalSpaceFiles.length : 0
     const isPersonal = state.activeSpace === 'personal'
     const rawQuery = String(state.railSearchQuery || '')
+    const reposSig = repos.map((p) => `${p.id}:${p.title || ''}`).join('|')
+    const updatedSig = Object.keys(state.previewUpdatedProjectIds || {}).sort().join(',')
+    const filesSig = isPersonal
+      ? `${personalCount}:${computeFilesFastSignature(state.personalSpaceFiles)}:${state.personalSpaceGroups?.length || 0}:${state.personalSpaceLooseFiles?.length || 0}:${state.personalSpaceUploadErrors?.length || 0}`
+      : computeFilesFastSignature(getPreviewFiles())
+    const nextRailSig = `${isPersonal ? 1 : 0}|${state.railCollapsed ? 1 : 0}|${rawQuery}|${getPreviewProjectId() || ''}|${state.activeLeftTab || ''}|${state.activePreviewFile?.id || state.activeCanvasFileId || ''}|${state.activePreviewFile?.space || ''}|${reposSig}|${updatedSig}|${filesSig}|${activePersonalFolder || ''}|${railInteractRev}`
+    if (!force && nextRailSig === lastRailSig && railMountEl.childNodes?.length > 0) return
+    lastRailSig = nextRailSig
+
+    const prevInput = d.getElementById?.('v5-rail-search-input')
+    const hadFocus = Boolean(prevInput && d.activeElement && d.activeElement === prevInput)
+    const prevRailBody = d.getElementById?.('v5-rail-body')
+    const prevScrollTop = typeof prevRailBody?.scrollTop === 'number' ? prevRailBody.scrollTop : 0
+    clearEl(railMountEl)
 
     const segSwitcher = h('div', { class: 'v5-rail-space-seg', role: 'tablist', 'aria-label': '切换工程仓库与个人空间' }, [
       h('button', {
@@ -756,6 +786,10 @@ export function createDualSpaceRailController({
     renderSubbar,
     renderRail,
     getActivePersonalFolder: () => activePersonalFolder,
-    setActivePersonalFolder: (folder) => { activePersonalFolder = folder || null; renderRail() },
+    setActivePersonalFolder: (folder) => {
+      activePersonalFolder = folder || null
+      railInteractRev += 1
+      renderRail({ force: true })
+    },
   }
 }

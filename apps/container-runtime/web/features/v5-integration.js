@@ -23,6 +23,22 @@ const PORTAL_MOUNT_IDS = [
   'v5-shell-confirm-popover-mount',
 ]
 
+const TELEMETRY_ONLY_SYNC_KINDS = new Set([
+  'turn_trace',
+  'process_event',
+  'background_tasks',
+  'studio_status',
+  'coordinator_receipt',
+  'text',
+  'card',
+  'card_response',
+  'annotation',
+  'annotation_batch',
+  'annotation_resolution',
+  'reply',
+  'event',
+])
+
 export function createV5Integration(ctx = {}, opts = {}) {
   const doc = opts.doc || (typeof document !== 'undefined' ? document : null)
   const win = opts.win || (typeof window !== 'undefined' ? window : null)
@@ -39,6 +55,8 @@ export function createV5Integration(ctx = {}, opts = {}) {
   let syncingAccountPopover = false
   let syncingShellAnchors = false
   let lastObservedExtrasOverlay = null
+  let stateSyncRafId = null
+  let pendingStateSyncSkipExtras = true
 
   function setClass(el, cls, want) {
     if (!el?.classList) return false
@@ -185,6 +203,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
     skipShellSync = false,
     skipExtrasSync = false,
     skipCanvasLoad = false,
+    skipStreamSync = false,
   } = {}) {
     if (syncing) return
     syncing = true
@@ -212,9 +231,12 @@ export function createV5Integration(ctx = {}, opts = {}) {
         return
       }
 
-      // Right 40% pure-white stream & bottom dock stays continuously alive across all V5 workroom states
+      // Right 40% pure-white stream & bottom dock stays continuously alive across all V5 workroom states.
+      // Pure Left-Canvas navigation passes `skipStreamSync: true` so switching tabs/files never forces a Right-stream reflow!
       setClass(streamRoot, 'hidden', false)
-      getStream()?.syncFromState?.()
+      if (!skipStreamSync) {
+        getStream()?.syncFromState?.()
+      }
 
       // Re-attach FE-5 topbar share anchor, pinned Preferences rail entry, Account Popover plans link,
       // Swarm tab lock & Quota Guard hosts right after shell DOM sync!
@@ -330,7 +352,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
         lastCanvasLoadKey = `${pid}:${view}:${view === 'doc' ? detail.fileId || '' : ''}`
       }
     }
-    syncSurfaceVisibility()
+    syncSurfaceVisibility({ skipStreamSync: true })
   }
 
   function handlePreviewSpaceChange(evt) {
@@ -345,7 +367,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       personalFilePreviewActive = false
       lastCanvasLoadKey = ''
     }
-    syncSurfaceVisibility()
+    syncSurfaceVisibility({ skipStreamSync: true })
   }
 
   function handleLeftTabOrVersions(evt) {
@@ -358,7 +380,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
     } else if (detail.tab) {
       lastCanvasLoadKey = ''
     }
-    syncSurfaceVisibility()
+    syncSurfaceVisibility({ skipStreamSync: true })
   }
 
   function handleCanvasTabChange(evt) {
@@ -372,16 +394,42 @@ export function createV5Integration(ctx = {}, opts = {}) {
       const fid = detail.file?.id || ''
       lastCanvasLoadKey = `${pid}:${detail.tab}:${detail.tab === 'doc' ? fid : ''}`
     }
-    syncSurfaceVisibility({ skipShellSync: true, skipCanvasLoad: true })
+    syncSurfaceVisibility({ skipShellSync: true, skipCanvasLoad: true, skipStreamSync: true })
   }
 
   function handleVersionRestored() {
     lastCanvasLoadKey = ''
-    syncSurfaceVisibility()
+    syncSurfaceVisibility({ skipStreamSync: true })
   }
 
-  function handleStateSync() {
-    syncSurfaceVisibility({ skipShellSync: true, skipCanvasLoad: true })
+  function handleStateSync(evt) {
+    const kind = evt?.detail?.kind
+    const skipExtrasSync = Boolean(kind && TELEMETRY_ONLY_SYNC_KINDS.has(kind))
+    // Real `v5-stream` binds its own `xuzhang:v5-state-sync` listener; avoid calling syncFromState() twice per event!
+    const stream = getStream()
+    const skipStreamSync = Boolean(stream && typeof stream.destroy === 'function' && stream.s2dStream)
+    const raf =
+      win?.requestAnimationFrame ||
+      (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null)
+    if (!raf) {
+      syncSurfaceVisibility({ skipShellSync: true, skipExtrasSync, skipCanvasLoad: true, skipStreamSync })
+      return
+    }
+    if (!skipExtrasSync) pendingStateSyncSkipExtras = false
+    if (stateSyncRafId !== null) return
+    stateSyncRafId = raf(() => {
+      stateSyncRafId = null
+      const skipExtras = pendingStateSyncSkipExtras
+      pendingStateSyncSkipExtras = true
+      const curStream = getStream()
+      const skipStream = Boolean(curStream && typeof curStream.destroy === 'function' && curStream.s2dStream)
+      syncSurfaceVisibility({
+        skipShellSync: true,
+        skipExtrasSync: skipExtras,
+        skipCanvasLoad: true,
+        skipStreamSync: skipStream,
+      })
+    })
   }
 
   function handleRailToggle(evt) {
@@ -391,13 +439,13 @@ export function createV5Integration(ctx = {}, opts = {}) {
     setClass(getEl('v5-shell-canvas-body'), 'is-tree-collapsed', Boolean(state.railCollapsed))
     setClass(getEl('v5-space-rail'), 'is-collapsed', Boolean(state.railCollapsed))
     if (!syncing) {
-      syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: false, skipCanvasLoad: true })
+      syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: false, skipCanvasLoad: true, skipStreamSync: true })
     }
   }
 
   function handleExtrasOverlayTrigger() {
     lastObservedExtrasOverlay = getExtras()?.getActiveOverlay?.() || null
-    syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: true, skipCanvasLoad: true })
+    syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: true, skipCanvasLoad: true, skipStreamSync: true })
   }
 
   function wrapExtrasOverlayMethods() {
@@ -410,7 +458,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
         const orig = extras[method].bind(extras)
         extras[method] = (...args) => {
           const out = orig(...args)
-          syncSurfaceVisibility({ skipShellSync: method === 'openSwarmGate', skipExtrasSync: true })
+          syncSurfaceVisibility({ skipShellSync: method === 'openSwarmGate', skipExtrasSync: true, skipStreamSync: true })
           return out
         }
       }
@@ -419,7 +467,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       const origOpenPrefs = extras.openPreferences.bind(extras)
       extras.openPreferences = async (...args) => {
         const out = await origOpenPrefs(...args)
-        syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: false, skipCanvasLoad: true })
+        syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: false, skipCanvasLoad: true, skipStreamSync: true })
         return out
       }
     }
@@ -431,12 +479,13 @@ export function createV5Integration(ctx = {}, opts = {}) {
     const accountMount = getEl('v5-shell-account-popover-mount')
     if (accountMount && !accountPopoverObserver) {
       accountPopoverObserver = new MutationObserver(() => {
-        if (syncingAccountPopover) return
+        if (syncing || syncingAccountPopover) return
         syncingAccountPopover = true
         try {
           getExtras()?.sync?.()
         } finally {
           accountPopoverObserver?.takeRecords?.()
+          shellAnchorsObserver?.takeRecords?.()
           syncingAccountPopover = false
         }
       })
@@ -458,6 +507,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
           getExtras()?.sync?.()
         } finally {
           shellAnchorsObserver?.takeRecords?.()
+          accountPopoverObserver?.takeRecords?.()
           syncingShellAnchors = false
         }
       })
@@ -469,24 +519,25 @@ export function createV5Integration(ctx = {}, opts = {}) {
     const extrasMount = extrasViewportMountEl || getEl('v5-extras-viewport-mount')
     if (extrasMount && !extrasOverlayObserver) {
       extrasOverlayObserver = new MutationObserver((records) => {
+        if (syncing) return
         const relevant = Array.isArray(records)
           ? records.some((r) => !(r.target === extrasMount && r.attributeName === 'class'))
           : true
         if (!relevant) return
         const nextOverlay = getExtras()?.getActiveOverlay?.() || null
         const overlayChanged = nextOverlay !== lastObservedExtrasOverlay
+        if (!overlayChanged) return
         lastObservedExtrasOverlay = nextOverlay
         syncSurfaceVisibility({
-          skipShellSync: !overlayChanged,
+          skipShellSync: false,
           skipExtrasSync: true,
           skipCanvasLoad: true,
+          skipStreamSync: true,
         })
       })
       extrasOverlayObserver.observe(extrasMount, {
         childList: true,
-        attributes: true,
-        subtree: true,
-        attributeFilter: ['class'],
+        subtree: false,
       })
     }
   }
@@ -545,6 +596,14 @@ export function createV5Integration(ctx = {}, opts = {}) {
   function destroy() {
     if (!mounted) return
     mounted = false
+    const cancelRaf =
+      win?.cancelAnimationFrame ||
+      (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : null)
+    if (stateSyncRafId !== null) {
+      cancelRaf?.(stateSyncRafId)
+      stateSyncRafId = null
+    }
+    pendingStateSyncSkipExtras = true
     accountPopoverObserver?.disconnect?.()
     accountPopoverObserver = null
     shellAnchorsObserver?.disconnect?.()

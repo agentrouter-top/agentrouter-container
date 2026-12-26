@@ -441,6 +441,10 @@ export function appendInlineMarkdown(parent, rawText, docOverride = null) {
   let lastIndex = 0
   let match
   while ((match = tokenRe.exec(str)) !== null) {
+    if (match[0].length === 0) {
+      tokenRe.lastIndex += 1
+      continue
+    }
     if (match.index > lastIndex) {
       parent.appendChild(d.createTextNode(str.slice(lastIndex, match.index)))
     }
@@ -479,6 +483,7 @@ export function renderSafeMarkdownInto(container, markdown, { doc = null, style 
   const targetParent = () => currentSection || container
 
   while (i < lines.length) {
+    const prevI = i
     const rawLine = lines[i]
     const trimmed = rawLine.trim()
 
@@ -591,5 +596,6 @@ export function renderSafeMarkdownInto(container, markdown, { doc = null, style 
     appendInlineMarkdown(p, trimmed, d)
     targetParent().appendChild(p)
     i += 1
+    if (i === prevI) i += 1
   }
 }

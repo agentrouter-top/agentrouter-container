@@ -299,6 +299,10 @@ function appendSafeCodeLineTokens(parent, lineText, isJson = false) {
   CODE_TOKEN_RE.lastIndex = 0
   let m
   while ((m = CODE_TOKEN_RE.exec(input)) !== null) {
+    if (m[0].length === 0) {
+      CODE_TOKEN_RE.lastIndex += 1
+      continue
+    }
     if (m.index > lastIdx) parent.appendChild(document.createTextNode(input.slice(lastIdx, m.index)))
     const tok = m[0]
     let cls = 'v5-tok-k'

@@ -45,6 +45,10 @@ function appendInlineA4Text(parent, text) {
   INLINE_EMPH_RE.lastIndex = 0
   let m
   while ((m = INLINE_EMPH_RE.exec(input)) !== null) {
+    if (m[0].length === 0) {
+      INLINE_EMPH_RE.lastIndex += 1
+      continue
+    }
     if (m.index > lastIdx) {
       parent.appendChild(document.createTextNode(input.slice(lastIdx, m.index)))
     }
@@ -147,6 +151,11 @@ export function mountRigidA4Viewer(
   let activeAnnotations = Array.isArray(annotations) ? [...annotations] : []
   let activeFocusTimer = null
   let railTimer = null
+  let resizeRafId = null
+  let lastScaleSignature = ''
+  let lastRoWidth = 0
+  let prevRoWidth = 0
+  let latchedNarrowWidth = 0
 
   const pages = Array.isArray(customPages) && customPages.length > 0
     ? customPages.map((p, idx) => ({ ...p, pageNumber: p.pageNumber || idx + 1, totalPages: customPages.length }))
@@ -268,6 +277,7 @@ export function mountRigidA4Viewer(
   }
 
   function buildPagesDom() {
+    lastScaleSignature = ''
     stackEl.replaceChildren()
     rowRefs.length = 0
     const { notesByPage, totalNotes } = normalizeMarginNotes(activeAnnotations, pages)
@@ -322,7 +332,10 @@ export function mountRigidA4Viewer(
     // Only apply pre-scrollbar reserve in real browser layout (offsetWidth > 0) before the OS
     // vertical scrollbar has reduced clientWidth; once rendered, clientWidth is exact.
     const scrollbarReserve =
-      measuredOffsetW > 0 && measuredClientW > 0 && measuredOffsetW - measuredClientW < 4 && deskEl.scrollHeight > deskEl.clientHeight
+      measuredOffsetW > 0 &&
+      measuredClientW > 0 &&
+      measuredOffsetW - measuredClientW < 4 &&
+      deskEl.scrollHeight > deskEl.clientHeight
         ? 16
         : 0
     const deskW =
@@ -349,6 +362,9 @@ export function mountRigidA4Viewer(
 
     const sw = Math.round(A4_WIDTH_PX * zoomScale)
     const sh = Math.round(A4_HEIGHT_PX * zoomScale)
+    const scaleSig = `${zoomScale}|${zoomMode}|${layout.shouldFoldMargins ? 1 : 0}|${layout.showNotesToggle ? 1 : 0}|${rowRefs.length}|${totalNotes}`
+    if (scaleSig === lastScaleSignature) return
+    lastScaleSignature = scaleSig
 
     for (const ref of rowRefs) {
       ref.scaleBox.style.width = `${sw}px`
@@ -425,6 +441,7 @@ export function mountRigidA4Viewer(
       if (sections.length === 0) return
 
       stackEl.replaceChildren(styleHost)
+      lastScaleSignature = ''
       rowRefs.length = 0
       const docxTotal = sections.length
       const { notesByPage, totalNotes } = normalizeMarginNotes(
@@ -469,15 +486,39 @@ export function mountRigidA4Viewer(
   applyScale()
   if (docxArrayBuffer) void mountDocxIntoRigidPages()
 
+  const scheduleResizeScale = (observedWidth = 0) => {
+    if (destroyed || zoomMode !== 'fit') return
+    const nextW = observedWidth > 0 ? Math.round(observedWidth) : Number(deskEl.clientWidth || 0)
+    // Break scrollbar-induced ResizeObserver flip-flop loops (width oscillating by ~15px)
+    if (nextW > 0 && nextW === prevRoWidth && Math.abs(nextW - lastRoWidth) <= 20) {
+      latchedNarrowWidth = Math.min(nextW, lastRoWidth)
+      if (nextW > latchedNarrowWidth) return
+    } else if (nextW > 0 && nextW !== lastRoWidth) {
+      prevRoWidth = lastRoWidth
+      lastRoWidth = nextW
+      latchedNarrowWidth = 0
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      if (resizeRafId !== null) return
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null
+        if (!destroyed && zoomMode === 'fit') applyScale()
+      })
+    } else {
+      applyScale()
+    }
+  }
+
   const resizeObserver = typeof ResizeObserver === 'function'
-    ? new ResizeObserver(() => {
-        if (zoomMode === 'fit') applyScale()
+    ? new ResizeObserver((entries) => {
+        const w = Number(entries?.[0]?.contentRect?.width || 0)
+        scheduleResizeScale(w)
       })
     : null
   resizeObserver?.observe(deskEl)
 
   const onWindowResize = () => {
-    if (zoomMode === 'fit') applyScale()
+    scheduleResizeScale()
   }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('resize', onWindowResize)
@@ -595,6 +636,10 @@ export function mountRigidA4Viewer(
       destroyed = true
       if (activeFocusTimer) clearTimeout(activeFocusTimer)
       if (railTimer) clearTimeout(railTimer)
+      if (resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(resizeRafId)
+        resizeRafId = null
+      }
       resizeObserver?.disconnect()
       deskEl.removeEventListener('scroll', updateScrollPageIndicator)
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {

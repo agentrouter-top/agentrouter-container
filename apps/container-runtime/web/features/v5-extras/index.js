@@ -61,6 +61,22 @@ export {
   renderPinnedPreferencesEntry,
 }
 
+const TELEMETRY_ONLY_SYNC_KINDS = new Set([
+  'turn_trace',
+  'process_event',
+  'background_tasks',
+  'studio_status',
+  'coordinator_receipt',
+  'text',
+  'card',
+  'card_response',
+  'annotation',
+  'annotation_batch',
+  'annotation_resolution',
+  'reply',
+  'event',
+])
+
 export function createV5ExtrasController(ctx = {}, opts = {}) {
   const docOverride = opts.doc || null
   const winOverride = opts.win || null
@@ -431,9 +447,13 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
       quotaGuard.setStatus(e.detail)
     }
   }
-  const onStateSyncEvt = () => {
+  const onStateSyncEvt = (evt) => {
     if (activeLeftOverlay === 'preferences' && state.activeSpace !== 'personal') {
       closeLeftOverlay({ restoreRail: false })
+    }
+    const kind = evt?.detail?.kind
+    if (kind && TELEMETRY_ONLY_SYNC_KINDS.has(kind)) {
+      return
     }
     syncDomAnchors()
   }

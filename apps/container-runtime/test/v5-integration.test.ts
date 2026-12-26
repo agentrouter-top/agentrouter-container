@@ -748,4 +748,101 @@ describe('XuZhang V5 Full Integration (FE-1..FE-5 + /share/:token SPA fallback)'
     expect(sec3Page).toBeTruthy()
     expect(sec3Page).toContain('全部交付资产实行最小权限隔离与全链路审计。')
   })
+
+  it('coalesces burst xuzhang:v5-state-sync events via rAF and skips redundant extras.sync on telemetry-only kinds', () => {
+    const nodes = new Map<string, FakeNode>()
+    const reg = (id: string, classes: string[] = []) => {
+      const n = new FakeNode(id, classes)
+      nodes.set(id, n)
+      return n
+    }
+    const body = reg('body')
+    const app = reg('app', ['v5-shell-active'])
+    const mounts = reg('v5-workroom-mounts')
+    const shellRoot = reg('v5-shell-root')
+    const mainViewport = reg('v5-shell-main-viewport')
+    const viewportHost = reg('v5-shell-viewport-host', ['is-yielded'])
+    viewportHost.dataset.v5ViewportMode = 'yield'
+    const toastHost = reg('v5-shell-toast-host')
+    const canvasRoot = reg('v5-canvas-root')
+    const swarmRoot = reg('v5-swarm-root', ['hidden'])
+    const streamRoot = reg('v5-stream-root')
+    body.appendChild(app)
+    app.appendChild(mounts)
+    mounts.appendChild(shellRoot)
+    mainViewport.appendChild(viewportHost)
+    mainViewport.appendChild(toastHost)
+    mounts.appendChild(canvasRoot)
+    mounts.appendChild(swarmRoot)
+    mounts.appendChild(streamRoot)
+
+    const listeners = new Map<string, Set<(e: unknown) => void>>()
+    const rafCbs: Array<() => void> = []
+    const fakeWin = {
+      requestAnimationFrame: (cb: () => void) => {
+        rafCbs.push(cb)
+        return rafCbs.length
+      },
+      cancelAnimationFrame: () => {},
+      addEventListener: (type: string, fn: (e: unknown) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type)!.add(fn)
+      },
+      removeEventListener: (type: string, fn: (e: unknown) => void) => {
+        listeners.get(type)?.delete(fn)
+      },
+      dispatchEvent: (evt: { type: string; detail?: unknown }) => {
+        for (const fn of listeners.get(evt.type) ?? []) fn(evt)
+        return true
+      },
+    }
+
+    const shellSync = vi.fn()
+    const extrasSync = vi.fn()
+    const streamSync = vi.fn()
+    state.layer = 'workroom'
+    syncChatAndPreviewProject({ project: { id: 'prj_raf', title: 'rAF Coalesce' }, files: [] })
+
+    const integration = createV5Integration(
+      {
+        v5Shell: { sync: shellSync },
+        v5Extras: { sync: extrasSync, getActiveOverlay: () => null },
+        workspaceCanvas: { getV5Canvas: () => ({ openBrief: vi.fn(), getState: () => ({ view: 'brief' }) }) },
+        v5Stream: { syncFromState: streamSync },
+      },
+      {
+        doc: {
+          body,
+          getElementById: (id: string) => nodes.get(id) ?? null,
+          createElement: () => new FakeNode('v5-extras-viewport-mount'),
+        },
+        win: fakeWin,
+      },
+    )
+
+    integration.mount()
+    shellSync.mockClear()
+    extrasSync.mockClear()
+    streamSync.mockClear()
+
+    // Burst 20 telemetry-only xuzhang:v5-state-sync events in one frame
+    for (let i = 0; i < 20; i += 1) {
+      fakeWin.dispatchEvent({ type: 'xuzhang:v5-state-sync', detail: { kind: 'turn_trace' } })
+    }
+    expect(rafCbs).toHaveLength(1)
+    rafCbs.splice(0).forEach((cb) => cb())
+
+    // Coalesced into 1 single streamSync, 0 shellSync, 0 extrasSync!
+    expect(streamSync).toHaveBeenCalledTimes(1)
+    expect(shellSync).toHaveBeenCalledTimes(0)
+    expect(extrasSync).toHaveBeenCalledTimes(0)
+
+    // Pure Left-Canvas navigation (`xuzhang:canvas-tab-change` / `xuzhang:left-tab-change`) MUST NOT trigger Right streamSync!
+    streamSync.mockClear()
+    fakeWin.dispatchEvent({ type: 'xuzhang:canvas-tab-change', detail: { tab: 'doc', projectId: 'prj_raf', file: { id: 'f_1' } } })
+    fakeWin.dispatchEvent({ type: 'xuzhang:left-tab-change', detail: { tab: 'brief', projectId: 'prj_raf' } })
+    expect(streamSync).toHaveBeenCalledTimes(0)
+
+    integration.destroy()
+  })
 })

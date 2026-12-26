@@ -1452,4 +1452,65 @@ describe('XuZhang V5 FE-1 Shell, IdentityDialog, Dual-Space Rail, Personal Space
       env.restore()
     }
   })
+
+  it('12. Handles 1,711-file Engineering Repo & Personal Space smoothly with zero redundant Left Rail DOM rebuilds on telemetry syncs', () => {
+    const env = createV5TestEnv()
+    resetState()
+
+    const hugeRepoFiles = Array.from({ length: 1711 }, (_, idx) => ({
+      id: `f_1711_${idx}`,
+      area: idx === 0 ? 'deliverables' : 'inputs',
+      path: idx === 0 ? '交付成稿/主文档.docx' : `原始资料/批次_${idx % 12}/资料_${String(idx).padStart(4, '0')}.pdf`,
+      filename: idx === 0 ? '主文档.docx' : `资料_${String(idx).padStart(4, '0')}.pdf`,
+      bytes: 4096,
+    }))
+    const repo = { id: 'prj_1711', title: '超大规模项目（1711份资料）', latestVersion: 'v1.0', status: 'in_progress' }
+    state.projects = [repo]
+    syncChatAndPreviewProject({ project: repo, files: hugeRepoFiles })
+
+    try {
+      const shell = createV5ShellController({}, { doc: env.doc, win: env.win })
+      shell.mount()
+
+      const railAsideBefore = env.doc.getElementById('v5-space-rail')
+      const topbarBefore = env.doc.getElementById('v5-topbar')
+      const subbarBefore = env.doc.getElementById('v5-left-subbar')
+      expect(railAsideBefore).toBeTruthy()
+
+      // 30 rapid telemetry xuzhang:v5-state-sync events + direct shell.sync() calls must produce ZERO DOM rebuilds!
+      const t0 = Date.now()
+      for (let i = 0; i < 30; i += 1) {
+        env.win.dispatchEvent({ type: 'xuzhang:v5-state-sync', detail: { kind: 'turn_trace', projectId: 'prj_1711' } })
+        env.win.dispatchEvent({ type: 'xuzhang:v5-state-sync', detail: { kind: 'process_event', projectId: 'prj_1711' } })
+        shell.sync()
+      }
+      expect(Date.now() - t0).toBeLessThan(200)
+
+      // Exact same DOM node instances preserved (0 clearEl teardowns!)
+      expect(env.doc.getElementById('v5-space-rail')).toBe(railAsideBefore)
+      expect(env.doc.getElementById('v5-topbar')).toBe(topbarBefore)
+      expect(env.doc.getElementById('v5-left-subbar')).toBe(subbarBefore)
+
+      // Personal space with 400 files in one folder paginates cleanly at 150 items with expand control
+      const psFiles = Array.from({ length: 400 }, (_, i) => ({
+        id: `ps_${i}`,
+        folder: '巨量归档',
+        filename: `归档_${i}.pdf`,
+        path: `巨量归档/归档_${i}.pdf`,
+        bytes: 1024,
+      }))
+      state.personalSpaceFiles = psFiles
+      state.personalSpaceGroups = [{ folder: '巨量归档', fileCount: 400, totalBytes: 409600, files: psFiles }]
+      state.activeSpace = 'personal'
+      shell.sync()
+
+      expect(env.doc.querySelectorAll('#v5-personal-space-memo .v5-dg-file-item')).toHaveLength(150)
+      const expandBtn = env.doc.querySelector('#v5-personal-space-memo .v5-tree-more-btn')
+      expect(expandBtn?.textContent).toBe('+ 显示其余 250 份原件')
+
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
 })
