@@ -15,6 +15,7 @@ import {
   getChatProjectId,
   getQueuedMessagesForProject,
   hydrateQueuedMessages,
+  isManualReleaseProject,
   isProjectClosed,
   isProjectQuotaBlocked,
   removeQueuedMessage,
@@ -30,7 +31,11 @@ import { createHeartbeatTips } from './heartbeat-tips.js'
 import { createQ3Queue } from './q3-queue.js'
 import { createR1InlineRating } from './r1-inline-rating.js'
 import { createS2dStream } from './s2d-stream.js'
+import { createSlashPalette, parseLeadingSlashCommand } from './slash-palette.js'
 import { createSseWhisperBar } from './sse-whisper-bar.js'
+
+export const MANUAL_RELEASE_WAIT_TEXT =
+  '项目处于人工放行托管模式，消息已安全送达，等待团队放行后开始处理'
 
 function isWorkerTrace(trace) {
   if (!trace || typeof trace !== 'object') return false
@@ -129,7 +134,31 @@ function findLatestCustomerTurn(events) {
   return { seq: -1, createdAt: null, ms: null, repliedByFrontdesk: false }
 }
 
+function isManualReleaseWaiting(s = state) {
+  if (!isManualReleaseProject(s?.activeProject)) return false
+  const events = Array.isArray(s?.events) ? s.events : []
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const evt = events[i]
+    if (!evt || typeof evt !== 'object') continue
+    const kind = evt.payload?.kind
+    if (
+      evt.actor?.role === 'agent' &&
+      (kind === 'text' || kind === 'annotation_resolution' || kind === 'card')
+    ) {
+      return false
+    }
+    if (
+      evt.actor?.role === 'customer' &&
+      (kind === 'text' || kind === 'annotation_batch' || kind === 'card_response')
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 function isStudioStatusFrontdeskRunning(s = state) {
+  if (isManualReleaseProject(s?.activeProject)) return false
   if (s?.studioStatus?.state !== 'running') return false
   const latestTurn = findLatestCustomerTurn(s.events)
   // Once Frontdesk has already posted its reply to the latest customer message and is not awaiting,
@@ -301,6 +330,8 @@ export function createV5StreamDock({
   onStopGeneration = null,
   onFilesPicked = null,
   onRemoveFile = null,
+  onCaptureClick = null,
+  onLowRatingSubmitted = null,
   onCanvasFocus = null,
   onReloadForUpdate = null,
   getIsSending = () => false,
@@ -414,12 +445,12 @@ export function createV5StreamDock({
 
   let lastHeaderSig = ''
 
-  function syncIslandHeader({ running, queuedCount }) {
+  function syncIslandHeader({ running, queuedCount, manualReleaseWaiting = false }) {
     if (!islandHeadEl) return
     const turns = countCustomerTurns(state.events)
     const reconnecting = state.sseConnectionState === 'reconnecting'
     const pendingCard = !running && hasPendingInteractiveCard(state.events)
-    const nextSig = `${turns}|${running ? '1' : '0'}|${reconnecting ? '1' : '0'}|${pendingCard ? '1' : '0'}|${queuedCount}`
+    const nextSig = `${turns}|${running ? '1' : '0'}|${reconnecting ? '1' : '0'}|${pendingCard ? '1' : '0'}|${queuedCount}|${manualReleaseWaiting ? '1' : '0'}`
     if (nextSig === lastHeaderSig) return
     lastHeaderSig = nextSig
 
@@ -437,6 +468,9 @@ export function createV5StreamDock({
       if (reconnecting) {
         pillText = '重连中'
         pillTone = 'is-warn'
+      } else if (manualReleaseWaiting) {
+        pillText = '待团队放行'
+        pillTone = 'is-pending'
       } else if (running) {
         pillText = queuedCount > 0 ? `执行中 · 待发 ${queuedCount}` : '执行中'
         pillTone = 'is-running'
@@ -489,7 +523,56 @@ export function createV5StreamDock({
     a3Console?.setSwarmActive(state.activeSpace === 'repo' && state.activeLeftTab === 'swarm')
   }
 
+  const RATED_MILESTONE_STORAGE_KEY = 'xuzhang.v5.ratedMilestones.v1'
+
+  function resolveStorage() {
+    if (storageOverride !== undefined) return storageOverride
+    try {
+      return typeof localStorage !== 'undefined' ? localStorage : null
+    } catch {
+      return null
+    }
+  }
+
+  function hasRatedMilestone(key) {
+    if (!key) return false
+    if (key === lastRatedMilestoneKey) return true
+    const store = resolveStorage()
+    if (!store || typeof store.getItem !== 'function') return false
+    try {
+      const raw = store.getItem(RATED_MILESTONE_STORAGE_KEY)
+      const list = raw ? JSON.parse(raw) : []
+      return Array.isArray(list) && list.includes(key)
+    } catch {
+      return false
+    }
+  }
+
+  function rememberRatedMilestone(key) {
+    if (!key) return
+    lastRatedMilestoneKey = key
+    const store = resolveStorage()
+    if (!store || typeof store.setItem !== 'function') return
+    try {
+      const raw = typeof store.getItem === 'function' ? store.getItem(RATED_MILESTONE_STORAGE_KEY) : null
+      const list = raw ? JSON.parse(raw) : []
+      const next = Array.isArray(list) ? list.filter((k) => k !== key) : []
+      next.push(key)
+      store.setItem(RATED_MILESTONE_STORAGE_KEY, JSON.stringify(next.slice(-40)))
+    } catch {
+      // ignore storage write errors
+    }
+  }
+
+  function isComposerDisabled() {
+    const proj = state.activeProject
+    if (!proj) return false
+    return Boolean(proj.purgedAt || isProjectClosed(proj) || isProjectQuotaBlocked(proj))
+  }
+
   function isFrontdeskActiveRaw() {
+    if (isManualReleaseProject(state.activeProject)) return false
+    if (isComposerDisabled()) return false
     return Boolean(
       getIsSending() ||
         state.awaitingFrontdesk ||
@@ -501,12 +584,6 @@ export function createV5StreamDock({
   function isEngineRunning() {
     if (userStoppedTurn) return false
     return isFrontdeskActiveRaw()
-  }
-
-  function isComposerDisabled() {
-    const proj = state.activeProject
-    if (!proj) return false
-    return Boolean(proj.purgedAt || isProjectClosed(proj) || isProjectQuotaBlocked(proj))
   }
 
   // 1. Whisper SSE Reconnect Bar + Porcelain Version-Update Whisper
@@ -585,6 +662,19 @@ export function createV5StreamDock({
       })
     : null
 
+  // 3b. Layer 2m: Honest `manual_release` Waiting Strip (never spins fake "正在思考…")
+  let manualReleaseWhisperEl = null
+  if (layer2Mount) {
+    manualReleaseWhisperEl = createEl(d, 'div', 'v5-manual-release-whisper is-collapsed')
+    manualReleaseWhisperEl.setAttribute('role', 'status')
+    manualReleaseWhisperEl.setAttribute('aria-live', 'polite')
+    const mrDot = createEl(d, 'span', 'v5-mr-dot')
+    mrDot.setAttribute('aria-hidden', 'true')
+    const mrText = createEl(d, 'span', 'v5-mr-text', MANUAL_RELEASE_WAIT_TEXT)
+    manualReleaseWhisperEl.append(mrDot, mrText)
+    layer2Mount.appendChild(manualReleaseWhisperEl)
+  }
+
   // 4. Layer 2b: Q3 Persistent Message Queue (3 unmistakable micro-icons: send-now, pencil edit, delete)
   const q3Queue = layer2Mount
     ? createQ3Queue({
@@ -616,7 +706,7 @@ export function createV5StreamDock({
       })
     : null
 
-  // 5. Layer 2c: R1 Playable Inline 1–5 Experience Rating (Idle Only — NEVER Overlaps Heartbeat or Q3!)
+  // 5. Layer 2c: R1 1-Step Inline 1–5 Experience Rating (Idle Only — NEVER hijacks C3!)
   const r1Rating = layer2Mount
     ? createR1InlineRating({
         mountEl: layer2Mount,
@@ -624,15 +714,23 @@ export function createV5StreamDock({
         win,
         submitRating,
         getProjectId: () => getChatProjectId(state),
+        canNotifyFrontdeskOnLowRating: () =>
+          !isManualReleaseProject(state.activeProject) &&
+          !isComposerDisabled() &&
+          !isEngineRunning(),
+        onLowRatingSubmitted: (detail) => {
+          dispatchXuZhangEvent(win, 'xuzhang:low-rating-followup', detail)
+          onLowRatingSubmitted?.(detail)
+        },
         ...(thanksCollapseMs !== undefined ? { thanksCollapseMs } : {}),
         onComposerHintChange: (hint) => {
           activeRatingHint = hint
+          // Strictly pass `hint.placeholder ?? null` so clearing R1 always clears `customPlaceholder`!
           c3Composer?.update({
-            placeholder: hint.placeholder || undefined,
-            followup: Boolean(hint.followup),
+            placeholder: hint.placeholder ?? null,
+            followup: false,
           })
         },
-        onFocusComposer: () => c3Composer?.focus(),
         onClearComposer: () => {
           c3Composer?.setValue('')
           const legacyInput = d.getElementById?.('chat-input')
@@ -640,6 +738,8 @@ export function createV5StreamDock({
         },
       })
     : null
+
+  let slashPalette = null
 
   // 6. C3 Soft Alabaster Pill Composer (Zero leading `+`, Zero-jump Stop ■ <-> Send/Queue ↑ orb)
   async function handleComposerSubmit(rawText) {
@@ -653,6 +753,38 @@ export function createV5StreamDock({
       }
     }
 
+    // 1b) Layer 1 Slash Command Allowlist Intercept (blocks unknown `/xxx`, handles `/feedback` locally)
+    const slashCheck = slashPalette
+      ? slashPalette.validateBeforeSubmit(trimmed)
+      : (() => {
+          const parsed = parseLeadingSlashCommand(trimmed)
+          if (!parsed) return { allowed: true, blocked: false, slashCommand: null, localAction: null }
+          if (parsed.kind === 'blocked') {
+            return { allowed: false, blocked: true, command: parsed.cmd, slashCommand: null, localAction: null }
+          }
+          return {
+            allowed: true,
+            blocked: false,
+            command: parsed.cmd,
+            slashCommand: parsed.id,
+            localAction: parsed.localOnly ? 'feedback' : null,
+          }
+        })()
+
+    if (!slashCheck.allowed) {
+      return { handled: true, blocked: true, command: slashCheck.command }
+    }
+    if (slashCheck.localAction === 'feedback') {
+      c3Composer?.setValue('')
+      const legacyInput = d.getElementById?.('chat-input')
+      if (legacyInput) legacyInput.value = ''
+      r1Rating?.trigger({ trigger: 'slash_feedback' })
+      c3Composer?.focus()
+      syncFromState()
+      return { handled: true, localAction: 'feedback' }
+    }
+
+    const slashCommand = slashCheck.slashCommand || null
     const pendingFiles = Array.isArray(state.composerPendingFiles) ? state.composerPendingFiles : []
     if (!trimmed && pendingFiles.length === 0) return { handled: false }
 
@@ -678,14 +810,17 @@ export function createV5StreamDock({
       return { queued: true, entry }
     }
 
-    // 3) Idle -> dispatch immediately via real send handler (including active quote!)
+    // 3) Idle -> dispatch immediately via real send handler (including active quote & slashCommand!)
     state.activeQuote = null
     c3Composer?.setValue('')
     const legacyInput = d.getElementById?.('chat-input')
     if (legacyInput) legacyInput.value = ''
-    await onSendMessage?.(trimmed, { quote: activeQuote })
+    await onSendMessage?.(trimmed, {
+      quote: activeQuote,
+      ...(slashCommand ? { slashCommand } : {}),
+    })
     syncFromState()
-    return { sent: true }
+    return { sent: true, ...(slashCommand ? { slashCommand } : {}) }
   }
 
   function handleStopRequest() {
@@ -737,7 +872,12 @@ export function createV5StreamDock({
         doc: d,
         onSubmit: handleComposerSubmit,
         onStop: handleStopRequest,
+        onKeyDown: (e) => Boolean(slashPalette?.handleKeyDown(e)),
+        onInputChange: (val) => {
+          slashPalette?.syncFromText(val, { enabled: c3Composer?.getTone() === 'project' })
+        },
         onEscape: () => Boolean(r1Rating?.handleEscape()),
+        onCaptureClick,
         onFilesPicked: (picked) => {
           onFilesPicked?.(picked)
           syncFromState()
@@ -749,6 +889,37 @@ export function createV5StreamDock({
         onClearQuote: () => {
           state.activeQuote = null
           dispatchXuZhangEvent(win, 'ar:quote-cleared', {})
+          syncFromState()
+        },
+      })
+    : null
+
+  slashPalette = c3Composer
+    ? createSlashPalette({
+        anchorEl: c3Composer.anchorEl,
+        whisperMountEl: c3Composer.whisperHostEl,
+        doc: d,
+        onSelectCommand: (item) => {
+          if (item.localOnly) {
+            c3Composer.setValue('', { focus: true })
+            const legacyInput = d.getElementById?.('chat-input')
+            if (legacyInput) legacyInput.value = ''
+            r1Rating?.trigger({ trigger: 'slash_feedback' })
+            syncFromState()
+            return
+          }
+          const current = String(c3Composer.getValue() || '')
+          const rest = current.replace(/^\/[a-zA-Z0-9_:-]*\s*/, '')
+          const nextValue = rest ? `${item.cmd} ${rest}` : `${item.cmd} `
+          c3Composer.setValue(nextValue, { focus: true })
+          const legacyInput = d.getElementById?.('chat-input')
+          if (legacyInput) legacyInput.value = nextValue
+        },
+        onFeedbackAction: () => {
+          c3Composer.setValue('', { focus: true })
+          const legacyInput = d.getElementById?.('chat-input')
+          if (legacyInput) legacyInput.value = ''
+          r1Rating?.trigger({ trigger: 'slash_feedback' })
           syncFromState()
         },
       })
@@ -847,10 +1018,11 @@ export function createV5StreamDock({
     }
 
     const queued = getQueuedMessagesForProject(pid, state.queuedMessages)
+    const manualReleaseWaiting = isManualReleaseWaiting(state)
     const activeStats = running ? deriveActiveTurnStats(state) : null
     const heartbeatMessage = deriveHeartbeatMessage(state, activeStats)
 
-    syncIslandHeader({ running, queuedCount: queued.length })
+    syncIslandHeader({ running, queuedCount: queued.length, manualReleaseWaiting })
 
     // Sync S2-D pure-white stream (pre-folded `turn_trace` primary + always-alive pure-animation anchor)
     s2dStream?.sync({
@@ -873,6 +1045,11 @@ export function createV5StreamDock({
       startedAt: activeTurnStartedAtIso,
     })
 
+    // Sync Layer 2m: Honest `manual_release` waiting strip (never spins fake heartbeat!)
+    if (manualReleaseWhisperEl) {
+      manualReleaseWhisperEl.classList.toggle('is-collapsed', !manualReleaseWaiting)
+    }
+
     // Sync Layer 2b: Q3 Queue
     q3Queue?.render(queued, { visible: queued.length > 0 })
 
@@ -884,7 +1061,10 @@ export function createV5StreamDock({
 
     if (layer2Mount) {
       const hasAnyLayer2 =
-        running || queued.length > 0 || (r1Rating && r1Rating.getPhase() !== 'hidden')
+        running ||
+        manualReleaseWaiting ||
+        queued.length > 0 ||
+        (r1Rating && r1Rating.getPhase() !== 'hidden')
       layer2Mount.classList.toggle('is-quiet', !hasAnyLayer2)
     }
 
@@ -913,12 +1093,14 @@ export function createV5StreamDock({
         void drainNextQueuedMessage()
       } else if (
         queued.length === 0 &&
+        !isComposerDisabled() &&
+        !isManualReleaseProject(state.activeProject) &&
         r1Rating?.getPhase() === 'hidden' &&
         (state.activeProject?.status === 'delivered' || state.activeProject?.status === 'completed')
       ) {
         const milestoneKey = `${pid || ''}:${state.activeProject.status}:${state.lastSeq || 0}`
-        if (milestoneKey !== lastRatedMilestoneKey) {
-          lastRatedMilestoneKey = milestoneKey
+        if (!hasRatedMilestone(milestoneKey)) {
+          rememberRatedMilestone(milestoneKey)
           r1Rating?.trigger({ trigger: 'milestone_idle' })
         }
       }
@@ -965,7 +1147,11 @@ export function createV5StreamDock({
   const handleSseStatusForHeader = () => {
     const pid = getChatProjectId(state)
     const queued = getQueuedMessagesForProject(pid, state.queuedMessages)
-    syncIslandHeader({ running: isEngineRunning(), queuedCount: queued.length })
+    syncIslandHeader({
+      running: isEngineRunning(),
+      queuedCount: queued.length,
+      manualReleaseWaiting: isManualReleaseWaiting(state),
+    })
   }
   win?.addEventListener?.('xuzhang:v5-state-sync', handleStateSync)
   win?.addEventListener?.('xuzhang:canvas-focus', handleCanvasOrSpaceChange)
@@ -997,6 +1183,7 @@ export function createV5StreamDock({
     heartbeat?.destroy()
     q3Queue?.destroy()
     r1Rating?.destroy()
+    slashPalette?.destroy()
     c3Composer?.destroy()
     a3Console?.destroy()
   }
@@ -1005,18 +1192,23 @@ export function createV5StreamDock({
     sseBar,
     s2dStream,
     heartbeat,
+    manualReleaseWhisperEl,
     q3Queue,
     r1Rating,
+    slashPalette,
     c3Composer,
     a3Console,
     syncFromState,
     drainNextQueuedMessage,
     handleComposerSubmit,
     handleStopRequest,
+    showBlockedSlashWhisper: (cmd) => slashPalette?.showBlockedWhisper(cmd),
+    setOnCaptureClick: (fn) => c3Composer?.setOnCaptureClick(fn),
     interceptComposerSubmit: (rawText) =>
       r1Rating ? r1Rating.interceptComposerSubmit(rawText) : Promise.resolve({ handled: false, dismissed: false }),
     triggerInlineRating: (detail) => r1Rating?.trigger(detail),
     isEngineRunning,
+    isManualReleaseWaiting: () => isManualReleaseWaiting(state),
     markStoppedLatch: () => {
       userStoppedTurn = true
     },
@@ -1065,6 +1257,25 @@ export function mountV5StreamDock(ctx, opts = {}) {
         ? ctx.steerQueuedMessage(item)
         : ctx.handleSendTextMessage?.(item.body, { prioritySteer: true, quote: item.quote }),
     onStopGeneration: () => ctx.stopCurrentGeneration?.(),
+    onLowRatingSubmitted: ({ rating, projectId, ratingEventId }) => {
+      if (!projectId || Number(rating) > 3) return
+      void api
+        .apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/rating-followup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rating: Number(rating),
+            ...(ratingEventId ? { ratingEventId: String(ratingEventId) } : {}),
+          }),
+        })
+        .then((res) => {
+          if (res?.event) {
+            ctx.applyIncomingProjectEvent?.(res.event)
+            ctx.renderTimeline?.()
+          }
+        })
+        .catch(() => {})
+    },
     onFilesPicked: (picked) => {
       if (!Array.isArray(state.composerPendingFiles)) state.composerPendingFiles = []
       state.composerPendingFiles.push(...picked)

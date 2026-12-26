@@ -16,6 +16,11 @@ import {
   type StructuredPreviewContext,
 } from './prompt-safety.ts'
 import {
+  analyzeCustomerBatchSlashIsolation,
+  buildSlashDirectivePromptSection,
+  type WatchDirectiveSlashCommand,
+} from './slash-isolation.ts'
+import {
   QA_VERDICT_FILE_PREFIX,
   READ_FILE_AUDIO_EXTENSIONS,
   STUDIO_DISPATCH_FILENAME,
@@ -340,13 +345,29 @@ export function buildWatchPrompt(input: {
   priorHandledSeq: number
   customInstructions: string | null
   collaborationMode?: CollaborationMode
+  slashDirective?: { command: WatchDirectiveSlashCommand; focusText?: string } | null
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
+  const detectedDirective =
+    input.slashDirective !== undefined
+      ? input.slashDirective
+      : (() => {
+          const analysis = analyzeCustomerBatchSlashIsolation(input.newCustomerEvents)
+          return analysis.directiveCommand
+            ? {
+                command: analysis.directiveCommand.command,
+                focusText: analysis.directiveCommand.rest || undefined,
+              }
+            : null
+        })()
   const effectiveCollaborationMode =
-    input.collaborationMode ?? extractCollaborationModeFromEvents(input.newCustomerEvents)
+    input.collaborationMode ??
+    (detectedDirective?.command === 'swarm'
+      ? 'swarm'
+      : extractCollaborationModeFromEvents(input.newCustomerEvents))
   const voiceAttachments =
     input.voiceAttachments ??
     collectFallbackVoiceAttachments(input.sandboxDir, input.syncResult, input.newCustomerEvents)
@@ -417,6 +438,9 @@ export function buildWatchPrompt(input: {
 
   appendVoicePromptSection(lines, voiceAttachments, false)
   appendCollaborationModeSection(lines, effectiveCollaborationMode)
+  if (detectedDirective) {
+    lines.push(...buildSlashDirectivePromptSection(detectedDirective.command, detectedDirective.focusText))
+  }
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
     lines.push('')
@@ -461,13 +485,29 @@ export function buildFrontdeskPrompt(input: {
   workerRunningNow: boolean
   customInstructions: string | null
   collaborationMode?: CollaborationMode
+  slashDirective?: { command: WatchDirectiveSlashCommand; focusText?: string } | null
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
+  const detectedDirective =
+    input.slashDirective !== undefined
+      ? input.slashDirective
+      : (() => {
+          const analysis = analyzeCustomerBatchSlashIsolation(input.newCustomerEvents)
+          return analysis.directiveCommand
+            ? {
+                command: analysis.directiveCommand.command,
+                focusText: analysis.directiveCommand.rest || undefined,
+              }
+            : null
+        })()
   const effectiveCollaborationMode =
-    input.collaborationMode ?? extractCollaborationModeFromEvents(input.newCustomerEvents)
+    input.collaborationMode ??
+    (detectedDirective?.command === 'swarm'
+      ? 'swarm'
+      : extractCollaborationModeFromEvents(input.newCustomerEvents))
   const dispatchPath = path.join(input.sandboxDir, STUDIO_DISPATCH_FILENAME)
   const notesPath = path.join(input.sandboxDir, STUDIO_NOTES_FILENAME)
   const effectiveStudioRunning = input.workerRunningNow || input.studioStatus.state === 'running'
@@ -594,6 +634,9 @@ export function buildFrontdeskPrompt(input: {
 
   appendVoicePromptSection(lines, voiceAttachments, true)
   appendCollaborationModeSection(lines, effectiveCollaborationMode)
+  if (detectedDirective) {
+    lines.push(...buildSlashDirectivePromptSection(detectedDirective.command, detectedDirective.focusText))
+  }
 
   const billingMode = input.container?.pricingPolicy?.billingMode ?? 'outcome_hybrid'
   const hasActiveMonthlyPass = Boolean(

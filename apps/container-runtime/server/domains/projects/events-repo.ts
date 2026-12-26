@@ -240,13 +240,14 @@ export class EventsDomain {
             `Project ${project.id} has been purged and can no longer accept messages`,
           )
         }
-        if (project.status === 'cancelled' || project.status === 'completed') {
+        if (project.status === 'cancelled') {
           throw new HttpError(
             409,
             'project_closed',
             `Project ${project.id} is ${project.status} and can no longer accept messages`,
           )
         }
+        const shouldAutoReopenCompleted = project.status === 'completed'
 
         const quotaCheck = await this.ctx.assertProjectQuotaAllowsExecutionTx(
           client,
@@ -331,6 +332,12 @@ export class EventsDomain {
           },
           input.idempotencyKey,
         )
+        if (shouldAutoReopenCompleted) {
+          await client.query(
+            `UPDATE projects SET status = 'in_progress', updated_at = NOW() WHERE id = $1 AND status = 'completed'`,
+            [project.id],
+          )
+        }
         return {
           ...appended,
           unblockedEvents: quotaCheck.unblockedEvents,

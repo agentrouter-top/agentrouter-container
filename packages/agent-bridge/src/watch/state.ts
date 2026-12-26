@@ -172,6 +172,7 @@ function parseIsoTimestampMs(value: string | null | undefined): number {
 export function mergeProjectWatchStates(
   existing: ProjectWatchState,
   incoming: ProjectWatchState,
+  options?: { resetConversation?: boolean },
 ): ProjectWatchState {
   const mergedCursors: Record<string, number> = { ...existing.transcriptCursors }
   for (const [convId, cursor] of Object.entries(incoming.transcriptCursors ?? {})) {
@@ -192,12 +193,16 @@ export function mergeProjectWatchStates(
   const incomingWorkerMs = parseIsoTimestampMs(incoming.lastWorkerRunAt)
   const keepExistingWorker = existingWorkerMs > incomingWorkerMs
 
+  const resetConv = Boolean(options?.resetConversation)
+
   return {
     version: 1,
     projectId: incoming.projectId,
     runner: incoming.runner,
-    conversationId: incoming.conversationId ?? existing.conversationId,
-    frontdeskConversationId: incoming.frontdeskConversationId ?? existing.frontdeskConversationId,
+    conversationId: resetConv ? incoming.conversationId : (incoming.conversationId ?? existing.conversationId),
+    frontdeskConversationId: resetConv
+      ? incoming.frontdeskConversationId
+      : (incoming.frontdeskConversationId ?? existing.frontdeskConversationId),
     workerConversationId: incoming.workerConversationId ?? existing.workerConversationId,
     specialistConversations: mergedSpecialists,
     lastHandledSeq: Math.max(existing.lastHandledSeq, incoming.lastHandledSeq),
@@ -218,8 +223,9 @@ export async function writeWatchStateAtomic(
   workDir: string,
   state: ProjectWatchState,
   sandboxOptions?: SandboxDirOptions,
+  options?: { resetConversation?: boolean },
 ): Promise<void> {
-  await saveWatchState(workDir, state, sandboxOptions)
+  await saveWatchState(workDir, state, sandboxOptions, options)
 }
 
 /**
@@ -231,13 +237,14 @@ export async function saveWatchState(
   workDir: string,
   state: ProjectWatchState,
   sandboxOptions?: SandboxDirOptions,
+  options?: { resetConversation?: boolean },
 ): Promise<ProjectWatchState> {
   const projectDir = getProjectSandboxDir(workDir, state.projectId, sandboxOptions)
   const statePath = path.join(projectDir, WATCH_STATE_FILENAME)
   return withWatchStateLock(statePath, async () => {
     await mkdir(projectDir, { recursive: true })
     const existing = await readWatchState(workDir, state.projectId, sandboxOptions)
-    const merged = existing ? mergeProjectWatchStates(existing, state) : state
+    const merged = existing ? mergeProjectWatchStates(existing, state, options) : state
     const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`
     await writeFile(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, 'utf8')
     await renameWithRetry(tmpPath, statePath)
