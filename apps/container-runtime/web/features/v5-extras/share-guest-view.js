@@ -4,10 +4,11 @@
 // - 404 / 410 -> serene expired/revoked porcelain notice
 // - requiresPasscode && !unlocked -> centered 392px porcelain Passcode Unlock Card (POST /api/shares/:token/unlock)
 // - unlocked -> minimal 50px `序章` header (`只读分享 · 有效至 …` + `隐藏边注` + `下载`) over
-//   rigid `794×1123` fixed-size A4 stacked paper sheets + sticky zoom bar + synced 180px Margin Notes
-//   (or serene porcelain `README.md` sheet when `scope === 'readme'`).
+//   Gotenberg PDF-first viewer (for `.docx`/Office/PDF) OR multi-section auto-height fallback / rigid A4 sheets + Margin Notes.
 // Zero blur filters, zero native dialogs, pure DOM builders only.
 
+import { hasPdfMagicBytes } from '../v5-canvas/dom-utils.js'
+import { mountV5PdfViewer } from '../v5-canvas/pdf-image-viewers.js'
 import {
   buildPublicShareContentUrl,
   buildPublicShareExportDocxUrl,
@@ -34,18 +35,32 @@ import {
 export const GUEST_A4_WIDTH = 794
 export const GUEST_A4_HEIGHT = 1123
 
-export function isShareRoute(pathname = '') {
-  return /^\/share\/[^/?#]+/.test(String(pathname || ''))
-}
+const SHARE_OFFICE_PDF_EXT_RE = /\.(?:docx|doc|docm|rtf|odt|wps|ppt|pptx|pptm|odp|dps|xls|ods|et)$/i
+const SHARE_OFFICE_PDF_MIMES = new Set([
+  'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-powerpoint', 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/rtf', 'text/rtf', 'application/kswps', 'application/vnd.oasis.opendocument.text',
+  'application/vnd.ms-excel', 'application/vnd.oasis.opendocument.spreadsheet',
+])
+
+export function isShareRoute(pathname = '') { return /^\/share\/[^/?#]+/.test(String(pathname || '')) }
 
 export function extractShareTokenFromLocation(pathname = '') {
   const match = String(pathname || '').match(/^\/share\/([^/?#]+)/)
-  if (!match || !match[1]) return ''
-  try {
-    return decodeURIComponent(match[1]).trim()
-  } catch {
-    return match[1].trim()
-  }
+  if (!match?.[1]) return ''
+  try { return decodeURIComponent(match[1]).trim() } catch { return match[1].trim() }
+}
+
+export function buildPublicSharePreviewPdfUrl(token, { accessToken = '' } = {}) {
+  const base = `/api/shares/${encodeURIComponent(token)}/preview-pdf`
+  return accessToken && String(accessToken).trim() ? `${base}?accessToken=${encodeURIComponent(String(accessToken).trim())}` : base
+}
+
+export function isShareOfficePdfConvertible(docMeta) {
+  if (!docMeta || typeof docMeta !== 'object') return false
+  if (SHARE_OFFICE_PDF_EXT_RE.test(String(docMeta.filename || '').trim().toLowerCase())) return true
+  const mime = String(docMeta.mimeType || '').split(';')[0]?.trim().toLowerCase() || ''
+  return Boolean(mime && SHARE_OFFICE_PDF_MIMES.has(mime))
 }
 
 function isStandaloneHeadingBlock(block) {
@@ -58,17 +73,12 @@ function estimateA4BlockWeight(block) {
   const raw = String(block || '').trim()
   if (!raw) return 0
   const lines = raw.split('\n')
-  if (isStandaloneHeadingBlock(raw)) {
-    return raw.length + 120
-  }
-  const hasTablePipe = lines.length >= 2 && lines.filter((l) => l.includes('|')).length >= 2
-  if (hasTablePipe) {
+  if (isStandaloneHeadingBlock(raw)) return raw.length + 120
+  if (lines.length >= 2 && lines.filter((l) => l.includes('|')).length >= 2) {
     return Math.round(lines.length * 95 + raw.length * 0.5)
   }
   const listLines = lines.filter((l) => /^\s*(?:[-*+]|\d+[.)])\s+/.test(l)).length
-  if (listLines > 0) {
-    return Math.round(listLines * 65 + raw.length * 0.75)
-  }
+  if (listLines > 0) return Math.round(listLines * 65 + raw.length * 0.75)
   return raw.length + 55
 }
 
@@ -83,7 +93,6 @@ export function paginateTextForA4(rawText, charsPerPage = 1150) {
   for (const block of blocks) {
     const bWeight = estimateA4BlockWeight(block)
     if (current.length > 0 && currentWeight + bWeight > charsPerPage) {
-      // Keep-with-next: never leave a standalone heading orphaned at the bottom of an A4 sheet
       if (current.length >= 2 && isStandaloneHeadingBlock(current[current.length - 1])) {
         const orphanHeading = current.pop()
         pages.push(current.join('\n\n'))
@@ -107,7 +116,7 @@ function distributeNotesAcrossPages(marginNotes, pageCount) {
   const buckets = Array.from({ length: Math.max(1, pageCount) }, () => [])
   if (!Array.isArray(marginNotes) || marginNotes.length === 0) return buckets
   for (const note of marginNotes) {
-    const rawPage = Number(note?.anchor?.page || note?.anchor?.pageNumber || 1)
+    const rawPage = Number(note?.anchor?.page || note?.anchor?.pageNumber || note?.anchor?.locator?.page || 1)
     const idx = Number.isFinite(rawPage)
       ? Math.max(0, Math.min(buckets.length - 1, Math.floor(rawPage) - 1))
       : 0
@@ -141,11 +150,14 @@ export function createShareGuestViewController({
   win = null,
   fetchImpl = null,
   loadDocxPreview = null,
+  loadPdfJs = null,
 } = {}) {
   let mountEl = hostEl
   let viewState = 'loading' // 'loading' | 'expired' | 'not_found' | 'error' | 'passcode' | 'unlocked'
   let shareData = null
   let docTextContent = ''
+  let docPdfBuffer = null
+  let docPdfLoading = false
   let docBinaryBuffer = null
   let docContentError = ''
   let accessToken = ''
@@ -158,10 +170,17 @@ export function createShareGuestViewController({
   let zoomScale = 0.66
   let hiddenAppNodes = []
   let resizeBound = false
+  let guestPdfHandle = null
+  let destroyed = false
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
   const resolveToken = () => token || extractShareTokenFromLocation(getWin()?.location?.pathname || '')
+
+  function destroyGuestPdf() {
+    try { guestPdfHandle?.destroy?.() } catch { /* ignore */ }
+    guestPdfHandle = null
+  }
 
   function hideWorkroomShellsForStandalone() {
     const d = getDoc()
@@ -179,13 +198,12 @@ export function createShareGuestViewController({
   }
 
   function restoreWorkroomShells() {
-    const d = getDoc()
     for (const node of hiddenAppNodes) {
       node.classList?.remove?.('v5x-standalone-suppressed')
       node.removeAttribute?.('aria-hidden')
     }
     hiddenAppNodes = []
-    d?.body?.classList?.remove?.('v5x-guest-standalone-body')
+    getDoc()?.body?.classList?.remove?.('v5x-guest-standalone-body')
   }
 
   function resolveDownloadHref() {
@@ -202,14 +220,8 @@ export function createShareGuestViewController({
     const d = getDoc()
     const href = resolveDownloadHref()
     if (!d || !href || href === '#') return
-    const a = h('a', {
-      href,
-      download: shareData?.document?.filename || (shareData?.scope === 'readme' ? 'README.md' : 'document'),
-      rel: 'noopener noreferrer',
-    }, [], d)
-    d.body?.appendChild?.(a)
-    a.click?.()
-    a.remove?.()
+    const a = h('a', { href, download: shareData?.document?.filename || (shareData?.scope === 'readme' ? 'README.md' : 'document'), rel: 'noopener noreferrer' }, [], d)
+    d.body?.appendChild?.(a); a.click?.(); a.remove?.()
   }
 
   function applyGuestA4Scale() {
@@ -218,25 +230,81 @@ export function createShareGuestViewController({
     if (!desk) return
     const hasNotes = Array.isArray(shareData?.marginNotes) && shareData.marginNotes.length > 0
     if (zoomMode === 'fit') {
-      const deskW = desk.clientWidth || 1200
-      const maxStage = Math.min(Math.max(480, deskW - 64), 960)
-      const reserve = hasNotes && notesVisible ? 198 : 0
-      zoomScale = Math.min(0.66, Math.max(0.52, (maxStage - reserve) / GUEST_A4_WIDTH))
+      const maxStage = Math.min(Math.max(480, (desk.clientWidth || 1200) - 64), 960)
+      zoomScale = Math.min(0.66, Math.max(0.52, (maxStage - (hasNotes && notesVisible ? 198 : 0)) / GUEST_A4_WIDTH))
     }
-    const w = Math.round(GUEST_A4_WIDTH * zoomScale)
-    const hPx = Math.round(GUEST_A4_HEIGHT * zoomScale)
     for (const box of mountEl.querySelectorAll?.('.v5x-a4-scale-box') || []) {
-      box.style.width = `${w}px`
-      box.style.height = `${hPx}px`
+      const logicalW = Math.max(GUEST_A4_WIDTH, Number(box.dataset?.logicalWidth) || GUEST_A4_WIDTH)
+      const logicalH = Math.max(GUEST_A4_HEIGHT, Number(box.dataset?.logicalHeight) || GUEST_A4_HEIGHT)
+      const effectiveScale = (GUEST_A4_WIDTH / logicalW) * zoomScale
+      box.style.width = `${Math.round(logicalW * effectiveScale)}px`
+      box.style.height = `${Math.round(logicalH * effectiveScale)}px`
       const page = box.querySelector?.('.v5x-a4-page')
-      if (page) page.style.transform = `scale(${zoomScale})`
+      if (page) {
+        page.style.width = `${logicalW}px`; page.style.height = `${logicalH}px`
+        page.style.transformOrigin = 'top left'; page.style.transform = `scale(${effectiveScale})`
+      }
     }
     const pctEl = mountEl.querySelector?.('#v5x-g-zoom-pct')
     if (pctEl) pctEl.textContent = `${Math.round(zoomScale * 100)}%`
   }
 
-  function handleResize() {
-    if (viewState === 'unlocked' && shareData?.scope === 'doc') applyGuestA4Scale()
+  function handleResize() { if (viewState === 'unlocked' && shareData?.scope === 'doc' && !guestPdfHandle) applyGuestA4Scale() }
+
+  async function fetchPublicSharePreviewPdfBuffer(tok) {
+    const fn = fetchImpl || (typeof fetch === 'function' ? fetch : null)
+    if (!fn) return null
+    const headers = accessToken && String(accessToken).trim() ? { 'X-Share-Access-Token': String(accessToken).trim() } : {}
+    try {
+      const res = await fn(buildPublicSharePreviewPdfUrl(tok), { method: 'GET', credentials: 'same-origin', headers })
+      if (!res?.ok) return null
+      const buf = await res.arrayBuffer()
+      return hasPdfMagicBytes(buf) ? buf : null
+    } catch { return null }
+  }
+
+  async function mountGuestDocxMultiSectionFallback() {
+    const d = getDoc()
+    const stackEl = d && mountEl && docBinaryBuffer ? mountEl.querySelector?.('.v5x-a4-stack') : null
+    if (!stackEl) return
+    const loader = typeof loadDocxPreview === 'function' ? loadDocxPreview : () => import('../../vendor/docx-preview-bundle.min.js')
+    try {
+      const mod = await loader()
+      const renderAsync = mod?.renderAsync || mod?.default?.renderAsync
+      if (typeof renderAsync !== 'function' || destroyed) return
+      const stagingHost = h('div', { class: 'v5x-docx-staging' }, [], d)
+      const styleHost = h('div', { class: 'v5x-docx-styles' }, [], d)
+      await renderAsync(docBinaryBuffer, stagingHost, styleHost, {
+        className: 'ar-docx', inWrapper: true, ignoreWidth: false, ignoreHeight: false, breakPages: true, useBase64URL: true,
+      })
+      if (destroyed) return
+      let sections = Array.from(stagingHost.querySelectorAll?.('section.ar-docx') || [])
+      if (sections.length === 0) {
+        sections = Array.from(stagingHost.children || stagingHost.childNodes || []).filter((n) => n?.nodeType === 1)
+        if (sections.length === 0) return
+      }
+      const notes = Array.isArray(shareData?.marginNotes) ? shareData.marginNotes : []
+      const hasNotes = notes.length > 0
+      const noteBuckets = distributeNotesAcrossPages(notes, sections.length)
+      clearEl(stackEl)
+      stackEl.appendChild(styleHost)
+      sections.forEach((secEl, idx) => {
+        const naturalW = Math.max(GUEST_A4_WIDTH, Math.ceil(Number(secEl.scrollWidth || secEl.offsetWidth) || GUEST_A4_WIDTH))
+        const naturalH = Math.max(GUEST_A4_HEIGHT, Math.ceil(Number(secEl.scrollHeight || secEl.offsetHeight) || GUEST_A4_HEIGHT))
+        secEl.classList?.add?.('v5-docx-section-inner')
+        const pageArticle = h('article', {
+          class: 'v5x-a4-page is-docx-page', dataset: { pageNumber: String(idx + 1) },
+          style: { padding: '0', height: `${naturalH}px`, minHeight: `${GUEST_A4_HEIGHT}px`, width: `${naturalW}px` },
+        }, [secEl], d)
+        const scaleBox = h('div', {
+          class: 'v5x-a4-scale-box', dataset: { logicalWidth: String(naturalW), logicalHeight: String(naturalH) },
+        }, [pageArticle], d)
+        stackEl.appendChild(h('div', { class: 'v5x-a4-row' }, hasNotes ? [scaleBox, renderMarginColumn(d, noteBuckets[idx], idx)] : [scaleBox], d))
+      })
+      const pageInd = mountEl.querySelector?.('.v5x-a4-page-ind')
+      if (pageInd) pageInd.textContent = `第 1 / ${sections.length} 页`
+      applyGuestA4Scale()
+    } catch { /* Keep clean porcelain A4 metadata + download fallback */ }
   }
 
   async function hydrateUnlockedDocumentContent() {
@@ -244,48 +312,60 @@ export function createShareGuestViewController({
     if (!tok || !shareData || shareData.scope !== 'doc') return
     const docMeta = shareData.document || {}
     const kind = docMeta.previewKind || 'a4_doc'
+    const isDocx = /\.docx$/i.test(String(docMeta.filename || ''))
+
     if (kind === 'markdown' || kind === 'code' || isTextLikeMime(docMeta.mimeType, docMeta.filename)) {
       try {
         const res = await fetchPublicShareContentText(tok, { accessToken, fetchImpl })
-        docTextContent = res.text || ''
-        docBinaryBuffer = null
-        docContentError = ''
+        docTextContent = res.text || ''; docPdfBuffer = null; docBinaryBuffer = null; docContentError = ''
       } catch (err) {
         docContentError = err?.message || '文档预览加载失败，可直接点击右上角下载原件'
       }
       render()
-    } else if (kind === 'a4_doc' && /\.docx$/i.test(String(docMeta.filename || ''))) {
-      try {
-        const res = await fetchPublicShareContentBuffer(tok, { accessToken, fetchImpl })
-        docBinaryBuffer = res.buffer || null
-        docContentError = ''
-      } catch {
-        docBinaryBuffer = null
+      return
+    }
+
+    if (isShareOfficePdfConvertible(docMeta) || kind === 'pdf') {
+      docPdfLoading = true; docPdfBuffer = null; docBinaryBuffer = null; render()
+      let pdfBuf = null
+      if (kind === 'pdf') {
+        try {
+          const res = await fetchPublicShareContentBuffer(tok, { accessToken, fetchImpl })
+          if (hasPdfMagicBytes(res?.buffer)) pdfBuf = res.buffer
+        } catch { pdfBuf = null }
+      } else {
+        pdfBuf = await fetchPublicSharePreviewPdfBuffer(tok)
       }
-      render()
-      if (docBinaryBuffer && mountEl) {
-        const docxHost = mountEl.querySelector?.('#v5x-guest-docx-host')
-        const loader =
-          typeof loadDocxPreview === 'function'
-            ? loadDocxPreview
-            : () => import('../../vendor/docx-preview-bundle.min.js')
-        if (docxHost) {
-          try {
-            const mod = await loader()
-            const renderAsync = mod?.renderAsync || mod?.default?.renderAsync
-            if (typeof renderAsync === 'function') {
-              clearEl(docxHost)
-              await renderAsync(docBinaryBuffer, docxHost, undefined, {
-                inWrapper: false,
-                ignoreWidth: true,
-                ignoreHeight: true,
-                breakPages: true,
-              })
-            }
-          } catch {
-            // Keep clean porcelain A4 metadata + download fallback
-          }
+      if (destroyed) return
+
+      if (pdfBuf) {
+        docPdfLoading = false; docPdfBuffer = pdfBuf; docContentError = ''; render()
+        const pdfHost = mountEl?.querySelector?.('#v5x-guest-pdf-host')
+        if (pdfHost) {
+          const pdfHandle = await mountV5PdfViewer(pdfHost, {
+            file: docMeta, fetchBuffer: async () => docPdfBuffer, downloadUrl: resolveDownloadHref(),
+            ...(typeof loadPdfJs === 'function' ? { loadPdfJs } : {}),
+            metaLabel: '只读分享 · 精准版式预览', loadingLabel: '正在生成精准版式预览…',
+            annotations: Array.isArray(shareData?.marginNotes) ? shareData.marginNotes : [],
+            notesVisible, showDownloadButton: false,
+          })
+          if (destroyed) { pdfHandle?.destroy?.(); return }
+          if (pdfHandle && pdfHandle.getPageCount() > 0 && !pdfHandle.isFallback?.()) { guestPdfHandle = pdfHandle; return }
+          pdfHandle?.destroy?.(); docPdfBuffer = null
         }
+      }
+
+      docPdfLoading = false
+      if (isDocx) {
+        try {
+          const res = await fetchPublicShareContentBuffer(tok, { accessToken, fetchImpl })
+          docBinaryBuffer = res.buffer || null; docContentError = ''
+        } catch { docBinaryBuffer = null }
+        if (destroyed) return
+        render()
+        if (docBinaryBuffer) await mountGuestDocxMultiSectionFallback()
+      } else {
+        render()
       }
     }
   }
@@ -309,6 +389,9 @@ export function createShareGuestViewController({
       }
       viewState = 'unlocked'
       docTextContent = ''
+      docPdfBuffer = null
+      docPdfLoading = false
+      docBinaryBuffer = null
       docContentError = ''
       render()
       if (data?.scope === 'doc') await hydrateUnlockedDocumentContent()
@@ -391,7 +474,17 @@ export function createShareGuestViewController({
           h('button', {
             id: 'v5x-btn-guest-notes', type: 'button', class: 'v5x-hairline-btn',
             text: notesVisible ? '隐藏边注' : '显示边注',
-            on: { click: () => { notesVisible = !notesVisible; render() } },
+            on: {
+              click: (e) => {
+                notesVisible = !notesVisible
+                if (guestPdfHandle) {
+                  guestPdfHandle.setNotesVisible?.(notesVisible)
+                  if (e?.currentTarget) e.currentTarget.textContent = notesVisible ? '隐藏边注' : '显示边注'
+                } else {
+                  render()
+                }
+              },
+            },
           }, [], d),
         )
       }
@@ -526,10 +619,7 @@ export function createShareGuestViewController({
         contentChildren.push(h('iframe', { class: 'v5x-a4-pdf-frame', src: inlineUrl, title: filename }, [], d))
       }
       pageBodies = [
-        h('div', {
-          id: docBinaryBuffer ? 'v5x-guest-docx-host' : undefined,
-          class: 'v5x-a4-content',
-        }, contentChildren, d),
+        h('div', { id: docBinaryBuffer ? 'v5x-guest-docx-host' : undefined, class: 'v5x-a4-content' }, contentChildren, d),
       ]
     }
 
@@ -551,6 +641,7 @@ export function createShareGuestViewController({
 
       const scaleBox = h('div', {
         class: 'v5x-a4-scale-box',
+        dataset: { logicalWidth: String(GUEST_A4_WIDTH), logicalHeight: String(GUEST_A4_HEIGHT) },
         style: { width: `${Math.round(GUEST_A4_WIDTH * zoomScale)}px`, height: `${Math.round(GUEST_A4_HEIGHT * zoomScale)}px` },
       }, [pageArticle], d)
 
@@ -559,6 +650,17 @@ export function createShareGuestViewController({
   }
 
   function renderDocGuestView(d) {
+    if (docPdfLoading) {
+      return renderNoticeStage(d, {
+        kicker: 'READ-ONLY SHARE · LAYOUT ENGINE',
+        title: '正在生成精准版式预览…',
+        desc: '正在为您生成高清固定分页预览，请稍候片刻。',
+      })
+    }
+    if (docPdfBuffer) {
+      return h('section', { id: 'v5x-guest-pdf-host', class: 'v5x-guest-shell', 'aria-label': '公开只读精准版式分享页' }, [], d)
+    }
+
     const filename = shareData?.document?.filename || shareData?.title || '只读文档'
     const pageRows = buildRigidA4Pages(d)
     const zoomBar = h('div', { class: 'v5x-a4-zoom-bar' }, [
@@ -590,6 +692,7 @@ export function createShareGuestViewController({
   function render() {
     const d = getDoc()
     if (!d || !mountEl) return null
+    destroyGuestPdf()
     clearEl(mountEl)
     const topbar = renderTopbar(d)
     let bodySection
@@ -610,7 +713,7 @@ export function createShareGuestViewController({
     }
     const appShell = h('div', { id: 'v5x-guest-app', class: 'v5x-guest-app' }, [topbar, bodySection], d)
     mountEl.appendChild(appShell)
-    if (viewState === 'unlocked' && shareData?.scope === 'doc') applyGuestA4Scale()
+    if (viewState === 'unlocked' && shareData?.scope === 'doc' && !docPdfBuffer && !docPdfLoading) applyGuestA4Scale()
     return appShell
   }
 
@@ -636,6 +739,8 @@ export function createShareGuestViewController({
   }
 
   function destroy() {
+    destroyed = true
+    destroyGuestPdf()
     const w = getWin()
     if (resizeBound && w?.removeEventListener) {
       w.removeEventListener('resize', handleResize)
@@ -656,6 +761,7 @@ export function createShareGuestViewController({
     getViewState: () => viewState,
     getShareData: () => shareData,
     getZoomScale: () => zoomScale,
+    getPdfHandle: () => guestPdfHandle,
     isNotesVisible: () => notesVisible,
   }
 }

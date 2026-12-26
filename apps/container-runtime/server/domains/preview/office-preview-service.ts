@@ -10,12 +10,14 @@ import {
 } from '../personal-space/preview-classifier.ts'
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/
-const DEFAULT_TIMEOUT_MS = 45_000
+export const DEFAULT_OFFICE_PREVIEW_TIMEOUT_MS = 60_000
+const DEFAULT_RETRY_DELAY_MS = 350
 const DEFAULT_MAX_BYTES = 40 * 1024 * 1024
 
 const MIME_TO_SAFE_EXT: Record<string, string> = {
   'application/msword': '.doc',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.ms-word.document.macroenabled.12': '.docm',
   'application/rtf': '.rtf',
   'text/rtf': '.rtf',
   'application/vnd.oasis.opendocument.text': '.odt',
@@ -23,12 +25,18 @@ const MIME_TO_SAFE_EXT: Record<string, string> = {
   'application/vnd.ms-works': '.wps',
   'application/vnd.ms-powerpoint': '.ppt',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'application/vnd.ms-powerpoint.presentation.macroenabled.12': '.pptm',
   'application/vnd.oasis.opendocument.presentation': '.odp',
   'application/ksdps': '.dps',
   'application/vnd.ms-excel': '.xls',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.ms-excel.sheet.macroenabled.12': '.xlsm',
   'application/vnd.oasis.opendocument.spreadsheet': '.ods',
   'application/kset': '.et',
+}
+
+export interface OfficePreviewLogger {
+  warn?: (event: string, meta: Record<string, unknown>) => void
 }
 
 export interface OfficePreviewConvertOptions {
@@ -39,8 +47,10 @@ export interface OfficePreviewConvertOptions {
   cacheDir: string
   gotenbergUrl: string | null
   timeoutMs?: number
+  retryDelayMs?: number
   maxBytes?: number
   fetchImpl?: typeof fetch
+  logger?: OfficePreviewLogger
 }
 
 export interface OfficePreviewConvertResult {
@@ -129,6 +139,36 @@ async function writeCachedPdfAtomic(cacheRoot: string, cacheFilePath: string, pd
   }
 }
 
+function defaultLogPreviewWarn(event: string, meta: Record<string, unknown>): void {
+  try {
+    console.warn(`[office-preview] ${event} ${JSON.stringify(meta)}`)
+  } catch {
+    // ignore logging failure
+  }
+}
+
+function buildConvertFormData(
+  fileBytes: Uint8Array,
+  safeExt: string,
+  mimeType: string | null,
+): FormData {
+  const form = new FormData()
+  const safeUploadName = `document${safeExt}`
+  const blobBytes = new Uint8Array(fileBytes.byteLength)
+  blobBytes.set(fileBytes)
+  form.append(
+    'files',
+    new Blob([blobBytes], { type: mimeType || 'application/octet-stream' }),
+    safeUploadName,
+  )
+  return form
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 export async function convertOfficeFileToPdf(
   options: OfficePreviewConvertOptions,
 ): Promise<OfficePreviewConvertResult> {
@@ -139,10 +179,13 @@ export async function convertOfficeFileToPdf(
     sha256,
     cacheDir,
     gotenbergUrl,
-    timeoutMs = DEFAULT_TIMEOUT_MS,
+    timeoutMs = DEFAULT_OFFICE_PREVIEW_TIMEOUT_MS,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
     maxBytes = DEFAULT_MAX_BYTES,
     fetchImpl = globalThis.fetch,
+    logger,
   } = options
+  const logWarn = logger?.warn ?? defaultLogPreviewWarn
 
   const pdfFilename = buildPreviewPdfFilename(filename)
   const cleanExt = path.posix.extname(String(filename || '').trim().toLowerCase())
@@ -206,27 +249,117 @@ export async function convertOfficeFileToPdf(
   }
 
   const conversionPromise = (async (): Promise<Uint8Array> => {
-    const form = new FormData()
-    const safeUploadName = `document${safeExt}`
-    const blobBytes = new Uint8Array(fileBytes.byteLength)
-    blobBytes.set(fileBytes)
-    form.append(
-      'files',
-      new Blob([blobBytes], { type: mimeType || 'application/octet-stream' }),
-      safeUploadName,
-    )
-
     const endpoint = `${cleanGotenbergUrl}/forms/libreoffice/convert`
-    let response: Response
-    try {
-      response = await fetchImpl(endpoint, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(timeoutMs),
+    const traceId = `ar-prev-${randomUUID().slice(0, 12)}`
+    const startedAt = Date.now()
+    const totalTimeoutMs = Math.max(1_000, timeoutMs)
+    const deadline = startedAt + totalTimeoutMs
+    const maxAttempts = 2
+    const logBase = {
+      traceId,
+      filename,
+      ext: safeExt,
+      bytes: fileBytes.byteLength,
+      sha256: cleanSha.slice(0, 12),
+    }
+
+    let response: Response | null = null
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const remainingMs = deadline - Date.now()
+      if (remainingMs <= 0) {
+        logWarn('conversion_timeout', {
+          ...logBase,
+          attempt,
+          status: 504,
+          elapsedMs: Date.now() - startedAt,
+          reason: 'deadline_exhausted',
+        })
+        throw new HttpError(
+          504,
+          'preview_conversion_timeout',
+          '文档在线转换超时，请稍后重试或下载原件查看',
+        )
+      }
+
+      const attemptStartedAt = Date.now()
+      const form = buildConvertFormData(fileBytes, safeExt, mimeType)
+      try {
+        response = await fetchImpl(endpoint, {
+          method: 'POST',
+          headers: { 'Gotenberg-Trace': traceId },
+          body: form,
+          signal: AbortSignal.timeout(remainingMs),
+        })
+      } catch (err) {
+        const errName = err instanceof Error ? err.name : ''
+        const errMsg = err instanceof Error ? err.message : String(err)
+        const elapsedMs = Date.now() - startedAt
+        if (errName === 'TimeoutError' || errName === 'AbortError') {
+          logWarn('conversion_timeout', {
+            ...logBase,
+            attempt,
+            status: 504,
+            elapsedMs,
+            attemptMs: Date.now() - attemptStartedAt,
+            reason: errName,
+          })
+          throw new HttpError(
+            504,
+            'preview_conversion_timeout',
+            '文档在线转换超时，请稍后重试或下载原件查看',
+          )
+        }
+        logWarn('conversion_network_error', {
+          ...logBase,
+          attempt,
+          status: 502,
+          elapsedMs,
+          attemptMs: Date.now() - attemptStartedAt,
+          error: errMsg.slice(0, 240),
+        })
+        throw new HttpError(
+          502,
+          'preview_conversion_failed',
+          `文档在线转换服务连接失败: ${errMsg}`,
+        )
+      }
+
+      if (response.ok) {
+        break
+      }
+
+      const detail = await response.text().catch(() => '')
+      const elapsedMs = Date.now() - startedAt
+      const attemptMs = Date.now() - attemptStartedAt
+      const status = response.status
+      const canRetryTransient =
+        attempt < maxAttempts &&
+        (status === 502 || status === 503) &&
+        deadline - Date.now() > Math.max(500, retryDelayMs + 250)
+
+      if (canRetryTransient) {
+        logWarn('conversion_transient_retry', {
+          ...logBase,
+          attempt,
+          status,
+          elapsedMs,
+          attemptMs,
+          detail: detail.slice(0, 240),
+        })
+        await sleepMs(Math.min(retryDelayMs, Math.max(0, deadline - Date.now() - 250)))
+        continue
+      }
+
+      logWarn('conversion_http_error', {
+        ...logBase,
+        attempt,
+        status,
+        elapsedMs,
+        attemptMs,
+        detail: detail.slice(0, 240),
       })
-    } catch (err) {
-      const errName = err instanceof Error ? err.name : ''
-      if (errName === 'TimeoutError' || errName === 'AbortError') {
+
+      if (status === 504) {
         throw new HttpError(
           504,
           'preview_conversion_timeout',
@@ -236,22 +369,23 @@ export async function convertOfficeFileToPdf(
       throw new HttpError(
         502,
         'preview_conversion_failed',
-        `文档在线转换服务连接失败: ${err instanceof Error ? err.message : String(err)}`,
+        `文档在线转换失败 (HTTP ${status})${detail ? `: ${detail.slice(0, 200)}` : ''}`,
       )
     }
 
-    if (!response.ok) {
-      const detail = await response.text().catch(() => '')
-      throw new HttpError(
-        502,
-        'preview_conversion_failed',
-        `文档在线转换失败 (HTTP ${response.status})${detail ? `: ${detail.slice(0, 200)}` : ''}`,
-      )
+    if (!response) {
+      throw new HttpError(502, 'preview_conversion_failed', '文档在线转换服务未返回响应')
     }
 
     const arrayBuf = await response.arrayBuffer()
     const pdfBytes = new Uint8Array(arrayBuf)
     if (!hasPdfMagicHeader(pdfBytes)) {
+      logWarn('conversion_invalid_pdf', {
+        ...logBase,
+        status: response.status,
+        elapsedMs: Date.now() - startedAt,
+        responseBytes: pdfBytes.byteLength,
+      })
       throw new HttpError(
         502,
         'invalid_preview_pdf',
