@@ -5,6 +5,76 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#F6F5F9" />
   <meta name="color-scheme" content="light" />
+  <script id="boot-mode-gate">
+    (function () {
+      try {
+        var loc = window.location;
+        var path = String(loc.pathname || '/');
+        var qs = String(loc.search || '');
+        var hash = String(loc.hash || '');
+        var mode = 'home';
+        if (/^\/share\/[^/?#]+/.test(path)) {
+          mode = 'share';
+        } else {
+          var sp = new URLSearchParams(qs);
+          if (sp.get('standalone') === 'preview') {
+            mode = 'standalone';
+          } else if (
+            sp.get('project') ||
+            sp.get('view') === 'workroom' ||
+            sp.get('view') === 'new' ||
+            sp.get('intake') === 'drop' ||
+            sp.get('topupOrder') ||
+            hash === '#workroom'
+          ) {
+            mode = 'workspace';
+          }
+        }
+        document.documentElement.setAttribute('data-boot-mode', mode);
+      } catch (_) {
+        document.documentElement.setAttribute('data-boot-mode', 'home');
+      }
+    })();
+  </script>
+  <style id="boot-mode-critical-css">
+    html[data-boot-mode="workspace"] #layer-storefront,
+    html[data-boot-mode="standalone"] #layer-storefront,
+    html[data-boot-mode="share"] #layer-storefront {
+      display: none !important;
+    }
+    #boot-skeleton {
+      display: none;
+    }
+    html[data-boot-mode="workspace"]:not([data-boot-ready="1"]) #boot-skeleton {
+      position: fixed;
+      inset: 0;
+      z-index: 900;
+      display: flex;
+      flex-direction: column;
+      background: #EFEFF5;
+      overflow: hidden;
+      pointer-events: none;
+    }
+    html[data-boot-mode="standalone"]:not([data-boot-ready="1"]) #boot-skeleton,
+    html[data-boot-mode="share"]:not([data-boot-ready="1"]) #boot-skeleton {
+      position: fixed;
+      inset: 0;
+      z-index: 900;
+      display: flex;
+      flex-direction: column;
+      background: #FAF9FC;
+      overflow: hidden;
+      pointer-events: none;
+    }
+    html[data-boot-mode="workspace"] #boot-skeleton .boot-skel-standalone,
+    html[data-boot-mode="standalone"] #boot-skeleton .boot-skel-workspace,
+    html[data-boot-mode="share"] #boot-skeleton .boot-skel-workspace {
+      display: none;
+    }
+    html[data-boot-ready="1"] #boot-skeleton {
+      display: none !important;
+    }
+  </style>
   <meta
     name="description"
     content="序章 · 智能协作交付空间：最高 12 个专业 Agent 实时协同，在专属独立工作环境中为你完成投标技术方案、咨询报告与合规文书，按成果交付。"
@@ -16,9 +86,72 @@
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23151320'/%3E%3Cpath d='M10 9h9l4 4v10H10z' fill='none' stroke='%23C4BCEA' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M13 16h7M13 19.5h5' stroke='%23F5F3FA' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E"
   />
   <link rel="stylesheet" href="/styles.css" />
-  <link rel="stylesheet" href="/sheet-canvas.css" />
+  <template id="sheet-canvas-css-template"><link rel="stylesheet" href="/sheet-canvas.css" /></template>
 </head>
 <body>
+  <!-- =====================================================================
+       LAYER 0 · 0ms SOLID-PORCELAIN BOOT SKELETON (hidden on home / boot-ready)
+       ===================================================================== -->
+  <div id="boot-skeleton" class="boot-skeleton" aria-hidden="true">
+    <div class="boot-skel-workspace">
+      <div class="boot-skel-topbar">
+        <span class="boot-skel-brand-dot"></span>
+        <span class="boot-skel-bar is-sm"></span>
+        <span class="boot-skel-spacer"></span>
+        <span class="boot-skel-bar is-xs"></span>
+      </div>
+      <div class="boot-skel-grid">
+        <div class="boot-skel-rail">
+          <div class="boot-skel-bar is-lg"></div>
+          <div class="boot-skel-bar is-md"></div>
+          <div class="boot-skel-bar is-md"></div>
+          <div class="boot-skel-bar is-sm"></div>
+        </div>
+        <div class="boot-skel-island">
+          <div class="boot-skel-island-head">
+            <span class="boot-skel-bar is-md"></span>
+          </div>
+          <div class="boot-skel-page">
+            <div class="boot-skel-line is-title"></div>
+            <div class="boot-skel-line is-w90"></div>
+            <div class="boot-skel-line is-w80"></div>
+            <div class="boot-skel-line is-w68"></div>
+            <div class="boot-skel-gap"></div>
+            <div class="boot-skel-line is-w94"></div>
+            <div class="boot-skel-line is-w74"></div>
+          </div>
+        </div>
+        <div class="boot-skel-island">
+          <div class="boot-skel-island-head">
+            <span class="boot-skel-bar is-sm"></span>
+          </div>
+          <div class="boot-skel-stream">
+            <div class="boot-skel-line is-w74"></div>
+            <div class="boot-skel-line is-w90"></div>
+            <div class="boot-skel-line is-w68"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="boot-skel-standalone">
+      <div class="boot-skel-standalone-bar">
+        <span class="boot-skel-bar is-md"></span>
+        <span class="boot-skel-spacer"></span>
+        <span class="boot-skel-bar is-sm"></span>
+      </div>
+      <div class="boot-skel-standalone-desk">
+        <div class="boot-skel-page is-centered">
+          <div class="boot-skel-line is-title"></div>
+          <div class="boot-skel-line is-w90"></div>
+          <div class="boot-skel-line is-w80"></div>
+          <div class="boot-skel-line is-w68"></div>
+          <div class="boot-skel-gap"></div>
+          <div class="boot-skel-line is-w94"></div>
+          <div class="boot-skel-line is-w80"></div>
+        </div>
+      </div>
+    </div>
+  </div>
   <!-- =====================================================================
        LAYER 1 · STOREFRONT — Misty Alabaster & Twilight Indigo Gallery
        ===================================================================== -->
@@ -238,7 +371,7 @@
           <div class="cosmos-col">
             <article class="cosmos-item" data-case-id="case-smart-park" data-category="gov" tabindex="0" role="button" aria-label="查看案例：智慧园区千万级运维技术标">
               <div class="cosmos-media ratio-4-5">
-                <img src="/assets/covers/hush-05.webp" alt="智慧园区千万级运维技术标 成稿封面" loading="eager" decoding="async" />
+                <img data-src="/assets/covers/hush-05.webp" alt="智慧园区千万级运维技术标 成稿封面" loading="lazy" decoding="async" />
                 <span class="cosmos-hint">查看成稿详情 ↗</span>
               </div>
               <div class="cosmos-caption">
@@ -248,7 +381,7 @@
             </article>
             <article class="cosmos-item" data-case-id="case-compute-hub" data-category="gov" tabindex="0" role="button" aria-label="查看案例：跨省算力调度中心建设方案">
               <div class="cosmos-media ratio-16-11">
-                <img src="/assets/covers/hush-02.webp" alt="跨省算力调度中心建设方案 成稿封面" loading="lazy" decoding="async" />
+                <img data-src="/assets/covers/hush-02.webp" alt="跨省算力调度中心建设方案 成稿封面" loading="lazy" decoding="async" />
                 <span class="cosmos-hint">查看成稿详情 ↗</span>
               </div>
               <div class="cosmos-caption">
@@ -258,7 +391,7 @@
             </article>
             <article class="cosmos-item" data-case-id="case-esg-report" data-category="consult" tabindex="0" role="button" aria-label="查看案例：集团年度 ESG 与合规披露白皮书">
               <div class="cosmos-media ratio-3-4">
-                <img src="/assets/covers/hush-06.webp" alt="集团年度 ESG 与合规披露白皮书 成稿封面" loading="lazy" decoding="async" />
+                <img data-src="/assets/covers/hush-06.webp" alt="集团年度 ESG 与合规披露白皮书 成稿封面" loading="lazy" decoding="async" />
                 <span class="cosmos-hint">查看成稿详情 ↗</span>
               </div>
               <div class="cosmos-caption">
@@ -271,7 +404,7 @@
           <div class="cosmos-col">
             <article class="cosmos-item" data-case-id="case-hospital-xinchuang" data-category="medical" tabindex="0" role="button" aria-label="查看案例：三甲医院信创平台全套标书">
               <div class="cosmos-media ratio-16-11">
-                <img src="/assets/covers/hush-04.webp" alt="三甲医院信创平台全套标书 成稿封面" loading="eager" decoding="async" />
+                <img data-src="/assets/covers/hush-04.webp" alt="三甲医院信创平台全套标书 成稿封面" loading="lazy" decoding="async" />
                 <span class="cosmos-hint">查看成稿详情 ↗</span>
               </div>
               <div class="cosmos-caption">
@@ -281,7 +414,7 @@
             </article>
             <article class="cosmos-item" data-case-id="case-finance-mlps" data-category="gov" tabindex="0" role="button" aria-label="查看案例：金融等保三级合规响应方案">
               <div class="cosmos-media ratio-4-5">
-                <img src="/assets/covers/hush-01.webp" alt="金融等保三级合规响应方案 成稿封面" loading="lazy" decoding="async" />
+                <img data-src="/assets/covers/hush-01.webp" alt="金融等保三级合规响应方案 成稿封面" loading="lazy" decoding="async" />
                 <span class="cosmos-hint">查看成稿详情 ↗</span>
               </div>
               <div class="cosmos-caption">
@@ -291,7 +424,7 @@
             </article>
             <article class="cosmos-item" data-case-id="case-microgrid" data-category="industry" tabindex="0" role="button" aria-label="查看案例：新能源微电网工程投标包">
               <div class="cosmos-media ratio-5-4">
-                <img src="/assets/covers/hush-08.webp" alt="新能源微电网工程投标包 成稿封面" loading="lazy" decoding="async" />
+                <img data-src="/assets/covers/hush-08.webp" alt="新能源微电网工程投标包 成稿封面" loading="lazy" decoding="async" />
                 <span class="cosmos-hint">查看成稿详情 ↗</span>
               </div>
               <div class="cosmos-caption">
@@ -304,7 +437,7 @@
           <div class="cosmos-col">
             <article class="cosmos-item" data-case-id="case-data-governance" data-category="consult" tabindex="0" role="button" aria-label="查看案例：政企数据治理咨询方案">
               <div class="cosmos-media ratio-3-4">
-                <img src="/assets/covers/hush-03.webp" alt="政企数据治理咨询方案 成稿封面" loading="eager" decoding="async" />
+                <img data-src="/assets/covers/hush-03.webp" alt="政企数据治理咨询方案 成稿封面" loading="lazy" decoding="async" />
                 <span class="cosmos-hint">查看成稿详情 ↗</span>
               </div>
               <div class="cosmos-caption">
@@ -314,7 +447,7 @@
             </article>
             <article class="cosmos-item" data-case-id="case-auto-factory" data-category="industry" tabindex="0" role="button" aria-label="查看案例：制造业自动化产线集成标书">
               <div class="cosmos-media ratio-4-3">
-                <img src="/assets/covers/hush-07.webp" alt="制造业自动化产线集成标书 成稿封面" loading="lazy" decoding="async" />
+                <img data-src="/assets/covers/hush-07.webp" alt="制造业自动化产线集成标书 成稿封面" loading="lazy" decoding="async" />
                 <span class="cosmos-hint">查看成稿详情 ↗</span>
               </div>
               <div class="cosmos-caption">

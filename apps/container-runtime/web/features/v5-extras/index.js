@@ -321,6 +321,34 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     }
   }
 
+  async function hydrateFromSession({
+    billing = null,
+    entitlements = null,
+    authenticated = false,
+    fetchPlans = false,
+  } = {}) {
+    const tasks = []
+    if (billing && typeof billing === 'object') {
+      tasks.push(
+        plansView
+          .hydrateFromServer({
+            cachedBilling: billing,
+            cachedEntitlements: entitlements,
+            skipPlansFetch: !fetchPlans,
+          })
+          .catch(() => null),
+      )
+    } else if (authenticated) {
+      tasks.push(plansView.hydrateFromServer({ cachedEntitlements: entitlements }).catch(() => null))
+    }
+    if (authenticated) {
+      tasks.push(refreshCommsUnread().catch(() => 0))
+    } else {
+      syncCommsUnreadBadge(0)
+    }
+    await Promise.allSettled(tasks)
+  }
+
   function openCommsModal(openOpts = {}) {
     return commsModal.open(openOpts)
   }
@@ -616,6 +644,7 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     openCommsModal,
     closeCommsModal,
     refreshCommsUnread,
+    hydrateFromSession,
     setQuotaStatus: (next) => quotaGuard.setStatus(next),
     getEntitlementConfig: () => plansView.getConfig(),
     setEntitlementConfig: (patch) => plansView.setConfig(patch),

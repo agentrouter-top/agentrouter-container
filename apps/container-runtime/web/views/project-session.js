@@ -306,6 +306,7 @@ export function createProjectSession(ctx) {
   }
 
   async function refreshPersonalSpaceFiles(opts = {}) {
+    state.__personalSpaceHydrating = true
     try {
       const res = await api.listPersonalSpaceFiles(opts)
       const files = Array.isArray(res?.files) ? res.files : []
@@ -315,9 +316,12 @@ export function createProjectSession(ctx) {
       state.personalSpaceGroups = groups
       state.personalSpaceLooseFiles = looseFiles
       state.personalSpaceTotalBytes = Math.max(0, Number(res?.totalBytes || 0) || 0)
+      state.__personalSpaceHydratedAt = Date.now()
       return res
     } catch {
       return null
+    } finally {
+      state.__personalSpaceHydrating = false
     }
   }
 
@@ -1072,7 +1076,7 @@ export function createProjectSession(ctx) {
     ensureFallbackPolling()
   }
 
-  async function openProject(projectId) {
+  async function openProject(projectId, openOpts = {}) {
     if (ctx.workspaceCanvas?.hasUnsavedChanges?.()) {
       await ctx.workspaceCanvas.flushUnsavedDraft()
     }
@@ -1094,11 +1098,23 @@ export function createProjectSession(ctx) {
     ctx.renderComposerAttachments()
     ctx.showBanner('')
 
-    const [detail, masterDoc, readme] = await Promise.all([
-      api.getProjectDetail(projectId),
-      safeFetchMasterDoc(projectId),
-      safeFetchProjectReadme(projectId),
-    ])
+    const prefetched = openOpts?.prefetched || null
+    const hasPrefetchedDetail = Boolean(prefetched?.detail?.project?.id === projectId)
+    const [detail, masterDoc, readme] = hasPrefetchedDetail
+      ? [
+          prefetched.detail,
+          prefetched.masterDoc && prefetched.masterDoc.available === true
+            ? prefetched.masterDoc
+            : { available: false },
+          prefetched.readme && typeof prefetched.readme.markdown === 'string'
+            ? prefetched.readme
+            : null,
+        ]
+      : await Promise.all([
+          api.getProjectDetail(projectId),
+          safeFetchMasterDoc(projectId),
+          safeFetchProjectReadme(projectId),
+        ])
     syncChatAndPreviewProject({
       project: detail.project,
       files: detail.files || [],
@@ -1130,6 +1146,9 @@ export function createProjectSession(ctx) {
       masterDoc: state.previewMasterDoc || { available: false },
     })
 
+    if (openOpts?.suspendAutoCanvasLoad) {
+      ctx.v5Integration?.setSuspendAutoCanvasLoad?.(true)
+    }
     ctx.enterWorkroomLayer()
     ctx.setViewMode('workroom')
     ctx.syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId })

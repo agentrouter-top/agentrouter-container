@@ -30,6 +30,7 @@ export function createV5CanvasController({
   rootEl = null, subbarEl = null, viewportEl = null, toastEl = null,
   apiClient = api, loadPdfJs = null, onShowToast = null, onTabChange = null,
   onDelegateSwarmView = null, onDelegatePersonalView = null, maxKeepAliveSlots = 6,
+  skipAutoStandalone = false,
 } = {}) {
   const standaloneCfg = parseStandaloneParams()
   const isStandaloneMode = standaloneCfg.active
@@ -686,7 +687,10 @@ export function createV5CanvasController({
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') for (const [n, fn] of winBindings) window.addEventListener(n, fn)
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') document.addEventListener('keydown', onEscapeKeyDown)
-  if (isStandaloneMode) { syncFullscreenDom(); void tryOpenStandaloneTarget() }
+  if (isStandaloneMode) {
+    syncFullscreenDom()
+    if (!skipAutoStandalone) void tryOpenStandaloneTarget()
+  }
 
   return {
     openBrief, openDoc: openRigidA4Doc, openRigidA4Doc, openFile, openVersions, handleCanvasFocus,
@@ -724,6 +728,8 @@ export function initV5CanvasRuntime(opts = {}) {
     subbarEl: opts.subbarEl || document.getElementById('v5-canvas-subbar-mount'),
     viewportEl: opts.viewportEl || document.getElementById('v5-canvas-viewport-mount'),
     toastEl: opts.toastEl || document.getElementById('v5-canvas-toast-mount'),
+    ...(opts.apiClient ? { apiClient: opts.apiClient } : {}),
+    skipAutoStandalone: Boolean(opts.skipAutoStandalone),
     onShowToast: opts.onShowToast || null,
   })
   if (typeof window !== 'undefined') window.__v5Canvas = singletonV5Canvas

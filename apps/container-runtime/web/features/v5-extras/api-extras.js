@@ -2,8 +2,8 @@
 // - #3 Personal Long-Term Preferences Doc: GET/PUT /api/personal-space/preferences
 // - #4 Owner Read-Only Share Links: POST/GET/DELETE /api/projects/:id/shares(/:shareId)
 // - #4 Public Read-Only Share Viewer: GET /api/shares/:token, POST /api/shares/:token/unlock, GET /api/shares/:token/content
-// - Modular Plans & Entitlements: /api/container/v1/billing/me (fallback /billing/summary),
-//   /api/container/v1/entitlements (fallback /billing/plans), POST /api/container/v1/billing/subscriptions.
+// - Modular Plans & Entitlements: canonical /api/container/v1/billing/summary,
+//   /api/container/v1/billing/plans, POST /api/container/v1/billing/subscriptions.
 
 import { computeUtf8Bytes } from './dom-utils.js'
 
@@ -260,46 +260,39 @@ export async function fetchPublicShareContentText(
   return { text, contentType }
 }
 
-// ---- Billing, Monthly Tiers & Entitlements APIs (Graceful Multi-Endpoint Resolution) ---------------------
+// ---- Billing, Monthly Tiers & Entitlements APIs (Canonical Zero-404 Endpoints) ---------------------------
 
 export async function fetchBillingMe(opts = {}) {
-  try {
-    return await requestJson('/api/container/v1/billing/me', {
-      method: 'GET',
-      signal: opts.signal,
-      fetchImpl: opts.fetchImpl,
-    })
-  } catch (err) {
-    if (err?.status !== 404 && err?.status !== 405) throw err
-    return requestJson('/api/container/v1/billing/summary', {
-      method: 'GET',
-      signal: opts.signal,
-      fetchImpl: opts.fetchImpl,
-    })
+  if (opts?.cachedBilling && typeof opts.cachedBilling === 'object') {
+    return opts.cachedBilling
   }
+  return requestJson('/api/container/v1/billing/summary', {
+    method: 'GET',
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  })
 }
 
 export async function fetchAccountEntitlements(opts = {}) {
-  try {
-    return await requestJson('/api/container/v1/entitlements', {
-      method: 'GET',
-      signal: opts.signal,
-      fetchImpl: opts.fetchImpl,
-    })
-  } catch (err) {
-    if (err?.status !== 404 && err?.status !== 405) throw err
-    return requestJson('/api/container/v1/billing/plans', {
-      method: 'GET',
-      signal: opts.signal,
-      fetchImpl: opts.fetchImpl,
-    })
-  }
+  return requestJson('/api/container/v1/billing/plans', {
+    method: 'GET',
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  })
 }
 
 export async function fetchBillingAndEntitlementsSnapshot(opts = {}) {
+  const billingPromise =
+    opts?.cachedBilling && typeof opts.cachedBilling === 'object'
+      ? Promise.resolve(opts.cachedBilling)
+      : fetchBillingMe(opts)
+  const entitlementsPromise =
+    opts?.skipPlansFetch === true
+      ? Promise.resolve(null)
+      : fetchAccountEntitlements(opts)
   const [billingRes, entitlementsRes] = await Promise.allSettled([
-    fetchBillingMe(opts),
-    fetchAccountEntitlements(opts),
+    billingPromise,
+    entitlementsPromise,
   ])
   return {
     billing: billingRes.status === 'fulfilled' ? billingRes.value : null,
@@ -348,20 +341,6 @@ export async function persistAutoBalanceFallback(enabled, opts = {}) {
     store?.setItem?.(AUTO_FALLBACK_STORAGE_KEY, val ? '1' : '0')
   } catch {
     // ignore storage restrictions
-  }
-  // Best-effort sync to billing preference endpoint when supported by host runtime
-  if (opts.skipRemote !== true) {
-    try {
-      await requestJson('/api/container/v1/billing/me', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ autoBalanceFallback: val }),
-        signal: opts.signal,
-        fetchImpl: opts.fetchImpl,
-      })
-    } catch {
-      // Runtime may not expose PATCH /billing/me yet; local persistence remains authoritative
-    }
   }
   return { autoBalanceFallback: val }
 }

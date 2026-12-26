@@ -220,10 +220,112 @@ export function createAccountBillingView(ctx) {
     }
   }
 
-  async function refreshSessionData() {
-    state.me = await api.getMe()
+  async function ensureVaultItemsLoaded({ force = false } = {}) {
+    if (!state.me?.authenticated) return []
+    const profileId = state.selectedVaultProfileId
+    if (!profileId) {
+      state.vaultItems = []
+      return []
+    }
+    if (!force && state.__vaultItemsProfileId === profileId && Array.isArray(state.vaultItems)) {
+      return state.vaultItems
+    }
+    try {
+      const itemsRes = await api.listVaultItems(profileId)
+      state.vaultItems = itemsRes.items || []
+      state.__vaultItemsProfileId = profileId
+      refreshAccountAndProjectDrawers()
+      return state.vaultItems
+    } catch {
+      state.vaultItems = []
+      return []
+    }
+  }
+
+  async function hydrateSecondarySessionData({ includeVaultItems = false, includePersonalSpace = false } = {}) {
     const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
     const billingEnabled = isBillingEnabled(state.definition)
+    if (!state.me?.authenticated || (isOperatorShared && (state.me.isGuest || !state.me.isOperator))) {
+      return
+    }
+    const vaultEnabled = Boolean(
+      state.definition?.vaultSchema || state.definition?.intake?.vaultMount?.enabled,
+    )
+    const now = Date.now()
+    const skipPersonal =
+      !includePersonalSpace ||
+      Boolean(
+        state.__personalSpaceHydrating ||
+          (Number(state.__personalSpaceHydratedAt || 0) > 0 &&
+            now - Number(state.__personalSpaceHydratedAt) < 10_000),
+      )
+
+    state.__projectsHydrating = true
+    if (!skipPersonal) state.__personalSpaceHydrating = true
+    try {
+      const [creditsRes, billingRes, projectsRes, vaultRes, spacesRes, opProjectsRes, personalRes] =
+        await Promise.all([
+          billingEnabled ? api.getCredits().catch(() => null) : Promise.resolve(null),
+          billingEnabled ? api.getBillingSummary().catch(() => null) : Promise.resolve(null),
+          api.listProjects().catch(() => ({ projects: [] })),
+          vaultEnabled ? api.listVaultProfiles().catch(() => ({ profiles: [] })) : Promise.resolve({ profiles: [] }),
+          state.definition?.spacePolicy?.sharedSpaceEnabled !== false
+            ? api.getSharedSpaces().catch(() => ({ studioFiles: [], customerFiles: [] }))
+            : Promise.resolve({ studioFiles: [], customerFiles: [] }),
+          state.me?.isExplicitOperator
+            ? api.listOperatorProjects(150).catch(() => ({ projects: [] }))
+            : Promise.resolve({ projects: [] }),
+          skipPersonal ? Promise.resolve(null) : api.listPersonalSpaceFiles().catch(() => null),
+        ])
+      state.credits = creditsRes
+      state.billing = billingRes
+      syncProjectListAndFreshness(projectsRes)
+      state.__projectsHydratedAt = Date.now()
+      state.operatorProjects = Array.isArray(opProjectsRes?.projects) ? opProjectsRes.projects : []
+      state.vaultProfiles = vaultRes.profiles || []
+      state.sharedSpaces = {
+        studioFiles: Array.isArray(spacesRes?.studioFiles) ? spacesRes.studioFiles : [],
+        customerFiles: Array.isArray(spacesRes?.customerFiles) ? spacesRes.customerFiles : [],
+      }
+      if (personalRes && Array.isArray(personalRes.files)) {
+        state.personalSpaceFiles = personalRes.files
+        state.personalSpaceGroups = Array.isArray(personalRes.groups) ? personalRes.groups : []
+        state.personalSpaceLooseFiles = Array.isArray(personalRes.looseFiles) ? personalRes.looseFiles : []
+        state.personalSpaceTotalBytes = Math.max(0, Number(personalRes.totalBytes || 0) || 0)
+        state.__personalSpaceHydratedAt = Date.now()
+      }
+      ctx.workspaceCanvas?.setSharedSpaces(state.sharedSpaces)
+      if (!state.selectedVaultProfileId && state.vaultProfiles.length > 0) {
+        state.selectedVaultProfileId = state.vaultProfiles[0].id
+      }
+      if (includeVaultItems && state.selectedVaultProfileId) {
+        await ensureVaultItemsLoaded({ force: true })
+      }
+
+      ctx.renderTopbarAccountPill()
+      ctx.renderStorefrontNavCta()
+      refreshAccountAndProjectDrawers()
+      ctx.renderCanvasProjectTabs?.()
+      ctx.updateOpenCanvasButton()
+      ctx.updateComposerLockAndDisabled()
+      ctx.v5Integration?.sync?.()
+
+      // Feed hydrated billing directly into v5-extras (zero duplicate /billing/summary!) + refresh comms unread
+      void ctx.v5Extras?.hydrateFromSession?.({
+        billing: state.billing,
+        entitlements: state.me?.entitlements ? { entitlements: state.me.entitlements } : null,
+        authenticated: Boolean(state.me?.authenticated),
+        fetchPlans: false,
+      })
+    } finally {
+      state.__projectsHydrating = false
+      if (!skipPersonal) state.__personalSpaceHydrating = false
+    }
+  }
+
+  async function refreshSessionData(opts = {}) {
+    state.me = opts?.preloadedMe || (await api.getMe())
+    const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
     if (!state.me.authenticated || (isOperatorShared && (state.me.isGuest || !state.me.isOperator))) {
       state.credits = null
       state.billing = null
@@ -233,6 +335,7 @@ export function createAccountBillingView(ctx) {
       state.operatorProjects = []
       state.vaultProfiles = []
       state.vaultItems = []
+      state.__vaultItemsProfileId = ''
       state.sharedSpaces = { studioFiles: [], customerFiles: [] }
       ctx.workspaceCanvas?.setSharedSpaces(state.sharedSpaces)
       ctx.renderTopbarAccountPill()
@@ -242,49 +345,20 @@ export function createAccountBillingView(ctx) {
       return
     }
 
-    const vaultEnabled = Boolean(
-      state.definition?.vaultSchema || state.definition?.intake?.vaultMount?.enabled,
-    )
-    const [creditsRes, billingRes, projectsRes, vaultRes, spacesRes, opProjectsRes] = await Promise.all([
-      billingEnabled ? api.getCredits() : Promise.resolve(null),
-      billingEnabled ? api.getBillingSummary().catch(() => null) : Promise.resolve(null),
-      api.listProjects(),
-      vaultEnabled ? api.listVaultProfiles() : Promise.resolve({ profiles: [] }),
-      state.definition?.spacePolicy?.sharedSpaceEnabled !== false
-        ? api.getSharedSpaces().catch(() => ({ studioFiles: [], customerFiles: [] }))
-        : Promise.resolve({ studioFiles: [], customerFiles: [] }),
-      state.me?.isExplicitOperator
-        ? api.listOperatorProjects(150).catch(() => ({ projects: [] }))
-        : Promise.resolve({ projects: [] }),
-    ])
-    state.credits = creditsRes
-    state.billing = billingRes
-    syncProjectListAndFreshness(projectsRes)
-    state.operatorProjects = Array.isArray(opProjectsRes?.projects) ? opProjectsRes.projects : []
-    state.vaultProfiles = vaultRes.profiles || []
-    state.sharedSpaces = {
-      studioFiles: Array.isArray(spacesRes?.studioFiles) ? spacesRes.studioFiles : [],
-      customerFiles: Array.isArray(spacesRes?.customerFiles) ? spacesRes.customerFiles : [],
-    }
-    ctx.workspaceCanvas?.setSharedSpaces(state.sharedSpaces)
-    if (!state.selectedVaultProfileId && state.vaultProfiles.length > 0) {
-      state.selectedVaultProfileId = state.vaultProfiles[0].id
-    }
-    if (state.selectedVaultProfileId) {
-      try {
-        const itemsRes = await api.listVaultItems(state.selectedVaultProfileId)
-        state.vaultItems = itemsRes.items || []
-      } catch {
-        state.vaultItems = []
-      }
+    if (opts?.deferSecondary === true) {
+      ctx.renderTopbarAccountPill()
+      ctx.updateComposerLockAndDisabled()
+      void hydrateSecondarySessionData({
+        includeVaultItems: false,
+        includePersonalSpace: opts?.includePersonalSpace !== false,
+      })
+      return
     }
 
-    ctx.renderTopbarAccountPill()
-    ctx.renderStorefrontNavCta()
-    refreshAccountAndProjectDrawers()
-    ctx.renderCanvasProjectTabs?.()
-    ctx.updateOpenCanvasButton()
-    ctx.updateComposerLockAndDisabled()
+    await hydrateSecondarySessionData({
+      includeVaultItems: Boolean(opts?.includeVaultItems),
+      includePersonalSpace: Boolean(opts?.includePersonalSpace),
+    })
   }
 
   async function ensureGuestAuthenticated() {
@@ -351,6 +425,7 @@ export function createAccountBillingView(ctx) {
     if (!state.me?.authenticated) return
     const res = await api.listProjects()
     syncProjectListAndFreshness(res)
+    state.__projectsHydratedAt = Date.now()
     ctx.renderStorefrontNavCta()
     refreshAccountAndProjectDrawers()
     ctx.renderCanvasProjectTabs?.()
@@ -590,13 +665,7 @@ export function createAccountBillingView(ctx) {
   function bindAccountBillingListeners() {
     el('vault-profile-select')?.addEventListener('change', async (e) => {
       state.selectedVaultProfileId = e.target.value
-      if (state.selectedVaultProfileId) {
-        const res = await api.listVaultItems(state.selectedVaultProfileId)
-        state.vaultItems = res.items || []
-      } else {
-        state.vaultItems = []
-      }
-      refreshAccountAndProjectDrawers()
+      await ensureVaultItemsLoaded({ force: true })
     })
 
     el('vault-create-profile-form')?.addEventListener('submit', async (e) => {
@@ -656,6 +725,8 @@ export function createAccountBillingView(ctx) {
 
   return {
     refreshAccountAndProjectDrawers,
+    ensureVaultItemsLoaded,
+    hydrateSecondarySessionData,
     refreshSessionData,
     ensureGuestAuthenticated,
     refreshCreditsAndSync,

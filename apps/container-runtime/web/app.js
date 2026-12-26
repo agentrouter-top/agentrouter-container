@@ -31,7 +31,22 @@ import {
 import { createCanvasRegistry, mountDefaultCanvasPlugins } from './kit/canvas-registry.js'
 import { createCommerceKit, registerCommerceAdapters } from './kit/commerce-kit.js'
 import { bootstrapV5Extras } from './features/v5-extras/index.js'
+import { initV5CanvasRuntime } from './features/v5-canvas/index.js'
+import { createIdentityDialogController } from './features/v5-shell/identity-dialog.js'
 import { createV5Integration } from './features/v5-integration.js'
+import {
+  consumeReloadRestoreSnapshot,
+  detectBootMode,
+  hydrateStorefrontCoverImages,
+  markBootReady,
+  peekReloadRestoreSnapshot,
+  registerWindowNavHooks,
+  reloadPreservingWorkspaceState,
+  routeInitialBootView,
+  runStandalonePreviewFastPath,
+  setBootModeAttribute,
+  startParallelBootPrefetch,
+} from './modules/boot-fastpath.js'
 
 import { createAccountBillingView } from './views/account-billing-view.js'
 import { createComposerController } from './views/composer-controller.js'
@@ -242,9 +257,31 @@ function setViewMode(mode) {
   ctx.v5Integration?.sync()
 }
 
+function ensureStorefrontController() {
+  if (ctx.storefront) return ctx.storefront
+  hydrateStorefrontCoverImages(document)
+  ctx.storefront = createStorefrontController({
+    onStartProject: () => { void ctx.startFreshConsultationView() },
+    onEnterWorkroom: () => { void ctx.enterWorkroomSmart() },
+    onResumeProject: (projectId) => {
+      if (projectId) void ctx.openProject(projectId).catch(() => ctx.enterWorkroomSmart())
+      else void ctx.enterWorkroomSmart()
+    },
+    onUseCaseTemplate: (caseItem) => { void ctx.startProjectFromTemplate(caseItem) },
+    onOpenIdentityDialog: (mode) => { ctx.openIdentityDialog?.(mode) },
+  })
+  return ctx.storefront
+}
+
 function enterWorkroomLayer() {
   state.layer = 'workroom'
-  ctx.storefront?.showWorkroom()
+  if (ctx.storefront) {
+    ctx.storefront.showWorkroom()
+  } else {
+    el('layer-storefront')?.classList.add('hidden')
+    el('app')?.classList.remove('hidden')
+    document.body?.classList?.add('is-workroom-mode')
+  }
   ctx.v5Integration?.sync()
 }
 
@@ -258,8 +295,11 @@ async function returnToStorefrontLayer() {
   stopActiveVoicePlayback()
   state.layer = 'storefront'
   syncBrowserUrl({ layer: 'storefront', viewMode: state.viewMode, projectId: null })
+  const sf = ensureStorefrontController()
+  setBootModeAttribute('home', document)
+  markBootReady('home', document)
   renderStorefrontNavCta()
-  ctx.storefront?.showStorefront()
+  sf.showStorefront()
   ctx.v5Integration?.sync()
 }
 
@@ -341,6 +381,13 @@ Object.assign(
     enterWorkroomLayer,
     returnToStorefrontLayer,
     openQuickUploadView,
+    reloadPreservingWorkspaceState: () =>
+      reloadPreservingWorkspaceState({
+        state,
+        doc: document,
+        win: window,
+        canvas: ctx.workspaceCanvas?.getV5Canvas?.() || window.__v5Canvas || null,
+      }),
   },
   createShellUi(ctx),
   createWelcomeView(ctx),
@@ -405,12 +452,50 @@ function bindListeners() {
 }
 
 async function init() {
+  const bootMode = detectBootMode(window.location)
+  window.__reloadPreservingWorkspaceState = ctx.reloadPreservingWorkspaceState
+
+  if (bootMode === 'share') {
+    ctx.v5Integration = createV5Integration(ctx)
+    ctx.v5Integration.stitchDomSlots()
+    ctx.v5Extras = bootstrapV5Extras(ctx, {
+      viewportHostEl: ctx.v5Integration.getExtrasViewportMount(),
+      onReloadForUpdate: ctx.reloadPreservingWorkspaceState,
+    })
+    if (ctx.v5Extras?.isGuestShareRoute?.()) {
+      markBootReady('share', document)
+      return
+    }
+  }
+
+  if (bootMode === 'standalone') {
+    await runStandalonePreviewFastPath({
+      apiClient: api,
+      state,
+      doc: document,
+      win: window,
+      createCanvasController: initV5CanvasRuntime,
+      createIdentityDialog: createIdentityDialogController,
+    })
+    return
+  }
+
+  // Fire critical-path boot calls in parallel at t=0 (collapses 5 serial waves into 1 RTT!)
+  const params = new URLSearchParams(window.location.search)
+  const pendingRestore = peekReloadRestoreSnapshot()
+  const { requestedProjectId, prefetchProjectId, promise: bootPrefetchPromise } =
+    startParallelBootPrefetch({ apiClient: api, params, pendingRestore })
+
   ctx.v5Integration = createV5Integration(ctx)
   ctx.v5Integration.stitchDomSlots()
   ctx.v5Extras = bootstrapV5Extras(ctx, {
     viewportHostEl: ctx.v5Integration.getExtrasViewportMount(),
+    autoHydrateBilling: false,
+    autoHydrateComms: false,
+    onReloadForUpdate: ctx.reloadPreservingWorkspaceState,
   })
   if (ctx.v5Extras?.isGuestShareRoute?.()) {
+    markBootReady('share', document)
     return
   }
 
@@ -604,27 +689,9 @@ async function init() {
     onDropSharedFiles: ctx.handleUploadSharedFiles,
   })
 
-  ctx.storefront = createStorefrontController({
-    onStartProject: () => {
-      void ctx.startFreshConsultationView()
-    },
-    onEnterWorkroom: () => {
-      void ctx.enterWorkroomSmart()
-    },
-    onResumeProject: (projectId) => {
-      if (projectId) {
-        void ctx.openProject(projectId).catch(() => ctx.enterWorkroomSmart())
-      } else {
-        void ctx.enterWorkroomSmart()
-      }
-    },
-    onUseCaseTemplate: (caseItem) => {
-      void ctx.startProjectFromTemplate(caseItem)
-    },
-    onOpenIdentityDialog: (mode) => {
-      ctx.openIdentityDialog?.(mode)
-    },
-  })
+  if (bootMode === 'home') {
+    ensureStorefrontController()
+  }
 
   ctx.v5Integration.mount()
 
@@ -637,40 +704,37 @@ async function init() {
   // Default BOTH mobile and desktop composer to text mode (`setComposerMode('text')`)
   ctx.setComposerMode('text')
 
-  const defRes = await api.getDefinition()
+  const [defRes, meRes, prefetchedProject, prefetchedPersonal] = await bootPrefetchPromise
   state.definition = defRes.limits ? { ...defRes.container, limits: defRes.limits } : defRes.container
   ctx.commerceKit.setState({ definition: state.definition })
   ctx.applyBranding(state.definition)
+  if (prefetchedPersonal && Array.isArray(prefetchedPersonal.files)) {
+    state.personalSpaceFiles = prefetchedPersonal.files
+    state.personalSpaceGroups = Array.isArray(prefetchedPersonal.groups) ? prefetchedPersonal.groups : []
+    state.personalSpaceLooseFiles = Array.isArray(prefetchedPersonal.looseFiles)
+      ? prefetchedPersonal.looseFiles
+      : []
+    state.personalSpaceTotalBytes = Math.max(0, Number(prefetchedPersonal.totalBytes || 0) || 0)
+    state.__personalSpaceHydratedAt = Date.now()
+  }
   if (state.definition?.canvasPolicy?.storefrontEnabled === false) {
     enterWorkroomLayer()
   }
 
-  await ctx.refreshSessionData()
+  const canFastOpenPrefetched = Boolean(
+    meRes?.authenticated &&
+      prefetchProjectId &&
+      prefetchedProject?.detail?.project?.id === prefetchProjectId,
+  )
+  const deferSecondary = canFastOpenPrefetched || bootMode === 'home'
+  await ctx.refreshSessionData({
+    preloadedMe: meRes,
+    deferSecondary,
+    includePersonalSpace: bootMode === 'workspace',
+  })
 
   // Expose safe navigation hooks
-  window.__openDemoProject = async (projectId) => {
-    await ctx.openProject(projectId || state.projects[0]?.id)
-  }
-  window.__enterWorkroom = () => ctx.enterWorkroomSmart()
-  window.__showStorefront = () => returnToStorefrontLayer()
-  window.__openFileInCanvas = (fileOrId, opts) => ctx.workspaceCanvas?.openFile(fileOrId, opts)
-  window.__openAndFocus = (fileId, anchor) => ctx.workspaceCanvas?.openAndFocus(fileId, anchor)
-  window.__focusTimelineEvent = (seq) => ctx.timeline.focusEvent(seq)
-  window.__closeCanvas = () => ctx.workspaceCanvas?.close()
-  window.__openStudioDrawer = (tab) => ctx.openStudioProgressDrawer(tab)
-  window.__refreshSharedSpaces = () => ctx.refreshSharedSpaces()
-  window.__openBillingModal = (tab) => ctx.openCreditsModal(tab || 'wallet')
-  window.__startFromTemplate = (templateId) => ctx.startProjectFromTemplate(templateId)
-  window.__startBlankProject = (title) => ctx.startBlankProject(title)
-  window.__openDropIntake = () => ctx.openDropIntakeView()
-  window.__switchPreviewProject = (projectId, opts) => ctx.switchPreviewProject(projectId, opts)
-  window.__switchPreviewSpace = (space, opts) => ctx.switchPreviewSpace(space, opts)
-  window.__archiveProject = (projectId) => ctx.handleArchiveProject(projectId)
-  window.__canvasRegistry = ctx.canvasRegistry
-  window.__commerceKit = ctx.commerceKit
-  window.__teamBoardKit = ctx.teamBoardKit
-  window.__v5Integration = ctx.v5Integration
-  window.__registerCanvasPlugin = (descriptor) => ctx.canvasRegistry.registerCanvasPlugin(descriptor)
+  registerWindowNavHooks(window, ctx, state, returnToStorefrontLayer)
 
   window.addEventListener('hashchange', () => {
     if (window.location.hash === '#workroom' && state.layer !== 'workroom') {
@@ -678,7 +742,6 @@ async function init() {
     }
   })
 
-  const params = new URLSearchParams(window.location.search)
   const urlInvite = params.get('invite')?.trim() || ''
   if (urlInvite) {
     ctx.pendingInviteCode = urlInvite
@@ -695,66 +758,29 @@ async function init() {
     }
   }
 
-  const requestedProjectId = params.get('project')?.trim() || ''
-  const requestedIntake = params.get('intake')?.trim() || ''
-  const storefrontEnabled = state.definition?.canvasPolicy?.storefrontEnabled !== false
-  const isOperatorShared = state.definition?.spacePolicy?.workspaceAccess === 'operator_shared'
-  const isManualDropDefault =
-    storefrontEnabled &&
-    isDocStudioBlankProjectSupported() &&
-    state.me?.deliveryReleaseMode === 'manual_release'
-
-  if (!storefrontEnabled) {
-    if (isOperatorShared && (!state.me?.authenticated || state.me?.isGuest || !state.me?.isOperator)) {
-      await ctx.enterWorkroomSmart()
-    } else if (requestedProjectId && state.me?.authenticated) {
-      try {
-        await ctx.openProject(requestedProjectId)
-      } catch {
-        await ctx.enterWorkroomSmart()
-      }
-    } else {
-      await ctx.enterWorkroomSmart()
-    }
-  } else if (requestedIntake === 'drop') {
-    await ctx.openDropIntakeView()
-  } else if (requestedProjectId) {
-    if (!state.me?.authenticated && state.me?.authMode === 'oidc') {
-      if (api.isSafeRedirectUrl(state.me.oidcLoginUrl)) {
-        el('oidc-login-link')?.setAttribute('href', state.me.oidcLoginUrl)
-      }
-      enterWorkroomLayer()
-      setViewMode('oidc-gate')
-    } else if (state.me?.authenticated) {
-      try {
-        await ctx.openProject(requestedProjectId)
-        await ctx.checkReturningTopupOrder()
-      } catch {
-        await ctx.enterWorkroomSmart()
-      }
-    } else {
-      await ctx.enterWorkroomSmart()
-    }
-  } else if (params.get('view') === 'new') {
-    await ctx.startFreshConsultationView()
-  } else if (
-    params.get('view') === 'workroom' ||
-    params.get('topupOrder') ||
-    window.location.hash === '#workroom'
-  ) {
-    await ctx.enterWorkroomSmart()
-    await ctx.checkReturningTopupOrder()
-  } else if (isManualDropDefault) {
-    await ctx.openDropIntakeView()
-  } else {
-    state.layer = 'storefront'
-    renderStorefrontNavCta()
-    ctx.storefront.showStorefront({ preserveScroll: true })
-  }
+  const restoreSnap = consumeReloadRestoreSnapshot()
+  await routeInitialBootView({
+    params,
+    requestedProjectId: params.get('project')?.trim() || requestedProjectId,
+    prefetchedProject,
+    restoreSnap,
+    ctx,
+    state,
+    apiClient: api,
+    isDocStudioBlankProjectSupported,
+    ensureStorefrontController,
+    enterWorkroomLayer,
+    setViewMode,
+    renderStorefrontNavCta,
+    el,
+    doc: document,
+    win: window,
+  })
   ctx.v5Integration?.sync()
 }
 
 init().catch((err) => {
+  markBootReady('workspace', document)
   const main = document.querySelector('.studio-main')
   if (main) {
     main.textContent = `服务空间初始化失败：${err.message}`

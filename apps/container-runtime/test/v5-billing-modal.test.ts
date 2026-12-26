@@ -519,7 +519,6 @@ describe('Fixed-Geometry U1 Centered Billing Modal, Per-Project Usage API & Left
 
     let closeCount = 0
     const fetchMock = vi.fn(async (url: string) => {
-      if (url === '/api/container/v1/billing/me') return makeJsonResponse(404, {})
       if (url === '/api/container/v1/billing/summary') {
         return makeJsonResponse(200, {
           creditsPerYuan: 100,
@@ -560,7 +559,7 @@ describe('Fixed-Geometry U1 Centered Billing Modal, Per-Project Usage API & Left
           ],
         })
       }
-      if (url === '/api/container/v1/entitlements') {
+      if (url === '/api/container/v1/billing/plans') {
         return makeJsonResponse(200, { entitlements: { planId: 'pro', values: { collaborationModes: ['teamwork', 'swarm'] } } })
       }
       return makeJsonResponse(404, {})

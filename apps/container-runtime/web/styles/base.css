@@ -152,3 +152,197 @@ a {
   flex-shrink: 0;
 }
 
+/* --------------------------------------------------------------------------
+   2. 0ms Boot-Mode Gate & Solid-Porcelain Boot Skeleton (Zero Storefront Flash)
+   -------------------------------------------------------------------------- */
+@keyframes bootSkelPulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.92;
+  }
+}
+
+.boot-skel-workspace {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: #EFEFF5;
+}
+
+.boot-skel-topbar {
+  height: 48px;
+  flex: 0 0 48px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px;
+  background: #EFEFF5;
+}
+
+.boot-skel-brand-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: #DCD9E8;
+  flex-shrink: 0;
+}
+
+.boot-skel-spacer {
+  flex: 1;
+}
+
+.boot-skel-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 204px minmax(0, 1fr) minmax(320px, 40%);
+  gap: 10px;
+  padding: 0 10px 10px;
+}
+
+.boot-skel-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 8px;
+}
+
+.boot-skel-island {
+  display: flex;
+  flex-direction: column;
+  background: #FFFFFF;
+  border: 1px solid rgba(43, 37, 66, 0.08);
+  border-radius: 12px;
+  box-shadow: 0 1px 3px rgba(21, 19, 32, 0.04);
+  overflow: hidden;
+}
+
+.boot-skel-island-head {
+  height: 40px;
+  flex: 0 0 40px;
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  border-bottom: 1px solid rgba(43, 37, 66, 0.06);
+  background: #FFFFFF;
+}
+
+.boot-skel-page {
+  padding: 28px 34px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.boot-skel-page.is-centered {
+  width: min(740px, calc(100% - 32px));
+  margin: 22px auto;
+  min-height: 520px;
+  background: #FFFFFF;
+  border: 1px solid rgba(43, 37, 66, 0.08);
+  border-radius: 10px;
+  box-shadow: 0 2px 10px rgba(21, 19, 32, 0.04);
+}
+
+.boot-skel-stream {
+  padding: 22px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.boot-skel-standalone {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: #FAF9FC;
+}
+
+.boot-skel-standalone-bar {
+  height: 44px;
+  flex: 0 0 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 18px;
+  background: #FFFFFF;
+  border-bottom: 1px solid rgba(43, 37, 66, 0.08);
+}
+
+.boot-skel-standalone-desk {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.boot-skel-bar,
+.boot-skel-line {
+  height: 10px;
+  border-radius: 5px;
+  background: #E7E5F1;
+  animation: bootSkelPulse 1.5s ease-in-out infinite;
+}
+
+.boot-skel-bar.is-xs {
+  width: 68px;
+}
+
+.boot-skel-bar.is-sm {
+  width: 96px;
+}
+
+.boot-skel-bar.is-md {
+  width: 148px;
+}
+
+.boot-skel-bar.is-lg {
+  width: 172px;
+}
+
+.boot-skel-line.is-title {
+  height: 16px;
+  width: 46%;
+  margin-bottom: 6px;
+  background: #DDD9EB;
+}
+
+.boot-skel-line.is-w94 {
+  width: 94%;
+}
+
+.boot-skel-line.is-w90 {
+  width: 90%;
+}
+
+.boot-skel-line.is-w80 {
+  width: 80%;
+}
+
+.boot-skel-line.is-w74 {
+  width: 74%;
+}
+
+.boot-skel-line.is-w68 {
+  width: 68%;
+}
+
+.boot-skel-gap {
+  height: 12px;
+}
+
+@media (max-width: 1023px) {
+  .boot-skel-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .boot-skel-rail,
+  .boot-skel-grid > .boot-skel-island:last-child {
+    display: none;
+  }
+}
+
+

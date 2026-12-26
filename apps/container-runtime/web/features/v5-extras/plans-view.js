@@ -354,11 +354,16 @@ export function createPlansViewController({
     }, getWin())
   }
 
-  async function hydrateFromServer() {
-    const snap = await fetchBillingAndEntitlementsSnapshot({ fetchImpl })
-    if (snap.billing || snap.entitlements) {
+  async function hydrateFromServer(hydrateOpts = {}) {
+    const snap = await fetchBillingAndEntitlementsSnapshot({
+      fetchImpl,
+      cachedBilling: hydrateOpts?.cachedBilling || null,
+      skipPlansFetch: Boolean(hydrateOpts?.skipPlansFetch),
+    })
+    const effectiveEntitlements = snap.entitlements || hydrateOpts?.cachedEntitlements || null
+    if (snap.billing || effectiveEntitlements) {
       config = hydrateEntitlementConfigFromApi({
-        billing: snap.billing, entitlements: snap.entitlements, baseConfig: config, storage,
+        billing: snap.billing, entitlements: effectiveEntitlements, baseConfig: config, storage,
       })
       notifyConfigUpdated()
       if (hostEl && scrimEl && scrimEl.parentNode) render(hostEl)
