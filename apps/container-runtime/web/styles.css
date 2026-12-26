@@ -77,4 +77,7 @@
 @import './styles/features/v5-swarm/index.css';
 @import './styles/features/v5-stream/index.css';
 @import './styles/features/v5-extras/index.css';
+@import './styles/features/v5-extras/comms-modal.css';
 @import './styles/features/v5-integration.css';
+@import './styles/features/v5-stream/region-capture.css';
+

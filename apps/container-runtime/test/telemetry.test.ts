@@ -610,8 +610,8 @@ describe('Container Runtime Telemetry Outbox, Summary & Push Reporting', () => {
       expect(summary.recipe).toBe('bid-delivery-v1')
       expect(summary.executionMode).toBe('local_bridge')
       expect(summary.appId).toBe('ad-5sg5vnk2pl')
-      expect(summary.orders.total).toBe(2) // proj1 (completed) + proj3 (in_progress); proj2 was purged!
-      expect(summary.orders.byStatus).toEqual({ completed: 1, in_progress: 1 })
+      expect(summary.orders.total).toBe(2) // proj1 (delivered — continuous repo) + proj3 (in_progress); proj2 was purged!
+      expect(summary.orders.byStatus).toEqual({ delivered: 1, in_progress: 1 })
       expect(summary.deliveries.publishedCount).toBe(1)
       expect(summary.projectSpace.fileCount).toBe(2)
       expect(summary.projectSpace.totalBytes).toBeGreaterThan(0)

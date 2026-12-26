@@ -24,6 +24,10 @@ import {
 } from '../modules/state.js'
 import { deriveTeamState } from '../modules/team-ops.js'
 import { createVoiceRecorder } from '../modules/voice-recorder.js'
+import {
+  BLOCKED_SLASH_WHISPER_TEXT,
+  parseLeadingSlashCommand,
+} from '../features/v5-stream/slash-palette.js'
 import { buildQuotedMessageBody } from './composer-ui.js'
 import { getMaxProjectStorageBytes, getMaxUploadFileBytes } from './project-actions.js'
 import {
@@ -45,6 +49,7 @@ export function createComposerController(ctx) {
   let activeSendAbortController = null
 
   function isEngineRunningForQueue() {
+    if (isManualReleaseProject(state.activeProject)) return false
     if (ctx.v5Stream && typeof ctx.v5Stream.isEngineRunning === 'function') {
       return Boolean(ctx.v5Stream.isEngineRunning())
     }
@@ -285,9 +290,91 @@ export function createComposerController(ctx) {
     }
   }
 
+  async function postProjectMessagePayload(projectId, payload) {
+    const slashCommand =
+      typeof payload.slashCommand === 'string' && payload.slashCommand.trim()
+        ? payload.slashCommand.trim().toLowerCase()
+        : null
+    if (!slashCommand) {
+      return api.postProjectMessage(projectId, payload)
+    }
+
+    const cleanAnns = Array.isArray(payload.stagedAnnotationIds)
+      ? payload.stagedAnnotationIds.filter(Boolean)
+      : []
+    const cleanFiles = Array.isArray(payload.stagedFileIds)
+      ? payload.stagedFileIds.filter(Boolean)
+      : []
+    const quote = payload.quote
+    const validQuote =
+      quote &&
+      String(quote.fileId || '').trim() &&
+      String(quote.filename || '').trim() &&
+      String(quote.selectedText || '').trim()
+        ? {
+            fileId: String(quote.fileId).trim(),
+            filename: String(quote.filename).trim(),
+            selectedText: String(quote.selectedText).trim(),
+            ...(String(quote.sectionTitle || '').trim()
+              ? { sectionTitle: String(quote.sectionTitle).trim() }
+              : {}),
+            ...(quote.spaceScope ? { spaceScope: quote.spaceScope } : {}),
+          }
+        : undefined
+    const ctxMeta = { slashCommand }
+    const ctxSource =
+      payload.previewContext && typeof payload.previewContext === 'object'
+        ? payload.previewContext
+        : null
+    if (ctxSource) {
+      if (String(ctxSource.previewProjectId || '').trim()) {
+        ctxMeta.previewProjectId = String(ctxSource.previewProjectId).trim()
+      }
+      if (String(ctxSource.moduleId || '').trim()) {
+        ctxMeta.moduleId = String(ctxSource.moduleId).trim()
+      }
+      if (String(ctxSource.modulePath || '').trim()) {
+        ctxMeta.modulePath = String(ctxSource.modulePath).trim()
+      }
+      if (String(ctxSource.sectionTitle || '').trim()) {
+        ctxMeta.sectionTitle = String(ctxSource.sectionTitle).trim()
+      }
+    }
+    const cleanCollabMode =
+      typeof payload.collaborationMode === 'string' && payload.collaborationMode.trim()
+        ? payload.collaborationMode.trim()
+        : undefined
+    if (cleanCollabMode) {
+      ctxMeta.collaborationMode = cleanCollabMode
+    }
+    return api.apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        body: payload.body,
+        format: payload.format || 'plain',
+        attachments: payload.attachments || [],
+        ...(validQuote ? { quote: validQuote } : {}),
+        ...(cleanCollabMode ? { collaborationMode: cleanCollabMode } : {}),
+        slashCommand,
+        ...ctxMeta,
+        meta: ctxMeta,
+        ...(cleanAnns.length > 0 ? { stagedAnnotationIds: cleanAnns } : {}),
+        ...(cleanFiles.length > 0 ? { stagedFileIds: cleanFiles } : {}),
+        idempotencyKey: payload.idempotencyKey || api.generateIdempotencyKey('msg'),
+      }),
+    })
+  }
+
   async function handleSendTextMessage(
     rawText,
-    { forceStagedDispatch = false, prioritySteer = false, fromQueue = false, quoteOverride = null } = {},
+    {
+      forceStagedDispatch = false,
+      prioritySteer = false,
+      fromQueue = false,
+      quoteOverride = null,
+      slashCommand = null,
+    } = {},
   ) {
     // 1. R1 inline 1-5 rating intercept (1-5 enters Step 2 without S2-D pollution; other text vanishes R1 & sends!)
     if (!fromQueue && !prioritySteer && !forceStagedDispatch && ctx.v5Stream?.interceptComposerSubmit) {
@@ -298,6 +385,28 @@ export function createComposerController(ctx) {
     }
 
     const body = String(rawText || '').trim()
+
+    // 1b. Layer 1 frontend slash command allowlist (blocks unknown `/xxx`, routes `/feedback` locally)
+    const parsedSlash = parseLeadingSlashCommand(body)
+    if (parsedSlash?.kind === 'blocked') {
+      if (ctx.v5Stream?.showBlockedSlashWhisper) {
+        ctx.v5Stream.showBlockedSlashWhisper(parsedSlash.cmd)
+      } else {
+        ctx.showToast?.(BLOCKED_SLASH_WHISPER_TEXT, 'info', 4000)
+      }
+      return { handled: true, blocked: true, command: parsedSlash.cmd }
+    }
+    if (parsedSlash?.kind === 'allowed' && parsedSlash.localOnly) {
+      if (el('chat-input')) {
+        el('chat-input').value = ''
+        el('chat-input').style.height = 'auto'
+      }
+      ctx.v5Stream?.c3Composer?.setValue('')
+      ctx.v5Stream?.triggerInlineRating?.({ trigger: 'slash_feedback' })
+      return { handled: true, localAction: 'feedback' }
+    }
+    const effectiveSlashCommand =
+      slashCommand || (parsedSlash?.kind === 'allowed' && parsedSlash.serverBound ? parsedSlash.id : null)
     const activeStagedAnns = state.activeProjectId
       ? getActiveStagedAnnotations(state.activeProjectId)
       : []
@@ -446,7 +555,7 @@ export function createComposerController(ctx) {
 
         const activeCollaborationMode =
           ctx.teamBoardKit?.getCollaborationMode?.() || state.collaborationMode || 'teamwork'
-        res = await api.postProjectMessage(project.id, {
+        res = await postProjectMessagePayload(project.id, {
           body: finalBody,
           format,
           attachments: uploadedAttachments,
@@ -455,6 +564,7 @@ export function createComposerController(ctx) {
           stagedAnnotationIds,
           stagedFileIds,
           collaborationMode: activeCollaborationMode,
+          ...(effectiveSlashCommand ? { slashCommand: effectiveSlashCommand } : {}),
           idempotencyKey,
         })
         clearStagedFilesForProject(project.id)
@@ -462,6 +572,15 @@ export function createComposerController(ctx) {
       } catch (sendErr) {
         state.awaitingFrontdesk = false
         state.coordinatorReceiptState = null
+        if (sendErr?.code === 'slash_command_not_allowed' || sendErr?.error === 'slash_command_not_allowed') {
+          const blockedCmd = sendErr?.details?.command || parsedSlash?.cmd || '/cmd'
+          if (ctx.v5Stream?.showBlockedSlashWhisper) {
+            ctx.v5Stream.showBlockedSlashWhisper(blockedCmd)
+          } else {
+            ctx.showToast?.(sendErr?.message || BLOCKED_SLASH_WHISPER_TEXT, 'info', 4000)
+          }
+          return
+        }
         if (sendErr?.code === 'entitlement_required' || sendErr?.error === 'entitlement_required') {
           if (el('chat-input') && body) {
             el('chat-input').value = body

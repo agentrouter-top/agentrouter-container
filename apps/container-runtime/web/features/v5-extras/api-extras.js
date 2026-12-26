@@ -365,3 +365,132 @@ export async function persistAutoBalanceFallback(enabled, opts = {}) {
   }
   return { autoBalanceFallback: val }
 }
+
+// ---- Bidirectional User <-> Platform Threads (Module #20 v2 + v2.1) --------------------------------------
+
+export async function listPlatformThreads(query = {}, opts = {}) {
+  const params = new URLSearchParams()
+  if (query.scope === 'mine' || query.scope === 'all') params.set('scope', query.scope)
+  if (query.subject && String(query.subject).trim()) params.set('subject', String(query.subject).trim())
+  if (query.kind && String(query.kind).trim()) params.set('kind', String(query.kind).trim())
+  if (query.status && String(query.status).trim()) params.set('status', String(query.status).trim())
+  if (query.projectId && String(query.projectId).trim()) {
+    params.set('projectId', String(query.projectId).trim())
+  }
+  if (Number.isInteger(Number(query.limit)) && Number(query.limit) > 0) {
+    params.set('limit', String(Math.min(100, Number(query.limit))))
+  }
+  if (Number.isInteger(Number(query.offset)) && Number(query.offset) >= 0) {
+    params.set('offset', String(Number(query.offset)))
+  }
+  const qs = params.toString()
+  const url = qs ? `/api/container/v1/threads?${qs}` : '/api/container/v1/threads'
+  const res = await requestJson(url, {
+    method: 'GET',
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  })
+  return {
+    threads: Array.isArray(res?.threads) ? res.threads : [],
+    unreadTotal: Math.max(0, Number(res?.unreadTotal ?? 0) || 0),
+    pagination: {
+      limit: Number(res?.pagination?.limit ?? 50) || 50,
+      offset: Number(res?.pagination?.offset ?? 0) || 0,
+      hasMore: Boolean(res?.pagination?.hasMore),
+    },
+  }
+}
+
+export async function createPlatformThread(payload = {}, opts = {}) {
+  const body = {
+    kind: payload.kind || 'feedback',
+    title: String(payload.title ?? '').trim(),
+    priority: payload.priority || 'medium',
+    ...(payload.projectId ? { projectId: String(payload.projectId).trim() } : {}),
+    ...(payload.subject ? { subject: String(payload.subject).trim() } : {}),
+    ...(payload.body !== undefined ? { body: String(payload.body) } : {}),
+    ...(Array.isArray(payload.richBlocks) && payload.richBlocks.length > 0
+      ? { richBlocks: payload.richBlocks }
+      : {}),
+    ...(payload.authorRole ? { authorRole: payload.authorRole } : {}),
+    ...(payload.authorName ? { authorName: String(payload.authorName).trim() } : {}),
+    ...(payload.metadata && typeof payload.metadata === 'object'
+      ? { metadata: payload.metadata }
+      : {}),
+    ...(payload.emitSignal !== undefined ? { emitSignal: Boolean(payload.emitSignal) } : {}),
+    idempotencyKey: payload.idempotencyKey || makeIdempotencyKey('thr'),
+  }
+  const res = await requestJson('/api/container/v1/threads', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  })
+  return {
+    ok: Boolean(res?.ok ?? true),
+    thread: res?.thread || null,
+    message: res?.message || null,
+    signal: res?.signal || null,
+    deduplicated: Boolean(res?.deduplicated),
+  }
+}
+
+export async function getPlatformThread(threadId, query = {}, opts = {}) {
+  const params = new URLSearchParams()
+  if (Number.isInteger(Number(query.afterSeq)) && Number(query.afterSeq) >= 0) {
+    params.set('afterSeq', String(Number(query.afterSeq)))
+  }
+  if (Number.isInteger(Number(query.limit)) && Number(query.limit) > 0) {
+    params.set('limit', String(Math.min(200, Number(query.limit))))
+  }
+  if (query.markRead === true) {
+    params.set('markRead', '1')
+  }
+  const qs = params.toString()
+  const base = `/api/container/v1/threads/${encodeURIComponent(String(threadId))}/messages`
+  const url = qs ? `${base}?${qs}` : base
+  const res = await requestJson(url, {
+    method: 'GET',
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  })
+  return {
+    thread: res?.thread || null,
+    messages: Array.isArray(res?.messages) ? res.messages : [],
+    lastSeq: Math.max(0, Number(res?.lastSeq ?? 0) || 0),
+    hasMore: Boolean(res?.hasMore),
+  }
+}
+
+export async function postPlatformThreadMessage(threadId, payload = {}, opts = {}) {
+  const body = {
+    body: String(payload.body ?? ''),
+    richBlocks: Array.isArray(payload.richBlocks) ? payload.richBlocks : [],
+    ...(payload.authorRole ? { authorRole: payload.authorRole } : {}),
+    ...(payload.authorName ? { authorName: String(payload.authorName).trim() } : {}),
+    ...(payload.threadStatus ? { threadStatus: payload.threadStatus } : {}),
+    ...(payload.requestIteration !== undefined
+      ? { requestIteration: Boolean(payload.requestIteration) }
+      : {}),
+    ...(payload.emitSignal !== undefined ? { emitSignal: Boolean(payload.emitSignal) } : {}),
+    idempotencyKey: payload.idempotencyKey || makeIdempotencyKey('tmg'),
+  }
+  const res = await requestJson(
+    `/api/container/v1/threads/${encodeURIComponent(String(threadId))}/messages`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: opts.signal,
+      fetchImpl: opts.fetchImpl,
+    },
+  )
+  return {
+    ok: Boolean(res?.ok ?? true),
+    thread: res?.thread || null,
+    message: res?.message || null,
+    signal: res?.signal || null,
+    deduplicated: Boolean(res?.deduplicated),
+  }
+}

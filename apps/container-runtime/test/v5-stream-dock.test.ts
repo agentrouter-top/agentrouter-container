@@ -50,6 +50,7 @@ const FE4_JS_FILES = [
   'features/v5-stream/heartbeat-tips.js',
   'features/v5-stream/q3-queue.js',
   'features/v5-stream/r1-inline-rating.js',
+  'features/v5-stream/slash-palette.js',
   'features/v5-stream/c3-composer.js',
   'features/v5-stream/a3-console.js',
   'features/v5-stream/index.js',
@@ -796,7 +797,7 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
     }
   })
 
-  it('5. runs playable R1 inline 1–5 experience rating (zero S2-D pollution, never overlaps Heartbeat, Step 2 comment capture, auto-vanishes to 0px on work text)', async () => {
+  it('5. runs 1-step R1 inline 1–5 experience rating (zero C3 hijack, zero S2-D pollution, never overlaps Heartbeat, 1.5s thanks whisper, <=3 gentle follow-up hook, auto-vanishes on work text)', async () => {
     vi.useFakeTimers()
     const env = installV5DomEnv()
     try {
@@ -807,17 +808,21 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
 
       const sentChat: string[] = []
       const submittedRatings: Array<Record<string, unknown>> = []
+      const lowFollowups: Array<Record<string, unknown>> = []
       const dock = createV5StreamDock({
         doc: env.doc,
         win: env.win,
         storageOverride: env.storage,
-        thanksCollapseMs: 2600,
+        thanksCollapseMs: 1500,
         onSendMessage: async (body: string) => {
           sentChat.push(body)
         },
         submitRating: async (payload: Record<string, unknown>) => {
           submittedRatings.push(payload)
-          return { ok: true, feedback: { id: 'fbk_test', ...payload } }
+          return { ok: true, feedback: { id: `fbk_test_${submittedRatings.length}`, ...payload } }
+        },
+        onLowRatingSubmitted: (detail: Record<string, unknown>) => {
+          lowFollowups.push(detail)
         },
       })!
 
@@ -834,45 +839,44 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       dock.syncFromState()
       expect(dock.r1Rating!.getPhase()).toBe('ask')
       expect(dock.r1Rating!.el.classList.contains('is-gone')).toBe(false)
-      expect(dock.r1Rating!.el.textContent).toContain('本次体验如何？直接输入 1–5 评分')
+      expect(dock.r1Rating!.el.textContent).toContain('本次体验如何')
 
-      // Typing `5` + Enter -> transitions in-place to Step 2 WITHOUT sending a chat turn or polluting S2-D!
+      // Typing `5` + Enter -> immediately submits 1-step rating WITHOUT hijacking C3 or polluting S2-D!
       await dock.handleComposerSubmit('5')
-      expect(sentChat).toHaveLength(0)
-      expect(dock.r1Rating!.getPhase()).toBe('followup')
-      expect(dock.c3Composer!.el.classList.contains('is-rating-followup')).toBe(true)
-      expect(dock.c3Composer!.inputEl.placeholder).toContain('输入改进建议')
-
-      // Typing comment + Enter -> calls submitExperienceRating({ projectId, rating: 5, comment, trigger })
-      await dock.handleComposerSubmit('A4 固定版式和边注定位很顺手')
       expect(sentChat).toHaveLength(0)
       expect(submittedRatings).toHaveLength(1)
       expect(submittedRatings[0]).toEqual({
         projectId: 'prj_r1',
         rating: 5,
-        comment: 'A4 固定版式和边注定位很顺手',
         trigger: 'delivery_closeout',
       })
+      expect(lowFollowups).toHaveLength(0)
       expect(dock.r1Rating!.getPhase()).toBe('thanks')
-      expect(dock.r1Rating!.el.textContent).toContain('感谢反馈')
+      expect(dock.r1Rating!.el.textContent).toContain('感谢你的反馈 (5/5)')
+      expect(dock.c3Composer!.getTone()).toBe('project')
+      expect(dock.c3Composer!.el.classList.contains('is-rating-followup')).toBe(false)
 
-      // After 2.6s -> collapses cleanly to 0px
-      vi.advanceTimersByTime(2650)
+      // After 1.5s -> collapses cleanly to 0px and restores default placeholder!
+      vi.advanceTimersByTime(1550)
       expect(dock.r1Rating!.getPhase()).toBe('hidden')
       expect(dock.r1Rating!.el.classList.contains('is-gone')).toBe(true)
+      expect(dock.c3Composer!.inputEl.placeholder).not.toContain('1–5')
 
-      // Re-trigger -> test empty Enter skip (submits rating only, no comment)
+      // Re-trigger -> clicking `2` immediately submits low rating and invokes non-intrusive follow-up hook once
       dock.triggerInlineRating({ trigger: 'manual' })
       dock.r1Rating!.el.querySelector('[data-r1-pick="2"]')!.click()
-      expect(dock.r1Rating!.getPhase()).toBe('followup')
-      await dock.handleComposerSubmit('')
+      await Promise.resolve()
+      await Promise.resolve()
       expect(submittedRatings).toHaveLength(2)
       expect(submittedRatings[1]).toEqual({
         projectId: 'prj_r1',
         rating: 2,
         trigger: 'manual',
+        notifyFrontdeskOnLowRating: true,
       })
-      vi.advanceTimersByTime(2650)
+      expect(lowFollowups).toHaveLength(1)
+      expect(lowFollowups[0]).toMatchObject({ rating: 2, projectId: 'prj_r1', trigger: 'manual' })
+      vi.advanceTimersByTime(1550)
 
       // Re-trigger -> typing ANYTHING ELSE + Enter instantly vanishes R1 to 0px and sends real work message!
       dock.triggerInlineRating({ trigger: 'milestone_idle' })
@@ -2387,10 +2391,11 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(qaSteppers[0]!.textContent).toContain('①')
       expect(qaSteppers[0]!.textContent).toContain('锁定 14 条否决项')
 
-      // Open non-question cards (deliverable, vault) + quickOptions render F1 decision strips with honest semantic headers!
+      // Open non-question cards (deliverable snapshot, vault) + quickOptions render F1 decision strips with honest semantic headers!
       const openStrips = env.streamMount.queryByClass('v5-decision-strip')
       expect(openStrips).toHaveLength(3)
-      expect(openStrips[0]!.textContent).toContain('成稿验收')
+      expect(openStrips[0]!.textContent).toContain('阶段交付')
+      expect(openStrips[0]!.textContent).not.toContain('确认验收成稿')
       expect(openStrips[1]!.textContent).toContain('存入企业资料库')
       expect(openStrips[2]!.textContent).toContain('快捷回复')
 
@@ -2402,10 +2407,10 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
         payload: { action: 'submit', values: { next_step: 'redlines' }, comment: '深度拆解管控规范与合规红线' },
       })
 
-      // Clicking deliverable accept invokes { action: 'accept' }
+      // Deliverable bundle keeps clean follow-up revision only (destructive accept button removed!)
       openStrips[0]!.queryByClass('v5-dec-item')[0]!.click()
       await Promise.resolve()
-      expect(cardCalls[1]).toEqual({ cardId: 'crd_deliv_3', payload: { action: 'accept' } })
+      expect(cardCalls[1]).toEqual({ cardId: 'crd_deliv_3', payload: { action: 'request_changes' } })
 
       // Clicking vault commit invokes { action: 'commit_vault', approvedItemIds: ['vp_1'] }
       openStrips[1]!.queryByClass('v5-dec-item')[0]!.click()

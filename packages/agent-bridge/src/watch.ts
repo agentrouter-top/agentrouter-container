@@ -172,6 +172,16 @@ import {
 } from './watch/swarm-board-relay.ts'
 import { isVoiceEventAttachment, prepareVoiceAttachmentsForTurn } from './watch/voice.ts'
 import { AgyWarmFrontdeskPool } from './watch/warm-pool.ts'
+import {
+  analyzeCustomerBatchSlashIsolation,
+  buildCompactedHandoffMemory,
+  buildCompactSeedPrompt,
+  buildLowRatingFollowupMessage,
+  extractLowRatingFollowupSignal,
+  WATCH_BLOCKED_SLASH_REPLY,
+  WATCH_CLEAR_CONFIRMATION_REPLY,
+  WATCH_COMPACT_CONFIRMATION_REPLY,
+} from './watch/slash-isolation.ts'
 import { ensureCloudWorkspaceAgentsMd } from './watch/workspace-agents-md.ts'
 import { ensureCloudWorkspaceSkills } from './watch/workspace-skills.ts'
 
@@ -191,6 +201,7 @@ export * from './watch/voice.ts'
 export * from './watch/handoff.ts'
 export * from './watch/prompt-safety.ts'
 export * from './watch/prompt-builders.ts'
+export * from './watch/slash-isolation.ts'
 export * from './watch/swarm-board-relay.ts'
 export * from './watch/workspace-agents-md.ts'
 export * from './watch/workspace-skills.ts'
@@ -295,6 +306,7 @@ export class AgentWatchDaemon {
   private cumulativeEdgeFilteredBytesSaved = 0
   private lastSubagentRunsCount = 0
   private readonly executorId: string
+  private readonly handledLowRatingIds = new Set<string>()
   private readonly pendingHandoffUpdates = new Set<Promise<void>>()
   private readonly heldLeaseProjectIds = new Set<string>()
   private readonly affinityWakeupTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -788,6 +800,7 @@ export class AgentWatchDaemon {
     projectId: string,
     updater: (current: ProjectWatchState) => ProjectWatchState,
     fallbackBase?: ProjectWatchState,
+    options?: { resetConversation?: boolean },
   ): Promise<ProjectWatchState> {
     const prev = this.stateMutexes.get(projectId) ?? Promise.resolve()
     let release!: () => void
@@ -823,7 +836,7 @@ export class AgentWatchDaemon {
           transcriptCursors: {},
         }
       const next = updater(existing)
-      await writeWatchStateAtomic(this.config.workDir, next, sandboxOpts)
+      await writeWatchStateAtomic(this.config.workDir, next, sandboxOpts, options)
       return next
     } finally {
       release()
@@ -2756,8 +2769,10 @@ export class AgentWatchDaemon {
     const { project, state, reason, newCustomerEvents, targetSeq } = params
     const startedAt = Date.now()
     const lane: WatchLane = this.mode === 'dual' ? 'frontdesk' : 'single'
-    const currentConversationId =
+    let currentConversationId =
       lane === 'frontdesk' ? state.frontdeskConversationId : state.conversationId
+    const slashBatch = analyzeCustomerBatchSlashIsolation(newCustomerEvents)
+    const lowRatingSignal = extractLowRatingFollowupSignal(newCustomerEvents)
     const effectiveModel = resolveLaneModel(
       {
         ...this.config,
@@ -2780,7 +2795,10 @@ export class AgentWatchDaemon {
 
     const streamProfile = this.getEffectiveCliStreamProfile()
     const turnBudget = new TurnEdgeBudget(streamProfile.maxPayloadBytesPerTurn)
-    const collaborationMode = extractCollaborationModeFromEvents(newCustomerEvents)
+    const collaborationMode =
+      slashBatch.directiveCommand?.command === 'swarm'
+        ? 'swarm'
+        : extractCollaborationModeFromEvents(newCustomerEvents)
     const turnSwarmRelays: SwarmBoardRelay[] = []
     this.activeTurnBudgets.set(project.id, turnBudget)
     this.activeTurnBudgets.set(`${project.id}:${lane}`, turnBudget)
@@ -2814,6 +2832,216 @@ export class AgentWatchDaemon {
       }
       this.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
 
+      // Layer 3a: Strict CLI slash command allowlist — NEVER pass unknown leading `/xxx` to `agy`!
+      if (slashBatch.allEventsBlocked) {
+        this.log('INFO', 'slash_command_blocked', {
+          projectId: project.id,
+          lane,
+          commands: slashBatch.blockedCommands.join(','),
+          targetSeq,
+        })
+        if (typeof this.client.postEvent === 'function') {
+          await this.client
+            .postEvent(project.id, {
+              idempotencyKey: `slash_blocked_${project.id}_${targetSeq}`,
+              payload: {
+                kind: 'text',
+                body: WATCH_BLOCKED_SLASH_REPLY,
+                format: 'plain',
+                attachments: [],
+                meta: {
+                  slashCommandBlocked: true,
+                  blockedCommands: slashBatch.blockedCommands,
+                },
+              },
+            })
+            .catch(() => {})
+        }
+        await this.updateWatchStateAtomic(
+          project.id,
+          (cur) => ({
+            ...cur,
+            lastHandledSeq: Math.max(cur.lastHandledSeq, targetSeq),
+            initialized: true,
+            lastRunAt: new Date().toISOString(),
+            lastRunStatus: 'ok',
+            lastError: null,
+          }),
+          state,
+        )
+        return
+      }
+
+      // Non-intrusive gentle follow-up for low inline rating signals (`<= 3`, idle, non-manual_release)
+      if (
+        lowRatingSignal &&
+        newCustomerEvents.every((e) => e.actor.role !== 'customer') &&
+        claimed.project.deliveryReleaseMode !== 'manual_release'
+      ) {
+        const dedupeKey = `${project.id}:${lowRatingSignal.ratingEventId}`
+        if (!this.handledLowRatingIds.has(dedupeKey)) {
+          this.handledLowRatingIds.add(dedupeKey)
+          if (typeof this.client.postEvent === 'function') {
+            await this.client
+              .postEvent(project.id, {
+                idempotencyKey: `rating_followup_${lowRatingSignal.ratingEventId}`.slice(0, 128),
+                payload: {
+                  kind: 'text',
+                  body: buildLowRatingFollowupMessage(lowRatingSignal.rating),
+                  format: 'plain',
+                  attachments: [],
+                  meta: {
+                    kind: 'rating_inline_followup',
+                    rating: lowRatingSignal.rating,
+                    ratingEventId: lowRatingSignal.ratingEventId,
+                  },
+                },
+              })
+              .catch(() => {})
+          }
+        }
+        await this.updateWatchStateAtomic(
+          project.id,
+          (cur) => ({
+            ...cur,
+            lastHandledSeq: Math.max(cur.lastHandledSeq, targetSeq),
+            initialized: true,
+            lastRunAt: new Date().toISOString(),
+            lastRunStatus: 'ok',
+            lastError: null,
+          }),
+          state,
+        )
+        return
+      }
+
+      // Layer 3b: Real `/clear` handler — resets Frontdesk conversationId cleanly while preserving ALL files & UI chat history!
+      let compactSeedPromptText: string | null = null
+      let compactSeedFocus: string | null = null
+      if (slashBatch.controlCommand?.command === 'clear') {
+        const prevConvId = currentConversationId
+        this.warmFrontdeskPool.closeProject(project.id)
+        currentConversationId = null
+        await this.updateWatchStateAtomic(
+          project.id,
+          (cur) => ({
+            ...cur,
+            conversationId: null,
+            frontdeskConversationId: null,
+            lastHandledSeq: Math.max(cur.lastHandledSeq, targetSeq),
+            initialized: true,
+            lastRunAt: new Date().toISOString(),
+            lastRunStatus: 'ok',
+            lastError: null,
+          }),
+          state,
+          { resetConversation: true },
+        )
+        if (typeof this.client.updateHandoffSummary === 'function') {
+          pendingHandoffSummary = {
+            handoffSummary: `Context window reset cleanly by customer (/clear at seq #${targetSeq}). Start fresh while keeping all workspace files accessible on demand.`,
+            handoffSummarySeq: targetSeq,
+            ...(this.draining || this.stopping ? {} : { preferredExecutorId: this.executorId }),
+          }
+        }
+        this.log('INFO', 'slash_clear_executed', {
+          projectId: project.id,
+          lane,
+          previousConversationId: prevConvId ?? 'none',
+          targetSeq,
+          hasFollowupText: Boolean(slashBatch.controlCommand.rest),
+        })
+        if (!slashBatch.controlCommand.rest) {
+          if (typeof this.client.postEvent === 'function') {
+            await this.client
+              .postEvent(project.id, {
+                idempotencyKey: `slash_clear_${project.id}_${targetSeq}`,
+                payload: {
+                  kind: 'text',
+                  body: WATCH_CLEAR_CONFIRMATION_REPLY,
+                  format: 'plain',
+                  attachments: [],
+                  meta: { slashCommandResult: 'clear', previousConversationId: prevConvId },
+                },
+              })
+              .catch(() => {})
+          }
+          return
+        }
+      }
+
+      // Layer 3c: Real `/compact` handler — summarizes active project context into compact handoff memory,
+      // resets old conversationId, and starts a fresh conversationId seeded with that summary (preserving ALL files & UI history!).
+      let preloadedHandoffContext: HandoffContextResponse | null = null
+      if (slashBatch.controlCommand?.command === 'compact') {
+        const prevConvId = currentConversationId
+        if (typeof this.client.getHandoffContext === 'function') {
+          preloadedHandoffContext = await this.client.getHandoffContext(project.id).catch(() => null)
+        }
+        let recentEventsForCompact: ProjectEvent[] = []
+        try {
+          recentEventsForCompact = await fetchAllEventsAfter(
+            this.client,
+            project.id,
+            Math.max(0, targetSeq - 40),
+          )
+        } catch {
+          recentEventsForCompact = [...newCustomerEvents]
+        }
+        const compactedSummary = buildCompactedHandoffMemory({
+          project: claimed.project,
+          handoffContext: preloadedHandoffContext,
+          recentEvents: recentEventsForCompact,
+          focusNote: slashBatch.controlCommand.rest || undefined,
+          secretsToRedact: this.secretsToRedact,
+        })
+        if (typeof this.client.updateHandoffSummary === 'function') {
+          await this.client
+            .updateHandoffSummary(project.id, {
+              handoffSummary: compactedSummary,
+              handoffSummarySeq: targetSeq,
+              ...(this.draining || this.stopping ? {} : { preferredExecutorId: this.executorId }),
+            })
+            .catch(() => {})
+        }
+        this.warmFrontdeskPool.closeProject(project.id)
+        currentConversationId = null
+        await this.updateWatchStateAtomic(
+          project.id,
+          (cur) => ({
+            ...cur,
+            conversationId: null,
+            frontdeskConversationId: null,
+            initialized: true,
+          }),
+          state,
+          { resetConversation: true },
+        )
+        preloadedHandoffContext = {
+          projectId: claimed.project.id,
+          sessionEpoch: (preloadedHandoffContext?.sessionEpoch ?? claimed.project.sessionEpoch ?? 1),
+          preferredExecutorId: this.executorId,
+          handoffSummary: compactedSummary,
+          handoffSummarySeq: targetSeq,
+          recentTurns: preloadedHandoffContext?.recentTurns ?? [],
+          spaceManifest: preloadedHandoffContext?.spaceManifest ?? [],
+          unresolvedAnnotations: preloadedHandoffContext?.unresolvedAnnotations ?? [],
+        }
+        compactSeedFocus = slashBatch.controlCommand.rest || null
+        compactSeedPromptText = buildCompactSeedPrompt({
+          project: claimed.project,
+          compactedSummary,
+          focusNote: compactSeedFocus ?? undefined,
+        })
+        this.log('INFO', 'slash_compact_prepared', {
+          projectId: project.id,
+          lane,
+          previousConversationId: prevConvId ?? 'none',
+          summaryChars: compactedSummary.length,
+          targetSeq,
+        })
+      }
+
       // 1b. Instant <1s Coordinator Receipt strictly AFTER claim + quota pass
       await this.emitCoordinatorStage({
         project: claimed.project,
@@ -2840,9 +3068,11 @@ export class AgentWatchDaemon {
 
       // 3. Build lane-specific prompt (inject Cloud Rolling Handoff Memory on multi-machine cold handoff!)
       const customInstructions = await this.loadCustomInstructions()
-      let handoffContext: HandoffContextResponse | null = null
+      let handoffContext: HandoffContextResponse | null = preloadedHandoffContext
       const isColdHandoff =
+        !handoffContext &&
         !currentConversationId &&
+        slashBatch.controlCommand?.command !== 'clear' &&
         (state.lastHandledSeq > 0 || (claimed.project.handoffSummarySeq ?? 0) > 0)
       if (isColdHandoff && typeof this.client.getHandoffContext === 'function') {
         try {
@@ -2871,7 +3101,13 @@ export class AgentWatchDaemon {
       let promptFile: string
       const workerActiveNow = this.getProjectActiveWorkerCount(project.id) > 0
 
-      if (lane === 'frontdesk') {
+      if (compactSeedPromptText) {
+        promptText = compactSeedPromptText
+        promptFile = path.join(
+          syncResult.sandboxDir,
+          lane === 'frontdesk' ? FRONTDESK_PROMPT_FILENAME : WATCH_PROMPT_FILENAME,
+        )
+      } else if (lane === 'frontdesk') {
         const studioStatus = await readStudioStatus(syncResult.sandboxDir)
         promptText = buildFrontdeskPrompt({
           container: this.containerCache,
@@ -2887,6 +3123,12 @@ export class AgentWatchDaemon {
           workerRunningNow: workerActiveNow,
           customInstructions,
           collaborationMode,
+          slashDirective: slashBatch.directiveCommand
+            ? {
+                command: slashBatch.directiveCommand.command,
+                focusText: slashBatch.directiveCommand.rest || undefined,
+              }
+            : null,
           voiceAttachments,
           handoffContext,
         })
@@ -2903,6 +3145,12 @@ export class AgentWatchDaemon {
           priorHandledSeq: state.lastHandledSeq,
           customInstructions,
           collaborationMode,
+          slashDirective: slashBatch.directiveCommand
+            ? {
+                command: slashBatch.directiveCommand.command,
+                focusText: slashBatch.directiveCommand.rest || undefined,
+              }
+            : null,
           voiceAttachments,
           handoffContext,
         })
@@ -3093,9 +3341,13 @@ export class AgentWatchDaemon {
 
       if (ok) {
         let safeHandledSeq = Math.max(state.lastHandledSeq, targetSeq)
+        let sawAgentTextReplyAfterTarget = false
         try {
           const postEvents = await fetchAllEventsAfter(this.client, project.id, safeHandledSeq)
           for (const evt of postEvents) {
+            if (evt.actor.role === 'agent' && evt.payload.kind === 'text') {
+              sawAgentTextReplyAfterTarget = true
+            }
             if (isActionableIntakeEvent(evt)) {
               // Stop before any newly arrived customer/signal event so the next pass processes it
               break
@@ -3106,6 +3358,27 @@ export class AgentWatchDaemon {
           }
         } catch {
           // Non-fatal: next sweep will advance past non-customer events safely
+        }
+
+        if (compactSeedPromptText && !sawAgentTextReplyAfterTarget && typeof this.client.postEvent === 'function') {
+          const confirmRes = await this.client
+            .postEvent(project.id, {
+              idempotencyKey: `slash_compact_${project.id}_${targetSeq}`,
+              payload: {
+                kind: 'text',
+                body: WATCH_COMPACT_CONFIRMATION_REPLY,
+                format: 'plain',
+                attachments: [],
+                meta: {
+                  slashCommandResult: 'compact',
+                  conversationId: nextConversationId,
+                },
+              },
+            })
+            .catch(() => null)
+          if (confirmRes?.event?.seq && confirmRes.event.seq > safeHandledSeq) {
+            safeHandledSeq = confirmRes.event.seq
+          }
         }
 
         const updatedState = await this.updateWatchStateAtomic(
@@ -3124,6 +3397,9 @@ export class AgentWatchDaemon {
             turnCount: cur.turnCount + 1,
           }),
           state,
+          compactSeedPromptText || slashBatch.controlCommand?.command === 'clear'
+            ? { resetConversation: true }
+            : undefined,
         )
         this.frontdeskRetryState.delete(project.id)
 

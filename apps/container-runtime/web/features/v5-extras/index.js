@@ -18,6 +18,14 @@ import {
   state,
 } from '../../modules/state.js'
 import * as extrasApi from './api-extras.js'
+import {
+  COMMS_BLOCK_PRIMITIVES,
+  deriveBlockRenderState,
+  isSafeRichImageUrl,
+  renderCommsLightbox,
+  renderCommsRichBlock,
+} from './comms-blocks.js'
+import { createCommsModalController } from './comms-modal.js'
 import { clearEl, dispatchWindowEvent, h, resolveDoc, resolveWin } from './dom-utils.js'
 import {
   DEFAULT_ENTITLEMENT_CONFIG,
@@ -43,8 +51,10 @@ import {
 } from './swarm-gate.js'
 
 export {
+  COMMS_BLOCK_PRIMITIVES,
   DEFAULT_ENTITLEMENT_CONFIG,
   PREFERENCES_STARTER_TEMPLATES,
+  createCommsModalController,
   createPlansViewController,
   createPreferencesEditorController,
   createQuotaGuardController,
@@ -52,12 +62,16 @@ export {
   createSharePopoverController,
   createSwarmGateController,
   decorateSwarmTabLock,
+  deriveBlockRenderState,
   deriveQuotaGuardStatus,
   extrasApi,
   extractShareTokenFromLocation,
   hydrateEntitlementConfigFromApi,
+  isSafeRichImageUrl,
   isShareRoute,
   isSwarmEntitled,
+  renderCommsLightbox,
+  renderCommsRichBlock,
   renderPinnedPreferencesEntry,
 }
 
@@ -249,6 +263,71 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     fetchImpl,
     onShowToast: emitToast,
   })
+
+  // ---- 6. Bidirectional Platform Comms Fixed-Geometry Modal (920x640px) ----
+  function syncCommsUnreadBadge(nextUnread) {
+    const count = Math.max(0, Number(nextUnread) || 0)
+    state.platformCommsUnreadCount = count
+    const w = getWin()
+    w?.__v5Shell?.topbarPopovers?.setCommsUnreadCount?.(count)
+    dispatchWindowEvent('xuzhang:comms-unread-change', { unreadTotal: count }, w)
+    const d = getDoc()
+    const dotEl = d?.getElementById?.('v5-comms-unread-dot')
+    const cntEl = d?.getElementById?.('v5-comms-unread-count')
+    if (dotEl) dotEl.classList?.toggle?.('is-hidden', count <= 0)
+    if (cntEl) {
+      cntEl.classList?.toggle?.('is-hidden', count <= 0)
+      cntEl.textContent = count > 99 ? '99+' : count > 0 ? String(count) : ''
+    }
+  }
+
+  const commsModal = createCommsModalController({
+    doc: docOverride,
+    win: winOverride,
+    fetchImpl,
+    getUserContext: () => ({
+      authenticated: Boolean(state.me?.authenticated),
+      subject: state.me?.subject || '',
+      displayName: state.me?.name || state.me?.username || '',
+      isExplicitOperator: Boolean(
+        state.me?.isExplicitOperator &&
+          !state.me?.isGuest &&
+          !String(state.me?.subject || '').startsWith('gst_'),
+      ),
+    }),
+    getActiveProjectContext: () => {
+      const proj = getPreviewProject(state) || state.activeProject
+      return {
+        projectId: getPreviewProjectId(state) || proj?.id || null,
+        projectTitle: proj?.title || '',
+      }
+    },
+    onUnreadChange: (unreadTotal) => syncCommsUnreadBadge(unreadTotal),
+    onShowToast: emitToast,
+    onReloadForUpdate: opts.onReloadForUpdate || null,
+  })
+
+  async function refreshCommsUnread() {
+    if (!state.me?.authenticated) {
+      syncCommsUnreadBadge(0)
+      return 0
+    }
+    try {
+      const res = await extrasApi.listPlatformThreads({ limit: 1 }, { fetchImpl })
+      syncCommsUnreadBadge(res.unreadTotal)
+      return res.unreadTotal
+    } catch {
+      return commsModal.getUnreadTotal()
+    }
+  }
+
+  function openCommsModal(openOpts = {}) {
+    return commsModal.open(openOpts)
+  }
+
+  function closeCommsModal() {
+    commsModal.close()
+  }
 
   // ---- Public View Openers ----
   function openPlans() {
@@ -442,6 +521,8 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
   const onOpenPlansEvt = () => openPlans()
   const onOpenPreferencesEvt = () => void openPreferences()
   const onOpenSharePopoverEvt = () => void sharePopover.open()
+  const onOpenCommsModalEvt = (e) => void openCommsModal(e?.detail || {})
+  const onCloseCommsModalEvt = () => closeCommsModal()
   const onQuotaStatusEvt = (e) => {
     if (e?.detail && typeof e.detail === 'object') {
       quotaGuard.setStatus(e.detail)
@@ -480,6 +561,8 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     w?.addEventListener?.('xuzhang:open-plans', onOpenPlansEvt)
     w?.addEventListener?.('xuzhang:open-preferences', onOpenPreferencesEvt)
     w?.addEventListener?.('xuzhang:open-share-popover', onOpenSharePopoverEvt)
+    w?.addEventListener?.('xuzhang:open-comms-modal', onOpenCommsModalEvt)
+    w?.addEventListener?.('xuzhang:close-comms-modal', onCloseCommsModalEvt)
     w?.addEventListener?.('xuzhang:quota-status', onQuotaStatusEvt)
     w?.addEventListener?.('xuzhang:v5-state-sync', onStateSyncEvt)
     w?.addEventListener?.('xuzhang:preview-space-change', onStateSyncEvt)
@@ -488,6 +571,9 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     syncDomAnchors()
     if (opts.autoHydrateBilling !== false) {
       void plansView.hydrateFromServer().catch(() => {})
+    }
+    if (opts.autoHydrateComms !== false && state.me?.authenticated) {
+      void refreshCommsUnread().catch(() => {})
     }
     return controller
   }
@@ -499,12 +585,15 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     w?.removeEventListener?.('xuzhang:open-plans', onOpenPlansEvt)
     w?.removeEventListener?.('xuzhang:open-preferences', onOpenPreferencesEvt)
     w?.removeEventListener?.('xuzhang:open-share-popover', onOpenSharePopoverEvt)
+    w?.removeEventListener?.('xuzhang:open-comms-modal', onOpenCommsModalEvt)
+    w?.removeEventListener?.('xuzhang:close-comms-modal', onCloseCommsModalEvt)
     w?.removeEventListener?.('xuzhang:quota-status', onQuotaStatusEvt)
     w?.removeEventListener?.('xuzhang:v5-state-sync', onStateSyncEvt)
     w?.removeEventListener?.('xuzhang:preview-space-change', onStateSyncEvt)
     w?.removeEventListener?.('xuzhang:canvas-focus', onStateSyncEvt)
 
     closeLeftOverlay({ restoreRail: false })
+    commsModal.destroy()
     preferencesEditor.destroy()
     sharePopover.destroy()
     guestViewController?.destroy?.()
@@ -524,6 +613,9 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     openSwarmGate,
     openSharePopover: () => sharePopover.open(),
     closeSharePopover: () => sharePopover.close(),
+    openCommsModal,
+    closeCommsModal,
+    refreshCommsUnread,
     setQuotaStatus: (next) => quotaGuard.setStatus(next),
     getEntitlementConfig: () => plansView.getConfig(),
     setEntitlementConfig: (patch) => plansView.setConfig(patch),
@@ -533,6 +625,7 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     quotaGuard,
     preferencesEditor,
     sharePopover,
+    commsModal,
     getGuestView: () => guestViewController,
     api: extrasApi,
   }

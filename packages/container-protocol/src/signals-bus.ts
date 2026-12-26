@@ -177,6 +177,43 @@ export const SafeRichImageUrlSchema = z
     'imageUrl must use https:// or relative /api/ path',
   )
 
+export const SafeRichJumpHrefSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(500)
+  .refine(
+    (u) => u.startsWith('#') || u.startsWith('/') || u.startsWith('https://'),
+    'jumpHref must start with #, /, or https://',
+  )
+
+export const STATUS_TIMELINE_STATES = ['done', 'active', 'pending'] as const
+export const StatusTimelineStateSchema = z.enum(STATUS_TIMELINE_STATES)
+export type StatusTimelineState = z.infer<typeof StatusTimelineStateSchema>
+
+export const ITERATION_DISPATCH_STAGES = [
+  'queued',
+  'swarm_working',
+  'pr_open',
+  'deployed_dev',
+  'verified',
+] as const
+export const IterationDispatchStageSchema = z.enum(ITERATION_DISPATCH_STAGES)
+export type IterationDispatchStage = z.infer<typeof IterationDispatchStageSchema>
+
+export const THREAD_RICH_BLOCK_TYPES = [
+  'markdown',
+  'rating_scale',
+  'choice_group',
+  'design_comparison',
+  'acceptance_check',
+  'metadata_pills',
+  'status_timeline',
+  'media_evidence',
+  'quote_citation',
+  'iteration_dispatch',
+] as const
+
 export const ThreadRichBlockSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('markdown'),
@@ -255,6 +292,63 @@ export const ThreadRichBlockSchema = z.discriminatedUnion('type', [
       )
       .min(1)
       .max(12),
+  }),
+  // ---- Module #20 v2.1 Additive Comms Kit Primitives ----
+  z.object({
+    type: z.literal('status_timeline'),
+    id: z.string().trim().min(1).max(64),
+    title: z.string().trim().min(1).max(200).optional(),
+    steps: z
+      .array(
+        z.object({
+          id: z.string().trim().min(1).max(64),
+          label: z.string().trim().min(1).max(160),
+          detail: z.string().trim().max(240).optional(),
+          state: StatusTimelineStateSchema.default('pending'),
+        }),
+      )
+      .min(1)
+      .max(12),
+  }),
+  z.object({
+    type: z.literal('media_evidence'),
+    id: z.string().trim().min(1).max(64),
+    mode: z.enum(['single', 'before_after']).default('single'),
+    title: z.string().trim().max(200).optional(),
+    items: z
+      .array(
+        z.object({
+          id: z.string().trim().min(1).max(64).optional(),
+          label: z.string().trim().min(1).max(160),
+          badge: z.string().trim().max(64).optional(),
+          tone: z.enum(['neutral', 'before', 'after']).default('neutral'),
+          imageUrl: SafeRichImageUrlSchema,
+        }),
+      )
+      .min(1)
+      .max(6),
+  }),
+  z.object({
+    type: z.literal('quote_citation'),
+    id: z.string().trim().min(1).max(64),
+    sourceKind: z.enum(['doc_passage', 'error_log', 'thread_message']).default('doc_passage'),
+    sourceLabel: z.string().trim().max(120).optional(),
+    sourceRef: z.string().trim().min(1).max(240),
+    excerpt: z.string().trim().min(1).max(1200),
+    jumpHref: SafeRichJumpHrefSchema.optional(),
+    jumpLabel: z.string().trim().max(64).optional(),
+  }),
+  z.object({
+    type: z.literal('iteration_dispatch'),
+    id: z.string().trim().min(1).max(64),
+    signalId: z.string().trim().min(1).max(64),
+    topic: PlatformSignalTopicSchema.default('owner.iteration_request'),
+    worker: z.string().trim().max(128).optional(),
+    prNumber: z.string().trim().max(64).optional(),
+    branch: z.string().trim().max(128).optional(),
+    releaseChannel: z.enum(['dev', 'staging', 'prod']).default('dev'),
+    stage: IterationDispatchStageSchema.default('queued'),
+    summary: z.string().trim().min(1).max(600).optional(),
   }),
 ])
 export type ThreadRichBlock = z.infer<typeof ThreadRichBlockSchema>

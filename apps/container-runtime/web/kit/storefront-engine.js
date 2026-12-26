@@ -82,7 +82,7 @@ export function isSafeAssetUrl(url) {
 
 export function defaultIsProjectClosed(project) {
   if (!project) return false
-  return Boolean(project.purgedAt) || project.status === 'cancelled' || project.status === 'completed'
+  return Boolean(project.purgedAt) || project.status === 'cancelled'
 }
 
 export function truncateProjectTitle(title, maxChars = 16, fallback = '') {
@@ -149,8 +149,11 @@ export function selectReturningUserState({
     )
   })
 
+  // Keep returning users in their remembered repo even when a milestone was accepted (`completed`),
+  // only skipping hard-cancelled or purged repos.
   const remembered =
-    rememberedProjectId && byRecency.find((p) => p.id === rememberedProjectId && !isClosed(p))
+    rememberedProjectId &&
+    byRecency.find((p) => p.id === rememberedProjectId && p.status !== 'cancelled' && !p.purgedAt)
   const latestProject = remembered || byRecency[0] || null
 
   const recentProjects = latestProject

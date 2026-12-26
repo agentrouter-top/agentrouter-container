@@ -280,7 +280,9 @@ export function deriveProjectQuotaSummary(projects = state.projects, projectQuot
 
 export function isProjectClosed(project) {
   if (!project) return false
-  return Boolean(project.purgedAt) || project.status === 'cancelled' || project.status === 'completed'
+  // Continuous engineering repo lifecycle: accepting a deliverable (`completed`) must NOT brick chat!
+  // Only hard-cancelled or purged projects disable C3 chat; sending a message auto-reopens `completed`.
+  return Boolean(project.purgedAt) || project.status === 'cancelled'
 }
 
 export function getUsageSummary(project) {
@@ -523,6 +525,7 @@ export function isSubstantiveAgentReply(evt) {
 export function computeFrontdeskWaiting(events, pendingSending, project = null) {
   if (pendingSending) return true
   if (isManualReleaseProject(project)) return false
+  if (isProjectClosed(project) || project?.status === 'completed') return false
   if (!events || events.length === 0) return false
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const evt = events[i]
@@ -539,6 +542,9 @@ export function computeFrontdeskWaiting(events, pendingSending, project = null) 
       continue
     }
     if (evt.actor?.role === 'customer') {
+      if (kind === 'card_response' && evt.payload?.action === 'accept') {
+        return false
+      }
       return true
     }
   }

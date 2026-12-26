@@ -20,7 +20,28 @@ import {
   h,
   resolveDoc,
   resolveWin,
+  svgEl,
 } from './dom-utils.js'
+
+function createCommsEntrySvg(docOverride = null) {
+  return svgEl(
+    'svg',
+    {
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.45',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    },
+    [
+      svgEl('rect', { x: '2.2', y: '2.4', width: '11.6', height: '11.2', rx: '2' }, [], docOverride),
+      svgEl('path', { d: 'M5.2 6h5.6M5.2 9h3.8' }, [], docOverride),
+    ],
+    docOverride,
+  )
+}
 
 const CROSS_TOAST_DURATION_MS = 4000
 
@@ -43,6 +64,7 @@ export function createTopbarPopoversController({
   onSignOut = null,
   onShowToast = null,
   onReloadForUpdate = null,
+  onOpenCommsModal = null,
 } = {}) {
   let accountOpen = false
   let notifyOpen = false
@@ -54,6 +76,8 @@ export function createTopbarPopoversController({
   let availableUpdateHash = null
   let dismissedUpdateHash = null
   let lastAnimatedUpdateHash = null
+  let commsUnreadCount = Math.max(0, Number(state.platformCommsUnreadCount || 0) || 0)
+  let hasExplicitCommsUnread = false
   let lastTopbarSig = ''
 
   const getDoc = () => resolveDoc(doc)
@@ -250,6 +274,20 @@ export function createTopbarPopoversController({
     showUpdateAvailable(evt?.detail || {})
   }
 
+  function setCommsUnreadCount(nextCount) {
+    const normalized = Math.max(0, Number(nextCount) || 0)
+    if (hasExplicitCommsUnread && normalized === commsUnreadCount) return
+    hasExplicitCommsUnread = true
+    commsUnreadCount = normalized
+    renderTopbar()
+  }
+
+  function handleCommsUnreadEvent(evt) {
+    if (evt?.detail && typeof evt.detail.unreadTotal === 'number') {
+      setCommsUnreadCount(evt.detail.unreadTotal)
+    }
+  }
+
   function renderTopbar({ force = false } = {}) {
     const d = getDoc()
     const host = getTopbarHost()
@@ -263,10 +301,13 @@ export function createTopbarPopoversController({
       proj?.latestVersion ||
       'v0.1'
     const unreadCount = getUnreadNotificationCount()
+    const effectiveCommsUnread = hasExplicitCommsUnread
+      ? commsUnreadCount
+      : Math.max(0, Number(state.platformCommsUnreadCount || 0) || 0)
     const monogram = deriveUserMonogram(state.me)
     const displayName = state.me?.name || state.me?.username || (state.me?.isGuest ? '访客' : '未登录')
     const updateHash = resolveEffectiveUpdateHash() || ''
-    const nextTopbarSig = `${inRepo ? 1 : 0}|${proj?.id || ''}|${repoTitle}|${repoVer}|${state.activeLeftTab || ''}|${unreadCount > 0 ? 1 : 0}|${monogram}|${displayName}|${accountOpen ? 1 : 0}|${notifyOpen ? 1 : 0}|${updateHash}|${dismissedUpdateHash || ''}`
+    const nextTopbarSig = `${inRepo ? 1 : 0}|${proj?.id || ''}|${repoTitle}|${repoVer}|${state.activeLeftTab || ''}|${unreadCount > 0 ? 1 : 0}|${effectiveCommsUnread}|${monogram}|${displayName}|${accountOpen ? 1 : 0}|${notifyOpen ? 1 : 0}|${updateHash}|${dismissedUpdateHash || ''}`
     if (!force && nextTopbarSig === lastTopbarSig && host.childNodes?.length > 0) {
       return
     }
@@ -334,6 +375,45 @@ export function createTopbarPopoversController({
       )
     }
 
+    const commsBtn = h('button', {
+      id: 'v5-btn-platform-comms',
+      type: 'button',
+      class: `v5-top-comms-btn${effectiveCommsUnread > 0 ? ' has-unread' : ''}`,
+      title: '联络单 / 平台反馈',
+      'aria-label': effectiveCommsUnread > 0 ? `平台联络与反馈（${effectiveCommsUnread} 条未读）` : '平台联络与反馈',
+      on: {
+        click: (e) => {
+          e?.stopPropagation?.()
+          closePopovers()
+          if (typeof onOpenCommsModal === 'function') {
+            onOpenCommsModal()
+          } else {
+            const w = getWin()
+            if (w && typeof w.dispatchEvent === 'function') {
+              const evt =
+                typeof CustomEvent === 'function'
+                  ? new CustomEvent('xuzhang:open-comms-modal', { detail: { source: 'topbar' } })
+                  : { type: 'xuzhang:open-comms-modal', detail: { source: 'topbar' } }
+              w.dispatchEvent(evt)
+            }
+          }
+        },
+      },
+    }, [
+      createCommsEntrySvg(d),
+      h('span', { text: '平台联络' }, [], d),
+      h('span', {
+        id: 'v5-comms-unread-dot',
+        class: `v5-comms-unread-dot${effectiveCommsUnread > 0 ? '' : ' is-hidden'}`,
+        'aria-hidden': 'true',
+      }, [], d),
+      h('span', {
+        id: 'v5-comms-unread-count',
+        class: `v5x-mono v5-comms-unread-count${effectiveCommsUnread > 0 ? '' : ' is-hidden'}`,
+        text: effectiveCommsUnread > 99 ? '99+' : effectiveCommsUnread > 0 ? String(effectiveCommsUnread) : '',
+      }, [], d),
+    ], d)
+
     const bellBtn = h('button', {
       id: 'v5-btn-notify-bell',
       type: 'button',
@@ -383,7 +463,7 @@ export function createTopbarPopoversController({
     )
     renderUpdateSlot(updateSlot)
 
-    rightChildren.push(h('div', { class: 'v5-notify-anchor' }, [bellBtn], d), acctBtn)
+    rightChildren.push(commsBtn, h('div', { class: 'v5-notify-anchor' }, [bellBtn], d), acctBtn)
     host.appendChild(h('header', { id: 'v5-topbar', class: 'v5-topbar', role: 'banner' }, [
       leftSlot,
       updateSlot,
@@ -595,6 +675,7 @@ export function createTopbarPopoversController({
     getDoc()?.addEventListener?.('click', handleGlobalClick)
     getWin()?.addEventListener?.('xuzhang:cross-project-notify', handleCrossNotifyEvent)
     getWin()?.addEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
+    getWin()?.addEventListener?.('xuzhang:comms-unread-change', handleCommsUnreadEvent)
   }
 
   function unbind() {
@@ -602,6 +683,7 @@ export function createTopbarPopoversController({
     getDoc()?.removeEventListener?.('click', handleGlobalClick)
     getWin()?.removeEventListener?.('xuzhang:cross-project-notify', handleCrossNotifyEvent)
     getWin()?.removeEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
+    getWin()?.removeEventListener?.('xuzhang:comms-unread-change', handleCommsUnreadEvent)
     clearToastTimer()
   }
 
@@ -622,6 +704,8 @@ export function createTopbarPopoversController({
     dismissCrossToast,
     showUpdateAvailable,
     dismissUpdate,
+    setCommsUnreadCount,
+    getCommsUnreadCount: () => commsUnreadCount,
     getUpdateState: () => {
       const hash = resolveEffectiveUpdateHash()
       return {
