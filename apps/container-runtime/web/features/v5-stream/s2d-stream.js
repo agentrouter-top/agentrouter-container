@@ -15,6 +15,7 @@ import {
   patchS2dProcessRow,
   sanitizeActivityText,
 } from '../../kit/elements/cli-activity-stream.js'
+import { appendGfmInlineTokens, lexGfmBlocks } from '../../kit/markdown-gfm.js'
 import { formatBytes, formatTime } from '../../modules/state.js'
 import { isVoiceAttachment } from '../../modules/voice-bubble.js'
 import { createAttachmentIconSvg, createEl, getDocument } from './dom-svg.js'
@@ -415,63 +416,19 @@ function isSafeHref(rawHref) {
 }
 
 function appendInlineMarkdown(doc, targetEl, line) {
-  const tokenRe =
-    /(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\((?:\/api\/(?:container\/v1|personal-space)\/[^\s)\n]+|https?:\/\/[^\s)\n]+)\))/g
-  let lastIndex = 0
-  let match
-  while ((match = tokenRe.exec(line)) !== null) {
-    const token = match[0]
-    if (!token) {
-      tokenRe.lastIndex += 1
-      continue
-    }
-    if (match.index > lastIndex) {
-      targetEl.appendChild(doc.createTextNode(line.slice(lastIndex, match.index)))
-    }
-    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
-      targetEl.appendChild(createEl(doc, 'strong', '', token.slice(2, -2)))
-    } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
-      targetEl.appendChild(createEl(doc, 'code', '', token.slice(1, -1)))
-    } else if (token.startsWith('[') && token.endsWith(')')) {
-      const m = token.match(/^\[([^\]\n]+)\]\(([^\s)\n]+)\)$/)
-      if (m && isSafeHref(m[2])) {
-        const a = createEl(doc, 'a', 'v5-ans-link', m[1])
-        a.href = m[2]
+  appendGfmInlineTokens(targetEl, line, {
+    doc,
+    renderLink({ href, text: label, raw }) {
+      if (isSafeHref(href)) {
+        const a = createEl(doc, 'a', 'v5-ans-link', label)
+        a.href = href
         a.target = '_blank'
         a.rel = 'noopener noreferrer'
-        targetEl.appendChild(a)
-      } else {
-        targetEl.appendChild(doc.createTextNode(token))
+        return a
       }
-    } else {
-      targetEl.appendChild(doc.createTextNode(token))
-    }
-    lastIndex = match.index + token.length
-  }
-  if (lastIndex < line.length) {
-    targetEl.appendChild(doc.createTextNode(line.slice(lastIndex)))
-  }
-}
-
-function splitTableRow(line) {
-  return String(line || '')
-    .trim()
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((c) => c.trim())
-}
-
-function isTableSeparator(line) {
-  const cells = splitTableRow(line)
-  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c))
-}
-
-function isTableStart(lines, idx) {
-  if (idx + 1 >= lines.length) return false
-  const head = String(lines[idx] || '').trim()
-  const sep = String(lines[idx + 1] || '').trim()
-  return head.includes('|') && sep.includes('|') && isTableSeparator(sep)
+      return doc.createTextNode(raw)
+    },
+  })
 }
 
 function isAmberCalloutQuote(quoteLines) {
@@ -481,71 +438,46 @@ function isAmberCalloutQuote(quoteLines) {
   )
 }
 
-const EDITORIAL_HEADING_RE = /^(#{1,6})\s+([\s\S]+)$/
-
 /**
  * Pure safe editorial Markdown renderer for open #FFFFFF S2-D AI answers.
- * Zero innerHTML, open hairline tables, 2px amber left-bar callouts (NO amber box fill!).
+ * Powered by `marked.lexer(..., { gfm: true })` — ZERO innerHTML, open hairline tables,
+ * 2px amber left-bar callouts (NO amber box fill!).
  */
 export function renderEditorialMarkdown(containerEl, rawText, doc) {
   const d = getDocument(doc)
   if (!d || !containerEl || !rawText) return
-  const lines = String(rawText).split(/\r?\n/)
-  let i = 0
+  const blocks = lexGfmBlocks(rawText, { preserveLines: true })
 
-  while (i < lines.length) {
-    const iterStart = i
-    const line = lines[i]
-    const trimmed = line.trim()
-    if (!trimmed) {
-      i += 1
-      continue
-    }
-
-    // Fenced code block
-    if (/^```/.test(trimmed)) {
-      i += 1
-      const codeLines = []
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        codeLines.push(lines[i])
-        i += 1
-      }
-      if (i < lines.length && lines[i].trim().startsWith('```')) i += 1
+  for (const b of blocks) {
+    if (b.type === 'code') {
       const pre = createEl(d, 'pre', 'v5-ans-code')
-      pre.appendChild(createEl(d, 'code', '', codeLines.join('\n')))
+      pre.appendChild(createEl(d, 'code', '', (b.lines || []).join('\n')))
       containerEl.appendChild(pre)
       continue
     }
 
-    // Open hairline Markdown table
-    if (isTableStart(lines, i)) {
-      const headers = splitTableRow(lines[i])
-      i += 2
-      const rows = []
-      while (i < lines.length) {
-        const cur = lines[i].trim()
-        if (!cur || !cur.includes('|') || cur.startsWith('```')) break
-        rows.push(splitTableRow(cur))
-        i += 1
-      }
-      const cols = Math.max(headers.length, ...rows.map((r) => r.length))
+    if (b.type === 'table') {
+      const aligns = b.aligns || []
+      const cols = Math.max(b.headers.length, ...(b.rows || []).map((r) => r.length))
       const wrap = createEl(d, 'div', 'v5-open-table-wrap')
       const table = createEl(d, 'table', 'v5-open-table')
       const thead = createEl(d, 'thead')
       const htr = createEl(d, 'tr')
       for (let c = 0; c < cols; c += 1) {
         const th = createEl(d, 'th')
-        appendInlineMarkdown(d, th, headers[c] ?? '')
+        if (aligns[c] && aligns[c] !== 'left') th.style.textAlign = aligns[c]
+        appendInlineMarkdown(d, th, b.headers[c] ?? '')
         htr.appendChild(th)
       }
       thead.appendChild(htr)
       table.appendChild(thead)
 
       const tbody = createEl(d, 'tbody')
-      for (const r of rows) {
+      for (const r of b.rows || []) {
         const tr = createEl(d, 'tr')
         for (let c = 0; c < cols; c += 1) {
           const td = createEl(d, 'td')
+          if (aligns[c] && aligns[c] !== 'left') td.style.textAlign = aligns[c]
           appendInlineMarkdown(d, td, r[c] ?? '')
           tr.appendChild(td)
         }
@@ -557,23 +489,20 @@ export function renderEditorialMarkdown(containerEl, rawText, doc) {
       continue
     }
 
-    // Heading (unified regex supporting Unicode line separators like \u2028/\u2029 safely)
-    const hMatch = trimmed.match(EDITORIAL_HEADING_RE)
-    if (hMatch) {
+    if (b.type === 'heading') {
       const h = createEl(d, 'div', 'v5-ans-h')
-      appendInlineMarkdown(d, h, hMatch[2].trim())
+      appendInlineMarkdown(d, h, b.text)
       containerEl.appendChild(h)
-      i += 1
       continue
     }
 
-    // Blockquote / 2px Amber Left-Bar Callout (NO box!)
-    if (/^>\s?/.test(line)) {
-      const qLines = []
-      while (i < lines.length && /^>\s?/.test(lines[i])) {
-        qLines.push(lines[i].replace(/^>\s?/, ''))
-        i += 1
-      }
+    if (b.type === 'hr') {
+      containerEl.appendChild(createEl(d, 'hr', 'v5-ans-hr'))
+      continue
+    }
+
+    if (b.type === 'blockquote') {
+      const qLines = Array.isArray(b.lines) && b.lines.length > 0 ? b.lines : [b.text]
       const isAmber = isAmberCalloutQuote(qLines)
       const qEl = createEl(d, 'div', isAmber ? 'v5-open-pending' : 'v5-open-quote')
       qLines.forEach((ql, idx) => {
@@ -590,53 +519,29 @@ export function renderEditorialMarkdown(containerEl, rawText, doc) {
       continue
     }
 
-    // Bullet list
-    if (/^\s*[-•*]\s+/.test(line)) {
-      const ul = createEl(d, 'ul', 'v5-ans-list')
-      while (i < lines.length && /^\s*[-•*]\s+/.test(lines[i])) {
+    if (b.type === 'list') {
+      const listEl = createEl(d, b.ordered ? 'ol' : 'ul', 'v5-ans-list')
+      if (b.ordered && Number(b.start) > 1) listEl.setAttribute('start', String(b.start))
+      ;(b.items || []).forEach((item, idx) => {
         const li = createEl(d, 'li')
-        appendInlineMarkdown(d, li, lines[i].replace(/^\s*[-•*]\s+/, ''))
-        ul.appendChild(li)
-        i += 1
-      }
-      containerEl.appendChild(ul)
+        const depth = Math.max(0, Number(b.depths?.[idx]) || 0)
+        if (depth > 0) li.style.marginLeft = `${depth * 18}px`
+        appendInlineMarkdown(d, li, item)
+        listEl.appendChild(li)
+      })
+      containerEl.appendChild(listEl)
       continue
     }
 
-    // Ordered list
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const ol = createEl(d, 'ol', 'v5-ans-list')
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        const li = createEl(d, 'li')
-        appendInlineMarkdown(d, li, lines[i].replace(/^\s*\d+\.\s+/, ''))
-        ol.appendChild(li)
-        i += 1
-      }
-      containerEl.appendChild(ol)
-      continue
+    if (b.type === 'paragraph') {
+      const p = createEl(d, 'p', 'v5-ans-p')
+      const pLines = Array.isArray(b.lines) && b.lines.length > 0 ? b.lines : [b.text]
+      pLines.forEach((ln, idx) => {
+        if (idx > 0) p.appendChild(createEl(d, 'br'))
+        appendInlineMarkdown(d, p, ln)
+      })
+      containerEl.appendChild(p)
     }
-
-    // Paragraph (always consumes at least the first line -> guaranteed monotonic forward progress)
-    const p = createEl(d, 'p', 'v5-ans-p')
-    let first = true
-    while (
-      i < lines.length &&
-      (first ||
-        (lines[i].trim() !== '' &&
-          !/^```/.test(lines[i].trim()) &&
-          !EDITORIAL_HEADING_RE.test(lines[i].trim()) &&
-          !isTableStart(lines, i) &&
-          !/^>\s?/.test(lines[i]) &&
-          !/^\s*[-•*]\s+/.test(lines[i]) &&
-          !/^\s*\d+\.\s+/.test(lines[i])))
-    ) {
-      if (!first) p.appendChild(createEl(d, 'br'))
-      appendInlineMarkdown(d, p, lines[i])
-      first = false
-      i += 1
-    }
-    containerEl.appendChild(p)
-    if (i <= iterStart) i = iterStart + 1
   }
 }
 

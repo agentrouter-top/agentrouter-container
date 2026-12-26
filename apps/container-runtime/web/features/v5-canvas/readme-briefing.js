@@ -3,6 +3,7 @@
 // (ZERO innerHTML XSS, ZERO hardcoded bidding metrics or domain-specific KPI strips).
 
 import { getProjectReadme } from '../../modules/api.js'
+import { appendGfmInlineTokens, lexGfmBlocks } from '../../kit/markdown-gfm.js'
 import {
   copyTextToClipboard,
   el,
@@ -14,7 +15,6 @@ import {
 } from './dom-utils.js'
 
 const VERSION_CODE_RE = /^(v\d+(?:\.\d+){1,2})\b\s*(?:[-—–:：]\s*)?(.*)$/i
-const INLINE_TOKEN_RE = /(\[[^\]\n]+\]\([^)\n]+\)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g
 const KNOWN_FILE_EXT_RE = /\.(?:docx?|pdf|xlsx?|csv|md|markdown|txt|json|png|jpe?g|webp|gif)$/i
 const INDIGO_QUOTE_LEAD_RE = /^(?:资料来源|零参考件|说明|提示|备注|note|info|source)\s*[：:]/i
 
@@ -80,274 +80,42 @@ function resolveInternalRepoLink(rawHref, labelText, files = []) {
 }
 
 function appendInlineMarkdown(parent, text, { files = [], onOpenInternalLink = null } = {}) {
-  const input = String(text || '')
-  let lastIdx = 0
-  INLINE_TOKEN_RE.lastIndex = 0
-  let match
-
-  while ((match = INLINE_TOKEN_RE.exec(input)) !== null) {
-    if (match[0].length === 0) {
-      INLINE_TOKEN_RE.lastIndex += 1
-      continue
-    }
-    if (match.index > lastIdx) {
-      parent.appendChild(document.createTextNode(input.slice(lastIdx, match.index)))
-    }
-    const token = match[0]
-    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
-      parent.appendChild(el('strong', { text: token.slice(2, -2) }))
-    } else if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
-      parent.appendChild(el('em', { text: token.slice(1, -1) }))
-    } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
-      parent.appendChild(el('code', { className: 'v5-md-inline-code', text: token.slice(1, -1) }))
-    } else if (token.startsWith('[')) {
-      const mLink = token.match(/^\[([^\]\n]+)\]\(([^)\n]+)\)$/)
-      if (mLink) {
-        const label = mLink[1]
-        const rawHref = mLink[2].trim()
-        if (isSafeExternalUrl(rawHref)) {
-          parent.appendChild(
-            el('a', {
-              className: 'v5-md-ext-link',
-              href: rawHref,
-              target: '_blank',
-              rel: 'noopener noreferrer',
-              text: label,
-            }),
-          )
-        } else {
-          const internal = resolveInternalRepoLink(rawHref, label, files)
-          if (internal) {
-            const btn = el('button', {
-              type: 'button',
-              className: 'v5-md-link',
-              text: label,
-              dataset: {
-                repoLinkPath: internal.path || internal.basename || '',
-                ...(internal.section ? { repoLinkSection: internal.section } : {}),
-                ...(internal.fileId ? { repoLinkFileId: internal.fileId } : {}),
-              },
-              on: {
-                click: () => onOpenInternalLink?.(internal),
-              },
-            })
-            parent.appendChild(btn)
-          } else {
-            parent.appendChild(document.createTextNode(label))
-          }
-        }
-      } else {
-        parent.appendChild(document.createTextNode(token))
+  appendGfmInlineTokens(parent, text, {
+    codeClass: 'v5-md-inline-code',
+    delClass: 'v5-md-del',
+    renderLink({ href, text: label }) {
+      if (isSafeExternalUrl(href)) {
+        return el('a', {
+          className: 'v5-md-ext-link',
+          href,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          text: label,
+        })
       }
-    } else {
-      parent.appendChild(document.createTextNode(token))
-    }
-    lastIdx = match.index + token.length
-  }
-
-  if (lastIdx < input.length) {
-    parent.appendChild(document.createTextNode(input.slice(lastIdx)))
-  }
-}
-
-function parseTableCells(line) {
-  const trimmed = String(line || '').trim().replace(/^\|/, '').replace(/\|$/, '')
-  const cells = []
-  let cur = ''
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i]
-    if (ch === '\\' && trimmed[i + 1] === '|') {
-      cur += '|'
-      i += 1
-    } else if (ch === '|') {
-      cells.push(cur.trim())
-      cur = ''
-    } else {
-      cur += ch
-    }
-  }
-  cells.push(cur.trim())
-  return cells
-}
-
-function isTableSeparatorLine(line) {
-  const trimmed = String(line || '').trim()
-  if (!trimmed.includes('-')) return false
-  const cells = parseTableCells(trimmed)
-  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c))
-}
-
-function parseTableAlignments(line) {
-  return parseTableCells(line).map((c) => {
-    const left = c.startsWith(':')
-    const right = c.endsWith(':')
-    if (left && right) return 'center'
-    if (right) return 'right'
-    return 'left'
+      const internal = resolveInternalRepoLink(href, label, files)
+      if (internal) {
+        return el('button', {
+          type: 'button',
+          className: 'v5-md-link',
+          text: label,
+          dataset: {
+            repoLinkPath: internal.path || internal.basename || '',
+            ...(internal.section ? { repoLinkSection: internal.section } : {}),
+            ...(internal.fileId ? { repoLinkFileId: internal.fileId } : {}),
+          },
+          on: {
+            click: () => onOpenInternalLink?.(internal),
+          },
+        })
+      }
+      return document.createTextNode(label)
+    },
   })
 }
 
-const BACKTICK_FENCE_OPEN_RE = /^(`{3,})([^`\n]*)$/
-const TILDE_FENCE_OPEN_RE = /^(~{3,})([^\n]*)$/
-const ATX_HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*$/
-const HR_LINE_RE = /^(?:---+|\*\*\*+|___+)$/
-const UL_ITEM_RE = /^[-*•·]\s+/
-const OL_ITEM_RE = /^\d+\.\s+/
-
-function matchCodeFenceOpen(trimmed) {
-  const m = trimmed.match(BACKTICK_FENCE_OPEN_RE) || trimmed.match(TILDE_FENCE_OPEN_RE)
-  if (!m) return null
-  const fenceChar = m[1][0]
-  const fenceLen = m[1].length
-  const info = String(m[2] || '').trim()
-  const lang = info ? info.split(/\s+/)[0] : 'text'
-  return { fenceChar, fenceLen, lang }
-}
-
-function isCodeFenceClose(trimmed, fenceChar, fenceLen) {
-  if (!trimmed || trimmed[0] !== fenceChar) return false
-  let count = 0
-  while (count < trimmed.length && trimmed[count] === fenceChar) count += 1
-  return count >= fenceLen && trimmed.slice(count).trim() === ''
-}
-
-function isMarkdownBlockStart(lines, idx) {
-  const cur = String(lines[idx] || '').trim()
-  if (!cur) return true
-  if (cur.startsWith('<!--')) return true
-  if (matchCodeFenceOpen(cur)) return true
-  if (ATX_HEADING_RE.test(cur)) return true
-  if (cur.startsWith('>')) return true
-  if (UL_ITEM_RE.test(cur) || OL_ITEM_RE.test(cur)) return true
-  if (HR_LINE_RE.test(cur)) return true
-  if (cur.includes('|') && idx + 1 < lines.length && isTableSeparatorLine(lines[idx + 1])) return true
-  return false
-}
-
 export function parseMarkdownBlocks(markdown) {
-  const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n')
-  const blocks = []
-  let i = 0
-
-  while (i < lines.length) {
-    const prevI = i
-    const line = lines[i]
-    const trimmed = line.trim()
-
-    if (!trimmed) {
-      i += 1
-      continue
-    }
-
-    // Ignore single-line or multi-line raw HTML comment markers like <!-- pagebreak --> or <!-- cover:start -->
-    if (trimmed.startsWith('<!--')) {
-      if (trimmed.includes('-->')) {
-        i += 1
-        continue
-      }
-      i += 1
-      while (i < lines.length && !lines[i].includes('-->')) {
-        i += 1
-      }
-      if (i < lines.length) i += 1
-      continue
-    }
-
-    // Fenced code block (CommonMark-compliant backtick/tilde fences with arbitrary info strings)
-    const fenceOpen = matchCodeFenceOpen(trimmed)
-    if (fenceOpen) {
-      const codeLines = []
-      i += 1
-      while (i < lines.length && !isCodeFenceClose(lines[i].trim(), fenceOpen.fenceChar, fenceOpen.fenceLen)) {
-        codeLines.push(lines[i])
-        i += 1
-      }
-      if (i < lines.length) i += 1
-      blocks.push({ type: 'code', lang: fenceOpen.lang || 'text', lines: codeLines })
-      continue
-    }
-
-    // Horizontal rule
-    if (HR_LINE_RE.test(trimmed)) {
-      blocks.push({ type: 'hr' })
-      i += 1
-      continue
-    }
-
-    // ATX Heading (supports H1–H6, rendered safely within H1–H4)
-    const headMatch = trimmed.match(ATX_HEADING_RE)
-    if (headMatch) {
-      blocks.push({ type: 'heading', level: Math.min(4, headMatch[1].length), text: headMatch[2].trim() })
-      i += 1
-      continue
-    }
-
-    // GFM Table
-    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
-      const headers = parseTableCells(trimmed)
-      const aligns = parseTableAlignments(lines[i + 1])
-      const rows = []
-      i += 2
-      while (i < lines.length) {
-        const rowLine = lines[i].trim()
-        if (!rowLine || !rowLine.includes('|')) break
-        rows.push(parseTableCells(rowLine))
-        i += 1
-      }
-      blocks.push({ type: 'table', headers, aligns, rows })
-      continue
-    }
-
-    // Blockquote (`> ...`)
-    if (trimmed.startsWith('>')) {
-      const qLines = []
-      while (i < lines.length && lines[i].trim().startsWith('>')) {
-        qLines.push(lines[i].trim().replace(/^>\s?/, ''))
-        i += 1
-      }
-      blocks.push({ type: 'blockquote', text: qLines.join(' ').trim() })
-      continue
-    }
-
-    // Unordered or ordered list
-    const isUl = UL_ITEM_RE.test(trimmed)
-    const isOl = OL_ITEM_RE.test(trimmed)
-    if (isUl || isOl) {
-      const items = []
-      while (i < lines.length) {
-        const cur = lines[i].trim()
-        const mItem = isUl ? cur.match(/^[-*•·]\s+(.*)$/) : cur.match(/^\d+\.\s+(.*)$/)
-        if (!mItem) break
-        items.push(mItem[1].trim())
-        i += 1
-      }
-      blocks.push({ type: 'list', ordered: isOl, items })
-      continue
-    }
-
-    // Paragraph (join consecutive plain text lines; strictly guaranteed to consume >= 1 line)
-    const paraLines = []
-    while (i < lines.length) {
-      if (paraLines.length > 0 && isMarkdownBlockStart(lines, i)) {
-        break
-      }
-      const cur = lines[i].trim()
-      if (!cur) break
-      paraLines.push(cur)
-      i += 1
-    }
-    if (paraLines.length > 0) {
-      blocks.push({ type: 'paragraph', text: paraLines.join(' ') })
-    }
-
-    // Hard progress invariant: impossible to ever hang on any malformed markdown input
-    if (i === prevI) {
-      blocks.push({ type: 'paragraph', text: trimmed })
-      i += 1
-    }
-  }
-
-  return blocks
+  return lexGfmBlocks(markdown)
 }
 
 export function renderUniversalMarkdown(
@@ -422,10 +190,16 @@ export function renderUniversalMarkdown(
     if (block.type === 'list') {
       const listEl = el(block.ordered ? 'ol' : 'ul', {
         className: block.ordered ? 'v5-md-ol' : 'v5-md-list',
+        ...(block.ordered && Number(block.start) > 1 ? { start: String(block.start) } : {}),
       })
-      for (const rawItem of block.items) {
+      block.items.forEach((rawItem, idx) => {
         const li = el('li', { className: 'v5-md-li' })
-        const verMatch = !block.ordered ? rawItem.match(VERSION_CODE_RE) : null
+        const depth = Math.max(0, Number(block.depths?.[idx]) || 0)
+        if (depth > 0) {
+          li.dataset.listDepth = String(depth)
+          li.style.marginLeft = `${depth * 18}px`
+        }
+        const verMatch = !block.ordered && depth === 0 ? rawItem.match(VERSION_CODE_RE) : null
 
         if (verMatch) {
           const verCode = verMatch[1]
@@ -446,7 +220,7 @@ export function renderUniversalMarkdown(
           li.append(verBtn, descSpan)
         } else {
           if (!block.ordered) {
-            li.appendChild(el('span', { className: 'v5-md-bullet', text: '·', 'aria-hidden': 'true' }))
+            li.appendChild(el('span', { className: 'v5-md-bullet', text: depth > 0 ? '◦' : '·', 'aria-hidden': 'true' }))
           }
           const itemSpan = el('span', { className: 'v5-md-li-body' })
           // Recognize bare leading filename followed by " — note"
@@ -482,7 +256,7 @@ export function renderUniversalMarkdown(
           li.appendChild(itemSpan)
         }
         listEl.appendChild(li)
-      }
+      })
       frag.appendChild(listEl)
       continue
     }

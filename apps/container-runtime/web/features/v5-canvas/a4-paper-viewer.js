@@ -1,7 +1,8 @@
 // Rigid Fixed-Size A4 Stacked Paper Sheets Viewer (`主文档`) for XuZhang V5.
 // Every page lives on a locked physical 794px × 1123px (1 : 1.4142) logical coordinate plane,
 // scaled strictly as ONE rigid unit via `transform: scale(s)` inside an exact-sized outer wrapper.
-// ZERO text reflow on window resize or Left Rail collapse!
+// Supports true offscreen DOM-measured pagination, row-by-row splittable tables with cloned
+// `<thead>` (`（续表）`), zero-truncation safety expansion, and non-clipping DOCX fallback sizing.
 
 import {
   A4_HEIGHT_PX,
@@ -9,23 +10,19 @@ import {
   A4_MIN_SCALE,
   A4_WIDTH_PX,
   A4_ZOOM_STEP,
+  computeA4FitScale,
   state,
 } from '../../modules/state.js'
-import {
-  el,
-  extractSectionCode,
-  flashFocusPulse,
-  normalizeTextForMatch,
-} from './dom-utils.js'
+import { el, extractSectionCode, flashFocusPulse, normalizeTextForMatch } from './dom-utils.js'
 import {
   A4_COMPACT_BREAKPOINT_PX,
   A4_COMPACT_DESK_PAD_PX,
   A4_COMPACT_MARGIN_RESERVE_PX,
   A4_PAGE_GAP_PX,
-  computeResponsiveA4Layout,
-  formatA4PageIndicator,
-  normalizeMarginNotes,
+  computeTableColumnPercents,
+  paginateMarkdownByDomMeasurement,
   paginateMarkdownToA4Pages,
+  renderA4PageBlocks,
 } from './a4-pagination.js'
 
 export {
@@ -33,95 +30,100 @@ export {
   A4_COMPACT_DESK_PAD_PX,
   A4_COMPACT_MARGIN_RESERVE_PX,
   A4_PAGE_GAP_PX,
-  computeResponsiveA4Layout,
+  computeTableColumnPercents,
+  paginateMarkdownByDomMeasurement,
   paginateMarkdownToA4Pages,
 }
 
-const INLINE_EMPH_RE = /(\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g
+export function computeResponsiveA4Layout({
+  deskWidthPx,
+  windowWidthPx = typeof window !== 'undefined' ? window.innerWidth : 1440,
+  railCollapsed = Boolean(state.railCollapsed),
+  hasMarginNotes = false,
+  forceNotesOpenInCompact = false,
+} = {}) {
+  const winW = Number(windowWidthPx) || 1440
+  const isCompact = winW <= A4_COMPACT_BREAKPOINT_PX
+  const shouldFoldMargins = Boolean(hasMarginNotes && isCompact && !railCollapsed && !forceNotesOpenInCompact)
+  const showMarginSideBySide = Boolean(hasMarginNotes && !shouldFoldMargins)
+  const showNotesToggle = Boolean(hasMarginNotes && isCompact && !railCollapsed)
 
-function appendInlineA4Text(parent, text) {
-  const input = String(text || '')
-  let lastIdx = 0
-  INLINE_EMPH_RE.lastIndex = 0
-  let m
-  while ((m = INLINE_EMPH_RE.exec(input)) !== null) {
-    if (m[0].length === 0) {
-      INLINE_EMPH_RE.lastIndex += 1
-      continue
-    }
-    if (m.index > lastIdx) {
-      parent.appendChild(document.createTextNode(input.slice(lastIdx, m.index)))
-    }
-    const tok = m[0]
-    if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
-      parent.appendChild(el('strong', { text: tok.slice(2, -2) }))
-    } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
-      parent.appendChild(el('em', { text: tok.slice(1, -1) }))
-    } else if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
-      parent.appendChild(el('code', { className: 'v5-a4-code-inline', text: tok.slice(1, -1) }))
-    } else {
-      parent.appendChild(document.createTextNode(tok))
-    }
-    lastIdx = m.index + tok.length
+  let fitScale
+  if (isCompact) {
+    const reserved = showMarginSideBySide ? A4_COMPACT_MARGIN_RESERVE_PX : A4_COMPACT_DESK_PAD_PX
+    const avail = Math.max(340, (Number(deskWidthPx) || 572) - reserved)
+    fitScale = Math.min(1.0, Math.max(A4_MIN_SCALE, Math.floor((avail / A4_WIDTH_PX) * 100) / 100))
+  } else {
+    fitScale = computeA4FitScale(Number(deskWidthPx) || 680, showMarginSideBySide)
   }
-  if (lastIdx < input.length) {
-    parent.appendChild(document.createTextNode(input.slice(lastIdx)))
+
+  return {
+    isCompact,
+    shouldFoldMargins,
+    showMarginSideBySide,
+    showNotesToggle,
+    fitScale,
+    outerWidthPx: Math.round(A4_WIDTH_PX * fitScale),
+    outerHeightPx: Math.round(A4_HEIGHT_PX * fitScale),
   }
 }
 
-function renderPageBlocks(contentHost, page) {
-  for (const block of page.blocks || []) {
-    if (block.type === 'heading') {
-      const cls = block.level === 1 ? 'v5-a4-h1' : block.level === 2 ? 'v5-a4-h2' : 'v5-a4-h3'
-      const hEl = el(`h${Math.min(4, Math.max(1, block.level))}`, {
-        className: cls,
-        dataset: { headingText: block.text, sectionCode: extractSectionCode(block.text) || '' },
-      })
-      appendInlineA4Text(hEl, block.text)
-      contentHost.appendChild(hEl)
-    } else if (block.type === 'paragraph') {
-      const pEl = el('p', { className: 'v5-a4-p' })
-      appendInlineA4Text(pEl, block.text)
-      contentHost.appendChild(pEl)
-    } else if (block.type === 'blockquote') {
-      const callout = el('div', { className: 'v5-a4-callout' })
-      appendInlineA4Text(callout, block.text)
-      contentHost.appendChild(callout)
-    } else if (block.type === 'table') {
-      const tbl = el('table', { className: 'v5-a4-table' })
-      const thead = el('thead')
-      const hTr = el('tr')
-      for (const hText of block.headers || []) {
-        const th = el('th')
-        appendInlineA4Text(th, hText)
-        hTr.appendChild(th)
-      }
-      thead.appendChild(hTr)
-      tbl.appendChild(thead)
-      const tbody = el('tbody')
-      for (const row of block.rows || []) {
-        const tr = el('tr')
-        for (const cellText of row) {
-          const td = el('td')
-          appendInlineA4Text(td, cellText)
-          tr.appendChild(td)
+function resolveMarginTone(note) {
+  const explicit = String(note?.tone || '').toLowerCase()
+  if (explicit === 'amber' || explicit === 'warn' || explicit === 'danger') return 'amber'
+  if (explicit === 'sla' || explicit === 'glacier' || explicit === 'success') return 'sla'
+  const intent = String(note?.intent || note?.presetId || '').toLowerCase()
+  if (intent === 'verify' || intent === 'flag_risk' || intent === 'warn') return 'amber'
+  if (intent === 'approve') return 'sla'
+  return 'indigo'
+}
+
+export function normalizeMarginNotes(annotations = [], pages = []) {
+  const visible = (Array.isArray(annotations) ? annotations : []).filter((a) => a && a.status !== 'dismissed')
+  const notesByPage = new Map()
+  for (const ann of visible) {
+    const loc = ann.anchor?.locator || {}
+    let pageNum = Number(loc.page)
+    if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > Math.max(1, pages.length)) {
+      pageNum = 0
+      const exactNeedle = normalizeTextForMatch(loc.exact)
+      const secNeedle = normalizeTextForMatch(loc.sectionTitle)
+      for (const pg of pages) {
+        const pageText = (pg.blocks || [])
+          .map((b) => b.text || (b.items ? b.items.join(' ') : '') || (b.rows ? b.rows.flat().join(' ') : ''))
+          .join(' ')
+          .toLowerCase()
+        if ((exactNeedle && pageText.includes(exactNeedle)) || (secNeedle && pageText.includes(secNeedle))) {
+          pageNum = pg.pageNumber
+          break
         }
-        tbody.appendChild(tr)
       }
-      tbl.appendChild(tbody)
-      contentHost.appendChild(tbl)
-    } else if (block.type === 'list') {
-      const listEl = el(block.ordered ? 'ol' : 'ul', { className: 'v5-a4-list' })
-      for (const item of block.items || []) {
-        const li = el('li')
-        appendInlineA4Text(li, item)
-        listEl.appendChild(li)
-      }
-      contentHost.appendChild(listEl)
-    } else if (block.type === 'code') {
-      contentHost.appendChild(el('pre', { className: 'v5-a4-code-block', text: (block.lines || []).join('\n') }))
+      if (!pageNum) pageNum = 1
     }
+    const noteObj = {
+      id: ann.id || `mn_${pageNum}_${notesByPage.get(pageNum)?.length || 0}`,
+      page: pageNum,
+      tag:
+        ann.tag ||
+        (loc.sectionTitle
+          ? `${extractSectionCode(loc.sectionTitle) || loc.sectionTitle} ${ann.presetLabel || ''}`.trim()
+          : ann.presetLabel || '审校边注'),
+      body: ann.comment || loc.exact || ann.presetLabel || '已记录修订备注',
+      source: ann.source || (ann.status === 'resolved' ? '✓ 已同步解决' : loc.sectionTitle || `第 ${pageNum} 页`),
+      tone: resolveMarginTone(ann),
+      sectionTitle: loc.sectionTitle || '',
+      exact: loc.exact || '',
+      raw: ann,
+    }
+    if (!notesByPage.has(pageNum)) notesByPage.set(pageNum, [])
+    notesByPage.get(pageNum).push(noteObj)
   }
+  return { notesByPage, totalNotes: visible.length }
+}
+
+export function formatA4PageIndicator(pageNum, totalPages, sectionCode = '') {
+  const base = `第 ${pageNum} / ${totalPages} 页`
+  return sectionCode ? `${base} · ${sectionCode}` : base
 }
 
 export function mountRigidA4Viewer(
@@ -159,7 +161,8 @@ export function mountRigidA4Viewer(
 
   const pages = Array.isArray(customPages) && customPages.length > 0
     ? customPages.map((p, idx) => ({ ...p, pageNumber: p.pageNumber || idx + 1, totalPages: customPages.length }))
-    : paginateMarkdownToA4Pages(markdown, { docTitle, filename })
+    : (paginateMarkdownByDomMeasurement(markdown, { docTitle, filename }) ||
+       paginateMarkdownToA4Pages(markdown, { docTitle, filename }))
 
   const totalPages = pages.length
   const shell = el('div', {
@@ -249,9 +252,7 @@ export function mountRigidA4Viewer(
   function renderMarginCol(colEl, pageNotes, pageRef, isFirstWithNotes) {
     colEl.replaceChildren()
     if (!pageNotes || pageNotes.length === 0) return
-    if (isFirstWithNotes) {
-      colEl.appendChild(el('div', { className: 'v5-a4-mkicker', text: 'MARGIN NOTES' }))
-    }
+    if (isFirstWithNotes) colEl.appendChild(el('div', { className: 'v5-a4-mkicker', text: 'MARGIN NOTES' }))
     for (const note of pageNotes) {
       const toneCls = note.tone === 'amber' ? ' is-amber' : note.tone === 'sla' ? ' is-sla' : ''
       colEl.appendChild(
@@ -276,6 +277,35 @@ export function mountRigidA4Viewer(
     }
   }
 
+  // Zero-Truncation Safety Invariant: smoothly expand any overflowing page so 0 chars ever clip.
+  function enforceZeroTruncationHeight() {
+    let changed = false
+    for (const ref of rowRefs) {
+      if (ref.isDocxPage && ref.secEl) {
+        const natW = Math.max(A4_WIDTH_PX, Math.ceil(Number(ref.secEl.scrollWidth || ref.secEl.offsetWidth || A4_WIDTH_PX)))
+        const natH = Math.max(A4_HEIGHT_PX, Math.ceil(Number(ref.secEl.scrollHeight || ref.secEl.offsetHeight || A4_HEIGHT_PX)))
+        if (natW > ref.logicalWidth || natH > ref.logicalHeight) {
+          ref.logicalWidth = Math.max(ref.logicalWidth, natW)
+          ref.logicalHeight = Math.max(ref.logicalHeight, natH)
+          changed = true
+        }
+        continue
+      }
+      if (!ref.contentEl) continue
+      const ch = Number(ref.contentEl.clientHeight || 0)
+      const sh = Number(ref.contentEl.scrollHeight || 0)
+      if (ch > 0 && sh > ch + 2) {
+        const nextH = Math.max(A4_HEIGHT_PX, ref.logicalHeight + Math.ceil(sh - ch) + 8)
+        if (nextH > ref.logicalHeight) {
+          ref.logicalHeight = nextH
+          ref.pageEl.classList.add('is-auto-tall')
+          changed = true
+        }
+      }
+    }
+    return changed
+  }
+
   function buildPagesDom() {
     lastScaleSignature = ''
     stackEl.replaceChildren()
@@ -287,7 +317,6 @@ export function mountRigidA4Viewer(
       const pageLabel = formatA4PageIndicator(pg.pageNumber, pg.totalPages, pg.sectionCode)
       const scaleBox = el('div', { className: 'v5-a4-scale-box' })
       const pageEl = el('article', { className: 'v5-a4-page', dataset: { pageNumber: String(pg.pageNumber) } })
-
       const runningHead = el(
         'div',
         { className: 'v5-a4-running-head' },
@@ -295,7 +324,7 @@ export function mountRigidA4Viewer(
         el('span', { className: 'v5-mono', text: pg.sectionCode || pg.chapterHeader }),
       )
       const contentEl = el('div', { className: 'v5-a4-content' })
-      renderPageBlocks(contentEl, pg)
+      renderA4PageBlocks(contentEl, pg)
       const runningFoot = el(
         'div',
         { className: 'v5-a4-running-foot' },
@@ -305,13 +334,23 @@ export function mountRigidA4Viewer(
 
       pageEl.append(runningHead, contentEl, runningFoot)
       scaleBox.appendChild(pageEl)
-
       const rowEl = el('div', { className: 'v5-a4-row', dataset: { a4Page: pageLabel, pageNumber: String(pg.pageNumber) } }, scaleBox)
       const pageNotes = notesByPage.get(pg.pageNumber) || []
       const marginCol = totalNotes > 0 ? el('aside', { className: 'v5-a4-margin-col', 'aria-label': `第 ${pg.pageNumber} 页边注` }) : null
       if (marginCol) rowEl.appendChild(marginCol)
 
-      const ref = { page: pg, rowEl, scaleBox, pageEl, marginCol }
+      const ref = {
+        page: pg,
+        rowEl,
+        scaleBox,
+        pageEl,
+        contentEl,
+        marginCol,
+        logicalWidth: A4_WIDTH_PX,
+        logicalHeight: A4_HEIGHT_PX,
+        isDocxPage: false,
+        secEl: null,
+      }
       if (marginCol) {
         const showKicker = pageNotes.length > 0 && !firstNotesShown
         if (showKicker) firstNotesShown = true
@@ -322,6 +361,7 @@ export function mountRigidA4Viewer(
     }
 
     notesToggleBtn.textContent = `边注 · ${totalNotes}`
+    enforceZeroTruncationHeight()
   }
 
   function applyScale() {
@@ -329,15 +369,8 @@ export function mountRigidA4Viewer(
     const totalNotes = activeAnnotations.filter((a) => a && a.status !== 'dismissed').length
     const measuredClientW = Number(deskEl.clientWidth || 0)
     const measuredOffsetW = Number(deskEl.offsetWidth || 0)
-    // Only apply pre-scrollbar reserve in real browser layout (offsetWidth > 0) before the OS
-    // vertical scrollbar has reduced clientWidth; once rendered, clientWidth is exact.
     const scrollbarReserve =
-      measuredOffsetW > 0 &&
-      measuredClientW > 0 &&
-      measuredOffsetW - measuredClientW < 4 &&
-      deskEl.scrollHeight > deskEl.clientHeight
-        ? 16
-        : 0
+      measuredOffsetW > 0 && measuredClientW > 0 && measuredOffsetW - measuredClientW < 4 && deskEl.scrollHeight > deskEl.clientHeight ? 16 : 0
     const deskW =
       measuredClientW > 0
         ? Math.max(360, measuredClientW - scrollbarReserve)
@@ -352,27 +385,26 @@ export function mountRigidA4Viewer(
       forceNotesOpenInCompact,
     })
 
-    zoomScale = zoomMode === 'fit'
-      ? layout.fitScale
-      : Math.min(A4_MAX_SCALE, Math.max(A4_MIN_SCALE, zoomScale))
-
+    zoomScale = zoomMode === 'fit' ? layout.fitScale : Math.min(A4_MAX_SCALE, Math.max(A4_MIN_SCALE, zoomScale))
     state.a4ZoomMode = zoomMode
     state.a4ZoomScale = zoomScale
     state.marginNotesVisible = !layout.shouldFoldMargins
 
-    const sw = Math.round(A4_WIDTH_PX * zoomScale)
-    const sh = Math.round(A4_HEIGHT_PX * zoomScale)
-    const scaleSig = `${zoomScale}|${zoomMode}|${layout.shouldFoldMargins ? 1 : 0}|${layout.showNotesToggle ? 1 : 0}|${rowRefs.length}|${totalNotes}`
+    const dimSig = rowRefs.map((r) => `${r.logicalWidth}x${r.logicalHeight}`).join(',')
+    const scaleSig = `${zoomScale}|${zoomMode}|${layout.shouldFoldMargins ? 1 : 0}|${layout.showNotesToggle ? 1 : 0}|${rowRefs.length}|${totalNotes}|${dimSig}`
     if (scaleSig === lastScaleSignature) return
     lastScaleSignature = scaleSig
 
     for (const ref of rowRefs) {
-      ref.scaleBox.style.width = `${sw}px`
-      ref.scaleBox.style.height = `${sh}px`
-      ref.pageEl.style.width = `${A4_WIDTH_PX}px`
-      ref.pageEl.style.height = `${A4_HEIGHT_PX}px`
+      const lw = Math.max(A4_WIDTH_PX, Number(ref.logicalWidth) || A4_WIDTH_PX)
+      const lh = Math.max(A4_HEIGHT_PX, Number(ref.logicalHeight) || A4_HEIGHT_PX)
+      const effectiveScale = (A4_WIDTH_PX / lw) * zoomScale
+      ref.scaleBox.style.width = `${Math.round(lw * effectiveScale)}px`
+      ref.scaleBox.style.height = `${Math.round(lh * effectiveScale)}px`
+      ref.pageEl.style.width = `${lw}px`
+      ref.pageEl.style.height = `${lh}px`
       ref.pageEl.style.transformOrigin = 'top left'
-      ref.pageEl.style.transform = `scale(${zoomScale})`
+      ref.pageEl.style.transform = `scale(${effectiveScale})`
       if (ref.marginCol) ref.marginCol.classList.toggle('is-folded', layout.shouldFoldMargins)
     }
 
@@ -381,12 +413,7 @@ export function mountRigidA4Viewer(
     btn100.classList.toggle('is-active', zoomMode === 'manual' && Math.abs(zoomScale - 1.0) < 0.005)
     notesToggleBtn.classList.toggle('is-hidden', !layout.showNotesToggle)
     notesToggleBtn.classList.toggle('is-active', !layout.shouldFoldMargins)
-    onScaleChange?.({
-      scale: zoomScale,
-      mode: zoomMode,
-      foldedMargins: layout.shouldFoldMargins,
-      pageCount: rowRefs.length,
-    })
+    onScaleChange?.({ scale: zoomScale, mode: zoomMode, foldedMargins: layout.shouldFoldMargins, pageCount: rowRefs.length })
   }
 
   function updateScrollPageIndicator() {
@@ -400,25 +427,10 @@ export function mountRigidA4Viewer(
     pageIndEl.textContent = activeLabel
   }
 
-  btnMinus.addEventListener('click', () => {
-    zoomMode = 'manual'
-    zoomScale = Math.max(A4_MIN_SCALE, Math.round((zoomScale - A4_ZOOM_STEP) * 100) / 100)
-    applyScale()
-  })
-  btnPlus.addEventListener('click', () => {
-    zoomMode = 'manual'
-    zoomScale = Math.min(A4_MAX_SCALE, Math.round((zoomScale + A4_ZOOM_STEP) * 100) / 100)
-    applyScale()
-  })
-  btnFit.addEventListener('click', () => {
-    zoomMode = 'fit'
-    applyScale()
-  })
-  btn100.addEventListener('click', () => {
-    zoomMode = 'manual'
-    zoomScale = 1.0
-    applyScale()
-  })
+  btnMinus.addEventListener('click', () => { zoomMode = 'manual'; zoomScale = Math.max(A4_MIN_SCALE, Math.round((zoomScale - A4_ZOOM_STEP) * 100) / 100); applyScale() })
+  btnPlus.addEventListener('click', () => { zoomMode = 'manual'; zoomScale = Math.min(A4_MAX_SCALE, Math.round((zoomScale + A4_ZOOM_STEP) * 100) / 100); applyScale() })
+  btnFit.addEventListener('click', () => { zoomMode = 'fit'; applyScale() })
+  btn100.addEventListener('click', () => { zoomMode = 'manual'; zoomScale = 1.0; applyScale() })
   deskEl.addEventListener('scroll', updateScrollPageIndicator, { passive: true })
 
   async function mountDocxIntoRigidPages() {
@@ -459,12 +471,26 @@ export function mountRigidA4Viewer(
         secEl.classList.add('v5-docx-section-inner')
         pageEl.appendChild(secEl)
         scaleBox.appendChild(pageEl)
-
         const rowEl = el('div', { className: 'v5-a4-row', dataset: { a4Page: label, pageNumber: String(pgNum) } }, scaleBox)
         const marginCol = totalNotes > 0 ? el('aside', { className: 'v5-a4-margin-col', 'aria-label': `第 ${pgNum} 页边注` }) : null
         if (marginCol) rowEl.appendChild(marginCol)
 
-        const ref = { page: { pageNumber: pgNum, totalPages: docxTotal, sectionCode: secCode }, rowEl, scaleBox, pageEl, marginCol }
+        stackEl.appendChild(rowEl)
+        const naturalW = Math.max(A4_WIDTH_PX, Math.ceil(Number(secEl.scrollWidth || secEl.offsetWidth || A4_WIDTH_PX)))
+        const naturalH = Math.max(A4_HEIGHT_PX, Math.ceil(Number(secEl.scrollHeight || secEl.offsetHeight || A4_HEIGHT_PX)))
+
+        const ref = {
+          page: { pageNumber: pgNum, totalPages: docxTotal, sectionCode: secCode },
+          rowEl,
+          scaleBox,
+          pageEl,
+          contentEl: null,
+          marginCol,
+          logicalWidth: naturalW,
+          logicalHeight: naturalH,
+          isDocxPage: true,
+          secEl,
+        }
         if (marginCol) {
           const pNotes = notesByPage.get(pgNum) || []
           const showKicker = pNotes.length > 0 && !firstNotesShown
@@ -472,11 +498,13 @@ export function mountRigidA4Viewer(
           renderMarginCol(marginCol, pNotes, ref, showKicker)
         }
         rowRefs.push(ref)
-        stackEl.appendChild(rowEl)
       })
       pageIndEl.textContent = rowRefs[0]?.rowEl.dataset.a4Page || formatA4PageIndicator(1, docxTotal)
       notesToggleBtn.textContent = `边注 · ${totalNotes}`
       applyScale()
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => { if (!destroyed && enforceZeroTruncationHeight()) applyScale() })
+      }
     } catch {
       // Retain paginated text fallback
     }
@@ -489,7 +517,6 @@ export function mountRigidA4Viewer(
   const scheduleResizeScale = (observedWidth = 0) => {
     if (destroyed || zoomMode !== 'fit') return
     const nextW = observedWidth > 0 ? Math.round(observedWidth) : Number(deskEl.clientWidth || 0)
-    // Break scrollbar-induced ResizeObserver flip-flop loops (width oscillating by ~15px)
     if (nextW > 0 && nextW === prevRoWidth && Math.abs(nextW - lastRoWidth) <= 20) {
       latchedNarrowWidth = Math.min(nextW, lastRoWidth)
       if (nextW > latchedNarrowWidth) return
@@ -500,32 +527,23 @@ export function mountRigidA4Viewer(
     }
     if (typeof requestAnimationFrame === 'function') {
       if (resizeRafId !== null) return
-      resizeRafId = requestAnimationFrame(() => {
-        resizeRafId = null
-        if (!destroyed && zoomMode === 'fit') applyScale()
-      })
+      resizeRafId = requestAnimationFrame(() => { resizeRafId = null; if (!destroyed && zoomMode === 'fit') applyScale() })
     } else {
       applyScale()
     }
   }
 
   const resizeObserver = typeof ResizeObserver === 'function'
-    ? new ResizeObserver((entries) => {
-        const w = Number(entries?.[0]?.contentRect?.width || 0)
-        scheduleResizeScale(w)
-      })
+    ? new ResizeObserver((entries) => scheduleResizeScale(Number(entries?.[0]?.contentRect?.width || 0)))
     : null
   resizeObserver?.observe(deskEl)
-
-  const onWindowResize = () => {
-    scheduleResizeScale()
-  }
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('resize', onWindowResize)
-  }
+  const onWindowResize = () => scheduleResizeScale()
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('resize', onWindowResize)
   if (typeof requestAnimationFrame === 'function') {
     requestAnimationFrame(() => {
-      if (!destroyed && zoomMode === 'fit') applyScale()
+      if (destroyed) return
+      const expanded = enforceZeroTruncationHeight()
+      if (expanded || zoomMode === 'fit') applyScale()
     })
   }
 
@@ -533,10 +551,8 @@ export function mountRigidA4Viewer(
     let targetRef = Number.isInteger(Number(page)) && Number(page) >= 1
       ? rowRefs.find((r) => r.page.pageNumber === Number(page)) || null
       : null
-
     const secNeedle = normalizeTextForMatch(section)
     const hlNeedle = normalizeTextForMatch(highlight)
-
     if (!targetRef && (secNeedle || hlNeedle)) {
       targetRef =
         rowRefs.find((ref) => {
@@ -563,10 +579,7 @@ export function mountRigidA4Viewer(
     if (destroyed || rowRefs.length === 0) return
     const pageModels = rowRefs.map((ref) => ({
       pageNumber: ref.page.pageNumber,
-      blocks:
-        Array.isArray(ref.page.blocks) && ref.page.blocks.length > 0
-          ? ref.page.blocks
-          : [{ text: ref.pageEl?.textContent || '' }],
+      blocks: Array.isArray(ref.page.blocks) && ref.page.blocks.length > 0 ? ref.page.blocks : [{ text: ref.pageEl?.textContent || '' }],
     }))
     const { notesByPage, totalNotes } = normalizeMarginNotes(activeAnnotations, pageModels)
     let firstNotesShown = false
@@ -575,10 +588,7 @@ export function mountRigidA4Viewer(
       const pageNotes = notesByPage.get(ref.page.pageNumber) || []
       if (totalNotes > 0) {
         if (!ref.marginCol) {
-          ref.marginCol = el('aside', {
-            className: 'v5-a4-margin-col',
-            'aria-label': `第 ${ref.page.pageNumber} 页边注`,
-          })
+          ref.marginCol = el('aside', { className: 'v5-a4-margin-col', 'aria-label': `第 ${ref.page.pageNumber} 页边注` })
           ref.rowEl.appendChild(ref.marginCol)
         }
         const showKicker = pageNotes.length > 0 && !firstNotesShown
@@ -586,13 +596,10 @@ export function mountRigidA4Viewer(
         renderMarginCol(ref.marginCol, pageNotes, ref, showKicker)
       } else if (ref.marginCol) {
         ref.marginCol.replaceChildren()
-        if (ref.marginCol.parentNode === ref.rowEl) {
-          ref.marginCol.parentNode.removeChild?.(ref.marginCol)
-        }
+        if (ref.marginCol.parentNode === ref.rowEl) ref.marginCol.parentNode.removeChild?.(ref.marginCol)
         ref.marginCol = null
       }
     }
-
     notesToggleBtn.textContent = `边注 · ${totalNotes}`
   }
 
@@ -617,11 +624,10 @@ export function mountRigidA4Viewer(
     },
     addAnnotation(ann) {
       if (!ann || typeof ann !== 'object') return false
-      if (ann.id && activeAnnotations.some((existing) => existing?.id === ann.id)) {
-        activeAnnotations = activeAnnotations.map((existing) => (existing?.id === ann.id ? ann : existing))
-      } else {
-        activeAnnotations = [...activeAnnotations, ann]
-      }
+      activeAnnotations =
+        ann.id && activeAnnotations.some((existing) => existing?.id === ann.id)
+          ? activeAnnotations.map((existing) => (existing?.id === ann.id ? ann : existing))
+          : [...activeAnnotations, ann]
       syncMarginNotesDom()
       applyScale()
       return true
@@ -642,9 +648,7 @@ export function mountRigidA4Viewer(
       }
       resizeObserver?.disconnect()
       deskEl.removeEventListener('scroll', updateScrollPageIndicator)
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('resize', onWindowResize)
-      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('resize', onWindowResize)
     },
   }
 }
