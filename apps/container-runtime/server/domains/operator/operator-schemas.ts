@@ -40,6 +40,9 @@ export const OPERATOR_CONTROL_PLANE_SCHEMA_STATEMENTS: string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_operator_audit_logs_idem
      ON operator_audit_logs (action, target_type, target_id, idempotency_key)
      WHERE idempotency_key IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_operator_audit_logs_credit_idem
+     ON operator_audit_logs (target_type, target_id, idempotency_key)
+     WHERE idempotency_key IS NOT NULL AND action IN ('credits.grant', 'credits.adjust')`,
 
   `CREATE TABLE IF NOT EXISTS tenant_operator_overrides (
     subject TEXT PRIMARY KEY,

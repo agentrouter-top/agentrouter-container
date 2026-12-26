@@ -1223,6 +1223,22 @@ const isDirectMain =
 if (isDirectMain) {
   runBridgeCli().catch(async (err) => {
     const raw = err instanceof Error ? err.message : String(err)
+    const cliArgs = process.argv.slice(2)
+    const argvSecrets: string[] = []
+    for (let i = 0; i < cliArgs.length; i += 1) {
+      const a = cliArgs[i]!
+      if (a === '--token' || a === '--operator-token' || a === '--store-telemetry-token') {
+        const next = cliArgs[i + 1]
+        if (next) argvSecrets.push(next)
+      } else if (
+        a.startsWith('--token=') ||
+        a.startsWith('--operator-token=') ||
+        a.startsWith('--store-telemetry-token=')
+      ) {
+        const val = a.slice(a.indexOf('=') + 1)
+        if (val) argvSecrets.push(val)
+      }
+    }
     const safe = redactSecrets(
       raw,
       [
@@ -1230,9 +1246,9 @@ if (isDirectMain) {
         process.env.AR_OPERATOR_TOKEN ?? '',
         process.env.AR_ADMIN_TOKEN ?? '',
         process.env.AR_STORE_TELEMETRY_TOKEN ?? '',
+        ...argvSecrets,
       ].filter(Boolean),
     )
-    const cliArgs = process.argv.slice(2)
     if (cliArgs[0] === 'watch') {
       const logFileEnv = process.env.AR_WATCH_LOG_FILE?.trim()
       const workDirEnv = process.env.AR_WORK_DIR?.trim()

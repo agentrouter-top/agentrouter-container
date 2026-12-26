@@ -16,7 +16,6 @@ import {
   type SandboxFile,
   type WorkflowMode,
 } from '@agentrouter-top/container-protocol'
-import { resolveEffectiveReleaseMode } from '../../config.ts'
 import {
   loadSubjectAutoReleaseOverride,
   resolveSubjectEffectiveReleaseModeWithOverride,

@@ -1,5 +1,8 @@
-// Operator Control Plane v1 CLI, Client & Isolated Operator MCP Tests (RT-15a, RT-15b).
+// Operator Control Plane v1 CLI, Client & Isolated Operator MCP Tests (RT-15a, RT-15b, R1 P1-1).
+import { execFile } from 'node:child_process'
+import path from 'node:path'
 import { PassThrough } from 'node:stream'
+import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import {
   OPERATOR_CONTROL_PLANE_SCHEMA_VERSION,
@@ -7,11 +10,14 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { AgentBridgeClient } from '../src/client.ts'
 import { parseCliArgs } from '../src/cli.ts'
+import { redactSecrets } from '../src/edge-filter.ts'
 import { HeartbeatManager } from '../src/heartbeat.ts'
 import { executeOperatorCli } from '../src/operator-cli.ts'
 import { OperatorControlPlaneClient, resolveOperatorClientConfig } from '../src/operator-client.ts'
 import { createOperatorMcpServer, createOperatorTools } from '../src/operator-mcp.ts'
 import { createBridgeTools } from '../src/tools.ts'
+
+const execFileAsync = promisify(execFile)
 
 const ENVELOPE = {
   schemaVersion: 'v1' as const,
@@ -433,5 +439,63 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
     expect(captured.body?.runner).toBe('agy')
     expect(captured.body?.bridgeVersion).toBe('0.1.0')
     expect(captured.headers['X-Executor-Pid']).toBe(String(process.pid))
+  })
+
+  it('R1 P1-1: never leaks --token=/--operator-token=/unknown= secrets to stderr and redacts ar_op_*/ar_adm_* tokens', async () => {
+    // 1. redactSecrets covers ar_op_*, ar_adm_*, AR_OPERATOR_TOKEN, AR_ADMIN_TOKEN, OPERATOR_TOKEN, ADMIN_TOKEN
+    const scrubbed = redactSecrets(
+      'err ar_op_secret_111 ar_adm_secret_222 AR_OPERATOR_TOKEN=raw_op_333 AR_ADMIN_TOKEN=raw_adm_444 OPERATOR_TOKEN=raw_op_555 ADMIN_TOKEN=raw_adm_666',
+    )
+    expect(scrubbed).not.toContain('ar_op_secret_111')
+    expect(scrubbed).not.toContain('ar_adm_secret_222')
+    expect(scrubbed).not.toContain('raw_op_333')
+    expect(scrubbed).not.toContain('raw_adm_444')
+    expect(scrubbed).not.toContain('raw_op_555')
+    expect(scrubbed).not.toContain('raw_adm_666')
+
+    // 2. Unit parse rejection never echoes secret values
+    expect(() =>
+      parseCliArgs(['op-pulse', 'usr_dual', '--token=ar_op_flag_leak_canary_777'], {
+        AR_OPERATOR_URL: 'https://app.example.test',
+      }),
+    ).toThrow(/--operator-token/)
+    try {
+      parseCliArgs(['op-pulse', 'usr_dual', '--unknown-flag=custom_secret_canary_888'], {
+        AR_OPERATOR_URL: 'https://app.example.test',
+        AR_OPERATOR_TOKEN: 'ar_op_ok',
+      })
+      throw new Error('should have thrown')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      expect(msg).not.toContain('custom_secret_canary_888')
+      expect(msg).toContain('--unknown-flag')
+    }
+
+    // 3. Live CLI subprocess test verifying stderr never prints --token=/--operator-token= secrets
+    const cliPath = path.resolve(import.meta.dirname, '../src/cli.ts')
+    for (const badArgs of [
+      ['op-pulse', 'usr_dual', '--token=ar_op_flag_leak_canary_777'],
+      ['op-pulse', 'usr_dual', '--operator-token=ar_op_flag_leak_canary_777', '--badflag'],
+      ['op-pulse', 'usr_dual', '--operator-token=custom_unprefixed_secret_999', '--badflag'],
+    ]) {
+      let stdout = ''
+      let stderr = ''
+      let exitCode = 0
+      try {
+        const res = await execFileAsync(process.execPath, [cliPath, ...badArgs], {
+          env: { PATH: process.env.PATH, AR_OPERATOR_URL: 'https://app.example.test' },
+        })
+        stdout = res.stdout
+        stderr = res.stderr
+      } catch (err) {
+        const e = err as { code?: number; stdout?: string; stderr?: string }
+        exitCode = typeof e.code === 'number' ? e.code : 1
+        stdout = e.stdout ?? ''
+        stderr = e.stderr ?? ''
+      }
+      expect(exitCode).not.toBe(0)
+      expect(stdout + stderr).not.toContain('ar_op_flag_leak_canary_777')
+      expect(stdout + stderr).not.toContain('custom_unprefixed_secret_999')
+    }
   })
 })

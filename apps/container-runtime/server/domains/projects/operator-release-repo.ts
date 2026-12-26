@@ -9,7 +9,10 @@ import {
   type ProjectEvent,
   type SandboxFile,
 } from '@agentrouter-top/container-protocol'
-import { resolveEffectiveReleaseMode } from '../../config.ts'
+import {
+  loadSubjectAutoReleaseOverride,
+  resolveSubjectEffectiveReleaseModeWithOverride,
+} from '../operator/operator-overrides-query.ts'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { enqueueTelemetryEvent } from '../../telemetry.ts'
@@ -491,13 +494,13 @@ export class OperatorReleaseDomain {
           null,
           { grantStarter: true },
         )
-        const deliveryReleaseMode = resolveEffectiveReleaseMode(
-          {
-            deliveryReleaseMode: this.ctx.deliveryReleaseMode,
-            autoReleaseSubjects: this.ctx.autoReleaseSubjects,
-          },
-          targetSubject,
-        )
+        const dbAutoRelease = await loadSubjectAutoReleaseOverride(client, targetSubject)
+        const deliveryReleaseMode = resolveSubjectEffectiveReleaseModeWithOverride({
+          dbAutoRelease,
+          globalDeliveryReleaseMode: this.ctx.deliveryReleaseMode,
+          autoReleaseSubjects: this.ctx.autoReleaseSubjects,
+          subject: targetSubject,
+        })
         const initialStage = this.ctx.container.stages[0]?.id ?? null
         const intakeData = {
           clonedFromProjectId: sourceProject.id,

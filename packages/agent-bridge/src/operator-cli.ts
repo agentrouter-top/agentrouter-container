@@ -168,12 +168,18 @@ export function parseOperatorCliArgs(
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!
-    if (arg === '--token') {
+    if (arg === '--token' || arg.startsWith('--token=')) {
       throw new Error(
         'Use --operator-token (or AR_OPERATOR_TOKEN / AR_ADMIN_TOKEN) for operator commands; --token / AR_BRIDGE_TOKEN is strictly rejected.',
       )
     }
-    if (arg === '--url') {
+    if (arg.startsWith('--operator-token=')) {
+      const val = arg.slice('--operator-token='.length)
+      if (!val.trim()) {
+        throw new Error('Missing value for --operator-token')
+      }
+      operatorToken = val
+    } else if (arg === '--url') {
       url = nextVal(arg, i)
       i += 1
     } else if (arg === '--operator-token') {
@@ -306,7 +312,8 @@ export function parseOperatorCliArgs(
     } else if (arg === '--release-stale-lease') {
       releaseStaleLease = true
     } else if (arg.startsWith('-')) {
-      throw new Error(`Unknown flag for ${subcommand}: ${arg}`)
+      const safeFlag = arg.split('=')[0] || arg
+      throw new Error(`Unknown flag for ${subcommand}: ${safeFlag}`)
     } else {
       positionals.push(arg)
     }

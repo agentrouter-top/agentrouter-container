@@ -122,6 +122,69 @@ describe('Operator Control Plane v1 — End-to-End Integration (RT-08, RT-12, RT
       'idempotency_key_conflict',
     )
 
+    // R1 P1-2: Same idempotencyKey with flipped direction (credit -> debit) -> 409 idempotency_key_conflict (0 debit!)
+    const gFlip = await fetch(`${runtime.baseUrl}/api/operator/v1/users/usr_alice/credits/grant`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opToken}` },
+      body: JSON.stringify({
+        amountCredits: 500,
+        direction: 'debit',
+        reason: 'Pilot grant #1',
+        idempotencyKey: 'k1',
+      }),
+    })
+    expect(gFlip.status).toBe(409)
+    expect(((await gFlip.json()) as { error: { code: string } }).error.code).toBe(
+      'idempotency_key_conflict',
+    )
+    const balAfterFlip = await runtime.store.pool.query(
+      `SELECT balance_credits FROM credit_accounts WHERE subject = 'usr_alice'`,
+    )
+    expect(Number(balAfterFlip.rows[0]?.balance_credits)).toBe(500)
+
+    // Concurrent Promise.all credit vs debit race on isolated subject usr_race_idem with identical idempotencyKey
+    // -> exactly 1 succeeds (201), 1 conflicts (409), and balance changes by only 1 operation!
+    const seedRace = await fetch(
+      `${runtime.baseUrl}/api/operator/v1/users/usr_race_idem/credits/grant`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opToken}` },
+        body: JSON.stringify({ amountCredits: 200, reason: 'Seed race wallet' }),
+      },
+    )
+    expect(seedRace.status).toBe(201)
+    const [raceA, raceB] = await Promise.all([
+      fetch(`${runtime.baseUrl}/api/operator/v1/users/usr_race_idem/credits/grant`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opToken}` },
+        body: JSON.stringify({
+          amountCredits: 100,
+          direction: 'credit',
+          reason: 'Concurrent race test',
+          idempotencyKey: 'race-dir-1',
+        }),
+      }),
+      fetch(`${runtime.baseUrl}/api/operator/v1/users/usr_race_idem/credits/grant`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opToken}` },
+        body: JSON.stringify({
+          amountCredits: 100,
+          direction: 'debit',
+          reason: 'Concurrent race test',
+          idempotencyKey: 'race-dir-1',
+        }),
+      }),
+    ])
+    expect([raceA.status, raceB.status].sort()).toEqual([201, 409])
+    const balanceAfterRace = Number(
+      (
+        await runtime.store.pool.query(
+          `SELECT balance_credits FROM credit_accounts WHERE subject = 'usr_race_idem'`,
+        )
+      ).rows[0]?.balance_credits,
+    )
+    expect(balanceAfterRace === 300 || balanceAfterRace === 100).toBe(true)
+
     // Debit adjustment (valid + overdraft 402)
     const d1 = await fetch(`${runtime.baseUrl}/api/operator/v1/users/usr_alice/credits/grant`, {
       method: 'POST',
@@ -186,6 +249,7 @@ describe('Operator Control Plane v1 — End-to-End Integration (RT-08, RT-12, RT
       AUTH_MODE: 'dev_header',
       MAX_ACTIVE_PROJECTS_PER_ACCOUNT: '1',
       DELIVERY_RELEASE_MODE: 'manual_release',
+      AUTO_RELEASE_SUBJECTS: 'usr_revoked',
       DAILY_ACCOUNT_TOKEN_CAP: '1000',
       RATE_LIMIT_TURNS_PER_MINUTE: '100',
       RATE_LIMIT_IP_TURNS_PER_MINUTE: '100',
@@ -235,6 +299,75 @@ describe('Operator Control Plane v1 — End-to-End Integration (RT-08, RT-12, RT
     expect(ov1Json.overrides.effective.deliveryReleaseModeDefault).toBe('auto')
 
     // (a) & (c) 2nd project now succeeds immediately AND gets deliveryReleaseMode='auto'!
+    // R1 P1-3 Forward: /me AND pre-existing manual_release project p1 worker-lease MUST also see 'auto' immediately!
+    const meHotAfter = (await (
+      await fetch(`${runtime.baseUrl}/api/container/v1/me`, {
+        headers: { 'X-Subject': 'usr_hot' },
+      })
+    ).json()) as { deliveryReleaseMode: string }
+    expect(meHotAfter.deliveryReleaseMode).toBe('auto')
+
+    const leaseP1Auto = (await (
+      await fetch(`${runtime.baseUrl}/api/bridge/v1/projects/${p1.id}/worker-leases/acquire`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bridgeToken}` },
+        body: JSON.stringify({ dispatchId: 'dsp_p1_hot_auto', lane: 'worker' }),
+      })
+    ).json()) as { admitted: boolean; reason: string }
+    expect(leaseP1Auto.reason).not.toBe('manual_release_mode')
+    expect(leaseP1Auto.admitted).toBe(true)
+    // Release the probe lease so activeWorkerLeases reflects only the Tier-1 lease tested below
+    const releaseP1Auto = await fetch(
+      `${runtime.baseUrl}/api/bridge/v1/projects/${p1.id}/worker-leases/dsp_p1_hot_auto/release`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bridgeToken}` },
+        body: JSON.stringify({ status: 'released' }),
+      },
+    )
+    expect(releaseP1Auto.status).toBe(200)
+
+    // R1 P1-3 Reverse: AUTO_RELEASE_SUBJECTS=usr_revoked + PATCH /overrides { autoRelease: false }
+    // must immediately switch BOTH /me AND pre-existing manual_release project worker-lease back to 'manual_release'!
+    const revPrjRes = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': 'usr_revoked' },
+      body: JSON.stringify({ title: 'Revoked User Project' }),
+    })
+    const { project: revPrj } = (await revPrjRes.json()) as { project: { id: string } }
+    await runtime.store.pool.query(
+      `UPDATE projects SET delivery_release_mode = 'manual_release' WHERE id = $1`,
+      [revPrj.id],
+    )
+    const meRevBefore = (await (
+      await fetch(`${runtime.baseUrl}/api/container/v1/me`, {
+        headers: { 'X-Subject': 'usr_revoked' },
+      })
+    ).json()) as { deliveryReleaseMode: string }
+    expect(meRevBefore.deliveryReleaseMode).toBe('auto')
+
+    await fetch(`${runtime.baseUrl}/api/operator/v1/users/usr_revoked/overrides`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opToken}` },
+      body: JSON.stringify({ autoRelease: false, reason: 'Revoke env autoRelease live' }),
+    })
+    const meRevAfter = (await (
+      await fetch(`${runtime.baseUrl}/api/container/v1/me`, {
+        headers: { 'X-Subject': 'usr_revoked' },
+      })
+    ).json()) as { deliveryReleaseMode: string }
+    expect(meRevAfter.deliveryReleaseMode).toBe('manual_release')
+
+    const leaseRevBlocked = (await (
+      await fetch(`${runtime.baseUrl}/api/bridge/v1/projects/${revPrj.id}/worker-leases/acquire`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bridgeToken}` },
+        body: JSON.stringify({ dispatchId: 'dsp_rev_blocked', lane: 'worker' }),
+      })
+    ).json()) as { admitted: boolean; reason: string }
+    expect(leaseRevBlocked.admitted).toBe(false)
+    expect(leaseRevBlocked.reason).toBe('manual_release_mode')
+
     const p2Ok = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Subject': 'usr_hot' },

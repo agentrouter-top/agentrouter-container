@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { promisify } from 'node:util'
 import { gzip as zlibGzip } from 'node:zlib'
 import { resolveProjectEffectiveReleaseMode } from '../config.ts'
+import { mergeAutoReleaseSubjectsFromOverrides } from '../domains/operator/operator-overrides-query.ts'
 import {
   buildExportDocxFilename,
   extractMarkdownTitle,
@@ -154,13 +155,46 @@ export function openSseStream(
     }
   }
 
+  let lastStoredReleaseMode: string = initialDeliveryReleaseMode ?? 'auto'
   const onReleaseMode = (mode: unknown) => {
-    manualReleaseActive =
-      resolveProjectEffectiveReleaseMode(
-        typeof mode === 'string' ? mode : 'auto',
-        projectOwnerSubject,
-        ctx.config.autoReleaseSubjects,
-      ) === 'manual_release'
+    lastStoredReleaseMode = typeof mode === 'string' ? mode : 'auto'
+    void mergeAutoReleaseSubjectsFromOverrides(
+      ctx.store.pool,
+      projectOwnerSubject ? [projectOwnerSubject] : [],
+      ctx.config.autoReleaseSubjects,
+    )
+      .then((effectiveSet) => {
+        if (closed) return
+        manualReleaseActive =
+          resolveProjectEffectiveReleaseMode(
+            lastStoredReleaseMode,
+            projectOwnerSubject,
+            effectiveSet,
+          ) === 'manual_release'
+      })
+      .catch(() => {})
+  }
+  const onAutoReleaseOverride = (overrideVal: unknown) => {
+    if (closed || !projectOwnerSubject) return
+    if (overrideVal === true) {
+      manualReleaseActive = false
+      return
+    }
+    void ctx.store.pool
+      .query(`SELECT delivery_release_mode FROM projects WHERE id = $1 LIMIT 1`, [projectId])
+      .then((r) => {
+        if (closed) return
+        const storedMode = r.rows[0]?.delivery_release_mode
+          ? String(r.rows[0].delivery_release_mode)
+          : lastStoredReleaseMode
+        lastStoredReleaseMode = storedMode
+        const effectiveSet = new Set<string>(ctx.config.autoReleaseSubjects)
+        if (overrideVal === false) effectiveSet.delete(projectOwnerSubject)
+        manualReleaseActive =
+          resolveProjectEffectiveReleaseMode(storedMode, projectOwnerSubject, effectiveSet) ===
+          'manual_release'
+      })
+      .catch(() => {})
   }
   const onNudge = () => {
     void drain()
@@ -222,12 +256,18 @@ export function openSseStream(
   const annotationChannel = `annotation:${projectId}`
   const canvasFocusChannel = `canvas_focus:${projectId}`
   const releaseModeChannel = `release_mode:${projectId}`
+  const autoReleaseOverrideChannel = projectOwnerSubject
+    ? `auto_release_override:${projectOwnerSubject}`
+    : null
   ctx.store.eventsBus.on(eventChannel, onNudge)
   ctx.store.eventsBus.on(studioChannel, onStudioStatus)
   ctx.store.eventsBus.on(usageChannel, onUsageStatus)
   ctx.store.eventsBus.on(annotationChannel, onAnnotationEvent)
   ctx.store.eventsBus.on(canvasFocusChannel, onCanvasFocus)
   ctx.store.eventsBus.on(releaseModeChannel, onReleaseMode)
+  if (autoReleaseOverrideChannel) {
+    ctx.store.eventsBus.on(autoReleaseOverrideChannel, onAutoReleaseOverride)
+  }
 
   const pollTimer = setInterval(() => {
     void drain()
@@ -285,6 +325,9 @@ export function openSseStream(
     ctx.store.eventsBus.off(annotationChannel, onAnnotationEvent)
     ctx.store.eventsBus.off(canvasFocusChannel, onCanvasFocus)
     ctx.store.eventsBus.off(releaseModeChannel, onReleaseMode)
+    if (autoReleaseOverrideChannel) {
+      ctx.store.eventsBus.off(autoReleaseOverrideChannel, onAutoReleaseOverride)
+    }
     ctx.activeSseCleanups.delete(cleanup)
     try {
       res.end()

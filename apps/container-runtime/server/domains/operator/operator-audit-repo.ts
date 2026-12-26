@@ -112,7 +112,7 @@ export function mapOperatorAuditEntry(row: Record<string, unknown>): OperatorAud
 export async function checkAuditIdempotencyTx(
   queryable: Pool | PoolClient,
   params: {
-    action: OperatorAuditAction
+    action: OperatorAuditAction | readonly OperatorAuditAction[]
     targetType: OperatorAuditTargetType
     targetId: string
     idempotencyKey?: string | null
@@ -128,13 +128,14 @@ export async function checkAuditIdempotencyTx(
 > {
   const key = params.idempotencyKey?.trim()
   if (!key) return { hit: false }
+  const actions = Array.isArray(params.action) ? [...params.action] : [params.action]
 
   const res = await queryable.query(
     `SELECT *
      FROM operator_audit_logs
-     WHERE action = $1 AND target_type = $2 AND target_id = $3 AND idempotency_key = $4
+     WHERE action = ANY($1::text[]) AND target_type = $2 AND target_id = $3 AND idempotency_key = $4
      LIMIT 1`,
-    [params.action, params.targetType, params.targetId, key],
+    [actions, params.targetType, params.targetId, key],
   )
   const row = res.rows[0]
   if (!row) return { hit: false }
@@ -144,7 +145,7 @@ export async function checkAuditIdempotencyTx(
     throw new HttpError(
       409,
       'idempotency_key_conflict',
-      `Idempotency key "${key}" was already used for ${params.action} with a different request payload`,
+      `Idempotency key "${key}" was already used with a different request payload`,
     )
   }
 

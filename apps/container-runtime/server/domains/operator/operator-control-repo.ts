@@ -312,7 +312,7 @@ export class OperatorControlDomain {
     const executeTx = () =>
       withTransaction(this.ctx.pool, async (client) => {
         const idem = await checkAuditIdempotencyTx(client, {
-          action,
+          action: ['credits.grant', 'credits.adjust'] as const,
           targetType: initialTargetType,
           targetId: initialTargetId,
           idempotencyKey,
@@ -457,7 +457,7 @@ export class OperatorControlDomain {
     } catch (err) {
       if (idempotencyKey && isPgUniqueViolation(err)) {
         const idem = await checkAuditIdempotencyTx(this.ctx.pool, {
-          action,
+          action: ['credits.grant', 'credits.adjust'] as const,
           targetType: initialTargetType,
           targetId: initialTargetId,
           idempotencyKey,
@@ -739,6 +739,9 @@ export class OperatorControlDomain {
       await this.ctx.reconcileBlockedProjectsForBillingAccount(txOut.reconcileAccountId)
     }
     if (txOut.mutated) {
+      if (body.autoRelease !== undefined) {
+        this.ctx.eventsBus.emit(`auto_release_override:${subject}`, body.autoRelease)
+      }
       this.ctx.emitBusinessMutation()
     }
 
