@@ -1095,9 +1095,14 @@ function upsertS2dProcessRow(row, s = state) {
     s.s2dProcessRowOrder = []
   }
   const existing = s.s2dProcessRowsById[row.eventId]
+  const lane =
+    row.lane ||
+    existing?.lane ||
+    (/^(?:trace_wk_|wk_)/i.test(String(row.eventId || '')) ? 'worker' : 'frontdesk')
   const merged = {
     eventId: row.eventId,
     turnKey: row.turnKey || existing?.turnKey || '',
+    lane,
     kind: row.kind || existing?.kind || 'read',
     status: row.status || existing?.status || 'running',
     verb: row.verb || existing?.verb || defaultV5ProcessVerb(row.kind || 'read', row.status || 'running'),
@@ -1117,6 +1122,8 @@ function upsertS2dProcessRow(row, s = state) {
   return merged
 }
 
+const SHORT_ACTION_VERB_MAX_CHARS = 18
+
 function normalizeBackgroundTaskPrimitive(rawPrimitive) {
   const p = String(rawPrimitive || '').trim().toLowerCase()
   if (V5_VALID_PRIMITIVES.has(p)) return p
@@ -1129,14 +1136,112 @@ function normalizeBackgroundTaskPrimitive(rawPrimitive) {
 function normalizeBackgroundTaskState(rawState) {
   const st = String(rawState || '').trim().toLowerCase()
   if (st === 'done' || st === 'completed' || st === 'verified') return 'done'
-  if (st === 'waiting' || st === 'queued' || st === 'idle') return 'waiting'
+  if (st === 'waiting' || st === 'queued' || st === 'reviewing' || st === 'idle') return 'waiting'
   return 'running'
 }
 
-function defaultActionVerbForTaskState(taskState) {
+function defaultActionVerbForTaskState(taskState, taskType = '', primitive = 'agent') {
+  if (taskState === 'done') return primitive === 'swarm' ? '已收口' : '已完成'
+  if (taskState === 'waiting') return '等待回执中…'
+  if (primitive === 'swarm') return '讨论推进中'
+  if (primitive === 'cron') return '运行中'
+  const tt = String(taskType || '').trim().toLowerCase()
+  if (/analy|research|triage|intake/.test(tt)) return '分析核验中…'
+  if (/draft|write|doc|compose/.test(tt)) return '撰写修订中…'
+  if (/review|qa|audit|compliance|check|verify/.test(tt)) return '合规复核中…'
+  return '处理推进中…'
+}
+
+function sanitizeShortActionVerb(rawVerb, { state: taskState = 'running', taskType = '', primitive = 'agent' } = {}) {
+  const fallback = defaultActionVerbForTaskState(taskState, taskType, primitive)
+  const cleaned = sanitizeV5InlineText(rawVerb, 0)
+  if (!cleaned) return fallback
+  const chars = Array.from(cleaned)
+  if (chars.length > SHORT_ACTION_VERB_MAX_CHARS || /[。！？；，,（）()《》:：]/.test(cleaned)) {
+    return fallback
+  }
+  return cleaned
+}
+
+function isDispatchStubTaskId(taskId) {
+  return /^tc_frontdesk_/i.test(String(taskId || '').trim())
+}
+
+function backgroundTaskDedupeKey(primitive, name) {
+  const cleanName = String(name || '').trim().toLowerCase().replace(/\s+/g, ' ')
+  if (!cleanName) return ''
+  return `${primitive}::${cleanName}`
+}
+
+function isGenericFallbackActionVerb(verb) {
+  const s = String(verb || '').trim()
+  return (
+    !s ||
+    s === '处理推进中…' ||
+    s === '分析核验中…' ||
+    s === '撰写修订中…' ||
+    s === '合规复核中…' ||
+    s === '协同核验中…' ||
+    s === '运行中'
+  )
+}
+
+function deriveWorkerVerbFromTraceRows(rows, taskState) {
   if (taskState === 'done') return '已完成'
   if (taskState === 'waiting') return '等待回执中…'
-  return '处理推进中…'
+  const list = Array.isArray(rows) ? rows : []
+  let activeRow = null
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i] && list[i].status === 'running') {
+      activeRow = list[i]
+      break
+    }
+  }
+  if (!activeRow) {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (list[i] && !list[i].elided && list[i].kind !== 'elided') {
+        activeRow = list[i]
+        break
+      }
+    }
+  }
+  if (!activeRow) return '处理推进中…'
+  switch (activeRow.kind) {
+    case 'read':
+      return '查阅文件中…'
+    case 'command':
+      return '执行命令中…'
+    case 'search':
+      return '检索资料中…'
+    case 'write':
+      return '撰写修订中…'
+    case 'thought':
+      return '思考推演中…'
+    case 'spawn':
+    case 'message_subagent':
+      return '协同推进中…'
+    case 'wait_subagent':
+      return '等待回执中…'
+    default:
+      return '处理推进中…'
+  }
+}
+
+function pickNewerIso(a, b) {
+  const ma = a && Number.isFinite(Date.parse(a)) ? Date.parse(a) : -1
+  const mb = b && Number.isFinite(Date.parse(b)) ? Date.parse(b) : -1
+  if (mb > ma) return b
+  if (ma >= 0) return a
+  return b || a || ''
+}
+
+function pickEarlierIso(a, b) {
+  const ma = a && Number.isFinite(Date.parse(a)) ? Date.parse(a) : Infinity
+  const mb = b && Number.isFinite(Date.parse(b)) ? Date.parse(b) : Infinity
+  if (Number.isFinite(ma) && Number.isFinite(mb)) return ma <= mb ? a : b
+  if (Number.isFinite(ma)) return a
+  if (Number.isFinite(mb)) return b
+  return a || b || ''
 }
 
 function normalizeSwarmPost(raw, fallbackSeq = 0, fallbackIso = '') {
@@ -1251,57 +1356,157 @@ export function mergeSwarmBoardSnapshot(snapshot, s = state) {
 
 export function upsertBackgroundTasks(rawTasks, { replace = false } = {}, s = state) {
   if (!Array.isArray(rawTasks)) return s.backgroundTasks
-  const existingById = new Map(
-    (Array.isArray(s.backgroundTasks) ? s.backgroundTasks : [])
-      .filter((t) => t && t.taskId)
-      .map((t) => [t.taskId, t]),
-  )
-  const orderedIds = replace
-    ? []
-    : (Array.isArray(s.backgroundTasks) ? s.backgroundTasks : [])
-        .map((t) => t?.taskId)
-        .filter(Boolean)
-  const nextById = replace ? new Map() : new Map(existingById)
+  const existingList = Array.isArray(s.backgroundTasks) ? s.backgroundTasks : []
+  const orderedIds = replace ? [] : existingList.map((t) => t?.taskId).filter(Boolean)
+  const nextById = replace
+    ? new Map()
+    : new Map(existingList.filter((t) => t && t.taskId).map((t) => [t.taskId, t]))
+
+  const findDedupeMatch = (primitive, name, excludeId) => {
+    const key = backgroundTaskDedupeKey(primitive, name)
+    if (!key) return null
+    for (const [id, item] of nextById.entries()) {
+      if (id === excludeId || !item) continue
+      if (backgroundTaskDedupeKey(item.primitive, item.name) === key) {
+        return item
+      }
+    }
+    return null
+  }
 
   for (let idx = 0; idx < rawTasks.length; idx += 1) {
     const raw = rawTasks[idx]
     if (!raw || typeof raw !== 'object') continue
-    const taskId = String(raw.taskId || raw.role || raw.id || `task_${idx}`).trim()
-    if (!taskId) continue
-    const prev = existingById.get(taskId)
+    const incomingId = String(raw.taskId || raw.role || raw.id || `task_${idx}`).trim()
+    if (!incomingId) continue
+
     const primitive = normalizeBackgroundTaskPrimitive(raw.primitive)
     const taskState = normalizeBackgroundTaskState(raw.state)
-    const name = sanitizeV5InlineText(raw.name || raw.label || prev?.name || taskId, 80)
-    const model =
-      raw.model !== undefined
-        ? raw.model === null || raw.model === ''
-          ? null
-          : sanitizeV5InlineText(raw.model, 48)
-        : prev?.model ?? null
-    const actionVerb =
-      sanitizeV5InlineText(raw.actionVerb || raw.summary || '', 40) ||
-      prev?.actionVerb ||
-      defaultActionVerbForTaskState(taskState)
+    const exactPrev = nextById.get(incomingId) || null
+    const name = sanitizeV5InlineText(raw.name || raw.label || exactPrev?.name || incomingId, 80)
+    const dedupeMatch = exactPrev ? null : findDedupeMatch(primitive, name, incomingId)
+
+    const incomingIsStub = isDispatchStubTaskId(incomingId)
+    const matchIsStub = dedupeMatch ? isDispatchStubTaskId(dedupeMatch.taskId) : false
+
+    // Case A: Stale `tc_frontdesk_*` dispatch stub collides with an existing real specialist/worker entry.
+    // Never create a duplicate row and NEVER downgrade an active worker to `done`!
+    if (dedupeMatch && incomingIsStub && !matchIsStub) {
+      const incomingModel =
+        raw.model && raw.model !== '' ? sanitizeV5InlineText(raw.model, 48) : null
+      const patched = {
+        ...dedupeMatch,
+        model: dedupeMatch.model || incomingModel || null,
+        startedAt: pickEarlierIso(dedupeMatch.startedAt, String(raw.startedAt || '')),
+      }
+      nextById.set(dedupeMatch.taskId, patched)
+      continue
+    }
+
+    // Decide canonical taskId & previous record to merge against
+    let canonicalId = incomingId
+    let prev = exactPrev
+    if (dedupeMatch) {
+      if (matchIsStub && !incomingIsStub) {
+        // Case B: Real specialist/worker supersedes stale `tc_frontdesk_*` stub in-place!
+        prev = dedupeMatch
+        nextById.delete(dedupeMatch.taskId)
+        const oldIdx = orderedIds.indexOf(dedupeMatch.taskId)
+        if (oldIdx >= 0) {
+          orderedIds[oldIdx] = canonicalId
+        }
+      } else {
+        // Case C: Two entries with same (primitive, name) -> merge cleanly into existing slot
+        canonicalId = dedupeMatch.taskId
+        prev = dedupeMatch
+      }
+    }
+
+    const incomingModel =
+      raw.model !== undefined && raw.model !== null && raw.model !== ''
+        ? sanitizeV5InlineText(raw.model, 48)
+        : null
+    const model = incomingModel || prev?.model || null
+
+    const rawUpdatedAt = String(raw.updatedAt || '')
+    const prevUpdatedAt = String(prev?.updatedAt || '')
+    const prevMs = prevUpdatedAt && Number.isFinite(Date.parse(prevUpdatedAt)) ? Date.parse(prevUpdatedAt) : -1
+    const incMs = rawUpdatedAt && Number.isFinite(Date.parse(rawUpdatedAt)) ? Date.parse(rawUpdatedAt) : -1
+    const prevIsNewer = prevMs >= 0 && incMs >= 0 && prevMs > incMs
+
+    // Live working/running specialist ALWAYS supersedes stale `done` stub; also avoid reverting newer `done` with older `running`
+    let resolvedState = taskState
+    if (prev && matchIsStub && prev.state === 'done' && taskState !== 'done') {
+      resolvedState = taskState
+    } else if (
+      prev &&
+      prev.state === 'running' &&
+      taskState === 'done' &&
+      incomingIsStub &&
+      !isDispatchStubTaskId(prev.taskId)
+    ) {
+      resolvedState = 'running'
+    } else if (prev && prevIsNewer && raw._fromStudioSpecialist && prev.state !== 'done') {
+      resolvedState = prev.state
+    }
+
+    const candidateVerb = sanitizeShortActionVerb(raw.actionVerb || raw.summary || '', {
+      state: resolvedState,
+      taskType: raw.taskType || '',
+      primitive,
+    })
+
+    // Preserve richer/fresher live worker `turn_trace` actionVerb when an older or generic studioStatus snapshot arrives
+    let actionVerb = candidateVerb
+    if (
+      prev &&
+      prev.state === resolvedState &&
+      resolvedState === 'running' &&
+      prev.actionVerb &&
+      (prevIsNewer || (raw._fromStudioSpecialist && !isGenericFallbackActionVerb(prev.actionVerb)))
+    ) {
+      actionVerb = prev.actionVerb
+    } else if (resolvedState === 'done' && prev && prev.state !== 'done') {
+      actionVerb = defaultActionVerbForTaskState('done', raw.taskType || '', primitive)
+    }
+
     const swarmPayload = raw.swarm && typeof raw.swarm === 'object' ? raw.swarm : prev?.swarm
     if (swarmPayload) {
       mergeSwarmBoardSnapshot(swarmPayload, s)
     }
+
+    const stepCount =
+      Number.isFinite(Number(raw.stepCount)) && Number(raw.stepCount) > 0
+        ? Math.floor(Number(raw.stepCount))
+        : prev?.stepCount
+
+    const startedAt = pickEarlierIso(
+      prev?.startedAt || '',
+      String(raw.startedAt || raw.updatedAt || ''),
+    )
+    const updatedAt = pickNewerIso(prevUpdatedAt, rawUpdatedAt)
+
     const normalized = {
-      taskId,
+      taskId: canonicalId,
       primitive,
       name,
       model,
       actionVerb,
-      state: taskState,
-      startedAt: String(raw.startedAt || prev?.startedAt || raw.updatedAt || ''),
-      updatedAt: String(raw.updatedAt || prev?.updatedAt || ''),
+      state: resolvedState,
+      startedAt,
+      updatedAt,
       clickable: primitive === 'swarm',
-      ...(raw.postCount !== undefined ? { postCount: Math.max(0, Number(raw.postCount) || 0) } : prev?.postCount !== undefined ? { postCount: prev.postCount } : {}),
+      ...(stepCount !== undefined ? { stepCount } : {}),
+      ...(raw.postCount !== undefined
+        ? { postCount: Math.max(0, Number(raw.postCount) || 0) }
+        : prev?.postCount !== undefined
+          ? { postCount: prev.postCount }
+          : {}),
       ...(swarmPayload ? { swarm: swarmPayload } : {}),
     }
-    nextById.set(taskId, normalized)
-    if (!orderedIds.includes(taskId)) {
-      orderedIds.push(taskId)
+    nextById.set(canonicalId, normalized)
+    if (!orderedIds.includes(canonicalId)) {
+      orderedIds.push(canonicalId)
     }
   }
 
@@ -1333,15 +1538,28 @@ export function hydrateStudioSpecialistsIntoV5State(studioStatus, s = state) {
     if (postCount !== undefined && s.swarmBoardState) {
       s.swarmBoardState.postCount = Math.max(s.swarmBoardState.postCount || 0, postCount)
     }
+    // NEVER use raw 150-char `spec.summary` task brief as `actionVerb`!
+    // Pipe-encoded entries (`swarm|283`, `agent|Astra 6.3`, `cron|21:17:40`) carry short verbs (still length-guarded);
+    // plain specialist dispatches (`analyze`, `draft`, `review`, `qa`, `audit`) map strictly to short 4–6 char verbs.
+    const actionVerb =
+      pipeIdx >= 0
+        ? sanitizeShortActionVerb(spec.summary, {
+            state: taskState,
+            taskType: rawPrimitive,
+            primitive,
+          })
+        : defaultActionVerbForTaskState(taskState, rawPrimitive, primitive)
     normalizedTasks.push({
       taskId: String(spec.role || `spec_${idx}`),
       primitive,
       name: String(spec.label || spec.role || primitive),
       model: rawModel || null,
-      actionVerb: spec.summary || defaultActionVerbForTaskState(taskState),
+      taskType: rawPrimitive,
+      actionVerb,
       state: taskState,
       startedAt,
       updatedAt: String(spec.updatedAt || studioStatus?.updatedAt || ''),
+      _fromStudioSpecialist: pipeIdx < 0,
       ...(postCount !== undefined ? { postCount } : {}),
     })
   }
@@ -1424,22 +1642,62 @@ export function hydrateV5EventIntoState(evt, s = state) {
     if (!s.s2dTurnTracesById || typeof s.s2dTurnTracesById !== 'object') {
       s.s2dTurnTracesById = {}
     }
+    const isWorkerTrace =
+      String(p.lane || '').trim().toLowerCase() === 'worker' || /^trace_wk_/i.test(traceId)
+    const lane = isWorkerTrace ? 'worker' : 'frontdesk'
     const stats = normalizeV5TurnTraceStats(parsed.stats || p.stats)
     s.s2dTurnTracesById[traceId] = {
       traceId,
       turnKey,
+      lane,
       rows: normalizedRows,
       ...(stats ? { stats } : {}),
       updatedAt: createdAt,
       seq,
     }
-    return { changed: true, kind: 'turn_trace', traceId }
+    if (isWorkerTrace) {
+      const workerRole = String(p.agentRole || evt.actor?.agentRole || '').trim()
+      const workerLabel = String(
+        p.agentLabel || evt.actor?.agentLabel || evt.actor?.name || workerRole || traceId,
+      ).trim()
+      const rawStatus = String(p.status || '').trim().toLowerCase()
+      const anyRowRunning = normalizedRows.some((r) => r && r.status === 'running')
+      const anyRowWaiting = normalizedRows.some((r) => r && r.status === 'waiting')
+      const workerTaskState =
+        rawStatus === 'done' || (!anyRowRunning && !anyRowWaiting && rawStatus !== 'working')
+          ? 'done'
+          : rawStatus === 'reviewing' || anyRowWaiting
+            ? 'waiting'
+            : 'running'
+      const workerVerb = deriveWorkerVerbFromTraceRows(normalizedRows, workerTaskState)
+      upsertBackgroundTasks(
+        [
+          {
+            taskId: workerRole || traceId,
+            primitive: 'agent',
+            name: workerLabel,
+            actionVerb: workerVerb,
+            state: workerTaskState,
+            startedAt: createdAt,
+            updatedAt: createdAt,
+            ...(stats && stats.total > 0 ? { stepCount: stats.total } : {}),
+          },
+        ],
+        { replace: false },
+        s,
+      )
+    }
+    return { changed: true, kind: isWorkerTrace ? 'background_tasks' : 'turn_trace', traceId }
   }
 
   if (effectiveKind === 'cli_thought') {
     const eventId = String(
       p.dispatchId || p.eventId || p.thoughtId || evt.id || `th_${seq || Date.now()}`,
     )
+    const lane =
+      String(p.lane || '').trim().toLowerCase() === 'worker' || /^(?:trace_wk_|wk_)/i.test(eventId)
+        ? 'worker'
+        : 'frontdesk'
     const parts = String(p.targetScope || '').split('|')
     const has4Part = parts.length >= 4 && V5_VALID_PROCESS_STATUSES.has(parts[1])
     const status = has4Part ? parts[1] : normalizeV5ProcessStatus(p.status)
@@ -1458,6 +1716,7 @@ export function hydrateV5EventIntoState(evt, s = state) {
       {
         eventId,
         turnKey: String(p.waveId || p.turnKey || ''),
+        lane,
         kind: 'thought',
         status,
         verb,
@@ -1483,6 +1742,10 @@ export function hydrateV5EventIntoState(evt, s = state) {
     const eventId = String(
       p.dispatchId || p.eventId || p.actionId || evt.id || `pe_${seq || Date.now()}`,
     )
+    const lane =
+      String(p.lane || '').trim().toLowerCase() === 'worker' || /^(?:trace_wk_|wk_)/i.test(eventId)
+        ? 'worker'
+        : 'frontdesk'
     const parts = String(p.targetScope || '').split('|')
     const has4Part = parts.length >= 4 && V5_VALID_PROCESS_STATUSES.has(parts[1])
     let processKind
@@ -1513,6 +1776,7 @@ export function hydrateV5EventIntoState(evt, s = state) {
       {
         eventId,
         turnKey: String(p.waveId || p.turnKey || ''),
+        lane,
         kind: processKind,
         status,
         verb,

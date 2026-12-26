@@ -1657,4 +1657,92 @@ describe('XuZhang V5 Live Telemetry — Deliverable 3: Daemon TurnTraceCompactor
       'r_live:running',
     ])
   })
+
+  it('maps Antigravity native tools (list_dir, find_by_name, view_file_outline, view_code_item, write_to_file, multi_replace_file_content, command_status, send_command_input) cleanly without falling through to generic 专项分析', () => {
+    const cases: Array<{
+      tool: string
+      args: Record<string, unknown>
+      expectedKind: 'search' | 'read' | 'write' | 'command'
+      expectedCategory: 'search' | 'read' | 'write' | 'command'
+      expectedVerb: string
+      expectedShortVerb: string
+    }> = [
+      {
+        tool: 'list_dir',
+        args: { DirectoryPath: 'inputs/04初验阶段' },
+        expectedKind: 'search',
+        expectedCategory: 'search',
+        expectedVerb: '盘点目录',
+        expectedShortVerb: '检索资料中…',
+      },
+      {
+        tool: 'find_by_name',
+        args: { Pattern: '*.docx', SearchDirectory: 'inputs' },
+        expectedKind: 'search',
+        expectedCategory: 'search',
+        expectedVerb: '检索目录',
+        expectedShortVerb: '检索资料中…',
+      },
+      {
+        tool: 'view_file_outline',
+        args: { AbsolutePath: 'working/01-初验与终验齐套体检清单.md' },
+        expectedKind: 'read',
+        expectedCategory: 'read',
+        expectedVerb: '查阅文件结构',
+        expectedShortVerb: '查阅文件中…',
+      },
+      {
+        tool: 'view_code_item',
+        args: { File: 'working/03-项目核心口径.md' },
+        expectedKind: 'read',
+        expectedCategory: 'read',
+        expectedVerb: '查阅文件结构',
+        expectedShortVerb: '查阅文件中…',
+      },
+      {
+        tool: 'write_to_file',
+        args: { TargetFile: 'working/01-初验与终验齐套体检清单.md' },
+        expectedKind: 'write',
+        expectedCategory: 'write',
+        expectedVerb: '修订文稿',
+        expectedShortVerb: '撰写修订中…',
+      },
+      {
+        tool: 'multi_replace_file_content',
+        args: { TargetFile: 'working/03-项目核心口径.md' },
+        expectedKind: 'write',
+        expectedCategory: 'write',
+        expectedVerb: '修订文稿',
+        expectedShortVerb: '撰写修订中…',
+      },
+      {
+        tool: 'command_status',
+        args: { CommandId: 'cmd_123' },
+        expectedKind: 'command',
+        expectedCategory: 'command',
+        expectedVerb: '查看命令进度',
+        expectedShortVerb: '执行核验中…',
+      },
+      {
+        tool: 'send_command_input',
+        args: { CommandId: 'cmd_123', Input: '\n' },
+        expectedKind: 'command',
+        expectedCategory: 'command',
+        expectedVerb: '查看命令进度',
+        expectedShortVerb: '执行核验中…',
+      },
+    ]
+
+    for (const c of cases) {
+      expect(classifyTurnTraceKind(c.tool, c.args), `${c.tool} trace kind`).toBe(c.expectedKind)
+      const translated = translateToolCallToCliAction(c.tool, c.args)
+      expect(translated.category, `${c.tool} category`).toBe(c.expectedCategory)
+      expect(translated.verb, `${c.tool} verb`).toBe(c.expectedVerb)
+      expect(translated.verb).not.toBe('专项分析')
+      expect(translated.target).not.toBe('推进当前处理步骤')
+      expect(mapToolCallToShortActionVerb(c.tool, c.args, 'running'), `${c.tool} short verb`).toBe(
+        c.expectedShortVerb,
+      )
+    }
+  })
 })

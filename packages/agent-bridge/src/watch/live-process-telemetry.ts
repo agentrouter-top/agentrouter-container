@@ -289,6 +289,8 @@ export function mapToolCallToShortActionVerb(
   if (
     raw === 'read_file' ||
     raw === 'view_file' ||
+    raw === 'view_file_outline' ||
+    raw === 'view_code_item' ||
     raw === 'container_space_read' ||
     raw === 'container_space_fetch_local' ||
     raw === 'container_list_annotations' ||
@@ -299,6 +301,7 @@ export function mapToolCallToShortActionVerb(
   }
   if (
     raw === 'container_space_list' ||
+    raw === 'list_dir' ||
     raw === 'grep_search' ||
     raw === 'find_by_name' ||
     raw === 'search_web' ||
@@ -308,8 +311,10 @@ export function mapToolCallToShortActionVerb(
   }
   if (
     raw === 'write_file' ||
+    raw === 'write_to_file' ||
     raw === 'edit_file' ||
     raw === 'replace_file_content' ||
+    raw === 'multi_replace_file_content' ||
     raw === 'container_space_write' ||
     raw === 'container_space_patch' ||
     raw === 'container_resolve_annotations' ||
@@ -340,7 +345,13 @@ export function mapToolCallToShortActionVerb(
   ) {
     return '协同核验中…'
   }
-  if (raw === 'run_command' || raw === 'bash' || raw === 'shell') {
+  if (
+    raw === 'run_command' ||
+    raw === 'bash' ||
+    raw === 'shell' ||
+    raw === 'command_status' ||
+    raw === 'send_command_input'
+  ) {
     return '执行核验中…'
   }
   return '思考推演中…'
@@ -427,6 +438,9 @@ export function resolveProcessEventKind(
   if (
     raw === 'read_file' ||
     raw === 'view_file' ||
+    raw === 'view_file_outline' ||
+    raw === 'view_code_item' ||
+    raw === 'list_dir' ||
     raw === 'container_space_read' ||
     raw === 'container_space_fetch_local' ||
     raw === 'container_space_list' ||

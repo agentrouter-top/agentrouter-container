@@ -107,10 +107,17 @@ function resolveSafeFileTarget(
   const rawPath = readArgStr(args, [
     'filename',
     'targetFilename',
+    'TargetFile',
+    'targetFile',
+    'AbsolutePath',
+    'DirectoryPath',
+    'directoryPath',
+    'SearchDirectory',
     'path',
     'Path',
     'filePath',
     'targetPath',
+    'File',
     'file',
   ])
   if (!rawPath) return ''
@@ -460,6 +467,16 @@ export function translateToolCallToCliAction(
     return finalize('read', '查阅文件', safeTarget, rangeDetail)
   }
 
+  if (raw === 'view_file_outline' || raw === 'view_code_item') {
+    const safeTarget = resolveSafeFileTarget(args, options.knownFileNames, fieldOpts) || '项目文稿结构'
+    return finalize('read', '查阅文件结构', safeTarget)
+  }
+
+  if (raw === 'write_to_file' || raw === 'multi_replace_file_content') {
+    const safeTarget = resolveSafeFileTarget(args, options.knownFileNames, fieldOpts) || '项目文稿'
+    return finalize('write', '修订文稿', safeTarget)
+  }
+
   if (raw === 'write_file' || raw === 'edit_file' || raw === 'replace_file_content') {
     const safeTarget = resolveSafeFileTarget(args, options.knownFileNames, fieldOpts) || '项目文稿'
     return finalize(
@@ -474,9 +491,24 @@ export function translateToolCallToCliAction(
     return finalize('search', '检索外部资料', q || '外部行业参考信息')
   }
 
-  if (raw === 'grep_search' || raw === 'find_by_name') {
+  if (raw === 'list_dir') {
+    const safeTarget = resolveSafeFileTarget(args, options.knownFileNames, fieldOpts) || '项目资料目录'
+    return finalize('search', '盘点目录', safeTarget)
+  }
+
+  if (raw === 'find_by_name') {
+    const q = readArgStr(args, ['Pattern', 'pattern', 'Query', 'query'])
+    const safeTarget = q || resolveSafeFileTarget(args, options.knownFileNames, fieldOpts) || '项目资料目录'
+    return finalize('search', '检索目录', safeTarget)
+  }
+
+  if (raw === 'grep_search') {
     const q = readArgStr(args, ['Query', 'query', 'Pattern', 'pattern'])
     return finalize('search', '检索文档内容', q || '项目资料关键词')
+  }
+
+  if (raw === 'command_status' || raw === 'send_command_input') {
+    return finalize('command', '查看命令进度', '后台校验任务进度')
   }
 
   if (raw === 'run_command' || raw === 'bash' || raw === 'shell' || raw === 'run_workflow') {

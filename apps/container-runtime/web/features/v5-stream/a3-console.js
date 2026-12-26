@@ -200,7 +200,11 @@ export function createA3Console({
       (task.state === 'done' ? '已完成' : task.state === 'waiting' ? '等待回执中…' : '处理推进中…')
     meta.appendChild(createEl(d, 'span', 'v5-fn-action', verb))
 
-    const clockText = formatElapsedClock(task.startedAt, nowMs)
+    const clockEndMs =
+      task.state === 'done' && task.updatedAt && Number.isFinite(Date.parse(task.updatedAt))
+        ? Date.parse(task.updatedAt)
+        : nowMs
+    const clockText = formatElapsedClock(task.startedAt, clockEndMs)
     if (clockText) {
       const clk = createEl(d, 'span', 'v5-fn-clk', clockText)
       if (task.state !== 'done' && task.startedAt) {

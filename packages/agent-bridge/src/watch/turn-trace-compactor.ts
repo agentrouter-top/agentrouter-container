@@ -92,10 +92,18 @@ const SUPPRESSED_WRAPPER_TOOLS = new Set([
   'update_steps',
 ])
 
-const COMMAND_TOOLS = new Set(['run_command', 'bash', 'shell', 'run_workflow'])
+const COMMAND_TOOLS = new Set([
+  'run_command',
+  'bash',
+  'shell',
+  'run_workflow',
+  'command_status',
+  'send_command_input',
+])
 
 const SEARCH_TOOLS = new Set([
   'container_space_list',
+  'list_dir',
   'grep_search',
   'find_by_name',
   'search_web',
@@ -104,8 +112,10 @@ const SEARCH_TOOLS = new Set([
 
 const WRITE_TOOLS = new Set([
   'write_file',
+  'write_to_file',
   'edit_file',
   'replace_file_content',
+  'multi_replace_file_content',
   'container_space_write',
   'container_space_patch',
   'container_space_organize',

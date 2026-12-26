@@ -45,13 +45,16 @@ export function createComposerController(ctx) {
   let activeSendAbortController = null
 
   function isEngineRunningForQueue() {
+    if (ctx.v5Stream && typeof ctx.v5Stream.isEngineRunning === 'function') {
+      return Boolean(ctx.v5Stream.isEngineRunning())
+    }
     if (ctx.sendingMessage || state.awaitingFrontdesk || state.studioStatus?.state === 'running') {
       return true
     }
     const rows = state.s2dProcessRowsById
     if (rows && typeof rows === 'object') {
       for (const row of Object.values(rows)) {
-        if (row && row.status === 'running') return true
+        if (row && row.lane !== 'worker' && row.status === 'running') return true
       }
     }
     return false

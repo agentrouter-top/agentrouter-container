@@ -398,13 +398,19 @@ export function decodeV5TurnTraceEvent(frame, sanitize = sanitizeActivityText) {
 
   // Fast path: already normalized state.s2dTurnTracesById entry
   if (frame.traceId && Array.isArray(frame.rows)) {
+    const traceId = String(frame.traceId)
+    const lane =
+      String(frame.lane || '').trim().toLowerCase() === 'worker' || /^trace_wk_/i.test(traceId)
+        ? 'worker'
+        : 'frontdesk'
     const rows = frame.rows
       .map((r, i) =>
         decodeV5ProcessEvent(
           {
             ...r,
-            eventId: r?.eventId || r?.id || `${frame.traceId}_${i}`,
+            eventId: r?.eventId || r?.id || `${traceId}_${i}`,
             turnKey: r?.turnKey || frame.turnKey || '',
+            lane: r?.lane || lane,
           },
           sanitize,
         ),
@@ -412,8 +418,9 @@ export function decodeV5TurnTraceEvent(frame, sanitize = sanitizeActivityText) {
       .filter(Boolean)
     const stats = normalizeTurnTraceStats(frame.stats)
     return {
-      traceId: String(frame.traceId),
+      traceId,
       turnKey: String(frame.turnKey || ''),
+      lane,
       rows,
       ...(stats ? { stats } : {}),
       updatedAt: String(frame.updatedAt || ''),
@@ -441,6 +448,10 @@ export function decodeV5TurnTraceEvent(frame, sanitize = sanitizeActivityText) {
 
   const seq = Number.isFinite(Number(frame.seq)) ? Number(frame.seq) : 0
   const traceId = String(p.dispatchId || p.traceId || frame.id || `trace_${seq || Date.now()}`)
+  const lane =
+    String(p.lane || frame.lane || '').trim().toLowerCase() === 'worker' || /^trace_wk_/i.test(traceId)
+      ? 'worker'
+      : 'frontdesk'
   const turnKey = String(parsed.turnKey || p.waveId || p.turnKey || '')
   const createdAt = String(frame.createdAt || p.updatedAt || '')
 
@@ -492,6 +503,7 @@ export function decodeV5TurnTraceEvent(frame, sanitize = sanitizeActivityText) {
   return {
     traceId,
     turnKey,
+    lane,
     rows,
     ...(stats ? { stats } : {}),
     updatedAt: createdAt,
@@ -548,9 +560,15 @@ export function decodeV5ProcessEvent(frame, sanitize = sanitizeActivityText) {
         ? sanitizeThoughtExcerpt(frame.summary || frame.target || frame.fullText || '', sanitize, 140)
         : clean(frame.summary || frame.fullText || '')
     const canvasMeta = kind === 'canvas_focus' ? extractCanvasFocusMeta(target, summary, '') : null
+    const eventId = String(frame.eventId)
+    const lane =
+      String(frame.lane || '').trim().toLowerCase() === 'worker' || /^(?:trace_wk_|wk_)/i.test(eventId)
+        ? 'worker'
+        : 'frontdesk'
     return {
-      eventId: String(frame.eventId),
+      eventId,
       turnKey: String(frame.turnKey || ''),
+      lane,
       kind,
       status,
       verb,
@@ -587,6 +605,10 @@ export function decodeV5ProcessEvent(frame, sanitize = sanitizeActivityText) {
   const eventId = String(
     p.dispatchId || p.eventId || p.thoughtId || p.actionId || frame.id || `pe_${seq || Date.now()}`,
   )
+  const lane =
+    String(p.lane || frame.lane || '').trim().toLowerCase() === 'worker' || /^(?:trace_wk_|wk_)/i.test(eventId)
+      ? 'worker'
+      : 'frontdesk'
   const createdAt = String(frame.createdAt || p.updatedAt || p.timestamp || p.startedAt || '')
   const parts = String(p.targetScope || '').split('|')
   const has4Part = parts.length >= 4 && V5_STATUS_SET.has(parts[1])
@@ -638,6 +660,7 @@ export function decodeV5ProcessEvent(frame, sanitize = sanitizeActivityText) {
   return {
     eventId,
     turnKey: String(p.waveId || p.turnKey || ''),
+    lane,
     kind,
     status,
     verb,
