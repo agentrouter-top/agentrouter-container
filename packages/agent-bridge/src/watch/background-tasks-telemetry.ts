@@ -17,6 +17,7 @@ import {
   normalizeCliToolName,
   resolveRuntimePrimitive,
   sanitizeHonestTaskName,
+  unwrapMcpToolCall,
 } from './live-process-telemetry.ts'
 import { formatCliHHMM } from './swarm-live-payload.ts'
 export {
@@ -104,13 +105,15 @@ export class BackgroundTasksTracker {
     secrets?: readonly string[]
     specialists?: readonly Pick<SpecialistRoleProfile, 'id' | 'label'>[]
   }): BackgroundTaskItem | null {
-    const raw = normalizeCliToolName(params.toolName)
+    const unwrapped = unwrapMcpToolCall(params.toolName, params.args)
+    const effectiveArgs = unwrapped.args
+    const raw = normalizeCliToolName(unwrapped.toolName)
     const fieldOpts = { secrets: params.secrets, specialists: params.specialists }
 
     if (raw === 'invoke_subagent' || raw === 'teamwork' || raw === 'container_dispatch_specialist') {
-      const primitive = resolveRuntimePrimitive(raw, params.args, 'agent')
-      const rawName = readStr(params.args, ['Role', 'role', 'name', 'specialistRole', 'Description'])
-      const rawModel = readStr(params.args, ['Model', 'model']) || params.defaultModel || null
+      const primitive = resolveRuntimePrimitive(raw, effectiveArgs, 'agent')
+      const rawName = readStr(effectiveArgs, ['Role', 'role', 'name', 'specialistRole', 'Description'])
+      const rawModel = readStr(effectiveArgs, ['Model', 'model']) || params.defaultModel || null
       return this.upsert({
         taskId: params.taskId,
         primitive,
@@ -120,7 +123,7 @@ export class BackgroundTasksTracker {
           fieldOpts,
         ),
         model: formatHonestModelDisplayName(rawModel),
-        actionVerb: mapToolCallToShortActionVerb(raw, params.args, 'running'),
+        actionVerb: mapToolCallToShortActionVerb(raw, effectiveArgs, 'running'),
         state: 'running',
         startedAt: params.nowIso,
         updatedAt: params.nowIso,
@@ -128,9 +131,9 @@ export class BackgroundTasksTracker {
     }
 
     if (raw === 'schedule' || raw === 'cron') {
-      const cadence = formatCronCadenceLabel(params.args)
+      const cadence = formatCronCadenceLabel(effectiveArgs)
       const promptHint = sanitizeCliTelemetryField(
-        readStr(params.args, ['Prompt', 'prompt', 'name']),
+        readStr(effectiveArgs, ['Prompt', 'prompt', 'name']),
         { ...fieldOpts, maxChars: 36 },
       )
       const name = [promptHint || '定时巡检', cadence].filter(Boolean).join(' · ')

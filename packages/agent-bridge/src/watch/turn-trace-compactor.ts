@@ -10,6 +10,7 @@ import {
   normalizeCliToolName,
   resolveProcessEventKind,
   sanitizeHonestTaskName,
+  unwrapMcpToolCall,
 } from './live-process-telemetry.ts'
 import type { CliActionCategory } from './types.ts'
 
@@ -55,6 +56,7 @@ export interface TurnTraceDisplayRow {
   target?: string
   durationMs?: number
   startedAt?: string
+  updatedAt?: string
   elided?: boolean
   elidedCount?: number
   targetFileId?: string
@@ -120,9 +122,10 @@ export function isSuppressedTraceTool(
   toolName: string | null | undefined,
   args?: Record<string, unknown>,
 ): boolean {
-  const normalized = normalizeCliToolName(toolName)
+  const unwrapped = unwrapMcpToolCall(toolName, args)
+  const normalized = normalizeCliToolName(unwrapped.toolName)
   if (!normalized) return false
-  if (normalized === 'container_report_feedback' && args?.silent === true) {
+  if (normalized === 'container_report_feedback' && unwrapped.args?.silent === true) {
     return true
   }
   return SUPPRESSED_WRAPPER_TOOLS.has(normalized)
@@ -138,8 +141,9 @@ export function classifyTurnTraceKind(
   args?: Record<string, unknown>,
   fallbackCategory?: CliActionCategory,
 ): Exclude<TurnTraceRowKind, 'elided'> {
-  const normalized = normalizeCliToolName(toolName)
-  const procKind = resolveProcessEventKind(normalized, args)
+  const unwrapped = unwrapMcpToolCall(toolName, args)
+  const normalized = normalizeCliToolName(unwrapped.toolName)
+  const procKind = resolveProcessEventKind(normalized, unwrapped.args)
   if (procKind) return procKind
   if (WRITE_TOOLS.has(normalized) || fallbackCategory === 'write') return 'write'
   if (fallbackCategory === 'read' || fallbackCategory === 'search') return 'read'
@@ -407,6 +411,26 @@ export function compactTurnTraceRows(
   const normalized = entries.filter((e) => Boolean(e && e.id)).map(toWorkingItem)
   if (normalized.length === 0) return []
 
+  // Step 1: Self-recovered mid-turn retry demotion — if a failed row is followed later in
+  // the same turn by ANY non-failed step (`done` | `running` | `waiting`), treat that earlier
+  // failed attempt as self-recovered (`done`, normal foldable row) rather than pinning crimson `✕`.
+  let lastNonFailedIdx = -1
+  for (let i = normalized.length - 1; i >= 0; i -= 1) {
+    const st = normalized[i]!.status
+    if (st === 'done' || st === 'running' || st === 'waiting') {
+      lastNonFailedIdx = i
+      break
+    }
+  }
+  if (lastNonFailedIdx > 0) {
+    for (let i = 0; i < lastNonFailedIdx; i += 1) {
+      if (normalized[i]!.status === 'failed') {
+        normalized[i]!.status = 'done'
+        delete normalized[i]!.resumable
+      }
+    }
+  }
+
   // Step 2: Consecutive same-kind coalescing (preserving pinned rows untouched)
   let items = coalesceAdjacent(normalized)
 
@@ -511,6 +535,7 @@ export class TurnTraceCompactor {
         incoming.durationMs !== undefined && incoming.durationMs !== null
           ? incoming.durationMs
           : existing.durationMs,
+      resumable: incoming.status === 'failed' ? (incoming.resumable ?? existing.resumable) : undefined,
     })
   }
 
@@ -632,12 +657,17 @@ export function mapTurnTraceToAgentEvent(
 
   const hasRunning = payload.rows.some((r) => r.status === 'running')
   const hasWaiting = payload.rows.some((r) => r.status === 'waiting')
-  const hasFailed = payload.rows.some((r) => r.status === 'failed')
+  const hasUnrecoveredFailed = payload.rows.some((r, idx) => {
+    if (r.status !== 'failed') return false
+    return !payload.rows
+      .slice(idx + 1)
+      .some((later) => later.status === 'done' || later.status === 'running' || later.status === 'waiting')
+  })
   const wireStatus: 'working' | 'reviewing' | 'error' | 'done' = hasRunning
     ? 'working'
     : hasWaiting
       ? 'reviewing'
-      : hasFailed
+      : hasUnrecoveredFailed
         ? 'error'
         : 'done'
 

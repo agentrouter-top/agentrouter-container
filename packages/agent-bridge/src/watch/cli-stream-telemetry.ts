@@ -11,7 +11,11 @@ import {
   sanitizeCliThoughtText,
   type SanitizedCliThought,
 } from './cli-thought-sanitizer.ts'
-import { normalizeCliToolName, sanitizeHonestTaskName } from './live-process-telemetry.ts'
+import {
+  normalizeCliToolName,
+  sanitizeHonestTaskName,
+  unwrapMcpToolCall,
+} from './live-process-telemetry.ts'
 import type {
   CliActionCategory,
   CliActionEvent,
@@ -23,6 +27,7 @@ export {
   normalizeCliToolName,
   sanitizeCliTelemetryField,
   sanitizeCliThoughtText,
+  unwrapMcpToolCall,
   type SanitizedCliThought,
 }
 
@@ -166,7 +171,7 @@ function classifyShellCommandIntent(
  */
 export function translateToolCallToCliAction(
   toolName: string | null | undefined,
-  args?: Record<string, unknown>,
+  rawArgs?: Record<string, unknown>,
   options: {
     knownFileNames?: ReadonlyMap<string, string>
     secrets?: readonly string[]
@@ -174,7 +179,9 @@ export function translateToolCallToCliAction(
     maxDetailChars?: number
   } = {},
 ): TranslatedCliAction {
-  const raw = normalizeCliToolName(toolName)
+  const unwrapped = unwrapMcpToolCall(toolName, rawArgs)
+  const args = unwrapped.args
+  const raw = normalizeCliToolName(unwrapped.toolName)
   const maxDetailChars = options.maxDetailChars ?? DEFAULT_ACTION_DETAIL_MAX_CHARS
   const fieldOpts = { secrets: options.secrets, specialists: options.specialists }
 
