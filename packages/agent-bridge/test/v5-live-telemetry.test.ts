@@ -16,6 +16,7 @@ import {
   TurnTraceCompactor,
   classifyTurnTraceKind,
   compactTurnTraceRows,
+  computeTurnTraceStats,
   extractSubagentActionHintsFromOutput,
   isSuppressedTraceTool,
   mapCliThoughtToAgentEvent,
@@ -783,10 +784,19 @@ describe('XuZhang V5 Live Telemetry — Deliverable 3: Daemon TurnTraceCompactor
       kind: 'elided',
       elided: true,
       elidedCount: 42,
-      summary: '… 省略中间 42 项操作（12 次查阅、10 次修订、12 次协作、8 项操作）…',
+      summary: '… 省略中间 42 项操作（查阅 12 份 · 修订 10 处 · 协作 12 项 · 操作 8 项）…',
     })
-    expect(payload.rows[4]).toMatchObject({ kind: 'write', verb: '修订了 4 份文件', summary: '技术方案总稿_v2.5.docx ×4' })
+    expect(payload.rows[4]).toMatchObject({ kind: 'write', verb: '修订了 4 处文稿', summary: '技术方案总稿_v2.5.docx ×4' })
     expect(payload.rows[5]).toMatchObject({ kind: 'tool', verb: '执行了 5 项操作', summary: '导出交付校核 ×3, 生成修订清单 ×2' })
+    expect(payload.stats).toEqual({
+      total: 60,
+      read: 18,
+      command: 0,
+      search: 0,
+      write: 14,
+      collab: 15,
+      other: 13,
+    })
 
     const serialized = serializeTurnTracePayload(payload, 1900)
     expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(1900)
@@ -945,7 +955,7 @@ describe('XuZhang V5 Live Telemetry — Deliverable 3: Daemon TurnTraceCompactor
       args: { folder: '招标输入资料' },
     })
     expect(resolveProcessEventKind('call_mcp_tool', listArgs)).toBe('read')
-    expect(classifyTurnTraceKind('call_mcp_tool', listArgs)).toBe('read')
+    expect(classifyTurnTraceKind('call_mcp_tool', listArgs)).toBe('search')
     expect(mapToolCallToShortActionVerb('call_mcp_tool', listArgs)).toBe('检索资料中…')
     expect(translateToolCallToCliAction('call_mcp_tool', listArgs)).toMatchObject({
       category: 'search',
@@ -1099,7 +1109,9 @@ describe('XuZhang V5 Live Telemetry — Deliverable 3: Daemon TurnTraceCompactor
       const parsed = JSON.parse(finalPayload.summary) as {
         rows: Array<{ kind: string; status: string; verb: string; basename?: string }>
       }
-      expect(parsed.rows.map((r) => r.kind)).toEqual(['read', 'write', 'canvas_focus'])
+      expect(parsed.rows.map((r) => r.kind)).toEqual(['search', 'write', 'canvas_focus'])
+      expect(parsed.rows[0]).toMatchObject({ kind: 'search', verb: '检索了 1 次资料' })
+      expect(parsed.rows[1]).toMatchObject({ kind: 'write', verb: '修订了 1 处文稿' })
       expect(parsed.rows[2]).toMatchObject({
         kind: 'canvas_focus',
         basename: '技术方案总稿.docx',
@@ -1404,5 +1416,245 @@ describe('XuZhang V5 Live Telemetry — Deliverable 3: Daemon TurnTraceCompactor
       expect(last2.status).toBe('done')
       expect(last2.summary).not.toContain('gap_t_gap_2')
     }
+  })
+
+  it('tracks multi-dimension command/search/read/write/collab effort & monotonically rising stats across 52+ mixed actions (<= 1900B)', async () => {
+    expect(classifyTurnTraceKind('run_command', { CommandLine: 'python verify.py' })).toBe('command')
+    expect(classifyTurnTraceKind('bash', { command: 'ls' })).toBe('command')
+    expect(classifyTurnTraceKind('shell', { cmd: 'pwd' })).toBe('command')
+    expect(classifyTurnTraceKind('run_workflow', { Description: 'fanout' })).toBe('command')
+    expect(classifyTurnTraceKind('container_space_list', { folder: 'inputs' })).toBe('search')
+    expect(classifyTurnTraceKind('grep_search', { Query: '驻场' })).toBe('search')
+    expect(classifyTurnTraceKind('find_by_name', { Pattern: '*.docx' })).toBe('search')
+    expect(classifyTurnTraceKind('search_web', { query: '南网规范' })).toBe('search')
+    expect(classifyTurnTraceKind('web_search', { query: 'GB 50300' })).toBe('search')
+
+    const compactor = new TurnTraceCompactor('tk_effort_52')
+    compactor.upsert({
+      id: 'th_0',
+      kind: 'thought',
+      status: 'done',
+      verb: '思考了',
+      summary: '规划全库资料核查与脚本校验路径',
+      durationMs: 42_000,
+    })
+
+    let prevTotal = 0
+    const pushAndAssertMonotonic = (entry: TurnTraceSourceEntry) => {
+      compactor.upsert(entry)
+      const payload = compactor.buildWirePayload()
+      expect(payload.stats).toBeDefined()
+      expect(payload.stats!.total).toBeGreaterThanOrEqual(prevTotal)
+      prevTotal = payload.stats!.total
+      const serialized = serializeTurnTracePayload(payload, 1900)
+      expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(1900)
+    }
+
+    // 9 head reads
+    for (let i = 0; i < 9; i += 1) {
+      pushAndAssertMonotonic({
+        id: `rd_head_${i}`,
+        kind: 'read',
+        status: 'done',
+        verb: '查阅了 1 份文件',
+        target: `核心招标文件_${(i % 4) + 1}.pdf`,
+      })
+    }
+    // 7 commands
+    for (let i = 0; i < 7; i += 1) {
+      pushAndAssertMonotonic({
+        id: `cmd_head_${i}`,
+        kind: 'command',
+        status: 'done',
+        verb: '执行了 1 条命令',
+        target: i < 4 ? '解析与核验文档结构' : '统计与核对表格数据',
+      })
+    }
+    // Middle mixed: 11 reads + 12 commands + 5 searches + 2 writes (total 30 hidden actions)
+    for (let i = 0; i < 11; i += 1) {
+      pushAndAssertMonotonic({
+        id: `rd_mid_${i}`,
+        kind: 'read',
+        status: 'done',
+        verb: '查阅了 1 份文件',
+        target: `佐证材料_${(i % 3) + 1}.pdf`,
+      })
+    }
+    for (let i = 0; i < 12; i += 1) {
+      pushAndAssertMonotonic({
+        id: `cmd_mid_${i}`,
+        kind: 'command',
+        status: 'done',
+        verb: '执行了 1 条命令',
+        target: '交叉校验内容一致性',
+      })
+    }
+    for (let i = 0; i < 5; i += 1) {
+      pushAndAssertMonotonic({
+        id: `srch_mid_${i}`,
+        kind: 'search',
+        status: 'done',
+        verb: '检索了 1 次资料',
+        target: '关键词「到场时限」',
+      })
+    }
+    for (let i = 0; i < 2; i += 1) {
+      pushAndAssertMonotonic({
+        id: `wr_mid_${i}`,
+        kind: 'write',
+        status: 'done',
+        verb: '修订了 1 处文稿',
+        target: '技术方案草稿.docx',
+      })
+    }
+    // Tail: 4 searches + 2 writes => Total non-thought = 20 read + 19 command + 9 search + 4 write = 52!
+    for (let i = 0; i < 4; i += 1) {
+      pushAndAssertMonotonic({
+        id: `srch_tail_${i}`,
+        kind: 'search',
+        status: 'done',
+        verb: '检索了 1 次资料',
+        target: `评分项 5.${i + 1}`,
+      })
+    }
+    for (let i = 0; i < 2; i += 1) {
+      pushAndAssertMonotonic({
+        id: `wr_tail_${i}`,
+        kind: 'write',
+        status: 'done',
+        verb: '修订了 1 处文稿',
+        target: '技术方案总稿_v2.6.docx',
+      })
+    }
+
+    const finalPayload = compactor.buildWirePayload()
+    expect(finalPayload.stats).toEqual({
+      total: 52,
+      read: 20,
+      command: 19,
+      search: 9,
+      write: 4,
+      collab: 0,
+      other: 0,
+    })
+    expect(computeTurnTraceStats(compactor.getSourceEntries())).toEqual(finalPayload.stats)
+    expect(finalPayload.rows).toHaveLength(6)
+    expect(finalPayload.rows[1]).toMatchObject({ kind: 'read', verb: '查阅了 9 份文件' })
+    expect(finalPayload.rows[2]).toMatchObject({ kind: 'command', verb: '执行了 7 条命令' })
+    expect(finalPayload.rows[3]).toMatchObject({
+      kind: 'elided',
+      elided: true,
+      elidedCount: 30,
+      summary: '… 省略中间 30 项操作（查阅 11 份 · 命令 12 条 · 检索 5 次 · 修订 2 处）…',
+    })
+    expect(finalPayload.rows[4]).toMatchObject({ kind: 'search', verb: '检索了 4 次资料' })
+    expect(finalPayload.rows[5]).toMatchObject({ kind: 'write', verb: '修订了 2 处文稿' })
+
+    const wireJson = serializeTurnTracePayload(finalPayload, 1900)
+    expect(Buffer.byteLength(wireJson, 'utf8')).toBeLessThanOrEqual(1900)
+    const parsedWire = JSON.parse(wireJson) as { stats: { total: number; command: number; search: number } }
+    expect(parsedWire.stats).toMatchObject({ total: 52, command: 19, search: 9 })
+
+    // Live relay verification: command + search + read + write emit monotonic stats on wire
+    const liveStatsHistory: number[] = []
+    let clock = 10_000_000
+    const relay = new LiveTurnActivityRelay({
+      projectId: 'prj_effort_live',
+      turnId: 't_eff_1',
+      turnKey: 'tk_eff_1',
+      emitProtocolEvents: true,
+      traceEmitMode: 'folded',
+      traceThrottleMs: 0,
+      now: () => clock,
+      client: {
+        postEvent: async (_pid, input) => {
+          PostAgentEventInputSchema.parse(input)
+          if (input.payload.kind === 'team_activity' && input.payload.taskType === 'turn_trace') {
+            const p = JSON.parse(input.payload.summary) as { stats?: { total: number }; rows: Array<{ kind: string; verb: string }> }
+            if (p.stats) liveStatsHistory.push(p.stats.total)
+          }
+        },
+      },
+    })
+
+    const calls: Array<{ id: string; tool: string; args: Record<string, unknown> }> = [
+      { id: 'c1', tool: 'run_command', args: { CommandLine: 'python check.py' } },
+      { id: 'c2', tool: 'run_command', args: { CommandLine: 'python verify.py' } },
+      { id: 's1', tool: 'grep_search', args: { Query: '驻场' } },
+      { id: 's2', tool: 'search_web', args: { query: '国网规范' } },
+      { id: 'w1', tool: 'write_file', args: { Path: '终稿.docx' } },
+    ]
+    for (let i = 0; i < calls.length; i += 1) {
+      const c = calls[i]!
+      relay.recordStreamActivity({ kind: 'tool_start', toolName: c.tool, toolCallId: c.id, args: c.args, stepIndex: i + 1, timestampMs: clock })
+      clock += 200
+      relay.recordStreamActivity({ kind: 'tool_done', toolName: c.tool, toolCallId: c.id, args: c.args, stepIndex: i + 1, timestampMs: clock })
+      clock += 100
+    }
+    await relay.finish()
+
+    expect(liveStatsHistory.length).toBeGreaterThanOrEqual(5)
+    for (let i = 1; i < liveStatsHistory.length; i += 1) {
+      expect(liveStatsHistory[i]!).toBeGreaterThanOrEqual(liveStatsHistory[i - 1]!)
+    }
+    expect(liveStatsHistory.at(-1)).toBe(5)
+    const rows = relay.getFoldedTraceRows()
+    expect(rows.map((r) => `${r.kind}:${r.verb}`)).toEqual([
+      'command:执行了 2 条命令',
+      'search:检索了 2 次资料',
+      'write:修订了 1 处文稿',
+    ])
+  })
+
+  it('auto-finalizes earlier running thought before subsequent feedback/canvas_focus/tool rows so a running thought never sits above a done row', () => {
+    const compacted = compactTurnTraceRows(
+      [
+        {
+          id: 'th_early',
+          kind: 'thought',
+          status: 'running',
+          verb: '正在思考',
+          summary: '正在分析体验问题并准备提交反馈',
+          startedAt: '2026-12-26T06:30:00.000Z',
+        },
+        {
+          id: 'fbk_1',
+          kind: 'feedback',
+          status: 'done',
+          verb: '已提交改进反馈',
+          summary: '已提交改进反馈 (不含项目原文)',
+          startedAt: '2026-12-26T06:30:04.000Z',
+        },
+      ],
+      'tk_chrono_order',
+    )
+
+    expect(compacted).toHaveLength(2)
+    expect(compacted[0]).toMatchObject({
+      id: 'th_early',
+      kind: 'thought',
+      status: 'done',
+      verb: '思考了',
+      durationMs: 4_000,
+    })
+    expect(compacted[1]).toMatchObject({
+      id: 'fbk_1',
+      kind: 'feedback',
+      status: 'done',
+      verb: '已提交改进反馈',
+    })
+
+    // Even when a later running row exists alongside settled rows, all done rows strictly precede running rows
+    const orderedWithLive = compactTurnTraceRows(
+      [
+        { id: 'r_live', kind: 'command', status: 'running', verb: '正在执行命令', target: '校验脚本' },
+        { id: 'fbk_2', kind: 'feedback', status: 'done', verb: '已提交改进反馈', summary: '已提交改进反馈 (不含项目原文)' },
+      ],
+      'tk_chrono_partition',
+    )
+    expect(orderedWithLive.map((r) => `${r.id}:${r.status}`)).toEqual([
+      'fbk_2:done',
+      'r_live:running',
+    ])
   })
 })

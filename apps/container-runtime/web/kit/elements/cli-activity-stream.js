@@ -159,6 +159,8 @@ export function createCliDisclosure(items, doc) {
 export const V5_PROCESS_KINDS = Object.freeze([
   'thought',
   'read',
+  'command',
+  'search',
   'write',
   'tool',
   'spawn',
@@ -177,7 +179,9 @@ const V5_STATUS_SET = new Set(V5_PROCESS_STATUSES)
 const V5_VERB_MATRIX = Object.freeze({
   thought: Object.freeze({ running: '正在思考', done: '思考了', waiting: '思考受阻', failed: '思考已中断' }),
   read: Object.freeze({ running: '正在查阅文件', done: '查阅了文件', waiting: '等待文件就绪', failed: '跳过异常文件' }),
-  write: Object.freeze({ running: '正在修订文档', done: '修订了文件', waiting: '等待文档落盘', failed: '修订文档失败' }),
+  command: Object.freeze({ running: '正在执行命令', done: '执行了命令', waiting: '等待命令完成', failed: '命令执行异常' }),
+  search: Object.freeze({ running: '正在检索资料', done: '检索了资料', waiting: '等待检索就绪', failed: '检索资料异常' }),
+  write: Object.freeze({ running: '正在修订文稿', done: '修订了文稿', waiting: '等待文稿落盘', failed: '修订文稿失败' }),
   tool: Object.freeze({ running: '正在执行操作', done: '执行了操作', waiting: '等待操作完成', failed: '执行操作异常' }),
   spawn: Object.freeze({ running: '正在派出专才', done: '派出了专才', waiting: '专才排队中', failed: '专才启动失败' }),
   message_subagent: Object.freeze({ running: '正在联络专才', done: '已联络专才', waiting: '等待专才读取', failed: '联络专才超时' }),
@@ -186,6 +190,32 @@ const V5_VERB_MATRIX = Object.freeze({
   feedback: Object.freeze({ running: '正在提交改进反馈', done: '已提交改进反馈', waiting: '等待反馈确认', failed: '反馈提交失败' }),
   cron: Object.freeze({ running: '正在执行定时巡检', done: '定时巡检通过', waiting: '巡检检出临期项', failed: '本次巡检已跳过' }),
 })
+
+export function normalizeTurnTraceStats(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const read = Math.max(0, Math.floor(Number(raw.read) || 0))
+  const command = Math.max(0, Math.floor(Number(raw.command) || 0))
+  const search = Math.max(0, Math.floor(Number(raw.search) || 0))
+  const write = Math.max(0, Math.floor(Number(raw.write) || 0))
+  const collab = Math.max(0, Math.floor(Number(raw.collab) || 0))
+  const other = Math.max(0, Math.floor(Number(raw.other) || 0))
+  const sum = read + command + search + write + collab + other
+  const total = Math.max(sum, Math.floor(Number(raw.total) || 0))
+  return { total, read, command, search, write, collab, other }
+}
+
+export function formatEffortStatsSummary(stats) {
+  const s = normalizeTurnTraceStats(stats)
+  if (!s || !(s.total > 0)) return ''
+  const parts = []
+  if (s.read > 0) parts.push(`查阅 ${s.read}`)
+  if (s.command > 0) parts.push(`命令 ${s.command}`)
+  if (s.search > 0) parts.push(`检索 ${s.search}`)
+  if (s.write > 0) parts.push(`修订 ${s.write}`)
+  if (s.collab > 0) parts.push(`协作 ${s.collab}`)
+  if (s.other > 0 && parts.length <= 3) parts.push(`操作 ${s.other}`)
+  return parts.length > 0 ? `已完成 ${s.total} 步（${parts.join(' · ')}）` : `已完成 ${s.total} 步`
+}
 
 export function defaultV5ProcessVerb(kind, status) {
   const k = V5_KIND_SET.has(kind) ? kind : 'read'
@@ -241,8 +271,7 @@ function normalizeKind(rawKind, fallbackTaskType = '') {
   if (V5_KIND_SET.has(k)) return k
   if (k === 'cli_thought') return 'thought'
   if (k === 'write' || k === 'edit') return 'write'
-  if (k === 'command' || k === 'analyze' || k === 'tool') return 'tool'
-  if (k === 'read' || k === 'search') return 'read'
+  if (k === 'analyze' || k === 'tool') return 'tool'
   if (k === 'team') return 'spawn'
   const fb = String(fallbackTaskType || '').trim().toLowerCase()
   if (fb === 'cli_thought') return 'thought'
@@ -309,10 +338,12 @@ export function decodeV5TurnTraceEvent(frame, sanitize = sanitizeActivityText) {
         ),
       )
       .filter(Boolean)
+    const stats = normalizeTurnTraceStats(frame.stats)
     return {
       traceId: String(frame.traceId),
       turnKey: String(frame.turnKey || ''),
       rows,
+      ...(stats ? { stats } : {}),
       updatedAt: String(frame.updatedAt || ''),
       seq: Number.isFinite(Number(frame.seq)) ? Number(frame.seq) : 0,
     }
@@ -385,10 +416,12 @@ export function decodeV5TurnTraceEvent(frame, sanitize = sanitizeActivityText) {
     })
     .filter(Boolean)
 
+  const stats = normalizeTurnTraceStats(parsed.stats || p.stats)
   return {
     traceId,
     turnKey,
     rows,
+    ...(stats ? { stats } : {}),
     updatedAt: createdAt,
     seq,
   }

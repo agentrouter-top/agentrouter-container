@@ -65,6 +65,7 @@ import {
   TurnTraceCompactor,
   classifyTurnTraceKind,
   compactTurnTraceRows,
+  computeTurnTraceStats,
   isSuppressedTraceTool,
   mapTurnTraceToAgentEvent,
   sanitizeSingleLineThoughtExcerpt,
@@ -73,6 +74,7 @@ import {
   type TurnTraceRowKind,
   type TurnTraceRowStatus,
   type TurnTraceSourceEntry,
+  type TurnTraceStats,
   type TurnTraceWirePayload,
 } from './turn-trace-compactor.ts'
 
@@ -83,6 +85,7 @@ export {
   buildSwarmBoardLivePayload,
   classifyTurnTraceKind,
   compactTurnTraceRows,
+  computeTurnTraceStats,
   extractFileHintsFromToolOutput,
   extractSafeCustomerBasename,
   extractSubagentActionHintsFromOutput,
@@ -114,6 +117,7 @@ export {
   type TurnTraceRowKind,
   type TurnTraceRowStatus,
   type TurnTraceSourceEntry,
+  type TurnTraceStats,
   type TurnTraceWirePayload,
 }
 import { parseStreamToolArgs, type StreamJsonStepActivity } from './runner-command.ts'
@@ -2664,13 +2668,52 @@ export class LiveTurnActivityRelay {
     const traceKind = classifyTurnTraceKind(tracked.toolName, tracked.args, tracked.category)
     const elapsedMs = Math.max(0, ts - tracked.startedAtMs)
 
+    let traceVerb = processEvent?.verb || tracked.verb
+    if (traceKind === 'command') {
+      traceVerb =
+        status === 'running'
+          ? '正在执行命令'
+          : status === 'waiting'
+            ? '等待命令完成'
+            : status === 'failed'
+              ? '命令执行异常'
+              : '执行了 1 条命令'
+    } else if (traceKind === 'search') {
+      traceVerb =
+        status === 'running'
+          ? '正在检索资料'
+          : status === 'waiting'
+            ? '等待检索就绪'
+            : status === 'failed'
+              ? '检索资料异常'
+              : '检索了 1 次资料'
+    } else if (traceKind === 'write') {
+      traceVerb =
+        status === 'running'
+          ? '正在修订文稿'
+          : status === 'waiting'
+            ? '等待文稿落盘'
+            : status === 'failed'
+              ? '修订文稿失败'
+              : '修订了 1 处文稿'
+    }
+
+    const traceTarget =
+      traceKind === 'command' || traceKind === 'search' || traceKind === 'write'
+        ? tracked.target || processEvent?.target || ''
+        : processEvent?.target || tracked.target
+    const traceSummary =
+      traceKind === 'command' || traceKind === 'search' || traceKind === 'write'
+        ? tracked.target || tracked.detail || traceVerb
+        : processEvent?.summary || actionEvent.summary || tracked.target || tracked.verb
+
     const traceEntry: TurnTraceSourceEntry = {
       id: tracked.actionId,
       kind: traceKind,
       status,
-      verb: processEvent?.verb || tracked.verb,
-      target: processEvent?.target || tracked.target,
-      summary: processEvent?.summary || actionEvent.summary || tracked.target || tracked.verb,
+      verb: traceVerb,
+      target: traceTarget,
+      summary: traceSummary,
       durationMs: elapsedMs,
       startedAt: new Date(tracked.startedAtMs).toISOString(),
       updatedAt: new Date(ts).toISOString(),
