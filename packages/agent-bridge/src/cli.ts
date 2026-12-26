@@ -13,11 +13,30 @@ import { fileURLToPath } from 'node:url'
 import { AgentBridgeClient } from './client.ts'
 import { HeartbeatManager } from './heartbeat.ts'
 import { McpStdioServer } from './mcp-server.ts'
+import {
+  AgentSignalSidecar,
+  DEFAULT_SIDECAR_AGENTAPI_MODEL,
+  DEFAULT_WAIT_COALESCE_MS,
+  executeSignalAck,
+  isPlatformSignalSeverity,
+  isSidecarSinkKind,
+  isSignalWaitSource,
+  resolveSignalSpoolDir,
+  waitForSignals,
+  type PlatformSignalSeverity,
+  type SidecarConfig,
+  type SidecarSinkKind,
+  type SignalAckConfig,
+  type SignalWaitConfig,
+  type SignalWaitSource,
+} from './sidecar/index.ts'
 import { createBridgeTools } from './tools.ts'
 import {
   AgentWatchDaemon,
   DEFAULT_DRAIN_MAX_WAIT_MS,
   DEFAULT_FRONTDESK_AGY_MODEL,
+  DEFAULT_FRONTDESK_IDLE_STALL_MS,
+  DEFAULT_FRONTDESK_TIMEOUT_MS,
   DEFAULT_WORKER_AGY_MODEL,
   isProcessAlive,
   isWatchMode,
@@ -61,22 +80,51 @@ export type ParsedCliArgs =
   | { mode: 'run'; config: BridgeCliConfig }
   | { mode: 'watch'; config: WatchConfig }
   | { mode: 'watch-drain'; config: WatchDrainCliConfig }
+  | { mode: 'sidecar'; config: SidecarConfig }
+  | { mode: 'signal-wait'; config: SignalWaitConfig }
+  | { mode: 'signal-ack'; config: SignalAckConfig }
   | { mode: 'help' }
   | { mode: 'version' }
 
-const HELP_TEXT = `agentrouter-bridge (ABP v1 MCP stdio server + autonomous Dual-Lane watch daemon)
+const HELP_TEXT = `agentrouter-bridge (ABP v1 MCP stdio server + autonomous Dual-Lane watch daemon + Universal Signal Bus sidecar)
 
 Subcommands:
   mcp (default)                        Run the MCP stdio server over stdin/stdout
   watch                                Run the zero-idle-cost autonomous fulfillment daemon
   watch --drain [--pid <pid>] [--work-dir <dir>] [--wait] [--timeout-ms <ms>]
                                        Signal a running watch daemon to gracefully drain in-flight turns and exit
+  sidecar                              Run the resident Signal Bus SSE receiver daemon (spool / agentapi / agy-print)
+  signal-wait                          0-token blocking waiter for unread platform signals (spool or SSE)
+  signal-ack <signalId>                Acknowledge or resolve a platform signal (POST /api/bridge/v1/signals/:id/ack)
 
 Core environment variables (or CLI flags):
   AR_BRIDGE_URL   / --url <url>        Base URL of the Business Container (required)
   AR_BRIDGE_TOKEN / --token <token>    Scoped Bearer token for Agent Bridge (required)
   AR_AGENT_ID     / --agent-id <id>    Agent identifier (default: local-<hostname>)
   AR_WORK_DIR     / --work-dir <dir>   Local sandbox directory (default: ./ar-work)
+
+Sidecar & Signal CLI options:
+  AR_SIGNAL_SPOOL_DIR / --spool-dir <dir>
+                                       Isolated signal spool directory (default: ~/.agentrouter/signals)
+  AR_SIGNAL_TOPICS / --topics <csv>    Comma-separated signal topics (default: all)
+  AR_SIGNAL_MIN_SEVERITY / --min-severity <lvl>
+                                       Minimum severity (critical|high|medium|low|info)
+  AR_SIGNAL_SINK / --sink <spool|agentapi|agy-print>
+                                       Active dispatch sink for sidecar (default: spool)
+  AR_SIGNAL_TARGET_CONV_ID / --target-conv <id>
+                                       Target Antigravity conversation ID for agentapi/agy-print
+  AR_SIGNAL_AGENTAPI_MODEL / --agentapi-model <m>
+                                       Model for agentapi new-conversation (default: ${DEFAULT_SIDECAR_AGENTAPI_MODEL})
+  AR_SIGNAL_AGY_BIN / --agy-bin <path> Path to agy binary (for agy-print sink)
+  --dangerously-skip-permissions       Explicit opt-in ONLY for agy-print unattended fallback (default: false)
+  AR_SIGNAL_AUTO_ACK=1 / --auto-ack    Auto-POST /signals/:id/ack after sink dispatch (default: false)
+  AR_SIGNAL_CONSUMER_ID / --consumer-id <id>
+                                       Watermark namespace for signal-wait (default: default)
+  --source <auto|spool|sse>            Signal source for signal-wait (default: auto)
+  --after-seq <n>                      Explicit starting seq for signal-wait
+  --coalesce-ms <ms>                   Batch coalesce window for signal-wait (default: ${DEFAULT_WAIT_COALESCE_MS})
+  --status <acked|resolved>            Ack status for signal-ack (default: acked)
+  --note <text>                        Optional note for signal-ack
 
 Watch mode environment variables (or CLI flags):
   AR_WATCH_MODE   / --mode <dual|single>
@@ -111,7 +159,10 @@ Watch mode environment variables (or CLI flags):
                                        Force isolated profile directory even if legacy state exists
   AR_WATCH_RUN_TIMEOUT_MS / --run-timeout-ms <ms>
                                        Per-turn worker timeout in ms (default: 1800000; 0 disables)
-  AR_WATCH_FRONTDESK_TIMEOUT_MS <ms>   Per-turn frontdesk timeout in ms (default: 180000)
+  AR_WATCH_FRONTDESK_TIMEOUT_MS / --frontdesk-timeout-ms <ms>
+                                       Optional per-turn frontdesk wall-clock cap in ms (default: 0 = disabled)
+  AR_FRONTDESK_IDLE_STALL_MS / --frontdesk-idle-stall-ms <ms>
+                                       Activity-resettable frontdesk zero-output stall detector in ms (default: 300000; 0 disables)
   AR_WATCH_FRONTDESK_WARM_TTL_MS <ms>  Idle eviction TTL for warm frontdesk sessions (default: 900000)
   AR_WATCH_ONCE=1 / --once             Run a single poll pass and exit cleanly
   AR_WATCH_NO_SEED=1 / --no-seed       Disable smart startup seeding of pre-existing projects
@@ -153,11 +204,22 @@ function parseIntArg(raw: string | undefined, fallback: number, name: string): n
   return n
 }
 
+function parseTopicsCsv(raw: string | undefined): string[] | undefined {
+  if (!raw) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed === '*') return undefined
+  const list = trimmed
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s !== '*')
+  return list.length > 0 ? list : undefined
+}
+
 export function parseCliArgs(
   argv: string[],
   env: Record<string, string | undefined> = process.env,
 ): ParsedCliArgs {
-  let subcommand: 'mcp' | 'watch' = 'mcp'
+  let subcommand: 'mcp' | 'watch' | 'sidecar' | 'signal-wait' | 'signal-ack' = 'mcp'
   let startIdx = 0
 
   if (argv[0] === 'watch') {
@@ -166,14 +228,52 @@ export function parseCliArgs(
   } else if (argv[0] === 'mcp') {
     subcommand = 'mcp'
     startIdx = 1
+  } else if (argv[0] === 'sidecar') {
+    subcommand = 'sidecar'
+    startIdx = 1
+  } else if (argv[0] === 'signal-wait') {
+    subcommand = 'signal-wait'
+    startIdx = 1
+  } else if (argv[0] === 'signal-ack') {
+    subcommand = 'signal-ack'
+    startIdx = 1
   }
 
   let url = env.AR_BRIDGE_URL ?? ''
   let token = env.AR_BRIDGE_TOKEN ?? ''
-  let agentId = env.AR_AGENT_ID ?? `local-${os.hostname()}`
+  let agentId =
+    env.AR_AGENT_ID ??
+    (subcommand === 'sidecar'
+      ? `sidecar-${os.hostname()}`
+      : subcommand === 'signal-wait'
+        ? `wait-${os.hostname()}`
+        : `local-${os.hostname()}`)
   let workDir = env.AR_WORK_DIR
     ? path.resolve(env.AR_WORK_DIR)
     : path.resolve(process.cwd(), 'ar-work')
+  let explicitWorkDir: string | undefined
+
+  // Sidecar / Signal CLI variables
+  let spoolDirRaw = env.AR_SIGNAL_SPOOL_DIR || undefined
+  let signalTopicsRaw = env.AR_SIGNAL_TOPICS || undefined
+  let minSeverityRaw = env.AR_SIGNAL_MIN_SEVERITY || undefined
+  let sidecarSinkRaw = env.AR_SIGNAL_SINK || 'spool'
+  let targetConversationId = env.AR_SIGNAL_TARGET_CONV_ID || undefined
+  let agentapiBin = env.AR_SIGNAL_AGENTAPI_BIN || undefined
+  let agentapiModel = env.AR_SIGNAL_AGENTAPI_MODEL || DEFAULT_SIDECAR_AGENTAPI_MODEL
+  let signalAgyBin = env.AR_SIGNAL_AGY_BIN || undefined
+  let dangerouslySkipPermissions = false
+  let autoAck = parseBoolEnv(env.AR_SIGNAL_AUTO_ACK, false)
+  let waitSourceRaw = 'auto'
+  let consumerId = env.AR_SIGNAL_CONSUMER_ID?.trim() || 'default'
+  let afterSeq: number | undefined
+  let waitTimeoutMs = 0
+  let coalesceMs = DEFAULT_WAIT_COALESCE_MS
+  let includeLocalHooks = false
+  let ackSignalId: string | undefined
+  let ackStatusRaw = 'acked'
+  let ackActorId: string | undefined
+  let ackNote: string | undefined
 
   let watchModeRaw = env.AR_WATCH_MODE ?? 'dual'
   let workspaceModeRaw = env.AR_WATCH_WORKSPACE_MODE ?? 'cloud_mcp'
@@ -223,10 +323,15 @@ export function parseCliArgs(
     1_800_000,
     'AR_WATCH_RUN_TIMEOUT_MS',
   )
-  const frontdeskTimeoutMs = parseIntArg(
+  let frontdeskTimeoutMs = parseIntArg(
     env.AR_WATCH_FRONTDESK_TIMEOUT_MS,
-    180_000,
+    DEFAULT_FRONTDESK_TIMEOUT_MS,
     'AR_WATCH_FRONTDESK_TIMEOUT_MS',
+  )
+  let frontdeskIdleStallMs = parseIntArg(
+    env.AR_FRONTDESK_IDLE_STALL_MS,
+    DEFAULT_FRONTDESK_IDLE_STALL_MS,
+    'AR_FRONTDESK_IDLE_STALL_MS',
   )
   const frontdeskWarmTtlMs = parseIntArg(
     env.AR_WATCH_FRONTDESK_WARM_TTL_MS,
@@ -285,7 +390,16 @@ export function parseCliArgs(
     } else if (arg === '--wait') {
       drainWait = true
     } else if (arg === '--timeout-ms' && argv[i + 1]) {
-      drainTimeoutMs = Math.max(0, parseIntArg(argv[++i], DEFAULT_DRAIN_MAX_WAIT_MS, '--timeout-ms'))
+      const parsedTimeout = Math.max(
+        0,
+        parseIntArg(
+          argv[++i],
+          subcommand === 'signal-wait' ? 0 : DEFAULT_DRAIN_MAX_WAIT_MS,
+          '--timeout-ms',
+        ),
+      )
+      drainTimeoutMs = parsedTimeout
+      waitTimeoutMs = parsedTimeout
     } else if (arg === '--max-wait-ms' && argv[i + 1]) {
       drainMaxWaitMs = Math.max(
         0,
@@ -298,7 +412,62 @@ export function parseCliArgs(
     } else if (arg === '--agent-id' && argv[i + 1]) {
       agentId = argv[++i]!
     } else if (arg === '--work-dir' && argv[i + 1]) {
-      workDir = path.resolve(argv[++i]!)
+      explicitWorkDir = argv[++i]!
+      workDir = path.resolve(explicitWorkDir)
+    } else if (arg === '--spool-dir' && argv[i + 1]) {
+      spoolDirRaw = argv[++i]!
+    } else if (arg === '--topics' && argv[i + 1]) {
+      signalTopicsRaw = argv[++i]!
+    } else if (arg === '--min-severity' && argv[i + 1]) {
+      minSeverityRaw = argv[++i]!
+    } else if (arg === '--sink' && argv[i + 1]) {
+      sidecarSinkRaw = argv[++i]!
+    } else if (arg === '--target-conv' && argv[i + 1]) {
+      targetConversationId = argv[++i]!
+    } else if (arg === '--agentapi-bin' && argv[i + 1]) {
+      agentapiBin = argv[++i]!
+    } else if (arg === '--agentapi-model' && argv[i + 1]) {
+      agentapiModel = argv[++i]!
+    } else if (arg === '--agy-bin' && argv[i + 1]) {
+      signalAgyBin = argv[++i]!
+    } else if (arg === '--dangerously-skip-permissions') {
+      dangerouslySkipPermissions = true
+    } else if (arg === '--auto-ack') {
+      autoAck = true
+    } else if (arg === '--source' && argv[i + 1]) {
+      waitSourceRaw = argv[++i]!
+    } else if (arg === '--consumer-id' && argv[i + 1]) {
+      consumerId = argv[++i]!.trim() || 'default'
+    } else if (arg === '--after-seq' && argv[i + 1]) {
+      const parsedAfterSeq = parseIntArg(argv[++i], 0, '--after-seq')
+      if (parsedAfterSeq < 0) {
+        throw new Error(`Invalid non-negative integer for --after-seq: ${parsedAfterSeq}`)
+      }
+      afterSeq = parsedAfterSeq
+    } else if (arg === '--coalesce-ms' && argv[i + 1]) {
+      coalesceMs = Math.max(0, parseIntArg(argv[++i], DEFAULT_WAIT_COALESCE_MS, '--coalesce-ms'))
+    } else if (arg === '--include-local-hooks') {
+      includeLocalHooks = true
+    } else if (arg === '--status' && argv[i + 1]) {
+      ackStatusRaw = argv[++i]!
+    } else if (arg === '--actor-id' && argv[i + 1]) {
+      ackActorId = argv[++i]!.trim() || undefined
+    } else if (arg === '--note' && argv[i + 1]) {
+      ackNote = argv[++i]!
+    } else if ((arg === '--signal-id' || arg === '--id') && argv[i + 1]) {
+      ackSignalId = argv[++i]!.trim() || undefined
+    } else if (arg === '--frontdesk-timeout-ms' && argv[i + 1]) {
+      frontdeskTimeoutMs = parseIntArg(
+        argv[++i],
+        DEFAULT_FRONTDESK_TIMEOUT_MS,
+        '--frontdesk-timeout-ms',
+      )
+    } else if (arg === '--frontdesk-idle-stall-ms' && argv[i + 1]) {
+      frontdeskIdleStallMs = parseIntArg(
+        argv[++i],
+        DEFAULT_FRONTDESK_IDLE_STALL_MS,
+        '--frontdesk-idle-stall-ms',
+      )
     } else if (arg === '--mode' && argv[i + 1]) {
       watchModeRaw = argv[++i]!
     } else if (arg === '--workspace-mode' && argv[i + 1]) {
@@ -375,6 +544,118 @@ export function parseCliArgs(
         30_000,
         '--store-heartbeat-interval-ms',
       )
+    } else if (subcommand === 'signal-ack' && arg && !arg.startsWith('-') && !ackSignalId) {
+      ackSignalId = arg.trim()
+    }
+  }
+
+  if (subcommand === 'signal-wait') {
+    if (!isSignalWaitSource(waitSourceRaw)) {
+      throw new Error(
+        `Unsupported --source "${waitSourceRaw}". Expected one of: auto, spool, sse.`,
+      )
+    }
+    let minSeverity: PlatformSignalSeverity | undefined
+    if (minSeverityRaw) {
+      const normalized = minSeverityRaw.trim().toLowerCase()
+      if (!isPlatformSignalSeverity(normalized)) {
+        throw new Error(
+          `Unsupported --min-severity "${minSeverityRaw}". Expected one of: critical, high, medium, low, info.`,
+        )
+      }
+      minSeverity = normalized
+    }
+    const source: SignalWaitSource = waitSourceRaw
+    if (source === 'sse' && (!url || !token)) {
+      throw new Error('signal-wait --source sse requires AR_BRIDGE_URL (--url) and AR_BRIDGE_TOKEN (--token).')
+    }
+    return {
+      mode: 'signal-wait',
+      config: {
+        source,
+        spoolDir: resolveSignalSpoolDir({ spoolDir: spoolDirRaw, workDir: explicitWorkDir }, env),
+        url: url || undefined,
+        token: token || undefined,
+        agentId,
+        consumerId,
+        afterSeq,
+        topics: parseTopicsCsv(signalTopicsRaw),
+        minSeverity,
+        timeoutMs: Math.max(0, waitTimeoutMs),
+        coalesceMs: Math.max(0, coalesceMs),
+        includeLocalHooks,
+      },
+    }
+  }
+
+  if (subcommand === 'sidecar') {
+    if (!url) {
+      throw new Error('Missing AR_BRIDGE_URL (or --url). Run with --help for usage.')
+    }
+    if (!token) {
+      throw new Error('Missing AR_BRIDGE_TOKEN (or --token). Run with --help for usage.')
+    }
+    const normalizedSink = sidecarSinkRaw.trim().toLowerCase()
+    if (!isSidecarSinkKind(normalizedSink)) {
+      throw new Error(
+        `Unsupported --sink "${sidecarSinkRaw}". Expected one of: spool, agentapi, agy-print.`,
+      )
+    }
+    const sink: SidecarSinkKind = normalizedSink
+    const severityStr = (minSeverityRaw ?? 'low').trim().toLowerCase()
+    if (!isPlatformSignalSeverity(severityStr)) {
+      throw new Error(
+        `Unsupported --min-severity "${minSeverityRaw}". Expected one of: critical, high, medium, low, info.`,
+      )
+    }
+    const normalizedTarget = targetConversationId?.trim()
+    return {
+      mode: 'sidecar',
+      config: {
+        url,
+        token,
+        agentId,
+        spoolDir: resolveSignalSpoolDir({ spoolDir: spoolDirRaw, workDir: explicitWorkDir }, env),
+        topics: parseTopicsCsv(signalTopicsRaw),
+        minSeverity: severityStr,
+        sink,
+        targetConversationId: normalizedTarget || undefined,
+        agentapiBin,
+        agentapiModel: agentapiModel.trim() || DEFAULT_SIDECAR_AGENTAPI_MODEL,
+        agyBin: signalAgyBin ?? agyBin,
+        dangerouslySkipPermissions,
+        autoAck,
+        once,
+        logFile,
+      },
+    }
+  }
+
+  if (subcommand === 'signal-ack') {
+    if (!ackSignalId) {
+      throw new Error('Missing signalId. Usage: agentrouter-bridge signal-ack <signalId> [--status acked|resolved] [--note <text>]')
+    }
+    if (!url) {
+      throw new Error('Missing AR_BRIDGE_URL (or --url). Run with --help for usage.')
+    }
+    if (!token) {
+      throw new Error('Missing AR_BRIDGE_TOKEN (or --token). Run with --help for usage.')
+    }
+    const status = ackStatusRaw.trim().toLowerCase()
+    if (status !== 'acked' && status !== 'resolved') {
+      throw new Error(`Unsupported --status "${ackStatusRaw}". Expected acked or resolved.`)
+    }
+    return {
+      mode: 'signal-ack',
+      config: {
+        url,
+        token,
+        agentId,
+        signalId: ackSignalId,
+        status,
+        actorId: ackActorId,
+        note: ackNote,
+      },
     }
   }
 
@@ -468,6 +749,7 @@ export function parseCliArgs(
         },
         runTimeoutMs: Math.max(0, runTimeoutMs),
         frontdeskTimeoutMs: Math.max(0, frontdeskTimeoutMs),
+        frontdeskIdleStallMs: Math.max(0, frontdeskIdleStallMs),
         frontdeskWarmTtlMs: Math.max(0, frontdeskWarmTtlMs),
         agyBin,
         claudeBin,
@@ -586,6 +868,55 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
     if (result.timedOut) {
       process.exitCode = 1
     }
+    return
+  }
+
+  if (parsed.mode === 'sidecar') {
+    const sidecar = new AgentSignalSidecar({ config: parsed.config })
+    let shuttingDown = false
+    const handleSignal = () => {
+      if (shuttingDown) return
+      shuttingDown = true
+      void sidecar.stop().finally(() => {
+        process.exit(0)
+      })
+    }
+    process.once('SIGINT', handleSignal)
+    process.once('SIGTERM', handleSignal)
+    const summary = await sidecar.start()
+    if (parsed.config.once && summary) {
+      process.stdout.write(`${JSON.stringify(summary)}\n`)
+    }
+    return
+  }
+
+  if (parsed.mode === 'signal-wait') {
+    const abortController = new AbortController()
+    const handleSignal = () => {
+      abortController.abort()
+    }
+    process.once('SIGINT', handleSignal)
+    process.once('SIGTERM', handleSignal)
+    try {
+      const result = await waitForSignals(parsed.config, { signal: abortController.signal })
+      process.stdout.write(`${JSON.stringify(result)}\n`)
+      if (result.interrupted) {
+        process.exitCode = 130
+      } else if (result.timedOut) {
+        process.exitCode = 124
+      } else if (!result.ok) {
+        process.exitCode = 1
+      }
+    } finally {
+      process.off('SIGINT', handleSignal)
+      process.off('SIGTERM', handleSignal)
+    }
+    return
+  }
+
+  if (parsed.mode === 'signal-ack') {
+    const result = await executeSignalAck(parsed.config)
+    process.stdout.write(`${JSON.stringify(result)}\n`)
     return
   }
 

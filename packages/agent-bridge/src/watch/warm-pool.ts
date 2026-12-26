@@ -36,6 +36,7 @@ interface WarmFrontdeskSession {
     cleanup: () => void
     onConversationId?: (conversationId: string) => void
     onStepActivity?: (activity: StreamJsonStepActivity) => void
+    onActivity?: () => void
   } | null
 }
 
@@ -79,6 +80,7 @@ export class AgyWarmFrontdeskPool {
     hooks?: {
       onConversationId?: (conversationId: string) => void
       onStepActivity?: (activity: StreamJsonStepActivity) => void
+      onActivity?: () => void
     },
   ): Promise<RunnerTurnResult> {
     const effectiveModel = resolveLaneModel(this.config, req)
@@ -140,6 +142,7 @@ export class AgyWarmFrontdeskPool {
     }
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      session.activeTurn?.onActivity?.()
       session.buffer += session.stdoutDecoder.write(chunk)
       const lines = session.buffer.split(/\r?\n/)
       session.buffer = lines.pop() ?? ''
@@ -149,6 +152,7 @@ export class AgyWarmFrontdeskPool {
     })
 
     child.stderr?.on('data', (chunk: Buffer) => {
+      session.activeTurn?.onActivity?.()
       if (session.stderrBuffer.length < 100_000) {
         session.stderrBuffer += chunk.toString('utf8')
       }
@@ -253,6 +257,7 @@ export class AgyWarmFrontdeskPool {
       parsed.event === 'thought' ||
       parsed.event === 'reasoning'
     ) {
+      session.activeTurn?.onActivity?.()
       if (session.activeTurn?.onStepActivity) {
         const nowMs = Date.now()
         for (const act of extractStepActivitiesFromStreamJsonFrame(parsed, nowMs)) {
@@ -262,6 +267,7 @@ export class AgyWarmFrontdeskPool {
       return
     }
     if (parsed.event !== 'result') return
+    session.activeTurn?.onActivity?.()
     session.activeTurn?.onStepActivity?.({ kind: 'result', timestampMs: Date.now() })
 
     const resObj =
@@ -311,6 +317,7 @@ export class AgyWarmFrontdeskPool {
     hooks?: {
       onConversationId?: (conversationId: string) => void
       onStepActivity?: (activity: StreamJsonStepActivity) => void
+      onActivity?: () => void
     },
   ): Promise<{ result: RunnerTurnResult; needsRetry: boolean }> {
     const startedAt = Date.now()
@@ -337,12 +344,18 @@ export class AgyWarmFrontdeskPool {
           session.activeTurn = null
         }
         this.terminateSession(session)
+        const abortReason =
+          req.signal.reason instanceof Error && req.signal.reason.message
+            ? req.signal.reason.message
+            : typeof req.signal.reason === 'string' && req.signal.reason.trim()
+              ? req.signal.reason.trim()
+              : 'Warm frontdesk turn aborted or timed out'
         finish({
           exitCode: 124,
           conversationId: session.conversationId ?? req.conversationId,
           durationMs: Date.now() - startedAt,
           timedOut: true,
-          errorMessage: 'Warm frontdesk turn aborted or timed out',
+          errorMessage: abortReason,
         })
       }
 
@@ -356,6 +369,7 @@ export class AgyWarmFrontdeskPool {
         startedAt,
         onConversationId: hooks?.onConversationId,
         onStepActivity: hooks?.onStepActivity,
+        onActivity: hooks?.onActivity ?? req.onActivity,
         cleanup: () => {
           if (killTimer) clearTimeout(killTimer)
           req.signal.removeEventListener('abort', onAbort)
