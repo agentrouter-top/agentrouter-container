@@ -4184,4 +4184,225 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       env.restore()
     }
   })
+
+  it('27. anchors card_response / annotation_batch Turn 2 traces strictly below Turn 1 and prevents below->above teleport on post-Beat-1 concrete tools (Red-Team Round 1 P1-1 & P1-2)', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T17:00:10.000Z'))
+    const env = installV5DomEnv()
+    try {
+      // --- P1-1a (Attack 5b): card_response advances turnBounds in s2d-stream ---
+      state.activeProjectId = 'prj_rt_p1_5b'
+      state.chatProjectId = 'prj_rt_p1_5b'
+      state.activeProject = { id: 'prj_rt_p1_5b', title: 'Red-Team 5b', status: 'in_progress' }
+      const trace5b = {
+        seq: 14,
+        createdAt: '2026-12-26T17:00:08.000Z',
+        actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'frontdesk',
+          dispatchId: 'trace_5b_t2',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_5b_t2',
+            stats: { total: 1, read: 0, command: 0, search: 0, write: 1, collab: 0, other: 0 },
+            rows: [
+              { id: 'w_5b', kind: 'write', status: 'done', verb: '修订了 1 处文稿', summary: '方案.md' },
+              { id: 'gap_5b', kind: 'thought', status: 'running', verb: '正在思考', summary: '规划下一步' },
+            ],
+          }),
+        },
+      }
+      state.events = [
+        { seq: 10, createdAt: '2026-12-26T17:00:00.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '请先出两个候选方案' } },
+        { seq: 11, createdAt: '2026-12-26T17:00:02.000Z', actor: { role: 'agent' }, payload: { kind: 'text', body: '已整理候选方向，请在下方卡片确认。' } },
+        {
+          seq: 12,
+          createdAt: '2026-12-26T17:00:03.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'card',
+            cardId: 'card_5b',
+            status: 'open',
+            card: { type: 'approval_gate', title: '选择方案方向', summary: '请选择', approveLabel: '方案A', reviseLabel: '方案B' },
+          },
+        },
+        {
+          seq: 13,
+          createdAt: '2026-12-26T17:00:06.000Z',
+          actor: { role: 'customer' },
+          payload: { kind: 'card_response', cardId: 'card_5b', cardType: 'approval_gate', action: 'select', comment: '选方案A' },
+        },
+        trace5b,
+      ]
+      hydrateV5EventIntoState(trace5b)
+      state.awaitingFrontdesk = true
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+      const kids5b = env.streamMount.queryByClass('v5-s2d-turn')[0]!.childNodes
+      const ans5bIdx = kids5b.findIndex((n) => 'classList' in n && n.classList.contains('v5-open-ans'))
+      const card5bIdx = kids5b.findIndex((n) => 'classList' in n && n.classList.contains('v5-decision-confirmed'))
+      const rails5b = kids5b
+        .map((n, idx) => ({ n, idx }))
+        .filter(({ n }) => 'classList' in n && n.classList.contains('v5-s2d-rail-wrap'))
+      expect(rails5b).toHaveLength(1)
+      expect(rails5b[0]!.idx).toBeGreaterThan(card5bIdx)
+      expect(card5bIdx).toBeGreaterThan(ans5bIdx)
+      const rail5bEl = rails5b[0]!.n as unknown as { dataset: Record<string, string>; textContent: string }
+      expect(rail5bEl.dataset.railState).toBe('expanded')
+      expect(rail5bEl.textContent).toContain('修订了 1 处文稿')
+
+      // --- P1-1b (Attack 5c): annotation_batch advances turnBounds in s2d-stream ---
+      resetV5TurnTelemetryState()
+      state.activeProjectId = 'prj_rt_p1_5c'
+      state.chatProjectId = 'prj_rt_p1_5c'
+      const trace5c = {
+        seq: 13,
+        createdAt: '2026-12-26T17:00:08.000Z',
+        actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'frontdesk',
+          dispatchId: 'trace_5c_t2',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_5c_t2',
+            stats: { total: 1, read: 1, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+            rows: [
+              { id: 'r_5c', kind: 'read', status: 'done', verb: '查阅了 1 份文件', summary: '批注稿.md' },
+              { id: 'gap_5c', kind: 'thought', status: 'running', verb: '正在思考', summary: '消化批注' },
+            ],
+          }),
+        },
+      }
+      state.events = [
+        { seq: 10, createdAt: '2026-12-26T17:00:00.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '初稿发我看看' } },
+        { seq: 11, createdAt: '2026-12-26T17:00:02.000Z', actor: { role: 'agent' }, payload: { kind: 'text', body: '已上传初稿，请批注。' } },
+        { seq: 12, createdAt: '2026-12-26T17:00:06.000Z', actor: { role: 'customer' }, payload: { kind: 'annotation_batch', batchId: 'bat_5c', count: 3 } },
+        trace5c,
+      ]
+      hydrateV5EventIntoState(trace5c)
+      state.awaitingFrontdesk = true
+      dock.syncFromState()
+
+      const kids5c = env.streamMount.queryByClass('v5-s2d-turn')[0]!.childNodes
+      const ans5cIdx = kids5c.findIndex((n) => 'classList' in n && n.classList.contains('v5-open-ans'))
+      const rails5c = kids5c
+        .map((n, idx) => ({ n, idx }))
+        .filter(({ n }) => 'classList' in n && n.classList.contains('v5-s2d-rail-wrap'))
+      expect(rails5c).toHaveLength(1)
+      expect(rails5c[0]!.idx).toBeGreaterThan(ans5cIdx)
+      expect((rails5c[0]!.n as unknown as { dataset: Record<string, string> }).dataset.railState).toBe('expanded')
+
+      // --- P1-2 (Attack 3c): Fast Beat 1 -> concrete post-reply tool running -> done -> Beat 2 NEVER teleports above Beat 1! ---
+      resetV5TurnTelemetryState()
+      state.activeProjectId = 'prj_rt_p1_3c'
+      state.chatProjectId = 'prj_rt_p1_3c'
+      const trace3cWorking = {
+        seq: 302,
+        createdAt: '2026-12-26T17:00:03.000Z',
+        actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'frontdesk',
+          dispatchId: 'trace_post_b1_concrete',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_3c',
+            stats: { total: 1, read: 1, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+            rows: [
+              {
+                id: 'rd_3c',
+                kind: 'read',
+                status: 'running',
+                verb: '正在查阅文件',
+                summary: '报价单.xlsx',
+                startedAt: '2026-12-26T17:00:03.000Z',
+              },
+            ],
+          }),
+        },
+      }
+      state.events = [
+        { seq: 300, createdAt: '2026-12-26T17:00:00.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '请核对报价单' } },
+        { seq: 301, createdAt: '2026-12-26T17:00:01.000Z', actor: { role: 'agent' }, payload: { kind: 'text', body: '好的，我立刻为您查阅报价单并核对。' } },
+        trace3cWorking,
+      ]
+      hydrateV5EventIntoState(trace3cWorking)
+      state.awaitingFrontdesk = false
+      dock.syncFromState()
+
+      const kids3cRunning = env.streamMount.queryByClass('v5-s2d-turn')[0]!.childNodes
+      expect(kids3cRunning.map((n) => ('classList' in n ? (n.classList.contains('v5-s2d-user') ? 'user' : n.classList.contains('v5-open-ans') ? 'ans' : n.classList.contains('v5-s2d-rail-wrap') ? 'rail' : 'other') : 'txt'))).toEqual([
+        'user',
+        'ans',
+        'rail',
+      ])
+
+      const trace3cDone = {
+        seq: 303,
+        createdAt: '2026-12-26T17:00:05.000Z',
+        actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'frontdesk',
+          dispatchId: 'trace_post_b1_concrete',
+          status: 'done',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_3c',
+            stats: { total: 1, read: 1, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+            rows: [
+              {
+                id: 'rd_3c',
+                kind: 'read',
+                status: 'done',
+                verb: '查阅了 1 份文件',
+                summary: '报价单.xlsx',
+                startedAt: '2026-12-26T17:00:03.000Z',
+              },
+            ],
+          }),
+        },
+      }
+      state.events.push(trace3cDone, {
+        seq: 304,
+        createdAt: '2026-12-26T17:00:06.000Z',
+        actor: { role: 'agent' },
+        payload: { kind: 'text', body: '核对完毕，报价单无计算误差。' },
+      })
+      hydrateV5EventIntoState(trace3cDone)
+      dock.syncFromState()
+
+      const kids3cDone = env.streamMount.queryByClass('v5-s2d-turn')[0]!.childNodes
+      expect(kids3cDone.map((n) => ('classList' in n ? (n.classList.contains('v5-s2d-user') ? 'user' : n.classList.contains('v5-open-ans') ? 'ans' : n.classList.contains('v5-s2d-rail-wrap') ? 'rail' : 'other') : 'txt'))).toEqual([
+        'user',
+        'ans',
+        'rail',
+        'ans',
+      ])
+
+      // Also verify fresh mount (simulating full page reload) preserves user -> Beat 1 -> rail -> Beat 2!
+      dock.s2dStream!.reset('prj_rt_p1_3c')
+      dock.syncFromState()
+      const kids3cReload = env.streamMount.queryByClass('v5-s2d-turn')[0]!.childNodes
+      expect(kids3cReload.map((n) => ('classList' in n ? (n.classList.contains('v5-s2d-user') ? 'user' : n.classList.contains('v5-open-ans') ? 'ans' : n.classList.contains('v5-s2d-rail-wrap') ? 'rail' : 'other') : 'txt'))).toEqual([
+        'user',
+        'ans',
+        'rail',
+        'ans',
+      ])
+
+      dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
 })

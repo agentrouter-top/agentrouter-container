@@ -969,7 +969,7 @@ function isIgnorableByFrontdeskS2d(evt) {
   if (!evt || typeof evt !== 'object') return true
   const payload = evt.payload && typeof evt.payload === 'object' ? evt.payload : evt
   const kind = String(payload.kind || '')
-  if (kind === 'text' || kind === 'card' || kind === 'card_response') return false
+  if (kind === 'text' || kind === 'card' || kind === 'card_response' || kind === 'annotation_batch') return false
   if (kind === 'team_activity') {
     const taskType = String(payload.taskType || '')
     if (!S2D_TEAM_ACTIVITY_TASK_TYPES.has(taskType)) return true
@@ -1115,6 +1115,7 @@ export function createS2dStream({
   const localRespondedCards = new Map() // cardId -> chosenLabel
   const localSelectedQuickOpts = new Map() // decKey -> chosenLabel
   const pendingCardSubmissions = new Set() // cardId currently in-flight
+  const postReplyAnchoredTraceIds = new Set() // traceIds that started post-reply with concrete running work (sticky placement, 0 teleport on settle!)
   let activeRailEl = null
   let hasAnyContent = false
   let currentProjectId = null
@@ -1826,6 +1827,7 @@ export function createS2dStream({
     localRespondedCards.clear()
     localSelectedQuickOpts.clear()
     pendingCardSubmissions.clear()
+    postReplyAnchoredTraceIds.clear()
     activeRailEl = null
     hasAnyContent = false
     renderColdState()
@@ -2054,7 +2056,11 @@ export function createS2dStream({
       return turnBounds.length - 1
     }
 
-    const attachTurnTrace = (decodedTrace, targetBoundIdx = activeTurnBoundIdx) => {
+    const attachTurnTrace = (
+      decodedTrace,
+      targetBoundIdx = activeTurnBoundIdx,
+      { firstEvtHadConcreteRunning = false } = {},
+    ) => {
       if (!decodedTrace || !decodedTrace.traceId || decodedTrace.rows.length === 0) return
       const { start, end, boundIdx } = getTurnSliceRange(targetBoundIdx)
       if (decodedTrace.turnKey) {
@@ -2109,14 +2115,21 @@ export function createS2dStream({
       }
 
       // If a settled or gap-only turn_trace arrives after an agent answer/card in the same turn,
-      // place BEFORE the reply immediately so the rail never mounts below and teleports above!
+      // place BEFORE the reply immediately so pre-reply traces never mount below and teleport above.
+      // Conversely, if a trace first arrived after Beat 1 with a concrete running post-reply tool,
+      // keep it anchored AFTER Beat 1 (before Beat 2) even after it settles (zero below->above teleport!).
       const noConcreteRunning = decodedTrace.rows.every(
         (r) => !r || r.status !== 'running' || isSyntheticGapEventId(r.eventId),
       )
       const firstAgentIdx = findFirstAgentInTurnSliceIdx(start, sliceEnd, decodedTrace.seq)
-      if (firstAgentIdx >= 0 && noConcreteRunning) {
-        insertSegmentInTurn(railSeg, firstAgentIdx, boundIdx)
-        return
+      if (firstAgentIdx >= 0) {
+        if (!noConcreteRunning || firstEvtHadConcreteRunning) {
+          postReplyAnchoredTraceIds.add(decodedTrace.traceId)
+        }
+        if (noConcreteRunning && !postReplyAnchoredTraceIds.has(decodedTrace.traceId)) {
+          insertSegmentInTurn(railSeg, firstAgentIdx, boundIdx)
+          return
+        }
       }
       insertSegmentInTurn(railSeg, sliceEnd, boundIdx)
     }
@@ -2247,6 +2260,23 @@ export function createS2dStream({
       const payloadKind = String(payload.kind || '')
       const role = evt.actor?.role || 'system'
 
+      // Advance customer turn boundaries on `card_response` (`action !== 'accept'`) and `annotation_batch`
+      // so follow-up Turn 2 traces stay strictly after Turn 1's agent text & cards (never teleporting above!).
+      if (
+        role === 'customer' &&
+        ((payloadKind === 'card_response' && payload.action !== 'accept') ||
+          payloadKind === 'annotation_batch')
+      ) {
+        currentTurnStartIdx = segments.length
+        turnBounds.push({
+          startSegIdx: segments.length,
+          startSeq: Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : 0,
+          turnKeys: new Set(),
+        })
+        activeTurnBoundIdx = turnBounds.length - 1
+        continue
+      }
+
       // Skip non-visual telemetry frames early before any JSON.parse / regex decoding
       if (
         payloadKind === 'tool_activity' ||
@@ -2255,7 +2285,8 @@ export function createS2dStream({
         payloadKind === 'swarm_board_post' ||
         payloadKind === 'agent_handoff' ||
         payloadKind === 'agent_challenge' ||
-        payloadKind === 'card_response'
+        payloadKind === 'card_response' ||
+        payloadKind === 'annotation_batch'
       ) {
         continue
       }
@@ -2282,7 +2313,14 @@ export function createS2dStream({
         if (!resolved || resolved.lane === 'worker' || /^trace_wk_/i.test(resolved.traceId)) {
           continue
         }
-        attachTurnTrace(resolved, activeTurnBoundIdx)
+        const firstEvtDecoded = latestTrace ? decodeTurnTraceCached(evt) : resolved
+        const firstEvtHadConcreteRunning = Boolean(
+          firstEvtDecoded &&
+            firstEvtDecoded.rows.some(
+              (r) => r && r.status === 'running' && !isSyntheticGapEventId(r.eventId),
+            ),
+        )
+        attachTurnTrace(resolved, activeTurnBoundIdx, { firstEvtHadConcreteRunning })
         continue
       }
 
@@ -2917,6 +2955,7 @@ export function createS2dStream({
     localRespondedCards.clear()
     localSelectedQuickOpts.clear()
     pendingCardSubmissions.clear()
+    postReplyAnchoredTraceIds.clear()
     mountEl.replaceChildren()
   }
 

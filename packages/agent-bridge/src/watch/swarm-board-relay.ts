@@ -2919,7 +2919,15 @@ export class LiveTurnActivityRelay {
       }
       const maxToolSteps =
         this.traceEmitMode === 'folded' ? MAX_FOLDED_TOOL_STEPS_PER_TURN : MAX_TOOL_STEPS_PER_TURN
-      if (this.activeSteps.size >= maxToolSteps) return
+      if (this.activeSteps.size >= maxToolSteps) {
+        if (isReplyTool) {
+          this.completeOpenSteps(ts)
+          if (this.traceEmitMode === 'folded' && this.hasPendingRunningTraceState()) {
+            this.flushTurnTrace(false)
+          }
+        }
+        return
+      }
 
       // Close prior running non-wakeup steps from earlier stepIndex (keep parallel same-step actions open!)
       for (const prev of this.activeSteps.values()) {
