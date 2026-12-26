@@ -183,6 +183,19 @@ describe('HTTP ES Module JS bundler, full static gzip & immutable versioned cach
     expect(code).toMatch(/import\(["']\/vendor\/tiptap-doc-bundle\.min\.js\?v=[a-f0-9]{16}["']\)/)
     expect(code).toMatch(/import\(["']\/vendor\/docx-preview-bundle\.min\.js\?v=[a-f0-9]{16}["']\)/)
     expect(code).toMatch(/import\(["']\/vendor\/pdfjs\/pdf\.min\.mjs\?v=[a-f0-9]{16}["']\)/)
+    expect(code).toMatch(/["']\/vendor\/pdfjs\/pdf\.worker\.min\.mjs\?v=[a-f0-9]{16}["']/)
+    expect(code).not.toMatch(/["']\/vendor\/pdfjs\/pdf\.worker\.min\.mjs["']/)
+
+    // Versioned PDF.js worker URL inside app.bundle.js resolves gzipped + immutable (prevents stale 24h worker cache)
+    const pdfWorkerUrlMatch = code.match(/\/vendor\/pdfjs\/pdf\.worker\.min\.mjs\?v=[a-f0-9]{16}/)
+    expect(pdfWorkerUrlMatch?.[0]).toBeTruthy()
+    const pdfWorkerRes = await rawRequest(baseUrl, pdfWorkerUrlMatch![0], {
+      headers: { 'Accept-Encoding': 'gzip' },
+    })
+    expect(pdfWorkerRes.status).toBe(200)
+    expect(pdfWorkerRes.headers['content-type']).toBe('application/javascript; charset=utf-8')
+    expect(pdfWorkerRes.headers['content-encoding']).toBe('gzip')
+    expect(pdfWorkerRes.headers['cache-control']).toBe('public, max-age=31536000, immutable')
 
     // Lazy 3D Hero bundle is servable in 1 single gzipped immutable request
     const heroUrlMatch = code.match(/\/hero-3d-studio\.bundle\.js\?v=[a-f0-9]{16}/)
@@ -287,9 +300,15 @@ describe('HTTP ES Module JS bundler, full static gzip & immutable versioned cach
     await writeFile(path.join(webDir, 'styles.css'), 'body { color: #111; }\n', 'utf8')
     const depFile = path.join(webDir, 'modules', 'greet.js')
     await writeFile(depFile, 'export const GREETING = "HELLO_DIST_V1";\n', 'utf8')
+    await mkdir(path.join(webDir, 'vendor', 'pdfjs'), { recursive: true })
+    await writeFile(
+      path.join(webDir, 'vendor', 'pdfjs', 'pdf.worker.min.mjs'),
+      'export const worker = "legacy-pdf-worker";\n',
+      'utf8',
+    )
     await writeFile(
       path.join(webDir, 'app.js'),
-      'import { GREETING } from "./modules/greet.js"; window.__G = GREETING;\n',
+      'import { GREETING } from "./modules/greet.js"; window.__G = GREETING; window.__PDF_W = "/vendor/pdfjs/pdf.worker.min.mjs";\n',
       'utf8',
     )
 
@@ -326,6 +345,8 @@ describe('HTTP ES Module JS bundler, full static gzip & immutable versioned cach
     expect(b1.status).toBe(200)
     expect(b1.headers['cache-control']).toBe('public, max-age=31536000, immutable')
     expect(b1.body.toString('utf8')).toContain('HELLO_DIST_V1')
+    expect(b1.body.toString('utf8')).toMatch(/["']\/vendor\/pdfjs\/pdf\.worker\.min\.mjs\?v=[a-f0-9]{16}["']/)
+    expect(b1.body.toString('utf8')).not.toMatch(/["']\/vendor\/pdfjs\/pdf\.worker\.min\.mjs["']/)
     expect(b1.body.toString('utf8')).toBe(
       await readFile(path.join(webDir, '.dist', 'app.bundle.js'), 'utf8'),
     )

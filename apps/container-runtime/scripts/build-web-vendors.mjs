@@ -261,8 +261,13 @@ async function main() {
     },
   })
 
-  // 3. Official PDF.js ESM core + worker (lazy-loaded only when a user opens a .pdf file)
-  const pdfjsBuildDir = path.join(repoRoot, 'node_modules', 'pdfjs-dist', 'build')
+  // 3. Official PDF.js legacy ESM core + worker (lazy-loaded only when a user opens a .pdf / Office preview)
+  // MUST use `legacy/build` (includes core-js polyfills for Map.prototype.getOrInsertComputed,
+  // WeakMap.prototype.getOrInsertComputed, Math.sumPrecise, Uint8Array.fromBase64, etc.).
+  // Non-legacy `build/` in pdfjs-dist@6.x requires Chrome/Edge >= 145, Firefox >= 144, Safari >= 26.2
+  // and throws `TypeError: ...getOrInsertComputed is not a function` on every `page.render()` in
+  // older Chromium/Safari/WeChat/360/QQ browsers.
+  const pdfjsBuildDir = path.join(repoRoot, 'node_modules', 'pdfjs-dist', 'legacy', 'build')
   const pdfCoreSrc = path.join(pdfjsBuildDir, 'pdf.min.mjs')
   const pdfWorkerSrc = path.join(pdfjsBuildDir, 'pdf.worker.min.mjs')
   const pdfCoreOut = path.join(pdfjsOutDir, 'pdf.min.mjs')
