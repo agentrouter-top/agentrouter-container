@@ -18,6 +18,27 @@ import {
   getExt,
   normalizeTextForMatch,
 } from './dom-utils.js'
+import {
+  SHEET_COL_MAX_PX,
+  SHEET_COL_MIN_PX,
+  SHEET_ROW_MAX_PX,
+  SHEET_ROW_MIN_PX,
+  SHEET_ZOOM_MAX,
+  SHEET_ZOOM_MIN,
+  attachColumnResizeHandle,
+  attachRowResizeHandle,
+  buildSheetColgroup,
+  clampNumber,
+  collectBannerText,
+  computeAutoFitColumnWidth,
+  computeInitialColumnWidths,
+  createCellDetailBar,
+  createSheetToolbarControls,
+  fmtCount,
+  normalizeSheetModel,
+  parseNumericCell,
+  setSafeCssVar,
+} from './sheet-interactions.js'
 import { renderUniversalMarkdown } from './readme-briefing.js'
 
 export { buildSectionMergeMap, detectSheetStructure }
@@ -34,49 +55,9 @@ export function columnIndexToExcelLetter(index) {
   return out
 }
 
-function parseNumericCell(val) {
-  const s = String(val ?? '').trim()
-  if (!s) return null
-  const cleaned = s.replace(/[¥￥$€£,，%\s]/g, '').replace(/−/g, '-')
-  if (!/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null
-  const num = Number(cleaned)
-  return Number.isFinite(num) ? num : null
-}
-
-function fmtCount(n) {
-  return Math.max(0, Number(n) || 0).toLocaleString('en-US')
-}
-
-function normalizeSheetModel(s, idx) {
-  const rows = Array.isArray(s?.rows) ? s.rows : []
-  const merges = Array.isArray(s?.merges) ? s.merges : []
-  const maxRowLen = rows.reduce((m, r) => Math.max(m, Array.isArray(r) ? r.length : 0), 0)
-  return {
-    name: s?.name || `工作表 ${idx + 1}`,
-    rows,
-    merges,
-    totalRows: Math.max(Number(s?.totalRows) || 0, rows.length),
-    totalCols: Math.max(Number(s?.totalCols) || 0, maxRowLen),
-  }
-}
-
-function collectBannerText(rows, startRow, endRow, colCount) {
-  const parts = []
-  for (let r = startRow; r <= endRow; r += 1) {
-    const row = rows[r]
-    if (!Array.isArray(row)) continue
-    const lim = Math.min(row.length, colCount)
-    for (let c = 0; c < lim; c += 1) {
-      const txt = String(row[c] ?? '').trim()
-      if (txt && !parts.includes(txt)) parts.push(txt)
-    }
-  }
-  return parts.join(' · ')
-}
-
 export async function mountV5SpreadsheetViewer(
   container,
-  { file, fetchBuffer, fetchText, sheets: preloadedSheets = null, downloadUrl = '#' } = {},
+  { file, fetchBuffer, fetchText, sheets: preloadedSheets = null, downloadUrl = '#', onShowToast = null } = {},
 ) {
   let destroyed = false
   let sheets = Array.isArray(preloadedSheets)
@@ -86,10 +67,32 @@ export async function mountV5SpreadsheetViewer(
   let selectedCell = { row: 0, col: 0 }
   let parseError = ''
   let wrapMode = 'wrap' // 'wrap' (default) | 'compact'
+  let sheetZoom = 1.0
+  let freezeCol1 = false
   let visibleBodyLimit = SHEET_ROW_CHUNK_SIZE
   let showAllCols = false
   let currentTableEl = null
+  let currentColgroup = null
+  let currentColWidths = []
   let currentStats = { totalRows: 0, totalCols: 0, visibleRows: 0, visibleCols: 0 }
+  const colWidthsBySheet = new Map()
+  const rowHeightsBySheet = new Map()
+  const activeInteractionCleanups = []
+  let syncStickyHeadersFn = null
+
+  function clearInteractionCleanups() {
+    while (activeInteractionCleanups.length > 0) {
+      try { activeInteractionCleanups.pop()?.() } catch { /* ignore */ }
+    }
+  }
+  function getSheetColWidthMap(idx) {
+    if (!colWidthsBySheet.has(idx)) colWidthsBySheet.set(idx, new Map())
+    return colWidthsBySheet.get(idx)
+  }
+  function getSheetRowHeightMap(idx) {
+    if (!rowHeightsBySheet.has(idx)) rowHeightsBySheet.set(idx, new Map())
+    return rowHeightsBySheet.get(idx)
+  }
 
   if (!sheets) {
     const ext = getExt(file?.filename || file?.path)
@@ -121,77 +124,76 @@ export async function mountV5SpreadsheetViewer(
   const shell = el('div', { className: 'v5-viewer-shell', dataset: { v5Viewer: 'spreadsheet' } })
   const indEl = el('span', { className: 'v5-vb-ind' })
 
-  const wrapBtn = el('button', {
-    type: 'button',
-    className: 'v5-z-btn is-active',
-    text: '自动换行',
-    'aria-pressed': 'true',
-    dataset: { sheetWrapMode: 'wrap' },
-    on: { click: () => setWrapMode('wrap') },
-  })
-  const compactBtn = el('button', {
-    type: 'button',
-    className: 'v5-z-btn',
-    text: '单行紧凑',
-    'aria-pressed': 'false',
-    dataset: { sheetWrapMode: 'compact' },
-    on: { click: () => setWrapMode('compact') },
-  })
-  const wrapToggle = el(
-    'div',
-    { className: 'v5-zoom-ctrl', role: 'group', 'aria-label': '单元格显示模式' },
-    wrapBtn,
-    compactBtn,
-  )
-
   function setWrapMode(nextMode) {
     wrapMode = nextMode === 'compact' ? 'compact' : 'wrap'
-    wrapBtn.classList.toggle('is-active', wrapMode === 'wrap')
-    wrapBtn.setAttribute('aria-pressed', wrapMode === 'wrap' ? 'true' : 'false')
-    compactBtn.classList.toggle('is-active', wrapMode === 'compact')
-    compactBtn.setAttribute('aria-pressed', wrapMode === 'compact' ? 'true' : 'false')
+    toolbarCtrls.syncWrapMode(wrapMode)
     if (currentTableEl) {
       currentTableEl.classList.toggle('is-compact', wrapMode === 'compact')
+      syncStickyHeadersFn?.()
     }
   }
 
+  function applySheetZoom(nextZoom) {
+    sheetZoom = Math.round(clampNumber(nextZoom, SHEET_ZOOM_MIN, SHEET_ZOOM_MAX) * 100) / 100
+    toolbarCtrls.syncZoom(sheetZoom)
+    if (currentTableEl) {
+      setSafeCssVar(currentTableEl, '--v5-sheet-zoom', sheetZoom)
+      currentColgroup?.applyWidths(currentTableEl, sheetZoom)
+      syncStickyHeadersFn?.()
+    }
+  }
+
+  function applyFreezeCol1(nextFreeze) {
+    freezeCol1 = Boolean(nextFreeze)
+    toolbarCtrls.syncFreeze(freezeCol1)
+    if (currentTableEl) currentTableEl.classList.toggle('is-freeze-col1', freezeCol1)
+  }
+
+  const toolbarCtrls = createSheetToolbarControls({
+    initialZoom: sheetZoom,
+    initialFreeze: freezeCol1,
+    initialWrapMode: wrapMode,
+    onZoomChange: applySheetZoom,
+    onToggleFreeze: applyFreezeCol1,
+    onWrapModeChange: setWrapMode,
+  })
+  const detailBar = createCellDetailBar({ onShowToast })
+
   const bar = el(
     'div',
-    { className: 'v5-viewer-bar' },
+    { className: 'v5-viewer-bar v5-sheet-viewer-bar' },
     el(
       'div',
       { className: 'v5-vb-left' },
       el('span', { className: 'v5-vb-file', text: file?.filename || '电子表格' }),
       el('span', { className: 'v5-vb-meta', text: `· ${Math.max(1, sheets.length)} 张工作表 · 只读预览` }),
     ),
-    el('div', { className: 'v5-vb-right' }, indEl, wrapToggle),
+    el('div', { className: 'v5-vb-right' }, indEl, toolbarCtrls.freezeBtn, toolbarCtrls.zoomCtrl, toolbarCtrls.wrapToggle),
   )
 
   const truncBannerHost = el('div', { className: 'v5-sheet-trunc-host' })
   const scrollWrap = el('div', { className: 'v5-sheet-scroll' })
   const tabsLeft = el('div', { className: 'v5-sheet-tabs-l', role: 'tablist', 'aria-label': '工作表标签' })
   const tabsRight = el('div', { className: 'v5-sheet-tabs-r' })
-  const card = el(
-    'div',
-    { className: 'v5-sheet-card' },
-    truncBannerHost,
-    scrollWrap,
-    el('div', { className: 'v5-sheet-foot-tabs' }, tabsLeft, tabsRight),
-  )
-  shell.append(bar, el('div', { className: 'v5-sheet-desk' }, card))
+  const card = el('div', { className: 'v5-sheet-card' }, truncBannerHost, scrollWrap, el('div', { className: 'v5-sheet-foot-tabs' }, tabsLeft, tabsRight))
+  shell.append(bar, detailBar.el, el('div', { className: 'v5-sheet-desk' }, card))
   container.replaceChildren(shell)
 
   let activeBodyRows = []
-  let activeBodyStart = 0
 
   function renderActiveSheet() {
     if (destroyed) return
+    clearInteractionCleanups()
+    syncStickyHeadersFn = null
     if (parseError || sheets.length === 0) {
       indEl.textContent = '无法预览'
       truncBannerHost.replaceChildren()
       tabsLeft.replaceChildren()
       tabsRight.replaceChildren()
+      detailBar.update({ cellRef: '—', text: '' })
       currentTableEl = null
+      currentColgroup = null
+      currentColWidths = []
       scrollWrap.replaceChildren(
         el(
           'div',
@@ -217,61 +219,34 @@ export async function mountV5SpreadsheetViewer(
     const struct = detectSheetStructure(rawRows, merges, totalCols)
     const allBodyRows = rawRows.slice(struct.bodyStart)
     activeBodyRows = allBodyRows
-    activeBodyStart = struct.bodyStart
 
     const shownBodyCount = Math.min(allBodyRows.length, visibleBodyLimit)
     const shownBodyRows = allBodyRows.slice(0, shownBodyCount)
     const isRowTruncated = shownBodyCount < allBodyRows.length
     const isColTruncated = !showAllCols && totalCols > DEFAULT_VISIBLE_COLS
     const shownTotalRows = Math.min(totalRows, struct.bodyStart + shownBodyCount)
+    currentStats = { totalRows, totalCols, visibleRows: shownTotalRows, visibleCols }
 
-    currentStats = {
-      totalRows,
-      totalCols,
-      visibleRows: shownTotalRows,
-      visibleCols,
-    }
-
-    if (isRowTruncated && isColTruncated) {
-      indEl.textContent = `已显示 ${fmtCount(shownTotalRows)} / ${fmtCount(totalRows)} 行 × ${fmtCount(visibleCols)} / ${fmtCount(totalCols)} 列`
-    } else if (isRowTruncated) {
-      indEl.textContent = `已显示 ${fmtCount(shownTotalRows)} / ${fmtCount(totalRows)} 行 × ${fmtCount(totalCols)} 列`
-    } else if (isColTruncated) {
-      indEl.textContent = `共 ${fmtCount(totalRows)} 行 × 已显示 ${fmtCount(visibleCols)} / ${fmtCount(totalCols)} 列`
-    } else {
-      indEl.textContent = `共 ${fmtCount(totalRows)} 行 × ${fmtCount(totalCols)} 列`
-    }
+    indEl.textContent = isRowTruncated && isColTruncated
+      ? `已显示 ${fmtCount(shownTotalRows)} / ${fmtCount(totalRows)} 行 × ${fmtCount(visibleCols)} / ${fmtCount(totalCols)} 列`
+      : isRowTruncated
+        ? `已显示 ${fmtCount(shownTotalRows)} / ${fmtCount(totalRows)} 行 × ${fmtCount(totalCols)} 列`
+        : isColTruncated
+          ? `共 ${fmtCount(totalRows)} 行 × 已显示 ${fmtCount(visibleCols)} / ${fmtCount(totalCols)} 列`
+          : `共 ${fmtCount(totalRows)} 行 × ${fmtCount(totalCols)} 列`
 
     if (isColTruncated || isRowTruncated) {
       const notices = []
-      if (isColTruncated) {
-        notices.push(`当前默认展示前 ${fmtCount(visibleCols)} 列（共 ${fmtCount(totalCols)} 列）`)
-      }
-      if (isRowTruncated) {
-        notices.push(`当前已加载前 ${fmtCount(shownTotalRows)} / ${fmtCount(totalRows)} 行，可在表尾继续加载`)
-      }
+      if (isColTruncated) notices.push(`当前默认展示前 ${fmtCount(visibleCols)} 列（共 ${fmtCount(totalCols)} 列）`)
+      if (isRowTruncated) notices.push(`当前已加载前 ${fmtCount(shownTotalRows)} / ${fmtCount(totalRows)} 行，可在表尾继续加载`)
       const expandColsBtn = isColTruncated
         ? el('button', {
-            type: 'button',
-            className: 'v5-hairline-btn',
-            text: `展开全部列 (${fmtCount(totalCols)})`,
+            type: 'button', className: 'v5-hairline-btn', text: `展开全部列 (${fmtCount(totalCols)})`,
             dataset: { sheetAction: 'expand-cols' },
-            on: {
-              click: () => {
-                showAllCols = true
-                renderActiveSheet()
-              },
-            },
+            on: { click: () => { showAllCols = true; renderActiveSheet() } },
           })
         : null
-      truncBannerHost.replaceChildren(
-        el(
-          'div',
-          { className: 'v5-sheet-trunc-banner', role: 'status' },
-          el('span', { text: notices.join(' · ') }),
-          expandColsBtn,
-        ),
-      )
+      truncBannerHost.replaceChildren(el('div', { className: 'v5-sheet-trunc-banner', role: 'status' }, el('span', { text: notices.join(' · ') }), expandColsBtn))
     } else {
       truncBannerHost.replaceChildren()
     }
@@ -291,17 +266,51 @@ export async function mountV5SpreadsheetViewer(
       if (nonEmpty > 0 && numHits >= Math.ceil(nonEmpty * 0.6)) numericCols.add(c)
     }
 
-    const table = el('table', { className: `v5-sheet-table${wrapMode === 'compact' ? ' is-compact' : ''}` })
+    const savedColMap = getSheetColWidthMap(activeSheetIdx)
+    const savedRowMap = getSheetRowHeightMap(activeSheetIdx)
+    currentColWidths = computeInitialColumnWidths(visibleCols, rawRows, struct, savedColMap)
+
+    const tableCls = ['v5-sheet-table', 'has-col-widths']
+    if (wrapMode === 'compact') tableCls.push('is-compact')
+    if (freezeCol1) tableCls.push('is-freeze-col1')
+    const table = el('table', { className: tableCls.join(' ') })
     currentTableEl = table
+
+    const colgroup = buildSheetColgroup({ visibleCols, colWidths: currentColWidths, zoom: sheetZoom })
+    currentColgroup = colgroup
+    colgroup.applyWidths(table, sheetZoom)
+    table.appendChild(colgroup.colgroupEl)
+
+    const setColWidth = (colIdx, nextW) => {
+      const clamped = Math.round(clampNumber(nextW, SHEET_COL_MIN_PX, SHEET_COL_MAX_PX))
+      currentColWidths[colIdx] = clamped
+      savedColMap.set(colIdx, clamped)
+      colgroup.applyWidths(table, sheetZoom)
+      syncStickyHeadersFn?.()
+    }
+    const autoFitCol = (colIdx) => {
+      const fitW = computeAutoFitColumnWidth(colIdx, rawRows, struct)
+      setColWidth(colIdx, fitW)
+    }
 
     const thead = el('thead')
     const letterTr = el('tr', { className: 'v5-sheet-col-letters' }, el('th', { className: 'v5-row-corner', text: '' }))
     const letterThs = []
     for (let c = 0; c < visibleCols; c += 1) {
+      const colLetter = columnIndexToExcelLetter(c)
       const th = el('th', {
         className: c === selectedCell.col ? 'is-col-active' : '',
-        text: columnIndexToExcelLetter(c),
         dataset: { colIdx: String(c) },
+      }, colLetter)
+      attachColumnResizeHandle({
+        th,
+        colIdx: c,
+        colLetter,
+        getColWidth: (idx) => currentColWidths[idx] || 110,
+        setColWidth,
+        getZoom: () => sheetZoom,
+        onAutoFit: autoFitCol,
+        registerCleanup: (fn) => activeInteractionCleanups.push(fn),
       })
       letterThs.push(th)
       letterTr.appendChild(th)
@@ -349,6 +358,12 @@ export async function mountV5SpreadsheetViewer(
             className: numericCols.has(c) && (!span || span.colspan === 1) ? 'is-num' : '',
             text: title,
             title,
+            dataset: { headerCol: String(c), headerRow: String(r) },
+            on: {
+              click: () => {
+                detailBar.update({ cellRef: `${columnIndexToExcelLetter(c)}${r + 1}`, text: title })
+              },
+            },
           }
           if (span && span.rowspan > 1) attrs.rowspan = String(span.rowspan)
           if (span && span.colspan > 1) attrs.colspan = String(span.colspan)
@@ -381,7 +396,9 @@ export async function mountV5SpreadsheetViewer(
 
       const excelRowNum = struct.bodyStart + rowIdx + 1
       const cellRef = `${columnIndexToExcelLetter(colIdx)}${excelRowNum}`
-      const cellVal = String(allBodyRows[rowIdx]?.[colIdx] ?? '').trim()
+      const rawCellVal = String(allBodyRows[rowIdx]?.[colIdx] ?? '')
+      const cellVal = rawCellVal.trim()
+      detailBar.update({ cellRef, text: rawCellVal })
       let colSum = 0
       let colNumCount = 0
       for (const r of allBodyRows) {
@@ -404,15 +421,44 @@ export async function mountV5SpreadsheetViewer(
       tabsRight.replaceChildren(el('span', { text: parts.join(' · ') }))
     }
 
+    const setRowHeight = (rIdx, nextH, trNode) => {
+      const clamped = Math.round(clampNumber(nextH, SHEET_ROW_MIN_PX, SHEET_ROW_MAX_PX))
+      savedRowMap.set(rIdx, clamped)
+      if (trNode) {
+        trNode.style.height = `${clamped}px`
+        trNode.classList.add('has-custom-height')
+      }
+    }
+    const resetRowHeight = (rIdx, trNode) => {
+      savedRowMap.delete(rIdx)
+      if (trNode) {
+        trNode.style.height = 'auto'
+        trNode.classList.remove('has-custom-height')
+      }
+    }
+
     const bodyFrag = document.createDocumentFragment()
     for (let rIdx = 0; rIdx < shownBodyRows.length; rIdx += 1) {
       const globalRow = struct.bodyStart + rIdx
       const row = shownBodyRows[rIdx]
+      const savedH = savedRowMap.get(rIdx)
       const tr = el('tr', {
-        className: rIdx === selectedCell.row ? 'is-row-sel' : '',
+        className: `${rIdx === selectedCell.row ? 'is-row-sel' : ''}${savedH ? ' has-custom-height' : ''}`.trim(),
         dataset: { sheetRow: String(rIdx) },
+        ...(savedH ? { style: { height: `${savedH}px` } } : {}),
       })
-      tr.appendChild(el('td', { className: 'v5-row-num', text: String(globalRow + 1) }))
+      const rowNumTd = el('td', { className: 'v5-row-num' }, String(globalRow + 1))
+      attachRowResizeHandle({
+        rowNumTd,
+        tr,
+        rowIdx: rIdx,
+        excelRow: globalRow + 1,
+        getRowHeight: (idx) => savedRowMap.get(idx) || 0,
+        setRowHeight,
+        resetRowHeight,
+        registerCleanup: (fn) => activeInteractionCleanups.push(fn),
+      })
+      tr.appendChild(rowNumTd)
       for (let c = 0; c < visibleCols; c += 1) {
         const key = `${globalRow},${c}`
         if (bodyMerge.covered.has(key)) continue
@@ -440,29 +486,18 @@ export async function mountV5SpreadsheetViewer(
     table.appendChild(tbody)
 
     const moreBar = isRowTruncated
-      ? (() => {
-          const remaining = allBodyRows.length - shownBodyCount
-          const nextStep = Math.min(SHEET_ROW_CHUNK_SIZE, remaining)
-          return el(
-            'div',
-            { className: 'v5-sheet-more-bar' },
-            el('span', {
-              text: `已显示 ${fmtCount(shownTotalRows)} / ${fmtCount(totalRows)} 行（剩余 ${fmtCount(remaining)} 行）`,
-            }),
-            el('button', {
-              type: 'button',
-              className: 'v5-hairline-btn',
-              text: `+ 加载更多行 (+${fmtCount(nextStep)})`,
-              dataset: { sheetAction: 'load-more-rows' },
-              on: {
-                click: () => {
-                  visibleBodyLimit += SHEET_ROW_CHUNK_SIZE
-                  renderActiveSheet()
-                },
-              },
-            }),
-          )
-        })()
+      ? el(
+          'div',
+          { className: 'v5-sheet-more-bar' },
+          el('span', { text: `已显示 ${fmtCount(shownTotalRows)} / ${fmtCount(totalRows)} 行（剩余 ${fmtCount(allBodyRows.length - shownBodyCount)} 行）` }),
+          el('button', {
+            type: 'button',
+            className: 'v5-hairline-btn',
+            text: `+ 加载更多行 (+${fmtCount(Math.min(SHEET_ROW_CHUNK_SIZE, allBodyRows.length - shownBodyCount))})`,
+            dataset: { sheetAction: 'load-more-rows' },
+            on: { click: () => { visibleBodyLimit += SHEET_ROW_CHUNK_SIZE; renderActiveSheet() } },
+          }),
+        )
       : null
 
     if (moreBar) scrollWrap.replaceChildren(table, moreBar)
@@ -472,38 +507,27 @@ export async function mountV5SpreadsheetViewer(
     if (typeof scrollWrap.scrollLeft === 'number') scrollWrap.scrollLeft = prevScrollLeft
 
     // Compute exact dynamic sticky top offsets for multi-row / wrapped <thead> headers in real browsers
-    if (headerRowEls.length > 0 && typeof requestAnimationFrame === 'function') {
+    syncStickyHeadersFn = () => {
+      if (headerRowEls.length === 0 || typeof requestAnimationFrame !== 'function') return
       requestAnimationFrame(() => {
         if (destroyed || !letterTr.offsetHeight) return
         let offsetTop = letterTr.offsetHeight
         for (const hTr of headerRowEls) {
-          for (const th of Array.from(hTr.querySelectorAll('th'))) {
-            th.style.top = `${offsetTop}px`
-          }
+          for (const th of Array.from(hTr.querySelectorAll('th'))) th.style.top = `${offsetTop}px`
           offsetTop += hTr.offsetHeight || 34
         }
       })
     }
+    syncStickyHeadersFn()
 
     tabsLeft.replaceChildren()
     sheets.forEach((sheetItem, idx) => {
       tabsLeft.appendChild(
         el('button', {
-          type: 'button',
-          role: 'tab',
-          'aria-selected': idx === activeSheetIdx ? 'true' : 'false',
+          type: 'button', role: 'tab', 'aria-selected': idx === activeSheetIdx ? 'true' : 'false',
           className: `v5-sheet-tab-btn${idx === activeSheetIdx ? ' is-active' : ''}`,
-          text: sheetItem.name,
-          dataset: { sheetIdx: String(idx) },
-          on: {
-            click: () => {
-              activeSheetIdx = idx
-              selectedCell = { row: 0, col: 0 }
-              visibleBodyLimit = SHEET_ROW_CHUNK_SIZE
-              showAllCols = false
-              renderActiveSheet()
-            },
-          },
+          text: sheetItem.name, dataset: { sheetIdx: String(idx) },
+          on: { click: () => { activeSheetIdx = idx; selectedCell = { row: 0, col: 0 }; visibleBodyLimit = SHEET_ROW_CHUNK_SIZE; showAllCols = false; renderActiveSheet() } },
         }),
       )
     })
@@ -514,6 +538,7 @@ export async function mountV5SpreadsheetViewer(
         Math.min(selectedCell.col, visibleCols - 1),
       )
     } else {
+      detailBar.update({ cellRef: '—', text: '' })
       tabsRight.replaceChildren(el('span', { text: 'COUNT 0' }))
     }
   }
@@ -526,6 +551,13 @@ export async function mountV5SpreadsheetViewer(
     getActiveSheetIndex: () => activeSheetIdx,
     getSelectedCell: () => ({ ...selectedCell }),
     getWrapMode: () => wrapMode,
+    getZoom: () => sheetZoom,
+    setZoom: (z) => applySheetZoom(z),
+    isFreezeCol1: () => freezeCol1,
+    setFreezeCol1: (next) => applyFreezeCol1(next),
+    getColumnWidth: (colIdx) => currentColWidths[colIdx] ?? null,
+    getRowHeight: (rowIdx) => getSheetRowHeightMap(activeSheetIdx).get(rowIdx) ?? null,
+    getDetailBarState: () => detailBar.getCurrent(),
     getStats: () => ({ ...currentStats }),
     focusTarget({ section = null, highlight = null } = {}) {
       const needle = normalizeTextForMatch(highlight || section)
@@ -557,6 +589,8 @@ export async function mountV5SpreadsheetViewer(
     },
     destroy() {
       destroyed = true
+      clearInteractionCleanups()
+      detailBar.destroy()
     },
   }
 }
@@ -627,20 +661,8 @@ export async function mountV5CodeMarkdownViewer(
     ? el(
         'div',
         { className: 'v5-zoom-ctrl', role: 'tablist', 'aria-label': '阅读与源码切换' },
-        el('button', {
-          type: 'button',
-          className: 'v5-z-btn is-active',
-          text: '排版阅读',
-          dataset: { readerMode: 'prose' },
-          on: { click: () => { mode = 'prose'; renderBody() } },
-        }),
-        el('button', {
-          type: 'button',
-          className: 'v5-z-btn',
-          text: '源码',
-          dataset: { readerMode: 'code' },
-          on: { click: () => { mode = 'code'; renderBody() } },
-        }),
+        el('button', { type: 'button', className: 'v5-z-btn is-active', text: '排版阅读', dataset: { readerMode: 'prose' }, on: { click: () => { mode = 'prose'; renderBody() } } }),
+        el('button', { type: 'button', className: 'v5-z-btn', text: '源码', dataset: { readerMode: 'code' }, on: { click: () => { mode = 'code'; renderBody() } } }),
       )
     : null
 
