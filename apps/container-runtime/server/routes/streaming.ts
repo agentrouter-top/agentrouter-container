@@ -49,6 +49,7 @@ export function openSseStream(
   res.write(`event: server_hello\ndata: ${JSON.stringify({ projectId, buildHash })}\n\n`)
 
   let lastSentSeq = Math.max(0, initialAfterSeq)
+  let initialSynced = false
   let closed = false
   let draining = false
   let drainRequested = false
@@ -137,6 +138,12 @@ export function openSseStream(
           lastSentSeq = page.lastSeq
         }
         if (!page.hasMore && !drainRequested) {
+          if (!initialSynced && !closed) {
+            initialSynced = true
+            writeSseFrame(
+              `event: sse_synced\ndata: ${JSON.stringify({ projectId, lastSeq: lastSentSeq })}\n\n`,
+            )
+          }
           break
         }
       }

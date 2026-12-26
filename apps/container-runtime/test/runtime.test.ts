@@ -16,6 +16,8 @@ import { createContainerRuntimeServer } from '../server/http.ts'
 import { startContainerRuntime } from '../server/index.ts'
 import { SandboxStorage } from '../server/storage.ts'
 import { ContainerStore } from '../server/store.ts'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { computeFrontdeskWaiting } from '../web/modules/state.js'
 
 interface TestDatabase {
   databaseUrl: string
@@ -1281,6 +1283,467 @@ describe('container-runtime persistent PostgreSQL + real Agent Bridge MCP E2E', 
 
       const backslashTraversalRes = await fetch(`${baseUrl}/assets/..%5c..%5cserver/http.ts`)
       expect(backslashTraversalRes.status).toBe(403)
+    },
+  )
+
+  it(
+    'hydrates a 1,500-event project (1,100 intermediate turn_traces + 60 chat turns) in 1 compacted call with true lastEventSeq, 0 SSE replay frames, beforeSeq pagination, and Cache-Control hygiene',
+    { timeout: 30_000 },
+    async () => {
+      const db = await createTestDatabase()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-hydration-1500-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        AUTH_MODE: 'dev_header',
+        BRIDGE_TOKEN: 'ar_brg_hydration_test',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        SSE_POLL_INTERVAL_MS: '200',
+      })
+      cleanups.push(() => runtime.close())
+      const baseUrl = runtime.baseUrl
+
+      // Sign in customer & create project
+      const signInRes = await fetch(`${baseUrl}/api/container/v1/auth/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subject: 'usr_hydration_test', name: 'Hydration Tester' }),
+      })
+      expect(signInRes.status).toBe(200)
+      const sessionCookie = (signInRes.headers.get('set-cookie') ?? '').split(';')[0]!
+      const authHeaders = { Cookie: sessionCookie }
+
+      const createRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '1500 Event Compacted Hydration Project' }),
+      })
+      expect(createRes.status).toBe(201)
+      const created = (await createRes.json()) as { project: { id: string } }
+      const projectId = created.project.id
+
+      // Seed exactly 1,500 realistic events spanning 6 hours (09:00Z..15:00Z), ending idle:
+      // - 30 customer + 30 agent chat turns (60 text events)
+      // - 1,100 intermediate + final turn_trace snapshots across 30 distinct dispatchIds
+      // - 150 superseded coordinator_receipt / subagent_tree / tool_activity rows
+      // - 100 background_tasks snapshots (latest done)
+      // - 50 swarm_snapshot snapshots (latest postCount=50)
+      // - 40 substantive non-chat events (milestone, file_updated, card, card_response, canvas_focus, feedback)
+      // Total = 60 + 1100 + 150 + 100 + 50 + 40 = 1,500 rows
+      const baseEpochMs = Date.parse('2026-12-26T09:00:00.000Z')
+      const rowsToInsert: Array<{
+        id: string
+        actorRole: string
+        actorId: string
+        actorMeta: Record<string, unknown>
+        payload: Record<string, unknown>
+        createdAt: Date
+      }> = []
+
+      let idx = 0
+      const pushRow = (
+        actorRole: string,
+        actorId: string,
+        payload: Record<string, unknown>,
+        actorMeta: Record<string, unknown> = {},
+      ) => {
+        idx += 1
+        rowsToInsert.push({
+          id: `evt_hyd_${String(idx).padStart(4, '0')}`,
+          actorRole,
+          actorId,
+          actorMeta,
+          payload,
+          createdAt: new Date(baseEpochMs + idx * 14_400), // ~6h span across 1,500 events
+        })
+      }
+
+      // Distribute 30 turns cleanly across the 6-hour timeline
+      // Per turn (30 turns):
+      // - 1 customer text (30)
+      // - 2 coordinator_receipt + 2 tool_activity + 1 subagent_tree (150)
+      // - 36 or 37 turn_trace snapshots per dispatchId (total 1,100: 20 turns * 37 + 10 turns * 36 = 1100)
+      // - 3 or 4 background_tasks (total 100: 10 turns * 4 + 20 turns * 3 = 100)
+      // - 1 or 2 swarm_snapshot (total 50: 20 turns * 2 + 10 turns * 1 = 50)
+      // - 1 or 2 substantive non-chat events (total 40: 10 turns * 2 + 20 turns * 1 = 40)
+      // - 1 agent text reply (30) -> turn ends settled & idle!
+      let bgCount = 0
+      let swCount = 0
+      let subCount = 0
+      for (let turn = 1; turn <= 30; turn += 1) {
+        const dispatchId = `trace_frontdesk_turn_${String(turn).padStart(2, '0')}`
+        pushRow('customer', 'usr_hydration_test', {
+          kind: 'text',
+          body: `Customer turn #${turn} question`,
+          format: 'plain',
+          attachments: [],
+        })
+
+        // Superseded ephemeral telemetry (5 per turn = 150)
+        pushRow('agent', 'frontdesk', { kind: 'coordinator_receipt', stage: 'received', summary: `Turn ${turn} rx` })
+        pushRow('agent', 'frontdesk', { kind: 'coordinator_receipt', stage: 'triaging', summary: `Turn ${turn} triage` })
+        pushRow('agent', 'frontdesk', {
+          kind: 'team_activity',
+          agentRole: 'tech_writer',
+          status: 'working',
+          taskType: 'tool_activity',
+          dispatchId: `ta_${turn}_1`,
+          summary: `Tool pulse ${turn}.1`,
+        })
+        pushRow('agent', 'frontdesk', {
+          kind: 'team_activity',
+          agentRole: 'tech_writer',
+          status: 'working',
+          taskType: 'tool_activity',
+          dispatchId: `ta_${turn}_2`,
+          summary: `Tool pulse ${turn}.2`,
+        })
+        pushRow('agent', 'frontdesk', {
+          kind: 'subagent_tree',
+          rootConversationId: `conv_${turn}`,
+          tier: 'summary',
+          totalNodes: 2,
+          truncated: false,
+          nodes: [],
+        })
+
+        // Intermediate + final turn_trace snapshots (1,100 total across 30 dispatchIds)
+        const traceSteps = turn <= 20 ? 37 : 36
+        for (let step = 1; step <= traceSteps; step += 1) {
+          const isFinal = step === traceSteps
+          pushRow(
+            'agent',
+            'frontdesk',
+            {
+              kind: 'team_activity',
+              agentRole: 'coordinator',
+              agentLabel: '交付统筹',
+              status: isFinal ? 'done' : 'working',
+              dispatchId,
+              waveId: `wave_${turn}`,
+              taskType: 'turn_trace',
+              lane: 'frontdesk',
+              summary: JSON.stringify({
+                v: 1,
+                turnKey: `turn_${turn}`,
+                stats: { total: step, read: step, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+                rows: [
+                  {
+                    id: `r_${turn}_${step}`,
+                    kind: 'read',
+                    status: isFinal ? 'done' : 'running',
+                    verb: isFinal ? '查阅了文件' : '正在查阅文件',
+                    summary: `doc_${turn}_step_${step}.md`,
+                  },
+                ],
+              }),
+            },
+            { dispatchId, waveId: `wave_${turn}`, agentRole: 'coordinator' },
+          )
+        }
+
+        // background_tasks snapshots (100 total)
+        const bgSteps = turn <= 10 ? 4 : 3
+        for (let b = 1; b <= bgSteps; b += 1) {
+          bgCount += 1
+          const isLastOverall = bgCount === 100
+          pushRow('agent', 'frontdesk', {
+            kind: 'team_activity',
+            agentRole: 'coordinator',
+            status: isLastOverall ? 'done' : 'working',
+            dispatchId: `bg_turn_${turn}`,
+            taskType: 'background_tasks',
+            summary: JSON.stringify({
+              tasks: [
+                {
+                  taskId: 'tech_writer',
+                  dispatchId: `dsp_tw_${turn}`,
+                  primitive: 'agent',
+                  name: '技术主笔',
+                  state: isLastOverall ? 'done' : 'running',
+                  actionVerb: isLastOverall ? '已完成' : '撰写修订中…',
+                  startedAt: new Date(baseEpochMs + idx * 14_400).toISOString(),
+                  updatedAt: new Date(baseEpochMs + idx * 14_400 + 30_000).toISOString(),
+                },
+              ],
+            }),
+          })
+        }
+
+        // swarm_snapshot snapshots (50 total)
+        const swSteps = turn <= 20 ? 2 : 1
+        for (let s = 1; s <= swSteps; s += 1) {
+          swCount += 1
+          pushRow('agent', 'frontdesk', {
+            kind: 'team_activity',
+            agentRole: 'coordinator',
+            status: swCount === 50 ? 'done' : 'working',
+            dispatchId: 'swarm_snap_main',
+            taskType: 'swarm_snapshot',
+            summary: JSON.stringify({
+              swarmId: 'swarm_main',
+              title: '专家协作组',
+              postCount: swCount,
+              overview: { percent: Math.min(100, swCount * 2), doneMilestones: swCount, totalMilestones: 50, streams: [] },
+              roster: [],
+              posts: [],
+            }),
+          })
+        }
+
+        // Substantive non-chat events (40 total)
+        const subSteps = turn <= 10 ? 2 : 1
+        for (let k = 1; k <= subSteps; k += 1) {
+          subCount += 1
+          if (subCount % 4 === 1) {
+            pushRow('agent', 'frontdesk', {
+              kind: 'file_updated',
+              fileId: `fil_sub_${subCount}`,
+              filename: `deliverable_${subCount}.md`,
+              area: 'deliverables',
+              version: `v${subCount}`,
+            })
+          } else if (subCount % 4 === 2) {
+            pushRow('agent', 'frontdesk', {
+              kind: 'milestone',
+              stageId: `stage_${subCount}`,
+              label: `Milestone ${subCount}`,
+              status: 'completed',
+            })
+          } else if (subCount % 4 === 3) {
+            pushRow('agent', 'frontdesk', {
+              kind: 'team_activity',
+              agentRole: 'coordinator',
+              status: 'done',
+              taskType: 'canvas_focus',
+              dispatchId: `cf_${subCount}`,
+              summary: `Opened file ${subCount}`,
+            })
+          } else {
+            pushRow('agent', 'frontdesk', {
+              kind: 'team_activity',
+              agentRole: 'coordinator',
+              status: 'done',
+              taskType: 'feedback',
+              dispatchId: `fb_${subCount}`,
+              summary: `Feedback ${subCount}`,
+            })
+          }
+        }
+
+        // Final agent reply for this turn
+        pushRow('agent', 'frontdesk', {
+          kind: 'text',
+          body: `Agent reply for turn #${turn}`,
+          format: 'markdown',
+          attachments: [],
+        })
+      }
+
+      expect(rowsToInsert).toHaveLength(1500)
+
+      await withTransaction(runtime.store.pool, async (client) => {
+        for (const r of rowsToInsert) {
+          await client.query(
+            `INSERT INTO project_events (
+               id, project_id, actor_role, actor_id, actor_name, actor_meta, payload, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)`,
+            [
+              r.id,
+              projectId,
+              r.actorRole,
+              r.actorId,
+              null,
+              JSON.stringify(r.actorMeta),
+              JSON.stringify(r.payload),
+              r.createdAt.toISOString(),
+            ],
+          )
+        }
+        const maxSeqRes = await client.query(
+          `SELECT MAX(seq)::bigint AS max_seq FROM project_events WHERE project_id = $1`,
+          [projectId],
+        )
+        const trueMaxSeq = Number(maxSeqRes.rows[0]!.max_seq)
+        await client.query(
+          `UPDATE projects
+           SET last_event_seq = $2,
+               studio_status = $3::jsonb,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [
+            projectId,
+            trueMaxSeq,
+            JSON.stringify({ state: 'idle', taskType: null, summary: 'All turns settled', updatedAt: '2026-12-26T15:00:00.000Z' }),
+          ],
+        )
+      })
+
+      // 1. Hydrate via BOTH canonical GET /api/container/v1/projects/:id and /api/projects/:id alias
+      // (Sequential requests because PGLiteSocketServer is single-connection in local test runs)
+      const detailRes = await fetch(`${baseUrl}/api/container/v1/projects/${projectId}`, {
+        headers: authHeaders,
+      })
+      const aliasRes = await fetch(`${baseUrl}/api/projects/${projectId}`, {
+        headers: authHeaders,
+      })
+      expect(detailRes.status).toBe(200)
+      expect(aliasRes.status).toBe(200)
+      expect(detailRes.headers.get('cache-control')).toBe('private, no-store')
+      expect(aliasRes.headers.get('cache-control')).toBe('private, no-store')
+
+      const detail = (await detailRes.json()) as {
+        project: { id: string; lastEventSeq: number; studioStatus?: { state: string } }
+        events: Array<{ seq: number; actor: { role: string }; payload: Record<string, unknown> }>
+        lastEventSeq: number
+        hasOlderEvents: boolean
+        oldestLoadedSeq: number | null
+      }
+      const aliasDetail = (await aliasRes.json()) as typeof detail
+      expect(aliasDetail.events.length).toBe(detail.events.length)
+      expect(aliasDetail.lastEventSeq).toBe(detail.lastEventSeq)
+
+      // Exact compacted counts: 60 text + 40 substantive non-chat + 30 final turn_traces + 1 bg_tasks + 1 swarm_snapshot = 132 rows!
+      expect(detail.lastEventSeq).toBe(1500)
+      expect(detail.project.lastEventSeq).toBe(1500)
+      expect(detail.events.length).toBe(132)
+      expect(detail.hasOlderEvents).toBe(false)
+      expect(detail.oldestLoadedSeq).toBe(detail.events[0]!.seq)
+
+      // Strictly sorted seq ASC
+      for (let i = 1; i < detail.events.length; i += 1) {
+        expect(detail.events[i]!.seq).toBeGreaterThan(detail.events[i - 1]!.seq)
+      }
+
+      // ALL 60 chat turns (turn #1 through turn #30) preserved intact!
+      const textEvents = detail.events.filter((e) => e.payload.kind === 'text')
+      expect(textEvents).toHaveLength(60)
+      expect(textEvents[0]!.payload.body).toBe('Customer turn #1 question')
+      expect(textEvents[textEvents.length - 1]!.payload.body).toBe('Agent reply for turn #30')
+
+      // Only 30 final 'done' turn_trace rows (ZERO intermediate 'working' snapshots!)
+      const turnTraces = detail.events.filter(
+        (e) => e.payload.kind === 'team_activity' && e.payload.taskType === 'turn_trace',
+      )
+      expect(turnTraces).toHaveLength(30)
+      expect(turnTraces.every((t) => t.payload.status === 'done')).toBe(true)
+
+      // Only latest 1 background_tasks (done) & latest 1 swarm_snapshot (postCount=50)
+      const bgEvents = detail.events.filter(
+        (e) => e.payload.kind === 'team_activity' && e.payload.taskType === 'background_tasks',
+      )
+      expect(bgEvents).toHaveLength(1)
+      expect(bgEvents[0]!.payload.status).toBe('done')
+
+      const swEvents = detail.events.filter(
+        (e) => e.payload.kind === 'team_activity' && e.payload.taskType === 'swarm_snapshot',
+      )
+      expect(swEvents).toHaveLength(1)
+      expect(JSON.parse(String(swEvents[0]!.payload.summary)).postCount).toBe(50)
+
+      // ZERO superseded coordinator_receipt / subagent_tree / tool_activity rows!
+      expect(detail.events.filter((e) => e.payload.kind === 'coordinator_receipt')).toHaveLength(0)
+      expect(detail.events.filter((e) => e.payload.kind === 'subagent_tree')).toHaveLength(0)
+      expect(
+        detail.events.filter(
+          (e) => e.payload.kind === 'team_activity' && e.payload.taskType === 'tool_activity',
+        ),
+      ).toHaveLength(0)
+
+      // Client waiting heuristic sees final settled agent reply -> awaitingFrontdesk = false!
+      expect(computeFrontdeskWaiting(detail.events, false, detail.project)).toBe(false)
+
+      // 2. Existing raw ASC getEvents({ afterSeq, limit }) remains 100% untouched!
+      const rawAscRes = await fetch(
+        `${baseUrl}/api/container/v1/projects/${projectId}/events?afterSeq=0&limit=50`,
+        { headers: authHeaders },
+      )
+      expect(rawAscRes.status).toBe(200)
+      expect(rawAscRes.headers.get('cache-control')).toBe('private, no-store')
+      const rawAsc = (await rawAscRes.json()) as { events: Array<{ seq: number }>; hasMore: boolean; lastSeq: number }
+      expect(rawAsc.events).toHaveLength(50)
+      expect(rawAsc.events[0]!.seq).toBe(1)
+      expect(rawAsc.events[49]!.seq).toBe(50)
+      expect(rawAsc.hasMore).toBe(true)
+      expect(rawAsc.lastSeq).toBe(50)
+
+      // 3. Optional beforeSeq pagination returns older compacted events strictly < beforeSeq in seq ASC
+      const midSeq = detail.events[Math.floor(detail.events.length / 2)]!.seq
+      const olderRes = await fetch(
+        `${baseUrl}/api/container/v1/projects/${projectId}/events?beforeSeq=${midSeq}&limit=20`,
+        { headers: authHeaders },
+      )
+      expect(olderRes.status).toBe(200)
+      const older = (await olderRes.json()) as {
+        events: Array<{ seq: number }>
+        hasOlderEvents: boolean
+        oldestLoadedSeq: number | null
+        lastEventSeq: number
+      }
+      expect(older.events).toHaveLength(20)
+      expect(older.events.every((e) => e.seq < midSeq)).toBe(true)
+      for (let i = 1; i < older.events.length; i += 1) {
+        expect(older.events[i]!.seq).toBeGreaterThan(older.events[i - 1]!.seq)
+      }
+      expect(older.hasOlderEvents).toBe(true)
+      expect(older.oldestLoadedSeq).toBe(older.events[0]!.seq)
+      expect(older.lastEventSeq).toBe(1500)
+
+      // 4. SSE opened at true tail (afterSeq=1500) emits server_hello + sse_synced with 0 historical project_event replay frames!
+      const sseTailRes = await fetch(
+        `${baseUrl}/api/container/v1/projects/${projectId}/events/stream?afterSeq=${detail.lastEventSeq}`,
+        { headers: authHeaders },
+      )
+      expect(sseTailRes.status).toBe(200)
+      const tailReader = sseTailRes.body!.getReader()
+      const decoder = new TextDecoder()
+      let tailChunks = ''
+      while (!tailChunks.includes('event: sse_synced')) {
+        const { value, done } = await tailReader.read()
+        if (done) break
+        tailChunks += decoder.decode(value, { stream: true })
+      }
+      await tailReader.cancel()
+      expect(tailChunks).toContain('event: server_hello')
+      expect(tailChunks).toContain('event: sse_synced')
+      expect(tailChunks).toContain(`"lastSeq":1500`)
+      expect(tailChunks).not.toContain('event: project_event')
+
+      // 5. SSE opened behind tail (afterSeq=1497) replays 1498..1500 THEN emits sse_synced with lastSeq=1500!
+      const sseBehindRes = await fetch(
+        `${baseUrl}/api/container/v1/projects/${projectId}/events/stream?afterSeq=1497`,
+        { headers: authHeaders },
+      )
+      expect(sseBehindRes.status).toBe(200)
+      const behindReader = sseBehindRes.body!.getReader()
+      let behindChunks = ''
+      while (!behindChunks.includes('event: sse_synced')) {
+        const { value, done } = await behindReader.read()
+        if (done) break
+        behindChunks += decoder.decode(value, { stream: true })
+      }
+      await behindReader.cancel()
+      const syncedIdx = behindChunks.indexOf('event: sse_synced')
+      const lastProjectEventIdx = behindChunks.lastIndexOf('event: project_event')
+      expect(lastProjectEventIdx).toBeGreaterThan(-1)
+      expect(syncedIdx).toBeGreaterThan(lastProjectEventIdx)
+      expect(behindChunks).toContain(`"lastSeq":1500`)
+
+      // 6. Dynamic JSON endpoints default to private, no-store while public /api/changelog preserves no-cache
+      const healthRes = await fetch(`${baseUrl}/api/health`)
+      const defRes = await fetch(`${baseUrl}/api/container/v1/definition`)
+      const pubChangelogRes = await fetch(`${baseUrl}/api/changelog`)
+      const authChangelogRes = await fetch(`${baseUrl}/api/changelog`, { headers: authHeaders })
+      expect(healthRes.headers.get('cache-control')).toBe('private, no-store')
+      expect(defRes.headers.get('cache-control')).toBe('private, no-store')
+      expect(pubChangelogRes.headers.get('cache-control')).toBe('no-cache')
+      expect(authChangelogRes.headers.get('cache-control')).toBe('private, no-store')
+      expect(authChangelogRes.headers.get('vary')).toContain('Cookie')
     },
   )
 })

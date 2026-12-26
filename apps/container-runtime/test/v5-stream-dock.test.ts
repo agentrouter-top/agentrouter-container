@@ -3508,4 +3508,195 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       env.restore()
     }
   })
+
+  it('25. resets A3-L1 worker timers cleanly per dispatchId wave (never 6h morning accumulation), blocks newer done -> older running reversion, and suppresses false running timers while sseCatchingUp is true', () => {
+    vi.useFakeTimers()
+    // Wall clock: 15:00:35Z (6 hours after 09:00:00Z morning wave)
+    vi.setSystemTime(new Date('2026-12-26T15:00:35.000Z'))
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_a3_wave_reset'
+      state.chatProjectId = 'prj_a3_wave_reset'
+      state.activeProject = { id: 'prj_a3_wave_reset', title: '跨波次计时器回归', status: 'in_progress' }
+      state.sseCatchingUp = false
+
+      // 1. Morning Wave (09:00:00Z -> 09:05:00Z, done) + Evening Wave (15:00:00Z -> running at 15:00:35Z)
+      const morningTrace = {
+        seq: 120,
+        createdAt: '2026-12-26T09:05:00.000Z',
+        actor: { role: 'agent', agentRole: 'tech_writer', agentLabel: '技术主笔' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'worker',
+          agentRole: 'tech_writer',
+          agentLabel: '技术主笔',
+          dispatchId: 'trace_wk_dsp_morning_01_1798275600000',
+          status: 'done',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'wk_morning_01',
+            stats: { total: 18, read: 10, write: 8, command: 0, search: 0, collab: 0, other: 0 },
+            rows: [
+              { id: 'm1', kind: 'read', status: 'done', verb: '查阅了文件', summary: '招标文件.pdf', startedAt: '2026-12-26T09:00:00.000Z' },
+              { id: 'm2', kind: 'write', status: 'done', verb: '修订了文稿', summary: '第1章.md', startedAt: '2026-12-26T09:04:00.000Z' },
+            ],
+          }),
+        },
+      }
+      const eveningRunningTrace = {
+        seq: 980,
+        createdAt: '2026-12-26T15:00:15.000Z',
+        actor: { role: 'agent', agentRole: 'tech_writer', agentLabel: '技术主笔' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'worker',
+          agentRole: 'tech_writer',
+          agentLabel: '技术主笔',
+          dispatchId: 'trace_wk_dsp_evening_02_1798297200000',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'wk_evening_02',
+            stats: { total: 4, read: 3, write: 1, command: 0, search: 0, collab: 0, other: 0 },
+            rows: [
+              { id: 'e1', kind: 'read', status: 'done', verb: '查阅了文件', summary: '终版修改清单.md', startedAt: '2026-12-26T15:00:00.000Z' },
+              { id: 'e2', kind: 'write', status: 'running', verb: '正在修订文稿', summary: '第5章.md', startedAt: '2026-12-26T15:00:10.000Z' },
+            ],
+          }),
+        },
+      }
+
+      hydrateV5EventsBatch([morningTrace, eveningRunningTrace], null)
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+
+      expect(state.backgroundTasks).toHaveLength(1)
+      const eveningTask = state.backgroundTasks[0] as {
+        state: string
+        startedAt: string
+        dispatchId?: string
+        stepCount?: number
+      }
+      expect(eveningTask.state).toBe('running')
+      expect(eveningTask.startedAt).toBe('2026-12-26T15:00:00.000Z')
+      expect(eveningTask.dispatchId).toBe('trace_wk_dsp_evening_02_1798297200000')
+      expect(eveningTask.stepCount).toBe(4)
+
+      const runningRow = env.consoleMount.queryByClass('v5-fn-row-static')[0]!
+      const runningClk = runningRow.queryByClass('v5-fn-clk')[0]?.textContent || ''
+      expect(runningClk).toBe('35s') // 15:00:35 - 15:00:00, NEVER 360m35s!
+
+      // 2. Evening wave finishes done at 15:02:00Z -> frozen at 2m00s
+      vi.setSystemTime(new Date('2026-12-26T15:05:00.000Z'))
+      hydrateV5EventIntoState({
+        seq: 1010,
+        createdAt: '2026-12-26T15:02:00.000Z',
+        actor: { role: 'agent', agentRole: 'tech_writer', agentLabel: '技术主笔' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'worker',
+          agentRole: 'tech_writer',
+          agentLabel: '技术主笔',
+          dispatchId: 'trace_wk_dsp_evening_02_1798297200000',
+          status: 'done',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'wk_evening_02',
+            stats: { total: 9, read: 5, write: 4, command: 0, search: 0, collab: 0, other: 0 },
+            rows: [
+              { id: 'e1', kind: 'read', status: 'done', verb: '查阅了文件', summary: '终版修改清单.md', startedAt: '2026-12-26T15:00:00.000Z' },
+              { id: 'e2', kind: 'write', status: 'done', verb: '修订了文稿', summary: '第5章.md', startedAt: '2026-12-26T15:00:10.000Z' },
+            ],
+          }),
+        },
+      })
+      dock.syncFromState()
+      expect(state.backgroundTasks[0]?.state).toBe('done')
+      expect(env.consoleMount.queryByClass('v5-fn-clk')[0]?.textContent).toBe('2m00s')
+
+      // 3. Monotonic done guard: replaying an older working worker turn_trace OR older studioStatus MUST NOT revert newer done -> running or drag startedAt back to 09:00!
+      hydrateV5EventIntoState({
+        seq: 105,
+        createdAt: '2026-12-26T09:02:00.000Z',
+        actor: { role: 'agent', agentRole: 'tech_writer', agentLabel: '技术主笔' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'worker',
+          agentRole: 'tech_writer',
+          agentLabel: '技术主笔',
+          dispatchId: 'trace_wk_dsp_morning_01_1798275600000',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'wk_morning_01',
+            rows: [{ id: 'm_old', kind: 'write', status: 'running', verb: '正在修订文稿', startedAt: '2026-12-26T09:00:00.000Z' }],
+          }),
+        },
+      })
+      hydrateStudioSpecialistsIntoV5State({
+        state: 'running',
+        updatedAt: '2026-12-26T09:02:30.000Z',
+        specialists: [
+          {
+            role: 'tech_writer',
+            label: '技术主笔',
+            state: 'working',
+            dispatchId: 'dsp_morning_01',
+            taskType: 'draft',
+            summary: '旧波次任务',
+            updatedAt: '2026-12-26T09:02:30.000Z',
+          },
+        ],
+      })
+      dock.syncFromState()
+
+      expect(state.backgroundTasks).toHaveLength(1)
+      expect(state.backgroundTasks[0]).toMatchObject({
+        state: 'done',
+        actionVerb: '已完成',
+        startedAt: '2026-12-26T15:00:00.000Z',
+        updatedAt: '2026-12-26T15:02:00.000Z',
+      })
+      expect(env.consoleMount.queryByClass('v5-fn-clk')[0]?.textContent).toBe('2m00s')
+      expect(env.consoleMount.querySelector('[data-clock-start]')).toBeNull()
+
+      // 4. sseCatchingUp guard: while catching up behind tail, unreplied historical turn MUST NOT start false 6h running timers!
+      state.sseCatchingUp = true
+      state.events = [
+        {
+          seq: 200,
+          createdAt: '2026-12-26T09:00:00.000Z',
+          actor: { role: 'customer' },
+          payload: { kind: 'text', body: '6小时前的历史提问' },
+        },
+      ]
+      state.awaitingFrontdesk = true
+      dock.syncFromState()
+
+      expect(dock.isEngineRunning()).toBe(false)
+      expect(dock.heartbeat!.isRunning()).toBe(false)
+      expect(dock.heartbeat!.el.classList.contains('is-collapsed')).toBe(true)
+
+      // Final reply arrives during catch-up, then sse_synced clears sseCatchingUp -> stays cleanly idle!
+      state.events.push({
+        seq: 205,
+        createdAt: '2026-12-26T09:01:00.000Z',
+        actor: { role: 'agent' },
+        payload: { kind: 'text', body: '早已答复完毕' },
+      })
+      state.awaitingFrontdesk = false
+      state.sseCatchingUp = false
+      dock.syncFromState()
+      expect(dock.isEngineRunning()).toBe(false)
+      expect(dock.heartbeat!.isRunning()).toBe(false)
+
+      dock.destroy()
+    } finally {
+      state.sseCatchingUp = false
+      env.restore()
+    }
+  })
 })

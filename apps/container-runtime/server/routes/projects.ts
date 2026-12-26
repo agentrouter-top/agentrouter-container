@@ -364,13 +364,20 @@ export async function tryRouteCustomerProjects(
     if (method === 'GET' && rest === '') {
       const project = await store.getProjectOrThrow(projectId, access)
       const files = (await store.listProjectFiles(projectId, access)).map(withPreviewKind)
-      const eventsPage = await store.getEvents(projectId, {
-        afterSeq: 0,
-        limit: 200,
+      const hydration = await store.getHydrationEvents(projectId, {
+        limit: 250,
         expectedSubject: access,
       })
       const { annotations } = await store.listAnnotations(projectId, {}, access)
-      sendJson(res, 200, { project, files, events: eventsPage.events, annotations })
+      sendJson(res, 200, {
+        project,
+        files,
+        events: hydration.events,
+        annotations,
+        lastEventSeq: hydration.lastEventSeq,
+        hasOlderEvents: hydration.hasOlderEvents,
+        oldestLoadedSeq: hydration.oldestLoadedSeq,
+      })
       return true
     }
 
@@ -849,7 +856,26 @@ export async function tryRouteCustomerProjects(
 
     if (method === 'GET' && rest === '/events') {
       const afterSeq = parseCursor(url, req)
+      const rawBeforeSeq = url.searchParams.get('beforeSeq')?.trim()
+      const parsedBeforeSeq = rawBeforeSeq ? Number(rawBeforeSeq) : NaN
       const limit = Number(url.searchParams.get('limit') ?? '100')
+      if (Number.isFinite(parsedBeforeSeq) && parsedBeforeSeq > 0) {
+        const page = await store.getHydrationEvents(projectId, {
+          beforeSeq: Math.floor(parsedBeforeSeq),
+          limit: Number.isFinite(limit) ? limit : 100,
+          expectedSubject: access,
+        })
+        sendJson(res, 200, {
+          projectId,
+          events: page.events,
+          lastSeq: page.events.length > 0 ? page.events[page.events.length - 1]!.seq : 0,
+          lastEventSeq: page.lastEventSeq,
+          hasMore: page.hasOlderEvents,
+          hasOlderEvents: page.hasOlderEvents,
+          oldestLoadedSeq: page.oldestLoadedSeq,
+        })
+        return true
+      }
       const page = await store.getEvents(projectId, {
         afterSeq,
         limit: Number.isFinite(limit) ? limit : 100,

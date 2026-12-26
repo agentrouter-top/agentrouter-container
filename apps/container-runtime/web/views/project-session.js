@@ -92,7 +92,19 @@ export function createProjectSession(ctx) {
   let pendingStateSyncDetail = null
   let pendingSseUiRafId = null
   let pendingSseUiFlags = null // { needsLegacyTimeline: boolean, needsTeamOps: boolean, needsFrontdesk: boolean, needsFallbackCheck: boolean } | null
+  let catchupHadSubstantiveEvent = false
+  let catchupNeedsSyncEvents = false
+  let catchupFileUpdatedPayloads = []
   const lastKnownProjectSnapshots = new Map()
+
+  function resetCatchupState({ clearFlag = true } = {}) {
+    catchupHadSubstantiveEvent = false
+    catchupNeedsSyncEvents = false
+    catchupFileUpdatedPayloads = []
+    if (clearFlag) {
+      state.sseCatchingUp = false
+    }
+  }
 
   function resolveRaf() {
     if (typeof requestAnimationFrame === 'function') return requestAnimationFrame
@@ -132,6 +144,7 @@ export function createProjectSession(ctx) {
       pendingSseUiRafId = null
     }
     pendingSseUiFlags = null
+    resetCatchupState({ clearFlag: true })
   }
 
   function insertEventOrdered(evt) {
@@ -236,7 +249,11 @@ export function createProjectSession(ctx) {
     })
   }
 
-  function scheduleMetaRefresh({ syncEvents = false, fileUpdatedPayload = null } = {}) {
+  function scheduleMetaRefresh({
+    syncEvents = false,
+    fileUpdatedPayload = null,
+    fileUpdatedPayloads = null,
+  } = {}) {
     if (!getChatProjectId()) return
     if (!pendingMetaRefresh) {
       pendingMetaRefresh = { syncEvents: Boolean(syncEvents), fileUpdatedPayloads: [] }
@@ -245,6 +262,9 @@ export function createProjectSession(ctx) {
     }
     if (fileUpdatedPayload) {
       pendingMetaRefresh.fileUpdatedPayloads.push(fileUpdatedPayload)
+    }
+    if (Array.isArray(fileUpdatedPayloads) && fileUpdatedPayloads.length > 0) {
+      pendingMetaRefresh.fileUpdatedPayloads.push(...fileUpdatedPayloads)
     }
     if (metaRefreshDebounceTimer) {
       clearTimeout(metaRefreshDebounceTimer)
@@ -765,7 +785,12 @@ export function createProjectSession(ctx) {
             needsFallbackCheck: false,
           })
           if (anyMetaRefreshNeeded) {
-            scheduleMetaRefresh({ syncEvents: anyAnnotationResolution })
+            if (state.sseCatchingUp) {
+              catchupHadSubstantiveEvent = true
+              if (anyAnnotationResolution) catchupNeedsSyncEvents = true
+            } else {
+              scheduleMetaRefresh({ syncEvents: anyAnnotationResolution })
+            }
           }
         }
       }
@@ -818,13 +843,15 @@ export function createProjectSession(ctx) {
       })
     }
 
+    const catchingUp = Boolean(state.sseCatchingUp)
+
     if (
       isSubstantiveAgentReply(evt) ||
       (evt.actor?.role === 'system' && evt.payload?.meta?.callbackStatus === 'sent')
     ) {
       state.awaitingFrontdesk = false
       state.coordinatorReceiptState = null
-      if (state.activeSpace === 'personal' || isPreviewDetachedFromChat()) {
+      if (!catchingUp && (state.activeSpace === 'personal' || isPreviewDetachedFromChat())) {
         emitCrossProjectNotification({
           id: `cpn_reply_${state.activeProjectId}_${evt.seq}`,
           projectId: state.activeProjectId,
@@ -842,17 +869,23 @@ export function createProjectSession(ctx) {
       }
     } else if (kind === 'file_updated' && evt.payload?.fileId) {
       ctx.workspaceCanvas?.invalidateBufferCache?.([evt.payload.fileId, evt.payload.previousFileId])
-      scheduleMetaRefresh({ syncEvents: true, fileUpdatedPayload: evt.payload })
-      if (state.activeSpace === 'personal' || isPreviewDetachedFromChat()) {
-        emitCrossProjectNotification({
-          id: `cpn_file_${state.activeProjectId}_${evt.seq}`,
-          projectId: state.activeProjectId,
-          projectTitle: state.activeProject?.title || '主对话工程',
-          summary: `《${evt.payload.filename || state.activeProject?.title || '文档'}》已更新`,
-          targetView: 'doc',
-          targetFileId: evt.payload.fileId,
-          kind: 'file_updated',
-        })
+      if (catchingUp) {
+        catchupHadSubstantiveEvent = true
+        catchupNeedsSyncEvents = true
+        catchupFileUpdatedPayloads.push(evt.payload)
+      } else {
+        scheduleMetaRefresh({ syncEvents: true, fileUpdatedPayload: evt.payload })
+        if (state.activeSpace === 'personal' || isPreviewDetachedFromChat()) {
+          emitCrossProjectNotification({
+            id: `cpn_file_${state.activeProjectId}_${evt.seq}`,
+            projectId: state.activeProjectId,
+            projectTitle: state.activeProject?.title || '主对话工程',
+            summary: `《${evt.payload.filename || state.activeProject?.title || '文档'}》已更新`,
+            targetView: 'doc',
+            targetFileId: evt.payload.fileId,
+            kind: 'file_updated',
+          })
+        }
       }
     }
 
@@ -872,6 +905,9 @@ export function createProjectSession(ctx) {
     state.sseConnectionState = isBrowserOffline() ? 'offline' : 'connected'
     state.sseReconnectAttempt = 0
     state.sseReconnectNextRetryAt = null
+    resetCatchupState({ clearFlag: false })
+    const knownHeadSeq = Number(state.activeProject?.lastEventSeq || 0)
+    state.sseCatchingUp = Number.isFinite(knownHeadSeq) && knownHeadSeq > state.lastSeq
     state.closeSse = api.connectProjectSse(projectId, state.lastSeq, {
       onStatusChange: (nextStatus, meta = {}) => {
         state.sseStatus = nextStatus
@@ -925,6 +961,8 @@ export function createProjectSession(ctx) {
           state.sseReconnectNextRetryAt = null
           if (recovered) {
             state.sseRecoveredAt = Date.now()
+            resetCatchupState({ clearFlag: false })
+            state.sseCatchingUp = true
             void runFallbackEventsPoll()
           }
           dispatchXuZhangEvent('xuzhang:sse-status', {
@@ -939,6 +977,7 @@ export function createProjectSession(ctx) {
           })
         } else if (nextStatus === 'closed') {
           clearSseCountdownTimer()
+          resetCatchupState({ clearFlag: true })
         }
         if (!isV5StreamActiveNow()) {
           ctx.renderTeamOpsSurfaces?.()
@@ -980,7 +1019,49 @@ export function createProjectSession(ctx) {
           needsFallbackCheck: true,
         })
         if (applied.needsMetaRefresh && !applied.isFileUpdated) {
-          scheduleMetaRefresh({ syncEvents: evt.payload?.kind === 'annotation_resolution' })
+          if (state.sseCatchingUp) {
+            catchupHadSubstantiveEvent = true
+            if (evt.payload?.kind === 'annotation_resolution') {
+              catchupNeedsSyncEvents = true
+            }
+          } else {
+            scheduleMetaRefresh({ syncEvents: evt.payload?.kind === 'annotation_resolution' })
+          }
+        }
+      },
+      onSseSynced: (data) => {
+        const syncedSeq = Number(data?.lastSeq)
+        if (Number.isFinite(syncedSeq) && syncedSeq > state.lastSeq) {
+          state.lastSeq = syncedSeq
+          state.closeSse?.updateCursor?.(state.lastSeq)
+        }
+        const wasCatchingUp = Boolean(state.sseCatchingUp)
+        const hadSubstantive = catchupHadSubstantiveEvent
+        const needsSyncEvents = catchupNeedsSyncEvents
+        const filePayloads = catchupFileUpdatedPayloads
+        resetCatchupState({ clearFlag: true })
+        state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false, state.activeProject)
+        if (!state.awaitingFrontdesk) {
+          state.coordinatorReceiptState = null
+        }
+        if (wasCatchingUp) {
+          scheduleV5StateSync({
+            kind: 'sse_synced',
+            projectId,
+            lastSeq: state.lastSeq,
+          })
+          scheduleSseUiRender({
+            needsLegacyTimeline: !isV5StreamActiveNow(),
+            needsTeamOps: !isV5ShellActiveNow(),
+            needsFrontdesk: true,
+            needsFallbackCheck: true,
+          })
+          if (hadSubstantive) {
+            scheduleMetaRefresh({
+              syncEvents: needsSyncEvents,
+              fileUpdatedPayloads: filePayloads,
+            })
+          }
         }
       },
       onAnnotationEvent: (data) => {
@@ -1004,6 +1085,7 @@ export function createProjectSession(ctx) {
             projectId: data.projectId,
           })
           if (
+            !state.sseCatchingUp &&
             prevStudioState === 'running' &&
             state.studioStatus?.state === 'idle' &&
             (state.activeSpace === 'personal' || isPreviewDetachedFromChat())
@@ -1124,7 +1206,20 @@ export function createProjectSession(ctx) {
     setActiveSpace('repo')
     state.activeReadme = readme
     state.events = detail.events || []
-    state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), 0)
+    const detailLastEventSeq = Number(detail.lastEventSeq ?? detail.project?.lastEventSeq ?? 0)
+    const maxLoadedSeq = state.events.reduce((max, e) => Math.max(max, Number(e?.seq) || 0), 0)
+    state.lastSeq = Math.max(
+      Number.isFinite(detailLastEventSeq) ? detailLastEventSeq : 0,
+      maxLoadedSeq,
+    )
+    state.hasOlderEvents = Boolean(detail.hasOlderEvents)
+    state.oldestLoadedSeq =
+      typeof detail.oldestLoadedSeq === 'number' && Number.isFinite(detail.oldestLoadedSeq)
+        ? detail.oldestLoadedSeq
+        : state.events.length > 0 && typeof state.events[0]?.seq === 'number'
+          ? state.events[0].seq
+          : null
+    state.sseCatchingUp = false
     state.studioStatus = detail.project?.studioStatus || null
     state.usageSummary = detail.project?.usageSummary || null
     hydrateV5EventsBatch(state.events, state.studioStatus)
@@ -1243,13 +1338,19 @@ export function createProjectSession(ctx) {
           }
         }
       }
-      if (added) {
+      const detailLastEventSeq = Number(detail.lastEventSeq ?? detail.project?.lastEventSeq ?? 0)
+      if (added || (Number.isFinite(detailLastEventSeq) && detailLastEventSeq > state.lastSeq)) {
         const lastEvt = state.events[state.events.length - 1]
-        if (lastEvt && typeof lastEvt.seq === 'number') {
-          state.lastSeq = Math.max(state.lastSeq, lastEvt.seq)
-        }
+        const maxEvtSeq = lastEvt && typeof lastEvt.seq === 'number' ? lastEvt.seq : 0
+        state.lastSeq = Math.max(
+          state.lastSeq,
+          maxEvtSeq,
+          Number.isFinite(detailLastEventSeq) ? detailLastEventSeq : 0,
+        )
         state.closeSse?.updateCursor?.(state.lastSeq)
-        ctx.renderTimeline()
+        if (added) {
+          ctx.renderTimeline()
+        }
       }
       state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, ctx.sendingMessage, state.activeProject)
       if (!state.awaitingFrontdesk) {
