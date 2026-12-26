@@ -9,6 +9,7 @@ import { isAuthorizedOperator, type AuthService } from './auth.ts'
 import { StoreBusinessSyncReporter } from './business-sync.ts'
 import type { RuntimeConfig } from './config.ts'
 import { sha256Hex24 } from './domains/shared/css-bundler.ts'
+import { serveChangelogPage } from './domains/releases/changelog-page.ts'
 import { resolveRuntimeBuildHash, serveStaticWeb } from './domains/shared/static-web.ts'
 import { registerSignalEventsBus } from './domains/signals/platform-signals-repo.ts'
 import { HttpError } from './errors.ts'
@@ -26,6 +27,7 @@ import {
 import { tryRouteOperator } from './routes/operator.ts'
 import { tryRoutePersonalSpaceAndAliases } from './routes/personal-space.ts'
 import { tryRouteCustomerProjects } from './routes/projects.ts'
+import { tryRouteBridgeReleases, tryRouteChangelogApi } from './routes/releases.ts'
 import { tryRouteBridgeSignals, tryRoutePlatformThreads } from './routes/signal-bus.ts'
 import { tryRouteAdminTelemetry, tryRoutePublicSignals } from './routes/signals.ts'
 import { tryRouteAdminSpaces, tryRouteCustomerSpacesAndVault } from './routes/spaces.ts'
@@ -175,11 +177,19 @@ export function createContainerRuntimeServer(options: {
         return
       }
 
+      if (await tryRouteChangelogApi(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
       if (await tryRouteFeedback(ctx, method, pathname, url, req, res)) {
         return
       }
 
       if (await tryRouteBridgeSignals(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
+      if (await tryRouteBridgeReleases(ctx, method, pathname, url, req, res)) {
         return
       }
 
@@ -205,6 +215,17 @@ export function createContainerRuntimeServer(options: {
       if (pathname.startsWith('/api/')) {
         sendJson(res, 404, {
           error: { code: 'not_found', message: `Route not found: ${method} ${pathname}` },
+        })
+        return
+      }
+
+      if (pathname === '/changelog' || pathname === '/changelog/') {
+        if (method === 'GET' || method === 'HEAD') {
+          await serveChangelogPage(config.webDir, method === 'HEAD', req, res)
+          return
+        }
+        sendJson(res, 405, {
+          error: { code: 'method_not_allowed', message: `Method not allowed: ${method} ${pathname}` },
         })
         return
       }

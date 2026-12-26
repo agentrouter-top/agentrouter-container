@@ -20,6 +20,7 @@ import {
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { sanitizeFeedbackText } from '../feedback/feedback-sanitizer.ts'
+import { hydrateReleaseRefBlocks } from '../releases/releases-repo.ts'
 import type { ProjectAccessContext } from '../shared/types.ts'
 import {
   emitPlatformSignalLive,
@@ -479,7 +480,8 @@ export async function getPlatformThreadMessages(
 
   const hasMore = msgRes.rows.length > limit
   const pageRows = hasMore ? msgRes.rows.slice(0, limit) : msgRes.rows
-  const messages = pageRows.map(mapPlatformThreadMessageRow)
+  const rawMessages = pageRows.map(mapPlatformThreadMessageRow)
+  const messages = await hydrateReleaseRefBlocks(pool, rawMessages)
   const lastSeq = messages.length > 0 ? messages[messages.length - 1]!.seq : afterSeq
 
   return {
