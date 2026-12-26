@@ -24,6 +24,7 @@ import { state } from '../web/modules/state.js'
 const CHANGELOG_HTML_PATH = path.join(WEB_DIR, 'changelog.html')
 const CHANGELOG_CSS_PATH = path.join(WEB_DIR, 'styles', 'changelog.css')
 const CHANGELOG_JS_PATH = path.join(WEB_DIR, 'features', 'v5-changelog', 'index.js')
+const UPDATE_PILL_JS_PATH = path.join(WEB_DIR, 'features', 'v5-shell', 'update-pill.js')
 
 // ---- Lightweight Deterministic DOM Harness --------------------------------------------------------------
 
@@ -163,6 +164,14 @@ class MiniElement {
   scrollIntoView() {
     this.scrolledIntoViewCount += 1
   }
+  contains(target: unknown): boolean {
+    if (target === this) return true
+    for (const c of this.childNodes) {
+      if (c === target) return true
+      if (c instanceof MiniElement && c.contains(target)) return true
+    }
+    return false
+  }
   addEventListener(type: string, fn: (e: unknown) => void) {
     const list = this.listeners.get(type) ?? []
     list.push(fn)
@@ -245,10 +254,12 @@ function createChangelogEnv({ search = '', hash = '', opener = null }: { search?
   root.id = 'v5cl-root'
   body.appendChild(root)
 
+  const docListeners = new Map<string, Array<(e: unknown) => void>>()
   const winListeners = new Map<string, Array<(e: unknown) => void>>()
   const copiedTexts: string[] = []
   const replaceStateCalls: string[] = []
   const closeSpy = vi.fn()
+  const reloadSpy = vi.fn()
 
   const doc = {
     body,
@@ -259,6 +270,21 @@ function createChangelogEnv({ search = '', hash = '', opener = null }: { search?
     getElementById: (id: string) => body.querySelector(`#${id}`),
     querySelector: (sel: string) => body.querySelector(sel),
     querySelectorAll: (sel: string) => body.querySelectorAll(sel),
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      const list = docListeners.get(type) ?? []
+      list.push(fn)
+      docListeners.set(type, list)
+    },
+    removeEventListener: (type: string, fn: (e: unknown) => void) => {
+      const list = docListeners.get(type)
+      if (!list) return
+      docListeners.set(type, list.filter((x) => x !== fn))
+    },
+    dispatchEvent: (evt: Record<string, unknown>) => {
+      const type = String(evt.type || '')
+      for (const fn of [...(docListeners.get(type) ?? [])]) fn(evt)
+      return true
+    },
   }
 
   const win = {
@@ -270,6 +296,7 @@ function createChangelogEnv({ search = '', hash = '', opener = null }: { search?
       pathname: '/changelog',
       search,
       hash,
+      reload: reloadSpy,
     },
     history: {
       length: 1,
@@ -302,7 +329,7 @@ function createChangelogEnv({ search = '', hash = '', opener = null }: { search?
     },
   }
 
-  return { doc, win, root, body, copiedTexts, replaceStateCalls, closeSpy }
+  return { doc, win, root, body, copiedTexts, replaceStateCalls, closeSpy, reloadSpy }
 }
 
 const SAMPLE_PAYLOAD = {
@@ -360,14 +387,16 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
   })
 
   it('1. Enforces strict craft & security invariants across changelog.html, changelog.css, and v5-changelog/index.js', async () => {
-    const [htmlSrc, cssSrc, jsSrc] = await Promise.all([
+    const [htmlSrc, cssSrc, jsSrc, pillSrc] = await Promise.all([
       readFile(CHANGELOG_HTML_PATH, 'utf8'),
       readFile(CHANGELOG_CSS_PATH, 'utf8'),
       readFile(CHANGELOG_JS_PATH, 'utf8'),
+      readFile(UPDATE_PILL_JS_PATH, 'utf8'),
     ])
 
     expect(cssSrc.split('\n').length).toBeLessThanOrEqual(800)
     expect(jsSrc.split('\n').length).toBeLessThanOrEqual(800)
+    expect(pillSrc.split('\n').length).toBeLessThanOrEqual(800)
     expect(cssSrc.endsWith('\n')).toBe(true)
 
     expect(htmlSrc).toContain('/styles/changelog.css')
@@ -386,6 +415,7 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
     for (const re of banned) {
       expect(re.test(cssSrc), `changelog.css matched ${re}`).toBe(false)
       expect(re.test(jsSrc), `v5-changelog/index.js matched ${re}`).toBe(false)
+      expect(re.test(pillSrc), `v5-shell/update-pill.js matched ${re}`).toBe(false)
     }
 
     // Included cleanly in resolved styles.css manifest & compiles cleanly with esbuild
@@ -523,7 +553,8 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
     ctrl.destroy()
   })
 
-  it('5. Exposes whisper-quiet /changelog entry links on U1-A update pill and inside Account Popover', () => {
+  it('5. Exposes U1-A pill hover-to-open/mouseleave-to-collapse preview popover, direct-click 更新, and Account Popover /changelog link', async () => {
+    vi.useFakeTimers()
     const env = createChangelogEnv()
     const topbarHost = env.doc.createElement('div')
     topbarHost.id = 'v5-shell-topbar-mount'
@@ -534,22 +565,96 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
 
     state.me = { authenticated: true, isGuest: false, subject: 'usr_1', name: 'Lin', username: 'lin@example.com' }
 
+    const changelogFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => SAMPLE_PAYLOAD,
+    }))
+
     const topbar = createTopbarPopoversController({
       topbarMountEl: topbarHost,
       accountMountEl: acctHost,
       doc: env.doc,
       win: env.win,
+      fetchImpl: changelogFetch,
     })
     topbar.bind()
     topbar.sync()
     topbar.showUpdateAvailable({ latestBuildHash: 'hash_pr83' })
 
+    const stage = env.doc.getElementById('v5-u1-update-stage')!
+    const updateBtn = env.doc.getElementById('v5-u1-update-btn')!
+    const popover = env.doc.getElementById('v5-u1-update-popover')!
+
+    // Primary button strictly says `更新` (never `查看更新` / `收起`)
+    expect(updateBtn.textContent).toBe('更新')
+    expect(stage.textContent).not.toContain('查看更新')
+    expect(stage.textContent).not.toContain('收起')
+    expect(stage.classList.contains('is-preview-open')).toBe(false)
+    expect(popover.getAttribute('aria-hidden')).toBe('true')
+
+    // Whisper-quiet `更新内容 ↗` link on pill
     const u1Link = env.doc.getElementById('v5-u1-changelog-link')!
     expect(u1Link).not.toBeNull()
     expect(u1Link.textContent).toBe('更新内容 ↗')
     expect(u1Link.getAttribute('href')).toBe('/changelog')
     expect(u1Link.getAttribute('target')).toBe('_blank')
     expect(u1Link.getAttribute('rel')).toContain('noopener')
+
+    // Hovering (`mouseenter`) opens preview popover & lazy-loads latest release summary from /api/changelog?limit=1
+    stage.dispatchEvent({ type: 'mouseenter' })
+    expect(stage.classList.contains('is-preview-open')).toBe(true)
+    expect(popover.getAttribute('aria-hidden')).toBe('false')
+    expect(topbar.getUpdateState().previewOpen).toBe(true)
+    // Button STILL says `更新` while open (never switches to `收起`!)
+    expect(updateBtn.textContent).toBe('更新')
+    expect(stage.textContent).not.toContain('收起')
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(changelogFetch).toHaveBeenCalledWith('/api/changelog?limit=1', { headers: { Accept: 'application/json' } })
+    expect(popover.textContent).toContain('v2026.12.26 · 20:18')
+    expect(popover.textContent).toContain('文档秒切 60fps 顺滑体验')
+    const popClLink = env.doc.getElementById('v5-u1-pop-changelog-link')!
+    expect(popClLink.textContent).toBe('完整更新日志 ↗')
+    expect(popClLink.getAttribute('href')).toBe('/changelog')
+    expect(popClLink.getAttribute('target')).toBe('_blank')
+    expect(popClLink.getAttribute('rel')).toContain('noopener')
+
+    // Direct click on `更新` immediately triggers window.location.reload()
+    updateBtn.click()
+    expect(env.reloadSpy).toHaveBeenCalledTimes(1)
+
+    // Mouseleave has 180ms anti-flicker grace timer: re-entering at 100ms keeps it open!
+    stage.dispatchEvent({ type: 'mouseleave' })
+    vi.advanceTimersByTime(100)
+    expect(stage.classList.contains('is-preview-open')).toBe(true)
+    stage.dispatchEvent({ type: 'mouseenter' })
+    vi.advanceTimersByTime(250)
+    expect(stage.classList.contains('is-preview-open')).toBe(true)
+
+    // Leaving and waiting >= 180ms collapses cleanly with zero `收起` button needed!
+    stage.dispatchEvent({ type: 'mouseleave' })
+    vi.advanceTimersByTime(200)
+    expect(stage.classList.contains('is-preview-open')).toBe(false)
+    expect(popover.getAttribute('aria-hidden')).toBe('true')
+    expect(topbar.getUpdateState().previewOpen).toBe(false)
+
+    // Keyboard accessibility: focusin opens, focusout to inside child stays open, Escape closes immediately
+    stage.dispatchEvent({ type: 'focusin' })
+    expect(stage.classList.contains('is-preview-open')).toBe(true)
+    stage.dispatchEvent({ type: 'focusout', relatedTarget: popClLink })
+    vi.advanceTimersByTime(250)
+    expect(stage.classList.contains('is-preview-open')).toBe(true)
+    env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' })
+    expect(stage.classList.contains('is-preview-open')).toBe(false)
+
+    // Focusout outside stage collapses cleanly after grace timer
+    stage.dispatchEvent({ type: 'focusin' })
+    expect(stage.classList.contains('is-preview-open')).toBe(true)
+    stage.dispatchEvent({ type: 'focusout', relatedTarget: acctHost })
+    vi.advanceTimersByTime(200)
+    expect(stage.classList.contains('is-preview-open')).toBe(false)
 
     // Account popover renders subtle `更新日志 ↗` link
     const closeSpy = vi.fn()
