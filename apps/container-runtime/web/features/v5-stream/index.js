@@ -114,9 +114,6 @@ export function createV5StreamDock({
   onSendMessage = null,
   onSteerQueued = null,
   onStopGeneration = null,
-  onRetryFailed = null,
-  onDiscardFailed = null,
-  onRetryInterrupted = null,
   onFilesPicked = null,
   onRemoveFile = null,
   onCanvasFocus = null,
@@ -236,19 +233,6 @@ export function createV5StreamDock({
             stripMdExt: true,
           }),
         onCanvasFocus: (focusDetail) => emitCanvasFocus(focusDetail),
-        onRetryRow: (row) => {
-          userStoppedTurn = false
-          if (row.retryLocalId) {
-            onRetryFailed?.(row.retryLocalId)
-          } else {
-            onRetryInterrupted?.(row)
-          }
-        },
-        onDiscardFailed: (row) => {
-          if (row.retryLocalId) {
-            onDiscardFailed?.(row.retryLocalId)
-          }
-        },
       })
     : null
 
@@ -367,7 +351,7 @@ export function createV5StreamDock({
     userStoppedTurn = true
     const nowIso = new Date(nowFn()).toISOString()
 
-    // Patch any currently running S2-D process row(s) IN-PLACE to crimson interrupted fault with `点击重试`
+    // Patch any currently running S2-D process row(s) IN-PLACE to crimson stopped fault
     if (state.s2dTurnTracesById && typeof state.s2dTurnTracesById === 'object') {
       for (const trace of Object.values(state.s2dTurnTracesById)) {
         if (!trace || !Array.isArray(trace.rows)) continue
@@ -375,8 +359,7 @@ export function createV5StreamDock({
           if (row && row.status === 'running') {
             row.status = 'failed'
             row.verb = '本轮生成已停止'
-            row.summary = '已由用户中断，可点击重试继续'
-            row.resumable = true
+            row.summary = '已由用户停止'
             row.updatedAt = nowIso
           }
         }
@@ -387,8 +370,7 @@ export function createV5StreamDock({
         if (row && row.status === 'running') {
           row.status = 'failed'
           row.verb = '本轮生成已停止'
-          row.summary = '已由用户中断，可点击重试继续'
-          row.resumable = true
+          row.summary = '已由用户停止'
           row.updatedAt = nowIso
         }
       }
@@ -635,9 +617,6 @@ export function mountV5StreamDock(ctx, opts = {}) {
         ? ctx.steerQueuedMessage(item)
         : ctx.handleSendTextMessage?.(item.body, { prioritySteer: true, quote: item.quote }),
     onStopGeneration: () => ctx.stopCurrentGeneration?.(),
-    onRetryFailed: (localId) => void ctx.retryFailedMessage?.(localId),
-    onDiscardFailed: (localId) => ctx.discardFailedMessage?.(localId),
-    onRetryInterrupted: () => void ctx.retryLastInterruptedTurn?.(),
     onFilesPicked: (picked) => {
       if (!Array.isArray(state.composerPendingFiles)) state.composerPendingFiles = []
       state.composerPendingFiles.push(...picked)
