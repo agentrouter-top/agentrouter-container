@@ -107,6 +107,12 @@ export async function apiFetch(url, options = {}) {
 }
 
 const V5_RETRYABLE_STATUSES = new Set([408, 429, 502, 503, 504])
+// Deterministic server business gates must fail fast without retrying in a loop.
+const V5_NON_RETRYABLE_ERROR_CODES = new Set([
+  'CONCURRENT_TURN_ACTIVE',
+  'DAILY_QUOTA_EXCEEDED',
+  'SITE_DAILY_BUDGET_REACHED',
+])
 const DEFAULT_V5_RETRY_DELAYS_MS = [400, 1200]
 
 function isAbortError(err) {
@@ -144,6 +150,15 @@ function waitAbortable(ms, signal, sleepFn) {
 
 export function isRetryableApiError(err) {
   if (!err || isAbortError(err)) return false
+  const rawCode =
+    typeof err.code === 'string' && err.code.trim()
+      ? err.code.trim()
+      : typeof err.error === 'string' && err.error.trim()
+        ? err.error.trim()
+        : ''
+  if (rawCode && V5_NON_RETRYABLE_ERROR_CODES.has(rawCode.toUpperCase())) {
+    return false
+  }
   const status = Number(err.status)
   if (Number.isFinite(status) && status > 0) {
     return V5_RETRYABLE_STATUSES.has(status)

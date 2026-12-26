@@ -649,33 +649,56 @@ describe('Flagship 4-Part Convergence: Cloud-First MCP, Staged CLI, Access Gate 
       expect(allowedAfterRealCash.status).toBe(201)
       await bridge.postEvent(paidProj.id, { payload: { kind: 'text', body: '已收到' } })
 
-      // 6. Tier 2 DAILY_ACCOUNT_TOKEN_CAP (5000) & Tier 3 GLOBAL_DAILY_TOKEN_CAP (9000) + alert telemetry event!
+      // 6. Tier 2 DAILY_ACCOUNT_TOKEN_CAP (5000) applies ONLY to unfunded free-trial accounts;
+      // allowlisted & funded accounts stay exempt, while Tier 3 GLOBAL_DAILY_TOKEN_CAP (9000) still fires site-wide!
       await bridge.reportUsage(ownerProj.id, {
         idempotencyKey: 'u_owner_1',
-        inputTokens: 5500,
+        inputTokens: 5100,
         outputTokens: 0,
         turnCount: 1,
       })
-      const ownerDailyCapped = await fetch(
+      const ownerExemptFromFreeCap = await fetch(
         `${runtime.baseUrl}/api/container/v1/projects/${ownerProj.id}/events`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Cookie: ownerCookie },
-          body: JSON.stringify({ body: '超出个人日算力上限' }),
+          body: JSON.stringify({ body: '白名单账号豁免免费试用日限' }),
         },
       )
-      expect(ownerDailyCapped.status).toBe(429)
-      expect(((await ownerDailyCapped.json()) as { error: { code: string } }).error.code).toBe(
-        'DAILY_QUOTA_EXCEEDED',
-      )
+      expect(ownerExemptFromFreeCap.status).toBe(201)
+      await bridge.postEvent(ownerProj.id, { payload: { kind: 'text', body: '已收到' } })
 
-      // Push global daily billable tokens over 9000 -> 503 SITE_DAILY_BUDGET_REACHED + Store telemetry alert!
-      await bridge.reportUsage(paidProj.id, {
-        idempotencyKey: 'u_paid_1',
-        inputTokens: 4000,
+      // Unfunded free-trial guest (0 balance, no subscription, non-allowlist) MUST hit 429 DAILY_QUOTA_EXCEEDED!
+      const guestProj2Res = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: guestCookie },
+        body: JSON.stringify({ title: 'Guest Project 2', workflowMode: 'direct' }),
+      })
+      expect(guestProj2Res.status).toBe(201)
+      const { project: guestProj2 } = (await guestProj2Res.json()) as { project: { id: string } }
+
+      await bridge.reportUsage(guestProj.id, {
+        idempotencyKey: 'u_guest_1',
+        inputTokens: 5100,
         outputTokens: 0,
         turnCount: 1,
       })
+      const guestDailyCapped = await fetch(
+        `${runtime.baseUrl}/api/container/v1/projects/${guestProj2.id}/events`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: guestCookie },
+          body: JSON.stringify({ body: '免费试用账号超出个人日算力上限' }),
+        },
+      )
+      expect(guestDailyCapped.status).toBe(429)
+      const guestDailyErr = (await guestDailyCapped.json()) as {
+        error: { code: string; details?: { scope?: string } }
+      }
+      expect(guestDailyErr.error.code).toBe('DAILY_QUOTA_EXCEEDED')
+      expect(guestDailyErr.error.details?.scope).toBe('account_tokens')
+
+      // Global daily billable tokens are now 10200 >= 9000 -> even funded accounts hit 503 SITE_DAILY_BUDGET_REACHED + Store telemetry alert!
       const globalBlocked = await fetch(
         `${runtime.baseUrl}/api/container/v1/projects/${paidProj.id}/events`,
         {

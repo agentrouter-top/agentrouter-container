@@ -49,7 +49,10 @@ export interface TurnGateCheckInput {
 }
 
 const SLIDING_WINDOW_MS = 60_000
-const ACTIVE_COORDINATOR_STAGES = new Set(['received', 'triaging', 'dispatching'])
+// Only pre-reply Lane 1 Frontdesk stages count as an active frontdesk turn.
+// `dispatching` and `replying` are post-reply completion stages and MUST NOT block new customer messages.
+const ACTIVE_FRONTDESK_COORDINATOR_STAGES = new Set(['received', 'triaging'])
+const MAX_TRACKED_CLEARED_TURNS = 2_000
 
 function utcDayStartIso(now = new Date()): string {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString()
@@ -89,6 +92,7 @@ export class AiAccessGateService {
   private readonly accountTimestamps = new Map<string, number[]>()
   private readonly ipTimestamps = new Map<string, number[]>()
   private readonly inFlightTurns = new Map<string, number>()
+  private readonly lastTurnClearedAt = new Map<string, number>()
 
   constructor(
     pool: Pool,
@@ -196,6 +200,106 @@ export class AiAccessGateService {
       [subject],
     )
     return res.rows[0]?.username ? String(res.rows[0].username) : null
+  }
+
+  private async isAllowlistedSubject(subject: string, isGuest: boolean): Promise<boolean> {
+    if (this.allowlistSet.size === 0) return false
+    const subjLower = subject.trim().toLowerCase()
+    if (this.allowlistSet.has(subjLower)) return true
+    if (isGuest) return false
+    const username = await this.resolveUsername(subject)
+    return Boolean(username && this.allowlistSet.has(username.trim().toLowerCase()))
+  }
+
+  async hasFundedBalanceOrActiveSubscription(
+    subject: string,
+    projectId: string,
+  ): Promise<{ hasCreditBalance: boolean; hasActiveSubscription: boolean }> {
+    const res = await this.pool.query(
+      `SELECT
+         (
+           EXISTS (
+             SELECT 1 FROM credit_accounts
+             WHERE subject = $1 AND balance_credits > 0
+           )
+           OR EXISTS (
+             SELECT 1
+             FROM projects p
+             INNER JOIN billing_accounts ba ON ba.id = p.billing_account_id
+             INNER JOIN credit_accounts ca ON ca.subject = ba.wallet_subject
+             LEFT JOIN billing_account_members m
+               ON m.billing_account_id = ba.id AND m.subject = $1
+             WHERE p.id = $2
+               AND ca.balance_credits > 0
+               AND (
+                 (ba.type = 'personal' AND ba.wallet_subject = $1)
+                 OR (ba.type = 'organization' AND m.status = 'active')
+               )
+           )
+           OR EXISTS (
+             SELECT 1
+             FROM user_billing_context u
+             INNER JOIN billing_accounts ba ON ba.id = u.active_billing_account_id
+             INNER JOIN credit_accounts ca ON ca.subject = ba.wallet_subject
+             LEFT JOIN billing_account_members m
+               ON m.billing_account_id = ba.id AND m.subject = $1
+             WHERE u.subject = $1
+               AND ca.balance_credits > 0
+               AND (
+                 (ba.type = 'personal' AND ba.wallet_subject = $1)
+                 OR (ba.type = 'organization' AND m.status = 'active')
+               )
+           )
+         ) AS has_credit_balance,
+         EXISTS (
+           SELECT 1
+           FROM billing_subscriptions s
+           INNER JOIN billing_accounts ba ON ba.id = s.billing_account_id
+           LEFT JOIN billing_account_members m
+             ON m.billing_account_id = ba.id AND m.subject = $1
+           WHERE s.status = 'active'
+             AND s.period_end > NOW()
+             AND (
+               (ba.type = 'personal' AND ba.wallet_subject = $1)
+               OR (ba.type = 'organization' AND m.status = 'active')
+             )
+             AND (
+               ba.type = 'personal'
+               OR ba.id = (SELECT billing_account_id FROM projects WHERE id = $2)
+               OR ba.id = (SELECT active_billing_account_id FROM user_billing_context WHERE subject = $1)
+             )
+         ) AS has_active_subscription`,
+      [subject, projectId],
+    )
+    return {
+      hasCreditBalance: Boolean(res.rows[0]?.has_credit_balance),
+      hasActiveSubscription: Boolean(res.rows[0]?.has_active_subscription),
+    }
+  }
+
+  private logGateBlocked(fields: {
+    code: string
+    status: number
+    subjectId: string
+    projectId?: string
+    scope?: string
+    current?: number
+    limit?: number
+    reason?: string
+  }): void {
+    const payload: Record<string, unknown> = {
+      event: 'access_gate_blocked',
+      code: fields.code,
+      status: fields.status,
+      subjectId: fields.subjectId,
+      ...(fields.projectId !== undefined ? { projectId: fields.projectId } : {}),
+      ...(fields.scope !== undefined ? { scope: fields.scope } : {}),
+      ...(fields.current !== undefined ? { current: fields.current } : {}),
+      ...(fields.limit !== undefined ? { limit: fields.limit } : {}),
+      ...(fields.reason !== undefined ? { reason: fields.reason } : {}),
+      timestamp: new Date().toISOString(),
+    }
+    console.warn(JSON.stringify(payload))
   }
 
   async evaluateAccess(params: {
@@ -400,43 +504,63 @@ export class AiAccessGateService {
 
   markTurnInFlight(projectId: string, nowMs = Date.now()): void {
     if (!this.config.concurrentTurnLockEnabled) return
+    this.lastTurnClearedAt.delete(projectId)
     this.inFlightTurns.set(projectId, nowMs)
   }
 
-  clearTurnInFlight(projectId: string): void {
+  clearTurnInFlight(projectId: string, nowMs = Date.now()): void {
     this.inFlightTurns.delete(projectId)
+    if (this.lastTurnClearedAt.size >= MAX_TRACKED_CLEARED_TURNS && !this.lastTurnClearedAt.has(projectId)) {
+      const ttlMs = this.config.inFlightTurnTtlSeconds * 1000
+      for (const [key, clearedAt] of this.lastTurnClearedAt) {
+        if (nowMs - clearedAt >= ttlMs) {
+          this.lastTurnClearedAt.delete(key)
+        }
+        if (this.lastTurnClearedAt.size < MAX_TRACKED_CLEARED_TURNS) break
+      }
+      if (this.lastTurnClearedAt.size >= MAX_TRACKED_CLEARED_TURNS) {
+        const oldestKey = this.lastTurnClearedAt.keys().next().value
+        if (oldestKey !== undefined) this.lastTurnClearedAt.delete(oldestKey)
+      }
+    }
+    this.lastTurnClearedAt.set(projectId, nowMs)
   }
 
-  private isProjectTurnInFlight(
+  private checkProjectTurnInFlight(
     projectId: string,
     studioStatus: TurnGateCheckInput['studioStatus'],
     nowMs: number,
-  ): boolean {
+  ): { inFlight: boolean; reason?: string } {
     const ttlMs = this.config.inFlightTurnTtlSeconds * 1000
     const trackedAt = this.inFlightTurns.get(projectId)
     if (trackedAt !== undefined) {
       if (nowMs - trackedAt < ttlMs) {
-        return true
+        return { inFlight: true, reason: 'in_flight_turn' }
       }
       this.inFlightTurns.delete(projectId)
     }
 
+    // IMPORTANT: `studioStatus.state === 'running'` tracks asynchronous Lane 2 background specialist
+    // workers (which legitimately run for minutes while Lane 1 Frontdesk accepts new customer turns).
+    // Never treat `studioStatus.state === 'running'` as a Frontdesk turn lock; only check genuine
+    // pre-reply Frontdesk coordinator stages (`received` / `triaging`) that have not already been
+    // superseded by a subsequent Frontdesk reply (`clearTurnInFlight`).
     if (studioStatus) {
       const updatedMs = studioStatus.updatedAt ? Date.parse(studioStatus.updatedAt) : Number.NaN
       const fresh = Number.isFinite(updatedMs) ? nowMs - updatedMs < ttlMs : false
-      if (fresh && studioStatus.state === 'running') {
-        return true
-      }
+      const clearedAt = this.lastTurnClearedAt.get(projectId)
+      const supersededByReply = clearedAt !== undefined && updatedMs <= clearedAt
       if (
         fresh &&
+        !supersededByReply &&
         studioStatus.coordinatorStage &&
-        ACTIVE_COORDINATOR_STAGES.has(studioStatus.coordinatorStage)
+        ACTIVE_FRONTDESK_COORDINATOR_STAGES.has(studioStatus.coordinatorStage)
       ) {
-        return true
+        return { inFlight: true, reason: `coordinator_stage:${studioStatus.coordinatorStage}` }
       }
     }
 
-    return false
+    return { inFlight: false }
   }
 
   private checkSlidingWindow(
@@ -444,19 +568,19 @@ export class AiAccessGateService {
     key: string,
     limit: number,
     nowMs: number,
-  ): { ok: boolean; retryAfterSeconds: number } {
-    if (limit <= 0) return { ok: true, retryAfterSeconds: 0 }
+  ): { ok: boolean; current: number; retryAfterSeconds: number } {
+    if (limit <= 0) return { ok: true, current: 0, retryAfterSeconds: 0 }
     const cutoff = nowMs - SLIDING_WINDOW_MS
     const existing = (bucketMap.get(key) ?? []).filter((ts) => ts > cutoff)
     if (existing.length >= limit) {
       const oldest = existing[0]!
       const retryAfterSeconds = Math.max(1, Math.ceil((oldest + SLIDING_WINDOW_MS - nowMs) / 1000))
       bucketMap.set(key, existing)
-      return { ok: false, retryAfterSeconds }
+      return { ok: false, current: existing.length, retryAfterSeconds }
     }
     existing.push(nowMs)
     bucketMap.set(key, existing)
-    return { ok: true, retryAfterSeconds: 0 }
+    return { ok: true, current: existing.length, retryAfterSeconds: 0 }
   }
 
   async assertAiTurnAllowed(input: TurnGateCheckInput): Promise<AiAccessEvaluation> {
@@ -470,6 +594,14 @@ export class AiAccessGateService {
       isOperator: input.isOperator,
     })
     if (!access.allowed) {
+      this.logGateBlocked({
+        code: 'AI_ACCESS_REQUIRES_INVITE',
+        status: 403,
+        subjectId: input.subject,
+        projectId: input.projectId,
+        scope: 'access_mode',
+        reason: access.reason,
+      })
       throw new HttpError(
         403,
         'AI_ACCESS_REQUIRES_INVITE',
@@ -484,21 +616,31 @@ export class AiAccessGateService {
       )
     }
 
-    // Tier 1a: Per-project concurrency lock (max 1 active in-flight turn per project; skipped in manual_release mode)
-    if (
-      !input.skipConcurrentTurnLock &&
-      this.config.concurrentTurnLockEnabled &&
-      this.isProjectTurnInFlight(input.projectId, input.studioStatus, nowMs)
-    ) {
-      throw new HttpError(
-        429,
-        'CONCURRENT_TURN_ACTIVE',
-        '当前项目上一轮请求仍在处理中，请稍候片刻再发送新消息。',
-        {
+    // Tier 1a: Per-project Frontdesk concurrency guard (max 1 active pre-reply Frontdesk turn per
+    // project; skipped in manual_release mode; never blocks when only Lane 2 background workers run)
+    if (!input.skipConcurrentTurnLock && this.config.concurrentTurnLockEnabled) {
+      const inFlightCheck = this.checkProjectTurnInFlight(input.projectId, input.studioStatus, nowMs)
+      if (inFlightCheck.inFlight) {
+        this.logGateBlocked({
+          code: 'CONCURRENT_TURN_ACTIVE',
+          status: 429,
+          subjectId: input.subject,
           projectId: input.projectId,
-          retryAfterSeconds: 5,
-        },
-      )
+          scope: 'project_concurrency',
+          current: 1,
+          limit: 1,
+          reason: inFlightCheck.reason,
+        })
+        throw new HttpError(
+          429,
+          'CONCURRENT_TURN_ACTIVE',
+          '当前项目上一轮请求仍在处理中，请稍候片刻再发送新消息。',
+          {
+            projectId: input.projectId,
+            retryAfterSeconds: 5,
+          },
+        )
+      }
     }
 
     // Tier 1b: Per-account & per-IP rate limit
@@ -510,6 +652,15 @@ export class AiAccessGateService {
         nowMs,
       )
       if (!accCheck.ok) {
+        this.logGateBlocked({
+          code: 'RATE_LIMIT_EXCEEDED',
+          status: 429,
+          subjectId: input.subject,
+          projectId: input.projectId,
+          scope: 'account',
+          current: accCheck.current,
+          limit: this.config.rateLimitTurnsPerMinute,
+        })
         throw new HttpError(
           429,
           'RATE_LIMIT_EXCEEDED',
@@ -527,6 +678,15 @@ export class AiAccessGateService {
         nowMs,
       )
       if (!ipCheck.ok) {
+        this.logGateBlocked({
+          code: 'RATE_LIMIT_EXCEEDED',
+          status: 429,
+          subjectId: input.subject,
+          projectId: input.projectId,
+          scope: 'ip',
+          current: ipCheck.current,
+          limit: this.config.rateLimitIpTurnsPerMinute,
+        })
         throw new HttpError(
           429,
           'RATE_LIMIT_EXCEEDED',
@@ -539,27 +699,60 @@ export class AiAccessGateService {
     const dayStart = utcDayStartIso(now)
     const resetsAt = nextUtcDayStartIso(now)
 
-    // Tier 2a: Per-account daily billable token cap
-    if (this.config.dailyAccountTokenCap > 0) {
-      const accUsageRes = await this.pool.query(
-        `SELECT COALESCE(SUM(billable_tokens), 0)::bigint AS used
-         FROM project_usage_reports
-         WHERE subject = $1 AND created_at >= $2::timestamptz`,
-        [input.subject, dayStart],
-      )
-      const used = Number(accUsageRes.rows[0]?.used ?? 0)
-      if (used >= this.config.dailyAccountTokenCap) {
-        throw new HttpError(
-          429,
-          'DAILY_QUOTA_EXCEEDED',
-          '您的账户今日 AI 算力调用已达上限，将于明日 UTC 00:00 自动重置。',
-          {
-            scope: 'account_tokens',
-            used,
-            cap: this.config.dailyAccountTokenCap,
-            resetsAt,
-          },
+    // Tier 2a: Per-account daily billable token cap.
+    // Free-trial cap (`dailyAccountTokenCap`) applies ONLY to unfunded free-trial accounts.
+    // Operators and allowlisted accounts are exempt from per-account caps; accounts with positive
+    // credit balance (> 0) or an active paid/monthly subscription are exempt from the free-trial
+    // cap and only bounded if an explicit `paidDailyAccountTokenCap` (> 0) is configured.
+    const freeAccountCap = this.config.dailyAccountTokenCap
+    const paidAccountCap = this.config.paidDailyAccountTokenCap ?? 0
+    if (freeAccountCap > 0 || paidAccountCap > 0) {
+      const isPrivileged =
+        input.isOperator ||
+        access.reason === 'operator' ||
+        access.allowlisted ||
+        (await this.isAllowlistedSubject(input.subject, input.isGuest))
+
+      if (!isPrivileged) {
+        const funding = await this.hasFundedBalanceOrActiveSubscription(
+          input.subject,
+          input.projectId,
         )
+        const isFunded = funding.hasCreditBalance || funding.hasActiveSubscription
+        const effectiveAccountCap = isFunded ? paidAccountCap : freeAccountCap
+        if (effectiveAccountCap > 0) {
+          const accUsageRes = await this.pool.query(
+            `SELECT COALESCE(SUM(billable_tokens), 0)::bigint AS used
+             FROM project_usage_reports
+             WHERE subject = $1 AND created_at >= $2::timestamptz`,
+            [input.subject, dayStart],
+          )
+          const used = Number(accUsageRes.rows[0]?.used ?? 0)
+          if (used >= effectiveAccountCap) {
+            this.logGateBlocked({
+              code: 'DAILY_QUOTA_EXCEEDED',
+              status: 429,
+              subjectId: input.subject,
+              projectId: input.projectId,
+              scope: 'account_tokens',
+              current: used,
+              limit: effectiveAccountCap,
+              reason: isFunded ? 'paid_daily_cap' : 'free_trial_daily_cap',
+            })
+            throw new HttpError(
+              429,
+              'DAILY_QUOTA_EXCEEDED',
+              '您的账户今日 AI 算力调用已达上限，将于明日 UTC 00:00 自动重置。',
+              {
+                scope: 'account_tokens',
+                tier: isFunded ? 'paid' : 'free_trial',
+                used,
+                cap: effectiveAccountCap,
+                resetsAt,
+              },
+            )
+          }
+        }
       }
     }
 
@@ -576,6 +769,15 @@ export class AiAccessGateService {
       )
       const turns = Number(projTurnsRes.rows[0]?.turns ?? 0)
       if (turns >= this.config.dailyProjectTurnCap) {
+        this.logGateBlocked({
+          code: 'DAILY_QUOTA_EXCEEDED',
+          status: 429,
+          subjectId: input.subject,
+          projectId: input.projectId,
+          scope: 'project_turns',
+          current: turns,
+          limit: this.config.dailyProjectTurnCap,
+        })
         throw new HttpError(
           429,
           'DAILY_QUOTA_EXCEEDED',
@@ -600,6 +802,15 @@ export class AiAccessGateService {
       )
       const globalUsed = Number(globalRes.rows[0]?.used ?? 0)
       if (globalUsed >= this.config.globalDailyTokenCap) {
+        this.logGateBlocked({
+          code: 'SITE_DAILY_BUDGET_REACHED',
+          status: 503,
+          subjectId: input.subject,
+          projectId: input.projectId,
+          scope: 'global_daily_tokens',
+          current: globalUsed,
+          limit: this.config.globalDailyTokenCap,
+        })
         // Emit idempotent alert event into telemetry_outbox so Store gets notified once per day
         await enqueueTelemetryEvent(this.pool, {
           idempotencyKey: `alert:site_daily_budget:${utcDayKey(now)}`,
@@ -646,6 +857,7 @@ export class AiAccessGateService {
       concurrentTurnLockEnabled: this.config.concurrentTurnLockEnabled,
       inFlightTurnTtlSeconds: this.config.inFlightTurnTtlSeconds,
       dailyAccountTokenCap: this.config.dailyAccountTokenCap,
+      paidDailyAccountTokenCap: this.config.paidDailyAccountTokenCap ?? 0,
       dailyProjectTurnCap: this.config.dailyProjectTurnCap,
       globalDailyTokenCap: this.config.globalDailyTokenCap,
     }

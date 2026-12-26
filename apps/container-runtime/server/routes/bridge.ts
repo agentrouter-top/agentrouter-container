@@ -466,7 +466,11 @@ export async function routeBridge(
       const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
       const result = await store.updateStudioStatus(projectId, rawBody)
       await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
-      if (result.studioStatus.state === 'idle') {
+      if (
+        result.studioStatus.state === 'idle' ||
+        result.studioStatus.coordinatorStage === 'replying' ||
+        result.studioStatus.coordinatorStage === 'dispatching'
+      ) {
         accessGate.clearTurnInFlight(projectId)
       }
       sendJson(res, 200, result)
