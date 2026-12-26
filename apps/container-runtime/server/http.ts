@@ -10,6 +10,7 @@ import { StoreBusinessSyncReporter } from './business-sync.ts'
 import type { RuntimeConfig } from './config.ts'
 import { sha256Hex24 } from './domains/shared/css-bundler.ts'
 import { resolveRuntimeBuildHash, serveStaticWeb } from './domains/shared/static-web.ts'
+import { registerSignalEventsBus } from './domains/signals/platform-signals-repo.ts'
 import { HttpError } from './errors.ts'
 import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
@@ -25,6 +26,7 @@ import {
 import { tryRouteOperator } from './routes/operator.ts'
 import { tryRoutePersonalSpaceAndAliases } from './routes/personal-space.ts'
 import { tryRouteCustomerProjects } from './routes/projects.ts'
+import { tryRouteBridgeSignals, tryRoutePlatformThreads } from './routes/signal-bus.ts'
 import { tryRouteAdminTelemetry, tryRoutePublicSignals } from './routes/signals.ts'
 import { tryRouteAdminSpaces, tryRouteCustomerSpacesAndVault } from './routes/spaces.ts'
 import type { ContainerStore } from './store.ts'
@@ -53,6 +55,7 @@ export function createContainerRuntimeServer(options: {
   businessSyncReporter?: StoreBusinessSyncReporter
 }): ContainerRuntimeServer {
   const { config, store, auth } = options
+  registerSignalEventsBus(store.pool, store.eventsBus)
   const accessGate =
     options.accessGate ??
     new AiAccessGateService(store.pool, config.aiAccessGate, {
@@ -176,6 +179,10 @@ export function createContainerRuntimeServer(options: {
         return
       }
 
+      if (await tryRouteBridgeSignals(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
       if (pathname.startsWith('/api/bridge/v1')) {
         auth.requireBridgeAuth(req)
         await routeBridge(ctx, method, pathname, url, req, res)
@@ -183,6 +190,10 @@ export function createContainerRuntimeServer(options: {
       }
 
       if (await tryRoutePersonalSpaceAndAliases(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
+      if (await tryRoutePlatformThreads(ctx, method, pathname, url, req, res)) {
         return
       }
 

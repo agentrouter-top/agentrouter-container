@@ -1,10 +1,22 @@
 // Self-bootstrapping Platform Feedback & 1-5 Experience Rating Inbox repository.
 // Zero edits to `server/db.ts` or `server/store.ts`; schema auto-bootstraps via `WeakMap<Pool, Promise<void>>`.
 import { randomUUID } from 'node:crypto'
+import type { EventEmitter } from 'node:events'
 import type { Pool } from 'pg'
 import { z } from 'zod'
+import type {
+  PlatformSignal,
+  PlatformSignalSeverity,
+  PlatformSignalSource,
+} from '@agentrouter-top/container-protocol'
+import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { toIso } from '../shared/mappers.ts'
+import {
+  emitPlatformSignalLive,
+  ensureSignalBusSchema,
+  insertPlatformSignalTx,
+} from '../signals/platform-signals-repo.ts'
 import { sanitizeFeedbackContext, sanitizeFeedbackText } from './feedback-sanitizer.ts'
 import { emitFeedbackCreatedSignalFireAndForget } from './feedback-signal-emitter.ts'
 
@@ -199,24 +211,32 @@ interface InsertFeedbackInternalInput {
   comment?: string | null
   context?: unknown
   idempotencyKey?: string | null
+  eventsBus?: EventEmitter
+}
+
+function mapFeedbackSeverityToSignal(severity: FeedbackSeverity): PlatformSignalSeverity {
+  if (severity === 'blocker') return 'critical'
+  return severity
+}
+
+function mapFeedbackSourceToSignal(
+  source: FeedbackSource,
+  actorRole: FeedbackActorRole,
+): PlatformSignalSource {
+  if (source === 'rating_inline') return 'rating_inline'
+  if (actorRole === 'agent') return 'agent_mcp'
+  return 'customer_ui'
 }
 
 async function insertSanitizedFeedback(
   pool: Pool,
   input: InsertFeedbackInternalInput,
 ): Promise<{ feedback: FeedbackRecord; deduplicated: boolean }> {
+  // Always bootstrap schemas BEFORE entering a transaction (prevents pool deadlock when PG_POOL_MAX=1).
   await ensureFeedbackSchema(pool)
+  await ensureSignalBusSchema(pool)
 
   const idemKey = input.idempotencyKey?.trim() || null
-  if (idemKey) {
-    const existing = await pool.query(
-      `SELECT * FROM platform_feedback WHERE idempotency_key = $1`,
-      [idemKey],
-    )
-    if (existing.rows[0]) {
-      return { feedback: mapFeedbackRow(existing.rows[0]), deduplicated: true }
-    }
-  }
 
   const summaryRes = sanitizeFeedbackText(input.summary, { maxChars: 500 })
   const safeSummary = summaryRes.text || '[REDACTED]'
@@ -242,52 +262,121 @@ async function insertSanitizedFeedback(
   const safeSuggestedFix = fixRes ? (fixRes.text || '[REDACTED]') : null
   const safeComment = commentRes ? (commentRes.text || '[REDACTED]') : null
 
-  try {
-    const { rows } = await pool.query(
-      `INSERT INTO platform_feedback (
-         id, project_id, subject, actor_role, source, category, severity,
-         rating, trigger_source, summary, suggested_fix, comment,
-         context_json, untrusted_telemetry, scrub_applied, idempotency_key, created_at
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7,
-         $8, $9, $10, $11, $12,
-         $13::jsonb, TRUE, $14, $15, date_trunc('milliseconds', NOW())
-       )
-       RETURNING *`,
-      [
-        id,
-        input.projectId,
-        input.subject,
-        input.actorRole,
-        input.source,
-        input.category,
-        input.severity,
-        input.rating,
-        input.trigger,
-        safeSummary,
-        safeSuggestedFix,
-        safeComment,
-        JSON.stringify(ctxRes.context),
-        scrubApplied,
-        idemKey,
-      ],
-    )
-    const feedback = mapFeedbackRow(rows[0]!)
-    emitFeedbackCreatedSignalFireAndForget(feedback)
-    return { feedback, deduplicated: false }
-  } catch (err) {
-    const pgCode = (err as { code?: string })?.code
-    if (idemKey && pgCode === '23505') {
-      const existing = await pool.query(
+  const txResult = await withTransaction(pool, async (client) => {
+    if (idemKey) {
+      const existing = await client.query(
         `SELECT * FROM platform_feedback WHERE idempotency_key = $1`,
         [idemKey],
       )
       if (existing.rows[0]) {
-        return { feedback: mapFeedbackRow(existing.rows[0]), deduplicated: true }
+        return {
+          feedback: mapFeedbackRow(existing.rows[0]),
+          signal: null as PlatformSignal | null,
+          deduplicated: true,
+        }
       }
     }
-    throw err
+
+    const insertSql = idemKey
+      ? `INSERT INTO platform_feedback (
+           id, project_id, subject, actor_role, source, category, severity,
+           rating, trigger_source, summary, suggested_fix, comment,
+           context_json, untrusted_telemetry, scrub_applied, idempotency_key, created_at
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6, $7,
+           $8, $9, $10, $11, $12,
+           $13::jsonb, TRUE, $14, $15, date_trunc('milliseconds', NOW())
+         )
+         ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+         RETURNING *`
+      : `INSERT INTO platform_feedback (
+           id, project_id, subject, actor_role, source, category, severity,
+           rating, trigger_source, summary, suggested_fix, comment,
+           context_json, untrusted_telemetry, scrub_applied, idempotency_key, created_at
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6, $7,
+           $8, $9, $10, $11, $12,
+           $13::jsonb, TRUE, $14, $15, date_trunc('milliseconds', NOW())
+         )
+         RETURNING *`
+
+    const { rows } = await client.query(insertSql, [
+      id,
+      input.projectId,
+      input.subject,
+      input.actorRole,
+      input.source,
+      input.category,
+      input.severity,
+      input.rating,
+      input.trigger,
+      safeSummary,
+      safeSuggestedFix,
+      safeComment,
+      JSON.stringify(ctxRes.context),
+      scrubApplied,
+      idemKey,
+    ])
+
+    if (!rows[0] && idemKey) {
+      const existing = await client.query(
+        `SELECT * FROM platform_feedback WHERE idempotency_key = $1`,
+        [idemKey],
+      )
+      if (existing.rows[0]) {
+        return {
+          feedback: mapFeedbackRow(existing.rows[0]),
+          signal: null as PlatformSignal | null,
+          deduplicated: true,
+        }
+      }
+      throw new Error(`Failed to resolve deduplicated platform_feedback row for key=${idemKey}`)
+    }
+
+    const feedback = mapFeedbackRow(rows[0]!)
+    const signalTitle =
+      feedback.rating !== null
+        ? `体验评分 ${feedback.rating}/5`
+        : `[${feedback.category}] ${safeSummary.slice(0, 120)}`
+    const signalSummary = safeComment
+      ? `${safeSummary} — ${safeComment}`.slice(0, 1000)
+      : safeSummary
+
+    const { signal } = await insertPlatformSignalTx(client, {
+      topic: 'user.feedback',
+      severity: mapFeedbackSeverityToSignal(feedback.severity),
+      source: mapFeedbackSourceToSignal(feedback.source, feedback.actorRole),
+      projectId: feedback.projectId,
+      subject: feedback.subject,
+      actorRole: feedback.actorRole,
+      actorId: feedback.subject,
+      title: signalTitle,
+      summary: signalSummary,
+      payload: {
+        feedbackId: feedback.id,
+        category: feedback.category,
+        source: feedback.source,
+        rating: feedback.rating,
+        trigger: feedback.trigger,
+        suggestedFix: feedback.suggestedFix,
+        comment: feedback.comment,
+        context: feedback.context,
+      },
+      idempotencyKey: `fbk_sig:${feedback.id}`,
+      preScrubbed: scrubApplied,
+    })
+
+    return { feedback, signal, deduplicated: false }
+  })
+
+  if (!txResult.deduplicated) {
+    if (txResult.signal) {
+      emitPlatformSignalLive(pool, txResult.signal, input.eventsBus)
+    }
+    emitFeedbackCreatedSignalFireAndForget(txResult.feedback)
   }
+
+  return { feedback: txResult.feedback, deduplicated: txResult.deduplicated }
 }
 
 export async function createBridgeFeedback(
@@ -297,6 +386,7 @@ export async function createBridgeFeedback(
     urlProjectId?: string | null
     agentId?: string | null
     subject?: string | null
+    eventsBus?: EventEmitter
   },
 ): Promise<{
   feedback: FeedbackRecord
@@ -327,6 +417,7 @@ export async function createBridgeFeedback(
     comment: null,
     context: parsed.context,
     idempotencyKey: parsed.idempotencyKey ?? null,
+    eventsBus: options.eventsBus,
   })
   return {
     ...result,
@@ -340,6 +431,7 @@ export async function createExperienceRating(
   options: {
     subject: string
     rawBody: unknown
+    eventsBus?: EventEmitter
   },
 ): Promise<{ feedback: FeedbackRecord; deduplicated: boolean }> {
   const parsed = CustomerExperienceRatingRequestSchema.parse(options.rawBody)
@@ -361,6 +453,7 @@ export async function createExperienceRating(
     comment: parsed.comment ?? null,
     context: {},
     idempotencyKey: parsed.idempotencyKey ?? null,
+    eventsBus: options.eventsBus,
   })
 }
 
@@ -369,6 +462,7 @@ export async function createCustomerFeedback(
   options: {
     subject: string
     rawBody: unknown
+    eventsBus?: EventEmitter
   },
 ): Promise<{ feedback: FeedbackRecord; deduplicated: boolean }> {
   const parsed = CustomerFeedbackRequestSchema.parse(options.rawBody)
@@ -386,6 +480,7 @@ export async function createCustomerFeedback(
     comment: parsed.comment ?? null,
     context: parsed.context,
     idempotencyKey: parsed.idempotencyKey ?? null,
+    eventsBus: options.eventsBus,
   })
 }
 

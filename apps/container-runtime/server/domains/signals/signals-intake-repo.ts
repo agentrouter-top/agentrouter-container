@@ -4,6 +4,8 @@ import {
   matchesEventPattern,
   type DelegationLevel,
   type EventPayload,
+  type PlatformSignal,
+  type PlatformSignalSeverity,
   type ProjectEvent,
   type SignalEnvelope,
   type SingleRuleWhitelistEntry,
@@ -11,7 +13,26 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { matchesSubjectPattern, type SignalIntakeResponse, type StoreDomainContext } from '../shared/types.ts'
+import { ensureSignalBusSchema, insertPlatformSignalTx } from './platform-signals-repo.ts'
 import { handleSignalRecoveryTx, updateSignalCaseIntakeData } from './signal-helpers.ts'
+
+function mapIntakeSeverityToPlatformSignal(
+  severity: SignalEnvelope['severity'],
+): PlatformSignalSeverity {
+  if (severity === 'critical') return 'critical'
+  if (severity === 'warn') return 'high'
+  return 'info'
+}
+
+function resolveIntakeSummary(envelope: SignalEnvelope): string {
+  if (typeof envelope.payload?.summary === 'string' && envelope.payload.summary.trim()) {
+    return envelope.payload.summary.trim()
+  }
+  if (typeof envelope.payload?.channelName === 'string' && envelope.payload.channelName.trim()) {
+    return envelope.payload.channelName.trim()
+  }
+  return envelope.subject
+}
 
 export class SignalsIntakeDomain {
   private readonly ctx: StoreDomainContext
@@ -122,6 +143,55 @@ export class SignalsIntakeDomain {
   async ingestSignal(envelope: SignalEnvelope): Promise<SignalIntakeResponse> {
     const writtenStoragePaths: string[] = []
     let notifyPayload: { projectId: string; event: ProjectEvent } | null = null
+    let emittedPlatformSignal: PlatformSignal | null = null
+
+    await ensureSignalBusSchema(this.ctx.pool)
+
+    const recordOpsPlatformSignalTx = async (
+      client: PoolClient,
+      meta: {
+        projectId: string | null
+        caseId: string | null
+        outcome: string
+        occurrenceCount?: number
+      },
+    ): Promise<void> => {
+      const payloadSummary = resolveIntakeSummary(envelope)
+      const sigTitle = `[${envelope.severity.toUpperCase()}] ${payloadSummary} · ${envelope.event_type}`.slice(
+        0,
+        200,
+      )
+      const sigSummary = `${envelope.source} ${envelope.event_type} (${envelope.subject}): ${payloadSummary}`.slice(
+        0,
+        1000,
+      )
+      const sigRes = await insertPlatformSignalTx(client, {
+        topic: 'ops.supply_alert',
+        severity: mapIntakeSeverityToPlatformSignal(envelope.severity),
+        source: 'webhook_intake',
+        projectId: meta.projectId,
+        subject: envelope.subject,
+        actorRole: 'system',
+        actorId: envelope.source,
+        title: sigTitle,
+        summary: sigSummary,
+        payload: {
+          eventId: envelope.event_id,
+          eventType: envelope.event_type,
+          dedupeKey: envelope.dedupe_key,
+          traceId: envelope.trace_id,
+          occurredAt: envelope.occurred_at,
+          outcome: meta.outcome,
+          ...(meta.caseId ? { caseId: meta.caseId } : {}),
+          ...(meta.occurrenceCount !== undefined ? { occurrenceCount: meta.occurrenceCount } : {}),
+          ...(envelope.payload ?? {}),
+        },
+        idempotencyKey: `intake:${envelope.event_id}`,
+      })
+      if (!sigRes.deduplicated) {
+        emittedPlatformSignal = sigRes.signal
+      }
+    }
 
     let txResult: SignalIntakeResponse
     try {
@@ -299,6 +369,18 @@ export class SignalsIntakeDomain {
             signalActor,
           })
           if (recovered.notifyPayload) notifyPayload = recovered.notifyPayload
+          await recordOpsPlatformSignalTx(client, {
+            projectId: recovered.notifyPayload?.projectId ?? null,
+            caseId:
+              typeof recovered.response.body.caseId === 'string'
+                ? recovered.response.body.caseId
+                : null,
+            outcome: recovered.response.body.noOpenCase ? 'recovery_noop' : 'recovered',
+            occurrenceCount:
+              typeof recovered.response.body.occurrenceCount === 'number'
+                ? recovered.response.body.occurrenceCount
+                : undefined,
+          })
           return recovered.response
         }
 
@@ -476,6 +558,13 @@ export class SignalsIntakeDomain {
               projectId,
             ],
           )
+
+          await recordOpsPlatformSignalTx(client, {
+            projectId,
+            caseId,
+            outcome: 'coalesced',
+            occurrenceCount: nextCount,
+          })
 
           notifyPayload = { projectId, event }
           return {
@@ -699,6 +788,13 @@ export class SignalsIntakeDomain {
           ],
         )
 
+        await recordOpsPlatformSignalTx(client, {
+          projectId,
+          caseId,
+          outcome: 'opened',
+          occurrenceCount: 1,
+        })
+
         notifyPayload = { projectId, event }
         return {
           status: 201,
@@ -724,6 +820,9 @@ export class SignalsIntakeDomain {
     const emitted = notifyPayload as { projectId: string; event: ProjectEvent } | null
     if (emitted) {
       this.ctx.notifyProject(emitted.projectId, emitted.event)
+    }
+    if (emittedPlatformSignal) {
+      this.ctx.eventsBus.emit('platform_signal', emittedPlatformSignal)
     }
     return txResult
   }

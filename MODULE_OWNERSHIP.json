@@ -274,13 +274,18 @@
           "title": "Server Signals Intake, Telemetry & Store Business Sync",
           "paths": [
             "apps/container-runtime/server/domains/signals/**",
+            "apps/container-runtime/server/domains/feedback/**",
             "apps/container-runtime/server/routes/signals.ts",
+            "apps/container-runtime/server/routes/feedback.ts",
+            "apps/container-runtime/server/routes/signal-bus.ts",
             "apps/container-runtime/server/signals.ts",
             "apps/container-runtime/server/telemetry.ts",
             "apps/container-runtime/server/business-sync.ts",
-            "apps/container-runtime/test/telemetry.test.ts"
+            "apps/container-runtime/test/telemetry.test.ts",
+            "apps/container-runtime/test/signal-bus.test.ts",
+            "apps/container-runtime/test/mcp-canvas-feedback.test.ts"
           ],
-          "testCmd": "npx vitest run apps/container-runtime/test/telemetry.test.ts apps/container-runtime/test/signal-intake.test.ts"
+          "testCmd": "npx vitest run apps/container-runtime/test/telemetry.test.ts apps/container-runtime/test/signal-intake.test.ts apps/container-runtime/test/signal-bus.test.ts apps/container-runtime/test/mcp-canvas-feedback.test.ts"
         },
         {
           "id": "server-facades",
@@ -340,8 +345,28 @@
           "testCmd": "npm run check --workspace packages/agent-bridge"
         },
         {
+          "id": "bridge-signal-sidecar",
+          "title": "Agent Bridge Universal Signal MCP Tool, Sidecar SSE Receiver & 0-Token Signal Waiter",
+          "paths": [
+            "packages/agent-bridge/src/sidecar/**",
+            "packages/agent-bridge/src/tools-signals.ts",
+            "packages/agent-bridge/test/signal-*.test.ts",
+            "packages/agent-bridge/test/mcp-canvas-feedback.test.ts"
+          ],
+          "testCmd": "npx vitest run packages/agent-bridge/test/signal-mcp-and-client.test.ts packages/agent-bridge/test/signal-sidecar-and-wait.test.ts packages/agent-bridge/test/mcp-canvas-feedback.test.ts"
+        },
+        {
+          "id": "plugin-agentrouter-signals",
+          "title": "Antigravity Native Plugin: AgentRouter Signals Sidecar, PreInvocation Injector & Coordinator Discipline Watchdog",
+          "paths": [
+            "packages/agentrouter-signals-plugin/**",
+            "apps/container-runtime/test/signal-agy-plugin.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/signal-agy-plugin.test.ts && agy plugin validate packages/agentrouter-signals-plugin --strict"
+        },
+        {
           "id": "protocol-contracts",
-          "title": "Container Protocol Contracts (actors, annotations, bridge, cards, catalog, entitlements)",
+          "title": "Container Protocol Contracts (actors, annotations, bridge, cards, catalog, entitlements, signals-bus)",
           "paths": [
             "packages/container-protocol/src/actors.ts",
             "packages/container-protocol/src/annotations.ts",
@@ -349,6 +374,7 @@
             "packages/container-protocol/src/cards.ts",
             "packages/container-protocol/src/catalog.ts",
             "packages/container-protocol/src/entitlements.ts",
+            "packages/container-protocol/src/signals-bus.ts",
             "packages/container-protocol/tsconfig.json",
             "packages/container-protocol/test/**"
           ],

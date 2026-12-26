@@ -530,6 +530,94 @@ const SCHEMA_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_bridge_executors_last_seen
      ON bridge_executors (last_seen_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS platform_signals (
+    seq BIGSERIAL PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    topic TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'medium'
+      CHECK (severity IN ('critical', 'high', 'medium', 'low', 'info')),
+    status TEXT NOT NULL DEFAULT 'pending'
+      CHECK (status IN ('pending', 'acked', 'resolved')),
+    source TEXT NOT NULL,
+    project_id TEXT,
+    thread_id TEXT,
+    subject TEXT,
+    actor_role TEXT NOT NULL DEFAULT 'system'
+      CHECK (actor_role IN ('customer', 'agent', 'operator', 'platform_agent', 'system')),
+    actor_id TEXT,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    untrusted_telemetry BOOLEAN NOT NULL DEFAULT TRUE CHECK (untrusted_telemetry = TRUE),
+    scrub_applied BOOLEAN NOT NULL DEFAULT FALSE,
+    idempotency_key TEXT,
+    acked_by TEXT,
+    acked_at TIMESTAMPTZ,
+    resolved_by TEXT,
+    resolved_at TIMESTAMPTZ,
+    ack_note TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_signals_status_seq
+     ON platform_signals (status, seq ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_signals_topic_seq
+     ON platform_signals (topic, seq ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_signals_project_seq
+     ON platform_signals (project_id, seq DESC) WHERE project_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_signals_thread_seq
+     ON platform_signals (thread_id, seq DESC) WHERE thread_id IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_signals_idem
+     ON platform_signals (idempotency_key) WHERE idempotency_key IS NOT NULL`,
+
+  `CREATE TABLE IF NOT EXISTS platform_threads (
+    id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    project_id TEXT,
+    kind TEXT NOT NULL
+      CHECK (kind IN ('feedback', 'rating', 'design_cocreate', 'support', 'iteration_request', 'outreach')),
+    status TEXT NOT NULL DEFAULT 'open'
+      CHECK (status IN ('open', 'awaiting_user', 'awaiting_platform', 'resolved', 'archived')),
+    title TEXT NOT NULL,
+    priority TEXT NOT NULL DEFAULT 'medium'
+      CHECK (priority IN ('critical', 'high', 'medium', 'low')),
+    unread_by_user_count INTEGER NOT NULL DEFAULT 0 CHECK (unread_by_user_count >= 0),
+    unread_by_platform_count INTEGER NOT NULL DEFAULT 0 CHECK (unread_by_platform_count >= 0),
+    last_message_seq BIGINT NOT NULL DEFAULT 0,
+    last_message_at TIMESTAMPTZ,
+    metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    untrusted_telemetry BOOLEAN NOT NULL DEFAULT TRUE CHECK (untrusted_telemetry = TRUE),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_threads_subject_updated
+     ON platform_threads (subject, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_threads_status_updated
+     ON platform_threads (status, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_threads_project_updated
+     ON platform_threads (project_id, updated_at DESC) WHERE project_id IS NOT NULL`,
+
+  `CREATE TABLE IF NOT EXISTS platform_thread_messages (
+    seq BIGSERIAL PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL REFERENCES platform_threads(id) ON DELETE CASCADE,
+    author_role TEXT NOT NULL
+      CHECK (author_role IN ('user', 'platform_agent', 'operator', 'system')),
+    author_id TEXT NOT NULL,
+    author_name TEXT,
+    body TEXT NOT NULL,
+    rich_blocks_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    signal_id TEXT,
+    untrusted_telemetry BOOLEAN NOT NULL DEFAULT TRUE CHECK (untrusted_telemetry = TRUE),
+    scrub_applied BOOLEAN NOT NULL DEFAULT FALSE,
+    idempotency_key TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_thread_messages_thread_seq
+     ON platform_thread_messages (thread_id, seq ASC)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_thread_messages_idem
+     ON platform_thread_messages (thread_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
 ]
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {
