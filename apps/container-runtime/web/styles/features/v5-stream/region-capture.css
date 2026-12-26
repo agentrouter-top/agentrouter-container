@@ -1,0 +1,234 @@
+/* ==========================================================================
+   XuZhang (序章) V5 C1 — Single-Path In-Page Region Screenshot & Vector Markup
+   Misty Alabaster x Pure Porcelain (#FFFFFF) x Twilight Indigo (#4A429A)
+   Strict Craft: Solid-Alpha 4-Pane Scrims (rgba(24, 23, 37, 0.28)), ZERO blur!
+   ========================================================================== */
+
+.v5-rc-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1250;
+  cursor: crosshair;
+  user-select: none;
+  font-family: var(--v5-font-sans, "MiSans", "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif);
+}
+.v5-rc-overlay .hidden { display: none !important; }
+
+/* 4-Pane Solid-Alpha Scrim (Zero Blur — Selected Region Pixels Stay 100% Sharp) */
+.v5-rc-scrim {
+  position: fixed;
+  background: rgba(24, 23, 37, 0.28);
+  pointer-events: none;
+  z-index: 1251;
+}
+
+/* Top Floating Solid-Porcelain Guide Pill */
+.v5-rc-guide-pill {
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1265;
+  background: var(--v5-paper, #FFFFFF);
+  border: 1px solid var(--v5-line-soft, #E4E4EE);
+  border-radius: 999px;
+  padding: 6px 14px;
+  box-shadow: 0 4px 12px -4px rgba(24, 23, 37, 0.08), 0 16px 36px -16px rgba(24, 23, 37, 0.18);
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 11.4px;
+  font-weight: 560;
+  color: var(--v5-ink, #181725);
+  pointer-events: auto;
+  cursor: default;
+  max-width: calc(100vw - 28px);
+}
+.v5-rc-guide-dot { width: 6.5px; height: 6.5px; border-radius: 50%; background: #4A429A; flex-shrink: 0; }
+.v5-rc-guide-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.v5-rc-guide-dim {
+  font-family: var(--v5-font-mono, "Cascadia Mono", "IBM Plex Mono", Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.8px;
+  font-weight: 650;
+  color: #4A429A;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.v5-rc-guide-btn {
+  appearance: none;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--v5-line-soft, #E4E4EE);
+  background: var(--v5-surface, #FAF9FC);
+  font-family: inherit;
+  font-size: 10.6px;
+  font-weight: 580;
+  color: var(--v5-ink-sec, #4E4A64);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 130ms ease, color 130ms ease, background-color 130ms ease;
+}
+.v5-rc-guide-btn:hover { border-color: rgba(74, 66, 154, 0.28); color: #3D3682; background: #F4F2FA; }
+
+/* Crisp Selection Frame + 4 Corner Handles + Dimension Pill */
+.v5-rc-box {
+  position: fixed;
+  z-index: 1255;
+  border: 1.5px solid #4A429A;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.88);
+  box-sizing: border-box;
+  cursor: crosshair;
+  pointer-events: none;
+}
+.v5-rc-handle {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  background: var(--v5-paper, #FFFFFF);
+  border: 1.5px solid #4A429A;
+  border-radius: 2px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.v5-rc-handle.tl { top: -4px; left: -4px; }
+.v5-rc-handle.tr { top: -4px; right: -4px; }
+.v5-rc-handle.bl { bottom: -4px; left: -4px; }
+.v5-rc-handle.br { bottom: -4px; right: -4px; }
+.v5-rc-dim-badge {
+  position: absolute;
+  top: -26px;
+  left: 0;
+  background: #181725;
+  color: #FFFFFF;
+  font-family: var(--v5-font-mono, "Cascadia Mono", "IBM Plex Mono", Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.2px;
+  font-weight: 560;
+  line-height: 1.3;
+  padding: 2.5px 7.5px;
+  border-radius: 5px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.v5-rc-dim-badge.is-inside { top: 6px; left: 6px; }
+.v5-rc-annot-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+
+/* Solid-Porcelain Floating Vector Markup Toolbar (Single Unified Destination) */
+.v5-rc-toolbar-wrap {
+  position: fixed;
+  z-index: 1270;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  cursor: default;
+  pointer-events: auto;
+}
+.v5-rc-toolbar {
+  background: var(--v5-paper, #FFFFFF);
+  border: 1px solid #E4E4EE;
+  border-radius: 10px;
+  padding: 4px 5px;
+  box-shadow: 0 2px 6px rgba(24, 23, 37, 0.05), 0 18px 42px -18px rgba(24, 23, 37, 0.20);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+.v5-rc-toolbar-hint {
+  background: var(--v5-paper, #FFFFFF);
+  border: 1px solid #E4E4EE;
+  border-radius: 7px;
+  padding: 3.5px 10px;
+  box-shadow: 0 1px 3px rgba(24, 23, 37, 0.04);
+  font-size: 10.4px;
+  color: var(--v5-ink-muted, #626078);
+  white-space: nowrap;
+}
+
+.v5-rc-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-family: inherit;
+  font-size: 11.2px;
+  font-weight: 560;
+  color: var(--v5-ink-body, #2A253D);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.v5-rc-btn:hover:not(:disabled) { background: var(--v5-surface, #FAF9FC); color: var(--v5-ink, #181725); }
+.v5-rc-btn.is-active { background: #F4F2FA; color: #3D3682; font-weight: 640; }
+.v5-rc-btn:disabled { opacity: 0.4; cursor: default; }
+.v5-rc-btn svg { width: 13.5px; height: 13.5px; display: block; flex-shrink: 0; }
+.v5-rc-sep { width: 1px; height: 16px; background: #E4E4EE; margin: 0 2px; flex-shrink: 0; }
+
+.v5-rc-swatch {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid var(--v5-paper, #FFFFFF);
+  box-shadow: 0 0 0 1px rgba(24, 23, 37, 0.16);
+  margin: 0 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: box-shadow 120ms ease, transform 120ms ease;
+}
+.v5-rc-swatch:hover { transform: scale(1.08); }
+.v5-rc-swatch.is-active { box-shadow: 0 0 0 1.8px #181725; }
+
+.v5-rc-primary {
+  appearance: none;
+  border: 0;
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 7px;
+  background: #4A429A;
+  color: #FFFFFF;
+  font-family: inherit;
+  font-size: 11.4px;
+  font-weight: 620;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background-color 130ms ease;
+}
+.v5-rc-primary:hover:not(:disabled) { background: #3D3682; }
+.v5-rc-primary:disabled { opacity: 0.55; cursor: wait; }
+
+.v5-rc-cancel {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-family: inherit;
+  font-size: 11.2px;
+  font-weight: 540;
+  color: var(--v5-ink-muted, #626078);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.v5-rc-cancel:hover { background: var(--v5-surface, #FAF9FC); color: var(--v5-ink, #181725); }
+
+.v5-rc-guide-btn:focus-visible,
+.v5-rc-btn:focus-visible,
+.v5-rc-swatch:focus-visible,
+.v5-rc-primary:focus-visible,
+.v5-rc-cancel:focus-visible {
+  outline: 2px solid rgba(74, 66, 154, 0.42);
+  outline-offset: 1px;
+}
