@@ -1,5 +1,5 @@
 import http from 'node:http'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
@@ -303,4 +303,20 @@ describe('Document Canvas Backend: DOCX Export, Quota-Exempt Export, Quote Messa
       expect(badFormatRes.status).toBe(400)
     },
   )
+
+  it('vendors the browser-compatible pdfjs-dist legacy build with ES2025/ES2026 polyfills for Chrome <145 / Safari <26.2', async () => {
+    const webVendorPdfDir = path.resolve(import.meta.dirname, '..', 'web', 'vendor', 'pdfjs')
+    for (const filename of ['pdf.min.mjs', 'pdf.worker.min.mjs']) {
+      const code = await readFile(path.join(webVendorPdfDir, filename), 'utf8')
+      expect(code.length, `${filename} should be non-empty`).toBeGreaterThan(200_000)
+      // pdfjs-dist@6.x calls Map/WeakMap.prototype.getOrInsertComputed, Math.sumPrecise, and
+      // Uint8Array.fromBase64 during page.render(); non-legacy builds omit core-js polyfills
+      // and crash with `TypeError: ...getOrInsertComputed is not a function` on Chrome < 145.
+      expect(code, `${filename} must polyfill Map.prototype.getOrInsertComputed`).toContain('target:"Map"')
+      expect(code, `${filename} must polyfill WeakMap.prototype.getOrInsertComputed`).toContain('target:"WeakMap"')
+      expect(code, `${filename} must include getOrInsertComputed polyfill`).toContain('getOrInsertComputed')
+      expect(code, `${filename} must include sumPrecise polyfill`).toContain('sumPrecise')
+      expect(code, `${filename} must include fromBase64 polyfill`).toContain('fromBase64')
+    }
+  })
 })

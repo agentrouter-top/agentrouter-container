@@ -110,12 +110,19 @@ export function createHeartbeatTips({
   }
 
   function updateClock() {
-    secEl.textContent = formatHeartbeatElapsed(nowFn() - startedAtMs)
+    const nextText = formatHeartbeatElapsed(nowFn() - startedAtMs)
+    if (secEl.textContent !== nextText) {
+      secEl.textContent = nextText
+    }
   }
 
   function startTimers() {
     if (!brailleTimer) {
       brailleTimer = setInterval(() => {
+        if (!isRunning) {
+          stopTimers()
+          return
+        }
         brailleIdx = (brailleIdx + 1) % BRAILLE_FRAMES.length
         brailleEl.textContent = BRAILLE_FRAMES[brailleIdx]
       }, brailleTickMs)
@@ -130,8 +137,22 @@ export function createHeartbeatTips({
 
   function update({ running = false, message = '', startedAt = null } = {}) {
     const nextRunning = Boolean(running)
-    if (message && String(message).trim()) {
-      msgEl.textContent = String(message).trim()
+    if (message) {
+      const cleanMsg = String(message).trim()
+      if (cleanMsg && msgEl.textContent !== cleanMsg) {
+        msgEl.textContent = cleanMsg
+      }
+    }
+    if (!nextRunning) {
+      if (!isRunning) {
+        if (brailleTimer || clockTimer || tipTimer || swapTimer) stopTimers()
+        return
+      }
+      isRunning = false
+      block.dataset.running = 'false'
+      block.classList.add('is-collapsed')
+      stopTimers()
+      return
     }
     const parsedStart =
       typeof startedAt === 'number' && Number.isFinite(startedAt)
@@ -140,25 +161,18 @@ export function createHeartbeatTips({
           ? Date.parse(startedAt)
           : null
 
-    if (nextRunning) {
-      if (!isRunning) {
-        startedAtMs = parsedStart ?? nowFn()
-        brailleIdx = 0
-        brailleEl.textContent = BRAILLE_FRAMES[0]
-      } else if (parsedStart !== null && parsedStart < startedAtMs) {
-        startedAtMs = parsedStart
-      }
+    if (!isRunning) {
+      startedAtMs = parsedStart ?? nowFn()
+      brailleIdx = 0
+      brailleEl.textContent = BRAILLE_FRAMES[0]
       isRunning = true
       block.dataset.running = 'true'
       block.classList.remove('is-collapsed')
-      updateClock()
-      startTimers()
-    } else {
-      isRunning = false
-      block.dataset.running = 'false'
-      block.classList.add('is-collapsed')
-      stopTimers()
+    } else if (parsedStart !== null && parsedStart < startedAtMs) {
+      startedAtMs = parsedStart
     }
+    updateClock()
+    startTimers()
   }
 
   function destroy() {

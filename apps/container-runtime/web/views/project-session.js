@@ -35,6 +35,49 @@ import { stopActiveVoicePlayback } from '../modules/voice-bubble.js'
 import { countVisibleProjectFiles } from '../modules/workspace-canvas.js'
 import { el, rememberActiveProjectId, upsertProjectAnnotation } from './shell-ui.js'
 
+const HIGH_FREQ_TELEMETRY_EVENT_KINDS = new Set([
+  'team_activity',
+  'turn_trace',
+  'cli_thought',
+  'cli_action',
+  'tool_activity',
+  'process_event',
+  'coordinator_receipt',
+  'subagent_tree',
+  'canvas_focus',
+  'canvas_activity',
+  'background_tasks',
+  'swarm_board_snapshot',
+  'swarm_board_post',
+  'agent_handoff',
+  'agent_challenge',
+])
+
+const SUBSTANTIVE_META_REFRESH_KINDS = new Set([
+  'file_updated',
+  'deliverable',
+  'card',
+  'card_response',
+  'milestone',
+  'annotation_resolution',
+])
+
+const META_REFRESH_DEBOUNCE_MS = 450
+
+export function shouldTriggerMetaRefreshForEvent(evt) {
+  if (!evt || typeof evt !== 'object') return false
+  const kind = evt.payload?.kind
+  if (!kind || HIGH_FREQ_TELEMETRY_EVENT_KINDS.has(kind)) return false
+  if (SUBSTANTIVE_META_REFRESH_KINDS.has(kind)) return true
+  if (kind === 'text') {
+    return (
+      isSubstantiveAgentReply(evt) ||
+      (evt.actor?.role === 'system' && evt.payload?.meta?.callbackStatus === 'sent')
+    )
+  }
+  return false
+}
+
 export function createProjectSession(ctx) {
   let fallbackPollTimer = null
   let fallbackPollInFlight = false
@@ -42,7 +85,181 @@ export function createProjectSession(ctx) {
   let personalSpaceSwitchSeq = 0
   let sseCountdownTimer = null
   let sseWasDisconnected = false
+  let metaRefreshDebounceTimer = null
+  let metaRefreshInFlightPromise = null
+  let pendingMetaRefresh = null // { syncEvents: boolean, fileUpdatedPayloads: Array<object> } | null
+  let pendingStateSyncRafId = null
+  let pendingStateSyncDetail = null
+  let pendingSseUiRafId = null
+  let pendingSseUiFlags = null // { needsLegacyTimeline: boolean, needsTeamOps: boolean, needsFrontdesk: boolean, needsFallbackCheck: boolean } | null
   const lastKnownProjectSnapshots = new Map()
+
+  function resolveRaf() {
+    if (typeof requestAnimationFrame === 'function') return requestAnimationFrame
+    return null
+  }
+
+  function resolveCancelRaf() {
+    if (typeof cancelAnimationFrame === 'function') return cancelAnimationFrame
+    return null
+  }
+
+  function isV5ShellActiveNow() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return false
+    const appEl = document.getElementById('app')
+    return Boolean(state.layer === 'workroom' && appEl?.classList?.contains?.('v5-shell-active'))
+  }
+
+  function isV5StreamActiveNow() {
+    if (!isV5ShellActiveNow()) return false
+    return Boolean(ctx.v5Stream || (typeof window !== 'undefined' && window.__v5Stream))
+  }
+
+  function cancelPendingSessionCoalescers() {
+    if (metaRefreshDebounceTimer) {
+      clearTimeout(metaRefreshDebounceTimer)
+      metaRefreshDebounceTimer = null
+    }
+    pendingMetaRefresh = null
+    const cancelRaf = resolveCancelRaf()
+    if (pendingStateSyncRafId !== null) {
+      cancelRaf?.(pendingStateSyncRafId)
+      pendingStateSyncRafId = null
+    }
+    pendingStateSyncDetail = null
+    if (pendingSseUiRafId !== null) {
+      cancelRaf?.(pendingSseUiRafId)
+      pendingSseUiRafId = null
+    }
+    pendingSseUiFlags = null
+  }
+
+  function insertEventOrdered(evt) {
+    if (!evt || typeof evt.seq !== 'number') return false
+    const list = state.events
+    const len = list.length
+    if (len === 0) {
+      list.push(evt)
+      return true
+    }
+    const tail = list[len - 1]
+    // O(1) fast path for monotonically increasing SSE sequence numbers
+    if (tail && evt.seq > tail.seq) {
+      list.push(evt)
+      return true
+    }
+    // Check tail-first for duplicate seq (most duplicates arrive near the end)
+    for (let i = len - 1; i >= 0; i -= 1) {
+      const s = list[i]?.seq
+      if (s === evt.seq) return false
+      if (typeof s === 'number' && s < evt.seq) {
+        list.splice(i + 1, 0, evt)
+        return true
+      }
+    }
+    list.unshift(evt)
+    return true
+  }
+
+  function scheduleV5StateSync(detail) {
+    const raf = resolveRaf()
+    if (!raf) {
+      dispatchXuZhangEvent('xuzhang:v5-state-sync', detail)
+      return
+    }
+    if (!pendingStateSyncDetail) {
+      pendingStateSyncDetail = detail
+    } else if (
+      pendingStateSyncDetail.kind === 'swarm_board' ||
+      pendingStateSyncDetail.kind === 'file_updated'
+    ) {
+      pendingStateSyncDetail = { ...detail, kind: pendingStateSyncDetail.kind }
+    } else {
+      pendingStateSyncDetail = detail
+    }
+    if (pendingStateSyncRafId !== null) return
+    pendingStateSyncRafId = raf(() => {
+      pendingStateSyncRafId = null
+      const payload = pendingStateSyncDetail
+      pendingStateSyncDetail = null
+      if (payload) {
+        dispatchXuZhangEvent('xuzhang:v5-state-sync', payload)
+      }
+    })
+  }
+
+  function flushSseUiNow(flags) {
+    if (!flags) return
+    if (flags.needsLegacyTimeline && !isV5StreamActiveNow()) {
+      ctx.renderTimeline?.()
+    } else if (flags.needsTeamOps && !isV5ShellActiveNow()) {
+      ctx.renderTeamOpsSurfaces?.()
+    }
+    if (flags.needsFrontdesk) {
+      ctx.refreshFrontdeskIndicator?.()
+    }
+    if (flags.needsFallbackCheck) {
+      ensureFallbackPolling()
+    }
+  }
+
+  function scheduleSseUiRender({
+    needsLegacyTimeline = false,
+    needsTeamOps = false,
+    needsFrontdesk = false,
+    needsFallbackCheck = false,
+  } = {}) {
+    const raf = resolveRaf()
+    if (!raf) {
+      flushSseUiNow({ needsLegacyTimeline, needsTeamOps, needsFrontdesk, needsFallbackCheck })
+      return
+    }
+    if (!pendingSseUiFlags) {
+      pendingSseUiFlags = {
+        needsLegacyTimeline: Boolean(needsLegacyTimeline),
+        needsTeamOps: Boolean(needsTeamOps),
+        needsFrontdesk: Boolean(needsFrontdesk),
+        needsFallbackCheck: Boolean(needsFallbackCheck),
+      }
+    } else {
+      pendingSseUiFlags.needsLegacyTimeline ||= Boolean(needsLegacyTimeline)
+      pendingSseUiFlags.needsTeamOps ||= Boolean(needsTeamOps)
+      pendingSseUiFlags.needsFrontdesk ||= Boolean(needsFrontdesk)
+      pendingSseUiFlags.needsFallbackCheck ||= Boolean(needsFallbackCheck)
+    }
+    if (pendingSseUiRafId !== null) return
+    pendingSseUiRafId = raf(() => {
+      pendingSseUiRafId = null
+      const flags = pendingSseUiFlags
+      pendingSseUiFlags = null
+      flushSseUiNow(flags)
+    })
+  }
+
+  function scheduleMetaRefresh({ syncEvents = false, fileUpdatedPayload = null } = {}) {
+    if (!getChatProjectId()) return
+    if (!pendingMetaRefresh) {
+      pendingMetaRefresh = { syncEvents: Boolean(syncEvents), fileUpdatedPayloads: [] }
+    } else if (syncEvents) {
+      pendingMetaRefresh.syncEvents = true
+    }
+    if (fileUpdatedPayload) {
+      pendingMetaRefresh.fileUpdatedPayloads.push(fileUpdatedPayload)
+    }
+    if (metaRefreshDebounceTimer) {
+      clearTimeout(metaRefreshDebounceTimer)
+    }
+    metaRefreshDebounceTimer = setTimeout(() => {
+      metaRefreshDebounceTimer = null
+      const req = pendingMetaRefresh
+      pendingMetaRefresh = null
+      if (!req) return
+      void refreshActiveProjectMeta({
+        syncEvents: req.syncEvents,
+        fileUpdatedPayloads: req.fileUpdatedPayloads,
+      })
+    }, META_REFRESH_DEBOUNCE_MS)
+  }
 
   function dispatchXuZhangEvent(eventName, detail) {
     if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return false
@@ -465,12 +682,15 @@ export function createProjectSession(ctx) {
     return { project: created.project, isNewlyCreated: true }
   }
 
-  function stopFallbackPolling() {
+  function stopFallbackPolling({ cancelCoalescers = false } = {}) {
     if (fallbackPollTimer) {
       clearInterval(fallbackPollTimer)
       fallbackPollTimer = null
     }
     clearSseCountdownTimer()
+    if (cancelCoalescers) {
+      cancelPendingSessionCoalescers()
+    }
     fallbackPollInFlight = false
   }
 
@@ -514,21 +734,34 @@ export function createProjectSession(ctx) {
       const res = await api.getProjectEvents(state.activeProjectId, state.lastSeq)
       const incoming = Array.isArray(res?.events) ? res.events : []
       if (incoming.length > 0) {
+        let anyAdded = false
         let anyChatChange = false
-        let anyFileUpdated = false
+        let anyMetaRefreshNeeded = false
+        let anyAnnotationResolution = false
         for (const evt of incoming) {
           const resApply = applyIncomingProjectEvent(evt)
           if (resApply.added) {
-            if (resApply.isFileUpdated) anyFileUpdated = true
-            anyChatChange = true
+            anyAdded = true
+            if (!resApply.isNonChat) anyChatChange = true
+            if (resApply.needsMetaRefresh && !resApply.isFileUpdated) {
+              anyMetaRefreshNeeded = true
+              if (evt.payload?.kind === 'annotation_resolution') {
+                anyAnnotationResolution = true
+              }
+            }
           }
         }
-        if (anyChatChange) {
-          ctx.renderTeamOpsSurfaces()
-          ctx.renderTimeline()
-          ctx.refreshFrontdeskIndicator()
-          if (!anyFileUpdated) {
-            void refreshActiveProjectMeta()
+        if (anyAdded) {
+          const v5StreamActive = isV5StreamActiveNow()
+          const v5Active = isV5ShellActiveNow()
+          scheduleSseUiRender({
+            needsLegacyTimeline: !v5StreamActive && (anyChatChange || !v5Active),
+            needsTeamOps: !v5Active,
+            needsFrontdesk: true,
+            needsFallbackCheck: false,
+          })
+          if (anyMetaRefreshNeeded) {
+            scheduleMetaRefresh({ syncEvents: anyAnnotationResolution })
           }
         }
       }
@@ -554,20 +787,23 @@ export function createProjectSession(ctx) {
 
   function applyIncomingProjectEvent(evt) {
     if (!evt || typeof evt.seq !== 'number') return { added: false }
-    if (state.events.some((existing) => existing.seq === evt.seq)) {
+    if (!insertEventOrdered(evt)) {
       return { added: false }
     }
-    state.events.push(evt)
-    state.events.sort((a, b) => a.seq - b.seq)
     state.lastSeq = Math.max(state.lastSeq, evt.seq)
     state.closeSse?.updateCursor?.(state.lastSeq)
 
     const kind = evt.payload?.kind
     const hydrated = hydrateV5EventIntoState(evt)
     if (hydrated.changed) {
-      dispatchXuZhangEvent('xuzhang:v5-state-sync', {
+      scheduleV5StateSync({
         kind: hydrated.kind,
         eventId: hydrated.eventId || null,
+        projectId: state.activeProjectId,
+      })
+    } else {
+      scheduleV5StateSync({
+        kind: kind || 'event',
         projectId: state.activeProjectId,
       })
     }
@@ -596,9 +832,7 @@ export function createProjectSession(ctx) {
       }
     } else if (kind === 'file_updated' && evt.payload?.fileId) {
       ctx.workspaceCanvas?.invalidateBufferCache?.([evt.payload.fileId, evt.payload.previousFileId])
-      void refreshActiveProjectMeta({ syncEvents: true }).then(() => {
-        ctx.workspaceCanvas?.notifyFileUpdated?.(evt.payload)
-      })
+      scheduleMetaRefresh({ syncEvents: true, fileUpdatedPayload: evt.payload })
       if (state.activeSpace === 'personal' || isPreviewDetachedFromChat()) {
         emitCrossProjectNotification({
           id: `cpn_file_${state.activeProjectId}_${evt.seq}`,
@@ -616,6 +850,7 @@ export function createProjectSession(ctx) {
       added: true,
       isFileUpdated: kind === 'file_updated',
       isNonChat: isNonChatEventKind(kind),
+      needsMetaRefresh: shouldTriggerMetaRefreshForEvent(evt),
     }
   }
 
@@ -695,7 +930,9 @@ export function createProjectSession(ctx) {
         } else if (nextStatus === 'closed') {
           clearSseCountdownTimer()
         }
-        ctx.renderTeamOpsSurfaces?.()
+        if (!isV5StreamActiveNow()) {
+          ctx.renderTeamOpsSurfaces?.()
+        }
         ensureFallbackPolling()
       },
       onError: () => {
@@ -723,12 +960,17 @@ export function createProjectSession(ctx) {
       onEvent: (evt) => {
         const applied = applyIncomingProjectEvent(evt)
         if (!applied.added) return
-        ctx.renderTeamOpsSurfaces?.()
-        ctx.renderTimeline()
-        ctx.refreshFrontdeskIndicator()
-        ensureFallbackPolling()
-        if (!applied.isFileUpdated) {
-          void refreshActiveProjectMeta({ syncEvents: evt.payload?.kind === 'annotation_resolution' })
+        const v5StreamActive = isV5StreamActiveNow()
+        const v5Active = isV5ShellActiveNow()
+        const needsLegacyTimeline = !v5StreamActive && (!applied.isNonChat || !v5Active)
+        scheduleSseUiRender({
+          needsLegacyTimeline,
+          needsTeamOps: !v5Active,
+          needsFrontdesk: true,
+          needsFallbackCheck: true,
+        })
+        if (applied.needsMetaRefresh && !applied.isFileUpdated) {
+          scheduleMetaRefresh({ syncEvents: evt.payload?.kind === 'annotation_resolution' })
         }
       },
       onAnnotationEvent: (data) => {
@@ -746,12 +988,11 @@ export function createProjectSession(ctx) {
           if (state.activeProject) {
             state.activeProject.studioStatus = state.studioStatus
           }
-          if (hydrateStudioSpecialistsIntoV5State(state.studioStatus)) {
-            dispatchXuZhangEvent('xuzhang:v5-state-sync', {
-              kind: 'studio_status',
-              projectId: data.projectId,
-            })
-          }
+          hydrateStudioSpecialistsIntoV5State(state.studioStatus)
+          scheduleV5StateSync({
+            kind: 'studio_status',
+            projectId: data.projectId,
+          })
           if (
             prevStudioState === 'running' &&
             state.studioStatus?.state === 'idle' &&
@@ -782,19 +1023,28 @@ export function createProjectSession(ctx) {
               phaseEl.textContent = deriveStageDisplayLabel(state.definition, state.activeProject, state.activeFiles)
             }
           }
-          renderStudioStrip(el('studio-status-strip'), {
-            project: state.activeProject,
-            definition: state.definition,
-            studioStatus: state.studioStatus,
-            onOpenProgress: () => ctx.openStudioProgressDrawer('project'),
-          })
-          ctx.financeStorefront?.adaptWorkroomChrome({
-            project: state.activeProject,
-            studioStatus: state.studioStatus,
-          })
-          const teamState = ctx.renderTeamOpsSurfaces?.()
-          syncL1InlineStatusInPlace(teamState)
-          ctx.renderCurrentStudioDrawer()
+          if (!isV5StreamActiveNow()) {
+            renderStudioStrip(el('studio-status-strip'), {
+              project: state.activeProject,
+              definition: state.definition,
+              studioStatus: state.studioStatus,
+              onOpenProgress: () => ctx.openStudioProgressDrawer('project'),
+            })
+            ctx.financeStorefront?.adaptWorkroomChrome({
+              project: state.activeProject,
+              studioStatus: state.studioStatus,
+            })
+            const teamState = ctx.renderTeamOpsSurfaces?.()
+            syncL1InlineStatusInPlace(teamState)
+            ctx.renderCurrentStudioDrawer()
+          } else {
+            if (state.activeLeftTab === 'swarm') {
+              ctx.renderTeamOpsSurfaces?.()
+            }
+            if (ctx.isStudioDrawerOpen?.()) {
+              ctx.renderCurrentStudioDrawer()
+            }
+          }
           ensureFallbackPolling()
         }
       },
@@ -821,6 +1071,7 @@ export function createProjectSession(ctx) {
       await ctx.workspaceCanvas.flushUnsavedDraft()
     }
     ctx.cancelInlineProjectRename()
+    cancelPendingSessionCoalescers()
     state.closeSse?.()
     state.closeSse = null
     stopActiveVoicePlayback()
@@ -913,7 +1164,10 @@ export function createProjectSession(ctx) {
     }
   }
 
-  async function refreshActiveProjectMeta({ syncEvents = false } = {}) {
+  async function executeRefreshActiveProjectMeta({
+    syncEvents = false,
+    fileUpdatedPayloads = [],
+  } = {}) {
     const chatPid = getChatProjectId()
     if (!chatPid) return
     const prevUnlocked = Boolean(state.activeProject?.uploadUnlocked)
@@ -921,6 +1175,9 @@ export function createProjectSession(ctx) {
     const wasConsult = state.activeProject?.workflowMode === 'consult'
 
     const detail = await api.getProjectDetail(chatPid)
+    // Guard against stale async responses after the user switched to another project
+    if (getChatProjectId() !== chatPid) return
+
     state.chatProject = detail.project
     state.activeProject = detail.project
     state.activeFiles = detail.files || []
@@ -939,12 +1196,11 @@ export function createProjectSession(ctx) {
     state.usageSummary = detail.project?.usageSummary || null
     const nowBlocked = isProjectQuotaBlocked(state.activeProject)
 
-    const updatedFilePayloads = []
+    const updatedFilePayloads = Array.isArray(fileUpdatedPayloads) ? [...fileUpdatedPayloads] : []
     if (syncEvents && Array.isArray(detail.events)) {
       let added = false
       for (const evt of detail.events) {
-        if (!state.events.some((existing) => existing.seq === evt.seq)) {
-          state.events.push(evt)
+        if (insertEventOrdered(evt)) {
           hydrateV5EventIntoState(evt)
           added = true
           if (evt.payload?.kind === 'coordinator_receipt') {
@@ -963,8 +1219,10 @@ export function createProjectSession(ctx) {
         }
       }
       if (added) {
-        state.events.sort((a, b) => a.seq - b.seq)
-        state.lastSeq = state.events.reduce((max, e) => Math.max(max, e.seq), state.lastSeq)
+        const lastEvt = state.events[state.events.length - 1]
+        if (lastEvt && typeof lastEvt.seq === 'number') {
+          state.lastSeq = Math.max(state.lastSeq, lastEvt.seq)
+        }
         state.closeSse?.updateCursor?.(state.lastSeq)
         ctx.renderTimeline()
       }
@@ -986,7 +1244,11 @@ export function createProjectSession(ctx) {
     }
 
     ctx.renderWorkroomChrome()
+    const notifiedFileIds = new Set()
     for (const fp of updatedFilePayloads) {
+      const key = `${fp?.fileId || ''}:${fp?.version || ''}`
+      if (notifiedFileIds.has(key)) continue
+      notifiedFileIds.add(key)
       ctx.workspaceCanvas?.notifyFileUpdated?.(fp)
     }
     if (prevBlocked !== nowBlocked) {
@@ -996,11 +1258,54 @@ export function createProjectSession(ctx) {
     reconcileCrossProjectCompletions(state.projects)
   }
 
+  async function refreshActiveProjectMeta({
+    syncEvents = false,
+    fileUpdatedPayloads = [],
+  } = {}) {
+    if (!getChatProjectId()) return
+    // Cancel any queued debounce timer since we are running or coalescing onto an active refresh now
+    if (metaRefreshDebounceTimer) {
+      clearTimeout(metaRefreshDebounceTimer)
+      metaRefreshDebounceTimer = null
+    }
+    const mergedPayloads = Array.isArray(fileUpdatedPayloads) ? [...fileUpdatedPayloads] : []
+    if (pendingMetaRefresh) {
+      if (pendingMetaRefresh.syncEvents) syncEvents = true
+      mergedPayloads.push(...pendingMetaRefresh.fileUpdatedPayloads)
+      pendingMetaRefresh = null
+    }
+
+    if (metaRefreshInFlightPromise) {
+      pendingMetaRefresh = {
+        syncEvents: Boolean(syncEvents),
+        fileUpdatedPayloads: mergedPayloads,
+      }
+      return metaRefreshInFlightPromise
+    }
+
+    metaRefreshInFlightPromise = (async () => {
+      let nextOpts = { syncEvents: Boolean(syncEvents), fileUpdatedPayloads: mergedPayloads }
+      try {
+        while (nextOpts) {
+          await executeRefreshActiveProjectMeta(nextOpts)
+          if (pendingMetaRefresh && getChatProjectId()) {
+            nextOpts = pendingMetaRefresh
+            pendingMetaRefresh = null
+          } else {
+            nextOpts = null
+          }
+        }
+      } finally {
+        metaRefreshInFlightPromise = null
+      }
+    })()
+
+    return metaRefreshInFlightPromise
+  }
+
   async function handleRespondCard(cardId, payload) {
     const res = await api.respondToCard(state.activeProjectId, cardId, payload)
-    if (res.event && !state.events.some((e) => e.seq === res.event.seq)) {
-      state.events.push(res.event)
-      state.events.sort((a, b) => a.seq - b.seq)
+    if (res.event && insertEventOrdered(res.event)) {
       state.lastSeq = Math.max(state.lastSeq, res.event.seq)
     }
     if (payload.action === 'approve' || payload.action === 'submit' || payload.action === 'request_changes') {
@@ -1035,9 +1340,7 @@ export function createProjectSession(ctx) {
         ctx.showBanner('付款已确认，文件上传通道现已解锁。', 'ok')
       }
     }
-    if (res.event && !state.events.some((e) => e.seq === res.event.seq)) {
-      state.events.push(res.event)
-      state.events.sort((a, b) => a.seq - b.seq)
+    if (res.event && insertEventOrdered(res.event)) {
       state.lastSeq = Math.max(state.lastSeq, res.event.seq)
     }
     state.awaitingFrontdesk = true

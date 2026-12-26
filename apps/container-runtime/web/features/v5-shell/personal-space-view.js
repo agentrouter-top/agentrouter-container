@@ -19,6 +19,8 @@ import {
 import { renderEmptyWorkspaceSheet } from './empty-workspace-view.js'
 import { filterPersonalSpaceData } from './space-filter.js'
 
+const PERSONAL_MEMO_FILE_PAGE_LIMIT = 150
+
 export function createPersonalSpaceViewController({
   viewportMountEl = null,
   doc = null,
@@ -42,6 +44,8 @@ export function createPersonalSpaceViewController({
   let resolvedBannerVisible = false
   let resolvedTimer = null
   let activeFolderFilter = null
+  const expandedMemoGroups = new Set()
+  let expandedLooseFiles = false
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -390,6 +394,29 @@ export function createPersonalSpaceViewController({
 
       for (const grp of visibleGroups) {
         const files = Array.isArray(grp.files) ? grp.files : []
+        const showAllGrp = expandedMemoGroups.has(grp.folder)
+        const visibleFiles = showAllGrp ? files : files.slice(0, PERSONAL_MEMO_FILE_PAGE_LIMIT)
+        const fileItemEls = visibleFiles.map((file) => h('div', { class: 'v5-dg-file-item', dataset: { fileId: file.id } }, [
+          h('button', { type: 'button', class: 'v5-dg-file-link', text: file.filename || file.path || file.id, on: { click: () => onSelectFile?.(file, 'personal') } }, [], d),
+          h('div', { class: 'v5-dg-right' }, [
+            file.bytes ? h('span', { class: 'v5-dg-meta', text: formatBytes(file.bytes) }, [], d) : null,
+            makeDeleteButton(d, file),
+          ], d),
+        ], d))
+        if (!showAllGrp && files.length > PERSONAL_MEMO_FILE_PAGE_LIMIT) {
+          const remain = files.length - PERSONAL_MEMO_FILE_PAGE_LIMIT
+          fileItemEls.push(h('button', {
+            type: 'button',
+            class: 'v5-tree-more-btn',
+            text: `+ 显示其余 ${remain} 份原件`,
+            on: {
+              click: () => {
+                expandedMemoGroups.add(grp.folder)
+                renderPersonalSpace(targetEl)
+              },
+            },
+          }, [], d))
+        }
         rowEls.push(h('div', { class: 'v5-drop-group-row', dataset: { folderGroup: grp.folder } }, [
           h('div', { class: 'v5-dg-top' }, [
             h('span', { class: 'v5-dg-name', text: `${grp.folder}/` }, [], d),
@@ -400,17 +427,12 @@ export function createPersonalSpaceViewController({
               }, [], d),
             ], d),
           ], d),
-          h('div', { class: 'v5-dg-files' }, files.map((file) => h('div', { class: 'v5-dg-file-item', dataset: { fileId: file.id } }, [
-            h('button', { type: 'button', class: 'v5-dg-file-link', text: file.filename || file.path || file.id, on: { click: () => onSelectFile?.(file, 'personal') } }, [], d),
-            h('div', { class: 'v5-dg-right' }, [
-              file.bytes ? h('span', { class: 'v5-dg-meta', text: formatBytes(file.bytes) }, [], d) : null,
-              makeDeleteButton(d, file),
-            ], d),
-          ], d)), d),
+          h('div', { class: 'v5-dg-files' }, fileItemEls, d),
         ], d))
       }
 
-      for (const file of visibleLoose) {
+      const shownLoose = expandedLooseFiles ? visibleLoose : visibleLoose.slice(0, PERSONAL_MEMO_FILE_PAGE_LIMIT)
+      for (const file of shownLoose) {
         rowEls.push(h('div', { class: 'v5-drop-group-row', dataset: { fileId: file.id } }, [
           h('div', { class: 'v5-dg-top' }, [
             h('button', { type: 'button', class: 'v5-dg-name-btn', text: file.filename || file.path || file.id, on: { click: () => onSelectFile?.(file, 'personal') } }, [], d),
@@ -421,6 +443,20 @@ export function createPersonalSpaceViewController({
           ], d),
           file.description ? h('p', { class: 'v5-dg-desc', text: file.description }, [], d) : null,
         ], d))
+      }
+      if (!expandedLooseFiles && visibleLoose.length > PERSONAL_MEMO_FILE_PAGE_LIMIT) {
+        const remainLoose = visibleLoose.length - PERSONAL_MEMO_FILE_PAGE_LIMIT
+        rowEls.push(h('button', {
+          type: 'button',
+          class: 'v5-tree-more-btn',
+          text: `+ 显示其余 ${remainLoose} 份未分组原件`,
+          on: {
+            click: () => {
+              expandedLooseFiles = true
+              renderPersonalSpace(targetEl)
+            },
+          },
+        }, [], d))
       }
 
       if (rowEls.length > 0) memoChildren.push(h('div', { class: 'v5-drop-groups' }, rowEls, d))

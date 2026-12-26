@@ -32,7 +32,7 @@ import {
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/modules/state.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
-import { createProjectSession } from '../web/views/project-session.js'
+import { createProjectSession, shouldTriggerMetaRefreshForEvent } from '../web/views/project-session.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const WEB_DIR = path.resolve(__dirname, '..', 'web')
@@ -762,5 +762,212 @@ describe('XuZhang V5 Frontend Shared Contract Foundation', () => {
     expect(stylesCss).toContain('v5-canvas')
     expect(stylesCss).toContain('v5-swarm')
     expect(stylesCss).toContain('v5-stream')
+  })
+
+  it('eliminates SSE telemetry -> refreshActiveProjectMeta storm, coalesces substantive refreshes (>=400ms + in-flight lock), batches rAF UI syncs & appends 2,000 events in O(1)', async () => {
+    vi.useFakeTimers()
+    const dispatched: Array<{ type: string; detail: Record<string, unknown> }> = []
+    const rafQueue: Array<() => void> = []
+    let nextRafId = 1
+
+    const prevWin = globalThis.window
+    const prevES = globalThis.EventSource
+    const prevRaf = globalThis.requestAnimationFrame
+    const prevCancelRaf = globalThis.cancelAnimationFrame
+
+    ;(globalThis as unknown as { window: unknown }).window = {
+      innerWidth: 1440,
+      dispatchEvent: (e: { type: string; detail: Record<string, unknown> }) => {
+        dispatched.push({ type: e.type, detail: e.detail })
+        return true
+      },
+    }
+    ;(globalThis as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = (cb: () => void) => {
+      rafQueue.push(cb)
+      return nextRafId++
+    }
+    ;(globalThis as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = () => {}
+
+    const flushRaf = () => {
+      const batch = rafQueue.splice(0)
+      for (const cb of batch) cb()
+    }
+
+    const instances: Array<{
+      onopen: (() => void) | null
+      emit: (name: string, payload: unknown) => void
+      close: () => void
+    }> = []
+    class MockES {
+      onopen: (() => void) | null = null
+      onerror: ((err: unknown) => void) | null = null
+      private listeners = new Map<string, Array<(msg: { data: string }) => void>>()
+      constructor() { instances.push(this) }
+      addEventListener(name: string, fn: (msg: { data: string }) => void) {
+        const list = this.listeners.get(name) ?? []
+        list.push(fn)
+        this.listeners.set(name, list)
+      }
+      emit(name: string, payload: unknown) {
+        for (const fn of this.listeners.get(name) ?? []) fn({ data: JSON.stringify(payload) })
+      }
+      close() {}
+    }
+    ;(globalThis as unknown as { EventSource: unknown }).EventSource = MockES
+
+    let detailFetchCount = 0
+    const pendingGate: { release: (() => void) | null } = { release: null }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/container/v1/projects/prj_storm') {
+          detailFetchCount += 1
+          if (pendingGate.release === null && detailFetchCount === 2) {
+            await new Promise<void>((resolve) => {
+              pendingGate.release = resolve
+            })
+          }
+          return makeJsonResponse(200, {
+            project: { id: 'prj_storm', title: 'Storm Test', status: 'in_progress' },
+            files: [{ id: 'f_1', filename: 'a.docx' }],
+            events: [],
+            annotations: [],
+          })
+        }
+        return makeJsonResponse(200, { events: [] })
+      }),
+    )
+
+    try {
+      // Pure predicate unit checks
+      for (const telemetryKind of ['team_activity', 'turn_trace', 'cli_thought', 'cli_action', 'coordinator_receipt', 'subagent_tree']) {
+        expect(shouldTriggerMetaRefreshForEvent({ payload: { kind: telemetryKind } })).toBe(false)
+      }
+      for (const substantiveKind of ['file_updated', 'deliverable', 'card', 'card_response', 'milestone', 'annotation_resolution']) {
+        expect(shouldTriggerMetaRefreshForEvent({ payload: { kind: substantiveKind } })).toBe(true)
+      }
+      expect(shouldTriggerMetaRefreshForEvent({ actor: { role: 'agent' }, payload: { kind: 'text', body: 'done' } })).toBe(true)
+      expect(shouldTriggerMetaRefreshForEvent({ actor: { role: 'customer' }, payload: { kind: 'text', body: 'hi' } })).toBe(false)
+
+      syncChatAndPreviewProject({ project: { id: 'prj_storm', title: 'Storm Test', status: 'in_progress' }, files: [] })
+      const renderTimeline = vi.fn()
+      const renderTeamOpsSurfaces = vi.fn()
+      const notifyFileUpdated = vi.fn()
+
+      const session = createProjectSession({
+        renderTeamOpsSurfaces,
+        renderTimeline,
+        refreshFrontdeskIndicator: vi.fn(),
+        renderCurrentStudioDrawer: vi.fn(),
+        renderWorkroomChrome: vi.fn(),
+        refreshCreditsAndSync: vi.fn(async () => {}),
+        refreshProjectsOnly: vi.fn(async () => {}),
+        workspaceCanvas: { upsertAnnotation: vi.fn(), invalidateBufferCache: vi.fn(), notifyFileUpdated },
+        renderComposerStagedBar: vi.fn(),
+      })
+
+      session.connectWorkroomSse('prj_storm')
+      instances[0]!.onopen?.()
+
+      // 1. Burst 50 telemetry events in 1 animation frame -> ZERO /projects/:id fetches & coalesced into 1 rAF sync!
+      for (let seq = 1; seq <= 50; seq += 1) {
+        instances[0]!.emit('project_event', {
+          seq,
+          createdAt: '2026-12-26T08:00:00.000Z',
+          payload: {
+            kind: 'team_activity',
+            taskType: 'turn_trace',
+            dispatchId: 'trace_frontdesk_1',
+            summary: JSON.stringify({ rows: [{ id: `r_${seq}`, kind: 'read', status: 'done', verb: '查阅了文件', summary: `file_${seq}` }] }),
+          },
+        })
+      }
+      // Also emit coordinator_receipt & subagent_tree
+      instances[0]!.emit('project_event', { seq: 51, createdAt: '2026-12-26T08:00:01.000Z', payload: { kind: 'coordinator_receipt', stage: 'working' } })
+      instances[0]!.emit('project_event', { seq: 52, createdAt: '2026-12-26T08:00:02.000Z', payload: { kind: 'subagent_tree', nodes: [] } })
+
+      flushRaf()
+      await vi.advanceTimersByTimeAsync(1000)
+
+      expect(detailFetchCount).toBe(0)
+      expect(dispatched.filter((d) => d.type === 'xuzhang:v5-state-sync')).toHaveLength(1)
+      expect(renderTimeline).toHaveBeenCalledTimes(1)
+
+      // 2. Burst 4 substantive events (`file_updated` x3 + agent `text` reply) within 100ms -> coalesced into 1 single fetch after >= 400ms!
+      instances[0]!.emit('project_event', { seq: 53, payload: { kind: 'file_updated', fileId: 'f_1', version: 'v1' } })
+      instances[0]!.emit('project_event', { seq: 54, payload: { kind: 'file_updated', fileId: 'f_2', version: 'v1' } })
+      instances[0]!.emit('project_event', { seq: 55, payload: { kind: 'file_updated', fileId: 'f_3', version: 'v1' } })
+      instances[0]!.emit('project_event', { seq: 56, actor: { role: 'agent' }, payload: { kind: 'text', body: '已完成更新' } })
+
+      await vi.advanceTimersByTimeAsync(350)
+      expect(detailFetchCount).toBe(0) // still debouncing (< 400ms)
+      await vi.advanceTimersByTimeAsync(150)
+      expect(detailFetchCount).toBe(1) // coalesced single fetch!
+      expect(notifyFileUpdated).toHaveBeenCalledTimes(3)
+      flushRaf()
+
+      // 3. In-flight lock deduplicates concurrent direct refreshActiveProjectMeta() calls
+      const p1 = session.refreshActiveProjectMeta()
+      const p2 = session.refreshActiveProjectMeta()
+      const p3 = session.refreshActiveProjectMeta()
+      expect(detailFetchCount).toBe(2) // only 1 in-flight fetch started
+      pendingGate.release?.()
+      await Promise.all([p1, p2, p3])
+      // 1 in-flight + at most 1 coalesced trailing refresh (NOT 3!)
+      expect(detailFetchCount).toBe(3)
+
+      // 4. O(1) monotonic insertion handles 2,000 events cleanly in order + rejects duplicates + handles out-of-order seq
+      for (let seq = 57; seq <= 2056; seq += 1) {
+        session.applyIncomingProjectEvent({ seq, payload: { kind: 'team_activity', taskType: 'cli_action', summary: `s${seq}` } })
+      }
+      expect(session.applyIncomingProjectEvent({ seq: 1500, payload: { kind: 'team_activity' } }).added).toBe(false)
+      expect(session.applyIncomingProjectEvent({ seq: 0, payload: { kind: 'team_activity' } }).added).toBe(true)
+      expect(state.events[0].seq).toBe(0)
+      expect(state.events[state.events.length - 1].seq).toBe(2056)
+
+      // 5. Simulate exact 385-event page-load SSE drain under active V5 shell + mounted v5Stream:
+      // MUST skip hidden legacy renderTimeline & renderTeamOpsSurfaces, coalesce to 1 rAF state-sync & <=1 debounced meta refresh!
+      const prevDoc = globalThis.document
+      ;(globalThis as unknown as { document: unknown }).document = {
+        getElementById: (id: string) => (id === 'app' ? { classList: { contains: (c: string) => c === 'v5-shell-active' } } : null),
+      }
+      ;(globalThis.window as unknown as { __v5Stream?: unknown }).__v5Stream = { syncFromState: vi.fn(), destroy: vi.fn(), s2dStream: {} }
+      try {
+        renderTimeline.mockClear()
+        renderTeamOpsSurfaces.mockClear()
+        dispatched.length = 0
+        const fetchesBeforeDrain = detailFetchCount
+
+        for (let seq = 2057; seq <= 2441; seq += 1) {
+          const isText = seq % 30 === 0
+          instances[0]!.emit('project_event', {
+            seq,
+            createdAt: '2026-12-26T08:10:00.000Z',
+            actor: { role: isText ? 'agent' : 'system' },
+            payload: isText
+              ? { kind: 'text', body: `历史消息 #${seq}` }
+              : { kind: 'team_activity', taskType: 'turn_trace', dispatchId: 'tr_drain', summary: '{"rows":[]}' },
+          })
+        }
+        flushRaf()
+        await vi.advanceTimersByTimeAsync(1000)
+
+        expect(renderTimeline).toHaveBeenCalledTimes(0)
+        expect(renderTeamOpsSurfaces).toHaveBeenCalledTimes(0)
+        expect(dispatched.filter((d) => d.type === 'xuzhang:v5-state-sync')).toHaveLength(1)
+        expect(detailFetchCount - fetchesBeforeDrain).toBe(1) // 1 coalesced fetch instead of 385!
+      } finally {
+        ;(globalThis as unknown as { document: unknown }).document = prevDoc
+        delete (globalThis.window as unknown as { __v5Stream?: unknown }).__v5Stream
+      }
+
+      state.closeSse?.()
+      session.stopFallbackPolling()
+    } finally {
+      ;(globalThis as unknown as { window: unknown }).window = prevWin
+      ;(globalThis as unknown as { EventSource: unknown }).EventSource = prevES
+      ;(globalThis as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = prevRaf
+      ;(globalThis as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = prevCancelRaf
+    }
   })
 })

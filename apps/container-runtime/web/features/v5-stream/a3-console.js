@@ -62,6 +62,17 @@ export function createA3Console({
   let swarmActive = false
   let swarmPostCount = 0
   let clockTimer = null
+  let lastRenderSig = null
+
+  function computeTasksRenderSig(tasks, activeSwarm, posts) {
+    if (tasks.length === 0) return '__empty__'
+    let sig = `${activeSwarm ? '1' : '0'}|${posts}\u0001`
+    for (let i = 0; i < tasks.length; i += 1) {
+      const t = tasks[i]
+      sig += `${t.taskId || i}|${t.primitive || ''}|${t.name || ''}|${t.model || ''}|${t.actionVerb || ''}|${t.state || ''}|${t.startedAt || ''}|${t.state === 'done' ? (t.updatedAt || '') : ''}|${t.postCount || t.swarm?.postCount || 0}\u0001`
+    }
+    return sig
+  }
 
   function computeRemaining() {
     const total = currentTasks.length
@@ -79,20 +90,23 @@ export function createA3Console({
 
   function updateMoreCounter() {
     if (currentTasks.length === 0) {
-      moreInfo.classList.add('is-empty', 'is-done-scroll')
-      moreInfo.dataset.remaining = '0'
-      moreTxt.textContent = ''
+      if (!moreInfo.classList.contains('is-empty')) moreInfo.classList.add('is-empty')
+      if (!moreInfo.classList.contains('is-done-scroll')) moreInfo.classList.add('is-done-scroll')
+      if (moreInfo.dataset.remaining !== '0') moreInfo.dataset.remaining = '0'
+      if (moreTxt.textContent !== '') moreTxt.textContent = ''
       return 0
     }
-    moreInfo.classList.remove('is-empty')
+    if (moreInfo.classList.contains('is-empty')) moreInfo.classList.remove('is-empty')
     const remaining = computeRemaining()
-    moreInfo.dataset.remaining = String(remaining)
+    const remStr = String(remaining)
+    if (moreInfo.dataset.remaining !== remStr) moreInfo.dataset.remaining = remStr
     if (remaining <= 0) {
-      moreInfo.classList.add('is-done-scroll')
-      moreTxt.textContent = ''
+      if (!moreInfo.classList.contains('is-done-scroll')) moreInfo.classList.add('is-done-scroll')
+      if (moreTxt.textContent !== '') moreTxt.textContent = ''
     } else {
-      moreInfo.classList.remove('is-done-scroll')
-      moreTxt.textContent = `${remaining} more`
+      if (moreInfo.classList.contains('is-done-scroll')) moreInfo.classList.remove('is-done-scroll')
+      const nextMore = `${remaining} more`
+      if (moreTxt.textContent !== nextMore) moreTxt.textContent = nextMore
     }
     return remaining
   }
@@ -100,10 +114,17 @@ export function createA3Console({
   function tickClocks() {
     const now = nowFn()
     const nodes = viewport.querySelectorAll?.('[data-clock-start]') || []
+    if (nodes.length === 0) {
+      stopClockTimer()
+      return
+    }
     for (const clkEl of nodes) {
       const startIso = clkEl.dataset?.clockStart || clkEl.getAttribute?.('data-clock-start')
       if (!startIso) continue
-      clkEl.textContent = formatElapsedClock(startIso, now)
+      const nextText = formatElapsedClock(startIso, now)
+      if (clkEl.textContent !== nextText) {
+        clkEl.textContent = nextText
+      }
     }
   }
 
@@ -225,6 +246,15 @@ export function createA3Console({
     }
 
     currentTasks = Array.isArray(tasks) ? tasks.filter((t) => t && typeof t === 'object') : []
+    const nextSig = computeTasksRenderSig(currentTasks, swarmActive, swarmPostCount)
+    if (nextSig === lastRenderSig) {
+      if (currentTasks.length > 0) {
+        tickClocks()
+        ensureClockTimer()
+      }
+      return
+    }
+    lastRenderSig = nextSig
     viewport.replaceChildren()
 
     if (currentTasks.length === 0) {
@@ -251,6 +281,9 @@ export function createA3Console({
     for (const r of rows) {
       r.classList.toggle('is-active', swarmActive)
     }
+    if (lastRenderSig !== null) {
+      lastRenderSig = computeTasksRenderSig(currentTasks, swarmActive, swarmPostCount)
+    }
   }
 
   viewport.addEventListener('scroll', () => {
@@ -258,6 +291,7 @@ export function createA3Console({
   }, { passive: true })
 
   function destroy() {
+    lastRenderSig = null
     stopClockTimer()
     mountEl.replaceChildren()
   }

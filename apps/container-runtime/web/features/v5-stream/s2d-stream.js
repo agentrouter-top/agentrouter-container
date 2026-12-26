@@ -420,10 +420,14 @@ function appendInlineMarkdown(doc, targetEl, line) {
   let lastIndex = 0
   let match
   while ((match = tokenRe.exec(line)) !== null) {
+    const token = match[0]
+    if (!token) {
+      tokenRe.lastIndex += 1
+      continue
+    }
     if (match.index > lastIndex) {
       targetEl.appendChild(doc.createTextNode(line.slice(lastIndex, match.index)))
     }
-    const token = match[0]
     if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
       targetEl.appendChild(createEl(doc, 'strong', '', token.slice(2, -2)))
     } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
@@ -477,6 +481,8 @@ function isAmberCalloutQuote(quoteLines) {
   )
 }
 
+const EDITORIAL_HEADING_RE = /^(#{1,6})\s+([\s\S]+)$/
+
 /**
  * Pure safe editorial Markdown renderer for open #FFFFFF S2-D AI answers.
  * Zero innerHTML, open hairline tables, 2px amber left-bar callouts (NO amber box fill!).
@@ -488,6 +494,7 @@ export function renderEditorialMarkdown(containerEl, rawText, doc) {
   let i = 0
 
   while (i < lines.length) {
+    const iterStart = i
     const line = lines[i]
     const trimmed = line.trim()
     if (!trimmed) {
@@ -550,8 +557,8 @@ export function renderEditorialMarkdown(containerEl, rawText, doc) {
       continue
     }
 
-    // Heading
-    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/)
+    // Heading (unified regex supporting Unicode line separators like \u2028/\u2029 safely)
+    const hMatch = trimmed.match(EDITORIAL_HEADING_RE)
     if (hMatch) {
       const h = createEl(d, 'div', 'v5-ans-h')
       appendInlineMarkdown(d, h, hMatch[2].trim())
@@ -609,18 +616,19 @@ export function renderEditorialMarkdown(containerEl, rawText, doc) {
       continue
     }
 
-    // Paragraph
+    // Paragraph (always consumes at least the first line -> guaranteed monotonic forward progress)
     const p = createEl(d, 'p', 'v5-ans-p')
     let first = true
     while (
       i < lines.length &&
-      lines[i].trim() !== '' &&
-      !/^```/.test(lines[i].trim()) &&
-      !/^#{1,4}\s+/.test(lines[i].trim()) &&
-      !isTableStart(lines, i) &&
-      !/^>\s?/.test(lines[i]) &&
-      !/^\s*[-•*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
+      (first ||
+        (lines[i].trim() !== '' &&
+          !/^```/.test(lines[i].trim()) &&
+          !EDITORIAL_HEADING_RE.test(lines[i].trim()) &&
+          !isTableStart(lines, i) &&
+          !/^>\s?/.test(lines[i]) &&
+          !/^\s*[-•*]\s+/.test(lines[i]) &&
+          !/^\s*\d+\.\s+/.test(lines[i])))
     ) {
       if (!first) p.appendChild(createEl(d, 'br'))
       appendInlineMarkdown(d, p, lines[i])
@@ -628,6 +636,7 @@ export function renderEditorialMarkdown(containerEl, rawText, doc) {
       i += 1
     }
     containerEl.appendChild(p)
+    if (i <= iterStart) i = iterStart + 1
   }
 }
 
@@ -946,10 +955,10 @@ function sameChildElements(parent, desired) {
 }
 
 function reconcileChildren(parent, desired) {
-  if (sameChildElements(parent, desired)) return
+  if (sameChildElements(parent, desired)) return false
   if (typeof parent.insertBefore !== 'function') {
     parent.replaceChildren(...desired)
-    return
+    return true
   }
   const desiredSet = new Set(desired)
   for (const child of Array.from(parent.childNodes)) {
@@ -964,6 +973,7 @@ function reconcileChildren(parent, desired) {
       parent.insertBefore(node, cur)
     }
   }
+  return true
 }
 
 function parseTimestampMs(raw) {
@@ -1031,6 +1041,145 @@ function mergeStandaloneRowsIntoTrace(traceRows, standaloneRows) {
   return [...traceRows, ...extras]
 }
 
+const S2D_TEAM_ACTIVITY_TASK_TYPES = new Set([
+  'turn_trace',
+  'cli_thought',
+  'cli_action',
+  'process_event',
+  'canvas_focus',
+  'feedback',
+])
+
+const S2D_DIRECT_PROCESS_KINDS = new Set([
+  'cli_thought',
+  'cli_action',
+  'process_event',
+  'canvas_focus',
+  'feedback',
+])
+
+function isWorkerEventLike(payload, evt) {
+  const lane = String(payload?.lane || evt?.lane || '').trim().toLowerCase()
+  if (lane === 'worker') return true
+  const id = String(
+    payload?.dispatchId || payload?.traceId || payload?.eventId || evt?.id || '',
+  )
+  return /^(?:trace_wk_|wk_)/i.test(id)
+}
+
+function isIgnorableByFrontdeskS2d(evt) {
+  if (!evt || typeof evt !== 'object') return true
+  const payload = evt.payload && typeof evt.payload === 'object' ? evt.payload : evt
+  const kind = String(payload.kind || '')
+  if (kind === 'text' || kind === 'card' || kind === 'card_response') return false
+  if (kind === 'team_activity') {
+    const taskType = String(payload.taskType || '')
+    if (!S2D_TEAM_ACTIVITY_TASK_TYPES.has(taskType)) return true
+    return isWorkerEventLike(payload, evt)
+  }
+  if (kind === 'turn_trace' || S2D_DIRECT_PROCESS_KINDS.has(kind)) {
+    return isWorkerEventLike(payload, evt)
+  }
+  return true
+}
+
+function settledCompactSignature(compactSummary) {
+  const f = compactSummary?.focusRow
+  const fSig = f
+    ? `${f.eventId || ''}|${f.basename || ''}|${f.canvasView || ''}|${f.targetFileId || ''}|${f.section || ''}|${f.page ?? ''}`
+    : ''
+  return `${compactSummary?.text || ''}\u0000${fSig}`
+}
+
+function processRowRenderSig(row) {
+  if (!row) return ''
+  if (row.elided || row.kind === 'elided') {
+    return `elided|${row.eventId || ''}|${row.elidedCount || 0}|${row.elidedText || row.summary || ''}`
+  }
+  return [
+    row.eventId || '',
+    row.kind || '',
+    row.status || '',
+    row.verb || '',
+    row.target || '',
+    row.summary || '',
+    row.status === 'running' ? (row.startedAt || '') : (row.durationMs ?? ''),
+    row.basename || '',
+    row.section || '',
+    row.page ?? '',
+    row.canvasView || '',
+    row.targetFileId || '',
+  ].join('\u0000')
+}
+
+function computeStatsSig(st) {
+  if (!st || typeof st !== 'object') return ''
+  return `${st.total || 0},${st.read || 0},${st.command || 0},${st.search || 0},${st.write || 0},${st.collab || 0},${st.other || 0}`
+}
+
+function computeFrontdeskTracesSig(turnTracesById) {
+  if (!turnTracesById || typeof turnTracesById !== 'object') return ''
+  let sig = ''
+  for (const [k, tr] of Object.entries(turnTracesById)) {
+    if (!tr || typeof tr !== 'object') continue
+    const tid = String(tr.traceId || k)
+    if (String(tr.lane || '').trim().toLowerCase() === 'worker' || /^trace_wk_/i.test(tid)) {
+      continue
+    }
+    const rows = Array.isArray(tr.rows) ? tr.rows : []
+    let rowSig = ''
+    for (let i = 0; i < rows.length; i += 1) {
+      const r = rows[i]
+      if (!r) continue
+      rowSig += `${r.eventId || r.id || i}:${r.kind || ''}:${r.status || ''}:${r.verb || ''}:${r.summary || ''}:${r.durationMs ?? ''};`
+    }
+    sig += `${tid}|${tr.seq || 0}|${tr.updatedAt || ''}|${computeStatsSig(tr.stats)}|${rowSig}\u0001`
+  }
+  return sig
+}
+
+function computeFrontdeskProcessRowsSig(processRowsById, processRowOrder) {
+  if (!processRowsById || typeof processRowsById !== 'object') return ''
+  const order =
+    Array.isArray(processRowOrder) && processRowOrder.length > 0
+      ? processRowOrder
+      : Object.keys(processRowsById)
+  let sig = ''
+  for (let i = 0; i < order.length; i += 1) {
+    const id = order[i]
+    const r = processRowsById[id]
+    if (!r || typeof r !== 'object') continue
+    const eid = String(r.eventId || id)
+    if (String(r.lane || '').trim().toLowerCase() === 'worker' || /^(?:trace_wk_|wk_)/i.test(eid)) {
+      continue
+    }
+    sig += `${eid}|${r.kind || ''}|${r.status || ''}|${r.verb || ''}|${r.target || ''}|${r.summary || ''}|${r.durationMs ?? ''}|${r.updatedAt || ''}\u0001`
+  }
+  return sig
+}
+
+function computeFailedMessagesSig(failedMessages) {
+  if (!Array.isArray(failedMessages) || failedMessages.length === 0) return ''
+  let sig = ''
+  for (let i = 0; i < failedMessages.length; i += 1) {
+    const f = failedMessages[i]
+    if (!f) continue
+    sig += `${f.localId || i}|${f.retrying ? '1' : '0'}|${f.errorMessage || ''}|${f.body || ''}\u0001`
+  }
+  return sig
+}
+
+function computeCompactionInputSig(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return ''
+  let sig = `${rows.length}\u0001`
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i]
+    if (!r) continue
+    sig += `${r.eventId || ''}|${r.kind || ''}|${r.status || ''}|${r.verb || ''}|${r.target || ''}|${r.summary || ''}|${r.durationMs ?? ''}|${r.seq || 0}\u0001`
+  }
+  return sig
+}
+
 export function createS2dStream({
   mountEl,
   doc,
@@ -1049,8 +1198,16 @@ export function createS2dStream({
 
   // Strict in-place registries: DOM nodes keyed by eventId / message key so updates NEVER duplicate rows
   const processNodesById = new Map() // eventId -> HTMLElement (.v5-p-row)
+  const processRowSigById = new Map() // eventId -> last rendered signature (prevents no-op replaceChildren!)
+  const settledCompactByRailKey = new Map() // railKey -> { lineEl, ringEl, txtEl, sepEl, docBtn, focusPayload, sig }
+  const compactedRailCache = new Map() // railKey -> { sig, rows } (memoizes compactS2dProcessRows on historical rails)
+  let decodedProcessCache = new WeakMap() // rawObj -> { status, verb, target, summary, updatedAt, durationMs, decoded }
+  let decodedTurnTraceCache = new WeakMap() // rawObj -> { seq, updatedAt, rowsLen, tailStatus, summaryStr, statsTotal, decoded }
   const userNodesByKey = new Map() // key -> HTMLElement (.v5-s2d-user)
   const agentNodesByKey = new Map() // key -> HTMLElement (.v5-open-ans)
+  const agentBodyByKey = new Map() // key -> rawBody (skips repeated 25-regex sanitize on cached replies)
+  const agentQuickOptsByKey = new Map() // key -> extracted quickOptions spec | null
+  const cardSpecCacheByKey = new Map() // key -> { evtRef, status, spec }
   const railNodesByKey = new Map() // railKey -> HTMLElement (.v5-s2d-rail-wrap)
   const turnNodesByKey = new Map() // turnKey -> HTMLElement (.v5-s2d-turn)
   const decisionNodesByKey = new Map() // decKey -> HTMLElement (.v5-decision-strip | .v5-qa-stepper | .v5-decision-confirmed)
@@ -1064,9 +1221,121 @@ export function createS2dStream({
   let hasAnyContent = false
   let currentProjectId = null
   let timerInterval = null
+  // O(delta) dirty-check state: skips redundant full reconciles when only non-Frontdesk/worker events arrived
+  let hasSyncedOnce = false
+  let lastEventsRef = null
+  let lastEventsCount = 0
+  let lastEventsTailRef = null
+  let lastSyncRunning = false
+  let lastSyncTurnStartedAt = ''
+  let lastSyncActiveHeadline = ''
+  let lastSyncActiveStatsSig = ''
+  let lastSyncFailedSig = ''
+  let lastSyncTracesSig = ''
+  let lastSyncProcessRowsSig = ''
+  let localMutationVersion = 0
+  let lastSyncMutationVersion = -1
   // Persistent pure-animation live anchor: created ONCE while running, updated strictly IN-PLACE
   // so the spinning Twilight Indigo SVG arc & GPU sheen NEVER flicker or reset!
   let liveAnchor = null
+
+  function invalidateSyncCache() {
+    hasSyncedOnce = false
+    lastEventsRef = null
+    lastEventsCount = 0
+    lastEventsTailRef = null
+  }
+
+  function decodeProcessCached(raw) {
+    if (!raw || typeof raw !== 'object') return null
+    const p = raw.payload && typeof raw.payload === 'object' ? raw.payload : raw
+    const status = p.status ?? ''
+    const verb = p.verb ?? ''
+    const target = p.target ?? p.targetSection ?? ''
+    const summary = p.summary ?? ''
+    const updatedAt = p.updatedAt ?? raw.createdAt ?? ''
+    const durationMs = p.durationMs ?? ''
+    const cached = decodedProcessCache.get(raw)
+    if (
+      cached &&
+      cached.status === status &&
+      cached.verb === verb &&
+      cached.target === target &&
+      cached.summary === summary &&
+      cached.updatedAt === updatedAt &&
+      cached.durationMs === durationMs
+    ) {
+      return cached.decoded
+    }
+    const decoded = decodeV5ProcessEvent(raw)
+    decodedProcessCache.set(raw, {
+      status,
+      verb,
+      target,
+      summary,
+      updatedAt,
+      durationMs,
+      decoded,
+    })
+    return decoded
+  }
+
+  function decodeTurnTraceCached(raw) {
+    if (!raw || typeof raw !== 'object') return null
+    const p = raw.payload && typeof raw.payload === 'object' ? raw.payload : raw
+    const seq = raw.seq ?? 0
+    const updatedAt = raw.updatedAt ?? raw.createdAt ?? p.updatedAt ?? ''
+    const rows = Array.isArray(raw.rows) ? raw.rows : Array.isArray(p.rows) ? p.rows : null
+    const rowsLen = rows ? rows.length : -1
+    const tailRow = rows && rows.length > 0 ? rows[rows.length - 1] : null
+    const tailStatus = tailRow ? `${tailRow.status || ''}|${tailRow.verb || ''}|${tailRow.summary || ''}` : ''
+    const summaryStr = typeof p.summary === 'string' ? p.summary : ''
+    const statsTotal = raw.stats?.total ?? p.stats?.total ?? -1
+    const cached = decodedTurnTraceCache.get(raw)
+    if (
+      cached &&
+      cached.seq === seq &&
+      cached.updatedAt === updatedAt &&
+      cached.rowsLen === rowsLen &&
+      cached.tailStatus === tailStatus &&
+      cached.summaryStr === summaryStr &&
+      cached.statsTotal === statsTotal
+    ) {
+      return cached.decoded
+    }
+    const decoded = decodeV5TurnTraceEvent(raw)
+    decodedTurnTraceCache.set(raw, {
+      seq,
+      updatedAt,
+      rowsLen,
+      tailStatus,
+      summaryStr,
+      statsTotal,
+      decoded,
+    })
+    return decoded
+  }
+
+  function ensureProcessRowElement(row, rowOpts, onBeforeMutate = null) {
+    if (!row || !row.eventId) return null
+    const nextSig = processRowRenderSig(row)
+    let rowEl = processNodesById.get(row.eventId)
+    if (rowEl) {
+      if (processRowSigById.get(row.eventId) !== nextSig) {
+        onBeforeMutate?.()
+        patchS2dProcessRow(rowEl, row, rowOpts)
+        processRowSigById.set(row.eventId, nextSig)
+      }
+      return rowEl
+    }
+    onBeforeMutate?.()
+    rowEl = createS2dProcessRow(row, rowOpts)
+    if (rowEl) {
+      processNodesById.set(row.eventId, rowEl)
+      processRowSigById.set(row.eventId, nextSig)
+    }
+    return rowEl
+  }
 
   function clearCollapseTimers() {
     for (const tid of collapseTimersByRailKey.values()) {
@@ -1135,15 +1404,25 @@ export function createS2dStream({
     }
 
     const startIso = new Date(liveAnchor.startedAtMs).toISOString()
-    liveAnchor.el.dataset.startedAt = startIso
+    if (liveAnchor.el.dataset.startedAt !== startIso) {
+      liveAnchor.el.dataset.startedAt = startIso
+    }
 
     const isGap = Boolean(activeStep && isSyntheticGapEventId(activeStep.eventId))
     const hasConcreteStep = Boolean(activeStep && !isGap)
     liveAnchor.hasConcreteStep = hasConcreteStep
     liveAnchor.carriedEventId = hasConcreteStep ? activeStep.eventId : null
-    liveAnchor.el.dataset.eventId = hasConcreteStep ? activeStep.eventId : '__v5_live_anchor__'
-    liveAnchor.el.dataset.processKind = hasConcreteStep ? activeStep.kind : 'thought'
-    liveAnchor.el.dataset.processStatus = 'running'
+    const nextEventId = hasConcreteStep ? activeStep.eventId : '__v5_live_anchor__'
+    const nextKind = hasConcreteStep ? activeStep.kind : 'thought'
+    if (liveAnchor.el.dataset.eventId !== nextEventId) {
+      liveAnchor.el.dataset.eventId = nextEventId
+    }
+    if (liveAnchor.el.dataset.processKind !== nextKind) {
+      liveAnchor.el.dataset.processKind = nextKind
+    }
+    if (liveAnchor.el.dataset.processStatus !== 'running') {
+      liveAnchor.el.dataset.processStatus = 'running'
+    }
 
     const verb =
       hasConcreteStep && activeStep.verb ? activeStep.verb : '正在推进'
@@ -1205,7 +1484,10 @@ export function createS2dStream({
       anyRunning = true
       const elapsedMs = Math.max(0, now - liveAnchor.startedAtMs)
       if (liveAnchor.durEl) {
-        liveAnchor.durEl.textContent = formatProcessDuration(elapsedMs, { live: true })
+        const nextDur = formatProcessDuration(elapsedMs, { live: true })
+        if (liveAnchor.durEl.textContent !== nextDur) {
+          liveAnchor.durEl.textContent = nextDur
+        }
       }
       const nextPhaseIdx = Math.floor(elapsedMs / LIVE_ANCHOR_PHASE_MS) % LIVE_ANCHOR_PHASES.length
       if (nextPhaseIdx !== liveAnchor.phaseIdx) {
@@ -1217,14 +1499,17 @@ export function createS2dStream({
       }
     }
     for (const rowEl of processNodesById.values()) {
-      if (rowEl.dataset?.processStatus !== 'running') continue
+      if (!rowEl.parentNode || rowEl.dataset?.processStatus !== 'running') continue
       anyRunning = true
       const startedAt = rowEl.dataset?.startedAt
       const durEl = rowEl.querySelector?.('[data-live-timer="true"]')
       if (durEl && startedAt && Number.isFinite(Date.parse(startedAt))) {
-        durEl.textContent = formatProcessDuration(Math.max(0, now - Date.parse(startedAt)), {
+        const nextDur = formatProcessDuration(Math.max(0, now - Date.parse(startedAt)), {
           live: true,
         })
+        if (durEl.textContent !== nextDur) {
+          durEl.textContent = nextDur
+        }
       }
     }
     if (!anyRunning) stopLiveTimer()
@@ -1234,7 +1519,7 @@ export function createS2dStream({
     let anyRunning = Boolean(liveAnchor)
     if (!anyRunning) {
       for (const rowEl of processNodesById.values()) {
-        if (rowEl.dataset?.processStatus === 'running') {
+        if (rowEl.parentNode && rowEl.dataset?.processStatus === 'running') {
           anyRunning = true
           break
         }
@@ -1329,35 +1614,60 @@ export function createS2dStream({
     return ansEl
   }
 
-  function buildSettledCompactChildren(compactSummary, rowOpts) {
+  function buildSettledCompactChildren(railKey, compactSummary, rowOpts, onBeforeMutate = null) {
     const out = []
     if (compactSummary.text || compactSummary.focusRow) {
-      const line = createEl(d, 'div', 'v5-p-settled-line')
-      const ring = createEl(d, 'span', 'v5-g-ring')
-      ring.setAttribute('aria-hidden', 'true')
-      line.appendChild(ring)
-
-      if (compactSummary.text) {
-        line.appendChild(createEl(d, 'span', 'v5-p-settled-txt', compactSummary.text))
+      const nextSig = settledCompactSignature(compactSummary)
+      let cached = settledCompactByRailKey.get(railKey)
+      if (!cached) {
+        onBeforeMutate?.()
+        const lineEl = createEl(d, 'div', 'v5-p-settled-line')
+        const ringEl = createEl(d, 'span', 'v5-g-ring')
+        ringEl.setAttribute('aria-hidden', 'true')
+        cached = {
+          lineEl,
+          ringEl,
+          txtEl: null,
+          sepEl: null,
+          docBtn: null,
+          focusPayload: null,
+          sig: null,
+        }
+        settledCompactByRailKey.set(railKey, cached)
       }
 
-      if (compactSummary.focusRow) {
-        const fRow = compactSummary.focusRow
-        line.appendChild(
-          createEl(d, 'span', 'v5-p-settled-sep', compactSummary.text ? '· 已打开' : '已打开'),
-        )
-        const docLabel = fRow.basename
-          ? `《${fRow.basename}》`
-          : fRow.canvasView === 'swarm'
-            ? '专家白板'
-            : fRow.canvasView === 'personal'
-              ? '个人资料空间'
-              : '项目简报'
-        const docBtn = createEl(d, 'button', 'v5-p-doc-link', docLabel)
-        docBtn.type = 'button'
-        docBtn.dataset.canvasFocusEventId = fRow.eventId
-        docBtn.addEventListener('click', () => {
-          onCanvasFocus?.({
+      if (cached.sig !== nextSig) {
+        onBeforeMutate?.()
+        cached.sig = nextSig
+        const lineKids = [cached.ringEl]
+
+        if (compactSummary.text) {
+          if (!cached.txtEl) {
+            cached.txtEl = createEl(d, 'span', 'v5-p-settled-txt', compactSummary.text)
+          } else if (cached.txtEl.textContent !== compactSummary.text) {
+            cached.txtEl.textContent = compactSummary.text
+          }
+          lineKids.push(cached.txtEl)
+        }
+
+        if (compactSummary.focusRow) {
+          const fRow = compactSummary.focusRow
+          const sepText = compactSummary.text ? '· 已打开' : '已打开'
+          if (!cached.sepEl) {
+            cached.sepEl = createEl(d, 'span', 'v5-p-settled-sep', sepText)
+          } else if (cached.sepEl.textContent !== sepText) {
+            cached.sepEl.textContent = sepText
+          }
+          lineKids.push(cached.sepEl)
+
+          const docLabel = fRow.basename
+            ? `《${fRow.basename}》`
+            : fRow.canvasView === 'swarm'
+              ? '专家白板'
+              : fRow.canvasView === 'personal'
+                ? '个人资料空间'
+                : '项目简报'
+          cached.focusPayload = {
             focusId: fRow.eventId,
             view: fRow.canvasView || (fRow.basename ? 'doc' : 'brief'),
             fileId: fRow.targetFileId || null,
@@ -1365,21 +1675,36 @@ export function createS2dStream({
             basename: fRow.basename || null,
             section: fRow.section || null,
             page: fRow.page ?? null,
-          })
-        })
-        line.appendChild(docBtn)
+          }
+          if (!cached.docBtn) {
+            const docBtn = createEl(d, 'button', 'v5-p-doc-link', docLabel)
+            docBtn.type = 'button'
+            const entryRef = cached
+            docBtn.addEventListener('click', () => {
+              if (entryRef.focusPayload) {
+                onCanvasFocus?.(entryRef.focusPayload)
+              }
+            })
+            cached.docBtn = docBtn
+          } else if (cached.docBtn.textContent !== docLabel) {
+            cached.docBtn.textContent = docLabel
+          }
+          cached.docBtn.dataset.canvasFocusEventId = fRow.eventId
+          lineKids.push(cached.docBtn)
+        } else {
+          cached.focusPayload = null
+        }
+
+        reconcileChildren(cached.lineEl, lineKids)
       }
-      out.push(line)
+
+      out.push(cached.lineEl)
+    } else {
+      settledCompactByRailKey.delete(railKey)
     }
 
     for (const fRow of compactSummary.failedRows || []) {
-      let rowEl = processNodesById.get(fRow.eventId)
-      if (rowEl) {
-        patchS2dProcessRow(rowEl, fRow, rowOpts)
-      } else {
-        rowEl = createS2dProcessRow(fRow, rowOpts)
-        if (rowEl) processNodesById.set(fRow.eventId, rowEl)
-      }
+      const rowEl = ensureProcessRowElement(fRow, rowOpts, onBeforeMutate)
       if (rowEl) out.push(rowEl)
     }
     return out
@@ -1523,6 +1848,7 @@ export function createS2dStream({
           Promise.resolve(onRespondCard?.(spec.cardId, payload))
             .then(() => {
               localRespondedCards.set(spec.cardId, item.label)
+              localMutationVersion += 1
               renderDecisionElement(seg, { isResponded: true, confirmedLabel: item.label })
             })
             .catch(() => {
@@ -1534,6 +1860,7 @@ export function createS2dStream({
             })
         } else {
           localSelectedQuickOpts.set(key, item.label)
+          localMutationVersion += 1
           renderDecisionElement(seg, { isResponded: true, confirmedLabel: item.label })
           void onQuickOptionSelect?.(item.promptText || item.label)
         }
@@ -1550,6 +1877,7 @@ export function createS2dStream({
     const decoded = decodeV5ProcessEvent(rawRow)
     if (!decoded || !decoded.eventId) return null
 
+    invalidateSyncCache()
     clearColdPlaceholder()
     hasAnyContent = true
 
@@ -1561,16 +1889,15 @@ export function createS2dStream({
 
     const existing = processNodesById.get(decoded.eventId)
     if (existing) {
-      patchS2dProcessRow(existing, decoded, rowOpts)
+      ensureProcessRowElement(decoded, rowOpts)
       ensureLiveTimer()
       return existing
     }
 
     const rail = ensureRail()
-    const created = createS2dProcessRow(decoded, rowOpts)
+    const created = ensureProcessRowElement(decoded, rowOpts)
     if (created) {
       rail.appendChild(created)
-      processNodesById.set(decoded.eventId, created)
       ensureLiveTimer()
     }
     return created
@@ -1580,10 +1907,19 @@ export function createS2dStream({
     stopLiveTimer()
     clearCollapseTimers()
     removeLiveAnchor()
+    invalidateSyncCache()
     currentProjectId = projectId
     processNodesById.clear()
+    processRowSigById.clear()
+    settledCompactByRailKey.clear()
+    compactedRailCache.clear()
+    decodedProcessCache = new WeakMap()
+    decodedTurnTraceCache = new WeakMap()
     userNodesByKey.clear()
     agentNodesByKey.clear()
+    agentBodyByKey.clear()
+    agentQuickOptsByKey.clear()
+    cardSpecCacheByKey.clear()
     railNodesByKey.clear()
     turnNodesByKey.clear()
     decisionNodesByKey.clear()
@@ -1623,12 +1959,63 @@ export function createS2dStream({
       reset(projectId)
     }
 
-    // Measure scroll proximity BEFORE DOM mutation so tall newly arriving cards/answers auto-scroll cleanly!
-    const wasNearBottom =
-      mountEl.scrollHeight - mountEl.scrollTop - mountEl.clientHeight <= 260 ||
-      mountEl.scrollHeight <= mountEl.clientHeight
-
     const evList = Array.isArray(events) ? events : []
+    const runningNow = Boolean(isRunning)
+    const nextTurnStartedAt = String(turnStartedAt || '')
+    const nextActiveHeadline = String(activeHeadline || '')
+    const nextActiveStatsSig = computeStatsSig(activeStats)
+    const nextFailedSig = computeFailedMessagesSig(failedMessages)
+    const nextTracesSig = computeFrontdeskTracesSig(turnTracesById)
+    const nextProcessRowsSig = computeFrontdeskProcessRowsSig(processRowsById, processRowOrder)
+
+    // O(delta) fast-path skip: when only non-Frontdesk/worker/background events were appended
+    // (or redundant syncFromState() calls fired with identical state), do ZERO work & ZERO DOM touches!
+    if (
+      hasSyncedOnce &&
+      evList === lastEventsRef &&
+      evList.length >= lastEventsCount &&
+      (lastEventsCount === 0 || evList[lastEventsCount - 1] === lastEventsTailRef) &&
+      runningNow === lastSyncRunning &&
+      nextTurnStartedAt === lastSyncTurnStartedAt &&
+      nextActiveHeadline === lastSyncActiveHeadline &&
+      nextActiveStatsSig === lastSyncActiveStatsSig &&
+      nextFailedSig === lastSyncFailedSig &&
+      nextTracesSig === lastSyncTracesSig &&
+      nextProcessRowsSig === lastSyncProcessRowsSig &&
+      localMutationVersion === lastSyncMutationVersion
+    ) {
+      let onlyIgnorableDelta = true
+      for (let k = lastEventsCount; k < evList.length; k += 1) {
+        if (!isIgnorableByFrontdeskS2d(evList[k])) {
+          onlyIgnorableDelta = false
+          break
+        }
+      }
+      if (onlyIgnorableDelta) {
+        lastEventsCount = evList.length
+        lastEventsTailRef = evList.length > 0 ? evList[evList.length - 1] : null
+        return
+      }
+    }
+
+    // Lazy scroll-proximity reader: NEVER reads `mountEl.scrollHeight` (avoiding forced layout reflow
+    // during unrelated Left Canvas tab/file renders!) until the first actual DOM mutation occurs!
+    let wasNearBottomCached = null
+    let domMutated = false
+    const markBeforeDomMutation = () => {
+      if (wasNearBottomCached === null) {
+        wasNearBottomCached =
+          mountEl.scrollHeight - mountEl.scrollTop - mountEl.clientHeight <= 260 ||
+          mountEl.scrollHeight <= mountEl.clientHeight
+      }
+      domMutated = true
+    }
+    const reconcileTracked = (parent, desired) => {
+      if (sameChildElements(parent, desired)) return false
+      markBeforeDomMutation()
+      return reconcileChildren(parent, desired)
+    }
+
     const segments = []
     const turnBounds = [{ startSegIdx: 0, startSeq: 0, turnKeys: new Set() }]
     let activeTurnBoundIdx = 0
@@ -1937,24 +2324,47 @@ export function createS2dStream({
       processRefById.set(decodedRow.eventId, { railSeg: nextRail, rowIdx })
     }
 
-    // 1. Walk project events in order
+    // 1. Walk project events in order (with fast O(1) skips for non-Frontdesk/worker & cached entries)
     for (let idx = 0; idx < evList.length; idx += 1) {
       const evt = evList[idx]
       if (!evt || typeof evt !== 'object') continue
       const payload = evt.payload && typeof evt.payload === 'object' ? evt.payload : evt
+      const payloadKind = String(payload.kind || '')
       const role = evt.actor?.role || 'system'
 
+      // Skip non-visual telemetry frames early before any JSON.parse / regex decoding
+      if (
+        payloadKind === 'tool_activity' ||
+        payloadKind === 'coordinator_receipt' ||
+        payloadKind === 'file_updated' ||
+        payloadKind === 'swarm_board_post' ||
+        payloadKind === 'agent_handoff' ||
+        payloadKind === 'agent_challenge' ||
+        payloadKind === 'card_response'
+      ) {
+        continue
+      }
+
+      const effectiveKind =
+        payloadKind === 'team_activity' ? String(payload.taskType || '') : payloadKind
+
       // 1a. Primary path: daemon-folded `turn_trace` snapshot (pure display!)
-      // STRICT ISOLATION: background worker traces (`lane: 'worker'` / `trace_wk_*`) belong
-      // exclusively to the bottom A3-L1 console and MUST NEVER render inside Main Frontdesk S2-D!
-      const decodedTrace = decodeV5TurnTraceEvent(evt)
-      if (decodedTrace) {
-        if (decodedTrace.lane === 'worker' || /^trace_wk_/i.test(decodedTrace.traceId)) {
+      // STRICT ISOLATION: skip background worker traces (`lane: 'worker'` / `trace_wk_*`) BEFORE JSON.parse!
+      if (effectiveKind === 'turn_trace') {
+        const rawTraceId = String(payload.dispatchId || payload.traceId || '')
+        if (
+          String(payload.lane || evt.lane || '').trim().toLowerCase() === 'worker' ||
+          /^trace_wk_/i.test(rawTraceId)
+        ) {
           continue
         }
-        const latestTrace = turnTracesById?.[decodedTrace.traceId]
-        const resolved = decodeV5TurnTraceEvent(latestTrace || decodedTrace) || decodedTrace
-        if (resolved.lane === 'worker' || /^trace_wk_/i.test(resolved.traceId)) {
+        const latestTrace = rawTraceId ? turnTracesById?.[rawTraceId] : null
+        // Already attached the authoritative latest snapshot for this traceId in this pass -> skip redundant re-decodes!
+        if (rawTraceId && latestTrace && traceRailById.has(rawTraceId)) {
+          continue
+        }
+        const resolved = decodeTurnTraceCached(latestTrace || evt)
+        if (!resolved || resolved.lane === 'worker' || /^trace_wk_/i.test(resolved.traceId)) {
           continue
         }
         attachTurnTrace(resolved, activeTurnBoundIdx)
@@ -1962,38 +2372,42 @@ export function createS2dStream({
       }
 
       // 1b. Legacy DB fallback: raw `cli_thought` / `cli_action` / `process_event` / `feedback` / `canvas_focus`
-      const decodedProc = decodeV5ProcessEvent(evt)
-      if (decodedProc) {
-        if (decodedProc.lane === 'worker' || /^(?:trace_wk_|wk_)/i.test(decodedProc.eventId)) {
+      if (S2D_DIRECT_PROCESS_KINDS.has(effectiveKind)) {
+        const rawEventId = String(
+          payload.dispatchId || payload.eventId || payload.thoughtId || payload.actionId || '',
+        )
+        if (
+          String(payload.lane || evt.lane || '').trim().toLowerCase() === 'worker' ||
+          /^(?:trace_wk_|wk_)/i.test(rawEventId)
+        ) {
           continue
         }
-        const latestStateRow = processRowsById?.[decodedProc.eventId]
-        const resolved = decodeV5ProcessEvent(latestStateRow || decodedProc) || decodedProc
-        if (resolved.lane === 'worker' || /^(?:trace_wk_|wk_)/i.test(resolved.eventId)) {
+        const latestStateRow = rawEventId ? processRowsById?.[rawEventId] : null
+        const resolved = decodeProcessCached(latestStateRow || evt)
+        if (!resolved || resolved.lane === 'worker' || /^(?:trace_wk_|wk_)/i.test(resolved.eventId)) {
           continue
         }
         attachProcessRow(resolved, { targetBoundIdx: activeTurnBoundIdx })
         continue
       }
 
-      // Skip non-visual telemetry frames (`background_tasks`, `swarm_snapshot`, `swarm_post`, `coordinator_receipt`, `file_updated`)
-      if (
-        payload.kind === 'team_activity' ||
-        payload.kind === 'tool_activity' ||
-        payload.kind === 'coordinator_receipt' ||
-        payload.kind === 'file_updated' ||
-        payload.kind === 'swarm_board_post' ||
-        payload.kind === 'agent_handoff' ||
-        payload.kind === 'agent_challenge'
-      ) {
+      if (payloadKind === 'team_activity') {
         continue
       }
 
       const key = evt.seq != null ? `seq:${evt.seq}` : evt.id ? `id:${evt.id}` : `idx:${idx}`
       if (seenMsgKeys.has(key)) continue
 
-      if (payload.kind === 'card') {
-        const spec = extractCardDecisionSpec(evt, sanitizeAgentText, idx)
+      if (payloadKind === 'card') {
+        const cardStatus = String(payload.status || 'open')
+        const cachedCard = cardSpecCacheByKey.get(key)
+        let spec
+        if (cachedCard && cachedCard.evtRef === evt && cachedCard.status === cardStatus) {
+          spec = cachedCard.spec
+        } else {
+          spec = extractCardDecisionSpec(evt, sanitizeAgentText, idx)
+          cardSpecCacheByKey.set(key, { evtRef: evt, status: cardStatus, spec })
+        }
         if (spec) {
           seenMsgKeys.add(key)
           segments.push({ type: 'decision', key: `card:${spec.cardId}`, evt, spec })
@@ -2001,7 +2415,7 @@ export function createS2dStream({
         continue
       }
 
-      if (payload.kind === 'text') {
+      if (payloadKind === 'text') {
         if (role === 'customer') {
           seenMsgKeys.add(key)
           currentTurnStartIdx = segments.length
@@ -2014,14 +2428,23 @@ export function createS2dStream({
           segments.push({ type: 'user', key, evt })
         } else if (role === 'agent') {
           const rawBody = String(payload.body || '').trim()
-          const cleanBody = rawBody ? sanitizeAgentText(rawBody) : ''
-          if (cleanBody) {
-            seenMsgKeys.add(key)
-            segments.push({ type: 'agent', key, evt, cleanBody })
-            const qoSpec = extractQuickOptionsSpec(evt, sanitizeAgentText)
-            if (qoSpec) {
-              segments.push({ type: 'decision', key: `qo:${key}`, evt, spec: qoSpec })
-            }
+          if (!rawBody) continue
+          const hasCachedNode = agentNodesByKey.has(key) && agentBodyByKey.get(key) === rawBody
+          let cleanBody = ''
+          let qoSpec = null
+          if (hasCachedNode) {
+            qoSpec = agentQuickOptsByKey.get(key) || null
+          } else {
+            cleanBody = sanitizeAgentText(rawBody)
+            if (!cleanBody) continue
+            qoSpec = extractQuickOptionsSpec(evt, sanitizeAgentText)
+            agentBodyByKey.set(key, rawBody)
+            agentQuickOptsByKey.set(key, qoSpec)
+          }
+          seenMsgKeys.add(key)
+          segments.push({ type: 'agent', key, evt, cleanBody })
+          if (qoSpec) {
+            segments.push({ type: 'decision', key: `qo:${key}`, evt, spec: qoSpec })
           }
         }
       }
@@ -2031,7 +2454,7 @@ export function createS2dStream({
     for (const trace of Object.values(turnTracesById || {})) {
       if (!trace || !trace.traceId || traceRailById.has(trace.traceId)) continue
       if (trace.lane === 'worker' || /^trace_wk_/i.test(String(trace.traceId))) continue
-      const decoded = decodeV5TurnTraceEvent(trace)
+      const decoded = decodeTurnTraceCached(trace)
       if (!decoded || decoded.lane === 'worker' || /^trace_wk_/i.test(decoded.traceId)) continue
       const targetBoundIdx = resolveTargetBoundIdxForReconcile(decoded)
       attachTurnTrace(decoded, targetBoundIdx)
@@ -2048,7 +2471,7 @@ export function createS2dStream({
       const row = processRowsById?.[id]
       if (!row) continue
       if (row.lane === 'worker' || /^(?:trace_wk_|wk_)/i.test(String(row.eventId || id))) continue
-      const decoded = decodeV5ProcessEvent(row)
+      const decoded = decodeProcessCached(row)
       if (!decoded || !decoded.eventId) continue
       if (decoded.lane === 'worker' || /^(?:trace_wk_|wk_)/i.test(decoded.eventId)) continue
       if (attachedProcessEventIds.has(decoded.eventId)) continue
@@ -2072,13 +2495,25 @@ export function createS2dStream({
       }
     }
 
-    const runningNow = Boolean(isRunning)
-
     if (segments.length === 0 && !runningNow) {
       removeLiveAnchor()
       processNodesById.clear()
+      processRowSigById.clear()
+      settledCompactByRailKey.clear()
       renderColdState()
       stopLiveTimer()
+      hasSyncedOnce = true
+      lastEventsRef = evList
+      lastEventsCount = evList.length
+      lastEventsTailRef = evList.length > 0 ? evList[evList.length - 1] : null
+      lastSyncRunning = runningNow
+      lastSyncTurnStartedAt = nextTurnStartedAt
+      lastSyncActiveHeadline = nextActiveHeadline
+      lastSyncActiveStatsSig = nextActiveStatsSig
+      lastSyncFailedSig = nextFailedSig
+      lastSyncTracesSig = nextTracesSig
+      lastSyncProcessRowsSig = nextProcessRowsSig
+      lastSyncMutationVersion = localMutationVersion
       return
     }
 
@@ -2103,7 +2538,9 @@ export function createS2dStream({
     }
 
     hasAnyContent = true
-    streamEl.classList.remove('is-cold')
+    if (streamEl.classList.contains('is-cold')) {
+      streamEl.classList.remove('is-cold')
+    }
     const nowMs = nowFn()
     const rowOpts = {
       doc: d,
@@ -2120,9 +2557,19 @@ export function createS2dStream({
     let trailingTraceStats = null
     for (const seg of segments) {
       if (seg.type !== 'rail') continue
-      const baseDisplayRows = seg.preFolded
-        ? mergeStandaloneRowsIntoTrace(seg.rows, seg.standaloneRows)
-        : compactS2dProcessRows(seg.rows)
+      let baseDisplayRows
+      if (seg.preFolded) {
+        baseDisplayRows = mergeStandaloneRowsIntoTrace(seg.rows, seg.standaloneRows)
+      } else {
+        const compSig = computeCompactionInputSig(seg.rows)
+        const cachedComp = compactedRailCache.get(seg.key)
+        if (cachedComp && cachedComp.sig === compSig) {
+          baseDisplayRows = cachedComp.rows
+        } else {
+          baseDisplayRows = compactS2dProcessRows(seg.rows)
+          compactedRailCache.set(seg.key, { sig: compSig, rows: baseDisplayRows })
+        }
+      }
       if (runningNow && seg === activeTrailingRailSeg) {
         const settledRows = []
         for (const r of baseDisplayRows) {
@@ -2161,6 +2608,7 @@ export function createS2dStream({
       }
       if (handoffMatch && carriedId) {
         processNodesById.set(carriedId, liveAnchor.el)
+        processRowSigById.delete(carriedId)
         liveAnchor = null
       } else {
         removeLiveAnchor()
@@ -2199,12 +2647,16 @@ export function createS2dStream({
 
       let turnEl = turnNodesByKey.get(turn.key)
       if (!turnEl) {
+        markBeforeDomMutation()
         turnEl = createEl(d, 'div', 'v5-s2d-turn')
         turnNodesByKey.set(turn.key, turnEl)
       }
-      turnEl.classList.toggle('is-current', isLatestTurn)
-      turnEl.classList.toggle('is-historical', !isLatestTurn)
-      turnEl.dataset.turnState = isLatestTurn ? 'current' : 'historical'
+      const nextTurnState = isLatestTurn ? 'current' : 'historical'
+      if (turnEl.dataset.turnState !== nextTurnState) {
+        turnEl.classList.toggle('is-current', isLatestTurn)
+        turnEl.classList.toggle('is-historical', !isLatestTurn)
+        turnEl.dataset.turnState = nextTurnState
+      }
 
       const desiredTurnChildren = []
 
@@ -2280,11 +2732,18 @@ export function createS2dStream({
             for (const fRow of compact.failedRows) {
               activeProcessIds.add(fRow.eventId)
             }
-            const compactChildren = buildSettledCompactChildren(compact, rowOpts)
+            const compactChildren = buildSettledCompactChildren(
+              seg.key,
+              compact,
+              rowOpts,
+              markBeforeDomMutation,
+            )
             const wasExpanded = railEl.dataset.railState === 'expanded'
-            railEl.dataset.railState = 'settled-compact'
-            railEl.classList.remove('is-expanded')
-            railEl.classList.add('is-settled-compact')
+            if (railEl.dataset.railState !== 'settled-compact') {
+              railEl.dataset.railState = 'settled-compact'
+              railEl.classList.remove('is-expanded')
+              railEl.classList.add('is-settled-compact')
+            }
 
             if (wasExpanded) {
               const prevTimer = collapseTimersByRailKey.get(seg.key)
@@ -2295,7 +2754,7 @@ export function createS2dStream({
               )
               railEl.classList.add('is-collapsing')
               if (railEl.style) railEl.style.maxHeight = `${fromH}px`
-              reconcileChildren(railEl, compactChildren)
+              reconcileTracked(railEl, compactChildren)
               const targetH = compact.failedRows.length > 0 ? 54 : 26
               const shrink = () => {
                 if (railEl.style && railEl.dataset.railState === 'settled-compact') {
@@ -2314,7 +2773,7 @@ export function createS2dStream({
               }, 290)
               collapseTimersByRailKey.set(seg.key, tid)
             } else {
-              reconcileChildren(railEl, compactChildren)
+              reconcileTracked(railEl, compactChildren)
             }
           } else {
             const prevTimer = collapseTimersByRailKey.get(seg.key)
@@ -2322,21 +2781,18 @@ export function createS2dStream({
               clearTimeout(prevTimer)
               collapseTimersByRailKey.delete(seg.key)
             }
-            railEl.dataset.railState = 'expanded'
-            railEl.classList.remove('is-settled-compact', 'is-collapsing')
-            railEl.classList.add('is-expanded')
-            if (railEl.style && railEl.style.maxHeight) railEl.style.maxHeight = ''
+            settledCompactByRailKey.delete(seg.key)
+            if (railEl.dataset.railState !== 'expanded') {
+              railEl.dataset.railState = 'expanded'
+              railEl.classList.remove('is-settled-compact', 'is-collapsing')
+              railEl.classList.add('is-expanded')
+              if (railEl.style && railEl.style.maxHeight) railEl.style.maxHeight = ''
+            }
 
             const desiredRowEls = []
             for (const cRow of displayRows) {
               activeProcessIds.add(cRow.eventId)
-              let rowEl = processNodesById.get(cRow.eventId)
-              if (rowEl) {
-                patchS2dProcessRow(rowEl, cRow, rowOpts)
-              } else {
-                rowEl = createS2dProcessRow(cRow, rowOpts)
-                if (rowEl) processNodesById.set(cRow.eventId, rowEl)
-              }
+              const rowEl = ensureProcessRowElement(cRow, rowOpts, markBeforeDomMutation)
               if (rowEl) desiredRowEls.push(rowEl)
             }
 
@@ -2349,6 +2805,7 @@ export function createS2dStream({
                 stepStartMs ??
                 nowMs
               const resolvedStats = normalizeTurnTraceStats(activeStats || trailingTraceStats)
+              if (!liveAnchor) markBeforeDomMutation()
               const anchorEl = updateLiveAnchorInPlace({
                 startedAtMs: anchorStartMs,
                 activeStep: foldedActiveStep,
@@ -2359,7 +2816,7 @@ export function createS2dStream({
               desiredRowEls.push(anchorEl)
             }
 
-            reconcileChildren(railEl, desiredRowEls)
+            reconcileTracked(railEl, desiredRowEls)
           }
 
           desiredTurnChildren.push(railEl)
@@ -2367,7 +2824,7 @@ export function createS2dStream({
         }
       }
 
-      reconcileChildren(turnEl, desiredTurnChildren)
+      reconcileTracked(turnEl, desiredTurnChildren)
       desiredTurnEls.push(turnEl)
     }
 
@@ -2376,6 +2833,7 @@ export function createS2dStream({
       if (!activeProcessIds.has(id)) {
         if (node.parentNode) node.parentNode.removeChild(node)
         processNodesById.delete(id)
+        processRowSigById.delete(id)
       }
     }
     for (const key of Array.from(railNodesByKey.keys())) {
@@ -2386,6 +2844,8 @@ export function createS2dStream({
           collapseTimersByRailKey.delete(key)
         }
         railNodesByKey.delete(key)
+        settledCompactByRailKey.delete(key)
+        compactedRailCache.delete(key)
       }
     }
     for (const key of Array.from(turnNodesByKey.keys())) {
@@ -2395,11 +2855,24 @@ export function createS2dStream({
       if (!activeDecisionKeys.has(key)) decisionNodesByKey.delete(key)
     }
 
-    reconcileChildren(streamEl, desiredTurnEls)
+    reconcileTracked(streamEl, desiredTurnEls)
     activeRailEl = lastRailEl
 
+    hasSyncedOnce = true
+    lastEventsRef = evList
+    lastEventsCount = evList.length
+    lastEventsTailRef = evList.length > 0 ? evList[evList.length - 1] : null
+    lastSyncRunning = runningNow
+    lastSyncTurnStartedAt = nextTurnStartedAt
+    lastSyncActiveHeadline = nextActiveHeadline
+    lastSyncActiveStatsSig = nextActiveStatsSig
+    lastSyncFailedSig = nextFailedSig
+    lastSyncTracesSig = nextTracesSig
+    lastSyncProcessRowsSig = nextProcessRowsSig
+    lastSyncMutationVersion = localMutationVersion
+
     ensureLiveTimer()
-    if ((wasNearBottom || hasNewOpenCard) && Number.isFinite(mountEl.scrollHeight)) {
+    if ((hasNewOpenCard || (wasNearBottomCached && domMutated)) && Number.isFinite(mountEl.scrollHeight)) {
       mountEl.scrollTop = mountEl.scrollHeight
     }
   }
@@ -2408,9 +2881,18 @@ export function createS2dStream({
     stopLiveTimer()
     clearCollapseTimers()
     removeLiveAnchor()
+    invalidateSyncCache()
     processNodesById.clear()
+    processRowSigById.clear()
+    settledCompactByRailKey.clear()
+    compactedRailCache.clear()
+    decodedProcessCache = new WeakMap()
+    decodedTurnTraceCache = new WeakMap()
     userNodesByKey.clear()
     agentNodesByKey.clear()
+    agentBodyByKey.clear()
+    agentQuickOptsByKey.clear()
+    cardSpecCacheByKey.clear()
     railNodesByKey.clear()
     turnNodesByKey.clear()
     decisionNodesByKey.clear()

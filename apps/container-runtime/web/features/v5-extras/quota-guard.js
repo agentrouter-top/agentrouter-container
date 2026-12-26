@@ -91,6 +91,11 @@ export function createQuotaGuardController({
   let mountedWhisperHost = whisperHostEl
   let mountedPauseHost = pauseRowHostEl
   let mountedResumeHost = resumeSlotHostEl
+  let lastRenderedSig = ''
+
+  function currentRenderSig() {
+    return `${status.state}|${status.used}|${status.limit}|${status.remaining}|${status.remainingPct}|${status.sharedBalanceCny}|${status.autoBalanceFallback ? 1 : 0}|${lowBannerDismissed ? 1 : 0}`
+  }
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -313,6 +318,7 @@ export function createQuotaGuardController({
   }
 
   function renderAll() {
+    lastRenderedSig = currentRenderSig()
     renderWhisperStrip(mountedWhisperHost)
     renderS2dPauseRow(mountedPauseHost)
     renderAboveC3ResumeBar(mountedResumeHost)
@@ -361,9 +367,16 @@ export function createQuotaGuardController({
     setStatus,
     getStatus: () => ({ ...status }),
     setHosts: ({ whisperHost, pauseRowHost, resumeSlotHost } = {}) => {
+      const changed =
+        (whisperHost !== undefined && whisperHost !== mountedWhisperHost) ||
+        (pauseRowHost !== undefined && pauseRowHost !== mountedPauseHost) ||
+        (resumeSlotHost !== undefined && resumeSlotHost !== mountedResumeHost)
       if (whisperHost !== undefined) mountedWhisperHost = whisperHost
       if (pauseRowHost !== undefined) mountedPauseHost = pauseRowHost
       if (resumeSlotHost !== undefined) mountedResumeHost = resumeSlotHost
+      if (!changed && lastRenderedSig === currentRenderSig()) {
+        return
+      }
       renderAll()
     },
     renderAll,

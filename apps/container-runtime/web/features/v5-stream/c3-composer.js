@@ -71,6 +71,9 @@ export function createC3Composer({
   let activeQuote = null
   let customPlaceholder = null
   let ratingFollowup = false
+  let lastQuoteSig = '__none__'
+  let hasRenderedFiles = false
+  let lastChromeSig = ''
 
   function autoResize() {
     if (!input.style) return
@@ -85,7 +88,17 @@ export function createC3Composer({
   }
 
   function syncOrbAndChrome() {
-    const showStop = isRunning && !hasTypedOrFileContent() && !ratingFollowup && !isDisabled
+    const hasContent = hasTypedOrFileContent()
+    const showStop = isRunning && !hasContent && !ratingFollowup && !isDisabled
+    const nextPlaceholder = customPlaceholder
+      ? customPlaceholder
+      : isRunning
+        ? RUNNING_C3_PLACEHOLDER
+        : DEFAULT_C3_PLACEHOLDER
+    const nextSig = `${showStop ? '1' : '0'}|${isRunning ? '1' : '0'}|${isDisabled ? '1' : '0'}|${ratingFollowup ? '1' : '0'}|${nextPlaceholder}`
+    if (nextSig === lastChromeSig) return
+    lastChromeSig = nextSig
+
     orbBtn.dataset.orbMode = showStop ? 'stop' : 'send'
     orbBtn.classList.toggle('is-stop', showStop)
     stopSquare.classList.toggle('v5-c3-icon-hidden', !showStop)
@@ -108,12 +121,7 @@ export function createC3Composer({
     input.disabled = isDisabled
     fileInput.disabled = isDisabled
     clipLabel.classList.toggle('is-disabled', isDisabled)
-
-    if (customPlaceholder) {
-      input.placeholder = customPlaceholder
-    } else {
-      input.placeholder = isRunning ? RUNNING_C3_PLACEHOLDER : DEFAULT_C3_PLACEHOLDER
-    }
+    input.placeholder = nextPlaceholder
   }
 
   function renderQuote(quote = null) {
@@ -122,6 +130,11 @@ export function createC3Composer({
         typeof quote === 'object' &&
         (quote.selectedText || quote.filename || quote.sectionTitle || quote.moduleId),
     )
+    const nextSig = valid
+      ? `${quote.fileId || ''}|${quote.filename || ''}|${quote.sectionTitle || ''}|${quote.selectedText || ''}|${quote.moduleId || ''}`
+      : '__none__'
+    if (nextSig === lastQuoteSig) return
+    lastQuoteSig = nextSig
     activeQuote = valid ? quote : null
     quoteSlot.replaceChildren()
     if (!activeQuote) {
@@ -170,7 +183,17 @@ export function createC3Composer({
   }
 
   function renderAttachments(files = []) {
-    pendingFiles = Array.isArray(files) ? files.filter(Boolean) : []
+    const nextFiles = Array.isArray(files) ? files.filter(Boolean) : []
+    const sameFileList =
+      hasRenderedFiles &&
+      nextFiles.length === pendingFiles.length &&
+      nextFiles.every((f, i) => f === pendingFiles[i])
+    if (sameFileList) {
+      syncOrbAndChrome()
+      return
+    }
+    hasRenderedFiles = true
+    pendingFiles = nextFiles
     attStrip.replaceChildren()
     if (pendingFiles.length === 0) {
       attStrip.classList.add('hidden')

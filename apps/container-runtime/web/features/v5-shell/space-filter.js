@@ -56,6 +56,32 @@ function finalizeTreeFolder(node, isTopLevel = false) {
   return node
 }
 
+let cachedTreeFilesRef = null
+let cachedTreeFilesSig = ''
+let cachedTreeResult = null
+
+export function computeFilesFastSignature(files = []) {
+  if (!Array.isArray(files) || files.length === 0) return '0'
+  const len = files.length
+  const first = files[0]
+  const mid = files[len >> 1]
+  const last = files[len - 1]
+  return `${len}:${first?.id || ''}:${first?.path || first?.filename || ''}:${mid?.id || ''}:${mid?.path || mid?.filename || ''}:${last?.id || ''}:${last?.path || last?.filename || ''}:${last?.version || ''}`
+}
+
+export function groupRepoFilesForTreeCached(files = []) {
+  const list = Array.isArray(files) ? files : []
+  const sig = computeFilesFastSignature(list)
+  if (list === cachedTreeFilesRef && sig === cachedTreeFilesSig && cachedTreeResult) {
+    return cachedTreeResult
+  }
+  const tree = groupRepoFilesForTree(list)
+  cachedTreeFilesRef = list
+  cachedTreeFilesSig = sig
+  cachedTreeResult = tree
+  return tree
+}
+
 export function groupRepoFilesForTree(files = []) {
   const root = {
     name: '',

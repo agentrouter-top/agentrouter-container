@@ -27,6 +27,22 @@ import { createPersonalSpaceViewController } from './personal-space-view.js'
 import { createRailHoverTooltipController } from './rail-tooltip.js'
 import { createTopbarPopoversController } from './topbar-popovers.js'
 
+const TELEMETRY_ONLY_SYNC_KINDS = new Set([
+  'turn_trace',
+  'process_event',
+  'background_tasks',
+  'studio_status',
+  'coordinator_receipt',
+  'text',
+  'card',
+  'card_response',
+  'annotation',
+  'annotation_batch',
+  'annotation_resolution',
+  'reply',
+  'event',
+])
+
 function isV5ShellEligibleRecipe(definition) {
   if (!definition) return true
   const pluginId = definition.canvasPluginId
@@ -521,6 +537,15 @@ export function createV5ShellController(ctx = {}, opts = {}) {
   function renderLeftViewport() {
     if (!viewportHostEl) return
     const mode = shouldRenderShellViewport()
+    const prevMode = viewportHostEl.dataset.v5ViewportMode
+    if (
+      mode === 'yield' &&
+      prevMode === 'yield' &&
+      viewportHostEl.classList?.contains?.('is-yielded') &&
+      (!viewportHostEl.childNodes || viewportHostEl.childNodes.length === 0)
+    ) {
+      return
+    }
     viewportHostEl.dataset.v5ViewportMode = mode
     if (mode === 'veil') {
       viewportHostEl.classList?.remove?.('is-yielded')
@@ -536,7 +561,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
       deliveryCloseout.render(viewportHostEl)
     } else {
       // Yield cleanly so FE-2 (`v5-canvas`) & FE-3 (`v5-swarm`) own the active Repo center viewport!
-      clearEl(viewportHostEl)
+      if (viewportHostEl.childNodes?.length > 0) clearEl(viewportHostEl)
       viewportHostEl.classList?.add?.('is-yielded')
     }
   }
@@ -561,7 +586,18 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     renderLeftViewport()
   }
 
-  function handleWindowSyncEvent() {
+  function handleWindowSyncEvent(evt) {
+    if (evt?.type === 'xuzhang:v5-state-sync') {
+      const kind = evt?.detail?.kind
+      if (kind && TELEMETRY_ONLY_SYNC_KINDS.has(kind)) {
+        // Right 40% stream/worker telemetry does not alter Topbar, Left Rail file tree, or Left Viewport!
+        return
+      }
+      if (kind === 'swarm_board') {
+        dualSpaceRail.renderSubbar()
+        return
+      }
+    }
     sync()
   }
 

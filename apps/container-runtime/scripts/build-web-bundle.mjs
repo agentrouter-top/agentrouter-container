@@ -60,6 +60,19 @@ function normalizeMetaInputs(metafile, webDir) {
     .sort()
 }
 
+function rewriteBundledVendorWorkerUrls(rawBuffer, vendorDigests) {
+  const workerDigest = vendorDigests.get('vendor/pdfjs/pdf.worker.min.mjs')
+  if (!workerDigest) return rawBuffer
+  const versioned = `/vendor/pdfjs/pdf.worker.min.mjs?v=${workerDigest.slice(0, 16)}`
+  const rewritten = rawBuffer
+    .toString('utf8')
+    .replace(
+      /(["'])\/vendor\/pdfjs\/pdf\.worker\.min\.mjs(?:\?[^"']*)?\1/g,
+      `$1${versioned}$1`,
+    )
+  return Buffer.from(rewritten, 'utf8')
+}
+
 /**
  * Build production minified ESM bundles into `<webDir>/.dist/`.
  * Keeps heavy document viewers (Tiptap, docx-preview, PDF.js) and the 3D Storefront Hero
@@ -152,7 +165,10 @@ export async function buildWebBundles(webDir = defaultWebDir, options = {}) {
     ],
   })
 
-  const appBuf = Buffer.from(appResult.outputFiles[0].contents)
+  const appBuf = rewriteBundledVendorWorkerUrls(
+    Buffer.from(appResult.outputFiles[0].contents),
+    vendorDigests,
+  )
   const appGz = gzipSync(appBuf, { level: 6 })
   const appDigest = sha256Hex24(appBuf)
   await writeFile(path.join(distDir, 'app.bundle.js'), appBuf)

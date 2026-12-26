@@ -86,6 +86,10 @@ function appendInlineMarkdown(parent, text, { files = [], onOpenInternalLink = n
   let match
 
   while ((match = INLINE_TOKEN_RE.exec(input)) !== null) {
+    if (match[0].length === 0) {
+      INLINE_TOKEN_RE.lastIndex += 1
+      continue
+    }
     if (match.index > lastIdx) {
       parent.appendChild(document.createTextNode(input.slice(lastIdx, match.index)))
     }
@@ -183,12 +187,50 @@ function parseTableAlignments(line) {
   })
 }
 
+const BACKTICK_FENCE_OPEN_RE = /^(`{3,})([^`\n]*)$/
+const TILDE_FENCE_OPEN_RE = /^(~{3,})([^\n]*)$/
+const ATX_HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*$/
+const HR_LINE_RE = /^(?:---+|\*\*\*+|___+)$/
+const UL_ITEM_RE = /^[-*•·]\s+/
+const OL_ITEM_RE = /^\d+\.\s+/
+
+function matchCodeFenceOpen(trimmed) {
+  const m = trimmed.match(BACKTICK_FENCE_OPEN_RE) || trimmed.match(TILDE_FENCE_OPEN_RE)
+  if (!m) return null
+  const fenceChar = m[1][0]
+  const fenceLen = m[1].length
+  const info = String(m[2] || '').trim()
+  const lang = info ? info.split(/\s+/)[0] : 'text'
+  return { fenceChar, fenceLen, lang }
+}
+
+function isCodeFenceClose(trimmed, fenceChar, fenceLen) {
+  if (!trimmed || trimmed[0] !== fenceChar) return false
+  let count = 0
+  while (count < trimmed.length && trimmed[count] === fenceChar) count += 1
+  return count >= fenceLen && trimmed.slice(count).trim() === ''
+}
+
+function isMarkdownBlockStart(lines, idx) {
+  const cur = String(lines[idx] || '').trim()
+  if (!cur) return true
+  if (cur.startsWith('<!--')) return true
+  if (matchCodeFenceOpen(cur)) return true
+  if (ATX_HEADING_RE.test(cur)) return true
+  if (cur.startsWith('>')) return true
+  if (UL_ITEM_RE.test(cur) || OL_ITEM_RE.test(cur)) return true
+  if (HR_LINE_RE.test(cur)) return true
+  if (cur.includes('|') && idx + 1 < lines.length && isTableSeparatorLine(lines[idx + 1])) return true
+  return false
+}
+
 export function parseMarkdownBlocks(markdown) {
   const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n')
   const blocks = []
   let i = 0
 
   while (i < lines.length) {
+    const prevI = i
     const line = lines[i]
     const trimmed = line.trim()
 
@@ -197,38 +239,45 @@ export function parseMarkdownBlocks(markdown) {
       continue
     }
 
-    // Ignore raw HTML comment markers like <!-- pagebreak --> or <!-- cover:start -->
-    if (/^<!--[\s\S]*-->$/.test(trimmed)) {
+    // Ignore single-line or multi-line raw HTML comment markers like <!-- pagebreak --> or <!-- cover:start -->
+    if (trimmed.startsWith('<!--')) {
+      if (trimmed.includes('-->')) {
+        i += 1
+        continue
+      }
       i += 1
+      while (i < lines.length && !lines[i].includes('-->')) {
+        i += 1
+      }
+      if (i < lines.length) i += 1
       continue
     }
 
-    // Fenced code block
-    const fenceMatch = trimmed.match(/^```([a-zA-Z0-9_+-]*)\s*$/)
-    if (fenceMatch) {
-      const lang = fenceMatch[1] || 'text'
+    // Fenced code block (CommonMark-compliant backtick/tilde fences with arbitrary info strings)
+    const fenceOpen = matchCodeFenceOpen(trimmed)
+    if (fenceOpen) {
       const codeLines = []
       i += 1
-      while (i < lines.length && !/^```\s*$/.test(lines[i].trim())) {
+      while (i < lines.length && !isCodeFenceClose(lines[i].trim(), fenceOpen.fenceChar, fenceOpen.fenceLen)) {
         codeLines.push(lines[i])
         i += 1
       }
       if (i < lines.length) i += 1
-      blocks.push({ type: 'code', lang, lines: codeLines })
+      blocks.push({ type: 'code', lang: fenceOpen.lang || 'text', lines: codeLines })
       continue
     }
 
     // Horizontal rule
-    if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+    if (HR_LINE_RE.test(trimmed)) {
       blocks.push({ type: 'hr' })
       i += 1
       continue
     }
 
-    // ATX Heading
-    const headMatch = trimmed.match(/^(#{1,4})\s+(.+?)\s*#*$/)
+    // ATX Heading (supports H1–H6, rendered safely within H1–H4)
+    const headMatch = trimmed.match(ATX_HEADING_RE)
     if (headMatch) {
-      blocks.push({ type: 'heading', level: headMatch[1].length, text: headMatch[2].trim() })
+      blocks.push({ type: 'heading', level: Math.min(4, headMatch[1].length), text: headMatch[2].trim() })
       i += 1
       continue
     }
@@ -261,8 +310,8 @@ export function parseMarkdownBlocks(markdown) {
     }
 
     // Unordered or ordered list
-    const isUl = /^[-*•·]\s+/.test(trimmed)
-    const isOl = /^\d+\.\s+/.test(trimmed)
+    const isUl = UL_ITEM_RE.test(trimmed)
+    const isOl = OL_ITEM_RE.test(trimmed)
     if (isUl || isOl) {
       const items = []
       while (i < lines.length) {
@@ -276,28 +325,25 @@ export function parseMarkdownBlocks(markdown) {
       continue
     }
 
-    // Paragraph (join consecutive plain text lines)
+    // Paragraph (join consecutive plain text lines; strictly guaranteed to consume >= 1 line)
     const paraLines = []
     while (i < lines.length) {
-      const cur = lines[i].trim()
-      if (
-        !cur ||
-        /^<!--[\s\S]*-->$/.test(cur) ||
-        /^```/.test(cur) ||
-        /^#{1,4}\s+/.test(cur) ||
-        /^>/.test(cur) ||
-        /^[-*•·]\s+/.test(cur) ||
-        /^\d+\.\s+/.test(cur) ||
-        /^(?:---+|\*\*\*+|___+)$/.test(cur) ||
-        (cur.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
-      ) {
+      if (paraLines.length > 0 && isMarkdownBlockStart(lines, i)) {
         break
       }
+      const cur = lines[i].trim()
+      if (!cur) break
       paraLines.push(cur)
       i += 1
     }
     if (paraLines.length > 0) {
       blocks.push({ type: 'paragraph', text: paraLines.join(' ') })
+    }
+
+    // Hard progress invariant: impossible to ever hang on any malformed markdown input
+    if (i === prevI) {
+      blocks.push({ type: 'paragraph', text: trimmed })
+      i += 1
     }
   }
 

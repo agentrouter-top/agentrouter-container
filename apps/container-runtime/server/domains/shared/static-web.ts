@@ -382,6 +382,22 @@ async function trackMetaInputs(
   return tracked
 }
 
+function rewriteBundledVendorWorkerUrls(
+  rawBuffer: Buffer,
+  vendorDigests: ReadonlyMap<string, string>,
+): Buffer {
+  const workerDigest = vendorDigests.get('vendor/pdfjs/pdf.worker.min.mjs')
+  if (!workerDigest) return rawBuffer
+  const versioned = `/vendor/pdfjs/pdf.worker.min.mjs?v=${workerDigest.slice(0, 16)}`
+  const rewritten = rawBuffer
+    .toString('utf8')
+    .replace(
+      /(["'])\/vendor\/pdfjs\/pdf\.worker\.min\.mjs(?:\?[^"']*)?\1/g,
+      `$1${versioned}$1`,
+    )
+  return Buffer.from(rewritten, 'utf8')
+}
+
 async function tryBuildJsBundleSetOnDemand(
   realWebDir: string,
   existingManifestMtimeMs: number | null,
@@ -485,7 +501,9 @@ async function tryBuildJsBundleSetOnDemand(
 
   const appOutput = appRes.outputFiles[0]
   if (!appOutput) return null
-  const appPayload = makeCompressedPayload(Buffer.from(appOutput.contents))
+  const appPayload = makeCompressedPayload(
+    rewriteBundledVendorWorkerUrls(Buffer.from(appOutput.contents), vendorDigests),
+  )
   bundles.set('app.bundle.js', {
     ...appPayload,
     bundleName: 'app.bundle.js',

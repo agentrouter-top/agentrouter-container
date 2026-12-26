@@ -29,6 +29,7 @@ import { createV5StreamDock, mountV5StreamDock } from '../web/features/v5-stream
 import {
   LIVE_ANCHOR_PHASES,
   compactS2dProcessRows,
+  renderEditorialMarkdown,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/features/v5-stream/s2d-stream.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
@@ -3257,6 +3258,247 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       }
 
       dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('23. guarantees 0 DOM node replacements & zero CSS animation flicker on settled compact rails (○ 完成 25 步) across repeated syncFromState() calls, worker SSE bursts, and full events array refreshes', async () => {
+    const css = await readFile(path.join(WEB_DIR, 'styles/features/v5-stream/index.css'), 'utf8')
+    const restingRule = css.match(/^\.v5-p-settled-line\s*\{[^}]*\}/m)?.[0] || ''
+    expect(restingRule).toBeTruthy()
+    expect(restingRule).not.toContain('animation:')
+    expect(css).toContain('.v5-s2d-rail-wrap.is-collapsing .v5-p-settled-line { animation: v5CompactFadeIn 240ms ease; }')
+
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_no_flicker'
+      state.chatProjectId = 'prj_no_flicker'
+      state.activeProject = { id: 'prj_no_flicker', title: '零闪烁回归测试', status: 'in_progress' }
+
+      const settledTrace = {
+        seq: 1597,
+        createdAt: '2026-12-26T08:25:34.969Z',
+        actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'frontdesk',
+          dispatchId: 'trace_frontdesk_1569_stable',
+          waveId: '17:1569:stable',
+          status: 'done',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: '17:1569:stable',
+            stats: { total: 25, read: 9, command: 0, search: 0, write: 1, collab: 6, other: 9 },
+            rows: [
+              { id: 'fd_rd', kind: 'read', status: 'done', verb: '查阅了 9 份文件', summary: '总览目录.md' },
+              { id: 'fd_msg', kind: 'message_subagent', status: 'done', verb: '已联络 3 位专才', summary: '审标拆解员 · 合规质检 · 技术主笔' },
+            ],
+          }),
+        },
+      }
+
+      state.events = [
+        { seq: 1569, createdAt: '2026-12-26T08:24:37.569Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '你开一下swarm，我看一下效果' } },
+        settledTrace,
+        { seq: 1593, createdAt: '2026-12-26T08:25:33.573Z', actor: { role: 'agent' }, payload: { kind: 'text', body: '已经启动多专才并行协作组，三路同时开工。' } },
+      ]
+      hydrateV5EventsBatch(state.events, null)
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+
+      const railEl = env.streamMount.queryByClass('v5-s2d-rail-wrap')[0]!
+      const settledLineBefore = railEl.queryByClass('v5-p-settled-line')[0]!
+      const ringBefore = settledLineBefore.queryByClass('v5-g-ring')[0]!
+      const txtBefore = settledLineBefore.queryByClass('v5-p-settled-txt')[0]!
+      expect(railEl.dataset.railState).toBe('settled-compact')
+      expect(railEl.classList.contains('is-collapsing')).toBe(false)
+      expect(txtBefore.textContent).toBe('完成 25 步')
+
+      // Spy on ALL DOM child mutations on both railEl and settledLineBefore + forced-layout scrollHeight reads
+      const railReplaceSpy = vi.spyOn(railEl, 'replaceChildren')
+      const railRemoveSpy = vi.spyOn(railEl, 'removeChild')
+      const railAppendSpy = vi.spyOn(railEl, 'appendChild')
+      const lineReplaceSpy = vi.spyOn(settledLineBefore, 'replaceChildren')
+      let scrollHeightReads = 0
+      let storedScrollHeight = env.streamMount.scrollHeight
+      Object.defineProperty(env.streamMount, 'scrollHeight', {
+        configurable: true,
+        get() {
+          scrollHeightReads += 1
+          return storedScrollHeight
+        },
+        set(v: number) {
+          storedScrollHeight = v
+        },
+      })
+
+      // Burst A: 10 repeated idle syncFromState() calls
+      for (let i = 0; i < 10; i += 1) {
+        dock.syncFromState()
+      }
+
+      // Burst B: 10 live Swarm worker SSE events (worker traces + file_updated + background_tasks)
+      for (let i = 0; i < 10; i += 1) {
+        const wkEvt = {
+          seq: 1600 + i,
+          createdAt: '2026-12-26T08:26:00.000Z',
+          actor: { role: 'agent', agentRole: 'bid_analyst', agentLabel: '审标拆解员' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'turn_trace',
+            lane: 'worker',
+            dispatchId: `trace_wk_burst_${i % 3}`,
+            status: 'working',
+            summary: JSON.stringify({
+              v: 1,
+              turnKey: `wk_${i % 3}`,
+              stats: { total: 10 + i, read: 5 + i, command: 2, search: 1, write: 2, collab: 0, other: 0 },
+              rows: [{ id: `w_${i}`, kind: 'read', status: 'running', verb: '正在查阅文件', summary: `资料_${i}.pdf` }],
+            }),
+          },
+        }
+        state.events.push(wkEvt)
+        hydrateV5EventIntoState(wkEvt)
+        dock.syncFromState()
+      }
+
+      // Burst C: 10 full state.events array-ref replacements (simulating refreshActiveProjectMeta)
+      for (let i = 0; i < 10; i += 1) {
+        state.events = state.events.slice()
+        dock.syncFromState()
+      }
+
+      // STRICT ASSERTION: 0 DOM node replacements, 0 forced-layout scrollHeight reads & exact same DOM element identity!
+      expect(railReplaceSpy).not.toHaveBeenCalled()
+      expect(railRemoveSpy).not.toHaveBeenCalled()
+      expect(railAppendSpy).not.toHaveBeenCalled()
+      expect(lineReplaceSpy).not.toHaveBeenCalled()
+      expect(scrollHeightReads).toBe(0)
+      expect(railEl.queryByClass('v5-p-settled-line')[0]).toBe(settledLineBefore)
+      expect(settledLineBefore.queryByClass('v5-g-ring')[0]).toBe(ringBefore)
+      expect(settledLineBefore.queryByClass('v5-p-settled-txt')[0]).toBe(txtBefore)
+      expect(railEl.classList.contains('is-collapsing')).toBe(false)
+
+      // Even when settled count updates (25 -> 26) & gains a canvas_focus doc link, lineEl patches IN-PLACE!
+      const updatedTrace = {
+        ...settledTrace,
+        seq: 1650,
+        payload: {
+          ...settledTrace.payload,
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: '17:1569:stable',
+            stats: { total: 26, read: 10, command: 0, search: 0, write: 1, collab: 6, other: 9 },
+            rows: [
+              { id: 'fd_rd', kind: 'read', status: 'done', verb: '查阅了 10 份文件', summary: '总览目录.md' },
+              { id: 'fd_foc', kind: 'canvas_focus', status: 'done', verb: '已在左侧打开', basename: '01-体检清单.md', summary: '已在左侧打开 《01-体检清单.md》' },
+            ],
+          }),
+        },
+      }
+      state.events.push(updatedTrace)
+      hydrateV5EventIntoState(updatedTrace)
+      dock.syncFromState()
+
+      expect(railReplaceSpy).not.toHaveBeenCalled()
+      expect(railEl.queryByClass('v5-p-settled-line')[0]).toBe(settledLineBefore)
+      expect(txtBefore.textContent).toBe('完成 26 步')
+      const docBtn = settledLineBefore.queryByClass('v5-p-doc-link')[0]!
+      expect(docBtn.textContent).toBe('《01-体检清单.md》')
+      docBtn.click()
+      expect(
+        env.dispatched.some(
+          (d) => d.type === 'xuzhang:canvas-focus' && (d.detail as { basename?: string }).basename === '01-体检清单.md',
+        ),
+      ).toBe(true)
+
+      dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('24. prevents renderEditorialMarkdown infinite loops on Unicode line separators/edge syntax, coalesces burst xuzhang:v5-state-sync via rAF, skips redundant dock DOM rebuilds, and stops all timers when idle', () => {
+    vi.useFakeTimers()
+    const env = installV5DomEnv()
+    try {
+      // 1. Adversarial Markdown inputs that previously caused synchronous main-thread infinite loops
+      const mdHost = env.doc.createElement('div')
+      const trickyMarkdown = [
+        '## 一级\u2028含行分隔符标题',
+        '### 二级\u2029含段分隔符标题',
+        '##### 五级标题',
+        '# ',
+        '正文包含 **** 空加粗与 `` 空行内代码与 [](https://example.com)',
+        '| 列1 | 列2 |',
+        '非分隔行继续',
+        '```json',
+        '{"unclosed": true}',
+      ].join('\n')
+      renderEditorialMarkdown(mdHost, trickyMarkdown, env.doc)
+      expect(mdHost.queryByClass('v5-ans-h').length).toBeGreaterThanOrEqual(3)
+      expect(mdHost.queryByClass('v5-ans-code')).toHaveLength(1)
+      expect(mdHost.textContent).toContain('含行分隔符标题')
+
+      // 2. rAF coalescing on burst xuzhang:v5-state-sync dispatches
+      const rafCallbacks: Array<() => void> = []
+      const cancelledIds: number[] = []
+      let nextRafId = 1
+      const winWithRaf = env.win as unknown as Record<string, unknown>
+      winWithRaf.requestAnimationFrame = vi.fn((cb: () => void) => {
+        rafCallbacks.push(cb)
+        return nextRafId++
+      })
+      winWithRaf.cancelAnimationFrame = vi.fn((id: number) => {
+        cancelledIds.push(id)
+      })
+
+      state.activeProjectId = 'prj_raf_timers'
+      state.chatProjectId = 'prj_raf_timers'
+      state.activeProject = { id: 'prj_raf_timers', title: 'rAF与定时器测试', status: 'in_progress' }
+      const nowIso = new Date().toISOString()
+      state.backgroundTasks = [
+        { taskId: 'ag_1', primitive: 'agent', name: '审标拆解员', model: 'Gemini Neon', actionVerb: '查阅文件中…', state: 'running', startedAt: nowIso, clickable: false },
+      ]
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+      const syncSpy = vi.spyOn(dock.s2dStream!, 'sync')
+      const a3ReplaceSpy = vi.spyOn(dock.a3Console!.viewportEl, 'replaceChildren')
+      const r1ReplaceSpy = vi.spyOn(dock.r1Rating!.el, 'replaceChildren')
+
+      // Fire 20 rapid xuzhang:v5-state-sync events in the same frame -> strictly 1 rAF scheduled!
+      for (let i = 0; i < 20; i += 1) {
+        env.win.dispatchEvent({ type: 'xuzhang:v5-state-sync', detail: { seq: i } })
+      }
+      expect(rafCallbacks).toHaveLength(1)
+      expect(syncSpy).not.toHaveBeenCalled()
+
+      // Flush the single animation frame -> runs sync ONCE, and unchanged A3/R1 do 0 replaceChildren!
+      rafCallbacks.shift()!()
+      expect(syncSpy).toHaveBeenCalledTimes(1)
+      expect(a3ReplaceSpy).not.toHaveBeenCalled()
+      expect(r1ReplaceSpy).not.toHaveBeenCalled()
+
+      // 3. Running -> idle stops ALL setInterval timers cleanly (0 dangling timers!)
+      state.studioStatus = { state: 'running', startedAt: nowIso }
+      dock.syncFromState()
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+      state.studioStatus = { state: 'idle' }
+      state.backgroundTasks = [
+        { taskId: 'ag_1', primitive: 'agent', name: '审标拆解员', model: 'Gemini Neon', actionVerb: '已完成', state: 'done', startedAt: nowIso, updatedAt: nowIso, clickable: false },
+      ]
+      dock.syncFromState()
+      expect(vi.getTimerCount()).toBe(0)
+
+      // Pending rAF is cancelled cleanly on destroy()
+      env.win.dispatchEvent({ type: 'xuzhang:v5-state-sync', detail: {} })
+      expect(rafCallbacks).toHaveLength(1)
+      dock.destroy()
+      expect(cancelledIds).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
     } finally {
       env.restore()
     }

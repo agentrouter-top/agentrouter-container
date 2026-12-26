@@ -54,6 +54,7 @@ export function createTopbarPopoversController({
   let availableUpdateHash = null
   let dismissedUpdateHash = null
   let lastAnimatedUpdateHash = null
+  let lastTopbarSig = ''
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -249,11 +250,10 @@ export function createTopbarPopoversController({
     showUpdateAvailable(evt?.detail || {})
   }
 
-  function renderTopbar() {
+  function renderTopbar({ force = false } = {}) {
     const d = getDoc()
     const host = getTopbarHost()
     if (!d || !host) return
-    clearEl(host)
 
     const inRepo = isInActiveEngineeringRepo()
     const proj = inRepo ? getPreviewProject() : null
@@ -265,6 +265,13 @@ export function createTopbarPopoversController({
     const unreadCount = getUnreadNotificationCount()
     const monogram = deriveUserMonogram(state.me)
     const displayName = state.me?.name || state.me?.username || (state.me?.isGuest ? '访客' : '未登录')
+    const updateHash = resolveEffectiveUpdateHash() || ''
+    const nextTopbarSig = `${inRepo ? 1 : 0}|${proj?.id || ''}|${repoTitle}|${repoVer}|${state.activeLeftTab || ''}|${unreadCount > 0 ? 1 : 0}|${monogram}|${displayName}|${accountOpen ? 1 : 0}|${notifyOpen ? 1 : 0}|${updateHash}|${dismissedUpdateHash || ''}`
+    if (!force && nextTopbarSig === lastTopbarSig && host.childNodes?.length > 0) {
+      return
+    }
+    lastTopbarSig = nextTopbarSig
+    clearEl(host)
 
     const brandBtn = h('button', {
       id: 'v5-topbar-brand',
@@ -388,8 +395,11 @@ export function createTopbarPopoversController({
     const d = getDoc()
     const host = getNotifyHost()
     if (!d || !host) return
+    if (!notifyOpen) {
+      if (host.childNodes?.length > 0) clearEl(host)
+      return
+    }
     clearEl(host)
-    if (!notifyOpen) return
 
     const list = Array.isArray(state.crossProjectNotifications) ? state.crossProjectNotifications : []
     const hasUnread = list.some((n) => n && !n.read)
@@ -460,7 +470,7 @@ export function createTopbarPopoversController({
     const host = getAccountHost()
     if (!host) return
     if (!accountOpen) {
-      clearEl(host)
+      if (host.childNodes?.length > 0) clearEl(host)
       return
     }
     renderAccountPopoverInto(host, {

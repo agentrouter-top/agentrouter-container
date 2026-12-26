@@ -59,6 +59,12 @@ export function renderPinnedPreferencesEntry(
 ) {
   const d = resolveDoc(doc)
   if (!d || !hostEl) return null
+  const existing = hostEl.querySelector?.('#v5x-rail-pinned-prefs') || null
+  if (existing && existing.__v5xOnOpen === onOpen) {
+    existing.classList?.toggle?.('is-active', Boolean(active))
+    existing.setAttribute?.('aria-current', active ? 'page' : 'false')
+    return existing
+  }
   clearEl(hostEl)
 
   const btn = h('button', {
@@ -77,6 +83,7 @@ export function renderPinnedPreferencesEntry(
     ], d),
     h('span', { class: 'v5x-rpp-sub', text: '新建项目自动遵循' }, [], d),
   ], d)
+  btn.__v5xOnOpen = onOpen
 
   const sep = h('div', { class: 'v5x-rail-sep-rule', 'aria-hidden': 'true' }, [], d)
   hostEl.appendChild(btn)

@@ -21,6 +21,7 @@ import {
 import {
   formatReadmeSubbarMeta,
   mountReadmeBriefing,
+  parseMarkdownBlocks,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/features/v5-canvas/readme-briefing.js'
 import {
@@ -1178,6 +1179,134 @@ describe('XuZhang V5 FE-2 Canvas: Universal README, Rigid A4 (794×1123), SSE Ca
       expect(inputPrevented).toBe(false)
 
       ctrl.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('11. parseMarkdownBlocks terminates deterministically on pathological markdown (fenced info strings, 4-backtick fences, inline triple backticks, H5/H6, unclosed comments) with zero infinite loops', () => {
+    const pathologicalInputs = [
+      '```json title="demo.json" {1,2}\n{"ok":true}\n```',
+      '````markdown\n```js\nconst x = 1\n```\n````',
+      '```inline-code``` followed by text',
+      '~~~bash -x\necho hi\n~~~',
+      '##### Level 5 Heading\n###### Level 6 Heading',
+      '<!-- unclosed html comment without end marker\nstill text',
+      '<!-- multi-line\ncomment\n-->\nAfter comment',
+      '### \n| orphan pipe without separator\n```c# .net\nvar a = 1;\n```',
+      '```unclosed fence with spaces and punctuation: a=1, b=2\nline 1\nline 2',
+    ]
+
+    const t0 = Date.now()
+    for (const md of pathologicalInputs) {
+      const blocks = parseMarkdownBlocks(md)
+      expect(Array.isArray(blocks)).toBe(true)
+    }
+    expect(Date.now() - t0).toBeLessThan(200)
+
+    const blocksWithInfo = parseMarkdownBlocks('```json title="cfg"\n{"a":1}\n```\n\n##### Subheading\n\n```inline``` text')
+    expect(blocksWithInfo[0]).toEqual({ type: 'code', lang: 'json', lines: ['{"a":1}'] })
+    expect(blocksWithInfo[1]).toEqual({ type: 'heading', level: 4, text: 'Subheading' })
+    expect(blocksWithInfo[2]).toEqual({ type: 'paragraph', text: '```inline``` text' })
+  })
+
+  it('12. Rigid A4 viewer deduplicates unchanged applyScale writes and dampens scrollbar ResizeObserver oscillation', () => {
+    const env = installTestEnv(1440)
+    const roHolder: { cb: (() => void) | null } = { cb: null }
+    ;(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+      constructor(cb: () => void) { roHolder.cb = cb }
+      observe() {}
+      disconnect() {}
+    }
+
+    try {
+      const host = new MiniElement('div')
+      const onScaleChange = vi.fn()
+      const a4 = mountRigidA4Viewer(host, {
+        filename: 'oscillation-test.docx',
+        markdown: '# 第一章\n\n测试正文。',
+        onScaleChange,
+      })
+      const initialCalls = onScaleChange.mock.calls.length
+      expect(initialCalls).toBe(1)
+
+      // Repeated applyScale() with identical layout must NOT re-emit onScaleChange
+      a4.applyScale()
+      a4.applyScale()
+      expect(onScaleChange).toHaveBeenCalledTimes(initialCalls)
+
+      // Simulate scrollbar width flip-flop (680 -> 664 -> 680 -> 664 -> 680) inside ResizeObserver
+      const deskEl = host.querySelector('.v5-a4-desk')!
+      deskEl.clientWidth = 680
+      roHolder.cb?.()
+      deskEl.clientWidth = 664
+      roHolder.cb?.()
+      const afterShrinkCalls = onScaleChange.mock.calls.length
+      // Flipping back to 680 by 16px must be latched at narrower width -> 0 extra scale thrash!
+      deskEl.clientWidth = 680
+      roHolder.cb?.()
+      expect(onScaleChange).toHaveBeenCalledTimes(afterShrinkCalls)
+
+      a4.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('13. PDF viewer cleans up pdfjs-dist v6 loadingTask.destroy(), exposes toolbar download, and renders actionable retry/download on page render error', async () => {
+    const env = installTestEnv(1440)
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const destroyTaskSpy = vi.fn(() => Promise.resolve())
+    let renderAttempts = 0
+    try {
+      const pdfHost = new MiniElement('div')
+      const pdfHandle = await mountV5PdfViewer(pdfHost, {
+        file: { id: 'f_pptx_pdf', filename: '需求说明文档.pptx', bytes: 3_046_536 },
+        downloadUrl: '/api/projects/prj_1/files/f_pptx_pdf/content?download=1',
+        fetchBuffer: async () => new Uint8Array([37, 80, 68, 70]).buffer,
+        loadPdfJs: async () => ({
+          getDocument: () => ({
+            destroy: destroyTaskSpy,
+            promise: Promise.resolve({
+              numPages: 1,
+              getPage: async () => ({
+                getViewport: ({ scale }: { scale: number }) => ({ width: 960 * scale, height: 540 * scale }),
+                render: () => {
+                  renderAttempts += 1
+                  if (renderAttempts === 1) {
+                    return { promise: Promise.reject(new TypeError('getOrInsertComputed is not a function')) }
+                  }
+                  return { promise: Promise.resolve() }
+                },
+              }),
+            }),
+          }),
+        }),
+      })
+      await new Promise((r) => setTimeout(r, 20))
+
+      // Toolbar always exposes 1-click download link
+      const barDownload = pdfHost.querySelector('.v5-viewer-bar a.v5-z-btn')
+      expect(barDownload?.textContent).toBe('下载原件')
+      expect(barDownload?.href).toContain('download=1')
+
+      // Failed page renders actionable retry button + download link
+      const fallback = pdfHost.querySelector('.v5-pdf-page-fallback')
+      expect(fallback?.textContent).toContain('第 1 页渲染失败')
+      expect(warnSpy).toHaveBeenCalled()
+      const retryBtn = fallback?.querySelector('[data-pdf-retry-page="1"]')
+      expect(retryBtn?.textContent).toBe('重试本页')
+      expect(fallback?.querySelector('a.v5-z-btn')?.textContent).toBe('下载原文件')
+
+      // Clicking retry recovers the page cleanly
+      retryBtn?.click()
+      await new Promise((r) => setTimeout(r, 20))
+      expect(pdfHost.querySelector('.v5-pdf-page-fallback')).toBeNull()
+      expect(pdfHost.querySelector('canvas.v5-pdf-canvas')).toBeTruthy()
+
+      // Destroy calls pdfjs-dist v6 loadingTask.destroy() cleanly
+      pdfHandle.destroy()
+      expect(destroyTaskSpy).toHaveBeenCalledTimes(1)
     } finally {
       env.restore()
     }

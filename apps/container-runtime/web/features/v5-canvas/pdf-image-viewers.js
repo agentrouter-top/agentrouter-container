@@ -26,7 +26,7 @@ function defaultLoadPdfJs() {
   if (!pdfJsPromise) {
     pdfJsPromise = import('../../vendor/pdfjs/pdf.min.mjs').then((mod) => {
       if (mod?.GlobalWorkerOptions) {
-        mod.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs'
+        mod.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs?v=legacy-6.5.438'
       }
       return mod
     })
@@ -113,9 +113,14 @@ export async function mountV5PdfViewer(
   let destroyed = false
   let zoomMode = 'fit'
   let zoomScale = 0.65
+  let loadingTask = null
   let pdfDoc = null
   let pdfJsRef = null
   let focusTimer = null
+  let resizeRafId = null
+  let lastScaleSignature = ''
+  let lastRoWidth = 0
+  let prevRoWidth = 0
   const renderedPages = new Set()
   const renderingPages = new Set()
 
@@ -126,6 +131,18 @@ export async function mountV5PdfViewer(
   const btnPlus = el('button', { type: 'button', className: 'v5-z-btn', text: '+', title: '放大', dataset: { zoomAction: 'plus' } })
   const btnFit = el('button', { type: 'button', className: 'v5-z-btn is-active', text: '适配宽度', dataset: { zoomAction: 'fit' } })
   const btn100 = el('button', { type: 'button', className: 'v5-z-btn', text: '100%', dataset: { zoomAction: '100' } })
+
+  const hasDownloadUrl = Boolean(downloadUrl && downloadUrl !== '#')
+  const downloadActionEl = hasDownloadUrl
+    ? el('a', {
+        className: 'v5-z-btn',
+        href: downloadUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        download: '',
+        text: '下载原件',
+      })
+    : null
 
   const bar = el(
     'div',
@@ -150,6 +167,7 @@ export async function mountV5PdfViewer(
         btnFit,
         btn100,
       ),
+      downloadActionEl,
     ),
   )
 
@@ -168,11 +186,15 @@ export async function mountV5PdfViewer(
     return Math.min(1.0, Math.max(A4_MIN_SCALE, raw))
   }
 
-  function applyScale() {
+  function applyScale({ force = false } = {}) {
     if (destroyed) return
     zoomScale = zoomMode === 'fit'
       ? computePdfFitScale()
       : Math.min(A4_MAX_SCALE, Math.max(A4_MIN_SCALE, zoomScale))
+
+    const scaleSig = `${zoomScale}|${zoomMode}|${pageEntries.length}|${renderedPages.size}`
+    if (!force && scaleSig === lastScaleSignature) return
+    lastScaleSignature = scaleSig
 
     for (const entry of pageEntries) {
       const logicalW = entry.logicalWidth || A4_WIDTH_PX
@@ -221,10 +243,42 @@ export async function mountV5PdfViewer(
       if (destroyed) return
       entry.pageEl.replaceChildren(...(textLayer ? [canvas, textLayer] : [canvas]))
       renderedPages.add(entry.pageNum)
-      applyScale()
-    } catch {
+      applyScale({ force: true })
+    } catch (err) {
+      console.warn('[v5-pdf] page render failed', entry.pageNum, err)
       if (!destroyed) {
-        entry.pageEl.replaceChildren(el('div', { className: 'v5-pdf-page-fallback', text: `第 ${entry.pageNum} 页渲染失败` }))
+        const retryBtn = el('button', {
+          type: 'button',
+          className: 'v5-z-btn',
+          text: '重试本页',
+          dataset: { pdfRetryPage: String(entry.pageNum) },
+          on: {
+            click: () => {
+              renderedPages.delete(entry.pageNum)
+              void renderPdfPage(entry)
+            },
+          },
+        })
+        const dlLink = hasDownloadUrl
+          ? el('a', {
+              className: 'v5-z-btn',
+              href: downloadUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              download: '',
+              text: '下载原文件',
+            })
+          : null
+        entry.pageEl.replaceChildren(
+          el(
+            'div',
+            { className: 'v5-pdf-page-fallback' },
+            el('span', { text: `第 ${entry.pageNum} 页渲染失败` }),
+            retryBtn,
+            dlLink,
+          ),
+        )
+        applyScale({ force: true })
       }
     } finally {
       renderingPages.delete(entry.pageNum)
@@ -276,7 +330,23 @@ export async function mountV5PdfViewer(
 
   const ro = typeof ResizeObserver === 'function'
     ? new ResizeObserver(() => {
-        if (zoomMode === 'fit') applyScale()
+        if (destroyed || zoomMode !== 'fit') return
+        const nextW = Number(desk.clientWidth || 0)
+        if (nextW > 0 && nextW === prevRoWidth && Math.abs(nextW - lastRoWidth) <= 20) {
+          if (nextW > Math.min(nextW, lastRoWidth)) return
+        } else if (nextW > 0 && nextW !== lastRoWidth) {
+          prevRoWidth = lastRoWidth
+          lastRoWidth = nextW
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          if (resizeRafId !== null) return
+          resizeRafId = requestAnimationFrame(() => {
+            resizeRafId = null
+            if (!destroyed && zoomMode === 'fit') applyScale()
+          })
+        } else {
+          applyScale()
+        }
       })
     : null
   ro?.observe(desk)
@@ -292,9 +362,10 @@ export async function mountV5PdfViewer(
     }
     pdfJsRef = pdfjsLib
 
-    pdfDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise
+    loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) })
+    pdfDoc = await loadingTask.promise
     if (destroyed) {
-      void pdfDoc.destroy?.()
+      void (loadingTask?.destroy?.() ?? pdfDoc?.loadingTask?.destroy?.() ?? pdfDoc?.destroy?.())
       return { destroy() {} }
     }
 
@@ -314,7 +385,7 @@ export async function mountV5PdfViewer(
 
     const clampedInit = Math.min(Math.max(1, initialPage), numPages)
     indEl.textContent = `第 ${clampedInit} / ${numPages} 页`
-    applyScale()
+    applyScale({ force: true })
     renderNearbyPages(clampedInit)
   } catch (err) {
     if (!destroyed) {
@@ -350,10 +421,14 @@ export async function mountV5PdfViewer(
     destroy() {
       destroyed = true
       if (focusTimer) clearTimeout(focusTimer)
+      if (resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(resizeRafId)
+        resizeRafId = null
+      }
       ro?.disconnect()
       desk.removeEventListener('scroll', updateCurrentPageOnScroll)
       try {
-        void pdfDoc?.destroy?.()
+        void (loadingTask?.destroy?.() ?? pdfDoc?.loadingTask?.destroy?.() ?? pdfDoc?.destroy?.())
       } catch {
         // ignore
       }

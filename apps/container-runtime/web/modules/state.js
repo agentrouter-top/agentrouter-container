@@ -1116,7 +1116,7 @@ function upsertS2dProcessRow(row, s = state) {
     seq: Number.isFinite(Number(row.seq)) ? Number(row.seq) : existing?.seq ?? 0,
   }
   s.s2dProcessRowsById[row.eventId] = merged
-  if (!s.s2dProcessRowOrder.includes(row.eventId)) {
+  if (!existing && !s.s2dProcessRowOrder.includes(row.eventId)) {
     s.s2dProcessRowOrder.push(row.eventId)
   }
   return merged
@@ -1278,18 +1278,29 @@ export function mergeSwarmBoardSnapshot(snapshot, s = state) {
   const incomingPosts = Array.isArray(snapshot.posts)
     ? snapshot.posts.map((p, idx) => normalizeSwarmPost(p, idx + 1, snapshot.updatedAt)).filter(Boolean)
     : null
-  const mergedPostsMap = new Map()
-  for (const p of prev?.posts || []) {
-    if (p) mergedPostsMap.set(p.seq, p)
-  }
-  if (incomingPosts) {
-    for (const p of incomingPosts) {
-      mergedPostsMap.set(p.seq, p)
+  const prevPosts = Array.isArray(prev?.posts) ? prev.posts : []
+  let posts
+  if (
+    incomingPosts &&
+    incomingPosts.length === 1 &&
+    prevPosts.length > 0 &&
+    incomingPosts[0].seq > prevPosts[prevPosts.length - 1].seq
+  ) {
+    posts = [...prevPosts, incomingPosts[0]].slice(-200)
+  } else {
+    const mergedPostsMap = new Map()
+    for (const p of prevPosts) {
+      if (p) mergedPostsMap.set(p.seq, p)
     }
+    if (incomingPosts) {
+      for (const p of incomingPosts) {
+        mergedPostsMap.set(p.seq, p)
+      }
+    }
+    posts = Array.from(mergedPostsMap.values())
+      .sort((a, b) => a.seq - b.seq)
+      .slice(-200)
   }
-  const posts = Array.from(mergedPostsMap.values())
-    .sort((a, b) => a.seq - b.seq)
-    .slice(-200)
 
   const rawRoster = Array.isArray(snapshot.roster)
     ? snapshot.roster
