@@ -57,6 +57,8 @@ export function createV5Integration(ctx = {}, opts = {}) {
   let lastObservedExtrasOverlay = null
   let stateSyncRafId = null
   let pendingStateSyncSkipExtras = true
+  let lastSyncedRailCollapsed = Boolean(state.railCollapsed)
+  let railCollapsedBeforeLastToggle = Boolean(state.railCollapsed)
 
   function setClass(el, cls, want) {
     if (!el?.classList) return false
@@ -246,18 +248,29 @@ export function createV5Integration(ctx = {}, opts = {}) {
       }
 
       const activeExtrasOverlay = extras?.getActiveOverlay?.() || null
-      if (activeExtrasOverlay) {
-        // FE-5 overlay owns Left Center Desk (`plans` | `preferences` | `swarm-gate`)
+      if (activeExtrasOverlay !== 'plans') {
+        lastSyncedRailCollapsed = Boolean(state.railCollapsed)
+      }
+      if (activeExtrasOverlay === 'plans') {
+        // Locked U1 Billing Modal floats centered over the untouched BP-2 workroom!
+        // Keep #v5-extras-viewport-mount visible as a fixed modal portal WITHOUT hiding center canvas/swarm/rail!
+        setClass(extrasMount, 'is-plans-modal-open', true)
+        setClass(extrasMount, 'hidden', false)
+        setClass(shellViewportHost, 'is-extras-overlay', false)
+      } else if (activeExtrasOverlay) {
+        // In-canvas FE-5 overlay owns Left Center Desk (`preferences` | `swarm-gate`)
+        setClass(extrasMount, 'is-plans-modal-open', false)
         setClass(shellViewportHost, 'is-extras-overlay', true)
         setClass(shellViewportHost, 'is-personal-file-overlay', false)
         setClass(canvasRoot, 'hidden', true)
         setClass(swarmRoot, 'hidden', true)
         setClass(extrasMount, 'hidden', false)
         return
+      } else {
+        setClass(extrasMount, 'is-plans-modal-open', false)
+        setClass(shellViewportHost, 'is-extras-overlay', false)
+        setClass(extrasMount, 'hidden', true)
       }
-
-      setClass(shellViewportHost, 'is-extras-overlay', false)
-      setClass(extrasMount, 'hidden', true)
 
       const previewProj = getPreviewProject() || state.activeProject
       const previewProjectId = getPreviewProjectId() || getChatProjectId() || previewProj?.id || null
@@ -433,9 +446,11 @@ export function createV5Integration(ctx = {}, opts = {}) {
   }
 
   function handleRailToggle(evt) {
+    railCollapsedBeforeLastToggle = lastSyncedRailCollapsed
     if (evt?.detail && typeof evt.detail.collapsed === 'boolean') {
       state.railCollapsed = evt.detail.collapsed
     }
+    lastSyncedRailCollapsed = Boolean(state.railCollapsed)
     setClass(getEl('v5-shell-canvas-body'), 'is-tree-collapsed', Boolean(state.railCollapsed))
     setClass(getEl('v5-space-rail'), 'is-collapsed', Boolean(state.railCollapsed))
     if (!syncing) {
@@ -443,8 +458,26 @@ export function createV5Integration(ctx = {}, opts = {}) {
     }
   }
 
-  function handleExtrasOverlayTrigger() {
-    lastObservedExtrasOverlay = getExtras()?.getActiveOverlay?.() || null
+  function handleQuotaStatus(evt) {
+    if (evt?.detail && typeof evt.detail === 'object') {
+      state.v5QuotaStatus = evt.detail
+      getShell()?.dualSpaceRail?.renderRail?.()
+    }
+  }
+
+  function handleExtrasOverlayTrigger(evt) {
+    const nextOverlay = getExtras()?.getActiveOverlay?.() || null
+    lastObservedExtrasOverlay = nextOverlay
+    if (
+      (evt?.type === 'xuzhang:open-plans' || nextOverlay === 'plans') &&
+      state.railCollapsed !== railCollapsedBeforeLastToggle
+    ) {
+      // Independent centered Billing Modal never collapses the left rail!
+      state.railCollapsed = railCollapsedBeforeLastToggle
+      lastSyncedRailCollapsed = railCollapsedBeforeLastToggle
+      setClass(getEl('v5-shell-canvas-body'), 'is-tree-collapsed', Boolean(state.railCollapsed))
+      setClass(getEl('v5-space-rail'), 'is-collapsed', Boolean(state.railCollapsed))
+    }
     syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: true, skipCanvasLoad: true, skipStreamSync: true })
   }
 
@@ -453,7 +486,24 @@ export function createV5Integration(ctx = {}, opts = {}) {
     if (!extras || extras.__v5IntegrationWrapped) return
     extras.__v5IntegrationWrapped = true
 
-    for (const method of ['openPlans', 'closePlans', 'closePreferences', 'openSwarmGate']) {
+    if (typeof extras.openPlans === 'function') {
+      const origOpenPlans = extras.openPlans.bind(extras)
+      extras.openPlans = (...args) => {
+        const prevCollapsed = Boolean(state.railCollapsed)
+        const out = origOpenPlans(...args)
+        if (state.railCollapsed !== prevCollapsed) {
+          state.railCollapsed = prevCollapsed
+          lastSyncedRailCollapsed = prevCollapsed
+          railCollapsedBeforeLastToggle = prevCollapsed
+          setClass(getEl('v5-shell-canvas-body'), 'is-tree-collapsed', prevCollapsed)
+          setClass(getEl('v5-space-rail'), 'is-collapsed', prevCollapsed)
+        }
+        syncSurfaceVisibility({ skipShellSync: false, skipExtrasSync: true, skipCanvasLoad: true, skipStreamSync: true })
+        return out
+      }
+    }
+
+    for (const method of ['closePlans', 'closePreferences', 'openSwarmGate']) {
       if (typeof extras[method] === 'function') {
         const orig = extras[method].bind(extras)
         extras[method] = (...args) => {
@@ -559,6 +609,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       win.addEventListener('xuzhang:version-restored', handleVersionRestored)
       win.addEventListener('xuzhang:v5-state-sync', handleStateSync)
       win.addEventListener('xuzhang:rail-toggle', handleRailToggle)
+      win.addEventListener('xuzhang:quota-status', handleQuotaStatus)
       win.addEventListener('xuzhang:open-plans', handleExtrasOverlayTrigger)
       win.addEventListener('xuzhang:open-preferences', handleExtrasOverlayTrigger)
     }
@@ -620,6 +671,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       win.removeEventListener('xuzhang:version-restored', handleVersionRestored)
       win.removeEventListener('xuzhang:v5-state-sync', handleStateSync)
       win.removeEventListener('xuzhang:rail-toggle', handleRailToggle)
+      win.removeEventListener('xuzhang:quota-status', handleQuotaStatus)
       win.removeEventListener('xuzhang:open-plans', handleExtrasOverlayTrigger)
       win.removeEventListener('xuzhang:open-preferences', handleExtrasOverlayTrigger)
     }

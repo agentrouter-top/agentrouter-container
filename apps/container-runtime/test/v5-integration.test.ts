@@ -377,14 +377,26 @@ describe('XuZhang V5 Full Integration (FE-1..FE-5 + /share/:token SPA fallback)'
     expect(swarmRoot.classList.contains('hidden')).toBe(true)
     expect(canvasOpenBrief).toHaveBeenCalledWith('prj_123')
 
-    // 6. FE-5 Plans overlay shows #v5-extras-viewport-mount and hides canvas/swarm/shell viewport
+    // 6. FE-5 Plans modal floats independently over untouched center canvas & rail; Swarm Gate replaces center canvas
     fakeExtras.openPlans()
     expect(extrasMount.classList.contains('hidden')).toBe(false)
-    expect(canvasRoot.classList.contains('hidden')).toBe(true)
+    expect(extrasMount.classList.contains('is-plans-modal-open')).toBe(true)
+    expect(canvasRoot.classList.contains('hidden')).toBe(false)
     expect(swarmRoot.classList.contains('hidden')).toBe(true)
-    expect(viewportHost.classList.contains('is-extras-overlay')).toBe(true)
+    expect(viewportHost.classList.contains('is-extras-overlay')).toBe(false)
 
     fakeExtras.closePlans()
+    expect(extrasMount.classList.contains('hidden')).toBe(true)
+    expect(extrasMount.classList.contains('is-plans-modal-open')).toBe(false)
+    expect(canvasRoot.classList.contains('hidden')).toBe(false)
+
+    fakeExtras.openSwarmGate()
+    expect(extrasMount.classList.contains('hidden')).toBe(false)
+    expect(extrasMount.classList.contains('is-plans-modal-open')).toBe(false)
+    expect(canvasRoot.classList.contains('hidden')).toBe(true)
+    expect(viewportHost.classList.contains('is-extras-overlay')).toBe(true)
+    extrasOverlay = null
+    integration.sync()
     expect(extrasMount.classList.contains('hidden')).toBe(true)
     expect(canvasRoot.classList.contains('hidden')).toBe(false)
 

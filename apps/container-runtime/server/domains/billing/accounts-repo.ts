@@ -21,6 +21,7 @@ import {
   mapCreditAccount,
   mapCreditHold,
   mapCreditLedgerEntry,
+  toIso,
 } from '../shared/mappers.ts'
 import {
   currentBillingPeriodKey,
@@ -40,6 +41,19 @@ const CreateOrganizationInputSchema = z.object({
 const SwitchBillingContextInputSchema = z.object({
   billingAccountId: z.string().trim().min(1).max(128),
 })
+
+export interface BillingProjectUsageRow {
+  projectId: string
+  title: string
+  status: string
+  turnCount: number
+  inputTokens: number
+  cacheReadTokens: number
+  outputTokens: number
+  billableTokens: number
+  chargedCredits: number
+  updatedAt: string
+}
 
 export class BillingAccountsDomain {
   private readonly ctx: StoreDomainContext
@@ -334,6 +348,39 @@ export class BillingAccountsDomain {
     }
   }
 
+  async listProjectUsageForSubject(subject: string): Promise<BillingProjectUsageRow[]> {
+    const { rows } = await this.ctx.pool.query(
+      `SELECT id,
+              title,
+              status,
+              usage_turn_count,
+              usage_input_tokens,
+              usage_cache_read_tokens,
+              usage_output_tokens,
+              usage_billable_tokens,
+              overage_credits_charged,
+              COALESCE(usage_updated_at, updated_at) AS usage_updated_at
+       FROM projects
+       WHERE subject = $1
+         AND purged_at IS NULL
+       ORDER BY COALESCE(usage_updated_at, updated_at) DESC
+       LIMIT 100`,
+      [subject],
+    )
+    return rows.map((row) => ({
+      projectId: String(row.id),
+      title: String(row.title ?? ''),
+      status: String(row.status ?? 'open'),
+      turnCount: Math.max(0, Number(row.usage_turn_count ?? 0) || 0),
+      inputTokens: Math.max(0, Number(row.usage_input_tokens ?? 0) || 0),
+      cacheReadTokens: Math.max(0, Number(row.usage_cache_read_tokens ?? 0) || 0),
+      outputTokens: Math.max(0, Number(row.usage_output_tokens ?? 0) || 0),
+      billableTokens: Math.max(0, Number(row.usage_billable_tokens ?? 0) || 0),
+      chargedCredits: Math.max(0, Number(row.overage_credits_charged ?? 0) || 0),
+      updatedAt: toIso(row.usage_updated_at),
+    }))
+  }
+
   async getBillingSummary(
     subject: string,
     displayName?: string | null,
@@ -353,6 +400,7 @@ export class BillingAccountsDomain {
     accounts: BillingAccountSummary[]
     activeWallet: CreditAccount
     activeLedger: CreditLedgerEntry[]
+    projectUsage: BillingProjectUsageRow[]
   }> {
     const activeCtx = await withTransaction(this.ctx.pool, (client) =>
       this.resolveActiveBillingAccountTx(client, subject, displayName, { grantStarter: true }),
@@ -379,6 +427,7 @@ export class BillingAccountsDomain {
       (await this.buildBillingAccountSummary(this.ctx.pool, activeCtx.account, subject))
 
     const activeWalletStatus = await this.getCreditStatusForWalletSubject(activeAccount.walletSubject)
+    const projectUsage = await this.listProjectUsageForSubject(subject)
 
     return {
       billingMode: this.ctx.getBillingMode(),
@@ -392,6 +441,7 @@ export class BillingAccountsDomain {
       accounts,
       activeWallet: activeWalletStatus.account,
       activeLedger: activeWalletStatus.ledger,
+      projectUsage,
     }
   }
 
