@@ -110,7 +110,7 @@ export function mergeThreadA2AMetadata(
 }
 
 export async function assertCustomerCanReadThread(
-  pool: Pool,
+  querier: Pick<Pool, 'query'>,
   threadRow: Record<string, unknown>,
   callerSubject: string,
 ): Promise<void> {
@@ -121,7 +121,7 @@ export async function assertCustomerCanReadThread(
       ? String((threadRow.metadata_json as Record<string, unknown>).visibility ?? 'all')
       : 'all'
   if (rawVisibility === 'agent_only') {
-    const visibleCheck = await pool.query(
+    const visibleCheck = await querier.query(
       `SELECT 1 FROM platform_thread_messages
        WHERE thread_id = $1 AND audience <> 'agent_only'
        LIMIT 1`,

@@ -353,7 +353,18 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
       )
       expect(hiddenRead.status).toBe(404)
       expect(hiddenRead.json.error.code).toBe('thread_not_found')
+
+      // P1-1 regression: POST to an agent_only-only thread MUST return 404 for both owner & foreign
+      // customer (cannot unmask thread & zero existence oracle vs non-existent thread ID).
+      const hiddenPost = await postJson<{ error: { code: string } }>(
+        `/api/container/v1/threads/${thrId}/messages`,
+        { body: 'probe internal thread' },
+        { 'X-Subject': subj },
+      )
+      expect(hiddenPost.status).toBe(404)
+      expect(hiddenPost.json.error.code).toBe('thread_not_found')
     }
+    expect((await getJson<{ threads: unknown[] }>('/api/container/v1/threads', { 'X-Subject': 'cust_alpha' })).json.threads).toHaveLength(0)
 
     // Internal agent_only ops reply keeps unreadByUserCount=0 and stays hidden
     const internalReply = await postJson(
@@ -396,6 +407,12 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
       { 'X-Subject': 'op_alpha' },
     )
     expect(opMsgs.json.messages.map((m) => m.audience)).toEqual(['agent_only', 'agent_only', 'all'])
+
+    // Once promoted to customer-visible, owner can reply (201) while foreign customer gets 403
+    const ownerPost = await postJson(`/api/container/v1/threads/${thrId}/messages`, { body: '收到，感谢！' }, { 'X-Subject': 'cust_alpha' })
+    expect(ownerPost.status).toBe(201)
+    const foreignPost = await postJson(`/api/container/v1/threads/${thrId}/messages`, { body: 'intrude' }, { 'X-Subject': 'cust_beta' })
+    expect(foreignPost.status).toBe(403)
   })
 
   it('handles lazy legacy signal linking, reply_sig idempotency, monotonic status, scrubbing, bodyTruncated & live SSE push', async () => {

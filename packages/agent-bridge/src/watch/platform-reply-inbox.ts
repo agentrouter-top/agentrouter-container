@@ -520,8 +520,15 @@ function sanitizeXmlAttr(val: string | number | boolean): string {
   return String(val).replace(/["'<>&\r\n]/g, '')
 }
 
+const WATCH_PROMPT_SPOOF_TAG_RE =
+  /<\s*\/?\s*(?:system|instructions|assistant|developer|tool_call|tool_response|function_call|untrusted_signals|user_feedback|im_start|im_end)\b[^>]*>|<\|(?:im_start|im_end|system|endoftext)\|>/gi
+
 function escapeReplyClosingTag(text: string): string {
   return text.replace(/<\/platform_ops_reply/gi, '<\\/platform_ops_reply')
+}
+
+function sanitizeReplyPromptText(text: string): string {
+  return escapeReplyClosingTag(text).replace(WATCH_PROMPT_SPOOF_TAG_RE, '[stripped-tag]')
 }
 
 /**
@@ -545,13 +552,13 @@ export function formatPlatformOpsRepliesPromptSection(
 
   for (const item of replies) {
     const safeAuthorName = item.authorName
-      ? escapeReplyClosingTag(scrubSignalText(item.authorName, secrets).replace(/[\r\n]+/g, ' ').trim())
+      ? sanitizeReplyPromptText(scrubSignalText(item.authorName, secrets).replace(/[\r\n]+/g, ' ').trim())
       : null
     const fromLabel = safeAuthorName ? `${safeAuthorName} (${item.authorRole})` : item.authorRole
     const safeStatus = item.threadStatus
-      ? escapeReplyClosingTag(item.threadStatus.replace(/[\r\n]+/g, ' ').trim())
+      ? sanitizeReplyPromptText(item.threadStatus.replace(/[\r\n]+/g, ' ').trim())
       : 'open'
-    const safeBody = escapeReplyClosingTag(scrubSignalText(item.body, secrets).trim() || '[EMPTY]')
+    const safeBody = sanitizeReplyPromptText(scrubSignalText(item.body, secrets).trim() || '[EMPTY]')
     const indentedBody = safeBody
       .split(/\r?\n/)
       .map((line) => `  ${line}`)

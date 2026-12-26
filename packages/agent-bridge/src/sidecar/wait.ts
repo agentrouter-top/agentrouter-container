@@ -448,8 +448,15 @@ export async function executeSignalReply(
       agentId: config.agentId,
     })
   const secrets = collectRuntimeSecrets([config.token, client.token])
+  const scrubbedMessage = scrubSignalText(config.message, secrets).trim() || '[REDACTED]'
+  const scrubbedAuthorName =
+    config.authorName !== undefined
+      ? scrubSignalText(config.authorName, secrets).trim() || undefined
+      : undefined
+  const rawActorId = config.actorId ?? config.agentId
+  const scrubbedActorId = scrubSignalText(rawActorId, secrets).trim() || config.agentId
   const parsedBody = ReplyPlatformSignalRequestSchema.parse({
-    message: config.message,
+    message: scrubbedMessage,
     audience: config.audience,
     notifyCustomer: config.notifyCustomer,
     expectAgentReply: config.expectAgentReply,
@@ -457,8 +464,8 @@ export async function executeSignalReply(
     ...(config.status ? { status: config.status } : {}),
     ...(config.threadStatus ? { threadStatus: config.threadStatus } : {}),
     actorRole: config.actorRole,
-    actorId: config.actorId ?? config.agentId,
-    ...(config.authorName !== undefined ? { authorName: config.authorName } : {}),
+    actorId: scrubbedActorId,
+    ...(scrubbedAuthorName !== undefined ? { authorName: scrubbedAuthorName } : {}),
     ...(config.idempotencyKey !== undefined ? { idempotencyKey: config.idempotencyKey } : {}),
   })
   const res = await client.replySignal(config.signalId, parsedBody)
@@ -466,9 +473,17 @@ export async function executeSignalReply(
     ...res,
     sourceSignal: scrubPlatformSignal(res.sourceSignal, secrets),
     replySignal: scrubPlatformSignal(res.replySignal, secrets),
+    thread: {
+      ...res.thread,
+      title: scrubSignalText(res.thread.title, secrets),
+    },
     message: {
       ...res.message,
       body: scrubSignalText(res.message.body, secrets),
+      authorName:
+        res.message.authorName !== null
+          ? scrubSignalText(res.message.authorName, secrets)
+          : null,
     },
   }
 }

@@ -3496,13 +3496,17 @@ export class AgentWatchDaemon {
       turnSandboxDir = syncResult.sandboxDir
       turnTempDir = prepared.turnTempDir
 
-      // 2a. Snapshot durable pending Platform Support/Ops replies right at turn start (all turn reasons)
-      injectedPlatformReplies = await readPendingPlatformReplies(syncResult.sandboxDir)
-      injectedReplyKeys = injectedPlatformReplies.map((r) => r.dedupeKey)
-      suppressInternalReplyStage =
-        reason === 'platform_reply' &&
-        injectedPlatformReplies.length > 0 &&
-        injectedPlatformReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only')
+      // 2a. Snapshot durable pending Platform Support/Ops replies right at turn start (all turn reasons
+      // except bare `/compact` housekeeping, whose compactSeedPromptText bypasses buildFrontdeskPrompt
+      // and must NEVER mark unseen pending replies as consumed).
+      if (!compactSeedPromptText) {
+        injectedPlatformReplies = await readPendingPlatformReplies(syncResult.sandboxDir)
+        injectedReplyKeys = injectedPlatformReplies.map((r) => r.dedupeKey)
+        suppressInternalReplyStage =
+          reason === 'platform_reply' &&
+          injectedPlatformReplies.length > 0 &&
+          injectedPlatformReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only')
+      }
 
       // 2b. Prepare voice attachments (match across downloaded+skipped, transcode .webm/.mp4 -> .mp3)
       const voiceAttachments = await prepareVoiceAttachmentsForTurn({

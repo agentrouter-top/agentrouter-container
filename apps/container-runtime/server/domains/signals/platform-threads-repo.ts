@@ -565,8 +565,8 @@ export async function postPlatformThreadMessage(
     }
     const thread = mapPlatformThreadRow(threadRow)
 
-    if (!isPrivileged && thread.subject !== caller.subject) {
-      throw new HttpError(403, 'forbidden', 'You do not have access to this thread')
+    if (!isPrivileged) {
+      await assertCustomerCanReadThread(client, threadRow, caller.subject)
     }
 
     if (idemKey) {
