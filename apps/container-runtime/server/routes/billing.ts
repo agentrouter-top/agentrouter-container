@@ -190,6 +190,7 @@ export async function tryRouteCustomerBilling(
       })
       sendJson(res, 200, {
         ...summary,
+        projectUsage: Array.isArray(summary.projectUsage) ? summary.projectUsage : [],
         monthlyPlans: store.getEntitlementPlans(),
         entitlementDefinitions: store.getEntitlementDefinitions(),
         entitlements,

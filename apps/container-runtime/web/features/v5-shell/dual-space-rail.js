@@ -2,6 +2,7 @@
 // - Top-of-rail segmented switcher `工程仓库 N | 个人空间 M` + whisper borderless subbar `工程仓库 / 个人空间`
 // - Whisper 27px search filter + serene zero-match empty state (`edge-02b-empty-search.png`)
 // - Multi-repo list + expanded repo tree (`README.md` + real folders) OR real Personal Space tree/groups
+// - Locked U1 1-line ultra-quiet left-rail bottom usage micro-bar clicking directly to centered Billing Modal
 // - Anchored porcelain confirm popover on archive (no native confirm dialogs; safe DOM builders only).
 
 import {
@@ -20,6 +21,7 @@ import {
   createTreeFolderSvg,
   h,
   resolveDoc,
+  resolveWin,
 } from './dom-utils.js'
 import {
   buildPersonalFolderTreeNodes,
@@ -43,8 +45,7 @@ function formatTooltipPath(rawPath, fallbackName = '') {
     .replace(/^(?:inputs|deliverables|working)\//i, '')
     .trim()
   const parts = clean.split('/').filter(Boolean)
-  if (parts.length > 0) return parts.join(' / ')
-  return String(fallbackName || '').trim()
+  return parts.length > 0 ? parts.join(' / ') : String(fallbackName || '').trim()
 }
 
 function subtreeContainsFile(folderNode, targetFileId) {
@@ -53,10 +54,63 @@ function subtreeContainsFile(folderNode, targetFileId) {
   return (folderNode.folders || []).some((sub) => subtreeContainsFile(sub, targetFileId))
 }
 
+export function resolveRailQuotaU1Snapshot() {
+  const activeAcc = state.billing?.activeAccount || null
+  const cpy = Number(state.billing?.creditsPerYuan || state.credits?.account?.creditsPerYuan || 100) || 100
+  const sub = activeAcc?.activeSubscription || null
+  const balanceCredits = activeAcc?.balanceCredits ?? state.credits?.account?.balanceCredits
+  const snap = state.v5QuotaStatus || null
+
+  let remainPct = null
+  if (sub && Number(sub.monthlyTokensTotal || 0) > 0) {
+    const total = Number(sub.monthlyTokensTotal)
+    const used = Math.max(0, Number(sub.monthlyTokensUsed || 0))
+    remainPct = Math.max(0, Math.min(100, Math.round(((total - used) / total) * 100)))
+  } else if (sub && Number(sub.monthlyTokensIncluded || 0) > 0) {
+    const total = Number(sub.monthlyTokensIncluded)
+    const remaining = Math.max(0, Number(sub.monthlyTokensRemaining ?? total))
+    remainPct = Math.max(0, Math.min(100, Math.round((remaining / total) * 100)))
+  } else if (snap && Number.isFinite(Number(snap.remainingPct))) {
+    remainPct = Math.max(0, Math.min(100, Math.round(Number(snap.remainingPct))))
+  } else {
+    const usage = state.usageSummary || state.activeProject?.usageSummary || null
+    const total = Number(usage?.monthlyPassTokensTotal || usage?.hardCapTokens || usage?.effectiveIncludedTokens || 0)
+    if (total > 0) {
+      const used = Math.max(0, Number(usage?.monthlyPassTokensUsed ?? usage?.billableTokens ?? 0))
+      remainPct = Math.max(0, Math.min(100, Math.round(((total - used) / total) * 100)))
+    }
+  }
+
+  const balanceCny =
+    balanceCredits !== undefined && balanceCredits !== null
+      ? `¥${(Math.max(0, Number(balanceCredits)) / cpy).toFixed(2)}`
+      : snap?.sharedBalanceCny !== undefined && snap?.sharedBalanceCny !== null
+        ? `¥${Math.max(0, Number(snap.sharedBalanceCny) || 0).toFixed(2)}`
+        : null
+
+  const isZero =
+    snap?.state === 'exhausted' ||
+    remainPct === 0 ||
+    (remainPct === null && balanceCredits !== undefined && Number(balanceCredits) <= 0)
+  const isLow = !isZero && (snap?.state === 'low' || (remainPct !== null && remainPct <= 10))
+  const fillPct = remainPct !== null ? remainPct : Number(balanceCredits || 0) > 0 ? 100 : 0
+  const valText =
+    balanceCny && remainPct !== null
+      ? `${balanceCny} · ${remainPct}%`
+      : balanceCny
+        ? balanceCny
+        : remainPct !== null
+          ? `${remainPct}%`
+          : '查看明细'
+  const tone = isZero ? 'zero' : isLow ? 'low' : 'ok'
+  return { label: '剩余额度', valText, fillPct, remainPct, tone }
+}
+
 export function createDualSpaceRailController({
   subbarMountEl = null,
   railMountEl = null,
   doc = null,
+  win = null,
   onToggleRail = null,
   onSwitchSpace = null,
   onSelectRepo = null,
@@ -69,6 +123,7 @@ export function createDualSpaceRailController({
   onFocusUploadErrors = null,
   onSearchChange = null,
   onOpenConfirmPopover = null,
+  onOpenPlans = null,
 } = {}) {
   const repoFolderToggleState = new Map()
   const personalFolderToggleState = new Map()
@@ -79,6 +134,23 @@ export function createDualSpaceRailController({
   let lastRailSig = ''
 
   const getDoc = () => resolveDoc(doc)
+  const getWin = () => resolveWin(win) || getDoc()?.defaultView || null
+
+  function openBillingModalFromRail() {
+    if (typeof onOpenPlans === 'function') onOpenPlans({ source: 'rail-u1' })
+    const w = getWin()
+    if (w && typeof w.dispatchEvent === 'function') {
+      try {
+        const evt =
+          typeof CustomEvent === 'function'
+            ? new CustomEvent('xuzhang:open-plans', { detail: { source: 'rail-u1' } })
+            : { type: 'xuzhang:open-plans', detail: { source: 'rail-u1' } }
+        w.dispatchEvent(evt)
+      } catch {
+        // non-fatal
+      }
+    }
+  }
 
   function renderSubbar({ force = false } = {}) {
     const d = getDoc()
@@ -97,9 +169,7 @@ export function createDualSpaceRailController({
     const personalCount = Array.isArray(state.personalSpaceFiles) ? state.personalSpaceFiles.length : 0
     const errCount = Array.isArray(state.personalSpaceUploadErrors) ? state.personalSpaceUploadErrors.length : 0
     const nextSubbarSig = `${isPersonal ? 1 : 0}|${previewProj?.id || ''}|${isCollapsed ? 1 : 0}|${state.activeLeftTab || ''}|${swarmPosts}|${verLabel}|${isPersonal ? String(state.railSearchQuery || '') : ''}|${personalCount}|${errCount}`
-    if (!force && nextSubbarSig === lastSubbarSig && subbarMountEl.childNodes?.length > 0) {
-      return
-    }
+    if (!force && nextSubbarSig === lastSubbarSig && subbarMountEl.childNodes?.length > 0) return
     lastSubbarSig = nextSubbarSig
     clearEl(subbarMountEl)
 
@@ -114,8 +184,6 @@ export function createDualSpaceRailController({
       h('span', { id: 'v5-rail-toggle-label', text: isCollapsed ? '展开导航栏' : '收起导航栏' }, [], d),
     ], d)
 
-    // Flaw 1 fix (BP-2): Keep SINGLE space switcher at top of expanded Left Directory Rail;
-    // render the compact subbar space pill ONLY when Left Rail is collapsed!
     const spacePill = isCollapsed
       ? h('div', {
           id: 'v5-subbar-space-pill',
@@ -124,24 +192,16 @@ export function createDualSpaceRailController({
           'aria-label': '工程仓库与个人空间切换',
         }, [
           h('button', {
-            id: 'v5-subbar-space-repo',
-            type: 'button',
+            id: 'v5-subbar-space-repo', type: 'button', role: 'tab',
             class: `v5-subbar-sp-btn${!isPersonal ? ' is-active' : ''}`,
-            role: 'tab',
-            'aria-selected': String(!isPersonal),
-            dataset: { spaceMode: 'repo' },
-            text: '工程仓库',
+            'aria-selected': String(!isPersonal), dataset: { spaceMode: 'repo' }, text: '工程仓库',
             on: { click: () => onSwitchSpace?.('repo') },
           }, [], d),
           h('span', { class: 'v5-subbar-sp-slash', 'aria-hidden': 'true', text: '/' }, [], d),
           h('button', {
-            id: 'v5-subbar-space-personal',
-            type: 'button',
+            id: 'v5-subbar-space-personal', type: 'button', role: 'tab',
             class: `v5-subbar-sp-btn${isPersonal ? ' is-active' : ''}`,
-            role: 'tab',
-            'aria-selected': String(isPersonal),
-            dataset: { spaceMode: 'personal' },
-            text: '个人空间',
+            'aria-selected': String(isPersonal), dataset: { spaceMode: 'personal' }, text: '个人空间',
             on: { click: () => onSwitchSpace?.('personal') },
           }, [], d),
         ], d)
@@ -154,9 +214,6 @@ export function createDualSpaceRailController({
       viewSlot = h('span', { class: 'v5-ribbon-view-label', text: '个人资料空间' }, [], d)
       const q = normalizeSearchQuery(state.railSearchQuery)
       const filtered = filterPersonalSpaceData(q)
-      const errCount = Array.isArray(state.personalSpaceUploadErrors)
-        ? state.personalSpaceUploadErrors.length
-        : 0
       const infoText = q
         ? `命中 ${filtered.matchedCount} / ${filtered.totalCount} 份`
         : errCount > 0
@@ -169,11 +226,9 @@ export function createDualSpaceRailController({
       const tab = state.activeLeftTab || 'brief'
       const makeTabBtn = (key, label, countBadge = null) =>
         h('button', {
-          type: 'button',
+          type: 'button', role: 'tab',
           class: `v5-canvas-tab${tab === key ? ' is-active' : ''}`,
-          role: 'tab',
-          'aria-selected': String(tab === key),
-          dataset: { leftTab: key },
+          'aria-selected': String(tab === key), dataset: { leftTab: key },
           on: { click: () => onSelectLeftTab?.(key) },
         }, [
           h('span', { text: label }, [], d),
@@ -186,14 +241,9 @@ export function createDualSpaceRailController({
         makeTabBtn('swarm', '专家白板', swarmPosts > 0 ? swarmPosts : null),
       ], d)
 
-      const verLabel =
-        (state.activeReadme?.projectId === previewProj.id && state.activeReadme?.version) ||
-        previewProj.latestVersion ||
-        'v0.1'
       rightSlotContent = [
         h('button', {
-          id: 'v5-subbar-ver-chip',
-          type: 'button',
+          id: 'v5-subbar-ver-chip', type: 'button',
           class: `v5-subbar-ver-chip${tab === 'versions' ? ' is-active' : ''}`,
           text: `${verLabel} · 版本记录`,
           on: { click: () => onSelectLeftTab?.('versions') },
@@ -221,15 +271,12 @@ export function createDualSpaceRailController({
       h('p', { class: 'v5-rail-empty-sub', text: inPersonal ? '当前在「个人空间」中检索' : '当前在「工程仓库」中检索' }, [], d),
       h('div', { class: 'v5-rail-empty-links' }, [
         h('button', {
-          type: 'button',
-          class: 'v5-rail-empty-link',
+          type: 'button', class: 'v5-rail-empty-link',
           text: inPersonal ? '在工程仓库中检索 →' : '在个人空间中检索 →',
           on: { click: () => onSwitchSpace?.(inPersonal ? 'repo' : 'personal') },
         }, [], d),
         h('button', {
-          type: 'button',
-          class: 'v5-rail-empty-link is-muted',
-          text: '清空筛选条件',
+          type: 'button', class: 'v5-rail-empty-link is-muted', text: '清空筛选条件',
           on: { click: () => onSearchChange?.('') },
         }, [], d),
       ], d),
@@ -246,9 +293,7 @@ export function createDualSpaceRailController({
       return [
         h('div', { class: 'v5-rail-empty-caption', text: '尚无工程仓库。可以直接向右侧交代目标立刻立项，无需先上传资料。' }, [], d),
         h('button', {
-          id: 'v5-rail-zero-file-btn',
-          type: 'button',
-          class: 'v5-rail-empty-hint',
+          id: 'v5-rail-zero-file-btn', type: 'button', class: 'v5-rail-empty-hint',
           text: '无资料直接开始项目 →',
           on: { click: () => onStartZeroFile?.() },
         }, [], d),
@@ -270,13 +315,11 @@ export function createDualSpaceRailController({
     return matchedRepos.map((repo) => {
       const isActive = repo.id === activePreviewId
       const hasUpdateDot = Boolean(state.previewUpdatedProjectIds?.[repo.id])
-
       const repoTitleText = repo.title || '未命名工程'
+
       const repoBtn = h('button', {
-        type: 'button',
-        class: 'v5-repo-btn',
-        dataset: { repoId: repo.id, fullTooltip: repoTitleText },
-        title: repoTitleText,
+        type: 'button', class: 'v5-repo-btn',
+        dataset: { repoId: repo.id, fullTooltip: repoTitleText }, title: repoTitleText,
         on: { click: () => onSelectRepo?.(repo.id) },
       }, [
         h('span', { class: `v5-repo-dot ${isActive ? 'is-filled' : hasUpdateDot ? 'is-updated' : 'is-hollow'}`, 'aria-hidden': 'true' }, [], d),
@@ -284,10 +327,8 @@ export function createDualSpaceRailController({
       ], d)
 
       const archiveBtn = h('button', {
-        type: 'button',
-        class: 'v5-repo-act-btn',
-        'aria-label': `归档工程 ${repo.title || ''}`,
-        title: '归档此工程',
+        type: 'button', class: 'v5-repo-act-btn',
+        'aria-label': `归档工程 ${repo.title || ''}`, title: '归档此工程',
         on: {
           click: (e) => {
             e.stopPropagation?.()
@@ -295,29 +336,21 @@ export function createDualSpaceRailController({
               anchorEl: archiveBtn,
               title: `归档《${repo.title || '此工程'}》？`,
               description: '归档后将释放活跃工程名额，历史文件与版本快照均完整保留，可随时恢复。',
-              confirmLabel: '确认归档',
-              cancelLabel: '取消',
-              tone: 'safe',
-              align: 'left',
-              compact: true,
+              confirmLabel: '确认归档', cancelLabel: '取消', tone: 'safe', align: 'left', compact: true,
               onConfirm: () => onArchiveRepo?.(repo.id, repo),
             })
           },
         },
       }, [createArchiveMiniSvg(d)], d)
 
-      const wrapChildren = [
-        h('div', { class: `v5-repo-row-box${isActive ? ' is-active' : ''}` }, [repoBtn, archiveBtn], d),
-      ]
+      const wrapChildren = [h('div', { class: `v5-repo-row-box${isActive ? ' is-active' : ''}` }, [repoBtn, archiveBtn], d)]
 
       if (isActive) {
         const treeChildren = [
           h('button', {
-            type: 'button',
+            type: 'button', role: 'treeitem',
             class: `v5-tree-item-btn v5-tree-leaf-btn is-readme${state.activeLeftTab === 'brief' ? ' is-active' : ''}`,
-            role: 'treeitem',
-            dataset: { treeNode: 'readme', fullTooltip: '项目简报 · README.md' },
-            title: '项目简报 · README.md',
+            dataset: { treeNode: 'readme', fullTooltip: '项目简报 · README.md' }, title: '项目简报 · README.md',
             on: { click: () => onSelectLeftTab?.('brief') },
           }, [
             h('span', { class: 'v5-tree-item-l' }, [
@@ -335,9 +368,7 @@ export function createDualSpaceRailController({
         const isRepoFolderExpanded = (folderNode) => {
           if (q) return true
           const stateKey = `${repoKeyPrefix}${folderNode.path}`
-          if (repoFolderToggleState.has(stateKey)) {
-            return Boolean(repoFolderToggleState.get(stateKey))
-          }
+          if (repoFolderToggleState.has(stateKey)) return Boolean(repoFolderToggleState.get(stateKey))
           if (folderNode.isDeliverable) return true
           if (activeFileId && subtreeContainsFile(folderNode, activeFileId)) return true
           return false
@@ -351,12 +382,7 @@ export function createDualSpaceRailController({
             type: 'button',
             class: `v5-tree-item-btn v5-tree-folder-btn${depth > 0 ? ' is-subfolder' : ''}${isExpanded ? ' is-expanded' : ''}`,
             'aria-expanded': String(isExpanded),
-            dataset: {
-              folder: folderNode.path,
-              folderName: folderNode.name,
-              depth: String(depth),
-              fullTooltip: folderTooltip,
-            },
+            dataset: { folder: folderNode.path, folderName: folderNode.name, depth: String(depth), fullTooltip: folderTooltip },
             title: folderTooltip,
             on: {
               click: (e) => {
@@ -368,9 +394,7 @@ export function createDualSpaceRailController({
             },
           }, [
             h('span', { class: 'v5-tree-item-l' }, [
-              h('span', { class: `v5-tree-caret${isExpanded ? ' is-open' : ''}`, 'aria-hidden': 'true' }, [
-                createTreeChevronSvg(d),
-              ], d),
+              h('span', { class: `v5-tree-caret${isExpanded ? ' is-open' : ''}`, 'aria-hidden': 'true' }, [createTreeChevronSvg(d)], d),
               createTreeFolderSvg(isExpanded, d),
               h('span', { class: 'v5-tree-fname v5-tree-folder-name', text: folderNode.name }, [], d),
             ], d),
@@ -378,12 +402,9 @@ export function createDualSpaceRailController({
           ], d)
 
           const branchChildren = [folderBtn]
-
           if (isExpanded) {
             const nestedEls = []
-            for (const subFolder of folderNode.folders || []) {
-              nestedEls.push(renderRepoFolderBranch(subFolder, depth + 1))
-            }
+            for (const subFolder of folderNode.folders || []) nestedEls.push(renderRepoFolderBranch(subFolder, depth + 1))
 
             const files = folderNode.files || []
             const showAll = expandedOverflowFolders.has(stateKey)
@@ -395,17 +416,10 @@ export function createDualSpaceRailController({
               const isFileActive = state.activeLeftTab === 'doc' && activeFileId && activeFileId === f.id
               nestedEls.push(
                 h('button', {
-                  type: 'button',
+                  type: 'button', role: 'treeitem',
                   class: `v5-tree-item-btn v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
-                  role: 'treeitem',
-                  dataset: { fileId: f.id, depth: String(depth + 1), fullTooltip: fileTooltip },
-                  title: fileTooltip,
-                  on: {
-                    click: (e) => {
-                      e.stopPropagation?.()
-                      onSelectFile?.(f, 'repo')
-                    },
-                  },
+                  dataset: { fileId: f.id, depth: String(depth + 1), fullTooltip: fileTooltip }, title: fileTooltip,
+                  on: { click: (e) => { e.stopPropagation?.(); onSelectFile?.(f, 'repo') } },
                 }, [
                   h('span', { class: 'v5-tree-item-l' }, [
                     createTreeFileSvg(displayName, d),
@@ -419,9 +433,7 @@ export function createDualSpaceRailController({
               const remain = files.length - TREE_LEAF_PAGE_LIMIT
               nestedEls.push(
                 h('button', {
-                  type: 'button',
-                  class: 'v5-tree-more-btn',
-                  text: `+ 显示其余 ${remain} 份文件`,
+                  type: 'button', class: 'v5-tree-more-btn', text: `+ 显示其余 ${remain} 份文件`,
                   on: {
                     click: (e) => {
                       e.stopPropagation?.()
@@ -436,25 +448,19 @@ export function createDualSpaceRailController({
 
             branchChildren.push(
               h('div', {
-                class: 'v5-tree-children',
-                role: 'group',
+                class: 'v5-tree-children', role: 'group',
                 dataset: { folderChildren: folderNode.path, depth: String(depth + 1) },
               }, nestedEls, d),
             )
           }
 
           return h('div', {
-            class: `v5-tree-branch${isExpanded ? ' is-expanded' : ''}`,
-            role: 'treeitem',
-            'aria-expanded': String(isExpanded),
-            dataset: { folderBranch: folderNode.path, depth: String(depth) },
+            class: `v5-tree-branch${isExpanded ? ' is-expanded' : ''}`, role: 'treeitem',
+            'aria-expanded': String(isExpanded), dataset: { folderBranch: folderNode.path, depth: String(depth) },
           }, branchChildren, d)
         }
 
-        for (const grp of visibleGroups) {
-          treeChildren.push(renderRepoFolderBranch(grp, 0))
-        }
-
+        for (const grp of visibleGroups) treeChildren.push(renderRepoFolderBranch(grp, 0))
         wrapChildren.push(h('div', { class: 'v5-repo-tree', role: 'tree', 'aria-label': '工程仓库目录树' }, treeChildren, d))
       }
 
@@ -471,9 +477,7 @@ export function createDualSpaceRailController({
     if (uploadErrors.length > 0) {
       children.push(
         h('button', {
-          id: 'v5-rail-fail-cue',
-          type: 'button',
-          class: 'v5-rail-fail-cue',
+          id: 'v5-rail-fail-cue', type: 'button', class: 'v5-rail-fail-cue',
           on: { click: () => onFocusUploadErrors?.() },
         }, [
           h('span', { class: 'v5-rail-fail-l' }, [
@@ -489,9 +493,7 @@ export function createDualSpaceRailController({
       children.push(
         h('div', { class: 'v5-rail-empty-caption', text: '个人资料空间尚无原件。随时把散乱文件、扫描件或公司通用资料拖入右侧画布，跨项目共享复用。' }, [], d),
         h('button', {
-          id: 'v5-rail-upload-personal-btn',
-          type: 'button',
-          class: 'v5-rail-empty-hint',
+          id: 'v5-rail-upload-personal-btn', type: 'button', class: 'v5-rail-empty-hint',
           text: '选取原件放入个人空间 →',
           on: { click: () => onTriggerPersonalUpload?.() },
         }, [], d),
@@ -509,8 +511,7 @@ export function createDualSpaceRailController({
 
     const listItems = [
       h('button', {
-        type: 'button',
-        class: `v5-personal-mini-item${activePersonalFolder === null ? ' is-top' : ''}`,
+        type: 'button', class: `v5-personal-mini-item${activePersonalFolder === null ? ' is-top' : ''}`,
         on: { click: () => { activePersonalFolder = null; railInteractRev += 1; renderRail({ force: true }); onSelectPersonalFolder?.(null) } },
       }, [
         h('span', { class: 'v5-personal-mini-name', text: '全部原始资料' }, [], d),
@@ -522,9 +523,7 @@ export function createDualSpaceRailController({
 
     const isPersonalFolderExpanded = (folderNode, depth = 0) => {
       if (q) return true
-      if (personalFolderToggleState.has(folderNode.path)) {
-        return Boolean(personalFolderToggleState.get(folderNode.path))
-      }
+      if (personalFolderToggleState.has(folderNode.path)) return Boolean(personalFolderToggleState.get(folderNode.path))
       if (depth === 0 && activePersonalFolder && folderNode.folderKey === activePersonalFolder) return true
       if (activePersonalFileId && subtreeContainsFile(folderNode, activePersonalFileId)) return true
       return false
@@ -542,10 +541,7 @@ export function createDualSpaceRailController({
         'aria-expanded': String(isExpanded),
         dataset: {
           ...(depth === 0 ? { personalFolder: folderNode.folderKey } : {}),
-          folder: folderNode.path,
-          folderName: folderNode.name,
-          depth: String(depth),
-          fullTooltip: folderTooltip,
+          folder: folderNode.path, folderName: folderNode.name, depth: String(depth), fullTooltip: folderTooltip,
         },
         title: folderTooltip,
         on: {
@@ -565,9 +561,7 @@ export function createDualSpaceRailController({
         },
       }, [
         h('span', { class: 'v5-tree-item-l' }, [
-          h('span', { class: `v5-tree-caret${isExpanded ? ' is-open' : ''}`, 'aria-hidden': 'true' }, [
-            createTreeChevronSvg(d),
-          ], d),
+          h('span', { class: `v5-tree-caret${isExpanded ? ' is-open' : ''}`, 'aria-hidden': 'true' }, [createTreeChevronSvg(d)], d),
           createTreeFolderSvg(isExpanded, d),
           h('span', { class: 'v5-tree-fname v5-tree-folder-name', text: folderNode.name }, [], d),
         ], d),
@@ -575,12 +569,9 @@ export function createDualSpaceRailController({
       ], d)
 
       const branchChildren = [folderBtn]
-
       if (isExpanded && ((folderNode.folders?.length || 0) > 0 || (folderNode.files?.length || 0) > 0)) {
         const nestedEls = []
-        for (const sub of folderNode.folders || []) {
-          nestedEls.push(renderPersonalFolderBranch(sub, depth + 1))
-        }
+        for (const sub of folderNode.folders || []) nestedEls.push(renderPersonalFolderBranch(sub, depth + 1))
         const files = folderNode.files || []
         const showAll = expandedOverflowFolders.has(personalOverflowKey)
         const visibleFiles = showAll ? files : files.slice(0, TREE_LEAF_PAGE_LIMIT)
@@ -590,17 +581,11 @@ export function createDualSpaceRailController({
           const isFileActive = Boolean(activePersonalFileId && activePersonalFileId === file.id)
           nestedEls.push(
             h('button', {
-              type: 'button',
+              type: 'button', role: 'treeitem',
               class: `v5-tree-item-btn v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
-              role: 'treeitem',
               dataset: { personalFileId: file.id, fileId: file.id, depth: String(depth + 1), fullTooltip: fileTooltip },
               title: fileTooltip,
-              on: {
-                click: (e) => {
-                  e.stopPropagation?.()
-                  onSelectFile?.(file, 'personal')
-                },
-              },
+              on: { click: (e) => { e.stopPropagation?.(); onSelectFile?.(file, 'personal') } },
             }, [
               h('span', { class: 'v5-tree-item-l' }, [
                 createTreeFileSvg(displayName, d),
@@ -613,9 +598,7 @@ export function createDualSpaceRailController({
           const remain = files.length - TREE_LEAF_PAGE_LIMIT
           nestedEls.push(
             h('button', {
-              type: 'button',
-              class: 'v5-tree-more-btn',
-              text: `+ 显示其余 ${remain} 份文件`,
+              type: 'button', class: 'v5-tree-more-btn', text: `+ 显示其余 ${remain} 份文件`,
               on: {
                 click: (e) => {
                   e.stopPropagation?.()
@@ -630,18 +613,15 @@ export function createDualSpaceRailController({
 
         branchChildren.push(
           h('div', {
-            class: 'v5-tree-children',
-            role: 'group',
+            class: 'v5-tree-children', role: 'group',
             dataset: { folderChildren: folderNode.path, depth: String(depth + 1) },
           }, nestedEls, d),
         )
       }
 
       return h('div', {
-        class: `v5-tree-branch${isExpanded ? ' is-expanded' : ''}`,
-        role: 'treeitem',
-        'aria-expanded': String(isExpanded),
-        dataset: { folderBranch: folderNode.path, depth: String(depth) },
+        class: `v5-tree-branch${isExpanded ? ' is-expanded' : ''}`, role: 'treeitem',
+        'aria-expanded': String(isExpanded), dataset: { folderBranch: folderNode.path, depth: String(depth) },
       }, branchChildren, d)
     }
 
@@ -660,17 +640,10 @@ export function createDualSpaceRailController({
         const fileTooltip = formatTooltipPath(file.path || displayName, displayName)
         const isFileActive = Boolean(activePersonalFileId && activePersonalFileId === file.id)
         return h('button', {
-          type: 'button',
+          type: 'button', role: 'treeitem',
           class: `v5-tree-item-btn v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
-          role: 'treeitem',
-          dataset: { personalFileId: file.id, fileId: file.id, fullTooltip: fileTooltip },
-          title: fileTooltip,
-          on: {
-            click: (e) => {
-              e.stopPropagation?.()
-              onSelectFile?.(file, 'personal')
-            },
-          },
+          dataset: { personalFileId: file.id, fileId: file.id, fullTooltip: fileTooltip }, title: fileTooltip,
+          on: { click: (e) => { e.stopPropagation?.(); onSelectFile?.(file, 'personal') } },
         }, [
           h('span', { class: 'v5-tree-item-l' }, [
             createTreeFileSvg(displayName, d),
@@ -685,6 +658,31 @@ export function createDualSpaceRailController({
     return children
   }
 
+  function renderQuotaMicroBarU1(d, u1) {
+    const toneClass = u1.tone === 'zero' ? ' is-zero' : u1.tone === 'low' ? ' is-low' : ''
+    return h('button', {
+      id: 'v5-rail-quota-u1',
+      type: 'button',
+      class: 'v5-rail-quota-u1',
+      dataset: { quotaTone: u1.tone },
+      title: '点击打开套餐与透明用量弹窗',
+      'aria-label': `${u1.label} ${u1.valText}，点击查看套餐与透明用量`,
+      on: { click: openBillingModalFromRail },
+    }, [
+      h('div', { class: 'v5-rq-top' }, [
+        h('span', { class: 'v5-rq-lbl', text: u1.label }, [], d),
+        h('span', { id: 'v5-rail-u1-val', class: `v5-rq-val${toneClass}`, text: u1.valText }, [], d),
+      ], d),
+      h('div', { class: 'v5-rq-track', 'aria-hidden': 'true' }, [
+        h('div', {
+          id: 'v5-rail-u1-fill',
+          class: `v5-rq-fill${toneClass}`,
+          style: { width: `${Math.max(0, Math.min(100, u1.fillPct))}%` },
+        }, [], d),
+      ], d),
+    ], d)
+  }
+
   function renderRail({ force = false } = {}) {
     const d = getDoc()
     if (!d || !railMountEl) return
@@ -693,12 +691,14 @@ export function createDualSpaceRailController({
     const personalCount = Array.isArray(state.personalSpaceFiles) ? state.personalSpaceFiles.length : 0
     const isPersonal = state.activeSpace === 'personal'
     const rawQuery = String(state.railSearchQuery || '')
+    const u1 = resolveRailQuotaU1Snapshot()
     const reposSig = repos.map((p) => `${p.id}:${p.title || ''}`).join('|')
     const updatedSig = Object.keys(state.previewUpdatedProjectIds || {}).sort().join(',')
     const filesSig = isPersonal
       ? `${personalCount}:${computeFilesFastSignature(state.personalSpaceFiles)}:${state.personalSpaceGroups?.length || 0}:${state.personalSpaceLooseFiles?.length || 0}:${state.personalSpaceUploadErrors?.length || 0}`
       : computeFilesFastSignature(getPreviewFiles())
-    const nextRailSig = `${isPersonal ? 1 : 0}|${state.railCollapsed ? 1 : 0}|${rawQuery}|${getPreviewProjectId() || ''}|${state.activeLeftTab || ''}|${state.activePreviewFile?.id || state.activeCanvasFileId || ''}|${state.activePreviewFile?.space || ''}|${reposSig}|${updatedSig}|${filesSig}|${activePersonalFolder || ''}|${railInteractRev}`
+    const u1Sig = `${u1.valText}:${u1.fillPct}:${u1.tone}`
+    const nextRailSig = `${isPersonal ? 1 : 0}|${state.railCollapsed ? 1 : 0}|${rawQuery}|${getPreviewProjectId() || ''}|${state.activeLeftTab || ''}|${state.activePreviewFile?.id || state.activeCanvasFileId || ''}|${state.activePreviewFile?.space || ''}|${reposSig}|${updatedSig}|${filesSig}|${activePersonalFolder || ''}|${u1Sig}|${railInteractRev}`
     if (!force && nextRailSig === lastRailSig && railMountEl.childNodes?.length > 0) return
     lastRailSig = nextRailSig
 
@@ -710,32 +710,22 @@ export function createDualSpaceRailController({
 
     const segSwitcher = h('div', { class: 'v5-rail-space-seg', role: 'tablist', 'aria-label': '切换工程仓库与个人空间' }, [
       h('button', {
-        id: 'v5-rail-tab-repo',
-        type: 'button',
+        id: 'v5-rail-tab-repo', type: 'button', role: 'tab',
         class: `v5-rail-sp-tab${!isPersonal ? ' is-active' : ''}`,
-        role: 'tab',
-        'aria-selected': String(!isPersonal),
-        dataset: { spaceMode: 'repo' },
+        'aria-selected': String(!isPersonal), dataset: { spaceMode: 'repo' },
         on: { click: () => onSwitchSpace?.('repo') },
       }, [h('span', { text: '工程仓库' }, [], d), h('span', { class: 'v5-rail-sp-cnt', text: String(repos.length) }, [], d)], d),
       h('button', {
-        id: 'v5-rail-tab-personal',
-        type: 'button',
+        id: 'v5-rail-tab-personal', type: 'button', role: 'tab',
         class: `v5-rail-sp-tab${isPersonal ? ' is-active' : ''}`,
-        role: 'tab',
-        'aria-selected': String(isPersonal),
-        dataset: { spaceMode: 'personal' },
+        'aria-selected': String(isPersonal), dataset: { spaceMode: 'personal' },
         on: { click: () => onSwitchSpace?.('personal') },
       }, [h('span', { text: '个人空间' }, [], d), h('span', { id: 'v5-rail-personal-cnt', class: 'v5-rail-sp-cnt', text: String(personalCount) }, [], d)], d),
     ], d)
 
     const searchInput = h('input', {
-      id: 'v5-rail-search-input',
-      type: 'text',
-      class: 'v5-rail-search-input',
-      placeholder: '检索文件或目录…',
-      'aria-label': '检索文件或目录',
-      value: rawQuery,
+      id: 'v5-rail-search-input', type: 'text', class: 'v5-rail-search-input',
+      placeholder: '检索文件或目录…', 'aria-label': '检索文件或目录', value: rawQuery,
       on: { input: (e) => onSearchChange?.(e.target.value) },
     }, [], d)
 
@@ -745,11 +735,9 @@ export function createDualSpaceRailController({
         createSearchSvg('v5-search-ico', d),
         searchInput,
         h('button', {
-          id: 'v5-rail-search-clear',
-          type: 'button',
+          id: 'v5-rail-search-clear', type: 'button',
           class: `v5-rail-search-clear${rawQuery ? '' : ' is-hidden'}`,
-          'aria-label': '清空检索',
-          text: '×',
+          'aria-label': '清空检索', text: '×',
           on: { click: () => onSearchChange?.('') },
         }, [], d),
       ], d),
@@ -760,24 +748,17 @@ export function createDualSpaceRailController({
       : renderRepoListBody(d, repos, rawQuery)
 
     const railBodyEl = h('div', { id: 'v5-rail-body', class: 'v5-rail-body' }, bodyChildren, d)
+    const quotaMicroBarEl = renderQuotaMicroBarU1(d, u1)
     railMountEl.appendChild(h('aside', {
       id: 'v5-space-rail',
       class: `v5-space-rail${state.railCollapsed ? ' is-collapsed' : ''}`,
       'aria-label': '双空间目录树',
-    }, [
-      switcherWrap,
-      railBodyEl,
-    ], d))
+    }, [switcherWrap, railBodyEl, quotaMicroBarEl], d))
 
-    if (prevScrollTop > 0 && railBodyEl) {
-      railBodyEl.scrollTop = prevScrollTop
-    }
-
+    if (prevScrollTop > 0 && railBodyEl) railBodyEl.scrollTop = prevScrollTop
     if (hadFocus && typeof searchInput.focus === 'function') {
       searchInput.focus()
-      if (typeof searchInput.setSelectionRange === 'function') {
-        searchInput.setSelectionRange(rawQuery.length, rawQuery.length)
-      }
+      if (typeof searchInput.setSelectionRange === 'function') searchInput.setSelectionRange(rawQuery.length, rawQuery.length)
     }
   }
 
