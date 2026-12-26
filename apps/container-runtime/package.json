@@ -25,6 +25,7 @@
   },
   "devDependencies": {
     "@agentrouter-top/agent-bridge": "0.1.0",
+    "@borgar/xlsx-convert": "^5.15.2",
     "@electric-sql/pglite": "0.6.0",
     "@electric-sql/pglite-socket": "0.3.0",
     "@tiptap/core": "^3.35.3",
@@ -40,6 +41,8 @@
     "esbuild": "^0.28.2",
     "jszip": "^3.10.2",
     "marked": "^18.4.4",
+    "numfmt": "^4.2.0",
+    "papaparse": "^5.7.2",
     "pdfjs-dist": "^6.5.438",
     "turndown": "^7.2.5",
     "turndown-plugin-gfm": "^1.0.2",

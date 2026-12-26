@@ -1,5 +1,6 @@
 // Pure isomorphic (Node 24 + Browser) PKZIP, OOXML (.xlsx), and CSV parser/exporter.
-// Zero third-party or vendor bundle dependencies.
+// XLSX/numFmt/CSV parsing delegates to the lazy self-hosted MIT vendor bundle
+// (`@borgar/xlsx-convert` + `numfmt` + `papaparse`), adding 0 KB to initial app.bundle.js.
 
 const TEXT_ENCODER = new TextEncoder()
 const UTF8_DECODER = new TextDecoder('utf-8')
@@ -475,104 +476,41 @@ export function decodeXmlEntities(text) {
   )
 }
 
-function parseXmlAttributes(attrText) {
-  const attrs = {}
-  const re = /([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
-  let m
-  while ((m = re.exec(attrText)) !== null) {
-    const key = m[1]
-    const rawVal = m[2] !== undefined ? m[2] : (m[3] ?? '')
-    const val = decodeXmlEntities(rawVal)
-    attrs[key] = val
-    const colonIdx = key.indexOf(':')
-    if (colonIdx !== -1) {
-      const localName = key.slice(colonIdx + 1)
-      if (!(localName in attrs)) {
-        attrs[localName] = val
-      }
-    }
+let cachedSheetEnginePromise = null
+let cachedPapa = null
+
+async function loadSheetEngine() {
+  if (!cachedSheetEnginePromise) {
+    cachedSheetEnginePromise = import('../vendor/sheet-engine-bundle.min.js').then((mod) => {
+      if (mod?.Papa) cachedPapa = mod.Papa
+      return mod
+    })
   }
-  return attrs
-}
-
-function extractTagTextRuns(xmlFragment) {
-  const cleaned = xmlFragment.replace(/<(?:[A-Za-z0-9_]+:)?rPh\b[^>]*>[\s\S]*?<\/(?:[A-Za-z0-9_]+:)?rPh>/g, '')
-  const parts = []
-  const tRegex = /<(?:[A-Za-z0-9_]+:)?t\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?t>/g
-  let m
-  while ((m = tRegex.exec(cleaned)) !== null) {
-    parts.push(decodeXmlEntities(m[1]))
-  }
-  return parts.join('')
-}
-
-function parseSharedStringsXml(xmlText) {
-  const strings = []
-  const siRegex = /<(?:[A-Za-z0-9_]+:)?si\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?si>/g
-  let m
-  while ((m = siRegex.exec(xmlText)) !== null) {
-    strings.push(extractTagTextRuns(m[1]))
-  }
-  return strings
-}
-
-const BUILTIN_DATE_FMT_IDS = new Set([
-  14, 15, 16, 17, 18, 19, 20, 21, 22,
-  27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
-  45, 46, 47, 50, 51, 52, 53, 54, 55, 56, 57, 58,
-])
-
-function isExcelDateFormatCode(formatCode) {
-  if (!formatCode) return false
-  const stripped = formatCode
-    .replace(/\[[^\]]*\]/g, '')
-    .replace(/"[^"]*"/g, '')
-    .replace(/\\./g, '')
-    .toLowerCase()
-  return /[yd]/.test(stripped) || (/m/.test(stripped) && /[\/\-年月]/.test(stripped))
-}
-
-function parseStylesDateFlags(stylesXml) {
-  if (!stylesXml) return []
-  const customFmts = new Map()
-  const numFmtRegex = /<(?:[A-Za-z0-9_]+:)?numFmt\b([^>]*?)\/>/g
-  let m
-  while ((m = numFmtRegex.exec(stylesXml)) !== null) {
-    const attrs = parseXmlAttributes(m[1])
-    const id = Number.parseInt(attrs.numFmtId ?? '', 10)
-    if (Number.isInteger(id)) {
-      customFmts.set(id, attrs.formatCode ?? '')
-    }
-  }
-
-  const cellXfsMatch = stylesXml.match(
-    /<(?:[A-Za-z0-9_]+:)?cellXfs\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?cellXfs>/,
-  )
-  if (!cellXfsMatch) return []
-
-  const dateFlags = []
-  const xfRegex = /<(?:[A-Za-z0-9_]+:)?xf\b([^>]*?)(?:\/>|>[\s\S]*?<\/(?:[A-Za-z0-9_]+:)?xf>)/g
-  let xfMatch
-  while ((xfMatch = xfRegex.exec(cellXfsMatch[1])) !== null) {
-    const attrs = parseXmlAttributes(xfMatch[1])
-    const numFmtId = Number.parseInt(attrs.numFmtId ?? '0', 10)
-    const fmtCode = customFmts.get(numFmtId)
-    const isDate = BUILTIN_DATE_FMT_IDS.has(numFmtId) || isExcelDateFormatCode(fmtCode)
-    dateFlags.push(isDate)
-  }
-  return dateFlags
+  return cachedSheetEnginePromise
 }
 
 export function excelSerialToIsoDate(serial) {
   if (typeof serial !== 'number' || !Number.isFinite(serial) || serial <= 0) return ''
-  const wholeDays = Math.floor(serial)
+  const totalMinutes = Math.round(serial * 1440)
+  const wholeDays = Math.floor(totalMinutes / 1440)
+  const remMinutes = totalMinutes - wholeDays * 1440
+  if (wholeDays === 0) {
+    const hh = String(Math.floor(remMinutes / 60)).padStart(2, '0')
+    const mm = String(remMinutes % 60).padStart(2, '0')
+    return `${hh}:${mm}`
+  }
   // Account for Excel 1900 leap-year bug (serial 60 = bogus 1900-02-29).
   const epochMs = wholeDays >= 60 ? Date.UTC(1899, 11, 30) : Date.UTC(1899, 11, 31)
   const dt = new Date(epochMs + wholeDays * 86_400_000)
   const year = dt.getUTCFullYear()
   const month = String(dt.getUTCMonth() + 1).padStart(2, '0')
   const day = String(dt.getUTCDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
+  if (remMinutes === 0) {
+    return `${year}-${month}-${day}`
+  }
+  const hh = String(Math.floor(remMinutes / 60)).padStart(2, '0')
+  const mm = String(remMinutes % 60).padStart(2, '0')
+  return `${year}-${month}-${day} ${hh}:${mm}`
 }
 
 function colLettersToIndex(letters) {
@@ -599,167 +537,463 @@ export function indexToColLetters(index) {
   return out
 }
 
-function resolveWorkbookSheets(workbookXml, relsXml) {
-  const relMap = new Map()
-  if (relsXml) {
-    const relRegex = /<(?:[A-Za-z0-9_]+:)?Relationship\b([^>]*?)\/>/g
-    let m
-    while ((m = relRegex.exec(relsXml)) !== null) {
-      const attrs = parseXmlAttributes(m[1])
-      if (attrs.Id && attrs.Target) {
-        let target = attrs.Target.replace(/\\/g, '/')
-        if (target.startsWith('/')) {
-          target = target.slice(1)
-        } else if (!target.startsWith('xl/')) {
-          target = `xl/${target.replace(/^\.\//, '')}`
-        }
-        relMap.set(attrs.Id, target)
-      }
-    }
-  }
-
-  const sheets = []
-  const sheetRegex = /<(?:[A-Za-z0-9_]+:)?sheet\b([^>]*?)(?:\/>|>[\s\S]*?<\/(?:[A-Za-z0-9_]+:)?sheet>)/g
-  let m
-  let fallbackIndex = 1
-  while ((m = sheetRegex.exec(workbookXml)) !== null) {
-    const attrs = parseXmlAttributes(m[1])
-    const name = attrs.name || `Sheet${fallbackIndex}`
-    const rId = attrs['r:id'] || attrs.id || ''
-    const targetPath = relMap.get(rId) || `xl/worksheets/sheet${fallbackIndex}.xml`
-    sheets.push({ name, targetPath })
-    fallbackIndex++
-  }
-  return sheets
+function parseCellRef(ref) {
+  const m = String(ref || '').trim().match(/^\$?([A-Za-z]+)\$?(\d+)$/)
+  if (!m) return null
+  const c = colLettersToIndex(m[1])
+  const r = Number.parseInt(m[2], 10) - 1
+  if (!Number.isInteger(r) || r < 0 || !Number.isInteger(c) || c < 0) return null
+  return { r, c }
 }
 
-function parseWorksheetXml(sheetXml, sharedStrings, xfDateFlags) {
-  const rowsByIndex = new Map()
-  let maxRowSeen = -1
+function parseMergeRange(ref) {
+  const str = String(ref || '').trim()
+  const colonIdx = str.indexOf(':')
+  if (colonIdx <= 0) return null
+  const start = parseCellRef(str.slice(0, colonIdx))
+  const end = parseCellRef(str.slice(colonIdx + 1))
+  if (!start || !end) return null
+  const sr = Math.min(start.r, end.r)
+  const sc = Math.min(start.c, end.c)
+  const er = Math.max(start.r, end.r)
+  const ec = Math.max(start.c, end.c)
+  if (sr === er && sc === ec) return null
+  return { s: { r: sr, c: sc }, e: { r: er, c: ec } }
+}
 
-  // Handles both `<row ...>...</row>` and self-closing `<row r="2" ht="20"/>` (Excel emits the latter
-  // for formatted-but-empty rows); a greedy `[^>]*` would swallow the `/` and absorb the next row.
-  const rowRegex = /<(?:[A-Za-z0-9_]+:)?row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?row>)/g
-  let rowMatch
-  let sequentialRow = 0
-  while ((rowMatch = rowRegex.exec(sheetXml)) !== null) {
-    const rowAttrs = parseXmlAttributes(rowMatch[1])
-    const rNum = Number.parseInt(rowAttrs.r ?? '', 10)
-    const rowIdx = Number.isInteger(rNum) && rNum > 0 ? rNum - 1 : sequentialRow
-    sequentialRow = rowIdx + 1
-    if (rowIdx > maxRowSeen) maxRowSeen = rowIdx
+function hasZipEntry(entryMap, targetPath) {
+  const lower = targetPath.replace(/^\/+/, '').toLowerCase()
+  for (const key of entryMap.keys()) {
+    if (key.replace(/^\/+/, '').toLowerCase() === lower) return true
+  }
+  return false
+}
 
-    const rowValues = rowsByIndex.get(rowIdx) ?? []
-    const rowBody = rowMatch[2] ?? ''
-    const cellRegex = /<(?:[A-Za-z0-9_]+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?c>)/g
-    let cellMatch
-    let sequentialCol = 0
+function toExactArrayBuffer(bytes) {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+}
 
-    while ((cellMatch = cellRegex.exec(rowBody)) !== null) {
-      const cellAttrs = parseXmlAttributes(cellMatch[1])
-      const cellRef = cellAttrs.r || ''
-      const colMatch = cellRef.match(/^([A-Za-z]+)/)
-      const colIdx = colMatch ? colLettersToIndex(colMatch[1]) : sequentialCol
-      sequentialCol = colIdx + 1
+async function prepareConvertibleXlsxBuffer(rawBytes, entryMap) {
+  if (hasZipEntry(entryMap, '_rels/.rels')) {
+    return toExactArrayBuffer(rawBytes)
+  }
+  if (!hasZipEntry(entryMap, 'xl/workbook.xml')) {
+    throw new Error('Invalid XLSX workbook: missing xl/workbook.xml')
+  }
+  // Minimal synthetic ZIPs (e.g. unit fixtures without root `_rels/.rels`) get standard OOXML rels injected.
+  const patched = new Map(entryMap)
+  patched.set(
+    '_rels/.rels',
+    TEXT_ENCODER.encode(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+        '</Relationships>',
+    ),
+  )
+  const wbRelsBytes = patched.get('xl/_rels/workbook.xml.rels')
+  if (wbRelsBytes) {
+    const fixedRels = UTF8_DECODER.decode(wbRelsBytes).replace(
+      /<Relationship\b((?:(?!Type=)[^>])*?)Target="([^"]*)"([^>]*?)\/>/g,
+      (_m, pre, target, post) => {
+        const relType = target.includes('styles')
+          ? 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles'
+          : target.includes('sharedStrings')
+            ? 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings'
+            : 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet'
+        return `<Relationship${pre}Type="${relType}" Target="${target}"${post}/>`
+      },
+    )
+    patched.set('xl/_rels/workbook.xml.rels', TEXT_ENCODER.encode(fixedRels))
+  }
+  const repacked = await zipEntries(patched)
+  return toExactArrayBuffer(repacked)
+}
 
-      const body = cellMatch[2] ?? ''
-      const cellType = cellAttrs.t || ''
-      let value = ''
+const EXPLICIT_CURRENCY_FMT_RE = /[¥￥$€£]|\[\$(?:RMB|CNY|USD|EUR|GBP)/i
 
-      if (cellType === 'inlineStr') {
-        const isMatch = body.match(/<(?:[A-Za-z0-9_]+:)?is\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?is>/)
-        value = isMatch ? extractTagTextRuns(isMatch[1]) : extractTagTextRuns(body)
-      } else {
-        const vMatch = body.match(/<(?:[A-Za-z0-9_]+:)?v\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?v>/)
-        const rawV = vMatch ? decodeXmlEntities(vMatch[1]) : ''
+function formatJsfCellValue(cell, styles, engine, options) {
+  if (!cell || typeof cell !== 'object') return ''
+  const rawVal = cell.v
 
-        if (cellType === 's') {
-          const strIdx = Number.parseInt(rawV, 10)
-          value = Number.isInteger(strIdx) && strIdx >= 0 ? (sharedStrings[strIdx] ?? '') : ''
-        } else if (cellType === 'str' || cellType === 'e') {
-          value = rawV
-        } else if (cellType === 'b') {
-          value = rawV === '1' || rawV.toLowerCase() === 'true' ? 'TRUE' : 'FALSE'
-        } else if (rawV !== '') {
-          const styleIdx = Number.parseInt(cellAttrs.s ?? '-1', 10)
-          const isDateStyle = styleIdx >= 0 && xfDateFlags[styleIdx] === true
-          if (isDateStyle) {
-            const num = Number(rawV)
-            if (Number.isFinite(num) && num > 0 && num < 2_958_466) {
-              value = excelSerialToIsoDate(num)
-            } else {
-              value = rawV
-            }
-          } else {
-            value = rawV
-          }
+  if (rawVal === undefined || rawVal === null || rawVal === '') {
+    const formula = typeof cell.f === 'string' ? cell.f.trim() : ''
+    if (formula) {
+      return formula.startsWith('=') ? formula : `=${formula}`
+    }
+    return ''
+  }
+
+  if (typeof rawVal === 'boolean') {
+    return rawVal ? 'TRUE' : 'FALSE'
+  }
+
+  if (typeof rawVal === 'string') {
+    if (cell.t === 'd') {
+      const isoMatch = rawVal.match(/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}))?/)
+      if (isoMatch) {
+        return isoMatch[2] && isoMatch[2] !== '00:00' ? `${isoMatch[1]} ${isoMatch[2]}` : isoMatch[1]
+      }
+    }
+    return rawVal
+  }
+
+  if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+    const style = typeof cell.s === 'number' ? styles?.[cell.s] : null
+    const fmt = typeof style?.numberFormat === 'string' ? style.numberFormat.trim() : ''
+
+    if (fmt && !/^general$/i.test(fmt)) {
+      if (engine.isDateFormat(fmt)) {
+        if (rawVal > 0 && rawVal < 2_958_466) {
+          return excelSerialToIsoDate(rawVal)
+        }
+        if (rawVal === 0) {
+          const info = engine.getFormatInfo(fmt)
+          if (info?.type === 'time') return '00:00'
+        }
+        return String(rawVal)
+      }
+
+      if (engine.isPercentFormat(fmt)) {
+        try {
+          return engine.formatNumfmt(fmt, rawVal)
+        } catch {
+          return String(rawVal)
         }
       }
 
-      while (rowValues.length <= colIdx) {
-        rowValues.push('')
+      const info = engine.getFormatInfo(fmt)
+      const isCurrency = info?.type === 'currency' || EXPLICIT_CURRENCY_FMT_RE.test(fmt)
+      if (isCurrency || options?.formatNumbers === true) {
+        try {
+          return engine.formatNumfmt(fmt, rawVal)
+        } catch {
+          return String(rawVal)
+        }
       }
-      rowValues[colIdx] = value
     }
 
-    rowsByIndex.set(rowIdx, rowValues)
+    return String(rawVal)
   }
 
-  // Trim trailing empty rows and normalize trailing empty cells inside rows
-  const result = []
+  return String(rawVal)
+}
+
+function convertJsfSheetToParsed(jsfSheet, styles, engine, options) {
+  const rowsByIndex = new Map()
+  let maxRowSeen = -1
+  const cells = jsfSheet?.cells && typeof jsfSheet.cells === 'object' ? jsfSheet.cells : {}
+
+  for (const [ref, cell] of Object.entries(cells)) {
+    const pos = parseCellRef(ref)
+    if (!pos) continue
+    const formatted = formatJsfCellValue(cell, styles, engine, options)
+    if (formatted === '') continue
+    if (pos.r > maxRowSeen) maxRowSeen = pos.r
+    let rowArr = rowsByIndex.get(pos.r)
+    if (!rowArr) {
+      rowArr = []
+      rowsByIndex.set(pos.r, rowArr)
+    }
+    while (rowArr.length <= pos.c) {
+      rowArr.push('')
+    }
+    rowArr[pos.c] = formatted
+  }
+
+  const rows = []
   for (let r = 0; r <= maxRowSeen; r++) {
     const row = rowsByIndex.get(r) ?? []
     let lastNonEmpty = row.length - 1
     while (lastNonEmpty >= 0 && (row[lastNonEmpty] ?? '') === '') {
       lastNonEmpty--
     }
-    result.push(lastNonEmpty >= 0 ? row.slice(0, lastNonEmpty + 1) : [])
+    rows.push(lastNonEmpty >= 0 ? row.slice(0, lastNonEmpty + 1) : [])
   }
-  while (result.length > 0 && result[result.length - 1].length === 0) {
-    result.pop()
+  while (rows.length > 0 && rows[rows.length - 1].length === 0) {
+    rows.pop()
   }
-  return result
+
+  const rawMerges = Array.isArray(jsfSheet?.merges) ? jsfSheet.merges : []
+  const allMerges = []
+  const seenMerges = new Set()
+  for (const ref of rawMerges) {
+    const parsed = parseMergeRange(ref)
+    if (!parsed) continue
+    const key = `${parsed.s.r},${parsed.s.c}:${parsed.e.r},${parsed.e.c}`
+    if (seenMerges.has(key)) continue
+    seenMerges.add(key)
+    allMerges.push(parsed)
+  }
+
+  // Extend rows only for bounded vertical merges starting within populated data (guards against template tail merges)
+  const lastDataRow = rows.length - 1
+  if (lastDataRow >= 0) {
+    let extendedLastRow = lastDataRow
+    for (const mg of allMerges) {
+      if (mg.s.r <= lastDataRow && mg.e.r > extendedLastRow && mg.e.r - mg.s.r <= 100 && mg.e.r <= lastDataRow + 50) {
+        extendedLastRow = mg.e.r
+      }
+    }
+    while (rows.length <= extendedLastRow) {
+      rows.push([])
+    }
+  }
+
+  const totalRows = rows.length
+  let maxDataCol = 0
+  for (const row of rows) {
+    if (row.length > maxDataCol) maxDataCol = row.length
+  }
+
+  const merges = []
+  let totalCols = maxDataCol
+  const colGuardLimit = Math.max(maxDataCol + 50, 200)
+  for (const mg of allMerges) {
+    if (totalRows > 0 && mg.s.r >= totalRows) continue
+    merges.push(mg)
+    if (mg.e.c < colGuardLimit && mg.e.c + 1 > totalCols) {
+      totalCols = mg.e.c + 1
+    }
+  }
+
+  return {
+    name: String(jsfSheet?.name || 'Sheet1'),
+    rows,
+    merges,
+    totalRows,
+    totalCols,
+  }
 }
 
-function findZipEntryText(entryMap, targetPath) {
-  const normalized = targetPath.replace(/^\/+/, '')
-  const direct = entryMap.get(normalized)
-  if (direct) return UTF8_DECODER.decode(direct)
-  const lower = normalized.toLowerCase()
-  for (const [key, data] of entryMap.entries()) {
-    if (key.replace(/^\/+/, '').toLowerCase() === lower) {
-      return UTF8_DECODER.decode(data)
+/**
+ * Parse an `.xlsx` workbook buffer asynchronously via the self-hosted `@borgar/xlsx-convert` + `numfmt` engine
+ * into `{ sheets: [{ name, rows, merges, totalRows, totalCols }] }`.
+ */
+export async function parseXlsxBuffer(input, options = {}) {
+  const rawBytes = toUint8Array(input)
+  if (isLegacyXlsBuffer(rawBytes)) throw new LegacyXlsFormatError()
+
+  // Enforce ZIP-bomb & CRC-32 limits before handing bytes to the OOXML engine.
+  const entryMap = await unzipEntries(rawBytes)
+  const arrayBuffer = await prepareConvertibleXlsxBuffer(rawBytes, entryMap)
+  const engine = await loadSheetEngine()
+  const wb = await engine.convertBinary(arrayBuffer, 'workbook.xlsx', {
+    cellFormulas: true,
+    skipMerged: true,
+    skipStyledEmptyCells: true,
+    reportUnsupported: false,
+  })
+
+  const styles = Array.isArray(wb?.styles) ? wb.styles : []
+  const jsfSheets = Array.isArray(wb?.sheets) ? wb.sheets : []
+  const sheets = jsfSheets.map((sh) => convertJsfSheetToParsed(sh, styles, engine, options))
+  return { sheets }
+}
+
+// ---- Sheet Structure Detection & Clamped Merge Section Map ----------------------------------------------
+
+const MAX_MULTIROW_HEADER_SPAN = 4
+
+function countRowNonEmpty(row, colCount) {
+  if (!Array.isArray(row)) return 0
+  let count = 0
+  const lim = Math.min(row.length, colCount)
+  for (let c = 0; c < lim; c += 1) {
+    if (String(row[c] ?? '').trim() !== '') count += 1
+  }
+  return count
+}
+
+function countRowEffectiveFilled(rows, merges, rowIdx, colCount) {
+  const row = rows[rowIdx]
+  if (!Array.isArray(row) && merges.length === 0) return 0
+  const filled = new Set()
+  if (Array.isArray(row)) {
+    const lim = Math.min(row.length, colCount)
+    for (let c = 0; c < lim; c += 1) {
+      if (String(row[c] ?? '').trim() !== '') filled.add(c)
+    }
+  }
+  for (const m of merges) {
+    if (m.s.r <= rowIdx && m.e.r >= rowIdx && m.s.c < colCount) {
+      const masterVal = String(rows[m.s.r]?.[m.s.c] ?? '').trim()
+      if (masterVal !== '') {
+        const endC = Math.min(m.e.c, colCount - 1)
+        for (let c = m.s.c; c <= endC; c += 1) filled.add(c)
+      }
+    }
+  }
+  return filled.size
+}
+
+function findWideHorizontalMerge(merges, rowIdx, colCount) {
+  if (colCount < 2) return null
+  const threshold = Math.max(2, Math.ceil(colCount * 0.5))
+  for (const m of merges) {
+    if (m.s.r <= rowIdx && m.e.r >= rowIdx && m.s.c < colCount) {
+      const span = Math.min(m.e.c, colCount - 1) - m.s.c + 1
+      if (span >= threshold) return m
     }
   }
   return null
 }
 
+function getMaxVerticalMergeSpanAt(merges, rowIdx) {
+  let maxSpan = 1
+  for (const m of merges) {
+    if (m.s.r === rowIdx) {
+      const span = m.e.r - m.s.r + 1
+      if (span > maxSpan) maxSpan = span
+    }
+  }
+  return maxSpan
+}
+
+function isBannerCandidateRow(rows, merges, rowIdx, colCount) {
+  const nonEmpty = countRowNonEmpty(rows[rowIdx], colCount)
+  if (nonEmpty === 0) return { ok: false, wideMerge: null }
+  const wideMerge = findWideHorizontalMerge(merges, rowIdx, colCount)
+  if (wideMerge) return { ok: true, wideMerge }
+  if (colCount >= 3 && (colCount - nonEmpty) / colCount >= 0.5) {
+    return { ok: true, wideMerge: null }
+  }
+  return { ok: false, wideMerge: null }
+}
+
+function hasDenseHeaderBelow(rows, merges, startRow, colCount, bannerNonEmpty) {
+  const minDense = Math.max(2, Math.ceil(colCount * 0.35))
+  for (let offset = 0; offset <= 1; offset += 1) {
+    const r = startRow + offset
+    if (r >= rows.length) break
+    const eff = countRowEffectiveFilled(rows, merges, r, colCount)
+    if (eff >= minDense && eff > bannerNonEmpty) return true
+  }
+  return false
+}
+
 /**
- * Parse an `.xlsx` workbook buffer asynchronously into `{ sheets: [{ name, rows }] }`.
+ * Detect optional title banner row(s) on Row 0..1, promoted multi-row header range in `<thead>`,
+ * and starting index of body data rows. Keeps giant grouped-body vertical merges intact in `<tbody>`.
  */
-export async function parseXlsxBuffer(input) {
-  if (isLegacyXlsBuffer(input)) throw new LegacyXlsFormatError()
-  const entryMap = await unzipEntries(input)
-  const workbookXml = findZipEntryText(entryMap, 'xl/workbook.xml')
-  if (!workbookXml) {
-    throw new Error('Invalid XLSX workbook: missing xl/workbook.xml')
+export function detectSheetStructure(rows, merges = [], colCount = 1) {
+  const total = Array.isArray(rows) ? rows.length : 0
+  if (total === 0) {
+    return { bannerEntries: [], headerStart: -1, headerEnd: -1, bodyStart: 0 }
   }
-  const relsXml = findZipEntryText(entryMap, 'xl/_rels/workbook.xml.rels')
-  const sharedStringsXml = findZipEntryText(entryMap, 'xl/sharedStrings.xml')
-  const stylesXml = findZipEntryText(entryMap, 'xl/styles.xml')
 
-  const sharedStrings = sharedStringsXml ? parseSharedStringsXml(sharedStringsXml) : []
-  const xfDateFlags = stylesXml ? parseStylesDateFlags(stylesXml) : []
-  const sheetDefs = resolveWorkbookSheets(workbookXml, relsXml)
-
-  const sheets = []
-  for (const def of sheetDefs) {
-    const sheetXml = findZipEntryText(entryMap, def.targetPath)
-    if (!sheetXml) continue
-    const rows = parseWorksheetXml(sheetXml, sharedStrings, xfDateFlags)
-    sheets.push({ name: def.name, rows })
+  let cursor = 0
+  while (cursor < Math.min(2, total - 1) && countRowEffectiveFilled(rows, merges, cursor, colCount) === 0) {
+    cursor += 1
   }
-  return { sheets }
+
+  const bannerEntries = []
+  const firstCheck = isBannerCandidateRow(rows, merges, cursor, colCount)
+  const firstNonEmpty = countRowNonEmpty(rows[cursor], colCount)
+  const firstIsBanner =
+    firstCheck.ok &&
+    cursor + 1 < total &&
+    (firstCheck.wideMerge !== null || hasDenseHeaderBelow(rows, merges, cursor + 1, colCount, firstNonEmpty))
+
+  if (firstIsBanner) {
+    const bannerEnd = firstCheck.wideMerge && firstCheck.wideMerge.e.r <= cursor + 2
+      ? firstCheck.wideMerge.e.r
+      : cursor
+    bannerEntries.push({ startRow: cursor, endRow: bannerEnd })
+    cursor = bannerEnd + 1
+
+    if (cursor < total - 1) {
+      if (countRowEffectiveFilled(rows, merges, cursor, colCount) === 0) {
+        if (countRowEffectiveFilled(rows, merges, cursor + 1, colCount) >= 2) cursor += 1
+      } else {
+        const subCheck = isBannerCandidateRow(rows, merges, cursor, colCount)
+        const subNonEmpty = countRowNonEmpty(rows[cursor], colCount)
+        if (
+          subCheck.ok &&
+          (subCheck.wideMerge !== null || hasDenseHeaderBelow(rows, merges, cursor + 1, colCount, subNonEmpty)) &&
+          countRowEffectiveFilled(rows, merges, cursor + 1, colCount) > subNonEmpty
+        ) {
+          const subEnd = subCheck.wideMerge && subCheck.wideMerge.e.r <= cursor + 1
+            ? subCheck.wideMerge.e.r
+            : cursor
+          bannerEntries.push({ startRow: cursor, endRow: subEnd })
+          cursor = subEnd + 1
+        }
+      }
+    }
+  }
+
+  if (cursor >= total) {
+    return { bannerEntries, headerStart: -1, headerEnd: -1, bodyStart: total }
+  }
+
+  if (bannerEntries.length > 0 && getMaxVerticalMergeSpanAt(merges, cursor) > MAX_MULTIROW_HEADER_SPAN) {
+    return { bannerEntries, headerStart: -1, headerEnd: -1, bodyStart: cursor }
+  }
+
+  const headerStart = cursor
+  let headerEnd = cursor
+  const maxHeaderRow = Math.min(headerStart + MAX_MULTIROW_HEADER_SPAN - 1, total - 1)
+
+  let expanded = true
+  while (expanded) {
+    expanded = false
+    for (const m of merges) {
+      if (m.s.r >= headerStart && m.s.r <= headerEnd && m.e.r > headerEnd && m.e.r <= maxHeaderRow) {
+        headerEnd = m.e.r
+        expanded = true
+      }
+    }
+  }
+
+  return { bannerEntries, headerStart, headerEnd, bodyStart: headerEnd + 1 }
+}
+
+/**
+ * Build a collision-free merge lookup clamped strictly to a table section (`minRow..maxRow`, `0..colCount-1`).
+ */
+export function buildSectionMergeMap(merges, minRow, maxRow, colCount) {
+  const masters = new Map()
+  const covered = new Set()
+  if (!Array.isArray(merges) || minRow > maxRow || colCount <= 0) {
+    return { masters, covered }
+  }
+
+  for (const m of merges) {
+    if (!m?.s || !m?.e) continue
+    if (m.e.r < minRow || m.s.r > maxRow || m.s.c >= colCount) continue
+    const sr = Math.max(m.s.r, minRow)
+    const er = Math.min(m.e.r, maxRow)
+    const sc = Math.max(m.s.c, 0)
+    const ec = Math.min(m.e.c, colCount - 1)
+    if (sr === er && sc === ec) continue
+
+    let overlaps = false
+    for (let r = sr; r <= er && !overlaps; r += 1) {
+      for (let c = sc; c <= ec; c += 1) {
+        const key = `${r},${c}`
+        if (masters.has(key) || covered.has(key)) {
+          overlaps = true
+          break
+        }
+      }
+    }
+    if (overlaps) continue
+
+    masters.set(`${sr},${sc}`, {
+      rowspan: er - sr + 1,
+      colspan: ec - sc + 1,
+      origStartRow: m.s.r,
+      origStartCol: m.s.c,
+    })
+    for (let r = sr; r <= er; r += 1) {
+      for (let c = sc; c <= ec; c += 1) {
+        if (r === sr && c === sc) continue
+        covered.add(`${r},${c}`)
+      }
+    }
+  }
+  return { masters, covered }
 }
 
 // ---- OOXML (.xlsx) Multi-Sheet Exporter -----------------------------------------------------------------
@@ -949,11 +1183,31 @@ export async function buildXlsxWorkbookBuffer(sheets) {
       colsXml = `<cols>${colDefs.join('')}</cols>`
     }
 
+    let mergeCellsXml = ''
+    if (Array.isArray(sheet?.merges) && sheet.merges.length > 0) {
+      const refs = sheet.merges
+        .map((mg) => {
+          if (typeof mg === 'string') return mg.trim()
+          if (mg && mg.s && mg.e) {
+            return `${indexToColLetters(mg.s.c)}${mg.s.r + 1}:${indexToColLetters(mg.e.c)}${mg.e.r + 1}`
+          }
+          return ''
+        })
+        .filter(Boolean)
+      if (refs.length > 0) {
+        mergeCellsXml =
+          `<mergeCells count="${refs.length}">` +
+          refs.map((ref) => `<mergeCell ref="${escapeXml(ref)}"/>`).join('') +
+          '</mergeCells>'
+      }
+    }
+
     const worksheetXml =
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
       '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
       colsXml +
       `<sheetData>${rowXmlParts.join('')}</sheetData>` +
+      mergeCellsXml +
       '</worksheet>'
 
     builtSheets.push({
@@ -1047,13 +1301,48 @@ export function decodeCsvBuffer(input) {
   }
 }
 
+function normalizePapaRows(data) {
+  const rows = Array.isArray(data)
+    ? data.map((r) => (Array.isArray(r) ? r.map((v) => (v === null || v === undefined ? '' : String(v))) : []))
+    : []
+  while (
+    rows.length > 0 &&
+    (rows[rows.length - 1].length === 0 ||
+      (rows[rows.length - 1].length === 1 && rows[rows.length - 1][0] === ''))
+  ) {
+    rows.pop()
+  }
+  return rows
+}
+
 /**
- * RFC 4180 CSV parser supporting UTF-8 BOM, UTF-8/GB18030 auto-fallback,
+ * Parse CSV/TSV asynchronously via the self-hosted `papaparse` engine with UTF-8 BOM
+ * stripping and automatic UTF-8 / GB18030 decoding.
+ */
+export async function parseCsvBufferAsync(input, options = {}) {
+  const { text } = decodeCsvBuffer(input)
+  if (!text) return []
+  const engine = await loadSheetEngine()
+  const delimiter = typeof options?.delimiter === 'string' ? options.delimiter : ','
+  const parsed = engine.Papa.parse(text, {
+    delimiter,
+    skipEmptyLines: false,
+  })
+  return normalizePapaRows(parsed?.data)
+}
+
+/**
+ * Synchronous RFC 4180 CSV parser supporting UTF-8 BOM, UTF-8/GB18030 auto-fallback,
  * quoted fields, escaped quotes (""), embedded newlines, and CRLF/LF.
+ * Delegates to `papaparse` once the lazy spreadsheet engine is loaded.
  */
 export function parseCsvBuffer(input) {
   const { text } = decodeCsvBuffer(input)
   if (!text) return []
+  if (cachedPapa) {
+    const parsed = cachedPapa.parse(text, { delimiter: ',', skipEmptyLines: false })
+    return normalizePapaRows(parsed?.data)
+  }
 
   const rows = []
   let row = []
