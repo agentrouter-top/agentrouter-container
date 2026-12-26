@@ -131,8 +131,10 @@
   display: contents;
 }
 
+.pdf-text-layer.textLayer::selection,
 .pdf-text-layer.textLayer ::selection {
   background: rgba(91, 77, 150, 0.28);
   color: transparent;
+  -webkit-text-fill-color: transparent;
 }
 
