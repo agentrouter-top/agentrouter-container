@@ -46,6 +46,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
   let mounted = false
   let syncing = false
   let personalFilePreviewActive = false
+  let suspendAutoCanvasLoad = false
   let lastCanvasLoadKey = ''
   let lastRefreshedSubject = null
   let extrasViewportMountEl = null
@@ -191,6 +192,17 @@ export function createV5Integration(ctx = {}, opts = {}) {
       return
     }
 
+    if (
+      state.activeSpace === 'repo' &&
+      currentCanvasState?.view === 'file' &&
+      Boolean(currentCanvasState?.file?.id) &&
+      currentCanvasState.file.id === state.activePreviewFile?.id &&
+      (tab === 'doc' || tab === 'brief')
+    ) {
+      lastCanvasLoadKey = desiredKey
+      return
+    }
+
     lastCanvasLoadKey = desiredKey
     if (tab === 'versions') {
       void canvas.openVersions?.(projectId)
@@ -309,7 +321,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       } else {
         setClass(swarmRoot, 'hidden', true)
         setClass(canvasRoot, 'hidden', false)
-        if (!skipCanvasLoad) {
+        if (!skipCanvasLoad && !suspendAutoCanvasLoad) {
           ensureCanvasLoadedForActiveTab(previewProjectId, tab)
         }
       }
@@ -341,7 +353,17 @@ export function createV5Integration(ctx = {}, opts = {}) {
     lastRefreshedSubject = subj
     const shell = getShell()
     if (typeof shell?.refreshReposAndPersonalSpace === 'function') {
-      void shell.refreshReposAndPersonalSpace().then(() => {
+      const now = Date.now()
+      const skipRepos = Boolean(
+        state.__projectsHydrating ||
+          (Number(state.__projectsHydratedAt || 0) > 0 && now - Number(state.__projectsHydratedAt) < 10_000),
+      )
+      const skipPersonal = Boolean(
+        state.__personalSpaceHydrating ||
+          (Number(state.__personalSpaceHydratedAt || 0) > 0 && now - Number(state.__personalSpaceHydratedAt) < 10_000),
+      )
+      if (skipRepos && skipPersonal) return
+      void shell.refreshReposAndPersonalSpace({ skipRepos, skipPersonal }).then(() => {
         syncSurfaceVisibility()
       })
     }
@@ -409,6 +431,11 @@ export function createV5Integration(ctx = {}, opts = {}) {
     const detail = evt?.detail || {}
     if (detail.tab === 'file' && state.activeSpace === 'personal') {
       personalFilePreviewActive = true
+    } else if (detail.tab === 'file' && state.activeSpace === 'repo') {
+      const pid = detail.projectId || getPreviewProjectId() || getChatProjectId() || ''
+      const fid = detail.file?.id || ''
+      const tab = state.activeLeftTab || 'doc'
+      lastCanvasLoadKey = `${pid}:${tab}:${tab === 'doc' ? fid : ''}`
     } else if (detail.tab === 'personal') {
       personalFilePreviewActive = false
     } else if (detail.tab === 'brief' || detail.tab === 'doc' || detail.tab === 'versions') {
@@ -696,6 +723,12 @@ export function createV5Integration(ctx = {}, opts = {}) {
     stitchDomSlots,
     getExtrasViewportMount: () => extrasViewportMountEl || getEl('v5-extras-viewport-mount'),
     isPersonalFilePreviewActive: () => personalFilePreviewActive,
+    setPersonalFilePreviewActive: (active) => {
+      personalFilePreviewActive = Boolean(active)
+    },
+    setSuspendAutoCanvasLoad: (suspended) => {
+      suspendAutoCanvasLoad = Boolean(suspended)
+    },
     clearPersonalFilePreview: () => {
       personalFilePreviewActive = false
       state.activePreviewFile = null

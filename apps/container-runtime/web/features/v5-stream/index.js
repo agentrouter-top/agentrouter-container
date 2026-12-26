@@ -1360,6 +1360,12 @@ export function mountV5StreamDock(ctx, opts = {}) {
   const dock = createV5StreamDock({
     ...opts,
     doc: d,
+    onReloadForUpdate:
+      typeof opts.onReloadForUpdate === 'function'
+        ? opts.onReloadForUpdate
+        : typeof ctx.reloadPreservingWorkspaceState === 'function'
+          ? (...args) => ctx.reloadPreservingWorkspaceState(...args)
+          : null,
     getIsSending: () => Boolean(ctx.sendingMessage),
     getFailedMessages: () =>
       typeof ctx.getFailedMessagesForCurrentView === 'function'

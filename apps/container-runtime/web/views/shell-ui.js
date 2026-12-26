@@ -3,6 +3,7 @@
 
 import * as api from '../modules/api.js'
 import { createV5ShellController } from '../features/v5-shell/index.js'
+import { ensureSheetCanvasCssLoaded } from '../modules/boot-fastpath.js'
 import { renderQuotaBanner, renderQuotaDrawerSection } from '../modules/quota.js'
 import {
   computeFrontdeskWaiting,
@@ -181,7 +182,15 @@ export function createShellUi(ctx) {
   let lastToastAt = 0
   let spaceNoticeTimer = null
   let topbarSpacePulseTimer = null
-  const v5Shell = createV5ShellController(ctx)
+  const v5Shell = createV5ShellController(ctx, {
+    onReloadForUpdate: (...args) => {
+      if (typeof ctx.reloadPreservingWorkspaceState === 'function') {
+        ctx.reloadPreservingWorkspaceState(...args)
+      } else {
+        window.location.reload()
+      }
+    },
+  })
 
   function syncV5Shell() {
     v5Shell.sync()
@@ -484,7 +493,11 @@ export function createShellUi(ctx) {
     if (typeof document !== 'undefined' && document.body) {
       document.body.dataset.canvasPlugin = def?.canvasPluginId || ''
       document.body.dataset.storefrontEnabled = String(storefrontEnabled)
-      document.body.classList.toggle('recipe-sheet', def?.canvasPluginId === 'sheet')
+      const isSheetRecipe = def?.canvasPluginId === 'sheet' || def?.canvasPluginId === 'sheet-canvas'
+      document.body.classList.toggle('recipe-sheet', isSheetRecipe)
+      if (isSheetRecipe) {
+        ensureSheetCanvasCssLoaded(document)
+      }
     }
 
     syncWorkroomTopbarVisibility(def)
@@ -614,6 +627,7 @@ export function createShellUi(ctx) {
     })
 
     el('btn-account-drawer')?.addEventListener('click', () => {
+      void ctx.ensureVaultItemsLoaded?.()
       ctx.refreshAccountAndProjectDrawers()
       openDrawer('drawer-account')
     })

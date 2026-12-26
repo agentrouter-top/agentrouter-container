@@ -206,6 +206,8 @@ export function createSseWhisperBar({
   reloadBtn.addEventListener('click', () => {
     if (typeof onReloadForUpdate === 'function') {
       onReloadForUpdate({ latestBuildHash: availableBuildHash })
+    } else if (typeof win?.__reloadPreservingWorkspaceState === 'function') {
+      win.__reloadPreservingWorkspaceState({ latestBuildHash: availableBuildHash })
     } else {
       win?.location?.reload?.()
     }

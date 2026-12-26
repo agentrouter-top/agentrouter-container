@@ -393,15 +393,19 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     ctx.showToast?.('已安全退出登录', 'info', 2600)
   }
 
-  async function refreshReposAndPersonalSpace() {
+  async function refreshReposAndPersonalSpace(refreshOpts = {}) {
     if (!state.me?.authenticated) return
+    const skipRepos = Boolean(refreshOpts?.skipRepos)
+    const skipPersonal = Boolean(refreshOpts?.skipPersonal)
+    if (skipRepos && skipPersonal) return
     try {
       const [reposRes, psRes] = await Promise.all([
-        shellApi.listEngineeringRepos().catch(() => null),
-        shellApi.listPersonalSpaceFiles().catch(() => null),
+        skipRepos ? Promise.resolve(null) : shellApi.listEngineeringRepos().catch(() => null),
+        skipPersonal ? Promise.resolve(null) : shellApi.listPersonalSpaceFiles().catch(() => null),
       ])
       if (Array.isArray(reposRes?.projects)) {
         state.projects = reposRes.projects
+        state.__projectsHydratedAt = Date.now()
         if ('projectQuota' in reposRes) {
           state.projectQuota = reposRes.projectQuota || null
         }
@@ -411,6 +415,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
         state.personalSpaceGroups = Array.isArray(psRes.groups) ? psRes.groups : []
         state.personalSpaceLooseFiles = Array.isArray(psRes.looseFiles) ? psRes.looseFiles : []
         state.personalSpaceTotalBytes = Math.max(0, Number(psRes.totalBytes || 0) || 0)
+        state.__personalSpaceHydratedAt = Date.now()
       }
     } catch {
       // Non-fatal
@@ -532,6 +537,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     onOpenIdentityDialog: (m) => identityDialog.open(m),
     onOpenBillingModal: (tab) => void ctx.openCreditsModal?.(tab || 'wallet'),
     onOpenAccountDrawer: () => {
+      void ctx.ensureVaultItemsLoaded?.()
       ctx.refreshAccountAndProjectDrawers?.()
       ctx.openDrawer?.('drawer-account')
     },

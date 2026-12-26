@@ -508,9 +508,6 @@ describe('XuZhang V5 FE-5 (Plans, Swarm Gate, Quota Guard, #3 Preferences, #4 Sh
     const calls: Array<{ url: string; method: string; body?: string }> = []
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       calls.push({ url, method: init?.method || 'GET', body: init?.body ? String(init.body) : undefined })
-      if (url === '/api/container/v1/billing/me' && (!init?.method || init.method === 'GET')) {
-        return makeJsonResponse(404, { error: 'not_found' })
-      }
       if (url === '/api/container/v1/billing/summary') {
         return makeJsonResponse(200, {
           creditsPerYuan: 100,
@@ -525,16 +522,13 @@ describe('XuZhang V5 FE-5 (Plans, Swarm Gate, Quota Guard, #3 Preferences, #4 Sh
           },
         })
       }
-      if (url === '/api/container/v1/entitlements') {
+      if (url === '/api/container/v1/billing/plans') {
         return makeJsonResponse(200, {
           entitlements: { planId: 'pro', values: { collaborationModes: ['teamwork', 'swarm'] } },
         })
       }
       if (url === '/api/container/v1/billing/subscriptions' && init?.method === 'POST') {
         return makeJsonResponse(201, { ok: true, planId: 'enterprise' })
-      }
-      if (url === '/api/container/v1/billing/me' && init?.method === 'PATCH') {
-        return makeJsonResponse(200, { ok: true })
       }
       return makeJsonResponse(404, { error: 'not_found' })
     })

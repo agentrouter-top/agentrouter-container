@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { z } from 'zod'
 import { EventLaneSchema, SpaceScopeSchema } from '@agentrouter-top/container-protocol'
 import type { AiAccessGateService } from '../access-gate.ts'
@@ -411,6 +412,87 @@ export async function readSpaceUploadPayload(
   }
 }
 
+export const JSON_GZIP_THRESHOLD_BYTES = 1024
+
+function acceptsGzipEncoding(req: IncomingMessage | undefined): boolean {
+  const raw = req?.headers?.['accept-encoding']
+  const header = Array.isArray(raw) ? raw.join(',') : (raw ?? '')
+  if (!header) return false
+  for (const part of header.split(',')) {
+    const segments = part.trim().toLowerCase().split(';')
+    const coding = segments[0]?.trim()
+    if (coding !== 'gzip') continue
+    let q = 1
+    for (let i = 1; i < segments.length; i += 1) {
+      const m = segments[i]?.trim().match(/^q\s*=\s*([0-9.]+)$/)
+      if (m) {
+        const parsed = Number(m[1])
+        if (Number.isFinite(parsed)) q = parsed
+      }
+    }
+    return q > 0
+  }
+  return false
+}
+
+function hasHeaderCaseInsensitive(
+  headers: Record<string, string | string[]> | undefined,
+  targetLower: string,
+): boolean {
+  if (!headers) return false
+  return Object.keys(headers).some((k) => k.toLowerCase() === targetLower)
+}
+
+function mergeVaryAcceptEncoding(
+  headers: Record<string, string | string[]>,
+): Record<string, string | string[]> {
+  const existingKey = Object.keys(headers).find((k) => k.toLowerCase() === 'vary')
+  if (!existingKey) {
+    headers.Vary = 'Accept-Encoding'
+    return headers
+  }
+  const existingVal = headers[existingKey]
+  const raw = Array.isArray(existingVal) ? existingVal.join(', ') : String(existingVal ?? '')
+  const tokens = raw
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean)
+  if (!tokens.some((t) => t.toLowerCase() === 'accept-encoding' || t === '*')) {
+    tokens.push('Accept-Encoding')
+    headers[existingKey] = tokens.join(', ')
+  }
+  return headers
+}
+
+function prepareJsonResponseBody(
+  res: ServerResponse,
+  rawBody: Buffer,
+  extraHeaders?: Record<string, string | string[]>,
+): { wireBody: Buffer; headers: Record<string, string | string[]> } {
+  const headers: Record<string, string | string[]> = {
+    'Content-Type': 'application/json; charset=utf-8',
+    ...extraHeaders,
+  }
+  const req = (res as ServerResponse & { req?: IncomingMessage }).req
+  const alreadyEncoded = hasHeaderCaseInsensitive(extraHeaders, 'content-encoding')
+  const shouldCompress =
+    !alreadyEncoded && rawBody.byteLength > JSON_GZIP_THRESHOLD_BYTES && acceptsGzipEncoding(req)
+
+  if (rawBody.byteLength > JSON_GZIP_THRESHOLD_BYTES && !alreadyEncoded) {
+    mergeVaryAcceptEncoding(headers)
+  }
+
+  if (shouldCompress) {
+    const wireBody = gzipSync(rawBody, { level: 6 })
+    headers['Content-Encoding'] = 'gzip'
+    headers['Content-Length'] = String(wireBody.byteLength)
+    return { wireBody, headers }
+  }
+
+  headers['Content-Length'] = String(rawBody.byteLength)
+  return { wireBody: rawBody, headers }
+}
+
 export async function sendJsonAndMeter(
   res: ServerResponse,
   status: number,
@@ -418,15 +500,12 @@ export async function sendJsonAndMeter(
   onBeforeSend: (bytesOut: number) => Promise<void>,
   extraHeaders?: Record<string, string | string[]>,
 ): Promise<number> {
-  const body = Buffer.from(JSON.stringify(payload))
-  await onBeforeSend(body.byteLength)
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': String(body.byteLength),
-    ...extraHeaders,
-  })
-  res.end(body)
-  return body.byteLength
+  const rawBody = Buffer.from(JSON.stringify(payload))
+  await onBeforeSend(rawBody.byteLength)
+  const { wireBody, headers } = prepareJsonResponseBody(res, rawBody, extraHeaders)
+  res.writeHead(status, headers)
+  res.end(wireBody)
+  return wireBody.byteLength
 }
 
 export function sendJson(
@@ -435,14 +514,11 @@ export function sendJson(
   payload: unknown,
   extraHeaders?: Record<string, string | string[]>,
 ): number {
-  const body = Buffer.from(JSON.stringify(payload))
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': String(body.byteLength),
-    ...extraHeaders,
-  })
-  res.end(body)
-  return body.byteLength
+  const rawBody = Buffer.from(JSON.stringify(payload))
+  const { wireBody, headers } = prepareJsonResponseBody(res, rawBody, extraHeaders)
+  res.writeHead(status, headers)
+  res.end(wireBody)
+  return wireBody.byteLength
 }
 
 export async function serveOfficePreviewPdfResponse(
