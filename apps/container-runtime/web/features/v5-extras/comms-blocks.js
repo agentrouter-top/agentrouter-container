@@ -15,6 +15,7 @@ import { h, renderSafeMarkdownInto, resolveDoc } from './dom-utils.js'
 export const COMMS_BLOCK_PRIMITIVES = Object.freeze([
   'status_timeline', 'rating_scale', 'decision_picker', 'kv_spec_table',
   'media_evidence', 'action_gate', 'quote_citation', 'iteration_dispatch',
+  'release_ref',
 ])
 
 export const RATING_LABELS_ZH = Object.freeze({
@@ -47,6 +48,7 @@ export function resolveBlockPrimitive(block) {
     case 'media_evidence':
     case 'quote_citation':
     case 'iteration_dispatch':
+    case 'release_ref':
     case 'markdown':
       return block.type
     case 'choice_group':
@@ -85,6 +87,7 @@ export function deriveBlockRenderState(block, threadStatus = 'open', forceState 
     const steps = Array.isArray(block.steps) ? block.steps : []
     return steps.length > 0 && steps.every((s) => s?.state === 'done') ? 'settled' : 'pending'
   }
+  if (prim === 'release_ref') return 'settled'
   return threadStatus === 'resolved' ? 'settled' : 'pending'
 }
 
@@ -325,49 +328,78 @@ function renderActionGate(block, renderState, onAction, d) {
   const isArchived = renderState === 'archived'
   const verdict = (renderState === 'settled' || isArchived) && (!block.verdict || block.verdict === 'pending') ? 'accepted' : (block.verdict || 'pending')
   const doneItems = items.filter((i) => i.checked).length
+  const titleText = block.title || block.prompt || '修复验收门控'
   const kicker = `ACTION_GATE · ${block.releaseRef || 'acceptance_check'}`
   const root = makeBlockShell('action_gate', block.type, renderState, block.id, '', d)
 
   if (verdict !== 'pending' || isArchived) {
     const isAcc = verdict !== 'changes_requested'
     root.appendChild(makeBlockHead(kicker, isArchived ? '已归档' : isAcc ? '已验收通过' : '需继续补充', isArchived ? '' : isAcc ? 'pine' : 'amber', d))
-    root.appendChild(h('div', { class: 'v5x-ck-title', text: block.title || '修复验收门控' }, [], d))
+    root.appendChild(h('div', { class: 'v5x-ck-title', text: titleText }, [], d))
     root.appendChild(h('div', { class: `v5x-ck-receipt${!isAcc && !isArchived ? ' is-warn' : ''}` }, [
       h('span', { text: isAcc ? '✓ 已确认问题解决并签收本次发布' : '↻ 已标记仍有问题，请在下方反馈栏继续补充说明' }, [], d),
-      h('span', { class: 'v5x-ck-receipt-meta', text: `${doneItems}/${items.length} 项已核验` }, [], d),
+      h('span', { class: 'v5x-ck-receipt-meta', text: items.length > 0 ? `${doneItems}/${items.length} 项已核验` : '已确认' }, [], d),
     ], d))
     return root
   }
 
-  const head = makeBlockHead(kicker, `待验收 (${doneItems}/${items.length})`, 'indigo', d)
+  const head = makeBlockHead(kicker, items.length > 0 ? `待验收 (${doneItems}/${items.length})` : '待验收', 'indigo', d)
   const tagEl = head.querySelector?.('.v5x-ck-state-tag') || null
   root.appendChild(head)
-  root.appendChild(h('div', { class: 'v5x-ck-title', text: block.title || '修复验收门控' }, [], d))
+  root.appendChild(h('div', { class: 'v5x-ck-title', text: titleText }, [], d))
 
-  const checksEl = h('div', { class: 'v5x-ck-gate-checks' }, [], d)
-  for (const it of items) {
-    const boxEl = h('span', { class: 'v5x-ck-gate-box', text: it.checked ? '✓' : '' }, [], d)
-    const rowBtn = h('button', {
-      type: 'button',
-      class: `v5x-ck-gate-item${it.checked ? ' is-checked' : ''}`,
-      dataset: { checkItemId: it.id },
-      on: {
-        click: () => {
-          it.checked = !it.checked
-          rowBtn.classList?.toggle?.('is-checked', it.checked)
-          boxEl.textContent = it.checked ? '✓' : ''
-          if (tagEl) tagEl.textContent = `待验收 (${items.filter((x) => x.checked).length}/${items.length})`
+  if (items.length > 0) {
+    const checksEl = h('div', { class: 'v5x-ck-gate-checks' }, [], d)
+    for (const it of items) {
+      const boxEl = h('span', { class: 'v5x-ck-gate-box', text: it.checked ? '✓' : '' }, [], d)
+      const rowBtn = h('button', {
+        type: 'button',
+        class: `v5x-ck-gate-item${it.checked ? ' is-checked' : ''}`,
+        dataset: { checkItemId: it.id },
+        on: {
+          click: () => {
+            it.checked = !it.checked
+            rowBtn.classList?.toggle?.('is-checked', it.checked)
+            boxEl.textContent = it.checked ? '✓' : ''
+            if (tagEl) tagEl.textContent = `待验收 (${items.filter((x) => x.checked).length}/${items.length})`
+          },
         },
-      },
-    }, [boxEl, h('span', { text: it.label }, [], d)], d)
-    checksEl.appendChild(rowBtn)
+      }, [boxEl, h('span', { text: it.label }, [], d)], d)
+      checksEl.appendChild(rowBtn)
+    }
+    root.appendChild(checksEl)
   }
-  root.appendChild(checksEl)
-  root.appendChild(h('div', { class: 'v5x-ck-gate-actions' }, [
-    h('button', { type: 'button', class: 'v5x-ck-btn', dataset: { gateAction: 'refresh' }, text: '刷新页面体验新版', on: { click: () => onAction?.({ action: 'gate_refresh', primitive: 'action_gate', block }) } }, [], d),
-    h('button', { type: 'button', class: 'v5x-ck-btn is-pine', dataset: { gateAction: 'accept' }, text: '确认已解决', on: { click: () => onAction?.({ action: 'gate_verdict', primitive: 'action_gate', block, verdict: 'accepted', items: items.map((x) => ({ ...x, checked: true })) }) } }, [], d),
-    h('button', { type: 'button', class: 'v5x-ck-btn', dataset: { gateAction: 'changes_requested' }, text: '仍有问题，继续补充', on: { click: () => onAction?.({ action: 'gate_verdict', primitive: 'action_gate', block, verdict: 'changes_requested', items: items.map((x) => ({ ...x })) }) } }, [], d),
-  ], d))
+
+  const customActions = Array.isArray(block.actions) && block.actions.length > 0 ? block.actions : null
+  const actionButtons = customActions
+    ? customActions.filter((a) => a && typeof a === 'object').map((act) => {
+        const id = String(act.id || '').trim()
+        const isRefresh = id === 'refresh_now' || id === 'refresh'
+        const isAccept = id === 'confirm_resolved' || id === 'accept'
+        const isFollowUp = id === 'follow_up' || id === 'changes_requested'
+        const styleCls = act.style === 'primary' ? ' is-primary' : act.style === 'pine' || (act.style === 'secondary' && isAccept) ? ' is-pine' : act.style === 'amber' ? ' is-amber' : act.style === 'ghost' ? ' is-ghost' : ''
+        const gateAction = isRefresh ? 'refresh' : isAccept ? 'accept' : isFollowUp ? 'follow_up' : id || 'custom'
+        return h('button', {
+          type: 'button',
+          class: `v5x-ck-btn${styleCls}`,
+          dataset: { gateAction, ...(id ? { actionId: id } : {}) },
+          text: String(act.label || id || '继续'),
+          on: {
+            click: () => {
+              if (isRefresh) onAction?.({ action: 'gate_refresh', primitive: 'action_gate', block, actionId: id })
+              else if (isAccept) onAction?.({ action: 'gate_verdict', primitive: 'action_gate', block, verdict: 'accepted', items: items.map((x) => ({ ...x, checked: true })) })
+              else if (isFollowUp) onAction?.({ action: 'gate_followup', primitive: 'action_gate', block, actionId: id })
+              else onAction?.({ action: 'gate_custom', primitive: 'action_gate', block, actionId: id })
+            },
+          },
+        }, [], d)
+      })
+    : [
+        h('button', { type: 'button', class: 'v5x-ck-btn', dataset: { gateAction: 'refresh' }, text: '刷新页面体验新版', on: { click: () => onAction?.({ action: 'gate_refresh', primitive: 'action_gate', block }) } }, [], d),
+        h('button', { type: 'button', class: 'v5x-ck-btn is-pine', dataset: { gateAction: 'accept' }, text: '确认已解决', on: { click: () => onAction?.({ action: 'gate_verdict', primitive: 'action_gate', block, verdict: 'accepted', items: items.map((x) => ({ ...x, checked: true })) }) } }, [], d),
+        h('button', { type: 'button', class: 'v5x-ck-btn', dataset: { gateAction: 'changes_requested' }, text: '仍有问题，继续补充', on: { click: () => onAction?.({ action: 'gate_verdict', primitive: 'action_gate', block, verdict: 'changes_requested', items: items.map((x) => ({ ...x })) }) } }, [], d),
+      ]
+  root.appendChild(h('div', { class: 'v5x-ck-gate-actions' }, actionButtons, d))
   return root
 }
 
@@ -432,6 +464,100 @@ function renderIterationDispatch(block, renderState, onAction, d) {
   return root
 }
 
+// ---- 09. release_ref (Single-Source-of-Truth /changelog Citation Block) ---------------------------------
+
+function sanitizeReleaseAnchor(raw) {
+  return String(raw ?? '').trim().replace(/^#+/, '').replace(/[^a-zA-Z0-9_.:-]/g, '')
+}
+
+function buildChangelogCommsHref(anchorId = '') {
+  const clean = sanitizeReleaseAnchor(anchorId)
+  return clean ? `/changelog?from=comms#${clean}` : '/changelog?from=comms'
+}
+
+function renderReleaseRef(block, renderState, d) {
+  const versionTag = String(block.versionTag || block.version || '').trim()
+  const releaseTitle = String(block.releaseTitle || block.title || '').trim()
+  const rawItems = Array.isArray(block.items) ? block.items.filter((it) => it && typeof it === 'object') : []
+  const rawAnchors = Array.isArray(block.anchorIds) ? block.anchorIds.map(sanitizeReleaseAnchor).filter(Boolean) : []
+  const root = makeBlockShell('release_ref', block.type, renderState, block.id || block.releaseId, 'is-release-ref', d)
+
+  const headerTitle = versionTag ? `引用自更新日志 · ${versionTag}` : '引用自更新日志'
+  root.appendChild(h('div', { class: 'v5x-rref-head' }, [
+    h('div', { class: 'v5x-rref-head-l' }, [
+      h('span', { class: 'v5x-rref-kicker', text: headerTitle }, [], d),
+    ], d),
+    h('a', {
+      class: 'v5x-rref-full-link v5x-ck-zoom-allowed',
+      href: buildChangelogCommsHref(''),
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      text: '查看完整更新日志 ↗',
+    }, [], d),
+  ], d))
+
+  if (releaseTitle && releaseTitle !== versionTag) {
+    root.appendChild(h('div', { class: 'v5x-rref-meta' }, [
+      h('span', { class: 'v5x-rref-rel-title', text: releaseTitle }, [], d),
+      rawItems.length > 0 ? h('span', { class: 'v5x-mono v5x-rref-cnt', text: `引用 ${rawItems.length} 项` }, [], d) : null,
+    ], d))
+  }
+
+  if (rawItems.length > 0) {
+    const listEl = h('div', { class: 'v5x-rref-items' }, rawItems.map((it) => {
+      const anc = sanitizeReleaseAnchor(it.anchorId || it.anchor || '')
+      const cat = it.category === 'feature' || it.category === 'fix' ? it.category : 'improvement'
+      const titleText = String(it.title || anc || '更新条目').trim()
+      const descText = String(it.summary ?? it.description ?? it.desc ?? '').trim()
+      const href = buildChangelogCommsHref(anc)
+      const titleNode = anc
+        ? h('a', { class: 'v5x-rref-item-title', href, target: '_blank', rel: 'noopener noreferrer', text: titleText }, [], d)
+        : h('span', { class: 'v5x-rref-item-title', text: titleText }, [], d)
+      return h('div', { class: 'v5x-rref-item', dataset: { ...(anc ? { rrefAnchor: anc } : {}), rrefCategory: cat } }, [
+        h('div', { class: 'v5x-rref-item-l' }, [
+          h('div', { class: 'v5x-rref-item-head' }, [
+            h('span', { class: `v5x-rref-cat-dot is-${cat}`, 'aria-hidden': 'true' }, [], d),
+            titleNode,
+          ], d),
+          descText ? h('p', { class: 'v5x-rref-item-desc', text: descText }, [], d) : null,
+        ], d),
+        anc
+          ? h('a', {
+              class: 'v5x-rref-jump v5x-ck-zoom-allowed',
+              href,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              dataset: { rrefJump: anc },
+              title: `在新标签页查看 /changelog#${anc}`,
+              text: `#${anc} ↗`,
+            }, [], d)
+          : null,
+      ], d)
+    }), d)
+    root.appendChild(listEl)
+  } else if (rawAnchors.length > 0) {
+    root.appendChild(h('div', { class: 'v5x-rref-fallback' }, [
+      h('span', { class: 'v5x-rref-fallback-lbl', text: '关联更新锚点：' }, [], d),
+      h('div', { class: 'v5x-rref-anchor-chips' }, rawAnchors.map((anc) =>
+        h('a', {
+          class: 'v5x-rref-jump v5x-ck-zoom-allowed',
+          href: buildChangelogCommsHref(anc),
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          dataset: { rrefJump: anc },
+          text: `#${anc} ↗`,
+        }, [], d),
+      ), d),
+    ], d))
+  } else {
+    root.appendChild(h('div', { class: 'v5x-rref-fallback' }, [
+      h('span', { class: 'v5x-rref-fallback-lbl', text: '更新条目正文已归档，请点击右上角前往完整更新日志查阅。' }, [], d),
+    ], d))
+  }
+
+  return root
+}
+
 // ---- Protocol Markdown Block + Main Dispatcher + Lightbox -----------------------------------------------
 
 function renderMarkdownBlock(block, renderState, d) {
@@ -458,6 +584,7 @@ export function renderCommsRichBlock(block, { doc = null, state = null, threadSt
     case 'action_gate': return renderActionGate(block, renderState, onAction, d)
     case 'quote_citation': return renderQuoteCitation(block, renderState, onAction, d)
     case 'iteration_dispatch': return renderIterationDispatch(block, renderState, onAction, d)
+    case 'release_ref': return renderReleaseRef(block, renderState, d)
     case 'markdown': return renderMarkdownBlock(block, renderState, d)
     default: return null
   }

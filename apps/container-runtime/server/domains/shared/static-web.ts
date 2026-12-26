@@ -194,7 +194,7 @@ function matchesVersionToken(reqVersion: string | null | undefined, digest: stri
   return clean === digest || clean === digest.slice(0, 16)
 }
 
-function sendCompressedResponse(
+export function sendCompressedResponse(
   payload: CachedCompressedPayload,
   contentType: string,
   cacheControl: string,
@@ -604,7 +604,7 @@ async function getOrLoadStaticAsset(resolvedFilePath: string): Promise<CachedSta
   return entry
 }
 
-async function tryGetStaticDigest(realWebDir: string, relPath: string): Promise<string | null> {
+export async function tryGetStaticDigest(realWebDir: string, relPath: string): Promise<string | null> {
   const candidate = path.join(realWebDir, relPath)
   if (!isWithinRoot(realWebDir, candidate)) return null
   try {

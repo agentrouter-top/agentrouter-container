@@ -1,4 +1,5 @@
 import { Pool, type PoolClient } from 'pg'
+import { seedDay1ReleasesWithQueryable, seededReleasePools } from './domains/releases/releases-seed.ts'
 
 export function createDatabasePool(databaseUrl: string): Pool {
   const envMax = Number(process.env.PG_POOL_MAX)
@@ -618,6 +619,45 @@ const SCHEMA_STATEMENTS: string[] = [
      ON platform_thread_messages (thread_id, seq ASC)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_thread_messages_idem
      ON platform_thread_messages (thread_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
+
+  `CREATE TABLE IF NOT EXISTS platform_releases (
+    id TEXT PRIMARY KEY,
+    version_tag TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    published_at TIMESTAMPTZ NOT NULL,
+    pr_number INTEGER,
+    build_hash TEXT,
+    items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status TEXT NOT NULL DEFAULT 'published'
+      CHECK (status IN ('draft', 'published', 'archived')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_releases_status_published
+     ON platform_releases (status, published_at DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_releases_pr
+     ON platform_releases (pr_number) WHERE pr_number IS NOT NULL`,
+
+  `CREATE TABLE IF NOT EXISTS signal_release_links (
+    id TEXT PRIMARY KEY,
+    release_id TEXT NOT NULL REFERENCES platform_releases(id) ON DELETE CASCADE,
+    anchor_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    signal_id TEXT NOT NULL,
+    thread_id TEXT,
+    feedback_id TEXT,
+    subject TEXT NOT NULL,
+    notified_message_id TEXT,
+    notified_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (release_id, signal_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_signal_release_links_release_subject
+     ON signal_release_links (release_id, subject)`,
+  `CREATE INDEX IF NOT EXISTS idx_signal_release_links_signal
+     ON signal_release_links (signal_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_signal_release_links_thread
+     ON signal_release_links (thread_id) WHERE thread_id IS NOT NULL`,
 ]
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {
@@ -627,7 +667,9 @@ export async function bootstrapSchema(pool: Pool): Promise<void> {
     for (const sql of SCHEMA_STATEMENTS) {
       await client.query(sql)
     }
+    await seedDay1ReleasesWithQueryable(client)
     await client.query('COMMIT')
+    seededReleasePools.add(pool)
   } catch (err) {
     await client.query('ROLLBACK')
     throw err

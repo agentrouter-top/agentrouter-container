@@ -82,6 +82,7 @@ export function renderAccountPopoverInto(
     onOpenIdentityDialog = null,
     onOpenBillingModal = null,
     onOpenAccountDrawer = null,
+    onOpenChangelogModal = null,
     onSignOut = null,
   } = {},
 ) {
@@ -201,6 +202,35 @@ export function renderAccountPopoverInto(
       ], d),
     )
   }
+
+  menuItems.push(
+    typeof onOpenChangelogModal === 'function'
+      ? h('button', {
+          id: 'v5-acct-link-changelog',
+          type: 'button',
+          class: 'v5-acct-menu-btn',
+          on: {
+            click: () => {
+              onClose?.()
+              onOpenChangelogModal({ source: 'account_popover' })
+            },
+          },
+        }, [
+          h('span', { text: '更新日志' }, [], d),
+          h('span', { class: 'v5-acct-arrow', text: '→' }, [], d),
+        ], d)
+      : h('a', {
+          id: 'v5-acct-link-changelog',
+          class: 'v5-acct-menu-btn v5-acct-menu-link',
+          href: '/changelog',
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          on: { click: () => onClose?.() },
+        }, [
+          h('span', { text: '更新日志' }, [], d),
+          h('span', { class: 'v5-acct-arrow', text: '↗' }, [], d),
+        ], d),
+  )
 
   if (authenticated) {
     menuItems.push(

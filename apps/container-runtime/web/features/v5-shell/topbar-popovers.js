@@ -11,6 +11,8 @@ import {
   state,
 } from '../../modules/state.js'
 import { renderAccountPopoverInto } from './account-popover.js'
+import { createChangelogModalController } from './changelog-modal.js'
+import { createUpdatePillController } from './update-pill.js'
 import {
   clearEl,
   createBellSvg,
@@ -52,6 +54,7 @@ export function createTopbarPopoversController({
   toastHostEl = null,
   doc = null,
   win = null,
+  fetchImpl = null,
   commerceKit = null,
   onReturnStorefront = null,
   onOpenVersions = null,
@@ -75,10 +78,30 @@ export function createTopbarPopoversController({
   let toastStartedAt = 0
   let availableUpdateHash = null
   let dismissedUpdateHash = null
-  let lastAnimatedUpdateHash = null
   let commsUnreadCount = Math.max(0, Number(state.platformCommsUnreadCount || 0) || 0)
   let hasExplicitCommsUnread = false
   let lastTopbarSig = ''
+
+  const changelogModal = createChangelogModalController({
+    doc,
+    win,
+    fetchImpl,
+    onShowToast,
+  })
+
+  function openChangelogModal(openOpts = {}) {
+    closePopovers()
+    return changelogModal.open(openOpts)
+  }
+
+  const updatePill = createUpdatePillController({
+    doc,
+    win,
+    fetchImpl,
+    onReloadForUpdate,
+    onOpenChangelogModal: (openOpts) => void openChangelogModal(openOpts),
+    onDismiss: () => dismissUpdate(),
+  })
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -113,7 +136,12 @@ export function createTopbarPopoversController({
   }
 
   function handleGlobalKeydown(e) {
-    if (e.key === 'Escape' && (accountOpen || notifyOpen)) {
+    if (e.key !== 'Escape') return
+    if (updatePill.isPreviewOpen()) {
+      e.preventDefault?.()
+      updatePill.closePreviewImmediate()
+    }
+    if (accountOpen || notifyOpen) {
       e.preventDefault?.()
       closePopovers()
     }
@@ -180,73 +208,8 @@ export function createTopbarPopoversController({
     const d = getDoc()
     const target = slotEl || d?.getElementById?.('v5-topbar-update-slot')
     if (!d || !target) return
-    clearEl(target)
-
     const hash = resolveEffectiveUpdateHash()
-    if (!hash || hash === dismissedUpdateHash) {
-      target.dataset.updateState = 'hidden'
-      delete target.dataset.latestBuildHash
-      return
-    }
-
-    const shouldAnimate = lastAnimatedUpdateHash !== hash
-    lastAnimatedUpdateHash = hash
-    target.dataset.updateState = 'available'
-    target.dataset.latestBuildHash = hash
-
-    const stage = h(
-      'div',
-      {
-        id: 'v5-u1-update-stage',
-        class: `v5-u1-stage${shouldAnimate ? ' is-entering' : ''}`,
-        role: 'status',
-        'aria-live': 'polite',
-        dataset: { u1Variant: 'A', latestBuildHash: hash },
-      },
-      [
-        h('div', { class: 'v5-u1-pill-a', dataset: { u1Body: 'A' } }, [
-          h('span', { class: 'v5-u1-a-dot', 'aria-hidden': 'true' }, [], d),
-          h('span', { class: 'v5-u1-a-label', text: '发现新版本' }, [], d),
-          h('button', {
-            id: 'v5-u1-update-btn',
-            type: 'button',
-            class: 'v5-u1-a-btn',
-            text: '更新',
-            on: {
-              click: (e) => {
-                e?.stopPropagation?.()
-                if (typeof onReloadForUpdate === 'function') {
-                  onReloadForUpdate({ latestBuildHash: hash })
-                } else {
-                  getWin()?.location?.reload?.()
-                }
-              },
-            },
-          }, [], d),
-          h('button', {
-            id: 'v5-u1-dismiss-btn',
-            type: 'button',
-            class: 'v5-u1-a-close',
-            'aria-label': '稍后提醒',
-            title: '稍后提醒',
-            text: '×',
-            on: {
-              click: (e) => {
-                e?.stopPropagation?.()
-                dismissUpdate()
-              },
-            },
-          }, [], d),
-        ], d),
-        h('div', { class: 'v5-u1-tooltip', role: 'tooltip' }, [
-          h('span', { class: 'v5-u1-tooltip-dot', 'aria-hidden': 'true' }, [], d),
-          h('span', { text: '草稿与排队消息均完整保留' }, [], d),
-          h('span', { class: 'v5-u1-tooltip-muted', text: '· 0.2 秒无损切换' }, [], d),
-        ], d),
-      ],
-      d,
-    )
-    target.appendChild(stage)
+    updatePill.renderInto(target, hash && hash !== dismissedUpdateHash ? hash : null)
   }
 
   function showUpdateAvailable(detail = {}) {
@@ -280,6 +243,10 @@ export function createTopbarPopoversController({
     hasExplicitCommsUnread = true
     commsUnreadCount = normalized
     renderTopbar()
+  }
+
+  function handleOpenChangelogEvent(evt) {
+    void openChangelogModal(evt?.detail || {})
   }
 
   function handleCommsUnreadEvent(evt) {
@@ -560,6 +527,7 @@ export function createTopbarPopoversController({
       onOpenIdentityDialog,
       onOpenBillingModal,
       onOpenAccountDrawer,
+      onOpenChangelogModal: (openOpts) => void openChangelogModal(openOpts),
       onSignOut,
     })
   }
@@ -675,6 +643,7 @@ export function createTopbarPopoversController({
     getDoc()?.addEventListener?.('click', handleGlobalClick)
     getWin()?.addEventListener?.('xuzhang:cross-project-notify', handleCrossNotifyEvent)
     getWin()?.addEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
+    getWin()?.addEventListener?.('xuzhang:open-changelog-modal', handleOpenChangelogEvent)
     getWin()?.addEventListener?.('xuzhang:comms-unread-change', handleCommsUnreadEvent)
   }
 
@@ -683,6 +652,7 @@ export function createTopbarPopoversController({
     getDoc()?.removeEventListener?.('click', handleGlobalClick)
     getWin()?.removeEventListener?.('xuzhang:cross-project-notify', handleCrossNotifyEvent)
     getWin()?.removeEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
+    getWin()?.removeEventListener?.('xuzhang:open-changelog-modal', handleOpenChangelogEvent)
     getWin()?.removeEventListener?.('xuzhang:comms-unread-change', handleCommsUnreadEvent)
     clearToastTimer()
   }
@@ -710,12 +680,16 @@ export function createTopbarPopoversController({
       const hash = resolveEffectiveUpdateHash()
       return {
         visible: Boolean(hash && hash !== dismissedUpdateHash),
+        previewOpen: updatePill.isPreviewOpen(),
         latestBuildHash: hash,
         dismissedBuildHash: dismissedUpdateHash,
       }
     },
+    openChangelogModal,
+    closeChangelogModal: () => changelogModal.close(),
+    changelogModal,
     isAccountOpen: () => accountOpen,
     isNotifyOpen: () => notifyOpen,
-    destroy: () => { unbind(); closePopovers(); dismissCrossToast() },
+    destroy: () => { unbind(); updatePill.destroy(); changelogModal.destroy(); closePopovers(); dismissCrossToast() },
   }
 }

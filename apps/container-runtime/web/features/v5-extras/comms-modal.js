@@ -387,6 +387,11 @@ export function createCommsModalController({
       else getWin()?.location?.reload?.()
       return
     }
+    if (evt.action === 'gate_followup') {
+      composerInstance?.focus?.()
+      onShowToast?.('请在下方反馈输入框继续补充问题细节', 'info')
+      return
+    }
     if (submittingReply) return
 
     if (evt.action === 'rate') {
@@ -419,9 +424,12 @@ export function createCommsModalController({
     } else if (evt.action === 'gate_verdict') {
       const b = evt.block
       const verdict = evt.verdict === 'changes_requested' ? 'changes_requested' : 'accepted'
+      const gateTitle = b?.title || b?.prompt || '修复验收'
+      const rawItems = Array.isArray(evt.items) ? evt.items : Array.isArray(b?.items) ? b.items : []
+      const safeItems = rawItems.length > 0 ? rawItems : [{ id: 'verified', label: gateTitle, checked: verdict === 'accepted' }]
       await sendThreadReply(thread, {
-        body: verdict === 'accepted' ? `已验收确认：${b?.title || '本次修复已解决'}` : `验收反馈：${b?.title || '当前仍有问题，需继续补充'}`,
-        richBlocks: [{ type: 'acceptance_check', id: b?.id || 'acc_reply', title: b?.title || '修复验收', ...(b?.releaseRef ? { releaseRef: b.releaseRef } : {}), items: Array.isArray(evt.items) ? evt.items : b?.items || [], verdict }],
+        body: verdict === 'accepted' ? `已验收确认：${b?.title || b?.prompt || '本次修复已解决'}` : `验收反馈：${b?.title || b?.prompt || '当前仍有问题，需继续补充'}`,
+        richBlocks: [{ type: 'acceptance_check', id: b?.id || 'acc_reply', title: gateTitle, ...(b?.releaseRef ? { releaseRef: b.releaseRef } : {}), items: safeItems, verdict }],
         ...(verdict === 'accepted' && getUser().isExplicitOperator ? { threadStatus: 'resolved' } : {}),
         mutateLocalBlock: () => { if (b) { b.verdict = verdict; b.settled = true } },
       })
