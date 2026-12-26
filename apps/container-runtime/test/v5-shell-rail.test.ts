@@ -75,6 +75,8 @@ class MiniElement {
   multiple = false
   focused = false
   scrollTop = 0
+  scrollWidth = 0
+  clientWidth = 0
   attributes = new Map<string, string>()
   dataset: Record<string, string> = {}
   style: Record<string, string> = {}
@@ -1129,6 +1131,262 @@ describe('XuZhang V5 FE-1 Shell, IdentityDialog, Dual-Space Rail, Personal Space
       const psLooseLeaf = env.doc.querySelector('[data-personal-file-id="ps_loose"]')!
       expect(psLooseLeaf.classList.contains('v5-tree-leaf-btn')).toBe(true)
       expect(psLooseLeaf.querySelector('.v5-tree-file-ico')).toBeTruthy()
+
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('8. Fixes left rail full-height layout & 356-file nested tree accessibility without losing lower folders, with full native titles & truncated-only porcelain hover tooltip (fbk_95fbefe61c5b + fbk_067edec7ae93)', async () => {
+    const css = await readFile(path.join(WEB_DIR, 'styles', 'features', 'v5-shell', 'index.css'), 'utf8')
+    expect(css).toContain('.v5-shell-rail-host {')
+    expect(css).toContain('height: 100%;')
+    expect(css).toContain('.v5-rail-body { flex: 1 1 0%; min-height: 0; overflow-y: auto;')
+    expect(css).toContain('.v5-rail-hover-tip')
+
+    const env = createV5TestEnv()
+    resetState()
+
+    const files356: Array<{ id: string; area: string; path: string; filename: string }> = [
+      { id: 'f_readme', area: 'working', path: 'README.md', filename: 'README.md' },
+      { id: 'f_deliv_1', area: 'deliverables', path: '正式交付/技术方案总稿_v2.4.docx', filename: '技术方案总稿_v2.4.docx' },
+    ]
+    let seq = 1
+    for (let i = 1; i <= 120; i += 1) {
+      files356.push({
+        id: `f_ctrl_${seq++}`,
+        area: 'inputs',
+        path: `参考资料/管控指引/附录${i}：南方电网公司网络安全审查工作指引（2025年版第${i}号文）.doc`,
+        filename: `附录${i}：南方电网公司网络安全审查工作指引（2025年版第${i}号文）.doc`,
+      })
+    }
+    for (let i = 1; i <= 120; i += 1) {
+      files356.push({
+        id: `f_perf_${seq++}`,
+        area: 'inputs',
+        path: `参考资料/业绩材料/典型业绩证明材料_${String(i).padStart(3, '0')}.pdf`,
+        filename: `典型业绩证明材料_${String(i).padStart(3, '0')}.pdf`,
+      })
+    }
+    for (let i = 1; i <= 114; i += 1) {
+      files356.push({
+        id: `f_bid_${seq++}`,
+        area: 'inputs',
+        path: `招标文件原件/评标办法补充澄清函_${String(i).padStart(3, '0')}.pdf`,
+        filename: `评标办法补充澄清函_${String(i).padStart(3, '0')}.pdf`,
+      })
+    }
+    expect(files356).toHaveLength(356)
+
+    const repo = { id: 'prj_356', title: '356份多目录大型工程仓库', latestVersion: 'v2.4', status: 'in_progress' }
+    state.projects = [repo]
+    syncChatAndPreviewProject({ project: repo, files: files356 })
+
+    try {
+      const shell = createV5ShellController({}, { doc: env.doc, win: env.win })
+      shell.mount()
+
+      // Expand every folder and subfolder -> all 356 files (README + 355 files) render cleanly with zero 60-item cutoff!
+      env.doc.querySelector('[data-folder="参考资料"]')?.click()
+      env.doc.querySelector('[data-folder="参考资料/管控指引"]')?.click()
+      env.doc.querySelector('[data-folder="参考资料/业绩材料"]')?.click()
+      env.doc.querySelector('[data-folder="招标文件原件"]')?.click()
+
+      const leafBtns = env.doc.querySelectorAll('.v5-tree-leaf-btn')
+      expect(leafBtns).toHaveLength(356)
+
+      // Very last file in bottom-most folder is rendered with rich full-path native title
+      const lastFileBtn = env.doc.querySelector('[data-file-id="f_bid_354"]')!
+      expect(lastFileBtn).toBeTruthy()
+      expect(lastFileBtn.classList.contains('v5-tree-item-btn')).toBe(true)
+      expect(lastFileBtn.getAttribute('title')).toBe('招标文件原件 / 评标办法补充澄清函_114.pdf')
+
+      // Long Chinese filename has rich native title AND triggers porcelain hover tooltip ONLY when truncated
+      const longFileBtn = env.doc.querySelector('[data-file-id="f_ctrl_1"]')!
+      expect(longFileBtn.getAttribute('title')).toBe(
+        '参考资料 / 管控指引 / 附录1：南方电网公司网络安全审查工作指引（2025年版第1号文）.doc',
+      )
+      const labelSpan = longFileBtn.querySelector('.v5-tree-fname')!
+
+      // Not truncated -> tooltip stays hidden
+      labelSpan.scrollWidth = 140
+      labelSpan.clientWidth = 140
+      expect(shell.railTooltip.showForButton(longFileBtn)).toBe(false)
+
+      // Truncated (scrollWidth > clientWidth) -> solid-porcelain floating tooltip opens with full filename + path!
+      labelSpan.scrollWidth = 420
+      labelSpan.clientWidth = 148
+      expect(shell.railTooltip.showForButton(longFileBtn)).toBe(true)
+      const tipEl = env.doc.getElementById('v5-rail-hover-tip')!
+      expect(tipEl).toBeTruthy()
+      expect(tipEl.classList.contains('is-hidden')).toBe(false)
+      expect(tipEl.textContent).toContain('附录1：南方电网公司网络安全审查工作指引（2025年版第1号文）.doc')
+      expect(tipEl.textContent).toContain('参考资料 / 管控指引')
+
+      // Hide cleanly on hide()
+      shell.railTooltip.hide()
+      expect(tipEl.classList.contains('is-hidden')).toBe(true)
+
+      // Overflow cap (> 250 direct files in a single folder) shows explicit inline `+ 显示其余 N 份文件` control
+      const hugeFiles = Array.from({ length: 265 }, (_, i) => ({
+        id: `fh_${i + 1}`,
+        area: 'inputs',
+        path: `超大目录/文件_${String(i + 1).padStart(3, '0')}.pdf`,
+        filename: `文件_${String(i + 1).padStart(3, '0')}.pdf`,
+      }))
+      syncChatAndPreviewProject({ project: repo, files: hugeFiles })
+      shell.sync()
+      env.doc.querySelector('[data-folder="超大目录"]')?.click()
+      const moreBtn = env.doc.querySelector('.v5-tree-more-btn')!
+      expect(moreBtn).toBeTruthy()
+      expect(moreBtn.textContent).toBe('+ 显示其余 15 份文件')
+      moreBtn.click()
+      expect(env.doc.querySelectorAll('[data-folder-children="超大目录"] .v5-tree-leaf-btn')).toHaveLength(265)
+
+      shell.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('9. Powers draggable split-pane column resizers with clamping, localStorage persistence, resize events, and double-click reset (fbk_067edec7ae93)', () => {
+    const env = createV5TestEnv()
+    resetState()
+
+    const storageMap = new Map<string, string>()
+    env.win.localStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, String(v)) },
+      removeItem: (k: string) => { storageMap.delete(k) },
+    }
+    const mountsEl = env.doc.getElementById('v5-workroom-mounts')!
+    mountsEl.getBoundingClientRect = () => ({ top: 0, bottom: 900, left: 0, right: 1440, width: 1440, height: 900 })
+
+    try {
+      const shell = createV5ShellController({}, { doc: env.doc, win: env.win })
+      shell.mount()
+
+      const canvasBody = env.doc.getElementById('v5-shell-canvas-body')!
+      const railResizer = env.doc.getElementById('v5-rail-resizer')!
+      const mainResizer = env.doc.getElementById('v5-main-resizer')!
+      expect(railResizer).toBeTruthy()
+      expect(mainResizer).toBeTruthy()
+      expect(railResizer.classList.contains('is-rail-resizer')).toBe(true)
+      expect(mainResizer.classList.contains('is-main-resizer')).toBe(true)
+
+      // Drag Resizer 1 (Left Rail <-> Center Canvas): clamps cleanly to [168, 420]
+      railResizer.dispatchEvent('pointerdown', { button: 0, pointerId: 1, clientX: 212 })
+      railResizer.dispatchEvent('pointermove', { pointerId: 1, clientX: 332 })
+      railResizer.dispatchEvent('pointerup', { pointerId: 1, clientX: 332 })
+      expect(canvasBody.style['--v5-rail-w']).toBe('332px')
+      expect(mountsEl.style['--v5-rail-w']).toBe('332px')
+
+      // Upper clamp at 420px
+      railResizer.dispatchEvent('pointerdown', { button: 0, pointerId: 2, clientX: 332 })
+      railResizer.dispatchEvent('pointermove', { pointerId: 2, clientX: 900 })
+      railResizer.dispatchEvent('pointerup', { pointerId: 2, clientX: 900 })
+      expect(canvasBody.style['--v5-rail-w']).toBe('420px')
+
+      // Lower clamp at 168px
+      railResizer.dispatchEvent('pointerdown', { button: 0, pointerId: 3, clientX: 420 })
+      railResizer.dispatchEvent('pointermove', { pointerId: 3, clientX: 10 })
+      railResizer.dispatchEvent('pointerup', { pointerId: 3, clientX: 10 })
+      expect(canvasBody.style['--v5-rail-w']).toBe('168px')
+      expect(JSON.parse(storageMap.get('xuzhang_v5_layout_widths_v1') || '{}').railWidthPx).toBe(168)
+
+      // Drag Resizer 2 (Left Canvas <-> Right Chat): clamps cleanly to [30%, 56%]
+      mainResizer.dispatchEvent('pointerdown', { button: 0, pointerId: 4, clientX: 864 })
+      mainResizer.dispatchEvent('pointermove', { pointerId: 4, clientX: 720 })
+      mainResizer.dispatchEvent('pointerup', { pointerId: 4, clientX: 720 })
+      expect(mountsEl.style['--v5-right-col-pct']).toBe('50%')
+      expect(JSON.parse(storageMap.get('xuzhang_v5_layout_widths_v1') || '{}').rightColPct).toBe(50)
+
+      // Upper clamp at 56% & lower clamp at 30%
+      mainResizer.dispatchEvent('pointerdown', { button: 0, pointerId: 5, clientX: 720 })
+      mainResizer.dispatchEvent('pointermove', { pointerId: 5, clientX: 200 })
+      mainResizer.dispatchEvent('pointerup', { pointerId: 5, clientX: 200 })
+      expect(mountsEl.style['--v5-right-col-pct']).toBe('56%')
+
+      mainResizer.dispatchEvent('pointerdown', { button: 0, pointerId: 6, clientX: 600 })
+      mainResizer.dispatchEvent('pointermove', { pointerId: 6, clientX: 1350 })
+      mainResizer.dispatchEvent('pointerup', { pointerId: 6, clientX: 1350 })
+      expect(mountsEl.style['--v5-right-col-pct']).toBe('30%')
+
+      // Dispatched window resize events for A4/PDF re-fitting
+      expect(env.dispatchedEvents.some((e) => e.type === 'resize')).toBe(true)
+
+      // Fresh mount hydrates persisted widths from localStorage
+      shell.destroy()
+      const shell2 = createV5ShellController({}, { doc: env.doc, win: env.win })
+      shell2.mount()
+      expect(mountsEl.style['--v5-rail-w']).toBe('168px')
+      expect(mountsEl.style['--v5-right-col-pct']).toBe('30%')
+
+      // Double-click resets both resizers cleanly to default (212px/196px & 60%/40%)
+      env.doc.getElementById('v5-rail-resizer')?.dispatchEvent('dblclick')
+      env.doc.getElementById('v5-main-resizer')?.dispatchEvent('dblclick')
+      expect(mountsEl.style['--v5-rail-w']).toBeUndefined()
+      expect(mountsEl.style['--v5-right-col-pct']).toBeUndefined()
+      expect(JSON.parse(storageMap.get('xuzhang_v5_layout_widths_v1') || '{}')).toEqual({
+        railWidthPx: null,
+        rightColPct: null,
+      })
+
+      shell2.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('10. Renders U1-A center topbar update pill inside #v5-topbar-update-slot on xuzhang:app-update-available, triggers reload on 更新, and dismisses cleanly on ×', () => {
+    const env = createV5TestEnv()
+    resetState()
+
+    const reloadSpy = vi.fn()
+    ;(env.win.location as unknown as { reload?: () => void }).reload = reloadSpy
+
+    try {
+      const shell = createV5ShellController({}, { doc: env.doc, win: env.win })
+      shell.mount()
+
+      // Slot is ALWAYS present in #v5-topbar even when no update is available
+      const slot = env.doc.getElementById('v5-topbar-update-slot')!
+      expect(slot).toBeTruthy()
+      expect(slot.dataset.updateState).toBe('hidden')
+      expect(env.doc.getElementById('v5-u1-update-stage')).toBeNull()
+
+      // Dispatching xuzhang:app-update-available renders exact U1-A pill + porcelain hover tooltip
+      env.win.dispatchEvent({
+        type: 'xuzhang:app-update-available',
+        detail: { latestBuildHash: 'hash_v25_alpha' },
+      })
+      const stage = env.doc.getElementById('v5-u1-update-stage')!
+      expect(stage).toBeTruthy()
+      expect(stage.dataset.u1Variant).toBe('A')
+      expect(stage.dataset.latestBuildHash).toBe('hash_v25_alpha')
+      expect(stage.textContent).toContain('发现新版本')
+      expect(stage.textContent).toContain('更新')
+      expect(stage.textContent).toContain('草稿与排队消息均完整保留')
+      expect(stage.textContent).toContain('0.2 秒无损切换')
+
+      // Clicking `更新` triggers window.location.reload()
+      env.doc.getElementById('v5-u1-update-btn')?.click()
+      expect(reloadSpy).toHaveBeenCalledTimes(1)
+
+      // Clicking `×` dismisses cleanly for this build hash (and stays dismissed across shell.sync)
+      env.doc.getElementById('v5-u1-dismiss-btn')?.click()
+      expect(env.doc.getElementById('v5-u1-update-stage')).toBeNull()
+      expect(env.doc.getElementById('v5-topbar-update-slot')?.dataset.updateState).toBe('hidden')
+      shell.sync()
+      expect(env.doc.getElementById('v5-u1-update-stage')).toBeNull()
+
+      // A newer build hash re-opens the U1-A pill cleanly
+      env.win.dispatchEvent({
+        type: 'xuzhang:app-update-available',
+        detail: { latestBuildHash: 'hash_v26_beta' },
+      })
+      expect(env.doc.getElementById('v5-u1-update-stage')?.dataset.latestBuildHash).toBe('hash_v26_beta')
 
       shell.destroy()
     } finally {

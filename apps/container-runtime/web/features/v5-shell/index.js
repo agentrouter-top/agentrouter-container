@@ -22,7 +22,9 @@ import { createDeliveryCloseoutController } from './delivery-closeout.js'
 import { clearEl, h, resolveDoc, resolveWin } from './dom-utils.js'
 import { createDualSpaceRailController } from './dual-space-rail.js'
 import { createIdentityDialogController } from './identity-dialog.js'
+import { createV5LayoutResizersController } from './layout-resizers.js'
 import { createPersonalSpaceViewController } from './personal-space-view.js'
+import { createRailHoverTooltipController } from './rail-tooltip.js'
 import { createTopbarPopoversController } from './topbar-popovers.js'
 
 function isV5ShellEligibleRecipe(definition) {
@@ -480,6 +482,20 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     },
     onSignOut: handleSignOut,
     onShowToast: (msg, tone, ms) => ctx.showToast?.(msg, tone, ms),
+    onReloadForUpdate: opts.onReloadForUpdate || null,
+  })
+
+  // 7. Draggable Split-Pane Resizers + Truncated Filename Porcelain Hover Tooltip
+  const layoutResizers = createV5LayoutResizersController({
+    doc: docOverride,
+    win: winOverride,
+    mountsContainerEl: mounts.mountsContainerEl,
+    railHostEl,
+  })
+  const railTooltip = createRailHoverTooltipController({
+    railHostEl,
+    doc: docOverride,
+    win: winOverride,
   })
 
   function shouldRenderShellViewport() {
@@ -529,6 +545,8 @@ export function createV5ShellController(ctx = {}, opts = {}) {
 
     topbarPopovers.sync()
     dualSpaceRail.sync()
+    layoutResizers.sync()
+    railTooltip.hide()
     renderLeftViewport()
   }
 
@@ -541,6 +559,8 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     mounted = true
     topbarPopovers.bind()
     personalSpaceView.bindDropVeil()
+    layoutResizers.mount()
+    railTooltip.bind()
     const w = getWin()
     w?.addEventListener?.('xuzhang:preview-space-change', handleWindowSyncEvent)
     w?.addEventListener?.('xuzhang:canvas-focus', handleWindowSyncEvent)
@@ -560,6 +580,8 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     personalSpaceView.destroy()
     identityDialog.destroy()
     confirmPopover.destroy()
+    layoutResizers.destroy()
+    railTooltip.destroy()
   }
 
   const controller = {
@@ -616,6 +638,8 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     dualSpaceRail,
     personalSpaceView,
     deliveryCloseout,
+    layoutResizers,
+    railTooltip,
   }
 
   const w = getWin()

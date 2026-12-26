@@ -172,6 +172,9 @@ describe('XuZhang V5 Full Integration (FE-1..FE-5 + /share/:token SPA fallback)'
 
     const integrationCss = await readFile(path.join(WEB_DIR, 'styles/features/v5-integration.css'), 'utf8')
     expect(integrationCss).not.toContain('backdrop-filter')
+    expect(integrationCss).toContain('minmax(0, calc(100% - var(--v5-right-col-pct, 40%))) minmax(320px, var(--v5-right-col-pct, 40%))')
+    expect(integrationCss).toContain('.v5-split-resizer.is-rail-resizer')
+    expect(integrationCss).toContain('.v5-split-resizer.is-main-resizer')
     expect(integrationCss).toContain('#app.v5-shell-active > .studio-topbar')
     expect(integrationCss).toContain('#app.v5-shell-active > #quota-banner')
     expect(integrationCss).toContain('#app.v5-shell-active > #workroom-banner')

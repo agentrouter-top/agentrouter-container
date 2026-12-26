@@ -32,7 +32,18 @@ import {
 
 export { buildPersonalFolderTreeNodes, filterPersonalSpaceData, filterRepoTreeNodes, groupRepoFilesForTree }
 
-const TREE_LEAF_PAGE_LIMIT = 60
+const TREE_LEAF_PAGE_LIMIT = 250
+
+function formatTooltipPath(rawPath, fallbackName = '') {
+  const clean = String(rawPath || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/^(?:inputs|deliverables|working)\//i, '')
+    .trim()
+  const parts = clean.split('/').filter(Boolean)
+  if (parts.length > 0) return parts.join(' / ')
+  return String(fallbackName || '').trim()
+}
 
 function subtreeContainsFile(folderNode, targetFileId) {
   if (!targetFileId || !folderNode) return false
@@ -239,15 +250,16 @@ export function createDualSpaceRailController({
       const isActive = repo.id === activePreviewId
       const hasUpdateDot = Boolean(state.previewUpdatedProjectIds?.[repo.id])
 
+      const repoTitleText = repo.title || '未命名工程'
       const repoBtn = h('button', {
         type: 'button',
         class: 'v5-repo-btn',
-        dataset: { repoId: repo.id },
-        title: repo.title || '未命名工程',
+        dataset: { repoId: repo.id, fullTooltip: repoTitleText },
+        title: repoTitleText,
         on: { click: () => onSelectRepo?.(repo.id) },
       }, [
         h('span', { class: `v5-repo-dot ${isActive ? 'is-filled' : hasUpdateDot ? 'is-updated' : 'is-hollow'}`, 'aria-hidden': 'true' }, [], d),
-        h('span', { class: 'v5-repo-name', text: repo.title || '未命名工程' }, [], d),
+        h('span', { class: 'v5-repo-name', text: repoTitleText }, [], d),
       ], d)
 
       const archiveBtn = h('button', {
@@ -283,7 +295,7 @@ export function createDualSpaceRailController({
             type: 'button',
             class: `v5-tree-item-btn v5-tree-leaf-btn is-readme${state.activeLeftTab === 'brief' ? ' is-active' : ''}`,
             role: 'treeitem',
-            dataset: { treeNode: 'readme' },
+            dataset: { treeNode: 'readme', fullTooltip: '项目简报 · README.md' },
             title: '项目简报 · README.md',
             on: { click: () => onSelectLeftTab?.('brief') },
           }, [
@@ -313,12 +325,18 @@ export function createDualSpaceRailController({
         const renderRepoFolderBranch = (folderNode, depth = 0) => {
           const stateKey = `${repoKeyPrefix}${folderNode.path}`
           const isExpanded = isRepoFolderExpanded(folderNode)
+          const folderTooltip = formatTooltipPath(folderNode.path, folderNode.name)
           const folderBtn = h('button', {
             type: 'button',
             class: `v5-tree-item-btn v5-tree-folder-btn${depth > 0 ? ' is-subfolder' : ''}${isExpanded ? ' is-expanded' : ''}`,
             'aria-expanded': String(isExpanded),
-            dataset: { folder: folderNode.path, folderName: folderNode.name, depth: String(depth) },
-            title: folderNode.path,
+            dataset: {
+              folder: folderNode.path,
+              folderName: folderNode.name,
+              depth: String(depth),
+              fullTooltip: folderTooltip,
+            },
+            title: folderTooltip,
             on: {
               click: (e) => {
                 e.stopPropagation?.()
@@ -351,14 +369,15 @@ export function createDualSpaceRailController({
 
             for (const f of visibleFiles) {
               const displayName = f.filename || String(f.path || '').split('/').pop() || f.id
+              const fileTooltip = formatTooltipPath(f.path || `${folderNode.path}/${displayName}`, displayName)
               const isFileActive = state.activeLeftTab === 'doc' && activeFileId && activeFileId === f.id
               nestedEls.push(
                 h('button', {
                   type: 'button',
-                  class: `v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
+                  class: `v5-tree-item-btn v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
                   role: 'treeitem',
-                  dataset: { fileId: f.id, depth: String(depth + 1) },
-                  title: f.path || displayName,
+                  dataset: { fileId: f.id, depth: String(depth + 1), fullTooltip: fileTooltip },
+                  title: fileTooltip,
                   on: {
                     click: (e) => {
                       e.stopPropagation?.()
@@ -380,7 +399,7 @@ export function createDualSpaceRailController({
                 h('button', {
                   type: 'button',
                   class: 'v5-tree-more-btn',
-                  text: `+ 展开其余 ${remain} 份文件`,
+                  text: `+ 显示其余 ${remain} 份文件`,
                   on: {
                     click: (e) => {
                       e.stopPropagation?.()
@@ -491,6 +510,8 @@ export function createDualSpaceRailController({
     const renderPersonalFolderBranch = (folderNode, depth = 0) => {
       const isExpanded = isPersonalFolderExpanded(folderNode, depth)
       const isSelected = depth === 0 && activePersonalFolder === folderNode.folderKey
+      const folderTooltip = formatTooltipPath(folderNode.path, folderNode.name)
+      const personalOverflowKey = `personal::${folderNode.path}`
 
       const folderBtn = h('button', {
         type: 'button',
@@ -501,8 +522,9 @@ export function createDualSpaceRailController({
           folder: folderNode.path,
           folderName: folderNode.name,
           depth: String(depth),
+          fullTooltip: folderTooltip,
         },
-        title: folderNode.path,
+        title: folderTooltip,
         on: {
           click: (e) => {
             e.stopPropagation?.()
@@ -535,16 +557,20 @@ export function createDualSpaceRailController({
         for (const sub of folderNode.folders || []) {
           nestedEls.push(renderPersonalFolderBranch(sub, depth + 1))
         }
-        for (const file of (folderNode.files || []).slice(0, TREE_LEAF_PAGE_LIMIT)) {
+        const files = folderNode.files || []
+        const showAll = expandedOverflowFolders.has(personalOverflowKey)
+        const visibleFiles = showAll ? files : files.slice(0, TREE_LEAF_PAGE_LIMIT)
+        for (const file of visibleFiles) {
           const displayName = file.filename || String(file.path || '').split('/').pop() || file.id
+          const fileTooltip = formatTooltipPath(file.path || `${folderNode.path}/${displayName}`, displayName)
           const isFileActive = Boolean(activePersonalFileId && activePersonalFileId === file.id)
           nestedEls.push(
             h('button', {
               type: 'button',
-              class: `v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
+              class: `v5-tree-item-btn v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
               role: 'treeitem',
-              dataset: { personalFileId: file.id, fileId: file.id, depth: String(depth + 1) },
-              title: file.path || displayName,
+              dataset: { personalFileId: file.id, fileId: file.id, depth: String(depth + 1), fullTooltip: fileTooltip },
+              title: fileTooltip,
               on: {
                 click: (e) => {
                   e.stopPropagation?.()
@@ -557,6 +583,23 @@ export function createDualSpaceRailController({
                 h('span', { class: 'v5-tree-fname', text: displayName }, [], d),
               ], d),
             ], d),
+          )
+        }
+        if (!showAll && files.length > TREE_LEAF_PAGE_LIMIT) {
+          const remain = files.length - TREE_LEAF_PAGE_LIMIT
+          nestedEls.push(
+            h('button', {
+              type: 'button',
+              class: 'v5-tree-more-btn',
+              text: `+ 显示其余 ${remain} 份文件`,
+              on: {
+                click: (e) => {
+                  e.stopPropagation?.()
+                  expandedOverflowFolders.add(personalOverflowKey)
+                  renderRail()
+                },
+              },
+            }, [], d),
           )
         }
 
@@ -589,13 +632,14 @@ export function createDualSpaceRailController({
     if (filtered.looseFiles.length > 0) {
       const looseEls = filtered.looseFiles.map((file) => {
         const displayName = file.filename || String(file.path || '').split('/').pop() || file.id
+        const fileTooltip = formatTooltipPath(file.path || displayName, displayName)
         const isFileActive = Boolean(activePersonalFileId && activePersonalFileId === file.id)
         return h('button', {
           type: 'button',
-          class: `v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
+          class: `v5-tree-item-btn v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
           role: 'treeitem',
-          dataset: { personalFileId: file.id, fileId: file.id },
-          title: file.path || displayName,
+          dataset: { personalFileId: file.id, fileId: file.id, fullTooltip: fileTooltip },
+          title: fileTooltip,
           on: {
             click: (e) => {
               e.stopPropagation?.()
