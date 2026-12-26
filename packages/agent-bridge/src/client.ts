@@ -668,6 +668,36 @@ export class AgentBridgeClient {
     }
   }
 
+  async downloadExternalRefFile(
+    projectId: string,
+    refId: string,
+    fileId: string,
+    expectedSha256?: string,
+  ): Promise<{ bytes: Uint8Array; sha256: string; contentType: string; readOnly: true }> {
+    const url = `${this.baseUrl}/api/bridge/v1/projects/${encodeURIComponent(projectId)}/external-refs/${encodeURIComponent(refId)}/files/${encodeURIComponent(fileId)}/content`
+    const response = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: this.headers(),
+    })
+    if (!response.ok) {
+      await this.throwHttpError(response)
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    this.recordTraffic(projectId, bytes.byteLength, 0)
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    if (expectedSha256 && sha256 !== expectedSha256.toLowerCase()) {
+      throw new Error(
+        `SHA-256 mismatch for external ref file ${refId}/${fileId}: expected ${expectedSha256}, got ${sha256}`,
+      )
+    }
+    return {
+      bytes,
+      sha256,
+      contentType: response.headers.get('content-type') ?? 'application/octet-stream',
+      readOnly: true,
+    }
+  }
+
   async uploadFile(projectId: string, input: UploadFileInput): Promise<UploadSandboxFileResponse> {
     const sha256 = createHash('sha256').update(input.data).digest('hex')
     const url = `${this.baseUrl}/api/bridge/v1/projects/${encodeURIComponent(projectId)}/sandbox/files`

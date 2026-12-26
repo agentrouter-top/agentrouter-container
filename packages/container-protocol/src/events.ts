@@ -235,6 +235,24 @@ export const CanvasActivityEventBodySchema = z.object({
 })
 export type CanvasActivityEventBody = z.infer<typeof CanvasActivityEventBodySchema>
 
+export const LIFECYCLE_BUCKETS = ['input', 'process', 'output', 'final'] as const
+export const LifecycleBucketSchema = z.enum(LIFECYCLE_BUCKETS)
+export type LifecycleBucket = z.infer<typeof LifecycleBucketSchema>
+
+export const FILE_UPDATED_OPERATIONS = [
+  'uploaded',
+  'replaced',
+  'rolled_back',
+  'renamed',
+  'moved',
+  'trashed',
+  'restored',
+  'external_mounted',
+  'external_unmounted',
+] as const
+export const FileUpdatedOperationSchema = z.enum(FILE_UPDATED_OPERATIONS)
+export type FileUpdatedOperation = z.infer<typeof FileUpdatedOperationSchema>
+
 export const FileUpdatedEventBodySchema = z.object({
   kind: z.literal('file_updated'),
   fileId: z.string().min(1).max(128),
@@ -248,6 +266,10 @@ export const FileUpdatedEventBodySchema = z.object({
   summary: z.string().max(1000).optional(),
   waveId: z.string().min(1).max(128).optional(),
   lane: EventLaneSchema.optional(),
+  operation: FileUpdatedOperationSchema.optional(),
+  lifecycleBucket: LifecycleBucketSchema.optional(),
+  versionNum: z.number().int().positive().optional(),
+  affectedFileIds: z.array(z.string().min(1)).max(200).optional(),
 })
 export type FileUpdatedEventBody = z.infer<typeof FileUpdatedEventBodySchema>
 
