@@ -287,6 +287,21 @@ export class ProjectsDomain {
         )
         const quotaBefore = quotaEval.quota
         if (!quotaEval.allowed) {
+          console.warn(
+            JSON.stringify({
+              event: 'active_project_limit_reached',
+              code: 'active_project_limit_reached',
+              status: 403,
+              subjectId: existing.subject,
+              projectId,
+              scope: 'active_projects',
+              action: 'unarchive',
+              current: quotaBefore.activeCount,
+              limit: quotaBefore.maxActiveProjects,
+              archivedCount: quotaBefore.archivedCount,
+              timestamp: new Date().toISOString(),
+            }),
+          )
           throw new HttpError(
             403,
             'active_project_limit_reached',
@@ -434,6 +449,20 @@ export class ProjectsDomain {
         )
         const quota = quotaEval.quota
         if (!quotaEval.allowed) {
+          console.warn(
+            JSON.stringify({
+              event: 'active_project_limit_reached',
+              code: 'active_project_limit_reached',
+              status: 403,
+              subjectId: subject,
+              scope: 'active_projects',
+              action: 'create',
+              current: quota.activeCount,
+              limit: quota.maxActiveProjects,
+              archivedCount: quota.archivedCount,
+              timestamp: new Date().toISOString(),
+            }),
+          )
           throw new HttpError(
             403,
             'active_project_limit_reached',

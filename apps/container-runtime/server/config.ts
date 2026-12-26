@@ -131,6 +131,7 @@ export interface AiAccessGateConfig {
   concurrentTurnLockEnabled: boolean
   inFlightTurnTtlSeconds: number
   dailyAccountTokenCap: number
+  paidDailyAccountTokenCap?: number
   dailyProjectTurnCap: number
   globalDailyTokenCap: number
 }
@@ -1144,6 +1145,7 @@ export function loadRuntimeConfig(
     concurrentTurnLockEnabled: concurrentLockEnv ?? aiGateMode !== 'open',
     inFlightTurnTtlSeconds,
     dailyAccountTokenCap: parseNonNegCap('DAILY_ACCOUNT_TOKEN_CAP', 0),
+    paidDailyAccountTokenCap: parseNonNegCap('PAID_DAILY_ACCOUNT_TOKEN_CAP', 0),
     dailyProjectTurnCap: parseNonNegCap('DAILY_PROJECT_TURN_CAP', 0),
     globalDailyTokenCap: parseNonNegCap('GLOBAL_DAILY_TOKEN_CAP', 0),
   }
