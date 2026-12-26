@@ -192,6 +192,17 @@ export function createV5Integration(ctx = {}, opts = {}) {
       return
     }
 
+    if (
+      state.activeSpace === 'repo' &&
+      currentCanvasState?.view === 'file' &&
+      Boolean(currentCanvasState?.file?.id) &&
+      currentCanvasState.file.id === state.activePreviewFile?.id &&
+      (tab === 'doc' || tab === 'brief')
+    ) {
+      lastCanvasLoadKey = desiredKey
+      return
+    }
+
     lastCanvasLoadKey = desiredKey
     if (tab === 'versions') {
       void canvas.openVersions?.(projectId)
@@ -420,6 +431,11 @@ export function createV5Integration(ctx = {}, opts = {}) {
     const detail = evt?.detail || {}
     if (detail.tab === 'file' && state.activeSpace === 'personal') {
       personalFilePreviewActive = true
+    } else if (detail.tab === 'file' && state.activeSpace === 'repo') {
+      const pid = detail.projectId || getPreviewProjectId() || getChatProjectId() || ''
+      const fid = detail.file?.id || ''
+      const tab = state.activeLeftTab || 'doc'
+      lastCanvasLoadKey = `${pid}:${tab}:${tab === 'doc' ? fid : ''}`
     } else if (detail.tab === 'personal') {
       personalFilePreviewActive = false
     } else if (detail.tab === 'brief' || detail.tab === 'doc' || detail.tab === 'versions') {

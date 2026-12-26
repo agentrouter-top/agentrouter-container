@@ -100,6 +100,12 @@ class MiniNode {
     for (const n of nodes) this.appendChild(n)
   }
 
+  remove() {
+    if (!this.parentNode) return
+    this.parentNode.childNodes = this.parentNode.childNodes.filter((n) => n !== this)
+    this.parentNode = null
+  }
+
   addEventListener(type: string, fn: (e?: unknown) => void) {
     const arr = this.listeners.get(type) ?? []
     arr.push(fn)
@@ -380,10 +386,13 @@ describe('P1: Dedicated ?standalone=preview Fast-Path', () => {
     }
 
     const openedFiles: Array<{ file: unknown; opts: unknown }> = []
-    const createCanvasController = vi.fn((opts: { skipAutoStandalone?: boolean }) => {
+    const createCanvasController = vi.fn((opts: { skipAutoStandalone?: boolean; viewportEl?: MiniNode }) => {
       expect(opts.skipAutoStandalone).toBe(true)
       return {
         openFile: vi.fn(async (file: unknown, openOpts: unknown) => {
+          const slot = new MiniNode('div')
+          slot.classList.add('v5-canvas-slot', 'is-active')
+          opts.viewportEl?.appendChild(slot)
           openedFiles.push({ file, opts: openOpts })
         }),
         openBrief: vi.fn(),
@@ -399,6 +408,10 @@ describe('P1: Dedicated ?standalone=preview Fast-Path', () => {
     })
 
     expect(res.ok).toBe(true)
+    // Boot skeleton sibling MUST be removed before v5Canvas mounts its slot (prevents 50/50 split!)
+    expect(nodes.viewport.childNodes).toHaveLength(1)
+    expect(nodes.viewport.childNodes[0]!.classList.contains('v5-canvas-slot')).toBe(true)
+    expect(nodes.viewport.querySelector('.v5-canvas-skeleton')).toBeNull()
     expect(called).toEqual(['listProjectFiles:prj_alpha'])
     expect(apiClient.getDefinition).not.toHaveBeenCalled()
     expect(apiClient.getMe).not.toHaveBeenCalled()
@@ -575,6 +588,97 @@ describe('P2: State-Preserving 更新 Reload Snapshot Save/Restore & 30s TTL', (
     expect(openBrief).not.toHaveBeenCalled()
     expect(desk.scrollTop).toBe(642)
     expect(nodes.streamMount.scrollTop).toBe(1185)
+  })
+
+  it('preserves non-A4 repo file viewer mode (view=file for .json/.pdf/.xlsx/.png) across 更新 reload and background v5Integration.sync()', async () => {
+    const { doc, nodes, register } = makeMiniDom()
+    const storage = makeMemoryStorage()
+
+    const slot = new MiniNode('div')
+    slot.classList.add('v5-canvas-slot', 'is-active')
+    const readerDesk = new MiniNode('div')
+    readerDesk.classList.add('v5-reader-desk')
+    readerDesk.scrollTop = 480
+    slot.appendChild(readerDesk)
+    nodes.viewport.appendChild(slot)
+
+    const shellViewportHost = new MiniNode('div')
+    shellViewportHost.id = 'v5-shell-viewport-host'
+    shellViewportHost.dataset.v5ViewportMode = 'yield'
+    shellViewportHost.classList.add('is-yielded')
+    register(shellViewportHost)
+    nodes.app.classList.add('v5-shell-active')
+    state.layer = 'workroom'
+
+    const jsonFile = { id: 'fil_json', filename: '报价参数清单.json', path: 'inputs/报价参数清单.json', mimeType: 'application/json' }
+    syncChatAndPreviewProject({ project: { id: 'prj_json', title: '报价工程' }, files: [jsonFile] })
+    state.activeSpace = 'repo'
+    // Mirrors real runtime: setActiveLeftTab('file') is rejected by state.js, so activeLeftTab stays 'doc' while canvas view is 'file'
+    state.activeLeftTab = 'doc'
+    state.activePreviewFile = jsonFile
+
+    const reload = vi.fn()
+    const win = {
+      location: { href: 'http://localhost/?project=prj_json', reload },
+      history: { replaceState: vi.fn() },
+      requestAnimationFrame: (cb: () => void) => cb(),
+    }
+
+    const baseNow = 1_700_000_000_000
+    const saved = reloadPreservingWorkspaceState({
+      state,
+      doc,
+      win,
+      storage,
+      canvas: { getState: () => ({ view: 'file', file: jsonFile }) },
+      now: baseNow,
+    })
+    expect(saved.activeCanvasView).toBe('file')
+    expect(saved.activeFileId).toBe('fil_json')
+    expect(saved.canvasScrollTop).toBe(480)
+
+    const consumed = consumeReloadRestoreSnapshot({ storage, now: baseNow + 1000 })
+    readerDesk.scrollTop = 0
+
+    let currentCanvasState: { view: string; file: unknown } = { view: 'brief', file: null }
+    const openFile = vi.fn(async (file: unknown) => {
+      currentCanvasState = { view: 'file', file }
+    })
+    const openRigidA4Doc = vi.fn(async (file: unknown) => {
+      currentCanvasState = { view: 'doc', file }
+    })
+    const openBrief = vi.fn(async () => {
+      currentCanvasState = { view: 'brief', file: null }
+    })
+    const mockCanvas = {
+      openFile,
+      openRigidA4Doc,
+      openBrief,
+      getState: () => currentCanvasState,
+    }
+    const integration = createV5Integration(
+      { workspaceCanvas: { getV5Canvas: () => mockCanvas }, v5Shell: { sync: vi.fn() }, v5Stream: { syncFromState: vi.fn() } },
+      { doc, win, exposeGlobal: false },
+    )
+
+    await applyReloadRestoreState({
+      snapshot: consumed,
+      ctx: { workspaceCanvas: { getV5Canvas: () => mockCanvas }, v5Integration: integration },
+      state,
+      doc,
+      win,
+    })
+
+    expect(openFile).toHaveBeenCalledTimes(1)
+    expect(openFile.mock.calls[0]?.[0]).toMatchObject({ id: 'fil_json' })
+    expect(openRigidA4Doc).not.toHaveBeenCalled()
+    expect(readerDesk.scrollTop).toBe(480)
+
+    // Subsequent background hydration sync() MUST NOT downgrade view='file' back into openRigidA4Doc/openBrief!
+    integration.sync()
+    expect(openRigidA4Doc).not.toHaveBeenCalled()
+    expect(openBrief).not.toHaveBeenCalled()
+    expect(currentCanvasState.view).toBe('file')
   })
 
   it('ignores and cleans up stale reload snapshots older than 30s TTL', () => {

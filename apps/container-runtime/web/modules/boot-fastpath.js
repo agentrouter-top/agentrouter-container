@@ -3,7 +3,12 @@
 // Pure DOM builders only — zero raw HTML strings, pure solid porcelain surfaces, zero native dialogs.
 
 import { createCanvasSkeletonEl, parseStandaloneParams } from '../features/v5-canvas/cache.js'
-import { el as makeCanvasEl, findBestMatchingFile } from '../features/v5-canvas/dom-utils.js'
+import {
+  detectPreviewKind,
+  el as makeCanvasEl,
+  findBestMatchingFile,
+  isGotenbergDocxEligible,
+} from '../features/v5-canvas/dom-utils.js'
 import { getChatProjectId, getPreviewProjectId, setActiveLeftTab, setActiveSpace } from './state.js'
 
 export const RELOAD_RESTORE_STORAGE_KEY = 'xuzhang_v5_reload_restore_v1'
@@ -150,10 +155,7 @@ export function captureStreamScrollTop(doc = typeof document !== 'undefined' ? d
   return Number.isFinite(val) && val > 0 ? Math.round(val) : 0
 }
 
-export function restoreActiveCanvasScrollTop(
-  scrollTop,
-  doc = typeof document !== 'undefined' ? document : null,
-) {
+export function restoreActiveCanvasScrollTop(scrollTop, doc = typeof document !== 'undefined' ? document : null) {
   const target = Number(scrollTop)
   if (!Number.isFinite(target) || target <= 0) return false
   const node = findActiveCanvasScrollContainer(doc)
@@ -162,16 +164,10 @@ export function restoreActiveCanvasScrollTop(
   return true
 }
 
-export function restoreStreamScrollTop(
-  scrollTop,
-  doc = typeof document !== 'undefined' ? document : null,
-) {
+export function restoreStreamScrollTop(scrollTop, doc = typeof document !== 'undefined' ? document : null) {
   const target = Number(scrollTop)
   if (!Number.isFinite(target) || target <= 0) return false
-  const node =
-    doc?.getElementById?.('v5-s2d-stream-mount') ||
-    doc?.getElementById?.('timeline-scroll') ||
-    null
+  const node = doc?.getElementById?.('v5-s2d-stream-mount') || doc?.getElementById?.('timeline-scroll') || null
   if (!node) return false
   node.scrollTop = target
   return true
@@ -191,6 +187,7 @@ export function buildReloadRestoreSnapshot({
     previewProjectId: getPreviewProjectId(state) || null,
     activeSpace: state?.activeSpace === 'personal' ? 'personal' : 'repo',
     activeLeftTab: String(state?.activeLeftTab || canvasState?.view || 'brief'),
+    activeCanvasView: canvasState?.view ? String(canvasState.view) : null,
     activeFileId: activeFileId ? String(activeFileId) : null,
     activeFilePath: activeFile?.path ? String(activeFile.path) : null,
     activeFileName: activeFile?.filename ? String(activeFile.filename) : null,
@@ -233,6 +230,8 @@ function normalizeAndValidateSnapshot(raw, now, ttlMs) {
         typeof parsed.previewProjectId === 'string' && parsed.previewProjectId ? parsed.previewProjectId : null,
       activeSpace: parsed.activeSpace === 'personal' ? 'personal' : 'repo',
       activeLeftTab: typeof parsed.activeLeftTab === 'string' && parsed.activeLeftTab ? parsed.activeLeftTab : 'brief',
+      activeCanvasView:
+        typeof parsed.activeCanvasView === 'string' && parsed.activeCanvasView ? parsed.activeCanvasView : null,
       activeFileId: typeof parsed.activeFileId === 'string' && parsed.activeFileId ? parsed.activeFileId : null,
       activeFilePath: typeof parsed.activeFilePath === 'string' && parsed.activeFilePath ? parsed.activeFilePath : null,
       activeFileName: typeof parsed.activeFileName === 'string' && parsed.activeFileName ? parsed.activeFileName : null,
@@ -246,19 +245,14 @@ function normalizeAndValidateSnapshot(raw, now, ttlMs) {
 }
 
 export function peekReloadRestoreSnapshot({
-  storage = undefined,
-  win = typeof window !== 'undefined' ? window : null,
-  now = Date.now(),
-  ttlMs = RELOAD_RESTORE_TTL_MS,
+  storage = undefined, win = typeof window !== 'undefined' ? window : null, now = Date.now(), ttlMs = RELOAD_RESTORE_TTL_MS,
 } = {}) {
   const store = resolveStorage(storage, win)
   if (!store?.getItem) return null
   try {
     const raw = store.getItem(RELOAD_RESTORE_STORAGE_KEY)
     const valid = normalizeAndValidateSnapshot(raw, now, ttlMs)
-    if (!valid && raw) {
-      store.removeItem?.(RELOAD_RESTORE_STORAGE_KEY)
-    }
+    if (!valid && raw) store.removeItem?.(RELOAD_RESTORE_STORAGE_KEY)
     return valid
   } catch {
     return null
@@ -266,10 +260,7 @@ export function peekReloadRestoreSnapshot({
 }
 
 export function consumeReloadRestoreSnapshot({
-  storage = undefined,
-  win = typeof window !== 'undefined' ? window : null,
-  now = Date.now(),
-  ttlMs = RELOAD_RESTORE_TTL_MS,
+  storage = undefined, win = typeof window !== 'undefined' ? window : null, now = Date.now(), ttlMs = RELOAD_RESTORE_TTL_MS,
 } = {}) {
   const store = resolveStorage(storage, win)
   if (!store?.getItem) return null
@@ -379,11 +370,23 @@ export async function applyReloadRestoreState({
       setActiveLeftTab('versions', state)
       await canvas.openVersions(targetRepoId)
     } else if (matchedFile && canvas) {
-      if (desiredTab === 'file' && typeof canvas.openFile === 'function') {
-        setActiveLeftTab('file', state)
+      const previewKind = detectPreviewKind(matchedFile)
+      const isA4Candidate = isGotenbergDocxEligible(matchedFile) || previewKind === 'markdown'
+      const preferFileViewer =
+        snapshot.activeCanvasView === 'file' ||
+        desiredTab === 'file' ||
+        (!isA4Candidate && typeof canvas.openFile === 'function')
+      state.activePreviewFile = {
+        id: matchedFile.id,
+        path: matchedFile.path || matchedFile.filename,
+        filename: matchedFile.filename,
+        previewKind,
+        space: 'repo',
+      }
+      setActiveLeftTab('doc', state)
+      if (preferFileViewer && typeof canvas.openFile === 'function') {
         await canvas.openFile(matchedFile, { space: 'repo', projectId: targetRepoId })
       } else if (typeof canvas.openRigidA4Doc === 'function') {
-        setActiveLeftTab('doc', state)
         await canvas.openRigidA4Doc(matchedFile, { space: 'repo', projectId: targetRepoId })
       }
     } else if (desiredTab === 'doc' && canvas?.openRigidA4Doc) {
@@ -519,6 +522,7 @@ export async function routeInitialBootView({
       matchesRestore &&
         (restoreSnap.activeSpace === 'personal' ||
           restoreSnap.activeLeftTab !== 'brief' ||
+          Boolean(restoreSnap.activeCanvasView && restoreSnap.activeCanvasView !== 'brief') ||
           Boolean(restoreSnap.activeFileId) ||
           (restoreSnap.previewProjectId && restoreSnap.previewProjectId !== pid)),
     )
@@ -627,31 +631,36 @@ export async function runStandalonePreviewFastPath({
     doc.body.appendChild?.(identityMount)
   }
 
-  // Paint crisp solid-porcelain skeleton at 0ms
-  if (viewportEl) {
-    viewportEl.replaceChildren(
-      createCanvasSkeletonEl({
-        filename: cfg.fileId ? '正在载入独立预览…' : '文档预览',
-        metaLabel: cfg.space === 'personal' ? '个人空间预览' : '文档独立预览',
-        kind: 'doc',
-      }),
-    )
+  // Paint crisp solid-porcelain skeleton at 0ms; remove cleanly before v5Canvas mounts its slot
+  let bootSkeletonEl = null
+  const showBootSkeleton = (filename, metaLabel) => {
+    if (!viewportEl) return
+    bootSkeletonEl = createCanvasSkeletonEl({ filename, metaLabel, kind: 'doc' })
+    bootSkeletonEl.setAttribute?.('data-boot-standalone-skeleton', '1')
+    viewportEl.replaceChildren(bootSkeletonEl)
   }
+  const clearBootSkeleton = () => {
+    if (!bootSkeletonEl) return
+    if (typeof bootSkeletonEl.remove === 'function') {
+      bootSkeletonEl.remove()
+    } else if (viewportEl && Array.isArray(viewportEl.childNodes)) {
+      viewportEl.childNodes = viewportEl.childNodes.filter((n) => n !== bootSkeletonEl)
+    }
+    bootSkeletonEl = null
+  }
+  showBootSkeleton(
+    cfg.fileId ? '正在载入独立预览…' : '文档预览',
+    cfg.space === 'personal' ? '个人空间预览' : '文档独立预览',
+  )
   markBootReady('standalone', doc)
 
   const v5Canvas =
     typeof createCanvasController === 'function'
       ? createCanvasController({
-          rootEl: canvasRoot,
-          subbarEl,
-          viewportEl,
-          toastEl,
-          apiClient,
-          skipAutoStandalone: true,
+          rootEl: canvasRoot, subbarEl, viewportEl, toastEl, apiClient, skipAutoStandalone: true,
         })
       : null
   if (win && v5Canvas) win.__v5Canvas = v5Canvas
-
   let identityDialog = null
 
   async function loadTargetFile() {
@@ -664,6 +673,7 @@ export async function runStandalonePreviewFastPath({
         ? findBestMatchingFile(files, { fileId: cfg.fileId, path: cfg.fileId, basename: cfg.fileId })
         : files[0] || null
       if (!hit) {
+        bootSkeletonEl = null
         renderStandaloneNoticeCard(viewportEl, {
           title: '未找到目标个人空间文件',
           desc: '该文件可能已被移除或链接参数不完整，请返回工作台查看。',
@@ -672,11 +682,13 @@ export async function runStandalonePreviewFastPath({
         return { ok: false, reason: 'not_found' }
       }
       if (doc && hit.filename) doc.title = `${hit.filename} · 序章预览`
+      clearBootSkeleton()
       await v5Canvas?.openFile?.(hit, { space: 'personal', projectId: cfg.projectId || null })
       return { ok: true, file: hit, space: 'personal' }
     }
 
     if (!cfg.projectId) {
+      bootSkeletonEl = null
       renderStandaloneNoticeCard(viewportEl, {
         title: '缺少预览参数',
         desc: '当前独立预览链接未指定所属项目或文档，请从工作台重新打开。',
@@ -695,12 +707,9 @@ export async function runStandalonePreviewFastPath({
     setActiveSpace('repo', state)
 
     if (cfg.fileId) {
-      const hit = findBestMatchingFile(files, {
-        fileId: cfg.fileId,
-        path: cfg.fileId,
-        basename: cfg.fileId,
-      })
+      const hit = findBestMatchingFile(files, { fileId: cfg.fileId, path: cfg.fileId, basename: cfg.fileId })
       if (!hit) {
+        bootSkeletonEl = null
         renderStandaloneNoticeCard(viewportEl, {
           title: '未找到目标预览文档',
           desc: '该文件可能已更新或已被移除，请返回完整工作台查看最新文件列表。',
@@ -709,16 +718,17 @@ export async function runStandalonePreviewFastPath({
         return { ok: false, reason: 'not_found' }
       }
       if (doc && hit.filename) doc.title = `${hit.filename} · 序章预览`
+      clearBootSkeleton()
       await v5Canvas?.openFile?.(hit, { space: 'repo', projectId: cfg.projectId })
       return { ok: true, file: hit, space: 'repo' }
     }
 
+    clearBootSkeleton()
     await v5Canvas?.openBrief?.(cfg.projectId, { force: true })
     return { ok: true, file: null, space: 'repo' }
   }
 
   async function openCleanAuthPrompt() {
-    // Only fetch `/me` on 401 so IdentityDialog knows authMode (local_account vs oidc) without flashing Storefront
     try {
       state.me = await apiClient.getMe()
     } catch {
@@ -732,14 +742,11 @@ export async function runStandalonePreviewFastPath({
           authApi: apiClient,
           onAuthSuccess: async () => {
             identityDialog?.close?.()
-            if (viewportEl) {
-              viewportEl.replaceChildren(
-                createCanvasSkeletonEl({ filename: '登录成功，正在载入文档…', metaLabel: '独立预览', kind: 'doc' }),
-              )
-            }
+            showBootSkeleton('登录成功，正在载入文档…', '独立预览')
             try {
               await loadTargetFile()
             } catch (retryErr) {
+              bootSkeletonEl = null
               renderStandaloneNoticeCard(viewportEl, {
                 title: '文档加载失败',
                 desc: retryErr?.message || '请稍后重试或返回工作台。',
@@ -751,6 +758,7 @@ export async function runStandalonePreviewFastPath({
       }
       identityDialog?.open?.('login', { reason: '请登录后查看此独立预览文档' })
     }
+    bootSkeletonEl = null
     renderStandaloneNoticeCard(viewportEl, {
       title: '需要登录以查看此文档',
       desc: '该文档属于受保护的工作空间，请完成登录后自动载入预览内容。',
