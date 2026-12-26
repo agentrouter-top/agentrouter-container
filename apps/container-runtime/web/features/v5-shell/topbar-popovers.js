@@ -207,6 +207,16 @@ export function createTopbarPopoversController({
         h('div', { class: 'v5-u1-pill-a', dataset: { u1Body: 'A' } }, [
           h('span', { class: 'v5-u1-a-dot', 'aria-hidden': 'true' }, [], d),
           h('span', { class: 'v5-u1-a-label', text: '发现新版本' }, [], d),
+          h('span', { class: 'v5-u1-a-sep', 'aria-hidden': 'true' }, [], d),
+          h('a', {
+            id: 'v5-u1-changelog-link',
+            class: 'v5-u1-a-link',
+            href: '/changelog',
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            text: '更新内容 ↗',
+            on: { click: (e) => e?.stopPropagation?.() },
+          }, [], d),
           h('button', {
             id: 'v5-u1-update-btn',
             type: 'button',

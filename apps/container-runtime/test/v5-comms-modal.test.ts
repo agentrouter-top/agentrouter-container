@@ -445,6 +445,7 @@ describe('XuZhang V5 Universal Platform Comms Fixed-Geometry Modal (920x640) & 8
       'action_gate',
       'quote_citation',
       'iteration_dispatch',
+      'release_ref',
     ])
 
     // 01. status_timeline
@@ -650,6 +651,89 @@ describe('XuZhang V5 Universal Platform Comms Fixed-Geometry Modal (920x640) & 8
     expect(disp.classList.contains('is-dispatch')).toBe(true)
     expect(disp.querySelectorAll('.v5x-ck-disp-stg')).toHaveLength(5)
     expect(deriveBlockRenderState({ type: 'iteration_dispatch', stage: 'verified' })).toBe('settled')
+
+    // 09. release_ref (multi-item anchor URLs, safe DOM, zero XSS, fallback behaviors)
+    const rref = renderCommsRichBlock(
+      {
+        type: 'release_ref',
+        id: 'rref_1',
+        releaseId: 'rel_20261226_pr81',
+        versionTag: 'v2026.12.26 · 19:44',
+        releaseTitle: '全屏预览与表格拖拽缩放',
+        anchorIds: ['rel-81-excel', 'rel-81-fullscreen'],
+        items: [
+          {
+            anchorId: 'rel-81-excel',
+            category: 'feature',
+            title: 'Excel 宽表拖拽列宽 <script>alert(1)</script>',
+            summary: '支持自由拖拽表头列宽与 75%–150% 缩放。',
+          },
+          {
+            anchorId: 'rel-81-fullscreen',
+            category: 'improvement',
+            title: '全屏与新标签页预览',
+            summary: '右上角一键展开整屏阅读视野。',
+          },
+        ],
+      },
+      { doc: env.doc },
+    )!
+    expect(rref.dataset.blockType).toBe('release_ref')
+    expect(rref.classList.contains('is-release-ref')).toBe(true)
+    expect(rref.textContent).toContain('引用自更新日志 · v2026.12.26 · 19:44')
+    expect(rref.querySelector('script')).toBeNull()
+    const fullLink = rref.querySelector('.v5x-rref-full-link')!
+    expect(fullLink.getAttribute('href')).toBe('/changelog?from=comms')
+    expect(fullLink.getAttribute('target')).toBe('_blank')
+    expect(fullLink.getAttribute('rel')).toContain('noopener')
+    const jumps = rref.querySelectorAll('.v5x-rref-jump')
+    expect(jumps).toHaveLength(2)
+    expect(jumps[0]?.getAttribute('href')).toBe('/changelog?from=comms#rel-81-excel')
+    expect(jumps[1]?.getAttribute('href')).toBe('/changelog?from=comms#rel-81-fullscreen')
+    expect(jumps[0]?.getAttribute('target')).toBe('_blank')
+
+    // release_ref fallback when items is empty but anchorIds exist
+    const rrefAnchorFallback = renderCommsRichBlock(
+      {
+        type: 'release_ref',
+        versionTag: 'v2026.12.26',
+        anchorIds: ['#rel-82-lru', 'rel-82-switch'],
+        items: [],
+      },
+      { doc: env.doc },
+    )!
+    expect(rrefAnchorFallback.querySelectorAll('.v5x-rref-jump')).toHaveLength(2)
+    expect(rrefAnchorFallback.querySelectorAll('.v5x-rref-jump')[0]?.getAttribute('href')).toBe('/changelog?from=comms#rel-82-lru')
+
+    // release_ref fallback when both items and anchorIds are empty
+    const rrefEmptyFallback = renderCommsRichBlock(
+      { type: 'release_ref', versionTag: '', items: [], anchorIds: [] },
+      { doc: env.doc },
+    )!
+    expect(rrefEmptyFallback.textContent).toContain('查看完整更新日志')
+    expect(rrefEmptyFallback.querySelector('.v5x-rref-fallback')).not.toBeNull()
+
+    // action_gate paired with release_ref (prompt + actions without checklist items)
+    const pairedGate = renderCommsRichBlock(
+      {
+        type: 'action_gate',
+        prompt: '此更新已上线，刷新页面即可体验',
+        actions: [
+          { id: 'refresh_now', label: '刷新立即体验', style: 'primary' },
+          { id: 'confirm_resolved', label: '确认已解决', style: 'secondary' },
+          { id: 'follow_up', label: '仍有问题继续补充', style: 'ghost' },
+        ],
+      },
+      { doc: env.doc, onAction },
+    )!
+    expect(pairedGate.textContent).toContain('此更新已上线，刷新页面即可体验')
+    expect(pairedGate.querySelector('.v5x-ck-gate-checks')).toBeNull()
+    pairedGate.querySelector('[data-action-id="refresh_now"]')?.click()
+    expect(actions.at(-1)).toMatchObject({ action: 'gate_refresh', actionId: 'refresh_now' })
+    pairedGate.querySelector('[data-action-id="follow_up"]')?.click()
+    expect(actions.at(-1)).toMatchObject({ action: 'gate_followup', actionId: 'follow_up' })
+    pairedGate.querySelector('[data-action-id="confirm_resolved"]')?.click()
+    expect(actions.at(-1)).toMatchObject({ action: 'gate_verdict', verdict: 'accepted' })
 
     // Markdown block renders safely without XSS
     const mdBlock = renderCommsRichBlock(
@@ -1158,5 +1242,118 @@ describe('XuZhang V5 Universal Platform Comms Fixed-Geometry Modal (920x640) & 8
 
     extras.destroy()
     topbar.destroy()
+  })
+
+  // ---- 6. Paired release_ref + action_gate inside Comms Modal ----
+  it('handles release_ref + action_gate buttons seamlessly inside Comms Modal (reload, resolve with safe items, follow-up focus)', async () => {
+    const env = createMiniEnv()
+    const now = '2026-12-26T12:20:00.000Z'
+    const postedBodies: Array<Record<string, unknown>> = []
+    const threadsDb = [
+      {
+        id: 'thr_rref_01',
+        subject: 'usr_1',
+        projectId: 'prj_1',
+        kind: 'feedback',
+        status: 'awaiting_user',
+        title: 'Excel 宽表与全屏预览已上线',
+        priority: 'medium',
+        unreadByUserCount: 1,
+        unreadByPlatformCount: 0,
+        lastMessageSeq: 1,
+        lastMessageAt: now,
+        metadata: {},
+        untrustedTelemetry: true as const,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]
+    const messagesDb: Array<Record<string, unknown>> = [
+      {
+        seq: 1,
+        id: 'tmg_rref_1',
+        threadId: 'thr_rref_01',
+        authorRole: 'platform_agent',
+        authorId: 'bridge',
+        authorName: '序章平台发版联动',
+        body: '你反馈的改进已随新版上线：',
+        richBlocks: [
+          {
+            type: 'release_ref',
+            releaseId: 'rel_20261226_pr81',
+            versionTag: 'v2026.12.26 · 19:44',
+            anchorIds: ['rel-81-excel'],
+            items: [
+              {
+                anchorId: 'rel-81-excel',
+                category: 'feature',
+                title: 'Excel 宽表拖拽列宽',
+                summary: '支持拖动表头分隔线与平滑缩放。',
+              },
+            ],
+          },
+          {
+            type: 'action_gate',
+            prompt: '此更新已上线，刷新页面即可体验',
+            actions: [
+              { id: 'refresh_now', label: '刷新立即体验', style: 'primary' },
+              { id: 'confirm_resolved', label: '确认已解决', style: 'secondary' },
+              { id: 'follow_up', label: '仍有问题继续补充', style: 'ghost' },
+            ],
+          },
+        ],
+        createdAt: now,
+      },
+    ]
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method || 'GET'
+      if (url.startsWith('/api/container/v1/threads?')) {
+        return makeJsonResponse(200, { threads: threadsDb, unreadTotal: 1, pagination: { limit: 50, offset: 0, hasMore: false } })
+      }
+      if (url.includes('/thr_rref_01/messages') && method === 'GET') {
+        return makeJsonResponse(200, { thread: threadsDb[0], messages: messagesDb, lastSeq: messagesDb.length, hasMore: false })
+      }
+      if (url.includes('/thr_rref_01/messages') && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        postedBodies.push(body)
+        const nextMsg = { seq: messagesDb.length + 1, id: `tmg_post_${messagesDb.length + 1}`, threadId: 'thr_rref_01', authorRole: 'user', authorId: 'usr_1', authorName: '我', body: body.body, richBlocks: body.richBlocks, createdAt: now }
+        messagesDb.push(nextMsg)
+        return makeJsonResponse(201, { ok: true, thread: threadsDb[0], message: nextMsg, signal: null, deduplicated: false })
+      }
+      return makeJsonResponse(404, {})
+    })
+
+    const modal = createCommsModalController({
+      doc: env.doc,
+      win: env.win,
+      fetchImpl: fetchMock,
+      getUserContext: () => ({ authenticated: true, subject: 'usr_1', displayName: 'Lin', isExplicitOperator: false }),
+      onShowToast: vi.fn(),
+    })
+
+    await modal.open()
+    expect(env.doc.querySelector('.v5x-ck-block.is-release-ref')).not.toBeNull()
+    expect(env.doc.querySelector('[data-rref-jump="rel-81-excel"]')?.getAttribute('href')).toBe('/changelog?from=comms#rel-81-excel')
+
+    // 1. 刷新立即体验 -> calls window.location.reload()
+    env.doc.querySelector('[data-action-id="refresh_now"]')?.click()
+    expect(env.win.location.reload).toHaveBeenCalledTimes(1)
+
+    // 2. 仍有问题继续补充 -> focuses scoped modal composer without shifting modal frame
+    const modalInput = env.doc.getElementById('v5x-comms-c3-input')!
+    modalInput.focused = false
+    env.doc.querySelector('[data-action-id="follow_up"]')?.click()
+    expect(modalInput.focused).toBe(true)
+
+    // 3. 确认已解决 -> posts accepted reply with valid non-empty acceptance_check.items
+    env.doc.querySelector('[data-action-id="confirm_resolved"]')?.click()
+    await vi.waitFor(() => expect(postedBodies).toHaveLength(1))
+    const sentBlocks = postedBodies[0]?.richBlocks as Array<{ type: string; items?: unknown[]; verdict?: string }>
+    expect(sentBlocks?.[0]?.type).toBe('acceptance_check')
+    expect(sentBlocks?.[0]?.verdict).toBe('accepted')
+    expect((sentBlocks?.[0]?.items || []).length).toBeGreaterThanOrEqual(1)
+
+    modal.destroy()
   })
 })
