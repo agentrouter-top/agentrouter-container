@@ -457,7 +457,12 @@
 #v5-stream-root .v5-c3-editor-wrap.has-slash-highlight textarea.v5-c3-input {
   color: transparent; -webkit-text-fill-color: transparent; caret-color: var(--v5-ink, #181725);
 }
-.v5-c3-editor-wrap.has-slash-highlight .v5-c3-input::selection { background: rgba(74, 66, 154, 0.22); }
+.v5-c3-editor-wrap.has-slash-highlight .v5-c3-input::selection,
+#v5-stream-root .v5-c3-editor-wrap.has-slash-highlight textarea.v5-c3-input::selection {
+  background: rgba(74, 66, 154, 0.22);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
 .v5-c3-input::placeholder { color: #858099; -webkit-text-fill-color: #858099; }
 
 .v5-ghost-capture,

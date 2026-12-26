@@ -156,9 +156,10 @@
 .v5-pdf-scale-box { position: relative; flex: 0 0 auto; border-radius: 3px; background: var(--v5-paper); overflow: hidden; box-shadow: var(--v5-shadow-a4); }
 .v5-pdf-page { position: absolute; top: 0; left: 0; width: 794px; height: 1123px; transform-origin: top left; background: var(--v5-paper); border: 1px solid rgba(43, 37, 66, 0.13); overflow: hidden; }
 .v5-pdf-canvas { display: block; }
-.v5-pdf-text-layer { position: absolute; inset: 0; overflow: hidden; line-height: 1; user-select: text; -webkit-user-select: text; pointer-events: auto; z-index: 2; }
-.v5-pdf-text-span { position: absolute; white-space: pre; color: transparent; cursor: text; user-select: text; -webkit-user-select: text; }
-.v5-pdf-text-layer ::selection, .v5-a4-page ::selection, .v5-md-sheet ::selection, .v5-md-porcelain ::selection, .v5-code-pre ::selection { background: rgba(91, 77, 150, 0.22); }
+.v5-pdf-text-layer { position: absolute; inset: 0; overflow: hidden; line-height: 1; color: transparent; -webkit-text-fill-color: transparent; user-select: text; -webkit-user-select: text; pointer-events: auto; z-index: 2; }
+.v5-pdf-text-span { position: absolute; white-space: pre; color: transparent; -webkit-text-fill-color: transparent; cursor: text; user-select: text; -webkit-user-select: text; }
+.v5-a4-page ::selection, .v5-md-sheet ::selection, .v5-md-porcelain ::selection, .v5-code-pre ::selection { background: rgba(91, 77, 150, 0.22); }
+.v5-pdf-text-layer::selection, .v5-pdf-text-layer ::selection, .v5-pdf-text-span::selection { color: transparent; -webkit-text-fill-color: transparent; background: rgba(91, 77, 150, 0.24); }
 .v5-a4-page, .v5-md-sheet, .v5-md-porcelain, .v5-code-pre, .v5-sheet-table td:not(.v5-row-num) { user-select: text; -webkit-user-select: text; }
 .v5-pdf-page-placeholder, .v5-pdf-page-fallback { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font-family: var(--v5-font-mono); font-size: 13px; color: var(--v5-ink-faint); }
 

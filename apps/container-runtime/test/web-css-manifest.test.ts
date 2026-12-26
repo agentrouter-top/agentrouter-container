@@ -75,4 +75,46 @@ describe('web stylesheet manifest (styles.css -> styles/**)', () => {
     expect(at('Pluggable Ops Canvas')).toBeLessThan(at('AI Access / Invite Gate Modal'))
     expect(braceBalance(css)).toBe(0)
   })
+
+  it('prevents double-vision ::selection ghosting on transparent PDF text layers & C3 slash-highlight overlay', async () => {
+    const extractBlock = (css: string, selectorNeedle: string): string => {
+      const idx = css.indexOf(selectorNeedle)
+      expect(idx, `missing selector ${selectorNeedle}`).toBeGreaterThanOrEqual(0)
+      const open = css.indexOf('{', idx)
+      const close = css.indexOf('}', open)
+      expect(open, `unclosed selector ${selectorNeedle}`).toBeGreaterThan(idx)
+      expect(close, `unclosed block ${selectorNeedle}`).toBeGreaterThan(open)
+      return css.slice(open + 1, close)
+    }
+
+    const v5CanvasCss = await readFile(path.join(STYLES_DIR, 'features/v5-canvas/index.css'), 'utf8')
+    const nativePreviewsCss = await readFile(path.join(STYLES_DIR, 'viewers/doc-canvas/native-previews.css'), 'utf8')
+    const v5StreamCss = await readFile(path.join(STYLES_DIR, 'features/v5-stream/index.css'), 'utf8')
+
+    for (const [rel, src] of [
+      ['features/v5-canvas/index.css', v5CanvasCss],
+      ['viewers/doc-canvas/native-previews.css', nativePreviewsCss],
+      ['features/v5-stream/index.css', v5StreamCss],
+    ] as const) {
+      expect(src.split('\n').length, `${rel} exceeds ${MAX_MODULE_LINES} lines`).toBeLessThanOrEqual(MAX_MODULE_LINES + 1)
+      expect(src.toLowerCase(), `${rel} must have 0 backdrop-filter`).not.toContain('backdrop-filter')
+    }
+
+    const v5PdfSelection = extractBlock(v5CanvasCss, '.v5-pdf-text-layer ::selection')
+    expect(v5CanvasCss).toContain('.v5-pdf-text-layer::selection')
+    expect(v5CanvasCss).toContain('.v5-pdf-text-span::selection')
+    expect(v5PdfSelection).toMatch(/\bcolor\s*:\s*transparent\b/)
+    expect(v5PdfSelection).toMatch(/-webkit-text-fill-color\s*:\s*transparent\b/)
+
+    const normalCanvasSelection = extractBlock(v5CanvasCss, '.v5-a4-page ::selection')
+    expect(normalCanvasSelection).not.toMatch(/\bcolor\s*:\s*transparent\b/)
+
+    const legacyPdfSelection = extractBlock(nativePreviewsCss, '.pdf-text-layer.textLayer ::selection')
+    expect(legacyPdfSelection).toMatch(/\bcolor\s*:\s*transparent\b/)
+    expect(legacyPdfSelection).toMatch(/-webkit-text-fill-color\s*:\s*transparent\b/)
+
+    const c3SlashSelection = extractBlock(v5StreamCss, '.v5-c3-editor-wrap.has-slash-highlight .v5-c3-input::selection')
+    expect(c3SlashSelection).toMatch(/\bcolor\s*:\s*transparent\b/)
+    expect(c3SlashSelection).toMatch(/-webkit-text-fill-color\s*:\s*transparent\b/)
+  })
 })
