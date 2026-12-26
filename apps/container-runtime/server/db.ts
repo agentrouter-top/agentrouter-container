@@ -1,6 +1,7 @@
 import { Pool, type PoolClient } from 'pg'
 import { seedDay1ReleasesWithQueryable, seededReleasePools } from './domains/releases/releases-seed.ts'
 import { DUAL_POOL_SCHEMA_STATEMENTS } from './domains/billing/dual-pool-schemas.ts'
+import { ARTIFACTS_SCHEMA_STATEMENTS } from './domains/artifacts/artifacts-schema.ts'
 import { OPERATOR_CONTROL_PLANE_SCHEMA_STATEMENTS } from './domains/operator/operator-schemas.ts'
 import { TREE_CRUD_SCHEMA_STATEMENTS } from './domains/spaces/tree-crud-schemas.ts'
 
@@ -159,6 +160,7 @@ const SCHEMA_STATEMENTS: string[] = [
   `ALTER TABLE sandbox_files ADD COLUMN IF NOT EXISTS original_relative_path TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_sandbox_files_project ON sandbox_files (project_id, created_at ASC)`,
   ...TREE_CRUD_SCHEMA_STATEMENTS,
+  ...ARTIFACTS_SCHEMA_STATEMENTS,
 
   `CREATE TABLE IF NOT EXISTS project_annotations (
     id TEXT PRIMARY KEY,
@@ -686,6 +688,7 @@ const SCHEMA_STATEMENTS: string[] = [
      ON signal_release_links (thread_id) WHERE thread_id IS NOT NULL`,
   ...DUAL_POOL_SCHEMA_STATEMENTS,
   ...OPERATOR_CONTROL_PLANE_SCHEMA_STATEMENTS,
+  ...ARTIFACTS_SCHEMA_STATEMENTS,
 ]
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {

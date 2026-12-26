@@ -10,6 +10,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net'
 import {
   ABP_PROTOCOL_VERSION,
+  ArchiveProjectArtifactInputSchema,
   BridgeAgentProfileResponseSchema,
   BridgePromoteSpaceFileRequestSchema,
   BridgeSpaceOrganizeRequestSchema,
@@ -23,6 +24,7 @@ import {
   GrantProjectQuotaRequestSchema,
   HeartbeatRequestSchema,
   ListAnnotationsQuerySchema,
+  ListProjectArtifactsQuerySchema,
   PLATFORM_CAPABILITY_CATALOG,
   PostAgentEventInputSchema,
   ProposeVaultRequestSchema,
@@ -38,12 +40,17 @@ import {
   UnlockUploadRequestSchema,
   UpdateAnnotationRequestSchema,
   UpdateStudioStatusRequestSchema,
+  UpsertProjectArtifactInputSchema,
   UpsertVaultItemInputSchema,
   assembleDirectoryIndex,
   buildDirectoryIndexSignaturePayload,
+  classifyArtifactPreviewKind,
   computeBillableTokens,
   evaluateUsageQuotaState,
+  inferArtifactKindForFile,
   isProjectQuotaBlocked,
+  resolveArtifactSubstrateConfig,
+  type ArtifactCounts,
   type BridgeAgentProfileResponse,
   type CapabilityCatalog,
   type CardResponseAction,
@@ -61,6 +68,8 @@ import {
   type PaymentStatus,
   type Project,
   type ProjectAnnotation,
+  type ProjectArtifact,
+  type ProjectArtifactView,
   type ProjectEvent,
   type ProjectQuotaStatus,
   type ProjectStatus,
@@ -195,6 +204,7 @@ export class InMemoryContainerServer {
   private readonly spaceFiles = new Map<string, StoredSpaceFile>()
   private readonly eventsByProject = new Map<string, ProjectEvent[]>()
   private readonly annotations = new Map<string, ProjectAnnotation>()
+  private readonly artifacts = new Map<string, ProjectArtifact>()
   private readonly cardsById = new Map<string, CardRecord>()
   private readonly idempotentEvents = new Map<string, ProjectEvent>()
   private readonly vaultProfiles = new Map<string, VaultProfile>()
@@ -1750,6 +1760,47 @@ export class InMemoryContainerServer {
       return
     }
 
+    if (method === 'POST' && rest === '/artifacts/upsert') {
+      const body = UpsertProjectArtifactInputSchema.parse(await readJsonBody(req))
+      const upserted = this.upsertMockArtifact(project, body)
+      sendJson(res, upserted.created ? 201 : 200, upserted)
+      return
+    }
+
+    if (method === 'GET' && rest === '/artifacts') {
+      const query = ListProjectArtifactsQuerySchema.parse({
+        ...(url.searchParams.get('kind') ? { kind: url.searchParams.get('kind')! } : {}),
+        ...(url.searchParams.get('status') ? { status: url.searchParams.get('status')! } : {}),
+        ...(url.searchParams.get('includeStale') === 'true' ? { includeStale: true } : {}),
+      })
+      const listed = this.listMockArtifacts(project.id, query)
+      sendJson(res, 200, { projectId: project.id, artifacts: listed.artifacts, counts: listed.counts })
+      return
+    }
+
+    const bridgeArchiveArtifactMatch = rest.match(/^\/artifacts\/([^/]+)\/archive$/)
+    if (method === 'POST' && bridgeArchiveArtifactMatch) {
+      const artifactId = decodeURIComponent(bridgeArchiveArtifactMatch[1]!)
+      const body = ArchiveProjectArtifactInputSchema.parse(await readJsonBody(req))
+      const existing = this.artifacts.get(artifactId)
+      if (!existing || existing.projectId !== project.id) {
+        throw new HttpFailure(404, 'artifact_not_found', `Artifact not found: ${artifactId}`)
+      }
+      const next: ProjectArtifact = {
+        ...existing,
+        status: body.status,
+        metadata: {
+          ...existing.metadata,
+          ...(body.reason ? { archiveReason: body.reason } : {}),
+        },
+        updatedAt: nowIso(),
+      }
+      this.artifacts.set(next.id, next)
+      const view = this.toMockArtifactView(next)
+      sendJson(res, 200, { artifact: view, archived: true })
+      return
+    }
+
     if (method === 'POST' && rest === '/deliverables') {
       const body = PublishDeliverablesRequestSchema.parse(await readJsonBody(req))
       const agentId = headerStr(req, 'x-agent-id') ?? project.claimedBy ?? 'agent'
@@ -1771,6 +1822,18 @@ export class InMemoryContainerServer {
           description: ref.description,
         })
       }
+
+      const syncedArtifacts: ProjectArtifactView[] = body.files.map((ref) =>
+        this.upsertMockArtifact(project, {
+          fileId: ref.fileId,
+          ...(ref.artifactKind ? { kind: ref.artifactKind } : {}),
+          ...(ref.artifactTitle ? { title: ref.artifactTitle } : {}),
+          ...(ref.artifactSummary || ref.description
+            ? { summary: ref.artifactSummary ?? ref.description }
+            : {}),
+          ...(ref.includeInPack !== undefined ? { includeInPack: ref.includeInPack } : {}),
+        }, ref.role).artifact,
+      )
 
       let settledHold: CreditHold | null = null
       let ledgerEntry: CreditLedgerEntry | null = null
@@ -1849,6 +1912,7 @@ export class InMemoryContainerServer {
         deliverables,
         settledHold,
         ledgerEntry,
+        artifacts: syncedArtifacts,
       })
       return
     }
@@ -2925,6 +2989,163 @@ export class InMemoryContainerServer {
     }
 
     throw new HttpFailure(404, 'not_found', `Customer route not found: ${method} ${pathname}`)
+  }
+
+  private toMockArtifactView(art: ProjectArtifact): ProjectArtifactView {
+    const stored = this.files.get(art.fileId)
+    if (!stored) {
+      throw new HttpFailure(404, 'file_not_found', `Sandbox file not found: ${art.fileId}`)
+    }
+    const meta = stored.meta
+    const currentVersionNum = Math.max(1, meta.versionNum ?? 1)
+    const effectiveVersionNum =
+      art.pinMode === 'pinned_version' && art.pinnedVersionNum
+        ? art.pinnedVersionNum
+        : currentVersionNum
+    const versionLabel =
+      art.pinMode === 'pinned_version' && art.pinnedVersionNum
+        ? `v${art.pinnedVersionNum}`
+        : (meta.version ?? `v${currentVersionNum}`)
+    return {
+      ...art,
+      fileState: 'available',
+      filename: meta.filename,
+      path: meta.path,
+      area: meta.area,
+      lifecycleBucket: meta.lifecycleBucket ?? null,
+      mimeType: meta.mimeType,
+      bytes: meta.bytes,
+      sha256: meta.sha256,
+      previewKind: classifyArtifactPreviewKind(meta.filename, meta.mimeType),
+      currentVersionNum,
+      effectiveVersionNum,
+      versionLabel,
+      versionCount: Math.max(currentVersionNum, meta.versionCount ?? 1),
+      activeShareCount: 0,
+      hasActiveShare: false,
+    }
+  }
+
+  private upsertMockArtifact(
+    project: Project,
+    body: ReturnType<typeof UpsertProjectArtifactInputSchema.parse>,
+    roleHint?: string,
+  ): { artifact: ProjectArtifactView; created: boolean } {
+    const config = resolveArtifactSubstrateConfig(this.container.artifactSubstrate)
+    let existing = body.artifactId ? this.artifacts.get(body.artifactId) : undefined
+    if (body.artifactId && (!existing || existing.projectId !== project.id)) {
+      throw new HttpFailure(404, 'artifact_not_found', `Artifact not found: ${body.artifactId}`)
+    }
+    const targetFileId = body.fileId ?? existing?.fileId ?? ''
+    const stored = this.files.get(targetFileId)
+    if (!stored || stored.meta.projectId !== project.id) {
+      throw new HttpFailure(404, 'file_not_found', `Sandbox file not found: ${targetFileId}`)
+    }
+    if (!existing) {
+      existing = [...this.artifacts.values()].find(
+        (a) => a.projectId === project.id && a.fileId === targetFileId && a.status === 'active',
+      )
+    }
+
+    const inferred = inferArtifactKindForFile(
+      {
+        filename: stored.meta.filename,
+        path: stored.meta.path,
+        mimeType: stored.meta.mimeType,
+        lifecycleBucket: stored.meta.lifecycleBucket ?? null,
+        area: stored.meta.area,
+        role: roleHint ?? null,
+        explicitKind: body.kind ?? null,
+        explicitIncludeInPack: body.includeInPack ?? null,
+      },
+      config,
+    )
+    const ts = nowIso()
+
+    if (existing) {
+      const nextPinMode = body.pinMode ?? existing.pinMode
+      const next: ProjectArtifact = {
+        ...existing,
+        fileId: targetFileId,
+        kind: body.kind ?? existing.kind,
+        title: body.title ?? existing.title,
+        summary: body.summary ?? existing.summary,
+        pinMode: nextPinMode,
+        pinnedVersionNum:
+          nextPinMode === 'live_head'
+            ? null
+            : (body.pinnedVersionNum ?? existing.pinnedVersionNum ?? Math.max(1, stored.meta.versionNum ?? 1)),
+        includeInPack:
+          body.includeInPack !== undefined
+            ? body.includeInPack
+            : body.kind && body.kind !== existing.kind
+              ? inferred.includeInPack
+              : existing.includeInPack,
+        displayOrder: body.displayOrder ?? existing.displayOrder,
+        metadata: { ...existing.metadata, ...(body.metadata ?? {}) },
+        updatedAt: ts,
+      }
+      this.artifacts.set(next.id, next)
+      return { artifact: this.toMockArtifactView(next), created: false }
+    }
+
+    const pinMode = body.pinMode ?? 'live_head'
+    const createdArt: ProjectArtifact = {
+      id: `art_${randomUUID().slice(0, 12)}`,
+      projectId: project.id,
+      subject: project.subject,
+      fileId: targetFileId,
+      kind: inferred.kind,
+      title: body.title ?? stored.meta.filename,
+      summary: body.summary ?? '',
+      status: 'active',
+      pinMode,
+      pinnedVersionNum:
+        pinMode === 'pinned_version'
+          ? (body.pinnedVersionNum ?? Math.max(1, stored.meta.versionNum ?? 1))
+          : null,
+      includeInPack: inferred.includeInPack,
+      displayOrder: body.displayOrder ?? 0,
+      createdBy: 'agent',
+      metadata: body.metadata ?? {},
+      createdAt: ts,
+      updatedAt: ts,
+    }
+    this.artifacts.set(createdArt.id, createdArt)
+    return { artifact: this.toMockArtifactView(createdArt), created: true }
+  }
+
+  private listMockArtifacts(
+    projectId: string,
+    query: ReturnType<typeof ListProjectArtifactsQuerySchema.parse>,
+  ): { artifacts: ProjectArtifactView[]; counts: ArtifactCounts } {
+    const config = resolveArtifactSubstrateConfig(this.container.artifactSubstrate)
+    const byKind: Record<string, number> = {}
+    for (const c of config.categories) byKind[c.id] = 0
+
+    const allProjectArts = [...this.artifacts.values()].filter((a) => a.projectId === projectId)
+    let allActive = 0
+    for (const a of allProjectArts) {
+      if (a.status === 'active' && this.files.has(a.fileId)) {
+        allActive += 1
+        byKind[a.kind] = (byKind[a.kind] ?? 0) + 1
+      }
+    }
+
+    const filtered = allProjectArts
+      .filter((a) => {
+        if (!this.files.has(a.fileId)) return false
+        if (query.status !== 'all' && a.status !== query.status) return false
+        if (query.kind && a.kind !== query.kind) return false
+        return true
+      })
+      .sort((a, b) => a.displayOrder - b.displayOrder || b.updatedAt.localeCompare(a.updatedAt))
+      .map((a) => this.toMockArtifactView(a))
+
+    return {
+      artifacts: filtered,
+      counts: { all: allActive, byKind, shared: 0 },
+    }
   }
 }
 

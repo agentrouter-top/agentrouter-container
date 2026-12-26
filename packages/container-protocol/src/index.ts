@@ -1,5 +1,6 @@
 export * from './actors.ts'
 export * from './annotations.ts'
+export * from './artifacts.ts'
 export * from './lane-quota.ts'
 export * from './catalog.ts'
 export * from './cards.ts'

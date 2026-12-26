@@ -829,6 +829,12 @@ export function sanitizePublishDeliverablesInput(
       ...(f.description
         ? { description: sanitizeEdgeText(f.description, { secrets }) || undefined }
         : {}),
+      ...(f.artifactTitle
+        ? { artifactTitle: sanitizeEdgeText(f.artifactTitle, { secrets }) || undefined }
+        : {}),
+      ...(f.artifactSummary
+        ? { artifactSummary: sanitizeEdgeText(f.artifactSummary, { secrets }) || undefined }
+        : {}),
     })),
     ...(input.matrix
       ? { matrix: sanitizeCardValue(input.matrix, secrets) as PublishDeliverablesRequest['matrix'] }

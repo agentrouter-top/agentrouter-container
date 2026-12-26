@@ -28,6 +28,8 @@ import type {
 } from './config.ts'
 import { HttpError } from './errors.ts'
 import type { SandboxStorage } from './storage.ts'
+import { ArtifactSharesDomain } from './domains/artifacts/artifact-shares-repo.ts'
+import { ArtifactsDomain } from './domains/artifacts/artifacts-repo.ts'
 import { LocalAuthDomain } from './domains/auth/local-auth-repo.ts'
 import { BillingAccountsDomain } from './domains/billing/accounts-repo.ts'
 import { DualPoolLeasesDomain } from './domains/billing/dual-pool-leases-repo.ts'
@@ -118,6 +120,8 @@ export class ContainerStore {
   readonly treeTrash: TreeTrashDomain
   readonly externalRefs: ExternalRefsDomain
   readonly operator: OperatorControlPlaneFacade
+  readonly artifacts: ArtifactsDomain
+  readonly artifactShares: ArtifactSharesDomain
   private readonly signalsIntakeDomain: SignalsIntakeDomain
   private readonly approvalCallbacksDomain: ApprovalCallbacksDomain
 
@@ -289,6 +293,12 @@ export class ContainerStore {
         this.externalRefs.listBridgeExternalRefDescriptors(projectId),
       findMountedExternalRefFileById: (projectId, fileId) =>
         this.externalRefs.findMountedExternalRefFileById(projectId, fileId),
+      syncPublishedDeliverablesTx: (c, inp) => this.artifacts.syncPublishedDeliverablesTx(c, inp),
+      emitArtifactUpsertedPayloads: (p) => this.artifacts.emitUpsertedPayloads(p),
+      touchArtifactsForFileVersionTx: (c, pid, fid) => this.artifacts.touchArtifactsForFileVersionTx(c, pid, fid),
+      syncArtifactsOnFilesRenamedOrMovedTx: (c, pid, ch) => this.artifacts.syncArtifactsOnFilesRenamedOrMovedTx(c, pid, ch),
+      notifyArtifactsForFiles: (pid, fids, r) => this.artifacts.notifyArtifactsForFiles(pid, fids, r),
+      notifyArtifactsArchivedForFiles: (pid, fids, r) => this.artifacts.notifyArtifactsArchivedForFiles(pid, fids, r),
     }
 
     this.authDomain = new LocalAuthDomain(ctx)
@@ -335,6 +345,8 @@ export class ContainerStore {
     this.treeTrash = new TreeTrashDomain(ctx)
     this.externalRefs = new ExternalRefsDomain(ctx)
     this.operator = new OperatorControlPlaneFacade(ctx, this.entitlementsService)
+    this.artifacts = new ArtifactsDomain(ctx)
+    this.artifactShares = new ArtifactSharesDomain(ctx, this.artifacts)
     this.signalsIntakeDomain = new SignalsIntakeDomain(ctx)
     this.approvalCallbacksDomain = new ApprovalCallbacksDomain(ctx)
   }
@@ -704,27 +716,16 @@ export class ContainerStore {
 
   // ---- Sandbox Files, Cloud Text Primitives & Dual-Layer Spaces Facade ----------------------------------
 
-  uploadFile: SandboxFilesDomain['uploadFile'] = (...args) =>
-    this.sandboxFilesDomain.uploadFile(...args)
-  uploadFileStream: SandboxFilesDomain['uploadFileStream'] = (...args) =>
-    this.sandboxFilesDomain.uploadFileStream(...args)
-  instantCheckProjectFiles: SandboxFilesDomain['instantCheckProjectFiles'] = (...args) =>
-    this.sandboxFilesDomain.instantCheckProjectFiles(...args)
-  createPresignedProjectUpload: SandboxFilesDomain['createPresignedProjectUpload'] = (...args) =>
-    this.sandboxFilesDomain.createPresignedProjectUpload(...args)
-  completePresignedProjectUpload: SandboxFilesDomain['completePresignedProjectUpload'] = (
-    ...args
-  ) => this.sandboxFilesDomain.completePresignedProjectUpload(...args)
-  listProjectFiles: SandboxFilesDomain['listProjectFiles'] = (...args) =>
-    this.sandboxFilesDomain.listProjectFiles(...args)
-  getFileForDownload: SandboxFilesDomain['getFileForDownload'] = (...args) =>
-    this.sandboxFilesDomain.getFileForDownload(...args)
-  deleteProjectFile: SandboxFilesDomain['deleteProjectFile'] = (...args) =>
-    this.sandboxFilesDomain.deleteProjectFile(...args)
-  saveWorkingDraftFile: SandboxFilesDomain['saveWorkingDraftFile'] = (...args) =>
-    this.sandboxFilesDomain.saveWorkingDraftFile(...args)
-  organizeProjectFiles: SandboxFilesDomain['organizeProjectFiles'] = (...args) =>
-    this.sandboxFilesDomain.organizeProjectFiles(...args)
+  uploadFile: SandboxFilesDomain['uploadFile'] = (...args) => this.sandboxFilesDomain.uploadFile(...args)
+  uploadFileStream: SandboxFilesDomain['uploadFileStream'] = (...args) => this.sandboxFilesDomain.uploadFileStream(...args)
+  instantCheckProjectFiles: SandboxFilesDomain['instantCheckProjectFiles'] = (...args) => this.sandboxFilesDomain.instantCheckProjectFiles(...args)
+  createPresignedProjectUpload: SandboxFilesDomain['createPresignedProjectUpload'] = (...args) => this.sandboxFilesDomain.createPresignedProjectUpload(...args)
+  completePresignedProjectUpload: SandboxFilesDomain['completePresignedProjectUpload'] = (...args) => this.sandboxFilesDomain.completePresignedProjectUpload(...args)
+  listProjectFiles: SandboxFilesDomain['listProjectFiles'] = (...args) => this.sandboxFilesDomain.listProjectFiles(...args)
+  getFileForDownload: SandboxFilesDomain['getFileForDownload'] = (...args) => this.sandboxFilesDomain.getFileForDownload(...args)
+  deleteProjectFile: SandboxFilesDomain['deleteProjectFile'] = (...args) => this.sandboxFilesDomain.deleteProjectFile(...args)
+  saveWorkingDraftFile: SandboxFilesDomain['saveWorkingDraftFile'] = (...args) => this.sandboxFilesDomain.saveWorkingDraftFile(...args)
+  organizeProjectFiles: SandboxFilesDomain['organizeProjectFiles'] = (...args) => this.sandboxFilesDomain.organizeProjectFiles(...args)
   getUnifiedWorkspaceTree = async (
     expectedAccess: string | ProjectAccessContext,
     options: { includeArchived?: boolean } = {},

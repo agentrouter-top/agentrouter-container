@@ -250,11 +250,70 @@ export function openSseStream(
       cleanup()
     }
   }
+  const onArtifactUpserted = (rawPayload: unknown) => {
+    if (closed) return
+    const rec =
+      rawPayload && typeof rawPayload === 'object' ? (rawPayload as Record<string, unknown>) : null
+    const art =
+      rec?.artifact && typeof rec.artifact === 'object'
+        ? (rec.artifact as Record<string, unknown>)
+        : null
+    if (isCustomerNonOperator && manualReleaseActive) {
+      if (art?.area === 'working') return
+      void (async () => {
+        if (closed) return
+        try {
+          const safeCounts = await ctx.store.artifacts.computeCounts(projectId, true)
+          if (closed) return
+          writeSseFrame(
+            `event: artifact_upserted\ndata: ${JSON.stringify({ ...(rec ?? {}), counts: safeCounts })}\n\n`,
+          )
+        } catch {
+          // ignore transient count error
+        }
+      })()
+      return
+    }
+    try {
+      writeSseFrame(`event: artifact_upserted\ndata: ${JSON.stringify(rawPayload)}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
+  const onArtifactArchived = (rawPayload: unknown) => {
+    if (closed) return
+    const rec =
+      rawPayload && typeof rawPayload === 'object' ? (rawPayload as Record<string, unknown>) : null
+    if (isCustomerNonOperator && manualReleaseActive) {
+      if (rec?.area === 'working') return
+      void (async () => {
+        if (closed) return
+        try {
+          const safeCounts = await ctx.store.artifacts.computeCounts(projectId, true)
+          if (closed) return
+          const { area: _area, ...publicRec } = rec ?? {}
+          writeSseFrame(
+            `event: artifact_archived\ndata: ${JSON.stringify({ ...publicRec, counts: safeCounts })}\n\n`,
+          )
+        } catch {
+          // ignore transient count error
+        }
+      })()
+      return
+    }
+    try {
+      writeSseFrame(`event: artifact_archived\ndata: ${JSON.stringify(rawPayload)}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
   const eventChannel = `project:${projectId}`
   const studioChannel = `studio_status:${projectId}`
   const usageChannel = `usage_status:${projectId}`
   const annotationChannel = `annotation:${projectId}`
   const canvasFocusChannel = `canvas_focus:${projectId}`
+  const artifactUpsertedChannel = `artifact_upserted:${projectId}`
+  const artifactArchivedChannel = `artifact_archived:${projectId}`
   const releaseModeChannel = `release_mode:${projectId}`
   const autoReleaseOverrideChannel = projectOwnerSubject
     ? `auto_release_override:${projectOwnerSubject}`
@@ -264,6 +323,8 @@ export function openSseStream(
   ctx.store.eventsBus.on(usageChannel, onUsageStatus)
   ctx.store.eventsBus.on(annotationChannel, onAnnotationEvent)
   ctx.store.eventsBus.on(canvasFocusChannel, onCanvasFocus)
+  ctx.store.eventsBus.on(artifactUpsertedChannel, onArtifactUpserted)
+  ctx.store.eventsBus.on(artifactArchivedChannel, onArtifactArchived)
   ctx.store.eventsBus.on(releaseModeChannel, onReleaseMode)
   if (autoReleaseOverrideChannel) {
     ctx.store.eventsBus.on(autoReleaseOverrideChannel, onAutoReleaseOverride)
@@ -324,6 +385,8 @@ export function openSseStream(
     ctx.store.eventsBus.off(usageChannel, onUsageStatus)
     ctx.store.eventsBus.off(annotationChannel, onAnnotationEvent)
     ctx.store.eventsBus.off(canvasFocusChannel, onCanvasFocus)
+    ctx.store.eventsBus.off(artifactUpsertedChannel, onArtifactUpserted)
+    ctx.store.eventsBus.off(artifactArchivedChannel, onArtifactArchived)
     ctx.store.eventsBus.off(releaseModeChannel, onReleaseMode)
     if (autoReleaseOverrideChannel) {
       ctx.store.eventsBus.off(autoReleaseOverrideChannel, onAutoReleaseOverride)

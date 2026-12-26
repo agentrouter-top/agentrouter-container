@@ -4,12 +4,14 @@ import {
   PostAgentEventInputSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
+  type ArtifactSseUpsertedPayload,
   type CreditHold,
   type CreditLedgerEntry,
   type DeliverableFileRef,
   type EventAttachment,
   type EventLane,
   type EventPayload,
+  type ProjectArtifactView,
   type ProjectEvent,
   type ProjectUsageSummary,
 } from '@agentrouter-top/container-protocol'
@@ -449,6 +451,7 @@ export class EventsDomain {
     deliverables: DeliverableFileRef[]
     settledHold: CreditHold | null
     ledgerEntry: CreditLedgerEntry | null
+    artifacts?: ProjectArtifactView[]
   }> {
     const body = PublishDeliverablesRequestSchema.parse(rawBody)
 
@@ -488,6 +491,8 @@ export class EventsDomain {
             deliverables: existingDeliverables,
             settledHold: existingHold,
             ledgerEntry: null,
+            artifacts: undefined as ProjectArtifactView[] | undefined,
+            artifactSsePayloads: [] as ArtifactSseUpsertedPayload[],
             deduplicated: true,
           }
         }
@@ -658,20 +663,43 @@ export class EventsDomain {
         }
       }
 
+      let syncedArtifacts: ProjectArtifactView[] | undefined
+      let artifactSsePayloads: ArtifactSseUpsertedPayload[] = []
       if (!deduplicated) {
+        if (this.ctx.syncPublishedDeliverablesTx) {
+          const synced = await this.ctx.syncPublishedDeliverablesTx(client, {
+            projectId: project.id,
+            subject: project.subject,
+            files: body.files,
+          })
+          syncedArtifacts = synced.artifacts
+          artifactSsePayloads = synced.ssePayloads
+        }
         await this.ctx.refreshDeterministicHandoffSummaryTx(client, project.id, event.seq, agentId)
       }
-      return { event, deliverables, settledHold, ledgerEntry, deduplicated }
+      return {
+        event,
+        deliverables,
+        settledHold,
+        ledgerEntry,
+        artifacts: syncedArtifacts,
+        artifactSsePayloads,
+        deduplicated,
+      }
     })
 
     if (!result.deduplicated) {
       this.ctx.notifyProject(projectId, result.event)
+      if (result.artifactSsePayloads.length > 0) {
+        this.ctx.emitArtifactUpsertedPayloads?.(result.artifactSsePayloads)
+      }
     }
     return {
       event: result.event,
       deliverables: result.deliverables,
       settledHold: result.settledHold,
       ledgerEntry: result.ledgerEntry,
+      ...(result.artifacts ? { artifacts: result.artifacts } : {}),
     }
   }
 

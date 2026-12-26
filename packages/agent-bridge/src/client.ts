@@ -5,6 +5,7 @@ import { z } from 'zod'
 import {
   ABP_PROTOCOL_VERSION,
   AcquireWorkerLeaseResponseSchema,
+  ArchiveProjectArtifactResponseSchema,
   BridgeAgentProfileResponseSchema,
   BridgeCatalogResponseSchema,
   BridgeErrorResponseSchema,
@@ -19,6 +20,7 @@ import {
   HandoffContextResponseSchema,
   HeartbeatResponseSchema,
   ListAnnotationsResponseSchema,
+  ListProjectArtifactsResponseSchema,
   ListProjectsResponseSchema,
   PostEventResponseSchema,
   ProjectEventSchema,
@@ -37,8 +39,11 @@ import {
   UpdateHandoffSummaryResponseSchema,
   UpdateStudioStatusResponseSchema,
   UploadSandboxFileResponseSchema,
+  UpsertProjectArtifactResponseSchema,
   type AcquireWorkerLeaseRequest,
   type AcquireWorkerLeaseResponse,
+  type ArchiveProjectArtifactInput,
+  type ArchiveProjectArtifactResponse,
   type BridgeAgentProfileResponse,
   type BridgeCatalogResponse,
   type BridgeExecutorHeartbeatRequest,
@@ -59,6 +64,8 @@ import {
   type HeartbeatResponse,
   type ListAnnotationsQuery,
   type ListAnnotationsResponse,
+  type ListProjectArtifactsQuery,
+  type ListProjectArtifactsResponse,
   type ListProjectsQuery,
   type ListProjectsResponse,
   type PostAgentEventInput,
@@ -88,6 +95,8 @@ import {
   type UpdateStudioStatusRequest,
   type UpdateStudioStatusResponse,
   type UploadSandboxFileResponse,
+  type UpsertProjectArtifactInput,
+  type UpsertProjectArtifactResponse,
 } from '@agentrouter-top/container-protocol'
 
 import {
@@ -853,6 +862,47 @@ export class AgentBridgeClient {
       'POST',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/deliverables`,
       PublishDeliverablesResponseSchema,
+      input,
+    )
+  }
+
+  async upsertArtifact(
+    projectId: string,
+    input: UpsertProjectArtifactInput,
+  ): Promise<UpsertProjectArtifactResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/artifacts/upsert`,
+      UpsertProjectArtifactResponseSchema,
+      input,
+    )
+  }
+
+  async listArtifacts(
+    projectId: string,
+    query: Partial<ListProjectArtifactsQuery> = {},
+  ): Promise<ListProjectArtifactsResponse> {
+    const params = new URLSearchParams()
+    if (query.kind) params.set('kind', query.kind)
+    if (query.status) params.set('status', query.status)
+    if (query.includeStale !== undefined) params.set('includeStale', String(query.includeStale))
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/artifacts${qs ? `?${qs}` : ''}`,
+      ListProjectArtifactsResponseSchema,
+    )
+  }
+
+  async archiveArtifact(
+    projectId: string,
+    artifactId: string,
+    input: ArchiveProjectArtifactInput = { status: 'archived' },
+  ): Promise<ArchiveProjectArtifactResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/archive`,
+      ArchiveProjectArtifactResponseSchema,
       input,
     )
   }

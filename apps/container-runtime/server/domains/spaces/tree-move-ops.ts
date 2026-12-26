@@ -385,6 +385,19 @@ export async function moveProjectNodes(
     }
 
     await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+    const touchedArtifactFileIds =
+      affectedFileIds.length > 0
+        ? ((await ctx.syncArtifactsOnFilesRenamedOrMovedTx?.(
+            client,
+            project.id,
+            undoSnapshot
+              .filter((e) => e.kind === 'file')
+              .map((e) => ({
+                fileId: e.id,
+                ...(e.nextPath ? { newFilename: splitParentAndName(e.nextPath).name } : {}),
+              })),
+          )) ?? [])
+        : []
 
     let event: ProjectEvent | null = null
     if (firstMovedFile) {
@@ -406,11 +419,14 @@ export async function moveProjectNodes(
       event = appended.event
     }
 
-    return { movedFiles, movedFolders, undoSnapshot, event }
+    return { movedFiles, movedFolders, undoSnapshot, event, touchedArtifactFileIds }
   })
 
   if (txRes.event) {
     ctx.notifyProject(projectId, txRes.event)
+  }
+  if (txRes.touchedArtifactFileIds.length > 0) {
+    await ctx.notifyArtifactsForFiles?.(projectId, txRes.touchedArtifactFileIds, 'updated')
   }
   return {
     movedFiles: txRes.movedFiles,
@@ -570,6 +586,14 @@ export async function undoMoveProjectNodes(
     }
 
     await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
+    const touchedArtifactFileIds =
+      restoredFileIds.length > 0
+        ? ((await ctx.syncArtifactsOnFilesRenamedOrMovedTx?.(
+            client,
+            project.id,
+            validatedFiles.map((fe) => ({ fileId: fe.id, newFilename: fe.name })),
+          )) ?? [])
+        : []
 
     let event: ProjectEvent | null = null
     if (firstRestored) {
@@ -589,11 +613,14 @@ export async function undoMoveProjectNodes(
       )
       event = appended.event
     }
-    return { restoredCount, event }
+    return { restoredCount, event, touchedArtifactFileIds }
   })
 
   if (txRes.event) {
     ctx.notifyProject(projectId, txRes.event)
+  }
+  if (txRes.touchedArtifactFileIds.length > 0) {
+    await ctx.notifyArtifactsForFiles?.(projectId, txRes.touchedArtifactFileIds, 'updated')
   }
   return { restoredCount: txRes.restoredCount }
 }

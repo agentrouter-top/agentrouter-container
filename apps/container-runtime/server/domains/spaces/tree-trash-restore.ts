@@ -338,6 +338,7 @@ export async function restoreProjectTrash(
         restoredFoldersCount: 0,
         renamedItems: [] as Array<{ from: string; to: string }>,
         event: null as ProjectEvent | null,
+        restoredFileIds: [] as string[],
       }
     }
 
@@ -546,11 +547,15 @@ export async function restoreProjectTrash(
       restoredFoldersCount: sortedFolders.length,
       renamedItems,
       event,
+      restoredFileIds,
     }
   })
 
   if (txRes.event) {
     ctx.notifyProject(projectId, txRes.event)
+  }
+  if (txRes.restoredFileIds.length > 0) {
+    await ctx.notifyArtifactsForFiles?.(projectId, txRes.restoredFileIds, 'restored')
   }
 
   const trashCount = await getTrashCount(projectId, hideWorkingForCount, retentionDays)
@@ -606,6 +611,9 @@ export async function purgeProjectTrash(
   const folderIds = targetFolders.map((r) => String(r.id))
 
   const filePurge = await safePurgeSandboxFileIds(ctx.pool, ctx.storage, fileIds, project.id)
+  if (fileIds.length > 0 && filePurge.purgedFilesCount > 0) {
+    await ctx.notifyArtifactsArchivedForFiles?.(project.id, fileIds, 'purged')
+  }
 
   let purgedFoldersCount = 0
   if (folderIds.length > 0) {

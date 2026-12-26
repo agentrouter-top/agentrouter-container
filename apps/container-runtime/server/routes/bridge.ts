@@ -15,6 +15,7 @@ import {
 } from '../domains/spaces/tree-crud-schemas.ts'
 import { HttpError } from '../errors.ts'
 import { getTelemetrySummary } from '../telemetry.ts'
+import { tryRouteBridgeArtifacts } from './artifacts.ts'
 import {
   contentDisposition,
   decodeHeaderValue,
@@ -470,6 +471,10 @@ export async function routeBridge(
         accessGate.clearTurnInFlight(projectId)
       }
       sendJson(res, result.deduplicated ? 200 : 201, result)
+      return
+    }
+
+    if (await tryRouteBridgeArtifacts(ctx, projectId, rest, method, url, req, res)) {
       return
     }
 

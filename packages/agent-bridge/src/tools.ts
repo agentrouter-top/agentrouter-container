@@ -1,4 +1,4 @@
-// The 28 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
+// The 31 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
 // (Antigravity, Claude Code, Codex, Cursor, OpenClaw).
 // Strictly generic Product 1 primitives — Cloud-First direct space access + works with ANY Business Container consumer app.
 import { randomUUID } from 'node:crypto'
@@ -11,6 +11,7 @@ import {
   AgentChallengeEventBodySchema,
   AgentHandoffEventBodySchema,
   ArtifactAnchorSchema,
+  ArtifactKindSchema,
   BridgeSpaceOrganizeOperationSchema,
   BridgeSpacePatchEditSchema,
   CanvasActivityEventBodySchema,
@@ -65,8 +66,11 @@ import {
   syncProjectSandbox,
   writeProjectCursor,
 } from './sandbox.ts'
+import { createArtifactTools } from './tools-artifacts.ts'
 import { createCanvasFeedbackTools } from './tools-canvas-feedback.ts'
 import { createSignalTools } from './tools-signals.ts'
+
+export * from './tools-artifacts.ts'
 
 export {
   BridgeCanvasFocusResponseSchema,
@@ -124,6 +128,9 @@ function inferMimeType(filename: string): string {
       return 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
     case '.md':
       return 'text/markdown; charset=utf-8'
+    case '.html':
+    case '.htm':
+      return 'text/html; charset=utf-8'
     case '.txt':
       return 'text/plain; charset=utf-8'
     case '.json':
@@ -346,7 +353,7 @@ async function resolveCustomerDownloadLinks(
   return { links, attachments }
 }
 
-export const BRIDGE_MCP_TOOL_COUNT = 28
+export const BRIDGE_MCP_TOOL_COUNT = 31
 
 export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[] {
   const rawStrict = process.env.AR_WATCH_STRICT_ISOLATION?.trim().toLowerCase()
@@ -1662,6 +1669,10 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
                 mimeType: z.string().min(1).optional(),
                 role: z.string().optional(),
                 description: z.string().optional(),
+                artifactKind: ArtifactKindSchema.optional(),
+                artifactTitle: z.string().trim().min(1).max(200).optional(),
+                artifactSummary: z.string().trim().max(500).optional(),
+                includeInPack: z.boolean().optional(),
               })
               .refine((f) => Boolean(f.fileId || f.localPath), {
                 message: 'Each deliverable file requires either fileId (Cloud Space) or localPath',
@@ -1681,6 +1692,10 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           fileId: string
           role?: string
           description?: string
+          artifactKind?: string
+          artifactTitle?: string
+          artifactSummary?: string
+          includeInPack?: boolean
         }> = []
 
         for (const item of args.files) {
@@ -1689,6 +1704,10 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
               fileId: item.fileId,
               role: item.role,
               description: item.description,
+              ...(item.artifactKind ? { artifactKind: item.artifactKind } : {}),
+              ...(item.artifactTitle ? { artifactTitle: item.artifactTitle } : {}),
+              ...(item.artifactSummary ? { artifactSummary: item.artifactSummary } : {}),
+              ...(item.includeInPack !== undefined ? { includeInPack: item.includeInPack } : {}),
             })
             continue
           }
@@ -1721,6 +1740,10 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             fileId: uploaded.file.id,
             role: item.role,
             description: item.description,
+            ...(item.artifactKind ? { artifactKind: item.artifactKind } : {}),
+            ...(item.artifactTitle ? { artifactTitle: item.artifactTitle } : {}),
+            ...(item.artifactSummary ? { artifactSummary: item.artifactSummary } : {}),
+            ...(item.includeInPack !== undefined ? { includeInPack: item.includeInPack } : {}),
           })
         }
 
@@ -2051,5 +2074,6 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
     ...createCanvasFeedbackTools(ctx),
     ...createSignalTools(ctx),
+    ...createArtifactTools(ctx),
   ]
 }

@@ -332,11 +332,15 @@ export class TreeTrashDomain {
         deletedFoldersCount,
         expiresAt,
         event,
+        affectedFileIds,
       }
     })
 
     if (txRes.event) {
       this.ctx.notifyProject(projectId, txRes.event)
+    }
+    if (txRes.affectedFileIds.length > 0) {
+      await this.ctx.notifyArtifactsArchivedForFiles?.(projectId, txRes.affectedFileIds, 'trashed')
     }
 
     const { trashCount } = await this.getTrashSummaryCounts(

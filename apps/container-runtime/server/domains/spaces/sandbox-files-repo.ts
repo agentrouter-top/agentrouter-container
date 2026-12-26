@@ -519,6 +519,9 @@ export class SandboxFilesDomain {
         if (txOutcome.event) {
           this.ctx.notifyProject(project.id, txOutcome.event)
         }
+        if (txOutcome.artifactTouched) {
+          await this.ctx.notifyArtifactsForFiles?.(project.id, [txOutcome.file.id], 'version_bumped')
+        }
         return {
           ...txOutcome.file,
           ...(txOutcome.unchanged ? { unchanged: true } : {}),
@@ -650,6 +653,9 @@ export class SandboxFilesDomain {
         }
         if (txOutcome.event) {
           this.ctx.notifyProject(project.id, txOutcome.event)
+        }
+        if (txOutcome.artifactTouched) {
+          await this.ctx.notifyArtifactsForFiles?.(project.id, [txOutcome.file.id], 'version_bumped')
         }
         return {
           ...txOutcome.file,
@@ -2045,7 +2051,20 @@ export class SandboxFilesDomain {
         body.summary?.trim() ||
         (movedCount > 0 ? `已整理 ${movedCount} 份项目文件至结构化目录` : null)
 
+      let touchedArtifactFileIds: string[] = []
       if (movedCount > 0) {
+        const changedChanges = results
+          .filter((r) => r.changed)
+          .map((r) => ({
+            fileId: r.fileId,
+            ...(r.newFilename !== r.previousFilename ? { newFilename: r.newFilename } : {}),
+          }))
+        touchedArtifactFileIds =
+          (await this.ctx.syncArtifactsOnFilesRenamedOrMovedTx?.(
+            client,
+            project.id,
+            changedChanges,
+          )) ?? []
         await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
         if (body.emitEvent !== false) {
           const firstMoved = results.find((r) => r.changed)
@@ -2084,6 +2103,7 @@ export class SandboxFilesDomain {
         results,
         summary: summaryText,
         event: emittedEvent,
+        touchedArtifactFileIds,
       }
     }).catch(async (err: unknown) => {
       if (
@@ -2109,8 +2129,12 @@ export class SandboxFilesDomain {
     if (txResult.event) {
       this.ctx.notifyProject(projectId, txResult.event)
     }
+    if (txResult.touchedArtifactFileIds.length > 0) {
+      await this.ctx.notifyArtifactsForFiles?.(projectId, txResult.touchedArtifactFileIds, 'updated')
+    }
 
-    return txResult
+    const { touchedArtifactFileIds: _touched, ...responsePayload } = txResult
+    return responsePayload
   }
 
   async buildUnifiedWorkspaceTree(input: {
