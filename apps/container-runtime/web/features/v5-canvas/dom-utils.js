@@ -1,16 +1,21 @@
-// Safe DOM, SVG, Path, Time & File-Classification Helpers for XuZhang V5 Canvas.
+// Safe DOM, SVG, Path, Time, PDF Geometry/TextLayer & File-Classification Helpers for XuZhang V5 Canvas.
 // Strictly constructs DOM via createElement / createElementNS / textContent — ZERO HTML-string sinks.
 
-const SVG_NS = 'http://www.w3.org/2000/svg'
+import { A4_HEIGHT_PX, A4_WIDTH_PX } from '../../modules/state.js'
 
-const A4_DOC_EXTS = new Set(['.docx', '.doc', '.rtf', '.odt', '.wps'])
+const SVG_NS = 'http://www.w3.org/2000/svg'
+export const PDF_LANDSCAPE_MAX_WIDTH_PX = 960
+export const PDF_VIRTUAL_WINDOW_RADIUS = 6
+
+const A4_DOC_EXTS = new Set(['.docx', '.doc', '.docm', '.rtf', '.odt', '.wps'])
 const OFFICE_PDF_CONVERTIBLE_EXTS = new Set([
-  '.doc', '.wps', '.rtf', '.odt',
-  '.ppt', '.pptx', '.odp', '.dps',
+  '.doc', '.docm', '.wps', '.rtf', '.odt',
+  '.ppt', '.pptx', '.pptm', '.odp', '.dps',
   '.xls', '.et', '.ods',
 ])
 const OFFICE_PDF_CONVERTIBLE_MIMES = new Set([
   'application/msword',
+  'application/vnd.ms-word.document.macroenabled.12',
   'application/rtf',
   'text/rtf',
   'application/vnd.oasis.opendocument.text',
@@ -18,12 +23,14 @@ const OFFICE_PDF_CONVERTIBLE_MIMES = new Set([
   'application/vnd.ms-works',
   'application/vnd.ms-powerpoint',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.ms-powerpoint.presentation.macroenabled.12',
   'application/vnd.oasis.opendocument.presentation',
   'application/ksdps',
   'application/vnd.ms-excel',
   'application/vnd.oasis.opendocument.spreadsheet',
   'application/kset',
 ])
+const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 const PDF_EXTS = new Set(['.pdf'])
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.heic'])
 const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff'])
@@ -332,6 +339,28 @@ export function isOoxmlDocx(file) {
   return getLowerFileExt(file) === '.docx'
 }
 
+export function isGotenbergDocxEligible(file) {
+  if (!file || typeof file !== 'object') return false
+  if (isOoxmlDocx(file)) return true
+  const ext = getLowerFileExt(file)
+  if (ext && ext !== '.docx') return false
+  const mime = String(file.mimeType || '').split(';')[0]?.trim().toLowerCase() || ''
+  return mime === DOCX_MIME
+}
+
+export function hasPdfMagicBytes(buffer) {
+  if (!buffer) return false
+  const bytes = buffer instanceof Uint8Array
+    ? buffer
+    : ArrayBuffer.isView(buffer)
+      ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+      : buffer instanceof ArrayBuffer
+        ? new Uint8Array(buffer)
+        : null
+  if (!bytes || bytes.byteLength < 4) return false
+  return bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46
+}
+
 export function isOfficePdfConvertible(file) {
   if (!file || typeof file !== 'object') return false
   if (isOoxmlDocx(file)) return false
@@ -431,4 +460,144 @@ export function buildBinaryFallbackCard(targetFile, downloadUrl) {
       }),
     ),
   )
+}
+
+let sharedPdfMeasureCtx = null
+let pdfMeasureCtxChecked = false
+function getPdfTextMeasureCtx() {
+  if (pdfMeasureCtxChecked) return sharedPdfMeasureCtx
+  pdfMeasureCtxChecked = true
+  try {
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      const ctx = document.createElement('canvas')?.getContext?.('2d')
+      if (ctx && typeof ctx.measureText === 'function') sharedPdfMeasureCtx = ctx
+    }
+  } catch {
+    sharedPdfMeasureCtx = null
+  }
+  return sharedPdfMeasureCtx
+}
+
+export function computeLogicalPageDimensions(baseVp) {
+  const rawW = Math.max(1, Number(baseVp?.width) || 595)
+  const rawH = Math.max(1, Number(baseVp?.height) || 842)
+  const isLandscape = rawW > rawH * 1.05
+  const logicalWidth = isLandscape
+    ? Math.min(PDF_LANDSCAPE_MAX_WIDTH_PX, Math.max(A4_WIDTH_PX, Math.round(rawW)))
+    : A4_WIDTH_PX
+  const logicalScale = logicalWidth / rawW
+  const logicalHeight = Math.max(200, Math.round(rawH * logicalScale))
+  return { logicalWidth, logicalHeight, logicalScale, isLandscape }
+}
+
+function multiplyPdfTransform(m1, m2) {
+  return [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ]
+}
+
+function hydrateOfficialTextLayerSpans(layer, textDivs, vpScale) {
+  for (const span of textDivs || []) {
+    if (!span || !span.classList) continue
+    span.classList.add('v5-pdf-text-span')
+    const st = span.style
+    if (!st) continue
+    const fh = parseFloat(typeof st.getPropertyValue === 'function' ? st.getPropertyValue('--font-height') : '')
+    if (Number.isFinite(fh) && fh > 0) {
+      st.fontSize = `${(fh * vpScale).toFixed(2)}px`
+      st.lineHeight = '1'
+    }
+    const sx = typeof st.getPropertyValue === 'function' ? st.getPropertyValue('--scale-x').trim() : ''
+    const rot = typeof st.getPropertyValue === 'function' ? st.getPropertyValue('--rotate').trim() : ''
+    if (sx || rot) {
+      const parts = []
+      if (rot) parts.push(`rotate(${rot})`)
+      if (sx) parts.push(`scaleX(${sx})`)
+      st.transform = parts.join(' ')
+      st.transformOrigin = '0% 0%'
+    }
+  }
+  return layer
+}
+
+export async function buildSelectablePdfTextLayer(page, logicalVp, pdfjsLib, measureCtxOverride = null) {
+  if (!page || typeof page.getTextContent !== 'function') return null
+  try {
+    const textContent = await page.getTextContent()
+    const layerW = Math.round(logicalVp.width || A4_WIDTH_PX)
+    const layerH = Math.round(logicalVp.height || A4_HEIGHT_PX)
+    const vpScale = Number(logicalVp.scale) || 1
+    const layer = el('div', {
+      className: 'v5-pdf-text-layer',
+      style: { width: `${layerW}px`, height: `${layerH}px` },
+    })
+
+    // Primary path: Official Mozilla PDF.js TextLayer (pixel-accurate font metrics & scaleX)
+    if (typeof pdfjsLib?.TextLayer === 'function' && logicalVp?.rawDims && textContent?.styles) {
+      try {
+        const tl = new pdfjsLib.TextLayer({ textContentSource: textContent, container: layer, viewport: logicalVp })
+        await tl.render()
+        layer.style.width = `${layerW}px`
+        layer.style.height = `${layerH}px`
+        return hydrateOfficialTextLayerSpans(layer, tl.textDivs, vpScale)
+      } catch {
+        layer.replaceChildren()
+      }
+    }
+
+    // Fallback path (unit tests / mock PDF.js): accurate scaleX width alignment via measureText
+    const items = Array.isArray(textContent?.items) ? textContent.items : []
+    const stylesMap = textContent?.styles && typeof textContent.styles === 'object' ? textContent.styles : {}
+    const vpTransform = Array.isArray(logicalVp.transform) && logicalVp.transform.length === 6
+      ? logicalVp.transform
+      : [vpScale, 0, 0, -vpScale, 0, layerH]
+    const combine = typeof pdfjsLib?.Util?.transform === 'function' ? pdfjsLib.Util.transform : multiplyPdfTransform
+    const measureCtx = measureCtxOverride || getPdfTextMeasureCtx()
+
+    for (const item of items) {
+      const str = typeof item?.str === 'string' ? item.str : ''
+      if (!str) continue
+      const itemTx = Array.isArray(item.transform) && item.transform.length === 6 ? item.transform : [12, 0, 0, 12, 0, 0]
+      const tx = combine(vpTransform, itemTx)
+      const fontHeight = Math.max(8, Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12)
+      const angle = Math.atan2(tx[1], tx[0])
+      const styleMeta = item.fontName ? stylesMap[item.fontName] : null
+      const fontFamily = styleMeta?.fontFamily || 'sans-serif'
+      const ascentRatio = Number.isFinite(styleMeta?.ascent) && styleMeta.ascent > 0
+        ? Math.min(1, Math.max(0.65, styleMeta.ascent))
+        : 0.88
+      const spanStyle = {
+        left: `${(Number.isFinite(tx[4]) ? tx[4] : 0).toFixed(2)}px`,
+        top: `${(Number.isFinite(tx[5]) ? tx[5] - fontHeight * ascentRatio : 0).toFixed(2)}px`,
+        fontSize: `${fontHeight.toFixed(2)}px`,
+        fontFamily,
+        lineHeight: '1',
+      }
+      const transforms = []
+      if (Math.abs(angle) > 0.005) transforms.push(`rotate(${angle.toFixed(4)}rad)`)
+      const targetW = Number(item.width) > 0 ? Number(item.width) * vpScale : 0
+      if (targetW > 0 && measureCtx && typeof measureCtx.measureText === 'function') {
+        measureCtx.font = `${fontHeight.toFixed(2)}px ${fontFamily}`
+        const natW = Number(measureCtx.measureText(str)?.width) || 0
+        if (natW > 0) {
+          const sx = Math.min(4, Math.max(0.25, targetW / natW))
+          if (Math.abs(sx - 1) > 0.01) transforms.push(`scaleX(${sx.toFixed(4)})`)
+        }
+      }
+      if (transforms.length > 0) {
+        spanStyle.transform = transforms.join(' ')
+        spanStyle.transformOrigin = '0% 0%'
+      }
+      layer.appendChild(el('span', { className: 'v5-pdf-text-span', text: str, style: spanStyle }))
+      if (item.hasEOL) layer.appendChild(document.createTextNode('\n'))
+    }
+    return layer
+  } catch {
+    return null
+  }
 }

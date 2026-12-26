@@ -21,9 +21,10 @@ import {
   el,
   findBestMatchingFile,
   getBasename,
+  hasPdfMagicBytes,
+  isGotenbergDocxEligible,
   isNonTextBinaryFile,
   isOfficePdfConvertible,
-  isOoxmlDocx,
   selectPrimaryRigidA4Doc,
 } from './dom-utils.js'
 import { mountReadmeBriefing, formatReadmeSubbarMeta } from './readme-briefing.js'
@@ -64,6 +65,7 @@ export function createV5CanvasController({
   viewportEl = null,
   toastEl = null,
   apiClient = api,
+  loadPdfJs = null,
   onShowToast = null,
   onTabChange = null,
   onDelegateSwarmView = null,
@@ -188,21 +190,13 @@ export function createV5CanvasController({
 
   function buildFileAccessors(file, space = 'repo', projectId = resolveProjectId()) {
     const isPersonal = space === 'personal' || file?.spaceScope === 'shared_customer' || file?.scope === 'shared_customer'
-    if (isPersonal) {
-      return {
-        fetchBuffer: () => apiClient.fetchPersonalSpaceFileArrayBuffer(file.id),
-        fetchPreviewPdfBuffer: () => apiClient.fetchPersonalSpacePreviewPdfArrayBuffer(file.id),
-        fetchText: () => apiClient.fetchPersonalSpaceFileText(file.id),
-        downloadUrl: apiClient.buildPersonalSpaceContentUrl(file.id, { download: true }),
-        spaceLabel: '个人空间',
-      }
-    }
+    const previewFn = isPersonal ? apiClient.fetchPersonalSpacePreviewPdfArrayBuffer : apiClient.fetchFilePreviewPdfArrayBuffer
     return {
-      fetchBuffer: () => apiClient.fetchFileArrayBuffer(projectId, file.id),
-      fetchPreviewPdfBuffer: () => apiClient.fetchFilePreviewPdfArrayBuffer(projectId, file.id),
-      fetchText: () => apiClient.fetchFileText(projectId, file.id),
-      downloadUrl: apiClient.buildFileDownloadUrl(projectId, file.id),
-      spaceLabel: file?.area === 'deliverables' ? '交付成稿' : '工程仓库',
+      fetchBuffer: () => (isPersonal ? apiClient.fetchPersonalSpaceFileArrayBuffer(file.id) : apiClient.fetchFileArrayBuffer(projectId, file.id)),
+      fetchPreviewPdfBuffer: typeof previewFn === 'function' ? () => (isPersonal ? previewFn(file.id) : previewFn(projectId, file.id)) : null,
+      fetchText: () => (isPersonal ? apiClient.fetchPersonalSpaceFileText(file.id) : apiClient.fetchFileText(projectId, file.id)),
+      downloadUrl: isPersonal ? apiClient.buildPersonalSpaceContentUrl(file.id, { download: true }) : apiClient.buildFileDownloadUrl(projectId, file.id),
+      spaceLabel: isPersonal ? '个人空间' : (file?.area === 'deliverables' ? '交付成稿' : '工程仓库'),
     }
   }
 
@@ -305,6 +299,11 @@ export function createV5CanvasController({
     setActiveSpace(resolvedSpace)
     if (resolvedSpace === 'repo') setActiveLeftTab('doc')
 
+    const versionLabel = resolvedSpace === 'repo'
+      ? targetFile?.version || proj?.latestVersion || state.activeReadme?.version || 'v0.1'
+      : ''
+    const showVersionsBtn = Boolean(pid && resolvedSpace === 'repo')
+    const pdfLoaderOpt = typeof loadPdfJs === 'function' ? { loadPdfJs } : {}
     let markdown = markdownOverride !== null ? String(markdownOverride) : ''
     let docxBuffer = null
 
@@ -312,24 +311,49 @@ export function createV5CanvasController({
       const kind = detectPreviewKind(targetFile)
       const access = buildFileAccessors(targetFile, resolvedSpace, pid)
       activeDownloadUrl = access.downloadUrl || ''
-      if (!markdown && isOoxmlDocx(targetFile)) {
-        try {
-          docxBuffer = await access.fetchBuffer()
-        } catch {
-          docxBuffer = null
+      if (!markdown && isGotenbergDocxEligible(targetFile)) {
+        if (typeof access.fetchPreviewPdfBuffer === 'function') {
+          renderSubbarMeta(`${access.spaceLabel} · 正在生成精准版式预览…`, { showVersionsBtn, versionLabel })
+          viewportEl.replaceChildren(el('div', { className: 'v5-canvas-loading', text: '正在生成精准版式预览…' }))
+          try {
+            const pdfBuf = await access.fetchPreviewPdfBuffer()
+            if (destroyed || seq !== openSeq) return null
+            if (hasPdfMagicBytes(pdfBuf)) {
+              const pdfHandle = await mountV5PdfViewer(viewportEl, {
+                file: targetFile, fetchBuffer: async () => pdfBuf, downloadUrl: access.downloadUrl, ...pdfLoaderOpt,
+                initialPage: Number(page) || 1,
+                metaLabel: resolvedSpace === 'personal' ? '个人空间 · 精准版式预览' : '精准版式预览',
+                loadingLabel: '正在生成精准版式预览…', versionLabel,
+                onOpenVersions: resolvedSpace === 'repo' ? (ver) => void openVersions(pid, { initialVersionCode: ver }) : null,
+                annotations: resolvedSpace === 'repo' ? resolveAnnotationsForFile(targetFile) : [],
+                railCollapsed: Boolean(state.railCollapsed),
+              })
+              if (destroyed || seq !== openSeq) { pdfHandle?.destroy?.(); return null }
+              if (pdfHandle && pdfHandle.getPageCount() > 0 && !pdfHandle.isFallback?.()) {
+                activeHandle = pdfHandle
+                const pgCount = pdfHandle.getPageCount()
+                renderSubbarMeta(
+                  resolvedSpace === 'personal' ? `个人空间 · 精准版式预览 · 共 ${pgCount} 页` : `精准版式预览 · 共 ${pgCount} 页`,
+                  { showVersionsBtn, versionLabel },
+                )
+                if (page || section || highlight) pdfHandle.focusTarget({ page, section, highlight })
+                notifyTabChange()
+                return pdfHandle
+              }
+              pdfHandle?.destroy?.()
+            }
+          } catch {
+            if (destroyed || seq !== openSeq) return null
+          }
         }
+        try { docxBuffer = await access.fetchBuffer() } catch { docxBuffer = null }
         if (destroyed || seq !== openSeq) return null
       } else if (!markdown && (kind === 'markdown' || kind === 'code')) {
-        try {
-          markdown = await access.fetchText()
-        } catch {
-          markdown = ''
-        }
+        try { markdown = await access.fetchText() } catch { markdown = '' }
         if (destroyed || seq !== openSeq) return null
       }
     }
 
-    // Calm porcelain empty state when a project has 0 eligible .docx/.md/.txt main docs yet
     if (!markdown && !docxBuffer) {
       if (state.previewMasterDoc?.markdown) {
         markdown = String(state.previewMasterDoc.markdown)
@@ -337,10 +361,7 @@ export function createV5CanvasController({
         const emptyCard = buildEmptyA4Card(() => void openBrief(pid))
         viewportEl.replaceChildren(emptyCard)
         activeHandle = { el: emptyCard, destroy() {} }
-        renderSubbarMeta('主文档 · 待起草', {
-          showVersionsBtn: Boolean(pid),
-          versionLabel: proj?.latestVersion || state.activeReadme?.version || 'v0.1',
-        })
+        renderSubbarMeta('主文档 · 待起草', { showVersionsBtn: Boolean(pid), versionLabel: proj?.latestVersion || state.activeReadme?.version || 'v0.1' })
         notifyTabChange()
         return activeHandle
       } else {
@@ -348,17 +369,10 @@ export function createV5CanvasController({
       }
     }
 
-    const versionLabel =
-      resolvedSpace === 'repo'
-        ? targetFile?.version || proj?.latestVersion || state.activeReadme?.version || 'v0.1'
-        : ''
     const handle = mountRigidA4Viewer(viewportEl, {
       filename: targetFile?.filename || proj?.primaryDocFilename || `${proj?.title || '主文档'}.docx`,
       docTitle: proj?.title || targetFile?.filename || '',
-      versionLabel,
-      markdown,
-      docxArrayBuffer: docxBuffer,
-      loadDocxPreview: lazyLoadDocxPreview,
+      versionLabel, markdown, docxArrayBuffer: docxBuffer, loadDocxPreview: lazyLoadDocxPreview,
       annotations: resolvedSpace === 'repo' ? resolveAnnotationsForFile(targetFile) : [],
       railCollapsed: Boolean(state.railCollapsed),
       onOpenVersions: resolvedSpace === 'repo' ? (ver) => void openVersions(pid, { initialVersionCode: ver }) : null,
@@ -366,27 +380,18 @@ export function createV5CanvasController({
         const count = Number(pageCount) || 1
         renderSubbarMeta(
           resolvedSpace === 'personal' ? `个人空间 · A4 固定版式 · 共 ${count} 页` : `标准 A4 版式 · 共 ${count} 页`,
-          { showVersionsBtn: Boolean(pid && resolvedSpace === 'repo'), versionLabel },
+          { showVersionsBtn, versionLabel },
         )
       },
     })
 
-    if (destroyed || seq !== openSeq) {
-      handle.destroy()
-      return null
-    }
-
+    if (destroyed || seq !== openSeq) { handle.destroy(); return null }
     activeHandle = handle
     renderSubbarMeta(
-      resolvedSpace === 'personal'
-        ? `个人空间 · A4 固定版式 · 共 ${handle.getPageCount()} 页`
-        : `标准 A4 版式 · 共 ${handle.getPageCount()} 页`,
-      { showVersionsBtn: Boolean(pid && resolvedSpace === 'repo'), versionLabel },
+      resolvedSpace === 'personal' ? `个人空间 · A4 固定版式 · 共 ${handle.getPageCount()} 页` : `标准 A4 版式 · 共 ${handle.getPageCount()} 页`,
+      { showVersionsBtn, versionLabel },
     )
-
-    if (page || section || highlight) {
-      handle.focusTarget({ page, section, highlight })
-    }
+    if (page || section || highlight) handle.focusTarget({ page, section, highlight })
     notifyTabChange()
     return handle
   }
@@ -415,7 +420,7 @@ export function createV5CanvasController({
     if (resolvedSpace === 'repo' && isReadme) {
       return openBrief(pid, { section })
     }
-    if (isOoxmlDocx(targetFile)) {
+    if (isGotenbergDocxEligible(targetFile)) {
       return openRigidA4Doc(targetFile, { space: resolvedSpace, projectId: pid, page, section, highlight })
     }
 
@@ -438,6 +443,7 @@ export function createV5CanvasController({
     }
 
     const access = buildFileAccessors(targetFile, resolvedSpace, pid)
+    const pdfLoaderOpt = typeof loadPdfJs === 'function' ? { loadPdfJs } : {}
     activeDownloadUrl = access.downloadUrl || ''
     let handle = null
 
@@ -447,6 +453,7 @@ export function createV5CanvasController({
         file: targetFile,
         fetchBuffer: access.fetchPreviewPdfBuffer,
         downloadUrl: access.downloadUrl,
+        ...pdfLoaderOpt,
         initialPage: Number(page) || 1,
         metaLabel: `${access.spaceLabel} · 在线版式预览`,
         loadingLabel: '正在转换排版预览…',
@@ -459,6 +466,7 @@ export function createV5CanvasController({
         file: targetFile,
         fetchBuffer: access.fetchBuffer,
         downloadUrl: access.downloadUrl,
+        ...pdfLoaderOpt,
         initialPage: Number(page) || 1,
         metaLabel: access.spaceLabel,
       })
@@ -616,7 +624,7 @@ export function createV5CanvasController({
 
     if (matched) {
       const kind = detectPreviewKind(matched)
-      if (isOoxmlDocx(matched) || (kind === 'markdown' && !/^readme\.md$/i.test(matched.filename))) {
+      if (isGotenbergDocxEligible(matched) || (kind === 'markdown' && !/^readme\.md$/i.test(matched.filename))) {
         await openRigidA4Doc(matched, {
           projectId: pid,
           page: focusPayload.page,

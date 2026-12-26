@@ -2,6 +2,7 @@
 // - Owner management (Customer Auth): POST/GET/DELETE /api(/container/v1)/projects/:id/shares(/:shareId)
 // - Public read-only access (NO customer auth required): GET /api(/container/v1)/shares/:token,
 //   POST /api(/container/v1)/shares/:token/unlock, GET|HEAD /api(/container/v1)/shares/:token/content,
+//   GET|HEAD /api(/container/v1)/shares/:token/preview-pdf,
 //   GET|HEAD /api(/container/v1)/shares/:token/export?format=docx
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
@@ -16,9 +17,11 @@ import {
   shareAccessCookieName,
   unlockPublicShare,
 } from '../domains/personal-space/share-links-repo.ts'
+import { convertOfficeFileToPdf } from '../domains/preview/office-preview-service.ts'
 import { DANGEROUS_SPACE_EXTENSIONS, DANGEROUS_SPACE_MIMES } from '../domains/shared/types.ts'
 import { HttpError } from '../errors.ts'
 import {
+  contentDispositionInline,
   decodePathParam,
   headerStr,
   readJsonBody,
@@ -206,6 +209,37 @@ export async function tryRoutePublicShares(
       },
       content.bytes,
     )
+    return true
+  }
+
+  const previewPdfMatch = subpath.match(/^\/([^/]+)\/preview-pdf$/)
+  if ((method === 'GET' || method === 'HEAD') && previewPdfMatch) {
+    const rawToken = decodePathParam(previewPdfMatch[1]!)
+    const accessToken = await extractShareAccessToken(ctx, req, url, rawToken)
+    const content = await getPublicShareContent(store, rawToken, {
+      accessToken,
+      sessionSecret: config.sessionSecret,
+    })
+    const { pdfBytes, cacheStatus, pdfFilename } = await convertOfficeFileToPdf({
+      fileBytes: content.bytes,
+      filename: content.filename,
+      mimeType: content.mimeType,
+      sha256: content.sha256,
+      cacheDir: config.storageDir,
+      gotenbergUrl: config.officePreviewGotenbergUrl,
+      timeoutMs: config.officePreviewTimeoutMs,
+      maxBytes: config.officePreviewMaxBytes,
+    })
+    res.writeHead(200, {
+      'Content-Type': 'application/pdf',
+      'Content-Length': String(pdfBytes.byteLength),
+      'Cache-Control': 'private, no-store',
+      'Content-Security-Policy': 'sandbox',
+      'Content-Disposition': contentDispositionInline(pdfFilename),
+      'X-Content-Type-Options': 'nosniff',
+      'X-Preview-Cache': cacheStatus,
+    })
+    res.end(method === 'HEAD' ? undefined : Buffer.from(pdfBytes))
     return true
   }
 

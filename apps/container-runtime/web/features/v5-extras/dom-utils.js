@@ -527,21 +527,27 @@ export function renderSafeMarkdownInto(container, markdown, { doc = null, style 
       continue
     }
 
-    // Pipe table block
-    if (trimmed.startsWith('|') && trimmed.endsWith('|') && i + 1 < lines.length && /^\|[\s:|-]+\|$/.test(lines[i + 1].trim())) {
+    // Pipe table block (valid GFM delimiter cells: /^:?-{1,}:?$/, including single-hyphen `:-:`)
+    const parseTableCells = (ln) =>
+      String(ln || '')
+        .trim()
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|')
+        .map((c) => c.trim())
+    const isValidGfmTableSeparator = (ln) => {
+      const s = String(ln || '').trim()
+      if (!s || !s.includes('|') || !s.includes('-')) return false
+      const cells = parseTableCells(s)
+      return cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c))
+    }
+    if (trimmed.includes('|') && i + 1 < lines.length && isValidGfmTableSeparator(lines[i + 1])) {
       flushList()
-      const parseCells = (ln) =>
-        ln
-          .trim()
-          .replace(/^\|/, '')
-          .replace(/\|$/, '')
-          .split('|')
-          .map((c) => c.trim())
-      const headers = parseCells(trimmed)
+      const headers = parseTableCells(trimmed)
       i += 2
       const rows = []
-      while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
-        rows.push(parseCells(lines[i]))
+      while (i < lines.length && lines[i].trim().includes('|') && !isValidGfmTableSeparator(lines[i])) {
+        rows.push(parseTableCells(lines[i]))
         i += 1
       }
       const theadRow = h('tr', {}, headers.map((cell) => {
