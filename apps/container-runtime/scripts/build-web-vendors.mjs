@@ -276,11 +276,43 @@ async function main() {
   await copyFile(pdfCoreSrc, pdfCoreOut)
   await copyFile(pdfWorkerSrc, pdfWorkerOut)
 
+  // 4. Spreadsheet Engine unified ESM bundle (@borgar/xlsx-convert + numfmt + papaparse)
+  // Lazy-loaded on demand by web/modules/sheet-ooxml.js -> 0 KB overhead on initial app.bundle.js.
+  const sheetEngineOut = path.join(vendorDir, 'sheet-engine-bundle.min.js')
+  await build({
+    stdin: {
+      contents: `
+        export { convertBinary } from '@borgar/xlsx-convert'
+        export {
+          format as formatNumfmt,
+          getFormatInfo,
+          isDateFormat,
+          isPercentFormat,
+        } from 'numfmt'
+        export { default as Papa } from 'papaparse'
+      `,
+      resolveDir: appDir,
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: ['es2022'],
+    minify: true,
+    sourcemap: false,
+    legalComments: 'none',
+    outfile: sheetEngineOut,
+    banner: {
+      js: '/* Self-hosted Spreadsheet Engine bundle: @borgar/xlsx-convert (MIT), numfmt (MIT), papaparse (MIT) */',
+    },
+  })
+
   console.log('Built self-hosted web vendor bundles:')
   console.log(`  - ${path.relative(appDir, tiptapOut)} (${await formatSize(tiptapOut)})`)
   console.log(`  - ${path.relative(appDir, docxPreviewOut)} (${await formatSize(docxPreviewOut)})`)
   console.log(`  - ${path.relative(appDir, pdfCoreOut)} (${await formatSize(pdfCoreOut)})`)
   console.log(`  - ${path.relative(appDir, pdfWorkerOut)} (${await formatSize(pdfWorkerOut)})`)
+  console.log(`  - ${path.relative(appDir, sheetEngineOut)} (${await formatSize(sheetEngineOut)})`)
 }
 
 main().catch((err) => {
