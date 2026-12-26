@@ -9,6 +9,8 @@
 
 import { hasPdfMagicBytes } from '../v5-canvas/dom-utils.js'
 import { mountV5PdfViewer } from '../v5-canvas/pdf-image-viewers.js'
+import { getPublicArtifactShare } from '../v5-artifacts/api-artifacts.js'
+import { createArtifactGuestShareViewController } from '../v5-artifacts/share-guest-artifact-view.js'
 import {
   buildPublicShareContentUrl,
   buildPublicShareExportDocxUrl,
@@ -171,6 +173,7 @@ export function createShareGuestViewController({
   let hiddenAppNodes = []
   let resizeBound = false
   let guestPdfHandle = null
+  let artifactGuestController = null
   let destroyed = false
 
   const getDoc = () => resolveDoc(doc)
@@ -372,35 +375,40 @@ export function createShareGuestViewController({
 
   async function loadShare() {
     const tok = resolveToken()
-    if (!tok) {
-      viewState = 'not_found'
-      render()
-      return null
-    }
-    viewState = 'loading'
-    render()
+    if (!tok) { viewState = 'not_found'; render(); return null }
+    viewState = 'loading'; render()
+    let legacyPrefetched = null
     try {
-      const data = await getPublicShare(tok, { accessToken, fetchImpl })
-      shareData = data
-      if (data?.requiresPasscode && !data?.unlocked) {
-        viewState = 'passcode'
-        render()
-        return data
+      const artData = await getPublicArtifactShare(tok, { accessToken, fetchImpl })
+      if (destroyed) return null
+      if (artData && (artData.shareKind === 'artifact' || artData.scope === 'single_artifact' || artData.scope === 'pack' || Array.isArray(artData.artifacts))) {
+        artifactGuestController?.destroy?.()
+        artifactGuestController = createArtifactGuestShareViewController({ token: tok, hostEl: mountEl, initialData: artData, doc, win, fetchImpl, loadPdfJs })
+        await artifactGuestController.mount(mountEl)
+        return artData
       }
-      viewState = 'unlocked'
-      docTextContent = ''
-      docPdfBuffer = null
-      docPdfLoading = false
-      docBinaryBuffer = null
-      docContentError = ''
+      legacyPrefetched = artData
+    } catch (artErr) {
+      if (destroyed) return null
+      if (artErr?.status === 410) {
+        artifactGuestController?.destroy?.()
+        artifactGuestController = createArtifactGuestShareViewController({ token: tok, hostEl: mountEl, initialError: artErr, doc, win, fetchImpl, loadPdfJs })
+        await artifactGuestController.mount(mountEl)
+        return null
+      }
+      if (artErr?.status !== 404) { viewState = 'error'; docContentError = artErr?.message || '加载只读分享失败'; render(); return null }
+    }
+    try {
+      const data = legacyPrefetched || (await getPublicShare(tok, { accessToken, fetchImpl }))
+      shareData = data
+      if (data?.requiresPasscode && !data?.unlocked) { viewState = 'passcode'; render(); return data }
+      viewState = 'unlocked'; docTextContent = ''; docPdfBuffer = null; docPdfLoading = false; docBinaryBuffer = null; docContentError = ''
       render()
       if (data?.scope === 'doc') await hydrateUnlockedDocumentContent()
       return data
     } catch (err) {
       viewState = err?.status === 410 ? 'expired' : err?.status === 404 ? 'not_found' : 'error'
-      docContentError = err?.message || '加载只读分享失败'
-      render()
-      return null
+      docContentError = err?.message || '加载只读分享失败'; render(); return null
     }
   }
 
@@ -740,6 +748,8 @@ export function createShareGuestViewController({
 
   function destroy() {
     destroyed = true
+    artifactGuestController?.destroy?.()
+    artifactGuestController = null
     destroyGuestPdf()
     const w = getWin()
     if (resizeBound && w?.removeEventListener) {
@@ -758,8 +768,9 @@ export function createShareGuestViewController({
     destroy,
     render,
     loadShare,
-    getViewState: () => viewState,
-    getShareData: () => shareData,
+    getViewState: () => (artifactGuestController ? artifactGuestController.getViewState() : viewState),
+    getShareData: () => (artifactGuestController ? artifactGuestController.getShareData() : shareData),
+    getArtifactGuestController: () => artifactGuestController,
     getZoomScale: () => zoomScale,
     getPdfHandle: () => guestPdfHandle,
     isNotesVisible: () => notesVisible,

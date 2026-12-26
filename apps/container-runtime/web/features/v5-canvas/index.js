@@ -20,6 +20,8 @@ import {
 import { mountReadmeBriefing, formatReadmeSubbarMeta } from './readme-briefing.js'
 import { mountRigidA4Viewer } from './a4-paper-viewer.js'
 import { mountV5CodeMarkdownViewer, mountV5ImageViewer, mountV5PdfViewer, mountV5SpreadsheetViewer } from './non-word-viewers.js'
+import { mountHtmlDraftViewer } from './html-draft-viewer.js'
+import { buildArtifactHtmlPreviewUrl } from '../v5-artifacts/api-artifacts.js'
 import { bindV5CanvasSelectionBridge } from './selection-actions.js'
 import { mountVersionHistoryPanel } from './version-history-panel.js'
 
@@ -252,7 +254,6 @@ export function createV5CanvasController({
     const proj = resolveProjectObj(pid)
     const initialReadme = state.activeReadme && (!pid || state.activeReadme.projectId === pid) ? state.activeReadme : null
     const slotKey = buildSlotKey({ space: 'repo', projectId: pid, view: 'brief', versionHint: initialReadme?.updatedAt || initialReadme?.version || '' })
-
     if (!force) {
       const restored = restoreParkedSlot(slotKey, { section })
       if (restored) return restored
@@ -432,8 +433,8 @@ export function createV5CanvasController({
     return handle
   }
 
-  // ---- 3. Universal File Opener (Routes A4 / PDF / Image / Sheet / Markdown / Code) ----
-  async function openFile(fileOrRef, { space = null, projectId = null, page = null, section = null, highlight = null } = {}) {
+  // ---- 3. Universal File Opener (Routes HTML Draft / A4 / PDF / Image / Sheet / Markdown / Code) ----
+  async function openFile(fileOrRef, { space = null, projectId = null, page = null, section = null, highlight = null, artifactId = null } = {}) {
     if (destroyed || !viewportEl) return null
     const resolvedSpace = fileOrRef?.isExternalRef ? 'external_ref' : (space || (state.activeSpace === 'personal' ? 'personal' : 'repo'))
     const pid = resolveProjectId(projectId)
@@ -482,7 +483,13 @@ export function createV5CanvasController({
 
     let handle = null, metaStr = `${access.spaceLabel} · 原件下载`
     try {
-      if (isOfficePdfConvertible(targetFile)) {
+      if (kind === 'html_draft') {
+        const matchedArt = (state.previewArtifacts || []).find((a) => a && ((artifactId && a.id === artifactId) || a.fileId === targetFile.id)) || null
+        const aid = String(artifactId || targetFile.artifactId || matchedArt?.id || '')
+        const pUrl = pid && aid ? buildArtifactHtmlPreviewUrl(pid, aid, { versionNum: targetFile.versionNum || matchedArt?.effectiveVersionNum || null, bridge: true }) : ''
+        handle = mountHtmlDraftViewer(slotEl, { file: targetFile, artifact: matchedArt, artifactId: aid, projectId: pid || '', previewUrl: pUrl, downloadUrl: access.downloadUrl, onShowToast: emitToast })
+        metaStr = 'HTML 交互设计稿 · 安全隔离预览'
+      } else if (isOfficePdfConvertible(targetFile)) {
         renderSubbarMeta(`${access.spaceLabel} · 正在转换排版预览…`)
         handle = await mountV5PdfViewer(slotEl, {
           file: targetFile, fetchBuffer: cachedFetchPreviewPdf, downloadUrl: access.downloadUrl, ...pdfLoaderOpt,
@@ -533,10 +540,7 @@ export function createV5CanvasController({
     }
 
     if (destroyed || seq !== openSeq || signal?.aborted) { handle?.destroy?.(); keepAlivePool.discardSlotEl(slotEl); return null }
-    commitMountedSlot({
-      slotKey, slotEl, handle, view: 'file', leftTab: resolvedSpace === 'repo' ? 'file' : null,
-      file: targetFile, pid, space: resolvedSpace, previewKind: kind, metaStr, fallbackTitle: targetFile?.filename || '文件预览', page, section, highlight, seq,
-    })
+    commitMountedSlot({ slotKey, slotEl, handle, view: 'file', leftTab: resolvedSpace === 'repo' ? 'file' : null, file: targetFile, pid, space: resolvedSpace, previewKind: kind, metaStr, fallbackTitle: targetFile?.filename || '文件预览', page, section, highlight, seq })
     return handle
   }
 
@@ -676,9 +680,12 @@ export function createV5CanvasController({
       if (isGotenbergDocxEligible(matched) || (kind === 'markdown' && !/^readme\.md$/i.test(matched.filename))) {
         await openRigidA4Doc(matched, { projectId: pid, page: focusPayload.page, section: focusPayload.section, highlight: focusPayload.highlight })
       } else {
-        await openFile(matched, { space: 'repo', projectId: pid, page: focusPayload.page, section: focusPayload.section, highlight: focusPayload.highlight })
+        await openFile(matched, { space: 'repo', projectId: pid, page: focusPayload.page, section: focusPayload.section, highlight: focusPayload.highlight, artifactId: focusPayload.artifactId || null })
       }
       return true
+    }
+    if (focusPayload.previewKind === 'html_draft' && focusPayload.artifactId) {
+      return Boolean(await openFile({ id: focusPayload.fileId || focusPayload.artifactId, artifactId: focusPayload.artifactId, filename: focusPayload.basename || '设计稿.html', path: focusPayload.path || '', previewKind: 'html_draft', versionNum: focusPayload.versionNum || null }, { space: 'repo', projectId: pid, artifactId: focusPayload.artifactId }))
     }
     await openRigidA4Doc(null, { projectId: pid, page: focusPayload.page, section: focusPayload.section, highlight: focusPayload.highlight })
     return true
@@ -686,7 +693,7 @@ export function createV5CanvasController({
 
   const onEscapeKeyDown = (e) => {
     if (!e || e === lastHandledKeyEvt || e.key !== 'Escape' || e.defaultPrevented) return
-    if (typeof document !== 'undefined' && document.body?.querySelector?.('.v5-sel-annot-popover, .v5-ctx-menu, .v5-sel-toolbar')) return
+    if (typeof document !== 'undefined' && document.body?.querySelector?.('.v5-art-share-scrim:not(.hidden), .v5-a3-popover:not(.hidden), .v5-sel-annot-popover, .v5-ctx-menu, .v5-sel-toolbar')) return
     if (activeHandle?.handleEscape?.()) { lastHandledKeyEvt = e; e.preventDefault?.(); return }
     if (!isFullscreen || isStandaloneMode) return
     lastHandledKeyEvt = e; e.preventDefault?.(); setFullscreen(false)
@@ -784,5 +791,5 @@ export function initV5CanvasRuntime(opts = {}) {
 
 export {
   formatReadmeSubbarMeta, mountReadmeBriefing, mountRigidA4Viewer, mountV5PdfViewer,
-  mountV5ImageViewer, mountV5SpreadsheetViewer, mountV5CodeMarkdownViewer, mountVersionHistoryPanel,
+  mountV5ImageViewer, mountV5SpreadsheetViewer, mountV5CodeMarkdownViewer, mountVersionHistoryPanel, mountHtmlDraftViewer,
 }

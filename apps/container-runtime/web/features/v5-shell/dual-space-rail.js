@@ -58,6 +58,7 @@ export function createDualSpaceRailController({
   let hoverFileId = ''
   let hoverBound = false
   let lastRenderedBuckets = []
+  let locatedTimer = null
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win) || getDoc()?.defaultView || null
@@ -660,14 +661,65 @@ export function createDualSpaceRailController({
     railMountEl.addEventListener('mouseleave', cancelHoverPrefetch)
   }
 
+  function findAncestorFolderKeysForFile(nodes, targetFileId, trail = []) {
+    for (const node of nodes || []) {
+      const nextTrail = [...trail, node.nodeKey]
+      if ((node.files || []).some((f) => f && f.id === targetFileId)) return nextTrail
+      const hit = findAncestorFolderKeysForFile(node.folders, targetFileId, nextTrail)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  function locateFile(fileId) {
+    const targetId = String(fileId || '').trim()
+    const d = getDoc()
+    if (!targetId || !d) return false
+    if (state.activeSpace !== 'repo') {
+      state.activeSpace = 'repo'
+      onSwitchSpace?.('repo')
+    }
+    if (state.railCollapsed) {
+      state.railCollapsed = false
+      onToggleRail?.(false)
+    }
+    const buckets = lastRenderedBuckets.length > 0
+      ? lastRenderedBuckets
+      : groupRepoFilesForTreeCached(getPreviewFiles(), state.previewFolders)
+    const ancestorKeys = findAncestorFolderKeysForFile(buckets, targetId) || []
+    for (const key of ancestorKeys) setFolderKeyExpanded(key, true)
+    renderRail({ force: true })
+
+    const leaves = Array.from(railMountEl?.querySelectorAll?.('[data-file-id]') || [])
+    const targetEl = leaves.find((node) => node?.dataset?.fileId === targetId) || null
+    if (!targetEl) return false
+    for (const stale of railMountEl?.querySelectorAll?.('.v5-tree-leaf-btn.is-located') || []) {
+      stale.classList?.remove?.('is-located')
+      stale.querySelector?.('.v5-tree-loc-pill')?.remove?.()
+    }
+    targetEl.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    targetEl.classList?.add?.('is-located')
+    const tail = targetEl.querySelector?.('.v5-tree-tail') || targetEl
+    const pill = h('span', { class: 'v5-tree-loc-pill', text: '已定位' }, [], d)
+    if (tail && pill) tail.insertBefore(pill, tail.firstChild || null)
+    if (locatedTimer) clearTimeout(locatedTimer)
+    locatedTimer = setTimeout(() => {
+      locatedTimer = null
+      targetEl.classList?.remove?.('is-located')
+      pill?.remove?.()
+    }, 1800)
+    return true
+  }
+
   return {
     sync: () => { renderSubbar(); if (!renderRail()) setActiveItem() },
-    renderSubbar, renderRail, setActiveItem,
+    renderSubbar, renderRail, setActiveItem, locateFile,
     expandFolderKey: (nodeKey) => { setFolderKeyExpanded(nodeKey, true); renderRail({ force: true }) },
     dndSelection,
     getActivePersonalFolder: () => activePersonalFolder,
     setActivePersonalFolder: (folder) => { activePersonalFolder = folder || null; railInteractRev += 1; renderRail({ force: true }) },
     destroy: () => {
+      if (locatedTimer) { clearTimeout(locatedTimer); locatedTimer = null }
       cancelHoverPrefetch(); dndSelection.destroy()
       if (hoverBound && railMountEl?.removeEventListener) {
         railMountEl.removeEventListener('mouseover', onRailMouseOver)

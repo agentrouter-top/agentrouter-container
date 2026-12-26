@@ -1135,6 +1135,8 @@ export function connectProjectSse(
     onUsageStatus,
     onAnnotationEvent,
     onCanvasFocus,
+    onArtifactUpserted,
+    onArtifactArchived,
     onServerHello,
     onServerRestarting,
     onStatusChange,
@@ -1318,6 +1320,26 @@ export function connectProjectSse(
       try {
         const data = JSON.parse(msg.data)
         onCanvasFocus?.(data)
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
+    instance.addEventListener('artifact_upserted', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        const data = JSON.parse(msg.data)
+        onArtifactUpserted?.(data)
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
+    instance.addEventListener('artifact_archived', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        const data = JSON.parse(msg.data)
+        onArtifactArchived?.(data)
       } catch {
         // ignore malformed frames
       }

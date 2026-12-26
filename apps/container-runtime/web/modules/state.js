@@ -29,6 +29,11 @@ export const state = {
   previewFolders: [],
   previewExternalRefs: [],
   previewTrashCount: 0,
+  previewArtifacts: [],
+  previewArtifactCounts: null,
+  previewArtifactConfig: null,
+  artifactFreshDot: false,
+  a3PopoverOpen: false,
   previewAnnotations: [],
   previewMasterDoc: null,
   previewShowArchived: false,
@@ -262,6 +267,11 @@ export function syncChatAndPreviewProject({
   if (projectChanged || !pid) {
     state.activePreviewFile = null
     state.activeCanvasFileId = null
+    state.previewArtifacts = []
+    state.previewArtifactCounts = null
+    state.previewArtifactConfig = null
+    state.artifactFreshDot = false
+    state.a3PopoverOpen = false
     if (state.treeSelectedIds instanceof Set) state.treeSelectedIds.clear()
     else state.treeSelectedIds = new Set()
     state.treeSelectionAnchorId = null

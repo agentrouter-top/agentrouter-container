@@ -8,6 +8,7 @@ export const PDF_LANDSCAPE_MAX_WIDTH_PX = 960
 export const PDF_VIRTUAL_WINDOW_RADIUS = 6
 
 const A4_DOC_EXTS = new Set(['.docx', '.doc', '.docm', '.rtf', '.odt', '.wps'])
+const HTML_DRAFT_EXTS = new Set(['.html', '.htm'])
 const OFFICE_PDF_CONVERTIBLE_EXTS = new Set([
   '.doc', '.docm', '.wps', '.rtf', '.odt',
   '.ppt', '.pptx', '.pptm', '.odp', '.dps',
@@ -172,6 +173,7 @@ export function detectPreviewKind(file) {
   if (mime.startsWith('audio/')) return 'binary'
 
   if (
+    explicit === 'html_draft' ||
     explicit === 'a4_doc' ||
     explicit === 'pdf' ||
     explicit === 'image' ||
@@ -183,6 +185,7 @@ export function detectPreviewKind(file) {
     return explicit
   }
 
+  if (HTML_DRAFT_EXTS.has(ext) || mime === 'text/html') return 'html_draft'
   if (A4_DOC_EXTS.has(ext) || mime.includes('wordprocessingml')) return 'a4_doc'
   if (PDF_EXTS.has(ext) || mime === 'application/pdf') return 'pdf'
   if (IMAGE_EXTS.has(ext) || IMAGE_MIMES.has(mime)) return 'image'
@@ -377,7 +380,7 @@ export function isNonTextBinaryFile(file) {
   const ext = getLowerFileExt(file)
   if (NON_TEXT_BINARY_EXT_RE.test(ext)) return true
   const kind = detectPreviewKind(file)
-  return kind === 'spreadsheet' || kind === 'pdf' || kind === 'image' || kind === 'binary'
+  return kind === 'html_draft' || kind === 'spreadsheet' || kind === 'pdf' || kind === 'image' || kind === 'binary'
 }
 
 function primaryDocFormatRank(file) {
