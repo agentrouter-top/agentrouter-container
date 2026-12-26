@@ -1372,8 +1372,8 @@ describe('XuZhang V5 FE-1 Shell, IdentityDialog, Dual-Space Rail, Personal Space
       expect(stage.dataset.latestBuildHash).toBe('hash_v25_alpha')
       expect(stage.textContent).toContain('发现新版本')
       expect(stage.textContent).toContain('更新')
-      expect(stage.textContent).toContain('草稿与排队消息均完整保留')
-      expect(stage.textContent).toContain('0.2 秒无损切换')
+      expect(stage.textContent).toContain('草稿无损保留')
+      expect(stage.textContent).toContain('完整日志')
 
       // Clicking `更新` triggers window.location.reload()
       env.doc.getElementById('v5-u1-update-btn')?.click()

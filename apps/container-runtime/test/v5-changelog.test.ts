@@ -15,6 +15,8 @@ import {
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/features/v5-changelog/index.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
+import { createChangelogModalController } from '../web/features/v5-shell/changelog-modal.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
 import { createTopbarPopoversController } from '../web/features/v5-shell/topbar-popovers.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { renderAccountPopoverInto } from '../web/features/v5-shell/account-popover.js'
@@ -25,6 +27,8 @@ const CHANGELOG_HTML_PATH = path.join(WEB_DIR, 'changelog.html')
 const CHANGELOG_CSS_PATH = path.join(WEB_DIR, 'styles', 'changelog.css')
 const CHANGELOG_JS_PATH = path.join(WEB_DIR, 'features', 'v5-changelog', 'index.js')
 const UPDATE_PILL_JS_PATH = path.join(WEB_DIR, 'features', 'v5-shell', 'update-pill.js')
+const CM3_MODAL_JS_PATH = path.join(WEB_DIR, 'features', 'v5-shell', 'changelog-modal.js')
+const CM3_MODAL_CSS_PATH = path.join(WEB_DIR, 'styles', 'features', 'v5-shell', 'changelog-modal.css')
 
 // ---- Lightweight Deterministic DOM Harness --------------------------------------------------------------
 
@@ -378,7 +382,22 @@ const SAMPLE_PAYLOAD = {
   ],
 }
 
-describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entries', () => {
+const SAMPLE_PAYLOAD_WITH_FEEDBACK = {
+  ok: true,
+  myLatestMatchedAnchors: ['rel-82-lru'],
+  releases: [
+    {
+      ...SAMPLE_PAYLOAD.releases[0],
+      myMatchedAnchors: ['rel-82-lru'],
+    },
+    {
+      ...SAMPLE_PAYLOAD.releases[1],
+      myMatchedAnchors: ['rel-81-excel'],
+    },
+  ],
+}
+
+describe('XuZhang V5 Standalone /changelog (CP-A + TY-3), CM-3(TY-3) Modal & U1-A + F4 Hover Summary', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     vi.useRealTimers()
@@ -387,17 +406,22 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
   })
 
   it('1. Enforces strict craft & security invariants across changelog.html, changelog.css, and v5-changelog/index.js', async () => {
-    const [htmlSrc, cssSrc, jsSrc, pillSrc] = await Promise.all([
+    const [htmlSrc, cssSrc, jsSrc, pillSrc, cm3JsSrc, cm3CssSrc] = await Promise.all([
       readFile(CHANGELOG_HTML_PATH, 'utf8'),
       readFile(CHANGELOG_CSS_PATH, 'utf8'),
       readFile(CHANGELOG_JS_PATH, 'utf8'),
       readFile(UPDATE_PILL_JS_PATH, 'utf8'),
+      readFile(CM3_MODAL_JS_PATH, 'utf8'),
+      readFile(CM3_MODAL_CSS_PATH, 'utf8'),
     ])
 
     expect(cssSrc.split('\n').length).toBeLessThanOrEqual(800)
     expect(jsSrc.split('\n').length).toBeLessThanOrEqual(800)
     expect(pillSrc.split('\n').length).toBeLessThanOrEqual(800)
+    expect(cm3JsSrc.split('\n').length).toBeLessThanOrEqual(800)
+    expect(cm3CssSrc.split('\n').length).toBeLessThanOrEqual(800)
     expect(cssSrc.endsWith('\n')).toBe(true)
+    expect(cm3CssSrc.endsWith('\n')).toBe(true)
 
     expect(htmlSrc).toContain('/styles/changelog.css')
     expect(htmlSrc).toContain('/features/v5-changelog/index.js')
@@ -416,16 +440,22 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
       expect(re.test(cssSrc), `changelog.css matched ${re}`).toBe(false)
       expect(re.test(jsSrc), `v5-changelog/index.js matched ${re}`).toBe(false)
       expect(re.test(pillSrc), `v5-shell/update-pill.js matched ${re}`).toBe(false)
+      expect(re.test(cm3JsSrc), `v5-shell/changelog-modal.js matched ${re}`).toBe(false)
+      expect(re.test(cm3CssSrc), `v5-shell/changelog-modal.css matched ${re}`).toBe(false)
     }
 
     // Included cleanly in resolved styles.css manifest & compiles cleanly with esbuild
     const resolvedCss = await readResolvedWebCss()
     expect(resolvedCss).toContain('.v5cl-release')
     expect(resolvedCss).toContain('grid-template-columns: 180px minmax(0, 680px)')
+    expect(resolvedCss).toContain('grid-template-columns: 54px minmax(0, 1fr)')
+    expect(resolvedCss).toContain('.v5-cm3-modal')
+    expect(resolvedCss).toContain('width: min(600px, calc(100vw - 24px))')
+    expect(resolvedCss).toContain('height: min(520px, calc(100vh - 32px))')
     expect(resolvedCss).toContain('@media (max-width: 768px)')
 
     const bundleRes = await build({
-      entryPoints: [CHANGELOG_JS_PATH],
+      entryPoints: [CHANGELOG_JS_PATH, CM3_MODAL_JS_PATH],
       bundle: true,
       format: 'esm',
       platform: 'browser',
@@ -469,7 +499,7 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
     const fetchMock = vi.fn(async () => ({
       ok: true,
       status: 200,
-      json: async () => SAMPLE_PAYLOAD,
+      json: async () => SAMPLE_PAYLOAD_WITH_FEEDBACK,
     }))
 
     const ctrl = createChangelogPageController({
@@ -488,11 +518,16 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
     expect(arrival.textContent).toContain('已定位至对应更新条目')
     expect(arrival.textContent).toContain('#rel-81-excel')
 
-    // Target item is highlighted with .is-anchor-target and scrolled into view, with XSS inert!
+    // Target item is highlighted with .is-anchor-target, uses TY-3 borderless gutter + ✦ 你提的 mark, XSS inert!
     const excelItem = env.doc.querySelector('[data-anchor-id="rel-81-excel"]')!
     expect(excelItem).not.toBeNull()
     expect(excelItem.classList.contains('is-anchor-target')).toBe(true)
+    expect(excelItem.classList.contains('is-mine')).toBe(true)
+    expect(excelItem.querySelector('.v5cl-ty3-cat')?.textContent).toBe('新功能')
+    expect(excelItem.querySelector('.v5cl-mine-mark')?.textContent).toContain('你提的')
+    expect(excelItem.querySelector('.v5cl-hash-btn')).not.toBeNull()
     expect(excelItem.scrolledIntoViewCount).toBeGreaterThanOrEqual(1)
+    expect(env.doc.getElementById('v5cl-feedback-strip')?.textContent).toContain('2 项改进')
     expect(env.root.querySelectorAll('img')).toHaveLength(0)
 
     // Filter to `问题修复` -> only PR #82 fix item remains
@@ -553,7 +588,7 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
     ctrl.destroy()
   })
 
-  it('5. Exposes U1-A pill hover-to-open/mouseleave-to-collapse preview popover, direct-click 更新, and Account Popover /changelog link', async () => {
+  it('5. Renders exact U1-A pill + F4 summary bubble (plain vs myMatchedAnchors), opens CM-3(TY-3) modal from F4 & Account Popover', async () => {
     vi.useFakeTimers()
     const env = createChangelogEnv()
     const topbarHost = env.doc.createElement('div')
@@ -565,10 +600,12 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
 
     state.me = { authenticated: true, isGuest: false, subject: 'usr_1', name: 'Lin', username: 'lin@example.com' }
 
+    // A) Plain release (no myMatchedAnchors)
+    let currentPayload: Record<string, unknown> = SAMPLE_PAYLOAD
     const changelogFetch = vi.fn(async () => ({
       ok: true,
       status: 200,
-      json: async () => SAMPLE_PAYLOAD,
+      json: async () => currentPayload,
     }))
 
     const topbar = createTopbarPopoversController({
@@ -580,95 +617,150 @@ describe('XuZhang V5 Standalone /changelog (CP-A) & Lightweight Workspace Entrie
     })
     topbar.bind()
     topbar.sync()
-    topbar.showUpdateAvailable({ latestBuildHash: 'hash_pr83' })
+    topbar.showUpdateAvailable({ latestBuildHash: 'hash_pr83_plain' })
+    await Promise.resolve()
+    await Promise.resolve()
 
     const stage = env.doc.getElementById('v5-u1-update-stage')!
     const updateBtn = env.doc.getElementById('v5-u1-update-btn')!
     const popover = env.doc.getElementById('v5-u1-update-popover')!
 
-    // Primary button strictly says `更新` (never `查看更新` / `收起`)
+    // Primary button strictly says `更新` (never `查看更新` / `收起`); plain pill has NO feedback chip
     expect(updateBtn.textContent).toBe('更新')
     expect(stage.textContent).not.toContain('查看更新')
     expect(stage.textContent).not.toContain('收起')
+    expect(env.doc.getElementById('v5-u1-fb-chip')).toBeNull()
+    expect(env.doc.getElementById('v5-u1-f4-fb-row')).toBeNull()
     expect(stage.classList.contains('is-preview-open')).toBe(false)
     expect(popover.getAttribute('aria-hidden')).toBe('true')
+    expect(popover.textContent).toContain('文档秒切 60fps 顺滑体验')
+    expect(popover.textContent).toContain('共 2 项更新')
+    expect(popover.textContent).toContain('草稿无损保留')
 
-    // Whisper-quiet `更新内容 ↗` link on pill
-    const u1Link = env.doc.getElementById('v5-u1-changelog-link')!
-    expect(u1Link).not.toBeNull()
-    expect(u1Link.textContent).toBe('更新内容 ↗')
-    expect(u1Link.getAttribute('href')).toBe('/changelog')
-    expect(u1Link.getAttribute('target')).toBe('_blank')
-    expect(u1Link.getAttribute('rel')).toContain('noopener')
-
-    // Hovering (`mouseenter`) opens preview popover & lazy-loads latest release summary from /api/changelog?limit=1
+    // Hover opens F4, 180ms grace timer prevents flicker on mouseleave->mouseenter, >180ms collapses cleanly
     stage.dispatchEvent({ type: 'mouseenter' })
     expect(stage.classList.contains('is-preview-open')).toBe(true)
     expect(popover.getAttribute('aria-hidden')).toBe('false')
-    expect(topbar.getUpdateState().previewOpen).toBe(true)
-    // Button STILL says `更新` while open (never switches to `收起`!)
     expect(updateBtn.textContent).toBe('更新')
-    expect(stage.textContent).not.toContain('收起')
 
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(changelogFetch).toHaveBeenCalledWith('/api/changelog?limit=1', { headers: { Accept: 'application/json' } })
-    expect(popover.textContent).toContain('v2026.12.26 · 20:18')
-    expect(popover.textContent).toContain('文档秒切 60fps 顺滑体验')
-    const popClLink = env.doc.getElementById('v5-u1-pop-changelog-link')!
-    expect(popClLink.textContent).toBe('完整更新日志 ↗')
-    expect(popClLink.getAttribute('href')).toBe('/changelog')
-    expect(popClLink.getAttribute('target')).toBe('_blank')
-    expect(popClLink.getAttribute('rel')).toContain('noopener')
-
-    // Direct click on `更新` immediately triggers window.location.reload()
-    updateBtn.click()
-    expect(env.reloadSpy).toHaveBeenCalledTimes(1)
-
-    // Mouseleave has 180ms anti-flicker grace timer: re-entering at 100ms keeps it open!
     stage.dispatchEvent({ type: 'mouseleave' })
     vi.advanceTimersByTime(100)
     expect(stage.classList.contains('is-preview-open')).toBe(true)
     stage.dispatchEvent({ type: 'mouseenter' })
     vi.advanceTimersByTime(250)
     expect(stage.classList.contains('is-preview-open')).toBe(true)
-
-    // Leaving and waiting >= 180ms collapses cleanly with zero `收起` button needed!
     stage.dispatchEvent({ type: 'mouseleave' })
     vi.advanceTimersByTime(200)
     expect(stage.classList.contains('is-preview-open')).toBe(false)
-    expect(popover.getAttribute('aria-hidden')).toBe('true')
-    expect(topbar.getUpdateState().previewOpen).toBe(false)
 
-    // Keyboard accessibility: focusin opens, focusout to inside child stays open, Escape closes immediately
-    stage.dispatchEvent({ type: 'focusin' })
-    expect(stage.classList.contains('is-preview-open')).toBe(true)
-    stage.dispatchEvent({ type: 'focusout', relatedTarget: popClLink })
-    vi.advanceTimersByTime(250)
-    expect(stage.classList.contains('is-preview-open')).toBe(true)
+    // Direct click on `更新` immediately triggers reload
+    updateBtn.click()
+    expect(env.reloadSpy).toHaveBeenCalledTimes(1)
+
+    // B) Release with myMatchedAnchors -> lights up `✦ 含你提的 1 项` on U1-A pill + `✦ 含你反馈的 1 项改进` on F4
+    currentPayload = SAMPLE_PAYLOAD_WITH_FEEDBACK
+    topbar.showUpdateAvailable({ latestBuildHash: 'hash_pr84_fb' })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const fbChip = env.doc.getElementById('v5-u1-fb-chip')!
+    expect(fbChip).not.toBeNull()
+    expect(fbChip.textContent).toContain('含你提的 1 项')
+    expect(env.doc.getElementById('v5-u1-f4-fb-row')?.textContent).toContain('含你反馈的 1 项改进')
+
+    // Clicking F4 `完整日志 ↗` opens in-workspace CM-3(TY-3) modal (does NOT force tab switch)
+    env.doc.getElementById('v5-u1-update-stage')?.dispatchEvent({ type: 'mouseenter' })
+    env.doc.getElementById('v5-u1-pop-changelog-btn')?.click()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(topbar.changelogModal.isOpen()).toBe(true)
+    expect(env.doc.getElementById('v5-cm3-modal')).not.toBeNull()
+    expect(env.doc.getElementById('v5-u1-update-stage')?.classList.contains('is-preview-open')).toBe(false)
+
+    // Escape closes CM-3 cleanly
     env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' })
-    expect(stage.classList.contains('is-preview-open')).toBe(false)
+    expect(topbar.changelogModal.isOpen()).toBe(false)
+    expect(env.doc.getElementById('v5-cm3-modal')).toBeNull()
 
-    // Focusout outside stage collapses cleanly after grace timer
-    stage.dispatchEvent({ type: 'focusin' })
-    expect(stage.classList.contains('is-preview-open')).toBe(true)
-    stage.dispatchEvent({ type: 'focusout', relatedTarget: acctHost })
-    vi.advanceTimersByTime(200)
-    expect(stage.classList.contains('is-preview-open')).toBe(false)
+    // Account popover opens CM-3(TY-3) modal via wired callback
+    topbar.openAccountPopover()
+    const acctBtn = env.doc.getElementById('v5-acct-link-changelog')!
+    expect(acctBtn).not.toBeNull()
+    expect(acctBtn.textContent).toContain('更新日志')
+    acctBtn.click()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(topbar.changelogModal.isOpen()).toBe(true)
+    topbar.closeChangelogModal()
 
-    // Account popover renders subtle `更新日志 ↗` link
+    // Standalone Account popover without modal callback still falls back to `/changelog` new-tab link
     const closeSpy = vi.fn()
     renderAccountPopoverInto(acctHost, { doc: env.doc, onClose: closeSpy })
-    const acctLink = env.doc.getElementById('v5-acct-link-changelog')!
-    expect(acctLink).not.toBeNull()
-    expect(acctLink.textContent).toContain('更新日志')
-    expect(acctLink.textContent).toContain('↗')
-    expect(acctLink.getAttribute('href')).toBe('/changelog')
-    expect(acctLink.getAttribute('target')).toBe('_blank')
-    expect(acctLink.getAttribute('rel')).toContain('noopener')
-    acctLink.click()
+    const acctFallback = env.doc.getElementById('v5-acct-link-changelog')!
+    expect(acctFallback.getAttribute('href')).toBe('/changelog')
+    expect(acctFallback.getAttribute('target')).toBe('_blank')
+    acctFallback.click()
     expect(closeSpy).toHaveBeenCalledTimes(1)
 
     topbar.destroy()
+  })
+
+  it('6. Powers in-workspace CM-3(TY-3) 600x520px modal: category tabs, 只看我提的, 点击直达 →, hover # copy, 独立页打开 ↗, and Esc close', async () => {
+    const env = createChangelogEnv()
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => SAMPLE_PAYLOAD_WITH_FEEDBACK,
+    }))
+
+    const modal = createChangelogModalController({
+      doc: env.doc,
+      win: env.win,
+      fetchImpl: fetchMock,
+      onShowToast: vi.fn(),
+    })
+
+    await modal.open()
+    expect(modal.isOpen()).toBe(true)
+    expect(env.doc.getElementById('v5-cm3-modal')).not.toBeNull()
+
+    // Header has `独立页打开 ↗` pointing to /changelog in new tab
+    const extLink = env.doc.getElementById('v5-cm3-standalone-link')!
+    expect(extLink.getAttribute('href')).toBe('/changelog')
+    expect(extLink.getAttribute('target')).toBe('_blank')
+    expect(extLink.getAttribute('rel')).toContain('noopener')
+
+    // Personal feedback strip & TY-3 54px borderless category gutter (`新功能`/`优化`/`修复`)
+    expect(env.doc.getElementById('v5-cm3-feedback-strip')?.textContent).toContain('2 项改进')
+    const cats = env.doc.querySelectorAll('.v5-ty3-cat').map((el) => el.textContent)
+    expect(cats).toEqual(['优化', '修复', '新功能'])
+    expect(env.doc.querySelectorAll('.v5-ty3-mine-mark')).toHaveLength(2)
+
+    // Filter to `问题修复` -> only 1 item remains
+    env.doc.querySelector('[data-cm3-cat="fix"]')?.click()
+    expect(env.doc.querySelectorAll('.v5-ty3-row')).toHaveLength(1)
+
+    // Click `点击直达 →` resets category to `all`, pulses matched item, and scrolls into view
+    env.doc.getElementById('v5-cm3-jump-feedback')?.click()
+    expect(modal.getState().category).toBe('all')
+    const jumpedRow = env.doc.querySelector('[data-cm3-anchor="rel-82-lru"]')!
+    expect(jumpedRow.classList.contains('is-pulsed')).toBe(true)
+    expect(jumpedRow.scrolledIntoViewCount).toBeGreaterThanOrEqual(1)
+
+    // Toggle `✦ 只看我提的` -> narrows strictly to the 2 matched feedback items
+    env.doc.getElementById('v5-cm3-mine-toggle')?.click()
+    expect(modal.getState().onlyMine).toBe(true)
+    expect(env.doc.querySelectorAll('.v5-ty3-row')).toHaveLength(2)
+
+    // Hover-only `#` button copies `/changelog#rel-81-excel`
+    env.doc.querySelector('[data-copy-anchor="rel-81-excel"]')?.click()
+    await vi.waitFor(() => expect(env.copiedTexts).toContain('https://xuzhang.example.com/changelog#rel-81-excel'))
+
+    // Escape closes modal cleanly
+    env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' })
+    expect(modal.isOpen()).toBe(false)
+    expect(env.doc.getElementById('v5-cm3-modal')).toBeNull()
+
+    modal.destroy()
   })
 })

@@ -11,6 +11,7 @@ import {
   state,
 } from '../../modules/state.js'
 import { renderAccountPopoverInto } from './account-popover.js'
+import { createChangelogModalController } from './changelog-modal.js'
 import { createUpdatePillController } from './update-pill.js'
 import {
   clearEl,
@@ -81,11 +82,24 @@ export function createTopbarPopoversController({
   let hasExplicitCommsUnread = false
   let lastTopbarSig = ''
 
+  const changelogModal = createChangelogModalController({
+    doc,
+    win,
+    fetchImpl,
+    onShowToast,
+  })
+
+  function openChangelogModal(openOpts = {}) {
+    closePopovers()
+    return changelogModal.open(openOpts)
+  }
+
   const updatePill = createUpdatePillController({
     doc,
     win,
     fetchImpl,
     onReloadForUpdate,
+    onOpenChangelogModal: (openOpts) => void openChangelogModal(openOpts),
     onDismiss: () => dismissUpdate(),
   })
 
@@ -229,6 +243,10 @@ export function createTopbarPopoversController({
     hasExplicitCommsUnread = true
     commsUnreadCount = normalized
     renderTopbar()
+  }
+
+  function handleOpenChangelogEvent(evt) {
+    void openChangelogModal(evt?.detail || {})
   }
 
   function handleCommsUnreadEvent(evt) {
@@ -509,6 +527,7 @@ export function createTopbarPopoversController({
       onOpenIdentityDialog,
       onOpenBillingModal,
       onOpenAccountDrawer,
+      onOpenChangelogModal: (openOpts) => void openChangelogModal(openOpts),
       onSignOut,
     })
   }
@@ -624,6 +643,7 @@ export function createTopbarPopoversController({
     getDoc()?.addEventListener?.('click', handleGlobalClick)
     getWin()?.addEventListener?.('xuzhang:cross-project-notify', handleCrossNotifyEvent)
     getWin()?.addEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
+    getWin()?.addEventListener?.('xuzhang:open-changelog-modal', handleOpenChangelogEvent)
     getWin()?.addEventListener?.('xuzhang:comms-unread-change', handleCommsUnreadEvent)
   }
 
@@ -632,6 +652,7 @@ export function createTopbarPopoversController({
     getDoc()?.removeEventListener?.('click', handleGlobalClick)
     getWin()?.removeEventListener?.('xuzhang:cross-project-notify', handleCrossNotifyEvent)
     getWin()?.removeEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
+    getWin()?.removeEventListener?.('xuzhang:open-changelog-modal', handleOpenChangelogEvent)
     getWin()?.removeEventListener?.('xuzhang:comms-unread-change', handleCommsUnreadEvent)
     clearToastTimer()
   }
@@ -664,8 +685,11 @@ export function createTopbarPopoversController({
         dismissedBuildHash: dismissedUpdateHash,
       }
     },
+    openChangelogModal,
+    closeChangelogModal: () => changelogModal.close(),
+    changelogModal,
     isAccountOpen: () => accountOpen,
     isNotifyOpen: () => notifyOpen,
-    destroy: () => { unbind(); updatePill.destroy(); closePopovers(); dismissCrossToast() },
+    destroy: () => { unbind(); updatePill.destroy(); changelogModal.destroy(); closePopovers(); dismissCrossToast() },
   }
 }

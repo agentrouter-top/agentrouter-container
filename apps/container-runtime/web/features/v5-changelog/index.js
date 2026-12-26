@@ -12,9 +12,9 @@ export const CHANGELOG_CATEGORIES = Object.freeze([
 ])
 
 export const CATEGORY_META = Object.freeze({
-  feature: { label: '新功能', cls: 'is-feature' },
-  improvement: { label: '体验优化', cls: 'is-improvement' },
-  fix: { label: '问题修复', cls: 'is-fix' },
+  feature: { label: '新功能', shortLabel: '新功能', cls: 'is-feature' },
+  improvement: { label: '体验优化', shortLabel: '优化', cls: 'is-improvement' },
+  fix: { label: '问题修复', shortLabel: '修复', cls: 'is-fix' },
 })
 
 function resolveDoc(docOverride = null) {
@@ -95,16 +95,6 @@ function createBrandSvg(d) {
   ], d)
 }
 
-function createCopySvg(d) {
-  return svgEl('svg', {
-    class: 'v5cl-copy-ico', viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
-    'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
-  }, [
-    svgEl('rect', { x: '5.5', y: '5.5', width: '8', height: '8', rx: '1.6' }, [], d),
-    svgEl('path', { d: 'M10.5 5.5V3.6A1.6 1.6 0 0 0 8.9 2H3.6A1.6 1.6 0 0 0 2 3.6v5.3a1.6 1.6 0 0 0 1.6 1.6h1.9' }, [], d),
-  ], d)
-}
-
 // ---- Pure Data Normalization, Formatting & Filtering Helpers --------------------------------------------
 
 export function sanitizeAnchorId(raw) {
@@ -129,14 +119,21 @@ export function formatPublishedDateZh(iso) {
 export function normalizeRelease(raw, index = 0) {
   if (!raw || typeof raw !== 'object') return null
   const id = sanitizeAnchorId(raw.id || `release-${index + 1}`) || `release-${index + 1}`
+  const matchedSet = new Set(
+    (Array.isArray(raw.myMatchedAnchors) ? raw.myMatchedAnchors : []).map(sanitizeAnchorId).filter(Boolean),
+  )
   const items = (Array.isArray(raw.items) ? raw.items : [])
     .filter((it) => it && typeof it === 'object')
-    .map((it, itemIdx) => ({
-      anchorId: sanitizeAnchorId(it.anchorId || it.anchor || `${id}-item-${itemIdx + 1}`) || `${id}-item-${itemIdx + 1}`,
-      category: normalizeCategory(it.category),
-      title: String(it.title ?? '').trim() || '产品更新',
-      summary: String(it.summary ?? it.description ?? it.desc ?? '').trim(),
-    }))
+    .map((it, itemIdx) => {
+      const anchorId = sanitizeAnchorId(it.anchorId || it.anchor || `${id}-item-${itemIdx + 1}`) || `${id}-item-${itemIdx + 1}`
+      return {
+        anchorId,
+        category: normalizeCategory(it.category),
+        title: String(it.title ?? '').trim() || '产品更新',
+        summary: String(it.summary ?? it.description ?? it.desc ?? '').trim(),
+        myFeedback: matchedSet.has(anchorId) || Boolean(it.myFeedback),
+      }
+    })
   const catSet = new Set(items.map((it) => CATEGORY_META[it.category]?.label).filter(Boolean))
   return {
     id,
@@ -147,6 +144,7 @@ export function normalizeRelease(raw, index = 0) {
     summary: String(raw.summary ?? raw.lead ?? '').trim(),
     prNumber: Number.isInteger(Number(raw.prNumber)) && Number(raw.prNumber) > 0 ? Number(raw.prNumber) : null,
     buildHash: raw.buildHash ? String(raw.buildHash).trim() : null,
+    myMatchedAnchors: Array.from(matchedSet),
     summaryTags: Array.from(catSet),
     items,
   }
@@ -170,13 +168,17 @@ export function countItemsByCategory(releases) {
   return counts
 }
 
-export function filterReleasesByCategory(releases, category = 'all') {
+export function filterReleasesByCategory(releases, category = 'all', { onlyMine = false } = {}) {
   const list = Array.isArray(releases) ? releases : []
-  if (!category || category === 'all') return list
+  if ((!category || category === 'all') && !onlyMine) return list
   return list
     .map((rel) => ({
       ...rel,
-      items: (Array.isArray(rel.items) ? rel.items : []).filter((it) => it.category === category),
+      items: (Array.isArray(rel.items) ? rel.items : []).filter((it) => {
+        if (category && category !== 'all' && it.category !== category) return false
+        if (onlyMine && !it.myFeedback) return false
+        return true
+      }),
     }))
     .filter((rel) => rel.items.length > 0)
 }
@@ -251,8 +253,10 @@ export function createChangelogPageController({
   let errorMessage = ''
   let releases = []
   let categoryFilter = 'all'
+  let onlyMine = false
   let highlightedAnchor = ''
   let copiedAnchor = ''
+  let feedbackJumpIdx = 0
   let arrivalVisible = false
   let arrivalAnchor = ''
   let toastMessage = ''
@@ -320,12 +324,15 @@ export function createChangelogPageController({
     const clean = sanitizeAnchorId(rawAnchor)
     if (!clean) return false
     // Ensure filtered-out target becomes visible immediately when navigated via hash
-    if (categoryFilter !== 'all') {
-      const visibleNow = filterReleasesByCategory(releases, categoryFilter)
+    if (categoryFilter !== 'all' || onlyMine) {
+      const visibleNow = filterReleasesByCategory(releases, categoryFilter, { onlyMine })
       const inFiltered = visibleNow.some(
         (rel) => rel.id === clean || rel.items.some((it) => it.anchorId === clean),
       )
-      if (!inFiltered) categoryFilter = 'all'
+      if (!inFiltered) {
+        categoryFilter = 'all'
+        onlyMine = false
+      }
     }
     highlightedAnchor = clean
     if (arrivalVisible) arrivalAnchor = clean
@@ -527,26 +534,31 @@ export function createChangelogPageController({
       const isCopied = copiedAnchor === item.anchorId
       return h('div', {
         id: item.anchorId,
-        class: `v5cl-item${isTarget ? ' is-anchor-target' : ''}`,
+        class: `v5cl-item${item.myFeedback ? ' is-mine' : ''}${isTarget ? ' is-anchor-target' : ''}`,
         dataset: { anchorId: item.anchorId, category: item.category },
       }, [
-        h('div', { class: 'v5cl-item-top' }, [
-          h('div', { class: 'v5cl-item-l' }, [
-            h('span', { class: `v5cl-cat-pill ${cat.cls}`, text: cat.label }, [], d),
+        h('span', { class: `v5cl-ty3-cat ${cat.cls}`, text: cat.shortLabel || cat.label }, [], d),
+        h('div', { class: 'v5cl-item-main' }, [
+          h('div', { class: 'v5cl-item-title-line' }, [
             h('span', { class: 'v5cl-item-title', text: item.title }, [], d),
+            item.myFeedback
+              ? h('span', { class: 'v5cl-mine-mark', title: '此更新来自你的反馈' }, [
+                  h('span', { class: 'v5cl-mine-star', 'aria-hidden': 'true', text: '✦' }, [], d),
+                  h('span', { text: '你提的' }, [], d),
+                ], d)
+              : null,
           ], d),
-          h('button', {
-            type: 'button',
-            class: `v5cl-anchor-chip${isCopied ? ' is-copied' : ''}`,
-            dataset: { copyAnchor: item.anchorId },
-            title: `点击复制永久锚点 /changelog#${item.anchorId}`,
-            on: { click: () => void handleCopyAnchor(item.anchorId) },
-          }, [
-            h('span', { text: `#${item.anchorId}` }, [], d),
-            isCopied ? h('span', { text: '✓' }, [], d) : createCopySvg(d),
-          ], d),
+          item.summary ? h('p', { class: 'v5cl-item-desc', text: item.summary }, [], d) : null,
         ], d),
-        item.summary ? h('p', { class: 'v5cl-item-desc', text: item.summary }, [], d) : null,
+        h('button', {
+          type: 'button',
+          class: `v5cl-hash-btn${isCopied ? ' is-copied' : ''}`,
+          dataset: { copyAnchor: item.anchorId },
+          title: isCopied ? '已复制锚点' : `点击复制永久锚点 /changelog#${item.anchorId}`,
+          'aria-label': `复制锚点 ${item.anchorId}`,
+          text: isCopied ? '✓' : '#',
+          on: { click: () => void handleCopyAnchor(item.anchorId) },
+        }, [], d),
       ], d)
     })
 
@@ -582,7 +594,12 @@ export function createChangelogPageController({
       ], d)
     }
 
-    const filtered = filterReleasesByCategory(releases, categoryFilter)
+    const filtered = filterReleasesByCategory(releases, categoryFilter, { onlyMine })
+    const matchedItems = []
+    for (const rel of releases) {
+      for (const it of rel.items) if (it.myFeedback) matchedItems.push(it)
+    }
+
     if (releases.length === 0) {
       return h('div', { id: 'v5cl-empty', class: 'v5cl-state-card' }, [
         h('h2', { class: 'v5cl-state-title', text: '暂无已发布的更新记录' }, [], d),
@@ -597,12 +614,49 @@ export function createChangelogPageController({
           type: 'button',
           class: 'v5cl-retry-btn',
           text: '查看全部更新',
-          on: { click: () => { categoryFilter = 'all'; render() } },
+          on: { click: () => { categoryFilter = 'all'; onlyMine = false; render() } },
         }, [], d),
       ], d)
     }
 
-    return h('div', { id: 'v5cl-stream', class: 'v5cl-stream' }, filtered.map((rel, i) => renderReleaseArticle(rel, i, d)), d)
+    const streamChildren = []
+    if (matchedItems.length > 0) {
+      streamChildren.push(
+        h('div', { id: 'v5cl-feedback-strip', class: 'v5cl-feedback-strip' }, [
+          h('span', { class: 'v5cl-fb-strip-l' }, [
+            h('span', { class: 'v5cl-mine-star', 'aria-hidden': 'true', text: '✦' }, [], d),
+            h('span', {}, ['你反馈的 ', h('strong', { text: `${matchedItems.length} 项改进` }, [], d), ' 已上线'], d),
+          ], d),
+          h('div', { class: 'v5cl-fb-strip-actions' }, [
+            h('button', {
+              id: 'v5cl-mine-toggle',
+              type: 'button',
+              class: `v5cl-fb-strip-btn${onlyMine ? ' is-active' : ''}`,
+              text: onlyMine ? '显示全部' : '✦ 只看我提的',
+              on: { click: () => { onlyMine = !onlyMine; render() } },
+            }, [], d),
+            h('button', {
+              id: 'v5cl-jump-feedback',
+              type: 'button',
+              class: 'v5cl-fb-strip-btn',
+              text: '点击直达 →',
+              on: {
+                click: () => {
+                  const target = matchedItems[feedbackJumpIdx % matchedItems.length]
+                  feedbackJumpIdx = (feedbackJumpIdx + 1) % matchedItems.length
+                  applyHashTarget(target.anchorId, { shouldScroll: true })
+                },
+              },
+            }, [], d),
+          ], d),
+        ], d),
+      )
+    }
+    for (let i = 0; i < filtered.length; i += 1) {
+      streamChildren.push(renderReleaseArticle(filtered[i], i, d))
+    }
+
+    return h('div', { id: 'v5cl-stream', class: 'v5cl-stream', dataset: { typographySystem: 'TY-3' } }, streamChildren, d)
   }
 
   function render() {
