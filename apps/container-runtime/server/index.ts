@@ -131,6 +131,7 @@ export async function startContainerRuntime(
       deliveryReleaseMode: config.deliveryReleaseMode,
       autoReleaseSubjects: config.autoReleaseSubjects,
       maxActiveProjectsPerAccount: config.maxActiveProjectsPerAccount,
+      laneQuotaEnvOverride: config.laneQuotaEnvOverride,
       operatorSubjects: config.operatorSubjects,
       executorAffinityGraceMs: config.executorAffinityGraceMs,
       executorOnlineTtlMs: config.executorOnlineTtlMs,

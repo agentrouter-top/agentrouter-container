@@ -13,6 +13,7 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
+import { assertReserveBulkWriteAllowedTx } from '../billing/lane-quota-engine.ts'
 import { mapSandboxFile, mapSpaceFile } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
 
@@ -202,6 +203,7 @@ export class CloudTextDomain {
     agentIdHeader: string | undefined,
     rawBody: unknown,
     maxFileBytes: number = this.ctx.container.bridgePolicy.maxFileBytes,
+    agentLane?: string,
   ): Promise<BridgeSpaceWriteTextResponse> {
     const body = BridgeSpaceWriteTextRequestSchema.parse(rawBody)
     const data = Buffer.from(body.content, 'utf8')
@@ -241,6 +243,15 @@ export class CloudTextDomain {
         if (project.status === 'cancelled' || project.status === 'completed') {
           throw new HttpError(409, 'project_closed', `Project ${project.id} is ${project.status}`)
         }
+
+        await assertReserveBulkWriteAllowedTx(
+          this.ctx,
+          client,
+          projRes.rows[0],
+          body.path,
+          data.byteLength,
+          agentLane,
+        )
 
         const existingRes = await client.query(
           `SELECT * FROM sandbox_files
@@ -415,6 +426,7 @@ export class CloudTextDomain {
     agentIdHeader: string | undefined,
     rawBody: unknown,
     maxFileBytes: number = this.ctx.container.bridgePolicy.maxFileBytes,
+    agentLane?: string,
   ): Promise<BridgeSpacePatchTextResponse> {
     const body = BridgeSpacePatchTextRequestSchema.parse(rawBody)
     const writtenPaths: string[] = []
@@ -513,6 +525,18 @@ export class CloudTextDomain {
         }
 
         const sourceArea = String(sourceRow.area) as SandboxArea
+        const effectiveTargetPath =
+          sourceArea === 'deliverables' || sourceArea === 'inputs'
+            ? (body.targetPath ?? `working-drafts/${sourceFilename}`)
+            : String(sourceRow.path)
+        await assertReserveBulkWriteAllowedTx(
+          this.ctx,
+          client,
+          projRes.rows[0],
+          effectiveTargetPath,
+          nextData.byteLength,
+          agentLane,
+        )
         let file: SandboxFile
         let forkedFromArea: SandboxArea | null = null
         let oldStorageRelPath: string | null = null

@@ -268,6 +268,7 @@ export async function routeBridge(
 
     if (method === 'PUT' && rest === '/space/files') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const agentLane = headerStr(req, 'x-agent-lane')?.trim() || undefined
       const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
       const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req, jsonLimit)
       const result = await store.writeCloudSpaceTextFile(
@@ -275,6 +276,7 @@ export async function routeBridge(
         agentId,
         rawBody,
         config.maxUploadBytes,
+        agentLane,
       )
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
       sendJson(res, result.created ? 201 : 200, result)
@@ -294,6 +296,7 @@ export async function routeBridge(
     if (method === 'PATCH' && spaceTextPatchMatch) {
       const fileId = decodePathParam(spaceTextPatchMatch[1]!)
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const agentLane = headerStr(req, 'x-agent-lane')?.trim() || undefined
       const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
       const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req, jsonLimit)
       const result = await store.patchCloudSpaceTextFile(
@@ -302,6 +305,7 @@ export async function routeBridge(
         agentId,
         rawBody,
         config.maxUploadBytes,
+        agentLane,
       )
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
       sendJson(res, 200, result)
@@ -502,6 +506,31 @@ export async function routeBridge(
     if (method === 'POST' && rest === '/approval-receipt') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await store.recordApprovalReceipt(projectId, agentId, await readJsonBody(req))
+      sendJson(res, 200, result)
+      return
+    }
+
+    if (method === 'POST' && rest === '/worker-leases/acquire') {
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
+      const result = await store.acquireWorkerDispatchLease(projectId, rawBody, {
+        dailyCapEvaluator: (subj, pid) =>
+          accessGate.evaluateDailyCapForLane(
+            subj,
+            pid,
+            subj.startsWith('gst_'),
+            config.operatorSubjects.includes(subj),
+          ),
+      })
+      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
+      sendJson(res, 200, result)
+      return
+    }
+
+    const workerLeaseReleaseMatch = rest.match(/^\/worker-leases\/([^/]+)\/release$/)
+    if (method === 'POST' && workerLeaseReleaseMatch) {
+      const dispatchId = decodePathParam(workerLeaseReleaseMatch[1]!)
+      const rawBody = await readJsonBody(req).catch(() => ({}))
+      const result = await store.releaseWorkerDispatchLease(projectId, dispatchId, rawBody)
       sendJson(res, 200, result)
       return
     }

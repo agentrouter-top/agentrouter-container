@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import {
   ABP_PROTOCOL_VERSION,
+  AcquireWorkerLeaseResponseSchema,
   BridgeAgentProfileResponseSchema,
   BridgeCatalogResponseSchema,
   BridgeErrorResponseSchema,
@@ -25,6 +26,7 @@ import {
   ProposeVaultResponseSchema,
   PublishDeliverablesResponseSchema,
   ReleaseProjectResponseSchema,
+  ReleaseWorkerLeaseResponseSchema,
   ReportProjectUsageResponseSchema,
   ResolveAnnotationsResponseSchema,
   SandboxManifestResponseSchema,
@@ -35,6 +37,8 @@ import {
   UpdateHandoffSummaryResponseSchema,
   UpdateStudioStatusResponseSchema,
   UploadSandboxFileResponseSchema,
+  type AcquireWorkerLeaseRequest,
+  type AcquireWorkerLeaseResponse,
   type BridgeAgentProfileResponse,
   type BridgeCatalogResponse,
   type BridgeExecutorHeartbeatRequest,
@@ -66,6 +70,8 @@ import {
   type PublishDeliverablesRequest,
   type PublishDeliverablesResponse,
   type ReleaseProjectResponse,
+  type ReleaseWorkerLeaseRequest,
+  type ReleaseWorkerLeaseResponse,
   type ReportProjectUsageRequest,
   type ReportProjectUsageResponse,
   type ResolveAnnotationsRequest,
@@ -277,6 +283,7 @@ export class AgentBridgeClient {
     schema: { parse: (input: unknown) => T },
     body?: unknown,
     signal?: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ): Promise<T> {
     const url = `${this.baseUrl}${endpointPath}`
     const controller = new AbortController()
@@ -289,7 +296,10 @@ export class AgentBridgeClient {
     try {
       const response = await this.fetchImpl(url, {
         method,
-        headers: this.headers(body !== undefined ? { 'Content-Type': 'application/json' } : undefined),
+        headers: this.headers({
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...(extraHeaders ?? {}),
+        }),
         body: bodyText,
         signal: combinedSignal,
       })
@@ -607,12 +617,63 @@ export class AgentBridgeClient {
     projectId: string,
     input: BridgeSpaceWriteTextRequest,
   ): Promise<BridgeSpaceWriteTextResponse> {
+    const watchLane = process.env.AR_WATCH_LANE?.trim()
     return this.requestJson(
       'PUT',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/space/files`,
       BridgeSpaceWriteTextResponseSchema,
       input,
+      undefined,
+      watchLane ? { 'X-Agent-Lane': watchLane } : undefined,
     )
+  }
+
+  async acquireWorkerLease(
+    projectId: string,
+    input: AcquireWorkerLeaseRequest,
+  ): Promise<AcquireWorkerLeaseResponse> {
+    try {
+      return await this.requestJson(
+        'POST',
+        `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/worker-leases/acquire`,
+        AcquireWorkerLeaseResponseSchema,
+        input,
+      )
+    } catch (err) {
+      // Zero-downtime rolling-upgrade fallback ONLY on HTTP 404 from older servers
+      if (err instanceof BridgeHttpError && err.status === 404) {
+        return {
+          admitted: true,
+          lane: input.lane ?? 'worker',
+          reservedCredits: 0,
+          reservedTokens: 0,
+          workerQuotaState: 'available',
+          reason: 'legacy_server_fallback',
+          legacyFallback: true,
+        }
+      }
+      throw err
+    }
+  }
+
+  async releaseWorkerLease(
+    projectId: string,
+    dispatchId: string,
+    input?: ReleaseWorkerLeaseRequest,
+  ): Promise<ReleaseWorkerLeaseResponse> {
+    try {
+      return await this.requestJson(
+        'POST',
+        `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/worker-leases/${encodeURIComponent(dispatchId)}/release`,
+        ReleaseWorkerLeaseResponseSchema,
+        input ?? {},
+      )
+    } catch (err) {
+      if (err instanceof BridgeHttpError && err.status === 404) {
+        return { released: false, projectId, dispatchId }
+      }
+      throw err
+    }
   }
 
   async patchSpaceFileText(
@@ -620,11 +681,14 @@ export class AgentBridgeClient {
     fileId: string,
     input: BridgeSpacePatchTextRequest,
   ): Promise<BridgeSpacePatchTextResponse> {
+    const watchLane = process.env.AR_WATCH_LANE?.trim()
     return this.requestJson(
       'PATCH',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/space/files/${encodeURIComponent(fileId)}`,
       BridgeSpacePatchTextResponseSchema,
       input,
+      undefined,
+      watchLane ? { 'X-Agent-Lane': watchLane } : undefined,
     )
   }
 

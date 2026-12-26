@@ -847,6 +847,46 @@ export class AiAccessGateService {
     return access
   }
 
+  async evaluateDailyCapForLane(
+    subject: string,
+    projectId: string,
+    isGuest = false,
+    isOperator = false,
+  ): Promise<{
+    effectiveCap: number
+    used: number
+    isFunded: boolean
+    isPrivileged: boolean
+  }> {
+    const freeAccountCap = this.config.dailyAccountTokenCap
+    const paidAccountCap = this.config.paidDailyAccountTokenCap ?? 0
+    if (freeAccountCap <= 0 && paidAccountCap <= 0) {
+      return { effectiveCap: 0, used: 0, isFunded: false, isPrivileged: isOperator }
+    }
+    const isPrivileged = isOperator || (await this.isAllowlistedSubject(subject, isGuest))
+    if (isPrivileged) {
+      return { effectiveCap: 0, used: 0, isFunded: true, isPrivileged: true }
+    }
+    const funding = await this.hasFundedBalanceOrActiveSubscription(subject, projectId)
+    const isFunded = funding.hasCreditBalance || funding.hasActiveSubscription
+    const effectiveCap = isFunded ? paidAccountCap : freeAccountCap
+    if (effectiveCap <= 0) {
+      return { effectiveCap: 0, used: 0, isFunded, isPrivileged: false }
+    }
+    const accUsageRes = await this.pool.query(
+      `SELECT COALESCE(SUM(billable_tokens), 0)::bigint AS used
+       FROM project_usage_reports
+       WHERE subject = $1 AND created_at >= $2::timestamptz`,
+      [subject, utcDayStartIso(new Date())],
+    )
+    return {
+      effectiveCap,
+      used: Number(accUsageRes.rows[0]?.used ?? 0),
+      isFunded,
+      isPrivileged: false,
+    }
+  }
+
   buildPolicySnapshotRules(): Record<string, unknown> {
     return {
       aiAccessGateMode: this.config.mode,

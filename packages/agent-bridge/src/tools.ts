@@ -17,6 +17,7 @@ import {
   CardContributorSchema,
   DIR_INDEX_LIMITS,
   DeliverableMatrixSchema,
+  DEFAULT_LANE_QUOTA_MESSAGES,
   FileUpdatedEventBodySchema,
   InteractiveCardSchema,
   MilestoneStatusSchema,
@@ -1036,6 +1037,22 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             emitFileUpdatedEvent: args.emitFileUpdatedEvent,
           })
         } catch (err) {
+          if (
+            err instanceof BridgeHttpError &&
+            err.status === 402 &&
+            err.code === 'frontdesk_reserve_bulk_write_guard'
+          ) {
+            return {
+              written: false,
+              status: 'frontdesk_reserve_bulk_write_guard',
+              maxBytes: Number(err.details?.maxBytes ?? 16_384),
+              doNotRetry: true,
+              recommendedCustomerMessage:
+                typeof err.details?.recommendedCustomerMessage === 'string'
+                  ? err.details.recommendedCustomerMessage
+                  : err.message,
+            }
+          }
           rethrowIfReadOnlyExternalRef(err)
         }
       },
@@ -1084,6 +1101,22 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             emitFileUpdatedEvent: args.emitFileUpdatedEvent,
           })
         } catch (err) {
+          if (
+            err instanceof BridgeHttpError &&
+            err.status === 402 &&
+            err.code === 'frontdesk_reserve_bulk_write_guard'
+          ) {
+            return {
+              written: false,
+              status: 'frontdesk_reserve_bulk_write_guard',
+              maxBytes: Number(err.details?.maxBytes ?? 16_384),
+              doNotRetry: true,
+              recommendedCustomerMessage:
+                typeof err.details?.recommendedCustomerMessage === 'string'
+                  ? err.details.recommendedCustomerMessage
+                  : err.message,
+            }
+          }
           rethrowIfReadOnlyExternalRef(err)
         }
       },
@@ -1123,6 +1156,22 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             emitEvent: args.emitEvent,
           })
         } catch (err) {
+          if (
+            err instanceof BridgeHttpError &&
+            err.status === 402 &&
+            err.code === 'frontdesk_reserve_bulk_write_guard'
+          ) {
+            return {
+              written: false,
+              status: 'frontdesk_reserve_bulk_write_guard',
+              maxBytes: Number(err.details?.maxBytes ?? 16_384),
+              doNotRetry: true,
+              recommendedCustomerMessage:
+                typeof err.details?.recommendedCustomerMessage === 'string'
+                  ? err.details.recommendedCustomerMessage
+                  : err.message,
+            }
+          }
           rethrowIfReadOnlyExternalRef(err)
         }
       },
@@ -1796,6 +1845,40 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           args.dispatchId ?? `dsp_${Date.now()}_${randomUUID().slice(0, 8)}`,
         )
         const waveId = args.waveId ? sanitizeSegment(args.waveId) : undefined
+
+        // Dual-Pool Pre-Flight Concurrency & Frontdesk Reserve Gate:
+        // acquire atomic worker soft-lease BEFORE writing any dispatch/wave file on disk!
+        if (typeof ctx.client.acquireWorkerLease === 'function') {
+          const lease = await ctx.client.acquireWorkerLease(args.projectId, {
+            dispatchId,
+            lane: 'worker',
+            specialistRole: args.specialistRole,
+            taskType: args.taskType,
+            ...(waveId ? { waveId } : {}),
+          })
+          if (!lease.admitted) {
+            const lq = lease.laneQuota
+            return {
+              queued: false,
+              status: 'frontdesk_reserve_protected',
+              workerQuotaState: lease.workerQuotaState,
+              reason: lease.reason,
+              totalBalanceCredits:
+                lq?.totalBalanceCredits ?? lease.decision?.totalBalanceCredits ?? 0,
+              protectedFrontdeskFloor:
+                lq?.protectedFloorCredits ?? lease.decision?.protectedFrontdeskFloor ?? 0,
+              workerSpendableCredits:
+                lq?.workerSpendableCredits ?? lease.decision?.laneSpendableCredits ?? 0,
+              doNotRetry: true,
+              frontdeskGuidance:
+                "Specialist background drafting is paused to protect your Frontdesk dialogue floor. Do NOT retry container_dispatch_specialist and do NOT ghostwrite lengthy full deliverables in the foreground. Answer the customer's questions warmly and let them know replenishment immediately resumes background generation.",
+              recommendedCustomerMessage:
+                lease.recommendedCustomerMessage ??
+                DEFAULT_LANE_QUOTA_MESSAGES.workerReserveProtected,
+            }
+          }
+        }
+
         const dispatchPath = resolveSafeSandboxPath(
           projectDir,
           '.ar-studio-dispatches',

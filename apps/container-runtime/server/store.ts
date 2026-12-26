@@ -30,10 +30,9 @@ import { HttpError } from './errors.ts'
 import type { SandboxStorage } from './storage.ts'
 import { LocalAuthDomain } from './domains/auth/local-auth-repo.ts'
 import { BillingAccountsDomain } from './domains/billing/accounts-repo.ts'
-import {
-  EntitlementsService,
-  type RuntimeEntitlementsConfig,
-} from './domains/billing/entitlements-service.ts'
+import { DualPoolLeasesDomain } from './domains/billing/dual-pool-leases-repo.ts'
+import { EntitlementsService, type RuntimeEntitlementsConfig } from './domains/billing/entitlements-service.ts'
+import { resolveEffectiveLaneQuotaPolicy, type LaneQuotaPolicyOverride } from './domains/billing/lane-quota-policy.ts'
 import { OrgSubscriptionsDomain } from './domains/billing/org-subscriptions-repo.ts'
 import { UsageGuardsDomain } from './domains/billing/usage-guards-repo.ts'
 import { UsageReconcileDomain } from './domains/billing/usage-reconcile-repo.ts'
@@ -84,6 +83,7 @@ export class ContainerStore {
   readonly autoReleaseSubjects: ReadonlySet<string>
   readonly maxActiveProjectsPerAccount: number
   readonly operatorSubjects: readonly string[]
+  readonly laneQuotaEnvOverride: LaneQuotaPolicyOverride | null
   readonly executorAffinityGraceMs: number
   readonly executorOnlineTtlMs: number
   readonly eventsBus = new EventEmitter()
@@ -100,6 +100,7 @@ export class ContainerStore {
   private readonly usageGuardsDomain: UsageGuardsDomain
   private readonly usageReportDomain: UsageReportDomain
   private readonly usageReconcileDomain: UsageReconcileDomain
+  private readonly dualPoolLeasesDomain: DualPoolLeasesDomain
   private readonly vaultDomain: VaultDomain
   private readonly handoffDomain: HandoffDomain
   private readonly projectsDomain: ProjectsDomain
@@ -132,6 +133,7 @@ export class ContainerStore {
     autoReleaseSubjects?: ReadonlySet<string> | readonly string[]
     maxActiveProjectsPerAccount?: number
     entitlementsConfig?: RuntimeEntitlementsConfig | null
+    laneQuotaEnvOverride?: LaneQuotaPolicyOverride | null
     operatorSubjects?: readonly string[]
     executorAffinityGraceMs?: number
     executorOnlineTtlMs?: number
@@ -168,6 +170,7 @@ export class ContainerStore {
       Math.floor(options.maxActiveProjectsPerAccount ?? 0),
     )
     this.operatorSubjects = [...(options.operatorSubjects ?? [])]
+    this.laneQuotaEnvOverride = options.laneQuotaEnvOverride ?? null
     this.executorAffinityGraceMs = options.executorAffinityGraceMs ?? 4_000
     this.executorOnlineTtlMs = options.executorOnlineTtlMs ?? 90_000
     this.eventsBus.setMaxListeners(200)
@@ -208,6 +211,10 @@ export class ContainerStore {
 
       getAnnotationPresets: () => this.getAnnotationPresets(),
       getUsageQuotaPolicy: () => this.getUsageQuotaPolicy(),
+      laneQuotaEnvOverride: this.laneQuotaEnvOverride,
+      resolveLaneQuotaPolicy: (accountOverride) => this.resolveLaneQuotaPolicy(accountOverride),
+      getActiveLeaseTotalsByWalletTx: (q, ws) => this.dualPoolLeasesDomain.getActiveLeaseTotalsByWalletTx(q, ws),
+      settleWorkerDispatchLeaseTx: (c, pid, did) => this.dualPoolLeasesDomain.settleWorkerDispatchLeaseTx(c, pid, did),
       getBillingMode: () => this.getBillingMode(),
       getMonthlyPlans: () => this.getMonthlyPlans(),
       findMonthlyPlan: (planId) => this.findMonthlyPlan(planId),
@@ -297,6 +304,7 @@ export class ContainerStore {
     this.usageGuardsDomain = new UsageGuardsDomain(ctx)
     this.usageReportDomain = new UsageReportDomain(ctx)
     this.usageReconcileDomain = new UsageReconcileDomain(ctx)
+    this.dualPoolLeasesDomain = new DualPoolLeasesDomain(ctx)
     this.vaultDomain = new VaultDomain(ctx)
     this.handoffDomain = new HandoffDomain(ctx)
     this.projectsDomain = new ProjectsDomain(ctx)
@@ -471,6 +479,13 @@ export class ContainerStore {
     const policy = this.container.pricingPolicy?.usageQuota
     return policy?.enabled ? policy : null
   }
+  resolveLaneQuotaPolicy(accountOverride?: unknown) {
+    return resolveEffectiveLaneQuotaPolicy({
+      usageQuotaPolicy: this.getUsageQuotaPolicy(),
+      envOverride: this.laneQuotaEnvOverride,
+      accountOverride,
+    })
+  }
 
   private getBillingMode(): BillingMode {
     return this.container.pricingPolicy?.billingMode ?? 'outcome_hybrid'
@@ -509,6 +524,8 @@ export class ContainerStore {
       billingMode: this.getBillingMode(),
       balanceOverrides,
       autoReleaseSubjects: this.autoReleaseSubjects,
+      laneQuotaEnvOverride: this.laneQuotaEnvOverride,
+      loadActiveLeasesByWallet: (q, ws) => this.dualPoolLeasesDomain.getActiveLeaseTotalsByWalletTx(q, ws),
     })
   }
 
@@ -554,34 +571,20 @@ export class ContainerStore {
   subscribeToMonthlyPlan: OrgSubscriptionsDomain['subscribeToMonthlyPlan'] = (...args) => this.orgSubsDomain.subscribeToMonthlyPlan(...args)
 
   // ---- Generic Plan Entitlements & Feature-Gate Facade --------------------------------------------------
-
-  getEntitlementPlans: EntitlementsService['getPublicPlans'] = (...args) =>
-    this.entitlementsService.getPublicPlans(...args)
-  getEntitlementDefinitions: EntitlementsService['getDefinitions'] = (...args) =>
-    this.entitlementsService.getDefinitions(...args)
-  getDefaultEntitlements: EntitlementsService['getDefaultEntitlements'] = (...args) =>
-    this.entitlementsService.getDefaultEntitlements(...args)
-  resolveAccountEntitlements: EntitlementsService['resolveForSubject'] = (...args) =>
-    this.entitlementsService.resolveForSubject(...args)
-  evaluateAccountEntitlement: EntitlementsService['evaluateForSubject'] = (...args) =>
-    this.entitlementsService.evaluateForSubject(...args)
-  formatEntitlementBlockedMessage: EntitlementsService['formatBlockedMessage'] = (...args) =>
-    this.entitlementsService.formatBlockedMessage(...args)
-
-  reportProjectUsage: UsageReportDomain['reportProjectUsage'] = (...args) =>
-    this.usageReportDomain.reportProjectUsage(...args)
-  reconcileBlockedProjectsForSubject: UsageReconcileDomain['reconcileBlockedProjectsForSubject'] = (
-    ...args
-  ) => this.usageReconcileDomain.reconcileBlockedProjectsForSubject(...args)
-  reconcileBlockedProjectsForBillingAccount: UsageReconcileDomain['reconcileBlockedProjectsForBillingAccount'] =
-    (...args) => this.usageReconcileDomain.reconcileBlockedProjectsForBillingAccount(...args)
-  reconcileBlockedProjectsForMember: UsageReconcileDomain['reconcileBlockedProjectsForMember'] = (
-    ...args
-  ) => this.usageReconcileDomain.reconcileBlockedProjectsForMember(...args)
-  grantProjectQuotaBonus: UsageReconcileDomain['grantProjectQuotaBonus'] = (...args) =>
-    this.usageReconcileDomain.grantProjectQuotaBonus(...args)
-  getProjectUsage: UsageReconcileDomain['getProjectUsage'] = (...args) =>
-    this.usageReconcileDomain.getProjectUsage(...args)
+  getEntitlementPlans: EntitlementsService['getPublicPlans'] = (...args) => this.entitlementsService.getPublicPlans(...args)
+  getEntitlementDefinitions: EntitlementsService['getDefinitions'] = (...args) => this.entitlementsService.getDefinitions(...args)
+  getDefaultEntitlements: EntitlementsService['getDefaultEntitlements'] = (...args) => this.entitlementsService.getDefaultEntitlements(...args)
+  resolveAccountEntitlements: EntitlementsService['resolveForSubject'] = (...args) => this.entitlementsService.resolveForSubject(...args)
+  evaluateAccountEntitlement: EntitlementsService['evaluateForSubject'] = (...args) => this.entitlementsService.evaluateForSubject(...args)
+  formatEntitlementBlockedMessage: EntitlementsService['formatBlockedMessage'] = (...args) => this.entitlementsService.formatBlockedMessage(...args)
+  reportProjectUsage: UsageReportDomain['reportProjectUsage'] = (...args) => this.usageReportDomain.reportProjectUsage(...args)
+  reconcileBlockedProjectsForSubject: UsageReconcileDomain['reconcileBlockedProjectsForSubject'] = (...args) => this.usageReconcileDomain.reconcileBlockedProjectsForSubject(...args)
+  reconcileBlockedProjectsForBillingAccount: UsageReconcileDomain['reconcileBlockedProjectsForBillingAccount'] = (...args) => this.usageReconcileDomain.reconcileBlockedProjectsForBillingAccount(...args)
+  reconcileBlockedProjectsForMember: UsageReconcileDomain['reconcileBlockedProjectsForMember'] = (...args) => this.usageReconcileDomain.reconcileBlockedProjectsForMember(...args)
+  grantProjectQuotaBonus: UsageReconcileDomain['grantProjectQuotaBonus'] = (...args) => this.usageReconcileDomain.grantProjectQuotaBonus(...args)
+  getProjectUsage: UsageReconcileDomain['getProjectUsage'] = (...args) => this.usageReconcileDomain.getProjectUsage(...args)
+  acquireWorkerDispatchLease: DualPoolLeasesDomain['acquireWorkerDispatchLease'] = (...args) => this.dualPoolLeasesDomain.acquireWorkerDispatchLease(...args)
+  releaseWorkerDispatchLease: DualPoolLeasesDomain['releaseWorkerDispatchLease'] = (...args) => this.dualPoolLeasesDomain.releaseWorkerDispatchLease(...args)
 
   // ---- Customer Vault Facade ----------------------------------------------------------------------------
 

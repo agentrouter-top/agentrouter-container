@@ -1284,6 +1284,20 @@ const client = new AgentBridgeClient({
   baseUrl: process.env.AR_BRIDGE_URL,
   token: process.env.AR_BRIDGE_TOKEN,
   agentId: process.env.AR_AGENT_ID,
+  fetchImpl: async () =>
+    new Response(
+      JSON.stringify({
+        admitted: true,
+        leaseId: 'wls_test_iso',
+        lane: 'worker',
+        poolSource: 'wallet',
+        reservedCredits: 0,
+        reservedTokens: 0,
+        workerQuotaState: 'available',
+        reason: 'allowed',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
 });
 const tools = createBridgeTools({
   client,

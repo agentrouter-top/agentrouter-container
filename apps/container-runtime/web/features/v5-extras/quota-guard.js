@@ -45,16 +45,27 @@ export function deriveQuotaGuardStatus(config = null, usageSummary = null) {
   const autoBalanceFallback = Boolean(config?.autoBalanceFallback)
   const sharedBalanceCny = String(config?.usage?.sharedBalanceCny ?? '0.00')
   const hasSharedBalance = Number(sharedBalanceCny) > 0
+  const laneQuota =
+    usageSummary?.laneQuota ??
+    (config?.laneQuota?.enabled ? config.laneQuota : null)
+  const workerQuotaState =
+    laneQuota?.enabled !== false
+      ? (laneQuota?.workerQuotaState ?? usageSummary?.workerQuotaState ?? null)
+      : null
 
   let state = 'ok'
-  if (isExplicitBlocked || (remaining <= 0 && !autoBalanceFallback)) {
+  if (isExplicitBlocked) {
+    state = 'exhausted'
+  } else if (workerQuotaState === 'reserve_only') {
+    state = 'reserve_only'
+  } else if (remaining <= 0 && !autoBalanceFallback) {
     state = 'exhausted'
   } else if (rawStatus === 'low' || rawStatus === 'warning' || (remaining > 0 && remainingPct <= QUOTA_LOW_THRESHOLD_PCT)) {
     state = 'low'
   }
 
   return {
-    state, // 'ok' | 'low' | 'exhausted'
+    state, // 'ok' | 'low' | 'reserve_only' | 'exhausted'
     used,
     limit,
     remaining,
@@ -62,6 +73,7 @@ export function deriveQuotaGuardStatus(config = null, usageSummary = null) {
     sharedBalanceCny,
     hasSharedBalance,
     autoBalanceFallback,
+    workerQuotaState,
   }
 }
 
@@ -147,14 +159,17 @@ export function createQuotaGuardController({
 
     targetEl.classList?.remove?.('is-hidden')
     const isExhausted = status.state === 'exhausted'
+    const isReserveOnly = status.state === 'reserve_only'
     const pctText = `${Number.isInteger(status.remainingPct) ? status.remainingPct : status.remainingPct.toFixed(1)}%`
     const leftCopy = isExhausted
       ? h('span', { text: '本月套餐额度已用尽 · 上下文已完整保留' }, [], d)
-      : h('span', {}, [
-          '本月协同额度剩余 ',
-          h('strong', { text: pctText }, [], d),
-          `（${status.remaining.toLocaleString('en-US')} / ${status.limit.toLocaleString('en-US')}）`,
-        ], d)
+      : isReserveOnly
+        ? h('span', { text: '专才推进额度已触及主顾问守护线 · 主顾问对话持续可用' }, [], d)
+        : h('span', {}, [
+            '本月协同额度剩余 ',
+            h('strong', { text: pctText }, [], d),
+            `（${status.remaining.toLocaleString('en-US')} / ${status.limit.toLocaleString('en-US')}）`,
+          ], d)
 
     const rightControls = isExhausted
       ? [
@@ -174,7 +189,25 @@ export function createQuotaGuardController({
             on: { click: openPlans },
           }, [], d),
         ]
-      : [
+      : isReserveOnly
+        ? [
+            h('button', {
+              id: 'v5x-qwb-topup',
+              type: 'button',
+              class: 'v5x-qwb-act',
+              text: '补充额度',
+              on: { click: openPlans },
+            }, [], d),
+            h('span', { class: 'v5x-qwb-sep', 'aria-hidden': 'true', text: '·' }, [], d),
+            h('button', {
+              id: 'v5x-qwb-view-billing',
+              type: 'button',
+              class: 'v5x-qwb-act',
+              text: '查看账单',
+              on: { click: openPlans },
+            }, [], d),
+          ]
+        : [
           h('button', {
             id: 'v5x-qwb-enable-bal',
             type: 'button',
@@ -207,7 +240,7 @@ export function createQuotaGuardController({
 
     const bar = h('div', {
       id: 'v5x-quota-whisper-bar',
-      class: `v5x-quota-whisper-bar${isExhausted ? ' is-exhausted' : ''}`,
+      class: `v5x-quota-whisper-bar${isExhausted ? ' is-exhausted' : isReserveOnly ? ' is-reserve-only' : ''}`,
       role: 'status',
       'aria-live': 'polite',
       dataset: { quotaState: status.state },
@@ -339,13 +372,18 @@ export function createQuotaGuardController({
         : Math.round((remaining / limit) * 1000) / 10
     status = {
       state:
-        nextStatus.state === 'exhausted' || nextStatus.state === 'low' || nextStatus.state === 'ok'
+        nextStatus.state === 'exhausted' ||
+        nextStatus.state === 'reserve_only' ||
+        nextStatus.state === 'low' ||
+        nextStatus.state === 'ok'
           ? nextStatus.state
-          : remaining <= 0
-            ? 'exhausted'
-            : remainingPct <= QUOTA_LOW_THRESHOLD_PCT
-              ? 'low'
-              : 'ok',
+          : nextStatus.workerQuotaState === 'reserve_only'
+            ? 'reserve_only'
+            : remaining <= 0
+              ? 'exhausted'
+              : remainingPct <= QUOTA_LOW_THRESHOLD_PCT
+                ? 'low'
+                : 'ok',
       used,
       limit,
       remaining,

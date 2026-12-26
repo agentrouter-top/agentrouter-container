@@ -9,6 +9,7 @@ import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import {
   isProjectQuotaBlocked,
+  isWorkerQuotaBlocked,
   resolveCliStreamProfile,
   type BridgeAgentProfileResponse,
   type BridgeExternalRefFileDescriptor,
@@ -1785,6 +1786,7 @@ export class AgentWatchDaemon {
     turnBudget?: TurnEdgeBudget
     role?: string
     waveId?: string
+    dispatchId?: string
     collaborationMode?: CollaborationMode
   }): Promise<Project | null> {
     const { projectId, lane, conversationId, baselineCursor, result, turnKey, model } = params
@@ -1899,6 +1901,7 @@ export class AgentWatchDaemon {
           conversationSteps: treeResult.conversationSteps,
           subagentRunsCount: treeResult.subagentRunsCount,
           byModel: treeResult.byModel,
+          ...(params.dispatchId ? { metadata: { dispatchId: params.dispatchId } } : {}),
         }
       }
     }
@@ -1921,6 +1924,7 @@ export class AgentWatchDaemon {
         inputTokens: result.usage.inputTokens,
         cacheReadTokens: result.usage.cacheReadTokens ?? 0,
         outputTokens: result.usage.outputTokens,
+        ...(params.dispatchId ? { metadata: { dispatchId: params.dispatchId } } : {}),
       }
     }
 
@@ -4061,81 +4065,101 @@ export class AgentWatchDaemon {
           subagentRunsCount: this.lastSubagentRunsCount,
         })
 
-        // 5. In dual mode, check for studio dispatch written by Frontdesk (or safety-net milestone!)
+        // 5. In dual mode, check worker quota guard #4 BEFORE safety-net dispatch & worker launch!
         if (lane === 'frontdesk' && !this.stopping) {
-          let hasDispatch = await hasPendingDispatchFile(syncResult.sandboxDir)
-          let dispatchedWaveId: string | undefined
-          let dispatchedCount: number | undefined
+          const fullyQuotaBlocked = isProjectQuotaBlocked(projectAfterUsage)
+          const workerQuotaPaused = isWorkerQuotaBlocked(projectAfterUsage)
 
-          if (!hasDispatch) {
-            const safetyDispatch = detectSafetyNetDispatch(newCustomerEvents, {
-              project: projectAfterUsage,
-              hasNonVoiceInputs: hasNonVoiceInputFiles(syncResult),
-              hasDeliverableOrWorkingArtifacts: hasDeliverableOrWorkingArtifacts(syncResult),
-              workerRunningNow: this.getProjectActiveWorkerCount(project.id) > 0,
-            })
-            if (safetyDispatch) {
-              const shouldSynthesizeWave =
-                hasConfiguredAgentProfile(this.containerCache, this.agentProfileCache) ||
-                Boolean(safetyDispatch.annotationIds?.length) ||
-                hasDeliverableOrWorkingArtifacts(syncResult)
-
-              if (shouldSynthesizeWave) {
-                const waveInfo = await this.synthesizeCoordinatorWave({
-                  project: projectAfterUsage,
-                  sandboxDir: syncResult.sandboxDir,
-                  safetyDispatch,
-                })
-                dispatchedWaveId = waveInfo.waveId
-                dispatchedCount = waveInfo.specialistCount
-              } else {
-                await writeStudioDispatchAtomic(syncResult.sandboxDir, safetyDispatch)
-                dispatchedCount = 1
-              }
-              hasDispatch = true
-              this.log('INFO', 'safety_net_dispatch', {
-                projectId: project.id,
-                taskType: safetyDispatch.taskType,
-                eventSeqs: safetyDispatch.triggerEventSeqs?.join(',') ?? '',
-                waveId: dispatchedWaveId,
-              })
-            }
-          } else {
-            const queuedFiles = await listPendingQueuedDispatchFilenames(syncResult.sandboxDir)
-            dispatchedCount = Math.max(1, queuedFiles.length)
-          }
-
-          if (hasDispatch) {
+          if (workerQuotaPaused) {
             if (!suppressInternalReplyStage) {
               await this.emitCoordinatorStage({
                 project: projectAfterUsage,
-                stage: 'dispatching',
+                stage: 'replying',
                 replyToSeq: targetSeq,
-                summary: '已分派专才协同处理',
-                specialistCount: dispatchedCount,
-                waveId: dispatchedWaveId,
+                summary: '已生成回复',
                 lane,
               })
             }
-          } else if (!suppressInternalReplyStage) {
-            await this.emitCoordinatorStage({
-              project: projectAfterUsage,
-              stage: 'replying',
-              replyToSeq: targetSeq,
-              summary: '已生成回复',
-              lane,
-            })
-          }
-
-          // Quota guard #4: post-Frontdesk check BEFORE launching worker (preserve `.ar-studio-dispatch.json` for auto-unblock!)
-          if (isProjectQuotaBlocked(projectAfterUsage)) {
-            this.warmFrontdeskPool.closeProject(project.id)
-            this.heartbeats.stop(project.id)
-            this.log('INFO', 'worker_skipped_quota_blocked', {
-              projectId: project.id,
-              quotaStatus: projectAfterUsage.usageSummary?.quotaStatus ?? 'blocked',
-            })
+            if (fullyQuotaBlocked) {
+              this.warmFrontdeskPool.closeProject(project.id)
+              this.heartbeats.stop(project.id)
+              this.log('INFO', 'worker_skipped_quota_blocked', {
+                projectId: project.id,
+                quotaStatus: projectAfterUsage.usageSummary?.quotaStatus ?? 'blocked',
+              })
+            } else {
+              // Frontdesk stays warm & open in `reserve_only`; queued dispatches stay untouched on disk!
+              this.log('INFO', 'worker_skipped_reserve_protected', {
+                projectId: project.id,
+                workerQuotaState:
+                  projectAfterUsage.usageSummary?.laneQuota?.workerQuotaState ?? 'reserve_only',
+              })
+            }
           } else {
+            let hasDispatch = await hasPendingDispatchFile(syncResult.sandboxDir)
+            let dispatchedWaveId: string | undefined
+            let dispatchedCount: number | undefined
+
+            if (!hasDispatch) {
+              const safetyDispatch = detectSafetyNetDispatch(newCustomerEvents, {
+                project: projectAfterUsage,
+                hasNonVoiceInputs: hasNonVoiceInputFiles(syncResult),
+                hasDeliverableOrWorkingArtifacts: hasDeliverableOrWorkingArtifacts(syncResult),
+                workerRunningNow: this.getProjectActiveWorkerCount(project.id) > 0,
+              })
+              if (safetyDispatch) {
+                const shouldSynthesizeWave =
+                  hasConfiguredAgentProfile(this.containerCache, this.agentProfileCache) ||
+                  Boolean(safetyDispatch.annotationIds?.length) ||
+                  hasDeliverableOrWorkingArtifacts(syncResult)
+
+                if (shouldSynthesizeWave) {
+                  const waveInfo = await this.synthesizeCoordinatorWave({
+                    project: projectAfterUsage,
+                    sandboxDir: syncResult.sandboxDir,
+                    safetyDispatch,
+                  })
+                  dispatchedWaveId = waveInfo.waveId
+                  dispatchedCount = waveInfo.specialistCount
+                } else {
+                  await writeStudioDispatchAtomic(syncResult.sandboxDir, safetyDispatch)
+                  dispatchedCount = 1
+                }
+                hasDispatch = true
+                this.log('INFO', 'safety_net_dispatch', {
+                  projectId: project.id,
+                  taskType: safetyDispatch.taskType,
+                  eventSeqs: safetyDispatch.triggerEventSeqs?.join(',') ?? '',
+                  waveId: dispatchedWaveId,
+                })
+              }
+            } else {
+              const queuedFiles = await listPendingQueuedDispatchFilenames(syncResult.sandboxDir)
+              dispatchedCount = Math.max(1, queuedFiles.length)
+            }
+
+            if (hasDispatch) {
+              if (!suppressInternalReplyStage) {
+                await this.emitCoordinatorStage({
+                  project: projectAfterUsage,
+                  stage: 'dispatching',
+                  replyToSeq: targetSeq,
+                  summary: '已分派专才协同处理',
+                  specialistCount: dispatchedCount,
+                  waveId: dispatchedWaveId,
+                  lane,
+                })
+              }
+            } else if (!suppressInternalReplyStage) {
+              await this.emitCoordinatorStage({
+                project: projectAfterUsage,
+                stage: 'replying',
+                replyToSeq: targetSeq,
+                summary: '已生成回复',
+                lane,
+              })
+            }
+
             await this.maybeLaunchPendingWorker(projectAfterUsage, Date.now())
           }
         } else if (!suppressInternalReplyStage) {
@@ -4299,7 +4323,7 @@ export class AgentWatchDaemon {
         this.log('INFO', 'skip_manual_release', { projectId: project.id, source: 'worker' })
         return null
       }
-      if (isProjectQuotaBlocked(project)) return null
+      if (isWorkerQuotaBlocked(project)) return null
       if (await this.isProjectDrainingOnPeer(project.id)) return null
       const sandboxDir = this.resolveProjectSandboxDir(project.id)
 
@@ -5131,13 +5155,14 @@ export class AgentWatchDaemon {
     this.activeTurnBudgets.set(`${project.id}:worker`, turnBudget)
 
     let workerTurnTempDir: string | null = null
+    let acquiredWorkerLease = false
     try {
       // 1. Ensure active project lease & heartbeat while background studio works
       const claimed = await this.client.claimProject(project.id, this.config.leaseTtlSeconds)
       this.heldLeaseProjectIds.add(project.id)
       this.knownProjects.set(project.id, claimed.project)
 
-      // Quota guard #5: post-claim check in worker — preserve dispatch for auto-unblock!
+      // Quota guard #5a: full project block check in worker — preserve dispatch for auto-unblock!
       if (isProjectQuotaBlocked(claimed.project)) {
         const hasNewer = await hasLegacyPendingDispatchFile(sandboxDir)
         if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewer) {
@@ -5152,6 +5177,84 @@ export class AgentWatchDaemon {
           dispatchId,
           taskType: dispatch.taskType,
           quotaStatus: claimed.project.usageSummary?.quotaStatus ?? 'blocked',
+        })
+        return false
+      }
+
+      // Quota guard #5b: Dual-Pool worker soft-lease admission (guards writers, QA, rewrite & wave assemble!)
+      let reserveBlockedReason: string | null = isWorkerQuotaBlocked(claimed.project)
+        ? 'frontdesk_reserve_protected'
+        : null
+      let deniedLaneQuota = claimed.project.usageSummary?.laneQuota ?? null
+      if (!reserveBlockedReason && typeof this.client.acquireWorkerLease === 'function') {
+        const leaseRes = await this.client.acquireWorkerLease(project.id, {
+          dispatchId,
+          lane: 'worker',
+          ...(safeWave ? { waveId: safeWave } : {}),
+          specialistRole: roleKey,
+          taskType: dispatch.taskType,
+        })
+        if (!leaseRes.admitted) {
+          reserveBlockedReason = leaseRes.reason
+          if (leaseRes.laneQuota) deniedLaneQuota = leaseRes.laneQuota
+        } else if (!leaseRes.legacyFallback) {
+          acquiredWorkerLease = true
+        }
+      }
+      if (reserveBlockedReason) {
+        // Persist reserve_only into knownProjects so runPromise.finally does NOT spin-loop re-claiming!
+        const curKnown = this.knownProjects.get(project.id) ?? claimed.project
+        if (curKnown.usageSummary) {
+          this.knownProjects.set(project.id, {
+            ...curKnown,
+            usageSummary: {
+              ...curKnown.usageSummary,
+              workerQuotaState: 'reserve_only',
+              ...(deniedLaneQuota
+                ? { laneQuota: { ...deniedLaneQuota, workerQuotaState: 'reserve_only' } }
+                : curKnown.usageSummary.laneQuota
+                  ? {
+                      laneQuota: {
+                        ...curKnown.usageSummary.laneQuota,
+                        workerQuotaState: 'reserve_only',
+                      },
+                    }
+                  : {}),
+            },
+          })
+        }
+        const hasNewer = await hasLegacyPendingDispatchFile(sandboxDir)
+        if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewer) {
+          await rm(inflightPath, { force: true }).catch(() => {})
+        } else {
+          await rename(inflightPath, requeuePath).catch(() => {})
+        }
+        const otherJobsRunning = (this.workerActiveJobs.get(project.id)?.size ?? 0) > 1
+        if (!otherJobsRunning) {
+          const pausedSummary = '专才推进已暂停，主顾问对话持续可用'
+          await writeStudioStatusAtomic(sandboxDir, {
+            ...(await readStudioStatus(sandboxDir)),
+            state: 'idle',
+            currentTaskType: null,
+            currentTaskSummary: null,
+            startedAt: null,
+            queuedDispatch: true,
+            updatedAt: new Date().toISOString(),
+          }).catch(() => {})
+          await this.emitStructuredStudioStatus(project.id, {
+            state: 'idle',
+            taskType: null,
+            summary: pausedSummary,
+            startedAt: null,
+            lane: 'worker',
+            budget: turnBudget,
+          })
+        }
+        this.log('INFO', 'worker_paused_frontdesk_reserve', {
+          projectId: project.id,
+          dispatchId,
+          taskType: dispatch.taskType,
+          reason: reserveBlockedReason,
         })
         return false
       }
@@ -5503,6 +5606,7 @@ export class AgentWatchDaemon {
         turnBudget,
         role: roleKey,
         waveId: safeWave,
+        dispatchId,
         collaborationMode,
       })
 
@@ -6031,6 +6135,9 @@ export class AgentWatchDaemon {
       }
       return false
     } finally {
+      if (acquiredWorkerLease && typeof this.client.releaseWorkerLease === 'function') {
+        await this.client.releaseWorkerLease(project.id, dispatchId).catch(() => {})
+      }
       if (workerSwarmRelays.length > 0) {
         await this.detachSwarmBoardRelaysForTurn(workerSwarmRelays, turnBudget)
       }

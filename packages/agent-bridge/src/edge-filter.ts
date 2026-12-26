@@ -86,7 +86,7 @@ export function sanitizeEdgeText(
   if (!raw) return ''
   let text = String(raw)
 
-  // 1. Iteratively strip nested <think>, <thought>, <workspace_hint>, and <directory_index> blocks from innermost out
+  // 1. Iteratively strip nested <think>, <thought>, <workspace_hint>, <directory_index>, and <dual_pool_notice> blocks from innermost out
   let prevText: string
   do {
     prevText = text
@@ -100,11 +100,24 @@ export function sanitizeEdgeText(
       /<directory_index\b[^>]*>(?:(?!<\/?directory_index\b)[\s\S])*?<\/directory_index\s*>/gi,
       ' ',
     )
+    text = text.replace(
+      /<dual_pool_notice\b[^>]*>(?:(?!<\/?dual_pool_notice\b)[\s\S])*?<\/dual_pool_notice\s*>/gi,
+      ' ',
+    )
   } while (text !== prevText)
   // Strip any remaining unclosed opening block, stray closing/opening tags, or truncated tag without `>`
-  text = text.replace(/<(?:think|thought|workspace_hint|directory_index)\b[^>]*>[\s\S]*$/gi, ' ')
-  text = text.replace(/<\/?(?:think|thought|workspace_hint|directory_index)\b[^>]*>/gi, ' ')
-  text = text.replace(/<\/?(?:think|thought|workspace_hint|directory_index)\b[^>]*$/gi, ' ')
+  text = text.replace(
+    /<(?:think|thought|workspace_hint|directory_index|dual_pool_notice)\b[^>]*>[\s\S]*$/gi,
+    ' ',
+  )
+  text = text.replace(
+    /<\/?(?:think|thought|workspace_hint|directory_index|dual_pool_notice)\b[^>]*>/gi,
+    ' ',
+  )
+  text = text.replace(
+    /<\/?(?:think|thought|workspace_hint|directory_index|dual_pool_notice)\b[^>]*$/gi,
+    ' ',
+  )
 
   // 2. Redact secrets & tokens
   text = redactSecrets(text, options.secrets)

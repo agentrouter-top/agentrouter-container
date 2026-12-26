@@ -1,0 +1,622 @@
+// Declarative Multi-Lane Quota Substrate & Dual-Pool Frontdesk Reserve (`主顾问保底保护线 / 锁底不预扣`).
+// Pure deterministic integer-arithmetic engine (zero DB / zero framework deps / zero float drift).
+import { z } from 'zod'
+import type { UsageOverageMode } from './catalog.ts'
+import type { BillingAccountType, ProjectQuotaStatus } from './domain.ts'
+
+export const LANE_QUOTA_RESERVE_MODES = ['fixed', 'percent_clamped'] as const
+export const LaneQuotaReserveModeSchema = z.enum(LANE_QUOTA_RESERVE_MODES)
+export type LaneQuotaReserveMode = z.infer<typeof LaneQuotaReserveModeSchema>
+
+export const WORKER_QUOTA_STATES = ['available', 'reserve_only', 'exhausted'] as const
+export const WorkerQuotaStateSchema = z.enum(WORKER_QUOTA_STATES)
+export type WorkerQuotaState = z.infer<typeof WorkerQuotaStateSchema>
+
+export const LANE_QUOTA_POLICY_SOURCES = [
+  'account_override',
+  'env_override',
+  'recipe_default',
+  'platform_default',
+] as const
+export const LaneQuotaPolicySourceSchema = z.enum(LANE_QUOTA_POLICY_SOURCES)
+export type LaneQuotaPolicySource = z.infer<typeof LaneQuotaPolicySourceSchema>
+
+export const LANE_CLASSES = ['protected', 'gated', 'unrestricted'] as const
+export const LaneClassSchema = z.enum(LANE_CLASSES)
+export type LaneClass = z.infer<typeof LaneClassSchema>
+
+export const LANE_DECISION_STATES = [
+  'available',
+  'reserve_only',
+  'exhausted',
+  'daily_cap_reached',
+] as const
+export const LaneDecisionStateSchema = z.enum(LANE_DECISION_STATES)
+export type LaneDecisionState = z.infer<typeof LaneDecisionStateSchema>
+
+export const LaneQuotaMessagesSchema = z.object({
+  /** Shown to customer / returned to Frontdesk when a gated lane hits the protected floor. */
+  workerReserveProtected: z.string().trim().min(1).max(600).optional(),
+  /** Shown when total balance + reserve are both exhausted. */
+  workerPoolExhausted: z.string().trim().min(1).max(600).optional(),
+  /**
+   * Calm inline breakdown rendered under Total Balance in U1 modal.
+   * Supports safe placeholders: {workerSpendableYuan}, {protectedFloorYuan}.
+   */
+  inlineBalanceBreakdownTemplate: z.string().trim().min(1).max(300).optional(),
+  /** Custom anti-bypass reminder injected into protected-lane prompt while gated lanes are paused. */
+  frontdeskAntiBypassNote: z.string().trim().min(1).max(800).optional(),
+})
+export type LaneQuotaMessages = z.infer<typeof LaneQuotaMessagesSchema>
+
+export const LaneQuotaPolicySchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    /**
+     * - 'fixed' (recommended default): constant target reserveCredits (rock-steady floor that never
+     *   shrinks as gated lanes spend).
+     * - 'percent_clamped': clamp(floor(balance * reservePercentBps / 10000), reserveMinCredits, reserveMaxCredits),
+     *   always enforcing reserveMinCredits as an inviolable floor.
+     */
+    reserveMode: LaneQuotaReserveModeSchema.default('fixed'),
+    /** Wallet reserve target when reserveMode === 'fixed' (integer credits; ¥1.00 = 100 credits). */
+    reserveCredits: z.number().int().nonnegative().default(1000),
+    /** Optional organization-wallet reserve override when reserveMode === 'fixed' (defaults to reserveCredits). */
+    orgReserveCredits: z.number().int().nonnegative().optional(),
+    /** Basis points used when reserveMode === 'percent_clamped' (1000 = 10%, max 5000 = 50%). */
+    reservePercentBps: z.number().int().min(0).max(5000).default(1000),
+    /** Minimum credit floor when reserveMode === 'percent_clamped'. */
+    reserveMinCredits: z.number().int().nonnegative().default(500),
+    /** Maximum credit cap when reserveMode === 'percent_clamped'. */
+    reserveMaxCredits: z.number().int().nonnegative().default(1000),
+
+    /** Constant-denominator token-pool reserve (Monthly Pass / Included / Hard Cap / Org Member / Daily Cap). */
+    tokenPoolReservePctBps: z.number().int().min(0).max(5000).default(1500),
+    tokenPoolReserveFloor: z.number().int().nonnegative().default(30_000),
+    tokenPoolReserveCap: z.number().int().nonnegative().default(300_000),
+
+    /** Lanes permitted to draw down through the protected floor (default: ['frontdesk']). */
+    protectedLanes: z.array(z.string().trim().min(1).max(64)).min(1).max(16).default(['frontdesk']),
+    /** Lanes cleanly gated once spendable balance reaches protected floor (default: ['worker']). */
+    gatedLanes: z.array(z.string().trim().min(1).max(64)).max(16).default(['worker']),
+
+    /** Optional extensible per-lane daily billable-token fair-use caps (empty = disabled, 0 SQL overhead). */
+    perLaneFairUseDailyCaps: z
+      .record(z.string().trim().min(1).max(64), z.number().int().nonnegative())
+      .default({}),
+
+    /** Concurrent dispatch soft-lease parameters (prevents parallel worker stampedes). */
+    workerLeaseCredits: z.number().int().nonnegative().default(200),
+    workerLeaseTokens: z.number().int().nonnegative().default(30_000),
+    workerLeaseTtlSeconds: z.number().int().min(60).max(3600).default(900),
+
+    /** Anti-bypass foreground write cap (bytes; 0 = disabled) while gated lanes are paused (exempts README.md). */
+    protectedLaneMaxWriteBytesWhenGated: z.number().int().nonnegative().default(16_384),
+
+    /** App-customizable customer/agent copy (zero hardcoded vertical copy inside core engine). */
+    messages: LaneQuotaMessagesSchema.optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.reserveMaxCredits < val.reserveMinCredits) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['reserveMaxCredits'],
+        message: 'reserveMaxCredits must be >= reserveMinCredits',
+      })
+    }
+    const overlap = val.protectedLanes.filter((l) => val.gatedLanes.includes(l))
+    if (overlap.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['gatedLanes'],
+        message: `Lanes cannot appear in both protectedLanes and gatedLanes: ${overlap.join(', ')}`,
+      })
+    }
+  })
+export type LaneQuotaPolicy = z.infer<typeof LaneQuotaPolicySchema>
+
+export const DEFAULT_LANE_QUOTA_MESSAGES = Object.freeze({
+  workerReserveProtected:
+    '当前专才推进额度已触及主顾问预留保护线，无法新启动后台批量成稿；您仍可随时与我对话咨询或查看现有文件，补充额度后即可继续推进全量生成。',
+  workerPoolExhausted:
+    '当前账户可用额度已用尽，自动处理已暂停；历史记录与已生成文件仍可随时查看和下载，充值或续费后将自动恢复。',
+  inlineBalanceBreakdownTemplate:
+    '专才推进可用 ¥{workerSpendableYuan} · 主顾问常驻保护 ¥{protectedFloorYuan}（防后台任务用尽余额导致无法对话）',
+  frontdeskAntiBypassNote:
+    'Do NOT ghostwrite full multi-chapter deliverables, lengthy full drafts, or bulk rewrites in foreground chat or via large container_space_write calls to bypass paused background specialists. Q&A, concise analysis, outlines, README updates, and targeted light edits remain completely welcome.',
+})
+
+export const DEFAULT_LANE_QUOTA_POLICY: LaneQuotaPolicy = LaneQuotaPolicySchema.parse({})
+
+export const LaneUsageMetricsSchema = z.object({
+  billableTokens: z.number().int().nonnegative().default(0),
+  creditsCharged: z.number().int().nonnegative().default(0),
+  arrearsCredits: z.number().int().nonnegative().default(0),
+})
+export type LaneUsageMetrics = z.infer<typeof LaneUsageMetricsSchema>
+
+export const LaneSpendableStatusSchema = z.object({
+  laneClass: LaneClassSchema,
+  spendableCredits: z.number().int().nonnegative(),
+  availableCredits: z.number().int().nonnegative(),
+  spendablePassTokens: z.number().int().nonnegative(),
+  spendableIncludedTokens: z.number().int().nonnegative(),
+  state: LaneDecisionStateSchema,
+  dailyTokensUsed: z.number().int().nonnegative().default(0),
+  dailyTokenCap: z.number().int().nonnegative().nullable().default(null),
+})
+export type LaneSpendableStatus = z.infer<typeof LaneSpendableStatusSchema>
+
+export const LaneQuotaPolicyMetaSchema = z.object({
+  source: LaneQuotaPolicySourceSchema,
+  reserveMode: LaneQuotaReserveModeSchema,
+  reserveCredits: z.number().int().nonnegative(),
+  orgReserveCredits: z.number().int().nonnegative().optional(),
+  reservePercentBps: z.number().int().min(0).max(5000),
+  reserveMinCredits: z.number().int().nonnegative(),
+  reserveMaxCredits: z.number().int().nonnegative(),
+  protectedLanes: z.array(z.string()),
+  gatedLanes: z.array(z.string()),
+  messages: z.object({
+    workerReserveProtected: z.string(),
+    workerPoolExhausted: z.string(),
+    inlineBalanceBreakdownTemplate: z.string(),
+    frontdeskAntiBypassNote: z.string(),
+  }),
+})
+export type LaneQuotaPolicyMeta = z.infer<typeof LaneQuotaPolicyMetaSchema>
+
+export const LaneQuotaDecisionSchema = z.object({
+  lane: z.string().min(1),
+  laneClass: LaneClassSchema,
+  allowed: z.boolean(),
+  state: LaneDecisionStateSchema,
+  reason: z.string().min(1),
+  totalBalanceCredits: z.number().int().nonnegative(),
+  targetReserveCredits: z.number().int().nonnegative(),
+  protectedFrontdeskFloor: z.number().int().nonnegative(),
+  laneSpendableCredits: z.number().int().nonnegative(),
+  laneAvailableCredits: z.number().int().nonnegative(),
+  laneSpendablePassTokens: z.number().int().nonnegative(),
+  laneAvailablePassTokens: z.number().int().nonnegative(),
+  laneSpendableIncludedTokens: z.number().int().nonnegative(),
+  laneAvailableIncludedTokens: z.number().int().nonnegative(),
+  passReserveTargetTokens: z.number().int().nonnegative(),
+  includedReserveTargetTokens: z.number().int().nonnegative(),
+  dailyTokensUsed: z.number().int().nonnegative(),
+  dailyTokenCap: z.number().int().nonnegative().nullable(),
+  customerMessage: z.string().optional(),
+})
+export type LaneQuotaDecision = z.infer<typeof LaneQuotaDecisionSchema>
+
+export const LaneQuotaSummarySchema = z.object({
+  enabled: z.boolean(),
+  totalBalanceCredits: z.number().int().nonnegative(),
+  targetReserveCredits: z.number().int().nonnegative(),
+  protectedFloorCredits: z.number().int().nonnegative(),
+  workerSpendableCredits: z.number().int().nonnegative(),
+  workerQuotaState: WorkerQuotaStateSchema,
+  activeWorkerLeases: z.number().int().nonnegative().default(0),
+  activeLeasedCredits: z.number().int().nonnegative().default(0),
+  activeLeasedPassTokens: z.number().int().nonnegative().default(0),
+  activeLeasedIncludedTokens: z.number().int().nonnegative().default(0),
+  passReserveTargetTokens: z.number().int().nonnegative().default(0),
+  includedReserveTargetTokens: z.number().int().nonnegative().default(0),
+  workerArrearsCredits: z.number().int().nonnegative().default(0),
+  spendableByLane: z.record(z.string(), LaneSpendableStatusSchema),
+  perLaneUsage: z.record(z.string(), LaneUsageMetricsSchema),
+  policyMeta: LaneQuotaPolicyMetaSchema,
+})
+export type LaneQuotaSummary = z.infer<typeof LaneQuotaSummarySchema>
+
+export interface LaneQuotaAccountSnapshot {
+  payerType: BillingAccountType
+  totalBalanceCredits: number
+  overageMode: UsageOverageMode | null
+  minCreditsToContinue: number
+  projectQuotaBlocked: boolean
+  projectQuotaStatus: ProjectQuotaStatus
+  /** Layer 1: Active Monthly Pass */
+  monthlyPassTokensTotal: number | null
+  monthlyPassTokensUsed: number
+  /** Layer 2: Per-Project Included Allowance */
+  effectiveIncludedTokens: number
+  nonPassBillableTokens: number
+  /** Hard & Org Member Caps */
+  hardCapTokens: number | null
+  billableTokens: number
+  memberMonthlyTokenLimit: number | null
+  memberMonthlyTokensUsed: number
+  /** Free-trial / paid daily account cap (from access-gate) */
+  dailyAccountTokenCap?: number
+  dailyAccountTokensUsed?: number
+  /** Active soft-leases currently held by in-flight gated dispatches */
+  activeLeasedCredits?: number
+  activeLeasedPassTokens?: number
+  activeLeasedIncludedTokens?: number
+  activeWorkerLeases?: number
+  /** Unsettled gated-lane overrun isolated from protected floor */
+  workerArrearsCredits?: number
+  /** Optional per-lane daily usage map (populated only when perLaneFairUseDailyCaps is non-empty) */
+  perLaneDailyTokensUsed?: Record<string, number>
+  /** Optional per-lane cumulative totals for summary rendering */
+  perLaneUsage?: Record<string, LaneUsageMetrics>
+}
+
+export function resolveLaneQuotaMessages(policy: LaneQuotaPolicy): {
+  workerReserveProtected: string
+  workerPoolExhausted: string
+  inlineBalanceBreakdownTemplate: string
+  frontdeskAntiBypassNote: string
+} {
+  return {
+    workerReserveProtected:
+      policy.messages?.workerReserveProtected ?? DEFAULT_LANE_QUOTA_MESSAGES.workerReserveProtected,
+    workerPoolExhausted:
+      policy.messages?.workerPoolExhausted ?? DEFAULT_LANE_QUOTA_MESSAGES.workerPoolExhausted,
+    inlineBalanceBreakdownTemplate:
+      policy.messages?.inlineBalanceBreakdownTemplate ??
+      DEFAULT_LANE_QUOTA_MESSAGES.inlineBalanceBreakdownTemplate,
+    frontdeskAntiBypassNote:
+      policy.messages?.frontdeskAntiBypassNote ?? DEFAULT_LANE_QUOTA_MESSAGES.frontdeskAntiBypassNote,
+  }
+}
+
+export function classifyLane(lane: string, policy: LaneQuotaPolicy): LaneClass {
+  if (policy.protectedLanes.includes(lane)) return 'protected'
+  if (policy.gatedLanes.includes(lane)) return 'gated'
+  return 'unrestricted'
+}
+
+export function computeWalletTargetReserveCredits(
+  spendableBalance: number,
+  payerType: BillingAccountType,
+  policy: LaneQuotaPolicy,
+): number {
+  if (!policy.enabled) return 0
+  const balance = Math.max(0, Math.floor(Number.isFinite(spendableBalance) ? spendableBalance : 0))
+  if (policy.reserveMode === 'percent_clamped') {
+    const pctRaw = Number((BigInt(balance) * BigInt(policy.reservePercentBps)) / 10_000n)
+    return Math.min(policy.reserveMaxCredits, Math.max(policy.reserveMinCredits, pctRaw))
+  }
+  return payerType === 'organization'
+    ? (policy.orgReserveCredits ?? policy.reserveCredits)
+    : policy.reserveCredits
+}
+
+export function computeTokenPoolReserveTarget(
+  poolTotal: number,
+  policy: LaneQuotaPolicy,
+): number {
+  if (!policy.enabled || !Number.isFinite(poolTotal) || poolTotal <= 0 || policy.tokenPoolReservePctBps <= 0) {
+    return 0
+  }
+  const total = Math.floor(poolTotal)
+  const pctTarget = Number((BigInt(total) * BigInt(policy.tokenPoolReservePctBps)) / 10_000n)
+  // Floor never exceeds 25% of poolTotal so small pools / unit-test fixtures never over-lock
+  const safeFloor = Math.min(policy.tokenPoolReserveFloor, Math.floor(total / 4))
+  return Math.min(total, policy.tokenPoolReserveCap, Math.max(pctTarget, safeFloor))
+}
+
+function clampNonNegInt(val: number | null | undefined): number {
+  if (val === null || val === undefined || !Number.isFinite(val)) return 0
+  return Math.max(0, Math.floor(val))
+}
+
+export function evaluateLaneQuota(
+  snapshot: LaneQuotaAccountSnapshot,
+  lane: string,
+  policy: LaneQuotaPolicy,
+  _source: LaneQuotaPolicySource = 'platform_default',
+): LaneQuotaDecision {
+  const laneClass = classifyLane(lane, policy)
+  const messages = resolveLaneQuotaMessages(policy)
+  const B = clampNonNegInt(snapshot.totalBalanceCredits)
+  const targetReserveCredits = computeWalletTargetReserveCredits(B, snapshot.payerType, policy)
+  const protectedFrontdeskFloor = Math.min(B, targetReserveCredits)
+  const workerSpendableCredits = Math.max(0, B - targetReserveCredits)
+  const activeLeasedCredits = clampNonNegInt(snapshot.activeLeasedCredits)
+  const workerAvailableCredits = Math.max(0, workerSpendableCredits - activeLeasedCredits)
+
+  const passTotal =
+    snapshot.monthlyPassTokensTotal !== null && snapshot.monthlyPassTokensTotal > 0
+      ? clampNonNegInt(snapshot.monthlyPassTokensTotal)
+      : 0
+  const passRemaining = passTotal > 0 ? Math.max(0, passTotal - clampNonNegInt(snapshot.monthlyPassTokensUsed)) : 0
+  const passReserveTargetTokens = computeTokenPoolReserveTarget(passTotal, policy)
+  const workerSpendablePassTokens = policy.enabled
+    ? Math.max(0, passRemaining - passReserveTargetTokens)
+    : passRemaining
+  const activeLeasedPassTokens = clampNonNegInt(snapshot.activeLeasedPassTokens)
+  const workerAvailablePassTokens = Math.max(0, workerSpendablePassTokens - activeLeasedPassTokens)
+
+  const includedTotal = clampNonNegInt(snapshot.effectiveIncludedTokens)
+  const includedRemaining = Math.max(0, includedTotal - clampNonNegInt(snapshot.nonPassBillableTokens))
+  const includedReserveTargetTokens = computeTokenPoolReserveTarget(includedTotal, policy)
+  const workerSpendableIncludedTokens = policy.enabled
+    ? Math.max(0, includedRemaining - includedReserveTargetTokens)
+    : includedRemaining
+  const activeLeasedIncludedTokens = clampNonNegInt(snapshot.activeLeasedIncludedTokens)
+  const workerAvailableIncludedTokens = Math.max(
+    0,
+    workerSpendableIncludedTokens - activeLeasedIncludedTokens,
+  )
+
+  const isGated = laneClass === 'gated' && policy.enabled
+  const laneSpendableCredits = isGated ? workerSpendableCredits : B
+  const laneAvailableCredits = isGated ? workerAvailableCredits : B
+  const laneSpendablePassTokens = isGated ? workerSpendablePassTokens : passRemaining
+  const laneAvailablePassTokens = isGated ? workerAvailablePassTokens : passRemaining
+  const laneSpendableIncludedTokens = isGated ? workerSpendableIncludedTokens : includedRemaining
+  const laneAvailableIncludedTokens = isGated ? workerAvailableIncludedTokens : includedRemaining
+
+  const rawDailyCap = policy.perLaneFairUseDailyCaps?.[lane]
+  const dailyTokenCap =
+    rawDailyCap !== undefined && Number.isInteger(rawDailyCap) && rawDailyCap > 0
+      ? rawDailyCap
+      : null
+  const dailyTokensUsed = clampNonNegInt(snapshot.perLaneDailyTokensUsed?.[lane])
+
+  const baseFields = {
+    lane,
+    laneClass,
+    totalBalanceCredits: B,
+    targetReserveCredits,
+    protectedFrontdeskFloor,
+    laneSpendableCredits,
+    laneAvailableCredits,
+    laneSpendablePassTokens,
+    laneAvailablePassTokens,
+    laneSpendableIncludedTokens,
+    laneAvailableIncludedTokens,
+    passReserveTargetTokens,
+    includedReserveTargetTokens,
+    dailyTokensUsed,
+    dailyTokenCap,
+  }
+
+  // 1. Per-lane fair-use daily cap
+  if (dailyTokenCap !== null && dailyTokensUsed >= dailyTokenCap) {
+    return {
+      ...baseFields,
+      allowed: false,
+      state: 'daily_cap_reached',
+      reason: 'lane_fair_use_daily_cap',
+      customerMessage: messages.workerReserveProtected,
+    }
+  }
+
+  // 2. Full project quota exhaustion / hard cap / org member limit
+  if (snapshot.projectQuotaBlocked) {
+    return {
+      ...baseFields,
+      allowed: false,
+      state: 'exhausted',
+      reason: 'project_quota_blocked',
+      customerMessage: messages.workerPoolExhausted,
+    }
+  }
+
+  // 3. Policy disabled or non-gated lane -> always allowed while project is not blocked
+  if (!policy.enabled || laneClass !== 'gated') {
+    return {
+      ...baseFields,
+      allowed: true,
+      state: 'available',
+      reason: policy.enabled ? 'allowed' : 'policy_disabled',
+    }
+  }
+
+  // 4. Ceiling barriers for gated lanes (hard cap / member limit / daily account cap)
+  if (snapshot.hardCapTokens !== null && snapshot.hardCapTokens > 0) {
+    const hardCapTotal = clampNonNegInt(snapshot.hardCapTokens)
+    const hardCapRemaining = Math.max(0, hardCapTotal - clampNonNegInt(snapshot.billableTokens))
+    const hardCapReserve = computeTokenPoolReserveTarget(hardCapTotal, policy)
+    if (hardCapRemaining - hardCapReserve <= 0) {
+      return {
+        ...baseFields,
+        allowed: false,
+        state: 'reserve_only',
+        reason: 'hard_cap_reserve_protected',
+        customerMessage: messages.workerReserveProtected,
+      }
+    }
+  }
+
+  if (snapshot.memberMonthlyTokenLimit !== null && snapshot.memberMonthlyTokenLimit > 0) {
+    const memberTotal = clampNonNegInt(snapshot.memberMonthlyTokenLimit)
+    const memberRemaining = Math.max(0, memberTotal - clampNonNegInt(snapshot.memberMonthlyTokensUsed))
+    const memberReserve = computeTokenPoolReserveTarget(memberTotal, policy)
+    if (memberRemaining - memberReserve <= 0) {
+      return {
+        ...baseFields,
+        allowed: false,
+        state: 'reserve_only',
+        reason: 'member_limit_reserve_protected',
+        customerMessage: messages.workerReserveProtected,
+      }
+    }
+  }
+
+  const dailyAccCap = clampNonNegInt(snapshot.dailyAccountTokenCap)
+  if (dailyAccCap > 0) {
+    const dailyAccRemaining = Math.max(0, dailyAccCap - clampNonNegInt(snapshot.dailyAccountTokensUsed))
+    const dailyAccReserve = computeTokenPoolReserveTarget(dailyAccCap, policy)
+    if (dailyAccRemaining - dailyAccReserve <= 0) {
+      return {
+        ...baseFields,
+        allowed: false,
+        state: 'reserve_only',
+        reason: 'daily_cap_reserve_protected',
+        customerMessage: messages.workerReserveProtected,
+      }
+    }
+  }
+
+  // 5. Spendable funding sources (any ONE available => ALLOW)
+  // Layer 1: Active Monthly Pass (immediately unblocks workers even if prior PAYG workerArrearsCredits > 0)
+  if (workerSpendablePassTokens > 0) {
+    return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_monthly_pass' }
+  }
+  // Layer 2: Project Included Allowance
+  if (workerSpendableIncludedTokens > 0) {
+    return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_project_included' }
+  }
+  // Layer 3: Wallet PAYG (`metered_overage`)
+  const minCredits = clampNonNegInt(snapshot.minCreditsToContinue)
+  const workerArrears = clampNonNegInt(snapshot.workerArrearsCredits)
+  if (snapshot.overageMode === 'metered_overage') {
+    if (workerArrears === 0 && workerSpendableCredits >= minCredits) {
+      return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_wallet' }
+    }
+    return {
+      ...baseFields,
+      allowed: false,
+      state: 'reserve_only',
+      reason: 'frontdesk_reserve_protected',
+      customerMessage: messages.workerReserveProtected,
+    }
+  }
+
+  // Non-blocking modes (`warn_only` or `null` without hard_stop)
+  if (snapshot.overageMode === 'warn_only' || snapshot.overageMode === null) {
+    return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_non_blocking' }
+  }
+
+  // `hard_stop` with zero spendable included tokens left
+  return {
+    ...baseFields,
+    allowed: false,
+    state: 'reserve_only',
+    reason: 'frontdesk_reserve_protected',
+    customerMessage: messages.workerReserveProtected,
+  }
+}
+
+export function buildLaneQuotaSummary(
+  snapshot: LaneQuotaAccountSnapshot,
+  policy: LaneQuotaPolicy,
+  source: LaneQuotaPolicySource = 'platform_default',
+): LaneQuotaSummary {
+  const messages = resolveLaneQuotaMessages(policy)
+  const B = clampNonNegInt(snapshot.totalBalanceCredits)
+  const targetReserveCredits = computeWalletTargetReserveCredits(B, snapshot.payerType, policy)
+  const protectedFloorCredits = Math.min(B, targetReserveCredits)
+  const workerSpendableCredits = Math.max(0, B - targetReserveCredits)
+
+  const laneSet = new Set<string>([
+    ...policy.protectedLanes,
+    ...policy.gatedLanes,
+    ...Object.keys(policy.perLaneFairUseDailyCaps ?? {}),
+    ...Object.keys(snapshot.perLaneUsage ?? {}),
+  ])
+
+  const spendableByLane: Record<string, LaneSpendableStatus> = {}
+  for (const lane of laneSet) {
+    const decision = evaluateLaneQuota(snapshot, lane, policy, source)
+    spendableByLane[lane] = {
+      laneClass: decision.laneClass,
+      spendableCredits: decision.laneSpendableCredits,
+      availableCredits: decision.laneAvailableCredits,
+      spendablePassTokens: decision.laneSpendablePassTokens,
+      spendableIncludedTokens: decision.laneSpendableIncludedTokens,
+      state: decision.state,
+      dailyTokensUsed: decision.dailyTokensUsed,
+      dailyTokenCap: decision.dailyTokenCap,
+    }
+  }
+
+  const primaryGatedLane = policy.gatedLanes[0] ?? 'worker'
+  const primaryDecision = evaluateLaneQuota(snapshot, primaryGatedLane, policy, source)
+  let workerQuotaState: WorkerQuotaState
+  if (snapshot.projectQuotaBlocked || primaryDecision.state === 'exhausted') {
+    workerQuotaState = 'exhausted'
+  } else if (primaryDecision.state === 'reserve_only' || primaryDecision.state === 'daily_cap_reached') {
+    workerQuotaState = 'reserve_only'
+  } else {
+    workerQuotaState = 'available'
+  }
+
+  const perLaneUsage: Record<string, LaneUsageMetrics> = {}
+  for (const lane of laneSet) {
+    const m = snapshot.perLaneUsage?.[lane]
+    perLaneUsage[lane] = {
+      billableTokens: clampNonNegInt(m?.billableTokens),
+      creditsCharged: clampNonNegInt(m?.creditsCharged),
+      arrearsCredits: clampNonNegInt(m?.arrearsCredits),
+    }
+  }
+
+  return {
+    enabled: policy.enabled,
+    totalBalanceCredits: B,
+    targetReserveCredits,
+    protectedFloorCredits,
+    workerSpendableCredits,
+    workerQuotaState,
+    activeWorkerLeases: clampNonNegInt(snapshot.activeWorkerLeases),
+    activeLeasedCredits: clampNonNegInt(snapshot.activeLeasedCredits),
+    activeLeasedPassTokens: clampNonNegInt(snapshot.activeLeasedPassTokens),
+    activeLeasedIncludedTokens: clampNonNegInt(snapshot.activeLeasedIncludedTokens),
+    passReserveTargetTokens: primaryDecision.passReserveTargetTokens,
+    includedReserveTargetTokens: primaryDecision.includedReserveTargetTokens,
+    workerArrearsCredits: clampNonNegInt(snapshot.workerArrearsCredits),
+    spendableByLane,
+    perLaneUsage,
+    policyMeta: {
+      source,
+      reserveMode: policy.reserveMode,
+      reserveCredits: policy.reserveCredits,
+      ...(policy.orgReserveCredits !== undefined
+        ? { orgReserveCredits: policy.orgReserveCredits }
+        : {}),
+      reservePercentBps: policy.reservePercentBps,
+      reserveMinCredits: policy.reserveMinCredits,
+      reserveMaxCredits: policy.reserveMaxCredits,
+      protectedLanes: [...policy.protectedLanes],
+      gatedLanes: [...policy.gatedLanes],
+      messages,
+    },
+  }
+}
+
+export interface WorkerQuotaBlockInspectable {
+  blocked?: boolean | null
+  quotaStatus?: string | null
+  workerQuotaState?: WorkerQuotaState | string | null
+  laneQuota?: {
+    enabled?: boolean | null
+    workerQuotaState?: WorkerQuotaState | string | null
+  } | null
+}
+
+/**
+ * Returns true when background gated worker execution is blocked (either fully exhausted OR
+ * paused at the Frontdesk protected reserve floor `'reserve_only'`).
+ * Distinct from `isProjectQuotaBlocked()`, which remains false during `'reserve_only'` so Frontdesk stays open.
+ */
+export function isWorkerQuotaBlocked(
+  input:
+    | { usageSummary?: WorkerQuotaBlockInspectable | null }
+    | WorkerQuotaBlockInspectable
+    | null
+    | undefined,
+): boolean {
+  if (!input) return false
+  const summary: WorkerQuotaBlockInspectable | null | undefined =
+    'usageSummary' in input ? input.usageSummary : (input as WorkerQuotaBlockInspectable)
+  if (!summary) return false
+  if (
+    summary.blocked === true ||
+    summary.quotaStatus === 'blocked_insufficient_credits' ||
+    summary.quotaStatus === 'blocked_member_limit' ||
+    summary.quotaStatus === 'blocked_hard_cap'
+  ) {
+    return true
+  }
+  if (summary.laneQuota?.enabled === false) {
+    return false
+  }
+  const wState = summary.laneQuota?.workerQuotaState ?? summary.workerQuotaState ?? null
+  return wState === 'reserve_only' || wState === 'exhausted'
+}

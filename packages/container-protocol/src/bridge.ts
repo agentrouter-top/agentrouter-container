@@ -41,6 +41,11 @@ import {
 } from './domain.ts'
 import { CoordinatorReceiptStageSchema, EventLaneSchema, ProjectEventSchema } from './events.ts'
 import {
+  LaneQuotaDecisionSchema,
+  LaneQuotaSummarySchema,
+  WorkerQuotaStateSchema,
+} from './lane-quota.ts'
+import {
   BridgeExternalRefFileDescriptorSchema,
   type BridgeExternalRefFileDescriptor,
 } from './tree-crud.ts'
@@ -363,7 +368,7 @@ export type ConversationUsageSteps = z.infer<typeof ConversationUsageStepsSchema
 export const ReportProjectUsageRequestSchema = z
   .object({
     idempotencyKey: z.string().min(1).max(160),
-    lane: EventLaneSchema.optional(),
+    lane: z.string().trim().min(1).max(64).optional(),
     runner: z.string().min(1).max(64).optional(),
     model: z.string().min(1).max(128).optional(),
     conversationId: z.string().min(1).max(160).optional(),
@@ -419,7 +424,7 @@ export type GrantProjectQuotaResponse = z.infer<typeof GrantProjectQuotaResponse
 
 export const ProjectUsageHistoryItemSchema = z.object({
   id: z.string().min(1),
-  lane: EventLaneSchema.nullable().default(null),
+  lane: z.string().trim().min(1).max(64).nullable().default(null),
   inputTokens: z.number().int().nonnegative(),
   cacheReadTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),
@@ -825,3 +830,55 @@ export const UpdateHandoffSummaryResponseSchema = z.object({
   updated: z.boolean(),
 })
 export type UpdateHandoffSummaryResponse = z.infer<typeof UpdateHandoffSummaryResponseSchema>
+
+// ---- 11. Dual-Pool Gated-Lane Worker Dispatch Soft-Leases ------------------------------------------------
+
+export const WORKER_LEASE_POOL_SOURCES = [
+  'monthly_pass',
+  'project_included',
+  'wallet',
+  'free_pilot',
+] as const
+export const WorkerLeasePoolSourceSchema = z.enum(WORKER_LEASE_POOL_SOURCES)
+export type WorkerLeasePoolSource = z.infer<typeof WorkerLeasePoolSourceSchema>
+
+export const AcquireWorkerLeaseRequestSchema = z.object({
+  dispatchId: z.string().trim().min(1).max(128),
+  lane: z.string().trim().min(1).max(64).default('worker'),
+  waveId: z.string().trim().min(1).max(128).optional(),
+  specialistRole: z.string().trim().min(1).max(64).optional(),
+  taskType: z.string().trim().min(1).max(64).optional(),
+  estimatedCredits: z.number().int().nonnegative().optional(),
+  estimatedTokens: z.number().int().nonnegative().optional(),
+  leaseTtlSeconds: z.number().int().min(60).max(3600).optional(),
+})
+export type AcquireWorkerLeaseRequest = z.input<typeof AcquireWorkerLeaseRequestSchema>
+
+export const AcquireWorkerLeaseResponseSchema = z.object({
+  admitted: z.boolean(),
+  leaseId: z.string().min(1).nullable().optional(),
+  lane: z.string().min(1),
+  poolSource: WorkerLeasePoolSourceSchema.nullable().optional(),
+  reservedCredits: z.number().int().nonnegative().default(0),
+  reservedTokens: z.number().int().nonnegative().default(0),
+  expiresAt: z.string().datetime().nullable().optional(),
+  workerQuotaState: WorkerQuotaStateSchema,
+  reason: z.string().min(1),
+  decision: LaneQuotaDecisionSchema.optional(),
+  laneQuota: LaneQuotaSummarySchema.optional(),
+  recommendedCustomerMessage: z.string().optional(),
+  legacyFallback: z.boolean().optional(),
+})
+export type AcquireWorkerLeaseResponse = z.infer<typeof AcquireWorkerLeaseResponseSchema>
+
+export const ReleaseWorkerLeaseRequestSchema = z.object({
+  reason: z.string().trim().max(300).optional(),
+})
+export type ReleaseWorkerLeaseRequest = z.input<typeof ReleaseWorkerLeaseRequestSchema>
+
+export const ReleaseWorkerLeaseResponseSchema = z.object({
+  released: z.boolean(),
+  projectId: z.string().min(1),
+  dispatchId: z.string().min(1),
+})
+export type ReleaseWorkerLeaseResponse = z.infer<typeof ReleaseWorkerLeaseResponseSchema>

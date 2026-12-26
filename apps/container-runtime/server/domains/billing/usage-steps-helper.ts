@@ -1,7 +1,6 @@
 import type { PoolClient } from 'pg'
 import {
   computeBillableTokens,
-  type EventLane,
   type ModelUsageBreakdown,
   type UsageQuotaPolicy,
   type UsageReportStep,
@@ -19,7 +18,7 @@ export interface ConversationStepInput {
 
 export interface UsageStepComputationInput {
   projectId: string
-  lane?: EventLane
+  lane?: string
   model?: string
   conversationId?: string
   inputTokens?: number
@@ -35,6 +34,8 @@ export interface UsageStepComputationResult {
   deltaInput: number
   deltaCacheRead: number
   deltaOutput: number
+  rootBillableTokens: number
+  subagentBillableTokens: number
   appliedSteps: number
   stepFrom: number | null
   stepTo: number | null
@@ -52,6 +53,12 @@ export async function computeAndAdvanceUsageStepDeltasTx(
   let deltaInput = 0
   let deltaCacheRead = 0
   let deltaOutput = 0
+  let rootInput = 0
+  let rootCacheRead = 0
+  let rootOutput = 0
+  let subInput = 0
+  let subCacheRead = 0
+  let subOutput = 0
   let appliedSteps = 0
   let stepFrom: number | null = null
   let stepTo: number | null = null
@@ -177,6 +184,15 @@ export async function computeAndAdvanceUsageStepDeltasTx(
         deltaInput += s.inputTokens
         deltaCacheRead += s.cacheReadTokens
         deltaOutput += s.outputTokens
+        if (isSubagent) {
+          subInput += s.inputTokens
+          subCacheRead += s.cacheReadTokens
+          subOutput += s.outputTokens
+        } else {
+          rootInput += s.inputTokens
+          rootCacheRead += s.cacheReadTokens
+          rootOutput += s.outputTokens
+        }
         appliedSteps += 1
         const stepModel = s.model ?? conv.model ?? input.model ?? null
         if (stepModel) effectiveModel = stepModel
@@ -242,6 +258,9 @@ export async function computeAndAdvanceUsageStepDeltasTx(
       deltaInput += s.inputTokens
       deltaCacheRead += s.cacheReadTokens
       deltaOutput += s.outputTokens
+      rootInput += s.inputTokens
+      rootCacheRead += s.cacheReadTokens
+      rootOutput += s.outputTokens
       appliedSteps += 1
       if (s.model) effectiveModel = s.model
       addStepToByModel(s.model ?? input.model ?? null, s)
@@ -265,13 +284,37 @@ export async function computeAndAdvanceUsageStepDeltasTx(
     deltaInput = input.inputTokens ?? 0
     deltaCacheRead = input.cacheReadTokens ?? 0
     deltaOutput = input.outputTokens ?? 0
+    rootInput = deltaInput
+    rootCacheRead = deltaCacheRead
+    rootOutput = deltaOutput
     newSubagentRuns = input.subagentRunsCount ?? 0
   }
+
+  const weights = policy
+    ? { cacheReadWeightBps: policy.cacheReadWeightBps, outputWeightBps: policy.outputWeightBps }
+    : undefined
+  const totalBillable = computeBillableTokens(
+    { inputTokens: deltaInput, cacheReadTokens: deltaCacheRead, outputTokens: deltaOutput },
+    weights,
+  )
+  const subagentBillableTokens =
+    subInput > 0 || subCacheRead > 0 || subOutput > 0
+      ? Math.min(
+          totalBillable,
+          computeBillableTokens(
+            { inputTokens: subInput, cacheReadTokens: subCacheRead, outputTokens: subOutput },
+            weights,
+          ),
+        )
+      : 0
+  const rootBillableTokens = Math.max(0, totalBillable - subagentBillableTokens)
 
   return {
     deltaInput,
     deltaCacheRead,
     deltaOutput,
+    rootBillableTokens,
+    subagentBillableTokens,
     appliedSteps,
     stepFrom,
     stepTo,
