@@ -6,6 +6,7 @@
 // Usage:
 //   AR_BRIDGE_URL=https://your-container.example.com AR_BRIDGE_TOKEN=ar_brg_xxx node packages/agent-bridge/src/cli.ts
 //   AR_BRIDGE_URL=https://your-container.example.com AR_BRIDGE_TOKEN=ar_brg_xxx node packages/agent-bridge/src/cli.ts watch
+import { readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,12 +16,16 @@ import { McpStdioServer } from './mcp-server.ts'
 import { createBridgeTools } from './tools.ts'
 import {
   AgentWatchDaemon,
+  DEFAULT_DRAIN_MAX_WAIT_MS,
   DEFAULT_FRONTDESK_AGY_MODEL,
   DEFAULT_WORKER_AGY_MODEL,
+  isProcessAlive,
   isWatchMode,
   isWatchRunnerKind,
   isWatchWorkspaceMode,
   redactSecrets,
+  sleep,
+  writeDrainMarker,
   type WatchConfig,
   type WatchMode,
   type WatchRunnerKind,
@@ -34,9 +39,28 @@ export interface BridgeCliConfig {
   workDir: string
 }
 
+export interface WatchDrainCliConfig {
+  workDir: string
+  pid?: number | 'all'
+  reason?: string
+  wait: boolean
+  timeoutMs: number
+  maxWaitMs?: number
+}
+
+export interface WatchDrainCliResult {
+  drained: boolean
+  signaled: boolean
+  timedOut?: boolean
+  targetPid: number | 'all'
+  markerPath: string
+  elapsedMs: number
+}
+
 export type ParsedCliArgs =
   | { mode: 'run'; config: BridgeCliConfig }
   | { mode: 'watch'; config: WatchConfig }
+  | { mode: 'watch-drain'; config: WatchDrainCliConfig }
   | { mode: 'help' }
   | { mode: 'version' }
 
@@ -45,6 +69,8 @@ const HELP_TEXT = `agentrouter-bridge (ABP v1 MCP stdio server + autonomous Dual
 Subcommands:
   mcp (default)                        Run the MCP stdio server over stdin/stdout
   watch                                Run the zero-idle-cost autonomous fulfillment daemon
+  watch --drain [--pid <pid>] [--work-dir <dir>] [--wait] [--timeout-ms <ms>]
+                                       Signal a running watch daemon to gracefully drain in-flight turns and exit
 
 Core environment variables (or CLI flags):
   AR_BRIDGE_URL   / --url <url>        Base URL of the Business Container (required)
@@ -230,11 +256,42 @@ export function parseCliArgs(
       )
     : undefined
 
+  let drain = false
+  let drainPid: number | 'all' | undefined
+  let drainReason: string | undefined
+  let drainWait = false
+  let drainTimeoutMs = DEFAULT_DRAIN_MAX_WAIT_MS
+  let drainMaxWaitMs: number | undefined
+
   for (let i = startIdx; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--help' || arg === '-h') return { mode: 'help' }
     if (arg === '--version' || arg === '-v') return { mode: 'version' }
-    if (arg === '--url' && argv[i + 1]) {
+    if (arg === '--drain') {
+      drain = true
+    } else if (arg === '--pid' && argv[i + 1]) {
+      const rawPid = argv[++i]!.trim()
+      if (rawPid === 'all') {
+        drainPid = 'all'
+      } else {
+        const parsedPid = parseIntArg(rawPid, 0, '--pid')
+        if (parsedPid <= 0) {
+          throw new Error(`Invalid positive PID for --pid: ${rawPid}`)
+        }
+        drainPid = parsedPid
+      }
+    } else if (arg === '--reason' && argv[i + 1]) {
+      drainReason = argv[++i]!.trim() || undefined
+    } else if (arg === '--wait') {
+      drainWait = true
+    } else if (arg === '--timeout-ms' && argv[i + 1]) {
+      drainTimeoutMs = Math.max(0, parseIntArg(argv[++i], DEFAULT_DRAIN_MAX_WAIT_MS, '--timeout-ms'))
+    } else if (arg === '--max-wait-ms' && argv[i + 1]) {
+      drainMaxWaitMs = Math.max(
+        0,
+        parseIntArg(argv[++i], DEFAULT_DRAIN_MAX_WAIT_MS, '--max-wait-ms'),
+      )
+    } else if (arg === '--url' && argv[i + 1]) {
       url = argv[++i]!
     } else if (arg === '--token' && argv[i + 1]) {
       token = argv[++i]!
@@ -318,6 +375,20 @@ export function parseCliArgs(
         30_000,
         '--store-heartbeat-interval-ms',
       )
+    }
+  }
+
+  if (subcommand === 'watch' && drain) {
+    return {
+      mode: 'watch-drain',
+      config: {
+        workDir,
+        pid: drainPid,
+        reason: drainReason,
+        wait: drainWait,
+        timeoutMs: drainTimeoutMs,
+        maxWaitMs: drainMaxWaitMs,
+      },
     }
   }
 
@@ -424,6 +495,80 @@ export function parseCliArgs(
   }
 }
 
+export async function executeWatchDrainCli(
+  config: WatchDrainCliConfig,
+  options: { isAliveFn?: (pid: number) => boolean; pollIntervalMs?: number } = {},
+): Promise<WatchDrainCliResult> {
+  const startedAt = Date.now()
+  let targetPid: number | 'all' | undefined = config.pid
+
+  if (targetPid === undefined) {
+    const pidFilePath = path.join(config.workDir, 'watch.pid.json')
+    try {
+      const raw = await readFile(pidFilePath, 'utf8')
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      if (
+        typeof parsed.nodePid === 'number' &&
+        Number.isInteger(parsed.nodePid) &&
+        parsed.nodePid > 0
+      ) {
+        targetPid = parsed.nodePid
+      }
+    } catch {
+      // handled below
+    }
+    if (targetPid === undefined) {
+      throw new Error(
+        `Cannot resolve target Watch PID: pass --pid <pid> or ensure ${pidFilePath} contains a valid nodePid.`,
+      )
+    }
+  }
+
+  const markerPath = await writeDrainMarker(config.workDir, {
+    targetPid,
+    reason: config.reason ?? 'cli_drain',
+    maxWaitMs: config.maxWaitMs ?? config.timeoutMs,
+  })
+
+  if (!config.wait || targetPid === 'all') {
+    return {
+      drained: false,
+      signaled: true,
+      targetPid,
+      markerPath,
+      elapsedMs: Math.max(0, Date.now() - startedAt),
+    }
+  }
+
+  const checkAlive = options.isAliveFn ?? isProcessAlive
+  const pollMs = Math.max(20, options.pollIntervalMs ?? 200)
+  const deadlineMs = startedAt + Math.max(0, config.timeoutMs)
+
+  while (true) {
+    if (!checkAlive(targetPid)) {
+      return {
+        drained: true,
+        signaled: true,
+        targetPid,
+        markerPath,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+      }
+    }
+    const remainingMs = deadlineMs - Date.now()
+    if (remainingMs <= 0) {
+      return {
+        drained: false,
+        signaled: true,
+        timedOut: true,
+        targetPid,
+        markerPath,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+      }
+    }
+    await sleep(Math.min(pollMs, remainingMs))
+  }
+}
+
 export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Promise<void> {
   const parsed = parseCliArgs(argv)
   if (parsed.mode === 'help') {
@@ -432,6 +577,15 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
   }
   if (parsed.mode === 'version') {
     process.stderr.write('agentrouter-bridge 0.1.0\n')
+    return
+  }
+
+  if (parsed.mode === 'watch-drain') {
+    const result = await executeWatchDrainCli(parsed.config)
+    process.stdout.write(`${JSON.stringify(result)}\n`)
+    if (result.timedOut) {
+      process.exitCode = 1
+    }
     return
   }
 

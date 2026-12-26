@@ -120,7 +120,7 @@ export async function readWatchState(
 }
 
 export async function renameWithRetry(tmpPath: string, targetPath: string): Promise<void> {
-  const delays = [2, 5, 10, 20, 40, 80]
+  const delays = [2, 5, 10, 20, 40, 80, 160]
   for (let i = 0; ; i += 1) {
     try {
       await rename(tmpPath, targetPath)
@@ -137,17 +137,112 @@ export async function renameWithRetry(tmpPath: string, targetPath: string): Prom
   }
 }
 
+const watchStateMutexes = new Map<string, Promise<void>>()
+
+async function withWatchStateLock<T>(statePath: string, fn: () => Promise<T>): Promise<T> {
+  const prev = watchStateMutexes.get(statePath) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const chained = prev.then(() => gate)
+  watchStateMutexes.set(statePath, chained)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (watchStateMutexes.get(statePath) === chained) {
+      watchStateMutexes.delete(statePath)
+    }
+  }
+}
+
+function parseIsoTimestampMs(value: string | null | undefined): number {
+  if (!value) return -1
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : -1
+}
+
+/**
+ * Monotonically merge two watch-state snapshots for the same project so overlapping Watch
+ * daemons (old draining Watch + new Watch) never regress cursors, sequence numbers, or
+ * specialist conversation IDs during brief overlap windows.
+ */
+export function mergeProjectWatchStates(
+  existing: ProjectWatchState,
+  incoming: ProjectWatchState,
+): ProjectWatchState {
+  const mergedCursors: Record<string, number> = { ...existing.transcriptCursors }
+  for (const [convId, cursor] of Object.entries(incoming.transcriptCursors ?? {})) {
+    const prev = mergedCursors[convId]
+    mergedCursors[convId] = prev === undefined ? cursor : Math.max(prev, cursor)
+  }
+
+  const mergedSpecialists: Record<string, string> = {
+    ...(existing.specialistConversations ?? {}),
+    ...(incoming.specialistConversations ?? {}),
+  }
+
+  const existingRunMs = parseIsoTimestampMs(existing.lastRunAt)
+  const incomingRunMs = parseIsoTimestampMs(incoming.lastRunAt)
+  const keepExistingRun = existingRunMs > incomingRunMs
+
+  const existingWorkerMs = parseIsoTimestampMs(existing.lastWorkerRunAt)
+  const incomingWorkerMs = parseIsoTimestampMs(incoming.lastWorkerRunAt)
+  const keepExistingWorker = existingWorkerMs > incomingWorkerMs
+
+  return {
+    version: 1,
+    projectId: incoming.projectId,
+    runner: incoming.runner,
+    conversationId: incoming.conversationId ?? existing.conversationId,
+    frontdeskConversationId: incoming.frontdeskConversationId ?? existing.frontdeskConversationId,
+    workerConversationId: incoming.workerConversationId ?? existing.workerConversationId,
+    specialistConversations: mergedSpecialists,
+    lastHandledSeq: Math.max(existing.lastHandledSeq, incoming.lastHandledSeq),
+    initialized: existing.initialized || incoming.initialized,
+    lastRunAt: keepExistingRun ? existing.lastRunAt : incoming.lastRunAt,
+    lastRunStatus: keepExistingRun ? existing.lastRunStatus : incoming.lastRunStatus,
+    lastError: keepExistingRun ? existing.lastError : incoming.lastError,
+    turnCount: Math.max(existing.turnCount, incoming.turnCount),
+    workerTurnCount: Math.max(existing.workerTurnCount, incoming.workerTurnCount),
+    lastWorkerRunAt: keepExistingWorker ? existing.lastWorkerRunAt : incoming.lastWorkerRunAt,
+    lastWorkerStatus: keepExistingWorker ? existing.lastWorkerStatus : incoming.lastWorkerStatus,
+    lastWorkerError: keepExistingWorker ? existing.lastWorkerError : incoming.lastWorkerError,
+    transcriptCursors: mergedCursors,
+  }
+}
+
 export async function writeWatchStateAtomic(
   workDir: string,
   state: ProjectWatchState,
   sandboxOptions?: SandboxDirOptions,
 ): Promise<void> {
+  await saveWatchState(workDir, state, sandboxOptions)
+}
+
+/**
+ * Overlap-safe atomic state persistence with read-modify-write merge and unique PID+UUID temp
+ * filenames so concurrent draining and replacement Watch processes never clobber project state
+ * or collide on atomic rename.
+ */
+export async function saveWatchState(
+  workDir: string,
+  state: ProjectWatchState,
+  sandboxOptions?: SandboxDirOptions,
+): Promise<ProjectWatchState> {
   const projectDir = getProjectSandboxDir(workDir, state.projectId, sandboxOptions)
-  await mkdir(projectDir, { recursive: true })
   const statePath = path.join(projectDir, WATCH_STATE_FILENAME)
-  const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
-  await writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
-  await renameWithRetry(tmpPath, statePath)
+  return withWatchStateLock(statePath, async () => {
+    await mkdir(projectDir, { recursive: true })
+    const existing = await readWatchState(workDir, state.projectId, sandboxOptions)
+    const merged = existing ? mergeProjectWatchStates(existing, state) : state
+    const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`
+    await writeFile(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, 'utf8')
+    await renameWithRetry(tmpPath, statePath)
+    return merged
+  })
 }
 
 export function makeDefaultStudioStatus(): StudioStatusFile {

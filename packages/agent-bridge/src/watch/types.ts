@@ -394,6 +394,8 @@ export interface AgentWatchDaemonOptions {
   logToStdout?: boolean
   baseRetryMs?: number
   sseBaseReconnectMs?: number
+  processPid?: number
+  drainPollIntervalMs?: number
   onLog?: (line: string) => void
 }
 
