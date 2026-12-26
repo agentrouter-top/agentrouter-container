@@ -337,16 +337,17 @@ export function createSheetToolbarControls({
   }
 }
 
-export function createCellDetailBar({ onShowToast = null } = {}) {
+export function createCellDetailBar({ onShowToast = null, onCopySelection = null, onQuoteSelection = null } = {}) {
   let currentRef = '—'
   let currentText = ''
+  let currentIsRange = false
   let expanded = false
   let copyTimer = null
 
-  const refEl = el('span', { className: 'v5-sheet-detail-ref', text: '—', title: '当前选中单元格位置' })
+  const refEl = el('span', { className: 'v5-sheet-detail-ref', text: '—', title: '当前选中单元格或区域位置' })
   const valueEl = el('div', {
     className: 'v5-sheet-detail-value is-empty',
-    text: '点击任意单元格查看完整内容',
+    text: '点击或拖动选择单元格查看完整内容',
     role: 'textbox',
     'aria-readonly': 'true',
     'aria-label': '单元格完整内容',
@@ -360,21 +361,30 @@ export function createCellDetailBar({ onShowToast = null } = {}) {
     type: 'button', className: 'v5-sheet-detail-copy', text: '复制', dataset: { sheetAction: 'copy-cell' },
     on: {
       click: async () => {
-        const ok = await copyTextToClipboard(currentText)
+        const ok = currentIsRange && typeof onCopySelection === 'function'
+          ? await onCopySelection()
+          : await copyTextToClipboard(currentText)
         if (!ok) return
         copyBtn.textContent = '已复制'
         copyBtn.classList.add('is-copied')
-        onShowToast?.(`已复制 ${currentRef} 单元格内容`, 'ok')
+        if (!currentIsRange || typeof onCopySelection !== 'function') onShowToast?.(`已复制 ${currentRef} 单元格内容`, 'ok')
         if (copyTimer) clearTimeout(copyTimer)
-        copyTimer = setTimeout(() => { copyBtn.textContent = '复制'; copyBtn.classList.remove('is-copied') }, 1500)
+        copyTimer = setTimeout(() => { copyBtn.textContent = currentIsRange ? '复制区域' : '复制'; copyBtn.classList.remove('is-copied') }, 1500)
       },
     },
   })
+  const quoteBtn = typeof onQuoteSelection === 'function'
+    ? el('button', {
+        type: 'button', className: 'v5-sheet-detail-quote', text: '引用到对话',
+        dataset: { sheetAction: 'quote-selection' },
+        on: { click: () => onQuoteSelection() },
+      })
+    : null
 
   const barEl = el(
     'div',
     { className: 'v5-sheet-detail-bar', role: 'region', 'aria-label': '单元格内容详情栏' },
-    refEl, valueEl, el('div', { className: 'v5-sheet-detail-actions' }, expandBtn, copyBtn),
+    refEl, valueEl, el('div', { className: 'v5-sheet-detail-actions' }, expandBtn, copyBtn, quoteBtn),
   )
 
   function setExpanded(next) {
@@ -388,13 +398,15 @@ export function createCellDetailBar({ onShowToast = null } = {}) {
     setExpanded,
     isExpanded: () => expanded,
     getCurrent: () => ({ cellRef: currentRef, text: currentText }),
-    update({ cellRef = '—', text = '' } = {}) {
+    update({ cellRef = '—', text = '', isRange = false } = {}) {
       currentRef = String(cellRef || '—')
       currentText = String(text ?? '')
+      currentIsRange = Boolean(isRange)
       refEl.textContent = currentRef
       valueEl.textContent = currentText || '（空单元格）'
       valueEl.title = currentText
       valueEl.classList.toggle('is-empty', !currentText)
+      if (!copyBtn.classList.contains('is-copied')) copyBtn.textContent = currentIsRange ? '复制区域' : '复制'
       const isLong = currentText.includes('\n') || currentText.length > 60
       expandBtn.classList.toggle('is-hidden', !isLong)
       if (!isLong && expanded) setExpanded(false)

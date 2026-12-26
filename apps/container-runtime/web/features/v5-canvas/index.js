@@ -132,13 +132,20 @@ export function createV5CanvasController({
     rootEl, scopeEl: scopeEl || keepAlivePool.getActiveSlot()?.el || viewportEl, isFullscreen, isStandaloneMode,
   })
 
+  function focusActiveViewerDesk(scopeEl) {
+    const scope = scopeEl || keepAlivePool.getActiveSlot()?.el || viewportEl
+    scope?.querySelector?.('[data-canvas-action="toggle-fullscreen"]')?.blur?.()
+    if (typeof document !== 'undefined' && document.activeElement?.dataset?.canvasAction === 'toggle-fullscreen') document.activeElement.blur?.()
+    const desk = scope?.querySelector?.('.v5-sheet-scroll, .v5-pdf-desk, .v5-a4-desk, .v5-reader-desk, .v5-editorial-desk, .v5-img-desk, .v5-ver-diff-scroll')
+    if (desk) { if (desk.getAttribute?.('tabindex') === null) desk.setAttribute?.('tabindex', '-1'); desk.focus?.({ preventScroll: true }) }
+  }
+
   function setFullscreen(next) {
-    const target = Boolean(next); const changed = isFullscreen !== target
-    isFullscreen = target; syncFullscreenDom()
-    const curSlot = keepAlivePool.getActiveSlot()
-    if (curSlot) curSlot.lastFullscreen = isFullscreen
+    const target = Boolean(next), changed = isFullscreen !== target
+    selectionActions?.dismiss?.(); isFullscreen = target; syncFullscreenDom()
+    const curSlot = keepAlivePool.getActiveSlot(); if (curSlot) curSlot.lastFullscreen = isFullscreen
     if (changed) {
-      activeHandle?.applyScale?.()
+      focusActiveViewerDesk(curSlot?.el); activeHandle?.applyScale?.()
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { if (!destroyed) activeHandle?.applyScale?.() })
       dispatchSafeWindowEvent('xuzhang:canvas-fullscreen-change', { fullscreen: isFullscreen, standalone: isStandaloneMode })
     }
@@ -496,6 +503,12 @@ export function createV5CanvasController({
           sheets: Array.isArray(preloadedSheets) ? preloadedSheets : null,
           onSheetsParsed: (parsed) => dataCache.set(primaryCacheKey, parsed, { fileId: targetFile.id, projectId: pid || '' }),
           downloadUrl: access.downloadUrl, onShowToast: emitToast,
+          onQuoteSelection: (quote) => {
+            const payload = { ...quote, spaceScope: resolvedSpace === 'personal' ? 'shared_customer' : 'project' }
+            state.activeQuote = payload; dispatchSafeWindowEvent('xuzhang:quote-to-chat', payload)
+            if (typeof document !== 'undefined') (document.getElementById('v5-c3-input') || document.getElementById('chat-input'))?.focus?.()
+            emitToast('已引用至对话框', 'ok')
+          },
         })
         metaStr = `表格预览 · ${Math.max(1, handle?.getSheetCount?.() || 1)} 张工作表`
       } else if (kind === 'markdown' || kind === 'code') {
@@ -672,8 +685,10 @@ export function createV5CanvasController({
   }
 
   const onEscapeKeyDown = (e) => {
-    if (!e || e === lastHandledKeyEvt || e.key !== 'Escape' || !isFullscreen || isStandaloneMode) return
-    if (typeof document !== 'undefined' && document.body?.querySelector?.('.v5-sel-annot-popover, .v5-ctx-menu')) return
+    if (!e || e === lastHandledKeyEvt || e.key !== 'Escape' || e.defaultPrevented) return
+    if (typeof document !== 'undefined' && document.body?.querySelector?.('.v5-sel-annot-popover, .v5-ctx-menu, .v5-sel-toolbar')) return
+    if (activeHandle?.handleEscape?.()) { lastHandledKeyEvt = e; e.preventDefault?.(); return }
+    if (!isFullscreen || isStandaloneMode) return
     lastHandledKeyEvt = e; e.preventDefault?.(); setFullscreen(false)
   }
 
@@ -707,23 +722,15 @@ export function createV5CanvasController({
     ['keydown', onEscapeKeyDown],
     ['xuzhang:preview-space-change', (e) => {
       const detail = e?.detail || {}
-      if (detail.space === 'personal') {
-        setActiveSpace('personal')
-        if (activeView !== 'file') { activeView = 'personal'; renderSubbarMeta(`${resolvePersonalFiles().length} 份原件 · 跨项目通用`) }
-        return
-      }
+      if (detail.space === 'personal') { setActiveSpace('personal'); if (activeView !== 'file') { activeView = 'personal'; renderSubbarMeta(`${resolvePersonalFiles().length} 份原件 · 跨项目通用`) }; return }
       if (detail.space === 'repo') {
         if (detail.projectId) keepAlivePool.evictOtherRepoProjects(detail.projectId)
-        if (activeView === 'brief') void openBrief(detail.projectId)
-        else if (activeView === 'versions') void openVersions(detail.projectId)
-        else if (activeView === 'doc') void openRigidA4Doc(null, { projectId: detail.projectId })
+        if (activeView === 'brief') void openBrief(detail.projectId); else if (activeView === 'versions') void openVersions(detail.projectId); else if (activeView === 'doc') void openRigidA4Doc(null, { projectId: detail.projectId })
       }
     }],
     ['xuzhang:rail-toggle', (e) => {
-      const collapsed = Boolean(e?.detail?.collapsed ?? state.railCollapsed)
-      state.railCollapsed = collapsed
-      const curSlot = keepAlivePool.getActiveSlot()
-      if (curSlot) curSlot.lastRailCollapsed = collapsed
+      const collapsed = Boolean(e?.detail?.collapsed ?? state.railCollapsed); state.railCollapsed = collapsed
+      const curSlot = keepAlivePool.getActiveSlot(); if (curSlot) curSlot.lastRailCollapsed = collapsed
       activeHandle?.setRailCollapsed?.(collapsed)
     }],
     ['xuzhang:open-versions', (e) => { void openVersions(e?.detail?.projectId || null, { initialVersionCode: e?.detail?.versionCode || e?.detail?.version || null }) }],
@@ -737,10 +744,7 @@ export function createV5CanvasController({
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') for (const [n, fn] of winBindings) window.addEventListener(n, fn)
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') document.addEventListener('keydown', onEscapeKeyDown)
-  if (isStandaloneMode) {
-    syncFullscreenDom()
-    if (!skipAutoStandalone) void tryOpenStandaloneTarget()
-  }
+  if (isStandaloneMode) { syncFullscreenDom(); if (!skipAutoStandalone) void tryOpenStandaloneTarget() }
 
   return {
     openBrief, openDoc: openRigidA4Doc, openRigidA4Doc, openFile, openVersions, handleCanvasFocus,
@@ -755,14 +759,10 @@ export function createV5CanvasController({
     },
     getState() { return { view: activeView, file: activeFile, subbarMeta: lastSubbarMeta, activeHandle, rootEl, fullscreen: isFullscreen, standalone: isStandaloneMode } },
     destroy() {
-      destroyed = true; abortInFlightOpen(); prefetchCoord.destroy()
-      if (toastTimer) clearTimeout(toastTimer)
+      destroyed = true; abortInFlightOpen(); prefetchCoord.destroy(); if (toastTimer) clearTimeout(toastTimer)
       selectionActions?.destroy?.(); keepAlivePool.destroyAll(); dataCache.clear(); activeHandle = null
       rootEl?.classList?.remove?.('is-canvas-fullscreen')
-      if (typeof document !== 'undefined') {
-        document.body?.classList?.remove?.('v5-canvas-fullscreen-mode', 'v5-canvas-standalone-mode')
-        document.removeEventListener?.('keydown', onEscapeKeyDown)
-      }
+      if (typeof document !== 'undefined') { document.body?.classList?.remove?.('v5-canvas-fullscreen-mode', 'v5-canvas-standalone-mode'); document.removeEventListener?.('keydown', onEscapeKeyDown) }
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') for (const [n, fn] of winBindings) window.removeEventListener(n, fn)
     },
   }
@@ -774,13 +774,9 @@ export function initV5CanvasRuntime(opts = {}) {
   if (singletonV5Canvas && !opts.forceRecreate) return singletonV5Canvas
   singletonV5Canvas?.destroy?.()
   singletonV5Canvas = createV5CanvasController({
-    rootEl: opts.rootEl || document.getElementById('v5-canvas-root'),
-    subbarEl: opts.subbarEl || document.getElementById('v5-canvas-subbar-mount'),
-    viewportEl: opts.viewportEl || document.getElementById('v5-canvas-viewport-mount'),
-    toastEl: opts.toastEl || document.getElementById('v5-canvas-toast-mount'),
-    ...(opts.apiClient ? { apiClient: opts.apiClient } : {}),
-    skipAutoStandalone: Boolean(opts.skipAutoStandalone),
-    onShowToast: opts.onShowToast || null,
+    rootEl: opts.rootEl || document.getElementById('v5-canvas-root'), subbarEl: opts.subbarEl || document.getElementById('v5-canvas-subbar-mount'),
+    viewportEl: opts.viewportEl || document.getElementById('v5-canvas-viewport-mount'), toastEl: opts.toastEl || document.getElementById('v5-canvas-toast-mount'),
+    ...(opts.apiClient ? { apiClient: opts.apiClient } : {}), skipAutoStandalone: Boolean(opts.skipAutoStandalone), onShowToast: opts.onShowToast || null,
   })
   if (typeof window !== 'undefined') window.__v5Canvas = singletonV5Canvas
   return singletonV5Canvas

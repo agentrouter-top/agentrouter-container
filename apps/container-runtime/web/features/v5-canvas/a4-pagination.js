@@ -4,7 +4,7 @@
 
 import { A4_HEIGHT_PX, A4_WIDTH_PX } from '../../modules/state.js'
 import { appendGfmInlineTokens } from '../../kit/markdown-gfm.js'
-import { el, extractSectionCode, isSafeExternalUrl } from './dom-utils.js'
+import { copyTextToClipboard, el, extractSectionCode, isSafeExternalUrl } from './dom-utils.js'
 import { parseMarkdownBlocks } from './readme-briefing.js'
 
 export const A4_COMPACT_BREAKPOINT_PX = 1340
@@ -186,6 +186,25 @@ export function createA4ListItemEl(itemText, depth = 0) {
   return li
 }
 
+export function createA4CodeBlockEl(lines = [], { isContinuation = false } = {}) {
+  const preEl = el('pre', { className: 'v5-a4-code-pre', text: (lines || []).join('\n') })
+  const copyBtn = el('button', {
+    type: 'button',
+    className: 'v5-a4-code-copy-btn',
+    text: '复制代码',
+    dataset: { a4Action: 'copy-code' },
+    on: {
+      click: async () => {
+        const ok = await copyTextToClipboard(preEl.textContent || '')
+        if (!ok) return
+        copyBtn.textContent = '已复制'
+        setTimeout(() => { copyBtn.textContent = '复制代码' }, 1500)
+      },
+    },
+  })
+  return el('div', { className: `v5-a4-code-block${isContinuation ? ' is-continuation' : ''}` }, copyBtn, preEl)
+}
+
 export function renderA4BlockEl(block) {
   if (!block) return null
   if (block.type === 'heading') {
@@ -228,10 +247,7 @@ export function renderA4BlockEl(block) {
     return listEl
   }
   if (block.type === 'code') {
-    return el('pre', {
-      className: `v5-a4-code-block${block.isContinuation ? ' is-continuation' : ''}`,
-      text: (block.lines || []).join('\n'),
-    })
+    return createA4CodeBlockEl(block.lines || [], { isContinuation: Boolean(block.isContinuation) })
   }
   return null
 }
@@ -735,7 +751,9 @@ export function paginateMarkdownByDomMeasurement(
             if (projected(m.mt, sliceH, m.mb) >= budget) break
           }
           const cLines = lines.slice(startIdx, lc)
-          const sliceDom = !isCont ? (d.node.textContent = cLines.join('\n'), d.node) : el('pre', { className: 'v5-a4-code-block is-continuation', text: cLines.join('\n') })
+          const sliceDom = !isCont
+            ? ((d.node.querySelector?.('.v5-a4-code-pre') || d.node).textContent = cLines.join('\n'), d.node)
+            : createA4CodeBlockEl(cLines, { isContinuation: true })
           curBlocks.push({ type: 'code', lang: block.lang || 'text', lines: cLines, isContinuation: isCont, _domNode: sliceDom })
           commitH(m.mt, sliceH, m.mb)
           if (lc < lines.length) flush()

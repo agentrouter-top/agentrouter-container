@@ -213,7 +213,7 @@ export function mountVersionHistoryPanel(
     ),
   )
 
-  const diffScrollEl = el('div', { className: 'v5-ver-diff-scroll' })
+  const diffScrollEl = el('div', { className: 'v5-ver-diff-scroll', tabindex: '-1' })
   const diffPaneEl = el('div', { className: 'v5-ver-diff-pane' }, diffBar, diffScrollEl)
 
   shell.append(railEl, diffPaneEl)

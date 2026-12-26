@@ -105,12 +105,12 @@ export async function mountV5PdfViewer(
   const btnMinus = el('button', { type: 'button', className: 'v5-z-btn', text: '−', title: '缩小', dataset: { zoomAction: 'minus' } })
   const pctEl = el('span', { className: 'v5-z-pct', text: '65%' })
   const btnPlus = el('button', { type: 'button', className: 'v5-z-btn', text: '+', title: '放大', dataset: { zoomAction: 'plus' } })
-  const btnFit = el('button', { type: 'button', className: 'v5-z-btn is-active', text: '适配宽度', dataset: { zoomAction: 'fit' } })
+  const btnFit = el('button', { type: 'button', className: 'v5-z-btn is-active', title: '适配宽度', dataset: { zoomAction: 'fit' } }, '适配', el('span', { className: 'v5-btn-ext', text: '宽度' }))
   const btn100 = el('button', { type: 'button', className: 'v5-z-btn', text: '100%', dataset: { zoomAction: '100' } })
 
   const hasDownloadUrl = Boolean(showDownloadButton && downloadUrl && downloadUrl !== '#')
   const downloadActionEl = hasDownloadUrl
-    ? el('a', { className: 'v5-z-btn', href: downloadUrl, target: '_blank', rel: 'noopener noreferrer', download: '', text: '下载原件' })
+    ? el('a', { className: 'v5-z-btn', href: downloadUrl, target: '_blank', rel: 'noopener noreferrer', download: '', title: '下载原件' }, '下载', el('span', { className: 'v5-btn-ext', text: '原件' }))
     : null
 
   const barLeftChildren = [el('span', { className: 'v5-vb-file', text: file?.filename || 'PDF 文档' })]
@@ -147,7 +147,7 @@ export async function mountV5PdfViewer(
     ),
   )
 
-  const desk = el('div', { className: 'v5-pdf-desk' })
+  const desk = el('div', { className: 'v5-pdf-desk', tabindex: '-1' })
   const stack = el(
     'div',
     { className: 'v5-pdf-stack' },
@@ -286,6 +286,31 @@ export async function mountV5PdfViewer(
     }
   }
 
+  function applyEntryDimsPreservingScroll(entry, nextW, nextH) {
+    if (entry.logicalWidth === nextW && entry.logicalHeight === nextH) return false
+    const curScrollTop = Number(desk.scrollTop || 0)
+    const oldH = parseFloat(entry.scaleBox.style?.height || '') || Number(entry.scaleBox.offsetHeight || 0)
+    let isAboveViewport = false
+    if (curScrollTop > 0 && oldH > 0) {
+      const deskRect = typeof desk.getBoundingClientRect === 'function' ? desk.getBoundingClientRect() : null
+      const wrapRect = typeof entry.wrapEl.getBoundingClientRect === 'function' ? entry.wrapEl.getBoundingClientRect() : null
+      if (deskRect && wrapRect && deskRect.height > 0 && (wrapRect.height > 0 || wrapRect.bottom !== wrapRect.top)) {
+        isAboveViewport = wrapRect.bottom <= deskRect.top + 40 || wrapRect.top < deskRect.top
+      } else {
+        isAboveViewport = Number(entry.wrapEl.offsetTop || 0) + oldH <= curScrollTop + 40
+      }
+    }
+    entry.logicalWidth = nextW
+    entry.logicalHeight = nextH
+    applyScale({ force: true })
+    if (isAboveViewport) {
+      const newH = parseFloat(entry.scaleBox.style?.height || '') || Number(entry.scaleBox.offsetHeight || 0)
+      const delta = newH - oldH
+      if (Math.abs(delta) >= 1) desk.scrollTop = Math.max(0, curScrollTop + delta)
+    }
+    return true
+  }
+
   async function probePageViewport(entry) {
     if (destroyed || !pdfDoc || entry.dimsProbed || probingPages.has(entry.pageNum)) return
     probingPages.add(entry.pageNum)
@@ -294,11 +319,7 @@ export async function mountV5PdfViewer(
       if (destroyed) return
       const dims = computeLogicalPageDimensions(page.getViewport({ scale: 1 }))
       entry.dimsProbed = true
-      if (entry.logicalWidth !== dims.logicalWidth || entry.logicalHeight !== dims.logicalHeight) {
-        entry.logicalWidth = dims.logicalWidth
-        entry.logicalHeight = dims.logicalHeight
-        applyScale({ force: true })
-      }
+      applyEntryDimsPreservingScroll(entry, dims.logicalWidth, dims.logicalHeight)
     } catch {
       // keep placeholder dimensions
     } finally {
@@ -323,9 +344,8 @@ export async function mountV5PdfViewer(
       if (destroyed) return
       const dims = computeLogicalPageDimensions(page.getViewport({ scale: 1 }))
       const logicalVp = page.getViewport({ scale: dims.logicalScale })
-      entry.logicalWidth = dims.logicalWidth
-      entry.logicalHeight = dims.logicalHeight
       entry.dimsProbed = true
+      applyEntryDimsPreservingScroll(entry, dims.logicalWidth, dims.logicalHeight)
 
       const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2)
       const canvas = el('canvas', { className: 'v5-pdf-canvas' })
@@ -427,11 +447,21 @@ export async function mountV5PdfViewer(
     return true
   }
 
+  function onPdfWheel(e) {
+    if (destroyed || !e || !(e.ctrlKey || e.metaKey)) return
+    e.preventDefault?.()
+    zoomMode = 'manual'
+    const delta = Number(e.deltaY) < 0 ? 0.1 : -0.1
+    zoomScale = Math.min(A4_MAX_SCALE, Math.max(A4_MIN_SCALE, Math.round((zoomScale + delta) * 100) / 100))
+    applyScale()
+  }
+
   btnMinus.addEventListener('click', () => { zoomMode = 'manual'; zoomScale = Math.max(A4_MIN_SCALE, Math.round((zoomScale - A4_ZOOM_STEP) * 100) / 100); applyScale() })
   btnPlus.addEventListener('click', () => { zoomMode = 'manual'; zoomScale = Math.min(A4_MAX_SCALE, Math.round((zoomScale + A4_ZOOM_STEP) * 100) / 100); applyScale() })
   btnFit.addEventListener('click', () => { zoomMode = 'fit'; applyScale() })
   btn100.addEventListener('click', () => { zoomMode = 'manual'; zoomScale = 1.0; applyScale() })
   desk.addEventListener('scroll', updateCurrentPageOnScroll, { passive: true })
+  desk.addEventListener('wheel', onPdfWheel, { passive: false })
 
   const ro = typeof ResizeObserver === 'function'
     ? new ResizeObserver(() => {
@@ -534,6 +564,32 @@ export async function mountV5PdfViewer(
     }
   }
 
+  async function getFullTextAsync() {
+    if (destroyed || pageEntries.length === 0) return ''
+    if (pdfDoc) {
+      for (const entry of pageEntries) {
+        if (destroyed) break
+        if (entry.pageText) continue
+        try {
+          const page = await pdfDoc.getPage(entry.pageNum)
+          if (destroyed || !page || typeof page.getTextContent !== 'function') continue
+          const tc = await page.getTextContent()
+          const items = Array.isArray(tc?.items) ? tc.items : []
+          let buf = ''
+          for (const it of items) {
+            if (typeof it?.str === 'string') buf += it.str
+            if (it?.hasEOL) buf += '\n'
+          }
+          entry.pageText = buf.trim()
+        } catch {
+          // skip unreadable page
+        }
+      }
+    }
+    if (destroyed) return ''
+    return pageEntries.map((e) => e.pageText).filter(Boolean).join('\n\n')
+  }
+
   return {
     el: shell,
     getPageCount: () => pageEntries.length,
@@ -542,7 +598,9 @@ export async function mountV5PdfViewer(
     getScale: () => zoomScale,
     getZoomMode: () => zoomMode,
     isFallback: () => fallbackActive,
+    applyScale: () => applyScale({ force: true }),
     getFullText: () => pageEntries.map((e) => e.pageText).filter(Boolean).join('\n\n'),
+    getFullTextAsync,
     focusTarget,
     evictDistantPages,
     setRailCollapsed(collapsed) {
@@ -569,7 +627,8 @@ export async function mountV5PdfViewer(
       if (railTimer) clearTimeout(railTimer)
       if (resizeRafId !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(resizeRafId); resizeRafId = null }
       ro?.disconnect()
-      desk.removeEventListener('scroll', updateCurrentPageOnScroll)
+      desk.removeEventListener?.('scroll', updateCurrentPageOnScroll)
+      desk.removeEventListener?.('wheel', onPdfWheel)
       try { void (loadingTask?.destroy?.() ?? pdfDoc?.loadingTask?.destroy?.() ?? pdfDoc?.destroy?.()) } catch { /* ignore */ }
     },
   }
@@ -635,7 +694,7 @@ export async function mountV5ImageViewer(
   })
 
   const frameEl = el('div', { className: 'v5-img-porcelain-frame' }, imgEl)
-  const deskEl = el('div', { className: 'v5-img-desk' }, el('div', { className: 'v5-img-stage' }, frameEl))
+  const deskEl = el('div', { className: 'v5-img-desk', tabindex: '-1' }, el('div', { className: 'v5-img-stage' }, frameEl))
 
   const resolvedOcr = String(ocrText || file?.ocrText || '').trim()
   if (resolvedOcr) {
@@ -661,10 +720,19 @@ export async function mountV5ImageViewer(
     btnFit.classList.toggle('is-active', Math.abs(scale - 1.0) < 0.005 && rotationDeg === 0)
   }
 
+  function onImgWheel(e) {
+    if (destroyed || !e || !(e.ctrlKey || e.metaKey)) return
+    e.preventDefault?.()
+    const delta = Number(e.deltaY) < 0 ? 0.15 : -0.15
+    scale = Math.min(2.0, Math.max(0.45, Math.round((scale + delta) * 100) / 100))
+    applyTransform()
+  }
+
   btnMinus.addEventListener('click', () => { scale = Math.max(0.45, Math.round((scale - 0.15) * 100) / 100); applyTransform() })
   btnPlus.addEventListener('click', () => { scale = Math.min(2.0, Math.round((scale + 0.15) * 100) / 100); applyTransform() })
   btnFit.addEventListener('click', () => { scale = 1.0; rotationDeg = 0; applyTransform() })
   btnRot.addEventListener('click', () => { rotationDeg = (rotationDeg + 90) % 360; applyTransform() })
+  deskEl.addEventListener('wheel', onImgWheel, { passive: false })
 
   shell.append(bar, deskEl)
   container.replaceChildren(shell)
@@ -676,6 +744,7 @@ export async function mountV5ImageViewer(
     focusTarget() { flashFocusPulse(frameEl, 1500); return true },
     destroy() {
       destroyed = true
+      deskEl.removeEventListener?.('wheel', onImgWheel)
       if (objectUrl) { try { URL.revokeObjectURL(objectUrl) } catch { /* ignore */ } }
     },
   }

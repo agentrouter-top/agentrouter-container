@@ -673,7 +673,10 @@ export function syncCanvasFullscreenDom({ rootEl, scopeEl, isFullscreen, isStand
     fsBtn.classList.toggle('is-active', isFullscreen)
     fsBtn.setAttribute('aria-pressed', isFullscreen ? 'true' : 'false')
     fsBtn.title = isFullscreen ? '退出全屏 (Esc)' : '全屏展开'
-    fsBtn.textContent = isFullscreen ? '✕ 退出全屏' : '⛶ 全屏展开'
+    fsBtn.replaceChildren(
+      isFullscreen ? el('span', { text: '✕ 退出' }) : el('span', { text: '⛶ 全屏' }),
+      el('span', { className: 'v5-btn-ext', text: isFullscreen ? '全屏' : '展开' }),
+    )
   }
 }
 
@@ -704,22 +707,20 @@ export function mountCanvasWindowActions({
     actionNodes.push(el('button', {
       type: 'button',
       className: `v5-canvas-action-btn v5-canvas-fullscreen-btn${isFullscreen ? ' is-active' : ''}`,
-      text: isFullscreen ? '✕ 退出全屏' : '⛶ 全屏展开',
       title: isFullscreen ? '退出全屏 (Esc)' : '全屏展开',
       'aria-pressed': isFullscreen ? 'true' : 'false',
       dataset: { canvasAction: 'toggle-fullscreen' },
       on: { click: () => onToggleFullscreen?.() },
-    }))
+    }, isFullscreen ? el('span', { text: '✕ 退出' }) : el('span', { text: '⛶ 全屏' }), el('span', { className: 'v5-btn-ext', text: isFullscreen ? '全屏' : '展开' })))
     if (newTabUrl) {
       actionNodes.push(el('a', {
         className: 'v5-canvas-action-btn v5-canvas-newtab-btn',
         href: newTabUrl,
         target: '_blank',
         rel: 'noopener noreferrer',
-        text: '↗ 新标签页打开',
         title: '在新标签页中独立预览此文档',
         dataset: { canvasAction: 'open-new-tab' },
-      }))
+      }, el('span', { text: '↗ 新' }), el('span', { className: 'v5-btn-ext', text: '标签' }), el('span', { text: '页' }), el('span', { className: 'v5-btn-ext', text: '打开' })))
     }
   }
 

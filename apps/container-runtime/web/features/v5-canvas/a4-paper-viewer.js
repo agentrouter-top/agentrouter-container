@@ -205,7 +205,7 @@ export function mountRigidA4Viewer(
   const btnMinus = el('button', { type: 'button', className: 'v5-z-btn', text: '−', title: '缩小', dataset: { zoomAction: 'minus' } })
   const pctLabel = el('span', { className: 'v5-z-pct', text: `${Math.round(zoomScale * 100)}%` })
   const btnPlus = el('button', { type: 'button', className: 'v5-z-btn', text: '+', title: '放大', dataset: { zoomAction: 'plus' } })
-  const btnFit = el('button', { type: 'button', className: `v5-z-btn${zoomMode === 'fit' ? ' is-active' : ''}`, text: '适配宽度', dataset: { zoomAction: 'fit' } })
+  const btnFit = el('button', { type: 'button', className: `v5-z-btn${zoomMode === 'fit' ? ' is-active' : ''}`, title: '适配宽度', dataset: { zoomAction: 'fit' } }, '适配', el('span', { className: 'v5-btn-ext', text: '宽度' }))
   const btn100 = el('button', {
     type: 'button',
     className: `v5-z-btn${zoomMode === 'manual' && Math.abs(zoomScale - 1) < 0.01 ? ' is-active' : ''}`,
@@ -225,7 +225,7 @@ export function mountRigidA4Viewer(
   )
 
   const zoomBar = el('div', { className: 'v5-a4-zoom-bar' }, zbLeft, el('div', { className: 'v5-a4-zb-r' }, pageIndEl, notesToggleBtn, zoomCtrl))
-  const deskEl = el('div', { className: 'v5-a4-desk' })
+  const deskEl = el('div', { className: 'v5-a4-desk', tabindex: '-1' })
   const stackEl = el('div', { className: 'v5-a4-stack' })
   deskEl.appendChild(stackEl)
   shell.append(zoomBar, deskEl)
@@ -431,11 +431,21 @@ export function mountRigidA4Viewer(
     pageIndEl.textContent = activeLabel
   }
 
+  function onA4Wheel(e) {
+    if (destroyed || !e || !(e.ctrlKey || e.metaKey)) return
+    e.preventDefault?.()
+    zoomMode = 'manual'
+    const delta = Number(e.deltaY) < 0 ? 0.1 : -0.1
+    zoomScale = Math.min(A4_MAX_SCALE, Math.max(A4_MIN_SCALE, Math.round((zoomScale + delta) * 100) / 100))
+    applyScale()
+  }
+
   btnMinus.addEventListener('click', () => { zoomMode = 'manual'; zoomScale = Math.max(A4_MIN_SCALE, Math.round((zoomScale - A4_ZOOM_STEP) * 100) / 100); applyScale() })
   btnPlus.addEventListener('click', () => { zoomMode = 'manual'; zoomScale = Math.min(A4_MAX_SCALE, Math.round((zoomScale + A4_ZOOM_STEP) * 100) / 100); applyScale() })
   btnFit.addEventListener('click', () => { zoomMode = 'fit'; applyScale() })
   btn100.addEventListener('click', () => { zoomMode = 'manual'; zoomScale = 1.0; applyScale() })
   deskEl.addEventListener('scroll', updateScrollPageIndicator, { passive: true })
+  deskEl.addEventListener('wheel', onA4Wheel, { passive: false })
 
   async function mountDocxIntoRigidPages() {
     if (!docxArrayBuffer || typeof loadDocxPreview !== 'function') return
@@ -612,11 +622,13 @@ export function mountRigidA4Viewer(
     getZoomMode: () => zoomMode,
     getPageCount: () => rowRefs.length,
     getPageIndicator: () => pageIndEl.textContent,
-    getFullText: () =>
-      rowRefs
+    getFullText: () => {
+      if (String(markdown || '').trim()) return String(markdown)
+      return rowRefs
         .map((r) => String(r.pageEl?.querySelector?.('.v5-a4-content')?.textContent || r.pageEl?.textContent || '').trim())
         .filter(Boolean)
-        .join('\n\n'),
+        .join('\n\n')
+    },
     applyScale,
     setRailCollapsed(collapsed) {
       isRailCollapsed = Boolean(collapsed)
@@ -650,7 +662,8 @@ export function mountRigidA4Viewer(
         resizeRafId = null
       }
       resizeObserver?.disconnect()
-      deskEl.removeEventListener('scroll', updateScrollPageIndicator)
+      deskEl.removeEventListener?.('scroll', updateScrollPageIndicator)
+      deskEl.removeEventListener?.('wheel', onA4Wheel)
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('resize', onWindowResize)
     },
   }

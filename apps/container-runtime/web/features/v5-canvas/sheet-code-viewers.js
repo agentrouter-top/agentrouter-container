@@ -39,6 +39,7 @@ import {
   parseNumericCell,
   setSafeCssVar,
 } from './sheet-interactions.js'
+import { createSheetSelectionController, serializeWholeSheetToTsv } from './sheet-selection.js'
 import { renderUniversalMarkdown } from './readme-briefing.js'
 
 export { buildSectionMergeMap, detectSheetStructure }
@@ -57,7 +58,7 @@ export function columnIndexToExcelLetter(index) {
 
 export async function mountV5SpreadsheetViewer(
   container,
-  { file, fetchBuffer, fetchText, sheets: preloadedSheets = null, onSheetsParsed = null, downloadUrl = '#', onShowToast = null } = {},
+  { file, fetchBuffer, fetchText, sheets: preloadedSheets = null, onSheetsParsed = null, downloadUrl = '#', onShowToast = null, onQuoteSelection = null } = {},
 ) {
   let destroyed = false
   let sheets = Array.isArray(preloadedSheets)
@@ -65,6 +66,7 @@ export async function mountV5SpreadsheetViewer(
     : null
   let activeSheetIdx = 0
   let selectedCell = { row: 0, col: 0 }
+  let selectedGridRow = null
   let parseError = ''
   let wrapMode = 'wrap' // 'wrap' (default) | 'compact'
   let sheetZoom = 1.0
@@ -79,6 +81,7 @@ export async function mountV5SpreadsheetViewer(
   const rowHeightsBySheet = new Map()
   const activeInteractionCleanups = []
   let syncStickyHeadersFn = null
+  let activeSelectionCtrl = null
 
   function clearInteractionCleanups() {
     while (activeInteractionCleanups.length > 0) {
@@ -159,7 +162,22 @@ export async function mountV5SpreadsheetViewer(
     onToggleFreeze: applyFreezeCol1,
     onWrapModeChange: setWrapMode,
   })
-  const detailBar = createCellDetailBar({ onShowToast })
+  const detailBar = createCellDetailBar({
+    onShowToast,
+    onCopySelection: () => activeSelectionCtrl?.copySelection?.(),
+    onQuoteSelection: typeof onQuoteSelection === 'function'
+      ? () => {
+          const payload = activeSelectionCtrl?.getSelectionPayload?.()
+          if (!payload) return
+          onQuoteSelection({
+            fileId: String(file?.id || 'sheet'),
+            filename: String(file?.filename || '电子表格'),
+            sectionTitle: payload.sheetName ? `${payload.sheetName} · ${payload.rangeRef}` : payload.rangeRef,
+            selectedText: payload.quoteText || payload.text,
+          })
+        }
+      : null,
+  })
 
   const bar = el(
     'div',
@@ -174,7 +192,14 @@ export async function mountV5SpreadsheetViewer(
   )
 
   const truncBannerHost = el('div', { className: 'v5-sheet-trunc-host' })
-  const scrollWrap = el('div', { className: 'v5-sheet-scroll' })
+  const scrollWrap = el('div', { className: 'v5-sheet-scroll', tabindex: '0', 'aria-label': '电子表格网格区域' })
+  const onSheetWheel = (e) => {
+    if (!e || !(e.ctrlKey || e.metaKey)) return
+    e.preventDefault?.()
+    const delta = Number(e.deltaY) < 0 ? 0.1 : -0.1
+    applySheetZoom(sheetZoom + delta)
+  }
+  scrollWrap.addEventListener('wheel', onSheetWheel, { passive: false })
   const tabsLeft = el('div', { className: 'v5-sheet-tabs-l', role: 'tablist', 'aria-label': '工作表标签' })
   const tabsRight = el('div', { className: 'v5-sheet-tabs-r' })
   const card = el('div', { className: 'v5-sheet-card' }, truncBannerHost, scrollWrap, el('div', { className: 'v5-sheet-foot-tabs' }, tabsLeft, tabsRight))
@@ -182,12 +207,12 @@ export async function mountV5SpreadsheetViewer(
   container.replaceChildren(shell)
 
   let activeBodyRows = []
-  let activeSelectCellFn = null
 
   function renderActiveSheet() {
     if (destroyed) return
     clearInteractionCleanups()
     syncStickyHeadersFn = null
+    activeSelectionCtrl = null
     if (parseError || sheets.length === 0) {
       indEl.textContent = '无法预览'
       truncBannerHost.replaceChildren()
@@ -297,14 +322,15 @@ export async function mountV5SpreadsheetViewer(
     }
 
     const thead = el('thead')
-    const letterTr = el('tr', { className: 'v5-sheet-col-letters' }, el('th', { className: 'v5-row-corner', text: '' }))
+    const letterTr = el(
+      'tr',
+      { className: 'v5-sheet-col-letters' },
+      el('th', { className: 'v5-row-corner', text: '', title: '全选工作表 (Ctrl+A)', dataset: { sheetSelectAll: '1' } }),
+    )
     const letterThs = []
     for (let c = 0; c < visibleCols; c += 1) {
       const colLetter = columnIndexToExcelLetter(c)
-      const th = el('th', {
-        className: c === selectedCell.col ? 'is-col-active' : '',
-        dataset: { colIdx: String(c) },
-      }, colLetter)
+      const th = el('th', { dataset: { colIdx: String(c) } }, colLetter)
       attachColumnResizeHandle({
         th,
         colIdx: c,
@@ -341,15 +367,19 @@ export async function mountV5SpreadsheetViewer(
       )
     }
 
+    const gridRows = []
+    const cellElMap = new Map()
+
     // Render real single-row or multi-row merged column header(s) in <thead>
     const headerRowEls = []
     if (struct.headerStart >= 0 && struct.headerEnd >= struct.headerStart) {
       const headMerge = buildSectionMergeMap(merges, struct.headerStart, struct.headerEnd, visibleCols)
       for (let r = struct.headerStart; r <= struct.headerEnd; r += 1) {
+        const gridRow = gridRows.length
         const headerTr = el(
           'tr',
-          { className: 'v5-sheet-col-headers', dataset: { headerRow: String(r) } },
-          el('th', { className: 'v5-row-corner', text: String(r + 1) }),
+          { className: 'v5-sheet-col-headers', dataset: { headerRow: String(r), gridRow: String(gridRow) } },
+          el('th', { className: 'v5-row-corner', text: String(r + 1), dataset: { rowHeader: String(gridRow) } }),
         )
         const rowArr = rawRows[r] || []
         for (let c = 0; c < visibleCols; c += 1) {
@@ -361,17 +391,22 @@ export async function mountV5SpreadsheetViewer(
             className: numericCols.has(c) && (!span || span.colspan === 1) ? 'is-num' : '',
             text: title,
             title,
-            dataset: { headerCol: String(c), headerRow: String(r) },
-            on: {
-              click: () => {
-                detailBar.update({ cellRef: `${columnIndexToExcelLetter(c)}${r + 1}`, text: title })
-              },
+            dataset: {
+              headerCol: String(c),
+              headerRow: String(r),
+              gridRow: String(gridRow),
+              gridCol: String(c),
+              gridRowspan: String(span?.rowspan || 1),
+              gridColspan: String(span?.colspan || 1),
             },
           }
           if (span && span.rowspan > 1) attrs.rowspan = String(span.rowspan)
           if (span && span.colspan > 1) attrs.colspan = String(span.colspan)
-          headerTr.appendChild(el('th', attrs))
+          const thEl = el('th', attrs)
+          cellElMap.set(`${gridRow},${c}`, thEl)
+          headerTr.appendChild(thEl)
         }
+        gridRows.push({ gridRow, globalRow: r, kind: 'header', bodyRowIdx: null, trEl: headerTr })
         headerRowEls.push(headerTr)
         thead.appendChild(headerTr)
       }
@@ -380,62 +415,8 @@ export async function mountV5SpreadsheetViewer(
     table.appendChild(thead)
 
     const tbody = el('tbody')
-    const rowEls = []
     const bodyEndGlobalRow = struct.bodyStart + shownBodyRows.length - 1
     const bodyMerge = buildSectionMergeMap(merges, struct.bodyStart, bodyEndGlobalRow, visibleCols)
-    const colStatsCache = new Map()
-    let activeColTh = null
-    let activeRowTr = null
-    let activeCellTd = null
-
-    function getColumnNumericStats(colIdx) {
-      if (colStatsCache.has(colIdx)) return colStatsCache.get(colIdx)
-      let colSum = 0; let colNumCount = 0
-      for (const r of allBodyRows) {
-        const n = parseNumericCell(r?.[colIdx])
-        if (n !== null) { colSum += n; colNumCount += 1 }
-      }
-      const stats = { colSum, colNumCount }
-      colStatsCache.set(colIdx, stats)
-      return stats
-    }
-
-    function updateSelectionSummary(rowIdx, colIdx, clickedTd = null) {
-      selectedCell = { row: rowIdx, col: colIdx }
-      const nextColTh = letterThs[colIdx] || null
-      if (activeColTh !== nextColTh) { activeColTh?.classList?.remove?.('is-col-active'); nextColTh?.classList?.add?.('is-col-active'); activeColTh = nextColTh }
-      const nextRowTr = rowEls[rowIdx] || null
-      if (activeRowTr !== nextRowTr) { activeRowTr?.classList?.remove?.('is-row-sel'); nextRowTr?.classList?.add?.('is-row-sel'); activeRowTr = nextRowTr }
-      const nextCellTd = clickedTd || (nextRowTr ? nextRowTr.querySelector?.(`td[data-cell-row="${rowIdx}"][data-cell-col="${colIdx}"]`) : null)
-      if (activeCellTd !== nextCellTd) { activeCellTd?.classList?.remove?.('is-cell-sel'); nextCellTd?.classList?.add?.('is-cell-sel'); activeCellTd = nextCellTd }
-
-      const cellRef = `${columnIndexToExcelLetter(colIdx)}${struct.bodyStart + rowIdx + 1}`
-      const rawCellVal = String(allBodyRows[rowIdx]?.[colIdx] ?? '')
-      const cellVal = rawCellVal.trim()
-      detailBar.update({ cellRef, text: rawCellVal })
-      const { colSum, colNumCount } = getColumnNumericStats(colIdx)
-      const parts = [`已选 ${cellRef}`]
-      if (cellVal) parts.push(cellVal.length > 24 ? `${cellVal.slice(0, 24)}…` : cellVal)
-      if (colNumCount > 0) {
-        const fmtSum = Number.isInteger(colSum) ? colSum.toLocaleString('zh-CN') : colSum.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-        parts.push(`COUNT ${colNumCount}`, `SUM ${fmtSum}`)
-      } else {
-        parts.push(`COUNT ${allBodyRows.length}`)
-      }
-      tabsRight.replaceChildren(el('span', { text: parts.join(' · ') }))
-    }
-    activeSelectCellFn = updateSelectionSummary
-
-    // 1 single delegated tbody click listener (replaces 1,176+ per-cell listeners!)
-    tbody.addEventListener('click', (e) => {
-      for (let cur = e?.target || null; cur && cur !== tbody; cur = cur.parentNode || null) {
-        if (cur.tagName === 'TD' && cur.dataset?.cellCol !== undefined && cur.dataset?.cellRow !== undefined) {
-          updateSelectionSummary(Number(cur.dataset.cellRow), Number(cur.dataset.cellCol), cur)
-          return
-        }
-      }
-    })
-
     const setRowHeight = (rIdx, nextH, trNode) => {
       const clamped = Math.round(clampNumber(nextH, SHEET_ROW_MIN_PX, SHEET_ROW_MAX_PX))
       savedRowMap.set(rIdx, clamped)
@@ -446,19 +427,19 @@ export async function mountV5SpreadsheetViewer(
       if (trNode) { trNode.style.height = 'auto'; trNode.classList.remove('has-custom-height') }
     }
 
+    const firstBodyGridRow = gridRows.length
     const bodyFrag = document.createDocumentFragment()
     for (let rIdx = 0; rIdx < shownBodyRows.length; rIdx += 1) {
       const globalRow = struct.bodyStart + rIdx
+      const gridRow = gridRows.length
       const row = shownBodyRows[rIdx]
       const savedH = savedRowMap.get(rIdx)
-      const isRowSel = rIdx === selectedCell.row
       const tr = el('tr', {
-        className: `${isRowSel ? 'is-row-sel' : ''}${savedH ? ' has-custom-height' : ''}`.trim(),
-        dataset: { sheetRow: String(rIdx) },
+        className: savedH ? 'has-custom-height' : '',
+        dataset: { sheetRow: String(rIdx), gridRow: String(gridRow) },
         ...(savedH ? { style: { height: `${savedH}px` } } : {}),
       })
-      if (isRowSel) activeRowTr = tr
-      const rowNumTd = el('td', { className: 'v5-row-num' }, String(globalRow + 1))
+      const rowNumTd = el('td', { className: 'v5-row-num', dataset: { rowHeader: String(gridRow) } }, String(globalRow + 1))
       attachRowResizeHandle({
         rowNumTd,
         tr,
@@ -477,24 +458,28 @@ export async function mountV5SpreadsheetViewer(
         const textVal = String(row?.[c] ?? '')
         const cls = []
         if (numericCols.has(c) && (!span || span.colspan === 1)) cls.push('is-num')
-        const isCellSel = isRowSel && c === selectedCell.col
-        if (isCellSel) cls.push('is-cell-sel')
         const attrs = {
           className: cls.join(' '),
           text: textVal,
           title: textVal,
-          dataset: { cellRow: String(rIdx), cellCol: String(c) },
+          dataset: {
+            cellRow: String(rIdx),
+            cellCol: String(c),
+            gridRow: String(gridRow),
+            gridCol: String(c),
+            gridRowspan: String(span?.rowspan || 1),
+            gridColspan: String(span?.colspan || 1),
+          },
         }
         if (span && span.rowspan > 1) attrs.rowspan = String(span.rowspan)
         if (span && span.colspan > 1) attrs.colspan = String(span.colspan)
         const td = el('td', attrs)
-        if (isCellSel) activeCellTd = td
+        cellElMap.set(`${gridRow},${c}`, td)
         tr.appendChild(td)
       }
-      rowEls.push(tr)
+      gridRows.push({ gridRow, globalRow, kind: 'body', bodyRowIdx: rIdx, trEl: tr })
       bodyFrag.appendChild(tr)
     }
-    activeColTh = letterThs[selectedCell.col] || null
 
     tbody.appendChild(bodyFrag)
     table.appendChild(tbody)
@@ -541,19 +526,35 @@ export async function mountV5SpreadsheetViewer(
           type: 'button', role: 'tab', 'aria-selected': idx === activeSheetIdx ? 'true' : 'false',
           className: `v5-sheet-tab-btn${idx === activeSheetIdx ? ' is-active' : ''}`,
           text: sheetItem.name, dataset: { sheetIdx: String(idx) },
-          on: { click: () => { activeSheetIdx = idx; selectedCell = { row: 0, col: 0 }; visibleBodyLimit = SHEET_ROW_CHUNK_SIZE; showAllCols = false; renderActiveSheet() } },
+          on: { click: () => { activeSheetIdx = idx; selectedCell = { row: 0, col: 0 }; selectedGridRow = null; visibleBodyLimit = SHEET_ROW_CHUNK_SIZE; showAllCols = false; renderActiveSheet() } },
         }),
       )
     })
 
-    if (shownBodyRows.length > 0) {
-      updateSelectionSummary(
-        Math.min(selectedCell.row, shownBodyRows.length - 1),
-        Math.min(selectedCell.col, visibleCols - 1),
-      )
+    if (gridRows.length > 0) {
+      const defaultGridRow = selectedGridRow !== null
+        ? Math.min(selectedGridRow, gridRows.length - 1)
+        : Math.min(firstBodyGridRow + selectedCell.row, gridRows.length - 1)
+      activeSelectionCtrl = createSheetSelectionController({
+        table,
+        scrollWrap,
+        letterThs,
+        gridRows,
+        cellElMap,
+        rawRows,
+        merges,
+        visibleCols,
+        sheetName: sh.name || '',
+        initialAnchor: { r: Math.max(0, defaultGridRow), c: Math.min(selectedCell.col, visibleCols - 1) },
+        detailBar,
+        tabsRight,
+        onShowToast,
+        onSelectionChange: (sel, gridPos) => { selectedCell = sel; selectedGridRow = gridPos?.r ?? null },
+      })
+      activeInteractionCleanups.push(() => activeSelectionCtrl?.destroy?.())
     } else {
-      detailBar.update({ cellRef: '—', text: '' })
-      tabsRight.replaceChildren(el('span', { text: 'COUNT 0' }))
+      detailBar.update({ cellRef: '—', text: '', isRange: false })
+      tabsRight.replaceChildren(el('span', { text: '计数 0' }))
     }
   }
 
@@ -563,7 +564,16 @@ export async function mountV5SpreadsheetViewer(
     el: shell,
     getSheetCount: () => sheets.length,
     getActiveSheetIndex: () => activeSheetIdx,
-    getSelectedCell: () => ({ ...selectedCell }),
+    getSelectedCell: () => activeSelectionCtrl?.getSelectedCell?.() || { ...selectedCell },
+    getSelectionRanges: () => activeSelectionCtrl?.getRanges?.() || [],
+    getSelectionPayload: () => activeSelectionCtrl?.getSelectionPayload?.() || null,
+    getFullText: () => {
+      const sh = sheets[activeSheetIdx] || sheets[0]
+      if (!sh) return ''
+      return serializeWholeSheetToTsv(sh.rows, sh.totalCols, sh.merges)
+    },
+    handleEscape: () => Boolean(activeSelectionCtrl?.handleEscape?.()),
+    copySelection: () => activeSelectionCtrl?.copySelection?.(),
     getWrapMode: () => wrapMode,
     getZoom: () => sheetZoom,
     setZoom: (z) => applySheetZoom(z),
@@ -593,7 +603,7 @@ export async function mountV5SpreadsheetViewer(
         }
       }
       if (hit) {
-        activeSelectCellFn?.(Number(hit.dataset.cellRow), Number(hit.dataset.cellCol), hit)
+        activeSelectionCtrl?.selectCellByBodyRow?.(Number(hit.dataset.cellRow), Number(hit.dataset.cellCol))
         hit.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
         flashFocusPulse(hit, 1500)
         return true
@@ -603,6 +613,7 @@ export async function mountV5SpreadsheetViewer(
     },
     destroy() {
       destroyed = true
+      scrollWrap.removeEventListener?.('wheel', onSheetWheel)
       clearInteractionCleanups()
       detailBar.destroy()
     },
@@ -692,7 +703,7 @@ export async function mountV5CodeMarkdownViewer(
     el('div', { className: 'v5-vb-right' }, modeSwitch),
   )
 
-  const desk = el('div', { className: 'v5-reader-desk' })
+  const desk = el('div', { className: 'v5-reader-desk', tabindex: '-1' })
   shell.append(bar, desk)
   container.replaceChildren(shell)
 
@@ -718,6 +729,9 @@ export async function mountV5CodeMarkdownViewer(
         onOpenVersions,
         onCopyCode: (_t, ok) => {
           if (ok) onShowToast?.('已复制代码片段')
+        },
+        onCopyTable: (_t, ok) => {
+          if (ok) onShowToast?.('已复制表格 (TSV)', 'ok')
         },
       })
       sheet.append(topMeta, prose)
@@ -757,6 +771,7 @@ export async function mountV5CodeMarkdownViewer(
   return {
     el: shell,
     getMode: () => mode,
+    getFullText: () => (mode === 'prose' ? rawText : displayText),
     focusTarget({ section = null, highlight = null, page = null } = {}) {
       const needle = normalizeTextForMatch(highlight || section)
       let target = null
