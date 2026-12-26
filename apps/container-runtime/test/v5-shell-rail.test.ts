@@ -1103,9 +1103,14 @@ describe('XuZhang V5 FE-1 Shell, IdentityDialog, Dual-Space Rail, Personal Space
       expect(leafBtn.querySelector('.v5-tree-folder-ico')).toBeNull()
       expect(openFileSpy).not.toHaveBeenCalled()
 
-      // Clicking leaf file selects & activates it cleanly
+      // Clicking leaf file selects & activates it via V5 canvas-focus (0 phantom V4 double-viewer calls!)
       leafBtn.click()
-      expect(openFileSpy).toHaveBeenCalledTimes(1)
+      expect(openFileSpy).not.toHaveBeenCalled()
+      expect(
+        env.dispatchedEvents.some(
+          (e) => e.type === 'xuzhang:canvas-focus' && (e.detail as { fileId?: string })?.fileId === 'f_draft_1',
+        ),
+      ).toBe(true)
       expect(env.doc.querySelector('[data-file-id="f_draft_1"]')?.classList.contains('is-active')).toBe(true)
 
       // 4. Personal Space uses the exact same crisp folder/file hierarchy & nested guide lines

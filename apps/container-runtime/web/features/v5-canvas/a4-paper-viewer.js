@@ -277,17 +277,15 @@ export function mountRigidA4Viewer(
     }
   }
 
-  // Zero-Truncation Safety Invariant: smoothly expand any overflowing page so 0 chars ever clip.
+  // Zero-Truncation Safety Invariant: batched read-then-write (1 single Layout, 0 read/write thrash!)
   function enforceZeroTruncationHeight() {
-    let changed = false
+    const expansions = []
     for (const ref of rowRefs) {
       if (ref.isDocxPage && ref.secEl) {
         const natW = Math.max(A4_WIDTH_PX, Math.ceil(Number(ref.secEl.scrollWidth || ref.secEl.offsetWidth || A4_WIDTH_PX)))
         const natH = Math.max(A4_HEIGHT_PX, Math.ceil(Number(ref.secEl.scrollHeight || ref.secEl.offsetHeight || A4_HEIGHT_PX)))
         if (natW > ref.logicalWidth || natH > ref.logicalHeight) {
-          ref.logicalWidth = Math.max(ref.logicalWidth, natW)
-          ref.logicalHeight = Math.max(ref.logicalHeight, natH)
-          changed = true
+          expansions.push({ ref, nextW: Math.max(ref.logicalWidth, natW), nextH: Math.max(ref.logicalHeight, natH), autoTall: false })
         }
         continue
       }
@@ -297,21 +295,25 @@ export function mountRigidA4Viewer(
       if (ch > 0 && sh > ch + 2) {
         const nextH = Math.max(A4_HEIGHT_PX, ref.logicalHeight + Math.ceil(sh - ch) + 8)
         if (nextH > ref.logicalHeight) {
-          ref.logicalHeight = nextH
-          ref.pageEl.classList.add('is-auto-tall')
-          changed = true
+          expansions.push({ ref, nextW: ref.logicalWidth, nextH, autoTall: true })
         }
       }
     }
-    return changed
+    if (expansions.length === 0) return false
+    for (const item of expansions) {
+      item.ref.logicalWidth = item.nextW
+      item.ref.logicalHeight = item.nextH
+      if (item.autoTall) item.ref.pageEl.classList.add('is-auto-tall')
+    }
+    return true
   }
 
   function buildPagesDom() {
     lastScaleSignature = ''
-    stackEl.replaceChildren()
     rowRefs.length = 0
     const { notesByPage, totalNotes } = normalizeMarginNotes(activeAnnotations, pages)
     let firstNotesShown = false
+    const frag = typeof document?.createDocumentFragment === 'function' ? document.createDocumentFragment() : null
 
     for (const pg of pages) {
       const pageLabel = formatA4PageIndicator(pg.pageNumber, pg.totalPages, pg.sectionCode)
@@ -357,9 +359,11 @@ export function mountRigidA4Viewer(
         renderMarginCol(marginCol, pageNotes, ref, showKicker)
       }
       rowRefs.push(ref)
-      stackEl.appendChild(rowEl)
+      if (frag) frag.appendChild(rowEl)
+      else stackEl.appendChild(rowEl)
     }
 
+    if (frag) stackEl.replaceChildren(frag)
     notesToggleBtn.textContent = `边注 · ${totalNotes}`
     enforceZeroTruncationHeight()
   }
@@ -542,8 +546,7 @@ export function mountRigidA4Viewer(
   if (typeof requestAnimationFrame === 'function') {
     requestAnimationFrame(() => {
       if (destroyed) return
-      const expanded = enforceZeroTruncationHeight()
-      if (expanded || zoomMode === 'fit') applyScale()
+      if (zoomMode === 'fit') applyScale()
     })
   }
 

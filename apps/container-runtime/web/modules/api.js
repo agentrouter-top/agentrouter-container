@@ -836,9 +836,10 @@ export function buildFileExportUrl(projectId, fileId, format = 'docx') {
   return `${base}?format=${encodeURIComponent(format)}`
 }
 
-export async function fetchFileArrayBuffer(projectId, fileId) {
+export async function fetchFileArrayBuffer(projectId, fileId, opts = {}) {
   const res = await fetch(buildFileDownloadUrl(projectId, fileId), {
     credentials: 'same-origin',
+    ...(opts?.signal ? { signal: opts.signal } : {}),
   })
   if (!res.ok) {
     throw new Error(`加载文件失败 (${res.status})`)
@@ -860,8 +861,8 @@ export async function fetchFilePreviewPdfArrayBuffer(projectId, fileId, opts = {
   return res.arrayBuffer()
 }
 
-export async function fetchFileText(projectId, fileId) {
-  const buf = await fetchFileArrayBuffer(projectId, fileId)
+export async function fetchFileText(projectId, fileId, opts = {}) {
+  const buf = await fetchFileArrayBuffer(projectId, fileId, opts)
   return new TextDecoder('utf-8').decode(buf)
 }
 

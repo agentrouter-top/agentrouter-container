@@ -1403,6 +1403,7 @@ export function createWorkspaceCanvasController({
 
   function invalidateBufferCache(fileIds = []) {
     const idSet = new Set((Array.isArray(fileIds) ? fileIds : [fileIds]).filter(Boolean))
+    v5CanvasRuntime?.invalidateFiles?.([...idSet])
     if (idSet.size === 0) {
       bufferCache.clear()
       return

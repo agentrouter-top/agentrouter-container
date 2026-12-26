@@ -132,8 +132,14 @@ class MiniElement {
     const arr = this.listeners.get(type) ?? []; const idx = arr.indexOf(fn); if (idx >= 0) arr.splice(idx, 1)
   }
   dispatchEvent(evt: { type: string; target?: unknown; [k: string]: unknown }) {
-    const eventObj = { preventDefault() {}, stopPropagation() {}, target: this, ...evt }
-    for (const fn of [...(this.listeners.get(evt.type) ?? [])]) fn(eventObj)
+    let stopped = false
+    const eventObj = { preventDefault() {}, stopPropagation() { stopped = true }, target: this, ...evt }
+    let cur: MiniElement | null = this
+    while (cur && !stopped) {
+      for (const fn of [...(cur.listeners.get(evt.type) ?? [])]) fn(eventObj)
+      if (evt.type !== 'click') break
+      cur = cur.parentNode
+    }
     return true
   }
   click() { this.dispatchEvent({ type: 'click', target: this }) }
@@ -879,7 +885,7 @@ describe('XuZhang V5 FE-2 Canvas: Universal README, Rigid A4 (794×1123), SSE Ca
       await ctrl.openRigidA4Doc(null, { projectId: 'prj_mixed' })
       expect(ctrl.getState().view).toBe('doc')
       expect(ctrl.getState().file?.id).toBe('fil_docx')
-      expect(fetchBufferSpy).toHaveBeenCalledWith('prj_mixed', 'fil_docx')
+      expect(fetchBufferSpy).toHaveBeenCalledWith('prj_mixed', 'fil_docx', expect.objectContaining({ signal: expect.anything() }))
       expect(fetchTextSpy).not.toHaveBeenCalled()
 
       // (b) Project with ONLY `.xlsx` / `.pdf` / `.doc` / `README.md` -> calm empty state, zero fetchText()
@@ -967,18 +973,18 @@ describe('XuZhang V5 FE-2 Canvas: Universal README, Rigid A4 (794×1123), SSE Ca
 
       // (a) Repo `.pptx` routes to fetchFilePreviewPdfArrayBuffer and falls back cleanly on 503
       await ctrl.openFile({ id: 'fil_ppt', filename: '项目路演.pptx', bytes: 204800 }, { space: 'repo', projectId: 'prj_office' })
-      expect(fetchPreviewPdfRepo).toHaveBeenCalledWith('prj_office', 'fil_ppt')
+      expect(fetchPreviewPdfRepo).toHaveBeenCalledWith('prj_office', 'fil_ppt', expect.objectContaining({ signal: expect.anything() }))
       expect(viewportEl.querySelector('.v5-fallback-porcelain')).toBeTruthy()
       expect(viewportEl.textContent).toContain('文档在线转换服务暂未启用')
 
       // (b) Personal Space `.wps` routes to fetchPersonalSpacePreviewPdfArrayBuffer
       await ctrl.openFile({ id: 'psf_wps', filename: '旧版汇报.wps', bytes: 32000 }, { space: 'personal' })
-      expect(fetchPreviewPdfPersonal).toHaveBeenCalledWith('psf_wps')
+      expect(fetchPreviewPdfPersonal).toHaveBeenCalledWith('psf_wps', expect.objectContaining({ signal: expect.anything() }))
       expect(viewportEl.querySelector('.v5-fallback-porcelain')).toBeTruthy()
 
       // (c) Personal Space `.docx` opens in Rigid A4 viewer using personal space buffer!
       await ctrl.openFile({ id: 'psf_docx', filename: '个人资料模板.docx', bytes: 51200 }, { space: 'personal' })
-      expect(fetchPersonalBuf).toHaveBeenCalledWith('psf_docx')
+      expect(fetchPersonalBuf).toHaveBeenCalledWith('psf_docx', expect.objectContaining({ signal: expect.anything() }))
       expect(state.activeSpace).toBe('personal')
       expect(viewportEl.querySelector('.v5-a4-shell')).toBeTruthy()
 

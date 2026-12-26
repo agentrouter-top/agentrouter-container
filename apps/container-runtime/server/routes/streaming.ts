@@ -1,4 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { promisify } from 'node:util'
+import { gzip as zlibGzip } from 'node:zlib'
 import { resolveProjectEffectiveReleaseMode } from '../config.ts'
 import {
   buildExportDocxFilename,
@@ -343,6 +345,36 @@ export async function serveDocxExportResponse(
   )
 }
 
+const gzipAsync = promisify(zlibGzip)
+const GZIP_MIN_BYTES = 1024
+const DOWNLOAD_CACHE_CONTROL = 'private, max-age=300, must-revalidate'
+
+function isCompressibleDownloadMime(rawMime: string): boolean {
+  const mime = String(rawMime || '').split(';')[0]?.trim().toLowerCase() || ''
+  if (!mime) return false
+  if (mime.startsWith('text/')) return true
+  return (
+    mime === 'application/json' ||
+    mime.endsWith('+json') ||
+    mime === 'image/svg+xml' ||
+    mime === 'application/xml' ||
+    mime === 'application/javascript'
+  )
+}
+
+function matchesIfNoneMatch(headerVal: string | undefined, etag: string): boolean {
+  if (!headerVal) return false
+  const trimmed = headerVal.trim()
+  if (!trimmed) return false
+  if (trimmed === '*') return true
+  const normTarget = etag.replace(/^W\//i, '').trim()
+  for (const part of trimmed.split(',')) {
+    const candidate = part.trim().replace(/^W\//i, '').trim()
+    if (candidate && candidate === normTarget) return true
+  }
+  return false
+}
+
 export async function serveByteStreamWithRange(
   req: IncomingMessage,
   res: ServerResponse,
@@ -353,6 +385,8 @@ export async function serveByteStreamWithRange(
   onBeforeSend?: (bytesOut: number) => Promise<void>,
 ): Promise<number> {
   const total = bytes.byteLength
+  const sha256 = String(meta.sha256 || '').trim()
+  const etag = sha256 ? `"${sha256}"` : ''
   const forceDownload = url.searchParams.get('download') === '1'
   const forceInline = url.searchParams.get('inline') === '1'
   const useInline =
@@ -419,6 +453,7 @@ export async function serveByteStreamWithRange(
       'Content-Range': `bytes ${start}-${clampedEnd}/${total}`,
       'Accept-Ranges': 'bytes',
       'X-Content-Sha256': meta.sha256,
+      ...(etag ? { ETag: etag } : {}),
       'X-Content-Type-Options': 'nosniff',
       'Content-Disposition': disposition,
     })
@@ -426,16 +461,59 @@ export async function serveByteStreamWithRange(
     return outBytes
   }
 
-  const outBytes = method === 'HEAD' ? 0 : total
+  const compressible = isCompressibleDownloadMime(meta.mimeType)
+  const presetCacheControl = res.getHeader('Cache-Control')
+  const hasPresetNoStore =
+    presetCacheControl !== undefined &&
+    String(presetCacheControl).toLowerCase().includes('no-store')
+  const effectiveCacheControl =
+    presetCacheControl !== undefined ? String(presetCacheControl) : DOWNLOAD_CACHE_CONTROL
+
+  if (etag && !hasPresetNoStore && (method === 'GET' || method === 'HEAD')) {
+    const ifNoneMatch = readHeader(req, 'if-none-match')
+    if (matchesIfNoneMatch(ifNoneMatch, etag)) {
+      res.writeHead(304, {
+        ETag: etag,
+        'Cache-Control': effectiveCacheControl,
+        'X-Content-Sha256': sha256,
+        ...(compressible ? { Vary: 'Accept-Encoding' } : {}),
+      })
+      res.end()
+      return 0
+    }
+  }
+
+  const acceptEncoding = readHeader(req, 'accept-encoding') || ''
+  const clientAcceptsGzip = /\bgzip\b/i.test(acceptEncoding)
+  let payloadBuf: Buffer = Buffer.from(bytes)
+  let gzipped = false
+
+  if (compressible && clientAcceptsGzip && total > GZIP_MIN_BYTES) {
+    try {
+      const compressed = await gzipAsync(payloadBuf, { level: 6 })
+      if (compressed.byteLength < payloadBuf.byteLength) {
+        payloadBuf = compressed
+        gzipped = true
+      }
+    } catch {
+      // Fallback to uncompressed bytes if zlib fails
+    }
+  }
+
+  const outBytes = method === 'HEAD' ? 0 : payloadBuf.byteLength
   if (onBeforeSend && outBytes > 0) await onBeforeSend(outBytes)
   res.writeHead(200, {
     'Content-Type': meta.mimeType,
-    'Content-Length': String(total),
+    'Content-Length': String(payloadBuf.byteLength),
     'Accept-Ranges': 'bytes',
+    'Cache-Control': effectiveCacheControl,
+    ...(etag && !hasPresetNoStore ? { ETag: etag } : {}),
+    ...(gzipped ? { 'Content-Encoding': 'gzip' } : {}),
+    ...(compressible ? { Vary: 'Accept-Encoding' } : {}),
     'X-Content-Sha256': meta.sha256,
     'X-Content-Type-Options': 'nosniff',
     'Content-Disposition': disposition,
   })
-  res.end(method === 'HEAD' ? undefined : Buffer.from(bytes))
+  res.end(method === 'HEAD' ? undefined : payloadBuf)
   return outBytes
 }

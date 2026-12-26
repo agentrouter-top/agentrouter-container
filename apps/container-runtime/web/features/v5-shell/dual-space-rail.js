@@ -32,9 +32,10 @@ import {
   groupRepoFilesForTree,
   groupRepoFilesForTreeCached,
   normalizeSearchQuery,
+  resolveRailQuotaU1Snapshot,
 } from './space-filter.js'
 
-export { buildPersonalFolderTreeNodes, filterPersonalSpaceData, filterRepoTreeNodes, groupRepoFilesForTree }
+export { buildPersonalFolderTreeNodes, filterPersonalSpaceData, filterRepoTreeNodes, groupRepoFilesForTree, resolveRailQuotaU1Snapshot }
 
 const TREE_LEAF_PAGE_LIMIT = 250
 
@@ -52,58 +53,6 @@ function subtreeContainsFile(folderNode, targetFileId) {
   if (!targetFileId || !folderNode) return false
   if ((folderNode.files || []).some((f) => f && f.id === targetFileId)) return true
   return (folderNode.folders || []).some((sub) => subtreeContainsFile(sub, targetFileId))
-}
-
-export function resolveRailQuotaU1Snapshot() {
-  const activeAcc = state.billing?.activeAccount || null
-  const cpy = Number(state.billing?.creditsPerYuan || state.credits?.account?.creditsPerYuan || 100) || 100
-  const sub = activeAcc?.activeSubscription || null
-  const balanceCredits = activeAcc?.balanceCredits ?? state.credits?.account?.balanceCredits
-  const snap = state.v5QuotaStatus || null
-
-  let remainPct = null
-  if (sub && Number(sub.monthlyTokensTotal || 0) > 0) {
-    const total = Number(sub.monthlyTokensTotal)
-    const used = Math.max(0, Number(sub.monthlyTokensUsed || 0))
-    remainPct = Math.max(0, Math.min(100, Math.round(((total - used) / total) * 100)))
-  } else if (sub && Number(sub.monthlyTokensIncluded || 0) > 0) {
-    const total = Number(sub.monthlyTokensIncluded)
-    const remaining = Math.max(0, Number(sub.monthlyTokensRemaining ?? total))
-    remainPct = Math.max(0, Math.min(100, Math.round((remaining / total) * 100)))
-  } else if (snap && Number.isFinite(Number(snap.remainingPct))) {
-    remainPct = Math.max(0, Math.min(100, Math.round(Number(snap.remainingPct))))
-  } else {
-    const usage = state.usageSummary || state.activeProject?.usageSummary || null
-    const total = Number(usage?.monthlyPassTokensTotal || usage?.hardCapTokens || usage?.effectiveIncludedTokens || 0)
-    if (total > 0) {
-      const used = Math.max(0, Number(usage?.monthlyPassTokensUsed ?? usage?.billableTokens ?? 0))
-      remainPct = Math.max(0, Math.min(100, Math.round(((total - used) / total) * 100)))
-    }
-  }
-
-  const balanceCny =
-    balanceCredits !== undefined && balanceCredits !== null
-      ? `¥${(Math.max(0, Number(balanceCredits)) / cpy).toFixed(2)}`
-      : snap?.sharedBalanceCny !== undefined && snap?.sharedBalanceCny !== null
-        ? `¥${Math.max(0, Number(snap.sharedBalanceCny) || 0).toFixed(2)}`
-        : null
-
-  const isZero =
-    snap?.state === 'exhausted' ||
-    remainPct === 0 ||
-    (remainPct === null && balanceCredits !== undefined && Number(balanceCredits) <= 0)
-  const isLow = !isZero && (snap?.state === 'low' || (remainPct !== null && remainPct <= 10))
-  const fillPct = remainPct !== null ? remainPct : Number(balanceCredits || 0) > 0 ? 100 : 0
-  const valText =
-    balanceCny && remainPct !== null
-      ? `${balanceCny} · ${remainPct}%`
-      : balanceCny
-        ? balanceCny
-        : remainPct !== null
-          ? `${remainPct}%`
-          : '查看明细'
-  const tone = isZero ? 'zero' : isLow ? 'low' : 'ok'
-  return { label: '剩余额度', valText, fillPct, remainPct, tone }
 }
 
 export function createDualSpaceRailController({
@@ -124,6 +73,7 @@ export function createDualSpaceRailController({
   onSearchChange = null,
   onOpenConfirmPopover = null,
   onOpenPlans = null,
+  onHoverPrefetch = null,
 } = {}) {
   const repoFolderToggleState = new Map()
   const personalFolderToggleState = new Map()
@@ -132,6 +82,10 @@ export function createDualSpaceRailController({
   let railInteractRev = 0
   let lastSubbarSig = ''
   let lastRailSig = ''
+  let activeItemEl = null
+  let hoverTimer = null
+  let hoverFileId = ''
+  let hoverBound = false
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win) || getDoc()?.defaultView || null
@@ -413,7 +367,7 @@ export function createDualSpaceRailController({
             for (const f of visibleFiles) {
               const displayName = f.filename || String(f.path || '').split('/').pop() || f.id
               const fileTooltip = formatTooltipPath(f.path || `${folderNode.path}/${displayName}`, displayName)
-              const isFileActive = state.activeLeftTab === 'doc' && activeFileId && activeFileId === f.id
+              const isFileActive = (state.activeLeftTab === 'doc' || state.activeLeftTab === 'file') && activeFileId && activeFileId === f.id
               nestedEls.push(
                 h('button', {
                   type: 'button', role: 'treeitem',
@@ -698,8 +652,8 @@ export function createDualSpaceRailController({
       ? `${personalCount}:${computeFilesFastSignature(state.personalSpaceFiles)}:${state.personalSpaceGroups?.length || 0}:${state.personalSpaceLooseFiles?.length || 0}:${state.personalSpaceUploadErrors?.length || 0}`
       : computeFilesFastSignature(getPreviewFiles())
     const u1Sig = `${u1.valText}:${u1.fillPct}:${u1.tone}`
-    const nextRailSig = `${isPersonal ? 1 : 0}|${state.railCollapsed ? 1 : 0}|${rawQuery}|${getPreviewProjectId() || ''}|${state.activeLeftTab || ''}|${state.activePreviewFile?.id || state.activeCanvasFileId || ''}|${state.activePreviewFile?.space || ''}|${reposSig}|${updatedSig}|${filesSig}|${activePersonalFolder || ''}|${u1Sig}|${railInteractRev}`
-    if (!force && nextRailSig === lastRailSig && railMountEl.childNodes?.length > 0) return
+    const nextRailSig = `${isPersonal ? 1 : 0}|${state.railCollapsed ? 1 : 0}|${rawQuery}|${getPreviewProjectId() || ''}|${reposSig}|${updatedSig}|${filesSig}|${activePersonalFolder || ''}|${u1Sig}|${railInteractRev}`
+    if (!force && nextRailSig === lastRailSig && railMountEl.childNodes?.length > 0) return false
     lastRailSig = nextRailSig
 
     const prevInput = d.getElementById?.('v5-rail-search-input')
@@ -760,17 +714,81 @@ export function createDualSpaceRailController({
       searchInput.focus()
       if (typeof searchInput.setSelectionRange === 'function') searchInput.setSelectionRange(rawQuery.length, rawQuery.length)
     }
+    activeItemEl = railMountEl.querySelector?.('.v5-tree-leaf-btn.is-active') || null
+    return true
+  }
+
+  function findLeafTarget(tab, fileId, space) {
+    if (!railMountEl) return null
+    if (space === 'personal') return fileId ? (railMountEl.querySelector?.(`[data-personal-file-id="${fileId}"]`) || railMountEl.querySelector?.(`[data-file-id="${fileId}"]`) || null) : null
+    if (tab === 'brief') return railMountEl.querySelector?.('[data-tree-node="readme"]') || null
+    if ((tab === 'doc' || tab === 'file') && fileId) return railMountEl.querySelector?.(`[data-file-id="${fileId}"]`) || null
+    return null
+  }
+
+  function setActiveItem({
+    tab = state.activeLeftTab || 'brief',
+    fileId = state.activePreviewFile?.id || state.activeCanvasFileId || null,
+    space = state.activeSpace || 'repo',
+  } = {}) {
+    if (!railMountEl || !railMountEl.childNodes?.length) return false
+    const nextEl = findLeafTarget(tab, fileId, space)
+    const curEl = activeItemEl && activeItemEl.parentNode ? activeItemEl : (railMountEl.querySelector?.('.v5-tree-leaf-btn.is-active') || null)
+    if (curEl && curEl !== nextEl) curEl.classList?.remove?.('is-active')
+    if (nextEl) nextEl.classList?.add?.('is-active')
+    activeItemEl = nextEl
+    return true
+  }
+
+  const findLeafBtnFromTarget = (target) => {
+    for (let cur = target; cur && cur !== railMountEl; cur = cur.parentNode || null) {
+      if (cur.classList?.contains?.('v5-tree-leaf-btn') && (cur.dataset?.fileId || cur.dataset?.personalFileId)) return cur
+    }
+    return null
+  }
+  const cancelHoverPrefetch = () => { if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null }; hoverFileId = '' }
+
+  function onRailMouseOver(e) {
+    if (typeof onHoverPrefetch !== 'function') return
+    const btn = findLeafBtnFromTarget(e?.target)
+    if (!btn) { cancelHoverPrefetch(); return }
+    const fid = btn.dataset?.personalFileId || btn.dataset?.fileId || ''
+    if (!fid || fid === hoverFileId || fid === state.activePreviewFile?.id) return
+    cancelHoverPrefetch(); hoverFileId = fid
+    const isPersonalBtn = Boolean(btn.dataset?.personalFileId) || state.activeSpace === 'personal'
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null
+      const file = (isPersonalBtn ? (state.personalSpaceFiles || []) : getPreviewFiles()).find((f) => f && f.id === fid)
+      if (file) onHoverPrefetch(file, isPersonalBtn ? 'personal' : 'repo')
+    }, 120)
+  }
+
+  function onRailMouseOut(e) {
+    if (!hoverFileId) return
+    const nextBtn = findLeafBtnFromTarget(e?.relatedTarget)
+    if ((nextBtn?.dataset?.personalFileId || nextBtn?.dataset?.fileId || '') !== hoverFileId) cancelHoverPrefetch()
+  }
+
+  if (railMountEl && !hoverBound && typeof railMountEl.addEventListener === 'function') {
+    hoverBound = true
+    railMountEl.addEventListener('mouseover', onRailMouseOver)
+    railMountEl.addEventListener('mouseout', onRailMouseOut)
+    railMountEl.addEventListener('mouseleave', cancelHoverPrefetch)
   }
 
   return {
-    sync: () => { renderSubbar(); renderRail() },
-    renderSubbar,
-    renderRail,
+    sync: () => { renderSubbar(); if (!renderRail()) setActiveItem() },
+    renderSubbar, renderRail, setActiveItem,
     getActivePersonalFolder: () => activePersonalFolder,
-    setActivePersonalFolder: (folder) => {
-      activePersonalFolder = folder || null
-      railInteractRev += 1
-      renderRail({ force: true })
+    setActivePersonalFolder: (folder) => { activePersonalFolder = folder || null; railInteractRev += 1; renderRail({ force: true }) },
+    destroy: () => {
+      cancelHoverPrefetch()
+      if (hoverBound && railMountEl && typeof railMountEl.removeEventListener === 'function') {
+        railMountEl.removeEventListener('mouseover', onRailMouseOver)
+        railMountEl.removeEventListener('mouseout', onRailMouseOut)
+        railMountEl.removeEventListener('mouseleave', cancelHoverPrefetch)
+      }
+      hoverBound = false
     },
   }
 }

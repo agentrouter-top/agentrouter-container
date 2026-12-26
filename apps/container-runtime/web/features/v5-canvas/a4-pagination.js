@@ -238,28 +238,11 @@ export function renderA4BlockEl(block) {
 
 export function renderA4PageBlocks(contentHost, page) {
   for (const block of page.blocks || []) {
-    const node = renderA4BlockEl(block)
+    const cached = block?._domNode || null
+    if (block && '_domNode' in block) block._domNode = null
+    const node = cached || renderA4BlockEl(block)
     if (node) contentHost.appendChild(node)
   }
-}
-
-export function createKeepWithNextPreviewEl(block) {
-  if (!block) return null
-  if (block.type === 'table') {
-    const colPercents = computeTableColumnPercents(block.headers, block.rows)
-    const { tbl, tbody, colCount, aligns } = createA4TableShell(block, colPercents, false)
-    if (block.rows?.length > 0) tbody.appendChild(createA4TableBodyRow(block.rows[0], colCount, aligns))
-    return tbl
-  }
-  if (block.type === 'list') {
-    const listEl = el(block.ordered ? 'ol' : 'ul', { className: 'v5-a4-list' })
-    if (block.items?.length > 0) listEl.appendChild(createA4ListItemEl(block.items[0], block.depths?.[0] || 0))
-    return listEl
-  }
-  if (block.type === 'code') {
-    return el('pre', { className: 'v5-a4-code-block', text: (block.lines || ['']).slice(0, 3).join('\n') })
-  }
-  return renderA4BlockEl(block)
 }
 
 // ---- Synchronous / SSR Multi-Line Height Estimators & Splittable Pagination Fallback ----
@@ -512,227 +495,263 @@ export function paginateMarkdownToA4Pages(markdown, { docTitle = '', filename = 
   return pages.map((p) => ({ ...p, totalPages }))
 }
 
+function getA4BlockCssMargins(block, useRectMeasure) {
+  if (!useRectMeasure || !block) return { mt: 0, mb: 0 }
+  if (block.type === 'heading') return block.level === 1 ? { mt: 0, mb: 18 } : block.level === 2 ? { mt: 18, mb: 10 } : { mt: 14, mb: 8 }
+  if (block.type === 'paragraph' || block.type === 'list') return { mt: 0, mb: 13 }
+  if (block.type === 'table' || block.type === 'blockquote') return { mt: 14, mb: 14 }
+  if (block.type === 'code') return { mt: 12, mb: 12 }
+  if (block.type === 'hr') return { mt: 16, mb: 16 }
+  return { mt: 0, mb: 12 }
+}
+
 /**
- * True Offscreen DOM-Measured Pagination for real browser layout engines.
- * Measures exact rendered heights inside a hidden 662px `.v5-a4-content` mirror, splits
- * overflowing tables row-by-row with auto-cloned `<thead>` (`（续表）`), splits lists item-by-item
- * preserving `start`, splits code blocks line-by-line, and prevents orphan headings.
- * Returns `null` in non-layout Node environments so callers use `paginateMarkdownToA4Pages()`.
+ * Single-Pass Batched Offscreen DOM-Measured Pagination for real browser layout engines.
+ * Builds every block, table `<tr>`, and list `<li>` ONCE inside a detached 662px mirror,
+ * performs ONE single batched layout read across all nodes (ZERO append->scrollHeight thrash),
+ * packs pages in O(N) JS arithmetic (preserving `<thead>（续表）`, `<ol start>`, code splits,
+ * orphan heading keep-with-next), and moves the already-built DOM nodes onto `.v5-a4-page`.
  */
 export function paginateMarkdownByDomMeasurement(
   markdown,
   { docTitle = '', filename = '', budgetPx = null, hostParent = null } = {},
 ) {
   if (typeof document === 'undefined' || !document.body) return null
+  const chunks = splitExplicitMarkdownChunks(markdown).map((c) => parseMarkdownBlocks(c)).filter((b) => b.length > 0)
+
   const mirror = el('article', { className: 'v5-a4-page v5-a4-measure-mirror' })
   Object.assign(mirror.style, {
     position: 'fixed', visibility: 'hidden', pointerEvents: 'none', left: '-99999px', top: '0',
     width: `${A4_WIDTH_PX}px`, height: 'auto', minHeight: '0', overflow: 'visible', zIndex: '-1',
   })
+  const dh = el('div', { className: 'v5-a4-running-head' }, el('span', { text: '标' }))
+  const df = el('div', { className: 'v5-a4-running-foot' }, el('span', { text: '页' }))
   const mc = el('div', { className: 'v5-a4-content' })
   Object.assign(mc.style, { overflow: 'visible', flex: 'none', width: `${A4_CONTENT_WIDTH_PX}px` })
-  mirror.appendChild(mc)
+
+  // PASS 1: Detached DOM Build ONLY (0 Layouts, 1x inline token lexing)
+  const probeP = el('p', { className: 'v5-a4-p', text: '测' })
+  const contProbeRow = el('tr', { className: 'v5-a4-cont-row' }, el('th', null, el('span', { className: 'v5-a4-cont-badge', text: '（续表）' })))
+  mc.append(probeP, el('table', { className: 'v5-a4-table' }, el('thead', null, contProbeRow)))
+
+  const chunkDescs = chunks.map((blocks) =>
+    blocks.map((block) => {
+      if (!block) return null
+      if (block.type === 'table') {
+        const cp = computeTableColumnPercents(block.headers, block.rows)
+        const rows = Array.isArray(block.rows) ? block.rows : []
+        const { tbl, tbody, colCount, aligns } = createA4TableShell(block, cp, false)
+        const trs = rows.map((row) => { const tr = createA4TableBodyRow(row, colCount, aligns); tbody.appendChild(tr); return tr })
+        mc.appendChild(tbl)
+        return { type: 'table', block, cp, tbl, thead: tbl.querySelector?.('thead') || null, tbody, trs, rows, theadH: 0, rowHs: [], rowSum: 0, extraH: 0 }
+      }
+      if (block.type === 'list') {
+        const items = Array.isArray(block.items) ? block.items : []
+        const depths = Array.isArray(block.depths) ? block.depths : []
+        if (items.length === 0) return null
+        const baseStart = block.ordered ? Math.max(1, Number(block.start) || 1) : 1
+        const listEl = el(block.ordered ? 'ol' : 'ul', { className: 'v5-a4-list', ...(block.ordered && baseStart > 1 ? { start: String(baseStart) } : {}) })
+        const lis = items.map((it, idx) => { const li = createA4ListItemEl(it, depths[idx] || 0); listEl.appendChild(li); return li })
+        mc.appendChild(listEl)
+        return { type: 'list', block, items, depths, baseStart, listEl, lis, itemHs: [], itemSum: 0, extraH: 0 }
+      }
+      const node = renderA4BlockEl(block)
+      if (!node) return null
+      mc.appendChild(node)
+      return { type: block.type, block, node, boxH: 0 }
+    }).filter(Boolean),
+  )
+
+  mirror.append(dh, mc, df)
   ;(hostParent || document.body).appendChild(mirror)
 
-  try {
-    mc.appendChild(el('p', { className: 'v5-a4-p', text: '测' }))
-    const probeH = Number(mc.scrollHeight || mc.offsetHeight || 0)
-    mc.replaceChildren()
-    if (!(probeH > 0)) return null
+  const useRectMeasure = typeof getComputedStyle === 'function'
+  const readH = (node) => {
+    if (!node) return 0
+    if (useRectMeasure && typeof node.getBoundingClientRect === 'function') {
+      const h = Number(node.getBoundingClientRect().height || 0)
+      if (h > 0) return h
+    }
+    return Number(node.offsetHeight || node.scrollHeight || 0)
+  }
 
-    let budget = Number(budgetPx) > 0 ? Math.max(200, Number(budgetPx)) : A4_CONTENT_BUDGET_PX
+  let budget = Number(budgetPx) > 0 ? Math.max(200, Number(budgetPx)) : A4_CONTENT_BUDGET_PX
+  let contBadgeH = 22
+
+  try {
+    // PASS 2: ONE Single Batched Read-Only Sweep (triggers <= 1 Browser Layout!)
+    if (!(readH(probeP) > 0)) return null
     if (!(Number(budgetPx) > 0)) {
-      const dh = el('div', { className: 'v5-a4-running-head' }, el('span', { text: '标' }))
-      const df = el('div', { className: 'v5-a4-running-foot' }, el('span', { text: '页' }))
-      mirror.append(dh, df)
-      const headH = Number(dh.offsetHeight || 0)
-      const footH = Number(df.offsetHeight || 0)
-      dh.remove?.()
-      df.remove?.()
+      const headH = readH(dh); const footH = readH(df)
       if (headH > 0 && footH > 0) budget = Math.max(760, Math.min(920, A4_HEIGHT_PX - 112 - headH - footH - 42))
     }
+    contBadgeH = Math.ceil(readH(contProbeRow)) || 22
 
-    const usedH = () => Math.ceil(Number(mc.scrollHeight || mc.offsetHeight || 0))
-    const pages = []
-    let activeChapter = ''
-
-    for (const chunk of splitExplicitMarkdownChunks(markdown)) {
-      const blocks = parseMarkdownBlocks(chunk)
-      if (blocks.length === 0) continue
-      let curBlocks = []
-      let secCode = ''
-      let secTitle = ''
-
-      const flush = () => {
-        if (curBlocks.length === 0) return
-        pages.push({ pageNumber: pages.length + 1, chapterHeader: activeChapter || docTitle || filename || '正文文档', sectionCode: secCode, sectionTitle: secTitle, blocks: curBlocks })
-        curBlocks = []; secCode = ''; secTitle = ''; mc.replaceChildren()
+    for (const descs of chunkDescs) {
+      for (const d of descs) {
+        if (d.type === 'table') {
+          const tblH = readH(d.tbl)
+          d.theadH = Math.ceil(readH(d.thead))
+          d.rowHs = d.trs.map((tr) => Math.ceil(readH(tr)))
+          d.rowSum = d.rowHs.reduce((s, h) => s + h, 0)
+          d.extraH = Math.max(0, Math.ceil(tblH - d.theadH - d.rowSum))
+        } else if (d.type === 'list') {
+          const listH = readH(d.listEl)
+          if (useRectMeasure && d.lis.length > 0 && typeof d.lis[0].getBoundingClientRect === 'function') {
+            const rects = d.lis.map((li) => li.getBoundingClientRect())
+            d.itemHs = rects.map((r, idx) => Math.ceil(idx + 1 < rects.length ? Math.max(r.height, rects[idx + 1].top - r.top) : r.height))
+          } else {
+            d.itemHs = d.lis.map((li) => Math.ceil(readH(li)))
+          }
+          d.itemSum = d.itemHs.reduce((s, h) => s + h, 0)
+          d.extraH = Math.max(0, Math.ceil(listH - d.itemSum))
+        } else {
+          d.boxH = Math.ceil(readH(d.node))
+        }
       }
-
-      for (let bi = 0; bi < blocks.length; bi += 1) {
-        const block = blocks[bi]
-        if (block.type === 'heading') {
-          const hNode = renderA4BlockEl(block)
-          mc.appendChild(hNode)
-          let overflow = curBlocks.length > 0 && usedH() > budget
-          if (!overflow && curBlocks.length > 0 && bi + 1 < blocks.length) {
-            const previews = []
-            for (let k = bi + 1; k < Math.min(blocks.length, bi + 4); k += 1) {
-              const pNode = createKeepWithNextPreviewEl(blocks[k])
-              if (pNode) { mc.appendChild(pNode); previews.push(pNode) }
-              if (blocks[k].type !== 'heading') break
-            }
-            if (usedH() > budget) overflow = true
-            for (const pNode of previews) pNode.remove?.()
-          }
-          if (overflow) { hNode.remove?.(); flush(); mc.appendChild(hNode) }
-          if (block.level === 1) activeChapter = block.text
-          const c = extractSectionCode(block.text)
-          if (c && (!secCode || (!secCode.startsWith('§') && c.startsWith('§')))) secCode = c
-          if (!secTitle) secTitle = block.text
-          curBlocks.push(block)
-          continue
-        }
-
-        if (block.type === 'table') {
-          const cp = computeTableColumnPercents(block.headers, block.rows)
-          const rows = Array.isArray(block.rows) ? block.rows : []
-          const fullBlk = { ...block, colPercents: cp, isContinuation: false }
-          const fullTbl = renderA4BlockEl(fullBlk)
-          mc.appendChild(fullTbl)
-          if (usedH() <= budget || rows.length === 0) {
-            if (curBlocks.length > 0 && usedH() > budget) { fullTbl.remove?.(); flush(); mc.appendChild(fullTbl) }
-            curBlocks.push(fullBlk)
-            continue
-          }
-          fullTbl.remove?.()
-
-          if (curBlocks.length > 0) {
-            const { tbl: pTbl, tbody: pBody, colCount, aligns } = createA4TableShell(block, cp, false)
-            for (let r = 0; r < Math.min(2, rows.length); r += 1) pBody.appendChild(createA4TableBodyRow(rows[r], colCount, aligns))
-            mc.appendChild(pTbl)
-            const fits = usedH() <= budget
-            pTbl.remove?.()
-            if (!fits) flush()
-          }
-
-          let rc = 0
-          while (rc < rows.length) {
-            const isCont = rc > 0
-            const { tbl, tbody, colCount, aligns } = createA4TableShell(block, cp, isCont)
-            mc.appendChild(tbl)
-            const chunkRows = []
-            while (rc < rows.length) {
-              const tr = createA4TableBodyRow(rows[rc], colCount, aligns)
-              tbody.appendChild(tr)
-              if (usedH() > budget) {
-                if (chunkRows.length > 0) { tr.remove?.(); break }
-                chunkRows.push(rows[rc]); rc += 1; break
-              }
-              chunkRows.push(rows[rc]); rc += 1
-            }
-            curBlocks.push({ type: 'table', headers: block.headers, aligns: block.aligns || [], colPercents: cp, rows: chunkRows, isContinuation: isCont })
-            if (rc < rows.length) flush()
-          }
-          continue
-        }
-
-        if (block.type === 'list') {
-          const items = Array.isArray(block.items) ? block.items : []
-          const depths = Array.isArray(block.depths) ? block.depths : []
-          const baseStart = block.ordered ? Math.max(1, Number(block.start) || 1) : 1
-          if (items.length === 0) continue
-          const fullList = renderA4BlockEl(block)
-          mc.appendChild(fullList)
-          if (usedH() <= budget) { curBlocks.push(block); continue }
-          fullList.remove?.()
-
-          if (curBlocks.length > 0) {
-            const pList = el(block.ordered ? 'ol' : 'ul', { className: 'v5-a4-list' })
-            pList.appendChild(createA4ListItemEl(items[0], depths[0] || 0))
-            mc.appendChild(pList)
-            const fits = usedH() <= budget
-            pList.remove?.()
-            if (!fits) flush()
-          }
-
-          let cIdx = 0
-          while (cIdx < items.length) {
-            const chunkStart = cIdx
-            const listEl = el(block.ordered ? 'ol' : 'ul', {
-              className: 'v5-a4-list',
-              ...(block.ordered && baseStart + chunkStart > 1 ? { start: String(baseStart + chunkStart) } : {}),
-            })
-            mc.appendChild(listEl)
-            const cItems = []
-            const cDepths = []
-            while (cIdx < items.length) {
-              const li = createA4ListItemEl(items[cIdx], depths[cIdx] || 0)
-              listEl.appendChild(li)
-              if (usedH() > budget) {
-                if (cItems.length > 0) { li.remove?.(); break }
-                cItems.push(items[cIdx]); cDepths.push(depths[cIdx] || 0); cIdx += 1; break
-              }
-              cItems.push(items[cIdx]); cDepths.push(depths[cIdx] || 0); cIdx += 1
-            }
-            curBlocks.push({
-              type: 'list', ordered: Boolean(block.ordered),
-              ...(block.ordered ? { start: baseStart + chunkStart } : {}),
-              items: cItems, depths: cDepths,
-            })
-            if (cIdx < items.length) flush()
-          }
-          continue
-        }
-
-        if (block.type === 'code') {
-          const lines = Array.isArray(block.lines) && block.lines.length > 0 ? block.lines : ['']
-          const fullPre = renderA4BlockEl(block)
-          mc.appendChild(fullPre)
-          if (usedH() <= budget) { curBlocks.push(block); continue }
-          fullPre.remove?.()
-          if (curBlocks.length > 0) {
-            const pPre = el('pre', { className: 'v5-a4-code-block', text: lines.slice(0, 3).join('\n') })
-            mc.appendChild(pPre)
-            const fits = usedH() <= budget
-            pPre.remove?.()
-            if (!fits) flush()
-          }
-          let lc = 0
-          while (lc < lines.length) {
-            const isCont = lc > 0
-            const pre = el('pre', { className: `v5-a4-code-block${isCont ? ' is-continuation' : ''}` })
-            mc.appendChild(pre)
-            let lo = 1; let hi = lines.length - lc; let best = 1
-            while (lo <= hi) {
-              const mid = Math.floor((lo + hi) / 2)
-              pre.textContent = lines.slice(lc, lc + mid).join('\n')
-              if (usedH() <= budget) { best = mid; lo = mid + 1 } else { hi = mid - 1 }
-            }
-            const cLines = lines.slice(lc, lc + best)
-            pre.textContent = cLines.join('\n')
-            curBlocks.push({ type: 'code', lang: block.lang || 'text', lines: cLines, isContinuation: isCont })
-            lc += best
-            if (lc < lines.length) flush()
-          }
-          continue
-        }
-
-        const node = renderA4BlockEl(block)
-        if (!node) continue
-        mc.appendChild(node)
-        if (curBlocks.length > 0 && usedH() > budget) { node.remove?.(); flush(); mc.appendChild(node) }
-        curBlocks.push(block)
-      }
-      flush()
     }
-
-    if (pages.length === 0) {
-      pages.push({ pageNumber: 1, chapterHeader: docTitle || filename || '正文文档', sectionCode: '', sectionTitle: '', blocks: [{ type: 'paragraph', text: '文档暂无正文内容。' }] })
-    }
-    const totalPages = pages.length
-    return pages.map((p) => ({ ...p, totalPages }))
   } finally {
     mirror.remove?.()
   }
+
+  // PASS 3: Pure O(N) JS Arithmetic Packing + Direct DOM Node Reuse (0 Layouts!)
+  const pages = []
+  let activeChapter = ''
+
+  const minStartMetrics = (d) => {
+    const m = getA4BlockCssMargins(d.block, useRectMeasure)
+    if (d.type === 'table') return { mt: m.mt, h: d.extraH + d.theadH + (d.rowHs[0] || 0), mb: m.mb }
+    if (d.type === 'list') return { mt: m.mt, h: d.extraH + (d.itemHs[0] || 0), mb: m.mb }
+    if (d.type === 'code') {
+      const nLines = Math.max(1, d.block.lines?.length || 1)
+      return { mt: m.mt, h: Math.min(d.boxH, Math.max(36, Math.ceil(((d.boxH - 26) / nLines) * Math.min(3, nLines)) + 26)), mb: m.mb }
+    }
+    return { mt: m.mt, h: d.boxH, mb: m.mb }
+  }
+
+  for (const descs of chunkDescs) {
+    let curBlocks = []; let secCode = ''; let secTitle = ''; let usedPx = 0; let lastMb = 0
+    const projected = (mt, h, mb) => (curBlocks.length === 0 ? mt + h + mb : usedPx - lastMb + Math.max(lastMb, mt) + h + mb)
+    const commitH = (mt, h, mb) => { usedPx = projected(mt, h, mb); lastMb = mb }
+    const flush = () => {
+      if (curBlocks.length === 0) return
+      pages.push({ pageNumber: pages.length + 1, chapterHeader: activeChapter || docTitle || filename || '正文文档', sectionCode: secCode, sectionTitle: secTitle, blocks: curBlocks })
+      curBlocks = []; secCode = ''; secTitle = ''; usedPx = 0; lastMb = 0
+    }
+
+    for (let bi = 0; bi < descs.length; bi += 1) {
+      const d = descs[bi]; const { block } = d; const m = getA4BlockCssMargins(block, useRectMeasure)
+
+      if (d.type === 'heading') {
+        let simUsed = projected(m.mt, d.boxH, m.mb); let simMb = m.mb
+        if (curBlocks.length > 0 && simUsed <= budget && bi + 1 < descs.length) {
+          for (let k = bi + 1; k < Math.min(descs.length, bi + 4); k += 1) {
+            const nm = minStartMetrics(descs[k])
+            simUsed = simUsed - simMb + Math.max(simMb, nm.mt) + nm.h + nm.mb
+            simMb = nm.mb
+            if (descs[k].type !== 'heading') break
+          }
+        }
+        if (curBlocks.length > 0 && simUsed > budget) flush()
+        if (block.level === 1) activeChapter = block.text
+        const c = extractSectionCode(block.text)
+        if (c && (!secCode || (!secCode.startsWith('§') && c.startsWith('§')))) secCode = c
+        if (!secTitle) secTitle = block.text
+        curBlocks.push({ ...block, _domNode: d.node }); commitH(m.mt, d.boxH, m.mb)
+        continue
+      }
+
+      if (d.type === 'table') {
+        const totalH = d.extraH + d.theadH + d.rowSum
+        if (d.rows.length === 0 || projected(m.mt, totalH, m.mb) <= budget) {
+          if (curBlocks.length > 0 && projected(m.mt, totalH, m.mb) > budget) flush()
+          curBlocks.push({ ...block, colPercents: d.cp, isContinuation: false, _domNode: d.tbl }); commitH(m.mt, totalH, m.mb)
+          continue
+        }
+        const firstTwoH = d.extraH + d.theadH + (d.rowHs[0] || 0) + (d.rowHs[1] || 0)
+        if (curBlocks.length > 0 && projected(m.mt, firstTwoH, m.mb) > budget) flush()
+        let rc = 0
+        while (rc < d.rows.length) {
+          const isCont = rc > 0; const startIdx = rc; let sliceH = d.extraH + d.theadH + (isCont ? contBadgeH : 0)
+          while (rc < d.rows.length) {
+            const rh = d.rowHs[rc]
+            if (rc > startIdx && projected(m.mt, sliceH + rh, m.mb) > budget) break
+            sliceH += rh; rc += 1
+            if (projected(m.mt, sliceH, m.mb) >= budget) break
+          }
+          const sliceTrs = d.trs.slice(startIdx, rc)
+          let sliceDom
+          if (!isCont) { d.tbody.replaceChildren(...sliceTrs); sliceDom = d.tbl }
+          else { const cs = createA4TableShell(block, d.cp, true); cs.tbody.append(...sliceTrs); sliceDom = cs.tbl }
+          curBlocks.push({ type: 'table', headers: block.headers, aligns: block.aligns || [], colPercents: d.cp, rows: d.rows.slice(startIdx, rc), isContinuation: isCont, _domNode: sliceDom })
+          commitH(m.mt, sliceH, m.mb)
+          if (rc < d.rows.length) flush()
+        }
+        continue
+      }
+
+      if (d.type === 'list') {
+        const totalH = d.extraH + d.itemSum
+        if (projected(m.mt, totalH, m.mb) <= budget) { curBlocks.push({ ...block, _domNode: d.listEl }); commitH(m.mt, totalH, m.mb); continue }
+        if (curBlocks.length > 0 && projected(m.mt, d.extraH + (d.itemHs[0] || 0), m.mb) > budget) flush()
+        let cIdx = 0
+        while (cIdx < d.items.length) {
+          const startIdx = cIdx; let sliceH = d.extraH
+          while (cIdx < d.items.length) {
+            const ih = d.itemHs[cIdx]
+            if (cIdx > startIdx && projected(m.mt, sliceH + ih, m.mb) > budget) break
+            sliceH += ih; cIdx += 1
+            if (projected(m.mt, sliceH, m.mb) >= budget) break
+          }
+          const sliceLis = d.lis.slice(startIdx, cIdx)
+          let sliceDom
+          if (startIdx === 0) { d.listEl.replaceChildren(...sliceLis); sliceDom = d.listEl }
+          else {
+            sliceDom = el(block.ordered ? 'ol' : 'ul', { className: 'v5-a4-list', ...(block.ordered && d.baseStart + startIdx > 1 ? { start: String(d.baseStart + startIdx) } : {}) })
+            sliceDom.append(...sliceLis)
+          }
+          curBlocks.push({ type: 'list', ordered: Boolean(block.ordered), ...(block.ordered ? { start: d.baseStart + startIdx } : {}), items: d.items.slice(startIdx, cIdx), depths: d.depths.slice(startIdx, cIdx), _domNode: sliceDom })
+          commitH(m.mt, sliceH, m.mb)
+          if (cIdx < d.items.length) flush()
+        }
+        continue
+      }
+
+      if (d.type === 'code') {
+        const lines = Array.isArray(block.lines) && block.lines.length > 0 ? block.lines : ['']
+        if (projected(m.mt, d.boxH, m.mb) <= budget) { curBlocks.push({ ...block, _domNode: d.node }); commitH(m.mt, d.boxH, m.mb); continue }
+        const padH = 36
+        const estWeights = lines.map((ln) => estimateCodeLineHeightPx(ln))
+        const scale = Math.max(0.5, Math.max(20, d.boxH - padH) / (estWeights.reduce((s, w) => s + w, 0) || lines.length * 20))
+        const lineHs = estWeights.map((w) => w * scale)
+        if (curBlocks.length > 0 && projected(m.mt, padH + lineHs.slice(0, Math.min(3, lineHs.length)).reduce((s, h) => s + h, 0), m.mb) > budget) flush()
+        let lc = 0
+        while (lc < lines.length) {
+          const isCont = lc > 0; const startIdx = lc; let sliceH = padH
+          while (lc < lines.length) {
+            const lh = lineHs[lc]
+            if (lc > startIdx && projected(m.mt, sliceH + lh, m.mb) > budget) break
+            sliceH += lh; lc += 1
+            if (projected(m.mt, sliceH, m.mb) >= budget) break
+          }
+          const cLines = lines.slice(startIdx, lc)
+          const sliceDom = !isCont ? (d.node.textContent = cLines.join('\n'), d.node) : el('pre', { className: 'v5-a4-code-block is-continuation', text: cLines.join('\n') })
+          curBlocks.push({ type: 'code', lang: block.lang || 'text', lines: cLines, isContinuation: isCont, _domNode: sliceDom })
+          commitH(m.mt, sliceH, m.mb)
+          if (lc < lines.length) flush()
+        }
+        continue
+      }
+
+      if (curBlocks.length > 0 && projected(m.mt, d.boxH, m.mb) > budget) flush()
+      curBlocks.push({ ...block, _domNode: d.node }); commitH(m.mt, d.boxH, m.mb)
+    }
+    flush()
+  }
+
+  if (pages.length === 0) {
+    pages.push({ pageNumber: 1, chapterHeader: docTitle || filename || '正文文档', sectionCode: '', sectionTitle: '', blocks: [{ type: 'paragraph', text: '文档暂无正文内容。' }] })
+  }
+  const totalPages = pages.length
+  return pages.map((p) => ({ ...p, totalPages }))
 }
