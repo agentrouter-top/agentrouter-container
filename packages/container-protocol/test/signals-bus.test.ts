@@ -7,6 +7,7 @@ import {
   CreatePlatformThreadRequestSchema,
   EmitPlatformSignalRequestSchema,
   EmitPlatformSignalResponseSchema,
+  ITERATION_DISPATCH_STAGES,
   ListPlatformSignalsResponseSchema,
   PLATFORM_SIGNAL_ACTOR_ROLES,
   PLATFORM_SIGNAL_SEVERITIES,
@@ -21,9 +22,12 @@ import {
   PlatformThreadMessageSchema,
   PlatformThreadSchema,
   PostPlatformThreadMessageRequestSchema,
+  STATUS_TIMELINE_STATES,
   SafeRichImageUrlSchema,
+  SafeRichJumpHrefSchema,
   SignalEnvelopeSchema,
   SignalSeveritySchema,
+  THREAD_RICH_BLOCK_TYPES,
   ThreadRichBlockSchema,
 } from '../src/index.ts'
 
@@ -140,7 +144,7 @@ describe('container-protocol signals-bus schemas', () => {
     ).toBe(false)
   })
 
-  it('validates SafeRichImageUrlSchema and all 6 ThreadRichBlockSchema variants', () => {
+  it('validates SafeRichImageUrlSchema, SafeRichJumpHrefSchema, and all 10 ThreadRichBlockSchema variants (v2 + v2.1 additive)', () => {
     expect(SafeRichImageUrlSchema.parse('https://cdn.agentrouter.top/img/a.png')).toBe(
       'https://cdn.agentrouter.top/img/a.png',
     )
@@ -151,6 +155,16 @@ describe('container-protocol signals-bus schemas', () => {
     expect(SafeRichImageUrlSchema.safeParse('http://insecure.example.com/a.png').success).toBe(false)
     expect(SafeRichImageUrlSchema.safeParse('data:image/svg+xml,<svg/>').success).toBe(false)
     expect(SafeRichImageUrlSchema.safeParse('//evil.example.com/x.png').success).toBe(false)
+
+    expect(SafeRichJumpHrefSchema.parse('#doc:slide-07')).toBe('#doc:slide-07')
+    expect(SafeRichJumpHrefSchema.parse('/api/container/v1/files/fil_1')).toBe(
+      '/api/container/v1/files/fil_1',
+    )
+    expect(SafeRichJumpHrefSchema.parse('https://dev.agentrouter.art/doc')).toBe(
+      'https://dev.agentrouter.art/doc',
+    )
+    expect(SafeRichJumpHrefSchema.safeParse('javascript:alert(1)').success).toBe(false)
+    expect(SafeRichJumpHrefSchema.safeParse('data:text/html,<script/>').success).toBe(false)
 
     const blocks = [
       ThreadRichBlockSchema.parse({ type: 'markdown', text: '## Proposal' }),
@@ -211,8 +225,122 @@ describe('container-protocol signals-bus schemas', () => {
           { label: 'Status', value: 'ready', tone: 'success' },
         ],
       }),
+      ThreadRichBlockSchema.parse({
+        type: 'status_timeline',
+        id: 'tl_pr84',
+        title: 'Fix Pipeline Progress',
+        steps: [
+          { id: 's1', label: 'Signal received', detail: '16:42', state: 'done' },
+          { id: 's2', label: 'Swarm fixing', detail: 'PR #84', state: 'active' },
+          { id: 's3', label: 'User verify' },
+        ],
+      }),
+      ThreadRichBlockSchema.parse({
+        type: 'media_evidence',
+        id: 'med_slide07',
+        mode: 'before_after',
+        title: 'Slide 07 Render Comparison',
+        items: [
+          {
+            id: 'before',
+            label: 'Clipped row',
+            badge: 'v5.4.1',
+            tone: 'before',
+            imageUrl: '/api/container/v1/files/fil_before',
+          },
+          {
+            id: 'after',
+            label: 'Fixed adaptive height',
+            badge: 'PR #84',
+            tone: 'after',
+            imageUrl: 'https://cdn.agentrouter.top/after.png',
+          },
+        ],
+      }),
+      ThreadRichBlockSchema.parse({
+        type: 'quote_citation',
+        id: 'cit_slide07',
+        sourceKind: 'error_log',
+        sourceLabel: 'PPTX Diagnostic Log',
+        sourceRef: 'proposal_v3.pptx · Slide 07',
+        excerpt: 'overflow_clip detected on row[3]',
+        jumpHref: '#doc:slide-07',
+        jumpLabel: 'Locate Slide 07',
+      }),
+      ThreadRichBlockSchema.parse({
+        type: 'iteration_dispatch',
+        id: 'disp_9042a',
+        signalId: 'sig_iter_9042a1f8',
+        topic: 'owner.iteration_request',
+        worker: 'comms-kit-architect',
+        prNumber: 'PR #89',
+        branch: 'feat/ui-comms-modal-kit',
+        releaseChannel: 'dev',
+        stage: 'swarm_working',
+        summary: 'Fixed-geometry 920x640 comms modal + 8-block kit',
+      }),
     ]
-    expect(blocks).toHaveLength(6)
+    expect(blocks).toHaveLength(10)
+    expect(THREAD_RICH_BLOCK_TYPES).toHaveLength(10)
+    expect(blocks.map((b) => b.type)).toEqual([...THREAD_RICH_BLOCK_TYPES])
+    expect(STATUS_TIMELINE_STATES).toEqual(['done', 'active', 'pending'])
+    expect(ITERATION_DISPATCH_STAGES).toEqual([
+      'queued',
+      'swarm_working',
+      'pr_open',
+      'deployed_dev',
+      'verified',
+    ])
+
+    // Verify default fields on additive v2.1 variants
+    const tlParsed = blocks[6]!
+    if (tlParsed.type === 'status_timeline') {
+      expect(tlParsed.steps[2]?.state).toBe('pending')
+    }
+    const minDisp = ThreadRichBlockSchema.parse({
+      type: 'iteration_dispatch',
+      id: 'disp_min',
+      signalId: 'sig_1234567890ab',
+    })
+    if (minDisp.type === 'iteration_dispatch') {
+      expect(minDisp.topic).toBe('owner.iteration_request')
+      expect(minDisp.releaseChannel).toBe('dev')
+      expect(minDisp.stage).toBe('queued')
+    }
+
+    // Security rejections on additive v2.1 variants
+    expect(
+      ThreadRichBlockSchema.safeParse({
+        type: 'media_evidence',
+        id: 'med_bad',
+        items: [{ label: 'XSS', imageUrl: 'javascript:alert(1)' }],
+      }).success,
+    ).toBe(false)
+    expect(
+      ThreadRichBlockSchema.safeParse({
+        type: 'media_evidence',
+        id: 'med_svg',
+        items: [{ label: 'SVG', imageUrl: 'data:image/svg+xml,<svg/>' }],
+      }).success,
+    ).toBe(false)
+    expect(
+      ThreadRichBlockSchema.safeParse({
+        type: 'quote_citation',
+        id: 'cit_bad',
+        sourceRef: 'doc',
+        excerpt: 'text',
+        jumpHref: 'javascript:alert(1)',
+      }).success,
+    ).toBe(false)
+    expect(
+      ThreadRichBlockSchema.safeParse({
+        type: 'iteration_dispatch',
+        id: 'disp_bad',
+        signalId: 'sig_1',
+        stage: 'invalid_stage',
+      }).success,
+    ).toBe(false)
+
     expect(PLATFORM_THREAD_KINDS).toHaveLength(6)
     expect(PLATFORM_THREAD_STATUSES).toHaveLength(5)
     expect(PLATFORM_THREAD_AUTHOR_ROLES).toHaveLength(4)

@@ -132,6 +132,74 @@ export function sanitizeThreadRichBlocks(rawBlocks: readonly ThreadRichBlock[]):
             tone: item.tone,
           })),
         }
+      case 'status_timeline': {
+        const title = sanitizeTextFlag(block.title, 200, state)
+        return {
+          type: 'status_timeline',
+          id: block.id,
+          ...(title ? { title } : {}),
+          steps: block.steps.map((step) => {
+            const detail = sanitizeTextFlag(step.detail, 240, state)
+            return {
+              id: step.id,
+              label: sanitizeRequiredText(step.label, 160, state),
+              ...(detail ? { detail } : {}),
+              state: step.state,
+            }
+          }),
+        }
+      }
+      case 'media_evidence': {
+        const title = sanitizeTextFlag(block.title, 200, state)
+        return {
+          type: 'media_evidence',
+          id: block.id,
+          mode: block.mode,
+          ...(title ? { title } : {}),
+          items: block.items.map((item) => {
+            const badge = sanitizeTextFlag(item.badge, 64, state)
+            return {
+              ...(item.id ? { id: item.id } : {}),
+              label: sanitizeRequiredText(item.label, 160, state),
+              ...(badge ? { badge } : {}),
+              tone: item.tone,
+              imageUrl: item.imageUrl,
+            }
+          }),
+        }
+      }
+      case 'quote_citation': {
+        const sourceLabel = sanitizeTextFlag(block.sourceLabel, 120, state)
+        const jumpLabel = sanitizeTextFlag(block.jumpLabel, 64, state)
+        return {
+          type: 'quote_citation',
+          id: block.id,
+          sourceKind: block.sourceKind,
+          ...(sourceLabel ? { sourceLabel } : {}),
+          sourceRef: sanitizeRequiredText(block.sourceRef, 240, state),
+          excerpt: sanitizeRequiredText(block.excerpt, 1200, state, true),
+          ...(block.jumpHref ? { jumpHref: block.jumpHref } : {}),
+          ...(jumpLabel ? { jumpLabel } : {}),
+        }
+      }
+      case 'iteration_dispatch': {
+        const worker = sanitizeTextFlag(block.worker, 128, state)
+        const prNumber = sanitizeTextFlag(block.prNumber, 64, state)
+        const branch = sanitizeTextFlag(block.branch, 128, state)
+        const summary = sanitizeTextFlag(block.summary, 600, state)
+        return {
+          type: 'iteration_dispatch',
+          id: block.id,
+          signalId: block.signalId,
+          topic: block.topic,
+          ...(worker ? { worker } : {}),
+          ...(prNumber ? { prNumber } : {}),
+          ...(branch ? { branch } : {}),
+          releaseChannel: block.releaseChannel,
+          stage: block.stage,
+          ...(summary ? { summary } : {}),
+        }
+      }
     }
   })
 
@@ -164,6 +232,24 @@ export function summarizeRichBlocks(blocks: readonly ThreadRichBlock[]): string 
         break
       case 'metadata_pills':
         parts.push(b.items.map((i) => `${i.label}=${i.value}`).join(', '))
+        break
+      case 'status_timeline': {
+        const done = b.steps.filter((s) => s.state === 'done').length
+        parts.push(`${b.title || '进度轴'} (${done}/${b.steps.length})`)
+        break
+      }
+      case 'media_evidence':
+        parts.push(
+          `${b.title || '视觉证据'} (${b.items.map((i) => i.label).join(' / ')})`,
+        )
+        break
+      case 'quote_citation':
+        parts.push(`引用 ${b.sourceRef}: ${b.excerpt.slice(0, 120)}`)
+        break
+      case 'iteration_dispatch':
+        parts.push(
+          `迭代派发 ${b.signalId} [${b.stage}]${b.summary ? `: ${b.summary.slice(0, 120)}` : ''}`,
+        )
         break
     }
   }
