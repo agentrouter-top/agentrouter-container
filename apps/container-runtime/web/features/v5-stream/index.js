@@ -412,18 +412,24 @@ export function createV5StreamDock({
     return false
   }
 
+  let lastHeaderSig = ''
+
   function syncIslandHeader({ running, queuedCount }) {
     if (!islandHeadEl) return
     const turns = countCustomerTurns(state.events)
     const reconnecting = state.sseConnectionState === 'reconnecting'
     const pendingCard = !running && hasPendingInteractiveCard(state.events)
+    const nextSig = `${turns}|${running ? '1' : '0'}|${reconnecting ? '1' : '0'}|${pendingCard ? '1' : '0'}|${queuedCount}`
+    if (nextSig === lastHeaderSig) return
+    lastHeaderSig = nextSig
 
     if (islandDotEl) {
       islandDotEl.classList.toggle('is-running', Boolean(running && !reconnecting))
       islandDotEl.classList.toggle('is-reconnecting', Boolean(reconnecting))
     }
     if (islandMetaEl) {
-      islandMetaEl.textContent = turns > 0 ? `${turns} 轮` : '新会话'
+      const nextMeta = turns > 0 ? `${turns} 轮` : '新会话'
+      if (islandMetaEl.textContent !== nextMeta) islandMetaEl.textContent = nextMeta
     }
     if (islandPillEl) {
       let pillText = ''
@@ -441,7 +447,7 @@ export function createV5StreamDock({
         pillText = `待发 ${queuedCount}`
         pillTone = 'is-running'
       }
-      islandPillEl.textContent = pillText
+      if (islandPillEl.textContent !== pillText) islandPillEl.textContent = pillText
       islandPillEl.classList.toggle('is-hidden', !pillText)
       islandPillEl.classList.toggle('is-running', pillTone === 'is-running')
       islandPillEl.classList.toggle('is-pending', pillTone === 'is-pending')
@@ -783,7 +789,37 @@ export function createV5StreamDock({
     }
   }
 
+  let pendingSyncRafId = null
+  const scheduleRaf =
+    typeof win?.requestAnimationFrame === 'function'
+      ? (cb) => win.requestAnimationFrame(cb)
+      : null
+  const cancelRaf =
+    typeof win?.cancelAnimationFrame === 'function'
+      ? (id) => win.cancelAnimationFrame(id)
+      : null
+
+  function cancelPendingStateSync() {
+    if (pendingSyncRafId !== null) {
+      cancelRaf?.(pendingSyncRafId)
+      pendingSyncRafId = null
+    }
+  }
+
+  function scheduleCoalescedStateSync() {
+    if (!scheduleRaf) {
+      syncFromState()
+      return
+    }
+    if (pendingSyncRafId !== null) return
+    pendingSyncRafId = scheduleRaf(() => {
+      pendingSyncRafId = null
+      syncFromState()
+    })
+  }
+
   function syncFromState({ skipDrain = false } = {}) {
+    cancelPendingStateSync()
     const pid = getChatProjectId(state)
     if (pid !== lastProjectId) {
       lastProjectId = pid
@@ -889,13 +925,13 @@ export function createV5StreamDock({
     }
   }
 
-  // Listen to V5 cross-module events on window
+  // Listen to V5 cross-module events on window (coalesced to <= 1 render per animation frame)
   const handleStateSync = () => {
     // If fresh Frontdesk running activity arrived after a stop, allow new live state cleanly
     if (userStoppedTurn && isFrontdeskActiveRaw()) {
       userStoppedTurn = false
     }
-    syncFromState()
+    scheduleCoalescedStateSync()
   }
   const handleCanvasOrSpaceChange = () => {
     a3Console?.setSwarmActive(state.activeSpace === 'repo' && state.activeLeftTab === 'swarm')
@@ -942,6 +978,7 @@ export function createV5StreamDock({
   syncFromState({ skipDrain: true })
 
   function destroy() {
+    cancelPendingStateSync()
     win?.removeEventListener?.('xuzhang:v5-state-sync', handleStateSync)
     win?.removeEventListener?.('xuzhang:canvas-focus', handleCanvasOrSpaceChange)
     win?.removeEventListener?.('xuzhang:preview-space-change', handleCanvasOrSpaceChange)

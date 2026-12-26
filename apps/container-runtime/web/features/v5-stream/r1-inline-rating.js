@@ -49,6 +49,7 @@ export function createR1InlineRating({
   let queueEmpty = true
   let collapseTimer = null
   let submitting = false
+  let lastRenderSig = null
 
   function clearCollapseTimer() {
     if (collapseTimer) {
@@ -95,7 +96,12 @@ export function createR1InlineRating({
 
   function render() {
     const canShow = engineIdle && queueEmpty && phase !== 'hidden'
-    slot.dataset.ratingPhase = canShow ? phase : 'hidden'
+    const effectivePhase = canShow ? phase : 'hidden'
+    const nextSig = `${effectivePhase}|${canShow ? (score ?? '') : ''}|${canShow && hasNote ? '1' : '0'}`
+    if (nextSig === lastRenderSig) return
+    lastRenderSig = nextSig
+
+    slot.dataset.ratingPhase = effectivePhase
     slot.classList.toggle('is-gone', !canShow)
     slot.replaceChildren()
 
@@ -345,6 +351,7 @@ export function createR1InlineRating({
   win?.addEventListener?.('xuzhang:trigger-inline-rating', handleWindowTrigger)
 
   function destroy() {
+    lastRenderSig = null
     clearCollapseTimer()
     win?.removeEventListener?.('xuzhang:trigger-inline-rating', handleWindowTrigger)
   }
