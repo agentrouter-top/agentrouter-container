@@ -22,6 +22,7 @@ export function createC3Composer({
   onEscape = null,
   onFilesPicked = null,
   onRemoveFile = null,
+  onClearQuote = null,
   onInputChange = null,
 } = {}) {
   const d = getDocument(doc)
@@ -30,10 +31,12 @@ export function createC3Composer({
   mountEl.classList.add('v5-c3-composer-host')
 
   const pill = createEl(d, 'div', 'v5-c3-pill')
+  const quoteSlot = createEl(d, 'div', 'v5-c3-quote-slot hidden')
   const attStrip = createEl(d, 'div', 'v5-c3-attachments hidden')
   const row = createEl(d, 'div', 'v5-c3-row')
 
   const input = createEl(d, 'textarea', 'v5-c3-input')
+  input.id = 'v5-c3-input'
   input.rows = 1
   input.autocomplete = 'off'
   input.placeholder = DEFAULT_C3_PLACEHOLDER
@@ -59,12 +62,13 @@ export function createC3Composer({
   orbBtn.append(stopSquare, sendArrow)
 
   row.append(input, clipLabel, orbBtn)
-  pill.append(attStrip, row)
+  pill.append(quoteSlot, attStrip, row)
   mountEl.replaceChildren(pill)
 
   let isRunning = false
   let isDisabled = false
   let pendingFiles = []
+  let activeQuote = null
   let customPlaceholder = null
   let ratingFollowup = false
 
@@ -110,6 +114,59 @@ export function createC3Composer({
     } else {
       input.placeholder = isRunning ? RUNNING_C3_PLACEHOLDER : DEFAULT_C3_PLACEHOLDER
     }
+  }
+
+  function renderQuote(quote = null) {
+    const valid = Boolean(
+      quote &&
+        typeof quote === 'object' &&
+        (quote.selectedText || quote.filename || quote.sectionTitle || quote.moduleId),
+    )
+    activeQuote = valid ? quote : null
+    quoteSlot.replaceChildren()
+    if (!activeQuote) {
+      quoteSlot.classList.add('hidden')
+      return
+    }
+    quoteSlot.classList.remove('hidden')
+
+    const chip = createEl(d, 'div', 'v5-c3-quote-chip')
+    const mark = createEl(d, 'span', 'v5-c3-quote-mark', '❝')
+    mark.setAttribute('aria-hidden', 'true')
+
+    const filename = String(activeQuote.filename || '').trim()
+    const sectionTitle = String(activeQuote.sectionTitle || '').trim()
+    const rawExcerpt = String(activeQuote.selectedText || '').replace(/\s+/g, ' ').trim()
+    const excerptChars = Array.from(rawExcerpt)
+    const excerpt =
+      excerptChars.length > 52 ? `${excerptChars.slice(0, 51).join('').trimEnd()}…` : rawExcerpt
+
+    const docLabel = filename ? `《${filename}》` : sectionTitle ? `《${sectionTitle}》` : ''
+    let summaryText = ''
+    if (docLabel && excerpt) {
+      summaryText = `${docLabel} · "${excerpt}"`
+    } else if (docLabel && sectionTitle && sectionTitle !== filename) {
+      summaryText = `${docLabel} · ${sectionTitle}`
+    } else if (docLabel) {
+      summaryText = docLabel
+    } else {
+      summaryText = `"${excerpt}"`
+    }
+
+    const txt = createEl(d, 'span', 'v5-c3-quote-text', summaryText)
+    txt.title = summaryText
+
+    const rmBtn = createEl(d, 'button', 'v5-c3-quote-rm', '×')
+    rmBtn.type = 'button'
+    rmBtn.setAttribute('aria-label', '取消引用')
+    rmBtn.title = '取消引用'
+    rmBtn.addEventListener('click', () => {
+      renderQuote(null)
+      onClearQuote?.()
+    })
+
+    chip.append(mark, txt, rmBtn)
+    quoteSlot.appendChild(chip)
   }
 
   function renderAttachments(files = []) {
@@ -175,6 +232,16 @@ export function createC3Composer({
     }
   })
 
+  input.addEventListener('paste', (e) => {
+    if (isDisabled) return
+    const rawFiles = e?.clipboardData?.files
+    const picked = rawFiles && rawFiles.length > 0 ? Array.from(rawFiles) : []
+    if (picked.length > 0) {
+      e.preventDefault?.()
+      onFilesPicked?.(picked)
+    }
+  })
+
   fileInput.addEventListener('change', (e) => {
     const picked = Array.from(e.target?.files || [])
     if (e.target) e.target.value = ''
@@ -198,12 +265,16 @@ export function createC3Composer({
     placeholder = undefined,
     followup = ratingFollowup,
     files = undefined,
+    quote = undefined,
   } = {}) {
     isRunning = Boolean(running)
     isDisabled = Boolean(disabled)
     ratingFollowup = Boolean(followup)
     if (placeholder !== undefined) {
       customPlaceholder = placeholder || null
+    }
+    if (quote !== undefined) {
+      renderQuote(quote)
     }
     if (files !== undefined) {
       renderAttachments(files)
@@ -226,6 +297,7 @@ export function createC3Composer({
     },
     getOrbMode: () => orbBtn.dataset.orbMode,
     renderAttachments,
+    renderQuote,
     destroy: () => mountEl.replaceChildren(),
   }
 }

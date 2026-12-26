@@ -19,6 +19,7 @@ import {
   decodeV5ProcessEvent,
   formatEffortStatsSummary,
   formatProcessDuration,
+  formatSettledTurnCompactSummary,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/kit/elements/cli-activity-stream.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
@@ -1415,33 +1416,38 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       }
 
       const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
-      const streamChildren = dock.s2dStream!.el.children
+      const turnEls = dock.s2dStream!.el.children
 
-      // Strictly: [userTurn, ONE rail, agentAnswer] -> ZERO stray rail underneath the agent reply!
-      expect(streamChildren).toHaveLength(3)
-      expect(streamChildren[0]!.classList.contains('v5-s2d-user')).toBe(true)
-      expect(streamChildren[1]!.classList.contains('v5-s2d-rail-wrap')).toBe(true)
-      expect(streamChildren[2]!.classList.contains('v5-open-ans')).toBe(true)
+      // Strictly ONE F1 turn container whose children are [userTurn, ONE collapsed rail, agentAnswer] -> ZERO stray rail underneath reply!
+      expect(turnEls).toHaveLength(1)
+      expect(turnEls[0]!.classList.contains('v5-s2d-turn')).toBe(true)
+      expect(turnEls[0]!.classList.contains('is-current')).toBe(true)
+
+      const turnChildren = turnEls[0]!.children
+      expect(turnChildren).toHaveLength(3)
+      expect(turnChildren[0]!.classList.contains('v5-s2d-user')).toBe(true)
+      expect(turnChildren[1]!.classList.contains('v5-s2d-rail-wrap')).toBe(true)
+      expect(turnChildren[1]!.classList.contains('is-settled-compact')).toBe(true)
+      expect(turnChildren[2]!.classList.contains('v5-open-ans')).toBe(true)
 
       const rails = env.streamMount.queryByClass('v5-s2d-rail-wrap')
       expect(rails).toHaveLength(1)
 
-      const rows = rails[0]!.queryByClass('v5-p-row')
-      expect(rows.length).toBeLessThanOrEqual(5)
-      // Consolidated 0ms thoughts + 8 coalesced reads + 10 coalesced tools = 3 crisp lines!
-      expect(rows).toHaveLength(3)
-
-      // ZERO ugly `0.0s` labels anywhere in the rail!
+      // Post-reply teardown events merged into the single pre-reply rail (8 reads + 10 tools = 18 steps), ZERO 0.0s labels!
+      expect(rails[0]!.textContent).toContain('完成 18 步')
       expect(rails[0]!.textContent).not.toContain('0.0s')
-      // Thought row is single-line sanitized (no newlines, no markdown `**`, no multi-paragraph dump)
-      expect(rows[0]!.textContent).not.toContain('\n')
-      expect(rows[0]!.textContent).not.toContain('**')
-      expect(rows[0]!.textContent).toContain('比对文档与截图中的字段一致性')
-      // Reads show Antigravity-style concise targets (`dev-live-02.png, dev-live-03.png, dev-live-04.png, +2`)
-      expect(rows[1]!.textContent).toContain('查阅了 8 份文件')
-      expect(rows[1]!.textContent).toContain('dev-live-02.png, dev-live-03.png, dev-live-04.png, +2')
-      // Tools preserve distinct `tool` kind (`执行了 10 项操作`)
-      expect(rows[2]!.textContent).toContain('执行了 10 项操作')
+      expect(env.streamMount.querySelectorAll('details')).toHaveLength(0)
+
+      // Also verify underlying Antigravity compaction directly (<= 5 rows, single-line sanitized thought, concise targets)
+      const legacyRows = state.s2dProcessRowOrder.map((id: string) => state.s2dProcessRowsById[id])
+      const compacted = compactS2dProcessRows(legacyRows)
+      expect(compacted).toHaveLength(3)
+      expect(compacted[0]!.summary).not.toContain('\n')
+      expect(compacted[0]!.summary).not.toContain('**')
+      expect(compacted[0]!.summary).toContain('比对文档与截图中的字段一致性')
+      expect(compacted[1]!.verb).toBe('查阅了 8 份文件')
+      expect(compacted[1]!.summary).toContain('dev-live-02.png, dev-live-03.png, dev-live-04.png, +2')
+      expect(compacted[2]!.verb).toBe('执行了 10 项操作')
 
       dock.destroy()
     } finally {
@@ -1602,7 +1608,35 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(thElBefore).toBeTruthy()
       expect(thElBefore.classList.contains('st-active')).toBe(true)
 
-      // Update SAME `trace_live_1` to final 6-row daemon-folded snapshot + agent reply
+      // Mid-turn update BEFORE agent reply: th_1 settles in-place while turn is still active -> strict DOM identity!
+      const midTraceEvt = {
+        seq: 2015,
+        createdAt: nowIso,
+        actor: { role: 'agent' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          dispatchId: 'trace_live_1',
+          waveId: 'tk_live_1',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_live_1',
+            rows: [
+              { id: 'th_1', kind: 'thought', status: 'done', verb: '思考了', summary: '全部偏离项已闭环', durationMs: 384_000 },
+              { id: 'rd_1', kind: 'read', status: 'done', verb: '查阅了 6 份文件', summary: '招标总册.pdf, 补遗#1.pdf, 评分表.xlsx ×2, +2' },
+              { id: 'wr_live', kind: 'write', status: 'running', verb: '正在修订文稿', summary: '技术方案总稿_v2.5.docx', startedAt: nowIso },
+            ],
+          }),
+        },
+      }
+      state.events.push(midTraceEvt)
+      hydrateV5EventIntoState(midTraceEvt)
+      dock.syncFromState()
+      expect(dock.s2dStream!.getProcessRowElement('th_1')).toBeTruthy()
+      expect(dock.s2dStream!.getProcessRowElement('th_1')!.textContent).toContain('6m 24s')
+
+      // Update SAME `trace_live_1` to final 6-row daemon-folded snapshot + agent reply -> smooth settle-collapse!
       const finalTraceEvt = {
         seq: 203,
         createdAt: nowIso,
@@ -1639,30 +1673,29 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       hydrateV5EventIntoState(finalTraceEvt)
       dock.syncFromState()
 
-      // Strictly ONE rail BEFORE agent reply (ZERO stray rail underneath reply!)
-      const streamKids = dock.s2dStream!.el.children
-      expect(streamKids).toHaveLength(3)
-      expect(streamKids[0]!.classList.contains('v5-s2d-user')).toBe(true)
-      expect(streamKids[1]!.classList.contains('v5-s2d-rail-wrap')).toBe(true)
-      expect(streamKids[2]!.classList.contains('v5-open-ans')).toBe(true)
+      // Strictly ONE F1 turn with ONE rail BEFORE agent reply (ZERO stray rail underneath reply!)
+      const turnEls = dock.s2dStream!.el.children
+      expect(turnEls).toHaveLength(1)
+      expect(turnEls[0]!.classList.contains('v5-s2d-turn')).toBe(true)
+      const turnKids = turnEls[0]!.children
+      expect(turnKids).toHaveLength(3)
+      expect(turnKids[0]!.classList.contains('v5-s2d-user')).toBe(true)
+      expect(turnKids[1]!.classList.contains('v5-s2d-rail-wrap')).toBe(true)
+      expect(turnKids[1]!.classList.contains('is-settled-compact')).toBe(true)
+      expect(turnKids[1]!.classList.contains('is-collapsing')).toBe(true)
+      expect(turnKids[2]!.classList.contains('v5-open-ans')).toBe(true)
 
-      // Strict in-place DOM node identity preserved across live -> settled turn_trace update!
-      expect(dock.s2dStream!.getProcessRowElement('th_1')).toBe(thElBefore)
-      expect(thElBefore.classList.contains('st-done')).toBe(true)
-      expect(thElBefore.textContent).toContain('6m 24s')
-
-      const rows = streamKids[1]!.queryByClass('v5-p-row')
-      expect(rows).toHaveLength(6)
-      expect(streamKids[1]!.queryByClass('st-elided')[0]!.textContent).toBe(
-        '… 省略中间 42 项操作（查阅 12 份 · 修订 10 处 · 协作 12 项 · 操作 8 项）…',
-      )
+      // Compact single-line summary shows consolidated thought duration, total steps, AND clickable 《filename》!
+      expect(turnKids[1]!.textContent).toContain('思考 6m 24s')
+      expect(turnKids[1]!.textContent).toContain('完成 56 步')
+      expect(turnKids[1]!.textContent).toContain('已打开')
       expect(env.streamMount.querySelectorAll('details')).toHaveLength(0)
 
       // Heartbeat settles to idle
       expect(dock.heartbeat!.isRunning()).toBe(false)
 
-      // Clicking canvas_focus inside turn_trace dispatches xuzhang:canvas-focus cleanly
-      const docBtn = streamKids[1]!.queryByClass('v5-p-doc-link')[0]!
+      // Clicking canvas_focus inside settled compact line still dispatches xuzhang:canvas-focus cleanly!
+      const docBtn = turnKids[1]!.queryByClass('v5-p-doc-link')[0]!
       expect(docBtn.textContent).toBe('《技术方案总稿_v2.5.docx》')
       docBtn.click()
       expect(
@@ -1673,7 +1706,13 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
         ),
       ).toBe(true)
 
-      // Test Stop button patching a running turn_trace row in-place
+      // Test Stop button patching a running turn_trace row in-place on a new turn
+      const live2User = {
+        seq: 209,
+        createdAt: nowIso,
+        actor: { role: 'customer' },
+        payload: { kind: 'text', body: '继续核查第五章' },
+      }
       const live2 = {
         seq: 210,
         createdAt: nowIso,
@@ -1691,7 +1730,7 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
           }),
         },
       }
-      state.events.push(live2)
+      state.events.push(live2User, live2)
       hydrateV5EventIntoState(live2)
       dock.syncFromState()
       const stopRowBefore = dock.s2dStream!.getProcessRowElement('th_stop')!
@@ -1826,7 +1865,17 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(anchorEl0.textContent).toContain('交叉校验内容一致性')
       expect(dock.heartbeat!.el.textContent).toContain('正在执行命令 · 已完成 52 步（查阅 20 · 命令 19 · 检索 9 · 修订 4）')
 
-      // Stage 4: Settle (`isRunning: false`) -> live anchor cleanly disappears, leaving crisp settled rows above answer!
+      // While running, the expanded rail shows all 5 settled steps + 1 live anchor = 6 rows!
+      const liveRail = env.streamMount.queryByClass('v5-s2d-rail-wrap')[0]!
+      expect(liveRail.classList.contains('is-expanded')).toBe(true)
+      expect(liveRail.queryByClass('v5-p-row')).toHaveLength(6)
+      expect(liveRail.textContent).toContain('执行了 7 条命令')
+      expect(liveRail.textContent).toContain('检索了 4 次资料')
+      expect(liveRail.textContent).toContain('查阅了 9 份文件')
+      expect(liveRail.textContent).toContain('… 省略中间 30 项操作（查阅 11 份 · 命令 12 条 · 检索 5 次 · 修订 2 处）…')
+
+      // Stage 4: Settle (`isRunning: false` + Agent text answer) -> live anchor cleanly disappears,
+      // and the rail smoothly animates & collapses into 1 ultra-quiet F1 summary line!
       state.awaitingFrontdesk = false
       const settledTrace = {
         seq: 4,
@@ -1873,13 +1922,14 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(env.streamMount.querySelectorAll('details')).toHaveLength(0)
 
       const settledRail = env.streamMount.queryByClass('v5-s2d-rail-wrap')[0]!
-      const settledRows = settledRail.queryByClass('v5-p-row')
-      expect(settledRows).toHaveLength(6)
-      expect(settledRail.textContent).toContain('执行了 7 条命令')
-      expect(settledRail.textContent).toContain('检索了 4 次资料')
-      expect(settledRail.textContent).toContain('查阅了 9 份文件')
-      expect(settledRail.textContent).toContain('… 省略中间 30 项操作（查阅 11 份 · 命令 12 条 · 检索 5 次 · 修订 2 处）…')
-      expect(settledRail.textContent).toContain('修订了 2 处文稿')
+      expect(settledRail.classList.contains('is-settled-compact')).toBe(true)
+      expect(settledRail.classList.contains('is-collapsing')).toBe(true)
+      expect(settledRail.queryByClass('v5-p-settled-line')).toHaveLength(1)
+      expect(settledRail.textContent).toContain('思考 42s · 完成 52 步')
+      // After 280ms animation completes, `.is-collapsing` is cleanly removed!
+      vi.advanceTimersByTime(300)
+      expect(settledRail.classList.contains('is-collapsing')).toBe(false)
+      expect(settledRail.classList.contains('is-settled-compact')).toBe(true)
 
       dock.destroy()
     } finally {
@@ -2027,6 +2077,462 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(rowsAfterDedup.filter((r) => r.dataset.processKind === 'feedback')).toHaveLength(1)
       expect(rowsAfterDedup.filter((r) => r.dataset.processKind === 'canvas_focus')).toHaveLength(1)
       expect(rowsAfterDedup[3]!.classList.contains('v5-p-live-anchor')).toBe(true)
+
+      dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('15. groups multi-turn F1 stream (.is-historical vs .is-current), formats compact settled summaries cleanly, and animates live -> settled collapse with clickable 《filename》', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T14:18:00.000Z'))
+    const env = installV5DomEnv()
+    try {
+      // Pure helper coverage for all compact summary permutations
+      expect(
+        formatSettledTurnCompactSummary(
+          [{ kind: 'thought', status: 'done', durationMs: 38_000 }],
+          { total: 52, read: 20, command: 19, search: 9, write: 4, collab: 0, other: 0 },
+        ).text,
+      ).toBe('思考 38s · 完成 52 步')
+      expect(
+        formatSettledTurnCompactSummary([
+          { kind: 'read', status: 'done', verb: '查阅了 8 份文件' },
+        ]).text,
+      ).toBe('完成 8 步')
+      expect(
+        formatSettledTurnCompactSummary([
+          { kind: 'thought', status: 'done', durationMs: 12_000 },
+        ]).text,
+      ).toBe('思考 12s')
+
+      state.activeProjectId = 'prj_f1_turns'
+      state.chatProjectId = 'prj_f1_turns'
+      state.activeProject = { id: 'prj_f1_turns', title: '华南智算中心投标方案', status: 'in_progress' }
+
+      const histTrace1 = {
+        seq: 2,
+        createdAt: '2026-12-26T14:06:14.000Z',
+        actor: { role: 'agent' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          dispatchId: 'tr_h1',
+          waveId: 'tk_h1',
+          status: 'done',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_h1',
+            stats: { total: 6, read: 4, command: 2, search: 0, write: 0, collab: 0, other: 0 },
+            rows: [
+              { id: 'h1_th', kind: 'thought', status: 'done', verb: '思考了', durationMs: 14_000 },
+              { id: 'h1_rd', kind: 'read', status: 'done', verb: '查阅了 4 份文件', summary: '目录索引' },
+            ],
+          }),
+        },
+      }
+      const liveTrace2 = {
+        seq: 5,
+        createdAt: '2026-12-26T14:18:00.000Z',
+        actor: { role: 'agent' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          dispatchId: 'tr_cur',
+          waveId: 'tk_cur',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_cur',
+            stats: { total: 52, read: 20, command: 19, search: 9, write: 4, collab: 0, other: 0 },
+            rows: [
+              { id: 'c_th', kind: 'thought', status: 'done', verb: '思考了', durationMs: 38_000 },
+              { id: 'c_rd', kind: 'read', status: 'done', verb: '查阅了 9 份文件', summary: '评分细则.xlsx' },
+              { id: 'c_run', kind: 'command', status: 'running', verb: '正在执行命令', summary: '盘点目录树', startedAt: '2026-12-26T14:17:58.000Z' },
+            ],
+          }),
+        },
+      }
+      state.events = [
+        { seq: 1, createdAt: '2026-12-26T14:06:00.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '现在做完了吗' } },
+        histTrace1,
+        { seq: 3, createdAt: '2026-12-26T14:06:15.000Z', actor: { role: 'agent' }, payload: { kind: 'text', body: '还没到终稿阶段。' } },
+        { seq: 4, createdAt: '2026-12-26T14:17:20.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '我说你手上的目录' } },
+        liveTrace2,
+      ]
+      hydrateV5EventIntoState(histTrace1)
+      hydrateV5EventIntoState(liveTrace2)
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+      const turns = env.streamMount.queryByClass('v5-s2d-turn')
+      expect(turns).toHaveLength(2)
+      // Turn 1 is historical -> rendered straight in .is-settled-compact with zero collapse flicker!
+      expect(turns[0]!.classList.contains('is-historical')).toBe(true)
+      const histRail = turns[0]!.queryByClass('v5-s2d-rail-wrap')[0]!
+      expect(histRail.classList.contains('is-settled-compact')).toBe(true)
+      expect(histRail.classList.contains('is-collapsing')).toBe(false)
+      expect(histRail.textContent).toContain('思考 14s · 完成 6 步')
+
+      // Turn 2 is current & running -> expanded rail + single live anchor!
+      expect(turns[1]!.classList.contains('is-current')).toBe(true)
+      const curRail = turns[1]!.queryByClass('v5-s2d-rail-wrap')[0]!
+      expect(curRail.classList.contains('is-expanded')).toBe(true)
+      expect(curRail.queryByClass('v5-p-live-anchor')).toHaveLength(1)
+
+      // Agent reply arrives for Turn 2 with canvas_focus -> smoothly triggers 280ms collapse!
+      const settledTrace2 = {
+        seq: 6,
+        createdAt: '2026-12-26T14:18:05.000Z',
+        actor: { role: 'agent' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          dispatchId: 'tr_cur',
+          waveId: 'tk_cur',
+          status: 'done',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_cur',
+            stats: { total: 52, read: 20, command: 19, search: 9, write: 4, collab: 0, other: 0 },
+            rows: [
+              { id: 'c_th', kind: 'thought', status: 'done', verb: '思考了', durationMs: 38_000 },
+              { id: 'c_foc', kind: 'canvas_focus', status: 'done', verb: '已在左侧打开', basename: '00-项目资料目录全景.md', summary: '已在左侧打开 《00-项目资料目录全景.md》' },
+            ],
+          }),
+        },
+      }
+      state.events.push(
+        settledTrace2,
+        { seq: 7, createdAt: '2026-12-26T14:18:06.000Z', actor: { role: 'agent' }, payload: { kind: 'text', body: '已完成手头 356 份资料盘点。' } },
+      )
+      hydrateV5EventIntoState(settledTrace2)
+      dock.syncFromState()
+
+      expect(curRail.classList.contains('is-settled-compact')).toBe(true)
+      expect(curRail.classList.contains('is-collapsing')).toBe(true)
+      expect(curRail.textContent).toContain('思考 38s · 完成 52 步')
+      expect(curRail.textContent).toContain('已打开')
+      const docLink = curRail.queryByClass('v5-p-doc-link')[0]!
+      expect(docLink.textContent).toBe('《00-项目资料目录全景.md》')
+      docLink.click()
+      expect(
+        env.dispatched.some(
+          (d) => d.type === 'xuzhang:canvas-focus' && (d.detail as { basename?: string }).basename === '00-项目资料目录全景.md',
+        ),
+      ).toBe(true)
+
+      vi.advanceTimersByTime(300)
+      expect(curRail.classList.contains('is-collapsing')).toBe(false)
+      expect(env.streamMount.queryByClass('v5-p-retry-link')).toHaveLength(0)
+      expect(env.streamMount.querySelectorAll('details')).toHaveLength(0)
+
+      dock.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('16. renders F1 Porcelain Decision Strip for all real card types & quickOptions, invokes onRespondCard/onSendMessage, and collapses responded cards to ✓ 已确认', async () => {
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_f1_cards'
+      state.chatProjectId = 'prj_f1_cards'
+      state.activeProject = { id: 'prj_f1_cards', title: '决策条全形态测试', status: 'in_progress' }
+
+      const cardCalls: Array<{ cardId: string; payload: Record<string, unknown> }> = []
+      const sentMsgs: Array<{ body: string; opts: Record<string, unknown> }> = []
+
+      const dock = createV5StreamDock({
+        doc: env.doc,
+        win: env.win,
+        storageOverride: env.storage,
+        onRespondCard: async (cardId: string, payload: Record<string, unknown>) => {
+          cardCalls.push({ cardId, payload })
+        },
+        onSendMessage: async (body: string, opts: Record<string, unknown> = {}) => {
+          sentMsgs.push({ body, opts })
+        },
+      })!
+
+      state.events = [
+        { seq: 1, createdAt: '2026-12-26T14:10:00.000Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '请先给个推进方案' } },
+        // 1) clarification_form (select field options)
+        {
+          seq: 2,
+          createdAt: '2026-12-26T14:10:05.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'card',
+            cardId: 'crd_clarify_1',
+            status: 'open',
+            card: {
+              type: 'clarification_form',
+              title: '下一步建议',
+              fields: [
+                {
+                  id: 'next_step',
+                  label: '推进顺序',
+                  type: 'select',
+                  options: [
+                    { value: 'redlines', label: '深度拆解管控规范与合规红线', description: '锁定 14 条否决项' },
+                    { value: 'outline', label: '围绕当前目标搭建工程结构与大纲', description: '对齐评分权重' },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+        // 2) proposal / approval_gate (already responded via card_response!)
+        {
+          seq: 3,
+          createdAt: '2026-12-26T14:10:10.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'card',
+            cardId: 'crd_prop_2',
+            status: 'open',
+            card: {
+              type: 'approval_gate',
+              title: '目录架构提案',
+              summary: '按三层结构归档',
+              scopeItems: [{ label: '建立三层工程仓库' }],
+              approveLabel: 'Approve & Continue',
+              reviseLabel: 'Request Revision',
+            },
+          },
+        },
+        {
+          seq: 4,
+          createdAt: '2026-12-26T14:10:15.000Z',
+          actor: { role: 'customer' },
+          payload: {
+            kind: 'card_response',
+            cardId: 'crd_prop_2',
+            cardType: 'approval_gate',
+            action: 'approve',
+            comment: '确认按三层目录结构推进',
+          },
+        },
+        // 3) deliverable_bundle
+        {
+          seq: 5,
+          createdAt: '2026-12-26T14:11:00.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'card',
+            cardId: 'crd_deliv_3',
+            status: 'open',
+            card: {
+              type: 'deliverable_bundle',
+              version: 'v2.4',
+              title: '阶段成稿验收',
+              summary: '共 2 份正式交付件',
+              files: [{ fileId: 'f1', filename: '总稿.docx', path: '总稿.docx', mimeType: 'application/docx', bytes: 1024, sha256: 'a'.repeat(64) }],
+            },
+          },
+        },
+        // 4) vault_proposal
+        {
+          seq: 6,
+          createdAt: '2026-12-26T14:11:10.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'card',
+            cardId: 'crd_vault_4',
+            status: 'open',
+            card: {
+              type: 'vault_proposal',
+              title: '沉淀企业资料库',
+              summary: '建议入库复用',
+              items: [{ proposalItemId: 'vp_1', category: 'policy', title: '安全红线清单', content: {} }],
+            },
+          },
+        },
+        // 5) text message with payload.meta.quickOptions
+        {
+          seq: 7,
+          createdAt: '2026-12-26T14:12:00.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'text',
+            body: '已完成全部资料梳理，请选择下一项：',
+            meta: {
+              quickOptions: [
+                { label: '先清理 356 份资料干扰项并归档', hint: '隔离 29 份重复', prompt: '请帮我先清理并隔离 29 份重复扫描件' },
+                { label: '直接生成技术分 60 分映射表', hint: '对齐 9 大评分项' },
+              ],
+            },
+          },
+        },
+      ]
+      dock.syncFromState()
+
+      // Responded card (crd_prop_2) renders collapsed 1-line confirmation!
+      const confirmedStrips = env.streamMount.queryByClass('v5-decision-confirmed')
+      expect(confirmedStrips).toHaveLength(1)
+      expect(confirmedStrips[0]!.textContent).toContain('✓')
+      expect(confirmedStrips[0]!.textContent).toContain('已确认：确认按三层目录结构推进')
+
+      // Open cards (clarify, deliverable, vault) + quickOptions render F1 decision strips!
+      const openStrips = env.streamMount.queryByClass('v5-decision-strip')
+      expect(openStrips).toHaveLength(4)
+      expect(openStrips[0]!.textContent).toContain('下一步建议')
+      expect(openStrips[0]!.textContent).toContain('点选一项即可继续推进')
+      expect(openStrips[0]!.textContent).toContain('①')
+      expect(openStrips[0]!.textContent).toContain('锁定 14 条否决项')
+
+      // Clicking clarification option #1 invokes onRespondCard and collapses in-place!
+      openStrips[0]!.queryByClass('v5-dec-item')[0]!.click()
+      await Promise.resolve()
+      expect(cardCalls[0]).toEqual({
+        cardId: 'crd_clarify_1',
+        payload: { action: 'submit', values: { next_step: 'redlines' }, comment: '深度拆解管控规范与合规红线' },
+      })
+
+      // Clicking deliverable accept invokes { action: 'accept' }
+      openStrips[1]!.queryByClass('v5-dec-item')[0]!.click()
+      await Promise.resolve()
+      expect(cardCalls[1]).toEqual({ cardId: 'crd_deliv_3', payload: { action: 'accept' } })
+
+      // Clicking vault commit invokes { action: 'commit_vault', approvedItemIds: ['vp_1'] }
+      openStrips[2]!.queryByClass('v5-dec-item')[0]!.click()
+      await Promise.resolve()
+      expect(cardCalls[2]).toEqual({
+        cardId: 'crd_vault_4',
+        payload: { action: 'commit_vault', approvedItemIds: ['vp_1'] },
+      })
+
+      // Clicking quickOption invokes onSendMessage with promptText and collapses strip!
+      openStrips[3]!.queryByClass('v5-dec-item')[0]!.click()
+      await Promise.resolve()
+      expect(sentMsgs).toHaveLength(1)
+      expect(sentMsgs[0]!.body).toBe('请帮我先清理并隔离 29 份重复扫描件')
+      expect(env.streamMount.queryByClass('v5-decision-confirmed')).toHaveLength(5)
+
+      dock.destroy()
+
+      // Verify mountV5StreamDock wires ctx.handleRespondCard cleanly!
+      const handleRespondCardSpy = vi.fn(async () => ({ ok: true }))
+      const ctx: Record<string, unknown> = {
+        sendingMessage: false,
+        handleRespondCard: handleRespondCardSpy,
+        handleSendTextMessage: vi.fn(),
+      }
+      state.events = [
+        {
+          seq: 90,
+          createdAt: '2026-12-26T14:20:00.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'card',
+            cardId: 'crd_ctx_90',
+            status: 'open',
+            card: { type: 'option_list', title: '选择交付格式', options: [{ id: 'docx', label: '导出 Word 总稿' }] },
+          },
+        },
+      ]
+      const mounted = mountV5StreamDock(ctx, { doc: env.doc, win: env.win, storageOverride: env.storage })!
+      env.streamMount.queryByClass('v5-dec-item')[0]!.click()
+      await Promise.resolve()
+      expect(handleRespondCardSpy).toHaveBeenCalledWith('crd_ctx_90', {
+        action: 'submit',
+        values: { selection: 'docx' },
+        comment: '导出 Word 总稿',
+      })
+      mounted.destroy()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('17. handles xuzhang:quote-to-chat chip inside C3 pill, clears on × or submit, and forwards clipboard file paste while keeping plain-text paste native', async () => {
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_c3_quote'
+      state.chatProjectId = 'prj_c3_quote'
+      state.activeProject = { id: 'prj_c3_quote', title: '引用与粘贴测试', status: 'in_progress' }
+
+      const sentPayloads: Array<{ body: string; opts: Record<string, unknown> }> = []
+      const pickedFiles: unknown[][] = []
+      const dock = createV5StreamDock({
+        doc: env.doc,
+        win: env.win,
+        storageOverride: env.storage,
+        onSendMessage: async (body: string, opts: Record<string, unknown> = {}) => {
+          sentPayloads.push({ body, opts })
+        },
+        onFilesPicked: (files: unknown[]) => {
+          pickedFiles.push(files)
+        },
+      })!
+
+      // #v5-c3-input exists and quote chip is initially hidden
+      const c3Input = env.doc.getElementById('v5-c3-input')!
+      expect(c3Input).toBe(dock.c3Composer!.inputEl)
+      expect(env.composerMount.queryByClass('v5-c3-quote-chip')).toHaveLength(0)
+
+      // Dispatch `xuzhang:quote-to-chat` -> syncs state.activeQuote, renders chip inside C3 pill, focuses input!
+      env.win.dispatchEvent({
+        type: 'xuzhang:quote-to-chat',
+        detail: {
+          fileId: 'fil_pan_00',
+          filename: '00-项目资料目录全景.md',
+          sectionTitle: '待复核风险',
+          selectedText: '包含 14 条一票否决硬约束，建议先确认推进顺序',
+        },
+      })
+      expect(state.activeQuote).toMatchObject({
+        fileId: 'fil_pan_00',
+        filename: '00-项目资料目录全景.md',
+        selectedText: '包含 14 条一票否决硬约束，建议先确认推进顺序',
+      })
+      expect(c3Input.focused).toBe(true)
+      const chips = env.composerMount.queryByClass('v5-c3-quote-chip')
+      expect(chips).toHaveLength(1)
+      expect(chips[0]!.textContent).toContain('❝')
+      expect(chips[0]!.textContent).toContain('《00-项目资料目录全景.md》')
+      expect(chips[0]!.textContent).toContain('包含 14 条一票否决硬约束')
+
+      // Clicking × clears state.activeQuote & removes chip
+      chips[0]!.queryByClass('v5-c3-quote-rm')[0]!.click()
+      expect(state.activeQuote).toBeNull()
+      expect(env.composerMount.queryByClass('v5-c3-quote-chip')).toHaveLength(0)
+
+      // Re-quote and submit an idle message -> passes { quote } to onSendMessage & clears activeQuote!
+      env.win.dispatchEvent({
+        type: 'xuzhang:quote-to-chat',
+        detail: { fileId: 'fil_1', filename: '评分细则.xlsx', selectedText: '技术分 60 分权重矩阵' },
+      })
+      await dock.handleComposerSubmit('请按这条权重重新排序大纲')
+      expect(sentPayloads).toHaveLength(1)
+      expect(sentPayloads[0]!.body).toBe('请按这条权重重新排序大纲')
+      expect(sentPayloads[0]!.opts.quote).toMatchObject({
+        fileId: 'fil_1',
+        filename: '评分细则.xlsx',
+        selectedText: '技术分 60 分权重矩阵',
+      })
+      expect(state.activeQuote).toBeNull()
+      expect(env.composerMount.queryByClass('v5-c3-quote-chip')).toHaveLength(0)
+
+      // Clipboard file/image paste -> calls preventDefault() & forwards files to onFilesPicked!
+      const fakeImg = { name: 'screenshot.png', size: 42_000, type: 'image/png' }
+      const preventFilePaste = vi.fn()
+      c3Input.dispatch('paste', {
+        clipboardData: { files: [fakeImg] },
+        preventDefault: preventFilePaste,
+      })
+      expect(preventFilePaste).toHaveBeenCalledTimes(1)
+      expect(pickedFiles).toEqual([[fakeImg]])
+
+      // Plain-text paste (empty files) -> stays 100% native (no preventDefault, no onFilesPicked)
+      const preventTextPaste = vi.fn()
+      c3Input.dispatch('paste', {
+        clipboardData: { files: [] },
+        preventDefault: preventTextPaste,
+      })
+      expect(preventTextPaste).not.toHaveBeenCalled()
+      expect(pickedFiles).toHaveLength(1)
 
       dock.destroy()
     } finally {

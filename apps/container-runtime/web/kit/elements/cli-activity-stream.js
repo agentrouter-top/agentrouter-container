@@ -217,6 +217,78 @@ export function formatEffortStatsSummary(stats) {
   return parts.length > 0 ? `已完成 ${s.total} 步（${parts.join(' · ')}）` : `已完成 ${s.total} 步`
 }
 
+function inferSettledRowStepCount(row) {
+  if (!row || typeof row !== 'object') return 0
+  if (row.elided || row.kind === 'elided') {
+    const n = Number(row.elidedCount)
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+  }
+  if (row.kind === 'thought' || row.status === 'failed') return 0
+  const rawCount = Number(row.rawCount)
+  if (Number.isFinite(rawCount) && rawCount > 0) return Math.floor(rawCount)
+  const verbMatch = String(row.verb || '').match(/(\d+)\s*(?:份|条|次|处|项|位|步)/)
+  if (verbMatch) {
+    const parsed = Number(verbMatch[1])
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed)
+  }
+  return 1
+}
+
+/**
+ * Format an ultra-quiet single-line F1 settled trace summary for a completed or historical turn.
+ * Examples:
+ *   - "思考 38s · 完成 52 步"
+ *   - "完成 8 步"
+ *   - "思考 12s"
+ */
+export function formatSettledTurnCompactSummary(rows, stats = null) {
+  const list = Array.isArray(rows) ? rows.filter(Boolean) : []
+  const normStats = normalizeTurnTraceStats(stats)
+
+  let thoughtMs = 0
+  let derivedSteps = 0
+  let focusRow = null
+  const failedRows = []
+
+  for (const row of list) {
+    if (row.status === 'failed') {
+      failedRows.push(row)
+      continue
+    }
+    if (row.kind === 'thought') {
+      const ms = Number(row.durationMs)
+      if (Number.isFinite(ms) && ms > 0) thoughtMs += ms
+      continue
+    }
+    if (row.kind === 'canvas_focus' && row.status === 'done' && (row.basename || row.canvasView)) {
+      focusRow = row
+    }
+    derivedSteps += inferSettledRowStepCount(row)
+  }
+
+  const stepCount = normStats && normStats.total > 0 ? normStats.total : derivedSteps
+  const thoughtDurText =
+    thoughtMs >= 1000
+      ? formatCliDuration(thoughtMs)
+      : thoughtMs >= 100
+        ? `${(thoughtMs / 1000).toFixed(1)}s`
+        : ''
+
+  const parts = []
+  if (thoughtDurText) parts.push(`思考 ${thoughtDurText}`)
+  if (stepCount > 0) parts.push(`完成 ${stepCount} 步`)
+  const text = parts.join(' · ') || (list.length > failedRows.length ? '已完成思考' : '')
+
+  return {
+    text,
+    thoughtDurText,
+    thoughtMs,
+    stepCount,
+    focusRow,
+    failedRows,
+  }
+}
+
 export function defaultV5ProcessVerb(kind, status) {
   const k = V5_KIND_SET.has(kind) ? kind : 'read'
   const s = V5_STATUS_SET.has(status) ? status : 'running'
