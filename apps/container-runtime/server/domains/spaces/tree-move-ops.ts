@@ -348,12 +348,18 @@ export async function moveProjectNodes(
 
     for (const rf of dedupFiles) {
       const baseName = String(rf.row.filename)
+      if (isPinnedReadmeFile({ filename: baseName, path: joinRelativePath(targetDir, baseName) })) {
+        throw new HttpError(409, 'name_conflict', '根目录 README.md 为固定工程主简报，不可占用或覆盖')
+      }
       if (targetSiblingNames.has(baseName.toLowerCase()) && body.collisionStrategy === 'reject') {
         throw new HttpError(409, 'name_conflict', `目标目录已存在同名文件 "${baseName}"`)
       }
       const finalName = generateUniqueSiblingName(baseName, targetSiblingNames, 'copy', false)
       targetSiblingNames.add(finalName.toLowerCase())
       const nextPath = joinRelativePath(targetDir, finalName)
+      if (isPinnedReadmeFile({ filename: finalName, path: nextPath })) {
+        throw new HttpError(409, 'name_conflict', '根目录 README.md 为固定工程主简报，不可占用或覆盖')
+      }
 
       await client.query(
         `UPDATE sandbox_files
@@ -433,12 +439,100 @@ export async function undoMoveProjectNodes(
     if (projRes.rows[0].purged_at) {
       throw new HttpError(409, 'project_purged', `Project ${project.id} has been purged`)
     }
+    if (project.status === 'cancelled' || project.status === 'completed') {
+      throw new HttpError(409, 'project_closed', `Project ${project.id} is ${project.status}`)
+    }
+    const hideWorking = shouldHideWorkingArea(project, expectedAccess)
 
     const folderEntries = body.undoSnapshot.filter((e) => e.kind === 'folder')
     const fileEntries = body.undoSnapshot.filter((e) => e.kind === 'file')
 
-    const tmpPrefix = `__undo_${randomUUID().slice(0, 8)}_`
+    const folderEntryIds = new Set(folderEntries.map((e) => e.id))
+    const fileEntryIds = new Set(fileEntries.map((e) => e.id))
+
+    const activeFoldersRes = await client.query(
+      `SELECT * FROM project_folders
+       WHERE project_id = $1 AND deleted_at IS NULL AND purged_at IS NULL
+       FOR UPDATE`,
+      [project.id],
+    )
+    const activeFilesRes = await client.query(
+      `SELECT * FROM sandbox_files
+       WHERE project_id = $1 AND deleted_at IS NULL AND purged_at IS NULL
+       FOR UPDATE`,
+      [project.id],
+    )
+    const foldersById = new Map(activeFoldersRes.rows.map((r) => [String(r.id), r]))
+    const filesById = new Map(activeFilesRes.rows.map((r) => [String(r.id), r]))
+
+    const occupiedFolderKeys = new Set<string>()
+    for (const r of activeFoldersRes.rows) {
+      if (folderEntryIds.has(String(r.id))) continue
+      occupiedFolderKeys.add(`${String(r.lifecycle_bucket)}::${String(r.path).toLowerCase()}`)
+    }
+    const occupiedFileKeys = new Set<string>()
+    for (const r of activeFilesRes.rows) {
+      if (fileEntryIds.has(String(r.id))) continue
+      const b = rowEffectiveBucket(r)
+      if (!b) continue
+      occupiedFileKeys.add(`${b}::${normalizePathWithoutAreaPrefix(String(r.path)).toLowerCase()}`)
+    }
+
+    const validatedFolders: Array<{ id: string; prevBucket: LifecycleBucket; cleanPrev: string }> = []
     for (const fe of folderEntries) {
+      if (hideWorking && fe.prevBucket === 'process') {
+        throw new HttpError(403, 'forbidden_bucket', '当前项目模式下不可恢复至过程性材料目录')
+      }
+      const cleanPrev = normalizeFolderPath(fe.prevPath, false)
+      const existing = foldersById.get(fe.id)
+      if (!existing) continue
+      if (
+        hideWorking &&
+        (String(existing.area) === 'working' || String(existing.lifecycle_bucket) === 'process')
+      ) {
+        throw new HttpError(404, 'folder_not_found', `Folder not found: ${fe.id}`)
+      }
+      const key = `${fe.prevBucket}::${cleanPrev.toLowerCase()}`
+      if (occupiedFolderKeys.has(key)) {
+        throw new HttpError(409, 'name_conflict', `原目录位置 "${cleanPrev}" 已被占用，无法撤销`)
+      }
+      occupiedFolderKeys.add(key)
+      validatedFolders.push({ id: fe.id, prevBucket: fe.prevBucket, cleanPrev })
+    }
+
+    const validatedFiles: Array<{
+      id: string
+      prevBucket: LifecycleBucket
+      cleanPrev: string
+      name: string
+    }> = []
+    for (const fe of fileEntries) {
+      if (hideWorking && fe.prevBucket === 'process') {
+        throw new HttpError(403, 'forbidden_bucket', '当前项目模式下不可恢复至过程性材料目录')
+      }
+      const cleanPrev = normalizeFolderPath(fe.prevPath, false)
+      const { name } = splitParentAndName(cleanPrev)
+      if (isPinnedReadmeFile({ filename: name, path: cleanPrev })) {
+        throw new HttpError(409, 'name_conflict', '根目录 README.md 为固定工程主简报，不可占用或覆盖')
+      }
+      const existing = filesById.get(fe.id)
+      if (!existing) continue
+      if (hideWorking && String(existing.area) === 'working') {
+        throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fe.id}`)
+      }
+      if (isPinnedReadmeFile({ filename: String(existing.filename), path: String(existing.path) })) {
+        throw new HttpError(400, 'cannot_move_readme', '工程主简报 README.md 固定置顶，不可移动')
+      }
+      const key = `${fe.prevBucket}::${cleanPrev.toLowerCase()}`
+      if (occupiedFileKeys.has(key)) {
+        throw new HttpError(409, 'name_conflict', `原文件路径 "${cleanPrev}" 已被占用，无法撤销`)
+      }
+      occupiedFileKeys.add(key)
+      validatedFiles.push({ id: fe.id, prevBucket: fe.prevBucket, cleanPrev, name })
+    }
+
+    const tmpPrefix = `__undo_${randomUUID().slice(0, 8)}_`
+    for (const fe of validatedFolders) {
       await client.query(
         `UPDATE project_folders
          SET path = $3, updated_at = NOW()
@@ -448,28 +542,25 @@ export async function undoMoveProjectNodes(
     }
 
     let restoredCount = 0
-    for (const fe of folderEntries) {
-      const cleanPrev = normalizeFolderPath(fe.prevPath, false)
+    for (const fe of validatedFolders) {
       const upd = await client.query(
         `UPDATE project_folders
          SET lifecycle_bucket = $3, path = $4, updated_at = NOW()
          WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL AND purged_at IS NULL`,
-        [fe.id, project.id, fe.prevBucket, cleanPrev],
+        [fe.id, project.id, fe.prevBucket, fe.cleanPrev],
       )
       restoredCount += upd.rowCount ?? 0
     }
 
     const restoredFileIds: string[] = []
     let firstRestored: Record<string, unknown> | null = null
-    for (const fe of fileEntries) {
-      const cleanPrev = normalizeFolderPath(fe.prevPath, false)
-      const { name } = splitParentAndName(cleanPrev)
+    for (const fe of validatedFiles) {
       const upd = await client.query(
         `UPDATE sandbox_files
          SET lifecycle_bucket = $3, path = $4, filename = $5, updated_at = NOW()
          WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL AND purged_at IS NULL
          RETURNING *`,
-        [fe.id, project.id, fe.prevBucket, cleanPrev, name],
+        [fe.id, project.id, fe.prevBucket, fe.cleanPrev, fe.name],
       )
       if (upd.rows[0]) {
         restoredCount += 1

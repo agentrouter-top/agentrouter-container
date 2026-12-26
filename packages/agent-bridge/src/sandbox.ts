@@ -4,7 +4,7 @@
 // and `.ar-sync-state.json` under `<workDir>/prj_<id>/`.
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   BridgeExternalRefFileDescriptor,
@@ -15,7 +15,13 @@ import type {
   SpaceFile,
 } from '@agentrouter-top/container-protocol'
 import { BridgeHttpError, type AgentBridgeClient } from './client.ts'
-import { resolveSafeSandboxPath, safeProjectDirName, sanitizeSegment } from './path-safety.ts'
+import {
+  assertPathSafelyInsideRoot,
+  isPathSafelyInsideRoot,
+  resolveSafeSandboxPath,
+  safeProjectDirName,
+  sanitizeSegment,
+} from './path-safety.ts'
 
 export interface SyncStateFileEntry {
   fileId: string
@@ -166,15 +172,17 @@ async function renameWithRetry(
   }
 }
 
-async function writeFileAtomic(targetPath: string, content: string | Uint8Array): Promise<void> {
+async function writeFileAtomic(targetPath: string, content: string | Uint8Array, containmentRoot?: string): Promise<void> {
+  if (containmentRoot) await assertPathSafelyInsideRoot(containmentRoot, targetPath)
   await mkdir(path.dirname(targetPath), { recursive: true })
+  if (containmentRoot) await assertPathSafelyInsideRoot(containmentRoot, targetPath)
   const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`
   await writeFile(tmpPath, content)
   await renameWithRetry(tmpPath, targetPath, { removeSrcOnFailure: true })
 }
 
 async function writeSyncStateAtomic(projectDir: string, state: ProjectSyncState): Promise<void> {
-  await writeFileAtomic(path.join(projectDir, SYNC_STATE_FILENAME), `${JSON.stringify(state, null, 2)}\n`)
+  await writeFileAtomic(path.join(projectDir, SYNC_STATE_FILENAME), `${JSON.stringify(state, null, 2)}\n`, projectDir)
 }
 
 const syncProjectMutexes = new Map<string, Promise<void>>()
@@ -200,7 +208,8 @@ async function withProjectSyncLock<T>(projectDir: string, fn: () => Promise<T>):
 
 async function localFileExists(filePath: string): Promise<boolean> {
   try {
-    return (await stat(filePath)).isFile()
+    const st = await lstat(filePath)
+    return st.isFile() && !st.isSymbolicLink()
   } catch {
     return false
   }
@@ -236,7 +245,7 @@ async function makeReadOnlyOnPosix(filePath: string): Promise<void> {
 async function pruneEmptyParentDirs(filePath: string, stopRootDir: string): Promise<void> {
   const resolvedStop = path.resolve(stopRootDir)
   let currentDir = path.dirname(path.resolve(filePath))
-  while (isContainedInside(resolvedStop, currentDir)) {
+  while (await isPathSafelyInsideRoot(resolvedStop, currentDir)) {
     try {
       if ((await readdir(currentDir)).length > 0) break
       await rmdir(currentDir)
@@ -247,19 +256,12 @@ async function pruneEmptyParentDirs(filePath: string, stopRootDir: string): Prom
   }
 }
 
-function resolveProjectAreaRoot(
-  projectDir: string,
-  filePath: string,
-  fallbackArea?: string,
-): string | null {
+function resolveProjectAreaRoot(projectDir: string, filePath: string, fallbackArea?: string): string | null {
   for (const area of PROJECT_AREAS) {
     const areaRoot = path.join(projectDir, area)
     if (isContainedInside(areaRoot, filePath)) return areaRoot
   }
-  if (fallbackArea && (PROJECT_AREAS as readonly string[]).includes(fallbackArea)) {
-    return path.join(projectDir, fallbackArea)
-  }
-  return null
+  return fallbackArea && (PROJECT_AREAS as readonly string[]).includes(fallbackArea) ? path.join(projectDir, fallbackArea) : null
 }
 
 function buildProjectFileEntry(
@@ -322,7 +324,7 @@ async function stageCollidingLocalMoves(
       prev.sha256 === item.sha256 &&
       prev.localPath !== destPath &&
       !isSamePathOnPlatform(prev.localPath, destPath) &&
-      isContainedInside(rootDir, prev.localPath) &&
+      (await isPathSafelyInsideRoot(rootDir, prev.localPath)) &&
       incomingDestKeys.has(pathMapKey(prev.localPath)) &&
       (await localFileExists(prev.localPath))
     ) {
@@ -440,6 +442,7 @@ export async function syncProjectSandbox(
         prev &&
         prev.sha256 === file.sha256 &&
         prev.localPath === destPath &&
+        (await isPathSafelyInsideRoot(projectDir, destPath)) &&
         (await localFileExists(destPath))
       ) {
         const refreshed = buildProjectFileEntry(file, destPath, prev.bytes)
@@ -455,10 +458,12 @@ export async function syncProjectSandbox(
         originalOldPath &&
         prev.sha256 === file.sha256 &&
         originalOldPath !== destPath &&
-        isContainedInside(projectDir, moveSourcePath) &&
+        (await isPathSafelyInsideRoot(projectDir, moveSourcePath)) &&
         (await localFileExists(moveSourcePath))
       ) {
+        await assertPathSafelyInsideRoot(projectDir, destPath)
         await mkdir(path.dirname(destPath), { recursive: true })
+        await assertPathSafelyInsideRoot(projectDir, destPath)
         await renameWithRetry(moveSourcePath, destPath)
         if (!isSamePathOnPlatform(originalOldPath, destPath)) {
           const oldAreaRoot = resolveProjectAreaRoot(projectDir, originalOldPath, prev.area)
@@ -472,22 +477,23 @@ export async function syncProjectSandbox(
       }
 
       // 3) New file, replaced file (SHA-256 changed), or missing local copy -> atomic download & swap
+      await assertPathSafelyInsideRoot(projectDir, destPath)
       const { bytes } = await client.downloadFile(projectId, file.id, file.sha256)
-      await writeFileAtomic(destPath, bytes)
+      await writeFileAtomic(destPath, bytes, projectDir)
 
       if (
         prev &&
         originalOldPath &&
         originalOldPath !== destPath &&
         !isSamePathOnPlatform(originalOldPath, destPath) &&
-        isContainedInside(projectDir, originalOldPath) &&
+        (await isPathSafelyInsideRoot(projectDir, originalOldPath)) &&
         !activeLocalPathKeys.has(pathMapKey(originalOldPath))
       ) {
         await rm(originalOldPath, { force: true }).catch(() => {})
         const oldAreaRoot = resolveProjectAreaRoot(projectDir, originalOldPath, prev.area)
         if (oldAreaRoot) await pruneEmptyParentDirs(originalOldPath, oldAreaRoot)
       }
-      if (staged && isContainedInside(projectDir, staged.stagedPath)) {
+      if (staged && (await isPathSafelyInsideRoot(projectDir, staged.stagedPath))) {
         await rm(staged.stagedPath, { force: true }).catch(() => {})
       }
 
@@ -500,7 +506,7 @@ export async function syncProjectSandbox(
     for (const [trackedId, trackedEntry] of Object.entries({ ...state.files })) {
       if (activeFileIds.has(trackedId)) continue
       if (
-        isContainedInside(projectDir, trackedEntry.localPath) &&
+        (await isPathSafelyInsideRoot(projectDir, trackedEntry.localPath)) &&
         !activeLocalPathKeys.has(pathMapKey(trackedEntry.localPath))
       ) {
         await rm(trackedEntry.localPath, { force: true }).catch(() => {})
@@ -542,6 +548,7 @@ export async function syncProjectSandbox(
           prev &&
           prev.sha256 === file.sha256 &&
           prev.localPath === destPath &&
+          (await isPathSafelyInsideRoot(sharedRootDir, destPath)) &&
           (await localFileExists(destPath))
         ) {
           const refreshed: SyncStateSharedFileEntry = {
@@ -555,14 +562,15 @@ export async function syncProjectSandbox(
           continue
         }
 
+        await assertPathSafelyInsideRoot(sharedRootDir, destPath)
         const { bytes } = await client.downloadSpaceFile(file.id, file.sha256)
-        await writeFileAtomic(destPath, bytes)
+        await writeFileAtomic(destPath, bytes, sharedRootDir)
 
         if (
           prev &&
           prev.localPath !== destPath &&
           !isSamePathOnPlatform(prev.localPath, destPath) &&
-          isContainedInside(sharedRootDir, prev.localPath) &&
+          (await isPathSafelyInsideRoot(sharedRootDir, prev.localPath)) &&
           !activeSharedPathKeys.has(pathMapKey(prev.localPath))
         ) {
           await rm(prev.localPath, { force: true }).catch(() => {})
@@ -587,7 +595,7 @@ export async function syncProjectSandbox(
       for (const [trackedId, trackedEntry] of Object.entries({ ...state.sharedFiles })) {
         if (activeSharedIds.has(trackedId)) continue
         if (
-          isContainedInside(sharedRootDir, trackedEntry.localPath) &&
+          (await isPathSafelyInsideRoot(sharedRootDir, trackedEntry.localPath)) &&
           !activeSharedPathKeys.has(pathMapKey(trackedEntry.localPath))
         ) {
           await rm(trackedEntry.localPath, { force: true }).catch(() => {})
@@ -647,6 +655,7 @@ export async function syncProjectSandbox(
         prev &&
         prev.sha256 === ref.sha256 &&
         prev.localPath === destPath &&
+        (await isPathSafelyInsideRoot(externalRootDir, destPath)) &&
         (await localFileExists(destPath))
       ) {
         await makeReadOnlyOnPosix(destPath)
@@ -663,12 +672,14 @@ export async function syncProjectSandbox(
         originalOldPath &&
         prev.sha256 === ref.sha256 &&
         originalOldPath !== destPath &&
-        isContainedInside(externalRootDir, moveSourcePath) &&
+        (await isPathSafelyInsideRoot(externalRootDir, moveSourcePath)) &&
         (await localFileExists(moveSourcePath))
       ) {
+        await assertPathSafelyInsideRoot(externalRootDir, destPath)
         await makeWritableBeforeMutation(moveSourcePath)
         if (await localFileExists(destPath)) await makeWritableBeforeMutation(destPath)
         await mkdir(path.dirname(destPath), { recursive: true })
+        await assertPathSafelyInsideRoot(externalRootDir, destPath)
         await renameWithRetry(moveSourcePath, destPath)
         await makeReadOnlyOnPosix(destPath)
         if (!isSamePathOnPlatform(originalOldPath, destPath)) {
@@ -682,6 +693,7 @@ export async function syncProjectSandbox(
         continue
       }
 
+      await assertPathSafelyInsideRoot(externalRootDir, destPath)
       const { bytes } = await client.downloadExternalRefFile(
         projectId,
         ref.refId,
@@ -689,7 +701,7 @@ export async function syncProjectSandbox(
         ref.sha256,
       )
       if (await localFileExists(destPath)) await makeWritableBeforeMutation(destPath)
-      await writeFileAtomic(destPath, bytes)
+      await writeFileAtomic(destPath, bytes, externalRootDir)
       await makeReadOnlyOnPosix(destPath)
 
       if (
@@ -697,14 +709,14 @@ export async function syncProjectSandbox(
         originalOldPath &&
         originalOldPath !== destPath &&
         !isSamePathOnPlatform(originalOldPath, destPath) &&
-        isContainedInside(externalRootDir, originalOldPath) &&
+        (await isPathSafelyInsideRoot(externalRootDir, originalOldPath)) &&
         !activeExternalPathKeys.has(pathMapKey(originalOldPath))
       ) {
         await makeWritableBeforeMutation(originalOldPath)
         await rm(originalOldPath, { force: true }).catch(() => {})
         await pruneEmptyParentDirs(originalOldPath, externalRootDir)
       }
-      if (staged && isContainedInside(externalRootDir, staged.stagedPath)) {
+      if (staged && (await isPathSafelyInsideRoot(externalRootDir, staged.stagedPath))) {
         await makeWritableBeforeMutation(staged.stagedPath)
         await rm(staged.stagedPath, { force: true }).catch(() => {})
       }
@@ -718,7 +730,7 @@ export async function syncProjectSandbox(
     for (const [trackedKey, trackedEntry] of Object.entries({ ...state.externalFiles })) {
       if (activeExternalKeys.has(trackedKey)) continue
       if (
-        isContainedInside(externalRootDir, trackedEntry.localPath) &&
+        (await isPathSafelyInsideRoot(externalRootDir, trackedEntry.localPath)) &&
         !activeExternalPathKeys.has(pathMapKey(trackedEntry.localPath))
       ) {
         await makeWritableBeforeMutation(trackedEntry.localPath)
@@ -733,7 +745,7 @@ export async function syncProjectSandbox(
     }
 
     const projectMetadataPath = path.join(projectDir, 'project.json')
-    await writeFileAtomic(projectMetadataPath, `${JSON.stringify(manifest.project, null, 2)}\n`)
+    await writeFileAtomic(projectMetadataPath, `${JSON.stringify(manifest.project, null, 2)}\n`, projectDir)
 
     let vaultProfilePath: string | null = null
     let vaultItemsPath: string | null = null
@@ -743,8 +755,8 @@ export async function syncProjectSandbox(
       vaultProfilePath = path.join(projectDir, 'vault', 'profile.json')
       vaultItemsPath = path.join(projectDir, 'vault', 'items.json')
       vaultItemsCount = manifest.vault.items.length
-      await writeFileAtomic(vaultProfilePath, `${JSON.stringify(manifest.vault.profile, null, 2)}\n`)
-      await writeFileAtomic(vaultItemsPath, `${JSON.stringify(manifest.vault.items, null, 2)}\n`)
+      await writeFileAtomic(vaultProfilePath, `${JSON.stringify(manifest.vault.profile, null, 2)}\n`, projectDir)
+      await writeFileAtomic(vaultItemsPath, `${JSON.stringify(manifest.vault.items, null, 2)}\n`, projectDir)
     }
 
     state.lastSyncedAt = new Date().toISOString()

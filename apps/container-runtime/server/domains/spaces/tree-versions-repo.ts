@@ -20,7 +20,11 @@ import {
   type SandboxFileVersion,
   type SandboxFileWithTreeMeta,
 } from './tree-crud-schemas.ts'
-import { normalizePathWithoutAreaPrefix, resolveEffectiveBucket } from './tree-taxonomy.ts'
+import {
+  isPinnedReadmeFile,
+  normalizePathWithoutAreaPrefix,
+  resolveEffectiveBucket,
+} from './tree-taxonomy.ts'
 
 function rowEffectiveBucket(row: Record<string, unknown>): LifecycleBucket | null {
   return resolveEffectiveBucket({
@@ -68,6 +72,13 @@ export async function resolveProjectUploadCollision(
   if (hideWorking && input.explicitBucket === 'process') {
     throw new HttpError(403, 'forbidden_bucket', '当前项目模式下不可上传至过程性材料目录')
   }
+  if (isPinnedReadmeFile({ filename: input.filename, path: input.relativePath })) {
+    throw new HttpError(
+      400,
+      'cannot_replace_readme',
+      '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+    )
+  }
 
   const effBucket =
     input.explicitBucket ??
@@ -104,6 +115,14 @@ export async function resolveProjectUploadCollision(
       filename: input.filename,
       lifecycleBucket: input.explicitBucket ?? null,
     }
+  }
+
+  if (colliding && isPinnedReadmeFile({ filename: String(colliding.filename), path: String(colliding.path) })) {
+    throw new HttpError(
+      400,
+      'cannot_replace_readme',
+      '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+    )
   }
 
   if (input.collisionMode === 'ask') {
@@ -188,6 +207,13 @@ export async function replaceProjectFileStream(
   const preRow = preFileRes.rows[0]
   if (!preRow || (hideWorking && String(preRow.area) === 'working')) {
     throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${input.fileId}`)
+  }
+  if (isPinnedReadmeFile({ filename: String(preRow.filename), path: String(preRow.path) })) {
+    throw new HttpError(
+      400,
+      'cannot_replace_readme',
+      '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+    )
   }
   if (project.status === 'cancelled' || project.status === 'completed') {
     throw new HttpError(409, 'project_closed', `Project ${project.id} is ${project.status}`)
@@ -431,6 +457,7 @@ export async function rollbackProjectFileVersion(
   fileId: string,
   versionId: string,
   expectedAccess: string | ProjectAccessContext,
+  options: { maxProjectStorageBytes?: number } = {},
 ): Promise<{
   file: SandboxFileWithTreeMeta
   restoredFromVersionNum: number
@@ -453,6 +480,13 @@ export async function rollbackProjectFileVersion(
   if (!preFile || (hideWorking && String(preFile.area) === 'working')) {
     throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fileId}`)
   }
+  if (isPinnedReadmeFile({ filename: String(preFile.filename), path: String(preFile.path) })) {
+    throw new HttpError(
+      400,
+      'cannot_replace_readme',
+      '工程主简报 README.md 受保护，请使用简报版本入口管理',
+    )
+  }
 
   const verRes = await ctx.pool.query(
     `SELECT * FROM sandbox_file_versions
@@ -462,6 +496,23 @@ export async function rollbackProjectFileVersion(
   const targetVer = verRes.rows[0]
   if (!targetVer) {
     throw new HttpError(404, 'version_not_found', `File version not found: ${versionId}`)
+  }
+
+  const maxStorage = Number(options.maxProjectStorageBytes ?? 0)
+  const enforceStorageQuota = Number.isFinite(maxStorage) && maxStorage > 0
+  if (enforceStorageQuota) {
+    const uRes = await ctx.pool.query(
+      `SELECT COALESCE(SUM(bytes), 0)::BIGINT AS total_bytes
+       FROM sandbox_files
+       WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL`,
+      [project.id],
+    )
+    const preUsedBytes = Number(uRes.rows[0]?.total_bytes ?? 0)
+    const projectedBytes =
+      Math.max(0, preUsedBytes - Number(preFile.bytes ?? 0)) + Number(targetVer.bytes ?? 0)
+    if (projectedBytes > maxStorage) {
+      throw createProjectStorageQuotaError(preUsedBytes, maxStorage)
+    }
   }
 
   const nextVerHint = Number(preFile.version_num ?? 1) + 1
@@ -484,6 +535,7 @@ export async function rollbackProjectFileVersion(
 
   try {
     const txRes = await withTransaction(ctx.pool, async (client) => {
+      await client.query(`SELECT id FROM projects WHERE id = $1 FOR UPDATE`, [project.id])
       const curRes = await client.query(
         `SELECT * FROM sandbox_files
          WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL
@@ -493,6 +545,13 @@ export async function rollbackProjectFileVersion(
       const cur = curRes.rows[0]
       if (!cur) {
         throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fileId}`)
+      }
+      if (enforceStorageQuota) {
+        const usedBytes = await getActiveStorageUsedBytes(client, project.id)
+        const projectedBytes = Math.max(0, usedBytes - Number(cur.bytes ?? 0)) + copied.bytes
+        if (projectedBytes > maxStorage) {
+          throw createProjectStorageQuotaError(usedBytes, maxStorage)
+        }
       }
 
       const curVerNum = Number(cur.version_num ?? 1)

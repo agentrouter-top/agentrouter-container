@@ -765,4 +765,163 @@ describe('PR #89 Backend: 4-Bucket Taxonomy, Tree CRUD, Replace/Versions & 7-Day
       expect(restoreOverQuota.status).toBe(413)
     },
   )
+
+  it(
+    '5. Security hardening: blocks README hijack/undo, manual_release undo bypass, hostile upload paths, and rollback quota bypass',
+    { timeout: 30_000 },
+    async () => {
+      const { runtime, base, bridgeToken } = await bootRuntime({
+        MAX_PROJECT_STORAGE_BYTES: '2000',
+      })
+      const hdr = { 'X-Subject': 'cust_sec_hardening' }
+
+      const createRes = await fetch(`${base}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { ...hdr, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '安全加固验证工程', workflowMode: 'direct', initReadme: true }),
+      })
+    expect(createRes.status).toBe(201)
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    const initFiles = (await (
+      await fetch(`${base}/api/container/v1/projects/${project.id}/files`, { headers: hdr })
+    ).json()) as { files: Array<{ id: string; filename: string; path: string }> }
+    const readme = initFiles.files.find((f) => f.filename.toLowerCase() === 'readme.md')!
+    expect(readme).toBeDefined()
+
+    // P0-2: undoMove cannot touch pinned README.md or overwrite root README.md
+    const undoReadme = await fetch(`${base}/api/container/v1/projects/${project.id}/nodes/move/undo`, {
+      method: 'POST',
+      headers: { ...hdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        undoSnapshot: [{ kind: 'file', id: readme.id, prevBucket: 'input', prevPath: 'pwned/unlocked.md' }],
+      }),
+    })
+    expect(undoReadme.status).toBe(400)
+
+    // P1-3: cannot replace README.md, upload README.md, or move A/README.md to root
+    const repReadme = await fetch(`${base}/api/container/v1/projects/${project.id}/files/${readme.id}/replace`, {
+      method: 'POST',
+      headers: { ...hdr, 'Content-Type': 'application/octet-stream', 'X-Sandbox-Filename': 'README.md' },
+      body: Buffer.from('pwned'),
+    })
+    expect(repReadme.status).toBe(400)
+
+    const upReadme = await fetch(`${base}/api/container/v1/projects/${project.id}/files`, {
+      method: 'POST',
+      headers: { ...hdr, 'X-Sandbox-Path': 'README.md', 'X-Sandbox-Collision': 'replace' },
+      body: Buffer.from('pwned'),
+    })
+    expect(upReadme.status).toBe(400)
+
+    const upSubReadme = await fetch(`${base}/api/container/v1/projects/${project.id}/files`, {
+      method: 'POST',
+      headers: { ...hdr, 'X-Sandbox-Path': 'sub/README.md', 'X-Sandbox-Filename': 'README.md' },
+      body: Buffer.from('sub readme'),
+    })
+    expect(upSubReadme.status).toBe(201)
+    const { file: subReadme } = (await upSubReadme.json()) as { file: { id: string } }
+    const moveSubReadmeToRoot = await fetch(`${base}/api/container/v1/projects/${project.id}/nodes/move`, {
+      method: 'POST',
+      headers: { ...hdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [{ kind: 'file', fileId: subReadme.id }],
+        targetBucket: 'output',
+        targetFolderPath: '',
+      }),
+    })
+    expect(moveSubReadmeToRoot.status).toBe(409)
+
+    // P1-4 + P2-2: hostile upload paths, filenames & leading-slash folder parentPath return clean 400 (never 201/500)
+    for (const [p, fn] of [
+      ['.ar-secret', '.ar-secret'],
+      ['dir/.ar-secret', '.ar-secret'],
+      ['safe1.txt', '../../outside'],
+      ['safe2.txt', '..\\escape'],
+      ['safe3.txt', 'bad%00null.txt'],
+      ['C:evil.txt', 'evil.txt'],
+    ] as const) {
+      const badUp = await fetch(`${base}/api/container/v1/projects/${project.id}/files`, {
+        method: 'POST',
+        headers: { ...hdr, 'X-Sandbox-Path': p, 'X-Sandbox-Filename': fn },
+        body: Buffer.from('x'),
+      })
+      expect(badUp.status).toBe(400)
+    }
+    const slashFolder = await fetch(`${base}/api/container/v1/projects/${project.id}/folders`, {
+      method: 'POST',
+      headers: { ...hdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bucket: 'input', parentPath: '/etc/passwd', name: 'ok' }),
+    })
+    expect(slashFolder.status).toBe(400)
+
+    // P1-5: rollback enforces MAX_PROJECT_STORAGE_BYTES (413)
+    const upBig = await fetch(`${base}/api/container/v1/projects/${project.id}/files`, {
+      method: 'POST',
+      headers: { ...hdr, 'X-Sandbox-Path': 'quota-test.bin', 'X-Sandbox-Filename': 'quota-test.bin' },
+      body: Buffer.alloc(700, 0x41),
+    })
+    expect(upBig.status).toBe(201)
+    const { file: qFile } = (await upBig.json()) as { file: { id: string } }
+    const repSmall = await fetch(`${base}/api/container/v1/projects/${project.id}/files/${qFile.id}/replace`, {
+      method: 'POST',
+      headers: { ...hdr, 'X-Sandbox-Filename': 'quota-test.bin' },
+      body: Buffer.alloc(10, 0x42),
+    })
+    expect(repSmall.status).toBe(200)
+    const vers = (await (
+      await fetch(`${base}/api/container/v1/projects/${project.id}/files/${qFile.id}/versions`, { headers: hdr })
+    ).json()) as { versions: Array<{ id: string; versionNum: number }> }
+    const v1 = vers.versions.find((v) => v.versionNum === 1)!
+    const curFiles = (await (
+      await fetch(`${base}/api/container/v1/projects/${project.id}/files`, { headers: hdr })
+    ).json()) as { files: Array<{ bytes: number }> }
+    const curUsed = curFiles.files.reduce((s, f) => s + Number(f.bytes || 0), 0)
+    const fillerSize = Math.max(100, 2000 - curUsed - 100)
+    const upFiller = await fetch(`${base}/api/container/v1/projects/${project.id}/files`, {
+      method: 'POST',
+      headers: { ...hdr, 'X-Sandbox-Path': 'filler.bin', 'X-Sandbox-Filename': 'filler.bin' },
+      body: Buffer.alloc(fillerSize, 0x43),
+    })
+    expect(upFiller.status).toBe(201)
+    const rbOverQuota = await fetch(
+      `${base}/api/container/v1/projects/${project.id}/files/${qFile.id}/versions/${v1.id}/rollback`,
+      { method: 'POST', headers: hdr },
+    )
+    expect(rbOverQuota.status).toBe(413)
+
+    // P0-2: manual_release undoMove rejects hidden working file (404) & forbidden process bucket (403)
+    await runtime.store.pool.query(
+      `UPDATE projects SET delivery_release_mode = 'manual_release' WHERE id = $1`,
+      [project.id],
+    )
+    const upWork = await fetch(`${base}/api/bridge/v1/projects/${project.id}/sandbox/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${bridgeToken}`,
+        'X-Sandbox-Area': 'working',
+        'X-Sandbox-Path': '01-governance/secret.md',
+        'X-Sandbox-Filename': 'secret.md',
+      },
+      body: Buffer.from('internal'),
+    })
+    expect(upWork.status).toBe(201)
+    const { file: workFile } = (await upWork.json()) as { file: { id: string } }
+    const undoWork = await fetch(`${base}/api/container/v1/projects/${project.id}/nodes/move/undo`, {
+      method: 'POST',
+      headers: { ...hdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        undoSnapshot: [{ kind: 'file', id: workFile.id, prevBucket: 'input', prevPath: 'leaked.md' }],
+      }),
+    })
+    expect(undoWork.status).toBe(404)
+    const undoProc = await fetch(`${base}/api/container/v1/projects/${project.id}/nodes/move/undo`, {
+      method: 'POST',
+      headers: { ...hdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        undoSnapshot: [{ kind: 'file', id: subReadme.id, prevBucket: 'process', prevPath: 'stolen.md' }],
+      }),
+    })
+    expect(undoProc.status).toBe(403)
+  })
 })

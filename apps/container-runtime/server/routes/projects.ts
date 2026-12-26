@@ -18,7 +18,13 @@ import {
 import { HttpError } from '../errors.ts'
 import { shouldHideWorkingArea } from '../domains/shared/types.ts'
 import { resolveTrashRetentionDays } from '../domains/spaces/trash-reaper.ts'
-import { LifecycleBucketSchema, bucketToDefaultArea } from '../domains/spaces/tree-crud-schemas.ts'
+import {
+  LifecycleBucketSchema,
+  bucketToDefaultArea,
+  normalizeSafeUploadRelativePath,
+  validateSafeNodeName,
+} from '../domains/spaces/tree-crud-schemas.ts'
+import { isPinnedReadmeFile } from '../domains/spaces/tree-taxonomy.ts'
 import { tryRouteProjectShares } from './shares.ts'
 import { tryRouteProjectTreeCrud } from './tree-crud.ts'
 import { emitIntakeSubmittedTelemetry } from '../telemetry.ts'
@@ -603,13 +609,21 @@ export async function tryRouteCustomerProjects(
     }
 
     if (method === 'POST' && rest === '/files') {
-      const relPath = SafeRelativePathSchema.parse(
+      const relPath = normalizeSafeUploadRelativePath(
         decodeHeaderValue(headerStr(req, 'x-sandbox-path') ?? '') || 'input.bin',
       )
-      const filename =
+      const rawFilename =
         decodeHeaderValue(headerStr(req, 'x-sandbox-filename') ?? '') ||
         relPath.split('/').pop() ||
         'input.bin'
+      const filename = validateSafeNodeName(rawFilename, 260)
+      if (isPinnedReadmeFile({ filename, path: relPath })) {
+        throw new HttpError(
+          400,
+          'cannot_replace_readme',
+          '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+        )
+      }
       const mimeType = headerStr(req, 'x-sandbox-mime-type') ?? 'application/octet-stream'
       const expectedSha256 = headerStr(req, 'x-sandbox-sha256')
       const requestedArea = headerStr(req, 'x-sandbox-area')?.trim()

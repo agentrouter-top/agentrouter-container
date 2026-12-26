@@ -37,7 +37,11 @@ import {
   splitParentAndName,
   type LifecycleBucket,
 } from './tree-crud-schemas.ts'
-import { normalizePathWithoutAreaPrefix, resolveEffectiveBucket } from './tree-taxonomy.ts'
+import {
+  isPinnedReadmeFile,
+  normalizePathWithoutAreaPrefix,
+  resolveEffectiveBucket,
+} from './tree-taxonomy.ts'
 
 function formatStorageQuotaLabel(bytes: number): string {
   const n = Math.max(0, Number(bytes || 0))
@@ -1349,6 +1353,13 @@ export class SandboxFilesDomain {
     if (hideWorking && lifecycleBucket === 'process') {
       throw new HttpError(403, 'forbidden_bucket', '当前项目模式下不可上传至过程性材料目录')
     }
+    if (isPinnedReadmeFile({ filename: effectiveFilename, path: relativePath })) {
+      throw new HttpError(
+        400,
+        'cannot_replace_readme',
+        '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+      )
+    }
 
     let replaceFileId = body.replaceFileId
     if (body.collisionMode || replaceFileId) {
@@ -1366,6 +1377,19 @@ export class SandboxFilesDomain {
              ORDER BY created_at DESC`,
         [project.id],
       )
+      if (replaceFileId) {
+        const targetRow = activeRes.rows.find((r) => String(r.id) === replaceFileId)
+        if (!targetRow) {
+          throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${replaceFileId}`)
+        }
+        if (isPinnedReadmeFile({ filename: String(targetRow.filename), path: String(targetRow.path) })) {
+          throw new HttpError(
+            400,
+            'cannot_replace_readme',
+            '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+          )
+        }
+      }
       const colliding = activeRes.rows.find((r) => {
         const rb = resolveEffectiveBucket({
           area: String(r.area),
@@ -1376,6 +1400,13 @@ export class SandboxFilesDomain {
         })
         return (!effBucket || rb === effBucket) && normalizePathWithoutAreaPrefix(String(r.path)).toLowerCase() === normTarget.toLowerCase()
       })
+      if (colliding && isPinnedReadmeFile({ filename: String(colliding.filename), path: String(colliding.path) })) {
+        throw new HttpError(
+          400,
+          'cannot_replace_readme',
+          '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+        )
+      }
       if (colliding && body.collisionMode === 'ask') {
         throw new HttpError(409, 'filename_collision', '目标目录已存在同名文件', {
           existingFile: {
@@ -1608,6 +1639,7 @@ export class SandboxFilesDomain {
         }
 
         if (token.replaceFileId) {
+          const hideWorkingComplete = shouldHideWorkingArea(project, input.expectedSubject)
           const curRes = await client.query(
             `SELECT * FROM sandbox_files
              WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL
@@ -1615,8 +1647,15 @@ export class SandboxFilesDomain {
             [token.replaceFileId, project.id],
           )
           const cur = curRes.rows[0]
-          if (!cur) {
+          if (!cur || (hideWorkingComplete && String(cur.area) === 'working')) {
             throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${token.replaceFileId}`)
+          }
+          if (isPinnedReadmeFile({ filename: String(cur.filename), path: String(cur.path) })) {
+            throw new HttpError(
+              400,
+              'cannot_replace_readme',
+              '工程主简报 README.md 受保护，请使用简报编辑入口更新',
+            )
           }
           const curVerNum = Number(cur.version_num ?? 1)
           const nextVerNum = curVerNum + 1

@@ -368,18 +368,29 @@ export function validateSafeNodeName(raw: string, maxLen = 120): string {
 }
 
 export function normalizeFolderPath(raw: string, allowEmpty = true): string {
-  const clean = String(raw ?? '')
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/^\/+/, '')
-    .replace(/\/+$/, '')
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) {
+    if (!allowEmpty) {
+      throw new HttpError(400, 'invalid_folder_path', 'Folder path cannot be empty')
+    }
+    return ''
+  }
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    /[\u0000-\u001f\u007f]/.test(trimmed) ||
+    /^[A-Za-z]:/.test(trimmed)
+  ) {
+    throw new HttpError(400, 'invalid_folder_path', `Unsafe folder path "${raw}"`)
+  }
+  const clean = trimmed.replace(/\\/g, '/').replace(/\/+$/, '')
   if (!clean) {
     if (!allowEmpty) {
       throw new HttpError(400, 'invalid_folder_path', 'Folder path cannot be empty')
     }
     return ''
   }
-  if (/[\u0000-\u001f\u007f]/.test(clean) || clean.includes('//') || /^[A-Za-z]:/.test(clean)) {
+  if (clean.includes('//')) {
     throw new HttpError(400, 'invalid_folder_path', `Unsafe folder path "${raw}"`)
   }
   const segments = clean.split('/')
@@ -391,6 +402,33 @@ export function normalizeFolderPath(raw: string, allowEmpty = true): string {
   const parsed = SafeRelativePathSchema.safeParse(clean)
   if (!parsed.success) {
     throw new HttpError(400, 'invalid_folder_path', `Invalid folder path "${raw}"`)
+  }
+  return parsed.data
+}
+
+export function normalizeSafeUploadRelativePath(raw: string): string {
+  const trimmed = String(raw ?? '').trim()
+  if (
+    !trimmed ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    /[\u0000-\u001f\u007f]/.test(trimmed) ||
+    /^[A-Za-z]:/.test(trimmed) ||
+    trimmed.includes('//') ||
+    trimmed.includes('\\\\')
+  ) {
+    throw new HttpError(400, 'invalid_path', `Unsafe upload path "${raw}"`)
+  }
+  const clean = trimmed.replace(/\\/g, '/').replace(/\/+$/, '')
+  const segments = clean.split('/')
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg.startsWith('.ar-')) {
+      throw new HttpError(400, 'invalid_path', `Invalid or reserved path segment "${seg}"`)
+    }
+  }
+  const parsed = SafeRelativePathSchema.safeParse(clean)
+  if (!parsed.success) {
+    throw new HttpError(400, 'invalid_path', `Invalid upload path "${raw}"`)
   }
   return parsed.data
 }

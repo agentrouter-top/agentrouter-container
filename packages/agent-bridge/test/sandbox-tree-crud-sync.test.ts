@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -743,5 +743,78 @@ describe('Worker B: legacy_sync Tree CRUD Sync + cloud_mcp External-Ref Read-Onl
     expect(capturedPrompt).toContain('### External Read-Only References (外部引用 · 只读，禁止修改源文件)')
     expect(capturedPrompt).toContain('external/公司资质合集/cert.pdf')
     expect(capturedPrompt).toContain('fileId=`spf_watch_cert`')
+  })
+
+  it('security: refuses symlink / Windows junction escape on BOTH prune and atomic write inside syncProjectSandbox', async () => {
+    const tmpBase = await mkdtemp(path.join(os.tmpdir(), 'ar-tree-symlink-sec-'))
+    const workDir = path.join(tmpBase, 'work')
+    const outsideDir = path.join(tmpBase, 'outside')
+    await mkdir(workDir, { recursive: true })
+    await mkdir(outsideDir, { recursive: true })
+    cleanups.push(() => rm(tmpBase, { recursive: true, force: true }))
+
+    const victimPath = path.join(outsideDir, 'victim.txt')
+    await writeFile(victimPath, 'MUST_SURVIVE', 'utf8')
+
+    const project = makeProject('prj_symlink_sec')
+    const projectDir = path.join(workDir, project.id)
+    const inputsDir = path.join(projectDir, 'inputs')
+    await mkdir(inputsDir, { recursive: true })
+
+    const evilLink = path.join(inputsDir, 'evil-link')
+    await symlink(outsideDir, evilLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+    // 1) Poisoned .ar-sync-state.json entry pointing through evil-link -> prune MUST NOT delete outside victim
+    await writeFile(
+      path.join(projectDir, '.ar-sync-state.json'),
+      JSON.stringify({
+        projectId: project.id,
+        lastEventSeq: 1,
+        lastSyncedAt: NOW,
+        files: {
+          fil_poison: {
+            fileId: 'fil_poison',
+            area: 'inputs',
+            remotePath: 'evil-link/victim.txt',
+            localPath: path.join(evilLink, 'victim.txt'),
+            sha256: sha256Hex('MUST_SURVIVE'),
+            bytes: 12,
+          },
+        },
+        sharedFiles: {},
+        externalFiles: {},
+      }),
+      'utf8',
+    )
+
+    let remoteFiles: SandboxFileDescriptor[] = []
+    const payload = Buffer.from('PWNED_CONTENT', 'utf8')
+    const mockClient = {
+      getSandbox: async (): Promise<SandboxManifestResponse> => ({
+        project,
+        files: remoteFiles,
+        vault: null,
+        externalRefs: [],
+      }),
+      getProjectSpaces: async (): Promise<BridgeProjectSpacesResponse> => ({
+        projectId: project.id,
+        ownerSubject: project.subject,
+        sharedStudio: [],
+        sharedCustomer: [],
+        projectFiles: remoteFiles,
+        externalRefs: [],
+      }),
+      downloadFile: async () => ({ bytes: payload, sha256: sha256Hex(payload) }),
+    } as unknown as AgentBridgeClient
+
+    await syncProjectSandbox(mockClient, project.id, workDir)
+    expect(await readFile(victimPath, 'utf8')).toBe('MUST_SURVIVE')
+
+    // 2) Remote file targeting evil-link/pwned.txt MUST throw and NEVER write outside sandbox
+    remoteFiles = [
+      makeFile(project.id, 'fil_escape', 'inputs', 'evil-link/pwned.txt', payload),
+    ]
+    await expect(syncProjectSandbox(mockClient, project.id, workDir)).rejects.toThrow(/symlink|junction|out-of-sandbox/i)
+    await expect(stat(path.join(outsideDir, 'pwned.txt'))).rejects.toThrow()
   })
 })

@@ -571,7 +571,15 @@ export class TreeCrudDomain {
     fileId: string,
     versionId: string,
     expectedAccess: string | ProjectAccessContext,
+    options?: { maxProjectStorageBytes?: number },
   ) {
-    return rollbackProjectFileVersion(this.ctx, projectId, fileId, versionId, expectedAccess)
+    return rollbackProjectFileVersion(
+      this.ctx,
+      projectId,
+      fileId,
+      versionId,
+      expectedAccess,
+      options,
+    )
   }
 }

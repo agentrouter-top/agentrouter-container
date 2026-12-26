@@ -400,7 +400,12 @@ export async function restoreProjectTrash(
     }
 
     const renamedItems: Array<{ from: string; to: string }> = []
-    const folderPrefixRewrites: Array<{ bucket: LifecycleBucket; from: string; to: string }> = []
+    const folderPrefixRewrites: Array<{
+      trashBatchId: string
+      bucket: LifecycleBucket
+      from: string
+      to: string
+    }> = []
 
     const sortedFolders = [...targetFolders].sort((a, b) => {
       const pa = String(a.original_path ?? a.path ?? '')
@@ -409,11 +414,12 @@ export async function restoreProjectTrash(
     })
 
     for (const fld of sortedFolders) {
+      const fldBatch = String(fld.trash_batch_id ?? '')
       const bucket = String(fld.original_bucket ?? fld.lifecycle_bucket ?? 'input') as LifecycleBucket
       const origPath = String(fld.original_path ?? fld.path ?? '')
       let desiredPath = origPath
       for (const rw of folderPrefixRewrites) {
-        if (rw.bucket === bucket && isUnderTrashPath(desiredPath, rw.from)) {
+        if (rw.trashBatchId === fldBatch && rw.bucket === bucket && isUnderTrashPath(desiredPath, rw.from)) {
           desiredPath = rw.to + desiredPath.slice(rw.from.length)
           break
         }
@@ -426,7 +432,7 @@ export async function restoreProjectTrash(
 
       if (finalPath !== desiredPath) {
         renamedItems.push({ from: desiredPath, to: finalPath })
-        folderPrefixRewrites.push({ bucket, from: origPath, to: finalPath })
+        folderPrefixRewrites.push({ trashBatchId: fldBatch, bucket, from: origPath, to: finalPath })
       }
 
       await ensureAncestorFoldersTx(client, project, bucket, finalPath, activeFolderLowerPaths)
@@ -451,11 +457,12 @@ export async function restoreProjectTrash(
     let firstFileForEvent: Record<string, unknown> | null = null
 
     for (const fRow of targetFiles) {
+      const fileBatch = String(fRow.trash_batch_id ?? '')
       const bucket = String(fRow.original_bucket ?? 'input') as LifecycleBucket
       const origPath = String(fRow.original_path ?? fRow.path ?? fRow.filename)
       let desiredPath = origPath
       for (const rw of folderPrefixRewrites) {
-        if (rw.bucket === bucket && isUnderTrashPath(desiredPath, rw.from)) {
+        if (rw.trashBatchId === fileBatch && rw.bucket === bucket && isUnderTrashPath(desiredPath, rw.from)) {
           desiredPath = rw.to + desiredPath.slice(rw.from.length)
           break
         }

@@ -208,7 +208,9 @@ export async function tryRouteProjectTreeCrud(
   if (method === 'POST' && fileRollbackMatch) {
     const fileId = decodePathParam(fileRollbackMatch[1]!)
     const versionId = decodePathParam(fileRollbackMatch[2]!)
-    const result = await store.treeCrud.rollbackFileVersion(projectId, fileId, versionId, access)
+    const result = await store.treeCrud.rollbackFileVersion(projectId, fileId, versionId, access, {
+      maxProjectStorageBytes: config.maxProjectStorageBytes,
+    })
     sendJson(res, 201, result)
     return true
   }
