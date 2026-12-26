@@ -185,6 +185,78 @@ export function normalizeCliToolName(toolName: string | null | undefined): strin
   return raw.trim()
 }
 
+function unwrapQuotedScalarString(raw: string): string {
+  let cur = raw.trim()
+  for (let i = 0; i < 2; i += 1) {
+    if (cur.startsWith('"') && cur.endsWith('"') && cur.length >= 2) {
+      try {
+        const parsed = JSON.parse(cur)
+        if (typeof parsed === 'string') {
+          cur = parsed.trim()
+          continue
+        }
+      } catch {
+        break
+      }
+    }
+    break
+  }
+  return cur
+}
+
+function parseInnerMcpArguments(raw: unknown): Record<string, unknown> | undefined {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>
+  }
+  if (typeof raw !== 'string') return undefined
+  let cur: unknown = raw.trim()
+  for (let i = 0; i < 2; i += 1) {
+    if (typeof cur !== 'string' || !cur) return undefined
+    try {
+      const parsed: unknown = JSON.parse(cur)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+      if (typeof parsed === 'string') {
+        cur = parsed.trim()
+        continue
+      }
+      return undefined
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+/**
+ * Unwrap generic MCP wrapper tool calls (`call_mcp_tool` / `use_mcp_tool`) so downstream
+ * classifiers, telemetry translators, and trace suppression inspect the real inner MCP tool
+ * and its parsed arguments instead of seeing an opaque wrapper.
+ */
+export function unwrapMcpToolCall(
+  toolName: string | null | undefined,
+  args?: Record<string, unknown>,
+): { toolName: string; args: Record<string, unknown> | undefined } {
+  const originalName = String(toolName ?? '').trim()
+  const normalized = normalizeCliToolName(originalName)
+  if ((normalized === 'call_mcp_tool' || normalized === 'use_mcp_tool') && args) {
+    const rawInner = readStr(args, ['ToolName', 'toolName', 'tool_name'])
+    const innerToolName = rawInner ? unwrapQuotedScalarString(rawInner) : ''
+    if (innerToolName) {
+      const innerArgs = parseInnerMcpArguments(args.Arguments ?? args.arguments)
+      return {
+        toolName: innerToolName,
+        args: innerArgs,
+      }
+    }
+  }
+  return {
+    toolName: originalName,
+    args,
+  }
+}
+
 /**
  * Derive a concise 4–7 char reassuring live runtime action verb for the A3-L1 console.
  */
@@ -197,7 +269,9 @@ export function mapToolCallToShortActionVerb(
   if (state === 'waiting') return '等待回执中…'
   if (state === 'thinking') return '思考推演中…'
 
-  const raw = normalizeCliToolName(toolName)
+  const unwrapped = unwrapMcpToolCall(toolName, args)
+  const effectiveArgs = unwrapped.args
+  const raw = normalizeCliToolName(unwrapped.toolName)
   if (!raw) return '思考推演中…'
 
   if (raw === 'send_message' || raw === 'message_subagent' || raw === 'post_message') {
@@ -252,7 +326,7 @@ export function mapToolCallToShortActionVerb(
   if (raw === 'container_report_feedback') return '同步反馈中…'
   if (raw === 'schedule' || raw === 'cron') return '运行中'
   if (raw === 'manage_task') {
-    const act = readStr(args, ['Action', 'action']).toLowerCase()
+    const act = readStr(effectiveArgs, ['Action', 'action']).toLowerCase()
     if (act === 'send_input') return '发送消息中…'
     if (act === 'status' || act === 'list') return '等待回执中…'
     return '协同核验中…'
@@ -280,14 +354,16 @@ export function resolveRuntimePrimitive(
   args?: Record<string, unknown>,
   fallback: BackgroundTaskPrimitive = 'agent',
 ): BackgroundTaskPrimitive {
-  const raw = normalizeCliToolName(toolName)
+  const unwrapped = unwrapMcpToolCall(toolName, args)
+  const effectiveArgs = unwrapped.args
+  const raw = normalizeCliToolName(unwrapped.toolName)
   if (raw === 'swarm' || raw === 'post_message' || raw === 'read_board' || raw === 'swarm_wait') {
     return 'swarm'
   }
   if (raw === 'schedule' || raw === 'cron') return 'cron'
   if (raw === 'teamwork') return 'teamwork'
   if (raw === 'invoke_subagent' || raw === 'container_dispatch_specialist') {
-    const typeName = readStr(args, ['TypeName', 'typeName', 'type_name']).toLowerCase()
+    const typeName = readStr(effectiveArgs, ['TypeName', 'typeName', 'type_name']).toLowerCase()
     if (typeName === 'teamwork') return 'teamwork'
     return 'agent'
   }
@@ -301,7 +377,9 @@ export function resolveProcessEventKind(
   toolName: string | null | undefined,
   args?: Record<string, unknown>,
 ): ProcessEventKind | undefined {
-  const raw = normalizeCliToolName(toolName)
+  const unwrapped = unwrapMcpToolCall(toolName, args)
+  const effectiveArgs = unwrapped.args
+  const raw = normalizeCliToolName(unwrapped.toolName)
   if (!raw) return undefined
 
   if (raw === 'container_canvas_focus') return 'canvas_focus'
@@ -317,7 +395,7 @@ export function resolveProcessEventKind(
     return 'message_subagent'
   }
   if (raw === 'manage_task') {
-    const act = readStr(args, ['Action', 'action']).toLowerCase()
+    const act = readStr(effectiveArgs, ['Action', 'action']).toLowerCase()
     if (act === 'send_input') return 'message_subagent'
     if (act === 'status' || act === 'list') return 'wait_subagent'
     return 'cron'
@@ -341,7 +419,7 @@ export function resolveProcessEventKind(
     return 'spawn'
   }
   if (raw === 'swarm') {
-    const act = readStr(args, ['action']).toLowerCase()
+    const act = readStr(effectiveArgs, ['action']).toLowerCase()
     if (act === 'add') return 'spawn'
     if (act === 'status' || act === 'models') return 'wait_subagent'
     return 'spawn'
@@ -446,11 +524,13 @@ export interface TranslateProcessLifecycleContext {
  */
 export function translateToolCallToProcessLifecycle(
   toolName: string | null | undefined,
-  args: Record<string, unknown> | undefined,
+  rawArgs: Record<string, unknown> | undefined,
   status: ProcessEventStatus,
   ctx: TranslateProcessLifecycleContext,
 ): ProcessLifecycleEvent | null {
-  const kind = resolveProcessEventKind(toolName, args)
+  const unwrapped = unwrapMcpToolCall(toolName, rawArgs)
+  const args = unwrapped.args
+  const kind = resolveProcessEventKind(unwrapped.toolName, args)
   if (!kind) return null
 
   const fieldOpts = { secrets: ctx.secrets, specialists: ctx.specialists }

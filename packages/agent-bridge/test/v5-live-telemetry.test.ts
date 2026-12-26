@@ -14,8 +14,10 @@ import {
   ProcessLifecycleReducer,
   StreamJsonTurnAccumulator,
   TurnTraceCompactor,
+  classifyTurnTraceKind,
   compactTurnTraceRows,
   extractSubagentActionHintsFromOutput,
+  isSuppressedTraceTool,
   mapCliThoughtToAgentEvent,
   mapProcessEventToAgentEvent,
   mapToolCallToShortActionVerb,
@@ -27,6 +29,7 @@ import {
   serializeTurnTracePayload,
   translateToolCallToCliAction,
   translateToolCallToProcessLifecycle,
+  unwrapMcpToolCall,
   type CliActionEvent,
   type CliThoughtEvent,
   type ProcessEventKind,
@@ -928,6 +931,478 @@ describe('XuZhang V5 Live Telemetry — Deliverable 3: Daemon TurnTraceCompactor
       expect(parsed.rows.some((r) => r.kind === 'canvas_focus' && r.basename === '方案_第1章.docx')).toBe(true)
       expect(finalPayload.summary).not.toContain('整理回复')
       expect(finalPayload.summary).not.toContain('专项分析')
+    }
+  })
+
+  it('unwraps call_mcp_tool / use_mcp_tool wrappers for classification, suppression, and live folded relay telemetry', async () => {
+    const listArgs = {
+      ServerName: 'agentrouter-container',
+      ToolName: 'container_space_list',
+      Arguments: { folder: '招标输入资料' },
+    }
+    expect(unwrapMcpToolCall('call_mcp_tool', listArgs)).toEqual({
+      toolName: 'container_space_list',
+      args: { folder: '招标输入资料' },
+    })
+    expect(resolveProcessEventKind('call_mcp_tool', listArgs)).toBe('read')
+    expect(classifyTurnTraceKind('call_mcp_tool', listArgs)).toBe('read')
+    expect(mapToolCallToShortActionVerb('call_mcp_tool', listArgs)).toBe('检索资料中…')
+    expect(translateToolCallToCliAction('call_mcp_tool', listArgs)).toMatchObject({
+      category: 'search',
+      verb: '盘点目录',
+      target: '招标输入资料',
+    })
+
+    const writeArgs = {
+      ServerName: 'agentrouter-container',
+      ToolName: 'container_space_write',
+      Arguments: JSON.stringify({ filename: '技术方案总稿.docx', summary: '补充偏离表' }),
+    }
+    expect(unwrapMcpToolCall('default_api:call_mcp_tool', writeArgs)).toEqual({
+      toolName: 'container_space_write',
+      args: { filename: '技术方案总稿.docx', summary: '补充偏离表' },
+    })
+    expect(classifyTurnTraceKind('default_api:call_mcp_tool', writeArgs)).toBe('write')
+    expect(translateToolCallToCliAction('default_api:call_mcp_tool', writeArgs)).toMatchObject({
+      category: 'write',
+      verb: '写入文档',
+      target: '技术方案总稿.docx',
+      detail: '补充偏离表',
+    })
+
+    const focusArgs = {
+      tool_name: 'container_canvas_focus',
+      arguments: JSON.stringify({ view: 'doc', path: '技术方案总稿.docx', section: '§3.1', page: 14 }),
+    }
+    expect(resolveProcessEventKind('use_mcp_tool', focusArgs)).toBe('canvas_focus')
+    expect(classifyTurnTraceKind('use_mcp_tool', focusArgs)).toBe('canvas_focus')
+    const focusProc = translateToolCallToProcessLifecycle('use_mcp_tool', focusArgs, 'done', {
+      eventId: 'ev_focus_wrap',
+      turnKey: 'tk_wrap',
+      startedAt: '2026-12-26T06:00:00.000Z',
+      updatedAt: '2026-12-26T06:00:01.000Z',
+      durationMs: 1_000,
+    })
+    expect(focusProc).toMatchObject({
+      kind: 'canvas_focus',
+      status: 'done',
+      verb: '已在左侧打开',
+    })
+    expect(focusProc?.summary).toContain('《技术方案总稿.docx》 §3.1 P.14')
+
+    const postMsgArgs = {
+      ServerName: 'agentrouter-container',
+      ToolName: 'container_post_message',
+      Arguments: { body: '已完成核验' },
+    }
+    const postCardArgs = {
+      ServerName: 'agentrouter-container',
+      ToolName: 'container_post_card',
+      Arguments: JSON.stringify({ title: '确认卡片' }),
+    }
+    expect(isSuppressedTraceTool('call_mcp_tool', postMsgArgs)).toBe(true)
+    expect(isSuppressedTraceTool('call_mcp_tool', postCardArgs)).toBe(true)
+    expect(
+      resolveRuntimePrimitive('call_mcp_tool', {
+        ToolName: 'container_dispatch_specialist',
+        Arguments: { TypeName: 'teamwork' },
+      }),
+    ).toBe('teamwork')
+
+    // End-to-end LiveTurnActivityRelay folded mode with call_mcp_tool stream events
+    const posted: PostAgentEventInput[] = []
+    let clock = 8_000_000
+    const relay = new LiveTurnActivityRelay({
+      projectId: 'prj_mcp_unwrap',
+      turnId: 't_unwrap',
+      turnKey: 'tk_unwrap',
+      emitProtocolEvents: true,
+      traceEmitMode: 'folded',
+      traceThrottleMs: 0,
+      now: () => clock,
+      client: {
+        postEvent: async (_pid, input) => {
+          PostAgentEventInputSchema.parse(input)
+          posted.push(input)
+        },
+      },
+    })
+
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'default_api:call_mcp_tool',
+      toolCallId: 'mcp_1',
+      args: listArgs,
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+    clock += 200
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'default_api:call_mcp_tool',
+      toolCallId: 'mcp_1',
+      args: listArgs,
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+    clock += 200
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'mcp_2',
+      args: writeArgs,
+      stepIndex: 2,
+      timestampMs: clock,
+    })
+    clock += 200
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'mcp_2',
+      args: writeArgs,
+      stepIndex: 2,
+      timestampMs: clock,
+    })
+    clock += 200
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'mcp_3',
+      args: focusArgs,
+      stepIndex: 3,
+      timestampMs: clock,
+    })
+    clock += 200
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'mcp_4',
+      args: postMsgArgs,
+      stepIndex: 4,
+      timestampMs: clock,
+    })
+    clock += 100
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'mcp_4',
+      args: postMsgArgs,
+      stepIndex: 4,
+      timestampMs: clock,
+    })
+
+    await relay.finish()
+
+    const finalPayload = posted.at(-1)!.payload
+    expect(finalPayload.kind).toBe('team_activity')
+    if (finalPayload.kind === 'team_activity') {
+      const parsed = JSON.parse(finalPayload.summary) as {
+        rows: Array<{ kind: string; status: string; verb: string; basename?: string }>
+      }
+      expect(parsed.rows.map((r) => r.kind)).toEqual(['read', 'write', 'canvas_focus'])
+      expect(parsed.rows[2]).toMatchObject({
+        kind: 'canvas_focus',
+        basename: '技术方案总稿.docx',
+      })
+      expect(finalPayload.summary).not.toContain('call_mcp_tool')
+      expect(finalPayload.summary).not.toContain('专项分析')
+      expect(finalPayload.summary).not.toContain('整理回复')
+    }
+  })
+
+  it('demotes self-recovered mid-turn tool failures while keeping unrecovered trailing failures pinned crimson', async () => {
+    // 1. Mid-turn failed run_command followed by successful retry -> demoted & coalesced, outer status = 'done'
+    const recoveredRows = compactTurnTraceRows(
+      [
+        { id: 'r1', kind: 'read', status: 'done', verb: '查阅了 1 份文件', target: '招标文件.pdf' },
+        { id: 'c1', kind: 'tool', status: 'failed', verb: '执行校验', target: '解析与核验文档结构', resumable: true },
+        { id: 'c2', kind: 'tool', status: 'done', verb: '执行校验', target: '解析与核验文档结构' },
+        { id: 'w1', kind: 'write', status: 'done', verb: '写入文档', target: '技术方案.docx' },
+      ],
+      'tk_recovered',
+    )
+    expect(recoveredRows.some((r) => r.status === 'failed')).toBe(false)
+    expect(recoveredRows.some((r) => r.resumable)).toBe(false)
+    expect(recoveredRows.find((r) => r.kind === 'tool')).toMatchObject({
+      status: 'done',
+      verb: '执行了 2 项操作',
+    })
+
+    const recoveredWire = mapTurnTraceToAgentEvent(
+      { v: 1, turnKey: 'tk_recovered', rows: recoveredRows },
+      {
+        projectId: 'prj_retry',
+        turnId: 't_rec',
+        agentRole: 'coordinator',
+        agentLabel: 'coordinator',
+        lane: 'frontdesk',
+        final: true,
+      },
+    )
+    PostAgentEventInputSchema.parse(recoveredWire)
+    expect(recoveredWire.payload.kind === 'team_activity' && recoveredWire.payload.status).toBe('done')
+
+    // Mid-turn failed step followed by a currently running retry -> outer status = 'working' (NOT 'error')
+    const inProgressRows = compactTurnTraceRows(
+      [
+        { id: 'c1', kind: 'tool', status: 'failed', verb: '执行校验', target: '解析表格', resumable: true },
+        { id: 'c2', kind: 'tool', status: 'running', verb: '执行校验', target: '解析表格' },
+      ],
+      'tk_retrying',
+    )
+    expect(inProgressRows.some((r) => r.status === 'failed')).toBe(false)
+    expect(inProgressRows.map((r) => r.status)).toEqual(['done', 'running'])
+    const retryingWire = mapTurnTraceToAgentEvent(
+      { v: 1, turnKey: 'tk_retrying', rows: inProgressRows },
+      {
+        projectId: 'prj_retry',
+        turnId: 't_run',
+        agentRole: 'coordinator',
+        agentLabel: 'coordinator',
+        lane: 'frontdesk',
+      },
+    )
+    expect(retryingWire.payload.kind === 'team_activity' && retryingWire.payload.status).toBe('working')
+
+    // 2. Unrecovered trailing failure -> remains pinned crimson 'failed' and outer status = 'error'
+    const unrecoveredRows = compactTurnTraceRows(
+      [
+        { id: 'r1', kind: 'read', status: 'done', verb: '查阅了 1 份文件', target: '招标文件.pdf' },
+        { id: 'c1', kind: 'tool', status: 'failed', verb: '执行校验', target: '解析与核验文档结构', resumable: true },
+      ],
+      'tk_failed',
+    )
+    expect(unrecoveredRows.at(-1)).toMatchObject({
+      id: 'c1',
+      status: 'failed',
+      resumable: true,
+    })
+    const failedWire = mapTurnTraceToAgentEvent(
+      { v: 1, turnKey: 'tk_failed', rows: unrecoveredRows },
+      {
+        projectId: 'prj_retry',
+        turnId: 't_fail',
+        agentRole: 'coordinator',
+        agentLabel: 'coordinator',
+        lane: 'frontdesk',
+        final: true,
+      },
+    )
+    PostAgentEventInputSchema.parse(failedWire)
+    expect(failedWire.payload.kind === 'team_activity' && failedWire.payload.status).toBe('error')
+
+    // 3. End-to-end LiveTurnActivityRelay folded mode: failed run_command recovered by next step
+    const posted: PostAgentEventInput[] = []
+    let clock = 8_500_000
+    const relay = new LiveTurnActivityRelay({
+      projectId: 'prj_retry_live',
+      turnId: 't_retry_live',
+      turnKey: 'tk_retry_live',
+      emitProtocolEvents: true,
+      traceEmitMode: 'folded',
+      traceThrottleMs: 0,
+      now: () => clock,
+      client: {
+        postEvent: async (_pid, input) => {
+          PostAgentEventInputSchema.parse(input)
+          posted.push(input)
+        },
+      },
+    })
+
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'run_command',
+      toolCallId: 'cmd_fail',
+      args: { CommandLine: 'python check.py' },
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+    clock += 300
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'run_command',
+      toolCallId: 'cmd_fail',
+      args: { CommandLine: 'python check.py' },
+      failed: true,
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+    clock += 300
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'run_command',
+      toolCallId: 'cmd_ok',
+      args: { CommandLine: 'python check.py --fix' },
+      stepIndex: 2,
+      timestampMs: clock,
+    })
+    clock += 300
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'run_command',
+      toolCallId: 'cmd_ok',
+      args: { CommandLine: 'python check.py --fix' },
+      stepIndex: 2,
+      timestampMs: clock,
+    })
+    await relay.finish()
+
+    const settled = posted.at(-1)!.payload
+    expect(settled.kind).toBe('team_activity')
+    if (settled.kind === 'team_activity') {
+      expect(settled.status).toBe('done')
+      const parsed = JSON.parse(settled.summary) as { rows: Array<{ status: string }> }
+      expect(parsed.rows.some((r) => r.status === 'failed')).toBe(false)
+    }
+  })
+
+  it('emits transient running thought gap row between tool calls and clears it on next tool_start, container_post_message, or finish()', async () => {
+    const emittedTraces: Array<{
+      status: string
+      rows: Array<{ id: string; kind: string; status: string; verb: string; summary?: string }>
+    }> = []
+    let clock = 9_000_000
+
+    const relay = new LiveTurnActivityRelay({
+      projectId: 'prj_gap_live',
+      turnId: 't_gap_1',
+      turnKey: 'tk_gap_1',
+      emitProtocolEvents: true,
+      traceEmitMode: 'folded',
+      traceThrottleMs: 0,
+      now: () => clock,
+      client: {
+        postEvent: async (_pid, input) => {
+          PostAgentEventInputSchema.parse(input)
+          if (input.payload.kind === 'team_activity' && input.payload.taskType === 'turn_trace') {
+            const parsed = JSON.parse(input.payload.summary) as {
+              rows: Array<{ id: string; kind: string; status: string; verb: string; summary?: string }>
+            }
+            emittedTraces.push({ status: input.payload.status, rows: parsed.rows })
+          }
+        },
+      },
+    })
+
+    // Step 1: tool_start -> running read row, NO synthetic gap
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'g1',
+      args: { ToolName: 'container_space_read', Arguments: { filename: '招标书.pdf' } },
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+    // Step 2: tool_done -> read is done, turn still in-flight -> transient gap_t_gap_1 running thought appears!
+    clock += 500
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'g1',
+      args: { ToolName: 'container_space_read', Arguments: { filename: '招标书.pdf' } },
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+    // Step 3: next real tool_start -> transient gap disappears immediately!
+    clock += 5_000
+    relay.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'g2',
+      args: { ToolName: 'container_space_write', Arguments: { filename: '总稿.docx' } },
+      stepIndex: 2,
+      timestampMs: clock,
+    })
+    // Step 4: tool_done -> transient gap reappears while preparing reply
+    clock += 800
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'g2',
+      args: { ToolName: 'container_space_write', Arguments: { filename: '总稿.docx' } },
+      stepIndex: 2,
+      timestampMs: clock,
+    })
+    // Step 5: container_post_message completes -> replyPosted=true, gap clears and NEVER reappears!
+    clock += 1_200
+    relay.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'g_reply',
+      args: { ToolName: 'container_post_message', Arguments: { body: '最终答复已发送' } },
+      stepIndex: 3,
+      timestampMs: clock,
+    })
+
+    // Wait for queued async emits before finish() so we can inspect live progression
+    await relay.finish()
+
+    // Trace 0: g1 running (no gap)
+    expect(emittedTraces[0]!.rows.some((r) => r.id === 'gap_t_gap_1')).toBe(false)
+    expect(emittedTraces[0]!.rows[0]).toMatchObject({ kind: 'read', status: 'running' })
+
+    // Trace 1: g1 done + transient gap running thought
+    expect(emittedTraces[1]!.status).toBe('working')
+    expect(emittedTraces[1]!.rows.at(-1)).toMatchObject({
+      id: 'gap_t_gap_1',
+      kind: 'thought',
+      status: 'running',
+      verb: '正在思考',
+      summary: '正在整合分析结果并规划下一步…',
+    })
+
+    // Trace 2: g2 started -> gap vanished!
+    expect(emittedTraces[2]!.rows.some((r) => r.id === 'gap_t_gap_1')).toBe(false)
+    expect(emittedTraces[2]!.rows.at(-1)).toMatchObject({ kind: 'write', status: 'running' })
+
+    // Trace 3: g2 done -> gap reappeared
+    expect(emittedTraces[3]!.rows.at(-1)).toMatchObject({
+      id: 'gap_t_gap_1',
+      status: 'running',
+      verb: '正在思考',
+    })
+
+    // Trace 4 (cleared right on container_post_message) & Final settled trace: NO gap row!
+    expect(emittedTraces[4]!.rows.some((r) => r.id === 'gap_t_gap_1')).toBe(false)
+    expect(emittedTraces[4]!.status).toBe('done')
+    expect(emittedTraces.at(-1)!.rows.some((r) => r.id === 'gap_t_gap_1')).toBe(false)
+    expect(emittedTraces.at(-1)!.status).toBe('done')
+
+    // Also verify finish() alone (without container_post_message) never leaves a gap row
+    const posted2: PostAgentEventInput[] = []
+    let clock2 = 9_500_000
+    const relay2 = new LiveTurnActivityRelay({
+      projectId: 'prj_gap_finish',
+      turnId: 't_gap_2',
+      turnKey: 'tk_gap_2',
+      emitProtocolEvents: true,
+      traceEmitMode: 'folded',
+      traceThrottleMs: 0,
+      now: () => clock2,
+      client: {
+        postEvent: async (_pid, input) => {
+          posted2.push(input)
+        },
+      },
+    })
+    relay2.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'read_file',
+      toolCallId: 'f1',
+      args: { Path: '说明.docx' },
+      stepIndex: 1,
+      timestampMs: clock2,
+    })
+    expect(relay2.getFoldedTraceRows().some((r) => r.id === 'gap_t_gap_2')).toBe(true)
+    clock2 += 500
+    await relay2.finish()
+    expect(relay2.getFoldedTraceRows().some((r) => r.id === 'gap_t_gap_2')).toBe(false)
+    const last2 = posted2.at(-1)!.payload
+    expect(last2.kind).toBe('team_activity')
+    if (last2.kind === 'team_activity') {
+      expect(last2.status).toBe('done')
+      expect(last2.summary).not.toContain('gap_t_gap_2')
     }
   })
 })

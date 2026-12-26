@@ -58,6 +58,7 @@ import {
   resolveRuntimePrimitive,
   sanitizeHonestTaskName,
   translateToolCallToProcessLifecycle,
+  unwrapMcpToolCall,
 } from './live-process-telemetry.ts'
 import { sanitizeWatchCustomerSummary } from './prompt-safety.ts'
 import {
@@ -106,6 +107,7 @@ export {
   serializeTurnTracePayload,
   translateToolCallToCliAction,
   translateToolCallToProcessLifecycle,
+  unwrapMcpToolCall,
   type SanitizedCliThought,
   type TranslatedCliAction,
   type TurnTraceDisplayRow,
@@ -1858,9 +1860,11 @@ export async function emitTeamworkSubagentMilestones(
  */
 export function translateToolCallToCustomerLabel(
   toolName: string | null | undefined,
-  args?: Record<string, unknown>,
+  rawArgs?: Record<string, unknown>,
 ): string {
-  const raw = normalizeCliToolName(toolName)
+  const unwrapped = unwrapMcpToolCall(toolName, rawArgs)
+  const args = unwrapped.args
+  const raw = normalizeCliToolName(unwrapped.toolName)
   if (!raw) return '正在推进专项处理步骤…'
 
   const pathHint = String(args?.Path ?? args?.path ?? args?.file ?? '').toLowerCase()
@@ -2067,6 +2071,9 @@ export class LiveTurnActivityRelay {
   private lastActivityAtMs: number
   private staleWarnedForCurrentSilence = false
   private stopped = false
+  private inFlightTurn = false
+  private replyPosted = false
+  private lastEmittedTraceHadGap = false
   private stepSeq = 0
   private thoughtSeq = 0
   private thoughtEmitTick = 0
@@ -2186,6 +2193,9 @@ export class LiveTurnActivityRelay {
   }
 
   getFoldedTraceRows(): TurnTraceDisplayRow[] {
+    if (this.traceEmitMode === 'folded') {
+      return this.buildTurnTracePayload(false).rows
+    }
     return this.traceCompactor.getRows()
   }
 
@@ -2699,9 +2709,41 @@ export class LiveTurnActivityRelay {
     }
   }
 
+  private buildTurnTracePayload(final = false): TurnTraceWirePayload {
+    const base = this.traceCompactor.buildWirePayload()
+    if (
+      final ||
+      this.traceEmitMode !== 'folded' ||
+      !this.inFlightTurn ||
+      this.replyPosted ||
+      this.stopped ||
+      base.rows.length === 0
+    ) {
+      return base
+    }
+    const hasActiveRow = base.rows.some((r) => r.status === 'running' || r.status === 'waiting')
+    if (hasActiveRow) {
+      return base
+    }
+    const ts = this.now()
+    const gapRow: TurnTraceDisplayRow = {
+      id: `gap_${this.turnId}`,
+      kind: 'thought',
+      status: 'running',
+      verb: '正在思考',
+      summary: '正在整合分析结果并规划下一步…',
+      startedAt: new Date(this.lastActivityAtMs).toISOString(),
+      updatedAt: new Date(ts).toISOString(),
+    }
+    return {
+      ...base,
+      rows: [...base.rows, gapRow],
+    }
+  }
+
   private scheduleTurnTraceFlush(immediate: boolean): void {
     if (this.stopped || this.traceEmitMode !== 'folded') return
-    const payload = this.traceCompactor.buildWirePayload()
+    const payload = this.buildTurnTracePayload(false)
     if (!this.traceCompactor.hasChangesSinceLastEmit(payload)) return
 
     const nowMs = this.now()
@@ -2732,10 +2774,11 @@ export class LiveTurnActivityRelay {
       clearTimeout(this.tracePendingTimer)
       this.tracePendingTimer = null
     }
-    const payload = this.traceCompactor.buildWirePayload()
+    const payload = this.buildTurnTracePayload(final)
     if (payload.rows.length === 0) return
     if (!final && !this.traceCompactor.hasChangesSinceLastEmit(payload)) return
     this.traceCompactor.markEmitted(payload)
+    this.lastEmittedTraceHadGap = payload.rows.some((r) => r.id === `gap_${this.turnId}`)
     this.lastTraceEmitAtMs = this.now()
     this.enqueueTurnTraceEmit(payload, final)
   }
@@ -2772,19 +2815,34 @@ export class LiveTurnActivityRelay {
     }
 
     if (activity.kind === 'thinking') {
+      this.inFlightTurn = true
       this.handleThinkingActivity(activity, ts)
       return
     }
 
     if (activity.kind === 'text_delta') {
+      this.inFlightTurn = false
       this.finalizeActiveThought(ts)
+      if (this.traceEmitMode === 'folded' && this.lastEmittedTraceHadGap) {
+        this.scheduleTurnTraceFlush(true)
+      }
       return
     }
 
     if (activity.kind === 'tool_start' && activity.toolName) {
+      const unwrapped = unwrapMcpToolCall(activity.toolName, activity.args)
+      const effectiveToolName = unwrapped.toolName
+      const effectiveArgs = unwrapped.args
+      const normalizedTool = normalizeCliToolName(effectiveToolName)
+      const isReplyWrapper = normalizedTool === 'container_post_message'
+      if (isReplyWrapper) {
+        this.inFlightTurn = false
+      } else {
+        this.inFlightTurn = true
+      }
       this.finalizeActiveThought(ts)
-      const silent = this.isSilentFeedbackCall(activity.toolName, activity.args)
-      const label = translateToolCallToCustomerLabel(activity.toolName, activity.args)
+      const silent = this.isSilentFeedbackCall(effectiveToolName, effectiveArgs)
+      const label = translateToolCallToCustomerLabel(effectiveToolName, effectiveArgs)
       const dedupeKey = this.buildActionKey(activity.toolCallId)
       if (this.activeSteps.has(dedupeKey) || this.activeActions.has(dedupeKey)) {
         // Support in-place transition running <-> waiting on the exact same toolCallId!
@@ -2833,20 +2891,20 @@ export class LiveTurnActivityRelay {
         this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'running', ts, false), false)
       }
 
-      const translated = translateToolCallToCliAction(activity.toolName, activity.args, {
+      const translated = translateToolCallToCliAction(effectiveToolName, effectiveArgs, {
         knownFileNames: this.knownFileNames,
         secrets: this.secrets,
         specialists: this.specialists,
         maxDetailChars: this.getActionDetailMaxChars(),
       })
-      const processKind = resolveProcessEventKind(activity.toolName, activity.args)
+      const processKind = resolveProcessEventKind(effectiveToolName, effectiveArgs)
       const initialStatus: CliActionStatus = activity.waiting ? 'waiting' : 'running'
       const trackedAction: TrackedCliAction = {
         actionId: dedupeKey,
-        toolName: activity.toolName,
+        toolName: effectiveToolName,
         category: translated.category,
         processKind,
-        args: activity.args,
+        args: effectiveArgs,
         silent,
         verb: translated.verb,
         target: translated.target,
@@ -2862,8 +2920,8 @@ export class LiveTurnActivityRelay {
       // Track multi-primitive background tasks (`teamwork` / `agent` / `cron`)
       const bgItem = this.bgTracker.recordToolStart({
         taskId: dedupeKey,
-        toolName: activity.toolName,
-        args: activity.args,
+        toolName: effectiveToolName,
+        args: effectiveArgs,
         defaultModel: activity.model ?? this.defaultModel,
         nowIso,
         secrets: this.secrets,
@@ -2876,27 +2934,42 @@ export class LiveTurnActivityRelay {
     }
 
     if (activity.kind === 'tool_done' && activity.toolName) {
-      this.finalizeActiveThought(ts)
-      const silent = this.isSilentFeedbackCall(activity.toolName, activity.args)
+      const unwrapped = unwrapMcpToolCall(activity.toolName, activity.args)
       const targetKey = activity.toolCallId
         ? `tc_${this.turnId}_${activity.toolCallId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
         : null
       const matchStep = targetKey
         ? this.activeSteps.get(targetKey)
         : [...this.activeSteps.values()].reverse().find((s) => !s.done && s.stepKey !== wakeupKey)
+      const matchAction = targetKey
+        ? this.activeActions.get(targetKey)
+        : [...this.activeActions.values()]
+            .reverse()
+            .find((a) => !a.done && a.toolName === unwrapped.toolName) ??
+          [...this.activeActions.values()].reverse().find((a) => !a.done)
+
+      const effectiveToolName =
+        normalizeCliToolName(unwrapped.toolName) === 'call_mcp_tool' && matchAction
+          ? matchAction.toolName
+          : unwrapped.toolName
+      const effectiveArgs = unwrapped.args ?? matchAction?.args
+      const normalizedTool = normalizeCliToolName(effectiveToolName)
+      const isReplyPosted = normalizedTool === 'container_post_message' && !activity.failed
+      if (isReplyPosted) {
+        this.replyPosted = true
+        this.inFlightTurn = false
+      } else {
+        this.inFlightTurn = true
+      }
+
+      this.finalizeActiveThought(ts)
+      const silent = Boolean(matchAction?.silent) || this.isSilentFeedbackCall(effectiveToolName, effectiveArgs)
       if (matchStep && !matchStep.done) {
         matchStep.done = true
         if (!silent && this.traceEmitMode !== 'folded') {
           this.enqueueStepEmit(this.buildStepPayload(matchStep, 'done', ts, false), false)
         }
       }
-
-      const matchAction = targetKey
-        ? this.activeActions.get(targetKey)
-        : [...this.activeActions.values()]
-            .reverse()
-            .find((a) => !a.done && a.toolName === activity.toolName) ??
-          [...this.activeActions.values()].reverse().find((a) => !a.done)
 
       const finalStatus: CliActionStatus = activity.failed ? 'failed' : 'done'
 
@@ -2910,7 +2983,7 @@ export class LiveTurnActivityRelay {
       } else if (!matchAction && this.activeActions.size < maxToolSteps) {
         const key = targetKey ?? this.buildActionKey()
         const startedAtMs = Math.max(this.turnStartedAtMs, ts - 400)
-        const label = translateToolCallToCustomerLabel(activity.toolName, activity.args)
+        const label = translateToolCallToCustomerLabel(effectiveToolName, effectiveArgs)
         const trackedStep: TrackedToolStep = {
           stepKey: key,
           label,
@@ -2922,19 +2995,19 @@ export class LiveTurnActivityRelay {
           this.enqueueStepEmit(this.buildStepPayload(trackedStep, 'done', ts, false), false)
         }
 
-        const translated = translateToolCallToCliAction(activity.toolName, activity.args, {
+        const translated = translateToolCallToCliAction(effectiveToolName, effectiveArgs, {
           knownFileNames: this.knownFileNames,
           secrets: this.secrets,
           specialists: this.specialists,
           maxDetailChars: this.getActionDetailMaxChars(),
         })
-        const processKind = resolveProcessEventKind(activity.toolName, activity.args)
+        const processKind = resolveProcessEventKind(effectiveToolName, effectiveArgs)
         const trackedAction: TrackedCliAction = {
           actionId: key,
-          toolName: activity.toolName,
+          toolName: effectiveToolName,
           category: translated.category,
           processKind,
-          args: activity.args,
+          args: effectiveArgs,
           silent,
           verb: translated.verb,
           target: translated.target,
@@ -2947,8 +3020,8 @@ export class LiveTurnActivityRelay {
         this.activeActions.set(key, trackedAction)
         this.bgTracker.recordToolStart({
           taskId: key,
-          toolName: activity.toolName,
-          args: activity.args,
+          toolName: effectiveToolName,
+          args: effectiveArgs,
           defaultModel: activity.model ?? this.defaultModel,
           nowIso,
           secrets: this.secrets,
@@ -2957,6 +3030,10 @@ export class LiveTurnActivityRelay {
         this.enrichActionFromOutput(trackedAction, activity.toolOutput, ts)
         this.emitActionAndProcess(trackedAction, finalStatus, ts)
         this.flushBackgroundTasksIfChanged(nowIso)
+      }
+
+      if (isReplyPosted && this.traceEmitMode === 'folded' && this.lastEmittedTraceHadGap) {
+        this.scheduleTurnTraceFlush(true)
       }
 
       // If a non-async background task tool failed immediately, reflect done state cleanly
@@ -2968,8 +3045,12 @@ export class LiveTurnActivityRelay {
     }
 
     if (activity.kind === 'result') {
+      this.inFlightTurn = false
       this.finalizeActiveThought(ts)
       this.completeOpenSteps(ts)
+      if (this.traceEmitMode === 'folded' && this.lastEmittedTraceHadGap) {
+        this.scheduleTurnTraceFlush(true)
+      }
     }
   }
 
@@ -3069,8 +3150,12 @@ export class LiveTurnActivityRelay {
           if (lastTc && typeof lastTc === 'object' && !Array.isArray(lastTc)) {
             const rec = lastTc as Record<string, unknown>
             if (typeof rec.name === 'string' && rec.name.trim()) {
-              latestToolName = rec.name.trim()
-              latestArgs = parseStreamToolArgs(rec.args ?? rec.arguments)
+              const unwrapped = unwrapMcpToolCall(
+                rec.name.trim(),
+                parseStreamToolArgs(rec.args ?? rec.arguments),
+              )
+              latestToolName = unwrapped.toolName
+              latestArgs = unwrapped.args
             }
           }
           const normalizedChildTool = normalizeCliToolName(latestToolName)
@@ -3236,13 +3321,14 @@ export class LiveTurnActivityRelay {
                 : `s${stepIdx}_i${i}`
           if (this.seenTranscriptToolKeys.has(tcId)) continue
           this.seenTranscriptToolKeys.add(tcId)
-          const args = parseStreamToolArgs(rec.args ?? rec.arguments)
+          const parsedArgs = parseStreamToolArgs(rec.args ?? rec.arguments)
+          const unwrapped = unwrapMcpToolCall(name, parsedArgs)
           const deferUntilGeneric = stepType === 'PLANNER_RESPONSE' && !isFailed
           this.recordStreamActivity({
             kind: !deferUntilGeneric && (isDone || isFailed) ? 'tool_done' : 'tool_start',
-            toolName: name,
+            toolName: unwrapped.toolName,
             toolCallId: tcId,
-            args,
+            args: unwrapped.args,
             ...(isWaiting ? { waiting: true } : {}),
             ...(isFailed ? { failed: true } : {}),
             ...(rowModel ? { model: rowModel } : {}),
@@ -3291,10 +3377,24 @@ export class LiveTurnActivityRelay {
             if (trackedAction) {
               const enriched = this.enrichActionFromOutput(trackedAction, rawOut, nowMs)
               const nextStatus: CliActionStatus = isFailed ? 'failed' : 'done'
+              if (
+                normalizeCliToolName(trackedAction.toolName) === 'container_post_message' &&
+                !isFailed
+              ) {
+                this.replyPosted = true
+                this.inFlightTurn = false
+              }
               if (!trackedAction.done || enriched || trackedAction.status !== nextStatus) {
                 trackedAction.done = true
                 trackedAction.status = nextStatus
                 this.emitActionAndProcess(trackedAction, nextStatus, nowMs)
+              }
+              if (
+                this.replyPosted &&
+                this.traceEmitMode === 'folded' &&
+                this.lastEmittedTraceHadGap
+              ) {
+                this.scheduleTurnTraceFlush(true)
               }
             }
             if (trackedStep && !trackedStep.done) {
@@ -3337,6 +3437,7 @@ export class LiveTurnActivityRelay {
     }
     const ts = this.now()
     const nowIso = new Date(ts).toISOString()
+    this.inFlightTurn = false
     this.finalizeActiveThought(ts)
     this.completeOpenSteps(ts)
     if (this.traceEmitMode === 'folded') {
