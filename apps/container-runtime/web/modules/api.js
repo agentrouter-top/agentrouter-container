@@ -600,6 +600,13 @@ export async function presignProjectFile(projectId, fileOrMeta, prefix = null, o
     bytes: meta.bytes,
     ...(mergedOptions.sha256 ? { sha256: String(mergedOptions.sha256).toLowerCase() } : {}),
     ...(mergedOptions.area ? { area: String(mergedOptions.area) } : {}),
+    ...(mergedOptions.lifecycleBucket || mergedOptions.bucket
+      ? { lifecycleBucket: String(mergedOptions.lifecycleBucket || mergedOptions.bucket) }
+      : {}),
+    ...(mergedOptions.collisionMode || mergedOptions.collision
+      ? { collisionMode: String(mergedOptions.collisionMode || mergedOptions.collision) }
+      : {}),
+    ...(mergedOptions.replaceFileId ? { replaceFileId: String(mergedOptions.replaceFileId) } : {}),
   }
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/files/presign`, {
     method: 'POST',
@@ -664,6 +671,12 @@ export async function uploadProjectFile(projectId, file, prefix = null, options 
   }
   if (options.area) {
     headers['X-Sandbox-Area'] = String(options.area)
+  }
+  if (options.lifecycleBucket || options.bucket) {
+    headers['X-Sandbox-Bucket'] = String(options.lifecycleBucket || options.bucket)
+  }
+  if (options.collisionMode || options.collision) {
+    headers['X-Sandbox-Collision'] = String(options.collisionMode || options.collision)
   }
   if (options.sha256) {
     headers['X-Sandbox-Sha256'] = String(options.sha256)
@@ -1791,3 +1804,5 @@ export async function listFeedbackInbox(query = {}, opts = {}) {
   const suffix = qs.toString() ? `?${qs.toString()}` : ''
   return apiFetchWithRetry(`/api/feedback${suffix}`, pickRetryOpts(opts))
 }
+
+export * from './api-tree-crud.js'

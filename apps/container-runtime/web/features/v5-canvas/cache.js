@@ -32,18 +32,18 @@ export function buildFileVersionToken(file) {
 }
 
 export function buildSlotKey({ space = 'repo', projectId = '', file = null, view = 'file', versionHint = '' } = {}) {
-  const s = space === 'personal' ? 'personal' : 'repo'
+  const s = space === 'external_ref' || file?.isExternalRef ? 'external_ref' : space === 'personal' ? 'personal' : 'repo'
   const pid = s === 'personal' ? '' : String(projectId || '')
   if (view === 'brief') return `brief:${pid}:${String(versionHint || '')}`
-  const fid = String(file?.id || file?.fileId || 'primary')
+  const fid = s === 'external_ref' ? `${file?.refId || ''}:${file?.sourceFileId || file?.id || ''}` : String(file?.id || file?.fileId || 'primary')
   const ver = String(versionHint || buildFileVersionToken(file))
   return `${s}:${pid}:${fid}:${ver}`
 }
 
 export function buildDataCacheKey({ space = 'repo', projectId = '', file = null, kind = 'buffer' } = {}) {
-  const s = space === 'personal' ? 'personal' : 'repo'
+  const s = space === 'external_ref' || file?.isExternalRef ? 'external_ref' : space === 'personal' ? 'personal' : 'repo'
   const pid = s === 'personal' ? '' : String(projectId || '')
-  const fid = String(file?.id || file?.fileId || '')
+  const fid = s === 'external_ref' ? `${file?.refId || ''}:${file?.sourceFileId || file?.id || ''}` : String(file?.id || file?.fileId || '')
   const ver = buildFileVersionToken(file)
   return `${s}:${pid}:${fid}:${kind}:${ver}`
 }
@@ -599,9 +599,21 @@ export function parseStandaloneParams() {
 }
 
 export function buildFileAccessors(apiClient, file, space = 'repo', projectId = null) {
+  const isExternalRef = space === 'external_ref' || Boolean(file?.isExternalRef)
+  const callOpt = (signal) => (signal ? { signal } : undefined)
+  if (isExternalRef) {
+    const refId = file?.refId || file?.externalRef?.id || ''
+    const childId = file?.sourceFileId || file?.id || null
+    return {
+      fetchBuffer: (signal = null) => apiClient.fetchExternalRefArrayBuffer(projectId, refId, childId, callOpt(signal)),
+      fetchPreviewPdfBuffer: null,
+      fetchText: (signal = null) => apiClient.fetchExternalRefText(projectId, refId, childId, callOpt(signal)),
+      downloadUrl: typeof apiClient.buildExternalRefDownloadUrl === 'function' ? apiClient.buildExternalRefDownloadUrl(projectId, refId, childId) : '',
+      spaceLabel: '外部引用 · 只读',
+    }
+  }
   const isPersonal = space === 'personal' || file?.spaceScope === 'shared_customer' || file?.scope === 'shared_customer'
   const previewFn = isPersonal ? apiClient.fetchPersonalSpacePreviewPdfArrayBuffer : apiClient.fetchFilePreviewPdfArrayBuffer
-  const callOpt = (signal) => (signal ? { signal } : undefined)
   return {
     fetchBuffer: (signal = null) => {
       const o = callOpt(signal)
@@ -726,4 +738,51 @@ export function mountCanvasWindowActions({
     scope.replaceChildren(universalBar, ...(scope.childNodes || []))
   }
   syncCanvasFullscreenDom({ rootEl, scopeEl: scope, isFullscreen, isStandaloneMode })
+}
+
+export function attachCanvasExternalRefBanner(slotEl, file) {
+  if (!slotEl || !file?.isExternalRef) return
+  for (const stale of slotEl.querySelectorAll?.('.v5-canvas-ro-banner') || []) stale.remove?.()
+  const banner = el('div', { className: 'v5-canvas-ro-banner', role: 'status', dataset: { testid: 'canvas-ro-banner' } },
+    el('span', {
+      className: 'v5-canvas-ro-left',
+      text: file.stale
+        ? `只读引用源已移除 · 原位置：${file.sourcePath || file.filename}`
+        : `只读引用挂载 · 源位置：${file.sourcePath || file.filename}（零副本复制，当前工程不可覆盖源文件）`,
+    }),
+    el('span', { className: 'v5-canvas-ro-actions' },
+      el('button', {
+        type: 'button', className: 'v5-canvas-ro-btn', dataset: { testid: 'btn-canvas-ref-source' }, text: '查看源位置',
+        on: { click: () => dispatchSafeWindowEvent('xuzhang:external-ref-action', { action: 'source-info', ref: file.externalRef || file }) },
+      }),
+      el('button', {
+        type: 'button', className: 'v5-canvas-ro-btn', dataset: { testid: 'btn-canvas-ref-unmount' }, text: '移除引用',
+        on: { click: () => dispatchSafeWindowEvent('xuzhang:external-ref-action', { action: 'unmount', ref: file.externalRef || file }) },
+      }),
+    ),
+  )
+  const bar = slotEl.querySelector?.('.v5-viewer-bar, .v5-a4-zoom-bar')
+  if (bar && bar.parentNode) bar.after ? bar.after(banner) : bar.parentNode.insertBefore(banner, bar.nextSibling)
+  else slotEl.prepend ? slotEl.prepend(banner) : slotEl.insertBefore?.(banner, slotEl.firstChild || null)
+}
+
+export function attachCanvasReplaceRefreshBanner(slotEl, { fileId, versionNum = 2, filename = '' } = {}) {
+  if (!slotEl || !fileId) return
+  for (const stale of slotEl.querySelectorAll?.('.v5-canvas-refresh-toast') || []) stale.remove?.()
+  const banner = el('div', { className: 'v5-canvas-refresh-toast', role: 'status', dataset: { testid: 'canvas-refresh-toast' } },
+    el('span', { className: 'v5-canvas-refresh-left', text: `✓ 「${filename || '当前文档'}」已更新至 v${versionNum}（历史版本已留存）` }),
+    el('span', { className: 'v5-canvas-refresh-actions' },
+      el('button', {
+        type: 'button', className: 'v5-canvas-refresh-link', dataset: { testid: 'canvas-refresh-history-btn' }, text: '查看历史',
+        on: { click: () => dispatchSafeWindowEvent('xuzhang:open-file-versions', { fileId }) },
+      }),
+      el('button', {
+        type: 'button', className: 'v5-canvas-refresh-close', 'aria-label': '关闭提示', text: '×',
+        on: { click: () => banner.remove?.() },
+      }),
+    ),
+  )
+  const bar = slotEl.querySelector?.('.v5-viewer-bar, .v5-a4-zoom-bar')
+  if (bar && bar.parentNode) bar.after ? bar.after(banner) : bar.parentNode.insertBefore(banner, bar.nextSibling)
+  else slotEl.prepend ? slotEl.prepend(banner) : slotEl.insertBefore?.(banner, slotEl.firstChild || null)
 }

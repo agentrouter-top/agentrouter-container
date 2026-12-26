@@ -26,6 +26,9 @@ export const state = {
   previewProjectId: null,
   previewProject: null,
   previewFiles: [],
+  previewFolders: [],
+  previewExternalRefs: [],
+  previewTrashCount: 0,
   previewAnnotations: [],
   previewMasterDoc: null,
   previewShowArchived: false,
@@ -79,6 +82,9 @@ export const state = {
   personalSpaceUploadErrors: [],
   railCollapsed: false,
   railSearchQuery: '',
+  treeSelectedIds: new Set(),
+  treeSelectionAnchorId: null,
+  treeEditingNodeKey: null,
 
   // Left 60% canvas & preview state
   activeLeftTab: 'brief', // 'brief' | 'doc' | 'swarm' | 'file' | 'versions' | 'delivery'
@@ -220,10 +226,15 @@ export function isPreviewDetachedFromChat(s = state) {
 export function syncChatAndPreviewProject({
   project = null,
   files = [],
+  folders = undefined,
+  externalRefs = undefined,
+  trashCount = undefined,
   annotations = [],
   masterDoc = null,
 } = {}) {
+  const prevPid = state.previewProjectId
   const pid = project?.id || null
+  const projectChanged = pid !== prevPid
   state.chatProjectId = pid
   state.chatProject = project
   state.activeProjectId = pid
@@ -233,6 +244,27 @@ export function syncChatAndPreviewProject({
   state.previewProjectId = pid
   state.previewProject = project
   state.previewFiles = Array.isArray(files) ? files : []
+  if (folders !== undefined) {
+    state.previewFolders = Array.isArray(folders) ? folders : []
+  } else if (projectChanged || !pid) {
+    state.previewFolders = []
+  }
+  if (externalRefs !== undefined) {
+    state.previewExternalRefs = Array.isArray(externalRefs) ? externalRefs : []
+  } else if (projectChanged || !pid) {
+    state.previewExternalRefs = []
+  }
+  if (trashCount !== undefined) {
+    state.previewTrashCount = Math.max(0, Number(trashCount) || 0)
+  } else if (projectChanged || !pid) {
+    state.previewTrashCount = 0
+  }
+  if (projectChanged || !pid) {
+    if (state.treeSelectedIds instanceof Set) state.treeSelectedIds.clear()
+    else state.treeSelectedIds = new Set()
+    state.treeSelectionAnchorId = null
+    state.treeEditingNodeKey = null
+  }
   state.previewAnnotations = Array.isArray(annotations) ? annotations : []
   state.previewMasterDoc = masterDoc
   if (pid && state.previewUpdatedProjectIds?.[pid]) {

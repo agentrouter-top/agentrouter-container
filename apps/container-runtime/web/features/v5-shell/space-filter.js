@@ -1,6 +1,7 @@
 // Pure domain helpers for Dual-Space filtering & multi-level repository directory trees (`v5-shell`).
 
 import { state } from '../../modules/state.js'
+import { buildFourBucketRepoTree, filterFourBucketRepoTree } from './tree-taxonomy.js'
 
 const NATURAL_COLLATOR =
   typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
@@ -15,27 +16,6 @@ export function getActiveEngineeringRepos(projects = state.projects) {
   return (Array.isArray(projects) ? projects : []).filter(
     (p) => p && p.id && !p.purgedAt && !p.archivedAt,
   )
-}
-
-function resolveRepoDirSegments(file, rawPath) {
-  const cleanRel = rawPath.replace(/^\/+/, '').replace(/^(?:inputs|deliverables|working)\//i, '')
-  const parts = cleanRel.split('/').filter(Boolean)
-  if (parts.length > 1) {
-    const dirParts = parts.slice(0, -1)
-    if (file.area === 'working' && dirParts[0] === 'working-drafts') {
-      return ['工作草稿', ...dirParts.slice(1)]
-    }
-    if (
-      file.area === 'deliverables' &&
-      (/^v\d+(?:\.\d+)*$/i.test(dirParts[0]) || dirParts[0] === 'deliverables')
-    ) {
-      return ['交付成稿', ...dirParts]
-    }
-    return dirParts
-  }
-  if (file.area === 'deliverables') return ['交付成稿']
-  if (file.area === 'working') return ['工作草稿']
-  return ['项目原件']
 }
 
 function finalizeTreeFolder(node, isTopLevel = false) {
@@ -57,122 +37,63 @@ function finalizeTreeFolder(node, isTopLevel = false) {
 }
 
 let cachedTreeFilesRef = null
+let cachedTreeFoldersRef = null
 let cachedTreeFilesSig = ''
 let cachedTreeResult = null
 
-export function computeFilesFastSignature(files = []) {
-  if (!Array.isArray(files) || files.length === 0) return '0'
-  const len = files.length
-  const first = files[0]
-  const mid = files[len >> 1]
-  const last = files[len - 1]
-  return `${len}:${first?.id || ''}:${first?.path || first?.filename || ''}:${mid?.id || ''}:${mid?.path || mid?.filename || ''}:${last?.id || ''}:${last?.path || last?.filename || ''}:${last?.version || ''}`
+export function computeFilesFastSignature(files = [], folders = null, externalRefs = null, trashCount = null) {
+  const fileList = Array.isArray(files) ? files : []
+  let fileSig = '0'
+  if (fileList.length > 0) {
+    const len = fileList.length
+    const first = fileList[0]
+    const mid = fileList[len >> 1]
+    const last = fileList[len - 1]
+    fileSig = `${len}:${first?.id || ''}:${first?.path || first?.filename || ''}:${first?.lifecycleBucket || ''}:${first?.versionNum || first?.version || ''}:${mid?.id || ''}:${mid?.path || mid?.filename || ''}:${mid?.lifecycleBucket || ''}:${last?.id || ''}:${last?.path || last?.filename || ''}:${last?.lifecycleBucket || ''}:${last?.versionNum || last?.version || ''}`
+  }
+  if (folders === null && externalRefs === null && trashCount === null) {
+    return fileSig
+  }
+  const fldList = Array.isArray(folders) ? folders : []
+  const fldSig =
+    fldList.length === 0
+      ? '0'
+      : `${fldList.length}:${fldList[0]?.id || fldList[0]?.path || ''}:${fldList[fldList.length - 1]?.id || fldList[fldList.length - 1]?.path || ''}`
+  const refList = Array.isArray(externalRefs) ? externalRefs : []
+  const refSig =
+    refList.length === 0
+      ? '0'
+      : `${refList.length}:${refList[0]?.id || ''}:${refList[refList.length - 1]?.id || ''}:${refList[refList.length - 1]?.stale ? 1 : 0}`
+  const trSig = trashCount === null || trashCount === undefined ? '' : `|t:${Number(trashCount) || 0}`
+  return `${fileSig}|f:${fldSig}|r:${refSig}${trSig}`
 }
 
-export function groupRepoFilesForTreeCached(files = []) {
+export function groupRepoFilesForTreeCached(files = [], folders = state.previewFolders) {
   const list = Array.isArray(files) ? files : []
-  const sig = computeFilesFastSignature(list)
-  if (list === cachedTreeFilesRef && sig === cachedTreeFilesSig && cachedTreeResult) {
+  const fldList = Array.isArray(folders) ? folders : []
+  const sig = computeFilesFastSignature(list, fldList)
+  if (
+    list === cachedTreeFilesRef &&
+    fldList === cachedTreeFoldersRef &&
+    sig === cachedTreeFilesSig &&
+    cachedTreeResult
+  ) {
     return cachedTreeResult
   }
-  const tree = groupRepoFilesForTree(list)
+  const tree = groupRepoFilesForTree(list, fldList)
   cachedTreeFilesRef = list
+  cachedTreeFoldersRef = fldList
   cachedTreeFilesSig = sig
   cachedTreeResult = tree
   return tree
 }
 
-export function groupRepoFilesForTree(files = []) {
-  const root = {
-    name: '',
-    path: '',
-    isDeliverable: false,
-    folders: [],
-    files: [],
-    totalFileCount: 0,
-  }
-  const folderMap = new Map()
-
-  for (const file of Array.isArray(files) ? files : []) {
-    if (!file || !file.id) continue
-    const rawPath = String(file.path || file.filename || '').replace(/\\/g, '/').trim()
-    const fname = String(file.filename || rawPath.split('/').pop() || '').trim()
-    if (!fname || fname.toLowerCase() === 'readme.md') continue
-
-    const dirSegments = resolveRepoDirSegments(file, rawPath)
-    let parent = root
-    let accPath = ''
-    for (let i = 0; i < dirSegments.length; i += 1) {
-      const seg = dirSegments[i]
-      accPath = accPath ? `${accPath}/${seg}` : seg
-      let folderNode = folderMap.get(accPath)
-      if (!folderNode) {
-        folderNode = {
-          name: seg,
-          path: accPath,
-          isDeliverable: i === 0 && (file.area === 'deliverables' || seg === '正式交付' || seg === '交付成稿'),
-          folders: [],
-          files: [],
-          totalFileCount: 0,
-        }
-        folderMap.set(accPath, folderNode)
-        parent.folders.push(folderNode)
-      }
-      if (i === 0 && file.area === 'deliverables') {
-        folderNode.isDeliverable = true
-      }
-      parent = folderNode
-    }
-    parent.files.push(file)
-  }
-
-  finalizeTreeFolder(root, true)
-  return root.folders
+export function groupRepoFilesForTree(files = [], folders = []) {
+  return buildFourBucketRepoTree(files, folders)
 }
 
 export function filterRepoTreeNodes(nodes = [], rawQuery = '') {
-  const q = normalizeSearchQuery(rawQuery)
-  if (!q) return Array.isArray(nodes) ? nodes : []
-
-  function prune(node, ancestorMatched) {
-    const selfMatched =
-      ancestorMatched ||
-      String(node.name || '').toLowerCase().includes(q) ||
-      String(node.path || '').toLowerCase().includes(q)
-
-    const matchedFiles = selfMatched
-      ? [...(node.files || [])]
-      : (node.files || []).filter((f) =>
-          `${f?.filename || ''} ${f?.path || ''}`.toLowerCase().includes(q),
-        )
-
-    const matchedFolders = []
-    for (const child of node.folders || []) {
-      const next = prune(child, selfMatched)
-      if (next) matchedFolders.push(next)
-    }
-
-    if (!selfMatched && matchedFiles.length === 0 && matchedFolders.length === 0) {
-      return null
-    }
-
-    const totalFileCount =
-      matchedFiles.length + matchedFolders.reduce((sum, sub) => sum + sub.totalFileCount, 0)
-
-    return {
-      ...node,
-      folders: matchedFolders,
-      files: matchedFiles,
-      totalFileCount,
-    }
-  }
-
-  const out = []
-  for (const node of Array.isArray(nodes) ? nodes : []) {
-    const pruned = prune(node, false)
-    if (pruned) out.push(pruned)
-  }
-  return out
+  return filterFourBucketRepoTree(nodes, rawQuery)
 }
 
 export function buildPersonalFolderTreeNodes(groups = []) {

@@ -1,5 +1,5 @@
 // Draggable Split-Pane Width Resizers for XuZhang V5 (`v5-shell` / `v5-integration`).
-// - Resizer 1 (`#v5-rail-resizer`): Left Directory Rail <-> Center Canvas ([168px, 420px], default 212px / 196px <=1340px)
+// - Resizer 1 (`#v5-rail-resizer`): Left Directory Rail <-> Center Canvas ([168px, 420px], default 280px / 240px <=1340px)
 // - Resizer 2 (`#v5-main-resizer`): Left Canvas Workspace <-> Right Chat Column ([30%, 56%], default 40%)
 // Persists cleanly in localStorage (`xuzhang_v5_layout_widths_v1`), uses pointer capture for 60fps dragging,
 // supports double-click reset, and dispatches rAF-throttled `resize` events so Rigid A4 & PDF viewers re-fit.
@@ -9,8 +9,8 @@ import { h, resolveDoc, resolveWin } from './dom-utils.js'
 export const LAYOUT_WIDTHS_STORAGE_KEY = 'xuzhang_v5_layout_widths_v1'
 export const RAIL_MIN_PX = 168
 export const RAIL_MAX_PX = 420
-export const RAIL_DEFAULT_PX = 212
-export const RAIL_COMPACT_PX = 196
+export const RAIL_DEFAULT_PX = 280
+export const RAIL_COMPACT_PX = 240
 export const RIGHT_COL_MIN_PCT = 30
 export const RIGHT_COL_MAX_PCT = 56
 export const RIGHT_COL_DEFAULT_PCT = 40

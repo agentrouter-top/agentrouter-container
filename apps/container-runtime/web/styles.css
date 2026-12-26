@@ -82,4 +82,5 @@
 @import './styles/features/v5-stream/region-capture.css';
 @import './styles/features/v5-shell/changelog-modal.css';
 @import './styles/changelog.css';
+@import './styles/features/v5-shell/file-tree-crud.css';
 
