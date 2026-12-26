@@ -308,6 +308,28 @@ export async function routeBridge(
       return
     }
 
+    const extRefContentMatch = rest.match(/^\/external-refs\/([^/]+)\/files\/([^/]+)\/content$/)
+    if (method === 'GET' && extRefContentMatch) {
+      const refId = decodePathParam(extRefContentMatch[1]!)
+      const fileId = decodePathParam(extRefContentMatch[2]!)
+      const { meta, bytes } = await store.externalRefs.getExternalRefDownload(
+        projectId,
+        refId,
+        fileId,
+      )
+      await store.recordProjectTrafficAsync(projectId, { fileBytesOut: bytes.byteLength })
+      res.writeHead(200, {
+        'Content-Type': meta.mimeType,
+        'Content-Length': String(bytes.byteLength),
+        'X-Content-Sha256': meta.sha256,
+        'X-External-Ref-ReadOnly': '1',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Disposition': contentDisposition(meta.filename),
+      })
+      res.end(Buffer.from(bytes))
+      return
+    }
+
     const fileContentMatch =
       rest.match(/^\/sandbox\/files\/([^/]+)\/content$/) ??
       rest.match(/^\/files\/([^/]+)\/(?:content|download)$/)

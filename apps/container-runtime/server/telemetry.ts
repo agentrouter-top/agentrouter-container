@@ -202,7 +202,7 @@ export async function getTelemetrySummary(
     const filesRes = await client.query(
       `SELECT COUNT(*)::int AS file_count, COALESCE(SUM(bytes), 0)::bigint AS total_bytes
        FROM sandbox_files
-       WHERE purged_at IS NULL`,
+       WHERE purged_at IS NULL AND deleted_at IS NULL`,
     )
     const holdsRes = await client.query(
       `SELECT COALESCE(SUM(amount_credits), 0)::bigint AS held_credits

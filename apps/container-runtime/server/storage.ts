@@ -281,6 +281,68 @@ export class SandboxStorage {
     }
   }
 
+  async copyProjectBlobToSpace(input: {
+    sourceStorageRelPath: string
+    expectedSourceSha256: string
+    expectedBytes: number
+    sourceSubject: string
+    sourceProjectId: string
+    scope: SharedSpaceScope
+    ownerSubject: string | null
+    fileId: string
+    filename: string
+  }): Promise<StoredFileResult | null> {
+    if (!input.sourceStorageRelPath || !input.sourceStorageRelPath.trim()) {
+      return null
+    }
+    const sourceProjectPrefix = `${this.buildProjectPrefix(input.sourceSubject, input.sourceProjectId)}/`
+    let normalizedSourceKey: string
+    try {
+      normalizedSourceKey = sanitizeRelativeSegments(input.sourceStorageRelPath).join('/')
+    } catch {
+      return null
+    }
+    if (!normalizedSourceKey.startsWith(sourceProjectPrefix)) {
+      return null
+    }
+    let head: ObjectHeadResult | null
+    try {
+      head = await this.provider.headFile(normalizedSourceKey)
+    } catch {
+      return null
+    }
+    if (!head || head.bytes !== input.expectedBytes) {
+      return null
+    }
+    const destKey = this.buildSpaceFileKey({
+      scope: input.scope,
+      ownerSubject: input.ownerSubject,
+      fileId: input.fileId,
+      filename: input.filename,
+    })
+    if (destKey === normalizedSourceKey) {
+      return null
+    }
+    try {
+      const copied = await this.provider.copyFile({
+        sourceKey: normalizedSourceKey,
+        destinationKey: destKey,
+      })
+      if (copied.bytes !== undefined && copied.bytes !== input.expectedBytes) {
+        await this.provider.deleteFile(copied.key).catch(() => {})
+        return null
+      }
+      return {
+        storageRelPath: copied.key,
+        bytes: input.expectedBytes,
+        sha256: input.expectedSourceSha256.toLowerCase(),
+      }
+    } catch {
+      await this.provider.deleteFile(destKey).catch(() => {})
+      return null
+    }
+  }
+
   async readStoredFile(storageRelPath: string, expectedSha256?: string): Promise<Uint8Array> {
     return this.provider.getFile(storageRelPath, expectedSha256)
   }

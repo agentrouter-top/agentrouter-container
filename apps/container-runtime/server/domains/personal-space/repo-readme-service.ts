@@ -323,7 +323,8 @@ export async function getProjectReadme(
       versionInfo.currentVersion
 
     const tsRes = await store.pool.query(
-      `SELECT updated_at, created_at FROM sandbox_files WHERE id = $1 AND project_id = $2`,
+      `SELECT updated_at, created_at FROM sandbox_files
+       WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL`,
       [readmeFile.id, project.id],
     )
     const updatedAt = tsRes.rows[0]
@@ -414,7 +415,8 @@ export async function writeProjectReadme(
 
       const existingRes = await client.query(
         `SELECT * FROM sandbox_files
-         WHERE project_id = $1 AND area = 'deliverables' AND LOWER(path) = 'readme.md' AND purged_at IS NULL
+         WHERE project_id = $1 AND area = 'deliverables' AND LOWER(path) = 'readme.md'
+           AND purged_at IS NULL AND deleted_at IS NULL
          ORDER BY created_at DESC
          LIMIT 1
          FOR UPDATE`,
@@ -521,7 +523,7 @@ export async function enrichProjectsForList(
   const filesRes = await store.pool.query(
     `SELECT id, project_id, subject, area, path, filename, mime_type, bytes, sha256, version, uploaded_by, created_at
      FROM sandbox_files
-     WHERE project_id = ANY($1::text[]) AND purged_at IS NULL
+     WHERE project_id = ANY($1::text[]) AND purged_at IS NULL AND deleted_at IS NULL
      ORDER BY created_at ASC`,
     [projectIds],
   )

@@ -595,7 +595,18 @@ export function mapProjectEvent(row: Record<string, unknown>): ProjectEvent {
   }
 }
 
-export function mapSandboxFile(row: Record<string, unknown>): SandboxFile {
+export function mapSandboxFile(row: Record<string, unknown>): SandboxFile & {
+  lifecycleBucket?: 'input' | 'process' | 'output' | 'final' | null
+  versionNum?: number
+  updatedAt?: string
+} {
+  const rawBucket = typeof row.lifecycle_bucket === 'string' ? row.lifecycle_bucket.trim() : ''
+  const validBucket =
+    rawBucket === 'input' || rawBucket === 'process' || rawBucket === 'output' || rawBucket === 'final'
+      ? rawBucket
+      : undefined
+  const versionNum =
+    row.version_num !== undefined && row.version_num !== null ? Number(row.version_num) : undefined
   return {
     id: String(row.id),
     projectId: String(row.project_id),
@@ -610,6 +621,11 @@ export function mapSandboxFile(row: Record<string, unknown>): SandboxFile {
     bytes: Number(row.bytes),
     sha256: String(row.sha256),
     ...(row.version ? { version: String(row.version) } : {}),
+    ...(validBucket ? { lifecycleBucket: validBucket } : {}),
+    ...(versionNum !== undefined && Number.isFinite(versionNum) && versionNum > 0
+      ? { versionNum }
+      : {}),
+    ...(row.updated_at ? { updatedAt: toIso(row.updated_at) } : {}),
     uploadedBy: row.uploaded_by as 'customer' | 'agent',
     createdAt: toIso(row.created_at),
   }

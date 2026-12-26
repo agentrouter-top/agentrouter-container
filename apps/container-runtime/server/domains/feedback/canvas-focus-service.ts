@@ -160,11 +160,14 @@ export async function dispatchCanvasFocus(
   } else if (parsed.fileId || normalizedPath) {
     if (parsed.fileId) {
       const { rows } = await store.pool.query(
-        `SELECT id, area, path, filename FROM sandbox_files
+        `SELECT id, area, path, filename, deleted_at FROM sandbox_files
          WHERE id = $1 AND project_id = $2 AND purged_at IS NULL
          LIMIT 1`,
         [parsed.fileId, project.id],
       )
+      if (rows[0]?.deleted_at) {
+        throw new HttpError(404, 'file_not_found', `Sandbox file has been deleted: ${parsed.fileId}`)
+      }
       if (rows[0]) {
         resolvedFileId = String(rows[0].id)
         resolvedArea = String(rows[0].area) as 'inputs' | 'working' | 'deliverables'
@@ -175,7 +178,7 @@ export async function dispatchCanvasFocus(
       const base = path.posix.basename(normalizedPath)
       const { rows } = await store.pool.query(
         `SELECT id, area, path, filename FROM sandbox_files
-         WHERE project_id = $1 AND purged_at IS NULL
+         WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL
            AND (
              LOWER(path) = LOWER($2)
              OR LOWER(area || '/' || path) = LOWER($2)

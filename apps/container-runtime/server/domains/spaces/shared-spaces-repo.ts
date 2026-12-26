@@ -398,7 +398,7 @@ export class SharedSpacesDomain {
 
     const existingRes = await this.ctx.pool.query(
       `SELECT * FROM sandbox_files
-       WHERE project_id = $1 AND area = 'inputs' AND purged_at IS NULL
+       WHERE project_id = $1 AND area = 'inputs' AND purged_at IS NULL AND deleted_at IS NULL
          AND sha256 = $2 AND filename = $3
        ORDER BY created_at DESC LIMIT 1`,
       [project.id, spaceFile.sha256, spaceFile.filename],
@@ -413,7 +413,7 @@ export class SharedSpacesDomain {
       const usageRes = await this.ctx.pool.query(
         `SELECT COALESCE(SUM(bytes), 0)::BIGINT AS total_bytes
          FROM sandbox_files
-         WHERE project_id = $1 AND purged_at IS NULL`,
+         WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL`,
         [project.id],
       )
       const usedBytes = Number(usageRes.rows[0]?.total_bytes ?? 0)
@@ -441,7 +441,7 @@ export class SharedSpacesDomain {
           const usageRes = await client.query(
             `SELECT COALESCE(SUM(bytes), 0)::BIGINT AS total_bytes
              FROM sandbox_files
-             WHERE project_id = $1 AND purged_at IS NULL`,
+             WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL`,
             [project.id],
           )
           const usedBytes = Number(usageRes.rows[0]?.total_bytes ?? 0)
@@ -477,16 +477,20 @@ export class SharedSpacesDomain {
     }
   }
 
-  async getProjectSpacesForBridge(projectId: string): Promise<BridgeProjectSpacesResponse> {
+  async getProjectSpacesForBridge(projectId: string): Promise<
+    BridgeProjectSpacesResponse & { externalRefs?: Array<Record<string, unknown>> }
+  > {
     const project = await this.ctx.getProjectOrThrow(projectId)
     const shared = await this.listSharedSpaces(project.subject)
     const projectFiles = await this.ctx.listProjectFiles(projectId)
+    const externalRefs = (await this.ctx.listBridgeExternalRefDescriptors?.(project.id)) ?? []
     return {
       projectId: project.id,
       ownerSubject: project.subject,
       sharedStudio: shared.studioFiles,
       sharedCustomer: shared.customerFiles,
       projectFiles,
+      externalRefs,
     }
   }
 

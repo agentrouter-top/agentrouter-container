@@ -16,7 +16,11 @@ import {
   writeProjectReadme,
 } from '../domains/personal-space/index.ts'
 import { HttpError } from '../errors.ts'
+import { shouldHideWorkingArea } from '../domains/shared/types.ts'
+import { resolveTrashRetentionDays } from '../domains/spaces/trash-reaper.ts'
+import { LifecycleBucketSchema, bucketToDefaultArea } from '../domains/spaces/tree-crud-schemas.ts'
 import { tryRouteProjectShares } from './shares.ts'
+import { tryRouteProjectTreeCrud } from './tree-crud.ts'
 import { emitIntakeSubmittedTelemetry } from '../telemetry.ts'
 import {
   MAX_VOICE_BYTES,
@@ -363,7 +367,9 @@ export async function tryRouteCustomerProjects(
 
     if (method === 'GET' && rest === '') {
       const project = await store.getProjectOrThrow(projectId, access)
-      const files = (await store.listProjectFiles(projectId, access)).map(withPreviewKind)
+      const files = (await store.treeCrud.listProjectFilesWithTreeMeta(projectId, access)).map(
+        withPreviewKind,
+      )
       const hydration = await store.getHydrationEvents(projectId, {
         limit: 250,
         expectedSubject: access,
@@ -407,6 +413,10 @@ export async function tryRouteCustomerProjects(
     }
 
     if (await tryRouteProjectShares(ctx, customer, projectId, rest, method, req, res)) {
+      return true
+    }
+
+    if (await tryRouteProjectTreeCrud(ctx, customer, projectId, rest, method, url, req, res)) {
       return true
     }
 
@@ -576,8 +586,19 @@ export async function tryRouteCustomerProjects(
     }
 
     if (method === 'GET' && rest === '/files') {
-      const files = (await store.listProjectFiles(projectId, access)).map(withPreviewKind)
-      sendJson(res, 200, { files })
+      const project = await store.getProjectOrThrow(projectId, access)
+      const hideWorking = shouldHideWorkingArea(project, access)
+      const files = (await store.treeCrud.listProjectFilesWithTreeMeta(projectId, access)).map(
+        withPreviewKind,
+      )
+      const folders = await store.treeCrud.listProjectFolders(projectId, access)
+      const externalRefs = await store.externalRefs.listExternalRefs(projectId, access)
+      const { trashCount } = await store.treeTrash.getTrashSummaryCounts(
+        projectId,
+        hideWorking,
+        resolveTrashRetentionDays(process.env),
+      )
+      sendJson(res, 200, { files, folders, externalRefs, trashCount })
       return true
     }
 
@@ -592,21 +613,66 @@ export async function tryRouteCustomerProjects(
       const mimeType = headerStr(req, 'x-sandbox-mime-type') ?? 'application/octet-stream'
       const expectedSha256 = headerStr(req, 'x-sandbox-sha256')
       const requestedArea = headerStr(req, 'x-sandbox-area')?.trim()
-      const area =
-        isExplicitOperator && requestedArea === 'working'
+      const rawBucket = headerStr(req, 'x-sandbox-bucket')?.trim()
+      const explicitBucket = rawBucket ? LifecycleBucketSchema.parse(rawBucket) : undefined
+      const rawCollision = headerStr(req, 'x-sandbox-collision')?.trim().toLowerCase()
+      const collisionMode =
+        rawCollision === 'ask' || rawCollision === 'replace' || rawCollision === 'copy'
+          ? rawCollision
+          : undefined
+      const area = explicitBucket
+        ? bucketToDefaultArea(explicitBucket)
+        : isExplicitOperator && requestedArea === 'working'
           ? SandboxAreaSchema.parse('working')
           : 'inputs'
       const rawContentLength = headerStr(req, 'content-length')?.trim()
-      const parsedLength = rawContentLength !== undefined && rawContentLength !== '' ? Number(rawContentLength) : NaN
-      const declaredBytes = Number.isFinite(parsedLength) && parsedLength >= 0 ? parsedLength : undefined
+      const parsedLength =
+        rawContentLength !== undefined && rawContentLength !== '' ? Number(rawContentLength) : NaN
+      const declaredBytes =
+        Number.isFinite(parsedLength) && parsedLength >= 0 ? parsedLength : undefined
+
+      let finalRelPath = relPath
+      let finalFilename = filename
+      if (explicitBucket || collisionMode) {
+        const decision = await store.treeCrud.resolveUploadCollision({
+          projectId,
+          expectedAccess: access,
+          relativePath: relPath,
+          filename,
+          mimeType,
+          area,
+          explicitBucket,
+          collisionMode: collisionMode ?? 'copy',
+        })
+        if (decision.action === 'replace') {
+          const replaced = await store.treeCrud.replaceFileStream({
+            projectId,
+            fileId: decision.existingFileId,
+            expectedAccess: access,
+            filename,
+            mimeType,
+            expectedSha256,
+            stream: req,
+            maxFileBytes: config.maxUploadBytes,
+            maxProjectStorageBytes: config.maxProjectStorageBytes,
+            declaredBytes,
+          })
+          await store.recordProjectTrafficAsync(projectId, { fileBytesIn: replaced.file.bytes })
+          sendJson(res, 200, { ...replaced, replaced: true })
+          return true
+        }
+        finalRelPath = decision.relativePath
+        finalFilename = decision.filename
+      }
 
       const file = await store.uploadFileStream({
         projectId,
         expectedSubject: access,
         area,
-        relativePath: relPath,
-        filename,
+        relativePath: finalRelPath,
+        filename: finalFilename,
         mimeType,
+        lifecycleBucket: explicitBucket ?? null,
         uploadedBy: isExplicitOperator && area === 'working' ? 'agent' : 'customer',
         stream: req,
         maxFileBytes: config.maxUploadBytes,
@@ -849,7 +915,10 @@ export async function tryRouteCustomerProjects(
 
     if (method === 'DELETE' && fileIdMatch) {
       const fileId = decodePathParam(fileIdMatch[1]!)
-      const result = await store.deleteProjectFile(projectId, fileId, access)
+      const result = await store.treeTrash.softDeleteSingleFile(projectId, fileId, access, {
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
+        retentionDays: resolveTrashRetentionDays(process.env),
+      })
       sendJson(res, 200, result)
       return true
     }

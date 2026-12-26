@@ -21,6 +21,8 @@ export interface PresignUploadTokenPayload {
   key: string
   expectedBytes: number
   expectedSha256?: string
+  lifecycleBucket?: 'input' | 'process' | 'output' | 'final'
+  replaceFileId?: string
   uploadedBy: 'customer' | 'agent'
   /** Unix timestamp (seconds) after which complete is rejected. */
   exp: number
@@ -136,6 +138,17 @@ export function verifyPresignUploadToken(
     typeof obj.expectedSha256 === 'string' && /^[a-f0-9]{64}$/i.test(obj.expectedSha256)
       ? obj.expectedSha256.toLowerCase()
       : undefined
+  const lifecycleBucket =
+    obj.lifecycleBucket === 'input' ||
+    obj.lifecycleBucket === 'process' ||
+    obj.lifecycleBucket === 'output' ||
+    obj.lifecycleBucket === 'final'
+      ? obj.lifecycleBucket
+      : undefined
+  const replaceFileId =
+    typeof obj.replaceFileId === 'string' && obj.replaceFileId.trim().length > 0
+      ? obj.replaceFileId.trim()
+      : undefined
 
   return {
     v: 1,
@@ -149,6 +162,8 @@ export function verifyPresignUploadToken(
     key: safeKey,
     expectedBytes: obj.expectedBytes,
     ...(expectedSha256 ? { expectedSha256 } : {}),
+    ...(lifecycleBucket ? { lifecycleBucket } : {}),
+    ...(replaceFileId ? { replaceFileId } : {}),
     uploadedBy: obj.uploadedBy,
     exp: obj.exp,
   }

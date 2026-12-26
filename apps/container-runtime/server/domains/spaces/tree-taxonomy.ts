@@ -1,0 +1,191 @@
+// Deterministic 4-Bucket Lifecycle Classifier & Internal Directory Localization (CONTRACT.md §2).
+// Mirrors `web/features/v5-shell/tree-taxonomy.js` 1:1 with zero DB mutations on legacy paths.
+import {
+  LIFECYCLE_BUCKETS,
+  type LifecycleBucket,
+} from './tree-crud-schemas.ts'
+
+const VALID_BUCKET_SET = new Set<string>(LIFECYCLE_BUCKETS)
+
+export const INTERNAL_PROCESS_DIR_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  '00-facts': '共享事实基线',
+  '01-governance': '治理与合规基线',
+  '01-specs': '规范与评分约束',
+  '02-domain': '领域知识底稿',
+  '02-modules': '章节模块源码',
+  '03-reviews': '审校与质检记录',
+  '04-build': '文档构建中间产物',
+  'doc-engineering': '文档工程配置',
+  specialists: '协同专家过程稿',
+  'working-drafts': '工作草稿',
+  triage: '需求分诊记录',
+  scratch: '临时过程记录',
+  tmp: '临时过程记录',
+  logs: '临时过程记录',
+})
+
+const CHINESE_BUCKET_PREFIX_MAP: Readonly<Record<string, LifecycleBucket>> = Object.freeze({
+  输入材料: 'input',
+  过程性材料: 'process',
+  输出材料: 'output',
+  最终材料: 'final',
+})
+
+const FINAL_ROOT_SEGMENTS = new Set([
+  '正式交付',
+  '终稿',
+  '最终版',
+  '签审版',
+  'final',
+  'final-delivery',
+])
+
+const FINAL_FILENAME_RE = /(?:终稿|终版|定稿|签审版|盖章版|正式版|FINAL)/i
+
+const LEGACY_DISPLAY_WRAPPER_SEGMENTS = new Set([
+  '项目原件',
+  '交付成稿',
+  '输入材料',
+  '过程性材料',
+  '输出材料',
+  '最终材料',
+])
+
+export interface ClassifiableProjectFile {
+  area?: string | null
+  path: string
+  filename: string
+  mimeType?: string | null
+  lifecycleBucket?: string | null
+  isAcceptedFinal?: boolean
+}
+
+export type ProjectFileClassification = LifecycleBucket | 'pinned_readme' | 'hidden'
+
+/** Normalizes separators and strips leading slashes plus legacy area prefixes (`inputs/`, `working/`, `deliverables/`). */
+export function normalizePathWithoutAreaPrefix(rawPath: string): string {
+  return String(rawPath ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/^(?:inputs|working|deliverables)\//i, '')
+    .replace(/\/+$/, '')
+}
+
+/** Checks whether a file must be hidden from the customer left-rail tree (CONTRACT.md §2.3 step 1). */
+export function isHiddenProjectFile(file: {
+  filename: string
+  path: string
+  mimeType?: string | null
+}): boolean {
+  const mime = String(file.mimeType ?? '')
+    .trim()
+    .toLowerCase()
+  if (mime.startsWith('audio/')) return true
+
+  const cleanName = String(file.filename ?? '').trim()
+  if (cleanName.startsWith('.ar-')) return true
+
+  const cleanPath = normalizePathWithoutAreaPrefix(file.path)
+  if (!cleanPath) return false
+  if (/^voice\//i.test(cleanPath)) return true
+
+  const segments = cleanPath.split('/')
+  return segments.some((seg) => seg.startsWith('.ar-'))
+}
+
+/** Checks whether a file is the pinned root `README.md` project brief (CONTRACT.md §2.3 step 1). */
+export function isPinnedReadmeFile(file: { filename: string; path: string }): boolean {
+  const cleanName = String(file.filename ?? '').trim().toLowerCase()
+  const rawLower = String(file.path ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .trim()
+    .toLowerCase()
+  const cleanLower = normalizePathWithoutAreaPrefix(file.path).toLowerCase()
+  if (rawLower === 'readme.md' || cleanLower === 'readme.md') {
+    return true
+  }
+  return cleanName === 'readme.md' && !cleanLower.includes('/')
+}
+
+/**
+ * Deterministic 4-bucket classifier evaluated strictly top-to-bottom (CONTRACT.md §2.3):
+ * 1. Hidden (`.ar-*`, `audio/*`, `voice/*`) & Pinned `README.md`
+ * 2. Explicit `lifecycleBucket` override (`input` | `process` | `output` | `final`)
+ * 3. Explicit Chinese bucket root prefix (`输入材料` / `过程性材料` / `输出材料` / `最终材料`)
+ * 4. Known English internal working directory (`INTERNAL_PROCESS_DIR_LABELS`) -> `process`
+ * 5. Deliverables split (`output` vs `final`)
+ * 6. Area fallback (`working` -> `process`, `inputs`/other -> `input`)
+ */
+export function classifyProjectFileBucket(file: ClassifiableProjectFile): ProjectFileClassification {
+  if (isHiddenProjectFile(file)) {
+    return 'hidden'
+  }
+  if (isPinnedReadmeFile(file)) {
+    return 'pinned_readme'
+  }
+
+  const explicit = typeof file.lifecycleBucket === 'string' ? file.lifecycleBucket.trim() : ''
+  if (explicit && VALID_BUCKET_SET.has(explicit)) {
+    return explicit as LifecycleBucket
+  }
+
+  const cleanPath = normalizePathWithoutAreaPrefix(file.path)
+  const segments = cleanPath ? cleanPath.split('/').filter(Boolean) : []
+  const seg0 = segments[0] ?? ''
+  const seg0Lower = seg0.toLowerCase()
+
+  if (seg0 && seg0 in CHINESE_BUCKET_PREFIX_MAP) {
+    return CHINESE_BUCKET_PREFIX_MAP[seg0]!
+  }
+
+  if (seg0Lower && seg0Lower in INTERNAL_PROCESS_DIR_LABELS) {
+    return 'process'
+  }
+
+  const area = String(file.area ?? '').trim().toLowerCase()
+  if (area === 'deliverables') {
+    if (
+      FINAL_ROOT_SEGMENTS.has(seg0) ||
+      FINAL_ROOT_SEGMENTS.has(seg0Lower) ||
+      FINAL_FILENAME_RE.test(String(file.filename ?? '')) ||
+      file.isAcceptedFinal === true
+    ) {
+      return 'final'
+    }
+    return 'output'
+  }
+
+  if (area === 'working') {
+    return 'process'
+  }
+  return 'input'
+}
+
+/** Returns the resolved `LifecycleBucket` for a normal project file, or `null` for pinned README / hidden files. */
+export function resolveEffectiveBucket(file: ClassifiableProjectFile): LifecycleBucket | null {
+  const classified = classifyProjectFileBucket(file)
+  if (classified === 'hidden' || classified === 'pinned_readme') {
+    return null
+  }
+  return classified
+}
+
+/** Localizes a known English internal directory segment inside `过程性材料`, or returns `null` if not an internal dir. */
+export function localizeInternalDirSegment(segment: string): string | null {
+  const key = String(segment ?? '').trim().toLowerCase()
+  return key && key in INTERNAL_PROCESS_DIR_LABELS ? INTERNAL_PROCESS_DIR_LABELS[key]! : null
+}
+
+/**
+ * Strips synthetic legacy wrapper prefixes (`inputs/`, `项目原件/`, `交付成稿/`, `输入材料/`, etc.)
+ * strictly for visual display tree nesting while keeping raw DB path untouched.
+ */
+export function getVisualRelativePath(rawPath: string): string {
+  const clean = normalizePathWithoutAreaPrefix(rawPath)
+  const segments = clean ? clean.split('/').filter(Boolean) : []
+  if (segments.length > 1 && LEGACY_DISPLAY_WRAPPER_SEGMENTS.has(segments[0]!)) {
+    return segments.slice(1).join('/')
+  }
+  return clean
+}

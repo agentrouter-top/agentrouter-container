@@ -243,9 +243,9 @@ export class EventsDomain {
           const fileCheck = await client.query(
             hideWorking
               ? `SELECT id FROM sandbox_files
-                 WHERE project_id = $1 AND purged_at IS NULL AND area <> 'working' AND id = ANY($2::text[])`
+                 WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL AND area <> 'working' AND id = ANY($2::text[])`
               : `SELECT id FROM sandbox_files
-                 WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
+                 WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL AND id = ANY($2::text[])`,
             [project.id, fileIds],
           )
           const foundIds = new Set(fileCheck.rows.map((r) => String(r.id)))
@@ -282,15 +282,21 @@ export class EventsDomain {
           const sfCheck = await client.query(
             hideWorking
               ? `SELECT id, filename, area, path FROM sandbox_files
-                 WHERE project_id = $1 AND purged_at IS NULL AND area <> 'working' AND id = ANY($2::text[])`
+                 WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL AND area <> 'working' AND id = ANY($2::text[])
+                 ORDER BY created_at ASC`
               : `SELECT id, filename, area, path FROM sandbox_files
-                 WHERE project_id = $1 AND purged_at IS NULL AND id = ANY($2::text[])`,
+                 WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL AND id = ANY($2::text[])
+                 ORDER BY created_at ASC`,
             [project.id, stagedFileIds],
           )
-          const validFileIds = sfCheck.rows.map((r) => String(r.id))
+          const rowById = new Map(sfCheck.rows.map((r) => [String(r.id), r]))
+          const orderedRows = stagedFileIds
+            .map((id) => rowById.get(id))
+            .filter((r): r is Record<string, unknown> => Boolean(r))
+          const validFileIds = orderedRows.map((r) => String(r.id))
           if (validFileIds.length > 0) {
             metaObj.stagedFileIds = validFileIds
-            metaObj.stagedFiles = sfCheck.rows.map((r) => ({
+            metaObj.stagedFiles = orderedRows.map((r) => ({
               fileId: String(r.id),
               filename: String(r.filename),
               area: String(r.area),
@@ -490,7 +496,7 @@ export class EventsDomain {
       const deliverables: DeliverableFileRef[] = []
       for (const ref of body.files) {
         const fileRes = await client.query(
-          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL`,
+          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL`,
           [ref.fileId, project.id],
         )
         if (!fileRes.rows[0]) {

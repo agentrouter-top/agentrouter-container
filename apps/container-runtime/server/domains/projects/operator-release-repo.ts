@@ -51,6 +51,7 @@ export class OperatorReleaseDomain {
        FROM sandbox_files
        WHERE project_id = ANY($1::text[])
          AND purged_at IS NULL
+         AND deleted_at IS NULL
          AND filename NOT LIKE '.ar-%'
          AND path NOT LIKE '.ar-%'
          AND path NOT LIKE 'specialists/%'
@@ -149,7 +150,7 @@ export class OperatorReleaseDomain {
 
     const workingRes = await this.ctx.pool.query(
       `SELECT * FROM sandbox_files
-       WHERE project_id = $1 AND area = 'working' AND purged_at IS NULL
+       WHERE project_id = $1 AND area = 'working' AND purged_at IS NULL AND deleted_at IS NULL
        ORDER BY created_at ASC`,
       [projectId],
     )
@@ -430,7 +431,7 @@ export class OperatorReleaseDomain {
     // Strictly copy ONLY `area = 'inputs' AND purged_at IS NULL` — zero working/, zero deliverables/, zero events!
     const inputFilesRes = await this.ctx.pool.query(
       `SELECT * FROM sandbox_files
-       WHERE project_id = $1 AND area = 'inputs' AND purged_at IS NULL
+       WHERE project_id = $1 AND area = 'inputs' AND purged_at IS NULL AND deleted_at IS NULL
        ORDER BY created_at ASC`,
       [sourceProject.id],
     )

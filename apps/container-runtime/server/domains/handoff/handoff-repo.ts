@@ -398,7 +398,7 @@ export class HandoffDomain {
     const filesRes = await this.ctx.pool.query(
       `SELECT id, area, path, filename, bytes, version, created_at
        FROM sandbox_files
-       WHERE project_id = $1 AND purged_at IS NULL
+       WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL
        ORDER BY created_at DESC
        LIMIT 60`,
       [projectId],
@@ -599,7 +599,7 @@ export class HandoffDomain {
     )
     const delivRes = await client.query(
       `SELECT filename FROM sandbox_files
-       WHERE project_id = $1 AND area = 'deliverables' AND purged_at IS NULL
+       WHERE project_id = $1 AND area = 'deliverables' AND purged_at IS NULL AND deleted_at IS NULL
        ORDER BY created_at DESC
        LIMIT 6`,
       [projectId],
