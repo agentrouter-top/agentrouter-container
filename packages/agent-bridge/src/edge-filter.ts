@@ -506,7 +506,14 @@ export function filterOutboundTurnEvent(
     payload: sanitizedPayload,
   }
 
-  if (INTERMEDIATE_EVENT_KINDS.has(sanitizedPayload.kind)) {
+  // Settled `turn_trace` closure frames (`done` / `error`) must NEVER be dropped by
+  // `TurnEdgeBudget`, otherwise heavy turns leave zombie `running` traces persisted in Postgres.
+  const isSettledTurnTrace =
+    sanitizedPayload.kind === 'team_activity' &&
+    sanitizedPayload.taskType === 'turn_trace' &&
+    (sanitizedPayload.status === 'done' || sanitizedPayload.status === 'error')
+
+  if (INTERMEDIATE_EVENT_KINDS.has(sanitizedPayload.kind) && !isSettledTurnTrace) {
     const candidateBytes = utf8JsonBytes(candidate)
     if (!budget.tryConsume(candidate)) {
       if (originalBytes > candidateBytes) {

@@ -2950,8 +2950,14 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(env.doc.getElementById('v5-stream-head-pill')?.textContent).toBe('待确认')
       expect(env.doc.getElementById('v5-stream-head-pill')?.classList.contains('is-hidden')).toBe(false)
 
-      // Running state updates live dot & pill to `执行中`
+      // Card reply settles Frontdesk even if background studioStatus is running -> stays `待确认`
       state.studioStatus = { state: 'running', startedAt: new Date().toISOString() }
+      dock.syncFromState()
+      expect(head.querySelector('.v5-stream-head-dot')?.classList.contains('is-running')).toBe(false)
+      expect(env.doc.getElementById('v5-stream-head-pill')?.textContent).toBe('待确认')
+
+      // Running state while awaiting Frontdesk updates live dot & pill to `执行中`
+      state.awaitingFrontdesk = true
       dock.syncFromState()
       expect(head.querySelector('.v5-stream-head-dot')?.classList.contains('is-running')).toBe(true)
       expect(env.doc.getElementById('v5-stream-head-pill')?.textContent).toBe('执行中')
@@ -3819,6 +3825,362 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       dock.destroy()
     } finally {
       state.sseCatchingUp = false
+      env.restore()
+    }
+  })
+
+  it('26. clears thinking immediately on reply text/card, isolates zombie historical traces, syncs multi-beat live anchor, reuses promoted live-anchor rail without teleport, animates settle-collapse height, and resets steer/card_response timers', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T16:00:05.000Z'))
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_ux_micro_fixes'
+      state.chatProjectId = 'prj_ux_micro_fixes'
+      state.activeProject = { id: 'prj_ux_micro_fixes', title: '流式微动效与思考清除回归测试', status: 'in_progress' }
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+
+      // --- Part A: Live-anchor rail DOM promotion reuse (0 reparenting when first turn_trace arrives) ---
+      state.events = [
+        {
+          seq: 100,
+          createdAt: '2026-12-26T16:00:00.000Z',
+          actor: { role: 'customer' },
+          payload: { kind: 'text', body: '请核对这份技术规范的交付要点' },
+        },
+      ]
+      state.awaitingFrontdesk = true
+      dock.syncFromState()
+
+      const liveAnchorBefore = dock.s2dStream!.getLiveAnchorElement()!
+      expect(liveAnchorBefore).toBeTruthy()
+      const railParentBefore = liveAnchorBefore.parentNode!
+      expect(railParentBefore).toBeTruthy()
+
+      const workingTrace = {
+        seq: 102,
+        createdAt: '2026-12-26T16:00:02.000Z',
+        actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'frontdesk',
+          dispatchId: 'trace_frontdesk_t1',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_t1',
+            stats: { total: 1, read: 1, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+            rows: [
+              { id: 'r_rd_1', kind: 'read', status: 'done', verb: '查阅了 1 份文件', summary: '技术规范.pdf' },
+              {
+                id: 'gap_t1',
+                kind: 'thought',
+                status: 'running',
+                verb: '正在思考',
+                summary: '正在整合分析结果并规划下一步…',
+                startedAt: '2026-12-26T16:00:02.000Z',
+              },
+            ],
+          }),
+        },
+      }
+      state.events.push(workingTrace)
+      hydrateV5EventIntoState(workingTrace)
+      dock.syncFromState()
+
+      const liveAnchorAfterPromote = dock.s2dStream!.getLiveAnchorElement()!
+      expect(liveAnchorAfterPromote).toBe(liveAnchorBefore)
+      expect(liveAnchorAfterPromote.parentNode).toBe(railParentBefore)
+
+      // Simulate real Chromium layout geometry (121px expanded -> 16px settled compact)
+      // and capture exact inline style pinned at forced-reflow (`void railEl.offsetHeight`)!
+      const promotedRailEl = railParentBefore as unknown as {
+        classList: { contains: (c: string) => boolean }
+        dataset: Record<string, string>
+        style: Record<string, string>
+        getBoundingClientRect?: () => { height: number }
+      }
+      promotedRailEl.getBoundingClientRect = () => ({
+        height: promotedRailEl.classList.contains('is-settled-compact') ? 16 : 121,
+      })
+      const reflowSnapshots: Array<{ height: string; transition: string }> = []
+      Object.defineProperty(promotedRailEl, 'offsetHeight', {
+        configurable: true,
+        get() {
+          reflowSnapshots.push({
+            height: promotedRailEl.style.height || '',
+            transition: promotedRailEl.style.transition || '',
+          })
+          return promotedRailEl.classList.contains('is-settled-compact') ? 16 : 121
+        },
+      })
+
+      // --- Part B: Reply text arrives BEFORE tool_done (gap_ still running at seq 102 <= 105!) ---
+      // Thinking MUST clear immediately, rail MUST collapse with inline height transition, ZERO live anchor!
+      state.events.push({
+        seq: 105,
+        createdAt: '2026-12-26T16:00:04.000Z',
+        actor: { role: 'agent' },
+        payload: { kind: 'text', body: '已核对完毕，核心交付要点共 3 项。' },
+      })
+      state.awaitingFrontdesk = false
+      dock.syncFromState()
+
+      expect(dock.isEngineRunning()).toBe(false)
+      expect(dock.s2dStream!.getLiveAnchorElement()).toBeNull()
+      expect(dock.heartbeat!.isRunning()).toBe(false)
+      expect(dock.heartbeat!.el.classList.contains('is-collapsed')).toBe(true)
+      expect(env.streamMount.queryByClass('v5-p-live-anchor')).toHaveLength(0)
+      expect(env.streamMount.queryByClass('v5-spin-svg')).toHaveLength(0)
+
+      // Settle-collapse pinned 121px with transition:none at forced reflow, then transitioned to 16px & clears after 290ms!
+      expect(promotedRailEl.dataset.railState).toBe('settled-compact')
+      expect(promotedRailEl.classList.contains('is-collapsing')).toBe(true)
+      expect(reflowSnapshots).toContainEqual({ height: '121px', transition: 'none' })
+      expect(promotedRailEl.style.height).toBe('16px')
+      expect(promotedRailEl.style.transition).toContain('height 280ms')
+      vi.advanceTimersByTime(300)
+      expect(promotedRailEl.classList.contains('is-collapsing')).toBe(false)
+      expect(promotedRailEl.style.height).toBe('')
+      expect(promotedRailEl.style.transition).toBe('')
+
+      // Even if a stale post-reply turn_trace arrives at seq 106 with ONLY gap_ or thought running -> STILL idle!
+      const stalePostReplyGap = {
+        seq: 106,
+        createdAt: '2026-12-26T16:00:04.500Z',
+        actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'frontdesk',
+          dispatchId: 'trace_frontdesk_t1',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_t1',
+            stats: { total: 1, read: 1, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+            rows: [
+              { id: 'r_rd_1', kind: 'read', status: 'done', verb: '查阅了 1 份文件', summary: '技术规范.pdf' },
+              { id: 'th_post', kind: 'thought', status: 'running', verb: '正在思考', summary: '滞后思考' },
+              { id: 'gap_t1', kind: 'thought', status: 'running', verb: '正在思考', summary: '滞后间隙' },
+            ],
+          }),
+        },
+      }
+      state.events.push(stalePostReplyGap)
+      hydrateV5EventIntoState(stalePostReplyGap)
+      dock.syncFromState()
+      expect(dock.isEngineRunning()).toBe(false)
+      expect(env.streamMount.queryByClass('v5-spin-svg')).toHaveLength(0)
+
+      // --- Part C: Multi-beat post-reply concrete tool keeps running & syncs liveAnchor === heartbeat ---
+      const postReplyConcreteTool = {
+        seq: 108,
+        createdAt: '2026-12-26T16:00:05.000Z',
+        actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'frontdesk',
+          dispatchId: 'trace_frontdesk_t1',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_t1',
+            stats: { total: 2, read: 1, command: 0, search: 0, write: 1, collab: 0, other: 0 },
+            rows: [
+              { id: 'r_rd_1', kind: 'read', status: 'done', verb: '查阅了 1 份文件', summary: '技术规范.pdf' },
+              {
+                id: 'w_post_1',
+                kind: 'write',
+                status: 'running',
+                verb: '正在修订文稿',
+                summary: '交付清单.md',
+                startedAt: '2026-12-26T16:00:05.000Z',
+              },
+            ],
+          }),
+        },
+      }
+      state.events.push(postReplyConcreteTool)
+      hydrateV5EventIntoState(postReplyConcreteTool)
+      dock.syncFromState()
+
+      expect(dock.isEngineRunning()).toBe(true)
+      expect(dock.heartbeat!.el.textContent).toContain('正在修订文稿')
+      const multiBeatAnchor = dock.s2dStream!.getLiveAnchorElement()!
+      expect(multiBeatAnchor).toBeTruthy()
+      expect(multiBeatAnchor.textContent).toContain('正在修订文稿')
+      // Only 1 spinner in the entire stream (the live anchor below Beat 1; pre-Beat-1 rail has 0 spinners!)
+      expect(env.streamMount.queryByClass('v5-spin-svg')).toHaveLength(1)
+
+      // --- Part D: Turn 2 card-only reply settles immediately, collapses pre-card rail, and ignores Turn 1 zombie trace ---
+      // Note: trace_frontdesk_t1 at seq 108 is STILL left `running` (simulating a dropped final trace on Turn 1!)
+      vi.setSystemTime(new Date('2026-12-26T16:00:20.000Z'))
+      const t2Trace = {
+        seq: 202,
+        createdAt: '2026-12-26T16:00:18.000Z',
+        actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'turn_trace',
+          lane: 'frontdesk',
+          dispatchId: 'trace_frontdesk_t2',
+          status: 'working',
+          summary: JSON.stringify({
+            v: 1,
+            turnKey: 'tk_t2',
+            stats: { total: 1, read: 1, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+            rows: [
+              { id: 'r_rd_2', kind: 'read', status: 'done', verb: '查阅了 1 份文件', summary: '验收口径.md' },
+              { id: 'gap_t2', kind: 'thought', status: 'running', verb: '正在思考', summary: '准备卡片' },
+            ],
+          }),
+        },
+      }
+      state.events.push(
+        {
+          seq: 200,
+          createdAt: '2026-12-26T16:00:15.000Z',
+          actor: { role: 'customer' },
+          payload: { kind: 'text', body: '帮我确认第二轮验收口径' },
+        },
+        t2Trace,
+        {
+          seq: 205,
+          createdAt: '2026-12-26T16:00:19.000Z',
+          actor: { role: 'agent' },
+          payload: {
+            kind: 'card',
+            cardId: 'crd_t2',
+            status: 'open',
+            card: {
+              type: 'approval_gate',
+              title: '确认验收口径',
+              summary: '请确认是否按标准版执行',
+              approveLabel: 'Approve & Continue',
+              reviseLabel: 'Request Revision',
+            },
+          },
+        },
+      )
+      hydrateV5EventIntoState(t2Trace)
+      state.studioStatus = { state: 'running', startedAt: '2026-12-26T16:00:15.000Z' }
+      state.awaitingFrontdesk = false
+      dock.syncFromState()
+
+      expect(dock.isEngineRunning()).toBe(false)
+      expect(dock.heartbeat!.isRunning()).toBe(false)
+      expect(env.streamMount.queryByClass('v5-p-live-anchor')).toHaveLength(0)
+      expect(env.streamMount.queryByClass('v5-spin-svg')).toHaveLength(0)
+      expect(env.doc.getElementById('v5-stream-head-pill')?.textContent).toBe('待确认')
+      // Pre-card rail in Turn 2 MUST be collapsed (`settled-compact`), NOT permanently expanded!
+      const allTurns = env.streamMount.queryByClass('v5-s2d-turn')
+      const turn2Rail = allTurns[1]!.queryByClass('v5-s2d-rail-wrap')[0]!
+      expect(turn2Rail.dataset.railState).toBe('settled-compact')
+      expect(turn2Rail.classList.contains('is-settled-compact')).toBe(true)
+
+      // --- Part E: card_response (`action !== 'accept'`) starts a new turn with fresh 0s clock, and back-to-back steer resets heartbeat clock ---
+      vi.setSystemTime(new Date('2026-12-26T16:01:00.000Z'))
+      state.events.push({
+        seq: 210,
+        createdAt: '2026-12-26T16:01:00.000Z',
+        actor: { role: 'customer' },
+        payload: {
+          kind: 'card_response',
+          cardId: 'crd_t2',
+          cardType: 'approval_gate',
+          action: 'approve',
+          comment: '确认按标准版推进',
+        },
+      })
+      state.awaitingFrontdesk = true
+      dock.syncFromState()
+      expect(dock.isEngineRunning()).toBe(true)
+      expect(dock.heartbeat!.el.queryByClass('v5-hb-sec')[0]?.textContent).toBe('0s')
+
+      // Advance 45s into the turn, then steer with a new customer turn WITHOUT an idle gap!
+      vi.advanceTimersByTime(45_000)
+      expect(dock.heartbeat!.el.queryByClass('v5-hb-sec')[0]?.textContent).toBe('45s')
+
+      // Back-to-back steer turn at t = 16:01:45Z while engine remains running
+      state.events.push({
+        seq: 220,
+        createdAt: '2026-12-26T16:01:45.000Z',
+        actor: { role: 'customer' },
+        payload: { kind: 'text', body: '插队补充：顺便核对附件三' },
+      })
+      state.studioStatus = { state: 'running', startedAt: '2026-12-26T16:01:45.000Z' }
+      state.awaitingFrontdesk = true
+      dock.syncFromState()
+
+      // Heartbeat timer MUST reset cleanly to 0s in lockstep with S2-D live anchor (never stuck at 45s!)
+      expect(dock.heartbeat!.el.queryByClass('v5-hb-sec')[0]?.textContent).toBe('0s')
+      const steerAnchorTimer = dock.s2dStream!.getLiveAnchorElement()?.querySelector('[data-live-timer="true"]')?.textContent || ''
+      expect(steerAnchorTimer).toMatch(/^0\.[0-5]s$/)
+
+      // --- Part F: Fast Beat-1 reply + late gap-only turn_trace mounts ABOVE reply (0 teleport!) ---
+      state.events.push(
+        {
+          seq: 225,
+          createdAt: '2026-12-26T16:01:46.000Z',
+          actor: { role: 'agent' },
+          payload: { kind: 'text', body: '已补充核对附件三。' },
+        },
+        {
+          seq: 226,
+          createdAt: '2026-12-26T16:01:47.000Z',
+          actor: { role: 'agent', agentRole: 'coordinator', agentLabel: '交付统筹' },
+          payload: {
+            kind: 'team_activity',
+            taskType: 'turn_trace',
+            lane: 'frontdesk',
+            dispatchId: 'trace_frontdesk_t3_late',
+            status: 'working',
+            summary: JSON.stringify({
+              v: 1,
+              turnKey: 'tk_t3',
+              stats: { total: 1, read: 1, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+              rows: [
+                { id: 'r_rd_3', kind: 'read', status: 'done', verb: '查阅了 1 份文件', summary: '附件三.pdf' },
+                { id: 'gap_t3', kind: 'thought', status: 'running', verb: '正在思考', summary: '整理收尾' },
+              ],
+            }),
+          },
+        },
+      )
+      hydrateV5EventIntoState(state.events[state.events.length - 1])
+      state.awaitingFrontdesk = false
+      dock.syncFromState()
+
+      const turnsFinal = env.streamMount.queryByClass('v5-s2d-turn')
+      const turn3Kids = turnsFinal[turnsFinal.length - 1]!.childNodes
+      const railIdx = turn3Kids.findIndex(
+        (n) => 'classList' in n && n.classList.contains('v5-s2d-rail-wrap'),
+      )
+      const ansIdx = turn3Kids.findIndex(
+        (n) => 'classList' in n && n.classList.contains('v5-open-ans'),
+      )
+      expect(railIdx).toBeGreaterThan(0)
+      expect(ansIdx).toBeGreaterThan(railIdx)
+
+      // --- Part G: annotation_batch acts as a customer turn boundary ---
+      vi.setSystemTime(new Date('2026-12-26T16:02:10.000Z'))
+      state.events.push({
+        seq: 230,
+        createdAt: '2026-12-26T16:02:10.000Z',
+        actor: { role: 'customer' },
+        payload: { kind: 'annotation_batch', batchId: 'bat_1', count: 2 },
+      })
+      state.studioStatus = { state: 'running', startedAt: '2026-12-26T16:02:10.000Z' }
+      state.awaitingFrontdesk = false
+      dock.syncFromState()
+      expect(dock.isEngineRunning()).toBe(true)
+      expect(dock.heartbeat!.el.queryByClass('v5-hb-sec')[0]?.textContent).toBe('0s')
+
+      dock.destroy()
+    } finally {
       env.restore()
     }
   })

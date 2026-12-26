@@ -86,23 +86,74 @@ function isWorkerProcessRow(row) {
   return /^(?:trace_wk_|wk_)/i.test(String(row.eventId || row.id || ''))
 }
 
-function collectRunningTraceRows(turnTracesById) {
+function isGapRunningRow(row) {
+  return Boolean(row && /^gap_/i.test(String(row.eventId || row.id || '')))
+}
+
+function resolveItemSeq(row, trace = null) {
+  const traceSeq =
+    trace && trace.seq !== undefined && trace.seq !== null && Number.isFinite(Number(trace.seq))
+      ? Number(trace.seq)
+      : 0
+  const rowSeq =
+    row && row.seq !== undefined && row.seq !== null && Number.isFinite(Number(row.seq))
+      ? Number(row.seq)
+      : 0
+  return Math.max(traceSeq, rowSeq)
+}
+
+function isEligibleCurrentTurnRunningRow(row, itemSeq, latestTurn, awaitingFrontdesk) {
+  if (!row || row.status !== 'running') return false
+  // Scope strictly to the current customer turn (`seq >= latestTurn.seq`) so zombie historical
+  // traces/rows from prior turns can never poison future turns.
+  if (latestTurn.seq >= 0 && itemSeq > 0 && itemSeq < latestTurn.seq) {
+    return false
+  }
+  // Once Frontdesk has already replied to the latest customer turn and is not awaiting,
+  // ignore any running row emitted at/before the reply, AND ignore synthetic `gap_*` or pure
+  // `thought` rows post-reply (allowing ONLY genuine post-reply concrete tool steps).
+  if (latestTurn.repliedByFrontdesk && !awaitingFrontdesk) {
+    if (isGapRunningRow(row) || row.kind === 'thought') {
+      return false
+    }
+    if (latestTurn.latestReplySeq >= 0 && itemSeq <= latestTurn.latestReplySeq) {
+      return false
+    }
+  }
+  return true
+}
+
+function collectRunningTraceRows(turnTracesById, s = state) {
   const out = []
   if (!turnTracesById || typeof turnTracesById !== 'object') return out
-  for (const trace of Object.values(turnTracesById)) {
-    if (!trace || isWorkerTrace(trace) || !Array.isArray(trace.rows)) continue
+  const latestTurn = findLatestCustomerTurn(s?.events)
+  const awaitingFrontdesk = Boolean(s?.awaitingFrontdesk)
+  const traces = Object.values(turnTracesById)
+    .filter((trace) => Boolean(trace && !isWorkerTrace(trace) && Array.isArray(trace.rows)))
+    .sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0))
+  for (const trace of traces) {
     for (const row of trace.rows) {
-      if (row && row.status === 'running') out.push(row)
+      if (isEligibleCurrentTurnRunningRow(row, resolveItemSeq(row, trace), latestTurn, awaitingFrontdesk)) {
+        out.push(row)
+      }
     }
   }
   return out
 }
 
-function hasRunningProcessRow(rowsById, turnTracesById) {
-  if (collectRunningTraceRows(turnTracesById).length > 0) return true
+function hasRunningProcessRow(rowsById, turnTracesById, s = state) {
+  if (collectRunningTraceRows(turnTracesById, s).length > 0) return true
   if (!rowsById || typeof rowsById !== 'object') return false
+  const latestTurn = findLatestCustomerTurn(s?.events)
+  const awaitingFrontdesk = Boolean(s?.awaitingFrontdesk)
   for (const row of Object.values(rowsById)) {
-    if (row && !isWorkerProcessRow(row) && row.status === 'running') return true
+    if (
+      row &&
+      !isWorkerProcessRow(row) &&
+      isEligibleCurrentTurnRunningRow(row, resolveItemSeq(row), latestTurn, awaitingFrontdesk)
+    ) {
+      return true
+    }
   }
   return false
 }
@@ -147,28 +198,45 @@ function hasActiveBackgroundWorkers(s = state) {
 
 function findLatestCustomerTurn(events) {
   if (!Array.isArray(events)) {
-    return { seq: -1, createdAt: null, ms: null, repliedByFrontdesk: false }
+    return { seq: -1, createdAt: null, ms: null, repliedByFrontdesk: false, latestReplySeq: -1 }
   }
-  let sawAgentTextReply = false
+  let sawAgentReply = false
+  let latestReplySeq = -1
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const evt = events[i]
     if (!evt || typeof evt !== 'object') continue
     const kind = evt.payload?.kind
-    if (evt.actor?.role === 'agent' && (kind === 'text' || kind === 'annotation_resolution')) {
-      sawAgentTextReply = true
-    } else if (evt.actor?.role === 'customer' && kind === 'text') {
+    const evtSeq =
+      evt.seq !== undefined && evt.seq !== null && Number.isFinite(Number(evt.seq))
+        ? Number(evt.seq)
+        : i
+    if (
+      evt.actor?.role === 'agent' &&
+      (kind === 'text' || kind === 'annotation_resolution' || kind === 'card')
+    ) {
+      sawAgentReply = true
+      if (latestReplySeq < 0 || evtSeq > latestReplySeq) {
+        latestReplySeq = evtSeq
+      }
+    } else if (
+      evt.actor?.role === 'customer' &&
+      (kind === 'text' ||
+        kind === 'annotation_batch' ||
+        (kind === 'card_response' && evt.payload?.action !== 'accept'))
+    ) {
       const createdAt =
         typeof evt.createdAt === 'string' && evt.createdAt.trim() ? evt.createdAt.trim() : null
       const ms = createdAt && Number.isFinite(Date.parse(createdAt)) ? Date.parse(createdAt) : null
       return {
-        seq: Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : i,
+        seq: evtSeq,
         createdAt,
         ms,
-        repliedByFrontdesk: sawAgentTextReply,
+        repliedByFrontdesk: sawAgentReply,
+        latestReplySeq,
       }
     }
   }
-  return { seq: -1, createdAt: null, ms: null, repliedByFrontdesk: false }
+  return { seq: -1, createdAt: null, ms: null, repliedByFrontdesk: false, latestReplySeq: -1 }
 }
 
 function isManualReleaseWaiting(s = state) {
@@ -211,9 +279,16 @@ function deriveActiveTurnStats(s = state) {
   const list = Object.values(traces).filter((t) => Boolean(t && !isWorkerTrace(t)))
   if (list.length === 0) return null
 
-  // 1. Prefer any Frontdesk trace that explicitly has a running row (latest by seq)
+  const latestTurn = findLatestCustomerTurn(s?.events)
+  const awaitingFrontdesk = Boolean(s?.awaitingFrontdesk)
+
+  // 1. Prefer any current-turn Frontdesk trace that explicitly has an eligible running row (latest by seq)
   const runningTraces = list.filter(
-    (t) => Array.isArray(t.rows) && t.rows.some((r) => r && r.status === 'running'),
+    (t) =>
+      Array.isArray(t.rows) &&
+      t.rows.some((r) =>
+        isEligibleCurrentTurnRunningRow(r, resolveItemSeq(r, t), latestTurn, awaitingFrontdesk),
+      ),
   )
   if (runningTraces.length > 0) {
     runningTraces.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0))
@@ -222,26 +297,12 @@ function deriveActiveTurnStats(s = state) {
   }
 
   // 2. Otherwise match the Frontdesk trace belonging to the current in-flight turn (after latest customer msg)
-  const events = Array.isArray(s.events) ? s.events : []
-  let lastCustomerSeq = -1
-  let lastAgentTextSeq = -1
-  for (const evt of events) {
-    if (!evt || typeof evt !== 'object') continue
-    const seq = Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : 0
-    if (evt.payload?.kind === 'text') {
-      if (evt.actor?.role === 'customer' && seq >= lastCustomerSeq) {
-        lastCustomerSeq = seq
-      } else if (evt.actor?.role === 'agent' && seq >= lastAgentTextSeq) {
-        lastAgentTextSeq = seq
-      }
-    }
-  }
-  if (lastCustomerSeq >= 0 && lastCustomerSeq <= lastAgentTextSeq) {
+  if (latestTurn.repliedByFrontdesk && !awaitingFrontdesk) {
     return null
   }
   const eligible = list.filter((t) => {
     const tSeq = Number.isFinite(Number(t.seq)) ? Number(t.seq) : 0
-    if (lastCustomerSeq > 0 && tSeq > 0 && tSeq < lastCustomerSeq) return false
+    if (latestTurn.seq > 0 && tSeq > 0 && tSeq < latestTurn.seq) return false
     return Boolean(t.stats && Number(t.stats.total) > 0)
   })
   if (eligible.length === 0) return null
@@ -249,12 +310,10 @@ function deriveActiveTurnStats(s = state) {
   return normalizeTurnTraceStats(eligible[eligible.length - 1]?.stats)
 }
 
-function isGapRunningRow(row) {
-  return Boolean(row && /^gap_/i.test(String(row.eventId || row.id || '')))
-}
-
 function deriveHeartbeatMessage(s = state, activeStats = deriveActiveTurnStats(s)) {
-  const runningTraceRows = collectRunningTraceRows(s.s2dTurnTracesById)
+  const latestTurn = findLatestCustomerTurn(s?.events)
+  const awaitingFrontdesk = Boolean(s?.awaitingFrontdesk)
+  const runningTraceRows = collectRunningTraceRows(s.s2dTurnTracesById, s)
   const latestRunningTrace =
     runningTraceRows.length > 0 ? runningTraceRows[runningTraceRows.length - 1] : null
 
@@ -262,7 +321,11 @@ function deriveHeartbeatMessage(s = state, activeStats = deriveActiveTurnStats(s
   const order = Array.isArray(s.s2dProcessRowOrder) ? s.s2dProcessRowOrder : []
   for (let i = order.length - 1; i >= 0; i -= 1) {
     const row = s.s2dProcessRowsById?.[order[i]]
-    if (row && !isWorkerProcessRow(row) && row.status === 'running') {
+    if (
+      row &&
+      !isWorkerProcessRow(row) &&
+      isEligibleCurrentTurnRunningRow(row, resolveItemSeq(row), latestTurn, awaitingFrontdesk)
+    ) {
       latestRunningLegacy = row
       break
     }
@@ -292,6 +355,7 @@ function deriveHeartbeatMessage(s = state, activeStats = deriveActiveTurnStats(s
 
 function deriveHeartbeatStartTime(s = state) {
   const latestTurn = findLatestCustomerTurn(s.events)
+  const awaitingFrontdesk = Boolean(s?.awaitingFrontdesk)
   const minValidMs = latestTurn.ms !== null ? latestTurn.ms - 2000 : null
 
   const candidates = []
@@ -319,14 +383,18 @@ function deriveHeartbeatStartTime(s = state) {
     return candidates[0].iso
   }
 
-  const runningTraceRows = collectRunningTraceRows(s.s2dTurnTracesById)
+  const runningTraceRows = collectRunningTraceRows(s.s2dTurnTracesById, s)
   for (const row of runningTraceRows) {
     pushValid(row.startedAt)
   }
   const order = Array.isArray(s.s2dProcessRowOrder) ? s.s2dProcessRowOrder : []
   for (let i = 0; i < order.length; i += 1) {
     const row = s.s2dProcessRowsById?.[order[i]]
-    if (row && !isWorkerProcessRow(row) && row.status === 'running') {
+    if (
+      row &&
+      !isWorkerProcessRow(row) &&
+      isEligibleCurrentTurnRunningRow(row, resolveItemSeq(row), latestTurn, awaitingFrontdesk)
+    ) {
       pushValid(row.startedAt)
     }
   }
@@ -647,7 +715,7 @@ export function createV5StreamDock({
       getIsSending() ||
         state.awaitingFrontdesk ||
         isStudioStatusFrontdeskRunning(state) ||
-        hasRunningProcessRow(state.s2dProcessRowsById, state.s2dTurnTracesById),
+        hasRunningProcessRow(state.s2dProcessRowsById, state.s2dTurnTracesById, state),
     )
   }
 

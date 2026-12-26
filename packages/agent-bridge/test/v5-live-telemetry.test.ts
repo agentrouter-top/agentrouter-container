@@ -1745,4 +1745,173 @@ describe('XuZhang V5 Live Telemetry — Deliverable 3: Daemon TurnTraceCompactor
       )
     }
   })
+
+  it('flushes settled turn_trace immediately on tool_start & tool_done of container_post_message and container_post_card (even inside traceThrottleMs)', async () => {
+    // 1. container_post_message tool_start clears gap_ immediately BEFORE tool_done or finish()
+    const msgTraces: Array<{ status: string; rows: Array<{ id: string; status: string }> }> = []
+    let clock = 12_000_000
+    const relayMsg = new LiveTurnActivityRelay({
+      projectId: 'prj_reply_flush_msg',
+      turnId: 't_flush_msg',
+      turnKey: 'tk_flush_msg',
+      emitProtocolEvents: true,
+      traceEmitMode: 'folded',
+      traceThrottleMs: 1_500,
+      now: () => clock,
+      client: {
+        postEvent: async (_pid, input) => {
+          PostAgentEventInputSchema.parse(input)
+          if (input.payload.kind === 'team_activity' && input.payload.taskType === 'turn_trace') {
+            const parsed = JSON.parse(input.payload.summary) as {
+              rows: Array<{ id: string; status: string }>
+            }
+            msgTraces.push({ status: input.payload.status, rows: parsed.rows })
+          }
+        },
+      },
+    })
+
+    relayMsg.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'read_file',
+      toolCallId: 'r1',
+      args: { Path: '规范.md' },
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+    clock += 1_600
+    relayMsg.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'read_file',
+      toolCallId: 'r1',
+      args: { Path: '规范.md' },
+      stepIndex: 1,
+      timestampMs: clock,
+    })
+    // Wait for async emitChain via a microtask flush before calling container_post_message tool_start
+    await new Promise((r) => setTimeout(r, 0))
+    expect(msgTraces.at(-1)?.status).toBe('working')
+    expect(msgTraces.at(-1)?.rows.some((r) => r.id === 'gap_t_flush_msg')).toBe(true)
+
+    // Only +200ms later (well inside 1500ms throttle window!): container_post_message tool_start arrives!
+    clock += 200
+    relayMsg.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'mcp_agentrouter-container_container_post_message',
+      toolCallId: 'post_1',
+      args: { body: '已完成核查' },
+      stepIndex: 2,
+      timestampMs: clock,
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    // MUST have flushed immediately on tool_start (BEFORE tool_done or finish!)
+    expect(msgTraces.at(-1)?.status).toBe('done')
+    expect(msgTraces.at(-1)?.rows.some((r) => r.status === 'running')).toBe(false)
+    expect(msgTraces.at(-1)?.rows.some((r) => r.id === 'gap_t_flush_msg')).toBe(false)
+    await relayMsg.finish()
+
+    // 2. container_post_card (wrapped in call_mcp_tool) clears gap_ & running thought on tool_start & tool_done
+    const cardTraces: Array<{ status: string; rows: Array<{ id: string; status: string }> }> = []
+    let clockCard = 13_000_000
+    const relayCard = new LiveTurnActivityRelay({
+      projectId: 'prj_reply_flush_card',
+      turnId: 't_flush_card',
+      turnKey: 'tk_flush_card',
+      emitProtocolEvents: true,
+      traceEmitMode: 'folded',
+      traceThrottleMs: 1_500,
+      now: () => clockCard,
+      client: {
+        postEvent: async (_pid, input) => {
+          PostAgentEventInputSchema.parse(input)
+          if (input.payload.kind === 'team_activity' && input.payload.taskType === 'turn_trace') {
+            const parsed = JSON.parse(input.payload.summary) as {
+              rows: Array<{ id: string; status: string }>
+            }
+            cardTraces.push({ status: input.payload.status, rows: parsed.rows })
+          }
+        },
+      },
+    })
+
+    relayCard.recordStreamActivity({
+      kind: 'thinking',
+      thoughtDelta: '先分析确认项并生成交互卡片',
+      stepIndex: 1,
+      timestampMs: clockCard,
+    })
+    clockCard += 300
+    relayCard.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'card_1',
+      args: { ToolName: 'container_post_card', Arguments: { title: '请确认方向' } },
+      stepIndex: 2,
+      timestampMs: clockCard,
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(cardTraces.at(-1)?.status).toBe('done')
+    expect(cardTraces.at(-1)?.rows.some((r) => r.status === 'running')).toBe(false)
+
+    // tool_done for container_post_card must NOT re-inject gap_!
+    clockCard += 400
+    relayCard.recordStreamActivity({
+      kind: 'tool_done',
+      toolName: 'call_mcp_tool',
+      toolCallId: 'card_1',
+      args: { ToolName: 'container_post_card', Arguments: { title: '请确认方向' } },
+      stepIndex: 2,
+      timestampMs: clockCard,
+    })
+    expect(relayCard.getFoldedTraceRows().some((r) => r.status === 'running')).toBe(false)
+    await relayCard.finish()
+
+    // 3. Exhausted TurnEdgeBudget still delivers final settled turn_trace on finish() (0 zombie running traces!)
+    const budgetTraces: Array<{ status: string; rows: Array<{ id: string; status: string }> }> = []
+    const tightBudget = new TurnEdgeBudget(1024)
+    let clockBudget = 14_000_000
+    const relayBudget = new LiveTurnActivityRelay({
+      projectId: 'prj_budget_exempt',
+      turnId: 't_budget_done',
+      turnKey: 'tk_budget_done',
+      emitProtocolEvents: true,
+      traceEmitMode: 'folded',
+      traceThrottleMs: 0,
+      turnBudget: tightBudget,
+      now: () => clockBudget,
+      client: {
+        postEvent: async (_pid, input) => {
+          PostAgentEventInputSchema.parse(input)
+          if (input.payload.kind === 'team_activity' && input.payload.taskType === 'turn_trace') {
+            const parsed = JSON.parse(input.payload.summary) as {
+              rows: Array<{ id: string; status: string }>
+            }
+            budgetTraces.push({ status: input.payload.status, rows: parsed.rows })
+          }
+        },
+      },
+    })
+
+    // First working trace fits in budget
+    relayBudget.recordStreamActivity({
+      kind: 'tool_start',
+      toolName: 'read_file',
+      toolCallId: 'b_r1',
+      args: { Path: '预算验证.md' },
+      stepIndex: 1,
+      timestampMs: clockBudget,
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(budgetTraces).toHaveLength(1)
+    expect(budgetTraces[0]!.status).toBe('working')
+
+    // Exhaust remaining budget completely before turn settles
+    tightBudget.recordAlwaysAllowed({ pad: 'z'.repeat(1500) })
+    expect(tightBudget.remainingBytes).toBe(0)
+
+    clockBudget += 500
+    await relayBudget.finish()
+    expect(budgetTraces.at(-1)?.status).toBe('done')
+    expect(budgetTraces.at(-1)?.rows.some((r) => r.status === 'running')).toBe(false)
+  })
 })
