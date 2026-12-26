@@ -851,7 +851,14 @@ export function createProjectSession(ctx) {
     const hydrated = hydrateV5EventIntoState(evt)
     const fileUpdateExtra =
       kind === 'file_updated'
-        ? { fileId: evt.payload?.fileId || null, previousFileId: evt.payload?.previousFileId || null }
+        ? {
+            fileId: evt.payload?.fileId || null,
+            previousFileId: evt.payload?.previousFileId || null,
+            operation: evt.payload?.operation || null,
+            versionNum: evt.payload?.versionNum || null,
+            version: evt.payload?.version || null,
+            filename: evt.payload?.filename || null,
+          }
         : {}
     if (hydrated.changed) {
       scheduleV5StateSync({

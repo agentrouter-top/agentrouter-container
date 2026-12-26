@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto'
-import path from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   BridgeSpacePatchTextRequestSchema,
   BridgeSpaceWriteTextRequestSchema,
@@ -14,8 +13,21 @@ import {
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { assertReserveBulkWriteAllowedTx } from '../billing/lane-quota-engine.ts'
-import { mapSandboxFile, mapSpaceFile } from '../shared/mappers.ts'
+import { mapSandboxFile } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
+import {
+  applyCloudTextPatchEdits,
+  applyDeliverableInPlaceVersionTx,
+  assertProjectStorageDeltaTx,
+  buildAgentFileEventActor,
+  findActiveFileAtExactPathTx,
+  inferCloudTextMimeType,
+  isCloudTextReadableFile,
+  isSha256Equal,
+  lockOpenProjectForWriteTx,
+} from './deliverable-versioning.ts'
+import { createProjectStorageQuotaError } from './sandbox-files-repo.ts'
+import { isPinnedReadmeFile } from './tree-taxonomy.ts'
 
 export class CloudTextDomain {
   private readonly ctx: StoreDomainContext
@@ -25,67 +37,11 @@ export class CloudTextDomain {
   }
 
   isTextReadableFile(filename: string, mimeType: string): boolean {
-    const baseMime = mimeType.split(';')[0]?.trim().toLowerCase() ?? ''
-    if (
-      baseMime.startsWith('text/') ||
-      baseMime === 'application/json' ||
-      baseMime === 'application/ld+json' ||
-      baseMime === 'application/xml' ||
-      baseMime === 'application/yaml' ||
-      baseMime === 'application/x-yaml' ||
-      baseMime === 'application/javascript' ||
-      baseMime === 'application/typescript'
-    ) {
-      return true
-    }
-    const ext = path.posix.extname(filename.toLowerCase())
-    return [
-      '.md',
-      '.markdown',
-      '.txt',
-      '.json',
-      '.jsonl',
-      '.csv',
-      '.tsv',
-      '.yaml',
-      '.yml',
-      '.xml',
-      '.html',
-      '.htm',
-      '.css',
-      '.js',
-      '.mjs',
-      '.ts',
-      '.sql',
-      '.toml',
-      '.ini',
-      '.log',
-    ].includes(ext)
+    return isCloudTextReadableFile(filename, mimeType)
   }
 
   inferCloudTextMime(filename: string, explicitMime?: string): string {
-    if (explicitMime && explicitMime.trim()) return explicitMime.trim()
-    const ext = path.posix.extname(filename.toLowerCase())
-    switch (ext) {
-      case '.md':
-      case '.markdown':
-        return 'text/markdown; charset=utf-8'
-      case '.json':
-      case '.jsonl':
-        return 'application/json; charset=utf-8'
-      case '.csv':
-        return 'text/csv; charset=utf-8'
-      case '.yaml':
-      case '.yml':
-        return 'text/yaml; charset=utf-8'
-      case '.xml':
-        return 'application/xml; charset=utf-8'
-      case '.html':
-      case '.htm':
-        return 'text/html; charset=utf-8'
-      default:
-        return 'text/plain; charset=utf-8'
-    }
+    return inferCloudTextMimeType(filename, explicitMime)
   }
 
   async readCloudSpaceTextFile(
@@ -204,6 +160,7 @@ export class CloudTextDomain {
     rawBody: unknown,
     maxFileBytes: number = this.ctx.container.bridgePolicy.maxFileBytes,
     agentLane?: string,
+    maxProjectStorageBytes?: number,
   ): Promise<BridgeSpaceWriteTextResponse> {
     const body = BridgeSpaceWriteTextRequestSchema.parse(rawBody)
     const data = Buffer.from(body.content, 'utf8')
@@ -215,6 +172,7 @@ export class CloudTextDomain {
       )
     }
 
+    const incomingSha256 = createHash('sha256').update(data).digest('hex')
     const filename = body.filename || body.path.split('/').pop() || 'document.md'
     const mimeType = this.inferCloudTextMime(filename, body.mimeType)
     const writtenPaths: string[] = []
@@ -222,6 +180,7 @@ export class CloudTextDomain {
     let result: {
       file: SandboxFile
       created: boolean
+      unchanged: boolean
       previousFileId: string | null
       oldStorageRelPath: string | null
       newStorageRelPath: string
@@ -230,38 +189,20 @@ export class CloudTextDomain {
 
     try {
       result = await withTransaction(this.ctx.pool, async (client) => {
-        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        const { project, row: projectRow } = await lockOpenProjectForWriteTx(
+          this.ctx,
+          client,
           projectId,
-        ])
-        if (!projRes.rows[0]) {
-          throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
-        }
-        const project = this.ctx.mapProjectRow(projRes.rows[0])
-        if (projRes.rows[0].purged_at) {
-          throw new HttpError(409, 'project_purged', `Project ${project.id} has been purged`)
-        }
-        if (project.status === 'cancelled' || project.status === 'completed') {
-          throw new HttpError(409, 'project_closed', `Project ${project.id} is ${project.status}`)
-        }
-
+        )
         await assertReserveBulkWriteAllowedTx(
           this.ctx,
           client,
-          projRes.rows[0],
+          projectRow,
           body.path,
           data.byteLength,
           agentLane,
         )
-
-        const existingRes = await client.query(
-          `SELECT * FROM sandbox_files
-           WHERE project_id = $1 AND area = $2 AND path = $3 AND purged_at IS NULL AND deleted_at IS NULL
-           ORDER BY created_at DESC
-           LIMIT 1
-           FOR UPDATE`,
-          [project.id, body.area, body.path],
-        )
-        const existingRow = existingRes.rows[0] ?? null
+        const existingRow = await findActiveFileAtExactPathTx(client, project.id, body.area, body.path)
 
         if (body.expectedSha256) {
           const actualSha = existingRow ? String(existingRow.sha256) : null
@@ -275,19 +216,106 @@ export class CloudTextDomain {
           }
         }
 
+        const actor = buildAgentFileEventActor(agentIdHeader, project.claimedBy, body)
+        const previousFileId: string | null = existingRow ? String(existingRow.id) : null
+
+        // Same-sha256 no-op guard: identical bytes & unchanged filename -> zero blob write,
+        // zero version bump/snapshot, zero spurious file_updated event!
+        if (
+          existingRow &&
+          isSha256Equal(incomingSha256, String(existingRow.sha256)) &&
+          filename === String(existingRow.filename)
+        ) {
+          let finalRow = existingRow
+          const requestedVer = body.version?.trim() || undefined
+          const curVer = existingRow.version ? String(existingRow.version) : undefined
+          if (requestedVer && requestedVer !== curVer) {
+            const lblRes = await client.query(
+              `UPDATE sandbox_files SET version = $3 WHERE id = $1 AND project_id = $2 RETURNING *`,
+              [String(existingRow.id), project.id, requestedVer],
+            )
+            if (lblRes.rows[0]) finalRow = lblRes.rows[0]
+          }
+          return {
+            file: mapSandboxFile(finalRow),
+            created: false,
+            unchanged: true,
+            previousFileId,
+            oldStorageRelPath: null,
+            newStorageRelPath: '',
+            event: null,
+          }
+        }
+
+        // Git-like in-place deliverable versioning (snapshots prior revision into sandbox_file_versions).
+        if (
+          existingRow &&
+          body.area === 'deliverables' &&
+          !isPinnedReadmeFile({ filename, path: body.path })
+        ) {
+          const existingId = String(existingRow.id)
+          const nextVerHint = Number(existingRow.version_num ?? 1) + 1
+          const stored = await this.ctx.storage.writeProjectFile({
+            subject: project.subject,
+            projectId: project.id,
+            area: 'deliverables',
+            fileId: `${existingId}_v${nextVerHint}_${randomUUID().slice(0, 8)}`,
+            relativePath: body.path,
+            data,
+          })
+          writtenPaths.push(stored.storageRelPath)
+          const upgraded = await applyDeliverableInPlaceVersionTx(this.ctx, client, {
+            projectId: project.id,
+            existingRow,
+            filename,
+            mimeType,
+            version: body.version,
+            stored,
+            maxProjectStorageBytes,
+            createQuotaError: createProjectStorageQuotaError,
+            emitFileUpdatedEvent: body.emitFileUpdatedEvent !== false,
+            actor,
+            eventMeta: {
+              agentRole: body.agentRole,
+              agentLabel: body.agentLabel,
+              summary: body.summary,
+              waveId: body.waveId,
+            },
+          })
+          return {
+            file: upgraded.file,
+            created: false,
+            unchanged: upgraded.unchanged,
+            previousFileId,
+            oldStorageRelPath: null, // Prior blob preserved for sandbox_file_versions rollback!
+            newStorageRelPath: stored.storageRelPath,
+            event: upgraded.event,
+          }
+        }
+
         let file: SandboxFile
         let created = false
-        let previousFileId: string | null = existingRow ? String(existingRow.id) : null
         let oldStorageRelPath: string | null = null
         let newStorageRelPath = ''
 
-        if (existingRow && body.area === 'working') {
+        if (
+          existingRow &&
+          (body.area === 'working' || isPinnedReadmeFile({ filename, path: body.path }))
+        ) {
+          await assertProjectStorageDeltaTx(
+            client,
+            project.id,
+            data.byteLength,
+            Number(existingRow.bytes ?? 0),
+            maxProjectStorageBytes,
+            createProjectStorageQuotaError,
+          )
           const existingId = String(existingRow.id)
           oldStorageRelPath = String(existingRow.storage_rel_path)
           const stored = await this.ctx.storage.writeProjectFile({
             subject: project.subject,
             projectId: project.id,
-            area: 'working',
+            area: body.area,
             fileId: `${existingId}_${randomUUID().slice(0, 8)}`,
             relativePath: body.path,
             data,
@@ -320,6 +348,14 @@ export class CloudTextDomain {
           file = mapSandboxFile(updatedRes.rows[0]!)
           created = false
         } else {
+          await assertProjectStorageDeltaTx(
+            client,
+            project.id,
+            data.byteLength,
+            0,
+            maxProjectStorageBytes,
+            createProjectStorageQuotaError,
+          )
           const newId = `fil_${randomUUID().slice(0, 12)}`
           const stored = await this.ctx.storage.writeProjectFile({
             subject: project.subject,
@@ -358,37 +394,25 @@ export class CloudTextDomain {
 
         let event: ProjectEvent | null = null
         if (body.emitFileUpdatedEvent !== false) {
-          const agentId = agentIdHeader ?? project.claimedBy ?? 'agent'
-          const appended = await this.ctx.appendEventTx(
-            client,
-            project.id,
-            {
-              role: 'agent',
-              id: agentId,
-              ...(body.agentLabel ? { name: body.agentLabel } : {}),
-              ...(body.agentRole ? { agentRole: body.agentRole } : {}),
-              ...(body.agentLabel ? { agentLabel: body.agentLabel } : {}),
-              ...(body.waveId ? { waveId: body.waveId } : {}),
-            },
-            {
-              kind: 'file_updated',
-              fileId: file.id,
-              filename: file.filename,
-              area: body.area,
-              ...(file.version ? { version: file.version } : {}),
-              ...(previousFileId && previousFileId !== file.id ? { previousFileId } : {}),
-              ...(body.agentRole ? { agentRole: body.agentRole } : {}),
-              ...(body.agentLabel ? { agentLabel: body.agentLabel } : {}),
-              ...(body.summary ? { summary: body.summary } : {}),
-              ...(body.waveId ? { waveId: body.waveId } : {}),
-            },
-          )
+          const appended = await this.ctx.appendEventTx(client, project.id, actor, {
+            kind: 'file_updated',
+            fileId: file.id,
+            filename: file.filename,
+            area: body.area,
+            ...(file.version ? { version: file.version } : {}),
+            ...(previousFileId && previousFileId !== file.id ? { previousFileId } : {}),
+            ...(body.agentRole ? { agentRole: body.agentRole } : {}),
+            ...(body.agentLabel ? { agentLabel: body.agentLabel } : {}),
+            ...(body.summary ? { summary: body.summary } : {}),
+            ...(body.waveId ? { waveId: body.waveId } : {}),
+          })
           event = appended.event
         }
 
         return {
           file,
           created,
+          unchanged: false,
           previousFileId,
           oldStorageRelPath,
           newStorageRelPath,
@@ -417,6 +441,7 @@ export class CloudTextDomain {
       created: result.created,
       previousFileId: result.previousFileId,
       event: result.event,
+      ...(result.unchanged ? { unchanged: true } : {}),
     }
   }
 
@@ -427,6 +452,7 @@ export class CloudTextDomain {
     rawBody: unknown,
     maxFileBytes: number = this.ctx.container.bridgePolicy.maxFileBytes,
     agentLane?: string,
+    maxProjectStorageBytes?: number,
   ): Promise<BridgeSpacePatchTextResponse> {
     const body = BridgeSpacePatchTextRequestSchema.parse(rawBody)
     const writtenPaths: string[] = []
@@ -436,6 +462,7 @@ export class CloudTextDomain {
       forkedFromArea: SandboxArea | null
       previousFileId: string | null
       appliedEdits: number
+      unchanged: boolean
       oldStorageRelPath: string | null
       newStorageRelPath: string
       event: ProjectEvent | null
@@ -443,19 +470,11 @@ export class CloudTextDomain {
 
     try {
       result = await withTransaction(this.ctx.pool, async (client) => {
-        const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        const { project, row: projectRow } = await lockOpenProjectForWriteTx(
+          this.ctx,
+          client,
           projectId,
-        ])
-        if (!projRes.rows[0]) {
-          throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
-        }
-        const project = this.ctx.mapProjectRow(projRes.rows[0])
-        if (projRes.rows[0].purged_at) {
-          throw new HttpError(409, 'project_purged', `Project ${project.id} has been purged`)
-        }
-        if (project.status === 'cancelled' || project.status === 'completed') {
-          throw new HttpError(409, 'project_closed', `Project ${project.id} is ${project.status}`)
-        }
+        )
 
         const fileRes = await client.query(
           `SELECT * FROM sandbox_files
@@ -492,28 +511,11 @@ export class CloudTextDomain {
           String(sourceRow.storage_rel_path),
           currentSha,
         )
-        let content = Buffer.from(rawBytes).toString('utf8')
-
-        let appliedEdits = 0
-        for (let i = 0; i < body.edits.length; i += 1) {
-          const edit = body.edits[i]!
-          if (!content.includes(edit.target)) {
-            throw new HttpError(
-              400,
-              'patch_target_not_found',
-              `Patch edit #${i} target text was not found in "${sourceFilename}"`,
-              { editIndex: i },
-            )
-          }
-          if (edit.replaceAll) {
-            content = content.split(edit.target).join(edit.replacement)
-          } else {
-            const idx = content.indexOf(edit.target)
-            content =
-              content.slice(0, idx) + edit.replacement + content.slice(idx + edit.target.length)
-          }
-          appliedEdits += 1
-        }
+        const { content, appliedEdits } = applyCloudTextPatchEdits(
+          Buffer.from(rawBytes).toString('utf8'),
+          sourceFilename,
+          body.edits,
+        )
 
         const nextData = Buffer.from(content, 'utf8')
         if (nextData.byteLength > maxFileBytes) {
@@ -523,6 +525,7 @@ export class CloudTextDomain {
             `Patched content exceeds maximum allowed size (${maxFileBytes} bytes)`,
           )
         }
+        const nextSha256 = createHash('sha256').update(nextData).digest('hex')
 
         const sourceArea = String(sourceRow.area) as SandboxArea
         const effectiveTargetPath =
@@ -532,7 +535,7 @@ export class CloudTextDomain {
         await assertReserveBulkWriteAllowedTx(
           this.ctx,
           client,
-          projRes.rows[0],
+          projectRow,
           effectiveTargetPath,
           nextData.byteLength,
           agentLane,
@@ -567,6 +570,26 @@ export class CloudTextDomain {
 
           if (existingDraftRes.rows[0]) {
             const existingDraft = existingDraftRes.rows[0]
+            if (isSha256Equal(nextSha256, String(existingDraft.sha256))) {
+              return {
+                file: mapSandboxFile(existingDraft),
+                forkedFromArea,
+                previousFileId: fileId,
+                appliedEdits,
+                unchanged: true,
+                oldStorageRelPath: null,
+                newStorageRelPath: '',
+                event: null,
+              }
+            }
+            await assertProjectStorageDeltaTx(
+              client,
+              project.id,
+              nextData.byteLength,
+              Number(existingDraft.bytes ?? 0),
+              maxProjectStorageBytes,
+              createProjectStorageQuotaError,
+            )
             const draftId = String(existingDraft.id)
             oldStorageRelPath = String(existingDraft.storage_rel_path)
             const stored = await this.ctx.storage.writeProjectFile({
@@ -589,6 +612,26 @@ export class CloudTextDomain {
             )
             file = mapSandboxFile(updatedRes.rows[0]!)
           } else {
+            if (isSha256Equal(nextSha256, currentSha)) {
+              return {
+                file: mapSandboxFile(sourceRow),
+                forkedFromArea: null,
+                previousFileId: fileId,
+                appliedEdits,
+                unchanged: true,
+                oldStorageRelPath: null,
+                newStorageRelPath: '',
+                event: null,
+              }
+            }
+            await assertProjectStorageDeltaTx(
+              client,
+              project.id,
+              nextData.byteLength,
+              0,
+              maxProjectStorageBytes,
+              createProjectStorageQuotaError,
+            )
             const draftId = `fil_${randomUUID().slice(0, 12)}`
             const stored = await this.ctx.storage.writeProjectFile({
               subject: project.subject,
@@ -623,6 +666,27 @@ export class CloudTextDomain {
             file = mapSandboxFile(insertedRes.rows[0]!)
           }
         } else {
+          // Byte-identical patch no-op on working file
+          if (isSha256Equal(nextSha256, currentSha)) {
+            return {
+              file: mapSandboxFile(sourceRow),
+              forkedFromArea: null,
+              previousFileId: fileId,
+              appliedEdits,
+              unchanged: true,
+              oldStorageRelPath: null,
+              newStorageRelPath: '',
+              event: null,
+            }
+          }
+          await assertProjectStorageDeltaTx(
+            client,
+            project.id,
+            nextData.byteLength,
+            Number(sourceRow.bytes ?? 0),
+            maxProjectStorageBytes,
+            createProjectStorageQuotaError,
+          )
           // In-place update on working file
           const workingId = String(sourceRow.id)
           oldStorageRelPath = String(sourceRow.storage_rel_path)
@@ -657,18 +721,10 @@ export class CloudTextDomain {
 
         let event: ProjectEvent | null = null
         if (body.emitFileUpdatedEvent !== false) {
-          const agentId = agentIdHeader ?? project.claimedBy ?? 'agent'
           const appended = await this.ctx.appendEventTx(
             client,
             project.id,
-            {
-              role: 'agent',
-              id: agentId,
-              ...(body.agentLabel ? { name: body.agentLabel } : {}),
-              ...(body.agentRole ? { agentRole: body.agentRole } : {}),
-              ...(body.agentLabel ? { agentLabel: body.agentLabel } : {}),
-              ...(body.waveId ? { waveId: body.waveId } : {}),
-            },
+            buildAgentFileEventActor(agentIdHeader, project.claimedBy, body),
             {
               kind: 'file_updated',
               fileId: file.id,
@@ -690,6 +746,7 @@ export class CloudTextDomain {
           forkedFromArea,
           previousFileId: fileId,
           appliedEdits,
+          unchanged: false,
           oldStorageRelPath,
           newStorageRelPath,
           event,
@@ -728,6 +785,7 @@ export class CloudTextDomain {
       previousFileId: result.previousFileId,
       appliedEdits: result.appliedEdits,
       event: result.event,
+      ...(result.unchanged ? { unchanged: true } : {}),
     }
   }
 

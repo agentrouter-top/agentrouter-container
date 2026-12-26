@@ -798,8 +798,7 @@ export class MasterDocCompilerDomain {
       }
       const targetArea: SandboxArea =
         project.deliveryReleaseMode === 'manual_release' ? 'working' : 'deliverables'
-      const safeVersionSeg = version.replace(/[^A-Za-z0-9._-]/g, '_') || 'v1.0'
-      const relativePath = SafeRelativePathSchema.parse(`compiled/${safeVersionSeg}/${filename}`)
+      const relativePath = SafeRelativePathSchema.parse(`compiled/${filename}`)
       savedFile = await this.ctx.uploadFile({
         projectId,
         expectedSubject,

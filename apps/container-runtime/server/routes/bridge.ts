@@ -277,6 +277,7 @@ export async function routeBridge(
         rawBody,
         config.maxUploadBytes,
         agentLane,
+        config.maxProjectStorageBytes,
       )
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
       sendJson(res, result.created ? 201 : 200, result)
@@ -306,6 +307,7 @@ export async function routeBridge(
         rawBody,
         config.maxUploadBytes,
         agentLane,
+        config.maxProjectStorageBytes,
       )
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
       sendJson(res, 200, result)
@@ -365,6 +367,7 @@ export async function routeBridge(
       const versionHeader = headerStr(req, 'x-sandbox-version')
       const expectedSha256 = headerStr(req, 'x-sandbox-sha256')
 
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const meta = await store.uploadFile({
         projectId,
         area,
@@ -373,16 +376,20 @@ export async function routeBridge(
         mimeType,
         version: versionHeader ? decodeHeaderValue(versionHeader) : undefined,
         uploadedBy: 'agent',
+        agentId,
         data: bytes,
         expectedSha256,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
       })
 
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
-      sendJson(res, 201, {
+      const { unchanged, created, ...fileMeta } = meta
+      sendJson(res, unchanged || created === false ? 200 : 201, {
         file: {
-          ...meta,
-          downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/sandbox/files/${encodeURIComponent(meta.id)}/content`,
+          ...fileMeta,
+          downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/sandbox/files/${encodeURIComponent(fileMeta.id)}/content`,
         },
+        ...(unchanged ? { unchanged: true } : {}),
       })
       return
     }

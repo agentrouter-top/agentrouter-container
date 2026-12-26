@@ -53,7 +53,12 @@ import {
   resolveFetchCacheConfig,
 } from './fetch-cache.ts'
 import type { HeartbeatManager } from './heartbeat.ts'
-import { resolveSafeSandboxPath, sanitizeSegment } from './path-safety.ts'
+import {
+  resolveSafeSandboxPath,
+  sanitizeDeliverableFilename,
+  sanitizeDeliverableRelativePath,
+  sanitizeSegment,
+} from './path-safety.ts'
 import {
   getProjectSandboxDir,
   readProjectCursor,
@@ -1639,7 +1644,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
     defineTool(
       'container_publish_deliverables',
-      'Publish versioned deliverables as an atomic deliverable_bundle card (with optional verification matrix and atomic credit hold settlement). Accepts either existing Cloud Space fileId(s) written via container_space_write OR localPath(s) to upload.',
+      'Publish versioned deliverables as an atomic deliverable_bundle card (with optional verification matrix and atomic credit hold settlement). Accepts either existing Cloud Space fileId(s) written via container_space_write OR localPath(s) to upload in place at clean versionless paths (optional relativePath/path subfolder; version is recorded as metadata while platform version history preserves prior revisions automatically).',
       z.object({
         projectId: z.string().min(1),
         version: z.string().min(1),
@@ -1651,6 +1656,8 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
               .object({
                 fileId: z.string().min(1).optional(),
                 localPath: z.string().min(1).optional(),
+                relativePath: z.string().min(1).max(256).optional(),
+                path: z.string().min(1).max(256).optional(),
                 filename: z.string().min(1).optional(),
                 mimeType: z.string().min(1).optional(),
                 role: z.string().optional(),
@@ -1675,7 +1682,6 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           role?: string
           description?: string
         }> = []
-        const safeVersion = sanitizeSegment(args.version)
 
         for (const item of args.files) {
           if (item.fileId) {
@@ -1688,8 +1694,21 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           }
           const resolvedLocal = path.resolve(item.localPath!)
           const data = await readFile(resolvedLocal)
-          const filename = sanitizeSegment(item.filename ?? path.basename(resolvedLocal))
-          const remotePath = `${safeVersion}/${filename}`
+          const explicitPath = item.relativePath ?? item.path
+          const rawDefaultName = item.filename ?? path.basename(resolvedLocal)
+          let remotePath: string
+          let filename: string
+          if (explicitPath !== undefined) {
+            const sanitized = sanitizeDeliverableRelativePath(explicitPath, rawDefaultName)
+            remotePath = SafeRelativePathSchema.parse(sanitized.remotePath)
+            filename =
+              item.filename !== undefined
+                ? sanitizeDeliverableFilename(item.filename)
+                : sanitized.filename
+          } else {
+            filename = sanitizeDeliverableFilename(rawDefaultName)
+            remotePath = SafeRelativePathSchema.parse(filename)
+          }
           const uploaded = await ctx.client.uploadFile(args.projectId, {
             area: 'deliverables',
             path: remotePath,

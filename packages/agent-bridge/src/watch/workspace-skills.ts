@@ -140,9 +140,10 @@ export const BUILT_IN_CLOUD_SKILLS: readonly BuiltInCloudSkill[] = Object.freeze
       '- **Never run premature adversarial critique**: NEVER introduce "换位拆台" early during **搭骨架** exploration or mid-**填肉** drafting where it slows creative momentum.',
       '- **Independent pre-delivery 换位拆台 gate**: Strictly at the final pre-delivery gate for substantial deliverables, have an independent role (not involved in drafting) scrutinize from a demanding client/evaluator perspective strictly for evidence-backed defects—contradictions, missed red-lines, or off-target claims—bounded to 1–2 crisp fix rounds (zero nitpick loops; skip on minor edits).',
       '',
-      '## 4. Keep a Living `README.md` Front Door',
+      '## 4. Keep a Living `README.md` Front Door & Clean In-Place Deliverables',
       '',
       '- **Make the project self-explanatory out of the box**: Maintain the canonical `README.md` (`area: "deliverables", path: "README.md"`) as a concise map of the agreed goal, current stage, organized folders, active design drafts or deliverables, and open decisions—written purely in plain business language with zero internal tool or orchestration jargon.',
+      '- **Iterate deliverables in place & separate formal outputs from prep notes**: Publish deliverables at clean versionless paths (platform version history preserves prior revisions automatically—never create `v1/`/`v2/` folders or `-终稿2` duplicates), and keep formal submission documents clearly separated from personal speaker notes or Q&A prep.',
     ].join('\n'),
   }),
   Object.freeze({

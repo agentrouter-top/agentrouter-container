@@ -154,6 +154,10 @@ export function createTreeCrudController({
         mimeType: incomingFile.type || fileObj.mimeType || 'application/octet-stream',
         ...(versionNote ? { versionNote } : {}),
       })
+      if (res?.unchanged) {
+        onShowToast?.(`「${fileObj.filename || incomingFile.name}」内容未变化，保持当前版本`, 'info', 2600)
+        return res
+      }
       const updatedFile = res?.file || { ...fileObj, versionNum: (Number(fileObj.versionNum || 1) || 1) + 1 }
       await refreshTreeData(pid)
       dispatchWinEvent('xuzhang:v5-file-replaced', {

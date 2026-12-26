@@ -10,6 +10,7 @@ import {
   type ProjectAccessContext,
   type StoreDomainContext,
 } from '../shared/types.ts'
+import { isSha256Equal } from './deliverable-versioning.ts'
 import { createProjectStorageQuotaError } from './sandbox-files-repo.ts'
 import {
   generateUniqueSiblingName,
@@ -184,8 +185,9 @@ export async function replaceProjectFileStream(
   },
 ): Promise<{
   file: SandboxFileWithTreeMeta
-  previousVersion: SandboxFileVersion
+  previousVersion: SandboxFileVersion | null
   versionCount: number
+  unchanged?: boolean
 }> {
   if (input.declaredBytes !== undefined && input.declaredBytes > input.maxFileBytes) {
     throw new HttpError(
@@ -222,6 +224,7 @@ export async function replaceProjectFileStream(
   const maxStorage = Number(input.maxProjectStorageBytes ?? 0)
   const enforceStorageQuota = Number.isFinite(maxStorage) && maxStorage > 0
   let preUsedBytes = 0
+  const preCurBytes = Number(preRow.bytes ?? 0)
   if (enforceStorageQuota) {
     const uRes = await ctx.pool.query(
       `SELECT COALESCE(SUM(bytes), 0)::BIGINT AS total_bytes
@@ -230,10 +233,11 @@ export async function replaceProjectFileStream(
       [project.id],
     )
     preUsedBytes = Number(uRes.rows[0]?.total_bytes ?? 0)
+    const effectivePreUsed = Math.max(0, preUsedBytes - preCurBytes)
     const incoming = input.declaredBytes !== undefined ? Math.max(0, input.declaredBytes) : 0
     if (
-      preUsedBytes >= maxStorage ||
-      (input.declaredBytes !== undefined && preUsedBytes + incoming > maxStorage)
+      (input.declaredBytes === undefined && effectivePreUsed >= maxStorage) ||
+      (input.declaredBytes !== undefined && effectivePreUsed + incoming > maxStorage)
     ) {
       throw createProjectStorageQuotaError(preUsedBytes, maxStorage)
     }
@@ -243,7 +247,9 @@ export async function replaceProjectFileStream(
   const area = String(preRow.area) as SandboxArea
   const relPath = String(preRow.path)
   const effectiveMime = input.mimeType?.trim() || String(preRow.mime_type)
-  const remainingBytes = enforceStorageQuota ? Math.max(0, maxStorage - preUsedBytes) : undefined
+  const remainingBytes = enforceStorageQuota
+    ? Math.max(0, maxStorage - Math.max(0, preUsedBytes - preCurBytes))
+    : undefined
 
   const stored = await ctx.storage.writeProjectFileFromStream({
     subject: project.subject,
@@ -269,12 +275,6 @@ export async function replaceProjectFileStream(
       if (!projLock.rows[0] || projLock.rows[0].purged_at) {
         throw new HttpError(409, 'project_purged', `Project ${project.id} has been purged`)
       }
-      if (enforceStorageQuota) {
-        const used = await getActiveStorageUsedBytes(client, project.id)
-        if (used + stored.bytes > maxStorage) {
-          throw createProjectStorageQuotaError(used, maxStorage)
-        }
-      }
 
       const curRes = await client.query(
         `SELECT * FROM sandbox_files
@@ -285,6 +285,39 @@ export async function replaceProjectFileStream(
       const cur = curRes.rows[0]
       if (!cur) {
         throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${input.fileId}`)
+      }
+
+      // Same-sha256 no-op guard (sig_0262b96db149): byte-identical replacement MUST NOT
+      // bump version_num, MUST NOT create a duplicate version snapshot, and MUST NOT emit file_updated!
+      if (isSha256Equal(stored.sha256, String(cur.sha256))) {
+        const cntRes = await client.query(
+          `SELECT COUNT(*)::int AS cnt FROM sandbox_file_versions WHERE file_id = $1`,
+          [input.fileId],
+        )
+        const versionCount = 1 + Number(cntRes.rows[0]?.cnt ?? 0)
+        const effBucket = rowEffectiveBucket(cur)
+        return {
+          file: {
+            ...(mapSandboxFile(cur) as SandboxFileWithTreeMeta),
+            lifecycleBucket: effBucket,
+            versionNum: Number(cur.version_num ?? 1),
+            versionCount,
+            updatedAt: toIso(cur.updated_at ?? cur.created_at),
+          },
+          previousVersion: null as SandboxFileVersion | null,
+          versionCount,
+          unchanged: true,
+          event: null as ProjectEvent | null,
+          cleanupNewBlob: true,
+        }
+      }
+
+      if (enforceStorageQuota) {
+        const used = await getActiveStorageUsedBytes(client, project.id)
+        const projected = Math.max(0, used - Number(cur.bytes ?? 0)) + stored.bytes
+        if (projected > maxStorage) {
+          throw createProjectStorageQuotaError(used, maxStorage)
+        }
       }
 
       const curVerNum = Number(cur.version_num ?? 1)
@@ -378,17 +411,25 @@ export async function replaceProjectFileStream(
           versionCount,
           updatedAt: toIso(updatedRow.updated_at ?? updatedRow.created_at),
         },
-        previousVersion: mapSandboxFileVersion(verIns.rows[0]!),
+        previousVersion: mapSandboxFileVersion(verIns.rows[0]!) as SandboxFileVersion | null,
         versionCount,
-        event: appended.event,
+        unchanged: false,
+        event: appended.event as ProjectEvent | null,
+        cleanupNewBlob: false,
       }
     })
 
-    ctx.notifyProject(project.id, txRes.event)
+    if (txRes.cleanupNewBlob) {
+      await ctx.storage.deleteStoredFile(stored.storageRelPath).catch(() => {})
+    }
+    if (txRes.event) {
+      ctx.notifyProject(project.id, txRes.event)
+    }
     return {
       file: txRes.file,
       previousVersion: txRes.previousVersion,
       versionCount: txRes.versionCount,
+      ...(txRes.unchanged ? { unchanged: true } : {}),
     }
   } catch (err) {
     await ctx.storage.deleteStoredFile(stored.storageRelPath).catch(() => {})
@@ -462,6 +503,7 @@ export async function rollbackProjectFileVersion(
   file: SandboxFileWithTreeMeta
   restoredFromVersionNum: number
   newVersionNum: number
+  unchanged?: boolean
 }> {
   const project = await ctx.getProjectOrThrow(projectId, expectedAccess)
   const actingSubject = ctx.requireProjectAccess(project, expectedAccess)
@@ -546,6 +588,31 @@ export async function rollbackProjectFileVersion(
       if (!cur) {
         throw new HttpError(404, 'file_not_found', `Sandbox file not found: ${fileId}`)
       }
+      const curVerNum = Number(cur.version_num ?? 1)
+      if (
+        isSha256Equal(copied.sha256, String(cur.sha256)) &&
+        String(targetVer.mime_type) === String(cur.mime_type)
+      ) {
+        const cntRes = await client.query(
+          `SELECT COUNT(*)::int AS cnt FROM sandbox_file_versions WHERE file_id = $1`,
+          [fileId],
+        )
+        const versionCount = 1 + Number(cntRes.rows[0]?.cnt ?? 0)
+        return {
+          file: {
+            ...(mapSandboxFile(cur) as SandboxFileWithTreeMeta),
+            lifecycleBucket: rowEffectiveBucket(cur),
+            versionNum: curVerNum,
+            versionCount,
+            updatedAt: toIso(cur.updated_at ?? cur.created_at),
+          },
+          restoredFromVersionNum: Number(targetVer.version_num ?? 1),
+          newVersionNum: curVerNum,
+          unchanged: true,
+          event: null as ProjectEvent | null,
+          cleanupNewBlob: true,
+        }
+      }
       if (enforceStorageQuota) {
         const usedBytes = await getActiveStorageUsedBytes(client, project.id)
         const projectedBytes = Math.max(0, usedBytes - Number(cur.bytes ?? 0)) + copied.bytes
@@ -554,7 +621,6 @@ export async function rollbackProjectFileVersion(
         }
       }
 
-      const curVerNum = Number(cur.version_num ?? 1)
       const curVerLabel = cur.version ? String(cur.version) : `v${curVerNum}`
       const newVerNum = curVerNum + 1
       const newVerLabel = `v${newVerNum}`
@@ -645,15 +711,23 @@ export async function rollbackProjectFileVersion(
         },
         restoredFromVersionNum: Number(targetVer.version_num ?? 1),
         newVersionNum: newVerNum,
-        event: appended.event,
+        unchanged: false,
+        event: appended.event as ProjectEvent | null,
+        cleanupNewBlob: false,
       }
     })
 
-    ctx.notifyProject(project.id, txRes.event)
+    if (txRes.cleanupNewBlob) {
+      await ctx.storage.deleteStoredFile(copied.storageRelPath).catch(() => {})
+    }
+    if (txRes.event) {
+      ctx.notifyProject(project.id, txRes.event)
+    }
     return {
       file: txRes.file,
       restoredFromVersionNum: txRes.restoredFromVersionNum,
       newVersionNum: txRes.newVersionNum,
+      ...(txRes.unchanged ? { unchanged: true } : {}),
     }
   } catch (err) {
     await ctx.storage.deleteStoredFile(copied.storageRelPath).catch(() => {})
