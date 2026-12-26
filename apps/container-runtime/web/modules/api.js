@@ -732,6 +732,31 @@ export async function uploadVoiceBlob(projectId, blob, mimeType) {
   })
 }
 
+export async function transcribeProjectVoice(
+  projectId,
+  audioBlob,
+  { mimeType, filename, durationSec, signal } = {},
+) {
+  const rawMime = mimeType || audioBlob?.type || 'audio/webm'
+  const normalizedMime = String(rawMime).split(';')[0].trim().toLowerCase() || 'audio/webm'
+  const headers = {
+    'Content-Type': normalizedMime,
+    'X-Sandbox-Mime-Type': normalizedMime,
+  }
+  if (filename) {
+    headers['X-Sandbox-Filename'] = encodeURIComponent(String(filename))
+  }
+  if (Number.isFinite(Number(durationSec)) && Number(durationSec) > 0) {
+    headers['X-Voice-Duration-Sec'] = String(Math.ceil(Number(durationSec)))
+  }
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/voice/transcribe`, {
+    method: 'POST',
+    ...(signal ? { signal } : {}),
+    headers,
+    body: audioBlob,
+  })
+}
+
 export async function postProjectMessage(
   projectId,
   {

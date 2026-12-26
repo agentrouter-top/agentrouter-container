@@ -27,6 +27,7 @@ import {
 import { isPinnedReadmeFile } from '../domains/spaces/tree-taxonomy.ts'
 import { tryRouteProjectShares } from './shares.ts'
 import { tryRouteProjectTreeCrud } from './tree-crud.ts'
+import { tryRouteProjectVoiceTranscribe } from './voice-transcribe.ts'
 import { emitIntakeSubmittedTelemetry } from '../telemetry.ts'
 import {
   MAX_VOICE_BYTES,
@@ -434,6 +435,10 @@ export async function tryRouteCustomerProjects(
     }
 
     if (await tryRouteProjectTreeCrud(ctx, customer, projectId, rest, method, url, req, res)) {
+      return true
+    }
+
+    if (await tryRouteProjectVoiceTranscribe(ctx, customer, projectId, rest, method, req, res)) {
       return true
     }
 

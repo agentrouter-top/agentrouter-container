@@ -429,6 +429,8 @@ export function createV5StreamDock({
   win = typeof window !== 'undefined' ? window : null,
   storageOverride = undefined,
   submitRating = (payload) => api.submitExperienceRating(payload),
+  transcribeVoice = (projectId, blob, opts) => api.transcribeProjectVoice(projectId, blob, opts),
+  onVoiceNotice = null,
   onSendMessage = null,
   onRespondCard = null,
   onSteerQueued = null,
@@ -1052,6 +1054,11 @@ export function createV5StreamDock({
     ? createC3Composer({
         mountEl: composerMount,
         doc: d,
+        win,
+        voiceEnabled: Boolean(state.me?.voiceTranscribeEnabled && getChatProjectId(state)),
+        getVoiceProjectId: () => getChatProjectId(state),
+        onTranscribeVoice: transcribeVoice,
+        onVoiceNotice,
         onSubmit: handleComposerSubmit,
         onStop: handleStopRequest,
         onKeyDown: (e) => Boolean(slashPalette?.handleKeyDown(e)),
@@ -1180,6 +1187,7 @@ export function createV5StreamDock({
       wasRunning = false
       activeTurnStartedAtIso = null
       lastCustomerTurnSeq = -1
+      c3Composer?.voiceDictation?.cancelActive?.()
     }
 
     const latestCustomer = findLatestCustomerTurn(state.events)
@@ -1257,6 +1265,7 @@ export function createV5StreamDock({
     c3Composer?.update({
       running,
       disabled: isComposerDisabled(),
+      voiceEnabled: Boolean(state.me?.voiceTranscribeEnabled && pid),
       placeholder: activeRatingHint.active ? activeRatingHint.placeholder : null,
       followup: Boolean(activeRatingHint.followup),
       files: state.composerPendingFiles || [],
