@@ -2910,4 +2910,49 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       env.restore()
     }
   })
+
+  it('21. renders BP-2 aligned 40px Right Conversation Island header (#v5-stream-island-head) with live turn count and status pill', () => {
+    const env = installV5DomEnv()
+    try {
+      state.activeProjectId = 'prj_bp2_stream'
+      state.chatProjectId = 'prj_bp2_stream'
+      state.activeProject = { id: 'prj_bp2_stream', title: 'BP-2 对话岛测试', status: 'in_progress' }
+
+      const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
+      const head = env.doc.getElementById('v5-stream-island-head')!
+      expect(head).toBeTruthy()
+      expect(head.textContent).toContain('项目主对话')
+      expect(head.textContent).toContain('协同执行')
+      expect(env.doc.getElementById('v5-stream-head-meta')?.textContent).toBe('新会话')
+      expect(env.doc.getElementById('v5-stream-head-pill')?.classList.contains('is-hidden')).toBe(true)
+
+      // Add 2 customer turns + pending interactive card -> updates meta & status pill
+      state.events = [
+        { seq: 1, actor: { role: 'customer' }, payload: { kind: 'text', body: '第一轮问题' } },
+        { seq: 2, actor: { role: 'agent' }, payload: { kind: 'text', body: '第一轮答复' } },
+        { seq: 3, actor: { role: 'customer' }, payload: { kind: 'text', body: '第二轮问题' } },
+        {
+          seq: 4,
+          actor: { role: 'agent' },
+          payload: { kind: 'card', cardId: 'crd_1', status: 'pending', title: '确认口径', questions: [] },
+        },
+      ]
+      dock.syncFromState()
+      expect(env.doc.getElementById('v5-stream-head-meta')?.textContent).toBe('2 轮')
+      expect(env.doc.getElementById('v5-stream-head-pill')?.textContent).toBe('待确认')
+      expect(env.doc.getElementById('v5-stream-head-pill')?.classList.contains('is-hidden')).toBe(false)
+
+      // Running state updates live dot & pill to `执行中`
+      state.studioStatus = { state: 'running', startedAt: new Date().toISOString() }
+      dock.syncFromState()
+      expect(head.querySelector('.v5-stream-head-dot')?.classList.contains('is-running')).toBe(true)
+      expect(env.doc.getElementById('v5-stream-head-pill')?.textContent).toBe('执行中')
+
+      // Destroy removes injected header cleanly
+      dock.destroy()
+      expect(env.doc.getElementById('v5-stream-island-head')).toBeNull()
+    } finally {
+      env.restore()
+    }
+  })
 })

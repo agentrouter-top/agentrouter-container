@@ -25,7 +25,7 @@ import {
 import { sanitizeCustomerText } from '../../modules/team-ops.js'
 import { createA3Console } from './a3-console.js'
 import { createC3Composer } from './c3-composer.js'
-import { getDocument } from './dom-svg.js'
+import { createEl, getDocument } from './dom-svg.js'
 import { createHeartbeatTips } from './heartbeat-tips.js'
 import { createQ3Queue } from './q3-queue.js'
 import { createR1InlineRating } from './r1-inline-rating.js'
@@ -247,6 +247,122 @@ export function createV5StreamDock({
   if (layer2Mount) {
     layer2Mount.classList.add('v5-dock-layer2-host')
     layer2Mount.replaceChildren()
+  }
+
+  // BP-2 Floating Porcelain Island Header (40px, horizontally aligned with Center Island header!)
+  let islandHeadEl = null
+  let islandDotEl = null
+  let islandMetaEl = null
+  let islandPillEl = null
+  let ownedIslandHead = false
+
+  if (root) {
+    islandHeadEl = d.getElementById?.('v5-stream-island-head') || null
+    if (!islandHeadEl) {
+      islandHeadEl = createEl(d, 'header', 'v5-stream-island-head')
+      islandHeadEl.id = 'v5-stream-island-head'
+      islandHeadEl.setAttribute('aria-label', '项目主对话标题栏')
+
+      const leftGroup = createEl(d, 'div', 'v5-stream-head-l')
+      islandDotEl = createEl(d, 'span', 'v5-stream-head-dot')
+      islandDotEl.setAttribute('aria-hidden', 'true')
+      const titleEl = createEl(d, 'span', 'v5-stream-head-title', '项目主对话')
+      const sepEl = createEl(d, 'span', 'v5-stream-head-sep', '·')
+      sepEl.setAttribute('aria-hidden', 'true')
+      const subEl = createEl(d, 'span', 'v5-stream-head-sub', '协同执行')
+      leftGroup.append(islandDotEl, titleEl, sepEl, subEl)
+
+      const rightGroup = createEl(d, 'div', 'v5-stream-head-r')
+      islandMetaEl = createEl(d, 'span', 'v5-stream-head-meta', '新会话')
+      islandMetaEl.id = 'v5-stream-head-meta'
+      islandPillEl = createEl(d, 'span', 'v5-stream-head-pill is-hidden', '')
+      islandPillEl.id = 'v5-stream-head-pill'
+      rightGroup.append(islandMetaEl, islandPillEl)
+
+      islandHeadEl.append(leftGroup, rightGroup)
+      if (typeof root.insertBefore === 'function' && root.firstChild) {
+        root.insertBefore(islandHeadEl, root.firstChild)
+      } else if (typeof root.prepend === 'function') {
+        root.prepend(islandHeadEl)
+      } else {
+        root.appendChild(islandHeadEl)
+      }
+      ownedIslandHead = true
+    } else {
+      islandDotEl = islandHeadEl.querySelector?.('.v5-stream-head-dot') || null
+      islandMetaEl = islandHeadEl.querySelector?.('.v5-stream-head-meta') || null
+      islandPillEl = islandHeadEl.querySelector?.('.v5-stream-head-pill') || null
+    }
+  }
+
+  function countCustomerTurns(events) {
+    if (!Array.isArray(events)) return 0
+    let count = 0
+    for (const evt of events) {
+      if (evt?.payload?.kind === 'text' && evt?.actor?.role === 'customer') {
+        count += 1
+      }
+    }
+    return count
+  }
+
+  function hasPendingInteractiveCard(events) {
+    if (!Array.isArray(events)) return false
+    const respondedIds = new Set()
+    for (const evt of events) {
+      const p = evt?.payload
+      if (p?.kind === 'card_response' && p.cardId) {
+        respondedIds.add(p.cardId)
+      }
+    }
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const p = events[i]?.payload
+      if (
+        p?.kind === 'card' &&
+        (p.status === 'open' || p.status === 'pending') &&
+        (!p.cardId || !respondedIds.has(p.cardId))
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function syncIslandHeader({ running, queuedCount }) {
+    if (!islandHeadEl) return
+    const turns = countCustomerTurns(state.events)
+    const reconnecting = state.sseConnectionState === 'reconnecting'
+    const pendingCard = !running && hasPendingInteractiveCard(state.events)
+
+    if (islandDotEl) {
+      islandDotEl.classList.toggle('is-running', Boolean(running && !reconnecting))
+      islandDotEl.classList.toggle('is-reconnecting', Boolean(reconnecting))
+    }
+    if (islandMetaEl) {
+      islandMetaEl.textContent = turns > 0 ? `${turns} 轮` : '新会话'
+    }
+    if (islandPillEl) {
+      let pillText = ''
+      let pillTone = ''
+      if (reconnecting) {
+        pillText = '重连中'
+        pillTone = 'is-warn'
+      } else if (running) {
+        pillText = queuedCount > 0 ? `执行中 · 待发 ${queuedCount}` : '执行中'
+        pillTone = 'is-running'
+      } else if (pendingCard) {
+        pillText = '待确认'
+        pillTone = 'is-pending'
+      } else if (queuedCount > 0) {
+        pillText = `待发 ${queuedCount}`
+        pillTone = 'is-running'
+      }
+      islandPillEl.textContent = pillText
+      islandPillEl.classList.toggle('is-hidden', !pillText)
+      islandPillEl.classList.toggle('is-running', pillTone === 'is-running')
+      islandPillEl.classList.toggle('is-pending', pillTone === 'is-pending')
+      islandPillEl.classList.toggle('is-warn', pillTone === 'is-warn')
+    }
   }
 
   let wasRunning = false
@@ -602,6 +718,8 @@ export function createV5StreamDock({
     const activeStats = running ? deriveActiveTurnStats(state) : null
     const heartbeatMessage = deriveHeartbeatMessage(state, activeStats)
 
+    syncIslandHeader({ running, queuedCount: queued.length })
+
     // Sync S2-D pure-white stream (pre-folded `turn_trace` primary + always-alive pure-animation anchor)
     s2dStream?.sync({
       projectId: pid,
@@ -712,10 +830,16 @@ export function createV5StreamDock({
     }
     c3Composer?.focus()
   }
+  const handleSseStatusForHeader = () => {
+    const pid = getChatProjectId(state)
+    const queued = getQueuedMessagesForProject(pid, state.queuedMessages)
+    syncIslandHeader({ running: isEngineRunning(), queuedCount: queued.length })
+  }
   win?.addEventListener?.('xuzhang:v5-state-sync', handleStateSync)
   win?.addEventListener?.('xuzhang:canvas-focus', handleCanvasOrSpaceChange)
   win?.addEventListener?.('xuzhang:preview-space-change', handleCanvasOrSpaceChange)
   win?.addEventListener?.('xuzhang:quote-to-chat', handleQuoteToChat)
+  win?.addEventListener?.('xuzhang:sse-status', handleSseStatusForHeader)
 
   // Hydrate persisted queue on mount and perform initial render
   hydrateQueuedMessages(storageOverride, state)
@@ -726,6 +850,15 @@ export function createV5StreamDock({
     win?.removeEventListener?.('xuzhang:canvas-focus', handleCanvasOrSpaceChange)
     win?.removeEventListener?.('xuzhang:preview-space-change', handleCanvasOrSpaceChange)
     win?.removeEventListener?.('xuzhang:quote-to-chat', handleQuoteToChat)
+    win?.removeEventListener?.('xuzhang:sse-status', handleSseStatusForHeader)
+    if (ownedIslandHead && islandHeadEl) {
+      if (typeof islandHeadEl.remove === 'function') {
+        islandHeadEl.remove()
+      } else if (islandHeadEl.parentNode && typeof islandHeadEl.parentNode.removeChild === 'function') {
+        islandHeadEl.parentNode.removeChild(islandHeadEl)
+      }
+      islandHeadEl = null
+    }
     sseBar?.destroy()
     s2dStream?.destroy()
     heartbeat?.destroy()
