@@ -460,8 +460,12 @@ describe('PR #95 · MOSS Voice-to-Text ASR Substrate & Metered Input-Compute Bil
       const telemetryLines = infoSpy.mock.calls.map((args) => args.map(String).join(' '))
       const voiceLog = telemetryLines.find((line) => line.includes('voice_transcribe_ok'))
       expect(voiceLog).toBeDefined()
+      expect(voiceLog).toContain('mimeType=audio/webm')
+      expect(voiceLog).toContain('bytes=1024')
       expect(voiceLog).toContain('durationSec=5')
+      expect(voiceLog).toContain('textLen=15')
       expect(voiceLog).toContain('promptTokens=150')
+      expect(voiceLog).toContain('latencyMs=')
       expect(voiceLog).not.toContain('请帮我核对第三章技术方案指标')
       expect(voiceLog).not.toContain(secretKey)
 
@@ -506,18 +510,37 @@ describe('PR #95 · MOSS Voice-to-Text ASR Substrate & Metered Input-Compute Bil
       ).json()) as { account: { balanceCredits: number } }
       expect(creditsAfterDup.account.balanceCredits).toBe(180) // 200 - 20 once, zero double-charge
 
-      // 3. Happy path audio/mp4 + active Frontdesk in-flight turn stays allowed
+      // 3. Happy path audio/wav (16kHz PCM WAV) + empty ASR emits voice_transcribe_empty telemetry
       runtime.accessGate.markTurnInFlight(project.id)
-      const mp4Res = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/voice/transcribe`, {
+      mockAsr.setHandler((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            usage: { type: 'duration', seconds: 4, input_audio_seconds: 4, prompt_tokens: 138, completion_tokens: 1, total_tokens: 139 },
+            text: '',
+          }),
+        )
+      })
+      const wavEmptyRes = await fetch(`${baseUrl}/api/container/v1/projects/${project.id}/voice/transcribe`, {
         method: 'POST',
         headers: {
           'X-Subject': alice,
-          'Content-Type': 'audio/mp4',
+          'Content-Type': 'audio/wav',
+          'X-Sandbox-Filename': 'dictation-test.wav',
         },
         body: new Uint8Array(1024).fill(5),
       })
-      expect(mp4Res.status).toBe(200)
-      expect(mockAsr.captures[mockAsr.captures.length - 1]?.fileMime).toBe('audio/mp4')
+      expect(wavEmptyRes.status).toBe(200)
+      expect(mockAsr.captures[mockAsr.captures.length - 1]?.fileMime).toBe('audio/wav')
+      expect(mockAsr.captures[mockAsr.captures.length - 1]?.filename).toBe('dictation-test.wav')
+      const emptyLog = infoSpy.mock.calls
+        .map((args) => args.map(String).join(' '))
+        .find((line) => line.includes('voice_transcribe_empty'))
+      expect(emptyLog).toBeDefined()
+      expect(emptyLog).toContain('mimeType=audio/wav')
+      expect(emptyLog).toContain('bytes=1024')
+      expect(emptyLog).toContain('textLen=0')
+      expect(emptyLog).toContain('promptTokens=138')
       runtime.accessGate.clearTurnInFlight(project.id)
 
       const callsBeforeGuards = mockAsr.captures.length

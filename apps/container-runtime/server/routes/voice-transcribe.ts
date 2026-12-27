@@ -401,6 +401,7 @@ export async function tryRouteProjectVoiceTranscribe(
       : undefined,
   )
 
+  const textLen = asrResult.text.length
   const usageResult = await store.reportProjectUsage(projectId, 'voice-asr', {
     idempotencyKey,
     lane: 'frontdesk',
@@ -424,14 +425,16 @@ export async function tryRouteProjectVoiceTranscribe(
       audioSeconds: asrResult.durationSeconds,
       audioBytes: audio.bytes.byteLength,
       mimeType: audio.mimeType,
+      textLen,
     },
   })
 
   await store.recordProjectTrafficAsync(projectId, { fileBytesIn: audio.bytes.byteLength })
 
   // Non-PII structured telemetry log (NEVER log transcript text or API key)
+  const eventName = textLen > 0 ? 'voice_transcribe_ok' : 'voice_transcribe_empty'
   console.info(
-    `voice_transcribe_ok projectId=${projectId} durationSec=${asrResult.durationSeconds} promptTokens=${asrResult.promptTokens} completionTokens=${asrResult.completionTokens} creditsCharged=${usageResult.chargedCredits} latencyMs=${latencyMs} model=${asrResult.model}`,
+    `${eventName} projectId=${projectId} mimeType=${audio.mimeType} bytes=${audio.bytes.byteLength} durationSec=${asrResult.durationSeconds} textLen=${textLen} promptTokens=${asrResult.promptTokens} completionTokens=${asrResult.completionTokens} creditsCharged=${usageResult.chargedCredits} latencyMs=${latencyMs} model=${asrResult.model}`,
   )
 
   sendJson(res, 200, {
