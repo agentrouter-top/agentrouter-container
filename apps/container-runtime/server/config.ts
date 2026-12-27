@@ -176,6 +176,19 @@ export interface StorageRuntimeConfig {
   s3?: S3StorageRuntimeConfig
 }
 
+export interface StoreBillingConfig {
+  baseUrl: string | null
+  appId: string
+  appSecret: string | null
+  webhookSecret: string | null
+  webhookReplayWindowSeconds: number
+  snapshotCacheTtlMs: number
+  debitTimeoutMs: number
+  snapshotTimeoutMs: number
+  outboxPollIntervalMs: number
+  checkoutOrigin: string | null
+}
+
 export interface RuntimeConfig {
   port: number
   host: string
@@ -233,6 +246,7 @@ export interface RuntimeConfig {
   maxActiveProjectsPerAccount: number
   entitlements: RuntimeEntitlementsConfig
   billingAuthorityMode: BillingAuthorityMode
+  storeBilling: StoreBillingConfig
   swarmEntitlementDowngradeMode: SwarmEntitlementDowngradeMode
   trialFingerprintSalt: string
   laneQuotaEnvOverride: LaneQuotaPolicyOverride | null
@@ -1109,6 +1123,37 @@ export function loadRuntimeConfig(
     })
   const laneQuotaEnvOverride = parseLaneQuotaEnvOverrides(env)
   const billingAuthorityMode = parseBillingAuthorityMode(env)
+  const rawStoreBillingBaseUrl = env.STORE_BILLING_BASE_URL?.trim().replace(/\/+$/, '') || null
+  if (rawStoreBillingBaseUrl) {
+    let parsedStoreUrl: URL
+    try {
+      parsedStoreUrl = new URL(rawStoreBillingBaseUrl)
+    } catch {
+      throw new Error(`Invalid STORE_BILLING_BASE_URL: "${rawStoreBillingBaseUrl}"`)
+    }
+    if (parsedStoreUrl.protocol !== 'http:' && parsedStoreUrl.protocol !== 'https:') {
+      throw new Error(`Invalid STORE_BILLING_BASE_URL protocol "${parsedStoreUrl.protocol}" (expected http: or https:)`)
+    }
+  }
+  const rawStoreCheckoutOrigin = env.STORE_BILLING_CHECKOUT_ORIGIN?.trim().replace(/\/+$/, '') || null
+  if (rawStoreCheckoutOrigin) {
+    const parsedCo = new URL(rawStoreCheckoutOrigin)
+    if (parsedCo.protocol !== 'http:' && parsedCo.protocol !== 'https:') {
+      throw new Error(`Invalid STORE_BILLING_CHECKOUT_ORIGIN protocol "${parsedCo.protocol}"`)
+    }
+  }
+  const storeBilling: StoreBillingConfig = {
+    baseUrl: rawStoreBillingBaseUrl,
+    appId: env.STORE_BILLING_APP_ID?.trim() || containerAppId,
+    appSecret: env.STORE_BILLING_APP_SECRET?.trim() || null,
+    webhookSecret: env.STORE_BILLING_WEBHOOK_SECRET?.trim() || null,
+    webhookReplayWindowSeconds: Math.max(10, Math.min(86_400, parseOptionalEnvInt(env, 'STORE_BILLING_WEBHOOK_REPLAY_WINDOW_SECONDS') ?? 300)),
+    snapshotCacheTtlMs: Math.max(0, parseOptionalEnvInt(env, 'BILLING_SNAPSHOT_CACHE_TTL_MS') ?? 15_000),
+    debitTimeoutMs: Math.max(100, parseOptionalEnvInt(env, 'STORE_BILLING_DEBIT_TIMEOUT_MS') ?? 2_000),
+    snapshotTimeoutMs: Math.max(100, parseOptionalEnvInt(env, 'STORE_BILLING_SNAPSHOT_TIMEOUT_MS') ?? 3_000),
+    outboxPollIntervalMs: Math.max(0, parseOptionalEnvInt(env, 'BILLING_DEBIT_OUTBOX_POLL_MS') ?? 2_000),
+    checkoutOrigin: rawStoreCheckoutOrigin,
+  }
   const swarmEntitlementDowngradeMode = parseSwarmEntitlementDowngradeMode(env)
   const trialFingerprintSalt = resolveTrialFingerprintSalt(env, sessionSecret)
 
@@ -1439,6 +1484,7 @@ export function loadRuntimeConfig(
     maxActiveProjectsPerAccount,
     entitlements,
     billingAuthorityMode,
+    storeBilling,
     swarmEntitlementDowngradeMode,
     trialFingerprintSalt,
     laneQuotaEnvOverride,

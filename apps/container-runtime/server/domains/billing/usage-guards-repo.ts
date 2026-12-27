@@ -255,6 +255,37 @@ export class UsageGuardsDomain {
       lockSubscription: true,
     })
 
+    // Non-standalone Store resilience & remote snapshot lookup (reusing TX client so PGlite PG_POOL_MAX=1 never deadlocks)
+    const billingAuth = this.ctx.billingAuthority
+    let remoteMeta: Awaited<ReturnType<NonNullable<typeof billingAuth>['getSnapshotWithFreshness']>> | null = null
+    let remoteDegradedFrontdeskOpen = false
+    if (billingAuth && billingAuth.mode !== 'standalone') {
+      const { policy: lanePol } = this.ctx.resolveLaneQuotaPolicy(billingCtx.account.laneQuotaOverride, {
+        activePlanId: billingCtx.subscription?.planId ?? null,
+        activePlanLaneQuotaPolicy: billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ?? null,
+      })
+      remoteMeta = await billingAuth.getSnapshotWithFreshness(ownerSubject, {
+        billingAccountId: billingCtx.account.id,
+        queryable: client,
+      })
+      const protLane = lanePol.protectedLanes[0] ?? 'frontdesk'
+      const resDec = billingAuth.evaluateResilienceForLane({
+        snapshot: remoteMeta.snapshot,
+        freshness: remoteMeta.freshness,
+        lane: protLane,
+        lanePolicy: lanePol,
+      })
+      if (!resDec.allowed) {
+        throw new HttpError(
+          503,
+          'billing_authority_unavailable',
+          '计费服务暂时不可用，新对话已临时暂停；您仍可正常查看历史记录与下载现有文件。',
+          { reason: 'billing_authority_unavailable', window: resDec.window, degraded: true },
+        )
+      }
+      remoteDegradedFrontdeskOpen = resDec.degraded
+    }
+
     const monthlyPassRemaining = billingCtx.subscription
       ? Math.max(
           0,
@@ -389,8 +420,16 @@ export class UsageGuardsDomain {
       }
     }
 
-    // 3. Layer 1 Active Monthly Pass Pool -> waives wallet balance requirement!
-    if (monthlyPassRemaining > 0) {
+    // 3. Layer 1 Active Monthly Pass / Remote Store Quota Pool / Degraded Cached Floor -> waives wallet check!
+    const hasRemoteActivePool = Boolean(
+      remoteMeta && remoteMeta.snapshot.pools.some((p) => p.remainingAmount > 0),
+    )
+    const remoteHasCachedFloor = Boolean(
+      remoteDegradedFrontdeskOpen &&
+        remoteMeta &&
+        (hasRemoteActivePool || remoteMeta.snapshot.wallet.effectiveTotalBalancePoints > 0),
+    )
+    if (monthlyPassRemaining > 0 || hasRemoteActivePool || remoteHasCachedFloor) {
       if (prevQuotaStatus === 'blocked_insufficient_credits') {
         const nowIso = new Date().toISOString()
         await client.query(
@@ -466,6 +505,9 @@ export class UsageGuardsDomain {
     ) {
       // Lock Order #3: credit_accounts FOR UPDATE (strictly AFTER projects & billing_subscriptions)
       const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
+      const effectiveAvailableCredits = remoteMeta
+        ? remoteMeta.snapshot.wallet.effectiveTotalBalancePoints
+        : acc.balanceCredits
       const { policy: lanePolicy } = this.ctx.resolveLaneQuotaPolicy(
         billingCtx.account.laneQuotaOverride,
       )
@@ -475,11 +517,14 @@ export class UsageGuardsDomain {
         overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
       const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
       // Protected-lane unpaid excludes worker_arrears_credits so Frontdesk stays 100% open across the floor!
-      const protectedUnpaid = Math.max(0, totalDueCredits - prevCreditsCharged - prevWorkerArrears)
+      const protectedUnpaid =
+        billingAuth && billingAuth.mode === 'platform_shared'
+          ? 0
+          : Math.max(0, totalDueCredits - prevCreditsCharged - prevWorkerArrears)
       const minCredits = policy.minCreditsToContinue ?? policy.overageCreditsPerUnit
 
       if (prevQuotaStatus === 'blocked_insufficient_credits') {
-        if (acc.balanceCredits >= protectedUnpaid + minCredits) {
+        if (effectiveAvailableCredits >= protectedUnpaid + minCredits) {
           let nextCreditsCharged = prevCreditsCharged
           let nextUnitsBilled = prevUnitsBilled
           let nextWorkerArrears = prevWorkerArrears
@@ -488,14 +533,15 @@ export class UsageGuardsDomain {
           let nextWkCredits = Number(projRow.usage_worker_credits_charged ?? 0)
           let nextUsageByLane = parseUsageByLane(projRow.usage_by_lane, projRow)
 
-          // 1. Settle protected unpaid first from full balance
-          if (protectedUnpaid > 0) {
+          // 1. Settle protected unpaid first from full local balance when locally funded
+          const protChargeNow = Math.min(remainingBalance, protectedUnpaid)
+          if (protChargeNow > 0) {
             const charged = await this.ctx.chargeCreditsTx(client, {
               subject: billingCtx.walletSubject,
               projectId,
-              amountCredits: protectedUnpaid,
+              amountCredits: protChargeNow,
               reason: `Inline settle overage arrears (${projectId})`,
-              idempotencyKey: `inline-settle:${projectId}:${prevCreditsCharged + protectedUnpaid}`,
+              idempotencyKey: `inline-settle:${projectId}:${prevCreditsCharged + protChargeNow}`,
               metadata: {
                 overageTokens,
                 targetUnits,
@@ -505,12 +551,12 @@ export class UsageGuardsDomain {
               },
             })
             remainingBalance = charged.account.balanceCredits
-            nextCreditsCharged += protectedUnpaid
-            nextFdCredits += protectedUnpaid
+            nextCreditsCharged += protChargeNow
+            nextFdCredits += protChargeNow
             nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
             const primaryProtLane = lanePolicy.protectedLanes[0] ?? 'frontdesk'
             nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, {
-              [primaryProtLane]: { creditsCharged: protectedUnpaid },
+              [primaryProtLane]: { creditsCharged: protChargeNow },
             })
           }
 
@@ -668,7 +714,7 @@ export class UsageGuardsDomain {
       }
 
       // Cross-project wallet drain or zero-balance PAYG check (Frontdesk stays open across protected floor!)
-      if (protectedUnpaid > 0 || acc.balanceCredits < minCredits) {
+      if (protectedUnpaid > 0 || effectiveAvailableCredits < minCredits) {
         throw new HttpError(
           402,
           'insufficient_credits_for_overage',
@@ -678,7 +724,7 @@ export class UsageGuardsDomain {
             requiredCredits: protectedUnpaid + minCredits,
             unpaidOverageCredits: protectedUnpaid,
             minCreditsToContinue: minCredits,
-            availableCredits: acc.balanceCredits,
+            availableCredits: effectiveAvailableCredits,
             billingAccountId: billingCtx.account.id,
             syncBlocked: true,
           },

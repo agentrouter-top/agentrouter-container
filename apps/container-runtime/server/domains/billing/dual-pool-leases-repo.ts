@@ -169,6 +169,21 @@ export class DualPoolLeasesDomain {
     const usageQuotaPolicy = this.ctx.getUsageQuotaPolicy()
     const billingMode = this.ctx.getBillingMode()
 
+    // Pre-fetch Store BillingSnapshot outside DB transaction so remote RTT/outage NEVER holds PG row locks!
+    const billingAuth = this.ctx.billingAuthority
+    let remoteAuthMeta: Awaited<ReturnType<NonNullable<typeof billingAuth>['getSnapshotWithFreshness']>> | null = null
+    if (billingAuth && billingAuth.mode !== 'standalone') {
+      const preRes = await this.ctx.pool.query(
+        `SELECT subject, billing_account_id FROM projects WHERE id = $1 LIMIT 1`,
+        [projectId],
+      )
+      if (preRes.rows[0]) {
+        remoteAuthMeta = await billingAuth.getSnapshotWithFreshness(String(preRes.rows[0].subject), {
+          billingAccountId: preRes.rows[0].billing_account_id ? String(preRes.rows[0].billing_account_id) : null,
+        })
+      }
+    }
+
     return withTransaction(this.ctx.pool, async (client) => {
       // Lock Order #1: projects FOR UPDATE
       const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
@@ -196,8 +211,9 @@ export class DualPoolLeasesDomain {
       const { policy: lanePolicy, source: laneSource } = this.ctx.resolveLaneQuotaPolicy(
         billingCtx.account.laneQuotaOverride,
         {
-          activePlanId: billingCtx.subscription?.planId ?? null,
+          activePlanId: remoteAuthMeta?.snapshot.activePlan?.planId ?? billingCtx.subscription?.planId ?? null,
           activePlanLaneQuotaPolicy:
+            remoteAuthMeta?.snapshot.activePlan?.laneQuotaPolicySnapshot ??
             billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ?? null,
         },
       )
@@ -258,6 +274,9 @@ export class DualPoolLeasesDomain {
       const monthlyTokensCharged = Number(projRow.usage_monthly_pass_tokens ?? 0)
       const workerArrearsCredits = Number(projRow.worker_arrears_credits ?? 0)
 
+      const effectiveBalanceCredits = remoteAuthMeta
+        ? remoteAuthMeta.snapshot.wallet.effectiveTotalBalancePoints
+        : acc.balanceCredits
       const evaluated = evaluateUsageQuotaState({
         policy: usageQuotaPolicy,
         billingMode,
@@ -283,7 +302,7 @@ export class DualPoolLeasesDomain {
         overageUnitsBilled: Number(projRow.overage_units_billed ?? 0),
         overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
         workerArrearsCredits,
-        availableBalanceCredits: acc.balanceCredits,
+        availableBalanceCredits: effectiveBalanceCredits,
         persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
         warnedAt: toIsoOrNull(projRow.usage_warned_at),
         overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
@@ -293,6 +312,14 @@ export class DualPoolLeasesDomain {
         trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
         trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
       })
+      if (
+        remoteAuthMeta?.snapshot.pools.some((p) => p.remainingAmount > 0) &&
+        evaluated.blocked &&
+        evaluated.quotaStatus === 'blocked_insufficient_credits'
+      ) {
+        evaluated.blocked = false
+        evaluated.quotaStatus = 'normal'
+      }
 
       const dailyCapLanes = Object.keys(lanePolicy.perLaneFairUseDailyCaps ?? {})
       const defaultProtectedLane = lanePolicy.protectedLanes[0] ?? 'frontdesk'
@@ -359,9 +386,14 @@ export class DualPoolLeasesDomain {
             ]
           : undefined
 
+      const effectivePools: LaneQuotaAccountSnapshot['pools'] =
+        remoteAuthMeta && remoteAuthMeta.snapshot.pools.length > 0
+          ? remoteAuthMeta.snapshot.pools
+          : activeSubPools
+
       const buildSnap = (totals: WalletActiveLeaseTotals): LaneQuotaAccountSnapshot => ({
         payerType: billingCtx.account.type,
-        totalBalanceCredits: acc.balanceCredits,
+        totalBalanceCredits: effectiveBalanceCredits,
         overageMode: evaluated.overageMode,
         minCreditsToContinue,
         projectQuotaBlocked: evaluated.blocked,
@@ -382,7 +414,7 @@ export class DualPoolLeasesDomain {
         activeLeasedIncludedTokens: totals.activeLeasedIncludedTokens,
         activeWorkerLeases: totals.activeWorkerLeases,
         workerArrearsCredits,
-        ...(activeSubPools ? { pools: activeSubPools } : {}),
+        ...(effectivePools ? { pools: effectivePools } : {}),
         ...(perLaneDailyTokensUsed ? { perLaneDailyTokensUsed } : {}),
         perLaneUsage,
       })
@@ -445,6 +477,22 @@ export class DualPoolLeasesDomain {
         }
       }
 
+      if (billingAuth && billingAuth.mode !== 'standalone' && remoteAuthMeta) {
+        const resDec = billingAuth.evaluateResilienceForLane({
+          snapshot: remoteAuthMeta.snapshot,
+          freshness: remoteAuthMeta.freshness,
+          lane,
+          lanePolicy,
+          activeLeasedCredits: leaseTotals.activeLeasedCredits,
+        })
+        if (!resDec.allowed) {
+          return {
+            ...(await denyWith(resDec.reason, messages.workerReserveProtected)),
+            workerQuotaState: resDec.workerQuotaState,
+          }
+        }
+      }
+
       if (!decision.allowed) {
         return denyWith(decision.reason, decision.customerMessage)
       }
@@ -459,8 +507,9 @@ export class DualPoolLeasesDomain {
       let reservedTokens = 0
 
       if (isGatedEnabled) {
-        // True waterfall: Layer 1 (Monthly Pass) -> Layer 2 (Project Included) -> Layer 3 (Wallet) -> Unmetered Pilot
+        // True waterfall: Layer 0/1 (Quota Pool / Monthly Pass) -> Layer 2 (Project Included) -> Layer 3 (Wallet) -> Unmetered Pilot
         const minTokenCap = Math.max(1, estTokens)
+        const canTakeQuotaPool = decision.reason === 'allowed_quota_pool'
         const canTakePass =
           decision.laneAvailablePassTokens > 0 &&
           (leaseTotals.activePassLeases === 0 || decision.laneAvailablePassTokens >= minTokenCap)
@@ -476,7 +525,10 @@ export class DualPoolLeasesDomain {
             ? minCreditsToContinue > 0 || availCredits > 0
             : availCredits >= Math.max(minCreditsToContinue, estCredits))
 
-        if (canTakePass) {
+        if (canTakeQuotaPool) {
+          poolSource = 'monthly_pass'
+          reservedCredits = estCredits
+        } else if (canTakePass) {
           poolSource = 'monthly_pass'
           reservedTokens = Math.min(decision.laneAvailablePassTokens, estTokens)
         } else if (canTakeIncluded) {

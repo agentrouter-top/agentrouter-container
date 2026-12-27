@@ -320,6 +320,7 @@ export function attachLaneQuotaToUsageSummary(params: {
   dailyAccountTokenCap?: number
   dailyAccountTokensUsed?: number
   perLaneDailyTokensUsed?: Record<string, number>
+  pools?: LaneQuotaAccountSnapshot['pools']
 }): ProjectUsageSummary {
   const { summary, usageQuotaPolicy, lanePolicy, lanePolicySource, projRow, leases } = params
   const minCreditsToContinue =
@@ -364,6 +365,7 @@ export function attachLaneQuotaToUsageSummary(params: {
     activeLeasedIncludedTokens: leases?.activeLeasedIncludedTokens ?? 0,
     activeWorkerLeases: leases?.activeWorkerLeases ?? 0,
     workerArrearsCredits,
+    ...(params.pools ? { pools: params.pools } : {}),
     ...(params.perLaneDailyTokensUsed ? { perLaneDailyTokensUsed: params.perLaneDailyTokensUsed } : {}),
     perLaneUsage,
   }
@@ -422,6 +424,7 @@ export function buildAccountBillingLaneQuota(params: {
   activeLeases: WalletActiveLeaseTotals
   workerArrearsCredits?: number
   perLaneUsage?: Record<string, LaneUsageMetrics>
+  pools?: LaneQuotaAccountSnapshot['pools']
   lanePolicy: LaneQuotaPolicy
   laneSource: LaneQuotaPolicySource
 }) {
@@ -484,7 +487,7 @@ export function buildAccountBillingLaneQuota(params: {
       activeLeasedPassTokens: activeLeases.activeLeasedPassTokens,
       activeLeasedIncludedTokens: activeLeases.activeLeasedIncludedTokens,
       activeWorkerLeases: activeLeases.activeWorkerLeases,
-      ...(subPools ? { pools: subPools } : {}),
+      ...(params.pools ? { pools: params.pools } : subPools ? { pools: subPools } : {}),
       ...(params.workerArrearsCredits !== undefined
         ? { workerArrearsCredits: params.workerArrearsCredits }
         : {}),

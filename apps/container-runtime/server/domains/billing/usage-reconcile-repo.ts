@@ -108,18 +108,20 @@ export class UsageReconcileDomain {
     const billingMode = this.ctx.getBillingMode()
 
     const candidates = await this.ctx.pool.query(
-      `SELECT id FROM projects WHERE ${whereClause} ORDER BY updated_at DESC`,
+      `SELECT id, subject, billing_account_id FROM projects WHERE ${whereClause} ORDER BY updated_at DESC`,
       params,
     )
-    const results: Array<{
-      projectId: string
-      unblocked: boolean
-      chargedCredits: number
-      usageSummary: ProjectUsageSummary
-    }> = []
+    const results: Array<{ projectId: string; unblocked: boolean; chargedCredits: number; usageSummary: ProjectUsageSummary }> = []
+    const billingAuth = this.ctx.billingAuthority
 
     for (const row of candidates.rows) {
       const projectId = String(row.id)
+      const remoteSnap =
+        billingAuth && billingAuth.mode !== 'standalone'
+          ? await billingAuth.getBillingSnapshot(String(row.subject), {
+              billingAccountId: row.billing_account_id ? String(row.billing_account_id) : null,
+            })
+          : null
       const outcome = await withTransaction(this.ctx.pool, async (client) => {
         // Strict lock order: projects -> billing_subscriptions -> credit_accounts -> worker_dispatch_leases
         const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
@@ -152,7 +154,8 @@ export class UsageReconcileDomain {
         )
         const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
         let balance = acc.balanceCredits
-
+        const isPlatformShared = billingAuth?.mode === 'platform_shared'
+        const hasRemotePool = Boolean(remoteSnap?.pools.some((p) => p.remainingAmount > 0))
         const billableTokens = Number(projRow.usage_billable_tokens ?? 0)
         const bonusTokens = Number(projRow.bonus_tokens ?? 0)
         const monthlyTokensCharged = Number(projRow.usage_monthly_pass_tokens ?? 0)
@@ -162,13 +165,9 @@ export class UsageReconcileDomain {
         const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
         const nonPassBillable = Math.max(0, billableTokens - monthlyTokensCharged)
         const overageTokens = Math.max(0, nonPassBillable - effectiveIncluded)
-        const targetUnits =
-          overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
+        const targetUnits = overageTokens > 0 ? Math.ceil(overageTokens / policy.overageUnitTokens) : 0
         const totalDueCredits = targetUnits * policy.overageCreditsPerUnit
-        const protectedUnpaid = Math.max(
-          0,
-          totalDueCredits - prevCreditsCharged - prevWorkerArrears,
-        )
+        const protectedUnpaid = isPlatformShared ? 0 : Math.max(0, totalDueCredits - prevCreditsCharged - prevWorkerArrears)
 
         let nextCreditsCharged = prevCreditsCharged
         let nextUnitsBilled = prevUnitsBilled
@@ -177,64 +176,45 @@ export class UsageReconcileDomain {
         let nextWkCredits = Number(projRow.usage_worker_credits_charged ?? 0)
         let nextUsageByLane = parseUsageByLane(projRow.usage_by_lane, projRow)
 
-        // Step 1: Settle protected unpaid first (auto-replenishes Frontdesk immediately on small top-ups!)
-        const protChargeNow = Math.min(balance, protectedUnpaid)
+        const protChargeNow = isPlatformShared ? 0 : Math.min(balance, protectedUnpaid)
         if (protChargeNow > 0) {
           const charged = await this.ctx.chargeCreditsTx(client, {
-            subject: billingCtx.walletSubject,
-            projectId,
-            amountCredits: protChargeNow,
+            subject: billingCtx.walletSubject, projectId, amountCredits: protChargeNow,
             reason: `Auto-settle overage arrears on top-up (${projectId})`,
             idempotencyKey: `reconcile:${projectId}:${prevCreditsCharged + protChargeNow}`,
-            metadata: {
-              overageTokens,
-              targetUnits,
-              totalDueCredits,
-              billingAccountId: billingCtx.account.id,
-              actorSubject: subject,
-            },
+            metadata: { overageTokens, targetUnits, totalDueCredits, billingAccountId: billingCtx.account.id, actorSubject: subject },
           })
           balance = charged.account.balanceCredits
           nextCreditsCharged += protChargeNow
           nextFdCredits += protChargeNow
           nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
-          const primaryProtLane = lanePolicy.protectedLanes[0] ?? 'frontdesk'
-          nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, {
-            [primaryProtLane]: { creditsCharged: protChargeNow },
-          })
+          nextUsageByLane = applyLaneUsageDeltas(nextUsageByLane, { [lanePolicy.protectedLanes[0] ?? 'frontdesk']: { creditsCharged: protChargeNow } })
         }
 
-        // Step 2: Settle worker arrears strictly above targetReserveCredits (never draining protected floor!)
-        const targetReserve = computeWalletTargetReserveCredits(
-          balance,
-          billingCtx.account.type,
-          lanePolicy,
-        )
+        const targetReserve = computeWalletTargetReserveCredits(balance, billingCtx.account.type, lanePolicy)
         const workerSpendable = lanePolicy.enabled ? Math.max(0, balance - targetReserve) : balance
-        const workerArrearsCharge = Math.min(workerSpendable, nextWorkerArrears)
+        const workerArrearsCharge = isPlatformShared ? 0 : Math.min(workerSpendable, nextWorkerArrears)
         if (workerArrearsCharge > 0) {
           const charged = await this.ctx.chargeCreditsTx(client, {
-            subject: billingCtx.walletSubject,
-            projectId,
-            amountCredits: workerArrearsCharge,
+            subject: billingCtx.walletSubject, projectId, amountCredits: workerArrearsCharge,
             reason: `Auto-settle worker arrears on top-up (${projectId})`,
             idempotencyKey: `reconcile-wk:${projectId}:${nextCreditsCharged + workerArrearsCharge}`,
-            metadata: {
-              workerArrearsCharge,
-              billingAccountId: billingCtx.account.id,
-              actorSubject: subject,
-            },
+            metadata: { workerArrearsCharge, billingAccountId: billingCtx.account.id, actorSubject: subject },
           })
           balance = charged.account.balanceCredits
           nextCreditsCharged += workerArrearsCharge
           nextWkCredits += workerArrearsCharge
           nextWorkerArrears -= workerArrearsCharge
           nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
-          nextUsageByLane = settleArrearsAcrossLanes(
-            nextUsageByLane,
-            workerArrearsCharge,
-            lanePolicy.gatedLanes[0] ?? 'worker',
-          )
+          nextUsageByLane = settleArrearsAcrossLanes(nextUsageByLane, workerArrearsCharge, lanePolicy.gatedLanes[0] ?? 'worker')
+        }
+        const effectiveBalance = remoteSnap ? remoteSnap.wallet.effectiveTotalBalancePoints : balance
+        if (remoteSnap && nextWorkerArrears > 0) {
+          const remoteReserve = computeWalletTargetReserveCredits(effectiveBalance, billingCtx.account.type, lanePolicy)
+          if (hasRemotePool || effectiveBalance - remoteReserve >= nextWorkerArrears) {
+            nextUsageByLane = settleArrearsAcrossLanes(nextUsageByLane, nextWorkerArrears, lanePolicy.gatedLanes[0] ?? 'worker')
+            nextWorkerArrears = 0
+          }
         }
 
         const chargeNow = protChargeNow + workerArrearsCharge
@@ -277,7 +257,7 @@ export class UsageReconcileDomain {
           overageUnitsBilled: nextUnitsBilled,
           overageCreditsCharged: nextCreditsCharged,
           workerArrearsCredits: nextWorkerArrears,
-          availableBalanceCredits: balance,
+          availableBalanceCredits: effectiveBalance,
           persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
           warnedAt: toIsoOrNull(projRow.usage_warned_at),
           overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
@@ -287,6 +267,11 @@ export class UsageReconcileDomain {
           trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
           trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
         })
+        if (hasRemotePool && evaluated.blocked && evaluated.quotaStatus === 'blocked_insufficient_credits') {
+          evaluated.blocked = false
+          evaluated.quotaStatus = 'normal'
+          evaluated.blockReason = null
+        }
 
         const leaseMap = await this.ctx.getActiveLeaseTotalsByWalletTx(client, [
           billingCtx.walletSubject,
@@ -305,8 +290,9 @@ export class UsageReconcileDomain {
           usageQuotaPolicy: policy,
           lanePolicy,
           lanePolicySource: laneSource,
-          availableBalanceCredits: balance,
+          availableBalanceCredits: effectiveBalance,
           leases: activeLeases,
+          ...(remoteSnap?.pools?.length ? { pools: remoteSnap.pools } : {}),
         })
 
         const unblocked = wasBlocked && !evaluated.blocked

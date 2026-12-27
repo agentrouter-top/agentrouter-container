@@ -541,9 +541,12 @@ export async function enrichProjectRowsQuery(params: {
 
 export function mapBillingAccountRow(row: Record<string, unknown>): BillingAccountRow {
   const rawOverride = row.lane_quota_override && typeof row.lane_quota_override === 'object' && !Array.isArray(row.lane_quota_override) ? (row.lane_quota_override as Record<string, unknown>) : null
+  const storeAccountId = typeof row.store_account_id === 'string' && row.store_account_id.trim() ? row.store_account_id.trim() : null
   return {
     id: String(row.id), type: row.type as BillingAccountType, name: String(row.name),
     ownerSubject: String(row.owner_subject), walletSubject: String(row.wallet_subject),
+    ...(storeAccountId ? { storeAccountId } : {}),
+    ...(row.auto_platform_overflow !== undefined ? { autoPlatformOverflow: row.auto_platform_overflow !== false } : {}),
     ...(rawOverride ? { laneQuotaOverride: rawOverride } : {}),
     createdAt: toIso(row.created_at), updatedAt: toIso(row.updated_at),
   }
