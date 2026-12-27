@@ -716,7 +716,7 @@ describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Bindin
     expect(isWechatBindEligible({ authenticated: true, isGuest: true, wechatBindEligible: false })).toBe(false)
     expect(isWechatBindEligible({ authenticated: true, isGuest: true })).toBe(false)
 
-    // Zero-balance / ineligible guest -> 0 API calls, calm sign-in prompt
+    // Zero-balance / ineligible guest -> 0 API calls, calm sign-in prompt inside Settings Center Tab 2
     const zeroGuestFetch = vi.fn()
     state.me = { authenticated: true, isGuest: true, subject: 'gst_zero', name: '体验访客', wechatBindEligible: false, wechatVaultConfigured: true }
     const topbarZero = createTopbarPopoversController({
@@ -724,15 +724,17 @@ describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Bindin
       onOpenIdentityDialog: vi.fn(),
     })
     topbarZero.openAccountPopover()
-    expect(env.doc.getElementById('v5-acct-wx-status')?.textContent).toContain('连接微信')
-    env.doc.getElementById('v5-acct-btn-wechat')?.click()
+    expect(env.doc.getElementById('v5-acct-btn-settings-center')?.textContent).toContain('助手与设置')
+    await topbarZero.openWechatBindModal({ source: 'deep_link' })
     await vi.waitFor(() => expect(topbarZero.wechatBindModal.isOpen()).toBe(true))
+    expect(topbarZero.settingsCenter.isOpen()).toBe(true)
+    expect(topbarZero.settingsCenter.getActiveTab()).toBe('wechat')
     expect(topbarZero.wechatBindModal.getState().viewMode).toBe('guest')
     expect(env.doc.getElementById('v5-wx-login-btn')).not.toBeNull()
     expect(zeroGuestFetch).not.toHaveBeenCalled()
     topbarZero.destroy()
 
-    // Funded pilot guest (wechatBindEligible: true) -> live multi-channel badge + full modal + Esc stack
+    // Funded pilot guest (wechatBindEligible: true) -> live multi-channel badge + Settings Center Tab 2 + Esc stack
     state.me = { authenticated: true, isGuest: true, subject: 'gst_funded', name: '试点客户', wechatBindEligible: true, wechatVaultConfigured: true }
     const fetchMock = vi.fn(async (url: string) =>
       url === '/api/container/v1/external-endpoints'
@@ -760,18 +762,22 @@ describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Bindin
     expect(env.doc.getElementById('v5-topbar')?.textContent).not.toContain('微信')
 
     topbar.openAccountPopover()
-    await vi.waitFor(() => expect(env.doc.getElementById('v5-acct-wx-status')?.classList.contains('is-connected')).toBe(true))
-    const wxEntry = env.doc.getElementById('v5-acct-btn-wechat')!
-    expect(wxEntry.textContent).toContain('微信收件')
-    expect(wxEntry.textContent).toContain('已连接 2 个')
-    expect(BANNED_JARGON_RE.test(wxEntry.textContent)).toBe(false)
+    await vi.waitFor(() => expect(env.doc.getElementById('v5-acct-settings-status')?.classList.contains('is-emerald')).toBe(true))
+    const settingsEntry = env.doc.getElementById('v5-acct-btn-settings-center')!
+    expect(settingsEntry.textContent).toContain('助手与设置')
+    expect(settingsEntry.textContent).toContain('微信已连 2')
+    expect(BANNED_JARGON_RE.test(settingsEntry.textContent)).toBe(false)
 
-    wxEntry.click()
+    // Deep link opens Settings Center directly on Tab 2 (`wechat`)
+    await topbar.openWechatBindModal({ source: 'deep_link' })
     await vi.waitFor(() => expect(topbar.wechatBindModal.getState().viewMode).toBe('connected'))
+    expect(topbar.settingsCenter.isOpen()).toBe(true)
+    expect(topbar.settingsCenter.getActiveTab()).toBe('wechat')
     expect(topbar.wechatBindModal.isOpen()).toBe(true)
     expect(topbar.wechatBindModal.getState().endpointCount).toBe(2)
 
     env.win.dispatchKeydown('Escape')
+    expect(topbar.settingsCenter.isOpen()).toBe(false)
     expect(topbar.wechatBindModal.isOpen()).toBe(false)
     expect(a3Open).toBe(true)
     env.win.dispatchKeydown('Escape')
@@ -780,8 +786,8 @@ describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Bindin
     // Sign-out clears stale WeChat status badge immediately
     state.me = { authenticated: false, isGuest: false, wechatBindEligible: false }
     topbar.openAccountPopover()
-    expect(env.doc.getElementById('v5-acct-wx-status')?.classList.contains('is-connected')).toBe(false)
-    expect(env.doc.getElementById('v5-acct-wx-status')?.textContent).toContain('连接微信')
+    expect(env.doc.getElementById('v5-acct-settings-status')?.classList.contains('is-emerald')).toBe(false)
+    expect(env.doc.getElementById('v5-acct-settings-status')?.textContent).toBe('→')
 
     for (const [k, v] of Object.entries(WECHAT_COPY)) {
       expect(BANNED_JARGON_RE.test(String(v)), `WECHAT_COPY.${k} matched jargon`).toBe(false)

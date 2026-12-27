@@ -66,7 +66,9 @@ export function createImContactsModalController({
   fetchImpl = null,
   onShowToast = null,
   onPendingCountChange = null,
+  onStateChange = null,
   onOpenIdentityDialog = null,
+  onRequestHostClose = null,
 } = {}) {
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -89,13 +91,32 @@ export function createImContactsModalController({
     return data
   }
 
-  let openState = false, viewMode = 'loading', contacts = [], ownerSelfContacts = [], agentSelfContact = null
-  let pendingInboundCount = 0, busyAction = '', inlineError = '', resetConfirmed = false
+  let openState = false, embeddedMode = false, viewMode = 'loading', contacts = [], ownerSelfContacts = [], agentSelfContact = null
+  let pendingInboundCount = 0, loadedSubject = '', busyAction = '', inlineError = '', resetConfirmed = false
   let editingId = '', editDraft = {}, unfriendConfirmId = '', failedAvatarIds = new Set()
   let cachedCard = '', cachedCardSubject = '', cardCopied = false, cardFeedback = '', cardFeedbackTone = '', cardNeedsLogin = false
   let cardInputDraft = '', greetingDraft = '', reqFeedback = '', reqFeedbackTone = ''
   let activeGeneration = 0, resetBadgeTimer = null, copyBadgeTimer = null
   let overlayEl = null, bodyEl = null
+
+  function requestCloseHost() {
+    if (embeddedMode && typeof onRequestHostClose === 'function') {
+      onRequestHostClose()
+      return
+    }
+    close()
+  }
+
+  function getOwnerAliasSummary() {
+    let alias = ''
+    let vibe = ''
+    for (const c of ownerSelfContacts) {
+      if (!c) continue
+      if (!alias && String(c.alias || '').trim()) alias = String(c.alias).trim()
+      if (!vibe && String(c.vibeNotes || '').trim()) vibe = String(c.vibeNotes).trim()
+    }
+    return { alias, vibe, isCustomized: Boolean(alias || vibe) }
+  }
 
   function clearCachedCard() {
     cachedCard = ''
@@ -116,6 +137,11 @@ export function createImContactsModalController({
     agentSelfContact = data?.agentSelfContact || data?.agentSelfProfile || list.find((c) => c.isAgentSelf) || null
     pendingInboundCount = computePendingInboundCount(list, data?.pendingInboundCount)
     onPendingCountChange?.(pendingInboundCount)
+    onStateChange?.({
+      pendingInboundCount,
+      ownerAlias: getOwnerAliasSummary(),
+      contactCount: list.length,
+    })
   }
 
   function upsertLocalContact(updated) {
@@ -127,11 +153,17 @@ export function createImContactsModalController({
     applyContactsPayload({ contacts: next })
   }
 
+  function handleEscape() {
+    if (!openState) return false
+    if (editingId) { editingId = ''; editDraft = {}; render(); return true }
+    if (unfriendConfirmId) { unfriendConfirmId = ''; render(); return true }
+    return false
+  }
+
   function handleKeydownCapture(e) {
-    if (!openState || !e || e.key !== 'Escape' || e.defaultPrevented) return
+    if (!openState || embeddedMode || !e || e.key !== 'Escape' || e.defaultPrevented) return
     e.preventDefault?.(); e.stopPropagation?.(); e.stopImmediatePropagation?.()
-    if (editingId) { editingId = ''; editDraft = {}; render(); return }
-    if (unfriendConfirmId) { unfriendConfirmId = ''; render(); return }
+    if (handleEscape()) return
     close()
   }
 
@@ -194,7 +226,7 @@ export function createImContactsModalController({
         typeof onOpenIdentityDialog === 'function'
           ? h('button', {
               id: 'v5-imc-login-btn', type: 'button', class: 'v5-imc-btn-primary', text: '登录账号',
-              on: { click: () => { close(); onOpenIdentityDialog('login') } },
+              on: { click: () => { requestCloseHost(); onOpenIdentityDialog('login') } },
             }, [], d)
           : null,
       ], d))
@@ -245,22 +277,35 @@ export function createImContactsModalController({
       onCardInputChange: (v) => { cardInputDraft = v },
       onGreetingChange: (v) => { greetingDraft = v },
       onSendFriendRequest: () => void handleSendFriendRequest(),
-      onOpenIdentityDialog: typeof onOpenIdentityDialog === 'function' ? (mode) => { close(); onOpenIdentityDialog(mode) } : null,
+      onOpenIdentityDialog: typeof onOpenIdentityDialog === 'function' ? (mode) => { requestCloseHost(); onOpenIdentityDialog(mode) } : null,
     }))
+    if (embeddedMode) {
+      bodyEl.appendChild(h('p', { class: 'v5-sc-embed-foot', text: IM_CONTACTS_COPY.footer }, [], d))
+    }
   }
 
   async function loadContacts(gen = activeGeneration) {
+    const reqSubject = String(state.me?.subject || '')
     const data = await requestJson(CONTACTS_URL)
     if (gen !== activeGeneration) return data
+    if (!reqSubject || reqSubject !== String(state.me?.subject || '')) return null
+    loadedSubject = reqSubject
     applyContactsPayload(data)
     return data
   }
 
   async function refreshPendingCount() {
-    if (!state.me?.authenticated || state.me?.isGuest) {
+    const reqSubject = String(state.me?.subject || '')
+    if (!state.me?.authenticated || state.me?.isGuest || !reqSubject) {
       pendingInboundCount = 0; onPendingCountChange?.(0); return 0
     }
-    try { applyContactsPayload(await requestJson(CONTACTS_URL)); return pendingInboundCount } catch { return pendingInboundCount }
+    try {
+      const data = await requestJson(CONTACTS_URL)
+      if (reqSubject !== String(state.me?.subject || '')) return pendingInboundCount
+      loadedSubject = reqSubject
+      applyContactsPayload(data)
+      return pendingInboundCount
+    } catch { return pendingInboundCount }
   }
 
   async function handleResetOwnerDefaults() {
@@ -387,32 +432,82 @@ export function createImContactsModalController({
     finally { busyAction = ''; if (openState) render() }
   }
 
-  async function open() {
-    clearTimers()
-    if (String(state.me?.subject || '') !== cachedCardSubject) clearCachedCard()
-    activeGeneration += 1
-    const gen = activeGeneration
-    openState = true; busyAction = ''; inlineError = ''; resetConfirmed = false
-    editingId = ''; editDraft = {}; unfriendConfirmId = ''; failedAvatarIds = new Set()
-    cardCopied = false; cardFeedback = ''; cardFeedbackTone = ''; cardNeedsLogin = false
-    reqFeedback = ''; reqFeedbackTone = ''
-    ensureMounted()
-    if (!state.me?.authenticated) { viewMode = 'unauthenticated'; render(); return overlayEl }
+  async function hydrateOpenView(gen) {
+    if (!state.me?.authenticated) { viewMode = 'unauthenticated'; render(); return }
     viewMode = 'loading'; render()
     try {
       await loadContacts(gen)
-      if (!openState || gen !== activeGeneration) return overlayEl
+      if (!openState || gen !== activeGeneration) return
       viewMode = 'ready'; render()
     } catch (err) {
-      if (!openState || gen !== activeGeneration) return overlayEl
+      if (!openState || gen !== activeGeneration) return
       if (err?.status === 401) viewMode = 'unauthenticated'
       else { viewMode = 'ready'; inlineError = mapGeneralError(err?.status, err?.code) }
       render()
     }
+  }
+
+  function resetOpenSessionState() {
+    clearTimers()
+    const curSubject = String(state.me?.subject || '')
+    if (curSubject !== cachedCardSubject) clearCachedCard()
+    if (loadedSubject && loadedSubject !== curSubject) {
+      contacts = []; ownerSelfContacts = []; agentSelfContact = null
+      pendingInboundCount = 0; loadedSubject = ''
+      cardInputDraft = ''; greetingDraft = ''
+    }
+    activeGeneration += 1
+    openState = true; busyAction = ''; inlineError = ''; resetConfirmed = false
+    editingId = ''; editDraft = {}; unfriendConfirmId = ''; failedAvatarIds = new Set()
+    cardCopied = false; cardFeedback = ''; cardFeedbackTone = ''; cardNeedsLogin = false
+    reqFeedback = ''; reqFeedbackTone = ''
+    return activeGeneration
+  }
+
+  function resetSessionState() {
+    close()
+    activeGeneration += 1
+    contacts = []; ownerSelfContacts = []; agentSelfContact = null
+    pendingInboundCount = 0; loadedSubject = ''
+    cardInputDraft = ''; greetingDraft = ''
+    inlineError = ''; cardCopied = false; cardFeedback = ''; cardFeedbackTone = ''; cardNeedsLogin = false
+    reqFeedback = ''; reqFeedbackTone = ''
+    clearCachedCard()
+    onPendingCountChange?.(0)
+  }
+
+  async function mountEmbedded(containerEl) {
+    if (!containerEl) return null
+    if (overlayEl) { overlayEl.remove?.(); overlayEl = null }
+    getWin()?.removeEventListener?.('keydown', handleKeydownCapture, true)
+    getDoc()?.removeEventListener?.('keydown', handleKeydownCapture, true)
+    embeddedMode = true
+    bodyEl = containerEl
+    const gen = resetOpenSessionState()
+    await hydrateOpenView(gen)
+    return containerEl
+  }
+
+  function unmountEmbedded({ clearCard = false } = {}) {
+    if (!embeddedMode && !openState) { if (clearCard) clearCachedCard(); return }
+    openState = false; embeddedMode = false; activeGeneration += 1
+    editingId = ''; editDraft = {}; unfriendConfirmId = ''; busyAction = ''
+    if (clearCard) clearCachedCard()
+    clearTimers()
+    if (bodyEl) clearEl(bodyEl)
+    bodyEl = null
+  }
+
+  async function open() {
+    embeddedMode = false
+    const gen = resetOpenSessionState()
+    ensureMounted()
+    await hydrateOpenView(gen)
     return overlayEl
   }
 
   function close() {
+    if (embeddedMode) { unmountEmbedded({ clearCard: true }); return }
     if (!openState && !overlayEl) { clearCachedCard(); return }
     openState = false; activeGeneration += 1; editingId = ''; editDraft = {}; unfriendConfirmId = ''; busyAction = ''
     clearCachedCard()
@@ -424,15 +519,15 @@ export function createImContactsModalController({
   }
 
   return {
-    open, close, isOpen: () => openState, refreshPendingCount,
+    open, close, mountEmbedded, unmountEmbedded, handleEscape, clearCachedCard, resetSessionState,
+    isOpen: () => openState, refreshPendingCount,
     getPendingCount: () => pendingInboundCount,
+    getOwnerAliasSummary,
     getContacts: () => contacts.slice(),
     getState: () => ({
-      open: openState, viewMode, contactCount: contacts.length, pendingInboundCount,
+      open: openState, embedded: embeddedMode, viewMode, contactCount: contacts.length, pendingInboundCount,
       editingId, unfriendConfirmId, resetConfirmed, cardCopied, cardFeedback, reqFeedback,
     }),
-    destroy: () => {
-      close(); contacts = []; ownerSelfContacts = []; agentSelfContact = null; pendingInboundCount = 0; clearCachedCard()
-    },
+    destroy: () => { resetSessionState() },
   }
 }

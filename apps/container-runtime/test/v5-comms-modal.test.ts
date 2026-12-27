@@ -1179,30 +1179,30 @@ describe('XuZhang V5 Universal Platform Comms Fixed-Geometry Modal (920x640) & 8
     modal.destroy()
   })
 
-  // ---- 5. Topbar Entry Button + Unread Badge Sync + v5-extras Orchestrator Wiring ----
-  it('renders crisp topbar 「平台联络」 entry with unread dot/count and opens Comms Modal via bootstrapV5Extras', async () => {
+  // ---- 5. Plan A Decluttered Topbar + Unread Whisper Sync + Account Popover & Settings Center Entry ----
+  it('routes 「平台联络与反馈」 cleanly through Account Popover & Settings Center with unread whisper sync on Bell & Avatar', async () => {
     const env = createMiniEnv()
     const topbarMount = env.doc.createElement('div')
     topbarMount.id = 'v5-shell-topbar-mount'
+    const acctMount = env.doc.createElement('div')
+    acctMount.id = 'v5-shell-account-popover-mount'
     env.body.appendChild(topbarMount)
+    env.body.appendChild(acctMount)
 
     state.me = { authenticated: true, subject: 'usr_1', name: 'Lin', isGuest: false }
 
     const topbar = createTopbarPopoversController({
       topbarMountEl: topbarMount,
+      accountMountEl: acctMount,
       doc: env.doc,
       win: env.win,
     })
     topbar.bind()
     topbar.sync()
 
-    const commsBtn = env.doc.getElementById('v5-btn-platform-comms')!
-    expect(commsBtn).not.toBeNull()
-    expect(commsBtn.textContent).toContain('平台联络')
-    expect(commsBtn.getAttribute('title')).toBe('联络单 / 平台反馈')
-    // Zero unread -> dot & numeric badge hidden
-    expect(env.doc.getElementById('v5-comms-unread-dot')?.classList.contains('is-hidden')).toBe(true)
-    expect(env.doc.getElementById('v5-comms-unread-count')?.classList.contains('is-hidden')).toBe(true)
+    // Plan A: wide text button `#v5-btn-platform-comms` is removed from the topbar
+    expect(env.doc.getElementById('v5-btn-platform-comms')).toBeNull()
+    expect(env.doc.getElementById('v5-notify-dot')?.classList.contains('is-hidden')).toBe(true)
 
     const fetchMock = vi.fn(async (url: string) => {
       if (url.startsWith('/api/container/v1/threads')) {
@@ -1223,18 +1223,31 @@ describe('XuZhang V5 Universal Platform Comms Fixed-Geometry Modal (920x640) & 8
       autoHydrateComms: true,
     })
 
-    // Unread count hydrates from GET /api/container/v1/threads -> syncs topbar dot & count badge!
+    // Unread count hydrates from GET /api/container/v1/threads -> lights up Bell whisper dot (Avatar dot stays decoupled for IM/WeChat status only!)
     await vi.waitFor(() => expect(topbar.getCommsUnreadCount()).toBe(3))
-    expect(env.doc.getElementById('v5-comms-unread-dot')?.classList.contains('is-hidden')).toBe(false)
-    expect(env.doc.getElementById('v5-comms-unread-count')?.textContent).toBe('3')
+    expect(env.doc.getElementById('v5-notify-dot')?.classList.contains('is-hidden')).toBe(false)
+    expect(env.doc.getElementById('v5-avatar-status-dot')).toBeNull()
 
-    // Clicking topbar 「平台联络」 dispatches xuzhang:open-comms-modal -> opens fixed-geometry modal!
-    env.doc.getElementById('v5-btn-platform-comms')?.click()
+    // Slim Account Popover hosts 「平台联络与反馈」 with `3 条新回复` pill & opens Comms Modal!
+    topbar.openAccountPopover()
+    const acctCommsBtn = env.doc.getElementById('v5-acct-btn-comms')!
+    expect(acctCommsBtn).not.toBeNull()
+    expect(acctCommsBtn.textContent).toContain('平台联络与反馈')
+    expect(acctCommsBtn.textContent).toContain('3 条新回复')
+    acctCommsBtn.click()
     await vi.waitFor(() => expect(extras.commsModal.isOpen()).toBe(true))
     expect(env.doc.getElementById('v5x-comms-window')).not.toBeNull()
 
     extras.closeCommsModal()
     expect(extras.commsModal.isOpen()).toBe(false)
+
+    // Quiet footer link inside Settings Center also shows unread dot & opens Comms Modal!
+    await topbar.openSettingsCenter({ tab: 'billing' })
+    expect(env.doc.getElementById('v5-sc-util-comms-dot')).not.toBeNull()
+    env.doc.getElementById('v5-sc-util-comms')?.click()
+    await vi.waitFor(() => expect(extras.commsModal.isOpen()).toBe(true))
+    expect(topbar.settingsCenter.isOpen()).toBe(false)
+    extras.closeCommsModal()
 
     // Verify api-extras listPlatformThreads helper directly
     const listed = await extrasApi.listPlatformThreads({ kind: 'feedback', limit: 10 }, { fetchImpl: fetchMock })

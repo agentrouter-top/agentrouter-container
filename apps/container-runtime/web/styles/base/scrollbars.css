@@ -43,7 +43,7 @@
 }
 
 /* ---- 2. Subtle Compact Variant (Popovers, Rails, Stream, Console) -------- */
-.v5-a3-list::-webkit-scrollbar, .v5-wx-body::-webkit-scrollbar, .v5-agent-viewport::-webkit-scrollbar,
+.v5-a3-list::-webkit-scrollbar, .v5-wx-body::-webkit-scrollbar, .v5-sc-stage-body::-webkit-scrollbar, .v5-agent-viewport::-webkit-scrollbar,
 .v5-rail-body::-webkit-scrollbar, .v5-s2d-stream-host::-webkit-scrollbar, .v5-np-list::-webkit-scrollbar,
 .v5-q3-wrap::-webkit-scrollbar, .v5-ver-timeline::-webkit-scrollbar, .v5-art-guest-pack-list::-webkit-scrollbar,
 .doc-toc-list::-webkit-scrollbar, .composer-staged-preview::-webkit-scrollbar, .v5-c3-input::-webkit-scrollbar {
@@ -51,7 +51,7 @@
   height: 8px;
 }
 
-.v5-a3-list::-webkit-scrollbar-thumb, .v5-wx-body::-webkit-scrollbar-thumb, .v5-agent-viewport::-webkit-scrollbar-thumb,
+.v5-a3-list::-webkit-scrollbar-thumb, .v5-wx-body::-webkit-scrollbar-thumb, .v5-sc-stage-body::-webkit-scrollbar-thumb, .v5-agent-viewport::-webkit-scrollbar-thumb,
 .v5-rail-body::-webkit-scrollbar-thumb, .v5-s2d-stream-host::-webkit-scrollbar-thumb, .v5-np-list::-webkit-scrollbar-thumb,
 .v5-q3-wrap::-webkit-scrollbar-thumb, .v5-ver-timeline::-webkit-scrollbar-thumb, .v5-art-guest-pack-list::-webkit-scrollbar-thumb,
 .doc-toc-list::-webkit-scrollbar-thumb, .composer-staged-preview::-webkit-scrollbar-thumb, .v5-c3-input::-webkit-scrollbar-thumb {
@@ -60,7 +60,7 @@
   border-radius: 999px;
 }
 
-.v5-a3-list::-webkit-scrollbar-thumb:hover, .v5-wx-body::-webkit-scrollbar-thumb:hover, .v5-agent-viewport::-webkit-scrollbar-thumb:hover,
+.v5-a3-list::-webkit-scrollbar-thumb:hover, .v5-wx-body::-webkit-scrollbar-thumb:hover, .v5-sc-stage-body::-webkit-scrollbar-thumb:hover, .v5-agent-viewport::-webkit-scrollbar-thumb:hover,
 .v5-rail-body::-webkit-scrollbar-thumb:hover, .v5-s2d-stream-host::-webkit-scrollbar-thumb:hover, .v5-np-list::-webkit-scrollbar-thumb:hover,
 .v5-q3-wrap::-webkit-scrollbar-thumb:hover, .v5-ver-timeline::-webkit-scrollbar-thumb:hover, .v5-art-guest-pack-list::-webkit-scrollbar-thumb:hover,
 .doc-toc-list::-webkit-scrollbar-thumb:hover, .composer-staged-preview::-webkit-scrollbar-thumb:hover, .v5-c3-input::-webkit-scrollbar-thumb:hover {
@@ -69,7 +69,7 @@
   background-clip: content-box;
 }
 
-.v5-a3-list::-webkit-scrollbar-thumb:active, .v5-wx-body::-webkit-scrollbar-thumb:active, .v5-agent-viewport::-webkit-scrollbar-thumb:active,
+.v5-a3-list::-webkit-scrollbar-thumb:active, .v5-wx-body::-webkit-scrollbar-thumb:active, .v5-sc-stage-body::-webkit-scrollbar-thumb:active, .v5-agent-viewport::-webkit-scrollbar-thumb:active,
 .v5-rail-body::-webkit-scrollbar-thumb:active, .v5-s2d-stream-host::-webkit-scrollbar-thumb:active, .v5-np-list::-webkit-scrollbar-thumb:active,
 .v5-q3-wrap::-webkit-scrollbar-thumb:active, .v5-ver-timeline::-webkit-scrollbar-thumb:active, .v5-art-guest-pack-list::-webkit-scrollbar-thumb:active,
 .doc-toc-list::-webkit-scrollbar-thumb:active, .composer-staged-preview::-webkit-scrollbar-thumb:active, .v5-c3-input::-webkit-scrollbar-thumb:active {

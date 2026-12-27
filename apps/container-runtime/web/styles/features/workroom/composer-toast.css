@@ -312,7 +312,7 @@
   position: fixed;
   left: 50%;
   bottom: 104px;
-  z-index: 75;
+  z-index: 1350;
   transform: translateX(-50%);
   max-width: min(90vw, 460px);
   padding: 11px 18px;

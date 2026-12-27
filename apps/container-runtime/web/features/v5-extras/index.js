@@ -464,7 +464,7 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
   function syncAccountPopoverPlansMenuItem() {
     const d = getDoc()
     const menuEl = d?.querySelector?.('#v5-acct-popover .v5-acct-menu')
-    if (!d || !menuEl || menuEl.querySelector?.('#v5x-acct-open-plans')) return
+    if (!d || !menuEl || menuEl.querySelector?.('#v5x-acct-open-plans') || menuEl.querySelector?.('#v5-acct-btn-settings-center')) return
     const btn = h('button', {
       id: 'v5x-acct-open-plans',
       type: 'button',
