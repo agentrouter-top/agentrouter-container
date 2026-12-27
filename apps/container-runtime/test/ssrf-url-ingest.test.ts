@@ -530,12 +530,14 @@ describe('SSRF-Hardened Fetcher, HTML->Markdown Extractor & End-to-End url_inges
     expect(wxGateMd.extractionStatus).toBe('gated_metadata_only')
     expect(wxGateMd.gateReason).toContain('微信公众平台')
 
-    // P0-1: Linear O(N) ReDoS proof across adversarial 100 KB unclosed-tag HTML payloads (< 250ms!)
+    // P0-1 & P0-1-rem: Linear O(N) ReDoS proof across 100 KB unclosed-tag & 1 MiB whitespace/tag payloads (< 500ms!)
     const adversarialPayloads = [
       '<meta property="og:title" '.repeat(3_500),
       '<a href="x" '.repeat(6_000),
       '<div id="js_content" '.repeat(4_500),
       '<!-- '.repeat(10_000) + '<script>'.repeat(5_000) + '<li>'.repeat(5_000) + '<table>'.repeat(4_000),
+      ' '.repeat(1_000_000),
+      '<li>'.repeat(250_000),
     ]
     const redosStart = Date.now()
     for (const badHtml of adversarialPayloads) {

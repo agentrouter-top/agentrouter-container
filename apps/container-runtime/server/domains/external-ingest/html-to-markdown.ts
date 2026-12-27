@@ -288,6 +288,21 @@ function replaceImgTagsLinear(html: string, baseUrl: string): string {
   return out.join('')
 }
 
+function trimTrailingHorizWsPerLine(text: string): string {
+  const lines = text.split('\n')
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!
+    let end = line.length
+    while (end > 0 && (line.charCodeAt(end - 1) === 32 || line.charCodeAt(end - 1) === 9)) {
+      end -= 1
+    }
+    if (end !== line.length) {
+      lines[i] = line.slice(0, end)
+    }
+  }
+  return lines.join('\n')
+}
+
 function convertHtmlFragmentToMarkdown(fragmentHtml: string, baseUrl: string): string {
   let work = stripHtmlCommentsLinear(fragmentHtml)
   work = rewritePairedTagsLinear(work, STRIP_BLOCK_TAGS, () => '')
@@ -337,14 +352,16 @@ function convertHtmlFragmentToMarkdown(fragmentHtml: string, baseUrl: string): s
     return text ? `\n- ${text}` : ''
   })
 
-  work = work.replace(/<br\s*\/?>/gi, '\n')
-  work = work.replace(/<hr\s*\/?>/gi, '\n\n---\n\n')
+  work = work.replace(/<br\s{0,16}\/?>/gi, '\n')
+  work = work.replace(/<hr\s{0,16}\/?>/gi, '\n\n---\n\n')
   work = work.replace(/<\/(p|div|section|article|ul|ol|dl|dt|dd|figure|figcaption|tr)>/gi, '\n\n')
   work = decodeHtmlEntities(stripTagsLinear(work))
   work = work.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_m, idx: string) => codeBlocks[Number(idx)] ?? '')
   work = work.replace(/\u0000TABLE_(\d+)\u0000/g, (_m, idx: string) => tables[Number(idx)] ?? '')
 
-  return work.replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  return trimTrailingHorizWsPerLine(work.replace(/\r\n/g, '\n'))
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
 }
 
 function buildArchiveMarkdown(input: {
