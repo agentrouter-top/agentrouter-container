@@ -645,7 +645,7 @@ export class ExternalIngestService {
     this.dueFlushTimer = setTimeout(() => {
       this.dueFlushTimer = null
       this.dueFlushAtMs = null
-      this.triggerFlushTick()
+      this.triggerFlushTick(true)
     }, delayMs)
     this.dueFlushTimer.unref?.()
   }
@@ -662,14 +662,17 @@ export class ExternalIngestService {
     }
   }
 
-  private triggerFlushTick(): void {
+  private triggerFlushTick(fromDueTimer = false): void {
     if (!this.started || this.stopped) return
     if (this.inFlightFlushPromise) {
       this.flushRerunRequested = true
       return
     }
+    let flushedCount = 0
     const tick = this.flushDueBatchesOnce()
-      .then(() => {})
+      .then((res) => {
+        flushedCount = res.length
+      })
       .catch((err) => this.log(`batch poll error: ${err instanceof Error ? err.message : String(err)}`))
       .finally(() => {
         if (this.inFlightFlushPromise === tick) {
@@ -678,8 +681,8 @@ export class ExternalIngestService {
         if (!this.started || this.stopped) return
         if (this.flushRerunRequested) {
           this.flushRerunRequested = false
-          this.triggerFlushTick()
-        } else {
+          this.triggerFlushTick(fromDueTimer)
+        } else if (fromDueTimer || flushedCount > 0) {
           void this.rescheduleNextDueBatchFromDb().catch(() => {})
         }
       })
@@ -690,10 +693,9 @@ export class ExternalIngestService {
     this.stopped = false
     this.started = true
     if (!this.flushTimer && this.batchPollIntervalMs > 0) {
-      this.flushTimer = setInterval(() => this.triggerFlushTick(), this.batchPollIntervalMs)
+      this.flushTimer = setInterval(() => this.triggerFlushTick(false), this.batchPollIntervalMs)
       this.flushTimer.unref?.()
     }
-    void this.rescheduleNextDueBatchFromDb().catch(() => {})
 
     this.leaseManager.start(this.connectors, {
       decryptCredentials: (ep) => this.decryptEndpointCredentials(ep),
