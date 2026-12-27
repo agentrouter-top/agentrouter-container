@@ -246,8 +246,21 @@ export async function tryRouteExternalIngest(
           return true
         }
       }
-      const created = await domain.createEndpoint(customer.subject, rawBody)
-      sendJson(res, 201, { endpoint: created })
+      try {
+        const created = await domain.createEndpoint(customer.subject, rawBody)
+        sendJson(res, 201, { endpoint: created })
+      } catch (err) {
+        if (err instanceof HttpError && err.code === 'entitlement_required') {
+          sendJson(res, 403, {
+            error: 'entitlement_required',
+            code: 'entitlement_required',
+            ...(err.details ?? {}),
+            message: err.message,
+          })
+          return true
+        }
+        throw err
+      }
       return true
     }
     throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)

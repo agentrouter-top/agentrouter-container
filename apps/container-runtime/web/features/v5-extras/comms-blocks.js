@@ -438,7 +438,7 @@ function renderIterationDispatch(block, renderState, onAction, d) {
   const cells = [
     ['Signal Bus ID', block.signalId || '—'],
     ['Swarm Worker', block.worker || '待分配'],
-    ['PR / 发布通道', `${block.prNumber || '待创建'} · ${block.releaseChannel || 'dev'}`],
+    ['PR / 发布渠道', `${block.prNumber || '待创建'} · ${block.releaseChannel || 'dev'}`],
   ]
   root.appendChild(h('div', { class: 'v5x-ck-disp-meta' }, cells.map(([k, v]) => h('div', { class: 'v5x-ck-disp-cell' }, [
     h('span', { class: 'v5x-ck-disp-k', text: k }, [], d),

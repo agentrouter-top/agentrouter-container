@@ -192,7 +192,7 @@ export function buildDualPoolCardNode(d, config) {
 
   const subParts = []
   if (lq.passReserveTargetTokens > 0) {
-    subParts.push(`月卡保护线：为主顾问对话常驻预留 ${formatTokensShort(lq.passReserveTargetTokens)} tokens`)
+    subParts.push(`月卡保护线：为主顾问对话常驻预留 ${formatTokensShort(lq.passReserveTargetTokens)} 算力`)
   }
   if (lq.workerArrearsCredits > 0) {
     subParts.push(
@@ -251,9 +251,9 @@ export function buildProjectLaneSplitNode(d, proj, creditsPerYuan = 100) {
 export function buildProjectCsvWithLanes(proj, creditsPerYuan, statusLabel, sanitizeCsvCell) {
   const headers = [
     '项目ID', '项目名称', '状态', '轮次',
-    '未命中输入Tokens', '缓存命中Tokens', '输出Tokens', '计费Tokens',
+    '未命中输入算力', '缓存命中算力', '输出算力', '计费算力',
     '已扣积分', '折合人民币(元)', '更新时间',
-    '主顾问Tokens', '专才Tokens', '主顾问费用(元)', '专才费用(元)',
+    '主顾问算力', '专才算力', '主顾问费用(元)', '专才费用(元)',
   ]
   const fdTokens = nonNegInt(proj.frontdeskBillableTokens ?? proj.usageByLane?.frontdesk?.billableTokens)
   const wkTokens = nonNegInt(proj.workerBillableTokens ?? proj.usageByLane?.worker?.billableTokens)
@@ -344,7 +344,7 @@ export function buildProjectLedgerRowNode(
       h('div', { class: 'v5x-ledger-psub', text: `${statusLabel}${splitSummary}` }, [], d),
     ], d),
     h('div', { class: 'v5x-ledger-col-num', text: `${proj.turnCount} 轮` }, [], d),
-    h('div', { class: 'v5x-ledger-col-num', text: `${formatTokensShort(displayTokens)} tokens` }, [], d),
+    h('div', { class: 'v5x-ledger-col-num', text: `${formatTokensShort(displayTokens)} 算力` }, [], d),
     h('div', { class: 'v5x-ledger-col-cost', text: `¥${formatCnyCredits(proj.chargedCredits, cpy)}` }, [], d),
   ], d)
 
@@ -359,7 +359,7 @@ export function buildProjectLedgerRowNode(
     const detailTable = h('table', { class: 'v5x-detail-table' }, [
       h('thead', {}, [h('tr', {}, [
         h('th', { text: '用量组成' }, [], d),
-        h('th', { class: 'is-r', text: 'Tokens' }, [], d),
+        h('th', { class: 'is-r', text: '算力用量' }, [], d),
         h('th', { text: '构成占比' }, [], d),
         h('th', { class: 'is-r', text: '计费与说明' }, [], d),
       ], d)], d),
@@ -384,7 +384,7 @@ export function buildProjectLedgerRowNode(
     const detailFoot = h('div', { class: 'v5x-ledger-foot' }, [
       h('span', {}, [
         '计费加权 ',
-        h('strong', { class: 'v5x-mono', text: `${formatTokensShort(proj.billableTokens)} tokens` }, [], d),
+        h('strong', { class: 'v5x-mono', text: `${formatTokensShort(proj.billableTokens)} 算力` }, [], d),
         ' · 已结算 ',
         h('strong', { class: 'v5x-mono', text: `¥${formatCnyCredits(proj.chargedCredits, cpy)}` }, [], d),
         `（${proj.chargedCredits.toLocaleString('en-US')} 积分）· 更新于 ${formatUpdatedShort(proj.updatedAt)}`,

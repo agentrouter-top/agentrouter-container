@@ -338,7 +338,7 @@ export function createCommsModalController({
       const isIter = creatingMode === 'iteration'
       const proj = getActiveProject()
       const metaItems = [
-        { label: '发起通道', value: isIter ? 'Owner 自迭代' : '平台联络中心', tone: isIter ? 'warn' : 'info' },
+        { label: '发起渠道', value: isIter ? 'Owner 自迭代' : '平台联络中心', tone: isIter ? 'warn' : 'info' },
         ...(proj.projectId ? [{ label: '关联项目', value: proj.projectTitle || proj.projectId, tone: 'neutral' }] : []),
       ]
       const res = await createPlatformThread({
@@ -461,7 +461,7 @@ export function createCommsModalController({
       }
       composerInstance?.setValue?.('')
       if (openState) { renderLeftPane(); renderRightPane({ scrollToBottom: true }) }
-      onShowToast?.(isOwnerIter ? '已通过迭代通道发送并同步信号总线' : '回复已发送至平台联络单', 'ok')
+      onShowToast?.(isOwnerIter ? '已通过迭代渠道发送并同步信号总线' : '回复已发送至平台联络单', 'ok')
       return true
     } catch (err) {
       onShowToast?.(err?.message || '发送回复失败，请重试', 'warn')

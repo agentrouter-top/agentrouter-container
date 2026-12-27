@@ -4,6 +4,7 @@ import { gzip as zlibGzip } from 'node:zlib'
 import { resolveProjectEffectiveReleaseMode } from '../config.ts'
 import { isActiveOrScriptableDownload } from '../domains/artifacts/html-sandbox.ts'
 import { mergeAutoReleaseSubjectsFromOverrides } from '../domains/operator/operator-overrides-query.ts'
+import { isLiveTeamBoardSseEvent } from '../domains/projects/event-hydration.ts'
 import {
   buildExportDocxFilename,
   extractMarkdownTitle,
@@ -30,27 +31,7 @@ export function contentDispositionInline(filename: string): string {
   return `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`
 }
 
-const LIVE_TEAM_BOARD_TASK_TYPES = new Set([
-  'swarm_board',
-  'swarm_board_post',
-  'swarm_board_snapshot',
-  'swarm_post',
-  'swarm_snapshot',
-  'swarm_live',
-])
-
-export function isLiveTeamBoardSseEvent(evt: unknown): boolean {
-  if (!evt || typeof evt !== 'object') return false
-  const payload = (evt as { payload?: Record<string, unknown> }).payload
-  if (!payload || typeof payload !== 'object') return false
-  const kind = typeof payload.kind === 'string' ? payload.kind : ''
-  if (LIVE_TEAM_BOARD_TASK_TYPES.has(kind)) return true
-  if (kind === 'team_activity') {
-    const tt = typeof payload.taskType === 'string' ? payload.taskType : ''
-    return LIVE_TEAM_BOARD_TASK_TYPES.has(tt)
-  }
-  return false
-}
+export { isLiveTeamBoardSseEvent }
 
 export function openSseStream(
   ctx: RouteContext,

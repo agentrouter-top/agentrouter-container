@@ -13,8 +13,29 @@ const FUTURE_CLOCK_SKEW_MS = 60_000
 const CONTROL_AND_BIDI_RE =
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g
 
+const INTERNAL_XML_TAG_NAMES = [
+  'think',
+  'thought',
+  'workspace_hint',
+  'directory_index',
+  'meeting_handoff_hint',
+  'dual_pool_notice',
+  'entitlement_notice',
+  'office_verify_result',
+  'agent_mesh_message',
+  'external_ingest_hint',
+] as const
+
+const INTERNAL_XML_PAIR_REGEXES: readonly RegExp[] = INTERNAL_XML_TAG_NAMES.map(
+  (tag) => new RegExp(`<${tag}\\b[^>]*>(?:(?!<\\/?${tag}\\b)[\\s\\S])*?<\\/${tag}\\s*>`, 'gi'),
+)
+const INTERNAL_XML_TAG_GROUP = INTERNAL_XML_TAG_NAMES.join('|')
+const INTERNAL_XML_UNCLOSED_RE = new RegExp(`<(?:${INTERNAL_XML_TAG_GROUP})\\b[^>]*>[\\s\\S]*$`, 'gi')
+const INTERNAL_XML_STRAY_RE = new RegExp(`<\\/?(?:${INTERNAL_XML_TAG_GROUP})\\b[^>]*>`, 'gi')
+const INTERNAL_XML_TRUNCATED_RE = new RegExp(`<\\/?(?:${INTERNAL_XML_TAG_GROUP})\\b[^>]*$`, 'gi')
+
 const PROMPT_SPOOF_TAG_RE =
-  /<\s*\/?\s*(?:system|system_message|user_request|instructions|assistant|developer|tool_call|tool_result|agent_mesh_message|external_ingest_hint)\b[^>]*>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>/gi
+  /<\s*\/?\s*(?:system|system_message|user_request|instructions|assistant|developer|tool_call|tool_result|think|thought|workspace_hint|directory_index|meeting_handoff_hint|dual_pool_notice|entitlement_notice|office_verify_result|agent_mesh_message|external_ingest_hint)\b[^>]*>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>/gi
 
 const SECRET_SCRUB_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi,
@@ -78,6 +99,27 @@ export function scrubOutboundWechatText(
     scrubApplied = true
     CONTROL_AND_BIDI_RE.lastIndex = 0
     text = text.replace(CONTROL_AND_BIDI_RE, ' ')
+  }
+
+  const beforeXml = text
+  let prevXml: string
+  do {
+    prevXml = text
+    for (const pairRe of INTERNAL_XML_PAIR_REGEXES) {
+      pairRe.lastIndex = 0
+      text = text.replace(pairRe, ' ')
+    }
+  } while (text !== prevXml)
+  if (text !== beforeXml) {
+    scrubApplied = true
+  }
+  for (const tailRe of [INTERNAL_XML_UNCLOSED_RE, INTERNAL_XML_STRAY_RE, INTERNAL_XML_TRUNCATED_RE]) {
+    tailRe.lastIndex = 0
+    const nextText = text.replace(tailRe, ' ')
+    if (nextText !== text) {
+      scrubApplied = true
+      text = nextText
+    }
   }
 
   PROMPT_SPOOF_TAG_RE.lastIndex = 0

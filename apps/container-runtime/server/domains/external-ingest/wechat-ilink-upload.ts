@@ -15,10 +15,17 @@
 // 4. Hard SSRF Defense: CDN upload URL strictly allowlisted to `https://` `*.weixin.qq.com` / `*.qpic.cn`
 //    (blocks IP literals, `http://`, userinfo, non-443 ports, non-public DNS targets, and 3xx redirects).
 import { createCipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
+import http from 'node:http'
+import https from 'node:https'
+import { isIP } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { EXTERNAL_INGEST_DEFAULTS } from '../../../../../packages/container-protocol/src/external-ingest.ts'
 import { HttpError } from '../../errors.ts'
-import { validateAndResolveUrlHop, type SsrfLookupFn } from './ssrf-fetch.ts'
+import {
+  validateAndResolveUrlHop,
+  type SsrfLookupFn,
+  type ValidatedHopTarget,
+} from './ssrf-fetch.ts'
 import { isAllowedWechatCdnHost } from './wechat-ilink-cdn.ts'
 import {
   DEFAULT_ILINK_CDN_BASE_URL,
@@ -72,6 +79,12 @@ export interface UploadedWechatIlinkFile {
 export interface WechatCdnUploadSecurityOptions {
   /** Test-only allowlist of extra origins (NEVER populated in production). */
   allowedOriginsForTest?: ReadonlySet<string>
+  /** Test-only socket-connect address rewriter (NEVER populated in production). */
+  connectAddressMapper?: (
+    validatedIp: string,
+    family: 4 | 6,
+    hostname: string,
+  ) => { address: string; family: 4 | 6 }
   lookupFn?: SsrfLookupFn
   fetchImpl?: typeof fetch
   maxRetries?: number
@@ -160,7 +173,7 @@ export async function validateWechatCdnUploadUrl(
     lookupFn?: SsrfLookupFn
     timeoutMs?: number
   } = {},
-): Promise<string> {
+): Promise<ValidatedHopTarget> {
   const trimmed = String(rawUrl ?? '').trim()
   if (!trimmed || CONTROL_OR_WS_RE.test(trimmed)) {
     throw new HttpError(400, 'wechat_cdn_ssrf_blocked', 'Malformed WeChat CDN upload URL')
@@ -182,7 +195,16 @@ export async function validateWechatCdnUploadUrl(
   }
 
   if (options.allowedOriginsForTest && options.allowedOriginsForTest.has(parsed.origin)) {
-    return parsed.toString()
+    const host = parsed.hostname.replace(/^\[|\]$/g, '')
+    const fam: 4 | 6 = isIP(host) === 6 ? 6 : 4
+    const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80
+    return {
+      url: parsed,
+      hostname: host,
+      port,
+      pinnedAddress: isIP(host) ? host : '127.0.0.1',
+      pinnedFamily: fam,
+    }
   }
 
   if (parsed.protocol !== 'https:') {
@@ -199,9 +221,9 @@ export async function validateWechatCdnUploadUrl(
     )
   }
 
-  // DNS-rebinding & internal-IP defense-in-depth (verifies every resolved A/AAAA record is public)
+  // DNS-rebinding & internal-IP defense-in-depth (returns pinned public IP for socket connect)
   try {
-    await validateAndResolveUrlHop(parsed.toString(), {
+    return await validateAndResolveUrlHop(parsed.toString(), {
       allowedPorts: ALLOWED_HTTPS_PORTS,
       lookupFn: options.lookupFn,
       timeoutMs: options.timeoutMs,
@@ -212,8 +234,117 @@ export async function validateWechatCdnUploadUrl(
     }
     throw err
   }
+}
 
-  return parsed.toString()
+function executePinnedCdnPost(
+  hop: ValidatedHopTarget,
+  opts: {
+    body: Uint8Array
+    remainingMs: number
+    connectAddress: string
+    connectFamily: 4 | 6
+    signal?: AbortSignal
+  },
+): Promise<{ statusCode: number; headers: Record<string, string> }> {
+  return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new HttpError(499, 'wechat_cdn_upload_aborted', 'WeChat CDN upload aborted'))
+      return
+    }
+    if (opts.remainingMs <= 0) {
+      reject(new HttpError(504, 'wechat_cdn_upload_timeout', 'WeChat CDN upload timed out'))
+      return
+    }
+
+    let settled = false
+    const onAbort = () => {
+      req.destroy()
+      finishErr(new HttpError(499, 'wechat_cdn_upload_aborted', 'WeChat CDN upload aborted'))
+    }
+    const cleanup = () => {
+      clearTimeout(deadlineTimer)
+      opts.signal?.removeEventListener('abort', onAbort)
+    }
+    const finishErr = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const finishOk = (out: { statusCode: number; headers: Record<string, string> }) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(out)
+    }
+
+    const isHttps = hop.url.protocol === 'https:'
+    const requestFn = isHttps ? https.request : http.request
+    const pinnedLookup: http.ClientRequestArgs['lookup'] = (_host, lookupOpts, cb) => {
+      const callback =
+        typeof lookupOpts === 'function'
+          ? lookupOpts
+          : (cb as (
+              err: NodeJS.ErrnoException | null,
+              address: string | Array<{ address: string; family: number }>,
+              family?: number,
+            ) => void)
+      const wantAll = typeof lookupOpts === 'object' && lookupOpts !== null && Boolean(lookupOpts.all)
+      if (wantAll) {
+        callback(null, [{ address: opts.connectAddress, family: opts.connectFamily }])
+      } else {
+        callback(null, opts.connectAddress, opts.connectFamily)
+      }
+    }
+
+    const req = requestFn(
+      {
+        protocol: hop.url.protocol,
+        hostname: hop.hostname,
+        port: hop.port,
+        path: `${hop.url.pathname}${hop.url.search}`,
+        method: 'POST',
+        agent: false,
+        headers: {
+          Host: hop.url.host,
+          'Content-Type': 'application/octet-stream',
+          'User-Agent': 'XuZhang-WechatIlink/1.0',
+          Connection: 'close',
+        },
+        lookup: pinnedLookup,
+        ...(isHttps && isIP(hop.hostname) === 0 ? { servername: hop.hostname } : {}),
+      },
+      (res) => {
+        const statusCode = res.statusCode ?? 0
+        const flatHeaders: Record<string, string> = {}
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v === undefined) continue
+          flatHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : v
+        }
+        res.resume()
+        res.on('end', () => finishOk({ statusCode, headers: flatHeaders }))
+        res.on('error', (err) =>
+          finishErr(
+            new HttpError(502, 'wechat_cdn_upload_server_error', `WeChat CDN response error: ${err.message}`),
+          ),
+        )
+      },
+    )
+
+    const deadlineTimer = setTimeout(() => {
+      req.destroy()
+      finishErr(new HttpError(504, 'wechat_cdn_upload_timeout', 'WeChat CDN upload timed out'))
+    }, opts.remainingMs)
+    deadlineTimer.unref?.()
+
+    opts.signal?.addEventListener('abort', onAbort, { once: true })
+    req.on('error', (err) => {
+      finishErr(
+        new HttpError(502, 'wechat_cdn_upload_server_error', `WeChat CDN request failed: ${err.message}`),
+      )
+    })
+    req.end(opts.body)
+  })
 }
 
 // ---- Bounded JSON Helper Sharing `WechatIlinkProtocolClient` --------------------------------------------
@@ -410,14 +541,27 @@ export async function uploadWechatIlinkFile(
 
   const allowedOriginsForTest =
     input.cdnUploadOptions?.allowedOriginsForTest ?? input.protocolClient.allowedOriginsForTest
-  const validatedUploadUrl = await validateWechatCdnUploadUrl(candidateUploadUrl, {
+  const validatedHop = await validateWechatCdnUploadUrl(candidateUploadUrl, {
     allowedOriginsForTest,
     lookupFn: input.cdnUploadOptions?.lookupFn,
     timeoutMs,
   })
+  const connectTarget = input.cdnUploadOptions?.connectAddressMapper
+    ? input.cdnUploadOptions.connectAddressMapper(
+        validatedHop.pinnedAddress,
+        validatedHop.pinnedFamily,
+        validatedHop.hostname,
+      )
+    : { address: validatedHop.pinnedAddress, family: validatedHop.pinnedFamily }
 
-  // 2. Upload AES-128-ECB ciphertext to Tencent CDN (NEVER set manual Content-Length!)
-  const cdnFetch = input.cdnUploadOptions?.fetchImpl ?? input.protocolClient.fetchImpl
+  // 2. Upload AES-128-ECB ciphertext to Tencent CDN via DNS-pinned socket (or test-injected fetchImpl)
+  // Zero-copy Uint8Array view over ciphertext avoids duplicating up to 50 MiB per retry attempt!
+  const ciphertextView = new Uint8Array(
+    ciphertext.buffer as ArrayBuffer,
+    ciphertext.byteOffset,
+    ciphertext.byteLength,
+  )
+  const injectedCdnFetch = input.cdnUploadOptions?.fetchImpl
   const maxRetries = Math.max(
     1,
     Math.min(5, Math.floor(input.cdnUploadOptions?.maxRetries ?? WECHAT_OUTBOUND_CDN_MAX_RETRIES)),
@@ -437,53 +581,64 @@ export async function uploadWechatIlinkFile(
       lastError = new HttpError(504, 'wechat_cdn_upload_timeout', 'WeChat CDN upload timed out')
       break
     }
-    const attemptTimeout = AbortSignal.timeout(remainingMs)
-    const combinedSignal = input.signal
-      ? AbortSignal.any([input.signal, attemptTimeout])
-      : attemptTimeout
 
     try {
-      const res = await cdnFetch(validatedUploadUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: new Uint8Array(ciphertext),
-        redirect: 'manual',
-        signal: combinedSignal,
-      })
+      let status: number
+      let errHeader: string
+      let encryptedParam: string
 
-      if (res.status >= 300 && res.status < 400) {
+      if (injectedCdnFetch) {
+        const attemptTimeout = AbortSignal.timeout(remainingMs)
+        const combinedSignal = input.signal
+          ? AbortSignal.any([input.signal, attemptTimeout])
+          : attemptTimeout
+        const res = await injectedCdnFetch(validatedHop.url.toString(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: ciphertextView,
+          redirect: 'manual',
+          signal: combinedSignal,
+        })
+        status = res.status
+        errHeader = res.headers.get('x-error-message')?.trim() || ''
+        encryptedParam = res.headers.get('x-encrypted-param')?.trim() || ''
         await res.body?.cancel().catch(() => {})
+      } else {
+        const pinnedRes = await executePinnedCdnPost(validatedHop, {
+          body: ciphertextView,
+          remainingMs,
+          connectAddress: connectTarget.address,
+          connectFamily: connectTarget.family,
+          signal: input.signal,
+        })
+        status = pinnedRes.statusCode
+        errHeader = pinnedRes.headers['x-error-message']?.trim() || ''
+        encryptedParam = pinnedRes.headers['x-encrypted-param']?.trim() || ''
+      }
+
+      if (status >= 300 && status < 400) {
         throw new HttpError(
           400,
           'wechat_cdn_ssrf_blocked',
-          `Blocked unexpected HTTP ${res.status} redirect from WeChat CDN upload`,
+          `Blocked unexpected HTTP ${status} redirect from WeChat CDN upload`,
         )
       }
-
-      if (res.status >= 400 && res.status < 500) {
-        const errHeader = res.headers.get('x-error-message')?.trim() || ''
-        await res.body?.cancel().catch(() => {})
+      if (status >= 400 && status < 500) {
         throw new HttpError(
           502,
           'wechat_cdn_upload_client_error',
-          `WeChat CDN upload client error HTTP ${res.status}${errHeader ? `: ${errHeader}` : ''}`,
-          { upstreamStatus: res.status },
+          `WeChat CDN upload client error HTTP ${status}${errHeader ? `: ${errHeader}` : ''}`,
+          { upstreamStatus: status },
         )
       }
-
-      if (res.status !== 200) {
-        const errHeader = res.headers.get('x-error-message')?.trim() || ''
-        await res.body?.cancel().catch(() => {})
+      if (status !== 200) {
         throw new HttpError(
           502,
           'wechat_cdn_upload_server_error',
-          `WeChat CDN upload failed with HTTP ${res.status}${errHeader ? `: ${errHeader}` : ''}`,
-          { upstreamStatus: res.status },
+          `WeChat CDN upload failed with HTTP ${status}${errHeader ? `: ${errHeader}` : ''}`,
+          { upstreamStatus: status },
         )
       }
-
-      const encryptedParam = res.headers.get('x-encrypted-param')?.trim() || ''
-      await res.body?.cancel().catch(() => {})
       if (!encryptedParam) {
         throw new HttpError(
           502,

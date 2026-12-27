@@ -17,7 +17,10 @@ import {
   type RunnerTurnUsage,
   type WatchConfig,
 } from './types.ts'
-import { resolveTurnEffortForWatch } from './entitlements-effort.ts'
+import {
+  canPassAgyEffortFlag,
+  resolveTurnEffortForWatch,
+} from './entitlements-effort.ts'
 
 export function parseNonNegInt(val: unknown): number {
   if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return 0
@@ -693,7 +696,11 @@ export function resolveLaneModel(config: WatchConfig, req: RunnerTurnRequest): s
 }
 
 export function resolveLaneEffort(config: WatchConfig, req: RunnerTurnRequest): string | undefined {
-  return resolveTurnEffortForWatch(config, req, process.env, resolveLaneModel(config, req))
+  const effectiveModel = resolveLaneModel(config, req)
+  if (config.runner === 'agy' && !canPassAgyEffortFlag(effectiveModel)) {
+    return undefined
+  }
+  return resolveTurnEffortForWatch(config, req, process.env, effectiveModel)
 }
 
 export function buildRunnerEnv(
@@ -783,7 +790,7 @@ export function buildRunnerCommand(
     if (effectiveModel) {
       args.push('--model', useShell ? `"${effectiveModel}"` : effectiveModel)
     }
-    if (effectiveEffort) {
+    if (effectiveEffort && canPassAgyEffortFlag(effectiveModel)) {
       args.push('--effort', effectiveEffort)
     }
     args.push('--add-dir', useShell ? `"${req.sandboxDir}"` : req.sandboxDir)
@@ -875,7 +882,7 @@ export function buildAgyWarmFrontdeskCommand(
   if (effectiveModel) {
     args.push('--model', useShell ? `"${effectiveModel}"` : effectiveModel)
   }
-  if (effectiveEffort) {
+  if (effectiveEffort && canPassAgyEffortFlag(effectiveModel)) {
     args.push('--effort', effectiveEffort)
   }
   args.push('--add-dir', useShell ? `"${req.sandboxDir}"` : req.sandboxDir)

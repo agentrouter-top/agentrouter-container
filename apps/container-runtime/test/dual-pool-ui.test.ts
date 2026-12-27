@@ -200,7 +200,7 @@ describe('Dual-Pool U1 Modal UI, Truthful ¥100.00 Balance, Lane Split & Non-Blo
         return `"${(/^[=+\-@\t\r]/.test(s) ? `'${s}` : s).replace(/"/g, '""')}"`
       },
     )
-    expect(csv).toContain('"主顾问Tokens","专才Tokens","主顾问费用(元)","专才费用(元)"')
+    expect(csv).toContain('"主顾问算力","专才算力","主顾问费用(元)","专才费用(元)"')
     expect(csv).toContain(`"'=HYPERLINK(""evil"")市政标书"`)
     expect(csv).toContain('"18000","70000","2.00","7.00"')
   })

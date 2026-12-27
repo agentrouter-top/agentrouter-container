@@ -13,6 +13,7 @@ const SHA256_HEX_RE = /^[a-f0-9]{64}$/
 export const DEFAULT_OFFICE_PREVIEW_TIMEOUT_MS = 60_000
 const DEFAULT_RETRY_DELAY_MS = 350
 const DEFAULT_MAX_BYTES = 40 * 1024 * 1024
+export const DEFAULT_MAX_CONVERTED_PDF_BYTES = 50 * 1024 * 1024
 
 const MIME_TO_SAFE_EXT: Record<string, string> = {
   'application/msword': '.doc',
@@ -49,6 +50,7 @@ export interface OfficePreviewConvertOptions {
   timeoutMs?: number
   retryDelayMs?: number
   maxBytes?: number
+  maxPdfBytes?: number
   fetchImpl?: typeof fetch
   logger?: OfficePreviewLogger
 }
@@ -169,6 +171,62 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+async function readBoundedPdfResponseBytes(
+  response: Response,
+  maxPdfBytes: number,
+): Promise<Uint8Array> {
+  const declared = Number(response.headers.get('content-length') ?? '')
+  if (Number.isFinite(declared) && declared > maxPdfBytes) {
+    await response.body?.cancel().catch(() => {})
+    throw new HttpError(
+      413,
+      'preview_pdf_too_large',
+      `Converted PDF exceeds maximum allowed size (${maxPdfBytes} bytes)`,
+    )
+  }
+  if (!response.body) {
+    const arrayBuf = await response.arrayBuffer()
+    if (arrayBuf.byteLength > maxPdfBytes) {
+      throw new HttpError(
+        413,
+        'preview_pdf_too_large',
+        `Converted PDF exceeds maximum allowed size (${maxPdfBytes} bytes)`,
+      )
+    }
+    return new Uint8Array(arrayBuf)
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      total += value.byteLength
+      if (total > maxPdfBytes) {
+        await reader.cancel().catch(() => {})
+        throw new HttpError(
+          413,
+          'preview_pdf_too_large',
+          `Converted PDF exceeds maximum allowed size (${maxPdfBytes} bytes)`,
+        )
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  if (chunks.length === 1) return chunks[0]!
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
 export async function convertOfficeFileToPdf(
   options: OfficePreviewConvertOptions,
 ): Promise<OfficePreviewConvertResult> {
@@ -182,6 +240,7 @@ export async function convertOfficeFileToPdf(
     timeoutMs = DEFAULT_OFFICE_PREVIEW_TIMEOUT_MS,
     retryDelayMs = DEFAULT_RETRY_DELAY_MS,
     maxBytes = DEFAULT_MAX_BYTES,
+    maxPdfBytes = DEFAULT_MAX_CONVERTED_PDF_BYTES,
     fetchImpl = globalThis.fetch,
     logger,
   } = options
@@ -190,8 +249,9 @@ export async function convertOfficeFileToPdf(
   const pdfFilename = buildPreviewPdfFilename(filename)
   const cleanExt = path.posix.extname(String(filename || '').trim().toLowerCase())
 
-  // Pass through already-PDF files directly if valid
-  if (cleanExt === '.pdf' || String(mimeType || '').toLowerCase().startsWith('application/pdf')) {
+  // Pass through already-PDF files ONLY when the file extension itself is `.pdf`
+  // (never trust caller-spoofed `mimeType: application/pdf` on Office extensions!).
+  if (cleanExt === '.pdf') {
     if (!hasPdfMagicHeader(fileBytes)) {
       throw new HttpError(400, 'invalid_pdf', '文件内容不是有效的 PDF 文档')
     }
@@ -377,8 +437,10 @@ export async function convertOfficeFileToPdf(
       throw new HttpError(502, 'preview_conversion_failed', '文档在线转换服务未返回响应')
     }
 
-    const arrayBuf = await response.arrayBuffer()
-    const pdfBytes = new Uint8Array(arrayBuf)
+    const pdfBytes = await readBoundedPdfResponseBytes(
+      response,
+      Math.max(1024, Math.floor(maxPdfBytes)),
+    )
     if (!hasPdfMagicHeader(pdfBytes)) {
       logWarn('conversion_invalid_pdf', {
         ...logBase,

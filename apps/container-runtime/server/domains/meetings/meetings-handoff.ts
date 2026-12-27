@@ -17,6 +17,7 @@ import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.t
 import {
   assertValidTargetDeliverableFileId,
   mapMeetingSessionSummary,
+  querySessionCumulativeAudioSecondsTx,
 } from './meetings-helpers.ts'
 import { ensureMeetingsSchema } from './meetings-schema.ts'
 
@@ -291,6 +292,7 @@ export async function retryMeetingSession(
   sessionId: string,
   expectedAccess: string | ProjectAccessContext,
   rawBody: unknown,
+  options: { entitlementMaxMinutes?: number } = {},
 ): Promise<{ session: MeetingSessionDetail; requeuedChunks: number }> {
   const { ctx } = host
   await ensureMeetingsSchema(ctx.pool)
@@ -310,6 +312,31 @@ export async function retryMeetingSession(
     }
     if (String(row.status) === 'cancelled') {
       throw new HttpError(409, 'meeting_cancelled', 'Cancelled meeting cannot be retried')
+    }
+
+    const capMin =
+      options.entitlementMaxMinutes && options.entitlementMaxMinutes > 0
+        ? Math.floor(options.entitlementMaxMinutes)
+        : 0
+    if (capMin > 0) {
+      const cumulativeSec = await querySessionCumulativeAudioSecondsTx(
+        client,
+        sessionId,
+        row.actual_audio_seconds,
+      )
+      if (cumulativeSec >= capMin * 60) {
+        throw new HttpError(
+          403,
+          'entitlement_required',
+          `单场会议录音与转写时长已达当前套餐上限（${capMin} 分钟），请升级套餐后再继续转写`,
+          {
+            featureKey: 'meetingCaptureMaxMinutes',
+            maxMinutes: capMin,
+            actualAudioSeconds: cumulativeSec,
+            asrPausedReason: 'entitlement_duration_cap',
+          },
+        )
+      }
     }
 
     const nextBudget =

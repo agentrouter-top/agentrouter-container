@@ -4,7 +4,7 @@
 // - Wakeup policy clamping (`untrusted_external` cannot request `urgent` unless explicitly opted-in)
 // - Bounded sliding-window rate limiter (pair 20/min, sender 60/min)
 // - Customer-managed same-tenant `mesh_peer_links` CRUD
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import {
   CANONICAL_MESH_TOPICS,
@@ -629,11 +629,19 @@ export async function listMeshPeerLinks(
   return { ok: true, links: rows.map(mapMeshPeerLinkRow) }
 }
 
+function computeMeshAdvisoryLockKeys(namespace: string, value: string): [number, number] {
+  const digest = createHash('sha256').update(`${namespace}\0${value}`).digest()
+  return [digest.readInt32BE(0), digest.readInt32BE(4)]
+}
+
 export async function createMeshPeerLink(
   pool: Pool,
   ownerSubject: string,
   rawBody: unknown,
   createdBy = ownerSubject,
+  options?: {
+    assertPeerLimitTx?: (client: PoolClient, activeCount: number) => Promise<void>
+  },
 ): Promise<CreateMeshPeerLinkResponse> {
   const parsed = CreateMeshPeerLinkRequestSchema.parse(rawBody)
   if (parsed.sourceProjectId === parsed.targetProjectId) {
@@ -642,6 +650,9 @@ export async function createMeshPeerLink(
   await ensureAgentMeshSchema(pool)
 
   const link = await withTransaction(pool, async (client: PoolClient) => {
+    const [lk1, lk2] = computeMeshAdvisoryLockKeys('mesh_peer_links', ownerSubject)
+    await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [lk1, lk2])
+
     const projRes = await client.query(
       `SELECT id, subject FROM projects WHERE id = ANY($1::text[]) AND purged_at IS NULL`,
       [[parsed.sourceProjectId, parsed.targetProjectId]],
@@ -658,6 +669,24 @@ export async function createMeshPeerLink(
 
     const sourceUri = `agent://project/${parsed.sourceProjectId}/${parsed.sourceRole ?? '*'}`
     const targetUri = `agent://project/${parsed.targetProjectId}/${parsed.targetRole ?? '*'}`
+
+    if (options?.assertPeerLimitTx) {
+      const existingRes = await client.query(
+        `SELECT enabled FROM mesh_peer_links
+         WHERE owner_subject = $1 AND source_uri = $2 AND target_uri = $3
+         LIMIT 1`,
+        [ownerSubject, sourceUri, targetUri],
+      )
+      if (!existingRes.rows[0]?.enabled) {
+        const cntRes = await client.query(
+          `SELECT COUNT(*)::int AS cnt FROM mesh_peer_links
+           WHERE owner_subject = $1 AND enabled = TRUE`,
+          [ownerSubject],
+        )
+        await options.assertPeerLimitTx(client, Number(cntRes.rows[0]?.cnt ?? 0))
+      }
+    }
+
     const id = `mpl_${randomUUID().replace(/-/g, '').slice(0, 12)}`
 
     const res = await client.query(

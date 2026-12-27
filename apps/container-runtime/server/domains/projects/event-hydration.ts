@@ -16,6 +16,39 @@ export const MAX_HYDRATION_LIMIT = 500
 export const HYDRATION_SCAN_CHUNK_SIZE = 500
 export const MAX_SWARM_POSTS_WITHOUT_SNAPSHOT = 40
 
+const LIVE_TEAM_BOARD_TASK_TYPES = new Set([
+  'swarm_board',
+  'swarm_board_post',
+  'swarm_board_snapshot',
+  'swarm_post',
+  'swarm_snapshot',
+  'swarm_live',
+])
+
+export function isLiveTeamBoardSseEvent(evt: unknown): boolean {
+  if (!evt || typeof evt !== 'object') return false
+  const payload = (evt as { payload?: Record<string, unknown> }).payload
+  if (!payload || typeof payload !== 'object') return false
+  const kind = typeof payload.kind === 'string' ? payload.kind : ''
+  if (LIVE_TEAM_BOARD_TASK_TYPES.has(kind)) return true
+  if (kind === 'team_activity') {
+    const tt = typeof payload.taskType === 'string' ? payload.taskType : ''
+    return LIVE_TEAM_BOARD_TASK_TYPES.has(tt)
+  }
+  return false
+}
+
+export function shouldHideLiveTeamBoardEvents(
+  project: Pick<Project, 'runtimeEntitlements'>,
+  expectedSubject?: string | ProjectAccessContext,
+): boolean {
+  if (expectedSubject === undefined) return false
+  if (typeof expectedSubject === 'object' && expectedSubject.isExplicitOperator) {
+    return false
+  }
+  return project.runtimeEntitlements?.liveTeamBoard !== true
+}
+
 export async function buildManualReleaseEventFilter(
   pool: Pool,
   projectId: string,
@@ -302,6 +335,7 @@ export async function queryCompactedHydrationEvents(
       ? Math.floor(options.beforeSeq)
       : null
   const hideWorking = shouldHideWorkingArea(project, options.expectedSubject)
+  const hideLiveTeamBoard = shouldHideLiveTeamBoardEvents(project, options.expectedSubject)
   const isVisible = hideWorking ? await buildManualReleaseEventFilter(pool, projectId) : null
 
   const compactor = createHydrationCompactor({ historicalPage: beforeSeq !== null })
@@ -344,6 +378,7 @@ export async function queryCompactedHydrationEvents(
       if (evt.seq > highestScannedSeq) highestScannedSeq = evt.seq
       cursorBeforeSeq = evt.seq
       if (isVisible && !isVisible(evt)) continue
+      if (hideLiveTeamBoard && isLiveTeamBoardSseEvent(evt)) continue
       compactor.considerDesc(evt)
       if (compactor.keptCount() > limit) {
         break

@@ -228,10 +228,11 @@ export function startOfficeVerifyWorker(options: OfficeVerifyWorkerOptions): Off
       const sha256 = String(fileRow.sha256).toLowerCase()
       const sourceBytesData = await storage.readStoredFile(String(fileRow.storage_rel_path), sha256)
       const startedAt = Date.now()
+      const extLower = path.posix.extname(filename).toLowerCase()
       const converted = await convertOfficeFileToPdf({
         fileBytes: sourceBytesData,
         filename,
-        mimeType,
+        mimeType: extLower === '.pdf' ? mimeType : null,
         sha256,
         cacheDir: config.storageDir,
         gotenbergUrl: config.officePreviewGotenbergUrl,

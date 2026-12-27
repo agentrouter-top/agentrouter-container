@@ -7,6 +7,7 @@ import { hasPdfMagicHeader } from '../preview/office-preview-service.ts'
 
 const MAX_SCAN_BYTES = 32 * 1024 * 1024, MAX_OBJECTS = 20_000, MAX_DICT_BYTES = 32_768
 const MAX_STREAM_INSPECT_BYTES = 262_144, MAX_TOTAL_INFLATE_BYTES = 4 * 1024 * 1024
+const MAX_TOTAL_ANALYZE_BYTES = 8 * 1024 * 1024, MAX_REFS_PER_PAGE = 256
 const PRESENTATION_EXTS = new Set(['.pptx', '.ppt', '.odp']), SPREADSHEET_EXTS = new Set(['.xlsx', '.xls', '.ods'])
 const GRAPHIC_OPS = new Set(['Do', 're', 'f', 'F', 'S', 'B', 'BI', 'sh'])
 
@@ -108,33 +109,51 @@ function scanPdfObjects(buf: Buffer): { objects: Map<number, PdfObjectMeta>; ord
   const objects = new Map<number, PdfObjectMeta>()
   const order: PdfObjectMeta[] = []
   const scanLimit = Math.min(buf.length, MAX_SCAN_BYTES)
+  const scanBuf = buf.length > scanLimit ? buf.subarray(0, scanLimit) : buf
+  let noEndstreamFound = false
+  let cachedEndstreamPos = -2
   for (let cursor = 0; cursor < scanLimit && order.length < MAX_OBJECTS; ) {
-    const objPos = buf.indexOf('obj', cursor)
+    const objPos = scanBuf.indexOf('obj', cursor)
     if (objPos === -1 || objPos >= scanLimit) break
     cursor = objPos + 3
-    if (objPos === 0 || !isWs(buf[objPos - 1]!) || (cursor < buf.length && !isDelim(buf[cursor]!))) continue
-    const objNum = parseObjHeaderBackwards(buf, objPos)
+    if (objPos === 0 || !isWs(scanBuf[objPos - 1]!) || (cursor < scanLimit && !isDelim(scanBuf[cursor]!))) continue
+    const objNum = parseObjHeaderBackwards(scanBuf, objPos)
     if (objNum === null) continue
-    const endObjPos = buf.indexOf('endobj', cursor)
+    const endObjPos = scanBuf.indexOf('endobj', cursor)
     if (endObjPos === -1) break
-    const streamPos = buf.subarray(cursor, Math.min(endObjPos, cursor + MAX_DICT_BYTES)).indexOf('stream')
+    const streamPos = scanBuf.subarray(cursor, Math.min(endObjPos, cursor + MAX_DICT_BYTES)).indexOf('stream')
     let dict = '', streamStart = -1, streamEnd = -1, nextCursor = endObjPos + 6
     if (streamPos !== -1) {
-      const afterStream = cursor + streamPos + 6, nextByte = buf[afterStream]
+      const afterStream = cursor + streamPos + 6, nextByte = scanBuf[afterStream]
       if (nextByte === 10 || nextByte === 13) {
-        dict = buf.toString('latin1', cursor, Math.min(cursor + streamPos, cursor + MAX_DICT_BYTES))
-        streamStart = nextByte === 13 && buf[afterStream + 1] === 10 ? afterStream + 2 : afterStream + 1
+        dict = scanBuf.toString('latin1', cursor, Math.min(cursor + streamPos, cursor + MAX_DICT_BYTES))
+        streamStart = nextByte === 13 && scanBuf[afterStream + 1] === 10 ? afterStream + 2 : afterStream + 1
         const declaredLen = parseDirectInt(dict, '/Length')
         let endStreamPos = -1
-        if (declaredLen !== null && declaredLen >= 0 && streamStart + declaredLen <= buf.length) {
-          const probe = buf.indexOf('endstream', streamStart + declaredLen)
-          if (probe !== -1 && probe - (streamStart + declaredLen) <= 8) { endStreamPos = probe; streamEnd = streamStart + declaredLen }
+        if (!noEndstreamFound && declaredLen !== null && declaredLen >= 0 && streamStart + declaredLen <= scanLimit) {
+          const probeStart = streamStart + declaredLen
+          const probeEnd = Math.min(scanLimit, probeStart + 17)
+          const relProbe = scanBuf.subarray(probeStart, probeEnd).indexOf('endstream')
+          if (relProbe !== -1 && relProbe <= 8) { endStreamPos = probeStart + relProbe; streamEnd = probeStart }
         }
-        if (endStreamPos === -1) { endStreamPos = buf.indexOf('endstream', streamStart); if (endStreamPos !== -1) streamEnd = endStreamPos }
-        if (endStreamPos !== -1) { const realEndObj = buf.indexOf('endobj', endStreamPos + 9); if (realEndObj !== -1) nextCursor = realEndObj + 6 }
+        if (endStreamPos === -1 && !noEndstreamFound) {
+          if (cachedEndstreamPos === -2 || cachedEndstreamPos < streamStart) {
+            cachedEndstreamPos = scanBuf.indexOf('endstream', streamStart)
+          }
+          if (cachedEndstreamPos === -1) {
+            noEndstreamFound = true
+          } else {
+            endStreamPos = cachedEndstreamPos
+            streamEnd = endStreamPos
+          }
+        }
+        if (endStreamPos !== -1) {
+          const realEndObj = scanBuf.indexOf('endobj', endStreamPos + 9)
+          nextCursor = realEndObj !== -1 ? realEndObj + 6 : endStreamPos + 9
+        }
       }
     }
-    if (!dict) dict = buf.toString('latin1', cursor, Math.min(endObjPos, cursor + MAX_DICT_BYTES))
+    if (!dict) dict = scanBuf.toString('latin1', cursor, Math.min(endObjPos, cursor + MAX_DICT_BYTES))
     const meta: PdfObjectMeta = { objNum, dict, streamStart, streamEnd, isFlate: findTokenPos(dict, '/FlateDecode', 0) !== -1 }
     objects.set(objNum, meta)
     order.push(meta)
@@ -182,6 +201,8 @@ export function inspectPdfMetrics(pdfBytes: Uint8Array, options: InspectPdfMetri
   }
   const fallbackBox = [...pagesNodes.values()].find((p) => p.box)?.box ?? null
   let totalInflated = 0
+  let totalAnalyzedBytes = 0
+  const streamAnalysisCache = new Map<number, { bytes: number; hasText: boolean; hasGraphics: boolean }>()
   const stats = pageObjs.map((page, idx) => {
     const parentNum = parseIndirectRef(page.dict, '/Parent')
     const box = parseBox(page.dict, '/CropBox') ?? parseBox(page.dict, '/MediaBox') ?? (parentNum ? pagesNodes.get(parentNum)?.box : null) ?? fallbackBox
@@ -190,26 +211,53 @@ export function inspectPdfMetrics(pdfBytes: Uint8Array, options: InspectPdfMetri
     const heightPt = box ? (rot === 90 || rot === 270 ? box.widthPt : box.heightPt) : null
     const orient: 'portrait' | 'landscape' | 'square' | 'unknown' =
       widthPt && heightPt ? (widthPt > heightPt * 1.05 ? 'landscape' : heightPt > widthPt * 1.05 ? 'portrait' : 'square') : 'unknown'
-    const refs = parseContentsRefs(page.dict)
+    const uniqueRefs = [...new Set(parseContentsRefs(page.dict))].slice(0, MAX_REFS_PER_PAGE)
     let bytes = 0, hasText = false, hasGraphics = false
-    for (const ref of refs) {
+    for (const ref of uniqueRefs) {
+      const cached = streamAnalysisCache.get(ref)
+      if (cached) {
+        bytes += cached.bytes
+        if (cached.hasText) hasText = true
+        if (cached.hasGraphics) hasGraphics = true
+        continue
+      }
       const s = objects.get(ref)
       if (!s || s.streamStart < 0 || s.streamEnd <= s.streamStart) continue
       const raw = buf.subarray(s.streamStart, Math.min(s.streamEnd, s.streamStart + MAX_STREAM_INSPECT_BYTES))
+      const analyzeBudget = MAX_TOTAL_ANALYZE_BYTES - totalAnalyzedBytes
+      if (analyzeBudget <= 0) {
+        warnings.add('pdf_analysis_budget_exceeded')
+        const fallback = { bytes: raw.byteLength, hasText: false, hasGraphics: true }
+        streamAnalysisCache.set(ref, fallback)
+        bytes += fallback.bytes; hasGraphics = true
+        continue
+      }
       let decoded = raw
       if (s.isFlate) {
-        const budget = MAX_TOTAL_INFLATE_BYTES - totalInflated
+        const inflateBudget = Math.min(MAX_TOTAL_INFLATE_BYTES - totalInflated, analyzeBudget)
         try {
-          if (budget <= 0) throw new Error('budget')
-          decoded = inflateSync(raw, { maxOutputLength: Math.min(MAX_STREAM_INSPECT_BYTES, budget) })
+          if (inflateBudget <= 0) throw new Error('budget')
+          decoded = inflateSync(raw, { maxOutputLength: Math.min(MAX_STREAM_INSPECT_BYTES, inflateBudget) })
           totalInflated += decoded.byteLength
-        } catch { bytes += raw.byteLength; hasGraphics = true; continue }
+        } catch {
+          const fallback = { bytes: raw.byteLength, hasText: false, hasGraphics: true }
+          streamAnalysisCache.set(ref, fallback)
+          bytes += fallback.bytes; hasGraphics = true
+          continue
+        }
+      } else if (decoded.byteLength > analyzeBudget) {
+        warnings.add('pdf_analysis_budget_exceeded')
+        decoded = decoded.subarray(0, analyzeBudget)
       }
-      bytes += decoded.byteLength
+      totalAnalyzedBytes += decoded.byteLength
       const a = analyzeContentStream(decoded.toString('latin1'))
-      if (a.hasText) hasText = true; if (a.hasGraphics) hasGraphics = true
+      const result = { bytes: decoded.byteLength, hasText: a.hasText, hasGraphics: a.hasGraphics }
+      streamAnalysisCache.set(ref, result)
+      bytes += result.bytes
+      if (result.hasText) hasText = true
+      if (result.hasGraphics) hasGraphics = true
     }
-    return { pageNum: idx + 1, bytes, empty: refs.length === 0 || bytes === 0 || (!hasText && !hasGraphics && bytes < 120), widthPt, heightPt, orient }
+    return { pageNum: idx + 1, bytes, empty: uniqueRefs.length === 0 || bytes === 0 || (!hasText && !hasGraphics && bytes < 120), widthPt, heightPt, orient }
   })
   const pageCount = stats.length > 0 ? stats.length : Math.max(0, ...[...pagesNodes.values()].map((p) => p.count ?? 0))
   if (pageCount === 0) warnings.add('zero_pages_detected')

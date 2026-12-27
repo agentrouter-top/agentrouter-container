@@ -22,11 +22,14 @@ import {
   validateAudioMagicBytes,
 } from './audio-magic.ts'
 import {
+  buildMeetingDurationCapError,
   getProjectTotalUsedBytes,
   logMeetingTelemetry,
   mapMeetingBookmark,
   mapMeetingChunkSummary,
   mapMeetingSessionSummary,
+  pauseSessionForEntitlementCapTx,
+  querySessionCumulativeAudioSecondsTx,
   signMeetingImportToken,
   verifyMeetingImportToken,
 } from './meetings-helpers.ts'
@@ -66,6 +69,7 @@ export async function ingestMeetingChunk(
     filename?: string
     mimeType?: string
     maxProjectStorageBytes?: number
+    entitlementMaxMinutes?: number
   },
 ): Promise<{
   chunk: MeetingChunkSummary
@@ -79,15 +83,9 @@ export async function ingestMeetingChunk(
   }
   const idemKey = input.idempotencyKey.trim()
   if (!idemKey || !SAFE_IDEM_KEY_RE.test(idemKey)) {
-    throw new HttpError(
-      400,
-      'missing_idempotency_key',
-      'Valid X-Idempotency-Key header is required for chunk upload',
-    )
+    throw new HttpError(400, 'missing_idempotency_key', 'Valid X-Idempotency-Key header is required for chunk upload')
   }
-  if (!input.bytes || input.bytes.byteLength === 0) {
-    throw new HttpError(400, 'empty_audio', 'Audio chunk cannot be empty')
-  }
+  if (!input.bytes || input.bytes.byteLength === 0) throw new HttpError(400, 'empty_audio', 'Audio chunk cannot be empty')
 
   const project = await host.assertProjectActive(projectId, expectedAccess)
   const cfg = host.getConfig()
@@ -97,37 +95,21 @@ export async function ingestMeetingChunk(
     [sessionId, project.id],
   )
   const preSession = preSessionRes.rows[0]
-  if (!preSession) {
-    throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
-  }
+  if (!preSession) throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
   const sourceKind = String(preSession.source_kind)
   const preStatus = String(preSession.status)
   if (preStatus === 'cancelled' || preStatus === 'completed' || preStatus === 'handed_off') {
-    throw new HttpError(
-      409,
-      'meeting_closed',
-      `Meeting session ${sessionId} is ${preStatus} and no longer accepts audio chunks`,
-    )
+    throw new HttpError(409, 'meeting_closed', `Meeting session ${sessionId} is ${preStatus} and no longer accepts audio chunks`)
   }
 
-  const maxBytes =
-    sourceKind === 'live_recording' ? cfg.liveCapture.maxChunkBytes : cfg.fileImport.maxFileBytes
+  const maxBytes = sourceKind === 'live_recording' ? cfg.liveCapture.maxChunkBytes : cfg.fileImport.maxFileBytes
   if (input.bytes.byteLength > maxBytes) {
-    throw new HttpError(
-      413,
-      'payload_too_large',
-      `Audio payload exceeds maximum allowed size (${maxBytes} bytes)`,
-      { maxBytes },
-    )
+    throw new HttpError(413, 'payload_too_large', `Audio payload exceeds maximum allowed size (${maxBytes} bytes)`, { maxBytes })
   }
 
   const actualSha256 = createHash('sha256').update(input.bytes).digest('hex')
   if (input.expectedSha256 && input.expectedSha256.trim().toLowerCase() !== actualSha256) {
-    throw new HttpError(
-      400,
-      'sha256_mismatch',
-      'Uploaded audio chunk SHA-256 does not match X-Chunk-Sha256 header',
-    )
+    throw new HttpError(400, 'sha256_mismatch', 'Uploaded audio chunk SHA-256 does not match X-Chunk-Sha256 header')
   }
 
   // Fast idempotency / conflict check before storage write
@@ -208,11 +190,12 @@ export async function ingestMeetingChunk(
   })
 
   let txOutcome: {
-    chunk: MeetingChunkSummary
+    chunk: MeetingChunkSummary | null
     session: MeetingSessionSummary
     deduplicated: boolean
     shouldNudge: boolean
     releaseLeaseDispatchId: string | null
+    capExceeded?: { maxMinutes: number; actualAudioSeconds: number; attemptedSec: number }
   }
 
   try {
@@ -225,46 +208,22 @@ export async function ingestMeetingChunk(
         [sessionId, project.id],
       )
       const sRow = sRes.rows[0]
-      if (!sRow) {
-        throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
-      }
+      if (!sRow) throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
       const lockedStatus = String(sRow.status)
-      if (
-        lockedStatus === 'cancelled' ||
-        lockedStatus === 'completed' ||
-        lockedStatus === 'handed_off'
-      ) {
-        throw new HttpError(
-          409,
-          'meeting_closed',
-          `Meeting session ${sessionId} is ${lockedStatus} and no longer accepts audio chunks`,
-        )
+      if (lockedStatus === 'cancelled' || lockedStatus === 'completed' || lockedStatus === 'handed_off') {
+        throw new HttpError(409, 'meeting_closed', `Meeting session ${sessionId} is ${lockedStatus} and no longer accepts audio chunks`)
       }
 
       const dupRes = await client.query(
-        `SELECT * FROM meeting_audio_chunks
-         WHERE session_id = $1 AND (seq = $2 OR idempotency_key = $3)
-         LIMIT 2`,
+        `SELECT * FROM meeting_audio_chunks WHERE session_id = $1 AND (seq = $2 OR idempotency_key = $3) LIMIT 2`,
         [sessionId, seq, idemKey],
       )
       if (dupRes.rows.length > 0) {
-        const matched = dupRes.rows.find(
-          (r) => Number(r.seq) === seq && String(r.idempotency_key) === idemKey,
-        )
+        const matched = dupRes.rows.find((r) => Number(r.seq) === seq && String(r.idempotency_key) === idemKey)
         if (matched && String(matched.sha256).toLowerCase() === actualSha256) {
-          return {
-            chunk: mapMeetingChunkSummary(matched),
-            session: mapMeetingSessionSummary(sRow),
-            deduplicated: true,
-            shouldNudge: false,
-            releaseLeaseDispatchId: null,
-          }
+          return { chunk: mapMeetingChunkSummary(matched), session: mapMeetingSessionSummary(sRow), deduplicated: true, shouldNudge: false, releaseLeaseDispatchId: null }
         }
-        throw new HttpError(
-          409,
-          'chunk_conflict',
-          `Chunk seq=${seq} already exists with different payload or idempotency key`,
-        )
+        throw new HttpError(409, 'chunk_conflict', `Chunk seq=${seq} already exists with different payload or idempotency key`)
       }
 
       if (Number.isFinite(maxStorage) && maxStorage > 0) {
@@ -274,8 +233,21 @@ export async function ingestMeetingChunk(
         }
       }
 
-      const prevDurSec = Number(sRow.actual_audio_seconds ?? 0)
-      if (prevDurSec + resolvedDurationMs / 1000 > cfg.liveCapture.maxSessionDurationSec + 60) {
+      const prevDurSec = await querySessionCumulativeAudioSecondsTx(client, sessionId, sRow.actual_audio_seconds)
+      const chunkDurSec = resolvedDurationMs / 1000
+      const capMin = input.entitlementMaxMinutes && input.entitlementMaxMinutes > 0 ? Math.floor(input.entitlementMaxMinutes) : 0
+      if (capMin > 0 && (prevDurSec >= capMin * 60 || (chunkDurSec > 0 && prevDurSec + chunkDurSec > capMin * 60))) {
+        const paused = await pauseSessionForEntitlementCapTx(client, sessionId, prevDurSec)
+        return {
+          chunk: null,
+          session: paused.row ? mapMeetingSessionSummary(paused.row) : mapMeetingSessionSummary(sRow),
+          deduplicated: false,
+          shouldNudge: false,
+          releaseLeaseDispatchId: paused.releaseLeaseDispatchId,
+          capExceeded: { maxMinutes: capMin, actualAudioSeconds: prevDurSec, attemptedSec: prevDurSec + chunkDurSec },
+        }
+      }
+      if (prevDurSec + chunkDurSec > cfg.liveCapture.maxSessionDurationSec + 60) {
         throw new HttpError(
           400,
           'session_duration_limit_exceeded',
@@ -381,18 +353,28 @@ export async function ingestMeetingChunk(
       .catch(() => {})
   }
 
+  if (txOutcome.capExceeded) {
+    await ctx.storage.deleteStoredFile(stored.storageRelPath).catch(() => {})
+    host.emitSessionUpdated(txOutcome.session)
+    throw buildMeetingDurationCapError(
+      txOutcome.capExceeded.maxMinutes,
+      txOutcome.capExceeded.actualAudioSeconds,
+      txOutcome.capExceeded.attemptedSec,
+    )
+  }
+
   if (txOutcome.deduplicated) {
     // Delete our speculative duplicate blob while keeping the committed chunk intact
     await ctx.storage.deleteStoredFile(stored.storageRelPath).catch(() => {})
   } else {
     host.emitSessionUpdated(txOutcome.session)
-    if (txOutcome.chunk.isSilent) {
+    if (txOutcome.chunk!.isSilent) {
       host.emitChunkTranscribed({
         projectId: project.id,
         sessionId,
         seq,
-        offsetMs: txOutcome.chunk.offsetMs,
-        durationMs: txOutcome.chunk.durationMs,
+        offsetMs: txOutcome.chunk!.offsetMs,
+        durationMs: txOutcome.chunk!.durationMs,
         isSilent: true,
         segments: [],
         transcribedChunkCount: txOutcome.session.transcribedChunkCount,
@@ -407,13 +389,13 @@ export async function ingestMeetingChunk(
       bytes: stored.bytes,
       durationMs: resolvedDurationMs,
       isSilent: isSilentLiveChunk,
-      status: txOutcome.chunk.status,
+      status: txOutcome.chunk!.status,
     })
     if (txOutcome.shouldNudge) host.nudgeWorker()
   }
 
   return {
-    chunk: txOutcome.chunk,
+    chunk: txOutcome.chunk!,
     session: txOutcome.session,
     deduplicated: txOutcome.deduplicated,
   }
@@ -532,7 +514,7 @@ export async function completeMeetingImportPresign(
   sessionId: string,
   expectedAccess: string | ProjectAccessContext,
   rawBody: unknown,
-  options: { sessionSecret: string; maxProjectStorageBytes?: number },
+  options: { sessionSecret: string; maxProjectStorageBytes?: number; entitlementMaxMinutes?: number },
 ): Promise<{ chunk: MeetingChunkSummary; session: MeetingSessionDetail }> {
   const { ctx } = host
   await ensureMeetingsSchema(ctx.pool)
@@ -633,9 +615,14 @@ export async function completeMeetingImportPresign(
   const idemKey = body.idempotencyKey?.trim() || `import:${sessionId}:0:${sha256.slice(0, 16)}`
   const chunkId = `mck_${randomUUID().replace(/-/g, '').slice(0, 12)}`
 
-  let chunk: MeetingChunkSummary
+  let importTxRes: {
+    chunk: MeetingChunkSummary | null
+    pausedSession?: MeetingSessionSummary
+    releaseLeaseDispatchId?: string | null
+    capExceeded?: { maxMinutes: number; actualAudioSeconds: number; attemptedSec: number }
+  }
   try {
-    chunk = await withTransaction(ctx.pool, async (client) => {
+    importTxRes = await withTransaction(ctx.pool, async (client) => {
       if (Number.isFinite(maxStorage) && maxStorage > 0) {
         await client.query(`SELECT id FROM projects WHERE id = $1 FOR UPDATE`, [project.id])
       }
@@ -644,20 +631,26 @@ export async function completeMeetingImportPresign(
         [sessionId, project.id],
       )
       const sRow = sRes.rows[0]
-      if (!sRow) {
-        throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
-      }
+      if (!sRow) throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
       if (String(sRow.status) !== 'uploading') {
-        throw new HttpError(
-          409,
-          'invalid_meeting_state',
-          `Meeting session ${sessionId} is ${String(sRow.status)} and cannot complete presigned import`,
-        )
+        throw new HttpError(409, 'invalid_meeting_state', `Meeting session ${sessionId} is ${String(sRow.status)} and cannot complete presigned import`)
       }
       if (Number.isFinite(maxStorage) && maxStorage > 0) {
         const usedInsideTx = await getProjectTotalUsedBytes(client, project.id)
         if (usedInsideTx + fileBytes.byteLength > maxStorage) {
           throw new HttpError(413, 'project_storage_quota_exceeded', '项目存储空间已达到上限')
+        }
+      }
+      const prevDurSec = await querySessionCumulativeAudioSecondsTx(client, sessionId, sRow.actual_audio_seconds)
+      const capMin = options.entitlementMaxMinutes && options.entitlementMaxMinutes > 0 ? Math.floor(options.entitlementMaxMinutes) : 0
+      const durSec = durationMs / 1000
+      if (capMin > 0 && (prevDurSec >= capMin * 60 || (durSec > 0 && prevDurSec + durSec > capMin * 60))) {
+        const paused = await pauseSessionForEntitlementCapTx(client, sessionId, prevDurSec)
+        return {
+          chunk: null,
+          pausedSession: paused.row ? mapMeetingSessionSummary(paused.row) : mapMeetingSessionSummary(sRow),
+          releaseLeaseDispatchId: paused.releaseLeaseDispatchId,
+          capExceeded: { maxMinutes: capMin, actualAudioSeconds: prevDurSec, attemptedSec: prevDurSec + durSec },
         }
       }
       const asrPaused =
@@ -669,43 +662,27 @@ export async function completeMeetingImportPresign(
            id, session_id, project_id, seq, idempotency_key, storage_rel_path,
            mime_type, bytes, sha256, duration_ms, offset_ms, sample_rate, channels,
            status, created_at, updated_at
-         ) VALUES (
-           $1, $2, $3, 0, $4, $5,
-           $6, $7, $8, $9, 0, $10, $11,
-           $12, NOW(), NOW()
-         )
+         ) VALUES ($1, $2, $3, 0, $4, $5, $6, $7, $8, $9, 0, $10, $11, $12, NOW(), NOW())
          ON CONFLICT (session_id, seq) DO UPDATE SET updated_at = NOW()
          RETURNING *`,
         [
-          chunkId,
-          sessionId,
-          project.id,
-          idemKey,
-          claims.key,
-          magic.mimeType,
-          fileBytes.byteLength,
-          sha256,
-          durationMs,
-          magic.wavInfo?.sampleRate ?? null,
-          magic.wavInfo?.channels ?? null,
+          chunkId, sessionId, project.id, idemKey, claims.key, magic.mimeType, fileBytes.byteLength,
+          sha256, durationMs, magic.wavInfo?.sampleRate ?? null, magic.wavInfo?.channels ?? null,
           asrPaused ? 'uploaded' : 'queued',
         ],
       )
 
       await client.query(
         `UPDATE meeting_sessions
-         SET status = 'finalizing',
-             source_filename = COALESCE(source_filename, $2),
-             source_mime_type = $3,
-             chunk_count = GREATEST(chunk_count, 1),
+         SET status = 'finalizing', source_filename = COALESCE(source_filename, $2),
+             source_mime_type = $3, chunk_count = GREATEST(chunk_count, 1),
              actual_audio_seconds = GREATEST(actual_audio_seconds, $4),
              auto_handoff_on_finalize = COALESCE($5, auto_handoff_on_finalize),
-             ended_at = COALESCE(ended_at, NOW()),
-             updated_at = NOW()
+             ended_at = COALESCE(ended_at, NOW()), updated_at = NOW()
          WHERE id = $1`,
-        [sessionId, claims.filename, magic.mimeType, durationMs / 1000, body.autoHandoff ?? null],
+        [sessionId, claims.filename, magic.mimeType, durSec, body.autoHandoff ?? null],
       )
-      return mapMeetingChunkSummary(ins.rows[0]!)
+      return { chunk: mapMeetingChunkSummary(ins.rows[0]!) }
     })
   } catch (err) {
     const refRes = await ctx.pool
@@ -717,6 +694,20 @@ export async function completeMeetingImportPresign(
     throw err
   }
 
+  if (importTxRes.releaseLeaseDispatchId) {
+    await host.releaseWorkerDispatchLease(project.id, importTxRes.releaseLeaseDispatchId).catch(() => {})
+  }
+  if (importTxRes.capExceeded) {
+    await ctx.storage.deleteStoredFile(claims.key).catch(() => {})
+    if (importTxRes.pausedSession) host.emitSessionUpdated(importTxRes.pausedSession)
+    throw buildMeetingDurationCapError(
+      importTxRes.capExceeded.maxMinutes,
+      importTxRes.capExceeded.actualAudioSeconds,
+      importTxRes.capExceeded.attemptedSec,
+    )
+  }
+
+  const chunk = importTxRes.chunk!
   const detail = (await host.loadSessionDetail(project.id, sessionId))!
   host.emitSessionUpdated(detail)
   host.nudgeWorker()

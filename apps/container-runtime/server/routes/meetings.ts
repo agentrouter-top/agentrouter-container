@@ -365,15 +365,41 @@ export async function tryRouteProjectMeetings(
         return true
       }
     }
-    const result = await store.meetings.ingestChunk(projectId, sessionId, seq, access, {
-      ...payload,
-      maxProjectStorageBytes: config.maxProjectStorageBytes,
-    })
-    if (!result.deduplicated) {
-      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: payload.bytes.byteLength })
+    try {
+      const result = await store.meetings.ingestChunk(projectId, sessionId, seq, access, {
+        ...payload,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
+        entitlementMaxMinutes: capMin,
+      })
+      if (!result.deduplicated) {
+        await store.recordProjectTrafficAsync(projectId, { fileBytesIn: payload.bytes.byteLength })
+      }
+      sendJson(res, result.deduplicated ? 200 : 201, result)
+      return true
+    } catch (err) {
+      if (err instanceof HttpError && err.code === 'entitlement_required') {
+        const attemptedSec = Number(err.details?.attemptedDurationSec ?? 0)
+        const actualSec = Number(err.details?.actualAudioSeconds ?? 0)
+        const { resolved: capRes, decision: capDec } = await store.evaluateAccountEntitlement({
+          subject,
+          isGuest,
+          isExplicitOperator,
+          key: 'meetingCaptureMaxMinutes',
+          currentUsage: Math.max(capMin, Math.ceil(Math.max(attemptedSec, actualSec) / 60)),
+        })
+        const pausedSession = await store.meetings
+          .getSessionDetail(projectId, sessionId, access)
+          .catch(() => null)
+        sendMeetingEntitlementBlocked('meetingCaptureMaxMinutes', capRes, capDec, {
+          maxMinutes: capMin,
+          actualAudioSeconds: actualSec,
+          asrPausedReason: 'entitlement_duration_cap',
+          ...(pausedSession ? { session: pausedSession } : {}),
+        })
+        return true
+      }
+      throw err
     }
-    sendJson(res, result.deduplicated ? 200 : 201, result)
-    return true
   }
 
   // 5. POST /meetings/:sessionId/import-presign
@@ -432,19 +458,60 @@ export async function tryRouteProjectMeetings(
   if (method === 'POST' && completeMatch) {
     const sessionId = decodePathParam(completeMatch[1]!)
     const body = await readJsonBody(req, 64 * 1024)
-    const result = await store.meetings.completeImportPresign(projectId, sessionId, access, body, {
-      sessionSecret: config.sessionSecret,
-      maxProjectStorageBytes: config.maxProjectStorageBytes,
+    const { resolved: enabledRes, decision: enabledDec } = await store.evaluateAccountEntitlement({
+      subject,
+      isGuest,
+      isExplicitOperator,
+      key: 'meetingCaptureEnabled',
     })
-    await store.recordProjectTrafficAsync(projectId, { fileBytesIn: result.chunk.bytes })
-    sendJson(res, 201, {
-      chunk: result.chunk,
-      session: result.session,
-      segments: result.session.segments,
-      bookmarks: result.session.bookmarks,
-      chunks: result.session.chunks,
-    })
-    return true
+    if (!enabledDec.allowed) {
+      sendMeetingEntitlementBlocked('meetingCaptureEnabled', enabledRes, enabledDec)
+      return true
+    }
+    const capMinRaw = enabledRes.values.meetingCaptureMaxMinutes
+    const capMin =
+      !isExplicitOperator && typeof capMinRaw === 'number' && Number.isFinite(capMinRaw) && capMinRaw > 0
+        ? Math.floor(capMinRaw)
+        : 0
+    try {
+      const result = await store.meetings.completeImportPresign(projectId, sessionId, access, body, {
+        sessionSecret: config.sessionSecret,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
+        entitlementMaxMinutes: capMin,
+      })
+      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: result.chunk.bytes })
+      sendJson(res, 201, {
+        chunk: result.chunk,
+        session: result.session,
+        segments: result.session.segments,
+        bookmarks: result.session.bookmarks,
+        chunks: result.session.chunks,
+      })
+      return true
+    } catch (err) {
+      if (err instanceof HttpError && err.code === 'entitlement_required') {
+        const attemptedSec = Number(err.details?.attemptedDurationSec ?? 0)
+        const actualSec = Number(err.details?.actualAudioSeconds ?? 0)
+        const { resolved: capRes, decision: capDec } = await store.evaluateAccountEntitlement({
+          subject,
+          isGuest,
+          isExplicitOperator,
+          key: 'meetingCaptureMaxMinutes',
+          currentUsage: Math.max(capMin, Math.ceil(Math.max(attemptedSec, actualSec) / 60)),
+        })
+        const pausedSession = await store.meetings
+          .getSessionDetail(projectId, sessionId, access)
+          .catch(() => null)
+        sendMeetingEntitlementBlocked('meetingCaptureMaxMinutes', capRes, capDec, {
+          maxMinutes: capMin,
+          actualAudioSeconds: actualSec,
+          asrPausedReason: 'entitlement_duration_cap',
+          ...(pausedSession ? { session: pausedSession } : {}),
+        })
+        return true
+      }
+      throw err
+    }
   }
 
   // 7. POST /meetings/:sessionId/bookmarks
@@ -508,15 +575,56 @@ export async function tryRouteProjectMeetings(
   if (method === 'POST' && retryMatch) {
     const sessionId = decodePathParam(retryMatch[1]!)
     const body = await readJsonBody(req, 64 * 1024)
-    const result = await store.meetings.retrySession(projectId, sessionId, access, body)
-    sendJson(res, 200, {
-      session: result.session,
-      requeuedChunks: result.requeuedChunks,
-      segments: result.session.segments,
-      bookmarks: result.session.bookmarks,
-      chunks: result.session.chunks,
+    const { resolved: enabledRes, decision: enabledDec } = await store.evaluateAccountEntitlement({
+      subject,
+      isGuest,
+      isExplicitOperator,
+      key: 'meetingCaptureEnabled',
     })
-    return true
+    if (!enabledDec.allowed) {
+      sendMeetingEntitlementBlocked('meetingCaptureEnabled', enabledRes, enabledDec)
+      return true
+    }
+    const capMinRaw = enabledRes.values.meetingCaptureMaxMinutes
+    const capMin =
+      !isExplicitOperator && typeof capMinRaw === 'number' && Number.isFinite(capMinRaw) && capMinRaw > 0
+        ? Math.floor(capMinRaw)
+        : 0
+    try {
+      const result = await store.meetings.retrySession(projectId, sessionId, access, body, {
+        entitlementMaxMinutes: capMin,
+      })
+      sendJson(res, 200, {
+        session: result.session,
+        requeuedChunks: result.requeuedChunks,
+        segments: result.session.segments,
+        bookmarks: result.session.bookmarks,
+        chunks: result.session.chunks,
+      })
+      return true
+    } catch (err) {
+      if (err instanceof HttpError && err.code === 'entitlement_required') {
+        const actualSec = Number(err.details?.actualAudioSeconds ?? 0)
+        const { resolved: capRes, decision: capDec } = await store.evaluateAccountEntitlement({
+          subject,
+          isGuest,
+          isExplicitOperator,
+          key: 'meetingCaptureMaxMinutes',
+          currentUsage: Math.max(capMin, Math.ceil(actualSec / 60)),
+        })
+        const pausedSession = await store.meetings
+          .getSessionDetail(projectId, sessionId, access)
+          .catch(() => null)
+        sendMeetingEntitlementBlocked('meetingCaptureMaxMinutes', capRes, capDec, {
+          maxMinutes: capMin,
+          actualAudioSeconds: actualSec,
+          asrPausedReason: 'entitlement_duration_cap',
+          ...(pausedSession ? { session: pausedSession } : {}),
+        })
+        return true
+      }
+      throw err
+    }
   }
 
   // 12. GET / PATCH / DELETE /meetings/:sessionId

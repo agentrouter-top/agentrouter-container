@@ -235,6 +235,7 @@ describe('agent-bridge watch unit helpers', () => {
       reqBase,
     )
     expect(agyTurn1.command).toBe('agy')
+    // Guard against agy 1.6.4 EXIT 1: `--effort` MUST NOT be passed with display/suffixed models!
     expect(agyTurn1.args).toEqual([
       '-p',
       'Short prompt',
@@ -245,11 +246,16 @@ describe('agent-bridge watch unit helpers', () => {
       'stream-json',
       '--model',
       'Gemini Neon (High)',
-      '--effort',
-      'high',
       '--add-dir',
       '/tmp/ar-work/prj_abc',
     ])
+
+    const agyBaseSlug = buildRunnerCommand(
+      makeBaseWatchConfig({ runner: 'agy', model: 'gemini-4-neon', effort: 'high' }),
+      reqBase,
+    )
+    expect(agyBaseSlug.args).toContain('--effort')
+    expect(agyBaseSlug.args[agyBaseSlug.args.indexOf('--effort') + 1]).toBe('high')
 
     const agyResume = buildRunnerCommand(
       makeBaseWatchConfig({ runner: 'agy', agySkipPermissions: false }),
@@ -991,9 +997,16 @@ describe('agent-bridge Dual-Lane Frontdesk + Background Studio Worker & SSE arch
 
     const workerCmd = buildRunnerCommand(cfg, { ...reqBase, lane: 'worker', conversationId: 'conv_wk_9' })
     expect(workerCmd.args).toContain('Gemini Neon (High)')
-    expect(workerCmd.args).toContain('--effort')
-    expect(workerCmd.args).toContain('high')
+    expect(workerCmd.args).not.toContain('--effort')
     expect(workerCmd.env.AR_WATCH_LANE).toBe('worker')
+
+    const baseSlugWorkerCmd = buildRunnerCommand(
+      makeBaseWatchConfig({ runner: 'agy', workerModel: 'gemini-4-neon', effort: 'high' }),
+      { ...reqBase, lane: 'worker', conversationId: 'conv_wk_9' },
+    )
+    expect(baseSlugWorkerCmd.args).toContain('gemini-4-neon')
+    expect(baseSlugWorkerCmd.args).toContain('--effort')
+    expect(baseSlugWorkerCmd.args).toContain('high')
 
     // Studio dispatch parser normalizes unknown task types safely and rejects empty summaries
     expect(parseStudioDispatchContent('{"taskType":"draft","summary":"Build v1.0"}')).toMatchObject({

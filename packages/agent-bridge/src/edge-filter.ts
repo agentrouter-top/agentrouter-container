@@ -79,6 +79,26 @@ export interface SanitizeEdgeTextOptions {
  * - Strips forbidden internal jargon (`沙箱`, `本单文件`, `应用项目`, `中控台`, `应用存储资源`, `可选执行沙箱`, `执行沙箱`)
  * - Strips raw tool output markers
  */
+const EDGE_INTERNAL_XML_TAG_NAMES = [
+  'think',
+  'thought',
+  'workspace_hint',
+  'directory_index',
+  'meeting_handoff_hint',
+  'dual_pool_notice',
+  'entitlement_notice',
+  'office_verify_result',
+  'agent_mesh_message',
+  'external_ingest_hint',
+] as const
+const EDGE_INTERNAL_XML_PAIR_REGEXES: readonly RegExp[] = EDGE_INTERNAL_XML_TAG_NAMES.map(
+  (tag) => new RegExp(`<${tag}\\b[^>]*>(?:(?!<\\/?${tag}\\b)[\\s\\S])*?<\\/${tag}\\s*>`, 'gi'),
+)
+const EDGE_INTERNAL_XML_TAG_GROUP = EDGE_INTERNAL_XML_TAG_NAMES.join('|')
+const EDGE_INTERNAL_XML_UNCLOSED_RE = new RegExp(`<(?:${EDGE_INTERNAL_XML_TAG_GROUP})\\b[^>]*>[\\s\\S]*$`, 'gi')
+const EDGE_INTERNAL_XML_STRAY_RE = new RegExp(`<\\/?(?:${EDGE_INTERNAL_XML_TAG_GROUP})\\b[^>]*>`, 'gi')
+const EDGE_INTERNAL_XML_TRUNCATED_RE = new RegExp(`<\\/?(?:${EDGE_INTERNAL_XML_TAG_GROUP})\\b[^>]*$`, 'gi')
+
 export function sanitizeEdgeText(
   raw: string | null | undefined,
   options: SanitizeEdgeTextOptions = {},
@@ -86,42 +106,22 @@ export function sanitizeEdgeText(
   if (!raw) return ''
   let text = String(raw)
 
-  // 1. Iteratively strip nested <think>, <thought>, <workspace_hint>, <directory_index>, <dual_pool_notice>, and <entitlement_notice> blocks from innermost out
+  // 1. Iteratively strip all unified internal XML blocks from innermost out
   let prevText: string
   do {
     prevText = text
-    text = text.replace(/<think\b[^>]*>(?:(?!<\/?think\b)[\s\S])*?<\/think\s*>/gi, ' ')
-    text = text.replace(/<thought\b[^>]*>(?:(?!<\/?thought\b)[\s\S])*?<\/thought\s*>/gi, ' ')
-    text = text.replace(
-      /<workspace_hint\b[^>]*>(?:(?!<\/?workspace_hint\b)[\s\S])*?<\/workspace_hint\s*>/gi,
-      ' ',
-    )
-    text = text.replace(
-      /<directory_index\b[^>]*>(?:(?!<\/?directory_index\b)[\s\S])*?<\/directory_index\s*>/gi,
-      ' ',
-    )
-    text = text.replace(
-      /<dual_pool_notice\b[^>]*>(?:(?!<\/?dual_pool_notice\b)[\s\S])*?<\/dual_pool_notice\s*>/gi,
-      ' ',
-    )
-    text = text.replace(
-      /<entitlement_notice\b[^>]*>(?:(?!<\/?entitlement_notice\b)[\s\S])*?<\/entitlement_notice\s*>/gi,
-      ' ',
-    )
+    for (const pairRe of EDGE_INTERNAL_XML_PAIR_REGEXES) {
+      pairRe.lastIndex = 0
+      text = text.replace(pairRe, ' ')
+    }
   } while (text !== prevText)
   // Strip any remaining unclosed opening block, stray closing/opening tags, or truncated tag without `>`
-  text = text.replace(
-    /<(?:think|thought|workspace_hint|directory_index|dual_pool_notice|entitlement_notice)\b[^>]*>[\s\S]*$/gi,
-    ' ',
-  )
-  text = text.replace(
-    /<\/?(?:think|thought|workspace_hint|directory_index|dual_pool_notice|entitlement_notice)\b[^>]*>/gi,
-    ' ',
-  )
-  text = text.replace(
-    /<\/?(?:think|thought|workspace_hint|directory_index|dual_pool_notice|entitlement_notice)\b[^>]*$/gi,
-    ' ',
-  )
+  EDGE_INTERNAL_XML_UNCLOSED_RE.lastIndex = 0
+  text = text.replace(EDGE_INTERNAL_XML_UNCLOSED_RE, ' ')
+  EDGE_INTERNAL_XML_STRAY_RE.lastIndex = 0
+  text = text.replace(EDGE_INTERNAL_XML_STRAY_RE, ' ')
+  EDGE_INTERNAL_XML_TRUNCATED_RE.lastIndex = 0
+  text = text.replace(EDGE_INTERNAL_XML_TRUNCATED_RE, ' ')
 
   // 2. Redact secrets & tokens
   text = redactSecrets(text, options.secrets)

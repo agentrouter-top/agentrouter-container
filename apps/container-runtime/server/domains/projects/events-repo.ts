@@ -26,7 +26,9 @@ import {
 } from '../shared/types.ts'
 import {
   buildManualReleaseEventFilter,
+  isLiveTeamBoardSseEvent,
   queryCompactedHydrationEvents,
+  shouldHideLiveTeamBoardEvents,
 } from './event-hydration.ts'
 
 export class EventsDomain {
@@ -69,6 +71,9 @@ export class EventsDomain {
     if (shouldHideWorkingArea(project, options.expectedSubject) && events.length > 0) {
       const filter = await buildManualReleaseEventFilter(this.ctx.pool, projectId)
       events = events.filter(filter)
+    }
+    if (shouldHideLiveTeamBoardEvents(project, options.expectedSubject) && events.length > 0) {
+      events = events.filter((evt) => !isLiveTeamBoardSseEvent(evt))
     }
 
     return { projectId, events, lastSeq, hasMore }

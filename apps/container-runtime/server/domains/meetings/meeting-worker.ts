@@ -194,8 +194,9 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
 
   async function checkBudgetAndLeaseBeforeAsr(
     sessionRow: Record<string, unknown>,
-    chunkId: string,
+    chunkRow: Record<string, unknown>,
   ): Promise<{ allowed: boolean; effectiveLane: string }> {
+    const chunkId = String(chunkRow.id)
     const sessionId = String(sessionRow.id)
     const projectId = String(sessionRow.project_id)
     const charged = Number(sessionRow.charged_credits ?? 0)
@@ -204,6 +205,69 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
     const dispatchId = sessionRow.lane_lease_dispatch_id
       ? String(sessionRow.lane_lease_dispatch_id)
       : `mtg:${sessionId}`
+
+    const subject = String(sessionRow.subject ?? '')
+    if (subject && typeof store.evaluateAccountEntitlement === 'function') {
+      const isGuest =
+        subject.startsWith('gst_') &&
+        (typeof store.hasCustomerAccount !== 'function' ||
+          !(await store.hasCustomerAccount(subject)))
+      const isExplicitOperator =
+        !isGuest &&
+        !subject.startsWith('gst_') &&
+        Array.isArray(store.operatorSubjects) &&
+        store.operatorSubjects.includes(subject)
+      const { resolved, decision } = await store.evaluateAccountEntitlement({
+        subject,
+        isGuest,
+        isExplicitOperator,
+        key: 'meetingCaptureEnabled',
+      })
+      if (!decision.allowed) {
+        await pauseSessionAsr(sessionId, projectId, chunkId, 'entitlement_duration_cap', dispatchId)
+        logMeetingTelemetry('meeting_asr_paused', {
+          projectId,
+          sessionId,
+          reason: 'entitlement_duration_cap',
+          entitlementKey: 'meetingCaptureEnabled',
+        })
+        return { allowed: false, effectiveLane }
+      }
+      const capMinRaw = resolved.values.meetingCaptureMaxMinutes
+      const capMin =
+        !isExplicitOperator &&
+        typeof capMinRaw === 'number' &&
+        Number.isFinite(capMinRaw) &&
+        capMinRaw > 0
+          ? Math.floor(capMinRaw)
+          : 0
+      if (capMin > 0) {
+        const capSec = capMin * 60
+        const priorRes = await pool.query(
+          `SELECT COALESCE(SUM(
+             CASE WHEN id = $2 THEN 0
+                  ELSE GREATEST(COALESCE(asr_duration_sec, 0), COALESCE(duration_ms, 0) / 1000.0)
+             END
+           ), 0)::float8 AS prior_sec
+           FROM meeting_audio_chunks
+           WHERE session_id = $1 AND status = 'transcribed'`,
+          [sessionId, chunkId],
+        )
+        const transcribedPriorSec = Number(priorRes.rows[0]?.prior_sec ?? 0)
+        const chunkKnownSec = Number(chunkRow.duration_ms ?? 0) / 1000
+        if (transcribedPriorSec >= capSec || transcribedPriorSec + chunkKnownSec > capSec) {
+          await pauseSessionAsr(sessionId, projectId, chunkId, 'entitlement_duration_cap', dispatchId)
+          logMeetingTelemetry('meeting_asr_paused', {
+            projectId,
+            sessionId,
+            reason: 'entitlement_duration_cap',
+            transcribedPriorSec,
+            capSec,
+          })
+          return { allowed: false, effectiveLane }
+        }
+      }
+    }
 
     if (charged >= ceiling) {
       await pauseSessionAsr(sessionId, projectId, chunkId, 'budget_ceiling', dispatchId)
@@ -375,8 +439,16 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
              ),
              charged_credits = charged_credits + $2,
              billable_tokens_total = billable_tokens_total + $3,
-             actual_audio_seconds = GREATEST(actual_audio_seconds, $4),
-             speaker_map_json = $5::jsonb,
+             actual_audio_seconds = GREATEST(
+               actual_audio_seconds,
+               COALESCE(
+                 (SELECT SUM(GREATEST(COALESCE(asr_duration_sec, 0), COALESCE(duration_ms, 0) / 1000.0))
+                  FROM meeting_audio_chunks
+                  WHERE session_id = $1),
+                 0
+               )
+             ),
+             speaker_map_json = $4::jsonb,
              updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
@@ -384,7 +456,6 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
           params.sessionId,
           params.chargedCredits,
           params.billableTokens,
-          params.asrDurationSec,
           JSON.stringify(params.speakerMap),
         ],
       )
@@ -416,7 +487,7 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
     const sessionRow = sRes.rows[0]
     if (!sessionRow || String(sessionRow.status) === 'cancelled') return
 
-    const gate = await checkBudgetAndLeaseBeforeAsr(sessionRow, chunkId)
+    const gate = await checkBudgetAndLeaseBeforeAsr(sessionRow, chunkRow)
     if (!gate.allowed) return
 
     const startedAtMs = Date.now()

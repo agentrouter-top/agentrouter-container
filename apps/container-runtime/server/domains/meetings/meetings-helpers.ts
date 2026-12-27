@@ -421,6 +421,82 @@ export async function assertValidTargetDeliverableFileId(
 }
 
 /**
+ * Authoritative cumulative audio duration (seconds) across all recorded/transcribed chunks of a session.
+ */
+export async function querySessionCumulativeAudioSecondsTx(
+  queryable: {
+    query: (
+      sql: string,
+      params?: unknown[],
+    ) => Promise<{ rows: Array<Record<string, unknown>> }>
+  },
+  sessionId: string,
+  recordedActualSec: unknown,
+): Promise<number> {
+  const sumRes = await queryable.query(
+    `SELECT COALESCE(SUM(GREATEST(COALESCE(asr_duration_sec, 0), COALESCE(duration_ms, 0) / 1000.0)), 0)::float8 AS sum_sec
+     FROM meeting_audio_chunks
+     WHERE session_id = $1`,
+    [sessionId],
+  )
+  return Math.max(Number(recordedActualSec ?? 0), Number(sumRes.rows[0]?.sum_sec ?? 0))
+}
+
+/**
+ * Atomically marks a meeting session paused for `entitlement_duration_cap` inside an active transaction,
+ * returning the updated row and any worker lease dispatchId to release post-commit.
+ */
+export async function pauseSessionForEntitlementCapTx(
+  queryable: {
+    query: (
+      sql: string,
+      params?: unknown[],
+    ) => Promise<{ rows: Array<Record<string, unknown>> }>
+  },
+  sessionId: string,
+  actualSec: number,
+): Promise<{ row: Record<string, unknown> | null; releaseLeaseDispatchId: string | null }> {
+  const prev = await queryable.query(
+    `SELECT lane_lease_dispatch_id FROM meeting_sessions WHERE id = $1`,
+    [sessionId],
+  )
+  const releaseLeaseDispatchId = prev.rows[0]?.lane_lease_dispatch_id
+    ? String(prev.rows[0].lane_lease_dispatch_id)
+    : null
+  const upd = await queryable.query(
+    `UPDATE meeting_sessions
+     SET asr_paused_reason = 'entitlement_duration_cap',
+         status = CASE WHEN status = 'recording' THEN 'paused' ELSE status END,
+         actual_audio_seconds = GREATEST(actual_audio_seconds, $2),
+         lane_lease_dispatch_id = NULL,
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING *`,
+    [sessionId, actualSec],
+  )
+  return { row: upd.rows[0] ?? null, releaseLeaseDispatchId }
+}
+
+export function buildMeetingDurationCapError(
+  maxMinutes: number,
+  actualAudioSeconds: number,
+  attemptedDurationSec: number,
+): HttpError {
+  return new HttpError(
+    403,
+    'entitlement_required',
+    `单场会议录音与转写时长已达当前套餐上限（${maxMinutes} 分钟）`,
+    {
+      featureKey: 'meetingCaptureMaxMinutes',
+      maxMinutes,
+      actualAudioSeconds,
+      attemptedDurationSec,
+      asrPausedReason: 'entitlement_duration_cap',
+    },
+  )
+}
+
+/**
  * Strictly non-PII operational telemetry logger: emits ONLY safe scalar metrics/IDs.
  * NEVER logs transcript prose, bookmark notes, filenames, API keys, or upstream URLs.
  */

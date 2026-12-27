@@ -136,6 +136,51 @@ export class ExternalIngestService {
           })
         }
       },
+      assertWechatChannelLimitTx: async (client, ownerSubject, activeWechatCount) => {
+        if (typeof this.store.evaluateAccountEntitlement !== 'function') return
+        let isGuest = ownerSubject.startsWith('gst_')
+        if (isGuest) {
+          try {
+            const accRes = await client.query(
+              `SELECT 1 FROM customer_accounts WHERE subject = $1 LIMIT 1`,
+              [ownerSubject],
+            )
+            if (accRes.rows[0]) isGuest = false
+          } catch {
+            // keep default startsWith('gst_') check if table unavailable
+          }
+        }
+        const isExplicitOperator =
+          !isGuest &&
+          !ownerSubject.startsWith('gst_') &&
+          Array.isArray(this.store.operatorSubjects) &&
+          this.store.operatorSubjects.includes(ownerSubject)
+        const { resolved, decision } = await this.store.evaluateAccountEntitlement({
+          subject: ownerSubject,
+          isGuest,
+          isExplicitOperator,
+          queryable: client,
+          key: 'wechatChannelsLimit',
+          currentUsage: activeWechatCount,
+        })
+        if (!decision.allowed) {
+          throw new HttpError(
+            403,
+            'entitlement_required',
+            this.store.formatEntitlementBlockedMessage(decision),
+            {
+              featureKey: 'wechatChannelsLimit',
+              currentUsage: activeWechatCount,
+              limit: decision.currentValue,
+              currentPlanId: resolved.planId,
+              currentPlanName: resolved.planName,
+              requiredPlanId: decision.requiredPlanId,
+              requiredPlanName: decision.requiredPlanName,
+              upgradeSuggested: decision.upgradeSuggested,
+            },
+          )
+        }
+      },
       now: this.nowFn,
     })
   }

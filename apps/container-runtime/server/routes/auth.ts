@@ -123,7 +123,8 @@ export async function tryRoutePublicAuth(
               null,
             reserveEffortLevel: store.resolveLaneQuotaPolicy().policy.reserveEffortLevel ?? 'medium',
             reserveEffortApplyStrategy:
-              store.resolveLaneQuotaPolicy().policy.reserveEffortApplyStrategy ?? 'cli_flag_respawn',
+              store.resolveLaneQuotaPolicy().policy.reserveEffortApplyStrategy ??
+              'prompt_only_no_respawn',
           }
       const dbAutoRelease = identity?.subject
         ? await loadSubjectAutoReleaseOverride(store.pool, identity.subject)

@@ -45,6 +45,7 @@ interface EphemeralWechatQrSession {
   qrcode: string
   qrUrl: string
   activeBaseUrl: string
+  rebindEndpointId: string | null
   defaultProjectId: string | null
   defaultTargetUri: string | null
   displayName: string | null
@@ -175,6 +176,29 @@ export class WechatIlinkQrService {
       )
     }
 
+    let validatedRebindEndpointId: string | null = null
+    if (req.rebindEndpointId) {
+      const targetRec = await this.ingestService.endpoints.getEndpointRecordOrThrow(
+        ownerSubject,
+        req.rebindEndpointId,
+      )
+      if (targetRec.kind !== 'wechat_ilink') {
+        throw new HttpError(
+          400,
+          'invalid_rebind_endpoint',
+          `Endpoint ${req.rebindEndpointId} is not a WeChat channel`,
+        )
+      }
+      if (targetRec.status === 'revoked') {
+        throw new HttpError(
+          409,
+          'endpoint_revoked',
+          `WeChat channel ${req.rebindEndpointId} has been revoked and cannot be rebound`,
+        )
+      }
+      validatedRebindEndpointId = targetRec.id
+    }
+
     const parsedTargetProj = parseProjectIdFromTargetUri(req.defaultTargetUri)
     const effectiveDefaultProjectId = req.defaultProjectId ?? parsedTargetProj?.projectId ?? null
     if (effectiveDefaultProjectId) {
@@ -215,6 +239,7 @@ export class WechatIlinkQrService {
       qrcode: qr.qrcode,
       qrUrl: qr.qrcodeImgContent,
       activeBaseUrl: this.protocolClient.baseUrl,
+      rebindEndpointId: validatedRebindEndpointId,
       defaultProjectId: effectiveDefaultProjectId,
       defaultTargetUri: req.defaultTargetUri ?? null,
       displayName: req.displayName?.trim() || null,
@@ -366,6 +391,7 @@ export class WechatIlinkQrService {
 
         const upserted = await this.ingestService.endpoints.upsertWechatIlinkEndpoint({
           ownerSubject,
+          rebindEndpointId: session.rebindEndpointId,
           displayName: session.displayName,
           defaultProjectId: session.defaultProjectId,
           ...(session.defaultTargetUri !== null ? { defaultTargetUri: session.defaultTargetUri } : {}),
@@ -407,7 +433,20 @@ export class WechatIlinkQrService {
                 redirectFp,
               )
             : null) ??
+          (session.rebindEndpointId
+            ? await this.ingestService.endpoints
+                .getEndpointRecordOrThrow(ownerSubject, session.rebindEndpointId)
+                .then((r) => (r.kind === 'wechat_ilink' && r.status !== 'revoked' ? r : null))
+                .catch(() => null)
+            : null) ??
           (await this.ingestService.endpoints.findLatestActiveWechatEndpoint(ownerSubject))
+        // Sync with anti-farming: ALWAYS record WeChat fingerprint bind even when `bot_token` is omitted on `binded_redirect`
+        await this.ingestService.endpoints.notifyWechatFingerprintBound(
+          ownerSubject,
+          existing?.id ?? session.rebindEndpointId ?? 'binded_redirect',
+          statusResp.ilink_bot_id,
+          statusResp.ilink_user_id,
+        )
         if (existing) {
           let summary = await this.ingestService.getEndpointSummary(ownerSubject, existing.id)
           if (session.defaultProjectId && existing.defaultProjectId !== session.defaultProjectId) {

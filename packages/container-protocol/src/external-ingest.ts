@@ -280,6 +280,7 @@ export const WechatQrStartRequestSchema = z
     appScope: ExternalEndpointAppScopeSchema.optional(),
     wakeupPolicy: z.enum(['passive_index', 'when_idle']).optional(),
     debounceWindowMs: z.number().int().min(0).max(300_000).optional(),
+    rebindEndpointId: z.string().trim().min(1).max(64).optional(),
   })
   .default({})
 export type WechatQrStartRequest = z.input<typeof WechatQrStartRequestSchema>
