@@ -389,6 +389,24 @@ export class WechatIlinkQrService {
           ? this.protocolClient.validateBaseUrl(statusResp.baseurl)
           : session.activeBaseUrl
 
+        const preFp = computeWechatBotFingerprint(
+          String(statusResp.ilink_bot_id ?? '').trim().toLowerCase() || null,
+          String(statusResp.ilink_user_id ?? '').trim().toLowerCase() || null,
+        )
+        const existingBefore =
+          Boolean(session.rebindEndpointId) ||
+          rawStatus === 'binded_redirect' ||
+          Boolean(
+            preFp
+              ? await this.ingestService.endpoints.findActiveWechatEndpointByFingerprint(
+                  ownerSubject,
+                  preFp,
+                )
+              : null,
+          )
+        const isRebind = existingBefore
+        const firstTimeBind = !isRebind
+
         const upserted = await this.ingestService.endpoints.upsertWechatIlinkEndpoint({
           ownerSubject,
           rebindEndpointId: session.rebindEndpointId,
@@ -409,6 +427,7 @@ export class WechatIlinkQrService {
         session.confirmedEndpointId = upserted.id
         // Trigger immediate poller wakeup so inbound messages flow right away!
         void this.ingestService.leaseManager.scanAndSpawnOnce().catch(() => {})
+        this.emitWechatBoundPulseCue(ownerSubject, upserted, { firstTimeBind, isRebind, sessionId: session.sessionId })
 
         const wechatEndpoint: WechatEndpointSummary = WechatEndpointSummarySchema.parse(upserted)
         return WechatQrStatusResponseSchema.parse({
@@ -460,6 +479,11 @@ export class WechatIlinkQrService {
           }
           session.confirmedEndpointId = existing.id
           void this.ingestService.leaseManager.scanAndSpawnOnce().catch(() => {})
+          this.emitWechatBoundPulseCue(ownerSubject, summary, {
+            firstTimeBind: false,
+            isRebind: true,
+            sessionId: session.sessionId,
+          })
           return WechatQrStatusResponseSchema.parse({
             sessionId: session.sessionId,
             status: 'confirmed',
@@ -492,6 +516,29 @@ export class WechatIlinkQrService {
       rawStatus,
       expiresAt,
       endpoint: null,
+    })
+  }
+
+  private emitWechatBoundPulseCue(
+    ownerSubject: string,
+    endpoint: { id: string; defaultProjectId?: string | null; defaultTargetUri?: string | null },
+    meta: { firstTimeBind: boolean; isRebind: boolean; sessionId: string },
+  ): void {
+    const projectId =
+      endpoint.defaultProjectId ??
+      (endpoint.defaultTargetUri ? parseProjectIdFromTargetUri(endpoint.defaultTargetUri) : null)
+    this.ingestService.store.eventsBus?.emit('agent_pulse_cue', {
+      topic: 'channel.wechat.bound',
+      ownerSubject,
+      projectId,
+      facts: {
+        endpointId: endpoint.id,
+        channelKind: 'wechat_ilink',
+        firstTimeBind: meta.firstTimeBind,
+        isRebind: meta.isRebind,
+        canReplyInWechat: false,
+      },
+      idempotencyKey: `wx_bind:${endpoint.id}:${meta.sessionId}`,
     })
   }
 }

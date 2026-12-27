@@ -2,8 +2,13 @@
 // `<office_verify_result>` prompt formatter.
 // Extracted from `mesh-inbox.ts` to keep every watch module cleanly under the 800-line ceiling.
 // Strictly enforces ZERO raw external prose, ZERO raw document prose, ZERO raw filenames, and ZERO `context_token` leakage.
+import {
+  AGENT_PULSE_SYSTEM_FROM_URI,
+  INTERNAL_XML_TAG_GROUP,
+} from '@agentrouter-top/container-protocol'
 import { collectRuntimeSecrets, scrubSignalText } from '../tools-signals.ts'
 import type { PendingMeshInboxItem } from './mesh-inbox.ts'
+import { formatAgentPulsePromptSection } from './pulse-inbox-format.ts'
 
 export interface OfficeVerifySafeMeta {
   jobId: string
@@ -72,14 +77,17 @@ export function normalizeOfficeVerifyMeta(raw: unknown): OfficeVerifySafeMeta | 
 export const sanitizeXmlAttr = (val: string | number | boolean): string =>
   String(val).replace(/["'<>&\r\n]/g, '')
 
-const MESH_SPOOF_TAG_RE =
-  /<\s*\/?\s*(?:system|system_message|user_request|instructions|assistant|developer|tool_call|tool_response|function_call|untrusted_signals|user_feedback|platform_ops_reply|agent_mesh_message|external_ingest_hint|office_verify_result|im_start|im_end)\b[^>]*>|<\|(?:im_start|im_end|system|endoftext)\|>/gi
+const MESH_SPOOF_TAG_RE = new RegExp(
+  `<\\s*\\/?\\s*(?:system|system_message|user_request|instructions|assistant|developer|tool_call|tool_response|function_call|untrusted_signals|user_feedback|platform_ops_reply|${INTERNAL_XML_TAG_GROUP}|im_start|im_end)\\b[^>]*>|<\\|(?:im_start|im_end|system|endoftext)\\|>`,
+  'gi',
+)
 
 export const sanitizeMeshPromptText = (text: string): string =>
   text
     .replace(/<\/agent_mesh_message/gi, '<\\/agent_mesh_message')
     .replace(/<\/external_ingest_hint/gi, '<\\/external_ingest_hint')
     .replace(/<\/office_verify_result/gi, '<\\/office_verify_result')
+    .replace(/<\/agent_pulse/gi, '<\\/agent_pulse')
     .replace(MESH_SPOOF_TAG_RE, '[stripped-tag]')
 
 export function formatMeshInboxPromptSection(
@@ -92,8 +100,14 @@ export function formatMeshInboxPromptSection(
   const officeVerifyItems = items.filter(
     (i) => i.kind === 'agent_mesh' && i.fromUri === 'system://office_verify' && i.officeVerifyMeta,
   )
+  const agentPulseItems = items.filter(
+    (i) => i.kind === 'agent_mesh' && i.fromUri === AGENT_PULSE_SYSTEM_FROM_URI && i.agentPulseMeta,
+  )
   const agentItems = items.filter(
-    (i) => i.kind === 'agent_mesh' && !(i.fromUri === 'system://office_verify' && i.officeVerifyMeta),
+    (i) =>
+      i.kind === 'agent_mesh' &&
+      !(i.fromUri === 'system://office_verify' && i.officeVerifyMeta) &&
+      !(i.fromUri === AGENT_PULSE_SYSTEM_FROM_URI && i.agentPulseMeta),
   )
   const externalItems = items.filter((i) => i.kind === 'external_ingest')
   const lines: string[] = []
@@ -259,6 +273,11 @@ export function formatMeshInboxPromptSection(
         '</external_ingest_hint>',
       )
     }
+  }
+
+  if (agentPulseItems.length > 0) {
+    const pulseSection = formatAgentPulsePromptSection(agentPulseItems, secrets)
+    if (pulseSection) lines.push(pulseSection)
   }
 
   return lines.join('\n')

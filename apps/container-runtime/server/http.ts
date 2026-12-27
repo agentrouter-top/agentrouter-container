@@ -20,6 +20,7 @@ import { sendMeshMessage } from './domains/signals/agent-mesh-repo.ts'
 import { registerSignalEventsBus } from './domains/signals/platform-signals-repo.ts'
 import { HttpError } from './errors.ts'
 import { tryRouteBridgeMesh, tryRouteCustomerMesh } from './routes/agent-mesh.ts'
+import { tryRouteBridgePulses, tryRouteOperatorPulses } from './routes/agent-pulse.ts'
 import { tryRoutePublicArtifactShares } from './routes/artifacts.ts'
 import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
@@ -46,6 +47,7 @@ import { tryRouteBridgeReleases, tryRouteChangelogApi } from './routes/releases.
 import { tryRouteBridgeSignals, tryRoutePlatformThreads } from './routes/signal-bus.ts'
 import { tryRouteAdminTelemetry, tryRoutePublicSignals } from './routes/signals.ts'
 import { tryRouteAdminSpaces, tryRouteCustomerSpacesAndVault } from './routes/spaces.ts'
+import type { AgentPulseWorker } from './domains/pulse/pulse-worker.ts'
 import type { ContainerStore } from './store.ts'
 
 export interface GracefulStopOptions {
@@ -72,6 +74,7 @@ export function createContainerRuntimeServer(options: {
   businessSyncReporter?: StoreBusinessSyncReporter
   externalIngest?: ExternalIngestDomain
   onOfficeVerifyQueued?: () => void
+  agentPulseWorker?: AgentPulseWorker
 }): ContainerRuntimeServer {
   const { config, store, auth } = options
   registerSignalEventsBus(store.pool, store.eventsBus)
@@ -178,6 +181,7 @@ export function createContainerRuntimeServer(options: {
       return !isProd && config.authMode !== 'oidc'
     },
     onOfficeVerifyQueued: options.onOfficeVerifyQueued,
+    agentPulseWorker: options.agentPulseWorker,
   }
 
   const server = createServer((req, res) => {
@@ -297,6 +301,10 @@ export function createContainerRuntimeServer(options: {
         return
       }
 
+      if (await tryRouteBridgePulses(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
       if (
         pathname.startsWith('/api/bridge/v1/external-endpoints/') &&
         (await tryRouteBridgeExternalChannelReply(ctx, method, pathname, req, res, {
@@ -321,6 +329,10 @@ export function createContainerRuntimeServer(options: {
       }
 
       if (await tryRoutePlatformThreads(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
+      if (await tryRouteOperatorPulses(ctx, method, pathname, url, req, res)) {
         return
       }
 

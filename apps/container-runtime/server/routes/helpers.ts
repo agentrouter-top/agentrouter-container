@@ -8,6 +8,7 @@ import type { AuthService, CustomerIdentity } from '../auth.ts'
 import type { StoreBusinessSyncReporter } from '../business-sync.ts'
 import type { RuntimeConfig } from '../config.ts'
 import { convertOfficeFileToPdf } from '../domains/preview/office-preview-service.ts'
+import type { AgentPulseWorker } from '../domains/pulse/pulse-worker.ts'
 import { HttpError } from '../errors.ts'
 import type { ContainerStore, ProjectAccessContext } from '../store.ts'
 import { contentDispositionInline } from './streaming.ts'
@@ -41,6 +42,7 @@ export interface RouteContext {
   getUptimeSeconds?: () => number
   isWechatVaultConfigured?: () => boolean
   onOfficeVerifyQueued?: () => void
+  agentPulseWorker?: AgentPulseWorker
 }
 
 export interface CustomerRouteIdentity {

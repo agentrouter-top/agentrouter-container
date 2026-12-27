@@ -1,5 +1,7 @@
 import {
   BID_DELIVERY_RECIPE_V1,
+  INTERNAL_XML_TAG_NAMES,
+  stripInternalXmlTags,
   type BridgeAgentProfileResponse,
   type ContainerDefinition,
   type Project,
@@ -97,45 +99,7 @@ export function isExplicitArtifactEditOrAnalysisDirective(text: string): boolean
   return false
 }
 
-export const INTERNAL_XML_TAG_NAMES = [
-  'think',
-  'thought',
-  'workspace_hint',
-  'directory_index',
-  'meeting_handoff_hint',
-  'dual_pool_notice',
-  'entitlement_notice',
-  'office_verify_result',
-  'agent_mesh_message',
-  'external_ingest_hint',
-] as const
-
-const INTERNAL_XML_PAIR_REGEXES: readonly RegExp[] = INTERNAL_XML_TAG_NAMES.map(
-  (tag) => new RegExp(`<${tag}\\b[^>]*>(?:(?!<\\/?${tag}\\b)[\\s\\S])*?<\\/${tag}\\s*>`, 'gi'),
-)
-const INTERNAL_XML_TAG_GROUP = INTERNAL_XML_TAG_NAMES.join('|')
-const INTERNAL_XML_UNCLOSED_RE = new RegExp(`<(?:${INTERNAL_XML_TAG_GROUP})\\b[^>]*>[\\s\\S]*$`, 'gi')
-const INTERNAL_XML_STRAY_RE = new RegExp(`<\\/?(?:${INTERNAL_XML_TAG_GROUP})\\b[^>]*>`, 'gi')
-const INTERNAL_XML_TRUNCATED_RE = new RegExp(`<\\/?(?:${INTERNAL_XML_TAG_GROUP})\\b[^>]*$`, 'gi')
-
-export function stripInternalXmlTags(raw: string): string {
-  let text = raw
-  let prev: string
-  do {
-    prev = text
-    for (const pairRe of INTERNAL_XML_PAIR_REGEXES) {
-      pairRe.lastIndex = 0
-      text = text.replace(pairRe, ' ')
-    }
-  } while (text !== prev)
-  INTERNAL_XML_UNCLOSED_RE.lastIndex = 0
-  text = text.replace(INTERNAL_XML_UNCLOSED_RE, ' ')
-  INTERNAL_XML_STRAY_RE.lastIndex = 0
-  text = text.replace(INTERNAL_XML_STRAY_RE, ' ')
-  INTERNAL_XML_TRUNCATED_RE.lastIndex = 0
-  text = text.replace(INTERNAL_XML_TRUNCATED_RE, ' ')
-  return text
-}
+export { INTERNAL_XML_TAG_NAMES, stripInternalXmlTags }
 
 export function sanitizeWatchCustomerSummary(
   raw: string | null | undefined,

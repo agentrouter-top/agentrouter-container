@@ -690,6 +690,9 @@ export class EventsDomain {
         artifacts: syncedArtifacts,
         artifactSsePayloads,
         deduplicated,
+        ownerSubject: project.subject,
+        version: body.version,
+        revisionNumber,
       }
     })
 
@@ -698,6 +701,17 @@ export class EventsDomain {
       if (result.artifactSsePayloads.length > 0) {
         this.ctx.emitArtifactUpsertedPayloads?.(result.artifactSsePayloads)
       }
+      this.ctx.eventsBus.emit('agent_pulse_cue', {
+        topic: 'project.milestone.delivered',
+        ownerSubject: result.ownerSubject,
+        projectId,
+        facts: {
+          version: result.version,
+          revisionNumber: result.revisionNumber,
+          fileCount: result.deliverables.length,
+        },
+        idempotencyKey: `delivered:${result.event.id}`,
+      })
     }
     return {
       event: result.event,

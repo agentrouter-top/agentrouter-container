@@ -23,6 +23,10 @@ import {
   PlatformThreadPrioritySchema,
   PlatformThreadStatusSchema,
 } from './signals-bus.ts'
+import {
+  AgentPulseTenantOverrideSchema,
+  OperatorUserPulseAgentPulsesSummarySchema,
+} from './agent-pulse.ts'
 
 export const OPERATOR_CONTROL_PLANE_SCHEMA_VERSION = 'v1' as const
 export const OPERATOR_PROTOCOL_VERSION_HEADER = 'X-Operator-Protocol-Version' as const
@@ -49,6 +53,7 @@ export const OPERATOR_AUDIT_ACTIONS = [
   'credits.adjust',
   'user.overrides.patch',
   'project.control',
+  'pulse.control',
 ] as const
 export const OperatorAuditActionSchema = z.enum(OPERATOR_AUDIT_ACTIONS)
 export type OperatorAuditAction = z.infer<typeof OperatorAuditActionSchema>
@@ -57,6 +62,7 @@ export const OPERATOR_AUDIT_TARGET_TYPES = [
   'user',
   'billing_account',
   'project',
+  'pulse',
 ] as const
 export const OperatorAuditTargetTypeSchema = z.enum(OPERATOR_AUDIT_TARGET_TYPES)
 export type OperatorAuditTargetType = z.infer<typeof OperatorAuditTargetTypeSchema>
@@ -282,6 +288,7 @@ export const OperatorUserOverridesSnapshotSchema = z.object({
   dailyTokenCapExempt: z.boolean().nullable(),
   autoRelease: z.boolean().nullable(),
   laneQuotaOverride: OperatorLaneQuotaOverrideInputSchema.nullable(),
+  pulseOverride: AgentPulseTenantOverrideSchema.nullable().optional(),
   effective: z.object({
     maxActiveProjects: z.number().int().nonnegative(),
     maxActiveProjectsSource: z.string().min(1),
@@ -411,6 +418,7 @@ export const OperatorUserPulseResponseSchema = OperatorEnvelopeMetaSchema.extend
       createdAt: z.string().datetime(),
     }),
   ),
+  agentPulses: OperatorUserPulseAgentPulsesSummarySchema.optional(),
 })
 export type OperatorUserPulseResponse = z.infer<typeof OperatorUserPulseResponseSchema>
 
@@ -565,6 +573,7 @@ export const OperatorPatchUserOverridesRequestSchema = z
     dailyTokenCapExempt: z.boolean().nullable().optional(),
     autoRelease: z.boolean().nullable().optional(),
     laneQuotaOverride: OperatorLaneQuotaOverrideInputSchema.nullable().optional(),
+    pulseOverride: AgentPulseTenantOverrideSchema.nullable().optional(),
     billingAccountId: z.string().trim().min(1).max(128).optional(),
     reason: OperatorReasonSchema,
     idempotencyKey: OperatorIdempotencyKeySchema.optional(),
@@ -575,7 +584,8 @@ export const OperatorPatchUserOverridesRequestSchema = z
       v.maxActiveProjects !== undefined ||
       v.dailyTokenCapExempt !== undefined ||
       v.autoRelease !== undefined ||
-      v.laneQuotaOverride !== undefined,
+      v.laneQuotaOverride !== undefined ||
+      v.pulseOverride !== undefined,
     { message: 'At least one override field must be specified' },
   )
 export type OperatorPatchUserOverridesRequest = z.input<

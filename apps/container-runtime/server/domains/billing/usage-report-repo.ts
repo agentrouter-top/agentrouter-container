@@ -589,7 +589,9 @@ export class UsageReportDomain {
       })
       const nextWorkerState = evaluatedWithLane.laneQuota?.workerQuotaState ?? 'available'
       let nextWorkerPausedAt = prevWorkerPausedAt
+      let enteredReserveNow = false
       if (lanePolicy.enabled && !prevWorkerPausedAt && nextWorkerState === 'reserve_only') {
+        enteredReserveNow = true
         nextWorkerPausedAt = nowIso
         const msgs = resolveLaneQuotaMessages(lanePolicy)
         const { event } = await this.ctx.appendEventTx(
@@ -753,6 +755,10 @@ export class UsageReportDomain {
         ledgerEntry,
         emittedEvents,
         remoteOutboxIds,
+        enteredReserveNow,
+        ownerSubject: subject,
+        reportId,
+        planLabel: billingCtx.subscription?.planLabel ?? null,
       }
     })
 
@@ -767,6 +773,21 @@ export class UsageReportDomain {
     if (!result.deduplicated) {
       for (const evt of result.emittedEvents) this.ctx.notifyProject(projectId, evt)
       this.ctx.notifyUsageStatus(projectId, result.usageSummary)
+      if ('enteredReserveNow' in result && result.enteredReserveNow) {
+        const lq = result.usageSummary.laneQuota
+        this.ctx.eventsBus.emit('agent_pulse_cue', {
+          topic: 'quota.reserve_entered',
+          ownerSubject: result.ownerSubject,
+          projectId,
+          facts: {
+            totalBalanceCredits: lq?.totalBalanceCredits ?? 0,
+            protectedFloorCredits: lq?.protectedFloorCredits ?? 0,
+            workerSpendableCredits: lq?.workerSpendableCredits ?? 0,
+            planLabel: result.planLabel,
+          },
+          idempotencyKey: `reserve:${projectId}:${result.reportId}`,
+        })
+      }
     }
     return {
       project: result.project, usageSummary: result.usageSummary, deduplicated: result.deduplicated,

@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
+  AGENT_PULSE_SYSTEM_FROM_URI,
+  AGENT_PULSE_TOPIC,
   CANONICAL_MESH_TOPICS,
   MESH_MAX_HOPS_HARD_CAP,
   MeshAttachmentRefSchema,
@@ -25,9 +27,15 @@ import {
   sanitizeMeshPromptText,
   type OfficeVerifySafeMeta,
 } from './mesh-prompt-format.ts'
+import {
+  evaluatePulseItemWakeup,
+  normalizeAgentPulseMeta,
+  parsePulseSignalToInboxItem,
+  type AgentPulseSafeMeta,
+} from './pulse-inbox-format.ts'
 import { renameWithRetry } from './state.ts'
 
-export { formatMeshInboxPromptSection, type OfficeVerifySafeMeta }
+export { formatMeshInboxPromptSection, type AgentPulseSafeMeta, type OfficeVerifySafeMeta }
 
 export const WATCH_MESH_TOPICS: readonly string[] = [...CANONICAL_MESH_TOPICS]
 export const MESH_INBOX_FILENAME = '.ar-mesh-inbox.json'
@@ -87,6 +95,8 @@ export interface PendingMeshInboxItem {
   } | null
   /** Present ONLY for `system://office_verify` completion notices (aggregate numeric metrics ONLY — ZERO raw document prose!) */
   officeVerifyMeta?: OfficeVerifySafeMeta | null
+  /** Present ONLY for `system://agent_pulse` situational cues (`agent.pulse.fired`) */
+  agentPulseMeta?: AgentPulseSafeMeta | null
   untrustedTelemetry: true
   receivedAt: string
   attempts: number
@@ -125,15 +135,10 @@ async function withMeshInboxLock<T>(keyPath: string, fn: () => Promise<T>): Prom
   const key = path.resolve(keyPath)
   const prev = meshInboxMutexes.get(key) ?? Promise.resolve()
   let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  const chained = prev.then(() => gate)
+  const chained = prev.then(() => new Promise<void>((r) => { release = r }))
   meshInboxMutexes.set(key, chained)
   await prev
-  try {
-    return await fn()
-  } finally {
+  try { return await fn() } finally {
     release()
     if (meshInboxMutexes.get(key) === chained) meshInboxMutexes.delete(key)
   }
@@ -146,34 +151,18 @@ async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
   await renameWithRetry(tmpPath, filePath)
 }
 
-export const getWatchMeshCursorPath = (workDir: string): string =>
-  path.join(workDir, WATCH_MESH_CURSOR_FILENAME)
-
-export const getMeshInboxPath = (sandboxDir: string): string =>
-  path.join(sandboxDir, MESH_INBOX_FILENAME)
+export const getWatchMeshCursorPath = (workDir: string): string => path.join(workDir, WATCH_MESH_CURSOR_FILENAME)
+export const getMeshInboxPath = (sandboxDir: string): string => path.join(sandboxDir, MESH_INBOX_FILENAME)
 
 export async function readWatchMeshCursor(workDir: string): Promise<WatchMeshCursorState | null> {
   try {
     const parsed = JSON.parse(await readFile(getWatchMeshCursorPath(workDir), 'utf8')) as Record<string, unknown>
-    const lastSeq =
-      typeof parsed.lastSeq === 'number' && Number.isInteger(parsed.lastSeq) && parsed.lastSeq >= 0
-        ? parsed.lastSeq
-        : 0
-    return {
-      version: 1,
-      lastSeq,
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date(0).toISOString(),
-    }
-  } catch {
-    return null
-  }
+    const lastSeq = typeof parsed.lastSeq === 'number' && Number.isInteger(parsed.lastSeq) && parsed.lastSeq >= 0 ? parsed.lastSeq : 0
+    return { version: 1, lastSeq, updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date(0).toISOString() }
+  } catch { return null }
 }
 
-export async function writeWatchMeshCursorAtomic(
-  workDir: string,
-  lastSeq: number,
-  nowMs = Date.now(),
-): Promise<WatchMeshCursorState> {
+export async function writeWatchMeshCursorAtomic(workDir: string, lastSeq: number, nowMs = Date.now()): Promise<WatchMeshCursorState> {
   const cursorPath = getWatchMeshCursorPath(workDir)
   return withMeshInboxLock(cursorPath, async () => {
     const existing = await readWatchMeshCursor(workDir)
@@ -188,12 +177,7 @@ export async function writeWatchMeshCursorAtomic(
 }
 
 const makeEmptyMeshInboxState = (projectId = ''): MeshInboxState => ({
-  version: 1,
-  projectId,
-  lastSignalSeq: 0,
-  pending: [],
-  processedKeys: [],
-  updatedAt: new Date(0).toISOString(),
+  version: 1, projectId, lastSignalSeq: 0, pending: [], processedKeys: [], updatedAt: new Date(0).toISOString(),
 })
 
 function clampProcessedKeys(keys: readonly string[]): string[] {
@@ -205,9 +189,7 @@ function clampProcessedKeys(keys: readonly string[]): string[] {
     seen.add(k)
     deduped.push(k)
   }
-  return deduped.length <= MAX_PROCESSED_MESH_KEYS
-    ? deduped
-    : deduped.slice(deduped.length - MAX_PROCESSED_MESH_KEYS)
+  return deduped.length <= MAX_PROCESSED_MESH_KEYS ? deduped : deduped.slice(deduped.length - MAX_PROCESSED_MESH_KEYS)
 }
 
 const sanitizeSafeToken = (raw: unknown, fallback: string, maxLen = 64): string =>
@@ -218,31 +200,19 @@ const sanitizeSafeToken = (raw: unknown, fallback: string, maxLen = 64): string 
 const SAFE_ARCHIVED_FOLDER_RE =
   /^(?:01-原始资料\/外部收件|外部收件箱)\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9._-]{1,64}$/
-
-function sanitizeArchivedFolder(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed.includes('..') || !SAFE_ARCHIVED_FOLDER_RE.test(trimmed)) {
-    return null
-  }
-  return trimmed
+const sanitizeArchivedFolder = (raw: unknown): string | null => {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  return s && !s.includes('..') && SAFE_ARCHIVED_FOLDER_RE.test(s) ? s : null
 }
-
-function sanitizeErrorCode(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null
-  const trimmed = raw.trim()
-  return SAFE_ERROR_CODE_RE.test(trimmed) ? trimmed : null
+const sanitizeErrorCode = (raw: unknown): string | null => {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  return SAFE_ERROR_CODE_RE.test(s) ? s : null
 }
-
-function sanitizeCandidateTitle(raw: unknown, secrets: readonly string[]): string {
+const sanitizeCandidateTitle = (raw: unknown, secrets: readonly string[]): string => {
   const cleaned = sanitizeMeshPromptText(
-    scrubSignalText(String(raw ?? ''), secrets)
-      .replace(/[\u0000-\u001f\u007f\r\n]+/g, ' ')
-      .replace(/\s{2,}/g, ' ')
-      .trim(),
+    scrubSignalText(String(raw ?? ''), secrets).replace(/[\u0000-\u001f\u007f\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim(),
   )
-  if (!cleaned) return '未命名项目'
-  return cleaned.length > 64 ? `${cleaned.slice(0, 63).trimEnd()}…` : cleaned
+  return !cleaned ? '未命名项目' : cleaned.length > 64 ? `${cleaned.slice(0, 63).trimEnd()}…` : cleaned
 }
 
 const readObj = (raw: unknown): Record<string, unknown> =>
@@ -376,6 +346,13 @@ function normalizeMeshInboxState(raw: unknown, fallbackProjectId = ''): MeshInbo
         kind === 'agent_mesh' && fromUri === 'system://office_verify'
           ? normalizeOfficeVerifyMeta(e.officeVerifyMeta)
           : null
+      const agentPulseMeta =
+        kind === 'agent_mesh' && fromUri === AGENT_PULSE_SYSTEM_FROM_URI
+          ? normalizeAgentPulseMeta(e.agentPulseMeta)
+          : null
+      if (agentPulseMeta && wakeupPolicy === 'urgent') {
+        wakeupPolicy = 'when_idle'
+      }
 
       pending.push({
         kind,
@@ -391,17 +368,18 @@ function normalizeMeshInboxState(raw: unknown, fallbackProjectId = ''): MeshInbo
         hopCount,
         maxHops,
         expectReply:
-          kind === 'external_ingest' || officeVerifyMeta !== null || hopCount >= maxHops
+          kind === 'external_ingest' || officeVerifyMeta !== null || agentPulseMeta !== null || hopCount >= maxHops
             ? false
             : e.expectReply === true,
         wakeupPolicy,
         trustLevel,
         title:
-          kind === 'agent_mesh' && !officeVerifyMeta ? (readStr(e, 'title') ?? '[Untitled]') : null,
-        summary: kind === 'agent_mesh' && !officeVerifyMeta ? (readStr(e, 'summary') ?? '') : null,
-        attachments: kind === 'agent_mesh' && !officeVerifyMeta ? extractAttachments(e.attachments) : [],
+          kind === 'agent_mesh' && !officeVerifyMeta && !agentPulseMeta ? (readStr(e, 'title') ?? '[Untitled]') : null,
+        summary: kind === 'agent_mesh' && !officeVerifyMeta && !agentPulseMeta ? (readStr(e, 'summary') ?? '') : null,
+        attachments: kind === 'agent_mesh' && !officeVerifyMeta && !agentPulseMeta ? extractAttachments(e.attachments) : [],
         externalMeta: kind === 'external_ingest' ? normalizeExternalMeta(e.externalMeta) : null,
         ...(officeVerifyMeta ? { officeVerifyMeta } : {}),
+        ...(agentPulseMeta ? { agentPulseMeta } : {}),
         untrustedTelemetry: true,
         receivedAt: readStr(e, 'receivedAt') ?? new Date(0).toISOString(),
         attempts: typeof e.attempts === 'number' && Number.isInteger(e.attempts) && e.attempts >= 0 ? e.attempts : 0,
@@ -422,13 +400,9 @@ function normalizeMeshInboxState(raw: unknown, fallbackProjectId = ''): MeshInbo
 }
 
 export async function readMeshInbox(sandboxDir: string, projectId = ''): Promise<MeshInboxState> {
-  try {
-    return normalizeMeshInboxState(JSON.parse(await readFile(getMeshInboxPath(sandboxDir), 'utf8')), projectId)
-  } catch {
-    return makeEmptyMeshInboxState(projectId)
-  }
+  try { return normalizeMeshInboxState(JSON.parse(await readFile(getMeshInboxPath(sandboxDir), 'utf8')), projectId) }
+  catch { return makeEmptyMeshInboxState(projectId) }
 }
-
 export async function readPendingMeshItems(sandboxDir: string): Promise<PendingMeshInboxItem[]> {
   return (await readMeshInbox(sandboxDir)).pending
 }
@@ -463,6 +437,9 @@ export function parseMeshSignalToInboxItem(
   const targetProjectId = parsedTo.projectId
   if (signal.projectId?.trim() && signal.projectId.trim() !== targetProjectId) {
     return null
+  }
+  if (signal.topic === AGENT_PULSE_TOPIC) {
+    return parsePulseSignalToInboxItem(signal, parsedFrom, parsedTo, options)
   }
 
   const payload = readObj(signal.payload)
@@ -668,9 +645,15 @@ export function parseMeshSignalToInboxItem(
 }
 
 export function evaluateMeshItemWakeup(
-  item: Pick<PendingMeshInboxItem, 'wakeupPolicy' | 'trustLevel'>,
+  item: Pick<PendingMeshInboxItem, 'wakeupPolicy' | 'trustLevel'> & {
+    topic?: string
+    agentPulseMeta?: AgentPulseSafeMeta | null
+  },
   project: Pick<Project, 'deliveryReleaseMode' | 'usageSummary'>,
 ): MeshWakeupDecision {
+  if (item.topic === AGENT_PULSE_TOPIC || item.agentPulseMeta) {
+    return evaluatePulseItemWakeup(item, project)
+  }
   if (item.wakeupPolicy === 'passive_index') return 'passive_index'
 
   const isManualRelease = project.deliveryReleaseMode === 'manual_release'

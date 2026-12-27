@@ -7,6 +7,7 @@ import { EXTERNAL_INGEST_SCHEMA_STATEMENTS } from './domains/external-ingest/ext
 import { MEETINGS_SCHEMA_STATEMENTS } from './domains/meetings/meetings-schema.ts'
 import { OFFICE_VERIFY_SCHEMA_STATEMENTS } from './domains/office-verify/office-verify-schema.ts'
 import { OPERATOR_CONTROL_PLANE_SCHEMA_STATEMENTS } from './domains/operator/operator-schemas.ts'
+import { AGENT_PULSE_SCHEMA_STATEMENTS } from './domains/pulse/pulse-schema.ts'
 import { AGENT_MESH_SCHEMA_STATEMENTS } from './domains/signals/agent-mesh-schema.ts'
 import { TREE_CRUD_SCHEMA_STATEMENTS } from './domains/spaces/tree-crud-schemas.ts'
 
@@ -707,6 +708,7 @@ export async function bootstrapSchema(pool: Pool): Promise<void> {
       ...EXTERNAL_INGEST_SCHEMA_STATEMENTS,
       ...MEETINGS_SCHEMA_STATEMENTS,
       ...OFFICE_VERIFY_SCHEMA_STATEMENTS,
+      ...AGENT_PULSE_SCHEMA_STATEMENTS,
     ]
     for (const sql of statements) {
       await client.query(sql)

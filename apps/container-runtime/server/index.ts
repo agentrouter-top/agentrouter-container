@@ -27,6 +27,10 @@ import {
   startOfficeVerifyWorker,
   type OfficeVerifyWorker,
 } from './domains/office-verify/office-verify-worker.ts'
+import {
+  startAgentPulseWorker,
+  type AgentPulseWorker,
+} from './domains/pulse/pulse-worker.ts'
 import { startTrashReaperWorker, type TrashReaperWorker } from './domains/spaces/trash-reaper.ts'
 
 export interface RunningContainerRuntime {
@@ -37,6 +41,7 @@ export interface RunningContainerRuntime {
   trashReaper: TrashReaperWorker
   meetingWorker: MeetingWorker
   officeVerifyWorker: OfficeVerifyWorker
+  agentPulseWorker: AgentPulseWorker
   externalIngest: ExternalIngestDomain
   server: ContainerRuntimeServer
   baseUrl: string
@@ -255,6 +260,12 @@ export async function startContainerRuntime(
     })
 
     let officeVerifyNudgeRef: (() => void) | null = null
+    const agentPulseWorker = startAgentPulseWorker({
+      pool,
+      store,
+      config,
+      env,
+    })
     const server = createContainerRuntimeServer({
       config,
       store,
@@ -263,6 +274,7 @@ export async function startContainerRuntime(
       businessSyncReporter,
       externalIngest,
       onOfficeVerifyQueued: () => officeVerifyNudgeRef?.(),
+      agentPulseWorker,
     })
     const baseUrl = await server.start()
     const telemetryWorker = startTelemetryWorker(pool, config)
@@ -367,6 +379,7 @@ export async function startContainerRuntime(
       trashReaper,
       meetingWorker,
       officeVerifyWorker,
+      agentPulseWorker,
       externalIngest,
       server,
       baseUrl,
@@ -377,6 +390,7 @@ export async function startContainerRuntime(
         officeVerifyNudgeRef = null
         accessGate.stop()
         trashReaper.stop()
+        await agentPulseWorker.stop().catch(() => {})
         await officeVerifyWorker.stop().catch(() => {})
         await meetingWorker.stop().catch(() => {})
         if (externalIngestStarted) {
