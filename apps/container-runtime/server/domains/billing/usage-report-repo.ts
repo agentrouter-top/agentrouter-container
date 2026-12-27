@@ -16,7 +16,7 @@ import { HttpError } from '../../errors.ts'
 import { enqueueTelemetryEvent } from '../../telemetry.ts'
 import { mapCreditLedgerEntry, toIsoOrNull } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
-import { loadLocalActiveLanePoolsTx } from './billing-authority-helpers.ts'
+import { buildObjectiveMetersFromUsage, loadLocalActiveLanePoolsTx } from './billing-authority-helpers.ts'
 import {
   EMPTY_ACTIVE_LEASE_TOTALS,
   applyLaneUsageDeltas,
@@ -336,7 +336,7 @@ export class UsageReportDomain {
 
       const billingAuth = this.ctx.billingAuthority
       let remoteOutboxIds: string[] = []
-      let objectiveMetersJson = '[]'
+      let objectiveMetersJson = JSON.stringify(buildObjectiveMetersFromUsage({ lane: effectiveLane, deltaInput, deltaCacheRead, deltaOutput, deltaBillableTokens, effectiveModel, metadata: body.metadata }))
       let reportAuthorityMode = 'standalone'
       const hasLocalPricing = Boolean(policy?.overageMode === 'metered_overage' && policy.overageUnitTokens > 0 && policy.overageCreditsPerUnit > 0)
       const turnDue = Math.max(0, settlement.totalDueCredits - prevCreditsCharged - prevWorkerArrears)

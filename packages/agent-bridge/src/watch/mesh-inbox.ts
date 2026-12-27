@@ -1,9 +1,8 @@
 // Durable per-project AgentEvents Mesh & External Ingest Inbox (`.ar-mesh-inbox.json`),
-// Watch-side hop & trust clamping, PR #94 Frontdesk Reserve (`reserve_only`) wakeup deferral,
+// Watch-side hop & trust clamping (`untrusted_external` + `peer_friend`), PR #94 Frontdesk Reserve
+// (`reserve_only`) wakeup deferral, muted-contact `passive_index` downgrade (0 tokens),
 // and zero-trust `<agent_mesh_message>` / zero-prose `<external_ingest_hint>` prompt builders.
-import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import path from 'node:path'
+import { readFile } from 'node:fs/promises'
 import {
   AGENT_PULSE_SYSTEM_FROM_URI,
   AGENT_PULSE_TOPIC,
@@ -22,6 +21,17 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { collectRuntimeSecrets, scrubSignalText } from '../tools-signals.ts'
 import {
+  MESH_INBOX_FILENAME,
+  WATCH_MESH_CURSOR_FILENAME,
+  getMeshInboxPath,
+  getWatchMeshCursorPath,
+  readWatchMeshCursor,
+  withMeshInboxLock,
+  writeJsonAtomic,
+  writeWatchMeshCursorAtomic,
+  type WatchMeshCursorState,
+} from './mesh-inbox-store.ts'
+import {
   formatMeshInboxPromptSection,
   normalizeOfficeVerifyMeta,
   sanitizeMeshPromptText,
@@ -33,13 +43,21 @@ import {
   parsePulseSignalToInboxItem,
   type AgentPulseSafeMeta,
 } from './pulse-inbox-format.ts'
-import { renameWithRetry } from './state.ts'
 
-export { formatMeshInboxPromptSection, type AgentPulseSafeMeta, type OfficeVerifySafeMeta }
+export {
+  MESH_INBOX_FILENAME,
+  WATCH_MESH_CURSOR_FILENAME,
+  formatMeshInboxPromptSection,
+  getMeshInboxPath,
+  getWatchMeshCursorPath,
+  readWatchMeshCursor,
+  writeWatchMeshCursorAtomic,
+  type AgentPulseSafeMeta,
+  type OfficeVerifySafeMeta,
+  type WatchMeshCursorState,
+}
 
 export const WATCH_MESH_TOPICS: readonly string[] = [...CANONICAL_MESH_TOPICS]
-export const MESH_INBOX_FILENAME = '.ar-mesh-inbox.json'
-export const WATCH_MESH_CURSOR_FILENAME = '.ar-watch-mesh-cursor.json'
 export const MAX_PENDING_MESH_ITEMS = 30
 export const MAX_PROCESSED_MESH_KEYS = 500
 export const MAX_MESH_DELIVERY_ATTEMPTS = 3
@@ -99,6 +117,8 @@ export interface PendingMeshInboxItem {
   officeVerifyMeta?: OfficeVerifySafeMeta | null
   /** Present ONLY for `system://agent_pulse` situational cues (`agent.pulse.fired`) */
   agentPulseMeta?: AgentPulseSafeMeta | null
+  /** TRUE when counterparty contact is muted -> strictly `passive_index` (0 tokens) */
+  contactMuted?: boolean
   untrustedTelemetry: true
   receivedAt: string
   attempts: number
@@ -113,12 +133,6 @@ export interface MeshInboxState {
   updatedAt: string
 }
 
-export interface WatchMeshCursorState {
-  version: 1
-  lastSeq: number
-  updatedAt: string
-}
-
 export interface ParsedMeshSignalResult {
   item: PendingMeshInboxItem
   hopClamped: boolean
@@ -130,53 +144,6 @@ export type MeshWakeupDecision =
   | 'deferred_quota'
   | 'wake_when_idle'
   | 'wake_urgent'
-
-const meshInboxMutexes = new Map<string, Promise<void>>()
-
-async function withMeshInboxLock<T>(keyPath: string, fn: () => Promise<T>): Promise<T> {
-  const key = path.resolve(keyPath)
-  const prev = meshInboxMutexes.get(key) ?? Promise.resolve()
-  let release!: () => void
-  const chained = prev.then(() => new Promise<void>((r) => { release = r }))
-  meshInboxMutexes.set(key, chained)
-  await prev
-  try { return await fn() } finally {
-    release()
-    if (meshInboxMutexes.get(key) === chained) meshInboxMutexes.delete(key)
-  }
-}
-
-async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`
-  await writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
-  await renameWithRetry(tmpPath, filePath)
-}
-
-export const getWatchMeshCursorPath = (workDir: string): string => path.join(workDir, WATCH_MESH_CURSOR_FILENAME)
-export const getMeshInboxPath = (sandboxDir: string): string => path.join(sandboxDir, MESH_INBOX_FILENAME)
-
-export async function readWatchMeshCursor(workDir: string): Promise<WatchMeshCursorState | null> {
-  try {
-    const parsed = JSON.parse(await readFile(getWatchMeshCursorPath(workDir), 'utf8')) as Record<string, unknown>
-    const lastSeq = typeof parsed.lastSeq === 'number' && Number.isInteger(parsed.lastSeq) && parsed.lastSeq >= 0 ? parsed.lastSeq : 0
-    return { version: 1, lastSeq, updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date(0).toISOString() }
-  } catch { return null }
-}
-
-export async function writeWatchMeshCursorAtomic(workDir: string, lastSeq: number, nowMs = Date.now()): Promise<WatchMeshCursorState> {
-  const cursorPath = getWatchMeshCursorPath(workDir)
-  return withMeshInboxLock(cursorPath, async () => {
-    const existing = await readWatchMeshCursor(workDir)
-    const state: WatchMeshCursorState = {
-      version: 1,
-      lastSeq: Math.max(existing?.lastSeq ?? 0, Math.max(0, Math.floor(lastSeq))),
-      updatedAt: new Date(nowMs).toISOString(),
-    }
-    await writeJsonAtomic(cursorPath, state)
-    return state
-  })
-}
 
 const makeEmptyMeshInboxState = (projectId = ''): MeshInboxState => ({
   version: 1, projectId, lastSignalSeq: 0, pending: [], processedKeys: [], updatedAt: new Date(0).toISOString(),
@@ -337,8 +304,12 @@ function normalizeMeshInboxState(raw: unknown, fallbackProjectId = ''): MeshInbo
             : 'untrusted_external'
       const wakeParsed = MeshWakeupPolicySchema.safeParse(e.wakeupPolicy)
       let wakeupPolicy: MeshWakeupPolicy = wakeParsed.success ? wakeParsed.data : 'passive_index'
-      if (trustLevel === 'untrusted_external' && wakeupPolicy === 'urgent') {
+      if ((trustLevel === 'untrusted_external' || trustLevel === 'peer_friend') && wakeupPolicy === 'urgent') {
         wakeupPolicy = 'when_idle'
+      }
+      const contactMuted = e.contactMuted === true
+      if (contactMuted) {
+        wakeupPolicy = 'passive_index'
       }
       const hopCount =
         typeof e.hopCount === 'number' && Number.isInteger(e.hopCount) && e.hopCount >= 0 ? e.hopCount : 0
@@ -390,6 +361,7 @@ function normalizeMeshInboxState(raw: unknown, fallbackProjectId = ''): MeshInbo
         externalMeta: kind === 'external_ingest' ? normalizeExternalMeta(e.externalMeta) : null,
         ...(officeVerifyMeta ? { officeVerifyMeta } : {}),
         ...(agentPulseMeta ? { agentPulseMeta } : {}),
+        ...(contactMuted ? { contactMuted: true } : {}),
         untrustedTelemetry: true,
         receivedAt: readStr(e, 'receivedAt') ?? new Date(0).toISOString(),
         attempts: typeof e.attempts === 'number' && Number.isInteger(e.attempts) && e.attempts >= 0 ? e.attempts : 0,
@@ -442,13 +414,19 @@ export function parseMeshSignalToInboxItem(
   const parsedFrom = tryParseEndpointUri(rawFromUri)
   const parsedTo = tryParseEndpointUri(rawToUri)
   if (!parsedFrom || !parsedTo) return null
-  if (parsedTo.kind !== 'project_agent') return null
-
-  const targetProjectId = parsedTo.projectId
-  if (signal.projectId?.trim() && signal.projectId.trim() !== targetProjectId) {
+  let targetProjectId: string
+  if (parsedTo.kind === 'project_agent') {
+    targetProjectId = parsedTo.projectId
+    if (signal.projectId?.trim() && signal.projectId.trim() !== targetProjectId) {
+      return null
+    }
+  } else if (parsedTo.kind === 'owner_agent' && signal.projectId?.trim()) {
+    targetProjectId = signal.projectId.trim()
+  } else {
     return null
   }
   if (signal.topic === AGENT_PULSE_TOPIC) {
+    if (parsedTo.kind !== 'project_agent') return null
     return parsePulseSignalToInboxItem(signal, parsedFrom, parsedTo, options)
   }
 
@@ -485,7 +463,10 @@ export function parseMeshSignalToInboxItem(
       ? 'passive_index'
       : 'when_idle'
   let wakeupClamped = false
-  if (trustLevel === 'untrusted_external' && wakeupPolicy === 'urgent') {
+  if (
+    (trustLevel === 'untrusted_external' || trustLevel === 'peer_friend') &&
+    wakeupPolicy === 'urgent'
+  ) {
     wakeupPolicy = 'when_idle'
     wakeupClamped = true
   }
@@ -660,9 +641,12 @@ export function evaluateMeshItemWakeup(
   item: Pick<PendingMeshInboxItem, 'wakeupPolicy' | 'trustLevel'> & {
     topic?: string
     agentPulseMeta?: AgentPulseSafeMeta | null
+    contactMuted?: boolean
   },
   project: Pick<Project, 'deliveryReleaseMode' | 'usageSummary'>,
+  options: { contactMuted?: boolean } = {},
 ): MeshWakeupDecision {
+  if (options.contactMuted === true || item.contactMuted === true) return 'passive_index'
   if (item.topic === AGENT_PULSE_TOPIC || item.agentPulseMeta) {
     return evaluatePulseItemWakeup(item, project)
   }
@@ -674,7 +658,7 @@ export function evaluateMeshItemWakeup(
   const isReserveOrExhausted =
     workerQuotaState === 'reserve_only' || workerQuotaState === 'exhausted' || quotaBlocked
 
-  if (item.trustLevel === 'untrusted_external') {
+  if (item.trustLevel === 'untrusted_external' || item.trustLevel === 'peer_friend') {
     return isManualRelease || isReserveOrExhausted ? 'deferred_quota' : 'wake_when_idle'
   }
   if (item.wakeupPolicy === 'urgent') {

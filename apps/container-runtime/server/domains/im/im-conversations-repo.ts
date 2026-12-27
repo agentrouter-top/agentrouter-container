@@ -10,6 +10,7 @@ import {
   canonicalizeImParticipantUri,
   computeDmConversationId,
   formatEndpointUri,
+  formatOwnerConciergeUri,
   formatWebHumanUri,
   tryParseEndpointUri,
   type AgentContact,
@@ -112,6 +113,28 @@ function parseSignalAttachments(raw: unknown, defaultDeliveryMode: ImMessageAtta
   return out
 }
 
+function parseSharedLinksAsAttachments(raw: unknown): ImMessageAttachment[] {
+  if (!Array.isArray(raw)) return []
+  const out: ImMessageAttachment[] = []
+  for (const item of raw.slice(0, 16)) {
+    const obj = readObj(item)
+    const url = typeof obj.url === 'string' && obj.url.trim() ? obj.url.trim().slice(0, 2048) : ''
+    if (!url) continue
+    const title =
+      typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim().slice(0, 260) : '只读交付链接'
+    out.push({
+      kind: 'share_link',
+      ...(typeof obj.artifactId === 'string' && obj.artifactId ? { artifactId: obj.artifactId } : {}),
+      filename: title,
+      mimeType: 'text/uri-list',
+      bytes: 0,
+      shareUrl: url,
+      deliveryMode: 'share_link_fallback',
+    })
+  }
+  return out
+}
+
 async function assertOwnedProject(
   pool: Pool,
   ownerSubject: string,
@@ -166,6 +189,7 @@ function extractSignalConversationRecord(
   row: Record<string, unknown>,
   projectId: string,
   defaultSelfUri: string,
+  ownerSubject?: string,
 ): ExtractedSignalConversation | null {
   const topic = String(row.topic ?? '')
   const payload = readObj(row.payload_json)
@@ -260,14 +284,23 @@ function extractSignalConversationRecord(
     }
   }
 
-  // 3. Peer Agent mesh message/reply
-  if (topic === 'agent.mesh_message' || topic === 'agent.mesh_reply') {
+  // 3. Peer Agent mesh message/reply & cross-user friend signals
+  if (
+    topic === 'agent.mesh_message' ||
+    topic === 'agent.mesh_reply' ||
+    topic === 'agent.friend_request' ||
+    topic === 'agent.friend_accepted'
+  ) {
     if (!rawFromUri || !rawToUri) return null
     const parsedFrom = tryParseEndpointUri(rawFromUri)
     const parsedTo = tryParseEndpointUri(rawToUri)
     if (!parsedFrom || !parsedTo) return null
-    const fromIsMe = parsedFrom.kind === 'project_agent' && parsedFrom.projectId === projectId
-    const toIsMe = parsedTo.kind === 'project_agent' && parsedTo.projectId === projectId
+    const fromIsMe =
+      (parsedFrom.kind === 'project_agent' && parsedFrom.projectId === projectId) ||
+      (Boolean(ownerSubject) && parsedFrom.kind === 'owner_agent' && parsedFrom.tenantSubject === ownerSubject)
+    const toIsMe =
+      (parsedTo.kind === 'project_agent' && parsedTo.projectId === projectId) ||
+      (Boolean(ownerSubject) && parsedTo.kind === 'owner_agent' && parsedTo.tenantSubject === ownerSubject)
     if (!fromIsMe && !toIsMe) return null
 
     const fromUri = canonicalizeImParticipantUri(rawFromUri)
@@ -282,6 +315,15 @@ function extractSignalConversationRecord(
         ? rawConvId
         : computeDmConversationId(fromUri, toUri)
     const summaryText = String(row.summary ?? row.title ?? '').slice(0, 4000)
+    const trustStr = String(row.trust_level ?? '')
+
+    const meshAtts = parseSignalAttachments(meshMeta.attachments, 'mesh_ref')
+    const shareLinkAtts = parseSharedLinksAsAttachments(payload.sharedLinks)
+    const seenShareUrls = new Set(meshAtts.map((a) => a.shareUrl).filter(Boolean))
+    const combinedAtts = [
+      ...meshAtts,
+      ...shareLinkAtts.filter((a) => !a.shareUrl || !seenShareUrls.has(a.shareUrl)),
+    ].slice(0, 16)
 
     return {
       conversationId,
@@ -292,8 +334,8 @@ function extractSignalConversationRecord(
       senderUri: fromUri,
       recipientUri: toUri,
       text: summaryText,
-      attachments: parseSignalAttachments(meshMeta.attachments, 'mesh_ref'),
-      untrustedExternal: String(row.trust_level ?? '') === 'untrusted_external',
+      attachments: combinedAtts,
+      untrustedExternal: trustStr === 'untrusted_external' || trustStr === 'peer_friend',
       transportEndpointId: null,
       id,
       seq,
@@ -359,19 +401,22 @@ export async function listConversations(
 
   // 2. WeChat & Peer Agent windows from `platform_signals`
   const projectUriPrefix = `agent://project/${projectId}/%`
+  const ownerConciergeUri = formatOwnerConciergeUri(ownerSubject, 'concierge')
   const sigRes = await pool.query(
     `SELECT *
      FROM platform_signals
-     WHERE subject = $1
-       AND topic IN ('external.ingest.batch', 'im.outbound_message', 'agent.mesh_message', 'agent.mesh_reply')
-       AND (project_id = $2 OR from_uri LIKE $3 OR to_uri LIKE $3)
+     WHERE topic IN ('external.ingest.batch', 'im.outbound_message', 'agent.mesh_message', 'agent.mesh_reply', 'agent.friend_request', 'agent.friend_accepted')
+       AND (
+         (subject = $1 AND (project_id = $2 OR from_uri LIKE $3 OR to_uri LIKE $3 OR to_uri = $4))
+         OR from_uri = $4
+       )
      ORDER BY seq DESC
      LIMIT 200`,
-    [ownerSubject, projectId, projectUriPrefix],
+    [ownerSubject, projectId, projectUriPrefix, ownerConciergeUri],
   )
 
   for (const row of sigRes.rows) {
-    const extracted = extractSignalConversationRecord(row, projectId, selfUri)
+    const extracted = extractSignalConversationRecord(row, projectId, selfUri, ownerSubject)
     if (!extracted) continue
     const existing = summaries.get(extracted.conversationId)
     if (existing && existing.lastMessageAt >= extracted.createdAt && existing.lastMessageSeq >= extracted.seq) {
@@ -487,21 +532,24 @@ export async function readConversationMessages(
     }
   } else {
     const projectUriPrefix = `agent://project/${projectId}/%`
+    const ownerConciergeUri = formatOwnerConciergeUri(ownerSubject, 'concierge')
     const sigRes = await pool.query(
       `SELECT *
        FROM platform_signals
-       WHERE subject = $1
-         AND seq > $2
-         AND topic IN ('external.ingest.batch', 'im.outbound_message', 'agent.mesh_message', 'agent.mesh_reply')
-         AND (project_id = $4 OR from_uri LIKE $5 OR to_uri LIKE $5)
+       WHERE seq > $2
+         AND topic IN ('external.ingest.batch', 'im.outbound_message', 'agent.mesh_message', 'agent.mesh_reply', 'agent.friend_request', 'agent.friend_accepted')
+         AND (
+           (subject = $1 AND (project_id = $4 OR from_uri LIKE $5 OR to_uri LIKE $5 OR to_uri = $7))
+           OR from_uri = $7
+         )
          AND (conversation_id = $3 OR conversation_id IS NULL)
        ORDER BY seq ASC
        LIMIT $6`,
-      [ownerSubject, afterSeq, validConvId, projectId, projectUriPrefix, limit + 50],
+      [ownerSubject, afterSeq, validConvId, projectId, projectUriPrefix, limit + 50, ownerConciergeUri],
     )
     const matched: ImMessageRecord[] = []
     for (const row of sigRes.rows) {
-      const extracted = extractSignalConversationRecord(row, projectId, selfUri)
+      const extracted = extractSignalConversationRecord(row, projectId, selfUri, ownerSubject)
       if (!extracted || extracted.conversationId !== validConvId) continue
       matched.push({
         id: extracted.id,

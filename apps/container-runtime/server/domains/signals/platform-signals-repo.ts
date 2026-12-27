@@ -345,7 +345,8 @@ export function mapPlatformSignalRow(row: Record<string, unknown>): PlatformSign
       : 'passive_index') as MeshWakeupPolicy,
     trustLevel: (row.trust_level === 'trusted_platform' ||
     row.trust_level === 'trusted_project' ||
-    row.trust_level === 'trusted_system'
+    row.trust_level === 'trusted_system' ||
+    row.trust_level === 'peer_friend'
       ? row.trust_level
       : 'untrusted_external') as MeshTrustLevel,
     createdAt: toIso(row.created_at),

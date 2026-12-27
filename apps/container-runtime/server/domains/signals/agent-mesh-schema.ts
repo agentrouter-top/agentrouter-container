@@ -29,7 +29,7 @@ export const AGENT_MESH_SCHEMA_STATEMENTS: readonly string[] = [
 
   `ALTER TABLE platform_signals DROP CONSTRAINT IF EXISTS platform_signals_trust_level_check`,
   `ALTER TABLE platform_signals ADD CONSTRAINT platform_signals_trust_level_check
-     CHECK (trust_level IN ('trusted_platform', 'trusted_project', 'trusted_system', 'untrusted_external'))`,
+     CHECK (trust_level IN ('trusted_platform', 'trusted_project', 'trusted_system', 'peer_friend', 'untrusted_external'))`,
 
   `CREATE INDEX IF NOT EXISTS idx_platform_signals_to_uri_seq
      ON platform_signals (to_uri, seq ASC) WHERE to_uri IS NOT NULL`,
@@ -69,7 +69,7 @@ export const AGENT_MESH_SCHEMA_STATEMENTS: readonly string[] = [
     wakeup_policy TEXT NOT NULL DEFAULT 'passive_index'
       CHECK (wakeup_policy IN ('passive_index', 'when_idle', 'urgent')),
     trust_level TEXT NOT NULL DEFAULT 'untrusted_external'
-      CHECK (trust_level IN ('trusted_platform', 'trusted_project', 'trusted_system', 'untrusted_external')),
+      CHECK (trust_level IN ('trusted_platform', 'trusted_project', 'trusted_system', 'peer_friend', 'untrusted_external')),
     status TEXT NOT NULL DEFAULT 'pending'
       CHECK (status IN ('pending', 'delivered', 'acked', 'deferred_quota', 'dropped')),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),

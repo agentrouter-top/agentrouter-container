@@ -223,6 +223,13 @@ export interface RuntimeConfig {
   asrMaxBytes: number
   asrMaxDurationSec: number
   asrEnabled: boolean
+  ttsBaseUrl: string
+  ttsApiKey: string
+  ttsModel: string
+  ttsVoice: string
+  ttsTimeoutMs: number
+  ttsEnabled: boolean
+  imFriendCardSecret?: string
   meetingWorkerConcurrency: number
   meetingWorkerPollMs: number
   meetingAsrChunkTimeoutMs: number
@@ -1369,6 +1376,34 @@ export function loadRuntimeConfig(
   const asrEnabledFlag = parseOptionalEnvBoolean(env, 'ASR_ENABLED')
   const asrEnabled = asrEnabledFlag !== false && Boolean(asrBaseUrl && asrApiKey)
 
+  const rawTtsBaseUrl = env.TTS_API_BASE_URL?.trim().replace(/\/+$/, '') || ''
+  let ttsBaseUrl = ''
+  if (rawTtsBaseUrl) {
+    let parsedTtsUrl: URL
+    try {
+      parsedTtsUrl = new URL(rawTtsBaseUrl)
+    } catch {
+      throw new Error(`Invalid TTS_API_BASE_URL: "${rawTtsBaseUrl}"`)
+    }
+    if (parsedTtsUrl.protocol !== 'http:' && parsedTtsUrl.protocol !== 'https:') {
+      throw new Error(
+        `Invalid TTS_API_BASE_URL protocol "${parsedTtsUrl.protocol}" (expected http: or https:)`,
+      )
+    }
+    ttsBaseUrl = rawTtsBaseUrl
+  }
+  const ttsApiKey = env.TTS_API_KEY?.trim() || ''
+  const ttsModel = env.TTS_MODEL?.trim() || 'tts-1'
+  const ttsVoice = env.TTS_VOICE?.trim() || 'alloy'
+  const rawTtsTimeoutMs = parseOptionalEnvInt(env, 'TTS_TIMEOUT_MS')
+  const ttsTimeoutMs = rawTtsTimeoutMs ?? 15_000
+  if (ttsTimeoutMs < 100 || ttsTimeoutMs > 60_000) {
+    throw new Error(`Invalid TTS_TIMEOUT_MS="${ttsTimeoutMs}" (expected integer 100..60000)`)
+  }
+  const ttsEnabledFlag = parseOptionalEnvBoolean(env, 'TTS_ENABLED')
+  const ttsEnabled = ttsEnabledFlag !== false && Boolean(ttsBaseUrl && ttsApiKey)
+  const imFriendCardSecret = env.IM_FRIEND_CARD_SECRET?.trim() || undefined
+
   const rawMeetingConc = parseOptionalEnvInt(env, 'MEETING_WORKER_CONCURRENCY')
   const meetingWorkerConcurrency = rawMeetingConc ?? 3
   if (meetingWorkerConcurrency < 1 || meetingWorkerConcurrency > 16) {
@@ -1461,6 +1496,13 @@ export function loadRuntimeConfig(
     asrMaxBytes,
     asrMaxDurationSec,
     asrEnabled,
+    ttsBaseUrl,
+    ttsApiKey,
+    ttsModel,
+    ttsVoice,
+    ttsTimeoutMs,
+    ttsEnabled,
+    ...(imFriendCardSecret ? { imFriendCardSecret } : {}),
     meetingWorkerConcurrency,
     meetingWorkerPollMs,
     meetingAsrChunkTimeoutMs,

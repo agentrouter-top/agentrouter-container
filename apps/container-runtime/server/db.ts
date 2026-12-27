@@ -4,6 +4,7 @@ import { DUAL_POOL_SCHEMA_STATEMENTS } from './domains/billing/dual-pool-schemas
 import { UNIFIED_PLAN_SCHEMA_STATEMENTS } from './domains/billing/unified-plan-schemas.ts'
 import { ARTIFACTS_SCHEMA_STATEMENTS } from './domains/artifacts/artifacts-schema.ts'
 import { EXTERNAL_INGEST_SCHEMA_STATEMENTS } from './domains/external-ingest/external-ingest-schema.ts'
+import { AGENT_IM_FRIEND_SCHEMA_STATEMENTS } from './domains/im/im-friend-schema.ts'
 import { AGENT_IM_SCHEMA_STATEMENTS } from './domains/im/im-schema.ts'
 import { MEETINGS_SCHEMA_STATEMENTS } from './domains/meetings/meetings-schema.ts'
 import { OFFICE_VERIFY_SCHEMA_STATEMENTS } from './domains/office-verify/office-verify-schema.ts'
@@ -711,6 +712,7 @@ export async function bootstrapSchema(pool: Pool): Promise<void> {
       ...OFFICE_VERIFY_SCHEMA_STATEMENTS,
       ...AGENT_PULSE_SCHEMA_STATEMENTS,
       ...AGENT_IM_SCHEMA_STATEMENTS,
+      ...AGENT_IM_FRIEND_SCHEMA_STATEMENTS,
     ]
     for (const sql of statements) {
       await client.query(sql)

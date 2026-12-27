@@ -391,6 +391,7 @@ export async function upsertContact(
            is_agent_self = $10,
            muted = $11,
            blocked = $12,
+           friendship_status = CASE WHEN $12 = FALSE AND friendship_status = 'blocked' THEN 'none' ELSE friendship_status END,
            transport_endpoint_id = $13,
            revision = revision + 1,
            updated_by = $14,
@@ -468,6 +469,7 @@ export async function patchContactById(
            vibe_notes = $7,
            muted = $8,
            blocked = $9,
+           friendship_status = CASE WHEN $9 = FALSE AND friendship_status = 'blocked' THEN 'none' ELSE friendship_status END,
            revision = revision + 1,
            updated_by = 'owner',
            updated_at = date_trunc('milliseconds', NOW())
@@ -548,7 +550,21 @@ export async function listContacts(
   const contacts = rows.map(mapAgentContactRow)
   const ownerSelfContacts = contacts.filter((c) => c.isOwnerSelf)
   const agentSelfProfile = contacts.find((c) => c.isAgentSelf) ?? null
-  return { ok: true, contacts, ownerSelfContacts, agentSelfProfile }
+  const pendingCntRes = await pool.query(
+    `SELECT COUNT(*)::int AS cnt
+     FROM agent_contacts
+     WHERE owner_subject = $1 AND friendship_status = 'pending_inbound' AND blocked = FALSE`,
+    [ownerSubject],
+  )
+  const pendingInboundCount = Number(pendingCntRes.rows[0]?.cnt ?? 0)
+  return {
+    ok: true,
+    contacts,
+    ownerSelfContacts,
+    agentSelfProfile,
+    agentSelfContact: agentSelfProfile,
+    pendingInboundCount,
+  }
 }
 
 export async function getContactById(

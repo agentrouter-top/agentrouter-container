@@ -12,6 +12,7 @@ import {
   MeshSendRequestSchema,
   canonicalizeImParticipantUri,
   computeDmConversationId,
+  formatOwnerConciergeUri,
   parseEndpointUri,
   tryParseEndpointUri,
   type MeshAttachmentRef,
@@ -92,7 +93,11 @@ const mapCallerToSignalSource = (caller: MeshCallerAuth): PlatformSignalSource =
 const mapFromKindToActorRole = (
   kind: ReturnType<typeof parseEndpointUri>['kind'],
 ): PlatformSignalActorRole =>
-  kind === 'platform_agent' ? 'platform_agent' : kind === 'project_agent' ? 'agent' : 'system'
+  kind === 'platform_agent'
+    ? 'platform_agent'
+    : kind === 'project_agent' || kind === 'owner_agent'
+      ? 'agent'
+      : 'system'
 
 function computeAdvisoryLockKeys(namespace: string, value: string): [number, number] {
   const digest = createHash('sha256').update(`${namespace}\0${value}`).digest()
@@ -112,18 +117,32 @@ function buildTenantScopedIdempotencyKey(
   return `mesh:h:${hash}`
 }
 
-function isMatchingSenderForParentRecipient(
-  sender: ParsedEndpointUri,
-  parentToUri: string,
-): boolean {
-  const parentTo = tryParseEndpointUri(parentToUri)
-  if (!parentTo) return false
-  if (sender.uri === parentTo.uri) return true
-  return (
-    sender.kind === 'project_agent' &&
-    parentTo.kind === 'project_agent' &&
-    sender.projectId === parentTo.projectId
-  )
+async function isMatchingEndpointForSubjectTx(
+  client: PoolClient,
+  endpoint: ParsedEndpointUri,
+  otherUri: string,
+  endpointSubject?: string | null,
+): Promise<boolean> {
+  const other = tryParseEndpointUri(otherUri)
+  if (!other) return false
+  if (endpoint.uri === other.uri) return true
+  if (
+    endpoint.kind === 'project_agent' &&
+    other.kind === 'project_agent' &&
+    endpoint.projectId === other.projectId
+  ) {
+    return true
+  }
+  if (endpointSubject && other.kind === 'owner_agent' && other.tenantSubject === endpointSubject) {
+    return true
+  }
+  if (endpoint.kind === 'owner_agent' && endpointSubject && other.kind === 'project_agent') {
+    const pRes = await client.query(`SELECT subject FROM projects WHERE id = $1 LIMIT 1`, [
+      other.projectId,
+    ])
+    return Boolean(pRes.rows[0] && String(pRes.rows[0].subject) === endpointSubject)
+  }
+  return false
 }
 
 async function enforceDbBurstRateLimitTx(
@@ -226,7 +245,11 @@ export async function sendMeshMessage(
       allowUrgentFromExternal: options.allowUrgentFromExternal,
     })
 
-    const idemKey = buildTenantScopedIdempotencyKey(rawIdemKey, acl.ownerSubject, options.caller.kind)
+    const idemKey = buildTenantScopedIdempotencyKey(
+      rawIdemKey,
+      acl.senderSubject ?? acl.ownerSubject,
+      options.caller.kind,
+    )
 
     const resolveExistingIdempotentTx = async (key: string) => {
       const existingSigRes = await client.query(
@@ -301,8 +324,30 @@ export async function sendMeshMessage(
           `Signal ${parsed.replyToSignalId} is not a valid AgentEvents mesh signal`,
         )
       }
+      const isCrossUserFriendReply = acl.linkSource === 'friend_handshake'
+      const reverseFromMatches = await isMatchingEndpointForSubjectTx(
+        client,
+        from,
+        String(parent.to_uri),
+        acl.senderSubject,
+      )
       if (options.caller.kind === 'bridge') {
-        if (!parent.subject || !acl.ownerSubject || String(parent.subject) !== acl.ownerSubject) {
+        if (isCrossUserFriendReply) {
+          // Cross-user friend_handshake reply strictly requires exact reverse (from, to) of parent
+          const reverseToMatches = await isMatchingEndpointForSubjectTx(
+            client,
+            to,
+            String(parent.from_uri),
+            acl.ownerSubject,
+          )
+          if (!reverseFromMatches || !reverseToMatches) {
+            throw new HttpError(
+              403,
+              'mesh_cross_tenant_denied',
+              'Cross-user friend reply must strictly reverse parent (from, to) endpoints',
+            )
+          }
+        } else if (!parent.subject || !acl.ownerSubject || String(parent.subject) !== acl.ownerSubject) {
           throw new HttpError(
             403,
             'mesh_cross_tenant_denied',
@@ -310,7 +355,7 @@ export async function sendMeshMessage(
           )
         }
       }
-      if (!isMatchingSenderForParentRecipient(from, String(parent.to_uri))) {
+      if (!reverseFromMatches) {
         throw new HttpError(
           403,
           'mesh_invalid_reply_sender',
@@ -345,28 +390,83 @@ export async function sendMeshMessage(
     // Prevent hop reset when reusing an existing traceId without replyToSignalId
     if (!parsed.replyToSignalId && parsed.traceId) {
       if (options.caller.kind === 'bridge' && acl.ownerSubject) {
-        const foreignTraceRes = await client.query(
-          `SELECT 1 FROM platform_signals
-           WHERE trace_id = $1 AND subject IS DISTINCT FROM $2 LIMIT 1`,
-          [traceId, acl.ownerSubject],
-        )
-        if (foreignTraceRes.rows.length > 0) {
-          throw new HttpError(
-            403,
-            'mesh_cross_tenant_denied',
-            'Cannot attach messages to a trace belonging to another tenant',
+        if (acl.linkSource === 'friend_handshake' && acl.senderSubject) {
+          const foreignTraceRes = await client.query(
+            `SELECT 1 FROM platform_signals
+             WHERE trace_id = $1 AND (subject IS NULL OR subject NOT IN ($2, $3)) LIMIT 1`,
+            [traceId, acl.ownerSubject, acl.senderSubject],
           )
+          if (foreignTraceRes.rows.length > 0) {
+            throw new HttpError(
+              403,
+              'mesh_cross_tenant_denied',
+              'Cannot attach messages to a trace belonging to another tenant',
+            )
+          }
+          // Reject attaching to counterparty's private same-tenant trace: if rows already exist on traceId,
+          // at least one existing row must already involve `acl.senderSubject`!
+          const senderConcierge = formatOwnerConciergeUri(acl.senderSubject, 'concierge')
+          const participantRes = await client.query(
+            `SELECT
+               COUNT(*)::int AS total_cnt,
+               COUNT(*) FILTER (
+                 WHERE ps.subject = $2
+                    OR ps.from_uri = $3
+                    OR ps.to_uri = $3
+                    OR EXISTS (
+                      SELECT 1 FROM projects p
+                      WHERE p.subject = $2
+                        AND (
+                          ps.from_uri LIKE ('agent://project/' || p.id || '/%')
+                          OR ps.to_uri LIKE ('agent://project/' || p.id || '/%')
+                        )
+                    )
+               )::int AS sender_cnt
+             FROM platform_signals ps
+             WHERE ps.trace_id = $1`,
+            [traceId, acl.senderSubject, senderConcierge],
+          )
+          const totalCnt = Number(participantRes.rows[0]?.total_cnt ?? 0)
+          const senderCnt = Number(participantRes.rows[0]?.sender_cnt ?? 0)
+          if (totalCnt > 0 && senderCnt === 0) {
+            throw new HttpError(
+              403,
+              'mesh_cross_tenant_denied',
+              'Cannot attach messages to a private trace belonging to another tenant',
+            )
+          }
+        } else {
+          const foreignTraceRes = await client.query(
+            `SELECT 1 FROM platform_signals
+             WHERE trace_id = $1 AND subject IS DISTINCT FROM $2 LIMIT 1`,
+            [traceId, acl.ownerSubject],
+          )
+          if (foreignTraceRes.rows.length > 0) {
+            throw new HttpError(
+              403,
+              'mesh_cross_tenant_denied',
+              'Cannot attach messages to a trace belonging to another tenant',
+            )
+          }
         }
       }
       const fromMatchPattern =
         from.kind === 'project_agent' ? `agent://project/${from.projectId}/%` : from.uri
       const fromMatchOp = from.kind === 'project_agent' ? 'LIKE' : '='
-      const priorRes = await client.query(
-        `SELECT MAX(hop_count)::int AS max_hop, MIN(max_hops)::int AS min_max_hops
-         FROM platform_signals
-         WHERE trace_id = $1 AND to_uri ${fromMatchOp} $2`,
-        [traceId, fromMatchPattern],
-      )
+      const priorRes =
+        acl.linkSource === 'friend_handshake' && acl.senderSubject
+          ? await client.query(
+              `SELECT MAX(hop_count)::int AS max_hop, MIN(max_hops)::int AS min_max_hops
+               FROM platform_signals
+               WHERE trace_id = $1 AND (to_uri ${fromMatchOp} $2 OR subject = $3)`,
+              [traceId, fromMatchPattern, acl.senderSubject],
+            )
+          : await client.query(
+              `SELECT MAX(hop_count)::int AS max_hop, MIN(max_hops)::int AS min_max_hops
+               FROM platform_signals
+               WHERE trace_id = $1 AND to_uri ${fromMatchOp} $2`,
+              [traceId, fromMatchPattern],
+            )
       if (priorRes.rows[0]?.max_hop !== null && priorRes.rows[0]?.max_hop !== undefined) {
         hopCount = Number(priorRes.rows[0].max_hop) + 1
         effectiveMaxHops = Math.min(

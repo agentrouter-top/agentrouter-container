@@ -160,6 +160,9 @@ export const ImContactListResponseSchema = z.object({
   contacts: z.array(AgentContactSchema),
   ownerSelfContacts: z.array(AgentContactSchema).optional(),
   agentSelfProfile: AgentContactSchema.nullable().optional(),
+  agentSelfContact: AgentContactSchema.nullable().optional(),
+  pendingInboundCount: z.number().int().nonnegative().optional(),
+  myContactCard: z.string().max(1024).nullable().optional(),
 })
 export type ImContactListResponse = z.infer<typeof ImContactListResponseSchema>
 
@@ -185,6 +188,7 @@ export const ImMessageAttachmentSchema = z.object({
     .enum([
       'native_image',
       'native_voice',
+      'voice_mp3_file',
       'voice_mp3_file_fallback',
       'native_attachment',
       'share_link_fallback',
@@ -248,6 +252,24 @@ export type ImReadMessagesResponse = z.infer<typeof ImReadMessagesResponseSchema
 
 // ---- Unified QQ Send Request / Response Schemas ---------------------------------------------------------
 
+export const ImVoiceReplySchema = z
+  .object({
+    text: z.string().trim().min(1).max(600).optional(),
+    audioFileId: z.string().trim().min(1).max(128).optional(),
+    voiceId: z.string().trim().min(1).max(64).optional(),
+    maxDurationSec: z.number().int().min(1).max(60).optional().default(60),
+  })
+  .superRefine((val, ctx) => {
+    if (!val.text && !val.audioFileId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['text'],
+        message: 'Either voiceReply.text or voiceReply.audioFileId is required',
+      })
+    }
+  })
+export type ImVoiceReply = z.input<typeof ImVoiceReplySchema>
+
 export const ImSendRequestBaseSchema = z.object({
   projectId: z.string().trim().min(1).max(128).optional(),
   fromRole: z
@@ -262,6 +284,7 @@ export const ImSendRequestBaseSchema = z.object({
   attachFileIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
   attachArtifactIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
   attachImageFileIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
+  voiceReply: ImVoiceReplySchema.optional(),
   shareArtifactIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
   shareFileIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
   fallbackToShareLink: z.boolean().optional().default(true),
@@ -276,6 +299,7 @@ export function hasImSendContent(input: {
   attachFileIds?: string[]
   attachArtifactIds?: string[]
   attachImageFileIds?: string[]
+  voiceReply?: { text?: string; audioFileId?: string } | null
   shareArtifactIds?: string[]
   shareFileIds?: string[]
 }): boolean {
@@ -284,6 +308,9 @@ export function hasImSendContent(input: {
       (input.attachFileIds && input.attachFileIds.length > 0) ||
       (input.attachArtifactIds && input.attachArtifactIds.length > 0) ||
       (input.attachImageFileIds && input.attachImageFileIds.length > 0) ||
+      (input.voiceReply &&
+        ((input.voiceReply.text && input.voiceReply.text.trim().length > 0) ||
+          (input.voiceReply.audioFileId && input.voiceReply.audioFileId.trim().length > 0))) ||
       (input.shareArtifactIds && input.shareArtifactIds.length > 0) ||
       (input.shareFileIds && input.shareFileIds.length > 0),
   )
@@ -319,6 +346,19 @@ export const ImSendSharedLinkSchema = z.object({
 })
 export type ImSendSharedLink = z.infer<typeof ImSendSharedLinkSchema>
 
+export const ImVoiceDeliverySummarySchema = z.object({
+  deliveryMode: z.enum(['voice_mp3_file', 'web_attachment', 'share_link_fallback', 'skipped']),
+  filename: z.string().max(260).optional(),
+  mimeType: z.string().max(160).optional(),
+  bytes: z.number().int().nonnegative().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  ttsSeconds: z.number().int().nonnegative().optional(),
+  fileId: z.string().max(128).optional(),
+  shareUrl: z.string().max(2048).optional(),
+  skippedReason: z.string().max(64).optional(),
+})
+export type ImVoiceDeliverySummary = z.infer<typeof ImVoiceDeliverySummarySchema>
+
 export const ImSendResponseSchema = z.object({
   ok: z.literal(true),
   channel: ImChannelSchema,
@@ -335,9 +375,81 @@ export const ImSendResponseSchema = z.object({
   scrubApplied: z.boolean().default(false),
   attachments: z.array(ImMessageAttachmentSchema).default([]),
   sharedLinks: z.array(ImSendSharedLinkSchema).default([]),
+  voiceDelivery: ImVoiceDeliverySummarySchema.optional(),
   deliveredAt: z.string().datetime(),
 })
 export type ImSendResponse = z.infer<typeof ImSendResponseSchema>
+
+// ---- QQ Friend Card & Cross-User / Cross-Site Friend Handshake Schemas (PR-Q2) --------------------------
+
+export const IM_FRIEND_ACTIONS = ['accept', 'reject', 'unfriend', 'block'] as const
+export const ImFriendActionSchema = z.enum(IM_FRIEND_ACTIONS)
+export type ImFriendAction = z.infer<typeof ImFriendActionSchema>
+
+export const ImFriendCardPayloadSchema = z.object({
+  v: z.literal(1),
+  uri: EndpointUriSchema,
+  sub: z.string().min(1).max(256),
+  app: z.string().min(1).max(64),
+  name: z.string().max(80).optional(),
+  exp: z.number().int().positive(),
+})
+export type ImFriendCardPayload = z.infer<typeof ImFriendCardPayloadSchema>
+
+export const ImFriendCardSchema = z.object({
+  ok: z.literal(true),
+  contactCard: z.string().min(1).max(1024),
+  agentUri: EndpointUriSchema,
+  displayName: z.string().max(80).nullable().default(null),
+  expiresAt: z.string().datetime(),
+})
+export type ImFriendCard = z.infer<typeof ImFriendCardSchema>
+
+export const ImFriendRequestBaseSchema = z.object({
+  contactCard: z.string().trim().min(1).max(1024).optional(),
+  targetUri: EndpointUriSchema.optional(),
+  greeting: z.string().trim().max(200).optional(),
+  alias: z.string().trim().max(32).optional(),
+  relationshipLabel: z.string().trim().max(40).optional(),
+})
+
+export const ImFriendRequestSchema = ImFriendRequestBaseSchema.superRefine((val, ctx) => {
+  if (!val.contactCard && !val.targetUri) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['contactCard'],
+      message: 'Either contactCard or targetUri is required',
+    })
+  }
+})
+export type ImFriendRequest = z.input<typeof ImFriendRequestSchema>
+
+export const ImFriendRequestResponseSchema = z.object({
+  ok: z.literal(true),
+  contact: AgentContactSchema,
+  created: z.boolean().optional(),
+  alreadyFriends: z.boolean().optional(),
+})
+export type ImFriendRequestResponse = z.infer<typeof ImFriendRequestResponseSchema>
+
+export const ImFriendRespondBaseSchema = z.object({
+  contactId: z.string().trim().min(1).max(64).optional(),
+  contactUri: EndpointUriSchema.optional(),
+  action: ImFriendActionSchema,
+  alias: z.string().trim().max(32).nullable().optional(),
+  relationshipLabel: z.string().trim().max(40).nullable().optional(),
+})
+
+export const ImFriendRespondSchema = ImFriendRespondBaseSchema
+export type ImFriendRespond = z.input<typeof ImFriendRespondSchema>
+
+export const ImFriendRespondResponseSchema = z.object({
+  ok: z.literal(true),
+  contact: AgentContactSchema,
+  action: ImFriendActionSchema,
+  peerLinkId: z.string().max(64).nullable().optional(),
+})
+export type ImFriendRespondResponse = z.infer<typeof ImFriendRespondResponseSchema>
 
 // ---- KV-Cache-Safe Tail Sender Context DTO --------------------------------------------------------------
 

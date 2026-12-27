@@ -175,6 +175,18 @@ export class ChannelReplyService {
     this.nowFn = options.now ?? (() => new Date())
   }
 
+  getWechatUploadTransportOptions(): {
+    defaultCdnBaseUrl: string
+    outboundUploadTimeoutMs: number
+    cdnUploadOptions?: WechatCdnUploadSecurityOptions
+  } {
+    return {
+      defaultCdnBaseUrl: this.defaultCdnBaseUrl,
+      outboundUploadTimeoutMs: this.outboundUploadTimeoutMs,
+      cdnUploadOptions: this.cdnUploadOptions,
+    }
+  }
+
   hasValidReplyWindow(endpoint: ExternalEndpointRecord, nowMs: number = this.nowFn().getTime()): boolean {
     if (endpoint.kind !== 'wechat_ilink' || endpoint.status !== 'active') return false
     if (!endpoint.encryptedCredentialsJson) return false

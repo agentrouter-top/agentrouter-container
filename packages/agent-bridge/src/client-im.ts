@@ -6,6 +6,8 @@ import {
   BridgeErrorResponseSchema,
   ImContactListResponseSchema,
   ImContactUpsertResponseSchema,
+  ImFriendRequestResponseSchema,
+  ImFriendRespondResponseSchema,
   ImListConversationsResponseSchema,
   ImReadMessagesResponseSchema,
   ImSendResponseSchema,
@@ -14,6 +16,10 @@ import {
   type ImContactListResponse,
   type ImContactUpsertRequest,
   type ImContactUpsertResponse,
+  type ImFriendRequest,
+  type ImFriendRequestResponse,
+  type ImFriendRespond,
+  type ImFriendRespondResponse,
   type ImFriendshipStatus,
   type ImListConversationsResponse,
   type ImReadMessagesResponse,
@@ -34,6 +40,7 @@ export interface ListBridgeImContactsQuery {
   kind?: ImContactKind
   friendshipStatus?: ImFriendshipStatus
   includeBlocked?: boolean
+  includeMyCard?: boolean
   contactUri?: string
   limit?: number
 }
@@ -150,6 +157,7 @@ export async function listBridgeImContacts(
   if (query.kind) params.set('kind', query.kind)
   if (query.friendshipStatus) params.set('friendshipStatus', query.friendshipStatus)
   if (query.includeBlocked) params.set('includeBlocked', 'true')
+  if (query.includeMyCard) params.set('includeMyCard', 'true')
   if (query.contactUri) params.set('contactUri', query.contactUri)
   if (query.limit !== undefined) params.set('limit', String(query.limit))
   const qs = params.toString()
@@ -173,7 +181,8 @@ export async function sendBridgeImMessage(
   const hasAttachments = Boolean(
     (input.attachFileIds && input.attachFileIds.length > 0) ||
       (input.attachArtifactIds && input.attachArtifactIds.length > 0) ||
-      (input.attachImageFileIds && input.attachImageFileIds.length > 0),
+      (input.attachImageFileIds && input.attachImageFileIds.length > 0) ||
+      Boolean(input.voiceReply),
   )
   const raw = await imRequest<unknown>(
     client,
@@ -229,4 +238,38 @@ export async function readBridgeImMessages(
     options,
   )
   return ImReadMessagesResponseSchema.parse(raw)
+}
+
+export async function sendBridgeImFriendRequest(
+  client: ImClientTarget,
+  projectId: string,
+  input: ImFriendRequest,
+  options?: ImClientRequestOptions,
+): Promise<ImFriendRequestResponse> {
+  const raw = await imRequest<unknown>(
+    client,
+    projectId,
+    'POST',
+    `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/im/friend-requests`,
+    input,
+    options,
+  )
+  return ImFriendRequestResponseSchema.parse(raw)
+}
+
+export async function respondBridgeImFriendRequest(
+  client: ImClientTarget,
+  projectId: string,
+  input: ImFriendRespond,
+  options?: ImClientRequestOptions,
+): Promise<ImFriendRespondResponse> {
+  const raw = await imRequest<unknown>(
+    client,
+    projectId,
+    'POST',
+    `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/im/friend-requests/respond`,
+    input,
+    options,
+  )
+  return ImFriendRespondResponseSchema.parse(raw)
 }

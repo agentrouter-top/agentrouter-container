@@ -17,6 +17,7 @@ import {
 } from '../../kit/elements/cli-activity-stream.js'
 import { appendGfmInlineTokens, lexGfmBlocks } from '../../kit/markdown-gfm.js'
 import { formatBytes, formatTime } from '../../modules/state.js'
+import { appendInlineAudioBars, isInlineAudioAttachment } from '../../modules/inline-audio-bar.js'
 import { isVoiceAttachment } from '../../modules/voice-bubble.js'
 import { createAttachmentIconSvg, createEl, getDocument } from './dom-svg.js'
 import {
@@ -1476,7 +1477,7 @@ export function createS2dStream({
 
     // Render `↳` attachment sub-line ONLY when the turn actually has attachments (ZERO workspace file-count noise!)
     const rawAtts = Array.isArray(payload.attachments) ? payload.attachments : []
-    const fileAtts = rawAtts.filter((a) => a && !isVoiceAttachment(a) && (a.filename || a.name))
+    const fileAtts = rawAtts.filter((a) => a && !isVoiceAttachment(a) && !isInlineAudioAttachment(a) && (a.filename || a.name))
     if (fileAtts.length > 0) {
       const tree = createEl(d, 'div', 'v5-s2d-att-tree')
       fileAtts.forEach((att, idx) => {
@@ -1498,6 +1499,7 @@ export function createS2dStream({
       })
       col.appendChild(tree)
     }
+    appendInlineAudioBars(col, rawAtts, { projectId: currentProjectId, doc: d })
 
     const timeText = formatTime(evt.createdAt)
     const timeEl = createEl(d, 'span', 'v5-s2d-time', timeText)
@@ -1509,7 +1511,8 @@ export function createS2dStream({
     // Pure #FFFFFF editorial Markdown prose — ZERO bubble/card wrapper, ZERO fake `定位/下载` file cards!
     const ansEl = createEl(d, 'div', 'v5-open-ans')
     if (evt.seq != null) ansEl.dataset.eventSeq = String(evt.seq)
-    renderEditorialMarkdown(ansEl, cleanBody, d)
+    if (cleanBody) renderEditorialMarkdown(ansEl, cleanBody, d)
+    appendInlineAudioBars(ansEl, (evt.payload || evt)?.attachments, { projectId: currentProjectId, doc: d })
     return ansEl
   }
 
@@ -2381,17 +2384,19 @@ export function createS2dStream({
           segments.push({ type: 'user', key, evt })
         } else if (role === 'agent') {
           const rawBody = String(payload.body || '').trim()
-          if (!rawBody) continue
-          const hasCachedNode = agentNodesByKey.has(key) && agentBodyByKey.get(key) === rawBody
+          const hasAudioAtts = Array.isArray(payload.attachments) && payload.attachments.some(isInlineAudioAttachment)
+          if (!rawBody && !hasAudioAtts) continue
+          const bodyKey = hasAudioAtts ? `${rawBody}|a${payload.attachments.length}` : rawBody
+          const hasCachedNode = agentNodesByKey.has(key) && agentBodyByKey.get(key) === bodyKey
           let cleanBody = ''
           let qoSpec = null
           if (hasCachedNode) {
             qoSpec = agentQuickOptsByKey.get(key) || null
           } else {
-            cleanBody = sanitizeAgentText(rawBody)
-            if (!cleanBody) continue
+            cleanBody = rawBody ? sanitizeAgentText(rawBody) : ''
+            if (!cleanBody && !hasAudioAtts) continue
             qoSpec = extractQuickOptionsSpec(evt, sanitizeAgentText)
-            agentBodyByKey.set(key, rawBody)
+            agentBodyByKey.set(key, bodyKey)
             agentQuickOptsByKey.set(key, qoSpec)
           }
           seenMsgKeys.add(key)

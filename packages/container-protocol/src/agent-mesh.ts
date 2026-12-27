@@ -25,6 +25,7 @@ export const MESH_TRUST_LEVELS = [
   'trusted_platform',
   'trusted_project',
   'trusted_system',
+  'peer_friend',
   'untrusted_external',
 ] as const
 export const MeshTrustLevelSchema = z.enum(MESH_TRUST_LEVELS)
@@ -58,6 +59,8 @@ export type MeshHumanChannel = z.infer<typeof MeshHumanChannelSchema>
 export const CANONICAL_MESH_TOPICS = [
   'agent.mesh_message',
   'agent.mesh_reply',
+  'agent.friend_request',
+  'agent.friend_accepted',
   'external.ingest.batch',
   'external.endpoint.reauth_required',
   'meeting.handoff',
@@ -446,12 +449,14 @@ export const EndpointUriSchema = z
 
 /**
  * Peer-link pattern URI parser: allows concrete `agent://project/<pid>/<role>`,
- * wildcard project pattern `agent://project/<pid>/*`, or concrete `agent://platform/<id>`.
+ * wildcard project pattern `agent://project/<pid>/*`, `agent://owner/<encSubject>/<role|*>`,
+ * or concrete `agent://platform/<id>`.
  */
 export function parseMeshPeerLinkUri(
   uri: string,
 ):
   | { kind: 'project_pattern'; projectId: string; role: string | '*'; uri: string }
+  | { kind: 'owner_pattern'; tenantSubject: string; role: string | '*'; uri: string }
   | { kind: 'platform_agent'; agentId: string; uri: string } {
   validateRawUriEnvelope(uri)
   if (uri.startsWith('agent://project/')) {
@@ -470,11 +475,29 @@ export function parseMeshPeerLinkUri(
     }
     return { kind: 'project_pattern', projectId, role, uri: `agent://project/${projectId}/${role}` }
   }
+  if (uri.startsWith('agent://owner/')) {
+    const rest = uri.slice('agent://owner/'.length)
+    const parts = rest.split('/')
+    if (parts.length !== 2) {
+      throw new Error('Peer link URI must match agent://owner/<encSubject>/<role|*>')
+    }
+    const tenantSubject = decodeEncodedSubjectSegment(parts[0]!)
+    const role = parts[1]!
+    if (role !== '*' && !AGENT_ROLE_RE.test(role)) {
+      throw new Error(`Invalid role in owner peer link URI: ${role}`)
+    }
+    return {
+      kind: 'owner_pattern',
+      tenantSubject,
+      role,
+      uri: `agent://owner/${encodeURIComponent(tenantSubject)}/${role}`,
+    }
+  }
   const parsed = parseEndpointUri(uri)
   if (parsed.kind === 'platform_agent') {
     return { kind: 'platform_agent', agentId: parsed.agentId, uri: parsed.uri }
   }
-  throw new Error('Peer link URI must target an agent://project/* or agent://platform/* endpoint')
+  throw new Error('Peer link URI must target an agent://project/*, agent://owner/*, or agent://platform/* endpoint')
 }
 
 export function uriMatchesPeerLinkPattern(concreteUri: string, patternUri: string): boolean {
@@ -484,6 +507,11 @@ export function uriMatchesPeerLinkPattern(concreteUri: string, patternUri: strin
     const pattern = parseMeshPeerLinkUri(patternUri)
     if (pattern.kind === 'platform_agent') {
       return concrete.kind === 'platform_agent' && concrete.agentId === pattern.agentId
+    }
+    if (pattern.kind === 'owner_pattern') {
+      if (concrete.kind !== 'owner_agent') return false
+      if (concrete.tenantSubject !== pattern.tenantSubject) return false
+      return pattern.role === '*' || pattern.role === concrete.role
     }
     if (concrete.kind !== 'project_agent') return false
     if (concrete.projectId !== pattern.projectId) return false
@@ -561,9 +589,15 @@ export const MeshSendResponseSchema = z.object({
 })
 export type MeshSendResponse = z.infer<typeof MeshSendResponseSchema>
 
+export const MESH_LINK_KINDS = ['same_tenant', 'friend_handshake'] as const
+export const MeshLinkKindSchema = z.enum(MESH_LINK_KINDS)
+export type MeshLinkKind = z.infer<typeof MeshLinkKindSchema>
+
 export const MeshPeerLinkSchema = z.object({
   id: z.string().min(1).max(64),
   ownerSubject: z.string().min(1).max(256),
+  peerOwnerSubject: z.string().min(1).max(256).nullable().optional(),
+  linkKind: MeshLinkKindSchema.default('same_tenant'),
   sourceUri: z.string().min(1).max(MESH_URI_MAX_LENGTH),
   targetUri: z.string().min(1).max(MESH_URI_MAX_LENGTH),
   bidirectional: z.boolean().default(true),
@@ -612,6 +646,7 @@ export type DeleteMeshPeerLinkResponse = z.infer<typeof DeleteMeshPeerLinkRespon
 
 export const MESH_PEER_LINK_SOURCES = [
   'explicit_link',
+  'friend_handshake',
   'external_ref',
   'same_tenant_policy',
   'same_project',
@@ -622,7 +657,7 @@ export type MeshPeerLinkSource = z.infer<typeof MeshPeerLinkSourceSchema>
 
 export const MeshPeerDescriptorSchema = z.object({
   uri: EndpointUriSchema,
-  kind: z.enum(['project_agent', 'platform_agent']),
+  kind: z.enum(['project_agent', 'owner_agent', 'platform_agent']),
   projectId: z.string().min(1).max(128).nullable().default(null),
   projectTitle: z.string().max(240).nullable().default(null),
   role: z.string().max(64).nullable().default(null),

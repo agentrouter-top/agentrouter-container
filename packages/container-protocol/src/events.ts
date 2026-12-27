@@ -38,8 +38,9 @@ export const EventAttachmentSchema = z.object({
   filename: z.string().min(1),
   mimeType: z.string().min(1),
   bytes: z.number().int().nonnegative(),
-  kind: z.enum(['file', 'voice']).optional(),
+  kind: z.enum(['file', 'voice', 'audio', 'image']).optional(),
   durationMs: z.number().int().nonnegative().optional(),
+  url: z.string().max(2048).optional(),
 })
 export type EventAttachment = z.infer<typeof EventAttachmentSchema>
 

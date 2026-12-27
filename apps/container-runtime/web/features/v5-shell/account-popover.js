@@ -81,11 +81,13 @@ export function renderAccountPopoverInto(
     commerceKit = null,
     wechatEndpoint = null,
     wechatEndpoints = null,
+    imPendingInboundCount = 0,
     onClose = null,
     onOpenIdentityDialog = null,
     onOpenBillingModal = null,
     onOpenAccountDrawer = null,
     onOpenWechatBindModal = null,
+    onOpenImContactsModal = null,
     onOpenChangelogModal = null,
     onSignOut = null,
   } = {},
@@ -247,6 +249,32 @@ export function renderAccountPopoverInto(
       }, [
         h('span', { text: '微信收件' }, [], d),
         wxRightEl,
+      ], d),
+    )
+  }
+
+  if (typeof onOpenImContactsModal === 'function') {
+    const pendingCount = Math.max(0, Number(imPendingInboundCount) || 0)
+    const imRightEl = pendingCount > 0
+      ? h('span', { id: 'v5-acct-im-status', class: 'v5-acct-im-pending' }, [
+          h('span', { class: 'v5-acct-im-dot', 'aria-hidden': 'true' }, [], d),
+          h('span', { text: `${pendingCount} 条申请` }, [], d),
+        ], d)
+      : h('span', { id: 'v5-acct-im-status', class: 'v5-acct-arrow', text: '→' }, [], d)
+    menuItems.push(
+      h('button', {
+        id: 'v5-acct-btn-im-contacts',
+        type: 'button',
+        class: 'v5-acct-menu-btn',
+        on: {
+          click: () => {
+            onClose?.()
+            onOpenImContactsModal({ source: 'account_popover' })
+          },
+        },
+      }, [
+        h('span', { text: '通讯录与称呼备注' }, [], d),
+        imRightEl,
       ], d),
     )
   }

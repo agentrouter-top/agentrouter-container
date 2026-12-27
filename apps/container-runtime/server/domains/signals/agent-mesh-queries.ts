@@ -39,6 +39,7 @@ const WAKEUP_RANK: Record<MeshWakeupPolicy, number> = {
 }
 const PEER_SOURCE_PRIORITY: Record<MeshPeerDescriptor['linkSource'], number> = {
   explicit_link: 4,
+  friend_handshake: 4,
   external_ref: 3,
   same_tenant_policy: 2,
   same_project: 1,
@@ -120,10 +121,27 @@ export async function listMeshPeers(
   }
 
   const linksRes = await pool.query(
-    `SELECT source_uri, target_uri, bidirectional, allowed_topics_json, max_wakeup_policy
-     FROM mesh_peer_links WHERE owner_subject = $1 AND enabled = TRUE`,
+    `SELECT * FROM mesh_peer_links WHERE owner_subject = $1 AND enabled = TRUE`,
     [ownerSubject],
   )
+  const friendContactMeta = new Map<string, { label: string | null; blocked: boolean }>()
+  const hasFriendLinks = linksRes.rows.some((r) => r.link_kind === 'friend_handshake')
+  if (hasFriendLinks) {
+    try {
+      const cRes = await pool.query(
+        `SELECT contact_uri, alias, display_name, blocked FROM agent_contacts WHERE owner_subject = $1`,
+        [ownerSubject],
+      )
+      for (const c of cRes.rows) {
+        const label =
+          (c.alias ? String(c.alias) : null) ?? (c.display_name ? String(c.display_name) : null)
+        friendContactMeta.set(String(c.contact_uri), { label, blocked: Boolean(c.blocked) })
+      }
+    } catch {
+      // non-fatal if agent_contacts not bootstrapped
+    }
+  }
+
   for (const row of linksRes.rows) {
     let srcParsed: ReturnType<typeof parseMeshPeerLinkUri>
     let tgtParsed: ReturnType<typeof parseMeshPeerLinkUri>
@@ -139,6 +157,35 @@ export async function listMeshPeers(
         )
       : ['agent.mesh_message', 'agent.mesh_reply']
     const maxWakeupPolicy = String(row.max_wakeup_policy) as MeshWakeupPolicy
+
+    if (row.link_kind === 'friend_handshake') {
+      const peerPat =
+        srcParsed.kind === 'owner_pattern' && srcParsed.tenantSubject === ownerSubject
+          ? tgtParsed
+          : srcParsed
+      if (peerPat.kind === 'owner_pattern') {
+        const role = peerPat.role === '*' ? 'concierge' : peerPat.role
+        const peerUri = formatEndpointUri({
+          kind: 'owner_agent',
+          tenantSubject: peerPat.tenantSubject,
+          role,
+        })
+        const meta = friendContactMeta.get(peerUri)
+        if (meta?.blocked) continue
+        upsertPeer({
+          uri: peerUri,
+          kind: 'owner_agent',
+          projectId: null,
+          projectTitle: meta?.label ?? null,
+          role,
+          agentId: null,
+          linkSource: 'friend_handshake',
+          maxWakeupPolicy: maxWakeupPolicy === 'passive_index' ? 'passive_index' : 'when_idle',
+          allowedTopics,
+        })
+      }
+      continue
+    }
 
     const registerPeer = (peerPat: ReturnType<typeof parseMeshPeerLinkUri>) => {
       if (peerPat.kind === 'project_pattern') {
@@ -157,7 +204,7 @@ export async function listMeshPeers(
           maxWakeupPolicy,
           allowedTopics,
         })
-      } else {
+      } else if (peerPat.kind === 'platform_agent') {
         upsertPeer({
           uri: peerPat.uri,
           kind: 'platform_agent',

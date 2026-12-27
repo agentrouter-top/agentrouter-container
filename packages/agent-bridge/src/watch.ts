@@ -2438,6 +2438,18 @@ export class AgentWatchDaemon {
         },
         isTerminalProjectStatus: (status) => TERMINAL_PROJECT_STATUSES.has(status),
         isLeaseExpired: (leaseExpiresAt, nowMs) => isLeaseExpired(leaseExpiresAt, nowMs),
+        isContactMuted: async (projectId, senderUri) => {
+          try {
+            const res = await listBridgeImContacts(this.client, projectId, {
+              contactUri: senderUri,
+              includeBlocked: true,
+              limit: 1,
+            })
+            return Boolean(res.contacts[0]?.muted || res.contacts[0]?.blocked)
+          } catch {
+            return false
+          }
+        },
       },
       signal,
       options,

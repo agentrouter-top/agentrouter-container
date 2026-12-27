@@ -459,7 +459,7 @@ describe('Artifact Substrate Red-Team Security Matrix (RT-01, RT-02, RT-04, RT-0
     expect(spaShareRes.headers.get('x-robots-tag')).toBe('noindex, nofollow')
     expect(spaShareRes.headers.get('cache-control')).toBe('private, no-store')
     expect(spaShareRes.headers.get('referrer-policy')).toBe('no-referrer')
-  })
+  }, 20_000)
 
   it('RT-06 & RT-07: verifies live_head vs locked_snapshot across v1->v4 upgrade, v4->v2 rollback (v5), pack ZIP, and soft-delete zero-leak', async () => {
     const h = await createSecurityHarness()

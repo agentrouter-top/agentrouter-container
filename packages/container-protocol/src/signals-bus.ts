@@ -94,7 +94,7 @@ export const PlatformSignalSchema = z.object({
   maxHops: z.number().int().min(1).max(3).optional(),
   wakeupPolicy: z.enum(['passive_index', 'when_idle', 'urgent']).optional(),
   trustLevel: z
-    .enum(['trusted_platform', 'trusted_project', 'trusted_system', 'untrusted_external'])
+    .enum(['trusted_platform', 'trusted_project', 'trusted_system', 'peer_friend', 'untrusted_external'])
     .optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),

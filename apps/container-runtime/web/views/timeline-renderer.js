@@ -35,6 +35,7 @@ import {
   resolveSpecialistDirectory,
   sanitizeCustomerText,
 } from '../modules/team-ops.js'
+import { isInlineAudioAttachment, renderInlineAudioBar } from '../modules/inline-audio-bar.js'
 import { isVoiceAttachment, renderVoiceBubble } from '../modules/voice-bubble.js'
 import { isCanvasPreviewableFile } from '../modules/workspace-canvas.js'
 import {
@@ -78,8 +79,9 @@ export function createTimelineRenderer(ctx) {
 
   function renderTextEventBody(row, evt, role, lane, payload, fileNameMap, { isNewRow = false } = {}) {
     const attachments = payload.attachments || []
-    const voiceAtts = attachments.filter(isVoiceAttachment)
-    const fileAtts = attachments.filter((a) => !isVoiceAttachment(a))
+    const audioBarAtts = attachments.filter(isInlineAudioAttachment)
+    const voiceAtts = attachments.filter((a) => isVoiceAttachment(a) && !isInlineAudioAttachment(a))
+    const fileAtts = attachments.filter((a) => !isVoiceAttachment(a) && !isInlineAudioAttachment(a))
     const suppressTextBubble = isAutoVoicePlaceholderBody(payload.body, attachments)
     let cleanBody =
       role === 'agent'
@@ -210,14 +212,12 @@ export function createTimelineRenderer(ctx) {
 
     for (const vAtt of voiceAtts) {
       if (state.activeProjectId) {
-        row.appendChild(
-          renderVoiceBubble({
-            projectId: state.activeProjectId,
-            attachment: vAtt,
-            role,
-          }),
-        )
+        row.appendChild(renderVoiceBubble({ projectId: state.activeProjectId, attachment: vAtt, role }))
       }
+    }
+    for (const aAtt of audioBarAtts) {
+      const bar = renderInlineAudioBar({ attachment: aAtt, projectId: state.activeProjectId })
+      if (bar) row.appendChild(bar)
     }
   }
 
