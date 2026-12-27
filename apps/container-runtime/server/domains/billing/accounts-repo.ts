@@ -546,66 +546,54 @@ export class BillingAccountsDomain {
       (await this.buildBillingAccountSummary(this.ctx.pool, activeCtx.account, subject))
 
     const activeWalletStatus = await this.getCreditStatusForWalletSubject(activeAccount.walletSubject)
+    const remoteSnap =
+      this.ctx.billingAuthority && this.ctx.billingAuthority.mode !== 'standalone'
+        ? await this.ctx.billingAuthority.getBillingSnapshot(subject, { billingAccountId: activeAccount.id })
+        : null
+    const effectiveBalanceCredits = remoteSnap ? remoteSnap.wallet.effectiveTotalBalancePoints : activeAccount.balanceCredits
     const usageQuotaPolicy = this.ctx.getUsageQuotaPolicy()
     const { policy: lanePolicy, source: laneSource } = this.ctx.resolveLaneQuotaPolicy(
       activeCtx.account.laneQuotaOverride,
       {
-        activePlanId: activeAccount.activeSubscription?.planId ?? null,
+        activePlanId: remoteSnap?.activePlan?.planId ?? activeAccount.activeSubscription?.planId ?? null,
         activePlanLaneQuotaPolicy:
-          activeAccount.activeSubscription?.planSnapshot?.laneQuotaPolicy ?? null,
+          remoteSnap?.activePlan?.laneQuotaPolicySnapshot ?? activeAccount.activeSubscription?.planSnapshot?.laneQuotaPolicy ?? null,
       },
     )
-    const leasesMap = await this.ctx.getActiveLeaseTotalsByWalletTx(this.ctx.pool, [
-      activeAccount.walletSubject,
-    ])
+    const leasesMap = await this.ctx.getActiveLeaseTotalsByWalletTx(this.ctx.pool, [activeAccount.walletSubject])
     const activeLeases = leasesMap.get(activeAccount.walletSubject) ?? EMPTY_ACTIVE_LEASE_TOTALS
 
     const evalSummary = evaluateUsageQuotaState({
-      policy: usageQuotaPolicy,
-      billingMode: this.ctx.getBillingMode(),
-      payerType: activeAccount.type,
-      billableTokens: 0,
+      policy: usageQuotaPolicy, billingMode: this.ctx.getBillingMode(), payerType: activeAccount.type, billableTokens: 0,
       monthlyPassTokensTotal: activeAccount.activeSubscription?.monthlyTokensTotal ?? null,
       monthlyPassTokensUsed: activeAccount.activeSubscription?.monthlyTokensUsed ?? 0,
       memberMonthlyTokenLimit: activeAccount.memberMonthlyTokenLimit,
       memberMonthlyTokensUsed: activeAccount.memberMonthlyTokensUsed,
-      availableBalanceCredits: activeAccount.balanceCredits,
+      availableBalanceCredits: effectiveBalanceCredits,
     })
     const baseLaneInput = {
-      payerType: activeAccount.type,
-      balanceCredits: activeAccount.balanceCredits,
-      usageQuotaPolicy,
-      evalSummary,
-      activeSubscription: activeAccount.activeSubscription,
-      memberMonthlyTokenLimit: activeAccount.memberMonthlyTokenLimit,
-      memberMonthlyTokensUsed: activeAccount.memberMonthlyTokensUsed,
-      activeLeases,
-      lanePolicy,
-      laneSource,
+      payerType: activeAccount.type, balanceCredits: effectiveBalanceCredits, usageQuotaPolicy, evalSummary,
+      activeSubscription: activeAccount.activeSubscription, memberMonthlyTokenLimit: activeAccount.memberMonthlyTokenLimit,
+      memberMonthlyTokensUsed: activeAccount.memberMonthlyTokensUsed, activeLeases, lanePolicy, laneSource,
+      ...(remoteSnap?.pools?.length ? { pools: remoteSnap.pools } : {}),
     }
     const initialLaneQuota = buildAccountBillingLaneQuota(baseLaneInput)
-    const projectUsage = await this.listProjectUsageForSubject(
-      subject,
-      initialLaneQuota.workerQuotaState,
-    )
+    const projectUsage = await this.listProjectUsageForSubject(subject, initialLaneQuota.workerQuotaState)
     const aggPerLane: Record<string, LaneUsageMetrics> = {}
     let totalWorkerArrears = 0
     for (const p of projectUsage) {
       totalWorkerArrears += p.workerArrearsCredits
       for (const [laneKey, metrics] of Object.entries(p.usageByLane)) {
         const cur = aggPerLane[laneKey] ?? { billableTokens: 0, creditsCharged: 0, arrearsCredits: 0 }
-        aggPerLane[laneKey] = {
-          billableTokens: cur.billableTokens + metrics.billableTokens,
-          creditsCharged: cur.creditsCharged + metrics.creditsCharged,
-          arrearsCredits: cur.arrearsCredits + metrics.arrearsCredits,
-        }
+        aggPerLane[laneKey] = { billableTokens: cur.billableTokens + metrics.billableTokens, creditsCharged: cur.creditsCharged + metrics.creditsCharged, arrearsCredits: cur.arrearsCredits + metrics.arrearsCredits }
       }
     }
-    const laneQuota = buildAccountBillingLaneQuota({
-      ...baseLaneInput,
-      workerArrearsCredits: totalWorkerArrears,
-      perLaneUsage: aggPerLane,
-    })
+    const laneQuota = buildAccountBillingLaneQuota({ ...baseLaneInput, workerArrearsCredits: totalWorkerArrears, perLaneUsage: aggPerLane })
+    if (remoteSnap) {
+      activeAccount.balanceCredits = effectiveBalanceCredits
+      activeAccount.frontdeskReserveCredits = laneQuota.protectedFloorCredits
+      activeAccount.workerSpendableCredits = laneQuota.workerSpendableCredits
+    }
 
     return {
       billingMode: this.ctx.getBillingMode(),

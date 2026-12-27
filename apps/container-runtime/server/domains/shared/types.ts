@@ -47,6 +47,7 @@ import type {
 } from '../../config.ts'
 import { HttpError } from '../../errors.ts'
 import type { SandboxStorage } from '../../storage.ts'
+import type { BillingAuthority } from '../billing/billing-authority.ts'
 import type { WalletActiveLeaseTotals } from '../billing/lane-quota-engine.ts'
 import type { LaneQuotaPolicyOverride } from '../billing/lane-quota-policy.ts'
 
@@ -108,6 +109,8 @@ export interface BillingAccountRow {
   name: string
   ownerSubject: string
   walletSubject: string
+  storeAccountId?: string | null
+  autoPlatformOverflow?: boolean
   laneQuotaOverride?: Record<string, unknown> | null
   createdAt: string
   updatedAt: string
@@ -210,6 +213,7 @@ export interface StoreDomainContext {
     source: LaneQuotaPolicySource
   }
   findPlanCatalogEntry?(planId: string): PlanCatalogEntry | null
+  readonly billingAuthority?: BillingAuthority
   resolveRuntimeEntitlementsForSubject?(input: {
     subject: string
     billingAccountId?: string | null

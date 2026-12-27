@@ -326,91 +326,84 @@ export class UsageReportDomain {
       let nextCreditsCharged = prevCreditsCharged
       let chargedCredits = 0
       let ledgerEntry: CreditLedgerEntry | null = null
-      const nextWorkerArrears = settlement.nextWorkerArrears
+      let nextWorkerArrears = settlement.nextWorkerArrears
+      let effProtectedChargeNow = settlement.protectedChargeNow
+      let effGatedChargeNow = settlement.gatedChargeNow
+      let effWorkerArrearsDelta = settlement.newWorkerArrearsDelta
+      const nowIso = new Date().toISOString()
 
-      if (policy?.overageMode === 'metered_overage' && settlement.totalChargeNow > 0) {
+      const billingAuth = this.ctx.billingAuthority
+      let remoteOutboxId: string | null = null
+      let objectiveMetersJson = '[]'
+      let reportAuthorityMode = 'standalone'
+
+      if (billingAuth && billingAuth.mode !== 'standalone') {
+        const turnDue = Math.max(0, settlement.totalDueCredits - prevCreditsCharged - prevWorkerArrears)
+        const remotePrep = await billingAuth.prepareRemoteUsageDebitTx(client, {
+          projectId, subject, billingAccount: billingCtx.account, walletSubject: billingCtx.walletSubject,
+          lane: effectiveLane, isGatedLane: lanePolicy.enabled && effectiveLaneClass === 'gated',
+          idempotencyKey: body.idempotencyKey, occurredAt: nowIso, deltaInput, deltaCacheRead, deltaOutput,
+          deltaBillableTokens, effectiveModel, turnDueCredits: turnDue,
+          protectedDueCredits: settlement.protectedChargeNow, gatedDueCredits: settlement.gatedChargeNow + settlement.newWorkerArrearsDelta,
+          lanePolicy, metadata: body.metadata,
+          chargeLocalWalletTx: async (amount, reason, idemKey) => {
+            const c = await this.ctx.chargeCreditsTx(client, { subject: billingCtx.walletSubject, projectId, amountCredits: amount, reason, idempotencyKey: idemKey, metadata: { billingAccountId: billingCtx.account.id, actorSubject: subject, lane: body.lane ?? null } })
+            ledgerEntry = c.entry
+            return { balanceAfter: c.account.balanceCredits, entryId: c.entry.id }
+          },
+        })
+        remoteOutboxId = remotePrep.outboxId
+        objectiveMetersJson = JSON.stringify(remotePrep.objectiveMeters)
+        reportAuthorityMode = remotePrep.authorityMode
+        chargedCredits = remotePrep.localWalletCharged
+        effProtectedChargeNow = remotePrep.localProtectedCharged
+        effGatedChargeNow = remotePrep.localGatedCharged
+        effWorkerArrearsDelta = remotePrep.localWorkerArrearsDelta
+        nextWorkerArrears = prevWorkerArrears + effWorkerArrearsDelta
+        if (remotePrep.localWalletBalanceAfter !== undefined) availableBalanceCredits = remotePrep.localWalletBalanceAfter
+        nextCreditsCharged = prevCreditsCharged + chargedCredits
+        if (policy && policy.overageCreditsPerUnit > 0) nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+      } else if (policy?.overageMode === 'metered_overage' && settlement.totalChargeNow > 0) {
         const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
         const charged = await this.ctx.chargeCreditsTx(client, {
-          subject: billingCtx.walletSubject,
-          projectId,
-          amountCredits: settlement.totalChargeNow,
-          reason:
-            effectiveIncluded === 0
-              ? `按量计费扣费（${settlement.targetUnits} 计量单位，${projectId}）`
-              : `Metered overage charge (${settlement.targetUnits} units, ${projectId})`,
+          subject: billingCtx.walletSubject, projectId, amountCredits: settlement.totalChargeNow,
+          reason: effectiveIncluded === 0 ? `按量计费扣费（${settlement.targetUnits} 计量单位，${projectId}）` : `Metered overage charge (${settlement.targetUnits} units, ${projectId})`,
           idempotencyKey: `usage:${projectId}:${body.idempotencyKey}`,
-          metadata: {
-            overageTokens: settlement.overageTokens,
-            targetUnits: settlement.targetUnits,
-            totalDueCredits: settlement.totalDueCredits,
-            reportIdempotencyKey: body.idempotencyKey,
-            lane: body.lane ?? null,
-            protectedChargeNow: settlement.protectedChargeNow,
-            gatedChargeNow: settlement.gatedChargeNow,
-            workerArrearsDelta: settlement.newWorkerArrearsDelta,
-            billingAccountId: billingCtx.account.id,
-            actorSubject: subject,
-            monthlyPassAbsorbed: passAbsorbed,
-          },
+          metadata: { overageTokens: settlement.overageTokens, targetUnits: settlement.targetUnits, totalDueCredits: settlement.totalDueCredits, reportIdempotencyKey: body.idempotencyKey, lane: body.lane ?? null, protectedChargeNow: settlement.protectedChargeNow, gatedChargeNow: settlement.gatedChargeNow, workerArrearsDelta: settlement.newWorkerArrearsDelta, billingAccountId: billingCtx.account.id, actorSubject: subject, monthlyPassAbsorbed: passAbsorbed },
         })
         chargedCredits = settlement.totalChargeNow
         ledgerEntry = charged.entry
         availableBalanceCredits = charged.account.balanceCredits
         nextCreditsCharged = prevCreditsCharged + settlement.totalChargeNow
         nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
-
         if (billingCtx.account.type === 'organization') {
           await client.query(
-            `INSERT INTO billing_member_period_usage (
-               billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at
-             ) VALUES ($1, $2, $3, 0, $4, NOW())
-             ON CONFLICT (billing_account_id, subject, period_key)
-             DO UPDATE SET
-               overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged,
-               updated_at = NOW()`,
+            `INSERT INTO billing_member_period_usage (billing_account_id, subject, period_key, billable_tokens, overage_credits_charged, updated_at)
+             VALUES ($1, $2, $3, 0, $4, NOW()) ON CONFLICT (billing_account_id, subject, period_key)
+             DO UPDATE SET overage_credits_charged = billing_member_period_usage.overage_credits_charged + EXCLUDED.overage_credits_charged, updated_at = NOW()`,
             [billingCtx.account.id, subject, billingCtx.periodKey, settlement.totalChargeNow],
           )
         }
       }
 
-      const laneDeltas: Record<
-        string,
-        { billableTokens?: number; creditsCharged?: number; arrearsDelta?: number }
-      > = {}
-      if (protectedLaneKey && (deltaProtectedBillable > 0 || settlement.protectedChargeNow > 0)) {
-        laneDeltas[protectedLaneKey] = {
-          billableTokens: deltaProtectedBillable,
-          creditsCharged: settlement.protectedChargeNow,
-        }
+      const laneDeltas: Record<string, { billableTokens?: number; creditsCharged?: number; arrearsDelta?: number }> = {}
+      if (protectedLaneKey && (deltaProtectedBillable > 0 || effProtectedChargeNow > 0)) {
+        laneDeltas[protectedLaneKey] = { billableTokens: deltaProtectedBillable, creditsCharged: effProtectedChargeNow }
       }
-      if (
-        gatedLaneKey &&
-        (deltaGatedBillable > 0 ||
-          settlement.gatedChargeNow > 0 ||
-          settlement.newWorkerArrearsDelta > 0)
-      ) {
+      if (gatedLaneKey && (deltaGatedBillable > 0 || effGatedChargeNow > 0 || effWorkerArrearsDelta > 0)) {
         const cur = laneDeltas[gatedLaneKey] ?? {}
         laneDeltas[gatedLaneKey] = {
           billableTokens: (cur.billableTokens ?? 0) + deltaGatedBillable,
-          creditsCharged: (cur.creditsCharged ?? 0) + settlement.gatedChargeNow,
-          arrearsDelta: (cur.arrearsDelta ?? 0) + settlement.newWorkerArrearsDelta,
+          creditsCharged: (cur.creditsCharged ?? 0) + effGatedChargeNow,
+          arrearsDelta: (cur.arrearsDelta ?? 0) + effWorkerArrearsDelta,
         }
       }
       const nextUsageByLane = applyLaneUsageDeltas(prevUsageByLane, laneDeltas)
-      const nextFrontdeskTokens =
-        Number(projRow.usage_frontdesk_billable_tokens ?? 0) +
-        (protectedLaneKey === 'frontdesk' ? deltaProtectedBillable : 0)
-      const nextWorkerTokens =
-        Number(projRow.usage_worker_billable_tokens ?? 0) +
-        (gatedLaneKey === 'worker' ? deltaGatedBillable : 0)
-      const nextFrontdeskCredits =
-        Number(projRow.usage_frontdesk_credits_charged ?? 0) +
-        (protectedLaneKey === 'frontdesk' ? settlement.protectedChargeNow : 0)
-      const nextWorkerCredits =
-        Number(projRow.usage_worker_credits_charged ?? 0) +
-        (gatedLaneKey === 'worker' ? settlement.gatedChargeNow : 0)
+      const nextFrontdeskTokens = Number(projRow.usage_frontdesk_billable_tokens ?? 0) + (protectedLaneKey === 'frontdesk' ? deltaProtectedBillable : 0)
+      const nextWorkerTokens = Number(projRow.usage_worker_billable_tokens ?? 0) + (gatedLaneKey === 'worker' ? deltaGatedBillable : 0)
+      const nextFrontdeskCredits = Number(projRow.usage_frontdesk_credits_charged ?? 0) + (protectedLaneKey === 'frontdesk' ? effProtectedChargeNow : 0)
+      const nextWorkerCredits = Number(projRow.usage_worker_credits_charged ?? 0) + (gatedLaneKey === 'worker' ? effGatedChargeNow : 0)
 
-      const nowIso = new Date().toISOString()
       const prevWarnedAt = toIsoOrNull(projRow.usage_warned_at)
       const prevOverageStartedAt = toIsoOrNull(projRow.usage_overage_started_at)
       const prevBlockedAt = toIsoOrNull(projRow.usage_blocked_at)
@@ -680,41 +673,18 @@ export class UsageReportDomain {
            lane, runner, model, conversation_id, step_from, step_to, applied_steps,
            input_tokens, cache_read_tokens, output_tokens, billable_tokens, monthly_pass_tokens_delta,
            turn_count, charged_credits, ledger_entry_id, quota_status_after,
-           subagent_runs_count, by_model, metadata, created_at
+           subagent_runs_count, by_model, metadata, objective_meters, authority_mode, created_at
          ) VALUES (
-           $1, $2, $3, $4, $5, $6, $7,
-           $8, $9, $10, $11, $12, $13, $14,
-           $15, $16, $17, $18, $19,
-           $20, $21, $22, $23,
-           $24, $25::jsonb, $26::jsonb, NOW()
+           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+           $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25::jsonb, $26::jsonb, $27::jsonb, $28, NOW()
          )`,
         [
-          reportId,
-          projectId,
-          subject,
-          billingCtx.account.id,
-          subject,
-          agentId,
-          body.idempotencyKey,
-          body.lane ?? null,
-          body.runner ?? null,
-          effectiveModel,
-          reportConversationId,
-          stepFrom,
-          stepTo,
-          appliedSteps,
-          deltaInput,
-          deltaCacheRead,
-          deltaOutput,
-          deltaBillableTokens,
-          passAbsorbed,
-          effectiveTurnCount,
-          chargedCredits,
-          ledgerEntry?.id ?? null,
-          evaluated.quotaStatus,
-          newSubagentRuns,
-          JSON.stringify(effectiveByModel),
-          JSON.stringify(body.metadata ?? {}),
+          reportId, projectId, subject, billingCtx.account.id, subject, agentId, body.idempotencyKey,
+          body.lane ?? null, body.runner ?? null, effectiveModel, reportConversationId, stepFrom, stepTo, appliedSteps,
+          deltaInput, deltaCacheRead, deltaOutput, deltaBillableTokens, passAbsorbed,
+          effectiveTurnCount, chargedCredits, ledgerEntry?.id ?? null, evaluated.quotaStatus,
+          newSubagentRuns, JSON.stringify(effectiveByModel), JSON.stringify(body.metadata ?? {}),
+          objectiveMetersJson, reportAuthorityMode,
         ],
       )
 
@@ -770,17 +740,26 @@ export class UsageReportDomain {
         chargedCredits,
         ledgerEntry,
         emittedEvents,
+        remoteOutboxId,
       }
     })
 
-    if (!result.deduplicated) {
-      for (const evt of result.emittedEvents) {
-        this.ctx.notifyProject(projectId, evt)
+    let finalChargedCredits = result.chargedCredits
+    if (!result.deduplicated && 'remoteOutboxId' in result && result.remoteOutboxId && this.ctx.billingAuthority) {
+      const delivery = await this.ctx.billingAuthority.settleRemoteUsageDebitPostTx(result.remoteOutboxId)
+      if (delivery?.outcome === 'sent' && delivery.receipt) {
+        finalChargedCredits += Math.ceil(Number(delivery.receipt.chargedPoints ?? 0))
       }
+    }
+    if (!result.deduplicated) {
+      for (const evt of result.emittedEvents) this.ctx.notifyProject(projectId, evt)
       this.ctx.notifyUsageStatus(projectId, result.usageSummary)
     }
-
-    return result
+    return {
+      project: result.project, usageSummary: result.usageSummary, deduplicated: result.deduplicated,
+      appliedSteps: result.appliedSteps, deltaBillableTokens: result.deltaBillableTokens,
+      chargedCredits: finalChargedCredits, ledgerEntry: result.ledgerEntry, emittedEvents: result.emittedEvents,
+    }
   }
 
 }

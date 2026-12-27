@@ -147,6 +147,14 @@ export async function startContainerRuntime(
       autoReleaseSubjects: config.autoReleaseSubjects,
       maxActiveProjectsPerAccount: config.maxActiveProjectsPerAccount,
       billingAuthorityMode: config.billingAuthorityMode,
+      authMode: config.authMode,
+      storeBilling: {
+        ...config.storeBilling,
+        outboxPollIntervalMs:
+          process.env.VITEST === 'true' && env.BILLING_DEBIT_OUTBOX_POLL_MS === undefined
+            ? 0
+            : config.storeBilling.outboxPollIntervalMs,
+      },
       containerAppId: config.containerAppId,
       trialFingerprintSalt: config.trialFingerprintSalt,
       env,
@@ -258,6 +266,9 @@ export async function startContainerRuntime(
     })
     const baseUrl = await server.start()
     const telemetryWorker = startTelemetryWorker(pool, config)
+    if (config.billingAuthorityMode !== 'standalone') {
+      store.billingDebitOutbox.start()
+    }
     businessSyncReporter.start()
     const approvalCallbackWorker = startApprovalCallbackWorker(pool, config, store)
     const trashReaper = startTrashReaperWorker(pool, storage, env)
@@ -372,6 +383,7 @@ export async function startContainerRuntime(
           await externalIngest.stop().catch(() => {})
         }
         approvalCallbackWorker.stop()
+        await store.billingDebitOutbox.stop().catch(() => {})
         businessSyncReporter.stop()
         telemetryWorker.stop()
         await server.stop(stopOptions)

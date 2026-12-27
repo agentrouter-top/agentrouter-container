@@ -403,6 +403,8 @@ export class WalletDomain {
     })
 
     if (!txRes.alreadyPaid) {
+      const storeAccId = this.ctx.billingAuthority?.resolveStoreAccountId(txRes.subject)
+      if (storeAccId) this.ctx.billingAuthority?.invalidateStoreAccountCache(storeAccId)
       await this.ctx.reconcileBlockedProjectsForSubject(txRes.subject)
     }
     return { orderId: txRes.orderId, alreadyPaid: txRes.alreadyPaid }

@@ -27,8 +27,10 @@ import {
 import type {
   AiAccessGateMode,
   ApprovalCallbackConfig,
+  AuthMode,
   ExecutionMode,
   SignalIntakeConfig,
+  StoreBillingConfig,
 } from './config.ts'
 import { HttpError } from './errors.ts'
 import type { SandboxStorage } from './storage.ts'
@@ -37,6 +39,8 @@ import { ArtifactsDomain } from './domains/artifacts/artifacts-repo.ts'
 import { LocalAuthDomain } from './domains/auth/local-auth-repo.ts'
 import { BillingAccountsDomain } from './domains/billing/accounts-repo.ts'
 import { createBillingAuthority, type BillingAuthority } from './domains/billing/billing-authority.ts'
+import { BillingDebitOutboxService } from './domains/billing/billing-debit-outbox.ts'
+import { PlatformStoreClient } from './domains/billing/platform-store-client.ts'
 import { DualPoolLeasesDomain } from './domains/billing/dual-pool-leases-repo.ts'
 import { EntitlementsService, type RuntimeEntitlementsConfig } from './domains/billing/entitlements-service.ts'
 import { resolveEffectiveLaneQuotaPolicy, type LaneQuotaPolicyOverride } from './domains/billing/lane-quota-policy.ts'
@@ -104,6 +108,8 @@ export class ContainerStore {
   private readonly walletHoldsDomain: WalletHoldsDomain
   private readonly accountsDomain: BillingAccountsDomain
   private readonly entitlementsService: EntitlementsService
+  readonly platformStoreClient: PlatformStoreClient | null
+  readonly billingDebitOutbox: BillingDebitOutboxService
   readonly billingAuthority: BillingAuthority
   private readonly orgSubsDomain: OrgSubscriptionsDomain
   private readonly pendingCustomerMessageMeta = new AsyncLocalStorage<Record<string, unknown>>()
@@ -148,6 +154,9 @@ export class ContainerStore {
     maxActiveProjectsPerAccount?: number
     entitlementsConfig?: RuntimeEntitlementsConfig | null
     billingAuthorityMode?: BillingAuthorityMode
+    authMode?: AuthMode
+    storeBilling?: StoreBillingConfig
+    platformStoreClient?: PlatformStoreClient | null
     containerAppId?: string
     trialFingerprintSalt?: string
     env?: Record<string, string | undefined>
@@ -326,17 +335,28 @@ export class ContainerStore {
       operatorSubjects: this.operatorSubjects,
       maxActiveProjectsPerAccount: this.maxActiveProjectsPerAccount,
     })
-    this.billingAuthority = createBillingAuthority({
-      pool: this.pool,
-      appId: options.containerAppId ?? this.container.id,
-      mode: options.billingAuthorityMode ?? 'standalone',
-      entitlementsService: this.entitlementsService,
-      planCatalog: this.entitlementsService.getPlanCatalog(),
-      usageQuotaPolicy: () => this.getUsageQuotaPolicy(),
-      laneQuotaEnvOverride: this.laneQuotaEnvOverride,
-      fingerprintSalt: options.trialFingerprintSalt,
-      env: options.env,
+    const billingMode = options.billingAuthorityMode ?? 'standalone'
+    const sb = options.storeBilling
+    this.platformStoreClient = options.platformStoreClient !== undefined
+      ? options.platformStoreClient
+      : billingMode !== 'standalone' && sb?.baseUrl && sb?.appSecret
+        ? new PlatformStoreClient({
+            baseUrl: sb.baseUrl, appId: sb.appId || options.containerAppId || this.container.id, appSecret: sb.appSecret,
+            checkoutOrigin: sb.checkoutOrigin, snapshotCacheTtlMs: sb.snapshotCacheTtlMs, debitTimeoutMs: sb.debitTimeoutMs, snapshotTimeoutMs: sb.snapshotTimeoutMs,
+          })
+        : null
+    this.billingDebitOutbox = new BillingDebitOutboxService({
+      pool: this.pool, storeClient: this.platformStoreClient, enabled: billingMode !== 'standalone',
+      pollIntervalMs: sb?.outboxPollIntervalMs, eventsBus: this.eventsBus,
     })
+    this.billingAuthority = createBillingAuthority({
+      pool: this.pool, appId: sb?.appId || options.containerAppId || this.container.id, mode: billingMode,
+      entitlementsService: this.entitlementsService, planCatalog: this.entitlementsService.getPlanCatalog(),
+      usageQuotaPolicy: () => this.getUsageQuotaPolicy(), laneQuotaEnvOverride: this.laneQuotaEnvOverride,
+      fingerprintSalt: options.trialFingerprintSalt, env: options.env, storeClient: this.platformStoreClient,
+      debitOutbox: this.billingDebitOutbox, autoLinkOidcSubjects: options.authMode === 'oidc',
+    })
+    ;(ctx as { billingAuthority?: BillingAuthority }).billingAuthority = this.billingAuthority
     this.orgSubsDomain = new OrgSubscriptionsDomain(ctx)
     this.usageGuardsDomain = new UsageGuardsDomain(ctx)
     this.usageReportDomain = new UsageReportDomain(ctx)
@@ -717,70 +737,40 @@ export class ContainerStore {
   resolveAnnotationsAsBridge: AnnotationsDomain['resolveAnnotationsAsBridge'] = (...a) => this.annotationsDomain.resolveAnnotationsAsBridge(...a)
 
   // ---- Sandbox Files, Cloud Text Primitives & Dual-Layer Spaces Facade ----------------------------------
-
-  uploadFile: SandboxFilesDomain['uploadFile'] = (...args) => this.sandboxFilesDomain.uploadFile(...args)
-  uploadFileStream: SandboxFilesDomain['uploadFileStream'] = (...args) => this.sandboxFilesDomain.uploadFileStream(...args)
-  instantCheckProjectFiles: SandboxFilesDomain['instantCheckProjectFiles'] = (...args) => this.sandboxFilesDomain.instantCheckProjectFiles(...args)
-  createPresignedProjectUpload: SandboxFilesDomain['createPresignedProjectUpload'] = (...args) => this.sandboxFilesDomain.createPresignedProjectUpload(...args)
-  completePresignedProjectUpload: SandboxFilesDomain['completePresignedProjectUpload'] = (...args) => this.sandboxFilesDomain.completePresignedProjectUpload(...args)
-  listProjectFiles: SandboxFilesDomain['listProjectFiles'] = (...args) => this.sandboxFilesDomain.listProjectFiles(...args)
-  getFileForDownload: SandboxFilesDomain['getFileForDownload'] = (...args) => this.sandboxFilesDomain.getFileForDownload(...args)
-  deleteProjectFile: SandboxFilesDomain['deleteProjectFile'] = (...args) => this.sandboxFilesDomain.deleteProjectFile(...args)
-  saveWorkingDraftFile: SandboxFilesDomain['saveWorkingDraftFile'] = (...args) => this.sandboxFilesDomain.saveWorkingDraftFile(...args)
-  organizeProjectFiles: SandboxFilesDomain['organizeProjectFiles'] = (...args) => this.sandboxFilesDomain.organizeProjectFiles(...args)
-  getUnifiedWorkspaceTree = async (
-    expectedAccess: string | ProjectAccessContext,
-    options: { includeArchived?: boolean } = {},
-  ) => {
+  uploadFile: SandboxFilesDomain['uploadFile'] = (...a) => this.sandboxFilesDomain.uploadFile(...a)
+  uploadFileStream: SandboxFilesDomain['uploadFileStream'] = (...a) => this.sandboxFilesDomain.uploadFileStream(...a)
+  instantCheckProjectFiles: SandboxFilesDomain['instantCheckProjectFiles'] = (...a) => this.sandboxFilesDomain.instantCheckProjectFiles(...a)
+  createPresignedProjectUpload: SandboxFilesDomain['createPresignedProjectUpload'] = (...a) => this.sandboxFilesDomain.createPresignedProjectUpload(...a)
+  completePresignedProjectUpload: SandboxFilesDomain['completePresignedProjectUpload'] = (...a) => this.sandboxFilesDomain.completePresignedProjectUpload(...a)
+  listProjectFiles: SandboxFilesDomain['listProjectFiles'] = (...a) => this.sandboxFilesDomain.listProjectFiles(...a)
+  getFileForDownload: SandboxFilesDomain['getFileForDownload'] = (...a) => this.sandboxFilesDomain.getFileForDownload(...a)
+  deleteProjectFile: SandboxFilesDomain['deleteProjectFile'] = (...a) => this.sandboxFilesDomain.deleteProjectFile(...a)
+  saveWorkingDraftFile: SandboxFilesDomain['saveWorkingDraftFile'] = (...a) => this.sandboxFilesDomain.saveWorkingDraftFile(...a)
+  organizeProjectFiles: SandboxFilesDomain['organizeProjectFiles'] = (...a) => this.sandboxFilesDomain.organizeProjectFiles(...a)
+  getUnifiedWorkspaceTree = async (expectedAccess: string | ProjectAccessContext, options: { includeArchived?: boolean } = {}) => {
     const subject = typeof expectedAccess === 'string' ? expectedAccess : expectedAccess.subject
-    const projects =
-      typeof expectedAccess === 'string'
-        ? await this.projectsDomain.listProjectsBySubject(expectedAccess)
-        : await this.projectsDomain.listProjectsForAccess(expectedAccess)
+    const projects = typeof expectedAccess === 'string'
+      ? await this.projectsDomain.listProjectsBySubject(expectedAccess)
+      : await this.projectsDomain.listProjectsForAccess(expectedAccess)
     const sharedSpaces = await this.sharedSpacesDomain.listSharedSpaces(subject)
-    return this.sandboxFilesDomain.buildUnifiedWorkspaceTree({
-      projects,
-      sharedSpaces,
-      expectedAccess,
-      includeArchived: options.includeArchived,
-    })
+    return this.sandboxFilesDomain.buildUnifiedWorkspaceTree({ projects, sharedSpaces, expectedAccess, includeArchived: options.includeArchived })
   }
-  getSandboxManifest: SandboxFilesDomain['getSandboxManifest'] = (...args) =>
-    this.sandboxFilesDomain.getSandboxManifest(...args)
-
-  readCloudSpaceTextFile: CloudTextDomain['readCloudSpaceTextFile'] = (...args) =>
-    this.cloudTextDomain.readCloudSpaceTextFile(...args)
-  writeCloudSpaceTextFile: CloudTextDomain['writeCloudSpaceTextFile'] = (...args) =>
-    this.cloudTextDomain.writeCloudSpaceTextFile(...args)
-  patchCloudSpaceTextFile: CloudTextDomain['patchCloudSpaceTextFile'] = (...args) =>
-    this.cloudTextDomain.patchCloudSpaceTextFile(...args)
-
-  resolveProjectMasterDoc: MasterDocCompilerDomain['resolveProjectMasterDoc'] = (...args) =>
-    this.masterDocDomain.resolveProjectMasterDoc(...args)
-  compileProjectMasterDoc: MasterDocCompilerDomain['compileProjectMasterDoc'] = (...args) =>
-    this.masterDocDomain.compileProjectMasterDoc(...args)
-
-  listSharedSpaces: SharedSpacesDomain['listSharedSpaces'] = (...args) =>
-    this.sharedSpacesDomain.listSharedSpaces(...args)
-  uploadSpaceFile: SharedSpacesDomain['uploadSpaceFile'] = (...args) =>
-    this.sharedSpacesDomain.uploadSpaceFile(...args)
-  getSpaceFileForCustomer: SharedSpacesDomain['getSpaceFileForCustomer'] = (...args) =>
-    this.sharedSpacesDomain.getSpaceFileForCustomer(...args)
-  getSpaceFileForBridge: SharedSpacesDomain['getSpaceFileForBridge'] = (...args) =>
-    this.sharedSpacesDomain.getSpaceFileForBridge(...args)
-  deleteSpaceFileAsCustomer: SharedSpacesDomain['deleteSpaceFileAsCustomer'] = (...args) =>
-    this.sharedSpacesDomain.deleteSpaceFileAsCustomer(...args)
-  deleteStudioSpaceFile: SharedSpacesDomain['deleteStudioSpaceFile'] = (...args) =>
-    this.sharedSpacesDomain.deleteStudioSpaceFile(...args)
-  promoteProjectFileToSharedSpace: SharedSpacesDomain['promoteProjectFileToSharedSpace'] = (
-    ...args
-  ) => this.sharedSpacesDomain.promoteProjectFileToSharedSpace(...args)
-  promoteProjectFileFromBridge: SharedSpacesDomain['promoteProjectFileFromBridge'] = (...args) =>
-    this.sharedSpacesDomain.promoteProjectFileFromBridge(...args)
-  importSharedFileToProject: SharedSpacesDomain['importSharedFileToProject'] = (...args) =>
-    this.sharedSpacesDomain.importSharedFileToProject(...args)
-  getProjectSpacesForBridge: SharedSpacesDomain['getProjectSpacesForBridge'] = (...args) =>
-    this.sharedSpacesDomain.getProjectSpacesForBridge(...args)
+  getSandboxManifest: SandboxFilesDomain['getSandboxManifest'] = (...a) => this.sandboxFilesDomain.getSandboxManifest(...a)
+  readCloudSpaceTextFile: CloudTextDomain['readCloudSpaceTextFile'] = (...a) => this.cloudTextDomain.readCloudSpaceTextFile(...a)
+  writeCloudSpaceTextFile: CloudTextDomain['writeCloudSpaceTextFile'] = (...a) => this.cloudTextDomain.writeCloudSpaceTextFile(...a)
+  patchCloudSpaceTextFile: CloudTextDomain['patchCloudSpaceTextFile'] = (...a) => this.cloudTextDomain.patchCloudSpaceTextFile(...a)
+  resolveProjectMasterDoc: MasterDocCompilerDomain['resolveProjectMasterDoc'] = (...a) => this.masterDocDomain.resolveProjectMasterDoc(...a)
+  compileProjectMasterDoc: MasterDocCompilerDomain['compileProjectMasterDoc'] = (...a) => this.masterDocDomain.compileProjectMasterDoc(...a)
+  listSharedSpaces: SharedSpacesDomain['listSharedSpaces'] = (...a) => this.sharedSpacesDomain.listSharedSpaces(...a)
+  uploadSpaceFile: SharedSpacesDomain['uploadSpaceFile'] = (...a) => this.sharedSpacesDomain.uploadSpaceFile(...a)
+  getSpaceFileForCustomer: SharedSpacesDomain['getSpaceFileForCustomer'] = (...a) => this.sharedSpacesDomain.getSpaceFileForCustomer(...a)
+  getSpaceFileForBridge: SharedSpacesDomain['getSpaceFileForBridge'] = (...a) => this.sharedSpacesDomain.getSpaceFileForBridge(...a)
+  deleteSpaceFileAsCustomer: SharedSpacesDomain['deleteSpaceFileAsCustomer'] = (...a) => this.sharedSpacesDomain.deleteSpaceFileAsCustomer(...a)
+  deleteStudioSpaceFile: SharedSpacesDomain['deleteStudioSpaceFile'] = (...a) => this.sharedSpacesDomain.deleteStudioSpaceFile(...a)
+  promoteProjectFileToSharedSpace: SharedSpacesDomain['promoteProjectFileToSharedSpace'] = (...a) => this.sharedSpacesDomain.promoteProjectFileToSharedSpace(...a)
+  promoteProjectFileFromBridge: SharedSpacesDomain['promoteProjectFileFromBridge'] = (...a) => this.sharedSpacesDomain.promoteProjectFileFromBridge(...a)
+  importSharedFileToProject: SharedSpacesDomain['importSharedFileToProject'] = (...a) => this.sharedSpacesDomain.importSharedFileToProject(...a)
+  getProjectSpacesForBridge: SharedSpacesDomain['getProjectSpacesForBridge'] = (...a) => this.sharedSpacesDomain.getProjectSpacesForBridge(...a)
 
   // ---- Signal Intake & Outbound Approval Callbacks Facade -----------------------------------------------
 

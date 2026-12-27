@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { handleStoreBillingWebhook } from '../domains/billing/billing-debit-outbox.ts'
 import { HttpError } from '../errors.ts'
 import {
   CreateTopUpOrderBodySchema,
@@ -12,7 +13,9 @@ import {
   GrantCreditsBodySchema,
   computeIsGuest,
   decodePathParam,
+  headerStr,
   readJsonBody,
+  readRawBody,
   resolveRequestBaseUrl,
   sendJson,
   type CustomerRouteIdentity,
@@ -48,6 +51,9 @@ export async function tryRoutePreAuthBilling(
             isExplicitOperator,
           })
         : null
+      const storeCheckout = store.billingAuthority?.getCheckoutLinks?.({
+        returnUrl: config.publicBaseUrl || resolveRequestBaseUrl(req),
+      }) ?? null
       sendJson(res, 200, {
         billingMode: config.container.pricingPolicy?.billingMode ?? 'outcome_hybrid',
         billingAuthorityMode: config.billingAuthorityMode,
@@ -59,7 +65,27 @@ export async function tryRoutePreAuthBilling(
         defaultEntitlements: store.getDefaultEntitlements(),
         entitlements,
         billingSnapshot,
+        ...(storeCheckout ? { storeCheckout } : {}),
       })
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/store-events') {
+      const rawBytes = await readRawBody(req, 1024 * 1024)
+      const rawBody = Buffer.from(rawBytes).toString('utf8')
+      const outcome = await handleStoreBillingWebhook({
+        rawBody,
+        eventIdHeader: headerStr(req, 'x-agentrouter-event-id'),
+        timestampHeader: headerStr(req, 'x-agentrouter-timestamp'),
+        signatureHeader: headerStr(req, 'x-agentrouter-signature'),
+        webhookSecret: config.storeBilling?.webhookSecret,
+        replayWindowSeconds: config.storeBilling?.webhookReplayWindowSeconds ?? 300,
+        pool: store.pool,
+        invalidateStoreAccountCache: (account) => store.billingAuthority?.invalidateStoreAccountCache?.(account),
+        reconcileBillingAccount: (billingAccountId) => store.reconcileBlockedProjectsForBillingAccount(billingAccountId),
+        reconcileSubjectFallback: (subject) => store.reconcileBlockedProjectsForSubject(subject),
+      })
+      sendJson(res, 200, outcome)
       return true
     }
 
@@ -202,10 +228,14 @@ export async function tryRouteCustomerBilling(
         isExplicitOperator: customer.isExplicitOperator,
         billingAccountId: summary.activeAccount.id,
       })
+      const storeCheckout = store.billingAuthority?.getCheckoutLinks?.({
+        returnUrl: config.publicBaseUrl || resolveRequestBaseUrl(req),
+      }) ?? null
       sendJson(res, 200, {
         ...summary,
         billingAuthorityMode: config.billingAuthorityMode,
         billingSnapshot,
+        ...(storeCheckout ? { storeCheckout } : {}),
         projectUsage: Array.isArray(summary.projectUsage) ? summary.projectUsage : [],
         monthlyPlans: store.getEntitlementPlans(),
         planCatalog: store.getPlanCatalog(),
@@ -217,6 +247,20 @@ export async function tryRouteCustomerBilling(
           ...(config.allowDevSimulatedPayment ? { allowDevSimulatedPayment: true } : {}),
         },
       })
+      return true
+    }
+
+    if (method === 'GET' && pathname === '/api/container/v1/billing/store-checkout') {
+      const links = store.billingAuthority?.getCheckoutLinks?.({
+        offerId: url.searchParams.get('offerId'),
+        revision: url.searchParams.get('revision'),
+        returnUrl: url.searchParams.get('returnUrl') || config.publicBaseUrl || resolveRequestBaseUrl(req),
+        topUpAmountYuan: url.searchParams.get('amount') ? Number(url.searchParams.get('amount')) : undefined,
+      })
+      if (!links) {
+        throw new HttpError(400, 'store_checkout_unavailable', 'Store checkout is only enabled in platform_shared or hybrid mode')
+      }
+      sendJson(res, 200, { billingAuthorityMode: config.billingAuthorityMode, storeCheckout: links })
       return true
     }
 
