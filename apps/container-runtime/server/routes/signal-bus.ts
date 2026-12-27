@@ -302,7 +302,7 @@ export async function tryRouteBridgeSignals(
     return false
   }
 
-  ctx.auth.requireAdminOrBridgeAuth(req)
+  const callerAuth = ctx.auth.resolveAdminOrBridgeCaller(req)
 
   if (isCollection) {
     if (method === 'GET') {
@@ -317,6 +317,7 @@ export async function tryRouteBridgeSignals(
       const result = await emitPlatformSignalWithAutoLink(ctx.store.pool, rawBody, {
         eventsBus: ctx.store.eventsBus,
         defaultActorId,
+        callerAuth,
       })
       sendJson(res, result.deduplicated ? 200 : 201, result)
       return true

@@ -664,54 +664,62 @@ describe('AgentPulse v1.0 — Cron, Physical Gates, Event Cues, Security & Opera
     const pausedProj = await createCustomerProject(rt, 'paused_u', 'Paused Tenant Project')
     const activeProj = await createCustomerProject(rt, 'active_u', 'Active Tenant Project')
 
-    // P0-1a: BRIDGE_TOKEN / agent_mcp cannot forge reserved pulse trigger topics via /api/bridge/v1/signals
-    for (const topic of ['channel.wechat.bound', 'quota.weekly_reset', 'billing.weekly_reset', 'project.milestone.delivered']) {
+    // P0-1a: BRIDGE_TOKEN cannot spoof reserved topics OR privileged source/actorRole (with ADMIN_TOKEN unset OR set)
+    const bridgeHeaders = { Authorization: 'Bearer ar_brg_pulse_test_token_1234', 'Content-Type': 'application/json' }
+    const spoofPayloads = [
+      { topic: 'channel.wechat.bound', source: 'agent_mcp', actorRole: 'agent', code: 'forbidden_signal_topic' },
+      { topic: 'channel.wechat.bound', source: 'system', actorRole: 'system', code: 'forbidden_signal_topic' },
+      { topic: 'quota.weekly_reset', source: 'system', actorRole: 'system', code: 'forbidden_signal_topic' },
+      { topic: 'billing.weekly_reset', source: 'webhook_intake', actorRole: 'operator', code: 'forbidden_signal_topic' },
+      { topic: 'project.milestone.delivered', source: 'system', actorRole: 'system', code: 'forbidden_signal_topic' },
+      { topic: 'agent.custom', source: 'system', actorRole: 'system', code: 'forbidden_signal_actor' },
+      { topic: 'agent.custom', source: 'webhook_intake', actorRole: 'operator', code: 'forbidden_signal_actor' },
+      { topic: 'agent.custom', source: 'bridge_cli', actorRole: 'platform_agent', code: 'forbidden_signal_actor' },
+    ]
+    for (const sp of spoofPayloads) {
       const r = await fetch(`${rt.baseUrl}/api/bridge/v1/signals`, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer ar_brg_pulse_test_token_1234',
-          'Content-Type': 'application/json',
-        },
+        method: 'POST', headers: bridgeHeaders,
         body: JSON.stringify({
-          topic,
-          source: 'agent_mcp',
-          actorRole: 'agent',
-          subject: 'victim',
-          projectId: victimProj,
-          title: 'Forged cue',
-          summary: 'Attempted cross-tenant spoofing',
-          payload: { firstTimeBind: true },
+          topic: sp.topic, source: sp.source, actorRole: sp.actorRole,
+          subject: 'victim', projectId: victimProj, title: 'Forged', summary: 'Spoof', payload: { firstTimeBind: true },
         }),
       })
       expect(r.status).toBe(403)
+      expect(((await r.json()) as { error: { code: string } }).error.code).toBe(sp.code)
     }
+    await rt.agentPulseWorker.runOnce(new Date('2026-12-28T03:00:00.000Z'))
+    expect(await listPulseSignals(rt, victimProj)).toHaveLength(0)
+
+    // Same P0-1a check with explicit ADMIN_TOKEN configured: BRIDGE_TOKEN stays 403 while real ADMIN_TOKEN succeeds
+    const admEnv = await createPgliteRuntime({ ADMIN_TOKEN: 'ar_adm_pulse_test_token_9012' })
+    cleanups.push(admEnv.close)
+    const admProj = await createCustomerProject(admEnv.runtime, 'victim_adm', 'Admin Check Project')
+    const brgSpoofWithAdm = await fetch(`${admEnv.runtime.baseUrl}/api/bridge/v1/signals`, {
+      method: 'POST', headers: bridgeHeaders,
+      body: JSON.stringify({
+        topic: 'channel.wechat.bound', source: 'system', actorRole: 'system',
+        subject: 'victim_adm', projectId: admProj, title: 'Spoof', summary: 'Spoof', payload: { firstTimeBind: true },
+      }),
+    })
+    expect(brgSpoofWithAdm.status).toBe(403)
+    const realAdmOk = await fetch(`${admEnv.runtime.baseUrl}/api/bridge/v1/signals`, {
+      method: 'POST', headers: { Authorization: 'Bearer ar_adm_pulse_test_token_9012', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        topic: 'agent.custom', source: 'system', actorRole: 'system',
+        subject: 'victim_adm', projectId: admProj, title: 'Admin legitimate', summary: 'Allowed',
+      }),
+    })
+    expect(realAdmOk.status).toBe(201)
+    await admEnv.runtime.agentPulseWorker.runOnce(new Date('2026-12-28T03:00:00.000Z'))
+    expect(await listPulseSignals(admEnv.runtime, admProj)).toHaveLength(0)
 
     // P0-1b: Even if an untrusted platform_signal hits eventsBus directly, PulseCueRouter ignores it
     rt.store.eventsBus.emit('platform_signal', {
-      seq: 999,
-      id: 'sig_forged_1',
-      topic: 'channel.wechat.bound',
-      severity: 'info',
-      status: 'pending',
-      source: 'agent_mcp',
-      actorRole: 'agent',
-      actorId: 'attacker',
-      subject: 'victim',
-      projectId: victimProj,
-      threadId: null,
-      title: 'Forged',
-      summary: 'Forged',
-      payload: { firstTimeBind: true, endpointId: 'eep_x' },
-      untrustedTelemetry: true,
-      scrubApplied: false,
-      idempotencyKey: null,
-      ackedBy: null,
-      ackedAt: null,
-      resolvedBy: null,
-      resolvedAt: null,
-      ackNote: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      seq: 999, id: 'sig_forged_1', topic: 'channel.wechat.bound', severity: 'info', status: 'pending',
+      source: 'agent_mcp', actorRole: 'agent', actorId: 'attacker', subject: 'victim', projectId: victimProj,
+      threadId: null, title: 'Forged', summary: 'Forged', payload: { firstTimeBind: true, endpointId: 'eep_x' },
+      untrustedTelemetry: true, scrubApplied: false, idempotencyKey: null, ackedBy: null, ackedAt: null,
+      resolvedBy: null, resolvedAt: null, ackNote: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     })
     await rt.agentPulseWorker.runOnce(new Date('2026-12-28T03:00:00.000Z'))
     expect(await listPulseSignals(rt, victimProj)).toHaveLength(0)

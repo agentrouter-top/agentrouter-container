@@ -206,6 +206,22 @@ export class AuthService {
     }
   }
 
+  isAdminRequest(req: IncomingMessage): boolean {
+    if (!this.adminToken) return false
+    const bearer = extractBearerToken(req)
+    const adminHeader = headerStr(req, 'x-admin-token')?.trim()
+    const candidates = [bearer, adminHeader].filter((v): v is string => Boolean(v))
+    for (const candidate of candidates) {
+      if (timingSafeTokenMatch(candidate, this.adminToken)) return true
+    }
+    return false
+  }
+
+  resolveAdminOrBridgeCaller(req: IncomingMessage): 'admin' | 'bridge' {
+    this.requireAdminOrBridgeAuth(req)
+    return this.isAdminRequest(req) ? 'admin' : 'bridge'
+  }
+
   isAdminOrBridgeRequest(req: IncomingMessage): boolean {
     const bearer = extractBearerToken(req)
     const adminHeader = headerStr(req, 'x-admin-token')?.trim()
