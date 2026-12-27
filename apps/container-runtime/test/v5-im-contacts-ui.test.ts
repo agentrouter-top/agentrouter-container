@@ -224,14 +224,16 @@ describe('V5.1 Agent QQ PR-Q2 · Owner Contacts Drawer & Inline Audio Playback B
       topbarMountEl: env.topbarHost, accountMountEl: env.acctHost, doc: env.doc, win: env.win, fetchImpl: fetchMock, onShowToast: toastSpy,
     })
     topbar.openAccountPopover()
-    await vi.waitFor(() => expect(env.doc.getElementById('v5-acct-im-status')?.textContent).toContain('2 条申请'))
-    const acctBtn = env.doc.getElementById('v5-acct-btn-im-contacts')!
-    expect(acctBtn.textContent).toContain('通讯录与称呼备注')
+    await vi.waitFor(() => expect(env.doc.getElementById('v5-acct-settings-status')?.textContent).toContain('2 条申请'))
+    const acctBtn = env.doc.getElementById('v5-acct-btn-settings-center')!
+    expect(acctBtn.textContent).toContain('助手与设置')
     expect(BANNED_JARGON_RE.test(acctBtn.textContent)).toBe(false)
 
     acctBtn.click()
     await vi.waitFor(() => expect(topbar.imContactsModal.getState().viewMode).toBe('ready'))
-    const modalEl = env.doc.getElementById('v5-imc-modal')!
+    expect(topbar.settingsCenter.isOpen()).toBe(true)
+    expect(topbar.settingsCenter.getActiveTab()).toBe('assistant')
+    const modalEl = env.doc.getElementById('v5-sc-modal')!
     expect(modalEl.textContent).toContain('当前称呼：陛下 · 气氛：轻松幽默')
     expect(modalEl.textContent).toContain('称呼仅用于聊天互动，所有正式交付文档始终保持商务专业。')
     expect(modalEl.textContent).toContain('本人（网页）')

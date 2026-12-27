@@ -29,19 +29,8 @@ import { createTopbarPopoversController } from './topbar-popovers.js'
 import { createTreeCrudController } from './tree-crud-controller.js'
 
 const TELEMETRY_ONLY_SYNC_KINDS = new Set([
-  'turn_trace',
-  'process_event',
-  'background_tasks',
-  'studio_status',
-  'coordinator_receipt',
-  'text',
-  'card',
-  'card_response',
-  'annotation',
-  'annotation_batch',
-  'annotation_resolution',
-  'reply',
-  'event',
+  'turn_trace', 'process_event', 'background_tasks', 'studio_status', 'coordinator_receipt',
+  'text', 'card', 'card_response', 'annotation', 'annotation_batch', 'annotation_resolution', 'reply', 'event',
 ])
 
 function isV5ShellEligibleRecipe(definition) {
@@ -564,7 +553,10 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     },
     onSwitchPreviewProject: (projectId, swOpts) => void switchRepoPreview(projectId, swOpts),
     onOpenIdentityDialog: (m) => identityDialog.open(m),
-    onOpenBillingModal: (tab) => void ctx.openCreditsModal?.(tab || 'wallet'),
+    onOpenBillingModal: (tab) => {
+      if (tab === 'plans' && typeof getWin()?.__v5Extras?.openPlans === 'function') { getWin().__v5Extras.openPlans(); return }
+      void ctx.openCreditsModal?.(tab || 'wallet')
+    },
     onOpenAccountDrawer: () => {
       void ctx.ensureVaultItemsLoaded?.()
       ctx.refreshAccountAndProjectDrawers?.()
@@ -734,6 +726,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     closeConfirmPopover: () => confirmPopover.close(),
     openAccountPopover: () => topbarPopovers.openAccountPopover(),
     openNotifyPopover: () => topbarPopovers.openNotifyPopover(),
+    openSettingsCenter: (openOpts) => topbarPopovers.openSettingsCenter(openOpts),
     closePopovers: () => topbarPopovers.closePopovers(),
     showCrossProjectToast: (rec) => topbarPopovers.showCrossProjectToast(rec),
     dismissCrossProjectToast: () => topbarPopovers.dismissCrossToast(),
