@@ -43,7 +43,7 @@ export const DEFAULT_TRIAL_WELCOME_LANE_POLICY: PlanLaneQuotaPolicyPatch = Objec
   enabled: true,
   reserveMode: 'fixed',
   reserveEffortLevel: 'medium',
-  reserveEffortApplyStrategy: 'cli_flag_respawn',
+  reserveEffortApplyStrategy: 'prompt_only_no_respawn',
 })
 
 export type SwarmEntitlementDowngradeMode = 'slash_graceful' | 'graceful_downgrade' | 'hard_403'

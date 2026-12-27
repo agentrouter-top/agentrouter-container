@@ -256,7 +256,7 @@ describe('Unified Plan Entitlements Substrate — All 7 Canonical Gates & Bridge
         liveTeamBoard: false,
         swarmUpgradePlanName: '专业协同月卡',
         reserveEffortLevel: 'medium',
-        reserveEffortApplyStrategy: 'cli_flag_respawn',
+        reserveEffortApplyStrategy: 'prompt_only_no_respawn',
         maxActiveProjects: 1,
         meetingCaptureEnabled: true,
         meetingCaptureMaxMinutes: 15,

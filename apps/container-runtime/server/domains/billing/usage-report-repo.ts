@@ -20,8 +20,11 @@ import {
   EMPTY_ACTIVE_LEASE_TOTALS,
   applyLaneUsageDeltas,
   attachLaneQuotaToUsageSummary,
+  buildLocalSubscriptionLanePools,
   classifyLane,
+  clearBlockedStatusIfPoolsHaveRemaining,
   computeDualPoolUsageSettlement,
+  isPointsPoolSubscription,
   parseUsageByLane,
   resolveLaneQuotaMessages,
 } from './lane-quota-engine.ts'
@@ -105,46 +108,35 @@ export class UsageReportDomain {
           laneQuotaSource: laneSource,
           activeLeases,
         })
+        const dupSubIsPoints = isPointsPoolSubscription(billingCtx.subscription)
+        const dupPools =
+          this.ctx.billingAuthority && this.ctx.billingAuthority.mode !== 'standalone'
+            ? (this.ctx.billingAuthority.getCachedSnapshotForTx(subject, billingCtx.account)?.snapshot.pools ?? buildLocalSubscriptionLanePools(billingCtx.subscription))
+            : buildLocalSubscriptionLanePools(billingCtx.subscription)
         const existingSummary =
           existingProject.usageSummary ??
           attachLaneQuotaToUsageSummary({
-            summary: evaluateUsageQuotaState({
-              policy,
-              billingMode,
-              payerType: billingCtx.account.type,
-              payerAccountId: billingCtx.account.id,
-              payerName: billingCtx.account.name,
-              inputTokens: Number(projRow.usage_input_tokens ?? 0),
-              cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
-              outputTokens: Number(projRow.usage_output_tokens ?? 0),
-              billableTokens: Number(projRow.usage_billable_tokens ?? 0),
-              turnCount: Number(projRow.usage_turn_count ?? 0),
-              bonusTokens: Number(projRow.bonus_tokens ?? 0),
-              monthlyTokensCharged: Number(projRow.usage_monthly_pass_tokens ?? 0),
-              monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
-              monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
-              monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
-              ...(billingCtx.account.type === 'organization'
-                ? {
-                    memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
-                    memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
-                  }
-                : {}),
-              overageUnitsBilled: Number(projRow.overage_units_billed ?? 0),
-              overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
-              workerArrearsCredits: Number(projRow.worker_arrears_credits ?? 0),
-              availableBalanceCredits: availBalance,
-              persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
-              subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
-              trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
-              trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
-            }),
-            usageQuotaPolicy: policy,
-            lanePolicy,
-            lanePolicySource: laneSource,
-            availableBalanceCredits: availBalance,
-            projRow,
-            leases: activeLeases,
+            summary: clearBlockedStatusIfPoolsHaveRemaining(
+              evaluateUsageQuotaState({
+                policy, billingMode, payerType: billingCtx.account.type, payerAccountId: billingCtx.account.id, payerName: billingCtx.account.name,
+                inputTokens: Number(projRow.usage_input_tokens ?? 0), cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+                outputTokens: Number(projRow.usage_output_tokens ?? 0), billableTokens: Number(projRow.usage_billable_tokens ?? 0),
+                turnCount: Number(projRow.usage_turn_count ?? 0), bonusTokens: Number(projRow.bonus_tokens ?? 0),
+                monthlyTokensCharged: Number(projRow.usage_monthly_pass_tokens ?? 0),
+                monthlyPassTokensTotal: !dupSubIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensTotal : null,
+                monthlyPassTokensUsed: !dupSubIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensUsed : 0,
+                monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+                ...(billingCtx.account.type === 'organization' ? { memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit, memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed } : {}),
+                overageUnitsBilled: Number(projRow.overage_units_billed ?? 0), overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
+                workerArrearsCredits: Number(projRow.worker_arrears_credits ?? 0), availableBalanceCredits: availBalance,
+                persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
+                subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+                trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0), trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
+              }),
+              dupPools,
+            ),
+            usageQuotaPolicy: policy, lanePolicy, lanePolicySource: laneSource, availableBalanceCredits: availBalance, projRow, leases: activeLeases,
+            ...(dupPools ? { pools: dupPools } : {}),
           })
         return {
           project: existingProject,
@@ -283,8 +275,15 @@ export class UsageReportDomain {
       }
 
       // Layer 1 Pass + Layer 3 Wallet Dual-Pool Settlement (inviolable protected floor!)
-      const subTotal = billingCtx.subscription?.monthlyTokensTotal ?? 0
-      const subRemaining = billingCtx.subscription
+      // NEVER absorb `monthly_tokens_used` on `pool_unit = 'points'` rows (P0-4/P0-5),
+      // and NEVER absorb gated tokens into frozen unpaid trial passes (P1-7)!
+      const activeSubIsPoints =
+        billingCtx.subscription?.poolUnit === 'points' || (billingCtx.subscription?.poolPointsTotal ?? 0) > 0
+      const activeSubIsFrozenTrial =
+        Boolean(billingCtx.subscription?.workerFrozenReason) &&
+        (billingCtx.subscription?.planKind === 'trial_welcome' || billingCtx.subscription?.planKind === 'referral_trial')
+      const subTotal = !activeSubIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensTotal : 0
+      const subRemaining = !activeSubIsPoints && billingCtx.subscription
         ? Math.max(0, subTotal - billingCtx.subscription.monthlyTokensUsed)
         : 0
       const prevNonPassBillable = Math.max(
@@ -306,11 +305,12 @@ export class UsageReportDomain {
         overageUnitTokens: policy?.overageUnitTokens ?? 0,
         overageCreditsPerUnit: policy?.overageCreditsPerUnit ?? 0,
         policy: lanePolicy,
+        disallowGatedPass: activeSubIsFrozenTrial,
       })
 
       const passAbsorbed = settlement.totalPassAbsorbed
       let nextSubTokensUsed = billingCtx.subscription ? billingCtx.subscription.monthlyTokensUsed : 0
-      if (billingCtx.subscription && passAbsorbed > 0) {
+      if (billingCtx.subscription && !activeSubIsPoints && passAbsorbed > 0) {
         await client.query(
           `UPDATE billing_subscriptions
            SET monthly_tokens_used = monthly_tokens_used + $2, updated_at = NOW()
@@ -333,26 +333,34 @@ export class UsageReportDomain {
       const nowIso = new Date().toISOString()
 
       const billingAuth = this.ctx.billingAuthority
-      let remoteOutboxId: string | null = null
+      let remoteOutboxIds: string[] = []
       let objectiveMetersJson = '[]'
       let reportAuthorityMode = 'standalone'
+      const hasLocalPricing = Boolean(policy?.overageMode === 'metered_overage' && policy.overageUnitTokens > 0 && policy.overageCreditsPerUnit > 0)
+      const turnDue = Math.max(0, settlement.totalDueCredits - prevCreditsCharged - prevWorkerArrears)
+      const hasStandalonePointsPool =
+        activeSubIsPoints ||
+        (billingAuth?.mode === 'standalone' && hasLocalPricing && (await client.query(
+          `SELECT 1 FROM billing_subscriptions WHERE billing_account_id = $1 AND status = 'active' AND period_end > NOW() AND (pool_unit = 'points' OR pool_points_total > 0) LIMIT 1`,
+          [billingCtx.account.id],
+        )).rows.length > 0)
+      const chargeLocalWalletTx = async (amount: number, reason: string, idemKey: string) => {
+        const c = await this.ctx.chargeCreditsTx(client, { subject: billingCtx.walletSubject, projectId, amountCredits: amount, reason, idempotencyKey: idemKey, metadata: { billingAccountId: billingCtx.account.id, actorSubject: subject, lane: body.lane ?? null } })
+        ledgerEntry = c.entry
+        return { balanceAfter: c.account.balanceCredits, entryId: c.entry.id }
+      }
+      const authorityDebitInput = {
+        projectId, subject, billingAccount: billingCtx.account, walletSubject: billingCtx.walletSubject,
+        lane: effectiveLane, isGatedLane: lanePolicy.enabled && effectiveLaneClass === 'gated',
+        idempotencyKey: body.idempotencyKey, occurredAt: nowIso, deltaInput, deltaCacheRead, deltaOutput,
+        deltaBillableTokens, deltaProtectedBillable, deltaGatedBillable, protectedLane: protectedLaneKey, gatedLane: gatedLaneKey,
+        effectiveModel, turnDueCredits: turnDue, protectedDueCredits: settlement.protectedDue, gatedDueCredits: settlement.gatedDue,
+        localPassAbsorbed: passAbsorbed, hasLocalPricing, lanePolicy, metadata: body.metadata, chargeLocalWalletTx,
+      }
 
       if (billingAuth && billingAuth.mode !== 'standalone') {
-        const turnDue = Math.max(0, settlement.totalDueCredits - prevCreditsCharged - prevWorkerArrears)
-        const remotePrep = await billingAuth.prepareRemoteUsageDebitTx(client, {
-          projectId, subject, billingAccount: billingCtx.account, walletSubject: billingCtx.walletSubject,
-          lane: effectiveLane, isGatedLane: lanePolicy.enabled && effectiveLaneClass === 'gated',
-          idempotencyKey: body.idempotencyKey, occurredAt: nowIso, deltaInput, deltaCacheRead, deltaOutput,
-          deltaBillableTokens, effectiveModel, turnDueCredits: turnDue,
-          protectedDueCredits: settlement.protectedChargeNow, gatedDueCredits: settlement.gatedChargeNow + settlement.newWorkerArrearsDelta,
-          lanePolicy, metadata: body.metadata,
-          chargeLocalWalletTx: async (amount, reason, idemKey) => {
-            const c = await this.ctx.chargeCreditsTx(client, { subject: billingCtx.walletSubject, projectId, amountCredits: amount, reason, idempotencyKey: idemKey, metadata: { billingAccountId: billingCtx.account.id, actorSubject: subject, lane: body.lane ?? null } })
-            ledgerEntry = c.entry
-            return { balanceAfter: c.account.balanceCredits, entryId: c.entry.id }
-          },
-        })
-        remoteOutboxId = remotePrep.outboxId
+        const remotePrep = await billingAuth.prepareRemoteUsageDebitTx(client, authorityDebitInput)
+        remoteOutboxIds = remotePrep.outboxIds
         objectiveMetersJson = JSON.stringify(remotePrep.objectiveMeters)
         reportAuthorityMode = remotePrep.authorityMode
         chargedCredits = remotePrep.localWalletCharged
@@ -361,7 +369,18 @@ export class UsageReportDomain {
         effWorkerArrearsDelta = remotePrep.localWorkerArrearsDelta
         nextWorkerArrears = prevWorkerArrears + effWorkerArrearsDelta
         if (remotePrep.localWalletBalanceAfter !== undefined) availableBalanceCredits = remotePrep.localWalletBalanceAfter
-        nextCreditsCharged = prevCreditsCharged + chargedCredits
+        nextCreditsCharged = prevCreditsCharged + remotePrep.localPointsPoolDebited + remotePrep.localWalletCharged + remotePrep.storeQueuedCredits
+        if (policy && policy.overageCreditsPerUnit > 0) nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+      } else if (billingAuth && hasStandalonePointsPool && hasLocalPricing) {
+        const spRes = await billingAuth.applyStandalonePointsUsageTx(client, authorityDebitInput)
+        objectiveMetersJson = JSON.stringify(spRes.objectiveMeters)
+        chargedCredits = spRes.localWalletCharged
+        effProtectedChargeNow = spRes.localProtectedCharged
+        effGatedChargeNow = spRes.localGatedCharged
+        effWorkerArrearsDelta = spRes.localWorkerArrearsDelta
+        nextWorkerArrears = prevWorkerArrears + effWorkerArrearsDelta
+        if (spRes.localWalletBalanceAfter !== undefined) availableBalanceCredits = spRes.localWalletBalanceAfter
+        nextCreditsCharged = prevCreditsCharged + spRes.localPointsPoolDebited + spRes.localWalletCharged
         if (policy && policy.overageCreditsPerUnit > 0) nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
       } else if (policy?.overageMode === 'metered_overage' && settlement.totalChargeNow > 0) {
         const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
@@ -408,41 +427,36 @@ export class UsageReportDomain {
       const prevOverageStartedAt = toIsoOrNull(projRow.usage_overage_started_at)
       const prevBlockedAt = toIsoOrNull(projRow.usage_blocked_at)
 
-      const evaluated = evaluateUsageQuotaState({
-        policy,
-        billingMode,
-        payerType: billingCtx.account.type,
-        payerAccountId: billingCtx.account.id,
-        payerName: billingCtx.account.name,
-        inputTokens: nextInput,
-        cacheReadTokens: nextCacheRead,
-        outputTokens: nextOutput,
-        billableTokens: nextBillable,
-        turnCount: nextTurns,
-        bonusTokens,
-        monthlyTokensCharged: nextMonthlyPassTokens,
-        monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
-        monthlyPassTokensUsed: nextSubTokensUsed,
-        monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
-        ...(billingCtx.account.type === 'organization'
-          ? {
-              memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
-              memberMonthlyTokensUsed: nextMemberTokensUsed,
-            }
-          : {}),
-        overageUnitsBilled: nextUnitsBilled,
-        overageCreditsCharged: nextCreditsCharged,
-        workerArrearsCredits: nextWorkerArrears,
-        availableBalanceCredits,
-        persistedQuotaStatus: prevQuotaStatus,
-        warnedAt: prevWarnedAt,
-        overageStartedAt: prevOverageStartedAt,
-        blockedAt: prevBlockedAt,
-        updatedAt: nowIso,
-        subagentRunsCount: nextSubagentRunsCount,
-        trafficBytesIn: projTrafficBytesIn,
-        trafficBytesOut: projTrafficBytesOut,
-      })
+      const refreshedSub = billingCtx.subscription
+        ? await this.ctx.getActiveSubscriptionTx(client, billingCtx.account.id, false)
+        : null
+      const cachedRemoteMeta =
+        billingAuth && billingAuth.mode !== 'standalone'
+          ? billingAuth.getCachedSnapshotForTx(subject, billingCtx.account)
+          : null
+      const effectivePools = cachedRemoteMeta?.snapshot.pools?.length
+        ? cachedRemoteMeta.snapshot.pools
+        : buildLocalSubscriptionLanePools(refreshedSub ?? billingCtx.subscription)
+      const evalBalanceCredits = cachedRemoteMeta
+        ? Math.max(availableBalanceCredits ?? 0, cachedRemoteMeta.snapshot.wallet.effectiveTotalBalancePoints)
+        : availableBalanceCredits
+
+      const evaluated = clearBlockedStatusIfPoolsHaveRemaining(
+        evaluateUsageQuotaState({
+          policy, billingMode, payerType: billingCtx.account.type, payerAccountId: billingCtx.account.id, payerName: billingCtx.account.name,
+          inputTokens: nextInput, cacheReadTokens: nextCacheRead, outputTokens: nextOutput, billableTokens: nextBillable,
+          turnCount: nextTurns, bonusTokens, monthlyTokensCharged: nextMonthlyPassTokens,
+          monthlyPassTokensTotal: !activeSubIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensTotal : null,
+          monthlyPassTokensUsed: !activeSubIsPoints ? nextSubTokensUsed : 0,
+          monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+          ...(billingCtx.account.type === 'organization' ? { memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit, memberMonthlyTokensUsed: nextMemberTokensUsed } : {}),
+          overageUnitsBilled: nextUnitsBilled, overageCreditsCharged: nextCreditsCharged, workerArrearsCredits: nextWorkerArrears,
+          availableBalanceCredits: evalBalanceCredits, persistedQuotaStatus: prevQuotaStatus,
+          warnedAt: prevWarnedAt, overageStartedAt: prevOverageStartedAt, blockedAt: prevBlockedAt, updatedAt: nowIso,
+          subagentRunsCount: nextSubagentRunsCount, trafficBytesIn: projTrafficBytesIn, trafficBytesOut: projTrafficBytesOut,
+        }),
+        effectivePools,
+      )
 
       const wasBlocked = isProjectQuotaBlocked(prevQuotaStatus)
       const nowBlocked = evaluated.blocked
@@ -559,19 +573,13 @@ export class UsageReportDomain {
       const activeLeases = leaseMap.get(billingCtx.walletSubject) ?? EMPTY_ACTIVE_LEASE_TOTALS
       const evaluatedWithLane = attachLaneQuotaToUsageSummary({
         summary: {
-          ...evaluated,
-          frontdeskBillableTokens: nextFrontdeskTokens,
-          workerBillableTokens: nextWorkerTokens,
-          frontdeskCreditsCharged: nextFrontdeskCredits,
-          workerCreditsCharged: nextWorkerCredits,
-          workerArrearsCredits: nextWorkerArrears,
-          usageByLane: nextUsageByLane,
+          ...evaluated, frontdeskBillableTokens: nextFrontdeskTokens, workerBillableTokens: nextWorkerTokens,
+          frontdeskCreditsCharged: nextFrontdeskCredits, workerCreditsCharged: nextWorkerCredits,
+          workerArrearsCredits: nextWorkerArrears, usageByLane: nextUsageByLane,
         },
-        usageQuotaPolicy: policy,
-        lanePolicy,
-        lanePolicySource: laneSource,
-        availableBalanceCredits,
-        leases: activeLeases,
+        usageQuotaPolicy: policy, lanePolicy, lanePolicySource: laneSource,
+        availableBalanceCredits: evalBalanceCredits, leases: activeLeases,
+        ...(effectivePools ? { pools: effectivePools } : {}),
       })
       const nextWorkerState = evaluatedWithLane.laneQuota?.workerQuotaState ?? 'available'
       let nextWorkerPausedAt = prevWorkerPausedAt
@@ -712,16 +720,14 @@ export class UsageReportDomain {
       })
 
       const refreshed = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
-      const overlay = this.ctx.buildBillingOverlayFromContext(billingCtx, {
-        monthlyPassTokensUsed: nextSubTokensUsed,
-        memberMonthlyTokensUsed: nextMemberTokensUsed,
-        availableBalanceCredits,
-      })
-      const updatedProject = this.ctx.mapProjectRow(refreshed.rows[0]!, availableBalanceCredits, {
+      const overlay = this.ctx.buildBillingOverlayFromContext(
+        refreshedSub ? { ...billingCtx, subscription: refreshedSub } : billingCtx,
+        { monthlyPassTokensUsed: nextSubTokensUsed, memberMonthlyTokensUsed: nextMemberTokensUsed, availableBalanceCredits: evalBalanceCredits },
+      )
+      const updatedProject = this.ctx.mapProjectRow(refreshed.rows[0]!, evalBalanceCredits, {
         ...overlay,
-        laneQuotaPolicy: lanePolicy,
-        laneQuotaSource: laneSource,
-        activeLeases,
+        ...(effectivePools ? { pools: effectivePools } : {}),
+        laneQuotaPolicy: lanePolicy, laneQuotaSource: laneSource, activeLeases,
       })
       const finalSummary: ProjectUsageSummary = {
         ...evaluatedWithLane,
@@ -740,13 +746,14 @@ export class UsageReportDomain {
         chargedCredits,
         ledgerEntry,
         emittedEvents,
-        remoteOutboxId,
+        remoteOutboxIds,
       }
     })
 
     let finalChargedCredits = result.chargedCredits
-    if (!result.deduplicated && 'remoteOutboxId' in result && result.remoteOutboxId && this.ctx.billingAuthority) {
-      const delivery = await this.ctx.billingAuthority.settleRemoteUsageDebitPostTx(result.remoteOutboxId)
+    const remoteOutboxIds = !result.deduplicated && 'remoteOutboxIds' in result ? result.remoteOutboxIds : undefined
+    if (remoteOutboxIds && remoteOutboxIds.length > 0 && this.ctx.billingAuthority) {
+      const delivery = await this.ctx.billingAuthority.settleRemoteUsageDebitPostTx(remoteOutboxIds)
       if (delivery?.outcome === 'sent' && delivery.receipt) {
         finalChargedCredits += Math.ceil(Number(delivery.receipt.chargedPoints ?? 0))
       }

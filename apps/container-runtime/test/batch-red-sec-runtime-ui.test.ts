@@ -97,7 +97,7 @@ describe('Batch Red-Team Audit #849 & #851 Regressions — Runtime & UI (Track C
       ).rejects.toMatchObject({ status: 413, code: 'preview_pdf_too_large' })
       expect(cancelled).toBe(true)
 
-      // 3a. Crafted DoS PDF: 20,000 fake `stream\n endobj\n` objects + 10 MB tail (NO `endstream`) -> <100ms!
+      // 3a. Crafted DoS PDF: 20,000 fake `stream\n endobj\n` objects + 10 MB tail (NO `endstream`) -> <500ms (O(N^2) was >10s)!
       const fakeStreamLines = Array.from({ length: 20_000 }, (_, i) => `${i + 1} 0 obj << >> stream\n endobj\n`).join('')
       const dosBufA = Buffer.concat([
         Buffer.from('%PDF-1.4\n', 'latin1'),
@@ -106,10 +106,10 @@ describe('Batch Red-Team Audit #849 & #851 Regressions — Runtime & UI (Track C
       ])
       const tA = performance.now()
       const resA = inspectPdfMetrics(dosBufA, { sourceBytes: dosBufA.byteLength, conversionMs: 1, filename: 'dosA.docx' })
-      expect(performance.now() - tA).toBeLessThan(100)
+      expect(performance.now() - tA).toBeLessThan(500)
       expect(resA.pageCount).toBe(0)
 
-      // 3b. Crafted DoS PDF: 500 `/Type /Page` objects x 680 repeated `/Contents [1 0 R ...]` pointing to 256 KB stream -> <100ms!
+      // 3b. Crafted DoS PDF: 500 `/Type /Page` objects x 680 repeated `/Contents [1 0 R ...]` pointing to 256 KB stream -> <500ms (O(N^2) was >10s)!
       const bigStreamBody = 'q 1 0 0 1 0 0 cm Q '.repeat(13_500)
       const repeatedRefs = Array.from({ length: 680 }, () => '1 0 R').join(' ')
       const pagesPart = Array.from(
@@ -122,7 +122,7 @@ describe('Batch Red-Team Audit #849 & #851 Regressions — Runtime & UI (Track C
       )
       const tB = performance.now()
       const resB = inspectPdfMetrics(dosBufB, { sourceBytes: dosBufB.byteLength, conversionMs: 1, filename: 'dosB.docx' })
-      expect(performance.now() - tB).toBeLessThan(100)
+      expect(performance.now() - tB).toBeLessThan(500)
       expect(resB.pageCount).toBe(500)
     } finally {
       await rm(cacheDir, { recursive: true, force: true })

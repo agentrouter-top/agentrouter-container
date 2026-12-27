@@ -66,18 +66,43 @@ export function parseProjectIdFromTargetUri(
 export const buildProjectFrontdeskUri = (projectId: string, role = 'frontdesk'): string =>
   `agent://project/${projectId}/${role}`
 
+export function computeWechatIdFingerprint(
+  kind: 'bot' | 'user',
+  rawId: string | null | undefined,
+): string | null {
+  const clean = typeof rawId === 'string' ? rawId.trim().toLowerCase() : ''
+  if (!clean) return null
+  const prefix = kind === 'bot' ? 'xuzhang:ilink-bot-fp:v1:' : 'xuzhang:ilink-user-fp:v1:'
+  return createHash('sha256').update(prefix).update(clean).digest('hex').slice(0, 16)
+}
+
+export function computeWechatChannelFingerprints(
+  ilinkBotId: string | null | undefined,
+  ilinkUserId?: string | null,
+): {
+  primary: string | null
+  botFingerprint: string | null
+  userFingerprint: string | null
+  all: string[]
+} {
+  const botFingerprint = computeWechatIdFingerprint('bot', ilinkBotId)
+  const userFingerprint = computeWechatIdFingerprint('user', ilinkUserId)
+  const all: string[] = []
+  if (botFingerprint) all.push(botFingerprint)
+  if (userFingerprint && !all.includes(userFingerprint)) all.push(userFingerprint)
+  return {
+    primary: botFingerprint ?? userFingerprint,
+    botFingerprint,
+    userFingerprint,
+    all,
+  }
+}
+
 export function computeWechatBotFingerprint(
   ilinkBotId: string | null | undefined,
   ilinkUserId?: string | null,
 ): string | null {
-  const cleanBot = typeof ilinkBotId === 'string' ? ilinkBotId.trim() : ''
-  if (cleanBot) {
-    return createHash('sha256').update('xuzhang:ilink-bot-fp:v1:').update(cleanBot).digest('hex').slice(0, 16)
-  }
-  const cleanUser = typeof ilinkUserId === 'string' ? ilinkUserId.trim() : ''
-  return cleanUser
-    ? createHash('sha256').update('xuzhang:ilink-user-fp:v1:').update(cleanUser).digest('hex').slice(0, 16)
-    : null
+  return computeWechatChannelFingerprints(ilinkBotId, ilinkUserId).primary
 }
 
 export async function validateSameTenantChannelTargetUri(

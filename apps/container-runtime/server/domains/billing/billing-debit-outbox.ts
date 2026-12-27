@@ -25,6 +25,7 @@ export const BILLING_OUTBOX_ABANDONED_EVENT = 'billing.outbox_abandoned.v1'
 
 export const STORE_CACHE_INVALIDATING_EVENTS = new Set<string>([
   'order.paid.v1',
+  'order.fulfilled.v1',
   'wallet.credited.v1',
   'operator.wallet_adjusted.v1',
   'operator.subscription_changed.v1',
@@ -170,7 +171,8 @@ export class BillingDebitOutboxService {
           )
           if (!upd.rows[0]) return null
           const prefix = `usage:${projectId}:`
-          const reportIdemKey = payload.idempotencyKey.startsWith(prefix) ? payload.idempotencyKey.slice(prefix.length) : payload.idempotencyKey
+          const rawReportKey = payload.idempotencyKey.startsWith(prefix) ? payload.idempotencyKey.slice(prefix.length) : payload.idempotencyKey
+          const reportIdemKey = rawReportKey.replace(/:(?:protected|gated)$/, '')
           await client.query(`UPDATE project_usage_reports SET store_debit_receipt_id = $3 WHERE project_id = $1 AND idempotency_key = $2`, [projectId, reportIdemKey, receipt.receiptId])
           const arrearsInt = Math.max(0, Math.ceil(Number(receipt.unsettledWorkerArrearsPoints ?? 0)))
           if (arrearsInt > 0) {
@@ -179,6 +181,7 @@ export class BillingDebitOutboxService {
               const nextByLane = applyLaneUsageDeltas(parseUsageByLane(pRes.rows[0].usage_by_lane), { [lane]: { arrearsDelta: arrearsInt } })
               await client.query(
                 `UPDATE projects SET worker_arrears_credits = worker_arrears_credits + $2,
+                   overage_credits_charged = GREATEST(0, overage_credits_charged - $2),
                    worker_quota_paused_at = COALESCE(worker_quota_paused_at, NOW()), usage_by_lane = $3::jsonb, updated_at = NOW()
                  WHERE id = $1`,
                 [projectId, arrearsInt, JSON.stringify(nextByLane)],
@@ -187,7 +190,7 @@ export class BillingDebitOutboxService {
           }
           return Number(upd.rows[0].attempts)
         })
-        this.storeClient.invalidateAccount(storeAccountId)
+        if (!receipt.snapshot) this.storeClient.invalidateAccount(storeAccountId)
         if (transitioned !== null) {
           this.onReceiptSettled?.({ outboxId, projectId, storeAccountId, receipt })
           return { id: outboxId, outcome: 'sent', attempts: transitioned, receipt }

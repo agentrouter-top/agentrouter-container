@@ -180,7 +180,7 @@ export const RuntimeEntitlementsSummarySchema = z.object({
   liveTeamBoard: z.boolean().default(false),
   swarmUpgradePlanName: z.string().nullable().default(null),
   reserveEffortLevel: AgyEffortLevelSchema.nullable().default('medium'),
-  reserveEffortApplyStrategy: ReserveEffortStrategySchema.default('cli_flag_respawn'),
+  reserveEffortApplyStrategy: ReserveEffortStrategySchema.default('prompt_only_no_respawn'),
   maxActiveProjects: z.number().int().nonnegative().optional(),
   meetingCaptureEnabled: z.boolean().optional(),
   meetingCaptureMaxMinutes: z.number().int().nonnegative().optional(),

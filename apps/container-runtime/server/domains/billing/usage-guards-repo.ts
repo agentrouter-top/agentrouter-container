@@ -14,7 +14,10 @@ import { toIsoOrNull } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
 import {
   applyLaneUsageDeltas,
+  buildLocalSubscriptionLanePools,
+  clearBlockedStatusIfPoolsHaveRemaining,
   computeWalletTargetReserveCredits,
+  isPointsPoolSubscription,
   parseUsageByLane,
   settleArrearsAcrossLanes,
 } from './lane-quota-engine.ts'
@@ -40,42 +43,47 @@ export class UsageGuardsDomain {
         lockSubscription: true,
       })
       const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
+      const subIsPoints = isPointsPoolSubscription(billingCtx.subscription)
+      const localPools = buildLocalSubscriptionLanePools(billingCtx.subscription)
       const nowIso = new Date().toISOString()
-      const evaluated = evaluateUsageQuotaState({
-        policy,
-        billingMode: this.ctx.getBillingMode(),
-        payerType: billingCtx.account.type,
-        payerAccountId: billingCtx.account.id,
-        payerName: billingCtx.account.name,
-        inputTokens: Number(row.usage_input_tokens ?? 0),
-        cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
-        outputTokens: Number(row.usage_output_tokens ?? 0),
-        billableTokens: Number(row.usage_billable_tokens ?? 0),
-        turnCount: Number(row.usage_turn_count ?? 0),
-        bonusTokens: Number(row.bonus_tokens ?? 0),
-        monthlyTokensCharged: Number(row.usage_monthly_pass_tokens ?? 0),
-        monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
-        monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
-        monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
-        ...(billingCtx.account.type === 'organization'
-          ? {
-              memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
-              memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
-            }
-          : {}),
-        overageUnitsBilled: Number(row.overage_units_billed ?? 0),
-        overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
-        workerArrearsCredits: Number(row.worker_arrears_credits ?? 0),
-        availableBalanceCredits: acc.balanceCredits,
-        persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
-        warnedAt: toIsoOrNull(row.usage_warned_at),
-        overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
-        blockedAt: toIsoOrNull(row.usage_blocked_at),
-        updatedAt: nowIso,
-        subagentRunsCount: Number(row.usage_subagent_runs_count ?? 0),
-        trafficBytesIn: Number(row.traffic_bytes_in ?? 0),
-        trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
-      })
+      const evaluated = clearBlockedStatusIfPoolsHaveRemaining(
+        evaluateUsageQuotaState({
+          policy,
+          billingMode: this.ctx.getBillingMode(),
+          payerType: billingCtx.account.type,
+          payerAccountId: billingCtx.account.id,
+          payerName: billingCtx.account.name,
+          inputTokens: Number(row.usage_input_tokens ?? 0),
+          cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
+          outputTokens: Number(row.usage_output_tokens ?? 0),
+          billableTokens: Number(row.usage_billable_tokens ?? 0),
+          turnCount: Number(row.usage_turn_count ?? 0),
+          bonusTokens: Number(row.bonus_tokens ?? 0),
+          monthlyTokensCharged: Number(row.usage_monthly_pass_tokens ?? 0),
+          monthlyPassTokensTotal: !subIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensTotal : null,
+          monthlyPassTokensUsed: !subIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensUsed : 0,
+          monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+          ...(billingCtx.account.type === 'organization'
+            ? {
+                memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+                memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+              }
+            : {}),
+          overageUnitsBilled: Number(row.overage_units_billed ?? 0),
+          overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
+          workerArrearsCredits: Number(row.worker_arrears_credits ?? 0),
+          availableBalanceCredits: acc.balanceCredits,
+          persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
+          warnedAt: toIsoOrNull(row.usage_warned_at),
+          overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
+          blockedAt: toIsoOrNull(row.usage_blocked_at),
+          updatedAt: nowIso,
+          subagentRunsCount: Number(row.usage_subagent_runs_count ?? 0),
+          trafficBytesIn: Number(row.traffic_bytes_in ?? 0),
+          trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
+        }),
+        localPools,
+      )
       if (evaluated.quotaStatus !== 'blocked_insufficient_credits') return null
 
       const prevBlocked = isProjectQuotaBlocked((row.quota_status || 'normal') as ProjectQuotaStatus)
@@ -255,43 +263,57 @@ export class UsageGuardsDomain {
       lockSubscription: true,
     })
 
-    // Non-standalone Store resilience & remote snapshot lookup (reusing TX client so PGlite PG_POOL_MAX=1 never deadlocks)
+    // Non-standalone Store resilience & remote snapshot lookup — strictly ZERO HTTP inside `FOR UPDATE` TX (P1-8)!
+    // Callers going through `store.ts` pre-fetch the live/stale Store snapshot into AsyncLocalStorage BEFORE `withTransaction()`.
     const billingAuth = this.ctx.billingAuthority
-    let remoteMeta: Awaited<ReturnType<NonNullable<typeof billingAuth>['getSnapshotWithFreshness']>> | null = null
+    let remoteMeta: ReturnType<NonNullable<typeof billingAuth>['getCachedSnapshotForTx']> = null
     let remoteDegradedFrontdeskOpen = false
     if (billingAuth && billingAuth.mode !== 'standalone') {
+      remoteMeta = billingAuth.getCachedSnapshotForTx(ownerSubject, billingCtx.account)
       const { policy: lanePol } = this.ctx.resolveLaneQuotaPolicy(billingCtx.account.laneQuotaOverride, {
-        activePlanId: billingCtx.subscription?.planId ?? null,
-        activePlanLaneQuotaPolicy: billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ?? null,
+        activePlanId: remoteMeta?.snapshot.activePlan?.planId ?? billingCtx.subscription?.planId ?? null,
+        activePlanLaneQuotaPolicy:
+          remoteMeta?.snapshot.activePlan?.laneQuotaPolicySnapshot ??
+          billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ??
+          null,
       })
-      remoteMeta = await billingAuth.getSnapshotWithFreshness(ownerSubject, {
-        billingAccountId: billingCtx.account.id,
-        queryable: client,
-      })
-      const protLane = lanePol.protectedLanes[0] ?? 'frontdesk'
-      const resDec = billingAuth.evaluateResilienceForLane({
-        snapshot: remoteMeta.snapshot,
-        freshness: remoteMeta.freshness,
-        lane: protLane,
-        lanePolicy: lanePol,
-      })
-      if (!resDec.allowed) {
-        throw new HttpError(
-          503,
-          'billing_authority_unavailable',
-          '计费服务暂时不可用，新对话已临时暂停；您仍可正常查看历史记录与下载现有文件。',
-          { reason: 'billing_authority_unavailable', window: resDec.window, degraded: true },
-        )
+      if (remoteMeta) {
+        const protLane = lanePol.protectedLanes[0] ?? 'frontdesk'
+        const resDec = billingAuth.evaluateResilienceForLane({
+          snapshot: remoteMeta.snapshot,
+          freshness: remoteMeta.freshness,
+          lane: protLane,
+          lanePolicy: lanePol,
+        })
+        if (!resDec.allowed) {
+          throw new HttpError(
+            503,
+            'billing_authority_unavailable',
+            '计费服务暂时不可用，新对话已临时暂停；您仍可正常查看历史记录与下载现有文件。',
+            { reason: 'billing_authority_unavailable', window: resDec.window, degraded: true },
+          )
+        }
+        remoteDegradedFrontdeskOpen = resDec.degraded
       }
-      remoteDegradedFrontdeskOpen = resDec.degraded
     }
 
-    const monthlyPassRemaining = billingCtx.subscription
-      ? Math.max(
-          0,
-          billingCtx.subscription.monthlyTokensTotal - billingCtx.subscription.monthlyTokensUsed,
-        )
-      : 0
+    const activeSubIsPoints =
+      billingCtx.subscription?.poolUnit === 'points' || (billingCtx.subscription?.poolPointsTotal ?? 0) > 0
+    const localPointsPoolRemaining =
+      billingCtx.subscription && activeSubIsPoints
+        ? Math.max(
+            0,
+            (billingCtx.subscription.poolPointsTotal ?? 0) -
+              (billingCtx.subscription.poolPointsUsed ?? 0),
+          )
+        : 0
+    const monthlyPassRemaining =
+      billingCtx.subscription && !activeSubIsPoints
+        ? Math.max(
+            0,
+            billingCtx.subscription.monthlyTokensTotal - billingCtx.subscription.monthlyTokensUsed,
+          )
+        : 0
 
     // 1. Hard Cap check (highest precedence)
     if (policy) {
@@ -429,7 +451,7 @@ export class UsageGuardsDomain {
         remoteMeta &&
         (hasRemoteActivePool || remoteMeta.snapshot.wallet.effectiveTotalBalancePoints > 0),
     )
-    if (monthlyPassRemaining > 0 || hasRemoteActivePool || remoteHasCachedFloor) {
+    if (monthlyPassRemaining > 0 || localPointsPoolRemaining > 0 || hasRemoteActivePool || remoteHasCachedFloor) {
       if (prevQuotaStatus === 'blocked_insufficient_credits') {
         const nowIso = new Date().toISOString()
         await client.query(
@@ -595,7 +617,7 @@ export class UsageGuardsDomain {
             )
           }
 
-          const totalInlineCharged = protectedUnpaid + workerArrearsCharge
+          const totalInlineCharged = protChargeNow + workerArrearsCharge
           if (totalInlineCharged > 0 && billingCtx.account.type === 'organization') {
             await client.query(
               `INSERT INTO billing_member_period_usage (

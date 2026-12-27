@@ -20,6 +20,7 @@ import type {
   DelegationLevel,
   DeliveryReleaseMode,
   EventPayload,
+  LaneQuotaAccountSnapshot,
   LaneQuotaPolicy,
   LaneQuotaPolicySource,
   MonthlyPlanDefinition,
@@ -48,6 +49,7 @@ import type {
 import { HttpError } from '../../errors.ts'
 import type { SandboxStorage } from '../../storage.ts'
 import type { BillingAuthority } from '../billing/billing-authority.ts'
+import type { EntitlementsService } from '../billing/entitlements-service.ts'
 import type { WalletActiveLeaseTotals } from '../billing/lane-quota-engine.ts'
 import type { LaneQuotaPolicyOverride } from '../billing/lane-quota-policy.ts'
 
@@ -127,6 +129,7 @@ export interface ProjectBillingOverlay {
   memberMonthlyTokenLimit?: number | null
   memberMonthlyTokensUsed?: number
   availableBalanceCredits?: number
+  pools?: LaneQuotaAccountSnapshot['pools']
   autoReleaseSubjects?: ReadonlySet<string>
   laneQuotaOverride?: unknown
   laneQuotaPolicy?: LaneQuotaPolicy
@@ -214,6 +217,7 @@ export interface StoreDomainContext {
   }
   findPlanCatalogEntry?(planId: string): PlanCatalogEntry | null
   readonly billingAuthority?: BillingAuthority
+  readonly entitlementsService?: EntitlementsService
   resolveRuntimeEntitlementsForSubject?(input: {
     subject: string
     billingAccountId?: string | null

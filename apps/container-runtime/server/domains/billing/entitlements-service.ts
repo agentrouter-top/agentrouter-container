@@ -120,8 +120,8 @@ const BASELINE_ENTITLEMENT_DEFINITIONS: readonly EntitlementDefinition[] = [
   {
     key: 'wechatChannelsLimit',
     kind: 'limit',
-    label: '微信收件通道数',
-    description: '同一账号可同时绑定的微信助手通道上限（0 表示不限）',
+    label: '微信助手渠道数',
+    description: '同一账号可同时绑定的微信助手渠道上限（0 表示不限）',
     defaultValue: 0,
     unit: '个',
   },
@@ -409,6 +409,9 @@ export class EntitlementsService {
     return cloneMap(this.config.defaultEntitlements)
   }
 
+  private activePlanResolver: ((input: { subject: string; isGuest?: boolean; isExplicitOperator?: boolean; billingAccountId?: string | null; queryable?: Pool | PoolClient }) => Promise<{ planId: string; planLabel: string; tierOrder?: number; entitlementsSnapshot?: EntitlementMap | null } | null | undefined>) | null = null
+  setActivePlanResolver(resolver: EntitlementsService['activePlanResolver']): void { this.activePlanResolver = resolver }
+
   private isSubjectOperator(
     subject: string | null,
     isGuest?: boolean,
@@ -536,7 +539,11 @@ export class EntitlementsService {
   }): Promise<ResolvedAccountEntitlementsSnapshot> {
     const queryable = input.queryable ?? this.pool
     const isOperator = this.isSubjectOperator(input.subject, input.isGuest, input.isExplicitOperator)
-    const ov = input.activePlanOverride
+    const ov = input.activePlanOverride !== undefined
+      ? input.activePlanOverride
+      : input.subject && this.activePlanResolver
+        ? await this.activePlanResolver({ subject: input.subject, isGuest: input.isGuest, isExplicitOperator: input.isExplicitOperator, billingAccountId: input.billingAccountId, queryable })
+        : undefined
     const activePlanRec = ov
       ? {
           planId: ov.planId,
@@ -651,7 +658,7 @@ export class EntitlementsService {
           ? laneQuotaPolicy.reserveEffortLevel
           : 'medium',
       reserveEffortApplyStrategy:
-        laneQuotaPolicy?.reserveEffortApplyStrategy ?? 'cli_flag_respawn',
+        laneQuotaPolicy?.reserveEffortApplyStrategy ?? 'prompt_only_no_respawn',
       ...(asNonNeg(resolved.values.maxActiveProjects) !== undefined
         ? { maxActiveProjects: resolved.isOperator ? 0 : asNonNeg(resolved.values.maxActiveProjects) }
         : {}),
@@ -692,6 +699,10 @@ export class EntitlementsService {
     projects: T[],
     fallbackPolicy: Pick<LaneQuotaPolicy, 'reserveEffortLevel' | 'reserveEffortApplyStrategy'>,
     queryable: Pool | PoolClient = this.pool,
+    activePlanOverridesByKey?: ReadonlyMap<
+      string,
+      { planId: string; planLabel: string; tierOrder?: number; entitlementsSnapshot?: EntitlementMap | null } | null
+    >,
   ): Promise<Array<T & { runtimeEntitlements: RuntimeEntitlementsSummary }>> {
     if (projects.length === 0) return []
     const cache = new Map<string, RuntimeEntitlementsSummary>()
@@ -699,15 +710,18 @@ export class EntitlementsService {
     for (const p of projects) {
       const pm = p.usageSummary?.laneQuota?.policyMeta
       const effKey = pm ? `${pm.reserveEffortLevel ?? 'null'}:${pm.reserveEffortApplyStrategy}` : 'fb'
-      const key = `${p.subject}::${p.billingAccountId ?? ''}::${effKey}`
+      const subKey = `${p.subject}::${p.billingAccountId ?? ''}`
+      const key = `${subKey}::${effKey}`
       let rt = cache.get(key)
       if (!rt) {
+        const activePlanOverride = activePlanOverridesByKey?.get(subKey) ?? undefined
         const resolved = await this.resolveForSubject({
           subject: p.subject,
           isGuest: p.subject.startsWith('gst_'),
           isExplicitOperator: this.operatorSubjects.includes(p.subject),
           billingAccountId: p.billingAccountId ?? null,
           queryable,
+          ...(activePlanOverride !== undefined ? { activePlanOverride } : {}),
         })
         rt = this.buildRuntimeEntitlementsSummary(resolved, pm ?? fallbackPolicy)
         cache.set(key, rt)
@@ -723,6 +737,7 @@ export class EntitlementsService {
     isExplicitOperator?: boolean
     billingAccountId?: string | null
     queryable?: Pool | PoolClient
+    activePlanOverride?: { planId: string; planLabel: string; tierOrder?: number; entitlementsSnapshot?: EntitlementMap | null } | null
     key: string
     requestedValue?: PlanEntitlementValue
     currentUsage?: number
@@ -736,6 +751,7 @@ export class EntitlementsService {
       isExplicitOperator: input.isExplicitOperator,
       billingAccountId: input.billingAccountId,
       queryable: input.queryable,
+      ...(input.activePlanOverride !== undefined ? { activePlanOverride: input.activePlanOverride } : {}),
     })
 
     const decision = evaluateEntitlement(resolved, {

@@ -268,16 +268,12 @@ export async function tryRouteCustomerBilling(
       if (customer.isGuest) {
         throw new HttpError(403, 'guest_trial_ineligible', '请先登录正式账号后再领取新人体验额度')
       }
-      const rawBody = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>
-      const claimKind =
-        rawBody?.claimKind === 'referral_trial' ? 'referral_trial' : 'trial_welcome'
+      // Strictly strip caller-supplied `ilinkBotFingerprint` and unverified `referral_trial` (P0-9 anti-farming lock).
       const claimed = await store.claimTrialGrant({
         ownerSubject: subject,
         displayName: identity.name,
-        claimKind,
-        ...(typeof rawBody?.ilinkBotFingerprint === 'string' && rawBody.ilinkBotFingerprint.trim()
-          ? { ilinkBotFingerprint: rawBody.ilinkBotFingerprint.trim() }
-          : {}),
+        isGuest: customer.isGuest,
+        claimKind: 'trial_welcome',
       })
       if (!claimed.granted) {
         const statusCode = claimed.reason === 'guest_ineligible' ? 403 : 409

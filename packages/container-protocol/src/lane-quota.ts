@@ -110,7 +110,7 @@ const LaneQuotaPolicyBaseShape = {
   /** Cache-preserving monotonic step-down effort during `reserve_only` (default STRICTLY 'medium', NEVER 'low'!). */
   reserveEffortLevel: AgyEffortLevelSchema.nullable().default('medium'),
   /** Rollout/rollback strategy for applying `reserveEffortLevel` on warm Frontdesk sessions. */
-  reserveEffortApplyStrategy: ReserveEffortStrategySchema.default('cli_flag_respawn'),
+  reserveEffortApplyStrategy: ReserveEffortStrategySchema.default('prompt_only_no_respawn'),
 
   /** App-customizable customer/agent copy (zero hardcoded vertical copy inside core engine). */
   messages: LaneQuotaMessagesSchema.optional(),
@@ -191,7 +191,7 @@ export const LaneQuotaPolicyMetaSchema = z.object({
   protectedLanes: z.array(z.string()),
   gatedLanes: z.array(z.string()),
   reserveEffortLevel: AgyEffortLevelSchema.nullable().default('medium'),
-  reserveEffortApplyStrategy: ReserveEffortStrategySchema.default('cli_flag_respawn'),
+  reserveEffortApplyStrategy: ReserveEffortStrategySchema.default('prompt_only_no_respawn'),
   messages: z.object({
     workerReserveProtected: z.string(),
     workerPoolExhausted: z.string(),
@@ -358,6 +358,55 @@ function clampNonNegInt(val: number | null | undefined): number {
   return Math.max(0, Math.floor(val))
 }
 
+export function computeTotalPoolWorkerAllowance(
+  pools: NonNullable<LaneQuotaAccountSnapshot['pools']>,
+  policy: LaneQuotaPolicy,
+): {
+  totalPoolWorkerPoints: number
+  totalPoolWorkerTokens: number
+  trialWorkerFrozen: boolean
+  anyPoolWorkerCapped: boolean
+  onlyPointsPools: boolean
+} {
+  let totalPoolWorkerPoints = 0
+  let totalPoolWorkerTokens = 0
+  let trialWorkerFrozen = false
+  let anyPoolWorkerCapped = false
+  const onlyPointsPools = pools.length > 0 && pools.every((p) => p.unit === 'points')
+  for (const pool of pools) {
+    const rem = clampNonNegInt(pool.remainingAmount)
+    if (rem <= 0) continue
+    if (pool.workerFrozenReason) {
+      trialWorkerFrozen = true
+      continue
+    }
+    let gatedAllowance = rem
+    if (pool.workerPoolCapAmount !== null && pool.workerPoolCapAmount !== undefined) {
+      const capRem = Math.max(
+        0,
+        clampNonNegInt(pool.workerPoolCapAmount) - clampNonNegInt(pool.workerPoolUsedAmount),
+      )
+      if (capRem <= 0) anyPoolWorkerCapped = true
+      gatedAllowance = Math.min(gatedAllowance, capRem)
+    } else if (pool.unit === 'billable_tokens') {
+      const reserve = computeTokenPoolReserveTarget(pool.totalAmount, policy)
+      gatedAllowance = Math.max(0, gatedAllowance - reserve)
+    }
+    if (pool.dailyAppCapPoints !== null && pool.dailyAppCapPoints !== undefined) {
+      const dailyRem = Math.max(
+        0,
+        clampNonNegInt(pool.dailyAppCapPoints) - clampNonNegInt(pool.dailyAppUsedPoints),
+      )
+      gatedAllowance = Math.min(gatedAllowance, dailyRem)
+    }
+    if (gatedAllowance > 0) {
+      if (pool.unit === 'points') totalPoolWorkerPoints += gatedAllowance
+      else totalPoolWorkerTokens += gatedAllowance
+    }
+  }
+  return { totalPoolWorkerPoints, totalPoolWorkerTokens, trialWorkerFrozen, anyPoolWorkerCapped, onlyPointsPools }
+}
+
 export function evaluateLaneQuota(
   snapshot: LaneQuotaAccountSnapshot,
   lane: string,
@@ -509,66 +558,48 @@ export function evaluateLaneQuota(
   }
 
   // 5. Spendable funding sources (any ONE available => ALLOW)
-  // Layer 0 (Unified Plan Pools): Trial / App-Scoped / Platform-Universal pools with worker-cap & anti-farming freeze awareness
+  // Layer 0 (Unified Plan Pools): Trial / App-Scoped / Platform-Universal pools with worker-cap, lease & anti-farming freeze awareness
+  let onlyPointsPoolsPresent = false
   if (Array.isArray(snapshot.pools) && snapshot.pools.length > 0) {
-    let anyPoolWorkerSpendable = false
-    let trialWorkerFrozen = false
-    let anyPoolWorkerCapped = false
-    for (const pool of snapshot.pools) {
-      const rem = clampNonNegInt(pool.remainingAmount)
-      if (rem <= 0) continue
-      if (pool.workerFrozenReason) {
-        trialWorkerFrozen = true
-        continue
-      }
-      let gatedAllowance = rem
-      if (pool.workerPoolCapAmount !== null && pool.workerPoolCapAmount !== undefined) {
-        const capRem = Math.max(
-          0,
-          clampNonNegInt(pool.workerPoolCapAmount) - clampNonNegInt(pool.workerPoolUsedAmount),
-        )
-        if (capRem <= 0) {
-          anyPoolWorkerCapped = true
-        }
-        gatedAllowance = Math.min(gatedAllowance, capRem)
-      } else if (pool.unit === 'billable_tokens') {
-        const reserve = computeTokenPoolReserveTarget(pool.totalAmount, policy)
-        gatedAllowance = Math.max(0, gatedAllowance - reserve)
-      }
-      if (pool.dailyAppCapPoints !== null && pool.dailyAppCapPoints !== undefined) {
-        const dailyRem = Math.max(
-          0,
-          clampNonNegInt(pool.dailyAppCapPoints) - clampNonNegInt(pool.dailyAppUsedPoints),
-        )
-        gatedAllowance = Math.min(gatedAllowance, dailyRem)
-      }
-      if (gatedAllowance > 0) {
-        anyPoolWorkerSpendable = true
-        break
-      }
-    }
-    if (anyPoolWorkerSpendable) {
+    const poolTotals = computeTotalPoolWorkerAllowance(snapshot.pools, policy)
+    onlyPointsPoolsPresent = poolTotals.onlyPointsPools
+    const availPoolPoints = Math.max(0, poolTotals.totalPoolWorkerPoints - activeLeasedCredits)
+    const availPoolTokens = Math.max(0, poolTotals.totalPoolWorkerTokens - activeLeasedPassTokens)
+    if (availPoolPoints > 0 || availPoolTokens > 0) {
       return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_quota_pool' }
     }
-    // If a trial/plan pool froze or capped workers and there is no paid wallet spendable above reserve,
-    // cleanly gate workers to reserve_only without falling through to legacy monthlyPassTokensTotal!
     const paidWalletFallback =
       snapshot.overageMode === 'metered_overage' &&
       clampNonNegInt(snapshot.workerArrearsCredits) === 0 &&
-      workerSpendableCredits >= clampNonNegInt(snapshot.minCreditsToContinue) &&
-      workerSpendableCredits > 0
-    if ((trialWorkerFrozen || anyPoolWorkerCapped) && !paidWalletFallback) {
+      workerAvailableCredits >= clampNonNegInt(snapshot.minCreditsToContinue) &&
+      workerAvailableCredits > 0
+    if (poolTotals.trialWorkerFrozen || poolTotals.anyPoolWorkerCapped) {
+      if (paidWalletFallback) {
+        return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_wallet' }
+      }
       return {
         ...baseFields,
         allowed: false,
         state: 'reserve_only',
-        reason: trialWorkerFrozen ? 'trial_worker_frozen' : 'worker_pool_cap_reached',
+        reason: poolTotals.trialWorkerFrozen ? 'trial_worker_frozen' : 'worker_pool_cap_reached',
+        customerMessage: messages.workerReserveProtected,
+      }
+    }
+    if (
+      (poolTotals.totalPoolWorkerPoints > 0 || poolTotals.totalPoolWorkerTokens > 0) &&
+      !paidWalletFallback
+    ) {
+      return {
+        ...baseFields,
+        allowed: false,
+        state: 'reserve_only',
+        reason: 'frontdesk_reserve_protected',
         customerMessage: messages.workerReserveProtected,
       }
     }
   }
-  // Layer 1: Active Monthly Pass (immediately unblocks workers even if prior PAYG workerArrearsCredits > 0)
-  if (workerSpendablePassTokens > 0) {
+  // Layer 1: Active Monthly Pass (skip when points-only pools present so legacy monthlyTokensTotal never leaks!)
+  if (!onlyPointsPoolsPresent && workerSpendablePassTokens > 0) {
     return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_monthly_pass' }
   }
   // Layer 2: Project Included Allowance
@@ -689,7 +720,7 @@ export function buildLaneQuotaSummary(
       protectedLanes: [...policy.protectedLanes],
       gatedLanes: [...policy.gatedLanes],
       reserveEffortLevel: policy.reserveEffortLevel ?? 'medium',
-      reserveEffortApplyStrategy: policy.reserveEffortApplyStrategy ?? 'cli_flag_respawn',
+      reserveEffortApplyStrategy: policy.reserveEffortApplyStrategy ?? 'prompt_only_no_respawn',
       messages,
     },
   }

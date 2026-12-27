@@ -50,12 +50,14 @@ export class ProjectsDomain {
 
   constructor(ctx: StoreDomainContext) {
     this.ctx = ctx
-    this.entitlementsService = new EntitlementsService({
-      pool: ctx.pool,
-      container: ctx.container,
-      operatorSubjects: ctx.operatorSubjects,
-      maxActiveProjectsPerAccount: ctx.maxActiveProjectsPerAccount,
-    })
+    this.entitlementsService =
+      ctx.entitlementsService ??
+      new EntitlementsService({
+        pool: ctx.pool,
+        container: ctx.container,
+        operatorSubjects: ctx.operatorSubjects,
+        maxActiveProjectsPerAccount: ctx.maxActiveProjectsPerAccount,
+      })
   }
 
   async listProjectsBySubject(subject: string): Promise<Project[]> {

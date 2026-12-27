@@ -77,7 +77,7 @@ describe('BillingAuthority Seam, 4-Tier Waterfall, Immutable Snapshots & WeChat 
     const t5 = resolveEffectiveLaneQuotaPolicy({})
     expect(t5.source).toBe('platform_default')
     expect(t5.policy.reserveEffortLevel).toBe('medium')
-    expect(t5.policy.reserveEffortApplyStrategy).toBe('cli_flag_respawn')
+    expect(t5.policy.reserveEffortApplyStrategy).toBe('prompt_only_no_respawn')
 
     // Tier 3: active_plan_snapshot beats recipe_default and binds per-plan reserve + effort!
     const recipeQuota = {
