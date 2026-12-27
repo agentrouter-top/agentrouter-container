@@ -518,15 +518,19 @@ describe('V5 Meeting Capture M3-B UI — Zero-Jargon, Timeline Pins, Collapse, R
     eng.clearSilence()
     expect(dom.centerIsland.textContent).not.toContain('已连续 10 秒未检测到声音')
 
-    // 6. Offline status whisper (calm human reassurance, zero jargon)
+    // 6. Offline status whisper -> online recovery IMMEDIATELY clears offline banner even with 0 pending chunks in IDB!
     dom.win.navigator.onLine = false
     dom.win.emit('offline')
-    await new Promise((r) => setTimeout(r, 10))
+    await new Promise((r) => setTimeout(r, 15))
+    expect(sessionCtrl.getSnapshot().syncState.online).toBe(false)
     expect(dom.centerIsland.textContent).toContain('网络中断 · 已本地暂存，联网后自动保存')
     assertZeroJargon('offline')
     dom.win.navigator.onLine = true
     dom.win.emit('online')
-    await new Promise((r) => setTimeout(r, 10))
+    await new Promise((r) => setTimeout(r, 15))
+    expect(sessionCtrl.getSnapshot().syncState.online).toBe(true)
+    expect(dom.centerIsland.textContent).not.toContain('网络中断')
+    expect(dom.centerIsland.textContent).toContain('已实时保存')
 
     // 7. Expand paper sheet -> SSE transcript renders speakers cleanly; Esc closes sheet WITHOUT stopping recording
     dom.centerIsland.querySelector('[data-action="toggle-m3b-sheet"]')!.click()
@@ -642,14 +646,20 @@ describe('V5 Meeting Capture M3-B UI — Zero-Jargon, Timeline Pins, Collapse, R
     const uiCtrl = createMeetingUiController({ sessionCtrl, doc: dom.doc, win: dom.win, onReturnToProject: (pid: string) => returnedPids.push(pid) })
     sessionCtrl.setProject('prj_a', '华东智慧园区'); uiCtrl.sync()
 
-    // P1 #5: Desktop -> #v5-stream-island-head; Mobile (<=1023px) -> #v5-shell-subbar-host before #v5-btn-artifacts-entry
+    // P1 #5 (R2): Desktop -> #v5-stream-island-head; Mobile (<=1023px) -> floating .is-mobile-fab on #v5-shell-center-island (NOT subbar!), hidden while dock visible
     expect(streamHeadR.querySelector('#v5-btn-meeting-entry')).not.toBeNull()
     dom.win.innerWidth = 390; dom.win.emit('resize')
-    const mobBtn = dom.ribbonRight.querySelector('#v5-btn-meeting-entry')
+    const mobBtn = dom.centerIsland.querySelector('#v5-btn-meeting-entry')
     expect(mobBtn).not.toBeNull()
-    expect(dom.ribbonRight.children.indexOf(mobBtn!)).toBeLessThan(dom.ribbonRight.children.indexOf(dom.artifactsBtn))
+    expect(mobBtn!.classList.contains('is-mobile-fab')).toBe(true)
+    expect(dom.ribbonRight.querySelector('#v5-btn-meeting-entry')).toBeNull()
+    sessionCtrl.openLauncher('live')
+    expect(dom.centerIsland.querySelector('#v5-btn-meeting-entry')).toBeNull()
+    sessionCtrl.closeIdlePanels()
+    expect(dom.centerIsland.querySelector('#v5-btn-meeting-entry')).not.toBeNull()
     dom.win.innerWidth = 1440; dom.win.emit('resize')
     expect(streamHeadR.querySelector('#v5-btn-meeting-entry')).not.toBeNull()
+    expect(streamHeadR.querySelector('#v5-btn-meeting-entry')!.classList.contains('is-mobile-fab')).toBe(false)
 
     // Start recording in Project A & add 4 rapid bookmarks -> verify P1 #3 non-overlapping left% spacing
     fakeApi.createMeetingSession.mockResolvedValueOnce({ session: { id: 'mtg_a', projectId: 'prj_a', title: 'A会', status: 'recording', chunkCount: 0, actualAudioSeconds: 0, speakerMap: {} } })

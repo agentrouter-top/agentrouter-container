@@ -144,7 +144,9 @@ export function createMeetingIdbSpool({
   function handleOnline() {
     if (destroyed) return
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null }
-    void pumpUploads()
+    void emitSyncSummary()
+    void pumpUploads(null, { ignoreBackoff: true })
+    void syncPendingBookmarks(null)
   }
   function handleOffline() { if (!destroyed) void emitSyncSummary() }
 
@@ -170,7 +172,7 @@ export function createMeetingIdbSpool({
 
   async function listSessionBookmarks(sessionId) {
     const all = await (await getDriver()).getAll('bookmarks')
-    return all.filter((b) => b && b.sessionId === sessionId).sort((a, b) => Number(a.offsetMs || 0) - Number(b.offsetMs || 0))
+    return all.filter((b) => b && (!sessionId || b.sessionId === sessionId)).sort((a, b) => Number(a.offsetMs || 0) - Number(b.offsetMs || 0))
   }
 
   async function emitSyncSummary(sessionId = null) {
@@ -252,7 +254,7 @@ export function createMeetingIdbSpool({
     }
   }
 
-  async function pumpUploads(filterSessionId = null) {
+  async function pumpUploads(filterSessionId = null, { ignoreBackoff = false } = {}) {
     if (destroyed || typeof uploadChunkFn !== 'function') return
     if (!isOnline()) { void emitSyncSummary(filterSessionId); return }
     const all = await (await getDriver()).getAll('chunks')
@@ -264,7 +266,7 @@ export function createMeetingIdbSpool({
     for (const chunk of candidates) {
       if (activeUploads >= concurrency) break
       const nextAt = Number(chunk.nextRetryAt || 0)
-      if (nextAt > now) { if (nextAt < earliestFuture) earliestFuture = nextAt; continue }
+      if (!ignoreBackoff && nextAt > now) { if (nextAt < earliestFuture) earliestFuture = nextAt; continue }
       void uploadOne(chunk).then(() => { if (!destroyed) void pumpUploads(filterSessionId) })
     }
     if (earliestFuture < Infinity && !destroyed) {

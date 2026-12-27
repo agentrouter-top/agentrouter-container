@@ -241,12 +241,18 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     const d = getDoc()
     if (!d) return null
     const narrow = isNarrowViewport()
-    const streamHeadRight = d.getElementById?.('v5-stream-island-head')?.querySelector?.('.v5-stream-head-r') || null
-    const subbarRight = d.getElementById?.('v5-shell-subbar-host')?.querySelector?.('.v5-canvas-ribbon-right') || null
-    const mountHost = narrow ? (subbarRight || streamHeadRight) : (streamHeadRight || subbarRight)
     const snap = lastSnap
     const viewCtx = getViewContext(snap, d)
-    if (!mountHost || !viewCtx.inRepo || snap.enabled === false) {
+    const dockVisible = snap.enabled !== false && (
+      (viewCtx.isViewingOwner && (snap.phase !== 'idle' || Boolean(snap.recoverable))) ||
+      viewCtx.isAwayWhileLive ||
+      viewCtx.isAwayWhileFinalizingOrDone
+    )
+    const centerIsland = d.getElementById?.('v5-shell-center-island') || null
+    const streamHeadRight = d.getElementById?.('v5-stream-island-head')?.querySelector?.('.v5-stream-head-r') || null
+    const subbarRight = d.getElementById?.('v5-shell-subbar-host')?.querySelector?.('.v5-canvas-ribbon-right') || null
+    const mountHost = narrow ? (centerIsland || d.body || null) : (streamHeadRight || subbarRight)
+    if (!mountHost || !viewCtx.inRepo || snap.enabled === false || (narrow && dockVisible)) {
       triggerBtnEl?.remove?.(); triggerBtnEl = null; return null
     }
     const isLiveHere = viewCtx.isLive && viewCtx.isViewingOwner
@@ -272,12 +278,17 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
           },
         },
       }, [], d)
-      const mountingInSubbar = mountHost === subbarRight
-      const anchor = mountingInSubbar
-        ? subbarRight?.querySelector?.('#v5-btn-artifacts-entry') || subbarRight?.querySelector?.('#v5-subbar-ver-chip') || subbarRight?.firstChild || null
-        : mountHost.firstChild || null
-      mountHost.insertBefore(triggerBtnEl, anchor?.parentNode === mountHost ? anchor : null)
+      if (narrow) {
+        mountHost.appendChild(triggerBtnEl)
+      } else {
+        const mountingInSubbar = mountHost === subbarRight
+        const anchor = mountingInSubbar
+          ? subbarRight?.querySelector?.('#v5-btn-artifacts-entry') || subbarRight?.querySelector?.('#v5-subbar-ver-chip') || subbarRight?.firstChild || null
+          : mountHost.firstChild || null
+        mountHost.insertBefore(triggerBtnEl, anchor?.parentNode === mountHost ? anchor : null)
+      }
     }
+    triggerBtnEl.classList.toggle('is-mobile-fab', narrow)
     triggerBtnEl.classList.toggle('is-open', isOpenHere)
     triggerBtnEl.classList.toggle('is-live', isLiveHere)
     triggerBtnEl.setAttribute('aria-expanded', String(isOpenHere && !snap.collapsed))

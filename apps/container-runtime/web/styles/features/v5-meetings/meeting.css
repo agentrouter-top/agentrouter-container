@@ -17,6 +17,13 @@
 .v5-m3b-entry-pill:hover { border-color: rgba(91, 77, 150, 0.28); background: #F5F3FA; color: #3D3073; }
 .v5-m3b-entry-pill.is-open { background: #EEEBF7; border-color: rgba(91, 77, 150, 0.34); color: #3D3073; }
 .v5-m3b-entry-pill.is-live { background: #FFFFFF; border-color: rgba(200, 75, 82, 0.30); color: #151320; }
+.v5-m3b-entry-pill.is-mobile-fab {
+  position: fixed; right: 12px; bottom: 72px; z-index: 115; height: 34px; padding: 0 12px;
+  background: #FFFFFF; border: 1px solid rgba(43, 37, 66, 0.13);
+  box-shadow: 0 6px 18px rgba(21, 19, 32, 0.12), 0 1px 4px rgba(21, 19, 32, 0.06);
+}
+.v5-m3b-entry-pill.is-mobile-fab .v5-m3b-entry-label { display: inline; }
+body.v5-canvas-fullscreen-mode .v5-m3b-entry-pill.is-mobile-fab { z-index: 960; }
 .v5-m3b-entry-time { font-family: var(--v5-font-mono, var(--font-mono)); font-variant-numeric: tabular-nums; font-size: 11px; font-weight: 660; }
 
 /* ---- 2. Floating Bottom-Center Anchor inside `#v5-shell-center-island` ---- */
