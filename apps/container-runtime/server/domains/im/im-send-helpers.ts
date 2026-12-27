@@ -443,7 +443,7 @@ export function buildPeerSummaryWithShareLinks(
   text: string,
   sharedLinks: readonly ImSendSharedLink[],
   fallbackAttachmentCount: number,
-  maxChars = 2000,
+  maxChars = 1000,
 ): string {
   const cleanText = text.trim()
   const linkBlock =
