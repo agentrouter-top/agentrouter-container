@@ -114,6 +114,7 @@ export {
   ChannelReplyRateLimiter,
   ChannelReplyService,
   isWechatContextTokenFresh,
+  normalizePublicBaseUrl,
   scrubOutboundWechatText,
   stripMarkdownForWechat,
   type ChannelReplyServiceOptions,

@@ -616,9 +616,17 @@ export async function serveOfficePreviewPdfResponse(
   return outBytes
 }
 
+const SAFE_HTTP_HOST_RE = /^(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::\d{1,5})?$/
+
 export function resolveRequestBaseUrl(req: IncomingMessage): string {
-  const proto = headerStr(req, 'x-forwarded-proto')?.split(',')[0]?.trim() || 'http'
-  const host = headerStr(req, 'x-forwarded-host')?.split(',')[0]?.trim() || req.headers.host || '127.0.0.1:3000'
+  const rawProto = headerStr(req, 'x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
+  const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : 'http'
+  const fwdHost = headerStr(req, 'x-forwarded-host')?.split(',')[0]?.trim()
+  const directHost = req.headers.host?.trim()
+  const host =
+    (fwdHost && SAFE_HTTP_HOST_RE.test(fwdHost) ? fwdHost : null) ||
+    (directHost && SAFE_HTTP_HOST_RE.test(directHost) ? directHost : null) ||
+    '127.0.0.1:3000'
   return `${proto}://${host}`
 }
 

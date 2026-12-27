@@ -220,12 +220,15 @@ export class ExternalEndpointsRepo {
                 : null,
           )
         : null
+    const cleanCallerConfig: Record<string, unknown> = { ...(body.config ?? {}) }
+    delete cleanCallerConfig.ilinkBotFingerprint
+    delete cleanCallerConfig.ilinkBotId
+    delete cleanCallerConfig.ilink_bot_id
+    delete cleanCallerConfig.boundAt
     const mergedConfig: Record<string, unknown> = {
-      ...(body.config ?? {}),
+      ...cleanCallerConfig,
       appScope,
-      ...(inferredWxFingerprint && !body.config?.ilinkBotFingerprint
-        ? { ilinkBotFingerprint: inferredWxFingerprint }
-        : {}),
+      ...(inferredWxFingerprint ? { ilinkBotFingerprint: inferredWxFingerprint } : {}),
     }
     this.assertConfigSizeSafe(mergedConfig)
 
@@ -320,6 +323,19 @@ export class ExternalEndpointsRepo {
     }
     const body = UpdateExternalEndpointRequestSchema.parse(rawBody)
     const baseConfig = body.config !== undefined ? { ...body.config } : { ...existing.config }
+    if (body.config !== undefined) {
+      // Never let callers wipe or spoof server-owned channel identity metadata via PATCH { config }
+      delete baseConfig.ilinkBotFingerprint
+      delete baseConfig.ilinkBotId
+      delete baseConfig.ilink_bot_id
+      delete baseConfig.boundAt
+      if (typeof existing.config.ilinkBotFingerprint === 'string') {
+        baseConfig.ilinkBotFingerprint = existing.config.ilinkBotFingerprint
+      }
+      if (typeof existing.config.boundAt === 'string') {
+        baseConfig.boundAt = existing.config.boundAt
+      }
+    }
     const resolvedAppScope: ExternalEndpointAppScope =
       body.appScope ??
       (baseConfig.appScope === 'app_local'
@@ -554,12 +570,12 @@ export class ExternalEndpointsRepo {
    */
   async upsertWechatIlinkEndpoint(input: {
     ownerSubject: string
-    displayName?: string
+    displayName?: string | null
     defaultProjectId?: string | null
     defaultTargetUri?: string | null
-    appScope?: ExternalEndpointAppScope
-    wakeupPolicy: 'passive_index' | 'when_idle'
-    debounceWindowMs: number
+    appScope?: ExternalEndpointAppScope | null
+    wakeupPolicy?: 'passive_index' | 'when_idle' | null
+    debounceWindowMs?: number | null
     credentials: {
       bot_token: string
       ilink_bot_id: string
@@ -617,6 +633,12 @@ export class ExternalEndpointsRepo {
       delete sanitizedPrevConfig.ilinkBotId
       delete sanitizedPrevConfig.ilink_bot_id
       const mergedConfig = { ...sanitizedPrevConfig, ...nonSecretMeta }
+      const nextDisplayName = input.displayName?.trim() || existing.displayName
+      const nextWakeupPolicy = input.wakeupPolicy ?? existing.wakeupPolicy
+      const nextDebounceMs =
+        typeof input.debounceWindowMs === 'number'
+          ? input.debounceWindowMs
+          : existing.debounceWindowMs
 
       const updRes = await this.pool.query(
         `UPDATE external_endpoints
@@ -638,13 +660,13 @@ export class ExternalEndpointsRepo {
         [
           existing.id,
           input.ownerSubject,
-          input.displayName?.trim() || existing.displayName,
+          nextDisplayName,
           encrypted,
           JSON.stringify(mergedConfig),
           nextBinding.defaultProjectId,
           nextBinding.defaultTargetUri,
-          input.wakeupPolicy,
-          input.debounceWindowMs,
+          nextWakeupPolicy,
+          nextDebounceMs,
           nowIso,
         ],
       )
@@ -656,8 +678,8 @@ export class ExternalEndpointsRepo {
       displayName: input.displayName?.trim() || '微信助手',
       status: 'active',
       appScope: resolvedAppScope,
-      wakeupPolicy: input.wakeupPolicy,
-      debounceWindowMs: input.debounceWindowMs,
+      wakeupPolicy: input.wakeupPolicy ?? 'when_idle',
+      debounceWindowMs: input.debounceWindowMs ?? 20_000,
       config: nonSecretMeta,
     }
     if (input.defaultProjectId !== undefined) {

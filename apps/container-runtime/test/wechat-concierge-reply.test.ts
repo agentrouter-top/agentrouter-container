@@ -302,7 +302,31 @@ describe('PR #105 — Outbound Bridge WeChat Reply (`POST /api/bridge/v1/externa
         ).status,
       ).toBe(403)
 
-      // 3. Cross-project shareFileIds -> 403; inputs area shareFileIds -> 403 (neither burns rate quota!)
+      // 3. Cross-project shareFileIds -> 403; inputs area -> 403; Round 1 P0 #1: hidden `.ar-audio` / `.ar-*` files -> 403
+      // AND mixed valid+hidden batch fails atomically with ZERO shares minted and ZERO rate quota consumed!
+      const hiddenAudio = await store.uploadFile({
+        projectId: projAlice.id,
+        expectedSubject: 'usr_reply_alice',
+        area: 'working',
+        lifecycleBucket: 'process',
+        relativePath: '.ar-audio/raw_meeting_recording.wav',
+        filename: 'raw_meeting_recording.wav',
+        mimeType: 'audio/wav',
+        uploadedBy: 'customer',
+        data: Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'binary'),
+      })
+      const hiddenMeshJson = await store.uploadFile({
+        projectId: projAlice.id,
+        expectedSubject: 'usr_reply_alice',
+        area: 'deliverables',
+        lifecycleBucket: 'final',
+        relativePath: '.ar-mesh-inbox.json',
+        filename: '.ar-mesh-inbox.json',
+        mimeType: 'application/json',
+        uploadedBy: 'agent',
+        data: Buffer.from('{"secret":true}', 'utf8'),
+      })
+
       expect(
         (await callReply({ projectId: projAlice.id, text: 'steal bob', shareFileIds: [bobFile.id] }))
           .status,
@@ -311,6 +335,79 @@ describe('PR #105 — Outbound Bridge WeChat Reply (`POST /api/bridge/v1/externa
         (await callReply({ projectId: projAlice.id, text: 'leak input', shareFileIds: [inputFile.id] }))
           .status,
       ).toBe(403)
+      const rHiddenAudio = await callReply({
+        projectId: projAlice.id,
+        text: 'smuggle audio',
+        shareFileIds: [hiddenAudio.id],
+      })
+      expect(rHiddenAudio.status).toBe(403)
+      expect(((await rHiddenAudio.json()) as { error: { code: string } }).error.code).toBe(
+        'hidden_file_not_shareable',
+      )
+      const rMixedAtomic = await callReply({
+        projectId: projAlice.id,
+        text: 'partial mint test',
+        shareFileIds: [delivFile2.id, hiddenMeshJson.id],
+      })
+      expect(rMixedAtomic.status).toBe(403)
+      expect(
+        (await pool.query(`SELECT COUNT(*)::int AS cnt FROM artifact_share_links WHERE project_id = $1`, [projAlice.id]))
+          .rows[0]?.cnt,
+      ).toBe(0)
+
+      // Round 1 P0 #2: Strict publicBaseUrl validation (reject javascript:, empty when sharing, and X-Forwarded-Proto injection)
+      await expect(
+        domain.replyExternalChannel({
+          endpointId: epAlice.id,
+          rawBody: { projectId: projAlice.id, text: 'bad url', shareArtifactIds: [aliceArtifact.id] },
+          publicBaseUrl: 'javascript:alert(1)',
+        }),
+      ).rejects.toMatchObject({ status: 400, code: 'invalid_public_base_url' })
+      await expect(
+        domain.replyExternalChannel({
+          endpointId: epAlice.id,
+          rawBody: { projectId: projAlice.id, text: 'missing url', shareArtifactIds: [aliceArtifact.id] },
+          publicBaseUrl: '',
+        }),
+      ).rejects.toMatchObject({ status: 503, code: 'public_base_url_unconfigured' })
+      // Plain-text reply with 0 share links STILL succeeds even when publicBaseUrl is empty!
+      const plainNoUrl = await domain.replyExternalChannel({
+        endpointId: epAlice.id,
+        rawBody: { projectId: projAlice.id, text: '纯文本通知无需分享域名' },
+        publicBaseUrl: '',
+      })
+      expect(plainNoUrl.ok).toBe(true)
+      sentPayloads.length = 0
+      // Unset publicBaseUrl HTTP server strictly rejects X-Forwarded-Proto: javascript!
+      const noBaseSrv = createContainerRuntimeServer({
+        config: makeTestConfig({ publicBaseUrl: undefined }),
+        store,
+        auth,
+        externalIngest: domain,
+      })
+      const noBaseUrl = await noBaseSrv.start()
+      try {
+        const rSpoof = await fetch(`${noBaseUrl}/api/bridge/v1/external-endpoints/${epAlice.id}/reply`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bridge-secret-concierge-999',
+            'Content-Type': 'application/json',
+            'X-Forwarded-Proto': 'javascript',
+            'X-Forwarded-Host': 'evil.phish.com',
+          },
+          body: JSON.stringify({
+            projectId: projAlice.id,
+            text: 'spoof attempt',
+            shareArtifactIds: [aliceArtifact.id],
+          }),
+        })
+        expect(rSpoof.status).toBe(400)
+        expect(((await rSpoof.json()) as { error: { code: string } }).error.code).toBe(
+          'invalid_public_base_url',
+        )
+      } finally {
+        await noBaseSrv.stop({ maxDrainMs: 0 })
+      }
 
       // 4. Happy path: Markdown stripping + secret scrubbing + PR #98 shareArtifactIds & shareFileIds auto-minting!
       const rOk = await callReply(
@@ -359,14 +456,28 @@ describe('PR #105 — Outbound Bridge WeChat Reply (`POST /api/bridge/v1/externa
       const pubJson = (await pubRes.json()) as { title: string; versionMode: string }
       expect(pubJson).toMatchObject({ title: '投标方案终稿', versionMode: 'live_head' })
 
-      // 5. Idempotency deduplication within 5 min -> deduplicated: true, ZERO duplicate sendmessage!
-      const rDup = await callReply({
+      // 5. Round 1 P1 #3: Idempotency deduplication within 5 min:
+      // Exact-match payload -> 200 { deduplicated: true }; conflicting payload on same key -> 409 conflict!
+      const rDupExact = await callReply({
         projectId: projAlice.id,
-        text: 'duplicate attempt',
+        text: '## 已更新方案\n**终稿**已准备好，忽略测试秘钥 sk-live-secret998877 和 ctx_reply_secret_987654 与 wx_secret_bot_tok_alice。',
+        shareArtifactIds: [aliceArtifact.id],
+        shareFileIds: [delivFile2.id],
         idempotencyKey: 'idem_reply_01',
       })
-      expect(rDup.status).toBe(200)
-      expect(((await rDup.json()) as { deduplicated: boolean }).deduplicated).toBe(true)
+      expect(rDupExact.status).toBe(200)
+      expect(((await rDupExact.json()) as { deduplicated: boolean }).deduplicated).toBe(true)
+      expect(sentPayloads).toHaveLength(1)
+
+      const rDupConflict = await callReply({
+        projectId: projAlice.id,
+        text: 'COMPLETELY DIFFERENT MESSAGE WITH SAME KEY',
+        idempotencyKey: 'idem_reply_01',
+      })
+      expect(rDupConflict.status).toBe(409)
+      expect(((await rDupConflict.json()) as { error: { code: string } }).error.code).toBe(
+        'external_reply_idempotency_conflict',
+      )
       expect(sentPayloads).toHaveLength(1)
 
       // 6. Second distinct reply reuses cached active live_head share link (`reused: true`)!
@@ -380,8 +491,8 @@ describe('PR #105 — Outbound Bridge WeChat Reply (`POST /api/bridge/v1/externa
       expect(reuseBody.sharedLinks[0]!.reused).toBe(true)
       expect(reuseBody.sharedLinks[0]!.url).toBe(okBody.sharedLinks[0]!.url)
 
-      // 7. Rate limit 10/min -> 2 sent so far; send 8 more -> 11th returns 429 + Retry-After!
-      for (let i = 0; i < 8; i += 1) {
+      // 7. Rate limit 10/min -> 3 sent so far (plainNoUrl + rOk + rReuse); send 7 more -> 11th returns 429 + Retry-After!
+      for (let i = 0; i < 7; i += 1) {
         const res = await callReply({ projectId: projAlice.id, text: `进度同步 ${i}` })
         expect(res.status).toBe(200)
       }

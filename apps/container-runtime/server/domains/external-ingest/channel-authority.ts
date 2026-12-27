@@ -20,7 +20,8 @@ const PROJECT_TARGET_URI_RE = /^agent:\/\/project\/([A-Za-z0-9_-]{1,128})\/([a-z
 const APP_TARGET_URI_RE = /^agent:\/\/app\/([a-z0-9][a-z0-9_-]{0,63})\/([a-z][a-z0-9_-]{0,47})$/
 const HUMAN_TARGET_URI_RE = /^human:\/\/([^/\s]{1,200})\/(web|mobile|wechat|cli)$/
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f\r\n]+/g
-const PROMPT_TAG_RE = /<\/?[a-zA-Z_][a-zA-Z0-9_-]*\b[^>]*>/g
+const PROMPT_TAG_RE =
+  /<\s*\/?\s*[a-zA-Z_][a-zA-Z0-9_-]*\b[^>]*>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>/gi
 
 export interface ChannelActiveProjectSummary {
   projectId: string

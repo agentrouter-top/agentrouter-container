@@ -47,10 +47,10 @@ interface EphemeralWechatQrSession {
   activeBaseUrl: string
   defaultProjectId: string | null
   defaultTargetUri: string | null
-  displayName: string
-  appScope: ExternalEndpointAppScope
-  wakeupPolicy: 'passive_index' | 'when_idle'
-  debounceWindowMs: number
+  displayName: string | null
+  appScope: ExternalEndpointAppScope | null
+  wakeupPolicy: 'passive_index' | 'when_idle' | null
+  debounceWindowMs: number | null
   createdAtMs: number
   expiresAtMs: number
   confirmedEndpointId: string | null
@@ -217,10 +217,10 @@ export class WechatIlinkQrService {
       activeBaseUrl: this.protocolClient.baseUrl,
       defaultProjectId: effectiveDefaultProjectId,
       defaultTargetUri: req.defaultTargetUri ?? null,
-      displayName: req.displayName?.trim() || '微信助手',
-      appScope: req.appScope ?? 'platform_shared',
-      wakeupPolicy: req.wakeupPolicy ?? 'when_idle',
-      debounceWindowMs: req.debounceWindowMs ?? 20_000,
+      displayName: req.displayName?.trim() || null,
+      appScope: req.appScope ?? null,
+      wakeupPolicy: req.wakeupPolicy ?? null,
+      debounceWindowMs: req.debounceWindowMs ?? null,
       createdAtMs: nowMs,
       expiresAtMs,
       confirmedEndpointId: null,

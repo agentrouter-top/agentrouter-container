@@ -165,16 +165,6 @@ export function createWechatBindModalController({
     setEndpoints(copy)
   }
 
-  function buildNextChannelName() {
-    if (endpoints.length === 0) return WECHAT_COPY.defaultChannelName
-    const used = new Set(endpoints.map((ep) => resolveChannelTitle(ep)))
-    for (let n = 2; n <= MAX_WECHAT_CHANNELS + 1; n += 1) {
-      const candidate = `${WECHAT_COPY.defaultChannelName} ${n}`
-      if (!used.has(candidate)) return candidate
-    }
-    return WECHAT_COPY.defaultChannelName
-  }
-
   function resolveListViewMode() {
     if (endpoints.length === 0) return 'qr'
     if (endpoints.length === 1 && endpoints[0].status === 'reauth_required') return 'reauth'
@@ -549,12 +539,9 @@ export function createWechatBindModalController({
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null
     activeAbortController = ctrl
     try {
-      const defaultProjectId = mode === 'reauth' ? (targetEndpoint?.defaultProjectId || null) : null
-      const displayName = mode === 'reauth' ? resolveChannelTitle(targetEndpoint) : buildNextChannelName()
-      const payload = { displayName, ...(defaultProjectId ? { defaultProjectId } : {}) }
       const data = await requestJson(QR_START_URL, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload), ...(ctrl ? { signal: ctrl.signal } : {}),
+        body: JSON.stringify({}), ...(ctrl ? { signal: ctrl.signal } : {}),
       })
       if (!openState || gen !== activeGeneration) return
       qrSessionId = String(data?.sessionId || ''); qrUrl = String(data?.qrUrl || ''); qrExpiresAt = String(data?.expiresAt || '')
@@ -640,7 +627,8 @@ export function createWechatBindModalController({
   async function handleTargetChange(ep, rawVal) {
     if (rawVal === OTHER_AGENT_OPT_VALUE) return
     savedEndpointId = ''; clearSavedTimer()
-    await patchEndpoint(ep, { defaultProjectId: rawVal || null }, 'target', () => flashSaved(ep.id))
+    const patch = rawVal ? { defaultProjectId: rawVal } : { defaultProjectId: null, defaultTargetUri: null }
+    await patchEndpoint(ep, patch, 'target', () => flashSaved(ep.id))
   }
 
   async function handleSaveRename(ep) {

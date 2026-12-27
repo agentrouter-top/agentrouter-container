@@ -493,7 +493,7 @@ describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Bindin
     })
 
     await modal.open()
-    expect(qrStartBodies[0]).toEqual({ displayName: '微信助手' }) // omits defaultProjectId for zero-config smart routing
+    expect(qrStartBodies[0]).toEqual({}) // omits displayName & defaultProjectId so re-scans preserve custom label/policy & new bindings default cleanly
     const modalEl = env.doc.getElementById('v5-wx-modal')!
     expect(modalEl.querySelector('svg.v5-wx-qr-svg')).not.toBeNull()
     expect(modalEl.textContent).toContain('微信扫一扫连接后，直接把文字、图片、语音、文档或文章链接发给微信助手即可')
@@ -598,10 +598,11 @@ describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Bindin
     syncChatAndPreviewProject({ project: projA, files: [] })
 
     let endpointsList: Array<Record<string, unknown>> = [
-      { id: 'eep_wx1', kind: 'wechat_ilink', displayName: '微信助手', status: 'active', appScope: 'platform_shared', hasCredentials: true, defaultProjectId: 'prj_a' },
-      { id: 'eep_wx2', kind: 'wechat_ilink', displayName: '商务微信', status: 'paused', appScope: 'platform_shared', hasCredentials: true, defaultProjectId: null },
+      { id: 'eep_wx1', kind: 'wechat_ilink', displayName: '微信助手', status: 'active', appScope: 'platform_shared', hasCredentials: true, defaultProjectId: 'prj_a', defaultTargetUri: 'agent://project/prj_a/frontdesk' },
+      { id: 'eep_wx2', kind: 'wechat_ilink', displayName: '商务微信', status: 'paused', appScope: 'platform_shared', hasCredentials: true, defaultProjectId: null, defaultTargetUri: 'agent://app/finance/frontdesk' },
     ]
     const patchCalls: Array<{ id: string; body: Record<string, unknown> }> = []
+    const qrStartAddBodies: Array<Record<string, unknown>> = []
     const deletedIds: string[] = []
 
     const fetchMock = vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
@@ -622,6 +623,7 @@ describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Bindin
         return jsonResp(200, { ok: true, id, status: 'revoked' })
       }
       if (url === '/api/external-endpoints/wechat/qr-start') {
+        qrStartAddBodies.push(JSON.parse(init?.body || '{}') as Record<string, unknown>)
         return jsonResp(201, {
           sessionId: 'sess_add_3', qrUrl: 'https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=fedcba9876543210fedcba9876543210', expiresAt: '2026-12-27T16:00:00.000Z',
         })
@@ -654,7 +656,7 @@ describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Bindin
     await vi.waitFor(() => expect(env.doc.getElementById('v5-wx-modal')!.textContent).toContain('工作主微信'))
     expect(patchCalls).toContainEqual({ id: 'eep_wx1', body: { displayName: '工作主微信' } })
 
-    // Rebind channel 1 back to platform-shared auto concierge (defaultProjectId: null)
+    // Rebind channel 1 & app-bound channel 2 back to platform-shared auto concierge (clears BOTH defaultProjectId & defaultTargetUri!)
     const select = env.doc.getElementById('v5-wx-target-select')!
     expect(select.value).toBe('prj_a')
     expect(select.textContent).toContain('自动交由主助手 · 全平台通用（推荐）')
@@ -662,7 +664,14 @@ describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Bindin
     select.value = ''
     select.dispatchEvent({ type: 'change' })
     await vi.waitFor(() => expect(env.doc.getElementById('v5-wx-saved-hint')?.textContent).toBe('已保存'))
-    expect(patchCalls).toContainEqual({ id: 'eep_wx1', body: { defaultProjectId: null } })
+    expect(patchCalls).toContainEqual({ id: 'eep_wx1', body: { defaultProjectId: null, defaultTargetUri: null } })
+
+    const select2 = env.doc.querySelector('[data-wx-target="eep_wx2"]')!
+    expect(select2.value).toBe('__bound_other_agent__')
+    select2.value = ''
+    select2.dispatchEvent({ type: 'change' })
+    await vi.waitFor(() => expect(patchCalls).toContainEqual({ id: 'eep_wx2', body: { defaultProjectId: null, defaultTargetUri: null } }))
+    await vi.waitFor(() => expect(env.doc.querySelector('[data-wx-target="eep_wx2"]')?.value).toBe(''))
 
     // Pause/resume channel 1
     env.doc.getElementById('v5-wx-pause-toggle')?.click()
@@ -670,10 +679,11 @@ describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Bindin
     env.doc.getElementById('v5-wx-pause-toggle')?.click()
     await vi.waitFor(() => expect(env.doc.getElementById('v5-wx-pause-toggle')?.textContent).toBe('暂停'))
 
-    // + 添加另一个微信号 appends independent 3rd channel WITHOUT overwriting existing 2
+    // + 添加另一个微信号 sends {} (never clobbers custom label on accidental re-scan) & appends 3rd channel
     env.doc.getElementById('v5-wx-add-account-btn')?.click()
     await vi.waitFor(() => expect(modal.getState().viewMode).toBe('connected'))
     await vi.waitFor(() => expect(modal.getState().endpointCount).toBe(3))
+    expect(qrStartAddBodies[0]).toEqual({})
     expect(env.doc.getElementById('v5-wx-status-pill')?.textContent).toContain('已连接 2 个')
     expect(BANNED_JARGON_RE.test(env.doc.getElementById('v5-wx-modal')!.textContent)).toBe(false)
 

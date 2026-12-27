@@ -22,7 +22,6 @@ import {
   headerStr,
   isSubjectWechatBindEligible,
   readJsonBody,
-  resolveRequestBaseUrl,
   sendJson,
   type RouteContext,
 } from './helpers.ts'
@@ -190,7 +189,25 @@ export async function tryRouteBridgeExternalChannelReply(
   const endpointId = decodePathParam(match[1]!)
   const rawBody = await readJsonBody(req, 64 * 1024)
   const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
-  const publicBaseUrl = ctx.config.publicBaseUrl || resolveRequestBaseUrl(req)
+
+  // Use authoritative PUBLIC_BASE_URL when configured; when unset (local dev/tests),
+  // strictly validate X-Forwarded-Proto (http/https only) and derive host from req.headers.host
+  // (NEVER trusting spoofable X-Forwarded-Host headers for outbound WeChat share URLs!).
+  let publicBaseUrl: string | undefined = ctx.config.publicBaseUrl?.trim() || undefined
+  if (!publicBaseUrl) {
+    const rawFwdProto = headerStr(req, 'x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
+    if (rawFwdProto && rawFwdProto !== 'http' && rawFwdProto !== 'https') {
+      throw new HttpError(400, 'invalid_public_base_url', 'Invalid X-Forwarded-Proto header')
+    }
+    const rawFwdHost = headerStr(req, 'x-forwarded-host')?.split(',')[0]?.trim()
+    if (rawFwdHost && !/^(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::\d{1,5})?$/.test(rawFwdHost)) {
+      throw new HttpError(400, 'invalid_public_base_url', 'Invalid X-Forwarded-Host header')
+    }
+    const directHost = req.headers.host?.trim()
+    if (directHost) {
+      publicBaseUrl = `${rawFwdProto || 'http'}://${directHost}`
+    }
+  }
 
   const result = await domain.replyExternalChannel({
     endpointId,
