@@ -12,6 +12,10 @@ import type {
 import type { SandboxStorage } from '../../storage.ts'
 import type { ContainerStore } from '../../store.ts'
 import { buildProjectDirectoryIndex } from '../spaces/dir-index-builder.ts'
+import {
+  parseProjectIdFromTargetUri,
+  type ChannelAuthority,
+} from './channel-authority.ts'
 import type {
   EmitExternalMeshEventFn,
   ExternalEndpointRecord,
@@ -59,6 +63,7 @@ export interface BatchFlusherDeps {
   nowFn: () => Date
   getConnector: (kind: ExternalEndpointKind) => IngestConnector | undefined
   decryptEndpointCredentials: (endpoint: ExternalEndpointRecord) => Record<string, unknown> | null
+  channelAuthority?: ChannelAuthority
 }
 
 const CONTENT_KIND_LABELS: Readonly<Record<ExternalIngestContentKind, string>> = Object.freeze({
@@ -299,15 +304,61 @@ export async function executeClaimedBatchFlush(
     // Automatic 0-token `dir-index` refresh for project targets
     let directoryIndexSignature: string | null = null
     let targetProjectTitle: string | null = null
+    let meshTargetProjectId: string | null = targetProjectId
+    let meshToUri = buildTargetEndpointUri(targetProjectId, ownerSubject)
+    let routedToPersonalInbox = false
+    let candidateProjects: Array<{ projectId: string; title: string }> | undefined
+    let agentTargetDeferred = false
+
+    const isProjectDeferredForWakeup = (
+      proj: {
+        deliveryReleaseMode?: string | null
+        usageSummary?: {
+          blocked?: boolean
+          laneQuota?: { workerQuotaState?: string | null } | null
+        } | null
+      } | null,
+    ): boolean => {
+      if (!proj) return false
+      if (proj.deliveryReleaseMode === 'manual_release') return true
+      if (proj.usageSummary?.blocked) return true
+      const qState = proj.usageSummary?.laneQuota?.workerQuotaState
+      return qState === 'reserve_only' || qState === 'exhausted'
+    }
+
     if (targetProjectId) {
       const proj = await store.getProjectOrThrow(targetProjectId, ownerSubject).catch(() => null)
       targetProjectTitle = proj?.title ?? null
+      agentTargetDeferred = isProjectDeferredForWakeup(proj)
+      // Preserve custom role from endpoint.defaultTargetUri if it targets this exact project
+      const boundTarget = parseProjectIdFromTargetUri(endpoint.defaultTargetUri)
+      if (boundTarget && boundTarget.projectId === targetProjectId && endpoint.defaultTargetUri) {
+        meshToUri = endpoint.defaultTargetUri
+      }
       const projectFiles = await store.listProjectFiles(targetProjectId)
       directoryIndexSignature = buildProjectDirectoryIndex({
         projectId: targetProjectId,
         files: projectFiles,
         hideWorking: false,
       }).filesSignature
+    } else if (endpoint.kind === 'wechat_ilink' && deps.channelAuthority) {
+      // Multi-project / unpinned Personal Inbox archival: wake user's most recently updated active
+      // project Frontdesk as personal concierge without polluting any project's file tree!
+      routedToPersonalInbox = true
+      const activeProjects = await deps.channelAuthority.listActiveProjectsForSubject(ownerSubject, 8)
+      if (activeProjects.length > 0) {
+        const concierge = activeProjects[0]!
+        meshTargetProjectId = concierge.projectId
+        meshToUri = buildTargetEndpointUri(concierge.projectId, ownerSubject)
+        candidateProjects = activeProjects.map((p) => ({
+          projectId: p.projectId,
+          title: p.title,
+        }))
+        const conciergeProj = await store
+          .getProjectOrThrow(concierge.projectId, ownerSubject)
+          .catch(() => null)
+        agentTargetDeferred = isProjectDeferredForWakeup(conciergeProj)
+      }
     }
 
     // Safe wakeup clamping (never 'urgent' unless explicitly opted-in)
@@ -316,12 +367,17 @@ export async function executeClaimedBatchFlush(
       effectiveWakeup = 'when_idle'
     }
 
+    const canReplyInWechat = Boolean(
+      endpoint.kind === 'wechat_ilink' &&
+        deps.channelAuthority?.hasValidReplyWindow(endpoint, now.getTime()),
+    )
+
     // Emit ONE zero-prose `external.ingest.batch` mesh event via decoupled callback
     let meshSignalId: string | null = null
     if (deps.emitMeshEvent && archivedItems.length > 0) {
       const emitted = await deps.emitMeshEvent({
         fromUri: buildSourceEndpointUri(ownerSubject, endpoint.kind, endpoint.id),
-        toUri: buildTargetEndpointUri(targetProjectId, ownerSubject),
+        toUri: meshToUri,
         topic: 'external.ingest.batch',
         severity: 'info',
         title: `外部收件已归档（${archivedItems.length} 项）`,
@@ -336,13 +392,22 @@ export async function executeClaimedBatchFlush(
           itemCount: archivedItems.length,
           kindCounts,
           routingFallbackReason,
+          ...(endpoint.kind === 'wechat_ilink'
+            ? {
+                replyEndpointId: endpoint.id,
+                replyChannelKind: endpoint.kind,
+                canReplyInWechat,
+                routedToPersonalInbox,
+                ...(candidateProjects && candidateProjects.length > 0 ? { candidateProjects } : {}),
+              }
+            : {}),
         },
         attachments: attachments.slice(0, 32),
         wakeupPolicy: effectiveWakeup,
         allowUrgentWakeup: endpoint.config.allowUrgentWakeup === true,
         trustLevel: 'untrusted_external',
         ownerSubject,
-        targetProjectId,
+        targetProjectId: meshTargetProjectId,
         idempotencyKey: `ext_batch:${batchId}`,
       })
       meshSignalId = emitted.signalId
@@ -355,10 +420,19 @@ export async function executeClaimedBatchFlush(
       [batchId, JSON.stringify(archivedPaths), meshSignalId, deps.nowFn().toISOString()],
     )
 
+    // Suppress redundant hardcoded auto-receipt when waking an active non-deferred Agent so
+    // the Agent's natural conversational reply is the clean single response in WeChat.
+    // Keep calm auto-receipt fallback for `passive_index`, no active project, or deferred Agent!
+    const suppressAutoReceipt =
+      effectiveWakeup !== 'passive_index' &&
+      Boolean(meshTargetProjectId) &&
+      Boolean(meshSignalId) &&
+      !agentTargetDeferred
+
     // Best-effort 1-line connector receipt (NEVER fails or reverts archival!)
     let receiptSent = false
     const connector = deps.getConnector(endpoint.kind)
-    if (connector?.sendBatchReceipt && archivedItems.length > 0) {
+    if (!suppressAutoReceipt && connector?.sendBatchReceipt && archivedItems.length > 0) {
       try {
         const rec = await connector.sendBatchReceipt({
           endpoint,

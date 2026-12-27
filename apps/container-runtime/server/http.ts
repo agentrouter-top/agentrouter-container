@@ -25,7 +25,10 @@ import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
 import { routeBridge } from './routes/bridge.ts'
 import { tryRouteExternalIngest } from './routes/external-ingest.ts'
-import { tryRouteWechatIlink } from './routes/wechat-ilink.ts'
+import {
+  tryRouteBridgeExternalChannelReply,
+  tryRouteWechatIlink,
+} from './routes/wechat-ilink.ts'
 import { tryRouteFeedback } from './routes/feedback.ts'
 import {
   computeIsGuest,
@@ -95,6 +98,12 @@ export function createContainerRuntimeServer(options: {
         timeoutMs: config.asrTimeoutMs,
         maxDurationSec: config.asrMaxDurationSec,
       },
+      replyExtraSecrets: [
+        config.bridgeToken,
+        config.sessionSecret,
+        ...(config.operatorToken ? [config.operatorToken] : []),
+        ...(config.adminToken ? [config.adminToken] : []),
+      ],
       emitMeshEvent: async (evt: ExternalIngestMeshEventInput) => {
         const res = await sendMeshMessage(
           store.pool,
@@ -159,6 +168,13 @@ export function createContainerRuntimeServer(options: {
     getBuildHash: () => buildHash,
     isDraining: () => draining,
     getUptimeSeconds: () => Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+    isWechatVaultConfigured: () => {
+      if (externalIngestInstance) return externalIngestInstance.vault.isConfigured()
+      const extCfg = config.externalIngest
+      if (extCfg?.masterKey?.trim()) return true
+      const isProd = extCfg?.isProduction ?? process.env.NODE_ENV === 'production'
+      return !isProd && config.authMode !== 'oidc'
+    },
   }
 
   const server = createServer((req, res) => {
@@ -271,6 +287,15 @@ export function createContainerRuntimeServer(options: {
       }
 
       if (await tryRouteBridgeReleases(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
+      if (
+        pathname.startsWith('/api/bridge/v1/external-endpoints/') &&
+        (await tryRouteBridgeExternalChannelReply(ctx, method, pathname, req, res, {
+          domain: getOrCreateExternalIngest(),
+        }))
+      ) {
         return
       }
 

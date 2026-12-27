@@ -132,12 +132,14 @@ export function mapExternalEndpointSummary(record: ExternalEndpointRecord): Exte
       safeConfig[k] = v
     }
   }
+  const appScope = safeConfig.appScope === 'app_local' ? 'app_local' : 'platform_shared'
   return {
     id: record.id,
     ownerSubject: record.ownerSubject,
     kind: record.kind,
     displayName: record.displayName,
     status: record.status,
+    appScope,
     hasCredentials: credMeta.hasCredentials,
     credentialKid: credMeta.credentialKid,
     config: safeConfig,

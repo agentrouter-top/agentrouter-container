@@ -39,6 +39,7 @@ export interface RouteContext {
   getBuildHash: () => string
   isDraining?: () => boolean
   getUptimeSeconds?: () => number
+  isWechatVaultConfigured?: () => boolean
 }
 
 export interface CustomerRouteIdentity {
@@ -173,6 +174,54 @@ export async function computeIsGuest(
     return identity.subject.startsWith('gst_')
   }
   return false
+}
+
+/**
+ * Policy-controlled WeChat & external-ingest bind eligibility:
+ * - Always `false` for unauthenticated callers.
+ * - Always `true` for authenticated non-guest accounts.
+ * - For guest accounts: strictly fail-closed (`false`) unless `WECHAT_ALLOW_FUNDED_PILOT_GUESTS=true`
+ *   AND the guest subject holds real funded credits (`balance_credits > 0`) or an active subscription!
+ */
+export async function isSubjectWechatBindEligible(
+  ctx: RouteContext,
+  identity: CustomerIdentity | null,
+  precomputedIsGuest?: boolean,
+): Promise<boolean> {
+  if (!identity) return false
+  const isGuest = precomputedIsGuest ?? (await computeIsGuest(ctx, identity))
+  if (!isGuest) return true
+  if (!ctx.config.wechatAllowFundedPilotGuests) return false
+
+  if (typeof ctx.accessGate?.hasFundedBalanceOrActiveSubscription === 'function') {
+    const funding = await ctx.accessGate.hasFundedBalanceOrActiveSubscription(identity.subject, '')
+    return Boolean(funding.hasCreditBalance || funding.hasActiveSubscription)
+  }
+
+  const res = await ctx.store.pool.query(
+    `SELECT
+       EXISTS (
+         SELECT 1 FROM credit_accounts WHERE subject = $1 AND balance_credits > 0
+       ) AS has_credit_balance,
+       EXISTS (
+         SELECT 1 FROM billing_subscriptions s
+         INNER JOIN billing_accounts ba ON ba.id = s.billing_account_id
+         WHERE s.status = 'active' AND s.period_end > NOW()
+           AND ba.type = 'personal' AND ba.wallet_subject = $1
+       ) AS has_active_subscription`,
+    [identity.subject],
+  )
+  return Boolean(res.rows[0]?.has_credit_balance || res.rows[0]?.has_active_subscription)
+}
+
+export function resolveWechatVaultConfigured(ctx: RouteContext): boolean {
+  if (typeof ctx.isWechatVaultConfigured === 'function') {
+    return ctx.isWechatVaultConfigured()
+  }
+  const extCfg = ctx.config.externalIngest
+  if (extCfg?.masterKey?.trim()) return true
+  const isProd = extCfg?.isProduction ?? process.env.NODE_ENV === 'production'
+  return !isProd && ctx.auth.authMode !== 'oidc'
 }
 
 export function extractExecutorHeaders(req: IncomingMessage): {
@@ -567,9 +616,17 @@ export async function serveOfficePreviewPdfResponse(
   return outBytes
 }
 
+const SAFE_HTTP_HOST_RE = /^(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::\d{1,5})?$/
+
 export function resolveRequestBaseUrl(req: IncomingMessage): string {
-  const proto = headerStr(req, 'x-forwarded-proto')?.split(',')[0]?.trim() || 'http'
-  const host = headerStr(req, 'x-forwarded-host')?.split(',')[0]?.trim() || req.headers.host || '127.0.0.1:3000'
+  const rawProto = headerStr(req, 'x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
+  const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : 'http'
+  const fwdHost = headerStr(req, 'x-forwarded-host')?.split(',')[0]?.trim()
+  const directHost = req.headers.host?.trim()
+  const host =
+    (fwdHost && SAFE_HTTP_HOST_RE.test(fwdHost) ? fwdHost : null) ||
+    (directHost && SAFE_HTTP_HOST_RE.test(directHost) ? directHost : null) ||
+    '127.0.0.1:3000'
   return `${proto}://${host}`
 }
 

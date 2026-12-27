@@ -17,6 +17,7 @@ import {
   BridgeSpaceReadTextResponseSchema,
   BridgeSpaceWriteTextResponseSchema,
   ClaimProjectResponseSchema,
+  ExternalChannelReplyResponseSchema,
   GetEventsResponseSchema,
   HandoffContextResponseSchema,
   HeartbeatResponseSchema,
@@ -67,6 +68,8 @@ import {
   type BridgeSpaceWriteTextRequest,
   type BridgeSpaceWriteTextResponse,
   type ClaimProjectResponse,
+  type ExternalChannelReplyRequest,
+  type ExternalChannelReplyResponse,
   type GetEventsResponse,
   type HandoffContextResponse,
   type HeartbeatResponse,
@@ -1055,6 +1058,18 @@ export class AgentBridgeClient {
       'POST',
       `/api/bridge/v1/mesh/deliveries/${encodeURIComponent(deliveryId)}/ack`,
       AckMeshDeliveryResponseSchema,
+      input,
+    )
+  }
+
+  async replyExternalChannel(
+    endpointId: string,
+    input: ExternalChannelReplyRequest,
+  ): Promise<ExternalChannelReplyResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/external-endpoints/${encodeURIComponent(endpointId)}/reply`,
+      ExternalChannelReplyResponseSchema,
       input,
     )
   }

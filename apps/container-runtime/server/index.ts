@@ -204,6 +204,12 @@ export async function startContainerRuntime(
         timeoutMs: config.asrTimeoutMs,
         maxDurationSec: config.asrMaxDurationSec,
       },
+      replyExtraSecrets: [
+        config.bridgeToken,
+        config.sessionSecret,
+        ...(config.operatorToken ? [config.operatorToken] : []),
+        ...(config.adminToken ? [config.adminToken] : []),
+      ],
       emitMeshEvent: async (evt: ExternalIngestMeshEventInput) => {
         const res = await sendMeshMessage(
           pool,

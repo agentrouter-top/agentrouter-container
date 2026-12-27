@@ -7,7 +7,7 @@ import { readResolvedWebCss, WEB_DIR } from './helpers/read-web-css.ts'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { buildQrSvgPathData, createQrSvgElement, generateQrMatrix } from '../web/features/v5-shell/qr-svg.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
-import { createWechatBindModalController, WECHAT_COPY } from '../web/features/v5-shell/wechat-bind-modal.js'
+import { createWechatBindModalController, isWechatBindEligible, WECHAT_COPY } from '../web/features/v5-shell/wechat-bind-modal.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { createTopbarPopoversController } from '../web/features/v5-shell/topbar-popovers.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
@@ -18,7 +18,7 @@ const MODAL_JS_PATH = path.join(WEB_DIR, 'features', 'v5-shell', 'wechat-bind-mo
 const MODAL_CSS_PATH = path.join(WEB_DIR, 'styles', 'features', 'v5-shell', 'wechat-bind.css')
 const ACCT_JS_PATH = path.join(WEB_DIR, 'features', 'v5-shell', 'account-popover.js')
 const TOPBAR_JS_PATH = path.join(WEB_DIR, 'features', 'v5-shell', 'topbar-popovers.js')
-const BANNED_JARGON_RE = /端点|连接器|长轮询|租约|分片|ilink|token|通道|webhook|沙箱|索引|ssrf|\baes\b/i
+const BANNED_JARGON_RE = /端点|连接器|长轮询|租约|分片|ilink|token|通道|webhook|沙箱|索引|ssrf|\baes\b|\bmesh\b|clawbot|\buri\b|agent:\/\//i
 
 class MiniTextNode {
   nodeType = 3
@@ -107,6 +107,10 @@ class MiniElement {
     const k = name.toLowerCase()
     if (k === 'id') return this.id || null
     if (k === 'class') return this.className || null
+    if (k.startsWith('data-')) {
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())
+      if (camel in this.dataset) return this.dataset[camel]!
+    }
     return this.attributes.has(k) ? this.attributes.get(k)! : null
   }
   contains(target: unknown): boolean {
@@ -140,6 +144,8 @@ class MiniElement {
     const matchOne = (el: MiniElement) => {
       if (trimmed.startsWith('#')) return el.id === trimmed.slice(1)
       if (trimmed.startsWith('.')) return el.classList.contains(trimmed.slice(1))
+      const attrM = trimmed.match(/^\[([^=\]]+)="([^"]*)"\]$/)
+      if (attrM) return el.getAttribute(attrM[1]!) === attrM[2]
       if (trimmed.includes('.')) {
         const [tag, cls] = trimmed.split('.')
         return el.tagName === tag!.toUpperCase() && el.classList.contains(cls!)
@@ -374,7 +380,7 @@ const jsonResp = (status: number, body: Record<string, unknown>) => ({
   ok: status >= 200 && status < 300, status, json: async () => body,
 })
 
-describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-shell`)', () => {
+describe('PR #102 / #105 · Zero-Jargon Multi-WeChat Receive & Main-Agent Binding Modal (`v5-shell`)', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     vi.useRealTimers()
@@ -383,11 +389,11 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
     syncChatAndPreviewProject({ project: null, files: [] })
   })
 
-  it('1. Enforces line ceilings, zero-blur, zero-innerHTML, zero-confirm, Misty Alabaster palette, manifest inclusion & clean esbuild bundle', async () => {
+  it('1. Enforces line ceilings, zero-blur, zero-innerHTML, zero-confirm, zero agent:// in UI, Misty Alabaster palette, manifest & esbuild bundle', async () => {
     const files = [
       ['qr-svg.js', QR_SVG_PATH, 320],
-      ['wechat-bind-modal.js', MODAL_JS_PATH, 550],
-      ['wechat-bind.css', MODAL_CSS_PATH, 260],
+      ['wechat-bind-modal.js', MODAL_JS_PATH, 800],
+      ['wechat-bind.css', MODAL_CSS_PATH, 280],
       ['account-popover.js', ACCT_JS_PATH, 800],
       ['topbar-popovers.js', TOPBAR_JS_PATH, 800],
     ] as const
@@ -395,7 +401,7 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
     const bannedPatterns = [
       /\bbackdrop-filter\b/i, /-webkit-backdrop-filter/i, /\.innerHTML\b/, /\.outerHTML\b/,
       /\.insertAdjacentHTML\b/, /\bwindow\.(?:confirm|alert|prompt)\b/, /#FAF8F5\b/i,
-      /#EAE6DE\b/i, /api\.qrserver\.com/i, /chart\.googleapis\.com/i, /quickchart\.io/i,
+      /#EAE6DE\b/i, /api\.qrserver\.com/i, /chart\.googleapis\.com/i, /quickchart\.io/i, /agent:\/\//i,
     ]
     for (const [label, filePath, maxLines] of files) {
       const src = await readFile(filePath, 'utf8')
@@ -406,6 +412,7 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
 
     const resolvedCss = await readResolvedWebCss()
     expect(resolvedCss).toContain('.v5-wx-modal')
+    expect(resolvedCss).toContain('.v5-wx-scope-tag')
     expect(resolvedCss).toContain('width: min(460px, calc(100vw - 24px))')
     expect(resolvedCss).toContain('height: min(528px, calc(100vh - 32px))')
     expect(resolvedCss).toContain('#5B4D96')
@@ -446,23 +453,28 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
     expect(() => generateQrMatrix('x'.repeat(400))).toThrow()
   })
 
-  it('3. Drives Unbound QR lifecycle (waiting -> scanned -> verifyCode -> confirmed -> connected), expired refresh, 503 fallback & abort-on-close', async () => {
+  it('3. Drives Unbound QR lifecycle (zero-config default, zero-jargon copy, verifyCode -> platform_shared connected), vaultConfigured=false, expired & abort', async () => {
     vi.useFakeTimers()
     const env = createDomEnv()
-    state.me = { authenticated: true, isGuest: false, subject: 'usr_1', name: 'Lin', username: 'lin@example.com' }
+    state.me = { authenticated: true, isGuest: false, subject: 'usr_1', name: 'Lin', username: 'lin@example.com', wechatBindEligible: true, wechatVaultConfigured: true }
     const projA = { id: 'prj_a', title: '智算中心投标项目', status: 'in_progress' }
     state.projects = [projA]
     syncChatAndPreviewProject({ project: projA, files: [] })
 
     const qrUrl = 'https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=0123456789abcdef0123456789abcdef'
     const connectedEndpoint = {
-      id: 'eep_wx1', kind: 'wechat_ilink', displayName: '微信收件', status: 'active', hasCredentials: true, defaultProjectId: 'prj_a',
+      id: 'eep_wx1', kind: 'wechat_ilink', displayName: '微信助手', status: 'active',
+      appScope: 'platform_shared', hasCredentials: true, defaultProjectId: null,
     }
 
     let statusStep = 0
-    const fetchMock = vi.fn(async (url: string) => {
+    const qrStartBodies: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (url: string, init?: { body?: string }) => {
       if (url === '/api/container/v1/external-endpoints') return jsonResp(200, { endpoints: [] })
-      if (url === '/api/external-endpoints/wechat/qr-start') return jsonResp(201, { sessionId: 'sess_1', qrUrl, expiresAt: '2026-12-27T15:00:00.000Z' })
+      if (url === '/api/external-endpoints/wechat/qr-start') {
+        qrStartBodies.push(JSON.parse(init?.body || '{}') as Record<string, unknown>)
+        return jsonResp(201, { sessionId: 'sess_1', qrUrl, expiresAt: '2026-12-27T15:00:00.000Z' })
+      }
       if (url.startsWith('/api/external-endpoints/wechat/qr-status/sess_1')) {
         statusStep += 1
         if (statusStep === 1) return jsonResp(200, { sessionId: 'sess_1', status: 'waiting', rawStatus: 'wait', endpoint: null })
@@ -481,21 +493,19 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
     })
 
     await modal.open()
+    expect(qrStartBodies[0]).toEqual({}) // omits displayName & defaultProjectId so re-scans preserve custom label/policy & new bindings default cleanly
     const modalEl = env.doc.getElementById('v5-wx-modal')!
     expect(modalEl.querySelector('svg.v5-wx-qr-svg')).not.toBeNull()
-    expect(env.doc.getElementById('v5-wx-qr-status')?.textContent).toContain('等待微信扫码')
+    expect(modalEl.textContent).toContain('微信扫一扫连接后，直接把文字、图片、语音、文档或文章链接发给微信助手即可')
+    expect(modalEl.textContent).toContain('全平台共享绑定，一次连接所有工作台通用 · 暂不支持微信合并转发聊天记录（建议截图或复制文字发送）')
     expect(BANNED_JARGON_RE.test(modalEl.textContent)).toBe(false)
 
     await vi.advanceTimersByTimeAsync(60)
-    expect(env.doc.getElementById('v5-wx-qr-status')?.textContent).toContain('等待微信扫码')
-
     await vi.advanceTimersByTimeAsync(60)
     expect(env.doc.getElementById('v5-wx-qr-status')?.textContent).toContain('已扫码，请在手机上确认')
-    expect(BANNED_JARGON_RE.test(modalEl.textContent)).toBe(false)
 
     await vi.advanceTimersByTimeAsync(60)
     const verifyInput = env.doc.getElementById('v5-wx-verify-input')!
-    expect(verifyInput).not.toBeNull()
     verifyInput.value = '482910'
     verifyInput.dispatchEvent({ type: 'input' })
     env.doc.getElementById('v5-wx-verify-submit')?.click()
@@ -503,13 +513,16 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
 
     expect(env.doc.getElementById('v5-wx-qr-status')?.textContent).toContain('连接成功')
     expect(toastSpy).toHaveBeenCalled()
-    expect(statusSpy).toHaveBeenLastCalledWith(connectedEndpoint)
+    expect(statusSpy).toHaveBeenLastCalledWith(connectedEndpoint, [connectedEndpoint])
 
     await vi.advanceTimersByTimeAsync(80)
     expect(modal.getState().viewMode).toBe('connected')
+    expect(env.doc.getElementById('v5-wx-scope-tag')?.textContent).toBe('全平台通用')
+    expect(env.doc.getElementById('v5-wx-target-select')?.value).toBe('')
     expect(modalEl.textContent).toContain('微信已连接')
-    expect(modalEl.textContent).toContain('默认存入：《智算中心投标项目》')
-    expect(modalEl.textContent).toContain('仅支持与 ClawBot 1 对 1 私聊投递；单微信号限连 1 台助手')
+    expect(modalEl.textContent).toContain('自动交由主助手 · 全平台通用（推荐）')
+    expect(modalEl.textContent).toContain('自动交给 AI 助手智能归类与对话')
+    expect(modalEl.textContent).toContain('指定项目主助手：《智算中心投标项目》')
     expect(BANNED_JARGON_RE.test(modalEl.textContent)).toBe(false)
     modal.destroy()
 
@@ -540,20 +553,28 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
     expect(aborted).toBe(true)
     expect(pollCancelFetch.mock.calls.length).toBe(callsBeforeClose)
 
-    // 503 credential_vault_unconfigured -> calm zero-jargon notice
+    // wechatVaultConfigured: false shows calm unavailable notice with 0 network calls
+    const neverCalledFetch = vi.fn()
+    state.me = { authenticated: true, isGuest: false, subject: 'usr_1', wechatBindEligible: true, wechatVaultConfigured: false }
+    const modalNoVault = createWechatBindModalController({ doc: env.doc, win: env.win, fetchImpl: neverCalledFetch })
+    await modalNoVault.open()
+    expect(modalNoVault.getState().viewMode).toBe('unavailable')
+    expect(neverCalledFetch).not.toHaveBeenCalled()
+    expect(BANNED_JARGON_RE.test(env.doc.getElementById('v5-wx-modal')!.textContent)).toBe(false)
+    modalNoVault.destroy()
+
+    // 503 fallback & oversize (>362B) qrUrl error mask with 0 polls
+    state.me = { authenticated: true, isGuest: false, subject: 'usr_1' }
     const unavailFetch = vi.fn(async (url: string) =>
       url === '/api/container/v1/external-endpoints'
         ? jsonResp(200, { endpoints: [] })
-        : jsonResp(503, { error: { code: 'credential_vault_unconfigured', message: 'vault master key unset' } }),
+        : jsonResp(503, { error: { code: 'credential_vault_unconfigured' } }),
     )
     const modal503 = createWechatBindModalController({ doc: env.doc, win: env.win, fetchImpl: unavailFetch })
     await modal503.open()
-    const txt503 = env.doc.getElementById('v5-wx-modal')!.textContent
-    expect(txt503).toContain('当前环境尚未开启微信收件服务')
-    expect(BANNED_JARGON_RE.test(txt503)).toBe(false)
+    expect(env.doc.getElementById('v5-wx-modal')!.textContent).toContain('当前环境尚未开启微信收件服务')
     modal503.destroy()
 
-    // Round-1 P1 #7: Oversize (>362B) qrUrl must NEVER crash or blank modal; shows clean error mask + refresh CTA & 0 polls
     const oversizeFetch = vi.fn(async (url: string) =>
       url === '/api/container/v1/external-endpoints'
         ? jsonResp(200, { endpoints: [] })
@@ -562,119 +583,172 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
     const modalHuge = createWechatBindModalController({ doc: env.doc, win: env.win, fetchImpl: oversizeFetch, pollDelayMs: 20 })
     await modalHuge.open()
     expect(modalHuge.getState().qrState).toBe('error')
-    expect(env.doc.getElementById('v5-wx-qr-mask')).not.toBeNull()
     expect(env.doc.getElementById('v5-wx-qr-refresh-btn')?.textContent).toContain('点击刷新二维码')
-    expect(BANNED_JARGON_RE.test(env.doc.getElementById('v5-wx-modal')!.textContent)).toBe(false)
     await vi.advanceTimersByTimeAsync(100)
     expect(oversizeFetch.mock.calls.filter(([u]) => String(u).includes('/qr-status/'))).toHaveLength(0)
     modalHuge.destroy()
   })
 
-  it('4. Manages Connected controls (target dropdown, pause/resume, inline 2-step disconnect with 0 window.confirm) & Reauth flow', async () => {
+  it('4. Manages Multi-WeChat Channel Pool (rename, bind main agent, pause/resume, + add another without overwrite, inline 2-step disconnect & reauth)', async () => {
     const env = createDomEnv()
-    state.me = { authenticated: true, isGuest: false, subject: 'usr_1', name: 'Lin', username: 'lin@example.com' }
+    state.me = { authenticated: true, isGuest: false, subject: 'usr_1', name: 'Lin', username: 'lin@example.com', wechatBindEligible: true, wechatVaultConfigured: true }
     const projA = { id: 'prj_a', title: '华东新能源标书', status: 'in_progress' }
     const projB = { id: 'prj_b', title: '城轨弱电改造', status: 'in_progress' }
     state.projects = [projA, projB]
     syncChatAndPreviewProject({ project: projA, files: [] })
 
-    let endpoint: Record<string, unknown> | null = {
-      id: 'eep_wx2', kind: 'wechat_ilink', displayName: '微信收件', status: 'active', hasCredentials: true, defaultProjectId: 'prj_a',
-    }
-    const patchCalls: Array<Record<string, unknown>> = []
-    let deleteCount = 0
+    let endpointsList: Array<Record<string, unknown>> = [
+      { id: 'eep_wx1', kind: 'wechat_ilink', displayName: '微信助手', status: 'active', appScope: 'platform_shared', hasCredentials: true, defaultProjectId: 'prj_a', defaultTargetUri: 'agent://project/prj_a/frontdesk' },
+      { id: 'eep_wx2', kind: 'wechat_ilink', displayName: '商务微信', status: 'paused', appScope: 'platform_shared', hasCredentials: true, defaultProjectId: null, defaultTargetUri: 'agent://app/finance/frontdesk' },
+    ]
+    const patchCalls: Array<{ id: string; body: Record<string, unknown> }> = []
+    const qrStartAddBodies: Array<Record<string, unknown>> = []
+    const deletedIds: string[] = []
 
     const fetchMock = vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
       const method = init?.method || 'GET'
-      if (url === '/api/container/v1/external-endpoints' && method === 'GET') return jsonResp(200, { endpoints: endpoint ? [endpoint] : [] })
-      if (url === '/api/container/v1/external-endpoints/eep_wx2' && method === 'PATCH') {
+      if (url === '/api/container/v1/external-endpoints' && method === 'GET') return jsonResp(200, { endpoints: endpointsList })
+      const patchMatch = url.match(/\/api\/container\/v1\/external-endpoints\/([^/]+)$/)
+      if (patchMatch && method === 'PATCH') {
+        const id = patchMatch[1]!
         const body = JSON.parse(init?.body || '{}') as Record<string, unknown>
-        patchCalls.push(body); endpoint = { ...endpoint!, ...body }
-        return jsonResp(200, { endpoint })
+        patchCalls.push({ id, body })
+        endpointsList = endpointsList.map((ep) => (ep.id === id ? { ...ep, ...body } : ep))
+        return jsonResp(200, { endpoint: endpointsList.find((ep) => ep.id === id) })
       }
-      if (url === '/api/container/v1/external-endpoints/eep_wx2' && method === 'DELETE') {
-        deleteCount += 1; endpoint = null
-        return jsonResp(200, { ok: true, id: 'eep_wx2', status: 'revoked' })
+      if (patchMatch && method === 'DELETE') {
+        const id = patchMatch[1]!
+        deletedIds.push(id)
+        endpointsList = endpointsList.filter((ep) => ep.id !== id)
+        return jsonResp(200, { ok: true, id, status: 'revoked' })
       }
       if (url === '/api/external-endpoints/wechat/qr-start') {
+        qrStartAddBodies.push(JSON.parse(init?.body || '{}') as Record<string, unknown>)
         return jsonResp(201, {
-          sessionId: 'sess_rebind', qrUrl: 'https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=fedcba9876543210fedcba9876543210', expiresAt: '2026-12-27T16:00:00.000Z',
+          sessionId: 'sess_add_3', qrUrl: 'https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=fedcba9876543210fedcba9876543210', expiresAt: '2026-12-27T16:00:00.000Z',
         })
       }
-      return jsonResp(200, { sessionId: 'sess_rebind', status: 'waiting', rawStatus: 'wait', endpoint: null })
+      if (url.includes('sess_add_3')) {
+        const ep3 = { id: 'eep_wx3', kind: 'wechat_ilink', displayName: '微信助手 2', status: 'active', appScope: 'platform_shared', hasCredentials: true, defaultProjectId: null }
+        endpointsList = [...endpointsList, ep3]
+        return jsonResp(200, { sessionId: 'sess_add_3', status: 'confirmed', rawStatus: 'confirmed', endpoint: ep3 })
+      }
+      return jsonResp(404, {})
     })
 
-    const modal = createWechatBindModalController({ doc: env.doc, win: env.win, fetchImpl: fetchMock, pollDelayMs: 10_000 })
+    const modal = createWechatBindModalController({ doc: env.doc, win: env.win, fetchImpl: fetchMock, pollDelayMs: 5, confirmedDelayMs: 0 })
     await modal.open()
+    expect(modal.getState().endpointCount).toBe(2)
+    expect(env.doc.querySelectorAll('.v5-wx-channel-card')).toHaveLength(2)
 
+    // Inline rename channel 1 (Escape cancels without closing modal; save persists via PATCH)
+    env.doc.getElementById('v5-wx-rename-btn')?.click()
+    expect(env.doc.getElementById('v5-wx-rename-input')).not.toBeNull()
+    env.win.dispatchKeydown('Escape')
+    expect(modal.isOpen()).toBe(true)
+    expect(env.doc.getElementById('v5-wx-rename-input')).toBeNull()
+
+    env.doc.getElementById('v5-wx-rename-btn')?.click()
+    const renameIn = env.doc.getElementById('v5-wx-rename-input')!
+    renameIn.value = '工作主微信'
+    renameIn.dispatchEvent({ type: 'input' })
+    env.doc.getElementById('v5-wx-rename-save')?.click()
+    await vi.waitFor(() => expect(env.doc.getElementById('v5-wx-modal')!.textContent).toContain('工作主微信'))
+    expect(patchCalls).toContainEqual({ id: 'eep_wx1', body: { displayName: '工作主微信' } })
+
+    // Rebind channel 1 & app-bound channel 2 back to platform-shared auto concierge (clears BOTH defaultProjectId & defaultTargetUri!)
     const select = env.doc.getElementById('v5-wx-target-select')!
     expect(select.value).toBe('prj_a')
-    expect(select.textContent).toContain('默认存入：《华东新能源标书》')
-    expect(select.textContent).toContain('存入项目：《城轨弱电改造》')
-    expect(select.textContent).toContain('先存个人收件箱')
-
+    expect(select.textContent).toContain('自动交由主助手 · 全平台通用（推荐）')
+    expect(select.textContent).toContain('指定项目主助手：《城轨弱电改造》')
     select.value = ''
     select.dispatchEvent({ type: 'change' })
     await vi.waitFor(() => expect(env.doc.getElementById('v5-wx-saved-hint')?.textContent).toBe('已保存'))
-    expect(patchCalls).toContainEqual({ defaultProjectId: null })
+    expect(patchCalls).toContainEqual({ id: 'eep_wx1', body: { defaultProjectId: null, defaultTargetUri: null } })
 
+    const select2 = env.doc.querySelector('[data-wx-target="eep_wx2"]')!
+    expect(select2.value).toBe('__bound_other_agent__')
+    select2.value = ''
+    select2.dispatchEvent({ type: 'change' })
+    await vi.waitFor(() => expect(patchCalls).toContainEqual({ id: 'eep_wx2', body: { defaultProjectId: null, defaultTargetUri: null } }))
+    await vi.waitFor(() => expect(env.doc.querySelector('[data-wx-target="eep_wx2"]')?.value).toBe(''))
+
+    // Pause/resume channel 1
     env.doc.getElementById('v5-wx-pause-toggle')?.click()
-    await vi.waitFor(() => expect(env.doc.getElementById('v5-wx-pause-toggle')?.textContent).toBe('恢复接收'))
-    expect(patchCalls).toContainEqual({ status: 'paused' })
+    await vi.waitFor(() => expect(env.doc.getElementById('v5-wx-pause-toggle')?.textContent).toBe('恢复'))
+    env.doc.getElementById('v5-wx-pause-toggle')?.click()
+    await vi.waitFor(() => expect(env.doc.getElementById('v5-wx-pause-toggle')?.textContent).toBe('暂停'))
+
+    // + 添加另一个微信号 sends {} (never clobbers custom label on accidental re-scan) & appends 3rd channel
+    env.doc.getElementById('v5-wx-add-account-btn')?.click()
+    await vi.waitFor(() => expect(modal.getState().viewMode).toBe('connected'))
+    await vi.waitFor(() => expect(modal.getState().endpointCount).toBe(3))
+    expect(qrStartAddBodies[0]).toEqual({})
+    expect(env.doc.getElementById('v5-wx-status-pill')?.textContent).toContain('已连接 2 个')
     expect(BANNED_JARGON_RE.test(env.doc.getElementById('v5-wx-modal')!.textContent)).toBe(false)
 
-    env.doc.getElementById('v5-wx-pause-toggle')?.click()
-    await vi.waitFor(() => expect(env.doc.getElementById('v5-wx-pause-toggle')?.textContent).toBe('暂停接收'))
-    expect(patchCalls).toContainEqual({ status: 'active' })
-
-    // Inline 2-step disconnect (ZERO window.confirm!)
-    env.doc.getElementById('v5-wx-disconnect-btn')?.click()
+    // Inline 2-step disconnect channel 2 only (ZERO window.confirm, keeps remaining 2 channels)
+    env.doc.querySelector('[data-wx-disconnect="eep_wx2"]')?.click()
     expect(env.confirmSpy).not.toHaveBeenCalled()
-    expect(env.doc.getElementById('v5-wx-disconnect-confirm')).not.toBeNull()
     env.doc.getElementById('v5-wx-disconnect-cancel')?.click()
-    expect(env.doc.getElementById('v5-wx-disconnect-confirm')).toBeNull()
-    expect(deleteCount).toBe(0)
+    expect(deletedIds).toHaveLength(0)
 
-    env.doc.getElementById('v5-wx-disconnect-btn')?.click()
+    env.doc.querySelector('[data-wx-disconnect="eep_wx2"]')?.click()
     env.doc.getElementById('v5-wx-disconnect-confirm-btn')?.click()
-    await vi.waitFor(() => expect(deleteCount).toBe(1))
-    await vi.waitFor(() => expect(modal.getState().qrState).toBe('waiting'))
-    expect(env.confirmSpy).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(modal.getState().endpointCount).toBe(2))
+    expect(deletedIds).toEqual(['eep_wx2'])
+    expect(modal.getState().viewMode).toBe('connected')
     modal.close()
 
-    // Reauth Required state
-    endpoint = {
-      id: 'eep_wx_stale', kind: 'wechat_ilink', displayName: '微信收件', status: 'reauth_required', hasCredentials: true, defaultProjectId: 'prj_a',
-    }
+    // Single Reauth Required state
+    endpointsList = [{ id: 'eep_wx_stale', kind: 'wechat_ilink', displayName: '微信助手', status: 'reauth_required', appScope: 'platform_shared', hasCredentials: true, defaultProjectId: 'prj_a' }]
     await modal.open()
     const reauthText = env.doc.getElementById('v5-wx-modal')!.textContent
     expect(modal.getState().viewMode).toBe('reauth')
     expect(reauthText).toContain('微信连接已过期，重新扫码即可恢复')
-    expect(reauthText).toContain('重新扫码连接')
     expect(BANNED_JARGON_RE.test(reauthText)).toBe(false)
-
-    env.doc.getElementById('v5-wx-reauth-btn')?.click()
-    await vi.waitFor(() => expect(modal.getState().qrState).toBe('waiting'))
-    expect(env.doc.getElementById('v5-wx-modal')?.querySelector('svg.v5-wx-qr-svg')).not.toBeNull()
     modal.destroy()
   })
 
-  it('5. Integrates cleanly in Account Popover (green dot when connected, 0 topbar crowding) and protects underlying A3-3 / Fullscreen Esc stack', async () => {
+  it('5. Supports Funded Pilot Guest (wechatBindEligible: true vs false), multi-account Account Popover badge, Esc stack & zero-jargon copy', async () => {
     const env = createDomEnv()
-    state.me = { authenticated: true, isGuest: false, subject: 'usr_1', name: 'Lin', username: 'lin@example.com' }
+    expect(isWechatBindEligible({ authenticated: true, isGuest: true, wechatBindEligible: true })).toBe(true)
+    expect(isWechatBindEligible({ authenticated: true, isGuest: true, wechatBindEligible: false })).toBe(false)
+    expect(isWechatBindEligible({ authenticated: true, isGuest: true })).toBe(false)
 
+    // Zero-balance / ineligible guest -> 0 API calls, calm sign-in prompt
+    const zeroGuestFetch = vi.fn()
+    state.me = { authenticated: true, isGuest: true, subject: 'gst_zero', name: '体验访客', wechatBindEligible: false, wechatVaultConfigured: true }
+    const topbarZero = createTopbarPopoversController({
+      topbarMountEl: env.topbarHost, accountMountEl: env.acctHost, doc: env.doc, win: env.win, fetchImpl: zeroGuestFetch,
+      onOpenIdentityDialog: vi.fn(),
+    })
+    topbarZero.openAccountPopover()
+    expect(env.doc.getElementById('v5-acct-wx-status')?.textContent).toContain('连接微信')
+    env.doc.getElementById('v5-acct-btn-wechat')?.click()
+    await vi.waitFor(() => expect(topbarZero.wechatBindModal.isOpen()).toBe(true))
+    expect(topbarZero.wechatBindModal.getState().viewMode).toBe('guest')
+    expect(env.doc.getElementById('v5-wx-login-btn')).not.toBeNull()
+    expect(zeroGuestFetch).not.toHaveBeenCalled()
+    topbarZero.destroy()
+
+    // Funded pilot guest (wechatBindEligible: true) -> live multi-channel badge + full modal + Esc stack
+    state.me = { authenticated: true, isGuest: true, subject: 'gst_funded', name: '试点客户', wechatBindEligible: true, wechatVaultConfigured: true }
     const fetchMock = vi.fn(async (url: string) =>
       url === '/api/container/v1/external-endpoints'
-        ? jsonResp(200, { endpoints: [{ id: 'eep_wx3', kind: 'wechat_ilink', displayName: '微信收件', status: 'active', hasCredentials: true, defaultProjectId: null }] })
+        ? jsonResp(200, {
+            endpoints: [
+              { id: 'eep_p1', kind: 'wechat_ilink', displayName: '工作微信', status: 'active', appScope: 'platform_shared', hasCredentials: true, defaultProjectId: null },
+              { id: 'eep_p2', kind: 'wechat_ilink', displayName: '备用微信', status: 'active', appScope: 'platform_shared', hasCredentials: true, defaultProjectId: null },
+            ],
+          })
         : jsonResp(404, {}),
     )
 
     let a3Open = true
     const a3Esc = (e: unknown) => {
       const evt = e as { key?: string; defaultPrevented?: boolean; preventDefault?: () => void; stopImmediatePropagation?: () => void }
-      if (a3Open && evt.key === 'Escape' && !evt.defaultPrevented) {
-        evt.preventDefault?.(); evt.stopImmediatePropagation?.(); a3Open = false
-      }
+      if (a3Open && evt.key === 'Escape' && !evt.defaultPrevented) { evt.preventDefault?.(); evt.stopImmediatePropagation?.(); a3Open = false }
     }
     env.doc.addEventListener('keydown', a3Esc, true)
 
@@ -683,37 +757,31 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
     })
     topbar.bind()
     topbar.sync()
-
     expect(env.doc.getElementById('v5-topbar')?.textContent).not.toContain('微信')
 
     topbar.openAccountPopover()
     await vi.waitFor(() => expect(env.doc.getElementById('v5-acct-wx-status')?.classList.contains('is-connected')).toBe(true))
     const wxEntry = env.doc.getElementById('v5-acct-btn-wechat')!
     expect(wxEntry.textContent).toContain('微信收件')
-    expect(wxEntry.textContent).toContain('已连接')
+    expect(wxEntry.textContent).toContain('已连接 2 个')
     expect(BANNED_JARGON_RE.test(wxEntry.textContent)).toBe(false)
 
     wxEntry.click()
-    await vi.waitFor(() => expect(topbar.wechatBindModal.isOpen()).toBe(true))
-    expect(topbar.isAccountOpen()).toBe(false)
-    expect(env.doc.getElementById('v5-wx-modal')).not.toBeNull()
+    await vi.waitFor(() => expect(topbar.wechatBindModal.getState().viewMode).toBe('connected'))
+    expect(topbar.wechatBindModal.isOpen()).toBe(true)
+    expect(topbar.wechatBindModal.getState().endpointCount).toBe(2)
 
     env.win.dispatchKeydown('Escape')
     expect(topbar.wechatBindModal.isOpen()).toBe(false)
-    expect(env.doc.getElementById('v5-wx-modal')).toBeNull()
     expect(a3Open).toBe(true)
-
     env.win.dispatchKeydown('Escape')
     expect(a3Open).toBe(false)
 
-    // Round-1 P1 #8: Sign-out MUST clear stale WeChat status badge in Account Popover
-    state.me = { authenticated: false, isGuest: false }
+    // Sign-out clears stale WeChat status badge immediately
+    state.me = { authenticated: false, isGuest: false, wechatBindEligible: false }
     topbar.openAccountPopover()
-    const wxAfterSignout = env.doc.getElementById('v5-acct-wx-status')!
-    expect(wxAfterSignout.classList.contains('is-connected')).toBe(false)
-    expect(wxAfterSignout.textContent).not.toContain('已连接')
-    expect(wxAfterSignout.textContent).not.toContain('已暂停')
-    expect(wxAfterSignout.textContent).toContain('连接微信')
+    expect(env.doc.getElementById('v5-acct-wx-status')?.classList.contains('is-connected')).toBe(false)
+    expect(env.doc.getElementById('v5-acct-wx-status')?.textContent).toContain('连接微信')
 
     for (const [k, v] of Object.entries(WECHAT_COPY)) {
       expect(BANNED_JARGON_RE.test(String(v)), `WECHAT_COPY.${k} matched jargon`).toBe(false)

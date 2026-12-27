@@ -9,6 +9,7 @@ import {
   state,
 } from '../../modules/state.js'
 import { clearEl, deriveUserMonogram, h, resolveDoc } from './dom-utils.js'
+import { isWechatBindEligible } from './wechat-bind-modal.js'
 
 export function resolveAccountQuotaSnapshot() {
   const activeAcc = state.billing?.activeAccount || null
@@ -79,6 +80,7 @@ export function renderAccountPopoverInto(
     doc = null,
     commerceKit = null,
     wechatEndpoint = null,
+    wechatEndpoints = null,
     onClose = null,
     onOpenIdentityDialog = null,
     onOpenBillingModal = null,
@@ -206,19 +208,25 @@ export function renderAccountPopoverInto(
   }
 
   if (typeof onOpenWechatBindModal === 'function') {
-    const wxStatus = authenticated && !isGuest ? (wechatEndpoint?.status || '') : ''
+    const canBindWechat = isWechatBindEligible(me) && me.wechatVaultConfigured !== false
+    const wxList = canBindWechat
+      ? (Array.isArray(wechatEndpoints) && wechatEndpoints.length > 0 ? wechatEndpoints : wechatEndpoint ? [wechatEndpoint] : [])
+      : []
+    const activeCount = wxList.filter((ep) => ep?.status === 'active').length
+    const hasReauth = wxList.some((ep) => ep?.status === 'reauth_required')
+    const hasPaused = wxList.some((ep) => ep?.status === 'paused')
     const wxRightEl =
-      wxStatus === 'active'
+      activeCount > 0
         ? h('span', { id: 'v5-acct-wx-status', class: 'v5-acct-wx-status is-connected' }, [
             h('span', { class: 'v5-acct-wx-dot', 'aria-hidden': 'true' }, [], d),
-            h('span', { text: '已连接' }, [], d),
+            h('span', { text: activeCount > 1 ? `已连接 ${activeCount} 个` : '已连接' }, [], d),
           ], d)
-        : wxStatus === 'reauth_required'
+        : hasReauth
           ? h('span', { id: 'v5-acct-wx-status', class: 'v5-acct-wx-status is-reauth' }, [
               h('span', { class: 'v5-acct-wx-dot is-reauth', 'aria-hidden': 'true' }, [], d),
               h('span', { text: '需重新扫码' }, [], d),
             ], d)
-          : wxStatus === 'paused'
+          : hasPaused
             ? h('span', { id: 'v5-acct-wx-status', class: 'v5-acct-wx-status', text: '已暂停' }, [], d)
             : h('span', { id: 'v5-acct-wx-status', class: 'v5-acct-wx-status' }, [
                 h('span', { text: '连接微信' }, [], d),

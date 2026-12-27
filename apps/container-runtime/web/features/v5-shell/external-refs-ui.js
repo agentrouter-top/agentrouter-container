@@ -248,7 +248,10 @@ export function createExternalRefsModalController({
   let modalOpenGen = 0
 
   function canUseWechatQuickEntry() {
-    return Boolean(state.me?.authenticated && !state.me?.isGuest)
+    const me = state.me
+    return typeof me?.wechatBindEligible === 'boolean'
+      ? me.wechatBindEligible
+      : Boolean(me?.authenticated && !me?.isGuest)
   }
 
   async function refreshWechatBinding(gen) {
