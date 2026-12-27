@@ -14,6 +14,10 @@ import { sanitizeSegment } from '../path-safety.ts'
 import type { SyncStateFileEntry } from '../sandbox.ts'
 import { formatCloudHandoffContextSection } from './handoff.ts'
 import {
+  formatMeshInboxPromptSection,
+  type PendingMeshInboxItem,
+} from './mesh-inbox.ts'
+import {
   formatPlatformOpsRepliesPromptSection,
   type PendingPlatformReplyItem,
 } from './platform-reply-inbox.ts'
@@ -453,7 +457,7 @@ export function buildWatchPrompt(input: {
   project: Project
   sandboxDir: string
   syncResult: PromptSyncResult
-  reason: 'new_project' | 'customer_events' | 'platform_reply'
+  reason: 'new_project' | 'customer_events' | 'platform_reply' | 'mesh_event'
   newCustomerEvents: ProjectEvent[]
   conversationId: string | null
   priorHandledSeq: number
@@ -463,6 +467,7 @@ export function buildWatchPrompt(input: {
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
   platformReplies?: PendingPlatformReplyItem[]
+  meshItems?: PendingMeshInboxItem[]
   uploadSoftHint?: UploadSoftHintResult | null
   directoryIndex?: DirectoryIndex | null
 }): string {
@@ -564,6 +569,12 @@ export function buildWatchPrompt(input: {
     lines.push(
       'No new customer message arrived; this idle follow-up was triggered by a Platform Support/Ops reply below. Follow the `notifyCustomer` and `expectAgentReply` rules strictly, then exit.',
     )
+  } else if (input.reason === 'mesh_event') {
+    lines.push('')
+    lines.push('## Idle Event Mesh Follow-Up')
+    lines.push(
+      'No new customer message arrived; this idle follow-up was triggered by an incoming `<agent_mesh_message>` or `<external_ingest_hint>` below. Follow its hop/reply and security rules strictly, then exit.',
+    )
   }
 
   const watchHintBlock = formatUploadSoftHintBlock(input.uploadSoftHint)
@@ -574,6 +585,10 @@ export function buildWatchPrompt(input: {
 
   if (input.platformReplies && input.platformReplies.length > 0) {
     lines.push(formatPlatformOpsRepliesPromptSection(input.platformReplies, input.project.id))
+  }
+
+  if (input.meshItems && input.meshItems.length > 0) {
+    lines.push(formatMeshInboxPromptSection(input.meshItems, input.project.id))
   }
 
   appendVoicePromptSection(lines, voiceAttachments, false)
@@ -658,7 +673,7 @@ export function buildFrontdeskPrompt(input: {
   project: Project
   sandboxDir: string
   syncResult: PromptSyncResult
-  reason: 'new_project' | 'customer_events' | 'platform_reply'
+  reason: 'new_project' | 'customer_events' | 'platform_reply' | 'mesh_event'
   newCustomerEvents: ProjectEvent[]
   conversationId: string | null
   priorHandledSeq: number
@@ -670,6 +685,7 @@ export function buildFrontdeskPrompt(input: {
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
   platformReplies?: PendingPlatformReplyItem[]
+  meshItems?: PendingMeshInboxItem[]
   uploadSoftHint?: UploadSoftHintResult | null
   directoryIndex?: DirectoryIndex | null
 }): string {
@@ -827,6 +843,12 @@ export function buildFrontdeskPrompt(input: {
     lines.push(
       'No new customer message arrived; this idle follow-up was triggered by a Platform Support/Ops reply below. Follow the `notifyCustomer` and `expectAgentReply` rules strictly without disrupting the customer, then exit.',
     )
+  } else if (input.reason === 'mesh_event') {
+    lines.push('')
+    lines.push('## Idle Event Mesh Follow-Up')
+    lines.push(
+      'No new customer message arrived; this idle follow-up was triggered by an incoming `<agent_mesh_message>` or `<external_ingest_hint>` below. Follow its hop/reply and security rules strictly without disrupting the customer, then exit.',
+    )
   }
 
   const frontdeskHintBlock = formatUploadSoftHintBlock(input.uploadSoftHint)
@@ -837,6 +859,10 @@ export function buildFrontdeskPrompt(input: {
 
   if (input.platformReplies && input.platformReplies.length > 0) {
     lines.push(formatPlatformOpsRepliesPromptSection(input.platformReplies, input.project.id))
+  }
+
+  if (input.meshItems && input.meshItems.length > 0) {
+    lines.push(formatMeshInboxPromptSection(input.meshItems, input.project.id))
   }
 
   appendVoicePromptSection(lines, voiceAttachments, true)

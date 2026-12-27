@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import {
   ABP_PROTOCOL_VERSION,
+  AckMeshDeliveryResponseSchema,
   AcquireWorkerLeaseResponseSchema,
   ArchiveProjectArtifactResponseSchema,
   BridgeAgentProfileResponseSchema,
@@ -20,8 +21,13 @@ import {
   HandoffContextResponseSchema,
   HeartbeatResponseSchema,
   ListAnnotationsResponseSchema,
+  ListMeshDeliveriesResponseSchema,
+  ListMeshPeersResponseSchema,
+  ListPlatformSignalsResponseSchema as ProtocolListPlatformSignalsResponseSchema,
   ListProjectArtifactsResponseSchema,
   ListProjectsResponseSchema,
+  MeshSendResponseSchema,
+  PlatformSignalSchema as ProtocolPlatformSignalSchema,
   PostEventResponseSchema,
   ProjectEventSchema,
   PromoteProjectFileResponseSchema,
@@ -40,6 +46,8 @@ import {
   UpdateStudioStatusResponseSchema,
   UploadSandboxFileResponseSchema,
   UpsertProjectArtifactResponseSchema,
+  type AckMeshDeliveryRequest,
+  type AckMeshDeliveryResponse,
   type AcquireWorkerLeaseRequest,
   type AcquireWorkerLeaseResponse,
   type ArchiveProjectArtifactInput,
@@ -64,10 +72,16 @@ import {
   type HeartbeatResponse,
   type ListAnnotationsQuery,
   type ListAnnotationsResponse,
+  type ListMeshDeliveriesResponse,
+  type ListMeshPeersResponse,
+  type ListPlatformSignalsResponse as ProtocolListPlatformSignalsResponse,
   type ListProjectArtifactsQuery,
   type ListProjectArtifactsResponse,
   type ListProjectsQuery,
   type ListProjectsResponse,
+  type MeshSendRequest,
+  type MeshSendResponse,
+  type PlatformSignal as ProtocolPlatformSignal,
   type PostAgentEventInput,
   type PostEventResponse,
   type ProjectEvent,
@@ -982,7 +996,7 @@ export class AgentBridgeClient {
       projectId?: string
       limit?: number
     } = {},
-  ): Promise<ListPlatformSignalsResponse> {
+  ): Promise<ProtocolListPlatformSignalsResponse> {
     const params = new URLSearchParams()
     if (query.afterSeq !== undefined) params.set('afterSeq', String(query.afterSeq))
     if (query.topics && query.topics.length > 0) params.set('topics', query.topics.join(','))
@@ -994,7 +1008,54 @@ export class AgentBridgeClient {
     return this.requestJson(
       'GET',
       `/api/bridge/v1/signals${qs ? `?${qs}` : ''}`,
-      ListPlatformSignalsResponseSchema,
+      ProtocolListPlatformSignalsResponseSchema,
+    )
+  }
+
+  async sendMeshMessage(input: MeshSendRequest): Promise<MeshSendResponse> {
+    return this.requestJson('POST', '/api/bridge/v1/mesh/send', MeshSendResponseSchema, input)
+  }
+
+  async listMeshPeers(projectId: string): Promise<ListMeshPeersResponse> {
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/mesh/peers?projectId=${encodeURIComponent(projectId)}`,
+      ListMeshPeersResponseSchema,
+    )
+  }
+
+  async listMeshDeliveries(
+    query: {
+      toUri?: string
+      projectId?: string
+      status?: string[]
+      afterSeq?: number
+      limit?: number
+    } = {},
+  ): Promise<ListMeshDeliveriesResponse> {
+    const params = new URLSearchParams()
+    if (query.toUri) params.set('toUri', query.toUri)
+    if (query.projectId) params.set('projectId', query.projectId)
+    if (query.status && query.status.length > 0) params.set('status', query.status.join(','))
+    if (query.afterSeq !== undefined) params.set('afterSeq', String(query.afterSeq))
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/mesh/deliveries${qs ? `?${qs}` : ''}`,
+      ListMeshDeliveriesResponseSchema,
+    )
+  }
+
+  async ackMeshDelivery(
+    deliveryId: string,
+    input: AckMeshDeliveryRequest = {},
+  ): Promise<AckMeshDeliveryResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/mesh/deliveries/${encodeURIComponent(deliveryId)}/ack`,
+      AckMeshDeliveryResponseSchema,
+      input,
     )
   }
 
@@ -1089,8 +1150,8 @@ export class AgentBridgeClient {
     severity?: string[]
     projectId?: string
     signal?: AbortSignal
-    onSignal: (signal: PlatformSignal) => void | Promise<void>
-    onSignalUpdated?: (signal: PlatformSignal) => void | Promise<void>
+    onSignal: (signal: ProtocolPlatformSignal) => void | Promise<void>
+    onSignalUpdated?: (signal: ProtocolPlatformSignal) => void | Promise<void>
     onServerHello?: (info: Record<string, unknown>) => void | Promise<void>
     onServerRestarting?: (info: { reason: string; retryMs: number }) => void | Promise<void>
   }): Promise<void> {
@@ -1144,10 +1205,10 @@ export class AgentBridgeClient {
       dataLines = []
 
       if (currentEvent === 'platform_signal' || currentEvent === 'message') {
-        const parsed = PlatformSignalSchema.parse(JSON.parse(rawData))
+        const parsed = ProtocolPlatformSignalSchema.parse(JSON.parse(rawData))
         await options.onSignal(parsed)
       } else if (currentEvent === 'platform_signal_updated' && options.onSignalUpdated) {
-        const parsed = PlatformSignalSchema.parse(JSON.parse(rawData))
+        const parsed = ProtocolPlatformSignalSchema.parse(JSON.parse(rawData))
         await options.onSignalUpdated(parsed)
       } else if (currentEvent === 'server_hello' && options.onServerHello) {
         const parsed = JSON.parse(rawData) as Record<string, unknown>

@@ -10,6 +10,7 @@ import {
   ContainerDefinitionSchema,
   DelegationLevelSchema,
   DeliveryReleaseModeSchema,
+  MeshSameTenantPolicySchema,
   MonthlyPlanDefinitionSchema,
   PLATFORM_CAPABILITY_CATALOG,
   UsageQuotaPolicySchema,
@@ -22,6 +23,7 @@ import {
   type ContainerDefinition,
   type DelegationLevel,
   type DeliveryReleaseMode,
+  type MeshSameTenantPolicy,
   type UsageQuotaPolicy,
 } from '@agentrouter-top/container-protocol'
 import * as builtInRecipes from '@agentrouter-top/container-protocol/recipes'
@@ -37,6 +39,10 @@ import {
   parseLaneQuotaEnvOverrides,
   type LaneQuotaPolicyOverride,
 } from './domains/billing/lane-quota-policy.ts'
+import {
+  loadExternalIngestConfig,
+  type ExternalIngestConfig,
+} from './domains/external-ingest/index.ts'
 import { loadEpayConfig, type EpayConfig } from './payment.ts'
 import { FINANCE_AGENT_INSTRUCTIONS_MD } from './recipes/finance-copilot.ts'
 import { DEFAULT_S3_PRESIGN_EXPIRES_SECONDS } from './storage/s3-provider.ts'
@@ -224,6 +230,9 @@ export interface RuntimeConfig {
   accessGateEventCoalesceMs: number
   executorAffinityGraceMs: number
   executorOnlineTtlMs: number
+  meshSameTenantPolicy: MeshSameTenantPolicy
+  meshRateLimitPairPerMin: number
+  externalIngest: ExternalIngestConfig
 }
 
 export function resolveEffectiveReleaseMode(
@@ -1297,6 +1306,29 @@ export function loadRuntimeConfig(
   const asrEnabledFlag = parseOptionalEnvBoolean(env, 'ASR_ENABLED')
   const asrEnabled = asrEnabledFlag !== false && Boolean(asrBaseUrl && asrApiKey)
 
+  const rawMeshPolicy = env.MESH_SAME_TENANT_POLICY?.trim() || 'explicit_links_only'
+  const parsedMeshPolicy = MeshSameTenantPolicySchema.safeParse(rawMeshPolicy)
+  if (!parsedMeshPolicy.success) {
+    throw new Error(
+      `Invalid MESH_SAME_TENANT_POLICY "${rawMeshPolicy}": expected "explicit_links_only" or "allow_same_tenant"`,
+    )
+  }
+  const meshSameTenantPolicy: MeshSameTenantPolicy = parsedMeshPolicy.data
+
+  const rawMeshRateLimit = parseOptionalEnvInt(env, 'MESH_RATE_LIMIT_PAIR_PER_MIN')
+  const meshRateLimitPairPerMin = rawMeshRateLimit ?? 20
+  if (meshRateLimitPairPerMin < 1 || meshRateLimitPairPerMin > 10_000) {
+    throw new Error(
+      `Invalid MESH_RATE_LIMIT_PAIR_PER_MIN="${meshRateLimitPairPerMin}" (expected integer 1..10000)`,
+    )
+  }
+
+  const externalIngest = loadExternalIngestConfig(env, {
+    authMode,
+    sessionSecret,
+    isProduction: env.NODE_ENV === 'production',
+  })
+
   return {
     port,
     host,
@@ -1358,5 +1390,8 @@ export function loadRuntimeConfig(
     accessGateEventCoalesceMs,
     executorAffinityGraceMs,
     executorOnlineTtlMs,
+    meshSameTenantPolicy,
+    meshRateLimitPairPerMin,
+    externalIngest,
   }
 }

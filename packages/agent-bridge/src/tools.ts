@@ -68,9 +68,11 @@ import {
 } from './sandbox.ts'
 import { createArtifactTools } from './tools-artifacts.ts'
 import { createCanvasFeedbackTools } from './tools-canvas-feedback.ts'
+import { createMeshTools } from './tools-mesh.ts'
 import { createSignalTools } from './tools-signals.ts'
 
 export * from './tools-artifacts.ts'
+export * from './tools-mesh.ts'
 
 export {
   BridgeCanvasFocusResponseSchema,
@@ -353,7 +355,7 @@ async function resolveCustomerDownloadLinks(
   return { links, attachments }
 }
 
-export const BRIDGE_MCP_TOOL_COUNT = 31
+export const BRIDGE_MCP_TOOL_COUNT = 33
 
 export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[] {
   const rawStrict = process.env.AR_WATCH_STRICT_ISOLATION?.trim().toLowerCase()
@@ -2075,5 +2077,6 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
     ...createCanvasFeedbackTools(ctx),
     ...createSignalTools(ctx),
     ...createArtifactTools(ctx),
+    ...createMeshTools(ctx),
   ]
 }

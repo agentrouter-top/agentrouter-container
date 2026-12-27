@@ -8,15 +8,23 @@ import { AiAccessGateService } from './access-gate.ts'
 import { isAuthorizedOperator, type AuthService } from './auth.ts'
 import { StoreBusinessSyncReporter } from './business-sync.ts'
 import type { RuntimeConfig } from './config.ts'
+import {
+  createExternalIngestDomain,
+  type ExternalIngestDomain,
+  type ExternalIngestMeshEventInput,
+} from './domains/external-ingest/index.ts'
 import { sha256Hex24 } from './domains/shared/css-bundler.ts'
 import { serveChangelogPage } from './domains/releases/changelog-page.ts'
 import { resolveRuntimeBuildHash, serveStaticWeb } from './domains/shared/static-web.ts'
+import { sendMeshMessage } from './domains/signals/agent-mesh-repo.ts'
 import { registerSignalEventsBus } from './domains/signals/platform-signals-repo.ts'
 import { HttpError } from './errors.ts'
+import { tryRouteBridgeMesh, tryRouteCustomerMesh } from './routes/agent-mesh.ts'
 import { tryRoutePublicArtifactShares } from './routes/artifacts.ts'
 import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
 import { routeBridge } from './routes/bridge.ts'
+import { tryRouteExternalIngest } from './routes/external-ingest.ts'
 import { tryRouteFeedback } from './routes/feedback.ts'
 import {
   computeIsGuest,
@@ -57,9 +65,52 @@ export function createContainerRuntimeServer(options: {
   auth: AuthService
   accessGate?: AiAccessGateService
   businessSyncReporter?: StoreBusinessSyncReporter
+  externalIngest?: ExternalIngestDomain
 }): ContainerRuntimeServer {
   const { config, store, auth } = options
   registerSignalEventsBus(store.pool, store.eventsBus)
+  let externalIngestInstance: ExternalIngestDomain | undefined = options.externalIngest
+  const getOrCreateExternalIngest = (): ExternalIngestDomain | undefined => {
+    if (externalIngestInstance) return externalIngestInstance
+    if (!store?.pool || !store?.storage) return undefined
+    externalIngestInstance = createExternalIngestDomain({
+      pool: store.pool,
+      store,
+      storage: store.storage,
+      config: {
+        ...(config.externalIngest ?? {}),
+        authMode: config.authMode,
+        sessionSecret: config.sessionSecret,
+        maxUploadBytes: config.maxUploadBytes ?? 104_857_600,
+        maxProjectStorageBytes: config.maxProjectStorageBytes ?? 0,
+      },
+      emitMeshEvent: async (evt: ExternalIngestMeshEventInput) => {
+        const res = await sendMeshMessage(
+          store.pool,
+          {
+            fromUri: evt.fromUri,
+            toUri: evt.toUri,
+            topic: evt.topic,
+            severity: evt.severity,
+            title: evt.title,
+            summary: evt.summary,
+            payload: evt.payload as Record<string, unknown>,
+            attachments: evt.attachments,
+            wakeupPolicy: evt.wakeupPolicy,
+            idempotencyKey: evt.idempotencyKey,
+          },
+          {
+            caller: { kind: 'internal', actorId: evt.fromUri },
+            eventsBus: store.eventsBus,
+            sameTenantPolicy: config.meshSameTenantPolicy,
+            pairRateLimitPerMin: config.meshRateLimitPairPerMin,
+          },
+        )
+        return { signalId: res.signal.id, deduplicated: res.deduplicated }
+      },
+    })
+    return externalIngestInstance
+  }
   const accessGate =
     options.accessGate ??
     new AiAccessGateService(
@@ -203,6 +254,10 @@ export function createContainerRuntimeServer(options: {
         return
       }
 
+      if (await tryRouteBridgeMesh(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
       if (await tryRouteBridgeReleases(ctx, method, pathname, url, req, res)) {
         return
       }
@@ -226,6 +281,19 @@ export function createContainerRuntimeServer(options: {
       }
 
       if (await tryRouteOperatorControlPlane(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
+      if (
+        (pathname === '/api/ingest/url' ||
+          pathname === '/api/container/v1/ingest/url' ||
+          pathname === '/api/container/v1/external-endpoints' ||
+          pathname.startsWith('/api/container/v1/external-endpoints/') ||
+          pathname === '/api/container/v1/external-ingest/batches') &&
+        (await tryRouteExternalIngest(ctx, method, pathname, url, req, res, {
+          domain: getOrCreateExternalIngest(),
+        }))
+      ) {
         return
       }
 
@@ -349,6 +417,7 @@ export function createContainerRuntimeServer(options: {
 
     if (await tryRouteOperator(ctx, customer, method, pathname, url, req, res)) return
     if (await tryRouteCustomerBilling(ctx, customer, method, pathname, url, req, res)) return
+    if (await tryRouteCustomerMesh(ctx, customer, method, pathname, req, res)) return
     if (await tryRouteCustomerSpacesAndVault(ctx, customer, method, pathname, url, req, res)) return
     if (await tryRouteCustomerProjects(ctx, customer, method, pathname, url, req, res)) return
 

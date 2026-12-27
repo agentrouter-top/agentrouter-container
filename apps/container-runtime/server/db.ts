@@ -2,7 +2,9 @@ import { Pool, type PoolClient } from 'pg'
 import { seedDay1ReleasesWithQueryable, seededReleasePools } from './domains/releases/releases-seed.ts'
 import { DUAL_POOL_SCHEMA_STATEMENTS } from './domains/billing/dual-pool-schemas.ts'
 import { ARTIFACTS_SCHEMA_STATEMENTS } from './domains/artifacts/artifacts-schema.ts'
+import { EXTERNAL_INGEST_SCHEMA_STATEMENTS } from './domains/external-ingest/external-ingest-schema.ts'
 import { OPERATOR_CONTROL_PLANE_SCHEMA_STATEMENTS } from './domains/operator/operator-schemas.ts'
+import { AGENT_MESH_SCHEMA_STATEMENTS } from './domains/signals/agent-mesh-schema.ts'
 import { TREE_CRUD_SCHEMA_STATEMENTS } from './domains/spaces/tree-crud-schemas.ts'
 
 export function createDatabasePool(databaseUrl: string): Pool {
@@ -695,7 +697,12 @@ export async function bootstrapSchema(pool: Pool): Promise<void> {
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
-    for (const sql of SCHEMA_STATEMENTS) {
+    const statements = [
+      ...SCHEMA_STATEMENTS,
+      ...AGENT_MESH_SCHEMA_STATEMENTS,
+      ...EXTERNAL_INGEST_SCHEMA_STATEMENTS,
+    ]
+    for (const sql of statements) {
       await client.query(sql)
     }
     await seedDay1ReleasesWithQueryable(client)

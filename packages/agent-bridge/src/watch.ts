@@ -18,6 +18,7 @@ import {
   type CoordinatorReceiptStage,
   type DirectoryIndex,
   type HandoffContextResponse,
+  type PlatformSignal,
   type Project,
   type ProjectEvent,
   type ReportProjectUsageRequest,
@@ -61,8 +62,19 @@ import {
   writeCoordRoleMarker,
 } from './sidecar/coord-discipline.ts'
 import { BRIDGE_MCP_TOOL_COUNT } from './tools.ts'
-import type { PlatformSignal } from './tools-signals.ts'
 import { fetchVerifiedBundleInstructions } from './watch/bundle-ssrf.ts'
+import {
+  WATCH_MESH_TOPICS,
+  enqueueMeshItemAtomic,
+  evaluateMeshItemWakeup,
+  hasWakeableMeshItems,
+  markMeshItemsConsumedAtomic,
+  parseMeshSignalToInboxItem,
+  readPendingMeshItems,
+  recordMeshItemAttemptAtomic,
+  writeWatchMeshCursorAtomic,
+  type PendingMeshInboxItem,
+} from './watch/mesh-inbox.ts'
 import {
   PLATFORM_REPLY_TOPIC,
   enqueuePlatformReplyAtomic,
@@ -228,6 +240,7 @@ export * from './watch/bundle-ssrf.ts'
 export * from './watch/voice.ts'
 export * from './watch/handoff.ts'
 export * from './watch/platform-reply-inbox.ts'
+export * from './watch/mesh-inbox.ts'
 export * from './watch/prompt-safety.ts'
 export * from './watch/prompt-builders.ts'
 export * from './watch/slash-isolation.ts'
@@ -235,6 +248,8 @@ export * from './watch/swarm-board-relay.ts'
 export * from './watch/workspace-agents-md.ts'
 export * from './watch/workspace-skills.ts'
 export * from './watch/upload-soft-hint.ts'
+
+const WATCH_REVERSE_SIGNAL_TOPICS: string[] = [PLATFORM_REPLY_TOPIC, ...WATCH_MESH_TOPICS]
 
 interface ProjectTeamRuntimeState {
   waveId: string | null
@@ -2050,7 +2065,7 @@ export class AgentWatchDaemon {
         for (let page = 0; page < 10; page += 1) {
           const res = await this.client.listSignals({
             afterSeq: cursor,
-            topics: [PLATFORM_REPLY_TOPIC],
+            topics: WATCH_REVERSE_SIGNAL_TOPICS,
             limit: 100,
           })
           if (res.lastSeq > seedSeq) {
@@ -2111,11 +2126,15 @@ export class AgentWatchDaemon {
       try {
         await this.client.streamSignals({
           afterSeq: this.platformReplyCursor,
-          topics: [PLATFORM_REPLY_TOPIC],
+          topics: WATCH_REVERSE_SIGNAL_TOPICS,
           signal,
           onSignal: async (sig) => {
             backoffMs = this.sseBaseReconnectMs
-            await this.handleIncomingPlatformReplySignal(sig)
+            if (sig.topic === PLATFORM_REPLY_TOPIC) {
+              await this.handleIncomingPlatformReplySignal(sig)
+            } else {
+              await this.handleIncomingMeshSignal(sig)
+            }
           },
           onServerRestarting: (info) => {
             serverRestartRetryMs =
@@ -2171,7 +2190,7 @@ export class AgentWatchDaemon {
       try {
         res = await this.client.listSignals({
           afterSeq: this.platformReplyCursor,
-          topics: [PLATFORM_REPLY_TOPIC],
+          topics: WATCH_REVERSE_SIGNAL_TOPICS,
           limit: 100,
         })
       } catch (err) {
@@ -2186,7 +2205,11 @@ export class AgentWatchDaemon {
       }
 
       for (const sig of res.signals) {
-        await this.handleIncomingPlatformReplySignal(sig, { deferSchedule: true })
+        if (sig.topic === PLATFORM_REPLY_TOPIC) {
+          await this.handleIncomingPlatformReplySignal(sig, { deferSchedule: true })
+        } else {
+          await this.handleIncomingMeshSignal(sig, { deferSchedule: true })
+        }
       }
       if (!res.hasMore || res.signals.length === 0) {
         break
@@ -2356,6 +2379,168 @@ export class AgentWatchDaemon {
       threadId: item.threadId,
       notifyCustomer: item.deliveryPolicy.notifyCustomer,
       expectAgentReply: item.deliveryPolicy.expectAgentReply,
+    })
+    void this.handleSseWakeup(item.projectId)
+    return { status: 'wakeup_scheduled', dedupeKey: item.dedupeKey }
+  }
+
+  /**
+   * Non-interrupting ingestion state machine for AgentEvents mesh & external-ingest signals.
+   * Persists durably into `<sandboxDir>/.ar-mesh-inbox.json`, honors `passive_index` (0 tokens)
+   * and PR #94 `reserve_only` quota deferral (`deferred_quota`), and NEVER aborts an active turn.
+   */
+  async handleIncomingMeshSignal(
+    signal: PlatformSignal,
+    options: { deferSchedule?: boolean } = {},
+  ): Promise<{ status: string; dedupeKey?: string }> {
+    if (this.stopping || this.draining) {
+      return { status: 'stopping' }
+    }
+
+    const parsed = parseMeshSignalToInboxItem(signal, {
+      secrets: this.secretsToRedact,
+    })
+    if (!parsed) {
+      await this.advancePlatformReplyCursor(signal.seq)
+      return { status: 'ignored' }
+    }
+
+    const { item } = parsed
+    let project = this.knownProjects.get(item.projectId)
+    if (!project && typeof this.client.listProjects === 'function') {
+      try {
+        const refreshed = await this.client.listProjects({ limit: 100 })
+        for (const p of refreshed.projects) {
+          this.knownProjects.set(p.id, p)
+        }
+        project = this.knownProjects.get(item.projectId)
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    if (!project) {
+      await this.advancePlatformReplyCursor(signal.seq)
+      return { status: 'ignored_unknown_project', dedupeKey: item.dedupeKey }
+    }
+
+    if (TERMINAL_PROJECT_STATUSES.has(project.status)) {
+      await this.advancePlatformReplyCursor(signal.seq)
+      return { status: 'ignored_terminal', dedupeKey: item.dedupeKey }
+    }
+
+    const nowMs = Date.now()
+    const ownedByOther =
+      project.claimedBy !== null &&
+      (project.claimedBy !== this.client.agentId ||
+        (Boolean(project.preferredExecutorId) && project.preferredExecutorId !== this.executorId)) &&
+      !isLeaseExpired(project.leaseExpiresAt, nowMs)
+    if (ownedByOther) {
+      await this.advancePlatformReplyCursor(signal.seq)
+      return { status: 'ignored_other_agent', dedupeKey: item.dedupeKey }
+    }
+
+    if (parsed.hopClamped) {
+      this.log('WARN', 'mesh_hop_clamped', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        traceId: item.traceId,
+        hopCount: item.hopCount,
+        maxHops: item.maxHops,
+      })
+    }
+    if (parsed.wakeupClamped) {
+      this.log('WARN', 'mesh_wakeup_clamped', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        trustLevel: item.trustLevel,
+        wakeupPolicy: item.wakeupPolicy,
+      })
+    }
+
+    const sandboxDir = this.resolveProjectSandboxDir(item.projectId)
+    const enqueueRes = await enqueueMeshItemAtomic(sandboxDir, item)
+    await this.advancePlatformReplyCursor(signal.seq)
+    await writeWatchMeshCursorAtomic(this.config.workDir, signal.seq).catch(() => {})
+
+    if (!enqueueRes.enqueued) {
+      this.log('INFO', 'mesh_item_duplicate_skipped', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        dedupeKey: item.dedupeKey,
+      })
+      return { status: 'duplicate', dedupeKey: item.dedupeKey }
+    }
+
+    const wakeupDecision = evaluateMeshItemWakeup(item, project)
+    if (wakeupDecision === 'passive_index') {
+      this.log('INFO', 'mesh_item_passive_indexed', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        kind: item.kind,
+        topic: item.topic,
+      })
+      return { status: 'passive_indexed', dedupeKey: item.dedupeKey }
+    }
+
+    if (wakeupDecision === 'deferred_quota') {
+      this.log('INFO', 'mesh_item_deferred_quota', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        kind: item.kind,
+        wakeupPolicy: item.wakeupPolicy,
+        workerQuotaState: project.usageSummary?.laneQuota?.workerQuotaState ?? 'unknown',
+      })
+      if (item.deliveryId && typeof this.client.ackMeshDelivery === 'function') {
+        await this.client
+          .ackMeshDelivery(item.deliveryId, {
+            status: 'deferred_quota',
+            errorCode:
+              project.deliveryReleaseMode === 'manual_release'
+                ? 'manual_release'
+                : 'reserve_only',
+          })
+          .catch(() => {})
+      }
+      return { status: 'deferred_quota', dedupeKey: item.dedupeKey }
+    }
+
+    if (options.deferSchedule) {
+      return { status: 'enqueued_wakeup', dedupeKey: item.dedupeKey }
+    }
+
+    if (this.stopping || this.draining) {
+      return { status: 'stopping', dedupeKey: item.dedupeKey }
+    }
+
+    if (await this.isProjectDrainingOnPeer(item.projectId)) {
+      this.log('INFO', 'mesh_item_deferred_draining_peer', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        dedupeKey: item.dedupeKey,
+      })
+      return { status: 'deferred_draining_peer', dedupeKey: item.dedupeKey }
+    }
+
+    if (
+      this.frontdeskActiveRuns.has(item.projectId) ||
+      this.frontdeskEvaluating.has(item.projectId)
+    ) {
+      this.frontdeskPendingRecheck.add(item.projectId)
+      this.log('INFO', 'mesh_item_queued_busy', {
+        projectId: item.projectId,
+        signalId: item.signalId,
+        dedupeKey: item.dedupeKey,
+      })
+      return { status: 'queued_busy', dedupeKey: item.dedupeKey }
+    }
+
+    this.log('INFO', 'mesh_wakeup_scheduled', {
+      projectId: item.projectId,
+      signalId: item.signalId,
+      kind: item.kind,
+      wakeupPolicy: item.wakeupPolicy,
+      decision: wakeupDecision,
     })
     void this.handleSseWakeup(item.projectId)
     return { status: 'wakeup_scheduled', dedupeKey: item.dedupeKey }
@@ -2786,6 +2971,25 @@ export class AgentWatchDaemon {
               })
               return { status: 'triggered', promise, sseCursor: latestAgentSeq }
             }
+            const pendingMesh = await readPendingMeshItems(
+              this.resolveProjectSandboxDir(project.id),
+            )
+            if (
+              hasWakeableMeshItems(pendingMesh, project) &&
+              !this.stopping &&
+              !this.draining &&
+              this.frontdeskActiveRuns.size < this.maxConcurrentFrontdesk
+            ) {
+              const promise = this.launchFrontdeskTurn({
+                project,
+                state: seededState,
+                reason: 'mesh_event',
+                newCustomerEvents: [],
+                targetSeq: latestAgentSeq,
+                meshItems: pendingMesh,
+              })
+              return { status: 'triggered', promise, sseCursor: latestAgentSeq }
+            }
             return { status: 'seeded_idle', sseCursor: latestAgentSeq }
           }
 
@@ -2869,6 +3073,25 @@ export class AgentWatchDaemon {
                 newCustomerEvents: [],
                 targetSeq: maxSeq,
                 platformReplies: pendingReplies,
+              })
+              return { status: 'triggered', promise, sseCursor: maxSeq }
+            }
+            const pendingMesh = await readPendingMeshItems(
+              this.resolveProjectSandboxDir(project.id),
+            )
+            if (
+              hasWakeableMeshItems(pendingMesh, project) &&
+              !this.stopping &&
+              !this.draining &&
+              this.frontdeskActiveRuns.size < this.maxConcurrentFrontdesk
+            ) {
+              const promise = this.launchFrontdeskTurn({
+                project,
+                state: seededBlankState,
+                reason: 'mesh_event',
+                newCustomerEvents: [],
+                targetSeq: maxSeq,
+                meshItems: pendingMesh,
               })
               return { status: 'triggered', promise, sseCursor: maxSeq }
             }
@@ -2967,11 +3190,10 @@ export class AgentWatchDaemon {
         return { status: 'triggered', promise, sseCursor: targetSeq }
       }
 
-      // Fast idle short-circuit: check durable platform reply inbox before skipping HTTP fetch
+      // Fast idle short-circuit: check durable platform reply & mesh inboxes before skipping HTTP fetch
       if (!options.fromSse && project.lastEventSeq <= state.lastHandledSeq) {
-        const pendingReplies = await readPendingPlatformReplies(
-          this.resolveProjectSandboxDir(project.id),
-        )
+        const sandboxDir = this.resolveProjectSandboxDir(project.id)
+        const pendingReplies = await readPendingPlatformReplies(sandboxDir)
         if (hasIdleWakeupPlatformReply(pendingReplies)) {
           if (
             this.stopping ||
@@ -2987,6 +3209,25 @@ export class AgentWatchDaemon {
             newCustomerEvents: [],
             targetSeq: state.lastHandledSeq,
             platformReplies: pendingReplies,
+          })
+          return { status: 'triggered', promise, sseCursor: state.lastHandledSeq }
+        }
+        const pendingMesh = await readPendingMeshItems(sandboxDir)
+        if (hasWakeableMeshItems(pendingMesh, project)) {
+          if (
+            this.stopping ||
+            this.draining ||
+            this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk
+          ) {
+            return { status: 'idle', sseCursor: state.lastHandledSeq }
+          }
+          const promise = this.launchFrontdeskTurn({
+            project,
+            state,
+            reason: 'mesh_event',
+            newCustomerEvents: [],
+            targetSeq: state.lastHandledSeq,
+            meshItems: pendingMesh,
           })
           return { status: 'triggered', promise, sseCursor: state.lastHandledSeq }
         }
@@ -3012,9 +3253,8 @@ export class AgentWatchDaemon {
             lastHandledSeq: Math.max(cur.lastHandledSeq, maxDeltaSeq),
           }))
         }
-        const pendingReplies = await readPendingPlatformReplies(
-          this.resolveProjectSandboxDir(project.id),
-        )
+        const sandboxDir = this.resolveProjectSandboxDir(project.id)
+        const pendingReplies = await readPendingPlatformReplies(sandboxDir)
         if (hasIdleWakeupPlatformReply(pendingReplies)) {
           if (
             this.stopping ||
@@ -3030,6 +3270,25 @@ export class AgentWatchDaemon {
             newCustomerEvents: [],
             targetSeq: Math.max(state.lastHandledSeq, maxDeltaSeq),
             platformReplies: pendingReplies,
+          })
+          return { status: 'triggered', promise, sseCursor: maxDeltaSeq }
+        }
+        const pendingMesh = await readPendingMeshItems(sandboxDir)
+        if (hasWakeableMeshItems(pendingMesh, project)) {
+          if (
+            this.stopping ||
+            this.draining ||
+            this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk
+          ) {
+            return { status: 'idle', sseCursor: maxDeltaSeq }
+          }
+          const promise = this.launchFrontdeskTurn({
+            project,
+            state: { ...state, lastHandledSeq: Math.max(state.lastHandledSeq, maxDeltaSeq) },
+            reason: 'mesh_event',
+            newCustomerEvents: [],
+            targetSeq: Math.max(state.lastHandledSeq, maxDeltaSeq),
+            meshItems: pendingMesh,
           })
           return { status: 'triggered', promise, sseCursor: maxDeltaSeq }
         }
@@ -3060,10 +3319,11 @@ export class AgentWatchDaemon {
   private launchFrontdeskTurn(params: {
     project: Project
     state: ProjectWatchState
-    reason: 'new_project' | 'customer_events' | 'platform_reply'
+    reason: 'new_project' | 'customer_events' | 'platform_reply' | 'mesh_event'
     newCustomerEvents: ProjectEvent[]
     targetSeq: number
     platformReplies?: PendingPlatformReplyItem[]
+    meshItems?: PendingMeshInboxItem[]
   }): Promise<void> {
     const { project } = params
     this.frontdeskActiveRuns.add(project.id)
@@ -3289,10 +3549,11 @@ export class AgentWatchDaemon {
   private async executeFrontdeskOrSingleTurn(params: {
     project: Project
     state: ProjectWatchState
-    reason: 'new_project' | 'customer_events' | 'platform_reply'
+    reason: 'new_project' | 'customer_events' | 'platform_reply' | 'mesh_event'
     newCustomerEvents: ProjectEvent[]
     targetSeq: number
     platformReplies?: PendingPlatformReplyItem[]
+    meshItems?: PendingMeshInboxItem[]
   }): Promise<void> {
     const { project, state, reason, newCustomerEvents, targetSeq } = params
     const startedAt = Date.now()
@@ -3336,6 +3597,8 @@ export class AgentWatchDaemon {
     let turnSandboxDir = this.resolveProjectSandboxDir(project.id)
     let injectedPlatformReplies: PendingPlatformReplyItem[] = []
     let injectedReplyKeys: string[] = []
+    let injectedMeshItems: PendingMeshInboxItem[] = []
+    let injectedMeshKeys: string[] = []
     let suppressInternalReplyStage = false
     let pendingHandoffSummary: {
       handoffSummary: string
@@ -3578,9 +3841,10 @@ export class AgentWatchDaemon {
       const preTurnReplies =
         params.platformReplies ?? (await readPendingPlatformReplies(turnSandboxDir))
       suppressInternalReplyStage =
-        reason === 'platform_reply' &&
-        preTurnReplies.length > 0 &&
-        preTurnReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only')
+        reason === 'mesh_event' ||
+        (reason === 'platform_reply' &&
+          preTurnReplies.length > 0 &&
+          preTurnReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only'))
 
       // 1b. Instant <1s Coordinator Receipt strictly AFTER claim + quota pass
       if (!suppressInternalReplyStage) {
@@ -3606,10 +3870,13 @@ export class AgentWatchDaemon {
       if (!compactSeedPromptText) {
         injectedPlatformReplies = await readPendingPlatformReplies(syncResult.sandboxDir)
         injectedReplyKeys = injectedPlatformReplies.map((r) => r.dedupeKey)
+        injectedMeshItems = await readPendingMeshItems(syncResult.sandboxDir)
+        injectedMeshKeys = injectedMeshItems.map((m) => m.dedupeKey)
         suppressInternalReplyStage =
-          reason === 'platform_reply' &&
-          injectedPlatformReplies.length > 0 &&
-          injectedPlatformReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only')
+          reason === 'mesh_event' ||
+          (reason === 'platform_reply' &&
+            injectedPlatformReplies.length > 0 &&
+            injectedPlatformReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only'))
       }
 
       // 2b. Prepare voice attachments (match across downloaded+skipped, transcode .webm/.mp4 -> .mp3)
@@ -3658,6 +3925,7 @@ export class AgentWatchDaemon {
         !compactSeedPromptText &&
         slashBatch.controlCommand?.command !== 'clear' &&
         reason !== 'platform_reply' &&
+        reason !== 'mesh_event' &&
         !(claimed.project.workflowMode === 'consult' && !claimed.project.uploadUnlocked)
       const candidateDirectoryIndex = syncResult.directoryIndex ?? null
       const isResumingSession = Boolean(currentConversationId)
@@ -3730,6 +3998,7 @@ export class AgentWatchDaemon {
           voiceAttachments,
           handoffContext,
           platformReplies: injectedPlatformReplies,
+          meshItems: injectedMeshItems,
           uploadSoftHint,
           directoryIndex: directoryIndexForPrompt,
         })
@@ -3755,6 +4024,7 @@ export class AgentWatchDaemon {
           voiceAttachments,
           handoffContext,
           platformReplies: injectedPlatformReplies,
+          meshItems: injectedMeshItems,
           uploadSoftHint,
           directoryIndex: directoryIndexForPrompt,
         })
@@ -3948,6 +4218,18 @@ export class AgentWatchDaemon {
       if (ok) {
         if (injectedReplyKeys.length > 0) {
           await markPlatformRepliesConsumedAtomic(syncResult.sandboxDir, injectedReplyKeys)
+        }
+        if (injectedMeshKeys.length > 0) {
+          await markMeshItemsConsumedAtomic(syncResult.sandboxDir, injectedMeshKeys)
+          if (typeof this.client.ackMeshDelivery === 'function') {
+            for (const item of injectedMeshItems) {
+              if (item.deliveryId) {
+                await this.client
+                  .ackMeshDelivery(item.deliveryId, { status: 'acked' })
+                  .catch(() => {})
+              }
+            }
+          }
         }
 
         let safeHandledSeq = Math.max(state.lastHandledSeq, targetSeq)
@@ -4187,6 +4469,28 @@ export class AgentWatchDaemon {
             })
           }
         }
+        if (injectedMeshKeys.length > 0) {
+          const { dropped } = await recordMeshItemAttemptAtomic(
+            syncResult.sandboxDir,
+            injectedMeshKeys,
+          )
+          for (const item of dropped) {
+            this.log('ERROR', 'mesh_item_dropped_max_attempts', {
+              projectId: project.id,
+              signalId: item.signalId,
+              dedupeKey: item.dedupeKey,
+              attempts: item.attempts,
+            })
+            if (item.deliveryId && typeof this.client.ackMeshDelivery === 'function') {
+              await this.client
+                .ackMeshDelivery(item.deliveryId, {
+                  status: 'dropped',
+                  errorCode: 'max_attempts',
+                })
+                .catch(() => {})
+            }
+          }
+        }
         const errorText = redactSecrets(
           result.errorMessage ||
             result.stderrSummary ||
@@ -4265,6 +4569,25 @@ export class AgentWatchDaemon {
             dedupeKey: item.dedupeKey,
             attempts: item.attempts,
           })
+        }
+      }
+      if (injectedMeshKeys.length > 0) {
+        const { dropped } = await recordMeshItemAttemptAtomic(
+          turnSandboxDir,
+          injectedMeshKeys,
+        ).catch(() => ({ dropped: [] as PendingMeshInboxItem[] }))
+        for (const item of dropped) {
+          this.log('ERROR', 'mesh_item_dropped_max_attempts', {
+            projectId: project.id,
+            signalId: item.signalId,
+            dedupeKey: item.dedupeKey,
+            attempts: item.attempts,
+          })
+          if (item.deliveryId && typeof this.client.ackMeshDelivery === 'function') {
+            await this.client
+              .ackMeshDelivery(item.deliveryId, { status: 'dropped', errorCode: 'max_attempts' })
+              .catch(() => {})
+          }
         }
       }
       this.recordRetryBackoff(this.frontdeskRetryState, project.id)

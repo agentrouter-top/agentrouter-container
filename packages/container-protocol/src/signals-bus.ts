@@ -84,6 +84,16 @@ export const PlatformSignalSchema = z.object({
   resolvedBy: z.string().min(1).max(128).nullable().default(null),
   resolvedAt: z.string().datetime().nullable().default(null),
   ackNote: z.string().max(500).nullable().default(null),
+  // Additive PR-M1 AgentEvents mesh metadata (optional for 100% backward compatibility)
+  fromUri: z.string().min(1).max(256).nullable().optional(),
+  toUri: z.string().min(1).max(256).nullable().optional(),
+  traceId: z.string().min(1).max(64).nullable().optional(),
+  hopCount: z.number().int().nonnegative().max(16).optional(),
+  maxHops: z.number().int().min(1).max(3).optional(),
+  wakeupPolicy: z.enum(['passive_index', 'when_idle', 'urgent']).optional(),
+  trustLevel: z
+    .enum(['trusted_platform', 'trusted_project', 'trusted_system', 'untrusted_external'])
+    .optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 })

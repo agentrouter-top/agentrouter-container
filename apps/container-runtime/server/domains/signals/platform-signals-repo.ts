@@ -15,6 +15,8 @@ import {
   type AckPlatformSignalResponse,
   type EmitPlatformSignalResponse,
   type ListPlatformSignalsResponse,
+  type MeshTrustLevel,
+  type MeshWakeupPolicy,
   type PlatformSignal,
   type PlatformSignalActorRole,
   type PlatformSignalSeverity,
@@ -329,6 +331,20 @@ export function mapPlatformSignalRow(row: Record<string, unknown>): PlatformSign
     resolvedBy: row.resolved_by ? String(row.resolved_by) : null,
     resolvedAt: toIsoOrNull(row.resolved_at),
     ackNote: row.ack_note !== null && row.ack_note !== undefined ? String(row.ack_note) : null,
+    fromUri: row.from_uri ? String(row.from_uri) : null,
+    toUri: row.to_uri ? String(row.to_uri) : null,
+    traceId: row.trace_id ? String(row.trace_id) : null,
+    hopCount:
+      row.hop_count !== null && row.hop_count !== undefined ? Number(row.hop_count) : 0,
+    maxHops: row.max_hops !== null && row.max_hops !== undefined ? Number(row.max_hops) : 3,
+    wakeupPolicy: (row.wakeup_policy === 'when_idle' || row.wakeup_policy === 'urgent'
+      ? row.wakeup_policy
+      : 'passive_index') as MeshWakeupPolicy,
+    trustLevel: (row.trust_level === 'trusted_platform' ||
+    row.trust_level === 'trusted_project' ||
+    row.trust_level === 'trusted_system'
+      ? row.trust_level
+      : 'untrusted_external') as MeshTrustLevel,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   }
