@@ -23,6 +23,21 @@ export interface UrlIngestAdapterOptions {
   now?: () => Date
 }
 
+export interface ExtractedUrlMaterial {
+  title: string
+  sourceUrl: string
+  finalUrl: string
+  redirectCount: number
+  upstreamStatus: number
+  extractionStatus: UrlIngestExtractionStatus
+  gateReason: string | null
+  contentKind: ExternalIngestContentKind
+  filename: string
+  mimeType: string
+  payloadBytes: Uint8Array
+  rawSourceHash: string
+}
+
 function buildSafeDocumentFilename(title: string, ext: '.md' | '.pdf', finalUrl: string): string {
   const cleaned = sanitizeSegment(
     title
@@ -64,22 +79,18 @@ export class UrlIngestAdapter implements IngestConnector {
     this.nowFn = options.now ?? (() => new Date())
   }
 
-  async ingestUrl(
-    ownerSubject: string,
-    rawInput: unknown,
-    fetchOverrides?: SsrfFetchOptions,
-  ): Promise<UrlIngestResponse> {
-    const req = UrlIngestRequestSchema.parse(rawInput)
-    const endpoint = await this.ingestService.ensureBuiltInUrlIngestEndpoint(ownerSubject)
-
-    // Pre-verify explicit projectId BEFORE performing any outbound network fetch (prevents SSRF/probe waste)
-    if (req.projectId) {
-      await this.ingestService.store.getProjectOrThrow(req.projectId, ownerSubject)
-    }
-
-    const fetchResult = await ssrfFetch(req.url, {
+  /**
+   * Fetches and extracts an external URL via SSRF-hardened `ssrfFetch` + HTML->Markdown / PDF
+   * passthrough without persisting it directly. Reused by both standalone `ingestUrl()` and
+   * `wechat_ilink` auto-URL chaining so both share one SSRF + extraction pipeline.
+   */
+  async extractUrlMaterial(
+    rawUrl: string,
+    options: { title?: string; fetchOverrides?: SsrfFetchOptions } = {},
+  ): Promise<ExtractedUrlMaterial> {
+    const fetchResult = await ssrfFetch(rawUrl, {
       ...this.defaultFetchOptions,
-      ...fetchOverrides,
+      ...options.fetchOverrides,
     })
 
     const capturedAt = this.nowFn()
@@ -96,7 +107,7 @@ export class UrlIngestAdapter implements IngestConnector {
       fetchResult.statusCode < 300 &&
       fetchResult.baseMimeType === 'application/pdf'
     ) {
-      title = derivePdfTitle(fetchResult.finalUrl, req.title)
+      title = derivePdfTitle(fetchResult.finalUrl, options.title)
       extractionStatus = 'pdf_passthrough'
       contentKind = 'file'
       filename = buildSafeDocumentFilename(title, '.pdf', fetchResult.finalUrl)
@@ -115,7 +126,7 @@ export class UrlIngestAdapter implements IngestConnector {
         finalUrl: fetchResult.finalUrl,
         baseMimeType: fetchResult.baseMimeType,
         headerCharset: fetchResult.charset,
-        titleOverride: req.title,
+        titleOverride: options.title,
         capturedAt,
       })
       title = wrapped.title
@@ -131,7 +142,7 @@ export class UrlIngestAdapter implements IngestConnector {
         finalUrl: fetchResult.finalUrl,
         statusCode: fetchResult.statusCode,
         headerCharset: fetchResult.charset,
-        titleOverride: req.title,
+        titleOverride: options.title,
         capturedAt,
       })
       title = extracted.title
@@ -144,12 +155,46 @@ export class UrlIngestAdapter implements IngestConnector {
     }
 
     const rawSourceHash = createHash('sha256').update(fetchResult.body).digest('hex')
+    return {
+      title,
+      sourceUrl: fetchResult.sourceUrl,
+      finalUrl: fetchResult.finalUrl,
+      redirectCount: fetchResult.redirectCount,
+      upstreamStatus: fetchResult.statusCode,
+      extractionStatus,
+      gateReason,
+      contentKind,
+      filename,
+      mimeType,
+      payloadBytes,
+      rawSourceHash,
+    }
+  }
+
+  async ingestUrl(
+    ownerSubject: string,
+    rawInput: unknown,
+    fetchOverrides?: SsrfFetchOptions,
+  ): Promise<UrlIngestResponse> {
+    const req = UrlIngestRequestSchema.parse(rawInput)
+    const endpoint = await this.ingestService.ensureBuiltInUrlIngestEndpoint(ownerSubject)
+
+    // Pre-verify explicit projectId BEFORE performing any outbound network fetch (prevents SSRF/probe waste)
+    if (req.projectId) {
+      await this.ingestService.store.getProjectOrThrow(req.projectId, ownerSubject)
+    }
+
+    const mat = await this.extractUrlMaterial(req.url, {
+      title: req.title,
+      fetchOverrides,
+    })
+
     // Unique external_msg_id per (finalUrl, targetProject, rawSourceHash) so re-ingesting an
     // unchanged URL into the same target deduplicates cleanly even across different minutes,
     // while updated page content or archival into a different project creates a fresh item.
     const targetScopeKey = req.projectId ?? endpoint.defaultProjectId ?? 'personal_space'
     const externalMsgId = `url:${createHash('sha256')
-      .update(`${fetchResult.finalUrl}\0${targetScopeKey}\0${rawSourceHash}`)
+      .update(`${mat.finalUrl}\0${targetScopeKey}\0${mat.rawSourceHash}`)
       .digest('hex')
       .slice(0, 32)}`
 
@@ -157,21 +202,21 @@ export class UrlIngestAdapter implements IngestConnector {
       endpointId: endpoint.id,
       ownerSubject,
       externalMsgId,
-      contentKind,
-      filename,
-      mimeType,
-      data: payloadBytes,
+      contentKind: mat.contentKind,
+      filename: mat.filename,
+      mimeType: mat.mimeType,
+      data: mat.payloadBytes,
       explicitProjectId: req.projectId,
       flushImmediately: true,
       wakeupPolicyOverride: req.wakeupPolicy,
       dedupeWithinHours: this.dedupeWithinHours,
       rawMeta: {
-        sourceUrl: fetchResult.sourceUrl,
-        finalUrl: fetchResult.finalUrl,
-        redirectCount: fetchResult.redirectCount,
-        upstreamStatus: fetchResult.statusCode,
-        extractionStatus,
-        ...(gateReason ? { gateReason } : {}),
+        sourceUrl: mat.sourceUrl,
+        finalUrl: mat.finalUrl,
+        redirectCount: mat.redirectCount,
+        upstreamStatus: mat.upstreamStatus,
+        extractionStatus: mat.extractionStatus,
+        ...(mat.gateReason ? { gateReason: mat.gateReason } : {}),
       },
     })
 
@@ -188,10 +233,10 @@ export class UrlIngestAdapter implements IngestConnector {
       targetProjectId: enqueued.targetProjectId,
       archivedFileId: enqueued.archivedFileId,
       archivedPath: enqueued.archivedPath,
-      title,
-      sourceUrl: fetchResult.sourceUrl,
-      finalUrl: fetchResult.finalUrl,
-      extractionStatus,
+      title: mat.title,
+      sourceUrl: mat.sourceUrl,
+      finalUrl: mat.finalUrl,
+      extractionStatus: mat.extractionStatus,
       bytes: enqueued.bytes,
       sha256: enqueued.sha256,
       meshSignalId: enqueued.meshSignalId,

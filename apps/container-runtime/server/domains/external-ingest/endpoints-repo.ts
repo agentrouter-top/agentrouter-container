@@ -343,6 +343,11 @@ export class ExternalEndpointsRepo {
         : existing.defaultTargetUri
 
     const nextStatus = body.status ?? existing.status
+    if (nextStatus === 'revoked') {
+      await this.revokeEndpoint(ownerSubject, endpointId)
+      const revokedRec = await this.getEndpointRecordOrThrow(ownerSubject, endpointId)
+      return mapExternalEndpointSummary(revokedRec)
+    }
     if (
       existing.kind !== 'url_ingest' &&
       nextStatus === 'active' &&
@@ -357,6 +362,15 @@ export class ExternalEndpointsRepo {
     const clearLease = nextStatus === 'paused'
     if (clearLease) {
       this.leaseManager.revokeLocalPoller(endpointId, 'endpoint_paused')
+      const connector = this.getConnector(existing.kind)
+      if (connector?.onLeaseRelease && existing.encryptedCredentialsJson) {
+        try {
+          const creds = this.decryptEndpointCredentials(existing)
+          await connector.onLeaseRelease(existing, creds)
+        } catch {
+          // best-effort remote presence pause
+        }
+      }
     }
 
     const res = await this.pool.query(
@@ -387,7 +401,11 @@ export class ExternalEndpointsRepo {
         this.nowFn().toISOString(),
       ],
     )
-    return mapExternalEndpointSummary(mapExternalEndpointRecord(res.rows[0]!))
+    const updated = mapExternalEndpointSummary(mapExternalEndpointRecord(res.rows[0]!))
+    if (nextStatus === 'active' && existing.status !== 'active') {
+      void this.leaseManager.scanAndSpawnOnce().catch(() => {})
+    }
+    return updated
   }
 
   /** Atomically revokes an endpoint and wipes encrypted credentials, cursor state, and poller lease. */
@@ -429,6 +447,147 @@ export class ExternalEndpointsRepo {
       ownerSubject: endpoint.ownerSubject,
       kind: endpoint.kind,
     })
+  }
+
+  /** Returns decrypted active `bot_token` values for `local_token_list` during QR bootstrap. */
+  async listDecryptedWechatBotTokens(ownerSubject: string): Promise<string[]> {
+    await ensureExternalIngestSchema(this.pool)
+    const res = await this.pool.query(
+      `SELECT * FROM external_endpoints
+       WHERE owner_subject = $1 AND kind = 'wechat_ilink' AND status IN ('active', 'paused')
+       ORDER BY updated_at DESC
+       LIMIT 4`,
+      [ownerSubject],
+    )
+    const tokens: string[] = []
+    for (const row of res.rows) {
+      const rec = mapExternalEndpointRecord(row)
+      if (!rec.encryptedCredentialsJson) continue
+      try {
+        const creds = this.decryptEndpointCredentials(rec)
+        const tok = typeof creds?.bot_token === 'string' ? creds.bot_token.trim() : ''
+        if (tok && !tokens.includes(tok)) tokens.push(tok)
+      } catch {
+        // ignore undecryptable legacy/rotated records during QR start
+      }
+    }
+    return tokens
+  }
+
+  async findLatestActiveWechatEndpoint(ownerSubject: string): Promise<ExternalEndpointRecord | null> {
+    await ensureExternalIngestSchema(this.pool)
+    const res = await this.pool.query(
+      `SELECT * FROM external_endpoints
+       WHERE owner_subject = $1 AND kind = 'wechat_ilink' AND status = 'active'
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+      [ownerSubject],
+    )
+    return res.rows[0] ? mapExternalEndpointRecord(res.rows[0]) : null
+  }
+
+  /**
+   * Upserts the tenant's `wechat_ilink` endpoint upon QR confirmation:
+   * - Re-binding an existing non-revoked WeChat endpoint (e.g. `reauth_required` / `paused` / `active`)
+   *   aborts any running poller, replaces encrypted credentials atomically, and restores `status = 'active'`.
+   * - Otherwise creates a new active `wechat_ilink` endpoint respecting `MAX_ENDPOINTS_PER_TENANT`.
+   * - Fail-closed `503` if credential vault is unconfigured.
+   */
+  async upsertWechatIlinkEndpoint(input: {
+    ownerSubject: string
+    displayName: string
+    defaultProjectId: string | null
+    wakeupPolicy: 'passive_index' | 'when_idle'
+    debounceWindowMs: number
+    credentials: {
+      bot_token: string
+      ilink_bot_id: string
+      baseurl: string
+      ilink_user_id: string
+      cdn_baseurl: string
+    }
+  }): Promise<ExternalEndpointSummary> {
+    await ensureExternalIngestSchema(this.pool)
+    if (input.defaultProjectId) {
+      await this.verifyOwnedProject(input.ownerSubject, input.defaultProjectId)
+    }
+
+    const existingRes = await this.pool.query(
+      `SELECT * FROM external_endpoints
+       WHERE owner_subject = $1 AND kind = 'wechat_ilink' AND status <> 'revoked'
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+      [input.ownerSubject],
+    )
+
+    const nowIso = this.nowFn().toISOString()
+    const nonSecretMeta: Record<string, unknown> = {
+      ...(input.credentials.ilink_bot_id ? { ilinkBotId: input.credentials.ilink_bot_id } : {}),
+      boundAt: nowIso,
+    }
+
+    if (existingRes.rows[0]) {
+      const existing = mapExternalEndpointRecord(existingRes.rows[0])
+      this.leaseManager.revokeLocalPoller(existing.id, 'wechat_rebound')
+
+      const encrypted = this.vault.encryptEndpointCredentials(input.credentials, {
+        endpointId: existing.id,
+        ownerSubject: input.ownerSubject,
+        kind: 'wechat_ilink',
+      })
+      const sameBot =
+        Boolean(input.credentials.ilink_bot_id) &&
+        existing.config?.ilinkBotId === input.credentials.ilink_bot_id
+      const mergedConfig = { ...existing.config, ...nonSecretMeta }
+      const nextDefaultProjectId =
+        input.defaultProjectId !== null ? input.defaultProjectId : existing.defaultProjectId
+
+      const updRes = await this.pool.query(
+        `UPDATE external_endpoints
+         SET display_name = $3,
+             status = 'active',
+             encrypted_credentials_json = $4,
+             config_json = $5::jsonb,
+             default_project_id = $6,
+             wakeup_policy = $7,
+             debounce_window_ms = $8,
+             cursor_state_json = CASE WHEN $9::boolean THEN cursor_state_json ELSE '{}'::jsonb END,
+             lease_owner = NULL,
+             lease_expires_at = NULL,
+             last_error_code = NULL,
+             last_error_at = NULL,
+             updated_at = $10::timestamptz
+         WHERE id = $1 AND owner_subject = $2
+         RETURNING *`,
+        [
+          existing.id,
+          input.ownerSubject,
+          input.displayName || existing.displayName,
+          encrypted,
+          JSON.stringify(mergedConfig),
+          nextDefaultProjectId,
+          input.wakeupPolicy,
+          input.debounceWindowMs,
+          sameBot,
+          nowIso,
+        ],
+      )
+      return mapExternalEndpointSummary(mapExternalEndpointRecord(updRes.rows[0]!))
+    }
+
+    return this.createEndpoint(
+      input.ownerSubject,
+      {
+        kind: 'wechat_ilink',
+        displayName: input.displayName || '微信收件助手',
+        status: 'active',
+        defaultProjectId: input.defaultProjectId,
+        wakeupPolicy: input.wakeupPolicy,
+        debounceWindowMs: input.debounceWindowMs,
+        config: nonSecretMeta,
+      },
+      input.credentials,
+    )
   }
 
   async listBatches(

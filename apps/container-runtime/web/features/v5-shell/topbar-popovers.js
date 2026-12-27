@@ -13,6 +13,7 @@ import {
 import { renderAccountPopoverInto } from './account-popover.js'
 import { createChangelogModalController } from './changelog-modal.js'
 import { createUpdatePillController } from './update-pill.js'
+import { createWechatBindModalController } from './wechat-bind-modal.js'
 import {
   clearEl,
   createBellSvg,
@@ -82,6 +83,7 @@ export function createTopbarPopoversController({
   let hasExplicitCommsUnread = false
   let lastTopbarSig = ''
   let lastUpdateSig = ''
+  let wechatEndpoint = null
 
   const changelogModal = createChangelogModalController({
     doc,
@@ -98,9 +100,32 @@ export function createTopbarPopoversController({
     },
   })
 
+  const wechatBindModal = createWechatBindModalController({
+    doc,
+    win,
+    fetchImpl,
+    onShowToast,
+    onOpenIdentityDialog,
+    onStatusChange: (nextEp) => {
+      wechatEndpoint = nextEp || null
+      if (accountOpen) renderAccountPopover()
+    },
+  })
+
   function openChangelogModal(openOpts = {}) {
     closePopovers()
     return changelogModal.open(openOpts)
+  }
+
+  function openWechatBindModal(openOpts = {}) {
+    closePopovers()
+    return wechatBindModal.open(openOpts)
+  }
+
+  function maybeRefreshWechatStatus() {
+    if (!state.me?.authenticated || state.me?.isGuest) return
+    if (typeof fetchImpl !== 'function' && typeof getWin()?.fetch !== 'function') return
+    void wechatBindModal.refreshStatus().catch(() => {})
   }
 
   const updatePill = createUpdatePillController({
@@ -268,6 +293,10 @@ export function createTopbarPopoversController({
 
   function handleOpenChangelogEvent(evt) {
     void openChangelogModal(evt?.detail || {})
+  }
+
+  function handleOpenWechatBindEvent(evt) {
+    void openWechatBindModal(evt?.detail || {})
   }
 
   function handleCommsUnreadEvent(evt) {
@@ -438,6 +467,7 @@ export function createTopbarPopoversController({
           e.stopPropagation?.()
           notifyOpen = false
           accountOpen = !accountOpen
+          if (accountOpen) maybeRefreshWechatStatus()
           renderTopbar()
           renderNotifyPopover()
           renderAccountPopover()
@@ -553,10 +583,12 @@ export function createTopbarPopoversController({
     renderAccountPopoverInto(host, {
       doc,
       commerceKit,
+      wechatEndpoint,
       onClose: closePopovers,
       onOpenIdentityDialog,
       onOpenBillingModal,
       onOpenAccountDrawer,
+      onOpenWechatBindModal: (openOpts) => void openWechatBindModal(openOpts),
       onOpenChangelogModal: (openOpts) => void openChangelogModal(openOpts),
       onSignOut,
     })
@@ -674,6 +706,7 @@ export function createTopbarPopoversController({
     getWin()?.addEventListener?.('xuzhang:cross-project-notify', handleCrossNotifyEvent)
     getWin()?.addEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
     getWin()?.addEventListener?.('xuzhang:open-changelog-modal', handleOpenChangelogEvent)
+    getWin()?.addEventListener?.('xuzhang:open-wechat-bind-modal', handleOpenWechatBindEvent)
     getWin()?.addEventListener?.('xuzhang:comms-unread-change', handleCommsUnreadEvent)
   }
 
@@ -683,6 +716,7 @@ export function createTopbarPopoversController({
     getWin()?.removeEventListener?.('xuzhang:cross-project-notify', handleCrossNotifyEvent)
     getWin()?.removeEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
     getWin()?.removeEventListener?.('xuzhang:open-changelog-modal', handleOpenChangelogEvent)
+    getWin()?.removeEventListener?.('xuzhang:open-wechat-bind-modal', handleOpenWechatBindEvent)
     getWin()?.removeEventListener?.('xuzhang:comms-unread-change', handleCommsUnreadEvent)
     clearToastTimer()
   }
@@ -697,7 +731,7 @@ export function createTopbarPopoversController({
     bind,
     unbind,
     sync,
-    openAccountPopover: () => { notifyOpen = false; accountOpen = true; sync() },
+    openAccountPopover: () => { notifyOpen = false; accountOpen = true; maybeRefreshWechatStatus(); sync() },
     openNotifyPopover: () => { accountOpen = false; notifyOpen = true; sync() },
     closePopovers,
     showCrossProjectToast,
@@ -722,8 +756,11 @@ export function createTopbarPopoversController({
     openChangelogModal,
     closeChangelogModal: () => changelogModal.close(),
     changelogModal,
+    openWechatBindModal,
+    closeWechatBindModal: () => wechatBindModal.close(),
+    wechatBindModal,
     isAccountOpen: () => accountOpen,
     isNotifyOpen: () => notifyOpen,
-    destroy: () => { unbind(); updatePill.destroy(); changelogModal.destroy(); closePopovers(); dismissCrossToast() },
+    destroy: () => { unbind(); updatePill.destroy(); changelogModal.destroy(); wechatBindModal.destroy(); closePopovers(); dismissCrossToast() },
   }
 }
