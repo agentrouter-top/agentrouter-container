@@ -131,11 +131,24 @@ export function ensureExternalIngestSchema(pool: Pool): Promise<void> {
   const existing = externalIngestSchemaInitCache.get(pool)
   if (existing) return existing
 
-  const initPromise = withTransaction(pool, async (client) => {
-    for (const sql of EXTERNAL_INGEST_SCHEMA_STATEMENTS) {
-      await client.query(sql)
+  const initPromise = (async () => {
+    const probe = await pool
+      .query(
+        `SELECT column_default FROM information_schema.columns
+         WHERE table_name = 'external_endpoints' AND column_name = 'debounce_window_ms'
+         LIMIT 1`,
+      )
+      .catch(() => null)
+    const def = probe?.rows[0]?.column_default
+    if (typeof def === 'string' && def.includes('5000')) {
+      return
     }
-  }).catch((err) => {
+    await withTransaction(pool, async (client) => {
+      for (const sql of EXTERNAL_INGEST_SCHEMA_STATEMENTS) {
+        await client.query(sql)
+      }
+    })
+  })().catch((err) => {
     externalIngestSchemaInitCache.delete(pool)
     throw err
   })

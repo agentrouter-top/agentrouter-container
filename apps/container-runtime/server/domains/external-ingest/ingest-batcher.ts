@@ -547,6 +547,16 @@ export class ExternalIngestService {
     const nowIso = now.toISOString()
     const staleFlushingCutoffIso = new Date(now.getTime() - this.staleFlushingMs).toISOString()
 
+    // Fast read-only probe avoids opening idle `BEGIN ... FOR UPDATE` transactions when no batch is due
+    const hasDueRes = await this.pool.query(
+      `SELECT 1 FROM external_ingest_batches
+       WHERE (status = 'collecting' AND flush_after_at <= $1::timestamptz)
+          OR (status = 'flushing' AND updated_at <= $2::timestamptz)
+       LIMIT 1`,
+      [nowIso, staleFlushingCutoffIso],
+    )
+    if (hasDueRes.rows.length === 0) return []
+
     const claimedIds = await withTransaction(this.pool, async (client) => {
       const dueRes = await client.query(
         `SELECT id FROM external_ingest_batches
