@@ -15,11 +15,24 @@ export type WorkerQuotaState = z.infer<typeof WorkerQuotaStateSchema>
 export const LANE_QUOTA_POLICY_SOURCES = [
   'account_override',
   'env_override',
+  'active_plan_snapshot',
   'recipe_default',
   'platform_default',
 ] as const
 export const LaneQuotaPolicySourceSchema = z.enum(LANE_QUOTA_POLICY_SOURCES)
 export type LaneQuotaPolicySource = z.infer<typeof LaneQuotaPolicySourceSchema>
+
+export const AGY_EFFORT_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export const AgyEffortLevelSchema = z.enum(AGY_EFFORT_LEVELS)
+export type AgyEffortLevel = z.infer<typeof AgyEffortLevelSchema>
+
+export const RESERVE_EFFORT_STRATEGIES = [
+  'cli_flag_respawn',
+  'prompt_only_no_respawn',
+  'disabled',
+] as const
+export const ReserveEffortStrategySchema = z.enum(RESERVE_EFFORT_STRATEGIES)
+export type ReserveEffortStrategy = z.infer<typeof ReserveEffortStrategySchema>
 
 export const LANE_CLASSES = ['protected', 'gated', 'unrestricted'] as const
 export const LaneClassSchema = z.enum(LANE_CLASSES)
@@ -46,55 +59,73 @@ export const LaneQuotaMessagesSchema = z.object({
   inlineBalanceBreakdownTemplate: z.string().trim().min(1).max(300).optional(),
   /** Custom anti-bypass reminder injected into protected-lane prompt while gated lanes are paused. */
   frontdeskAntiBypassNote: z.string().trim().min(1).max(800).optional(),
+  /** Tail-appended consultative upgrade advisor guidance injected only inside current turn notice (never system prompt prefix). */
+  frontdeskUpgradeAdvisorNote: z.string().trim().min(1).max(1000).optional(),
 })
 export type LaneQuotaMessages = z.infer<typeof LaneQuotaMessagesSchema>
 
+const LaneQuotaPolicyBaseShape = {
+  enabled: z.boolean().default(true),
+  /**
+   * - 'fixed' (recommended default): constant target reserveCredits (rock-steady floor that never
+   *   shrinks as gated lanes spend).
+   * - 'percent_clamped': clamp(floor(balance * reservePercentBps / 10000), reserveMinCredits, reserveMaxCredits),
+   *   always enforcing reserveMinCredits as an inviolable floor.
+   */
+  reserveMode: LaneQuotaReserveModeSchema.default('fixed'),
+  /** Wallet reserve target when reserveMode === 'fixed' (integer credits; ¥1.00 = 100 credits). */
+  reserveCredits: z.number().int().nonnegative().default(1000),
+  /** Optional organization-wallet reserve override when reserveMode === 'fixed' (defaults to reserveCredits). */
+  orgReserveCredits: z.number().int().nonnegative().optional(),
+  /** Basis points used when reserveMode === 'percent_clamped' (1000 = 10%, max 5000 = 50%). */
+  reservePercentBps: z.number().int().min(0).max(5000).default(1000),
+  /** Minimum credit floor when reserveMode === 'percent_clamped'. */
+  reserveMinCredits: z.number().int().nonnegative().default(500),
+  /** Maximum credit cap when reserveMode === 'percent_clamped'. */
+  reserveMaxCredits: z.number().int().nonnegative().default(1000),
+
+  /** Constant-denominator token-pool reserve (Monthly Pass / Included / Hard Cap / Org Member / Daily Cap). */
+  tokenPoolReservePctBps: z.number().int().min(0).max(5000).default(1500),
+  tokenPoolReserveFloor: z.number().int().nonnegative().default(30_000),
+  tokenPoolReserveCap: z.number().int().nonnegative().default(300_000),
+
+  /** Lanes permitted to draw down through the protected floor (default: ['frontdesk']). */
+  protectedLanes: z.array(z.string().trim().min(1).max(64)).min(1).max(16).default(['frontdesk']),
+  /** Lanes cleanly gated once spendable balance reaches protected floor (default: ['worker', 'meeting_asr']). */
+  gatedLanes: z.array(z.string().trim().min(1).max(64)).max(16).default(['worker', 'meeting_asr']),
+
+  /** Optional extensible per-lane daily billable-token fair-use caps (empty = disabled, 0 SQL overhead). */
+  perLaneFairUseDailyCaps: z
+    .record(z.string().trim().min(1).max(64), z.number().int().nonnegative())
+    .default({}),
+
+  /** Concurrent dispatch soft-lease parameters (prevents parallel worker stampedes). */
+  workerLeaseCredits: z.number().int().nonnegative().default(200),
+  workerLeaseTokens: z.number().int().nonnegative().default(30_000),
+  workerLeaseTtlSeconds: z.number().int().min(60).max(3600).default(900),
+
+  /** Anti-bypass foreground write cap (bytes; 0 = disabled) while gated lanes are paused (exempts README.md). */
+  protectedLaneMaxWriteBytesWhenGated: z.number().int().nonnegative().default(16_384),
+
+  /** Cache-preserving monotonic step-down effort during `reserve_only` (default STRICTLY 'medium', NEVER 'low'!). */
+  reserveEffortLevel: AgyEffortLevelSchema.nullable().default('medium'),
+  /** Rollout/rollback strategy for applying `reserveEffortLevel` on warm Frontdesk sessions. */
+  reserveEffortApplyStrategy: ReserveEffortStrategySchema.default('cli_flag_respawn'),
+
+  /** App-customizable customer/agent copy (zero hardcoded vertical copy inside core engine). */
+  messages: LaneQuotaMessagesSchema.optional(),
+}
+
+export const PlanLaneQuotaPolicyPatchSchema = z.object(LaneQuotaPolicyBaseShape).partial()
+export type PlanLaneQuotaPolicyPatch = z.infer<typeof PlanLaneQuotaPolicyPatchSchema>
+
 export const LaneQuotaPolicySchema = z
   .object({
-    enabled: z.boolean().default(true),
-    /**
-     * - 'fixed' (recommended default): constant target reserveCredits (rock-steady floor that never
-     *   shrinks as gated lanes spend).
-     * - 'percent_clamped': clamp(floor(balance * reservePercentBps / 10000), reserveMinCredits, reserveMaxCredits),
-     *   always enforcing reserveMinCredits as an inviolable floor.
-     */
-    reserveMode: LaneQuotaReserveModeSchema.default('fixed'),
-    /** Wallet reserve target when reserveMode === 'fixed' (integer credits; ¥1.00 = 100 credits). */
-    reserveCredits: z.number().int().nonnegative().default(1000),
-    /** Optional organization-wallet reserve override when reserveMode === 'fixed' (defaults to reserveCredits). */
-    orgReserveCredits: z.number().int().nonnegative().optional(),
-    /** Basis points used when reserveMode === 'percent_clamped' (1000 = 10%, max 5000 = 50%). */
-    reservePercentBps: z.number().int().min(0).max(5000).default(1000),
-    /** Minimum credit floor when reserveMode === 'percent_clamped'. */
-    reserveMinCredits: z.number().int().nonnegative().default(500),
-    /** Maximum credit cap when reserveMode === 'percent_clamped'. */
-    reserveMaxCredits: z.number().int().nonnegative().default(1000),
-
-    /** Constant-denominator token-pool reserve (Monthly Pass / Included / Hard Cap / Org Member / Daily Cap). */
-    tokenPoolReservePctBps: z.number().int().min(0).max(5000).default(1500),
-    tokenPoolReserveFloor: z.number().int().nonnegative().default(30_000),
-    tokenPoolReserveCap: z.number().int().nonnegative().default(300_000),
-
-    /** Lanes permitted to draw down through the protected floor (default: ['frontdesk']). */
-    protectedLanes: z.array(z.string().trim().min(1).max(64)).min(1).max(16).default(['frontdesk']),
-    /** Lanes cleanly gated once spendable balance reaches protected floor (default: ['worker', 'meeting_asr']). */
-    gatedLanes: z.array(z.string().trim().min(1).max(64)).max(16).default(['worker', 'meeting_asr']),
-
-    /** Optional extensible per-lane daily billable-token fair-use caps (empty = disabled, 0 SQL overhead). */
-    perLaneFairUseDailyCaps: z
-      .record(z.string().trim().min(1).max(64), z.number().int().nonnegative())
-      .default({}),
-
-    /** Concurrent dispatch soft-lease parameters (prevents parallel worker stampedes). */
-    workerLeaseCredits: z.number().int().nonnegative().default(200),
-    workerLeaseTokens: z.number().int().nonnegative().default(30_000),
-    workerLeaseTtlSeconds: z.number().int().min(60).max(3600).default(900),
-
-    /** Anti-bypass foreground write cap (bytes; 0 = disabled) while gated lanes are paused (exempts README.md). */
-    protectedLaneMaxWriteBytesWhenGated: z.number().int().nonnegative().default(16_384),
-
-    /** App-customizable customer/agent copy (zero hardcoded vertical copy inside core engine). */
-    messages: LaneQuotaMessagesSchema.optional(),
+    ...LaneQuotaPolicyBaseShape,
+    /** Optional per-plan fine-grained Frontdesk Reserve + Worker Taste Pool overrides keyed by planId. */
+    planLanePolicies: z
+      .record(z.string().trim().min(1).max(64), PlanLaneQuotaPolicyPatchSchema)
+      .optional(),
   })
   .superRefine((val, ctx) => {
     if (val.reserveMaxCredits < val.reserveMinCredits) {
@@ -124,6 +155,8 @@ export const DEFAULT_LANE_QUOTA_MESSAGES = Object.freeze({
     '专才推进可用 ¥{workerSpendableYuan} · 主顾问常驻保护 ¥{protectedFloorYuan}（防后台任务用尽余额导致无法对话）',
   frontdeskAntiBypassNote:
     'Do NOT ghostwrite full multi-chapter deliverables, lengthy full drafts, or bulk rewrites in foreground chat or via large container_space_write calls to bypass paused background specialists. Q&A, concise analysis, outlines, README updates, and targeted light edits remain completely welcome.',
+  frontdeskUpgradeAdvisorNote:
+    "While background specialist drafting is paused at the protected dialogue floor, you remain the customer's trusted primary business advisor AND consultative upgrade guide. Answer their questions thoroughly from existing files, help them inspect or refine plans, and when they express interest in continuing full generation or unlocking expert-panel collaboration, concisely explain their current remaining allowance and recommend the best-fit next tier cleanly—without pushy sales language or exposing internal billing mechanics.",
 })
 
 export const DEFAULT_LANE_QUOTA_POLICY: LaneQuotaPolicy = LaneQuotaPolicySchema.parse({})
@@ -157,11 +190,14 @@ export const LaneQuotaPolicyMetaSchema = z.object({
   reserveMaxCredits: z.number().int().nonnegative(),
   protectedLanes: z.array(z.string()),
   gatedLanes: z.array(z.string()),
+  reserveEffortLevel: AgyEffortLevelSchema.nullable().default('medium'),
+  reserveEffortApplyStrategy: ReserveEffortStrategySchema.default('cli_flag_respawn'),
   messages: z.object({
     workerReserveProtected: z.string(),
     workerPoolExhausted: z.string(),
     inlineBalanceBreakdownTemplate: z.string(),
     frontdeskAntiBypassNote: z.string(),
+    frontdeskUpgradeAdvisorNote: z.string(),
   }),
 })
 export type LaneQuotaPolicyMeta = z.infer<typeof LaneQuotaPolicyMetaSchema>
@@ -241,6 +277,21 @@ export interface LaneQuotaAccountSnapshot {
   perLaneDailyTokensUsed?: Record<string, number>
   /** Optional per-lane cumulative totals for summary rendering */
   perLaneUsage?: Record<string, LaneUsageMetrics>
+  /** Optional normalized multi-tier quota pools (Trial / App / Platform Universal) from BillingSnapshot */
+  pools?: ReadonlyArray<{
+    poolId: string
+    planKind: string
+    unit: 'points' | 'billable_tokens'
+    totalAmount: number
+    usedAmount: number
+    remainingAmount: number
+    dailyAppCapPoints?: number | null
+    dailyAppUsedPoints?: number
+    softSpillOnLimit?: boolean
+    workerPoolCapAmount?: number | null
+    workerPoolUsedAmount?: number
+    workerFrozenReason?: string | null
+  }>
 }
 
 export function resolveLaneQuotaMessages(policy: LaneQuotaPolicy): {
@@ -248,6 +299,7 @@ export function resolveLaneQuotaMessages(policy: LaneQuotaPolicy): {
   workerPoolExhausted: string
   inlineBalanceBreakdownTemplate: string
   frontdeskAntiBypassNote: string
+  frontdeskUpgradeAdvisorNote: string
 } {
   return {
     workerReserveProtected:
@@ -259,6 +311,9 @@ export function resolveLaneQuotaMessages(policy: LaneQuotaPolicy): {
       DEFAULT_LANE_QUOTA_MESSAGES.inlineBalanceBreakdownTemplate,
     frontdeskAntiBypassNote:
       policy.messages?.frontdeskAntiBypassNote ?? DEFAULT_LANE_QUOTA_MESSAGES.frontdeskAntiBypassNote,
+    frontdeskUpgradeAdvisorNote:
+      policy.messages?.frontdeskUpgradeAdvisorNote ??
+      DEFAULT_LANE_QUOTA_MESSAGES.frontdeskUpgradeAdvisorNote,
   }
 }
 
@@ -454,6 +509,64 @@ export function evaluateLaneQuota(
   }
 
   // 5. Spendable funding sources (any ONE available => ALLOW)
+  // Layer 0 (Unified Plan Pools): Trial / App-Scoped / Platform-Universal pools with worker-cap & anti-farming freeze awareness
+  if (Array.isArray(snapshot.pools) && snapshot.pools.length > 0) {
+    let anyPoolWorkerSpendable = false
+    let trialWorkerFrozen = false
+    let anyPoolWorkerCapped = false
+    for (const pool of snapshot.pools) {
+      const rem = clampNonNegInt(pool.remainingAmount)
+      if (rem <= 0) continue
+      if (pool.workerFrozenReason) {
+        trialWorkerFrozen = true
+        continue
+      }
+      let gatedAllowance = rem
+      if (pool.workerPoolCapAmount !== null && pool.workerPoolCapAmount !== undefined) {
+        const capRem = Math.max(
+          0,
+          clampNonNegInt(pool.workerPoolCapAmount) - clampNonNegInt(pool.workerPoolUsedAmount),
+        )
+        if (capRem <= 0) {
+          anyPoolWorkerCapped = true
+        }
+        gatedAllowance = Math.min(gatedAllowance, capRem)
+      } else if (pool.unit === 'billable_tokens') {
+        const reserve = computeTokenPoolReserveTarget(pool.totalAmount, policy)
+        gatedAllowance = Math.max(0, gatedAllowance - reserve)
+      }
+      if (pool.dailyAppCapPoints !== null && pool.dailyAppCapPoints !== undefined) {
+        const dailyRem = Math.max(
+          0,
+          clampNonNegInt(pool.dailyAppCapPoints) - clampNonNegInt(pool.dailyAppUsedPoints),
+        )
+        gatedAllowance = Math.min(gatedAllowance, dailyRem)
+      }
+      if (gatedAllowance > 0) {
+        anyPoolWorkerSpendable = true
+        break
+      }
+    }
+    if (anyPoolWorkerSpendable) {
+      return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_quota_pool' }
+    }
+    // If a trial/plan pool froze or capped workers and there is no paid wallet spendable above reserve,
+    // cleanly gate workers to reserve_only without falling through to legacy monthlyPassTokensTotal!
+    const paidWalletFallback =
+      snapshot.overageMode === 'metered_overage' &&
+      clampNonNegInt(snapshot.workerArrearsCredits) === 0 &&
+      workerSpendableCredits >= clampNonNegInt(snapshot.minCreditsToContinue) &&
+      workerSpendableCredits > 0
+    if ((trialWorkerFrozen || anyPoolWorkerCapped) && !paidWalletFallback) {
+      return {
+        ...baseFields,
+        allowed: false,
+        state: 'reserve_only',
+        reason: trialWorkerFrozen ? 'trial_worker_frozen' : 'worker_pool_cap_reached',
+        customerMessage: messages.workerReserveProtected,
+      }
+    }
+  }
   // Layer 1: Active Monthly Pass (immediately unblocks workers even if prior PAYG workerArrearsCredits > 0)
   if (workerSpendablePassTokens > 0) {
     return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_monthly_pass' }
@@ -575,6 +688,8 @@ export function buildLaneQuotaSummary(
       reserveMaxCredits: policy.reserveMaxCredits,
       protectedLanes: [...policy.protectedLanes],
       gatedLanes: [...policy.gatedLanes],
+      reserveEffortLevel: policy.reserveEffortLevel ?? 'medium',
+      reserveEffortApplyStrategy: policy.reserveEffortApplyStrategy ?? 'cli_flag_respawn',
       messages,
     },
   }

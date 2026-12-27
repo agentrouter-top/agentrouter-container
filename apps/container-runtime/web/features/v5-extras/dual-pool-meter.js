@@ -1,7 +1,7 @@
 // Pure Porcelain Dual-Pool Balance Meter, Per-Project Lane Attribution & CSV Helper (`U1` 880x640px Δ0px).
 // Strictly safe DOM `h(...)` builders only: zero raw HTML injection, zero blur filters, zero native confirm dialogs.
 
-import { h } from './dom-utils.js'
+import { h, svgEl } from './dom-utils.js'
 
 export const DEFAULT_INLINE_BREAKDOWN_TEMPLATE =
   '专才推进可用 ¥{workerSpendableYuan} · 主顾问常驻保护 ¥{protectedFloorYuan}（防后台任务用尽余额导致无法对话）'
@@ -266,4 +266,139 @@ export function buildProjectCsvWithLanes(proj, creditsPerYuan, statusLabel, sani
     fdTokens, wkTokens, formatCnyCredits(fdCredits, creditsPerYuan), formatCnyCredits(wkCredits, creditsPerYuan),
   ]
   return `\uFEFF${headers.map(sanitizeCsvCell).join(',')}\n${values.map(sanitizeCsvCell).join(',')}\n`
+}
+
+export const STATUS_LABELS_ZH = Object.freeze({
+  open: '进行中', in_progress: '协作中', awaiting_customer: '待确认',
+  delivered: '已交付', completed: '已完成', archived: '已归档', cancelled: '已取消',
+})
+
+export function formatTokensCompact(n) {
+  return formatTokensShort(n)
+}
+
+export function formatUpdatedShort(iso) {
+  if (!iso) return '—'
+  const s = String(iso)
+  return s.length >= 16 ? `${s.slice(5, 10)} ${s.slice(11, 16)}` : s.slice(0, 10)
+}
+
+export function computeCacheHitPct(inputTokens, cacheReadTokens) {
+  const denom = Math.max(0, inputTokens) + Math.max(0, cacheReadTokens)
+  return denom <= 0 ? 0 : Math.round((Math.max(0, cacheReadTokens) / denom) * 100)
+}
+
+export function normalizeProjectUsageRows(rows) {
+  if (!Array.isArray(rows)) return []
+  return rows
+    .filter((r) => r && typeof r === 'object' && r.projectId)
+    .map((r) => ({
+      projectId: String(r.projectId),
+      title: String(r.title || '未命名工程'),
+      status: String(r.status || 'open'),
+      turnCount: nonNegInt(r.turnCount),
+      inputTokens: nonNegInt(r.inputTokens),
+      cacheReadTokens: nonNegInt(r.cacheReadTokens),
+      outputTokens: nonNegInt(r.outputTokens),
+      billableTokens: nonNegInt(r.billableTokens),
+      chargedCredits: nonNegInt(r.chargedCredits),
+      frontdeskBillableTokens: nonNegInt(r.frontdeskBillableTokens),
+      workerBillableTokens: nonNegInt(r.workerBillableTokens),
+      frontdeskCreditsCharged: nonNegInt(r.frontdeskCreditsCharged),
+      workerCreditsCharged: nonNegInt(r.workerCreditsCharged),
+      workerArrearsCredits: nonNegInt(r.workerArrearsCredits),
+      workerQuotaState: String(r.workerQuotaState || 'available'),
+      usageByLane: normalizeUsageByLane(r.usageByLane),
+      updatedAt: String(r.updatedAt || ''),
+    }))
+}
+
+function createLedgerChevronSvg(docOverride) {
+  return svgEl('svg', {
+    width: '11', height: '11', viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor',
+    'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+  }, [svgEl('path', { d: 'M4.2 2.5 7.8 6l-3.6 3.5' }, [], docOverride)], docOverride)
+}
+
+export function buildProjectLedgerRowNode(
+  d,
+  proj,
+  { cpy = 100, isOpen = false, showTokenSplit = true, onToggle = null, onExportCsv = null } = {},
+) {
+  const rawTotal = proj.inputTokens + proj.cacheReadTokens + proj.outputTokens
+  const displayTokens = proj.billableTokens > 0 ? proj.billableTokens : rawTotal
+  const cachePct = computeCacheHitPct(proj.inputTokens, proj.cacheReadTokens)
+  const statusLabel = STATUS_LABELS_ZH[proj.status] || proj.status
+  const splitSummary = showTokenSplit
+    ? ` · 输入 ${formatTokensShort(proj.inputTokens)}（缓存命中 ${formatTokensShort(proj.cacheReadTokens)} · ${cachePct}%）/ 输出 ${formatTokensShort(proj.outputTokens)}`
+    : ''
+
+  const headBtn = h('button', {
+    type: 'button', class: 'v5x-ledger-proj-head', 'aria-expanded': String(isOpen),
+    dataset: { toggleProject: proj.projectId },
+    on: { click: () => onToggle?.(proj.projectId) },
+  }, [
+    h('span', { class: 'v5x-ledger-chev', 'aria-hidden': 'true' }, [createLedgerChevronSvg(d)], d),
+    h('div', { class: 'v5x-ledger-pmeta' }, [
+      h('div', { class: 'v5x-ledger-pname', text: proj.title }, [], d),
+      h('div', { class: 'v5x-ledger-psub', text: `${statusLabel}${splitSummary}` }, [], d),
+    ], d),
+    h('div', { class: 'v5x-ledger-col-num', text: `${proj.turnCount} 轮` }, [], d),
+    h('div', { class: 'v5x-ledger-col-num', text: `${formatTokensShort(displayTokens)} tokens` }, [], d),
+    h('div', { class: 'v5x-ledger-col-cost', text: `¥${formatCnyCredits(proj.chargedCredits, cpy)}` }, [], d),
+  ], d)
+
+  const children = [headBtn]
+  if (isOpen) {
+    const shareBase = Math.max(1, rawTotal)
+    const breakdownRows = [
+      { dot: 'is-in', label: '未命中输入 (Input)', desc: '新上下文与指令输入', tokens: proj.inputTokens, pct: Math.round((proj.inputTokens / shareBase) * 100), note: '100% 计权' },
+      { dot: 'is-cache', label: '缓存命中 (Cache Read)', desc: '上下文前缀复用显著降本', tokens: proj.cacheReadTokens, pct: Math.round((proj.cacheReadTokens / shareBase) * 100), note: `命中率 ${cachePct}%` },
+      { dot: 'is-out', label: '模型输出 (Output)', desc: '交付成稿、审校与工具输出', tokens: proj.outputTokens, pct: Math.round((proj.outputTokens / shareBase) * 100), note: `${proj.turnCount} 轮协作` },
+    ]
+    const detailTable = h('table', { class: 'v5x-detail-table' }, [
+      h('thead', {}, [h('tr', {}, [
+        h('th', { text: '用量组成' }, [], d),
+        h('th', { class: 'is-r', text: 'Tokens' }, [], d),
+        h('th', { text: '构成占比' }, [], d),
+        h('th', { class: 'is-r', text: '计费与说明' }, [], d),
+      ], d)], d),
+      h('tbody', {}, breakdownRows.map((row) => h('tr', {}, [
+        h('td', {}, [
+          h('div', { class: 'v5x-detail-name' }, [
+            h('span', { class: `v5x-detail-dot ${row.dot}`, 'aria-hidden': 'true' }, [], d),
+            h('span', { text: row.label }, [], d),
+          ], d),
+          h('div', { class: 'v5x-detail-sub', text: row.desc }, [], d),
+        ], d),
+        h('td', { class: 'is-r v5x-mono', text: row.tokens.toLocaleString('en-US') }, [], d),
+        h('td', {}, [h('div', { class: 'v5x-share-bar' }, [
+          h('div', { class: 'v5x-share-track' }, [
+            h('div', { class: `v5x-share-fill ${row.dot}`, style: { width: `${Math.min(100, row.pct)}%` } }, [], d),
+          ], d),
+          h('span', { class: 'v5x-share-pct v5x-mono', text: `${row.pct}%` }, [], d),
+        ], d)], d),
+        h('td', { class: 'is-r v5x-detail-note', text: row.note }, [], d),
+      ], d)), d),
+    ], d)
+    const detailFoot = h('div', { class: 'v5x-ledger-foot' }, [
+      h('span', {}, [
+        '计费加权 ',
+        h('strong', { class: 'v5x-mono', text: `${formatTokensShort(proj.billableTokens)} tokens` }, [], d),
+        ' · 已结算 ',
+        h('strong', { class: 'v5x-mono', text: `¥${formatCnyCredits(proj.chargedCredits, cpy)}` }, [], d),
+        `（${proj.chargedCredits.toLocaleString('en-US')} 积分）· 更新于 ${formatUpdatedShort(proj.updatedAt)}`,
+      ], d),
+      h('button', {
+        type: 'button', class: 'v5x-micro-btn', dataset: { exportProjectCsv: proj.projectId },
+        text: '导出明细 CSV', on: { click: () => onExportCsv?.(proj) },
+      }, [], d),
+    ], d)
+    const laneSplitNode = buildProjectLaneSplitNode(d, proj, cpy)
+    children.push(
+      h('div', { class: 'v5x-ledger-details' }, laneSplitNode ? [laneSplitNode, detailTable, detailFoot] : [detailTable, detailFoot], d),
+    )
+  }
+
+  return h('div', { class: `v5x-ledger-proj${isOpen ? ' is-open' : ''}`, dataset: { projectUsageId: proj.projectId } }, children, d)
 }

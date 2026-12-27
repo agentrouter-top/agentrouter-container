@@ -36,6 +36,11 @@ export interface ExternalEndpointsRepoOptions {
   vault: ExternalCredentialVault
   leaseManager: PollerLeaseManager
   getConnector: (kind: ExternalEndpointKind) => IngestConnector | undefined
+  onWechatEndpointBound?: (info: {
+    ownerSubject: string
+    endpointId: string
+    ilinkBotFingerprint: string | null
+  }) => Promise<void>
   now?: () => Date
 }
 
@@ -77,6 +82,7 @@ export class ExternalEndpointsRepo {
   private readonly vault: ExternalCredentialVault
   private readonly leaseManager: PollerLeaseManager
   private readonly getConnector: (kind: ExternalEndpointKind) => IngestConnector | undefined
+  private readonly onWechatEndpointBound?: ExternalEndpointsRepoOptions['onWechatEndpointBound']
   private readonly nowFn: () => Date
 
   constructor(options: ExternalEndpointsRepoOptions) {
@@ -84,6 +90,7 @@ export class ExternalEndpointsRepo {
     this.vault = options.vault
     this.leaseManager = options.leaseManager
     this.getConnector = options.getConnector
+    this.onWechatEndpointBound = options.onWechatEndpointBound
     this.nowFn = options.now ?? (() => new Date())
   }
 
@@ -670,7 +677,15 @@ export class ExternalEndpointsRepo {
           nowIso,
         ],
       )
-      return mapExternalEndpointSummary(mapExternalEndpointRecord(updRes.rows[0]!))
+      const updatedSummary = mapExternalEndpointSummary(mapExternalEndpointRecord(updRes.rows[0]!))
+      if (this.onWechatEndpointBound) {
+        await this.onWechatEndpointBound({
+          ownerSubject: input.ownerSubject,
+          endpointId: updatedSummary.id,
+          ilinkBotFingerprint: botFingerprint,
+        })
+      }
+      return updatedSummary
     }
 
     const createPayload: Record<string, unknown> = {
@@ -688,7 +703,15 @@ export class ExternalEndpointsRepo {
     if (input.defaultTargetUri !== undefined) {
       createPayload.defaultTargetUri = input.defaultTargetUri
     }
-    return this.createEndpoint(input.ownerSubject, createPayload, input.credentials)
+    const createdSummary = await this.createEndpoint(input.ownerSubject, createPayload, input.credentials)
+    if (this.onWechatEndpointBound) {
+      await this.onWechatEndpointBound({
+        ownerSubject: input.ownerSubject,
+        endpointId: createdSummary.id,
+        ilinkBotFingerprint: botFingerprint,
+      })
+    }
+    return createdSummary
   }
 
   async listBatches(

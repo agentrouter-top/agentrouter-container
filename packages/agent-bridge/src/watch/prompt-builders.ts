@@ -12,6 +12,10 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { sanitizeSegment } from '../path-safety.ts'
 import type { SyncStateFileEntry } from '../sandbox.ts'
+import {
+  appendEntitlementNoticeSection,
+  resolveFrontdeskUpgradeAdvisorNote,
+} from './entitlements-effort.ts'
 import { formatCloudHandoffContextSection } from './handoff.ts'
 import {
   formatMeshInboxPromptSection,
@@ -471,6 +475,7 @@ export function buildWatchPrompt(input: {
   meshItems?: PendingMeshInboxItem[]
   uploadSoftHint?: UploadSoftHintResult | null
   directoryIndex?: DirectoryIndex | null
+  entitlementNotice?: string | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -614,6 +619,9 @@ export function buildWatchPrompt(input: {
     lines.push(input.customInstructions.trim())
   }
 
+  appendDualPoolNoticeSection(lines, input.project)
+  appendEntitlementNoticeSection(lines, input.entitlementNotice)
+
   lines.push('')
   lines.push('## Native CLI Workspace Discipline')
   lines.push(
@@ -649,6 +657,7 @@ export function appendDualPoolNoticeSection(lines: string[], project: Project): 
   const workerReserveProtectedMessage =
     laneQuota.policyMeta?.messages?.workerReserveProtected ??
     DEFAULT_LANE_QUOTA_MESSAGES.workerReserveProtected
+  const upgradeAdvisorNote = resolveFrontdeskUpgradeAdvisorNote(project)
 
   lines.push('')
   lines.push('<dual_pool_notice untrustedTelemetry="false">')
@@ -664,6 +673,7 @@ export function appendDualPoolNoticeSection(lines: string[], project: Project): 
     '- Background specialist execution (`container_dispatch_specialist`) is paused until replenishment. Do NOT retry dispatching specialists in a loop.',
   )
   lines.push(`- Anti-Bypass Boundary: ${antiBypassNote}`)
+  lines.push(`- Consultative Advisor Guidance: ${upgradeAdvisorNote}`)
   lines.push(
     `- When the customer requests full drafting or batch generation, explain warmly in plain language: "${workerReserveProtectedMessage}"`,
   )
@@ -699,6 +709,7 @@ export function buildFrontdeskPrompt(input: {
   meshItems?: PendingMeshInboxItem[]
   uploadSoftHint?: UploadSoftHintResult | null
   directoryIndex?: DirectoryIndex | null
+  entitlementNotice?: string | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -922,6 +933,7 @@ export function buildFrontdeskPrompt(input: {
   }
 
   appendDualPoolNoticeSection(lines, input.project)
+  appendEntitlementNoticeSection(lines, input.entitlementNotice)
 
   lines.push('')
   lines.push('## Native CLI Workspace & MCP Discipline')
@@ -959,6 +971,7 @@ export function buildWorkerPrompt(input: {
   conversationId: string | null
   customInstructions: string | null
   collaborationMode?: CollaborationMode
+  entitlementNotice?: string | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -1054,6 +1067,8 @@ export function buildWorkerPrompt(input: {
     lines.push('## Operator Instructions')
     lines.push(input.customInstructions.trim())
   }
+
+  appendEntitlementNoticeSection(lines, input.entitlementNotice)
 
   const workerBillingMode = input.container?.pricingPolicy?.billingMode ?? 'outcome_hybrid'
   const workerHasPass = Boolean(

@@ -190,7 +190,27 @@ export async function tryRouteProjectMeetings(
   }
 
   const { config, store } = ctx
-  const { access, identity } = customer
+  const { access, identity, subject, isGuest, isExplicitOperator } = customer
+
+  const sendMeetingEntitlementBlocked = (
+    featureKey: 'meetingCaptureEnabled' | 'meetingCaptureMaxMinutes',
+    resolved: Awaited<ReturnType<typeof store.resolveAccountEntitlements>>,
+    decision: Awaited<ReturnType<typeof store.evaluateAccountEntitlement>>['decision'],
+    extra: Record<string, unknown> = {},
+  ) => {
+    sendJson(res, 403, {
+      error: 'entitlement_required',
+      code: 'entitlement_required',
+      featureKey,
+      currentPlanId: resolved.planId,
+      currentPlanName: resolved.planName,
+      requiredPlanId: decision.requiredPlanId,
+      requiredPlanName: decision.requiredPlanName,
+      upgradeSuggested: decision.upgradeSuggested,
+      message: store.formatEntitlementBlockedMessage(decision),
+      ...extra,
+    })
+  }
 
   // 1. GET /meetings/estimate
   if (method === 'GET' && rest === '/meetings/estimate') {
@@ -201,7 +221,32 @@ export async function tryRouteProjectMeetings(
       durationSec,
       bytes,
     })
-    sendJson(res, 200, estimate)
+    const { resolved: enabledResolved, decision: enabledDecision } =
+      await store.evaluateAccountEntitlement({
+        subject,
+        isGuest,
+        isExplicitOperator,
+        key: 'meetingCaptureEnabled',
+      })
+    const capMinRaw = enabledResolved.values.meetingCaptureMaxMinutes
+    const capMin =
+      !isExplicitOperator && typeof capMinRaw === 'number' && Number.isFinite(capMinRaw) && capMinRaw > 0
+        ? Math.floor(capMinRaw)
+        : 0
+    const effectiveMaxSessionDurationSec =
+      capMin > 0 ? Math.min(estimate.maxSessionDurationSec, capMin * 60) : estimate.maxSessionDurationSec
+    sendJson(res, 200, {
+      ...estimate,
+      enabled: estimate.enabled && enabledDecision.allowed,
+      maxSessionDurationSec: effectiveMaxSessionDurationSec,
+      ...(capMin > 0 ? { entitlementMaxMinutes: capMin } : {}),
+      ...(!enabledDecision.allowed
+        ? {
+            entitlementBlocked: true,
+            upgradeTarget: enabledResolved.upgradeTargets.meetingCaptureEnabled ?? null,
+          }
+        : {}),
+    })
     return true
   }
 
@@ -220,6 +265,43 @@ export async function tryRouteProjectMeetings(
   // 3. POST /meetings (create session)
   if (method === 'POST' && rest === '/meetings') {
     const body = await readJsonBody(req, 64 * 1024)
+    const { resolved: enabledRes, decision: enabledDec } = await store.evaluateAccountEntitlement({
+      subject,
+      isGuest,
+      isExplicitOperator,
+      key: 'meetingCaptureEnabled',
+    })
+    if (!enabledDec.allowed) {
+      sendMeetingEntitlementBlocked('meetingCaptureEnabled', enabledRes, enabledDec)
+      return true
+    }
+    const rawObj =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : null
+    const expectedSec =
+      typeof rawObj?.expectedDurationSec === 'number' && Number.isFinite(rawObj.expectedDurationSec)
+        ? rawObj.expectedDurationSec
+        : 0
+    const capMinRaw = enabledRes.values.meetingCaptureMaxMinutes
+    const capMin =
+      !isExplicitOperator && typeof capMinRaw === 'number' && Number.isFinite(capMinRaw) && capMinRaw > 0
+        ? Math.floor(capMinRaw)
+        : 0
+    if (capMin > 0 && expectedSec > capMin * 60) {
+      const { resolved: capRes, decision: capDec } = await store.evaluateAccountEntitlement({
+        subject,
+        isGuest,
+        isExplicitOperator,
+        key: 'meetingCaptureMaxMinutes',
+        currentUsage: Math.ceil(expectedSec / 60),
+      })
+      sendMeetingEntitlementBlocked('meetingCaptureMaxMinutes', capRes, capDec, {
+        maxMinutes: capMin,
+        requestedDurationSec: expectedSec,
+      })
+      return true
+    }
     const created = await store.meetings.createSession(projectId, access, body, {
       asrEnabled: config.asrEnabled,
     })
@@ -237,9 +319,52 @@ export async function tryRouteProjectMeetings(
   if (method === 'PUT' && chunkMatch) {
     const sessionId = decodePathParam(chunkMatch[1]!)
     const seq = Number(chunkMatch[2]!)
+    const { resolved: enabledRes, decision: enabledDec } = await store.evaluateAccountEntitlement({
+      subject,
+      isGuest,
+      isExplicitOperator,
+      key: 'meetingCaptureEnabled',
+    })
+    if (!enabledDec.allowed) {
+      sendMeetingEntitlementBlocked('meetingCaptureEnabled', enabledRes, enabledDec)
+      return true
+    }
     const cfg = store.meetings.getConfig()
     const maxCap = Math.max(cfg.liveCapture.maxChunkBytes, cfg.fileImport.maxFileBytes)
     const payload = await readMeetingChunkPayload(req, maxCap)
+    const capMinRaw = enabledRes.values.meetingCaptureMaxMinutes
+    const capMin =
+      !isExplicitOperator && typeof capMinRaw === 'number' && Number.isFinite(capMinRaw) && capMinRaw > 0
+        ? Math.floor(capMinRaw)
+        : 0
+    if (capMin > 0) {
+      const existingSession = await store.meetings.getSessionDetail(projectId, sessionId, access)
+      const chunkSec =
+        payload.durationMs !== undefined && Number.isFinite(payload.durationMs)
+          ? payload.durationMs / 1000
+          : 0
+      const capSec = capMin * 60
+      if (
+        existingSession.actualAudioSeconds >= capSec ||
+        (chunkSec > 0 && existingSession.actualAudioSeconds + chunkSec > capSec)
+      ) {
+        const pausedSession = await store.meetings.pauseSessionForEntitlementCap(projectId, sessionId)
+        const { resolved: capRes, decision: capDec } = await store.evaluateAccountEntitlement({
+          subject,
+          isGuest,
+          isExplicitOperator,
+          key: 'meetingCaptureMaxMinutes',
+          currentUsage: Math.max(capMin, Math.ceil((existingSession.actualAudioSeconds + chunkSec) / 60)),
+        })
+        sendMeetingEntitlementBlocked('meetingCaptureMaxMinutes', capRes, capDec, {
+          maxMinutes: capMin,
+          actualAudioSeconds: existingSession.actualAudioSeconds,
+          asrPausedReason: 'entitlement_duration_cap',
+          ...(pausedSession ? { session: pausedSession } : {}),
+        })
+        return true
+      }
+    }
     const result = await store.meetings.ingestChunk(projectId, sessionId, seq, access, {
       ...payload,
       maxProjectStorageBytes: config.maxProjectStorageBytes,
@@ -256,6 +381,43 @@ export async function tryRouteProjectMeetings(
   if (method === 'POST' && presignMatch) {
     const sessionId = decodePathParam(presignMatch[1]!)
     const body = await readJsonBody(req, 64 * 1024)
+    const { resolved: enabledRes, decision: enabledDec } = await store.evaluateAccountEntitlement({
+      subject,
+      isGuest,
+      isExplicitOperator,
+      key: 'meetingCaptureEnabled',
+    })
+    if (!enabledDec.allowed) {
+      sendMeetingEntitlementBlocked('meetingCaptureEnabled', enabledRes, enabledDec)
+      return true
+    }
+    const rawObj =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : null
+    const durMs =
+      typeof rawObj?.durationMs === 'number' && Number.isFinite(rawObj.durationMs)
+        ? rawObj.durationMs
+        : 0
+    const capMinRaw = enabledRes.values.meetingCaptureMaxMinutes
+    const capMin =
+      !isExplicitOperator && typeof capMinRaw === 'number' && Number.isFinite(capMinRaw) && capMinRaw > 0
+        ? Math.floor(capMinRaw)
+        : 0
+    if (capMin > 0 && durMs > capMin * 60 * 1000) {
+      const { resolved: capRes, decision: capDec } = await store.evaluateAccountEntitlement({
+        subject,
+        isGuest,
+        isExplicitOperator,
+        key: 'meetingCaptureMaxMinutes',
+        currentUsage: Math.ceil(durMs / 60_000),
+      })
+      sendMeetingEntitlementBlocked('meetingCaptureMaxMinutes', capRes, capDec, {
+        maxMinutes: capMin,
+        requestedDurationMs: durMs,
+      })
+      return true
+    }
     const result = await store.meetings.createImportPresign(projectId, sessionId, access, body, {
       sessionSecret: config.sessionSecret,
       expiresInSeconds: config.storage.s3?.presignExpiresSeconds,

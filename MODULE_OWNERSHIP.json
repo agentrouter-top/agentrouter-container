@@ -242,6 +242,8 @@
             "apps/container-runtime/server/routes/billing.ts",
             "apps/container-runtime/server/payment.ts",
             "apps/container-runtime/test/entitlements-module.test.ts",
+            "apps/container-runtime/test/plan-entitlements*.test.ts",
+            "apps/container-runtime/test/billing-authority*.test.ts",
             "apps/container-runtime/test/unified-billing.test.ts",
             "apps/container-runtime/test/usage-quota.test.ts",
             "apps/container-runtime/test/traffic-tree-billing.test.ts"
@@ -433,6 +435,7 @@
             "packages/container-protocol/src/actors.ts",
             "packages/container-protocol/src/annotations.ts",
             "packages/container-protocol/src/artifacts.ts",
+            "packages/container-protocol/src/billing-authority.ts",
             "packages/container-protocol/src/bridge.ts",
             "packages/container-protocol/src/cards.ts",
             "packages/container-protocol/src/catalog.ts",

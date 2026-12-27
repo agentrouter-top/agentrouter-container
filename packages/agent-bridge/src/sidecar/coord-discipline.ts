@@ -39,6 +39,7 @@ export interface CoordDisciplineEntry {
 
 export const DELEGATION_TOOLS = new Set<string>([
   'swarm',
+  'teamwork',
   'invoke_subagent',
   'run_workflow',
   'post_message',
@@ -49,17 +50,31 @@ export const DELEGATION_TOOLS = new Set<string>([
   'ask_question',
   'manage_task',
   'schedule',
+  'container_dispatch_specialist',
 ])
 
 export const FRONTDESK_PROGRESS_TOOLS = new Set<string>([
-  'container_post_text',
+  'container_dispatch_specialist',
   'container_post_card',
   'container_post_milestone',
   'container_publish_deliverables',
   'container_update_studio_status',
 ])
 
-const FILE_WRITE_TOOLS = new Set<string>(['write_file', 'write_to_file', 'edit_file'])
+export const FRONTDESK_STATUS_ONLY_TOOLS = new Set<string>([
+  'container_post_text',
+  'container_post_message',
+])
+
+const FILE_WRITE_TOOLS = new Set<string>([
+  'write_file',
+  'write_to_file',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+])
+
+const DISPATCH_PATH_RE = /(?:^|[\\/])(?:\.ar-)?(?:studio-dispatch\.json|studio_dispatch\.json|studio-dispatches[\\/]|studio_dispatches[\\/])/i
 
 export function makeInitialCoordDisciplineEntry(
   role: CoordRole = 'unknown',
@@ -312,25 +327,54 @@ export function resolveCoordRole(input: ResolveCoordRoleInput): ResolvedCoordRol
   }
 }
 
+function matchToolName(normalizedName: string, set: ReadonlySet<string>): boolean {
+  if (set.has(normalizedName)) return true
+  for (const candidate of set) {
+    if (
+      normalizedName.endsWith(`_${candidate}`) ||
+      normalizedName.endsWith(`:${candidate}`) ||
+      normalizedName.endsWith(`/${candidate}`) ||
+      normalizedName.endsWith(`.${candidate}`)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+export function isFrontdeskStatusOnlyTool(toolName: string, role: CoordRole): boolean {
+  if (role !== 'frontdesk') return false
+  const normalized = toolName.trim().toLowerCase()
+  if (!normalized) return false
+  return matchToolName(normalized, FRONTDESK_STATUS_ONLY_TOOLS)
+}
+
 export function isDelegationOrProgressTool(
   toolName: string,
   role: CoordRole,
   args?: Record<string, unknown>,
 ): boolean {
-  const normalized = toolName.trim()
-  if (DELEGATION_TOOLS.has(normalized)) return true
+  const normalized = toolName.trim().toLowerCase()
+  if (!normalized) return false
+  // Guard BEFORE suffix matching `DELEGATION_TOOLS` (`post_message`): customer text status posts
+  // (`container_post_text` / `container_post_message`) must NEVER reset accumulated solo work time.
+  if (matchToolName(normalized, FRONTDESK_STATUS_ONLY_TOOLS)) return false
+  if (matchToolName(normalized, DELEGATION_TOOLS)) return true
   if (role === 'frontdesk') {
-    if (FRONTDESK_PROGRESS_TOOLS.has(normalized)) return true
-    if (FILE_WRITE_TOOLS.has(normalized) && args) {
+    if (matchToolName(normalized, FRONTDESK_PROGRESS_TOOLS)) return true
+    if (matchToolName(normalized, FILE_WRITE_TOOLS) && args) {
       const targetPath = String(
-        args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.file ?? '',
+        args.Path ??
+          args.path ??
+          args.TargetFile ??
+          args.targetFile ??
+          args.filePath ??
+          args.file_path ??
+          args.AbsolutePath ??
+          args.file ??
+          '',
       ).replace(/\\/g, '/')
-      if (
-        targetPath.includes('studio_dispatch.json') ||
-        targetPath.includes('.ar-studio-dispatch.json') ||
-        targetPath.includes('studio_dispatches/') ||
-        targetPath.includes('.ar-studio-dispatches/')
-      ) {
+      if (DISPATCH_PATH_RE.test(targetPath)) {
         return true
       }
     }
@@ -366,7 +410,19 @@ export function applyPostToolUse(
       isCoordinatorActive: true,
       soloStartedAtMs: null,
       soloToolCalls: 0,
+      lastSoloTool: null,
       lastDelegationAtMs: nowMs,
+      updatedAtMs: nowMs,
+    }
+  }
+
+  // Brief customer text status updates (`container_post_text` / `container_post_message`) MUST NOT
+  // wipe accumulated solo heavy-work time (`soloStartedAtMs`/`soloToolCalls`), nor falsely start
+  // the solo timer when no heavy work has occurred yet.
+  if (isFrontdeskStatusOnlyTool(input.toolName, input.role)) {
+    return {
+      ...entry,
+      role: input.role,
       updatedAtMs: nowMs,
     }
   }

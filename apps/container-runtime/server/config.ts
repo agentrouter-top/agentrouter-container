@@ -16,6 +16,7 @@ import {
   UsageQuotaPolicySchema,
   resolveCliStreamProfile,
   validateContainerManifest,
+  type BillingAuthorityMode,
   type BridgeAgentProfileResponse,
   type CapabilityCatalog,
   type CliStreamProfile,
@@ -35,6 +36,12 @@ import {
   type RawMonthlyPlanOverlay,
   type RuntimeEntitlementsConfig,
 } from './domains/billing/entitlements-service.ts'
+import {
+  parseBillingAuthorityMode,
+  parseSwarmEntitlementDowngradeMode,
+  type SwarmEntitlementDowngradeMode,
+} from './domains/billing/plan-catalog-repo.ts'
+import { resolveTrialFingerprintSalt } from './domains/billing/trial-grants-repo.ts'
 import {
   parseLaneQuotaEnvOverrides,
   type LaneQuotaPolicyOverride,
@@ -225,6 +232,9 @@ export interface RuntimeConfig {
   autoReleaseSubjects: Set<string>
   maxActiveProjectsPerAccount: number
   entitlements: RuntimeEntitlementsConfig
+  billingAuthorityMode: BillingAuthorityMode
+  swarmEntitlementDowngradeMode: SwarmEntitlementDowngradeMode
+  trialFingerprintSalt: string
   laneQuotaEnvOverride: LaneQuotaPolicyOverride | null
   delegationLevelOverride: DelegationLevel | null
   deliveryReleaseMode: DeliveryReleaseMode
@@ -1098,6 +1108,9 @@ export function loadRuntimeConfig(
       maxActiveProjectsPerAccount,
     })
   const laneQuotaEnvOverride = parseLaneQuotaEnvOverrides(env)
+  const billingAuthorityMode = parseBillingAuthorityMode(env)
+  const swarmEntitlementDowngradeMode = parseSwarmEntitlementDowngradeMode(env)
+  const trialFingerprintSalt = resolveTrialFingerprintSalt(env, sessionSecret)
 
   const rawDelegationOverride = env.DELEGATION_LEVEL_OVERRIDE?.trim()
   const delegationLevelOverride = rawDelegationOverride
@@ -1425,6 +1438,9 @@ export function loadRuntimeConfig(
     autoReleaseSubjects,
     maxActiveProjectsPerAccount,
     entitlements,
+    billingAuthorityMode,
+    swarmEntitlementDowngradeMode,
+    trialFingerprintSalt,
     laneQuotaEnvOverride,
     delegationLevelOverride,
     deliveryReleaseMode,

@@ -212,6 +212,40 @@ export async function tryRouteExternalIngest(
     }
     if (method === 'POST') {
       const rawBody = await readJsonBody(req, 64 * 1024)
+      const rawObj =
+        rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+          ? (rawBody as Record<string, unknown>)
+          : null
+      if (
+        rawObj?.kind === 'wechat_ilink' &&
+        typeof ctx.store?.evaluateAccountEntitlement === 'function'
+      ) {
+        const existingList = await domain.listEndpoints(customer.subject)
+        const activeWechatCount = existingList.filter((e) => e.kind === 'wechat_ilink').length
+        const { resolved, decision } = await ctx.store.evaluateAccountEntitlement({
+          subject: customer.subject,
+          isGuest: customer.isGuest,
+          isExplicitOperator: customer.isExplicitOperator,
+          key: 'wechatChannelsLimit',
+          currentUsage: activeWechatCount,
+        })
+        if (!decision.allowed) {
+          sendJson(res, 403, {
+            error: 'entitlement_required',
+            code: 'entitlement_required',
+            featureKey: 'wechatChannelsLimit',
+            currentUsage: activeWechatCount,
+            limit: decision.currentValue,
+            currentPlanId: resolved.planId,
+            currentPlanName: resolved.planName,
+            requiredPlanId: decision.requiredPlanId,
+            requiredPlanName: decision.requiredPlanName,
+            upgradeSuggested: decision.upgradeSuggested,
+            message: ctx.store.formatEntitlementBlockedMessage(decision),
+          })
+          return true
+        }
+      }
       const created = await domain.createEndpoint(customer.subject, rawBody)
       sendJson(res, 201, { endpoint: created })
       return true

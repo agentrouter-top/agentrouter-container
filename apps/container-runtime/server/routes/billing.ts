@@ -42,14 +42,23 @@ export async function tryRoutePreAuthBilling(
         isGuest,
         isExplicitOperator,
       })
+      const billingSnapshot = identity?.subject
+        ? await store.getBillingSnapshot(identity.subject, {
+            isGuest,
+            isExplicitOperator,
+          })
+        : null
       sendJson(res, 200, {
         billingMode: config.container.pricingPolicy?.billingMode ?? 'outcome_hybrid',
+        billingAuthorityMode: config.billingAuthorityMode,
         currency: config.container.pricingPolicy?.currency ?? 'CNY',
         creditsPerYuan: config.container.pricingPolicy?.creditsPerYuan ?? 100,
         plans: store.getEntitlementPlans(),
+        planCatalog: store.getPlanCatalog(),
         entitlementDefinitions: store.getEntitlementDefinitions(),
         defaultEntitlements: store.getDefaultEntitlements(),
         entitlements,
+        billingSnapshot,
       })
       return true
     }
@@ -188,10 +197,18 @@ export async function tryRouteCustomerBilling(
         isExplicitOperator: customer.isExplicitOperator,
         billingAccountId: summary.activeAccount.id,
       })
+      const billingSnapshot = await store.getBillingSnapshot(subject, {
+        isGuest: customer.isGuest,
+        isExplicitOperator: customer.isExplicitOperator,
+        billingAccountId: summary.activeAccount.id,
+      })
       sendJson(res, 200, {
         ...summary,
+        billingAuthorityMode: config.billingAuthorityMode,
+        billingSnapshot,
         projectUsage: Array.isArray(summary.projectUsage) ? summary.projectUsage : [],
         monthlyPlans: store.getEntitlementPlans(),
+        planCatalog: store.getPlanCatalog(),
         entitlementDefinitions: store.getEntitlementDefinitions(),
         entitlements,
         topupConfig: {
@@ -200,6 +217,36 @@ export async function tryRouteCustomerBilling(
           ...(config.allowDevSimulatedPayment ? { allowDevSimulatedPayment: true } : {}),
         },
       })
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/trial/claim') {
+      if (customer.isGuest) {
+        throw new HttpError(403, 'guest_trial_ineligible', '请先登录正式账号后再领取新人体验额度')
+      }
+      const rawBody = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>
+      const claimKind =
+        rawBody?.claimKind === 'referral_trial' ? 'referral_trial' : 'trial_welcome'
+      const claimed = await store.claimTrialGrant({
+        ownerSubject: subject,
+        displayName: identity.name,
+        claimKind,
+        ...(typeof rawBody?.ilinkBotFingerprint === 'string' && rawBody.ilinkBotFingerprint.trim()
+          ? { ilinkBotFingerprint: rawBody.ilinkBotFingerprint.trim() }
+          : {}),
+      })
+      if (!claimed.granted) {
+        const statusCode = claimed.reason === 'guest_ineligible' ? 403 : 409
+        sendJson(res, statusCode, {
+          error: claimed.reason,
+          code: claimed.reason,
+          granted: false,
+          workerFrozenReason: claimed.workerFrozenReason,
+          subscription: claimed.subscription,
+        })
+        return true
+      }
+      sendJson(res, 201, claimed)
       return true
     }
 

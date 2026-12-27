@@ -15,6 +15,7 @@ const VALID_ROLES = new Set(['coordinator', 'frontdesk', 'worker'])
 
 export const DELEGATION_TOOLS = new Set([
   'swarm',
+  'teamwork',
   'invoke_subagent',
   'run_workflow',
   'post_message',
@@ -25,14 +26,20 @@ export const DELEGATION_TOOLS = new Set([
   'ask_question',
   'manage_task',
   'schedule',
+  'container_dispatch_specialist',
 ])
 
 export const FRONTDESK_PROGRESS_TOOLS = new Set([
-  'container_post_text',
+  'container_dispatch_specialist',
   'container_post_card',
   'container_post_milestone',
   'container_publish_deliverables',
   'container_update_studio_status',
+])
+
+export const FRONTDESK_STATUS_ONLY_TOOLS = new Set([
+  'container_post_text',
+  'container_post_message',
 ])
 
 const FILE_WRITE_TOOLS = new Set([
@@ -43,7 +50,7 @@ const FILE_WRITE_TOOLS = new Set([
   'multi_replace_file_content',
 ])
 
-const DISPATCH_PATH_RE = /(?:^|[\\/])(?:studio_dispatch\.json|studio_dispatches[\\/])/i
+const DISPATCH_PATH_RE = /(?:^|[\\/])(?:\.ar-)?(?:studio-dispatch\.json|studio_dispatch\.json|studio-dispatches[\\/]|studio_dispatches[\\/])/i
 
 function parsePositiveInt(value) {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
@@ -196,9 +203,19 @@ function argsTargetStudioDispatch(toolArgs) {
   return false
 }
 
+export function isFrontdeskStatusOnlyTool(toolName, role) {
+  if (role !== 'frontdesk') return false
+  const normalized = typeof toolName === 'string' ? toolName.trim().toLowerCase() : ''
+  if (!normalized) return false
+  return matchToolName(normalized, FRONTDESK_STATUS_ONLY_TOOLS)
+}
+
 export function isDelegationOrProgressTool(toolName, toolArgs, role) {
   const normalized = typeof toolName === 'string' ? toolName.trim().toLowerCase() : ''
   if (!normalized) return false
+  // Guard BEFORE suffix matching `DELEGATION_TOOLS` (`post_message`): customer text status posts
+  // (`container_post_text` / `container_post_message`) must NEVER reset accumulated solo work time.
+  if (matchToolName(normalized, FRONTDESK_STATUS_ONLY_TOOLS)) return false
   if (matchToolName(normalized, DELEGATION_TOOLS)) return true
   if (role === 'frontdesk') {
     if (matchToolName(normalized, FRONTDESK_PROGRESS_TOOLS)) return true
@@ -425,6 +442,19 @@ export function recordPostToolUse(hookInput, options = {}) {
     pruneConversations(state.conversations)
     writeJsonAtomicSafe(statePath, state)
     return { tracked: true, action: 'reset_delegation', role: entry.role }
+  }
+
+  if (isFrontdeskStatusOnlyTool(toolName, entry.role)) {
+    entry.updatedAtMs = nowMs
+    state.conversations[conversationId] = entry
+    pruneConversations(state.conversations)
+    writeJsonAtomicSafe(statePath, state)
+    return {
+      tracked: true,
+      action: 'status_post_preserved',
+      role: entry.role,
+      soloToolCalls: entry.soloToolCalls,
+    }
   }
 
   if (entry.soloStartedAtMs === null) {

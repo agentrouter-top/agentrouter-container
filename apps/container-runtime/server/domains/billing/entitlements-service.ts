@@ -7,7 +7,7 @@ import { z } from 'zod'
 import {
   EntitlementDefinitionSchema,
   EntitlementMapSchema,
-  EntitlementPlanInputSchema,
+  RuntimeEntitlementsSummarySchema,
   SubjectEntitlementOverridesSchema,
   evaluateEntitlement,
   normalizePlanEntitlements,
@@ -17,20 +17,46 @@ import {
   type EntitlementEvaluationDecision,
   type EntitlementMap,
   type FeatureUpgradeTarget,
+  type LaneQuotaPolicy,
   type MonthlyPlanDefinition,
+  type PlanCatalogEntry,
   type PlanEntitlementValue,
+  type PlanKind,
+  type PlanLaneQuotaPolicyPatch,
+  type PlanScope,
+  type PlanSnapshot,
+  type PoolResetPolicy,
   type ResolvedEntitlements,
+  type RuntimeEntitlementsSummary,
   type SubjectEntitlementOverrides,
 } from '@agentrouter-top/container-protocol'
+import {
+  extractRawPlanEntitlementOverlays,
+  loadDeclarativePlanCatalog,
+  parseStoredPlanSnapshot,
+  type PlanOverlayMetadata,
+} from './plan-catalog-repo.ts'
+
+export { extractRawPlanEntitlementOverlays }
 
 export interface NormalizedMonthlyPlan extends MonthlyPlanDefinition {
   entitlements: EntitlementMap
   featureHighlights: string[]
   tierOrder?: number
+  scope?: PlanScope
+  planKind?: PlanKind
+  resetPolicy?: PoolResetPolicy
+  poolPoints?: number
+  workerPoolCapPoints?: number | null
+  billingCycleDays?: number | null
+  priceFen?: number | null
+  laneQuotaPolicy?: PlanLaneQuotaPolicyPatch
+  visibleOnPricingPage?: boolean
 }
 
 export interface RuntimeEntitlementsConfig {
   plans: NormalizedMonthlyPlan[]
+  planCatalog: PlanCatalogEntry[]
   definitions: EntitlementDefinition[]
   defaultEntitlements: EntitlementMap
   envOverrides: EntitlementMap
@@ -64,6 +90,7 @@ const BASELINE_ENTITLEMENT_DEFINITIONS: readonly EntitlementDefinition[] = [
     description: '可用的多专才协作编排模式',
     defaultValue: ['teamwork'],
     valueLabels: {
+      single: '单顾问对话',
       teamwork: '标准协同',
       swarm: '专家团作战',
     },
@@ -75,12 +102,47 @@ const BASELINE_ENTITLEMENT_DEFINITIONS: readonly EntitlementDefinition[] = [
     description: '实时查看专才间交接、质检与协作动态',
     defaultValue: false,
   },
+  {
+    key: 'meetingCaptureEnabled',
+    kind: 'boolean',
+    label: '会议录音与转写',
+    description: '启用现场会议分段录音与音频导入转写能力',
+    defaultValue: true,
+  },
+  {
+    key: 'meetingCaptureMaxMinutes',
+    kind: 'limit',
+    label: '单场会议转写时长上限',
+    description: '单场会议允许录音与转写的最大时长（分钟，0 表示不限）',
+    defaultValue: 0,
+    unit: '分钟',
+  },
+  {
+    key: 'wechatChannelsLimit',
+    kind: 'limit',
+    label: '微信收件通道数',
+    description: '同一账号可同时绑定的微信助手通道上限（0 表示不限）',
+    defaultValue: 0,
+    unit: '个',
+  },
+  {
+    key: 'peerAgentContactsLimit',
+    kind: 'limit',
+    label: '跨项目协同联系人上限',
+    description: '同一账号可建立的跨项目 Agent 协作连线数量上限（0 表示不限）',
+    defaultValue: 0,
+    unit: '条',
+  },
 ]
 
 const BASELINE_DEFAULT_ENTITLEMENTS: EntitlementMap = {
   maxActiveProjects: 0,
   collaborationModes: ['teamwork'],
   liveTeamBoard: false,
+  meetingCaptureEnabled: true,
+  meetingCaptureMaxMinutes: 0,
+  wechatChannelsLimit: 0,
+  peerAgentContactsLimit: 0,
 }
 
 /**
@@ -92,9 +154,7 @@ const RECIPE_ENTITLEMENT_PRESETS: Readonly<Record<string, DeclarativeRecipeEntit
   'bid-delivery-v1': {
     definitions: [...BASELINE_ENTITLEMENT_DEFINITIONS],
     defaultEntitlements: {
-      maxActiveProjects: 0,
-      collaborationModes: ['teamwork'],
-      liveTeamBoard: false,
+      ...BASELINE_DEFAULT_ENTITLEMENTS,
     },
   },
 }
@@ -148,65 +208,7 @@ function parseJsonEnv<T>(
   }
 }
 
-export interface RawMonthlyPlanOverlay {
-  entitlements?: EntitlementMap
-  featureHighlights?: string[]
-  tierOrder?: number
-}
-
-/**
- * Extract optional developer-supplied entitlement metadata (`entitlements`, `featureHighlights`, `tierOrder`)
- * from raw monthly plan JSON before `MonthlyPlanDefinitionSchema` strips unknown properties.
- * Also mirrors `entitlements.maxActiveProjects` onto `maxActiveProjects` when the legacy field is omitted.
- */
-export function extractRawPlanEntitlementOverlays(rawPlans: unknown): {
-  plansForSchema: unknown[]
-  overlaysByPlanId: Map<string, RawMonthlyPlanOverlay>
-} {
-  if (!Array.isArray(rawPlans)) {
-    return { plansForSchema: [], overlaysByPlanId: new Map() }
-  }
-  const overlaysByPlanId = new Map<string, RawMonthlyPlanOverlay>()
-  const plansForSchema = rawPlans.map((entry) => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      return entry
-    }
-    const obj = entry as Record<string, unknown>
-    const parsedExtra = EntitlementPlanInputSchema.partial({ label: true }).parse({
-      id: obj.id,
-      label: typeof obj.label === 'string' && obj.label.trim() ? obj.label : String(obj.id ?? 'plan'),
-      priceCredits: obj.priceCredits,
-      monthlyTokens: obj.monthlyTokens,
-      waiveOutcomeFee: obj.waiveOutcomeFee,
-      allowImmediateUpload: obj.allowImmediateUpload,
-      maxActiveProjects: obj.maxActiveProjects,
-      tierOrder: obj.tierOrder,
-      summary: obj.summary,
-      entitlements: obj.entitlements,
-      featureHighlights: obj.featureHighlights,
-    })
-
-    const overlay: RawMonthlyPlanOverlay = {}
-    if (parsedExtra.entitlements) overlay.entitlements = parsedExtra.entitlements
-    if (parsedExtra.featureHighlights) overlay.featureHighlights = parsedExtra.featureHighlights
-    if (parsedExtra.tierOrder !== undefined) overlay.tierOrder = parsedExtra.tierOrder
-    if (typeof parsedExtra.id === 'string' && parsedExtra.id) {
-      overlaysByPlanId.set(parsedExtra.id, overlay)
-    }
-
-    const entMax = parsedExtra.entitlements?.maxActiveProjects
-    if (
-      obj.maxActiveProjects === undefined &&
-      typeof entMax === 'number' &&
-      Number.isInteger(entMax) &&
-      entMax >= 0
-    ) {
-      return { ...obj, maxActiveProjects: entMax }
-    }
-    return obj
-  })
-  return { plansForSchema, overlaysByPlanId }
-}
+export type RawMonthlyPlanOverlay = PlanOverlayMetadata
 
 function mergeDefinitions(
   lists: Array<readonly EntitlementDefinition[] | undefined>,
@@ -273,9 +275,29 @@ export function buildRuntimeEntitlementsConfig(options: {
         entitlements: normalizedEntitlements,
         featureHighlights: overlay?.featureHighlights ? [...overlay.featureHighlights] : [],
         ...(overlay?.tierOrder !== undefined ? { tierOrder: overlay.tierOrder } : {}),
+        ...(overlay?.scope ? { scope: overlay.scope } : {}),
+        ...(overlay?.planKind ? { planKind: overlay.planKind } : {}),
+        ...(overlay?.resetPolicy ? { resetPolicy: overlay.resetPolicy } : {}),
+        ...(overlay?.poolPoints !== undefined ? { poolPoints: overlay.poolPoints } : {}),
+        ...(overlay?.workerPoolCapPoints !== undefined
+          ? { workerPoolCapPoints: overlay.workerPoolCapPoints }
+          : {}),
+        ...(overlay?.billingCycleDays !== undefined
+          ? { billingCycleDays: overlay.billingCycleDays }
+          : {}),
+        ...(overlay?.laneQuotaPolicy ? { laneQuotaPolicy: overlay.laneQuotaPolicy } : {}),
+        ...(overlay?.visibleOnPricingPage !== undefined
+          ? { visibleOnPricingPage: overlay.visibleOnPricingPage }
+          : {}),
       }
     },
   )
+
+  const planCatalog = loadDeclarativePlanCatalog({
+    env,
+    legacyPlans: options.container.pricingPolicy?.monthlyPlans ?? [],
+    overlaysByPlanId: options.planOverlaysById,
+  })
 
   const envMaxActiveProjects = Math.max(0, Math.floor(options.maxActiveProjectsPerAccount ?? 0))
 
@@ -305,6 +327,7 @@ export function buildRuntimeEntitlementsConfig(options: {
 
   return {
     plans,
+    planCatalog,
     definitions,
     defaultEntitlements,
     envOverrides,
@@ -366,6 +389,14 @@ export class EntitlementsService {
     }))
   }
 
+  getPlanCatalog(): PlanCatalogEntry[] {
+    return this.config.planCatalog.map((e) => ({
+      ...e,
+      entitlements: cloneMap(e.entitlements),
+      featureHighlights: [...e.featureHighlights],
+    }))
+  }
+
   getDefinitions(): EntitlementDefinition[] {
     return this.config.definitions.map((d) => ({
       ...d,
@@ -395,11 +426,15 @@ export class EntitlementsService {
     return this.config.subjectOverrides[subject] ?? null
   }
 
-  private async findActivePlanId(
+  private async findActivePlanRecord(
     queryable: Pool | PoolClient,
     subject: string,
     billingAccountIdOverride?: string | null,
-  ): Promise<string | null> {
+  ): Promise<{
+    planId: string
+    planLabel: string
+    planSnapshot: PlanSnapshot | null
+  } | null> {
     let billingAccountId: string | null = null
 
     if (billingAccountIdOverride) {
@@ -450,17 +485,45 @@ export class EntitlementsService {
     }
     if (!billingAccountId) return null
 
-    const subRes = await queryable.query(
-      `SELECT plan_id
-       FROM billing_subscriptions
-       WHERE billing_account_id = $1
-         AND status = 'active'
-         AND period_end > NOW()
-       ORDER BY period_end DESC
-       LIMIT 1`,
-      [billingAccountId],
-    )
-    return subRes.rows[0]?.plan_id ? String(subRes.rows[0].plan_id) : null
+    // Prefer non-trial paid plans over trial plans when multiple active pools coexist;
+    // also tolerate older schemas that do not yet have plan_snapshot / plan_kind columns.
+    try {
+      const subRes = await queryable.query(
+        `SELECT plan_id, plan_label, plan_snapshot
+         FROM billing_subscriptions
+         WHERE billing_account_id = $1
+           AND status = 'active'
+           AND period_end > NOW()
+         ORDER BY
+           CASE WHEN COALESCE(plan_kind, 'monthly_pool') IN ('trial_welcome', 'referral_trial') THEN 1 ELSE 0 END ASC,
+           period_end DESC
+         LIMIT 1`,
+        [billingAccountId],
+      )
+      if (!subRes.rows[0]?.plan_id) return null
+      return {
+        planId: String(subRes.rows[0].plan_id),
+        planLabel: String(subRes.rows[0].plan_label ?? subRes.rows[0].plan_id),
+        planSnapshot: parseStoredPlanSnapshot(subRes.rows[0].plan_snapshot),
+      }
+    } catch {
+      const fallbackRes = await queryable.query(
+        `SELECT plan_id, plan_label
+         FROM billing_subscriptions
+         WHERE billing_account_id = $1
+           AND status = 'active'
+           AND period_end > NOW()
+         ORDER BY period_end DESC
+         LIMIT 1`,
+        [billingAccountId],
+      )
+      if (!fallbackRes.rows[0]?.plan_id) return null
+      return {
+        planId: String(fallbackRes.rows[0].plan_id),
+        planLabel: String(fallbackRes.rows[0].plan_label ?? fallbackRes.rows[0].plan_id),
+        planSnapshot: null,
+      }
+    }
   }
 
   async resolveForSubject(input: {
@@ -477,8 +540,8 @@ export class EntitlementsService {
       input.isExplicitOperator,
     )
 
-    const activePlanId = input.subject
-      ? await this.findActivePlanId(queryable, input.subject, input.billingAccountId)
+    const activePlanRec = input.subject
+      ? await this.findActivePlanRecord(queryable, input.subject, input.billingAccountId)
       : null
     let subjectOverrides = this.getSubjectOverride(input.subject)
 
@@ -504,9 +567,28 @@ export class EntitlementsService {
       }
     }
 
+    // Buy-time immutable snapshot resolution (Layer 3):
+    // When the active subscription carries `plan_snapshot.entitlements`, freeze its exact entitlements
+    // for the subscriber even if live catalog plans were later modified or removed!
+    const snapshotEnt = activePlanRec?.planSnapshot?.entitlements
+    const hasSnapshotEnt = Boolean(snapshotEnt && Object.keys(snapshotEnt).length > 0)
+    const upgradePlans = this.config.plans.filter((p) => p.visibleOnPricingPage !== false)
+    const effectivePlansForResolve = hasSnapshotEnt && activePlanRec
+      ? [
+          ...upgradePlans.filter((p) => p.id !== activePlanRec.planId),
+          {
+            id: activePlanRec.planId,
+            label: activePlanRec.planSnapshot?.label ?? activePlanRec.planLabel,
+            priceCredits: activePlanRec.planSnapshot?.priceCredits ?? 0,
+            tierOrder: activePlanRec.planSnapshot?.tierOrder ?? 0,
+            entitlements: cloneMap(snapshotEnt!),
+          },
+        ]
+      : upgradePlans
+
     const resolved = resolveAccountEntitlements({
-      plans: this.config.plans,
-      activePlanId,
+      plans: effectivePlansForResolve,
+      activePlanId: activePlanRec?.planId ?? null,
       defaultEntitlements: this.config.defaultEntitlements,
       envOverrides: this.config.envOverrides,
       subjectOverrides,
@@ -514,10 +596,122 @@ export class EntitlementsService {
       isOperator,
     })
 
+    // Recompute upgrade targets strictly against live visible pricing plans so buy-time snapshots
+    // never distort upgrade recommendations for higher tiers.
+    const liveUpgradeRef =
+      hasSnapshotEnt && upgradePlans.length > 0 && !isOperator
+        ? resolveAccountEntitlements({
+            plans: upgradePlans,
+            activePlanId: null,
+            defaultEntitlements: resolved.values,
+            definitions: this.config.definitions,
+            isOperator: false,
+          }).upgradePathByFeature
+        : resolved.upgradePathByFeature
+
     return {
       ...resolved,
-      upgradeTargets: resolved.upgradePathByFeature,
+      planId: activePlanRec?.planId ?? resolved.planId,
+      planName: activePlanRec?.planSnapshot?.label ?? activePlanRec?.planLabel ?? resolved.planName,
+      upgradePathByFeature: liveUpgradeRef,
+      upgradeTargets: liveUpgradeRef,
     }
+  }
+
+  buildRuntimeEntitlementsSummary(
+    resolved: ResolvedAccountEntitlementsSnapshot,
+    laneQuotaPolicy?: Pick<LaneQuotaPolicy, 'reserveEffortLevel' | 'reserveEffortApplyStrategy'> | null,
+  ): RuntimeEntitlementsSummary {
+    const rawModes = Array.isArray(resolved.values.collaborationModes)
+      ? resolved.values.collaborationModes.map((m) => String(m))
+      : ['teamwork']
+    const modeSet = new Set<string>(['single', ...rawModes])
+    if (resolved.isOperator) {
+      modeSet.add('teamwork')
+      modeSet.add('swarm')
+    }
+    const swarmTarget = resolved.upgradeTargets.collaborationModes
+    const swarmUpgradePlanName =
+      swarmTarget?.byValue?.swarm?.planName ?? swarmTarget?.planName ?? null
+
+    const asNonNeg = (v: unknown): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined
+
+    return RuntimeEntitlementsSummarySchema.parse({
+      planId: resolved.planId,
+      planName: resolved.planName,
+      collaborationModes: [...modeSet],
+      liveTeamBoard: resolved.isOperator ? true : resolved.values.liveTeamBoard === true,
+      swarmUpgradePlanName: modeSet.has('swarm') ? null : swarmUpgradePlanName,
+      reserveEffortLevel:
+        laneQuotaPolicy?.reserveEffortLevel !== undefined
+          ? laneQuotaPolicy.reserveEffortLevel
+          : 'medium',
+      reserveEffortApplyStrategy:
+        laneQuotaPolicy?.reserveEffortApplyStrategy ?? 'cli_flag_respawn',
+      ...(asNonNeg(resolved.values.maxActiveProjects) !== undefined
+        ? { maxActiveProjects: resolved.isOperator ? 0 : asNonNeg(resolved.values.maxActiveProjects) }
+        : {}),
+      ...(typeof resolved.values.meetingCaptureEnabled === 'boolean'
+        ? { meetingCaptureEnabled: resolved.isOperator ? true : resolved.values.meetingCaptureEnabled }
+        : {}),
+      ...(asNonNeg(resolved.values.meetingCaptureMaxMinutes) !== undefined
+        ? {
+            meetingCaptureMaxMinutes: resolved.isOperator
+              ? 0
+              : asNonNeg(resolved.values.meetingCaptureMaxMinutes),
+          }
+        : {}),
+      ...(asNonNeg(resolved.values.wechatChannelsLimit) !== undefined
+        ? { wechatChannelsLimit: resolved.isOperator ? 0 : asNonNeg(resolved.values.wechatChannelsLimit) }
+        : {}),
+      ...(asNonNeg(resolved.values.peerAgentContactsLimit) !== undefined
+        ? {
+            peerAgentContactsLimit: resolved.isOperator
+              ? 0
+              : asNonNeg(resolved.values.peerAgentContactsLimit),
+          }
+        : {}),
+    })
+  }
+
+  async attachRuntimeEntitlementsToProjects<
+    T extends {
+      subject: string
+      billingAccountId?: string | null
+      usageSummary?: {
+        laneQuota?: {
+          policyMeta?: Pick<LaneQuotaPolicy, 'reserveEffortLevel' | 'reserveEffortApplyStrategy'>
+        } | null
+      } | null
+    },
+  >(
+    projects: T[],
+    fallbackPolicy: Pick<LaneQuotaPolicy, 'reserveEffortLevel' | 'reserveEffortApplyStrategy'>,
+    queryable: Pool | PoolClient = this.pool,
+  ): Promise<Array<T & { runtimeEntitlements: RuntimeEntitlementsSummary }>> {
+    if (projects.length === 0) return []
+    const cache = new Map<string, RuntimeEntitlementsSummary>()
+    const out: Array<T & { runtimeEntitlements: RuntimeEntitlementsSummary }> = []
+    for (const p of projects) {
+      const pm = p.usageSummary?.laneQuota?.policyMeta
+      const effKey = pm ? `${pm.reserveEffortLevel ?? 'null'}:${pm.reserveEffortApplyStrategy}` : 'fb'
+      const key = `${p.subject}::${p.billingAccountId ?? ''}::${effKey}`
+      let rt = cache.get(key)
+      if (!rt) {
+        const resolved = await this.resolveForSubject({
+          subject: p.subject,
+          isGuest: p.subject.startsWith('gst_'),
+          isExplicitOperator: this.operatorSubjects.includes(p.subject),
+          billingAccountId: p.billingAccountId ?? null,
+          queryable,
+        })
+        rt = this.buildRuntimeEntitlementsSummary(resolved, pm ?? fallbackPolicy)
+        cache.set(key, rt)
+      }
+      out.push({ ...p, runtimeEntitlements: rt })
+    }
+    return out
   }
 
   async evaluateForSubject(input: {

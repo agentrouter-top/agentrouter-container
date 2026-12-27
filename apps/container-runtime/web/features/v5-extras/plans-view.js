@@ -9,15 +9,25 @@ import {
   readStoredAutoFallback,
   subscribeMonthlyTier,
 } from './api-extras.js'
-import { clearEl, dispatchWindowEvent, h, resolveDoc, resolveWin, svgEl } from './dom-utils.js'
+import { clearEl, dispatchWindowEvent, h, resolveDoc, resolveWin } from './dom-utils.js'
 import {
+  STATUS_LABELS_ZH,
   buildDualPoolCardNode,
   buildProjectCsvWithLanes,
-  buildProjectLaneSplitNode,
+  buildProjectLedgerRowNode,
   cloneLaneQuota,
+  computeCacheHitPct,
+  formatCnyCredits as formatCnyFromCredits,
+  formatTokensCompact,
   normalizeLaneQuotaFromApi,
-  normalizeUsageByLane,
+  normalizeProjectUsageRows,
 } from './dual-pool-meter.js'
+import {
+  buildBillingSnapshotPoolsNode,
+  buildEntitlementsMatrixNode,
+  cloneBillingSnapshot,
+  normalizeBillingSnapshotFromApi,
+} from './entitlements-matrix.js'
 
 export const DEFAULT_ENTITLEMENT_CONFIG = Object.freeze({
   appName: '序章',
@@ -68,36 +78,6 @@ export const DEFAULT_ENTITLEMENT_CONFIG = Object.freeze({
   ],
 })
 
-const STATUS_LABELS_ZH = Object.freeze({
-  open: '进行中', in_progress: '协作中', awaiting_customer: '待确认',
-  delivered: '已交付', completed: '已完成', archived: '已归档', cancelled: '已取消',
-})
-
-function normalizeProjectUsageRows(rows) {
-  if (!Array.isArray(rows)) return []
-  return rows
-    .filter((r) => r && typeof r === 'object' && r.projectId)
-    .map((r) => ({
-      projectId: String(r.projectId),
-      title: String(r.title || '未命名工程'),
-      status: String(r.status || 'open'),
-      turnCount: Math.max(0, Number(r.turnCount ?? 0) || 0),
-      inputTokens: Math.max(0, Number(r.inputTokens ?? 0) || 0),
-      cacheReadTokens: Math.max(0, Number(r.cacheReadTokens ?? 0) || 0),
-      outputTokens: Math.max(0, Number(r.outputTokens ?? 0) || 0),
-      billableTokens: Math.max(0, Number(r.billableTokens ?? 0) || 0),
-      chargedCredits: Math.max(0, Number(r.chargedCredits ?? 0) || 0),
-      frontdeskBillableTokens: Math.max(0, Number(r.frontdeskBillableTokens ?? 0) || 0),
-      workerBillableTokens: Math.max(0, Number(r.workerBillableTokens ?? 0) || 0),
-      frontdeskCreditsCharged: Math.max(0, Number(r.frontdeskCreditsCharged ?? 0) || 0),
-      workerCreditsCharged: Math.max(0, Number(r.workerCreditsCharged ?? 0) || 0),
-      workerArrearsCredits: Math.max(0, Number(r.workerArrearsCredits ?? 0) || 0),
-      workerQuotaState: String(r.workerQuotaState || 'available'),
-      usageByLane: normalizeUsageByLane(r.usageByLane),
-      updatedAt: String(r.updatedAt || ''),
-    }))
-}
-
 export function cloneEntitlementConfig(base = DEFAULT_ENTITLEMENT_CONFIG) {
   const tiers = Array.isArray(base?.tiers) && base.tiers.length > 0 ? base.tiers : DEFAULT_ENTITLEMENT_CONFIG.tiers
   return {
@@ -115,6 +95,7 @@ export function cloneEntitlementConfig(base = DEFAULT_ENTITLEMENT_CONFIG) {
     },
     projectUsage: normalizeProjectUsageRows(base?.projectUsage),
     laneQuota: cloneLaneQuota(base?.laneQuota),
+    billingSnapshot: cloneBillingSnapshot(base?.billingSnapshot),
     tiers: tiers.map((t) => ({
       ...t, entitlements: Array.isArray(t.entitlements) ? t.entitlements.map((e) => ({ ...e })) : [],
     })),
@@ -124,6 +105,7 @@ export function cloneEntitlementConfig(base = DEFAULT_ENTITLEMENT_CONFIG) {
 function inferTierIdFromPlan(planId, tiers, swarmAllowed) {
   const raw = String(planId || '').toLowerCase()
   if (raw) {
+    if (raw.includes('trial')) return raw
     const exact = tiers.find((t) => t.id.toLowerCase() === raw)
     if (exact) return exact.id
     if (raw.includes('ent') || raw.includes('team') || raw.includes('org')) {
@@ -132,47 +114,21 @@ function inferTierIdFromPlan(planId, tiers, swarmAllowed) {
     if (raw.includes('pro') || raw.includes('swarm') || raw.includes('plus')) {
       return tiers.find((t) => t.id === 'pro')?.id || tiers[1]?.id || tiers[0].id
     }
-    if (raw.includes('basic') || raw.includes('free') || raw.includes('starter')) {
+    if (raw.includes('basic') || raw.includes('free') || raw.includes('starter') || raw.includes('standard')) {
       return tiers.find((t) => t.id === 'basic')?.id || tiers[0].id
     }
   }
   return swarmAllowed ? tiers.find((t) => t.swarmEnabled)?.id || tiers[0].id : tiers[0].id
 }
 
-function formatCnyFromCredits(credits, creditsPerYuan = 100) {
-  const n = Number(credits)
-  return Number.isFinite(n) ? Math.max(0, n / (Number(creditsPerYuan) > 0 ? Number(creditsPerYuan) : 100)).toFixed(2) : '0.00'
-}
-function formatTokensCompact(n) {
-  const v = Math.max(0, Number(n || 0))
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`
-  if (v >= 10_000) return `${(v / 1_000).toFixed(1)}K`
-  return v >= 1_000 ? `${(v / 1_000).toFixed(2)}K` : v.toLocaleString('en-US')
-}
-function formatUpdatedShort(iso) {
-  if (!iso) return '—'
-  const s = String(iso)
-  return s.length >= 16 ? `${s.slice(5, 10)} ${s.slice(11, 16)}` : s.slice(0, 10)
-}
 function formatCycleTag(renewDate) {
   if (renewDate && renewDate.length >= 7) return `${renewDate.slice(0, 7)} 计费周期`
   const now = new Date()
   return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')} 计费周期`
 }
-function computeCacheHitPct(inputTokens, cacheReadTokens) {
-  const denom = Math.max(0, inputTokens) + Math.max(0, cacheReadTokens)
-  return denom <= 0 ? 0 : Math.round((Math.max(0, cacheReadTokens) / denom) * 100)
-}
 function sanitizeCsvCell(val) {
   const raw = String(val ?? '')
   return `"${(/^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw).replace(/"/g, '""')}"`
-}
-
-function createLedgerChevronSvg(docOverride) {
-  return svgEl('svg', {
-    width: '11', height: '11', viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor',
-    'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
-  }, [svgEl('path', { d: 'M4.2 2.5 7.8 6l-3.6 3.5' }, [], docOverride)], docOverride)
 }
 
 function normalizeServerTiers(serverPlans, fallbackTiers, creditsPerYuan = 100) {
@@ -224,12 +180,16 @@ export function hydrateEntitlementConfigFromApi(
 
   const activeAccount = billing?.activeAccount || null
   const activeSub = activeAccount?.activeSubscription || billing?.activeSubscription || null
-  const serverTierId = billing?.currentTierId || billing?.planId || activeSub?.planId || resolvedEnt?.planId || null
+  const snap = normalizeBillingSnapshotFromApi({ billing, entitlements })
+  if (snap) cfg.billingSnapshot = snap
+  const serverTierId =
+    billing?.currentTierId || billing?.planId || snap?.activePlan?.planId || activeSub?.planId || resolvedEnt?.planId || null
 
   cfg.currentTierId = inferTierIdFromPlan(serverTierId, cfg.tiers, swarmAllowed)
   const activeTier = cfg.tiers.find((t) => t.id === cfg.currentTierId) || cfg.tiers[0]
-  if (activeTier && swarmAllowed) activeTier.swarmEnabled = true
+  if (activeTier && swarmAllowed && activeTier.id === cfg.currentTierId) activeTier.swarmEnabled = true
 
+  const primarySnapPool = snap?.pools?.find((p) => p.totalAmount > 0) || null
   if (billing?.usage && typeof billing.usage === 'object') {
     const u = billing.usage
     cfg.usage.used = Math.max(0, Number(u.used ?? 0))
@@ -251,6 +211,10 @@ export function hydrateEntitlementConfigFromApi(
     cfg.usage.used = Math.max(0, limit - remaining)
     const endIso = activeSub.currentPeriodEnd || activeSub.periodEnd
     cfg.usage.renewDate = endIso ? String(endIso).slice(0, 10) : ''
+  } else if (primarySnapPool) {
+    cfg.usage.limit = Math.max(1, primarySnapPool.totalAmount)
+    cfg.usage.used = Math.min(cfg.usage.limit, primarySnapPool.usedAmount)
+    cfg.usage.renewDate = primarySnapPool.expiresAt ? primarySnapPool.expiresAt.slice(0, 10) : ''
   } else {
     cfg.usage.limit = Math.max(1, Number(activeTier?.monthlyQuota || 6000))
     cfg.usage.used = Math.max(0, Number(billing?.usedQuota || 0))
@@ -262,6 +226,8 @@ export function hydrateEntitlementConfigFromApi(
     cfg.usage.sharedBalanceCny = formatCnyFromCredits(activeAccount.balanceCredits, cpy)
   } else if (billing?.balanceCredits !== undefined) {
     cfg.usage.sharedBalanceCny = formatCnyFromCredits(billing.balanceCredits, cpy)
+  } else if (snap?.wallet) {
+    cfg.usage.sharedBalanceCny = formatCnyFromCredits(snap.wallet.effectiveTotalBalancePoints, cpy)
   }
 
   if (Array.isArray(billing?.projectUsage)) cfg.projectUsage = normalizeProjectUsageRows(billing.projectUsage)
@@ -301,6 +267,9 @@ export function createPlansViewController({
   let statusTone = 'info'
   let ledgerFilter = 'all'
   let showTokenSplit = true
+  let focusedFeatureKey = null
+  let highlightTierId = null
+  let unlockContext = null
   const expandedProjects = new Set()
   let keydownBoundTarget = null
 
@@ -454,92 +423,17 @@ export function createPlansViewController({
   }
 
   function buildProjectLedgerRow(d, proj, cpy) {
-    const isOpen = expandedProjects.has(proj.projectId)
-    const rawTotal = proj.inputTokens + proj.cacheReadTokens + proj.outputTokens
-    const displayTokens = proj.billableTokens > 0 ? proj.billableTokens : rawTotal
-    const cachePct = computeCacheHitPct(proj.inputTokens, proj.cacheReadTokens)
-    const statusLabel = STATUS_LABELS_ZH[proj.status] || proj.status
-    const splitSummary = showTokenSplit
-      ? ` · 输入 ${formatTokensCompact(proj.inputTokens)}（缓存命中 ${formatTokensCompact(proj.cacheReadTokens)} · ${cachePct}%）/ 输出 ${formatTokensCompact(proj.outputTokens)}`
-      : ''
-
-    const headBtn = h('button', {
-      type: 'button', class: 'v5x-ledger-proj-head', 'aria-expanded': String(isOpen),
-      dataset: { toggleProject: proj.projectId },
-      on: {
-        click: () => {
-          if (expandedProjects.has(proj.projectId)) expandedProjects.delete(proj.projectId)
-          else expandedProjects.add(proj.projectId)
-          if (hostEl) render(hostEl)
-        },
+    return buildProjectLedgerRowNode(d, proj, {
+      cpy,
+      isOpen: expandedProjects.has(proj.projectId),
+      showTokenSplit,
+      onToggle: (pid) => {
+        if (expandedProjects.has(pid)) expandedProjects.delete(pid)
+        else expandedProjects.add(pid)
+        if (hostEl) render(hostEl)
       },
-    }, [
-      h('span', { class: 'v5x-ledger-chev', 'aria-hidden': 'true' }, [createLedgerChevronSvg(d)], d),
-      h('div', { class: 'v5x-ledger-pmeta' }, [
-        h('div', { class: 'v5x-ledger-pname', text: proj.title }, [], d),
-        h('div', { class: 'v5x-ledger-psub', text: `${statusLabel}${splitSummary}` }, [], d),
-      ], d),
-      h('div', { class: 'v5x-ledger-col-num', text: `${proj.turnCount} 轮` }, [], d),
-      h('div', { class: 'v5x-ledger-col-num', text: `${formatTokensCompact(displayTokens)} tokens` }, [], d),
-      h('div', { class: 'v5x-ledger-col-cost', text: `¥${formatCnyFromCredits(proj.chargedCredits, cpy)}` }, [], d),
-    ], d)
-
-    const children = [headBtn]
-    if (isOpen) {
-      const shareBase = Math.max(1, rawTotal)
-      const breakdownRows = [
-        { dot: 'is-in', label: '未命中输入 (Input)', desc: '新上下文与指令输入', tokens: proj.inputTokens, pct: Math.round((proj.inputTokens / shareBase) * 100), note: '100% 计权' },
-        { dot: 'is-cache', label: '缓存命中 (Cache Read)', desc: '上下文前缀复用显著降本', tokens: proj.cacheReadTokens, pct: Math.round((proj.cacheReadTokens / shareBase) * 100), note: `命中率 ${cachePct}%` },
-        { dot: 'is-out', label: '模型输出 (Output)', desc: '交付成稿、审校与工具输出', tokens: proj.outputTokens, pct: Math.round((proj.outputTokens / shareBase) * 100), note: `${proj.turnCount} 轮协作` },
-      ]
-
-      const detailTable = h('table', { class: 'v5x-detail-table' }, [
-        h('thead', {}, [h('tr', {}, [
-          h('th', { text: '用量组成' }, [], d),
-          h('th', { class: 'is-r', text: 'Tokens' }, [], d),
-          h('th', { text: '构成占比' }, [], d),
-          h('th', { class: 'is-r', text: '计费与说明' }, [], d),
-        ], d)], d),
-        h('tbody', {}, breakdownRows.map((row) => h('tr', {}, [
-          h('td', {}, [
-            h('div', { class: 'v5x-detail-name' }, [
-              h('span', { class: `v5x-detail-dot ${row.dot}`, 'aria-hidden': 'true' }, [], d),
-              h('span', { text: row.label }, [], d),
-            ], d),
-            h('div', { class: 'v5x-detail-sub', text: row.desc }, [], d),
-          ], d),
-          h('td', { class: 'is-r v5x-mono', text: row.tokens.toLocaleString('en-US') }, [], d),
-          h('td', {}, [h('div', { class: 'v5x-share-bar' }, [
-            h('div', { class: 'v5x-share-track' }, [
-              h('div', { class: `v5x-share-fill ${row.dot}`, style: { width: `${Math.min(100, row.pct)}%` } }, [], d),
-            ], d),
-            h('span', { class: 'v5x-share-pct v5x-mono', text: `${row.pct}%` }, [], d),
-          ], d)], d),
-          h('td', { class: 'is-r v5x-detail-note', text: row.note }, [], d),
-        ], d)), d),
-      ], d)
-
-      const detailFoot = h('div', { class: 'v5x-ledger-foot' }, [
-        h('span', {}, [
-          '计费加权 ',
-          h('strong', { class: 'v5x-mono', text: `${formatTokensCompact(proj.billableTokens)} tokens` }, [], d),
-          ' · 已结算 ',
-          h('strong', { class: 'v5x-mono', text: `¥${formatCnyFromCredits(proj.chargedCredits, cpy)}` }, [], d),
-          `（${proj.chargedCredits.toLocaleString('en-US')} 积分）· 更新于 ${formatUpdatedShort(proj.updatedAt)}`,
-        ], d),
-        h('button', {
-          type: 'button', class: 'v5x-micro-btn', dataset: { exportProjectCsv: proj.projectId },
-          text: '导出明细 CSV', on: { click: () => exportProjectCsv(proj) },
-        }, [], d),
-      ], d)
-
-      const laneSplitNode = buildProjectLaneSplitNode(d, proj, cpy)
-      children.push(
-        h('div', { class: 'v5x-ledger-details' }, laneSplitNode ? [laneSplitNode, detailTable, detailFoot] : [detailTable, detailFoot], d),
-      )
-    }
-
-    return h('div', { class: `v5x-ledger-proj${isOpen ? ' is-open' : ''}`, dataset: { projectUsageId: proj.projectId } }, children, d)
+      onExportCsv: (p) => exportProjectCsv(p),
+    })
   }
 
   function render(targetEl = hostEl) {
@@ -631,8 +525,11 @@ export function createPlansViewController({
       h('div', { class: 'v5x-qr-col' }, [
         h('div', { class: 'v5x-qr-top' }, [
           h('span', { class: 'v5x-qr-label' }, [
-            h('span', { text: activeTier.name }, [], d),
-            h('span', { class: `v5x-qr-tier-tag${activeTier.swarmEnabled ? '' : ' is-basic'}`, text: activeTier.swarmEnabled ? '专家团已解锁' : '单 Agent 协作' }, [], d),
+            h('span', { text: config.billingSnapshot?.activePlan?.planLabel || config.billingSnapshot?.entitlements?.planName || activeTier.name }, [], d),
+            h('span', {
+              class: `v5x-qr-tier-tag${(config.billingSnapshot?.entitlements?.values?.collaborationModes?.includes?.('swarm') || config.billingSnapshot?.entitlements?.isOperator || activeTier.swarmEnabled) ? '' : ' is-basic'}`,
+              text: (config.billingSnapshot?.entitlements?.values?.collaborationModes?.includes?.('swarm') || config.billingSnapshot?.entitlements?.isOperator || activeTier.swarmEnabled) ? '专家团已解锁' : '标准协同',
+            }, [], d),
           ], d),
           h('span', { id: 'v5x-qr-usage-num', class: `v5x-qr-num${quotaToneClass}`, text: `${used.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')}` }, [], d),
         ], d),
@@ -674,6 +571,25 @@ export function createPlansViewController({
     const dualPoolCardNode = buildDualPoolCardNode(d, config)
     if (dualPoolCardNode) bodyChildren.push(dualPoolCardNode)
 
+    const snapshotPoolsNode = buildBillingSnapshotPoolsNode(d, config, { onOpenBillingPortal })
+    if (snapshotPoolsNode) bodyChildren.push(snapshotPoolsNode)
+
+    const entitlementsMatrixNode = buildEntitlementsMatrixNode(d, config, {
+      focusedFeatureKey,
+      unlockContext,
+      onFocusFeature: (key, target) => {
+        focusedFeatureKey = key
+        highlightTierId = target?.planId || null
+        if (hostEl) render(hostEl)
+      },
+      onSelectUpgradePlan: (planId) => {
+        const targetTier = config.tiers.find((t) => t.id === planId) || config.tiers.find((t) => t.swarmEnabled)
+        if (targetTier && targetTier.id !== config.currentTierId) void handleSelectTier(targetTier)
+        else onOpenBillingPortal?.({ tierId: planId, tab: 'wallet' })
+      },
+    })
+    if (entitlementsMatrixNode) bodyChildren.push(entitlementsMatrixNode)
+
     const ledgerToolbar = h('div', { class: 'v5x-ledger-toolbar' }, [
       h('div', { class: 'v5x-ledger-title-wrap' }, [
         h('h2', { class: 'v5x-ledger-h2', text: '按项目透明账单' }, [], d),
@@ -699,12 +615,13 @@ export function createPlansViewController({
     const currentIdx = config.tiers.findIndex((t) => t.id === config.currentTierId)
     const tierCards = config.tiers.map((t, idx) => {
       const isCur = t.id === config.currentTierId
+      const isHighlighted = !isCur && Boolean(highlightTierId) && t.id === highlightTierId
       const isBusy = busyTierId === t.id
       const price = isAnnual ? t.annualPrice : t.monthlyPrice
       const isUpgrade = idx > currentIdx
-      const ctaClass = isCur ? 'is-current-btn' : isUpgrade && (idx === config.tiers.length - 1 || t.highlight) ? 'is-solid' : 'is-outline'
+      const ctaClass = isCur ? 'is-current-btn' : (isHighlighted || (isUpgrade && (idx === config.tiers.length - 1 || t.highlight))) ? 'is-solid' : 'is-outline'
       const ctaLabel = isBusy ? '处理中…' : isCur ? '当前使用中' : isUpgrade ? `升级至${t.name.split(' · ')[0]}` : `切换至${t.name.split(' · ')[0]}`
-      return h('div', { class: `v5x-tier-card${isCur ? ' is-current' : ''}`, dataset: { tierId: t.id } }, [
+      return h('div', { class: `v5x-tier-card${isCur ? ' is-current' : ''}${isHighlighted ? ' is-highlighted' : ''}`, dataset: { tierId: t.id, ...(isHighlighted ? { highlighted: 'true' } : {}) } }, [
         h('div', { class: 'v5x-tier-head' }, [
           h('span', { class: 'v5x-tier-name', text: t.name }, [], d),
           h('span', { class: `v5x-tier-pill${isCur ? '' : ' is-subtle'}`, text: isCur ? '当前方案' : t.badge }, [], d),
@@ -787,6 +704,12 @@ export function createPlansViewController({
     },
     setBillingCycle: (cycle) => {
       config.billingCycle = cycle === 'annual' ? 'annual' : 'monthly'
+      if (hostEl && scrimEl && scrimEl.parentNode) render(hostEl)
+    },
+    setUnlockContext: (opts = null) => {
+      focusedFeatureKey = opts?.featureKey || opts?.unlockContext?.featureKey || null
+      highlightTierId = opts?.highlightTierId || opts?.unlockContext?.requiredPlanId || null
+      unlockContext = opts?.unlockContext || null
       if (hostEl && scrimEl && scrimEl.parentNode) render(hostEl)
     },
     toggleAutoBalanceFallback: handleToggleAutoFallback,

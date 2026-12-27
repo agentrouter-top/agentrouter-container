@@ -1,14 +1,19 @@
-// 4-Tier Lane Quota Policy Resolver (`account_override -> env_override -> recipe_default -> platform_default`)
+// 5-Tier Lane Quota Policy Resolver:
+//   account_override -> env_override -> active_plan_snapshot -> recipe_default -> platform_default
 // and strict startup environment variable parser for the Dual-Pool Frontdesk Reserve substrate.
 import { z } from 'zod'
 import {
+  AgyEffortLevelSchema,
   DEFAULT_LANE_QUOTA_POLICY,
   LaneQuotaMessagesSchema,
   LaneQuotaPolicySchema,
   LaneQuotaReserveModeSchema,
+  PlanLaneQuotaPolicyPatchSchema,
+  ReserveEffortStrategySchema,
   type LaneQuotaMessages,
   type LaneQuotaPolicy,
   type LaneQuotaPolicySource,
+  type PlanLaneQuotaPolicyPatch,
   type UsageQuotaPolicy,
 } from '@agentrouter-top/container-protocol'
 
@@ -32,6 +37,11 @@ export const LaneQuotaPolicyOverrideSchema = z.object({
   workerLeaseTokens: z.number().int().nonnegative().optional(),
   workerLeaseTtlSeconds: z.number().int().min(60).max(3600).optional(),
   protectedLaneMaxWriteBytesWhenGated: z.number().int().nonnegative().optional(),
+  reserveEffortLevel: AgyEffortLevelSchema.nullable().optional(),
+  reserveEffortApplyStrategy: ReserveEffortStrategySchema.optional(),
+  planLanePolicies: z
+    .record(z.string().trim().min(1).max(64), PlanLaneQuotaPolicyPatchSchema)
+    .optional(),
   messages: LaneQuotaMessagesSchema.optional(),
 })
 export type LaneQuotaPolicyOverride = z.infer<typeof LaneQuotaPolicyOverrideSchema>
@@ -163,6 +173,30 @@ export function parseLaneQuotaEnvOverrides(
     hasAny = true
   }
 
+  const rawEffortLevel = env.FRONTDESK_RESERVE_EFFORT_LEVEL?.trim()
+  if (rawEffortLevel) {
+    base.reserveEffortLevel =
+      rawEffortLevel.toLowerCase() === 'null'
+        ? null
+        : AgyEffortLevelSchema.parse(rawEffortLevel.toLowerCase())
+    hasAny = true
+  }
+
+  const rawEffortStrategy = env.RESERVE_EFFORT_APPLY_STRATEGY?.trim()
+  if (rawEffortStrategy) {
+    base.reserveEffortApplyStrategy = ReserveEffortStrategySchema.parse(rawEffortStrategy)
+    hasAny = true
+  }
+
+  const rawAdvisorNote = env.FRONTDESK_UPGRADE_ADVISOR_NOTE?.trim()
+  if (rawAdvisorNote) {
+    base.messages = {
+      ...((base.messages as Record<string, unknown> | undefined) ?? {}),
+      frontdeskUpgradeAdvisorNote: rawAdvisorNote,
+    }
+    hasAny = true
+  }
+
   if (!hasAny) return null
   const validated = LaneQuotaPolicyOverrideSchema.parse(base)
   // Cross-validate against defaults so startup rejects invalid combinations immediately
@@ -196,6 +230,11 @@ function mergePolicyTiers(
           ...((acc.perLaneFairUseDailyCaps as Record<string, number> | undefined) ?? {}),
           ...(v as Record<string, number>),
         }
+      } else if (k === 'planLanePolicies') {
+        acc.planLanePolicies = {
+          ...((acc.planLanePolicies as Record<string, PlanLaneQuotaPolicyPatch> | undefined) ?? {}),
+          ...(v as Record<string, PlanLaneQuotaPolicyPatch>),
+        }
       } else {
         acc[k] = v
       }
@@ -213,29 +252,54 @@ export function parseAccountLaneQuotaOverride(
 }
 
 /**
- * Resolve the effective `LaneQuotaPolicy` using the locked 4-tier precedence:
- *   Tier 1 (Highest): account_override (`billing_accounts.lane_quota_override`)
- *   Tier 2:           env_override (`LANE_QUOTA_POLICY_JSON` + scalar env vars)
- *   Tier 3:           recipe_default (`ContainerDefinition.pricingPolicy.usageQuota.laneQuota`)
- *   Tier 4 (Base):    platform_default (`DEFAULT_LANE_QUOTA_POLICY`)
+ * Resolve the effective `LaneQuotaPolicy` using the locked 5-tier precedence:
+ *   Tier 1 (Highest): account_override       (`billing_accounts.lane_quota_override`)
+ *   Tier 2:           env_override           (`LANE_QUOTA_POLICY_JSON` + scalar env vars)
+ *   Tier 3:           active_plan_snapshot   (`billing_subscriptions.plan_snapshot.laneQuotaPolicy` or `planLanePolicies[activePlanId]`)
+ *   Tier 4:           recipe_default         (`ContainerDefinition.pricingPolicy.usageQuota.laneQuota`)
+ *   Tier 5 (Base):    platform_default       (`DEFAULT_LANE_QUOTA_POLICY`, `reserveEffortLevel: 'medium'`)
  */
 export function resolveEffectiveLaneQuotaPolicy(params: {
   usageQuotaPolicy?: UsageQuotaPolicy | null
   envOverride?: LaneQuotaPolicyOverride | null
+  activePlanId?: string | null
+  activePlanLaneQuotaPolicy?: PlanLaneQuotaPolicyPatch | Record<string, unknown> | null
   accountOverride?: unknown
 }): { policy: LaneQuotaPolicy; source: LaneQuotaPolicySource } {
   const recipeDefault = params.usageQuotaPolicy?.laneQuota ?? null
   const envOverride = params.envOverride ?? null
   const accountOverride = parseAccountLaneQuotaOverride(params.accountOverride)
 
+  // Tier 3: Plan-specific lane policy (buy-time immutable snapshot preferred; falls back to planLanePolicies[activePlanId])
+  let planPolicyTier: PlanLaneQuotaPolicyPatch | null = null
+  const parsedSnapshotPolicy = params.activePlanLaneQuotaPolicy
+    ? PlanLaneQuotaPolicyPatchSchema.safeParse(params.activePlanLaneQuotaPolicy)
+    : null
+  const planId = params.activePlanId?.trim() || null
+  const catalogPlanPatch =
+    planId
+      ? (envOverride?.planLanePolicies?.[planId] ??
+          recipeDefault?.planLanePolicies?.[planId] ??
+          null)
+      : null
+  if (parsedSnapshotPolicy?.success && Object.keys(parsedSnapshotPolicy.data).length > 0) {
+    planPolicyTier = catalogPlanPatch
+      ? (mergePolicyTiers([catalogPlanPatch, parsedSnapshotPolicy.data]) as PlanLaneQuotaPolicyPatch)
+      : parsedSnapshotPolicy.data
+  } else if (catalogPlanPatch && Object.keys(catalogPlanPatch).length > 0) {
+    planPolicyTier = catalogPlanPatch
+  }
+
   let source: LaneQuotaPolicySource = 'platform_default'
   if (accountOverride) source = 'account_override'
   else if (envOverride) source = 'env_override'
+  else if (planPolicyTier) source = 'active_plan_snapshot'
   else if (recipeDefault) source = 'recipe_default'
 
   const merged = mergePolicyTiers([
     DEFAULT_LANE_QUOTA_POLICY,
     recipeDefault,
+    planPolicyTier,
     envOverride,
     accountOverride,
   ])
@@ -249,11 +313,18 @@ export function resolveEffectiveLaneQuotaPolicy(params: {
     const withoutAccount = mergePolicyTiers([
       DEFAULT_LANE_QUOTA_POLICY,
       recipeDefault,
+      planPolicyTier,
       envOverride,
     ])
     return {
       policy: LaneQuotaPolicySchema.parse(withoutAccount),
-      source: envOverride ? 'env_override' : recipeDefault ? 'recipe_default' : 'platform_default',
+      source: envOverride
+        ? 'env_override'
+        : planPolicyTier
+          ? 'active_plan_snapshot'
+          : recipeDefault
+            ? 'recipe_default'
+            : 'platform_default',
     }
   }
   return { policy: LaneQuotaPolicySchema.parse(merged), source }

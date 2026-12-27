@@ -1,17 +1,20 @@
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { z } from 'zod'
-import type {
-  BillingAccountMember,
-  BillingMemberRole,
-  BillingSubscription,
-  CreditAccount,
-  CreditLedgerEntry,
-  OrganizationUsageBreakdown,
-  ProjectUsageSummary,
+import {
+  PlanCatalogEntrySchema,
+  type BillingAccountMember,
+  type BillingMemberRole,
+  type BillingSubscription,
+  type CreditAccount,
+  type CreditLedgerEntry,
+  type OrganizationUsageBreakdown,
+  type PlanCatalogEntry,
+  type ProjectUsageSummary,
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
+import { buildImmutablePlanSnapshot } from './plan-catalog-repo.ts'
 import {
   mapBillingAccountMember,
   mapBillingAccountRow,
@@ -510,12 +513,43 @@ export class OrgSubscriptionsDomain {
 
       let carryRemaining = 0
       if (existingSub) {
-        carryRemaining = Math.max(0, existingSub.monthlyTokensTotal - existingSub.monthlyTokensUsed)
+        const existingIsTrial =
+          existingSub.planKind === 'trial_welcome' || existingSub.planKind === 'referral_trial'
+        carryRemaining = existingIsTrial
+          ? 0
+          : Math.max(0, existingSub.monthlyTokensTotal - existingSub.monthlyTokensUsed)
         await client.query(
           `UPDATE billing_subscriptions SET status = 'cancelled', updated_at = NOW() WHERE id = $1`,
           [existingSub.id],
         )
       }
+
+      // Freeze buy-time immutable PlanSnapshot so future catalog/price edits never corrupt running subscriptions
+      const catalogEntry: PlanCatalogEntry =
+        this.ctx.findPlanCatalogEntry?.(plan.id) ??
+        PlanCatalogEntrySchema.parse({
+          planId: plan.id,
+          label: plan.label,
+          summary: plan.summary,
+          scope: 'app_scoped',
+          planKind: 'monthly_pool',
+          priceFen: plan.priceCredits,
+          priceCredits: plan.priceCredits,
+          billingCycleDays: 30,
+          resetPolicy: 'monthly_cycle',
+          poolPoints: 0,
+          monthlyTokens: plan.monthlyTokens,
+          waiveOutcomeFee: plan.waiveOutcomeFee,
+          allowImmediateUpload: plan.allowImmediateUpload,
+          entitlements:
+            plan.maxActiveProjects !== undefined
+              ? { maxActiveProjects: plan.maxActiveProjects }
+              : {},
+        })
+      const planSnapshot = buildImmutablePlanSnapshot(catalogEntry)
+      const cycleDays = catalogEntry.billingCycleDays ?? 30
+      const poolUnit: 'points' | 'billable_tokens' =
+        catalogEntry.poolPoints > 0 ? 'points' : 'billable_tokens'
 
       const subId = `sub_${randomUUID().replace(/-/g, '').slice(0, 12)}`
       const totalTokens = plan.monthlyTokens + carryRemaining
@@ -523,14 +557,37 @@ export class OrgSubscriptionsDomain {
         `INSERT INTO billing_subscriptions (
            id, billing_account_id, plan_id, plan_label, status,
            monthly_tokens_total, monthly_tokens_used, price_credits,
+           scope, plan_kind, reset_policy, pool_unit,
+           pool_points_total, pool_points_used,
+           worker_pool_cap_points, worker_pool_used_points,
+           worker_frozen_reason, plan_snapshot,
            period_start, period_end, created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, 'active',
            $5, 0, $6,
-           NOW(), NOW() + INTERVAL '30 days', NOW(), NOW()
+           $7, $8, $9, $10,
+           $11, 0,
+           $12, 0,
+           NULL, $13::jsonb,
+           NOW(), NOW() + ($14::int * INTERVAL '1 day'), NOW(), NOW()
          )
          RETURNING *`,
-        [subId, targetAccount.id, plan.id, plan.label, totalTokens, plan.priceCredits],
+        [
+          subId,
+          targetAccount.id,
+          plan.id,
+          plan.label,
+          totalTokens,
+          plan.priceCredits,
+          catalogEntry.scope,
+          catalogEntry.planKind,
+          catalogEntry.resetPolicy,
+          poolUnit,
+          catalogEntry.poolPoints,
+          catalogEntry.workerPoolCapPoints,
+          JSON.stringify(planSnapshot),
+          cycleDays,
+        ],
       )
 
       // Unlock open consult projects for this billing account if plan allows immediate upload

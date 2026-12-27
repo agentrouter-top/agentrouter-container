@@ -873,9 +873,22 @@ describe('Gentle Dual-Role Time-Awareness Guard (coordinator 120s & frontdesk 60
       ),
     ).toBeNull()
 
-    // Customer-progress MCP tool (including namespaced variant) also resets frontdesk timer
+    // Brief text status posts (`container_post_text` / `container_post_message`) MUST NOT wipe
+    // accumulated heavy solo work time; only real delegation or terminal delivery resets the timer.
     expect(
       coordDisciplineMod.isDelegationOrProgressTool('container_post_text', {}, 'frontdesk'),
+    ).toBe(false)
+    expect(
+      coordDisciplineMod.isDelegationOrProgressTool('container_post_message', {}, 'frontdesk'),
+    ).toBe(false)
+    expect(
+      coordDisciplineMod.isDelegationOrProgressTool('container_dispatch_specialist', {}, 'frontdesk'),
+    ).toBe(true)
+    expect(
+      coordDisciplineMod.isDelegationOrProgressTool('teamwork', {}, 'frontdesk'),
+    ).toBe(true)
+    expect(
+      coordDisciplineMod.isDelegationOrProgressTool('container_publish_deliverables', {}, 'frontdesk'),
     ).toBe(true)
     expect(
       coordDisciplineMod.isDelegationOrProgressTool('mcp_abp_container_update_studio_status', {}, 'frontdesk'),

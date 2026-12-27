@@ -115,6 +115,7 @@ import {
   buildWatchPrompt,
   buildWorkerPrompt,
 } from './watch/prompt-builders.ts'
+import { evaluateWatchRuntimeEntitlement } from './watch/entitlements-effort.ts'
 import {
   detectSafetyNetDispatch,
   sanitizeWatchCustomerSummary,
@@ -123,6 +124,7 @@ import {
   StreamJsonTurnAccumulator,
   buildRunnerCommand,
   parseRunnerJsonOutput,
+  resolveLaneEffort,
   resolveLaneModel,
   type StreamJsonStepActivity,
 } from './watch/runner-command.ts'
@@ -232,6 +234,7 @@ export {
   resolveAgyAppDataDir,
 }
 export * from './watch/types.ts'
+export * from './watch/entitlements-effort.ts'
 export * from './watch/runner-command.ts'
 export * from './watch/warm-pool.ts'
 export * from './watch/state.ts'
@@ -3467,10 +3470,11 @@ export class AgentWatchDaemon {
 
     const streamProfile = this.getEffectiveCliStreamProfile()
     const turnBudget = new TurnEdgeBudget(streamProfile.maxPayloadBytesPerTurn)
-    const collaborationMode =
+    const rawCollaborationMode =
       slashBatch.directiveCommand?.command === 'swarm'
         ? 'swarm'
         : extractCollaborationModeFromEvents(newCustomerEvents)
+    let collaborationMode: CollaborationMode = rawCollaborationMode
     const turnSwarmRelays: SwarmBoardRelay[] = []
     this.activeTurnBudgets.set(project.id, turnBudget)
     this.activeTurnBudgets.set(`${project.id}:${lane}`, turnBudget)
@@ -3506,6 +3510,31 @@ export class AgentWatchDaemon {
           quotaStatus: claimed.project.usageSummary?.quotaStatus ?? 'blocked',
         })
         return
+      }
+
+      // Authoritative Watch runtime entitlement gate (blocks/downgrades /swarm when unentitled or reserve_only)
+      const entitlementGate = evaluateWatchRuntimeEntitlement(claimed.project, {
+        events: newCustomerEvents,
+        collaborationMode: rawCollaborationMode,
+        slashCommand: slashBatch.directiveCommand?.command ?? null,
+      })
+      collaborationMode = entitlementGate.effectiveCollaborationMode
+      const effectiveSlashDirective =
+        slashBatch.directiveCommand &&
+        !(entitlementGate.stripSwarmSlashDirective && slashBatch.directiveCommand.command === 'swarm')
+          ? {
+              command: slashBatch.directiveCommand.command,
+              focusText: slashBatch.directiveCommand.rest || undefined,
+            }
+          : null
+      if (entitlementGate.downgraded) {
+        this.log('INFO', 'watch_swarm_entitlement_downgraded', {
+          projectId: project.id,
+          lane,
+          reason: entitlementGate.reason,
+          effectiveMode: entitlementGate.effectiveModeLabel,
+          upgradePlanName: entitlementGate.upgradePlanName ?? 'none',
+        })
       }
       if (reason === 'mesh_event') {
         const postClaimMesh = await checkPostClaimMeshWakeup({
@@ -3885,18 +3914,14 @@ export class AgentWatchDaemon {
           workerRunningNow: workerActiveNow,
           customInstructions,
           collaborationMode,
-          slashDirective: slashBatch.directiveCommand
-            ? {
-                command: slashBatch.directiveCommand.command,
-                focusText: slashBatch.directiveCommand.rest || undefined,
-              }
-            : null,
+          slashDirective: effectiveSlashDirective,
           voiceAttachments,
           handoffContext,
           platformReplies: injectedPlatformReplies,
           meshItems: injectedMeshItems,
           uploadSoftHint,
           directoryIndex: directoryIndexForPrompt,
+          entitlementNotice: entitlementGate.noticeBlock,
         })
         promptFile = path.join(syncResult.sandboxDir, FRONTDESK_PROMPT_FILENAME)
       } else {
@@ -3911,22 +3936,39 @@ export class AgentWatchDaemon {
           priorHandledSeq: state.lastHandledSeq,
           customInstructions,
           collaborationMode,
-          slashDirective: slashBatch.directiveCommand
-            ? {
-                command: slashBatch.directiveCommand.command,
-                focusText: slashBatch.directiveCommand.rest || undefined,
-              }
-            : null,
+          slashDirective: effectiveSlashDirective,
           voiceAttachments,
           handoffContext,
           platformReplies: injectedPlatformReplies,
           meshItems: injectedMeshItems,
           uploadSoftHint,
           directoryIndex: directoryIndexForPrompt,
+          entitlementNotice: entitlementGate.noticeBlock,
         })
         promptFile = path.join(syncResult.sandboxDir, WATCH_PROMPT_FILENAME)
       }
       await writeFile(promptFile, promptText, 'utf8')
+
+      const effectiveEffort = resolveLaneEffort(
+        {
+          ...this.config,
+          frontdeskModel: this.effectiveFrontdeskModel,
+          workerModel: this.effectiveWorkerModel,
+        },
+        {
+          project: claimed.project,
+          sandboxDir: syncResult.sandboxDir,
+          promptFile,
+          promptText,
+          conversationId: currentConversationId,
+          reason,
+          lane,
+          model: effectiveModel,
+          newCustomerEvents,
+          lastEventSeq: targetSeq,
+          signal: new AbortController().signal,
+        },
+      )
 
       const seqsSummary =
         newCustomerEvents.length > 0
@@ -3939,6 +3981,7 @@ export class AgentWatchDaemon {
         reason,
         runner: this.config.runner,
         model: effectiveModel ?? 'default',
+        effort: effectiveEffort ?? 'default',
         resume: Boolean(currentConversationId),
         conversationId: currentConversationId ?? 'new',
         eventSeqs: seqsSummary,
@@ -4001,6 +4044,7 @@ export class AgentWatchDaemon {
       const activityTurnKey = `${state.turnCount + 1}:${targetSeq}:${startedAt}`
       let activeConvIdForSwarm: string | null = currentConversationId
       const attachTurnSwarmRelay = (convId: string | null | undefined, forceAttach = false) => {
+        if (!entitlementGate.allowSwarmBoardRelay) return
         if ((collaborationMode !== 'swarm' && !forceAttach) || !convId) return
         const relay = this.ensureSwarmBoardRelayAttached({
           projectId: project.id,
@@ -4058,6 +4102,7 @@ export class AgentWatchDaemon {
             reason,
             lane,
             model: effectiveModel,
+            effort: effectiveEffort,
             isolationProfileId: this.effectiveIsolationProfileId,
             strictIsolation: this.config.strictIsolation,
             cliStreamProfile: streamProfile,
@@ -5335,7 +5380,8 @@ export class AgentWatchDaemon {
 
     const streamProfile = this.getEffectiveCliStreamProfile()
     const turnBudget = new TurnEdgeBudget(streamProfile.maxPayloadBytesPerTurn)
-    const collaborationMode: CollaborationMode = dispatch.collaborationMode ?? 'teamwork'
+    const rawWorkerCollaborationMode: CollaborationMode = dispatch.collaborationMode ?? 'teamwork'
+    let collaborationMode: CollaborationMode = rawWorkerCollaborationMode
     const workerSwarmRelays: SwarmBoardRelay[] = []
     this.activeTurnBudgets.set(project.id, turnBudget)
     this.activeTurnBudgets.set(`${project.id}:worker`, turnBudget)
@@ -5614,6 +5660,19 @@ export class AgentWatchDaemon {
       }))
 
       // 4. Build worker prompt & write to isolated per-job prompt file
+      const workerEntitlementGate = evaluateWatchRuntimeEntitlement(claimed.project, {
+        dispatch,
+        collaborationMode: rawWorkerCollaborationMode,
+      })
+      collaborationMode = workerEntitlementGate.effectiveCollaborationMode
+      if (workerEntitlementGate.downgraded) {
+        this.log('INFO', 'watch_worker_swarm_entitlement_downgraded', {
+          projectId: project.id,
+          dispatchId,
+          reason: workerEntitlementGate.reason,
+          upgradePlanName: workerEntitlementGate.upgradePlanName ?? 'none',
+        })
+      }
       const customInstructions = await this.loadCustomInstructions()
       const promptText = buildWorkerPrompt({
         container: this.containerCache,
@@ -5626,6 +5685,7 @@ export class AgentWatchDaemon {
         conversationId: specialistConversationId,
         customInstructions,
         collaborationMode,
+        entitlementNotice: workerEntitlementGate.noticeBlock,
       })
       const safeDispatchId = sanitizeSegment(dispatchId)
       const promptFilename =
@@ -5689,6 +5749,7 @@ export class AgentWatchDaemon {
       const workerTurnKey = `${(watchState?.workerTurnCount ?? 0) + 1}:${dispatchId}:${dispatch.taskType}:${startedAt}`
       let activeWorkerConvId: string | null = specialistConversationId
       const attachWorkerSwarmRelay = (convId: string | null | undefined, forceAttach = false) => {
+        if (!workerEntitlementGate.allowSwarmBoardRelay) return
         if ((collaborationMode !== 'swarm' && !forceAttach) || !convId) return
         const relay = this.ensureSwarmBoardRelayAttached({
           projectId: project.id,

@@ -40,10 +40,8 @@ import {
   attachLaneQuotaToUsageSummary,
   type WalletActiveLeaseTotals,
 } from '../billing/lane-quota-engine.ts'
-import {
-  resolveEffectiveLaneQuotaPolicy,
-  type LaneQuotaPolicyOverride,
-} from '../billing/lane-quota-policy.ts'
+import { extractSubscriptionUnifiedFields } from '../billing/plan-catalog-repo.ts'
+import { resolveEffectiveLaneQuotaPolicy, type LaneQuotaPolicyOverride } from '../billing/lane-quota-policy.ts'
 import {
   currentBillingPeriodKey,
   type BillingAccountRow,
@@ -344,6 +342,7 @@ export function mapProject(
     uploadUnlocked: row.upload_unlocked !== undefined ? Boolean(row.upload_unlocked) : true,
     studioStatus: row.studio_status ? StudioStatusSummarySchema.parse(row.studio_status) : null,
     usageSummary,
+    ...(overlay.runtimeEntitlements !== undefined ? { runtimeEntitlements: overlay.runtimeEntitlements } : {}),
     currentStageId: row.current_stage_id ? String(row.current_stage_id) : null,
     intakeData: (row.intake_data ?? {}) as Record<string, unknown>,
     mountedVaultProfileId: row.mounted_vault_profile_id ? String(row.mounted_vault_profile_id) : null,
@@ -528,7 +527,7 @@ export async function enrichProjectRowsQuery(params: {
         : policy?.overageMode === 'metered_overage'
           ? (walletBalances.get(walletSubject) ?? 0)
           : undefined
-    const resolvedLane = resolveEffectiveLaneQuotaPolicy({ usageQuotaPolicy: policy, envOverride: laneQuotaEnvOverride, accountOverride: acc?.laneQuotaOverride })
+    const resolvedLane = resolveEffectiveLaneQuotaPolicy({ usageQuotaPolicy: policy, envOverride: laneQuotaEnvOverride, activePlanId: sub?.planId ?? null, activePlanLaneQuotaPolicy: sub?.planSnapshot?.laneQuotaPolicy ?? null, accountOverride: acc?.laneQuotaOverride })
     return mapProject(row, policy, {
       ...overlay,
       laneQuotaPolicy: resolvedLane.policy,
@@ -565,6 +564,7 @@ export function mapBillingSubscription(row: Record<string, unknown>): BillingSub
     priceCredits: Number(row.price_credits ?? 0),
     periodStart: toIso(row.period_start),
     periodEnd: toIso(row.period_end),
+    ...extractSubscriptionUnifiedFields(row),
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   }

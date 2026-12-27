@@ -101,6 +101,30 @@ export async function tryRoutePublicAuth(
         isGuest,
         isExplicitOperator,
       })
+      const runtimeEntitlements = identity?.subject
+        ? await store.resolveRuntimeEntitlementsForSubject({
+            subject: identity.subject,
+            isGuest,
+            isExplicitOperator,
+          })
+        : {
+            planId: entitlements.planId,
+            planName: entitlements.planName,
+            collaborationModes: [
+              'single',
+              ...(Array.isArray(entitlements.values.collaborationModes)
+                ? entitlements.values.collaborationModes.map(String)
+                : ['teamwork']),
+            ],
+            liveTeamBoard: entitlements.values.liveTeamBoard === true,
+            swarmUpgradePlanName:
+              entitlements.upgradeTargets.collaborationModes?.byValue?.swarm?.planName ??
+              entitlements.upgradeTargets.collaborationModes?.planName ??
+              null,
+            reserveEffortLevel: store.resolveLaneQuotaPolicy().policy.reserveEffortLevel ?? 'medium',
+            reserveEffortApplyStrategy:
+              store.resolveLaneQuotaPolicy().policy.reserveEffortApplyStrategy ?? 'cli_flag_respawn',
+          }
       const dbAutoRelease = identity?.subject
         ? await loadSubjectAutoReleaseOverride(store.pool, identity.subject)
         : null
@@ -128,10 +152,15 @@ export async function tryRoutePublicAuth(
         maxProjectStorageBytes: config.maxProjectStorageBytes,
         voiceTranscribeEnabled: config.asrEnabled,
         meetingCaptureEnabled: Boolean(
-          config.asrEnabled && config.container.audioIngest?.enabled !== false,
+          config.asrEnabled &&
+            config.container.audioIngest?.enabled !== false &&
+            (isExplicitOperator || entitlements.values.meetingCaptureEnabled !== false),
         ),
         aiAccess,
         entitlements,
+        runtimeEntitlements,
+        reserveEffortLevel: runtimeEntitlements.reserveEffortLevel,
+        billingAuthorityMode: config.billingAuthorityMode,
         entitlementDefinitions: store.getEntitlementDefinitions(),
         workspaceAccess,
         authMode: auth.authMode,

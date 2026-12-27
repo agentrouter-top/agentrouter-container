@@ -405,7 +405,18 @@ export function buildAccountBillingLaneQuota(params: {
     ProjectUsageSummary,
     'overageMode' | 'blocked' | 'quotaStatus' | 'effectiveIncludedTokens' | 'hardCapTokens'
   >
-  activeSubscription: { monthlyTokensTotal: number; monthlyTokensUsed: number } | null
+  activeSubscription: {
+    id?: string
+    planKind?: string
+    poolUnit?: 'points' | 'billable_tokens'
+    poolPointsTotal?: number
+    poolPointsUsed?: number
+    workerPoolCapPoints?: number | null
+    workerPoolUsedPoints?: number
+    workerFrozenReason?: string | null
+    monthlyTokensTotal: number
+    monthlyTokensUsed: number
+  } | null
   memberMonthlyTokenLimit: number | null
   memberMonthlyTokensUsed: number
   activeLeases: WalletActiveLeaseTotals
@@ -420,6 +431,39 @@ export function buildAccountBillingLaneQuota(params: {
     (usageQuotaPolicy?.overageMode === 'metered_overage'
       ? usageQuotaPolicy.overageCreditsPerUnit
       : 0)
+  const subPools: LaneQuotaAccountSnapshot['pools'] =
+    activeSubscription &&
+    (activeSubscription.workerFrozenReason ||
+      activeSubscription.workerPoolCapPoints !== undefined ||
+      (activeSubscription.poolUnit === 'points' && (activeSubscription.poolPointsTotal ?? 0) > 0))
+      ? [
+          {
+            poolId: activeSubscription.id ?? 'sub_active',
+            planKind: activeSubscription.planKind ?? 'monthly_pool',
+            unit:
+              activeSubscription.poolUnit === 'points' && (activeSubscription.poolPointsTotal ?? 0) > 0
+                ? 'points'
+                : 'billable_tokens',
+            totalAmount:
+              activeSubscription.poolUnit === 'points' && (activeSubscription.poolPointsTotal ?? 0) > 0
+                ? (activeSubscription.poolPointsTotal ?? 0)
+                : activeSubscription.monthlyTokensTotal,
+            usedAmount:
+              activeSubscription.poolUnit === 'points' && (activeSubscription.poolPointsTotal ?? 0) > 0
+                ? (activeSubscription.poolPointsUsed ?? 0)
+                : activeSubscription.monthlyTokensUsed,
+            remainingAmount: Math.max(
+              0,
+              activeSubscription.poolUnit === 'points' && (activeSubscription.poolPointsTotal ?? 0) > 0
+                ? (activeSubscription.poolPointsTotal ?? 0) - (activeSubscription.poolPointsUsed ?? 0)
+                : activeSubscription.monthlyTokensTotal - activeSubscription.monthlyTokensUsed,
+            ),
+            workerPoolCapAmount: activeSubscription.workerPoolCapPoints ?? null,
+            workerPoolUsedAmount: activeSubscription.workerPoolUsedPoints ?? 0,
+            workerFrozenReason: activeSubscription.workerFrozenReason ?? null,
+          },
+        ]
+      : undefined
   return buildLaneQuotaSummary(
     {
       payerType: params.payerType,
@@ -440,6 +484,7 @@ export function buildAccountBillingLaneQuota(params: {
       activeLeasedPassTokens: activeLeases.activeLeasedPassTokens,
       activeLeasedIncludedTokens: activeLeases.activeLeasedIncludedTokens,
       activeWorkerLeases: activeLeases.activeWorkerLeases,
+      ...(subPools ? { pools: subPools } : {}),
       ...(params.workerArrearsCredits !== undefined
         ? { workerArrearsCredits: params.workerArrearsCredits }
         : {}),
@@ -469,6 +514,10 @@ export async function assertReserveBulkWriteAllowedTx(
   })
   const { policy: lanePolicy, source: laneSource } = ctx.resolveLaneQuotaPolicy(
     billingCtx.account.laneQuotaOverride,
+    {
+      activePlanId: billingCtx.subscription?.planId ?? null,
+      activePlanLaneQuotaPolicy: billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ?? null,
+    },
   )
   if (
     !lanePolicy.enabled ||

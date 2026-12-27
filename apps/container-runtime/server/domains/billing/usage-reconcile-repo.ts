@@ -148,6 +148,7 @@ export class UsageReconcileDomain {
         })
         const { policy: lanePolicy, source: laneSource } = this.ctx.resolveLaneQuotaPolicy(
           billingCtx.account.laneQuotaOverride,
+          { activePlanId: billingCtx.subscription?.planId ?? null, activePlanLaneQuotaPolicy: billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ?? null },
         )
         const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
         let balance = acc.balanceCredits

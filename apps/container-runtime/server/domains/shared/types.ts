@@ -23,11 +23,14 @@ import type {
   LaneQuotaPolicy,
   LaneQuotaPolicySource,
   MonthlyPlanDefinition,
+  PlanCatalogEntry,
+  PlanLaneQuotaPolicyPatch,
   Project,
   ProjectAnnotation,
   ProjectArtifactView,
   ProjectEvent,
   ProjectUsageSummary,
+  RuntimeEntitlementsSummary,
   SandboxArea,
   SandboxFile,
   StarterTemplateSeed,
@@ -126,6 +129,7 @@ export interface ProjectBillingOverlay {
   laneQuotaPolicy?: LaneQuotaPolicy
   laneQuotaSource?: LaneQuotaPolicySource
   activeLeases?: WalletActiveLeaseTotals
+  runtimeEntitlements?: RuntimeEntitlementsSummary | null
 }
 
 export interface ResolvedProjectBillingContext {
@@ -195,10 +199,23 @@ export interface StoreDomainContext {
   getAnnotationPresets(): AnnotationPreset[]
   getUsageQuotaPolicy(): UsageQuotaPolicy | null
   readonly laneQuotaEnvOverride: LaneQuotaPolicyOverride | null
-  resolveLaneQuotaPolicy(accountOverride?: unknown): {
+  resolveLaneQuotaPolicy(
+    accountOverride?: unknown,
+    planMeta?: {
+      activePlanId?: string | null
+      activePlanLaneQuotaPolicy?: PlanLaneQuotaPolicyPatch | Record<string, unknown> | null
+    },
+  ): {
     policy: LaneQuotaPolicy
     source: LaneQuotaPolicySource
   }
+  findPlanCatalogEntry?(planId: string): PlanCatalogEntry | null
+  resolveRuntimeEntitlementsForSubject?(input: {
+    subject: string
+    billingAccountId?: string | null
+    laneQuotaPolicy?: LaneQuotaPolicy | null
+    queryable?: Pool | PoolClient
+  }): Promise<RuntimeEntitlementsSummary>
   getActiveLeaseTotalsByWalletTx(
     queryable: Pool | PoolClient,
     walletSubjects: readonly string[],

@@ -172,10 +172,12 @@ export class ProjectsDomain {
     // honor the higher finite cap unless overridden by subjectOverrides or explicit unlimited (0).
     const envLimit = Math.max(0, Math.floor(this.ctx.maxActiveProjectsPerAccount))
     const limitSource = resolved.sources.maxActiveProjects
+    const isTrialPlan =
+      resolved.planId === 'trial_welcome' || resolved.planId === 'referral_trial'
     const maxActiveProjects =
       resolvedLimit === 0
         ? 0
-        : limitSource === 'subject_override' || limitSource === 'env_override'
+        : limitSource === 'subject_override' || limitSource === 'env_override' || isTrialPlan
           ? resolvedLimit
           : Math.max(envLimit, resolvedLimit)
 
@@ -801,8 +803,9 @@ export class ProjectsDomain {
          RETURNING *`,
         [projectId, body.agentId, leaseExpiresAt, nextStatus, claimingExecutorId, isExecutorFailover],
       )
+      const [enrichedProject] = await this.ctx.enrichProjectRows([updated.rows[0]!], client)
       return {
-        project: this.ctx.mapProjectRow(updated.rows[0]!),
+        project: enrichedProject ?? this.ctx.mapProjectRow(updated.rows[0]!),
         leaseTtlSeconds: body.leaseTtlSeconds,
         leaseExpiresAt,
       }

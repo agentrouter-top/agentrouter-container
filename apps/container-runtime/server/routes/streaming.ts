@@ -30,6 +30,28 @@ export function contentDispositionInline(filename: string): string {
   return `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`
 }
 
+const LIVE_TEAM_BOARD_TASK_TYPES = new Set([
+  'swarm_board',
+  'swarm_board_post',
+  'swarm_board_snapshot',
+  'swarm_post',
+  'swarm_snapshot',
+  'swarm_live',
+])
+
+export function isLiveTeamBoardSseEvent(evt: unknown): boolean {
+  if (!evt || typeof evt !== 'object') return false
+  const payload = (evt as { payload?: Record<string, unknown> }).payload
+  if (!payload || typeof payload !== 'object') return false
+  const kind = typeof payload.kind === 'string' ? payload.kind : ''
+  if (LIVE_TEAM_BOARD_TASK_TYPES.has(kind)) return true
+  if (kind === 'team_activity') {
+    const tt = typeof payload.taskType === 'string' ? payload.taskType : ''
+    return LIVE_TEAM_BOARD_TASK_TYPES.has(tt)
+  }
+  return false
+}
+
 export function openSseStream(
   ctx: RouteContext,
   projectId: string,
@@ -39,6 +61,7 @@ export function openSseStream(
   access?: ProjectAccessContext,
   initialDeliveryReleaseMode: 'auto' | 'manual_release' = 'auto',
   projectOwnerSubject?: string,
+  liveTeamBoardEntitled = true,
 ): void {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -133,6 +156,9 @@ export function openSseStream(
           if (closed) break
           if (evt.seq > lastSentSeq) {
             lastSentSeq = evt.seq
+            if (isCustomerNonOperator && !liveTeamBoardEntitled && isLiveTeamBoardSseEvent(evt)) {
+              continue
+            }
             writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
           }
         }

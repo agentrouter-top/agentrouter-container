@@ -195,6 +195,11 @@ export class DualPoolLeasesDomain {
 
       const { policy: lanePolicy, source: laneSource } = this.ctx.resolveLaneQuotaPolicy(
         billingCtx.account.laneQuotaOverride,
+        {
+          activePlanId: billingCtx.subscription?.planId ?? null,
+          activePlanLaneQuotaPolicy:
+            billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ?? null,
+        },
       )
       const messages = resolveLaneQuotaMessages(lanePolicy)
 
@@ -319,6 +324,41 @@ export class DualPoolLeasesDomain {
           : 0)
       const perLaneUsage = parseUsageByLane(projRow.usage_by_lane, projRow)
 
+      const activeSub = billingCtx.subscription
+      const activeSubPools: LaneQuotaAccountSnapshot['pools'] =
+        activeSub &&
+        (activeSub.workerFrozenReason ||
+          activeSub.workerPoolCapPoints !== undefined ||
+          (activeSub.poolUnit === 'points' && (activeSub.poolPointsTotal ?? 0) > 0))
+          ? [
+              {
+                poolId: activeSub.id,
+                planKind: activeSub.planKind ?? 'monthly_pool',
+                unit:
+                  activeSub.poolUnit === 'points' && (activeSub.poolPointsTotal ?? 0) > 0
+                    ? 'points'
+                    : 'billable_tokens',
+                totalAmount:
+                  activeSub.poolUnit === 'points' && (activeSub.poolPointsTotal ?? 0) > 0
+                    ? (activeSub.poolPointsTotal ?? 0)
+                    : activeSub.monthlyTokensTotal,
+                usedAmount:
+                  activeSub.poolUnit === 'points' && (activeSub.poolPointsTotal ?? 0) > 0
+                    ? (activeSub.poolPointsUsed ?? 0)
+                    : activeSub.monthlyTokensUsed,
+                remainingAmount: Math.max(
+                  0,
+                  activeSub.poolUnit === 'points' && (activeSub.poolPointsTotal ?? 0) > 0
+                    ? (activeSub.poolPointsTotal ?? 0) - (activeSub.poolPointsUsed ?? 0)
+                    : activeSub.monthlyTokensTotal - activeSub.monthlyTokensUsed,
+                ),
+                workerPoolCapAmount: activeSub.workerPoolCapPoints ?? null,
+                workerPoolUsedAmount: activeSub.workerPoolUsedPoints ?? 0,
+                workerFrozenReason: activeSub.workerFrozenReason ?? null,
+              },
+            ]
+          : undefined
+
       const buildSnap = (totals: WalletActiveLeaseTotals): LaneQuotaAccountSnapshot => ({
         payerType: billingCtx.account.type,
         totalBalanceCredits: acc.balanceCredits,
@@ -342,6 +382,7 @@ export class DualPoolLeasesDomain {
         activeLeasedIncludedTokens: totals.activeLeasedIncludedTokens,
         activeWorkerLeases: totals.activeWorkerLeases,
         workerArrearsCredits,
+        ...(activeSubPools ? { pools: activeSubPools } : {}),
         ...(perLaneDailyTokensUsed ? { perLaneDailyTokensUsed } : {}),
         perLaneUsage,
       })

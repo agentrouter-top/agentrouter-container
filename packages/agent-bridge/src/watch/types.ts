@@ -361,6 +361,7 @@ export interface RunnerTurnRequest {
   reason: 'new_project' | 'customer_events' | 'studio_dispatch' | 'platform_reply' | 'mesh_event'
   lane?: WatchLane
   model?: string
+  effort?: string
   isolationProfileId?: string
   strictIsolation?: boolean
   cliStreamProfile?: CliStreamProfile
