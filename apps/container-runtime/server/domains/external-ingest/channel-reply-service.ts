@@ -89,6 +89,7 @@ export interface ChannelReplyServiceOptions {
   outboundFileMaxBytes?: number
   outboundMaxAttachments?: number
   outboundUploadTimeoutMs?: number
+  outboundTotalUploadBudgetMs?: number
   cdnBaseUrl?: string
   cdnUploadOptions?: WechatCdnUploadSecurityOptions
   extraSecrets?: readonly string[]
@@ -115,6 +116,7 @@ export class ChannelReplyService {
   private readonly outboundFileMaxBytes: number
   private readonly outboundMaxAttachments: number
   private readonly outboundUploadTimeoutMs: number
+  private readonly outboundTotalUploadBudgetMs: number
   private readonly defaultCdnBaseUrl: string
   private readonly cdnUploadOptions?: WechatCdnUploadSecurityOptions
   private readonly extraSecrets: readonly string[]
@@ -154,6 +156,13 @@ export class ChannelReplyService {
       500,
       Math.floor(
         options.outboundUploadTimeoutMs ?? EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS,
+      ),
+    )
+    this.outboundTotalUploadBudgetMs = Math.max(
+      500,
+      Math.floor(
+        options.outboundTotalUploadBudgetMs ??
+          EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_TOTAL_UPLOAD_BUDGET_MS,
       ),
     )
     this.defaultCdnBaseUrl =
@@ -619,6 +628,7 @@ export class ChannelReplyService {
           defaultCdnBaseUrl: this.defaultCdnBaseUrl,
           outboundFileMaxBytes: this.outboundFileMaxBytes,
           outboundUploadTimeoutMs: this.outboundUploadTimeoutMs,
+          outboundTotalUploadBudgetMs: this.outboundTotalUploadBudgetMs,
           storage: this.storage,
           store: this.store,
           wechatProtocol: this.wechatProtocol,

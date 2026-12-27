@@ -5,7 +5,8 @@
 //   emits `external.endpoint.reauth_required` mesh signal (ZERO spin loops!).
 // - Handles inbound text, image, file, voice (`voice_item.text` ¥0 shortcut + ASR fallback), video,
 //   and auto-detects `http(s)://` URLs inside text messages to chain `UrlIngestAdapter` into the same batch!
-// - Sends ONE concise plain-text receipt via `sendmessage` after 20s debounced batch flush.
+// - Sends ONE concise plain-text receipt via `sendmessage` after 5s debounced batch flush
+//   (or best-effort non-blocking `sendtyping` when waking an active Agent to respond naturally).
 import { createHash } from 'node:crypto'
 import { HttpError } from '../../errors.ts'
 import { sanitizeSegment } from '../../path-safety.ts'
@@ -27,6 +28,10 @@ import {
   type WechatAsrUsageGuard,
   type WechatCdnDownloadOptions,
 } from './wechat-ilink-media.ts'
+import {
+  ILINK_TYPING_STATUS,
+  WechatTypingTicketCache,
+} from './wechat-ilink-typing.ts'
 import {
   DEFAULT_ILINK_BASE_URL,
   DEFAULT_ILINK_CDN_BASE_URL,
@@ -63,6 +68,8 @@ export interface WechatIlinkConnectorOptions {
   cdnDownloadOptions?: WechatCdnDownloadOptions
   decodeSilkToWav?: (silkBytes: Uint8Array) => Promise<Uint8Array>
   getUpdatesTimeoutMs?: number
+  typingTicketTtlMs?: number
+  typingTimeoutMs?: number
   errorBackoffBaseMs?: number
   errorBackoffMaxMs?: number
   onStaleToken?: (endpoint: ExternalEndpointRecord, errorCode: string) => Promise<void>
@@ -188,6 +195,7 @@ export class WechatIlinkConnector implements IngestConnector {
   private readonly errorBackoffBaseMs: number
   private readonly errorBackoffMaxMs: number
   private readonly onStaleToken?: (endpoint: ExternalEndpointRecord, errorCode: string) => Promise<void>
+  private readonly typingCache: WechatTypingTicketCache
   private readonly nowFn: () => Date
   private readonly log: (msg: string) => void
 
@@ -217,6 +225,13 @@ export class WechatIlinkConnector implements IngestConnector {
     )
     this.onStaleToken = options.onStaleToken
     this.nowFn = options.now ?? (() => new Date())
+    this.typingCache = new WechatTypingTicketCache({
+      protocolClient: this.protocolClient,
+      ticketTtlMs: options.typingTicketTtlMs,
+      timeoutMs: options.typingTimeoutMs,
+      onStaleToken: this.onStaleToken,
+      now: this.nowFn,
+    })
     this.log =
       options.onLog ??
       ((msg: string) => {
@@ -604,7 +619,7 @@ export class WechatIlinkConnector implements IngestConnector {
   }
 
   async onLeaseRelease(
-    _endpoint: ExternalEndpointRecord,
+    endpoint: ExternalEndpointRecord,
     credentials: Record<string, unknown> | null,
   ): Promise<void> {
     const creds = parseWechatStoredCredentials(
@@ -613,7 +628,31 @@ export class WechatIlinkConnector implements IngestConnector {
       this.defaultCdnBaseUrl,
     )
     if (!creds) return
+    if (creds.ilink_user_id) {
+      this.typingCache.invalidate(endpoint.id, creds.ilink_user_id)
+    }
     await this.protocolClient.notifyStop(creds.bot_token, creds.baseurl)
+  }
+
+  async sendTypingIndicator(ctx: {
+    endpoint: ExternalEndpointRecord
+    credentials: Record<string, unknown> | null
+    status?: 1 | 2
+  }): Promise<void> {
+    const creds = parseWechatStoredCredentials(
+      ctx.credentials,
+      this.protocolClient.baseUrl,
+      this.defaultCdnBaseUrl,
+    )
+    if (!creds || !creds.ilink_user_id) return
+    await this.typingCache.sendBestEffortTyping({
+      endpoint: ctx.endpoint,
+      botToken: creds.bot_token,
+      ilinkUserId: creds.ilink_user_id,
+      contextToken: creds.context_token,
+      baseUrlOverride: creds.baseurl,
+      status: ctx.status ?? ILINK_TYPING_STATUS.TYPING,
+    })
   }
 
   async sendBatchReceipt(ctx: BatchReceiptContext): Promise<{ sent: boolean; errorCode?: string }> {

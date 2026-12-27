@@ -18,7 +18,10 @@ import type { ExternalEndpointRecord } from './connector-types.ts'
 import type { WechatIlinkStoredCredentials } from './wechat-ilink-connector.ts'
 import type { WechatIlinkProtocolClient } from './wechat-ilink-protocol.ts'
 import {
+  ILINK_UPLOAD_MEDIA_TYPE,
+  classifyOutboundWechatAttachmentKind,
   sendWechatIlinkFileMessage,
+  sendWechatIlinkImageMessage,
   uploadWechatIlinkFile,
   type UploadedWechatIlinkFile,
   type WechatCdnUploadSecurityOptions,
@@ -276,6 +279,7 @@ export interface ReadyOutboundAttachment {
   index: number
   target: ValidatedAttachmentTarget
   cleanFilename: string
+  mediaKind?: 'image' | 'file'
   uploaded: UploadedWechatIlinkFile
 }
 
@@ -387,6 +391,7 @@ export async function prepareAndUploadReplyAttachments(input: {
   defaultCdnBaseUrl: string
   outboundFileMaxBytes: number
   outboundUploadTimeoutMs: number
+  outboundTotalUploadBudgetMs?: number
   storage?: SandboxStorage
   store: ContainerStore
   wechatProtocol: WechatIlinkProtocolClient
@@ -406,6 +411,11 @@ export async function prepareAndUploadReplyAttachments(input: {
   const fallbackLinks: FallbackLinkRecord[] = []
   const readyToSendFiles: ReadyOutboundAttachment[] = []
   let filenameScrubApplied = false
+  const totalBudgetMs = Math.max(
+    500,
+    Math.floor(input.outboundTotalUploadBudgetMs ?? Math.max(input.outboundUploadTimeoutMs, 50_000)),
+  )
+  const totalDeadlineMs = Date.now() + totalBudgetMs
 
   for (let i = 0; i < input.targets.length; i += 1) {
     const target = input.targets[i]!
@@ -456,22 +466,47 @@ export async function prepareAndUploadReplyAttachments(input: {
       continue
     }
 
+    // Strict magic-byte classification: verified PNG/JPEG/WEBP/GIF -> native IMAGE;
+    // spoofed HTML/SVG or mismatched image magic throws 415 and NEVER uploads or sends!
+    const mediaKind = classifyOutboundWechatAttachmentKind(sanitized.filename, plaintext)
+
+    const remainingTotalMs = totalDeadlineMs - Date.now()
+    if (remainingTotalMs < 500) {
+      const fb = await input.tryMintFallbackShare(
+        target,
+        sanitized.filename,
+        'upload_budget_exhausted',
+      )
+      attachmentResults[i] = fb.result
+      if (fb.link) {
+        fallbackLinks.push({
+          filename: sanitized.filename,
+          link: fb.link,
+          reason: 'upload_budget_exhausted',
+        })
+      }
+      continue
+    }
+
     try {
       const uploaded = await uploadWechatIlinkFile({
         protocolClient: input.wechatProtocol,
         botToken: input.creds.bot_token,
         toUserId: input.creds.ilink_user_id,
         plaintext,
+        mediaType:
+          mediaKind === 'image' ? ILINK_UPLOAD_MEDIA_TYPE.IMAGE : ILINK_UPLOAD_MEDIA_TYPE.FILE,
         baseUrlOverride: input.creds.baseurl,
         cdnBaseUrl: input.creds.cdn_baseurl || input.defaultCdnBaseUrl,
         maxBytes: input.outboundFileMaxBytes,
-        timeoutMs: input.outboundUploadTimeoutMs,
+        timeoutMs: Math.min(input.outboundUploadTimeoutMs, remainingTotalMs),
         cdnUploadOptions: input.cdnUploadOptions,
       })
       readyToSendFiles.push({
         index: i,
         target,
         cleanFilename: sanitized.filename,
+        mediaKind,
         uploaded,
       })
     } catch (err) {
@@ -504,9 +539,9 @@ export async function prepareAndUploadReplyAttachments(input: {
 }
 
 /**
- * Sends each uploaded file as its own native `FILE` (`type: 4`) `sendmessage` call sharing the
- * same fresh `context_token`, with automatic fallback to a crisp Chinese share-link message if
- * `sendmessage` fails transiently.
+ * Sends each uploaded media item as its own native `IMAGE` (`type: 2`) or `FILE` (`type: 4`)
+ * `sendmessage` call sharing the same fresh `context_token`, with automatic fallback to a crisp
+ * Chinese share-link message if `sendmessage` fails transiently.
  */
 export async function dispatchUploadedReplyAttachments(input: {
   readyToSendFiles: readonly ReadyOutboundAttachment[]
@@ -523,16 +558,27 @@ export async function dispatchUploadedReplyAttachments(input: {
   for (const item of input.readyToSendFiles) {
     let sendFileOk = false
     try {
-      const fileSendRes = await sendWechatIlinkFileMessage({
-        protocolClient: input.wechatProtocol,
-        botToken: input.creds.bot_token,
-        toUserId: input.creds.ilink_user_id,
-        contextToken: input.creds.context_token!,
-        fileName: item.cleanFilename,
-        uploaded: item.uploaded,
-        clientId: input.idemHash ? `xz_att_${input.idemHash}_${item.index}` : undefined,
-        baseUrlOverride: input.creds.baseurl,
-      })
+      const fileSendRes =
+        item.mediaKind === 'image'
+          ? await sendWechatIlinkImageMessage({
+              protocolClient: input.wechatProtocol,
+              botToken: input.creds.bot_token,
+              toUserId: input.creds.ilink_user_id,
+              contextToken: input.creds.context_token!,
+              uploaded: item.uploaded,
+              clientId: input.idemHash ? `xz_att_${input.idemHash}_${item.index}` : undefined,
+              baseUrlOverride: input.creds.baseurl,
+            })
+          : await sendWechatIlinkFileMessage({
+              protocolClient: input.wechatProtocol,
+              botToken: input.creds.bot_token,
+              toUserId: input.creds.ilink_user_id,
+              contextToken: input.creds.context_token!,
+              fileName: item.cleanFilename,
+              uploaded: item.uploaded,
+              clientId: input.idemHash ? `xz_att_${input.idemHash}_${item.index}` : undefined,
+              baseUrlOverride: input.creds.baseurl,
+            })
       if (fileSendRes.staleToken) {
         await input.onStaleToken?.(input.endpoint, 'ilink_stale_token_-14').catch(() => {})
         throw new HttpError(
@@ -556,6 +602,7 @@ export async function dispatchUploadedReplyAttachments(input: {
         filename: item.cleanFilename,
         bytes: item.uploaded.rawSize,
         mode: 'native_attachment',
+        ...(item.mediaKind === 'image' ? { mediaKind: 'image' as const } : {}),
       }
       continue
     }

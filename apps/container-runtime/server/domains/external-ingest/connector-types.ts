@@ -68,7 +68,7 @@ export interface NormalizedIngestItem {
   routingText?: string
   /** Strictly non-secret metadata (e.g. sourceUrl, extractionStatus). Never store tokens here! */
   rawMeta?: Record<string, unknown>
-  /** When true (e.g. interactive `url_ingest`), flushes the batch synchronously instead of waiting 20s. */
+  /** When true (e.g. interactive `url_ingest`), flushes the batch synchronously instead of waiting for debounce. */
   flushImmediately?: boolean
   /** Optional per-item wakeup policy override (never escalated to `'urgent'`). */
   wakeupPolicyOverride?: 'passive_index' | 'when_idle'
@@ -128,6 +128,12 @@ export interface IngestConnector {
   ): Promise<void>
   /** Optional concise 1-line receipt sent after a debounced batch finishes archival. */
   sendBatchReceipt?(ctx: BatchReceiptContext): Promise<{ sent: boolean; errorCode?: string }>
+  /** Optional best-effort non-blocking typing indicator fired when waking an Agent to reply. */
+  sendTypingIndicator?(ctx: {
+    endpoint: ExternalEndpointRecord
+    credentials: Record<string, unknown> | null
+    status?: 1 | 2
+  }): Promise<void>
 }
 
 // ---- Decoupled AgentEvents Mesh Emission Callback --------------------------------------------------------

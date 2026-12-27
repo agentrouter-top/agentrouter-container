@@ -1,7 +1,7 @@
 // Additive PostgreSQL 15+ & PGlite dual-compatible DDL for the Universal External Ingest Substrate.
 // Tables:
 // 1. `external_endpoints` — registered external sources + AES-256-GCM credential envelope + single-active lease
-// 2. `external_ingest_batches` — 20s sliding / 90s capped debounce batches
+// 2. `external_ingest_batches` — 5s sliding / 90s capped debounce batches
 // 3. `external_ingest_items` — deduplicated individual ingested items (external_msg_id + sha256)
 import type { Pool } from 'pg'
 import { withTransaction } from '../../db.ts'
@@ -21,7 +21,7 @@ export const EXTERNAL_INGEST_SCHEMA_STATEMENTS: string[] = [
     default_project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
     wakeup_policy TEXT NOT NULL DEFAULT 'passive_index'
       CHECK (wakeup_policy IN ('passive_index', 'when_idle', 'urgent')),
-    debounce_window_ms INTEGER NOT NULL DEFAULT 20000
+    debounce_window_ms INTEGER NOT NULL DEFAULT 5000
       CHECK (debounce_window_ms >= 0 AND debounce_window_ms <= 300000),
     lease_owner TEXT,
     lease_expires_at TIMESTAMPTZ,
@@ -36,6 +36,16 @@ export const EXTERNAL_INGEST_SCHEMA_STATEMENTS: string[] = [
 
   `ALTER TABLE external_endpoints
      ADD COLUMN IF NOT EXISTS lease_fencing_token BIGINT NOT NULL DEFAULT 0`,
+
+  `ALTER TABLE external_endpoints
+     ALTER COLUMN debounce_window_ms SET DEFAULT 5000`,
+
+  `UPDATE external_endpoints
+     SET debounce_window_ms = 5000,
+         config_json = jsonb_set(config_json, '{debounceDefaultV2}', 'true'::jsonb, true)
+     WHERE kind = 'wechat_ilink'
+       AND debounce_window_ms = 20000
+       AND COALESCE(config_json->>'debounceDefaultV2', '') <> 'true'`,
 
   `CREATE INDEX IF NOT EXISTS idx_external_endpoints_owner_kind
      ON external_endpoints (owner_subject, kind, updated_at DESC)`,
@@ -121,11 +131,24 @@ export function ensureExternalIngestSchema(pool: Pool): Promise<void> {
   const existing = externalIngestSchemaInitCache.get(pool)
   if (existing) return existing
 
-  const initPromise = withTransaction(pool, async (client) => {
-    for (const sql of EXTERNAL_INGEST_SCHEMA_STATEMENTS) {
-      await client.query(sql)
+  const initPromise = (async () => {
+    const probe = await pool
+      .query(
+        `SELECT column_default FROM information_schema.columns
+         WHERE table_name = 'external_endpoints' AND column_name = 'debounce_window_ms'
+         LIMIT 1`,
+      )
+      .catch(() => null)
+    const def = probe?.rows[0]?.column_default
+    if (typeof def === 'string' && def.includes('5000')) {
+      return
     }
-  }).catch((err) => {
+    await withTransaction(pool, async (client) => {
+      for (const sql of EXTERNAL_INGEST_SCHEMA_STATEMENTS) {
+        await client.query(sql)
+      }
+    })
+  })().catch((err) => {
     externalIngestSchemaInitCache.delete(pool)
     throw err
   })

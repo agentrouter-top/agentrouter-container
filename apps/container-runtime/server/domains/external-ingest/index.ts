@@ -221,17 +221,32 @@ export {
   WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS,
   aesEcbPaddedSize,
   buildWechatCdnUploadUrl,
+  classifyOutboundWechatAttachmentKind,
   encodeWechatMediaAesKeyBase64,
   encryptWechatAes128Ecb,
   sendWechatIlinkFileMessage,
+  sendWechatIlinkImageMessage,
   uploadWechatIlinkFile,
+  uploadWechatIlinkImage,
   validateWechatCdnUploadUrl,
   type IlinkGetUploadUrlResponse,
   type SendWechatIlinkFileMessageInput,
+  type SendWechatIlinkImageMessageInput,
   type UploadWechatIlinkFileInput,
   type UploadedWechatIlinkFile,
   type WechatCdnUploadSecurityOptions,
 } from './wechat-ilink-upload.ts'
+export {
+  ILINK_DEFAULT_TYPING_TIMEOUT_MS,
+  ILINK_TYPING_STATUS,
+  WechatTypingTicketCache,
+  getWechatIlinkConfig,
+  sendWechatIlinkTyping,
+  type IlinkGetConfigResponse,
+  type IlinkSendTypingResult,
+  type IlinkTypingStatus,
+  type WechatTypingTicketCacheOptions,
+} from './wechat-ilink-typing.ts'
 export {
   WECHAT_QR_SESSION_TTL_MS,
   WechatIlinkQrService,
@@ -241,12 +256,14 @@ export {
 export interface ExternalIngestConfig {
   masterKey: string | null
   previousMasterKeys: string | null
+  defaultDebounceWindowMs?: number
   batchPollIntervalMs: number
   urlIngestMaxBytes: number
   urlIngestTimeoutMs: number
   urlIngestAllowedPorts: Set<number>
   wechatOutboundFileMaxBytes?: number
   wechatOutboundMaxAttachments?: number
+  wechatOutboundTotalUploadBudgetMs?: number
   isProduction: boolean
   authMode?: AuthMode
   sessionSecret?: string
@@ -286,6 +303,13 @@ export function loadExternalIngestConfig(
   return {
     masterKey: env.EXTERNAL_ENDPOINT_MASTER_KEY?.trim() || null,
     previousMasterKeys: env.EXTERNAL_ENDPOINT_PREVIOUS_MASTER_KEYS?.trim() || null,
+    defaultDebounceWindowMs: parseBoundedIntEnv(
+      env,
+      'EXTERNAL_INGEST_DEBOUNCE_MS',
+      EXTERNAL_INGEST_DEFAULTS.DEBOUNCE_WINDOW_MS,
+      0,
+      EXTERNAL_INGEST_DEFAULTS.DEBOUNCE_MAX_WINDOW_MS,
+    ),
     batchPollIntervalMs: parseBoundedIntEnv(
       env,
       'EXTERNAL_INGEST_BATCH_POLL_MS',
@@ -322,6 +346,13 @@ export function loadExternalIngestConfig(
       1,
       EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_HARD_MAX_ATTACHMENTS,
     ),
+    wechatOutboundTotalUploadBudgetMs: parseBoundedIntEnv(
+      env,
+      'WECHAT_OUTBOUND_TOTAL_UPLOAD_BUDGET_MS',
+      EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_TOTAL_UPLOAD_BUDGET_MS,
+      1_000,
+      75_000,
+    ),
     isProduction: runtimeHints.isProduction ?? env.NODE_ENV === 'production',
     authMode: runtimeHints.authMode,
     sessionSecret: runtimeHints.sessionSecret,
@@ -336,8 +367,11 @@ export interface WechatIlinkRuntimeOptions {
   outboundFileMaxBytes?: number
   outboundMaxAttachments?: number
   outboundUploadTimeoutMs?: number
+  outboundTotalUploadBudgetMs?: number
   decodeSilkToWav?: (silkBytes: Uint8Array) => Promise<Uint8Array>
   getUpdatesTimeoutMs?: number
+  typingTicketTtlMs?: number
+  typingTimeoutMs?: number
   qrStatusTimeoutMs?: number
   qrSessionTtlMs?: number
   errorBackoffBaseMs?: number
@@ -388,6 +422,9 @@ export class ExternalIngestDomain {
       ...('masterKey' in cfgObj && cfgObj.masterKey !== undefined ? { masterKey: cfgObj.masterKey } : {}),
       ...('previousMasterKeys' in cfgObj && cfgObj.previousMasterKeys !== undefined
         ? { previousMasterKeys: cfgObj.previousMasterKeys }
+        : {}),
+      ...('defaultDebounceWindowMs' in cfgObj && cfgObj.defaultDebounceWindowMs !== undefined
+        ? { defaultDebounceWindowMs: cfgObj.defaultDebounceWindowMs }
         : {}),
       ...('batchPollIntervalMs' in cfgObj && cfgObj.batchPollIntervalMs !== undefined
         ? { batchPollIntervalMs: cfgObj.batchPollIntervalMs }
@@ -444,6 +481,7 @@ export class ExternalIngestDomain {
       emitMeshEvent: options.emitMeshEvent,
       maxUploadBytes,
       maxProjectStorageBytes,
+      defaultDebounceWindowMs: resolvedConfig.defaultDebounceWindowMs,
       batchPollIntervalMs: resolvedConfig.batchPollIntervalMs,
       now: options.now,
     })
@@ -476,6 +514,8 @@ export class ExternalIngestDomain {
       cdnDownloadOptions: wxOpts.cdnDownloadOptions,
       decodeSilkToWav: wxOpts.decodeSilkToWav,
       getUpdatesTimeoutMs: wxOpts.getUpdatesTimeoutMs,
+      typingTicketTtlMs: wxOpts.typingTicketTtlMs,
+      typingTimeoutMs: wxOpts.typingTimeoutMs,
       errorBackoffBaseMs: wxOpts.errorBackoffBaseMs,
       errorBackoffMaxMs: wxOpts.errorBackoffMaxMs,
       onStaleToken: (ep, code) => this.ingestService.markEndpointReauthRequired(ep, code),
@@ -510,6 +550,8 @@ export class ExternalIngestDomain {
       outboundMaxAttachments:
         wxOpts.outboundMaxAttachments ?? resolvedConfig.wechatOutboundMaxAttachments,
       outboundUploadTimeoutMs: wxOpts.outboundUploadTimeoutMs,
+      outboundTotalUploadBudgetMs:
+        wxOpts.outboundTotalUploadBudgetMs ?? resolvedConfig.wechatOutboundTotalUploadBudgetMs,
       cdnBaseUrl: wxOpts.cdnBaseUrl,
       cdnUploadOptions: wxOpts.cdnUploadOptions,
       extraSecrets,

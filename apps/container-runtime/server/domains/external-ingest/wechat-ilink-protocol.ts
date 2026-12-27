@@ -567,6 +567,27 @@ export class WechatIlinkProtocolClient {
     return { status: response.status, data: parseWeixinApiJson<T>(rawText) }
   }
 
+  /** Bounded, redirect-blocking JSON POST helper shared by upload & typing sub-clients. */
+  async postJson<T = Record<string, unknown>>(input: {
+    pathAndQuery: string
+    botToken?: string
+    body?: Record<string, unknown>
+    baseUrlOverride?: string | null
+    timeoutMs?: number
+    signal?: AbortSignal
+  }): Promise<T> {
+    const { data } = await this.requestJson<T>({
+      method: 'POST',
+      pathAndQuery: input.pathAndQuery,
+      baseUrlOverride: input.baseUrlOverride,
+      botToken: input.botToken,
+      body: input.body ?? {},
+      timeoutMs: input.timeoutMs ?? ILINK_DEFAULT_API_TIMEOUT_MS,
+      signal: input.signal,
+    })
+    return data
+  }
+
   /** Step 1: `POST /ilink/bot/get_bot_qrcode?bot_type=3` (or `GET`) */
   async getBotQrcode(options: {
     botType?: number

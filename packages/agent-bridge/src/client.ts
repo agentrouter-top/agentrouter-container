@@ -221,6 +221,8 @@ export interface BridgeClientTrafficStats {
   byProject: Record<string, { bytesIn: number; bytesOut: number }>
 }
 
+const REPLY_WITH_ATTACHMENTS_MIN_TIMEOUT_MS = 90_000
+
 export class AgentBridgeClient {
   readonly baseUrl: string
   readonly token: string
@@ -318,10 +320,15 @@ export class AgentBridgeClient {
     body?: unknown,
     signal?: AbortSignal,
     extraHeaders?: Record<string, string>,
+    timeoutMsOverride?: number,
   ): Promise<T> {
     const url = `${this.baseUrl}${endpointPath}`
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs)
+    const effectiveTimeoutMs =
+      timeoutMsOverride !== undefined && Number.isFinite(timeoutMsOverride) && timeoutMsOverride > 0
+        ? Math.floor(timeoutMsOverride)
+        : this.requestTimeoutMs
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs)
     const combinedSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     const projectId = this.extractProjectId(endpointPath)
     const bodyText = body !== undefined ? JSON.stringify(body) : undefined
@@ -1073,12 +1080,24 @@ export class AgentBridgeClient {
   async replyExternalChannel(
     endpointId: string,
     input: ExternalChannelReplyRequest,
+    options?: { timeoutMs?: number },
   ): Promise<ExternalChannelReplyResponse> {
+    const hasAttachments =
+      (Array.isArray(input.attachFileIds) && input.attachFileIds.length > 0) ||
+      (Array.isArray(input.attachArtifactIds) && input.attachArtifactIds.length > 0)
+    const timeoutMs =
+      options?.timeoutMs ??
+      (hasAttachments
+        ? Math.max(this.requestTimeoutMs, REPLY_WITH_ATTACHMENTS_MIN_TIMEOUT_MS)
+        : this.requestTimeoutMs)
     return this.requestJson(
       'POST',
       `/api/bridge/v1/external-endpoints/${encodeURIComponent(endpointId)}/reply`,
       ExternalChannelReplyResponseSchema,
       input,
+      undefined,
+      undefined,
+      timeoutMs,
     )
   }
 

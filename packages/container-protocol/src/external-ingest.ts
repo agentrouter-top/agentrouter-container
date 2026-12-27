@@ -83,7 +83,7 @@ export const UrlIngestExtractionStatusSchema = z.enum(URL_INGEST_EXTRACTION_STAT
 export type UrlIngestExtractionStatus = z.infer<typeof UrlIngestExtractionStatusSchema>
 
 export const EXTERNAL_INGEST_DEFAULTS = Object.freeze({
-  DEBOUNCE_WINDOW_MS: 20_000,
+  DEBOUNCE_WINDOW_MS: 5_000,
   DEBOUNCE_MAX_WINDOW_MS: 300_000,
   DEBOUNCE_MAX_CAP_MS: 90_000,
   BATCH_MAX_ITEMS_EARLY_FLUSH: 20,
@@ -103,7 +103,8 @@ export const EXTERNAL_INGEST_DEFAULTS = Object.freeze({
   WECHAT_OUTBOUND_FILE_HARD_MAX_BYTES: 50 * 1024 * 1024, // 50 MiB hard ceiling
   WECHAT_OUTBOUND_MAX_ATTACHMENTS: 3, // default max attachments per reply
   WECHAT_OUTBOUND_HARD_MAX_ATTACHMENTS: 5, // hard max attachments per reply
-  WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS: 30_000, // 30s upload timeout
+  WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS: 20_000, // 20s per-file upload deadline
+  WECHAT_OUTBOUND_TOTAL_UPLOAD_BUDGET_MS: 50_000, // 50s total multi-file upload budget (< 90s Bridge timeout)
 })
 
 // ---- External Endpoint DTOs (Zero Secret Material Ever Exposed) -----------------------------------------
@@ -121,7 +122,7 @@ export const ExternalEndpointSummarySchema = z.object({
   defaultTargetUri: z.string().min(1).max(256).nullable().default(null),
   defaultProjectId: z.string().min(1).max(128).nullable().default(null),
   wakeupPolicy: ExternalIngestWakeupPolicySchema.default('passive_index'),
-  debounceWindowMs: z.number().int().min(0).max(300_000).default(20_000),
+  debounceWindowMs: z.number().int().min(0).max(300_000).default(5_000),
   leaseOwner: z.string().min(1).max(160).nullable().default(null),
   leaseExpiresAt: z.string().datetime().nullable().default(null),
   lastHeartbeatAt: z.string().datetime().nullable().default(null),
@@ -140,7 +141,7 @@ export const CreateExternalEndpointRequestSchema = z.object({
   defaultProjectId: z.string().trim().min(1).max(128).nullable().optional(),
   defaultTargetUri: z.string().trim().min(1).max(256).nullable().optional(),
   wakeupPolicy: ExternalIngestWakeupPolicySchema.default('passive_index'),
-  debounceWindowMs: z.number().int().min(0).max(300_000).default(20_000),
+  debounceWindowMs: z.number().int().min(0).max(300_000).default(5_000),
   config: z.record(z.string(), z.unknown()).default({}),
 })
 export type CreateExternalEndpointRequest = z.input<typeof CreateExternalEndpointRequestSchema>
@@ -371,6 +372,7 @@ export const ExternalChannelAttachmentResultSchema = z.object({
   filename: z.string().min(1).max(260),
   bytes: z.number().int().nonnegative().optional(),
   mode: ExternalChannelAttachmentDeliveryModeSchema,
+  mediaKind: z.enum(['image', 'file']).optional(),
   reason: z.string().min(1).max(200).optional(),
   shareUrl: z.string().min(1).max(2048).optional(),
   shareId: z.string().min(1).max(128).optional(),
