@@ -1,0 +1,365 @@
+{
+  "schemaVersion": 1,
+  "releases": [
+    {
+      "id": "rel_20261227_pr108",
+      "versionTag": "v2026.12.27 · 18:47",
+      "publishedAt": "2026-12-27T10:47:00.000Z",
+      "title": "微信助手双向联动、成品原生文件直发与悬浮滚动条焕新",
+      "summary": "支持微信扫码关联助手，随时发资料进收件箱并开展双向对话，成品可直接以原生文件气泡发回微信；同步上线极简悬浮滚动条体系，长文与宽表浏览更轻盈专注。",
+      "prNumber": 108,
+      "buildHash": "2c40442",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-108-wechat-files",
+          "category": "feature",
+          "title": "微信助手直接发送成品原生文件气泡，超大文件自动转分享链接兜底",
+          "summary": "在微信对话中索取方案、表格或汇报稿时，助手可直接发送 Word、Excel、PPT、PDF 等原生文件气泡；当文件体积较大或网络波动时，自动附带只读分享链接确保顺畅查阅。"
+        },
+        {
+          "anchorId": "rel-108-wechat-concierge",
+          "category": "feature",
+          "title": "微信助手扫码关联、双向对话与资料直达收件箱",
+          "summary": "在左侧引用资料区或个人设置中扫码即可关联微信助手（支持关联多个微信号），随手转发给助手的文件与消息自动沉淀到个人收件箱或指定项目，并可在微信内直接与主顾问来回沟通。"
+        },
+        {
+          "anchorId": "rel-108-scrollbars",
+          "category": "improvement",
+          "title": "工作台极简悬浮滚动条体系全面焕新",
+          "summary": "全站统一采用低干扰细胶囊悬浮滚动条，去除生硬轨道与多余箭头，悬停拖拽时轻柔浮现，宽表与长文档阅读视野更纯净。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261227_pr107",
+      "versionTag": "v2026.12.27 · 17:57",
+      "publishedAt": "2026-12-27T09:57:00.000Z",
+      "title": "清晰套餐方案与权益矩阵升级",
+      "summary": "重新梳理账户权益与套餐展示结构，初次体验即可享受标准协作能力，各项可用额度、协作席位与功能边界在账单面板中一目了然。",
+      "prNumber": 107,
+      "buildHash": "ccb2780",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-107-plans",
+          "category": "feature",
+          "title": "统一套餐方案与直观权益说明，体验即享标准协作",
+          "summary": "账户与套餐页面清晰呈现各档位可开展的项目数量、会议录音时长、微信助手关联数量与协作模式，体验用户开箱即可使用核心文档协作流程。"
+        },
+        {
+          "anchorId": "rel-107-usage",
+          "category": "improvement",
+          "title": "多维权益余量与额度状态实时透明展示",
+          "summary": "统一整理赠送额度、专属套餐与账户余额的使用顺位及剩余状态，消费明细与升级建议更清晰可预期。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261227_pr103",
+      "versionTag": "v2026.12.27 · 15:52",
+      "publishedAt": "2026-12-27T07:52:00.000Z",
+      "title": "60 分钟长会议现场录音与音频导入纪要整理",
+      "summary": "新增面向真实会议场景的长时录音与本地音频文件导入能力，支持长达 60 分钟连续记录，自动区分发言人并转交主顾问沉淀结构化会议纪要。",
+      "prNumber": 103,
+      "buildHash": "c1ac530",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-103-live-record",
+          "category": "feature",
+          "title": "支持长达 60 分钟的会议现场连续录音与实时暂存保护",
+          "summary": "在工作台即可一键开启会议录音，持续录制最高 60 分钟并具备断网本地安全缓存保护，会后自动汇总归档，不漏掉关键讨论。"
+        },
+        {
+          "anchorId": "rel-103-audio-import",
+          "category": "feature",
+          "title": "支持导入手机与录音笔本地音频文件快速整理",
+          "summary": "直接上传常见格式的会议录音文件，系统自动完成语音转写并送入当前项目资料区，省去手动反复听写的繁琐步骤。"
+        },
+        {
+          "anchorId": "rel-103-speaker-notes",
+          "category": "improvement",
+          "title": "自动区分多位发言人并衔接主顾问输出结构化纪要",
+          "summary": "转写结果按发言人自动分段标记时间轴，可直接基于会议内容提炼待办事项、决策结论与后续方案要点。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261227_pr100",
+      "versionTag": "v2026.12.27 · 11:51",
+      "publishedAt": "2026-12-27T03:51:00.000Z",
+      "title": "可收起「有新版本」微胶囊提醒与高清语音采集升级",
+      "summary": "优化版本更新提示的轻打扰体验，关闭顶部提醒后自动收纳为右上角精致微胶囊随时一键刷新；同步升级浏览器麦克风采集清晰度与音量反馈。",
+      "prNumber": 100,
+      "buildHash": "800e3e1",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-100-micro-capsule",
+          "category": "feature",
+          "title": "顶部更新轻提示支持收纳为右上角「有新版本」微胶囊",
+          "summary": "暂时不想刷新时点击关闭，提醒将轻柔收起为右上角微胶囊；悬停即可预览本次更新摘要，并可在更新日志浮窗内直接一键刷新升级。"
+        },
+        {
+          "anchorId": "rel-99-voice-capture",
+          "category": "improvement",
+          "title": "高清语音采集升级与实时麦克风音量反馈",
+          "summary": "全面优化主流桌面与移动端浏览器的麦克风收音质量，录音时实时呈现真实声波强度，并能精准区分设备静音与识别异常。"
+        },
+        {
+          "anchorId": "rel-100-popover-clamp",
+          "category": "fix",
+          "title": "修复更新摘要气泡在窄屏边缘裁切与层级遮挡问题",
+          "summary": "更新摘要气泡自动贴合窗口安全边界并合理置顶，按 Esc 可顺畅逐层关闭，不再遮挡正文审阅。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261226_pr98",
+      "versionTag": "v2026.12.27 · 05:44",
+      "publishedAt": "2026-12-26T21:44:00.000Z",
+      "title": "文档在位版本迭代、成品直达浮窗与只读链接分享",
+      "summary": "成品文档告别杂乱的多版本号目录，改为原位更新并保留完整历史对比与回溯；全新成品清单浮窗支持网页设计稿安全预览及生成只读链接一键外发分享。",
+      "prNumber": 98,
+      "buildHash": "8edba87",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-98-artifacts-popover",
+          "category": "feature",
+          "title": "全新成品直达浮窗，按设计稿、正式稿与配套材料清晰归类",
+          "summary": "顶部一站式查看项目最新成品清单，支持单文件预览、整包打包下载，并快速定位正在交付的关键成果。"
+        },
+        {
+          "anchorId": "rel-98-public-share",
+          "category": "feature",
+          "title": "支持网页设计稿安全隔离预览与只读链接分享",
+          "summary": "交互式 HTML 方案稿可直接在工作台内安全预览，并支持按需生成带有效期的只读分享链接，方便客户与评审同事免登录直接审阅。"
+        },
+        {
+          "anchorId": "rel-96-inplace-versioning",
+          "category": "improvement",
+          "title": "文档在位版本迭代、一键版本对比与历史回溯",
+          "summary": "同一份方案反复修订时不再堆砌 v1、v2 冗余文件夹，每次修改自动沉淀为可对比、可随时回滚的清晰版本记录。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261226_pr94",
+      "versionTag": "v2026.12.27 · 03:47",
+      "publishedAt": "2026-12-26T19:47:00.000Z",
+      "title": "语音输入直达、双池保护确保主顾问随时在线与即时资料目录",
+      "summary": "协作输入框新增语音口述转文字，同时引入主顾问专属额度保护机制，确保深度任务期间主顾问沟通不断线；项目资料概览实现零等待即时掌握。",
+      "prNumber": 94,
+      "buildHash": "f7d62ac",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-93-voice-input",
+          "category": "feature",
+          "title": "协作输入框上线语音输入，口述需求一键转文字",
+          "summary": "点击输入框麦克风图标即可直接口述修改意见或补充背景，说完自动转为精准文字，适合边审阅文档边快速下达指令。"
+        },
+        {
+          "anchorId": "rel-94-dual-pool",
+          "category": "feature",
+          "title": "双池额度保护上线，确保主顾问对话随时在线不中断",
+          "summary": "为日常咨询与方案沟通自动预留专属保护额度（锁底不预扣），即便批量生成任务耗尽专项额度，仍可随时与主顾问沟通调整与收尾。"
+        },
+        {
+          "anchorId": "rel-95-dir-overview",
+          "category": "improvement",
+          "title": "零耗时项目资料目录概览与实时清单刷新",
+          "summary": "打开项目或增删文件后，主顾问第一时间掌握完整资料结构与最新成果位置，减少反复查问与等待耗时。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261226_pr92",
+      "versionTag": "v2026.12.27 · 02:36",
+      "publishedAt": "2026-12-26T18:36:00.000Z",
+      "title": "左侧工程目录全功能管理与 Excel 表格区域多选",
+      "summary": "左侧项目目录全面升级为可新建、重命名、移动、替换与 7 天回收站恢复的完整文件管理器，同时为 Excel 预览带来区域框选、快捷键复制及 13 项预览细节精修。",
+      "prNumber": 92,
+      "buildHash": "92f0fc5",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-91-tree-crud",
+          "category": "feature",
+          "title": "左侧工程目录支持右键新建、重命名、移动、替换与 7 天回收站",
+          "summary": "工程文件按「输入材料、过程性材料、输出材料、最终材料」清晰归类，右键即可完成日常整理，误删文件 7 天内可从回收站一键还原，并支持只读引用外部项目资料。"
+        },
+        {
+          "anchorId": "rel-92-excel-select",
+          "category": "feature",
+          "title": "Excel 表格预览支持鼠标拖拽区域多选与快捷复制",
+          "summary": "可像本地电子表格一样框选多行多列区域、查看实时选中统计，并一键复制制表符格式数据粘贴至文档或对话中。"
+        },
+        {
+          "anchorId": "rel-92-viewer-polish",
+          "category": "fix",
+          "title": "13 项跨文档预览交互细节集中精修",
+          "summary": "统一打磨表格、PDF、Word、Markdown、代码与图片预览器的缩放手感、滚动同步、选区清晰度与工具栏响应体验。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261226_pr90",
+      "versionTag": "v2026.12.27 · 01:34",
+      "publishedAt": "2026-12-26T17:34:00.000Z",
+      "title": "工作台 0ms 首屏秒开、PDF 选词去重影与流式回复顺滑升级",
+      "summary": "消除刷新与独立预览页跳转时的首页闪烁，全面提速长项目对话恢复，并修复 PDF 选词重影与回复完成后状态提示延迟消失等细节体验问题。",
+      "prNumber": 90,
+      "buildHash": "5473faf",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-84-fast-boot",
+          "category": "improvement",
+          "title": "工作台 0ms 首屏秒开与刷新状态无损保留",
+          "summary": "刷新页面或新标签页打开文档预览时不再闪现官网首页，直接平滑呈现工作区骨架并恢复当前打开的文档与滚动位置。"
+        },
+        {
+          "anchorId": "rel-83-concurrent-chat",
+          "category": "improvement",
+          "title": "后台深度协作期间保持对话畅通，长会话历史极速加载",
+          "summary": "专家团队在后台持续打磨方案时，仍可随时向主顾问补充需求；超长项目重开时仅按需恢复近期关键对话，页面响应更轻快。"
+        },
+        {
+          "anchorId": "rel-88-pdf-selection",
+          "category": "fix",
+          "title": "修复 PDF 与斜杠高亮选词时的文字重影问题",
+          "summary": "优化透明文本选区着色表现，在 PDF 与 Word 预览中划选批注或复制段落时字迹干净锐利。"
+        },
+        {
+          "anchorId": "rel-90-thinking-clear",
+          "category": "fix",
+          "title": "优化深度思考状态反馈，回复与卡片出现即刻收起",
+          "summary": "修复主顾问已发出回复或交互确认卡片后，「思考中」提示偶发短暂残留的问题，让对话节奏更利落。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261226_pr82",
+      "versionTag": "v2026.12.26 · 20:18",
+      "publishedAt": "2026-12-26T12:18:00.000Z",
+      "title": "60fps 秒切文档与多文件极速响应",
+      "summary": "重构工作台多文档切换与长文排版管线，工程目录内热切换文档进入毫秒级瞬时响应，连续审阅标书与宽表全程顺滑跟手。",
+      "prNumber": 82,
+      "buildHash": "b3d6f39b0fba9163",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-82-switch",
+          "category": "improvement",
+          "title": "多文档热切换进入 5–16ms 级瞬时响应",
+          "summary": "切换工程目录内不同文档时不再重复挂载旧视图，大幅减少长篇 Markdown 与复杂文档的重复排版计算，带来接近 60fps 的顺滑切换体验。"
+        },
+        {
+          "anchorId": "rel-82-cache",
+          "category": "improvement",
+          "title": "文档指纹增量协商（ETag/304）与全链路压缩传输",
+          "summary": "同一份长方案或宽表格反复查阅时直接复用本地校验缓存，大幅降低等待耗时，在普通办公网络环境下同样轻快。"
+        },
+        {
+          "anchorId": "rel-82-layout",
+          "category": "fix",
+          "title": "消除长文档切换偶发重绘抖动与滚动条跳动",
+          "summary": "统一精简 Markdown 排版链路，修复切换章节时版面微闪与锚点位移问题，长时间阅读更安定。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261226_pr81",
+      "versionTag": "v2026.12.26 · 19:44",
+      "publishedAt": "2026-12-26T11:44:00.000Z",
+      "title": "全屏与新标签页预览、表格拖拽缩放与平台联络升级",
+      "summary": "围绕宽表格与长文档审阅场景释放更大视野，同时上线轻量化斜杠指令面板与定框平台联络单，让文档操作与问题协作保持同一节奏。",
+      "prNumber": 81,
+      "buildHash": "63396d3",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-81-fullscreen",
+          "category": "feature",
+          "title": "文档与表格支持全屏专注预览与新标签页打开",
+          "summary": "预览区右上角新增「全屏查看」与「新标签页打开」快捷入口，核对长篇方案或超宽数据表时可一键舒展视野。"
+        },
+        {
+          "anchorId": "rel-81-excel",
+          "category": "feature",
+          "title": "Excel 宽表预览支持拖拽列宽与 75%–150% 缩放调节",
+          "summary": "宽表格不再挤成一团，支持直接拖动表头分隔线、双击自动适配列宽，并提供平滑比例缩放以精细核对指标数据。"
+        },
+        {
+          "anchorId": "rel-81-comms",
+          "category": "feature",
+          "title": "轻量化 S-D 斜杠指令面板与定框平台联络单上线",
+          "summary": "协作输入框键入 / 即可呼出极简指令菜单；问题反馈、进度回执与验收操作统一收纳在零跳动定框平台联络浮窗内。"
+        },
+        {
+          "anchorId": "rel-81-lifecycle",
+          "category": "improvement",
+          "title": "多项目工程目录连续同步与阅读位置保持",
+          "summary": "切换不同工程空间时自动保留当前打开的文档节点与对话进度，多任务并行推进更省心。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261226_pr80",
+      "versionTag": "v2026.12.26 · 19:07",
+      "publishedAt": "2026-12-26T11:07:00.000Z",
+      "title": "新一代成熟文档渲染引擎上线",
+      "summary": "全面升级 Word、PDF、演示文稿与长篇 Markdown 的版式还原能力，确保复杂合并表格、横向附表与分页留白所见即所得。",
+      "prNumber": 80,
+      "buildHash": "25b67a5",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-80-office",
+          "category": "feature",
+          "title": "Word 与横向宽表高保真版式渲染管线",
+          "summary": "引入成熟文档渲染引擎，精准还原复杂标书的多级编号、合并单元格、页眉页脚与横向宽表结构，预览效果与正式导出高度一致。"
+        },
+        {
+          "anchorId": "rel-80-md",
+          "category": "fix",
+          "title": "修复长篇 Markdown 复杂表格折行与分页截断",
+          "summary": "优化 A4 纸面模式下的跨页表格承接与底边安全留白，解决超长台账表末行偶发被裁切的问题。"
+        },
+        {
+          "anchorId": "rel-80-xlsx-cols",
+          "category": "fix",
+          "title": "解除超大工作表宽列上限截断并优化多 Sheet 切换",
+          "summary": "支持完整呈现 40 列以上的宽幅指标偏离表与多工作表切换，财务与技术评分数据均可一览无遗。"
+        }
+      ]
+    },
+    {
+      "id": "rel_20261226_pr78",
+      "versionTag": "v2026.12.26 · 17:23",
+      "publishedAt": "2026-12-26T09:23:00.000Z",
+      "title": "首屏加载提速与旧版浏览器 PPTX 兼容保障",
+      "summary": "优化工作台首次进入的资源加载节奏，并针对政企常见旧版内核浏览器补齐演示文稿预览兼容能力。",
+      "prNumber": 78,
+      "buildHash": "a197b49",
+      "status": "published",
+      "items": [
+        {
+          "anchorId": "rel-78-boot",
+          "category": "improvement",
+          "title": "工作台首屏渲染与渲染器按需加载提速",
+          "summary": "拆分非首屏文档渲染依赖并优化初始化顺序，打开项目工作区更快呈现左侧工程树与协作流。"
+        },
+        {
+          "anchorId": "rel-78-pptx",
+          "category": "fix",
+          "title": "完善旧版浏览器内核的演示文稿（PPTX）预览兼容",
+          "summary": "修复部分旧版 Chromium 及政企内网浏览器打开 PPTX 时偶发白屏或样式回退的问题，保障汇报页稳定渲染。"
+        }
+      ]
+    }
+  ]
+}
