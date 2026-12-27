@@ -80,9 +80,6 @@
   flex: 1 1 0%; min-height: 0; overflow-y: auto; scrollbar-gutter: stable;
   padding: 16px 22px 18px; display: flex; flex-direction: column; gap: 14px; background: var(--v5-paper);
 }
-.v5x-bm-body::-webkit-scrollbar { width: 5px; }
-.v5x-bm-body::-webkit-scrollbar-thumb { background: rgba(24, 23, 37, 0.14); border-radius: 999px; }
-.v5x-bm-body::-webkit-scrollbar-thumb:hover { background: rgba(74, 66, 154, 0.34); }
 
 .v5x-bm-alert {
   padding: 9px 13px; border-radius: 9px; display: flex; align-items: center; justify-content: space-between;

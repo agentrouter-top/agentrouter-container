@@ -118,17 +118,6 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(43, 37, 66, 0.16) transparent;
-}
-
-.doc-toc-list::-webkit-scrollbar {
-  width: 5px;
-}
-
-.doc-toc-list::-webkit-scrollbar-thumb {
-  background: rgba(43, 37, 66, 0.14);
-  border-radius: 999px;
 }
 
 .doc-toc-group {

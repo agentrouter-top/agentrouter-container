@@ -5,6 +5,7 @@
    ========================================================================== */
 @import './styles/tokens.css';
 @import './styles/base.css';
+@import './styles/base/scrollbars.css';
 @import './styles/features/storefront/nav-buttons.css';
 @import './styles/features/hero-3d/stage.css';
 @import './styles/features/hero-3d/speech-overlay.css';

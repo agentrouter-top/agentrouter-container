@@ -83,8 +83,6 @@
 
 /* ---- 2. S2-D Pure-White F1 Focus Stream & 7x4 In-Place Trace Rail ---- */
 .v5-s2d-stream-host { flex: 1; min-height: 0; overflow-y: auto; background: var(--v5-paper, #FFFFFF); }
-.v5-s2d-stream-host::-webkit-scrollbar { width: 4px; }
-.v5-s2d-stream-host::-webkit-scrollbar-thumb { background: rgba(43, 37, 66, 0.13); border-radius: 4px; }
 .v5-s2d-stream { min-height: 100%; padding: 14px var(--v5-stream-px, 24px) clamp(140px, 26vh, 240px); background: var(--v5-paper, #FFFFFF); display: flex; flex-direction: column; gap: 0; }
 .v5-s2d-stream.is-cold { padding-bottom: 14px; }
 .v5-s2d-cold { margin-top: auto; padding: 20px 0 8px; font-size: 12.8px; line-height: 1.78; color: var(--v5-ink-muted, #76718B); background: transparent; }
@@ -573,12 +571,8 @@
 
 /* ---- 7. A3-L1 All-Left Multi-Primitive Single-Line Live-Action Console ---- */
 .v5-a3-console-host { flex: 0 0 auto; min-width: 0; overflow-x: hidden; box-sizing: border-box; padding: 0 var(--v5-stream-px, 24px) 12px; background: var(--v5-paper, #FFFFFF); }
-.v5-agent-viewport { margin-top: 9px; height: 100px; box-sizing: border-box; padding: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 1px; scrollbar-width: thin; scrollbar-color: transparent transparent; }
+.v5-agent-viewport { margin-top: 9px; height: 100px; box-sizing: border-box; padding: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 1px; }
 .v5-agent-viewport.is-empty { display: none; }
-.v5-agent-viewport:hover { scrollbar-color: rgba(91, 77, 150, 0.22) transparent; }
-.v5-agent-viewport::-webkit-scrollbar { width: 3px; }
-.v5-agent-viewport::-webkit-scrollbar-thumb { background: transparent; border-radius: 3px; }
-.v5-agent-viewport:hover::-webkit-scrollbar-thumb { background: rgba(91, 77, 150, 0.24); }
 .v5-fn-row-click { appearance: none; border: 0; background: transparent; width: 100%; max-width: 100%; box-sizing: border-box; overflow: hidden; text-align: left; display: flex; align-items: center; justify-content: flex-start; gap: 7px; flex: 0 0 24px; height: 24px; padding: 0 7px; border-radius: 6px; font-size: 12px; line-height: 24px; min-width: 0; cursor: pointer; transition: background-color 0.12s ease; }
 .v5-fn-row-click:hover { background: var(--v5-bg-hover-row, #F7F5FC); }
 .v5-fn-row-click.is-active { background: var(--v5-bg-active-row, #F3F0FA); }

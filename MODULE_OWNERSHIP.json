@@ -30,7 +30,8 @@
           "apps/container-runtime/server/index.ts",
           "apps/container-runtime/web/index.html",
           "apps/container-runtime/web/styles/tokens.css",
-          "apps/container-runtime/web/styles/base.css"
+          "apps/container-runtime/web/styles/base.css",
+          "apps/container-runtime/web/styles/base/scrollbars.css"
         ]
       },
       "appendOnlyBarrels": {
@@ -460,6 +461,7 @@
             "apps/container-runtime/web/vendor/**",
             "apps/container-runtime/test/helpers/**",
             "apps/container-runtime/test/web-css-manifest.test.ts",
+            "apps/container-runtime/test/v5-scrollbar-craft.test.ts",
             "packages/agent-bridge/tsconfig.json"
           ],
           "testCmd": "node scripts/check-module-ownership.mjs --validate-registry && npx vitest run apps/container-runtime/test/web-css-manifest.test.ts"
