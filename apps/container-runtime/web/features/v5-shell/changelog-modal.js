@@ -127,6 +127,8 @@ export function createChangelogModalController({
   fetchImpl = null,
   apiUrl = '/api/changelog',
   onShowToast = null,
+  getPendingUpdateHash = null,
+  onReloadForUpdate = null,
 } = {}) {
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -150,8 +152,45 @@ export function createChangelogModalController({
 
   let overlayEl = null
   let subVerEl = null
+  let updateActionHostEl = null
   let navRowEl = null
   let bodyEl = null
+
+  function resolvePendingUpdateHash() {
+    if (typeof getPendingUpdateHash !== 'function') return ''
+    return String(getPendingUpdateHash() || '').trim()
+  }
+
+  function renderPendingUpdateAction() {
+    const d = getDoc()
+    if (!d || !updateActionHostEl) return
+    clearEl(updateActionHostEl)
+    const pendingHash = resolvePendingUpdateHash()
+    if (!pendingHash) return
+    updateActionHostEl.appendChild(
+      h('button', {
+        id: 'v5-cm3-update-btn',
+        type: 'button',
+        class: 'v5-cm3-update-btn',
+        title: '有新版本就绪，点击无损更新',
+        dataset: { latestBuildHash: pendingHash },
+        on: {
+          click: (e) => {
+            e?.stopPropagation?.()
+            close()
+            if (typeof onReloadForUpdate === 'function') {
+              onReloadForUpdate({ latestBuildHash: pendingHash, source: 'cm3_modal' })
+            } else {
+              getWin()?.location?.reload?.()
+            }
+          },
+        },
+      }, [
+        h('span', { class: 'v5-cm3-update-dot', 'aria-hidden': 'true' }, [], d),
+        h('span', { text: '立即更新' }, [], d),
+      ], d),
+    )
+  }
 
   function getMatchedItems() {
     const out = []
@@ -164,9 +203,10 @@ export function createChangelogModalController({
   }
 
   function handleKeydown(e) {
-    if (!openState || e.key !== 'Escape') return
+    if (!openState || e.key !== 'Escape' || e.defaultPrevented) return
     e.preventDefault?.()
     e.stopPropagation?.()
+    e.stopImmediatePropagation?.()
     close()
   }
 
@@ -176,6 +216,7 @@ export function createChangelogModalController({
     if (overlayEl && overlayEl.parentNode === d.body) return true
 
     subVerEl = h('span', { id: 'v5-cm3-sub-ver', class: 'v5-cm3-sub', text: '' }, [], d)
+    updateActionHostEl = h('span', { id: 'v5-cm3-update-host', class: 'v5-cm3-update-host' }, [], d)
     navRowEl = h('div', { id: 'v5-cm3-nav-row', class: 'v5-cm3-nav-row' }, [], d)
     bodyEl = h('div', { id: 'v5-cm3-body', class: 'v5-cm3-body' }, [], d)
 
@@ -194,6 +235,7 @@ export function createChangelogModalController({
             subVerEl,
           ], d),
           h('div', { class: 'v5-cm3-head-actions' }, [
+            updateActionHostEl,
             h('a', {
               id: 'v5-cm3-standalone-link',
               class: 'v5-cm3-ext-link',
@@ -225,7 +267,7 @@ export function createChangelogModalController({
     ], d)
 
     d.body.appendChild(overlayEl)
-    d.addEventListener?.('keydown', handleKeydown)
+    d.addEventListener?.('keydown', handleKeydown, true)
     return true
   }
 
@@ -267,6 +309,7 @@ export function createChangelogModalController({
     if (subVerEl) {
       subVerEl.textContent = releases[0]?.versionTag ? releases[0].versionTag.split('·')[0].trim() : ''
     }
+    renderPendingUpdateAction()
 
     clearEl(navRowEl)
     navRowEl.appendChild(
@@ -435,9 +478,9 @@ export function createChangelogModalController({
     if (!openState && !overlayEl) return
     openState = false
     if (copyTimer) { clearTimeout(copyTimer); copyTimer = null }
-    getDoc()?.removeEventListener?.('keydown', handleKeydown)
+    getDoc()?.removeEventListener?.('keydown', handleKeydown, true)
     overlayEl?.remove?.()
-    overlayEl = subVerEl = navRowEl = bodyEl = null
+    overlayEl = subVerEl = updateActionHostEl = navRowEl = bodyEl = null
   }
 
   return {
@@ -445,7 +488,8 @@ export function createChangelogModalController({
     close,
     isOpen: () => openState,
     refresh: fetchReleases,
-    getState: () => ({ open: openState, category, onlyMine, releasesCount: releases.length, matchedCount: getMatchedItems().length }),
+    syncPendingUpdate: () => { if (openState) renderPendingUpdateAction() },
+    getState: () => ({ open: openState, category, onlyMine, releasesCount: releases.length, matchedCount: getMatchedItems().length, hasPendingUpdate: Boolean(resolvePendingUpdateHash()) }),
     destroy: () => { close(); releases = [] },
   }
 }

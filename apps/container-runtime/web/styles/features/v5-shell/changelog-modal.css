@@ -25,7 +25,19 @@
 .v5-cm3-title-grp { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; }
 .v5-cm3-title { font-family: var(--v5-font-serif, serif); font-size: 18px; font-weight: 700; color: #161424; letter-spacing: 0.01em; }
 .v5-cm3-sub { font-family: var(--v5-font-mono, monospace); font-variant-numeric: tabular-nums; font-size: 10.6px; color: #8F8AA6; }
-.v5-cm3-head-actions { display: inline-flex; align-items: center; gap: 4px; margin-right: -6px; }
+.v5-cm3-head-actions { display: inline-flex; align-items: center; gap: 6px; margin-right: -6px; flex-shrink: 0; }
+.v5-cm3-update-host { display: inline-flex; align-items: center; }
+.v5-cm3-update-host:empty { display: none; }
+.v5-cm3-update-btn {
+  appearance: none; height: 24px; padding: 0 10px; border-radius: 999px;
+  border: 1px solid rgba(91, 77, 150, 0.28); background: #F5F3FA; color: #3D3073;
+  font-family: var(--v5-font-sans, sans-serif); font-size: 11px; font-weight: 620;
+  display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0; cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+.v5-cm3-update-btn:hover { background: #5B4D96; border-color: #5B4D96; color: #FFFFFF; }
+.v5-cm3-update-dot { width: 5.5px; height: 5.5px; border-radius: 999px; background: #397D68; flex-shrink: 0; }
+.v5-cm3-update-btn:hover .v5-cm3-update-dot { background: #FFFFFF; }
 .v5-cm3-ext-link {
   height: 26px; padding: 0 8px; border-radius: 6px; font-size: 11.2px; font-weight: 560; color: #6E6A85;
   text-decoration: none; display: inline-flex; align-items: center; gap: 3.5px; white-space: nowrap; flex-shrink: 0;

@@ -1,0 +1,115 @@
+/* ==========================================================================
+   XuZhang (序章) V5 · Persistent Update Micro-Capsule (`#v5-u1-micro-pill`)
+   + Dynamically Viewport-Clamped `F4` Summary Bubble
+   Misty Alabaster x Twilight Indigo · Solid Porcelain ONLY · ZERO blur
+   ========================================================================== */
+
+.v5-topbar-micro-slot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.v5-topbar-micro-slot:empty { display: none; }
+
+.v5-u1-micro-stage {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: center center;
+}
+.v5-u1-micro-stage.is-entering {
+  animation: v5U1MicroFadeIn 190ms var(--v5-ease, cubic-bezier(0.22, 1, 0.36, 1)) forwards;
+}
+@keyframes v5U1MicroFadeIn {
+  0% { opacity: 0; transform: translateY(-3px) scale(0.95); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.v5-u1-micro-pill {
+  appearance: none;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: #FFFFFF;
+  border: 1px solid rgba(43, 37, 66, 0.14);
+  box-shadow: 0 1px 4px rgba(21, 19, 32, 0.06);
+  display: inline-flex;
+  align-items: center;
+  gap: 5.5px;
+  font-family: var(--v5-font-sans, var(--font-sans));
+  font-size: 11.5px;
+  font-weight: 560;
+  line-height: 1;
+  color: #2B2542;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.v5-u1-micro-pill:hover,
+.v5-u1-micro-pill:focus-visible,
+.v5-u1-micro-stage.is-preview-open .v5-u1-micro-pill {
+  border-color: #5B4D96;
+  background: #F5F3FA;
+  color: #151320;
+  box-shadow: 0 2px 8px -2px rgba(91, 77, 150, 0.22);
+  outline: none;
+}
+.v5-u1-micro-pill:active { transform: scale(0.97); }
+
+.v5-u1-micro-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #397D68;
+  box-shadow: 0 0 0 2px rgba(57, 125, 104, 0.14);
+  flex-shrink: 0;
+}
+.v5-u1-micro-label {
+  color: inherit;
+  font-size: 11.5px;
+  line-height: 1;
+}
+.v5-u1-micro-fb-host {
+  display: inline-flex;
+  align-items: center;
+}
+.v5-u1-micro-fb-host:empty { display: none; }
+.v5-u1-micro-star {
+  font-size: 9px;
+  line-height: 1;
+  color: #5B4D96;
+  margin-left: -1px;
+}
+
+/* Elevate topbar stacking context ONLY while F4 is open and NOT in Canvas Fullscreen:
+ * sits above A3-3 Artifacts Popover (980) while staying below Notify/Account (1120) & CM-3 (1230). */
+body:not(.v5-canvas-fullscreen-mode) .v5-topbar.is-u1-preview-open {
+  z-index: 1010;
+}
+
+/* Shared F4 Summary Bubble: viewport-clamped horizontal shift + caret tracking + normal text wrapping */
+.v5-u1-tooltip {
+  white-space: normal;
+  transform: translateX(calc(-50% + var(--v5-f4-shift-x, 0px))) translateY(-4px);
+}
+.v5-u1-tooltip::before {
+  left: var(--v5-f4-caret-left, 50%);
+}
+.v5-u1-stage.is-preview-open .v5-u1-tooltip,
+.v5-u1-micro-stage.is-preview-open .v5-u1-tooltip,
+.v5-u1-tooltip.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateX(calc(-50% + var(--v5-f4-shift-x, 0px))) translateY(0);
+  transition: opacity 155ms var(--v5-ease), transform 155ms var(--v5-ease), visibility 0ms linear 0ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v5-u1-micro-stage.is-entering { animation: none !important; }
+  .v5-u1-micro-pill { transition: none !important; }
+}
