@@ -12,6 +12,7 @@ import {
   MeshSendRequestSchema,
   canonicalizeImParticipantUri,
   computeDmConversationId,
+  formatOwnerConciergeUri,
   parseEndpointUri,
   tryParseEndpointUri,
   type MeshAttachmentRef,
@@ -400,6 +401,38 @@ export async function sendMeshMessage(
               403,
               'mesh_cross_tenant_denied',
               'Cannot attach messages to a trace belonging to another tenant',
+            )
+          }
+          // Reject attaching to counterparty's private same-tenant trace: if rows already exist on traceId,
+          // at least one existing row must already involve `acl.senderSubject`!
+          const senderConcierge = formatOwnerConciergeUri(acl.senderSubject, 'concierge')
+          const participantRes = await client.query(
+            `SELECT
+               COUNT(*)::int AS total_cnt,
+               COUNT(*) FILTER (
+                 WHERE ps.subject = $2
+                    OR ps.from_uri = $3
+                    OR ps.to_uri = $3
+                    OR EXISTS (
+                      SELECT 1 FROM projects p
+                      WHERE p.subject = $2
+                        AND (
+                          ps.from_uri LIKE ('agent://project/' || p.id || '/%')
+                          OR ps.to_uri LIKE ('agent://project/' || p.id || '/%')
+                        )
+                    )
+               )::int AS sender_cnt
+             FROM platform_signals ps
+             WHERE ps.trace_id = $1`,
+            [traceId, acl.senderSubject, senderConcierge],
+          )
+          const totalCnt = Number(participantRes.rows[0]?.total_cnt ?? 0)
+          const senderCnt = Number(participantRes.rows[0]?.sender_cnt ?? 0)
+          if (totalCnt > 0 && senderCnt === 0) {
+            throw new HttpError(
+              403,
+              'mesh_cross_tenant_denied',
+              'Cannot attach messages to a private trace belonging to another tenant',
             )
           }
         } else {

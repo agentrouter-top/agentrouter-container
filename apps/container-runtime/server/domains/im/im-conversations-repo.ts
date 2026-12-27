@@ -113,6 +113,28 @@ function parseSignalAttachments(raw: unknown, defaultDeliveryMode: ImMessageAtta
   return out
 }
 
+function parseSharedLinksAsAttachments(raw: unknown): ImMessageAttachment[] {
+  if (!Array.isArray(raw)) return []
+  const out: ImMessageAttachment[] = []
+  for (const item of raw.slice(0, 16)) {
+    const obj = readObj(item)
+    const url = typeof obj.url === 'string' && obj.url.trim() ? obj.url.trim().slice(0, 2048) : ''
+    if (!url) continue
+    const title =
+      typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim().slice(0, 260) : '只读交付链接'
+    out.push({
+      kind: 'share_link',
+      ...(typeof obj.artifactId === 'string' && obj.artifactId ? { artifactId: obj.artifactId } : {}),
+      filename: title,
+      mimeType: 'text/uri-list',
+      bytes: 0,
+      shareUrl: url,
+      deliveryMode: 'share_link_fallback',
+    })
+  }
+  return out
+}
+
 async function assertOwnedProject(
   pool: Pool,
   ownerSubject: string,
@@ -295,6 +317,14 @@ function extractSignalConversationRecord(
     const summaryText = String(row.summary ?? row.title ?? '').slice(0, 4000)
     const trustStr = String(row.trust_level ?? '')
 
+    const meshAtts = parseSignalAttachments(meshMeta.attachments, 'mesh_ref')
+    const shareLinkAtts = parseSharedLinksAsAttachments(payload.sharedLinks)
+    const seenShareUrls = new Set(meshAtts.map((a) => a.shareUrl).filter(Boolean))
+    const combinedAtts = [
+      ...meshAtts,
+      ...shareLinkAtts.filter((a) => !a.shareUrl || !seenShareUrls.has(a.shareUrl)),
+    ].slice(0, 16)
+
     return {
       conversationId,
       channel,
@@ -304,7 +334,7 @@ function extractSignalConversationRecord(
       senderUri: fromUri,
       recipientUri: toUri,
       text: summaryText,
-      attachments: parseSignalAttachments(meshMeta.attachments, 'mesh_ref'),
+      attachments: combinedAtts,
       untrustedExternal: trustStr === 'untrusted_external' || trustStr === 'peer_friend',
       transportEndpointId: null,
       id,

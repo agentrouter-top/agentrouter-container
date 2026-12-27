@@ -4,7 +4,22 @@
 // - PR #98 read-only artifact/file share-link minting for Web & Peer Agent transfers
 import path from 'node:path'
 import type { Pool } from 'pg'
-import type { ImSendSharedLink } from '@agentrouter-top/container-protocol'
+import {
+  ImMessageAttachmentSchema,
+  ImSendSharedLinkSchema,
+  ImVoiceDeliverySummarySchema,
+  canonicalizeImParticipantUri,
+  computeDmConversationId,
+  formatOwnerConciergeUri,
+  formatWebHumanUri,
+  parseEndpointUri,
+  tryParseEndpointUri,
+  type ImMessageAttachment,
+  type ImSendSharedLink,
+  type ImVoiceDeliverySummary,
+  type MeshSameTenantPolicy,
+} from '@agentrouter-top/container-protocol'
+import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import type { SandboxStorage } from '../../storage.ts'
 import type { ContainerStore } from '../../store.ts'
@@ -16,6 +31,7 @@ import {
 import { normalizePublicBaseUrl } from '../external-ingest/channel-reply-helpers.ts'
 import { parseWechatStoredCredentials } from '../external-ingest/wechat-ilink-connector.ts'
 import { classifyOutboundWechatAttachmentKind } from '../external-ingest/wechat-ilink-upload.ts'
+import { authorizeMeshRouteTx, type MeshCallerAuth } from '../signals/mesh-acl.ts'
 
 export const IM_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 const ALLOWED_IM_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
@@ -309,4 +325,215 @@ export async function mintReadOnlyShareLinksForPeer(input: {
   }
 
   return out
+}
+
+export interface DeduplicatedWechatImRecord {
+  messageId: string
+  seq: number
+  endpointId: string | null
+  scrubApplied: boolean
+  attachments: ImMessageAttachment[]
+  sharedLinks: ImSendSharedLink[]
+  voiceDelivery?: ImVoiceDeliverySummary
+  deliveredAt: string
+}
+
+/**
+ * Checks whether an outbound WeChat IM message with `idempotencyKey` was already processed,
+ * allowing callers to short-circuit BEFORE invoking TTS synthesis or WeChat CDN uploads.
+ */
+export async function findDeduplicatedWechatImSend(
+  pool: Pool,
+  ownerSubject: string,
+  idempotencyKey: string,
+): Promise<DeduplicatedWechatImRecord | null> {
+  const idemKey = `im_out:${ownerSubject}:${idempotencyKey}`
+  const { rows } = await pool.query(
+    `SELECT id, seq, payload_json, scrub_applied, created_at
+     FROM platform_signals
+     WHERE idempotency_key = $1 AND subject = $2 AND topic = 'im.outbound_message'
+     LIMIT 1`,
+    [idemKey, ownerSubject],
+  )
+  const row = rows[0]
+  if (!row) return null
+  const payload =
+    row.payload_json && typeof row.payload_json === 'object' && !Array.isArray(row.payload_json)
+      ? (row.payload_json as Record<string, unknown>)
+      : {}
+  const attachments: ImMessageAttachment[] = []
+  if (Array.isArray(payload.attachments)) {
+    for (const item of payload.attachments) {
+      const parsed = ImMessageAttachmentSchema.safeParse(item)
+      if (parsed.success) attachments.push(parsed.data)
+    }
+  }
+  const sharedLinks: ImSendSharedLink[] = []
+  if (Array.isArray(payload.sharedLinks)) {
+    for (const item of payload.sharedLinks) {
+      const parsed = ImSendSharedLinkSchema.safeParse(item)
+      if (parsed.success) sharedLinks.push(parsed.data)
+    }
+  }
+  const parsedVoice = payload.voiceDelivery
+    ? ImVoiceDeliverySummarySchema.safeParse(payload.voiceDelivery)
+    : null
+  const createdAt =
+    row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at)
+  return {
+    messageId: String(row.id),
+    seq: Number(row.seq),
+    endpointId: typeof payload.endpointId === 'string' ? payload.endpointId : null,
+    scrubApplied: Boolean(row.scrub_applied),
+    attachments,
+    sharedLinks,
+    ...(parsedVoice?.success ? { voiceDelivery: parsedVoice.data } : {}),
+    deliveredAt: createdAt,
+  }
+}
+
+export async function findDeduplicatedWebImEvent(
+  pool: Pool,
+  projectId: string,
+  idempotencyKey: string,
+): Promise<{ id: string; seq: number; createdAt: string } | null> {
+  const { rows } = await pool.query(
+    `SELECT id, seq, created_at FROM project_events WHERE project_id = $1 AND idempotency_key = $2 LIMIT 1`,
+    [projectId, idempotencyKey],
+  )
+  const row = rows[0]
+  if (!row) return null
+  return {
+    id: String(row.id),
+    seq: Number(row.seq),
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+  }
+}
+
+/**
+ * Pre-validates Peer Mesh ACL (enabled `friend_handshake` / `same_tenant` link & `!blocked`)
+ * BEFORE minting any public PR #98 `/share/:token` links so denied sends leave ZERO orphaned share tokens!
+ */
+export async function assertPeerRouteAuthorizedBeforeShareMint(
+  pool: Pool,
+  input: {
+    fromUri: string
+    toUri: string
+    topic: string
+    caller: MeshCallerAuth
+    sameTenantPolicy?: MeshSameTenantPolicy
+  },
+): Promise<void> {
+  const from = parseEndpointUri(input.fromUri)
+  const to = parseEndpointUri(input.toUri)
+  await withTransaction(pool, async (client) => {
+    await authorizeMeshRouteTx(client, {
+      from,
+      to,
+      topic: input.topic,
+      severity: 'medium',
+      requestedWakeupPolicy: 'when_idle',
+      caller: input.caller,
+      sameTenantPolicy: input.sameTenantPolicy,
+    })
+  })
+}
+
+export function buildPeerSummaryWithShareLinks(
+  text: string,
+  sharedLinks: readonly ImSendSharedLink[],
+  fallbackAttachmentCount: number,
+  maxChars = 2000,
+): string {
+  const cleanText = text.trim()
+  const linkBlock =
+    sharedLinks.length > 0
+      ? sharedLinks.map((l) => `• ${l.title}: ${l.url}`).join('\n')
+      : ''
+  if (linkBlock) {
+    if (!cleanText) return linkBlock.slice(0, maxChars)
+    const sep = '\n\n'
+    const budgetForText = Math.max(0, maxChars - linkBlock.length - sep.length)
+    if (budgetForText === 0) return linkBlock.slice(0, maxChars)
+    return `${cleanText.slice(0, budgetForText)}${sep}${linkBlock}`
+  }
+  if (cleanText) return cleanText.slice(0, maxChars)
+  if (fallbackAttachmentCount > 0) return `分享了 ${fallbackAttachmentCount} 个文件引用`
+  return '协作消息'
+}
+
+export async function resolveConversationCounterparty(
+  pool: Pool,
+  ownerSubject: string,
+  projectId: string,
+  selfUri: string,
+  conversationId: string,
+): Promise<{ toUri: string; endpointId: string | null } | null> {
+  const webUri = formatWebHumanUri(ownerSubject)
+  if (computeDmConversationId(selfUri, webUri) === conversationId) {
+    return { toUri: webUri, endpointId: null }
+  }
+
+  const projectPrefix = `agent://project/${projectId}/%`
+  const sigRes = await pool.query(
+    `SELECT topic, from_uri, to_uri, sender_uri, payload_json
+     FROM platform_signals
+     WHERE subject = $1 AND conversation_id = $2
+       AND (project_id = $3 OR from_uri LIKE $4 OR to_uri LIKE $4)
+     ORDER BY seq DESC
+     LIMIT 1`,
+    [ownerSubject, conversationId, projectId, projectPrefix],
+  )
+  const sig = sigRes.rows[0]
+  if (sig) {
+    const payload =
+      sig.payload_json && typeof sig.payload_json === 'object' && !Array.isArray(sig.payload_json)
+        ? (sig.payload_json as Record<string, unknown>)
+        : {}
+    const endpointId =
+      typeof payload.replyEndpointId === 'string'
+        ? payload.replyEndpointId
+        : typeof payload.endpointId === 'string'
+          ? payload.endpointId
+          : null
+    const accept = (raw: string | null, rejectSystemFrom = false) => {
+      if (!raw) return null
+      const parsed = tryParseEndpointUri(raw)
+      if (!parsed) return null
+      if (rejectSystemFrom && (parsed.kind === 'external_source' || parsed.kind === 'system')) {
+        return null
+      }
+      const canonical = canonicalizeImParticipantUri(raw)
+      if (canonical === selfUri || computeDmConversationId(selfUri, canonical) !== conversationId) {
+        return null
+      }
+      return { toUri: canonical, endpointId }
+    }
+    const found =
+      accept(sig.sender_uri ? String(sig.sender_uri) : null) ??
+      accept(sig.from_uri ? String(sig.from_uri) : null, true) ??
+      accept(sig.to_uri ? String(sig.to_uri) : null)
+    if (found) return found
+  }
+
+  const contactsRes = await pool.query(
+    `SELECT contact_uri, transport_endpoint_id FROM agent_contacts WHERE owner_subject = $1`,
+    [ownerSubject],
+  )
+  const ownerConciergeUri = formatOwnerConciergeUri(ownerSubject, 'concierge')
+  for (const row of contactsRes.rows) {
+    const uri = String(row.contact_uri)
+    if (!tryParseEndpointUri(uri)) continue
+    if (
+      computeDmConversationId(selfUri, uri) === conversationId ||
+      computeDmConversationId(ownerConciergeUri, uri) === conversationId
+    ) {
+      return {
+        toUri: canonicalizeImParticipantUri(uri),
+        endpointId: row.transport_endpoint_id ? String(row.transport_endpoint_id) : null,
+      }
+    }
+  }
+
+  return null
 }

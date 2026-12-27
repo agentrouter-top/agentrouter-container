@@ -75,6 +75,71 @@ function scrubOptionalText(raw: string | null | undefined, maxChars: number): st
   return clean || null
 }
 
+function assertNotGuestForFriend(subject: string, isGuest?: boolean): void {
+  if (isGuest === true || (isGuest === undefined && subject.startsWith('gst_'))) {
+    throw new HttpError(
+      403,
+      'guest_forbidden',
+      'Guest accounts cannot send or accept cross-user friend requests',
+    )
+  }
+}
+
+async function acquireOrderedFriendLocksTx(
+  client: PoolClient,
+  first: { subject: string; contactId?: string; contactUri: string },
+  second: { subject: string; contactUri: string } | null,
+): Promise<{
+  firstRow: Record<string, unknown> | null
+  secondRow: Record<string, unknown> | null
+}> {
+  const distinctSecond = second && second.subject !== first.subject ? second : null
+  const orderedSubjects = distinctSecond
+    ? first.subject < distinctSecond.subject
+      ? [first.subject, distinctSecond.subject]
+      : [distinctSecond.subject, first.subject]
+    : [first.subject]
+
+  // Global Lock Order Step 1: unified `'mesh_peer_links'` advisory locks in lexicographical order
+  // (identical namespace & hash key as `mesh-acl.ts:createMeshPeerLink`).
+  for (const sub of orderedSubjects) {
+    const [lk1, lk2] = computeLockKeys('mesh_peer_links', sub)
+    await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [lk1, lk2])
+  }
+
+  // Global Lock Order Step 2: `'im_friend_pair'` advisory lock on `(subLo, subHi)`
+  if (orderedSubjects.length === 2) {
+    const [pk1, pk2] = computeLockKeys('im_friend_pair', `${orderedSubjects[0]}\0${orderedSubjects[1]}`)
+    await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [pk1, pk2])
+  }
+
+  // Global Lock Order Step 3: `agent_contacts FOR UPDATE` in lexicographical subject order
+  const lockRow = async (spec: { subject: string; contactId?: string; contactUri: string }) => {
+    const res = spec.contactId
+      ? await client.query(
+          `SELECT * FROM agent_contacts WHERE id = $1 AND owner_subject = $2 FOR UPDATE`,
+          [spec.contactId, spec.subject],
+        )
+      : await client.query(
+          `SELECT * FROM agent_contacts WHERE owner_subject = $1 AND contact_uri = $2 FOR UPDATE`,
+          [spec.subject, spec.contactUri],
+        )
+    return res.rows[0] ?? null
+  }
+
+  if (!distinctSecond) {
+    return { firstRow: await lockRow(first), secondRow: null }
+  }
+  if (first.subject < distinctSecond.subject) {
+    const firstRow = await lockRow(first)
+    const secondRow = await lockRow(distinctSecond)
+    return { firstRow, secondRow }
+  }
+  const secondRow = await lockRow(distinctSecond)
+  const firstRow = await lockRow(first)
+  return { firstRow, secondRow }
+}
+
 // ---- Service Entrypoints --------------------------------------------------------------------------------
 
 export interface FriendServiceDeps {
@@ -105,6 +170,7 @@ export async function sendFriendRequest(
   await ensureAgentImSchema(deps.pool)
 
   const requesterSubject = input.ownerSubject
+  assertNotGuestForFriend(requesterSubject, input.isGuest)
   const requesterUri = formatOwnerConciergeUri(requesterSubject, 'concierge')
   const greeting = scrubOptionalText(parsed.greeting, 200)
   const alias = scrubOptionalText(parsed.alias, 32)
@@ -170,23 +236,12 @@ export async function sendFriendRequest(
   const updatedBy = input.updatedBy ?? 'owner'
 
   const txOut = await withTransaction(deps.pool, async (client) => {
-    // Serialize peer limit & pair locks deterministically to prevent deadlocks and entitlement races
-    const [limK1, limK2] = computeLockKeys('im_friend_limit', requesterSubject)
-    await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [limK1, limK2])
-
-    const [subLo, subHi] =
-      requesterSubject <= targetSubject
-        ? [requesterSubject, targetSubject]
-        : [targetSubject, requesterSubject]
-    const [pairK1, pairK2] = computeLockKeys('im_friend_pair', `${subLo}\0${subHi}`)
-    await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [pairK1, pairK2])
-
-    // Check existing requester row
-    const existingReqRes = await client.query(
-      `SELECT * FROM agent_contacts WHERE owner_subject = $1 AND contact_uri = $2 FOR UPDATE`,
-      [requesterSubject, targetUri],
+    // Global deadlock-free lock order: `'mesh_peer_links'`(subLo,subHi) -> `'im_friend_pair'`(subLo,subHi) -> `agent_contacts FOR UPDATE`(subLo,subHi)
+    const { firstRow: existingReq } = await acquireOrderedFriendLocksTx(
+      client,
+      { subject: requesterSubject, contactUri: targetUri },
+      targetSubject !== requesterSubject ? { subject: targetSubject, contactUri: requesterUri } : null,
     )
-    const existingReq = existingReqRes.rows[0]
     if (existingReq?.blocked === true || existingReq?.friendship_status === 'blocked') {
       throw new HttpError(
         403,
@@ -318,6 +373,7 @@ export async function sendFriendRequest(
 
 export interface RespondFriendRequestInput {
   ownerSubject: string
+  isGuest?: boolean
   contactId?: string
   rawBody: unknown
   updatedBy?: 'agent' | 'owner'
@@ -336,8 +392,11 @@ export async function respondFriendRequest(
 
   await ensureAgentImSchema(deps.pool)
   const actorSubject = input.ownerSubject
-  const actorUri = formatOwnerConciergeUri(actorSubject, 'concierge')
   const action: ImFriendAction = parsed.action
+  if (action === 'accept') {
+    assertNotGuestForFriend(actorSubject, input.isGuest)
+  }
+  const actorUri = formatOwnerConciergeUri(actorSubject, 'concierge')
   const updatedBy = input.updatedBy ?? 'owner'
   const alias = parsed.alias !== undefined ? scrubOptionalText(parsed.alias, 32) : undefined
   const relationshipLabel =
@@ -347,23 +406,24 @@ export async function respondFriendRequest(
   const federation = deps.federation ?? DEFAULT_LOCAL_FEDERATION
 
   const txOut = await withTransaction(deps.pool, async (client) => {
-    const rowRes = contactId
+    // Lock-free peek to discover `peerSubject` before acquiring locks in strict global order!
+    const peekRes = contactId
       ? await client.query(
-          `SELECT * FROM agent_contacts WHERE id = $1 AND owner_subject = $2 FOR UPDATE`,
+          `SELECT id, contact_uri, peer_subject FROM agent_contacts WHERE id = $1 AND owner_subject = $2 LIMIT 1`,
           [contactId, actorSubject],
         )
       : await client.query(
-          `SELECT * FROM agent_contacts WHERE owner_subject = $1 AND contact_uri = $2 FOR UPDATE`,
+          `SELECT id, contact_uri, peer_subject FROM agent_contacts WHERE owner_subject = $1 AND contact_uri = $2 LIMIT 1`,
           [actorSubject, contactUri],
         )
-    const row = rowRes.rows[0]
-    if (!row) {
+    const peek = peekRes.rows[0]
+    if (!peek) {
       throw new HttpError(404, 'im_contact_not_found', 'Friend contact not found')
     }
 
-    const peerUri = String(row.contact_uri)
+    const peerUri = String(peek.contact_uri)
     const parsedPeer = parseEndpointUri(peerUri)
-    let peerSubject: string | null = row.peer_subject ? String(row.peer_subject) : null
+    let peerSubject: string | null = peek.peer_subject ? String(peek.peer_subject) : null
     if (!peerSubject && parsedPeer.kind === 'owner_agent') {
       peerSubject = parsedPeer.tenantSubject
     } else if (!peerSubject && parsedPeer.kind === 'project_agent') {
@@ -373,22 +433,15 @@ export async function respondFriendRequest(
       peerSubject = pRes.rows[0]?.subject ? String(pRes.rows[0].subject) : null
     }
 
-    // Deterministic pair lock
-    if (peerSubject) {
-      const [subLo, subHi] =
-        actorSubject <= peerSubject ? [actorSubject, peerSubject] : [peerSubject, actorSubject]
-      const [pk1, pk2] = computeLockKeys('im_friend_pair', `${subLo}\0${subHi}`)
-      await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [pk1, pk2])
+    // Global deadlock-free lock order matching `sendFriendRequest` & `mesh-acl.ts`
+    const { firstRow: row, secondRow: peerRow } = await acquireOrderedFriendLocksTx(
+      client,
+      { subject: actorSubject, contactId: String(peek.id), contactUri: peerUri },
+      peerSubject ? { subject: peerSubject, contactUri: actorUri } : null,
+    )
+    if (!row) {
+      throw new HttpError(404, 'im_contact_not_found', 'Friend contact not found')
     }
-
-    // Lock peer's reciprocal contact row if local
-    const peerRowRes = peerSubject
-      ? await client.query(
-          `SELECT * FROM agent_contacts WHERE owner_subject = $1 AND contact_uri = $2 FOR UPDATE`,
-          [peerSubject, actorUri],
-        )
-      : { rows: [] as Array<Record<string, unknown>> }
-    const peerRow = peerRowRes.rows[0] ?? null
 
     if (action === 'accept') {
       if (row.blocked === true || row.friendship_status === 'blocked') {
@@ -412,15 +465,22 @@ export async function respondFriendRequest(
         throw new HttpError(403, 'friend_request_blocked', 'Requester has blocked this connection')
       }
 
-      // Enforce `peerAgentContactsLimit` on acceptor under advisory lock
-      const [limK1, limK2] = computeLockKeys('im_friend_limit', actorSubject)
-      await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [limK1, limK2])
+      // Enforce `peerAgentContactsLimit` on BOTH acceptor (`actorSubject`) AND requester (`peerSubject`)
+      // under unified `'mesh_peer_links'` locks already held above BEFORE inserting either link!
       if (deps.assertPeerLimitTx) {
-        const cntRes = await client.query(
+        const actorCntRes = await client.query(
           `SELECT COUNT(*)::int AS cnt FROM mesh_peer_links WHERE owner_subject = $1 AND enabled = TRUE`,
           [actorSubject],
         )
-        await deps.assertPeerLimitTx(client, actorSubject, Number(cntRes.rows[0]?.cnt ?? 0))
+        await deps.assertPeerLimitTx(client, actorSubject, Number(actorCntRes.rows[0]?.cnt ?? 0))
+
+        if (peerSubject && peerSubject !== actorSubject) {
+          const peerCntRes = await client.query(
+            `SELECT COUNT(*)::int AS cnt FROM mesh_peer_links WHERE owner_subject = $1 AND enabled = TRUE`,
+            [peerSubject],
+          )
+          await deps.assertPeerLimitTx(client, peerSubject, Number(peerCntRes.rows[0]?.cnt ?? 0))
+        }
       }
 
       const acceptorLinkId = `mpl_${randomUUID().replace(/-/g, '').slice(0, 12)}`

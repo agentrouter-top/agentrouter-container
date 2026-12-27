@@ -152,7 +152,9 @@ export async function authorizeFriendHandshakeRouteTx(
   const fromConcierge = formatOwnerConciergeUri(input.fromSubject, 'concierge')
   const toConcierge = formatOwnerConciergeUri(input.toSubject, 'concierge')
   const fromCandidates = [...new Set([input.from.uri, fromConcierge])]
-  const toCandidates = [...new Set([input.to.uri, toConcierge])]
+  // Strict target matching: never widen a concierge-only friend link to arbitrary `agent://project/<id>/*` targets!
+  const toCandidates = [input.to.uri]
+  const blockedToCandidates = [...new Set([input.to.uri, toConcierge])]
 
   let matched = false
   for (const row of linksRes.rows) {
@@ -168,7 +170,7 @@ export async function authorizeFriendHandshakeRouteTx(
 
   // 0ms instant block cutoff: reject immediately if EITHER side marked `blocked = TRUE`
   if (
-    await isFriendPairBlockedTx(client, input.fromSubject, input.toSubject, toCandidates, fromCandidates)
+    await isFriendPairBlockedTx(client, input.fromSubject, input.toSubject, blockedToCandidates, fromCandidates)
   ) {
     throw new HttpError(
       403,
@@ -177,8 +179,26 @@ export async function authorizeFriendHandshakeRouteTx(
     )
   }
 
-  const targetProjectId =
-    input.explicitTargetProjectId ?? (await resolveOwnerConciergeAnchorProjectTx(client, input.toSubject))
+  let targetProjectId: string | null = input.explicitTargetProjectId
+  if (targetProjectId) {
+    const activeChk = await client.query(
+      `SELECT 1 FROM projects
+       WHERE id = $1 AND subject = $2
+         AND purged_at IS NULL AND archived_at IS NULL
+         AND status NOT IN ('completed', 'cancelled')
+       LIMIT 1`,
+      [targetProjectId, input.toSubject],
+    )
+    if (activeChk.rows.length === 0) {
+      throw new HttpError(
+        409,
+        'mesh_target_project_inactive',
+        `Target project ${targetProjectId} is archived or terminal and cannot accept cross-user messages`,
+      )
+    }
+  } else {
+    targetProjectId = await resolveOwnerConciergeAnchorProjectTx(client, input.toSubject)
+  }
 
   // Cross-user `peer_friend` messages are strictly clamped to max `'when_idle'` (NEVER `'urgent'`)
   const effectiveWakeupPolicy: MeshWakeupPolicy =
@@ -216,7 +236,7 @@ export async function resolveAgentEndpointSubjectTx(
       )
     }
     const res = await client.query(
-      `SELECT id, subject FROM projects WHERE id = $1 AND purged_at IS NULL LIMIT 1`,
+      `SELECT id, subject, archived_at, status FROM projects WHERE id = $1 AND purged_at IS NULL LIMIT 1`,
       [endpoint.projectId],
     )
     const row = res.rows[0]
@@ -225,6 +245,18 @@ export async function resolveAgentEndpointSubjectTx(
         404,
         'mesh_project_not_found',
         `${role === 'from' ? 'Source' : 'Target'} project not found: ${endpoint.projectId}`,
+      )
+    }
+    if (
+      role === 'to' &&
+      (row.archived_at !== null && row.archived_at !== undefined ||
+        String(row.status) === 'completed' ||
+        String(row.status) === 'cancelled')
+    ) {
+      throw new HttpError(
+        409,
+        'mesh_target_project_inactive',
+        `Target project ${endpoint.projectId} is archived or terminal`,
       )
     }
     return { subject: String(row.subject), projectId: String(row.id) }

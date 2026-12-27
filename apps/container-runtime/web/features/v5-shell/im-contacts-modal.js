@@ -92,10 +92,15 @@ export function createImContactsModalController({
   let openState = false, viewMode = 'loading', contacts = [], ownerSelfContacts = [], agentSelfContact = null
   let pendingInboundCount = 0, busyAction = '', inlineError = '', resetConfirmed = false
   let editingId = '', editDraft = {}, unfriendConfirmId = '', failedAvatarIds = new Set()
-  let cachedCard = '', cardCopied = false, cardFeedback = '', cardFeedbackTone = '', cardNeedsLogin = false
+  let cachedCard = '', cachedCardSubject = '', cardCopied = false, cardFeedback = '', cardFeedbackTone = '', cardNeedsLogin = false
   let cardInputDraft = '', greetingDraft = '', reqFeedback = '', reqFeedbackTone = ''
   let activeGeneration = 0, resetBadgeTimer = null, copyBadgeTimer = null
   let overlayEl = null, bodyEl = null
+
+  function clearCachedCard() {
+    cachedCard = ''
+    cachedCardSubject = ''
+  }
 
   function clearTimers() {
     if (resetBadgeTimer) { clearTimeout(resetBadgeTimer); resetBadgeTimer = null }
@@ -166,7 +171,7 @@ export function createImContactsModalController({
     pushIfNew(agentSelfContact)
     for (const c of ownerSelfContacts) pushIfNew(c)
     for (const c of contacts) {
-      if (c && c.friendshipStatus !== 'pending_inbound' && c.friendshipStatus !== 'rejected') pushIfNew(c)
+      if (c && !(c.friendshipStatus === 'pending_inbound' && !c.blocked) && c.friendshipStatus !== 'rejected') pushIfNew(c)
     }
     return rows
   }
@@ -201,7 +206,7 @@ export function createImContactsModalController({
     }))
     if (inlineError) bodyEl.appendChild(h('p', { id: 'v5-imc-inline-err', class: 'v5-imc-inline-err', text: inlineError }, [], d))
 
-    const pendingInbound = contacts.filter((c) => c && c.friendshipStatus === 'pending_inbound')
+    const pendingInbound = contacts.filter((c) => c && c.friendshipStatus === 'pending_inbound' && !c.blocked)
     const pendingSec = renderPendingRequestsSection(d, {
       pendingInbound, busyAction, onRespond: (contact, action) => void handleFriendRespond(contact, action),
     })
@@ -292,6 +297,7 @@ export function createImContactsModalController({
         method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch),
       })
       upsertLocalContact(data?.contact || { ...contact, ...patch })
+      if (contact.isAgentSelf && patch.displayName !== undefined) clearCachedCard()
       if (key === 'edit') { editingId = ''; editDraft = {}; onShowToast?.('已保存称呼备注', 'ok', 2200) }
       else if (key === 'mute') onShowToast?.(patch.muted ? '已静音该联系人' : '已取消静音', 'info', 2200)
       else if (key === 'block') onShowToast?.(patch.blocked ? '已屏蔽该联系人' : '已解除屏蔽', 'info', 2200)
@@ -339,12 +345,14 @@ export function createImContactsModalController({
     if (busyAction) return
     cardFeedback = ''; cardFeedbackTone = ''; cardNeedsLogin = false; busyAction = 'my_card'; render()
     try {
-      let cardText = cachedCard
+      const curSubject = String(state.me?.subject || '')
+      let cardText = cachedCard && cachedCardSubject && curSubject && cachedCardSubject === curSubject ? cachedCard : ''
       if (!cardText) {
         const data = await requestJson(MY_CARD_URL)
         cardText = String(data?.contactCard || '').trim()
         if (!cardText) throw Object.assign(new Error('empty'), { status: 500 })
         cachedCard = cardText
+        cachedCardSubject = curSubject
       }
       const ok = await copyTextSafely(cardText, getWin(), getDoc())
       cardCopied = true
@@ -381,6 +389,7 @@ export function createImContactsModalController({
 
   async function open() {
     clearTimers()
+    if (String(state.me?.subject || '') !== cachedCardSubject) clearCachedCard()
     activeGeneration += 1
     const gen = activeGeneration
     openState = true; busyAction = ''; inlineError = ''; resetConfirmed = false
@@ -404,8 +413,9 @@ export function createImContactsModalController({
   }
 
   function close() {
-    if (!openState && !overlayEl) return
+    if (!openState && !overlayEl) { clearCachedCard(); return }
     openState = false; activeGeneration += 1; editingId = ''; editDraft = {}; unfriendConfirmId = ''; busyAction = ''
+    clearCachedCard()
     clearTimers()
     getWin()?.removeEventListener?.('keydown', handleKeydownCapture, true)
     getDoc()?.removeEventListener?.('keydown', handleKeydownCapture, true)
@@ -422,7 +432,7 @@ export function createImContactsModalController({
       editingId, unfriendConfirmId, resetConfirmed, cardCopied, cardFeedback, reqFeedback,
     }),
     destroy: () => {
-      close(); contacts = []; ownerSelfContacts = []; agentSelfContact = null; pendingInboundCount = 0; cachedCard = ''
+      close(); contacts = []; ownerSelfContacts = []; agentSelfContact = null; pendingInboundCount = 0; clearCachedCard()
     },
   }
 }

@@ -1,20 +1,31 @@
 // MP3 Magic-Byte Verification, Duration Estimation, Safe Owner Audio Loading & Per-Subject Caps
 // for Outbound TTS Voice Replies (`tts-voice-helpers.ts`).
 // Strictly blocks HTML/SVG, PE/ELF/Mach-O executables, dotfiles, traversal, and oversized >5 MiB audio.
+import http from 'node:http'
+import https from 'node:https'
+import { isIP } from 'node:net'
 import path from 'node:path'
 import type { Pool } from 'pg'
 import { HttpError } from '../../errors.ts'
 import type { SandboxStorage } from '../../storage.ts'
 import { isDisallowedOutboundAttachmentFile } from '../external-ingest/channel-reply-attachments.ts'
+import {
+  validateAndResolveUrlHop,
+  type SsrfLookupFn,
+  type ValidatedHopTarget,
+} from '../external-ingest/ssrf-fetch.ts'
 import { hasDangerousHtmlOrSvgMagic } from '../external-ingest/wechat-ilink-media.ts'
 
 export const TTS_AUDIO_MAX_BYTES = 5 * 1024 * 1024 // 5 MiB
+export const TTS_ERROR_BODY_MAX_BYTES = 8 * 1024 // 8 KiB
 export const TTS_MAX_TEXT_CHARS = 600
 export const TTS_MAX_DURATION_SEC = 60
 export const TTS_RATE_LIMIT_CALLS_PER_HOUR = 15
 export const TTS_RATE_LIMIT_SECONDS_PER_DAY = 300
 export const TTS_DEFAULT_TIMEOUT_MS = 15_000
 export const TTS_DEFAULT_FILENAME = '语音回复.mp3'
+
+const HTTPS_ONLY_PORTS = new Set([443])
 
 const HOUR_MS = 60 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -108,7 +119,34 @@ export function verifyMp3AudioBytes(bytes: Uint8Array): { hasId3: boolean; audio
 
   const id3End = parseId3v2TagSize(bytes)
   if (id3End !== null) {
-    return { hasId3: true, audioOffset: Math.min(id3End, bytes.byteLength) }
+    if (id3End >= bytes.byteLength) {
+      throw new HttpError(
+        415,
+        'invalid_audio_magic',
+        'ID3-tagged payload contains no MPEG audio frames',
+      )
+    }
+    const afterId3 = bytes.subarray(id3End)
+    if (hasDangerousHtmlOrSvgMagic(afterId3) || hasExecutableOrArchiveMagic(afterId3)) {
+      throw new HttpError(
+        415,
+        'invalid_audio_magic',
+        'Refused dangerous HTML/SVG/executable payload hidden after ID3 header',
+      )
+    }
+    // Allow up to 16 bytes of standard zero-padding between ID3v2 tag and first MPEG frame
+    let audioStart = id3End
+    while (audioStart < bytes.byteLength && audioStart - id3End < 16 && bytes[audioStart] === 0) {
+      audioStart += 1
+    }
+    if (!isValidMpegSyncAt(bytes, audioStart)) {
+      throw new HttpError(
+        415,
+        'invalid_audio_magic',
+        'ID3-tagged audio payload failed MPEG frame-sync verification',
+      )
+    }
+    return { hasId3: true, audioOffset: audioStart }
   }
   if (isValidMpegSyncAt(bytes, 0)) {
     return { hasId3: false, audioOffset: 0 }
@@ -349,4 +387,271 @@ export async function loadValidatedOwnerMp3File(
   }
 
   throw new HttpError(404, 'audio_file_not_found', `Audio file not found: ${audioFileId}`)
+}
+
+// ---- DNS-Pinned HTTPS TTS Transport (Zero DNS-Rebinding TOCTOU + Bounded Streaming Caps) ---------------
+
+export async function resolveValidatedTtsHop(
+  rawEndpoint: string,
+  options: { allowedOriginsForTest?: ReadonlySet<string>; lookupFn?: SsrfLookupFn } = {},
+): Promise<ValidatedHopTarget> {
+  const trimmed = String(rawEndpoint ?? '').trim()
+  if (!trimmed) {
+    throw new HttpError(503, 'tts_not_configured', 'TTS provider endpoint is not configured')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new HttpError(400, 'tts_ssrf_blocked', 'Malformed TTS API URL')
+  }
+  if (parsed.username || parsed.password) {
+    throw new HttpError(400, 'tts_ssrf_blocked', 'Credentials in TTS API URL are forbidden')
+  }
+  if (options.allowedOriginsForTest?.has(parsed.origin)) {
+    const host = parsed.hostname.replace(/^\[|\]$/g, '')
+    const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80
+    if (options.lookupFn && !isIP(host)) {
+      const raw = await options.lookupFn(host)
+      const first = Array.isArray(raw) ? raw[0] : raw
+      if (first) {
+        return {
+          url: parsed,
+          hostname: host,
+          port,
+          pinnedAddress: first.address,
+          pinnedFamily: (first.family === 6 ? 6 : 4) as 4 | 6,
+        }
+      }
+    }
+    const fam: 4 | 6 = isIP(host) === 6 ? 6 : 4
+    return {
+      url: parsed,
+      hostname: host,
+      port,
+      pinnedAddress: isIP(host) ? host : '127.0.0.1',
+      pinnedFamily: fam,
+    }
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new HttpError(400, 'tts_ssrf_blocked', 'TTS API endpoint must use https:')
+  }
+  if (parsed.port && parsed.port !== '443') {
+    throw new HttpError(400, 'tts_ssrf_blocked', 'TTS API endpoint must use port 443')
+  }
+  try {
+    return await validateAndResolveUrlHop(parsed.toString(), {
+      allowedPorts: HTTPS_ONLY_PORTS,
+      lookupFn: options.lookupFn,
+    })
+  } catch (err) {
+    if (err instanceof HttpError) {
+      throw new HttpError(400, 'tts_ssrf_blocked', err.message)
+    }
+    throw err
+  }
+}
+
+export async function validateTtsEndpointUrl(
+  rawEndpoint: string,
+  options: { allowedOriginsForTest?: ReadonlySet<string>; lookupFn?: SsrfLookupFn } = {},
+): Promise<URL> {
+  const hop = await resolveValidatedTtsHop(rawEndpoint, options)
+  return hop.url
+}
+
+export async function readBoundedTextPreview(res: Response, maxBytes = TTS_ERROR_BODY_MAX_BYTES): Promise<string> {
+  if (!res.body) return ''
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      const remaining = maxBytes - total
+      if (value.byteLength >= remaining) {
+        chunks.push(value.subarray(0, remaining))
+        total += remaining
+        await reader.cancel().catch(() => {})
+        break
+      }
+      chunks.push(value)
+      total += value.byteLength
+    }
+  } catch {
+    // non-fatal preview read failure
+  } finally {
+    reader.releaseLock()
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const c of chunks) {
+    out.set(c, offset)
+    offset += c.byteLength
+  }
+  return Buffer.from(out).toString('utf8')
+}
+
+export function executePinnedTtsPost(
+  hop: ValidatedHopTarget,
+  opts: {
+    bodyJson: string
+    apiKey: string
+    baseUrlForScrub: string
+    timeoutMs: number
+    maxAudioBytes?: number
+    maxErrorBytes?: number
+    signal?: AbortSignal
+  },
+): Promise<{ statusCode: number; body: Uint8Array }> {
+  const maxAudioBytes = opts.maxAudioBytes ?? TTS_AUDIO_MAX_BYTES
+  const maxErrorBytes = opts.maxErrorBytes ?? TTS_ERROR_BODY_MAX_BYTES
+  return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new HttpError(502, 'tts_provider_failed', 'TTS synthesis request aborted'))
+      return
+    }
+    let settled = false
+    const onAbort = () => {
+      req.destroy()
+      finishErr(new HttpError(502, 'tts_provider_failed', 'TTS synthesis request aborted'))
+    }
+    const cleanup = () => {
+      clearTimeout(deadlineTimer)
+      opts.signal?.removeEventListener('abort', onAbort)
+    }
+    const finishErr = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const finishOk = (out: { statusCode: number; body: Uint8Array }) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(out)
+    }
+
+    const isHttps = hop.url.protocol === 'https:'
+    const requestFn = isHttps ? https.request : http.request
+    const bodyBuf = Buffer.from(opts.bodyJson, 'utf8')
+    const pinnedLookup: http.ClientRequestArgs['lookup'] = (_host, lookupOpts, cb) => {
+      const callback =
+        typeof lookupOpts === 'function'
+          ? lookupOpts
+          : (cb as (
+              err: NodeJS.ErrnoException | null,
+              address: string | Array<{ address: string; family: number }>,
+              family?: number,
+            ) => void)
+      const wantAll = typeof lookupOpts === 'object' && lookupOpts !== null && Boolean(lookupOpts.all)
+      if (wantAll) {
+        callback(null, [{ address: hop.pinnedAddress, family: hop.pinnedFamily }])
+      } else {
+        callback(null, hop.pinnedAddress, hop.pinnedFamily)
+      }
+    }
+
+    const req = requestFn(
+      {
+        protocol: hop.url.protocol,
+        hostname: hop.hostname,
+        port: hop.port,
+        path: `${hop.url.pathname}${hop.url.search}`,
+        method: 'POST',
+        agent: false,
+        headers: {
+          Host: hop.url.host,
+          Authorization: `Bearer ${opts.apiKey}`,
+          'Content-Type': 'application/json',
+          'Content-Length': String(bodyBuf.byteLength),
+          Accept: 'audio/mpeg',
+          Connection: 'close',
+        },
+        lookup: pinnedLookup,
+        ...(isHttps && isIP(hop.hostname) === 0 ? { servername: hop.hostname } : {}),
+      },
+      (res) => {
+        const statusCode = res.statusCode ?? 0
+        if (statusCode >= 300 && statusCode < 400) {
+          res.destroy()
+          finishErr(
+            new HttpError(400, 'tts_ssrf_blocked', `Blocked HTTP ${statusCode} redirect from TTS provider`),
+          )
+          return
+        }
+        const isOk = statusCode >= 200 && statusCode < 300
+        const limit = isOk ? maxAudioBytes : maxErrorBytes
+        const contentLen = Number(res.headers['content-length'] ?? '0')
+        if (isOk && Number.isFinite(contentLen) && contentLen > maxAudioBytes) {
+          res.destroy()
+          finishErr(new HttpError(413, 'audio_too_large', `TTS audio exceeds ${maxAudioBytes} bytes limit`))
+          return
+        }
+
+        const chunks: Buffer[] = []
+        let total = 0
+        let truncatedError = false
+        res.on('data', (chunk: Buffer) => {
+          if (settled) return
+          if (isOk) {
+            total += chunk.byteLength
+            if (total > maxAudioBytes) {
+              res.destroy()
+              req.destroy()
+              finishErr(
+                new HttpError(413, 'audio_too_large', `TTS audio exceeds ${maxAudioBytes} bytes limit`),
+              )
+              return
+            }
+            chunks.push(chunk)
+          } else {
+            const remaining = limit - total
+            if (remaining <= 0) {
+              truncatedError = true
+              res.destroy()
+              return
+            }
+            const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk
+            chunks.push(slice)
+            total += slice.byteLength
+            if (total >= limit) {
+              truncatedError = true
+              res.destroy()
+              finishOk({ statusCode, body: new Uint8Array(Buffer.concat(chunks, total)) })
+            }
+          }
+        })
+        res.on('end', () => {
+          finishOk({ statusCode, body: new Uint8Array(Buffer.concat(chunks, total)) })
+        })
+        res.on('close', () => {
+          if (!settled && !res.complete && !truncatedError) {
+            finishErr(new HttpError(502, 'tts_provider_failed', 'TTS provider connection closed prematurely'))
+          }
+        })
+        res.on('error', (err) => {
+          if (truncatedError) return
+          const msg = scrubTtsErrorText(err.message, [opts.apiKey, opts.baseUrlForScrub])
+          finishErr(new HttpError(502, 'tts_provider_failed', `TTS response error: ${msg}`))
+        })
+      },
+    )
+
+    const deadlineTimer = setTimeout(() => {
+      req.destroy()
+      finishErr(new HttpError(502, 'tts_provider_failed', 'TTS synthesis request timed out'))
+    }, opts.timeoutMs)
+    deadlineTimer.unref?.()
+
+    opts.signal?.addEventListener('abort', onAbort, { once: true })
+    req.on('error', (err) => {
+      const msg = scrubTtsErrorText(err.message, [opts.apiKey, opts.baseUrlForScrub])
+      finishErr(new HttpError(502, 'tts_provider_failed', `TTS synthesis request failed: ${msg}`))
+    })
+    req.end(bodyBuf)
+  })
 }

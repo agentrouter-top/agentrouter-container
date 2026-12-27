@@ -126,7 +126,7 @@ export function computePendingInboundCount(contacts, explicitCount = null) {
     return Math.floor(explicitCount)
   }
   if (!Array.isArray(contacts)) return 0
-  return contacts.filter((c) => c && c.friendshipStatus === 'pending_inbound').length
+  return contacts.filter((c) => c && c.friendshipStatus === 'pending_inbound' && !c.blocked).length
 }
 
 export function summarizeOwnerDefaults(ownerSelfContacts) {

@@ -97,7 +97,7 @@ export async function mintOptionalBridgeMyCard(
 
 function buildFriendServiceDeps(
   ctx: RouteContext,
-  flags: { isGuest?: boolean; isExplicitOperator?: boolean },
+  caller: { subject: string; isGuest?: boolean; isExplicitOperator?: boolean },
 ): FriendServiceDeps {
   return {
     pool: ctx.store.pool,
@@ -107,10 +107,26 @@ function buildFriendServiceDeps(
     ...(typeof ctx.store?.evaluateAccountEntitlement === 'function'
       ? {
           assertPeerLimitTx: async (client: PoolClient, subject: string, activeCount: number) => {
+            let subjectIsGuest: boolean | undefined
+            let subjectIsExplicitOperator: boolean | undefined
+            if (subject === caller.subject) {
+              subjectIsGuest = caller.isGuest
+              subjectIsExplicitOperator = caller.isExplicitOperator
+            } else {
+              subjectIsGuest = subject.startsWith('gst_')
+                ? (
+                    await client
+                      .query(`SELECT 1 FROM customer_accounts WHERE subject = $1 LIMIT 1`, [subject])
+                      .catch(() => ({ rows: [] }))
+                  ).rows.length === 0
+                : false
+              subjectIsExplicitOperator =
+                !subjectIsGuest && ctx.config.operatorSubjects.includes(subject)
+            }
             const { resolved, decision } = await ctx.store.evaluateAccountEntitlement({
               subject,
-              isGuest: flags.isGuest,
-              isExplicitOperator: flags.isExplicitOperator,
+              isGuest: subjectIsGuest,
+              isExplicitOperator: subjectIsExplicitOperator,
               queryable: client,
               key: 'peerAgentContactsLimit',
               currentUsage: activeCount,
@@ -195,6 +211,7 @@ export async function tryRouteCustomerImFriends(
   }
 
   const deps = buildFriendServiceDeps(ctx, {
+    subject: customer.subject,
     isGuest: customer.isGuest,
     isExplicitOperator: customer.isExplicitOperator,
   })
@@ -229,6 +246,7 @@ export async function tryRouteCustomerImFriends(
     try {
       const result = await respondFriendRequest(deps, {
         ownerSubject: customer.subject,
+        isGuest: customer.isGuest,
         contactId,
         rawBody,
         updatedBy: 'owner',
@@ -267,7 +285,11 @@ export async function tryRouteBridgeImFriends(
   const project = await ctx.store.getProjectOrThrow(projectId)
   const isGuest = await isSubjectGuestForIm(ctx, project.subject)
   const isExplicitOperator = !isGuest && ctx.config.operatorSubjects.includes(project.subject)
-  const deps = buildFriendServiceDeps(ctx, { isGuest, isExplicitOperator })
+  const deps = buildFriendServiceDeps(ctx, {
+    subject: project.subject,
+    isGuest,
+    isExplicitOperator,
+  })
   const rawBody = await readJsonBody(req, 32 * 1024)
 
   try {
@@ -284,6 +306,7 @@ export async function tryRouteBridgeImFriends(
 
     const result = await respondFriendRequest(deps, {
       ownerSubject: project.subject,
+      isGuest,
       rawBody,
       updatedBy: 'agent',
     })

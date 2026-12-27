@@ -15,10 +15,8 @@ import {
   computeDmConversationId,
   formatEndpointUri,
   formatOwnerConciergeUri,
-  formatWebHumanUri,
   formatWechatHumanUri,
   parseEndpointUri,
-  tryParseEndpointUri,
   type EventAttachment,
   type ImMessageAttachment,
   type ImSendResponse,
@@ -42,8 +40,13 @@ import { getContactByPeerUri, touchContactInteraction } from './im-contacts-repo
 import { ensureAgentImSchema } from './im-schema.ts'
 import {
   assertImageTargetsAreVerifiedRasters,
+  assertPeerRouteAuthorizedBeforeShareMint,
+  buildPeerSummaryWithShareLinks,
   dedupeIds,
+  findDeduplicatedWebImEvent,
+  findDeduplicatedWechatImSend,
   mintReadOnlyShareLinksForPeer,
+  resolveConversationCounterparty,
   resolveWechatEndpointForTarget,
 } from './im-send-helpers.ts'
 import {
@@ -72,82 +75,6 @@ export interface SendImMessageInput {
   rawBody: unknown
   caller: MeshCallerAuth
   publicBaseUrl?: string | null
-}
-
-async function resolveConversationCounterparty(
-  pool: Pool,
-  ownerSubject: string,
-  projectId: string,
-  selfUri: string,
-  conversationId: string,
-): Promise<{ toUri: string; endpointId: string | null } | null> {
-  const webUri = formatWebHumanUri(ownerSubject)
-  if (computeDmConversationId(selfUri, webUri) === conversationId) {
-    return { toUri: webUri, endpointId: null }
-  }
-
-  const projectPrefix = `agent://project/${projectId}/%`
-  const sigRes = await pool.query(
-    `SELECT topic, from_uri, to_uri, sender_uri, payload_json
-     FROM platform_signals
-     WHERE subject = $1 AND conversation_id = $2
-       AND (project_id = $3 OR from_uri LIKE $4 OR to_uri LIKE $4)
-     ORDER BY seq DESC
-     LIMIT 1`,
-    [ownerSubject, conversationId, projectId, projectPrefix],
-  )
-  const sig = sigRes.rows[0]
-  if (sig) {
-    const payload =
-      sig.payload_json && typeof sig.payload_json === 'object' && !Array.isArray(sig.payload_json)
-        ? (sig.payload_json as Record<string, unknown>)
-        : {}
-    const endpointId =
-      typeof payload.replyEndpointId === 'string'
-        ? payload.replyEndpointId
-        : typeof payload.endpointId === 'string'
-          ? payload.endpointId
-          : null
-    const accept = (raw: string | null, rejectSystemFrom = false) => {
-      if (!raw) return null
-      const parsed = tryParseEndpointUri(raw)
-      if (!parsed) return null
-      if (rejectSystemFrom && (parsed.kind === 'external_source' || parsed.kind === 'system')) {
-        return null
-      }
-      const canonical = canonicalizeImParticipantUri(raw)
-      if (canonical === selfUri || computeDmConversationId(selfUri, canonical) !== conversationId) {
-        return null
-      }
-      return { toUri: canonical, endpointId }
-    }
-    const found =
-      accept(sig.sender_uri ? String(sig.sender_uri) : null) ??
-      accept(sig.from_uri ? String(sig.from_uri) : null, true) ??
-      accept(sig.to_uri ? String(sig.to_uri) : null)
-    if (found) return found
-  }
-
-  const contactsRes = await pool.query(
-    `SELECT contact_uri, transport_endpoint_id FROM agent_contacts WHERE owner_subject = $1`,
-    [ownerSubject],
-  )
-  const ownerConciergeUri = formatOwnerConciergeUri(ownerSubject, 'concierge')
-  for (const row of contactsRes.rows) {
-    const uri = String(row.contact_uri)
-    if (!tryParseEndpointUri(uri)) continue
-    if (
-      computeDmConversationId(selfUri, uri) === conversationId ||
-      computeDmConversationId(ownerConciergeUri, uri) === conversationId
-    ) {
-      return {
-        toUri: canonicalizeImParticipantUri(uri),
-        endpointId: row.transport_endpoint_id ? String(row.transport_endpoint_id) : null,
-      }
-    }
-  }
-
-  return null
 }
 
 export async function sendImMessage(
@@ -329,6 +256,27 @@ export async function sendImMessage(
   // ---- Route 1: WeChat (`human://wechat/<encIlinkUserId>`) -----------------------------------------------
   if (isWechatTarget && verifiedWechatEndpointId && deps.externalIngest) {
     const endpointId = verifiedWechatEndpointId
+    if (parsed.idempotencyKey) {
+      const prior = await findDeduplicatedWechatImSend(deps.pool, ownerSubject, parsed.idempotencyKey)
+      if (prior) {
+        return ImSendResponseSchema.parse({
+          ok: true,
+          channel: 'wechat',
+          conversationId,
+          fromUri: selfUri,
+          toUri: canonicalToUri,
+          messageId: prior.messageId,
+          seq: prior.seq,
+          endpointId: prior.endpointId ?? endpointId,
+          deduplicated: true,
+          scrubApplied: prior.scrubApplied,
+          attachments: prior.attachments,
+          sharedLinks: prior.sharedLinks,
+          ...(prior.voiceDelivery ? { voiceDelivery: prior.voiceDelivery } : {}),
+          deliveredAt: prior.deliveredAt,
+        })
+      }
+    }
     let preparedVoice = parsed.voiceReply
       ? await prepareOutboundVoiceReply(
           {
@@ -404,7 +352,7 @@ export async function sendImMessage(
     }
 
     let voiceDelivery: ImVoiceDeliverySummary | undefined
-    if (preparedVoice) {
+    if (preparedVoice && !replyDedup) {
       if (preparedVoice.status === 'ready') {
         const wxVoice = await dispatchWechatVoiceMp3Bubble({
           store: deps.store,
@@ -468,6 +416,7 @@ export async function sendImMessage(
           textPreview: effectiveWechatText.slice(0, 1000),
           attachments,
           sharedLinks,
+          ...(voiceDelivery ? { voiceDelivery } : {}),
         }),
         scrubbedTextRes.scrubApplied || scrubbedVoiceRes.scrubApplied || replyScrub,
         idemKey,
@@ -499,6 +448,25 @@ export async function sendImMessage(
 
   // ---- Route 2: Web Project Stream (`human://web/<encSubject>`) -----------------------------------------
   if (isWebTarget) {
+    if (parsed.idempotencyKey) {
+      const priorWeb = await findDeduplicatedWebImEvent(deps.pool, projectId, parsed.idempotencyKey)
+      if (priorWeb) {
+        return ImSendResponseSchema.parse({
+          ok: true,
+          channel: 'web',
+          conversationId,
+          fromUri: selfUri,
+          toUri: canonicalToUri,
+          messageId: priorWeb.id,
+          seq: priorWeb.seq,
+          deduplicated: true,
+          scrubApplied: scrubbedTextRes.scrubApplied || scrubbedVoiceRes.scrubApplied,
+          attachments: [],
+          sharedLinks: [],
+          deliveredAt: priorWeb.createdAt,
+        })
+      }
+    }
     const webAttachments: EventAttachment[] = preValidatedTargets.map((t) => ({
       fileId: t.fileId,
       filename: t.filename,
@@ -639,6 +607,23 @@ export async function sendImMessage(
       ? dedupeIds([parsed.shareFileIds, combinedFileIds])
       : dedupeIds([parsed.shareFileIds])
 
+    const meshCaller: MeshCallerAuth =
+      input.caller.kind === 'bridge'
+        ? { ...input.caller, scopedProjectId: input.caller.scopedProjectId ?? projectId }
+        : input.caller
+    const meshTopic = parsed.replyToSignalId ? 'agent.mesh_reply' : 'agent.mesh_message'
+
+    // Authorize cross-user/peer route BEFORE minting any public `/share/:token` links (zero orphaned shares on 403!)
+    if (allShareArtifactIds.length > 0 || allShareFileIds.length > 0) {
+      await assertPeerRouteAuthorizedBeforeShareMint(deps.pool, {
+        fromUri: effectiveFromUri,
+        toUri: canonicalToUri,
+        topic: meshTopic,
+        caller: meshCaller,
+        sameTenantPolicy: deps.sameTenantPolicy,
+      })
+    }
+
     const sharedLinks = await mintReadOnlyShareLinksForPeer({
       pool: deps.pool,
       store: deps.store,
@@ -665,26 +650,19 @@ export async function sendImMessage(
         }))
 
     const effectivePeerText = cleanText || cleanVoiceText
-    const meshSummary =
-      effectivePeerText.slice(0, 2000) ||
-      (meshAttachments.length > 0
-        ? `分享了 ${meshAttachments.length} 个文件引用`
-        : sharedLinks.length > 0
-          ? `分享了 ${sharedLinks.length} 个只读交付链接`
-          : '协作消息')
+    const meshSummary = buildPeerSummaryWithShareLinks(
+      effectivePeerText,
+      sharedLinks,
+      meshAttachments.length,
+    )
     const meshTitle = meshSummary.replace(/[\r\n]+/g, ' ').slice(0, 80) || '协作消息'
-
-    const meshCaller: MeshCallerAuth =
-      input.caller.kind === 'bridge'
-        ? { ...input.caller, scopedProjectId: input.caller.scopedProjectId ?? projectId }
-        : input.caller
 
     const meshRes = await sendMeshMessage(
       deps.pool,
       {
         fromUri: effectiveFromUri,
         toUri: canonicalToUri,
-        topic: parsed.replyToSignalId ? 'agent.mesh_reply' : 'agent.mesh_message',
+        topic: meshTopic,
         severity: 'medium',
         title: meshTitle,
         summary: meshSummary,

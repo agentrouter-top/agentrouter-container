@@ -391,6 +391,7 @@ export async function upsertContact(
            is_agent_self = $10,
            muted = $11,
            blocked = $12,
+           friendship_status = CASE WHEN $12 = FALSE AND friendship_status = 'blocked' THEN 'none' ELSE friendship_status END,
            transport_endpoint_id = $13,
            revision = revision + 1,
            updated_by = $14,
@@ -468,6 +469,7 @@ export async function patchContactById(
            vibe_notes = $7,
            muted = $8,
            blocked = $9,
+           friendship_status = CASE WHEN $9 = FALSE AND friendship_status = 'blocked' THEN 'none' ELSE friendship_status END,
            revision = revision + 1,
            updated_by = 'owner',
            updated_at = date_trunc('milliseconds', NOW())

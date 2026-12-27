@@ -27,10 +27,7 @@ import {
   isWechatContextTokenFresh,
   normalizePublicBaseUrl,
 } from '../external-ingest/channel-reply-helpers.ts'
-import {
-  validateAndResolveUrlHop,
-  type SsrfLookupFn,
-} from '../external-ingest/ssrf-fetch.ts'
+import type { SsrfLookupFn } from '../external-ingest/ssrf-fetch.ts'
 import { parseWechatStoredCredentials } from '../external-ingest/wechat-ilink-connector.ts'
 import {
   ILINK_UPLOAD_MEDIA_TYPE,
@@ -41,13 +38,18 @@ import {
   TTS_AUDIO_MAX_BYTES,
   TTS_DEFAULT_FILENAME,
   TTS_DEFAULT_TIMEOUT_MS,
+  TTS_ERROR_BODY_MAX_BYTES,
   TTS_MAX_DURATION_SEC,
   TTS_MAX_TEXT_CHARS,
   TtsUsageLimiter,
   estimateMp3DurationMs,
+  executePinnedTtsPost,
   getTtsUsageLimiter,
   loadValidatedOwnerMp3File,
+  readBoundedTextPreview,
+  resolveValidatedTtsHop,
   scrubTtsErrorText,
+  validateTtsEndpointUrl,
   verifyMp3AudioBytes,
 } from './tts-voice-helpers.ts'
 
@@ -62,6 +64,7 @@ export {
   TtsUsageLimiter,
   estimateMp3DurationMs,
   getTtsUsageLimiter,
+  validateTtsEndpointUrl,
   verifyMp3AudioBytes,
 } from './tts-voice-helpers.ts'
 
@@ -99,48 +102,6 @@ export interface OpenAiTtsConfig {
   allowedOriginsForTest?: ReadonlySet<string>
   lookupFn?: SsrfLookupFn
   fetchImpl?: typeof fetch
-}
-
-const HTTPS_ONLY_PORTS = new Set([443])
-
-export async function validateTtsEndpointUrl(
-  rawEndpoint: string,
-  options: { allowedOriginsForTest?: ReadonlySet<string>; lookupFn?: SsrfLookupFn } = {},
-): Promise<URL> {
-  const trimmed = String(rawEndpoint ?? '').trim()
-  if (!trimmed) {
-    throw new HttpError(503, 'tts_not_configured', 'TTS provider endpoint is not configured')
-  }
-  let parsed: URL
-  try {
-    parsed = new URL(trimmed)
-  } catch {
-    throw new HttpError(400, 'tts_ssrf_blocked', 'Malformed TTS API URL')
-  }
-  if (parsed.username || parsed.password) {
-    throw new HttpError(400, 'tts_ssrf_blocked', 'Credentials in TTS API URL are forbidden')
-  }
-  if (options.allowedOriginsForTest?.has(parsed.origin)) {
-    return parsed
-  }
-  if (parsed.protocol !== 'https:') {
-    throw new HttpError(400, 'tts_ssrf_blocked', 'TTS API endpoint must use https:')
-  }
-  if (parsed.port && parsed.port !== '443') {
-    throw new HttpError(400, 'tts_ssrf_blocked', 'TTS API endpoint must use port 443')
-  }
-  try {
-    await validateAndResolveUrlHop(parsed.toString(), {
-      allowedPorts: HTTPS_ONLY_PORTS,
-      lookupFn: options.lookupFn,
-    })
-  } catch (err) {
-    if (err instanceof HttpError) {
-      throw new HttpError(400, 'tts_ssrf_blocked', err.message)
-    }
-    throw err
-  }
-  return parsed
 }
 
 async function readBoundedResponseBytes(res: Response, maxBytes: number): Promise<Uint8Array> {
@@ -189,7 +150,7 @@ export class OpenAiCompatibleTtsSynthesizer implements TtsSynthesizer {
   private readonly enabled: boolean
   private readonly allowedOriginsForTest?: ReadonlySet<string>
   private readonly lookupFn?: SsrfLookupFn
-  private readonly fetchImpl: typeof fetch
+  private readonly fetchImpl?: typeof fetch
 
   constructor(config: OpenAiTtsConfig) {
     this.baseUrl = config.baseUrl.trim().replace(/\/+$/, '')
@@ -200,7 +161,7 @@ export class OpenAiCompatibleTtsSynthesizer implements TtsSynthesizer {
     this.enabled = config.enabled !== false && Boolean(this.baseUrl && this.apiKey)
     this.allowedOriginsForTest = config.allowedOriginsForTest
     this.lookupFn = config.lookupFn
-    this.fetchImpl = config.fetchImpl ?? globalThis.fetch
+    this.fetchImpl = config.fetchImpl
   }
 
   isConfigured(): boolean {
@@ -223,56 +184,80 @@ export class OpenAiCompatibleTtsSynthesizer implements TtsSynthesizer {
     const endpointStr = this.baseUrl.endsWith('/audio/speech')
       ? this.baseUrl
       : `${this.baseUrl}/audio/speech`
-    const validatedUrl = await validateTtsEndpointUrl(endpointStr, {
+    const hop = await resolveValidatedTtsHop(endpointStr, {
       allowedOriginsForTest: this.allowedOriginsForTest,
       lookupFn: this.lookupFn,
     })
 
     const voice = input.voiceId?.trim() || this.defaultVoice
-    const timeoutSig = AbortSignal.timeout(this.timeoutMs)
-    const signal = input.signal ? AbortSignal.any([input.signal, timeoutSig]) : timeoutSig
+    const bodyJson = JSON.stringify({
+      model: this.model,
+      voice,
+      input: cleanText,
+      response_format: 'mp3',
+    })
 
-    let res: Response
-    try {
-      res = await this.fetchImpl(validatedUrl.toString(), {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${this.apiKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'audio/mpeg',
-        },
-        body: JSON.stringify({
-          model: this.model,
-          voice,
-          input: cleanText,
-          response_format: 'mp3',
-        }),
-        redirect: 'manual',
-        signal,
+    let audioBytes: Uint8Array
+    if (this.fetchImpl) {
+      // Test-injected fetch path (still strictly enforces redirect rejection + bounded error & audio reads)
+      const timeoutSig = AbortSignal.timeout(this.timeoutMs)
+      const signal = input.signal ? AbortSignal.any([input.signal, timeoutSig]) : timeoutSig
+      let res: Response
+      try {
+        res = await this.fetchImpl(hop.url.toString(), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.apiKey}`,
+            'Content-Type': 'application/json',
+            Accept: 'audio/mpeg',
+          },
+          body: bodyJson,
+          redirect: 'manual',
+          signal,
+        })
+      } catch (err) {
+        const msg = scrubTtsErrorText(err instanceof Error ? err.message : String(err), [
+          this.apiKey,
+          this.baseUrl,
+        ])
+        throw new HttpError(502, 'tts_provider_failed', `TTS synthesis request failed: ${msg}`)
+      }
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => {})
+        throw new HttpError(400, 'tts_ssrf_blocked', `Blocked HTTP ${res.status} redirect from TTS provider`)
+      }
+      if (!res.ok) {
+        const errBody = await readBoundedTextPreview(res, TTS_ERROR_BODY_MAX_BYTES)
+        const safeErr = scrubTtsErrorText(errBody, [this.apiKey, this.baseUrl])
+        throw new HttpError(
+          502,
+          'tts_provider_failed',
+          `TTS provider returned HTTP ${res.status}${safeErr ? `: ${safeErr}` : ''}`,
+        )
+      }
+      audioBytes = await readBoundedResponseBytes(res, TTS_AUDIO_MAX_BYTES)
+    } else {
+      // Production DNS-pinned Node `https.request` (zero DNS-rebinding TOCTOU + streaming 5 MiB / 8 KiB caps)
+      const pinnedRes = await executePinnedTtsPost(hop, {
+        bodyJson,
+        apiKey: this.apiKey,
+        baseUrlForScrub: this.baseUrl,
+        timeoutMs: this.timeoutMs,
+        maxAudioBytes: TTS_AUDIO_MAX_BYTES,
+        maxErrorBytes: TTS_ERROR_BODY_MAX_BYTES,
+        signal: input.signal,
       })
-    } catch (err) {
-      const msg = scrubTtsErrorText(err instanceof Error ? err.message : String(err), [
-        this.apiKey,
-        this.baseUrl,
-      ])
-      throw new HttpError(502, 'tts_provider_failed', `TTS synthesis request failed: ${msg}`)
+      if (pinnedRes.statusCode < 200 || pinnedRes.statusCode >= 300) {
+        const errBody = Buffer.from(pinnedRes.body).toString('utf8')
+        const safeErr = scrubTtsErrorText(errBody, [this.apiKey, this.baseUrl])
+        throw new HttpError(
+          502,
+          'tts_provider_failed',
+          `TTS provider returned HTTP ${pinnedRes.statusCode}${safeErr ? `: ${safeErr}` : ''}`,
+        )
+      }
+      audioBytes = pinnedRes.body
     }
-
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => {})
-      throw new HttpError(400, 'tts_ssrf_blocked', `Blocked HTTP ${res.status} redirect from TTS provider`)
-    }
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => '')
-      const safeErr = scrubTtsErrorText(errBody, [this.apiKey, this.baseUrl])
-      throw new HttpError(
-        502,
-        'tts_provider_failed',
-        `TTS provider returned HTTP ${res.status}${safeErr ? `: ${safeErr}` : ''}`,
-      )
-    }
-
-    const audioBytes = await readBoundedResponseBytes(res, TTS_AUDIO_MAX_BYTES)
     const verified = verifyMp3AudioBytes(audioBytes)
     const durationMs = estimateMp3DurationMs(audioBytes, verified.audioOffset)
     const maxSec = Math.max(1, Math.min(TTS_MAX_DURATION_SEC, Math.floor(input.maxDurationSec)))

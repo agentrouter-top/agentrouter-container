@@ -396,4 +396,80 @@ describe('V5.1 Agent QQ PR-Q2 · Owner Contacts Drawer & Inline Audio Playback B
     expect(BANNED_JARGON_RE.test(mountEl.textContent)).toBe(false)
     stream.destroy()
   })
+
+  it('5. [P1-5 & P1-7] Clears cachedCard across sign-out/subject-switch/rename and excludes blocked pending_inbound contacts', async () => {
+    const env = createDomEnv()
+    let myCardFetches = 0
+    const blockedPendingContacts = [
+      {
+        id: 'imc_self_agent', ownerSubject: 'usr_a', contactUri: 'agent://owner/usr_a/concierge', contactKind: 'peer_agent',
+        displayName: '小序A', isOwnerSelf: false, isAgentSelf: true, muted: false, blocked: false, friendshipStatus: 'none', revision: 1, updatedBy: 'owner',
+      },
+      {
+        id: 'imc_pend_blocked', ownerSubject: 'usr_a', contactUri: 'agent://owner/usr_spam/concierge', contactKind: 'peer_agent',
+        displayName: '被屏蔽申请', isOwnerSelf: false, isAgentSelf: false, muted: false, blocked: true, friendshipStatus: 'pending_inbound', revision: 1, updatedBy: 'owner',
+      },
+      {
+        id: 'imc_pend_live', ownerSubject: 'usr_a', contactUri: 'agent://owner/usr_good/concierge', contactKind: 'peer_agent',
+        displayName: '正常申请', isOwnerSelf: false, isAgentSelf: false, muted: false, blocked: false, friendshipStatus: 'pending_inbound', revision: 1, updatedBy: 'system',
+      },
+    ]
+
+    const fetchMock = vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
+      if (url === '/api/container/v1/im/contacts') {
+        return jsonResp(200, { ok: true, contacts: blockedPendingContacts })
+      }
+      if (url === '/api/container/v1/im/contacts/imc_self_agent' && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body || '{}'))
+        return jsonResp(200, { ok: true, contact: { ...blockedPendingContacts[0], displayName: body.displayName } })
+      }
+      if (url === '/api/container/v1/im/my-card') {
+        myCardFetches += 1
+        if (state.me?.isGuest) return jsonResp(403, { error: { code: 'guest_forbidden' } })
+        return jsonResp(200, { ok: true, contactCard: `arcard_v1.${state.me?.subject}.v${myCardFetches}` })
+      }
+      return jsonResp(404, {})
+    })
+
+    // 1. P1-5: blocked pending_inbound is excluded from pending count & pending section, but stays visible in contacts list
+    state.me = { authenticated: true, isGuest: false, subject: 'usr_a', name: 'Alice' }
+    const modal = createImContactsModalController({ doc: env.doc, win: env.win, fetchImpl: fetchMock, onOpenIdentityDialog: vi.fn() })
+    await modal.open()
+    expect(modal.getPendingCount()).toBe(1)
+    expect(env.doc.querySelector('[data-imc-pending-id="imc_pend_live"]')).toBeTruthy()
+    expect(env.doc.querySelector('[data-imc-pending-id="imc_pend_blocked"]')).toBeNull()
+    expect(env.doc.querySelector('[data-imc-contact-id="imc_pend_blocked"]')).toBeTruthy()
+
+    // 2. P1-7: User A copies card -> cached -> rename invalidates cache -> re-fetches!
+    env.doc.getElementById('v5-imc-copy-card-btn')!.click()
+    await vi.waitFor(() => expect(env.clipboardWrite).toHaveBeenLastCalledWith('arcard_v1.usr_a.v1'))
+    expect(myCardFetches).toBe(1)
+
+    env.doc.querySelector('[data-imc-edit="imc_self_agent"]')!.click()
+    const nameIn = env.doc.getElementById('v5-imc-edit-name')!
+    nameIn.value = '小序新名'; nameIn.dispatchEvent({ type: 'input' })
+    env.doc.getElementById('v5-imc-edit-save')!.click()
+    await vi.waitFor(() => expect(env.doc.getElementById('v5-imc-inline-editor')).toBeNull())
+
+    env.doc.getElementById('v5-imc-copy-card-btn')!.click()
+    await vi.waitFor(() => expect(env.clipboardWrite).toHaveBeenLastCalledWith('arcard_v1.usr_a.v2'))
+    expect(myCardFetches).toBe(2)
+
+    // 3. P1-7: Sign out (`close()`) -> Guest logs into SAME SPA session -> MUST hit /my-card (403), NEVER copy User A's card!
+    modal.close()
+    state.me = { authenticated: true, isGuest: true, subject: 'gst_next', name: '访客' }
+    await modal.open()
+    env.doc.getElementById('v5-imc-copy-card-btn')!.click()
+    await vi.waitFor(() => expect(env.doc.getElementById('v5-imc-card-feedback')?.textContent).toContain('登录正式账号后可生成专属助手名片码'))
+    expect(myCardFetches).toBe(3)
+    expect(env.clipboardWrite).toHaveBeenCalledTimes(2) // Guest never copied User A's card!
+
+    // 4. P1-7: User B logs in without close() -> open() detects subject change and fetches User B's card!
+    state.me = { authenticated: true, isGuest: false, subject: 'usr_b', name: 'Bob' }
+    await modal.open()
+    env.doc.getElementById('v5-imc-copy-card-btn')!.click()
+    await vi.waitFor(() => expect(env.clipboardWrite).toHaveBeenLastCalledWith('arcard_v1.usr_b.v4'))
+    expect(myCardFetches).toBe(4)
+    modal.destroy()
+  })
 })
