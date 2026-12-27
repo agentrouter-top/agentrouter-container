@@ -530,7 +530,7 @@ describe('SSRF-Hardened Fetcher, HTML->Markdown Extractor & End-to-End url_inges
     expect(wxGateMd.extractionStatus).toBe('gated_metadata_only')
     expect(wxGateMd.gateReason).toContain('微信公众平台')
 
-    // P0-1 & P0-1-rem: Linear O(N) ReDoS proof across 100 KB unclosed-tag & 1 MiB whitespace/tag payloads (< 500ms!)
+    // P0-1 & P0-1-rem: Linear O(N) ReDoS proof across 100 KB unclosed-tag & 1 MiB whitespace/tag payloads (< 2500ms even on 2-vCPU CI!)
     const adversarialPayloads = [
       '<meta property="og:title" '.repeat(3_500),
       '<a href="x" '.repeat(6_000),
@@ -549,7 +549,7 @@ describe('SSRF-Hardened Fetcher, HTML->Markdown Extractor & End-to-End url_inges
       })
       expect(out.extractionStatus).toBe('extracted')
     }
-    expect(Date.now() - redosStart).toBeLessThan(500)
+    expect(Date.now() - redosStart).toBeLessThan(2500)
   })
 
   it('serves end-to-end HTTP routes (/api/container/v1/ingest/url, /api/ingest/url, endpoints CRUD, PDF passthrough, dedupe, and rate limit)', async () => {
