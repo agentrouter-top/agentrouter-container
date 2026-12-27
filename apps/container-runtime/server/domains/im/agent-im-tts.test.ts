@@ -378,14 +378,38 @@ describe('V5.1 Agent QQ PR-Q2 — Outbound MP3 TTS Voice Reply (WeChat FILE Bubb
     expect(attachments[0]!.kind).toBe('audio')
     expect(attachments[0]!.mimeType).toBe('audio/mpeg')
     expect(attachments[0]!.durationMs).toBe(2_200)
+    expect(attachments[0]!.url).toMatch(/^\/api\//)
     expect(attachments[0]!.url).toContain(`/api/container/v1/projects/${project.id}/files/${webRes.voiceDelivery!.fileId}/download`)
 
-    // Verify customer can actually download the persisted `.mp3` via the attachment URL!
+    // Verify customer can actually play/stream the persisted `.mp3` via the attachment URL
+    // with full browser `<audio>` headers (Content-Type, nosniff, Accept-Ranges, Content-Length, inline) + HTTP 206 Range!
     const dlRes = await fetch(`${runtime.baseUrl}${attachments[0]!.url}`, {
       headers: { 'x-subject': 'alice' },
     })
     expect(dlRes.status).toBe(200)
-    expect(dlRes.headers.get('content-type')).toContain('audio/mpeg')
+    expect(dlRes.headers.get('content-type')).toBe('audio/mpeg')
+    expect(dlRes.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(dlRes.headers.get('accept-ranges')).toBe('bytes')
+    const expectedBytes = attachments[0]!.bytes
+    expect(expectedBytes).toBeGreaterThan(32_000)
+    expect(Number(dlRes.headers.get('content-length'))).toBe(expectedBytes)
+    expect(dlRes.headers.get('content-disposition')).toContain('inline')
+
+    const rangeRes = await fetch(`${runtime.baseUrl}${attachments[0]!.url}`, {
+      headers: { 'x-subject': 'alice', range: 'bytes=0-99' },
+    })
+    expect(rangeRes.status).toBe(206)
+    expect(rangeRes.headers.get('content-type')).toBe('audio/mpeg')
+    expect(rangeRes.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(rangeRes.headers.get('accept-ranges')).toBe('bytes')
+    expect(rangeRes.headers.get('content-range')).toBe(`bytes 0-99/${expectedBytes}`)
+    expect((await rangeRes.arrayBuffer()).byteLength).toBe(100)
+
+    // Cross-tenant isolation: Bob cannot fetch Alice's inline voice attachment
+    const bobDlRes = await fetch(`${runtime.baseUrl}${attachments[0]!.url}`, {
+      headers: { 'x-subject': 'bob' },
+    })
+    expect([403, 404]).toContain(bobDlRes.status)
 
     // 2. Owner-scoped `audioFileId` validation: valid MP3 works (0 synth calls), SVG/PE/dotfile/IDOR blocked!
     const validAudio = await runtime.store.uploadFile({
