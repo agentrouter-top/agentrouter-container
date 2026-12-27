@@ -111,45 +111,53 @@ export async function seedDay1ReleasesWithQueryable(
   queryable: Pool | PoolClient,
   releases: readonly SeedPlatformRelease[] = MANIFEST_RELEASES,
 ): Promise<void> {
-  for (const rel of releases) {
-    await queryable.query(
-      `INSERT INTO platform_releases (
-         id, version_tag, title, summary, published_at, pr_number, build_hash,
-         items_json, status, created_at, updated_at
-       ) VALUES (
-         $1, $2, $3, $4, $5::timestamptz, $6, $7,
-         $8::jsonb, $9, $5::timestamptz, $5::timestamptz
-       )
-       ON CONFLICT (id) DO UPDATE SET
-         version_tag = EXCLUDED.version_tag,
-         title = EXCLUDED.title,
-         summary = EXCLUDED.summary,
-         published_at = EXCLUDED.published_at,
-         pr_number = COALESCE(EXCLUDED.pr_number, platform_releases.pr_number),
-         build_hash = COALESCE(EXCLUDED.build_hash, platform_releases.build_hash),
-         items_json = EXCLUDED.items_json,
-         updated_at = NOW()
-       WHERE platform_releases.status = 'published'
-         AND (
-           platform_releases.version_tag IS DISTINCT FROM EXCLUDED.version_tag
-           OR platform_releases.published_at IS DISTINCT FROM EXCLUDED.published_at
-           OR platform_releases.pr_number IS DISTINCT FROM COALESCE(EXCLUDED.pr_number, platform_releases.pr_number)
-           OR platform_releases.build_hash IS DISTINCT FROM COALESCE(EXCLUDED.build_hash, platform_releases.build_hash)
-           OR platform_releases.title IS DISTINCT FROM EXCLUDED.title
-           OR platform_releases.summary IS DISTINCT FROM EXCLUDED.summary
-           OR platform_releases.items_json IS DISTINCT FROM EXCLUDED.items_json
-         )`,
-      [
-        rel.id,
-        rel.versionTag,
-        rel.title,
-        rel.summary,
-        rel.publishedAt,
-        rel.prNumber,
-        rel.buildHash,
-        JSON.stringify(rel.items),
-        rel.status,
-      ],
+  if (releases.length === 0) return
+
+  const valuesClauses: string[] = []
+  const params: unknown[] = []
+  for (let i = 0; i < releases.length; i += 1) {
+    const rel = releases[i]!
+    const b = i * 9
+    valuesClauses.push(
+      `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}::timestamptz, $${b + 6}::integer, $${b + 7}, $${b + 8}::jsonb, $${b + 9}, $${b + 5}::timestamptz, $${b + 5}::timestamptz)`,
+    )
+    params.push(
+      rel.id,
+      rel.versionTag,
+      rel.title,
+      rel.summary,
+      rel.publishedAt,
+      rel.prNumber,
+      rel.buildHash,
+      JSON.stringify(rel.items),
+      rel.status,
     )
   }
+
+  await queryable.query(
+    `INSERT INTO platform_releases (
+       id, version_tag, title, summary, published_at, pr_number, build_hash,
+       items_json, status, created_at, updated_at
+     ) VALUES ${valuesClauses.join(', ')}
+     ON CONFLICT (id) DO UPDATE SET
+       version_tag = EXCLUDED.version_tag,
+       title = EXCLUDED.title,
+       summary = EXCLUDED.summary,
+       published_at = EXCLUDED.published_at,
+       pr_number = COALESCE(EXCLUDED.pr_number, platform_releases.pr_number),
+       build_hash = COALESCE(EXCLUDED.build_hash, platform_releases.build_hash),
+       items_json = EXCLUDED.items_json,
+       updated_at = NOW()
+     WHERE platform_releases.status = 'published'
+       AND (
+         platform_releases.version_tag IS DISTINCT FROM EXCLUDED.version_tag
+         OR platform_releases.published_at IS DISTINCT FROM EXCLUDED.published_at
+         OR platform_releases.pr_number IS DISTINCT FROM COALESCE(EXCLUDED.pr_number, platform_releases.pr_number)
+         OR platform_releases.build_hash IS DISTINCT FROM COALESCE(EXCLUDED.build_hash, platform_releases.build_hash)
+         OR platform_releases.title IS DISTINCT FROM EXCLUDED.title
+         OR platform_releases.summary IS DISTINCT FROM EXCLUDED.summary
+         OR platform_releases.items_json IS DISTINCT FROM EXCLUDED.items_json
+       )`,
+    params,
+  )
 }
