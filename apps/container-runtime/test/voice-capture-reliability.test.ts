@@ -295,8 +295,19 @@ describe('Voice Capture Reliability — MIME Negotiation, Web Audio 16kHz PCM WA
         smoothingTimeConstant: 0.5,
         connect: () => {},
         disconnect: () => {},
+        getFloatTimeDomainData: (arr: Float32Array) => {
+          if (audioMode === 'speech') {
+            for (let i = 0; i < arr.length; i += 1) arr[i] = 0.25 * Math.sin(i)
+          } else {
+            // Alternate +/- 1-LSB (-60 dB / -90 dB negative noise!) to verify Float32 immunity
+            for (let i = 0; i < arr.length; i += 1) arr[i] = i % 2 === 0 ? -0.0004 : 0.0004
+          }
+        },
         getByteTimeDomainData: (arr: Uint8Array) => {
-          arr.fill(audioMode === 'speech' ? 170 : 128)
+          // Simulate Chromium's 8-bit truncation where -0.0004 becomes 127 (~0.0059 RMS)
+          for (let i = 0; i < arr.length; i += 1) {
+            arr[i] = audioMode === 'speech' ? 170 : i % 2 === 0 ? 127 : 128
+          }
         },
       })
       createScriptProcessor = () => {
@@ -314,7 +325,7 @@ describe('Voice Capture Reliability — MIME Negotiation, Web Audio 16kHz PCM WA
                     buf[i] = 0.28 * Math.sin((2 * Math.PI * 320 * i) / 48_000)
                   }
                 } else {
-                  buf.fill(0.0001)
+                  for (let i = 0; i < buf.length; i += 1) buf[i] = i % 2 === 0 ? -0.0004 : 0.0004
                 }
                 fn({ inputBuffer: { getChannelData: () => buf } })
               }, 80)
@@ -446,6 +457,200 @@ describe('Voice Capture Reliability — MIME Negotiation, Web Audio 16kHz PCM WA
     // Every session closed its AudioContext and stopped its MediaStream track cleanly!
     expect(closedCtxs.length).toBe(4)
     expect(tracks.every((t) => t.stop.mock.calls.length === 1)).toBe(true)
+    ctrl.destroy()
+  })
+
+  it('prevents stale async callbacks (Esc+restart, cancel mid-getUserMedia resolve/reject, project-switch delayed onstop) from clobbering active session2 or leaking resources (P1-2)', async () => {
+    vi.useFakeTimers()
+
+    const openCtxs = new Set<number>()
+    let nextCtxId = 1
+    const liveTracks = new Set<number>()
+    let nextTrackId = 1
+
+    class TrackingAudioCtx {
+      id = nextCtxId++
+      state: 'running' | 'closed' = 'running'
+      sampleRate = 48_000
+      destination = {}
+      constructor() {
+        openCtxs.add(this.id)
+      }
+      resume = vi.fn(async () => {})
+      createMediaStreamSource = () => ({ connect: () => {}, disconnect: () => {} })
+      createGain = () => ({ gain: { value: 1 }, connect: () => {}, disconnect: () => {} })
+      createAnalyser = () => ({
+        fftSize: 256,
+        connect: () => {},
+        disconnect: () => {},
+        getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0.2),
+      })
+      createScriptProcessor = () => {
+        let timer: ReturnType<typeof setInterval> | null = null
+        return {
+          set onaudioprocess(fn: ((ev: { inputBuffer: { getChannelData: () => Float32Array } }) => void) | null) {
+            if (timer) clearInterval(timer)
+            if (fn) {
+              timer = setInterval(() => {
+                const buf = new Float32Array(2048).fill(0.2)
+                fn({ inputBuffer: { getChannelData: () => buf } })
+              }, 80)
+            }
+          },
+          connect: () => {},
+          disconnect: () => {
+            if (timer) {
+              clearInterval(timer)
+              timer = null
+            }
+          },
+        }
+      }
+      close = vi.fn(async () => {
+        this.state = 'closed'
+        openCtxs.delete(this.id)
+      })
+    }
+
+    class DelayedOnstopRecorder {
+      static isTypeSupported = () => true
+      state: 'inactive' | 'recording' = 'inactive'
+      mimeType = 'audio/webm;codecs=opus'
+      ondataavailable: ((e: { data: Blob }) => void) | null = null
+      onstop: (() => void) | null = null
+      onerror: ((e: unknown) => void) | null = null
+      start() {
+        this.state = 'recording'
+      }
+      stop() {
+        if (this.state === 'inactive') return
+        this.state = 'inactive'
+        setTimeout(() => {
+          this.ondataavailable?.({ data: new Blob([new Uint8Array(600).fill(2)], { type: this.mimeType }) })
+          this.onstop?.()
+        }, 60)
+      }
+    }
+
+    const makeStream = () => {
+      const id = nextTrackId++
+      liveTracks.add(id)
+      const tr = {
+        muted: false,
+        readyState: 'live',
+        stop: vi.fn(() => {
+          liveTracks.delete(id)
+        }),
+      }
+      return { getTracks: () => [tr], getAudioTracks: () => [tr] }
+    }
+
+    type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void }
+    const deferred = <T,>(): Deferred<T> => {
+      let resolve!: (v: T) => void
+      let reject!: (e: unknown) => void
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+
+    const gumQueue: Array<() => Promise<ReturnType<typeof makeStream>>> = []
+    const win = { MediaRecorder: DelayedOnstopRecorder, AudioContext: TrackingAudioCtx }
+    vi.stubGlobal('window', win)
+    vi.stubGlobal('MediaRecorder', DelayedOnstopRecorder)
+    vi.stubGlobal('AudioContext', TrackingAudioCtx)
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 Chrome/130.0.0.0',
+      mediaDevices: {
+        getUserMedia: vi.fn(() => (gumQueue.length > 0 ? gumQueue.shift()!() : Promise.resolve(makeStream()))),
+      },
+    })
+
+    let activeProj = 'prj_A'
+    const transcribeSpy = vi.fn().mockResolvedValue({ text: '正常转写' })
+    const ctrl = createVoiceDictationController({
+      doc: makeFakeDoc(),
+      win,
+      inputEl: new MiniEl('textarea'),
+      whisperHostEl: new MiniEl('div'),
+      getProjectId: () => activeProj,
+      isEnabled: () => true,
+      isDisabled: () => false,
+      transcribeAudio: transcribeSpy,
+    })
+
+    // 1. Esc + immediate restart (0ms delay): stale session1 delayed onstop MUST NOT flip session2 to idle!
+    ctrl.btnEl.click()
+    await flushMicrotasks()
+    vi.advanceTimersByTime(300)
+    expect(ctrl.handleEscape()).toBe(true)
+    expect(ctrl.getState()).toBe('idle')
+    ctrl.btnEl.click() // session2 starts immediately while session1 onstop is still 60ms away!
+    await flushMicrotasks()
+    vi.advanceTimersByTime(200) // session1 delayed onstop fires here!
+    expect(ctrl.getState()).toBe('recording')
+    expect(openCtxs.size).toBe(1)
+    expect(liveTracks.size).toBe(1)
+    ctrl.cancelRecording()
+    vi.advanceTimersByTime(100)
+    expect(openCtxs.size).toBe(0)
+    expect(liveTracks.size).toBe(0)
+
+    // 2. Cancel mid-getUserMedia + restart (both late resolve & late NotAllowedError reject!)
+    const dResolve = deferred<ReturnType<typeof makeStream>>()
+    gumQueue.push(() => dResolve.promise)
+    ctrl.btnEl.click() // session1 pending getUserMedia
+    ctrl.cancelRecording()
+    ctrl.btnEl.click() // session2 starts immediately
+    await flushMicrotasks()
+    dResolve.resolve(makeStream()) // stale session1 resolves late!
+    await flushMicrotasks()
+    expect(ctrl.getState()).toBe('recording')
+    expect(openCtxs.size).toBe(1)
+    expect(liveTracks.size).toBe(1)
+    ctrl.cancelRecording()
+    vi.advanceTimersByTime(100)
+    expect(openCtxs.size).toBe(0)
+    expect(liveTracks.size).toBe(0)
+
+    const dReject = deferred<ReturnType<typeof makeStream>>()
+    gumQueue.push(() => dReject.promise)
+    ctrl.btnEl.click() // session1 pending getUserMedia
+    ctrl.cancelRecording()
+    ctrl.btnEl.click() // session2 starts
+    await flushMicrotasks()
+    dReject.reject(Object.assign(new Error('denied'), { name: 'NotAllowedError' })) // stale reject!
+    await flushMicrotasks()
+    expect(ctrl.getState()).toBe('recording')
+    expect(ctrl.toastEl!.classList.contains('hidden')).toBe(true)
+    expect(openCtxs.size).toBe(1)
+    expect(liveTracks.size).toBe(1)
+    ctrl.cancelRecording()
+    vi.advanceTimersByTime(100)
+    expect(openCtxs.size).toBe(0)
+    expect(liveTracks.size).toBe(0)
+
+    // 3. Stop ProjA (delayed onstop) -> switch to ProjB (cancelActive) -> start ProjB!
+    ctrl.btnEl.click()
+    await flushMicrotasks()
+    vi.advanceTimersByTime(900)
+    ctrl.stopRecording() // schedules delayed onstop (60ms)
+    activeProj = 'prj_B'
+    ctrl.cancelActive()
+    ctrl.btnEl.click() // starts session2 on ProjB
+    await flushMicrotasks()
+    vi.advanceTimersByTime(200) // stale ProjA onstop fires!
+    expect(transcribeSpy).not.toHaveBeenCalled()
+    expect(ctrl.getState()).toBe('recording')
+    expect(openCtxs.size).toBe(1)
+    expect(liveTracks.size).toBe(1)
+    ctrl.cancelRecording()
+    vi.advanceTimersByTime(100)
+    expect(openCtxs.size).toBe(0)
+    expect(liveTracks.size).toBe(0)
+
     ctrl.destroy()
   })
 })

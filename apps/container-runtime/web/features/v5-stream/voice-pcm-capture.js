@@ -45,6 +45,43 @@ export function stopMediaStreamTracks(session) {
   }
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
+export function createMicIconSvg(doc) {
+  const svg = doc.createElementNS(SVG_NS, 'svg')
+  svg.setAttribute('viewBox', '0 0 16 16')
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '1.45')
+  svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('aria-hidden', 'true')
+  svg.setAttribute('class', 'v5-voice-mic-ico')
+
+  const capsule = doc.createElementNS(SVG_NS, 'rect')
+  capsule.setAttribute('x', '5.6')
+  capsule.setAttribute('y', '2.1')
+  capsule.setAttribute('width', '4.8')
+  capsule.setAttribute('height', '7.2')
+  capsule.setAttribute('rx', '2.4')
+
+  const arc = doc.createElementNS(SVG_NS, 'path')
+  arc.setAttribute('d', 'M3.6 7.6a4.4 4.4 0 0 0 8.8 0')
+
+  const stem = doc.createElementNS(SVG_NS, 'path')
+  stem.setAttribute('d', 'M8 12v2.1M5.8 14.1h4.4')
+
+  svg.append(capsule, arc, stem)
+  return svg
+}
+
+export function formatVoiceTimer(ms) {
+  const sec = Math.min(60, Math.max(0, Math.floor(Number(ms || 0) / 1000)))
+  const mins = Math.floor(sec / 60)
+  const rem = String(sec % 60).padStart(2, '0')
+  return `${mins}:${rem}`
+}
+
 export function createVoiceLevelMeter(doc, createElFn) {
   const el = createElFn(doc, 'span', 'v5-voice-meter hidden')
   el.setAttribute('aria-hidden', 'true')
@@ -344,7 +381,8 @@ export function createVoiceAudioMonitorAndCapture({
   let intervalId = null
   let analyserFrameCount = 0
   let latestPcmRms = 0
-  let peakRms = 0
+  let pcmPeakRms = 0
+  let floatAnalyserPeakRms = 0
   let peakAbs = 0
   let pcmSampleCount = 0
   let pcmChunks = []
@@ -379,7 +417,7 @@ export function createVoiceAudioMonitorAndCapture({
         if (!ch || ch.length === 0) return
         const { rms, peakAbs: framePeak } = computeRmsAndPeak(ch)
         latestPcmRms = rms
-        if (rms > peakRms) peakRms = rms
+        if (rms > pcmPeakRms) pcmPeakRms = rms
         if (framePeak > peakAbs) peakAbs = framePeak
         if (pcmSampleCount < maxStoredSamples) {
           const remaining = maxStoredSamples - pcmSampleCount
@@ -405,24 +443,50 @@ export function createVoiceAudioMonitorAndCapture({
     return null
   }
 
-  const timeDomainData = analyser ? new Uint8Array(analyser.fftSize || 256) : null
+  // Prefer Float32 getFloatTimeDomainData to avoid Chromium's 8-bit uint8 truncation floor
+  // (~0.0059 RMS on -60/-90 dB negative noise samples) defeating the silent-mic detector.
+  const analyserBins = analyser ? analyser.fftSize || 256 : 0
+  const floatTimeDomainData =
+    analyser && typeof analyser.getFloatTimeDomainData === 'function'
+      ? new Float32Array(analyserBins)
+      : null
+  const byteTimeDomainData =
+    analyser && !floatTimeDomainData && typeof analyser.getByteTimeDomainData === 'function'
+      ? new Uint8Array(analyserBins)
+      : null
   const scheduleRaf = (win && win.requestAnimationFrame) || globalThis.requestAnimationFrame
   const cancelRaf = (win && win.cancelAnimationFrame) || globalThis.cancelAnimationFrame
 
   function sampleMeterFrame() {
     if (disposed) return
-    let analyserRms = 0
-    if (analyser && timeDomainData && typeof analyser.getByteTimeDomainData === 'function') {
+    let liveRms = latestPcmRms
+    if (analyser && floatTimeDomainData) {
       try {
-        analyser.getByteTimeDomainData(timeDomainData)
-        analyserRms = computeByteTimeDomainRms(timeDomainData)
+        analyser.getFloatTimeDomainData(floatTimeDomainData)
+        const { rms: analyserRms, peakAbs: aPeak } = computeRmsAndPeak(floatTimeDomainData)
         analyserFrameCount += 1
+        if (analyserRms > floatAnalyserPeakRms) floatAnalyserPeakRms = analyserRms
+        if (aPeak > peakAbs) peakAbs = aPeak
+        liveRms = Math.max(analyserRms, latestPcmRms)
+      } catch {
+        // ignore analyser read failure
+      }
+    } else if (analyser && byteTimeDomainData && pcmSampleCount === 0) {
+      try {
+        analyser.getByteTimeDomainData(byteTimeDomainData)
+        let maxDev = 0
+        for (let i = 0; i < byteTimeDomainData.length; i += 1) {
+          const d = Math.abs(byteTimeDomainData[i] - 128)
+          if (d > maxDev) maxDev = d
+        }
+        analyserFrameCount += 1
+        // Ignore +/-1 LSB uint8 quantization noise (127/128) when falling back to 8-bit data.
+        const byteRms = maxDev >= 2 ? computeByteTimeDomainRms(byteTimeDomainData) : 0
+        liveRms = Math.max(byteRms, latestPcmRms)
       } catch {
         // ignore analyser read failure
       }
     }
-    const liveRms = Math.max(analyserRms, latestPcmRms)
-    if (liveRms > peakRms) peakRms = liveRms
     onLevel?.(normalizeMeterLevel(liveRms), liveRms)
   }
 
@@ -495,22 +559,22 @@ export function createVoiceAudioMonitorAndCapture({
 
     const chunks = pcmChunks
     pcmChunks = []
-    const trustedMeter = Boolean(
-      wasRunning && (pcmSampleCount > 0 || analyserFrameCount >= 5),
-    )
 
     if (pcmSampleCount > 0) {
       const encoded = encodePcmWav16kMono(chunks, sampleRate)
       return {
         ...encoded,
-        peakRms: Math.max(peakRms, encoded.peakRms),
+        peakRms: Math.max(pcmPeakRms, encoded.peakRms),
         peakAbs: Math.max(peakAbs, encoded.peakAbs),
-        trustedMeter,
+        trustedMeter: Boolean(wasRunning),
         pcmSampleCount,
         trackMuted: Boolean(audioTrack?.muted),
       }
     }
 
+    const trustedFloatAnalyser = Boolean(
+      wasRunning && floatTimeDomainData && analyserFrameCount >= 5,
+    )
     return {
       blob: null,
       bytes: new Uint8Array(0),
@@ -518,10 +582,10 @@ export function createVoiceAudioMonitorAndCapture({
       durationMs: 0,
       byteLength: 0,
       sampleCount: 0,
-      peakRms,
+      peakRms: floatAnalyserPeakRms,
       peakAbs,
       appliedGain: 1,
-      trustedMeter,
+      trustedMeter: trustedFloatAnalyser,
       pcmSampleCount: 0,
       trackMuted: Boolean(audioTrack?.muted),
     }
@@ -544,7 +608,7 @@ export function createVoiceAudioMonitorAndCapture({
       sampleRate,
       pcmSampleCount,
       analyserFrameCount,
-      peakRms,
+      peakRms: pcmSampleCount > 0 ? pcmPeakRms : floatAnalyserPeakRms,
       peakAbs,
       trackMuted: Boolean(audioTrack?.muted),
     }),

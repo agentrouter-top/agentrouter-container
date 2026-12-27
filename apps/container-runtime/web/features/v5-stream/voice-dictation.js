@@ -8,56 +8,23 @@ import {
   acquireVoiceMediaStream,
   closeAudioContextSafely,
   createMediaRecorderSafe,
+  createMicIconSvg,
   createVoiceAudioMonitorAndCapture,
   createVoiceLevelMeter,
+  formatVoiceTimer,
   prewarmAudioContext,
   resolveAudioFilename,
   SILENT_MIC_PEAK_RMS,
   stopMediaStreamTracks,
 } from './voice-pcm-capture.js'
 
+export { createMicIconSvg, formatVoiceTimer }
 export const MIN_DICTATION_DURATION_MS = 500
 export const MAX_DICTATION_DURATION_MS = 60_000
 export const SILENT_MIC_TOAST =
   '未检测到麦克风声音，请检查电脑麦克风是否静音或浏览器麦克风权限'
 export const EMPTY_ASR_TOAST = '未识别到清晰人声，请靠近麦克风重试'
 const TOAST_AUTO_HIDE_MS = 5_200
-const SVG_NS = 'http://www.w3.org/2000/svg'
-
-export function createMicIconSvg(doc) {
-  const svg = doc.createElementNS(SVG_NS, 'svg')
-  svg.setAttribute('viewBox', '0 0 16 16')
-  svg.setAttribute('fill', 'none')
-  svg.setAttribute('stroke', 'currentColor')
-  svg.setAttribute('stroke-width', '1.45')
-  svg.setAttribute('stroke-linecap', 'round')
-  svg.setAttribute('stroke-linejoin', 'round')
-  svg.setAttribute('aria-hidden', 'true')
-  svg.setAttribute('class', 'v5-voice-mic-ico')
-
-  const capsule = doc.createElementNS(SVG_NS, 'rect')
-  capsule.setAttribute('x', '5.6')
-  capsule.setAttribute('y', '2.1')
-  capsule.setAttribute('width', '4.8')
-  capsule.setAttribute('height', '7.2')
-  capsule.setAttribute('rx', '2.4')
-
-  const arc = doc.createElementNS(SVG_NS, 'path')
-  arc.setAttribute('d', 'M3.6 7.6a4.4 4.4 0 0 0 8.8 0')
-
-  const stem = doc.createElementNS(SVG_NS, 'path')
-  stem.setAttribute('d', 'M8 12v2.1M5.8 14.1h4.4')
-
-  svg.append(capsule, arc, stem)
-  return svg
-}
-
-export function formatVoiceTimer(ms) {
-  const sec = Math.min(60, Math.max(0, Math.floor(Number(ms || 0) / 1000)))
-  const mins = Math.floor(sec / 60)
-  const rem = String(sec % 60).padStart(2, '0')
-  return `${mins}:${rem}`
-}
 
 export function insertTextAtTextareaCursor(inputEl, rawText, savedSelection = null) {
   if (!inputEl) return ''
@@ -318,7 +285,9 @@ export function createVoiceDictationController({
       session.prewarmedAudioCtx = null
     }
     stopMediaStreamTracks(session)
-    meter.update(0)
+    if (!activeSession || activeSession === session) {
+      meter.update(0)
+    }
   }
 
   function canDisplayButton() {
@@ -447,17 +416,21 @@ export function createVoiceDictationController({
     if (!session || session.completed) return
     session.completed = true
     const durationMs = Math.max(0, nowFn() - session.startedAt)
+    const isSuperseded = Boolean(activeSession && activeSession !== session)
     cleanupSessionAudio(session)
 
     if (
       destroyed ||
+      isSuperseded ||
       session.cancelled ||
       session.gen !== activeTranscribeSeq ||
       getProjectId() !== session.projectId ||
       !isEnabled() ||
       isDisabled()
     ) {
-      if (mode === 'recording') setMode('idle')
+      if (!isSuperseded && !session.cancelled && session.gen === activeTranscribeSeq && mode === 'recording') {
+        setMode('idle')
+      }
       return
     }
     if (durationMs < minDurationMs) {
@@ -591,8 +564,10 @@ export function createVoiceDictationController({
       session.stream = stream
       session.initializing = false
 
+      const isCurrent = activeSession === session
       if (
         destroyed ||
+        !isCurrent ||
         session.finished ||
         session.cancelled ||
         session.gen !== activeTranscribeSeq ||
@@ -601,7 +576,10 @@ export function createVoiceDictationController({
         isDisabled()
       ) {
         cleanupSessionAudio(session)
-        if (mode === 'recording') setMode('idle')
+        if (isCurrent) {
+          activeSession = null
+          if (mode === 'recording') setMode('idle')
+        }
         return
       }
 
@@ -613,7 +591,7 @@ export function createVoiceDictationController({
         audioContext: preCtx,
         maxDurationMs,
         onLevel: (level) => {
-          if (!session.finished && !destroyed) meter.update(level)
+          if (!session.finished && !destroyed && activeSession === session) meter.update(level)
         },
       })
 
@@ -635,9 +613,7 @@ export function createVoiceDictationController({
       if (recorder) {
         recorder.ondataavailable = (evt) => {
           if (evt?.data && evt.data.size > 0) {
-            if (!session.actualMime && evt.data.type) {
-              session.actualMime = evt.data.type
-            }
+            if (!session.actualMime && evt.data.type) session.actualMime = evt.data.type
             session.chunks.push(evt.data)
           }
         }
@@ -646,19 +622,22 @@ export function createVoiceDictationController({
           const chunkMime = session.chunks.find((c) => c && c.type)?.type || ''
           const resolvedMime =
             session.actualMime || recorder.mimeType || chunkMime || preferredMime || 'audio/webm'
-          const blob = new Blob(session.chunks, { type: resolvedMime })
-          completeSession(session, blob, resolvedMime)
+          completeSession(session, new Blob(session.chunks, { type: resolvedMime }), resolvedMime)
         }
 
         recorder.onerror = () => {
-          if (session.audioCapture && !session.finished) {
+          if (session.finished || session.cancelled || activeSession !== session) {
+            cleanupSessionAudio(session)
+            return
+          }
+          if (session.audioCapture) {
             session.recorder = null
             return
           }
           clearRecordingTimers()
           cleanupSessionAudio(session)
           session.finished = true
-          if (activeSession === session) activeSession = null
+          activeSession = null
           setMode('idle')
           showToast('录音过程中出现异常，请重试或改用文字输入', 'warn')
         }
@@ -673,22 +652,27 @@ export function createVoiceDictationController({
       labelEl.textContent = '0:00 / 1:00'
 
       tickTimer = setInterval(() => {
-        if (session.finished || destroyed) return
-        const elapsed = Math.max(0, nowFn() - session.startedAt)
-        labelEl.textContent = `${formatVoiceTimer(elapsed)} / 1:00`
+        if (session.finished || destroyed || activeSession !== session) return
+        labelEl.textContent = `${formatVoiceTimer(Math.max(0, nowFn() - session.startedAt))} / 1:00`
       }, 200)
 
       maxTimer = setTimeout(() => {
-        if (!session.finished && !destroyed) {
+        if (!session.finished && !destroyed && activeSession === session) {
           finalizeSession(session, false)
         }
       }, maxDurationMs)
     } catch (err) {
+      const wasCurrent =
+        !session.finished &&
+        !session.cancelled &&
+        activeSession === session &&
+        session.gen === activeTranscribeSeq
       session.initializing = false
       session.finished = true
-      if (activeSession === session) activeSession = null
-      clearRecordingTimers()
       cleanupSessionAudio(session)
+      if (!wasCurrent || destroyed) return
+      activeSession = null
+      clearRecordingTimers()
       setMode('idle')
       showToast(mapVoiceDictationError(err), 'warn')
     }
