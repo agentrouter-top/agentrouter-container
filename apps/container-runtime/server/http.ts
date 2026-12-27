@@ -38,6 +38,7 @@ import {
   type SseCleanupFn,
 } from './routes/helpers.ts'
 import { tryRouteOperator } from './routes/operator.ts'
+import { tryRouteBridgeOfficeVerify } from './routes/office-verify.ts'
 import { tryRouteOperatorControlPlane } from './routes/operator-control-plane.ts'
 import { tryRoutePersonalSpaceAndAliases } from './routes/personal-space.ts'
 import { tryRouteCustomerProjects } from './routes/projects.ts'
@@ -70,6 +71,7 @@ export function createContainerRuntimeServer(options: {
   accessGate?: AiAccessGateService
   businessSyncReporter?: StoreBusinessSyncReporter
   externalIngest?: ExternalIngestDomain
+  onOfficeVerifyQueued?: () => void
 }): ContainerRuntimeServer {
   const { config, store, auth } = options
   registerSignalEventsBus(store.pool, store.eventsBus)
@@ -175,6 +177,7 @@ export function createContainerRuntimeServer(options: {
       const isProd = extCfg?.isProduction ?? process.env.NODE_ENV === 'production'
       return !isProd && config.authMode !== 'oidc'
     },
+    onOfficeVerifyQueued: options.onOfficeVerifyQueued,
   }
 
   const server = createServer((req, res) => {
@@ -287,6 +290,10 @@ export function createContainerRuntimeServer(options: {
       }
 
       if (await tryRouteBridgeReleases(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
+      if (await tryRouteBridgeOfficeVerify(ctx, method, pathname, url, req, res)) {
         return
       }
 

@@ -21,11 +21,13 @@ import {
 import { collectRuntimeSecrets, scrubSignalText } from '../tools-signals.ts'
 import {
   formatMeshInboxPromptSection,
+  normalizeOfficeVerifyMeta,
   sanitizeMeshPromptText,
+  type OfficeVerifySafeMeta,
 } from './mesh-prompt-format.ts'
 import { renameWithRetry } from './state.ts'
 
-export { formatMeshInboxPromptSection }
+export { formatMeshInboxPromptSection, type OfficeVerifySafeMeta }
 
 export const WATCH_MESH_TOPICS: readonly string[] = [...CANONICAL_MESH_TOPICS]
 export const MESH_INBOX_FILENAME = '.ar-mesh-inbox.json'
@@ -83,6 +85,8 @@ export interface PendingMeshInboxItem {
     routedToPersonalInbox?: boolean
     candidateProjects?: ExternalIngestCandidateProject[]
   } | null
+  /** Present ONLY for `system://office_verify` completion notices (aggregate numeric metrics ONLY — ZERO raw document prose!) */
+  officeVerifyMeta?: OfficeVerifySafeMeta | null
   untrustedTelemetry: true
   receivedAt: string
   attempts: number
@@ -368,6 +372,11 @@ function normalizeMeshInboxState(raw: unknown, fallbackProjectId = ''): MeshInbo
         ),
       )
 
+      const officeVerifyMeta =
+        kind === 'agent_mesh' && fromUri === 'system://office_verify'
+          ? normalizeOfficeVerifyMeta(e.officeVerifyMeta)
+          : null
+
       pending.push({
         kind,
         dedupeKey,
@@ -381,13 +390,18 @@ function normalizeMeshInboxState(raw: unknown, fallbackProjectId = ''): MeshInbo
         traceId: readStr(e, 'traceId') ?? `trc_${signalId}`,
         hopCount,
         maxHops,
-        expectReply: kind === 'external_ingest' || hopCount >= maxHops ? false : e.expectReply === true,
+        expectReply:
+          kind === 'external_ingest' || officeVerifyMeta !== null || hopCount >= maxHops
+            ? false
+            : e.expectReply === true,
         wakeupPolicy,
         trustLevel,
-        title: kind === 'agent_mesh' ? (readStr(e, 'title') ?? '[Untitled]') : null,
-        summary: kind === 'agent_mesh' ? (readStr(e, 'summary') ?? '') : null,
-        attachments: kind === 'agent_mesh' ? extractAttachments(e.attachments) : [],
+        title:
+          kind === 'agent_mesh' && !officeVerifyMeta ? (readStr(e, 'title') ?? '[Untitled]') : null,
+        summary: kind === 'agent_mesh' && !officeVerifyMeta ? (readStr(e, 'summary') ?? '') : null,
+        attachments: kind === 'agent_mesh' && !officeVerifyMeta ? extractAttachments(e.attachments) : [],
         externalMeta: kind === 'external_ingest' ? normalizeExternalMeta(e.externalMeta) : null,
+        ...(officeVerifyMeta ? { officeVerifyMeta } : {}),
         untrustedTelemetry: true,
         receivedAt: readStr(e, 'receivedAt') ?? new Date(0).toISOString(),
         attempts: typeof e.attempts === 'number' && Number.isInteger(e.attempts) && e.attempts >= 0 ? e.attempts : 0,
@@ -580,6 +594,41 @@ export function parseMeshSignalToInboxItem(
       },
       hopClamped,
       wakeupClamped,
+    }
+  }
+
+  if (parsedFrom.kind === 'system' && parsedFrom.subsystem === 'office_verify') {
+    const officeVerifyMeta = normalizeOfficeVerifyMeta(payload)
+    if (officeVerifyMeta) {
+      return {
+        item: {
+          kind: 'agent_mesh',
+          dedupeKey,
+          deliveryId,
+          signalId: signal.id,
+          signalSeq: signal.seq,
+          topic: signal.topic,
+          fromUri,
+          toUri,
+          projectId: targetProjectId,
+          traceId,
+          hopCount,
+          maxHops,
+          expectReply: false,
+          wakeupPolicy,
+          trustLevel: 'trusted_system',
+          title: null,
+          summary: null,
+          attachments: [],
+          externalMeta: null,
+          officeVerifyMeta,
+          untrustedTelemetry: true,
+          receivedAt,
+          attempts: 0,
+        },
+        hopClamped,
+        wakeupClamped,
+      }
     }
   }
 

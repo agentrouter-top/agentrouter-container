@@ -1,19 +1,85 @@
-// Zero-trust `<agent_mesh_message>` and zero-prose `<external_ingest_hint>` prompt formatter.
+// Zero-trust `<agent_mesh_message>`, zero-prose `<external_ingest_hint>`, and structured
+// `<office_verify_result>` prompt formatter.
 // Extracted from `mesh-inbox.ts` to keep every watch module cleanly under the 800-line ceiling.
-// Strictly enforces ZERO raw external prose, ZERO raw filenames, and ZERO `context_token` leakage.
+// Strictly enforces ZERO raw external prose, ZERO raw document prose, ZERO raw filenames, and ZERO `context_token` leakage.
 import { collectRuntimeSecrets, scrubSignalText } from '../tools-signals.ts'
 import type { PendingMeshInboxItem } from './mesh-inbox.ts'
+
+export interface OfficeVerifySafeMeta {
+  jobId: string
+  fileId: string
+  status: 'completed' | 'failed'
+  pageCount: number | null
+  pdfBytes: number | null
+  sourceBytes: number | null
+  conversionMs: number | null
+  emptyPageCount: number | null
+  suspectedOverflowPages: number[]
+  previewPdfUrl: string | null
+  warnings: string[]
+  errorCode: string | null
+}
+
+const SAFE_TOKEN_RE = /^[A-Za-z0-9._:/-]{1,128}$/
+const SAFE_PREVIEW_URL_RE = /^\/api\/container\/v1\/projects\/[A-Za-z0-9_%-]{1,160}\/files\/[A-Za-z0-9_%-]{1,160}\/preview-pdf$/
+
+const safeNonNegInt = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null
+
+export function normalizeOfficeVerifyMeta(raw: unknown): OfficeVerifySafeMeta | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const jobId = typeof obj.jobId === 'string' && SAFE_TOKEN_RE.test(obj.jobId.trim()) ? obj.jobId.trim() : null
+  const fileId = typeof obj.fileId === 'string' && SAFE_TOKEN_RE.test(obj.fileId.trim()) ? obj.fileId.trim() : null
+  if (!jobId || !fileId) return null
+
+  const status = obj.status === 'failed' ? 'failed' : 'completed'
+  const metrics =
+    obj.metrics && typeof obj.metrics === 'object' && !Array.isArray(obj.metrics)
+      ? (obj.metrics as Record<string, unknown>)
+      : obj
+  const rawOverflow = Array.isArray(metrics.suspectedOverflowPages) ? metrics.suspectedOverflowPages : []
+  const suspectedOverflowPages: number[] = []
+  for (const n of rawOverflow.slice(0, 100)) {
+    if (typeof n === 'number' && Number.isInteger(n) && n > 0) suspectedOverflowPages.push(n)
+  }
+  const rawWarnings = Array.isArray(metrics.warnings) ? metrics.warnings : []
+  const warnings: string[] = []
+  for (const w of rawWarnings.slice(0, 32)) {
+    if (typeof w === 'string' && SAFE_TOKEN_RE.test(w.trim())) warnings.push(w.trim())
+  }
+  const rawPreviewUrl = typeof metrics.previewPdfUrl === 'string' ? metrics.previewPdfUrl.trim() : ''
+  const previewPdfUrl = SAFE_PREVIEW_URL_RE.test(rawPreviewUrl) ? rawPreviewUrl : null
+  const rawErr = typeof obj.errorCode === 'string' ? obj.errorCode.trim() : ''
+  const errorCode = SAFE_TOKEN_RE.test(rawErr) ? rawErr : null
+
+  return {
+    jobId,
+    fileId,
+    status,
+    pageCount: safeNonNegInt(metrics.pageCount),
+    pdfBytes: safeNonNegInt(metrics.pdfBytes),
+    sourceBytes: safeNonNegInt(metrics.sourceBytes),
+    conversionMs: safeNonNegInt(metrics.conversionMs),
+    emptyPageCount: safeNonNegInt(metrics.emptyPageCount),
+    suspectedOverflowPages,
+    previewPdfUrl,
+    warnings,
+    errorCode,
+  }
+}
 
 export const sanitizeXmlAttr = (val: string | number | boolean): string =>
   String(val).replace(/["'<>&\r\n]/g, '')
 
 const MESH_SPOOF_TAG_RE =
-  /<\s*\/?\s*(?:system|system_message|user_request|instructions|assistant|developer|tool_call|tool_response|function_call|untrusted_signals|user_feedback|platform_ops_reply|agent_mesh_message|external_ingest_hint|im_start|im_end)\b[^>]*>|<\|(?:im_start|im_end|system|endoftext)\|>/gi
+  /<\s*\/?\s*(?:system|system_message|user_request|instructions|assistant|developer|tool_call|tool_response|function_call|untrusted_signals|user_feedback|platform_ops_reply|agent_mesh_message|external_ingest_hint|office_verify_result|im_start|im_end)\b[^>]*>|<\|(?:im_start|im_end|system|endoftext)\|>/gi
 
 export const sanitizeMeshPromptText = (text: string): string =>
   text
     .replace(/<\/agent_mesh_message/gi, '<\\/agent_mesh_message')
     .replace(/<\/external_ingest_hint/gi, '<\\/external_ingest_hint')
+    .replace(/<\/office_verify_result/gi, '<\\/office_verify_result')
     .replace(MESH_SPOOF_TAG_RE, '[stripped-tag]')
 
 export function formatMeshInboxPromptSection(
@@ -23,9 +89,53 @@ export function formatMeshInboxPromptSection(
 ): string {
   if (!items || items.length === 0) return ''
   const secrets = collectRuntimeSecrets(extraSecrets)
-  const agentItems = items.filter((i) => i.kind === 'agent_mesh')
+  const officeVerifyItems = items.filter(
+    (i) => i.kind === 'agent_mesh' && i.fromUri === 'system://office_verify' && i.officeVerifyMeta,
+  )
+  const agentItems = items.filter(
+    (i) => i.kind === 'agent_mesh' && !(i.fromUri === 'system://office_verify' && i.officeVerifyMeta),
+  )
   const externalItems = items.filter((i) => i.kind === 'external_ingest')
   const lines: string[] = []
+
+  if (officeVerifyItems.length > 0) {
+    lines.push(
+      '',
+      '## Async Office Render Verification Results (TRUSTED SYSTEM METRICS)',
+      '> **Actionable Layout Telemetry**: Objective PDF structural metrics from the Gotenberg render worker (ZERO raw document prose). Do NOT expose internal `jobId`, `signalId`, or XML tags to the customer, and do NOT send a mesh reply to `system://office_verify`.',
+    )
+    for (const item of officeVerifyItems) {
+      const m = item.officeVerifyMeta!
+      const errAttr = m.errorCode ? ` errorCode="${sanitizeXmlAttr(m.errorCode)}"` : ''
+      lines.push(
+        '',
+        `<office_verify_result id="${sanitizeXmlAttr(item.deliveryId ?? item.signalId)}" signalId="${sanitizeXmlAttr(item.signalId)}" jobId="${sanitizeXmlAttr(m.jobId)}" fileId="${sanitizeXmlAttr(m.fileId)}" status="${sanitizeXmlAttr(m.status)}"${errAttr} from="system://office_verify" trustLevel="${sanitizeXmlAttr(item.trustLevel)}">`,
+      )
+      if (m.status === 'completed') {
+        const overflowStr =
+          m.suspectedOverflowPages.length > 0 ? m.suspectedOverflowPages.join(', ') : 'none'
+        const warnStr = m.warnings.length > 0 ? m.warnings.join(', ') : 'none'
+        lines.push(
+          `- Metrics: pageCount=${m.pageCount ?? 0}, emptyPageCount=${m.emptyPageCount ?? 0}, suspectedOverflowPages=[${overflowStr}], pdfBytes=${m.pdfBytes ?? 0}, sourceBytes=${m.sourceBytes ?? 0}, conversionMs=${m.conversionMs ?? 0}`,
+        )
+        if (m.previewPdfUrl) {
+          lines.push(`- Preview PDF URL: ${sanitizeXmlAttr(m.previewPdfUrl)}`)
+        }
+        lines.push(`- Warnings: ${warnStr}`)
+        lines.push(
+          m.emptyPageCount || m.suspectedOverflowPages.length > 0 || m.warnings.length > 0
+            ? '- Next Step: Review the flagged layout warnings / empty or overflow pages, adjust the deliverable layout if needed, or query `container_office_verify_status` for full details.'
+            : '- Next Step: Render verification passed cleanly with zero empty pages or overflow warnings; safe to proceed with delivery.',
+        )
+      } else {
+        lines.push(
+          `- Status: failed (errorCode=${sanitizeXmlAttr(m.errorCode ?? 'office_verify_failed')})`,
+          '- Next Step: Inspect via `container_office_verify_status` or verify the source Office file integrity before retrying.',
+        )
+      }
+      lines.push('</office_verify_result>')
+    }
+  }
 
   if (agentItems.length > 0) {
     lines.push(
