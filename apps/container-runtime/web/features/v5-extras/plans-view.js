@@ -27,6 +27,7 @@ import {
   buildEntitlementsMatrixNode,
   cloneBillingSnapshot,
   normalizeBillingSnapshotFromApi,
+  resolvePeriodUsageCopy,
 } from './entitlements-matrix.js'
 
 export const DEFAULT_ENTITLEMENT_CONFIG = Object.freeze({
@@ -92,6 +93,10 @@ export function cloneEntitlementConfig(base = DEFAULT_ENTITLEMENT_CONFIG) {
       limit: Math.max(1, Number(base?.usage?.limit || 6000)),
       renewDate: String(base?.usage?.renewDate || ''),
       sharedBalanceCny: String(base?.usage?.sharedBalanceCny ?? '0.00'),
+      planKind: String(base?.usage?.planKind || ''),
+      resetPolicy: String(base?.usage?.resetPolicy || ''),
+      nextResetAt: String(base?.usage?.nextResetAt || ''),
+      expiresAt: String(base?.usage?.expiresAt || ''),
     },
     projectUsage: normalizeProjectUsageRows(base?.projectUsage),
     laneQuota: cloneLaneQuota(base?.laneQuota),
@@ -121,11 +126,6 @@ function inferTierIdFromPlan(planId, tiers, swarmAllowed) {
   return swarmAllowed ? tiers.find((t) => t.swarmEnabled)?.id || tiers[0].id : tiers[0].id
 }
 
-function formatCycleTag(renewDate) {
-  if (renewDate && renewDate.length >= 7) return `${renewDate.slice(0, 7)} 计费周期`
-  const now = new Date()
-  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')} 计费周期`
-}
 function sanitizeCsvCell(val) {
   const raw = String(val ?? '')
   return `"${(/^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw).replace(/"/g, '""')}"`
@@ -189,32 +189,54 @@ export function hydrateEntitlementConfigFromApi(
   const activeTier = cfg.tiers.find((t) => t.id === cfg.currentTierId) || cfg.tiers[0]
   if (activeTier && swarmAllowed && activeTier.id === cfg.currentTierId) activeTier.swarmEnabled = true
 
-  const primarySnapPool = snap?.pools?.find((p) => p.totalAmount > 0) || null
+  const primarySnapPool = snap?.pools?.find((p) => p.totalAmount > 0) || snap?.pools?.[0] || null
+  const inferredKind = primarySnapPool?.planKind || snap?.activePlan?.planKind || activeSub?.planKind || ''
+  const inferredReset = primarySnapPool?.resetPolicy || activeSub?.resetPolicy || ''
+  const inferredNextReset = primarySnapPool?.nextResetAt || activeSub?.nextResetAt || ''
+  const inferredExpires =
+    primarySnapPool?.expiresAt || snap?.activePlan?.periodEnd || activeSub?.periodEnd || activeSub?.currentPeriodEnd || ''
+  cfg.usage.planKind = String(inferredKind)
+  cfg.usage.resetPolicy = String(inferredReset)
+  cfg.usage.nextResetAt = String(inferredNextReset)
+  cfg.usage.expiresAt = String(inferredExpires)
+
+  const pickRenewDate = (fallbackIso) => {
+    if (inferredReset === 'never' || inferredKind === 'project_pack' || inferredKind === 'trial_welcome' || inferredKind === 'referral_trial') {
+      return ''
+    }
+    const iso = inferredNextReset || fallbackIso || ''
+    return iso ? String(iso).slice(0, 10) : ''
+  }
+
   if (billing?.usage && typeof billing.usage === 'object') {
     const u = billing.usage
     cfg.usage.used = Math.max(0, Number(u.used ?? 0))
     cfg.usage.limit = Math.max(1, Number(u.limit ?? activeTier?.monthlyQuota ?? 6000))
-    cfg.usage.renewDate = String(u.renewDate || '')
+    cfg.usage.renewDate = String(u.renewDate || pickRenewDate(''))
     if (u.sharedBalanceCny !== undefined && u.sharedBalanceCny !== null) {
       cfg.usage.sharedBalanceCny = Number(u.sharedBalanceCny).toFixed(2)
     }
+  } else if (primarySnapPool && primarySnapPool.unit === 'points') {
+    cfg.usage.limit = Math.max(1, primarySnapPool.totalAmount)
+    cfg.usage.used = Math.min(cfg.usage.limit, primarySnapPool.usedAmount)
+    cfg.usage.renewDate = pickRenewDate(primarySnapPool.nextResetAt || '')
   } else if (activeSub && Number(activeSub.monthlyTokensTotal || 0) > 0) {
     const limit = Number(activeSub.monthlyTokensTotal)
     cfg.usage.limit = limit
     cfg.usage.used = Math.min(limit, Math.max(0, Number(activeSub.monthlyTokensUsed ?? 0)))
     const endIso = activeSub.periodEnd || activeSub.currentPeriodEnd
-    cfg.usage.renewDate = endIso ? String(endIso).slice(0, 10) : ''
+    cfg.usage.renewDate = pickRenewDate(endIso)
   } else if (activeSub && Number(activeSub.monthlyTokensIncluded || 0) > 0) {
     const limit = Number(activeSub.monthlyTokensIncluded)
     const remaining = Math.max(0, Number(activeSub.monthlyTokensRemaining ?? limit))
     cfg.usage.limit = limit
     cfg.usage.used = Math.max(0, limit - remaining)
     const endIso = activeSub.currentPeriodEnd || activeSub.periodEnd
-    cfg.usage.renewDate = endIso ? String(endIso).slice(0, 10) : ''
+    cfg.usage.renewDate = pickRenewDate(endIso)
   } else if (primarySnapPool) {
     cfg.usage.limit = Math.max(1, primarySnapPool.totalAmount)
     cfg.usage.used = Math.min(cfg.usage.limit, primarySnapPool.usedAmount)
-    cfg.usage.renewDate = primarySnapPool.expiresAt ? primarySnapPool.expiresAt.slice(0, 10) : ''
+    cfg.usage.renewDate = pickRenewDate(primarySnapPool.nextResetAt || '')
   } else {
     cfg.usage.limit = Math.max(1, Number(activeTier?.monthlyQuota || 6000))
     cfg.usage.used = Math.max(0, Number(billing?.usedQuota || 0))
@@ -455,7 +477,8 @@ export function createPlansViewController({
     const isZero = remain <= 0
     const isLow = !isZero && remainPct <= 10
     const quotaToneClass = isZero ? ' is-zero' : isLow ? ' is-low' : ''
-    const renewText = config.usage.renewDate ? `本月已用 ${pct}% · ${config.usage.renewDate} 重置` : `本月已用 ${pct}% · 次月 1 日自动重置`
+    const periodCopy = resolvePeriodUsageCopy(config, pct)
+    const renewText = periodCopy.usageFootText
 
     const allProjects = Array.isArray(config.projectUsage) ? config.projectUsage : []
     const activeProjects = allProjects.filter(
@@ -477,7 +500,7 @@ export function createPlansViewController({
         h('span', { class: 'v5x-bm-kicker', text: 'PLANS & TRANSPARENT USAGE LEDGER · AGENTROUTER' }, [], d),
         h('div', { class: 'v5x-bm-title-row' }, [
           h('h1', { id: 'v5x-bm-dialog-title', class: 'v5x-bm-h1', text: '套餐与透明用量' }, [], d),
-          h('span', { class: 'v5x-bm-cycle-tag', text: formatCycleTag(config.usage.renewDate) }, [], d),
+          h('span', { class: 'v5x-bm-cycle-tag', text: periodCopy.cycleTag }, [], d),
         ], d),
       ], d),
       h('div', { class: 'v5x-bm-head-r' }, [
@@ -507,7 +530,7 @@ export function createPlansViewController({
       const reserveMsg = config.laneQuota?.policyMeta?.messages?.workerReserveProtected
       bodyChildren.push(h('div', { id: 'v5x-bm-quota-alert', class: `v5x-bm-alert${showZeroBanner ? ' is-zero' : ' is-low'}`, role: 'status' }, [
         h('span', {}, [
-          h('strong', { text: showZeroBanner ? '本月套餐额度已用尽（0%）' : isReserveOnly ? '主顾问保底保护生效' : `剩余额度偏低（${remainPct}%）` }, [], d),
+          h('strong', { text: showZeroBanner ? periodCopy.zeroBannerTitle : isReserveOnly ? '主顾问保底保护生效' : `剩余额度偏低（${remainPct}%）` }, [], d),
           showZeroBanner
             ? '：历史文件与导出不受影响，可开启余额续接或前往充值。'
             : isReserveOnly
@@ -540,6 +563,14 @@ export function createPlansViewController({
           h('span', { class: 'v5x-mono', text: renewText }, [], d),
           h('span', { class: `v5x-mono v5x-qr-rem${quotaToneClass}`, text: `剩余 ${remainPct}%` }, [], d),
         ], d),
+        periodCopy.windowInfo
+          ? h('div', {
+              id: 'v5x-qr-window-pill',
+              class: `v5x-qr-window-pill v5x-mono${periodCopy.windowInfo.state === 'capped' ? ' is-capped' : periodCopy.windowInfo.state === 'low' ? ' is-low' : ''}`,
+              dataset: { windowState: periodCopy.windowInfo.state },
+              text: periodCopy.windowInfo.text,
+            }, [], d)
+          : null,
       ], d),
       h('div', { class: 'v5x-qr-vsep', 'aria-hidden': 'true' }, [], d),
       h('div', { class: 'v5x-qr-col' }, [

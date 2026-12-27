@@ -21,6 +21,7 @@ import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { toIso, toIsoOrNull } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
+import { loadLocalActiveLanePoolsTx } from './billing-authority-helpers.ts'
 import {
   EMPTY_ACTIVE_LEASE_TOTALS,
   buildLaneQuotaSummary,
@@ -283,10 +284,14 @@ export class DualPoolLeasesDomain {
         : acc.balanceCredits
       const activeSub = billingCtx.subscription
       const activeSubIsPoints = isPointsPoolSubscription(activeSub)
+      const localLanePools =
+        !(remoteAuthMeta && remoteAuthMeta.snapshot.pools.length > 0)
+          ? await loadLocalActiveLanePoolsTx(client, billingCtx.account.id, billingAuth?.appId ?? 'default')
+          : undefined
       const effectivePools: LaneQuotaAccountSnapshot['pools'] =
         remoteAuthMeta && remoteAuthMeta.snapshot.pools.length > 0
           ? remoteAuthMeta.snapshot.pools
-          : buildLocalSubscriptionLanePools(activeSub)
+          : (localLanePools ?? buildLocalSubscriptionLanePools(activeSub))
       const evaluated = clearBlockedStatusIfPoolsHaveRemaining(
         evaluateUsageQuotaState({
           policy: usageQuotaPolicy,
@@ -459,7 +464,15 @@ export class DualPoolLeasesDomain {
       }
 
       if (!decision.allowed) {
-        return denyWith(decision.reason, decision.customerMessage)
+        let customMsg = decision.customerMessage
+        if (decision.reason === 'window_5h_cap_reached' && decision.windowResetAt) {
+          const dt = new Date(decision.windowResetAt)
+          const hhmm = Number.isFinite(dt.getTime())
+            ? `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`
+            : decision.windowResetAt.slice(11, 16)
+          customMsg = `当前 5 小时高频窗额度已达上限，暂不新启动后台批量成稿（预计 ${hhmm} 自动恢复）；主顾问问答与现有文件不受影响，也可通过加量包或余额继续推进。`
+        }
+        return denyWith(decision.reason, customMsg)
       }
 
       // Select funding pool source & enforce concurrent soft-lease capacity (stops parallel worker stampedes!)

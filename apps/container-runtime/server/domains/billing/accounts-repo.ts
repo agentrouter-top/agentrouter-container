@@ -19,6 +19,7 @@ import type {
 import { evaluateUsageQuotaState } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
+import { loadLocalActiveLanePoolsTx } from './billing-authority-helpers.ts'
 import {
   EMPTY_ACTIVE_LEASE_TOTALS,
   buildAccountBillingLaneQuota,
@@ -571,9 +572,13 @@ export class BillingAccountsDomain {
     const activeLeases = leasesMap.get(activeAccount.walletSubject) ?? EMPTY_ACTIVE_LEASE_TOTALS
 
     const activeSubIsPoints = isPointsPoolSubscription(activeAccount.activeSubscription)
+    const localLanePools =
+      !remoteSnap && this.ctx.billingAuthority
+        ? await loadLocalActiveLanePoolsTx(this.ctx.pool, activeAccount.id, this.ctx.billingAuthority.appId)
+        : undefined
     const effectivePools = remoteSnap?.pools?.length
       ? remoteSnap.pools
-      : buildLocalSubscriptionLanePools(activeAccount.activeSubscription)
+      : (localLanePools ?? buildLocalSubscriptionLanePools(activeAccount.activeSubscription))
     const evalSummary = clearBlockedStatusIfPoolsHaveRemaining(
       evaluateUsageQuotaState({
         policy: usageQuotaPolicy, billingMode: this.ctx.getBillingMode(), payerType: activeAccount.type, billableTokens: 0,

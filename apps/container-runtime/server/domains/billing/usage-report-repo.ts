@@ -16,6 +16,7 @@ import { HttpError } from '../../errors.ts'
 import { enqueueTelemetryEvent } from '../../telemetry.ts'
 import { mapCreditLedgerEntry, toIsoOrNull } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
+import { loadLocalActiveLanePoolsTx } from './billing-authority-helpers.ts'
 import {
   EMPTY_ACTIVE_LEASE_TOTALS,
   applyLaneUsageDeltas,
@@ -311,13 +312,14 @@ export class UsageReportDomain {
       const passAbsorbed = settlement.totalPassAbsorbed
       let nextSubTokensUsed = billingCtx.subscription ? billingCtx.subscription.monthlyTokensUsed : 0
       if (billingCtx.subscription && !activeSubIsPoints && passAbsorbed > 0) {
+        nextSubTokensUsed += passAbsorbed
+        const subNextReset = (billingCtx.subscription as { nextResetAt?: string | null }).nextResetAt ?? null
         await client.query(
           `UPDATE billing_subscriptions
-           SET monthly_tokens_used = monthly_tokens_used + $2, updated_at = NOW()
+           SET monthly_tokens_used = $2, next_reset_at = COALESCE($3::timestamptz, next_reset_at), updated_at = NOW()
            WHERE id = $1`,
-          [billingCtx.subscription.id, passAbsorbed],
+          [billingCtx.subscription.id, nextSubTokensUsed, subNextReset],
         )
-        nextSubTokensUsed += passAbsorbed
       }
       const nextMonthlyPassTokens = prevMonthlyPassTokens + passAbsorbed
       const nonPassBillable = settlement.nextNonPassBillable
@@ -434,9 +436,13 @@ export class UsageReportDomain {
         billingAuth && billingAuth.mode !== 'standalone'
           ? billingAuth.getCachedSnapshotForTx(subject, billingCtx.account)
           : null
+      const localLanePools =
+        !cachedRemoteMeta?.snapshot.pools?.length
+          ? await loadLocalActiveLanePoolsTx(client, billingCtx.account.id, billingAuth?.appId ?? 'default')
+          : undefined
       const effectivePools = cachedRemoteMeta?.snapshot.pools?.length
         ? cachedRemoteMeta.snapshot.pools
-        : buildLocalSubscriptionLanePools(refreshedSub ?? billingCtx.subscription)
+        : (localLanePools ?? buildLocalSubscriptionLanePools(refreshedSub ?? billingCtx.subscription))
       const evalBalanceCredits = cachedRemoteMeta
         ? Math.max(availableBalanceCredits ?? 0, cachedRemoteMeta.snapshot.wallet.effectiveTotalBalancePoints)
         : availableBalanceCredits

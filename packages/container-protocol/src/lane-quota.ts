@@ -221,6 +221,7 @@ export const LaneQuotaDecisionSchema = z.object({
   includedReserveTargetTokens: z.number().int().nonnegative(),
   dailyTokensUsed: z.number().int().nonnegative(),
   dailyTokenCap: z.number().int().nonnegative().nullable(),
+  windowResetAt: z.string().datetime().nullable().optional(),
   customerMessage: z.string().optional(),
 })
 export type LaneQuotaDecision = z.infer<typeof LaneQuotaDecisionSchema>
@@ -239,6 +240,7 @@ export const LaneQuotaSummarySchema = z.object({
   passReserveTargetTokens: z.number().int().nonnegative().default(0),
   includedReserveTargetTokens: z.number().int().nonnegative().default(0),
   workerArrearsCredits: z.number().int().nonnegative().default(0),
+  windowResetAt: z.string().datetime().nullable().optional(),
   spendableByLane: z.record(z.string(), LaneSpendableStatusSchema),
   perLaneUsage: z.record(z.string(), LaneUsageMetricsSchema),
   policyMeta: LaneQuotaPolicyMetaSchema,
@@ -287,11 +289,17 @@ export interface LaneQuotaAccountSnapshot {
     remainingAmount: number
     dailyAppCapPoints?: number | null
     dailyAppUsedPoints?: number
+    windowSeconds?: number | null
+    windowCapPoints?: number | null
+    windowUsedPoints?: number
+    windowResetAt?: string | null
     softSpillOnLimit?: boolean
     workerPoolCapAmount?: number | null
     workerPoolUsedAmount?: number
     workerFrozenReason?: string | null
   }>
+  /** Optional deterministic wall-clock timestamp (ms) for 5h window expiry evaluation */
+  nowMs?: number
 }
 
 export function resolveLaneQuotaMessages(policy: LaneQuotaPolicy): {
@@ -358,53 +366,58 @@ function clampNonNegInt(val: number | null | undefined): number {
   return Math.max(0, Math.floor(val))
 }
 
+function effectivePoolWindowRemaining(
+  p: { windowCapPoints?: number | null; windowUsedPoints?: number; windowResetAt?: string | null },
+  nowMs: number,
+): { rem: number | null; resetAt: string | null } {
+  if (p.windowCapPoints == null || p.windowCapPoints <= 0) return { rem: null, resetAt: null }
+  const cap = clampNonNegInt(p.windowCapPoints)
+  const rMs = p.windowResetAt ? Date.parse(p.windowResetAt) : NaN
+  if (!Number.isFinite(rMs) || rMs <= nowMs) return { rem: cap, resetAt: null }
+  return { rem: Math.max(0, cap - clampNonNegInt(p.windowUsedPoints)), resetAt: new Date(rMs).toISOString() }
+}
+
 export function computeTotalPoolWorkerAllowance(
   pools: NonNullable<LaneQuotaAccountSnapshot['pools']>,
   policy: LaneQuotaPolicy,
+  nowMs = Date.now(),
 ): {
-  totalPoolWorkerPoints: number
-  totalPoolWorkerTokens: number
-  trialWorkerFrozen: boolean
-  anyPoolWorkerCapped: boolean
-  onlyPointsPools: boolean
+  totalPoolWorkerPoints: number; totalPoolWorkerTokens: number; trialWorkerFrozen: boolean
+  anyPoolWorkerCapped: boolean; anyPoolWindowCapped: boolean; earliestWindowResetAt: string | null; onlyPointsPools: boolean
 } {
-  let totalPoolWorkerPoints = 0
-  let totalPoolWorkerTokens = 0
-  let trialWorkerFrozen = false
-  let anyPoolWorkerCapped = false
+  let totalPoolWorkerPoints = 0, totalPoolWorkerTokens = 0
+  let trialWorkerFrozen = false, anyPoolWorkerCapped = false, anyPoolWindowCapped = false
+  let earliestWindowResetAt: string | null = null
   const onlyPointsPools = pools.length > 0 && pools.every((p) => p.unit === 'points')
   for (const pool of pools) {
     const rem = clampNonNegInt(pool.remainingAmount)
     if (rem <= 0) continue
-    if (pool.workerFrozenReason) {
-      trialWorkerFrozen = true
-      continue
-    }
+    if (pool.workerFrozenReason) { trialWorkerFrozen = true; continue }
     let gatedAllowance = rem
-    if (pool.workerPoolCapAmount !== null && pool.workerPoolCapAmount !== undefined) {
-      const capRem = Math.max(
-        0,
-        clampNonNegInt(pool.workerPoolCapAmount) - clampNonNegInt(pool.workerPoolUsedAmount),
-      )
+    const win = effectivePoolWindowRemaining(pool, nowMs)
+    if (win.rem !== null) {
+      if (win.rem <= 0) {
+        anyPoolWindowCapped = true
+        if (win.resetAt && (!earliestWindowResetAt || win.resetAt < earliestWindowResetAt)) earliestWindowResetAt = win.resetAt
+      }
+      gatedAllowance = Math.min(gatedAllowance, win.rem)
+    }
+    if (pool.workerPoolCapAmount != null) {
+      const capRem = Math.max(0, clampNonNegInt(pool.workerPoolCapAmount) - clampNonNegInt(pool.workerPoolUsedAmount))
       if (capRem <= 0) anyPoolWorkerCapped = true
       gatedAllowance = Math.min(gatedAllowance, capRem)
     } else if (pool.unit === 'billable_tokens') {
-      const reserve = computeTokenPoolReserveTarget(pool.totalAmount, policy)
-      gatedAllowance = Math.max(0, gatedAllowance - reserve)
+      gatedAllowance = Math.max(0, gatedAllowance - computeTokenPoolReserveTarget(pool.totalAmount, policy))
     }
-    if (pool.dailyAppCapPoints !== null && pool.dailyAppCapPoints !== undefined) {
-      const dailyRem = Math.max(
-        0,
-        clampNonNegInt(pool.dailyAppCapPoints) - clampNonNegInt(pool.dailyAppUsedPoints),
-      )
-      gatedAllowance = Math.min(gatedAllowance, dailyRem)
+    if (pool.dailyAppCapPoints != null) {
+      gatedAllowance = Math.min(gatedAllowance, Math.max(0, clampNonNegInt(pool.dailyAppCapPoints) - clampNonNegInt(pool.dailyAppUsedPoints)))
     }
     if (gatedAllowance > 0) {
       if (pool.unit === 'points') totalPoolWorkerPoints += gatedAllowance
       else totalPoolWorkerTokens += gatedAllowance
     }
   }
-  return { totalPoolWorkerPoints, totalPoolWorkerTokens, trialWorkerFrozen, anyPoolWorkerCapped, onlyPointsPools }
+  return { totalPoolWorkerPoints, totalPoolWorkerTokens, trialWorkerFrozen, anyPoolWorkerCapped, anyPoolWindowCapped, earliestWindowResetAt, onlyPointsPools }
 }
 
 export function evaluateLaneQuota(
@@ -561,7 +574,7 @@ export function evaluateLaneQuota(
   // Layer 0 (Unified Plan Pools): Trial / App-Scoped / Platform-Universal pools with worker-cap, lease & anti-farming freeze awareness
   let onlyPointsPoolsPresent = false
   if (Array.isArray(snapshot.pools) && snapshot.pools.length > 0) {
-    const poolTotals = computeTotalPoolWorkerAllowance(snapshot.pools, policy)
+    const poolTotals = computeTotalPoolWorkerAllowance(snapshot.pools, policy, snapshot.nowMs ?? Date.now())
     onlyPointsPoolsPresent = poolTotals.onlyPointsPools
     const availPoolPoints = Math.max(0, poolTotals.totalPoolWorkerPoints - activeLeasedCredits)
     const availPoolTokens = Math.max(0, poolTotals.totalPoolWorkerTokens - activeLeasedPassTokens)
@@ -573,15 +586,13 @@ export function evaluateLaneQuota(
       clampNonNegInt(snapshot.workerArrearsCredits) === 0 &&
       workerAvailableCredits >= clampNonNegInt(snapshot.minCreditsToContinue) &&
       workerAvailableCredits > 0
-    if (poolTotals.trialWorkerFrozen || poolTotals.anyPoolWorkerCapped) {
-      if (paidWalletFallback) {
-        return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_wallet' }
-      }
+    if (poolTotals.trialWorkerFrozen || poolTotals.anyPoolWorkerCapped || poolTotals.anyPoolWindowCapped) {
+      if (paidWalletFallback) return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_wallet' }
+      const reason = poolTotals.trialWorkerFrozen ? 'trial_worker_frozen'
+        : poolTotals.anyPoolWorkerCapped ? 'worker_pool_cap_reached' : 'window_5h_cap_reached'
       return {
-        ...baseFields,
-        allowed: false,
-        state: 'reserve_only',
-        reason: poolTotals.trialWorkerFrozen ? 'trial_worker_frozen' : 'worker_pool_cap_reached',
+        ...baseFields, allowed: false, state: 'reserve_only', reason,
+        ...(poolTotals.earliestWindowResetAt ? { windowResetAt: poolTotals.earliestWindowResetAt } : {}),
         customerMessage: messages.workerReserveProtected,
       }
     }
@@ -705,6 +716,7 @@ export function buildLaneQuotaSummary(
     passReserveTargetTokens: primaryDecision.passReserveTargetTokens,
     includedReserveTargetTokens: primaryDecision.includedReserveTargetTokens,
     workerArrearsCredits: clampNonNegInt(snapshot.workerArrearsCredits),
+    ...(primaryDecision.windowResetAt ? { windowResetAt: primaryDecision.windowResetAt } : {}),
     spendableByLane,
     perLaneUsage,
     policyMeta: {

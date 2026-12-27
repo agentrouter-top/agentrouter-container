@@ -4,10 +4,11 @@
 // Strictly stores salted SHA-256 digests only — ZERO raw PII, bot IDs, or tokens persisted.
 import { createHash, randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
-import type {
-  BillingSubscription,
-  PlanCatalogEntry,
-  PlanSnapshot,
+import {
+  DEFAULT_ROLLING_WINDOW_SECONDS,
+  type BillingSubscription,
+  type PlanCatalogEntry,
+  type PlanSnapshot,
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
@@ -15,6 +16,7 @@ import { mapBillingSubscription } from '../shared/mappers.ts'
 import { personalBillingAccountIdFor } from '../shared/types.ts'
 import {
   buildImmutablePlanSnapshot,
+  computeInitialNextResetAt,
   resolveTrialWelcomePlanEntry,
 } from './plan-catalog-repo.ts'
 import { ensureUnifiedPlanSchema } from './unified-plan-schemas.ts'
@@ -40,9 +42,11 @@ export interface ClaimTrialGrantInput {
   planEntry?: PlanCatalogEntry | null
   /** Optional salt override for salted SHA-256 anti-farming digests. */
   fingerprintSalt?: string
-  /** Optional explicit poolPoints / workerPoolCapPoints overrides (declarative test/config support). */
+  /** Optional explicit poolPoints / workerPoolCapPoints / 5h window overrides (declarative test/config support). */
   poolPoints?: number
   workerPoolCapPoints?: number | null
+  windowSeconds?: number | null
+  windowCapPoints?: number | null
   durationDays?: number
 }
 
@@ -302,14 +306,34 @@ export async function claimTrialGrant(
       ? Math.max(1, Math.floor(input.durationDays))
       : (basePlan.billingCycleDays ?? 14)
 
+  const effectiveWinCap =
+    input.windowCapPoints !== undefined
+      ? input.windowCapPoints !== null && input.windowCapPoints > 0
+        ? Math.floor(input.windowCapPoints)
+        : null
+      : basePlan.windowCapPoints !== null &&
+          basePlan.windowCapPoints !== undefined &&
+          basePlan.windowCapPoints > 0
+        ? basePlan.windowCapPoints
+        : null
+  const effectiveWinSecs =
+    effectiveWinCap !== null
+      ? input.windowSeconds !== undefined && input.windowSeconds !== null && input.windowSeconds > 0
+        ? Math.floor(input.windowSeconds)
+        : (basePlan.windowSeconds ?? DEFAULT_ROLLING_WINDOW_SECONDS)
+      : null
+
   const effectiveEntry: PlanCatalogEntry = {
     ...basePlan,
     planKind: claimKind,
     poolPoints: effectivePoolPoints,
     workerPoolCapPoints: effectiveWorkerCap,
+    windowSeconds: effectiveWinSecs,
+    windowCapPoints: effectiveWinCap,
     billingCycleDays: effectiveDurationDays,
   }
   const snapshot = buildImmutablePlanSnapshot(effectiveEntry)
+  const initialNextResetAt = computeInitialNextResetAt(effectiveEntry.resetPolicy)
 
   const ownerFpHash = computeSaltedTrialFingerprint(salt, 'owner_subject', ownerSubject)
 
@@ -432,7 +456,10 @@ export async function claimTrialGrant(
            scope, plan_kind, reset_policy, pool_unit,
            pool_points_total, pool_points_used,
            worker_pool_cap_points, worker_pool_used_points,
-           worker_frozen_reason, plan_snapshot,
+           worker_frozen_reason, next_reset_at,
+           window_seconds, window_cap_points, window_used_points,
+           window_started_at, window_reset_at,
+           plan_snapshot,
            period_start, period_end, created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, 'active',
@@ -440,8 +467,11 @@ export async function claimTrialGrant(
            $6, $7, $8, $9,
            $10, 0,
            $11, 0,
-           NULL, $12::jsonb,
-           NOW(), NOW() + ($13::int * INTERVAL '1 day'), NOW(), NOW()
+           NULL, $12::timestamptz,
+           $13, $14, 0,
+           NULL, NULL,
+           $15::jsonb,
+           NOW(), NOW() + ($16::int * INTERVAL '1 day'), NOW(), NOW()
          )
          RETURNING *`,
         [
@@ -456,6 +486,9 @@ export async function claimTrialGrant(
           poolUnit,
           effectivePoolPoints,
           effectiveWorkerCap,
+          initialNextResetAt ? initialNextResetAt.toISOString() : null,
+          effectiveWinSecs,
+          effectiveWinCap,
           JSON.stringify(snapshot),
           effectiveDurationDays,
         ],

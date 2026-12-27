@@ -720,6 +720,16 @@
 .v5x-sp-pool-fill { height: 100%; background: var(--v5-indigo); border-radius: 999px; }
 .v5x-sp-pool-meta { font-size: 10.2px; color: var(--v5-ink-muted); }
 .v5x-sp-pool-sub { font-size: 10.2px; color: var(--v5-pine); }
+.v5x-qr-window-pill,
+.v5x-sp-pool-window {
+  display: inline-block; max-width: 100%; padding: 2.5px 8px; border-radius: 7px;
+  font-size: 10px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere;
+  color: var(--v5-indigo-deep); background: var(--v5-indigo-soft); border: 1px solid var(--v5-indigo-line);
+}
+.v5x-qr-window-pill.is-low,
+.v5x-sp-pool-window.is-low { color: #3D3073; background: #F4F1FA; border-color: rgba(91, 77, 150, 0.28); }
+.v5x-qr-window-pill.is-capped,
+.v5x-sp-pool-window.is-capped { color: #8D2F3D; background: #FDF5F6; border-color: rgba(176, 67, 82, 0.24); }
 
 .v5x-entitlements-section { display: flex; flex-direction: column; gap: 9px; }
 .v5x-ent-guidance {

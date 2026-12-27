@@ -46,6 +46,11 @@ export const POOL_PRIORITY_TIERS = Object.freeze({
   WALLET: 400,
 })
 
+export const DEFAULT_ROLLING_WINDOW_SECONDS = 18_000 as const
+export const WEEKLY_ROLLING_SECONDS = 604_800 as const
+export const MONTHLY_CYCLE_SECONDS = 2_592_000 as const
+export const DAILY_RESET_SECONDS = 86_400 as const
+
 export const CANONICAL_ENTITLEMENT_KEYS = [
   'collaborationModes',
   'maxActiveProjects',
@@ -97,6 +102,10 @@ export const PlanCatalogEntrySchema = z.object({
   monthlyTokens: z.number().int().nonnegative().optional(),
   /** Optional explicit gated-lane (worker) ceiling inside this pool; remainder stays protected Frontdesk reserve. */
   workerPoolCapPoints: z.number().int().nonnegative().nullable().default(null),
+  /** Optional first-spend rolling burst window length in seconds (default 18_000 = 5h when windowCapPoints > 0). */
+  windowSeconds: z.number().int().positive().nullable().default(null),
+  /** Optional first-spend rolling burst cap in unified Points (`T0 + windowSeconds`); null/0 disables. */
+  windowCapPoints: z.number().int().nonnegative().nullable().default(null),
   carryOverUnusedOnRenew: z.boolean().default(false),
   walletOverflow: z.boolean().default(true),
   waiveOutcomeFee: z.boolean().default(true),
@@ -133,6 +142,8 @@ export const PlanSnapshotSchema = z.object({
   poolPoints: z.number().int().nonnegative().default(0),
   monthlyTokens: z.number().int().nonnegative().default(0),
   workerPoolCapPoints: z.number().int().nonnegative().nullable().default(null),
+  windowSeconds: z.number().int().positive().nullable().default(null),
+  windowCapPoints: z.number().int().nonnegative().nullable().default(null),
   carryOverUnusedOnRenew: z.boolean().default(false),
   walletOverflow: z.boolean().default(true),
   allowedApps: z.union([z.literal('*'), z.array(z.string().min(1).max(64))]).default('*'),
@@ -165,7 +176,12 @@ export const BillingQuotaPoolSchema = z.object({
   appBurnMultiplier: z.number().positive().max(10).default(1.0),
   dailyAppCapPoints: z.number().int().nonnegative().nullable().default(null),
   dailyAppUsedPoints: z.number().int().nonnegative().default(0),
-  /** True for daily_pass_compat: hitting daily limit spills to next pool instead of blocking */
+  /** Optional first-spend rolling burst window (`T0 + windowSeconds`, synced 1:1 with Store Metered Apps). */
+  windowSeconds: z.number().int().positive().nullable().optional(),
+  windowCapPoints: z.number().int().nonnegative().nullable().optional(),
+  windowUsedPoints: z.number().int().nonnegative().optional(),
+  windowResetAt: z.string().datetime().nullable().optional(),
+  /** True for daily_pass_compat & 5h burst windows: hitting limit spills to next pool instead of blocking */
   softSpillOnLimit: z.boolean().default(true),
   workerPoolCapAmount: z.number().int().nonnegative().nullable().default(null),
   workerPoolUsedAmount: z.number().int().nonnegative().default(0),
@@ -272,6 +288,65 @@ export interface EvaluateWaterfallDeductionInput {
   protectedFloorPoints: number
   /** When false (gated lane), wallet spend never crosses protectedFloorPoints. */
   allowProtectedFloorDraw: boolean
+  /** Optional deterministic wall-clock timestamp (ms) for testing 5h window expiry. */
+  nowMs?: number
+}
+
+export interface EffectiveWindowUsageState {
+  enabled: boolean
+  active: boolean
+  windowSeconds: number | null
+  windowCapPoints: number | null
+  effectiveWindowUsedPoints: number
+  windowRemainingPoints: number | null
+  windowResetAt: string | null
+}
+
+/**
+ * Pure O(1) evaluator for optional first-spend rolling burst windows (`T0 + windowSeconds`, default 5h):
+ * - Disabled when `windowCapPoints` is null/0.
+ * - Idle or expired when `windowResetAt` is null or `<= nowMs` (`effectiveWindowUsedPoints = 0`).
+ * - Active when `windowResetAt > nowMs` (`windowRemainingPoints = max(0, cap - used)`).
+ */
+export function computeEffectiveWindowUsage(
+  pool: {
+    windowSeconds?: number | null
+    windowCapPoints?: number | null
+    windowUsedPoints?: number | null
+    windowResetAt?: string | null
+  },
+  nowMs = Date.now(),
+): EffectiveWindowUsageState {
+  const rawCap = pool.windowCapPoints
+  if (rawCap === null || rawCap === undefined || !Number.isFinite(rawCap) || rawCap <= 0) {
+    return {
+      enabled: false,
+      active: false,
+      windowSeconds: null,
+      windowCapPoints: null,
+      effectiveWindowUsedPoints: 0,
+      windowRemainingPoints: null,
+      windowResetAt: null,
+    }
+  }
+  const cap = Math.floor(rawCap)
+  const rawSecs = pool.windowSeconds
+  const secs =
+    rawSecs !== null && rawSecs !== undefined && Number.isFinite(rawSecs) && rawSecs > 0
+      ? Math.floor(rawSecs)
+      : DEFAULT_ROLLING_WINDOW_SECONDS
+  const resetMs = pool.windowResetAt ? Date.parse(pool.windowResetAt) : NaN
+  const active = Number.isFinite(resetMs) && resetMs > nowMs
+  const used = active ? Math.max(0, Math.floor(Number(pool.windowUsedPoints ?? 0))) : 0
+  return {
+    enabled: true,
+    active,
+    windowSeconds: secs,
+    windowCapPoints: cap,
+    effectiveWindowUsedPoints: used,
+    windowRemainingPoints: Math.max(0, cap - used),
+    windowResetAt: active ? new Date(resetMs).toISOString() : null,
+  }
 }
 
 export function resolvePoolPriority(scope: PlanScope, planKind: PlanKind): number {
@@ -289,15 +364,15 @@ function comparePoolsForWaterfall(a: BillingQuotaPool, b: BillingQuotaPool): num
   const expA = a.expiresAt ? Date.parse(a.expiresAt) : Number.MAX_SAFE_INTEGER
   const expB = b.expiresAt ? Date.parse(b.expiresAt) : Number.MAX_SAFE_INTEGER
   if (expA !== expB) return expA - expB
-  // Within same priority & expiry, burn additive project_pack before rolling/monthly
+  // Within same priority & expiry, burn resetting pools first so non-resetting project_pack acts as spillover
   const kindRank = (k: PlanKind): number =>
     k === 'trial_welcome' || k === 'referral_trial'
       ? 0
-      : k === 'project_pack'
+      : k === 'daily_pass_compat'
         ? 1
-        : k === 'daily_pass_compat'
+        : k === 'weekly_rolling'
           ? 2
-          : k === 'weekly_rolling'
+          : k === 'monthly_pool'
             ? 3
             : 4
   const rk = kindRank(a.planKind) - kindRank(b.planKind)
@@ -340,6 +415,7 @@ export function evaluateWaterfallDeduction(
   let totalPoolDebitedPoints = 0
   let softSpillTriggered = false
   const lines: WaterfallDeductionLine[] = []
+  const nowMs = input.nowMs ?? Date.now()
 
   const sortedPools = [...input.pools]
     .filter((p) => p.unit === 'points')
@@ -358,6 +434,15 @@ export function evaluateWaterfallDeduction(
 
     let maxPoolDebit = poolRem
     let spillReason: string | null = null
+
+    // Optional first-spend rolling burst window (`T0 + 5h`) -> seamless soft-spill to project_pack / wallet!
+    const winState = computeEffectiveWindowUsage(pool, nowMs)
+    if (winState.enabled && winState.windowRemainingPoints !== null) {
+      if (winState.windowRemainingPoints < maxPoolDebit) {
+        maxPoolDebit = winState.windowRemainingPoints
+        spillReason = 'window_5h_soft_spill'
+      }
+    }
 
     // Trial / tier explicit worker taste cap (keeps remainder strictly for Frontdesk reserve!)
     if (input.isGatedLane && pool.workerPoolCapAmount !== null && pool.workerPoolCapAmount !== undefined) {

@@ -3,14 +3,18 @@
 import { z } from 'zod'
 import {
   BillingAuthorityModeSchema,
+  DAILY_RESET_SECONDS,
+  DEFAULT_ROLLING_WINDOW_SECONDS,
   EntitlementMapSchema,
   EntitlementPlanInputSchema,
+  MONTHLY_CYCLE_SECONDS,
   PlanCatalogEntrySchema,
   PlanKindSchema,
   PlanLaneQuotaPolicyPatchSchema,
   PlanScopeSchema,
   PlanSnapshotSchema,
   PoolResetPolicySchema,
+  WEEKLY_ROLLING_SECONDS,
   type BillingAuthorityMode,
   type EntitlementMap,
   type MonthlyPlanDefinition,
@@ -84,6 +88,8 @@ export interface PlanOverlayMetadata {
   resetPolicy?: PoolResetPolicy
   poolPoints?: number
   workerPoolCapPoints?: number | null
+  windowSeconds?: number | null
+  windowCapPoints?: number | null
   billingCycleDays?: number | null
   priceFen?: number | null
   carryOverUnusedOnRenew?: boolean
@@ -146,6 +152,24 @@ export function extractRawPlanEntitlementOverlays(rawPlans: unknown): {
       obj.workerPoolCapPoints >= 0
     ) {
       overlay.workerPoolCapPoints = obj.workerPoolCapPoints
+    }
+    if (obj.windowSeconds === null) {
+      overlay.windowSeconds = null
+    } else if (
+      typeof obj.windowSeconds === 'number' &&
+      Number.isInteger(obj.windowSeconds) &&
+      obj.windowSeconds > 0
+    ) {
+      overlay.windowSeconds = obj.windowSeconds
+    }
+    if (obj.windowCapPoints === null) {
+      overlay.windowCapPoints = null
+    } else if (
+      typeof obj.windowCapPoints === 'number' &&
+      Number.isInteger(obj.windowCapPoints) &&
+      obj.windowCapPoints >= 0
+    ) {
+      overlay.windowCapPoints = obj.windowCapPoints
     }
     if (typeof obj.billingCycleDays === 'number' && Number.isInteger(obj.billingCycleDays) && obj.billingCycleDays > 0) {
       overlay.billingCycleDays = obj.billingCycleDays
@@ -314,6 +338,8 @@ export function loadDeclarativePlanCatalog(options: {
       poolPoints: ov?.poolPoints ?? 0,
       monthlyTokens: legacy.monthlyTokens,
       workerPoolCapPoints: ov?.workerPoolCapPoints ?? null,
+      windowSeconds: ov?.windowSeconds ?? null,
+      windowCapPoints: ov?.windowCapPoints ?? null,
       carryOverUnusedOnRenew: ov?.carryOverUnusedOnRenew ?? false,
       walletOverflow: ov?.walletOverflow ?? true,
       waiveOutcomeFee: legacy.waiveOutcomeFee,
@@ -380,6 +406,8 @@ export function buildImmutablePlanSnapshot(
     poolPoints: entry.poolPoints,
     monthlyTokens: entry.monthlyTokens ?? 0,
     workerPoolCapPoints: entry.workerPoolCapPoints,
+    windowSeconds: entry.windowSeconds ?? null,
+    windowCapPoints: entry.windowCapPoints ?? null,
     carryOverUnusedOnRenew: entry.carryOverUnusedOnRenew,
     walletOverflow: entry.walletOverflow,
     allowedApps: Array.isArray(entry.allowedApps) ? [...entry.allowedApps] : entry.allowedApps,
@@ -407,11 +435,105 @@ export function parseStoredPlanSnapshot(raw: unknown): PlanSnapshot | null {
   return parsed.success ? parsed.data : null
 }
 
-export function extractSubscriptionUnifiedFields(row: Record<string, unknown>) {
+export interface LocalResetResolution {
+  resetDue: boolean
+  poolPointsUsed: number
+  workerPoolUsedPoints: number
+  monthlyTokensUsed: number
+  nextResetAt: string | null
+}
+
+function toIsoDateOrNull(val: unknown): string | null {
+  if (val === null || val === undefined) return null
+  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.toISOString() : null
+  if (typeof val === 'string' && val.trim()) {
+    const ms = Date.parse(val)
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+  }
+  return null
+}
+
+export function resetCycleSecondsForPolicy(policy: PoolResetPolicy): number | null {
+  if (policy === 'weekly_rolling') return WEEKLY_ROLLING_SECONDS
+  if (policy === 'monthly_cycle') return MONTHLY_CYCLE_SECONDS
+  if (policy === 'daily_soft_spill') return DAILY_RESET_SECONDS
+  return null
+}
+
+export function computeInitialNextResetAt(
+  policy: PoolResetPolicy,
+  startedAt: Date | number = new Date(),
+): Date | null {
+  const cycleSec = resetCycleSecondsForPolicy(policy)
+  if (cycleSec === null) return null
+  const baseMs = typeof startedAt === 'number' ? startedAt : startedAt.getTime()
+  return new Date(baseMs + cycleSec * 1000)
+}
+
+/**
+ * Pure O(1) lazy-reset evaluator for standalone / hybrid-local `billing_subscriptions` rows.
+ * Used identically on BOTH read (`mapSubscriptionRowToQuotaPool` / `extractSubscriptionUnifiedFields`)
+ * and debit (`applyLocalPointsLegTx` / `applyUsageDeductionTx`): when `next_reset_at <= now`,
+ * zeroes `pool_points_used` / `worker_pool_used_points` / `monthly_tokens_used` and advances
+ * `next_reset_at` by exact cycle multiples until strictly `> now`.
+ */
+export function advanceLocalResetIfDue(
+  row: Record<string, unknown>,
+  now: Date | number = new Date(),
+  resetPolicyOverride?: PoolResetPolicy,
+): LocalResetResolution {
+  const nowMs = typeof now === 'number' ? now : now.getTime()
+  const snapshot = parseStoredPlanSnapshot(row.plan_snapshot)
+  const rawResetParsed = PoolResetPolicySchema.safeParse(row.reset_policy)
+  const resetPolicy: PoolResetPolicy =
+    resetPolicyOverride ??
+    snapshot?.resetPolicy ??
+    (rawResetParsed.success ? rawResetParsed.data : 'monthly_cycle')
+  const rawPoolUsed = Math.max(0, Math.floor(Number(row.pool_points_used ?? 0)))
+  const rawWorkerUsed = Math.max(0, Math.floor(Number(row.worker_pool_used_points ?? 0)))
+  const rawTokensUsed = Math.max(0, Math.floor(Number(row.monthly_tokens_used ?? 0)))
+  const rawNextResetIso = toIsoDateOrNull(row.next_reset_at)
+  const cycleSec = resetCycleSecondsForPolicy(resetPolicy)
+
+  if (cycleSec === null || !rawNextResetIso) {
+    return {
+      resetDue: false,
+      poolPointsUsed: rawPoolUsed,
+      workerPoolUsedPoints: rawWorkerUsed,
+      monthlyTokensUsed: rawTokensUsed,
+      nextResetAt: rawNextResetIso,
+    }
+  }
+
+  const nextResetMs = Date.parse(rawNextResetIso)
+  if (!Number.isFinite(nextResetMs) || nextResetMs > nowMs) {
+    return {
+      resetDue: false,
+      poolPointsUsed: rawPoolUsed,
+      workerPoolUsedPoints: rawWorkerUsed,
+      monthlyTokensUsed: rawTokensUsed,
+      nextResetAt: rawNextResetIso,
+    }
+  }
+
+  const cycleMs = cycleSec * 1000
+  const cyclesToAdvance = Math.floor((nowMs - nextResetMs) / cycleMs) + 1
+  return {
+    resetDue: true,
+    poolPointsUsed: 0,
+    workerPoolUsedPoints: 0,
+    monthlyTokensUsed: 0,
+    nextResetAt: new Date(nextResetMs + cyclesToAdvance * cycleMs).toISOString(),
+  }
+}
+
+export function extractSubscriptionUnifiedFields(row: Record<string, unknown>, now: Date | number = new Date()) {
+  const nowMs = typeof now === 'number' ? now : now.getTime()
   const snapshot = parseStoredPlanSnapshot(row.plan_snapshot)
   const scopeParsed = PlanScopeSchema.safeParse(row.scope ?? snapshot?.scope)
   const kindParsed = PlanKindSchema.safeParse(row.plan_kind ?? snapshot?.planKind)
   const resetParsed = PoolResetPolicySchema.safeParse(row.reset_policy ?? snapshot?.resetPolicy)
+  const effectiveReset = advanceLocalResetIfDue(row, nowMs, resetParsed.success ? resetParsed.data : undefined)
   const poolUnit =
     row.pool_unit === 'points' || Number(row.pool_points_total ?? 0) > 0
       ? ('points' as const)
@@ -426,18 +548,50 @@ export function extractSubscriptionUnifiedFields(row: Record<string, unknown>) {
       : typeof row.abuse_flag === 'string' && row.abuse_flag.trim()
         ? row.abuse_flag.trim()
         : null
+  const rawWinCap =
+    row.window_cap_points !== null && row.window_cap_points !== undefined
+      ? Number(row.window_cap_points)
+      : (snapshot?.windowCapPoints ?? null)
+  const winCap = rawWinCap !== null && Number.isFinite(rawWinCap) && rawWinCap > 0 ? Math.floor(rawWinCap) : null
+  const rawWinSecs =
+    row.window_seconds !== null && row.window_seconds !== undefined
+      ? Number(row.window_seconds)
+      : (snapshot?.windowSeconds ?? null)
+  const winSecs =
+    winCap !== null
+      ? rawWinSecs !== null && Number.isFinite(rawWinSecs) && rawWinSecs > 0
+        ? Math.floor(rawWinSecs)
+        : DEFAULT_ROLLING_WINDOW_SECONDS
+      : null
+  const rawWinResetIso = winCap !== null ? toIsoDateOrNull(row.window_reset_at) : null
+  const winActive = rawWinResetIso !== null && Date.parse(rawWinResetIso) > nowMs
+  const tokensTotal = Math.max(0, Number(row.monthly_tokens_total ?? 0))
   return {
+    ...(effectiveReset.resetDue
+      ? { monthlyTokensUsed: 0, monthlyTokensRemaining: tokensTotal }
+      : {}),
     ...(scopeParsed.success ? { scope: scopeParsed.data } : {}),
     ...(kindParsed.success ? { planKind: kindParsed.data } : {}),
     ...(resetParsed.success ? { resetPolicy: resetParsed.data } : {}),
     poolUnit,
     ...(row.pool_points_total !== undefined ? { poolPointsTotal: Math.max(0, Number(row.pool_points_total ?? 0)) } : {}),
-    ...(row.pool_points_used !== undefined ? { poolPointsUsed: Math.max(0, Number(row.pool_points_used ?? 0)) } : {}),
+    ...(row.pool_points_used !== undefined || effectiveReset.resetDue
+      ? { poolPointsUsed: effectiveReset.poolPointsUsed }
+      : {}),
     ...(workerCap !== null ? { workerPoolCapPoints: workerCap } : {}),
-    ...(row.worker_pool_used_points !== undefined
-      ? { workerPoolUsedPoints: Math.max(0, Number(row.worker_pool_used_points ?? 0)) }
+    ...(row.worker_pool_used_points !== undefined || effectiveReset.resetDue
+      ? { workerPoolUsedPoints: effectiveReset.workerPoolUsedPoints }
       : {}),
     ...(workerFrozenReason !== null ? { workerFrozenReason } : {}),
+    ...(effectiveReset.nextResetAt !== null ? { nextResetAt: effectiveReset.nextResetAt } : {}),
+    ...(winCap !== null
+      ? {
+          windowSeconds: winSecs,
+          windowCapPoints: winCap,
+          windowUsedPoints: winActive ? Math.max(0, Math.floor(Number(row.window_used_points ?? 0))) : 0,
+          windowResetAt: winActive ? rawWinResetIso : null,
+        }
+      : {}),
     ...(snapshot ? { planSnapshot: snapshot } : {}),
   }
 }

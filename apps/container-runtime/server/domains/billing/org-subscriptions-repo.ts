@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { z } from 'zod'
 import {
+  DEFAULT_ROLLING_WINDOW_SECONDS,
   PlanCatalogEntrySchema,
   type BillingAccountMember,
   type BillingMemberRole,
@@ -14,7 +15,10 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
-import { buildImmutablePlanSnapshot } from './plan-catalog-repo.ts'
+import {
+  buildImmutablePlanSnapshot,
+  computeInitialNextResetAt,
+} from './plan-catalog-repo.ts'
 import { clearFrozenUnpaidTrialsOnPaidFundingTx } from './trial-grants-repo.ts'
 import {
   mapBillingAccountMember,
@@ -552,6 +556,17 @@ export class OrgSubscriptionsDomain {
       const cycleDays = catalogEntry.billingCycleDays ?? 30
       const poolUnit: 'points' | 'billable_tokens' =
         catalogEntry.poolPoints > 0 ? 'points' : 'billable_tokens'
+      const initialNextResetAt = computeInitialNextResetAt(catalogEntry.resetPolicy)
+      const windowCapPoints =
+        catalogEntry.windowCapPoints !== null &&
+        catalogEntry.windowCapPoints !== undefined &&
+        catalogEntry.windowCapPoints > 0
+          ? catalogEntry.windowCapPoints
+          : null
+      const windowSeconds =
+        windowCapPoints !== null
+          ? (catalogEntry.windowSeconds ?? DEFAULT_ROLLING_WINDOW_SECONDS)
+          : null
 
       const subId = `sub_${randomUUID().replace(/-/g, '').slice(0, 12)}`
       const totalTokens = plan.monthlyTokens + carryRemaining
@@ -562,7 +577,10 @@ export class OrgSubscriptionsDomain {
            scope, plan_kind, reset_policy, pool_unit,
            pool_points_total, pool_points_used,
            worker_pool_cap_points, worker_pool_used_points,
-           worker_frozen_reason, plan_snapshot,
+           worker_frozen_reason, next_reset_at,
+           window_seconds, window_cap_points, window_used_points,
+           window_started_at, window_reset_at,
+           plan_snapshot,
            period_start, period_end, created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, 'active',
@@ -570,8 +588,11 @@ export class OrgSubscriptionsDomain {
            $7, $8, $9, $10,
            $11, 0,
            $12, 0,
-           NULL, $13::jsonb,
-           NOW(), NOW() + ($14::int * INTERVAL '1 day'), NOW(), NOW()
+           NULL, $13::timestamptz,
+           $14, $15, 0,
+           NULL, NULL,
+           $16::jsonb,
+           NOW(), NOW() + ($17::int * INTERVAL '1 day'), NOW(), NOW()
          )
          RETURNING *`,
         [
@@ -587,6 +608,9 @@ export class OrgSubscriptionsDomain {
           poolUnit,
           catalogEntry.poolPoints,
           catalogEntry.workerPoolCapPoints,
+          initialNextResetAt ? initialNextResetAt.toISOString() : null,
+          windowSeconds,
+          windowCapPoints,
           JSON.stringify(planSnapshot),
           cycleDays,
         ],
