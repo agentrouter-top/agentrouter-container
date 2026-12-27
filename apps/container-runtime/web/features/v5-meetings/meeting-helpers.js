@@ -48,6 +48,8 @@ export function makeInitialAmplitudeBars() {
 export function createInitialMeetingState() {
   return {
     projectId: '',
+    projectTitle: '',
+    sessionProjectTitle: '',
     enabled: true,
     phase: 'idle',
     session: null,
@@ -71,6 +73,7 @@ export function createInitialMeetingState() {
     finalizedInfo: null,
     handoffBusy: false,
     errorMessage: null,
+    finalizeFailed: false,
   }
 }
 

@@ -115,6 +115,21 @@ function isObviouslySpoofedNonAudio(bytes: Uint8Array): boolean {
   return false
 }
 
+const KSDATAFORMAT_SUBTYPE_PCM = [
+  0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = [
+  0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]
+
+function matchesGuid(bytes: Uint8Array, offset: number, guid: readonly number[]): boolean {
+  if (offset + 16 > bytes.byteLength) return false
+  for (let i = 0; i < 16; i += 1) {
+    if (bytes[offset + i] !== guid[i]) return false
+  }
+  return true
+}
+
 export function parseWavHeader(
   bytes: Uint8Array,
   options: { partialHeaderOnly?: boolean } = {},
@@ -142,12 +157,26 @@ export function parseWavHeader(
 
     if (chunkId === 'fmt ') {
       if (chunkSize < 16 || payloadStart + 16 > bytes.byteLength) return null
-      audioFormat = readUInt16LE(bytes, payloadStart)
+      const rawAudioFormat = readUInt16LE(bytes, payloadStart)
       channels = readUInt16LE(bytes, payloadStart + 2)
       sampleRate = readUInt32LE(bytes, payloadStart + 4)
       byteRate = readUInt32LE(bytes, payloadStart + 8)
       blockAlign = readUInt16LE(bytes, payloadStart + 12)
       bitsPerSample = readUInt16LE(bytes, payloadStart + 14)
+
+      if (rawAudioFormat === 65534) {
+        // WAVE_FORMAT_EXTENSIBLE requires >= 40-byte fmt chunk with valid PCM or IEEE_FLOAT SubFormat GUID
+        if (chunkSize < 40 || payloadStart + 40 > bytes.byteLength) return null
+        if (matchesGuid(bytes, payloadStart + 24, KSDATAFORMAT_SUBTYPE_PCM)) {
+          audioFormat = 1
+        } else if (matchesGuid(bytes, payloadStart + 24, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) {
+          audioFormat = 3
+        } else {
+          return null
+        }
+      } else {
+        audioFormat = rawAudioFormat
+      }
       hasFmt = true
     } else if (chunkId === 'data') {
       dataOffset = payloadStart
@@ -169,15 +198,24 @@ export function parseWavHeader(
   }
 
   if (!hasFmt) return null
-  const validFormat = audioFormat === 1 || audioFormat === 3 || audioFormat === 65534
-  if (!validFormat) return null
   if (sampleRate < 8000 || sampleRate > 96_000) return null
   if (channels < 1 || channels > 8) return null
-  if (![8, 16, 24, 32].includes(bitsPerSample)) return null
+  if (audioFormat === 1) {
+    if (![8, 16, 24, 32].includes(bitsPerSample)) return null
+  } else if (audioFormat === 3) {
+    if (bitsPerSample !== 32) return null
+  } else {
+    return null
+  }
 
-  const effectiveBlockAlign = blockAlign > 0 ? blockAlign : channels * (bitsPerSample / 8)
-  const effectiveByteRate = byteRate > 0 ? byteRate : sampleRate * effectiveBlockAlign
-  if (effectiveByteRate <= 0) return null
+  const expectedBlockAlign = channels * (bitsPerSample / 8)
+  const expectedByteRate = sampleRate * expectedBlockAlign
+  if (blockAlign !== 0 && blockAlign !== expectedBlockAlign) return null
+  if (byteRate !== 0 && byteRate !== expectedByteRate) return null
+  if (expectedByteRate <= 0) return null
+
+  const effectiveBlockAlign = expectedBlockAlign
+  const effectiveByteRate = expectedByteRate
 
   if (dataOffset < 0) {
     if (options.partialHeaderOnly) {
@@ -371,6 +409,7 @@ export function computeWavPeakRms(
     } else {
       return null
     }
+    if (!Number.isFinite(sample)) return null
     const sq = sample * sample
     overallSumSq += sq
     winSumSq += sq
@@ -410,7 +449,7 @@ export function buildRiffWavHeader(params: {
   bitsPerSample: number
   audioFormat?: number
 }): Uint8Array {
-  const audioFormat = params.audioFormat ?? 1
+  const audioFormat = params.audioFormat === 3 && params.bitsPerSample === 32 ? 3 : 1
   const blockAlign = params.channels * (params.bitsPerSample / 8)
   const byteRate = params.sampleRate * blockAlign
   const dataBytes = Math.max(0, Math.floor(params.dataBytes))

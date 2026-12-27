@@ -9,17 +9,80 @@ import { buildExpandableMeetingSheet, formatMeetingCostHint, MEETING_ICONS } fro
 
 const METER_WEIGHTS = [0.58, 1.0, 0.84, 0.46]
 const AUDIO_ACCEPT_ATTR = '.m4a,.mp3,.wav,.webm,.ogg,.aac,.flac,.mp4,audio/*'
+const BLOCKING_OVERLAY_SELECTORS = [
+  '.v5-art-share-scrim:not(.hidden)',
+  '.v5-ar-scrim:not(.hidden)',
+  '#v5-a3-popover:not(.hidden)',
+  '#v5-acct-popover:not(.hidden)',
+  '#v5-notify-popover:not(.hidden)',
+  '#v5-confirm-popover:not(.hidden)',
+  '.v5-cm3-scrim:not(.hidden)',
+  '.v5x-comms-scrim:not(.hidden)',
+  '.v5-wx-scrim:not(.hidden)',
+  '.v5-u1-tooltip.is-open',
+  '.v5-sel-annot-popover:not(.hidden)',
+  '.v5-ctx-menu:not(.hidden)',
+]
 
 function isBlockingModalOpen(d) {
-  if (!d) return false
-  return Boolean(
-    d.querySelector?.('.v5-art-share-scrim:not(.hidden)') ||
-    d.querySelector?.('.v5-ar-scrim:not(.hidden)') ||
-    d.querySelector?.('#v5-a3-popover:not(.hidden)'),
-  )
+  if (!d?.querySelector) return false
+  return BLOCKING_OVERLAY_SELECTORS.some((sel) => Boolean(d.querySelector(sel)))
 }
 
-function computeStructuralSig(snap, discardArmed, dragOver) {
+function layoutTimelinePins(visiblePins, totalSec, trackW) {
+  const gapPx = 8
+  const padPx = 2
+  const entries = visiblePins.map((bm, idx) => {
+    const sec = Math.max(0, Number(bm.offsetMs || 0) / 1000)
+    const tsStr = formatMeetingDuration(sec)
+    const naturalRatio = Math.min(0.95, Math.max(0.05, sec / totalSec))
+    return { bm, idx, sec, tsStr, naturalCx: naturalRatio * trackW, cx: naturalRatio * trackW, showTsText: false, wPx: 16 }
+  })
+  if (entries.length === 0) return entries
+
+  // Right-to-left pass: keep timestamp on latest pin (and earlier pins only if naturally clear), else star-only + non-overlapping shift.
+  let nextLeftPx = trackW - padPx + gapPx
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const e = entries[i]
+    const tsW = e.tsStr.length > 5 ? 68 : 50
+    const starW = 16
+    const maxRight = nextLeftPx - gapPx
+    if (i === entries.length - 1) {
+      e.showTsText = true
+      e.wPx = tsW
+      e.cx = Math.min(Math.max(e.naturalCx, tsW / 2 + padPx), trackW - tsW / 2 - padPx)
+    } else if (e.naturalCx + tsW / 2 <= maxRight && e.naturalCx - tsW / 2 >= padPx) {
+      e.showTsText = true
+      e.wPx = tsW
+      e.cx = e.naturalCx
+    } else {
+      e.showTsText = false
+      e.wPx = starW
+      e.cx = Math.min(e.naturalCx, maxRight - starW / 2)
+    }
+    nextLeftPx = e.cx - e.wPx / 2
+  }
+
+  // Left-to-right clamp pass: guarantee inside [padPx, trackW - padPx] and zero pairwise overlap even when all pins start at 00:00.
+  let minLeftPx = padPx
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i]
+    if (e.cx - e.wPx / 2 < minLeftPx) e.cx = minLeftPx + e.wPx / 2
+    minLeftPx = e.cx + e.wPx / 2 + gapPx
+  }
+  const last = entries[entries.length - 1]
+  if (last && last.cx + last.wPx / 2 > trackW - padPx) {
+    let curMaxRight = trackW - padPx
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const e = entries[i]
+      if (e.cx + e.wPx / 2 > curMaxRight) e.cx = curMaxRight - e.wPx / 2
+      curMaxRight = e.cx - e.wPx / 2 - gapPx
+    }
+  }
+  return entries.map((e) => ({ ...e, plotRatio: Math.min(0.98, Math.max(0.02, e.cx / trackW)) }))
+}
+
+function computeStructuralSig(snap, discardArmed, dragOver, viewCtx) {
   return JSON.stringify([
     snap.enabled, snap.phase, snap.collapsed, snap.sheetOpen, snap.sheetTab,
     snap.silenceWarning, snap.interruptedNotice || '', snap.session?.asrPausedReason || '',
@@ -28,12 +91,12 @@ function computeStructuralSig(snap, discardArmed, dragOver) {
     snap.importState.active, snap.importState.progressPct, snap.importState.error || '',
     snap.recoverable?.sessionId || '', snap.recoverable?.durationSec || 0, snap.recoverable?.hasLocalBlobs || false,
     snap.finalizedInfo?.sessionId || '', snap.finalizedInfo?.handedOff || false,
-    snap.handoffBusy, snap.errorMessage || '', snap.estimate?.estimatedYuanPerMin || '',
-    discardArmed, dragOver,
+    snap.handoffBusy, snap.errorMessage || '', snap.finalizeFailed, snap.estimate?.estimatedYuanPerMin || '',
+    discardArmed, dragOver, viewCtx.inRepo, viewCtx.viewedPid, viewCtx.ownerPid, viewCtx.ownerTitle, viewCtx.trackBucket,
   ])
 }
 
-export function createMeetingUiController({ sessionCtrl, doc = null, win = null, onOpenTranscriptFile = null } = {}) {
+export function createMeetingUiController({ sessionCtrl, doc = null, win = null, onOpenTranscriptFile = null, onReturnToProject = null } = {}) {
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
 
@@ -45,11 +108,54 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
   let dragOverActive = false
   let destroyed = false
   let globalKeysBound = false
+  let resizeBound = false
   let lastStructuralSig = ''
   let lastSnap = sessionCtrl.getSnapshot()
 
   const isRepoContextActive = () =>
     Boolean(appState.activeSpace === 'repo' && (getPreviewProject(appState)?.id || getPreviewProjectId(appState)))
+
+  function isNarrowViewport() {
+    const w = getWin()
+    if (w?.matchMedia) {
+      try { return Boolean(w.matchMedia('(max-width: 1023px)').matches) } catch { /* ignore */ }
+    }
+    return Number(w?.innerWidth || 1440) <= 1023
+  }
+
+  function resolveOwnerProjectTitle(snap, ownerPid) {
+    if (snap.finalizedInfo?.projectTitle) return snap.finalizedInfo.projectTitle
+    if (snap.sessionProjectTitle) return snap.sessionProjectTitle
+    const preview = getPreviewProject(appState)
+    if (preview && preview.id === ownerPid) return String(preview.title || preview.name || '').trim() || '当前项目'
+    const found = Array.isArray(appState.projects) ? appState.projects.find((p) => p?.id === ownerPid) : null
+    return String(found?.title || found?.name || '原项目').trim()
+  }
+
+  function resolveTrackWidthPx(d) {
+    const vw = Number(getWin()?.innerWidth || 1440)
+    const islandW = Number(d?.getElementById?.('v5-shell-center-island')?.clientWidth || 0)
+    const deckW = vw <= 720
+      ? Math.max(260, vw - 20)
+      : Math.min(452, Math.max(260, (islandW > 0 ? islandW : vw) - 24))
+    return Math.max(220, deckW - (vw <= 720 ? 54 : 62))
+  }
+
+  function getViewContext(snap, d) {
+    const inRepo = isRepoContextActive()
+    const viewedPid = inRepo ? String(getPreviewProject(appState)?.id || getPreviewProjectId(appState) || '') : ''
+    const ownerPid = String(snap.finalizedInfo?.projectId || snap.session?.projectId || snap.projectId || '')
+    const isLive = snap.phase === 'recording' || snap.phase === 'paused'
+    const isViewingOwner = inRepo && Boolean(viewedPid) && (!ownerPid || viewedPid === ownerPid)
+    const ownerTitle = resolveOwnerProjectTitle(snap, ownerPid)
+    const trackW = resolveTrackWidthPx(d)
+    return {
+      inRepo, viewedPid, ownerPid, ownerTitle, isLive, isViewingOwner,
+      isAwayWhileLive: isLive && Boolean(ownerPid) && !isViewingOwner,
+      isAwayWhileFinalizingOrDone: ['finalizing', 'completed', 'handed_off'].includes(snap.phase) && Boolean(ownerPid) && !isViewingOwner,
+      trackW, trackBucket: Math.round(trackW / 24),
+    }
+  }
 
   function ensureHiddenFileInput(d) {
     if (fileInputEl && fileInputEl.parentNode) return fileInputEl
@@ -85,6 +191,9 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
   function buildStatusWhisper(d, snap) {
     const isOffline = !snap.syncState.online || snap.syncState.retryingCount > 0
     if (snap.phase === 'finalizing') {
+      if (snap.finalizeFailed) {
+        return h('span', { class: 'v5-m3b-sync is-offline' }, [h('span', { class: 'v5-m3b-sync-dot is-offline' }, [], d), h('span', { text: '整理未完成' }, [], d)], d)
+      }
       return h('span', { class: 'v5-m3b-sync is-busy' }, [h('span', { class: 'v5-m3b-sync-dot is-indigo' }, [], d), h('span', { text: '正在整理纪要…' }, [], d)], d)
     }
     if (isOffline) {
@@ -131,15 +240,17 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
   function renderTrigger() {
     const d = getDoc()
     if (!d) return null
+    const narrow = isNarrowViewport()
     const streamHeadRight = d.getElementById?.('v5-stream-island-head')?.querySelector?.('.v5-stream-head-r') || null
     const subbarRight = d.getElementById?.('v5-shell-subbar-host')?.querySelector?.('.v5-canvas-ribbon-right') || null
-    const mountHost = streamHeadRight || subbarRight
+    const mountHost = narrow ? (subbarRight || streamHeadRight) : (streamHeadRight || subbarRight)
     const snap = lastSnap
-    if (!mountHost || !isRepoContextActive() || snap.enabled === false) {
+    const viewCtx = getViewContext(snap, d)
+    if (!mountHost || !viewCtx.inRepo || snap.enabled === false) {
       triggerBtnEl?.remove?.(); triggerBtnEl = null; return null
     }
-    const isLive = snap.phase === 'recording' || snap.phase === 'paused'
-    const isOpen = snap.phase === 'launcher' || isLive || snap.phase === 'finalizing'
+    const isLiveHere = viewCtx.isLive && viewCtx.isViewingOwner
+    const isOpenHere = viewCtx.isViewingOwner && (snap.phase === 'launcher' || isLiveHere || snap.phase === 'finalizing')
     if (triggerBtnEl && triggerBtnEl.parentNode !== mountHost) {
       triggerBtnEl.remove?.(); triggerBtnEl = null
     }
@@ -153,22 +264,25 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
           click: (e) => {
             e.stopPropagation?.()
             const cur = sessionCtrl.getSnapshot()
+            const curCtx = getViewContext(cur, getDoc())
+            if (curCtx.isAwayWhileLive) { sessionCtrl.openLauncher('live'); return }
             if (cur.phase === 'recording' || cur.phase === 'paused') sessionCtrl.setCollapsed(!cur.collapsed)
             else if (cur.phase === 'launcher') sessionCtrl.closeIdlePanels()
             else sessionCtrl.openLauncher('live')
           },
         },
       }, [], d)
-      const anchor = streamHeadRight
-        ? streamHeadRight.firstChild || null
-        : subbarRight?.querySelector?.('#v5-btn-artifacts-entry') || subbarRight?.querySelector?.('#v5-subbar-ver-chip') || subbarRight?.firstChild || null
+      const mountingInSubbar = mountHost === subbarRight
+      const anchor = mountingInSubbar
+        ? subbarRight?.querySelector?.('#v5-btn-artifacts-entry') || subbarRight?.querySelector?.('#v5-subbar-ver-chip') || subbarRight?.firstChild || null
+        : mountHost.firstChild || null
       mountHost.insertBefore(triggerBtnEl, anchor?.parentNode === mountHost ? anchor : null)
     }
-    triggerBtnEl.classList.toggle('is-open', isOpen)
-    triggerBtnEl.classList.toggle('is-live', isLive)
-    triggerBtnEl.setAttribute('aria-expanded', String(isOpen && !snap.collapsed))
+    triggerBtnEl.classList.toggle('is-open', isOpenHere)
+    triggerBtnEl.classList.toggle('is-live', isLiveHere)
+    triggerBtnEl.setAttribute('aria-expanded', String(isOpenHere && !snap.collapsed))
     clearEl(triggerBtnEl)
-    if (isLive) {
+    if (isLiveHere) {
       triggerBtnEl.appendChild(h('span', { class: `v5-m3b-rec-dot is-sm${snap.phase === 'paused' ? ' is-paused' : ''}` }, [], d))
       triggerBtnEl.appendChild(h('span', { class: 'v5-m3b-entry-time', text: formatMeetingDuration(snap.elapsedSec) }, [], d))
     } else {
@@ -178,41 +292,19 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     return triggerBtnEl
   }
 
-  function buildAcousticTimeline(d, snap) {
+  function buildAcousticTimeline(d, snap, trackW) {
     const totalSec = Math.max(snap.elapsedSec, 1)
     const bars = snap.amplitudeBars || []
     const isPaused = snap.phase === 'paused'
     const pinsLayer = h('div', { class: 'v5-m3b-pins-layer' }, [], d)
     const barsTrack = h('div', { class: 'v5-m3b-bars-track' }, [], d)
     const markedIdxSet = new Set()
-    const visiblePins = (snap.bookmarks || []).slice(-4)
-    const minLabelGap = Number(getWin()?.innerWidth || 1440) <= 520 ? 0.24 : 0.18
-    const pinEntries = visiblePins.map((bm, idx) => {
-      const sec = Math.max(0, Number(bm.offsetMs || 0) / 1000)
-      const ratio = Math.min(0.94, Math.max(0.07, sec / totalSec))
-      return { bm, idx, sec, ratio, plotRatio: ratio, showTsText: false }
-    })
-    // Enforce >= 5.5% visual spacing right-to-left so rapid consecutive ★ pins never touch
-    for (let i = pinEntries.length - 2; i >= 0; i -= 1) {
-      const nextPlot = pinEntries[i + 1].plotRatio
-      if (nextPlot - pinEntries[i].plotRatio < 0.055) {
-        pinEntries[i].plotRatio = Math.max(0.06, nextPlot - 0.055)
-      }
-    }
-    let lastKept = 99
-    for (let i = pinEntries.length - 1; i >= 0; i -= 1) {
-      if (lastKept - pinEntries[i].plotRatio >= minLabelGap) {
-        pinEntries[i].showTsText = true
-        lastKept = pinEntries[i].plotRatio
-      }
-    }
-    for (const { bm, idx, sec, plotRatio, showTsText } of pinEntries) {
-      const pct = `${(plotRatio * 100).toFixed(1)}%`
+    const pinEntries = layoutTimelinePins((snap.bookmarks || []).slice(-4), totalSec, trackW)
+    for (const { bm, idx, tsStr, plotRatio, showTsText } of pinEntries) {
+      const pct = `${(plotRatio * 100).toFixed(2)}%`
       markedIdxSet.add(Math.min(Math.max(0, bars.length - 1), Math.floor(plotRatio * bars.length)))
-      const edgeCls = plotRatio >= 0.84 ? ' is-edge-right' : plotRatio <= 0.14 ? ' is-edge-left' : ''
-      const tsStr = formatMeetingDuration(sec)
       pinsLayer.appendChild(h('button', {
-        type: 'button', class: `v5-m3b-pin${idx === pinEntries.length - 1 ? ' is-latest' : ''}${edgeCls}`,
+        type: 'button', class: `v5-m3b-pin${idx === pinEntries.length - 1 ? ' is-latest' : ''}`,
         style: { left: pct }, title: `${tsStr} · ${bm.note || '重点时刻'}`, dataset: { bookmarkId: bm.id },
         on: { click: () => sessionCtrl.setSheetOpen(true, 'bookmarks') },
       }, [h('span', { class: 'v5-m3b-pin-star', text: '★' }, [], d), showTsText ? h('span', { text: tsStr }, [], d) : null], d))
@@ -257,22 +349,23 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     ], d)
   }
 
-  function buildCompletedCard(d, snap) {
+  function buildCompletedCard(d, snap, viewCtx) {
     const info = snap.finalizedInfo
     if (!info) return null
     const subParts = [formatMeetingDuration(info.durationSeconds), `${info.speakerCount} 位发言人`]
     if (info.bookmarkCount > 0) subParts.push(`${info.bookmarkCount} 处重点`)
+    const prefix = viewCtx && !viewCtx.isViewingOwner && viewCtx.ownerTitle ? `「${viewCtx.ownerTitle}」` : ''
     return h('div', { class: 'v5-m3b-complete', role: 'status', 'aria-live': 'polite' }, [
       h('div', { class: 'v5-m3b-comp-top' }, [
         h('div', { class: 'v5-m3b-comp-copy' }, [
-          h('span', { class: 'v5-m3b-comp-title' }, [h('span', { class: 'v5-m3b-sync-dot' }, [], d), h('span', { text: '会议纪要已归档至 01-原始资料/会议记录/' }, [], d)], d),
+          h('span', { class: 'v5-m3b-comp-title' }, [h('span', { class: 'v5-m3b-sync-dot' }, [], d), h('span', { text: `${prefix}会议纪要已归档至 01-原始资料/会议记录/` }, [], d)], d),
           h('span', { class: 'v5-m3b-comp-sub', text: subParts.join(' · ') }, [], d),
         ], d),
         h('button', { type: 'button', class: 'v5-m3b-ico-btn', 'aria-label': '关闭提示', on: { click: () => sessionCtrl.closeIdlePanels() } }, [MEETING_ICONS.close(d, 13)], d),
       ], d),
       h('div', { class: 'v5-m3b-comp-acts' }, [
         info.transcriptFileId ? h('button', { type: 'button', class: 'v5-m3b-ghost-btn', text: '查看纪要', on: { click: () => onOpenTranscriptFile?.(info) } }, [], d) : null,
-        h('button', { type: 'button', class: 'v5-m3b-ghost-btn', text: '再录一场', on: { click: () => void sessionCtrl.startLiveRecording() } }, [], d),
+        !viewCtx || viewCtx.isViewingOwner ? h('button', { type: 'button', class: 'v5-m3b-ghost-btn', text: '再录一场', on: { click: () => void sessionCtrl.startLiveRecording() } }, [], d) : null,
         info.handedOff
           ? h('span', { class: 'v5-m3b-handed-ok', text: '已交给助手，请在右侧查收' }, [], d)
           : h('button', { type: 'button', class: 'v5-m3b-end-pill', disabled: snap.handoffBusy, dataset: { action: 'handoff-meeting' }, text: snap.handoffBusy ? '正在交接…' : '交给助手提炼需求变更', on: { click: () => void sessionCtrl.triggerHandoff() } }, [], d),
@@ -301,9 +394,33 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     ], d)
   }
 
-  function buildActiveDeck(d, snap) {
+  function buildScopedLiveIndicator(d, snap, viewCtx) {
+    const isPaused = snap.phase === 'paused'
+    const label = isPaused ? `「${viewCtx.ownerTitle}」录音已暂停` : `正在为「${viewCtx.ownerTitle}」录音`
+    return h('div', {
+      class: 'v5-m3b-scoped-pill', role: 'region', 'aria-label': label,
+      dataset: { scopedOwnerProjectId: viewCtx.ownerPid },
+    }, [
+      h('div', { class: 'v5-m3b-scoped-info' }, [
+        h('span', { class: `v5-m3b-rec-dot${isPaused ? ' is-paused' : ''}` }, [], d),
+        h('span', { class: 'v5-m3b-jewel-time', dataset: { liveTimer: 'true' }, text: formatMeetingDuration(snap.elapsedSec) }, [], d),
+        buildMicMeter(d, snap.micLevel, isPaused),
+        h('span', { class: 'v5-m3b-scoped-label', text: label, title: label }, [], d),
+      ], d),
+      h('div', { class: 'v5-m3b-scoped-acts' }, [
+        h('button', { type: 'button', class: 'v5-m3b-recov-btn', dataset: { action: 'scoped-toggle-pause' }, text: isPaused ? '继续' : '暂停', on: { click: () => void sessionCtrl.togglePause() } }, [], d),
+        h('button', { type: 'button', class: 'v5-m3b-recov-btn is-primary', dataset: { action: 'scoped-finalize' }, text: '结束并整理', on: { click: () => void sessionCtrl.finalizeActiveSession() } }, [], d),
+        onReturnToProject
+          ? h('button', { type: 'button', class: 'v5-m3b-recov-btn', dataset: { action: 'scoped-return-project' }, text: '返回项目', on: { click: () => onReturnToProject(viewCtx.ownerPid) } }, [], d)
+          : null,
+      ], d),
+    ], d)
+  }
+
+  function buildActiveDeck(d, snap, trackW) {
     const isPaused = snap.phase === 'paused'
     const isFinalizing = snap.phase === 'finalizing'
+    const isFinalizeFailed = isFinalizing && Boolean(snap.finalizeFailed)
     if (snap.collapsed && !isFinalizing) {
       return h('button', {
         type: 'button', class: 'v5-m3b-jewel-pill', dataset: { action: 'expand-m3b' },
@@ -327,6 +444,30 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
         h('button', { type: 'button', class: 'v5-m3b-alert-act', text: '继续整理', on: { click: () => void sessionCtrl.retryPausedSession() } }, [], d),
       ], d))
     }
+    if (snap.errorMessage && (isFinalizeFailed || snap.phase === 'recording' || snap.phase === 'paused')) {
+      alerts.push(h('div', { class: 'v5-m3b-alert is-silence', role: 'alert', dataset: { finalizeError: isFinalizeFailed ? '1' : '0' } }, [
+        h('span', { text: snap.errorMessage }, [], d),
+      ], d))
+    }
+
+    const transportRow = isFinalizeFailed
+      ? h('div', { class: 'v5-m3b-transport is-error-actions' }, [
+          h('button', { type: 'button', class: 'v5-m3b-ghost-btn', dataset: { action: 'close-failed-finalize' }, text: '关闭', on: { click: () => sessionCtrl.closeIdlePanels() } }, [], d),
+          h('button', { type: 'button', class: 'v5-m3b-end-pill', dataset: { action: 'retry-finalize' }, text: '重试整理', on: { click: () => void sessionCtrl.retryFinalize() } }, [], d),
+        ], d)
+      : h('div', { class: 'v5-m3b-transport' }, [
+          h('div', { class: 'v5-m3b-tr-l' }, [
+            h('button', { type: 'button', class: 'v5-m3b-ghost-btn', disabled: isFinalizing, on: { click: () => sessionCtrl.setSheetOpen(true, 'import') } }, [MEETING_ICONS.upload(d, 12), h('span', { class: 'v5-m3b-hide-mob', text: '导入音频' }, [], d)], d),
+          ], d),
+          h('div', { class: 'v5-m3b-tr-center' }, [
+            h('button', { type: 'button', class: 'v5-m3b-dial-btn', disabled: isFinalizing, title: isPaused ? '继续录音' : '暂停录音', 'aria-label': isPaused ? '继续录音' : '暂停录音', dataset: { action: 'toggle-pause' }, on: { click: () => void sessionCtrl.togglePause() } }, [isPaused ? MEETING_ICONS.play(d, 12) : MEETING_ICONS.pause(d, 12)], d),
+            h('button', { type: 'button', class: 'v5-m3b-dial-btn is-star', disabled: isFinalizing, title: '标记重点时刻', 'aria-label': '标记重点', dataset: { action: 'add-bookmark' }, on: { click: () => void sessionCtrl.addBookmark('重点时刻', 'highlight') } }, [MEETING_ICONS.star(d, 14)], d),
+            h('button', { type: 'button', class: 'v5-m3b-end-pill', disabled: isFinalizing, dataset: { action: 'finalize-meeting' }, on: { click: () => void sessionCtrl.finalizeActiveSession() } }, [MEETING_ICONS.stop(d, 10), h('span', { text: isFinalizing ? '整理中…' : '结束并整理' }, [], d)], d),
+          ], d),
+          h('div', { class: 'v5-m3b-tr-r' }, [
+            h('button', { type: 'button', class: 'v5-m3b-bm-count-btn', title: '查看重点标记', text: `★ ${snap.bookmarks.length}`, on: { click: () => sessionCtrl.setSheetOpen(true, 'bookmarks') } }, [], d),
+          ], d),
+        ], d)
 
     return h('div', { class: 'v5-m3b-deck', role: 'region', 'aria-label': '掌上精工录音器' }, [
       h('div', { class: 'v5-m3b-top' }, [
@@ -340,24 +481,16 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
         ], d),
         h('div', { class: 'v5-m3b-top-acts' }, [
           h('button', { type: 'button', class: `v5-m3b-ico-btn${snap.sheetOpen ? ' is-active' : ''}`, title: snap.sheetOpen ? '收起实时转写' : '展开实时转写与导入', 'aria-label': '展开或收起实时转写', dataset: { action: 'toggle-m3b-sheet' }, on: { click: () => sessionCtrl.setSheetOpen(!snap.sheetOpen) } }, [MEETING_ICONS.transcript(d, 14)], d),
-          !isFinalizing ? h('button', { type: 'button', class: 'v5-m3b-ico-btn', title: '收起为迷你胶囊', 'aria-label': '收起为迷你胶囊', dataset: { action: 'collapse-m3b' }, on: { click: () => sessionCtrl.setCollapsed(true) } }, [MEETING_ICONS.collapse(d, 12)], d) : null,
+          isFinalizeFailed
+            ? h('button', { type: 'button', class: 'v5-m3b-ico-btn', title: '关闭', 'aria-label': '关闭', dataset: { action: 'close-failed-finalize-top' }, on: { click: () => sessionCtrl.closeIdlePanels() } }, [MEETING_ICONS.close(d, 13)], d)
+            : !isFinalizing
+              ? h('button', { type: 'button', class: 'v5-m3b-ico-btn', title: '收起为迷你胶囊', 'aria-label': '收起为迷你胶囊', dataset: { action: 'collapse-m3b' }, on: { click: () => sessionCtrl.setCollapsed(true) } }, [MEETING_ICONS.collapse(d, 12)], d)
+              : null,
         ], d),
       ], d),
       ...alerts,
-      buildAcousticTimeline(d, snap),
-      h('div', { class: 'v5-m3b-transport' }, [
-        h('div', { class: 'v5-m3b-tr-l' }, [
-          h('button', { type: 'button', class: 'v5-m3b-ghost-btn', disabled: isFinalizing, on: { click: () => sessionCtrl.setSheetOpen(true, 'import') } }, [MEETING_ICONS.upload(d, 12), h('span', { class: 'v5-m3b-hide-mob', text: '导入音频' }, [], d)], d),
-        ], d),
-        h('div', { class: 'v5-m3b-tr-center' }, [
-          h('button', { type: 'button', class: 'v5-m3b-dial-btn', disabled: isFinalizing, title: isPaused ? '继续录音' : '暂停录音', 'aria-label': isPaused ? '继续录音' : '暂停录音', dataset: { action: 'toggle-pause' }, on: { click: () => void sessionCtrl.togglePause() } }, [isPaused ? MEETING_ICONS.play(d, 12) : MEETING_ICONS.pause(d, 12)], d),
-          h('button', { type: 'button', class: 'v5-m3b-dial-btn is-star', disabled: isFinalizing, title: '标记重点时刻', 'aria-label': '标记重点', dataset: { action: 'add-bookmark' }, on: { click: () => void sessionCtrl.addBookmark('重点时刻', 'highlight') } }, [MEETING_ICONS.star(d, 14)], d),
-          h('button', { type: 'button', class: 'v5-m3b-end-pill', disabled: isFinalizing, dataset: { action: 'finalize-meeting' }, on: { click: () => void sessionCtrl.finalizeActiveSession() } }, [MEETING_ICONS.stop(d, 10), h('span', { text: isFinalizing ? '整理中…' : '结束并整理' }, [], d)], d),
-        ], d),
-        h('div', { class: 'v5-m3b-tr-r' }, [
-          h('button', { type: 'button', class: 'v5-m3b-bm-count-btn', title: '查看重点标记', text: `★ ${snap.bookmarks.length}`, on: { click: () => sessionCtrl.setSheetOpen(true, 'bookmarks') } }, [], d),
-        ], d),
-      ], d),
+      buildAcousticTimeline(d, snap, trackW),
+      transportRow,
     ], d)
   }
 
@@ -366,13 +499,16 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     if (!d) return null
     const centerIsland = d.getElementById?.('v5-shell-center-island') || null
     const snap = lastSnap
-    const showDock = isRepoContextActive() && snap.enabled !== false && (snap.phase !== 'idle' || Boolean(snap.recoverable))
+    const viewCtx = getViewContext(snap, d)
+    const showHere = viewCtx.isViewingOwner && (snap.phase !== 'idle' || Boolean(snap.recoverable))
+    const showScoped = viewCtx.isAwayWhileLive || viewCtx.isAwayWhileFinalizingOrDone
+    const showDock = snap.enabled !== false && (showHere || showScoped)
     if (!centerIsland || !showDock) {
       lastStructuralSig = ''
       if (dockHostEl) { dockHostEl.classList.add('hidden'); clearEl(dockHostEl) }
       return null
     }
-    const nextSig = computeStructuralSig(snap, discardConfirmArmed, dragOverActive)
+    const nextSig = computeStructuralSig(snap, discardConfirmArmed, dragOverActive, viewCtx)
     if (!force && dockHostEl && dockHostEl.parentNode === centerIsland && nextSig === lastStructuralSig) {
       updateLiveMetricsInPlace(snap)
       return dockHostEl
@@ -385,9 +521,31 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     dockHostEl.classList.remove('hidden')
     clearEl(dockHostEl)
 
+    if (viewCtx.isAwayWhileLive) {
+      dockHostEl.appendChild(buildScopedLiveIndicator(d, snap, viewCtx))
+      return dockHostEl
+    }
+    if (viewCtx.isAwayWhileFinalizingOrDone && snap.phase === 'finalizing') {
+      const failed = Boolean(snap.finalizeFailed)
+      const label = failed
+        ? `「${viewCtx.ownerTitle}」整理未完成：${snap.errorMessage || '请重试'}`
+        : `「${viewCtx.ownerTitle}」正在整理纪要…`
+      dockHostEl.appendChild(h('div', { class: 'v5-m3b-scoped-pill', role: failed ? 'alert' : 'status', dataset: { scopedOwnerProjectId: viewCtx.ownerPid } }, [
+        h('div', { class: 'v5-m3b-scoped-info' }, [
+          h('span', { class: `v5-m3b-sync-dot ${failed ? 'is-offline' : 'is-indigo'}` }, [], d),
+          h('span', { class: 'v5-m3b-scoped-label', text: label, title: label }, [], d),
+        ], d),
+        h('div', { class: 'v5-m3b-scoped-acts' }, [
+          failed ? h('button', { type: 'button', class: 'v5-m3b-recov-btn is-primary', dataset: { action: 'retry-finalize' }, text: '重试整理', on: { click: () => void sessionCtrl.retryFinalize() } }, [], d) : null,
+          failed ? h('button', { type: 'button', class: 'v5-m3b-recov-btn', dataset: { action: 'close-failed-finalize' }, text: '关闭', on: { click: () => sessionCtrl.closeIdlePanels() } }, [], d) : null,
+          !failed && onReturnToProject ? h('button', { type: 'button', class: 'v5-m3b-recov-btn', dataset: { action: 'scoped-return-project' }, text: '返回项目', on: { click: () => onReturnToProject(viewCtx.ownerPid) } }, [], d) : null,
+        ], d),
+      ], d))
+      return dockHostEl
+    }
     if (snap.phase === 'idle' && snap.recoverable) { dockHostEl.appendChild(buildRecoveryStrip(d, snap.recoverable)); return dockHostEl }
     if (snap.phase === 'completed' || snap.phase === 'handed_off') {
-      const card = buildCompletedCard(d, snap)
+      const card = buildCompletedCard(d, snap, viewCtx)
       if (card) dockHostEl.appendChild(card)
       return dockHostEl
     }
@@ -403,7 +561,7 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     if ((snap.phase === 'launcher' || snap.phase === 'importing') && !snap.sheetOpen) {
       dockHostEl.appendChild(buildLauncherDeck(d, snap))
     } else if (['recording', 'paused', 'finalizing'].includes(snap.phase)) {
-      dockHostEl.appendChild(buildActiveDeck(d, snap))
+      dockHostEl.appendChild(buildActiveDeck(d, snap, viewCtx.trackW))
     }
     return dockHostEl
   }
@@ -411,14 +569,26 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
   function onKeyDownCapture(e) {
     if (!e || e.key !== 'Escape' || isBlockingModalOpen(getDoc())) return
     const snap = lastSnap
-    if (snap.sheetOpen || ['launcher', 'completed', 'handed_off'].includes(snap.phase)) {
+    if (
+      snap.sheetOpen ||
+      ['launcher', 'completed', 'handed_off'].includes(snap.phase) ||
+      (snap.phase === 'finalizing' && snap.finalizeFailed)
+    ) {
       if (sessionCtrl.closeIdlePanels()) { e.preventDefault?.(); e.stopImmediatePropagation?.() }
     }
   }
 
+  function onViewportResize() {
+    if (destroyed) return
+    renderTrigger()
+    renderDock()
+  }
+
   function bindKeys() {
     const d = getDoc()
+    const w = getWin()
     if (!globalKeysBound && d?.addEventListener) { d.addEventListener('keydown', onKeyDownCapture, { capture: true }); globalKeysBound = true }
+    if (!resizeBound && w?.addEventListener) { w.addEventListener('resize', onViewportResize); resizeBound = true }
   }
 
   const unsub = sessionCtrl.subscribe((snap) => {
@@ -434,6 +604,7 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
       if (destroyed) return
       destroyed = true; unsub()
       if (globalKeysBound) { getDoc()?.removeEventListener?.('keydown', onKeyDownCapture, { capture: true }); globalKeysBound = false }
+      if (resizeBound) { getWin()?.removeEventListener?.('resize', onViewportResize); resizeBound = false }
       triggerBtnEl?.remove?.(); dockHostEl?.remove?.(); fileInputEl?.remove?.()
       triggerBtnEl = null; dockHostEl = null; fileInputEl = null
     },

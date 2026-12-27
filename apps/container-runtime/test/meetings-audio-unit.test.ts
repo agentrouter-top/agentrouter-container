@@ -290,4 +290,111 @@ describe('PR #103 · Meeting Capture Pure-Node Audio Engine, Stitcher & Protocol
     expect(silentRes.promptTokens).toBe(Math.round(84 + 60 * 12.9))
     expect(silentRes.completionTokens).toBe(0)
   })
+
+  it('R1 P1-2: rejects crafted WAV fmt forged byteRate/blockAlign, bad audioFormat, and float32 NaN silence spoofing', () => {
+    // 1. Forged huge byteRate (0xFFFFFFFF) attempting to shrink 10s WAV into 0ms
+    const forgedHugeByteRate = makePcmWav({ durationSec: 2, amplitude: 0.2 })
+    new DataView(forgedHugeByteRate.buffer).setUint32(28, 0xffffffff, true)
+    expect(parseWavHeader(forgedHugeByteRate)).toBeNull()
+    expect(() => validateAudioMagicBytes(forgedHugeByteRate)).toThrow(/文件格式校验失败/)
+
+    // 2. Forged tiny byteRate=1, blockAlign=1 attempting window-split DoS amplification
+    const forgedTiny = makePcmWav({ durationSec: 2, amplitude: 0.2 })
+    const tinyView = new DataView(forgedTiny.buffer)
+    tinyView.setUint32(28, 1, true)
+    tinyView.setUint16(32, 1, true)
+    expect(parseWavHeader(forgedTiny)).toBeNull()
+
+    // 3. audioFormat=3 (IEEE float) with non-32-bit sample depth -> rejected
+    const badFloat16 = makePcmWav({ durationSec: 1, amplitude: 0.2 })
+    new DataView(badFloat16.buffer).setUint16(20, 3, true)
+    expect(parseWavHeader(badFloat16)).toBeNull()
+
+    // 4. audioFormat=65534 with short 16-byte fmt chunk -> rejected
+    const badExtShort = makePcmWav({ durationSec: 1, amplitude: 0.2 })
+    new DataView(badExtShort.buffer).setUint16(20, 65534, true)
+    expect(parseWavHeader(badExtShort)).toBeNull()
+
+    // 5. Valid 40-byte WAVE_FORMAT_EXTENSIBLE with PCM SubFormat GUID -> accepted & normalized to format=1
+    const pcmData = new Uint8Array(3200)
+    const extWav = new Uint8Array(12 + 8 + 40 + 8 + pcmData.byteLength)
+    const ev = new DataView(extWav.buffer)
+    extWav.set([0x52, 0x49, 0x46, 0x46], 0)
+    ev.setUint32(4, extWav.byteLength - 8, true)
+    extWav.set([0x57, 0x41, 0x56, 0x45], 8)
+    extWav.set([0x66, 0x6d, 0x74, 0x20], 12)
+    ev.setUint32(16, 40, true)
+    ev.setUint16(20, 65534, true)
+    ev.setUint16(22, 1, true)
+    ev.setUint32(24, 16_000, true)
+    ev.setUint32(28, 32_000, true)
+    ev.setUint16(32, 2, true)
+    ev.setUint16(34, 16, true)
+    ev.setUint16(36, 22, true)
+    extWav.set(
+      [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+      44,
+    )
+    extWav.set([0x64, 0x61, 0x74, 0x61], 60)
+    ev.setUint32(64, pcmData.byteLength, true)
+    const parsedExt = parseWavHeader(extWav)
+    expect(parsedExt).toMatchObject({ audioFormat: 1, sampleRate: 16_000, blockAlign: 2, byteRate: 32_000 })
+
+    // 6. Float32 WAV containing NaN samples must NOT falsely trigger silent=true
+    const f32Header = buildRiffWavHeader({
+      dataBytes: 1600 * 4,
+      sampleRate: 16_000,
+      channels: 1,
+      bitsPerSample: 32,
+      audioFormat: 3,
+    })
+    const nanWav = new Uint8Array(44 + 1600 * 4)
+    nanWav.set(f32Header, 0)
+    const nv = new DataView(nanWav.buffer)
+    for (let i = 0; i < 1600; i += 1) nv.setFloat32(44 + i * 4, Number.NaN, true)
+    expect(computeWavPeakRms(nanWav)).toBeNull()
+    expect(isWavChunkSilent(nanWav)).toEqual({ silent: false, peakRms: null })
+  })
+
+  it('R1 P1-3: preserves bipartite speaker alignment across a 45s silent chunk without inventing phantom speakers', () => {
+    // Chunk 0 (0..45s spoken): both S01 & S02 speak in the 40..45s tail
+    const chunk0 = stitchChunkSegments({
+      chunkSeq: 0,
+      chunkOffsetMs: 0,
+      overlapMs: 0,
+      rawSegments: [
+        { id: 'c0_1', start: 40.2, end: 42.4, text: '第一期先保底交付核心平台。', speaker: 'S01' },
+        { id: 'c0_2', start: 42.6, end: 44.8, text: '收到，旧库迁移排除在外。', speaker: 'S02' },
+      ],
+      prevSegments: [],
+      speakerMap: {},
+    })
+
+    // Chunk 1 (45..90s): pure silence fast-skip (no segments!)
+    // Chunk 2 (90..135s): server prepends Chunk 0's 40..45s tail -> overlapSourceEndMs = 45_000!
+    // MOSS swaps local labels (S01 <-> S02) on Chunk 2!
+    const chunk2 = stitchChunkSegments({
+      chunkSeq: 2,
+      chunkOffsetMs: 90_000,
+      overlapMs: 5_000,
+      overlapSourceEndMs: 45_000,
+      rawSegments: [
+        { id: 'c2_0', start: 0.2, end: 2.4, text: '第一期先保底交付核心平台。', speaker: 'S02' },
+        { id: 'c2_1', start: 2.6, end: 4.8, text: '收到，旧库迁移排除在外。', speaker: 'S01' },
+        { id: 'c2_2', start: 5.2, end: 9.0, text: '收到，刚才停顿了一下，继续确认验收标准。', speaker: 'S01' },
+        { id: 'c2_3', start: 9.4, end: 13.0, text: '好的，验收标准按三级指标走。', speaker: 'S02' },
+      ],
+      prevSegments: chunk0.segments,
+      speakerMap: chunk0.speakerMap,
+    })
+
+    expect(chunk2.localToGlobalSpeaker.S02).toBe('S01')
+    expect(chunk2.localToGlobalSpeaker.S01).toBe('S02')
+    expect(Object.keys(chunk2.speakerMap).sort()).toEqual(['S01', 'S02'])
+    expect(chunk2.segments.length).toBe(2)
+    expect(chunk2.segments[0]?.speaker).toBe('S02')
+    expect(chunk2.segments[0]?.startSec).toBeCloseTo(90.2, 1)
+    expect(chunk2.segments[0]?.text).toBe('收到，刚才停顿了一下，继续确认验收标准。')
+    expect(chunk2.segments[1]?.speaker).toBe('S01')
+  })
 })

@@ -239,6 +239,8 @@ export interface StitchChunkInput {
   chunkSeq: number
   chunkOffsetMs: number
   overlapMs: number
+  /** Absolute end timestamp (ms) of the previous non-silent chunk supplying the overlap tail. */
+  overlapSourceEndMs?: number
   rawSegments: readonly AsrDiarizedSegment[]
   prevSegments: readonly MeetingSegment[]
   speakerMap: MeetingSpeakerMap
@@ -265,11 +267,21 @@ export function stitchChunkSegments(input: StitchChunkInput): StitchChunkResult 
   )
 
   const localToGlobal = new Map<string, string>()
+  const overlapWindowEndSec =
+    input.overlapSourceEndMs !== undefined && Number.isFinite(input.overlapSourceEndMs)
+      ? Math.max(0, input.overlapSourceEndMs / 1000)
+      : chunkOffsetSec
+  const isContiguousOverlap =
+    Math.abs(chunkOffsetSec - overlapWindowEndSec) <= TIME_MATCH_DRIFT_SEC
 
   if (overlapSec > 0 && input.prevSegments.length > 0 && localSpeakers.length > 0) {
-    const windowStartAbs = Math.max(0, chunkOffsetSec - overlapSec)
+    const windowStartAbs = Math.max(0, overlapWindowEndSec - overlapSec)
     const prevOverlapSegs = input.prevSegments
-      .filter((s) => s.endSec > windowStartAbs - TIME_MATCH_DRIFT_SEC)
+      .filter(
+        (s) =>
+          s.endSec > windowStartAbs - TIME_MATCH_DRIFT_SEC &&
+          s.startSec < overlapWindowEndSec + TIME_MATCH_DRIFT_SEC,
+      )
       .map((s) => ({
         globalSpeaker: s.speaker,
         localStart: Math.max(0, s.startSec - windowStartAbs),
@@ -355,8 +367,8 @@ export function stitchChunkSegments(input: StitchChunkInput): StitchChunkResult 
       continue
     }
 
-    // 2. Straddling segment: trim overlapping prefix against previous chunk's tail
-    if (overlapSec > 0 && raw.start < overlapSec && prevTailCombined) {
+    // 2. Straddling segment: trim overlapping prefix against previous chunk's tail only when contiguous
+    if (overlapSec > 0 && raw.start < overlapSec && isContiguousOverlap && prevTailCombined) {
       text = trimCjkSeamOverlap(prevTailCombined, text)
       if (!text) continue
     }
@@ -368,10 +380,14 @@ export function stitchChunkSegments(input: StitchChunkInput): StitchChunkResult 
 
     const absStartRaw = chunkOffsetSec + raw.start - overlapSec
     const absEndRaw = chunkOffsetSec + raw.end - overlapSec
+    const straddleFloor =
+      overlapSec > 0 && raw.start < overlapSec
+        ? isContiguousOverlap && prevLastSeg
+          ? Math.max(0, prevLastSeg.endSec)
+          : chunkOffsetSec
+        : 0
     const startSec = Math.max(
-      overlapSec > 0 && raw.start < overlapSec && prevLastSeg
-        ? Math.max(0, prevLastSeg.endSec)
-        : 0,
+      straddleFloor,
       Math.round(Math.max(0, absStartRaw) * 100) / 100,
     )
     const endSec = Math.max(startSec, Math.round(Math.max(0, absEndRaw) * 100) / 100)

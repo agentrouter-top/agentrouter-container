@@ -126,8 +126,9 @@ class MiniElement {
       return true
     }
     if (sel.startsWith('.')) {
-      const [clsPart = '', notPart] = sel.split(':not(.')
-      if (!this.classList.contains(clsPart.slice(1))) return false
+      const [clsChain = '', notPart] = sel.split(':not(.')
+      const reqClasses = clsChain.split('.').filter(Boolean)
+      if (!reqClasses.every((c) => this.classList.contains(c))) return false
       if (notPart) return !this.classList.contains(notPart.replace(/\)$/, ''))
       return true
     }
@@ -621,5 +622,161 @@ describe('V5 Meeting Capture M3-B UI — Zero-Jargon, Timeline Pins, Collapse, R
 
     uiCtrl.destroy()
     sessionCtrl.destroy()
+  })
+
+  it('Round-2 regressions: project/space scoping, cross-project SSE guard, finalize error recovery, pin spacing, mobile subbar mount, fullscreen CSS & Esc yield', async () => {
+    const dom = createFakeWorkspaceDom()
+    const streamHead = new MiniElement('header'); streamHead.id = 'v5-stream-island-head'
+    const streamHeadR = new MiniElement('div'); streamHeadR.className = 'v5-stream-head-r'
+    streamHead.appendChild(streamHeadR); dom.body.appendChild(streamHead)
+
+    const fakeApi = makeFakeMeetingsApi()
+    const fakeEngine = makeFakeAudioEngineFactory()
+    const returnedPids: string[] = []
+    state.activeSpace = 'repo'
+    state.previewProjectId = 'prj_a'
+    state.previewProject = { id: 'prj_a', title: '华东智慧园区' }
+    state.projects = [{ id: 'prj_a', title: '华东智慧园区' }, { id: 'prj_b', title: '三甲医院平台' }]
+
+    const sessionCtrl = createMeetingSessionController({ win: dom.win, doc: dom.doc, api: fakeApi, indexedDB: null, audioEngineFactory: fakeEngine.factory })
+    const uiCtrl = createMeetingUiController({ sessionCtrl, doc: dom.doc, win: dom.win, onReturnToProject: (pid: string) => returnedPids.push(pid) })
+    sessionCtrl.setProject('prj_a', '华东智慧园区'); uiCtrl.sync()
+
+    // P1 #5: Desktop -> #v5-stream-island-head; Mobile (<=1023px) -> #v5-shell-subbar-host before #v5-btn-artifacts-entry
+    expect(streamHeadR.querySelector('#v5-btn-meeting-entry')).not.toBeNull()
+    dom.win.innerWidth = 390; dom.win.emit('resize')
+    const mobBtn = dom.ribbonRight.querySelector('#v5-btn-meeting-entry')
+    expect(mobBtn).not.toBeNull()
+    expect(dom.ribbonRight.children.indexOf(mobBtn!)).toBeLessThan(dom.ribbonRight.children.indexOf(dom.artifactsBtn))
+    dom.win.innerWidth = 1440; dom.win.emit('resize')
+    expect(streamHeadR.querySelector('#v5-btn-meeting-entry')).not.toBeNull()
+
+    // Start recording in Project A & add 4 rapid bookmarks -> verify P1 #3 non-overlapping left% spacing
+    fakeApi.createMeetingSession.mockResolvedValueOnce({ session: { id: 'mtg_a', projectId: 'prj_a', title: 'A会', status: 'recording', chunkCount: 0, actualAudioSeconds: 0, speakerMap: {} } })
+    await sessionCtrl.startLiveRecording({ title: 'A会', projectTitle: '华东智慧园区' })
+    const eng = fakeEngine.instances[0] as { setElapsedMs: (ms: number) => void }
+    eng.setElapsedMs(2000)
+    for (let i = 0; i < 4; i += 1) await sessionCtrl.addBookmark(`重点${i}`, 'highlight')
+    const pinEls = dom.centerIsland.querySelectorAll('.v5-m3b-pin')
+    expect(pinEls.length).toBe(4)
+    const pinLefts = pinEls.map((el) => Number.parseFloat(el.style.left || '0'))
+    for (let i = 1; i < pinLefts.length; i += 1) expect(pinLefts[i]! - pinLefts[i - 1]!).toBeGreaterThan(4)
+
+    // P1 #4: Esc yields to #v5-acct-popover & .v5-u1-tooltip.is-open; fullscreen CSS has z-index 960
+    sessionCtrl.setSheetOpen(true, 'live')
+    const acctPop = new MiniElement('div'); acctPop.id = 'v5-acct-popover'; dom.body.appendChild(acctPop)
+    dom.doc.dispatchKeyDown('Escape'); expect(sessionCtrl.getSnapshot().sheetOpen).toBe(true)
+    acctPop.remove()
+    const u1Tip = new MiniElement('div'); u1Tip.className = 'v5-u1-tooltip is-open'; dom.body.appendChild(u1Tip)
+    dom.doc.dispatchKeyDown('Escape'); expect(sessionCtrl.getSnapshot().sheetOpen).toBe(true)
+    u1Tip.remove()
+    const cssSrc = await readFile(path.join(WEB_DIR, 'styles/features/v5-meetings/meeting.css'), 'utf8')
+    expect(cssSrc).toMatch(/body\.v5-canvas-fullscreen-mode\s+\.v5-m3b-anchor\s*\{[^}]*position:\s*fixed[^}]*z-index:\s*960/)
+
+    // P1 #1: Switch preview to Project B while recording Project A -> scoped pill only, NO deck masquerading as Project B
+    state.previewProjectId = 'prj_b'; state.previewProject = { id: 'prj_b', title: '三甲医院平台' }
+    sessionCtrl.setProject('prj_b', '三甲医院平台'); uiCtrl.sync()
+    expect(dom.centerIsland.querySelector('.v5-m3b-deck')).toBeNull()
+    expect(dom.centerIsland.querySelector('.v5-m3b-scoped-pill')).not.toBeNull()
+    expect(dom.centerIsland.textContent).toContain('华东智慧园区')
+    expect(streamHeadR.querySelector('#v5-btn-meeting-entry')!.classList.contains('is-live')).toBe(false)
+
+    // Switch Repo -> Personal while recording -> scoped pill stays visible with live pause/finalize/return controls
+    state.activeSpace = 'personal'; uiCtrl.sync()
+    expect(dom.centerIsland.querySelector('.v5-m3b-scoped-pill')).not.toBeNull()
+    dom.centerIsland.querySelector('[data-action="scoped-return-project"]')!.click()
+    expect(returnedPids).toEqual(['prj_a'])
+
+    // Return to Project A & simulate P1 #2 finalize 500 -> inline error + Retry + Close + Esc dismiss
+    state.activeSpace = 'repo'; state.previewProjectId = 'prj_a'; state.previewProject = { id: 'prj_a', title: '华东智慧园区' }
+    sessionCtrl.setProject('prj_a', '华东智慧园区'); uiCtrl.sync()
+    fakeApi.finalizeMeetingSession.mockRejectedValueOnce(Object.assign(new Error('Server exploded'), { status: 500 }))
+    await sessionCtrl.finalizeActiveSession()
+    expect(sessionCtrl.getSnapshot().finalizeFailed).toBe(true)
+    expect(dom.centerIsland.textContent).toContain('Server exploded')
+    expect(dom.centerIsland.querySelector('[data-action="retry-finalize"]')).not.toBeNull()
+    expect(dom.centerIsland.querySelector('[data-action="close-failed-finalize"]')).not.toBeNull()
+    dom.doc.dispatchKeyDown('Escape')
+    expect(sessionCtrl.getSnapshot().phase).toBe('idle')
+
+    // P1 #1: Project A finalizing -> switch to Project B resets cleanly & cross-project SSE is rejected
+    fakeApi.createMeetingSession.mockResolvedValueOnce({ session: { id: 'mtg_imp_a', projectId: 'prj_a', title: '导入A', status: 'uploading', chunkCount: 0, actualAudioSeconds: 0, speakerMap: {} } })
+    await sessionCtrl.importAudioFile({ name: 'a.m4a', size: 1024, type: 'audio/mp4', arrayBuffer: async () => new Uint8Array(8).buffer })
+    expect(sessionCtrl.getSnapshot().phase).toBe('finalizing')
+    state.previewProjectId = 'prj_b'; state.previewProject = { id: 'prj_b', title: '三甲医院平台' }
+    sessionCtrl.setProject('prj_b', '三甲医院平台'); uiCtrl.sync()
+    expect(sessionCtrl.getSnapshot().phase).toBe('idle')
+    expect(sessionCtrl.getSnapshot().session).toBeNull()
+    sessionCtrl.handleSseSessionFinalized({ projectId: 'prj_a', sessionId: 'mtg_imp_a', transcriptFileId: 'fil_a', status: 'completed' })
+    expect(sessionCtrl.getSnapshot().phase).toBe('idle')
+    expect(sessionCtrl.getSnapshot().finalizedInfo).toBeNull()
+
+    uiCtrl.destroy(); sessionCtrl.destroy()
+  })
+
+  it('Round-2 P1 #6: AudioWorklet pause/stop drains async tail PCM and decays stale latestRms so >10s silence alert fires', async () => {
+    const chunks: Array<{ seq: number; durationMs: number; offsetMs: number }> = []
+    let silenceWarned = 0
+    const tailSamples = new Float32Array(16_000).fill(0.15) // 1s buffered tail inside worklet
+    class FakeWorkletNode {
+      port: { onmessage: ((ev: { data: Record<string, unknown> }) => void) | null; postMessage: (msg: { type: string }) => void }
+      constructor() {
+        this.port = {
+          onmessage: null,
+          postMessage: (msg) => {
+            if (msg.type === 'pause' || msg.type === 'stop') {
+              setTimeout(() => {
+                this.port.onmessage?.({ data: { type: 'pcm', samples: tailSamples.slice() } })
+                this.port.onmessage?.({ data: { type: 'flushed', reason: msg.type } })
+              }, 10)
+            }
+          },
+        }
+      }
+      connect = vi.fn(); disconnect = vi.fn()
+    }
+    const fakeCtx = {
+      sampleRate: 16_000, state: 'running', destination: {},
+      audioWorklet: { addModule: vi.fn(async () => {}) },
+      resume: vi.fn(async () => {}), close: vi.fn(async () => {}),
+      createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+      createAnalyser: () => ({ fftSize: 256, smoothingTimeConstant: 0.55, getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0), disconnect: vi.fn() }),
+      createGain: () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }),
+    }
+    const fakeTrack = { readyState: 'live', muted: false, stop: vi.fn(), onended: null }
+    const fakeWin = {
+      AudioContext: function FakeAudioContext() { return fakeCtx },
+      AudioWorkletNode: FakeWorkletNode,
+      navigator: { mediaDevices: { getUserMedia: vi.fn(async () => ({ getAudioTracks: () => [fakeTrack], getTracks: () => [fakeTrack] })) } },
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }
+
+    vi.useFakeTimers()
+    const eng = createMeetingAudioEngine({
+      win: fakeWin, doc: { hidden: false, addEventListener: vi.fn(), removeEventListener: vi.fn() },
+      chunkDurationSec: 45, silenceAlertSeconds: 5,
+      onChunkReady: (c: { seq: number; durationMs: number; offsetMs: number }) => { chunks.push(c) },
+      onSilenceWarning: () => { silenceWarned += 1 },
+    })
+    await eng.start()
+    // Speech frame sets latestRms > 0.1, then mic goes completely silent (no more pcm frames) -> latestRms decays after 300ms & alert fires at 5s
+    eng.ingestPcmFrame(new Float32Array(1600).fill(0.2))
+    await vi.advanceTimersByTimeAsync(5600)
+    expect(silenceWarned).toBe(1)
+
+    // pause() awaits async worklet tail PCM before flipping state & flushing
+    const pauseP = eng.pause()
+    await vi.advanceTimersByTimeAsync(25)
+    await pauseP
+    expect(chunks.length).toBe(1)
+    expect(chunks[0]!.durationMs).toBeGreaterThanOrEqual(1090) // 100ms speech + 1000ms drained worklet tail!
+
+    // resume() then stop() also drains async worklet tail before teardown
+    await eng.resume()
+    const stopP = eng.stop()
+    await vi.advanceTimersByTimeAsync(25)
+    await stopP
+    expect(chunks.length).toBe(2)
+    expect(chunks[1]!.durationMs).toBe(1000)
   })
 })

@@ -259,6 +259,7 @@ export async function tryRouteProjectMeetings(
     const result = await store.meetings.createImportPresign(projectId, sessionId, access, body, {
       sessionSecret: config.sessionSecret,
       expiresInSeconds: config.storage.s3?.presignExpiresSeconds,
+      maxProjectStorageBytes: config.maxProjectStorageBytes,
     })
     sendJson(res, 200, result)
     return true
@@ -271,6 +272,7 @@ export async function tryRouteProjectMeetings(
     const body = await readJsonBody(req, 64 * 1024)
     const result = await store.meetings.completeImportPresign(projectId, sessionId, access, body, {
       sessionSecret: config.sessionSecret,
+      maxProjectStorageBytes: config.maxProjectStorageBytes,
     })
     await store.recordProjectTrafficAsync(projectId, { fileBytesIn: result.chunk.bytes })
     sendJson(res, 201, {

@@ -359,6 +359,68 @@ export function mapMeetingBookmark(row: Record<string, unknown>): MeetingBookmar
 }
 
 /**
+ * Computes total active project storage usage including active `sandbox_files` AND
+ * unpurged non-cancelled `meeting_audio_chunks` so raw audio chunks cannot bypass
+ * `maxProjectStorageBytes`.
+ */
+export async function getProjectTotalUsedBytes(
+  queryable: {
+    query: (
+      sql: string,
+      params?: unknown[],
+    ) => Promise<{ rows: Array<Record<string, unknown>> }>
+  },
+  projectId: string,
+): Promise<number> {
+  const res = await queryable.query(
+    `SELECT
+       COALESCE(
+         (SELECT SUM(bytes) FROM sandbox_files
+          WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL),
+         0
+       )::bigint
+       +
+       COALESCE(
+         (SELECT SUM(c.bytes)
+          FROM meeting_audio_chunks c
+          INNER JOIN meeting_sessions s ON s.id = c.session_id
+          WHERE c.project_id = $1
+            AND s.status <> 'cancelled'
+            AND s.raw_chunks_purged_at IS NULL),
+         0
+       )::bigint AS total_bytes`,
+    [projectId],
+  )
+  return Number(res.rows[0]?.total_bytes ?? 0)
+}
+
+/**
+ * Validates that a caller-supplied `targetDeliverableFileId` exists and belongs strictly
+ * to the caller's `projectId` (zero cross-tenant existence oracle, zero PG FK 500).
+ */
+export async function assertValidTargetDeliverableFileId(
+  queryable: {
+    query: (
+      sql: string,
+      params?: unknown[],
+    ) => Promise<{ rows: Array<Record<string, unknown>> }>
+  },
+  projectId: string,
+  fileId: string | null | undefined,
+): Promise<string | null> {
+  if (!fileId) return null
+  const res = await queryable.query(
+    `SELECT id FROM sandbox_files
+     WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL`,
+    [fileId, projectId],
+  )
+  if (!res.rows[0]) {
+    throw new HttpError(404, 'file_not_found', `Target deliverable file not found: ${fileId}`)
+  }
+  return String(res.rows[0].id)
+}
+
+/**
  * Strictly non-PII operational telemetry logger: emits ONLY safe scalar metrics/IDs.
  * NEVER logs transcript prose, bookmark notes, filenames, API keys, or upstream URLs.
  */

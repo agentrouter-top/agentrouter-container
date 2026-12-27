@@ -27,6 +27,7 @@
 }
 .v5-m3b-anchor.hidden { display: none !important; }
 .v5-m3b-anchor > * { pointer-events: auto; }
+body.v5-canvas-fullscreen-mode .v5-m3b-anchor { position: fixed; z-index: 960; }
 
 /* ---- 3. Breathing REC Dot, Float32 4-Bar Mic Meter & Calm Status Whisper ---- */
 .v5-m3b-rec-dot {
@@ -115,8 +116,6 @@
   display: inline-flex; align-items: center; gap: 2px; cursor: pointer; color: #5B4D96;
   font-family: var(--v5-font-mono, var(--font-mono)); font-size: 9.2px; font-weight: 700; white-space: nowrap;
 }
-.v5-m3b-pin.is-edge-right { transform: translateX(-86%); }
-.v5-m3b-pin.is-edge-left { transform: translateX(-14%); }
 .v5-m3b-pin:hover { color: #3D3073; }
 .v5-m3b-pin-star { font-size: 9.5px; line-height: 1; color: #5B4D96; }
 .v5-m3b-pin.is-latest .v5-m3b-pin-star { color: #3D7A8A; }
@@ -132,6 +131,7 @@
 
 /* ---- 6. Tactile Sculpted Hardware Transport Row & Collapsed Jewel Pill ---- */
 .v5-m3b-transport { padding: 12px 18px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.v5-m3b-transport.is-error-actions { justify-content: flex-end; gap: 8px; }
 .v5-m3b-tr-l, .v5-m3b-tr-center, .v5-m3b-tr-r { display: inline-flex; align-items: center; gap: 8px; }
 .v5-m3b-ghost-btn {
   appearance: none; border: 0; background: transparent; height: 30px; padding: 0 8px; border-radius: 7px;
@@ -169,6 +169,18 @@
 }
 .v5-m3b-jewel-pill:hover { border-color: #5B4D96; transform: translateY(-1px); }
 .v5-m3b-jewel-time { font-family: var(--v5-font-mono, var(--font-mono)); font-variant-numeric: tabular-nums; font-size: 12.4px; font-weight: 660; }
+
+.v5-m3b-scoped-pill {
+  max-width: 100%; background: #FFFFFF; border: 1px solid rgba(43, 37, 66, 0.11); border-left: 3px solid #5B4D96;
+  border-radius: 14px; box-shadow: 0 12px 32px rgba(21, 19, 32, 0.10), 0 2px 6px rgba(21, 19, 32, 0.05);
+  padding: 9px 13px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.v5-m3b-scoped-info { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.v5-m3b-scoped-label {
+  font-size: 11.8px; font-weight: 610; color: #2B2542; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; max-width: 240px;
+}
+.v5-m3b-scoped-acts { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
 /* ---- 7. Clean Expandable Paper Sheet (Hairline Dividers ONLY, ZERO Nested Boxes) ---- */
 .v5-m3b-sheet {
@@ -255,7 +267,9 @@
 @media (max-width: 1160px) { .v5-m3b-entry-label { display: none; } }
 @media (max-width: 720px) {
   .v5-m3b-anchor { position: fixed; left: 10px; right: 10px; bottom: 12px; transform: none; max-width: none; z-index: 120; }
-  .v5-m3b-deck, .v5-m3b-deck.is-idle, .v5-m3b-sheet, .v5-m3b-recovery, .v5-m3b-complete { width: 100%; }
+  body.v5-canvas-fullscreen-mode .v5-m3b-anchor { z-index: 960; }
+  .v5-m3b-deck, .v5-m3b-deck.is-idle, .v5-m3b-sheet, .v5-m3b-recovery, .v5-m3b-complete, .v5-m3b-scoped-pill { width: 100%; }
+  .v5-m3b-scoped-label { max-width: 180px; }
   .v5-m3b-top { padding: 11px 14px 8px; }
   .v5-m3b-timeline-box { margin: 0 14px; }
   .v5-m3b-transport { padding: 10px 14px 12px; }

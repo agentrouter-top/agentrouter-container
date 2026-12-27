@@ -112,6 +112,7 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
            WHERE id = $1`,
           [r.session_id],
         )
+        await releaseLeaseIfSessionIdle(String(r.session_id))
       } else {
         const delaySec =
           RETRY_BACKOFF_SECONDS[Math.min(attempts, RETRY_BACKOFF_SECONDS.length - 1)] ?? 30
@@ -128,24 +129,64 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
     return reclaimed
   }
 
+  async function releaseLeaseIfSessionIdle(sessionId: string): Promise<void> {
+    const activeRes = await pool.query(
+      `SELECT 1 FROM meeting_audio_chunks
+       WHERE session_id = $1 AND status IN ('queued', 'transcribing')
+       LIMIT 1`,
+      [sessionId],
+    )
+    if (activeRes.rows.length > 0) return
+    const existingRes = await pool.query(
+      `SELECT project_id, lane_lease_dispatch_id
+       FROM meeting_sessions
+       WHERE id = $1 AND lane_lease_dispatch_id IS NOT NULL`,
+      [sessionId],
+    )
+    const row = existingRes.rows[0]
+    if (!row?.lane_lease_dispatch_id) return
+    await pool.query(
+      `UPDATE meeting_sessions
+       SET lane_lease_dispatch_id = NULL, updated_at = NOW()
+       WHERE id = $1`,
+      [sessionId],
+    )
+    await store
+      .releaseWorkerDispatchLease(String(row.project_id), String(row.lane_lease_dispatch_id))
+      .catch(() => {})
+  }
+
   async function pauseSessionAsr(
     sessionId: string,
+    projectId: string,
     chunkId: string,
     reason: MeetingAsrPauseReason,
+    dispatchIdHint?: string | null,
   ): Promise<void> {
     await pool.query(
       `UPDATE meeting_audio_chunks
        SET status = 'uploaded', locked_by = NULL, locked_at = NULL, updated_at = NOW()
-       WHERE id = $1`,
-      [chunkId],
+       WHERE session_id = $1 AND (id = $2 OR status = 'queued')`,
+      [sessionId, chunkId],
     )
+    const existingRes = await pool.query(
+      `SELECT lane_lease_dispatch_id FROM meeting_sessions WHERE id = $1`,
+      [sessionId],
+    )
+    const dispatchId =
+      existingRes.rows[0]?.lane_lease_dispatch_id
+        ? String(existingRes.rows[0].lane_lease_dispatch_id)
+        : dispatchIdHint || `mtg:${sessionId}`
     const sRes = await pool.query(
       `UPDATE meeting_sessions
-       SET asr_paused_reason = $2, updated_at = NOW()
+       SET asr_paused_reason = $2,
+           lane_lease_dispatch_id = NULL,
+           updated_at = NOW()
        WHERE id = $1
        RETURNING *`,
       [sessionId, reason],
     )
+    await store.releaseWorkerDispatchLease(projectId, dispatchId).catch(() => {})
     if (sRes.rows[0]) {
       store.meetings.emitSessionUpdated(mapMeetingSessionSummary(sRes.rows[0]))
     }
@@ -160,9 +201,12 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
     const charged = Number(sessionRow.charged_credits ?? 0)
     const ceiling = Number(sessionRow.budget_ceiling_credits ?? 1500)
     const effectiveLane = resolveLane()
+    const dispatchId = sessionRow.lane_lease_dispatch_id
+      ? String(sessionRow.lane_lease_dispatch_id)
+      : `mtg:${sessionId}`
 
     if (charged >= ceiling) {
-      await pauseSessionAsr(sessionId, chunkId, 'budget_ceiling')
+      await pauseSessionAsr(sessionId, projectId, chunkId, 'budget_ceiling', dispatchId)
       logMeetingTelemetry('meeting_asr_paused', {
         projectId,
         sessionId,
@@ -173,7 +217,6 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
       return { allowed: false, effectiveLane }
     }
 
-    const dispatchId = `mtg:${sessionId}`
     const lease = await store.acquireWorkerDispatchLease(projectId, {
       dispatchId,
       lane: effectiveLane,
@@ -181,10 +224,15 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
       estimatedTokens: 30_000,
       leaseTtlSeconds: 900,
     })
-    if (!lease.admitted && lease.reason !== 'manual_release_mode') {
+    const leaseDenied =
+      lease.reason !== 'manual_release_mode' &&
+      (!lease.admitted || lease.decision?.allowed === false)
+    if (leaseDenied) {
       const pauseReason: MeetingAsrPauseReason =
-        lease.workerQuotaState === 'exhausted' ? 'quota_exhausted' : 'reserve_only'
-      await pauseSessionAsr(sessionId, chunkId, pauseReason)
+        lease.workerQuotaState === 'exhausted' || lease.decision?.state === 'exhausted'
+          ? 'quota_exhausted'
+          : 'reserve_only'
+      await pauseSessionAsr(sessionId, projectId, chunkId, pauseReason, dispatchId)
       logMeetingTelemetry('meeting_asr_paused', {
         projectId,
         sessionId,
@@ -500,6 +548,7 @@ export function startMeetingWorker(options: MeetingWorkerOptions): MeetingWorker
         if (sUpd.rows[0]) {
           store.meetings.emitSessionUpdated(mapMeetingSessionSummary(sUpd.rows[0]))
         }
+        await releaseLeaseIfSessionIdle(sessionId)
       } else {
         const delaySec =
           RETRY_BACKOFF_SECONDS[Math.min(attempts - 1, RETRY_BACKOFF_SECONDS.length - 1)] ?? 30

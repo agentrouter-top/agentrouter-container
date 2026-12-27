@@ -22,6 +22,7 @@ import {
   validateAudioMagicBytes,
 } from './audio-magic.ts'
 import {
+  getProjectTotalUsedBytes,
   logMeetingTelemetry,
   mapMeetingBookmark,
   mapMeetingChunkSummary,
@@ -43,6 +44,7 @@ export interface MeetingIngestHost {
   loadSessionDetail(projectId: string, sessionId: string): Promise<MeetingSessionDetail | null>
   emitSessionUpdated(session: MeetingSessionSummary): void
   emitChunkTranscribed(payload: MeetingSseChunkTranscribedPayload): void
+  releaseWorkerDispatchLease(projectId: string, dispatchId: string): Promise<void>
   nudgeWorker(): void
 }
 
@@ -186,38 +188,38 @@ export async function ingestMeetingChunk(
 
   const maxStorage = Number(input.maxProjectStorageBytes ?? 0)
   if (Number.isFinite(maxStorage) && maxStorage > 0) {
-    const usedRes = await ctx.pool.query(
-      `SELECT COALESCE(SUM(bytes), 0)::bigint AS total_bytes
-       FROM sandbox_files
-       WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL`,
-      [project.id],
-    )
-    if (Number(usedRes.rows[0]?.total_bytes ?? 0) + input.bytes.byteLength > maxStorage) {
+    const usedBytes = await getProjectTotalUsedBytes(ctx.pool, project.id)
+    if (usedBytes + input.bytes.byteLength > maxStorage) {
       throw new HttpError(413, 'project_storage_quota_exceeded', '项目存储空间已达到上限')
     }
   }
 
+  const chunkId = `mck_${randomUUID().replace(/-/g, '').slice(0, 12)}`
   const stored = await ctx.storage.writeMeetingChunk({
     subject: project.subject,
     projectId: project.id,
     sessionId,
     seq,
     ext: magic.ext,
+    chunkId,
     data: input.bytes,
     expectedSha256: actualSha256,
     contentType: magic.mimeType,
   })
 
-  const chunkId = `mck_${randomUUID().replace(/-/g, '').slice(0, 12)}`
   let txOutcome: {
     chunk: MeetingChunkSummary
     session: MeetingSessionSummary
     deduplicated: boolean
     shouldNudge: boolean
+    releaseLeaseDispatchId: string | null
   }
 
   try {
     txOutcome = await withTransaction(ctx.pool, async (client) => {
+      if (Number.isFinite(maxStorage) && maxStorage > 0) {
+        await client.query(`SELECT id FROM projects WHERE id = $1 FOR UPDATE`, [project.id])
+      }
       const sRes = await client.query(
         `SELECT * FROM meeting_sessions WHERE id = $1 AND project_id = $2 FOR UPDATE`,
         [sessionId, project.id],
@@ -225,6 +227,18 @@ export async function ingestMeetingChunk(
       const sRow = sRes.rows[0]
       if (!sRow) {
         throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
+      }
+      const lockedStatus = String(sRow.status)
+      if (
+        lockedStatus === 'cancelled' ||
+        lockedStatus === 'completed' ||
+        lockedStatus === 'handed_off'
+      ) {
+        throw new HttpError(
+          409,
+          'meeting_closed',
+          `Meeting session ${sessionId} is ${lockedStatus} and no longer accepts audio chunks`,
+        )
       }
 
       const dupRes = await client.query(
@@ -243,6 +257,7 @@ export async function ingestMeetingChunk(
             session: mapMeetingSessionSummary(sRow),
             deduplicated: true,
             shouldNudge: false,
+            releaseLeaseDispatchId: null,
           }
         }
         throw new HttpError(
@@ -250,6 +265,13 @@ export async function ingestMeetingChunk(
           'chunk_conflict',
           `Chunk seq=${seq} already exists with different payload or idempotency key`,
         )
+      }
+
+      if (Number.isFinite(maxStorage) && maxStorage > 0) {
+        const usedInsideTx = await getProjectTotalUsedBytes(client, project.id)
+        if (usedInsideTx + stored.bytes > maxStorage) {
+          throw new HttpError(413, 'project_storage_quota_exceeded', '项目存储空间已达到上限')
+        }
       }
 
       const prevDurSec = Number(sRow.actual_audio_seconds ?? 0)
@@ -310,10 +332,14 @@ export async function ingestMeetingChunk(
         ],
       )
 
-      const nextPausedReason =
-        !sRow.asr_paused_reason && budgetExhausted
-          ? 'budget_ceiling'
-          : (sRow.asr_paused_reason ?? null)
+      const newlyPausedForBudget = !sRow.asr_paused_reason && budgetExhausted
+      const nextPausedReason = newlyPausedForBudget
+        ? 'budget_ceiling'
+        : (sRow.asr_paused_reason ?? null)
+      const releaseLeaseDispatchId =
+        newlyPausedForBudget && sRow.lane_lease_dispatch_id
+          ? String(sRow.lane_lease_dispatch_id)
+          : null
 
       const updSession = await client.query(
         `UPDATE meeting_sessions
@@ -321,6 +347,7 @@ export async function ingestMeetingChunk(
              transcribed_chunk_count = transcribed_chunk_count + $2,
              actual_audio_seconds = actual_audio_seconds + $3,
              asr_paused_reason = $4,
+             lane_lease_dispatch_id = CASE WHEN $6 THEN NULL ELSE lane_lease_dispatch_id END,
              source_mime_type = COALESCE(source_mime_type, $5),
              updated_at = NOW()
          WHERE id = $1
@@ -331,6 +358,7 @@ export async function ingestMeetingChunk(
           resolvedDurationMs / 1000,
           nextPausedReason,
           magic.mimeType,
+          newlyPausedForBudget,
         ],
       )
 
@@ -339,6 +367,7 @@ export async function ingestMeetingChunk(
         session: mapMeetingSessionSummary(updSession.rows[0]!),
         deduplicated: false,
         shouldNudge: chunkStatus === 'queued',
+        releaseLeaseDispatchId,
       }
     })
   } catch (err) {
@@ -346,7 +375,16 @@ export async function ingestMeetingChunk(
     throw err
   }
 
-  if (!txOutcome.deduplicated) {
+  if (txOutcome.releaseLeaseDispatchId) {
+    await host
+      .releaseWorkerDispatchLease(project.id, txOutcome.releaseLeaseDispatchId)
+      .catch(() => {})
+  }
+
+  if (txOutcome.deduplicated) {
+    // Delete our speculative duplicate blob while keeping the committed chunk intact
+    await ctx.storage.deleteStoredFile(stored.storageRelPath).catch(() => {})
+  } else {
     host.emitSessionUpdated(txOutcome.session)
     if (txOutcome.chunk.isSilent) {
       host.emitChunkTranscribed({
@@ -387,7 +425,7 @@ export async function createMeetingImportPresign(
   sessionId: string,
   expectedAccess: string | ProjectAccessContext,
   rawBody: unknown,
-  options: { sessionSecret: string; expiresInSeconds?: number },
+  options: { sessionSecret: string; expiresInSeconds?: number; maxProjectStorageBytes?: number },
 ): Promise<{
   uploadToken: string
   uploadUrl: string
@@ -416,6 +454,13 @@ export async function createMeetingImportPresign(
       `Import file exceeds maximum size (${cfg.fileImport.maxFileBytes} bytes)`,
     )
   }
+  const maxStorage = Number(options.maxProjectStorageBytes ?? 0)
+  if (Number.isFinite(maxStorage) && maxStorage > 0) {
+    const usedBytes = await getProjectTotalUsedBytes(ctx.pool, project.id)
+    if (usedBytes + body.bytes > maxStorage) {
+      throw new HttpError(413, 'project_storage_quota_exceeded', '项目存储空间已达到上限')
+    }
+  }
 
   const sRes = await ctx.pool.query(
     `SELECT status FROM meeting_sessions WHERE id = $1 AND project_id = $2`,
@@ -439,12 +484,14 @@ export async function createMeetingImportPresign(
   }
 
   const mimeType = body.mimeType || 'application/octet-stream'
+  const presignUploadId = `imp_${randomUUID().replace(/-/g, '').slice(0, 12)}`
   const presigned = await ctx.storage.createPresignedMeetingChunkPutUrl({
     subject: project.subject,
     projectId: project.id,
     sessionId,
     seq: 0,
     ext,
+    chunkId: presignUploadId,
     contentType: mimeType,
     contentLength: body.bytes,
     expiresInSeconds: options.expiresInSeconds,
@@ -485,7 +532,7 @@ export async function completeMeetingImportPresign(
   sessionId: string,
   expectedAccess: string | ProjectAccessContext,
   rawBody: unknown,
-  options: { sessionSecret: string },
+  options: { sessionSecret: string; maxProjectStorageBytes?: number },
 ): Promise<{ chunk: MeetingChunkSummary; session: MeetingSessionDetail }> {
   const { ctx } = host
   await ensureMeetingsSchema(ctx.pool)
@@ -500,6 +547,22 @@ export async function completeMeetingImportPresign(
     throw new HttpError(403, 'invalid_upload_token', 'Upload token does not match this meeting session')
   }
 
+  // Fast state pre-check before reading object bytes (also strictly re-verified inside FOR UPDATE)
+  const preStatusRes = await ctx.pool.query(
+    `SELECT status FROM meeting_sessions WHERE id = $1 AND project_id = $2`,
+    [sessionId, project.id],
+  )
+  if (!preStatusRes.rows[0]) {
+    throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
+  }
+  if (String(preStatusRes.rows[0].status) !== 'uploading') {
+    throw new HttpError(
+      409,
+      'invalid_meeting_state',
+      `Meeting session ${sessionId} is ${String(preStatusRes.rows[0].status)} and cannot complete presigned import`,
+    )
+  }
+
   const head = await ctx.storage.headStoredFile(claims.key)
   if (!head || head.bytes <= 0) {
     throw new HttpError(404, 'uploaded_object_missing', 'Uploaded audio object not found in storage')
@@ -508,6 +571,14 @@ export async function completeMeetingImportPresign(
   if (head.bytes > cfg.fileImport.maxFileBytes) {
     await ctx.storage.deleteStoredFile(claims.key).catch(() => {})
     throw new HttpError(413, 'payload_too_large', 'Uploaded object exceeds maximum allowed size')
+  }
+  const maxStorage = Number(options.maxProjectStorageBytes ?? 0)
+  if (Number.isFinite(maxStorage) && maxStorage > 0) {
+    const usedBytes = await getProjectTotalUsedBytes(ctx.pool, project.id)
+    if (usedBytes + head.bytes > maxStorage) {
+      await ctx.storage.deleteStoredFile(claims.key).catch(() => {})
+      throw new HttpError(413, 'project_storage_quota_exceeded', '项目存储空间已达到上限')
+    }
   }
 
   const fileBytes = await ctx.storage.readStoredFile(claims.key)
@@ -520,8 +591,15 @@ export async function completeMeetingImportPresign(
   }
 
   const sha256 = createHash('sha256').update(fileBytes).digest('hex')
-  const expectedSha = body.sha256 ?? claims.expectedSha256
-  if (expectedSha && expectedSha.toLowerCase() !== sha256) {
+  if (claims.expectedSha256 && claims.expectedSha256.trim().toLowerCase() !== sha256) {
+    await ctx.storage.deleteStoredFile(claims.key).catch(() => {})
+    throw new HttpError(
+      400,
+      'sha256_mismatch',
+      'Uploaded file SHA-256 does not match signed presign digest',
+    )
+  }
+  if (body.sha256 && body.sha256.trim().toLowerCase() !== sha256) {
     await ctx.storage.deleteStoredFile(claims.key).catch(() => {})
     throw new HttpError(400, 'sha256_mismatch', 'Uploaded file SHA-256 verification failed')
   }
@@ -530,65 +608,114 @@ export async function completeMeetingImportPresign(
     magic.wavInfo?.durationMs && magic.wavInfo.durationMs > 0
       ? magic.wavInfo.durationMs
       : Math.max(0, body.durationMs ?? claims.durationMs ?? 0)
+  if (
+    magic.format !== 'wav' &&
+    durationMs > cfg.fileImport.maxDurationSecWithoutFfmpeg * 1000
+  ) {
+    await ctx.storage.deleteStoredFile(claims.key).catch(() => {})
+    throw new HttpError(
+      400,
+      'audio_duration_exceeded',
+      `单次导入压缩音频最长 ${Math.round(cfg.fileImport.maxDurationSecWithoutFfmpeg / 60)} 分钟，超长录音请拆分为两段导入`,
+      { maxDurationSec: cfg.fileImport.maxDurationSecWithoutFfmpeg },
+    )
+  }
+  if (durationMs / 1000 > cfg.liveCapture.maxSessionDurationSec + 60) {
+    await ctx.storage.deleteStoredFile(claims.key).catch(() => {})
+    throw new HttpError(
+      400,
+      'session_duration_limit_exceeded',
+      `单场会议录音最长 ${Math.round(cfg.liveCapture.maxSessionDurationSec / 60)} 分钟`,
+      { maxSessionDurationSec: cfg.liveCapture.maxSessionDurationSec },
+    )
+  }
+
   const idemKey = body.idempotencyKey?.trim() || `import:${sessionId}:0:${sha256.slice(0, 16)}`
   const chunkId = `mck_${randomUUID().replace(/-/g, '').slice(0, 12)}`
 
-  const chunk = await withTransaction(ctx.pool, async (client) => {
-    const sRes = await client.query(
-      `SELECT * FROM meeting_sessions WHERE id = $1 AND project_id = $2 FOR UPDATE`,
-      [sessionId, project.id],
-    )
-    const sRow = sRes.rows[0]
-    if (!sRow) {
-      throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
+  let chunk: MeetingChunkSummary
+  try {
+    chunk = await withTransaction(ctx.pool, async (client) => {
+      if (Number.isFinite(maxStorage) && maxStorage > 0) {
+        await client.query(`SELECT id FROM projects WHERE id = $1 FOR UPDATE`, [project.id])
+      }
+      const sRes = await client.query(
+        `SELECT * FROM meeting_sessions WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+        [sessionId, project.id],
+      )
+      const sRow = sRes.rows[0]
+      if (!sRow) {
+        throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
+      }
+      if (String(sRow.status) !== 'uploading') {
+        throw new HttpError(
+          409,
+          'invalid_meeting_state',
+          `Meeting session ${sessionId} is ${String(sRow.status)} and cannot complete presigned import`,
+        )
+      }
+      if (Number.isFinite(maxStorage) && maxStorage > 0) {
+        const usedInsideTx = await getProjectTotalUsedBytes(client, project.id)
+        if (usedInsideTx + fileBytes.byteLength > maxStorage) {
+          throw new HttpError(413, 'project_storage_quota_exceeded', '项目存储空间已达到上限')
+        }
+      }
+      const asrPaused =
+        Boolean(sRow.asr_paused_reason) ||
+        Number(sRow.charged_credits ?? 0) >= Number(sRow.budget_ceiling_credits ?? 1500)
+
+      const ins = await client.query(
+        `INSERT INTO meeting_audio_chunks (
+           id, session_id, project_id, seq, idempotency_key, storage_rel_path,
+           mime_type, bytes, sha256, duration_ms, offset_ms, sample_rate, channels,
+           status, created_at, updated_at
+         ) VALUES (
+           $1, $2, $3, 0, $4, $5,
+           $6, $7, $8, $9, 0, $10, $11,
+           $12, NOW(), NOW()
+         )
+         ON CONFLICT (session_id, seq) DO UPDATE SET updated_at = NOW()
+         RETURNING *`,
+        [
+          chunkId,
+          sessionId,
+          project.id,
+          idemKey,
+          claims.key,
+          magic.mimeType,
+          fileBytes.byteLength,
+          sha256,
+          durationMs,
+          magic.wavInfo?.sampleRate ?? null,
+          magic.wavInfo?.channels ?? null,
+          asrPaused ? 'uploaded' : 'queued',
+        ],
+      )
+
+      await client.query(
+        `UPDATE meeting_sessions
+         SET status = 'finalizing',
+             source_filename = COALESCE(source_filename, $2),
+             source_mime_type = $3,
+             chunk_count = GREATEST(chunk_count, 1),
+             actual_audio_seconds = GREATEST(actual_audio_seconds, $4),
+             auto_handoff_on_finalize = COALESCE($5, auto_handoff_on_finalize),
+             ended_at = COALESCE(ended_at, NOW()),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [sessionId, claims.filename, magic.mimeType, durationMs / 1000, body.autoHandoff ?? null],
+      )
+      return mapMeetingChunkSummary(ins.rows[0]!)
+    })
+  } catch (err) {
+    const refRes = await ctx.pool
+      .query(`SELECT 1 FROM meeting_audio_chunks WHERE storage_rel_path = $1 LIMIT 1`, [claims.key])
+      .catch(() => ({ rows: [] as Array<Record<string, unknown>> }))
+    if (refRes.rows.length === 0) {
+      await ctx.storage.deleteStoredFile(claims.key).catch(() => {})
     }
-    const asrPaused =
-      Boolean(sRow.asr_paused_reason) ||
-      Number(sRow.charged_credits ?? 0) >= Number(sRow.budget_ceiling_credits ?? 1500)
-
-    const ins = await client.query(
-      `INSERT INTO meeting_audio_chunks (
-         id, session_id, project_id, seq, idempotency_key, storage_rel_path,
-         mime_type, bytes, sha256, duration_ms, offset_ms, sample_rate, channels,
-         status, created_at, updated_at
-       ) VALUES (
-         $1, $2, $3, 0, $4, $5,
-         $6, $7, $8, $9, 0, $10, $11,
-         $12, NOW(), NOW()
-       )
-       ON CONFLICT (session_id, seq) DO UPDATE SET updated_at = NOW()
-       RETURNING *`,
-      [
-        chunkId,
-        sessionId,
-        project.id,
-        idemKey,
-        claims.key,
-        magic.mimeType,
-        fileBytes.byteLength,
-        sha256,
-        durationMs,
-        magic.wavInfo?.sampleRate ?? null,
-        magic.wavInfo?.channels ?? null,
-        asrPaused ? 'uploaded' : 'queued',
-      ],
-    )
-
-    await client.query(
-      `UPDATE meeting_sessions
-       SET status = 'finalizing',
-           source_filename = COALESCE(source_filename, $2),
-           source_mime_type = $3,
-           chunk_count = GREATEST(chunk_count, 1),
-           actual_audio_seconds = GREATEST(actual_audio_seconds, $4),
-           auto_handoff_on_finalize = COALESCE($5, auto_handoff_on_finalize),
-           ended_at = COALESCE(ended_at, NOW()),
-           updated_at = NOW()
-       WHERE id = $1`,
-      [sessionId, claims.filename, magic.mimeType, durationMs / 1000, body.autoHandoff ?? null],
-    )
-    return mapMeetingChunkSummary(ins.rows[0]!)
-  })
+    throw err
+  }
 
   const detail = (await host.loadSessionDetail(project.id, sessionId))!
   host.emitSessionUpdated(detail)

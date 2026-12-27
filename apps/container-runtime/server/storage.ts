@@ -134,11 +134,13 @@ export class SandboxStorage {
     sessionId: string
     seq: number
     ext: string
+    chunkId?: string
   }): string {
     const meetingPrefix = this.buildMeetingPrefix(input.subject, input.projectId, input.sessionId)
     const cleanExt = input.ext.replace(/[^a-zA-Z0-9.]/g, '').replace(/^\.+/, '') || 'wav'
     const safeSeq = Math.max(0, Math.floor(input.seq))
-    return `${meetingPrefix}/chunks/${String(safeSeq).padStart(5, '0')}.${cleanExt}`
+    const uniqueSuffix = input.chunkId ? `_${sanitizeSegment(input.chunkId)}` : ''
+    return `${meetingPrefix}/chunks/${String(safeSeq).padStart(5, '0')}${uniqueSuffix}.${cleanExt}`
   }
 
   async writeMeetingChunk(input: {
@@ -147,6 +149,7 @@ export class SandboxStorage {
     sessionId: string
     seq: number
     ext: string
+    chunkId?: string
     data: Uint8Array
     expectedSha256?: string
     contentType?: string
@@ -157,6 +160,7 @@ export class SandboxStorage {
       sessionId: input.sessionId,
       seq: input.seq,
       ext: input.ext,
+      chunkId: input.chunkId,
     })
     const stored = await this.provider.putFile({
       key,
@@ -186,6 +190,7 @@ export class SandboxStorage {
     sessionId: string
     seq: number
     ext: string
+    chunkId?: string
     contentType?: string
     contentLength?: number
     expiresInSeconds?: number
@@ -196,6 +201,7 @@ export class SandboxStorage {
       sessionId: input.sessionId,
       seq: input.seq,
       ext: input.ext,
+      chunkId: input.chunkId,
     })
     return this.provider.createPresignedPutUrl({
       key,

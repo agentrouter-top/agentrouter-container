@@ -14,7 +14,10 @@ import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import type { DualPoolLeasesDomain } from '../billing/dual-pool-leases-repo.ts'
 import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
-import { mapMeetingSessionSummary } from './meetings-helpers.ts'
+import {
+  assertValidTargetDeliverableFileId,
+  mapMeetingSessionSummary,
+} from './meetings-helpers.ts'
 import { ensureMeetingsSchema } from './meetings-schema.ts'
 
 export interface MeetingHandoffMeshInput {
@@ -120,6 +123,11 @@ export async function finalizeMeetingSession(
       }
     }
 
+    const validatedTargetFileId =
+      body.targetDeliverableFileId !== undefined
+        ? await assertValidTargetDeliverableFileId(client, project.id, body.targetDeliverableFileId)
+        : null
+
     await client.query(
       `UPDATE meeting_sessions
        SET status = 'finalizing',
@@ -134,7 +142,7 @@ export async function finalizeMeetingSession(
         project.id,
         body.title?.trim() || null,
         body.autoHandoff ?? null,
-        body.targetDeliverableFileId ?? null,
+        validatedTargetFileId,
       ],
     )
   })
@@ -190,7 +198,19 @@ export async function handoffMeetingSession(
     throw new HttpError(404, 'transcript_file_missing', 'Archived transcript file not found')
   }
 
-  const effectiveTargetFileId = body.targetDeliverableFileId ?? detail.targetDeliverableFileId ?? null
+  const validatedBodyTarget =
+    body.targetDeliverableFileId !== undefined
+      ? await assertValidTargetDeliverableFileId(ctx.pool, project.id, body.targetDeliverableFileId)
+      : null
+  let effectiveTargetFileId = validatedBodyTarget
+  if (!effectiveTargetFileId && detail.targetDeliverableFileId) {
+    const tCheck = await ctx.pool.query(
+      `SELECT id FROM sandbox_files
+       WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL`,
+      [detail.targetDeliverableFileId, project.id],
+    )
+    if (tCheck.rows[0]) effectiveTargetFileId = String(tCheck.rows[0].id)
+  }
   const speakerCount = Object.keys(detail.speakerMap).length
   const bookmarkCount = detail.bookmarks.length
   const customInstr = body.userInstruction?.trim()
@@ -352,9 +372,11 @@ export async function cancelMeetingSession(
     if (!row) {
       throw new HttpError(404, 'meeting_not_found', `Meeting session not found: ${sessionId}`)
     }
+    const existingLeaseId = row.lane_lease_dispatch_id ? String(row.lane_lease_dispatch_id) : null
     const upd = await client.query(
       `UPDATE meeting_sessions
        SET status = 'cancelled',
+           lane_lease_dispatch_id = NULL,
            ended_at = COALESCE(ended_at, NOW()),
            raw_chunks_purged_at = COALESCE(raw_chunks_purged_at, NOW()),
            updated_at = NOW()
@@ -362,18 +384,18 @@ export async function cancelMeetingSession(
        RETURNING *`,
       [sessionId],
     )
-    return upd.rows[0]!
+    return { row: upd.rows[0]!, existingLeaseId }
   })
 
-  if (updatedRow.lane_lease_dispatch_id) {
+  if (updatedRow.existingLeaseId) {
     await dualPoolLeases
-      .releaseWorkerDispatchLease(project.id, String(updatedRow.lane_lease_dispatch_id))
+      .releaseWorkerDispatchLease(project.id, updatedRow.existingLeaseId)
       .catch(() => {})
   }
   await ctx.storage
     .deleteMeetingChunksPrefix(project.subject, project.id, sessionId)
     .catch(() => {})
 
-  host.emitSessionUpdated(mapMeetingSessionSummary(updatedRow))
+  host.emitSessionUpdated(mapMeetingSessionSummary(updatedRow.row))
   return { deleted: true, sessionId, status: 'cancelled' }
 }

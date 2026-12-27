@@ -119,7 +119,7 @@ export async function runMeetingChunkAsr(input: RunChunkAsrInput): Promise<RunCh
   const timeoutMs = isLongImport ? input.longTimeoutMs : input.chunkTimeoutMs
 
   const prevChunksRes = await pool.query(
-    `SELECT seq, storage_rel_path, mime_type, is_silent, segments_json
+    `SELECT seq, storage_rel_path, mime_type, is_silent, offset_ms, duration_ms, segments_json
      FROM meeting_audio_chunks
      WHERE session_id = $1 AND seq < $2 AND status = 'transcribed'
      ORDER BY seq ASC`,
@@ -127,10 +127,12 @@ export async function runMeetingChunkAsr(input: RunChunkAsrInput): Promise<RunCh
   )
   const prevSegments: MeetingSegment[] = []
   let prevNonSilentWavPath: string | null = null
+  let prevNonSilentEndMs: number | undefined
   for (const pr of prevChunksRes.rows) {
     prevSegments.push(...parseChunkSegments(pr.segments_json))
     if (!pr.is_silent && String(pr.mime_type) === 'audio/wav') {
       prevNonSilentWavPath = String(pr.storage_rel_path)
+      prevNonSilentEndMs = Number(pr.offset_ms ?? 0) + Number(pr.duration_ms ?? 0)
     }
   }
 
@@ -258,6 +260,9 @@ export async function runMeetingChunkAsr(input: RunChunkAsrInput): Promise<RunCh
     chunkSeq: seq,
     chunkOffsetMs: input.offsetMs,
     overlapMs,
+    ...(overlapMs > 0 && prevNonSilentEndMs !== undefined
+      ? { overlapSourceEndMs: prevNonSilentEndMs }
+      : {}),
     rawSegments: rawSegs,
     prevSegments,
     speakerMap,

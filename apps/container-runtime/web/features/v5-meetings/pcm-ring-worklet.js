@@ -18,13 +18,16 @@ class XuZhangPcmRingProcessor extends AudioWorkletProcessor {
       if (msg.type === 'pause') {
         this._flush()
         this._paused = true
+        this.port.postMessage({ type: 'flushed', reason: 'pause' })
       } else if (msg.type === 'resume') {
         this._paused = false
       } else if (msg.type === 'flush') {
         this._flush()
+        this.port.postMessage({ type: 'flushed', reason: 'flush' })
       } else if (msg.type === 'stop') {
         this._flush()
         this._stopped = true
+        this.port.postMessage({ type: 'flushed', reason: 'stop' })
       }
     }
   }

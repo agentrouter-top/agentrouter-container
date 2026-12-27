@@ -50,6 +50,7 @@ export function createMeetingSessionController({
   let destroyed = false
   let latestRawLevel = 0
   let lastLevelNotifyAt = 0
+  let importRunId = 0
 
   const state = createInitialMeetingState()
 
@@ -150,10 +151,14 @@ export function createMeetingSessionController({
 
   function completeFinalizedState(info) {
     stopFinalizePoller(); stopRuntimeTimers()
+    const ownerProjectId = String(info.projectId || state.session?.projectId || state.projectId || '')
+    const ownerProjectTitle = String(info.projectTitle || state.sessionProjectTitle || (ownerProjectId === state.projectId ? state.projectTitle : '') || '')
     state.phase = info.handedOff ? 'handed_off' : 'completed'
-    state.collapsed = false; state.sheetOpen = false
+    state.collapsed = false; state.sheetOpen = false; state.finalizeFailed = false; state.errorMessage = null
     state.finalizedInfo = {
       sessionId: info.sessionId,
+      projectId: ownerProjectId,
+      projectTitle: ownerProjectTitle,
       transcriptFileId: info.transcriptFileId || null,
       transcriptPath: info.transcriptPath || '01-原始资料/会议记录/',
       audioFileId: info.audioFileId || null,
@@ -169,11 +174,21 @@ export function createMeetingSessionController({
 
   function completeFromSessionObj(s) {
     completeFinalizedState({
-      sessionId: s.id, transcriptFileId: s.transcriptFileId, transcriptPath: s.transcriptPath, audioFileId: s.audioFileId,
+      sessionId: s.id, projectId: s.projectId || state.session?.projectId || state.projectId,
+      transcriptFileId: s.transcriptFileId, transcriptPath: s.transcriptPath, audioFileId: s.audioFileId,
       durationSeconds: Math.round(Number(s.actualAudioSeconds || state.elapsedSec)),
       speakerCount: Object.keys(s.speakerMap || {}).length || 1, bookmarkCount: state.bookmarks.length,
       handedOff: s.status === 'handed_off',
     })
+  }
+
+  function markFinalizeFailed(errLike) {
+    stopFinalizePoller()
+    state.finalizeFailed = true
+    state.errorMessage = mapMeetingErrorMessage(errLike)
+    syncBeforeUnloadGuard()
+    onToast?.(state.errorMessage, 'warn')
+    notify()
   }
 
   function startFinalizePoller(projectId, sessionId) {
@@ -183,10 +198,10 @@ export function createMeetingSessionController({
       try {
         const res = await api.getMeetingSession(projectId, sessionId, reqOpts)
         const s = res?.session || null
-        if (!s) return
+        if (!s || state.phase !== 'finalizing' || state.session?.id !== sessionId) return
         applySessionDetail(s, res)
         if (s.status === 'completed' || s.status === 'handed_off') completeFromSessionObj(s)
-        else if (s.status === 'failed') { stopFinalizePoller(); state.errorMessage = mapMeetingErrorMessage({ message: s.errorMessage }); notify() }
+        else if (s.status === 'failed') markFinalizeFailed({ message: s.errorMessage })
       } catch { /* wait for next poll or SSE */ }
     }, 3000)
   }
@@ -201,33 +216,70 @@ export function createMeetingSessionController({
   }
 
   async function scanForRecovery(projectId = state.projectId) {
-    if (!projectId || ['recording', 'paused', 'finalizing'].includes(state.phase)) return null
+    if (!projectId || ['recording', 'paused', 'finalizing', 'importing'].includes(state.phase)) return null
     const [localList, serverRes] = await Promise.all([
       spool.listRecoverableSessions(projectId).catch(() => []),
       api.listProjectMeetings(projectId, { status: 'active' }, reqOpts).catch(() => ({ sessions: [] })),
     ])
-    if (state.projectId !== projectId) return null
+    if (state.projectId !== projectId || state.phase !== 'idle') return null
     state.recoverable = pickRecoverableCandidate(projectId, localList, serverRes?.sessions)
     notify(); return state.recoverable
   }
 
-  function setProject(projectId) {
-    const pid = String(projectId || '').trim()
-    if (pid === state.projectId || state.phase === 'recording' || state.phase === 'paused') return
+  function resetNonLiveProjectState() {
+    importRunId += 1
     stopFinalizePoller()
-    state.projectId = pid; state.recoverable = null; state.finalizedInfo = null; state.errorMessage = null
-    if (['completed', 'handed_off', 'launcher'].includes(state.phase)) state.phase = 'idle'
-    notify()
+    state.phase = 'idle'
+    state.session = null
+    state.sessionProjectTitle = ''
+    state.segments = []
+    state.bookmarks = []
+    state.elapsedSec = 0
+    state.micLevel = 0
+    state.amplitudeBars = makeInitialAmplitudeBars()
+    state.silenceWarning = false
+    state.interruptedNotice = null
+    state.collapsed = false
+    state.sheetOpen = false
+    state.recoverable = null
+    state.finalizedInfo = null
+    state.handoffBusy = false
+    state.errorMessage = null
+    state.finalizeFailed = false
+    state.importState = { active: false, filename: '', bytes: 0, progressPct: 0, error: null }
+  }
+
+  function setProject(projectId, projectTitle = '') {
+    const pid = String(projectId || '').trim()
+    const pTitle = String(projectTitle || '').trim()
+    if (pTitle) state.projectTitle = pTitle
+    if (pTitle && state.session?.projectId === pid) state.sessionProjectTitle = pTitle
+    if (pid === state.projectId) return
+    if (state.phase === 'recording' || state.phase === 'paused') {
+      state.projectId = pid
+      state.sheetOpen = false
+      syncBeforeUnloadGuard(); notify()
+      return
+    }
+    resetNonLiveProjectState()
+    state.projectId = pid
+    state.estimate = null
+    syncBeforeUnloadGuard(); notify()
     if (pid) { void refreshEstimate(pid); void scanForRecovery(pid) }
   }
 
   function openLauncher(initialTab = 'live') {
     if (state.phase === 'recording' || state.phase === 'paused') {
+      const ownerPid = state.session?.projectId || ''
+      if (ownerPid && state.projectId && ownerPid !== state.projectId) {
+        onToast?.(`「${state.sessionProjectTitle || '另一项目'}」正在录音中，请先暂停或结束当前录音`, 'info')
+        return
+      }
       state.collapsed = false
       if (initialTab === 'import') { state.sheetOpen = true; state.sheetTab = 'import' }
       notify(); return
     }
-    state.errorMessage = null; state.finalizedInfo = null; state.phase = 'launcher'
+    state.errorMessage = null; state.finalizeFailed = false; state.finalizedInfo = null; state.phase = 'launcher'
     state.sheetTab = initialTab; state.sheetOpen = initialTab === 'import'; notify()
     if (state.projectId && !state.estimate) void refreshEstimate(state.projectId)
   }
@@ -238,8 +290,9 @@ export function createMeetingSessionController({
       if (state.phase === 'launcher') state.phase = 'idle'
       notify(); return true
     }
-    if (['launcher', 'completed', 'handed_off'].includes(state.phase)) {
-      state.phase = 'idle'; state.finalizedInfo = null; state.errorMessage = null; notify(); return true
+    if (['launcher', 'completed', 'handed_off'].includes(state.phase) || (state.phase === 'finalizing' && state.finalizeFailed)) {
+      resetNonLiveProjectState()
+      syncBeforeUnloadGuard(); notify(); return true
     }
     return false
   }
@@ -280,11 +333,12 @@ export function createMeetingSessionController({
     return engine
   }
 
-  async function startLiveRecording({ title } = {}) {
+  async function startLiveRecording({ title, projectTitle } = {}) {
+    if (state.phase === 'recording' || state.phase === 'paused') return false
     const projectId = state.projectId
     if (!projectId) { onToast?.('请先打开一个项目再开始会议录音', 'warn'); return false }
     const prewarmedCtx = prewarmAudioContext(w)
-    state.errorMessage = null; state.interruptedNotice = null
+    state.errorMessage = null; state.finalizeFailed = false; state.interruptedNotice = null
     try {
       let sessionObj = null
       try {
@@ -300,7 +354,9 @@ export function createMeetingSessionController({
       if (!sessionObj?.id) throw new Error('未能创建会议记录')
       const startSeq = Number(sessionObj.chunkCount || 0)
       const initialOffsetMs = Math.round(Number(sessionObj.actualAudioSeconds || 0) * 1000)
-      state.session = sessionObj; state.recoverable = null; state.finalizedInfo = null
+      state.session = { ...sessionObj, projectId: sessionObj.projectId || projectId }
+      state.sessionProjectTitle = String(projectTitle || state.projectTitle || '').trim()
+      state.recoverable = null; state.finalizedInfo = null
       state.segments = normalizeMeetingSegments(sessionObj.segments)
       state.bookmarks = Array.isArray(sessionObj.bookmarks) ? [...sessionObj.bookmarks] : []
       state.elapsedSec = Math.round(initialOffsetMs / 1000); state.amplitudeBars = makeInitialAmplitudeBars()
@@ -371,7 +427,7 @@ export function createMeetingSessionController({
     const projectId = state.session?.projectId || state.projectId
     const sessionId = state.session?.id
     if (!projectId || !sessionId) return false
-    stopRuntimeTimers(); state.silenceWarning = false; state.interruptedNotice = null; state.errorMessage = null
+    stopRuntimeTimers(); state.silenceWarning = false; state.interruptedNotice = null; state.errorMessage = null; state.finalizeFailed = false
     state.phase = 'finalizing'; state.collapsed = false; notify()
 
     let expectedChunkCount = Number(state.session?.chunkCount || 0)
@@ -392,12 +448,33 @@ export function createMeetingSessionController({
           res = await api.finalizeMeetingSession(projectId, sessionId, { expectedChunkCount, autoHandoff }, reqOpts)
         } else { throw finErr }
       }
+      if (state.session?.id !== sessionId) return true
       const s = res?.session || state.session
-      if (s) applySessionDetail(s, res)
+      if (s) applySessionDetail({ ...s, projectId: s.projectId || projectId }, res)
       if (s?.status === 'completed' || s?.status === 'handed_off') completeFromSessionObj(s)
+      else if (s?.status === 'failed') markFinalizeFailed({ message: s.errorMessage })
       else startFinalizePoller(projectId, sessionId)
       return true
-    } catch (err) { state.errorMessage = mapMeetingErrorMessage(err); onToast?.(state.errorMessage, 'warn'); notify(); return false }
+    } catch (err) { markFinalizeFailed(err); return false }
+  }
+
+  async function retryFinalize() {
+    const pid = state.session?.projectId || state.projectId
+    const sid = state.session?.id
+    if (!pid || !sid) return false
+    if (state.session?.status === 'failed') {
+      state.finalizeFailed = false; state.errorMessage = null; state.phase = 'finalizing'; notify()
+      try {
+        const res = await api.retryMeetingSession(pid, sid, reqOpts)
+        const s = res?.session || state.session
+        if (s) applySessionDetail({ ...s, projectId: s.projectId || pid }, res)
+        if (s?.status === 'completed' || s?.status === 'handed_off') completeFromSessionObj(s)
+        else if (s?.status === 'failed') markFinalizeFailed({ message: s.errorMessage })
+        else startFinalizePoller(pid, sid)
+        notify(); return true
+      } catch (err) { markFinalizeFailed(err); return false }
+    }
+    return finalizeActiveSession({ autoHandoff: false })
   }
 
   async function importAudioFile(file) {
@@ -408,18 +485,27 @@ export function createMeetingSessionController({
       state.importState = { active: false, filename: check.filename, bytes: Number(file.size || 0), progressPct: 0, error: check.error }
       notify(); return false
     }
-    state.errorMessage = null; state.finalizedInfo = null; state.phase = 'importing'
+    const runId = ++importRunId
+    state.errorMessage = null; state.finalizeFailed = false; state.finalizedInfo = null; state.phase = 'importing'
+    state.sessionProjectTitle = state.projectTitle
     state.importState = { active: true, filename: check.filename, bytes: Number(file.size || 0), progressPct: 12, error: null }
     syncBeforeUnloadGuard(); notify()
     try {
       const sessionObj = await runDirectAudioImport({
         projectId, file, estimate: state.estimate, api, reqOpts, fetchImpl,
-        onProgress: (pct, sObj) => { if (sObj) state.session = sObj; state.importState.progressPct = pct; notify() },
+        onProgress: (pct, sObj) => {
+          if (destroyed || runId !== importRunId || state.projectId !== projectId) return
+          if (sObj) state.session = { ...sObj, projectId: sObj.projectId || projectId }
+          state.importState.progressPct = pct; notify()
+        },
       })
+      if (destroyed || runId !== importRunId || state.projectId !== projectId) return true
+      state.session = { ...sessionObj, projectId: sessionObj.projectId || projectId }
       state.importState = { active: false, filename: check.filename, bytes: Number(file.size || 0), progressPct: 100, error: null }
       state.phase = 'finalizing'; state.sheetOpen = false; syncBeforeUnloadGuard(); notify()
       startFinalizePoller(projectId, sessionObj.id); return true
     } catch (err) {
+      if (destroyed || runId !== importRunId || state.projectId !== projectId) return false
       state.importState = { active: false, filename: check.filename, bytes: Number(file.size || 0), progressPct: 0, error: mapMeetingErrorMessage(err) }
       state.phase = 'launcher'; state.sheetOpen = true; state.sheetTab = 'import'; syncBeforeUnloadGuard(); notify(); return false
     }
@@ -432,7 +518,8 @@ export function createMeetingSessionController({
     try {
       const detailRes = await api.getMeetingSession(rec.projectId, rec.sessionId, reqOpts).catch(() => null)
       const sObj = detailRes?.session || { id: rec.sessionId, projectId: rec.projectId, title: rec.title, status: 'paused', chunkCount: rec.chunkCount, actualAudioSeconds: rec.durationSec }
-      applySessionDetail(sObj, detailRes)
+      applySessionDetail({ ...sObj, projectId: sObj.projectId || rec.projectId }, detailRes)
+      state.sessionProjectTitle = state.projectTitle
       state.recoverable = null; state.elapsedSec = Math.max(rec.durationSec, Math.round(Number(sObj.actualAudioSeconds || 0)))
       const localChunks = await spool.listSessionChunks(rec.sessionId)
       const startSeq = Math.max(Number(sObj.chunkCount || 0), localChunks.reduce((m, c) => Math.max(m, Number(c.seq ?? -1) + 1), 0))
@@ -487,7 +574,7 @@ export function createMeetingSessionController({
 
   async function triggerHandoff() {
     const info = state.finalizedInfo
-    const pid = state.session?.projectId || state.projectId
+    const pid = info?.projectId || state.session?.projectId || state.projectId
     const sid = info?.sessionId || state.session?.id
     if (!pid || !sid || state.handoffBusy || info?.handedOff) return false
     state.handoffBusy = true; notify()
@@ -499,27 +586,37 @@ export function createMeetingSessionController({
     } catch (err) { state.handoffBusy = false; onToast?.(mapMeetingErrorMessage(err), 'warn'); notify(); return false }
   }
 
+  function matchesActiveSessionEvent(payloadSessionId, payloadProjectId) {
+    if (!state.session?.id || !payloadSessionId || payloadSessionId !== state.session.id) return false
+    const expectedPid = state.session.projectId || state.projectId
+    if (payloadProjectId && expectedPid && payloadProjectId !== expectedPid) return false
+    return true
+  }
+
   return {
     getSnapshot,
     subscribe: (fn) => { if (typeof fn === 'function') listeners.add(fn); return () => listeners.delete(fn) },
     setProject, refreshEstimate, scanForRecovery, openLauncher, closeIdlePanels, startLiveRecording, togglePause,
-    addBookmark, removeBookmark, finalizeActiveSession, importAudioFile, resumeRecoverable, finalizeRecoverable,
+    addBookmark, removeBookmark, finalizeActiveSession, retryFinalize, importAudioFile, resumeRecoverable, finalizeRecoverable,
     exportRecoverableBackup, discardRecoverable, retryPausedSession, triggerHandoff,
     handleSseSessionUpdated: (payload) => {
       const s = payload?.session || payload
-      if (!s?.id || (state.session && s.id !== state.session.id)) return
-      applySessionDetail(s, payload)
+      const payloadPid = payload?.projectId || s?.projectId || ''
+      if (!matchesActiveSessionEvent(s?.id, payloadPid)) return
+      applySessionDetail({ ...s, projectId: s.projectId || payloadPid || state.session.projectId }, payload)
       if (s.status === 'completed' || s.status === 'handed_off') { completeFromSessionObj(s); return }
+      if (s.status === 'failed' && state.phase === 'finalizing') { markFinalizeFailed({ message: s.errorMessage }); return }
       notify()
     },
     handleSseChunkTranscribed: (payload) => {
-      if (!payload?.sessionId || (state.session && payload.sessionId !== state.session.id)) return
+      if (!matchesActiveSessionEvent(payload?.sessionId, payload?.projectId)) return
       if (Array.isArray(payload.segments) && payload.segments.length > 0) { state.segments = mergeMeetingSegments(state.segments, payload.segments); notify() }
     },
     handleSseSessionFinalized: (payload) => {
-      if (!payload?.sessionId || (state.session && payload.sessionId !== state.session.id)) return
+      if (!matchesActiveSessionEvent(payload?.sessionId, payload?.projectId)) return
       completeFinalizedState({
-        sessionId: payload.sessionId, transcriptFileId: payload.transcriptFileId, transcriptPath: payload.transcriptPath,
+        sessionId: payload.sessionId, projectId: payload.projectId || state.session.projectId || state.projectId,
+        transcriptFileId: payload.transcriptFileId, transcriptPath: payload.transcriptPath,
         audioFileId: payload.audioFileId, durationSeconds: Number(payload.durationSeconds || state.elapsedSec),
         speakerCount: Number(payload.speakerCount || 1), bookmarkCount: Number(payload.bookmarkCount ?? state.bookmarks.length),
         handedOff: payload.status === 'handed_off',

@@ -28,6 +28,7 @@ import type { DualPoolLeasesDomain } from '../billing/dual-pool-leases-repo.ts'
 import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
 import type { TreeCrudDomain } from '../spaces/tree-crud-repo.ts'
 import {
+  assertValidTargetDeliverableFileId,
   computeMeetingEstimatedCredits,
   logMeetingTelemetry,
   mapMeetingBookmark,
@@ -118,6 +119,9 @@ export class MeetingsDomain {
       loadSessionDetail: (pid, sid) => this.loadSessionDetailQuery(this.ctx.pool, pid, sid),
       emitSessionUpdated: (s) => this.emitSessionUpdated(s),
       emitChunkTranscribed: (p) => this.emitChunkTranscribed(p),
+      releaseWorkerDispatchLease: async (pid, did) => {
+        await this.dualPoolLeases.releaseWorkerDispatchLease(pid, did)
+      },
       nudgeWorker: () => this.nudgeWorker(),
     }
 
@@ -447,15 +451,11 @@ export class MeetingsDomain {
         }
       }
 
-      let targetDeliverableFileId: string | null = null
-      if (body.targetDeliverableFileId) {
-        const fRes = await client.query(
-          `SELECT id FROM sandbox_files
-           WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL`,
-          [body.targetDeliverableFileId, project.id],
-        )
-        if (fRes.rows[0]) targetDeliverableFileId = String(fRes.rows[0].id)
-      }
+      const targetDeliverableFileId = await assertValidTargetDeliverableFileId(
+        client,
+        project.id,
+        body.targetDeliverableFileId,
+      )
 
       await client.query(
         `INSERT INTO meeting_sessions (
@@ -503,11 +503,16 @@ export class MeetingsDomain {
         estimatedTokens: 30_000,
         leaseTtlSeconds: 900,
       })
-      if (lease.admitted) {
+      if (lease.admitted && lease.decision?.allowed !== false) {
         leaseDispatchId = dispatchId
       } else if (lease.reason !== 'manual_release_mode') {
+        if (lease.admitted) {
+          await this.dualPoolLeases.releaseWorkerDispatchLease(project.id, dispatchId).catch(() => {})
+        }
         asrPausedReason =
-          lease.workerQuotaState === 'exhausted' ? 'quota_exhausted' : 'reserve_only'
+          lease.workerQuotaState === 'exhausted' || lease.decision?.state === 'exhausted'
+            ? 'quota_exhausted'
+            : 'reserve_only'
       }
     } catch {
       // Worker re-enforces lease strictly before every MOSS call
@@ -601,7 +606,7 @@ export class MeetingsDomain {
 
       const nextTargetDeliverable =
         body.targetDeliverableFileId !== undefined
-          ? body.targetDeliverableFileId
+          ? await assertValidTargetDeliverableFileId(client, project.id, body.targetDeliverableFileId)
           : row.target_deliverable_file_id
             ? String(row.target_deliverable_file_id)
             : null
@@ -689,7 +694,7 @@ export class MeetingsDomain {
     sessionId: string,
     expectedAccess: string | ProjectAccessContext,
     rawBody: unknown,
-    options: { sessionSecret: string; expiresInSeconds?: number },
+    options: { sessionSecret: string; expiresInSeconds?: number; maxProjectStorageBytes?: number },
   ) => ReturnType<typeof createMeetingImportPresign> = (...args) =>
     createMeetingImportPresign(this.ingestHost, ...args)
 
@@ -698,7 +703,7 @@ export class MeetingsDomain {
     sessionId: string,
     expectedAccess: string | ProjectAccessContext,
     rawBody: unknown,
-    options: { sessionSecret: string },
+    options: { sessionSecret: string; maxProjectStorageBytes?: number },
   ) => ReturnType<typeof completeMeetingImportPresign> = (...args) =>
     completeMeetingImportPresign(this.ingestHost, ...args)
 

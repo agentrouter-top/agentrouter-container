@@ -75,12 +75,15 @@ export function createMeetingAudioEngine({
   let pendingBuffers = []
   let pendingSamples = 0
   let latestRms = 0
+  let latestRmsAt = 0
   let silenceAccumMs = 0
   let silenceAlertActive = false
   let lastMeterTs = 0
   let meterRafId = null
   let meterTimerId = null
   let listenersBound = false
+  let acceptingPcm = false
+  let workletFlushResolver = null
   let flushQueue = Promise.resolve()
 
   async function acquireWakeLock() {
@@ -157,8 +160,9 @@ export function createMeetingAudioEngine({
   }
 
   function ingestPcmFrame(rawFrame) {
-    if (state !== 'recording' || !rawFrame || rawFrame.length === 0) return
+    if ((!acceptingPcm && state !== 'recording') || !rawFrame || rawFrame.length === 0) return
     latestRms = computeRmsAndPeak(rawFrame).rms
+    latestRmsAt = Date.now()
     let cursor = 0
     while (cursor < rawFrame.length) {
       const take = Math.min(targetInputSamples - pendingSamples, rawFrame.length - cursor)
@@ -206,6 +210,7 @@ export function createMeetingAudioEngine({
       const dt = Math.max(0, Math.min(500, now - lastMeterTs))
       lastMeterTs = now
       if (state !== 'recording') { onLevel?.(0, 0); return }
+      if (latestRms > 0 && now - latestRmsAt > 300) latestRms = 0
       let rms = latestRms
       if (analyser && floatData) {
         try { analyser.getFloatTimeDomainData(floatData); rms = Math.max(computeRmsAndPeak(floatData).rms, latestRms) } catch { /* ignore */ }
@@ -243,8 +248,32 @@ export function createMeetingAudioEngine({
     try { node?.disconnect?.() } catch { /* ignore */ }
   }
 
+  function resolveWorkletFlush() {
+    const fn = workletFlushResolver
+    workletFlushResolver = null
+    if (fn) fn()
+  }
+
+  function drainWorklet(commandType, timeoutMs = 120) {
+    if (!workletNode?.port?.postMessage) return Promise.resolve()
+    return new Promise((resolve) => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        if (workletFlushResolver === finish) workletFlushResolver = null
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(finish, timeoutMs)
+      workletFlushResolver = finish
+      try { workletNode.port.postMessage({ type: commandType }) } catch { finish() }
+    })
+  }
+
   function teardownGraph({ closeContext = true, stopTracks = true } = {}) {
     stopMeterLoop()
+    resolveWorkletFlush()
     if (workletNode) {
       try { workletNode.port?.postMessage?.({ type: 'stop' }); if (workletNode.port) workletNode.port.onmessage = null } catch { /* ignore */ }
       disconnectSafe(workletNode); workletNode = null
@@ -261,10 +290,12 @@ export function createMeetingAudioEngine({
   function handleRuntimeInterrupt(reason) {
     if (state !== 'recording') return
     state = 'paused'
-    workletNode?.port?.postMessage?.({ type: 'pause' })
-    void flushPendingBuffer({ force: true, reason })
     void releaseWakeLock()
     stopMeterLoop()
+    void drainWorklet('pause', 80).finally(() => {
+      if (state !== 'recording') acceptingPcm = false
+      void flushPendingBuffer({ force: true, reason })
+    })
     onInterrupted?.({ reason })
   }
 
@@ -285,7 +316,11 @@ export function createMeetingAudioEngine({
       try {
         await ctx.audioWorklet.addModule(workletUrl)
         workletNode = new WorkletCtor(ctx, 'xuzhang-pcm-ring-processor', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 })
-        workletNode.port.onmessage = (ev) => { if (ev?.data?.type === 'pcm' && ev.data.samples) ingestPcmFrame(ev.data.samples) }
+        workletNode.port.onmessage = (ev) => {
+          const msg = ev?.data
+          if (msg?.type === 'pcm' && msg.samples) ingestPcmFrame(msg.samples)
+          else if (msg?.type === 'flushed') resolveWorkletFlush()
+        }
         sourceNode.connect(workletNode)
         if (silentGain && ctx.destination) { workletNode.connect(silentGain); silentGain.connect(ctx.destination) }
         else if (ctx.destination) workletNode.connect(ctx.destination)
@@ -316,13 +351,14 @@ export function createMeetingAudioEngine({
       audioCtx = ctx
       streamHolder = { stream }
       if (audioCtx.state === 'suspended') await audioCtx.resume?.().catch(() => {})
-      silenceAccumMs = 0; silenceAlertActive = false; latestRms = 0; state = 'recording'
+      silenceAccumMs = 0; silenceAlertActive = false; latestRms = 0; latestRmsAt = 0; acceptingPcm = true; state = 'recording'
       await attachGraph(audioCtx, stream)
       bindLifecycle()
       void acquireWakeLock()
       startMeterLoop()
       return true
     } catch (err) {
+      acceptingPcm = false
       closeAudioContextSafely(ctx); stopMediaStreamTracks(streamHolder); state = 'idle'
       throw err
     }
@@ -330,10 +366,13 @@ export function createMeetingAudioEngine({
 
   async function pause() {
     if (state !== 'recording') return false
-    workletNode?.port?.postMessage?.({ type: 'pause' })
-    state = 'paused'; silenceAccumMs = 0
+    state = 'pausing'; silenceAccumMs = 0
     if (silenceAlertActive) { silenceAlertActive = false; onSilenceCleared?.() }
-    stopMeterLoop(); await releaseWakeLock()
+    stopMeterLoop()
+    await drainWorklet('pause', 120)
+    acceptingPcm = false
+    if (state === 'pausing') state = 'paused'
+    await releaseWakeLock()
     await flushPendingBuffer({ force: true, reason: 'pause' })
     return true
   }
@@ -349,24 +388,27 @@ export function createMeetingAudioEngine({
       const stream = await acquireVoiceMediaStream(mediaDevices)
       audioCtx = freshCtx; streamHolder = { stream }
       if (audioCtx.state === 'suspended') await audioCtx.resume?.().catch(() => {})
-      state = 'recording'
+      acceptingPcm = true; state = 'recording'
       await attachGraph(audioCtx, stream)
     } else {
       if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') await audioCtx.resume?.().catch(() => {})
-      state = 'recording'
+      acceptingPcm = true; state = 'recording'
       workletNode?.port?.postMessage?.({ type: 'resume' })
     }
-    silenceAccumMs = 0; silenceAlertActive = false; latestRms = 0
+    silenceAccumMs = 0; silenceAlertActive = false; latestRms = 0; latestRmsAt = 0
     void acquireWakeLock(); startMeterLoop()
     return true
   }
 
   async function stop() {
     if (state === 'idle' || state === 'stopped') { await flushQueue; return { emittedChunks: nextSeq, totalOffsetMs } }
-    workletNode?.port?.postMessage?.({ type: 'flush' })
-    state = 'stopped'; silenceAccumMs = 0
+    const shouldDrain = state === 'recording' || state === 'pausing'
+    state = 'stopping'; silenceAccumMs = 0
     if (silenceAlertActive) { silenceAlertActive = false; onSilenceCleared?.() }
-    unbindLifecycle(); await releaseWakeLock()
+    unbindLifecycle(); stopMeterLoop()
+    if (shouldDrain) await drainWorklet('stop', 120)
+    acceptingPcm = false; state = 'stopped'
+    await releaseWakeLock()
     const pendingDone = flushPendingBuffer({ force: true, reason: 'stop' })
     teardownGraph({ closeContext: true, stopTracks: true })
     await pendingDone
@@ -374,7 +416,7 @@ export function createMeetingAudioEngine({
   }
 
   function destroy() {
-    state = 'stopped'; pendingBuffers = []; pendingSamples = 0
+    acceptingPcm = false; state = 'stopped'; pendingBuffers = []; pendingSamples = 0
     unbindLifecycle(); void releaseWakeLock(); teardownGraph({ closeContext: true, stopTracks: true })
   }
 

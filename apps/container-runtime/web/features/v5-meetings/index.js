@@ -37,6 +37,13 @@ export function createV5MeetingsController(ctx = {}, opts = {}) {
     return getPreviewProjectId(state) || getPreviewProject(state)?.id || ''
   }
 
+  function resolveProjectTitle(pid = '') {
+    const p = getPreviewProject(state)
+    if (p && (!pid || p.id === pid)) return String(p.title || p.name || '').trim()
+    const match = Array.isArray(state.projects) ? state.projects.find((item) => item?.id === pid) : null
+    return String(match?.title || match?.name || '').trim()
+  }
+
   const sessionCtrl = createMeetingSessionController({
     win: getWin(),
     doc: getDoc(),
@@ -59,9 +66,16 @@ export function createV5MeetingsController(ctx = {}, opts = {}) {
     sessionCtrl,
     doc: docOverride,
     win: winOverride,
-    onOpenTranscriptFile: (info) => {
-      const pid = resolveProjectId()
+    onReturnToProject: (pid) => {
+      if (!pid) return
+      void ctx.switchPreviewSpace?.('repo', { projectId: pid })
+    },
+    onOpenTranscriptFile: async (info) => {
+      const pid = info?.projectId || resolveProjectId()
       if (!pid || !info?.transcriptFileId) return
+      if (state.activeSpace !== 'repo' || resolveProjectId() !== pid) {
+        await ctx.switchPreviewSpace?.('repo', { projectId: pid })
+      }
       dispatchWindowEvent(
         'xuzhang:canvas-focus',
         {
@@ -108,7 +122,7 @@ export function createV5MeetingsController(ctx = {}, opts = {}) {
     if (destroyed) return
     const pid = resolveProjectId()
     if (state.activeSpace === 'repo' && pid) {
-      sessionCtrl.setProject(pid)
+      sessionCtrl.setProject(pid, resolveProjectTitle(pid))
     }
     uiCtrl.sync()
   }
