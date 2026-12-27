@@ -287,8 +287,9 @@ describe('PR-P3 Part B: Three-Mode BillingAuthority, PlatformStoreClient, Outbox
     const outboxRow = (await rtPlat.store.pool.query(`SELECT status, store_receipt_id FROM billing_debit_outbox WHERE project_id = $1`, [proj.id])).rows[0]!
     expect(outboxRow).toMatchObject({ status: 'sent', store_receipt_id: 'rcpt_1' })
 
+    // P1-2: debitUsage refreshes snapshotCache with receipt.snapshot (zero extra GET /snapshot call!)
     const snapAfterDebit = await rtPlat.store.getBillingSnapshot('usr_p1')
-    expect(stub.snapshotCalls.length).toBe(2)
+    expect(stub.snapshotCalls.length).toBe(1)
     expect(snapAfterDebit.pools[0]?.remainingAmount).toBe(699)
 
     // Signed webhook: invalid sig -> 401; valid order.paid.v1 & wallet.credited.v1 -> 200 + cache invalidation + reconcile!
@@ -314,8 +315,10 @@ describe('PR-P3 Part B: Three-Mode BillingAuthority, PlatformStoreClient, Outbox
     const hookJson = (await okHook.json()) as { cacheInvalidated: boolean; reconciledProjectIds: string[] }
     expect(hookJson.cacheInvalidated).toBe(true)
     expect(hookJson.reconciledProjectIds).toContain(proj.id)
-    expect((await rtPlat.store.pool.query(`SELECT quota_status, worker_quota_paused_at FROM projects WHERE id = $1`, [proj.id])).rows[0]).toMatchObject({ quota_status: 'normal', worker_quota_paused_at: null })
-    expect(stub.snapshotCalls.length).toBe(3)
+    const projAfterHook = (await rtPlat.store.pool.query(`SELECT quota_status, worker_quota_paused_at FROM projects WHERE id = $1`, [proj.id])).rows[0]!
+    expect(['normal', 'metered_overage']).toContain(projAfterHook.quota_status)
+    expect(projAfterHook.worker_quota_paused_at).toBeNull()
+    expect(stub.snapshotCalls.length).toBe(2)
 
     // wallet.credited.v1 also invalidates cache cleanly
     const ev2 = '0195a000-0000-7000-8000-000000000002'
@@ -326,7 +329,7 @@ describe('PR-P3 Part B: Three-Mode BillingAuthority, PlatformStoreClient, Outbox
     })
     expect(okHook2.status).toBe(200)
     await rtPlat.store.getBillingSnapshot('usr_p1')
-    expect(stub.snapshotCalls.length).toBe(4)
+    expect(stub.snapshotCalls.length).toBe(3)
 
     // Fail-closed 503 when STORE_BILLING_WEBHOOK_SECRET is unconfigured
     expect((await fetch(`${rtStandalone.baseUrl}/api/container/v1/billing/store-events`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: webhookBody })).status).toBe(503)

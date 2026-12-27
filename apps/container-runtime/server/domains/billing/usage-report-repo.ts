@@ -283,8 +283,15 @@ export class UsageReportDomain {
       }
 
       // Layer 1 Pass + Layer 3 Wallet Dual-Pool Settlement (inviolable protected floor!)
-      const subTotal = billingCtx.subscription?.monthlyTokensTotal ?? 0
-      const subRemaining = billingCtx.subscription
+      // NEVER absorb `monthly_tokens_used` on `pool_unit = 'points'` rows (P0-4/P0-5),
+      // and NEVER absorb gated tokens into frozen unpaid trial passes (P1-7)!
+      const activeSubIsPoints =
+        billingCtx.subscription?.poolUnit === 'points' || (billingCtx.subscription?.poolPointsTotal ?? 0) > 0
+      const activeSubIsFrozenTrial =
+        Boolean(billingCtx.subscription?.workerFrozenReason) &&
+        (billingCtx.subscription?.planKind === 'trial_welcome' || billingCtx.subscription?.planKind === 'referral_trial')
+      const subTotal = !activeSubIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensTotal : 0
+      const subRemaining = !activeSubIsPoints && billingCtx.subscription
         ? Math.max(0, subTotal - billingCtx.subscription.monthlyTokensUsed)
         : 0
       const prevNonPassBillable = Math.max(
@@ -306,11 +313,12 @@ export class UsageReportDomain {
         overageUnitTokens: policy?.overageUnitTokens ?? 0,
         overageCreditsPerUnit: policy?.overageCreditsPerUnit ?? 0,
         policy: lanePolicy,
+        disallowGatedPass: activeSubIsFrozenTrial,
       })
 
       const passAbsorbed = settlement.totalPassAbsorbed
       let nextSubTokensUsed = billingCtx.subscription ? billingCtx.subscription.monthlyTokensUsed : 0
-      if (billingCtx.subscription && passAbsorbed > 0) {
+      if (billingCtx.subscription && !activeSubIsPoints && passAbsorbed > 0) {
         await client.query(
           `UPDATE billing_subscriptions
            SET monthly_tokens_used = monthly_tokens_used + $2, updated_at = NOW()
@@ -333,26 +341,34 @@ export class UsageReportDomain {
       const nowIso = new Date().toISOString()
 
       const billingAuth = this.ctx.billingAuthority
-      let remoteOutboxId: string | null = null
+      let remoteOutboxIds: string[] = []
       let objectiveMetersJson = '[]'
       let reportAuthorityMode = 'standalone'
+      const hasLocalPricing = Boolean(policy?.overageMode === 'metered_overage' && policy.overageUnitTokens > 0 && policy.overageCreditsPerUnit > 0)
+      const turnDue = Math.max(0, settlement.totalDueCredits - prevCreditsCharged - prevWorkerArrears)
+      const hasStandalonePointsPool =
+        activeSubIsPoints ||
+        (billingAuth?.mode === 'standalone' && hasLocalPricing && (await client.query(
+          `SELECT 1 FROM billing_subscriptions WHERE billing_account_id = $1 AND status = 'active' AND period_end > NOW() AND (pool_unit = 'points' OR pool_points_total > 0) LIMIT 1`,
+          [billingCtx.account.id],
+        )).rows.length > 0)
+      const chargeLocalWalletTx = async (amount: number, reason: string, idemKey: string) => {
+        const c = await this.ctx.chargeCreditsTx(client, { subject: billingCtx.walletSubject, projectId, amountCredits: amount, reason, idempotencyKey: idemKey, metadata: { billingAccountId: billingCtx.account.id, actorSubject: subject, lane: body.lane ?? null } })
+        ledgerEntry = c.entry
+        return { balanceAfter: c.account.balanceCredits, entryId: c.entry.id }
+      }
+      const authorityDebitInput = {
+        projectId, subject, billingAccount: billingCtx.account, walletSubject: billingCtx.walletSubject,
+        lane: effectiveLane, isGatedLane: lanePolicy.enabled && effectiveLaneClass === 'gated',
+        idempotencyKey: body.idempotencyKey, occurredAt: nowIso, deltaInput, deltaCacheRead, deltaOutput,
+        deltaBillableTokens, deltaProtectedBillable, deltaGatedBillable, protectedLane: protectedLaneKey, gatedLane: gatedLaneKey,
+        effectiveModel, turnDueCredits: turnDue, protectedDueCredits: settlement.protectedDue, gatedDueCredits: settlement.gatedDue,
+        localPassAbsorbed: passAbsorbed, hasLocalPricing, lanePolicy, metadata: body.metadata, chargeLocalWalletTx,
+      }
 
       if (billingAuth && billingAuth.mode !== 'standalone') {
-        const turnDue = Math.max(0, settlement.totalDueCredits - prevCreditsCharged - prevWorkerArrears)
-        const remotePrep = await billingAuth.prepareRemoteUsageDebitTx(client, {
-          projectId, subject, billingAccount: billingCtx.account, walletSubject: billingCtx.walletSubject,
-          lane: effectiveLane, isGatedLane: lanePolicy.enabled && effectiveLaneClass === 'gated',
-          idempotencyKey: body.idempotencyKey, occurredAt: nowIso, deltaInput, deltaCacheRead, deltaOutput,
-          deltaBillableTokens, effectiveModel, turnDueCredits: turnDue,
-          protectedDueCredits: settlement.protectedChargeNow, gatedDueCredits: settlement.gatedChargeNow + settlement.newWorkerArrearsDelta,
-          lanePolicy, metadata: body.metadata,
-          chargeLocalWalletTx: async (amount, reason, idemKey) => {
-            const c = await this.ctx.chargeCreditsTx(client, { subject: billingCtx.walletSubject, projectId, amountCredits: amount, reason, idempotencyKey: idemKey, metadata: { billingAccountId: billingCtx.account.id, actorSubject: subject, lane: body.lane ?? null } })
-            ledgerEntry = c.entry
-            return { balanceAfter: c.account.balanceCredits, entryId: c.entry.id }
-          },
-        })
-        remoteOutboxId = remotePrep.outboxId
+        const remotePrep = await billingAuth.prepareRemoteUsageDebitTx(client, authorityDebitInput)
+        remoteOutboxIds = remotePrep.outboxIds
         objectiveMetersJson = JSON.stringify(remotePrep.objectiveMeters)
         reportAuthorityMode = remotePrep.authorityMode
         chargedCredits = remotePrep.localWalletCharged
@@ -361,7 +377,18 @@ export class UsageReportDomain {
         effWorkerArrearsDelta = remotePrep.localWorkerArrearsDelta
         nextWorkerArrears = prevWorkerArrears + effWorkerArrearsDelta
         if (remotePrep.localWalletBalanceAfter !== undefined) availableBalanceCredits = remotePrep.localWalletBalanceAfter
-        nextCreditsCharged = prevCreditsCharged + chargedCredits
+        nextCreditsCharged = prevCreditsCharged + remotePrep.localPointsPoolDebited + remotePrep.localWalletCharged + remotePrep.storeQueuedCredits
+        if (policy && policy.overageCreditsPerUnit > 0) nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+      } else if (billingAuth && hasStandalonePointsPool && hasLocalPricing) {
+        const spRes = await billingAuth.applyStandalonePointsUsageTx(client, authorityDebitInput)
+        objectiveMetersJson = JSON.stringify(spRes.objectiveMeters)
+        chargedCredits = spRes.localWalletCharged
+        effProtectedChargeNow = spRes.localProtectedCharged
+        effGatedChargeNow = spRes.localGatedCharged
+        effWorkerArrearsDelta = spRes.localWorkerArrearsDelta
+        nextWorkerArrears = prevWorkerArrears + effWorkerArrearsDelta
+        if (spRes.localWalletBalanceAfter !== undefined) availableBalanceCredits = spRes.localWalletBalanceAfter
+        nextCreditsCharged = prevCreditsCharged + spRes.localPointsPoolDebited + spRes.localWalletCharged
         if (policy && policy.overageCreditsPerUnit > 0) nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
       } else if (policy?.overageMode === 'metered_overage' && settlement.totalChargeNow > 0) {
         const effectiveIncluded = policy.includedTokensPerProject + bonusTokens
@@ -740,13 +767,14 @@ export class UsageReportDomain {
         chargedCredits,
         ledgerEntry,
         emittedEvents,
-        remoteOutboxId,
+        remoteOutboxIds,
       }
     })
 
     let finalChargedCredits = result.chargedCredits
-    if (!result.deduplicated && 'remoteOutboxId' in result && result.remoteOutboxId && this.ctx.billingAuthority) {
-      const delivery = await this.ctx.billingAuthority.settleRemoteUsageDebitPostTx(result.remoteOutboxId)
+    const remoteOutboxIds = !result.deduplicated && 'remoteOutboxIds' in result ? result.remoteOutboxIds : undefined
+    if (remoteOutboxIds && remoteOutboxIds.length > 0 && this.ctx.billingAuthority) {
+      const delivery = await this.ctx.billingAuthority.settleRemoteUsageDebitPostTx(remoteOutboxIds)
       if (delivery?.outcome === 'sent' && delivery.receipt) {
         finalChargedCredits += Math.ceil(Number(delivery.receipt.chargedPoints ?? 0))
       }

@@ -564,60 +564,42 @@ export class ContainerStore {
   private getMonthlyPlans(): MonthlyPlanDefinition[] { return this.container.pricingPolicy?.monthlyPlans ?? [] }
   private findMonthlyPlan(planId: string): MonthlyPlanDefinition | null { return this.getMonthlyPlans().find((p) => p.id === planId) ?? null }
   findPlanCatalogEntry(planId: string): PlanCatalogEntry | null { return this.entitlementsService.getPlanCatalog().find((p) => p.planId === planId) ?? null }
+  private async hydrateActivePlanOverride(input: { subject: string | null; isGuest?: boolean; isExplicitOperator?: boolean; billingAccountId?: string | null; queryable?: Pool | PoolClient }) {
+    if (this.billingAuthority.mode === 'standalone' || !input.subject) return undefined
+    const snap = await this.billingAuthority.getBillingSnapshot(input.subject, { isGuest: input.isGuest, isExplicitOperator: input.isExplicitOperator, billingAccountId: input.billingAccountId, queryable: input.queryable })
+    return snap.activePlan ? { planId: snap.activePlan.planId, planLabel: snap.activePlan.planLabel, tierOrder: snap.activePlan.tierOrder, entitlementsSnapshot: snap.activePlan.entitlementsSnapshot } : null
+  }
   async resolveRuntimeEntitlementsForSubject(input: {
-    subject: string
-    isGuest?: boolean
-    isExplicitOperator?: boolean
-    billingAccountId?: string | null
-    laneQuotaPolicy?: import('@agentrouter-top/container-protocol').LaneQuotaPolicy | null
-    queryable?: Pool | PoolClient
+    subject: string; isGuest?: boolean; isExplicitOperator?: boolean; billingAccountId?: string | null
+    laneQuotaPolicy?: import('@agentrouter-top/container-protocol').LaneQuotaPolicy | null; queryable?: Pool | PoolClient
   }): Promise<RuntimeEntitlementsSummary> {
+    const activePlanOverride = await this.hydrateActivePlanOverride(input)
     const resolved = await this.entitlementsService.resolveForSubject({
-      subject: input.subject,
-      isGuest: input.isGuest ?? input.subject.startsWith('gst_'),
+      subject: input.subject, isGuest: input.isGuest ?? input.subject.startsWith('gst_'),
       isExplicitOperator: input.isExplicitOperator ?? this.operatorSubjects.includes(input.subject),
-      billingAccountId: input.billingAccountId,
-      queryable: input.queryable,
+      billingAccountId: input.billingAccountId, queryable: input.queryable,
+      ...(activePlanOverride !== undefined ? { activePlanOverride } : {}),
     })
-    return this.entitlementsService.buildRuntimeEntitlementsSummary(
-      resolved,
-      input.laneQuotaPolicy ?? this.resolveLaneQuotaPolicy().policy,
-    )
+    return this.entitlementsService.buildRuntimeEntitlementsSummary(resolved, input.laneQuotaPolicy ?? this.resolveLaneQuotaPolicy().policy)
   }
 
-  private mapProjectRow(
-    row: Record<string, unknown>,
-    availableBalanceCredits?: number,
-    overlay?: ProjectBillingOverlay,
-  ): Project {
-    return mapProject(row, this.getUsageQuotaPolicy(), {
-      billingMode: this.getBillingMode(),
-      autoReleaseSubjects: this.autoReleaseSubjects,
-      ...(overlay ?? {}),
-      ...(availableBalanceCredits !== undefined ? { availableBalanceCredits } : {}),
-    })
+  private mapProjectRow(row: Record<string, unknown>, availableBalanceCredits?: number, overlay?: ProjectBillingOverlay): Project {
+    return mapProject(row, this.getUsageQuotaPolicy(), { billingMode: this.getBillingMode(), autoReleaseSubjects: this.autoReleaseSubjects, ...(overlay ?? {}), ...(availableBalanceCredits !== undefined ? { availableBalanceCredits } : {}) })
   }
 
-  private async enrichProjectRows(
-    rows: Record<string, unknown>[],
-    queryable: Pool | PoolClient = this.pool,
-    balanceOverrides?: Map<string, number>,
-  ): Promise<Project[]> {
+  private async enrichProjectRows(rows: Record<string, unknown>[], queryable: Pool | PoolClient = this.pool, balanceOverrides?: Map<string, number>): Promise<Project[]> {
+    const remoteSnapshotsByKey = this.billingAuthority.mode !== 'standalone' && rows.length > 0
+      ? await this.billingAuthority.hydrateSnapshotsForPairs(rows.map((r) => ({ subject: String(r.subject), billingAccountId: r.billing_account_id ? String(r.billing_account_id) : null })), queryable)
+      : undefined
     const projects = await enrichProjectRowsQuery({
-      rows,
-      queryable,
-      policy: this.getUsageQuotaPolicy(),
-      billingMode: this.getBillingMode(),
-      balanceOverrides,
-      autoReleaseSubjects: this.autoReleaseSubjects,
-      laneQuotaEnvOverride: this.laneQuotaEnvOverride,
+      rows, queryable, policy: this.getUsageQuotaPolicy(), billingMode: this.getBillingMode(), balanceOverrides,
+      autoReleaseSubjects: this.autoReleaseSubjects, laneQuotaEnvOverride: this.laneQuotaEnvOverride, remoteSnapshotsByKey,
       loadActiveLeasesByWallet: (q, ws) => this.dualPoolLeasesDomain.getActiveLeaseTotalsByWalletTx(q, ws),
     })
-    return this.entitlementsService.attachRuntimeEntitlementsToProjects(
-      projects,
-      this.resolveLaneQuotaPolicy().policy,
-      queryable,
-    )
+    const activePlanOverridesByKey = remoteSnapshotsByKey
+      ? new Map([...remoteSnapshotsByKey.entries()].map(([k, s]) => [k, s.activePlan ? { planId: s.activePlan.planId, planLabel: s.activePlan.planLabel, tierOrder: s.activePlan.tierOrder, entitlementsSnapshot: s.activePlan.entitlementsSnapshot } : null]))
+      : undefined
+    return this.entitlementsService.attachRuntimeEntitlementsToProjects(projects, this.resolveLaneQuotaPolicy().policy, queryable, activePlanOverridesByKey)
   }
 
   // ---- Traffic Metering & Local Account Auth Facade -----------------------------------------------------
@@ -654,8 +636,14 @@ export class ContainerStore {
   getPlanCatalog: EntitlementsService['getPlanCatalog'] = (...a) => this.entitlementsService.getPlanCatalog(...a)
   getEntitlementDefinitions: EntitlementsService['getDefinitions'] = (...a) => this.entitlementsService.getDefinitions(...a)
   getDefaultEntitlements: EntitlementsService['getDefaultEntitlements'] = (...a) => this.entitlementsService.getDefaultEntitlements(...a)
-  resolveAccountEntitlements: EntitlementsService['resolveForSubject'] = (...a) => this.entitlementsService.resolveForSubject(...a)
-  evaluateAccountEntitlement: EntitlementsService['evaluateForSubject'] = (...a) => this.entitlementsService.evaluateForSubject(...a)
+  resolveAccountEntitlements: EntitlementsService['resolveForSubject'] = async (input) => {
+    const activePlanOverride = input.activePlanOverride !== undefined ? input.activePlanOverride : await this.hydrateActivePlanOverride(input)
+    return this.entitlementsService.resolveForSubject({ ...input, ...(activePlanOverride !== undefined ? { activePlanOverride } : {}) })
+  }
+  evaluateAccountEntitlement: EntitlementsService['evaluateForSubject'] = async (input) => {
+    const activePlanOverride = input.activePlanOverride !== undefined ? input.activePlanOverride : await this.hydrateActivePlanOverride(input)
+    return this.entitlementsService.evaluateForSubject({ ...input, ...(activePlanOverride !== undefined ? { activePlanOverride } : {}) })
+  }
   formatEntitlementBlockedMessage: EntitlementsService['formatBlockedMessage'] = (...a) => this.entitlementsService.formatBlockedMessage(...a)
   getBillingSnapshot: BillingAuthority['getBillingSnapshot'] = (...a) => this.billingAuthority.getBillingSnapshot(...a)
   claimTrialGrant: BillingAuthority['claimTrialGrant'] = (...a) => this.billingAuthority.claimTrialGrant(...a)
@@ -699,53 +687,42 @@ export class ContainerStore {
   releaseProject: ProjectsDomain['releaseProject'] = (...a) => this.projectsDomain.releaseProject(...a)
   getEvents: EventsDomain['getEvents'] = (...a) => this.eventsDomain.getEvents(...a)
   getHydrationEvents: EventsDomain['getHydrationEvents'] = (...a) => this.eventsDomain.getHydrationEvents(...a)
-  postCustomerMessage: EventsDomain['postCustomerMessage'] = (
-    projectId,
-    expectedAccess,
-    actorName,
-    input,
-  ) => {
+  postCustomerMessage: EventsDomain['postCustomerMessage'] = (projectId, expectedAccess, actorName, input) => {
     const extraMeta: Record<string, unknown> = {}
     if (input.meta) {
       const reserved = new Set(['previewProjectId', 'moduleId', 'modulePath', 'sectionTitle'])
-      for (const [k, v] of Object.entries(input.meta)) {
-        if (!reserved.has(k) && v !== undefined) {
-          extraMeta[k] = v
-        }
-      }
+      for (const [k, v] of Object.entries(input.meta)) { if (!reserved.has(k) && v !== undefined) extraMeta[k] = v }
     }
-    if (Object.keys(extraMeta).length > 0) {
-      return this.pendingCustomerMessageMeta.run(extraMeta, () =>
-        this.eventsDomain.postCustomerMessage(projectId, expectedAccess, actorName, input),
-      )
-    }
-    return this.eventsDomain.postCustomerMessage(projectId, expectedAccess, actorName, input)
+    const run = () => Object.keys(extraMeta).length > 0
+      ? this.pendingCustomerMessageMeta.run(extraMeta, () => this.eventsDomain.postCustomerMessage(projectId, expectedAccess, actorName, input))
+      : this.eventsDomain.postCustomerMessage(projectId, expectedAccess, actorName, input)
+    return this.billingAuthority.runWithPrefetchedProjectSnapshot(projectId, run)
   }
   postAgentEvent: EventsDomain['postAgentEvent'] = (...a) => this.eventsDomain.postAgentEvent(...a)
   publishDeliverables: EventsDomain['publishDeliverables'] = (...a) => this.eventsDomain.publishDeliverables(...a)
   proposeVault: EventsDomain['proposeVault'] = (...a) => this.eventsDomain.proposeVault(...a)
-  respondToCard: CardsDomain['respondToCard'] = (...a) => this.cardsDomain.respondToCard(...a)
-  devSimulatedCheckout: ProjectLifecycleDomain['devSimulatedCheckout'] = (...a) => this.lifecycleDomain.devSimulatedCheckout(...a)
+  respondToCard: CardsDomain['respondToCard'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.cardsDomain.respondToCard(...a))
+  devSimulatedCheckout: ProjectLifecycleDomain['devSimulatedCheckout'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.lifecycleDomain.devSimulatedCheckout(...a))
   unlockUpload: ProjectLifecycleDomain['unlockUpload'] = (...a) => this.lifecycleDomain.unlockUpload(...a)
   updateStudioStatus: ProjectLifecycleDomain['updateStudioStatus'] = (...a) => this.lifecycleDomain.updateStudioStatus(...a)
   purgeProject: ProjectLifecycleDomain['purgeProject'] = (...a) => this.lifecycleDomain.purgeProject(...a)
   listAnnotations: AnnotationsDomain['listAnnotations'] = (...a) => this.annotationsDomain.listAnnotations(...a)
-  createAnnotation: AnnotationsDomain['createAnnotation'] = (...a) => this.annotationsDomain.createAnnotation(...a)
-  createAnnotationBatch: AnnotationsDomain['createAnnotationBatch'] = (...a) => this.annotationsDomain.createAnnotationBatch(...a)
+  createAnnotation: AnnotationsDomain['createAnnotation'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.annotationsDomain.createAnnotation(...a))
+  createAnnotationBatch: AnnotationsDomain['createAnnotationBatch'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.annotationsDomain.createAnnotationBatch(...a))
   updateAnnotationAsCustomer: AnnotationsDomain['updateAnnotationAsCustomer'] = (...a) => this.annotationsDomain.updateAnnotationAsCustomer(...a)
   updateAnnotationAsBridge: AnnotationsDomain['updateAnnotationAsBridge'] = (...a) => this.annotationsDomain.updateAnnotationAsBridge(...a)
   resolveAnnotationsAsBridge: AnnotationsDomain['resolveAnnotationsAsBridge'] = (...a) => this.annotationsDomain.resolveAnnotationsAsBridge(...a)
 
   // ---- Sandbox Files, Cloud Text Primitives & Dual-Layer Spaces Facade ----------------------------------
-  uploadFile: SandboxFilesDomain['uploadFile'] = (...a) => this.sandboxFilesDomain.uploadFile(...a)
-  uploadFileStream: SandboxFilesDomain['uploadFileStream'] = (...a) => this.sandboxFilesDomain.uploadFileStream(...a)
+  uploadFile: SandboxFilesDomain['uploadFile'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0].projectId, () => this.sandboxFilesDomain.uploadFile(...a))
+  uploadFileStream: SandboxFilesDomain['uploadFileStream'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0].projectId, () => this.sandboxFilesDomain.uploadFileStream(...a))
   instantCheckProjectFiles: SandboxFilesDomain['instantCheckProjectFiles'] = (...a) => this.sandboxFilesDomain.instantCheckProjectFiles(...a)
   createPresignedProjectUpload: SandboxFilesDomain['createPresignedProjectUpload'] = (...a) => this.sandboxFilesDomain.createPresignedProjectUpload(...a)
-  completePresignedProjectUpload: SandboxFilesDomain['completePresignedProjectUpload'] = (...a) => this.sandboxFilesDomain.completePresignedProjectUpload(...a)
+  completePresignedProjectUpload: SandboxFilesDomain['completePresignedProjectUpload'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0].projectId, () => this.sandboxFilesDomain.completePresignedProjectUpload(...a))
   listProjectFiles: SandboxFilesDomain['listProjectFiles'] = (...a) => this.sandboxFilesDomain.listProjectFiles(...a)
   getFileForDownload: SandboxFilesDomain['getFileForDownload'] = (...a) => this.sandboxFilesDomain.getFileForDownload(...a)
   deleteProjectFile: SandboxFilesDomain['deleteProjectFile'] = (...a) => this.sandboxFilesDomain.deleteProjectFile(...a)
-  saveWorkingDraftFile: SandboxFilesDomain['saveWorkingDraftFile'] = (...a) => this.sandboxFilesDomain.saveWorkingDraftFile(...a)
+  saveWorkingDraftFile: SandboxFilesDomain['saveWorkingDraftFile'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.sandboxFilesDomain.saveWorkingDraftFile(...a))
   organizeProjectFiles: SandboxFilesDomain['organizeProjectFiles'] = (...a) => this.sandboxFilesDomain.organizeProjectFiles(...a)
   getUnifiedWorkspaceTree = async (expectedAccess: string | ProjectAccessContext, options: { includeArchived?: boolean } = {}) => {
     const subject = typeof expectedAccess === 'string' ? expectedAccess : expectedAccess.subject
@@ -757,8 +734,8 @@ export class ContainerStore {
   }
   getSandboxManifest: SandboxFilesDomain['getSandboxManifest'] = (...a) => this.sandboxFilesDomain.getSandboxManifest(...a)
   readCloudSpaceTextFile: CloudTextDomain['readCloudSpaceTextFile'] = (...a) => this.cloudTextDomain.readCloudSpaceTextFile(...a)
-  writeCloudSpaceTextFile: CloudTextDomain['writeCloudSpaceTextFile'] = (...a) => this.cloudTextDomain.writeCloudSpaceTextFile(...a)
-  patchCloudSpaceTextFile: CloudTextDomain['patchCloudSpaceTextFile'] = (...a) => this.cloudTextDomain.patchCloudSpaceTextFile(...a)
+  writeCloudSpaceTextFile: CloudTextDomain['writeCloudSpaceTextFile'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.cloudTextDomain.writeCloudSpaceTextFile(...a))
+  patchCloudSpaceTextFile: CloudTextDomain['patchCloudSpaceTextFile'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.cloudTextDomain.patchCloudSpaceTextFile(...a))
   resolveProjectMasterDoc: MasterDocCompilerDomain['resolveProjectMasterDoc'] = (...a) => this.masterDocDomain.resolveProjectMasterDoc(...a)
   compileProjectMasterDoc: MasterDocCompilerDomain['compileProjectMasterDoc'] = (...a) => this.masterDocDomain.compileProjectMasterDoc(...a)
   listSharedSpaces: SharedSpacesDomain['listSharedSpaces'] = (...a) => this.sharedSpacesDomain.listSharedSpaces(...a)

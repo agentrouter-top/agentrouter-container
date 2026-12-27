@@ -11,6 +11,9 @@ import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { enqueueTelemetryEvent } from '../../telemetry.ts'
 import {
+  clearFrozenUnpaidTrialsOnPaidFundingTx,
+} from './trial-grants-repo.ts'
+import {
   mapCreditAccount,
   mapCreditHold,
   mapCreditLedgerEntry,
@@ -167,6 +170,9 @@ export class WalletDomain {
     )
     const entry = mapCreditLedgerEntry(entryRes.rows[0]!)
     const simulated = isSimulatedLedgerKey(idempotencyKey, metadata)
+    if (type === 'topup' && amountCredits > 0 && !simulated) {
+      await clearFrozenUnpaidTrialsOnPaidFundingTx(client, subject)
+    }
     if (type === 'grant') {
       await enqueueTelemetryEvent(client, {
         idempotencyKey: `ledger:${entry.id}`,

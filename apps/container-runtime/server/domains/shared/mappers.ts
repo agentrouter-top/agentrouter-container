@@ -267,7 +267,7 @@ export function toIsoOrNull(val: unknown): string | null {
 export function mapProject(
   row: Record<string, unknown>,
   usageQuotaPolicy: UsageQuotaPolicy | null = null,
-  overlay: ProjectBillingOverlay = {},
+  overlay: ProjectBillingOverlay & { pools?: readonly import('@agentrouter-top/container-protocol').BillingQuotaPool[] } = {},
 ): Project {
   const hasRecordedUsage =
     Number(row.usage_billable_tokens ?? 0) > 0 ||
@@ -322,6 +322,7 @@ export function mapProject(
           availableBalanceCredits: overlay.availableBalanceCredits,
           projRow: row,
           leases: overlay.activeLeases,
+          ...(overlay.pools ? { pools: overlay.pools } : {}),
         })
       : rawSummary
 
@@ -372,12 +373,10 @@ export async function enrichProjectRowsQuery(params: {
   balanceOverrides?: Map<string, number>
   autoReleaseSubjects?: ReadonlySet<string>
   laneQuotaEnvOverride?: LaneQuotaPolicyOverride | null
-  loadActiveLeasesByWallet?: (
-    queryable: Pool | PoolClient,
-    walletSubjects: readonly string[],
-  ) => Promise<Map<string, WalletActiveLeaseTotals>>
+  remoteSnapshotsByKey?: ReadonlyMap<string, import('@agentrouter-top/container-protocol').BillingSnapshot>
+  loadActiveLeasesByWallet?: (queryable: Pool | PoolClient, walletSubjects: readonly string[]) => Promise<Map<string, WalletActiveLeaseTotals>>
 }): Promise<Project[]> {
-  const { rows, queryable, policy, billingMode, balanceOverrides, autoReleaseSubjects, laneQuotaEnvOverride, loadActiveLeasesByWallet } = params
+  const { rows, queryable, policy, billingMode, balanceOverrides, autoReleaseSubjects, laneQuotaEnvOverride, remoteSnapshotsByKey, loadActiveLeasesByWallet } = params
   if (rows.length === 0) return []
   const periodKey = currentBillingPeriodKey()
 
@@ -496,43 +495,33 @@ export async function enrichProjectRowsQuery(params: {
 
   return rows.map((row) => {
     const subject = String(row.subject)
-    const acc = row.billing_account_id
-      ? accountsById.get(String(row.billing_account_id))
-      : personalBySubject.get(subject)
+    const acc = row.billing_account_id ? accountsById.get(String(row.billing_account_id)) : personalBySubject.get(subject)
     const sub = acc ? activeSubsByAccount.get(acc.id) ?? null : null
+    const subIsPoints = sub?.poolUnit === 'points' || (sub?.poolPointsTotal ?? 0) > 0
     const walletSubject = acc?.walletSubject ?? subject
     const memberKey = acc && acc.type === 'organization' ? `${acc.id}::${subject}` : null
+    const remoteSnap = remoteSnapshotsByKey?.get(`${subject}::${row.billing_account_id ? String(row.billing_account_id) : ''}`)
     const overlay: ProjectBillingOverlay = {
       billingMode,
       payerType: acc?.type ?? 'personal',
       payerAccountId: acc?.id ?? (row.billing_account_id ? String(row.billing_account_id) : null),
       payerName: acc?.name ?? null,
-      monthlyPassTokensTotal: sub ? sub.monthlyTokensTotal : null,
-      monthlyPassTokensUsed: sub ? sub.monthlyTokensUsed : 0,
-      monthlyPassPlanLabel: sub ? sub.planLabel : null,
-      ...(memberKey !== null
-        ? {
-            memberMonthlyTokenLimit: memberLimits.has(memberKey)
-              ? (memberLimits.get(memberKey) ?? null)
-              : null,
-            memberMonthlyTokensUsed: memberUsage.get(memberKey) ?? 0,
-          }
-        : {}),
+      monthlyPassTokensTotal: sub && !subIsPoints ? sub.monthlyTokensTotal : null,
+      monthlyPassTokensUsed: sub && !subIsPoints ? sub.monthlyTokensUsed : 0,
+      monthlyPassPlanLabel: remoteSnap?.activePlan?.planLabel ?? (sub ? sub.planLabel : null),
+      ...(memberKey !== null ? { memberMonthlyTokenLimit: memberLimits.has(memberKey) ? (memberLimits.get(memberKey) ?? null) : null, memberMonthlyTokensUsed: memberUsage.get(memberKey) ?? 0 } : {}),
     }
-
     const overrideBalance = balanceOverrides?.get(String(row.id))
-    const liveBalance =
-      overrideBalance !== undefined
-        ? overrideBalance
-        : policy?.overageMode === 'metered_overage'
-          ? (walletBalances.get(walletSubject) ?? 0)
-          : undefined
-    const resolvedLane = resolveEffectiveLaneQuotaPolicy({ usageQuotaPolicy: policy, envOverride: laneQuotaEnvOverride, activePlanId: sub?.planId ?? null, activePlanLaneQuotaPolicy: sub?.planSnapshot?.laneQuotaPolicy ?? null, accountOverride: acc?.laneQuotaOverride })
+    const liveBalance = overrideBalance !== undefined ? overrideBalance : remoteSnap ? remoteSnap.wallet.effectiveTotalBalancePoints : policy?.overageMode === 'metered_overage' ? (walletBalances.get(walletSubject) ?? 0) : undefined
+    const resolvedLane = resolveEffectiveLaneQuotaPolicy({
+      usageQuotaPolicy: policy, envOverride: laneQuotaEnvOverride,
+      activePlanId: remoteSnap?.activePlan?.planId ?? sub?.planId ?? null,
+      activePlanLaneQuotaPolicy: remoteSnap?.activePlan?.laneQuotaPolicySnapshot ?? sub?.planSnapshot?.laneQuotaPolicy ?? null,
+      accountOverride: acc?.laneQuotaOverride,
+    })
     return mapProject(row, policy, {
-      ...overlay,
-      laneQuotaPolicy: resolvedLane.policy,
-      laneQuotaSource: resolvedLane.source,
-      activeLeases: activeLeasesByWallet.get(walletSubject),
+      ...overlay, laneQuotaPolicy: resolvedLane.policy, laneQuotaSource: resolvedLane.source, activeLeases: activeLeasesByWallet.get(walletSubject),
+      ...(remoteSnap?.pools ? { pools: remoteSnap.pools } : {}),
       ...(effectiveAutoReleaseSubjects ? { autoReleaseSubjects: effectiveAutoReleaseSubjects } : {}),
       ...(liveBalance !== undefined ? { availableBalanceCredits: liveBalance } : {}),
     })

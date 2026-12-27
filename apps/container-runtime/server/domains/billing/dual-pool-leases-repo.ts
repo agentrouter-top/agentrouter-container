@@ -7,6 +7,7 @@ import type { Pool, PoolClient } from 'pg'
 import {
   AcquireWorkerLeaseRequestSchema,
   ReleaseWorkerLeaseRequestSchema,
+  computeTotalPoolWorkerAllowance,
   evaluateUsageQuotaState,
   type AcquireWorkerLeaseResponse,
   type LaneQuotaAccountSnapshot,
@@ -391,6 +392,8 @@ export class DualPoolLeasesDomain {
           ? remoteAuthMeta.snapshot.pools
           : activeSubPools
 
+      const activeSubIsPoints =
+        activeSub?.poolUnit === 'points' || (activeSub?.poolPointsTotal ?? 0) > 0
       const buildSnap = (totals: WalletActiveLeaseTotals): LaneQuotaAccountSnapshot => ({
         payerType: billingCtx.account.type,
         totalBalanceCredits: effectiveBalanceCredits,
@@ -398,8 +401,8 @@ export class DualPoolLeasesDomain {
         minCreditsToContinue,
         projectQuotaBlocked: evaluated.blocked,
         projectQuotaStatus: evaluated.quotaStatus,
-        monthlyPassTokensTotal: evaluated.monthlyPassTokensTotal,
-        monthlyPassTokensUsed: evaluated.monthlyPassTokensUsed,
+        monthlyPassTokensTotal: activeSubIsPoints ? null : evaluated.monthlyPassTokensTotal,
+        monthlyPassTokensUsed: activeSubIsPoints ? 0 : evaluated.monthlyPassTokensUsed,
         effectiveIncludedTokens: evaluated.effectiveIncludedTokens,
         nonPassBillableTokens: Math.max(0, billableTokens - monthlyTokensCharged),
         hardCapTokens: evaluated.hardCapTokens,
@@ -509,7 +512,24 @@ export class DualPoolLeasesDomain {
       if (isGatedEnabled) {
         // True waterfall: Layer 0/1 (Quota Pool / Monthly Pass) -> Layer 2 (Project Included) -> Layer 3 (Wallet) -> Unmetered Pilot
         const minTokenCap = Math.max(1, estTokens)
-        const canTakeQuotaPool = decision.reason === 'allowed_quota_pool'
+        const poolAllowance =
+          Array.isArray(snap.pools) && snap.pools.length > 0
+            ? computeTotalPoolWorkerAllowance(snap.pools, lanePolicy)
+            : null
+        const availPoolPoints = poolAllowance
+          ? Math.max(0, poolAllowance.totalPoolWorkerPoints - leaseTotals.activeLeasedCredits)
+          : 0
+        const availPoolTokens = poolAllowance
+          ? Math.max(0, poolAllowance.totalPoolWorkerTokens - leaseTotals.activeLeasedPassTokens)
+          : 0
+        const canTakeQuotaPoolPoints =
+          decision.reason === 'allowed_quota_pool' &&
+          availPoolPoints > 0 &&
+          (leaseTotals.activeWorkerLeases === 0 || availPoolPoints >= Math.max(1, estCredits))
+        const canTakeQuotaPoolTokens =
+          decision.reason === 'allowed_quota_pool' &&
+          availPoolTokens > 0 &&
+          (leaseTotals.activePassLeases === 0 || availPoolTokens >= minTokenCap)
         const canTakePass =
           decision.laneAvailablePassTokens > 0 &&
           (leaseTotals.activePassLeases === 0 || decision.laneAvailablePassTokens >= minTokenCap)
@@ -525,9 +545,12 @@ export class DualPoolLeasesDomain {
             ? minCreditsToContinue > 0 || availCredits > 0
             : availCredits >= Math.max(minCreditsToContinue, estCredits))
 
-        if (canTakeQuotaPool) {
+        if (canTakeQuotaPoolPoints) {
           poolSource = 'monthly_pass'
           reservedCredits = estCredits
+        } else if (canTakeQuotaPoolTokens) {
+          poolSource = 'monthly_pass'
+          reservedTokens = Math.min(availPoolTokens, estTokens)
         } else if (canTakePass) {
           poolSource = 'monthly_pass'
           reservedTokens = Math.min(decision.laneAvailablePassTokens, estTokens)

@@ -15,6 +15,7 @@ import {
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { buildImmutablePlanSnapshot } from './plan-catalog-repo.ts'
+import { clearFrozenUnpaidTrialsOnPaidFundingTx } from './trial-grants-repo.ts'
 import {
   mapBillingAccountMember,
   mapBillingAccountRow,
@@ -509,6 +510,7 @@ export class OrgSubscriptionsDomain {
         })
         updatedAccount = charged.account
         ledgerEntry = charged.entry
+        await clearFrozenUnpaidTrialsOnPaidFundingTx(client, subject, targetAccount.id)
       }
 
       let carryRemaining = 0

@@ -25,6 +25,7 @@ export const BILLING_OUTBOX_ABANDONED_EVENT = 'billing.outbox_abandoned.v1'
 
 export const STORE_CACHE_INVALIDATING_EVENTS = new Set<string>([
   'order.paid.v1',
+  'order.fulfilled.v1',
   'wallet.credited.v1',
   'operator.wallet_adjusted.v1',
   'operator.subscription_changed.v1',
@@ -179,6 +180,7 @@ export class BillingDebitOutboxService {
               const nextByLane = applyLaneUsageDeltas(parseUsageByLane(pRes.rows[0].usage_by_lane), { [lane]: { arrearsDelta: arrearsInt } })
               await client.query(
                 `UPDATE projects SET worker_arrears_credits = worker_arrears_credits + $2,
+                   overage_credits_charged = GREATEST(0, overage_credits_charged - $2),
                    worker_quota_paused_at = COALESCE(worker_quota_paused_at, NOW()), usage_by_lane = $3::jsonb, updated_at = NOW()
                  WHERE id = $1`,
                 [projectId, arrearsInt, JSON.stringify(nextByLane)],
@@ -187,7 +189,7 @@ export class BillingDebitOutboxService {
           }
           return Number(upd.rows[0].attempts)
         })
-        this.storeClient.invalidateAccount(storeAccountId)
+        if (!receipt.snapshot) this.storeClient.invalidateAccount(storeAccountId)
         if (transitioned !== null) {
           this.onReceiptSettled?.({ outboxId, projectId, storeAccountId, receipt })
           return { id: outboxId, outcome: 'sent', attempts: transitioned, receipt }

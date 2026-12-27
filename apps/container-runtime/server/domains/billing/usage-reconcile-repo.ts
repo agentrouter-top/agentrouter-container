@@ -209,13 +209,8 @@ export class UsageReconcileDomain {
           nextUsageByLane = settleArrearsAcrossLanes(nextUsageByLane, workerArrearsCharge, lanePolicy.gatedLanes[0] ?? 'worker')
         }
         const effectiveBalance = remoteSnap ? remoteSnap.wallet.effectiveTotalBalancePoints : balance
-        if (remoteSnap && nextWorkerArrears > 0) {
-          const remoteReserve = computeWalletTargetReserveCredits(effectiveBalance, billingCtx.account.type, lanePolicy)
-          if (hasRemotePool || effectiveBalance - remoteReserve >= nextWorkerArrears) {
-            nextUsageByLane = settleArrearsAcrossLanes(nextUsageByLane, nextWorkerArrears, lanePolicy.gatedLanes[0] ?? 'worker')
-            nextWorkerArrears = 0
-          }
-        }
+        // NEVER forgive remote `worker_arrears_credits` for free on Store pool/webhook reconcile (P0-6):
+        // unpaid arrears remain recorded on `projects.worker_arrears_credits` until actually settled!
 
         const chargeNow = protChargeNow + workerArrearsCharge
         if (chargeNow > 0 && billingCtx.account.type === 'organization') {

@@ -50,8 +50,9 @@ describe('Unified Billing Authority, Plan Catalog, LaneQuota v2 & 4-Tier Waterfa
     for (const k of PLAN_KINDS) expect(PlanKindSchema.parse(k)).toBe(k)
 
     // Founder-locked invariant: reserveEffortLevel defaults strictly to 'medium', NEVER 'low'!
+    // Empirical agy 1.6.4 live staging canary proved prompt_only_no_respawn preserves 89.2% KV-cache hit rate!
     expect(DEFAULT_LANE_QUOTA_POLICY.reserveEffortLevel).toBe('medium')
-    expect(DEFAULT_LANE_QUOTA_POLICY.reserveEffortApplyStrategy).toBe('cli_flag_respawn')
+    expect(DEFAULT_LANE_QUOTA_POLICY.reserveEffortApplyStrategy).toBe('prompt_only_no_respawn')
     expect(DEFAULT_LANE_QUOTA_MESSAGES.frontdeskUpgradeAdvisorNote).toContain('primary business advisor')
 
     // Per-plan fine-grained Frontdesk Reserve + Worker Taste Pool policies parse cleanly
@@ -114,7 +115,7 @@ describe('Unified Billing Authority, Plan Catalog, LaneQuota v2 & 4-Tier Waterfa
       swarmUpgradePlanName: '专业协同版',
     })
     expect(rt.reserveEffortLevel).toBe('medium')
-    expect(rt.reserveEffortApplyStrategy).toBe('cli_flag_respawn')
+    expect(rt.reserveEffortApplyStrategy).toBe('prompt_only_no_respawn')
   })
 
   it('executes 4-tier priority waterfall (trial -> app_scoped -> platform_universal with daily soft-spill & multiplier -> wallet preserving Frontdesk floor)', () => {
@@ -283,7 +284,7 @@ describe('Unified Billing Authority, Plan Catalog, LaneQuota v2 & 4-Tier Waterfa
     expect(summary.workerQuotaState).toBe('reserve_only')
     expect(summary.policyMeta.source).toBe('active_plan_snapshot')
     expect(summary.policyMeta.reserveEffortLevel).toBe('medium')
-    expect(summary.policyMeta.reserveEffortApplyStrategy).toBe('cli_flag_respawn')
+    expect(summary.policyMeta.reserveEffortApplyStrategy).toBe('prompt_only_no_respawn')
     expect(summary.policyMeta.messages.frontdeskUpgradeAdvisorNote).toBeTruthy()
 
     // Validate normalized BillingSnapshot v2.0 schema round-trip

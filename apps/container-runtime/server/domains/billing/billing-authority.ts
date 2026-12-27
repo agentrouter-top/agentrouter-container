@@ -2,27 +2,20 @@
 // - `StandaloneBillingAuthority`: 100% local PG/PGlite ledger (ZERO network calls — default!).
 // - `PlatformSharedBillingAuthority`: Store Non-NewAPI Metered Provider + 15s cache + SPEC §1.3 resilience + durable outbox.
 // - `HybridBillingAuthority`: Local app pools & wallet burn FIRST, seamless overflow to Store universal plans & wallet via outbox.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Pool, PoolClient } from 'pg'
 import {
-  BillingQuotaPoolSchema,
   BillingSnapshotSchema,
-  PlanKindSchema,
-  PlanScopeSchema,
-  PoolResetPolicySchema,
   classifyLane,
+  computeTotalPoolWorkerAllowance,
   computeWalletTargetReserveCredits,
   evaluateWaterfallDeduction,
-  resolvePoolPriority,
   type BillingAuthorityMode,
   type BillingQuotaPool,
   type BillingSnapshot,
   type LaneQuotaPolicy,
   type ObjectiveMeterObservation,
   type PlanCatalogEntry,
-  type PlanKind,
-  type PlanScope,
-  type PlanSnapshot,
-  type PoolResetPolicy,
   type UsageQuotaPolicy,
   type WaterfallDeductionResult,
   type WorkerQuotaState,
@@ -30,10 +23,27 @@ import {
 import { withTransaction } from '../../db.ts'
 import { mapBillingAccountRow, toIso, toIsoOrNull } from '../shared/mappers.ts'
 import { personalBillingAccountIdFor, type BillingAccountRow } from '../shared/types.ts'
-import { BillingDebitOutboxService, enqueueBillingDebitTx, type BillingOutboxDeliveryResult } from './billing-debit-outbox.ts'
+import {
+  applyLocalPointsLegTx,
+  buildObjectiveMetersFromUsage,
+  buildSplitUsageLegs,
+  computeCachedWorkerBufferPoints,
+  emptyRemoteDebitResult,
+  mapSubscriptionRowToQuotaPool,
+  normalizeStoreQuotaPool,
+  rankActivePlan,
+  sortBillingPools,
+  type PrepareRemoteUsageDebitInput,
+  type PrepareRemoteUsageDebitResult,
+} from './billing-authority-helpers.ts'
+import {
+  BillingDebitOutboxService,
+  enqueueBillingDebitTx,
+  type BillingOutboxDeliveryResult,
+} from './billing-debit-outbox.ts'
 import type { EntitlementsService, ResolvedAccountEntitlementsSnapshot } from './entitlements-service.ts'
 import { resolveEffectiveLaneQuotaPolicy, type LaneQuotaPolicyOverride } from './lane-quota-policy.ts'
-import { parseBillingAuthorityMode, parseStoredPlanSnapshot } from './plan-catalog-repo.ts'
+import { parseBillingAuthorityMode } from './plan-catalog-repo.ts'
 import {
   PlatformStoreClient,
   type StoreCheckoutLinks,
@@ -49,41 +59,106 @@ import {
 } from './trial-grants-repo.ts'
 import { ensureUnifiedPlanSchema } from './unified-plan-schemas.ts'
 
-export interface BillingAuthorityContext { appId?: string; displayName?: string | null; isGuest?: boolean; isExplicitOperator?: boolean; billingAccountId?: string | null; queryable?: Pool | PoolClient; bypassCache?: boolean }
-
-export interface EvaluateUsageDeductionInput { subject: string; amountPoints: number; lane: string; billingAccountId?: string | null; snapshot?: BillingSnapshot; laneQuotaPolicy?: LaneQuotaPolicy; extraPools?: readonly BillingQuotaPool[]; platformWalletPointsOverride?: number }
-
-export interface BillingResilienceDecision { allowed: boolean; degraded: boolean; window: StoreResilienceWindow | 'local'; reason: string; workerQuotaState: WorkerQuotaState }
-
-export interface PrepareRemoteUsageDebitInput {
-  projectId: string; subject: string; billingAccount: BillingAccountRow; walletSubject: string; lane: string; isGatedLane: boolean
-  idempotencyKey: string; occurredAt: string; deltaInput: number; deltaCacheRead: number; deltaOutput: number; deltaBillableTokens: number
-  effectiveModel: string | null; turnDueCredits: number; protectedDueCredits: number; gatedDueCredits: number; lanePolicy: LaneQuotaPolicy
-  metadata?: Record<string, unknown>
-  chargeLocalWalletTx: (amountCredits: number, reason: string, idemKey: string) => Promise<{ balanceAfter: number; entryId: string | null }>
+export {
+  buildObjectiveMetersFromUsage,
+  computeCachedWorkerBufferPoints,
+  mapSubscriptionRowToQuotaPool,
+  normalizeStoreQuotaPool,
+  type PrepareRemoteUsageDebitInput,
+  type PrepareRemoteUsageDebitResult,
 }
 
-export interface PrepareRemoteUsageDebitResult {
-  handled: boolean; authorityMode: BillingAuthorityMode; objectiveMeters: ObjectiveMeterObservation[]; outboxId: string | null
-  localPointsPoolDebited: number; localWalletCharged: number; localProtectedCharged: number; localGatedCharged: number
-  localWorkerArrearsDelta: number; localWalletBalanceAfter?: number; localLedgerEntryId: string | null
+export interface BillingAuthorityContext {
+  appId?: string
+  displayName?: string | null
+  isGuest?: boolean
+  isExplicitOperator?: boolean
+  billingAccountId?: string | null
+  queryable?: Pool | PoolClient
+  bypassCache?: boolean
+}
+
+export interface EvaluateUsageDeductionInput {
+  subject: string
+  amountPoints: number
+  lane: string
+  billingAccountId?: string | null
+  snapshot?: BillingSnapshot
+  laneQuotaPolicy?: LaneQuotaPolicy
+  extraPools?: readonly BillingQuotaPool[]
+  platformWalletPointsOverride?: number
+}
+
+export interface BillingResilienceDecision {
+  allowed: boolean
+  degraded: boolean
+  window: StoreResilienceWindow | 'local'
+  reason: string
+  workerQuotaState: WorkerQuotaState
+}
+
+export type RemoteSnapshotWithFreshness = {
+  snapshot: BillingSnapshot
+  freshness: StoreSnapshotFreshness | null
+  storeAccountId: string | null
 }
 
 export interface BillingAuthority {
   readonly mode: BillingAuthorityMode
   readonly appId: string
   getBillingSnapshot(subject: string, ctx?: BillingAuthorityContext): Promise<BillingSnapshot>
-  getSnapshotWithFreshness(subject: string, ctx?: BillingAuthorityContext): Promise<{ snapshot: BillingSnapshot; freshness: StoreSnapshotFreshness | null; storeAccountId: string | null }>
-  evaluateResilienceForLane(input: { snapshot: BillingSnapshot; freshness: StoreSnapshotFreshness | null; lane: string; lanePolicy: LaneQuotaPolicy; activeLeasedCredits?: number }): BillingResilienceDecision
-  getCheckoutLinks(input?: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null }): StoreCheckoutLinks | null
+  getSnapshotWithFreshness(subject: string, ctx?: BillingAuthorityContext): Promise<RemoteSnapshotWithFreshness>
+  runWithPrefetchedProjectSnapshot<T>(projectId: string, fn: () => Promise<T>): Promise<T>
+  getCachedSnapshotForTx(subject: string, account: BillingAccountRow): RemoteSnapshotWithFreshness | null
+  hydrateSnapshotsForPairs(
+    pairs: ReadonlyArray<{ subject: string; billingAccountId?: string | null }>,
+    queryable?: Pool | PoolClient,
+  ): Promise<Map<string, BillingSnapshot>>
+  evaluateResilienceForLane(input: {
+    snapshot: BillingSnapshot
+    freshness: StoreSnapshotFreshness | null
+    lane: string
+    lanePolicy: LaneQuotaPolicy
+    activeLeasedCredits?: number
+  }): BillingResilienceDecision
+  getCheckoutLinks(input?: {
+    offerId?: string | null
+    revision?: string | null
+    returnUrl?: string | null
+    topUpAmountYuan?: number | null
+  }): StoreCheckoutLinks | null
   invalidateStoreAccountCache(account: string): void
-  resolveStoreAccountId(subject: string, explicitStoreAccountId?: string | null): string | null
+  resolveStoreAccountId(subject: string, explicitStoreAccountId?: string | null, isGuest?: boolean): string | null
   prepareRemoteUsageDebitTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult>
-  settleRemoteUsageDebitPostTx(outboxId: string | null): Promise<BillingOutboxDeliveryResult | null>
+  applyStandalonePointsUsageTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult>
+  settleRemoteUsageDebitPostTx(outboxIds: string | readonly string[] | null): Promise<BillingOutboxDeliveryResult | null>
   claimTrialGrant(input: Omit<ClaimTrialGrantInput, 'appId'> & { appId?: string }): Promise<ClaimTrialGrantResult>
-  evaluateUsageDeduction(input: EvaluateUsageDeductionInput): Promise<{ snapshot: BillingSnapshot; deduction: WaterfallDeductionResult; laneQuotaPolicy: LaneQuotaPolicy; protectedFloorPoints: number }>
-  applyUsageDeductionTx(client: PoolClient, input: { subject: string; billingAccountId: string; walletSubject: string; amountPoints: number; lane: string; idempotencyKey: string; projectId?: string | null; laneQuotaPolicy: LaneQuotaPolicy; pools?: readonly BillingQuotaPool[] }): Promise<WaterfallDeductionResult>
-  recordWechatFingerprintBind(input: { ownerSubject: string; ilinkBotFingerprint: string | null | undefined }): Promise<WechatFingerprintCollisionResult>
+  evaluateUsageDeduction(input: EvaluateUsageDeductionInput): Promise<{
+    snapshot: BillingSnapshot
+    deduction: WaterfallDeductionResult
+    laneQuotaPolicy: LaneQuotaPolicy
+    protectedFloorPoints: number
+  }>
+  applyUsageDeductionTx(
+    client: PoolClient,
+    input: {
+      subject: string
+      billingAccountId: string
+      walletSubject: string
+      amountPoints: number
+      lane: string
+      idempotencyKey: string
+      projectId?: string | null
+      laneQuotaPolicy: LaneQuotaPolicy
+      pools?: readonly BillingQuotaPool[]
+    },
+  ): Promise<WaterfallDeductionResult>
+  recordWechatFingerprintBind(input: {
+    ownerSubject: string
+    ilinkBotFingerprint: string | null | undefined
+    ilinkUserFingerprint?: string | null
+    additionalFingerprints?: readonly string[]
+  }): Promise<WechatFingerprintCollisionResult>
 }
 
 export interface StandaloneBillingAuthorityOptions {
@@ -99,127 +174,6 @@ export interface StandaloneBillingAuthorityOptions {
   storeClient?: PlatformStoreClient | null
   debitOutbox?: BillingDebitOutboxService | null
   autoLinkOidcSubjects?: boolean
-}
-
-const parsePlanScope = (raw: unknown): PlanScope => (PlanScopeSchema.safeParse(raw).success ? (raw as PlanScope) : 'app_scoped')
-const parsePlanKind = (raw: unknown): PlanKind => (PlanKindSchema.safeParse(raw).success ? (raw as PlanKind) : 'monthly_pool')
-const parseResetPolicy = (raw: unknown): PoolResetPolicy => (PoolResetPolicySchema.safeParse(raw).success ? (raw as PoolResetPolicy) : 'monthly_cycle')
-
-const sortBillingPools = (pools: BillingQuotaPool[]): BillingQuotaPool[] =>
-  [...pools].sort((a, b) => {
-    if (a.priority !== b.priority) return a.priority - b.priority
-    const expA = a.expiresAt ? Date.parse(a.expiresAt) : Number.MAX_SAFE_INTEGER
-    const expB = b.expiresAt ? Date.parse(b.expiresAt) : Number.MAX_SAFE_INTEGER
-    return expA !== expB ? expA - expB : a.poolId.localeCompare(b.poolId)
-  })
-
-const rankActivePlan = (plan: NonNullable<BillingSnapshot['activePlan']>): number =>
-  (plan.planKind === 'trial_welcome' || plan.planKind === 'referral_trial' ? 0 : 1000) + (plan.tierOrder ?? 0)
-
-function emptyRemoteDebitResult(authorityMode: BillingAuthorityMode, handled: boolean, objectiveMeters: ObjectiveMeterObservation[], outboxId: string | null = null): PrepareRemoteUsageDebitResult {
-  return { handled, authorityMode, objectiveMeters, outboxId, localPointsPoolDebited: 0, localWalletCharged: 0, localProtectedCharged: 0, localGatedCharged: 0, localWorkerArrearsDelta: 0, localLedgerEntryId: null }
-}
-
-export function buildObjectiveMetersFromUsage(input: {
-  lane: string
-  deltaInput: number
-  deltaCacheRead: number
-  deltaOutput: number
-  deltaBillableTokens: number
-  effectiveModel: string | null
-  metadata?: Record<string, unknown>
-}): ObjectiveMeterObservation[] {
-  const meters: ObjectiveMeterObservation[] = []
-  const durationSec = typeof input.metadata?.durationSeconds === 'number' ? Math.ceil(input.metadata.durationSeconds) : 0
-  if (input.lane === 'meeting_asr' && durationSec > 0) {
-    meters.push({ meterKey: 'moss_asr_seconds', quantity: durationSec, breakdown: { durationSeconds: durationSec, ...(input.effectiveModel ? { model: input.effectiveModel } : {}) } })
-  }
-  const totalRaw = Math.max(0, input.deltaInput) + Math.max(0, input.deltaCacheRead) + Math.max(0, input.deltaOutput)
-  if (totalRaw > 0 || input.deltaBillableTokens > 0) {
-    const collab = typeof input.metadata?.collaborationMode === 'string' ? input.metadata.collaborationMode : ''
-    const meterKey = collab === 'swarm' ? 'ag_swarm_tokens' : input.lane === 'frontdesk' ? 'ag_frontdesk_tokens' : 'ag_worker_tokens'
-    meters.push({
-      meterKey,
-      quantity: totalRaw > 0 ? totalRaw : input.deltaBillableTokens,
-      breakdown: {
-        inputTokens: Math.max(0, input.deltaInput), cacheReadTokens: Math.max(0, input.deltaCacheRead),
-        outputTokens: Math.max(0, input.deltaOutput), billableTokens: Math.max(0, input.deltaBillableTokens),
-        ...(input.effectiveModel ? { model: input.effectiveModel } : {}),
-      },
-    })
-  }
-  return meters
-}
-
-export function normalizeStoreQuotaPool(raw: BillingQuotaPool): BillingQuotaPool {
-  const scope = parsePlanScope(raw.scope)
-  const planKind = parsePlanKind(raw.planKind)
-  return BillingQuotaPoolSchema.parse({
-    poolId: String(raw.poolId), sourceAuthority: 'platform_store', scope, planKind, planId: String(raw.planId), planLabel: String(raw.planLabel || raw.planId),
-    priority: Number.isInteger(raw.priority) ? raw.priority : resolvePoolPriority(scope, planKind),
-    unit: raw.unit === 'billable_tokens' ? 'billable_tokens' : 'points',
-    totalAmount: Math.max(0, Math.floor(Number(raw.totalAmount ?? 0))),
-    usedAmount: Math.max(0, Math.ceil(Number(raw.usedAmount ?? 0))),
-    remainingAmount: Math.max(0, Math.floor(Number(raw.remainingAmount ?? 0))),
-    resetPolicy: parseResetPolicy(raw.resetPolicy), nextResetAt: raw.nextResetAt ?? null, expiresAt: raw.expiresAt ?? null,
-    appBurnMultiplier: Number.isFinite(raw.appBurnMultiplier) && raw.appBurnMultiplier > 0 ? raw.appBurnMultiplier : 1.0,
-    dailyAppCapPoints: raw.dailyAppCapPoints !== null && raw.dailyAppCapPoints !== undefined ? Math.max(0, Math.floor(Number(raw.dailyAppCapPoints))) : null,
-    dailyAppUsedPoints: Math.max(0, Math.ceil(Number(raw.dailyAppUsedPoints ?? 0))),
-    softSpillOnLimit: raw.softSpillOnLimit !== false,
-    workerPoolCapAmount: raw.workerPoolCapAmount !== null && raw.workerPoolCapAmount !== undefined ? Math.max(0, Math.floor(Number(raw.workerPoolCapAmount))) : null,
-    workerPoolUsedAmount: Math.max(0, Math.ceil(Number(raw.workerPoolUsedAmount ?? 0))),
-    workerFrozenReason: raw.workerFrozenReason ?? null,
-  })
-}
-
-export function computeCachedWorkerBufferPoints(snapshot: BillingSnapshot, lanePolicy: LaneQuotaPolicy, activeLeasedCredits = 0): number {
-  let poolWorkerPoints = 0
-  for (const pool of snapshot.pools) {
-    if (pool.unit !== 'points' || pool.remainingAmount <= 0 || pool.workerFrozenReason) continue
-    let avail = pool.remainingAmount
-    if (pool.workerPoolCapAmount !== null && pool.workerPoolCapAmount !== undefined) avail = Math.min(avail, Math.max(0, pool.workerPoolCapAmount - pool.workerPoolUsedAmount))
-    if (pool.dailyAppCapPoints !== null && pool.dailyAppCapPoints !== undefined) avail = Math.min(avail, Math.max(0, pool.dailyAppCapPoints - pool.dailyAppUsedPoints))
-    poolWorkerPoints += Math.max(0, avail)
-  }
-  const walletTotal = snapshot.wallet.effectiveTotalBalancePoints
-  const floor = computeWalletTargetReserveCredits(walletTotal, snapshot.payerType, lanePolicy)
-  return Math.max(0, poolWorkerPoints + Math.max(0, walletTotal - floor) - Math.max(0, activeLeasedCredits))
-}
-
-export function mapSubscriptionRowToQuotaPool(
-  row: Record<string, unknown>,
-  appId: string,
-  catalogById?: ReadonlyMap<string, PlanCatalogEntry>,
-): { pool: BillingQuotaPool; snapshot: PlanSnapshot | null } {
-  const snapshot = parseStoredPlanSnapshot(row.plan_snapshot)
-  const planId = String(row.plan_id)
-  const cat = catalogById?.get(planId) ?? null
-  const scope = snapshot?.scope ?? parsePlanScope(row.scope ?? cat?.scope)
-  const planKind = snapshot?.planKind ?? parsePlanKind(row.plan_kind ?? cat?.planKind)
-  const resetPolicy = snapshot?.resetPolicy ?? parseResetPolicy(row.reset_policy ?? cat?.resetPolicy)
-  const poolPointsTotal = Math.max(0, Number(row.pool_points_total ?? snapshot?.poolPoints ?? 0))
-  const unit: 'points' | 'billable_tokens' = String(row.pool_unit ?? '') === 'points' || poolPointsTotal > 0 ? 'points' : 'billable_tokens'
-  const totalAmount = unit === 'points' ? poolPointsTotal : Math.max(0, Number(row.monthly_tokens_total ?? snapshot?.monthlyTokens ?? 0))
-  const usedAmount = unit === 'points' ? Math.max(0, Number(row.pool_points_used ?? 0)) : Math.max(0, Number(row.monthly_tokens_used ?? 0))
-  const rawWorkerCap = row.worker_pool_cap_points !== null && row.worker_pool_cap_points !== undefined
-    ? Number(row.worker_pool_cap_points) : (snapshot?.workerPoolCapPoints ?? cat?.workerPoolCapPoints ?? null)
-  const workerFrozenReason = typeof row.worker_frozen_reason === 'string' && row.worker_frozen_reason.trim()
-    ? row.worker_frozen_reason.trim() : typeof row.abuse_flag === 'string' && row.abuse_flag.trim() ? row.abuse_flag.trim() : null
-  const dailyCapByApp = snapshot?.dailyCapByApp ?? cat?.dailyCapByApp ?? {}
-  const appBurnMap = snapshot?.appBurnMultiplier ?? cat?.appBurnMultiplier ?? {}
-  return {
-    snapshot,
-    pool: {
-      poolId: String(row.id), sourceAuthority: 'local', scope, planKind, planId, planLabel: String(row.plan_label ?? snapshot?.label ?? planId),
-      priority: resolvePoolPriority(scope, planKind), unit, totalAmount, usedAmount, remainingAmount: Math.max(0, totalAmount - usedAmount),
-      resetPolicy, nextResetAt: toIsoOrNull(row.next_reset_at), expiresAt: toIsoOrNull(row.period_end),
-      appBurnMultiplier: Object.prototype.hasOwnProperty.call(appBurnMap, appId) ? appBurnMap[appId]! : 1.0,
-      dailyAppCapPoints: Object.prototype.hasOwnProperty.call(dailyCapByApp, appId) ? Math.max(0, Math.floor(dailyCapByApp[appId]!)) : null,
-      dailyAppUsedPoints: 0, softSpillOnLimit: true,
-      workerPoolCapAmount: rawWorkerCap !== null && Number.isFinite(rawWorkerCap) && rawWorkerCap >= 0 ? Math.floor(rawWorkerCap) : null,
-      workerPoolUsedAmount: Math.max(0, Number(row.worker_pool_used_points ?? 0)), workerFrozenReason,
-    },
-  }
 }
 
 export class StandaloneBillingAuthority implements BillingAuthority {
@@ -276,6 +230,15 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     return this.extractAccountMeta(pers.rows[0])
   }
 
+  protected async resolveEffectiveIsGuest(queryable: Pool | PoolClient, subject: string, explicitIsGuest?: boolean): Promise<boolean> {
+    if (explicitIsGuest !== undefined) return explicitIsGuest
+    if (!subject.startsWith('gst_')) return false
+    try {
+      const r = await queryable.query(`SELECT 1 FROM customer_accounts WHERE subject = $1 LIMIT 1`, [subject])
+      return r.rows.length === 0
+    } catch { return true }
+  }
+
   protected async readLocalLedgerState(subject: string, ctx: BillingAuthorityContext = {}) {
     if (!ctx.queryable || ctx.queryable === this.pool) await ensureUnifiedPlanSchema(this.pool)
     const queryable = ctx.queryable ?? this.pool
@@ -311,24 +274,12 @@ export class StandaloneBillingAuthority implements BillingAuthority {
   }
 
   protected buildNormalizedSnapshot(input: {
-    authorityMode: BillingAuthorityMode
-    appId: string
-    subject: string
-    storeAccountId: string | null
-    billingAccountId: string
-    payerType: 'personal' | 'organization'
-    localBalancePoints: number
-    platformBalancePoints: number
-    effectiveTotalBalancePoints: number
-    heldPoints: number
-    autoPlatformOverflow: boolean
-    pools: BillingQuotaPool[]
-    activePlan: BillingSnapshot['activePlan']
-    entitlements: ResolvedAccountEntitlementsSnapshot
-    fetchedAt: string
-    staleAfterAt: string
-    degraded: boolean
-    authoritativeSource: BillingSnapshot['syncMeta']['authoritativeSource']
+    authorityMode: BillingAuthorityMode; appId: string; subject: string; storeAccountId: string | null
+    billingAccountId: string; payerType: 'personal' | 'organization'; localBalancePoints: number
+    platformBalancePoints: number; effectiveTotalBalancePoints: number; heldPoints: number
+    autoPlatformOverflow: boolean; pools: BillingQuotaPool[]; activePlan: BillingSnapshot['activePlan']
+    entitlements: ResolvedAccountEntitlementsSnapshot; fetchedAt: string; staleAfterAt: string
+    degraded: boolean; authoritativeSource: BillingSnapshot['syncMeta']['authoritativeSource']
   }): BillingSnapshot {
     return BillingSnapshotSchema.parse({
       schemaVersion: '2.0', authorityMode: input.authorityMode, appId: input.appId, subject: input.subject,
@@ -347,10 +298,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     })
   }
 
-  async getSnapshotWithFreshness(
-    subject: string,
-    ctx: BillingAuthorityContext = {},
-  ): Promise<{ snapshot: BillingSnapshot; freshness: StoreSnapshotFreshness | null; storeAccountId: string | null }> {
+  async getSnapshotWithFreshness(subject: string, ctx: BillingAuthorityContext = {}): Promise<RemoteSnapshotWithFreshness> {
     const local = await this.readLocalLedgerState(subject, ctx)
     const entitlements = await this.entitlementsService.resolveForSubject({
       subject, isGuest: ctx.isGuest, isExplicitOperator: ctx.isExplicitOperator, billingAccountId: local.account?.id ?? null, queryable: ctx.queryable ?? this.pool,
@@ -370,13 +318,17 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     return (await this.getSnapshotWithFreshness(subject, ctx)).snapshot
   }
 
+  runWithPrefetchedProjectSnapshot<T>(_projectId: string, fn: () => Promise<T>): Promise<T> { return fn() }
+  getCachedSnapshotForTx(_subject: string, _account: BillingAccountRow): RemoteSnapshotWithFreshness | null { return null }
+  async hydrateSnapshotsForPairs(_pairs: ReadonlyArray<{ subject: string; billingAccountId?: string | null }>): Promise<Map<string, BillingSnapshot>> { return new Map() }
+
   evaluateResilienceForLane(_input: { snapshot: BillingSnapshot; freshness: StoreSnapshotFreshness | null; lane: string; lanePolicy: LaneQuotaPolicy; activeLeasedCredits?: number }): BillingResilienceDecision {
     return { allowed: true, degraded: false, window: 'local', reason: 'local_pg', workerQuotaState: 'available' }
   }
 
   getCheckoutLinks(_input?: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null }): StoreCheckoutLinks | null { return null }
   invalidateStoreAccountCache(_account: string): void { /* standalone has no Store cache */ }
-  resolveStoreAccountId(_subject: string, explicitStoreAccountId?: string | null): string | null {
+  resolveStoreAccountId(_subject: string, explicitStoreAccountId?: string | null, _isGuest?: boolean): string | null {
     return explicitStoreAccountId && /^acc_.+$/.test(explicitStoreAccountId) ? explicitStoreAccountId : null
   }
 
@@ -384,7 +336,36 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     return emptyRemoteDebitResult(this.mode, false, buildObjectiveMetersFromUsage(input))
   }
 
-  async settleRemoteUsageDebitPostTx(_outboxId: string | null): Promise<BillingOutboxDeliveryResult | null> { return null }
+  async applyStandalonePointsUsageTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult> {
+    const subRes = await client.query(`SELECT * FROM billing_subscriptions WHERE billing_account_id = $1 AND status = 'active' AND period_end > NOW() ORDER BY period_end ASC, created_at ASC FOR UPDATE`, [input.billingAccount.id])
+    const localPools = subRes.rows.map((r) => mapSubscriptionRowToQuotaPool(r, this.appId, this.catalogById).pool).filter((p) => p.unit === 'points')
+    const walletRes = await client.query(`SELECT balance_credits FROM credit_accounts WHERE subject = $1 FOR UPDATE`, [input.walletSubject])
+    let localBal = walletRes.rows[0] ? Math.max(0, Number(walletRes.rows[0].balance_credits ?? 0)) : 0
+    let localPointsPoolDebited = 0, localWalletCharged = 0, localProtectedCharged = 0, localGatedCharged = 0, localWorkerArrearsDelta = 0
+    let localLedgerEntryId: string | null = null
+    for (const leg of buildSplitUsageLegs(input)) {
+      if (leg.dueCredits <= 0) continue
+      const res = await applyLocalPointsLegTx(client, {
+        leg, localPools, localBal, platformBal: 0, canOverflow: false, billingAccountType: input.billingAccount.type,
+        lanePolicy: input.lanePolicy, projectId: input.projectId, idempotencyKey: input.idempotencyKey,
+        walletReason: `Points-pool wallet overage (${input.projectId})`, chargeLocalWalletTx: input.chargeLocalWalletTx,
+      })
+      localBal = res.localBalAfter
+      localLedgerEntryId = res.ledgerEntryId ?? localLedgerEntryId
+      localPointsPoolDebited += res.poolDebited
+      localWalletCharged += res.walletCharged
+      if (leg.isGatedLane) localGatedCharged += res.walletCharged
+      else localProtectedCharged += res.walletCharged
+      if (res.unsettledWorkerArrears > 0 && leg.isGatedLane) localWorkerArrearsDelta += res.unsettledWorkerArrears
+    }
+    return {
+      handled: true, authorityMode: 'standalone', objectiveMeters: buildObjectiveMetersFromUsage(input), outboxId: null, outboxIds: [],
+      storeQueuedCredits: 0, localPointsPoolDebited, localWalletCharged, localProtectedCharged, localGatedCharged,
+      localWorkerArrearsDelta, localWalletBalanceAfter: localBal, localLedgerEntryId,
+    }
+  }
+
+  async settleRemoteUsageDebitPostTx(_outboxIds: string | readonly string[] | null): Promise<BillingOutboxDeliveryResult | null> { return null }
 
   claimTrialGrant(input: Omit<ClaimTrialGrantInput, 'appId'> & { appId?: string }): Promise<ClaimTrialGrantResult> {
     return claimTrialGrant(this.pool, { ...input, appId: input.appId?.trim() || this.appId, fingerprintSalt: input.fingerprintSalt ?? this.fingerprintSalt }, { env: this.env, catalogEntries: this.planCatalog })
@@ -434,14 +415,18 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     return result
   }
 
-  recordWechatFingerprintBind(input: { ownerSubject: string; ilinkBotFingerprint: string | null | undefined }): Promise<WechatFingerprintCollisionResult> {
-    return recordAndCheckIlinkBotFingerprintCollision(this.pool, { appId: this.appId, ownerSubject: input.ownerSubject, ilinkBotFingerprint: input.ilinkBotFingerprint, fingerprintSalt: this.fingerprintSalt }, this.env)
+  recordWechatFingerprintBind(input: { ownerSubject: string; ilinkBotFingerprint: string | null | undefined; ilinkUserFingerprint?: string | null; additionalFingerprints?: readonly string[] }): Promise<WechatFingerprintCollisionResult> {
+    return recordAndCheckIlinkBotFingerprintCollision(this.pool, {
+      appId: this.appId, ownerSubject: input.ownerSubject, ilinkBotFingerprint: input.ilinkBotFingerprint,
+      ilinkUserFingerprint: input.ilinkUserFingerprint, additionalFingerprints: input.additionalFingerprints, fingerprintSalt: this.fingerprintSalt,
+    }, this.env)
   }
 }
 
 export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
   protected readonly storeClient: PlatformStoreClient | null
   protected readonly debitOutbox: BillingDebitOutboxService | null
+  protected readonly prefetchedStore = new AsyncLocalStorage<Map<string, RemoteSnapshotWithFreshness>>()
 
   constructor(options: StandaloneBillingAuthorityOptions) {
     super({ ...options, mode: options.mode ?? 'platform_shared' })
@@ -449,10 +434,69 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     this.debitOutbox = options.debitOutbox ?? null
   }
 
-  override resolveStoreAccountId(subject: string, explicitStoreAccountId?: string | null): string | null {
+  override resolveStoreAccountId(subject: string, explicitStoreAccountId?: string | null, isGuest?: boolean): string | null {
     if (explicitStoreAccountId && /^acc_.+$/.test(explicitStoreAccountId)) return explicitStoreAccountId
     if (/^acc_.+$/.test(subject)) return subject
-    return subject && !subject.startsWith('gst_') ? `acc_${subject}` : null
+    if (!subject || isGuest === true || (isGuest === undefined && subject.startsWith('gst_'))) return null
+    return `acc_${subject}`
+  }
+
+  override async runWithPrefetchedProjectSnapshot<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+    if (!this.storeClient) return fn()
+    const pRes = await this.pool.query(`SELECT subject, billing_account_id FROM projects WHERE id = $1 LIMIT 1`, [projectId])
+    if (!pRes.rows[0]) return fn()
+    const subject = String(pRes.rows[0].subject)
+    const billingAccountId = pRes.rows[0].billing_account_id ? String(pRes.rows[0].billing_account_id) : null
+    const fetched = await this.getSnapshotWithFreshness(subject, { billingAccountId })
+    const map = new Map(this.prefetchedStore.getStore() ?? [])
+    map.set(`${subject}::${fetched.snapshot.billingAccountId}`, fetched)
+    map.set(`${subject}::`, fetched)
+    return this.prefetchedStore.run(map, fn)
+  }
+
+  override getCachedSnapshotForTx(subject: string, account: BillingAccountRow): RemoteSnapshotWithFreshness | null {
+    const storeMap = this.prefetchedStore.getStore()
+    const hit = storeMap?.get(`${subject}::${account.id}`) ?? storeMap?.get(`${subject}::`)
+    if (hit) return hit
+    const storeAccountId = this.resolveStoreAccountId(subject, account.storeAccountId, false)
+    if (!storeAccountId || !this.storeClient) return null
+    const cached = this.storeClient.peekCachedSnapshot(storeAccountId)
+    const storeSnap = cached?.snapshot ?? null
+    const freshness: StoreSnapshotFreshness = cached?.freshness ?? {
+      window: 'unavailable', ageMs: Number.POSITIVE_INFINITY, degraded: true, authoritativeSource: 'store_cache_stale', frontdeskAllowed: false, workerPolicy: 'fail_closed',
+    }
+    const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
+    const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map(normalizeStoreQuotaPool)) : []
+    const activePlan = storeSnap?.activePlan ?? null
+    const fetchedMs = cached?.cachedAtMs ?? Date.now()
+    const snapshot = BillingSnapshotSchema.parse({
+      schemaVersion: '2.0', authorityMode: this.mode, appId: this.appId, subject, storeAccountId,
+      billingAccountId: account.id, payerType: account.type, currency: 'CNY', pointsPerYuan: 100,
+      wallet: { localBalancePoints: 0, platformBalancePoints, effectiveTotalBalancePoints: platformBalancePoints, heldPoints: 0, autoPlatformOverflow: account.autoPlatformOverflow !== false },
+      pools, activePlan,
+      entitlements: { planId: activePlan?.planId ?? null, planName: activePlan?.planLabel ?? null, isOperator: false, values: {}, sources: {}, upgradePathByFeature: {} },
+      syncMeta: { fetchedAt: storeSnap?.fetchedAt ?? new Date(fetchedMs).toISOString(), staleAfterAt: new Date(fetchedMs + this.storeClient.snapshotCacheTtlMs).toISOString(), degraded: freshness.degraded, authoritativeSource: freshness.authoritativeSource },
+    })
+    return { snapshot, freshness, storeAccountId }
+  }
+
+  override async hydrateSnapshotsForPairs(
+    pairs: ReadonlyArray<{ subject: string; billingAccountId?: string | null }>,
+    queryable: Pool | PoolClient = this.pool,
+  ): Promise<Map<string, BillingSnapshot>> {
+    const out = new Map<string, BillingSnapshot>()
+    if (!this.storeClient || pairs.length === 0) return out
+    const seen = new Set<string>()
+    for (const pair of pairs) {
+      const key = `${pair.subject}::${pair.billingAccountId ?? ''}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      try {
+        const res = await this.getSnapshotWithFreshness(pair.subject, { billingAccountId: pair.billingAccountId ?? null, queryable })
+        out.set(key, res.snapshot)
+      } catch { /* non-fatal enrichment fallback */ }
+    }
+    return out
   }
 
   override getCheckoutLinks(input?: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null }): StoreCheckoutLinks | null {
@@ -464,30 +508,30 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
   protected async enqueueStoreUsageDebitTx(
     client: PoolClient,
     input: PrepareRemoteUsageDebitInput,
+    leg: { suffix: string; lane: string; isGatedLane: boolean },
     storeAccountId: string,
     meters: ObjectiveMeterObservation[],
     protectedFloorPoints: number,
     localCoveredPoints?: number,
   ): Promise<string> {
-    const idemKey = `usage:${input.projectId}:${input.idempotencyKey}`
+    const idemKey = `usage:${input.projectId}:${input.idempotencyKey}${leg.suffix}`
     const enq = await enqueueBillingDebitTx(client, {
       idempotencyKey: idemKey, appId: this.appId, subject: input.subject, storeAccountId,
-      billingAccountId: input.billingAccount.id, projectId: input.projectId, lane: input.lane,
+      billingAccountId: input.billingAccount.id, projectId: input.projectId, lane: leg.lane,
       payload: {
-        idempotencyKey: idemKey, account: storeAccountId, projectId: input.projectId, lane: input.lane,
-        occurredAt: input.occurredAt, allowProtectedFloorDraw: !input.isGatedLane, protectedFloorPoints,
+        idempotencyKey: idemKey, account: storeAccountId, projectId: input.projectId, lane: leg.lane,
+        occurredAt: input.occurredAt, allowProtectedFloorDraw: !leg.isGatedLane, protectedFloorPoints,
         ...(localCoveredPoints !== undefined ? { localCoveredPoints } : {}), meters,
       },
     })
     return enq.id
   }
 
-  override async getSnapshotWithFreshness(
-    subject: string,
-    ctx: BillingAuthorityContext = {},
-  ): Promise<{ snapshot: BillingSnapshot; freshness: StoreSnapshotFreshness | null; storeAccountId: string | null }> {
+  override async getSnapshotWithFreshness(subject: string, ctx: BillingAuthorityContext = {}): Promise<RemoteSnapshotWithFreshness> {
+    const queryable = ctx.queryable ?? this.pool
     const local = await this.readLocalLedgerState(subject, ctx)
-    const storeAccountId = this.resolveStoreAccountId(subject, local.storeAccountId)
+    const effectiveIsGuest = await this.resolveEffectiveIsGuest(queryable, subject, ctx.isGuest)
+    const storeAccountId = this.resolveStoreAccountId(subject, local.storeAccountId, effectiveIsGuest)
     const lookup = storeAccountId && this.storeClient ? await this.storeClient.getAccountSnapshot(storeAccountId, { bypassCache: ctx.bypassCache }) : null
     const storeSnap = lookup?.snapshot ?? null
     const freshness: StoreSnapshotFreshness = lookup?.freshness ?? {
@@ -497,7 +541,7 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map(normalizeStoreQuotaPool)) : []
     const activePlan = storeSnap?.activePlan ?? null
     const entitlements = await this.entitlementsService.resolveForSubject({
-      subject, isGuest: ctx.isGuest, isExplicitOperator: ctx.isExplicitOperator, billingAccountId: local.account?.id ?? null, queryable: ctx.queryable ?? this.pool,
+      subject, isGuest: effectiveIsGuest, isExplicitOperator: ctx.isExplicitOperator, billingAccountId: local.account?.id ?? null, queryable,
       activePlanOverride: activePlan ? { planId: activePlan.planId, planLabel: activePlan.planLabel, tierOrder: activePlan.tierOrder, entitlementsSnapshot: activePlan.entitlementsSnapshot } : null,
     })
     const fetchedMs = lookup?.cachedAtMs ?? Date.now()
@@ -529,17 +573,45 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
   }
 
   override async prepareRemoteUsageDebitTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult> {
-    const meters = buildObjectiveMetersFromUsage(input)
-    const storeAccountId = this.resolveStoreAccountId(input.subject, input.billingAccount.storeAccountId)
-    if (!storeAccountId || meters.length === 0) return emptyRemoteDebitResult('platform_shared', true, meters)
+    const effectiveIsGuest = await this.resolveEffectiveIsGuest(client, input.subject)
+    const storeAccountId = this.resolveStoreAccountId(input.subject, input.billingAccount.storeAccountId, effectiveIsGuest)
+    if (!storeAccountId) return emptyRemoteDebitResult('platform_shared', true, buildObjectiveMetersFromUsage(input))
+    const allMeters: ObjectiveMeterObservation[] = []
+    const outboxIds: string[] = []
+    let storeQueuedCredits = 0
     const cachedBal = this.storeClient?.peekCachedSnapshot(storeAccountId)?.snapshot.wallet.balancePoints ?? 0
     const floor = computeWalletTargetReserveCredits(Math.max(0, Math.floor(cachedBal)), input.billingAccount.type, input.lanePolicy)
-    const outboxId = await this.enqueueStoreUsageDebitTx(client, input, storeAccountId, meters, floor)
-    return emptyRemoteDebitResult('platform_shared', true, meters, outboxId)
+    for (const leg of buildSplitUsageLegs(input)) {
+      const meters = buildObjectiveMetersFromUsage({
+        lane: leg.lane, deltaInput: leg.deltaInput, deltaCacheRead: leg.deltaCacheRead, deltaOutput: leg.deltaOutput,
+        deltaBillableTokens: leg.deltaBillableTokens, effectiveModel: input.effectiveModel, metadata: input.metadata,
+      })
+      if (meters.length === 0) continue
+      allMeters.push(...meters)
+      outboxIds.push(await this.enqueueStoreUsageDebitTx(client, input, leg, storeAccountId, meters, floor))
+      storeQueuedCredits += leg.dueCredits
+    }
+    return { ...emptyRemoteDebitResult('platform_shared', true, allMeters, outboxIds), storeQueuedCredits }
   }
 
-  override async settleRemoteUsageDebitPostTx(outboxId: string | null): Promise<BillingOutboxDeliveryResult | null> {
-    return outboxId && this.debitOutbox ? this.debitOutbox.deliverById(outboxId) : null
+  override async settleRemoteUsageDebitPostTx(outboxIds: string | readonly string[] | null): Promise<BillingOutboxDeliveryResult | null> {
+    if (!outboxIds || !this.debitOutbox) return null
+    const list = typeof outboxIds === 'string' ? [outboxIds] : [...outboxIds]
+    if (list.length === 0) return null
+    let last: BillingOutboxDeliveryResult | null = null
+    let totalCharged = 0, totalArrears = 0, anySent = false
+    for (const id of list) {
+      const res = await this.debitOutbox.deliverById(id)
+      last = res
+      if (res.outcome === 'sent' && res.receipt) {
+        anySent = true
+        totalCharged += Number(res.receipt.chargedPoints ?? 0)
+        totalArrears += Number(res.receipt.unsettledWorkerArrearsPoints ?? 0)
+      }
+    }
+    return list.length > 1 && anySent && last?.receipt
+      ? { ...last, receipt: { ...last.receipt, chargedPoints: totalCharged, unsettledWorkerArrearsPoints: totalArrears } }
+      : last
   }
 }
 
@@ -551,18 +623,19 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
     this.autoLinkOidcSubjects = Boolean(options.autoLinkOidcSubjects)
   }
 
-  override resolveStoreAccountId(subject: string, explicitStoreAccountId?: string | null): string | null {
+  override resolveStoreAccountId(subject: string, explicitStoreAccountId?: string | null, isGuest?: boolean): string | null {
     if (explicitStoreAccountId && /^acc_.+$/.test(explicitStoreAccountId)) return explicitStoreAccountId
     if (/^acc_.+$/.test(subject)) return subject
-    return this.autoLinkOidcSubjects && subject && !subject.startsWith('gst_') && !subject.startsWith('loc_') ? `acc_${subject}` : null
+    if (!this.autoLinkOidcSubjects || !subject || subject.startsWith('loc_')) return null
+    if (isGuest === true || (isGuest === undefined && subject.startsWith('gst_'))) return null
+    return `acc_${subject}`
   }
 
-  override async getSnapshotWithFreshness(
-    subject: string,
-    ctx: BillingAuthorityContext = {},
-  ): Promise<{ snapshot: BillingSnapshot; freshness: StoreSnapshotFreshness | null; storeAccountId: string | null }> {
+  override async getSnapshotWithFreshness(subject: string, ctx: BillingAuthorityContext = {}): Promise<RemoteSnapshotWithFreshness> {
+    const queryable = ctx.queryable ?? this.pool
     const local = await this.readLocalLedgerState(subject, ctx)
-    const storeAccountId = this.resolveStoreAccountId(subject, local.storeAccountId)
+    const effectiveIsGuest = await this.resolveEffectiveIsGuest(queryable, subject, ctx.isGuest)
+    const storeAccountId = this.resolveStoreAccountId(subject, local.storeAccountId, effectiveIsGuest)
     const lookup = storeAccountId && this.storeClient ? await this.storeClient.getAccountSnapshot(storeAccountId, { bypassCache: ctx.bypassCache }) : null
     const storeSnap = lookup?.snapshot ?? null
     const freshness = lookup?.freshness ?? null
@@ -573,7 +646,7 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
     const remotePlan = storeSnap?.activePlan ?? null
     const activePlan = remotePlan && (!local.activePlan || rankActivePlan(remotePlan) > rankActivePlan(local.activePlan)) ? remotePlan : local.activePlan
     const entitlements = await this.entitlementsService.resolveForSubject({
-      subject, isGuest: ctx.isGuest, isExplicitOperator: ctx.isExplicitOperator, billingAccountId: local.account?.id ?? null, queryable: ctx.queryable ?? this.pool,
+      subject, isGuest: effectiveIsGuest, isExplicitOperator: ctx.isExplicitOperator, billingAccountId: local.account?.id ?? null, queryable,
       activePlanOverride: activePlan && activePlan === remotePlan
         ? { planId: activePlan.planId, planLabel: activePlan.planLabel, tierOrder: activePlan.tierOrder, entitlementsSnapshot: activePlan.entitlementsSnapshot }
         : null,
@@ -595,61 +668,71 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
     if (!input.freshness || input.freshness.window === 'live') {
       return { allowed: true, degraded: false, window: input.freshness ? 'live' : 'local', reason: input.freshness ? 'hybrid_merged' : 'local_pg', workerQuotaState: 'available' }
     }
+    if (input.snapshot.wallet.autoPlatformOverflow === false) {
+      return { allowed: true, degraded: false, window: 'local', reason: 'hybrid_local_only', workerQuotaState: 'available' }
+    }
     const isGated = input.lanePolicy.enabled && classifyLane(input.lane, input.lanePolicy) === 'gated'
-    const localPoolRem = input.snapshot.pools.filter((p) => p.sourceAuthority === 'local' && p.unit === 'points' && !p.workerFrozenReason).reduce((s, p) => s + p.remainingAmount, 0)
+    const localPools = input.snapshot.pools.filter((p) => p.sourceAuthority === 'local')
     const localFloor = computeWalletTargetReserveCredits(input.snapshot.wallet.localBalancePoints, input.snapshot.payerType, input.lanePolicy)
-    const localOk = isGated ? localPoolRem > 0 || input.snapshot.wallet.localBalancePoints - localFloor >= Math.max(1, input.lanePolicy.workerLeaseCredits) : localPoolRem > 0 || input.snapshot.wallet.localBalancePoints > 0
-    if (localOk && input.freshness.window !== 'unavailable') {
+    let localOk: boolean
+    if (isGated) {
+      const localAllow = computeTotalPoolWorkerAllowance(localPools, input.lanePolicy)
+      const localNet = Math.max(0, localAllow.totalPoolWorkerPoints + Math.max(0, input.snapshot.wallet.localBalancePoints - localFloor) - Math.max(0, input.activeLeasedCredits ?? 0))
+      localOk = localAllow.totalPoolWorkerTokens > 0 || localNet >= Math.max(1, input.lanePolicy.workerLeaseCredits)
+    } else {
+      localOk = localPools.some((p) => p.remainingAmount > 0) || input.snapshot.wallet.localBalancePoints > 0
+    }
+    if (localOk) {
       return { allowed: true, degraded: true, window: input.freshness.window, reason: 'hybrid_local_covered', workerQuotaState: 'available' }
     }
     return super.evaluateResilienceForLane(input)
   }
 
   override async prepareRemoteUsageDebitTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult> {
-    const meters = buildObjectiveMetersFromUsage(input)
-    const storeAccountId = this.resolveStoreAccountId(input.subject, input.billingAccount.storeAccountId)
+    const effectiveIsGuest = await this.resolveEffectiveIsGuest(client, input.subject)
+    const storeAccountId = this.resolveStoreAccountId(input.subject, input.billingAccount.storeAccountId, effectiveIsGuest)
     const canOverflow = Boolean(storeAccountId && this.storeClient && input.billingAccount.autoPlatformOverflow !== false)
     const subRes = await client.query(`SELECT * FROM billing_subscriptions WHERE billing_account_id = $1 AND status = 'active' AND period_end > NOW() ORDER BY period_end ASC, created_at ASC FOR UPDATE`, [input.billingAccount.id])
     const localPools = subRes.rows.map((r) => mapSubscriptionRowToQuotaPool(r, this.appId, this.catalogById).pool).filter((p) => p.unit === 'points')
     const walletRes = await client.query(`SELECT balance_credits FROM credit_accounts WHERE subject = $1 FOR UPDATE`, [input.walletSubject])
-    const localBal = walletRes.rows[0] ? Math.max(0, Number(walletRes.rows[0].balance_credits ?? 0)) : 0
+    let localBal = walletRes.rows[0] ? Math.max(0, Number(walletRes.rows[0].balance_credits ?? 0)) : 0
     const cachedPlatformBal = canOverflow && storeAccountId ? Math.max(0, Math.floor(this.storeClient!.peekCachedSnapshot(storeAccountId)?.snapshot.wallet.balancePoints ?? 0)) : 0
-    const protectedFloorPoints = computeWalletTargetReserveCredits(localBal + cachedPlatformBal, input.billingAccount.type, input.lanePolicy)
-    const turnDue = Math.max(0, Math.floor(input.turnDueCredits))
-    const localWf = evaluateWaterfallDeduction({
-      amountPoints: turnDue, isGatedLane: input.isGatedLane, pools: localPools, localWalletPoints: localBal,
-      platformWalletPoints: cachedPlatformBal, autoPlatformOverflow: canOverflow, protectedFloorPoints, allowProtectedFloorDraw: !input.isGatedLane,
-    })
-
-    let localPointsPoolDebited = 0
-    for (const line of localWf.lines) {
-      if (line.tier === 'local_wallet' || line.tier === 'platform_wallet' || line.poolDebitedPoints <= 0) continue
-      await client.query(`UPDATE billing_subscriptions SET pool_points_used = pool_points_used + $2, worker_pool_used_points = worker_pool_used_points + $3, updated_at = NOW() WHERE id = $1`, [line.poolId, line.poolDebitedPoints, input.isGatedLane ? line.poolDebitedPoints : 0])
-      localPointsPoolDebited += line.grossCoveredPoints
-    }
-    let localWalletCharged = 0
-    let localWalletBalanceAfter = localBal
+    const allMeters: ObjectiveMeterObservation[] = []
+    const outboxIds: string[] = []
+    let localPointsPoolDebited = 0, localWalletCharged = 0, localProtectedCharged = 0, localGatedCharged = 0, localWorkerArrearsDelta = 0, storeQueuedCredits = 0
     let localLedgerEntryId: string | null = null
-    if (localWf.localWalletDebitedPoints > 0) {
-      const charged = await input.chargeLocalWalletTx(localWf.localWalletDebitedPoints, `Hybrid local wallet deduction (${input.projectId})`, `usage:${input.projectId}:${input.idempotencyKey}`)
-      localWalletCharged = localWf.localWalletDebitedPoints
-      localWalletBalanceAfter = charged.balanceAfter
-      localLedgerEntryId = charged.entryId
-    }
-    const localCoveredPoints = localPointsPoolDebited + localWalletCharged
-    const localRemainder = Math.max(0, turnDue - localCoveredPoints)
-    const needsStoreOverflow = canOverflow && meters.length > 0 && (localRemainder > 0 || (turnDue === 0 && localCoveredPoints === 0))
-    let outboxId: string | null = null
-    let localWorkerArrearsDelta = 0
-    if (needsStoreOverflow && storeAccountId) {
-      outboxId = await this.enqueueStoreUsageDebitTx(client, input, storeAccountId, meters, Math.max(0, protectedFloorPoints - localWalletBalanceAfter), localCoveredPoints)
-    } else if (localRemainder > 0 && input.isGatedLane) {
-      localWorkerArrearsDelta = localRemainder
+
+    for (const leg of buildSplitUsageLegs(input)) {
+      const legMeters = buildObjectiveMetersFromUsage({
+        lane: leg.lane, deltaInput: leg.deltaInput, deltaCacheRead: leg.deltaCacheRead, deltaOutput: leg.deltaOutput,
+        deltaBillableTokens: leg.deltaBillableTokens, effectiveModel: input.effectiveModel, metadata: input.metadata,
+      })
+      allMeters.push(...legMeters)
+      const res = await applyLocalPointsLegTx(client, {
+        leg, localPools, localBal, platformBal: cachedPlatformBal, canOverflow, billingAccountType: input.billingAccount.type,
+        lanePolicy: input.lanePolicy, projectId: input.projectId, idempotencyKey: input.idempotencyKey,
+        walletReason: `Hybrid local wallet deduction (${input.projectId})`, chargeLocalWalletTx: input.chargeLocalWalletTx,
+      })
+      localBal = res.localBalAfter
+      localLedgerEntryId = res.ledgerEntryId ?? localLedgerEntryId
+      localPointsPoolDebited += res.poolDebited
+      localWalletCharged += res.walletCharged
+      if (leg.isGatedLane) localGatedCharged += res.walletCharged
+      else localProtectedCharged += res.walletCharged
+      const legLocalCovered = res.poolDebited + res.walletCharged
+      const legRemainder = Math.max(0, leg.dueCredits - legLocalCovered)
+      const needsOverflow = canOverflow && legMeters.length > 0 && (legRemainder > 0 || (!input.hasLocalPricing && legLocalCovered === 0 && (input.localPassAbsorbed ?? 0) === 0))
+      if (needsOverflow && storeAccountId) {
+        outboxIds.push(await this.enqueueStoreUsageDebitTx(client, input, leg, storeAccountId, legMeters, Math.max(0, res.protectedFloorPoints - localBal), legLocalCovered))
+        storeQueuedCredits += legRemainder
+      } else if (legRemainder > 0 && leg.isGatedLane) {
+        localWorkerArrearsDelta += legRemainder
+      }
     }
     return {
-      handled: true, authorityMode: 'hybrid', objectiveMeters: meters, outboxId, localPointsPoolDebited, localWalletCharged,
-      localProtectedCharged: input.isGatedLane ? 0 : localWalletCharged, localGatedCharged: input.isGatedLane ? localWalletCharged : 0,
-      localWorkerArrearsDelta, localWalletBalanceAfter, localLedgerEntryId,
+      handled: true, authorityMode: 'hybrid', objectiveMeters: allMeters, outboxId: outboxIds[0] ?? null, outboxIds,
+      storeQueuedCredits, localPointsPoolDebited, localWalletCharged, localProtectedCharged, localGatedCharged,
+      localWorkerArrearsDelta, localWalletBalanceAfter: localBal, localLedgerEntryId,
     }
   }
 }

@@ -255,43 +255,57 @@ export class UsageGuardsDomain {
       lockSubscription: true,
     })
 
-    // Non-standalone Store resilience & remote snapshot lookup (reusing TX client so PGlite PG_POOL_MAX=1 never deadlocks)
+    // Non-standalone Store resilience & remote snapshot lookup — strictly ZERO HTTP inside `FOR UPDATE` TX (P1-8)!
+    // Callers going through `store.ts` pre-fetch the live/stale Store snapshot into AsyncLocalStorage BEFORE `withTransaction()`.
     const billingAuth = this.ctx.billingAuthority
-    let remoteMeta: Awaited<ReturnType<NonNullable<typeof billingAuth>['getSnapshotWithFreshness']>> | null = null
+    let remoteMeta: ReturnType<NonNullable<typeof billingAuth>['getCachedSnapshotForTx']> = null
     let remoteDegradedFrontdeskOpen = false
     if (billingAuth && billingAuth.mode !== 'standalone') {
+      remoteMeta = billingAuth.getCachedSnapshotForTx(ownerSubject, billingCtx.account)
       const { policy: lanePol } = this.ctx.resolveLaneQuotaPolicy(billingCtx.account.laneQuotaOverride, {
-        activePlanId: billingCtx.subscription?.planId ?? null,
-        activePlanLaneQuotaPolicy: billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ?? null,
+        activePlanId: remoteMeta?.snapshot.activePlan?.planId ?? billingCtx.subscription?.planId ?? null,
+        activePlanLaneQuotaPolicy:
+          remoteMeta?.snapshot.activePlan?.laneQuotaPolicySnapshot ??
+          billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ??
+          null,
       })
-      remoteMeta = await billingAuth.getSnapshotWithFreshness(ownerSubject, {
-        billingAccountId: billingCtx.account.id,
-        queryable: client,
-      })
-      const protLane = lanePol.protectedLanes[0] ?? 'frontdesk'
-      const resDec = billingAuth.evaluateResilienceForLane({
-        snapshot: remoteMeta.snapshot,
-        freshness: remoteMeta.freshness,
-        lane: protLane,
-        lanePolicy: lanePol,
-      })
-      if (!resDec.allowed) {
-        throw new HttpError(
-          503,
-          'billing_authority_unavailable',
-          '计费服务暂时不可用，新对话已临时暂停；您仍可正常查看历史记录与下载现有文件。',
-          { reason: 'billing_authority_unavailable', window: resDec.window, degraded: true },
-        )
+      if (remoteMeta) {
+        const protLane = lanePol.protectedLanes[0] ?? 'frontdesk'
+        const resDec = billingAuth.evaluateResilienceForLane({
+          snapshot: remoteMeta.snapshot,
+          freshness: remoteMeta.freshness,
+          lane: protLane,
+          lanePolicy: lanePol,
+        })
+        if (!resDec.allowed) {
+          throw new HttpError(
+            503,
+            'billing_authority_unavailable',
+            '计费服务暂时不可用，新对话已临时暂停；您仍可正常查看历史记录与下载现有文件。',
+            { reason: 'billing_authority_unavailable', window: resDec.window, degraded: true },
+          )
+        }
+        remoteDegradedFrontdeskOpen = resDec.degraded
       }
-      remoteDegradedFrontdeskOpen = resDec.degraded
     }
 
-    const monthlyPassRemaining = billingCtx.subscription
-      ? Math.max(
-          0,
-          billingCtx.subscription.monthlyTokensTotal - billingCtx.subscription.monthlyTokensUsed,
-        )
-      : 0
+    const activeSubIsPoints =
+      billingCtx.subscription?.poolUnit === 'points' || (billingCtx.subscription?.poolPointsTotal ?? 0) > 0
+    const localPointsPoolRemaining =
+      billingCtx.subscription && activeSubIsPoints
+        ? Math.max(
+            0,
+            (billingCtx.subscription.poolPointsTotal ?? 0) -
+              (billingCtx.subscription.poolPointsUsed ?? 0),
+          )
+        : 0
+    const monthlyPassRemaining =
+      billingCtx.subscription && !activeSubIsPoints
+        ? Math.max(
+            0,
+            billingCtx.subscription.monthlyTokensTotal - billingCtx.subscription.monthlyTokensUsed,
+          )
+        : 0
 
     // 1. Hard Cap check (highest precedence)
     if (policy) {
@@ -429,7 +443,7 @@ export class UsageGuardsDomain {
         remoteMeta &&
         (hasRemoteActivePool || remoteMeta.snapshot.wallet.effectiveTotalBalancePoints > 0),
     )
-    if (monthlyPassRemaining > 0 || hasRemoteActivePool || remoteHasCachedFloor) {
+    if (monthlyPassRemaining > 0 || localPointsPoolRemaining > 0 || hasRemoteActivePool || remoteHasCachedFloor) {
       if (prevQuotaStatus === 'blocked_insufficient_credits') {
         const nowIso = new Date().toISOString()
         await client.query(
@@ -595,7 +609,7 @@ export class UsageGuardsDomain {
             )
           }
 
-          const totalInlineCharged = protectedUnpaid + workerArrearsCharge
+          const totalInlineCharged = protChargeNow + workerArrearsCharge
           if (totalInlineCharged > 0 && billingCtx.account.type === 'organization') {
             await client.query(
               `INSERT INTO billing_member_period_usage (

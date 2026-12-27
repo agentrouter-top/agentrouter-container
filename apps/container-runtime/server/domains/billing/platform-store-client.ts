@@ -282,7 +282,11 @@ export class PlatformStoreClient {
     }
     if (!res.ok) throw await this.parseStoreError(res, 'STORE_DEBIT_FAILED')
     const receipt = (await res.json()) as StoreUsageDebitResponse
-    this.invalidateAccount(request.account)
+    if (receipt.snapshot) {
+      this.snapshotCache.set(request.account.trim(), { snapshot: receipt.snapshot, cachedAtMs: this.nowMs() })
+    } else {
+      this.invalidateAccount(request.account)
+    }
     return receipt
   }
 

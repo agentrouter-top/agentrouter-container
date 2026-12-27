@@ -133,6 +133,8 @@ export interface DualPoolSettlementInput {
   overageUnitTokens: number
   overageCreditsPerUnit: number
   policy: LaneQuotaPolicy
+  /** When true (e.g. anti-farming frozen trial), gated lanes NEVER absorb Layer 1 pass tokens. */
+  disallowGatedPass?: boolean
 }
 
 export interface DualPoolSettlementResult {
@@ -143,6 +145,8 @@ export interface DualPoolSettlementResult {
   overageTokens: number
   targetUnits: number
   totalDueCredits: number
+  protectedDue: number
+  gatedDue: number
   protectedChargeNow: number
   gatedChargeNow: number
   totalChargeNow: number
@@ -176,9 +180,11 @@ export function computeDualPoolUsageSettlement(
   const passReserveTarget = computeTokenPoolReserveTarget(subTotal, input.policy)
   const protectedPassAbsorbed = Math.min(deltaProt, subRemaining)
   const subRemAfterProt = subRemaining - protectedPassAbsorbed
-  const gatedPassAllowance = input.policy.enabled
-    ? Math.max(0, subRemAfterProt - passReserveTarget)
-    : subRemAfterProt
+  const gatedPassAllowance = input.disallowGatedPass
+    ? 0
+    : input.policy.enabled
+      ? Math.max(0, subRemAfterProt - passReserveTarget)
+      : subRemAfterProt
   const gatedPassAbsorbed = Math.min(deltaGated, gatedPassAllowance)
   const totalPassAbsorbed = protectedPassAbsorbed + gatedPassAbsorbed
 
@@ -195,6 +201,8 @@ export function computeDualPoolUsageSettlement(
       overageTokens: Math.max(0, nextNonPassBillable - input.effectiveIncluded),
       targetUnits: 0,
       totalDueCredits: 0,
+      protectedDue: 0,
+      gatedDue: 0,
       protectedChargeNow: 0,
       gatedChargeNow: 0,
       totalChargeNow: 0,
@@ -265,6 +273,8 @@ export function computeDualPoolUsageSettlement(
     overageTokens,
     targetUnits,
     totalDueCredits,
+    protectedDue,
+    gatedDue,
     protectedChargeNow,
     gatedChargeNow,
     totalChargeNow,
@@ -515,11 +525,19 @@ export async function assertReserveBulkWriteAllowedTx(
   const billingCtx = await ctx.resolveProjectBillingContextTx(client, projRow, {
     lockSubscription: false,
   })
+  const remoteMeta =
+    ctx.billingAuthority && ctx.billingAuthority.mode !== 'standalone'
+      ? ctx.billingAuthority.getCachedSnapshotForTx(String(projRow.subject), billingCtx.account)
+      : null
   const { policy: lanePolicy, source: laneSource } = ctx.resolveLaneQuotaPolicy(
     billingCtx.account.laneQuotaOverride,
     {
-      activePlanId: billingCtx.subscription?.planId ?? null,
-      activePlanLaneQuotaPolicy: billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ?? null,
+      activePlanId:
+        remoteMeta?.snapshot.activePlan?.planId ?? billingCtx.subscription?.planId ?? null,
+      activePlanLaneQuotaPolicy:
+        remoteMeta?.snapshot.activePlan?.laneQuotaPolicySnapshot ??
+        billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ??
+        null,
     },
   )
   if (
@@ -538,17 +556,19 @@ export async function assertReserveBulkWriteAllowedTx(
     `SELECT balance_credits FROM credit_accounts WHERE subject = $1`,
     [billingCtx.walletSubject],
   )
-  const availBal = balRes.rows[0] ? Number(balRes.rows[0].balance_credits ?? 0) : 0
+  const localAvailBal = balRes.rows[0] ? Number(balRes.rows[0].balance_credits ?? 0) : 0
+  const availBal = remoteMeta ? remoteMeta.snapshot.wallet.effectiveTotalBalancePoints : localAvailBal
   const leasesMap = await ctx.getActiveLeaseTotalsByWalletTx(client, [billingCtx.walletSubject])
   const overlay = ctx.buildBillingOverlayFromContext(billingCtx, {
     availableBalanceCredits: availBal,
   })
   const liveProject = ctx.mapProjectRow(projRow, availBal, {
     ...overlay,
+    ...(remoteMeta?.snapshot.pools ? { pools: remoteMeta.snapshot.pools } : {}),
     laneQuotaPolicy: lanePolicy,
     laneQuotaSource: laneSource,
     activeLeases: leasesMap.get(billingCtx.walletSubject),
-  })
+  } as Parameters<StoreDomainContext['mapProjectRow']>[2])
   const wqState = liveProject.usageSummary?.laneQuota?.workerQuotaState
   if (wqState !== 'reserve_only' && wqState !== 'exhausted') return
 
