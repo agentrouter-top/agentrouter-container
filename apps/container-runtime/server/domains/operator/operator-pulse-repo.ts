@@ -35,6 +35,8 @@ import {
 } from '../shared/types.ts'
 import { mapTenantOverrideRow } from './operator-audit-repo.ts'
 import { buildUserOverridesSnapshot } from './operator-control-repo.ts'
+import { loadAgentPulseConfig } from '../pulse/pulse-config.ts'
+import { getUserAgentPulsesSummary } from '../pulse/pulse-repo.ts'
 
 export interface UserPulseQueryOptions {
   projectLimit?: number
@@ -553,6 +555,13 @@ export class OperatorPulseDomain {
       [subject, deliverableLimit],
     )
 
+    const agentPulses = await getUserAgentPulsesSummary(
+      pool,
+      subject,
+      loadAgentPulseConfig(process.env),
+      overrideRow?.pulseOverride ?? null,
+    )
+
     return {
       schemaVersion: OPERATOR_CONTROL_PLANE_SCHEMA_VERSION,
       generatedAt: new Date().toISOString(),
@@ -668,6 +677,7 @@ export class OperatorPulseDomain {
         sha256: String(r.sha256),
         createdAt: toIso(r.created_at),
       })),
+      agentPulses,
     }
   }
 }

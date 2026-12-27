@@ -11,12 +11,14 @@
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import {
+  AgentPulseTenantOverrideSchema,
   DEFAULT_LANE_QUOTA_POLICY,
   LaneQuotaPolicySchema,
   OPERATOR_CONTROL_PLANE_SCHEMA_VERSION,
   OperatorGrantCreditsRequestSchema,
   OperatorLaneQuotaOverrideInputSchema,
   OperatorPatchUserOverridesRequestSchema,
+  type AgentPulseTenantOverride,
   type OperatorGrantCreditsResponse,
   type OperatorLaneQuotaOverrideInput,
   type OperatorPatchUserOverridesResponse,
@@ -56,6 +58,12 @@ function makeEnvelope(envCtx: OperatorEnvelopeContext) {
 function parseStoredLaneQuotaOverride(raw: unknown): OperatorLaneQuotaOverrideInput | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const parsed = OperatorLaneQuotaOverrideInputSchema.safeParse(raw)
+  return parsed.success ? parsed.data : null
+}
+
+function parseStoredPulseOverride(raw: unknown): AgentPulseTenantOverride | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const parsed = AgentPulseTenantOverrideSchema.safeParse(raw)
   return parsed.success ? parsed.data : null
 }
 
@@ -161,6 +169,7 @@ export async function buildUserOverridesSnapshot(params: {
   })
 
   const laneQuotaOverride = parseStoredLaneQuotaOverride(billingAccount?.laneQuotaOverride)
+  const pulseOverride = parseStoredPulseOverride(overrideRow?.pulseOverride)
   const resolvedLane = ctx.resolveLaneQuotaPolicy(billingAccount?.laneQuotaOverride)
 
   return {
@@ -168,6 +177,7 @@ export async function buildUserOverridesSnapshot(params: {
     dailyTokenCapExempt: overrideRow?.dailyTokenCapExempt ?? null,
     autoRelease: overrideRow?.autoRelease ?? null,
     laneQuotaOverride,
+    pulseOverride,
     effective: {
       maxActiveProjects: effectiveMaxActiveProjects,
       maxActiveProjectsSource,
@@ -538,6 +548,7 @@ export class OperatorControlDomain {
       dailyTokenCapExempt: body.dailyTokenCapExempt,
       autoRelease: body.autoRelease,
       laneQuotaOverride: body.laneQuotaOverride,
+      pulseOverride: body.pulseOverride,
       billingAccountId: body.billingAccountId ?? null,
       reason,
     })
@@ -585,6 +596,7 @@ export class OperatorControlDomain {
         const prevLaneQuotaOverride = parseStoredLaneQuotaOverride(
           billingAccount?.laneQuotaOverride,
         )
+        const prevPulseOverride = parseStoredPulseOverride(prevOv?.pulseOverride)
 
         const beforeJson = {
           maxActiveProjects: prevOv?.maxActiveProjects ?? null,
@@ -592,6 +604,7 @@ export class OperatorControlDomain {
           autoRelease: prevOv?.autoRelease ?? null,
           billingAccountId: billingAccount?.id ?? null,
           laneQuotaOverride: prevLaneQuotaOverride,
+          pulseOverride: prevPulseOverride,
         }
 
         const nextMaxActiveProjects =
@@ -604,16 +617,19 @@ export class OperatorControlDomain {
             : (prevOv?.dailyTokenCapExempt ?? null)
         const nextAutoRelease =
           body.autoRelease !== undefined ? body.autoRelease : (prevOv?.autoRelease ?? null)
+        const nextPulseOverride =
+          body.pulseOverride !== undefined ? body.pulseOverride : prevPulseOverride
 
         const upsertedRes = await client.query(
           `INSERT INTO tenant_operator_overrides (
              subject, max_active_projects, daily_token_cap_exempt, auto_release,
-             updated_by, updated_reason, updated_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, NOW())
+             pulse_override_json, updated_by, updated_reason, updated_at
+           ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, NOW())
            ON CONFLICT (subject) DO UPDATE SET
              max_active_projects = EXCLUDED.max_active_projects,
              daily_token_cap_exempt = EXCLUDED.daily_token_cap_exempt,
              auto_release = EXCLUDED.auto_release,
+             pulse_override_json = EXCLUDED.pulse_override_json,
              updated_by = EXCLUDED.updated_by,
              updated_reason = EXCLUDED.updated_reason,
              updated_at = NOW()
@@ -623,6 +639,7 @@ export class OperatorControlDomain {
             nextMaxActiveProjects,
             nextDailyTokenCapExempt,
             nextAutoRelease,
+            nextPulseOverride === null ? null : JSON.stringify(nextPulseOverride),
             params.principal.actor,
             reason,
           ],
@@ -671,6 +688,7 @@ export class OperatorControlDomain {
           autoRelease: overridesSnapshot.autoRelease,
           billingAccountId: billingAccount?.id ?? null,
           laneQuotaOverride: overridesSnapshot.laneQuotaOverride,
+          pulseOverride: overridesSnapshot.pulseOverride ?? null,
         }
 
         const baseResponse = {

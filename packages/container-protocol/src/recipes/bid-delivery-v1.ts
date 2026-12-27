@@ -315,5 +315,48 @@ export const BID_DELIVERY_RECIPE_V1: ContainerDefinition = ContainerDefinitionSc
   metadata: {
     recipeFamily: 'document_delivery',
     recipeIndex: 1,
+    agentPulse: {
+      enabled: true,
+      presetPacks: [
+        {
+          packId: 'bid-delivery-v1-pack',
+          version: '1.0.0',
+          enabled: true,
+          description: 'Declarative post-delivery follow-up and bid deadline situational cues',
+          cueRules: [
+            {
+              ruleId: 'bid_post_delivery_24h',
+              enabled: true,
+              matchTopic: 'project.milestone.delivered',
+              cueKind: 'bid.post_delivery_checkin',
+              delayMinutes: 1440,
+              wakeupPolicy: 'when_idle',
+              respectQuietHours: true,
+              onQuotaGate: 'downgrade_passive',
+              skipIfProjectTerminal: true,
+              note: 'Deliverable {{version}} was published 24h ago; check if follow-up is helpful.',
+              factAllowlist: ['version', 'revisionNumber', 'fileCount'],
+            },
+          ],
+          scheduledRules: [
+            {
+              ruleId: 'bid_deadline_intake_cue',
+              enabled: true,
+              kind: 'intake_deadline',
+              cueKind: 'bid.deadline_approaching',
+              timeOfDay: '09:00',
+              timezone: 'Asia/Shanghai',
+              leadHours: [48, 24],
+              intakeDateFields: ['bid_deadline', 'deadline', 'submissionDeadline'],
+              wakeupPolicy: 'when_idle',
+              respectQuietHours: true,
+              onQuotaGate: 'downgrade_passive',
+              targetSelector: 'all_active_projects',
+              note: 'Project bid deadline {{deadlineIso}} is {{hoursRemaining}}h away.',
+            },
+          ],
+        },
+      ],
+    },
   },
 })

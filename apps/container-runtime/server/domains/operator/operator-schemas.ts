@@ -18,9 +18,10 @@ export const OPERATOR_CONTROL_PLANE_SCHEMA_STATEMENTS: string[] = [
       'credits.grant',
       'credits.adjust',
       'user.overrides.patch',
-      'project.control'
+      'project.control',
+      'pulse.control'
     )),
-    target_type TEXT NOT NULL CHECK (target_type IN ('user', 'billing_account', 'project')),
+    target_type TEXT NOT NULL CHECK (target_type IN ('user', 'billing_account', 'project', 'pulse')),
     target_id TEXT NOT NULL,
     before_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     after_json JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -81,4 +82,11 @@ export const OPERATOR_CONTROL_PLANE_SCHEMA_STATEMENTS: string[] = [
 
   `CREATE INDEX IF NOT EXISTS idx_project_events_project_role_seq
      ON project_events (project_id, actor_role, seq DESC)`,
+
+  `ALTER TABLE operator_audit_logs DROP CONSTRAINT IF EXISTS operator_audit_logs_action_check`,
+  `ALTER TABLE operator_audit_logs ADD CONSTRAINT operator_audit_logs_action_check
+     CHECK (action IN ('credits.grant', 'credits.adjust', 'user.overrides.patch', 'project.control', 'pulse.control'))`,
+  `ALTER TABLE operator_audit_logs DROP CONSTRAINT IF EXISTS operator_audit_logs_target_type_check`,
+  `ALTER TABLE operator_audit_logs ADD CONSTRAINT operator_audit_logs_target_type_check
+     CHECK (target_type IN ('user', 'billing_account', 'project', 'pulse'))`,
 ]

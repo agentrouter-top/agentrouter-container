@@ -258,13 +258,19 @@ export async function validateWechatCdnUploadUrl(
     const host = parsed.hostname.replace(/^\[|\]$/g, '')
     const fam: 4 | 6 = isIP(host) === 6 ? 6 : 4
     const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80
-    return {
-      url: parsed,
-      hostname: host,
-      port,
-      pinnedAddress: isIP(host) ? host : '127.0.0.1',
-      pinnedFamily: fam,
+    if (options.lookupFn && !isIP(host)) {
+      const raw = await options.lookupFn(host)
+      const list = (Array.isArray(raw) ? raw : [raw]).map((r) => ({
+        address: r.address,
+        family: (r.family === 6 ? 6 : 4) as 4 | 6,
+      }))
+      const ordered = [...list.filter((a) => a.family === 4), ...list.filter((a) => a.family === 6)]
+      const primary = ordered[0]
+      if (primary) {
+        return { url: parsed, hostname: host, port, pinnedAddress: primary.address, pinnedFamily: primary.family, pinnedAddresses: ordered }
+      }
     }
+    return { url: parsed, hostname: host, port, pinnedAddress: isIP(host) ? host : '127.0.0.1', pinnedFamily: fam }
   }
 
   if (parsed.protocol !== 'https:') {
@@ -408,8 +414,14 @@ function executePinnedCdnPost(
 
     opts.signal?.addEventListener('abort', onAbort, { once: true })
     req.on('error', (err) => {
+      const sockCode = (err as NodeJS.ErrnoException)?.code
       finishErr(
-        new HttpError(502, 'wechat_cdn_upload_server_error', `WeChat CDN request failed: ${err.message}`),
+        new HttpError(
+          502,
+          'wechat_cdn_upload_server_error',
+          `WeChat CDN request failed: ${err.message}`,
+          sockCode ? { socketErrorCode: sockCode } : undefined,
+        ),
       )
     })
     req.end(bodyBuf)
@@ -515,13 +527,10 @@ export async function uploadWechatIlinkFile(
     lookupFn: input.cdnUploadOptions?.lookupFn,
     timeoutMs: Math.max(500, uploadDeadlineMs - Date.now()),
   })
-  const connectTarget = input.cdnUploadOptions?.connectAddressMapper
-    ? input.cdnUploadOptions.connectAddressMapper(
-        validatedHop.pinnedAddress,
-        validatedHop.pinnedFamily,
-        validatedHop.hostname,
-      )
-    : { address: validatedHop.pinnedAddress, family: validatedHop.pinnedFamily }
+  const rawCandidates =
+    validatedHop.pinnedAddresses && validatedHop.pinnedAddresses.length > 0
+      ? validatedHop.pinnedAddresses
+      : [{ address: validatedHop.pinnedAddress, family: validatedHop.pinnedFamily }]
 
   // 2. Upload AES-128-ECB ciphertext to Tencent CDN via DNS-pinned socket (or test-injected fetchImpl)
   // Zero-copy Uint8Array view over ciphertext avoids duplicating up to 50 MiB per retry attempt!
@@ -572,6 +581,10 @@ export async function uploadWechatIlinkFile(
         encryptedParam = res.headers.get('x-encrypted-param')?.trim() || ''
         await res.body?.cancel().catch(() => {})
       } else {
+        const rawTarget = rawCandidates[(attempt - 1) % rawCandidates.length]!
+        const connectTarget = input.cdnUploadOptions?.connectAddressMapper
+          ? input.cdnUploadOptions.connectAddressMapper(rawTarget.address, rawTarget.family, validatedHop.hostname)
+          : rawTarget
         const pinnedRes = await executePinnedCdnPost(validatedHop, {
           body: ciphertextView,
           remainingMs,

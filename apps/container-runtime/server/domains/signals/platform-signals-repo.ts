@@ -375,30 +375,36 @@ export const MESH_RESERVED_SIGNAL_TOPICS: ReadonlySet<string> = new Set(CANONICA
 export const AGENT_FORBIDDEN_SIGNAL_TOPICS: ReadonlySet<string> = new Set([
   'platform.agent_reply',
   'owner.iteration_request',
+  'channel.wechat.bound',
+  'project.milestone.delivered',
   ...CANONICAL_MESH_TOPICS,
 ])
+
+const AGENT_FORBIDDEN_TOPIC_PREFIXES: readonly string[] = ['quota.', 'billing.']
+
+export type SignalCallerAuth = 'admin' | 'bridge' | 'internal'
 
 export function assertAllowedSignalTopicForActor(
   topic: string,
   actorRole: PlatformSignalActorRole,
   source: PlatformSignalSource,
+  callerAuth: SignalCallerAuth = 'bridge',
 ): void {
   if (MESH_RESERVED_SIGNAL_TOPICS.has(topic)) {
-    throw new HttpError(
-      403,
-      'forbidden_signal_topic',
-      `Mesh/external-ingest topic "${topic}" must be emitted via /api/bridge/v1/mesh/send or the internal ingest substrate`,
-    )
+    throw new HttpError(403, 'forbidden_signal_topic', `Mesh/external-ingest topic "${topic}" must be emitted via /api/bridge/v1/mesh/send or the internal ingest substrate`)
+  }
+  const untrusted =
+    callerAuth === 'bridge' ||
+    actorRole === 'agent' || actorRole === 'customer' || source === 'agent_mcp' || source === 'customer_ui' ||
+    (source === 'bridge_cli' && actorRole !== 'operator' && actorRole !== 'system')
+  if (untrusted && (AGENT_FORBIDDEN_SIGNAL_TOPICS.has(topic) || AGENT_FORBIDDEN_TOPIC_PREFIXES.some((p) => topic.startsWith(p)))) {
+    throw new HttpError(403, 'forbidden_signal_topic', `Project/MCP agents are not allowed to emit signal topic: ${topic}`)
   }
   if (
-    (actorRole === 'agent' || source === 'agent_mcp') &&
-    AGENT_FORBIDDEN_SIGNAL_TOPICS.has(topic)
+    callerAuth === 'bridge' &&
+    (source === 'system' || source === 'webhook_intake' || actorRole === 'system' || actorRole === 'operator' || actorRole === 'platform_agent')
   ) {
-    throw new HttpError(
-      403,
-      'forbidden_signal_topic',
-      `Project/MCP agents are not allowed to emit signal topic: ${topic}`,
-    )
+    throw new HttpError(403, 'forbidden_signal_actor', `Bridge callers cannot spoof privileged signal source "${source}" or actorRole "${actorRole}"`)
   }
 }
 
@@ -516,10 +522,10 @@ export async function insertPlatformSignalTx(
 export async function emitPlatformSignal(
   pool: Pool,
   rawBody: unknown,
-  options: { eventsBus?: EventEmitter; defaultActorId?: string } = {},
+  options: { eventsBus?: EventEmitter; defaultActorId?: string; callerAuth?: SignalCallerAuth } = {},
 ): Promise<EmitPlatformSignalResponse> {
   const parsed = EmitPlatformSignalRequestSchema.parse(rawBody)
-  assertAllowedSignalTopicForActor(parsed.topic, parsed.actorRole, parsed.source)
+  assertAllowedSignalTopicForActor(parsed.topic, parsed.actorRole, parsed.source, options.callerAuth)
   await ensureSignalBusSchema(pool)
 
   const result = await withTransaction(pool, (client) =>

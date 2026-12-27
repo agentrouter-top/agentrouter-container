@@ -3,41 +3,24 @@
 // oversized telemetry never leave the local bridge NIC.
 import {
   resolveCliStreamProfile,
+  stripInternalXmlTags,
   type CliStreamProfile,
   type CliStreamProfileInput,
-  type EventLane,
   type PostAgentEventInput,
   type PublishDeliverablesRequest,
-  type SubagentTreeEventBody,
-  type SubagentTreeNode,
   type UpdateStudioStatusRequest,
 } from '@agentrouter-top/container-protocol'
+import {
+  buildFilteredSubagentTreeEvent,
+  type SubagentTreeSnapshot,
+  type SubagentTreeSnapshotNode,
+} from './edge-filter-tree.ts'
 
-export { resolveCliStreamProfile }
-
-export interface SubagentTreeSnapshotNode {
-  conversationId: string
-  parentConversationId: string | null
-  role: string
-  typeName?: string
-  model?: string
-  depth: number
-  status: 'running' | 'done' | 'error'
-  stepCount: number
-  inputTokens: number
-  cacheReadTokens: number
-  outputTokens: number
-  toolNames?: string[]
-  toolSummaries?: string[]
-  thinkingSummary?: string
-}
-
-export interface SubagentTreeSnapshot {
-  rootConversationId: string
-  totalNodes: number
-  truncated: boolean
-  nodes: SubagentTreeSnapshotNode[]
-  summary?: string
+export {
+  buildFilteredSubagentTreeEvent,
+  resolveCliStreamProfile,
+  type SubagentTreeSnapshot,
+  type SubagentTreeSnapshotNode,
 }
 
 /**
@@ -79,49 +62,12 @@ export interface SanitizeEdgeTextOptions {
  * - Strips forbidden internal jargon (`沙箱`, `本单文件`, `应用项目`, `中控台`, `应用存储资源`, `可选执行沙箱`, `执行沙箱`)
  * - Strips raw tool output markers
  */
-const EDGE_INTERNAL_XML_TAG_NAMES = [
-  'think',
-  'thought',
-  'workspace_hint',
-  'directory_index',
-  'meeting_handoff_hint',
-  'dual_pool_notice',
-  'entitlement_notice',
-  'office_verify_result',
-  'agent_mesh_message',
-  'external_ingest_hint',
-] as const
-const EDGE_INTERNAL_XML_PAIR_REGEXES: readonly RegExp[] = EDGE_INTERNAL_XML_TAG_NAMES.map(
-  (tag) => new RegExp(`<${tag}\\b[^>]*>(?:(?!<\\/?${tag}\\b)[\\s\\S])*?<\\/${tag}\\s*>`, 'gi'),
-)
-const EDGE_INTERNAL_XML_TAG_GROUP = EDGE_INTERNAL_XML_TAG_NAMES.join('|')
-const EDGE_INTERNAL_XML_UNCLOSED_RE = new RegExp(`<(?:${EDGE_INTERNAL_XML_TAG_GROUP})\\b[^>]*>[\\s\\S]*$`, 'gi')
-const EDGE_INTERNAL_XML_STRAY_RE = new RegExp(`<\\/?(?:${EDGE_INTERNAL_XML_TAG_GROUP})\\b[^>]*>`, 'gi')
-const EDGE_INTERNAL_XML_TRUNCATED_RE = new RegExp(`<\\/?(?:${EDGE_INTERNAL_XML_TAG_GROUP})\\b[^>]*$`, 'gi')
-
 export function sanitizeEdgeText(
   raw: string | null | undefined,
   options: SanitizeEdgeTextOptions = {},
 ): string {
   if (!raw) return ''
-  let text = String(raw)
-
-  // 1. Iteratively strip all unified internal XML blocks from innermost out
-  let prevText: string
-  do {
-    prevText = text
-    for (const pairRe of EDGE_INTERNAL_XML_PAIR_REGEXES) {
-      pairRe.lastIndex = 0
-      text = text.replace(pairRe, ' ')
-    }
-  } while (text !== prevText)
-  // Strip any remaining unclosed opening block, stray closing/opening tags, or truncated tag without `>`
-  EDGE_INTERNAL_XML_UNCLOSED_RE.lastIndex = 0
-  text = text.replace(EDGE_INTERNAL_XML_UNCLOSED_RE, ' ')
-  EDGE_INTERNAL_XML_STRAY_RE.lastIndex = 0
-  text = text.replace(EDGE_INTERNAL_XML_STRAY_RE, ' ')
-  EDGE_INTERNAL_XML_TRUNCATED_RE.lastIndex = 0
-  text = text.replace(EDGE_INTERNAL_XML_TRUNCATED_RE, ' ')
+  let text = stripInternalXmlTags(String(raw))
 
   // 2. Redact secrets & tokens
   text = redactSecrets(text, options.secrets)
@@ -630,187 +576,6 @@ export function filterStudioStatusUpdate(
     budget.recordSaved(originalBytes - filteredBytes)
   }
   return filtered
-}
-
-/**
- * Build an edge-filtered, budget-enforced `subagent_tree` event body from a raw tree snapshot.
- * - Drops completely on L0 / L1 (`!profile.includeSubagentTree`)
- * - Applies `includeToolNames`, `includeToolSummaries`, `includeThinkingSummary` + `sanitizeEdgeText`
- * - Progressively prunes to fit `budget.remainingBytes`:
- *   (1) drop `thinkingSummary`, (2) drop `toolSummaries`, (3) drop `toolNames`,
- *   (4) drop tail nodes keeping root + shallowest nodes with `truncated: true`.
- */
-export function buildFilteredSubagentTreeEvent(
-  snapshot: SubagentTreeSnapshot,
-  profile: CliStreamProfile,
-  budget: TurnEdgeBudget,
-  options: {
-    waveId?: string
-    lane?: EventLane
-    secrets?: readonly string[]
-    alreadyCheckedBudget?: boolean
-  } = {},
-): SubagentTreeEventBody | null {
-  const secrets = options.secrets ?? []
-  const rawTotalBytes = utf8JsonBytes(snapshot)
-
-  if (!profile.includeSubagentTree) {
-    budget.recordSaved(rawTotalBytes)
-    return null
-  }
-
-  const mappedNodes: SubagentTreeNode[] = snapshot.nodes.map((node) => {
-    const cleanRole = sanitizeEdgeText(node.role, { secrets, maxChars: 120 }) || 'agent'
-    const cleanTypeName = node.typeName
-      ? sanitizeEdgeText(node.typeName, { secrets, maxChars: 120 }) || undefined
-      : undefined
-    const cleanToolNames =
-      profile.includeToolNames && node.toolNames && node.toolNames.length > 0
-        ? node.toolNames
-            .map((n) => sanitizeEdgeText(n, { secrets, maxChars: 128 }))
-            .filter(Boolean)
-            .slice(0, 64)
-        : undefined
-    const cleanToolSummaries =
-      profile.includeToolSummaries && node.toolSummaries && node.toolSummaries.length > 0
-        ? node.toolSummaries
-            .map((s) => sanitizeEdgeText(s, { secrets, maxChars: 160 }))
-            .filter(Boolean)
-            .slice(0, 32)
-        : undefined
-    const cleanThinking =
-      profile.includeThinkingSummary && node.thinkingSummary
-        ? sanitizeEdgeText(node.thinkingSummary, { secrets, maxChars: 300 }) || undefined
-        : undefined
-
-    return {
-      conversationId: node.conversationId,
-      parentConversationId: node.parentConversationId ?? null,
-      role: cleanRole,
-      ...(cleanTypeName ? { typeName: cleanTypeName } : {}),
-      ...(node.model ? { model: node.model.slice(0, 128) } : {}),
-      depth: Math.max(0, Math.min(16, Math.floor(node.depth))),
-      status: node.status,
-      stepCount: Math.max(0, Math.floor(node.stepCount)),
-      inputTokens: Math.max(0, Math.floor(node.inputTokens)),
-      cacheReadTokens: Math.max(0, Math.floor(node.cacheReadTokens)),
-      outputTokens: Math.max(0, Math.floor(node.outputTokens)),
-      ...(cleanToolNames && cleanToolNames.length > 0 ? { toolNames: cleanToolNames } : {}),
-      ...(cleanToolSummaries && cleanToolSummaries.length > 0
-        ? { toolSummaries: cleanToolSummaries }
-        : {}),
-      ...(cleanThinking ? { thinkingSummary: cleanThinking } : {}),
-    }
-  })
-
-  const cleanSummary = snapshot.summary
-    ? sanitizeEdgeText(snapshot.summary, { secrets, maxChars: 1000 }) || undefined
-    : undefined
-
-  let candidate: SubagentTreeEventBody = {
-    kind: 'subagent_tree',
-    rootConversationId: snapshot.rootConversationId,
-    tier: profile.tier,
-    totalNodes: snapshot.totalNodes,
-    truncated: snapshot.truncated,
-    nodes: mappedNodes.slice(0, 128),
-    ...(cleanSummary ? { summary: cleanSummary } : {}),
-    ...(options.waveId ? { waveId: options.waveId } : {}),
-    ...(options.lane ? { lane: options.lane } : {}),
-  }
-
-  const remaining = budget.remainingBytes
-  if (utf8JsonBytes(candidate) <= remaining) {
-    const finalBytes = utf8JsonBytes(candidate)
-    if (budget.tryConsume(candidate)) {
-      if (rawTotalBytes > finalBytes) {
-        budget.recordSaved(rawTotalBytes - finalBytes)
-      }
-      return candidate
-    }
-    return null
-  }
-
-  // Step 1: drop thinkingSummary
-  candidate = {
-    ...candidate,
-    nodes: candidate.nodes.map(({ thinkingSummary: _t, ...rest }) => rest),
-  }
-  if (utf8JsonBytes(candidate) <= remaining) {
-    const finalBytes = utf8JsonBytes(candidate)
-    if (budget.tryConsume(candidate)) {
-      if (rawTotalBytes > finalBytes) budget.recordSaved(rawTotalBytes - finalBytes)
-      return candidate
-    }
-    return null
-  }
-
-  // Step 2: drop toolSummaries
-  candidate = {
-    ...candidate,
-    nodes: candidate.nodes.map(({ toolSummaries: _s, ...rest }) => rest),
-  }
-  if (utf8JsonBytes(candidate) <= remaining) {
-    const finalBytes = utf8JsonBytes(candidate)
-    if (budget.tryConsume(candidate)) {
-      if (rawTotalBytes > finalBytes) budget.recordSaved(rawTotalBytes - finalBytes)
-      return candidate
-    }
-    return null
-  }
-
-  // Step 3: drop toolNames
-  candidate = {
-    ...candidate,
-    nodes: candidate.nodes.map(({ toolNames: _n, ...rest }) => rest),
-  }
-  if (utf8JsonBytes(candidate) <= remaining) {
-    const finalBytes = utf8JsonBytes(candidate)
-    if (budget.tryConsume(candidate)) {
-      if (rawTotalBytes > finalBytes) budget.recordSaved(rawTotalBytes - finalBytes)
-      return candidate
-    }
-    return null
-  }
-
-  // Step 4: keep root + shallowest nodes, drop tail nodes with truncated: true
-  const shallowFirst = [...candidate.nodes].sort((a, b) => a.depth - b.depth)
-  while (shallowFirst.length > 1) {
-    shallowFirst.pop()
-    const trimmed: SubagentTreeEventBody = {
-      ...candidate,
-      truncated: true,
-      nodes: shallowFirst,
-    }
-    if (utf8JsonBytes(trimmed) <= remaining) {
-      const finalBytes = utf8JsonBytes(trimmed)
-      if (budget.tryConsume(trimmed)) {
-        if (rawTotalBytes > finalBytes) budget.recordSaved(rawTotalBytes - finalBytes)
-        return trimmed
-      }
-      return null
-    }
-  }
-
-  // Even a single node + summary exceeded remainingBytes; try dropping summary once
-  if (candidate.summary) {
-    const { summary: _sum, ...noSummary } = candidate
-    const minimal: SubagentTreeEventBody = {
-      ...noSummary,
-      truncated: shallowFirst.length < candidate.nodes.length || candidate.truncated,
-      nodes: shallowFirst,
-    }
-    if (utf8JsonBytes(minimal) <= remaining) {
-      const finalBytes = utf8JsonBytes(minimal)
-      if (budget.tryConsume(minimal)) {
-        if (rawTotalBytes > finalBytes) budget.recordSaved(rawTotalBytes - finalBytes)
-        return minimal
-      }
-    }
-  }
-
-  budget.recordSaved(rawTotalBytes)
-  return null
 }
 
 /**

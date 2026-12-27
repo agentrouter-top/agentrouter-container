@@ -35,6 +35,7 @@ import { sanitizeFeedbackText } from '../feedback/feedback-sanitizer.ts'
 import { hydrateReleaseRefBlocks } from '../releases/releases-repo.ts'
 import {
   assertAllowedSignalTopicForActor,
+  type SignalCallerAuth,
   cleanOptionalId,
   emitPlatformSignalLive,
   emitPlatformSignalUpdatedLive,
@@ -317,10 +318,10 @@ export async function ensureLinkedThreadForSignalTx(
 export async function emitPlatformSignalWithAutoLink(
   pool: Pool,
   rawBody: unknown,
-  options: { eventsBus?: EventEmitter; defaultActorId?: string } = {},
+  options: { eventsBus?: EventEmitter; defaultActorId?: string; callerAuth?: SignalCallerAuth } = {},
 ): Promise<EmitPlatformSignalResponse> {
   const parsed = EmitPlatformSignalRequestSchema.parse(rawBody)
-  assertAllowedSignalTopicForActor(parsed.topic, parsed.actorRole, parsed.source)
+  assertAllowedSignalTopicForActor(parsed.topic, parsed.actorRole, parsed.source, options.callerAuth)
   await ensureSignalBusSchema(pool)
 
   const txRes = await withTransaction(pool, async (client) => {

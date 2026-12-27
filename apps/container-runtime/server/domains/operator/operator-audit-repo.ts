@@ -21,6 +21,7 @@ export interface TenantOverrideRow {
   maxActiveProjects: number | null
   dailyTokenCapExempt: boolean | null
   autoRelease: boolean | null
+  pulseOverride: unknown
   updatedBy: string
   updatedReason: string
   updatedAt: string
@@ -287,6 +288,7 @@ export function mapTenantOverrideRow(row: Record<string, unknown>): TenantOverri
       row.auto_release !== null && row.auto_release !== undefined
         ? Boolean(row.auto_release)
         : null,
+    pulseOverride: row.pulse_override_json ?? null,
     updatedBy: String(row.updated_by ?? ''),
     updatedReason: String(row.updated_reason ?? ''),
     updatedAt: toIsoOrNull(row.updated_at) ?? new Date().toISOString(),

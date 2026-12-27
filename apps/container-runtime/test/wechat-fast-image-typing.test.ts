@@ -544,7 +544,7 @@ describe('WeChat 5s Fast Debounce, Native Typing Indicator, Native Image/Sticker
       expect(reply.attachments[0]).toMatchObject({
         fileId: bigDocx.id,
         mode: 'share_link_fallback',
-        reason: 'cdn_upload_failed',
+        reason: 'cdn_upload_timeout',
       })
       expect(reply.attachments[1]).toMatchObject({
         fileId: secondDocx.id,

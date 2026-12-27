@@ -61,6 +61,7 @@ export const CANONICAL_MESH_TOPICS = [
   'external.ingest.batch',
   'external.endpoint.reauth_required',
   'meeting.handoff',
+  'agent.pulse.fired',
 ] as const
 export const CanonicalMeshTopicSchema = z.enum(CANONICAL_MESH_TOPICS)
 export type CanonicalMeshTopic = z.infer<typeof CanonicalMeshTopicSchema>

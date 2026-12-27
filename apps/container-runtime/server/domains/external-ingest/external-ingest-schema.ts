@@ -135,7 +135,9 @@ export function ensureExternalIngestSchema(pool: Pool): Promise<void> {
     const probe = await pool
       .query(
         `SELECT column_default FROM information_schema.columns
-         WHERE table_name = 'external_endpoints' AND column_name = 'debounce_window_ms'
+         WHERE table_schema = current_schema()
+           AND table_name = 'external_endpoints'
+           AND column_name = 'debounce_window_ms'
          LIMIT 1`,
       )
       .catch(() => null)

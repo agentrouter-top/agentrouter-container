@@ -92,6 +92,7 @@ export class ExternalIngestService {
   private dueFlushAtMs: number | null = null
   private inFlightFlushPromise: Promise<void> | null = null
   private flushRerunRequested = false
+  private flushRerunFromDueTimer = false
   private started = false
   private stopped = false
 
@@ -676,6 +677,7 @@ export class ExternalIngestService {
     if (!this.started || this.stopped) return
     if (this.inFlightFlushPromise) {
       this.flushRerunRequested = true
+      if (fromDueTimer) this.flushRerunFromDueTimer = true
       return
     }
     let flushedCount = 0
@@ -690,8 +692,10 @@ export class ExternalIngestService {
         }
         if (!this.started || this.stopped) return
         if (this.flushRerunRequested) {
+          const rerunFromDue = fromDueTimer || this.flushRerunFromDueTimer
           this.flushRerunRequested = false
-          this.triggerFlushTick(fromDueTimer)
+          this.flushRerunFromDueTimer = false
+          this.triggerFlushTick(rerunFromDue)
         } else if (fromDueTimer || flushedCount > 0) {
           void this.rescheduleNextDueBatchFromDb().catch(() => {})
         }
@@ -747,6 +751,7 @@ export class ExternalIngestService {
     this.stopped = true
     this.started = false
     this.flushRerunRequested = false
+    this.flushRerunFromDueTimer = false
     this.clearDueFlushTimer()
     if (this.flushTimer) {
       clearInterval(this.flushTimer)
