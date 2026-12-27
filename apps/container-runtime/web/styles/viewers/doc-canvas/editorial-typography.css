@@ -148,7 +148,6 @@
 .doc-tiptap-host .ProseMirror .tableWrapper {
   margin: 1.4em 0;
   overflow-x: auto;
-  scrollbar-width: thin;
 }
 
 .doc-tiptap-host .ProseMirror table {

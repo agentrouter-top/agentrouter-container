@@ -27,6 +27,7 @@ const FALLBACK_CHANGELOG_HTML_PAYLOAD = makeCompressedPayload(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>序章 · 更新日志</title>
+  <link rel="stylesheet" href="/styles/base/scrollbars.css" />
   <link rel="stylesheet" href="/styles/changelog.css" />
 </head>
 <body>
@@ -91,19 +92,29 @@ export async function serveChangelogPage(
   }
 
   const rawHtml = await readFile(realHtmlPath, 'utf8')
+  const scrollbarsDigest = /href=["']\/styles\/base\/scrollbars\.css["']/i.test(rawHtml)
+    ? await tryGetStaticDigest(realWebDir, path.join('styles', 'base', 'scrollbars.css'))
+    : null
   const cssDigest = /href=["']\/styles\/changelog\.css["']/i.test(rawHtml)
     ? await tryGetStaticDigest(realWebDir, path.join('styles', 'changelog.css'))
     : null
   const jsDigest = /src=["']\/features\/v5-changelog\/index\.js["']/i.test(rawHtml)
     ? await tryGetStaticDigest(realWebDir, path.join('features', 'v5-changelog', 'index.js'))
     : null
+  const scrollbarsToken = scrollbarsDigest ? scrollbarsDigest.slice(0, 16) : ''
   const cssToken = cssDigest ? cssDigest.slice(0, 16) : ''
   const jsToken = jsDigest ? jsDigest.slice(0, 16) : ''
 
-  const cacheKey = `${realHtmlPath}|${htmlStat.mtimeMs}|${htmlStat.size}|${cssToken}|${jsToken}`
+  const cacheKey = `${realHtmlPath}|${htmlStat.mtimeMs}|${htmlStat.size}|${scrollbarsToken}|${cssToken}|${jsToken}`
   let cached = changelogHtmlCache.get(realHtmlPath)
   if (!cached || cached.key !== cacheKey) {
     let rewritten = rawHtml
+    if (scrollbarsToken) {
+      rewritten = rewritten.replace(
+        /(href=)(["'])\/styles\/base\/scrollbars\.css\2/i,
+        `$1$2/styles/base/scrollbars.css?v=${scrollbarsToken}$2`,
+      )
+    }
     if (cssToken) {
       rewritten = rewritten.replace(
         /(href=)(["'])\/styles\/changelog\.css\2/i,

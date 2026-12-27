@@ -64,8 +64,6 @@
   flex: 1 1 0%; min-height: 0; overflow-y: auto; overflow-x: hidden;
   padding: 20px 28px; background: #FFFFFF; display: flex; flex-direction: column; gap: 15px; box-sizing: border-box;
 }
-.v5-wx-body::-webkit-scrollbar { width: 4px; }
-.v5-wx-body::-webkit-scrollbar-thumb { background: rgba(43, 37, 66, 0.14); border-radius: 4px; }
 .v5-wx-lead { margin: 0; font-size: 13px; line-height: 1.62; color: #56506E; }
 
 /* Unbound / QR Scanning Stage */

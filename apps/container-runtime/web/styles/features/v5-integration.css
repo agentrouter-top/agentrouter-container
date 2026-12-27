@@ -342,16 +342,6 @@ body.v5-is-resizing iframe {
   }
 }
 
-.v5-a4-desk::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-.v5-a4-desk::-webkit-scrollbar-thumb {
-  background: rgba(43, 37, 66, 0.16);
-  border-radius: 6px;
-}
-
 @media (max-width: 1023px) {
   #v5-workroom-mounts:not(.hidden) {
     grid-template-columns: minmax(0, 1fr);

@@ -2,7 +2,7 @@
 // Mounts files or folders from Personal Space or sibling Projects with ZERO blob duplication.
 // Pure DOM builders only: zero raw HTML injection, zero blur filters, zero native blocking dialogs.
 
-import { formatBytes } from '../../modules/state.js'
+import { formatBytes, state } from '../../modules/state.js'
 import {
   clearEl,
   createTreeActionSvg,
@@ -11,7 +11,31 @@ import {
   createTreeFolderSvg,
   h,
   resolveDoc,
+  resolveWin,
+  svgEl,
 } from './dom-utils.js'
+
+const WECHAT_ENDPOINTS_URL = '/api/container/v1/external-endpoints'
+
+function createWechatMiniSvg(className, d) {
+  return svgEl('svg', {
+    class: className, viewBox: '0 0 22 22', fill: 'none', stroke: 'currentColor',
+    'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+  }, [
+    svgEl('path', { d: 'M8.8 4.2c-3.5 0-6.3 2.4-6.3 5.4 0 1.6.8 3.1 2.1 4.1l-.5 2 2.1-1.1c.8.2 1.7.4 2.6.4.4 0 .7 0 1.1-.1' }, [], d),
+    svgEl('path', { d: 'M13.6 8.5c-3 0-5.4 2-5.4 4.5s2.4 4.5 5.4 4.5c.7 0 1.4-.1 2-.3l1.8.9-.4-1.7c1.2-.8 2-2 2-3.4 0-2.5-2.4-4.5-5.4-4.5z' }, [], d),
+    svgEl('circle', { cx: '11.9', cy: '12.6', r: '0.75', fill: 'currentColor', stroke: 'none' }, [], d),
+    svgEl('circle', { cx: '15.3', cy: '12.6', r: '0.75', fill: 'currentColor', stroke: 'none' }, [], d),
+  ], d)
+}
+
+function selectActiveWechatBinding(list) {
+  if (!Array.isArray(list)) return null
+  const rank = { active: 0, reauth_required: 1, paused: 2, error: 3, pending_bind: 4 }
+  const items = list.filter((ep) => ep && ep.kind === 'wechat_ilink' && ep.status && ep.status !== 'revoked')
+  items.sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9))
+  return items[0] || null
+}
 
 export function formatExternalRefSourceLabel(ref) {
   if (!ref) return '外部引用'
@@ -205,11 +229,14 @@ export function renderExternalRefsSection(
 
 export function createExternalRefsModalController({
   doc = null,
+  win = null,
+  fetchImpl = null,
   apiClient = null,
   onMounted = null,
   onShowToast = null,
 } = {}) {
   const getDoc = () => resolveDoc(doc)
+  const getWin = () => resolveWin(win)
   let scrimEl = null
   let activeTab = 'personal' // 'personal' | 'project'
   let catalog = null
@@ -217,6 +244,102 @@ export function createExternalRefsModalController({
   let mountProjectId = null
   let mountedKeySet = new Set()
   let keyBound = false
+  let wechatBinding = null
+  let modalOpenGen = 0
+
+  function canUseWechatQuickEntry() {
+    return Boolean(state.me?.authenticated && !state.me?.isGuest)
+  }
+
+  async function refreshWechatBinding(gen) {
+    if (!canUseWechatQuickEntry()) {
+      wechatBinding = null
+      return
+    }
+    const doFetch =
+      typeof fetchImpl === 'function'
+        ? fetchImpl
+        : typeof getWin()?.fetch === 'function'
+          ? (...args) => getWin().fetch(...args)
+          : null
+    if (!doFetch) return
+    try {
+      const res = await doFetch(WECHAT_ENDPOINTS_URL, { credentials: 'same-origin', cache: 'no-store' })
+      if (!res || !res.ok) return
+      const data = await res.json().catch(() => null)
+      if (!mountProjectId || gen !== modalOpenGen) return
+      const next = selectActiveWechatBinding(data?.endpoints)
+      const prevKey = `${wechatBinding?.id || ''}|${wechatBinding?.status || ''}`
+      const nextKey = `${next?.id || ''}|${next?.status || ''}`
+      wechatBinding = next
+      if (prevKey !== nextKey && scrimEl) renderMountModal()
+    } catch {
+      // Quiet fallback: keep mount picker serene if status query is unavailable
+    }
+  }
+
+  function openWechatFromMountModal() {
+    const pid = mountProjectId
+    close()
+    const w = getWin()
+    if (!w || typeof w.dispatchEvent !== 'function') return
+    const detail = { source: 'external_refs_modal', projectId: pid }
+    const evt =
+      typeof CustomEvent === 'function'
+        ? new CustomEvent('xuzhang:open-wechat-bind-modal', { detail })
+        : { type: 'xuzhang:open-wechat-bind-modal', detail }
+    w.dispatchEvent(evt)
+  }
+
+  function renderWechatQuickStrip(d) {
+    if (!canUseWechatQuickEntry()) return null
+    const st = wechatBinding?.status || ''
+    const isConnected = st === 'active'
+    const isPaused = st === 'paused'
+    const isReauth = st === 'reauth_required'
+    const btnClass = `v5-mount-wx-btn${isConnected ? ' is-connected' : isReauth ? ' is-reauth' : ''}`
+    const btnChildren = []
+    if (isConnected) {
+      btnChildren.push(
+        h('span', { class: 'v5-mount-wx-dot', 'aria-hidden': 'true' }, [], d),
+        h('span', { text: '已连接 · 管理' }, [], d),
+      )
+    } else if (isPaused) {
+      btnChildren.push(
+        h('span', { class: 'v5-mount-wx-dot is-paused', 'aria-hidden': 'true' }, [], d),
+        h('span', { text: '已暂停 · 管理' }, [], d),
+      )
+    } else if (isReauth) {
+      btnChildren.push(
+        h('span', { class: 'v5-mount-wx-dot is-reauth', 'aria-hidden': 'true' }, [], d),
+        h('span', { text: '需重连' }, [], d),
+      )
+    } else {
+      btnChildren.push(h('span', { text: '连接微信' }, [], d))
+    }
+
+    return h('div', { class: 'v5-mount-wx-strip', dataset: { testid: 'ext-ref-wechat-strip' } }, [
+      h('div', { class: 'v5-mount-wx-left' }, [
+        createWechatMiniSvg(`v5-mount-wx-ico${isConnected ? ' is-connected' : ''}`, d),
+        h('div', { class: 'v5-mount-wx-copy' }, [
+          h('strong', { text: '微信收件' }, [], d),
+          h('span', { text: ' · 从微信发来的资料可直接归入本项目或个人收件箱' }, [], d),
+        ], d),
+      ], d),
+      h(
+        'button',
+        {
+          id: 'v5-ext-ref-wechat-btn',
+          type: 'button',
+          class: btnClass,
+          dataset: { testid: 'ext-ref-wechat-btn', wechatStatus: st || 'unbound' },
+          on: { click: openWechatFromMountModal },
+        },
+        btnChildren,
+        d,
+      ),
+    ], d)
+  }
 
   function makeMountKey({ sourceKind, sourceProjectId, targetType, sourceFileId, sourceFolderPath }) {
     return `${sourceKind}|${sourceProjectId || ''}|${targetType}|${targetType === 'folder' ? sourceFolderPath || '' : sourceFileId || ''}`
@@ -230,6 +353,7 @@ export function createExternalRefsModalController({
   }
 
   function close() {
+    modalOpenGen += 1
     if (keyBound) {
       getDoc()?.removeEventListener?.('keydown', handleKeydown)
       keyBound = false
@@ -441,6 +565,7 @@ export function createExternalRefsModalController({
             ], d),
             h('div', { class: 'v5-mount-catalog-list' }, listNodes, d),
           ], d),
+          renderWechatQuickStrip(d),
           h('div', { class: 'v5-modal-foot' }, [
             h(
               'button',
@@ -457,12 +582,15 @@ export function createExternalRefsModalController({
 
   async function openMountModal(projectId, currentRefs = []) {
     if (!projectId) return
+    modalOpenGen += 1
+    const gen = modalOpenGen
     mountProjectId = projectId
     activeTab = 'personal'
     mountedKeySet = new Set((currentRefs || []).map((r) => makeMountKey(r)))
     loading = true
     bindEsc()
     renderMountModal()
+    void refreshWechatBinding(gen)
     try {
       catalog = (await apiClient?.getProjectExternalRefCatalog?.(projectId)) || {
         personalSpace: { folders: [], files: [] },
@@ -472,8 +600,10 @@ export function createExternalRefsModalController({
       catalog = { personalSpace: { folders: [], files: [] }, projects: [] }
       onShowToast?.(err?.message || '加载外部资料目录失败', 'warn', 3200)
     } finally {
-      loading = false
-      renderMountModal()
+      if (mountProjectId === projectId && gen === modalOpenGen) {
+        loading = false
+        renderMountModal()
+      }
     }
   }
 
