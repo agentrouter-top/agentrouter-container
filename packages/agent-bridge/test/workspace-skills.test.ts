@@ -214,7 +214,8 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
       path.join(sandboxDir, '.agents', 'skills', 'design-before-drafting', CLOUD_WORKSPACE_SKILL_FILENAME),
       'utf8',
     )
-    expect(designSkillContent).toContain('搭骨架 → 填肉 → 画皮 → 换位拆台')
+    expect(designSkillContent).toContain('搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台')
+    expect(designSkillContent).toContain('点睛 — Elevate Beyond Dry Text Walls')
     expect(designSkillContent).toContain('working/design/')
     expect(designSkillContent).toContain('area: "deliverables", path: "README.md"')
     expect(designSkillContent).toContain('Never run premature adversarial critique')
@@ -342,10 +343,11 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
       expect(rendered).toContain(bannedJargonInstruction)
     }
 
-    // Proactive Document Engineering Mindset (4-stage 搭骨架 → 填肉 → 画皮 → 换位拆台 + anti-premature-adversarial rule)
+    // Proactive Document Engineering Mindset (5-stage 搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台 + anti-premature-adversarial rule)
     expect(rendered).toContain('Chief Dispatcher, Proactive Engineering Order & Design-Before-Drafting')
     expect(rendered).toContain('Out-of-the-Box Engineering Order')
-    expect(rendered).toContain('搭骨架 → 填肉 → 画皮 → 换位拆台')
+    expect(rendered).toContain('搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台')
+    expect(rendered).toContain('Deliverable Style Lock (HARD INVARIANT)')
     expect(rendered).toContain('Anti-Premature-Adversarial Rule')
     expect(rendered).toContain('area: "deliverables", path: "README.md"')
     expect(rendered).toContain('Respect Situational Soft Hints')
@@ -702,7 +704,7 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
       workerRunningNow: false,
       customInstructions: null,
     })
-    expect(newProjectFrontdesk).toContain('搭骨架 → 填肉 → 画皮 → 换位拆台')
+    expect(newProjectFrontdesk).toContain('搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台')
     expect(newProjectFrontdesk).toContain('never introduce adversarial critique early')
     expect(newProjectFrontdesk).toContain('`<workspace_hint>`')
     expect(newProjectFrontdesk).not.toContain('800-word')

@@ -8,6 +8,8 @@ export const AGENT_MESH_SCHEMA_STATEMENTS: readonly string[] = [
   `ALTER TABLE platform_signals ADD COLUMN IF NOT EXISTS from_uri TEXT`,
   `ALTER TABLE platform_signals ADD COLUMN IF NOT EXISTS to_uri TEXT`,
   `ALTER TABLE platform_signals ADD COLUMN IF NOT EXISTS trace_id TEXT`,
+  `ALTER TABLE platform_signals ADD COLUMN IF NOT EXISTS conversation_id TEXT`,
+  `ALTER TABLE platform_signals ADD COLUMN IF NOT EXISTS sender_uri TEXT`,
   `ALTER TABLE platform_signals ADD COLUMN IF NOT EXISTS hop_count INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE platform_signals ADD COLUMN IF NOT EXISTS max_hops INTEGER NOT NULL DEFAULT 3`,
   `ALTER TABLE platform_signals ADD COLUMN IF NOT EXISTS wakeup_policy TEXT NOT NULL DEFAULT 'passive_index'`,
@@ -78,6 +80,9 @@ export const AGENT_MESH_SCHEMA_STATEMENTS: readonly string[] = [
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (signal_id, to_uri)
   )`,
+
+  `ALTER TABLE mesh_deliveries ADD COLUMN IF NOT EXISTS conversation_id TEXT`,
+  `ALTER TABLE mesh_deliveries ADD COLUMN IF NOT EXISTS sender_uri TEXT`,
 
   `CREATE INDEX IF NOT EXISTS idx_mesh_deliveries_to_uri_status_seq
      ON mesh_deliveries (to_uri, status, signal_seq ASC)`,

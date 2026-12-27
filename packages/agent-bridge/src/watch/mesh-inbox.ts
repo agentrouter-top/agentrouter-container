@@ -92,6 +92,8 @@ export interface PendingMeshInboxItem {
     canReplyInWechat?: boolean
     routedToPersonalInbox?: boolean
     candidateProjects?: ExternalIngestCandidateProject[]
+    senderUri?: string | null
+    conversationId?: string | null
   } | null
   /** Present ONLY for `system://office_verify` completion notices (aggregate numeric metrics ONLY — ZERO raw document prose!) */
   officeVerifyMeta?: OfficeVerifySafeMeta | null
@@ -278,6 +280,12 @@ function normalizeExternalMeta(
   const replyChannelKind = em.replyChannelKind
     ? sanitizeSafeToken(em.replyChannelKind, '', 32) || null
     : null
+  const senderUri =
+    typeof em.senderUri === 'string' && tryParseEndpointUri(em.senderUri) ? em.senderUri.trim() : null
+  const conversationId =
+    typeof em.conversationId === 'string' && /^conv:(?:dm|group):[a-f0-9]{16,32}$/.test(em.conversationId.trim())
+      ? em.conversationId.trim()
+      : null
   return {
     batchId: em.batchId ? sanitizeSafeToken(em.batchId, '', 64) || null : null,
     sourceKind: sanitizeSafeToken(em.sourceKind, 'external', 32),
@@ -295,6 +303,8 @@ function normalizeExternalMeta(
     ...(em.canReplyInWechat === true ? { canReplyInWechat: true } : {}),
     ...(em.routedToPersonalInbox === true ? { routedToPersonalInbox: true } : {}),
     ...(candidateProjects.length > 0 ? { candidateProjects } : {}),
+    ...(senderUri ? { senderUri } : {}),
+    ...(conversationId ? { conversationId } : {}),
   }
 }
 
@@ -562,6 +572,8 @@ export function parseMeshSignalToInboxItem(
             canReplyInWechat: isReauthRequired ? false : payload.canReplyInWechat === true,
             routedToPersonalInbox: isReauthRequired ? false : payload.routedToPersonalInbox === true,
             candidateProjects: isReauthRequired ? [] : payload.candidateProjects,
+            senderUri: isReauthRequired ? null : (signal.senderUri ?? payload.senderUri),
+            conversationId: isReauthRequired ? null : (signal.conversationId ?? payload.conversationId),
           },
           secrets,
         ),

@@ -8,6 +8,7 @@
 // - Sends ONE concise plain-text receipt via `sendmessage` after 5s debounced batch flush
 //   (or best-effort non-blocking `sendtyping` when waking an active Agent to respond naturally).
 import { createHash } from 'node:crypto'
+import { formatWechatHumanUri } from '@agentrouter-top/container-protocol'
 import { HttpError } from '../../errors.ts'
 import { sanitizeSegment } from '../../path-safety.ts'
 import type {
@@ -402,6 +403,11 @@ export class WechatIlinkConnector implements IngestConnector {
 
     const msgId = resolveWechatMessageId(msg)
     const msgIdShort = sanitizeSegment(msgId).slice(-16) || 'msg'
+    const wechatFromUserId = fromUserId || creds.ilink_user_id || ''
+    const senderUri = wechatFromUserId ? formatWechatHumanUri(wechatFromUserId) : undefined
+    const senderMeta: Record<string, unknown> = senderUri
+      ? { senderUri, wechatFromUserId }
+      : {}
 
     // Pre-scan message text items so `#项目名` prefix applies uniformly across text/URL/media items
     let messageRoutingText: string | undefined
@@ -434,6 +440,7 @@ export class WechatIlinkConnector implements IngestConnector {
             msgIdShort,
             itemExternalId,
             routingText: messageRoutingText ?? item.text_item?.text,
+            senderMeta,
           })
           continue
         }
@@ -455,7 +462,7 @@ export class WechatIlinkConnector implements IngestConnector {
             mimeType: img.mimeType,
             data: img.data,
             routingText: messageRoutingText,
-            rawMeta: { wechatMessageId: msgId },
+            rawMeta: { ...senderMeta, wechatMessageId: msgId },
           })
           continue
         }
@@ -481,7 +488,7 @@ export class WechatIlinkConnector implements IngestConnector {
             mimeType: voice.mimeType,
             data: voice.data,
             routingText: messageRoutingText ?? voice.transcriptText,
-            rawMeta: { ...voice.rawMeta, wechatMessageId: msgId },
+            rawMeta: { ...senderMeta, ...voice.rawMeta, wechatMessageId: msgId },
           })
           continue
         }
@@ -503,7 +510,7 @@ export class WechatIlinkConnector implements IngestConnector {
             mimeType: file.mimeType,
             data: file.data,
             routingText: messageRoutingText,
-            rawMeta: { wechatMessageId: msgId },
+            rawMeta: { ...senderMeta, wechatMessageId: msgId },
           })
           continue
         }
@@ -525,7 +532,7 @@ export class WechatIlinkConnector implements IngestConnector {
             mimeType: video.mimeType,
             data: video.data,
             routingText: messageRoutingText,
-            rawMeta: { wechatMessageId: msgId },
+            rawMeta: { ...senderMeta, wechatMessageId: msgId },
           })
         }
       } catch (err) {
@@ -544,6 +551,7 @@ export class WechatIlinkConnector implements IngestConnector {
     msgIdShort: string
     itemExternalId: string
     routingText?: string
+    senderMeta?: Record<string, unknown>
   }): Promise<void> {
     const rawText = typeof input.item.text_item?.text === 'string' ? input.item.text_item.text.trim() : ''
     const refTitle = input.item.ref_msg?.title?.trim() || ''
@@ -568,6 +576,7 @@ export class WechatIlinkConnector implements IngestConnector {
           data: mat.payloadBytes,
           routingText: input.routingText,
           rawMeta: {
+            ...(input.senderMeta ?? {}),
             wechatMessageId: input.msgId,
             sourceUrl: mat.sourceUrl,
             finalUrl: mat.finalUrl,
@@ -611,6 +620,7 @@ export class WechatIlinkConnector implements IngestConnector {
       data: Buffer.from(mdLines.join('\n'), 'utf8'),
       routingText: input.routingText,
       rawMeta: {
+        ...(input.senderMeta ?? {}),
         wechatMessageId: input.msgId,
         detectedUrlCount: detectedUrls.length,
         chainedUrlCount: urlsArchived,

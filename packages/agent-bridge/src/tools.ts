@@ -68,12 +68,14 @@ import {
 } from './sandbox.ts'
 import { createArtifactTools } from './tools-artifacts.ts'
 import { createCanvasFeedbackTools } from './tools-canvas-feedback.ts'
+import { createImTools } from './tools-im.ts'
 import { createMeshTools } from './tools-mesh.ts'
 import { createOfficeVerifyTools } from './tools-office-verify.ts'
 import { createPulseTools } from './tools-pulse.ts'
 import { createSignalTools } from './tools-signals.ts'
 
 export * from './tools-artifacts.ts'
+export * from './tools-im.ts'
 export * from './tools-mesh.ts'
 export * from './tools-office-verify.ts'
 export * from './tools-pulse.ts'
@@ -359,7 +361,7 @@ async function resolveCustomerDownloadLinks(
   return { links, attachments }
 }
 
-export const BRIDGE_MCP_TOOL_COUNT = 39
+export const BRIDGE_MCP_TOOL_COUNT = 44
 
 export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[] {
   const rawStrict = process.env.AR_WATCH_STRICT_ISOLATION?.trim().toLowerCase()
@@ -2084,5 +2086,6 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
     ...createMeshTools(ctx),
     ...createOfficeVerifyTools(ctx),
     ...createPulseTools(ctx),
+    ...createImTools(ctx),
   ]
 }

@@ -176,7 +176,7 @@ describe('Agent Bridge Mesh MCP Tools & Watch Envelope Safety', () => {
     })
 
     expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(39)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(44)
     const byName = new Map(tools.map((t) => [t.name, t]))
     expect(byName.has('container_mesh_list_peers')).toBe(true)
     expect(byName.has('container_mesh_send')).toBe(true)

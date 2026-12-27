@@ -88,6 +88,8 @@ export const PlatformSignalSchema = z.object({
   fromUri: z.string().min(1).max(256).nullable().optional(),
   toUri: z.string().min(1).max(256).nullable().optional(),
   traceId: z.string().min(1).max(64).nullable().optional(),
+  conversationId: z.string().min(1).max(64).nullable().optional(),
+  senderUri: z.string().min(1).max(256).nullable().optional(),
   hopCount: z.number().int().nonnegative().max(16).optional(),
   maxHops: z.number().int().min(1).max(3).optional(),
   wakeupPolicy: z.enum(['passive_index', 'when_idle', 'urgent']).optional(),

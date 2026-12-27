@@ -116,6 +116,12 @@ import {
   buildWorkerPrompt,
 } from './watch/prompt-builders.ts'
 import { evaluateWatchRuntimeEntitlement } from './watch/entitlements-effort.ts'
+import { listBridgeImContacts } from './client-im.ts'
+import {
+  ImSenderContextTracker,
+  buildImSenderContextFromContact,
+  resolveTurnSenderFromInputs,
+} from './watch/im-context.ts'
 import {
   detectSafetyNetDispatch,
   sanitizeWatchCustomerSummary,
@@ -253,6 +259,7 @@ export * from './watch/workspace-agents-md.ts'
 export * from './watch/workspace-skills.ts'
 export * from './watch/upload-soft-hint.ts'
 export * from './watch/meeting-handoff-hint.ts'
+export * from './watch/im-context.ts'
 
 const WATCH_REVERSE_SIGNAL_TOPICS: string[] = [PLATFORM_REPLY_TOPIC, ...WATCH_MESH_TOPICS]
 
@@ -283,6 +290,7 @@ export class AgentWatchDaemon {
     hostname: string,
   ) => Promise<Array<{ address: string; family: number }>>
   private readonly warmFrontdeskPool: AgyWarmFrontdeskPool
+  private readonly imContextTracker = new ImSenderContextTracker()
   private readonly logToStdout: boolean
   private readonly baseRetryMs: number
   private readonly sseBaseReconnectMs: number
@@ -3892,6 +3900,39 @@ export class AgentWatchDaemon {
         })
       }
 
+      let imContextEval: ReturnType<ImSenderContextTracker['evaluate']> = null
+      if (!compactSeedPromptText) {
+        const resolvedSender = resolveTurnSenderFromInputs({
+          projectId: claimed.project.id,
+          ownerSubject: claimed.project.subject,
+          newCustomerEvents,
+          meshItems: injectedMeshItems,
+        })
+        if (resolvedSender) {
+          let matchedContact = null
+          if (this.client.baseUrl) {
+            try {
+              const contactRes = await listBridgeImContacts(
+                this.client,
+                claimed.project.id,
+                { contactUri: resolvedSender.senderUri, includeBlocked: true, limit: 1 },
+                { fetchImpl: this.fetchImpl, requestTimeoutMs: 5_000 },
+              )
+              matchedContact = contactRes.contacts[0] ?? null
+            } catch {
+              // Best-effort contact lookup; never blocks turn execution
+            }
+          }
+          const senderCtx = buildImSenderContextFromContact(resolvedSender, matchedContact)
+          imContextEval = this.imContextTracker.evaluate({
+            projectId: claimed.project.id,
+            isResuming: Boolean(currentConversationId),
+            context: senderCtx,
+            extraSecrets: this.secretsToRedact,
+          })
+        }
+      }
+
       if (compactSeedPromptText) {
         promptText = compactSeedPromptText
         promptFile = path.join(
@@ -3922,6 +3963,7 @@ export class AgentWatchDaemon {
           uploadSoftHint,
           directoryIndex: directoryIndexForPrompt,
           entitlementNotice: entitlementGate.noticeBlock,
+          imSenderContext: imContextEval?.block ?? null,
         })
         promptFile = path.join(syncResult.sandboxDir, FRONTDESK_PROMPT_FILENAME)
       } else {
@@ -3944,6 +3986,7 @@ export class AgentWatchDaemon {
           uploadSoftHint,
           directoryIndex: directoryIndexForPrompt,
           entitlementNotice: entitlementGate.noticeBlock,
+          imSenderContext: imContextEval?.block ?? null,
         })
         promptFile = path.join(syncResult.sandboxDir, WATCH_PROMPT_FILENAME)
       }
@@ -4157,6 +4200,9 @@ export class AgentWatchDaemon {
         claimed.project
 
       if (ok) {
+        if (imContextEval?.key) {
+          this.imContextTracker.commit(project.id, imContextEval.key)
+        }
         if (injectedReplyKeys.length > 0) {
           await markPlatformRepliesConsumedAtomic(syncResult.sandboxDir, injectedReplyKeys)
         }

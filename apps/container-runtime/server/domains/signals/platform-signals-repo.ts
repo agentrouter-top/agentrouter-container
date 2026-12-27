@@ -335,6 +335,8 @@ export function mapPlatformSignalRow(row: Record<string, unknown>): PlatformSign
     fromUri: row.from_uri ? String(row.from_uri) : null,
     toUri: row.to_uri ? String(row.to_uri) : null,
     traceId: row.trace_id ? String(row.trace_id) : null,
+    ...(row.conversation_id ? { conversationId: String(row.conversation_id) } : {}),
+    ...(row.sender_uri ? { senderUri: String(row.sender_uri) } : {}),
     hopCount:
       row.hop_count !== null && row.hop_count !== undefined ? Number(row.hop_count) : 0,
     maxHops: row.max_hops !== null && row.max_hops !== undefined ? Number(row.max_hops) : 3,

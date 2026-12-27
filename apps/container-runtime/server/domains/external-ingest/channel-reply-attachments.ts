@@ -433,7 +433,11 @@ export async function prepareAndUploadReplyAttachments(input: {
     const sanitized = sanitizeOutboundAttachmentFilename(target.filename, input.runtimeSecrets)
     if (sanitized.scrubApplied) filenameScrubApplied = true
 
-    if (target.bytes > input.outboundFileMaxBytes) {
+    const head =
+      input.storage && target.storageRelPath && typeof input.storage.headStoredFile === 'function'
+        ? await input.storage.headStoredFile(target.storageRelPath)
+        : null
+    if (Math.max(target.bytes, head?.bytes ?? 0) > input.outboundFileMaxBytes) {
       preparedItems.push({ index: i, target, cleanFilename: sanitized.filename, preFallbackReason: 'file_too_large' })
       continue
     }

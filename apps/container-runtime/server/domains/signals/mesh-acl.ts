@@ -230,7 +230,7 @@ export async function authorizeMeshRouteTx(
         'Project bridge tokens cannot impersonate agent://platform/* endpoints (explicit OPERATOR_TOKEN/ADMIN_TOKEN required)',
       )
     }
-  } else if (from.kind === 'human') {
+  } else if (from.kind === 'human' || from.kind === 'human_actor') {
     throw new HttpError(
       403,
       'mesh_route_forbidden',
@@ -409,8 +409,11 @@ export async function authorizeMeshRouteTx(
     }
   }
 
-  // Case D: external_source (source://) -> project_agent or human
-  if (from.kind === 'external_source' && (to.kind === 'project_agent' || to.kind === 'human')) {
+  // Case D: external_source (source://) -> project_agent or human/human_actor
+  if (
+    from.kind === 'external_source' &&
+    (to.kind === 'project_agent' || to.kind === 'human' || to.kind === 'human_actor')
+  ) {
     let targetProjectId: string | null = null
     if (to.kind === 'project_agent') {
       const projects = await loadActiveProjectsTx(client, [to.projectId])
@@ -426,7 +429,17 @@ export async function authorizeMeshRouteTx(
         )
       }
       targetProjectId = toProj.id
-    } else if (to.tenantSubject !== from.tenantSubject) {
+    } else if (to.kind === 'human' && to.tenantSubject !== from.tenantSubject) {
+      throw new HttpError(
+        403,
+        'mesh_cross_tenant_denied',
+        'External source endpoint cannot deliver to another tenant human endpoint',
+      )
+    } else if (
+      to.kind === 'human_actor' &&
+      to.tenantSubject &&
+      to.tenantSubject !== from.tenantSubject
+    ) {
       throw new HttpError(
         403,
         'mesh_cross_tenant_denied',
@@ -453,10 +466,13 @@ export async function authorizeMeshRouteTx(
     }
   }
 
-  // Case E: system -> project_agent | platform_agent | human
+  // Case E: system -> project_agent | platform_agent | human | human_actor
   if (
     from.kind === 'system' &&
-    (to.kind === 'project_agent' || to.kind === 'platform_agent' || to.kind === 'human')
+    (to.kind === 'project_agent' ||
+      to.kind === 'platform_agent' ||
+      to.kind === 'human' ||
+      to.kind === 'human_actor')
   ) {
     let targetProjectId: string | null = null
     let ownerSubject: string | null = null
@@ -469,6 +485,8 @@ export async function authorizeMeshRouteTx(
       targetProjectId = toProj.id
       ownerSubject = toProj.subject
     } else if (to.kind === 'human') {
+      ownerSubject = to.tenantSubject
+    } else if (to.kind === 'human_actor' && to.tenantSubject) {
       ownerSubject = to.tenantSubject
     }
     return {

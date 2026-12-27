@@ -10,6 +10,8 @@ import {
   MESH_MAX_HOPS_HARD_CAP,
   MESH_MAX_TRACE_MESSAGES,
   MeshSendRequestSchema,
+  canonicalizeImParticipantUri,
+  computeDmConversationId,
   parseEndpointUri,
   tryParseEndpointUri,
   type MeshAttachmentRef,
@@ -173,6 +175,8 @@ export interface SendMeshMessageOptions {
   allowUrgentFromExternal?: boolean
   defaultActorId?: string
   bypassRateLimit?: boolean
+  conversationId?: string | null
+  senderUri?: string | null
 }
 
 export async function sendMeshMessage(
@@ -433,6 +437,18 @@ export async function sendMeshMessage(
       },
     }
 
+    const effectiveSenderUri =
+      options.senderUri && tryParseEndpointUri(options.senderUri)
+        ? canonicalizeImParticipantUri(options.senderUri)
+        : from.kind !== 'external_source' && from.kind !== 'system'
+          ? canonicalizeImParticipantUri(from.uri)
+          : null
+    const effectiveConversationId =
+      options.conversationId?.trim() ||
+      (effectiveSenderUri && to.kind !== 'external_source' && to.kind !== 'system'
+        ? computeDmConversationId(effectiveSenderUri, to.uri)
+        : null)
+
     const insertParams = [
       signalId,
       parsed.topic,
@@ -455,6 +471,8 @@ export async function sendMeshMessage(
       effectiveMaxHops,
       acl.effectiveWakeupPolicy,
       acl.trustLevel,
+      effectiveConversationId,
+      effectiveSenderUri,
     ]
 
     const insertSql = `INSERT INTO platform_signals (
@@ -462,12 +480,14 @@ export async function sendMeshMessage(
         actor_role, actor_id, title, summary, payload_json,
         untrusted_telemetry, scrub_applied, idempotency_key,
         from_uri, to_uri, trace_id, hop_count, max_hops, wakeup_policy, trust_level,
+        conversation_id, sender_uri,
         created_at, updated_at
       ) VALUES (
         $1, $2, $3, 'pending', $4, $5, $6, $7,
         $8, $9, $10, $11, $12::jsonb,
         TRUE, $13, $14,
         $15, $16, $17, $18, $19, $20, $21,
+        $22, $23,
         date_trunc('milliseconds', NOW()), date_trunc('milliseconds', NOW())
       )${idemKey ? ' ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING' : ''}
       RETURNING *`
@@ -486,9 +506,11 @@ export async function sendMeshMessage(
       `INSERT INTO mesh_deliveries (
          id, signal_id, signal_seq, trace_id, from_uri, to_uri,
          target_project_id, owner_subject, wakeup_policy, trust_level,
+         conversation_id, sender_uri,
          status, attempts, created_at, updated_at
        ) VALUES (
          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+         $11, $12,
          'pending', 0, date_trunc('milliseconds', NOW()), date_trunc('milliseconds', NOW())
        ) RETURNING *`,
       [
@@ -502,6 +524,8 @@ export async function sendMeshMessage(
         acl.ownerSubject,
         acl.effectiveWakeupPolicy,
         acl.trustLevel,
+        effectiveConversationId,
+        effectiveSenderUri,
       ],
     )
 
