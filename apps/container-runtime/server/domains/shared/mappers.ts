@@ -36,6 +36,7 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
 import { mergeAutoReleaseSubjectsFromOverrides } from '../operator/operator-overrides-query.ts'
+import { loadLocalActiveLanePoolsByAccountsTx } from '../billing/billing-authority-helpers.ts'
 import {
   attachLaneQuotaToUsageSummary,
   buildLocalSubscriptionLanePools,
@@ -406,19 +407,12 @@ export async function enrichProjectRowsQuery(params: {
 
   const allAccountIds = [...accountsById.keys()]
   const activeSubsByAccount = new Map<string, BillingSubscription>()
+  let localLanePoolsByAccount = new Map<string, import('@agentrouter-top/container-protocol').BillingQuotaPool[]>()
   if (allAccountIds.length > 0) {
-    const subRes = await queryable.query(
-      `SELECT DISTINCT ON (billing_account_id) *
-       FROM billing_subscriptions
-       WHERE billing_account_id = ANY($1::text[])
-         AND status = 'active'
-         AND period_end > NOW()
-       ORDER BY billing_account_id, period_end DESC`,
-      [allAccountIds],
-    )
-    for (const row of subRes.rows) {
-      const sub = mapBillingSubscription(row)
-      activeSubsByAccount.set(sub.billingAccountId, sub)
+    const loaded = await loadLocalActiveLanePoolsByAccountsTx(queryable, allAccountIds)
+    localLanePoolsByAccount = loaded.lanePoolsByAccount
+    for (const [acctId, row] of loaded.primaryRowByAccount) {
+      activeSubsByAccount.set(acctId, mapBillingSubscription(row))
     }
   }
 
@@ -493,7 +487,9 @@ export async function enrichProjectRowsQuery(params: {
     const walletSubject = acc?.walletSubject ?? subject
     const memberKey = acc && acc.type === 'organization' ? `${acc.id}::${subject}` : null
     const remoteSnap = remoteSnapshotsByKey?.get(`${subject}::${row.billing_account_id ? String(row.billing_account_id) : ''}`)
-    const effectivePools = remoteSnap?.pools?.length ? remoteSnap.pools : buildLocalSubscriptionLanePools(sub)
+    const effectivePools = remoteSnap?.pools?.length
+      ? remoteSnap.pools
+      : (acc ? localLanePoolsByAccount.get(acc.id) : undefined) ?? buildLocalSubscriptionLanePools(sub)
     const overlay: ProjectBillingOverlay = {
       billingMode,
       payerType: acc?.type ?? 'personal',

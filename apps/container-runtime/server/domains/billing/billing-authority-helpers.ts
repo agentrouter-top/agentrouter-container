@@ -21,7 +21,6 @@ import {
   type PlanSnapshot,
   type PoolResetPolicy,
 } from '@agentrouter-top/container-protocol'
-import { toIsoOrNull } from '../shared/mappers.ts'
 import type { BillingAccountRow } from '../shared/types.ts'
 import {
   advanceLocalResetIfDue,
@@ -30,6 +29,16 @@ import {
   resetCycleSecondsForPolicy,
   type LocalResetResolution,
 } from './plan-catalog-repo.ts'
+
+function toIsoOrNull(val: unknown): string | null {
+  if (val === null || val === undefined) return null
+  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.toISOString() : null
+  if (typeof val === 'string' && val.trim()) {
+    const ms = Date.parse(val)
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+  }
+  return null
+}
 
 export {
   advanceLocalResetIfDue,
@@ -462,6 +471,56 @@ export async function loadLocalActiveLanePoolsTx(
       (p.windowCapPoints !== null && p.windowCapPoints !== undefined && p.windowCapPoints > 0),
   )
   return hasUnified ? pools : undefined
+}
+
+/**
+ * Batch-loads all active local subscriptions & unified lane pools across multiple billing accounts
+ * in ONE query (used by `enrichProjectRowsQuery` so project lists stay consistent with detail/lease
+ * when an account holds both a 5h-capped plan and a `project_pack`).
+ */
+export async function loadLocalActiveLanePoolsByAccountsTx(
+  queryable: Pool | PoolClient,
+  billingAccountIds: readonly string[],
+  appId = 'default',
+  now: Date | number = new Date(),
+): Promise<{
+  primaryRowByAccount: Map<string, Record<string, unknown>>
+  lanePoolsByAccount: Map<string, BillingQuotaPool[]>
+}> {
+  const primaryRowByAccount = new Map<string, Record<string, unknown>>()
+  const lanePoolsByAccount = new Map<string, BillingQuotaPool[]>()
+  if (billingAccountIds.length === 0) return { primaryRowByAccount, lanePoolsByAccount }
+  const { rows } = await queryable.query(
+    `SELECT * FROM billing_subscriptions
+     WHERE billing_account_id = ANY($1::text[])
+       AND status = 'active'
+       AND period_end > NOW()
+     ORDER BY billing_account_id,
+              CASE WHEN COALESCE(plan_kind, 'monthly_pool') IN ('trial_welcome', 'referral_trial') THEN 1 ELSE 0 END ASC,
+              period_end DESC,
+              created_at ASC`,
+    [billingAccountIds],
+  )
+  const rawPoolsByAcct = new Map<string, BillingQuotaPool[]>()
+  for (const row of rows) {
+    const acctId = String(row.billing_account_id)
+    if (!primaryRowByAccount.has(acctId)) primaryRowByAccount.set(acctId, row)
+    const { pool } = mapSubscriptionRowToQuotaPool(row, appId, undefined, now)
+    const list = rawPoolsByAcct.get(acctId) ?? []
+    list.push(pool)
+    rawPoolsByAcct.set(acctId, list)
+  }
+  for (const [acctId, pools] of rawPoolsByAcct) {
+    const hasUnified = pools.some(
+      (p) =>
+        p.unit === 'points' ||
+        p.workerFrozenReason !== null ||
+        p.workerPoolCapAmount !== null ||
+        (p.windowCapPoints !== null && p.windowCapPoints !== undefined && p.windowCapPoints > 0),
+    )
+    if (hasUnified) lanePoolsByAccount.set(acctId, sortBillingPools(pools))
+  }
+  return { primaryRowByAccount, lanePoolsByAccount }
 }
 
 export async function persistLocalPoolDebitTx(

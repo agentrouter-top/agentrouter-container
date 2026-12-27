@@ -459,7 +459,7 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
       window: 'unavailable', ageMs: Number.POSITIVE_INFINITY, degraded: true, authoritativeSource: 'store_cache_stale', frontdeskAllowed: false, workerPolicy: 'fail_closed',
     }
     const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
-    const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map(normalizeStoreQuotaPool)) : []
+    const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map((p) => normalizeStoreQuotaPool(p))) : []
     const activePlan = storeSnap?.activePlan ?? null
     const fetchedMs = cached?.cachedAtMs ?? Date.now()
     const snapshot = BillingSnapshotSchema.parse({
@@ -536,7 +536,7 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
       window: 'unavailable', ageMs: Number.POSITIVE_INFINITY, degraded: true, authoritativeSource: 'store_cache_stale', frontdeskAllowed: false, workerPolicy: 'fail_closed',
     }
     const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
-    const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map(normalizeStoreQuotaPool)) : []
+    const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map((p) => normalizeStoreQuotaPool(p))) : []
     const activePlan = storeSnap?.activePlan ?? null
     const entitlements = await this.entitlementsService.resolveForSubject({
       subject, isGuest: effectiveIsGuest, isExplicitOperator: ctx.isExplicitOperator, billingAccountId: local.account?.id ?? null, queryable,
@@ -673,7 +673,7 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
     const storeSnap = lookup?.snapshot ?? null
     const freshness = lookup?.freshness ?? null
     const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
-    const storePools = storeSnap ? (storeSnap.pools ?? []).map(normalizeStoreQuotaPool) : []
+    const storePools = storeSnap ? (storeSnap.pools ?? []).map((p) => normalizeStoreQuotaPool(p)) : []
     const localIds = new Set(local.pools.map((p) => p.poolId))
     const mergedPools = sortBillingPools([...local.pools, ...storePools.filter((p) => !localIds.has(p.poolId))])
     const remotePlan = storeSnap?.activePlan ?? null

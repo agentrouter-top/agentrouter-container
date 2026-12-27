@@ -468,9 +468,22 @@ export class DualPoolLeasesDomain {
         if (decision.reason === 'window_5h_cap_reached' && decision.windowResetAt) {
           const dt = new Date(decision.windowResetAt)
           const hhmm = Number.isFinite(dt.getTime())
-            ? `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`
+            ? new Intl.DateTimeFormat('zh-CN', {
+                timeZone: 'Asia/Shanghai',
+                hour: '2-digit',
+                minute: '2-digit',
+                hourCycle: 'h23',
+              }).format(dt)
             : decision.windowResetAt.slice(11, 16)
-          customMsg = `当前 5 小时高频窗额度已达上限，暂不新启动后台批量成稿（预计 ${hhmm} 自动恢复）；主顾问问答与现有文件不受影响，也可通过加量包或余额继续推进。`
+          const cappedPool =
+            effectivePools?.find(
+              (p) => p.windowCapPoints != null && p.windowCapPoints > 0 && p.windowResetAt === decision.windowResetAt,
+            ) ?? effectivePools?.find((p) => p.windowCapPoints != null && p.windowCapPoints > 0)
+          const winHours =
+            cappedPool?.windowSeconds && cappedPool.windowSeconds > 0
+              ? Math.max(1, Math.round(cappedPool.windowSeconds / 3600))
+              : 5
+          customMsg = `当前 ${winHours} 小时高频窗额度已达上限，暂不新启动后台批量成稿（预计北京时间 ${hhmm} 自动恢复）；主顾问问答与现有文件不受影响，也可通过加量包或余额继续推进。`
         }
         return denyWith(decision.reason, customMsg)
       }

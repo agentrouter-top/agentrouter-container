@@ -470,12 +470,27 @@ describe('Weekly Rolling (+7d) Lazy Reset, 5h First-Spend Rolling Window (T0 + 5
         idempotencyKey: 'grant_5h_wallet',
       })
 
-      // In-flight worker turn of 800 pts (NEVER killed!):
-      // 200 from weekly_5h_pro (hits 500/500 5h cap -> window_5h_soft_spill!) + 400 from project_pack + 200 from wallet (stops at 1000 floor!)
+      // #922 P2-6: Drain weekly_5h_pro to exact 500/500 5h cap while project_pack STILL has 400 pts remaining ->
+      // GET /projects (enrichProjectRowsQuery in mappers.ts) MUST agree with lease ('available', NOT 'reserve_only')!
+      await rt.store.reportProjectUsage(project.id, 'w1', {
+        idempotencyKey: 'win_d3_cap_only',
+        lane: 'worker',
+        inputTokens: 20_000,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        turnCount: 1,
+      })
+      const listWithPack = (await (
+        await fetch(`${rt.baseUrl}/api/container/v1/projects`, { headers: { Cookie: user.cookie } })
+      ).json()) as { projects: Array<{ id: string; usageSummary?: { laneQuota?: { workerQuotaState?: string } } }> }
+      expect(listWithPack.projects.find((p) => p.id === project.id)?.usageSummary?.laneQuota?.workerQuotaState).toBe('available')
+
+      // In-flight worker turn of 600 pts (NEVER killed!):
+      // weekly_5h_pro is 500/500 capped (window_5h_soft_spill!) -> 400 spills into project_pack + 200 spills into wallet (stops at 1000 floor!)
       const spillRes = await rt.store.reportProjectUsage(project.id, 'w1', {
         idempotencyKey: 'win_d3_spill',
         lane: 'worker',
-        inputTokens: 80_000,
+        inputTokens: 60_000,
         cacheReadTokens: 0,
         outputTokens: 0,
         turnCount: 1,
@@ -507,7 +522,21 @@ describe('Weekly Rolling (+7d) Lazy Reset, 5h First-Spend Rolling Window (T0 + 5
       expect(gatedLease.reason).toBe('window_5h_cap_reached')
       expect(gatedLease.decision?.windowResetAt).toBe(new Date(resetMs).toISOString())
       expect(gatedLease.recommendedCustomerMessage).toContain('5 小时高频窗')
+      expect(gatedLease.recommendedCustomerMessage).toContain('北京时间')
       expect(gatedLease.recommendedCustomerMessage).toContain('主顾问问答')
+
+      // #922 P1-5: Fixed UTC timestamp + custom 3h windowSeconds -> exact Asia/Shanghai (UTC+8) 15:00 & "3 小时高频窗"!
+      await rt.store.pool.query(
+        `UPDATE billing_subscriptions SET window_seconds = 10800, window_reset_at = '2099-06-15T07:00:00.000Z'::timestamptz WHERE id = $1`,
+        [subId],
+      )
+      const cstLease = await rt.store.acquireWorkerDispatchLease(project.id, {
+        dispatchId: 'disp_3h_cst',
+        lane: 'worker',
+      })
+      expect(cstLease.admitted).toBe(false)
+      expect(cstLease.recommendedCustomerMessage).toContain('3 小时高频窗')
+      expect(cstLease.recommendedCustomerMessage).toContain('预计北京时间 15:00 自动恢复')
 
       // Frontdesk Q&A stays 100% ONLINE on prompt_only_no_respawn!
       const fdMsg = await fetch(`${rt.baseUrl}/api/container/v1/projects/${project.id}/messages`, {
@@ -521,9 +550,9 @@ describe('Weekly Rolling (+7d) Lazy Reset, 5h First-Spend Rolling Window (T0 + 5
       ).json()) as { runtimeEntitlements: { reserveEffortApplyStrategy: string } }
       expect(meJson.runtimeEntitlements.reserveEffortApplyStrategy).toBe('prompt_only_no_respawn')
 
-      // Fast-forward past T0 + 5h -> full recovery!
+      // Fast-forward past T0 + 5h (restoring 18000s window) -> full recovery!
       await rt.store.pool.query(
-        `UPDATE billing_subscriptions SET window_reset_at = NOW() - INTERVAL '1 minute' WHERE id = $1`,
+        `UPDATE billing_subscriptions SET window_seconds = 18000, window_reset_at = NOW() - INTERVAL '1 minute' WHERE id = $1`,
         [subId],
       )
       const snapRecovered = await rt.store.getBillingSnapshot(user.subject)
@@ -632,6 +661,26 @@ describe('Weekly Rolling (+7d) Lazy Reset, 5h First-Spend Rolling Window (T0 + 5
           walletPoints: 3000,
           pools: [],
         },
+        // #922 P1-2: Two pools (index 0 & index 1) BOTH carrying expired windowResetAt in Store DTO
+        acc_usr_ps_exp: {
+          walletPoints: 0,
+          pools: [
+            {
+              poolId: 'app_sub:exp_0', sourceAuthority: 'platform_store', scope: 'app_scoped', planKind: 'weekly_rolling',
+              planId: 'wk_0', planLabel: '过期窗0', priority: 200, unit: 'points', totalAmount: 2000, usedAmount: 500, remainingAmount: 1500,
+              resetPolicy: 'weekly_rolling', nextResetAt: new Date(Date.now() + 5 * 86_400_000).toISOString(), expiresAt: new Date(Date.now() + 20 * 86_400_000).toISOString(),
+              appBurnMultiplier: 1, dailyAppCapPoints: null, dailyAppUsedPoints: 0, windowSeconds: 18_000, windowCapPoints: 500, windowUsedPoints: 500, windowResetAt: pastResetIso,
+              softSpillOnLimit: true, workerPoolCapAmount: null, workerPoolUsedAmount: 0, workerFrozenReason: null,
+            },
+            {
+              poolId: 'app_sub:exp_1', sourceAuthority: 'platform_store', scope: 'app_scoped', planKind: 'weekly_rolling',
+              planId: 'wk_1', planLabel: '过期窗1', priority: 200, unit: 'points', totalAmount: 2000, usedAmount: 500, remainingAmount: 1500,
+              resetPolicy: 'weekly_rolling', nextResetAt: new Date(Date.now() + 5 * 86_400_000).toISOString(), expiresAt: new Date(Date.now() + 25 * 86_400_000).toISOString(),
+              appBurnMultiplier: 1, dailyAppCapPoints: null, dailyAppUsedPoints: 0, windowSeconds: 18_000, windowCapPoints: 500, windowUsedPoints: 500, windowResetAt: pastResetIso,
+              softSpillOnLimit: true, workerPoolCapAmount: null, workerPoolUsedAmount: 0, workerFrozenReason: null,
+            },
+          ],
+        },
       }
       const stub = await createStubStore(storeState)
       cleanups.push(() => stub.close())
@@ -666,6 +715,16 @@ describe('Weekly Rolling (+7d) Lazy Reset, 5h First-Spend Rolling Window (T0 + 5
       expect(leasePs.workerQuotaState).toBe('reserve_only')
       expect(leasePs.reason).toBe('window_5h_cap_reached')
       expect(leasePs.decision?.windowResetAt).toBe(futureResetIso)
+
+      // #922 P1-2: Expired cached Store windowResetAt resets cleanly at BOTH index 0 AND index 1 (getBillingSnapshot + getCachedSnapshotForTx)!
+      const snapExp = await rtPs.store.getBillingSnapshot('usr_ps_exp')
+      expect(snapExp.pools).toHaveLength(2)
+      expect(snapExp.pools[0]).toMatchObject({ poolId: 'app_sub:exp_0', windowUsedPoints: 0, windowResetAt: null })
+      expect(snapExp.pools[1]).toMatchObject({ poolId: 'app_sub:exp_1', windowUsedPoints: 0, windowResetAt: null })
+      const expAcct = await rtPs.store.ensurePersonalBillingAccount('usr_ps_exp', 'Exp User')
+      const cachedExp = rtPs.store.billingAuthority.getCachedSnapshotForTx('usr_ps_exp', expAcct)
+      expect(cachedExp?.snapshot.pools[0]).toMatchObject({ poolId: 'app_sub:exp_0', windowUsedPoints: 0, windowResetAt: null })
+      expect(cachedExp?.snapshot.pools[1]).toMatchObject({ poolId: 'app_sub:exp_1', windowUsedPoints: 0, windowResetAt: null })
 
       // B. hybrid mode: local weekly_rolling pool at 5h cap (300/300) overflows cleanly to Store outbox!
       const dbHyb = await createTestDatabase()
