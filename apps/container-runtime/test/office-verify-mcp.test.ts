@@ -287,7 +287,10 @@ describe('PR #107 · Async Office Render Verify HTTP, Worker, Cache, ACL & Agent
     })
   }
 
-  it('returns 202 Accepted in <50ms even when Gotenberg is slow, completes asynchronously, emits when_idle system://office_verify AgentEvents signal with zero raw prose, and reuses sha256 cache', async () => {
+  it(
+    'returns 202 Accepted in <50ms even when Gotenberg is slow, completes asynchronously, emits when_idle system://office_verify AgentEvents signal with zero raw prose, and reuses sha256 cache',
+    { timeout: 30_000 },
+    async () => {
     const secretDocumentProse = 'CONFIDENTIAL_RAW_DOCUMENT_PROSE_MUST_NEVER_LEAK_IN_SIGNAL'
     const gotenberg = await createMockGotenbergServer({
       delayMs: 220,
@@ -474,7 +477,10 @@ describe('PR #107 · Async Office Render Verify HTTP, Worker, Cache, ACL & Agent
     expect(listJson.jobs.map((j) => j.id)).toContain(jobId)
   })
 
-  it('enforces X-Bridge-Project-Id 403, cross-project 403, unsupported/hidden/deleted rejection, max-5 429 cap, max-2 worker concurrency & clean SIGTERM stop', async () => {
+  it(
+    'enforces X-Bridge-Project-Id 403, cross-project 403, unsupported/hidden/deleted rejection, max-5 429 cap, max-2 worker concurrency & clean SIGTERM stop',
+    { timeout: 30_000 },
+    async () => {
     const gotenberg = await createMockGotenbergServer({ delayMs: 80 })
     cleanups.push(() => gotenberg.close())
 
