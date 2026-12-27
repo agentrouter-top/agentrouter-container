@@ -23,6 +23,10 @@ import {
 } from './domains/external-ingest/index.ts'
 import { sendMeshMessage } from './domains/signals/agent-mesh-repo.ts'
 import { startMeetingWorker, type MeetingWorker } from './domains/meetings/meeting-worker.ts'
+import {
+  startOfficeVerifyWorker,
+  type OfficeVerifyWorker,
+} from './domains/office-verify/office-verify-worker.ts'
 import { startTrashReaperWorker, type TrashReaperWorker } from './domains/spaces/trash-reaper.ts'
 
 export interface RunningContainerRuntime {
@@ -32,6 +36,7 @@ export interface RunningContainerRuntime {
   businessSyncReporter: StoreBusinessSyncReporter
   trashReaper: TrashReaperWorker
   meetingWorker: MeetingWorker
+  officeVerifyWorker: OfficeVerifyWorker
   externalIngest: ExternalIngestDomain
   server: ContainerRuntimeServer
   baseUrl: string
@@ -237,6 +242,7 @@ export async function startContainerRuntime(
       },
     })
 
+    let officeVerifyNudgeRef: (() => void) | null = null
     const server = createContainerRuntimeServer({
       config,
       store,
@@ -244,6 +250,7 @@ export async function startContainerRuntime(
       accessGate,
       businessSyncReporter,
       externalIngest,
+      onOfficeVerifyQueued: () => officeVerifyNudgeRef?.(),
     })
     const baseUrl = await server.start()
     const telemetryWorker = startTelemetryWorker(pool, config)
@@ -259,6 +266,34 @@ export async function startContainerRuntime(
       config,
       pollIntervalMs: isVitestDefaultMeetingPoll ? 0 : config.meetingWorkerPollMs,
     })
+    const rawOfficeVerifyPollMs = env.OFFICE_VERIFY_WORKER_POLL_MS?.trim()
+    const parsedOfficeVerifyPollMs =
+      rawOfficeVerifyPollMs !== undefined && rawOfficeVerifyPollMs !== ''
+        ? Number(rawOfficeVerifyPollMs)
+        : undefined
+    const rawOfficeVerifyConcurrency = env.OFFICE_VERIFY_WORKER_CONCURRENCY?.trim()
+    const parsedOfficeVerifyConcurrency =
+      rawOfficeVerifyConcurrency !== undefined && rawOfficeVerifyConcurrency !== ''
+        ? Number(rawOfficeVerifyConcurrency)
+        : undefined
+    const isVitestDefaultOfficeVerifyPoll =
+      process.env.VITEST === 'true' && rawOfficeVerifyPollMs === undefined
+    const officeVerifyWorker = startOfficeVerifyWorker({
+      pool,
+      storage,
+      store,
+      config,
+      pollIntervalMs: isVitestDefaultOfficeVerifyPoll
+        ? 0
+        : Number.isInteger(parsedOfficeVerifyPollMs) && parsedOfficeVerifyPollMs! >= 0
+          ? parsedOfficeVerifyPollMs!
+          : 1_000,
+      concurrency:
+        Number.isInteger(parsedOfficeVerifyConcurrency) && parsedOfficeVerifyConcurrency! >= 1
+          ? parsedOfficeVerifyConcurrency!
+          : 2,
+    })
+    officeVerifyNudgeRef = () => officeVerifyWorker.nudge()
     store.meetings.setMeshHandoffEmitter(async (evt) => {
       const fromUri = formatEndpointUri({
         kind: 'external_source',
@@ -316,6 +351,7 @@ export async function startContainerRuntime(
       businessSyncReporter,
       trashReaper,
       meetingWorker,
+      officeVerifyWorker,
       externalIngest,
       server,
       baseUrl,
@@ -323,8 +359,10 @@ export async function startContainerRuntime(
         if (closed) return
         closed = true
         server.beginDrain()
+        officeVerifyNudgeRef = null
         accessGate.stop()
         trashReaper.stop()
+        await officeVerifyWorker.stop().catch(() => {})
         await meetingWorker.stop().catch(() => {})
         if (externalIngestStarted) {
           await externalIngest.stop().catch(() => {})

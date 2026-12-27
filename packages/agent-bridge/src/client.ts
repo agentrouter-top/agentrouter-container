@@ -17,13 +17,16 @@ import {
   BridgeSpaceReadTextResponseSchema,
   BridgeSpaceWriteTextResponseSchema,
   ClaimProjectResponseSchema,
+  CreateOfficeVerifyJobResponseSchema,
   ExternalChannelReplyResponseSchema,
   GetEventsResponseSchema,
+  GetOfficeVerifyJobResponseSchema,
   HandoffContextResponseSchema,
   HeartbeatResponseSchema,
   ListAnnotationsResponseSchema,
   ListMeshDeliveriesResponseSchema,
   ListMeshPeersResponseSchema,
+  ListOfficeVerifyJobsResponseSchema,
   ListPlatformSignalsResponseSchema as ProtocolListPlatformSignalsResponseSchema,
   ListProjectArtifactsResponseSchema,
   ListProjectsResponseSchema,
@@ -68,15 +71,20 @@ import {
   type BridgeSpaceWriteTextRequest,
   type BridgeSpaceWriteTextResponse,
   type ClaimProjectResponse,
+  type CreateOfficeVerifyJobRequest,
+  type CreateOfficeVerifyJobResponse,
   type ExternalChannelReplyRequest,
   type ExternalChannelReplyResponse,
   type GetEventsResponse,
+  type GetOfficeVerifyJobResponse,
   type HandoffContextResponse,
   type HeartbeatResponse,
   type ListAnnotationsQuery,
   type ListAnnotationsResponse,
   type ListMeshDeliveriesResponse,
   type ListMeshPeersResponse,
+  type ListOfficeVerifyJobsResponse,
+  type OfficeVerifyJobStatus,
   type ListPlatformSignalsResponse as ProtocolListPlatformSignalsResponse,
   type ListProjectArtifactsQuery,
   type ListProjectArtifactsResponse,
@@ -1071,6 +1079,44 @@ export class AgentBridgeClient {
       `/api/bridge/v1/external-endpoints/${encodeURIComponent(endpointId)}/reply`,
       ExternalChannelReplyResponseSchema,
       input,
+    )
+  }
+
+  async createOfficeVerifyJob(
+    projectId: string,
+    input: CreateOfficeVerifyJobRequest,
+  ): Promise<CreateOfficeVerifyJobResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/office-verify`,
+      CreateOfficeVerifyJobResponseSchema,
+      input,
+    )
+  }
+
+  async getOfficeVerifyJob(
+    projectId: string,
+    jobId: string,
+  ): Promise<GetOfficeVerifyJobResponse> {
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/office-verify/${encodeURIComponent(jobId)}`,
+      GetOfficeVerifyJobResponseSchema,
+    )
+  }
+
+  async listOfficeVerifyJobs(
+    projectId: string,
+    query: { limit?: number; status?: OfficeVerifyJobStatus } = {},
+  ): Promise<ListOfficeVerifyJobsResponse> {
+    const params = new URLSearchParams()
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    if (query.status) params.set('status', query.status)
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/office-verify${qs ? `?${qs}` : ''}`,
+      ListOfficeVerifyJobsResponseSchema,
     )
   }
 

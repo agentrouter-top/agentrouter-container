@@ -40,6 +40,7 @@ export interface RouteContext {
   isDraining?: () => boolean
   getUptimeSeconds?: () => number
   isWechatVaultConfigured?: () => boolean
+  onOfficeVerifyQueued?: () => void
 }
 
 export interface CustomerRouteIdentity {
