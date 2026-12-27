@@ -24,6 +24,7 @@ export const ILINK_STALE_TOKEN_ERRCODE = -14
 export const ILINK_DEFAULT_GETUPDATES_TIMEOUT_MS = 35_000
 export const ILINK_DEFAULT_QR_STATUS_TIMEOUT_MS = 35_000
 export const ILINK_DEFAULT_API_TIMEOUT_MS = 15_000
+export const ILINK_MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024 // 4 MiB hard upstream OOM cap
 
 export const ILINK_MESSAGE_ITEM_TYPE = Object.freeze({
   TEXT: 1,
@@ -156,6 +157,7 @@ export interface WechatIlinkProtocolClientOptions {
   channelVersion?: string
   clientVersion?: string
   botAgent?: string
+  maxResponseBytes?: number
   fetchImpl?: typeof fetch
   /**
    * Test-only allowlist of extra origins (e.g. local fake HTTP servers in unit tests).
@@ -260,13 +262,13 @@ export function parseWeixinApiJson<T = Record<string, unknown>>(rawText: string)
 
 // ---- Strict Host Allowlist (SSRF Defense) ----------------------------------------------------------------
 
-/** Returns true ONLY for valid subdomains of `weixin.qq.com` or `qq.com` (blocks IPs, SSRF, lookalikes). */
+/** Returns true ONLY for valid subdomains of `weixin.qq.com` (rejects `evil-weixin.qq.com`, bare `weixin.qq.com`, arbitrary `*.qq.com`, IPs). */
 export function isAllowedWechatIlinkHost(rawHost: string): boolean {
   const host = String(rawHost ?? '').trim().toLowerCase()
   if (!host || host.length > 253) return false
   if (isIP(host) !== 0) return false
   if (!STRICT_DNS_HOSTNAME_RE.test(host)) return false
-  return host.endsWith('.weixin.qq.com') || host.endsWith('.qq.com')
+  return host.endsWith('.weixin.qq.com')
 }
 
 /**
@@ -433,6 +435,7 @@ export class WechatIlinkProtocolClient {
   readonly channelVersion: string
   readonly clientVersion: string
   readonly botAgent: string
+  readonly maxResponseBytes: number
   readonly allowedOriginsForTest?: ReadonlySet<string>
   private readonly fetchImpl: typeof fetch
 
@@ -443,6 +446,10 @@ export class WechatIlinkProtocolClient {
     this.channelVersion = options.channelVersion?.trim() || ILINK_CHANNEL_VERSION
     this.clientVersion = options.clientVersion?.trim() || ILINK_CLIENT_VERSION
     this.botAgent = options.botAgent?.trim() || ILINK_BOT_AGENT
+    this.maxResponseBytes = Math.max(
+      1_024,
+      Math.floor(options.maxResponseBytes ?? ILINK_MAX_JSON_RESPONSE_BYTES),
+    )
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
   }
 
@@ -515,33 +522,49 @@ export class WechatIlinkProtocolClient {
       signal: combinedSignal,
     })
 
-    // Never auto-follow HTTP 3xx on authenticated iLink API calls (prevents token leak / SSRF!)
     if (response.status >= 300 && response.status < 400) {
-      throw new HttpError(
-        400,
-        'wechat_ilink_redirect_blocked',
-        `Blocked unexpected HTTP ${response.status} redirect from WeChat iLink upstream`,
-      )
+      await response.body?.cancel().catch(() => {})
+      throw new HttpError(400, 'wechat_ilink_redirect_blocked', `Blocked unexpected HTTP ${response.status} redirect from WeChat iLink upstream`)
     }
-
-    // Empirical rule: read text & parse JSON regardless of `application/octet-stream` MIME!
-    const rawText = await response.text()
     if (!response.ok) {
-      if (response.status === 524) {
-        return { status: 524, data: {} as T }
-      }
-      throw new HttpError(
-        502,
-        'wechat_ilink_upstream_http_error',
-        `WeChat iLink upstream returned HTTP ${response.status}`,
-        { upstreamStatus: response.status },
-      )
+      await response.body?.cancel().catch(() => {})
+      if (response.status === 524) return { status: 524, data: {} as T }
+      throw new HttpError(502, 'wechat_ilink_upstream_http_error', `WeChat iLink upstream returned HTTP ${response.status}`, { upstreamStatus: response.status })
+    }
+    const declaredLen = Number(response.headers.get('content-length') ?? '')
+    if (Number.isFinite(declaredLen) && declaredLen > this.maxResponseBytes) {
+      await response.body?.cancel().catch(() => {})
+      throw new HttpError(502, 'wechat_ilink_response_too_large', `WeChat iLink response exceeds maximum allowed size (${this.maxResponseBytes} bytes)`)
     }
 
-    return {
-      status: response.status,
-      data: parseWeixinApiJson<T>(rawText),
+    let rawText: string
+    if (response.body) {
+      const reader = response.body.getReader()
+      const chunks: Uint8Array[] = []
+      let totalBytes = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (!value) continue
+          totalBytes += value.byteLength
+          if (totalBytes > this.maxResponseBytes) {
+            await reader.cancel().catch(() => {})
+            throw new HttpError(502, 'wechat_ilink_response_too_large', `WeChat iLink response exceeded maximum allowed size (${this.maxResponseBytes} bytes)`)
+          }
+          chunks.push(value)
+        }
+      } finally {
+        reader.releaseLock()
+      }
+      rawText = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8')
+    } else {
+      rawText = await response.text()
+      if (Buffer.byteLength(rawText, 'utf8') > this.maxResponseBytes) {
+        throw new HttpError(502, 'wechat_ilink_response_too_large', `WeChat iLink response exceeded maximum allowed size (${this.maxResponseBytes} bytes)`)
+      }
     }
+    return { status: response.status, data: parseWeixinApiJson<T>(rawText) }
   }
 
   /** Step 1: `POST /ilink/bot/get_bot_qrcode?bot_type=3` (or `GET`) */

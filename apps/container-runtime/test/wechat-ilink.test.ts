@@ -154,6 +154,8 @@ describe('WeChat ClawBot iLink QR Bind API & End-to-End Lease-Locked Poller', ()
     })
 
     let nextStatusSequence: Array<Record<string, unknown>> = []
+    let primaryStatusPollCount = 0
+    let delayNextStatusMs = 0
     const primarySrv = await startHttpServer(async (req, res) => {
       observedHeaders.push({ ...req.headers })
       const u = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -174,6 +176,12 @@ describe('WeChat ClawBot iLink QR Bind API & End-to-End Lease-Locked Poller', ()
       }
 
       if (u.pathname === '/ilink/bot/get_qrcode_status') {
+        primaryStatusPollCount += 1
+        if (delayNextStatusMs > 0) {
+          const d = delayNextStatusMs
+          delayNextStatusMs = 0
+          await new Promise((r) => setTimeout(r, d))
+        }
         const nextPayload = nextStatusSequence.shift() ?? { ret: 0, status: 'wait' }
         res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
         res.end(JSON.stringify(nextPayload))
@@ -327,7 +335,10 @@ describe('WeChat ClawBot iLink QR Bind API & End-to-End Lease-Locked Poller', ()
       const rConfRes = await poll(started.sessionId, '?verifyCode=654321')
       expect(rConfRes.status).toBe(200)
       const rConfText = await rConfRes.text()
+      // P1-2: ZERO plaintext bot_token AND ZERO plaintext ilink_bot_id leaked in HTTP DTOs!
       expect(rConfText).not.toContain('wx_secret_bot_token_do_not_leak_001')
+      expect(rConfText).not.toContain('bot_001@im.bot')
+      expect(rConfText).not.toContain('ilinkBotId')
       expect(rConfText).not.toContain('encryptedCredentialsJson')
       const rConf = JSON.parse(rConfText) as {
         status: string
@@ -375,14 +386,32 @@ describe('WeChat ClawBot iLink QR Bind API & End-to-End Lease-Locked Poller', ()
         endpoint: { id: rConf.endpoint.id },
       })
 
-      // Verify GET / PATCH / DELETE /api/container/v1/external-endpoints* via HTTP (zero token leakage)
+      // Verify GET / PATCH / DELETE /api/container/v1/external-endpoints* via HTTP (zero token/bot-id leakage)
       const listRes = await fetch(`${baseUrl}/api/container/v1/external-endpoints`, {
         headers: { 'X-Subject': 'usr_alice' },
       })
       expect(listRes.status).toBe(200)
       const listText = await listRes.text()
       expect(listText).not.toContain('wx_secret_bot_token_do_not_leak_001')
+      expect(listText).not.toContain('bot_001@im.bot')
+      expect(listText).not.toContain('ilinkBotId')
       expect(JSON.parse(listText).endpoints.some((e: { id: string }) => e.id === rConf.endpoint.id)).toBe(true)
+
+      // P1-5: Per-session single-flight coalescing — 8 concurrent qr-status calls open strictly 1 upstream poll!
+      const startCoalesce = (await (
+        await fetch(`${baseUrl}/api/external-endpoints/wechat/qr-start`, {
+          method: 'POST',
+          headers: { 'X-Subject': 'usr_alice' },
+        })
+      ).json()) as { sessionId: string }
+      const pollsBeforeCoalesce = primaryStatusPollCount
+      delayNextStatusMs = 120
+      nextStatusSequence = [{ ret: 0, status: 'wait' }]
+      const concurrentPolls = await Promise.all(
+        Array.from({ length: 8 }, () => poll(startCoalesce.sessionId).then((r) => r.json())),
+      )
+      expect(primaryStatusPollCount - pollsBeforeCoalesce).toBe(1)
+      expect(concurrentPolls.every((r) => r.status === 'waiting')).toBe(true)
 
       const delRes = await fetch(`${baseUrl}/api/container/v1/external-endpoints/${rConf.endpoint.id}`, {
         method: 'DELETE',
@@ -473,18 +502,31 @@ describe('WeChat ClawBot iLink QR Bind API & End-to-End Lease-Locked Poller', ()
             "ret": 0,
             "get_updates_buf": "cursor_buf_v2",
             "longpolling_timeout_ms": 2000,
-            "msgs": [{
-              "message_id": 18446744073709551615,
-              "from_user_id": "owner_wx@im.wechat",
-              "message_type": 1,
-              "context_token": "fresh_ctx_tok_7788",
-              "item_list": [
-                { "type": 1, "text_item": { "text": "#智慧园区 参考文档 http://spec.example.test:${articleSrv.port}/standard 请汇总" } },
-                { "type": 2, "image_item": { "aeskey": "${imgKeyHex}", "media": { "full_url": "${cdnSrv.origin}/img_01" } } },
-                { "type": 4, "file_item": { "file_name": "合同附件.pdf", "media": { "full_url": "${cdnSrv.origin}/doc_01", "aes_key": "${Buffer.from(fileKeyHex, 'ascii').toString('base64')}" } } },
-                { "type": 3, "voice_item": { "text": "下周三前完成终稿评审" } }
-              ]
-            }]
+            "msgs": [
+              {
+                "message_id": 18446744073709551614,
+                "from_user_id": "",
+                "message_type": 1,
+                "item_list": [{ "type": 1, "text_item": { "text": "spoofed empty sender MUST be dropped" } }]
+              },
+              {
+                "message_id": 18446744073709551613,
+                "message_type": 1,
+                "item_list": [{ "type": 1, "text_item": { "text": "omitted sender MUST be dropped" } }]
+              },
+              {
+                "message_id": 18446744073709551615,
+                "from_user_id": "owner_wx@im.wechat",
+                "message_type": 1,
+                "context_token": "fresh_ctx_tok_7788",
+                "item_list": [
+                  { "type": 1, "text_item": { "text": "#智慧园区 参考文档 http://spec.example.test:${articleSrv.port}/standard 请汇总" } },
+                  { "type": 2, "image_item": { "aeskey": "${imgKeyHex}", "media": { "full_url": "${cdnSrv.origin}/img_01" } } },
+                  { "type": 4, "file_item": { "file_name": "合同附件.pdf", "media": { "full_url": "${cdnSrv.origin}/doc_01", "aes_key": "${Buffer.from(fileKeyHex, 'ascii').toString('base64')}" } } },
+                  { "type": 3, "voice_item": { "text": "下周三前完成终稿评审" } }
+                ]
+              }
+            ]
           }`
           res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
           res.end(rawJson)

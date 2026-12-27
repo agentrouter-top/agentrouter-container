@@ -206,7 +206,7 @@ export function renderAccountPopoverInto(
   }
 
   if (typeof onOpenWechatBindModal === 'function') {
-    const wxStatus = wechatEndpoint?.status || ''
+    const wxStatus = authenticated && !isGuest ? (wechatEndpoint?.status || '') : ''
     const wxRightEl =
       wxStatus === 'active'
         ? h('span', { id: 'v5-acct-wx-status', class: 'v5-acct-wx-status is-connected' }, [

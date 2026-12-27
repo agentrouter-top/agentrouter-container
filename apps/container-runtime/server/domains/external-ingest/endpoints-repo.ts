@@ -1,7 +1,7 @@
 // Tenant-Scoped External Endpoints & Batches Repository (`endpoints-repo.ts`).
 // Handles CRUD for `external_endpoints`, atomic credential encryption/wiping, and batch queries
 // while strictly ensuring zero plaintext or ciphertext credentials ever escape into DTOs.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
 import {
   CreateExternalEndpointRequestSchema,
@@ -521,8 +521,15 @@ export class ExternalEndpointsRepo {
     )
 
     const nowIso = this.nowFn().toISOString()
+    const botFingerprint = input.credentials.ilink_bot_id
+      ? createHash('sha256')
+          .update('xuzhang:ilink-bot-fp:v1:')
+          .update(input.credentials.ilink_bot_id)
+          .digest('hex')
+          .slice(0, 16)
+      : null
     const nonSecretMeta: Record<string, unknown> = {
-      ...(input.credentials.ilink_bot_id ? { ilinkBotId: input.credentials.ilink_bot_id } : {}),
+      ...(botFingerprint ? { ilinkBotFingerprint: botFingerprint } : {}),
       boundAt: nowIso,
     }
 
@@ -536,9 +543,12 @@ export class ExternalEndpointsRepo {
         kind: 'wechat_ilink',
       })
       const sameBot =
-        Boolean(input.credentials.ilink_bot_id) &&
-        existing.config?.ilinkBotId === input.credentials.ilink_bot_id
-      const mergedConfig = { ...existing.config, ...nonSecretMeta }
+        Boolean(botFingerprint) &&
+        existing.config?.ilinkBotFingerprint === botFingerprint
+      const sanitizedPrevConfig = { ...existing.config }
+      delete sanitizedPrevConfig.ilinkBotId
+      delete sanitizedPrevConfig.ilink_bot_id
+      const mergedConfig = { ...sanitizedPrevConfig, ...nonSecretMeta }
       const nextDefaultProjectId =
         input.defaultProjectId !== null ? input.defaultProjectId : existing.defaultProjectId
 

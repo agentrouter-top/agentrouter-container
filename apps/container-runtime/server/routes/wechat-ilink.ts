@@ -32,6 +32,7 @@ const QR_STATUS_RE =
   /^\/api(?:\/container\/v1)?\/external-endpoints\/wechat\/qr-status\/([^/]+)$/
 
 const defaultWechatQrStartLimiter = createSubjectSlidingRateLimiter(15, 60_000)
+const defaultWechatQrStatusLimiter = createSubjectSlidingRateLimiter(60, 60_000)
 
 function resolveDomain(
   ctx: ExternalIngestRouteContext,
@@ -79,6 +80,7 @@ export async function tryRouteWechatIlink(
   options: {
     domain?: ExternalIngestDomain
     qrStartRateLimiter?: ExternalIngestRateLimiter
+    qrStatusRateLimiter?: ExternalIngestRateLimiter
   } = {},
 ): Promise<boolean> {
   const isQrStart = QR_START_PATHS.has(pathname)
@@ -131,6 +133,9 @@ export async function tryRouteWechatIlink(
     if (method !== 'GET') {
       throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
     }
+    const statusLimiter = options.qrStatusRateLimiter ?? defaultWechatQrStatusLimiter
+    statusLimiter.checkAndConsume(ownerSubject)
+
     const sessionId = decodePathParam(statusMatch[1]!)
     const verifyCode = url.searchParams.get('verifyCode')?.trim() || undefined
     if (verifyCode && !/^[A-Za-z0-9]{1,32}$/.test(verifyCode)) {
@@ -155,7 +160,10 @@ export async function tryRouteWechatIlink(
 
 export function registerWechatIlinkRoutes(
   domain: ExternalIngestDomain,
-  options: { qrStartRateLimiter?: ExternalIngestRateLimiter } = {},
+  options: {
+    qrStartRateLimiter?: ExternalIngestRateLimiter
+    qrStatusRateLimiter?: ExternalIngestRateLimiter
+  } = {},
 ) {
   return (
     ctx: RouteContext,
@@ -168,5 +176,6 @@ export function registerWechatIlinkRoutes(
     tryRouteWechatIlink(ctx, method, pathname, url, req, res, {
       domain,
       qrStartRateLimiter: options.qrStartRateLimiter,
+      qrStatusRateLimiter: options.qrStatusRateLimiter,
     })
 }

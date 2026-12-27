@@ -7,9 +7,12 @@ import {
   ILINK_CLIENT_VERSION,
   ILINK_MESSAGE_ITEM_TYPE,
   WechatIlinkProtocolClient,
+  createWechatAsrUsageGuard,
   decryptWechatItemBytes,
+  downloadAndDecryptFileItem,
   downloadWechatCdnBytes,
   extractHttpUrlsFromText,
+  hasDangerousHtmlOrSvgMagic,
   isAllowedWechatCdnHost,
   isAllowedWechatIlinkHost,
   parseWeixinApiJson,
@@ -99,15 +102,19 @@ describe('WeChat iLink Wire Protocol, Lossless Uint64, SSRF Allowlists & Dual AE
     expect(Object.keys(postHeaders).some((k) => k.toLowerCase() === 'content-length')).toBe(false)
   })
 
-  it('enforces strict redirect_host & CDN host SSRF allowlists and URL extraction caps', async () => {
+  it('enforces strict redirect_host & CDN host SSRF allowlists, bounded upstream response size, and URL extraction caps', async () => {
+    // P1-1: Strictly `*.weixin.qq.com` for iLink API (rejects evil-weixin.qq.com, bare weixin.qq.com, arbitrary *.qq.com)
     expect(isAllowedWechatIlinkHost('ilinkai.weixin.qq.com')).toBe(true)
     expect(isAllowedWechatIlinkHost('szilinkai.weixin.qq.com')).toBe(true)
-    expect(isAllowedWechatIlinkHost('api.qq.com')).toBe(true)
     expect(resolveValidatedRedirectBaseUrl('szilinkai.weixin.qq.com')).toBe(
       'https://szilinkai.weixin.qq.com',
     )
 
     for (const badHost of [
+      'evil-weixin.qq.com',
+      'weixin.qq.com',
+      'api.qq.com',
+      'qq.com',
       '169.254.169.254',
       '127.0.0.1',
       'localhost',
@@ -118,14 +125,20 @@ describe('WeChat iLink Wire Protocol, Lossless Uint64, SSRF Allowlists & Dual AE
       'user@ilinkai.weixin.qq.com',
       'ilinkai.weixin.qq.com/evil',
     ]) {
+      expect(isAllowedWechatIlinkHost(badHost)).toBe(false)
       expect(() => resolveValidatedRedirectBaseUrl(badHost)).toThrow(HttpError)
     }
 
+    // P1-1: Strictly `*.weixin.qq.com` or `*.qpic.cn` for CDN
     expect(isAllowedWechatCdnHost('novac2c.cdn.weixin.qq.com')).toBe(true)
     expect(isAllowedWechatCdnHost('mmbiz.qpic.cn')).toBe(true)
-    expect(isAllowedWechatCdnHost('res.qq.com')).toBe(true)
+    for (const badCdnHost of ['evil-weixin.qq.com', 'weixin.qq.com', 'res.qq.com', 'qpic.cn', 'evil-qpic.cn']) {
+      expect(isAllowedWechatCdnHost(badCdnHost)).toBe(false)
+    }
     for (const badCdnUrl of [
       'http://novac2c.cdn.weixin.qq.com/c2c/download?encrypted_query_param=1',
+      'https://evil-weixin.qq.com/c2c/download',
+      'https://res.qq.com/c2c/download',
       'https://169.254.169.254/latest/meta-data/',
       'https://127.0.0.1/secret',
       'https://qpic.cn.evil.com/img.png',
@@ -136,6 +149,25 @@ describe('WeChat iLink Wire Protocol, Lossless Uint64, SSRF Allowlists & Dual AE
         status: 400,
         code: 'wechat_cdn_ssrf_blocked',
       })
+    }
+
+    // P1-3: Oversized upstream iLink JSON response aborted with 502 `wechat_ilink_response_too_large`
+    const bigSrv = await startHttpServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
+      res.end('A'.repeat(16 * 1024))
+    })
+    try {
+      const cappedClient = new WechatIlinkProtocolClient({
+        baseUrl: bigSrv.origin,
+        maxResponseBytes: 4 * 1024,
+        allowedOriginsForTest: new Set([bigSrv.origin]),
+      })
+      await expect(cappedClient.getBotQrcode()).rejects.toMatchObject({
+        status: 502,
+        code: 'wechat_ilink_response_too_large',
+      })
+    } finally {
+      await closeHttpServer(bigSrv.server)
     }
 
     expect(
@@ -210,52 +242,153 @@ describe('WeChat iLink Wire Protocol, Lossless Uint64, SSRF Allowlists & Dual AE
     const wavKeyHex = '102030405060708090a0b0c0d0e0f001'
     const encWav = encryptAes128Ecb(WAV_VALID_BYTES, Buffer.from(wavKeyHex, 'hex'))
     const encSilk = encryptAes128Ecb(SILK_VALID_BYTES, Buffer.from(wavKeyHex, 'hex'))
+    const encHtml = encryptAes128Ecb(Buffer.from('<!DOCTYPE html><script>alert(1)</script>', 'utf8'), Buffer.from(wavKeyHex, 'hex'))
+    const encSvg = encryptAes128Ecb(Buffer.from('<?xml version="1.0"?><svg onload="alert(1)"/>', 'utf8'), Buffer.from(wavKeyHex, 'hex'))
+    const encGarbage = encryptAes128Ecb(Buffer.from('NOT_AUDIO_BYTES_AT_ALL_123456', 'utf8'), Buffer.from(wavKeyHex, 'hex'))
+    const keyB64 = Buffer.from(wavKeyHex, 'ascii').toString('base64')
     const cdnSrv = await startHttpServer((req, res) => {
+      if (req.url?.includes('bad-redirect')) {
+        res.writeHead(302, { Location: 'http://[::1' })
+        res.end()
+        return
+      }
       res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
-      res.end(req.url?.includes('wav') ? encWav : encSilk)
+      if (req.url?.includes('wav')) res.end(encWav)
+      else if (req.url?.includes('html')) res.end(encHtml)
+      else if (req.url?.includes('svg')) res.end(encSvg)
+      else if (req.url?.includes('garbage')) res.end(encGarbage)
+      else res.end(encSilk)
     })
     try {
+      const dlOpts = { allowedOriginsForTest: new Set([cdnSrv.origin]) }
+
+      // P1-4: Malformed CDN redirect Location throws clean HttpError(400, 'wechat_cdn_invalid_redirect')
+      await expect(downloadWechatCdnBytes(`${cdnSrv.origin}/bad-redirect`, dlOpts)).rejects.toMatchObject({
+        status: 400,
+        code: 'wechat_cdn_invalid_redirect',
+      })
+
+      // P1-4: HTML / SVG magic rejected on FILE(4) (.bin/.xml) and VOICE(3) + non-audio rejected on VOICE(3)
+      expect(hasDangerousHtmlOrSvgMagic(Buffer.from('<!DOCTYPE html><script>alert(1)</script>'))).toBe(true)
+      await expect(
+        downloadAndDecryptFileItem({
+          item: {
+            type: ILINK_MESSAGE_ITEM_TYPE.FILE,
+            file_item: { file_name: 'report.bin', media: { full_url: `${cdnSrv.origin}/html`, aes_key: keyB64 } },
+          },
+          msgIdShort: 'f1',
+          cdnBaseUrl: cdnSrv.origin,
+          maxUploadBytes: 1024 * 1024,
+          downloadOptions: dlOpts,
+        }),
+      ).rejects.toMatchObject({ status: 415, code: 'disallowed_file_magic' })
+
+      await expect(
+        downloadAndDecryptFileItem({
+          item: {
+            type: ILINK_MESSAGE_ITEM_TYPE.FILE,
+            file_item: { file_name: 'chart.xml', media: { full_url: `${cdnSrv.origin}/svg`, aes_key: keyB64 } },
+          },
+          msgIdShort: 'f2',
+          cdnBaseUrl: cdnSrv.origin,
+          maxUploadBytes: 1024 * 1024,
+          downloadOptions: dlOpts,
+        }),
+      ).rejects.toMatchObject({ status: 415, code: 'disallowed_file_magic' })
+
+      await expect(
+        processWechatVoiceItem({
+          item: { type: ILINK_MESSAGE_ITEM_TYPE.VOICE, voice_item: { media: { full_url: `${cdnSrv.origin}/html`, aes_key: keyB64 } } },
+          msgIdShort: 'v_html',
+          cdnBaseUrl: cdnSrv.origin,
+          maxUploadBytes: 1024 * 1024,
+          downloadOptions: dlOpts,
+        }),
+      ).rejects.toMatchObject({ status: 415, code: 'disallowed_file_magic' })
+
+      await expect(
+        processWechatVoiceItem({
+          item: { type: ILINK_MESSAGE_ITEM_TYPE.VOICE, voice_item: { media: { full_url: `${cdnSrv.origin}/garbage`, aes_key: keyB64 } } },
+          msgIdShort: 'v_bad',
+          cdnBaseUrl: cdnSrv.origin,
+          maxUploadBytes: 1024 * 1024,
+          downloadOptions: dlOpts,
+        }),
+      ).rejects.toMatchObject({ status: 415, code: 'invalid_audio_magic' })
+
+      // P1-6: MOSS ASR succeeds within cap, skips when playtime > maxDurationSec*1000 OR asrGuard limit exceeded!
+      const asrGuard = createWechatAsrUsageGuard({ maxCallsPerHour: 1, maxSecondsPerDay: 60 })
+      const asrCfg = {
+        enabled: true,
+        baseUrl: 'https://asr.example.test/v1',
+        apiKey: 'sk-test-asr',
+        model: 'moss-test',
+        maxDurationSec: 30,
+        fetchImpl: fakeAsrFetch,
+      }
+
+      const tooLongVoice = await processWechatVoiceItem({
+        item: {
+          type: ILINK_MESSAGE_ITEM_TYPE.VOICE,
+          voice_item: { playtime: 90_000, media: { full_url: `${cdnSrv.origin}/voice.wav`, aes_key: keyB64 } },
+        },
+        msgIdShort: 'v_long',
+        cdnBaseUrl: cdnSrv.origin,
+        maxUploadBytes: 1024 * 1024,
+        ownerSubject: 'usr_asr',
+        asrConfig: asrCfg,
+        asrGuard,
+        downloadOptions: dlOpts,
+      })
+      expect(asrCalls).toBe(0)
+      expect(tooLongVoice.transcriptionSource).toBe('audio_only_fallback')
+      expect(tooLongVoice.rawMeta.reason).toBe('asr_duration_exceeded')
+
       const asrVoice = await processWechatVoiceItem({
         item: {
           type: ILINK_MESSAGE_ITEM_TYPE.VOICE,
-          voice_item: {
-            media: {
-              full_url: `${cdnSrv.origin}/voice.wav`,
-              aes_key: Buffer.from(wavKeyHex, 'ascii').toString('base64'),
-            },
-          },
+          voice_item: { playtime: 5_000, media: { full_url: `${cdnSrv.origin}/voice.wav`, aes_key: keyB64 } },
         },
         msgIdShort: 'v2',
         cdnBaseUrl: cdnSrv.origin,
         maxUploadBytes: 1024 * 1024,
-        asrConfig: {
-          enabled: true,
-          baseUrl: 'https://asr.example.test/v1',
-          apiKey: 'sk-test-asr',
-          model: 'moss-test',
-          fetchImpl: fakeAsrFetch,
-        },
-        downloadOptions: { allowedOriginsForTest: new Set([cdnSrv.origin]) },
+        ownerSubject: 'usr_asr',
+        asrConfig: asrCfg,
+        asrGuard,
+        downloadOptions: dlOpts,
       })
       expect(asrCalls).toBe(1)
       expect(asrVoice.transcriptionSource).toBe('asr')
       expect(Buffer.from(asrVoice.data).toString('utf8')).toContain('来自MOSS转写的语音内容')
 
+      // Second ASR call in same hour hits per-subject hourly cap -> gracefully falls back (0 extra MOSS spend!)
+      const rateCappedVoice = await processWechatVoiceItem({
+        item: {
+          type: ILINK_MESSAGE_ITEM_TYPE.VOICE,
+          voice_item: { playtime: 5_000, media: { full_url: `${cdnSrv.origin}/voice.wav`, aes_key: keyB64 } },
+        },
+        msgIdShort: 'v2_cap',
+        cdnBaseUrl: cdnSrv.origin,
+        maxUploadBytes: 1024 * 1024,
+        ownerSubject: 'usr_asr',
+        asrConfig: asrCfg,
+        asrGuard,
+        downloadOptions: dlOpts,
+      })
+      expect(asrCalls).toBe(1)
+      expect(rateCappedVoice.transcriptionSource).toBe('audio_only_fallback')
+      expect(rateCappedVoice.rawMeta.reason).toBe('asr_hourly_rate_limit')
+
       const silkFallback = await processWechatVoiceItem({
         item: {
           type: ILINK_MESSAGE_ITEM_TYPE.VOICE,
-          voice_item: {
-            media: {
-              full_url: `${cdnSrv.origin}/voice.silk`,
-              aes_key: Buffer.from(wavKeyHex, 'ascii').toString('base64'),
-            },
-          },
+          voice_item: { media: { full_url: `${cdnSrv.origin}/voice.silk`, aes_key: keyB64 } },
         },
         msgIdShort: 'v3',
         cdnBaseUrl: cdnSrv.origin,
         maxUploadBytes: 1024 * 1024,
         asrConfig: { enabled: false, baseUrl: '', apiKey: '', model: '' },
-        downloadOptions: { allowedOriginsForTest: new Set([cdnSrv.origin]) },
+        downloadOptions: dlOpts,
       })
       expect(silkFallback.transcriptionSource).toBe('audio_only_fallback')
       expect(silkFallback.filename).toMatch(/\.silk$/)

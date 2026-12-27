@@ -119,6 +119,7 @@ export {
   type UrlIngestAdapterOptions,
 } from './url-ingest-adapter.ts'
 export {
+  ILINK_MAX_JSON_RESPONSE_BYTES,
   DEFAULT_ILINK_BASE_URL,
   DEFAULT_ILINK_CDN_BASE_URL,
   ILINK_APP_ID,
@@ -145,6 +146,7 @@ export {
 } from './wechat-ilink-protocol.ts'
 export {
   WECHAT_CDN_DEFAULT_TIMEOUT_MS,
+  createWechatAsrUsageGuard,
   decryptWechatAes128Ecb,
   decryptWechatItemBytes,
   detectWechatMediaMagic,
@@ -152,6 +154,7 @@ export {
   downloadAndDecryptImageItem,
   downloadAndDecryptVideoItem,
   downloadWechatCdnBytes,
+  hasDangerousHtmlOrSvgMagic,
   isAllowedWechatCdnHost,
   processWechatVoiceItem,
   resolveWechatItemAes128Key,
@@ -159,6 +162,7 @@ export {
   type DetectedMagicFormat,
   type ProcessedWechatVoiceResult,
   type WechatAsrRuntimeConfig,
+  type WechatAsrUsageGuard,
   type WechatCdnDownloadOptions,
 } from './wechat-ilink-media.ts'
 export {

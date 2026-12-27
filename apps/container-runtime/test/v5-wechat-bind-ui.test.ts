@@ -238,6 +238,11 @@ const VER_SPEC_M: Record<number, { ecc: number; blocks: number[]; align: number[
   7: { ecc: 18, blocks: [31, 31, 31, 31], align: [6, 22, 38] },
   8: { ecc: 22, blocks: [38, 38, 39, 39], align: [6, 24, 42] },
   9: { ecc: 22, blocks: [36, 36, 36, 37, 37], align: [6, 26, 46] },
+  10: { ecc: 26, blocks: [43, 43, 43, 43, 44], align: [6, 28, 50] },
+  11: { ecc: 30, blocks: [50, 51, 51, 51, 51], align: [6, 30, 54] },
+  12: { ecc: 22, blocks: [36, 36, 36, 36, 36, 36, 37, 37], align: [6, 32, 58] },
+  13: { ecc: 22, blocks: [37, 37, 37, 37, 37, 37, 37, 37, 38], align: [6, 34, 62] },
+  14: { ecc: 24, blocks: [40, 40, 40, 40, 41, 41, 41, 41, 41], align: [6, 26, 46, 66] },
 }
 
 function verifyAndDecodeQrMatrix(qr: { version: number; size: number; mask: number; modules: Uint8Array[] }): string {
@@ -358,9 +363,10 @@ function verifyAndDecodeQrMatrix(qr: { version: number; size: number; mask: numb
     return v
   }
   expect(readBits(0, 4)).toBe(0b0100)
-  const byteLen = readBits(4, 8)
+  const lenBits = version >= 10 ? 16 : 8
+  const byteLen = readBits(4, lenBits)
   const out = new Uint8Array(byteLen)
-  for (let i = 0; i < byteLen; i += 1) out[i] = readBits(12 + i * 8, 8)
+  for (let i = 0; i < byteLen; i += 1) out[i] = readBits(4 + lenBits + i * 8, 8)
   return new TextDecoder().decode(out)
 }
 
@@ -412,11 +418,13 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
     expect(bundleRes.errors).toEqual([])
   })
 
-  it('2. Mathematically verifies local ISO/IEC 18004 QR matrix (V1-V8, ECC-M, RS syndromes == 0) & pure-DOM SVG output', () => {
+  it('2. Mathematically verifies local ISO/IEC 18004 QR matrix (V1-V14, ECC-M, RS syndromes == 0) & pure-DOM SVG output', () => {
     const samples = [
       { url: 'https://a.co/1', expectedVersion: 1 },
       { url: 'https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=0123456789abcdef0123456789abcdef&t=1700000000', expectedVersion: 6 },
       { url: `https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=${'ab'.repeat(32)}&extra=${'xy'.repeat(16)}`, expectedVersion: 8 },
+      { url: `https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=${'ab'.repeat(90)}`, expectedVersion: 11 },
+      { url: `https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=${'cd'.repeat(150)}`, expectedVersion: 14 },
       { url: 'https://liteapp.weixin.qq.com/q/7GiQu1?tag=序章收件', expectedVersion: 4 },
     ]
     const env = createDomEnv()
@@ -435,7 +443,7 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
       expect(svg.querySelector('path')?.getAttribute('d')).toBe(pathData)
     }
     expect(() => generateQrMatrix('')).toThrow()
-    expect(() => generateQrMatrix('x'.repeat(200))).toThrow()
+    expect(() => generateQrMatrix('x'.repeat(400))).toThrow()
   })
 
   it('3. Drives Unbound QR lifecycle (waiting -> scanned -> verifyCode -> confirmed -> connected), expired refresh, 503 fallback & abort-on-close', async () => {
@@ -544,6 +552,22 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
     expect(txt503).toContain('当前环境尚未开启微信收件服务')
     expect(BANNED_JARGON_RE.test(txt503)).toBe(false)
     modal503.destroy()
+
+    // Round-1 P1 #7: Oversize (>362B) qrUrl must NEVER crash or blank modal; shows clean error mask + refresh CTA & 0 polls
+    const oversizeFetch = vi.fn(async (url: string) =>
+      url === '/api/container/v1/external-endpoints'
+        ? jsonResp(200, { endpoints: [] })
+        : jsonResp(201, { sessionId: 'sess_huge', qrUrl: `https://liteapp.weixin.qq.com/q/7GiQu1?q=${'z'.repeat(900)}`, expiresAt: '2026-12-27T16:00:00.000Z' }),
+    )
+    const modalHuge = createWechatBindModalController({ doc: env.doc, win: env.win, fetchImpl: oversizeFetch, pollDelayMs: 20 })
+    await modalHuge.open()
+    expect(modalHuge.getState().qrState).toBe('error')
+    expect(env.doc.getElementById('v5-wx-qr-mask')).not.toBeNull()
+    expect(env.doc.getElementById('v5-wx-qr-refresh-btn')?.textContent).toContain('点击刷新二维码')
+    expect(BANNED_JARGON_RE.test(env.doc.getElementById('v5-wx-modal')!.textContent)).toBe(false)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(oversizeFetch.mock.calls.filter(([u]) => String(u).includes('/qr-status/'))).toHaveLength(0)
+    modalHuge.destroy()
   })
 
   it('4. Manages Connected controls (target dropdown, pause/resume, inline 2-step disconnect with 0 window.confirm) & Reauth flow', async () => {
@@ -681,6 +705,15 @@ describe('PR #102 · Zero-Jargon Minimalist WeChat Receive & Binding Modal (`v5-
 
     env.win.dispatchKeydown('Escape')
     expect(a3Open).toBe(false)
+
+    // Round-1 P1 #8: Sign-out MUST clear stale WeChat status badge in Account Popover
+    state.me = { authenticated: false, isGuest: false }
+    topbar.openAccountPopover()
+    const wxAfterSignout = env.doc.getElementById('v5-acct-wx-status')!
+    expect(wxAfterSignout.classList.contains('is-connected')).toBe(false)
+    expect(wxAfterSignout.textContent).not.toContain('已连接')
+    expect(wxAfterSignout.textContent).not.toContain('已暂停')
+    expect(wxAfterSignout.textContent).toContain('连接微信')
 
     for (const [k, v] of Object.entries(WECHAT_COPY)) {
       expect(BANNED_JARGON_RE.test(String(v)), `WECHAT_COPY.${k} matched jargon`).toBe(false)

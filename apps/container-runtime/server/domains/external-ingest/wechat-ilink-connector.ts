@@ -18,11 +18,13 @@ import type {
 import { parseHashProjectTag } from './ingest-router.ts'
 import type { UrlIngestAdapter } from './url-ingest-adapter.ts'
 import {
+  createWechatAsrUsageGuard,
   downloadAndDecryptFileItem,
   downloadAndDecryptImageItem,
   downloadAndDecryptVideoItem,
   processWechatVoiceItem,
   type WechatAsrRuntimeConfig,
+  type WechatAsrUsageGuard,
   type WechatCdnDownloadOptions,
 } from './wechat-ilink-media.ts'
 import {
@@ -57,6 +59,7 @@ export interface WechatIlinkConnectorOptions {
   maxUploadBytes?: number
   cdnBaseUrl?: string
   asrConfig?: WechatAsrRuntimeConfig | null
+  asrGuard?: WechatAsrUsageGuard | null
   cdnDownloadOptions?: WechatCdnDownloadOptions
   decodeSilkToWav?: (silkBytes: Uint8Array) => Promise<Uint8Array>
   getUpdatesTimeoutMs?: number
@@ -178,6 +181,7 @@ export class WechatIlinkConnector implements IngestConnector {
   private readonly maxUploadBytes: number
   private readonly defaultCdnBaseUrl: string
   private readonly asrConfig?: WechatAsrRuntimeConfig | null
+  private readonly asrGuard: WechatAsrUsageGuard
   private readonly cdnDownloadOptions?: WechatCdnDownloadOptions
   private readonly decodeSilkToWav?: (silkBytes: Uint8Array) => Promise<Uint8Array>
   private readonly getUpdatesTimeoutMs: number
@@ -194,6 +198,12 @@ export class WechatIlinkConnector implements IngestConnector {
     this.defaultCdnBaseUrl =
       options.cdnBaseUrl?.trim().replace(/\/+$/, '') || DEFAULT_ILINK_CDN_BASE_URL
     this.asrConfig = options.asrConfig
+    this.asrGuard =
+      options.asrGuard ??
+      createWechatAsrUsageGuard({
+        maxCallsPerHour: options.asrConfig?.maxCallsPerHourPerSubject,
+        maxSecondsPerDay: options.asrConfig?.maxSecondsPerDayPerSubject,
+      })
     this.cdnDownloadOptions = options.cdnDownloadOptions
     this.decodeSilkToWav = options.decodeSilkToWav
     this.getUpdatesTimeoutMs = Math.max(
@@ -337,9 +347,10 @@ export class WechatIlinkConnector implements IngestConnector {
     // Ignore outbound bot echo messages (message_type === 2)
     if (msg.message_type === 2) return
 
-    // Enforce strict 1-on-1 bound user allowlist when `ilink_user_id` is recorded
+    // Enforce strict 1-on-1 bound user allowlist whenever `ilink_user_id` is recorded
+    // (rejects BOTH foreign senders AND empty/missing `from_user_id`!).
     const fromUserId = typeof msg.from_user_id === 'string' ? msg.from_user_id.trim() : ''
-    if (creds.ilink_user_id && fromUserId && fromUserId !== creds.ilink_user_id) {
+    if (creds.ilink_user_id && fromUserId !== creds.ilink_user_id) {
       return
     }
 
@@ -427,7 +438,9 @@ export class WechatIlinkConnector implements IngestConnector {
             msgIdShort: `${msgIdShort}_${idx}`,
             cdnBaseUrl: creds.cdn_baseurl,
             maxUploadBytes: this.maxUploadBytes,
+            ownerSubject: ctx.endpoint.ownerSubject,
             asrConfig: this.asrConfig,
+            asrGuard: this.asrGuard,
             downloadOptions: dlOpts,
             decodeSilkToWav: this.decodeSilkToWav,
           })

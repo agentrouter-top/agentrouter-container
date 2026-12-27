@@ -29,6 +29,13 @@ export const WECHAT_QR_SESSION_TTL_MS = 5 * 60 * 1000
 export const MAX_QR_SESSIONS_PER_SUBJECT = 10
 export const MAX_GLOBAL_QR_SESSIONS = 2_000
 
+interface InFlightQrPoll {
+  verifyCode: string
+  controller: AbortController
+  waiters: number
+  promise: Promise<WechatQrStatusResponse>
+}
+
 interface EphemeralWechatQrSession {
   sessionId: string
   ownerSubject: string
@@ -42,7 +49,54 @@ interface EphemeralWechatQrSession {
   createdAtMs: number
   expiresAtMs: number
   confirmedEndpointId: string | null
-  confirmInFlight?: Promise<WechatQrStatusResponse> | null
+  inFlightPoll: InFlightQrPoll | null
+}
+
+function awaitInFlightPoll(
+  inFlight: InFlightQrPoll,
+  callerSignal?: AbortSignal,
+): Promise<WechatQrStatusResponse> {
+  if (!callerSignal) {
+    return inFlight.promise.finally(() => {
+      inFlight.waiters = Math.max(0, inFlight.waiters - 1)
+    })
+  }
+  if (callerSignal.aborted) {
+    inFlight.waiters = Math.max(0, inFlight.waiters - 1)
+    if (inFlight.waiters === 0) {
+      inFlight.controller.abort(callerSignal.reason ?? new Error('client_disconnected'))
+    }
+    return Promise.reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'))
+  }
+  return new Promise<WechatQrStatusResponse>((resolve, reject) => {
+    let settled = false
+    const releaseWaiter = (shouldAbortUpstream: boolean) => {
+      if (settled) return
+      settled = true
+      callerSignal.removeEventListener('abort', onAbort)
+      inFlight.waiters = Math.max(0, inFlight.waiters - 1)
+      if (shouldAbortUpstream && inFlight.waiters === 0) {
+        inFlight.controller.abort(callerSignal.reason ?? new Error('client_disconnected'))
+      }
+    }
+    const onAbort = () => {
+      releaseWaiter(true)
+      reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    callerSignal.addEventListener('abort', onAbort, { once: true })
+    inFlight.promise.then(
+      (val) => {
+        if (settled) return
+        releaseWaiter(false)
+        resolve(val)
+      },
+      (err) => {
+        if (settled) return
+        releaseWaiter(false)
+        reject(err)
+      },
+    )
+  })
 }
 
 export interface WechatIlinkQrServiceOptions {
@@ -154,6 +208,7 @@ export class WechatIlinkQrService {
       createdAtMs: nowMs,
       expiresAtMs,
       confirmedEndpointId: null,
+      inFlightPoll: null,
     })
 
     return WechatQrStartResponseSchema.parse({
@@ -178,11 +233,6 @@ export class WechatIlinkQrService {
     }
 
     const expiresAt = new Date(session.expiresAtMs).toISOString()
-
-    // Coalesce concurrent polls while a confirmation upsert is already in flight
-    if (session.confirmInFlight) {
-      return session.confirmInFlight
-    }
 
     // Idempotent poll after confirmation: return sanitized endpoint without re-calling Tencent
     if (session.confirmedEndpointId) {
@@ -212,17 +262,62 @@ export class WechatIlinkQrService {
       })
     }
 
+    // Per-session single-flight guard: prevents concurrent long-poll amplification against upstream!
+    const reqVerifyCode = options.verifyCode?.trim() || ''
+    if (session.inFlightPoll) {
+      if (session.inFlightPoll.verifyCode !== reqVerifyCode) {
+        throw new HttpError(
+          409,
+          'qr_poll_in_progress',
+          'Another QR status poll is already in progress for this session',
+        )
+      }
+      session.inFlightPoll.waiters += 1
+      return awaitInFlightPoll(session.inFlightPoll, options.signal)
+    }
+
+    const controller = new AbortController()
+    const promise = this.executeSingleStatusPoll(
+      session,
+      ownerSubject,
+      reqVerifyCode || undefined,
+      expiresAt,
+      controller.signal,
+    )
+    const inFlight: InFlightQrPoll = {
+      verifyCode: reqVerifyCode,
+      controller,
+      waiters: 1,
+      promise,
+    }
+    session.inFlightPoll = inFlight
+    void promise.finally(() => {
+      if (session.inFlightPoll === inFlight) {
+        session.inFlightPoll = null
+      }
+    }).catch(() => {})
+
+    return awaitInFlightPoll(inFlight, options.signal)
+  }
+
+  private async executeSingleStatusPoll(
+    session: EphemeralWechatQrSession,
+    ownerSubject: string,
+    verifyCode: string | undefined,
+    expiresAt: string,
+    signal: AbortSignal,
+  ): Promise<WechatQrStatusResponse> {
     const statusResp = await this.protocolClient.getQrcodeStatus({
       qrcode: session.qrcode,
-      verifyCode: options.verifyCode,
+      verifyCode,
       baseUrlOverride: session.activeBaseUrl,
       timeoutMs: this.qrStatusTimeoutMs,
-      signal: options.signal,
+      signal,
     })
 
     const rawStatus = statusResp.status
 
-    // Handle `scaned_but_redirect`: strictly allowlist redirect_host (`*.weixin.qq.com`/`*.qq.com`)
+    // Handle `scaned_but_redirect`: strictly allowlist redirect_host (`*.weixin.qq.com`)
     if (rawStatus === 'scaned_but_redirect') {
       const redirectedBase = this.protocolClient.resolveRedirectBaseUrl(statusResp.redirect_host)
       session.activeBaseUrl = redirectedBase
@@ -247,88 +342,76 @@ export class WechatIlinkQrService {
     }
 
     if (rawStatus === 'confirmed' || rawStatus === 'binded_redirect') {
-      const finalizeConfirm = async (): Promise<WechatQrStatusResponse> => {
-        const botToken = typeof statusResp.bot_token === 'string' ? statusResp.bot_token.trim() : ''
-        if (botToken) {
-          const resolvedBaseUrl = statusResp.baseurl?.trim()
-            ? this.protocolClient.validateBaseUrl(statusResp.baseurl)
-            : session.activeBaseUrl
+      const botToken = typeof statusResp.bot_token === 'string' ? statusResp.bot_token.trim() : ''
+      if (botToken) {
+        const resolvedBaseUrl = statusResp.baseurl?.trim()
+          ? this.protocolClient.validateBaseUrl(statusResp.baseurl)
+          : session.activeBaseUrl
 
-          const upserted = await this.ingestService.endpoints.upsertWechatIlinkEndpoint({
-            ownerSubject,
-            displayName: session.displayName,
-            defaultProjectId: session.defaultProjectId,
-            wakeupPolicy: session.wakeupPolicy,
-            debounceWindowMs: session.debounceWindowMs,
-            credentials: {
-              bot_token: botToken,
-              ilink_bot_id: String(statusResp.ilink_bot_id ?? '').trim(),
-              baseurl: resolvedBaseUrl,
-              ilink_user_id: String(statusResp.ilink_user_id ?? '').trim(),
-              cdn_baseurl: this.cdnBaseUrl,
-            },
-          })
-          session.confirmedEndpointId = upserted.id
-          // Trigger immediate poller wakeup so inbound messages flow right away!
-          void this.ingestService.leaseManager.scanAndSpawnOnce().catch(() => {})
+        const upserted = await this.ingestService.endpoints.upsertWechatIlinkEndpoint({
+          ownerSubject,
+          displayName: session.displayName,
+          defaultProjectId: session.defaultProjectId,
+          wakeupPolicy: session.wakeupPolicy,
+          debounceWindowMs: session.debounceWindowMs,
+          credentials: {
+            bot_token: botToken,
+            ilink_bot_id: String(statusResp.ilink_bot_id ?? '').trim(),
+            baseurl: resolvedBaseUrl,
+            ilink_user_id: String(statusResp.ilink_user_id ?? '').trim(),
+            cdn_baseurl: this.cdnBaseUrl,
+          },
+        })
+        session.confirmedEndpointId = upserted.id
+        // Trigger immediate poller wakeup so inbound messages flow right away!
+        void this.ingestService.leaseManager.scanAndSpawnOnce().catch(() => {})
 
-          const wechatEndpoint: WechatEndpointSummary = WechatEndpointSummarySchema.parse(upserted)
-          return WechatQrStatusResponseSchema.parse({
-            sessionId: session.sessionId,
-            status: 'confirmed',
-            rawStatus,
-            expiresAt,
-            endpoint: wechatEndpoint,
-            ...(rawStatus === 'binded_redirect' ? { alreadyBound: true } : {}),
-          })
-        }
+        const wechatEndpoint: WechatEndpointSummary = WechatEndpointSummarySchema.parse(upserted)
+        return WechatQrStatusResponseSchema.parse({
+          sessionId: session.sessionId,
+          status: 'confirmed',
+          rawStatus,
+          expiresAt,
+          endpoint: wechatEndpoint,
+          ...(rawStatus === 'binded_redirect' ? { alreadyBound: true } : {}),
+        })
+      }
 
-        if (rawStatus === 'binded_redirect') {
-          const existing = await this.ingestService.endpoints.findLatestActiveWechatEndpoint(ownerSubject)
-          if (existing) {
-            let summary = await this.ingestService.getEndpointSummary(ownerSubject, existing.id)
-            if (session.defaultProjectId && existing.defaultProjectId !== session.defaultProjectId) {
-              summary = await this.ingestService.updateEndpoint(ownerSubject, existing.id, {
-                defaultProjectId: session.defaultProjectId,
-              })
-            }
-            session.confirmedEndpointId = existing.id
-            void this.ingestService.leaseManager.scanAndSpawnOnce().catch(() => {})
-            return WechatQrStatusResponseSchema.parse({
-              sessionId: session.sessionId,
-              status: 'confirmed',
-              rawStatus: 'binded_redirect',
-              expiresAt,
-              endpoint: WechatEndpointSummarySchema.parse(summary),
-              alreadyBound: true,
+      if (rawStatus === 'binded_redirect') {
+        const existing = await this.ingestService.endpoints.findLatestActiveWechatEndpoint(ownerSubject)
+        if (existing) {
+          let summary = await this.ingestService.getEndpointSummary(ownerSubject, existing.id)
+          if (session.defaultProjectId && existing.defaultProjectId !== session.defaultProjectId) {
+            summary = await this.ingestService.updateEndpoint(ownerSubject, existing.id, {
+              defaultProjectId: session.defaultProjectId,
             })
           }
+          session.confirmedEndpointId = existing.id
+          void this.ingestService.leaseManager.scanAndSpawnOnce().catch(() => {})
           return WechatQrStatusResponseSchema.parse({
             sessionId: session.sessionId,
             status: 'confirmed',
             rawStatus: 'binded_redirect',
             expiresAt,
-            endpoint: null,
+            endpoint: WechatEndpointSummarySchema.parse(summary),
             alreadyBound: true,
           })
         }
-
-        throw new HttpError(
-          502,
-          'wechat_ilink_invalid_confirm',
-          'WeChat confirmation response did not include a valid bot token',
-        )
+        return WechatQrStatusResponseSchema.parse({
+          sessionId: session.sessionId,
+          status: 'confirmed',
+          rawStatus: 'binded_redirect',
+          expiresAt,
+          endpoint: null,
+          alreadyBound: true,
+        })
       }
 
-      const promise = finalizeConfirm()
-      session.confirmInFlight = promise
-      try {
-        return await promise
-      } finally {
-        if (session.confirmInFlight === promise) {
-          session.confirmInFlight = null
-        }
-      }
+      throw new HttpError(
+        502,
+        'wechat_ilink_invalid_confirm',
+        'WeChat confirmation response did not include a valid bot token',
+      )
     }
 
     return WechatQrStatusResponseSchema.parse({

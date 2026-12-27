@@ -212,27 +212,43 @@ export function createWechatBindModalController({
   }
 
   function renderQrView(d) {
-    const isDimmed = qrState === 'expired' || qrState === 'blocked' || qrState === 'error'
-    const frameChildren = [qrUrl ? createQrSvgElement(qrUrl, { doc: d }) : h('span', { class: 'v5-wx-qr-placeholder', text: WECHAT_COPY.loadingQr }, [], d)]
+    let svgElNode = null
+    let qrRenderFailed = false
+    if (qrUrl) {
+      try {
+        svgElNode = createQrSvgElement(qrUrl, { doc: d })
+      } catch {
+        qrRenderFailed = true
+      }
+    }
+    const effectiveState = qrRenderFailed ? 'error' : qrState
+    const isDimmed = effectiveState === 'expired' || effectiveState === 'blocked' || effectiveState === 'error'
+    const frameChildren = [
+      svgElNode || h('span', { class: 'v5-wx-qr-placeholder', text: qrRenderFailed ? '二维码暂时不可用' : WECHAT_COPY.loadingQr }, [], d),
+    ]
     if (isDimmed) {
-      const msg = qrState === 'blocked' ? WECHAT_COPY.blockedVerify : qrState === 'error' ? (inlineError || '暂时无法加载二维码') : ''
+      const msg = effectiveState === 'blocked'
+        ? WECHAT_COPY.blockedVerify
+        : effectiveState === 'error'
+          ? (inlineError || '暂时无法生成二维码，请刷新重试')
+          : ''
       frameChildren.push(h('div', { id: 'v5-wx-qr-mask', class: 'v5-wx-qr-mask' }, [
         msg ? h('div', { class: 'v5-wx-qr-mask-msg', text: msg }, [], d) : null,
         h('button', {
           id: 'v5-wx-qr-refresh-btn', type: 'button', class: 'v5-wx-btn-primary',
-          text: qrState === 'expired' ? WECHAT_COPY.expiredAction : '点击刷新二维码',
+          text: effectiveState === 'expired' ? WECHAT_COPY.expiredAction : '点击刷新二维码',
           on: { click: () => void startQrSession() },
         }, [], d),
       ], d))
     }
     const stageChildren = [
-      h('div', { id: 'v5-wx-qr-frame', class: `v5-wx-qr-frame${isDimmed ? ' is-dimmed' : ''}`, dataset: { qrState } }, frameChildren, d),
+      h('div', { id: 'v5-wx-qr-frame', class: `v5-wx-qr-frame${isDimmed ? ' is-dimmed' : ''}`, dataset: { qrState: effectiveState } }, frameChildren, d),
       h('div', {
         id: 'v5-wx-qr-status', role: 'status', 'aria-live': 'polite',
-        class: `v5-wx-status-line${qrState === 'scanned' ? ' is-scanned' : ''}${qrState === 'confirmed' ? ' is-confirmed' : ''}`,
-      }, [h('span', { class: 'v5-wx-status-dot', 'aria-hidden': 'true' }, [], d), h('span', { text: QR_STATUS_LABELS[qrState] || WECHAT_COPY.waitingScan }, [], d)], d),
+        class: `v5-wx-status-line${effectiveState === 'scanned' ? ' is-scanned' : ''}${effectiveState === 'confirmed' ? ' is-confirmed' : ''}`,
+      }, [h('span', { class: 'v5-wx-status-dot', 'aria-hidden': 'true' }, [], d), h('span', { text: QR_STATUS_LABELS[effectiveState] || WECHAT_COPY.waitingScan }, [], d)], d),
     ]
-    if (qrState === 'needs_verify_code') {
+    if (effectiveState === 'needs_verify_code') {
       stageChildren.push(h('div', { class: 'v5-wx-verify-row' }, [
         h('input', {
           id: 'v5-wx-verify-input', type: 'text', class: 'v5-wx-verify-input', placeholder: '输入手机上的验证码',
@@ -247,14 +263,14 @@ export function createWechatBindModalController({
           text: busyAction === 'verify' ? '验证中…' : '确认验证', on: { click: () => void submitVerifyCode() },
         }, [], d),
       ], d))
-    } else if (qrState === 'waiting') {
+    } else if (effectiveState === 'waiting') {
       stageChildren.push(h('button', {
         id: 'v5-wx-qr-soft-refresh', type: 'button', class: 'v5-wx-link-quiet',
         text: '换一张二维码', on: { click: () => void startQrSession() },
       }, [], d))
     }
     return [
-      inlineError && qrState !== 'error' ? h('p', { id: 'v5-wx-inline-err', class: 'v5-wx-inline-err', text: inlineError }, [], d) : null,
+      inlineError && effectiveState !== 'error' ? h('p', { id: 'v5-wx-inline-err', class: 'v5-wx-inline-err', text: inlineError }, [], d) : null,
       h('div', { class: 'v5-wx-qr-stage' }, stageChildren, d),
     ]
   }
@@ -362,10 +378,15 @@ export function createWechatBindModalController({
       })
       if (!openState || gen !== activeGeneration) return
       qrSessionId = String(data?.sessionId || ''); qrUrl = String(data?.qrUrl || ''); qrExpiresAt = String(data?.expiresAt || '')
-      if (!qrSessionId || !qrUrl) { qrState = 'error'; inlineError = '暂时无法获取二维码，请点击重试'; render(); return }
+      if (!qrSessionId || !qrUrl) { qrUrl = ''; qrState = 'error'; inlineError = '暂时无法获取二维码，请点击重试'; render(); return }
+      // Validate QR encodability up-front so oversize/malformed URLs fail cleanly without polling
+      try { createQrSvgElement(qrUrl, { doc: getDoc() }) } catch {
+        qrSessionId = ''; qrUrl = ''; qrState = 'error'; inlineError = '暂时无法生成二维码，请刷新重试'; render(); return
+      }
       qrState = 'waiting'; render(); scheduleNextPoll(gen)
     } catch (err) {
       if (!openState || gen !== activeGeneration || err?.name === 'AbortError') return
+      qrSessionId = ''; qrUrl = ''
       if (err?.status === 503 || err?.code === 'credential_vault_unconfigured') { viewMode = 'unavailable'; render(); return }
       if (err?.status === 401 || err?.status === 403) { viewMode = 'guest'; render(); return }
       qrState = 'error'; inlineError = mapFriendlyError(err?.status); render()

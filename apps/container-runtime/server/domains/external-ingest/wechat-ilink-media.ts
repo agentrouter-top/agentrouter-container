@@ -1,45 +1,47 @@
-// WeChat iLink CDN Media Downloader, Dual-Format AES-128-ECB Decryptor & Voice Transcriber.
+// WeChat iLink Dual-Format AES-128-ECB Decryptor, Magic-Byte Validator & Budget-Guarded Voice Transcriber.
 // Security & Protocol Invariants:
-// 1. Strictly allowlists CDN hosts to `https:` `*.weixin.qq.com`, `*.qpic.cn`, `*.qq.com` with
-//    DNS-validated IP-pinned sockets (DNS-rebinding proof), `maxUploadBytes` cap, and 20s timeout.
-// 2. Dual-format AES-128-ECB decryption:
+// 1. Dual-format AES-128-ECB decryption:
 //    - IMAGE(2): prefers 32-hex `image_item.aeskey` -> 16B over `media.aes_key` (base64 of 16B) or plain.
 //    - VOICE(3)/FILE(4)/VIDEO(5): decodes `media.aes_key` as `base64(32-char ASCII hex)` -> hex -> 16B!
-// 3. Validates decrypted magic bytes (blocks executables, verifies image/PDF/audio/video magic).
-// 4. For VOICE(3): uses built-in `voice_item.text` directly at ¥0 ASR cost when non-empty;
-//    otherwise invokes `asr-client.ts` when configured & format supported, or archives gracefully.
+// 2. Validates decrypted magic bytes (blocks executables AND HTML/SVG polyglots on FILE/VOICE;
+//    requires real audio magic before archiving VOICE as audio).
+// 3. For VOICE(3): uses built-in `voice_item.text` directly at ¥0 ASR cost when non-empty;
+//    otherwise checks `playtime <= maxDurationSec*1000` + per-tenant `WechatAsrUsageGuard` before
+//    invoking `asr-client.ts`, falling back gracefully to raw audio archival when capped/unconfigured.
 import { createDecipheriv } from 'node:crypto'
-import http from 'node:http'
-import https from 'node:https'
-import { isIP } from 'node:net'
 import path from 'node:path'
 import { HttpError } from '../../errors.ts'
 import { sanitizeSegment } from '../../path-safety.ts'
 import { transcribeAudioWithProvider } from '../voice/asr-client.ts'
 import { sanitizeExternalIngestFile, verifyExternalFileMagicBytes } from './ingest-router.ts'
 import {
-  validateAndResolveUrlHop,
-  type SsrfLookupFn,
-  type ValidatedHopTarget,
-} from './ssrf-fetch.ts'
-import {
-  DEFAULT_ILINK_CDN_BASE_URL,
-  ILINK_MESSAGE_ITEM_TYPE,
-  type IlinkMediaRef,
-  type IlinkMessageItem,
-} from './wechat-ilink-protocol.ts'
+  WECHAT_CDN_DEFAULT_TIMEOUT_MS,
+  WECHAT_FILE_MAX_BYTES,
+  WECHAT_IMAGE_MAX_BYTES,
+  WECHAT_VOICE_MAX_BYTES,
+  downloadWechatCdnBytes,
+  isAllowedWechatCdnHost,
+  resolveWechatMediaDownloadUrl,
+  type WechatCdnDownloadOptions,
+} from './wechat-ilink-cdn.ts'
+import { ILINK_MESSAGE_ITEM_TYPE, type IlinkMessageItem } from './wechat-ilink-protocol.ts'
 
-export const WECHAT_CDN_DEFAULT_TIMEOUT_MS = 20_000
-export const WECHAT_CDN_MAX_REDIRECTS = 2
-export const WECHAT_IMAGE_MAX_BYTES = 25 * 1024 * 1024
-export const WECHAT_VOICE_MAX_BYTES = 15 * 1024 * 1024
-export const WECHAT_FILE_MAX_BYTES = 50 * 1024 * 1024
+export {
+  WECHAT_CDN_DEFAULT_TIMEOUT_MS,
+  WECHAT_FILE_MAX_BYTES,
+  WECHAT_IMAGE_MAX_BYTES,
+  WECHAT_VOICE_MAX_BYTES,
+  downloadWechatCdnBytes,
+  isAllowedWechatCdnHost,
+  resolveWechatMediaDownloadUrl,
+  type WechatCdnDownloadOptions,
+}
 
 const HEX_32_RE = /^[a-f0-9]{32}$/i
-const STRICT_DNS_HOST_RE =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
-const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308])
-const ALLOWED_HTTPS_PORT = new Set([443])
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
+const DEFAULT_ASR_MAX_DURATION_SEC = 120
+const DEFAULT_ASR_MAX_CALLS_PER_HOUR = 10
+const DEFAULT_ASR_MAX_SECONDS_PER_DAY = 600
 
 const ASR_SUPPORTED_MIMES = new Set([
   'audio/wav',
@@ -58,24 +60,17 @@ export interface WechatAsrRuntimeConfig {
   model: string
   timeoutMs?: number
   maxDurationSec?: number
+  maxCallsPerHourPerSubject?: number
+  maxSecondsPerDayPerSubject?: number
   fetchImpl?: typeof fetch
 }
 
-export interface WechatCdnDownloadOptions {
-  maxBytes?: number
-  timeoutMs?: number
-  signal?: AbortSignal
-  lookupFn?: SsrfLookupFn
-  /**
-   * Test-only socket-connect address rewriter / allowlisted test origins.
-   * NEVER populated by production runtime config or HTTP requests.
-   */
-  connectAddressMapper?: (
-    validatedIp: string,
-    family: 4 | 6,
-    hostname: string,
-  ) => { address: string; family: 4 | 6 }
-  allowedOriginsForTest?: ReadonlySet<string>
+export interface WechatAsrUsageGuard {
+  checkAndReserve(input: {
+    ownerSubject: string
+    estimatedSeconds: number
+  }): Promise<{ allowed: boolean; reason?: string }>
+  recordCompleted(input: { ownerSubject: string; actualSeconds: number }): void
 }
 
 export interface DetectedMagicFormat {
@@ -93,289 +88,74 @@ export interface ProcessedWechatVoiceResult {
   rawMeta: Record<string, unknown>
 }
 
-// ---- Strict CDN SSRF Allowlist ---------------------------------------------------------------------------
+// ---- Bounded Per-Tenant ASR Rate & Daily Duration Budget Guard -------------------------------------------
 
-/** Returns true ONLY for valid subdomains of `weixin.qq.com`, `qpic.cn`, or `qq.com`. */
-export function isAllowedWechatCdnHost(rawHost: string): boolean {
-  const host = String(rawHost ?? '').trim().toLowerCase()
-  if (!host || host.length > 253) return false
-  if (isIP(host) !== 0) return false
-  if (!STRICT_DNS_HOST_RE.test(host)) return false
-  return (
-    host.endsWith('.weixin.qq.com') ||
-    host.endsWith('.qpic.cn') ||
-    host.endsWith('.qq.com')
-  )
-}
+export function createWechatAsrUsageGuard(options: {
+  maxCallsPerHour?: number
+  maxSecondsPerDay?: number
+  budgetCheck?: (input: { ownerSubject: string; estimatedSeconds: number }) => Promise<{
+    allowed: boolean
+    reason?: string
+  }>
+  nowMs?: () => number
+} = {}): WechatAsrUsageGuard {
+  const maxCallsPerHour = Math.max(1, Math.floor(options.maxCallsPerHour ?? DEFAULT_ASR_MAX_CALLS_PER_HOUR))
+  const maxSecondsPerDay = Math.max(1, Math.floor(options.maxSecondsPerDay ?? DEFAULT_ASR_MAX_SECONDS_PER_DAY))
+  const nowFn = options.nowMs ?? (() => Date.now())
+  const ledger = new Map<string, Array<{ ts: number; seconds: number }>>()
 
-export function resolveWechatMediaDownloadUrl(
-  media: IlinkMediaRef | undefined,
-  cdnBaseUrl: string = DEFAULT_ILINK_CDN_BASE_URL,
-  fallbackDirectUrl?: string,
-): string | null {
-  const fullUrl = media?.full_url?.trim() || fallbackDirectUrl?.trim() || ''
-  if (fullUrl) return fullUrl
-  const encParam =
-    media?.encrypt_query_param?.trim() || media?.encrypted_query_param?.trim() || ''
-  if (!encParam) return null
-  const base = (cdnBaseUrl.trim() || DEFAULT_ILINK_CDN_BASE_URL).replace(/\/+$/, '')
-  return `${base}/c2c/download?encrypted_query_param=${encodeURIComponent(encParam)}`
-}
-
-function assertAllowedCdnUrlSyntax(
-  rawUrl: string,
-  allowedOriginsForTest?: ReadonlySet<string>,
-): { parsed: URL; isTestOrigin: boolean } {
-  let parsed: URL
-  try {
-    parsed = new URL(rawUrl.trim())
-  } catch {
-    throw new HttpError(400, 'wechat_cdn_ssrf_blocked', 'Malformed WeChat CDN URL')
-  }
-  if (parsed.username || parsed.password) {
-    throw new HttpError(400, 'wechat_cdn_ssrf_blocked', 'Credentials in WeChat CDN URL are forbidden')
-  }
-  if (allowedOriginsForTest && allowedOriginsForTest.has(parsed.origin)) {
-    return { parsed, isTestOrigin: true }
-  }
-  if (parsed.protocol !== 'https:') {
-    throw new HttpError(400, 'wechat_cdn_ssrf_blocked', 'WeChat CDN URL must use https:')
-  }
-  if (parsed.port && parsed.port !== '443') {
-    throw new HttpError(400, 'wechat_cdn_ssrf_blocked', 'WeChat CDN URL must use port 443')
-  }
-  if (!isAllowedWechatCdnHost(parsed.hostname)) {
-    throw new HttpError(
-      400,
-      'wechat_cdn_ssrf_blocked',
-      `Blocked non-allowlisted WeChat CDN host: "${parsed.hostname}"`,
-    )
-  }
-  return { parsed, isTestOrigin: false }
-}
-
-function executePinnedCdnGet(
-  hop: ValidatedHopTarget,
-  opts: {
-    remainingMs: number
-    maxBytes: number
-    connectAddress: string
-    connectFamily: 4 | 6
-    signal?: AbortSignal
-  },
-): Promise<{ statusCode: number; headers: Record<string, string>; body: Uint8Array }> {
-  return new Promise((resolve, reject) => {
-    if (opts.signal?.aborted) {
-      reject(new HttpError(499, 'wechat_cdn_aborted', 'WeChat CDN download aborted'))
-      return
-    }
-    if (opts.remainingMs <= 0) {
-      reject(new HttpError(504, 'wechat_cdn_timeout', 'WeChat CDN download timed out'))
-      return
-    }
-
-    let settled = false
-    const onAbort = () => {
-      req.destroy()
-      finishErr(new HttpError(499, 'wechat_cdn_aborted', 'WeChat CDN download aborted'))
-    }
-    const cleanup = () => {
-      clearTimeout(deadlineTimer)
-      opts.signal?.removeEventListener('abort', onAbort)
-    }
-    const finishErr = (err: Error) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      reject(err)
-    }
-    const finishOk = (out: { statusCode: number; headers: Record<string, string>; body: Uint8Array }) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resolve(out)
-    }
-
-    const isHttps = hop.url.protocol === 'https:'
-    const requestFn = isHttps ? https.request : http.request
-
-    const pinnedLookup: http.ClientRequestArgs['lookup'] = (_host, lookupOpts, cb) => {
-      const callback =
-        typeof lookupOpts === 'function'
-          ? lookupOpts
-          : (cb as (
-              err: NodeJS.ErrnoException | null,
-              address: string | Array<{ address: string; family: number }>,
-              family?: number,
-            ) => void)
-      const wantAll = typeof lookupOpts === 'object' && lookupOpts !== null && Boolean(lookupOpts.all)
-      if (wantAll) {
-        callback(null, [{ address: opts.connectAddress, family: opts.connectFamily }])
-      } else {
-        callback(null, opts.connectAddress, opts.connectFamily)
-      }
-    }
-
-    const req = requestFn(
-      {
-        protocol: hop.url.protocol,
-        hostname: hop.hostname,
-        port: hop.port,
-        path: `${hop.url.pathname}${hop.url.search}`,
-        method: 'GET',
-        agent: false,
-        headers: {
-          Host: hop.url.host,
-          'User-Agent': 'XuZhang-WechatIlink/1.0',
-          Connection: 'close',
-        },
-        lookup: pinnedLookup,
-        ...(isHttps && isIP(hop.hostname) === 0 ? { servername: hop.hostname } : {}),
-      },
-      (res) => {
-        const statusCode = res.statusCode ?? 0
-        const flatHeaders: Record<string, string> = {}
-        for (const [k, v] of Object.entries(res.headers)) {
-          if (v === undefined) continue
-          flatHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : v
-        }
-
-        if (REDIRECT_STATUS_CODES.has(statusCode)) {
-          finishOk({ statusCode, headers: flatHeaders, body: new Uint8Array(0) })
-          res.destroy()
-          req.destroy()
-          return
-        }
-
-        const declared = Number(flatHeaders['content-length'] ?? '')
-        if (Number.isFinite(declared) && declared > opts.maxBytes) {
-          res.destroy()
-          req.destroy()
-          finishErr(new HttpError(413, 'wechat_cdn_too_large', `WeChat CDN payload exceeds maximum allowed size (${opts.maxBytes} bytes)`))
-          return
-        }
-
-        const chunks: Buffer[] = []
-        let total = 0
-        res.on('data', (chunk: Buffer) => {
-          if (settled) return
-          total += chunk.byteLength
-          if (total > opts.maxBytes) {
-            res.destroy()
-            req.destroy()
-            finishErr(new HttpError(413, 'wechat_cdn_too_large', `WeChat CDN payload exceeded maximum allowed size (${opts.maxBytes} bytes)`))
-            return
-          }
-          chunks.push(chunk)
-        })
-        res.on('end', () => {
-          const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)
-          finishOk({
-            statusCode,
-            headers: flatHeaders,
-            body: new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength),
-          })
-        })
-        res.on('error', (err) => {
-          finishErr(new HttpError(502, 'wechat_cdn_fetch_failed', `WeChat CDN stream error: ${err.message}`))
-        })
-      },
-    )
-
-    const deadlineTimer = setTimeout(() => {
-      req.destroy()
-      finishErr(new HttpError(504, 'wechat_cdn_timeout', 'WeChat CDN download timed out'))
-    }, opts.remainingMs)
-    deadlineTimer.unref?.()
-
-    opts.signal?.addEventListener('abort', onAbort, { once: true })
-    req.on('error', (err) => {
-      finishErr(new HttpError(502, 'wechat_cdn_fetch_failed', `WeChat CDN request failed: ${err.message}`))
-    })
-    req.end()
-  })
-}
-
-/**
- * Downloads encrypted/raw media bytes from an allowlisted Tencent CDN URL using DNS-validated
- * IP-pinned sockets, redirect re-validation, `maxBytes` cap, and `20s` timeout.
- */
-export async function downloadWechatCdnBytes(
-  rawUrl: string,
-  options: WechatCdnDownloadOptions = {},
-): Promise<Uint8Array> {
-  const maxBytes = Math.max(1_024, Math.floor(options.maxBytes ?? WECHAT_IMAGE_MAX_BYTES))
-  const timeoutMs = Math.max(200, Math.floor(options.timeoutMs ?? WECHAT_CDN_DEFAULT_TIMEOUT_MS))
-  const deadlineMs = Date.now() + timeoutMs
-
-  let currentUrl = rawUrl.trim()
-  let redirects = 0
-
-  while (true) {
-    const remaining = deadlineMs - Date.now()
-    if (remaining <= 0) {
-      throw new HttpError(504, 'wechat_cdn_timeout', 'WeChat CDN download timed out')
-    }
-    const { parsed, isTestOrigin } = assertAllowedCdnUrlSyntax(
-      currentUrl,
-      options.allowedOriginsForTest,
-    )
-
-    let hop: ValidatedHopTarget
-    if (isTestOrigin) {
-      const host = parsed.hostname.replace(/^\[|\]$/g, '')
-      const fam: 4 | 6 = isIP(host) === 6 ? 6 : 4
-      const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80
-      hop = {
-        url: parsed,
-        hostname: host,
-        port,
-        pinnedAddress: isIP(host) ? host : '127.0.0.1',
-        pinnedFamily: fam,
-      }
+  const pruneSubject = (subject: string, now: number) => {
+    const dayCutoff = now - 86_400_000
+    const prev = ledger.get(subject)
+    if (!prev) return []
+    const recent = prev.filter((e) => e.ts > dayCutoff)
+    if (recent.length === 0) {
+      ledger.delete(subject)
     } else {
-      hop = await validateAndResolveUrlHop(currentUrl, {
-        allowedPorts: ALLOWED_HTTPS_PORT,
-        lookupFn: options.lookupFn,
-        timeoutMs: remaining,
-      })
+      ledger.set(subject, recent)
     }
+    return recent
+  }
 
-    const connectTarget = options.connectAddressMapper
-      ? options.connectAddressMapper(hop.pinnedAddress, hop.pinnedFamily, hop.hostname)
-      : { address: hop.pinnedAddress, family: hop.pinnedFamily }
-
-    const res = await executePinnedCdnGet(hop, {
-      remainingMs: deadlineMs - Date.now(),
-      maxBytes,
-      connectAddress: connectTarget.address,
-      connectFamily: connectTarget.family,
-      signal: options.signal,
-    })
-
-    if (REDIRECT_STATUS_CODES.has(res.statusCode)) {
-      const loc = res.headers['location']?.trim()
-      if (!loc) {
-        throw new HttpError(502, 'wechat_cdn_invalid_redirect', 'WeChat CDN redirect missing Location')
+  return {
+    async checkAndReserve({ ownerSubject, estimatedSeconds }) {
+      const now = nowFn()
+      const recentDay = pruneSubject(ownerSubject, now)
+      const hourCutoff = now - 3_600_000
+      const recentHourCalls = recentDay.filter((e) => e.ts > hourCutoff).length
+      if (recentHourCalls >= maxCallsPerHour) {
+        return { allowed: false, reason: 'asr_hourly_rate_limit' }
       }
-      redirects += 1
-      if (redirects > WECHAT_CDN_MAX_REDIRECTS) {
-        throw new HttpError(400, 'wechat_cdn_too_many_redirects', 'WeChat CDN exceeded max redirects')
+      const usedDaySec = recentDay.reduce((sum, e) => sum + e.seconds, 0)
+      const est = Math.max(1, Math.ceil(estimatedSeconds))
+      if (usedDaySec + est > maxSecondsPerDay) {
+        return { allowed: false, reason: 'asr_daily_duration_budget_exceeded' }
       }
-      currentUrl = new URL(loc, hop.url).toString()
-      continue
-    }
-
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw new HttpError(
-        502,
-        'wechat_cdn_upstream_error',
-        `WeChat CDN returned HTTP ${res.statusCode}`,
-        { upstreamStatus: res.statusCode },
-      )
-    }
-
-    return res.body
+      if (options.budgetCheck) {
+        const res = await options.budgetCheck({ ownerSubject, estimatedSeconds: est }).catch(() => ({
+          allowed: false,
+          reason: 'asr_budget_check_failed',
+        }))
+        if (!res.allowed) {
+          return { allowed: false, reason: res.reason ?? 'asr_quota_protected' }
+        }
+      }
+      recentDay.push({ ts: now, seconds: est })
+      ledger.set(ownerSubject, recentDay)
+      if (ledger.size > 4_096) {
+        const oldestKey = ledger.keys().next().value
+        if (oldestKey) ledger.delete(oldestKey)
+      }
+      return { allowed: true }
+    },
+    recordCompleted({ ownerSubject, actualSeconds }) {
+      const entries = ledger.get(ownerSubject)
+      if (!entries || entries.length === 0) return
+      const last = entries[entries.length - 1]
+      if (last && Number.isFinite(actualSeconds) && actualSeconds > 0) {
+        last.seconds = Math.max(1, Math.ceil(actualSeconds))
+      }
+    },
   }
 }
 
@@ -396,11 +176,7 @@ export function resolveWechatItemAes128Key(
     const hexCandidate = options.imageAesKeyHex?.trim() || ''
     if (hexCandidate) {
       if (!HEX_32_RE.test(hexCandidate)) {
-        throw new HttpError(
-          422,
-          'wechat_media_invalid_aes_key',
-          'Invalid 32-char hex image_item.aeskey',
-        )
+        throw new HttpError(422, 'wechat_media_invalid_aes_key', 'Invalid 32-char hex image_item.aeskey')
       }
       return Buffer.from(hexCandidate, 'hex')
     }
@@ -408,13 +184,12 @@ export function resolveWechatItemAes128Key(
 
   const b64 = options.mediaAesKeyBase64?.trim() || ''
   if (!b64) return null
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 !== 0) {
+  if (!STRICT_BASE64_RE.test(b64) || b64.length % 4 !== 0) {
     throw new HttpError(422, 'wechat_media_invalid_aes_key', 'Malformed base64 media.aes_key')
   }
 
   const decoded = Buffer.from(b64, 'base64')
   if (itemType === ILINK_MESSAGE_ITEM_TYPE.IMAGE) {
-    // IMAGE prefers base64(16 raw bytes), also accepts base64(32-char ASCII hex)
     if (decoded.byteLength === 16) return decoded
     if (decoded.byteLength === 32 && HEX_32_RE.test(decoded.toString('ascii'))) {
       return Buffer.from(decoded.toString('ascii'), 'hex')
@@ -430,7 +205,6 @@ export function resolveWechatItemAes128Key(
   throw new HttpError(422, 'wechat_media_invalid_aes_key', 'Invalid media.aes_key format for WeChat media item')
 }
 
-/** Decrypts an AES-128-ECB + PKCS#7 encrypted WeChat CDN payload. */
 export function decryptWechatAes128Ecb(ciphertext: Uint8Array, key16: Buffer): Uint8Array {
   if (key16.byteLength !== 16) {
     throw new HttpError(422, 'wechat_media_invalid_aes_key', 'AES-128 key must be 16 bytes')
@@ -458,7 +232,7 @@ export function decryptWechatItemBytes(
   return decryptWechatAes128Ecb(rawBytes, key)
 }
 
-// ---- Magic-Byte Detection & Validation -------------------------------------------------------------------
+// ---- Magic-Byte & HTML/SVG Polyglot Detection ------------------------------------------------------------
 
 function matchesPrefix(buf: Uint8Array, sig: readonly number[]): boolean {
   if (buf.byteLength < sig.length) return false
@@ -466,6 +240,37 @@ function matchesPrefix(buf: Uint8Array, sig: readonly number[]): boolean {
     if (buf[i] !== sig[i]) return false
   }
   return true
+}
+
+/**
+ * Detects HTML / SVG / active-script markup disguised under benign extensions (e.g. `.bin`, `.xml`, `.silk`).
+ */
+export function hasDangerousHtmlOrSvgMagic(data: Uint8Array): boolean {
+  if (data.byteLength < 4) return false
+  const head = Buffer.from(data.subarray(0, 512))
+    .toString('utf8')
+    .replace(/^\uFEFF/, '')
+    .trimStart()
+    .toLowerCase()
+  if (!head) return false
+  if (
+    head.startsWith('<!doctype html') ||
+    head.startsWith('<html') ||
+    head.startsWith('<script') ||
+    head.startsWith('<svg') ||
+    head.startsWith('<iframe') ||
+    head.startsWith('<object') ||
+    head.startsWith('<embed')
+  ) {
+    return true
+  }
+  if (
+    (head.startsWith('<?xml') || head.startsWith('<!--')) &&
+    /<(?:!doctype\s+html|html|svg|script|iframe)\b/i.test(head)
+  ) {
+    return true
+  }
+  return false
 }
 
 export function detectWechatMediaMagic(data: Uint8Array): DetectedMagicFormat {
@@ -497,10 +302,7 @@ export function detectWechatMediaMagic(data: Uint8Array): DetectedMagicFormat {
   if (head4 === 'fLaC') {
     return { mimeType: 'audio/flac', ext: '.flac', category: 'audio' }
   }
-  if (
-    head16.startsWith('\x02#!SILK_V3') ||
-    head16.startsWith('#!SILK_V3')
-  ) {
+  if (head16.startsWith('\x02#!SILK_V3') || head16.startsWith('#!SILK_V3')) {
     return { mimeType: 'audio/silk', ext: '.silk', category: 'audio' }
   }
   if (head16.startsWith('#!AMR')) {
@@ -582,6 +384,13 @@ export async function downloadAndDecryptFileItem(input: {
   const plain = decryptWechatItemBytes(encrypted, ILINK_MESSAGE_ITEM_TYPE.FILE, {
     mediaAesKeyBase64: fileItem?.media?.aes_key,
   })
+  if (hasDangerousHtmlOrSvgMagic(plain)) {
+    throw new HttpError(
+      415,
+      'disallowed_file_magic',
+      'HTML/SVG payloads are not permitted in WeChat file ingest',
+    )
+  }
   const magic = detectWechatMediaMagic(plain)
   const rawName = fileItem?.file_name?.trim() || `wechat_file_${sanitizeSegment(input.msgIdShort)}${magic.ext}`
   const ext = path.extname(rawName).toLowerCase()
@@ -630,19 +439,14 @@ export async function downloadAndDecryptVideoItem(input: {
   }
 }
 
-/**
- * Processes a WeChat `VOICE(3)` item:
- * 1. If `voice_item.text` is non-empty -> uses it directly at ¥0 ASR cost!
- * 2. Otherwise downloads & AES-128-ECB decrypts the audio; when ASR is configured and the audio
- *    format is supported (or decoded via optional `decodeSilkToWav`), transcribes via `asr-client.ts`.
- * 3. Falls back gracefully to archiving the decrypted audio (or clean note) without failing ingest.
- */
 export async function processWechatVoiceItem(input: {
   item: IlinkMessageItem
   msgIdShort: string
   cdnBaseUrl: string
   maxUploadBytes: number
+  ownerSubject?: string
   asrConfig?: WechatAsrRuntimeConfig | null
+  asrGuard?: WechatAsrUsageGuard | null
   downloadOptions?: WechatCdnDownloadOptions
   decodeSilkToWav?: (silkBytes: Uint8Array) => Promise<Uint8Array>
 }): Promise<ProcessedWechatVoiceResult> {
@@ -667,7 +471,7 @@ export async function processWechatVoiceItem(input: {
     }
   }
 
-  // Rule 2: Download & AES-128-ECB decrypt audio
+  // Rule 2: Download & AES-128-ECB decrypt audio + strict audio magic validation
   const url = resolveWechatMediaDownloadUrl(voiceItem?.media, input.cdnBaseUrl)
   if (!url) {
     const fallbackMd = '# 微信语音消息\n\n收到一条语音消息，但暂无法提取文字内容。\n'
@@ -687,10 +491,23 @@ export async function processWechatVoiceItem(input: {
   let audioBytes = decryptWechatItemBytes(encrypted, ILINK_MESSAGE_ITEM_TYPE.VOICE, {
     mediaAesKeyBase64: voiceItem?.media?.aes_key,
   })
+  if (hasDangerousHtmlOrSvgMagic(audioBytes)) {
+    throw new HttpError(
+      415,
+      'disallowed_file_magic',
+      'HTML/SVG payloads are not permitted in WeChat voice ingest',
+    )
+  }
   let magic = detectWechatMediaMagic(audioBytes)
   verifyExternalFileMagicBytes(magic.mimeType, audioBytes)
+  if (magic.category !== 'audio') {
+    throw new HttpError(
+      415,
+      'invalid_audio_magic',
+      'Decrypted WeChat voice payload failed audio magic check',
+    )
+  }
 
-  // Optional SILK -> WAV decoding hook when provided
   if (magic.mimeType === 'audio/silk' && input.decodeSilkToWav) {
     try {
       const wavBytes = await input.decodeSilkToWav(audioBytes)
@@ -700,66 +517,89 @@ export async function processWechatVoiceItem(input: {
         magic = wavMagic
       }
     } catch {
-      // keep raw silk bytes for graceful archive fallback
+      // keep verified SILK bytes for graceful archive fallback
     }
   }
 
   const asr = input.asrConfig
-  if (
-    asr?.enabled &&
-    asr.baseUrl &&
-    asr.apiKey &&
-    ASR_SUPPORTED_MIMES.has(magic.mimeType)
-  ) {
-    try {
-      const asrResult = await transcribeAudioWithProvider({
-        baseUrl: asr.baseUrl,
-        apiKey: asr.apiKey,
-        model: asr.model,
-        audioBytes,
-        mimeType: magic.mimeType,
-        filename: `wechat_voice_${safeId}${magic.ext}`,
-        timeoutMs: asr.timeoutMs,
-        maxDurationSec: asr.maxDurationSec,
-        hintDurationSeconds:
-          typeof voiceItem?.playtime === 'number' && voiceItem.playtime > 0
-            ? Math.ceil(voiceItem.playtime / 1000)
-            : undefined,
-        signal: input.downloadOptions?.signal,
-        fetchImpl: asr.fetchImpl,
-      })
-      if (asrResult.text.trim().length > 0) {
-        const md = ['# 微信语音转文字', '', asrResult.text.trim(), ''].join('\n')
-        return {
-          filename: `wechat_voice_${safeId}.md`,
-          mimeType: 'text/markdown; charset=utf-8',
-          data: Buffer.from(md, 'utf8'),
-          transcriptionSource: 'asr',
-          transcriptText: asrResult.text.trim(),
-          rawMeta: {
-            transcriptionSource: 'asr',
-            asrModel: asrResult.model,
-            durationSeconds: asrResult.durationSeconds,
-          },
+  let fallbackReason: string | undefined
+  if (asr?.enabled && asr.baseUrl && asr.apiKey && ASR_SUPPORTED_MIMES.has(magic.mimeType)) {
+    const maxDurationSec = Math.max(1, Math.floor(asr.maxDurationSec ?? DEFAULT_ASR_MAX_DURATION_SEC))
+    const playtimeMs =
+      typeof voiceItem?.playtime === 'number' && Number.isFinite(voiceItem.playtime) && voiceItem.playtime > 0
+        ? voiceItem.playtime
+        : null
+    const estimatedSec =
+      playtimeMs !== null
+        ? Math.ceil(playtimeMs / 1000)
+        : Math.max(1, Math.ceil(audioBytes.byteLength / 4_000))
+
+    if (playtimeMs !== null && playtimeMs > maxDurationSec * 1000) {
+      fallbackReason = 'asr_duration_exceeded'
+    } else {
+      let permitted = true
+      if (input.asrGuard && input.ownerSubject) {
+        const verdict = await input.asrGuard.checkAndReserve({
+          ownerSubject: input.ownerSubject,
+          estimatedSeconds: estimatedSec,
+        })
+        permitted = verdict.allowed
+        if (!permitted) fallbackReason = verdict.reason ?? 'asr_budget_exceeded'
+      }
+
+      if (permitted) {
+        try {
+          const asrResult = await transcribeAudioWithProvider({
+            baseUrl: asr.baseUrl,
+            apiKey: asr.apiKey,
+            model: asr.model,
+            audioBytes,
+            mimeType: magic.mimeType,
+            filename: `wechat_voice_${safeId}${magic.ext}`,
+            timeoutMs: asr.timeoutMs,
+            maxDurationSec,
+            hintDurationSeconds: playtimeMs !== null ? Math.ceil(playtimeMs / 1000) : undefined,
+            signal: input.downloadOptions?.signal,
+            fetchImpl: asr.fetchImpl,
+          })
+          if (input.asrGuard && input.ownerSubject) {
+            input.asrGuard.recordCompleted({
+              ownerSubject: input.ownerSubject,
+              actualSeconds: asrResult.durationSeconds,
+            })
+          }
+          if (asrResult.text.trim().length > 0) {
+            const md = `# 微信语音转文字\n\n${asrResult.text.trim()}\n`
+            return {
+              filename: `wechat_voice_${safeId}.md`,
+              mimeType: 'text/markdown; charset=utf-8',
+              data: Buffer.from(md, 'utf8'),
+              transcriptionSource: 'asr',
+              transcriptText: asrResult.text.trim(),
+              rawMeta: {
+                transcriptionSource: 'asr',
+                asrModel: asrResult.model,
+                durationSeconds: asrResult.durationSeconds,
+              },
+            }
+          }
+        } catch {
+          fallbackReason = 'asr_upstream_failed'
         }
       }
-    } catch {
-      // Graceful fallback to archiving raw audio below
     }
   }
 
-  // Rule 3: Graceful raw audio archival with clean metadata note
-  const fallbackExt = magic.ext !== '.bin' ? magic.ext : '.silk'
-  const fallbackMime = magic.mimeType !== 'application/octet-stream' ? magic.mimeType : 'audio/silk'
   return {
-    filename: `wechat_voice_${safeId}${fallbackExt}`,
-    mimeType: fallbackMime,
+    filename: `wechat_voice_${safeId}${magic.ext}`,
+    mimeType: magic.mimeType,
     data: audioBytes,
     transcriptionSource: 'audio_only_fallback',
     rawMeta: {
       transcriptionSource: 'audio_only_fallback',
       note: '已保留原始语音文件（暂未自动转写文字）',
-      detectedMime: fallbackMime,
+      detectedMime: magic.mimeType,
+      ...(fallbackReason ? { reason: fallbackReason } : {}),
     },
   }
 }

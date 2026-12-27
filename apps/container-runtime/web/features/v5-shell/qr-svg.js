@@ -5,7 +5,7 @@ import { resolveDoc, svgEl } from './dom-utils.js'
 
 const UTF8 = new TextEncoder()
 
-// Versions 1-9 at ECC Level M (up to 180 UTF-8 bytes; covers all WeChat QR URLs).
+// Versions 1-14 at ECC Level M (up to 362 UTF-8 bytes; covers standard & extended WeChat QR URLs).
 // [version, size, totalDataCw, eccPerBlock, g1Blocks, g1DataCw, g2Blocks, g2DataCw, alignCoords]
 const QR_VERSIONS_M = [
   [1, 21, 16, 10, 1, 16, 0, 0, []],
@@ -17,6 +17,11 @@ const QR_VERSIONS_M = [
   [7, 45, 124, 18, 4, 31, 0, 0, [6, 22, 38]],
   [8, 49, 154, 22, 2, 38, 2, 39, [6, 24, 42]],
   [9, 53, 182, 22, 3, 36, 2, 37, [6, 26, 46]],
+  [10, 57, 216, 26, 4, 43, 1, 44, [6, 28, 50]],
+  [11, 61, 254, 30, 1, 50, 4, 51, [6, 30, 54]],
+  [12, 65, 290, 22, 6, 36, 2, 37, [6, 32, 58]],
+  [13, 69, 334, 22, 8, 37, 1, 38, [6, 34, 62]],
+  [14, 73, 365, 24, 4, 40, 5, 41, [6, 26, 46, 66]],
 ]
 
 // GF(256) with primitive polynomial 0x11d
@@ -64,11 +69,11 @@ function computeVersionBits(version) {
   return (version << 12) | rem
 }
 
-function encodeDataCodewords(bytes, totalDataCw) {
+function encodeDataCodewords(bytes, version, totalDataCw) {
   const bits = []
   const push = (val, n) => { for (let i = n - 1; i >= 0; i -= 1) bits.push((val >> i) & 1) }
   push(0b0100, 4) // Byte mode
-  push(bytes.length, 8) // 8-bit char count for V1-V9
+  push(bytes.length, version >= 10 ? 16 : 8) // 8-bit for V1-9, 16-bit for V10-14
   for (let i = 0; i < bytes.length; i += 1) push(bytes[i], 8)
   for (let i = 0, t = Math.min(4, totalDataCw * 8 - bits.length); i < t; i += 1) bits.push(0)
   while (bits.length % 8 !== 0) bits.push(0)
@@ -86,27 +91,19 @@ function encodeDataCodewords(bytes, totalDataCw) {
 
 function interleaveBlocks(dataCw, spec) {
   const [, , , eccLen, g1Count, g1Data, g2Count, g2Data] = spec
-  const dataBlocks = []
-  const eccBlocks = []
-  let offset = 0
+  const dataBlocks = []; const eccBlocks = []; let offset = 0
   const addGroup = (count, len) => {
     for (let i = 0; i < count; i += 1) {
-      const slice = dataCw.subarray(offset, offset + len)
-      offset += len
-      dataBlocks.push(slice)
-      eccBlocks.push(rsComputeEcc(slice, eccLen))
+      const slice = dataCw.subarray(offset, offset + len); offset += len
+      dataBlocks.push(slice); eccBlocks.push(rsComputeEcc(slice, eccLen))
     }
   }
-  addGroup(g1Count, g1Data)
-  addGroup(g2Count, g2Data)
-
+  addGroup(g1Count, g1Data); addGroup(g2Count, g2Data)
   const maxData = Math.max(g1Data, g2Data)
   const out = new Uint8Array(dataCw.length + (g1Count + g2Count) * eccLen)
   let ptr = 0
   for (let col = 0; col < maxData; col += 1) {
-    for (let b = 0; b < dataBlocks.length; b += 1) {
-      if (col < dataBlocks[b].length) out[ptr++] = dataBlocks[b][col]
-    }
+    for (let b = 0; b < dataBlocks.length; b += 1) if (col < dataBlocks[b].length) out[ptr++] = dataBlocks[b][col]
   }
   for (let col = 0; col < eccLen; col += 1) {
     for (let b = 0; b < eccBlocks.length; b += 1) out[ptr++] = eccBlocks[b][col]
@@ -247,10 +244,10 @@ export function generateQrMatrix(text) {
   const raw = String(text ?? '')
   if (!raw) throw new Error('QR content must be non-empty')
   const bytes = UTF8.encode(raw)
-  const spec = QR_VERSIONS_M.find((row) => bytes.length <= row[2] - 2)
-  if (!spec) throw new Error(`QR content exceeds 180-byte capacity (${bytes.length})`)
+  const spec = QR_VERSIONS_M.find((row) => bytes.length <= row[2] - (row[0] >= 10 ? 3 : 2))
+  if (!spec) throw new Error(`QR content exceeds 362-byte capacity (${bytes.length})`)
   const [version, size, totalDataCw] = spec
-  const codewords = interleaveBlocks(encodeDataCodewords(bytes, totalDataCw), spec)
+  const codewords = interleaveBlocks(encodeDataCodewords(bytes, version, totalDataCw), spec)
   const { modules: base, isFn } = placeFunctionPatterns(spec)
   placeCodewords(base, isFn, size, codewords)
 
@@ -286,6 +283,13 @@ export function buildQrSvgPathData(matrix, quietZone = 4) {
   return parts.join('')
 }
 
+function createQrSvgElementAttrs(total, className, ariaLabel, matrix) {
+  return {
+    class: className, viewBox: `0 0 ${total} ${total}`, role: 'img', 'aria-label': ariaLabel,
+    'shape-rendering': 'crispEdges', 'data-qr-version': String(matrix.version), 'data-qr-size': String(matrix.size),
+  }
+}
+
 export function createQrSvgElement(
   text,
   { doc = null, quietZone = 4, darkColor = '#151320', lightColor = '#FFFFFF', className = 'v5-wx-qr-svg', ariaLabel = '微信扫码连接二维码' } = {},
@@ -295,21 +299,8 @@ export function createQrSvgElement(
   const matrix = generateQrMatrix(text)
   const total = matrix.size + quietZone * 2
   const pathData = buildQrSvgPathData(matrix, quietZone)
-  return svgEl(
-    'svg',
-    {
-      class: className,
-      viewBox: `0 0 ${total} ${total}`,
-      role: 'img',
-      'aria-label': ariaLabel,
-      'shape-rendering': 'crispEdges',
-      'data-qr-version': String(matrix.version),
-      'data-qr-size': String(matrix.size),
-    },
-    [
-      svgEl('rect', { width: String(total), height: String(total), fill: lightColor }, [], d),
-      svgEl('path', { d: pathData, fill: darkColor }, [], d),
-    ],
-    d,
-  )
+  return svgEl('svg', createQrSvgElementAttrs(total, className, ariaLabel, matrix), [
+    svgEl('rect', { width: String(total), height: String(total), fill: lightColor }, [], d),
+    svgEl('path', { d: pathData, fill: darkColor }, [], d),
+  ], d)
 }

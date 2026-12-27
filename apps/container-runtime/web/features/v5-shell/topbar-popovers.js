@@ -123,7 +123,11 @@ export function createTopbarPopoversController({
   }
 
   function maybeRefreshWechatStatus() {
-    if (!state.me?.authenticated || state.me?.isGuest) return
+    if (!state.me?.authenticated || state.me?.isGuest) {
+      wechatEndpoint = null
+      void wechatBindModal.refreshStatus().catch(() => {})
+      return
+    }
     if (typeof fetchImpl !== 'function' && typeof getWin()?.fetch !== 'function') return
     void wechatBindModal.refreshStatus().catch(() => {})
   }
@@ -580,17 +584,23 @@ export function createTopbarPopoversController({
       if (host.childNodes?.length > 0) clearEl(host)
       return
     }
+    const effectiveWechatEp = state.me?.authenticated && !state.me?.isGuest ? wechatEndpoint : null
+    if (!effectiveWechatEp) wechatEndpoint = null
     renderAccountPopoverInto(host, {
       doc,
       commerceKit,
-      wechatEndpoint,
+      wechatEndpoint: effectiveWechatEp,
       onClose: closePopovers,
       onOpenIdentityDialog,
       onOpenBillingModal,
       onOpenAccountDrawer,
       onOpenWechatBindModal: (openOpts) => void openWechatBindModal(openOpts),
       onOpenChangelogModal: (openOpts) => void openChangelogModal(openOpts),
-      onSignOut,
+      onSignOut: async () => {
+        wechatEndpoint = null
+        wechatBindModal.close()
+        await onSignOut?.()
+      },
     })
   }
 
