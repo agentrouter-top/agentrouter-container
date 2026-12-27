@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { AnnotationPresetSchema } from './annotations.ts'
 import { ArtifactSubstrateConfigSchema } from './artifacts.ts'
 import { LaneQuotaPolicySchema } from './lane-quota.ts'
+import { AudioIngestSubstrateConfigSchema } from './meetings.ts'
 
 export const PRIMITIVE_IDS = [
   'frontdoor',
@@ -731,6 +732,7 @@ export const ContainerDefinitionSchema = z.object({
   canvasPluginId: z.string().min(1).optional(),
   canvasPolicy: CanvasPolicySchema.optional(),
   artifactSubstrate: ArtifactSubstrateConfigSchema.optional(),
+  audioIngest: AudioIngestSubstrateConfigSchema.optional(),
   gatePolicy: GatePolicySchema.optional(),
   agentProfile: AgentTeamProfileSchema.optional(),
   primitives: z.array(PrimitiveSelectionSchema).min(1),

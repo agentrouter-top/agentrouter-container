@@ -43,6 +43,7 @@ const EXPECTED_SKILL_NAMES = [
   'domain-knowledge-mining',
   'modular-doc-engineering',
   'doc-build-and-qa',
+  'meeting-change-triage',
 ] as const
 
 const INDUSTRY_HARDCODING_PATTERNS: RegExp[] = [
@@ -174,10 +175,10 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
 
     expect(BUILT_IN_CLOUD_SKILLS.map((s) => s.name)).toEqual([...EXPECTED_SKILL_NAMES])
 
-    // 1. Fresh provisioning creates all 5 skills
+    // 1. Fresh provisioning creates all 6 skills
     const first = await ensureCloudWorkspaceSkills({ sandboxDir })
-    expect(first.createdCount).toBe(5)
-    expect(first.writtenCount).toBe(5)
+    expect(first.createdCount).toBe(6)
+    expect(first.writtenCount).toBe(6)
     expect(first.preservedCustomCount).toBe(0)
     expect(first.skills.map((s) => s.name)).toEqual([...EXPECTED_SKILL_NAMES])
 
@@ -283,8 +284,8 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
       'utf8',
     )
     const merged = await ensureCloudWorkspaceSkills({ sandboxDir: customDir })
-    expect(merged.createdCount).toBe(4)
-    expect(merged.writtenCount).toBe(5)
+    expect(merged.createdCount).toBe(5)
+    expect(merged.writtenCount).toBe(6)
     expect(merged.preservedCustomCount).toBe(1)
     const mergedText = await readFile(customSkillPath, 'utf8')
     expect(mergedText.match(/^---$/gm)?.length).toBe(2) // exactly ONE frontmatter fence pair
@@ -300,7 +301,7 @@ describe('Built-In Principle-Driven Knowledge Skills, Business-Partner AGENTS.md
       ensureCloudWorkspaceSkills({ sandboxDir: concurrentDir }),
     ])
     const totalCreated = concurrentResults.reduce((acc, r) => acc + r.createdCount, 0)
-    expect(totalCreated).toBe(5)
+    expect(totalCreated).toBe(6)
     for (const name of EXPECTED_SKILL_NAMES) {
       const content = await readFile(
         path.join(concurrentDir, '.agents', 'skills', name, CLOUD_WORKSPACE_SKILL_FILENAME),

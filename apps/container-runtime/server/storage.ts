@@ -122,6 +122,89 @@ export class SandboxStorage {
     return `${prefix}/${area}/${safeFileId}/${relSegments.join('/')}`
   }
 
+  buildMeetingPrefix(subject: string, projectId: string, sessionId: string): string {
+    const prefix = this.buildProjectPrefix(subject, projectId)
+    const safeSessionId = sanitizeSegment(sessionId)
+    return `${prefix}/meetings/${safeSessionId}`
+  }
+
+  buildMeetingChunkKey(input: {
+    subject: string
+    projectId: string
+    sessionId: string
+    seq: number
+    ext: string
+  }): string {
+    const meetingPrefix = this.buildMeetingPrefix(input.subject, input.projectId, input.sessionId)
+    const cleanExt = input.ext.replace(/[^a-zA-Z0-9.]/g, '').replace(/^\.+/, '') || 'wav'
+    const safeSeq = Math.max(0, Math.floor(input.seq))
+    return `${meetingPrefix}/chunks/${String(safeSeq).padStart(5, '0')}.${cleanExt}`
+  }
+
+  async writeMeetingChunk(input: {
+    subject: string
+    projectId: string
+    sessionId: string
+    seq: number
+    ext: string
+    data: Uint8Array
+    expectedSha256?: string
+    contentType?: string
+  }): Promise<StoredFileResult> {
+    const key = this.buildMeetingChunkKey({
+      subject: input.subject,
+      projectId: input.projectId,
+      sessionId: input.sessionId,
+      seq: input.seq,
+      ext: input.ext,
+    })
+    const stored = await this.provider.putFile({
+      key,
+      data: input.data,
+      contentType: input.contentType,
+      expectedSha256: input.expectedSha256,
+    })
+    return {
+      storageRelPath: stored.key,
+      bytes: stored.bytes,
+      sha256: stored.sha256,
+    }
+  }
+
+  async deleteMeetingChunksPrefix(
+    subject: string,
+    projectId: string,
+    sessionId: string,
+  ): Promise<void> {
+    const prefix = `${this.buildMeetingPrefix(subject, projectId, sessionId)}/chunks`
+    await this.provider.deletePrefix(prefix)
+  }
+
+  async createPresignedMeetingChunkPutUrl(input: {
+    subject: string
+    projectId: string
+    sessionId: string
+    seq: number
+    ext: string
+    contentType?: string
+    contentLength?: number
+    expiresInSeconds?: number
+  }): Promise<PresignedUrlResult> {
+    const key = this.buildMeetingChunkKey({
+      subject: input.subject,
+      projectId: input.projectId,
+      sessionId: input.sessionId,
+      seq: input.seq,
+      ext: input.ext,
+    })
+    return this.provider.createPresignedPutUrl({
+      key,
+      contentType: input.contentType,
+      contentLength: input.contentLength,
+      expiresInSeconds: input.expiresInSeconds,
+    })
+  }
+
   private buildSpaceFileKey(input: {
     scope: SharedSpaceScope
     ownerSubject: string | null

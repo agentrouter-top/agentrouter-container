@@ -27,6 +27,7 @@ import {
 import { isPinnedReadmeFile } from '../domains/spaces/tree-taxonomy.ts'
 import { isActiveOrScriptableDownload } from '../domains/artifacts/html-sandbox.ts'
 import { tryRouteProjectArtifacts } from './artifacts.ts'
+import { tryRouteProjectMeetings } from './meetings.ts'
 import { tryRouteProjectShares } from './shares.ts'
 import { tryRouteProjectTreeCrud } from './tree-crud.ts'
 import { tryRouteProjectVoiceTranscribe } from './voice-transcribe.ts'
@@ -458,6 +459,10 @@ export async function tryRouteCustomerProjects(
     }
 
     if (await tryRouteProjectVoiceTranscribe(ctx, customer, projectId, rest, method, req, res)) {
+      return true
+    }
+
+    if (await tryRouteProjectMeetings(ctx, customer, projectId, rest, method, url, req, res)) {
       return true
     }
 

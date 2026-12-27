@@ -106,7 +106,7 @@ export function sanitizeWatchCustomerSummary(
   let text = String(raw).trim()
   if (!text) return ''
 
-  // Strip any leaked <workspace_hint> and <directory_index> blocks (nested, unclosed, or stray tags)
+  // Strip any leaked <workspace_hint>, <directory_index>, and <meeting_handoff_hint> blocks
   let prevHintText: string
   do {
     prevHintText = text
@@ -118,10 +118,14 @@ export function sanitizeWatchCustomerSummary(
       /<directory_index\b[^>]*>(?:(?!<\/?directory_index\b)[\s\S])*?<\/directory_index\s*>/gi,
       ' ',
     )
+    text = text.replace(
+      /<meeting_handoff_hint\b[^>]*>(?:(?!<\/?meeting_handoff_hint\b)[\s\S])*?<\/meeting_handoff_hint\s*>/gi,
+      ' ',
+    )
   } while (text !== prevHintText)
-  text = text.replace(/<(?:workspace_hint|directory_index)\b[^>]*>[\s\S]*$/gi, ' ')
-  text = text.replace(/<\/?(?:workspace_hint|directory_index)\b[^>]*>/gi, ' ')
-  text = text.replace(/<\/?(?:workspace_hint|directory_index)\b[^>]*$/gi, ' ')
+  text = text.replace(/<(?:workspace_hint|directory_index|meeting_handoff_hint)\b[^>]*>[\s\S]*$/gi, ' ')
+  text = text.replace(/<\/?(?:workspace_hint|directory_index|meeting_handoff_hint)\b[^>]*>/gi, ' ')
+  text = text.replace(/<\/?(?:workspace_hint|directory_index|meeting_handoff_hint)\b[^>]*$/gi, ' ')
   text = text.trim()
   if (!text) return ''
 

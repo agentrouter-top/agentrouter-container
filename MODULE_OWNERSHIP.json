@@ -248,6 +248,27 @@
           "testCmd": "npx vitest run apps/container-runtime/test/entitlements-module.test.ts apps/container-runtime/test/unified-billing.test.ts apps/container-runtime/test/usage-quota.test.ts"
         },
         {
+          "id": "web-v5-meetings",
+          "title": "V5 M3-B Meeting Capture Studio Deck, 60m Segmented Audio Engine & IndexedDB Spool UI",
+          "paths": [
+            "apps/container-runtime/web/features/v5-meetings/**",
+            "apps/container-runtime/web/styles/features/v5-meetings/**",
+            "apps/container-runtime/test/v5-meeting-ui.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/v5-meeting-ui.test.ts"
+        },
+        {
+          "id": "server-domain-meetings",
+          "title": "Server Multi-App Meeting Capture & Long-Audio Ingest Substrate (Pure-Node WAV, Bipartite Stitcher, Async Worker & Handoff)",
+          "paths": [
+            "apps/container-runtime/server/domains/meetings/**",
+            "apps/container-runtime/server/routes/meetings.ts",
+            "apps/container-runtime/test/meetings*.test.ts",
+            "packages/agent-bridge/test/meeting-*.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/meetings-substrate.test.ts packages/agent-bridge/test/meeting-handoff.test.ts"
+        },
+        {
           "id": "web-v5-artifacts",
           "title": "V5 Locked A3-3 Artifact Floating Popover, Share Modal, HTML Draft Sandbox Viewer & Public Share Guest UI",
           "paths": [
@@ -416,6 +437,7 @@
             "packages/container-protocol/src/catalog.ts",
             "packages/container-protocol/src/entitlements.ts",
             "packages/container-protocol/src/lane-quota.ts",
+            "packages/container-protocol/src/meetings.ts",
             "packages/container-protocol/src/signals-bus.ts",
             "packages/container-protocol/tsconfig.json",
             "packages/container-protocol/test/**"

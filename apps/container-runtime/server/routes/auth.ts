@@ -121,6 +121,9 @@ export async function tryRoutePublicAuth(
         maxUploadBytes: config.maxUploadBytes,
         maxProjectStorageBytes: config.maxProjectStorageBytes,
         voiceTranscribeEnabled: config.asrEnabled,
+        meetingCaptureEnabled: Boolean(
+          config.asrEnabled && config.container.audioIngest?.enabled !== false,
+        ),
         aiAccess,
         entitlements,
         entitlementDefinitions: store.getEntitlementDefinitions(),

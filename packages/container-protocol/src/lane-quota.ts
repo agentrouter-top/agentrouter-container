@@ -77,8 +77,8 @@ export const LaneQuotaPolicySchema = z
 
     /** Lanes permitted to draw down through the protected floor (default: ['frontdesk']). */
     protectedLanes: z.array(z.string().trim().min(1).max(64)).min(1).max(16).default(['frontdesk']),
-    /** Lanes cleanly gated once spendable balance reaches protected floor (default: ['worker']). */
-    gatedLanes: z.array(z.string().trim().min(1).max(64)).max(16).default(['worker']),
+    /** Lanes cleanly gated once spendable balance reaches protected floor (default: ['worker', 'meeting_asr']). */
+    gatedLanes: z.array(z.string().trim().min(1).max(64)).max(16).default(['worker', 'meeting_asr']),
 
     /** Optional extensible per-lane daily billable-token fair-use caps (empty = disabled, 0 SQL overhead). */
     perLaneFairUseDailyCaps: z

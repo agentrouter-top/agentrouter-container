@@ -308,6 +308,30 @@ export function openSseStream(
       cleanup()
     }
   }
+  const onMeetingSessionUpdated = (payload: unknown) => {
+    if (closed) return
+    try {
+      writeSseFrame(`event: meeting_session_updated\ndata: ${JSON.stringify(payload)}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
+  const onMeetingChunkTranscribed = (payload: unknown) => {
+    if (closed) return
+    try {
+      writeSseFrame(`event: meeting_chunk_transcribed\ndata: ${JSON.stringify(payload)}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
+  const onMeetingSessionFinalized = (payload: unknown) => {
+    if (closed) return
+    try {
+      writeSseFrame(`event: meeting_session_finalized\ndata: ${JSON.stringify(payload)}\n\n`)
+    } catch {
+      cleanup()
+    }
+  }
   const eventChannel = `project:${projectId}`
   const studioChannel = `studio_status:${projectId}`
   const usageChannel = `usage_status:${projectId}`
@@ -315,6 +339,9 @@ export function openSseStream(
   const canvasFocusChannel = `canvas_focus:${projectId}`
   const artifactUpsertedChannel = `artifact_upserted:${projectId}`
   const artifactArchivedChannel = `artifact_archived:${projectId}`
+  const meetingUpdatedChannel = `meeting_session_updated:${projectId}`
+  const meetingChunkChannel = `meeting_chunk_transcribed:${projectId}`
+  const meetingFinalizedChannel = `meeting_session_finalized:${projectId}`
   const releaseModeChannel = `release_mode:${projectId}`
   const autoReleaseOverrideChannel = projectOwnerSubject
     ? `auto_release_override:${projectOwnerSubject}`
@@ -326,6 +353,9 @@ export function openSseStream(
   ctx.store.eventsBus.on(canvasFocusChannel, onCanvasFocus)
   ctx.store.eventsBus.on(artifactUpsertedChannel, onArtifactUpserted)
   ctx.store.eventsBus.on(artifactArchivedChannel, onArtifactArchived)
+  ctx.store.eventsBus.on(meetingUpdatedChannel, onMeetingSessionUpdated)
+  ctx.store.eventsBus.on(meetingChunkChannel, onMeetingChunkTranscribed)
+  ctx.store.eventsBus.on(meetingFinalizedChannel, onMeetingSessionFinalized)
   ctx.store.eventsBus.on(releaseModeChannel, onReleaseMode)
   if (autoReleaseOverrideChannel) {
     ctx.store.eventsBus.on(autoReleaseOverrideChannel, onAutoReleaseOverride)
@@ -388,6 +418,9 @@ export function openSseStream(
     ctx.store.eventsBus.off(canvasFocusChannel, onCanvasFocus)
     ctx.store.eventsBus.off(artifactUpsertedChannel, onArtifactUpserted)
     ctx.store.eventsBus.off(artifactArchivedChannel, onArtifactArchived)
+    ctx.store.eventsBus.off(meetingUpdatedChannel, onMeetingSessionUpdated)
+    ctx.store.eventsBus.off(meetingChunkChannel, onMeetingChunkTranscribed)
+    ctx.store.eventsBus.off(meetingFinalizedChannel, onMeetingSessionFinalized)
     ctx.store.eventsBus.off(releaseModeChannel, onReleaseMode)
     if (autoReleaseOverrideChannel) {
       ctx.store.eventsBus.off(autoReleaseOverrideChannel, onAutoReleaseOverride)
