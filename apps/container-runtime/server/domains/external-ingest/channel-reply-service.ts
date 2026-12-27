@@ -11,14 +11,24 @@ import {
   EXTERNAL_INGEST_DEFAULTS,
   ExternalChannelReplyRequestSchema,
   ExternalChannelReplyResponseSchema,
+  type ExternalChannelAttachmentResult,
   type ExternalChannelReplyResponse,
   type ExternalChannelSharedLink,
 } from '../../../../../packages/container-protocol/src/external-ingest.ts'
 import { HttpError } from '../../errors.ts'
+import type { SandboxStorage } from '../../storage.ts'
 import type { ContainerStore } from '../../store.ts'
 import { isHiddenProjectFile } from '../spaces/tree-taxonomy.ts'
 import {
+  createAttachmentFallbackMinter,
+  dispatchUploadedReplyAttachments,
+  formatFallbackLinksTextSection,
+  prepareAndUploadReplyAttachments,
+  validateRequestedAttachmentTargets,
+} from './channel-reply-attachments.ts'
+import {
   ChannelReplyRateLimiter,
+  composeOutboundWechatReplyText,
   computeReplyIdempotencyPayloadHash,
   isWechatContextTokenFresh,
   normalizePublicBaseUrl,
@@ -28,7 +38,11 @@ import {
 import type { ExternalEndpointRecord } from './connector-types.ts'
 import type { ExternalCredentialVault } from './credential-vault.ts'
 import { parseWechatStoredCredentials } from './wechat-ilink-connector.ts'
-import type { WechatIlinkProtocolClient } from './wechat-ilink-protocol.ts'
+import {
+  DEFAULT_ILINK_CDN_BASE_URL,
+  type WechatIlinkProtocolClient,
+} from './wechat-ilink-protocol.ts'
+import type { WechatCdnUploadSecurityOptions } from './wechat-ilink-upload.ts'
 
 export {
   ChannelReplyRateLimiter,
@@ -65,12 +79,18 @@ interface CachedLiveShareEntry {
 export interface ChannelReplyServiceOptions {
   pool: Pool
   store: ContainerStore
+  storage?: SandboxStorage
   vault: ExternalCredentialVault
   wechatProtocol: WechatIlinkProtocolClient
   getEndpointById: (endpointId: string) => Promise<ExternalEndpointRecord | null>
   onStaleToken?: (endpoint: ExternalEndpointRecord, errorCode: string) => Promise<void>
   rateLimiter?: ChannelReplyRateLimiter
   idempotencyTtlMs?: number
+  outboundFileMaxBytes?: number
+  outboundMaxAttachments?: number
+  outboundUploadTimeoutMs?: number
+  cdnBaseUrl?: string
+  cdnUploadOptions?: WechatCdnUploadSecurityOptions
   extraSecrets?: readonly string[]
   now?: () => Date
 }
@@ -85,12 +105,18 @@ export interface DispatchExternalChannelReplyInput {
 export class ChannelReplyService {
   private readonly pool: Pool
   private readonly store: ContainerStore
+  private readonly storage?: SandboxStorage
   private readonly vault: ExternalCredentialVault
   private readonly wechatProtocol: WechatIlinkProtocolClient
   private readonly getEndpointById: (endpointId: string) => Promise<ExternalEndpointRecord | null>
   private readonly onStaleToken?: (endpoint: ExternalEndpointRecord, errorCode: string) => Promise<void>
   private readonly rateLimiter: ChannelReplyRateLimiter
   private readonly idempotencyTtlMs: number
+  private readonly outboundFileMaxBytes: number
+  private readonly outboundMaxAttachments: number
+  private readonly outboundUploadTimeoutMs: number
+  private readonly defaultCdnBaseUrl: string
+  private readonly cdnUploadOptions?: WechatCdnUploadSecurityOptions
   private readonly extraSecrets: readonly string[]
   private readonly nowFn: () => Date
   private readonly idempotencyCache = new Map<string, CachedIdempotentReply>()
@@ -100,6 +126,7 @@ export class ChannelReplyService {
   constructor(options: ChannelReplyServiceOptions) {
     this.pool = options.pool
     this.store = options.store
+    this.storage = options.storage
     this.vault = options.vault
     this.wechatProtocol = options.wechatProtocol
     this.getEndpointById = options.getEndpointById
@@ -109,6 +136,29 @@ export class ChannelReplyService {
       1_000,
       Math.floor(options.idempotencyTtlMs ?? EXTERNAL_INGEST_DEFAULTS.EXTERNAL_REPLY_IDEMPOTENCY_TTL_MS),
     )
+    this.outboundFileMaxBytes = Math.max(
+      1_024,
+      Math.min(
+        EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_FILE_HARD_MAX_BYTES,
+        Math.floor(options.outboundFileMaxBytes ?? EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_FILE_MAX_BYTES),
+      ),
+    )
+    this.outboundMaxAttachments = Math.max(
+      1,
+      Math.min(
+        EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_HARD_MAX_ATTACHMENTS,
+        Math.floor(options.outboundMaxAttachments ?? EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_MAX_ATTACHMENTS),
+      ),
+    )
+    this.outboundUploadTimeoutMs = Math.max(
+      500,
+      Math.floor(
+        options.outboundUploadTimeoutMs ?? EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS,
+      ),
+    )
+    this.defaultCdnBaseUrl =
+      options.cdnBaseUrl?.trim().replace(/\/+$/, '') || DEFAULT_ILINK_CDN_BASE_URL
+    this.cdnUploadOptions = options.cdnUploadOptions
     this.extraSecrets = options.extraSecrets ?? []
     this.nowFn = options.now ?? (() => new Date())
   }
@@ -436,7 +486,11 @@ export class ChannelReplyService {
           kind: endpoint.kind,
         })
       : null
-    const creds = parseWechatStoredCredentials(rawCreds, this.wechatProtocol.baseUrl)
+    const creds = parseWechatStoredCredentials(
+      rawCreds,
+      this.wechatProtocol.baseUrl,
+      this.defaultCdnBaseUrl,
+    )
     if (!creds || !isWechatContextTokenFresh(creds, nowMs)) {
       throw new HttpError(
         409,
@@ -478,21 +532,41 @@ export class ChannelReplyService {
     }
 
     const executeSend = async (): Promise<ExternalChannelReplyResponse> => {
-      // 5. All-or-nothing pre-validation of share targets, policy & publicBaseUrl BEFORE quota or DB writes!
+      const manualReleaseActive = project.deliveryReleaseMode === 'manual_release'
+      const fallbackToShareLink = parsed.fallbackToShareLink !== false
+
+      // 5. All-or-nothing pre-validation of share & attachment targets, policy & publicBaseUrl BEFORE quota or DB writes!
       const validatedTargets = await this.validateRequestedShareTargets({
         projectId: project.id,
         projectStatus: project.status,
-        manualReleaseActive: project.deliveryReleaseMode === 'manual_release',
+        manualReleaseActive,
         shareArtifactIds: parsed.shareArtifactIds ?? [],
         shareFileIds: parsed.shareFileIds ?? [],
       })
-      const normalizedBaseUrl =
-        validatedTargets.length > 0 ? normalizePublicBaseUrl(input.publicBaseUrl) : ''
+      const validatedAttachments = await validateRequestedAttachmentTargets({
+        pool: this.pool,
+        projectId: project.id,
+        manualReleaseActive,
+        attachArtifactIds: parsed.attachArtifactIds ?? [],
+        attachFileIds: parsed.attachFileIds ?? [],
+        maxAttachments: this.outboundMaxAttachments,
+      })
+      let normalizedBaseUrl = ''
+      if (validatedTargets.length > 0) {
+        normalizedBaseUrl = normalizePublicBaseUrl(input.publicBaseUrl)
+      } else if (
+        validatedAttachments.length > 0 &&
+        fallbackToShareLink &&
+        input.publicBaseUrl &&
+        input.publicBaseUrl.trim()
+      ) {
+        normalizedBaseUrl = normalizePublicBaseUrl(input.publicBaseUrl)
+      }
 
-      // 6. Per-endpoint outbound rate limit (10/min, 100/day -> 429) BEFORE minting shares or sending
+      // 6. Per-endpoint outbound rate limit (10/min, 100/day -> 429) BEFORE minting shares, uploads, or sending
       this.rateLimiter.checkAndConsume(endpoint.id, nowMs)
 
-      // 7. Auto-mint or reuse PR #98 read-only deliverable share links
+      // 7. Auto-mint or reuse PR #98 read-only deliverable share links for explicit shareArtifactIds / shareFileIds
       const sharedLinks = await this.mintValidatedShareLinks({
         projectId: project.id,
         ownerSubject: project.subject,
@@ -501,63 +575,135 @@ export class ChannelReplyService {
         nowMs,
       })
 
-      // 7. Strip Markdown noise & scrub secrets/tokens before `sendmessage`
       const runtimeSecrets = [
         creds.bot_token,
         creds.context_token ?? '',
         creds.ilink_bot_id,
         ...this.extraSecrets,
       ]
-      const stripped = stripMarkdownForWechat(parsed.text)
-      const scrubbed = scrubOutboundWechatText(stripped, runtimeSecrets)
-      const cleanBody = scrubbed.text || '（消息内容已脱敏）'
 
-      let linkSection = ''
-      let linkTitleScrubbed = false
-      if (sharedLinks.length > 0) {
-        const linkLines: string[] = ['', '相关成果链接：']
-        for (const item of sharedLinks) {
-          const cleanTitle = scrubOutboundWechatText(item.title, runtimeSecrets)
-          if (cleanTitle.scrubApplied) linkTitleScrubbed = true
-          linkLines.push(`• ${cleanTitle.text || '查看成果'}`, item.url)
-        }
-        linkSection = linkLines.join('\n')
-      }
-
-      const maxBodyChars = Math.max(120, MAX_OUTBOUND_WECHAT_CHARS - linkSection.length)
-      const boundedBody =
-        cleanBody.length > maxBodyChars ? `${cleanBody.slice(0, maxBodyChars - 1).trimEnd()}…` : cleanBody
-      const finalMessageText = `${boundedBody}${linkSection}`
-
-      // 8. Dispatch via `wechat-ilink-protocol.ts` `sendMessage`
-      const clientId = idemKey
-        ? `xz_rpl_${createHash('sha256').update(idemKey).digest('hex').slice(0, 16)}`
-        : undefined
-      const sendRes = await this.wechatProtocol.sendMessage({
-        botToken: creds.bot_token,
-        toUserId: creds.ilink_user_id,
-        text: finalMessageText,
-        contextToken: creds.context_token!,
-        clientId,
-        baseUrlOverride: creds.baseurl,
+      // 8. Upload requested file attachments to WeChat CDN BEFORE sending text so any oversized /
+      //    transient-failure fallback `/share/:token` links can be included cleanly in the text bubble.
+      const tryMintFallbackShare = createAttachmentFallbackMinter({
+        fallbackToShareLink,
+        normalizedBaseUrl,
+        rawPublicBaseUrl: input.publicBaseUrl,
+        projectStatus: project.status,
+        store: this.store,
+        mintSingleShare: async (target, baseUrl) => {
+          const minted = await this.mintValidatedShareLinks({
+            projectId: project.id,
+            ownerSubject: project.subject,
+            targets: [
+              {
+                kind: target.artifactId ? 'artifact' : 'file',
+                sourceId: target.artifactId ?? target.fileId,
+                ...(target.artifactId ? { artifactId: target.artifactId } : { fileId: target.fileId }),
+                title: target.title,
+              },
+            ],
+            publicBaseUrl: baseUrl,
+            nowMs,
+          })
+          return minted[0]
+        },
       })
 
-      if (sendRes.staleToken) {
-        await this.onStaleToken?.(endpoint, 'ilink_stale_token_-14').catch(() => {})
-        throw new HttpError(
-          409,
-          'external_channel_reauth_required',
-          'WeChat channel session has expired and requires re-authorization',
-        )
+      const { attachmentResults, fallbackLinks, readyToSendFiles, filenameScrubApplied } =
+        await prepareAndUploadReplyAttachments({
+          targets: validatedAttachments,
+          projectId: project.id,
+          ownerSubject: project.subject,
+          endpoint,
+          creds,
+          defaultCdnBaseUrl: this.defaultCdnBaseUrl,
+          outboundFileMaxBytes: this.outboundFileMaxBytes,
+          outboundUploadTimeoutMs: this.outboundUploadTimeoutMs,
+          storage: this.storage,
+          store: this.store,
+          wechatProtocol: this.wechatProtocol,
+          cdnUploadOptions: this.cdnUploadOptions,
+          runtimeSecrets,
+          tryMintFallbackShare,
+          onStaleToken: this.onStaleToken,
+        })
+
+      // 9. Strip Markdown noise & scrub secrets/tokens before `sendmessage` (TEXT sent first per iLink protocol)
+      const explicitArtifactIds = new Set(sharedLinks.map((s) => s.artifactId))
+      const uniqueFallbackForText = fallbackLinks.filter(
+        (fb) => !explicitArtifactIds.has(fb.link.artifactId),
+      )
+      const fallbackFormatted = formatFallbackLinksTextSection(
+        uniqueFallbackForText,
+        runtimeSecrets,
+        Boolean(parsed.text.trim() || sharedLinks.length > 0),
+      )
+      const composed = composeOutboundWechatReplyText({
+        rawText: parsed.text,
+        sharedLinks,
+        fallbackSection: fallbackFormatted.section,
+        runtimeSecrets,
+        maxChars: MAX_OUTBOUND_WECHAT_CHARS,
+      })
+      const finalMessageText = composed.finalMessageText
+
+      // 10. Dispatch TEXT bubble first (when text or any share/fallback links exist)
+      const idemHash = idemKey ? createHash('sha256').update(idemKey).digest('hex').slice(0, 16) : null
+      if (finalMessageText.length > 0) {
+        const sendRes = await this.wechatProtocol.sendMessage({
+          botToken: creds.bot_token,
+          toUserId: creds.ilink_user_id,
+          text: finalMessageText,
+          contextToken: creds.context_token!,
+          clientId: idemHash ? `xz_rpl_${idemHash}` : undefined,
+          baseUrlOverride: creds.baseurl,
+        })
+
+        if (sendRes.staleToken) {
+          await this.onStaleToken?.(endpoint, 'ilink_stale_token_-14').catch(() => {})
+          throw new HttpError(
+            409,
+            'external_channel_reauth_required',
+            'WeChat channel session has expired and requires re-authorization',
+          )
+        }
+        if (!sendRes.ok) {
+          throw new HttpError(
+            502,
+            'wechat_ilink_send_failed',
+            'Failed to deliver reply to WeChat upstream',
+            { upstreamRet: sendRes.errcode ?? sendRes.ret },
+          )
+        }
       }
-      if (!sendRes.ok) {
-        throw new HttpError(
-          502,
-          'wechat_ilink_send_failed',
-          'Failed to deliver reply to WeChat upstream',
-          { upstreamRet: sendRes.errcode ?? sendRes.ret },
-        )
+
+      // 11. Dispatch each uploaded FILE as its own native `sendmessage` (`type: 4`) sharing `context_token`
+      await dispatchUploadedReplyAttachments({
+        readyToSendFiles,
+        attachmentResults,
+        fallbackLinks,
+        idemHash,
+        endpoint,
+        creds,
+        wechatProtocol: this.wechatProtocol,
+        runtimeSecrets,
+        tryMintFallbackShare,
+        onStaleToken: this.onStaleToken,
+      })
+
+      // Merge any minted fallback share links into `sharedLinks` (deduplicated by artifactId)
+      const allSharedLinks: ExternalChannelSharedLink[] = [...sharedLinks]
+      const seenSharedArtifacts = new Set(allSharedLinks.map((s) => s.artifactId))
+      for (const fb of fallbackLinks) {
+        if (!seenSharedArtifacts.has(fb.link.artifactId)) {
+          seenSharedArtifacts.add(fb.link.artifactId)
+          allSharedLinks.push(fb.link)
+        }
       }
+
+      const finalizedAttachments = attachmentResults.filter(
+        (entry): entry is ExternalChannelAttachmentResult => entry !== null,
+      )
 
       const response = ExternalChannelReplyResponseSchema.parse({
         ok: true,
@@ -565,8 +711,9 @@ export class ChannelReplyService {
         channelKind: endpoint.kind,
         deliveredAt: this.nowFn().toISOString(),
         deduplicated: false,
-        scrubApplied: scrubbed.scrubApplied || linkTitleScrubbed,
-        sharedLinks,
+        scrubApplied: composed.scrubApplied || fallbackFormatted.scrubApplied || filenameScrubApplied,
+        sharedLinks: allSharedLinks,
+        attachments: finalizedAttachments,
         textPreviewLength: finalMessageText.length,
       })
       if (idemKey) {

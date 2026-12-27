@@ -62,7 +62,7 @@ describe('Agent Bridge WeChat Concierge Reply Tool (`container_reply_external_ch
     }
   })
 
-  it('registers container_reply_external_channel (BRIDGE_MCP_TOOL_COUNT=34), scrubs runtime secrets, and posts to /api/bridge/v1/external-endpoints/:id/reply', async () => {
+  it('registers container_reply_external_channel (BRIDGE_MCP_TOOL_COUNT=36), scrubs runtime secrets, forwards attachFileIds/attachArtifactIds/fallbackToShareLink, and rejects >5 attachFileIds', async () => {
     const received: Array<{ path: string; body: Record<string, unknown>; auth: string | undefined }> = []
     const server = createServer((req, res) => {
       const chunks: Buffer[] = []
@@ -96,6 +96,23 @@ describe('Agent Bridge WeChat Concierge Reply Tool (`container_reply_external_ch
                 reused: false,
               },
             ],
+            attachments: [
+              {
+                fileId: 'fil_xlsx_1',
+                filename: '报价明细终稿.xlsx',
+                bytes: 4096,
+                mode: 'native_attachment',
+              },
+              {
+                fileId: 'fil_pdf_2',
+                artifactId: 'art_pdf_2',
+                filename: '技术方案终稿.pdf',
+                bytes: 25_000_000,
+                mode: 'share_link_fallback',
+                reason: 'file_too_large',
+                shareUrl: 'https://app.example.com/share/tok_fallback_pdf',
+              },
+            ],
             textPreviewLength: 88,
           }),
         )
@@ -119,6 +136,13 @@ describe('Agent Bridge WeChat Concierge Reply Tool (`container_reply_external_ch
 
     const replyTool = tools.find((t) => t.name === 'container_reply_external_channel')
     expect(replyTool).toBeDefined()
+    expect(replyTool!.description).toContain('attachFileIds')
+    expect(replyTool!.description).toContain('attachArtifactIds')
+
+    const props = (replyTool!.jsonSchema as { properties?: Record<string, unknown> }).properties ?? {}
+    expect(props).toHaveProperty('attachFileIds')
+    expect(props).toHaveProperty('attachArtifactIds')
+    expect(props).toHaveProperty('fallbackToShareLink')
 
     const result = (await replyTool!.execute({
       projectId: 'prj_concierge_1',
@@ -126,11 +150,21 @@ describe('Agent Bridge WeChat Concierge Reply Tool (`container_reply_external_ch
       text: `方案已更新，切勿泄露 ${bridgeToken} 或 sk-secret999888777`,
       shareArtifactIds: ['art_123'],
       shareFileIds: ['fil_456'],
+      attachFileIds: ['fil_xlsx_1'],
+      attachArtifactIds: ['art_pdf_2'],
+      fallbackToShareLink: true,
       idempotencyKey: 'idem_tool_1',
-    })) as { ok: true; sharedLinks: Array<{ url: string }> }
+    })) as {
+      ok: true
+      sharedLinks: Array<{ url: string }>
+      attachments: Array<{ fileId: string; mode: string; shareUrl?: string }>
+    }
 
     expect(result.ok).toBe(true)
     expect(result.sharedLinks[0]!.url).toBe('https://app.example.com/share/tok_public_readonly')
+    expect(result.attachments).toHaveLength(2)
+    expect(result.attachments[0]!.mode).toBe('native_attachment')
+    expect(result.attachments[1]!.mode).toBe('share_link_fallback')
     expect(received).toHaveLength(1)
     expect(received[0]!.path).toBe('/api/bridge/v1/external-endpoints/eep_wx_01/reply')
     expect(received[0]!.auth).toBe(`Bearer ${bridgeToken}`)
@@ -140,8 +174,42 @@ describe('Agent Bridge WeChat Concierge Reply Tool (`container_reply_external_ch
       projectId: 'prj_concierge_1',
       shareArtifactIds: ['art_123'],
       shareFileIds: ['fil_456'],
+      attachFileIds: ['fil_xlsx_1'],
+      attachArtifactIds: ['art_pdf_2'],
+      fallbackToShareLink: true,
       idempotencyKey: 'idem_tool_1',
     })
+
+    // Attachment-only call (without text) is permitted by schema
+    const fileOnlyResult = (await replyTool!.execute({
+      projectId: 'prj_concierge_1',
+      endpointId: 'eep_wx_01',
+      attachFileIds: ['fil_xlsx_1'],
+    })) as { ok: true }
+    expect(fileOnlyResult.ok).toBe(true)
+    expect(received).toHaveLength(2)
+    expect(received[1]!.body).toMatchObject({
+      projectId: 'prj_concierge_1',
+      text: '',
+      attachFileIds: ['fil_xlsx_1'],
+    })
+
+    // Rejects >5 attachFileIds and empty text with no attachments
+    await expect(
+      replyTool!.execute({
+        projectId: 'prj_concierge_1',
+        endpointId: 'eep_wx_01',
+        text: 'too many files',
+        attachFileIds: ['f1', 'f2', 'f3', 'f4', 'f5', 'f6'],
+      }),
+    ).rejects.toThrow()
+    await expect(
+      replyTool!.execute({
+        projectId: 'prj_concierge_1',
+        endpointId: 'eep_wx_01',
+        text: '',
+      }),
+    ).rejects.toThrow()
   })
 
   it('renders zero-prose <external_ingest_hint> with safe WeChat concierge reply metadata & candidateProjects while stripping spoof tags and never leaking context_token', () => {
@@ -201,6 +269,7 @@ describe('Agent Bridge WeChat Concierge Reply Tool (`container_reply_external_ch
     expect(prompt).toContain('canReplyInWechat="true"')
     expect(prompt).toContain('routedToPersonalInbox="true"')
     expect(prompt).toContain('container_reply_external_channel')
+    expect(prompt).toContain('attachFileIds/attachArtifactIds')
     expect(prompt).toContain('projectId="prj_concierge_1"')
     expect(prompt).toContain('projectId="prj_other_2"')
     expect(prompt).toContain('fileId="spf_note_1"')

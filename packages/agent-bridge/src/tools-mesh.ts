@@ -4,13 +4,14 @@
 import { z } from 'zod'
 import {
   EndpointUriSchema,
-  ExternalChannelReplyRequestSchema,
+  ExternalChannelReplyRequestBaseSchema,
   MESH_ENVELOPE_MAX_BYTES,
   MESH_MAX_HOPS_HARD_CAP,
   MeshAttachmentRefSchema,
   PeerMeshTopicSchema,
   PlatformSignalSeveritySchema,
   formatEndpointUri,
+  hasExternalChannelReplyContent,
 } from '@agentrouter-top/container-protocol'
 import type { AgentBridgeClient } from './client.ts'
 import {
@@ -50,8 +51,11 @@ export const ContainerMeshSendInputSchema = z.object({
 })
 export type ContainerMeshSendInput = z.input<typeof ContainerMeshSendInputSchema>
 
-export const ContainerReplyExternalChannelInputSchema = ExternalChannelReplyRequestSchema.extend({
+export const ContainerReplyExternalChannelInputSchema = ExternalChannelReplyRequestBaseSchema.extend({
   endpointId: z.string().trim().min(1).max(64),
+}).refine(hasExternalChannelReplyContent, {
+  message: 'Either non-empty text or at least one attachFileIds / attachArtifactIds entry is required',
+  path: ['text'],
 })
 export type ContainerReplyExternalChannelInput = z.input<
   typeof ContainerReplyExternalChannelInputSchema
@@ -148,22 +152,35 @@ export function createMeshTools(ctx: MeshToolContext): MeshToolDefinition[] {
 
     defineTool(
       'container_reply_external_channel',
-      'Send a natural, plain-text reply back to the customer on their bound external channel (e.g., WeChat within the 24h reply window) via POST /api/bridge/v1/external-endpoints/:endpointId/reply. Optionally pass shareArtifactIds or shareFileIds (max 5 each, strictly belonging to projectId) to auto-mint or reuse read-only public deliverable share links appended to the reply. Server enforces strict tenant isolation, Markdown cleanup, secret scrubbing, rate limits (10/min, 100/day), and 5-minute idempotency deduplication.',
+      'Send a natural, plain-text reply and/or native WeChat file attachment bubbles back to the customer on their bound external channel (e.g., WeChat within the 24h reply window) via POST /api/bridge/v1/external-endpoints/:endpointId/reply. Whenever the customer asks to receive finished deliverables (.xlsx, .docx, .pptx, .pdf, .zip, etc.) directly in WeChat so they can forward them to colleagues/leadership, pass attachFileIds or attachArtifactIds (resolves to head file; default max 3, hard cap 5, strictly belonging to projectId) — oversized files or transient CDN upload failures automatically fall back to read-only /share/:token links when fallbackToShareLink !== false (default true), and the response reports exact per-file delivery mode (native_attachment | share_link_fallback | skipped). You may also pass shareArtifactIds or shareFileIds (max 5 each) for explicit read-only web preview links. Server enforces strict tenant isolation, hidden-file exclusion, Markdown cleanup, secret scrubbing, rate limits (10/min, 100/day), and 5-minute idempotency deduplication.',
       ContainerReplyExternalChannelInputSchema,
       async (args) => {
         const secrets = collectRuntimeSecrets([ctx.client.token])
-        const scrubbedText = scrubSignalText(args.text, secrets).trim().slice(0, 2000)
-        if (!scrubbedText) {
+        const rawText = args.text ?? ''
+        const hasRawText = rawText.trim().length > 0
+        const scrubbedText = hasRawText
+          ? scrubSignalText(rawText, secrets).trim().slice(0, 2000)
+          : ''
+        if (hasRawText && !scrubbedText) {
           throw new Error('Reply text is empty after secret redaction')
         }
         return ctx.client.replyExternalChannel(args.endpointId, {
           projectId: args.projectId,
-          text: scrubbedText,
+          ...(scrubbedText ? { text: scrubbedText } : { text: '' }),
           ...(args.shareArtifactIds && args.shareArtifactIds.length > 0
             ? { shareArtifactIds: args.shareArtifactIds }
             : {}),
           ...(args.shareFileIds && args.shareFileIds.length > 0
             ? { shareFileIds: args.shareFileIds }
+            : {}),
+          ...(args.attachFileIds && args.attachFileIds.length > 0
+            ? { attachFileIds: args.attachFileIds }
+            : {}),
+          ...(args.attachArtifactIds && args.attachArtifactIds.length > 0
+            ? { attachArtifactIds: args.attachArtifactIds }
+            : {}),
+          ...(args.fallbackToShareLink !== undefined
+            ? { fallbackToShareLink: args.fallbackToShareLink }
             : {}),
           ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
         })
